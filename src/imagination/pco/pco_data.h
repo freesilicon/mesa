@@ -261,6 +261,14 @@ typedef struct _pco_data {
    struct {
       unsigned dma_batch_width; /**< Zero selects the default width. */
       unsigned shared_load_pairs; /**< Maximum lookahead for widening shared reads. */
+      unsigned shared_load_words; /**< Maximum widened shared read size in dwords. */
+      unsigned temp_limit; /**< Preferred TEMP allocation before the full register file. */
+      unsigned dma_loads;
+      unsigned dma_load_waits;
+      unsigned batched_xyz_loads;
+      bool shared_loads_coalesced;
+      unsigned hoist_imad_products; /**< Mask of repeated products to hoist per loop. */
+      bool schedule_for_pressure;
       bool quiet;
    } volcanic;
 } pco_data;

@@ -1383,6 +1383,14 @@ bool pco_ra(pco_shader *shader)
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
          progress |= pco_ra_func(func, &ctx);
          if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
+            unsigned limit = shader->data.volcanic.temp_limit;
+            if (ctx.allocable_temps < limit && limit < max_temps) {
+               /* Leave room for encoder scratch when the live ranges fit.
+                * Retry up to the limit before using the full register file.
+                */
+               ctx.allocable_temps = MAX2(ctx.allocable_temps + 1, limit - 2);
+               continue;
+            }
             /* Fallback to maximum temp allocation in case optimal allocation
              * fails
              */

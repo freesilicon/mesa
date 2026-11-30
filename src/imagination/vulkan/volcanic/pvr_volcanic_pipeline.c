@@ -276,6 +276,72 @@ static unsigned pvr_volcanic_compute_waves(const struct pvr_device *device,
    return 189U / (DIV_ROUND_UP(data->temps, 2U) + DIV_ROUND_UP(vtxins, 2U));
 }
 
+static size_t pvr_volcanic_schedule_cost(pco_shader *shader, unsigned waves)
+{
+   const pco_data *data = pco_shader_data(shader);
+   size_t cost = pco_shader_binary_size(shader) / 4 +
+                 8 * data->volcanic.dma_loads +
+                 24 * data->volcanic.dma_load_waits;
+   /* Break close calls in favor of the additional resident wave. */
+   return cost + (waves == 6 ? cost / 16 : 0);
+}
+
+struct pvr_volcanic_compute_variant {
+   nir_shader *nir;
+   pco_shader *shader;
+   pco_data options;
+   unsigned waves;
+};
+
+static void pvr_volcanic_free_compute_variant(struct pvr_volcanic_compute_variant variant)
+{
+   ralloc_free(variant.shader);
+   ralloc_free(variant.nir);
+}
+
+static bool pvr_volcanic_try_compute_variant(
+   struct pvr_device *device,
+   const nir_shader *nir,
+   pco_data options,
+   struct vk_pipeline_layout *layout,
+   void *mem_ctx,
+   unsigned min_waves,
+   struct pvr_volcanic_compute_variant *best)
+{
+   struct pvr_volcanic_compute_variant trial = {
+      .nir = nir_shader_clone(mem_ctx, nir),
+      .options = options,
+   };
+   trial.shader = pvr_volcanic_compile_compute(device->pdevice->pco_ctx, trial.nir,
+                                             options, layout, mem_ctx);
+   trial.waves = pvr_volcanic_compute_waves(device, trial.shader);
+   const pco_data *compiled = trial.shader ? pco_shader_data(trial.shader) : NULL;
+   bool coalesced = compiled && compiled->volcanic.shared_loads_coalesced;
+   bool xyz = compiled && compiled->volcanic.batched_xyz_loads;
+   bool hoisted = compiled && compiled->volcanic.hoist_imad_products;
+   bool applied = (!options.volcanic.shared_load_pairs || coalesced) &&
+                  (!options.volcanic.hoist_imad_products || hoisted);
+
+   /* The XYZ experiment can use one extra TEMP allocation tier to issue
+    * all three reads before unpacking the weights.
+    */
+   if (xyz && !options.volcanic.temp_limit && min_waves >= 12)
+      min_waves--;
+
+   if (applied && trial.waves && trial.waves >= min_waves &&
+       (!options.volcanic.temp_limit || compiled->common.temps <= options.volcanic.temp_limit) &&
+       (!best->waves ||
+        (compiled->common.spilled_temps <= pco_shader_data(best->shader)->common.spilled_temps &&
+         pvr_volcanic_schedule_cost(trial.shader, trial.waves) <
+         pvr_volcanic_schedule_cost(best->shader, best->waves)))) {
+      pvr_volcanic_free_compute_variant(*best);
+      *best = trial;
+   } else {
+      pvr_volcanic_free_compute_variant(trial);
+   }
+   return applied;
+}
+
 static pco_shader *pvr_volcanic_compile_scheduled_compute(
    struct pvr_device *device,
    nir_shader **nir,
@@ -291,71 +357,70 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
        !debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
       return pvr_volcanic_compile_compute(ctx, *nir, data, layout, mem_ctx);
 
-   /* The encoder may use extra scratch registers. Compare finalized TEMP
-    * counts so neither load grouping nor keeping DMA offsets live can
-    * reduce the number of resident waves.
-    */
+   /* Compare occupancy after encoding, which can allocate scratch TEMPs. */
    data.volcanic.quiet = true;
    data.volcanic.dma_batch_width = 1;
-   nir_shader *best_nir = nir_shader_clone(mem_ctx, *nir);
-   pco_shader *best = pvr_volcanic_compile_compute(ctx, best_nir, data, layout, mem_ctx);
-   unsigned waves = pvr_volcanic_compute_waves(device, best);
-   unsigned width = 1;
-   const unsigned widths[] = { 5, 3, 2 };
-   for (unsigned i = 0; i < ARRAY_SIZE(widths); ++i) {
+   struct pvr_volcanic_compute_variant best = {
+      .nir = nir_shader_clone(mem_ctx, *nir),
+      .options = data,
+   };
+   best.shader = pvr_volcanic_compile_compute(ctx, best.nir, data, layout, mem_ctx);
+   best.waves = pvr_volcanic_compute_waves(device, best.shader);
+   unsigned base_waves = best.waves;
+   const unsigned widths[] = { 5, 3, 2, 1 };
+   for (unsigned i = 0; i + 1 < ARRAY_SIZE(widths); ++i) {
       data.volcanic.dma_batch_width = widths[i];
-      nir_shader *candidate_nir = nir_shader_clone(mem_ctx, *nir);
-      pco_shader *candidate =
-         pvr_volcanic_compile_compute(ctx, candidate_nir, data, layout, mem_ctx);
-      unsigned candidate_waves = pvr_volcanic_compute_waves(device, candidate);
-      if (candidate_waves && candidate_waves >= waves) {
-         ralloc_free(best);
-         ralloc_free(best_nir);
-         best = candidate;
-         best_nir = candidate_nir;
-         width = widths[i];
-         waves = candidate_waves;
-         break;
-      }
-      ralloc_free(candidate);
-      ralloc_free(candidate_nir);
+      pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, base_waves, &best);
    }
 
-   data.volcanic.dma_batch_width = 1;
-   unsigned best_pairs = 0;
-   /* Widen shared reads in the schedule without address retention. Admit
-    * a smaller binary only when it still fits the seven-wave budget.
-    */
-   for (unsigned pairs = 2; pairs && waves >= 7; --pairs) {
-      data.volcanic.shared_load_pairs = pairs;
-      nir_shader *wide_nir = nir_shader_clone(mem_ctx, *nir);
-      pco_shader *wide = pvr_volcanic_compile_compute(ctx, wide_nir, data, layout, mem_ctx);
-      unsigned wide_waves = pvr_volcanic_compute_waves(device, wide);
-      if (wide_waves >= 7 && pco_shader_binary_size(wide) < pco_shader_binary_size(best)) {
-         ralloc_free(best);
-         ralloc_free(best_nir);
-         best = wide;
-         best_nir = wide_nir;
-         best_pairs = pairs;
-         break;
+   if (base_waves >= 11) {
+      data = best.options;
+      data.volcanic.temp_limit = 26;
+      for (unsigned mask = 7; mask > 0; --mask) {
+         data.volcanic.hoist_imad_products = mask;
+         if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 12, &best) &&
+             mask == 7)
+            break;
       }
-      ralloc_free(wide);
-      ralloc_free(wide_nir);
+   } else if (best.waves >= 6) {
+      /* Tile reads on small grids benefit from wider bursts even at six
+       * resident waves. Try less lookahead when the live data is too large.
+       */
+      bool coalesced = true;
+      for (unsigned words = 8; words >= 4 && coalesced; words /= 2) {
+         data.volcanic.shared_load_words = words;
+         data.volcanic.temp_limit = 58;
+         unsigned min_pairs = words == 8 ? 3 : 1;
+         for (unsigned pairs = 6; pairs >= min_pairs && coalesced; --pairs) {
+            data.volcanic.shared_load_pairs = pairs;
+            for (unsigned i = 0; i < ARRAY_SIZE(widths); i++) {
+               data.volcanic.dma_batch_width = widths[i];
+               coalesced = pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, &best);
+               if (!coalesced)
+                  break;
+               if (words == 4 && pairs == 6) {
+                  data.volcanic.schedule_for_pressure = true;
+                  pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, &best);
+                  data.volcanic.schedule_for_pressure = false;
+               }
+            }
+            if (best.options.volcanic.shared_load_words == words &&
+                best.options.volcanic.shared_load_pairs == pairs)
+               break;
+         }
+      }
    }
 
    /* Keep the normal compiler dumps tied to the selected schedule. */
    if (getenv("PCO_DEBUG_PRINT")) {
-      ralloc_free(best);
-      ralloc_free(best_nir);
-      data.volcanic.quiet = false;
-      data.volcanic.dma_batch_width = best_pairs ? 1 : width;
-      data.volcanic.shared_load_pairs = best_pairs;
-      return pvr_volcanic_compile_compute(ctx, *nir, data, layout, mem_ctx);
+      pvr_volcanic_free_compute_variant(best);
+      best.options.volcanic.quiet = false;
+      return pvr_volcanic_compile_compute(ctx, *nir, best.options, layout, mem_ctx);
    }
 
    ralloc_free(*nir);
-   *nir = best_nir;
-   return best;
+   *nir = best.nir;
+   return best.shader;
 }
 
 static VkResult pvr_volcanic_compile_stage_nir(

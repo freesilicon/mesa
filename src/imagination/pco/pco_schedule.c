@@ -22,31 +22,48 @@ static bool is_tile_load(const pco_instr *instr, unsigned sh_base)
    return instr && instr->op == PCO_OP_LD_BUFFER &&
           pco_instr_get_mcu_cache_mode_ld(instr) == PCO_MCU_CACHE_MODE_LD_NORMAL &&
           (pco_ref_get_imm(instr->src[1]) == 2 ||
-           pco_ref_get_imm(instr->src[1]) == 4) &&
+           pco_ref_get_imm(instr->src[1]) == 4 ||
+           pco_ref_get_imm(instr->src[1]) == 8) &&
           pco_ref_is_reg(instr->src[2]) &&
           pco_ref_get_reg_class(instr->src[2]) == PCO_REG_CLASS_SHARED &&
           instr->src[2].val == sh_base;
 }
 
-static bool keep_tile_load_offsets(pco_shader *shader, unsigned width)
+static bool is_cached_buffer_load(const pco_instr *instr, unsigned words)
+{
+   return instr->op == PCO_OP_LD_BUFFER &&
+          pco_instr_get_mcu_cache_mode_ld(instr) == PCO_MCU_CACHE_MODE_LD_NORMAL &&
+          pco_ref_get_imm(instr->src[1]) == words;
+}
+
+static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch_xyz)
 {
    bool progress = false;
    unsigned sh_base = shader->data.cs.shmem.start;
+   bool batch_scalars = shader->data.volcanic.schedule_for_pressure;
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_block_in_func (block, func) {
          for (pco_instr *instr = pco_first_instr(block); instr && instr->parent_block == block;
               instr = pco_next_instr(instr)) {
-            if (!is_tile_load(instr, sh_base))
+            bool scalar = batch_scalars && is_cached_buffer_load(instr, 1);
+            bool xyz = batch_xyz && width > 2 && is_cached_buffer_load(instr, 3);
+            if (!scalar && !xyz && (width <= 2 || !is_tile_load(instr, sh_base)))
                continue;
             /* Limit how many offsets compete with the tile data for TEMPs. */
             pco_instr *loads[5] = { instr };
             unsigned count = 1;
+            unsigned batch_width = scalar || xyz ? 3 : width;
             for (pco_instr *next = pco_next_instr(instr);
-                 next && next->parent_block == block && count < width;
+                 next && next->parent_block == block && count < batch_width;
                  next = pco_next_instr(next)) {
                if (next->op == PCO_OP_COMP)
                   continue;
-               if (!is_tile_load(next, sh_base))
+               bool match = is_tile_load(next, sh_base);
+               if (scalar)
+                  match = is_cached_buffer_load(next, 1) && next->src[2].val == instr->src[2].val;
+               else if (xyz)
+                  match = is_cached_buffer_load(next, count == 1 ? 1 : 8);
+               if (!match)
                   break;
                loads[count++] = next;
             }
@@ -84,8 +101,10 @@ bool pco_schedule(pco_shader *shader)
        shader->data.cs.shmem.count &&
        shader->nir->info.shared_size < 8192 &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-       width > 2 && debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
-      progress |= keep_tile_load_offsets(shader, width);
+       (width > 2 || shader->data.volcanic.schedule_for_pressure) &&
+       debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
+      progress |= keep_dma_load_offsets(shader, width,
+         debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", false));
 
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func_safe (instr, func) {

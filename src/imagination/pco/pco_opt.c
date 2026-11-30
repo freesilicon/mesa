@@ -12,6 +12,7 @@
 
 #include "pco.h"
 #include "pco_builder.h"
+#include "pco_internal.h"
 #include "util/bitscan.h"
 #include "util/bitset.h"
 #include "util/macros.h"
@@ -305,6 +306,62 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
    return true;
 }
 
+/* Let the Volcanic encoder stage a single-use constant directly for the
+ * consuming ALU rather than allocating a TEMP for the move.
+ */
+static bool fold_volcanic_alu_move(struct pco_use *uses, pco_instr *move)
+{
+   if ((move->op != PCO_OP_MOVI32 && move->op != PCO_OP_MBYP) ||
+       !pco_ref_is_ssa(move->dest[0]) || pco_instr_get_rpt(move) > 1 ||
+       pco_instr_get_exec_cnd(move) != PCO_EXEC_CND_E1_ZX ||
+       pco_instr_get_olchk(move) || pco_instr_get_atom(move) ||
+       pco_ref_has_mods_set(move->src[0]))
+      return false;
+
+   struct pco_use *use = &uses[move->dest[0].val];
+   pco_instr *alu = use->instr;
+   if (!alu || alu->parent_block != move->parent_block ||
+       pco_ref_get_bits(*use->psrc) != 32 || pco_ref_get_chans(*use->psrc) != 1)
+      return false;
+
+   unsigned src = use->psrc - alu->src;
+   switch (alu->op) {
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+      if (src >= 2)
+         return false;
+      break;
+   case PCO_OP_IMADD32:
+      if (src >= 3)
+         return false;
+      break;
+   case PCO_OP_LOGICAL:
+      if (src != 1 && src != 3)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   if (pco_instr_get_exec_cnd(alu) != PCO_EXEC_CND_E1_ZX || pco_instr_get_rpt(alu) > 1)
+      return false;
+   pco_ref from = move->src[0];
+   if (move->op == PCO_OP_MBYP) {
+      const pco_data *data = &move->parent_func->parent_shader->data;
+      pco_range push = data->common.push_consts.range;
+      bool adjacent = pco_next_instr(move) == alu;
+      if (!pco_ref_is_reg(from) || pco_ref_get_reg_class(from) != PCO_REG_CLASS_SHARED ||
+          (!adjacent && (from.val < push.start || from.val - push.start >= push.count)))
+         return false;
+   }
+
+   use->psrc->type = from.type;
+   use->psrc->reg_class = from.reg_class;
+   use->psrc->val = from.val;
+   pco_instr_delete(move);
+   return true;
+}
+
 /**
  * \brief Instruction back-propagation pass.
  *
@@ -314,6 +371,8 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
 static inline bool pco_opt_back_prop(pco_shader *shader)
 {
    bool progress = false;
+   const bool volcanic = shader->stage == MESA_SHADER_COMPUTE &&
+      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
    struct pco_use *uses;
    BITSET_WORD *multi_uses;
 
@@ -337,7 +396,10 @@ static inline bool pco_opt_back_prop(pco_shader *shader)
             };
          }
 
-         progress |= try_back_prop_instr(uses, instr);
+         if (volcanic && fold_volcanic_alu_move(uses, instr))
+            progress = true;
+         else
+            progress |= try_back_prop_instr(uses, instr);
       }
 
       ralloc_free(uses);
