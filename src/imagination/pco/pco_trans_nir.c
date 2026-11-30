@@ -4322,12 +4322,19 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
           tctx->shader->data.cs.global_shmem && tctx->pco_ctx->dev_info &&
           tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
           single_slot_workgroup(tctx)) {
-         /* Pass alignment masks to the BIT mask generator. */
-         uint64_t value;
+         /* Round a packed buffer address down to a dword without loading
+          * an all-ones mask through SH and TEMP.
+          */
+         uint64_t mask;
          unsigned i = nir_src_is_const(alu->src[0].src) ? 0 : 1;
-         if (nir_alu_src_comp_get_uint(alu->src[i], 0, &value) &&
-             pco_volcanic_sc_for_low_bit_clear(value) >= 0)
-            src[i] = pco_ref_imm32(value);
+         if (nir_alu_src_comp_get_uint(alu->src[i], 0, &mask) &&
+             mask == 0xfffffffc) {
+            pco_ref high = pco_ref_new_ssa32(tctx->func);
+            pco_ref shift = pco_ref_imm32(2);
+            trans_shift(tctx, nir_op_ushr, high, src[1 - i], shift);
+            instr = trans_shift(tctx, nir_op_ishl, dest, high, shift);
+            break;
+         }
       }
       FALLTHROUGH;
    case nir_op_ior:
