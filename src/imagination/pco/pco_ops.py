@@ -61,6 +61,7 @@ REG_CLASS = enum_type('reg_class', [
    ('pixout', 'po'),
    ('global', 'g'),
    ('slot', 'sl'),
+   ('volcanic_const', 'vsc'),
 ])
 
 IO = enum_type('io', [
@@ -411,6 +412,7 @@ O_FITRP = hw_op('fitrp', [OM_EXEC_CND, OM_END, OM_ITR_MODE, OM_SAT], 1, 4)
 
 O_LD = hw_op('ld', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_LD], 1, 3)
 O_LD_BUFFER = hw_op('ld.buffer', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_LD], 1, 4)
+O_LD_BOUNDED = hw_op('ld.bounded', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_LD], 1, 6)
 O_LD_WGID = hw_op('ld.wgid', OM_ALU_RPT1, 1, 1)
 O_LD_LOCAL = hw_op('ld.local', OM_ALU_RPT1, 1, 2)
 O_ST_LOCAL = hw_op('st.local', OM_ALU_RPT1, 0, 3)

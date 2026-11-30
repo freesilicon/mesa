@@ -104,6 +104,18 @@ opt_volcanic_packed.append((
    ('iadd', ('ishl', a, 1), ('ishl', a, 5)),
 ))
 
+opt_volcanic_packed.append((
+   ('ior@32', ('iand', a, b), ('iand', ('inot', a), 'c')),
+   ('bitfield_select', a, b, 'c'),
+))
+
+# Share the workgroup and lane bases across accesses with different constant
+# displacements. Run after imad formation to retain the common base.
+opt_volcanic_shared_offsets = [
+   (('uadd64_32', a, b, ('imad', 'c', '#d', ('imad', 'e', '#f', '#g'))),
+    ('uadd64_32', a, b, ('iadd', ('imad', 'e', 'f', ('imul', 'c', 'd')), 'g'))),
+]
+
 lower_insert_extract = [
    (('insert_u8', 'a@32', b), ('bitfield_insert', 0, a, ('imul', b, 8), 8)),
    (('insert_u16', 'a@32', b), ('bitfield_insert', 0, a, ('imul', b, 16), 16)),
@@ -155,6 +167,7 @@ def run():
     print('#include "pco_internal.h"')
     print(nir_algebraic.AlgebraicPass('pco_nir_lower_algebraic', lower_algebraic, params=params).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_packed', opt_volcanic_packed).render())
+    print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_shared_offsets', opt_volcanic_shared_offsets).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_lower_algebraic_late', lower_algebraic_late, params=params).render())
 
 def main():

@@ -13,6 +13,7 @@
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
+#include "pco_volcanic_isa.h"
 #include "util/macros.h"
 
 #include <stdbool.h>
@@ -184,26 +185,27 @@ bool pco_rogue_const_reg_val(unsigned idx, uint32_t *val_out)
 bool pco_const_imms(pco_shader *shader)
 {
    bool progress = false;
+   const bool volcanic = shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
 
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func_safe (instr, func) {
          if (instr->op != PCO_OP_MOVI32)
             continue;
 
-         const struct const_reg_def *const_reg_def =
-            constreg_lookup(pco_ref_get_imm(instr->src[0]));
-
-         if (!const_reg_def)
+         uint32_t value = pco_ref_get_imm(instr->src[0]);
+         const struct const_reg_def *const_reg_def = constreg_lookup(value);
+         int sc = volcanic && !const_reg_def ? pco_volcanic_sc_lookup(value) : -1;
+         if (!const_reg_def && sc < 0)
             continue;
 
          pco_builder b =
             pco_builder_create(func, pco_cursor_before_instr(instr));
 
          pco_ref dest = instr->dest[0];
-         pco_ref const_reg =
-            pco_ref_hwreg(const_reg_def->idx, PCO_REG_CLASS_CONST);
+         pco_ref const_reg = sc >= 0 ? pco_ref_hwreg(sc, PCO_REG_CLASS_VOLCANIC_CONST)
+                                    : pco_ref_hwreg(const_reg_def->idx, PCO_REG_CLASS_CONST);
 
-         if (!const_reg_def->flr && !const_reg_def->neg) {
+         if (sc >= 0 || (!const_reg_def->flr && !const_reg_def->neg)) {
             pco_mov(&b, dest, const_reg);
          } else if (!const_reg_def->flr && const_reg_def->neg) {
             pco_fneg(&b, dest, const_reg);

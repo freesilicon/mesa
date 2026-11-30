@@ -3332,6 +3332,10 @@ intrinsic("frag_store_pco", src_comp=[1], indices=[BASE], bit_sizes=[32])
 # dma_ld_pco(address)
 intrinsic("dma_ld_pco", src_comp=[2], dest_comp=0, flags=[CAN_ELIMINATE], bit_sizes=[32])
 
+# load_ssbo_bounded_pco(descriptor, read offset, access offset, exclusive limit)
+intrinsic("load_ssbo_bounded_pco", src_comp=[-1, 1, 1, 1], dest_comp=0,
+          indices=[ACCESS], flags=[CAN_ELIMINATE], bit_sizes=[32])
+
 # dma_st_pco(address_data, emit_idf)
 intrinsic("dma_st_pco", src_comp=[0], indices=[FLAGS], bit_sizes=[32])
 

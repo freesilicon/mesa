@@ -11,6 +11,7 @@
  */
 
 #include "hwdef/volcanic_hw_defs.h"
+#include "pco_volcanic_isa.h"
 #include "nir/nir_builder.h"
 #include "nir/nir_lower_blend.h"
 #include "nir/nir_range_analysis.h"
@@ -693,9 +694,10 @@ static bool vectorize_volcanic_packed_io(unsigned align_mul, unsigned align_offs
    const bool dwords_only = data && *(const bool *)data;
    bool shared = low->intrinsic == nir_intrinsic_load_shared ||
                  low->intrinsic == nir_intrinsic_store_shared;
-   /* Keep tiled compute loads short to limit values live across FMAs. */
+   /* Avoid extending live ranges for shared tiles with strided loads. */
    unsigned max_bits = low->intrinsic == nir_intrinsic_load_shared &&
-                       !(nir_intrinsic_access(low) & ACCESS_COHERENT) ? 64 : 128;
+                       !(nir_intrinsic_access(low) & ACCESS_COHERENT) &&
+                       nir_combined_align(align_mul, align_offset) < 16 ? 64 : 128;
    return hole_size == 0 && nir_combined_align(align_mul, align_offset) >= 4 &&
           ((!dwords_only && bit_size == 16) || (shared && bit_size == 32)) &&
           bit_size * num_components <= max_bits;
@@ -1262,43 +1264,68 @@ void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer)
 }
 
 static bool
-lower_volcanic_sdot_4x8_instr(nir_builder *b, nir_alu_instr *alu, UNUSED void *cb_data)
+lower_volcanic_sdot_4x8_instr(nir_builder *b, nir_alu_instr *alu)
 {
    if (alu->op != nir_op_sdot_4x8_iadd)
       return false;
 
-   b->cursor = nir_before_instr(&alu->instr);
-   nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
-   nir_def *bv = nir_ssa_for_alu_src(b, alu, 1);
-   nir_def *acc = nir_ssa_for_alu_src(b, alu, 2);
+   if (nir_def_is_unused(&alu->def)) {
+      nir_instr_remove(&alu->instr);
+      return true;
+   }
 
-   /* Volcanic hardware DOT8 executes unsigned 4x8-bit dot-accumulate
-    * (U8 x U8 + U32). Bias both signed byte vectors by +128 (XOR 0x80808080)
-    * and subtract the per-operand 128*sum(u_i) and 128*sum(v_i) terms
-    * computed via DOT8(..., 0x80808080, 0) so CSE hoists both across
-    * outer-product tiles:
-    *   sum((a_i+128)*(b_i+128)) + acc - 128*sum(a_i+128) - 128*sum(b_i+128) + 65536
-    *   = sum(a_i*b_i) + acc (exact modulo 2^32).
+   nir_alu_instr *chain[16] = { alu };
+   unsigned count = 1;
+   if (alu->def.num_components == 1) {
+      while (count < ARRAY_SIZE(chain)) {
+         nir_def *acc = chain[count - 1]->src[2].src.ssa;
+         nir_instr *producer = nir_def_instr(acc);
+         if (acc->num_components != 1 || !list_is_singular(&acc->uses) ||
+             producer->block != alu->instr.block || producer->type != nir_instr_type_alu ||
+             nir_instr_as_alu(producer)->op != nir_op_sdot_4x8_iadd)
+            break;
+         chain[count++] = nir_instr_as_alu(producer);
+      }
+   }
+
+   b->cursor = nir_before_instr(&alu->instr);
+   /* With u = a + 128 and v = b + 128 per byte, the signed dot is
+    * dot(u, v) - 128 * sum(u) - 128 * sum(v) + 65536, modulo 2^32.
+    * Keep the two operand corrections separate across the chain so CSE
+    * can share them between rows and columns of an outer-product tile.
     */
    nir_def *bias_mask = nir_imm_int(b, 0x80808080U);
-   nir_def *zero = nir_imm_int(b, 0U);
-   nir_def *u = nir_ixor(b, a, bias_mask);
-   nir_def *v = nir_ixor(b, bv, bias_mask);
-   nir_def *su = nir_udot_4x8_uadd(b, u, bias_mask, zero);
-   nir_def *sv = nir_udot_4x8_uadd(b, v, bias_mask, zero);
-   nir_def *dot_uv = nir_udot_4x8_uadd(b, u, v, acc);
-   nir_def *res = nir_iadd_imm(b, nir_isub(b, nir_isub(b, dot_uv, su), sv), 65536U);
-
-   nir_def_rewrite_uses(&alu->def, res);
-   nir_instr_remove(&alu->instr);
+   nir_def *su = nir_imm_int(b, 0);
+   nir_def *sv = su;
+   nir_def *dot = nir_iadd_imm(b, nir_ssa_for_alu_src(b, chain[count - 1], 2),
+                              count * 65536U);
+   for (unsigned i = count; i-- > 0;) {
+      nir_def *u = nir_ixor(b, nir_ssa_for_alu_src(b, chain[i], 0), bias_mask);
+      nir_def *v = nir_ixor(b, nir_ssa_for_alu_src(b, chain[i], 1), bias_mask);
+      su = nir_udot_4x8_uadd(b, u, bias_mask, su);
+      sv = nir_udot_4x8_uadd(b, v, bias_mask, sv);
+      dot = nir_udot_4x8_uadd(b, u, v, dot);
+   }
+   nir_def_replace(&alu->def, nir_isub(b, nir_isub(b, dot, su), sv));
    return true;
 }
 
 static bool
 pco_nir_lower_volcanic_sdot_4x8(nir_shader *nir)
 {
-   return nir_shader_alu_pass(nir, lower_volcanic_sdot_4x8_instr,
-                              nir_metadata_control_flow, NULL);
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool changed = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_reverse_safe(instr, block) {
+            if (instr->type == nir_instr_type_alu)
+               changed |= lower_volcanic_sdot_4x8_instr(&b, nir_instr_as_alu(instr));
+         }
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
 }
 
 static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
@@ -1336,6 +1363,55 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    return false;
 }
 
+static bool lower_volcanic_bounded_ssbo_load(nir_builder *b,
+                                            nir_intrinsic_instr *intr,
+                                            UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ssbo ||
+       !util_is_power_of_two_nonzero(intr->def.num_components) ||
+       nir_intrinsic_offset_shift(intr) != 0)
+      return false;
+
+   const unsigned align = nir_combined_align(nir_intrinsic_align_mul(intr),
+                                              nir_intrinsic_align_offset(intr));
+   const unsigned bits = intr->def.bit_size;
+   const unsigned bytes = intr->def.num_components * (bits / 8);
+   const bool scalar_half = bits == 16 && bytes == 2 && align >= 2;
+   if (!scalar_half && ((bits != 32 && bits != 16) || align < 4))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *descriptor = intr->src[0].ssa;
+   nir_def *offset = intr->src[1].ssa;
+   nir_def *size = nir_get_ssbo_size(b, 32, descriptor);
+   nir_def *limit;
+   if (align >= bytes) {
+      limit = nir_iand_imm(b, size, -bytes);
+   } else {
+      /* The last valid start is size - bytes. Saturating also suppresses
+       * all reads when the descriptor holds less than one burst.
+       */
+      limit = nir_isub(b, size, nir_umin(b, size, nir_imm_int(b, bytes - 1)));
+   }
+
+   /* Apply the original halfword bound before widening. An aligned dword
+    * containing an in-bounds halfword fits in the page-backed allocation.
+    */
+   nir_def *read_offset = scalar_half && align < 4 ? nir_iand_imm(b, offset, -4) : offset;
+   nir_def *load = nir_load_ssbo_bounded_pco(
+      b, MAX2(1, bytes / 4), descriptor, read_offset, offset, limit,
+      .access = nir_intrinsic_access(intr) & ~ACCESS_CAN_SPECULATE);
+   if (scalar_half) {
+      if (align < 4)
+         load = nir_ushr(b, load, nir_ishl_imm(b, nir_iand_imm(b, offset, 2), 3));
+      load = nir_u2u16(b, load);
+   } else if (bits == 16) {
+      load = nir_bitcast_vector(b, load, 16);
+   }
+   nir_def_replace(&intr->def, load);
+   return true;
+}
+
 /**
  * \brief Returns if shared memory should be spilled according to the threshold.
  *
@@ -1360,11 +1436,10 @@ static inline bool should_spill_shmem(const pco_ctx *ctx, unsigned shared_size)
 
 static bool volcanic_spill_shmem(nir_shader *nir)
 {
-   /* KERNEL8.usc_common_size counts 16-dword (64-byte) units; cap flat-local
-    * shared memory at the 16 KiB per-USC CDM Common Store partition (default
-    * 2048 B matches KMD default cdm_tasks_stride=2048).
+   /* Flat-local MOV can hang CDM. Use cached global memory by default and
+    * cap explicit flat-local tests at the per-USC Common Store partition.
     */
-   const int64_t max_bytes = debug_get_num_option("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES", 2048);
+   const int64_t max_bytes = debug_get_num_option("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES", 0);
    if (nir->info.shared_size > CLAMP(max_bytes, INT64_C(0), INT64_C(16384)))
       return true;
 
@@ -1532,9 +1607,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (is_volcanic) {
-      if (data->common.robust_buffer_access ||
-          (nir->info.stage == MESA_SHADER_COMPUTE &&
-           nir->info.shared_size >= 8192)) {
+      const bool tiled_compute = nir->info.stage == MESA_SHADER_COMPUTE &&
+                                 nir->info.shared_size >= 8192;
+      if (data->common.robust_buffer_access || tiled_compute) {
          /* Tiled compute can fetch beyond the logical matrix dimensions.
           * Guard the original access before widening subword loads to
           * dwords so a halfword at the end of a descriptor stays readable.
@@ -1542,6 +1617,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
           */
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
+         if (tiled_compute && !data->common.robust_buffer_access)
+            NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                     lower_volcanic_bounded_ssbo_load,
+                     nir_metadata_control_flow, NULL);
          NIR_PASS(_, nir, nir_lower_robust_access_predicated, robustness_filter,
                   &data->common);
       }
@@ -1565,6 +1644,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                });
       pco_nir_lower_volcanic_sub32(nir);
       NIR_PASS(_, nir, pco_nir_lower_volcanic_sdot_4x8);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_licm, NULL);
    }
 
    if (!is_volcanic && data->common.robust_buffer_access) {
@@ -1777,7 +1858,7 @@ lower_phi_with_undefs(nir_builder *b, nir_phi_instr *phi, UNUSED void *cb_data)
 }
 
 static bool
-remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
+remat_load_const(nir_builder *b, nir_instr *instr, void *cb_data)
 {
    if (instr->type != nir_instr_type_load_const)
       return false;
@@ -1786,6 +1867,23 @@ remat_load_const(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
 
    if (list_is_singular(&nconst->def.uses))
       return false;
+
+   const bool reuse_pooled = cb_data && *(const bool *)cb_data;
+   if (reuse_pooled && nconst->def.num_components == 1 &&
+       nconst->def.bit_size == 32 &&
+       pco_volcanic_sc_lookup(nconst->value[0].u32) < 0) {
+      unsigned uses = 0;
+      nir_foreach_use(src, &nconst->def) {
+         nir_instr *use = nir_src_use_instr(src);
+         if (use->type == nir_instr_type_alu &&
+             nir_instr_as_alu(use)->op == nir_op_udot_4x8_uadd)
+            return false;
+         if (use->block == instr->block)
+            uses++;
+      }
+      if (uses >= 4)
+         return false;
+   }
 
    nir_foreach_use_safe (src, &nconst->def) {
       nir_instr *use_instr = nir_src_use_instr(src);
@@ -1936,6 +2034,36 @@ static bool sink_volcanic_byte_shift(UNUSED nir_builder *b, nir_alu_instr *alu,
    return nir_instr_move(nir_before_instr(&alu->instr), instr);
 }
 
+static bool separate_volcanic_shared_base(nir_builder *b, nir_alu_instr *addr,
+                                         UNUSED void *data)
+{
+   if (addr->op != nir_op_uadd64_32)
+      return false;
+
+   nir_scalar base = nir_scalar_resolved(addr->src[0].src.ssa, addr->src[0].swizzle[0]);
+   nir_scalar off = nir_scalar_resolved(addr->src[2].src.ssa, addr->src[2].swizzle[0]);
+   if (!nir_scalar_is_intrinsic(base) ||
+       nir_scalar_intrinsic_op(base) != nir_intrinsic_load_shared_base_ptr ||
+       off.def->num_components != 1 || !nir_scalar_is_alu(off) ||
+       nir_scalar_alu_op(off) != nir_op_imad)
+      return false;
+
+   nir_alu_instr *mad = nir_scalar_as_alu(off);
+   uint64_t stride;
+   unsigned c = nir_src_is_const(mad->src[0].src) ? 0 : 1;
+   if (!nir_alu_src_comp_get_uint(mad->src[c], 0, &stride) ||
+       stride != b->shader->info.shared_size)
+      return false;
+
+   b->cursor = nir_before_instr(&addr->instr);
+   nir_def *group = nir_ssa_for_alu_src(b, mad, 1 - c);
+   nir_def *lane = nir_ssa_for_alu_src(b, mad, 2);
+   nir_def *offset = nir_iadd(b, nir_imul_imm(b, group, stride), lane);
+   nir_src_rewrite(&addr->src[2].src, offset);
+   addr->src[2].swizzle[0] = 0;
+   return true;
+}
+
 /**
  * \brief Runs post-processing passes on a NIR shader.
  *
@@ -2019,6 +2147,22 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_cse);
    }
 
+   if (volcanic_compute && data->cs.global_shmem) {
+      bool shared_offsets = false;
+      NIR_PASS(shared_offsets, nir, pco_nir_opt_volcanic_shared_offsets);
+      NIR_PASS(shared_offsets, nir, nir_shader_alu_pass,
+               separate_volcanic_shared_base, nir_metadata_control_flow, NULL);
+      if (shared_offsets) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_licm, NULL);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         if (schedule_buffers)
+            NIR_PASS(_, nir, nir_opt_move, nir_move_alu);
+      }
+   }
+
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_move_vec_src_uses_to_dest, false);
@@ -2032,10 +2176,11 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_trivialize_registers);
 
    if (!internal) {
+      bool reuse_pooled = schedule_buffers;
       nir_shader_instructions_pass(nir,
                                    remat_load_const,
                                    nir_metadata_none,
-                                   NULL);
+                                   &reuse_pooled);
    }
 
    /* Re-index everything. */

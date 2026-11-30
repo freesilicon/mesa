@@ -2436,7 +2436,14 @@ static void test_volcanic_flat_local(pco_ctx *ctx)
                          .write_mask = 0xf, .align_mul = 16);
 
    pco_data data = { 0 };
+   const char *option = "PVR_VOLCANIC_CS_SHMEM_MAX_BYTES";
+   const char *previous = getenv(option);
+   char *saved = previous ? strdup(previous) : NULL;
+   assert(!previous || saved);
+   assert(setenv(option, "2048", 1) == 0);
    pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+   assert((saved ? setenv(option, saved, 1) : unsetenv(option)) == 0);
+   free(saved);
    assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
    assert(!data.cs.global_shmem);
    assert(data.common.uses.barriers);

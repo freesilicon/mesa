@@ -15,6 +15,7 @@
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
+#include "pco_volcanic_isa.h"
 #include "pvr_iface.h"
 #include "util/bitset.h"
 #include "util/list.h"
@@ -1374,7 +1375,9 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
                                     nir_intrinsic_instr *intr,
                                     pco_ref dest,
                                     pco_ref desc_elem_src,
-                                    pco_ref offset_src)
+                                    pco_ref offset_src,
+                                    pco_ref access_offset,
+                                    pco_ref limit)
 {
    const pco_common_data *common = &tctx->shader->data.common;
 
@@ -1433,6 +1436,12 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
       /* Volcanic buffers expose at most 2 GiB, so every in-bounds byte
        * offset fits the signed DMA offset. Keep the SH base out of RA.
        */
+      if (!pco_ref_is_null(limit))
+         return pco_ld_bounded(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
+                               pco_ref_imm8(chans),
+                               pco_ref_hwreg_vec(sh_index, PCO_REG_CLASS_SHARED, 2),
+                               offset_src, access_offset, limit,
+                               .mcu_cache_mode_ld = get_ld_cache_mode(intr));
       return pco_ld_buffer(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
                            pco_ref_imm8(chans),
                            pco_ref_hwreg_vec(sh_index, PCO_REG_CLASS_SHARED, 2),
@@ -1445,6 +1454,10 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    pco_ref addr = pco_ref_new_ssa_addr(tctx->func);
    pco_vec(&tctx->b, addr, ARRAY_SIZE(addr_comps), addr_comps);
 
+   if (!pco_ref_is_null(limit))
+      return pco_ld_bounded(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
+                            pco_ref_imm8(chans), addr, offset_src, access_offset, limit,
+                            .mcu_cache_mode_ld = get_ld_cache_mode(intr));
    return pco_ld(&tctx->b,
                  dest,
                  pco_ref_drc(PCO_DRC_0),
@@ -2859,7 +2872,11 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
 
    case nir_intrinsic_load_ubo:
    case nir_intrinsic_load_ssbo:
-      instr = trans_load_buffer(tctx, intr, dest, src[0], src[1]);
+      instr = trans_load_buffer(tctx, intr, dest, src[0], src[1],
+                                pco_ref_null(), pco_ref_null());
+      break;
+   case nir_intrinsic_load_ssbo_bounded_pco:
+      instr = trans_load_buffer(tctx, intr, dest, src[0], src[1], src[2], src[3]);
       break;
 
    case nir_intrinsic_load_global_2x32:
@@ -4011,6 +4028,15 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
 
    const bool volcanic = tctx->pco_ctx->dev_info &&
                          tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   if (volcanic && (alu->op == nir_op_imul || alu->op == nir_op_imad)) {
+      for (unsigned i = 0; i < 2; i++) {
+         uint64_t value;
+         if (nir_alu_src_comp_get_uint(alu->src[i], 0, &value) &&
+             value <= UINT8_MAX && pco_volcanic_sc_lookup(value) < 0 &&
+             pco_volcanic_sc_lookup_u8(value, NULL, NULL))
+            src[i] = pco_ref_imm32(value);
+      }
+   }
    pco_instr *instr;
    switch (alu->op) {
    case nir_op_fneg:
@@ -4052,7 +4078,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       unsigned f16_srcs = 0;
       if (volcanic && alu->def.num_components == 1 && alu->def.bit_size == 32) {
          /* Keep the f32 accumulator and the original fused operation. */
-         for (unsigned i = 0; i < 2; i++) {
+         for (unsigned i = 0; i < 3; i++) {
             nir_scalar scalar = nir_scalar_resolved(alu->src[i].src.ssa,
                                                      alu->src[i].swizzle[0]);
             if (!nir_scalar_is_alu(scalar) || scalar.def->num_components != 1 ||
@@ -4296,19 +4322,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
           tctx->shader->data.cs.global_shmem && tctx->pco_ctx->dev_info &&
           tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
           single_slot_workgroup(tctx)) {
-         /* Round a packed buffer address down to a dword without loading
-          * an all-ones mask through SH and TEMP.
-          */
-         uint64_t mask;
+         /* Pass alignment masks to the BIT mask generator. */
+         uint64_t value;
          unsigned i = nir_src_is_const(alu->src[0].src) ? 0 : 1;
-         if (nir_alu_src_comp_get_uint(alu->src[i], 0, &mask) &&
-             mask == 0xfffffffc) {
-            pco_ref high = pco_ref_new_ssa32(tctx->func);
-            pco_ref shift = pco_ref_imm32(2);
-            trans_shift(tctx, nir_op_ushr, high, src[1 - i], shift);
-            instr = trans_shift(tctx, nir_op_ishl, dest, high, shift);
-            break;
-         }
+         if (nir_alu_src_comp_get_uint(alu->src[i], 0, &value) &&
+             pco_volcanic_sc_for_low_bit_clear(value) >= 0)
+            src[i] = pco_ref_imm32(value);
       }
       FALLTHROUGH;
    case nir_op_ior:
@@ -4329,6 +4348,27 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    case nir_op_ishl:
    case nir_op_ishr:
    case nir_op_ushr:
+      if (volcanic && alu->op == nir_op_ishr && alu->def.bit_size == 32 &&
+          alu->def.num_components == 1) {
+         uint64_t amount;
+         if (nir_alu_src_comp_get_uint(alu->src[1], 0, &amount) && amount == 24) {
+            nir_scalar word = nir_scalar_resolved(alu->src[0].src.ssa,
+                                                 alu->src[0].swizzle[0]);
+            unsigned bit = 24;
+            if (word.def->num_components == 1 && nir_scalar_is_alu(word) &&
+                nir_scalar_alu_op(word) == nir_op_ishl) {
+               nir_alu_instr *shift = nir_scalar_as_alu(word);
+               if (nir_alu_src_comp_get_uint(shift->src[1], 0, &amount) &&
+                   amount <= 24 && !(amount % 8)) {
+                  src[0] = pco_ref_nir_alu_src_t(shift, 0, tctx);
+                  bit -= amount;
+               }
+            }
+            instr = pco_ibfe(&tctx->b, dest, src[0],
+                             pco_ref_imm32(bit), pco_ref_imm32(8));
+            break;
+         }
+      }
       instr = trans_shift(tctx, alu->op, dest, src[0], src[1]);
       break;
 
@@ -4353,6 +4393,11 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       instr = pco_bcsel(&tctx->b, dest, src[2], bfe, pco_zero);
       break;
    }
+
+   case nir_op_bitfield_select:
+      assert(volcanic && alu->def.bit_size == 32);
+      instr = pco_bfi(&tctx->b, dest, src[0], src[1], src[2], pco_ref_null());
+      break;
 
    case nir_op_bitfield_insert: {
       pco_ref bfi = pco_ref_new_ssa32(tctx->func);
