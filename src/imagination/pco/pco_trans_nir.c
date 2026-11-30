@@ -4355,27 +4355,6 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    case nir_op_ishl:
    case nir_op_ishr:
    case nir_op_ushr:
-      if (volcanic && alu->op == nir_op_ishr && alu->def.bit_size == 32 &&
-          alu->def.num_components == 1) {
-         uint64_t amount;
-         if (nir_alu_src_comp_get_uint(alu->src[1], 0, &amount) && amount == 24) {
-            nir_scalar word = nir_scalar_resolved(alu->src[0].src.ssa,
-                                                 alu->src[0].swizzle[0]);
-            unsigned bit = 24;
-            if (word.def->num_components == 1 && nir_scalar_is_alu(word) &&
-                nir_scalar_alu_op(word) == nir_op_ishl) {
-               nir_alu_instr *shift = nir_scalar_as_alu(word);
-               if (nir_alu_src_comp_get_uint(shift->src[1], 0, &amount) &&
-                   amount <= 24 && !(amount % 8)) {
-                  src[0] = pco_ref_nir_alu_src_t(shift, 0, tctx);
-                  bit -= amount;
-               }
-            }
-            instr = pco_ibfe(&tctx->b, dest, src[0],
-                             pco_ref_imm32(bit), pco_ref_imm32(8));
-            break;
-         }
-      }
       instr = trans_shift(tctx, alu->op, dest, src[0], src[1]);
       break;
 

@@ -6758,7 +6758,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       .even_temp_scratch = UINT16_MAX,
       .cached_ld = debug_get_bool_option("PVR_VOLCANIC_CACHED_LD", true),
       .dot8_fw = debug_get_bool_option("PVR_VOLCANIC_DOT8_FW", true),
-      .ibfe_s8 = debug_get_bool_option("PVR_VOLCANIC_IBFE_S8", true),
+      .ibfe_s8 = debug_get_bool_option("PVR_VOLCANIC_IBFE_S8", false),
       .mov_d1 = debug_get_bool_option("PVR_VOLCANIC_MOV_D1", true),
       .single_slot_idf = debug_get_bool_option("PVR_VOLCANIC_SINGLE_SLOT_IDF", false),
       .skip_st_idf = debug_get_bool_option("PVR_VOLCANIC_SKIP_ST_IDF", true),
