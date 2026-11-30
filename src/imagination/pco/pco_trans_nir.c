@@ -4135,7 +4135,7 @@ static pco_instr *trans_pack_half(trans_ctx *tctx, nir_alu_instr *alu, pco_ref d
                         .roundzero = op == nir_op_f2f16_rtz);
 }
 
-static pco_instr *trans_merge_halves(trans_ctx *tctx, nir_alu_instr *alu, pco_ref dst)
+static UNUSED pco_instr *trans_merge_halves(trans_ctx *tctx, nir_alu_instr *alu, pco_ref dst)
 {
    nir_scalar low = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
    nir_scalar high = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1);
@@ -4473,7 +4473,10 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
          unsigned i = nir_src_is_const(alu->src[0].src) ? 0 : 1;
          if (nir_alu_src_comp_get_uint(alu->src[i], 0, &mask) &&
              mask == 0xfffffffc) {
-            instr = pco_align_down(&tctx->b, dest, src[1 - i], pco_ref_imm32(2));
+            pco_ref high = pco_ref_new_ssa32(tctx->func);
+            pco_ref shift = pco_ref_imm32(2);
+            trans_shift(tctx, nir_op_ushr, high, src[1 - i], shift);
+            instr = trans_shift(tctx, nir_op_ishl, dest, high, shift);
             break;
          }
       }
@@ -4486,9 +4489,6 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
             if (instr)
                break;
          }
-         instr = trans_merge_halves(tctx, alu, dest);
-         if (instr)
-            break;
          unsigned i = nir_src_is_const(alu->src[0].src) ? 0 : 1;
          uint64_t value;
          if (nir_alu_src_comp_get_uint(alu->src[i], 0, &value) &&
@@ -4520,9 +4520,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
                                      pco_ref_imm8(3 - amount / 8));
                break;
             }
-            if (debug_get_bool_option("PVR_VOLCANIC_FUSE_BYTE_SHIFTS",
-                                      !fixed && tctx->volcanic_cached_loads &&
-                                      single_slot_workgroup(tctx))) {
+            if (debug_get_bool_option("PVR_VOLCANIC_FUSE_BYTE_SHIFTS", false)) {
                instr = pco_lsl_asr(&tctx->b, dest,
                                    pco_ref_nir_alu_src_t(lsl, 0, tctx),
                                    pco_ref_nir_alu_src_t(lsl, 1, tctx), src[1]);
