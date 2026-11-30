@@ -4057,6 +4057,36 @@ static bool trans_scalar_alu(nir_scalar s, nir_op op)
           nir_scalar_alu_op(s) == op;
 }
 
+/* A signed byte times a widened half is exactly representable in f32
+ * for finite operands. Keep both F32 inputs and the original conversion
+ * rounding mode when folding the pack into the multiply.
+ */
+static nir_alu_instr *trans_half_pack_mul(nir_alu_instr *cast)
+{
+   nir_scalar product = nir_scalar_chase_alu_src(nir_get_scalar(&cast->def, 0), 0);
+   if (!trans_scalar_alu(product, nir_op_fmul) ||
+       !list_is_singular(&product.def->uses))
+      return NULL;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar scale = nir_scalar_chase_alu_src(product, i);
+      nir_scalar weight = nir_scalar_chase_alu_src(product, 1 - i);
+      if (!trans_scalar_alu(scale, nir_op_f2f32) ||
+          nir_scalar_chase_alu_src(scale, 0).def->bit_size != 16 ||
+          !trans_scalar_alu(weight, nir_op_i2f32))
+         continue;
+      nir_scalar byte = nir_scalar_chase_alu_src(weight, 0);
+      if (byte.def->bit_size == 8)
+         return nir_scalar_as_alu(product);
+      if (trans_scalar_alu(byte, nir_op_ishr)) {
+         nir_scalar shift = nir_scalar_chase_alu_src(byte, 1);
+         if (nir_scalar_is_const(shift) && nir_scalar_as_uint(shift) == 24)
+            return nir_scalar_as_alu(product);
+      }
+   }
+   return NULL;
+}
+
 /* Recover the two floating-point sources of the lowered half pack. */
 static pco_instr *trans_pack_half(trans_ctx *tctx, nir_alu_instr *alu, pco_ref dst)
 {
@@ -4088,10 +4118,41 @@ static pco_instr *trans_pack_half(trans_ctx *tctx, nir_alu_instr *alu, pco_ref d
    nir_alu_instr *hi_cast = nir_scalar_as_alu(hi);
    if (lo_cast->src[0].src.ssa->bit_size != 32 || hi_cast->src[0].src.ssa->bit_size != 32)
       return NULL;
+
+   nir_alu_instr *lo_mul = trans_half_pack_mul(lo_cast);
+   nir_alu_instr *hi_mul = trans_half_pack_mul(hi_cast);
+   if (lo_mul && hi_mul)
+      return pco_pack_half_mul(&tctx->b, dst,
+                               pco_ref_nir_alu_src_t(lo_mul, 0, tctx),
+                               pco_ref_nir_alu_src_t(lo_mul, 1, tctx),
+                               pco_ref_nir_alu_src_t(hi_mul, 0, tctx),
+                               pco_ref_nir_alu_src_t(hi_mul, 1, tctx),
+                               .roundzero = op == nir_op_f2f16_rtz);
+
    return pco_pack_half(&tctx->b, dst,
                         pco_ref_nir_alu_src_t(lo_cast, 0, tctx),
                         pco_ref_nir_alu_src_t(hi_cast, 0, tctx),
                         .roundzero = op == nir_op_f2f16_rtz);
+}
+
+static pco_instr *trans_merge_halves(trans_ctx *tctx, nir_alu_instr *alu, pco_ref dst)
+{
+   nir_scalar low = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
+   nir_scalar high = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1);
+   if (trans_scalar_alu(low, nir_op_ishl))
+      SWAP(low, high);
+   if (!trans_scalar_alu(low, nir_op_ushr) || !trans_scalar_alu(high, nir_op_ishl))
+      return NULL;
+
+   nir_scalar right = nir_scalar_chase_alu_src(low, 1);
+   nir_scalar left = nir_scalar_chase_alu_src(high, 1);
+   if (!nir_scalar_is_const(right) || !nir_scalar_is_const(left) ||
+       nir_scalar_as_uint(right) != 16 || nir_scalar_as_uint(left) != 16)
+      return NULL;
+
+   return pco_merge_halves(&tctx->b, dst,
+                           pco_ref_nir_alu_src_t(nir_scalar_as_alu(low), 0, tctx),
+                           pco_ref_nir_alu_src_t(nir_scalar_as_alu(high), 0, tctx));
 }
 
 /**
@@ -4408,17 +4469,11 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
           tctx->shader->data.cs.global_shmem && tctx->pco_ctx->dev_info &&
           tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
           single_slot_workgroup(tctx)) {
-         /* Round a packed buffer address down to a dword without loading
-          * an all-ones mask through SH and TEMP.
-          */
          uint64_t mask;
          unsigned i = nir_src_is_const(alu->src[0].src) ? 0 : 1;
          if (nir_alu_src_comp_get_uint(alu->src[i], 0, &mask) &&
              mask == 0xfffffffc) {
-            pco_ref high = pco_ref_new_ssa32(tctx->func);
-            pco_ref shift = pco_ref_imm32(2);
-            trans_shift(tctx, nir_op_ushr, high, src[1 - i], shift);
-            instr = trans_shift(tctx, nir_op_ishl, dest, high, shift);
+            instr = pco_align_down(&tctx->b, dest, src[1 - i], pco_ref_imm32(2));
             break;
          }
       }
@@ -4431,6 +4486,9 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
             if (instr)
                break;
          }
+         instr = trans_merge_halves(tctx, alu, dest);
+         if (instr)
+            break;
          unsigned i = nir_src_is_const(alu->src[0].src) ? 0 : 1;
          uint64_t value;
          if (nir_alu_src_comp_get_uint(alu->src[i], 0, &value) &&
@@ -4452,34 +4510,31 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       nir_scalar value = nir_scalar_resolved(alu->src[0].src.ssa,
                                             alu->src[0].swizzle[0]);
       uint64_t amount;
-      if (tctx->volcanic_ibfe_s8 && alu->def.num_components == 1 &&
-          alu->def.bit_size == 32 &&
+      if (volcanic && alu->def.num_components == 1 && alu->def.bit_size == 32 &&
           nir_alu_src_comp_get_uint(alu->src[1], 0, &amount) && amount == 24) {
-         pco_ref word = src[0];
-         unsigned byte = 3;
          if (trans_scalar_alu(value, nir_op_ishl)) {
             nir_alu_instr *lsl = nir_scalar_as_alu(value);
-            if (nir_alu_src_comp_get_uint(lsl->src[1], 0, &amount) &&
-                amount <= 24 && amount % 8 == 0) {
-               word = pco_ref_nir_alu_src_t(lsl, 0, tctx);
-               byte -= amount / 8;
+            const bool fixed = nir_alu_src_comp_get_uint(lsl->src[1], 0, &amount);
+            if (tctx->volcanic_ibfe_s8 && fixed && amount <= 24 && amount % 8 == 0) {
+               instr = pco_sext_byte(&tctx->b, dest, pco_ref_nir_alu_src_t(lsl, 0, tctx),
+                                     pco_ref_imm8(3 - amount / 8));
+               break;
+            }
+            if (debug_get_bool_option("PVR_VOLCANIC_FUSE_BYTE_SHIFTS",
+                                      !fixed && tctx->volcanic_cached_loads &&
+                                      single_slot_workgroup(tctx))) {
+               instr = pco_lsl_asr(&tctx->b, dest,
+                                   pco_ref_nir_alu_src_t(lsl, 0, tctx),
+                                   pco_ref_nir_alu_src_t(lsl, 1, tctx), src[1]);
+               break;
             }
          }
-         instr = pco_sext_byte(&tctx->b, dest, word, pco_ref_imm8(byte));
-         break;
+         if (tctx->volcanic_ibfe_s8) {
+            instr = pco_sext_byte(&tctx->b, dest, src[0], pco_ref_imm8(3));
+            break;
+         }
       }
-      if (volcanic && alu->def.num_components == 1 && alu->def.bit_size == 32 &&
-          nir_scalar_is_alu(value) && nir_scalar_alu_op(value) == nir_op_ishl &&
-          value.def->num_components == 1 &&
-          nir_alu_src_comp_get_uint(alu->src[1], 0, &amount) && amount == 24 &&
-          debug_get_bool_option("PVR_VOLCANIC_FUSE_BYTE_SHIFTS", false)) {
-         nir_alu_instr *lsl = nir_scalar_as_alu(value);
-         instr = pco_lsl_asr(&tctx->b, dest,
-                             pco_ref_nir_alu_src_t(lsl, 0, tctx),
-                             pco_ref_nir_alu_src_t(lsl, 1, tctx), src[1]);
-      } else {
-         instr = trans_shift(tctx, alu->op, dest, src[0], src[1]);
-      }
+      instr = trans_shift(tctx, alu->op, dest, src[0], src[1]);
       break;
    }
 
@@ -5080,10 +5135,10 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
          nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 32),
       .volcanic_pack_half = ctx->dev_info &&
          ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-         debug_get_bool_option("PVR_VOLCANIC_PACK_HALF", false),
+         debug_get_bool_option("PVR_VOLCANIC_PACK_HALF", true),
       .volcanic_ibfe_s8 = ctx->dev_info &&
          ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-         debug_get_bool_option("PVR_VOLCANIC_IBFE_S8", false),
+         debug_get_bool_option("PVR_VOLCANIC_IBFE_S8", true),
    };
 
    if (shader->stage == MESA_SHADER_FRAGMENT)

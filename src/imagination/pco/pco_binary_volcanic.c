@@ -4918,29 +4918,34 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       break;
    }
 
-   case PCO_OP_PACK_HALF: {
-      struct pco_volcanic_reg dst, src[2];
+   case PCO_OP_PACK_HALF:
+   case PCO_OP_PACK_HALF_MUL: {
+      const bool mul = instr->op == PCO_OP_PACK_HALF_MUL;
+      const unsigned stride = mul ? 2 : 1;
+      struct pco_volcanic_reg dst, src[4];
       if (!vmap_ref(vc, instr->dest[0], &dst))
          return false;
-      for (unsigned i = 0; i < 2; ++i) {
+      bool overlap[2] = { false, false };
+      for (unsigned i = 0; i < 2 * stride; ++i) {
          if (!vmap_ref(vc, instr->src[i], &src[i]) ||
              !vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &src[i]))
             return false;
+         overlap[i / stride] |= vreg_overlap(dst, 1, src[i], 1);
       }
 
       struct pco_volcanic_reg packed = dst;
       uint32_t slot;
       if ((!vslot_encode(fop_dst0_ranges, ARRAY_SIZE(fop_dst0_ranges), dst, &slot) ||
-           (vreg_overlap(dst, 1, src[0], 1) && vreg_overlap(dst, 1, src[1], 1))) &&
+           (overlap[0] && overlap[1])) &&
           !vemit_alloc_scratch_temp(vc, &packed))
          return false;
 
       /* The destination may reuse a dying source. Convert that half first,
        * before the other partial write changes the source's float bits.
        */
-      unsigned first = vreg_overlap(packed, 1, src[1], 1);
+      unsigned first = vreg_overlap(dst, 1, packed, 1) && overlap[1];
       struct pco_volcanic_fop f = {
-         .op = PCO_VOLCANIC_FOP_FMOV,
+         .op = mul ? PCO_VOLCANIC_FOP_FMUL : PCO_VOLCANIC_FOP_FMOV,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
          .fence_wait = 0U,
@@ -4948,6 +4953,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .dst1 = pco_vreg_none(),
          .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
          .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
          .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
          .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
          .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
@@ -4955,7 +4961,12 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       };
       for (unsigned i = 0; i < 2; ++i) {
          unsigned half = first ^ i;
-         f.src2 = src[half];
+         if (mul) {
+            f.src0 = src[2 * half];
+            f.src1 = src[2 * half + 1];
+         } else {
+            f.src2 = src[half];
+         }
          f.dst0_fmt = half ? PCO_VOLCANIC_FOP_FMT_F16_HI : PCO_VOLCANIC_FOP_FMT_F16_LO;
          f.fence_wait = 0U;
          if (!vemit_fop(vc, f))
@@ -5860,6 +5871,28 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       return vemit_bit(vc, shift);
    }
 
+   case PCO_OP_ALIGN_DOWN: {
+      /* AND the offset with SC(-1) shifted left by the alignment's log2. */
+      struct pco_volcanic_bit b = {
+         .cc = cc,
+         .mask_en = true,
+         .tst_op0 = 2,
+         .src_sel = 2,
+         .sft2_mode = 8,
+         .lut = 0x8888U,
+         .dst1 = pco_vreg_none(),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+      };
+      if (!vmap_ref(vc, instr->dest[0], &b.dst0) ||
+          !vmap_ref(vc, instr->src[0], &b.src0) ||
+          !vemit_const_u32(vc, UINT32_MAX, &b.src1) ||
+          !vmap_ref(vc, instr->src[1], &b.src2) ||
+          !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &b.src0) ||
+          !vemit_bit(vc, b))
+         return false;
+      break;
+   }
+
    case PCO_OP_SHIFT: {
       enum pco_shiftop sop = pco_instr_get_shiftop(instr);
       struct pco_volcanic_reg dst, s0, s1;
@@ -5908,11 +5941,11 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          return false;
 
       /* Hardware Volcanic BIT_LUT16 (0x38) 4-stage pipeline:
-       *  - Pre-LUT in0: mask_en=1, mask_mode=0 (src0) or mask_mode=4 (src1, W1[6]=1)
+       *  - Pre-LUT in0: mask_en=1, mask_mode=0 (src0)
        *  - Pre-LUT in1: src_sel={0:SHFL, 1:REV, 2:LSL, 3:BYPASS},
        *                 val=src[tst_op0>>1], amt=src[sft2_mode>>2]
        *  - Post-LUT shift: sh_c={0:BYPASS, 1:LSL, 2:LSR, 3:ASR, 6:ROL},
-       *                    amt=src[sft1_mode>>2] (sft1_mode=0 -> src0)
+       *                    amt=src[sft1_mode>>2]
        */
       if (sop == PCO_SHIFTOP_LSL) {
          /* Dynamic LSL: 2-dw shipping form (s0=amt, s1=val, tst_op0=2, sft2=0,
@@ -5960,9 +5993,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       default: return false;
       }
 
-      /* Shipping Post-LUT LSR/ASR/ROL (e.g. LSR 2-dw: 0x34600278 0xa5b62840):
-       * s0=amt (sft1_mode=0), s1=val (mask_en=1, mask_mode=4 [W1[6]=1], lut=0xaaaa),
-       * src_sel=3 (BYPASS), tst_op0=0, sft2_mode=0, sh_c=2(LSR)/3(ASR)/6(ROL).
+      /* Route src0 through the LUT and take the shift amount from src1.
        * Note: Volcanic hardware sh_c=2/3 (LSR/ASR) interprets amt[13:8] as an
        * optional bitfield extraction width when non-zero, AND post-LUT shifts
        * (sh_c != 0) must read src0 from TEMP or SC (never INTERNAL i0). Mask
@@ -6014,18 +6045,16 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .use_lut32 = false,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
-         .sft1_mode = 0,
-         .mask_mode = 4,
+         .sft1_mode = 4,
          .mask_en = true,
-         .tst_op0 = 0,
          .src_sel = 3,
          .sft2_mode = 0,
          .lut = 0x0000aaaaU,
          .sh_c = post_sh_c,
          .dst0 = dst,
          .dst1 = pco_vreg_none(),
-         .src0 = s1,
-         .src1 = s0,
+         .src0 = s0,
+         .src1 = s1,
          .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
          .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
       };
@@ -6128,6 +6157,42 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
       };
       if (!vemit_bit(vc, b))
+         return false;
+      break;
+   }
+
+   case PCO_OP_MERGE_HALVES: {
+      /* Select the lower half of src1 and upper half of src2, then rotate
+       * the result by 16 so the two selected halves trade places.
+       */
+      struct pco_volcanic_bit b = {
+         .cc = cc,
+         .mask_en = true,
+         .tst_op0 = 2,
+         .src_sel = 3,
+         .lut = 0xd8d8U,
+         .sh_c = 6,
+         .sft1_mode = 12,
+         .dst1 = pco_vreg_none(),
+      };
+      struct pco_volcanic_reg amount;
+      if (!vmap_ref(vc, instr->dest[0], &b.dst0) ||
+          !vemit_const_u32(vc, 0xffffU, &b.src0) ||
+          !vmap_ref(vc, instr->src[1], &b.src1) ||
+          !vmap_ref(vc, instr->src[0], &b.src2) ||
+          !vemit_const_u32(vc, 16, &amount) ||
+          !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &b.src1) ||
+          !vemit_stage_src(vc, cc, bit_src2_ranges, ARRAY_SIZE(bit_src2_ranges), &b.src2))
+         return false;
+      if (b.dst0.bank == PCO_VOLCANIC_BANK_TEMP && b.src1.bank == PCO_VOLCANIC_BANK_SH) {
+         struct pco_volcanic_reg src = vemit_pick_scratch_int(b.src2, pco_vreg_none());
+         if (!vemit_sh_to_int(vc, cc, src, b.src1))
+            return false;
+         b.src1 = src;
+      }
+      b.src3 = vemit_pick_scratch_int(b.src1, b.src2);
+      if (!vemit_reg_copy(vc, cc, b.src3, amount, false, false, false) ||
+          !vemit_bit(vc, b))
          return false;
       break;
    }

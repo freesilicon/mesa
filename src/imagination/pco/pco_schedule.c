@@ -21,13 +21,14 @@ static bool is_tile_load(const pco_instr *instr, unsigned sh_base)
 {
    return instr && instr->op == PCO_OP_LD_BUFFER &&
           pco_instr_get_mcu_cache_mode_ld(instr) == PCO_MCU_CACHE_MODE_LD_NORMAL &&
-          pco_ref_get_imm(instr->src[1]) == 2 &&
+          (pco_ref_get_imm(instr->src[1]) == 2 ||
+           pco_ref_get_imm(instr->src[1]) == 4) &&
           pco_ref_is_reg(instr->src[2]) &&
           pco_ref_get_reg_class(instr->src[2]) == PCO_REG_CLASS_SHARED &&
           instr->src[2].val == sh_base;
 }
 
-static bool keep_tile_load_offsets(pco_shader *shader)
+static bool keep_tile_load_offsets(pco_shader *shader, unsigned width)
 {
    bool progress = false;
    unsigned sh_base = shader->data.cs.shmem.start;
@@ -41,7 +42,7 @@ static bool keep_tile_load_offsets(pco_shader *shader)
             pco_instr *loads[5] = { instr };
             unsigned count = 1;
             for (pco_instr *next = pco_next_instr(instr);
-                 next && next->parent_block == block && count < ARRAY_SIZE(loads);
+                 next && next->parent_block == block && count < width;
                  next = pco_next_instr(next)) {
                if (next->op == PCO_OP_COMP)
                   continue;
@@ -75,12 +76,16 @@ bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
    pco_builder b;
+   unsigned width = shader->data.volcanic.dma_batch_width ?: 5;
+   /* At width two, let the encoder check whether the allocator left
+    * the two addresses independent without retaining extra TEMPs.
+    */
    if (shader->stage == MESA_SHADER_COMPUTE && shader->data.cs.global_shmem &&
        shader->data.cs.shmem.count &&
        shader->nir->info.shared_size < 8192 &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-       debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
-      progress |= keep_tile_load_offsets(shader);
+       width > 2 && debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
+      progress |= keep_tile_load_offsets(shader, width);
 
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func_safe (instr, func) {

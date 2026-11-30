@@ -258,6 +258,11 @@ typedef struct _pco_data {
    };
 
    pco_common_data common;
+   struct {
+      unsigned dma_batch_width; /**< Zero selects the default width. */
+      unsigned shared_load_pairs; /**< Maximum lookahead for widening shared reads. */
+      bool quiet;
+   } volcanic;
 } pco_data;
 
 /** PCO precompiled shader data. */

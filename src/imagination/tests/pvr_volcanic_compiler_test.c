@@ -3095,11 +3095,8 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
       ralloc_free(b.shader);
    }
 
-   /* 2c. PCO_OP_SHIFT (SHR -> shipping 2-dw BIT_LUT16 0x38 Post-LUT LSR):
-    *     first verify exact shipping bit-vector 0x34600278 0xa5b62840, then
-    *     verify compiled vi0 >> 7 uses mask_en=1, mask_mode=4, lut=0xaaaa,
-    *     src_sel=3, sft1_mode=0, tst_op0=0, sft2_mode=0, sh_c=2, src0=sc59(7),
-    *     src1=vi0, and ZERO BIT_LUT32 (0x06) instructions.
+   /* 2c. Check the legacy 2-dword LSR packet and the compiler's mask-mode-zero
+    * BIT_LUT16 form for vi0 >> 7.
     */
    {
       struct pco_volcanic_bit lsr_ref = {
@@ -3155,6 +3152,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
             struct pco_volcanic_bit bit_dec;
             assert(pco_volcanic_decode_bit(words + off, num_dw - off, &bit_dec, NULL));
             assert(!bit_dec.use_lut32 && (bit_dec.src_sel == 2U || bit_dec.src_sel == 3U));
+            assert(bit_dec.mask_mode != 4U);
             if (bit_dec.dst0.bank == PCO_VOLCANIC_BANK_TEMP) {
                assert(bit_dec.src0.bank != PCO_VOLCANIC_BANK_SH &&
                       bit_dec.src1.bank != PCO_VOLCANIC_BANK_SH);
@@ -3162,11 +3160,11 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
             if (bit_dec.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL)
                assert(bit_dec.dst0.index <= 1U);
             if (bit_dec.sh_c == 2U && bit_dec.src_sel == 3U &&
-                bit_dec.mask_en && bit_dec.mask_mode == 4U &&
-                bit_dec.sft1_mode == 0U && bit_dec.sft2_mode == 0U &&
+                bit_dec.mask_en && bit_dec.mask_mode == 0U &&
+                bit_dec.sft1_mode == 4U && bit_dec.sft2_mode == 0U &&
                 bit_dec.tst_op0 == 0U && bit_dec.lut == 0x0000aaaaU) {
-               assert(len == 2U);
-               assert(bit_dec.src0.bank == PCO_VOLCANIC_BANK_SC && bit_dec.src0.index == 59U);
+               assert(len == 4U);
+               assert(bit_dec.src1.bank == PCO_VOLCANIC_BANK_SC && bit_dec.src1.index == 59U);
                saw_valid_lsr = true;
             }
           } else if (fam == PCO_VOLCANIC_FAM_CTRL) {

@@ -244,6 +244,120 @@ static uint32_t pvr_volcanic_count_nir_instrs(const nir_shader *nir)
    return count;
 }
 
+static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
+                                               nir_shader *nir,
+                                               pco_data data,
+                                               struct vk_pipeline_layout *layout,
+                                               void *mem_ctx)
+{
+   pco_postprocess_nir(ctx, nir, &data);
+   pvr_volcanic_setup_compute_data(&data, nir, layout);
+   pco_shader *shader = pco_trans_nir(ctx, nir, &data, mem_ctx);
+   if (shader) {
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+   }
+   return shader;
+}
+
+static unsigned pvr_volcanic_compute_waves(const struct pvr_device *device,
+                                          pco_shader *shader)
+{
+   if (!shader || pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK)
+      return 0;
+
+   const pco_common_data *data = &pco_shader_data(shader)->common;
+   unsigned vtxins = MAX2(data->vtxins, MAX2(1U, device->volcanic.min_vtxins));
+   if (data->sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count)
+      vtxins = MAX2(vtxins, 4U);
+   /* DXT-48-1536 with the default CDM task stride. Both allocations use
+    * two dwords per region and are rounded independently by the CDM.
+    */
+   return 189U / (DIV_ROUND_UP(data->temps, 2U) + DIV_ROUND_UP(vtxins, 2U));
+}
+
+static pco_shader *pvr_volcanic_compile_scheduled_compute(
+   struct pvr_device *device,
+   nir_shader **nir,
+   pco_data data,
+   struct vk_pipeline_layout *layout,
+   void *mem_ctx)
+{
+   pco_ctx *ctx = device->pdevice->pco_ctx;
+   const struct pvr_device_ident *ident = &device->pdevice->dev_info.ident;
+   if (ident->device_id != 0x71244812 || !data.cs.global_shmem ||
+       !(*nir)->info.shared_size ||
+       (*nir)->info.shared_size >= 8192 ||
+       !debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
+      return pvr_volcanic_compile_compute(ctx, *nir, data, layout, mem_ctx);
+
+   /* The encoder may use extra scratch registers. Compare finalized TEMP
+    * counts so neither load grouping nor keeping DMA offsets live can
+    * reduce the number of resident waves.
+    */
+   data.volcanic.quiet = true;
+   data.volcanic.dma_batch_width = 1;
+   nir_shader *best_nir = nir_shader_clone(mem_ctx, *nir);
+   pco_shader *best = pvr_volcanic_compile_compute(ctx, best_nir, data, layout, mem_ctx);
+   unsigned waves = pvr_volcanic_compute_waves(device, best);
+   unsigned width = 1;
+   const unsigned widths[] = { 5, 3, 2 };
+   for (unsigned i = 0; i < ARRAY_SIZE(widths); ++i) {
+      data.volcanic.dma_batch_width = widths[i];
+      nir_shader *candidate_nir = nir_shader_clone(mem_ctx, *nir);
+      pco_shader *candidate =
+         pvr_volcanic_compile_compute(ctx, candidate_nir, data, layout, mem_ctx);
+      unsigned candidate_waves = pvr_volcanic_compute_waves(device, candidate);
+      if (candidate_waves && candidate_waves >= waves) {
+         ralloc_free(best);
+         ralloc_free(best_nir);
+         best = candidate;
+         best_nir = candidate_nir;
+         width = widths[i];
+         waves = candidate_waves;
+         break;
+      }
+      ralloc_free(candidate);
+      ralloc_free(candidate_nir);
+   }
+
+   data.volcanic.dma_batch_width = 1;
+   unsigned best_pairs = 0;
+   /* Widen shared reads in the schedule without address retention. Admit
+    * a smaller binary only when it still fits the seven-wave budget.
+    */
+   for (unsigned pairs = 2; pairs && waves >= 7; --pairs) {
+      data.volcanic.shared_load_pairs = pairs;
+      nir_shader *wide_nir = nir_shader_clone(mem_ctx, *nir);
+      pco_shader *wide = pvr_volcanic_compile_compute(ctx, wide_nir, data, layout, mem_ctx);
+      unsigned wide_waves = pvr_volcanic_compute_waves(device, wide);
+      if (wide_waves >= 7 && pco_shader_binary_size(wide) < pco_shader_binary_size(best)) {
+         ralloc_free(best);
+         ralloc_free(best_nir);
+         best = wide;
+         best_nir = wide_nir;
+         best_pairs = pairs;
+         break;
+      }
+      ralloc_free(wide);
+      ralloc_free(wide_nir);
+   }
+
+   /* Keep the normal compiler dumps tied to the selected schedule. */
+   if (getenv("PCO_DEBUG_PRINT")) {
+      ralloc_free(best);
+      ralloc_free(best_nir);
+      data.volcanic.quiet = false;
+      data.volcanic.dma_batch_width = best_pairs ? 1 : width;
+      data.volcanic.shared_load_pairs = best_pairs;
+      return pvr_volcanic_compile_compute(ctx, *nir, data, layout, mem_ctx);
+   }
+
+   ralloc_free(*nir);
+   *nir = best_nir;
+   return best;
+}
+
 static VkResult pvr_volcanic_compile_stage_nir(
    struct pvr_device *device,
    VkPipelineCreateFlags2KHR flags,
@@ -279,12 +393,8 @@ static VkResult pvr_volcanic_compile_stage_nir(
 
    if (stage_info->stage == VK_SHADER_STAGE_COMPUTE_BIT) {
       pco_lower_nir(ctx, nir, &data);
-      pco_postprocess_nir(ctx, nir, &data);
-      pvr_volcanic_setup_compute_data(&data, nir, layout);
-      shader = pco_trans_nir(ctx, nir, &data, mem_ctx);
+      shader = pvr_volcanic_compile_scheduled_compute(device, &nir, data, layout, mem_ctx);
       if (shader) {
-         pco_process_ir(ctx, shader);
-         pco_encode_ir(ctx, shader);
          *encode_status_out = pco_shader_encode_status(shader);
          assert(pco_shader_binary_size(shader) == 0U ||
                 *encode_status_out == PCO_ENCODE_STATUS_OK);

@@ -1714,6 +1714,9 @@ static inline bool pco_should_print_nir(nir_shader *nir)
 
 static inline bool pco_should_print_shader(pco_shader *shader)
 {
+   if (shader->data.volcanic.quiet)
+      return false;
+
    if (shader->is_internal && !PCO_DEBUG_PRINT(INTERNAL))
       return false;
 
@@ -1729,7 +1732,7 @@ static inline bool pco_should_print_shader(pco_shader *shader)
 
 static inline bool pco_should_print_shader_pass(pco_shader *shader)
 {
-   if (!PCO_DEBUG_PRINT(PASSES))
+   if (shader->data.volcanic.quiet || !PCO_DEBUG_PRINT(PASSES))
       return false;
 
    if (shader->is_internal && !PCO_DEBUG_PRINT(INTERNAL))
@@ -1747,7 +1750,7 @@ static inline bool pco_should_print_shader_pass(pco_shader *shader)
 
 static inline bool pco_should_print_binary(pco_shader *shader)
 {
-   if (!PCO_DEBUG_PRINT(BINARY))
+   if (shader->data.volcanic.quiet || !PCO_DEBUG_PRINT(BINARY))
       return false;
 
    if (shader->is_internal && !PCO_DEBUG_PRINT(INTERNAL))
@@ -1765,7 +1768,7 @@ static inline bool pco_should_print_binary(pco_shader *shader)
 
 static inline bool pco_should_print_stats(pco_shader *shader)
 {
-   if (!PCO_DEBUG_PRINT(STATS))
+   if (shader->data.volcanic.quiet || !PCO_DEBUG_PRINT(STATS))
       return false;
 
    if (shader->is_internal && !PCO_DEBUG_PRINT(INTERNAL))
