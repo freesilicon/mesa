@@ -169,7 +169,7 @@ bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
    if (shader->data.volcanic.stream_shared_loads &&
-       shader->data.volcanic.stream_row_pairs)
+       shader->data.volcanic.stream_row_pairs && pco_volcanic_wf_tail_enabled())
       progress |= schedule_volcanic_fmad_seeds(shader);
    pco_builder b;
    unsigned width = shader->data.volcanic.dma_batch_width ?: 5;

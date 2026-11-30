@@ -2565,7 +2565,8 @@ static bool collect_volcanic_tile_instr(nir_src *src, void *data)
  */
 static bool stream_volcanic_tile(nir_instr *first, nir_instr **end,
                                 BITSET_WORD *scheduled, unsigned words,
-                                unsigned rows_per_group, bool legacy)
+                                unsigned rows_per_group, bool legacy,
+                                bool batch_row_addresses)
 {
    struct volcanic_tile_order tile = { .first = first, .scheduled = scheduled };
    nir_instr *rows[4] = { NULL }, *cols[2] = { NULL };
@@ -2622,7 +2623,7 @@ static bool stream_volcanic_tile(nir_instr *first, nir_instr **end,
    memset(scheduled, 0, words * sizeof(*scheduled));
    util_dynarray_init(&tile.instrs, NULL);
    bool valid = true;
-   if (!legacy && rows_per_group == 2) {
+   if (batch_row_addresses) {
       /* Prepare all four addresses before issuing the first batch. */
       for (unsigned j = 0; valid && j < ncols; j++)
          valid = nir_foreach_src(cols[j], collect_volcanic_tile_instr, &tile);
@@ -2638,7 +2639,7 @@ static bool stream_volcanic_tile(nir_instr *first, nir_instr **end,
                valid = plan_volcanic_tile_instr(fmas[i][j][k], &tile);
          }
       } else {
-         if (rows_per_group == 2) {
+         if (batch_row_addresses) {
             for (unsigned r = i; valid && r < i + rows_per_group; r++)
                valid = nir_foreach_src(rows[r], collect_volcanic_tile_instr, &tile);
             for (unsigned r = i; valid && r < i + rows_per_group; r++)
@@ -2666,6 +2667,7 @@ static bool stream_volcanic_tile(nir_instr *first, nir_instr **end,
 static bool stream_volcanic_shared_loads(nir_shader *nir, bool row_pairs, bool legacy)
 {
    bool progress = false;
+   const bool batch_row_addresses = row_pairs && !legacy && pco_volcanic_wf_tail_enabled();
    nir_foreach_function_impl (impl, nir) {
       unsigned words = BITSET_WORDS(nir_index_instrs(impl));
       BITSET_WORD *scheduled = malloc(words * sizeof(*scheduled));
@@ -2680,7 +2682,8 @@ static bool stream_volcanic_shared_loads(nir_shader *nir, bool row_pairs, bool l
                 nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_load_global_2x32)
                continue;
             nir_instr *end = NULL;
-            if (stream_volcanic_tile(instr, &end, scheduled, words, row_pairs ? 2 : 1, legacy)) {
+            if (stream_volcanic_tile(instr, &end, scheduled, words, row_pairs ? 2 : 1,
+                                     legacy, batch_row_addresses)) {
                next = end;
                changed = true;
             }

@@ -540,9 +540,10 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
       }
       data.volcanic.batch_staging_loads = true;
       const unsigned stream_widths[] = { 4, 2, 1 };
+      const unsigned first = pco_shader_data(best.shader)->volcanic.uses_wait_scoreboard ? 0 : 1;
       for (unsigned rows = 2; rows > 0; rows--) {
          data.volcanic.stream_row_pairs = rows == 2;
-         for (unsigned i = 0; i < ARRAY_SIZE(stream_widths); i++) {
+         for (unsigned i = first; i < ARRAY_SIZE(stream_widths); i++) {
             data.volcanic.dma_batch_width = stream_widths[i];
             if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, &best))
                break;

@@ -7604,6 +7604,12 @@ static bool vemit_chain_block_wait(struct vemit_ctx *vc, pco_block *block)
 }
 
 
+bool pco_volcanic_wf_tail_enabled(void)
+{
+   const char *mode = getenv("PVR_VOLCANIC_WF_MODE");
+   return !mode || strcmp(mode, "tail") == 0;
+}
+
 bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
 {
    assert(!shader->is_grouped);
@@ -7628,7 +7634,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       .skip_st_idf = debug_get_bool_option("PVR_VOLCANIC_SKIP_ST_IDF", true),
    };
    const char *wf_mode = getenv("PVR_VOLCANIC_WF_MODE");
-   vc.wf_tail_enabled = !wf_mode || strcmp(wf_mode, "tail") == 0;
+   vc.wf_tail_enabled = pco_volcanic_wf_tail_enabled();
    /* The three former multi modes now all use the silicon counter limit. */
    vc.wf_batch_limit = vc.wf_tail_enabled ||
       (wf_mode && (!strcmp(wf_mode, "multi1") || !strcmp(wf_mode, "multi3") ||
