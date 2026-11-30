@@ -2201,6 +2201,8 @@ struct vemit_ctx {
    bool dma_ld_alt;
    bool dma_ld_batch;
    bool batch_xyz;
+   bool iadd_u8;
+   unsigned dma_batch_max_bytes;
    bool dot8_fw;
    bool skip_st_idf;
    bool single_slot_idf;
@@ -2610,11 +2612,14 @@ static void vemit_batch_load(struct vemit_ctx *vc, const struct pco_volcanic_dma
 {
    if (vc->ld_batch_count == ARRAY_SIZE(vc->ld_batch) || ld->burst_bytes.index == 12U)
       vc->ld_batch_count = 0;
+   unsigned batch_bytes = ld->burst_bytes.index;
    for (unsigned i = 0; i < vc->ld_batch_count; ++i) {
       const struct pco_volcanic_dma *prev = &vc->ld_batch[i];
       unsigned count = vdma_ld_dwords(ld);
       unsigned prev_count = vdma_ld_dwords(prev);
+      batch_bytes += prev->burst_bytes.index;
       if (prev->cc != ld->cc ||
+          (vc->dma_batch_max_bytes && batch_bytes > vc->dma_batch_max_bytes) ||
           vreg_overlap(prev->dst, prev_count, ld->dst, count) ||
           vdma_ld_reads_overlap(prev, ld->dst, count) ||
           vdma_ld_reads_overlap(ld, prev->dst, prev_count)) {
@@ -4816,21 +4821,23 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
                               struct pco_volcanic_reg dst,
                               pco_ref a, pco_ref b)
 {
-   pco_ref src[2] = { a, b };
-   for (unsigned i = 0; i < 2; i++) {
-      pco_ref imm = src[i], other = src[1 - i];
-      if (dst.bank != PCO_VOLCANIC_BANK_TEMP || imm.neg || imm.abs ||
-          !pco_ref_is_imm(imm) || !pco_ref_is_temp(other))
-         continue;
+   if (vc->iadd_u8) {
+      pco_ref src[2] = { a, b };
+      for (unsigned i = 0; i < 2; i++) {
+         pco_ref imm = src[i], other = src[1 - i];
+         if (dst.bank != PCO_VOLCANIC_BANK_TEMP || imm.neg || imm.abs ||
+             !pco_ref_is_imm(imm) || !pco_ref_is_temp(other))
+            continue;
 
-      uint32_t val = pco_ref_get_imm(imm);
-      uint16_t sc;
-      uint8_t elem;
-      if (pco_volcanic_sc_lookup(val) < 0 &&
-          pco_volcanic_sc_lookup_u8(val, &sc, &elem)) {
-         struct pco_volcanic_reg r;
-         return vmap_ref(vc, other, &r) &&
-                vemit_int_add_sc_byte(vc, cc, fmt, dst, r, other.neg, other.abs, sc, elem);
+         uint32_t val = pco_ref_get_imm(imm);
+         uint16_t sc;
+         uint8_t elem;
+         if (pco_volcanic_sc_lookup(val) < 0 &&
+             pco_volcanic_sc_lookup_u8(val, &sc, &elem)) {
+            struct pco_volcanic_reg r;
+            return vmap_ref(vc, other, &r) &&
+                   vemit_int_add_sc_byte(vc, cc, fmt, dst, r, other.neg, other.abs, sc, elem);
+         }
       }
    }
 
@@ -7170,6 +7177,8 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       .dma_ld_alt = debug_get_bool_option("PVR_VOLCANIC_DMA_LD_ALT", false),
       .dma_ld_batch = debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true),
       .batch_xyz = debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", false),
+      .iadd_u8 = debug_get_bool_option("PVR_VOLCANIC_IADD_U8", false),
+      .dma_batch_max_bytes = (unsigned)debug_get_num_option("PVR_VOLCANIC_DMA_BATCH_MAX_BYTES", 0),
       .dot8_fw = debug_get_bool_option("PVR_VOLCANIC_DOT8_FW", true),
       .single_slot_idf = debug_get_bool_option("PVR_VOLCANIC_SINGLE_SLOT_IDF", false),
       .skip_st_idf = debug_get_bool_option("PVR_VOLCANIC_SKIP_ST_IDF", true),

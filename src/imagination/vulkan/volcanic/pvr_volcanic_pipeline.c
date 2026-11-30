@@ -382,7 +382,7 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
              mask == 7)
             break;
       }
-   } else if (best.waves >= 6) {
+   } else if (best.waves >= 6 && debug_get_bool_option("PVR_VOLCANIC_WIDE_SHMEM", true)) {
       /* Tile reads on small grids benefit from wider bursts even at six
        * resident waves. Try less lookahead when the live data is too large.
        */
