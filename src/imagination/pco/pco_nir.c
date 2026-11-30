@@ -2247,7 +2247,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          if (schedule_buffers)
             NIR_PASS(_, nir, nir_opt_move, nir_move_alu);
       }
-      if (schedule_buffers) {
+      if (schedule_buffers && nir->info.shared_size < 8192) {
          NIR_PASS(_, nir, sink_volcanic_tile_reads);
          NIR_PASS(_, nir, nir_opt_move, move_options);
       }

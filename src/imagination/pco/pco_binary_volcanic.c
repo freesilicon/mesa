@@ -2194,6 +2194,8 @@ struct vemit_ctx {
    uint16_t even_temp_scratch; /* Quad-aligned TEMP pair, if used. */
    uint8_t func_dma_st_wait_mask; /* Wait-Fence (1=W0, 2=W1) for CTRL.END after DMA.ST */
    bool cached_ld;
+   bool ld_coherent;
+   bool st_cached;
    bool dma_ld_alt;
    bool dot8_fw;
    bool skip_st_idf;
@@ -6105,7 +6107,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .sf = (uint8_t)(1U + (drc & 1U)),
          .fence_set = (uint8_t)(1U << (drc & 1U)),
          .cache_bypass = bypass || !vc->cached_ld,
-         .cache_coherent = true,
+         .cache_coherent = vc->ld_coherent,
          .data = pco_vreg_none(),
          .index = pco_vreg_none(),
          .addr_base = addr,
@@ -6163,8 +6165,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          /* Volcanic SF=4/5 sets Wait-Fence 0/1; fence_set is desched-wait (0). */
          .sf = (uint8_t)(4U + (drc & 1U)),
          .fence_set = 0U,
-         .cache_bypass = !local,
-         .cache_coherent = true,
+         .cache_bypass = !(local || vc->st_cached),
+         .cache_coherent = vc->ld_coherent || !vc->st_cached,
          .data = data,
          .index = pco_vreg_none(),
          .addr_base = addr,
@@ -6837,6 +6839,8 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       .scratch_temp_base = UINT16_MAX,
       .even_temp_scratch = UINT16_MAX,
       .cached_ld = debug_get_bool_option("PVR_VOLCANIC_CACHED_LD", true),
+      .ld_coherent = debug_get_bool_option("PVR_VOLCANIC_LD_COHERENT", true),
+      .st_cached = debug_get_bool_option("PVR_VOLCANIC_ST_CACHED", false),
       .dma_ld_alt = debug_get_bool_option("PVR_VOLCANIC_DMA_LD_ALT", false),
       .dot8_fw = debug_get_bool_option("PVR_VOLCANIC_DOT8_FW", true),
       .single_slot_idf = debug_get_bool_option("PVR_VOLCANIC_SINGLE_SLOT_IDF", false),
