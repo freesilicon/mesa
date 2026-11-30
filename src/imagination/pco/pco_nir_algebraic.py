@@ -39,6 +39,13 @@ lower_ftrunc = [
 
 lower_algebraic.extend(lower_ftrunc)
 
+# Vectorizing adjacent memory accesses can split a dword into halfwords
+# before rebuilding the original value.
+lower_algebraic.append((
+   ('ior', ('u2u32', ('u2u16', 'a@32')), ('iand', a, 0xffff0000)),
+   a,
+))
+
 # Bring the constant byte displacement outside dword alignment. Adjacent
 # packed fields then have a common base for load/store vectorization.
 displacement = ('iadd', 'c', 'd')

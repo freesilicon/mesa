@@ -362,6 +362,39 @@ static bool fold_volcanic_alu_move(struct pco_use *uses, pco_instr *move)
    return true;
 }
 
+/* The packed products use a zero seed. Read the F32 accumulator at
+ * the fold if its register still holds the original value.
+ */
+static bool fold_volcanic_packed_seed(struct pco_use *uses, pco_instr *move)
+{
+   if (move->op != PCO_OP_MBYP || !pco_ref_is_ssa(move->dest[0]) ||
+       !pco_ref_is_vreg(move->src[0]) || !pco_ref_is_scalar(move->src[0]) ||
+       !pco_ref_is_scalar(move->dest[0]) || pco_ref_has_mods_set(move->src[0]) ||
+       pco_instr_get_rpt(move) != 1 || !pco_instr_has_default_exec(move) ||
+       pco_instr_get_atom(move) || pco_instr_get_end(move))
+      return false;
+
+   const struct pco_use *use = &uses[move->dest[0].val];
+   const pco_instr *fold = use->instr;
+   if (!fold || fold->parent_block != move->parent_block || fold->op != PCO_OP_FADD_HALF ||
+       use->psrc != &fold->src[0] || pco_ref_has_mods_set(*use->psrc) ||
+       pco_ref_get_bits(move->src[0]) != pco_ref_get_bits(*use->psrc) ||
+       !pco_instr_has_default_exec(fold))
+      return false;
+
+   for (pco_instr *scan = pco_next_instr(move); scan != fold; scan = pco_next_instr(scan)) {
+      if (!pco_instr_has_default_exec(scan))
+         return false;
+      pco_foreach_instr_dest_vreg (dest, scan) {
+         if (dest->val == move->src[0].val)
+            return false;
+      }
+   }
+   *use->psrc = move->src[0];
+   pco_instr_delete(move);
+   return true;
+}
+
 /**
  * \brief Instruction back-propagation pass.
  *
@@ -396,7 +429,9 @@ static inline bool pco_opt_back_prop(pco_shader *shader)
             };
          }
 
-         if (volcanic && fold_volcanic_alu_move(uses, instr))
+         if (volcanic && (fold_volcanic_alu_move(uses, instr) ||
+                          (shader->data.volcanic.stream_packed_mma &&
+                           fold_volcanic_packed_seed(uses, instr))))
             progress = true;
          else
             progress |= try_back_prop_instr(uses, instr);

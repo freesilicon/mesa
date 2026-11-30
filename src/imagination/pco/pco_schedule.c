@@ -36,6 +36,26 @@ static bool is_cached_buffer_load(const pco_instr *instr, unsigned words)
           pco_ref_get_imm(instr->src[1]) == words;
 }
 
+static bool is_short_ssbo_load(const pco_instr *instr, unsigned sh_base)
+{
+   return (is_cached_buffer_load(instr, 2) || is_cached_buffer_load(instr, 4)) &&
+          pco_ref_is_reg(instr->src[2]) &&
+          pco_ref_get_reg_class(instr->src[2]) == PCO_REG_CLASS_SHARED &&
+          instr->src[2].val != sh_base;
+}
+
+static bool is_scalar_copy(const pco_instr *instr)
+{
+   return instr->op == PCO_OP_MBYP && pco_instr_get_rpt(instr) == 1 &&
+          pco_instr_has_default_exec(instr) && !pco_instr_get_end(instr) &&
+          !pco_instr_get_atom(instr) && !pco_ref_has_mods_set(instr->src[0]);
+}
+
+static bool same_virtual_value(pco_ref a, pco_ref b)
+{
+   return a.type == b.type && a.val == b.val;
+}
+
 static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch_xyz)
 {
    bool progress = false;
@@ -54,9 +74,12 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
             bool staging = shader->data.volcanic.batch_staging_loads &&
                            is_cached_buffer_load(instr, 1) &&
                            instr->src[2].val != sh_base;
-            if (shader->data.volcanic.keep_lane_inputs && (scale || weights) && !scalar)
-               continue;
-            if (!staging && !scalar && !xyz && !weights && !scale &&
+            bool short_ssbo = width > 2 && is_short_ssbo_load(instr, sh_base);
+            bool affine = shader->data.volcanic.reduce_address_ivs;
+            if (!affine && shader->data.volcanic.keep_lane_inputs &&
+                (scale || weights) && !scalar)
+               weights = scale = false;
+            if (!staging && !scalar && !xyz && !weights && !scale && !short_ssbo &&
                 (width <= 2 || !is_tile_load(instr, sh_base)))
                continue;
             /* Limit how many offsets compete with the tile data for TEMPs. */
@@ -64,11 +87,18 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
             unsigned count = 1;
             unsigned batch_width = staging ? 5 : scalar || xyz || weights || scale ? 3 : width;
             unsigned words = 1;
+            pco_instr *offset_copy = NULL;
             for (pco_instr *next = pco_next_instr(instr);
                  next && next->parent_block == block && count < batch_width;
                  next = pco_next_instr(next)) {
                if (next->op == PCO_OP_COMP)
                   continue;
+               if (affine && scale && count == 2 && !offset_copy &&
+                   is_scalar_copy(next) && pco_ref_is_ssa(next->dest[0]) &&
+                   pco_ref_is_vreg(next->src[0])) {
+                  offset_copy = next;
+                  continue;
+               }
                bool match = is_tile_load(next, sh_base);
                if (staging) {
                   match = (is_cached_buffer_load(next, 1) || is_cached_buffer_load(next, 8)) &&
@@ -82,14 +112,28 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
                           (count == 2 || next->src[2].val == instr->src[2].val);
                else if (scalar)
                   match = is_cached_buffer_load(next, 1) && next->src[2].val == instr->src[2].val;
-               else if (xyz || weights)
+               else if (xyz || (weights && !short_ssbo))
                   match = is_cached_buffer_load(next, count == 1 ? 1 : 8);
+               else if (short_ssbo)
+                  match = is_short_ssbo_load(next, sh_base) ||
+                          (weights && is_cached_buffer_load(next, count == 1 ? 1 : 8));
                if (!match)
                   break;
                loads[count++] = next;
             }
-            if (count == 1 || (!staging && (scale || weights) && !scalar && count != 3))
+            if (count == 1 ||
+                (!staging && (scale || (weights && !short_ssbo)) && !scalar && count != 3))
                continue;
+            /* A snapshot of the activation IV can precede the weight
+             * loads. Those loads and their COMP aliases only write SSA.
+             */
+            if (offset_copy && count == 3 &&
+                pco_ref_is_ssa(loads[0]->dest[0]) &&
+                pco_ref_is_ssa(loads[1]->dest[0]) &&
+                pco_refs_are_equal(offset_copy->dest[0], loads[2]->src[3], true)) {
+               list_del(&offset_copy->link);
+               list_addtail(&offset_copy->link, &instr->link);
+            }
             /* Keep issued offsets live until the wave's last load. A later
              * DMA destination must not overwrite an earlier DMA address.
              */
@@ -97,6 +141,109 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
             pco_builder b = pco_builder_create(func, pco_cursor_after_instr(instr));
             for (unsigned i = 0; i + 1 < count; ++i)
                pco_keep_dma_offset(&b, loads[i]->src[3]);
+            progress = true;
+         }
+      }
+   }
+   return progress;
+}
+
+static bool is_volcanic_fmad(const pco_instr *instr, const pco_block *block)
+{
+   return instr && instr->parent_block == block && instr->op == PCO_OP_FMAD &&
+          pco_ref_is_ssa(instr->dest[0]) && pco_instr_get_rpt(instr) == 1 &&
+          pco_instr_has_default_exec(instr) && !pco_instr_get_end(instr) &&
+          !pco_instr_get_atom(instr);
+}
+
+static bool is_address_alu(const pco_instr *instr)
+{
+   return (instr->op == PCO_OP_IADD32 || instr->op == PCO_OP_IMADD32 ||
+           instr->op == PCO_OP_SHIFT) && instr->num_dests == 1 &&
+          pco_ref_is_ssa(instr->dest[0]) && pco_instr_get_rpt(instr) == 1 &&
+          pco_instr_has_default_exec(instr) && !pco_instr_get_end(instr) &&
+          !pco_instr_get_atom(instr);
+}
+
+/* Alternate two four-term accumulator chains without reassociating either
+ * sum. Their shared operand comes from the same loaded word in each term.
+ */
+static bool schedule_volcanic_fmad_rows(pco_shader *shader)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         for (pco_instr *instr = pco_first_instr(block);
+              instr && instr->parent_block == block; instr = pco_next_instr(instr)) {
+            if (!is_volcanic_fmad(instr, block) || !pco_instr_get_f16_srcs(instr))
+               continue;
+
+            pco_instr *rows[2][4];
+            pco_instr *next = instr;
+            pco_instr *seed = NULL;
+            bool valid = true;
+            for (unsigned row = 0; row < 2 && valid; row++) {
+               for (unsigned term = 0; term < 4; term++) {
+                  if (!is_volcanic_fmad(next, block) ||
+                      (term && !pco_refs_are_equal(next->src[2],
+                                                   rows[row][term - 1]->dest[0], true))) {
+                     valid = false;
+                     break;
+                  }
+                  rows[row][term] = next;
+                  next = pco_next_instr(next);
+               }
+               if (row || !valid || !next || next->parent_block != block)
+                  continue;
+
+               pco_instr *store = NULL;
+               if (is_scalar_copy(next) && pco_ref_is_vreg(next->dest[0]) &&
+                   pco_refs_are_equal(next->src[0], rows[0][3]->dest[0], true)) {
+                  store = next;
+                  next = pco_next_instr(next);
+               }
+               for (unsigned i = 0; i < 6 && next && next->parent_block == block &&
+                    is_address_alu(next); i++)
+                  next = pco_next_instr(next);
+               if (next && next->parent_block == block && is_scalar_copy(next) &&
+                   pco_ref_is_ssa(next->dest[0]) && pco_ref_is_vreg(next->src[0]) &&
+                   (!store || !same_virtual_value(next->src[0], store->dest[0]))) {
+                  seed = next;
+                  next = pco_next_instr(next);
+               }
+            }
+            if (!valid || (seed && !pco_refs_are_equal(seed->dest[0],
+                                                       rows[1][0]->src[2], true)))
+               continue;
+
+            for (unsigned term = 0; term < 4; term++) {
+               pco_instr *first = rows[0][term], *second = rows[1][term];
+               valid &= pco_instr_get_f16_srcs(first) == pco_instr_get_f16_srcs(second) &&
+                        pco_refs_are_equal(first->src[1], second->src[1], true);
+               pco_foreach_instr_src (src, second) {
+                  valid &= !pco_ref_is_vreg(*src);
+                  for (unsigned prior = 0; prior < 4; prior++)
+                     valid &= !same_virtual_value(*src, rows[0][prior]->dest[0]);
+                  for (pco_instr *scan = pco_next_instr(rows[0][3]);
+                       scan != rows[1][0]; scan = pco_next_instr(scan)) {
+                     if (scan != seed)
+                        valid &= !same_virtual_value(*src, scan->dest[0]);
+                  }
+               }
+            }
+            if (!valid)
+               continue;
+
+            if (seed) {
+               list_del(&seed->link);
+               list_addtail(&seed->link, &instr->link);
+            }
+            for (unsigned term = 0; term < 4; term++) {
+               pco_instr *second = rows[1][term];
+               list_del(&second->link);
+               list_add(&second->link, &rows[0][term]->link);
+            }
+            instr = rows[1][3];
             progress = true;
          }
       }
@@ -179,6 +326,72 @@ static bool volcanic_packed_fmad_has_fold(pco_instr *fmad, pco_instr **low,
           pco_refs_are_equal((*high)->src[0], (*low)->dest[0], true);
 }
 
+static bool get_volcanic_packed_group(pco_instr **cursor, pco_instr *mads[8],
+                                      pco_block *block)
+{
+   pco_instr *next = *cursor;
+   for (unsigned i = 0; i < 8; i++) {
+      if (!next || next->parent_block != block ||
+          next->op != PCO_OP_PACKED_FMAD || !pco_ref_is_ssa(next->dest[0]) ||
+          !pco_instr_has_default_exec(next) || pco_instr_get_end(next) ||
+          pco_instr_get_atom(next) ||
+          !pco_refs_are_equal(next->src[2], i < 2 ? pco_zero : mads[i - 2]->dest[0], true))
+         return false;
+      mads[i] = next;
+      if (i >= 6) {
+         pco_instr *low, *high;
+         if (!volcanic_packed_fmad_has_fold(next, &low, &high))
+            return false;
+         next = high;
+      }
+      next = pco_next_instr(next);
+   }
+   *cursor = next;
+   return true;
+}
+
+/* Two packed groups both start from zero. Interleave their products
+ * while leaving the dependent F32 folds in their original order.
+ */
+static bool schedule_volcanic_packed_products(pco_shader *shader)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         for (pco_instr *instr = pco_first_instr(block);
+              instr && instr->parent_block == block; instr = pco_next_instr(instr)) {
+            pco_instr *groups[2][8], *end = instr;
+            if (!get_volcanic_packed_group(&end, groups[0], block) ||
+                !get_volcanic_packed_group(&end, groups[1], block))
+               continue;
+
+            bool independent = true;
+            for (unsigned i = 0; i < 8 && independent; i++) {
+               for (unsigned src = 0; src < 2; src++) {
+                  pco_ref input = groups[1][i]->src[src];
+                  for (pco_instr *scan = instr; scan != groups[1][i];
+                       scan = pco_next_instr(scan))
+                     independent &= !same_virtual_value(input, scan->dest[0]);
+               }
+            }
+            if (!independent)
+               continue;
+
+            for (unsigned i = 0; i < 8; i += 2) {
+               pco_instr *lo = groups[1][i], *hi = groups[1][i + 1];
+               list_del(&lo->link);
+               list_add(&lo->link, &groups[0][i + 1]->link);
+               list_del(&hi->link);
+               list_add(&hi->link, &lo->link);
+            }
+            instr = pco_next_instr(groups[1][7]);
+            progress = true;
+         }
+      }
+   }
+   return progress;
+}
+
 /* Let independent final packed FMADs signal one fence before folding their
  * partials. Keep each F32 sum in its original order.
  */
@@ -230,12 +443,19 @@ static bool schedule_volcanic_packed_folds(pco_shader *shader)
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
+   if (shader->stage == MESA_SHADER_COMPUTE &&
+       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       pco_volcanic_wf_tail_enabled())
+      progress |= schedule_volcanic_fmad_rows(shader);
    if (shader->data.volcanic.stream_shared_loads &&
        shader->data.volcanic.stream_row_pairs && pco_volcanic_wf_tail_enabled())
       progress |= schedule_volcanic_fmad_seeds(shader);
    if (shader->data.volcanic.stream_shared_loads &&
-       shader->data.volcanic.uses_packed_mma && pco_volcanic_wf_tail_enabled())
+       shader->data.volcanic.uses_packed_mma && pco_volcanic_wf_tail_enabled()) {
+      if (!shader->data.volcanic.stream_row_pairs)
+         progress |= schedule_volcanic_packed_products(shader);
       progress |= schedule_volcanic_packed_folds(shader);
+   }
    pco_builder b;
    unsigned width = shader->data.volcanic.dma_batch_width ?: 5;
    /* At width two, let the encoder check whether the allocator left

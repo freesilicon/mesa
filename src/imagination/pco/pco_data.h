@@ -286,6 +286,16 @@ typedef struct _pco_data {
    } volcanic;
 } pco_data;
 
+static inline bool pco_volcanic_address_ivs_preserve_schedule(const pco_data *candidate,
+                                                              unsigned waves,
+                                                              const pco_data *prior,
+                                                              unsigned prior_waves)
+{
+   return waves >= prior_waves &&
+          candidate->common.spilled_temps <= prior->common.spilled_temps &&
+          candidate->volcanic.dma_load_waits <= prior->volcanic.dma_load_waits;
+}
+
 /** PCO precompiled shader data. */
 typedef struct PACKED _pco_precomp_data {
    uint8_t temps;

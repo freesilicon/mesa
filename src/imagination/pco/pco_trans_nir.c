@@ -1522,11 +1522,14 @@ static pco_ref scalar_reg_src(trans_ctx *tctx, nir_def *def, pco_ref fallback)
    return pco_ref_ssa_vreg(tctx->func, pco_ref_nir_src(&load->src[0]), def->bit_size);
 }
 
-static bool direct_reduction_add(trans_ctx *tctx, nir_def *def)
+static bool direct_scalar_add(trans_ctx *tctx, nir_def *def)
 {
-   return tctx->volcanic_cached_loads && single_slot_workgroup(tctx) &&
-          def->bit_size == 32 && def->num_components == 1 &&
-          nir_def_is_alu(def) && nir_def_as_alu(def)->op == nir_op_fadd;
+   if (!tctx->volcanic_cached_loads || !single_slot_workgroup(tctx) ||
+       def->bit_size != 32 || def->num_components != 1 || !nir_def_is_alu(def))
+      return false;
+   nir_op op = nir_def_as_alu(def)->op;
+   return op == nir_op_fadd ||
+          (op == nir_op_iadd && tctx->shader->data.volcanic.reduce_address_ivs);
 }
 
 static nir_intrinsic_instr *scalar_reg_store(nir_def *def)
@@ -1537,6 +1540,17 @@ static nir_intrinsic_instr *scalar_reg_store(nir_def *def)
        nir_intrinsic_legacy_fsat(store))
       return NULL;
    return store;
+}
+
+static pco_ref direct_scalar_add_regs(trans_ctx *tctx, nir_alu_instr *alu,
+                                     pco_ref dest, pco_ref src[2])
+{
+   if (!direct_scalar_add(tctx, &alu->def))
+      return dest;
+   for (unsigned i = 0; i < 2; i++)
+      src[i] = scalar_reg_src(tctx, alu->src[i].src.ssa, src[i]);
+   nir_intrinsic_instr *store = scalar_reg_store(&alu->def);
+   return store ? pco_ref_ssa_vreg(tctx->func, pco_ref_nir_src(&store->src[1]), 32) : dest;
 }
 
 static pco_instr *trans_load_global(trans_ctx *tctx,
@@ -2477,7 +2491,7 @@ static pco_instr *trans_reg_intr(trans_ctx *tctx,
       assert(nir_intrinsic_write_mask(intr) == 1);
       assert(!nir_intrinsic_legacy_fsat(intr));
 
-      if (direct_reduction_add(tctx, intr->src[0].ssa) &&
+      if (direct_scalar_add(tctx, intr->src[0].ssa) &&
           scalar_reg_store(intr->src[0].ssa) == intr)
          return NULL;
       return pco_mbyp(&tctx->b, pco_ref_ssa_vreg(func, src1, reg_bits), src0);
@@ -4191,9 +4205,17 @@ static pco_instr *trans_packed_mma(trans_ctx *tctx, nir_alu_instr *alu,
    if (!end)
       return mad;
 
+   nir_scalar seed = nir_scalar_chase_alu_src(terms[0], 2);
    pco_ref base = pco_ref_nir_alu_src_t(nir_scalar_as_alu(terms[0]), 2, tctx);
+   unsigned seed_fmt = 0;
+   if (trans_scalar_alu(seed, nir_op_f2f32) &&
+       nir_scalar_chase_alu_src(seed, 0).def->bit_size == 16) {
+      base = trans_half_source(tctx, nir_scalar_as_alu(seed), &high);
+      seed_fmt = high ? VOLCANIC_HALF_HI : VOLCANIC_HALF_LO;
+   }
    pco_ref partial = pco_ref_new_ssa32(tctx->func);
-   pco_fadd_half(&tctx->b, partial, base, packed, .f16_srcs = VOLCANIC_HALF_LO << 2);
+   pco_fadd_half(&tctx->b, partial, base, packed,
+                  .f16_srcs = seed_fmt | (VOLCANIC_HALF_LO << 2));
    return pco_fadd_half(&tctx->b, dest, partial, packed, .f16_srcs = VOLCANIC_HALF_HI << 2);
 }
 
@@ -4372,13 +4394,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_fadd:
-      if (direct_reduction_add(tctx, &alu->def)) {
-         for (unsigned i = 0; i < 2; i++)
-            src[i] = scalar_reg_src(tctx, alu->src[i].src.ssa, src[i]);
-         nir_intrinsic_instr *store = scalar_reg_store(&alu->def);
-         if (store)
-            dest = pco_ref_ssa_vreg(tctx->func, pco_ref_nir_src(&store->src[1]), 32);
-      }
+      dest = direct_scalar_add_regs(tctx, alu, dest, src);
       instr = pco_fadd(&tctx->b, dest, src[0], src[1]);
       break;
 
@@ -4472,6 +4488,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_iadd:
+      dest = direct_scalar_add_regs(tctx, alu, dest, src);
       instr = pco_iadd32(&tctx->b, dest, src[0], src[1], pco_ref_null());
       break;
 

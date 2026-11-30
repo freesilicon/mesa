@@ -736,6 +736,150 @@ static nir_def *volcanic_test_half(nir_builder *b, nir_def *value, unsigned term
    return nir_f2f32(b, nir_u2u16(b, word));
 }
 
+static void test_volcanic_halfword_ssbo_burst(pco_ctx *ctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                   pco_ctx_nir_options(ctx),
+                                                   "volcanic_halfword_ssbo_burst");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *desc = nir_load_vulkan_descriptor(
+      &b, 3, 32, nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+                                           .desc_set = 0, .binding = 0,
+                                           .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+      .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   nir_deref_instr *array = nir_build_deref_cast(&b, desc, nir_var_mem_ssbo,
+                                                glsl_float16_t_type(), 2);
+   nir_def *index = nir_load_local_invocation_index(&b);
+   nir_def *sum = nir_imm_float(&b, 0);
+   for (unsigned i = 0; i < 4; i++) {
+      nir_def *half = nir_load_deref(&b,
+         nir_build_deref_ptr_as_array(&b, array, nir_iadd_imm(&b, index, i)));
+      sum = nir_fadd(&b, sum, nir_f2f32(&b, half));
+   }
+   nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, index, 2), nir_imm_int(&b, 0));
+   nir_store_global_2x32(&b, sum, out, .write_mask = 1, .align_mul = 4);
+
+   pco_binding_data binding = { .range = { .count = 4, .stride = 4 } };
+   pco_data data = { 0 };
+   data.common.desc_sets[0].binding_count = 1;
+   data.common.desc_sets[0].bindings = &binding;
+   data.common.desc_sets[0].range.count = 4;
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   nir_validate_shader(b.shader, "after lowering halfword loads");
+
+   unsigned loads = 0;
+   nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+         if (load->intrinsic != nir_intrinsic_load_ssbo)
+            continue;
+         assert(load->def.bit_size == 32 && load->def.num_components == 2);
+         assert(nir_intrinsic_align(load) == 2);
+         loads++;
+      }
+   }
+   assert(loads == 1);
+   ralloc_free(b.shader);
+}
+
+static pco_builder volcanic_schedule_test_builder(pco_ctx *ctx, const char *name)
+{
+   nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx), "%s", name);
+   nir.shader->info.shared_size = 64;
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   shader->data.cs.global_shmem = true;
+   shader->data.cs.shmem = (pco_range){ .start = 8, .count = 2 };
+   shader->data.cs.workgroup_size[0] = 128;
+   shader->data.cs.workgroup_size[1] = shader->data.cs.workgroup_size[2] = 1;
+   shader->data.volcanic.dma_batch_width = 3;
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *block = pco_block_create(func);
+   block->cf_node.parent = &func->cf_node;
+   list_addtail(&block->cf_node.link, &func->body);
+   return pco_builder_create(func, pco_cursor_after_block(block));
+}
+
+static void test_volcanic_dma_offset_lifetime(pco_ctx *ctx)
+{
+   pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_dma_offset_lifetime");
+   pco_shader *shader = b.func->parent_shader;
+   pco_ref base = pco_ref_hwreg_vec(12, PCO_REG_CLASS_SHARED, 2);
+   pco_ref output = pco_ref_hwreg_vec(16, PCO_REG_CLASS_SHARED, 2);
+   pco_ref lane = pco_ref_hwreg(0, PCO_REG_CLASS_VTXIN);
+   pco_ref drc = pco_ref_drc(PCO_DRC_0);
+   pco_ref offsets[3], dests[3];
+   const unsigned widths[] = { 2, 4, 2 };
+   for (unsigned i = 0; i < ARRAY_SIZE(widths); i++) {
+      offsets[i] = pco_ref_new_ssa32(b.func);
+      dests[i] = pco_ref_chans(pco_ref_new_ssa32(b.func), widths[i]);
+      pco_iadd32(&b, offsets[i], lane, pco_ref_imm32(i * 16), pco_ref_null());
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(widths); i++)
+      pco_ld_buffer(&b, dests[i], drc, pco_ref_imm8(widths[i]), base, offsets[i]);
+   for (unsigned i = 0; i < ARRAY_SIZE(widths); i++)
+      pco_st32_buffer(&b, dests[i], drc, pco_ref_imm8(widths[i]), output, offsets[2]);
+
+   assert(pco_schedule(shader));
+   pco_pre_ra_legalize(shader);
+   pco_ra(shader);
+   pco_post_ra_legalize(shader);
+   pco_end(shader);
+   pco_encode_ir(ctx, shader);
+   assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+   assert(shader->data.volcanic.dma_loads == 3);
+   assert(shader->data.volcanic.dma_load_waits == 1);
+   ralloc_free(shader->nir);
+}
+
+static void test_volcanic_fmad_rows(pco_ctx *ctx, bool dependent)
+{
+   pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_fmad_rows");
+   pco_instr *rows[2][4];
+   pco_ref common = pco_ref_hwreg(12, PCO_REG_CLASS_SHARED);
+   for (unsigned row = 0; row < 2; row++) {
+      pco_ref acc = pco_ref_hwreg(14 + row, PCO_REG_CLASS_SHARED);
+      for (unsigned term = 0; term < 4; term++) {
+         pco_ref dest = pco_ref_new_ssa32(b.func);
+         pco_ref weight = pco_ref_hwreg(16 + row * 4 + term, PCO_REG_CLASS_SHARED);
+         if (dependent && row == 1 && term == 0)
+            weight = pco_ref_neg(rows[0][3]->dest[0]);
+         rows[row][term] = pco_fmad(&b, dest, weight, common, acc, .f16_srcs = 1);
+         acc = dest;
+      }
+   }
+   pco_shader *shader = b.func->parent_shader;
+   assert(pco_schedule(shader) == !dependent);
+   for (unsigned term = 0; term < 4; term++) {
+      if (dependent)
+         assert(pco_next_instr(rows[0][term]) == (term < 3 ? rows[0][term + 1] : rows[1][0]));
+      else
+         assert(pco_next_instr(rows[0][term]) == rows[1][term]);
+      if (!dependent && term < 3)
+         assert(pco_next_instr(rows[1][term]) == rows[0][term + 1]);
+   }
+   ralloc_free(shader->nir);
+}
+
+static void test_volcanic_address_iv_schedule(void)
+{
+   pco_data prior = { .volcanic.dma_load_waits = 12 };
+   pco_data trial = prior;
+   assert(pco_volcanic_address_ivs_preserve_schedule(&trial, 11, &prior, 11));
+   assert(!pco_volcanic_address_ivs_preserve_schedule(&trial, 10, &prior, 11));
+   trial.volcanic.dma_load_waits++;
+   assert(!pco_volcanic_address_ivs_preserve_schedule(&trial, 12, &prior, 11));
+   trial.volcanic.dma_load_waits = 11;
+   trial.common.spilled_temps++;
+   assert(!pco_volcanic_address_ivs_preserve_schedule(&trial, 12, &prior, 11));
+}
+
 static void test_volcanic_packed_stream(pco_ctx *ctx)
 {
    assert(setenv("PVR_VOLCANIC_WF_MODE", "tail", 1) == 0);
@@ -4631,6 +4775,11 @@ int main(void)
    test_shared_reductions(volcanic_ctx);
    test_volcanic_barriers(volcanic_ctx, rogue_ctx);
    test_volcanic_shared_io_to_global(volcanic_ctx, rogue_ctx);
+   test_volcanic_halfword_ssbo_burst(volcanic_ctx);
+   test_volcanic_dma_offset_lifetime(volcanic_ctx);
+   test_volcanic_fmad_rows(volcanic_ctx, false);
+   test_volcanic_fmad_rows(volcanic_ctx, true);
+   test_volcanic_address_iv_schedule();
    test_volcanic_packed_stream(volcanic_ctx);
    test_volcanic_address_iv(volcanic_ctx, 10, 34);
    test_volcanic_address_iv(volcanic_ctx, 10, 32);

@@ -1656,6 +1656,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (is_volcanic) {
+      /* Explicit IO can leave a separate copy of the buffer index on
+       * each load. Canonicalize those indices before merging halfwords.
+       */
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_cse);
       const bool tiled_compute = nir->info.stage == MESA_SHADER_COMPUTE &&
                                  nir->info.shared_size >= 8192;
       if (data->common.robust_buffer_access || tiled_compute) {

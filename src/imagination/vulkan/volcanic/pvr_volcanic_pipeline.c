@@ -276,13 +276,12 @@ static unsigned pvr_volcanic_compute_waves(const struct pvr_device *device,
    return 189U / (DIV_ROUND_UP(data->temps, 2U) + DIV_ROUND_UP(vtxins, 2U));
 }
 
-static size_t pvr_volcanic_schedule_cost(pco_shader *shader, unsigned waves,
-                                          unsigned dma_wait_weight)
+static size_t pvr_volcanic_schedule_cost(pco_shader *shader, unsigned waves)
 {
    const pco_data *data = pco_shader_data(shader);
    size_t cost = pco_shader_binary_size(shader) / 4 +
                  8 * data->volcanic.dma_loads +
-                 dma_wait_weight * data->volcanic.dma_load_waits +
+                 24 * data->volcanic.dma_load_waits +
                  4 * data->volcanic.tile_fmad_waits;
    /* Prefer more resident waves when the reduction in work is small.
     * Only packed MMA considers the extra five-wave tier.
@@ -350,17 +349,16 @@ static bool pvr_volcanic_try_compute_variant(
    bool accept = applied && trial.waves && trial.waves >= min_waves &&
                  (!options.volcanic.temp_limit || compiled->common.temps <= options.volcanic.temp_limit);
    if (accept && best->waves) {
-      /* Address recurrences remove integer instructions from every
-       * iteration. Allow a small DMA batching tradeoff at the same wave floor.
-       */
       const bool affine = options.volcanic.reduce_address_ivs;
-      unsigned wait_weight = affine ? 16 : 24;
-      size_t cost = pvr_volcanic_schedule_cost(trial.shader, trial.waves, wait_weight);
-      size_t prior_cost = pvr_volcanic_schedule_cost(best->shader, best->waves, wait_weight);
+      size_t cost = pvr_volcanic_schedule_cost(trial.shader, trial.waves);
+      size_t prior_cost = pvr_volcanic_schedule_cost(best->shader, best->waves);
       const bool lower_pressure = (packed || affine) &&
                                   compiled->common.temps < prior->common.temps;
       accept = compiled->common.spilled_temps <= prior->common.spilled_temps &&
                (cost < prior_cost || (cost == prior_cost && lower_pressure));
+      if (affine)
+         accept &= pco_volcanic_address_ivs_preserve_schedule(compiled, trial.waves,
+                                                              prior, best->waves);
       if (options.volcanic.stream_shared_loads)
          accept &= compiled->volcanic.dma_loads <= prior->volcanic.dma_loads &&
                    compiled->volcanic.dma_load_waits <= prior->volcanic.dma_load_waits;
@@ -577,7 +575,7 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
    }
 
    if (best.waves && !packed &&
-       debug_get_bool_option("PVR_VOLCANIC_ADDRESS_IVS", false)) {
+       debug_get_bool_option("PVR_VOLCANIC_ADDRESS_IVS", true)) {
       data = best.options;
       data.volcanic.reduce_address_ivs = true;
       data.volcanic.hoist_imad_products = 0;

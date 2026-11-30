@@ -6898,9 +6898,22 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
                           vc->shader->data.cs.global_shmem &&
                           addr.bank == PCO_VOLCANIC_BANK_SH &&
                           addr.index == vc->shader->data.cs.shmem.start;
+      bool single_tile = false;
+      if (vc->wf_tail_enabled && shared && dwords == 8 && !vc->ld_batch_count &&
+          vc->shader->data.volcanic.stream_packed_mma) {
+         pco_instr *next = pco_next_instr(instr);
+         while (next && next->parent_block == instr->parent_block &&
+                (next->op == PCO_OP_WDF || next->op == PCO_OP_KEEP_DMA_OFFSET))
+            next = pco_next_instr(next);
+         /* An immediately consumed row has no later load to batch.
+          * D1 can wait inline on the W0 address producer.
+          */
+         single_tile = next && next->parent_block == instr->parent_block &&
+                       (next->op == PCO_OP_PACKED_FMAD || next->op == PCO_OP_MBYP);
+      }
       if (!cached_xyz &&
-          (bounded || ((shared || vc->wf_tail_enabled) && !vemit_can_batch_load(vc, &ld)) ||
-           vc->dma_ld_alt) &&
+          (bounded || single_tile ||
+           ((shared || vc->wf_tail_enabled) && !vemit_can_batch_load(vc, &ld)) || vc->dma_ld_alt) &&
           vc->active_wf == ld.fence_set) {
          /* The descheduled load self-synchronizes, so D0/D1 can be chosen
           * independently of the PCO DRC. Wait on the other fence inline.
