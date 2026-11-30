@@ -46,7 +46,7 @@ pvr_volcanic_init_compute_local_mem_spill_bo(struct pvr_device *device)
    const uint32_t slots = 128U * MAX2(16U,
       PVR_GET_FEATURE_VALUE(info, num_clusters, 6U));
    const char *env = getenv("PVR_VOLCANIC_SPILL_STRIDE");
-   uint32_t stride = 64U;
+   uint32_t stride = 2048U;
    if (env && env[0] >= '0' && env[0] <= '9') {
       char *end;
       errno = 0;

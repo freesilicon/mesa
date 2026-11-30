@@ -51,22 +51,33 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
                            instr->src[2].val != sh_base;
             bool scale = width > 2 && is_cached_buffer_load(instr, 1) &&
                          instr->src[2].val != sh_base;
+            bool staging = shader->data.volcanic.batch_staging_loads &&
+                           is_cached_buffer_load(instr, 1) &&
+                           instr->src[2].val != sh_base;
             if (shader->data.volcanic.keep_lane_inputs && (scale || weights) && !scalar)
                continue;
-            if (!scalar && !xyz && !weights && !scale &&
+            if (!staging && !scalar && !xyz && !weights && !scale &&
                 (width <= 2 || !is_tile_load(instr, sh_base)))
                continue;
             /* Limit how many offsets compete with the tile data for TEMPs. */
             pco_instr *loads[6] = { instr };
             unsigned count = 1;
-            unsigned batch_width = scalar || xyz || weights || scale ? 3 : width;
+            unsigned batch_width = staging ? 5 : scalar || xyz || weights || scale ? 3 : width;
+            unsigned words = 1;
             for (pco_instr *next = pco_next_instr(instr);
                  next && next->parent_block == block && count < batch_width;
                  next = pco_next_instr(next)) {
                if (next->op == PCO_OP_COMP)
                   continue;
                bool match = is_tile_load(next, sh_base);
-               if (scale && !scalar)
+               if (staging) {
+                  match = (is_cached_buffer_load(next, 1) || is_cached_buffer_load(next, 8)) &&
+                          next->src[2].val != sh_base;
+                  if (match) {
+                     words += pco_ref_get_imm(next->src[1]);
+                     match = words <= 12;
+                  }
+               } else if (scale && !scalar)
                   match = is_cached_buffer_load(next, count == 1 ? 2 : 8) &&
                           (count == 2 || next->src[2].val == instr->src[2].val);
                else if (scalar)
@@ -77,7 +88,7 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
                   break;
                loads[count++] = next;
             }
-            if (count == 1 || ((scale || weights) && !scalar && count != 3))
+            if (count == 1 || (!staging && (scale || weights) && !scalar && count != 3))
                continue;
             /* Keep issued offsets live until the wave's last load. A later
              * DMA destination must not overwrite an earlier DMA address.
@@ -111,7 +122,8 @@ bool pco_schedule(pco_shader *shader)
        shader->data.cs.shmem.count &&
        shader->nir->info.shared_size < 8192 &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-       (width > 2 || shader->data.volcanic.schedule_for_pressure) &&
+       (width > 2 || shader->data.volcanic.schedule_for_pressure ||
+        shader->data.volcanic.batch_staging_loads) &&
        debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
       progress |= keep_dma_load_offsets(shader, width,
          debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", true));

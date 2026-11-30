@@ -1152,9 +1152,9 @@ int main(void)
    for (unsigned i = TIER1; i <= TIER3_PDS; i++)
       check_fence_mode(fence_modes[i], i, true);
    check_fence_mode("tier1", TIER1, false);
-   check_wgid(NULL, 64, false);
+   check_wgid(NULL, 2048, false);
    check_wgid("16", 16, true);
-   check_wgid("2048", 2048, false);
-   check_wgid("17", 64, false);
+   check_wgid("64", 64, false);
+   check_wgid("17", 2048, false);
    return 0;
 }

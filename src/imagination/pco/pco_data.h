@@ -263,6 +263,9 @@ typedef struct _pco_data {
       unsigned shared_load_pairs; /**< Maximum lookahead for widening shared reads. */
       unsigned shared_load_words; /**< Maximum widened shared read size in dwords. */
       bool stream_shared_loads;
+      bool stream_row_pairs;
+      bool stream_legacy_schedule;
+      bool batch_staging_loads;
       unsigned temp_limit; /**< Preferred TEMP allocation before the full register file. */
       unsigned wgid_comps; /**< One for WorkGroupID.x, three if Y or Z is used. */
       unsigned dma_loads;
@@ -273,6 +276,7 @@ typedef struct _pco_data {
       bool keep_lane_inputs;
       bool uses_packed_mma;
       bool schedule_for_pressure;
+      bool uses_wait_scoreboard;
       bool quiet;
    } volcanic;
 } pco_data;

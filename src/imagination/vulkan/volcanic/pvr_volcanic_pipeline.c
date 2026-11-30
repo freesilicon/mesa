@@ -350,8 +350,8 @@ static bool pvr_volcanic_try_compute_variant(
       accept = compiled->common.spilled_temps <= prior->common.spilled_temps &&
                (cost < prior_cost || (cost == prior_cost && lower_pressure));
       if (options.volcanic.stream_shared_loads)
-         accept &= compiled->volcanic.dma_loads < prior->volcanic.dma_loads &&
-                   compiled->volcanic.dma_load_waits < prior->volcanic.dma_load_waits;
+         accept &= compiled->volcanic.dma_loads <= prior->volcanic.dma_loads &&
+                   compiled->volcanic.dma_load_waits <= prior->volcanic.dma_load_waits;
    }
    if (accept) {
       pvr_volcanic_free_compute_variant(*best);
@@ -506,10 +506,26 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
       data.volcanic.stream_shared_loads = true;
       data.volcanic.shared_load_words = 8;
       data.volcanic.temp_limit = 58;
-      for (unsigned width = 2; width > 0; width--) {
-         data.volcanic.dma_batch_width = width;
-         if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, &best))
-            break;
+      /* Keep an existing six-wave one-row schedule in legacy mode if a
+       * paired-row schedule would introduce more DMA loads.
+       */
+      if (best.shader && !pco_shader_data(best.shader)->volcanic.uses_wait_scoreboard) {
+         data.volcanic.stream_legacy_schedule = true;
+         for (unsigned width = 2; width > 0; width--) {
+            data.volcanic.dma_batch_width = width;
+            if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, &best))
+               break;
+         }
+         data.volcanic.stream_legacy_schedule = false;
+      }
+      data.volcanic.batch_staging_loads = true;
+      for (unsigned rows = 2; rows > 0; rows--) {
+         data.volcanic.stream_row_pairs = rows == 2;
+         for (unsigned width = 2; width > 0; width--) {
+            data.volcanic.dma_batch_width = width;
+            if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, &best))
+               break;
+         }
       }
    }
 
