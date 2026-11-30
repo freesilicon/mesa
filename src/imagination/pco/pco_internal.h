@@ -1840,13 +1840,14 @@ bool pco_nir_lower_fs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
-bool pco_nir_lower_io(nir_shader *shader, pco_data *data);
+bool pco_nir_lower_io(nir_shader *shader, pco_data *data, bool local_shmem);
 bool pco_nir_lower_preamble_to_scalar(nir_shader *shader);
 bool pco_nir_lower_sample_mask_out(nir_shader *shader);
 bool pco_nir_forward_lane_loads(nir_shader *shader);
 bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
                                        unsigned usc_slots,
                                        unsigned max_instances);
+#define PCO_VOLCANIC_FLAT_LOCAL_TAG 0x10000U
 bool pco_nir_lower_subgroups(nir_shader *shader, unsigned subgroup_size);
 bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);

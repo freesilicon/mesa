@@ -154,13 +154,11 @@ void pco_setup_nir_options(
    }
 }
 
-/* Reduction tails load eight consecutive shared dwords in one DMA burst. */
+/* Keep contiguous Volcanic shared accesses together for burst lowering. */
 static bool volcanic_scalarize_shared_io(const nir_intrinsic_instr *intr,
                                          UNUSED const void *data)
 {
-   return intr->intrinsic != nir_intrinsic_load_shared ||
-          intr->num_components != 8 ||
-          !(nir_intrinsic_access(intr) & ACCESS_COHERENT);
+   return intr->intrinsic == nir_intrinsic_load_push_constant;
 }
 
 static nir_mem_access_size_align
@@ -171,16 +169,29 @@ volcanic_mem_access_size_align(nir_intrinsic_op intrin,
                                uint32_t align_offset,
                                UNUSED bool offset_is_const,
                                enum gl_access_qualifier access,
-                               UNUSED const void *cb_data)
+                               const void *cb_data)
 {
    uint32_t align = nir_combined_align(align_mul, align_offset);
+   bool local = *(const bool *)cb_data &&
+                (intrin == nir_intrinsic_load_shared ||
+                 intrin == nir_intrinsic_store_shared);
    if (bytes >= 4 && align >= 4) {
       unsigned max_components =
-         intrin == nir_intrinsic_load_shared && (access & ACCESS_COHERENT) ? 8 : 4;
+         !local && intrin == nir_intrinsic_load_shared && (access & ACCESS_COHERENT) ? 8 : 4;
       return (nir_mem_access_size_align){
          .num_components = MIN2(bytes / 4, max_components),
          .bit_size = 32,
          .align = 4,
+         .shift = nir_mem_access_shift_method_scalar,
+      };
+   }
+
+   if (local) {
+      unsigned elem_bytes = align >= 2 && bytes >= 2 ? 2 : 1;
+      return (nir_mem_access_size_align){
+         .num_components = 1,
+         .bit_size = elem_bytes * 8,
+         .align = elem_bytes,
          .shift = nir_mem_access_shift_method_scalar,
       };
    }
@@ -671,6 +682,37 @@ static bool vectorize_short_loads(unsigned align_mul, unsigned align_offset,
       return false;
    return should_vectorize_mem_cb(align_mul, align_offset, bit_size, num_components,
                                   hole_size, low, high, data);
+}
+
+static bool vectorize_volcanic_packed_io(unsigned align_mul, unsigned align_offset,
+                                        unsigned bit_size, unsigned num_components,
+                                        int64_t hole_size, nir_intrinsic_instr *low,
+                                        UNUSED nir_intrinsic_instr *high,
+                                        void *data)
+{
+   const bool dwords_only = data && *(const bool *)data;
+   bool shared = low->intrinsic == nir_intrinsic_load_shared ||
+                 low->intrinsic == nir_intrinsic_store_shared;
+   /* Keep tiled compute loads short to limit values live across FMAs. */
+   unsigned max_bits = low->intrinsic == nir_intrinsic_load_shared &&
+                       !(nir_intrinsic_access(low) & ACCESS_COHERENT) ? 64 : 128;
+   return hole_size == 0 && nir_combined_align(align_mul, align_offset) >= 4 &&
+          ((!dwords_only && bit_size == 16) || (shared && bit_size == 32)) &&
+          bit_size * num_components <= max_bits;
+}
+
+static bool tag_volcanic_local_address(nir_builder *b, nir_intrinsic_instr *intr,
+                                       UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_shared &&
+       intr->intrinsic != nir_intrinsic_store_shared)
+      return false;
+
+   assert(!nir_intrinsic_base(intr));
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src *offset = nir_get_io_offset_src(intr);
+   nir_src_rewrite(offset, nir_ior_imm(b, offset->ssa, PCO_VOLCANIC_FLAT_LOCAL_TAG));
+   return true;
 }
 
 static nir_def *match_packed_index(nir_def *index, nir_op op, uint32_t imm)
@@ -1316,6 +1358,29 @@ static inline bool should_spill_shmem(const pco_ctx *ctx, unsigned shared_size)
    return ((float)shared_size / (float)max_shmem) > PCO_SHMEM_THRESHOLD;
 }
 
+static bool volcanic_spill_shmem(nir_shader *nir)
+{
+   /* KERNEL8.usc_common_size has 11 bits in units of 16 bytes. */
+   const int64_t max_bytes = debug_get_num_option("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES", 2048);
+   if (nir->info.shared_size > CLAMP(max_bytes, INT64_C(0), INT64_C(0x7ff) * 16))
+      return true;
+
+   /* Flat-local MOV does not provide atomic read-modify-write. */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_shared_atomic ||
+                op == nir_intrinsic_shared_atomic_swap)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static void
 nir_remove_non_entrypoints_or_preamble(nir_shader *nir)
 {
@@ -1450,6 +1515,19 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             is_volcanic ? volcanic_scalarize_shared_io : NULL,
             NULL);
 
+   if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.shared_size) {
+      data->cs.global_shmem |= PCO_DEBUG(GLOBAL_SHMEM) ||
+                              (is_volcanic ? volcanic_spill_shmem(nir)
+                                           : should_spill_shmem(ctx, nir->info.shared_size));
+   }
+   bool local_shmem = is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE &&
+                      nir->info.shared_size && !data->cs.global_shmem;
+   if (local_shmem && nir->info.zero_initialize_shared_memory) {
+      NIR_PASS(_, nir, nir_zero_initialize_shared_memory,
+               ALIGN_POT(nir->info.shared_size, 16), 16);
+      NIR_PASS(_, nir, pco_nir_lower_barriers, data, max_instances, is_volcanic);
+   }
+
    if (is_volcanic) {
       if (data->common.robust_buffer_access ||
           (nir->info.stage == MESA_SHADER_COMPUTE &&
@@ -1465,6 +1543,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                   &data->common);
       }
 
+      NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+               &(nir_load_store_vectorize_options){
+                  .modes = nir_var_mem_shared | nir_var_mem_ssbo,
+                  .callback = vectorize_volcanic_packed_io,
+                  .robust_modes = data->common.robust_buffer_access ? nir_var_mem_ssbo : 0,
+               });
       NIR_PASS(_,
                nir,
                nir_lower_mem_access_bit_sizes,
@@ -1474,6 +1558,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                            nir_var_mem_global | nir_var_mem_shared |
                            nir_var_mem_push_const,
                   .may_lower_unaligned_stores_to_atomics = true,
+                  .cb_data = &local_shmem,
                });
       pco_nir_lower_volcanic_sub32(nir);
       NIR_PASS(_, nir, pco_nir_lower_volcanic_sdot_4x8);
@@ -1487,10 +1572,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                &data->common);
    }
 
-   if (nir->info.stage == MESA_SHADER_COMPUTE &&
-       (PCO_DEBUG(GLOBAL_SHMEM) ||
-        (is_volcanic && nir->info.shared_size > 0) ||
-        should_spill_shmem(ctx, nir->info.shared_size))) {
+   if (nir->info.stage == MESA_SHADER_COMPUTE && data->cs.global_shmem) {
       /* On Volcanic, SR[9]*128 + SR[56] (cluster * 128 + local_addr_inst)
        * uniquely identifies each resident workgroup across all clusters and
        * multi-slot workgroups.
@@ -1503,7 +1585,6 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                pco_nir_lower_shared_io_to_global,
                usc_slots,
                shmem_max_inst);
-      data->cs.global_shmem = true;
    }
 
    if (data->common.null_descriptor) {
@@ -1514,7 +1595,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
-   NIR_PASS(_, nir, pco_nir_lower_io, data);
+   NIR_PASS(_, nir, pco_nir_lower_io, data, local_shmem);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
 
@@ -1862,9 +1943,10 @@ static bool sink_volcanic_byte_shift(UNUSED nir_builder *b, nir_alu_instr *alu,
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;
-   const bool schedule_buffers = ctx->dev_info &&
+   const bool volcanic_compute = ctx->dev_info &&
       ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-      nir->info.stage == MESA_SHADER_COMPUTE && data->cs.global_shmem &&
+      nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool schedule_buffers = volcanic_compute && nir->info.shared_size &&
       !pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data);
 
    nir_move_options move_options = nir_move_const_undef | nir_move_copies |
@@ -1918,6 +2000,20 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_shader_alu_pass, sink_volcanic_byte_shift,
                nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, group_short_buffer_loads);
+   }
+
+   if (volcanic_compute && nir->info.shared_size && !data->cs.global_shmem) {
+      bool dwords_only = true;
+      NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+               &(nir_load_store_vectorize_options){
+                  .modes = nir_var_mem_shared,
+                  .callback = vectorize_volcanic_packed_io,
+                  .cb_data = &dwords_only,
+               });
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, tag_volcanic_local_address,
+               nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_cse);
    }
 
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);

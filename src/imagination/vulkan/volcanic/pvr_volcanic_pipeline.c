@@ -153,10 +153,6 @@ static void pvr_volcanic_setup_compute_data(pco_data *data,
          data->cs.shmem.start = data->common.shareds;
          data->cs.shmem.count = 2U;
          data->common.shareds += 2U;
-      } else {
-         data->cs.shmem.start = data->common.coeffs;
-         data->cs.shmem.count = DIV_ROUND_UP(nir->info.shared_size, 4U);
-         data->common.coeffs += data->cs.shmem.count;
       }
    }
 

@@ -1533,7 +1533,7 @@ static pco_instr *trans_load_global(trans_ctx *tctx,
    assert(bits == 32);
 
    const enum pco_mcu_cache_mode_ld cache = get_ld_cache_mode(intr);
-   nir_alu_instr *add = (chans == 1 || chans == 8) && tctx->volcanic_cached_loads &&
+   nir_alu_instr *add = (chans <= 4 || chans == 8) && tctx->volcanic_cached_loads &&
                       cache != PCO_MCU_CACHE_MODE_LD_BYPASS
       ? single_slot_shared_addr(tctx, intr->src[0].ssa)
       : NULL;
@@ -1570,15 +1570,16 @@ static pco_instr *trans_store_global(trans_ctx *tctx,
    unsigned bits = pco_ref_get_bits(data_src);
 
    nir_alu_instr *add = single_slot_shared_addr(tctx, intr->src[1].ssa);
-   if (add && chans == 1 && bits == 32) {
+   if (add && bits == 32) {
       /* The bounded cluster/slot byte offset fits DMA's signed offset.
        * Keep both words of the backing BO address in SH through RA.
        */
       unsigned base = tctx->shader->data.cs.shmem.start;
       assert(!(base & 1U));
-      data_src = scalar_reg_src(tctx, intr->src[0].ssa, data_src);
+      if (chans == 1)
+         data_src = scalar_reg_src(tctx, intr->src[0].ssa, data_src);
       return pco_st32_buffer(&tctx->b, data_src, pco_ref_drc(PCO_DRC_0),
-                             pco_ref_imm8(1),
+                             pco_ref_imm8(chans),
                              pco_ref_hwreg_vec(base, PCO_REG_CLASS_SHARED, 2),
                              pco_ref_nir_alu_src_t(add, 2, tctx),
                              .workgroup_local = true,
@@ -2817,6 +2818,12 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
 
    case nir_intrinsic_load_shared:
       assert(tctx->stage == MESA_SHADER_COMPUTE);
+      if (tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+         unsigned bits = pco_ref_get_bits(dest);
+         dest = pco_ref_bits(dest, 32);
+         instr = pco_ld_local(&tctx->b, dest, src[0], pco_ref_imm8(bits));
+         break;
+      }
       instr = trans_load_common_store(tctx,
                                       intr,
                                       dest,
@@ -2828,6 +2835,11 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
 
    case nir_intrinsic_store_shared:
       assert(tctx->stage == MESA_SHADER_COMPUTE);
+      if (tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+         assert(nir_intrinsic_write_mask(intr) == BITFIELD_MASK(intr->num_components));
+         return pco_st_local(&tctx->b, pco_ref_bits(src[0], 32), src[1],
+                             pco_ref_imm8(pco_ref_get_bits(src[0])));
+      }
       instr = trans_store_common_store(tctx,
                                        intr,
                                        src[0],
@@ -3084,8 +3096,15 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_barrier:
-      if (!tctx->shader->data.cs.global_shmem || !tctx->shader->data.cs.shmem.count)
+      if (!tctx->shader->data.cs.global_shmem || !tctx->shader->data.cs.shmem.count) {
+         nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+         if (tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+             (modes & nir_var_mem_shared) &&
+             (modes & (nir_var_mem_ssbo | nir_var_mem_global | nir_var_image))) {
+            return pco_idf(&tctx->b, pco_ref_drc(PCO_DRC_0), pco_ref_null());
+         }
          return NULL;
+      }
       return pco_idf(&tctx->b, pco_ref_drc(PCO_DRC_0),
                      pco_ref_hwreg_vec(tctx->shader->data.cs.shmem.start,
                                        PCO_REG_CLASS_SHARED, 2),
@@ -3943,6 +3962,35 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
                           .roundzero = roundzero);
 }
 
+/* Read a half conversion directly from either half of the packed dword. */
+static pco_ref trans_half_source(trans_ctx *tctx, const nir_alu_instr *cast,
+                                 bool *high)
+{
+   pco_ref ref = pco_ref_nir_alu_src_t(cast, 0, tctx);
+   *high = false;
+   nir_scalar half = nir_scalar_resolved(cast->src[0].src.ssa, cast->src[0].swizzle[0]);
+   if (!nir_scalar_is_alu(half) ||
+       (nir_scalar_alu_op(half) != nir_op_u2u16 &&
+        nir_scalar_alu_op(half) != nir_op_i2i16))
+      return pco_ref_bits(ref, 32);
+
+   nir_alu_instr *unpack = nir_scalar_as_alu(half);
+   if (half.def->num_components != 1 || unpack->src[0].src.ssa->bit_size != 32)
+      return pco_ref_bits(ref, 32);
+
+   nir_scalar word = nir_scalar_chase_alu_src(half, 0);
+   if (nir_scalar_is_alu(word) && word.def->num_components == 1 &&
+       (nir_scalar_alu_op(word) == nir_op_ushr ||
+        nir_scalar_alu_op(word) == nir_op_ishr)) {
+      nir_scalar shift = nir_scalar_chase_alu_src(word, 1);
+      if (nir_scalar_is_const(shift) && nir_scalar_as_uint(shift) == 16) {
+         *high = true;
+         return pco_ref_nir_alu_src_t(nir_scalar_as_alu(word), 0, tctx);
+      }
+   }
+   return pco_ref_nir_alu_src_t(unpack, 0, tctx);
+}
+
 /**
  * \brief Translates a NIR alu instruction into PCO.
  *
@@ -3961,6 +4009,8 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    for (unsigned s = 0; s < num_srcs; ++s)
       src[s] = pco_ref_nir_alu_src_t(alu, s, tctx);
 
+   const bool volcanic = tctx->pco_ctx->dev_info &&
+                         tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
    pco_instr *instr;
    switch (alu->op) {
    case nir_op_fneg:
@@ -3998,9 +4048,25 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       instr = pco_fmul(&tctx->b, dest, src[0], src[1]);
       break;
 
-   case nir_op_ffma:
-      instr = pco_fmad(&tctx->b, dest, src[0], src[1], src[2]);
+   case nir_op_ffma: {
+      unsigned f16_srcs = 0;
+      if (volcanic && alu->def.num_components == 1 && alu->def.bit_size == 32) {
+         /* Keep the f32 accumulator and the original fused operation. */
+         for (unsigned i = 0; i < 2; i++) {
+            nir_scalar scalar = nir_scalar_resolved(alu->src[i].src.ssa,
+                                                     alu->src[i].swizzle[0]);
+            if (!nir_scalar_is_alu(scalar) || scalar.def->num_components != 1 ||
+                nir_scalar_alu_op(scalar) != nir_op_f2f32 ||
+                nir_scalar_as_alu(scalar)->src[0].src.ssa->bit_size != 16)
+               continue;
+            bool high;
+            src[i] = trans_half_source(tctx, nir_scalar_as_alu(scalar), &high);
+            f16_srcs |= (high ? 2U : 1U) << (2 * i);
+         }
+      }
+      instr = pco_fmad(&tctx->b, dest, src[0], src[1], src[2], .f16_srcs = f16_srcs);
       break;
+   }
 
    case nir_op_frcp:
       instr = pco_frcp(&tctx->b, dest, src[0]);
@@ -4246,6 +4312,15 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       }
       FALLTHROUGH;
    case nir_op_ior:
+      if (volcanic && alu->op == nir_op_ior && alu->def.bit_size == 32 &&
+          alu->def.num_components == 1) {
+         unsigned i = nir_src_is_const(alu->src[0].src) ? 0 : 1;
+         uint64_t value;
+         if (nir_alu_src_comp_get_uint(alu->src[i], 0, &value) &&
+             value == PCO_VOLCANIC_FLAT_LOCAL_TAG)
+            src[i] = pco_ref_imm32(value);
+      }
+      FALLTHROUGH;
    case nir_op_ixor:
    case nir_op_inot:
       instr = trans_logical(tctx, alu->op, dest, src[0], src[1]);
@@ -4302,6 +4377,15 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    case nir_op_f2f16_rtne:
    case nir_op_f2f16_rtz:
    case nir_op_f2f32:
+      if (volcanic && alu->op == nir_op_f2f32 &&
+          alu->src[0].src.ssa->bit_size == 16 && alu->def.num_components == 1) {
+         bool high;
+         pco_ref packed = trans_half_source(tctx, alu, &high);
+         instr = pco_unpck(&tctx->b, dest, pco_ref_elem(packed, high ? PCO_ELEM_E1 : 0),
+                          .pck_fmt = PCO_PCK_FMT_F16F16);
+         break;
+      }
+      FALLTHROUGH;
    case nir_op_f2i8:
    case nir_op_f2i16:
    case nir_op_f2i32:

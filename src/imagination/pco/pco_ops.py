@@ -353,6 +353,8 @@ OM_OFFSET_SD = op_mod_enum('offset_sd', [
 
 OM_IDF = op_mod('idf', BaseType.bool)
 OM_WORKGROUP_LOCAL = op_mod('workgroup_local', BaseType.bool)
+# Two bits per FMAD multiplicand: 0 = f32, 1 = f16 low, 2 = f16 high.
+OM_F16_SRCS = op_mod('f16_srcs', BaseType.uint)
 
 # Ops.
 
@@ -368,7 +370,7 @@ OM_VOTE_OP = op_mod_enum('vote_op', [
 ## Main.
 O_FADD = hw_op('fadd', OM_ALU + [OM_SAT], 1, 2, [], [[RM_ABS, RM_NEG, RM_FLR], [RM_ABS]])
 O_FMUL = hw_op('fmul', OM_ALU + [OM_SAT], 1, 2, [], [[RM_ABS, RM_NEG, RM_FLR], [RM_ABS]])
-O_FMAD = hw_op('fmad', OM_ALU + [OM_SAT, OM_LP], 1, 3, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG, RM_FLR]])
+O_FMAD = hw_op('fmad', OM_ALU + [OM_SAT, OM_LP, OM_F16_SRCS], 1, 3, [], [[RM_ABS, RM_NEG], [RM_ABS, RM_NEG], [RM_ABS, RM_NEG, RM_FLR]])
 O_FRCP = hw_op('frcp', OM_ALU, 1, 1, [], [[RM_ABS, RM_NEG]])
 O_FRSQ = hw_op('frsq', OM_ALU, 1, 1, [], [[RM_ABS, RM_NEG]])
 O_FLOG = hw_op('flog', OM_ALU, 1, 1, [], [[RM_ABS, RM_NEG]])
@@ -410,6 +412,8 @@ O_FITRP = hw_op('fitrp', [OM_EXEC_CND, OM_END, OM_ITR_MODE, OM_SAT], 1, 4)
 O_LD = hw_op('ld', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_LD], 1, 3)
 O_LD_BUFFER = hw_op('ld.buffer', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_LD], 1, 4)
 O_LD_WGID = hw_op('ld.wgid', OM_ALU_RPT1, 1, 1)
+O_LD_LOCAL = hw_op('ld.local', OM_ALU_RPT1, 1, 2)
+O_ST_LOCAL = hw_op('st.local', OM_ALU_RPT1, 0, 3)
 O_LD_REGBL = hw_op('ld.regbl', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_LD], 1, 3)
 
 O_ST = hw_direct_op('st', [OM_MCU_CACHE_MODE_ST, OM_IDF], 0, 6)

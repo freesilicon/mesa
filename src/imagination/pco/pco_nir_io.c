@@ -34,6 +34,11 @@ static inline bool is_inline_ubo(unsigned desc_set,
    return binding_data->is_inline_ubo;
 }
 
+struct lower_io_ctx {
+   pco_common_data *common;
+   bool local_shmem;
+};
+
 /**
  * \brief Lowers an I/O instruction.
  *
@@ -45,18 +50,37 @@ static inline bool is_inline_ubo(unsigned desc_set,
 static bool
 lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
+   const struct lower_io_ctx *ctx = cb_data;
    b->cursor = nir_before_instr(&intr->instr);
 
+   bool flat_local = false;
    switch (intr->intrinsic) {
-   case nir_intrinsic_load_push_constant:
+   case nir_intrinsic_barrier:
+      /* Multi-slot barriers already have a mutex rendezvous and no longer
+       * carry an execution scope. Emit one for flat-local single-slot
+       * workgroups too, leaving the memory barrier visible to NIR.
+       */
+      if (!ctx->local_shmem ||
+          nir_intrinsic_execution_scope(intr) != SCOPE_WORKGROUP ||
+          !(nir_intrinsic_memory_modes(intr) & nir_var_mem_shared))
+         return false;
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_mutex_pco(b, .mutex_id_pco = PCO_MUTEX_ID_BARRIER,
+                    .mutex_op_pco = PCO_MUTEX_OP_RELEASE_WAKEUP);
+      ctx->common->uses.barriers = true;
+      return true;
+
    case nir_intrinsic_load_shared:
+   case nir_intrinsic_store_shared:
+      flat_local = ctx->local_shmem;
+      break;
+
+   case nir_intrinsic_load_push_constant:
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:
-   case nir_intrinsic_store_shared:
       break;
 
    case nir_intrinsic_load_ubo: {
-      const pco_common_data *common = cb_data;
       unsigned desc_set;
       unsigned binding;
 
@@ -65,7 +89,7 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       pco_unpack_desc(packed_desc, &desc_set, &binding);
 
-      if (!is_inline_ubo(desc_set, binding, common))
+      if (!is_inline_ubo(desc_set, binding, ctx->common))
          return false;
 
       break;
@@ -83,8 +107,10 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       nir_intrinsic_set_base(intr, 0);
    }
 
-   /* Byte offset to DWORD offset. */
-   nir_src_rewrite(offset_src, nir_ushr_imm(b, byte_off, 2));
+   /* Keep flat-local addresses in bytes so that memory optimizations can
+    * work with normal byte offsets until the space tag is added.
+    */
+   nir_src_rewrite(offset_src, flat_local ? byte_off : nir_ushr_imm(b, byte_off, 2));
 
    return true;
 }
@@ -95,17 +121,10 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
  * \param[in,out] shader NIR shader.
  * \return True if the pass made progress.
  */
-bool pco_nir_lower_io(nir_shader *shader, pco_data *data)
+bool pco_nir_lower_io(nir_shader *shader, pco_data *data, bool local_shmem)
 {
-   pco_common_data *common = &data->common;
-   bool progress = false;
-
-   progress |= nir_shader_intrinsics_pass(shader,
-                                          lower_io,
-                                          nir_metadata_control_flow,
-                                          common);
-
-   return progress;
+   struct lower_io_ctx ctx = { .common = &data->common, .local_shmem = local_shmem };
+   return nir_shader_intrinsics_pass(shader, lower_io, nir_metadata_control_flow, &ctx);
 }
 
 /* A reduction often reads its own element as well as its peer's after
@@ -929,7 +948,10 @@ static bool lower_shared_io_to_global(nir_builder *b,
 
    nir_src *offset_src = nir_get_io_offset_src(intr);
    nir_def *shmem_buf_offset = nir_imul_imm(b, wg_idx, info->shared_size);
-   nir_def *offset = nir_iadd(b, offset_src->ssa, shmem_buf_offset);
+   nir_def *byte_off = offset_src->ssa;
+   if (nir_intrinsic_has_base(intr))
+      byte_off = nir_iadd_imm(b, byte_off, nir_intrinsic_base(intr));
+   nir_def *offset = nir_iadd(b, byte_off, shmem_buf_offset);
 
    nir_def *shared_base_ptr = nir_load_shared_base_ptr(b, 2, 32);
    nir_def *shared_base_ptr_lo = nir_channel(b, shared_base_ptr, 0);
