@@ -2455,6 +2455,7 @@ static bool vemit_wf_nop(struct vemit_ctx *vc, uint8_t wait)
    if (wait == 3U)
       return vemit_wf_nop(vc, 1U) && vemit_wf_nop(vc, 2U);
 
+   vc->shader->data.volcanic.ctrl_nops++;
    uint32_t words[4];
    unsigned len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
       .op = PCO_VOLCANIC_CTRL_NOP,
@@ -2614,6 +2615,7 @@ static void vemit_wf_set_tail(struct vemit_ctx *vc, const struct vbit_pos *sf_bi
 
 static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
 {
+   vc->shader->data.volcanic.ctrl_nops += c.op == PCO_VOLCANIC_CTRL_NOP;
    if (c.op == PCO_VOLCANIC_CTRL_LIMM && c.min_words == 0U) {
       const char *limm_mw = getenv("PVR_VOLCANIC_LIMM_MIN_WORDS");
       if (limm_mw && limm_mw[0] >= '1' && limm_mw[0] <= '3' &&
@@ -2763,6 +2765,7 @@ static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
                         &f.fence_wait, &prod_wf))
       return false;
    f.sf = prod_wf ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
+   vc->shader->data.volcanic.fop_waits += f.fence_wait != 0;
    if (vc->wf_tail_enabled && f.fence_wait && f.op == PCO_VOLCANIC_FOP_FMAD &&
        f.src0_fmt != PCO_VOLCANIC_FOP_FMT_F32 &&
        f.src1_fmt != PCO_VOLCANIC_FOP_FMT_F32)

@@ -5333,7 +5333,8 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
       tctx.volcanic_cached_loads = debug_get_bool_option("PVR_VOLCANIC_CACHED_LD", true);
       tctx.volcanic_f16x2_mma = ctx->dev_info->ident.device_id == 0x71244812 &&
                               nir->info.shared_size < 8192 &&
-                              debug_get_bool_option("PVR_VOLCANIC_F16X2_MMA", false);
+                              (pco_volcanic_paired_mma_enabled() ||
+                               debug_get_bool_option("PVR_VOLCANIC_F16X2_MMA", false));
    }
 
    nir_foreach_function_with_impl (func, impl, nir) {

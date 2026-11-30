@@ -431,6 +431,8 @@ static inline bool pco_opt_back_prop(pco_shader *shader)
 
          if (volcanic && (fold_volcanic_alu_move(uses, instr) ||
                           (shader->data.volcanic.stream_packed_mma &&
+                           (!shader->data.volcanic.compact_packed_mma ||
+                            shader->data.volcanic.stream_row_pairs) &&
                            fold_volcanic_packed_seed(uses, instr))))
             progress = true;
          else

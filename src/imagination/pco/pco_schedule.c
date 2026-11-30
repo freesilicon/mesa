@@ -56,6 +56,39 @@ static bool same_virtual_value(pco_ref a, pco_ref b)
    return a.type == b.type && a.val == b.val;
 }
 
+/* NIR has already made these reads consecutive. Keep every offset live
+ * until the batch ends so a later DMA result cannot overwrite it.
+ */
+static pco_instr *keep_matvec_load_offsets(pco_shader *shader, pco_instr *first)
+{
+   if (!shader->data.volcanic.matvec_dual_batch)
+      return NULL;
+   static const unsigned q8[] = { 1, 2, 8 };
+   static const unsigned f16[] = { 2, 4, 2 };
+   const unsigned *pattern = is_cached_buffer_load(first, 1) ? q8 : f16;
+   pco_instr *loads[6];
+   pco_instr *instr = first;
+   for (unsigned i = 0; i < ARRAY_SIZE(loads); i++) {
+      while (instr && instr->parent_block == first->parent_block && instr->op == PCO_OP_COMP)
+         instr = pco_next_instr(instr);
+      if (!instr || instr->parent_block != first->parent_block ||
+          !is_cached_buffer_load(instr, pattern[i % 3]) ||
+          !pco_ref_is_reg(instr->src[2]) ||
+          pco_ref_get_reg_class(instr->src[2]) != PCO_REG_CLASS_SHARED ||
+          instr->src[2].val == shader->data.cs.shmem.start)
+         return NULL;
+      loads[i] = instr;
+      instr = pco_next_instr(instr);
+   }
+
+   pco_instr *last = loads[ARRAY_SIZE(loads) - 1];
+   pco_builder b = pco_builder_create(last->parent_block->parent_func,
+                                      pco_cursor_after_instr(last));
+   for (unsigned i = 0; i + 1 < ARRAY_SIZE(loads); i++)
+      pco_keep_dma_offset(&b, loads[i]->src[3]);
+   return last;
+}
+
 static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch_xyz)
 {
    bool progress = false;
@@ -65,6 +98,12 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
       pco_foreach_block_in_func (block, func) {
          for (pco_instr *instr = pco_first_instr(block); instr && instr->parent_block == block;
               instr = pco_next_instr(instr)) {
+            pco_instr *matvec_end = keep_matvec_load_offsets(shader, instr);
+            if (matvec_end) {
+               instr = matvec_end;
+               progress = true;
+               continue;
+            }
             bool scalar = batch_scalars && is_cached_buffer_load(instr, 1);
             bool xyz = batch_xyz && width > 2 && is_cached_buffer_load(instr, 3);
             bool weights = width > 2 && is_cached_buffer_load(instr, 2) &&
@@ -86,6 +125,8 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
             pco_instr *loads[6] = { instr };
             unsigned count = 1;
             unsigned batch_width = staging ? 5 : scalar || xyz || weights || scale ? 3 : width;
+            if (short_ssbo && shader->data.volcanic.batch_short_reads)
+               batch_width = width;
             unsigned words = 1;
             pco_instr *offset_copy = NULL;
             for (pco_instr *next = pco_next_instr(instr);
@@ -452,9 +493,10 @@ bool pco_schedule(pco_shader *shader)
       progress |= schedule_volcanic_fmad_seeds(shader);
    if (shader->data.volcanic.stream_shared_loads &&
        shader->data.volcanic.uses_packed_mma && pco_volcanic_wf_tail_enabled()) {
-      if (!shader->data.volcanic.stream_row_pairs)
+      if (!shader->data.volcanic.stream_row_pairs && !shader->data.volcanic.compact_packed_mma)
          progress |= schedule_volcanic_packed_products(shader);
-      progress |= schedule_volcanic_packed_folds(shader);
+      if (!shader->data.volcanic.compact_packed_mma)
+         progress |= schedule_volcanic_packed_folds(shader);
    }
    pco_builder b;
    unsigned width = shader->data.volcanic.dma_batch_width ?: 5;
@@ -466,7 +508,7 @@ bool pco_schedule(pco_shader *shader)
        shader->nir->info.shared_size < 8192 &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        (width > 2 || shader->data.volcanic.schedule_for_pressure ||
-        shader->data.volcanic.batch_staging_loads) &&
+        shader->data.volcanic.batch_staging_loads || shader->data.volcanic.matvec_dual_batch) &&
        debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
       progress |= keep_dma_load_offsets(shader, width,
          debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", true));

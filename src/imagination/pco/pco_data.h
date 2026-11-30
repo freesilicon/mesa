@@ -18,11 +18,27 @@
 #include "nir/nir_lower_blend.h"
 #include "nir/nir_xfb_info.h"
 #include "util/format/u_format.h"
+#include "util/u_debug.h"
 
 #include <stdbool.h>
 
 #define PCO_POINT_SAMPLER 0xffff
 #define PCO_IA_SAMPLER 0xfffe
+
+static inline bool pco_volcanic_address_ivs_enabled(void)
+{
+   return debug_get_bool_option("PVR_VOLCANIC_ADDRESS_IVS", false);
+}
+
+static inline bool pco_volcanic_paired_mma_enabled(void)
+{
+   return debug_get_bool_option("PVR_VOLCANIC_F16X2_PAIRED", false);
+}
+
+static inline bool pco_volcanic_dual_batch_enabled(void)
+{
+   return debug_get_bool_option("PVR_VOLCANIC_MATVEC_DUAL_BATCH", false);
+}
 
 /* Compiler-specific forward-declarations. */
 typedef struct _pco_shader pco_shader;
@@ -266,11 +282,17 @@ typedef struct _pco_data {
       bool stream_row_pairs;
       bool stream_legacy_schedule;
       bool stream_packed_mma;
+      bool compact_packed_mma;
+      bool dot_tree;
+      bool matvec_dual_batch;
+      bool batch_short_reads;
       bool batch_staging_loads;
       unsigned temp_limit; /**< Preferred TEMP allocation before the full register file. */
       unsigned wgid_comps; /**< One for WorkGroupID.x, three if Y or Z is used. */
       unsigned dma_loads;
       unsigned dma_load_waits;
+      unsigned ctrl_nops;
+      unsigned fop_waits;
       unsigned tile_fmad_waits;
       bool uses_s8888_unpck;
       bool remat_pooled_constants;
