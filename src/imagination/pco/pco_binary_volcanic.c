@@ -4943,7 +4943,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          .op = PCO_VOLCANIC_FOP_FMOV,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
-         .fence_wait = vemit_consume_wait(vc),
+         .fence_wait = 0U,
          .dst0 = packed,
          .dst1 = pco_vreg_none(),
          .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
@@ -4957,11 +4957,9 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
          unsigned half = first ^ i;
          f.src2 = src[half];
          f.dst0_fmt = half ? PCO_VOLCANIC_FOP_FMT_F16_HI : PCO_VOLCANIC_FOP_FMT_F16_LO;
-         uint32_t w[4];
-         unsigned len = pco_volcanic_encode_fop(&f, w);
-         if (!vemit_append_words(vc, w, len))
+         f.fence_wait = 0U;
+         if (!vemit_fop(vc, f))
             return false;
-         f.fence_wait = 0;
       }
       if (!vreg_overlap(dst, 1, packed, 1) &&
           !vemit_reg_copy(vc, cc, dst, packed, false, false, false))

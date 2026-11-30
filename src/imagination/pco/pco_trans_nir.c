@@ -37,6 +37,7 @@ typedef struct _trans_ctx {
    bool ftz32b;
    bool olchk;
    bool volcanic_cached_loads;
+   bool volcanic_pack_half;
    bool volcanic_ibfe_s8;
 
    BITSET_WORD *float_types; /** NIR SSA float vars. */
@@ -4425,9 +4426,11 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    case nir_op_ior:
       if (volcanic && alu->op == nir_op_ior && alu->def.bit_size == 32 &&
           alu->def.num_components == 1) {
-         instr = trans_pack_half(tctx, alu, dest);
-         if (instr)
-            break;
+         if (tctx->volcanic_pack_half) {
+            instr = trans_pack_half(tctx, alu, dest);
+            if (instr)
+               break;
+         }
          unsigned i = nir_src_is_const(alu->src[0].src) ? 0 : 1;
          uint64_t value;
          if (nir_alu_src_comp_get_uint(alu->src[i], 0, &value) &&
@@ -5075,6 +5078,9 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
       .stage = shader->stage,
       .ftz32b =
          nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 32),
+      .volcanic_pack_half = ctx->dev_info &&
+         ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+         debug_get_bool_option("PVR_VOLCANIC_PACK_HALF", false),
       .volcanic_ibfe_s8 = ctx->dev_info &&
          ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
          debug_get_bool_option("PVR_VOLCANIC_IBFE_S8", false),

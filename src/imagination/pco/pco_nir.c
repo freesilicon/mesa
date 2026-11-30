@@ -2420,10 +2420,14 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (volcanic_compute && data->cs.global_shmem) {
+      const bool hoist_shmem_base =
+         debug_get_bool_option("PVR_VOLCANIC_HOIST_SHMEM_BASE", false);
       bool shared_offsets = false;
       NIR_PASS(shared_offsets, nir, pco_nir_opt_volcanic_shared_offsets);
-      NIR_PASS(shared_offsets, nir, nir_shader_alu_pass,
-               separate_volcanic_shared_base, nir_metadata_control_flow, NULL);
+      if (hoist_shmem_base) {
+         NIR_PASS(shared_offsets, nir, nir_shader_alu_pass,
+                  separate_volcanic_shared_base, nir_metadata_control_flow, NULL);
+      }
       if (shared_offsets) {
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
@@ -2441,7 +2445,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       }
       unsigned wg_size = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
                          nir->info.workgroup_size[2];
-      if (!nir->info.workgroup_size_variable && wg_size &&
+      if (hoist_shmem_base && !nir->info.workgroup_size_variable && wg_size &&
           wg_size <= pco_ctx_subgroup_size(ctx)) {
          bool hoisted = false;
          NIR_PASS(hoisted, nir, hoist_volcanic_shared_base);
