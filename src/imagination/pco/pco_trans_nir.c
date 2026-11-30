@@ -4429,6 +4429,10 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_mov:
+      if (pco_ref_get_bits(dest) == 8 || pco_ref_get_bits(dest) == 16) {
+         dest = pco_ref_bits(dest, 32);
+         src[0] = pco_ref_bits(src[0], 32);
+      }
       instr = pco_mov(&tctx->b, dest, src[0]);
       break;
 
@@ -4485,13 +4489,14 @@ static pco_instr *trans_const(trans_ctx *tctx, nir_load_const_instr *nconst)
       return pco_movi32(&tctx->b, dest, imm);
    }
 
+   dest = pco_ref_bits(dest, 32);
    pco_ref comps[NIR_MAX_VEC_COMPONENTS] = { 0 };
    for (unsigned c = 0; c < chans; ++c) {
-      comps[c] = pco_ref_new_ssa(tctx->func, pco_ref_get_bits(dest), 1);
+      comps[c] = pco_ref_new_ssa32(tctx->func);
 
       uint64_t val = nir_const_value_as_uint(nconst->value[c], num_bits);
       pco_ref imm =
-         pco_ref_imm(val, pco_bits(num_bits), pco_ref_get_dtype(dest));
+         pco_ref_bits(pco_ref_imm(val, pco_bits(num_bits), pco_ref_get_dtype(dest)), 32);
 
       pco_movi32(&tctx->b, comps[c], imm);
    }
@@ -4515,12 +4520,13 @@ static pco_instr *trans_undef(trans_ctx *tctx, nir_undef_instr *undef)
       return pco_mov(&tctx->b, dest, pco_ref_bits(pco_zero, 1));
    }
 
-   assert(num_bits == 32);
+   assert(num_bits <= 32);
+   dest = pco_ref_bits(dest, 32);
 
    if (pco_ref_is_scalar(dest)) {
       assert(chans == 1);
 
-      pco_ref imm = pco_ref_imm(0, pco_bits(num_bits), pco_ref_get_dtype(dest));
+      pco_ref imm = pco_ref_bits(pco_ref_imm(0, pco_bits(num_bits), pco_ref_get_dtype(dest)), 32);
 
       return pco_movi32(&tctx->b, dest, imm);
    }

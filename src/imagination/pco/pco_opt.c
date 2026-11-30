@@ -289,8 +289,10 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
       }
    }
 
-   assert(pco_ref_get_bits(*pdest_from) == pco_ref_get_bits(*pdest_to));
-   assert(pco_ref_get_chans(*pdest_from) == pco_ref_get_chans(*pdest_to));
+   if (pco_ref_get_bits(*pdest_from) != pco_ref_get_bits(*pdest_to) ||
+       pco_ref_get_chans(*pdest_from) != pco_ref_get_chans(*pdest_to))
+      return false;
+
    assert(!pco_ref_has_mods_set(*pdest_from) &&
           !pco_ref_has_mods_set(*pdest_to));
 

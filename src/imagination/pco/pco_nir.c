@@ -174,7 +174,7 @@ volcanic_mem_access_size_align(nir_intrinsic_op intrin,
                                UNUSED const void *cb_data)
 {
    uint32_t align = nir_combined_align(align_mul, align_offset);
-   if (bit_size == 32 && align >= 4) {
+   if (bytes >= 4 && align >= 4) {
       unsigned max_components =
          intrin == nir_intrinsic_load_shared && (access & ACCESS_COHERENT) ? 8 : 4;
       return (nir_mem_access_size_align){
@@ -1901,6 +1901,9 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                        lower_phi_with_undefs,
                        nir_metadata_control_flow,
                        NULL);
+
+   if (ctx->dev_info && ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      pco_nir_lower_volcanic_sub32(nir);
 
    if (pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data)) {
       nir_shader_instructions_pass(nir,
