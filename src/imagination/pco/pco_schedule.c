@@ -104,6 +104,61 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
    return progress;
 }
 
+static pco_instr *volcanic_fmad_seed_user(pco_instr *copy)
+{
+   if (!copy || copy->op != PCO_OP_MBYP || !pco_ref_is_vreg(copy->src[0]) ||
+       !pco_ref_is_ssa(copy->dest[0]) || pco_instr_get_rpt(copy) != 1 ||
+       !pco_instr_has_default_exec(copy) || pco_instr_get_end(copy) ||
+       pco_instr_get_atom(copy) || pco_ref_has_mods_set(copy->src[0]))
+      return NULL;
+
+   pco_instr *fmad = pco_next_instr(copy);
+   if (!fmad || fmad->parent_block != copy->parent_block ||
+       fmad->op != PCO_OP_FMAD || !pco_ref_is_ssa(fmad->dest[0]) ||
+       !pco_instr_has_default_exec(fmad) || pco_instr_get_end(fmad) ||
+       pco_instr_get_atom(fmad) ||
+       !pco_refs_are_equal(copy->dest[0], fmad->src[2], true))
+      return NULL;
+
+   unsigned formats = pco_instr_get_f16_srcs(fmad);
+   return (formats & 3) && (formats & 12) ? fmad : NULL;
+}
+
+/* Load the seeds of neighboring FMA chains together. The intervening FMAs
+ * write SSA values, so none can change a seed's source register.
+ */
+static bool schedule_volcanic_fmad_seeds(pco_shader *shader)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         for (pco_instr *copy = pco_first_instr(block);
+              copy && copy->parent_block == block; copy = pco_next_instr(copy)) {
+            pco_instr *first = volcanic_fmad_seed_user(copy);
+            if (!first)
+               continue;
+
+            pco_instr *last = first;
+            for (unsigned i = 1; i < 4; i++) {
+               pco_instr *next = pco_next_instr(last);
+               if (!next || next->parent_block != block)
+                  break;
+               pco_instr *fmad = volcanic_fmad_seed_user(next);
+               if (!fmad)
+                  break;
+
+               list_del(&next->link);
+               list_addtail(&next->link, &first->link);
+               last = fmad;
+               progress = true;
+            }
+            copy = last;
+         }
+      }
+   }
+   return progress;
+}
+
 /**
  * \brief Schedules instructions and inserts waits.
  *
@@ -113,6 +168,9 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
+   if (shader->data.volcanic.stream_shared_loads &&
+       shader->data.volcanic.stream_row_pairs)
+      progress |= schedule_volcanic_fmad_seeds(shader);
    pco_builder b;
    unsigned width = shader->data.volcanic.dma_batch_width ?: 5;
    /* At width two, let the encoder check whether the allocator left

@@ -2621,8 +2621,16 @@ static bool stream_volcanic_tile(nir_instr *first, nir_instr **end,
    tile.end = *end;
    memset(scheduled, 0, words * sizeof(*scheduled));
    util_dynarray_init(&tile.instrs, NULL);
-   bool valid = plan_volcanic_tile_instr(cols[0], &tile) &&
-                plan_volcanic_tile_instr(cols[1], &tile);
+   bool valid = true;
+   if (!legacy && rows_per_group == 2) {
+      /* Prepare all four addresses before issuing the first batch. */
+      for (unsigned j = 0; valid && j < ncols; j++)
+         valid = nir_foreach_src(cols[j], collect_volcanic_tile_instr, &tile);
+      for (unsigned r = 0; valid && r < rows_per_group; r++)
+         valid = nir_foreach_src(rows[r], collect_volcanic_tile_instr, &tile);
+   }
+   valid = valid && plan_volcanic_tile_instr(cols[0], &tile) &&
+                   plan_volcanic_tile_instr(cols[1], &tile);
    for (unsigned i = 0; valid && i < nrows; i += rows_per_group) {
       if (legacy) {
          for (unsigned j = 0; valid && j < ncols; j++) {
@@ -2630,6 +2638,12 @@ static bool stream_volcanic_tile(nir_instr *first, nir_instr **end,
                valid = plan_volcanic_tile_instr(fmas[i][j][k], &tile);
          }
       } else {
+         if (rows_per_group == 2) {
+            for (unsigned r = i; valid && r < i + rows_per_group; r++)
+               valid = nir_foreach_src(rows[r], collect_volcanic_tile_instr, &tile);
+            for (unsigned r = i; valid && r < i + rows_per_group; r++)
+               valid = plan_volcanic_tile_instr(rows[r], &tile);
+         }
          for (unsigned k = 0; valid && k < counts[i][0]; k++) {
             for (unsigned r = i; valid && r < i + rows_per_group; r++) {
                for (unsigned j = 0; valid && j < ncols; j++)
@@ -3400,7 +3414,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (!internal) {
-      bool reuse_pooled = schedule_buffers;
+      bool reuse_pooled = schedule_buffers && !data->volcanic.remat_pooled_constants;
       nir_shader_instructions_pass(nir,
                                    remat_load_const,
                                    nir_metadata_none,

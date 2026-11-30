@@ -281,7 +281,8 @@ static size_t pvr_volcanic_schedule_cost(pco_shader *shader, unsigned waves)
    const pco_data *data = pco_shader_data(shader);
    size_t cost = pco_shader_binary_size(shader) / 4 +
                  8 * data->volcanic.dma_loads +
-                 24 * data->volcanic.dma_load_waits;
+                 24 * data->volcanic.dma_load_waits +
+                 4 * data->volcanic.tile_fmad_waits;
    /* Prefer more resident waves when the reduction in work is small.
     * Only packed MMA considers the extra five-wave tier.
     */
@@ -417,8 +418,27 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
    };
    best.shader = pvr_volcanic_compile_compute(ctx, best.nir, data, layout, mem_ctx);
    best.waves = pvr_volcanic_compute_waves(device, best.shader);
-   unsigned base_waves = best.waves;
    const unsigned widths[] = { 5, 3, 2, 1 };
+   /* A four-wide unpack needs a contiguous destination. Try rematerializing
+    * reused constants when the vector pushes a small kernel over 30 TEMPs.
+    */
+   if (best.waves >= 10 && best.waves < 12 && best.shader &&
+       pco_shader_data(best.shader)->common.temps > 30 &&
+       pco_shader_data(best.shader)->volcanic.uses_s8888_unpck) {
+      struct pvr_volcanic_compute_variant compact = { 0 };
+      data.volcanic.temp_limit = 30;
+      data.volcanic.remat_pooled_constants = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(widths); i++) {
+         data.volcanic.dma_batch_width = widths[i];
+         pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 11, &compact);
+      }
+      if (compact.shader) {
+         pvr_volcanic_free_compute_variant(best);
+         best = compact;
+      }
+      data = best.options;
+   }
+   unsigned base_waves = best.waves;
    for (unsigned i = 0; i + 1 < ARRAY_SIZE(widths); ++i) {
       data.volcanic.dma_batch_width = widths[i];
       pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, base_waves, &best);
@@ -519,10 +539,11 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
          data.volcanic.stream_legacy_schedule = false;
       }
       data.volcanic.batch_staging_loads = true;
+      const unsigned stream_widths[] = { 4, 2, 1 };
       for (unsigned rows = 2; rows > 0; rows--) {
          data.volcanic.stream_row_pairs = rows == 2;
-         for (unsigned width = 2; width > 0; width--) {
-            data.volcanic.dma_batch_width = width;
+         for (unsigned i = 0; i < ARRAY_SIZE(stream_widths); i++) {
+            data.volcanic.dma_batch_width = stream_widths[i];
             if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, &best))
                break;
          }

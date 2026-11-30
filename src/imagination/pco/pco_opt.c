@@ -883,3 +883,101 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
 
    return progress;
 }
+
+
+struct s8888_group {
+   pco_instr *first;
+   pco_instr *cast[4];
+   pco_ref packed;
+   unsigned mask;
+};
+
+static bool is_plain_scalar_ssa32(pco_ref ref)
+{
+   return pco_ref_is_ssa(ref) && pco_ref_get_bits(ref) == 32 &&
+          pco_ref_get_chans(ref) == 1 &&
+          pco_refs_are_equal(ref, pco_ref_reset_mods(ref), true);
+}
+
+/* Collect conversions within one block so the unpack runs in the same
+ * execution mask as every scalar conversion. COMP keeps the original SSA
+ * definitions and aliases the lanes in RA without emitting copies.
+ */
+bool pco_volcanic_opt_s8888(pco_shader *shader)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      unsigned num_ssa = func->next_ssa;
+      pco_instr **defs = rzalloc_array(NULL, pco_instr *, num_ssa);
+      struct s8888_group *groups = rzalloc_array(NULL, struct s8888_group, num_ssa);
+      struct util_dynarray pending;
+      util_dynarray_init(&pending, NULL);
+
+      pco_foreach_block_in_func (block, func) {
+         pco_foreach_instr_in_block (instr, block) {
+            if (instr->op == PCO_OP_SEXT_BYTE && pco_ref_is_ssa(instr->dest[0]))
+               defs[instr->dest[0].val] = instr;
+
+            if (instr->op != PCO_OP_UNPCK ||
+                pco_instr_get_pck_fmt(instr) != PCO_PCK_FMT_S32 ||
+                pco_instr_get_rpt(instr) != 1 || pco_instr_get_scale(instr) ||
+                pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX ||
+                pco_instr_get_end(instr) || pco_instr_get_atom(instr) ||
+                !is_plain_scalar_ssa32(instr->src[0]) ||
+                !is_plain_scalar_ssa32(instr->dest[0]))
+               continue;
+
+            pco_instr *sext = defs[instr->src[0].val];
+            if (!sext || sext->op != PCO_OP_SEXT_BYTE || sext->parent_block != block ||
+                pco_instr_get_exec_cnd(sext) != PCO_EXEC_CND_E1_ZX ||
+                pco_instr_get_end(sext) || pco_instr_get_atom(sext) ||
+                !is_plain_scalar_ssa32(sext->src[0]) || !pco_ref_is_imm(sext->src[1]))
+               continue;
+
+            unsigned lane = pco_ref_get_imm(sext->src[1]);
+            if (lane >= 4)
+               continue;
+
+            pco_ref packed = sext->src[0];
+            struct s8888_group *group = &groups[packed.val];
+            if (!group->first) {
+               group->first = instr;
+               group->packed = packed;
+               util_dynarray_append_typed(&pending, struct s8888_group *, group);
+            }
+            if (!group->cast[lane]) {
+               group->cast[lane] = instr;
+               group->mask |= 1U << lane;
+            }
+         }
+
+         util_dynarray_foreach (&pending, struct s8888_group *, entry) {
+            struct s8888_group *group = *entry;
+            if (util_bitcount(group->mask) >= 3) {
+               pco_builder b = pco_builder_create(func, pco_cursor_before_instr(group->first));
+               pco_ref unpacked = pco_ref_new_ssa(func, 32, 4);
+               pco_unpck(&b, unpacked, group->packed, .pck_fmt = PCO_PCK_FMT_S8888, .rpt = 4);
+
+               for (unsigned lane = 0; lane < ARRAY_SIZE(group->cast); lane++) {
+                  pco_instr *cast = group->cast[lane];
+                  if (!cast)
+                     continue;
+                  b = pco_builder_create(func, pco_cursor_before_instr(cast));
+                  pco_comp(&b, cast->dest[0], unpacked, pco_ref_imm8(lane));
+                  pco_instr_delete(cast);
+               }
+               progress = true;
+            }
+            *group = (struct s8888_group){ 0 };
+         }
+         util_dynarray_clear(&pending);
+      }
+
+      util_dynarray_fini(&pending);
+      ralloc_free(groups);
+      ralloc_free(defs);
+   }
+
+   shader->data.volcanic.uses_s8888_unpck = progress;
+   return progress;
+}

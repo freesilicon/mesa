@@ -270,6 +270,9 @@ typedef struct _pco_data {
       unsigned wgid_comps; /**< One for WorkGroupID.x, three if Y or Z is used. */
       unsigned dma_loads;
       unsigned dma_load_waits;
+      unsigned tile_fmad_waits;
+      bool uses_s8888_unpck;
+      bool remat_pooled_constants;
       unsigned batched_xyz_loads;
       bool shared_loads_coalesced;
       unsigned hoist_imad_products; /**< Mask of repeated products to hoist per loop. */

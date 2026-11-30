@@ -12,6 +12,7 @@
 
 #include "pco.h"
 #include "pco_internal.h"
+#include "util/u_debug.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -48,6 +49,14 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
       progress = false;
       PCO_PASS(progress, shader, pco_dce);
    } while (progress);
+
+   if (ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       debug_get_bool_option("PVR_VOLCANIC_S8888_UNPCK", true)) {
+      progress = false;
+      PCO_PASS(progress, shader, pco_volcanic_opt_s8888);
+      if (progress)
+         PCO_PASS(_, shader, pco_dce);
+   }
 
    /* TODO: schedule after RA instead as e.g. vecs may no longer be the first
     * time a drc result is used.
