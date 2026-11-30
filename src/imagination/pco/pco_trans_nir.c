@@ -38,6 +38,7 @@ typedef struct _trans_ctx {
    bool olchk;
    bool volcanic_cached_loads;
    bool volcanic_pack_half;
+   bool volcanic_f16x2_mma;
    bool volcanic_ibfe_s8;
 
    BITSET_WORD *float_types; /** NIR SSA float vars. */
@@ -4057,6 +4058,136 @@ static bool trans_scalar_alu(nir_scalar s, nir_op op)
           nir_scalar_alu_op(s) == op;
 }
 
+enum volcanic_half_source {
+   VOLCANIC_HALF_LO = 1,
+   VOLCANIC_HALF_HI = 2,
+   VOLCANIC_F16X2 = 3,
+};
+
+static nir_scalar volcanic_packed_half_word(nir_scalar cast, bool *high)
+{
+   *high = false;
+   if (cast.def->bit_size != 32 || !trans_scalar_alu(cast, nir_op_f2f32))
+      return (nir_scalar){ 0 };
+   nir_scalar half = nir_scalar_chase_alu_src(cast, 0);
+   if (half.def->bit_size != 16)
+      return (nir_scalar){ 0 };
+   if (!trans_scalar_alu(half, nir_op_u2u16) && !trans_scalar_alu(half, nir_op_i2i16))
+      return half;
+
+   nir_scalar word = nir_scalar_chase_alu_src(half, 0);
+   if (word.def->bit_size != 32)
+      return half;
+   if (trans_scalar_alu(word, nir_op_ushr) || trans_scalar_alu(word, nir_op_ishr)) {
+      nir_scalar shift = nir_scalar_chase_alu_src(word, 1);
+      if (nir_scalar_is_const(shift) && nir_scalar_as_uint(shift) == 16) {
+         *high = true;
+         return nir_scalar_chase_alu_src(word, 0);
+      }
+   }
+   return word;
+}
+
+static unsigned volcanic_packed_half_pair(nir_scalar lo, nir_scalar hi)
+{
+   bool lo_high, hi_high;
+   nir_scalar lo_word = volcanic_packed_half_word(lo, &lo_high);
+   nir_scalar hi_word = volcanic_packed_half_word(hi, &hi_high);
+   if (!lo_word.def || !nir_scalar_equal(lo_word, hi_word) || (lo_high && !hi_high))
+      return 0;
+   if (lo_high == hi_high)
+      return lo_high ? VOLCANIC_HALF_HI : VOLCANIC_HALF_LO;
+   return VOLCANIC_F16X2;
+}
+
+static bool volcanic_mma_term(nir_scalar term, nir_block *block)
+{
+   return term.def && term.def->bit_size == 32 &&
+          trans_scalar_alu(term, nir_op_ffma) && nir_def_block(term.def) == block &&
+          !nir_alu_instr_is_exact(nir_scalar_as_alu(term)) &&
+          !nir_alu_instr_no_reassoc(nir_scalar_as_alu(term));
+}
+
+static nir_scalar volcanic_mma_next(nir_scalar term)
+{
+   if (!list_is_singular(&term.def->uses))
+      return (nir_scalar){ 0 };
+   nir_src *use = list_first_entry(&term.def->uses, nir_src, use_link);
+   if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_alu)
+      return (nir_scalar){ 0 };
+   nir_alu_instr *next = nir_instr_as_alu(nir_src_use_instr(use));
+   if (next->op != nir_op_ffma || use != &next->src[2].src)
+      return (nir_scalar){ 0 };
+   return nir_get_scalar(&next->def, 0);
+}
+
+/* Accumulate eight products in two half lanes and fold into f32 at the end.
+ * Emit each packed operation at its second scalar product so its inputs
+ * can be released before the next pair. Match the entire group before
+ * changing any result to packed bits.
+ */
+static pco_instr *trans_packed_mma(trans_ctx *tctx, nir_alu_instr *alu,
+                                   pco_ref dest)
+{
+   nir_scalar current = nir_get_scalar(&alu->def, 0);
+   nir_block *block = alu->instr.block;
+   if (!volcanic_mma_term(current, block) ||
+       !trans_scalar_alu(nir_scalar_chase_alu_src(current, 0), nir_op_f2f32))
+      return NULL;
+
+   unsigned depth = 0;
+   for (nir_scalar cur = current;; ++depth) {
+      nir_scalar prev = nir_scalar_chase_alu_src(cur, 2);
+      if (!volcanic_mma_term(prev, block) ||
+          !nir_scalar_equal(volcanic_mma_next(prev), cur))
+         break;
+      cur = prev;
+   }
+
+   nir_scalar terms[8];
+   unsigned pos = depth % ARRAY_SIZE(terms);
+   if (!(pos & 1))
+      return NULL;
+   terms[pos] = current;
+   for (unsigned i = pos; i > 0; --i)
+      terms[i - 1] = nir_scalar_chase_alu_src(terms[i], 2);
+   for (unsigned i = pos + 1; i < ARRAY_SIZE(terms); ++i) {
+      terms[i] = volcanic_mma_next(terms[i - 1]);
+      if (!volcanic_mma_term(terms[i], block))
+         return NULL;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(terms); i += 2) {
+      nir_scalar hi = terms[i], lo = terms[i + 1];
+      nir_scalar a = nir_scalar_chase_alu_src(lo, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(lo, 1);
+      nir_scalar x = nir_scalar_chase_alu_src(hi, 0);
+      nir_scalar y = nir_scalar_chase_alu_src(hi, 1);
+      if (!((volcanic_packed_half_pair(a, x) == VOLCANIC_F16X2 &&
+             volcanic_packed_half_pair(b, y) == VOLCANIC_F16X2) ||
+            (volcanic_packed_half_pair(a, y) == VOLCANIC_F16X2 &&
+             volcanic_packed_half_pair(b, x) == VOLCANIC_F16X2)))
+         return NULL;
+   }
+
+   bool high;
+   pco_ref a = trans_half_source(tctx, nir_scalar_as_alu(nir_scalar_chase_alu_src(current, 0)),
+                                 &high);
+   pco_ref b = trans_half_source(tctx, nir_scalar_as_alu(nir_scalar_chase_alu_src(current, 1)),
+                                 &high);
+   pco_ref acc = pos == 1 ? pco_zero : pco_ref_nir_def_t(terms[pos - 2].def, tctx);
+   bool end = pos == ARRAY_SIZE(terms) - 1;
+   pco_ref packed = end ? pco_ref_new_ssa32(tctx->func) : dest;
+   pco_instr *mad = pco_packed_fmad(&tctx->b, packed, a, b, acc,
+                                   .f16_srcs = VOLCANIC_F16X2 * 0x15);
+   if (!end)
+      return mad;
+
+   pco_ref base = pco_ref_nir_alu_src_t(nir_scalar_as_alu(terms[0]), 2, tctx);
+   pco_ref partial = pco_ref_new_ssa32(tctx->func);
+   pco_fadd_half(&tctx->b, partial, base, packed, .f16_srcs = VOLCANIC_HALF_LO << 2);
+   return pco_fadd_half(&tctx->b, dest, partial, packed, .f16_srcs = VOLCANIC_HALF_HI << 2);
+}
+
 /* A signed byte times a widened half is exactly representable in f32
  * for finite operands. Keep both F32 inputs and the original conversion
  * rounding mode when folding the pack into the multiply.
@@ -4118,6 +4249,35 @@ static pco_instr *trans_pack_half(trans_ctx *tctx, nir_alu_instr *alu, pco_ref d
    nir_alu_instr *hi_cast = nir_scalar_as_alu(hi);
    if (lo_cast->src[0].src.ssa->bit_size != 32 || hi_cast->src[0].src.ssa->bit_size != 32)
       return NULL;
+
+   nir_scalar lo_alu = nir_scalar_chase_alu_src(lo, 0);
+   nir_scalar hi_alu = nir_scalar_chase_alu_src(hi, 0);
+   bool add = trans_scalar_alu(lo_alu, nir_op_fadd) && trans_scalar_alu(hi_alu, nir_op_fadd);
+   bool mul = trans_scalar_alu(lo_alu, nir_op_fmul) && trans_scalar_alu(hi_alu, nir_op_fmul);
+   if (add || mul) {
+      for (unsigned swap = 0; swap < 2; ++swap) {
+         nir_scalar lo_a = nir_scalar_chase_alu_src(lo_alu, 0);
+         nir_scalar lo_b = nir_scalar_chase_alu_src(lo_alu, 1);
+         unsigned fmt_a = volcanic_packed_half_pair(lo_a, nir_scalar_chase_alu_src(hi_alu, swap));
+         unsigned fmt_b = volcanic_packed_half_pair(lo_b, nir_scalar_chase_alu_src(hi_alu, 1 - swap));
+         if (fmt_a && fmt_b && (fmt_a == VOLCANIC_F16X2 || fmt_b == VOLCANIC_F16X2)) {
+            bool high;
+            pco_ref a = trans_half_source(tctx, nir_scalar_as_alu(lo_a), &high);
+            pco_ref b = trans_half_source(tctx, nir_scalar_as_alu(lo_b), &high);
+            if (fmt_a != VOLCANIC_F16X2) {
+               SWAP(a, b);
+               SWAP(fmt_a, fmt_b);
+            }
+            if (mul)
+               return pco_packed_fmul(&tctx->b, dst, a, b, .f16_srcs = fmt_a | (fmt_b << 2),
+                                       .roundzero = op == nir_op_f2f16_rtz);
+            /* The packed add form uses two packed operands. */
+            if (fmt_b == VOLCANIC_F16X2)
+               return pco_packed_fadd(&tctx->b, dst, a, b, .f16_srcs = fmt_a | (fmt_b << 2),
+                                       .roundzero = op == nir_op_f2f16_rtz);
+         }
+      }
+   }
 
    nir_alu_instr *lo_mul = trans_half_pack_mul(lo_cast);
    nir_alu_instr *hi_mul = trans_half_pack_mul(hi_cast);
@@ -4222,6 +4382,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_ffma: {
+      if (tctx->volcanic_f16x2_mma && alu->def.num_components == 1 &&
+          alu->def.bit_size == 32) {
+         instr = trans_packed_mma(tctx, alu, dest);
+         if (instr)
+            break;
+      }
       unsigned f16_srcs = 0;
       if (volcanic && alu->def.num_components == 1 && alu->def.bit_size == 32) {
          /* Keep the f32 accumulator and the original fused operation. */
@@ -4518,12 +4684,6 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
             if (tctx->volcanic_ibfe_s8 && fixed && amount <= 24 && amount % 8 == 0) {
                instr = pco_sext_byte(&tctx->b, dest, pco_ref_nir_alu_src_t(lsl, 0, tctx),
                                      pco_ref_imm8(3 - amount / 8));
-               break;
-            }
-            if (debug_get_bool_option("PVR_VOLCANIC_FUSE_BYTE_SHIFTS", false)) {
-               instr = pco_lsl_asr(&tctx->b, dest,
-                                   pco_ref_nir_alu_src_t(lsl, 0, tctx),
-                                   pco_ref_nir_alu_src_t(lsl, 1, tctx), src[1]);
                break;
             }
          }
@@ -5143,8 +5303,13 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
       tctx.olchk = !data->fs.uses.olchk_skip;
 
    if (shader->stage == MESA_SHADER_COMPUTE && shader->data.cs.global_shmem &&
-       ctx->dev_info && ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+       ctx->dev_info && ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       tctx.volcanic_cached_loads = debug_get_bool_option("PVR_VOLCANIC_CACHED_LD", true);
+      tctx.volcanic_f16x2_mma = ctx->dev_info->ident.device_id == 0x71244812 &&
+                              nir->info.shared_size < 8192 &&
+                              !shader->data.volcanic.disable_packed_mma &&
+                              debug_get_bool_option("PVR_VOLCANIC_F16X2_MMA", false);
+   }
 
    nir_foreach_function_with_impl (func, impl, nir) {
       trans_func(&tctx, impl);

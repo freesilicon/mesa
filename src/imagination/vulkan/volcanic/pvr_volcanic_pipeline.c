@@ -291,6 +291,7 @@ struct pvr_volcanic_compute_variant {
    pco_shader *shader;
    pco_data options;
    unsigned waves;
+   unsigned coalesced_waves;
 };
 
 static void pvr_volcanic_free_compute_variant(struct pvr_volcanic_compute_variant variant)
@@ -321,6 +322,9 @@ static bool pvr_volcanic_try_compute_variant(
    bool hoisted = compiled && compiled->volcanic.hoist_imad_products;
    bool applied = (!options.volcanic.shared_load_pairs || coalesced) &&
                   (!options.volcanic.hoist_imad_products || hoisted);
+   unsigned coalesced_waves = best->coalesced_waves;
+   if (coalesced)
+      coalesced_waves = MAX2(coalesced_waves, trial.waves);
 
    /* The XYZ experiment can use one extra TEMP allocation tier to issue
     * all three reads before unpacking the weights.
@@ -339,6 +343,7 @@ static bool pvr_volcanic_try_compute_variant(
    } else {
       pvr_volcanic_free_compute_variant(trial);
    }
+   best->coalesced_waves = coalesced_waves;
    return applied;
 }
 
@@ -374,11 +379,28 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
    }
 
    if (base_waves >= 11) {
+      /* Prefer twelve waves when the same batch fits a tighter allocation. */
+      if (best.waves == 11) {
+         data = best.options;
+         data.volcanic.temp_limit = 26;
+         pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 12, &best);
+      }
+      /* Try keeping the lane displacement across the unrolled body
+       * without losing another resident wave. */
       data = best.options;
-      data.volcanic.temp_limit = 26;
+      data.volcanic.keep_lane_inputs = true;
+      data.volcanic.temp_limit = best.waves >= 12 ? 26 : 30;
+      for (unsigned i = 0; i < ARRAY_SIZE(widths); ++i) {
+         data.volcanic.dma_batch_width = widths[i];
+         pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx,
+                                         best.waves, &best);
+      }
+      data = best.options;
+      unsigned min_waves = MIN2(best.waves, 12);
+      data.volcanic.temp_limit = min_waves == 12 ? 26 : 30;
       for (unsigned mask = 7; mask > 0; --mask) {
          data.volcanic.hoist_imad_products = mask;
-         if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 12, &best) &&
+         if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, min_waves, &best) &&
              mask == 7)
             break;
       }
@@ -407,6 +429,37 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
             if (best.options.volcanic.shared_load_words == words &&
                 best.options.volcanic.shared_load_pairs == pairs)
                break;
+         }
+      }
+      if (best.options.volcanic.shared_load_pairs) {
+         data = best.options;
+         data.volcanic.dma_batch_width = 6;
+         /* Keep a seven-wave floor if an earlier wider load schedule
+          * proved it feasible, even when the cost model picked six. */
+         unsigned min_waves = best.coalesced_waves >= 7 || best.waves >= 7 ? 7 : 6;
+         if (min_waves == 6 &&
+             debug_get_bool_option("PVR_VOLCANIC_F16X2_MMA", false)) {
+            /* Half accumulators change liveness. Also check the original
+             * four-word schedule before giving up a wave for early loads.
+             */
+            pco_data reference = data;
+            reference.volcanic.disable_packed_mma = true;
+            reference.volcanic.dma_batch_width = 1;
+            reference.volcanic.shared_load_words = 4;
+            reference.volcanic.shared_load_pairs = 6;
+            reference.volcanic.schedule_for_pressure = true;
+            nir_shader *reference_nir = nir_shader_clone(mem_ctx, *nir);
+            pco_shader *reference_shader =
+               pvr_volcanic_compile_compute(ctx, reference_nir, reference, layout, mem_ctx);
+            if (pvr_volcanic_compute_waves(device, reference_shader) >= 7)
+               min_waves = 7;
+            ralloc_free(reference_shader);
+            ralloc_free(reference_nir);
+         }
+         pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, min_waves, &best);
+         if (!data.volcanic.schedule_for_pressure) {
+            data.volcanic.schedule_for_pressure = true;
+            pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, min_waves, &best);
          }
       }
    }

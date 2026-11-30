@@ -97,11 +97,10 @@ opt_volcanic_packed.append((
    ('ushr', a, ('ishl', b, 4)),
 ))
 
-# A 34-byte block stride would stage its multiplier through SH and TEMP.
-# Form the two powers of two directly.
+# The unrolled tile index adds multiples of 32 to the same lane.
 opt_volcanic_packed.append((
-   ('imul@32', a, 34),
-   ('iadd', ('ishl', a, 1), ('ishl', a, 5)),
+   ('iand@32', ('iadd', a, 'b(is_unsigned_multiple_of_32)'), 31),
+   ('iand', a, 31),
 ))
 
 opt_volcanic_packed.append((

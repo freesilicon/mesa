@@ -354,7 +354,7 @@ OM_OFFSET_SD = op_mod_enum('offset_sd', [
 
 OM_IDF = op_mod('idf', BaseType.bool)
 OM_WORKGROUP_LOCAL = op_mod('workgroup_local', BaseType.bool)
-# Two bits per FMAD multiplicand: 0 = f32, 1 = f16 low, 2 = f16 high.
+# Two bits per source: 0 = f32, 1 = f16 low, 2 = f16 high, 3 = f16x2.
 OM_F16_SRCS = op_mod('f16_srcs', BaseType.uint)
 
 # Ops.
@@ -387,6 +387,10 @@ O_FDSYF = hw_op('fdsyf', OM_ALU, 1, 1, [], [[RM_ABS, RM_NEG]])
 O_PCK = hw_op('pck', OM_ALU + [OM_PCK_FMT, OM_ROUNDZERO, OM_SCALE], 1, 1)
 O_PACK_HALF = hw_op('pack.half', OM_ALU_RPT1 + [OM_ROUNDZERO], 1, 2)
 O_PACK_HALF_MUL = hw_op('pack.half.mul', OM_ALU_RPT1 + [OM_ROUNDZERO], 1, 4)
+O_PACKED_FADD = hw_op('packed.fadd', OM_ALU_RPT1 + [OM_F16_SRCS, OM_ROUNDZERO], 1, 2)
+O_PACKED_FMUL = hw_op('packed.fmul', OM_ALU_RPT1 + [OM_F16_SRCS, OM_ROUNDZERO], 1, 2)
+O_PACKED_FMAD = hw_op('packed.fmad', OM_ALU_RPT1 + [OM_F16_SRCS, OM_ROUNDZERO], 1, 3)
+O_FADD_HALF = hw_op('fadd.half', OM_ALU_RPT1 + [OM_F16_SRCS], 1, 2)
 O_MERGE_HALVES = hw_op('merge.halves', OM_ALU_RPT1, 1, 2)
 O_PCK_PROG = hw_op('pck.prog', OM_ALU + [OM_ROUNDZERO, OM_SCALE], 1, 2)
 O_ADD64_32 = hw_op('add64_32', OM_ALU + [OM_S], 2, 4, [], [[RM_ABS, RM_NEG], [], [RM_ABS, RM_NEG]])
@@ -462,7 +466,6 @@ O_REV = hw_op('rev', OM_ALU, 1, 1)
 O_SHUFFLE = hw_op('shuffle', OM_ALU, 1, 2)
 O_LOGICAL = hw_op('logical', OM_ALU + [OM_LOGIOP], 1, 4)
 O_SHIFT = hw_op('shift', OM_ALU + [OM_SHIFTOP], 1, 3)
-O_LSL_ASR = hw_op('lsl.asr', OM_ALU_RPT1, 1, 3)
 O_ALIGN_DOWN = hw_op('align.down', OM_ALU_RPT1, 1, 2)
 O_SEXT_BYTE = hw_op('sext.byte', OM_ALU_RPT1, 1, 2)
 

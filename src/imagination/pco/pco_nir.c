@@ -176,13 +176,14 @@ volcanic_mem_access_size_align(nir_intrinsic_op intrin,
    bool local = *(const bool *)cb_data &&
                 (intrin == nir_intrinsic_load_shared ||
                  intrin == nir_intrinsic_store_shared);
-   if (bytes >= 4 && align >= 4) {
+   unsigned min_align = intrin == nir_intrinsic_load_ssbo ? 2 : 4;
+   if (bytes >= 4 && align >= min_align) {
       unsigned max_components =
          !local && intrin == nir_intrinsic_load_shared && (access & ACCESS_COHERENT) ? 8 : 4;
       return (nir_mem_access_size_align){
          .num_components = MIN2(bytes / 4, max_components),
          .bit_size = 32,
-         .align = 4,
+         .align = min_align,
          .shift = nir_mem_access_shift_method_scalar,
       };
    }
@@ -698,7 +699,8 @@ static bool vectorize_volcanic_packed_io(unsigned align_mul, unsigned align_offs
    unsigned max_bits = low->intrinsic == nir_intrinsic_load_shared &&
                        !(nir_intrinsic_access(low) & ACCESS_COHERENT) &&
                        nir_combined_align(align_mul, align_offset) < 16 ? 64 : 128;
-   return hole_size == 0 && nir_combined_align(align_mul, align_offset) >= 4 &&
+   unsigned min_align = low->intrinsic == nir_intrinsic_load_ssbo ? 2 : 4;
+   return hole_size == 0 && nir_combined_align(align_mul, align_offset) >= min_align &&
           ((!dwords_only && bit_size == 16) || (shared && bit_size == 32)) &&
           bit_size * num_components <= max_bits;
 }
@@ -749,14 +751,48 @@ static nir_deref_instr *packed_halfword(nir_instr *instr)
           nir_deref_mode_is(elem, nir_var_mem_ssbo) ? elem : NULL;
 }
 
-/* Four adjacent halfwords in the payload of a 34-byte block. Build the burst
- * while the deref still proves the two-byte header and the descriptor base.
+/* Identify the descriptor-relative base of an array of 34-byte records.
+ * Some views of the same descriptor have different struct types.
+ */
+static nir_deref_instr *volcanic_packed_record_root(nir_deref_instr *record)
+{
+   if (record->deref_type != nir_deref_type_array || !record->arr.in_bounds ||
+       nir_deref_instr_array_stride(record) != 34)
+      return NULL;
+
+   nir_deref_instr *records = nir_deref_instr_parent(record);
+   if (!records || records->deref_type != nir_deref_type_struct)
+      return NULL;
+   nir_deref_instr *root = nir_deref_instr_parent(records);
+   if (!root || root->deref_type != nir_deref_type_cast || nir_deref_instr_parent(root) ||
+       root->cast.align_mul < 4 || root->cast.align_offset % 4 != 0 ||
+       !nir_def_is_intrinsic(root->parent.ssa) ||
+       nir_def_as_intrinsic(root->parent.ssa)->intrinsic != nir_intrinsic_load_vulkan_descriptor ||
+       glsl_get_struct_field_offset(root->type, records->strct.index) != 0)
+      return NULL;
+   return root;
+}
+
+static nir_def *load_volcanic_packed_words(nir_builder *b, nir_deref_instr *root,
+                                          nir_def *offset, unsigned words,
+                                          enum gl_access_qualifier access)
+{
+   nir_deref_instr *base = nir_build_deref_cast(b, &root->def, nir_var_mem_ssbo,
+                                               glsl_uint8_t_type(), 1);
+   nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, base, offset);
+   nir_deref_instr *vec = nir_build_deref_cast_with_alignment(
+      b, &ptr->def, nir_var_mem_ssbo, glsl_vector_type(GLSL_TYPE_UINT, words), 0, 2, 0);
+   return nir_load_deref_with_access(b, vec, access);
+}
+
+/* Combine consecutive payload halfwords before pointer lowering obscures
+ * their common base. The burst spans exactly the original accesses.
  */
 static bool lower_packed_halfwords(nir_builder *b, nir_intrinsic_instr *intr,
                                    void *data)
 {
    nir_deref_instr *first = packed_halfword(&intr->instr);
-   if (!first)
+   if (!first || nir_def_is_unused(&intr->def))
       return false;
 
    nir_deref_instr *payload = nir_deref_instr_parent(first);
@@ -764,28 +800,19 @@ static bool lower_packed_halfwords(nir_builder *b, nir_intrinsic_instr *intr,
        nir_deref_instr_array_stride(first) != 2)
       return false;
 
-   nir_deref_instr *block = nir_deref_instr_parent(payload);
-   if (block->deref_type != nir_deref_type_array || !block->arr.in_bounds ||
-       nir_deref_instr_array_stride(block) != 34 ||
-       glsl_get_struct_field_offset(block->type, payload->strct.index) != 2)
+   nir_deref_instr *record = nir_deref_instr_parent(payload);
+   if (!record)
       return false;
-
-   nir_deref_instr *blocks = nir_deref_instr_parent(block);
-   if (blocks->deref_type != nir_deref_type_struct)
-      return false;
-   nir_deref_instr *root = nir_deref_instr_parent(blocks);
-   if (root->deref_type != nir_deref_type_cast || nir_deref_instr_parent(root) ||
-       root->cast.align_mul < 4 || root->cast.align_offset % 4 != 0 ||
-       !nir_def_is_intrinsic(root->parent.ssa) ||
-       nir_def_as_intrinsic(root->parent.ssa)->intrinsic != nir_intrinsic_load_vulkan_descriptor ||
-       glsl_get_struct_field_offset(root->type, blocks->strct.index) != 0)
+   nir_deref_instr *root = volcanic_packed_record_root(record);
+   if (!root || glsl_get_struct_field_offset(record->type, payload->strct.index) != 2)
       return false;
 
    nir_def *index = first->arr.index.ssa;
-   nir_def *byte = match_packed_index(index, nir_op_ushr, 1);
-   if (!byte || nir_def_num_lsb_zero(data, nir_get_scalar(byte, 0)) < 3 ||
-       !match_packed_index(byte, nir_op_iand, 31))
+   if (nir_def_num_lsb_zero(data, nir_get_scalar(index, 0)) < 1)
       return false;
+   nir_def *byte = match_packed_index(index, nir_op_ushr, 1);
+   unsigned limit = byte && match_packed_index(byte, nir_op_iand, 31) &&
+      nir_def_num_lsb_zero(data, nir_get_scalar(byte, 0)) >= 3 ? 4 : 2;
 
    nir_instr *loads[4] = { &intr->instr };
    unsigned found = 1;
@@ -802,40 +829,58 @@ static bool lower_packed_halfwords(nir_builder *b, nir_intrinsic_instr *intr,
          at = match_packed_index(at, nir_op_ushr, 1);
       if ((found < 2 ? at != index : !at || match_packed_index(at, nir_op_iadd, 4) != byte) ||
           nir_intrinsic_access(nir_instr_as_intrinsic(next)) != access)
-         return false;
+         break;
 
       loads[found++] = next;
-      if (found == ARRAY_SIZE(loads))
+      if (found == limit)
          break;
    }
-   if (found != ARRAY_SIZE(loads))
+   unsigned words = found / 2;
+   if (!words)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *block_offset = nir_imul_imm(b, block->arr.index.ssa, 34);
-   /* Align from the header, then add the payload displacement. For an
-    * aligned payload this reads the preceding dword. Both alignments end
-    * at the same dword as the original fourth halfword. The header also
-    * keeps the burst at or above descriptor offset zero.
-    */
-   nir_def *offset = nir_iadd(b, nir_iand_imm(b, block_offset, ~3u), byte);
-   nir_deref_instr *base = nir_build_deref_cast(b, &root->def, nir_var_mem_ssbo,
-                                               glsl_uint8_t_type(), 1);
-   nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, base, offset);
-   nir_deref_instr *vec = nir_build_deref_cast_with_alignment(
-      b, &ptr->def, nir_var_mem_ssbo, glsl_vector_type(GLSL_TYPE_UINT, 3), 0, 4, 0);
-   nir_def *burst = nir_load_deref_with_access(b, vec, access);
-   /* Odd blocks start in word one. Even blocks start in word zero's
-    * high half, so combine halves of neighboring words.
-    */
-   nir_def *aligned_mask = nir_ishr_imm(b, nir_ishl_imm(b, block_offset, 30), 31);
-   for (unsigned i = 0; i < 2; i++) {
-      nir_def *lo = nir_channel(b, burst, i), *hi = nir_channel(b, burst, i + 1);
-      nir_def *merged = nir_ior(b, nir_ushr_imm(b, lo, 16), nir_ishl_imm(b, hi, 16));
-      nir_def *word = nir_ior(b, nir_iand(b, hi, aligned_mask),
-                             nir_iand(b, merged, nir_inot(b, aligned_mask)));
+   nir_def *record_offset = nir_imul_imm(b, record->arr.index.ssa, 34);
+   nir_def *payload_offset = words == 2 ? byte : nir_ishl_imm(b, index, 1);
+   nir_def *offset = nir_iadd(b, record_offset, nir_iadd_imm(b, payload_offset, 2));
+   nir_def *burst = load_volcanic_packed_words(b, root, offset, words, access);
+   for (unsigned i = 0; i < words; i++) {
+      nir_def *word = nir_channel(b, burst, i);
       nir_def_rewrite_uses(nir_instr_def(loads[2 * i]), nir_u2u16(b, word));
       nir_def_rewrite_uses(nir_instr_def(loads[2 * i + 1]), nir_u2u16(b, nir_ushr_imm(b, word, 16)));
+   }
+
+   /* Here both the header and the payload execute in the same block of
+    * an unguarded shader. The payload proves the four-byte header fetch
+    * is in bounds, including when the header is the last half of a page.
+    */
+   if (b->shader->info.shared_size >= 8192)
+      return true;
+   nir_foreach_instr_safe(instr, intr->instr.block) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *header = nir_instr_as_intrinsic(instr);
+      if (header->intrinsic != nir_intrinsic_load_deref ||
+          header->def.bit_size != 16 || header->def.num_components != 1 ||
+          nir_def_is_unused(&header->def) ||
+          nir_intrinsic_access(header) != access)
+         continue;
+      nir_deref_instr *field = nir_src_as_deref(header->src[0]);
+      if (field->deref_type != nir_deref_type_struct)
+         continue;
+      nir_deref_instr *header_record = nir_deref_instr_parent(field);
+      if (!header_record)
+         continue;
+      nir_deref_instr *header_root = volcanic_packed_record_root(header_record);
+      if (!header_root || header_root->parent.ssa != root->parent.ssa ||
+          header_record->arr.index.ssa != record->arr.index.ssa ||
+          glsl_get_struct_field_offset(header_record->type, field->strct.index) != 0)
+         continue;
+
+      b->cursor = nir_before_instr(instr);
+      nir_def *header_offset = nir_imul_imm(b, header_record->arr.index.ssa, 34);
+      nir_def *word = load_volcanic_packed_words(b, header_root, header_offset, 1, access);
+      nir_def_rewrite_uses(&header->def, nir_u2u16(b, word));
    }
    return true;
 }
@@ -2177,7 +2222,7 @@ static bool collect_volcanic_load_deps(nir_src *src, void *data)
 static bool group_volcanic_dma_loads(nir_shader *nir, unsigned width, bool scalar_batches)
 {
    bool progress = false;
-   const bool batch_xyz = debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", false);
+   const bool batch_xyz = debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", true);
    nir_foreach_function_impl(impl, nir) {
       nir_metadata_require(impl, nir_metadata_instr_index);
       bool changed = false;
@@ -2190,10 +2235,11 @@ static bool group_volcanic_dma_loads(nir_shader *nir, unsigned width, bool scala
                continue;
             nir_intrinsic_op kind = nir_instr_as_intrinsic(first)->intrinsic;
             bool scalar = scalar_batches && kind == nir_intrinsic_load_ssbo && words == 1;
-            bool xyz = kind == nir_intrinsic_load_ssbo && words == 3;
+            unsigned first_words = words;
             unsigned batch_width = scalar ? MAX2(3, width) : width;
-            unsigned window = kind == nir_intrinsic_load_global_2x32 ? 96 : 64;
-            unsigned word_limit = kind == nir_intrinsic_load_global_2x32 ? 20 : 12;
+            bool shared = kind == nir_intrinsic_load_global_2x32;
+            unsigned window = shared ? (width > 5 ? 160 : 96) : 64;
+            unsigned word_limit = shared ? (width > 5 ? 24 : 20) : 12;
             unsigned count = 1;
             for (nir_instr *scan = nir_instr_next(first), *next; scan; scan = next) {
                next = nir_instr_next(scan);
@@ -2225,7 +2271,9 @@ static bool group_volcanic_dma_loads(nir_shader *nir, unsigned width, bool scala
                   changed |= nir_instr_move(nir_before_instr(first), scan);
                   break;
                }
-               if (xyz && words == 11 && load_words == 1) {
+               if (kind == nir_intrinsic_load_ssbo &&
+                   (first_words == 2 || first_words == 3) &&
+                   words == first_words + 8 && load_words == 1) {
                   /* Issue the scale before the wide activation destination
                    * can overwrite its address.
                    */
@@ -2522,7 +2570,7 @@ static nir_instr *remat_lane_alu(nir_shader *nir, nir_instr *instr, nir_instr *u
    return clone;
 }
 
-static bool remat_volcanic_loop_inputs(nir_shader *nir)
+static bool remat_volcanic_loop_inputs(nir_shader *nir, bool keep_lane_inputs)
 {
    bool progress = false;
    nir_foreach_function_impl (impl, nir) {
@@ -2569,7 +2617,8 @@ static bool remat_volcanic_loop_inputs(nir_shader *nir)
                changed = true;
                continue;
             }
-            if (instr->type != nir_instr_type_alu || !volcanic_lane_expression(instr, 2))
+            if (keep_lane_inputs || instr->type != nir_instr_type_alu ||
+                !volcanic_lane_expression(instr, 2))
                continue;
 
             nir_def *def = nir_instr_def(instr);
@@ -2941,7 +2990,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, sink_volcanic_post_loop_defs);
    if (schedule_buffers && data->cs.global_shmem && nir->info.shared_size < 8192) {
       bool rematerialized = false;
-      NIR_PASS(rematerialized, nir, remat_volcanic_loop_inputs);
+      NIR_PASS(rematerialized, nir, remat_volcanic_loop_inputs, data->volcanic.keep_lane_inputs);
       if (rematerialized)
          NIR_PASS(_, nir, nir_opt_dce);
    }
