@@ -126,44 +126,26 @@ pco_nir_lower_volcanic_fp16_instr(nir_builder *b,
       return true;
    }
 
-   if (alu->op != nir_op_f2f32)
+   /* Widen 16-bit float inputs to integer conversions via native f2f32. */
+   switch (alu->op) {
+   case nir_op_f2i8:
+   case nir_op_f2i16:
+   case nir_op_f2i32:
+   case nir_op_f2i32_rtne:
+   case nir_op_f2u8:
+   case nir_op_f2u16:
+   case nir_op_f2u32:
+      if (alu->src[0].src.ssa->bit_size == 16) {
+         b->cursor = nir_before_instr(&alu->instr);
+         nir_def *f32 = nir_f2f32(b, nir_ssa_for_alu_src(b, alu, 0));
+         nir_src_rewrite(&alu->src[0].src, f32);
+         alu->src[0].swizzle[0] = 0;
+         return true;
+      }
       return false;
-
-   nir_def *src = alu->src[0].src.ssa;
-   if (src->bit_size != 16)
+   default:
       return false;
-
-   b->cursor = nir_before_instr(&alu->instr);
-   nir_def *h16 = nir_ssa_for_alu_src(b, alu, 0);
-   nir_def *h = nir_u2u32(b, h16);
-
-   /* IEEE-754 half-to-float bit conversion in pure 32-bit integer/F32 ops
-    * (exact for +/-0, all subnormals, all normals, +/-Inf, and NaNs).
-    */
-   nir_def *top = nir_ishl_imm(b, h, 16);
-   nir_def *mag = nir_iand_imm(b, top, 0x7fffffffU);
-   nir_def *sign = nir_iand_imm(b, top, 0x80000000U);
-
-   /* Shift exponent and fraction together. Rebias normals by 127 - 15
-    * and map exponent 31 to 255 without changing the NaN payload.
-    */
-   nir_def *bias = nir_bcsel(b, nir_uge_imm(b, mag, 0x7c000000U),
-                             nir_imm_int(b, (255U - 31U) << 23),
-                             nir_imm_int(b, (127U - 15U) << 23));
-   nir_def *rebased = nir_iadd(b, nir_ushr_imm(b, mag, 3), bias);
-
-   /* In [0.5, 1) the F32 mantissa has a step of 2^-24, exactly the
-    * step of a half subnormal. Insert the mantissa and subtract 0.5.
-    */
-   nir_def *mantissa = nir_ior_imm(b, nir_ushr_imm(b, mag, 16), 0x3f000000U);
-   nir_def *subnormal = nir_fsub(b, mantissa, nir_imm_float(b, 0.5f));
-   nir_def *res = nir_ior(b, sign,
-                          nir_bcsel(b, nir_ult_imm(b, mag, 0x04000000U),
-                                    subnormal, rebased));
-
-   nir_def_rewrite_uses(&alu->def, res);
-   nir_instr_remove(&alu->instr);
-   return true;
+   }
 }
 
 bool pco_nir_lower_volcanic_fp16(nir_shader *shader)

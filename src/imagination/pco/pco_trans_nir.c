@@ -3829,7 +3829,7 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
    case nir_op_f2f16_rtz:
       assert(pco_ref_get_bits(src) == 32);
 
-      roundzero = (op != nir_op_f2f16_rtne);
+      roundzero = (op == nir_op_f2f16_rtz);
       pck_fmt = PCO_PCK_FMT_F16F16;
       unpck = false;
 

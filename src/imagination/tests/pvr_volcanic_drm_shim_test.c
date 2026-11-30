@@ -293,7 +293,7 @@ int main(void)
          p_vkGetPhysicalDeviceFeatures2(pdev, &feat2);
          assert(feat11.storageBuffer16BitAccess == VK_TRUE);
          assert(feat12.storageBuffer8BitAccess == VK_TRUE);
-         assert(feat12.shaderFloat16 == VK_FALSE);
+         assert(feat12.shaderFloat16 == VK_TRUE);
          assert(feat12.shaderInt8 == VK_TRUE);
 
          printf("Enumerated Volcanic device: %s (subgroupSize=%u, maxInvoc=%u, maxSSBO=%u)\n",

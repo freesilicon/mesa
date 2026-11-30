@@ -4662,15 +4662,59 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
    case PCO_OP_PCK:
    case PCO_OP_UNPCK: {
       bool is_unpack = (instr->op == PCO_OP_UNPCK);
+      enum pco_pck_fmt pck_fmt = pco_instr_get_pck_fmt(instr);
+      struct pco_volcanic_reg dst, src;
+      if (!vmap_ref(vc, instr->dest[0], &dst) || !vmap_ref(vc, instr->src[0], &src))
+         return false;
+
+      /* Native 1-instruction Volcanic ISA_FOP.FMOV for scalar F16<->F32 casts. */
+      if (pck_fmt == PCO_PCK_FMT_F16F16 &&
+          pco_ref_get_chans(instr->dest[0]) == 1U &&
+          pco_ref_get_chans(instr->src[0]) == 1U) {
+         uint32_t dummy;
+         if (!vslot_encode(fop_src_ranges, ARRAY_SIZE(fop_src_ranges), src, &dummy)) {
+            struct pco_volcanic_reg tmp;
+            if (!vemit_alloc_scratch_temp(vc, &tmp) ||
+                !vemit_reg_copy(vc, cc, tmp, src, false, false, false))
+               return false;
+            src = tmp;
+         }
+         struct pco_volcanic_reg fop_dst = dst;
+         bool stage_dst = !vslot_encode(fop_dst0_ranges,
+                                        ARRAY_SIZE(fop_dst0_ranges), dst, &dummy);
+         if (stage_dst && !vemit_alloc_scratch_temp(vc, &fop_dst))
+            return false;
+
+         struct pco_volcanic_fop f = {
+            .op = PCO_VOLCANIC_FOP_FMOV,
+            .cc = cc,
+            .sf = PCO_VOLCANIC_SF_NONE,
+            .dst0 = fop_dst,
+            .dst1 = pco_vreg_none(),
+            .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+            .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+            .src2 = src,
+            .dst0_fmt = is_unpack ? PCO_VOLCANIC_FOP_FMT_F32
+                                  : PCO_VOLCANIC_FOP_FMT_F16_LO,
+            .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+            .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+            .src2_fmt = is_unpack ? PCO_VOLCANIC_FOP_FMT_F16_LO
+                                  : PCO_VOLCANIC_FOP_FMT_F32,
+            .rtz = !is_unpack && pco_instr_get_roundzero(instr),
+         };
+         if (!vemit_fop(vc, f))
+            return false;
+         if (stage_dst && !vemit_reg_copy(vc, cc, dst, fop_dst, false, false, false))
+            return false;
+         break;
+      }
+
       uint16_t conv_fmt = 0;
-      if (!vmap_pck_conv_fmt(pco_instr_get_pck_fmt(instr),
+      if (!vmap_pck_conv_fmt(pck_fmt,
                              pco_instr_get_scale(instr),
                              pco_instr_get_roundzero(instr),
                              is_unpack,
                              &conv_fmt))
-         return false;
-      struct pco_volcanic_reg dst, src;
-      if (!vmap_ref(vc, instr->dest[0], &dst) || !vmap_ref(vc, instr->src[0], &src))
          return false;
       uint32_t dummy;
       if (conv_fmt == 0) {

@@ -336,7 +336,7 @@ static void pvr_physical_device_get_supported_features(
       .storagePushConstant8 = false,
       .shaderBufferInt64Atomics = false,
       .shaderSharedInt64Atomics = false,
-      .shaderFloat16 = false,
+      .shaderFloat16 = is_volcanic,
       .shaderInt8 = is_volcanic,
       .descriptorIndexing = false,
       .shaderInputAttachmentArrayDynamicIndexing = true,

@@ -254,8 +254,6 @@ static void pco_nir_lower_volcanic_sub32(nir_shader *nir)
 {
    NIR_PASS(_, nir, nir_lower_bit_size, volcanic_lower_bit_size_cb, NULL);
    NIR_PASS(_, nir, pco_nir_lower_volcanic_fp16);
-   NIR_PASS(_, nir, nir_lower_fp16_casts, nir_lower_fp16_all);
-   NIR_PASS(_, nir, pco_nir_lower_volcanic_fp16);
 }
 
 /**

@@ -2336,33 +2336,55 @@ static void test_volcanic_isa_roundtrip_vectors(void)
 
 static void test_volcanic_half_to_float(pco_ctx *ctx)
 {
-   for (unsigned base = 0; base <= UINT16_MAX; base += 16) {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     pco_ctx_nir_options(ctx),
-                                                     "half_to_float");
-      nir_const_value input[16];
-      for (unsigned i = 0; i < ARRAY_SIZE(input); ++i)
-         input[i] = nir_const_value_for_raw_uint(base + i, 16);
+   void *mem_ctx = ralloc_context(NULL);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "native_f16_f32_casts");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.api_subgroup_size = 128;
 
-      nir_def *half = nir_build_imm(&b, ARRAY_SIZE(input), 16, input);
-      nir_intrinsic_instr *store =
-         nir_store_shared(&b, nir_f2f32(&b, half), nir_imm_int(&b, 0));
-      assert(pco_nir_lower_volcanic_fp16(b.shader));
-      nir_opt_constant_folding(b.shader);
-      assert(nir_src_is_const(store->src[0]));
+   nir_def *tid = nir_load_local_invocation_index(&b);
+   nir_def *off = nir_ishl_imm(&b, tid, 2);
+   nir_def *addr = nir_vec2(&b, nir_iadd_imm(&b, off, 0x10000), nir_imm_int(&b, 0));
+   nir_def *raw = nir_load_global_2x32(&b, 1, 32, addr, .align_mul = 4);
+   nir_def *f32 = nir_f2f32(&b, nir_u2u16(&b, raw));
+   nir_def *added = nir_fadd_imm(&b, f32, 1.0f);
+   nir_def *f16 = nir_f2f16(&b, added);
+   nir_store_global_2x32(&b, nir_u2u32(&b, f16), addr, .write_mask = 1, .align_mul = 4);
 
-      for (unsigned i = 0; i < ARRAY_SIZE(input); ++i) {
-         uint32_t h = base + i;
-         /* Host conversions may quiet signaling NaNs. Check the payload
-          * directly so both quiet and signaling encodings are covered.
-          */
-         uint32_t expected = (h & 0x7fffU) > 0x7c00U
-            ? ((h & 0x8000U) << 16) | 0x7f800000U | ((h & 0x3ffU) << 13)
-            : fui(_mesa_half_to_float(h));
-         assert(nir_src_comp_as_uint(store->src[0], i) == expected);
+   pco_data data = { 0 };
+   pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, mem_ctx);
+   assert(shader);
+   assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+
+   const uint32_t *words = (const uint32_t *)pco_shader_binary_data(shader);
+   unsigned num_words = pco_shader_binary_size(shader) / sizeof(uint32_t);
+   unsigned pos = 0;
+   bool saw_f16_to_f32 = false;
+   bool saw_f32_to_f16 = false;
+   while (pos < num_words) {
+      unsigned len = pco_volcanic_packet_len(words + pos, num_words - pos);
+      assert(len > 0 && pos + len <= num_words);
+      struct pco_volcanic_fop f;
+      unsigned f_len = 0;
+      if (pco_volcanic_decode_fop(words + pos, len, &f, &f_len) &&
+          f.op == PCO_VOLCANIC_FOP_FMOV) {
+         if (f.src2_fmt == PCO_VOLCANIC_FOP_FMT_F16_LO &&
+             f.dst0_fmt == PCO_VOLCANIC_FOP_FMT_F32)
+            saw_f16_to_f32 = true;
+         if (f.src2_fmt == PCO_VOLCANIC_FOP_FMT_F32 &&
+             f.dst0_fmt == PCO_VOLCANIC_FOP_FMT_F16_LO)
+            saw_f32_to_f16 = true;
       }
-      ralloc_free(b.shader);
+      pos += len;
    }
+   assert(saw_f16_to_f32);
+   assert(saw_f32_to_f16);
+   ralloc_free(b.shader);
+   ralloc_free(mem_ctx);
 }
 
 static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
