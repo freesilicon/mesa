@@ -458,6 +458,7 @@ O_REV = hw_op('rev', OM_ALU, 1, 1)
 O_SHUFFLE = hw_op('shuffle', OM_ALU, 1, 2)
 O_LOGICAL = hw_op('logical', OM_ALU + [OM_LOGIOP], 1, 4)
 O_SHIFT = hw_op('shift', OM_ALU + [OM_SHIFTOP], 1, 3)
+O_LSL_ASR = hw_op('lsl.asr', OM_ALU_RPT1, 1, 3)
 
 O_COPYSIGN = hw_op('copysign', OM_ALU, 1, 2)
 

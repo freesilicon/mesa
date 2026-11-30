@@ -1111,6 +1111,9 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_lower_idiv,
             &(nir_lower_idiv_options){
                .allow_fp16 = false,
+               .fp32_udiv_correction =
+                  is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE &&
+                  debug_get_bool_option("PVR_VOLCANIC_FP32_IDIV", true),
             });
 
    NIR_PASS(_, nir, nir_scale_fdiv);
@@ -1617,8 +1620,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
           */
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
-         /* Keep predicated robust-access branches until PCO_OP_LD_BOUNDED
-          * post-DMA zero-fill WAW hazard is resolved on live silicon.
+         /* Keep branch-based bounds checks by default until the pre-zeroed
+          * predicated load sequence is exercised on hardware.
           */
          if (tiled_compute && !data->common.robust_buffer_access &&
              debug_get_bool_option("PVR_VOLCANIC_LD_BOUNDED", false))
@@ -2038,6 +2041,85 @@ static bool sink_volcanic_byte_shift(UNUSED nir_builder *b, nir_alu_instr *alu,
    return nir_instr_move(nir_before_instr(&alu->instr), instr);
 }
 
+static bool volcanic_tile_read(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global_2x32:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_ssbo_bounded_pco:
+      return !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT));
+   default:
+      return false;
+   }
+}
+
+static bool volcanic_tile_address(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   nir_op op = nir_instr_as_alu(instr)->op;
+   return op == nir_op_iadd || op == nir_op_imad || op == nir_op_uadd64_32;
+}
+
+/* Delay tile reads to their first use without crossing stores or barriers.
+ * Keep their single-use address calculations at the point of use as well.
+ */
+static bool sink_volcanic_tile_reads(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_metadata_require(impl, nir_metadata_instr_index);
+      bool changed = false;
+      nir_foreach_block(block, impl) {
+         nir_instr *end = NULL;
+         nir_foreach_instr_reverse_safe(instr, block) {
+            nir_instr *first = NULL;
+            if (volcanic_tile_read(instr)) {
+               first = end;
+               nir_foreach_use(use, nir_instr_def(instr)) {
+                  nir_instr *user = nir_src_use_instr(use);
+                  if (user->block == block && (!first || first->index > user->index))
+                     first = user;
+               }
+            } else if (instr->type == nir_instr_type_alu) {
+               nir_def *def = nir_instr_def(instr);
+               if (!volcanic_tile_address(instr) || !list_is_singular(&def->uses))
+                  continue;
+               nir_foreach_use(use, def) {
+                  nir_instr *user = nir_src_use_instr(use);
+                  if (user->block == block &&
+                      (volcanic_tile_read(user) || volcanic_tile_address(user)))
+                     first = user;
+               }
+            } else if (instr->type != nir_instr_type_load_const) {
+               end = instr;
+            }
+            if (!first)
+               continue;
+
+            /* Loads already moved to this point may use this load's result. */
+            for (nir_instr *prev = nir_instr_prev(first);
+                 prev && prev->index == first->index;
+                 prev = nir_instr_prev(first)) {
+               first = prev;
+            }
+            if (first != nir_instr_next(instr)) {
+               nir_instr_move(nir_before_instr(first), instr);
+               instr->index = first->index;
+               changed = true;
+            }
+         }
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
 static bool separate_volcanic_shared_base(nir_builder *b, nir_alu_instr *addr,
                                          UNUSED void *data)
 {
@@ -2164,6 +2246,10 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_opt_dce);
          if (schedule_buffers)
             NIR_PASS(_, nir, nir_opt_move, nir_move_alu);
+      }
+      if (schedule_buffers) {
+         NIR_PASS(_, nir, sink_volcanic_tile_reads);
+         NIR_PASS(_, nir, nir_opt_move, move_options);
       }
    }
 

@@ -3570,6 +3570,47 @@ trans_cmp(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src0, pco_ref src1)
                         .tst_type_main = tst_type_main);
 }
 
+static pco_instr *
+trans_bcsel(trans_ctx *tctx,
+            nir_alu_instr *alu,
+            pco_ref dest,
+            pco_ref condition,
+            pco_ref if_true,
+            pco_ref if_false)
+{
+   nir_def *def = alu->src[0].src.ssa;
+   if (tctx->stage == MESA_SHADER_COMPUTE &&
+       tctx->pco_ctx->dev_info &&
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       def->num_components == 1 && list_is_singular(&def->uses) &&
+       nir_def_is_alu(def)) {
+      nir_alu_instr *cmp = nir_def_as_alu(def);
+      switch (cmp->op) {
+      case nir_op_flt:
+      case nir_op_fge:
+      case nir_op_feq:
+      case nir_op_fneu:
+      case nir_op_ilt:
+      case nir_op_ige:
+      case nir_op_ieq:
+      case nir_op_ine:
+      case nir_op_ult:
+      case nir_op_uge: {
+         /* Keep a single-use comparison in P0 through the select. */
+         pco_ref p0 = pco_ref_pred(PCO_PRED_P0);
+         pco_ref a = pco_ref_nir_alu_src_t(cmp, 0, tctx);
+         pco_ref b = pco_ref_nir_alu_src_t(cmp, 1, tctx);
+         trans_cmp(tctx, cmp->op, p0, a, b);
+         return pco_psel(&tctx->b, dest, p0, if_true, if_false);
+      }
+      default:
+         break;
+      }
+   }
+
+   return pco_bcsel(&tctx->b, dest, condition, if_true, if_false);
+}
+
 /**
  * \brief Translates a NIR {i,f}csel op into PCO.
  *
@@ -4303,7 +4344,7 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_bcsel:
-      instr = pco_bcsel(&tctx->b, dest, src[0], src[1], src[2]);
+      instr = trans_bcsel(tctx, alu, dest, src[0], src[1], src[2]);
       break;
 
    case nir_op_fcsel:
@@ -4353,10 +4394,28 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_ishl:
-   case nir_op_ishr:
    case nir_op_ushr:
       instr = trans_shift(tctx, alu->op, dest, src[0], src[1]);
       break;
+
+   case nir_op_ishr: {
+      nir_scalar value = nir_scalar_resolved(alu->src[0].src.ssa,
+                                            alu->src[0].swizzle[0]);
+      uint64_t amount;
+      if (volcanic && alu->def.num_components == 1 && alu->def.bit_size == 32 &&
+          nir_scalar_is_alu(value) && nir_scalar_alu_op(value) == nir_op_ishl &&
+          value.def->num_components == 1 &&
+          nir_alu_src_comp_get_uint(alu->src[1], 0, &amount) && amount == 24 &&
+          debug_get_bool_option("PVR_VOLCANIC_FUSE_BYTE_SHIFTS", false)) {
+         nir_alu_instr *lsl = nir_scalar_as_alu(value);
+         instr = pco_lsl_asr(&tctx->b, dest,
+                             pco_ref_nir_alu_src_t(lsl, 0, tctx),
+                             pco_ref_nir_alu_src_t(lsl, 1, tctx), src[1]);
+      } else {
+         instr = trans_shift(tctx, alu->op, dest, src[0], src[1]);
+      }
+      break;
+   }
 
    case nir_op_bit_count:
       instr = pco_cbs(&tctx->b, dest, src[0]);
