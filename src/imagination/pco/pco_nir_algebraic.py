@@ -104,11 +104,6 @@ opt_volcanic_packed.append((
    ('iadd', ('ishl', a, 1), ('ishl', a, 5)),
 ))
 
-opt_volcanic_packed.append((
-   ('ior@32', ('iand', a, b), ('iand', ('inot', a), 'c')),
-   ('bitfield_select', a, b, 'c'),
-))
-
 # Share the workgroup and lane bases across accesses with different constant
 # displacements. Run after imad formation to retain the common base.
 opt_volcanic_shared_offsets = [
