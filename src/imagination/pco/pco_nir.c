@@ -2120,6 +2120,116 @@ static bool sink_volcanic_tile_reads(nir_shader *nir)
    return progress;
 }
 
+static unsigned volcanic_batch_load_words(nir_instr *instr)
+{
+   if (!volcanic_tile_read(instr))
+      return 0;
+   nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+   /* The cached xyz form has its own W1-to-D0 wait. */
+   if (load->def.bit_size != 32 || load->def.num_components == 3)
+      return 0;
+   switch (load->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+      return nir_intrinsic_can_reorder(load) ? load->def.num_components : 0;
+   case nir_intrinsic_load_global_2x32: {
+      nir_scalar addr = nir_scalar_resolved(load->src[0].ssa, 0);
+      if (!nir_scalar_is_alu(addr) || nir_scalar_alu_op(addr) != nir_op_uadd64_32)
+         return 0;
+      nir_scalar base = nir_scalar_chase_alu_src(addr, 0);
+      return nir_scalar_is_intrinsic(base) &&
+             nir_scalar_intrinsic_op(base) == nir_intrinsic_load_shared_base_ptr
+         ? load->def.num_components : 0;
+   }
+   default:
+      return 0;
+   }
+}
+
+struct volcanic_load_deps {
+   nir_instr *first;
+   nir_instr *instrs[24];
+   unsigned count;
+};
+
+static bool collect_volcanic_load_deps(nir_src *src, void *data)
+{
+   struct volcanic_load_deps *deps = data;
+   nir_instr *instr = nir_def_instr(src->ssa);
+   if (instr->block != deps->first->block ||
+       (instr->index <= deps->first->index && instr != deps->first))
+      return true;
+   if (instr->type != nir_instr_type_alu && instr->type != nir_instr_type_load_const)
+      return false;
+   for (unsigned i = 0; i < deps->count; ++i) {
+      if (deps->instrs[i] == instr)
+         return true;
+   }
+   if (!nir_foreach_src(instr, collect_volcanic_load_deps, deps) ||
+       deps->count == ARRAY_SIZE(deps->instrs))
+      return false;
+   deps->instrs[deps->count++] = instr;
+   return true;
+}
+
+/* Pull independent reads and their addresses together before allocating
+ * TEMPs. Bound the amount of live data so address hoisting stays local.
+ */
+static bool group_volcanic_dma_loads(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_metadata_require(impl, nir_metadata_instr_index);
+      bool changed = false;
+      nir_foreach_block(block, impl) {
+         for (nir_instr *first = nir_block_first_instr(block), *last; first;
+              first = nir_instr_next(last)) {
+            last = first;
+            unsigned words = volcanic_batch_load_words(first);
+            if (!words || words > 8)
+               continue;
+            nir_intrinsic_op kind = nir_instr_as_intrinsic(first)->intrinsic;
+            unsigned window = kind == nir_intrinsic_load_global_2x32 ? 96 : 64;
+            unsigned count = 1;
+            for (nir_instr *scan = nir_instr_next(first), *next; scan; scan = next) {
+               next = nir_instr_next(scan);
+               if (scan->index - first->index > window || count == 6)
+                  break;
+               if (scan->type == nir_instr_type_alu || scan->type == nir_instr_type_load_const)
+                  continue;
+               unsigned load_words = volcanic_batch_load_words(scan);
+               if (!load_words || words + load_words > 12 ||
+                   nir_instr_as_intrinsic(scan)->intrinsic != kind)
+                  break;
+               struct volcanic_load_deps deps = { .first = first };
+               if (!nir_foreach_src(scan, collect_volcanic_load_deps, &deps))
+                  break;
+               for (unsigned i = 0; i < deps.count; ++i) {
+                  nir_instr_move(nir_before_instr(first), deps.instrs[i]);
+                  /* Later candidates already have this dependency in the prefix. */
+                  deps.instrs[i]->index = first->index;
+               }
+               if (kind == nir_intrinsic_load_ssbo && count == 1 &&
+                   words == 8 && load_words == 1) {
+                  /* The scalar offset is dead first. Prefer letting the
+                   * scalar result share that TEMP over clobbering the
+                   * outstanding activation address during the batch.
+                   */
+                  changed |= nir_instr_move(nir_before_instr(first), scan);
+                  break;
+               }
+               changed |= nir_instr_move(nir_after_instr(last), scan);
+               changed |= deps.count != 0;
+               last = scan;
+               words += load_words;
+               count++;
+            }
+         }
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
 static bool separate_volcanic_shared_base(nir_builder *b, nir_alu_instr *addr,
                                          UNUSED void *data)
 {
@@ -2148,6 +2258,82 @@ static bool separate_volcanic_shared_base(nir_builder *b, nir_alu_instr *addr,
    nir_src_rewrite(&addr->src[2].src, offset);
    addr->src[2].swizzle[0] = 0;
    return true;
+}
+
+static bool volcanic_scalar_intrinsic(nir_scalar s, nir_intrinsic_op op)
+{
+   return nir_scalar_is_intrinsic(s) && nir_scalar_intrinsic_op(s) == op;
+}
+
+static bool volcanic_shared_base_mul(nir_alu_instr *mul, unsigned shared_size)
+{
+   if (mul->op != nir_op_imul || mul->def.num_components != 1 ||
+       mul->def.bit_size != 32)
+      return false;
+
+   unsigned c = nir_src_is_const(mul->src[0].src) ? 0 : 1;
+   uint64_t stride;
+   if (!nir_alu_src_comp_get_uint(mul->src[c], 0, &stride) || stride != shared_size)
+      return false;
+   nir_scalar group = nir_scalar_chase_alu_src(nir_get_scalar(&mul->def, 0), 1 - c);
+   if (!nir_scalar_is_alu(group) || nir_scalar_alu_op(group) != nir_op_iadd)
+      return false;
+   nir_scalar cluster = nir_scalar_chase_alu_src(group, 0);
+   nir_scalar slot = nir_scalar_chase_alu_src(group, 1);
+   if (volcanic_scalar_intrinsic(cluster, nir_intrinsic_load_slot_num_pco))
+      SWAP(cluster, slot);
+   if (!volcanic_scalar_intrinsic(slot, nir_intrinsic_load_slot_num_pco) ||
+       !nir_scalar_is_alu(cluster) || nir_scalar_alu_op(cluster) != nir_op_ishl)
+      return false;
+   nir_scalar shift = nir_scalar_chase_alu_src(cluster, 1);
+   return nir_scalar_is_const(shift) && nir_scalar_as_uint(shift) == 7 &&
+          volcanic_scalar_intrinsic(nir_scalar_chase_alu_src(cluster, 0),
+                                    nir_intrinsic_load_cluster_num_pco);
+}
+
+/* Keep the workgroup term live across the loops without hoisting unrelated
+ * tile displacements and their constants into the same live range.
+ */
+static bool hoist_volcanic_shared_base(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool in_loop = false;
+      nir_foreach_block(block, impl) {
+         const nir_cf_node *parent = block->cf_node.parent;
+         while (parent && parent->type == nir_cf_node_if)
+            parent = parent->parent;
+         if (!parent || parent->type != nir_cf_node_loop)
+            continue;
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                volcanic_shared_base_mul(nir_instr_as_alu(instr), nir->info.shared_size)) {
+               in_loop = true;
+               break;
+            }
+         }
+         if (in_loop)
+            break;
+      }
+      if (!in_loop)
+         continue;
+
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+      nir_def *cluster = nir_ishl_imm(&b, nir_load_cluster_num_pco(&b), 7);
+      nir_def *group = nir_iadd(&b, cluster, nir_load_slot_num_pco(&b));
+      nir_def *base = nir_imul_imm(&b, group, nir->info.shared_size);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (&alu->def != base && volcanic_shared_base_mul(alu, nir->info.shared_size))
+               nir_def_replace(&alu->def, base);
+         }
+      }
+      progress |= nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   return progress;
 }
 
 /**
@@ -2250,6 +2436,17 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (schedule_buffers && nir->info.shared_size < 8192) {
          NIR_PASS(_, nir, sink_volcanic_tile_reads);
          NIR_PASS(_, nir, nir_opt_move, move_options);
+         if (debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
+            NIR_PASS(_, nir, group_volcanic_dma_loads);
+      }
+      unsigned wg_size = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
+                         nir->info.workgroup_size[2];
+      if (!nir->info.workgroup_size_variable && wg_size &&
+          wg_size <= pco_ctx_subgroup_size(ctx)) {
+         bool hoisted = false;
+         NIR_PASS(hoisted, nir, hoist_volcanic_shared_base);
+         if (hoisted)
+            NIR_PASS(_, nir, nir_opt_dce);
       }
    }
 

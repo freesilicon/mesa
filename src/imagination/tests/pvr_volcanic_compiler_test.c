@@ -3146,7 +3146,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
       validate_volcanic_binary_stream(words, num_dw, NULL, NULL, NULL, NULL, NULL);
 
       bool saw_valid_lsr = false;
-      bool saw_uncached_st = false;
+      bool saw_cached_st = false;
       for (unsigned off = 0; off < num_dw; ) {
          enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
          unsigned len = pco_volcanic_packet_len(words + off, num_dw - off);
@@ -3183,10 +3183,10 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                 assert((dma_dec.addr_base.index & 1U) == 0U);
              assert(dma_dec.fence_wait == 1U || dma_dec.fence_wait == 2U);
              if (dma_dec.op == PCO_VOLCANIC_DMA_ST) {
-                assert(dma_dec.cache_bypass && dma_dec.cache_coherent);
+                assert(!dma_dec.cache_bypass && !dma_dec.cache_coherent);
                 assert(dma_dec.sf == 4U || dma_dec.sf == 5U);
                 assert(dma_dec.fence_set == 0U);
-                saw_uncached_st = true;
+                saw_cached_st = true;
              }
           } else if (fam == PCO_VOLCANIC_FAM_INT) {
              struct pco_volcanic_int int_dec;
@@ -3230,7 +3230,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
          off += len;
       }
       assert(saw_valid_lsr);
-      assert(saw_uncached_st);
+      assert(saw_cached_st);
       ralloc_free(b.shader);
    }
 
@@ -3600,7 +3600,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
             assert(pco_volcanic_decode_dma(w + off_w, dw - off_w, &dma, NULL));
             if (dma.op == PCO_VOLCANIC_DMA_ST) {
                /* Shared store first, observable global output second. */
-               assert(dma.cache_coherent && dma.cache_bypass == (stores != 0));
+               assert(!dma.cache_coherent && !dma.cache_bypass);
                assert(dma.sf == 4 || dma.sf == 5);
                if (stores == 0) {
                   assert(dma.addr_base.bank == PCO_VOLCANIC_BANK_SH &&
@@ -3756,7 +3756,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
             struct pco_volcanic_dma dv;
             assert(pco_volcanic_decode_dma(w + off_w, dw - off_w, &dv, NULL));
             if (dv.op == PCO_VOLCANIC_DMA_ST)
-               assert(dv.cache_bypass && dv.cache_coherent);
+               assert(!dv.cache_bypass && !dv.cache_coherent);
             if (dv.op == PCO_VOLCANIC_DMA_IDF)
                saw_idf = true;
             if (dv.op == PCO_VOLCANIC_DMA_MEMBARRIER3 && dv.persist == 2U)

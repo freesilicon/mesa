@@ -1559,6 +1559,8 @@ bool pco_volcanic_decode_mov(const uint32_t *words,
  * 8. ISA_DMA (0x0e)
  * ========================================================================= */
 
+#define DMA_FENCE_SET_SHIFT 11U
+
 static const struct vslot_range dma_data_ranges[] = {
    { PCO_VOLCANIC_BANK_CS,   0x000, 1023 },
    { PCO_VOLCANIC_BANK_SH,   0x400,  511 },
@@ -1637,7 +1639,7 @@ unsigned pco_volcanic_encode_dma(const struct pco_volcanic_dma *in,
    uint32_t w[4] = { 0x0eU, 0, 0, 0 };
    w[0] |= ((uint32_t)in->cc & 0x3U) << 6;
    w[0] |= ((uint32_t)in->sf & 0x7U) << 8;
-   w[0] |= ((uint32_t)in->fence_set & 0x7U) << 11;
+   w[0] |= ((uint32_t)in->fence_set & 0x7U) << DMA_FENCE_SET_SHIFT;
    w[0] |= ((uint32_t)in->fence_wait & 0x3U) << 14;
    w[0] |= ((uint32_t)in->op & 0xfU) << 16;
    vbit_set(w, 0, 20, in->op_flag ? 1U : 0U);
@@ -1700,7 +1702,7 @@ bool pco_volcanic_decode_dma(const uint32_t *words,
    out->atomop = (enum pco_volcanic_dma_atomop)atomop;
    out->cc = (enum pco_volcanic_cc)((w[0] >> 6) & 0x3U);
    out->sf = (w[0] >> 8) & 0x7U;
-   out->fence_set = (w[0] >> 11) & 0x7U;
+   out->fence_set = (w[0] >> DMA_FENCE_SET_SHIFT) & 0x7U;
    out->fence_wait = (w[0] >> 14) & 0x3U;
    out->op_flag = vbit_get(w, 0, 20) != 0;
    out->flag64 = vbit_get(w, 3, 14) != 0;
@@ -2197,9 +2199,13 @@ struct vemit_ctx {
    bool ld_coherent;
    bool st_cached;
    bool dma_ld_alt;
+   bool dma_ld_batch;
    bool dot8_fw;
    bool skip_st_idf;
    bool single_slot_idf;
+   struct pco_volcanic_dma ld_batch[7];
+   unsigned ld_batch_count;
+   unsigned ld_batch_tail;
    struct vssbo_addr ssbo_addr[256]; /* per-block tracked SH+off32 SSBO pairs */
    struct vsh_copy temp_from_sh[256]; /* elided mbyp r_hi, sh_hi before ADD64_32 */
    bool failed;
@@ -2218,7 +2224,7 @@ static uint8_t vemit_consume_wait(struct vemit_ctx *vc)
    return w;
 }
 
-static bool vemit_append_words(struct vemit_ctx *vc, const uint32_t w[4], unsigned len)
+static bool vemit_append_packet(struct vemit_ctx *vc, const uint32_t w[4], unsigned len)
 {
    if (len == 0 || len > 4) {
       vc->failed = true;
@@ -2227,6 +2233,52 @@ static bool vemit_append_words(struct vemit_ctx *vc, const uint32_t w[4], unsign
    for (unsigned i = 0; i < len; ++i)
       util_dynarray_append_typed(&vc->dwords, uint32_t, w[i]);
    return true;
+}
+
+static bool vemit_append_words(struct vemit_ctx *vc, const uint32_t w[4], unsigned len)
+{
+   vc->ld_batch_count = 0;
+   return vemit_append_packet(vc, w, len);
+}
+
+static bool vreg_overlap(struct pco_volcanic_reg a, unsigned a_count,
+                         struct pco_volcanic_reg b, unsigned b_count)
+{
+   return a.bank != PCO_VOLCANIC_BANK_NONE && a.bank == b.bank &&
+          a.index < b.index + b_count && b.index < a.index + a_count;
+}
+
+static unsigned vdma_ld_dwords(const struct pco_volcanic_dma *ld)
+{
+   return ld->burst_bytes.index ? ld->burst_bytes.index / 4U : 512U;
+}
+
+static bool vdma_ld_reads_overlap(const struct pco_volcanic_dma *ld,
+                                  struct pco_volcanic_reg dst, unsigned count)
+{
+   return vreg_overlap(ld->addr_off, 1, dst, count) ||
+          vreg_overlap(ld->addr_base, 2, dst, count);
+}
+
+static void vemit_batch_alu(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
+                            struct pco_volcanic_reg dst,
+                            const struct pco_volcanic_reg srcs[4])
+{
+   for (unsigned i = 0; i < vc->ld_batch_count; ++i) {
+      const struct pco_volcanic_dma *ld = &vc->ld_batch[i];
+      unsigned count = vdma_ld_dwords(ld);
+      if (ld->cc != cc || vdma_ld_reads_overlap(ld, dst, 1) ||
+          vreg_overlap(ld->dst, count, dst, 1)) {
+         vc->ld_batch_count = 0;
+         return;
+      }
+      for (unsigned s = 0; s < 4; ++s) {
+         if (vreg_overlap(ld->dst, count, srcs[s], 1)) {
+            vc->ld_batch_count = 0;
+            return;
+         }
+      }
+   }
 }
 
 static inline enum pco_volcanic_sf vemit_wf_to_std_sf(uint8_t wf)
@@ -2446,7 +2498,14 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
    i.sf = prod ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_int(&i, w);
-   return vemit_append_words(vc, w, len);
+   if (i.pred_out_en || i.dst1.bank != PCO_VOLCANIC_BANK_NONE ||
+       i.dst_fmt >= PCO_VOLCANIC_INT_FMT_U64 || i.src0_fmt >= PCO_VOLCANIC_INT_FMT_U64 ||
+       i.src1_fmt >= PCO_VOLCANIC_INT_FMT_U64 || i.src2_fmt >= PCO_VOLCANIC_INT_FMT_U64 ||
+       i.src3_fmt >= PCO_VOLCANIC_INT_FMT_U64)
+      return vemit_append_words(vc, w, len);
+   vemit_batch_alu(vc, i.cc, i.dst0,
+                   (struct pco_volcanic_reg[]){ i.src0, i.src1, i.src2, i.src3 });
+   return vemit_append_packet(vc, w, len);
 }
 
 static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
@@ -2496,7 +2555,12 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
    b.sf = prod ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_bit(&b, w);
-   return vemit_append_words(vc, w, len);
+   if (b.dst1.bank != PCO_VOLCANIC_BANK_NONE ||
+       b.dst0.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST)
+      return vemit_append_words(vc, w, len);
+   vemit_batch_alu(vc, b.cc, b.dst0,
+                   (struct pco_volcanic_reg[]){ b.src0, b.src1, b.src2, b.src3 });
+   return vemit_append_packet(vc, w, len);
 }
 
 /* Volcanic Non-ISA restriction (Error 395 / USC_DESCHED_FENCE_SELF_WAIT):
@@ -2537,11 +2601,63 @@ static bool vemit_mov(struct vemit_ctx *vc, struct pco_volcanic_mov m)
    return vemit_append_words(vc, w, len);
 }
 
+/* Keep the wait on the current tail until a later independent load can
+ * take over. The emitted stream therefore always drains at its last load
+ * before a hazard, even if independent address ALU follows that load.
+ */
+static void vemit_batch_load(struct vemit_ctx *vc, const struct pco_volcanic_dma *ld)
+{
+   if (vc->ld_batch_count == ARRAY_SIZE(vc->ld_batch))
+      vc->ld_batch_count = 0;
+   for (unsigned i = 0; i < vc->ld_batch_count; ++i) {
+      const struct pco_volcanic_dma *prev = &vc->ld_batch[i];
+      unsigned count = vdma_ld_dwords(ld);
+      unsigned prev_count = vdma_ld_dwords(prev);
+      if (prev->cc != ld->cc ||
+          vreg_overlap(prev->dst, prev_count, ld->dst, count) ||
+          vdma_ld_reads_overlap(prev, ld->dst, count) ||
+          vdma_ld_reads_overlap(ld, prev->dst, prev_count)) {
+         vc->ld_batch_count = 0;
+         break;
+      }
+   }
+   if (vc->ld_batch_count) {
+      uint32_t *words = vc->dwords.data;
+      words[vc->ld_batch_tail] &= ~(1U << DMA_FENCE_SET_SHIFT);
+   }
+   vc->ld_batch_tail = vemit_cur_dword(vc);
+   vc->ld_batch[vc->ld_batch_count++] = *ld;
+}
+
+static bool vemit_can_batch_load(const struct vemit_ctx *vc,
+                                 const struct pco_volcanic_dma *d)
+{
+   return vc->dma_ld_batch && d->op == PCO_VOLCANIC_DMA_LD &&
+      d->sf == 1U && d->fence_set == 1U && d->cc == PCO_VOLCANIC_CC_EXEC_MASK &&
+      d->dst.bank == PCO_VOLCANIC_BANK_TEMP && !d->cache_bypass && !d->cache_coherent &&
+      d->addr_base.bank == PCO_VOLCANIC_BANK_SH &&
+      d->stride_src.bank == PCO_VOLCANIC_BANK_IMM && d->stride_src.index == 1U &&
+      d->elem_count.bank == PCO_VOLCANIC_BANK_IMM && d->elem_count.index == 1U &&
+      d->burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+      d->burst_bytes.index != 12U && d->burst_bytes.index % 4U == 0;
+}
+
 static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
 {
+   const bool batch = vemit_can_batch_load(vc, &d);
    bool is_wf = (d.sf == 4U || d.sf == 5U);
-   if (!is_wf && !vemit_drain_desched_conflict(vc, d.sf))
+   if (batch && vc->active_wf == 1U) {
+      /* A W0-only wait orders the offset producer without touching D0. */
+      uint32_t w[4];
+      unsigned len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+         .op = PCO_VOLCANIC_CTRL_NOP,
+         .fence_wait = vemit_consume_wait(vc),
+      }, w);
+      if (!vemit_append_packet(vc, w, len))
+         return false;
+   } else if (!is_wf && !vemit_drain_desched_conflict(vc, d.sf)) {
       return false;
+   }
    uint8_t fw = 0U, prod_wf = 0U;
    vemit_wf_step(vc, is_wf, &fw, &prod_wf);
    if (d.fence_wait == 0)
@@ -2556,7 +2672,10 @@ static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
    }
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_dma(&d, w);
-   return vemit_append_words(vc, w, len);
+   if (!batch)
+      return vemit_append_words(vc, w, len);
+   vemit_batch_load(vc, &d);
+   return vemit_append_packet(vc, w, len);
 }
 
 static bool vemit_membarrier(struct vemit_ctx *vc)
@@ -4646,6 +4765,9 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
    unsigned rpt = pco_instr_has_rpt(instr) ? pco_instr_get_rpt(instr) : 1U;
 
    switch (instr->op) {
+   case PCO_OP_KEEP_DMA_OFFSET:
+      return true;
+
    case PCO_OP_WDF: {
       /* Wait-Fence producers (DMA.ST, DMA.IDF, ITR) already record their live
        * Wait-Fence in vc->active_wf; the next consumer or end-of-block CTRL.NOP
@@ -4793,6 +4915,57 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
                              instr->src[k].abs, instr->src[k].flr))
             return false;
       }
+      break;
+   }
+
+   case PCO_OP_PACK_HALF: {
+      struct pco_volcanic_reg dst, src[2];
+      if (!vmap_ref(vc, instr->dest[0], &dst))
+         return false;
+      for (unsigned i = 0; i < 2; ++i) {
+         if (!vmap_ref(vc, instr->src[i], &src[i]) ||
+             !vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &src[i]))
+            return false;
+      }
+
+      struct pco_volcanic_reg packed = dst;
+      uint32_t slot;
+      if ((!vslot_encode(fop_dst0_ranges, ARRAY_SIZE(fop_dst0_ranges), dst, &slot) ||
+           (vreg_overlap(dst, 1, src[0], 1) && vreg_overlap(dst, 1, src[1], 1))) &&
+          !vemit_alloc_scratch_temp(vc, &packed))
+         return false;
+
+      /* The destination may reuse a dying source. Convert that half first,
+       * before the other partial write changes the source's float bits.
+       */
+      unsigned first = vreg_overlap(packed, 1, src[1], 1);
+      struct pco_volcanic_fop f = {
+         .op = PCO_VOLCANIC_FOP_FMOV,
+         .cc = cc,
+         .sf = PCO_VOLCANIC_SF_NONE,
+         .fence_wait = vemit_consume_wait(vc),
+         .dst0 = packed,
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .rtz = pco_instr_get_roundzero(instr),
+      };
+      for (unsigned i = 0; i < 2; ++i) {
+         unsigned half = first ^ i;
+         f.src2 = src[half];
+         f.dst0_fmt = half ? PCO_VOLCANIC_FOP_FMT_F16_HI : PCO_VOLCANIC_FOP_FMT_F16_LO;
+         uint32_t w[4];
+         unsigned len = pco_volcanic_encode_fop(&f, w);
+         if (!vemit_append_words(vc, w, len))
+            return false;
+         f.fence_wait = 0;
+      }
+      if (!vreg_overlap(dst, 1, packed, 1) &&
+          !vemit_reg_copy(vc, cc, dst, packed, false, false, false))
+         return false;
       break;
    }
 
@@ -5627,6 +5800,37 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       break;
    }
 
+   case PCO_OP_SEXT_BYTE: {
+      const struct pco_volcanic_reg zero = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+      struct pco_volcanic_int mov = {
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = cc,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_MOV_TEST,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_S32,
+         .dest_mask = true,
+         .dst1 = pco_vreg_none(),
+         .src1 = zero,
+         .src2 = zero,
+         .src3 = zero,
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_S8,
+         .src0_elem = pco_ref_get_imm(instr->src[1]),
+      };
+      if (!vmap_ref(vc, instr->dest[0], &mov.dst0) ||
+          !vmap_ref(vc, instr->src[0], &mov.src0) ||
+          !vemit_stage_int32_src0(vc, cc, &mov.src0))
+         return false;
+      if (mov.dst0.bank == PCO_VOLCANIC_BANK_TEMP && mov.src0.bank == PCO_VOLCANIC_BANK_SC) {
+         struct pco_volcanic_reg tmp = vemit_alloc_int(vc);
+         if (!vemit_bit_mov(vc, cc, tmp, mov.src0))
+            return false;
+         mov.src0 = tmp;
+      }
+      if (!vemit_int(vc, mov))
+         return false;
+      break;
+   }
+
    case PCO_OP_LSL_ASR: {
       struct pco_volcanic_bit shift = {
          .cc = cc,
@@ -6122,7 +6326,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
                           vc->shader->data.cs.global_shmem &&
                           addr.bank == PCO_VOLCANIC_BANK_SH &&
                           addr.index == vc->shader->data.cs.shmem.start;
-      if (!cached_xyz && (bounded || shared || vc->dma_ld_alt) &&
+      if (!cached_xyz &&
+          (bounded || (shared && !vemit_can_batch_load(vc, &ld)) || vc->dma_ld_alt) &&
           vc->active_wf == ld.fence_set) {
          /* The descheduled load self-synchronizes, so D0/D1 can be chosen
           * independently of the PCO DRC. Wait on the other fence inline.
@@ -6839,9 +7044,10 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       .scratch_temp_base = UINT16_MAX,
       .even_temp_scratch = UINT16_MAX,
       .cached_ld = debug_get_bool_option("PVR_VOLCANIC_CACHED_LD", true),
-      .ld_coherent = debug_get_bool_option("PVR_VOLCANIC_LD_COHERENT", true),
-      .st_cached = debug_get_bool_option("PVR_VOLCANIC_ST_CACHED", false),
+      .ld_coherent = debug_get_bool_option("PVR_VOLCANIC_LD_COHERENT", false),
+      .st_cached = debug_get_bool_option("PVR_VOLCANIC_ST_CACHED", true),
       .dma_ld_alt = debug_get_bool_option("PVR_VOLCANIC_DMA_LD_ALT", false),
+      .dma_ld_batch = debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true),
       .dot8_fw = debug_get_bool_option("PVR_VOLCANIC_DOT8_FW", true),
       .single_slot_idf = debug_get_bool_option("PVR_VOLCANIC_SINGLE_SLOT_IDF", false),
       .skip_st_idf = debug_get_bool_option("PVR_VOLCANIC_SKIP_ST_IDF", true),
@@ -6908,6 +7114,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       }
 
       pco_foreach_block_in_func (block, func) {
+         vc.ld_batch_count = 0;
          memset(vc.ssbo_addr, 0, sizeof(vc.ssbo_addr));
          memset(vc.temp_from_sh, 0, sizeof(vc.temp_from_sh));
          struct vnode_offset boff = {

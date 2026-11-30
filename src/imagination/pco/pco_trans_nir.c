@@ -37,6 +37,7 @@ typedef struct _trans_ctx {
    bool ftz32b;
    bool olchk;
    bool volcanic_cached_loads;
+   bool volcanic_ibfe_s8;
 
    BITSET_WORD *float_types; /** NIR SSA float vars. */
    BITSET_WORD *int_types; /** NIR SSA int vars. */
@@ -4049,6 +4050,49 @@ static pco_ref trans_half_source(trans_ctx *tctx, const nir_alu_instr *cast,
    return pco_ref_nir_alu_src_t(unpack, 0, tctx);
 }
 
+static bool trans_scalar_alu(nir_scalar s, nir_op op)
+{
+   return s.def->num_components == 1 && nir_scalar_is_alu(s) &&
+          nir_scalar_alu_op(s) == op;
+}
+
+/* Recover the two floating-point sources of the lowered half pack. */
+static pco_instr *trans_pack_half(trans_ctx *tctx, nir_alu_instr *alu, pco_ref dst)
+{
+   if (alu->def.bit_size != 32 || alu->def.num_components != 1)
+      return NULL;
+
+   nir_scalar lo = nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+   nir_scalar hi = nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+   if (trans_scalar_alu(lo, nir_op_ishl))
+      SWAP(lo, hi);
+   if (!trans_scalar_alu(hi, nir_op_ishl))
+      return NULL;
+   nir_scalar shift = nir_scalar_chase_alu_src(hi, 1);
+   if (!nir_scalar_is_const(shift) || nir_scalar_as_uint(shift) != 16)
+      return NULL;
+   hi = nir_scalar_chase_alu_src(hi, 0);
+   if (!trans_scalar_alu(lo, nir_op_u2u32) || !trans_scalar_alu(hi, nir_op_u2u32))
+      return NULL;
+   lo = nir_scalar_chase_alu_src(lo, 0);
+   hi = nir_scalar_chase_alu_src(hi, 0);
+   if (!nir_scalar_is_alu(lo) || !nir_scalar_is_alu(hi) ||
+       lo.def->num_components != 1 || hi.def->num_components != 1)
+      return NULL;
+   nir_op op = nir_scalar_alu_op(lo);
+   if (op != nir_scalar_alu_op(hi) ||
+       (op != nir_op_f2f16 && op != nir_op_f2f16_rtne && op != nir_op_f2f16_rtz))
+      return NULL;
+   nir_alu_instr *lo_cast = nir_scalar_as_alu(lo);
+   nir_alu_instr *hi_cast = nir_scalar_as_alu(hi);
+   if (lo_cast->src[0].src.ssa->bit_size != 32 || hi_cast->src[0].src.ssa->bit_size != 32)
+      return NULL;
+   return pco_pack_half(&tctx->b, dst,
+                        pco_ref_nir_alu_src_t(lo_cast, 0, tctx),
+                        pco_ref_nir_alu_src_t(hi_cast, 0, tctx),
+                        .roundzero = op == nir_op_f2f16_rtz);
+}
+
 /**
  * \brief Translates a NIR alu instruction into PCO.
  *
@@ -4381,6 +4425,9 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
    case nir_op_ior:
       if (volcanic && alu->op == nir_op_ior && alu->def.bit_size == 32 &&
           alu->def.num_components == 1) {
+         instr = trans_pack_half(tctx, alu, dest);
+         if (instr)
+            break;
          unsigned i = nir_src_is_const(alu->src[0].src) ? 0 : 1;
          uint64_t value;
          if (nir_alu_src_comp_get_uint(alu->src[i], 0, &value) &&
@@ -4402,6 +4449,22 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       nir_scalar value = nir_scalar_resolved(alu->src[0].src.ssa,
                                             alu->src[0].swizzle[0]);
       uint64_t amount;
+      if (tctx->volcanic_ibfe_s8 && alu->def.num_components == 1 &&
+          alu->def.bit_size == 32 &&
+          nir_alu_src_comp_get_uint(alu->src[1], 0, &amount) && amount == 24) {
+         pco_ref word = src[0];
+         unsigned byte = 3;
+         if (trans_scalar_alu(value, nir_op_ishl)) {
+            nir_alu_instr *lsl = nir_scalar_as_alu(value);
+            if (nir_alu_src_comp_get_uint(lsl->src[1], 0, &amount) &&
+                amount <= 24 && amount % 8 == 0) {
+               word = pco_ref_nir_alu_src_t(lsl, 0, tctx);
+               byte -= amount / 8;
+            }
+         }
+         instr = pco_sext_byte(&tctx->b, dest, word, pco_ref_imm8(byte));
+         break;
+      }
       if (volcanic && alu->def.num_components == 1 && alu->def.bit_size == 32 &&
           nir_scalar_is_alu(value) && nir_scalar_alu_op(value) == nir_op_ishl &&
           value.def->num_components == 1 &&
@@ -5012,6 +5075,9 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
       .stage = shader->stage,
       .ftz32b =
          nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 32),
+      .volcanic_ibfe_s8 = ctx->dev_info &&
+         ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+         debug_get_bool_option("PVR_VOLCANIC_IBFE_S8", false),
    };
 
    if (shader->stage == MESA_SHADER_FRAGMENT)
