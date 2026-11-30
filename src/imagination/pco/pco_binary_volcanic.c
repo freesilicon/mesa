@@ -2180,7 +2180,9 @@ enum vwf_reg_index {
    VWF_SH,
    VWF_VI = VWF_SH + 512,
    VWF_POUT = VWF_VI + 128,
-   VWF_REG_COUNT = VWF_POUT + 32,
+   VWF_CF = VWF_POUT + 32,
+   VWF_CS = VWF_CF + 132,
+   VWF_REG_COUNT = VWF_CS + 1024,
 };
 
 struct vwf_fence {
@@ -2387,6 +2389,8 @@ static unsigned vwf_range_index(struct vwf_range *range)
    case PCO_VOLCANIC_BANK_SH:           base = VWF_SH; size = 512; break;
    case PCO_VOLCANIC_BANK_VI:           base = VWF_VI; size = 128; break;
    case PCO_VOLCANIC_BANK_POUT:         base = VWF_POUT; size = 32; break;
+   case PCO_VOLCANIC_BANK_CF:           base = VWF_CF; size = 132; break;
+   case PCO_VOLCANIC_BANK_CS:           base = VWF_CS; size = 1024; break;
    default:                            range->count = 0; return 0;
    }
    unsigned index = MIN2(range->reg.index, size);
@@ -2435,13 +2439,30 @@ static uint8_t vemit_wf_hazards(const struct vemit_ctx *vc, enum pco_volcanic_cc
 
 static bool vemit_wf_nop(struct vemit_ctx *vc, uint8_t wait)
 {
+   if (wait == 3U)
+      return vemit_wf_nop(vc, 1U) && vemit_wf_nop(vc, 2U);
+
    uint32_t words[4];
    unsigned len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
       .op = PCO_VOLCANIC_CTRL_NOP,
       .fence_wait = wait,
    }, words);
    vemit_clear_wait(vc, wait);
+   vc->wf_tail.fence = 0;
+   if (wait & 1U)
+      return vemit_append_words(vc, words, len);
    return vemit_append_packet(vc, words, len);
+}
+
+/* Keep the last wait on the packet when it doesn't signal a wait fence. */
+static bool vemit_wf_split_wait(struct vemit_ctx *vc, uint8_t *wait)
+{
+   if (*wait == 3U) {
+      if (!vemit_wf_nop(vc, 1U))
+         return false;
+      *wait = 2U;
+   }
+   return true;
 }
 
 static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
@@ -2462,27 +2483,33 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
    struct vwf_tail tail = vc->wf_tail;
    vc->wf_tail.fence = 0;
    if (tail_bits && !*wait && tail.fence && tail.sf_bits == tail_bits &&
-       tail.cc == cc && tail.offset + tail.len == vemit_cur_dword(vc)) {
-      /* Keep the same fence on the end of the in-order pipe run. All
-       * earlier destinations stay recorded on that fence.
+       tail.cc == cc && tail.offset + tail.len == vemit_cur_dword(vc) &&
+       tail.len > MAX2(tail.sf_bits[0].word, tail.sf_bits[1].word)) {
+      /* Move the signal to the end of the in-order pipe run. The earlier
+       * packets keep their waits and their accesses stay on this fence.
        */
       vbits_put((uint32_t *)vc->dwords.data + tail.offset, tail.sf_bits, 2, 0);
       *prod = tail.fence;
    } else {
       *prod = 0;
-      if (desched && (*wait & (1U << (desched - 1U)))) {
-         uint8_t conflict = 1U << (desched - 1U);
-         if (!vemit_wf_nop(vc, conflict))
+      if (desched) {
+         const uint8_t conflict = 1U << (desched - 1U);
+         if (((vc->active_wf | *wait) & conflict) &&
+             !vemit_wf_nop(vc, conflict))
             return false;
          *wait &= ~conflict;
       }
-      if (produces && *wait == 3) {
+      if (!produces && !vemit_wf_split_wait(vc, wait))
+         return false;
+      if (produces && *wait == 3U) {
          if (!vemit_wf_nop(vc, *wait))
             return false;
          *wait = 0;
       }
       if (produces) {
-         unsigned current = vc->wf_current;
+         if (!alu)
+            vc->ld_batch_count = 0;
+         unsigned current = vc->ld_batch_count ? 1U : vc->wf_current;
          /* A packet may only set a fence it does not wait on. */
          for (unsigned n = 0; n < ARRAY_SIZE(vc->wf); n++) {
             unsigned index = current ^ n;
@@ -2500,6 +2527,11 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
                return false;
             *wait = 0;
          }
+         /* The previous load still has fset set. Closing the batch keeps
+          * that self-wait ahead of any reuse of counter 0 by W0.
+          */
+         if (*prod == 1U)
+            vc->ld_batch_count = 0;
       }
       vemit_clear_wait(vc, *wait);
       if (*prod) {
@@ -2516,20 +2548,22 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       struct vwf_fence *fence = &vc->wf[*prod >> 1U];
       for (unsigned i = 0; i < ARRAY_SIZE(access->dst); i++)
          vwf_mark(fence->writes, access->dst[i]);
-      if (store) {
-         for (unsigned i = 0; i < ARRAY_SIZE(access->src); i++)
-            vwf_mark(fence->reads, access->src[i]);
+      for (unsigned i = 0; i < ARRAY_SIZE(access->src); i++)
+         vwf_mark(fence->reads, access->src[i]);
+      if (cc == PCO_VOLCANIC_CC_P0 || cc == PCO_VOLCANIC_CC_NOT_P0)
+         BITSET_SET(fence->reads, VWF_PRED);
+      if (cc != PCO_VOLCANIC_CC_ALWAYS)
+         BITSET_SET(fence->reads, VWF_EMC);
+      if (store)
          vc->wf_stores |= *prod;
-      }
    }
    return true;
 }
 
 static void vemit_wf_set_tail(struct vemit_ctx *vc, const struct vbit_pos *sf_bits,
-                               enum pco_volcanic_cc cc, unsigned len,
-                               uint8_t wait, uint8_t prod)
+                               enum pco_volcanic_cc cc, unsigned len, uint8_t prod)
 {
-   if (sf_bits && !wait && len > MAX2(sf_bits[0].word, sf_bits[1].word)) {
+   if (sf_bits && prod && len > MAX2(sf_bits[0].word, sf_bits[1].word)) {
       vc->wf_tail = (struct vwf_tail){ sf_bits, cc, vemit_cur_dword(vc), len, prod };
    }
 }
@@ -2554,10 +2588,14 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
       uint8_t wait = vemit_wf_hazards(vc, PCO_VOLCANIC_CC_ALWAYS, &access);
       if (wait && !vemit_wf_nop(vc, wait))
          return false;
-   } else if (c.op != PCO_VOLCANIC_CTRL_LIMM && c.fence_wait == 0) {
-      c.fence_wait = vemit_consume_wait(vc);
-   } else if (vc->wf_batch_limit) {
-      vemit_clear_wait(vc, c.fence_wait);
+   } else if (c.op != PCO_VOLCANIC_CTRL_LIMM) {
+      if (!c.fence_wait)
+         c.fence_wait = vemit_consume_wait(vc);
+      if (vc->wf_batch_limit) {
+         if (!vemit_wf_split_wait(vc, &c.fence_wait))
+            return false;
+         vemit_clear_wait(vc, c.fence_wait);
+      }
    }
    vc->wf_tail.fence = 0;
    uint32_t w[4];
@@ -2584,7 +2622,8 @@ static bool vemit_cond(struct vemit_ctx *vc, struct pco_volcanic_cond c)
     * waits on the updated EMC before branching.
     */
    const struct vwf_access access = {
-      .src = { VWF_REG(c.cc2 & 1 ? VWF_P0 : pco_vreg_none()) },
+      .src = { VWF_REG(c.cc2 & 1 ? VWF_P0 : pco_vreg_none()),
+               { VWF_EXEC_MASK, !c.neg0 } },
       .dst = { VWF_REG(VWF_EXEC_MASK) },
    };
    uint8_t prod_wf;
@@ -2686,7 +2725,7 @@ static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
    f.sf = prod_wf ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_fop(&f, w);
-   vemit_wf_set_tail(vc, tail_bits, f.cc, len, f.fence_wait, prod_wf);
+   vemit_wf_set_tail(vc, tail_bits, f.cc, len, prod_wf);
    return vemit_append_words(vc, w, len);
 }
 
@@ -2743,7 +2782,8 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
    const struct vwf_access access = {
       .src = { { i.src0, 1 + (i.src0_fmt >= PCO_VOLCANIC_INT_FMT_U64) },
                { i.src1, 1 + (i.src1_fmt >= PCO_VOLCANIC_INT_FMT_U64) },
-               VWF_REG(i.src2), VWF_REG(i.src3),
+               { i.src2, 1 + (i.src2_fmt >= PCO_VOLCANIC_INT_FMT_U64) },
+               { i.src3, 1 + (i.src3_fmt >= PCO_VOLCANIC_INT_FMT_U64) },
                VWF_REG(i.movc || i.carry_sel ? VWF_P0 : pco_vreg_none()) },
       .dst = { { i.dst0, i.dest_mask ? 1 + (i.dst_fmt >= PCO_VOLCANIC_INT_FMT_U64) : 0 },
                VWF_REG(i.dst1), VWF_REG(i.pred_out_en ? VWF_P0 : pco_vreg_none()) },
@@ -2759,7 +2799,7 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
    i.sf = prod_wf ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_int(&i, w);
-   vemit_wf_set_tail(vc, tail_bits, i.cc, len, i.fence_wait, prod_wf);
+   vemit_wf_set_tail(vc, tail_bits, i.cc, len, prod_wf);
    if (i.pred_out_en || i.dst1.bank != PCO_VOLCANIC_BANK_NONE ||
        i.dst_fmt >= PCO_VOLCANIC_INT_FMT_U64 || i.src0_fmt >= PCO_VOLCANIC_INT_FMT_U64 ||
        i.src1_fmt >= PCO_VOLCANIC_INT_FMT_U64 || i.src2_fmt >= PCO_VOLCANIC_INT_FMT_U64 ||
@@ -2811,7 +2851,8 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
                b.dst1.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST ||
                vemit_reg_needs_wf(b.dst1);
    const struct vwf_access access = {
-      .src = { VWF_REG(b.src0), VWF_REG(b.src1), VWF_REG(b.src2), VWF_REG(b.src3) },
+      .src = { VWF_REG(b.src0), VWF_REG(b.src1), VWF_REG(b.src2), VWF_REG(b.src3),
+               VWF_REG(b.use_lut32 ? VWF_P0 : pco_vreg_none()) },
       .dst = { VWF_REG(b.dst0), VWF_REG(b.dst1) },
    };
    const struct vbit_pos *tail_bits = vc->wf_tail_enabled && !b.use_lut32 && !b.fence_set &&
@@ -2824,7 +2865,7 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
    b.sf = prod_wf ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_bit(&b, w);
-   vemit_wf_set_tail(vc, tail_bits, b.cc, len, b.fence_wait, prod_wf);
+   vemit_wf_set_tail(vc, tail_bits, b.cc, len, prod_wf);
    if (b.dst1.bank != PCO_VOLCANIC_BANK_NONE ||
        b.dst0.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST)
       return vemit_append_words(vc, w, len);
@@ -2958,7 +2999,7 @@ static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
                VWF_REG(d.elem_count), VWF_REG(d.aux_state) },
       .dst = { { d.dst, atomic ? 1 + (d.op == PCO_VOLCANIC_DMA_ATOM64) : burst * elems } },
    };
-   if (vc->wf_batch_limit && !store && d.op != PCO_VOLCANIC_DMA_LD && vc->wf_stores &&
+   if (vc->wf_batch_limit && !store && vc->wf_stores &&
        !vemit_wf_nop(vc, vc->wf_stores))
       return false;
    uint8_t prod_wf;
@@ -3035,9 +3076,14 @@ static bool vemit_emi(struct vemit_ctx *vc, struct pco_volcanic_emi e)
 static bool vemit_itr(struct vemit_ctx *vc, struct pco_volcanic_itr it)
 {
    bool prod = vemit_reg_needs_wf(it.dst);
+   struct pco_volcanic_reg coeff = it.coeff_src;
+   struct pco_volcanic_reg w_coeff = it.w_coeff;
+   coeff.index *= 3U;
+   w_coeff.index *= 3U;
    const struct vwf_access access = {
       .src = { VWF_REG(it.coeff_idx), VWF_REG(it.w_idx),
-               VWF_REG(it.sample_mask), VWF_REG(it.fsc) },
+               VWF_REG(it.sample_mask), VWF_REG(it.fsc),
+               { coeff, 3U * it.count }, { w_coeff, 3U } },
       .dst = { { it.dst, it.count } },
    };
    uint8_t prod_wf;
@@ -3057,7 +3103,7 @@ static bool vemit_psb_wr(struct vemit_ctx *vc, struct pco_volcanic_psb_wr p)
 {
    const struct vwf_access access = {
       .src = { { p.src0, p.is_64bit ? 2 : 1 }, { p.src1, p.is_64bit ? 2 : 1 } },
-      .dst = { VWF_REG(pco_vreg(PCO_VOLCANIC_BANK_POUT, p.pout)) },
+      .dst = { { pco_vreg(PCO_VOLCANIC_BANK_POUT, p.pout), p.is_64bit ? 2 : 1 } },
    };
    uint8_t prod_wf;
    if (!vemit_wf_issue(vc, p.cc, &access, false, false, false,
@@ -6562,6 +6608,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       if (!vc->dot8_fw && vc->active_wf &&
           !vemit_ctrl(vc, (struct pco_volcanic_ctrl){ .op = PCO_VOLCANIC_CTRL_NOP }))
          return false;
+      if (!vc->dot8_fw && vc->wf_batch_limit)
+         vc->ld_batch_count = 0;
       access.dst[0] = (struct vwf_range)VWF_REG(dst);
       uint8_t fw = 0, prod_wf;
       if (!vemit_wf_issue(vc, cc, &access, true, true, false, 0, NULL, &fw, &prod_wf))
@@ -7088,6 +7136,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       }
       bool link = pco_instr_has_link(instr) && pco_instr_get_link(instr);
       uint8_t fw = vemit_consume_wait(vc);
+      if (vc->wf_batch_limit && !vemit_wf_split_wait(vc, &fw))
+         return false;
       struct vbr_patch patch = {
          .br_dword = vemit_cur_dword(vc),
          .instr = instr,
