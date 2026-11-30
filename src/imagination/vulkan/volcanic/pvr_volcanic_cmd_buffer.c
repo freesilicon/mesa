@@ -1383,11 +1383,12 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       .max_instances = pipeline ? pipeline->compute.max_instances
                                 : volcanic_get_max_instances_per_task(dev_info),
       .event_type = has_real_pds ? 2U : 0U,
-      /* KERNEL8 counts 16-byte Common Store units. A nonzero size also
-       * enables the coefficient update task used for WorkGroupID.
+      /* KERNEL8.usc_common_size counts 16-dword (64-byte) Common Store units,
+       * matching shared_load (DIV_ROUND_UP(sh_dwords, 16U)). A nonzero size
+       * also enables the coefficient update task used for WorkGroupID.
        */
       .usc_common_size = MAX2(
-         DIV_ROUND_UP(local_mem_bytes, 16U),
+         DIV_ROUND_UP(local_mem_bytes, 64U),
          (pipeline && pipeline->compute.has_workgroup_id) ? 1U : 0U),
       /* Flatten 2D/3D compute workgroups to 1D (wg_invocations, 1, 1) so
        * Volcanic CDM loads linear LocalInvocationIndex (0..wg_invocations-1)

@@ -1360,9 +1360,12 @@ static inline bool should_spill_shmem(const pco_ctx *ctx, unsigned shared_size)
 
 static bool volcanic_spill_shmem(nir_shader *nir)
 {
-   /* KERNEL8.usc_common_size has 11 bits in units of 16 bytes. */
+   /* KERNEL8.usc_common_size counts 16-dword (64-byte) units; cap flat-local
+    * shared memory at the 16 KiB per-USC CDM Common Store partition (default
+    * 2048 B matches KMD default cdm_tasks_stride=2048).
+    */
    const int64_t max_bytes = debug_get_num_option("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES", 2048);
-   if (nir->info.shared_size > CLAMP(max_bytes, INT64_C(0), INT64_C(0x7ff) * 16))
+   if (nir->info.shared_size > CLAMP(max_bytes, INT64_C(0), INT64_C(16384)))
       return true;
 
    /* Flat-local MOV does not provide atomic read-modify-write. */
