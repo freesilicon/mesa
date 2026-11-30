@@ -840,7 +840,49 @@ static void test_volcanic_dma_offset_lifetime(pco_ctx *ctx, const unsigned *widt
    assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
    assert(shader->data.volcanic.dma_loads == count);
    assert(shader->data.volcanic.dma_load_waits == 1);
+   if (count == 6)
+      assert(shader->data.common.temps <= 44 && !shader->data.common.spilled_temps);
    ralloc_free(shader->nir);
+}
+
+static void test_volcanic_pre_dma_wait(pco_ctx *ctx, bool legacy)
+{
+   assert(setenv("PVR_VOLCANIC_WF_MODE", "tail", 1) == 0);
+   assert(setenv("PVR_VOLCANIC_DOT_TREE", legacy ? "0" : "2", 1) == 0);
+   pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_pre_dma_wait");
+   pco_shader *shader = b.func->parent_shader;
+   pco_ref offset = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref base = pco_ref_hwreg_vec(12, PCO_REG_CLASS_SHARED, 2);
+   pco_ref dst = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 2);
+   for (unsigned i = 0; i < 3; i++)
+      pco_iadd32(&b, offset, offset, pco_ref_imm32(1), pco_ref_null());
+   pco_ld_buffer(&b, dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(2), base, offset);
+   pco_end(shader);
+   pco_encode_ir(ctx, shader);
+   assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+
+   const uint32_t *words = pco_shader_binary_data(shader);
+   unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+   unsigned nops = 0, loads = 0;
+   for (unsigned i = 0, len; i < count; i += len) {
+      len = pco_volcanic_packet_len(words + i, count - i);
+      assert(len && i + len <= count);
+      struct pco_volcanic_ctrl ctrl;
+      if (pco_volcanic_decode_ctrl(words + i, len, &ctrl, NULL) &&
+          ctrl.op == PCO_VOLCANIC_CTRL_NOP && ctrl.fence_wait == 1)
+         nops++;
+      struct pco_volcanic_dma dma;
+      if (pco_volcanic_decode_dma(words + i, len, &dma, NULL) &&
+          dma.op == PCO_VOLCANIC_DMA_LD) {
+         assert(dma.sf == 1 && dma.fence_set == 1);
+         assert(dma.fence_wait == (legacy ? 0 : 2));
+         loads++;
+      }
+   }
+   assert(loads == 1 && nops == (legacy ? 1 : 0));
+   ralloc_free(shader->nir);
+   assert(unsetenv("PVR_VOLCANIC_DOT_TREE") == 0);
+   assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
 }
 
 static void test_volcanic_fmad_rows(pco_ctx *ctx, bool dependent)
@@ -891,11 +933,15 @@ static void test_volcanic_address_iv_schedule(void)
    assert(!pco_volcanic_address_ivs_preserve_schedule(&trial, 12, &prior, 11));
 }
 
-static void test_volcanic_dot_tree(pco_ctx *ctx, bool exact)
+static void test_volcanic_dot_tree(pco_ctx *ctx, unsigned width, bool exact)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   pco_ctx_nir_options(ctx),
                                                   "volcanic_dot_tree");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 256;
    nir_def *desc = nir_imm_ivec2(&b, 0, 0);
    nir_def *offset = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 5);
    nir_def *a = nir_load_ssbo(&b, 8, 32, desc, offset, .align_mul = 32);
@@ -909,10 +955,9 @@ static void test_volcanic_dot_tree(pco_ctx *ctx, bool exact)
       dot = i ? nir_ffma(&b, x, q, dot) : nir_fmul(&b, x, q);
    }
    nir_def *result = nir_ffma(&b, dot, nir_channel(&b, a, 0), nir_channel(&b, a, 1));
-   nir_store_global_2x32(&b, result, nir_vec2(&b, offset, nir_imm_int(&b, 0)),
-                         .write_mask = 1, .align_mul = 32);
+   nir_store_shared(&b, result, offset, .write_mask = 1, .align_mul = 32);
 
-   assert(pco_nir_volcanic_dot_tree(b.shader) == !exact);
+   assert(pco_nir_volcanic_dot_tree(b.shader, width) == !exact);
    nir_opt_dce(b.shader);
    nir_validate_shader(b.shader, "after scheduling dot tree");
    unsigned muls = 0, adds = 0, fmas = 0;
@@ -926,9 +971,29 @@ static void test_volcanic_dot_tree(pco_ctx *ctx, bool exact)
          fmas += op == nir_op_ffma;
       }
    }
-   assert(muls == (exact ? 1 : 4));
-   assert(adds == (exact ? 0 : 3));
-   assert(fmas == (exact ? 8 : 5));
+   assert(muls == (exact ? 1 : width));
+   assert(adds == (exact ? 0 : width - 1));
+   assert(fmas == (exact ? 8 : 9 - width));
+
+   /* The NIR pattern matches SSBO reads. Use flat addresses for the
+    * encoding test, which has no Vulkan descriptor set.
+    */
+   b.cursor = nir_before_instr(nir_def_instr(a));
+   nir_def *base = nir_load_shared_base_ptr(&b, 2, 32);
+   nir_def *addr = nir_uadd64_32(&b, nir_channel(&b, base, 0), nir_channel(&b, base, 1), offset);
+   nir_def *data_load = nir_load_global_2x32(&b, 8, 32, addr, .align_mul = 32);
+   nir_def *weight_load = nir_load_global_2x32(&b, 2, 32, addr, .align_mul = 32);
+   nir_def_replace(a, data_load);
+   nir_def_replace(weights, weight_load);
+
+   assert(setenv("PVR_VOLCANIC_S8888_UNPCK", "0", 1) == 0);
+   pco_data data = { .cs.global_shmem = true };
+   data.volcanic.temp_limit = 30;
+   pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+   assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+   const pco_common_data *compiled = &pco_shader_data(shader)->common;
+   assert(compiled->temps <= 30 && !compiled->spilled_temps);
+   assert(unsetenv("PVR_VOLCANIC_S8888_UNPCK") == 0);
    ralloc_free(b.shader);
 }
 
@@ -1028,7 +1093,7 @@ static void test_volcanic_packed_stream(pco_ctx *ctx, bool paired)
    data.volcanic.shared_load_pairs = 6;
    data.volcanic.shared_load_words = 8;
    data.volcanic.dma_batch_width = 1;
-   data.volcanic.temp_limit = paired ? 70 : 58;
+   data.volcanic.temp_limit = 58;
    data.volcanic.remat_pooled_constants = true;
    pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
    assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
@@ -3558,10 +3623,15 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
             } else if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_MUL) {
                assert(!(iv.src0.bank == PCO_VOLCANIC_BANK_SC &&
                         iv.src2.bank == PCO_VOLCANIC_BANK_SC));
-               if (len == 4U && w[off_w] == 0x10102020U &&
-                   w[off_w + 1] == 0x01902400U &&
-                   w[off_w + 2] == 0x040c0a98U &&
-                   w[off_w + 3] == 0x80008000U) {
+               /* Fence selection may change when the result feeds DMA. */
+               iv.sf = PCO_VOLCANIC_SF_0;
+               iv.fence_wait = 0;
+               uint32_t normalized[4];
+               if (pco_volcanic_encode_int(&iv, normalized) == 4U &&
+                   normalized[0] == 0x10102020U &&
+                   normalized[1] == 0x01902400U &&
+                   normalized[2] == 0x040c0a98U &&
+                   normalized[3] == 0x80008000U) {
                   saw_imul_sc1b2 = true;
                }
             }
@@ -4770,11 +4840,10 @@ static void test_volcanic_single_fence_tail(pco_ctx *ctx)
    assert(dma.op == PCO_VOLCANIC_DMA_LD && dma.sf == 1 &&
           dma.fence_wait == 2 && dma.fence_set == 1);
    expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 0);
-   expect_volcanic_fop(&stream, 18, PCO_VOLCANIC_FOP_FMT_F32, 0, PCO_VOLCANIC_SF_0);
-   expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
+   expect_volcanic_fop(&stream, 18, PCO_VOLCANIC_FOP_FMT_F32, 0, PCO_VOLCANIC_SF_ALT);
    EXPECT_PACKET(&stream, dma, dma);
    assert(dma.op == PCO_VOLCANIC_DMA_LD && dma.sf == 1 &&
-          dma.fence_wait == 0 && dma.fence_set == 1);
+          dma.fence_wait == 2 && dma.fence_set == 1);
    expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 0);
    assert(!stream.count);
    ralloc_free(nir.shader);
@@ -4872,8 +4941,11 @@ int main(void)
    test_volcanic_fmad_rows(volcanic_ctx, false);
    test_volcanic_fmad_rows(volcanic_ctx, true);
    test_volcanic_address_iv_schedule();
-   test_volcanic_dot_tree(volcanic_ctx, false);
-   test_volcanic_dot_tree(volcanic_ctx, true);
+   test_volcanic_pre_dma_wait(volcanic_ctx, false);
+   test_volcanic_pre_dma_wait(volcanic_ctx, true);
+   test_volcanic_dot_tree(volcanic_ctx, 2, false);
+   test_volcanic_dot_tree(volcanic_ctx, 4, false);
+   test_volcanic_dot_tree(volcanic_ctx, 2, true);
    test_volcanic_dual_batch(volcanic_ctx);
    test_volcanic_packed_stream(volcanic_ctx, false);
    test_volcanic_packed_stream(volcanic_ctx, true);

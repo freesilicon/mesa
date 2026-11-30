@@ -613,25 +613,27 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
          data.volcanic.stream_row_pairs = true;
          data.volcanic.stream_packed_mma = true;
          data.volcanic.batch_staging_loads = true;
-         for (unsigned i = first; i < ARRAY_SIZE(stream_widths); i++) {
-            data.volcanic.dma_batch_width = stream_widths[i];
-            for (unsigned compact = 0; compact < 2; compact++) {
-               data.volcanic.compact_packed_mma = compact;
-               data.volcanic.remat_pooled_constants = compact;
-               data.volcanic.temp_limit = 60;
-               pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 5, &paired);
-               data.volcanic.temp_limit = 70;
-               pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 5, &paired);
+         /* Retain the established five-wave schedule when neither
+          * constant strategy fits the six-wave allocation.
+          */
+         for (unsigned waves = 6; waves >= 5; --waves) {
+            data.volcanic.temp_limit = waves == 6 ? 58 : 70;
+            for (unsigned i = first; i < ARRAY_SIZE(stream_widths); i++) {
+               data.volcanic.dma_batch_width = stream_widths[i];
+               for (unsigned flags = 0; flags < 4; flags++) {
+                  data.volcanic.compact_packed_mma = (flags & 2) != 0;
+                  data.volcanic.remat_pooled_constants = (flags & 1) != 0;
+                  pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx,
+                                                   waves, &paired);
+               }
             }
-         }
-         if (paired.shader) {
-            const pco_data *trial = pco_shader_data(paired.shader);
-            if (trial->volcanic.dma_load_waits <= 8) {
+            if (paired.shader && pco_shader_data(paired.shader)->volcanic.dma_load_waits <= 8) {
                pvr_volcanic_free_compute_variant(packed_stream);
                packed_stream = paired;
-            } else {
-               pvr_volcanic_free_compute_variant(paired);
+               break;
             }
+            pvr_volcanic_free_compute_variant(paired);
+            paired = (struct pvr_volcanic_compute_variant){ 0 };
          }
       }
       if (packed_stream.shader) {
@@ -655,12 +657,23 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
       }
    }
 
-   if (!packed && best.waves >= 11 && pco_shader_data(best.shader)->volcanic.uses_wait_scoreboard &&
-       debug_get_bool_option("PVR_VOLCANIC_DOT_TREE", true)) {
+   const unsigned dot_width = pco_volcanic_dot_tree_width();
+   if (dot_width && !packed && best.waves >= 11 &&
+       pco_shader_data(best.shader)->volcanic.uses_wait_scoreboard) {
       data = best.options;
-      data.volcanic.dot_tree = true;
-      data.volcanic.temp_limit = 30;
-      pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, best.waves, &best);
+      data.volcanic.dot_tree = dot_width;
+      data.volcanic.temp_limit = dot_width == 4 ? 34 : 30;
+      unsigned min_waves = dot_width == 4 ? 9 : best.waves;
+      bool applied = pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx,
+                                                     min_waves, &best);
+      if (applied && !best.options.volcanic.dot_tree) {
+         /* Shorten the input lifetimes before reserving the partial sums. */
+         data.volcanic.remat_pooled_constants = true;
+         data.volcanic.keep_lane_inputs = false;
+         data.volcanic.hoist_imad_products = 0;
+         data.volcanic.dma_batch_width = 3;
+         pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, min_waves, &best);
+      }
    }
 
    if (best.waves && !packed && pco_volcanic_address_ivs_enabled()) {
@@ -680,17 +693,24 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
       }
    }
 
-   if (!packed && best.waves >= 11 && pco_volcanic_dual_batch_enabled() &&
+   if (!packed && best.waves >= 10 && pco_volcanic_dual_batch_enabled() &&
        pco_shader_data(best.shader)->volcanic.uses_wait_scoreboard) {
-      data = best.options;
-      data.volcanic.matvec_dual_batch = true;
-      data.volcanic.temp_limit = 38;
-      bool applied = pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 9, &best);
-      if (applied && !best.options.volcanic.matvec_dual_batch) {
+      pco_data batched = best.options;
+      batched.volcanic.matvec_dual_batch = true;
+      for (unsigned min_waves = 9; min_waves >= 8; min_waves--) {
+         batched.volcanic.temp_limit = min_waves == 9 ? 38 : 44;
+         data = batched;
+         bool applied = pvr_volcanic_try_compute_variant(device, *nir, data, layout,
+                                                        mem_ctx, min_waves, &best);
+         if (!applied || best.options.volcanic.matvec_dual_batch)
+            break;
+
          data.volcanic.remat_pooled_constants = true;
          data.volcanic.keep_lane_inputs = false;
          data.volcanic.hoist_imad_products = 0;
-         pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 9, &best);
+         pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, min_waves, &best);
+         if (best.options.volcanic.matvec_dual_batch)
+            break;
       }
    }
 

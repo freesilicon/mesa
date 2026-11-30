@@ -1866,7 +1866,7 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs);
 bool pco_opt(pco_shader *shader);
 bool pco_volcanic_opt_s8888(pco_shader *shader);
 bool pco_volcanic_wf_tail_enabled(void);
-bool pco_nir_volcanic_dot_tree(nir_shader *nir);
+bool pco_nir_volcanic_dot_tree(nir_shader *nir, unsigned width);
 bool pco_nir_volcanic_batch_matvec(nir_shader *nir);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);

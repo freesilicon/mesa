@@ -2224,6 +2224,8 @@ struct vemit_ctx {
    bool mov_wf;
    struct vwf_fence wf[2];
    struct vwf_tail wf_tail;
+   uint32_t wf_chain_start;
+   bool optimize_waits;
    uint8_t wf_current;
    uint8_t wf_stores;
    uint8_t active_wf;
@@ -2516,8 +2518,11 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
          *wait |= vc->active_wf;
       assert(*wait != 3);
       *prod = 0;
-      if (produces)
+      if (produces) {
+         if (!*wait)
+            vc->wf_chain_start = vemit_cur_dword(vc);
          *prod = (*wait == 1 || (!*wait && vc->ld_batch_count)) ? 2 : 1;
+      }
 
       /* A load left at the batch tail still self-waits. Close the batch
        * before sharing its counter with a W0 signal or an inline W0 wait.
@@ -3028,9 +3033,116 @@ static bool vemit_can_batch_load(const struct vemit_ctx *vc,
       d->burst_bytes.index % 4U == 0;
 }
 
+/* A tail1 dependency chain can exchange W0 and W1 from its first
+ * producer with fw=0. Require the whole chain to be in this block and
+ * to contain only packets whose fence fields can be changed in place.
+ */
+static bool vemit_rename_wf_chain(struct vemit_ctx *vc, bool rewrite)
+{
+   static const struct vbit_pos cond_sf[] = { {0, 8}, {1, 4}, {1, 5} };
+   static const struct vbit_pos cond_fw[] = { {0, 9}, {0, 11} };
+   static const struct vbit_pos dma_sf[] = { {0, 8}, {0, 9}, {0, 10} };
+   static const struct vbit_pos dma_fw[] = { {0, 14}, {0, 15} };
+   uint32_t *words = vc->dwords.data;
+   unsigned end = vemit_cur_dword(vc);
+   unsigned live = 0;
+
+   for (unsigned pos = vc->wf_chain_start; pos < end;) {
+      uint32_t *packet = &words[pos];
+      unsigned len = pco_volcanic_packet_len(packet, end - pos);
+      enum pco_volcanic_family family = pco_volcanic_classify_w0(*packet);
+      const struct vbit_pos *sf, *fw;
+      unsigned w0, w1, sf_count = 2;
+      bool store = false;
+      switch (family) {
+      case PCO_VOLCANIC_FAM_FOP:
+         sf = fop_sf_bits;
+         fw = fop_fwait_bits;
+         w0 = sf_encode_fop(PCO_VOLCANIC_SF_0);
+         w1 = sf_encode_fop(PCO_VOLCANIC_SF_ALT);
+         break;
+      case PCO_VOLCANIC_FAM_INT:
+         sf = int_sf_bits;
+         fw = int_fwait_bits;
+         w0 = sf_encode_std(PCO_VOLCANIC_SF_0);
+         w1 = sf_encode_std(PCO_VOLCANIC_SF_ALT);
+         break;
+      case PCO_VOLCANIC_FAM_BIT_LUT16:
+         sf = bit38_sf_bits;
+         fw = bit38_fwait_bits;
+         w0 = sf_encode_std(PCO_VOLCANIC_SF_0);
+         w1 = sf_encode_std(PCO_VOLCANIC_SF_ALT);
+         break;
+      case PCO_VOLCANIC_FAM_COND:
+         sf = cond_sf;
+         fw = cond_fw;
+         sf_count = 3;
+         w0 = 4;
+         w1 = 5;
+         break;
+      case PCO_VOLCANIC_FAM_MOV:
+         sf = mov_sf_bits;
+         fw = mov_fwait_bits;
+         sf_count = 3;
+         w0 = 4;
+         w1 = 5;
+         break;
+      case PCO_VOLCANIC_FAM_DMA:
+         if (((*packet >> 16) & 0xfU) != PCO_VOLCANIC_DMA_ST ||
+             ((*packet >> DMA_FENCE_SET_SHIFT) & 7U))
+            return false;
+         sf = dma_sf;
+         fw = dma_fw;
+         sf_count = 3;
+         w0 = 4;
+         w1 = 5;
+         store = true;
+         break;
+      default:
+         return false;
+      }
+
+      if (len <= MAX4(sf[0].word, sf[1].word, fw[0].word, fw[1].word) ||
+          (sf_count == 3 && len <= sf[2].word))
+         return false;
+
+      unsigned signal = vbits_get(packet, sf, sf_count);
+      unsigned wait = vbits_get(packet, fw, 2);
+      if (signal != w0 && signal != w1 && (signal || store))
+         return false;
+      unsigned next = signal == w0 ? 1 : signal == w1 ? 2 : 0;
+      if ((wait && wait != live) || (next && live != wait) || (next & wait))
+         return false;
+
+      if (rewrite) {
+         if (signal)
+            vbits_put(packet, sf, sf_count, signal ^ w0 ^ w1);
+         if (wait)
+            vbits_put(packet, fw, 2, wait ^ 3U);
+         if (store)
+            vc->func_dma_st_wait_mask = next ^ 3U;
+      }
+      live = (live & ~wait) | next;
+      pos += len;
+   }
+   return live == 1;
+}
+
 static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
 {
    const bool batch = vemit_can_batch_load(vc, &d);
+   if (batch && vc->optimize_waits && vc->active_wf == 1U &&
+       !vc->wf_stores && !vc->ld_batch_count && !d.fence_wait &&
+       vemit_rename_wf_chain(vc, false)) {
+      /* The last W0 producer already closed any preceding D0 batch.
+       * DMA now waits on W1 inline before issuing on counter zero.
+       */
+      vemit_rename_wf_chain(vc, true);
+      vc->wf[1] = vc->wf[0];
+      memset(&vc->wf[0], 0, sizeof(vc->wf[0]));
+      vc->active_wf = 2U;
+      vc->wf_tail.fence = 0;
+   }
    bool is_wf = (d.sf == 4U || d.sf == 5U);
    if (!vc->wf_batch_limit && batch && vc->active_wf == 1U) {
       /* A W0-only wait orders the offset producer without touching D0. */
@@ -7249,14 +7361,15 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
          default:               return false;
          }
       }
-      /* Never leak a prior block's pending fence_wait onto a CNDEND/CNDEF join. */
-      if (cop == PCO_VOLCANIC_COND_CNDEND || cop == PCO_VOLCANIC_COND_CNDEF) {
-         if (vc->active_wf != 0U) {
-            if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
-                   .op = PCO_VOLCANIC_CTRL_NOP,
-                }))
-               return false;
-         }
+      /* Tail1 can consume the predecessor fence on the join packet.
+       * Leave pending store drains and the legacy sequences explicit.
+       */
+      if ((cop == PCO_VOLCANIC_COND_CNDEND || cop == PCO_VOLCANIC_COND_CNDEF) &&
+          vc->active_wf && (!vc->optimize_waits || vc->wf_stores)) {
+         if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
+                .op = PCO_VOLCANIC_CTRL_NOP,
+             }))
+            return false;
       }
       struct pco_volcanic_cond c = {
          .op = cop,
@@ -7657,6 +7770,11 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
    vc.wf_batch_limit = vc.wf_tail_enabled ||
       (wf_mode && (!strcmp(wf_mode, "multi1") || !strcmp(wf_mode, "multi3") ||
                    !strcmp(wf_mode, "multi7")));
+   /* The dot-tree opt-out selects the Round 16 instruction schedule. */
+   vc.optimize_waits = vc.wf_tail_enabled &&
+                       shader->stage == MESA_SHADER_COMPUTE &&
+                       ctx->dev_info->ident.device_id == 0x71244812 &&
+                       pco_volcanic_dot_tree_width() != 0;
    vc.mov_wf = debug_get_bool_option("PVR_VOLCANIC_MOV_WF", true);
    shader->data.volcanic.uses_wait_scoreboard = vc.wf_batch_limit != 0;
    util_dynarray_init(&vc.dwords, mem_ctx);
@@ -7730,6 +7848,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
           * block's first consumer and start a new tail at the target.
           */
          vc.wf_tail.fence = 0;
+         vc.wf_chain_start = UINT32_MAX;
          memset(vc.ssbo_addr, 0, sizeof(vc.ssbo_addr));
          memset(vc.temp_from_sh, 0, sizeof(vc.temp_from_sh));
          struct vnode_offset boff = {

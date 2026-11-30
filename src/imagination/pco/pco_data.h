@@ -40,6 +40,13 @@ static inline bool pco_volcanic_dual_batch_enabled(void)
    return debug_get_bool_option("PVR_VOLCANIC_MATVEC_DUAL_BATCH", false);
 }
 
+static inline unsigned pco_volcanic_dot_tree_width(void)
+{
+   if (!debug_get_bool_option("PVR_VOLCANIC_DOT_TREE", true))
+      return 0;
+   return debug_get_num_option("PVR_VOLCANIC_DOT_TREE", 2) == 4 ? 4 : 2;
+}
+
 /* Compiler-specific forward-declarations. */
 typedef struct _pco_shader pco_shader;
 
@@ -283,7 +290,7 @@ typedef struct _pco_data {
       bool stream_legacy_schedule;
       bool stream_packed_mma;
       bool compact_packed_mma;
-      bool dot_tree;
+      unsigned dot_tree; /**< Number of partial sums in a Q8 dot. */
       bool matvec_dual_batch;
       bool batch_short_reads;
       bool batch_staging_loads;

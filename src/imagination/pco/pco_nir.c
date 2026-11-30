@@ -2124,7 +2124,7 @@ static bool volcanic_signed_byte(nir_scalar s)
 /* Match the dot after FMA fusion. Only the local products and sum are
  * reassociated. The scaling FMA and loop-carried accumulator keep their order.
  */
-static bool volcanic_dot_tree(nir_builder *b, nir_alu_instr *root, UNUSED void *data)
+static bool volcanic_dot_tree(nir_builder *b, nir_alu_instr *root, void *data)
 {
    if (root->op != nir_op_ffma || root->def.bit_size != 32 ||
        root->def.num_components != 1 || root->fp_math_ctrl ||
@@ -2167,27 +2167,33 @@ static bool volcanic_dot_tree(nir_builder *b, nir_alu_instr *root, UNUSED void *
          term = nir_scalar_chase_alu_src(term, 2);
    }
 
-   /* Finish the first four products before the next word is unpacked.
-    * The allocator can reuse their dead activation channels for the sums.
-    */
+   const unsigned width = *(const unsigned *)data;
    nir_def *parts[4];
-   b->cursor = nir_before_instr(&terms[3]->instr);
-   for (unsigned i = 0; i < 4; ++i)
-      parts[i] = nir_fmul(b, nir_mov_scalar(b, a[i]), nir_mov_scalar(b, q[i]));
+   for (unsigned base = 0; base < ARRAY_SIZE(terms); base += width) {
+      /* Consume each group before unpacking more weights so its dead
+       * input channels are available for the partial sums.
+       */
+      b->cursor = nir_before_instr(&terms[base + width - 1]->instr);
+      for (unsigned i = 0; i < width; ++i) {
+         nir_def *x = nir_mov_scalar(b, a[base + i]);
+         nir_def *y = nir_mov_scalar(b, q[base + i]);
+         parts[i] = base ? nir_ffma(b, x, y, parts[i]) : nir_fmul(b, x, y);
+      }
+   }
 
-   b->cursor = nir_before_instr(&root->instr);
-   for (unsigned i = 0; i < 4; ++i)
-      parts[i] = nir_ffma(b, nir_mov_scalar(b, a[i + 4]),
-                         nir_mov_scalar(b, q[i + 4]), parts[i]);
-   nir_def *lo = nir_fadd(b, parts[0], parts[1]);
-   nir_def *hi = nir_fadd(b, parts[2], parts[3]);
-   nir_def_replace(&root->def, nir_fadd(b, lo, hi));
+   nir_def *sum = nir_fadd(b, parts[0], parts[1]);
+   if (width == 4) {
+      nir_def *hi = nir_fadd(b, parts[2], parts[3]);
+      sum = nir_fadd(b, sum, hi);
+   }
+   nir_def_replace(&root->def, sum);
    return true;
 }
 
-bool pco_nir_volcanic_dot_tree(nir_shader *nir)
+bool pco_nir_volcanic_dot_tree(nir_shader *nir, unsigned width)
 {
-   return nir_shader_alu_pass(nir, volcanic_dot_tree, nir_metadata_control_flow, NULL);
+   assert(width == 2 || width == 4);
+   return nir_shader_alu_pass(nir, volcanic_dot_tree, nir_metadata_control_flow, &width);
 }
 
 static bool volcanic_tile_address(nir_instr *instr)
@@ -4088,8 +4094,9 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (schedule_buffers && data->volcanic.dot_tree) {
       bool lowered = false;
-      NIR_PASS(lowered, nir, pco_nir_volcanic_dot_tree);
-      data->volcanic.dot_tree = lowered;
+      NIR_PASS(lowered, nir, pco_nir_volcanic_dot_tree, data->volcanic.dot_tree);
+      if (!lowered)
+         data->volcanic.dot_tree = 0;
       if (lowered) {
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);
