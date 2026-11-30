@@ -3295,7 +3295,7 @@ static nir_def *volcanic_affine_initial(struct volcanic_address_iv *state,
     * expressions that did not already have a recurrence in that loop.
     */
    state->b.cursor = nir_after_block_before_jump(state->preheader);
-   nir_def *delta = nir_isub(&state->b, state->initial, state->origin);
+   nir_def *delta = nir_iadd(&state->b, state->initial, nir_ineg(&state->b, state->origin));
    nir_def *offset = nir_imul_imm(&state->b, delta, expr.slope);
    return expr.base ? nir_iadd(&state->b, expr.base, offset) : offset;
 }

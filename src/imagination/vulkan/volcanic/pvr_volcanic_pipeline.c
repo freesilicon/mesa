@@ -577,7 +577,7 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
    }
 
    if (best.waves && !packed &&
-       debug_get_bool_option("PVR_VOLCANIC_ADDRESS_IVS", true)) {
+       debug_get_bool_option("PVR_VOLCANIC_ADDRESS_IVS", false)) {
       data = best.options;
       data.volcanic.reduce_address_ivs = true;
       data.volcanic.hoist_imad_products = 0;
