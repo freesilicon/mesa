@@ -91,6 +91,7 @@ struct pvr_device {
    struct pvr_pds_upload pds_compute_fence_program;
    struct pvr_pds_upload pds_compute_empty_program;
    struct pvr_suballoc_bo *usc_compute_wgid_coeff_bo;
+   struct pvr_suballoc_bo *usc_compute_wgid_x_coeff_bo;
    struct pvr_bo *compute_local_mem_spill_bo;
    struct pvr_bo *compute_global_shmem_bo;
    size_t compute_global_shmem_size;
@@ -99,6 +100,8 @@ struct pvr_device {
       unsigned cdm_bisect;
       enum pvr_volcanic_cdm_fence_mode cdm_fence_mode;
       uint32_t min_vtxins;
+      uint32_t wgid_spill_stride;
+      uint32_t wgid_spill_slots;
       bool split_barrier_subcmd;
       bool keep_pds_fence;
       bool single_doutd;

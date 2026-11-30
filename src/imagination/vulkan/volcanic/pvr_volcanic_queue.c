@@ -797,8 +797,8 @@ static void pvr_volcanic_dump_compute_spill_bo(struct pvr_device *device)
    uint32_t nonzero_slots = 0U;
    uint32_t printed = 0U;
 
-   for (uint32_t slot = 0U; slot < 2048U; slot++) {
-      const uint32_t off = slot * 0x800U;
+   for (uint32_t slot = 0U; slot < device->volcanic.wgid_spill_slots; slot++) {
+      const uint32_t off = slot * device->volcanic.wgid_spill_stride;
       const uint32_t *w = (const uint32_t *)(base + off);
       if (w[0] != 0U || w[1] != 0U || w[2] != 0U) {
          nonzero_slots++;
@@ -819,8 +819,8 @@ static void pvr_volcanic_dump_compute_spill_bo(struct pvr_device *device)
    }
 
    fprintf(stderr,
-           "[pvr-volcanic] spill scan: nonzero_slots=%u / 2048\n",
-           nonzero_slots);
+           "[pvr-volcanic] spill scan: nonzero_slots=%u / %u\n",
+           nonzero_slots, device->volcanic.wgid_spill_slots);
 }
 
 VkResult PVR_PER_ARCH(WaitForFences)(VkDevice _device,

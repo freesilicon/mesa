@@ -51,6 +51,7 @@ struct pvr_volcanic_compute_pds_info {
    uint32_t local_id_reg;
    bool has_workgroup_id;
    uint32_t workgroup_id_reg;
+   uint32_t wgid_comps;
 };
 
 struct pvr_volcanic_compute_pds_prog {

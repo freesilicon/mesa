@@ -128,6 +128,15 @@ static void init_compute_pco_data(pco_data *data, const nir_shader *nir)
       };
       data->common.coeffs = shared_dwords;
    }
+
+   if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_WORKGROUP_ID)) {
+      data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID] = (pco_range){
+         .start = 0,
+         .count = 3,
+      };
+      data->common.coeffs = 3;
+      data->common.shareds = MAX2(data->common.shareds, 8);
+   }
 }
 
 static pco_shader *compile_compute_end_to_end(pco_ctx *ctx,
@@ -712,6 +721,62 @@ static void test_volcanic_shared_io_to_global(pco_ctx *volcanic_ctx,
       assert(pco_nir_lower_shared_io_to_global(b.shader, 64U,
                                                pco_ctx_subgroup_size(volcanic_ctx)));
       assert(!shader_has_intrinsic(b.shader, nir_intrinsic_load_slot_num_pco));
+      ralloc_free(b.shader);
+   }
+}
+
+static void test_volcanic_wgid_and_shared_burst(pco_ctx *ctx)
+{
+   for (unsigned comps = 1; comps <= 3; comps += 2) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_wgid_and_shared_burst");
+      b.shader->info.workgroup_size[0] = 512;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 512 * 32;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *off = nir_ishl_imm(&b, tid, 5);
+      nir_def *gid = nir_load_workgroup_id(&b);
+      nir_def *value = nir_channel(&b, gid, 0);
+      if (comps == 3) {
+         value = nir_iadd(&b, value, nir_channel(&b, gid, 1));
+         value = nir_iadd(&b, value, nir_channel(&b, gid, 2));
+      }
+      nir_store_shared(&b, value, off, .write_mask = 1, .align_mul = 32);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_def *peer = nir_ixor(&b, off, nir_imm_int(&b, 32));
+      nir_def *loaded = nir_load_shared(&b, 8, 32, peer, .align_mul = 32,
+                                        .access = ACCESS_COHERENT);
+      nir_def *out = nir_vec2(&b, nir_iadd_imm(&b, off, 0x30000), nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, loaded, out, .write_mask = 0xff, .align_mul = 32);
+
+      pco_data data = { .cs.global_shmem = true };
+      pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      assert(pco_shader_data(shader)->volcanic.wgid_comps == comps);
+      const uint32_t *words = pco_shader_binary_data(shader);
+      unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      unsigned wgid_loads = 0, shared_reads = 0;
+      for (unsigned i = 0, len; i < count; i += len) {
+         len = pco_volcanic_packet_len(words + i, count - i);
+         assert(len && i + len <= count);
+         struct pco_volcanic_dma dma;
+         if (!pco_volcanic_decode_dma(words + i, len, &dma, NULL) ||
+             dma.op != PCO_VOLCANIC_DMA_LD)
+            continue;
+         if (dma.addr_base.bank == PCO_VOLCANIC_BANK_SH && dma.addr_base.index == 4) {
+            assert(dma.burst_bytes.index == comps * 4);
+            wgid_loads++;
+         } else {
+            assert(dma.burst_bytes.index == 32);
+            shared_reads++;
+         }
+      }
+      assert(wgid_loads == 1 && shared_reads == 1);
       ralloc_free(b.shader);
    }
 }
@@ -1597,7 +1662,7 @@ static void test_volcanic_isa_roundtrip_vectors(void)
 
       /* Default Retest #46 verbatim shipping sr9/sr56 + DMA.ST/DMA.LD 4 MiB spill
        * buffer WorkGroupID sequences (Option B compact 8-SH: sh4:sh5=spill_va,
-       * sh6=0x800 stride, ZERO ISA_MOV):
+       * stride in sh6, ZERO ISA_MOV):
        *  - coeff_usc (12 dw): sl0=128*sr9+sr56 -> r1=sh6*sl0 -> DMA.ST 12B -> END fw=1
        *  - main_usc  (11 dw): i0=128*sr9+sr56  -> r0=sh6*i0  -> DMA.LD 4B (D0, fw=2)
        */
@@ -2707,7 +2772,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
        *    waiting & setting the same fence; DMA.LD uses Desched-Fence sf=1,fs=1
        *    with post-LD FOP fw=0; DMA.ST uses Wait-Fence sf=4/5 + CTRL.END fw=1/2),
        *  - default workgroup_id read via verbatim shipping sr9/sr56 + DMA.LD
-       *    from 4 MiB spill BO (sh4:sh5, stride sh6=0x800, ZERO ISA_MOV,
+       *    from the spill BO (sh4:sh5, stride in sh6, ZERO ISA_MOV,
        *    DMA.LD fw=2 sf=1 D0 fset=1 -> consumer INT.IMUL fw=0),
        *  - never put SH in src0 of non-spill 32-bit ISA_INT,
        *  - never emit unshipped BIT_LUT16 TEMP->i0 or IADD rN=rM+sc0 copies,
@@ -3925,6 +3990,7 @@ int main(void)
    test_shared_reductions(volcanic_ctx);
    test_volcanic_barriers(volcanic_ctx, rogue_ctx);
    test_volcanic_shared_io_to_global(volcanic_ctx, rogue_ctx);
+   test_volcanic_wgid_and_shared_burst(volcanic_ctx);
    test_volcanic_half_to_float(volcanic_ctx);
    test_volcanic_flat_local(volcanic_ctx);
    compile_and_check_minimal_shaders(rogue_ctx, true);

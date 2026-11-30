@@ -3018,7 +3018,7 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
 
 
 /* Compute workgroup-ID bank & fence mode (default: verbatim shipping Volcanic
- * sr9/sr56 + DMA.ST/DMA.LD 4 MiB spill buffer in sh4:sh5 with stride sh6=0x800,
+ * sr9/sr56 + DMA.ST/DMA.LD spill buffer in sh4:sh5 with the stride in sh6,
  * ZERO ISA_MOV instructions):
  *  - unset / "dma_spill" (default): i0=128*sr9+sr56 (sf=W0); rN=sh6*i0[+4*c] (fw=1,sf=W1);
  *                                   DMA.LD rN <- [sh4:sh5+rN] (4B, sf=1 D0, fset=1, fw=2)
@@ -3240,7 +3240,7 @@ static bool vemit_wgid_spill(struct vemit_ctx *vc,
       .pred_out_en = false,
       .dst0 = dst,
       .dst1 = pco_vreg_none(),
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SH, 6), /* 0x800 stride */
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SH, 6), /* spill stride */
       .src1 = axis == 0 ? pco_vreg(PCO_VOLCANIC_BANK_SC, 0) :
               axis == 1 ? pco_vreg(PCO_VOLCANIC_BANK_SC, 61) : /* 4 */
                           pco_vreg(PCO_VOLCANIC_BANK_SC, 46),  /* 8 */
@@ -3280,6 +3280,8 @@ static bool vemit_wgid_spill(struct vemit_ctx *vc,
    };
    uint32_t ld_w[4];
    unsigned ld_len = pco_volcanic_encode_dma(&ld, ld_w);
+   vc->shader->data.volcanic.dma_loads++;
+   vc->shader->data.volcanic.dma_load_waits++;
    return vemit_append_words(vc, ld_w, ld_len);
 }
 
@@ -3304,7 +3306,7 @@ static bool vemit_mov_simple(struct vemit_ctx *vc,
       const enum pco_volcanic_wgid_mode wmode = vget_wgid_mode();
       if (wmode == PCO_VOLCANIC_WGID_DMA_SPILL) {
          /* Verbatim shipping Volcanic compute WorkGroupID spill load (Option B
-          * compact 8-SH layout: sh4:sh5 = 4 MiB spill BO VA, sh6 = 0x800 stride,
+          * compact 8-SH layout: sh4:sh5 = spill BO VA, sh6 = spill stride,
           * ZERO ISA_MOV, ZERO extra TEMP registers):
           *   1. i0  = 128*sr9 + sr56           (4 dw, sf=W0, fw=0)
           *   2. dst = sh6 * i0 [+ comp*4]      (3 dw, fw=1 W0, sf=W1)
@@ -4838,7 +4840,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       return true;
    }
 
-   case PCO_OP_NOP:
+   case PCO_OP_NOP: {
       if (has_end) {
          uint8_t end_fw =
             vc->active_wf ? vemit_consume_wait(vc) : vc->func_dma_st_wait_mask;
@@ -4847,9 +4849,20 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
             .fence_wait = end_fw & 0x3U,
          });
       }
+      /* An explicit IDF drain already orders the stores at this barrier. */
+      const pco_instr *prev = pco_prev_instr(instr);
+      const pco_instr *next = pco_next_instr(instr);
+      if (!vc->active_wf && prev && next &&
+          prev->parent_block == instr->parent_block &&
+          next->parent_block == instr->parent_block &&
+          prev->op == PCO_OP_IDF && next->op == PCO_OP_MUTEX &&
+          pco_ref_get_imm(next->src[0]) == PCO_MUTEX_ID_BARRIER &&
+          pco_instr_get_mutex_op(next) == PCO_MUTEX_OP_RELEASE_WAKEUP)
+         return true;
       return vemit_ctrl(vc, (struct pco_volcanic_ctrl){
          .op = PCO_VOLCANIC_CTRL_NOP,
       });
+   }
 
    case PCO_OP_MOVI32: {
       struct pco_volcanic_reg dst;
@@ -6178,8 +6191,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       const char *writer = getenv("PVR_VOLCANIC_COEFF_USC_MODE");
       if (vget_wgid_mode() == PCO_VOLCANIC_WGID_DMA_SPILL &&
           (!writer || !writer[0] || strcmp(writer, "dma_spill") == 0) &&
-          !debug_get_bool_option("PVR_VOLCANIC_SPILL_UNCACHED", false) &&
-          !debug_get_bool_option("PVR_VOLCANIC_WGID_1COMP", false)) {
+          !debug_get_bool_option("PVR_VOLCANIC_SPILL_UNCACHED", false)) {
          /* The default coefficient shader writes vi0..vi2 at offsets 0/4/8.
           * Use the cached coherent 12B D0 load already used for buffer reads.
           */

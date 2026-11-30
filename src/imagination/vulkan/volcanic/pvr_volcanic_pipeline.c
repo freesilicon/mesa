@@ -138,7 +138,7 @@ static void pvr_volcanic_setup_compute_data(pco_data *data,
       !uses_num_wgs && !data->cs.global_shmem;
 
    if (has_wgid && !compact_8sh) {
-      /* Reserve sh0..sh7 (sh4:sh5 = 4 MiB spill BO VA, sh6 = 0x800 stride)
+      /* Reserve sh0..sh7 (sh4:sh5 = spill BO VA, sh6 = spill stride)
        * so multi-SSBO descriptors and push constants never collide with
        * coeff_usc's fixed sh4..sh7 spill layout.
        */
@@ -328,6 +328,8 @@ static bool pvr_volcanic_try_compute_variant(
    bool packed = compiled && compiled->volcanic.uses_packed_mma;
    bool applied = (!prior || !prior->volcanic.uses_packed_mma || packed) &&
                   (!options.volcanic.shared_load_pairs || coalesced) &&
+                  (!options.volcanic.stream_shared_loads ||
+                   (compiled && compiled->volcanic.stream_shared_loads)) &&
                   (!options.volcanic.hoist_imad_products || hoisted);
    unsigned coalesced_waves = best->coalesced_waves;
    if (coalesced)
@@ -347,6 +349,9 @@ static bool pvr_volcanic_try_compute_variant(
       const bool lower_pressure = packed && compiled->common.temps < prior->common.temps;
       accept = compiled->common.spilled_temps <= prior->common.spilled_temps &&
                (cost < prior_cost || (cost == prior_cost && lower_pressure));
+      if (options.volcanic.stream_shared_loads)
+         accept &= compiled->volcanic.dma_loads < prior->volcanic.dma_loads &&
+                   compiled->volcanic.dma_load_waits < prior->volcanic.dma_load_waits;
    }
    if (accept) {
       pvr_volcanic_free_compute_variant(*best);
@@ -491,6 +496,23 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
        debug_get_bool_option("PVR_VOLCANIC_WIDE_SHMEM", true))
       pvr_volcanic_try_packed_compute_variants(device, *nir, layout, mem_ctx, &best);
 
+   if (best.options.volcanic.shared_load_pairs &&
+       best.options.volcanic.shared_load_words == 4) {
+      /* Try the streaming K step at the wave floor used by wide tile reads.
+       * Limit lookahead so the next row does not compete with the live pair
+       * of columns.
+       */
+      data = best.options;
+      data.volcanic.stream_shared_loads = true;
+      data.volcanic.shared_load_words = 8;
+      data.volcanic.temp_limit = 58;
+      for (unsigned width = 2; width > 0; width--) {
+         data.volcanic.dma_batch_width = width;
+         if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, &best))
+            break;
+      }
+   }
+
    /* Keep the normal compiler dumps tied to the selected schedule. */
    if (getenv("PCO_DEBUG_PRINT")) {
       pvr_volcanic_free_compute_variant(best);
@@ -584,9 +606,15 @@ static VkResult pvr_volcanic_upload_compute_pds(
       pds_info.has_workgroup_id = true;
       pds_info.workgroup_id_reg =
          cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start;
-      if (device->usc_compute_wgid_coeff_bo != NULL) {
+      const bool x_only = cs_data->volcanic.wgid_comps == 1;
+      const bool narrow = x_only && (device->usc_compute_wgid_x_coeff_bo ||
+         debug_get_bool_option("PVR_VOLCANIC_WGID_1COMP", false));
+      struct pvr_suballoc_bo *coeff = narrow && device->usc_compute_wgid_x_coeff_bo
+         ? device->usc_compute_wgid_x_coeff_bo : device->usc_compute_wgid_coeff_bo;
+      pds_info.wgid_comps = narrow ? 1U : 3U;
+      if (coeff) {
          pds_info.has_coeff_update = true;
-         coeff_usc_va = device->usc_compute_wgid_coeff_bo->dev_addr.addr;
+         coeff_usc_va = coeff->dev_addr.addr;
          coeff_usc_exec_offset = PVR_DEV_ADDR(
             coeff_usc_va - device->heaps.usc_heap->base_addr.addr);
          /* Allocate 2 temp regs (temps_2reg=1) so r0 is legally allocated for

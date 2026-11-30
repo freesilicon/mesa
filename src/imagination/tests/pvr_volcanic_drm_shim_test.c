@@ -300,7 +300,7 @@ static void check_compute_packets(FILE *log, enum fence_mode mode, bool keep_fen
           fence_modes[mode], keep_fence, counts[0], counts[1], counts[2], counts[3]);
 }
 
-static int run_shim_test(enum fence_mode mode, bool keep_fence)
+static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
 {
    assert(setenv("PVR_DEBUG", "cs", 1) == 0);
 
@@ -671,6 +671,34 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence)
    res = p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp_ci, NULL, &comp_pipe);
    assert(res == VK_SUCCESS && comp_pipe != VK_NULL_HANDLE);
 
+   if (test_wgid) {
+      /* Select GlobalInvocationID.z by replacing the access-chain index. */
+      uint32_t comp_z_spv[sizeof(comp_spv) / sizeof(*comp_spv)];
+      memcpy(comp_z_spv, comp_spv, sizeof(comp_z_spv));
+      bool found = false;
+      for (unsigned i = 0; i + 3 < sizeof(comp_z_spv) / sizeof(*comp_z_spv); i++) {
+         if (comp_z_spv[i] == 0x0004002bu && comp_z_spv[i + 2] == 0xcu) {
+            assert(comp_z_spv[i + 3] == 0);
+            comp_z_spv[i + 3] = 2;
+            found = true;
+            break;
+         }
+      }
+      assert(found);
+      VkShaderModuleCreateInfo sm_ci = comp_sm_ci;
+      sm_ci.pCode = comp_z_spv;
+      VkShaderModule module;
+      res = p_vkCreateShaderModule(device, &sm_ci, NULL, &module);
+      assert(res == VK_SUCCESS);
+      VkComputePipelineCreateInfo create = cp_ci;
+      create.stage.module = module;
+      VkPipeline pipeline;
+      res = p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &create, NULL, &pipeline);
+      assert(res == VK_SUCCESS && pipeline != VK_NULL_HANDLE);
+      p_vkDestroyPipeline(device, pipeline, NULL);
+      p_vkDestroyShaderModule(device, module, NULL);
+   }
+
    VkShaderModuleCreateInfo empty_sm_ci = comp_sm_ci;
    empty_sm_ci.codeSize = sizeof(empty_comp_spv);
    empty_sm_ci.pCode = empty_comp_spv;
@@ -1027,13 +1055,81 @@ static void check_fence_mode(const char *env, enum fence_mode mode, bool keep_fe
       else
          assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
       assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", keep_fence ? "1" : "0", 1) == 0);
-      int result = run_shim_test(mode, keep_fence);
+      int result = run_shim_test(mode, keep_fence, false);
       fflush(stdout);
       _exit(result);
    }
 
    int status;
    assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void check_wgid(const char *env, unsigned stride, bool force)
+{
+   FILE *capture = tmpfile();
+   assert(capture);
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert((env ? setenv("PVR_VOLCANIC_SPILL_STRIDE", env, 1)
+                  : unsetenv("PVR_VOLCANIC_SPILL_STRIDE")) == 0);
+      assert((force ? setenv("PVR_VOLCANIC_WGID_1COMP", "1", 1)
+                    : unsetenv("PVR_VOLCANIC_WGID_1COMP")) == 0);
+      int saved = dup(STDERR_FILENO);
+      assert(saved >= 0 && dup2(fileno(capture), STDERR_FILENO) >= 0);
+      int result = run_shim_test(LEGACY, true, true);
+      fflush(stderr);
+      assert(dup2(saved, STDERR_FILENO) >= 0);
+      close(saved);
+      rewind(capture);
+      unsigned long long xyz_va = 0, x_va = 0, coeff = 0;
+      bool x = false, xyz = false, shared = false;
+      char line[4096];
+      while (fgets(line, sizeof(line), capture)) {
+         const char *va = strstr(line, "coeff_usc_va=0x");
+         if (strstr(line, "compute wgid coeff-update USC:")) {
+            assert(va && strstr(line, "018003f0"));
+            xyz_va = strtoull(va + strlen("coeff_usc_va=0x"), NULL, 16);
+         } else if (strstr(line, "compute wgid.x coeff-update USC:")) {
+            assert(va && strstr(line, "store=008003f0"));
+            x_va = strtoull(va + strlen("coeff_usc_va=0x"), NULL, 16);
+         } else if (strstr(line, "compute PDS:")) {
+            assert(va);
+            coeff = strtoull(va + strlen("coeff_usc_va=0x"), NULL, 16);
+         } else if (coeff && strstr(line, "   pds_data:")) {
+            unsigned doutw;
+            const char *data = strchr(line, ':') + 1;
+            assert(sscanf(data, "%*x %*x %*x %x", &doutw) == 1);
+            assert(coeff == x_va || coeff == xyz_va);
+            assert(doutw == (coeff == x_va ? 0x80000001u : 0x80000347u));
+            x |= coeff == x_va;
+            xyz |= coeff == xyz_va;
+         }
+         const char *spill = strstr(line, "wgid_spill_stride=");
+         if (spill) {
+            unsigned value = strtoul(spill + strlen("wgid_spill_stride="), NULL, 10);
+            if (value) {
+               assert(value == stride);
+               shared = true;
+            }
+         }
+      }
+      assert(x && xyz && shared && x_va != xyz_va);
+      fclose(capture);
+      printf("WGID spill stride %u, x and xyz coefficient updates verified\n", stride);
+      fflush(stdout);
+      _exit(result);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      rewind(capture);
+      char line[4096];
+      while (fgets(line, sizeof(line), capture))
+         fputs(line, stderr);
+   }
+   fclose(capture);
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
@@ -1047,7 +1143,7 @@ int main(void)
          if (strcmp(env, fence_modes[i]) == 0)
             mode = i;
       }
-      return run_shim_test(mode, !keep || strcmp(keep, "0") != 0);
+      return run_shim_test(mode, !keep || strcmp(keep, "0") != 0, false);
    }
 
    check_fence_mode(NULL, LEGACY, true);
@@ -1056,5 +1152,9 @@ int main(void)
    for (unsigned i = TIER1; i <= TIER3_PDS; i++)
       check_fence_mode(fence_modes[i], i, true);
    check_fence_mode("tier1", TIER1, false);
+   check_wgid(NULL, 64, false);
+   check_wgid("16", 16, true);
+   check_wgid("2048", 2048, false);
+   check_wgid("17", 64, false);
    return 0;
 }

@@ -465,6 +465,7 @@ void pvr_volcanic_emit_compute_pds(
 
       const char *wgid_1comp_env = getenv("PVR_VOLCANIC_WGID_1COMP");
       const uint32_t wgid_num_comps =
+         info->wgid_comps ? info->wgid_comps :
          (wgid_1comp_env && wgid_1comp_env[0] == '1' &&
           wgid_1comp_env[1] == '\0')
             ? 1U

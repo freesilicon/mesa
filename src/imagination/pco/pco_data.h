@@ -262,7 +262,9 @@ typedef struct _pco_data {
       unsigned dma_batch_width; /**< Zero selects the default width. */
       unsigned shared_load_pairs; /**< Maximum lookahead for widening shared reads. */
       unsigned shared_load_words; /**< Maximum widened shared read size in dwords. */
+      bool stream_shared_loads;
       unsigned temp_limit; /**< Preferred TEMP allocation before the full register file. */
+      unsigned wgid_comps; /**< One for WorkGroupID.x, three if Y or Z is used. */
       unsigned dma_loads;
       unsigned dma_load_waits;
       unsigned batched_xyz_loads;

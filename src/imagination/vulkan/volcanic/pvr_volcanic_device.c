@@ -7,6 +7,7 @@
 #include "pvr_device.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <vulkan/vulkan.h>
@@ -38,9 +39,30 @@
 static VkResult
 pvr_volcanic_init_compute_local_mem_spill_bo(struct pvr_device *device)
 {
+   const struct pvr_device_info *info = &device->pdevice->dev_info;
+   /* The slot address uses SR9 * 128 + SR56. Keep the original allocation
+    * coverage of sixteen clusters, or cover all clusters on larger parts.
+    */
+   const uint32_t slots = 128U * MAX2(16U,
+      PVR_GET_FEATURE_VALUE(info, num_clusters, 6U));
+   const char *env = getenv("PVR_VOLCANIC_SPILL_STRIDE");
+   uint32_t stride = 64U;
+   if (env && env[0] >= '0' && env[0] <= '9') {
+      char *end;
+      errno = 0;
+      unsigned long long value = strtoull(env, &end, 10);
+      if (!errno && !*end && value >= 16U && !(value & 15U) &&
+          value <= INT32_MAX / (slots - 1U) &&
+          value <= SIZE_MAX / slots)
+         stride = value;
+   }
+   device->volcanic.wgid_spill_stride = stride;
+   device->volcanic.wgid_spill_slots = slots;
+   const size_t size = MAX2(PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE,
+                            (size_t)slots * stride);
    VkResult result = pvr_bo_alloc(device,
                                   device->heaps.general_heap,
-                                  PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE,
+                                  size,
                                   128U,
                                   PVR_BO_ALLOC_FLAG_CPU_MAPPED,
                                   &device->compute_local_mem_spill_bo);
@@ -49,14 +71,14 @@ pvr_volcanic_init_compute_local_mem_spill_bo(struct pvr_device *device)
 
    memset(device->compute_local_mem_spill_bo->bo->map,
           0,
-          PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE);
+          size);
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
       fprintf(stderr,
               "[pvr-volcanic] compute local-mem spill BO: spill_bo_va=0x%" PRIx64
-              " size=%u bytes\n",
+              " size=%zu bytes stride=%u slots=%u\n",
               device->compute_local_mem_spill_bo->vma->dev_addr.addr,
-              PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE);
+              size, stride, slots);
    }
 
    return VK_SUCCESS;
@@ -201,8 +223,7 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
     * PVR_VOLCANIC_COEFF_USC_MODE env selector:
     *   - unset / "dma_spill" (default): 12-dw verbatim shipping sr9/sr56 DMA.ST into
     *                                    4 MiB ComputeLocalMemorySpillBuffer at sh4:sh5
-    *                                    (stride sh6=0x800, stores vi0..vi2 12B or vi0 4B
-    *                                    when PVR_VOLCANIC_WGID_1COMP=1, ZERO ISA_MOV)
+    *                                    (stride in sh6, stores vi0..vi2 or vi0)
     *   - "dma_spill_const1":            16-dw spill canary storing constant 1 (4B) via
     *                                    sr9/sr56 DMA.ST (no vi0 read, ZERO ISA_MOV)
     *   - "none":                        Shipping 5-dw IF1 PDS (no coeff_usc; DOUTW end=1)
@@ -214,21 +235,16 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
     * Optional env:
     *   - PVR_VOLCANIC_SPILL_UNCACHED=1 switches DMA.ST W3 from 0x83000004 (default cached)
     *     to 0x8f000004 (cache_bypass + cache_coherent).
-    *   - PVR_VOLCANIC_WGID_1COMP=1 switches dma_spill DMA.ST W2 from 0x018003f0 (12B)
-    *     to 0x008003f0 (4B, vi0 only).
     */
    const char *uncached_env = getenv("PVR_VOLCANIC_SPILL_UNCACHED");
    const bool spill_uncached =
       (uncached_env && uncached_env[0] == '1' && uncached_env[1] == '\0');
-   const char *wgid_1comp_env = getenv("PVR_VOLCANIC_WGID_1COMP");
-   const bool wgid_1comp =
-      (wgid_1comp_env && wgid_1comp_env[0] == '1' && wgid_1comp_env[1] == '\0');
    const uint32_t spill_dma_w3 = spill_uncached ? 0x8f000004U : 0x83000004U;
-   const uint32_t volcanic_wgid_coeff_dma_spill[12] = {
+   uint32_t volcanic_wgid_coeff_dma_spill[12] = {
       0x500042f0U, 0x01d0a50dU, 0x040c0c98U, 0x80000080U, /* sl0 = 128*sr9 + sr56 (sf=W0) */
       0x201f2c20U, 0x01982005U, 0x840c0a99U,              /* r1  = sh6 * sl0      (fw=1 W0, sf=W1) */
       0x0004844eU, 0x0010121cU,                           /* DMA.ST [sh4:sh5 + r1] <- vi0[..vi2] (sf=W0, fw=2 W1) */
-      wgid_1comp ? 0x008003f0U : 0x018003f0U,             /* 4B (1comp) vs 12B (3comp) */
+      0x018003f0U,                                       /* 12B (vi0..vi2) */
       spill_dma_w3,
       0x8000071cU,                                        /* CTRL.END fw=1 (wait W0) */
    };
@@ -423,7 +439,22 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
       fprintf(stderr, "\n");
    }
 
-   return VK_SUCCESS;
+   if (words != volcanic_wgid_coeff_dma_spill)
+      return VK_SUCCESS;
+
+   volcanic_wgid_coeff_dma_spill[9] = 0x008003f0U; /* 4B (vi0) */
+   result = pvr_gpu_upload_usc(device,
+                              words,
+                              num_words * sizeof(uint32_t),
+                              cache_line_size,
+                              &device->usc_compute_wgid_x_coeff_bo);
+   if (result == VK_SUCCESS && PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
+      fprintf(stderr,
+              "[pvr-volcanic] compute wgid.x coeff-update USC: "
+              "coeff_usc_va=0x%" PRIx64 " store=%08x\n",
+              device->usc_compute_wgid_x_coeff_bo->dev_addr.addr,
+              volcanic_wgid_coeff_dma_spill[9]);
+   return result;
 }
 
 static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
@@ -440,6 +471,10 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
    if (device->usc_compute_wgid_coeff_bo) {
       pvr_bo_suballoc_free(device->usc_compute_wgid_coeff_bo);
       device->usc_compute_wgid_coeff_bo = NULL;
+   }
+   if (device->usc_compute_wgid_x_coeff_bo) {
+      pvr_bo_suballoc_free(device->usc_compute_wgid_x_coeff_bo);
+      device->usc_compute_wgid_x_coeff_bo = NULL;
    }
    if (device->nop_program.pds.pvr_bo) {
       pvr_bo_suballoc_free(device->nop_program.pds.pvr_bo);

@@ -2044,9 +2044,17 @@ trans_load_sysval(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
                         chans);
    if (sys_val == SYSTEM_VALUE_WORKGROUP_ID && chans == 3 && range->start == 0 &&
        tctx->pco_ctx->dev_info &&
-       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-       workgroup_id_used_once_per_axis(&intr->def))
-      return pco_ld_wgid(&tctx->b, dest, src);
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      nir_component_mask_t used = nir_def_components_read(&intr->def);
+      unsigned *count = &tctx->shader->data.volcanic.wgid_comps;
+      if (used)
+         *count = MAX2(*count, used == 1 ? 1U : 3U);
+      const bool wgid_hoisted = tctx->shader->data.cs.global_shmem &&
+         (!single_slot_workgroup(tctx) || tctx->shader->data.volcanic.stream_shared_loads);
+      if ((used == BITFIELD_MASK(3) && wgid_hoisted) ||
+          workgroup_id_used_once_per_axis(&intr->def))
+         return pco_ld_wgid(&tctx->b, dest, src);
+   }
 
    return pco_mov(&tctx->b, dest, src, .rpt = chans);
 }

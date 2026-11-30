@@ -1001,7 +1001,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
          device->compute_local_mem_spill_bo->vma->dev_addr.addr;
       sh_img[4] = (uint32_t)(spill_va & 0xffffffffULL);
       sh_img[5] = (uint32_t)(spill_va >> 32);
-      sh_img[6] = 0x00000800U; /* 2048 bytes per-WG spill stride */
+      sh_img[6] = device->volcanic.wgid_spill_stride;
       sh_img[7] = 0x00000000U;
    }
 
@@ -1218,14 +1218,15 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       fprintf(stderr,
               "[pvr-volcanic] shared-load PDS: sets=%u shareds=%u "
               "pds_data_off=0x%" PRIx32 "(%udw) pds_code_off=0x%" PRIx32
-              "(%udw) pds_seq_dep=%u\n",
+              "(%udw) pds_seq_dep=%u wgid_spill_stride=%u\n",
               util_bitcount(bound_sets),
               pipeline->compute.usc_shareds,
               data_offset,
               data_size_dw,
               *code_offset,
               code_size_dw,
-              pds_seq_dep);
+              pds_seq_dep,
+              need_spill_sh ? sh_img[6] : 0U);
       fprintf(stderr, "[pvr-volcanic]   sh_code:");
       for (uint32_t i = 0U; i < code_size_dw; i++)
          fprintf(stderr, " %08x", code_buf[i]);
@@ -1601,11 +1602,17 @@ static VkResult pvr_volcanic_emit_internal_transfer_dispatch(
       .local_id_reg = 0U,
       .has_workgroup_id = true,
       .workgroup_id_reg = 0U,
+      .wgid_comps = 3U,
    };
-   if (device->usc_compute_wgid_coeff_bo != NULL) {
+   struct pvr_suballoc_bo *coeff = device->usc_compute_wgid_x_coeff_bo;
+   if (coeff)
+      pds_info.wgid_comps = 1U;
+   else
+      coeff = device->usc_compute_wgid_coeff_bo;
+   if (coeff) {
       pds_info.has_coeff_update = true;
       pvr_dev_addr_t coeff_exec = PVR_DEV_ADDR(
-         device->usc_compute_wgid_coeff_bo->dev_addr.addr -
+         coeff->dev_addr.addr -
          device->heaps.usc_heap->base_addr.addr);
       pds_info.coeff_doutu_src0 =
          pvr_volcanic_pack_pds_doutu_src0(coeff_exec, 2U, false, false, false);
@@ -1919,7 +1926,7 @@ void PVR_PER_ARCH(CmdCopyBuffer2)(VkCommandBuffer commandBuffer,
             0U,
             (uint32_t)(spill_va & 0xffffffffULL),
             (uint32_t)(spill_va >> 32),
-            0x00000800U,
+            device->volcanic.wgid_spill_stride,
             0U,
             (uint32_t)(dst_va & 0xffffffffULL),
             (uint32_t)(dst_va >> 32),
@@ -2071,7 +2078,7 @@ void PVR_PER_ARCH(CmdFillBuffer)(VkCommandBuffer commandBuffer,
          chunk_dwords,
          (uint32_t)(spill_va & 0xffffffffULL),
          (uint32_t)(spill_va >> 32),
-         0x00000800U,
+         device->volcanic.wgid_spill_stride,
          0U,
       };
 
