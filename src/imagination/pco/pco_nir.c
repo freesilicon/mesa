@@ -1617,7 +1617,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
           */
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
-         if (tiled_compute && !data->common.robust_buffer_access)
+         /* Keep predicated robust-access branches until PCO_OP_LD_BOUNDED
+          * post-DMA zero-fill WAW hazard is resolved on live silicon.
+          */
+         if (tiled_compute && !data->common.robust_buffer_access &&
+             debug_get_bool_option("PVR_VOLCANIC_LD_BOUNDED", false))
             NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                      lower_volcanic_bounded_ssbo_load,
                      nir_metadata_control_flow, NULL);

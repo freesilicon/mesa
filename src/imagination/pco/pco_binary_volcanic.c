@@ -2195,8 +2195,6 @@ struct vemit_ctx {
    uint8_t func_dma_st_wait_mask; /* Wait-Fence (1=W0, 2=W1) for CTRL.END after DMA.ST */
    bool cached_ld;
    bool dot8_fw;
-   bool ibfe_s8;
-   bool mov_d1;
    bool skip_st_idf;
    bool single_slot_idf;
    struct vssbo_addr ssbo_addr[256]; /* per-block tracked SH+off32 SSBO pairs */
@@ -3290,7 +3288,7 @@ static bool vemit_mov_simple(struct vemit_ctx *vc,
        vget_wgid_mode() == PCO_VOLCANIC_WGID_CF_W0);
    const bool int_to_float = conv_fmt_imm == 66U || conv_fmt_imm == 67U ||
                              conv_fmt_imm == 84U || conv_fmt_imm == 85U;
-   const uint8_t desched = (vc->mov_d1 && int_to_float && vc->active_wf == 1U) ? 2U : 1U;
+   const uint8_t desched = (int_to_float && vc->active_wf == 1U) ? 2U : 1U;
    struct pco_volcanic_mov m = {
       .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
       .cc = cc,
@@ -5781,7 +5779,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, const pco_instr *instr)
       if (!vmap_ref(vc, instr->dest[0], &dst) ||
           !vmap_ref(vc, instr->src[0], &s0))
          return false;
-      if (vc->ibfe_s8 && instr->op == PCO_OP_IBFE && pco_ref_is_imm(instr->src[1]) &&
+      if (false && instr->op == PCO_OP_IBFE && pco_ref_is_imm(instr->src[1]) &&
           pco_ref_is_imm(instr->src[2]) && pco_ref_get_imm(instr->src[2]) == 8) {
          unsigned bit = pco_ref_get_imm(instr->src[1]);
          if (bit <= 24 && !(bit % 8)) {
@@ -6758,8 +6756,6 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       .even_temp_scratch = UINT16_MAX,
       .cached_ld = debug_get_bool_option("PVR_VOLCANIC_CACHED_LD", true),
       .dot8_fw = debug_get_bool_option("PVR_VOLCANIC_DOT8_FW", true),
-      .ibfe_s8 = debug_get_bool_option("PVR_VOLCANIC_IBFE_S8", false),
-      .mov_d1 = debug_get_bool_option("PVR_VOLCANIC_MOV_D1", true),
       .single_slot_idf = debug_get_bool_option("PVR_VOLCANIC_SINGLE_SLOT_IDF", false),
       .skip_st_idf = debug_get_bool_option("PVR_VOLCANIC_SKIP_ST_IDF", true),
    };
