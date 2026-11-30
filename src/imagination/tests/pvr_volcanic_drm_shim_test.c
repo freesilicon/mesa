@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -55,6 +56,21 @@ static const uint32_t comp_spv[205] = {
    0x00000006u, 0x00000017u, 0x00000008u, 0x00050080u, 0x00000006u, 0x00000019u,
    0x00000017u, 0x00000018u, 0x00060041u, 0x0000001au, 0x0000001bu, 0x00000013u,
    0x00000015u, 0x00000016u, 0x0003003eu, 0x0000001bu, 0x00000019u, 0x000100fdu,
+   0x00010038u,
+};
+
+/* Empty compute shader with a 1x1x1 local size and no shared state. */
+static const uint32_t empty_comp_spv[] = {
+   0x07230203u, 0x00010000u, 0u, 5u, 0u,
+   0x00020011u, 1u,
+   0x0003000eu, 0u, 1u,
+   0x0005000fu, 5u, 1u, 0x6e69616du, 0u,
+   0x00060010u, 1u, 17u, 1u, 1u, 1u,
+   0x00020013u, 2u,
+   0x00030021u, 3u, 2u,
+   0x00050036u, 2u, 1u, 0u, 3u,
+   0x000200f8u, 4u,
+   0x000100fdu,
    0x00010038u,
 };
 
@@ -135,71 +151,157 @@ static const uint32_t frag_spv[88] = {
    PFN_##fn p_##fn = (PFN_##fn)p_vkGetDeviceProcAddr(device, #fn); \
    assert(p_##fn != NULL)
 
-static void check_compute_packets(FILE *log, bool keep_fence)
-{
-   enum {
-      PDS_SEQ_DEP = 1u << 27,
-      SHARED_LOAD = 2,
-      PDS_FENCE = 4,
-      TERMINATE = 6,
-      USC_DRAIN = 10,
-   };
-   char buf[1024];
-   unsigned dispatches = 0, checked_pairs = 0, checked_tails = 0;
-   while (fgets(buf, sizeof(buf), log)) {
-      char *count = strstr(buf, " dispatches=");
-      if (count) {
-         dispatches = strtoul(count + strlen(" dispatches="), NULL, 10);
-         continue;
-      }
-      char *payload = strstr(buf, "   cdm_cs(");
-      if (!payload || (dispatches != 1 && dispatches != 2))
-         continue;
+enum fence_mode {
+   LEGACY,
+   TIER1,
+   TIER2A,
+   TIER2B,
+   TIER2B_PDS,
+   TIER2B_SEQ,
+   TIER3,
+   TIER3_PDS,
+};
 
-      char *cursor = strchr(payload, ':');
+static const char *const fence_modes[] = {
+   [LEGACY] = "legacy",
+   [TIER1] = "tier1",
+   [TIER2A] = "tier2a",
+   [TIER2B] = "tier2b",
+   [TIER2B_PDS] = "tier2b_pds",
+   [TIER2B_SEQ] = "tier2b_seq",
+   [TIER3] = "tier3",
+   [TIER3_PDS] = "tier3_pds",
+};
+
+enum sd_type { SD_NONE, SD_PDS, SD_USC };
+enum kernel { DISPATCH, SHARED_LOAD, USC_DRAIN, PDS_FENCE, TERMINATE };
+
+struct packet_cursor {
+   uint32_t words[80];
+   unsigned count;
+   unsigned next;
+};
+
+static void check_kernel(struct packet_cursor *packets, enum kernel kernel,
+                         bool seq, enum sd_type sd)
+{
+   assert(packets->next + 8 <= packets->count);
+   const uint32_t *words = &packets->words[packets->next];
+   packets->next += 8;
+
+   assert((words[0] >> 30) == (kernel >= PDS_FENCE ? 3u : 0u));
+   assert(!!(words[0] & (1u << 28)) == (kernel == TERMINATE));
+   assert(!!(words[0] & (1u << 27)) == seq);
+   assert((words[0] & 1u) == (kernel == DISPATCH)); /* ANY or ALL */
+   assert(((words[1] >> 2) & 3u) == sd);
+   assert(!!(words[1] & 2u) == (kernel == SHARED_LOAD || kernel == USC_DRAIN ||
+                                kernel == TERMINATE));
+   /* Distinguish a USC-waiting shared load from the NOP USC drain. */
+   if (kernel == SHARED_LOAD || kernel == USC_DRAIN)
+      assert(!!(words[6] & 0x7ffu) == (kernel == SHARED_LOAD));
+}
+
+static void check_full_fence(struct packet_cursor *packets)
+{
+   check_kernel(packets, USC_DRAIN, false, SD_USC);
+   check_kernel(packets, PDS_FENCE, true, SD_PDS);
+}
+
+static void check_compute_packets(FILE *log, enum fence_mode mode, bool keep_fence)
+{
+   const bool fused = mode >= TIER2A;
+   const bool dispatch_pds = mode == TIER2B_PDS || mode == TIER2B_SEQ ||
+                             mode == TIER3_PDS;
+   const enum sd_type dispatch_sd = !fused ? SD_NONE : dispatch_pds ? SD_PDS : SD_USC;
+   /* Command order is the trailing barrier, the unbarriered and barriered
+    * shared-load pairs, then the barriered pair without a second shared load.
+    */
+   char buf[1024];
+   unsigned stream = 0;
+   unsigned dispatches = 0;
+   unsigned counts[4];
+   while (fgets(buf, sizeof(buf), log)) {
+      const char *count = strstr(buf, " dispatches=");
+      if (count)
+         dispatches = strtoul(count + strlen(" dispatches="), NULL, 10);
+
+      const char *payload = strstr(buf, "   cdm_cs(");
+      if (!payload)
+         continue;
+      assert(stream < 4 && dispatches == (stream == 0 ? 1u : 2u));
+
+      struct packet_cursor packets = { 0 };
+      const char *cursor = strchr(payload, ':');
       assert(cursor);
       cursor++;
-      uint32_t words[64];
-      unsigned n = 0;
-      while (n < 64) {
+      for (;;) {
          char *end;
-         unsigned long word = strtoul(cursor, &end, 16);
+         const unsigned long word = strtoul(cursor, &end, 16);
          if (end == cursor)
             break;
-         words[n++] = word;
+         assert(packets.count < sizeof(packets.words) / sizeof(packets.words[0]));
+         packets.words[packets.count++] = word;
          cursor = end;
       }
 
-      /* First shared load, dispatch, then the USC drain on every cluster. */
-      assert(n >= 40 && !(words[0] & PDS_SEQ_DEP));
-      assert((words[1] & 0xfu) == SHARED_LOAD);
-      assert((words[9] & 0xfu) == 0u);
-      assert((words[17] & 0xfu) == USC_DRAIN);
-      if (dispatches == 1) {
-         assert(n == (keep_fence ? 56 : 40));
-         assert((words[24] & PDS_SEQ_DEP) && (words[25] & 0xfu) == PDS_FENCE);
-         assert((words[n - 7] & 0xfu) == TERMINATE);
-         checked_tails++;
+      check_kernel(&packets, SHARED_LOAD, mode == TIER2B_SEQ, SD_NONE);
+      check_kernel(&packets, DISPATCH, fused, dispatch_sd);
+      if (stream == 0) {
+         if (mode == LEGACY)
+            check_full_fence(&packets);
+         else if (mode == TIER1)
+            check_kernel(&packets, PDS_FENCE, true, SD_USC);
+      } else if (stream == 3) {
+         if (mode == TIER1)
+            check_kernel(&packets, PDS_FENCE, true, SD_USC);
+         else
+            check_full_fence(&packets);
+         check_kernel(&packets, DISPATCH, false, SD_NONE);
       } else {
-         unsigned load = 24;
-         if (keep_fence) {
-            assert((words[24] & PDS_SEQ_DEP) && (words[25] & 0xfu) == PDS_FENCE);
-            load += 8;
+         bool load_seq = mode == TIER2B_SEQ;
+         enum sd_type load_sd = SD_NONE;
+         switch (mode) {
+         case LEGACY:
+            check_kernel(&packets, USC_DRAIN, false, SD_USC);
+            if (keep_fence)
+               check_kernel(&packets, PDS_FENCE, true, SD_PDS);
+            load_seq = !keep_fence;
+            break;
+         case TIER1:
+            check_kernel(&packets, PDS_FENCE, true, SD_USC);
+            break;
+         case TIER2A:
+            check_kernel(&packets, USC_DRAIN, false, SD_USC);
+            load_seq = true;
+            load_sd = SD_PDS;
+            break;
+         case TIER2B:
+         case TIER2B_PDS:
+         case TIER2B_SEQ:
+            load_sd = SD_USC;
+            break;
+         case TIER3:
+         case TIER3_PDS:
+            load_sd = stream == 2 ? SD_USC : SD_NONE;
+            break;
          }
-         assert(n >= load + 16);
-         assert(!!(words[load] & PDS_SEQ_DEP) == !keep_fence);
-         assert((words[load + 1] & 0xfu) == SHARED_LOAD);
-         assert((words[load + 9] & 0xfu) == 0u);
-         checked_pairs++;
+         check_kernel(&packets, SHARED_LOAD, load_seq, load_sd);
+         check_kernel(&packets, DISPATCH, fused, dispatch_sd);
       }
+
+      if (stream != 0 || mode != LEGACY || keep_fence)
+         check_full_fence(&packets);
+      check_kernel(&packets, TERMINATE, true, SD_PDS);
+      assert(packets.next == packets.count);
+      counts[stream++] = packets.count / 8;
    }
-   assert(checked_pairs == 2 && checked_tails == 1);
+   assert(stream == 4);
+   printf("CDM %s keep=%u kernels: tail=%u unbarriered=%u barriered=%u no_shared_load=%u\n",
+          fence_modes[mode], keep_fence, counts[0], counts[1], counts[2], counts[3]);
 }
 
-int main(void)
+static int run_shim_test(enum fence_mode mode, bool keep_fence)
 {
-   const char *keep = getenv("PVR_VOLCANIC_KEEP_PDS_FENCE");
-   const bool keep_fence = !(keep && strcmp(keep, "0") == 0);
    assert(setenv("PVR_DEBUG", "cs", 1) == 0);
 
    void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
@@ -569,6 +671,20 @@ int main(void)
    res = p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp_ci, NULL, &comp_pipe);
    assert(res == VK_SUCCESS && comp_pipe != VK_NULL_HANDLE);
 
+   VkShaderModuleCreateInfo empty_sm_ci = comp_sm_ci;
+   empty_sm_ci.codeSize = sizeof(empty_comp_spv);
+   empty_sm_ci.pCode = empty_comp_spv;
+   VkShaderModule empty_sm = VK_NULL_HANDLE;
+   res = p_vkCreateShaderModule(device, &empty_sm_ci, NULL, &empty_sm);
+   assert(res == VK_SUCCESS && empty_sm != VK_NULL_HANDLE);
+
+   VkComputePipelineCreateInfo empty_cp_ci = cp_ci;
+   empty_cp_ci.stage.module = empty_sm;
+   VkPipeline empty_pipe = VK_NULL_HANDLE;
+   res = p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &empty_cp_ci, NULL, &empty_pipe);
+   assert(res == VK_SUCCESS && empty_pipe != VK_NULL_HANDLE);
+   p_vkDestroyShaderModule(device, empty_sm, NULL);
+
    /* RenderPass (verify 32x32 Volcanic tile granularity) + Framebuffer + Graphics pipeline. */
    const VkAttachmentDescription att = {
       .format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -764,9 +880,7 @@ int main(void)
    res = p_vkEndCommandBuffer(cmd);
    assert(res == VK_SUCCESS);
 
-   /* A pipeline barrier at the end of a compute stream already contains
-    * the USC drain and PDS fence. Only the terminate block follows it.
-    */
+   /* Exercise a trailing barrier with no following dispatch. */
    VkCommandBuffer tail_cmd = VK_NULL_HANDLE;
    res = p_vkAllocateCommandBuffers(device, &cb_alloc, &tail_cmd);
    assert(res == VK_SUCCESS);
@@ -788,8 +902,8 @@ int main(void)
    assert(res == VK_SUCCESS);
 
    /* Check both implicit and explicit ordering between shared loads. */
-   VkCommandBuffer pairs[2];
-   for (unsigned i = 0; i < 2; i++) {
+   VkCommandBuffer pairs[3];
+   for (unsigned i = 0; i < 3; i++) {
       res = p_vkAllocateCommandBuffers(device, &cb_alloc, &pairs[i]);
       assert(res == VK_SUCCESS);
       res = p_vkBeginCommandBuffer(pairs[i], &begin_info);
@@ -798,10 +912,16 @@ int main(void)
       p_vkCmdBindDescriptorSets(pairs[i], VK_PIPELINE_BIND_POINT_COMPUTE,
                                 playout, 0, 1, &dset, 0, NULL);
       p_vkCmdDispatch(pairs[i], 8, 1, 1);
-      if (i == 1)
-         p_vkCmdPipelineBarrier(pairs[i], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                                &barrier, 0, NULL, 0, NULL);
+      if (i != 0) {
+         /* Consecutive barriers must produce only one dependency. */
+         for (unsigned b = 0; b < 2; ++b) {
+            p_vkCmdPipelineBarrier(pairs[i], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                                   &barrier, 0, NULL, 0, NULL);
+         }
+      }
+      if (i == 2)
+         p_vkCmdBindPipeline(pairs[i], VK_PIPELINE_BIND_POINT_COMPUTE, empty_pipe);
       p_vkCmdDispatch(pairs[i], 8, 1, 1);
       res = p_vkEndCommandBuffer(pairs[i]);
       assert(res == VK_SUCCESS);
@@ -821,7 +941,15 @@ int main(void)
    res = p_vkCreateSemaphore(device, &sem_ci, NULL, &sem_sig);
    assert(res == VK_SUCCESS);
 
-   const VkCommandBuffer commands[] = { cmd, tail_cmd, pairs[0], pairs[1] };
+   const VkSubmitInfo smoke_submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &cmd,
+   };
+   res = p_vkQueueSubmit(queue, 1, &smoke_submit, VK_NULL_HANDLE);
+   assert(res == VK_SUCCESS);
+
+   const VkCommandBuffer commands[] = { tail_cmd, pairs[0], pairs[1], pairs[2] };
    const VkSubmitInfo submit_info = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       .commandBufferCount = sizeof(commands) / sizeof(commands[0]),
@@ -840,7 +968,7 @@ int main(void)
    close(stderr_fd);
    assert(res == VK_SUCCESS);
    rewind(packets);
-   check_compute_packets(packets, keep_fence);
+   check_compute_packets(packets, mode, keep_fence);
    fclose(packets);
 
    /* Verify wait-semaphore forwarding on an empty submit (external sync_fd path). */
@@ -869,6 +997,7 @@ int main(void)
    p_vkDestroyShaderModule(device, vert_mod, NULL);
    p_vkDestroyFramebuffer(device, fb, NULL);
    p_vkDestroyRenderPass(device, rpass, NULL);
+   p_vkDestroyPipeline(device, empty_pipe, NULL);
    p_vkDestroyPipeline(device, comp_pipe, NULL);
    p_vkDestroyShaderModule(device, comp_mod, NULL);
    p_vkDestroyPipelineLayout(device, playout, NULL);
@@ -885,5 +1014,47 @@ int main(void)
    dlclose(vk_lib);
 
    printf("PASS: pvr_volcanic_drm_shim (DXT-48-1536 VkDevice + compute CDM + graphics + 32x32 tiles)\n");
+   return 0;
+}
+
+static void check_fence_mode(const char *env, enum fence_mode mode, bool keep_fence)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      if (env)
+         assert(setenv("PVR_VOLCANIC_CDM_FENCE_MODE", env, 1) == 0);
+      else
+         assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
+      assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", keep_fence ? "1" : "0", 1) == 0);
+      int result = run_shim_test(mode, keep_fence);
+      fflush(stdout);
+      _exit(result);
+   }
+
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+int main(void)
+{
+   const char *env = getenv("PVR_VOLCANIC_CDM_FENCE_MODE");
+   const char *keep = getenv("PVR_VOLCANIC_KEEP_PDS_FENCE");
+   if (env || keep) {
+      enum fence_mode mode = LEGACY;
+      for (unsigned i = TIER1; env && i <= TIER3_PDS; i++) {
+         if (strcmp(env, fence_modes[i]) == 0)
+            mode = i;
+      }
+      return run_shim_test(mode, !keep || strcmp(keep, "0") != 0);
+   }
+
+   check_fence_mode(NULL, LEGACY, true);
+   check_fence_mode("unrecognized", LEGACY, true);
+   check_fence_mode("legacy", LEGACY, false);
+   for (unsigned i = TIER1; i <= TIER3_PDS; i++)
+      check_fence_mode(fence_modes[i], i, true);
+   check_fence_mode("tier1", TIER1, false);
    return 0;
 }

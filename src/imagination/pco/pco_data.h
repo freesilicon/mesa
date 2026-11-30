@@ -269,7 +269,7 @@ typedef struct _pco_data {
       bool shared_loads_coalesced;
       unsigned hoist_imad_products; /**< Mask of repeated products to hoist per loop. */
       bool keep_lane_inputs;
-      bool disable_packed_mma;
+      bool uses_packed_mma;
       bool schedule_for_pressure;
       bool quiet;
    } volcanic;

@@ -4177,6 +4177,7 @@ static pco_instr *trans_packed_mma(trans_ctx *tctx, nir_alu_instr *alu,
    pco_ref acc = pos == 1 ? pco_zero : pco_ref_nir_def_t(terms[pos - 2].def, tctx);
    bool end = pos == ARRAY_SIZE(terms) - 1;
    pco_ref packed = end ? pco_ref_new_ssa32(tctx->func) : dest;
+   tctx->shader->data.volcanic.uses_packed_mma = true;
    pco_instr *mad = pco_packed_fmad(&tctx->b, packed, a, b, acc,
                                    .f16_srcs = VOLCANIC_F16X2 * 0x15);
    if (!end)
@@ -5307,7 +5308,6 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
       tctx.volcanic_cached_loads = debug_get_bool_option("PVR_VOLCANIC_CACHED_LD", true);
       tctx.volcanic_f16x2_mma = ctx->dev_info->ident.device_id == 0x71244812 &&
                               nir->info.shared_size < 8192 &&
-                              !shader->data.volcanic.disable_packed_mma &&
                               debug_get_bool_option("PVR_VOLCANIC_F16X2_MMA", false);
    }
 

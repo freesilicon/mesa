@@ -380,13 +380,16 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
    if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
        !pvr_csb_is_empty(&sub_cmd->control_stream) &&
        !sub_cmd->cdm_terminated) {
-      if (sub_cmd->barrier_pending)
+      const bool legacy = cmd_buffer->device->volcanic.cdm_fence_mode ==
+                          PVR_VOLCANIC_CDM_FENCE_LEGACY;
+      /* The full termination sequence also satisfies a deferred barrier. */
+      if (legacy && sub_cmd->barrier_pending)
          pvr_volcanic_emit_cdm_fence(cmd_buffer, sub_cmd);
 
       result = cmd_buffer->status;
       if (result == VK_SUCCESS) {
          /* Reuse an explicit trailing barrier's DOUTC fence. */
-         const bool reuse_fence = sub_cmd->last_was_fence &&
+         const bool reuse_fence = legacy && sub_cmd->last_was_fence &&
             cmd_buffer->device->volcanic.cdm_bisect == PVR_VOLCANIC_CDM_BISECT_FULL &&
             !cmd_buffer->device->volcanic.keep_pds_fence;
          result = pvr_volcanic_terminate_compute(&sub_cmd->control_stream, reuse_fence);
@@ -700,9 +703,10 @@ static void pvr_volcanic_pack_usc_drain(const struct pvr_device *device,
                                          dwords);
 }
 
-static void pvr_volcanic_emit_cdm_fence(
+static void pvr_volcanic_emit_cdm_fence_with_dependency(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
-   struct pvr_volcanic_sub_cmd *sub_cmd)
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool wait_on_usc)
 {
    struct pvr_device *device = cmd_buffer->device;
    const struct pvr_pds_upload *fence = &device->pds_compute_fence_program;
@@ -711,8 +715,8 @@ static void pvr_volcanic_emit_cdm_fence(
        !fence->pvr_bo)
       return;
 
-   /* Drain prior USC waves across all clusters, then wait on the PDS. */
-   const bool emit_usc_drain = device->nop_program.pds.pvr_bo != NULL;
+   /* Tier 1 moves the wait on prior USC waves to the DOUTC kick. */
+   const bool emit_usc_drain = !wait_on_usc && device->nop_program.pds.pvr_bo;
    pvr_csb_set_relocation_mark(&sub_cmd->control_stream);
    uint32_t *p = pvr_arch_csb_alloc_dwords(&sub_cmd->control_stream,
                                            emit_usc_drain ? 16U : 8U);
@@ -721,10 +725,12 @@ static void pvr_volcanic_emit_cdm_fence(
          pvr_volcanic_pack_usc_drain(device, p);
          p += 8U;
       }
-      pvr_volcanic_pack_cdm_fence_kernel(PVR_DEV_ADDR(fence->data_offset),
-                                         PVR_DEV_ADDR(fence->code_offset),
-                                         DIV_ROUND_UP(fence->data_size, 4U),
-                                         p);
+      pvr_volcanic_pack_cdm_fence_kernel_dep(
+         PVR_DEV_ADDR(fence->data_offset),
+         PVR_DEV_ADDR(fence->code_offset),
+         DIV_ROUND_UP(fence->data_size, 4U),
+         wait_on_usc ? VOLCANIC_CDMCTRL_SD_TYPE_USC : VOLCANIC_CDMCTRL_SD_TYPE_PDS,
+         p);
       sub_cmd->last_was_fence = true;
    } else {
       cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);
@@ -733,27 +739,39 @@ static void pvr_volcanic_emit_cdm_fence(
    pvr_csb_clear_relocation_mark(&sub_cmd->control_stream);
 }
 
+static void pvr_volcanic_emit_cdm_fence(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   pvr_volcanic_emit_cdm_fence_with_dependency(cmd_buffer, sub_cmd, false);
+}
+
 void PVR_PER_ARCH(CmdPipelineBarrier2)(
    VkCommandBuffer commandBuffer,
    const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   const struct pvr_device *device = cmd_buffer->device;
+   const enum pvr_volcanic_cdm_fence_mode mode = device->volcanic.cdm_fence_mode;
+   struct pvr_volcanic_sub_cmd *sub_cmd = cmd_buffer->current_sub_cmd;
 
    (void)pDependencyInfo;
-   if (cmd_buffer->current_sub_cmd) {
-      cmd_buffer->current_sub_cmd->uses_barrier = true;
-      if (cmd_buffer->device->volcanic.split_barrier_subcmd) {
+   if (sub_cmd) {
+      sub_cmd->uses_barrier = true;
+      if (device->volcanic.split_barrier_subcmd) {
          pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
-      } else if (cmd_buffer->current_sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
-                 pvr_volcanic_can_fuse_dispatch_fence(cmd_buffer->device)) {
+      } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+                 (mode >= PVR_VOLCANIC_CDM_FENCE_TIER2A ||
+                  (mode == PVR_VOLCANIC_CDM_FENCE_LEGACY &&
+                   pvr_volcanic_can_fuse_dispatch_fence(device)))) {
          /* The next shared load can consume this dependency. Otherwise
           * materialize the standalone fence before the next dispatch or end.
           */
-         struct pvr_volcanic_sub_cmd *sub_cmd = cmd_buffer->current_sub_cmd;
          sub_cmd->barrier_pending = sub_cmd->dispatch_count > 0U &&
                                     !sub_cmd->last_was_fence;
       } else {
-         pvr_volcanic_emit_cdm_fence(cmd_buffer, cmd_buffer->current_sub_cmd);
+         pvr_volcanic_emit_cdm_fence_with_dependency(
+            cmd_buffer, sub_cmd, mode == PVR_VOLCANIC_CDM_FENCE_TIER1);
       }
    }
 }
@@ -916,9 +934,12 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    const struct pvr_volcanic_pipeline *pipeline,
    uint32_t groupCountX,
    uint32_t groupCountY,
-   uint32_t groupCountZ)
+   uint32_t groupCountZ,
+   bool *emitted_shared_load)
 {
    struct pvr_device *device = cmd_buffer->device;
+   const enum pvr_volcanic_cdm_fence_mode mode = device->volcanic.cdm_fence_mode;
+   *emitted_shared_load = false;
    /* Two 64-dword DOUTD bursts cover the compute shared-register file. */
    uint32_t code_buf[3] = { 0 };
    uint32_t data_buf[8] = { 0 };
@@ -947,7 +968,10 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    if (bound_sets == 0U && !need_spill_sh && !need_push_consts &&
        !need_num_wgs && !need_global_shmem && !need_const_pool) {
-      pvr_volcanic_emit_cdm_fence(cmd_buffer, sub_cmd);
+      if (mode <= PVR_VOLCANIC_CDM_FENCE_TIER1) {
+         pvr_volcanic_emit_cdm_fence_with_dependency(
+            cmd_buffer, sub_cmd, mode == PVR_VOLCANIC_CDM_FENCE_TIER1);
+      }
       return cmd_buffer->status;
    }
 
@@ -1151,11 +1175,42 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       data_offset = pds_upload.data_offset;
    }
 
-   const bool pds_seq_dep = sub_cmd->dispatch_count > 0U &&
-                            !sub_cmd->last_was_fence &&
-                            pvr_volcanic_can_fuse_dispatch_fence(device);
-   if (!pds_seq_dep)
-      pvr_volcanic_emit_cdm_fence(cmd_buffer, sub_cmd);
+   const bool prior_dispatch = sub_cmd->dispatch_count > 0U &&
+                               !sub_cmd->last_was_fence;
+   bool emit_usc_drain = false;
+   bool pds_seq_dep = false;
+   uint32_t sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE;
+   switch (mode) {
+   case PVR_VOLCANIC_CDM_FENCE_LEGACY:
+      emit_usc_drain = prior_dispatch && pvr_volcanic_can_fuse_dispatch_fence(device);
+      pds_seq_dep = emit_usc_drain;
+      if (!emit_usc_drain)
+         pvr_volcanic_emit_cdm_fence(cmd_buffer, sub_cmd);
+      break;
+   case PVR_VOLCANIC_CDM_FENCE_TIER1:
+      pvr_volcanic_emit_cdm_fence_with_dependency(cmd_buffer, sub_cmd, true);
+      break;
+   case PVR_VOLCANIC_CDM_FENCE_TIER2A:
+      if (prior_dispatch) {
+         emit_usc_drain = true;
+         pds_seq_dep = true;
+         sd_type = VOLCANIC_CDMCTRL_SD_TYPE_PDS;
+      }
+      break;
+   case PVR_VOLCANIC_CDM_FENCE_TIER2B_SEQ:
+      pds_seq_dep = true;
+      FALLTHROUGH;
+   case PVR_VOLCANIC_CDM_FENCE_TIER2B:
+   case PVR_VOLCANIC_CDM_FENCE_TIER2B_PDS:
+      if (prior_dispatch)
+         sd_type = VOLCANIC_CDMCTRL_SD_TYPE_USC;
+      break;
+   case PVR_VOLCANIC_CDM_FENCE_TIER3:
+   case PVR_VOLCANIC_CDM_FENCE_TIER3_PDS:
+      if (prior_dispatch && sub_cmd->barrier_pending)
+         sd_type = VOLCANIC_CDMCTRL_SD_TYPE_USC;
+      break;
+   }
    if (cmd_buffer->status != VK_SUCCESS)
       return cmd_buffer->status;
 
@@ -1190,7 +1245,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ALL,
       .pds_data_addr = PVR_DEV_ADDR(data_offset),
       .pds_code_addr = PVR_DEV_ADDR(*code_offset),
-      .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE,
+      .sd_type = sd_type,
       .usc_common_shared = true,
       .workgroup_x = 0U,
       .workgroup_y = 0U,
@@ -1205,14 +1260,15 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    pvr_csb_set_relocation_mark(&sub_cmd->control_stream);
    uint32_t *dwords = pvr_arch_csb_alloc_dwords(&sub_cmd->control_stream,
-                                                pds_seq_dep ? 16U : 8U);
+                                                emit_usc_drain ? 16U : 8U);
    if (dwords) {
       /* Keep the drain and its waiting DOUTD adjacent across CSB chunks. */
-      if (pds_seq_dep) {
+      if (emit_usc_drain) {
          pvr_volcanic_pack_usc_drain(device, dwords);
          dwords += 8U;
       }
       pvr_volcanic_pack_cdm_kernel(&sh_info, dwords);
+      *emitted_shared_load = true;
       sub_cmd->num_shared_regs = MAX2(sub_cmd->num_shared_regs, sh_dwords);
       sub_cmd->last_was_fence = false;
       sub_cmd->barrier_pending = false;
@@ -1312,13 +1368,15 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       pipeline && pipeline->binary_encoded &&
       pipeline->compute.pds_primary.pvr_bo != NULL;
 
+   bool emitted_shared_load = false;
    if (has_real_pds) {
       if (pvr_volcanic_emit_compute_shared_load(cmd_buffer,
                                                 sub_cmd,
                                                 pipeline,
                                                 groupCountX,
                                                 groupCountY,
-                                                groupCountZ) != VK_SUCCESS) {
+                                                groupCountZ,
+                                                &emitted_shared_load) != VK_SUCCESS) {
          return;
       }
    }
@@ -1352,10 +1410,20 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
          ? 1U
          : 0U;
 
+   const enum pvr_volcanic_cdm_fence_mode mode =
+      cmd_buffer->device->volcanic.cdm_fence_mode;
+   const bool wait_on_load = emitted_shared_load && mode >= PVR_VOLCANIC_CDM_FENCE_TIER2A;
+   uint32_t sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE;
+   if (wait_on_load) {
+      const bool wait_on_pds = mode == PVR_VOLCANIC_CDM_FENCE_TIER2B_PDS ||
+                               mode == PVR_VOLCANIC_CDM_FENCE_TIER2B_SEQ ||
+                               mode == PVR_VOLCANIC_CDM_FENCE_TIER3_PDS;
+      sd_type = wait_on_pds ? VOLCANIC_CDMCTRL_SD_TYPE_PDS : VOLCANIC_CDMCTRL_SD_TYPE_USC;
+   }
    struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = false,
       .indirect_present = false,
-      .pds_seq_dep = false,
+      .pds_seq_dep = wait_on_load,
       .wg_mode = wg_mode,
       .usc_unified_size = (unified_dwords + 1U) >> 1,
       /* Volcanic CDMCTRL_KERNEL0.pds_temp_size is encoded in 4-dword (16-byte)
@@ -1375,7 +1443,7 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       .pds_code_addr =
          has_real_pds ? PVR_DEV_ADDR(pipeline->compute.pds_primary.code_offset)
                       : PVR_DEV_ADDR(0x200U),
-      .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE,
+      .sd_type = sd_type,
       .usc_common_shared = false,
       .workgroup_x = groupCountX - 1U,
       .workgroup_y = groupCountY - 1U,

@@ -43,6 +43,17 @@ struct pvr_instance;
 struct pvr_queue;
 struct pvr_render_target;
 
+enum pvr_volcanic_cdm_fence_mode {
+   PVR_VOLCANIC_CDM_FENCE_LEGACY,
+   PVR_VOLCANIC_CDM_FENCE_TIER1,
+   PVR_VOLCANIC_CDM_FENCE_TIER2A,
+   PVR_VOLCANIC_CDM_FENCE_TIER2B,
+   PVR_VOLCANIC_CDM_FENCE_TIER2B_PDS,
+   PVR_VOLCANIC_CDM_FENCE_TIER2B_SEQ,
+   PVR_VOLCANIC_CDM_FENCE_TIER3,
+   PVR_VOLCANIC_CDM_FENCE_TIER3_PDS,
+};
+
 struct pvr_compute_query_shader {
    struct pvr_suballoc_bo *usc_bo;
 
@@ -86,6 +97,7 @@ struct pvr_device {
    bool compute_spill_debug_pending;
    struct {
       unsigned cdm_bisect;
+      enum pvr_volcanic_cdm_fence_mode cdm_fence_mode;
       uint32_t min_vtxins;
       bool split_barrier_subcmd;
       bool keep_pds_fence;

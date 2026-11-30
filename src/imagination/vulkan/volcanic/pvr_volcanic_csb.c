@@ -143,14 +143,15 @@ void pvr_volcanic_pack_cdm_usc_drain_kernel(pvr_dev_addr_t pds_data_offset,
    pvr_volcanic_pack_cdm_kernel(&info, dwords_out);
 }
 
-void pvr_volcanic_pack_cdm_fence_kernel(pvr_dev_addr_t pds_data_offset,
-                                        pvr_dev_addr_t pds_code_offset,
-                                        uint32_t pds_data_size_chunks,
-                                        uint32_t dwords_out[static 8])
+void pvr_volcanic_pack_cdm_fence_kernel_dep(pvr_dev_addr_t pds_data_offset,
+                                          pvr_dev_addr_t pds_code_offset,
+                                          uint32_t pds_data_size_chunks,
+                                          uint32_t sd_type,
+                                          uint32_t dwords_out[static 8])
 {
    /* Volcanic CDM non-terminating PDS fence block emitted immediately before
     * the dealloc-fence-and-terminate block: block_type=3 (COMPUTE_KERNEL_EXT),
-    * pds_seq_dep (BIT(27)), event_object_present=0, sd_type=PDS,
+    * pds_seq_dep (BIT(27)), event_object_present=0,
     * usc_common_shared=0, usc_target=ALL, 1x1x1 workgroup, max_instances=1.
     */
    const struct pvr_volcanic_cdm_kernel_info info = {
@@ -165,7 +166,7 @@ void pvr_volcanic_pack_cdm_fence_kernel(pvr_dev_addr_t pds_data_offset,
       .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ALL,
       .pds_data_addr = pds_data_offset,
       .pds_code_addr = pds_code_offset,
-      .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_PDS,
+      .sd_type = sd_type,
       .usc_common_shared = false,
       .workgroup_x = 0U,
       .workgroup_y = 0U,
@@ -179,6 +180,18 @@ void pvr_volcanic_pack_cdm_fence_kernel(pvr_dev_addr_t pds_data_offset,
    };
 
    pvr_volcanic_pack_cdm_kernel(&info, dwords_out);
+}
+
+void pvr_volcanic_pack_cdm_fence_kernel(pvr_dev_addr_t pds_data_offset,
+                                       pvr_dev_addr_t pds_code_offset,
+                                       uint32_t pds_data_size_chunks,
+                                       uint32_t dwords_out[static 8])
+{
+   pvr_volcanic_pack_cdm_fence_kernel_dep(pds_data_offset,
+                                          pds_code_offset,
+                                          pds_data_size_chunks,
+                                          VOLCANIC_CDMCTRL_SD_TYPE_PDS,
+                                          dwords_out);
 }
 
 void pvr_volcanic_pack_cdm_terminate_kernel(pvr_dev_addr_t pds_data_offset,

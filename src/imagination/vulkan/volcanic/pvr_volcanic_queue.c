@@ -247,6 +247,37 @@ void pvr_volcanic_transfer_ctx_destroy(struct pvr_volcanic_transfer_ctx *ctx)
    vk_free(&ctx->device->vk.alloc, ctx);
 }
 
+static void pvr_volcanic_dump_compute_stream(const struct pvr_csb *csb)
+{
+   list_for_each_entry (struct pvr_bo, bo, &csb->pvr_bo_list, link) {
+      const uint32_t *words = bo->bo->map;
+      uint32_t count;
+      if (bo == csb->pvr_bo) {
+         count = (const uint32_t *)csb->next - words;
+      } else {
+         /* Direct Volcanic kernels occupy eight dwords. A link ends each
+          * preceding BO, before the unused space and the guard region.
+          */
+         const uint32_t limit = bo->bo->size / sizeof(*words);
+         for (count = 0; count + 2 <= limit; count += 8) {
+            if (pvr_csb_unpack(&words[count], CDMCTRL_KERNEL0).block_type ==
+                VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_LINK)
+               break;
+         }
+         if (count + 2 > limit) {
+            fprintf(stderr, "[pvr-volcanic]   cdm_cs: missing stream link\n");
+            return;
+         }
+         count += 2;
+      }
+
+      fprintf(stderr, "[pvr-volcanic]   cdm_cs(%udw):", count);
+      for (uint32_t i = 0; i < count; ++i)
+         fprintf(stderr, " %08x", words[i]);
+      fprintf(stderr, "\n");
+   }
+}
+
 static VkResult pvr_volcanic_submit_compute_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -311,20 +342,7 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
       for (uint32_t i = 0U; i < fw_dw; i++)
          fprintf(stderr, " %08x", fw_words[i]);
       fprintf(stderr, "\n");
-      if (sub_cmd->control_stream.start && sub_cmd->control_stream.next >
-                                              sub_cmd->control_stream.start) {
-         const uint32_t *cs_words =
-            (const uint32_t *)sub_cmd->control_stream.start;
-         const uint32_t cs_dw =
-            MIN2((uint32_t)((const uint8_t *)sub_cmd->control_stream.next -
-                            (const uint8_t *)sub_cmd->control_stream.start) /
-                    sizeof(uint32_t),
-                 64U);
-         fprintf(stderr, "[pvr-volcanic]   cdm_cs(%udw):", cs_dw);
-         for (uint32_t i = 0U; i < cs_dw; i++)
-            fprintf(stderr, " %08x", cs_words[i]);
-         fprintf(stderr, "\n");
-      }
+      pvr_volcanic_dump_compute_stream(&sub_cmd->control_stream);
    }
 
    result = vk_sync_create(&device->vk,

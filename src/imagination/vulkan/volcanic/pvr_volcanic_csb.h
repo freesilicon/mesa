@@ -249,6 +249,12 @@ void pvr_volcanic_pack_cdm_fence_kernel(pvr_dev_addr_t pds_data_offset,
                                         uint32_t pds_data_size_chunks,
                                         uint32_t dwords_out[static 8]);
 
+void pvr_volcanic_pack_cdm_fence_kernel_dep(pvr_dev_addr_t pds_data_offset,
+                                          pvr_dev_addr_t pds_code_offset,
+                                          uint32_t pds_data_size_chunks,
+                                          uint32_t sd_type,
+                                          uint32_t dwords_out[static 8]);
+
 void pvr_volcanic_pack_cdm_terminate_kernel(pvr_dev_addr_t pds_data_offset,
                                             pvr_dev_addr_t pds_code_offset,
                                             uint32_t pds_data_size_chunks,

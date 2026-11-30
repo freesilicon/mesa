@@ -282,7 +282,11 @@ static size_t pvr_volcanic_schedule_cost(pco_shader *shader, unsigned waves)
    size_t cost = pco_shader_binary_size(shader) / 4 +
                  8 * data->volcanic.dma_loads +
                  24 * data->volcanic.dma_load_waits;
-   /* Break close calls in favor of the additional resident wave. */
+   /* Prefer more resident waves when the reduction in work is small.
+    * Only packed MMA considers the extra five-wave tier.
+    */
+   if (waves == 5 && data->volcanic.uses_packed_mma)
+      return cost + cost / 16 + cost / 32;
    return cost + (waves == 6 ? cost / 16 : 0);
 }
 
@@ -317,10 +321,13 @@ static bool pvr_volcanic_try_compute_variant(
                                              options, layout, mem_ctx);
    trial.waves = pvr_volcanic_compute_waves(device, trial.shader);
    const pco_data *compiled = trial.shader ? pco_shader_data(trial.shader) : NULL;
+   const pco_data *prior = best->shader ? pco_shader_data(best->shader) : NULL;
    bool coalesced = compiled && compiled->volcanic.shared_loads_coalesced;
    bool xyz = compiled && compiled->volcanic.batched_xyz_loads;
    bool hoisted = compiled && compiled->volcanic.hoist_imad_products;
-   bool applied = (!options.volcanic.shared_load_pairs || coalesced) &&
+   bool packed = compiled && compiled->volcanic.uses_packed_mma;
+   bool applied = (!prior || !prior->volcanic.uses_packed_mma || packed) &&
+                  (!options.volcanic.shared_load_pairs || coalesced) &&
                   (!options.volcanic.hoist_imad_products || hoisted);
    unsigned coalesced_waves = best->coalesced_waves;
    if (coalesced)
@@ -332,12 +339,16 @@ static bool pvr_volcanic_try_compute_variant(
    if (xyz && !options.volcanic.temp_limit && min_waves >= 12)
       min_waves--;
 
-   if (applied && trial.waves && trial.waves >= min_waves &&
-       (!options.volcanic.temp_limit || compiled->common.temps <= options.volcanic.temp_limit) &&
-       (!best->waves ||
-        (compiled->common.spilled_temps <= pco_shader_data(best->shader)->common.spilled_temps &&
-         pvr_volcanic_schedule_cost(trial.shader, trial.waves) <
-         pvr_volcanic_schedule_cost(best->shader, best->waves)))) {
+   bool accept = applied && trial.waves && trial.waves >= min_waves &&
+                 (!options.volcanic.temp_limit || compiled->common.temps <= options.volcanic.temp_limit);
+   if (accept && best->waves) {
+      size_t cost = pvr_volcanic_schedule_cost(trial.shader, trial.waves);
+      size_t prior_cost = pvr_volcanic_schedule_cost(best->shader, best->waves);
+      const bool lower_pressure = packed && compiled->common.temps < prior->common.temps;
+      accept = compiled->common.spilled_temps <= prior->common.spilled_temps &&
+               (cost < prior_cost || (cost == prior_cost && lower_pressure));
+   }
+   if (accept) {
       pvr_volcanic_free_compute_variant(*best);
       *best = trial;
    } else {
@@ -345,6 +356,36 @@ static bool pvr_volcanic_try_compute_variant(
    }
    best->coalesced_waves = coalesced_waves;
    return applied;
+}
+
+static void pvr_volcanic_try_packed_compute_variants(
+   struct pvr_device *device,
+   const nir_shader *nir,
+   struct vk_pipeline_layout *layout,
+   void *mem_ctx,
+   struct pvr_volcanic_compute_variant *best)
+{
+   const unsigned widths[] = { 6, 5, 3, 2, 1 };
+   pco_data data = best->options;
+   data.volcanic.shared_load_pairs = 6;
+
+   /* Try the full six-pair tile schedule at both TEMP limits. On small
+    * dispatch grids, the fifth wave is enough to cover the available work.
+    */
+   for (unsigned waves = 6; waves >= 5; --waves) {
+      data.volcanic.temp_limit = waves == 6 ? 58 : 70;
+      for (unsigned words = 8; words >= 4; words /= 2) {
+         data.volcanic.shared_load_words = words;
+         for (unsigned i = 0; i < ARRAY_SIZE(widths); ++i) {
+            data.volcanic.dma_batch_width = widths[i];
+            data.volcanic.schedule_for_pressure = false;
+            if (!pvr_volcanic_try_compute_variant(device, nir, data, layout, mem_ctx, waves, best))
+               break;
+            data.volcanic.schedule_for_pressure = true;
+            pvr_volcanic_try_compute_variant(device, nir, data, layout, mem_ctx, waves, best);
+         }
+      }
+   }
 }
 
 static pco_shader *pvr_volcanic_compile_scheduled_compute(
@@ -437,25 +478,6 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
          /* Keep a seven-wave floor if an earlier wider load schedule
           * proved it feasible, even when the cost model picked six. */
          unsigned min_waves = best.coalesced_waves >= 7 || best.waves >= 7 ? 7 : 6;
-         if (min_waves == 6 &&
-             debug_get_bool_option("PVR_VOLCANIC_F16X2_MMA", false)) {
-            /* Half accumulators change liveness. Also check the original
-             * four-word schedule before giving up a wave for early loads.
-             */
-            pco_data reference = data;
-            reference.volcanic.disable_packed_mma = true;
-            reference.volcanic.dma_batch_width = 1;
-            reference.volcanic.shared_load_words = 4;
-            reference.volcanic.shared_load_pairs = 6;
-            reference.volcanic.schedule_for_pressure = true;
-            nir_shader *reference_nir = nir_shader_clone(mem_ctx, *nir);
-            pco_shader *reference_shader =
-               pvr_volcanic_compile_compute(ctx, reference_nir, reference, layout, mem_ctx);
-            if (pvr_volcanic_compute_waves(device, reference_shader) >= 7)
-               min_waves = 7;
-            ralloc_free(reference_shader);
-            ralloc_free(reference_nir);
-         }
          pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, min_waves, &best);
          if (!data.volcanic.schedule_for_pressure) {
             data.volcanic.schedule_for_pressure = true;
@@ -463,6 +485,11 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
          }
       }
    }
+
+   if (best.waves >= 5 && best.waves < 11 &&
+       pco_shader_data(best.shader)->volcanic.uses_packed_mma &&
+       debug_get_bool_option("PVR_VOLCANIC_WIDE_SHMEM", true))
+      pvr_volcanic_try_packed_compute_variants(device, *nir, layout, mem_ctx, &best);
 
    /* Keep the normal compiler dumps tied to the selected schedule. */
    if (getenv("PCO_DEBUG_PRINT")) {

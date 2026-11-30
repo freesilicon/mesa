@@ -463,6 +463,27 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
    }
 }
 
+static enum pvr_volcanic_cdm_fence_mode pvr_volcanic_get_cdm_fence_mode(void)
+{
+   static const char *const modes[] = {
+      [PVR_VOLCANIC_CDM_FENCE_TIER1] = "tier1",
+      [PVR_VOLCANIC_CDM_FENCE_TIER2A] = "tier2a",
+      [PVR_VOLCANIC_CDM_FENCE_TIER2B] = "tier2b",
+      [PVR_VOLCANIC_CDM_FENCE_TIER2B_PDS] = "tier2b_pds",
+      [PVR_VOLCANIC_CDM_FENCE_TIER2B_SEQ] = "tier2b_seq",
+      [PVR_VOLCANIC_CDM_FENCE_TIER3] = "tier3",
+      [PVR_VOLCANIC_CDM_FENCE_TIER3_PDS] = "tier3_pds",
+   };
+   const char *env = getenv("PVR_VOLCANIC_CDM_FENCE_MODE");
+   if (env) {
+      for (unsigned i = PVR_VOLCANIC_CDM_FENCE_TIER1; i < ARRAY_SIZE(modes); ++i) {
+         if (strcmp(env, modes[i]) == 0)
+            return i;
+      }
+   }
+   return PVR_VOLCANIC_CDM_FENCE_LEGACY;
+}
+
 VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                      const VkDeviceCreateInfo *pCreateInfo,
                                      const VkAllocationCallbacks *pAllocator,
@@ -518,6 +539,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->pdevice = pdevice;
    device->ws = ws;
    device->volcanic.cdm_bisect = pvr_volcanic_get_cdm_bisect_mode();
+   device->volcanic.cdm_fence_mode = pvr_volcanic_get_cdm_fence_mode();
    device->volcanic.min_vtxins = pvr_volcanic_get_min_vtxins();
    const char *keep_env = getenv("PVR_VOLCANIC_KEEP_PDS_FENCE");
    device->volcanic.keep_pds_fence = !(keep_env && strcmp(keep_env, "0") == 0);
