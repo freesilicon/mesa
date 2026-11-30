@@ -1034,9 +1034,14 @@ static void test_volcanic_packed_stream(pco_ctx *ctx, bool paired)
 {
    assert(setenv("PVR_VOLCANIC_WF_MODE", "tail", 1) == 0);
    assert(unsetenv("PVR_VOLCANIC_F16X2_PAIRED") == 0);
-   assert(!pco_volcanic_paired_mma_enabled());
-   const char *option = paired ? "PVR_VOLCANIC_F16X2_PAIRED" : "PVR_VOLCANIC_F16X2_MMA";
-   assert(setenv(option, "1", 1) == 0);
+   assert(unsetenv("PVR_VOLCANIC_F16X2_MMA") == 0);
+   assert(pco_volcanic_paired_mma_enabled());
+   if (paired) {
+      assert(setenv("PVR_VOLCANIC_F16X2_PAIRED", "1", 1) == 0);
+   } else {
+      assert(setenv("PVR_VOLCANIC_F16X2_PAIRED", "0", 1) == 0);
+      assert(setenv("PVR_VOLCANIC_F16X2_MMA", "1", 1) == 0);
+   }
    assert(pco_volcanic_paired_mma_enabled() == paired);
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                    pco_ctx_nir_options(ctx),
@@ -1120,7 +1125,8 @@ static void test_volcanic_packed_stream(pco_ctx *ctx, bool paired)
    assert(compiled->common.temps <= data.volcanic.temp_limit && !compiled->common.spilled_temps);
    assert(wide == 12 && packed == 128 && unfenced >= 64);
    ralloc_free(b.shader);
-   assert(unsetenv(option) == 0);
+   assert(unsetenv("PVR_VOLCANIC_F16X2_PAIRED") == 0);
+   assert(unsetenv("PVR_VOLCANIC_F16X2_MMA") == 0);
    assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
 }
 

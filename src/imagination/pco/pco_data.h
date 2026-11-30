@@ -32,7 +32,7 @@ static inline bool pco_volcanic_address_ivs_enabled(void)
 
 static inline bool pco_volcanic_paired_mma_enabled(void)
 {
-   return debug_get_bool_option("PVR_VOLCANIC_F16X2_PAIRED", false);
+   return debug_get_bool_option("PVR_VOLCANIC_F16X2_PAIRED", true);
 }
 
 static inline bool pco_volcanic_dual_batch_enabled(void)
