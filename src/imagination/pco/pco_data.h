@@ -265,6 +265,7 @@ typedef struct _pco_data {
       bool stream_shared_loads;
       bool stream_row_pairs;
       bool stream_legacy_schedule;
+      bool stream_packed_mma;
       bool batch_staging_loads;
       unsigned temp_limit; /**< Preferred TEMP allocation before the full register file. */
       unsigned wgid_comps; /**< One for WorkGroupID.x, three if Y or Z is used. */
@@ -277,6 +278,7 @@ typedef struct _pco_data {
       bool shared_loads_coalesced;
       unsigned hoist_imad_products; /**< Mask of repeated products to hoist per loop. */
       bool keep_lane_inputs;
+      bool reduce_address_ivs;
       bool uses_packed_mma;
       bool schedule_for_pressure;
       bool uses_wait_scoreboard;

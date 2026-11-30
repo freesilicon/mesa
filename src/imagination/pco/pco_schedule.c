@@ -159,6 +159,68 @@ static bool schedule_volcanic_fmad_seeds(pco_shader *shader)
    return progress;
 }
 
+static bool volcanic_packed_fmad_has_fold(pco_instr *fmad, pco_instr **low,
+                                          pco_instr **high)
+{
+   if (!fmad || fmad->op != PCO_OP_PACKED_FMAD ||
+       !pco_instr_has_default_exec(fmad) || !pco_ref_is_ssa(fmad->dest[0]) ||
+       pco_instr_get_end(fmad) || pco_instr_get_atom(fmad))
+      return false;
+   *low = pco_next_instr(fmad);
+   *high = *low ? pco_next_instr(*low) : NULL;
+   return *high && (*high)->parent_block == fmad->parent_block &&
+          (*low)->op == PCO_OP_FADD_HALF && (*high)->op == PCO_OP_FADD_HALF &&
+          pco_instr_has_default_exec(*low) && pco_instr_has_default_exec(*high) &&
+          !pco_instr_get_end(*low) && !pco_instr_get_end(*high) &&
+          !pco_instr_get_atom(*low) && !pco_instr_get_atom(*high) &&
+          pco_ref_is_ssa((*low)->dest[0]) && pco_ref_is_ssa((*high)->dest[0]) &&
+          pco_refs_are_equal((*low)->src[1], fmad->dest[0], true) &&
+          pco_refs_are_equal((*high)->src[1], fmad->dest[0], true) &&
+          pco_refs_are_equal((*high)->src[0], (*low)->dest[0], true);
+}
+
+/* Let independent final packed FMADs signal one fence before folding their
+ * partials. Keep each F32 sum in its original order.
+ */
+static bool schedule_volcanic_packed_folds(pco_shader *shader)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         for (pco_instr *fmad = pco_first_instr(block);
+              fmad && fmad->parent_block == block; fmad = pco_next_instr(fmad)) {
+            pco_instr *low, *high;
+            if (!volcanic_packed_fmad_has_fold(fmad, &low, &high))
+               continue;
+
+            pco_instr *next = pco_next_instr(high);
+            pco_instr *next_low, *next_high;
+            if (!next || next->parent_block != block ||
+                !volcanic_packed_fmad_has_fold(next, &next_low, &next_high))
+               continue;
+
+            bool dependent = false;
+            pco_foreach_instr_src (src, next) {
+               dependent |= pco_refs_are_equal(*src, low->dest[0], true);
+               dependent |= pco_refs_are_equal(*src, high->dest[0], true);
+            }
+            pco_foreach_instr_src (src, next_low)
+               dependent |= pco_refs_are_equal(*src, high->dest[0], true);
+
+            if (dependent)
+               continue;
+            list_del(&next->link);
+            list_addtail(&next->link, &low->link);
+            list_del(&next_low->link);
+            list_addtail(&next_low->link, &high->link);
+            fmad = next_high;
+            progress = true;
+         }
+      }
+   }
+   return progress;
+}
+
 /**
  * \brief Schedules instructions and inserts waits.
  *
@@ -171,6 +233,9 @@ bool pco_schedule(pco_shader *shader)
    if (shader->data.volcanic.stream_shared_loads &&
        shader->data.volcanic.stream_row_pairs && pco_volcanic_wf_tail_enabled())
       progress |= schedule_volcanic_fmad_seeds(shader);
+   if (shader->data.volcanic.stream_shared_loads &&
+       shader->data.volcanic.uses_packed_mma && pco_volcanic_wf_tail_enabled())
+      progress |= schedule_volcanic_packed_folds(shader);
    pco_builder b;
    unsigned width = shader->data.volcanic.dma_batch_width ?: 5;
    /* At width two, let the encoder check whether the allocator left

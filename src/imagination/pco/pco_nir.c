@@ -13,6 +13,7 @@
 #include "hwdef/volcanic_hw_defs.h"
 #include "pco_volcanic_isa.h"
 #include "nir/nir_builder.h"
+#include "nir/nir_instr_set.h"
 #include "nir/nir_lower_blend.h"
 #include "nir/nir_range_analysis.h"
 #include "nir/nir_xfb_info.h"
@@ -2236,7 +2237,7 @@ static bool volcanic_shared_store(nir_instr *instr)
  * TEMPs. Bound the amount of live data so address hoisting stays local.
  */
 static bool group_volcanic_dma_loads(nir_shader *nir, unsigned width, bool scalar_batches,
-                                     bool batch_staging)
+                                     bool batch_staging, bool keep_tile_order)
 {
    bool progress = false;
    const bool batch_xyz = debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", true);
@@ -2264,6 +2265,9 @@ static bool group_volcanic_dma_loads(nir_shader *nir, unsigned width, bool scala
             for (nir_instr *scan = nir_instr_next(first), *next; scan; scan = next) {
                next = nir_instr_next(scan);
                if (scan->index - first->index > window || count == batch_width)
+                  break;
+               if (keep_tile_order && shared && scan->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(scan)->op == nir_op_ffma)
                   break;
                if (scan->type == nir_instr_type_alu || scan->type == nir_instr_type_load_const)
                   continue;
@@ -2664,10 +2668,12 @@ static bool stream_volcanic_tile(nir_instr *first, nir_instr **end,
    return valid;
 }
 
-static bool stream_volcanic_shared_loads(nir_shader *nir, bool row_pairs, bool legacy)
+static bool stream_volcanic_shared_loads(nir_shader *nir, bool row_pairs, bool legacy,
+                                         bool packed)
 {
    bool progress = false;
-   const bool batch_row_addresses = row_pairs && !legacy && pco_volcanic_wf_tail_enabled();
+   const bool batch_row_addresses =
+      (row_pairs || packed) && !legacy && pco_volcanic_wf_tail_enabled();
    nir_foreach_function_impl (impl, nir) {
       unsigned words = BITSET_WORDS(nir_index_instrs(impl));
       BITSET_WORD *scheduled = malloc(words * sizeof(*scheduled));
@@ -3011,6 +3017,493 @@ static bool hoist_volcanic_workgroup_id(nir_shader *nir)
    return progress;
 }
 
+/* Low bits of an affine expression are base + bias + iteration * step.
+ * A right shift can shorten that range even when its stride is aligned:
+ * wrapping the input by 2^32 wraps the quotient by 2^(32 - shift).
+ * Slope is the change per unit of the original IV. It lets a following loop
+ * use the previous recurrence when both loops can express the same slope.
+ */
+struct volcanic_affine {
+   nir_def *base;
+   uint32_t bias;
+   uint32_t step;
+   uint32_t slope;
+   unsigned bits;
+   unsigned cost;
+   bool zero_extend;
+   bool step_only;
+};
+
+struct volcanic_address_iv {
+   nir_builder b;
+   nir_block *preheader;
+   nir_block *header;
+   nir_block *latch;
+   nir_def *iv;
+   nir_def *initial;
+   nir_def *origin;
+   struct volcanic_affine seed;
+   struct set *bases;
+   struct util_dynarray *recurrences;
+   struct volcanic_affine *cache;
+   BITSET_WORD *analyzed;
+   BITSET_WORD *rewritten;
+   unsigned num_defs;
+   bool progress;
+};
+
+struct volcanic_address_recurrence {
+   nir_def *iv;
+   nir_def *origin;
+   nir_def *base;
+   nir_def *value;
+   uint32_t step;
+   uint32_t slope;
+   unsigned bits;
+   bool step_only;
+};
+
+static bool volcanic_affine_base_dominates(const nir_instr *old, const nir_instr *instr)
+{
+   return nir_block_dominates(old->block, instr->block);
+}
+
+static nir_def *volcanic_affine_base(struct volcanic_address_iv *state, nir_def *def)
+{
+   nir_instr *instr = nir_def_instr(def);
+   nir_instr *match = nir_instr_set_add_or_rewrite(state->bases, instr, NULL, NULL,
+                                             volcanic_affine_base_dominates);
+   if (!match)
+      return def;
+
+   state->b.cursor = nir_instr_remove(instr);
+   nir_instr_free(instr);
+   return nir_instr_def(match);
+}
+
+static nir_def *volcanic_affine_bias(nir_builder *b, nir_def *base, uint32_t bias)
+{
+   if (!base)
+      return nir_imm_int(b, bias);
+   return bias ? nir_iadd_imm(b, base, bias) : base;
+}
+
+static nir_def *volcanic_affine_imm_op(struct volcanic_address_iv *state, nir_op op,
+                                       nir_def *base, uint32_t imm)
+{
+   nir_def *constant = volcanic_affine_base(state, nir_imm_int(&state->b, imm));
+   return volcanic_affine_base(state, nir_build_alu(&state->b, op, base, constant, NULL, NULL));
+}
+
+static struct volcanic_affine
+volcanic_affine_add(struct volcanic_address_iv *state,
+                     struct volcanic_affine a, struct volcanic_affine b)
+{
+   nir_def *base = a.base ? a.base : b.base;
+   if (a.base && b.base)
+      base = volcanic_affine_base(state, nir_iadd(&state->b, a.base, b.base));
+
+   return (struct volcanic_affine){
+      .base = base,
+      .bias = a.bias + b.bias,
+      .step = a.step + b.step,
+      .slope = a.slope + b.slope,
+      .step_only = a.step_only || b.step_only,
+      .bits = MIN2(a.bits, b.bits),
+      .cost = MAX2(a.cost, b.cost) + 1,
+   };
+}
+
+static struct volcanic_affine
+volcanic_affine_scale(struct volcanic_address_iv *state, struct volcanic_affine a,
+                       uint32_t scale, unsigned shift)
+{
+   if (!scale)
+      return (struct volcanic_affine){ .bits = 32 };
+   if (a.base && scale != 1) {
+      a.base = volcanic_affine_imm_op(state, shift ? nir_op_ishl : nir_op_imul,
+                                       a.base, shift ? shift : scale);
+   }
+   a.bias *= scale;
+   a.step *= scale;
+   a.slope *= scale;
+   a.bits = MIN2(32, a.bits + (unsigned)(ffs(scale) - 1));
+   a.cost++;
+   a.zero_extend &= shift != 0;
+   return a;
+}
+
+static struct volcanic_affine
+volcanic_analyze_address(struct volcanic_address_iv *state, nir_scalar value,
+                          unsigned depth);
+
+static struct volcanic_affine
+volcanic_analyze_address_alu(struct volcanic_address_iv *state, nir_scalar value,
+                              unsigned depth)
+{
+   nir_alu_instr *alu = nir_scalar_as_alu(value);
+   nir_scalar src[3];
+   struct volcanic_affine expr[3];
+   unsigned count = nir_op_infos[alu->op].num_inputs;
+   if (!count || count > ARRAY_SIZE(src) || nir_op_infos[alu->op].output_size ||
+       (nir_op_infos[alu->op].output_type != nir_type_int &&
+        nir_op_infos[alu->op].output_type != nir_type_uint))
+      return (struct volcanic_affine){ 0 };
+
+   bool invariant = true;
+   for (unsigned i = 0; i < count; i++) {
+      src[i] = nir_scalar_chase_alu_src(value, i);
+      expr[i] = volcanic_analyze_address(state, src[i], depth + 1);
+      if (!expr[i].bits)
+         return (struct volcanic_affine){ 0 };
+      invariant &= !expr[i].step && !expr[i].slope && !expr[i].step_only &&
+                   expr[i].bits == 32;
+   }
+
+   struct volcanic_affine a = expr[0];
+   struct volcanic_affine b = count >= 2 ? expr[1] : (struct volcanic_affine){ 0 };
+   switch (alu->op) {
+   case nir_op_iadd:
+      return volcanic_affine_add(state, a, b);
+   case nir_op_ineg:
+      return volcanic_affine_scale(state, a, -1, 0);
+   case nir_op_imad:
+      if (a.step || b.step || a.slope || b.slope || a.step_only || b.step_only ||
+          a.bits != 32 || b.bits != 32)
+         break;
+      if (a.base && b.base) {
+         a.base = volcanic_affine_base(state,
+             nir_imul(&state->b, volcanic_affine_bias(&state->b, a.base, a.bias),
+                                 volcanic_affine_bias(&state->b, b.base, b.bias)));
+         a.bias = 0;
+      } else {
+         if (!a.base)
+            SWAP(a, b);
+         a = volcanic_affine_scale(state, a, b.bias, 0);
+      }
+      return volcanic_affine_add(state, a, expr[2]);
+   case nir_op_imul:
+      if (!a.base && !a.step)
+         SWAP(a, b);
+      if (!b.base && !b.step && !b.slope && !b.step_only && b.bits == 32)
+         return volcanic_affine_scale(state, a, b.bias, 0);
+      break;
+   case nir_op_ishl:
+      if (!b.base && !b.step && !b.slope && !b.step_only && b.bits == 32) {
+         unsigned shift = b.bias & 31;
+         return volcanic_affine_scale(state, a, 1u << shift, shift);
+      }
+      break;
+   case nir_op_ushr:
+      if (!b.base && !b.step && !b.slope && !b.step_only && b.bits == 32) {
+         unsigned shift = b.bias & 31;
+         uint32_t mask = u_bit_consecutive(0, shift);
+         if (a.bits <= shift || (a.step & mask))
+            break;
+         uint32_t low_bias = a.bias & mask;
+         if (a.base && low_bias)
+            a.base = volcanic_affine_imm_op(state, nir_op_iadd, a.base, low_bias);
+         if (a.base && shift)
+            a.base = volcanic_affine_imm_op(state, nir_op_ushr, a.base, shift);
+         a.bias >>= shift;
+         a.step >>= shift;
+         a.step_only |= (a.slope & mask) != 0;
+         a.slope >>= shift;
+         a.zero_extend |= a.bits == 32;
+         a.bits -= shift;
+         a.cost++;
+         return a;
+      }
+      break;
+   case nir_op_iand:
+      if (!a.base && !a.step)
+         SWAP(a, b);
+      if (!b.base && !b.step && !b.slope && !b.step_only && b.bits == 32 &&
+          !(b.bias & ~u_bit_consecutive(0, a.bits)) &&
+          !(b.bias & ~u_bit_consecutive(0, (a.step | a.bias) ? ffs(a.step | a.bias) - 1 : 32))) {
+         if (a.base)
+            a.base = volcanic_affine_imm_op(state, nir_op_iand, a.base, b.bias);
+         unsigned low_bits = a.slope ? ffs(a.slope) - 1 : 32;
+         return (struct volcanic_affine){
+            .base = a.base, .bits = 32, .cost = a.cost + 1,
+            .step_only = a.step_only || (b.bias & ~u_bit_consecutive(0, low_bits)),
+         };
+      }
+      break;
+   default:
+      break;
+   }
+
+   if (!invariant)
+      return (struct volcanic_affine){ 0 };
+
+   nir_def *args[3];
+   for (unsigned i = 0; i < count; i++)
+      args[i] = volcanic_affine_bias(&state->b, expr[i].base, expr[i].bias);
+   nir_def *base = nir_build_alu(&state->b, alu->op, args[0],
+                                 count >= 2 ? args[1] : NULL,
+                                 count == 3 ? args[2] : NULL, NULL);
+   return (struct volcanic_affine){
+      .base = volcanic_affine_base(state, base),
+      .bits = 32,
+      .cost = 1,
+   };
+}
+
+static struct volcanic_affine
+volcanic_analyze_address(struct volcanic_address_iv *state, nir_scalar value,
+                          unsigned depth)
+{
+   if (value.def->bit_size != 32)
+      return (struct volcanic_affine){ 0 };
+   if (nir_scalar_is_const(value))
+      return (struct volcanic_affine){ .bias = nir_scalar_as_uint(value), .bits = 32 };
+   if (value.def == state->iv)
+      return state->seed;
+   if (nir_block_dominates(nir_def_block(value.def), state->preheader)) {
+      nir_def *base = nir_channel(&state->b, value.def, value.comp);
+      if (base != value.def)
+         base = volcanic_affine_base(state, base);
+      return (struct volcanic_affine){ .base = base, .bits = 32 };
+   }
+
+   if (depth == 24 || !nir_scalar_is_alu(value) ||
+       value.def->num_components != 1 || value.def->index >= state->num_defs)
+      return (struct volcanic_affine){ 0 };
+
+   unsigned index = value.def->index;
+   if (!BITSET_TEST(state->analyzed, index)) {
+      BITSET_SET(state->analyzed, index);
+      state->cache[index] = volcanic_analyze_address_alu(state, value, depth);
+   }
+   return state->cache[index];
+}
+
+static nir_def *volcanic_affine_initial(struct volcanic_address_iv *state,
+                                         struct volcanic_affine expr)
+{
+   if (state->origin == state->initial || !expr.slope)
+      return expr.base;
+
+   util_dynarray_foreach (state->recurrences, struct volcanic_address_recurrence, rec) {
+      if (rec->iv == state->initial && rec->base == expr.base &&
+          rec->slope == expr.slope && rec->bits == expr.bits && !rec->step_only)
+         return rec->value;
+   }
+
+   /* Later tail loops may start at the previous loop's final IV. Rebase
+    * expressions that did not already have a recurrence in that loop.
+    */
+   state->b.cursor = nir_after_block_before_jump(state->preheader);
+   nir_def *delta = nir_isub(&state->b, state->initial, state->origin);
+   nir_def *offset = nir_imul_imm(&state->b, delta, expr.slope);
+   return expr.base ? nir_iadd(&state->b, expr.base, offset) : offset;
+}
+
+static nir_def *volcanic_address_recurrence(struct volcanic_address_iv *state,
+                                            struct volcanic_affine expr)
+{
+   util_dynarray_foreach (state->recurrences, struct volcanic_address_recurrence, rec) {
+      if (rec->iv == state->iv && rec->base == expr.base && rec->step == expr.step &&
+          rec->slope == expr.slope && rec->bits == expr.bits &&
+          rec->step_only == expr.step_only)
+         return rec->value;
+   }
+
+   nir_phi_instr *phi = nir_phi_instr_create(state->b.shader);
+   nir_def_init(&phi->instr, &phi->def, 1, 32);
+   nir_def *initial = volcanic_affine_initial(state, expr);
+   if (!initial) {
+      state->b.cursor = nir_after_block_before_jump(state->preheader);
+      initial = nir_imm_int(&state->b, 0);
+   }
+   nir_phi_instr_add_src(phi, state->preheader, initial);
+   state->b.cursor = nir_after_block_before_jump(state->latch);
+   nir_def *next = nir_iadd_imm(&state->b, &phi->def, expr.step);
+   nir_phi_instr_add_src(phi, state->latch, next);
+   nir_instr_insert(nir_before_block(state->header), &phi->instr);
+   util_dynarray_append(state->recurrences, ((struct volcanic_address_recurrence){
+      .iv = state->iv, .origin = state->origin, .base = expr.base, .value = &phi->def,
+      .step = expr.step, .slope = expr.slope, .bits = expr.bits,
+      .step_only = expr.step_only,
+   }));
+   return &phi->def;
+}
+
+/* Offset = (invariant + index) * scale. Keep the wrapping index
+ * intact and precompute the invariant product for a single MAD.
+ */
+static void volcanic_scale_offset(nir_alu_instr *mul, struct volcanic_address_iv *state)
+{
+   if (mul->op != nir_op_imul)
+      return;
+   nir_scalar value = nir_get_scalar(&mul->def, 0);
+   nir_scalar index = nir_scalar_chase_alu_src(value, 0);
+   nir_scalar scale = nir_scalar_chase_alu_src(value, 1);
+   if (nir_scalar_is_const(index))
+      SWAP(index, scale);
+   if (!nir_scalar_is_const(scale) || !nir_scalar_is_alu(index))
+      return;
+   nir_op op = nir_scalar_alu_op(index);
+   if (op != nir_op_iadd && op != nir_op_imad)
+      return;
+
+   nir_scalar a = nir_scalar_chase_alu_src(index, 0);
+   nir_scalar b = nir_scalar_chase_alu_src(index, 1);
+   nir_scalar x = op == nir_op_imad ? nir_scalar_chase_alu_src(index, 2) : b;
+   if (op == nir_op_iadd && nir_block_dominates(nir_def_block(x.def), state->preheader))
+      SWAP(a, x);
+   if (!nir_block_dominates(nir_def_block(a.def), state->preheader) ||
+       (op == nir_op_imad && !nir_block_dominates(nir_def_block(b.def), state->preheader)) ||
+       nir_block_dominates(nir_def_block(x.def), state->preheader))
+      return;
+   /* Only fold a path whose varying input we reduced. */
+   if (x.def->index < state->num_defs)
+      return;
+
+   state->b.cursor = nir_after_block_before_jump(state->preheader);
+   nir_def *base = nir_channel(&state->b, a.def, a.comp);
+   if (op == nir_op_imad)
+      base = nir_imul(&state->b, base, nir_channel(&state->b, b.def, b.comp));
+   base = volcanic_affine_imm_op(state, nir_op_imul, base, nir_scalar_as_uint(scale));
+   state->b.cursor = nir_before_instr(&mul->instr);
+   nir_def *result = nir_imad(&state->b, nir_channel(&state->b, x.def, x.comp),
+                              nir_imm_int(&state->b, nir_scalar_as_uint(scale)), base);
+   nir_def_rewrite_uses(&mul->def, result);
+}
+
+static void volcanic_reduce_address(struct volcanic_address_iv *state, nir_src *src,
+                                     unsigned depth)
+{
+   nir_def *def = src->ssa;
+   if (depth == 24 || def->bit_size != 32 || def->num_components != 1 ||
+       def == state->iv || def->index >= state->num_defs ||
+       BITSET_TEST(state->rewritten, def->index) ||
+       !nir_block_dominates(state->header, nir_def_block(def)))
+      return;
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu)
+      return;
+
+   BITSET_SET(state->rewritten, def->index);
+   state->b.cursor = nir_after_block_before_jump(state->preheader);
+   struct volcanic_affine expr = volcanic_analyze_address(state, nir_get_scalar(def, 0), 0);
+   if ((expr.bits == 32 || (expr.bits && expr.zero_extend)) && expr.cost &&
+       (!expr.step_only || state->origin == state->initial) &&
+       (expr.step == 0 || expr.cost > 1 || expr.step != state->seed.step)) {
+      nir_def *value = expr.step ? volcanic_address_recurrence(state, expr) :
+                                   volcanic_affine_initial(state, expr);
+      state->b.cursor = expr.step ? nir_before_instr(instr) :
+                                   nir_after_block_before_jump(state->preheader);
+      value = volcanic_affine_bias(&state->b, value, expr.bias);
+      if (expr.bits < 32)
+         value = nir_iand_imm(&state->b, value, u_bit_consecutive(0, expr.bits));
+      /* Leave the old instruction in place until all offset uses have
+       * been visited. Its SSA index is still used by the analysis cache.
+       */
+      nir_def_rewrite_uses(def, value);
+      state->progress = true;
+      return;
+   }
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      volcanic_reduce_address(state, &alu->src[i].src, depth + 1);
+   volcanic_scale_offset(alu, state);
+}
+
+bool pco_nir_opt_volcanic_address_ivs(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_dominance);
+      bool changed = false;
+      struct set bases;
+      struct util_dynarray recurrences;
+      nir_instr_set_init(&bases, NULL);
+      util_dynarray_init(&recurrences, NULL);
+      nir_foreach_block (preheader, impl) {
+         nir_loop *loop = nir_block_get_following_loop(preheader);
+         if (!loop || !nir_loop_has_back_edge(loop))
+            continue;
+
+         nir_block *header = nir_loop_first_block(loop);
+         if (nir_block_num_preds(header) != 2)
+            continue;
+
+         nir_foreach_phi_safe (phi, header) {
+            if (phi->def.bit_size != 32 || phi->def.num_components != 1)
+               continue;
+            nir_phi_src *entry = NULL, *back = NULL;
+            nir_foreach_phi_src (src, phi) {
+               if (src->pred == preheader)
+                  entry = src;
+               else
+                  back = src;
+            }
+            if (!entry || !back || !nir_block_dominates(header, back->pred))
+               continue;
+
+            nir_scalar update = nir_get_scalar(back->src.ssa, 0);
+            if (!nir_scalar_is_alu(update) || nir_scalar_alu_op(update) != nir_op_iadd)
+               continue;
+            nir_scalar a = nir_scalar_chase_alu_src(update, 0);
+            nir_scalar b = nir_scalar_chase_alu_src(update, 1);
+            if (b.def == &phi->def)
+               SWAP(a, b);
+            if (a.def != &phi->def || !nir_scalar_is_const(b) || !nir_scalar_as_uint(b))
+               continue;
+
+            nir_def *origin = entry->src.ssa;
+            util_dynarray_foreach (&recurrences, struct volcanic_address_recurrence, rec) {
+               if (rec->iv == entry->src.ssa && !rec->step_only) {
+                  origin = rec->origin;
+                  break;
+               }
+            }
+
+            nir_index_ssa_defs(impl);
+            struct volcanic_address_iv state = {
+               .b = nir_builder_create(impl),
+               .preheader = preheader, .header = header, .latch = back->pred,
+               .iv = &phi->def, .initial = entry->src.ssa, .origin = origin,
+               .seed = { .base = origin, .step = nir_scalar_as_uint(b), .slope = 1, .bits = 32 },
+               .bases = &bases, .recurrences = &recurrences,
+               .num_defs = impl->ssa_alloc,
+            };
+            if (nir_def_instr(origin)->type == nir_instr_type_load_const &&
+                !nir_scalar_as_uint(nir_get_scalar(origin, 0)))
+               state.seed.base = NULL;
+            state.cache = calloc(state.num_defs, sizeof(*state.cache));
+            state.analyzed = calloc(BITSET_WORDS(state.num_defs), sizeof(*state.analyzed));
+            state.rewritten = calloc(BITSET_WORDS(state.num_defs), sizeof(*state.rewritten));
+            if (state.cache && state.analyzed && state.rewritten) {
+               nir_foreach_block_in_cf_node (block, &loop->cf_node) {
+                  nir_foreach_instr_safe (instr, block) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (intr->intrinsic == nir_intrinsic_load_ssbo)
+                        volcanic_reduce_address(&state, &intr->src[1], 0);
+                     else if (intr->intrinsic == nir_intrinsic_store_ssbo)
+                        volcanic_reduce_address(&state, &intr->src[2], 0);
+                  }
+               }
+            }
+            free(state.rewritten);
+            free(state.analyzed);
+            free(state.cache);
+            changed |= state.progress;
+         }
+      }
+      util_dynarray_fini(&recurrences);
+      nir_instr_set_fini(&bases);
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
 struct volcanic_imad {
    nir_scalar a, b;
    nir_alu_instr *mad;
@@ -3272,6 +3765,17 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (ctx->dev_info && ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
       pco_nir_lower_volcanic_sub32(nir);
 
+   if (volcanic_compute && data->volcanic.reduce_address_ivs) {
+      bool reduced = false;
+      NIR_PASS(reduced, nir, pco_nir_opt_volcanic_address_ivs);
+      data->volcanic.reduce_address_ivs = reduced;
+      if (reduced) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+      }
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    if (pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data)) {
       nir_shader_instructions_pass(nir,
                                    remat_cheap_alu,
@@ -3337,7 +3841,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                   data->volcanic.stream_shared_loads = false;
                   NIR_PASS(data->volcanic.stream_shared_loads, nir,
                            stream_volcanic_shared_loads, data->volcanic.stream_row_pairs,
-                           data->volcanic.stream_legacy_schedule);
+                           data->volcanic.stream_legacy_schedule,
+                           data->volcanic.stream_packed_mma);
                } else if (data->volcanic.schedule_for_pressure) {
                   NIR_PASS(_, nir, schedule_volcanic_tile_fmas);
                }
@@ -3349,11 +3854,12 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                               data->volcanic.batch_staging_loads;
          if ((width > 1 || scalar_batches || batch_staging) &&
              debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
-            NIR_PASS(_, nir, group_volcanic_dma_loads, width, scalar_batches, batch_staging);
+            NIR_PASS(_, nir, group_volcanic_dma_loads, width, scalar_batches, batch_staging,
+                     data->volcanic.stream_shared_loads && data->volcanic.stream_packed_mma);
       }
       if (!schedule_buffers &&
           debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
-         NIR_PASS(_, nir, group_volcanic_dma_loads, 5, true, false);
+         NIR_PASS(_, nir, group_volcanic_dma_loads, 5, true, false, false);
       unsigned wg_size = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
                          nir->info.workgroup_size[2];
       if (hoist_shmem_base && !data->volcanic.stream_shared_loads &&

@@ -2764,8 +2764,8 @@ static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
       return false;
    f.sf = prod_wf ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    if (vc->wf_tail_enabled && f.fence_wait && f.op == PCO_VOLCANIC_FOP_FMAD &&
-       f.src0_fmt <= PCO_VOLCANIC_FOP_FMT_F16_HI &&
-       f.src1_fmt <= PCO_VOLCANIC_FOP_FMT_F16_HI)
+       f.src0_fmt != PCO_VOLCANIC_FOP_FMT_F32 &&
+       f.src1_fmt != PCO_VOLCANIC_FOP_FMT_F32)
       vc->shader->data.volcanic.tile_fmad_waits++;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_fop(&f, w);
@@ -3685,7 +3685,8 @@ static bool vemit_wgid_spill(struct vemit_ctx *vc,
       .fence_set = 1U,
       .fence_wait = 2U, /* wait W1 (dst byte offset) */
       .cache_bypass = spill_uncached,
-      .cache_coherent = spill_uncached || chans == 3,
+      .cache_coherent = spill_uncached ||
+                        debug_get_bool_option("PVR_VOLCANIC_SPILL_COHERENT", false),
       .data = pco_vreg_none(),
       .index = pco_vreg_none(),
       .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 4), /* spill BO VA */
@@ -5268,7 +5269,8 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
    }
 
    if (vc->wf_tail_enabled && vc->active_wf == 1 && !vc->ld_batch_count &&
-       vc->shader->data.volcanic.stream_row_pairs) {
+       (vc->shader->data.volcanic.stream_row_pairs ||
+        vc->shader->data.volcanic.stream_packed_mma)) {
       pco_instr *next = pco_next_instr(instr);
       pco_instr *load = next ? pco_next_instr(next) : NULL;
       const pco_instr *prev = pco_prev_instr(instr);

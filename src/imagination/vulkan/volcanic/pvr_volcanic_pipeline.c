@@ -276,12 +276,13 @@ static unsigned pvr_volcanic_compute_waves(const struct pvr_device *device,
    return 189U / (DIV_ROUND_UP(data->temps, 2U) + DIV_ROUND_UP(vtxins, 2U));
 }
 
-static size_t pvr_volcanic_schedule_cost(pco_shader *shader, unsigned waves)
+static size_t pvr_volcanic_schedule_cost(pco_shader *shader, unsigned waves,
+                                          unsigned dma_wait_weight)
 {
    const pco_data *data = pco_shader_data(shader);
    size_t cost = pco_shader_binary_size(shader) / 4 +
                  8 * data->volcanic.dma_loads +
-                 24 * data->volcanic.dma_load_waits +
+                 dma_wait_weight * data->volcanic.dma_load_waits +
                  4 * data->volcanic.tile_fmad_waits;
    /* Prefer more resident waves when the reduction in work is small.
     * Only packed MMA considers the extra five-wave tier.
@@ -331,7 +332,11 @@ static bool pvr_volcanic_try_compute_variant(
                   (!options.volcanic.shared_load_pairs || coalesced) &&
                   (!options.volcanic.stream_shared_loads ||
                    (compiled && compiled->volcanic.stream_shared_loads)) &&
-                  (!options.volcanic.hoist_imad_products || hoisted);
+                  (!options.volcanic.hoist_imad_products || hoisted) &&
+                  (!options.volcanic.stream_packed_mma ||
+                   (packed && !compiled->common.spilled_temps)) &&
+                  (!options.volcanic.reduce_address_ivs ||
+                   (compiled && compiled->volcanic.reduce_address_ivs));
    unsigned coalesced_waves = best->coalesced_waves;
    if (coalesced)
       coalesced_waves = MAX2(coalesced_waves, trial.waves);
@@ -345,9 +350,15 @@ static bool pvr_volcanic_try_compute_variant(
    bool accept = applied && trial.waves && trial.waves >= min_waves &&
                  (!options.volcanic.temp_limit || compiled->common.temps <= options.volcanic.temp_limit);
    if (accept && best->waves) {
-      size_t cost = pvr_volcanic_schedule_cost(trial.shader, trial.waves);
-      size_t prior_cost = pvr_volcanic_schedule_cost(best->shader, best->waves);
-      const bool lower_pressure = packed && compiled->common.temps < prior->common.temps;
+      /* Address recurrences remove integer instructions from every
+       * iteration. Allow a small DMA batching tradeoff at the same wave floor.
+       */
+      const bool affine = options.volcanic.reduce_address_ivs;
+      unsigned wait_weight = affine ? 16 : 24;
+      size_t cost = pvr_volcanic_schedule_cost(trial.shader, trial.waves, wait_weight);
+      size_t prior_cost = pvr_volcanic_schedule_cost(best->shader, best->waves, wait_weight);
+      const bool lower_pressure = (packed || affine) &&
+                                  compiled->common.temps < prior->common.temps;
       accept = compiled->common.spilled_temps <= prior->common.spilled_temps &&
                (cost < prior_cost || (cost == prior_cost && lower_pressure));
       if (options.volcanic.stream_shared_loads)
@@ -516,8 +527,12 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
        debug_get_bool_option("PVR_VOLCANIC_WIDE_SHMEM", true))
       pvr_volcanic_try_packed_compute_variants(device, *nir, layout, mem_ctx, &best);
 
+   const bool packed = best.shader && pco_shader_data(best.shader)->volcanic.uses_packed_mma;
    if (best.options.volcanic.shared_load_pairs &&
-       best.options.volcanic.shared_load_words == 4) {
+       (best.options.volcanic.shared_load_words == 4 ||
+        (packed && debug_get_bool_option("PVR_VOLCANIC_WIDE_SHMEM", true)))) {
+      struct pvr_volcanic_compute_variant packed_stream = { 0 };
+      struct pvr_volcanic_compute_variant *stream = packed ? &packed_stream : &best;
       /* Try the streaming K step at the wave floor used by wide tile reads.
        * Limit lookahead so the next row does not compete with the live pair
        * of columns.
@@ -533,20 +548,48 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
          data.volcanic.stream_legacy_schedule = true;
          for (unsigned width = 2; width > 0; width--) {
             data.volcanic.dma_batch_width = width;
-            if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, &best))
+            if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, stream))
                break;
          }
          data.volcanic.stream_legacy_schedule = false;
       }
       data.volcanic.batch_staging_loads = true;
+      data.volcanic.stream_packed_mma = packed;
       const unsigned stream_widths[] = { 4, 2, 1 };
       const unsigned first = pco_shader_data(best.shader)->volcanic.uses_wait_scoreboard ? 0 : 1;
       for (unsigned rows = 2; rows > 0; rows--) {
          data.volcanic.stream_row_pairs = rows == 2;
          for (unsigned i = first; i < ARRAY_SIZE(stream_widths); i++) {
             data.volcanic.dma_batch_width = stream_widths[i];
-            if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, &best))
+            if (!pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 6, stream))
                break;
+         }
+      }
+      if (packed_stream.shader) {
+         if (pco_shader_data(packed_stream.shader)->volcanic.uses_packed_mma &&
+             !pco_shader_data(packed_stream.shader)->common.spilled_temps) {
+            pvr_volcanic_free_compute_variant(best);
+            best = packed_stream;
+         } else {
+            pvr_volcanic_free_compute_variant(packed_stream);
+         }
+      }
+   }
+
+   if (best.waves && !packed &&
+       debug_get_bool_option("PVR_VOLCANIC_ADDRESS_IVS", true)) {
+      data = best.options;
+      data.volcanic.reduce_address_ivs = true;
+      data.volcanic.hoist_imad_products = 0;
+      data.volcanic.temp_limit = pco_shader_data(best.shader)->common.temps;
+      pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, best.waves, &best);
+      if (data.volcanic.temp_limit <= 30) {
+         for (unsigned i = 0; i < ARRAY_SIZE(widths); i++) {
+            data.volcanic.dma_batch_width = widths[i];
+            data.volcanic.remat_pooled_constants = true;
+            pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, best.waves, &best);
+            data.volcanic.remat_pooled_constants = false;
+            pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, best.waves, &best);
          }
       }
    }
