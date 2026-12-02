@@ -579,12 +579,11 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    VkResult result;
 
    if (!rt_dataset || !rt_dataset->ws_rt_dataset ||
-       !sub_cmd->dce_resident_desc_bo || !sub_cmd->dce_handle_bo) {
+       !sub_cmd->dce_resident_desc_map || !sub_cmd->dce_handle_map) {
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
    }
 
-   const uint64_t resident_desc_va =
-      sub_cmd->dce_resident_desc_bo->vma->dev_addr.addr;
+   const uint64_t resident_desc_va = sub_cmd->dce_resident_desc_addr.addr;
    /* Top-level Buffer C holds 2 QWORDs (rdesc[0..1]); handle_count lives in
     * Buffer B at rdesc_va + 0x20.
     */
@@ -712,9 +711,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
       const uint64_t *rdesc =
-         (const uint64_t *)sub_cmd->dce_resident_desc_bo->bo->map;
+         (const uint64_t *)sub_cmd->dce_resident_desc_map;
       const uint64_t *handles =
-         (const uint64_t *)sub_cmd->dce_handle_bo->bo->map;
+         (const uint64_t *)sub_cmd->dce_handle_map;
       fprintf(stderr,
               "[pvr-volcanic] 3D submit job=%u fb=%ux%u draws=%u clear_mask=0x%x "
               "rt_data_idx=%u vdm_base=0x%016" PRIx64 " rdesc_va=0x%" PRIx64
@@ -728,7 +727,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
               submit_info.rt_data_idx,
               vdm_ctrl_stream_base,
               resident_desc_va,
-              sub_cmd->dce_handle_bo->vma->dev_addr.addr,
+              sub_cmd->dce_handle_addr.addr,
               frag_info.isp_scissor_base.addr,
               frag_info.isp_dbias_base.addr);
       const uint32_t rt_idx = submit_info.rt_data_idx;
@@ -877,19 +876,72 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
    struct pvr_volcanic_cmd_buffer work = { 0 };
    memcpy(work.xfb.offsets, xfb_offsets, sizeof(work.xfb.offsets));
    VkResult result = pvr_volcanic_expand_indirect_draws(&work, recorded, source);
+   struct pvr_volcanic_sub_cmd *submitted_sub = NULL;
+   struct pvr_volcanic_deferred_rt *deferred_rt = NULL;
+   bool submitted = false;
+   bool waited = false;
    if (result == VK_SUCCESS) {
       struct pvr_volcanic_sub_cmd *sub =
          list_first_entry(&work.sub_cmds, struct pvr_volcanic_sub_cmd, link);
-      if (sub->dce_handle_bo) {
-         result = pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub);
+      if (sub->dce_handle_map) {
+         if (sub->rt_dataset) {
+            deferred_rt = vk_zalloc(&device->vk.alloc,
+                                    sizeof(*deferred_rt),
+                                    8,
+                                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+            if (!deferred_rt)
+               result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
          if (result == VK_SUCCESS)
+            result = pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub);
+         if (result == VK_SUCCESS) {
+            submitted = true;
+            submitted_sub = sub;
             result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
                                   VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+            if (result == VK_SUCCESS)
+               waited = true;
+         }
       }
    }
    if (result == VK_SUCCESS)
       result = pvr_volcanic_write_xfb_counters(&work);
    memcpy(xfb_offsets, work.xfb.offsets, sizeof(work.xfb.offsets));
+   if (submitted && !waited) {
+      /* GPU may still be reading expanded streams/tables, direct-draw state
+       * referenced from recorded, or the render-target dataset; retain all
+       * backing allocations until device teardown and mark the device lost.
+       */
+      simple_mtx_lock(&device->rs_mtx);
+      list_splicetail(&work.bo_list, &device->volcanic_deferred_bos);
+      list_splicetail(&work.suballoc_bo_list,
+                      &device->volcanic_deferred_suballoc_bos);
+      list_inithead(&work.bo_list);
+      list_inithead(&work.suballoc_bo_list);
+      list_splicetail(&recorded->bo_list, &device->volcanic_deferred_bos);
+      list_splicetail(&recorded->suballoc_bo_list,
+                      &device->volcanic_deferred_suballoc_bos);
+      list_inithead(&recorded->bo_list);
+      list_inithead(&recorded->suballoc_bo_list);
+      recorded->shared_regs_upload = (struct pvr_volcanic_upload_chunk){ 0 };
+      recorded->shared_pds_upload = (struct pvr_volcanic_upload_chunk){ 0 };
+      recorded->general_uncached_upload = (struct pvr_volcanic_upload_chunk){ 0 };
+      recorded->tex_state_upload = (struct pvr_volcanic_upload_chunk){ 0 };
+      recorded->vdm_dce_upload = (struct pvr_volcanic_upload_chunk){ 0 };
+      if (submitted_sub && submitted_sub->rt_dataset && deferred_rt) {
+         deferred_rt->rt_dataset = submitted_sub->rt_dataset;
+         list_addtail(&deferred_rt->link,
+                      &device->volcanic_deferred_rt_datasets);
+         submitted_sub->rt_dataset = NULL;
+         deferred_rt = NULL;
+      }
+      simple_mtx_unlock(&device->rs_mtx);
+      result = vk_device_set_lost(&device->vk,
+                                  "indirect draw fence wait failed (%d)",
+                                  result);
+   }
+   if (deferred_rt)
+      vk_free(&device->vk.alloc, deferred_rt);
    pvr_volcanic_cmd_buffer_reset_state(&work);
    return result;
 }

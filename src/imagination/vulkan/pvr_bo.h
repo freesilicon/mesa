@@ -60,6 +60,8 @@ struct pvr_bo {
    uint32_t ref_count;
 };
 
+#define PVR_SUBALLOC_CACHE_SIZE 4U
+
 struct pvr_suballocator {
    /* Pointer to the pvr_device this allocator is associated with */
    struct pvr_device *device;
@@ -67,14 +69,17 @@ struct pvr_suballocator {
    struct pvr_winsys_heap *heap;
    /* Minimum size of the pvr_bo shared across multiple sub-allocations */
    uint32_t default_size;
+   /* Allocation flags passed to pvr_bo_alloc() (always includes CPU_MAPPED) */
+   uint64_t bo_flags;
 
    /* Mutex to protect access to all of the members below this point */
    simple_mtx_t mtx;
 
    /* Current buffer object where sub-allocations are made from */
    struct pvr_bo *bo;
-   /* Previous buffer that can be used when a new buffer object is needed */
-   struct pvr_bo *bo_cached;
+   /* Previously freed buffers that can be reused without kernel BO churn */
+   struct pvr_bo *bo_cached[PVR_SUBALLOC_CACHE_SIZE];
+   uint32_t bo_cached_count;
    /* Track from where to start the next sub-allocation */
    uint32_t next_offset;
 };
@@ -132,6 +137,11 @@ void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
                               struct pvr_winsys_heap *heap,
                               struct pvr_device *device,
                               uint32_t default_size);
+void pvr_bo_suballocator_init_flags(struct pvr_suballocator *allocator,
+                                    struct pvr_winsys_heap *heap,
+                                    struct pvr_device *device,
+                                    uint32_t default_size,
+                                    uint64_t bo_flags);
 void pvr_bo_suballocator_fini(struct pvr_suballocator *suballoc);
 VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
                          uint32_t size,

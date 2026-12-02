@@ -484,8 +484,10 @@ struct pvr_volcanic_sub_cmd {
    struct pvr_rt_dataset *rt_dataset;
    pvr_dev_addr_t scissor_base;
    pvr_dev_addr_t dbias_base;
-   struct pvr_bo *dce_handle_bo;
-   struct pvr_bo *dce_resident_desc_bo;
+   pvr_dev_addr_t dce_handle_addr;
+   const void *dce_handle_map;
+   pvr_dev_addr_t dce_resident_desc_addr;
+   const void *dce_resident_desc_map;
    uint32_t dce_handle_count;
    uint32_t ppp_state_count;
    uint32_t fb_width;
@@ -512,6 +514,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t eot_usc_dwords;
    uint32_t bgnd_usc_words[32];
    uint32_t bgnd_usc_dwords;
+   pvr_dev_addr_t bgnd_tex_state_addr;
    uint32_t last_ppp_words[23];
    uint32_t last_ppp_count;
    uint64_t last_ps_entry[2];
@@ -524,6 +527,11 @@ struct pvr_volcanic_vertex_binding_state {
    VkDeviceSize size;
    uint32_t stride;
    bool valid;
+};
+
+struct pvr_volcanic_deferred_rt {
+   struct list_head link;
+   struct pvr_rt_dataset *rt_dataset;
 };
 
 struct pvr_volcanic_upload_chunk {
@@ -586,6 +594,9 @@ struct pvr_volcanic_cmd_buffer {
    struct list_head suballoc_bo_list;
    struct pvr_volcanic_upload_chunk shared_regs_upload;
    struct pvr_volcanic_upload_chunk shared_pds_upload;
+   struct pvr_volcanic_upload_chunk general_uncached_upload;
+   struct pvr_volcanic_upload_chunk tex_state_upload;
+   struct pvr_volcanic_upload_chunk vdm_dce_upload;
    /* Immutable shared-load PDS code for one or two DOUTD packets. */
    uint32_t shared_load_code_offsets[2];
 

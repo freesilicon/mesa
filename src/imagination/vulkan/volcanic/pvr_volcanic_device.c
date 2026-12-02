@@ -659,6 +659,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
       vk_device_enable_threaded_submit(&device->vk);
 
    ws->ops->get_heaps_info(ws, &device->heaps);
+   if (!device->heaps.vdm_dce_heap || !device->heaps.texture_state_heap) {
+      result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+      goto err_vk_device_finish;
+   }
 
    result = pvr_bo_store_create(device);
    if (result != VK_SUCCESS)
@@ -668,6 +672,12 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.general_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   pvr_bo_suballocator_init_flags(&device->suballoc_general_uncached,
+                                  device->heaps.general_heap,
+                                  device,
+                                  PVR_VOLCANIC_SUBALLOCATOR_SIZE,
+                                  PVR_BO_ALLOC_FLAG_CPU_MAPPED |
+                                     PVR_BO_ALLOC_FLAG_GPU_UNCACHED);
    pvr_bo_suballocator_init(&device->suballoc_pds,
                             device->heaps.pds_heap,
                             device,
@@ -676,6 +686,17 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.pds_indirect_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   pvr_bo_suballocator_init(&device->suballoc_texture_state,
+                            device->heaps.texture_state_heap,
+                            device,
+                            PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   pvr_bo_suballocator_init(&device->suballoc_vdm_dce,
+                            device->heaps.vdm_dce_heap,
+                            device,
+                            PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   list_inithead(&device->volcanic_deferred_bos);
+   list_inithead(&device->volcanic_deferred_suballoc_bos);
+   list_inithead(&device->volcanic_deferred_rt_datasets);
    pvr_bo_suballocator_init(&device->suballoc_transfer,
                             device->heaps.transfer_frag_heap,
                             device,
@@ -754,8 +775,11 @@ err_dec_device_count:
    pvr_bo_suballocator_fini(&device->suballoc_vis_test);
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
+   pvr_bo_suballocator_fini(&device->suballoc_vdm_dce);
+   pvr_bo_suballocator_fini(&device->suballoc_texture_state);
    pvr_bo_suballocator_fini(&device->suballoc_pds_indirect);
    pvr_bo_suballocator_fini(&device->suballoc_pds);
+   pvr_bo_suballocator_fini(&device->suballoc_general_uncached);
    pvr_bo_suballocator_fini(&device->suballoc_general);
    pvr_bo_store_destroy(device);
 err_vk_device_finish:
@@ -784,11 +808,37 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_free_list_destroy(device->global_free_list);
    pvr_volcanic_finish_null_pages(device);
 
+   list_for_each_entry_safe (struct pvr_volcanic_deferred_rt,
+                             deferred_rt,
+                             &device->volcanic_deferred_rt_datasets,
+                             link) {
+      list_del(&deferred_rt->link);
+      pvr_volcanic_render_target_dataset_destroy(deferred_rt->rt_dataset);
+      vk_free(&device->vk.alloc, deferred_rt);
+   }
+   list_for_each_entry_safe (struct pvr_bo,
+                             deferred_bo,
+                             &device->volcanic_deferred_bos,
+                             link) {
+      list_del(&deferred_bo->link);
+      pvr_bo_free(device, deferred_bo);
+   }
+   list_for_each_entry_safe (struct pvr_suballoc_bo,
+                             deferred_sbo,
+                             &device->volcanic_deferred_suballoc_bos,
+                             link) {
+      list_del(&deferred_sbo->link);
+      pvr_bo_suballoc_free(deferred_sbo);
+   }
+
    pvr_bo_suballocator_fini(&device->suballoc_vis_test);
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
+   pvr_bo_suballocator_fini(&device->suballoc_vdm_dce);
+   pvr_bo_suballocator_fini(&device->suballoc_texture_state);
    pvr_bo_suballocator_fini(&device->suballoc_pds_indirect);
    pvr_bo_suballocator_fini(&device->suballoc_pds);
+   pvr_bo_suballocator_fini(&device->suballoc_general_uncached);
    pvr_bo_suballocator_fini(&device->suballoc_general);
 
    pvr_bo_store_destroy(device);

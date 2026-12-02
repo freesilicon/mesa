@@ -814,10 +814,17 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       const uint32_t texformat[] = { VOLCANIC_TEXSTATE_FORMAT_U32, VOLCANIC_TEXSTATE_FORMAT_U32U32,
                                      VOLCANIC_TEXSTATE_FORMAT_U32U32U32, VOLCANIC_TEXSTATE_FORMAT_U32U32U32U32 };
       unsigned descriptors = 0;
-      list_for_each_entry(struct pvr_bo, bo, &driver_cmd->bo_list, link) {
-         if (bo->vma->heap != driver_cmd->device->heaps.texture_state_heap)
+      const uint64_t target_va = job->bgnd_tex_state_addr.addr;
+      assert(target_va != 0U);
+      list_for_each_entry(struct pvr_suballoc_bo, sbo, &driver_cmd->suballoc_bo_list, link) {
+         if (sbo->bo->vma->heap != driver_cmd->device->heaps.texture_state_heap)
             continue;
-         const uint64_t *words = bo->bo->map;
+         if (target_va < sbo->dev_addr.addr ||
+             target_va + 64U > sbo->dev_addr.addr + sbo->size)
+            continue;
+         const uint64_t rel = target_va - sbo->dev_addr.addr;
+         const uint64_t *words =
+            (const uint64_t *)((const uint8_t *)sbo->bo->bo->map + sbo->offset + rel);
          struct VOLCANIC_TEXSTATE_IMAGE_WORD0 image = pvr_csb_unpack(&words[4], TEXSTATE_IMAGE_WORD0);
          assert(image.texformat == texformat[outputs - 1]);
          ++descriptors;
@@ -2184,6 +2191,10 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
    assert(resumed_draw && resumed_indexed_draw);
    assert(strip_restart && saw_sample_mask && saw_draws);
    assert(qwords > 65536 / 8 && handle >> 32 == qwords);
+   /* All per-draw / per-pass graphics transient uploads must be suballocated
+    * rather than creating standalone GEM BOs on cmd->bo_list.
+    */
+   assert(list_is_empty(&pvr_volcanic_cmd_buffer_from_handle(cmd)->bo_list));
    fclose(render_packets);
 
    const VkCommandBuffer commands[] = { tail_cmd, pairs[0], pairs[1], pairs[2] };

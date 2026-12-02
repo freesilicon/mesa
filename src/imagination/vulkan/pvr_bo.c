@@ -507,18 +507,32 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
  *
  * \sa #pvr_bo_suballocator_fini()
  */
-void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
-                              struct pvr_winsys_heap *heap,
-                              struct pvr_device *device,
-                              uint32_t default_size)
+void pvr_bo_suballocator_init_flags(struct pvr_suballocator *allocator,
+                                    struct pvr_winsys_heap *heap,
+                                    struct pvr_device *device,
+                                    uint32_t default_size,
+                                    uint64_t bo_flags)
 {
    *allocator = (struct pvr_suballocator){
       .device = device,
       .default_size = default_size,
       .heap = heap,
+      .bo_flags = bo_flags | PVR_BO_ALLOC_FLAG_CPU_MAPPED,
    };
 
    simple_mtx_init(&allocator->mtx, mtx_plain);
+}
+
+void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
+                              struct pvr_winsys_heap *heap,
+                              struct pvr_device *device,
+                              uint32_t default_size)
+{
+   pvr_bo_suballocator_init_flags(allocator,
+                                  heap,
+                                  device,
+                                  default_size,
+                                  PVR_BO_ALLOC_FLAG_CPU_MAPPED);
 }
 
 /**
@@ -531,7 +545,9 @@ void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
 void pvr_bo_suballocator_fini(struct pvr_suballocator *allocator)
 {
    pvr_bo_free(allocator->device, allocator->bo);
-   pvr_bo_free(allocator->device, allocator->bo_cached);
+   for (uint32_t i = 0U; i < allocator->bo_cached_count; i++)
+      pvr_bo_free(allocator->device, allocator->bo_cached[i]);
+   allocator->bo_cached_count = 0U;
 
    simple_mtx_destroy(&allocator->mtx);
 }
@@ -567,8 +583,21 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
       &allocator->device->pdevice->dev_info;
    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
    struct pvr_suballoc_bo *suballoc_bo;
-   uint32_t alloc_size, aligned_size;
+   uint64_t alloc_size64, aligned_size64;
    VkResult result;
+
+   if (!allocator->heap)
+      return vk_error(allocator->device, VK_ERROR_INITIALIZATION_FAILED);
+
+   /* This cache line value is used for all type of allocations (i.e. USC, PDS,
+    * transfer and general), so always align them to at least the size of the
+    * cache line.
+    */
+   align = MAX2(align, cache_line_size);
+   assert(util_is_power_of_two_nonzero(align));
+   aligned_size64 = ALIGN_POT((uint64_t)size, (uint64_t)align);
+   if (aligned_size64 > UINT32_MAX)
+      return vk_error(allocator->device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    suballoc_bo = vk_alloc(&allocator->device->vk.alloc,
                           sizeof(*suballoc_bo),
@@ -577,20 +606,17 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
    if (!suballoc_bo)
       return vk_error(allocator->device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   /* This cache line value is used for all type of allocations (i.e. USC, PDS,
-    * transfer and general), so always align them to at least the size of the
-    * cache line.
-    */
-   align = MAX2(align, cache_line_size);
-   assert(util_is_power_of_two_nonzero(align));
-   aligned_size = ALIGN_POT(size, align);
+   const uint32_t aligned_size = (uint32_t)aligned_size64;
 
    simple_mtx_lock(&allocator->mtx);
 
    if (allocator->bo) {
-      uint32_t aligned_offset = ALIGN_POT(allocator->next_offset, align);
+      const uint64_t aligned_offset =
+         ALIGN_POT((uint64_t)allocator->next_offset, (uint64_t)align);
 
-      if (aligned_offset + aligned_size <= allocator->bo->bo->size) {
+      if (aligned_offset <= allocator->bo->bo->size &&
+          aligned_size64 <= allocator->bo->bo->size - aligned_offset &&
+          aligned_offset + aligned_size64 <= UINT32_MAX) {
          suballoc_bo->allocator = allocator;
          suballoc_bo->bo = pvr_bo_get_ref(allocator->bo);
          suballoc_bo->dev_addr =
@@ -598,7 +624,7 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
          suballoc_bo->offset = aligned_offset;
          suballoc_bo->size = aligned_size;
 
-         allocator->next_offset = aligned_offset + aligned_size;
+         allocator->next_offset = (uint32_t)(aligned_offset + aligned_size64);
 
          if (zero_on_alloc)
             memset(pvr_bo_suballoc_get_map_addr(suballoc_bo), 0, aligned_size);
@@ -613,26 +639,43 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
       }
    }
 
-   alloc_size = MAX2(aligned_size, ALIGN_POT(allocator->default_size, align));
+   alloc_size64 = MAX2(aligned_size64,
+                       ALIGN_POT((uint64_t)allocator->default_size,
+                                 (uint64_t)align));
 
-   if (allocator->bo_cached) {
-      struct pvr_winsys_bo *bo_cached = allocator->bo_cached->bo;
-
-      if (alloc_size <= bo_cached->size)
-         allocator->bo = allocator->bo_cached;
-      else
-         pvr_bo_free(allocator->device, allocator->bo_cached);
-
-      allocator->bo_cached = NULL;
+   for (uint32_t i = allocator->bo_cached_count; i > 0U; i--) {
+      struct pvr_bo *candidate = allocator->bo_cached[i - 1U];
+      if (alloc_size64 <= candidate->bo->size &&
+          (candidate->vma->dev_addr.addr & ((uint64_t)align - 1U)) == 0U) {
+         allocator->bo = candidate;
+         allocator->bo_cached[i - 1U] =
+            allocator->bo_cached[--allocator->bo_cached_count];
+         allocator->bo_cached[allocator->bo_cached_count] = NULL;
+         break;
+      }
    }
 
    if (!allocator->bo) {
       result = pvr_bo_alloc(allocator->device,
                             allocator->heap,
-                            alloc_size,
+                            alloc_size64,
                             align,
-                            PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                            allocator->bo_flags,
                             &allocator->bo);
+      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+          allocator->bo_cached_count > 0U) {
+         for (uint32_t i = 0U; i < allocator->bo_cached_count; i++) {
+            pvr_bo_free(allocator->device, allocator->bo_cached[i]);
+            allocator->bo_cached[i] = NULL;
+         }
+         allocator->bo_cached_count = 0U;
+         result = pvr_bo_alloc(allocator->device,
+                               allocator->heap,
+                               alloc_size64,
+                               align,
+                               allocator->bo_flags,
+                               &allocator->bo);
+      }
       if (result != VK_SUCCESS) {
          vk_free(&allocator->device->vk.alloc, suballoc_bo);
          simple_mtx_unlock(&allocator->mtx);
@@ -669,16 +712,20 @@ void pvr_bo_suballoc_free(struct pvr_suballoc_bo *suballoc_bo)
    if (!suballoc_bo)
       return;
 
-   simple_mtx_lock(&suballoc_bo->allocator->mtx);
+   struct pvr_suballocator *allocator = suballoc_bo->allocator;
+   simple_mtx_lock(&allocator->mtx);
 
+   const uint64_t max_cached_size =
+      MAX2((uint64_t)allocator->default_size, 256U * 1024U);
    if (p_atomic_read(&suballoc_bo->bo->ref_count) == 1 &&
-       !suballoc_bo->allocator->bo_cached) {
-      suballoc_bo->allocator->bo_cached = suballoc_bo->bo;
+       allocator->bo_cached_count < PVR_SUBALLOC_CACHE_SIZE &&
+       suballoc_bo->bo->bo->size <= max_cached_size) {
+      allocator->bo_cached[allocator->bo_cached_count++] = suballoc_bo->bo;
    } else {
-      pvr_bo_free(suballoc_bo->allocator->device, suballoc_bo->bo);
+      pvr_bo_free(allocator->device, suballoc_bo->bo);
    }
 
-   simple_mtx_unlock(&suballoc_bo->allocator->mtx);
+   simple_mtx_unlock(&allocator->mtx);
 
    vk_free(&suballoc_bo->allocator->device->vk.alloc, suballoc_bo);
 }

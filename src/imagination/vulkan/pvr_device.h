@@ -117,11 +117,21 @@ struct pvr_device {
    struct pvr_compute_query_shader copy_results_shader;
 
    struct pvr_suballocator suballoc_general;
+   struct pvr_suballocator suballoc_general_uncached;
    struct pvr_suballocator suballoc_pds;
    struct pvr_suballocator suballoc_pds_indirect;
+   struct pvr_suballocator suballoc_texture_state;
+   struct pvr_suballocator suballoc_vdm_dce;
    struct pvr_suballocator suballoc_transfer;
    struct pvr_suballocator suballoc_usc;
    struct pvr_suballocator suballoc_vis_test;
+
+   /* Deferred cleanup lists for submitted indirect-draw scratch allocations
+    * whose fence wait failed; released on device teardown once GPU work stops.
+    */
+   struct list_head volcanic_deferred_bos;
+   struct list_head volcanic_deferred_suballoc_bos;
+   struct list_head volcanic_deferred_rt_datasets;
 
    struct {
       struct pvr_pds_upload pds;
