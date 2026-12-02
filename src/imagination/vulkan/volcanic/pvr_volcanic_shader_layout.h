@@ -1,0 +1,42 @@
+/*
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef PVR_VOLCANIC_SHADER_LAYOUT_H
+#define PVR_VOLCANIC_SHADER_LAYOUT_H
+
+#include "hwdef/rogue_hw_defs.h"
+#include "pco/pco_data.h"
+#include "util/bitscan.h"
+#include "util/u_math.h"
+
+static inline pco_range
+pvr_volcanic_alloc_static_sampler(pco_data *data)
+{
+   const unsigned start = ALIGN_POT(data->common.shareds, 4);
+   /* PCO can read the descriptor words directly. ISA_SMP uses the
+    * texture-state heap index stored immediately after those words.
+    */
+   data->common.shareds = start + ROGUE_NUM_TEXSTATE_DWORDS + 1;
+   return (pco_range){ .start = start, .count = ROGUE_NUM_TEXSTATE_DWORDS };
+}
+
+static inline void
+pvr_volcanic_alloc_shader_constants(pco_data *data, mesa_shader_stage stage)
+{
+   if (stage == MESA_SHADER_FRAGMENT && data->fs.blend_consts_needed) {
+      const unsigned count = util_bitcount(data->fs.blend_consts_needed);
+      data->fs.blend_consts = (pco_range){
+         .start = data->common.shareds,
+         .count = count,
+      };
+      data->common.shareds += count;
+   }
+
+   if (data->common.uses.point_sampler)
+      data->common.point_sampler = pvr_volcanic_alloc_static_sampler(data);
+   if (data->common.uses.ia_sampler)
+      data->common.ia_sampler = pvr_volcanic_alloc_static_sampler(data);
+}
+
+#endif

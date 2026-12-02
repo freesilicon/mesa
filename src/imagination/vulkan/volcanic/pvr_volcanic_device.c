@@ -457,6 +457,43 @@ pvr_volcanic_init_compute_wgid_coeff_usc(struct pvr_device *device)
    return result;
 }
 
+static VkResult pvr_volcanic_init_graphics_static_programs(struct pvr_device *device)
+{
+   /* Canonical 1-dword Volcanic 3D DOUTU PDS code (0xF4001002, end=1, mode=0)
+    * used by BGND clear / load-op tasks (EOT uses DRM_PVR_STATIC_DATA_AREA_EOT).
+    */
+   static const uint32_t doutu_code[4] = { 0xf4001002U, 0U, 0U, 0U };
+   static const uint32_t nop_usc[1] = { 0x8000031cU }; /* CTRL.END */
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   VkResult result;
+
+   result = pvr_gpu_upload_pds(device,
+                               NULL,
+                               0U,
+                               0U,
+                               doutu_code,
+                               ARRAY_SIZE(doutu_code),
+                               16U,
+                               16U,
+                               &device->pds_volcanic_doutu_code);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_gpu_upload_usc(device,
+                               nop_usc,
+                               sizeof(nop_usc),
+                               cache_line_size,
+                               &device->usc_volcanic_nop_bo);
+   if (result != VK_SUCCESS) {
+      pvr_bo_suballoc_free(device->pds_volcanic_doutu_code.pvr_bo);
+      device->pds_volcanic_doutu_code.pvr_bo = NULL;
+      return result;
+   }
+
+   return VK_SUCCESS;
+}
+
 static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
 {
    if (device->compute_global_shmem_bo) {
@@ -464,10 +501,20 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device)
       device->compute_global_shmem_bo = NULL;
       device->compute_global_shmem_size = 0;
    }
+
+   if (device->usc_volcanic_nop_bo) {
+      pvr_bo_suballoc_free(device->usc_volcanic_nop_bo);
+      device->usc_volcanic_nop_bo = NULL;
+   }
+   if (device->pds_volcanic_doutu_code.pvr_bo) {
+      pvr_bo_suballoc_free(device->pds_volcanic_doutu_code.pvr_bo);
+      device->pds_volcanic_doutu_code.pvr_bo = NULL;
+   }
    if (device->compute_local_mem_spill_bo) {
       pvr_bo_free(device, device->compute_local_mem_spill_bo);
       device->compute_local_mem_spill_bo = NULL;
    }
+
    if (device->usc_compute_wgid_coeff_bo) {
       pvr_bo_suballoc_free(device->usc_compute_wgid_coeff_bo);
       device->usc_compute_wgid_coeff_bo = NULL;
@@ -607,6 +654,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.pds_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   pvr_bo_suballocator_init(&device->suballoc_pds_indirect,
+                            device->heaps.pds_indirect_heap,
+                            device,
+                            PVR_VOLCANIC_SUBALLOCATOR_SIZE);
    pvr_bo_suballocator_init(&device->suballoc_transfer,
                             device->heaps.transfer_frag_heap,
                             device,
@@ -642,6 +693,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_finish_null_pages;
 
+   result = pvr_volcanic_init_graphics_static_programs(device);
+   if (result != VK_SUCCESS)
+      goto err_finish_null_pages;
+
    result = pvr_free_list_create(device,
                                  PVR_VOLCANIC_GLOBAL_FREE_LIST_INITIAL_SIZE,
                                  PVR_VOLCANIC_GLOBAL_FREE_LIST_MAX_SIZE,
@@ -654,6 +709,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    simple_mtx_init(&device->tile_buffer_state.mtx, mtx_plain);
    simple_mtx_init(&device->rs_mtx, mtx_plain);
+   simple_mtx_init(&device->volcanic_rt_cache.mtx, mtx_plain);
+   device->volcanic_rt_cache.count = 0U;
    list_inithead(&device->render_states);
 
    result = pvr_volcanic_queues_create(device, pCreateInfo);
@@ -667,6 +724,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    return VK_SUCCESS;
 
 err_free_list_destroy:
+   pvr_volcanic_rt_cache_fini(device);
+   simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
    simple_mtx_destroy(&device->rs_mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
    pvr_free_list_destroy(device->global_free_list);
@@ -677,6 +736,7 @@ err_dec_device_count:
    pvr_bo_suballocator_fini(&device->suballoc_vis_test);
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
+   pvr_bo_suballocator_fini(&device->suballoc_pds_indirect);
    pvr_bo_suballocator_fini(&device->suballoc_pds);
    pvr_bo_suballocator_fini(&device->suballoc_general);
    pvr_bo_store_destroy(device);
@@ -697,7 +757,9 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
 
    pvr_volcanic_queues_destroy(device);
 
+   pvr_volcanic_rt_cache_fini(device);
    pvr_device_free_tile_buffer_state(device);
+   simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
    simple_mtx_destroy(&device->rs_mtx);
 
@@ -707,6 +769,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_bo_suballocator_fini(&device->suballoc_vis_test);
    pvr_bo_suballocator_fini(&device->suballoc_usc);
    pvr_bo_suballocator_fini(&device->suballoc_transfer);
+   pvr_bo_suballocator_fini(&device->suballoc_pds_indirect);
    pvr_bo_suballocator_fini(&device->suballoc_pds);
    pvr_bo_suballocator_fini(&device->suballoc_general);
 

@@ -145,6 +145,7 @@ enum pco_volcanic_ctrl_op {
    PCO_VOLCANIC_CTRL_BREAKPOINT = 5,
    PCO_VOLCANIC_CTRL_LIMM = 6,
    PCO_VOLCANIC_CTRL_OLCHK = 7,
+   PCO_VOLCANIC_CTRL_WOP = 8,
    PCO_VOLCANIC_CTRL_MUTEX = 9,
    PCO_VOLCANIC_CTRL_NOP = 10,
    PCO_VOLCANIC_CTRL_PHAS = 11,
@@ -520,6 +521,33 @@ struct pco_volcanic_itr {
    struct pco_volcanic_reg fsc;         /* SH or NONE */
 };
 
+/* ---- ISA_SMP (0x3e, SMP2D, always 3 dwords) ---- */
+
+struct pco_volcanic_smp {
+   enum pco_volcanic_cc cc;
+   enum pco_volcanic_sf sf;
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   uint8_t dmn;  /* W1[23:22]: 0=1D, 1=2D, 2=3D */
+   uint8_t lodm; /* {W0[23], W1[25]}: 0=BIAS, 1=REPLACE, 2=GRAD, 3=NORMAL */
+   uint8_t chan; /* 0..3 = channels - 1, 3 for RGBA */
+   uint8_t sb_mode; /* W2[20:18]: 3=NONE */
+   bool fcnorm;  /* W1[30]: true for float-normalized sample, false for raw integer */
+   bool int_coords;   /* W1[27]: true for integer texel coordinates (texelFetch) */
+   bool nncoords;     /* W2[25]: true for non-normalized float coordinates */
+   bool proj;         /* W2[14]: true for projective coordinate divide (u/q, v/q) */
+   bool pplod;        /* W2[12]: true for per-pixel LOD appended after (u, v) */
+   struct pco_volcanic_reg img_base; /* SH (4..512 aligned conceptually) */
+   struct pco_volcanic_reg smp_base; /* SH */
+   struct pco_volcanic_reg coord;    /* TEMP/VI */
+   struct pco_volcanic_reg dst;      /* TEMP/VI */
+   struct pco_volcanic_reg lod;      /* SH (0..511), SLOT (0..15), or NONE (0x300) */
+   uint8_t lod_mode;                 /* decoded W0[25:24]: 0=SH, 1=SLOT, 3=NONE */
+   bool lod_high;                    /* decoded W0[24] */
+   uint8_t img_off[4];
+   uint8_t smp_off[3];
+};
+
 /* ---- ISA_PSB_WR (0x2a) & ISA_PSB_RD (0x2c) ---- */
 
 struct pco_volcanic_psb_wr {
@@ -527,9 +555,10 @@ struct pco_volcanic_psb_wr {
    enum pco_volcanic_sf sf;
    uint8_t fence_wait;
    uint8_t fence_set;
-   uint8_t wr_mode;    /* 0 = blended, 1 = direct POUTWRITE */
+   uint8_t wr_mode;    /* 0 = blended, 1 = direct POUTWRITE, 3 = EMITPIX.FREEP */
    bool is_64bit;
    bool end_flag;
+   bool emit_tile_done; /* W1[29]: EMITPIX tile done */
    uint8_t fmt_src0;
    uint8_t fmt_src1;
    uint8_t write_mask;
@@ -640,6 +669,13 @@ unsigned pco_volcanic_encode_itr(const struct pco_volcanic_itr *in,
 bool pco_volcanic_decode_itr(const uint32_t *words,
                              unsigned max_avail,
                              struct pco_volcanic_itr *out,
+                             unsigned *len_out);
+
+unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
+                                 uint32_t out[4]);
+bool pco_volcanic_decode_smp(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_smp *out,
                              unsigned *len_out);
 
 unsigned pco_volcanic_encode_psb_wr(const struct pco_volcanic_psb_wr *in,

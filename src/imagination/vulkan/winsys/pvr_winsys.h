@@ -56,6 +56,9 @@ struct pvr_winsys_heaps {
    struct pvr_winsys_heap *transfer_frag_heap;
    struct pvr_winsys_heap *usc_heap;
    struct pvr_winsys_heap *vis_test_heap;
+   struct pvr_winsys_heap *pds_indirect_heap;
+   struct pvr_winsys_heap *vdm_dce_heap;
+   struct pvr_winsys_heap *texture_state_heap;
 };
 
 struct pvr_winsys_static_data_offsets {
@@ -207,6 +210,7 @@ struct pvr_winsys_render_ctx_create_info {
       } rogue;
       struct pvr_volcanic_winsys_render_ctx_static_state {
          uint64_t vdm_ctx_state_base_addr;
+         uint64_t vdm_ctx_state_resume_addr;
          uint64_t geom_ctx_state_base_addr;
 
          struct {
@@ -494,6 +498,8 @@ struct pvr_winsys {
    struct {
       bool supports_threaded_submit : 1;
    } features;
+
+   bool is_volcanic;
 
    const struct pvr_winsys_ops *ops;
 };

@@ -24,10 +24,15 @@
 #include "pvr_macros.h"
 #include "pvr_types.h"
 #include "pvr_winsys.h"
+#include "pvr_volcanic_csb.h"
 #include "util/list.h"
+#include "util/u_dynarray.h"
 #include "vk_command_buffer.h"
 #include "vk_object.h"
 #include "vk_pipeline_layout.h"
+
+#define PVR_VOLCANIC_MAX_VERTEX_BINDINGS 16U
+#define PVR_VOLCANIC_MAX_VERTEX_ATTRIBS 16U
 
 struct pvr_volcanic_compute_ctx {
    struct pvr_device *device;
@@ -41,6 +46,7 @@ struct pvr_volcanic_render_ctx {
    struct pvr_bo *vdm_callstack_bo;
    struct pvr_bo *vdm_state_bo;
    struct pvr_bo *geom_state_bo;
+   struct pvr_bo *context_state_3d_bo;
 };
 
 struct pvr_volcanic_transfer_ctx {
@@ -82,6 +88,10 @@ struct pvr_volcanic_pipeline {
 
          uint32_t desc_set_used_mask;
          pco_range desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
+         pco_range dynamic_desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
+         pco_range scratch_info;
+         unsigned scratch_size;
+         pco_range point_sampler;
          pco_range push_consts_range;
          pco_range num_workgroups_range;
          uint32_t const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
@@ -107,11 +117,107 @@ struct pvr_volcanic_pipeline {
          VkCompareOp depth_compare_op;
          bool has_static_viewport;
          VkViewport static_viewport;
+         bool primitive_restart;
+         bool dynamic_stride;
          bool has_static_scissor;
          VkRect2D static_scissor;
 
          struct pvr_suballoc_bo *vs_shader_bo;
          struct pvr_suballoc_bo *fs_shader_bo;
+         struct pvr_pds_upload vs_pds_primary;
+         uint32_t vs_pds_data_size_dw;
+         uint32_t vs_pds_temps;
+         struct pvr_pds_upload fs_pds_primary;
+         uint32_t fs_pds_blob[9];
+         uint32_t fs_pds_data_size_dw;
+         uint32_t fs_pds_temps;
+
+         /* G4-B: zero-initialized in Slice 0; populated by Slice 1/2
+          * uploads. */
+         struct pvr_pds_upload fs_coeff_pds;
+         struct pvr_pds_upload fs_tex_pds;
+         uint32_t fs_coeff_pds_data_size_dw;
+
+         uint32_t vertex_binding_count;
+         struct {
+            uint32_t binding;
+            uint32_t stride;
+            VkVertexInputRate input_rate;
+         } vertex_bindings[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+
+         uint32_t vertex_attrib_count;
+         struct {
+            uint32_t location;
+            uint32_t binding;
+            uint32_t offset;
+            VkFormat format;
+            /* Per-attribute vi[] destination assigned by
+             * pvr_volcanic_setup_vertex_data() (Packet 55 §2). */
+            uint32_t vi_start;
+            uint32_t vi_dwords;
+         } vertex_attribs[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
+
+         bool is_translucent;
+         float blend_constants[4];
+         bool dynamic_blend_constants;
+         uint32_t fs_blend_consts_start;
+         uint32_t fs_blend_consts_count;
+         uint8_t fs_blend_consts_needed;
+         pco_range vs_point_sampler;
+         pco_range fs_point_sampler;
+         pco_range fs_ia_sampler;
+
+         uint32_t vs_usc_temps;
+         uint32_t vs_usc_vtxins;
+         uint32_t vs_usc_vtxouts;
+         uint32_t vs_usc_shareds;
+         uint32_t vs_entry_offset;
+         struct pvr_volcanic_vertex_pds_info vertex_pds_info;
+
+         uint32_t fs_usc_temps;
+         uint32_t fs_usc_coeffs;
+         uint32_t fs_usc_shareds;
+         uint32_t fs_entry_offset;
+         bool fs_uses_w;
+         bool fs_uses_z;
+         bool vs_encode_failed;
+         bool fs_encode_failed;
+
+         /* Per-set FS shared-register descriptor ranges (from
+          * fs_data.common.desc_sets[s], copied at FS upload). The draw-time
+          * SH upload places each bound set's descriptors at its recorded
+          * range.start so fs.meta (sh[0], when present) does not alias the
+          * descriptor words. */
+         bool fs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
+         uint32_t fs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
+         uint32_t fs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
+         uint32_t fs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
+         uint32_t fs_desc_set_dyn_sh_count[PVR_MAX_DESCRIPTOR_SETS];
+         /* Per-set VS shared-register descriptor ranges (mirrors fs). */
+         bool vs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
+         uint32_t vs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
+         uint32_t vs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
+         uint32_t vs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
+         uint32_t vs_desc_set_dyn_sh_count[PVR_MAX_DESCRIPTOR_SETS];
+         /* Per-stage push-constant shared-register range. */
+         uint32_t fs_push_const_start;
+         uint32_t fs_push_const_count;
+         uint32_t vs_push_const_start;
+         uint32_t vs_push_const_count;
+         /* fs.meta shared-register range (from fs_data.fs.meta). */
+         uint32_t fs_meta_start;
+         uint32_t fs_meta_count;
+         /* Per-stage scratch memory info (from sdata->common.scratch{,_info}). */
+         uint32_t fs_scratch_size;
+         uint32_t fs_scratch_start;
+         uint32_t fs_scratch_count;
+         uint32_t vs_scratch_size;
+         uint32_t vs_scratch_start;
+         uint32_t vs_scratch_count;
+         uint32_t vs_f32_linear;
+         uint32_t vs_f32_npc;
+         uint32_t vs_f32_flat;
+
          uint8_t *vs_binary_copy;
          uint32_t vs_binary_size;
          uint8_t *fs_binary_copy;
@@ -127,11 +233,38 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_pipeline,
                                VkPipeline,
                                VK_OBJECT_TYPE_PIPELINE)
 
+#define PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS 8U
+
+struct pvr_rt_dataset;
+
+struct pvr_volcanic_render_pass_attachment {
+   VkFormat format;
+   VkSampleCountFlagBits samples;
+   VkAttachmentLoadOp load_op;
+   VkAttachmentStoreOp store_op;
+   VkAttachmentLoadOp stencil_load_op;
+   VkAttachmentStoreOp stencil_store_op;
+   VkImageLayout initial_layout;
+   VkImageLayout final_layout;
+   bool is_depth_stencil;
+};
+
+struct pvr_volcanic_subpass {
+   uint32_t color_attachment_count;
+   uint32_t color_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint32_t depth_stencil_attachment;
+};
+
 struct pvr_volcanic_render_pass {
    struct vk_object_base base;
    uint32_t attachment_count;
    VkFormat *attachment_formats;
+   struct pvr_volcanic_render_pass_attachment *attachments;
    uint32_t subpass_count;
+   struct pvr_volcanic_subpass *subpasses;
+   VkSampleCountFlagBits max_samples;
+   bool has_clear_load_op;
+   bool has_load_load_op;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_render_pass,
@@ -144,8 +277,11 @@ struct pvr_volcanic_framebuffer {
    uint32_t width;
    uint32_t height;
    uint32_t layers;
+   VkSampleCountFlagBits samples;
+   bool has_depth_stencil;
    uint32_t attachment_count;
    struct pvr_image_view **attachments;
+   struct pvr_rt_dataset *rt_dataset;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_framebuffer,
@@ -276,6 +412,40 @@ pvr_volcanic_get_min_vtxins(void)
    return (uint32_t)val;
 }
 
+enum pvr_volcanic_transfer_op_kind {
+   PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER = 0,
+   PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE,
+   PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE,
+   PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER,
+   PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE,
+   PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER,
+   PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER,
+   PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE,
+};
+
+
+
+struct pvr_volcanic_transfer_op {
+   enum pvr_volcanic_transfer_op_kind kind;
+   VkBuffer src_buffer;
+   VkBuffer dst_buffer;
+   VkImage src_image;
+   VkImage dst_image;
+   VkBufferCopy2 buffer_region;
+   VkImageCopy2 image_region;
+   VkBufferImageCopy2 buffer_image_region;
+   VkClearColorValue clear_color;
+   VkImageSubresourceRange clear_range;
+   VkDeviceSize fill_offset;
+   VkDeviceSize fill_size;
+   uint32_t fill_data;
+   VkDeviceSize update_offset;
+   uint32_t update_size;
+   void *update_data;
+   VkImageBlit2 blit_region;
+   VkFilter blit_filter;
+};
+
 struct pvr_volcanic_sub_cmd {
    struct list_head link;
    enum pvr_sub_cmd_type type;
@@ -287,6 +457,7 @@ struct pvr_volcanic_sub_cmd {
    bool last_was_fence;
    bool barrier_pending;
    bool cdm_terminated;
+   struct util_dynarray transfer_ops;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
    enum pvr_event_type event_type;
@@ -294,16 +465,48 @@ struct pvr_volcanic_sub_cmd {
    struct pvr_event **wait_events;
    uint32_t wait_event_count;
 
-   /* Volcanic graphics DCE / PPP / PBE / ISP state tracking */
+   /* Volcanic graphics DCE / PPP / PBE / ISP & render-pass state tracking */
+   struct pvr_rt_dataset *rt_dataset;
+   pvr_dev_addr_t scissor_base;
+   pvr_dev_addr_t dbias_base;
    struct pvr_bo *dce_handle_bo;
-   uint32_t dce_qword_count;
+   struct pvr_bo *dce_resident_desc_bo;
+   uint32_t dce_handle_count;
    uint32_t ppp_state_count;
    uint32_t fb_width;
    uint32_t fb_height;
+   VkRect2D render_area;
+   VkSampleCountFlagBits samples;
+   uint32_t color_clear_mask;
+   uint32_t color_load_mask;
+   uint32_t color_store_mask;
+   bool depth_clear;
+   bool stencil_clear;
+   uint32_t clear_value_count;
+   VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t isp_ctl;
    uint32_t isp_xtp_pipe_enable;
    uint32_t pbe_state_words[3];
    uint64_t pbe_reg_words[3];
+   uint64_t pds_bgnd[3];
+   uint32_t bgnd_pds_blob[9];
+   uint32_t eot_pds_data_offset;
+   uint32_t eot_usc_words[16];
+   uint32_t eot_usc_dwords;
+   uint32_t bgnd_usc_words[16];
+   uint32_t bgnd_usc_dwords;
+   uint32_t last_ppp_words[23];
+   uint32_t last_ppp_count;
+   uint64_t last_ps_entry[2];
+   uint64_t last_ps_entry_va;
+   uint32_t last_fs_pds_blob[9];
+};
+
+struct pvr_volcanic_vertex_binding_state {
+   pvr_dev_addr_t dev_addr;
+   VkDeviceSize size;
+   uint32_t stride;
+   bool valid;
 };
 
 struct pvr_volcanic_upload_chunk {
@@ -336,17 +539,23 @@ struct pvr_volcanic_cmd_buffer {
    const struct pvr_descriptor_set *compute_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
    const struct pvr_descriptor_set *gfx_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
 
-   VkViewport viewport;
-   bool viewport_set;
-   VkRect2D scissor;
-   bool scissor_set;
+   uint32_t gfx_dynamic_offsets[PVR_MAX_DESCRIPTOR_SETS][PVR_MAX_DYNAMIC_BUFFERS];
+   uint32_t compute_dynamic_offsets[PVR_MAX_DESCRIPTOR_SETS][PVR_MAX_DYNAMIC_BUFFERS];
 
    pvr_dev_addr_t index_buffer_va;
-   uint32_t index_buffer_size;
+   VkDeviceSize index_buffer_size;
    uint32_t index_type;
+
+   struct pvr_volcanic_vertex_binding_state
+      vertex_bindings[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   uint32_t vertex_bindings_mask;
 
    uint8_t push_constants[PVR_MAX_PUSH_CONSTANTS_SIZE];
    uint32_t push_constants_size;
+
+   /* Cached per-command-buffer GPU scratch BO for shaders with common.scratch > 0. */
+   struct pvr_bo *scratch_bo;
+   size_t scratch_bo_size;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_volcanic_cmd_buffer,
@@ -357,6 +566,21 @@ VK_DEFINE_HANDLE_CASTS(pvr_volcanic_cmd_buffer,
 VkResult pvr_volcanic_queues_create(struct pvr_device *device,
                                     const VkDeviceCreateInfo *pCreateInfo);
 void pvr_volcanic_queues_destroy(struct pvr_device *device);
+
+void pvr_volcanic_record_copy_buffer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                     const VkCopyBufferInfo2 *pCopyBufferInfo);
+void pvr_volcanic_record_fill_buffer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                     VkBuffer dstBuffer,
+                                     VkDeviceSize dstOffset,
+                                     VkDeviceSize fillSize,
+                                     uint32_t data);
+
+struct pvr_volcanic_sub_cmd *
+pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                      enum pvr_sub_cmd_type type);
+VkResult
+pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
+                                      struct pvr_volcanic_sub_cmd *sub_cmd);
 
 VkResult pvr_volcanic_compute_ctx_create(
    struct pvr_device *device,
@@ -375,5 +599,23 @@ VkResult pvr_volcanic_transfer_ctx_create(
    enum pvr_winsys_ctx_priority priority,
    struct pvr_volcanic_transfer_ctx **ctx_out);
 void pvr_volcanic_transfer_ctx_destroy(struct pvr_volcanic_transfer_ctx *ctx);
+
+void pvr_volcanic_dump_rt_rgn_headers(const struct pvr_rt_dataset *rt);
+
+struct pvr_rt_dataset *
+pvr_volcanic_rt_cache_get(struct pvr_device *device,
+                          uint32_t width,
+                          uint32_t height);
+void pvr_volcanic_rt_cache_fini(struct pvr_device *device);
+
+VkResult pvr_volcanic_render_target_dataset_create(
+   struct pvr_device *device,
+   uint32_t width,
+   uint32_t height,
+   uint32_t samples,
+   uint32_t layers,
+   struct pvr_rt_dataset **rt_dataset_out);
+void pvr_volcanic_render_target_dataset_destroy(
+   struct pvr_rt_dataset *rt_dataset);
 
 #endif /* PVR_VOLCANIC_PRIVATE_H */

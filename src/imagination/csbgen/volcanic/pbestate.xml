@@ -63,8 +63,8 @@ SPDX-License-Identifier: MIT
 
   <enum name="SOURCE_FORMAT">
     <value name="F16_PER_CHANNEL"      value="0"/>
-    <value name="8_OR_RAW_PER_CHANNEL" value="1"/>
-    <value name="INT_OR_UINT"          value="2"/>
+    <value name="RESERVED_1"           value="1"/>
+    <value name="8_OR_RAW_PER_CHANNEL" value="2"/>
     <value name="YUV"                  value="3"/>
   </enum>
 
@@ -132,7 +132,7 @@ SPDX-License-Identifier: MIT
   </struct>
 
   <struct name="REG_WORD0" length="2">
-    <field name="linestride" start="39" end="54" type="uint"/>
+    <field name="zslice" start="39" end="54" type="uint"/>
     <field name="size_z" start="34" end="38" type="uint"/>
     <field name="size_y" start="29" end="33" type="uint"/>
     <field name="size_x" start="24" end="28" type="uint"/>
@@ -142,11 +142,11 @@ SPDX-License-Identifier: MIT
     <field name="swiz_chan1" start="13" end="15" type="SWIZ"/>
     <field name="swiz_chan0" start="10" end="12" type="SWIZ"/>
     <field name="dither" start="9" end="9" type="bool"/>
-    <field name="tirt_enable" start="8" end="8" type="bool"/>
-    <field name="downscale" start="5" end="6" type="DOWNSCALE"/>
+    <field name="memlayout_en" start="8" end="8" type="bool"/>
+    <field name="gamma" start="5" end="6" type="uint"/>
     <field name="fbc_mode" start="3" end="4" type="FBC_MODE"/>
     <field name="rotation" start="1" end="2" type="ROTATION"/>
-    <field name="y_flip" start="0" end="0" type="bool"/>
+    <field name="downscale" start="0" end="0" type="bool"/>
   </struct>
 
   <struct name="REG_WORD1" length="2">
@@ -157,7 +157,7 @@ SPDX-License-Identifier: MIT
   </struct>
 
   <struct name="REG_WORD2" length="2">
-    <field name="zslice" start="32" end="47" type="uint"/>
+    <field name="linestride" start="32" end="47" type="uint"/>
   </struct>
 
 </csbgen>

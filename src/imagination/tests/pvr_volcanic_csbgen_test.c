@@ -12,7 +12,9 @@
 #include <string.h>
 
 #include "hwdef/volcanic_hw_defs.h"
+#include "hwdef/volcanic_hw_utils.h"
 #include "pvr_csb.h"
+#include "util/u_math.h"
 #include "pvr_device_info.h"
 #include "pvr_formats.h"
 #include "volcanic/pvr_volcanic_csb.h"
@@ -349,6 +351,59 @@ int main(void)
              zprog.data[5] == 0U && zprog.data[6] == 0x80000001U);
    }
 
+   /* Stage G4-A 3D PDS emitters (Fragment, EOT, Vertex): mode=0 ALWAYS, 0xF4001002. */
+   {
+      struct pvr_volcanic_compute_pds_prog fpds = { 0 };
+      pvr_volcanic_emit_fragment_pds(
+         PVR_DEV_ADDR(UINT64_C(0x1080)), 6U, false, &fpds);
+      assert(fpds.code_size_dw == 1U);
+      assert(fpds.code[0] == 0xf4001002U);
+      assert(fpds.data_size_dw == 3U);
+      assert(fpds.data[0] == ((0x1080U >> 2) & 0x3fffffffU));
+      assert((fpds.data[0] & (1U << 30)) == 0U); /* mode=0 (NEVER compute mode=1) */
+      assert(fpds.data[1] == ((6U + 1U) & 0xfeU));
+      assert(fpds.data[2] == 0U);
+      assert(fpds.temps_used == 0U);
+
+      struct pvr_volcanic_compute_pds_prog epds = { 0 };
+      pvr_volcanic_emit_eot_pds(PVR_DEV_ADDR(UINT64_C(0x2000)), 4U, &epds);
+      assert(epds.code_size_dw == 1U && epds.code[0] == 0xf4001002U);
+      assert(epds.data_size_dw == 3U);
+      assert(epds.data[0] == (0x2000U >> 2));
+      assert(epds.data[1] == ((4U + 1U) & 0xfeU));
+      assert(epds.data[2] == 0U);
+
+      struct pvr_volcanic_compute_pds_prog vpds0 = { 0 };
+      const struct pvr_volcanic_vertex_pds_info vinfo0 = {
+         .usc_exec_offset = PVR_DEV_ADDR(UINT64_C(0x400)),
+         .usc_temps = 3U,
+      };
+      pvr_volcanic_emit_vertex_pds(&vinfo0, &vpds0);
+      assert(vpds0.code_size_dw == 1U && vpds0.code[0] == 0xfc003012U);
+      assert(vpds0.data_size_dw == 3U && vpds0.data[0] == (0x400U >> 2));
+      assert(vpds0.data[1] == 4U && vpds0.data[2] == 0U);
+      assert(vpds0.temps_used == 0U);
+
+      struct pvr_volcanic_compute_pds_prog vpds1 = { 0 };
+      const struct pvr_volcanic_vertex_pds_info vinfo1 = {
+         .usc_exec_offset = PVR_DEV_ADDR(UINT64_C(0x400)),
+         .usc_temps = 3U,
+         .has_vertex_id = true,
+         .vertex_id_reg = 0U,
+      };
+      pvr_volcanic_emit_vertex_pds(&vinfo1, &vpds1);
+      /* Silicon-proven shipping 2-dw VS-PDS (Stage G4-A victory lock). */
+      assert(vpds1.code_size_dw == 2U);
+      assert(vpds1.code[0] == 0xf0002301U); /* DOUTW temp64[0] -> c32[4] (vi0) */
+      assert(vpds1.code[1] == 0xfc00281aU); /* DOUTU cc=1 end=1 c64[3] -> c32[5] */
+      assert(vpds1.data_size_dw == 4U);
+      assert(vpds1.data[0] == 0x80000001U); /* DOUTW SRC1 (vi0, UNIFIED, last=1) */
+      assert(vpds1.data[1] == 0U); /* DOUTU_SRC1 */
+      assert(vpds1.data[2] == (0x400U >> 2)); /* DOUTU_SRC0 task_lo */
+      assert(vpds1.data[3] == 4U); /* DOUTU_SRC0 task_hi (temps=3 -> 2) */
+      assert(vpds1.temps_used == 2U);
+   }
+
    /* Verify opt-in PVR_VOLCANIC_WGID_DEST=1|2|3 override on BOTH 5-dw shipping and 6-dw IF1 PDS. */
    const struct {
       const char *val;
@@ -432,6 +487,7 @@ int main(void)
       assert(p3.code_size_dw == 6U && p3.code[1] == 0xf0001b09U);
       assert(p3.data[3] == 0x80000347U && p3.data[6] == 0x80000001U);
       assert(unsetenv("PVR_VOLCANIC_WGID_SRC0_TEMP1") == 0);
+
    }
 
    /* 3. Volcanic TEXSTATE 32K (15b w/h), raw byte VA, smpcnt[7:6], WORD3, SAMPLER_WORD1. */
@@ -450,7 +506,7 @@ int main(void)
       .srgb_or_aux_flag = true,
       .texaddr = PVR_DEV_ADDR(UINT64_C(0x8000040003)), /* raw byte VA (unaligned!) */
    };
-   uint64_t tex_words[3] = { 0 };
+   uint64_t tex_words[4] = { 0 };
    pvr_volcanic_pack_tex_image_words(&tinfo, tex_words);
 
    struct VOLCANIC_TEXSTATE_IMAGE_WORD0 w0 =
@@ -463,24 +519,30 @@ int main(void)
    assert(w0.width == 32767U && w0.height == 2423U);
    assert(((tex_words[0] >> 27) & 0x7fffU) == 32767U);
    assert(((tex_words[0] >> 42) & 0x7fffU) == 2423U);
-   assert(w0.texformat == VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8);
+   /* Packet 51: RGBA8 TAG format is 0x0c (VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8). */
+   assert(((tex_words[0] >> 15) & 0xffU) == 0x0cU);
    assert(w0.textype == VOLCANIC_TEXSTATE_TEXTYPE_2D);
+   assert(w1.alpha_msb);
    assert(w1.texaddr.addr == UINT64_C(0x8000040003));
    assert(w1.srgb_or_aux_flag);
-   assert(w2.num_mip_levels == 1U);
+   assert(w2.num_mip_levels == 0U); /* levels - 1 (Packet 47 §5) */
    assert(w2.smpcnt == VOLCANIC_TEXSTATE_SMPCNT_4X);
    assert(((tex_words[2] >> 6) & 3U) == 2U); /* 4x MSAA */
    assert(w2.fmt_flags == 2U);
+   assert(tex_words[3] == 0ULL); /* uncompressed single-plane WORD3 */
 
-   uint64_t stride_words[3] = { 0 };
+   uint64_t stride_words[4] = { 0 };
    pvr_volcanic_pack_tex_stride_image_words(&tinfo, stride_words);
    struct VOLCANIC_TEXSTATE_IMAGE_WORD0 sw0 =
       pvr_csb_unpack(&stride_words[0], TEXSTATE_IMAGE_WORD0);
    struct VOLCANIC_TEXSTATE_STRIDE_IMAGE_WORD1 sw1 =
       pvr_csb_unpack(&stride_words[1], TEXSTATE_STRIDE_IMAGE_WORD1);
    assert(sw0.textype == VOLCANIC_TEXSTATE_TEXTYPE_STRIDE);
+   assert(((stride_words[0] >> 15) & 0xffU) == 0x0cU);
+   assert(sw1.alpha_msb);
    assert(sw1.stride == 1087U);
    assert(sw1.texaddr.addr == UINT64_C(0x8000040003));
+   assert(stride_words[3] == 0ULL);
 
    uint64_t tex_w3 = pvr_volcanic_pack_tex_image_word3(
       VOLCANIC_TEXSTATE_FBC_MODE_DIRECT_8X8,
@@ -505,6 +567,52 @@ int main(void)
       pvr_csb_unpack(&smp_word1, TEXSTATE_SAMPLER_WORD1);
    assert(smp1.bordercolor_index == 0x3a5U);
 
+   /* 3b. G4-B.2 stride fixture (Packet 47 §5): 64x64 RGBA8, VA 0x123456780. */
+   const struct pvr_volcanic_tex_image_info g4b2_info = {
+      .width = 64U,
+      .height = 64U,
+      .depth = 1U,
+      .stride = 64U,
+      .texformat = VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8,
+      .textype = VOLCANIC_TEXSTATE_TEXTYPE_STRIDE,
+      .num_mip_levels = 1U,
+      .baselevel = 0U,
+      .smpcnt = VOLCANIC_TEXSTATE_SMPCNT_1X,
+      .texaddr = PVR_DEV_ADDR(UINT64_C(0x123456780)),
+   };
+   uint64_t g4b2_words[4] = { 0 };
+   pvr_volcanic_pack_tex_stride_image_words(&g4b2_info, g4b2_words);
+   assert(g4b2_words[0] == UINT64_C(0x0000fc01f806029c));
+   assert(g4b2_words[1] == UINT64_C(0x400fc00123456780));
+   assert(g4b2_words[2] == UINT64_C(0x0000000000000000));
+   assert(g4b2_words[3] == UINT64_C(0x0000000000000000));
+   assert(pvr_volcanic_pack_tex_sampler_point_clamp(false) ==
+          UINT64_C(0x0012400000000fff));
+   assert(pvr_volcanic_pack_tex_sampler_word1(0U) == 0ULL);
+
+   /* G4-B.2 texture descriptor PDS (Packet 47 §4). */
+   struct pvr_volcanic_compute_pds_prog tex_pds = { 0 };
+   pvr_volcanic_emit_texture_pds(PVR_DEV_ADDR(UINT64_C(0x123456780)),
+                                  &tex_pds);
+   assert(tex_pds.code_size_dw == 1U && tex_pds.code[0] == 0xf4001000U);
+   assert(tex_pds.data_size_dw == 4U);
+   assert(tex_pds.data[0] == 0x23456780U && tex_pds.data[1] == 0x00000001U);
+   assert(tex_pds.data[2] == 0x9000000cU && tex_pds.data[3] == 0U);
+   assert(tex_pds.temps_used == 1U);
+
+   /* G4-B.2 PSTBL entry1: 18 CF dw + 4 tex data dw + 4 coeff data dw + 48 unified B. */
+   uint64_t g4b2_ps_entry[2] = { 0 };
+   pvr_volcanic_pack_pixel_shader_table_entry(PVR_DEV_ADDR(0x1230U),
+                                              PVR_DEV_ADDR(0x2400U),
+                                              PVR_DEV_ADDR(0x0000U),
+                                              4U,
+                                              4U,
+                                              48U,
+                                              18U,
+                                              g4b2_ps_entry);
+   assert((g4b2_ps_entry[0] >> 28 & 0xfffffffU) == (0x2400U >> 4));
+   assert((g4b2_ps_entry[1] & 0xffffffffU) == 0x08400901U);
+
    /* 4. Volcanic PBESTATE (STATE_WORD0..2 raw byte VA + emptytile + REG_WORD0..2). */
    uint32_t pbe_word0 =
       pvr_volcanic_pack_pbe_state_word0(PVR_DEV_ADDR(UINT64_C(0x100003)));
@@ -527,7 +635,6 @@ int main(void)
       .size_x_log2 = 11U,
       .size_y_log2 = 12U,
       .memlayout = VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D,
-      .tirt_enable = true,
       .fbc_mode = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
       .minclip_x = 0U,
       .maxclip_x = 1079U,
@@ -557,11 +664,40 @@ int main(void)
           UINT64_C(0x8000100005));
    assert(psw1.gamma && psw1.norm && psw1.mrt_index == 2U);
    assert(psw2.source_pos == VOLCANIC_PBESTATE_SOURCE_POS_START_BIT32);
-   assert(prw0.linestride == 2048U && prw0.size_x == 11U && prw0.size_y == 12U);
-   assert(prw0.tirt_enable &&
+   assert(prw0.zslice == 3U && prw0.size_x == 11U && prw0.size_y == 12U);
+   assert(prw0.memlayout_en &&
           prw0.fbc_mode == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8);
    assert(prw1.maxclip_x == 1079U && prw1.maxclip_y == 2423U);
-   assert(prw2.zslice == 3U);
+   assert(prw2.linestride == 2047U);
+
+   /* 4b. Golden 64x64 linear R8G8B8A8_UNORM PBE REG_WORD0..2 check:
+    *     RW0 = bit8(memlayout_en=1) | swiz(0,1,2,3) = 0x00000000001A2100
+    *     RW1 = (0<<48)|(63<<32)|(0<<16)|63          = 0x0000003F0000003F
+    *     RW2 = (64-1)<<32                           = 0x0000003F00000000
+    */
+   const struct pvr_volcanic_pbe_info pbe_lin64 = {
+      .surface_addr = PVR_DEV_ADDR(UINT64_C(0x8000200000)),
+      .packmode = VOLCANIC_PBESTATE_PACKMODE_U8U8U8U8,
+      .source_format = VOLCANIC_PBESTATE_SOURCE_FORMAT_8_OR_RAW_PER_CHANNEL,
+      .norm = true,
+      .linestride = 64U,
+      .size_x_log2 = 6U,
+      .size_y_log2 = 6U,
+      .memlayout = VOLCANIC_PBESTATE_MEMLAYOUT_STRIDE,
+      .minclip_x = 0U,
+      .maxclip_x = 63U,
+      .minclip_y = 0U,
+      .maxclip_y = 63U,
+   };
+   uint32_t pbe_lin_sw[3] = { 0 };
+   uint64_t pbe_lin_rw[3] = { 0 };
+   pvr_volcanic_pack_pbe_state_words(&pbe_lin64, pbe_lin_sw);
+   pvr_volcanic_pack_pbe_reg_words(&pbe_lin64, pbe_lin_rw);
+   assert(VOLCANIC_PBESTATE_SOURCE_FORMAT_8_OR_RAW_PER_CHANNEL == 2U);
+   assert(pbe_lin_sw[2] == 0x00000002U);
+   assert(pbe_lin_rw[0] == UINT64_C(0x00000000001A2100));
+   assert(pbe_lin_rw[1] == UINT64_C(0x0000003F0000003F));
+   assert(pbe_lin_rw[2] == UINT64_C(0x0000003F00000000));
 
    /* 5. IPF (32x32 tile define) and format table. */
    assert(VOLCANIC_IPF_TILE_SIZE_PIXELS == 32U);
@@ -631,10 +767,26 @@ int main(void)
       pvr_csb_unpack(&dsh_qws[2], DCE_SHADER_STATE2);
    assert(dsh0.opcode == VOLCANIC_DCE_OPCODE_SHADER_STATE_UPDATE);
    assert(dsh0.stage == VOLCANIC_DCE_SHADER_STAGE_VERTEX && dsh0.present);
-   assert(dsh0.max_instances_m1 == 127U);
+   assert(dsh0.max_instances_m1 == 63U);
    assert(dsh1.usc_unified_size == 8U &&
           dsh1.pds_code_addr.addr == UINT64_C(0x4000));
    assert(dsh2.pds_data_addr.addr == UINT64_C(0x5000));
+
+   /* Verify exact primary VS SHADER_STATE0 golden QWORD for vtxins=1, vtxouts=5. */
+   const struct pvr_volcanic_dce_shader_info dsh_vs = {
+      .stage = VOLCANIC_DCE_SHADER_STAGE_VERTEX,
+      .present = true,
+      .max_instances = 64U,
+      .flatshade_ctrl = VOLCANIC_DCE_FLATSHADE_CTRL_FIRST,
+      .vertex_output_stride = 1U,
+      .output_size = 5U,
+      .input_size = 1U,
+      .cam_vertex_count = 0U,
+      .cam_size = 0U,
+   };
+   uint64_t dsh_vs_qws[3] = { 0 };
+   pvr_volcanic_pack_dce_shader_state(&dsh_vs, dsh_vs_qws);
+   assert(dsh_vs_qws[0] == UINT64_C(0x04027e2008280000));
 
    const struct pvr_volcanic_dce_draw_info ddraw = {
       .cut_index = 0xffffffffU,
@@ -672,6 +824,9 @@ int main(void)
    pvr_volcanic_dce_indexed_arg_desc(idx_desc);
    assert(idx_desc[0] == 0U && idx_desc[1] == UINT64_C(0x2000000000000004));
 
+   assert(pvr_volcanic_restart_index(VOLCANIC_DCE_INDEX_TYPE_UINT8) == UINT8_MAX);
+   assert(pvr_volcanic_restart_index(VOLCANIC_DCE_INDEX_TYPE_UINT16) == UINT16_MAX);
+   assert(pvr_volcanic_restart_index(VOLCANIC_DCE_INDEX_TYPE_UINT32) == UINT32_MAX);
    uint64_t db_qws[2] = { 0 };
    pvr_volcanic_pack_dce_depth_bias(1.5f, 2.25f, 0.5f, db_qws);
    struct VOLCANIC_DCE_DEPTH_BIAS0 db0 =
@@ -684,14 +839,23 @@ int main(void)
    assert(fabsf(db1.clamp - 0.5f) < 1e-6f);
 
    uint64_t sm = pvr_volcanic_pack_dce_sample_mask(0x0fU);
+   uint64_t sm_1x = pvr_volcanic_pack_dce_sample_mask(0x1U);
    struct VOLCANIC_DCE_SAMPLE_MASK sm_u = pvr_csb_unpack(&sm, DCE_SAMPLE_MASK);
    assert(sm_u.opcode == VOLCANIC_DCE_OPCODE_SAMPLE_MASK_UPDATE &&
           sm_u.sample_mask == 0x0fU);
+   assert(sm_1x == UINT64_C(0x0800000000000001));
 
    uint64_t shdr = pvr_volcanic_pack_dce_scissor_hdr(
       2U, VOLCANIC_DCE_SCISSOR_TABLE_USER);
+   uint64_t shdr_vp = pvr_volcanic_pack_dce_scissor_hdr(
+      1U, VOLCANIC_DCE_SCISSOR_TABLE_VIEWPORT_CLIP);
+   assert(shdr_vp == UINT64_C(0x0900000000000001));
    uint64_t srect = pvr_volcanic_pack_dce_scissor_rect(0U, 1079U, 0U, 2423U);
+   /* Exclusive upper bounds: 256x256 -> 0x0100000001000000 (not inclusive 0xff). */
+   uint64_t srect_inc = pvr_volcanic_pack_dce_scissor_rect(0U, 256U, 0U, 256U);
+   assert(srect_inc == UINT64_C(0x0100000001000000));
    uint64_t semit = pvr_volcanic_pack_dce_scissor_dbias_emit(1U, true, true);
+   uint64_t semit_sc = pvr_volcanic_pack_dce_scissor_dbias_emit(1U, false, true);
    uint64_t bar = pvr_volcanic_pack_dce_barrier();
    struct VOLCANIC_DCE_SCISSOR_HDR shdr_u =
       pvr_csb_unpack(&shdr, DCE_SCISSOR_HDR);
@@ -699,20 +863,27 @@ int main(void)
       pvr_csb_unpack(&srect, DCE_SCISSOR_RECT);
    struct VOLCANIC_DCE_SCISSOR_DBIAS_EMIT semit_u =
       pvr_csb_unpack(&semit, DCE_SCISSOR_DBIAS_EMIT);
+   struct VOLCANIC_DCE_SCISSOR_DBIAS_EMIT semit_sc_u =
+      pvr_csb_unpack(&semit_sc, DCE_SCISSOR_DBIAS_EMIT);
    struct VOLCANIC_DCE_BARRIER bar_u = pvr_csb_unpack(&bar, DCE_BARRIER);
    assert(shdr_u.opcode == VOLCANIC_DCE_OPCODE_SCISSOR_ARRAY &&
           shdr_u.count_m1 == 1U);
    assert(srect_u.max_x == 1079U && srect_u.max_y == 2423U);
    assert(semit_u.opcode == VOLCANIC_DCE_OPCODE_SCISSOR_DBIAS_EMIT &&
-          semit_u.dbias_mask_emit && semit_u.scissor_emit);
+          semit_u.dbias_mask_emit && semit_u.scissor_emit &&
+          semit == UINT64_C(0x0a00000000000003));
+   assert(semit_sc_u.opcode == VOLCANIC_DCE_OPCODE_SCISSOR_DBIAS_EMIT &&
+          !semit_sc_u.dbias_mask_emit && semit_sc_u.scissor_emit &&
+          semit_sc == UINT64_C(0x0a00000000000002));
    assert(bar_u.opcode == VOLCANIC_DCE_OPCODE_BARRIER &&
           bar == UINT64_C(0x0c00000000000000));
 
    /* 7. Volcanic PPP_STATE (ppp.xml) — exact 0x00ff0d87 23-dword proof vector! */
    const struct pvr_volcanic_ppp_single_vp_info ppp_info = {
       .dce_scissor_active = true,
-      .upass = 0xffU,
+      .upass = 0U,
       .sc_enable = true,
+      .stencil_test_enable = true,
       .objtype = VOLCANIC_TA_OBJTYPE_TRIANGLE,
       .passtype = VOLCANIC_TA_PASSTYPE_OPAQUE,
       .depth_write_disable = true,
@@ -751,12 +922,29 @@ int main(void)
       pvr_csb_unpack(&ppp_words[5], TA_STATE_PDS_SHADER_TABLE_FSR);
    struct VOLCANIC_TA_REGION_CLIP0 rc0_u =
       pvr_csb_unpack(&ppp_words[6], TA_REGION_CLIP0);
-   assert(ispctl_u.dce_scissor_active && ispctl_u.upass == 0xffU);
+   assert(ispctl_u.dce_scissor_active && ispctl_u.upass == 0U);
+   assert(ppp_words[1] == 0x20010000U);
    assert(ispa_u.objtype == VOLCANIC_TA_OBJTYPE_TRIANGLE &&
           ispa_u.dwritedisable);
    assert(pds_u.pds_data_addr.addr == UINT64_C(0x3000));
    assert(fsr_u.shader_table_index == 42U &&
           fsr_u.fsr_width_log2 == VOLCANIC_TA_FSR_SIZE_2PX);
+   /* G4-A triangle (coeffs=0): FSR bit 31 must be 0. */
+   assert(!fsr_u.coeff_prog_present);
+   assert((ppp_words[5] & 0x80000000U) == 0U);
+   assert(ppp_words[5] == 0x2000002AU);
+   /* G4-B vbo-color & quad (coeffs>0): FSR bit 31 must be 0x80000000. */
+   struct pvr_volcanic_ppp_single_vp_info ppp_coeff_info = ppp_info;
+   ppp_coeff_info.coeff_prog_present = true;
+   uint32_t ppp_coeff_words[23] = { 0 };
+   uint32_t ppp_coeff_len = pvr_volcanic_pack_ppp_single_viewport_state(
+      &ppp_coeff_info, ppp_coeff_words, ARRAY_SIZE(ppp_coeff_words));
+   assert(ppp_coeff_len == 23U);
+   assert((ppp_coeff_words[5] & 0x80000000U) == 0x80000000U);
+   assert(ppp_coeff_words[5] == 0xA000002AU);
+   struct VOLCANIC_TA_STATE_PDS_SHADER_TABLE_FSR fsr_coeff_u =
+      pvr_csb_unpack(&ppp_coeff_words[5], TA_STATE_PDS_SHADER_TABLE_FSR);
+   assert(fsr_coeff_u.coeff_prog_present);
    assert(rc0_u.right == 1023U);
 
    uint32_t ppp_term[3] = { 0 };
@@ -769,9 +957,11 @@ int main(void)
    uint64_t ps_entry[2] = { 0 };
    pvr_volcanic_pack_pixel_shader_table_entry(PVR_DEV_ADDR(UINT64_C(0x1000)),
                                               PVR_DEV_ADDR(UINT64_C(0x2000)),
+                                              PVR_DEV_ADDR(0U),
                                               8U,
                                               4U,
                                               128U,
+                                              6U,
                                               ps_entry);
    struct VOLCANIC_TA_PIXEL_SHADER_TABLE_ENTRY0 pse0 =
       pvr_csb_unpack(&ps_entry[0], TA_PIXEL_SHADER_TABLE_ENTRY0);
@@ -779,8 +969,121 @@ int main(void)
       pvr_csb_unpack(&ps_entry[1], TA_PIXEL_SHADER_TABLE_ENTRY1);
    assert(pse0.pds_shader_base.addr == UINT64_C(0x1000));
    assert(pse0.pds_tex_unicode_base.addr == UINT64_C(0x2000));
-   assert(pse1.entry_valid_flag && pse1.pds_data_size == 2U &&
-          pse1.pds_temp_size == 2U && pse1.usc_unified_size == 2U);
+   assert((ps_entry[0] & UINT64_C(0xffffffff)) == (UINT64_C(0x1000) >> 4));
+   assert(((ps_entry[0] >> 28) & UINT64_C(0xfffffff)) == (UINT64_C(0x2000) >> 4));
+   assert((ps_entry[0] >> 56) == 0ULL);
+   assert(pse1.prim_pack_en && !pse1.disable_tri_merge);
+   assert(pse1.usc_unified_size == 2U && pse1.usc_common_size == 1U);
+   assert(pse1.pds_coeff_data_size == 1U && pse1.pds_data_size == 2U);
+   assert(pse1.pds_coeff_code_base.addr == 0ULL);
+
+   struct pvr_volcanic_ppp_single_vp_info ppp_notex_info = ppp_info;
+   ppp_notex_info.pds_data_addr = PVR_DEV_ADDR(0U);
+   ppp_notex_info.point_line_width = 15U;
+   ppp_notex_info.vtxsize = 4U;
+   ppp_notex_info.psprite_size_pres = false;
+   ppp_notex_info.pres_prim_id_mode = false;
+   ppp_notex_info.flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_1;
+   uint32_t ppp_notex_words[23] = { 0 };
+   uint32_t ppp_notex_len = pvr_volcanic_pack_ppp_single_viewport_state(
+      &ppp_notex_info, ppp_notex_words, ARRAY_SIZE(ppp_notex_words));
+   assert(ppp_notex_len == 22U);
+   assert(ppp_notex_words[0] == 0x00ff0d07U); /* pres_pds_data_addr == 0 */
+   assert(ppp_notex_words[2] == 0x002e0f00U); /* pointlinewidth = 15 (1.0*16-1) */
+   assert(ppp_notex_words[14] == 0x04010000U); /* vtxsize=4, rhw=1, psprite=0 */
+   assert(ppp_notex_words[18] == 0x000106a0U); /* pres_prim_id=0, flatshade_vtx=VTX1 */
+
+   /* Stencil disabled: pres_ispctl_fb=0, ISPB omitted -> 21 dw, 0x00ff0d03. */
+   struct pvr_volcanic_ppp_single_vp_info ppp_nostencil_info = ppp_notex_info;
+   ppp_nostencil_info.stencil_test_enable = false;
+   uint32_t ppp_nostencil_words[23] = { 0 };
+   uint32_t ppp_nostencil_len = pvr_volcanic_pack_ppp_single_viewport_state(
+      &ppp_nostencil_info, ppp_nostencil_words, ARRAY_SIZE(ppp_nostencil_words));
+   assert(ppp_nostencil_len == 21U);
+   assert(ppp_nostencil_words[0] == 0x00ff0d03U);
+   assert(ppp_nostencil_words[1] == 0x20010000U);
+   assert(ppp_nostencil_words[2] == 0x002e0f00U);
+   /* PPP[3] is now FSR (shader_table_index=42, 2PX/1PX), not ISPB 0x0e00ffff. */
+   assert(ppp_nostencil_words[3] != 0x0e00ffffU);
+   assert(ppp_nostencil_words[13] == 0x04010000U);
+   assert(ppp_nostencil_words[17] == 0x000106a0U);
+
+   /* omit_stream_out_program drops STREAM_OUT1/2: 19 dw, hdr 0x007f0d03. */
+   struct pvr_volcanic_ppp_single_vp_info ppp_noso_info = ppp_nostencil_info;
+   ppp_noso_info.omit_stream_out_program = true;
+   uint32_t ppp_noso_words[23] = { 0 };
+   uint32_t ppp_noso_len = pvr_volcanic_pack_ppp_single_viewport_state(
+      &ppp_noso_info, ppp_noso_words, ARRAY_SIZE(ppp_noso_words));
+   assert(ppp_noso_len == 19U);
+   assert(ppp_noso_words[0] == 0x007f0d03U);
+
+   const struct pvr_volcanic_dce_shader_info dce_tri4 = {
+      .stage = VOLCANIC_DCE_SHADER_STAGE_VERTEX,
+      .present = true,
+      .max_instances = 64U,
+      .flatshade_ctrl = VOLCANIC_DCE_FLATSHADE_CTRL_DEFAULT,
+      .vertex_output_stride = 1U,
+      .output_size = 4U,
+      .input_size = 1U,
+      .cam_vertex_count = 0U,
+      .cam_size = 0U,
+   };
+   uint64_t dce_tri4_qws[3] = { 0 };
+   pvr_volcanic_pack_dce_shader_state(&dce_tri4, dce_tri4_qws);
+   assert(dce_tri4_qws[0] == UINT64_C(0x04027e0008200000));
+
+   uint64_t ps_entry_notex[2] = { 0 };
+   pvr_volcanic_pack_pixel_shader_table_entry(PVR_DEV_ADDR(UINT64_C(0x1280)),
+                                              PVR_DEV_ADDR(0U),
+                                              PVR_DEV_ADDR(0U),
+                                              0U,
+                                              0U,
+                                              0U,
+                                              0U,
+                                              ps_entry_notex);
+   assert(ps_entry_notex[0] == UINT64_C(0x128));
+   assert(ps_entry_notex[1] == UINT64_C(0x100));
+
+   uint64_t pds_bgnd[3] = { 0 };
+   pvr_volcanic_pack_pds_bgnd(0x200ULL, 0x400ULL, 0x300ULL, 64U, 0U, 3U, pds_bgnd);
+   assert(pds_bgnd[0] == (UINT64_C(0x200) | (UINT64_C(0x400) << 32)));
+   assert(pds_bgnd[1] == UINT64_C(0x300));
+   assert((pds_bgnd[2] & 0x7fULL) == 1ULL);
+   assert(((pds_bgnd[2] >> 17) & 0x3ffULL) == 0ULL);
+   assert(((pds_bgnd[2] >> 27) & 0x1fULL) == 1ULL);
+
+   /* Inline-LIMM BGND clear: 9-dw combined shader blob in [31:0], zero tex/uniform PDS. */
+   uint64_t pds_bgnd_inline[3] = { 0 };
+   pvr_volcanic_pack_pds_bgnd(0x1180ULL, 0ULL, 0ULL, 0U, 0U, 0U, pds_bgnd_inline);
+   assert(pds_bgnd_inline[0] == UINT64_C(0x1180));
+   assert(pds_bgnd_inline[1] == 0ULL);
+   assert(pds_bgnd_inline[2] == 0ULL);
+
+   struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
+   pvr_volcanic_emit_fragment_pds(PVR_DEV_ADDR(0x1080ULL), 2U, false, &bgnd_pds);
+   assert(bgnd_pds.data_size_dw == 3U && bgnd_pds.code_size_dw == 1U);
+   uint32_t bgnd_blob[9] = { 0 };
+   bgnd_blob[0] = bgnd_pds.data[0];
+   bgnd_blob[1] = bgnd_pds.data[1];
+   bgnd_blob[2] = bgnd_pds.data[2];
+   bgnd_blob[8] = bgnd_pds.code[0];
+   assert(bgnd_blob[0] == (0x1080U >> 2) && bgnd_blob[1] == 2U &&
+          bgnd_blob[2] == 0U && bgnd_blob[8] == 0xf4001002U);
+
+   /* Draw-call fragment-primary blob uses DOUTU_SRC1=0 (bgnd keeps 0). */
+   {
+      struct pvr_volcanic_compute_pds_prog fs_pds = { 0 };
+      pvr_volcanic_emit_fragment_pds(
+         PVR_DEV_ADDR(0x1080ULL), 5U, false, &fs_pds);
+      uint32_t fs_blob[9] = { 0 };
+      fs_blob[0] = fs_pds.data[0];
+      fs_blob[1] = fs_pds.data[1];
+      fs_blob[2] = 0U;
+      fs_blob[8] = fs_pds.code[0];
+      assert(fs_blob[2] == 0U);
+      assert(fs_blob[0] == (0x1080U >> 2) && fs_blob[1] == 6U &&
+             fs_blob[8] == 0xf4001002U);
+   }
 
    /* 8. Verified Volcanic CR offsets & bitfields (Stage G2 kernel 92f54631e + FreeCS). */
    assert(VOLCANIC_CR_CORE_ID_OFFSET == 0x0020U);
@@ -927,6 +1230,417 @@ int main(void)
    assert(bct.border_colour_table_address.addr == UINT64_C(0x8000001000));
    assert(cs_base.addr.addr == UINT64_C(0x8000020000));
    assert(ctx_base.addr.addr == UINT64_C(0x8000030000));
+
+   /* 10. Verified Volcanic KMD_STREAM GEOM (44B) & FRAG (380B) packers on 71.2.2448.1212. */
+   const struct pvr_volcanic_kmd_geom_stream_info ginfo = {
+      .vdm_ctrl_stream_base =
+         UINT64_C(0x0001000000000000) | UINT64_C(0x8000050000),
+      .border_color_table_addr = PVR_DEV_ADDR(UINT64_C(0x8000001000)),
+      .ppp_ctrl = 0x202U,
+      .te_psg = 0x20001U,
+   };
+   uint8_t geom_buf[128] = { 0 };
+   uint32_t geom_len = pvr_volcanic_pack_kmd_geom_stream(
+      &dev_info, &ginfo, geom_buf, sizeof(geom_buf));
+   assert(geom_len == 44U);
+   assert(pvr_csb_unpack((uint64_t *)&geom_buf[0], KMD_STREAM_HDR).length ==
+          44U);
+   uint64_t packed_vdm_base = 0ULL;
+   memcpy(&packed_vdm_base, &geom_buf[8], sizeof(packed_vdm_base));
+   assert(packed_vdm_base == ginfo.vdm_ctrl_stream_base);
+
+   struct pvr_volcanic_kmd_frag_stream_info finfo = {
+      .isp_scissor_base = PVR_DEV_ADDR(UINT64_C(0x8000060000)),
+      .isp_dbias_base = PVR_DEV_ADDR(UINT64_C(0x8000070000)),
+      .border_color_table_addr = PVR_DEV_ADDR(UINT64_C(0x8000001000)),
+      .usc_pixel_output_ctrl = 0x1U,
+      .isp_bgobjdepth = 0x3f800000U,
+      .isp_bgobjvals = 0x300U,
+      .isp_aa = 0U,
+      .isp_xtp_pipe_enable = 0x1U,
+      .isp_ctl = 0x00107500U,
+      .event_pixel_pds_info = 0x201U,
+      .event_pixel_pds_data = 0x400U,
+   };
+   memcpy(finfo.pbe_word[0], pbe_lin_rw, sizeof(pbe_lin_rw));
+   memcpy(finfo.pds_bgnd, pds_bgnd, sizeof(pds_bgnd));
+   uint8_t frag_buf[416] = { 0 };
+   uint32_t frag_len = pvr_volcanic_pack_kmd_frag_stream(
+      &dev_info, &finfo, frag_buf, sizeof(frag_buf));
+   assert(frag_len == 380U);
+   assert(pvr_csb_unpack((uint64_t *)&frag_buf[0], KMD_STREAM_HDR).length ==
+          380U);
+   uint64_t packed_scissor_base = 0ULL, packed_dbias_base = 0ULL;
+   memcpy(&packed_scissor_base, &frag_buf[8], sizeof(packed_scissor_base));
+   memcpy(&packed_dbias_base, &frag_buf[16], sizeof(packed_dbias_base));
+   assert(packed_scissor_base == UINT64_C(0x8000060000));
+   assert(packed_dbias_base == UINT64_C(0x8000070000));
+
+   /* 11. Volcanic HWRT dataset sizing: 16 B/entry TPC + aligned rgn headers
+    * (mirrors pvr_volcanic_pass.c: aligned_tiles = ALIGN_POT(num_tiles, 4),
+    * max_tiles_pow2 = next_pow2(max(aligned)), tpc = pow2^2 * 16,
+    * rgn = ALIGN(aligned^2 * 4, 64)).
+    * 256x256 (8x8 tiles) -> TPC 1024 B, rgn 256 B, rgn_header_size 4 dw.
+    * 512x512 (16x16 tiles) -> TPC 4096 B, rgn 1024 B.
+    */
+   assert(ALIGN_POT(8U, 4U) == 8U && ALIGN_POT(16U, 4U) == 16U);
+   assert(util_next_power_of_two64(8U) == 8U);
+   assert(util_next_power_of_two64(16U) == 16U);
+   {
+      const uint64_t tpc_256 = util_next_power_of_two64(8U) *
+                               util_next_power_of_two64(8U) * 16U;
+      const uint64_t tpc_512 = util_next_power_of_two64(16U) *
+                               util_next_power_of_two64(16U) * 16U;
+      assert(tpc_256 == 1024U && tpc_512 == 4096U);
+      const uint64_t rgn_256 =
+         ALIGN_POT((uint64_t)8U * 8U * 4U, 64U);
+      const uint64_t rgn_512 =
+         ALIGN_POT((uint64_t)16U * 16U * 4U, 64U);
+      assert(rgn_256 == 256U && rgn_512 == 1024U);
+      assert((8U / 4U) * (8U / 4U) == 4U);
+   }
+
+   /* ISP pixel-merge coefficients for 256x256: lower/upper/scale bit-patterns
+    * (scale = (16 * 256) / uif(0x3fbb67b2) = 0x452ed9e8). */
+   uint32_t merge[6];
+   volcanic_isp_merge_fill(256U, 256U, merge);
+   assert(merge[0] == 0x3a89309cU && merge[1] == 0x3a89309cU);
+   assert(merge[2] == 0x3bddb3d9U && merge[3] == 0x3bddb3d9U);
+   assert(merge[4] == 0x452ed9e8U && merge[5] == 0x452ed9e8U);
+
+   /* G4-B Packet 47 goldens: VBO DDMAD, DOUTI coeff, PSTBL, PPP VARYING0. */
+   {
+      struct pvr_volcanic_compute_pds_prog vbo32 = { 0 };
+      const struct pvr_volcanic_vertex_vbo_info v32 = {
+         .buffer_addr = PVR_DEV_ADDR(UINT64_C(0x123456780)),
+         .stride = 32U,
+         .usc_exec_offset = PVR_DEV_ADDR(UINT64_C(0x400)),
+         .usc_temps = 3U,
+      };
+      pvr_volcanic_emit_vertex_pds_vbo(&v32, &vbo32);
+      assert(vbo32.code_size_dw == 2U);
+      assert(vbo32.code[0] == 0x00400194U && vbo32.code[1] == 0xfc00282aU);
+      assert(vbo32.data_size_dw == 8U && vbo32.temps_used == 2U);
+      assert(vbo32.data[0] == 0x20U && vbo32.data[1] == 0U);
+      assert(vbo32.data[2] == 0x23456780U && vbo32.data[3] == 0x1U);
+      assert(vbo32.data[4] == 0x80000008U && vbo32.data[5] == 0U);
+      assert(vbo32.data[6] == (0x400U >> 2) && vbo32.data[7] == 4U);
+
+      const struct pvr_volcanic_dce_shader_info ss32 = {
+         .stage = VOLCANIC_DCE_SHADER_STAGE_VERTEX,
+         .present = true,
+         .max_instances = 64U,
+         .flatshade_ctrl = VOLCANIC_DCE_FLATSHADE_CTRL_DEFAULT,
+         .vertex_output_stride = 1U,
+         .output_size = 8U,
+         .input_size = 8U,
+         .usc_unified_size = 4U,
+         .pds_data_size = 3U,
+         .pds_temp_size = 1U,
+         .pds_code_addr = PVR_DEV_ADDR(UINT64_C(0x510)),
+      };
+      uint64_t ss32_qws[3] = { 0 };
+      pvr_volcanic_pack_dce_shader_state(&ss32, ss32_qws);
+      assert(ss32_qws[1] == (UINT64_C(0x0100000610000000) |
+                             (UINT64_C(0x510) >> 4)));
+   }
+   {
+      struct pvr_volcanic_compute_pds_prog vbo40 = { 0 };
+      const struct pvr_volcanic_vertex_vbo_info v40 = {
+         .buffer_addr = PVR_DEV_ADDR(UINT64_C(0x123456780)),
+         .stride = 40U,
+         .usc_exec_offset = PVR_DEV_ADDR(UINT64_C(0x400)),
+         .usc_temps = 3U,
+      };
+      pvr_volcanic_emit_vertex_pds_vbo(&v40, &vbo40);
+      assert(vbo40.code_size_dw == 3U);
+      assert(vbo40.code[0] == 0x00400194U && vbo40.code[1] == 0x00400296U &&
+             vbo40.code[2] == 0xfc00283aU);
+      assert(vbo40.data_size_dw == 14U && vbo40.temps_used == 2U);
+      assert(vbo40.data[0] == 0x28U && vbo40.data[1] == 0U);
+      assert(vbo40.data[2] == 0x23456780U && vbo40.data[3] == 0x1U);
+      assert(vbo40.data[4] == 0x00000008U && vbo40.data[5] == 0U);
+      assert(vbo40.data[6] == 0x234567a0U && vbo40.data[7] == 0x1U);
+      assert(vbo40.data[8] == 0x80010002U && vbo40.data[9] == 0U);
+      assert(vbo40.data[10] == (0x400U >> 2) && vbo40.data[11] == 4U);
+      assert(vbo40.data[12] == 0U && vbo40.data[13] == 0U);
+
+      const struct pvr_volcanic_dce_shader_info ss40 = {
+         .stage = VOLCANIC_DCE_SHADER_STAGE_VERTEX,
+         .present = true,
+         .max_instances = 64U,
+         .flatshade_ctrl = VOLCANIC_DCE_FLATSHADE_CTRL_DEFAULT,
+         .vertex_output_stride = 1U,
+         .output_size = 10U,
+         .input_size = 10U,
+         .usc_unified_size = 5U,
+         .pds_data_size = 4U,
+         .pds_temp_size = 1U,
+         .pds_code_addr = PVR_DEV_ADDR(UINT64_C(0x520)),
+      };
+      uint64_t ss40_qws[3] = { 0 };
+      pvr_volcanic_pack_dce_shader_state(&ss40, ss40_qws);
+      assert(ss40_qws[1] == (UINT64_C(0x0140000810000000) |
+                             (UINT64_C(0x520) >> 4)));
+   }
+   {
+      struct pvr_volcanic_compute_pds_prog c4np = { 0 };
+      for (unsigned n = 1; n <= 64; n++) {
+         struct pvr_volcanic_coeff_pds_info info = { .npc = n };
+         pvr_volcanic_emit_coeff_pds(&info, &c4np);
+         unsigned last = c4np.code_size_dw - 1;
+         assert(last == (n - 1) / 4);
+         assert(((c4np.data[2 * last] >> 18) & 3) == (n - 1) % 4);
+         assert(c4np.data[2 * last + 1] >> 31);
+      }
+      const struct pvr_volcanic_coeff_pds_info mixed = {
+         .emit_z = true, .emit_w = true, .smooth = 2, .flat = 1, .npc = 2, .flat_vertex = 1,
+      };
+      pvr_volcanic_emit_coeff_pds(&mixed, &c4np);
+      assert(c4np.code_size_dw == 5);
+      assert(c4np.data[0] == 0x03000202 && c4np.data[2] == 0x03000000);
+      assert(c4np.data[4] == 0x03050404 && c4np.data[6] == 0x01000808);
+      assert(c4np.data[8] == 0x03040a0a && c4np.data[9] == 0x81400000);
+      const struct pvr_volcanic_coeff_pds_info c4n = { .npc = 4U };
+      pvr_volcanic_emit_coeff_pds(&c4n, &c4np);
+      assert(c4np.code_size_dw == 1U && c4np.code[0] == 0xf4000004U);
+      assert(c4np.data_size_dw == 4U && c4np.temps_used == 0U);
+      assert(c4np.data[0] == 0x030c0202U && c4np.data[1] == 0x80000000U);
+      assert(c4np.data[2] == 0U && c4np.data[3] == 0U);
+
+      struct pvr_volcanic_compute_pds_prog c4p = { 0 };
+      const struct pvr_volcanic_coeff_pds_info c4 = { .smooth = 4U };
+      pvr_volcanic_emit_coeff_pds(&c4, &c4p);
+      assert(c4p.code[0] == 0xf4000004U);
+      assert(c4p.data[0] == 0x030d0202U && c4p.data[1] == 0x80000000U);
+
+      struct pvr_volcanic_compute_pds_prog c6np = { 0 };
+      const struct pvr_volcanic_coeff_pds_info c6n = { .npc = 6U };
+      pvr_volcanic_emit_coeff_pds(&c6n, &c6np);
+      assert(c6np.code_size_dw == 2U);
+      assert(c6np.code[0] == 0xf0000004U && c6np.code[1] == 0xf400080cU);
+      assert(c6np.data_size_dw == 4U && c6np.temps_used == 0U);
+      assert(c6np.data[0] == 0x030c0202U && c6np.data[1] == 0U);
+      assert(c6np.data[2] == 0x03040a0aU && c6np.data[3] == 0x81000000U);
+
+      struct pvr_volcanic_compute_pds_prog c6p = { 0 };
+      const struct pvr_volcanic_coeff_pds_info c6 = { .smooth = 6U };
+      pvr_volcanic_emit_coeff_pds(&c6, &c6p);
+      assert(c6p.code[0] == 0xf0000004U && c6p.code[1] == 0xf400080cU);
+      assert(c6p.data[0] == 0x030d0202U && c6p.data[1] == 0U);
+      assert(c6p.data[2] == 0x03050a0aU && c6p.data[3] == 0x81000000U);
+
+      /* Perspective FITRP with W emitted at cf0..2 (Zink C2_QUAD: 5 varyings). */
+      struct pvr_volcanic_compute_pds_prog c5w = { 0 };
+      const struct pvr_volcanic_coeff_pds_info c5wi = {
+         .smooth = 5U,
+         .emit_w = true,
+      };
+      pvr_volcanic_emit_coeff_pds(&c5wi, &c5w);
+      assert(c5w.code_size_dw == 3U);
+      assert(c5w.code[0] == 0xf0000004U &&
+             c5w.code[1] == 0xf000080cU &&
+             c5w.code[2] == 0xf4001014U);
+      assert(c5w.data_size_dw == 8U && c5w.temps_used == 0U);
+      assert(c5w.data[0] == 0x03000000U && c5w.data[1] == 0x00000000U);
+      assert(c5w.data[2] == 0x030d0202U && c5w.data[3] == 0x00400000U);
+      assert(c5w.data[4] == 0x03010a0aU && c5w.data[5] == 0x81400000U);
+   }
+   {
+      uint64_t e_b1[2] = { 0 };
+      pvr_volcanic_pack_pixel_shader_table_entry(
+         PVR_DEV_ADDR(UINT64_C(0x1000)),
+         PVR_DEV_ADDR(0U),
+         PVR_DEV_ADDR(UINT64_C(0x3400)),
+         0U, 4U, 0U, 12U, e_b1);
+      assert((uint32_t)e_b1[1] == 0x00400500U);
+      assert(((e_b1[1] >> 36) & UINT64_C(0xfffffff)) == (UINT64_C(0x3400) >> 4));
+      struct VOLCANIC_TA_PIXEL_SHADER_TABLE_ENTRY1 u_b1 =
+         pvr_csb_unpack(&e_b1[1], TA_PIXEL_SHADER_TABLE_ENTRY1);
+      assert(u_b1.pds_coeff_data_size == 1U && u_b1.usc_common_size == 1U &&
+             u_b1.prim_pack_en && !u_b1.disable_tri_merge);
+
+      uint64_t e_b2[2] = { 0 };
+      pvr_volcanic_pack_pixel_shader_table_entry(
+         PVR_DEV_ADDR(UINT64_C(0x1000)),
+         PVR_DEV_ADDR(UINT64_C(0x2080)),
+         PVR_DEV_ADDR(UINT64_C(0x3400)),
+         4U, 4U, 48U, 18U, e_b2);
+      assert((uint32_t)e_b2[1] == 0x08400901U);
+      assert(((e_b2[0] >> 28) & UINT64_C(0xfffffff)) == (UINT64_C(0x2080) >> 4));
+      struct VOLCANIC_TA_PIXEL_SHADER_TABLE_ENTRY1 u_b2 =
+         pvr_csb_unpack(&e_b2[1], TA_PIXEL_SHADER_TABLE_ENTRY1);
+      assert(u_b2.usc_common_size == 2U && u_b2.usc_unified_size == 1U);
+      assert(u_b2.pds_data_size == 1U && u_b2.pds_coeff_data_size == 1U);
+      assert(u_b2.pds_coeff_code_base.addr == UINT64_C(0x3400));
+   }
+   {
+      assert(pvr_volcanic_pack_pds_inst_douti(false, true, 0U, 0U) == 0xf4000004U);
+      assert(pvr_volcanic_pack_pds_inst_douti(false, false, 0U, 0U) == 0xf0000004U);
+      assert(pvr_volcanic_pack_pds_inst_douti(false, true, 1U, 1U) == 0xf400080cU);
+   }
+   {
+      struct pvr_volcanic_ppp_single_vp_info p_smooth = ppp_info;
+      p_smooth.vtxsize = 8U;
+      p_smooth.f32_linear = 4U;
+      p_smooth.f32_npc = 0U;
+      p_smooth.f32_flat = 0U;
+      uint32_t w_smooth[23] = { 0 };
+      assert(pvr_volcanic_pack_ppp_single_viewport_state(
+                &p_smooth, w_smooth, ARRAY_SIZE(w_smooth)) == 23U);
+      assert(w_smooth[15] == 0x08010000U);
+      assert(w_smooth[16] == 0x00000004U);
+
+      struct pvr_volcanic_ppp_single_vp_info p_npc = ppp_info;
+      p_npc.vtxsize = 8U;
+      p_npc.f32_linear = 0U;
+      p_npc.f32_npc = 4U;
+      p_npc.f32_flat = 0U;
+      uint32_t w_npc[23] = { 0 };
+      assert(pvr_volcanic_pack_ppp_single_viewport_state(
+                &p_npc, w_npc, ARRAY_SIZE(w_npc)) == 23U);
+      assert(w_npc[15] == 0x08010000U);
+      assert(w_npc[16] == 0x00040000U);
+   }
+
+   /* DCE stage=4 secondary SH upload: BIT(50) (stage_aux_flag) selects
+    * VS secondary (0 -> 0x0480_0000_0800_0000) vs DDM/TES/GS secondary
+    * (1 -> 0x0484_0000_0800_0000). */
+   {
+      uint64_t qws[3] = { 0 };
+      const struct pvr_volcanic_dce_shader_info vs_sec = {
+         .stage = VOLCANIC_DCE_SHADER_STAGE_DDM_SECONDARY,
+         .stage_aux_flag = false,
+         .present = false,
+         .vertex_output_stride = 1U,
+         .usc_common_size = 1U, /* DIV_ROUND_UP(16, 64) */
+         .pds_data_size = 1U,   /* DIV_ROUND_UP(4, 4) */
+         .pds_temp_size = 0U,
+         .pds_code_addr = PVR_DEV_ADDR(UINT64_C(0x1000)),
+         .pds_data_addr = PVR_DEV_ADDR(UINT64_C(0x2000)),
+      };
+      pvr_volcanic_pack_dce_shader_state(&vs_sec, qws);
+      assert(qws[0] == 0x0480000008000000ULL);
+      assert((qws[0] & (UINT64_C(1) << 50)) == 0ULL);
+      assert(qws[1] == 0x0001000200000100ULL);
+      assert(qws[2] == 0x0000000000002000ULL);
+
+      struct pvr_volcanic_dce_shader_info ddm_sec = vs_sec;
+      ddm_sec.stage_aux_flag = true;
+      pvr_volcanic_pack_dce_shader_state(&ddm_sec, qws);
+      assert(qws[0] == 0x0484000008000000ULL);
+      assert(qws[1] == 0x0001000200000100ULL);
+      assert(qws[2] == 0x0000000000002000ULL);
+   }
+
+   /* Packet 55 §2.5-§2.6: multi-VBO DDMAD (N=1, N=2, N=3). */
+   {
+      struct pvr_volcanic_vertex_pds_info vs = { .usc_temps = 2 };
+      const struct pvr_volcanic_vertex_vbo_dma one = {
+         .buffer_addr = PVR_DEV_ADDR(UINT64_C(0x8000)),
+         .stride = 32U,
+         .copy_dwords = 8U,
+         .dst_vi_offset = 0U,
+         .instanced = false,
+      };
+      struct pvr_volcanic_compute_pds_prog p1 = { 0 };
+      pvr_volcanic_emit_vertex_pds_vbo_multi(
+         &one, 1U, &vs, 0, 0, &p1);
+      assert(p1.code_size_dw == 2U && p1.temps_used == 2U);
+      /* §2.6: q_base=1, d_stride=1: DDMAD(1,0,1,2), DOUTU(0,3). */
+      assert(p1.code[0] == 0x00500194U);
+      assert(p1.code[1] == 0xfc00202aU);
+      assert(p1.data[0] == 0U && p1.data[1] == 32U);
+      assert(p1.data[2 * 1 + 0] == 0x8000U && p1.data[2 * 1 + 1] == 0U);
+      assert(p1.data[2 * 2 + 0] == (0x80000000U | 8U));
+      assert(p1.data_size_dw == 8U);
+
+      const struct pvr_volcanic_vertex_vbo_dma two[2] = {
+         { .buffer_addr = PVR_DEV_ADDR(UINT64_C(0x8000)),
+           .stride = 32U, .copy_dwords = 8U, .dst_vi_offset = 0U,
+           .instanced = false },
+         { .buffer_addr = PVR_DEV_ADDR(UINT64_C(0x9000)),
+           .stride = 16U, .copy_dwords = 4U, .dst_vi_offset = 8U,
+           .instanced = true },
+      };
+      struct pvr_volcanic_compute_pds_prog p2 = { 0 };
+      pvr_volcanic_emit_vertex_pds_vbo_multi(
+         two, 2U, &vs, 0, 0, &p2);
+      assert(p2.code_size_dw == 3U && p2.temps_used == 2U);
+      /* §2.6: q_base=2: DDMAD(1,0,2,3), DDMAD(2,1,4,5), DOUTU(0,6). */
+      assert(p2.code[0] == 0x00500215U);
+      assert(p2.code[1] == 0x00608317U);
+      assert(p2.code[2] == 0xfc002042U);
+      assert(p2.data[2 * 5 + 0] == (0x80000000U | (8U << 13) | 4U));
+      assert(p1.data[2 * 2 + 0] == (0x80000000U | 8U)); /* N=1 last bit */
+      assert(p2.data[2 * 3 + 0] == (0U | 8U));          /* N=2 first: last=0 */
+
+      const struct pvr_volcanic_vertex_vbo_dma three[3] = {
+         { .buffer_addr = PVR_DEV_ADDR(UINT64_C(0x8000)),
+           .stride = 32U, .copy_dwords = 4U, .dst_vi_offset = 0U,
+           .instanced = false },
+         { .buffer_addr = PVR_DEV_ADDR(UINT64_C(0x9000)),
+           .stride = 16U, .copy_dwords = 4U, .dst_vi_offset = 4U,
+           .instanced = false },
+         { .buffer_addr = PVR_DEV_ADDR(UINT64_C(0xa000)),
+           .stride = 8U, .copy_dwords = 2U, .dst_vi_offset = 8U,
+           .instanced = true },
+      };
+      struct pvr_volcanic_compute_pds_prog p3 = { 0 };
+      pvr_volcanic_emit_vertex_pds_vbo_multi(
+         three, 3U, &vs, 0, 0, &p3);
+      assert(p3.code_size_dw == 4U && p3.temps_used == 2U);
+      assert(p3.data[2 * 7 + 0] ==
+             (0x80000000U | (8U << 13) | 2U)); /* final last=1 */
+      struct pvr_volcanic_vertex_vbo_dma sixteen[16];
+      for (unsigned i = 0; i < 16; i++) {
+         sixteen[i] = one;
+         sixteen[i].copy_dwords = 1;
+         sixteen[i].dst_vi_offset = 2 + i;
+         sixteen[i].buffer_addr.addr += 4 * i;
+      }
+      vs.has_base_vertex = true;
+      vs.base_vertex_reg = 1;
+      vs.has_vertex_id = true;
+      pvr_volcanic_emit_vertex_pds_vbo_multi(sixteen, 16, &vs, (uint32_t)-5, 9, &p3);
+      assert(p3.code_size_dw == 19 && p3.data_size_dw == 88);
+      assert(p3.data[78] == sixteen[15].buffer_addr.addr);
+      assert(p3.data[80] == ((17U << 13) | 1));
+      assert(p3.data[84] == (uint32_t)-5 && p3.data[85] == 9);
+      assert(p3.data[86] == 1 && p3.data[87] == (0x80000000U | 2));
+
+   }
+
+   /* Packet 54 §2.3: PASSTYPE_TRANSLUCENT + disable_tri_merge via _ex. */
+   {
+      uint64_t e_tr[2] = { 0 };
+      pvr_volcanic_pack_pixel_shader_table_entry_ex(
+         PVR_DEV_ADDR(UINT64_C(0x1000)),
+         PVR_DEV_ADDR(0U),
+         PVR_DEV_ADDR(0U),
+         0U, 0U, 0U, 0U, true, e_tr);
+      struct VOLCANIC_TA_PIXEL_SHADER_TABLE_ENTRY1 u_tr =
+         pvr_csb_unpack(&e_tr[1], TA_PIXEL_SHADER_TABLE_ENTRY1);
+      assert(u_tr.disable_tri_merge && u_tr.prim_pack_en);
+      struct pvr_volcanic_ppp_single_vp_info p_tr = ppp_info;
+      p_tr.passtype = VOLCANIC_TA_PASSTYPE_TRANSLUCENT;
+      uint32_t w_tr[23] = { 0 };
+      assert(pvr_volcanic_pack_ppp_single_viewport_state(
+                &p_tr, w_tr, ARRAY_SIZE(w_tr)) == 23U);
+      assert((w_tr[2] >> 25 & 7U) == VOLCANIC_TA_PASSTYPE_TRANSLUCENT);
+   }
+
+   /* Packet 54 §3.2: pvr_volcanic_pack_pds_bgnd with texunicode/texturedatas. */
+   {
+      uint64_t bgnd[3] = { 0 };
+      pvr_volcanic_pack_pds_bgnd(
+         0x1000ULL, 0x2000ULL, 0x3000ULL, 32U, 0U, 4U, bgnd);
+      assert((bgnd[0] & 0xffffffffULL) == 0x1000ULL);
+      assert(((bgnd[0] >> 32) & 0xffffffffULL) == 0x2000ULL);
+      assert((bgnd[1] & 0xffffffffULL) == 0x3000ULL);
+      assert((bgnd[2] & 0x3fULL) == 1ULL); /* unified = (32+63)>>6 */
+      assert(bgnd[2] != 0ULL);
+   }
 
    printf("PASS: pvr_volcanic_csbgen (CDM/DCE/PPP/CR/SOFT_RESET/ZLSv2/KMD_STREAM/TEXSTATE/PBESTATE/IPF)\n");
    return 0;

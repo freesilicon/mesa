@@ -15,7 +15,7 @@
 
 #define ROGUE_BIF_PM_FREELIST_BASE_ADDR_ALIGNSIZE 16U
 #define VOLCANIC_PM_FREELIST_BASE_ADDR_ALIGNSIZE 32U
-#define VOLCANIC_PM_FREELIST_STATE_SIZE 32U
+#define VOLCANIC_PM_FREELIST_HDR_SIZE 256U
 #define VOLCANIC_PM_FREELIST_MIN_HDR_ALIGN 256U
 
 /* FIXME: Is there a hardware define we can use instead? */
@@ -127,14 +127,14 @@ VkResult pvr_free_list_create(struct pvr_device *device,
    assert(align64(size, addr_alignment) == size);
 
    /* On Volcanic, Parameter Management stores a 32-byte indirect FreeListState
-    * header at byte offset 0 of the free list BO, followed by the 4-byte-per-page
-    * PFN array at offset >= 256 B (PVR_LAGUNA_FREELIST_PFN_OFFSET). Reserve that
-    * headroom so max-sized free lists (e.g. 65536 pages = 256 KiB) do not
-    * overflow the BO.
+    * header at byte offset 0 of the free list BO and reserves a 256-byte
+    * (0x100, two 128 B SLC cache lines) header region before the 4-byte-per-page
+    * PFN array. Reserve that header so max-sized free lists (e.g. 65536 pages =
+    * 256 KiB) do not overflow the BO.
     */
    bo_size = size;
    if (is_volcanic)
-      bo_size += align64(VOLCANIC_PM_FREELIST_STATE_SIZE, addr_alignment);
+      bo_size += align64(VOLCANIC_PM_FREELIST_HDR_SIZE, addr_alignment);
 
    free_list = vk_alloc(&device->vk.alloc,
                         sizeof(*free_list),

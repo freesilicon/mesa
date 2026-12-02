@@ -46,7 +46,8 @@
 #include "vk_util.h"
 #include "wsi_common.h"
 
-static void pvr_image_init_memlayout(struct pvr_image *image)
+static void pvr_image_init_memlayout(struct pvr_device *device,
+                                     struct pvr_image *image)
 {
    switch (image->vk.tiling) {
    default:
@@ -54,6 +55,11 @@ static void pvr_image_init_memlayout(struct pvr_image *image)
    case VK_IMAGE_TILING_OPTIMAL:
       if (image->vk.wsi_legacy_scanout ||
           vk_format_get_ycbcr_info(image->vk.format))
+         image->memlayout = PVR_MEMLAYOUT_LINEAR;
+      else if (device->pdevice->dev_info.ident.arch ==
+               PVR_DEVICE_ARCH_VOLCANIC &&
+               (image->vk.image_type == VK_IMAGE_TYPE_1D ||
+                image->vk.image_type == VK_IMAGE_TYPE_2D))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       else if (image->vk.image_type == VK_IMAGE_TYPE_3D)
          image->memlayout = PVR_MEMLAYOUT_3DTWIDDLED;
@@ -317,7 +323,7 @@ void pvr_image_init(struct pvr_device *device,
       assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
    }
 
-   pvr_image_init_memlayout(image);
+   pvr_image_init_memlayout(device, image);
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    pvr_image_setup_mip_levels(image);
 }

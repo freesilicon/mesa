@@ -117,4 +117,60 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     },
     suite : ['imagination', 'drm-shim'],
   )
+
+  vk_volcanic_3d_smoke = executable(
+    'vk_volcanic_3d_smoke',
+    files('vk_volcanic_3d_smoke.c'),
+    include_directories : [
+      inc_include,
+      inc_src,
+    ],
+    dependencies : [dep_dl],
+    c_args : [imagination_c_args, no_override_init_args],
+  )
+
+  test(
+    'vk_volcanic_3d_smoke',
+    vk_volcanic_3d_smoke,
+    args : ['--mode', 'both', '--require-binary'],
+    depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+    env : {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+    },
+    suite : ['imagination', 'drm-shim'],
+  )
+
+  test(
+    'vk_volcanic_3d_smoke_vbo',
+    vk_volcanic_3d_smoke,
+    args : ['--mode', 'vbo-color', '--require-binary'],
+    depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+    env : {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+    },
+    suite : ['imagination', 'drm-shim'],
+  )
+
+  test(
+    'vk_volcanic_3d_smoke_quad',
+    vk_volcanic_3d_smoke,
+    args : ['--mode', 'quad', '--require-binary'],
+    depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+    env : {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+    },
+    suite : ['imagination', 'drm-shim'],
+  )
 endif

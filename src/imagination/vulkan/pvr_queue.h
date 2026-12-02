@@ -36,6 +36,10 @@ struct pvr_queue {
    struct pvr_compute_ctx *query_ctx;
    struct pvr_transfer_ctx *transfer_ctx;
 
+   /* Volcanic jobs can use either the compute or render context. Chain their
+    * completion and submit waits until cross-engine barriers are lowered.
+    */
+   struct vk_sync *volcanic_wait_sync;
    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
 };

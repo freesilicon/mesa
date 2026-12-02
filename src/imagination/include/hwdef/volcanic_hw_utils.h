@@ -132,4 +132,24 @@ volcanic_get_cdm_context_resume_buffer_alignment(
                (uint32_t)VOLCANIC_LLS_CDM_CONTEXT_RESUME_BUFFER_ALIGNMENT);
 }
 
+/* Fill out[6] with the ISP pixel-merge coefficients for a width x height
+ * render target, in CMD3D +0x74 order: lower_x, lower_y, upper_x, upper_y,
+ * scale_x, scale_y. Reference FP32 constants 0x3e89309c (~0.267949),
+ * 0x3fddb3d9 (~1.732051), 0x3fbb67b2 (~1.464102).
+ */
+static inline void
+volcanic_isp_merge_fill(uint32_t width, uint32_t height, uint32_t out[6])
+{
+   const float merge_lower_const = uif(0x3e89309cU);
+   const float merge_upper_const = uif(0x3fddb3d9U);
+   const float merge_scale_const = uif(0x3fbb67b2U);
+
+   out[0] = fui(merge_lower_const / (float)width);
+   out[1] = fui(merge_lower_const / (float)height);
+   out[2] = fui(merge_upper_const / (float)width);
+   out[3] = fui(merge_upper_const / (float)height);
+   out[4] = fui((16.0f * (float)width) / merge_scale_const);
+   out[5] = fui((16.0f * (float)height) / merge_scale_const);
+}
+
 #endif /* VOLCANIC_HW_UTILS_H */

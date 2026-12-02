@@ -90,6 +90,8 @@ struct pvr_device {
 
    struct pvr_pds_upload pds_compute_fence_program;
    struct pvr_pds_upload pds_compute_empty_program;
+   struct pvr_pds_upload pds_volcanic_doutu_code;
+   struct pvr_suballoc_bo *usc_volcanic_nop_bo;
    struct pvr_suballoc_bo *usc_compute_wgid_coeff_bo;
    struct pvr_suballoc_bo *usc_compute_wgid_x_coeff_bo;
    struct pvr_bo *compute_local_mem_spill_bo;
@@ -115,6 +117,7 @@ struct pvr_device {
 
    struct pvr_suballocator suballoc_general;
    struct pvr_suballocator suballoc_pds;
+   struct pvr_suballocator suballoc_pds_indirect;
    struct pvr_suballocator suballoc_transfer;
    struct pvr_suballocator suballoc_usc;
    struct pvr_suballocator suballoc_vis_test;
@@ -168,6 +171,21 @@ struct pvr_device {
    struct pvr_bo *robustness_buffer;
 
    struct vk_sync *presignaled_sync;
+
+#define PVR_VOLCANIC_RT_CACHE_MAX 8U
+
+   struct {
+      simple_mtx_t mtx;
+      struct pvr_volcanic_rt_cache_entry {
+         struct pvr_rt_dataset *rt_dataset;
+         uint32_t width;
+         uint32_t height;
+         uint32_t samples;
+         uint32_t layers;
+      } entries[PVR_VOLCANIC_RT_CACHE_MAX];
+      struct pvr_rt_dataset *last_dump;
+      uint32_t count;
+   } volcanic_rt_cache;
 
    struct {
       struct pvr_bo *zero_bo;

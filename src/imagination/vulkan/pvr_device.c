@@ -588,10 +588,12 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
          while (i--) {
             VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
             pvr_unbind_memory(device, buffer->vma);
+            buffer->vk.device_address = 0;
          }
 
          return result;
       }
+      buffer->vk.device_address = buffer->dev_addr.addr;
    }
 
    return VK_SUCCESS;

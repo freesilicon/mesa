@@ -311,11 +311,29 @@ void pvr_winsys_helper_free_static_memory(
 
 static uint32_t get_doutu_sample_rate(void);
 
-static void pvr_setup_static_vdm_sync(uint8_t *const pds_ptr,
+static void pvr_setup_static_vdm_sync(bool is_volcanic,
+                                      uint8_t *const pds_ptr,
                                       uint64_t pds_sync_offset_in_bytes,
                                       uint8_t *const usc_ptr,
                                       uint64_t usc_sync_offset_in_bytes)
 {
+   if (is_volcanic) {
+      /* Volcanic static VDM sync layout in the >= 64 B PDS carveout at +0x00:
+       *   +0x00..+0x1f (pds_words[0..7]): 0 (DOUTU_SRC0 data -> USC +0x0000)
+       *   +0x20        (pds_words[8]):    0xF4001002 (VDM_SYNC DOUTU end=1)
+       *   USC +0x00:   { 0x4B24443A, 0x80003065, 0x8000031C }
+       *                (UVSW endtask ISA_EMI op=19 + CTRL.END)
+       */
+      uint32_t *usc_words = (uint32_t *)&usc_ptr[usc_sync_offset_in_bytes];
+      uint32_t *pds_words = (uint32_t *)&pds_ptr[pds_sync_offset_in_bytes];
+      usc_words[0] = 0x4b24443aU;
+      usc_words[1] = 0x80003065U;
+      usc_words[2] = 0x8000031cU;
+      memset(pds_words, 0, 0x40U);
+      pds_words[8] = 0xf4001002U;
+      return;
+   }
+
    struct pvr_pds_kickusc_program ppp_state_update_program = { 0 };
    const pco_precomp_data *precomp_data =
       (pco_precomp_data *)pco_usclib_common[VS_NOP_COMMON];
@@ -338,9 +356,17 @@ static void pvr_setup_static_vdm_sync(uint8_t *const pds_ptr,
 }
 
 static void
-pvr_setup_static_pixel_event_program(uint8_t *const pds_ptr,
+pvr_setup_static_pixel_event_program(bool is_volcanic,
+                                     uint8_t *const pds_ptr,
                                      uint64_t pds_eot_offset_in_bytes)
 {
+   if (is_volcanic) {
+      /* Canonical Volcanic EOT PDS code segment: DOUTU end=1 (0xF4001002). */
+      uint32_t *eot_words = (uint32_t *)&pds_ptr[pds_eot_offset_in_bytes];
+      eot_words[0] = 0xf4001002U;
+      return;
+   }
+
    struct pvr_pds_event_program pixel_event_program = { 0 };
 
    pvr_pds_generate_pixel_event(&pixel_event_program,
@@ -369,12 +395,23 @@ pvr_winsys_helper_fill_static_memory(struct pvr_winsys *const ws,
    if (result != VK_SUCCESS)
       goto err_pvr_srv_winsys_buffer_unmap_pds;
 
-   pvr_setup_static_vdm_sync(pds_vma->bo->map,
+   if (ws->is_volcanic) {
+      assert(pds_vma->heap->static_data_offsets.vdm_sync + 0x40U <=
+             pds_vma->heap->static_data_carveout_size);
+      assert(pds_vma->heap->static_data_offsets.eot >=
+             pds_vma->heap->static_data_offsets.vdm_sync + 0x40U);
+      assert(usc_vma->heap->static_data_offsets.vdm_sync + 12U <=
+             usc_vma->heap->static_data_carveout_size);
+   }
+
+   pvr_setup_static_vdm_sync(ws->is_volcanic,
+                             pds_vma->bo->map,
                              pds_vma->heap->static_data_offsets.vdm_sync,
                              usc_vma->bo->map,
                              usc_vma->heap->static_data_offsets.vdm_sync);
 
-   pvr_setup_static_pixel_event_program(pds_vma->bo->map,
+   pvr_setup_static_pixel_event_program(ws->is_volcanic,
+                                        pds_vma->bo->map,
                                         pds_vma->heap->static_data_offsets.eot);
 
    pvr_setup_static_yuv_csc_table(

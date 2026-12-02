@@ -78,6 +78,32 @@
 
 static void pvr_drm_finish_heaps(struct pvr_drm_winsys *const drm_ws)
 {
+   if (drm_ws->texture_state_heap_present) {
+      if (!pvr_winsys_helper_winsys_heap_finish(
+             &drm_ws->texture_state_heap.base)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "Texture state heap in use, can't deinit");
+      }
+   }
+
+   if (drm_ws->vdm_dce_heap_present) {
+      if (!pvr_winsys_helper_winsys_heap_finish(&drm_ws->vdm_dce_heap.base)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "VDM DCE heap in use, can't deinit");
+      }
+   }
+
+   if (drm_ws->pds_indirect_heap_present) {
+      if (!pvr_winsys_helper_winsys_heap_finish(
+             &drm_ws->pds_indirect_heap.base)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "PDS indirect heap in use, can't deinit");
+      }
+   }
+
    if (!pvr_winsys_helper_winsys_heap_finish(
           &drm_ws->transfer_frag_heap.base)) {
       vk_errorf(NULL,
@@ -494,6 +520,21 @@ static void pvr_drm_winsys_get_heaps_info(struct pvr_winsys *ws,
       heaps->rgn_hdr_heap = &drm_ws->rgn_hdr_heap.base;
    else
       heaps->rgn_hdr_heap = &drm_ws->general_heap.base;
+
+   if (drm_ws->pds_indirect_heap_present)
+      heaps->pds_indirect_heap = &drm_ws->pds_indirect_heap.base;
+   else
+      heaps->pds_indirect_heap = NULL;
+
+   if (drm_ws->vdm_dce_heap_present)
+      heaps->vdm_dce_heap = &drm_ws->vdm_dce_heap.base;
+   else
+      heaps->vdm_dce_heap = NULL;
+
+   if (drm_ws->texture_state_heap_present)
+      heaps->texture_state_heap = &drm_ws->texture_state_heap.base;
+   else
+      heaps->texture_state_heap = NULL;
 }
 
 static const struct pvr_winsys_ops drm_winsys_ops = {
@@ -628,6 +669,9 @@ static VkResult pvr_drm_setup_heaps(struct pvr_drm_winsys *const drm_ws)
       [DRM_PVR_HEAP_RGNHDR] = &drm_ws->rgn_hdr_heap.base,
       [DRM_PVR_HEAP_VIS_TEST] = &drm_ws->vis_test_heap.base,
       [DRM_PVR_HEAP_TRANSFER_FRAG] = &drm_ws->transfer_frag_heap.base,
+      [DRM_PVR_HEAP_PDS_INDIRECT] = &drm_ws->pds_indirect_heap.base,
+      [DRM_PVR_HEAP_VDM_DCE] = &drm_ws->vdm_dce_heap.base,
+      [DRM_PVR_HEAP_TEXTURE_STATE] = &drm_ws->texture_state_heap.base,
    };
 
 /* PVR_HEAP_COUNT_MAX_SUPPORTED tracks the largest range that includes all
@@ -700,13 +744,33 @@ static VkResult pvr_drm_setup_heaps(struct pvr_drm_winsys *const drm_ws)
       const pvr_dev_addr_t base_addr = PVR_DEV_ADDR(array[i].base);
       const pvr_dev_addr_t vma_heap_begin_addr =
          PVR_DEV_ADDR_OFFSET(base_addr, static_data_descriptions[i].total_size);
+      /* PPP uses a 21-bit index in units of 16 bytes. Shader entries must
+       * stay in that window even when the kernel exposes a larger heap.
+       */
+      const uint64_t usable_size = i == DRM_PVR_HEAP_PDS_INDIRECT
+         ? MIN2(array[i].size, UINT64_C(1) << 25) : array[i].size;
       const uint64_t vma_heap_size =
-         array[i].size - static_data_descriptions[i].total_size;
+         usable_size - static_data_descriptions[i].total_size;
 
       /* Optional heaps */
       switch (i) {
       case DRM_PVR_HEAP_RGNHDR:
          drm_ws->rgn_hdr_heap_present = present;
+         if (!present)
+            continue;
+         break;
+      case DRM_PVR_HEAP_PDS_INDIRECT:
+         drm_ws->pds_indirect_heap_present = present;
+         if (!present)
+            continue;
+         break;
+      case DRM_PVR_HEAP_VDM_DCE:
+         drm_ws->vdm_dce_heap_present = present;
+         if (!present)
+            continue;
+         break;
+      case DRM_PVR_HEAP_TEXTURE_STATE:
+         drm_ws->texture_state_heap_present = present;
          if (!present)
             continue;
          break;
@@ -724,7 +788,7 @@ static VkResult pvr_drm_setup_heaps(struct pvr_drm_winsys *const drm_ws)
       }
 
       assert(base_addr.addr);
-      assert(static_data_descriptions[i].total_size <= array[i].size);
+      assert(static_data_descriptions[i].total_size <= usable_size);
 
       winsys_heaps[i]->ws = &drm_ws->base;
       winsys_heaps[i]->base_addr = base_addr;
@@ -770,6 +834,18 @@ err_pvr_drm_heap_finish_all_heaps:
       switch (i) {
       case DRM_PVR_HEAP_RGNHDR:
          if (drm_ws->rgn_hdr_heap_present)
+            break;
+         continue;
+      case DRM_PVR_HEAP_PDS_INDIRECT:
+         if (drm_ws->pds_indirect_heap_present)
+            break;
+         continue;
+      case DRM_PVR_HEAP_VDM_DCE:
+         if (drm_ws->vdm_dce_heap_present)
+            break;
+         continue;
+      case DRM_PVR_HEAP_TEXTURE_STATE:
+         if (drm_ws->texture_state_heap_present)
             break;
          continue;
       default:
@@ -838,6 +914,13 @@ VkResult pvr_drm_winsys_create(const int render_fd,
       goto err_util_sparse_array_finish_bo_map;
 
    drm_ws->bvnc = gpu_info.gpu_id;
+   {
+      struct pvr_device_info tmp_dev_info = { 0 };
+      if (pvr_device_info_init(&tmp_dev_info, drm_ws->bvnc) == 0 &&
+          tmp_dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+         drm_ws->base.is_volcanic = true;
+      }
+   }
 
    result = pvr_ioctl(render_fd,
                       DRM_IOCTL_PVR_CREATE_VM_CONTEXT,

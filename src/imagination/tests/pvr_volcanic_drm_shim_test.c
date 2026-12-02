@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <dlfcn.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -474,7 +475,12 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
    LOAD_DEV(vkCmdFillBuffer);
    LOAD_DEV(vkCmdCopyBuffer);
    LOAD_DEV(vkCmdBeginRenderPass);
-   LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCmdDrawIndexed);
+   LOAD_DEV(vkCmdBindIndexBuffer);
+   LOAD_DEV(vkCmdUpdateBuffer);
+   LOAD_DEV(vkCmdClearAttachments);
+   LOAD_DEV(vkCmdCopyBufferToImage);
+   LOAD_DEV(vkCmdCopyImageToBuffer);
    LOAD_DEV(vkCmdEndRenderPass);
    LOAD_DEV(vkCreateFence);
    LOAD_DEV(vkDestroyFence);
@@ -493,7 +499,7 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
    const VkBufferCreateInfo buf_ci = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = 4096,
-      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -523,18 +529,20 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
    res = p_vkBindBufferMemory(device, buf, buf_mem, 0);
    assert(res == VK_SUCCESS);
 
-   /* Uncompressed LINEAR and OPTIMAL (twiddled) R8G8B8A8_UNORM images + views + sampler. */
+   const VkFormat atlas_format = mode == TIER1 ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+   const unsigned pixel_bytes = atlas_format == VK_FORMAT_R8_UNORM ? 1 : 4;
    VkImage linear_img = VK_NULL_HANDLE;
    const VkImageCreateInfo img_ci_linear = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
-      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .format = atlas_format,
       .extent = { 256, 256, 1 },
       .mipLevels = 1,
-      .arrayLayers = 1,
+      .arrayLayers = 2,
       .samples = VK_SAMPLE_COUNT_1_BIT,
-      .tiling = VK_IMAGE_TILING_LINEAR,
-      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      .tiling = mode == LEGACY ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
       .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
    };
    res = p_vkCreateImage(device, &img_ci_linear, NULL, &linear_img);
@@ -542,7 +550,7 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
 
    VkMemoryRequirements img_req = { 0 };
    p_vkGetImageMemoryRequirements(device, linear_img, &img_req);
-   assert(img_req.size >= 256U * 256U * 4U);
+   assert(img_req.size >= 2U * 256U * 256U * pixel_bytes);
 
    VkDeviceMemory img_mem = VK_NULL_HANDLE;
    const VkMemoryAllocateInfo img_alloc = {
@@ -560,7 +568,7 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = linear_img,
       .viewType = VK_IMAGE_VIEW_TYPE_2D,
-      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .format = atlas_format,
       .subresourceRange = {
          .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
          .levelCount = 1,
@@ -715,7 +723,7 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
 
    /* RenderPass (verify 32x32 Volcanic tile granularity) + Framebuffer + Graphics pipeline. */
    const VkAttachmentDescription att = {
-      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .format = atlas_format,
       .samples = VK_SAMPLE_COUNT_1_BIT,
       .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
       .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -797,7 +805,8 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
    };
    const VkPipelineInputAssemblyStateCreateInfo ia_ci = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+      .primitiveRestartEnable = VK_TRUE,
    };
    const VkViewport vp = { 0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f };
    const VkRect2D scissor = { { 0, 0 }, { 256, 256 } };
@@ -900,10 +909,59 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
       .clearValueCount = 1,
       .pClearValues = &clear_val,
    };
+   const uint16_t indices[] = { 0, 4, 5, 6, UINT16_MAX, 7, 8, 9 };
+   p_vkCmdUpdateBuffer(cmd, buf, 3840, sizeof(indices), indices);
+   const VkMemoryBarrier index_barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_INDEX_READ_BIT,
+   };
+   p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                          0, 1, &index_barrier, 0, NULL, 0, NULL);
    p_vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
    p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
-   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   p_vkCmdBindIndexBuffer(cmd, buf, 3840, VK_INDEX_TYPE_UINT16);
+   p_vkCmdDrawIndexed(cmd, 7, 1, 1, -4, 0);
+   VkClearRect rects[700];
+   for (unsigned i = 0; i < 700; ++i)
+      rects[i] = (VkClearRect){ .rect = {{i % 256, i / 256}, {1, 1}}, .layerCount = 1 };
+   const VkClearAttachment clear = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .clearValue = clear_val };
+   p_vkCmdClearAttachments(cmd, 1, &clear, 700, rects);
    p_vkCmdEndRenderPass(cmd);
+
+   uint32_t update[768];
+   for (unsigned i = 0; i < sizeof(update) / sizeof(update[0]); i++)
+      update[i] = 0x76540000U + i;
+   p_vkCmdUpdateBuffer(cmd, buf, 512, sizeof(update), update);
+   memset(update, 0, sizeof(update));
+
+   VkBufferImageCopy region = {
+      .bufferOffset = 512, .bufferRowLength = 7, .bufferImageHeight = 5,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2 },
+      .imageOffset = {4, 6, 0}, .imageExtent = {3, 2, 1},
+   };
+   VkImageMemoryBarrier atlas_barrier = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = linear_img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2},
+   };
+   const VkMemoryBarrier upload = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+   };
+   p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 1, &upload, 0, NULL, 1, &atlas_barrier);
+   p_vkCmdCopyBufferToImage(cmd, buf, linear_img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+   p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 1, &upload, 0, NULL, 0, NULL);
+   region.bufferOffset = 3584;
+   region.bufferRowLength = 0;
+   region.bufferImageHeight = 0;
+   region.imageOffset = (VkOffset3D){ 0, 0, 0 };
+   region.imageExtent = (VkExtent3D){ 8, 8, 1 };
+   p_vkCmdCopyImageToBuffer(cmd, linear_img, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &region);
 
    res = p_vkEndCommandBuffer(cmd);
    assert(res == VK_SUCCESS);
@@ -974,8 +1032,40 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
       .commandBufferCount = 1,
       .pCommandBuffers = &cmd,
    };
+   FILE *render_packets = tmpfile();
+   assert(render_packets);
+   fflush(stderr);
+   int saved_fd = dup(STDERR_FILENO);
+   assert(saved_fd >= 0 && dup2(fileno(render_packets), STDERR_FILENO) >= 0);
    res = p_vkQueueSubmit(queue, 1, &smoke_submit, VK_NULL_HANDLE);
+   fflush(stderr);
+   assert(dup2(saved_fd, STDERR_FILENO) >= 0);
+   close(saved_fd);
    assert(res == VK_SUCCESS);
+   rewind(render_packets);
+   char packet_line[2048];
+   uint64_t handle = 0;
+   unsigned qwords = 0;
+   bool strip_restart = false;
+   while (fgets(packet_line, sizeof(packet_line), render_packets)) {
+      char *field = strstr(packet_line, "handle[0]: ");
+      if (field)
+         assert(sscanf(field, "handle[0]: %" SCNx64, &handle) == 1);
+      field = strstr(packet_line, "dce_cs(");
+      if (field) {
+         assert(sscanf(field, "dce_cs(%uqw)", &qwords) == 1);
+         char *word = strchr(field, ':') + 1;
+         for (; *word == ' ';) {
+            uint64_t packet = strtoull(word, &word, 16);
+            if (packet >> 56 == 6 && (uint32_t)(packet >> 24) == UINT16_MAX &&
+                (packet & (1u << 23)) && ((packet >> 19) & 15) == 5)
+               strip_restart = true;
+         }
+      }
+   }
+   assert(strip_restart);
+   assert(qwords > 65536 / 8 && handle >> 32 == qwords);
+   fclose(render_packets);
 
    const VkCommandBuffer commands[] = { tail_cmd, pairs[0], pairs[1], pairs[2] };
    const VkSubmitInfo submit_info = {
@@ -1015,6 +1105,22 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
    assert(res == VK_SUCCESS);
    res = p_vkQueueWaitIdle(queue);
    assert(res == VK_SUCCESS);
+
+   res = p_vkMapMemory(device, buf_mem, 0, 4096, 0, &mapped);
+   assert(res == VK_SUCCESS);
+   for (unsigned i = 0; i < sizeof(update) / sizeof(update[0]); i++)
+      assert(((uint32_t *)mapped)[128 + i] == 0x76540000U + i);
+   const uint8_t *bytes = mapped;
+   for (unsigned layer = 0; layer < 2; layer++) {
+      for (unsigned y = 0; y < 2; y++) {
+         const uint8_t *src = bytes + 512 + (35 * layer + 7 * y) * pixel_bytes;
+         const uint8_t *dst = bytes + 3584 + (64 * layer + 8 * (6 + y) + 4) * pixel_bytes;
+         assert(memcmp(src, dst, 3 * pixel_bytes) == 0);
+      }
+   }
+   printf("Verified %u DCE qwords, UINT16 strip restart and %u-byte atlas texels\n",
+          qwords, pixel_bytes);
+   p_vkUnmapMemory(device, buf_mem);
 
    /* Clean teardown. */
    p_vkDestroySemaphore(device, sem_sig, NULL);

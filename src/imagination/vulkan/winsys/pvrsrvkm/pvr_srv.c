@@ -617,6 +617,10 @@ static void pvr_srv_winsys_get_heaps_info(struct pvr_winsys *ws,
       heaps->rgn_hdr_heap = &srv_ws->rgn_hdr_heap.base;
    else
       heaps->rgn_hdr_heap = &srv_ws->general_heap.base;
+
+   heaps->pds_indirect_heap = NULL;
+   heaps->vdm_dce_heap = NULL;
+   heaps->texture_state_heap = NULL;
 }
 
 #define PER_ARCH_FUNCS(arch)                                       \

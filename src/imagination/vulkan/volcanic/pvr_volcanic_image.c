@@ -20,6 +20,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_sampler.h"
 #include "pvr_volcanic_csb.h"
+#include "util/format/u_format.h"
 #include "util/u_math.h"
 #include "vk_format.h"
 #include "vk_log.h"
@@ -92,6 +93,61 @@ static uint32_t pvr_volcanic_textype_from_view(VkImageViewType view_type,
    }
 }
 
+static uint8_t pvr_volcanic_pipe_swizzle_to_tex(uint8_t pipe_swiz)
+{
+   switch (pipe_swiz) {
+   case PIPE_SWIZZLE_X:
+      return VOLCANIC_TEXSTATE_SWIZ_SRCCHAN_0;
+   case PIPE_SWIZZLE_Y:
+      return VOLCANIC_TEXSTATE_SWIZ_SRCCHAN_1;
+   case PIPE_SWIZZLE_Z:
+      return VOLCANIC_TEXSTATE_SWIZ_SRCCHAN_2;
+   case PIPE_SWIZZLE_W:
+      return VOLCANIC_TEXSTATE_SWIZ_SRCCHAN_3;
+   case PIPE_SWIZZLE_1:
+      return VOLCANIC_TEXSTATE_SWIZ_SRC_ONE;
+   case PIPE_SWIZZLE_0:
+   default:
+      return VOLCANIC_TEXSTATE_SWIZ_SRC_ZERO;
+   }
+}
+
+static void pvr_volcanic_compose_tex_swizzle(VkFormat vk_format,
+                                             const VkComponentMapping *mapping,
+                                             uint8_t swiz_out[static 4])
+{
+   uint8_t input_swizzle[4] = {
+      PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W,
+   };
+   if (mapping)
+      vk_component_mapping_to_pipe_swizzle(*mapping, input_swizzle);
+
+   enum pipe_format pipe_format = vk_format_to_pipe_format(vk_format);
+   if (util_format_is_depth_or_stencil(pipe_format)) {
+      switch (pipe_format) {
+      case PIPE_FORMAT_S8_UINT:
+         pipe_format = PIPE_FORMAT_R8_UINT;
+         break;
+      case PIPE_FORMAT_Z16_UNORM:
+         pipe_format = PIPE_FORMAT_R16_UINT;
+         break;
+      case PIPE_FORMAT_Z32_FLOAT:
+         pipe_format = PIPE_FORMAT_R32_FLOAT;
+         break;
+      default:
+         break;
+      }
+   }
+
+   const unsigned char *fmt_swizzle =
+      util_format_description(pipe_format)->swizzle;
+   unsigned char composed[4];
+   util_format_compose_swizzles(fmt_swizzle, input_swizzle, composed);
+
+   for (unsigned i = 0; i < 4U; i++)
+      swiz_out[i] = pvr_volcanic_pipe_swizzle_to_tex(composed[i]);
+}
+
 VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
                                        const VkImageViewCreateInfo *pCreateInfo,
                                        const VkAllocationCallbacks *pAllocator,
@@ -100,7 +156,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    VK_FROM_HANDLE(pvr_device, device, _device);
    const struct pvr_image *image;
    struct pvr_image_view *iview;
-   uint64_t words[3] = { 0 };
+   uint64_t words[4] = { 0 };
 
    iview = vk_image_view_create(&device->vk,
                                 pCreateInfo,
@@ -130,19 +186,28 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       .smpcnt = pvr_volcanic_smpcnt_from_samples(image->vk.samples),
       .mipmaps_present = image->vk.mip_levels > 1U,
       .srgb_or_aux_flag = vk_format_is_srgb(pCreateInfo->format),
+      .has_swizzle = true,
       .texaddr = PVR_DEV_ADDR_OFFSET(image->dev_addr,
                                      iview->vk.base_array_layer *
                                         plane->layer_size),
    };
+   pvr_volcanic_compose_tex_swizzle(iview->vk.view_format,
+                                    &iview->vk.swizzle,
+                                    tex_info.swiz);
 
    if (image->memlayout == PVR_MEMLAYOUT_LINEAR)
       pvr_volcanic_pack_tex_stride_image_words(&tex_info, words);
    else
       pvr_volcanic_pack_tex_image_words(&tex_info, words);
 
+   /* Volcanic TEXSTATE is 4x64b: WORD0..1 in words[], WORD2..3 in meta[] so
+    * the 32-byte descriptor at offset 0 of the mapping is contiguous
+    * (image at 0..31 B, sampler at 32..47 B for the FS DOUTD 12-dw copy).
+    */
    for (unsigned i = 0; i < PVR_TEXTURE_STATE_MAX_ENUM; i++) {
       iview->image_state[i].words[0] = words[0];
       iview->image_state[i].words[1] = words[1];
+      memcpy(iview->image_state[i].meta, &words[2], 16U);
    }
 
    *pView = pvr_image_view_to_handle(iview);
@@ -180,7 +245,7 @@ VkResult PVR_PER_ARCH(CreateBufferView)(
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    const uint32_t texformat = pvr_arch_get_tex_format(pCreateInfo->format);
-   uint64_t words[3] = { 0 };
+   uint64_t words[4] = { 0 };
    struct pvr_volcanic_tex_image_info tex_info = {
       .width = MAX2((uint32_t)MIN2(bview->vk.elements, 16384U), 1U),
       .height = 1U,
@@ -192,12 +257,15 @@ VkResult PVR_PER_ARCH(CreateBufferView)(
       .num_mip_levels = 1U,
       .baselevel = 0U,
       .mipmaps_present = false,
+      .has_swizzle = true,
       .texaddr = PVR_DEV_ADDR_OFFSET(buffer->dev_addr, pCreateInfo->offset),
    };
+   pvr_volcanic_compose_tex_swizzle(pCreateInfo->format, NULL, tex_info.swiz);
 
    pvr_volcanic_pack_tex_image_words(&tex_info, words);
    bview->image_state.words[0] = words[0];
    bview->image_state.words[1] = words[1];
+   memcpy(bview->image_state.meta, &words[2], 16U);
 
    *pView = pvr_buffer_view_to_handle(bview);
    return VK_SUCCESS;

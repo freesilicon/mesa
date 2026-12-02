@@ -284,6 +284,24 @@ static const struct drm_pvr_heap pvr_heaps[DRM_PVR_HEAP_COUNT] = {
       .flags = 0,
       .page_size_log2 = 12,
    },
+   [DRM_PVR_HEAP_PDS_INDIRECT] = {
+      .base = UINT64_C(0xed00000000),
+      .size = UINT64_C(0x100000000),
+      .flags = 0,
+      .page_size_log2 = 12,
+   },
+   [DRM_PVR_HEAP_VDM_DCE] = {
+      .base = UINT64_C(0xeb00000000),
+      .size = UINT64_C(0x100000000),
+      .flags = 0,
+      .page_size_log2 = 12,
+   },
+   [DRM_PVR_HEAP_TEXTURE_STATE] = {
+      .base = UINT64_C(0xf000000000),
+      .size = UINT64_C(0x200000000),
+      .flags = 0,
+      .page_size_log2 = 12,
+   },
 };
 
 static int
@@ -306,6 +324,11 @@ pvr_dev_query_heap_info_get(struct drm_pvr_ioctl_dev_query_args *args)
    if (device_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       /* Stage G1 Volcanic kernel contract reports RGNHDR heap size = 0. */
       heaps[DRM_PVR_HEAP_RGNHDR].size = 0;
+   } else {
+      /* Volcanic-only heaps report size = 0 on Rogue devices. */
+      heaps[DRM_PVR_HEAP_PDS_INDIRECT].size = 0;
+      heaps[DRM_PVR_HEAP_VDM_DCE].size = 0;
+      heaps[DRM_PVR_HEAP_TEXTURE_STATE].size = 0;
    }
 
    if (heap_info->heaps.count > ARRAY_SIZE(heaps))

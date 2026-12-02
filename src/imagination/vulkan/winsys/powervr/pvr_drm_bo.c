@@ -309,19 +309,42 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
 
    assert(!bo->map);
 
-   result = pvr_drm_get_bo_mmap_offset(drm_ws, drm_bo->handle, &offset);
-   if (result != VK_SUCCESS)
-      goto err_out;
+   if (bo->is_imported) {
+      int dmabuf_fd = -1;
+      int ret = drmPrimeHandleToFD(drm_ws->base.render_fd,
+                                   drm_bo->handle,
+                                   DRM_CLOEXEC | DRM_RDWR,
+                                   &dmabuf_fd);
+      if (ret) {
+         result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto err_out;
+      }
 
-   result = pvr_mmap(addr,
-                     bo->size,
-                     PROT_READ | PROT_WRITE,
-                     MAP_SHARED,
-                     drm_ws->base.render_fd,
-                     offset,
-                     &map);
-   if (result != VK_SUCCESS)
-      goto err_out;
+      result = pvr_mmap(addr,
+                        bo->size,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        dmabuf_fd,
+                        0,
+                        &map);
+      close(dmabuf_fd);
+      if (result != VK_SUCCESS)
+         goto err_out;
+   } else {
+      result = pvr_drm_get_bo_mmap_offset(drm_ws, drm_bo->handle, &offset);
+      if (result != VK_SUCCESS)
+         goto err_out;
+
+      result = pvr_mmap(addr,
+                        bo->size,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        drm_ws->base.render_fd,
+                        offset,
+                        &map);
+      if (result != VK_SUCCESS)
+         goto err_out;
+   }
 
    VG(VALGRIND_MALLOCLIKE_BLOCK(map, bo->size, 0, true));
 

@@ -571,8 +571,12 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
    assert(location < ARRAY_SIZE(fs_data->varyings));
    const pco_range *range = &fs_data->varyings[location];
 
-   unsigned component_size = ROGUE_USC_COEFFICIENT_SET_SIZE * component;
-   unsigned chans_size = ROGUE_USC_COEFFICIENT_SET_SIZE * chans;
+   const unsigned coeff_set_size =
+      (tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+         ? 3U
+         : ROGUE_USC_COEFFICIENT_SET_SIZE;
+   unsigned component_size = coeff_set_size * component;
+   unsigned chans_size = coeff_set_size * chans;
    assert(component_size + chans_size <= range->count);
 
    unsigned coeffs_index = range->start + component_size;
@@ -580,19 +584,21 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
    pco_ref coeffs =
       pco_ref_hwreg_vec(coeffs_index, PCO_REG_CLASS_COEFF, chans_size);
 
+   const bool is_volcanic =
+      tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   /* Volcanic backend implements FITR/FITRP only; DITR is unimplemented. */
    bool usc_itrsmp_enhanced =
+      !is_volcanic &&
       PVR_HAS_FEATURE(tctx->pco_ctx->dev_info, usc_itrsmp_enhanced);
 
    switch (interp_mode) {
    case INTERP_MODE_SMOOTH: {
       assert(fs_data->uses.w);
 
-      unsigned wcoeffs_index = fs_data->uses.z ? ROGUE_USC_COEFFICIENT_SET_SIZE
-                                               : 0;
+      unsigned wcoeffs_index = fs_data->uses.z ? coeff_set_size : 0;
 
-      pco_ref wcoeffs = pco_ref_hwreg_vec(wcoeffs_index,
-                                          PCO_REG_CLASS_COEFF,
-                                          ROGUE_USC_COEFFICIENT_SET_SIZE);
+      pco_ref wcoeffs =
+         pco_ref_hwreg_vec(wcoeffs_index, PCO_REG_CLASS_COEFF, coeff_set_size);
 
       return build_itr(&tctx->b,
                        dest,
@@ -640,6 +646,10 @@ trans_load_fs_coeffs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
    struct nir_io_semantics io_semantics = nir_intrinsic_io_semantics(intr);
    gl_varying_slot location = io_semantics.location;
 
+   const unsigned coeff_set_size =
+      tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+         ? 3U : ROGUE_USC_COEFFICIENT_SET_SIZE;
+
    /* Special case, get z/w coeffs. */
    if (location == VARYING_SLOT_POS) {
       if (component == 2) {
@@ -652,7 +662,7 @@ trans_load_fs_coeffs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
          assert(fs_data->uses.w);
 
          unsigned wcoeffs_index =
-            fs_data->uses.z ? ROGUE_USC_COEFFICIENT_SET_SIZE : 0;
+            fs_data->uses.z ? coeff_set_size : 0;
 
          pco_ref wcoeffs =
             pco_ref_hwreg_vec(wcoeffs_index, PCO_REG_CLASS_COEFF, chans);
@@ -666,7 +676,7 @@ trans_load_fs_coeffs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
    assert(location < ARRAY_SIZE(fs_data->varyings));
    const pco_range *range = &fs_data->varyings[location];
 
-   unsigned component_size = ROGUE_USC_COEFFICIENT_SET_SIZE * component;
+   unsigned component_size = coeff_set_size * component;
    assert(component_size + chans <= range->count);
 
    unsigned coeffs_index = range->start + component_size;

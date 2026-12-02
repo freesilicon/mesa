@@ -217,8 +217,8 @@ component streams whose QWORD0[63:56] carries an 8-bit DCE opcode.
   <struct name="SCISSOR_DBIAS_EMIT" length="2">
     <field name="opcode" start="56" end="63" type="OPCODE" default="SCISSOR_DBIAS_EMIT"/>
     <field name="viewport_count_m1" start="4" end="7" type="uint"/>
-    <field name="dbias_mask_emit" start="1" end="1" type="bool"/>
-    <field name="scissor_emit" start="0" end="0" type="bool"/>
+    <field name="scissor_emit" start="1" end="1" type="bool"/>
+    <field name="dbias_mask_emit" start="0" end="0" type="bool"/>
   </struct>
 
   <!-- 0x0c: Geometry Pipeline Barrier (1 QWORD) -->

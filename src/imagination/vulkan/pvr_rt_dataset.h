@@ -22,6 +22,7 @@ struct pvr_free_list;
 struct pvr_winsys_rt_dataset;
 
 struct pvr_rt_dataset {
+   int ref_count; /* Volcanic framebuffer, cache and recorded job references. */
    struct pvr_device *device;
 
    /* RT dataset information */

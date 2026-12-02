@@ -148,6 +148,7 @@ and 16-byte indirect Pixel Shader Descriptor Table definitions.
   </struct>
 
   <struct name="STATE_PDS_SHADER_TABLE_FSR" length="1">
+    <field name="coeff_prog_present" start="31" end="31" type="bool"/>
     <field name="fsr_width_log2" start="29" end="30" type="FSR_SIZE"/>
     <field name="fsr_height_log2" start="27" end="28" type="FSR_SIZE"/>
     <field name="fsr_combiner0" start="24" end="26" type="FSR_COMBINER"/>
@@ -157,18 +158,21 @@ and 16-byte indirect Pixel Shader Descriptor Table definitions.
 
   <struct name="PIXEL_SHADER_TABLE_ENTRY0" length="2">
     <field name="pds_tex_unicode_base" start="28" end="55" shift="4" type="address"/>
-    <field name="pds_shader_base" start="0" end="27" shift="4" type="address"/>
+    <field name="pds_shader_base" start="0" end="31" shift="4" type="address"/>
   </struct>
 
   <struct name="PIXEL_SHADER_TABLE_ENTRY1" length="2">
-    <field name="pds_data_size" start="27" end="33" type="uint">
+    <field name="pds_coeff_code_base" start="36" end="63" shift="4" type="address"/>
+    <field name="pds_data_size" start="27" end="31" type="uint">
       <define name="UNIT_SIZE" value="16"/>
     </field>
-    <field name="pds_temp_size" start="17" end="25" type="uint">
-      <define name="UNIT_SIZE" value="8"/>
+    <field name="pds_coeff_data_size" start="22" end="26" type="uint">
+      <define name="UNIT_SIZE" value="16"/>
     </field>
-    <field name="entry_valid_flag" start="9" end="9" type="bool" default="1"/>
-    <field name="usc_unified_size" start="0" end="5" type="uint">
+    <field name="usc_common_size" start="10" end="15" type="uint"/>
+    <field name="disable_tri_merge" start="9" end="9" type="bool"/>
+    <field name="prim_pack_en" start="8" end="8" type="bool" default="1"/>
+    <field name="usc_unified_size" start="0" end="6" type="uint">
       <define name="UNIT_SIZE" value="64"/>
     </field>
   </struct>
@@ -202,9 +206,9 @@ and 16-byte indirect Pixel Shader Descriptor Table definitions.
     <field name="vtxsize" start="24" end="31" type="uint"/>
     <field name="ext_output_flag" start="22" end="22" type="bool"/>
     <field name="tsp_unclamped_z_pres" start="21" end="21" type="bool"/>
-    <field name="render_tgt_pres" start="20" end="20" type="bool"/>
-    <field name="vpt_tgt_pres" start="19" end="19" type="bool"/>
-    <field name="psprite_size_pres" start="18" end="18" type="bool"/>
+    <field name="vpt_tgt_pres" start="20" end="20" type="bool"/>
+    <field name="psprite_size_pres" start="19" end="19" type="bool"/>
+    <field name="render_tgt_pres" start="18" end="18" type="bool"/>
     <field name="rhw_pres" start="16" end="16" type="bool"/>
     <field name="clip_cull_planes" start="0" end="15" type="uint"/>
   </struct>

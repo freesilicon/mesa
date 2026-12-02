@@ -55,11 +55,55 @@ struct pvr_volcanic_compute_pds_info {
 };
 
 struct pvr_volcanic_compute_pds_prog {
-   uint32_t code[16];
+   uint32_t code[32];
    uint32_t code_size_dw;
-   uint32_t data[16];
+   uint32_t data[96];
    uint32_t data_size_dw;
    uint32_t temps_used;
+};
+
+/* One DDMAD span of a multi-VBO vertex input PDS (Packet 55 §2). */
+struct pvr_volcanic_vertex_vbo_dma {
+   pvr_dev_addr_t buffer_addr;
+   uint32_t stride;
+   uint32_t copy_dwords;
+   uint32_t dst_vi_offset;
+   bool instanced;
+};
+
+struct pvr_volcanic_vertex_pds_info {
+   pvr_dev_addr_t usc_exec_offset;
+   uint32_t usc_temps;
+   bool has_vertex_id;
+   uint32_t vertex_id_reg;
+   bool has_instance_id;
+   uint32_t instance_id_reg;
+   bool has_base_vertex;
+   uint32_t base_vertex_reg;
+   bool has_base_instance;
+   uint32_t base_instance_reg;
+   bool has_draw_id;
+   uint32_t draw_id_reg;
+};
+
+struct pvr_volcanic_vertex_vbo_info {
+   /* Base vertex address A = buffer VA + bind offset + first_vertex*stride. */
+   pvr_dev_addr_t buffer_addr;
+   uint32_t stride;
+   /* Dwords copied per vertex by the DDMAD sequence (1..16). When 0,
+    * defaults to DIV_ROUND_UP(stride, 4). */
+   uint32_t copy_dwords;
+   pvr_dev_addr_t usc_exec_offset;
+   uint32_t usc_temps;
+};
+
+struct pvr_volcanic_coeff_pds_info {
+   uint32_t smooth;
+   uint32_t flat;
+   uint32_t npc;
+   uint32_t flat_vertex;
+   bool emit_z;
+   bool emit_w;
 };
 
 struct pvr_volcanic_tex_image_info {
@@ -75,6 +119,8 @@ struct pvr_volcanic_tex_image_info {
    uint32_t fmt_flags;
    bool mipmaps_present;
    bool srgb_or_aux_flag;
+   bool has_swizzle;
+   uint8_t swiz[4];
    pvr_dev_addr_t texaddr;
 };
 
@@ -88,17 +134,23 @@ struct pvr_volcanic_pbe_info {
    bool norm;
    bool gamma;
    uint32_t yuv_pack_flags;
+   /* PBE channel swizzle (VOLCANIC_PBESTATE_SWIZ enum). When all zero the
+    * packer uses the identity swizzle (CHAN0..CHAN3) so existing RGBA paths
+    * keep byte-identical behavior. BGRA targets set (2,1,0,3). */
+   uint32_t swiz_chan0;
+   uint32_t swiz_chan1;
+   uint32_t swiz_chan2;
+   uint32_t swiz_chan3;
    uint32_t linestride;
    uint32_t size_x_log2;
    uint32_t size_y_log2;
    uint32_t size_z_log2;
    uint32_t memlayout;
    bool dither;
-   bool tirt_enable;
-   uint32_t downscale;
+   uint32_t gamma_reg;
+   bool downscale;
    uint32_t fbc_mode;
    uint32_t rotation;
-   bool y_flip;
    uint16_t minclip_x;
    uint16_t maxclip_x;
    uint16_t minclip_y;
@@ -172,6 +224,7 @@ struct pvr_volcanic_ppp_single_vp_info {
    bool two_sided;
    bool db_enable;
    bool sc_enable;
+   bool stencil_test_enable;
    uint32_t objtype;
    uint32_t passtype;
    bool tag_write_disable;
@@ -181,6 +234,7 @@ struct pvr_volcanic_ppp_single_vp_info {
    uint32_t stencil_ref;
    pvr_dev_addr_t pds_data_addr;
    uint32_t shader_table_index;
+   bool coeff_prog_present;
    uint32_t fsr_width_log2;
    uint32_t fsr_height_log2;
    uint32_t region_clip_left;
@@ -190,14 +244,22 @@ struct pvr_volcanic_ppp_single_vp_info {
    float viewport_a[6];
    uint32_t wclamp;
    uint32_t vtxsize;
+   bool psprite_size_pres;
    bool rhw_pres;
+   bool unclamped_z_pres;
    uint32_t f32_linear;
    uint32_t f32_flat;
    uint32_t f32_npc;
    bool winding_ccw;
    bool pres_prim_id_mode;
    bool clip_mode;
+   uint32_t flatshade_vtx;
    uint32_t cullmode;
+   /* Default false (zero-init). Drops TA_STATE_STREAM_OUT1/2. */
+   bool omit_stream_out_program;
+   /* Default false (zero-init). Zeroes TA_STATE_STREAM_OUT0 output bit
+    * (packet 45 stdin oracle); default packing is unchanged. */
+   bool stream0_ta_output_zero;
 };
 
 struct pvr_volcanic_zls_v2_info {
@@ -228,6 +290,47 @@ struct pvr_volcanic_kmd_compute_stream_info {
    uint32_t cdm_resume_pds1;
    uint32_t compute_cluster_mask;
    bool force_linear_morton;
+};
+
+struct pvr_volcanic_kmd_geom_stream_info {
+   uint64_t vdm_ctrl_stream_base; /* (resident_desc_va & ~7) | (handle_count << 48) */
+   pvr_dev_addr_t border_color_table_addr;
+   uint32_t ppp_ctrl;
+   uint32_t te_psg;
+   uint32_t vdm_context_resume_task0_size;
+   uint32_t vdm_context_resume_task3_size;
+   uint32_t view_idx;
+   /* Not packed into the 44 B geom KMD stream. pvr_laguna copies
+    * frag isp_scissor_base / isp_dbias_base into CMDTA ppp_scissor_base
+    * and ppp_dbias_base. The bisect records the same invalid addresses.
+    */
+   pvr_dev_addr_t ppp_scissor_base;
+   pvr_dev_addr_t ppp_dbias_base;
+};
+
+struct pvr_volcanic_kmd_frag_stream_info {
+   pvr_dev_addr_t isp_scissor_base;
+   pvr_dev_addr_t isp_dbias_base;
+   pvr_dev_addr_t isp_oclqry_base;
+   uint64_t isp_zlsctl;
+   pvr_dev_addr_t isp_zload_store_base;
+   pvr_dev_addr_t isp_stencil_load_store_base;
+   uint64_t pbe_word[8][3];
+   pvr_dev_addr_t border_color_table_addr;
+   uint64_t pds_bgnd[3];
+   uint64_t pds_pr_bgnd[3];
+   uint32_t usc_clear_register[8];
+   uint32_t usc_pixel_output_ctrl;
+   uint32_t isp_bgobjdepth;
+   uint32_t isp_bgobjvals;
+   uint32_t isp_aa;
+   uint32_t isp_xtp_pipe_enable;
+   uint32_t isp_ctl;
+   uint32_t event_pixel_pds_info;
+   uint32_t view_idx;
+   uint32_t event_pixel_pds_data;
+   uint32_t zls_stride;
+   uint32_t sls_stride;
 };
 
 /* CDM */
@@ -302,6 +405,11 @@ uint32_t pvr_volcanic_pack_pds_inst_doutc(bool cc,
                                           uint32_t src0_reg64_idx,
                                           uint32_t src1_reg32_idx);
 
+uint32_t pvr_volcanic_pack_pds_inst_douti(bool cc,
+                                          bool end,
+                                          uint32_t src0_reg64_idx,
+                                          uint32_t src1_reg32_idx);
+
 uint32_t pvr_volcanic_pack_pds_inst_bra(bool neg,
                                         uint32_t pred,
                                         int32_t rel_offset);
@@ -315,14 +423,53 @@ void pvr_volcanic_emit_compute_pds(
    const struct pvr_volcanic_compute_pds_info *info,
    struct pvr_volcanic_compute_pds_prog *prog_out);
 
+void pvr_volcanic_emit_fragment_pds(pvr_dev_addr_t usc_exec_offset,
+                                    uint32_t usc_temps,
+                                    bool sample_rate,
+                                    struct pvr_volcanic_compute_pds_prog *prog_out);
+
+void pvr_volcanic_emit_eot_pds(pvr_dev_addr_t usc_exec_offset,
+                               uint32_t usc_temps,
+                               struct pvr_volcanic_compute_pds_prog *prog_out);
+
+void pvr_volcanic_emit_vertex_pds(
+   const struct pvr_volcanic_vertex_pds_info *info,
+   struct pvr_volcanic_compute_pds_prog *prog_out);
+
+void pvr_volcanic_emit_vertex_pds_vbo(
+   const struct pvr_volcanic_vertex_vbo_info *info,
+   struct pvr_volcanic_compute_pds_prog *prog_out);
+
+/* Emit the draw's vertex fetches and all system values consumed by the VS. */
+void pvr_volcanic_emit_vertex_pds_vbo_multi(
+   const struct pvr_volcanic_vertex_vbo_dma *dmas,
+   uint32_t dma_count,
+   const struct pvr_volcanic_vertex_pds_info *info,
+   uint32_t base_vertex,
+   uint32_t base_instance,
+   struct pvr_volcanic_compute_pds_prog *prog_out);
+
+void pvr_volcanic_emit_coeff_pds(
+   const struct pvr_volcanic_coeff_pds_info *info,
+   struct pvr_volcanic_compute_pds_prog *prog_out);
+
+void pvr_volcanic_emit_sh_dma_pds(
+   pvr_dev_addr_t sh_buf_va,
+   uint32_t total_dwords,
+   struct pvr_volcanic_compute_pds_prog *prog_out);
+
+void pvr_volcanic_emit_texture_pds(
+   pvr_dev_addr_t descriptor_va,
+   struct pvr_volcanic_compute_pds_prog *prog_out);
+
 /* TEXSTATE */
 void pvr_volcanic_pack_tex_image_words(
    const struct pvr_volcanic_tex_image_info *info,
-   uint64_t words_out[static 3]);
+   uint64_t words_out[static 4]);
 
 void pvr_volcanic_pack_tex_stride_image_words(
    const struct pvr_volcanic_tex_image_info *info,
-   uint64_t words_out[static 3]);
+   uint64_t words_out[static 4]);
 
 uint64_t pvr_volcanic_pack_tex_image_word3(uint32_t fbc_mode,
                                            bool astc_flag,
@@ -364,6 +511,7 @@ uint32_t pvr_volcanic_pack_dce_draw(
    uint64_t qwords_out[static 5]);
 
 uint64_t pvr_volcanic_dce_non_indexed_arg_desc(void);
+uint32_t pvr_volcanic_restart_index(uint32_t index_type);
 void pvr_volcanic_dce_indexed_arg_desc(uint64_t desc_out[static 2]);
 
 void pvr_volcanic_pack_dce_depth_bias(float constant_factor,
@@ -397,18 +545,51 @@ void pvr_volcanic_pack_ppp_terminate(uint32_t width_px,
                                      uint32_t height_px,
                                      uint32_t dwords_out[static 3]);
 
+void pvr_volcanic_pack_pixel_shader_table_entry_ex(
+   pvr_dev_addr_t pds_shader_base,
+   pvr_dev_addr_t pds_tex_unicode_base,
+   pvr_dev_addr_t pds_coeff_blob_base,
+   uint32_t pds_data_dwords,
+   uint32_t coeff_pds_data_dwords,
+   uint32_t usc_unified_bytes,
+   uint32_t fs_usc_coeff_dwords,
+   bool disable_tri_merge,
+   uint64_t entry_out[static 2]);
+
 void pvr_volcanic_pack_pixel_shader_table_entry(
    pvr_dev_addr_t pds_shader_base,
    pvr_dev_addr_t pds_tex_unicode_base,
+   pvr_dev_addr_t pds_coeff_blob_base,
    uint32_t pds_data_dwords,
-   uint32_t pds_temp_dwords,
+   uint32_t coeff_pds_data_dwords,
    uint32_t usc_unified_bytes,
+   uint32_t fs_usc_coeff_dwords,
    uint64_t entry_out[static 2]);
+
+void pvr_volcanic_pack_pds_bgnd(uint64_t pds_shader_blob_offset,
+                                uint64_t pds_tex_code_offset,
+                                uint64_t pds_data_offset,
+                                uint32_t usc_unified_bytes,
+                                uint32_t pds_temp_dwords,
+                                uint32_t pds_data_dwords,
+                                uint64_t pds_bgnd_out[static 3]);
 
 /* KMD_STREAM & CR */
 uint32_t pvr_volcanic_pack_kmd_compute_stream(
    const struct pvr_device_info *dev_info,
    const struct pvr_volcanic_kmd_compute_stream_info *info,
+   uint8_t *stream_out,
+   uint32_t stream_capacity);
+
+uint32_t pvr_volcanic_pack_kmd_geom_stream(
+   const struct pvr_device_info *dev_info,
+   const struct pvr_volcanic_kmd_geom_stream_info *info,
+   uint8_t *stream_out,
+   uint32_t stream_capacity);
+
+uint32_t pvr_volcanic_pack_kmd_frag_stream(
+   const struct pvr_device_info *dev_info,
+   const struct pvr_volcanic_kmd_frag_stream_info *info,
    uint8_t *stream_out,
    uint32_t stream_capacity);
 

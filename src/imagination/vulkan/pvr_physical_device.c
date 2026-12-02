@@ -170,7 +170,8 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_present_id2 = PVR_USE_WSI_PLATFORM,
       .KHR_present_wait = PVR_USE_WSI_PLATFORM,
       .KHR_present_wait2 = PVR_USE_WSI_PLATFORM,
-      .KHR_push_descriptor = true,
+      /* Volcanic descriptor templates do not yet implement push descriptors. */
+      .KHR_push_descriptor = !is_volcanic,
       .KHR_relaxed_block_layout = true,
       .KHR_robustness2 = true,
       .KHR_sampler_mirror_clamp_to_edge = true,
@@ -204,16 +205,19 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
       .EXT_border_color_swizzle = true,
-      .EXT_color_write_enable = true,
+      /* Volcanic does not yet consume vk_dynamic_graphics_state, so keep
+       * extended dynamic state and color write enable out of the Volcanic
+       * surface and let users bake them into static pipeline state. */
+      .EXT_color_write_enable = !is_volcanic,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_clamp_zero_one = true,
       .EXT_depth_clip_enable = true,
       .EXT_device_memory_report = true,
       .EXT_display_control = PVR_USE_WSI_PLATFORM_DISPLAY,
-      .EXT_extended_dynamic_state = true,
-      .EXT_extended_dynamic_state2 = true,
-      .EXT_extended_dynamic_state3 = true,
+      .EXT_extended_dynamic_state = !is_volcanic,
+      .EXT_extended_dynamic_state2 = !is_volcanic,
+      .EXT_extended_dynamic_state3 = !is_volcanic,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = true,
       .EXT_global_priority = true,
@@ -432,13 +436,13 @@ static void pvr_physical_device_get_supported_features(
       .uniformBufferStandardLayout = true,
 
       /* VK_EXT_color_write_enable */
-      .colorWriteEnable = true,
+      .colorWriteEnable = !is_volcanic,
 
       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state */
-      .extendedDynamicState = true,
+      .extendedDynamicState = !is_volcanic,
 
       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state2 */
-      .extendedDynamicState2 = true,
+      .extendedDynamicState2 = !is_volcanic,
       .extendedDynamicState2LogicOp = false,
       .extendedDynamicState2PatchControlPoints = false,
 
@@ -446,10 +450,10 @@ static void pvr_physical_device_get_supported_features(
       .extendedDynamicState3TessellationDomainOrigin = false,
       .extendedDynamicState3DepthClampEnable = false,
       .extendedDynamicState3PolygonMode = false,
-      .extendedDynamicState3RasterizationSamples = true,
-      .extendedDynamicState3SampleMask = true,
-      .extendedDynamicState3AlphaToCoverageEnable = true,
-      .extendedDynamicState3AlphaToOneEnable = true,
+      .extendedDynamicState3RasterizationSamples = !is_volcanic,
+      .extendedDynamicState3SampleMask = !is_volcanic,
+      .extendedDynamicState3AlphaToCoverageEnable = !is_volcanic,
+      .extendedDynamicState3AlphaToOneEnable = !is_volcanic,
       .extendedDynamicState3LogicOpEnable = false,
       .extendedDynamicState3ColorBlendEnable = false,
       .extendedDynamicState3ColorBlendEquation = false,

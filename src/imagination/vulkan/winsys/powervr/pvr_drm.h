@@ -79,6 +79,12 @@ struct pvr_drm_winsys {
    /* Optional heaps */
    bool rgn_hdr_heap_present;
    struct pvr_drm_winsys_heap rgn_hdr_heap;
+   bool pds_indirect_heap_present;
+   struct pvr_drm_winsys_heap pds_indirect_heap;
+   bool vdm_dce_heap_present;
+   struct pvr_drm_winsys_heap vdm_dce_heap;
+   bool texture_state_heap_present;
+   struct pvr_drm_winsys_heap texture_state_heap;
 
    /* vma's for carveout memory regions */
    struct pvr_winsys_vma *pds_vma;
