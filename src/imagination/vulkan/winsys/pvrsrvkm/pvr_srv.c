@@ -22,19 +22,16 @@
  */
 
 #include <assert.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <unistd.h>
 #include <xf86drm.h>
 
+#include "c11/threads.h"
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
-#include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_srv.h"
 #include "pvr_srv_bo.h"
@@ -53,377 +50,32 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/u_atomic.h"
-#include "vk_device.h"
+#include "util/u_debug.h"
 #include "vk_log.h"
 #include "vk_sync.h"
 #include "vk_sync_timeline.h"
 
-void pvr_srv_winsys_mark_deferred_loss(struct pvr_srv_winsys *srv_ws,
-                                       const char *msg)
-{
-   if (!srv_ws)
-      return;
+static once_flag pvr_srv_max_timeout_once = ONCE_FLAG_INIT;
+static uint64_t pvr_srv_max_timeout_ms = 0;
 
-   p_atomic_set(&srv_ws->base.device_lost, 1);
-   if (srv_ws->base.vk_device) {
-      struct pvr_device *pvr_dev =
-         container_of(srv_ws->base.vk_device, struct pvr_device, vk);
-      if (srv_ws->base.is_volcanic)
-         p_atomic_set(&pvr_dev->volcanic_unquiesced_loss, 1);
-      vk_device_set_lost(srv_ws->base.vk_device, "%s", msg);
-   }
+static void pvr_srv_init_max_timeout_ms(void)
+{
+   int64_t val = debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
+   pvr_srv_max_timeout_ms = val > 0 ? (uint64_t)val : 0;
 }
 
-static void pvr_srv_deferred_increment_and_close(struct pvr_srv_winsys *srv_ws,
-                                                 int gpu_fd,
-                                                 int sw_timeline_fd,
-                                                 bool try_increment)
+uint64_t pvr_srv_kick_retry_deadline_ns(void)
 {
-   if (try_increment && sw_timeline_fd >= 0) {
-      VkResult res = pvr_srv_sw_sync_timeline_increment(sw_timeline_fd, NULL);
-      if (res != VK_SUCCESS) {
-         pvr_srv_winsys_mark_deferred_loss(
-            srv_ws,
-            "PVR Services deferred SW fence increment failed");
-      }
-   }
+   call_once(&pvr_srv_max_timeout_once, pvr_srv_init_max_timeout_ms);
 
-   if (gpu_fd >= 0)
-      close(gpu_fd);
-   if (sw_timeline_fd >= 0)
-      close(sw_timeline_fd);
-}
+   if (pvr_srv_max_timeout_ms == 0 ||
+       pvr_srv_max_timeout_ms > UINT64_MAX / 1000000ULL)
+      return UINT64_MAX;
 
-static bool pvr_srv_deferred_bridge_init(struct pvr_srv_winsys *srv_ws)
-{
-   struct pvr_srv_deferred_bridge *bridge = &srv_ws->deferred_bridge;
-
-   bridge->wake_pipe[0] = -1;
-   bridge->wake_pipe[1] = -1;
-
-   if (mtx_init(&bridge->mtx, mtx_plain) != thrd_success)
-      return false;
-
-   bridge->mtx_initialized = true;
-   return true;
-}
-
-static void pvr_srv_deferred_bridge_wake(int wake_wr)
-{
-   if (wake_wr < 0)
-      return;
-
-   uint8_t byte = 1;
-   ssize_t ret;
-   do {
-      ret = write(wake_wr, &byte, sizeof(byte));
-   } while (ret < 0 && errno == EINTR);
-}
-
-static void pvr_srv_deferred_bridge_finish(struct pvr_srv_winsys *srv_ws)
-{
-   struct pvr_srv_deferred_bridge *bridge = &srv_ws->deferred_bridge;
-
-   if (!bridge->mtx_initialized)
-      return;
-
-   mtx_lock(&bridge->mtx);
-   bridge->stop = true;
-   const bool started = bridge->started;
-   const int wake_wr = bridge->wake_pipe[1];
-   mtx_unlock(&bridge->mtx);
-
-   if (started) {
-      pvr_srv_deferred_bridge_wake(wake_wr);
-      thrd_join(bridge->thread, NULL);
-      bridge->started = false;
-   }
-
-   for (uint32_t i = 0; i < bridge->count; i++) {
-      const bool ready = pvr_sync_fd_poll_ready(bridge->watches[i].gpu_fd) > 0;
-      pvr_srv_deferred_increment_and_close(srv_ws,
-                                           bridge->watches[i].gpu_fd,
-                                           bridge->watches[i].sw_timeline_fd,
-                                           ready);
-   }
-   bridge->count = 0;
-
-   if (bridge->wake_pipe[0] >= 0) {
-      close(bridge->wake_pipe[0]);
-      bridge->wake_pipe[0] = -1;
-   }
-   if (bridge->wake_pipe[1] >= 0) {
-      close(bridge->wake_pipe[1]);
-      bridge->wake_pipe[1] = -1;
-   }
-
-   free(bridge->watches);
-   bridge->watches = NULL;
-   bridge->capacity = 0;
-
-   mtx_destroy(&bridge->mtx);
-   bridge->mtx_initialized = false;
-}
-
-static int pvr_srv_deferred_bridge_thread(void *arg)
-{
-   struct pvr_srv_winsys *srv_ws = arg;
-   struct pvr_srv_deferred_bridge *bridge = &srv_ws->deferred_bridge;
-   struct pvr_srv_deferred_watch *local = NULL;
-   struct pollfd *pfds = NULL;
-   uint32_t local_cap = 0;
-
-   for (;;) {
-      mtx_lock(&bridge->mtx);
-      if (bridge->stop) {
-         struct pvr_srv_deferred_watch *drain = bridge->watches;
-         const uint32_t drain_count = bridge->count;
-         bridge->watches = NULL;
-         bridge->count = 0;
-         bridge->capacity = 0;
-         mtx_unlock(&bridge->mtx);
-
-         for (uint32_t i = 0; i < drain_count; i++) {
-            const bool ready = pvr_sync_fd_poll_ready(drain[i].gpu_fd) > 0;
-            pvr_srv_deferred_increment_and_close(srv_ws,
-                                                 drain[i].gpu_fd,
-                                                 drain[i].sw_timeline_fd,
-                                                 ready);
-         }
-         free(drain);
-         free(local);
-         free(pfds);
-         return 0;
-      }
-
-      const uint32_t needed = bridge->count;
-      if (needed > local_cap || local_cap == 0) {
-         mtx_unlock(&bridge->mtx);
-
-         const uint32_t new_cap = MAX2(needed, 8U);
-         const size_t cap_sz = new_cap;
-         if (cap_sz > (SIZE_MAX / sizeof(*pfds)) - 1 ||
-             cap_sz > SIZE_MAX / sizeof(*local)) {
-            goto fail_worker;
-         }
-
-         struct pvr_srv_deferred_watch *new_local =
-            realloc(local, cap_sz * sizeof(*new_local));
-         if (!new_local)
-            goto fail_worker;
-         local = new_local;
-
-         struct pollfd *new_pfds =
-            realloc(pfds, (1 + cap_sz) * sizeof(*new_pfds));
-         if (!new_pfds)
-            goto fail_worker;
-         pfds = new_pfds;
-
-         local_cap = new_cap;
-         continue;
-      }
-
-      pfds[0] = (struct pollfd){
-         .fd = bridge->wake_pipe[0],
-         .events = POLLIN,
-      };
-      if (needed > 0) {
-         memcpy(local, bridge->watches, needed * sizeof(*local));
-         for (uint32_t i = 0; i < needed; i++) {
-            pfds[1 + i] = (struct pollfd){
-               .fd = local[i].gpu_fd,
-               .events = POLLIN,
-            };
-         }
-      }
-      mtx_unlock(&bridge->mtx);
-
-      int poll_ret;
-      do {
-         poll_ret = poll(pfds, 1 + needed, -1);
-      } while (poll_ret < 0 && (errno == EINTR || errno == EAGAIN));
-
-      if (poll_ret < 0)
-         goto fail_worker;
-
-      if (pfds[0].revents & POLLIN) {
-         uint8_t drain_buf[64];
-         while (read(pfds[0].fd, drain_buf, sizeof(drain_buf)) > 0)
-            ;
-      }
-
-      bool any_done = false;
-      for (uint32_t i = 0; i < needed; i++) {
-         if (pfds[1 + i].revents == 0) {
-            local[i].id = 0;
-            continue;
-         }
-
-         const bool clean_ready =
-            !(pfds[1 + i].revents & (POLLERR | POLLNVAL)) &&
-            pvr_sync_fd_check_status(local[i].gpu_fd) == 0;
-         pvr_srv_deferred_increment_and_close(srv_ws,
-                                              local[i].gpu_fd,
-                                              local[i].sw_timeline_fd,
-                                              clean_ready);
-         if (!clean_ready) {
-            pvr_srv_winsys_mark_deferred_loss(
-               srv_ws,
-               "PVR Services deferred GPU fence signaled with error");
-         }
-         any_done = true;
-      }
-
-      if (any_done) {
-         mtx_lock(&bridge->mtx);
-         for (uint32_t i = 0; i < needed; i++) {
-            if (local[i].id == 0)
-               continue;
-            for (uint32_t j = 0; j < bridge->count; j++) {
-               if (bridge->watches[j].id == local[i].id) {
-                  bridge->watches[j] = bridge->watches[--bridge->count];
-                  break;
-               }
-            }
-         }
-         mtx_unlock(&bridge->mtx);
-      }
-   }
-
-fail_worker:
-   mtx_lock(&bridge->mtx);
-   bridge->failed = true;
-   struct pvr_srv_deferred_watch *drain = bridge->watches;
-   const uint32_t drain_count = bridge->count;
-   bridge->watches = NULL;
-   bridge->count = 0;
-   bridge->capacity = 0;
-   mtx_unlock(&bridge->mtx);
-
-   for (uint32_t i = 0; i < drain_count; i++) {
-      const bool ready = pvr_sync_fd_poll_ready(drain[i].gpu_fd) > 0;
-      pvr_srv_deferred_increment_and_close(srv_ws,
-                                           drain[i].gpu_fd,
-                                           drain[i].sw_timeline_fd,
-                                           ready);
-   }
-   free(drain);
-   free(local);
-   free(pfds);
-   pvr_srv_winsys_mark_deferred_loss(srv_ws,
-                                     "PVR Services deferred fence bridge failed");
-   return 0;
-}
-
-static bool pvr_srv_set_pipe_flags(int fd)
-{
-   int fd_flags = fcntl(fd, F_GETFD);
-   if (fd_flags < 0 || fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) < 0)
-      return false;
-
-   int fl_flags = fcntl(fd, F_GETFL);
-   if (fl_flags < 0 || fcntl(fd, F_SETFL, fl_flags | O_NONBLOCK) < 0)
-      return false;
-
-   return true;
-}
-
-void pvr_srv_winsys_watch_deferred_fence(struct pvr_srv_winsys *srv_ws,
-                                         int gpu_fd,
-                                         int sw_timeline_fd)
-{
-   if (gpu_fd < 0 || sw_timeline_fd < 0) {
-      if (gpu_fd >= 0)
-         close(gpu_fd);
-      if (sw_timeline_fd >= 0)
-         close(sw_timeline_fd);
-      return;
-   }
-
-   const int fast = pvr_sync_fd_poll_ready(gpu_fd);
-   if (fast != 0) {
-      pvr_srv_deferred_increment_and_close(srv_ws, gpu_fd, sw_timeline_fd,
-                                           fast > 0);
-      if (fast < 0) {
-         pvr_srv_winsys_mark_deferred_loss(
-            srv_ws,
-            "PVR Services deferred GPU fence signaled with error");
-      }
-      return;
-   }
-
-   struct pvr_srv_deferred_bridge *bridge = &srv_ws->deferred_bridge;
-   mtx_lock(&bridge->mtx);
-
-   if (bridge->stop || bridge->failed) {
-      const bool was_failed = bridge->failed;
-      mtx_unlock(&bridge->mtx);
-      const bool ready = pvr_sync_fd_poll_ready(gpu_fd) > 0;
-      pvr_srv_deferred_increment_and_close(srv_ws, gpu_fd, sw_timeline_fd,
-                                           ready);
-      if (was_failed && !ready) {
-         pvr_srv_winsys_mark_deferred_loss(
-            srv_ws,
-            "PVR Services deferred fence bridge unavailable");
-      }
-      return;
-   }
-
-   if (bridge->wake_pipe[0] < 0) {
-      int pfd[2];
-      if (pipe(pfd) != 0)
-         goto err_unlock_close;
-      if (!pvr_srv_set_pipe_flags(pfd[0]) || !pvr_srv_set_pipe_flags(pfd[1])) {
-         close(pfd[0]);
-         close(pfd[1]);
-         goto err_unlock_close;
-      }
-      bridge->wake_pipe[0] = pfd[0];
-      bridge->wake_pipe[1] = pfd[1];
-   }
-
-   if (bridge->count == bridge->capacity) {
-      if (bridge->capacity > UINT32_MAX / 2)
-         goto err_unlock_close;
-      const uint32_t new_cap = bridge->capacity ? bridge->capacity * 2 : 8;
-      const size_t cap_sz = new_cap;
-      if (cap_sz > SIZE_MAX / sizeof(struct pvr_srv_deferred_watch))
-         goto err_unlock_close;
-
-      struct pvr_srv_deferred_watch *new_watches =
-         realloc(bridge->watches, cap_sz * sizeof(*new_watches));
-      if (!new_watches)
-         goto err_unlock_close;
-      bridge->watches = new_watches;
-      bridge->capacity = new_cap;
-   }
-
-   if (!bridge->started) {
-      if (thrd_create(&bridge->thread, pvr_srv_deferred_bridge_thread, srv_ws) !=
-          thrd_success) {
-         goto err_unlock_close;
-      }
-      bridge->started = true;
-   }
-
-   bridge->watches[bridge->count++] = (struct pvr_srv_deferred_watch){
-      .id = ++bridge->next_id,
-      .gpu_fd = gpu_fd,
-      .sw_timeline_fd = sw_timeline_fd,
-   };
-   const int wake_wr = bridge->wake_pipe[1];
-   mtx_unlock(&bridge->mtx);
-
-   pvr_srv_deferred_bridge_wake(wake_wr);
-   return;
-
-err_unlock_close:
-   mtx_unlock(&bridge->mtx);
-   pvr_srv_deferred_increment_and_close(srv_ws, gpu_fd, sw_timeline_fd,
-                                        pvr_sync_fd_poll_ready(gpu_fd) > 0);
-   pvr_srv_winsys_mark_deferred_loss(srv_ws,
-                                     "Failed to watch deferred PVR Services fence");
+   return (uint64_t)os_time_get_absolute_timeout(
+      pvr_srv_max_timeout_ms * 1000000ULL);
 }
 
 /* carveout_size can be 0 when no carveout is needed. carveout_address must
@@ -969,8 +621,6 @@ static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ws);
    int fd = ws->render_fd;
 
-   pvr_srv_deferred_bridge_finish(srv_ws);
-
    if (srv_ws->presignaled_sync) {
       vk_sync_destroy(&srv_ws->presignaled_sync_device->vk,
                       &srv_ws->presignaled_sync->base);
@@ -1406,10 +1056,6 @@ VkResult pvr_srv_winsys_create(const int render_fd,
 
    srv_ws->abi = abi;
    simple_mtx_init(&srv_ws->presignaled_sync_mtx, mtx_plain);
-   if (!pvr_srv_deferred_bridge_init(srv_ws)) {
-      result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
-      goto err_vk_free_srv_ws;
-   }
 
    int ret = pvr_device_info_init(&srv_ws->dev_info, bvnc);
    if (ret) {
@@ -1449,8 +1095,8 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    srv_ws->base.sync_types[1] = &srv_ws->base.timeline_syncobj_type.sync;
    srv_ws->base.sync_types[2] = NULL;
 
-   /* Services uses emulated timelines (VK_QUEUE_SUBMIT_MODE_DEFERRED), so
-    * threaded submit is disabled.
+   /* Threaded submit requires VK_SYNC_FEATURE_WAIT_PENDING which pvrsrv
+    * doesn't support.
     */
    srv_ws->base.features.supports_threaded_submit = false;
 
@@ -1472,7 +1118,6 @@ err_pvr_srv_memctx_finish:
    pvr_srv_memctx_finish(srv_ws);
 
 err_vk_free_srv_ws:
-   pvr_srv_deferred_bridge_finish(srv_ws);
    simple_mtx_destroy(&srv_ws->presignaled_sync_mtx);
    vk_free(alloc, srv_ws);
 

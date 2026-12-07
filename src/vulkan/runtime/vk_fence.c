@@ -34,7 +34,6 @@
 #include "vk_device.h"
 #include "vk_log.h"
 #include "vk_physical_device.h"
-#include "vk_queue.h"
 #include "vk_util.h"
 
 static VkExternalFenceHandleTypeFlags
@@ -267,8 +266,6 @@ vk_common_WaitForFences(VkDevice _device,
    uint64_t abs_timeout_ns = os_time_get_absolute_timeout(timeout);
 
    STACK_ARRAY(struct vk_sync_wait, waits, fenceCount);
-   if (!waits)
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    for (uint32_t i = 0; i < fenceCount; i++) {
       VK_FROM_HANDLE(vk_fence, fence, pFences[i]);
@@ -439,51 +436,22 @@ vk_common_GetFenceFdKHR(VkDevice _device,
          return result;
       break;
 
-   case VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT: {
+   case VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT:
       /* There's no direct spec quote for this but the same rules as for
        * semaphore export apply.  We can't export a sync file from a fence
        * if the fence event hasn't been submitted to the kernel yet.
        */
-      bool exported = false;
       if (vk_device_supports_threaded_submit(device)) {
          result = vk_sync_wait(device, sync, 0,
                                VK_SYNC_WAIT_PENDING,
                                UINT64_MAX);
          if (unlikely(result != VK_SUCCESS))
             return result;
-      } else if (device->submit_mode == VK_QUEUE_SUBMIT_MODE_DEFERRED &&
-                 (sync->type->features & VK_SYNC_FEATURE_WAIT_PENDING)) {
-         /* Probe target first without touching any queue mutex (avoids
-          * deadlocking on unrelated busy queues when already signaled/ready).
-          */
-         result = vk_sync_wait(device, sync, 0, VK_SYNC_WAIT_PENDING, 0);
-         if (result == VK_TIMEOUT) {
-            result = vk_device_export_deferred_sync_file(device, sync, pFd);
-            if (result == VK_SUCCESS) {
-               exported = true;
-            } else if (result == VK_TIMEOUT) {
-               result = vk_device_flush(device);
-               if (unlikely(result != VK_SUCCESS))
-                  return result;
-
-               result = vk_sync_wait(device, sync, 0,
-                                     VK_SYNC_WAIT_PENDING,
-                                     UINT64_MAX);
-               if (unlikely(result != VK_SUCCESS))
-                  return result;
-            } else {
-               return result;
-            }
-         } else if (unlikely(result != VK_SUCCESS)) {
-            return result;
-         }
       }
 
-      if (!exported) {
-         result = vk_sync_export_sync_file(device, sync, pFd);
-         if (unlikely(result != VK_SUCCESS))
-            return result;
-      }
+      result = vk_sync_export_sync_file(device, sync, pFd);
+      if (unlikely(result != VK_SUCCESS))
+         return result;
 
       /* From the Vulkan 1.2.194 spec:
        *
@@ -503,7 +471,6 @@ vk_common_GetFenceFdKHR(VkDevice _device,
             return result;
       }
       break;
-   }
 
    default:
       UNREACHABLE("Invalid fence export handle type");

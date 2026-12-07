@@ -127,11 +127,6 @@ enum vk_sync_features {
     * request which would cause that wait to unblock.
     */
    VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL  = (1 << 9),
-
-   /** Set if sync_type::wait / wait_many is cheap and stateless to re-enter
-    * in bounded slices so vk_sync_wait*() can poll device loss during long waits.
-    */
-   VK_SYNC_FEATURE_SLICED_WAIT         = (1 << 10),
 };
 
 struct vk_sync_signal;
@@ -291,14 +286,6 @@ struct vk_sync_type {
    VkResult (*export_sync_file)(struct vk_device *device,
                                 struct vk_sync *sync,
                                 int *sync_file);
-
-   /** Initialize a newly-created binary sync object with a pending
-    *  exportable sync file that will signal when this sync object later
-    *  receives its completion payload.
-    */
-   VkResult (*init_deferred_sync_file)(struct vk_device *device,
-                                       struct vk_sync *sync,
-                                       int *sync_file);
 
    /** Permanently imports the given handle or name into this vk_sync
     *

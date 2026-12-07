@@ -33,7 +33,6 @@
 #include "pvr_device.h"
 #include "pvr_macros.h"
 #include "pvr_srv.h"
-#include "pvr_srv_bridge.h"
 #include "pvr_srv_job_common.h"
 #include "pvr_srv_sync.h"
 #include "util/libsync.h"
@@ -46,46 +45,6 @@
 #include "vk_log.h"
 #include "vk_sync.h"
 #include "vk_util.h"
-
-static void pvr_srv_sync_complete_deferred(struct pvr_srv_winsys *srv_ws,
-                                           int sw_tl_fd,
-                                           int watch_fd,
-                                           bool immediate_signal,
-                                           bool fatal_handoff_failure)
-{
-   if (sw_tl_fd < 0) {
-      if (watch_fd >= 0)
-         close(watch_fd);
-      return;
-   }
-
-   if (immediate_signal) {
-      VkResult inc_res = pvr_srv_sw_sync_timeline_increment(sw_tl_fd, NULL);
-      close(sw_tl_fd);
-      if (watch_fd >= 0)
-         close(watch_fd);
-      if (inc_res != VK_SUCCESS) {
-         pvr_srv_winsys_mark_deferred_loss(
-            srv_ws,
-            "PVR Services deferred SW fence increment failed");
-      }
-      return;
-   }
-
-   if (watch_fd >= 0 && srv_ws != NULL) {
-      pvr_srv_winsys_watch_deferred_fence(srv_ws, watch_fd, sw_tl_fd);
-      return;
-   }
-
-   if (watch_fd >= 0)
-      close(watch_fd);
-   close(sw_tl_fd);
-   if (fatal_handoff_failure) {
-      pvr_srv_winsys_mark_deferred_loss(
-         srv_ws,
-         "PVR Services deferred fence handoff failed");
-   }
-}
 
 static VkResult pvr_srv_sync_init(struct vk_device *device,
                                   struct vk_sync *sync,
@@ -101,12 +60,8 @@ static VkResult pvr_srv_sync_init(struct vk_device *device,
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   srv_sync->ws =
-      device ? to_pvr_srv_winsys(container_of(device, struct pvr_device, vk)->ws)
-             : NULL;
    srv_sync->signaled = initial_value ? true : false;
    srv_sync->fd = -1;
-   srv_sync->deferred_sw_timeline_fd = -1;
 
    return VK_SUCCESS;
 }
@@ -117,10 +72,6 @@ void pvr_srv_sync_finish(struct vk_device *device, struct vk_sync *sync)
 
    if (srv_sync->fd != -1)
       close(srv_sync->fd);
-   if (srv_sync->deferred_sw_timeline_fd != -1) {
-      close(srv_sync->deferred_sw_timeline_fd);
-      srv_sync->deferred_sw_timeline_fd = -1;
-   }
    u_cnd_monotonic_destroy(&srv_sync->cond);
    mtx_destroy(&srv_sync->mtx);
 }
@@ -128,59 +79,28 @@ void pvr_srv_sync_finish(struct vk_device *device, struct vk_sync *sync)
 /* Note: function closes the fd. */
 static void pvr_set_sync_state(struct pvr_srv_sync *srv_sync, bool signaled)
 {
-   int sw_tl_fd;
-   struct pvr_srv_winsys *srv_ws;
-
    mtx_lock(&srv_sync->mtx);
    if (srv_sync->fd != -1) {
       close(srv_sync->fd);
       srv_sync->fd = -1;
    }
 
-   sw_tl_fd = srv_sync->deferred_sw_timeline_fd;
-   srv_sync->deferred_sw_timeline_fd = -1;
-   srv_ws = srv_sync->ws;
-
    srv_sync->signaled = signaled;
    if (signaled)
       u_cnd_monotonic_broadcast(&srv_sync->cond);
    mtx_unlock(&srv_sync->mtx);
-
-   pvr_srv_sync_complete_deferred(srv_ws, sw_tl_fd, -1, signaled, signaled);
 }
 
 void pvr_srv_set_sync_payload(struct pvr_srv_sync *srv_sync, int payload)
 {
-   int sw_tl_fd;
-   int watch_fd = -1;
-   struct pvr_srv_winsys *srv_ws;
-   bool immediate_signal = (payload == -1);
-   bool fatal_handoff_failure = false;
-
    mtx_lock(&srv_sync->mtx);
    if (srv_sync->fd != -1)
       close(srv_sync->fd);
 
-   sw_tl_fd = srv_sync->deferred_sw_timeline_fd;
-   srv_sync->deferred_sw_timeline_fd = -1;
-   srv_ws = srv_sync->ws;
-
    srv_sync->fd = payload;
    srv_sync->signaled = (payload == -1);
-   if (sw_tl_fd >= 0 && payload >= 0) {
-      watch_fd = os_dupfd_cloexec(payload);
-      if (watch_fd < 0) {
-         if (pvr_sync_fd_poll_ready(payload) > 0)
-            immediate_signal = true;
-         else
-            fatal_handoff_failure = true;
-      }
-   }
    u_cnd_monotonic_broadcast(&srv_sync->cond);
    mtx_unlock(&srv_sync->mtx);
-
-   pvr_srv_sync_complete_deferred(srv_ws, sw_tl_fd, watch_fd, immediate_signal,
-                                  fatal_handoff_failure);
 }
 
 VkResult pvr_srv_sync_dup_fd(struct pvr_srv_sync *srv_sync, int *fd_out)
@@ -331,18 +251,9 @@ static VkResult pvr_srv_sync_mark_lost(struct vk_device *device,
 
 static VkResult pvr_srv_sync_get_status(struct vk_device *device,
                                         struct vk_sync *wait,
-                                        enum vk_sync_wait_flags wait_flags,
                                         uint64_t abs_timeout_ns)
 {
    struct pvr_srv_sync *srv_sync = to_srv_sync(wait);
-
-   if (wait_flags & VK_SYNC_WAIT_PENDING) {
-      mtx_lock(&srv_sync->mtx);
-      VkResult res =
-         pvr_srv_sync_wait_pending_locked(device, srv_sync, abs_timeout_ns);
-      mtx_unlock(&srv_sync->mtx);
-      return res;
-   }
 
    const int timeout_ms = pvr_get_relative_time_ms(abs_timeout_ns);
    if (timeout_ms == 0) {
@@ -429,7 +340,6 @@ static VkResult pvr_srv_sync_wait_many(struct vk_device *device,
          VkResult result =
             pvr_srv_sync_get_status(device,
                                     waits[i].sync,
-                                    wait_flags,
                                     wait_any ? 0 : abs_timeout_ns);
 
          if (result != VK_TIMEOUT && (wait_any || result != VK_SUCCESS))
@@ -467,42 +377,18 @@ static VkResult pvr_srv_sync_move(struct vk_device *device,
       mtx_lock(&srv_src_sync->mtx);
       int moved_fd = srv_src_sync->fd;
       bool moved_signaled = srv_src_sync->signaled;
-      int moved_sw_tl_fd = srv_src_sync->deferred_sw_timeline_fd;
       srv_src_sync->fd = -1;
       srv_src_sync->signaled = false;
-      srv_src_sync->deferred_sw_timeline_fd = -1;
       mtx_unlock(&srv_src_sync->mtx);
 
-      int dst_old_sw_tl_fd;
-      int watch_fd = -1;
-      struct pvr_srv_winsys *dst_ws;
-      bool dst_immediate = moved_signaled;
-      bool fatal_handoff_failure = false;
       mtx_lock(&srv_dst_sync->mtx);
       if (srv_dst_sync->fd != -1)
          close(srv_dst_sync->fd);
-      dst_old_sw_tl_fd = srv_dst_sync->deferred_sw_timeline_fd;
-      dst_ws = srv_dst_sync->ws;
       srv_dst_sync->fd = moved_fd;
       srv_dst_sync->signaled = moved_signaled;
-      srv_dst_sync->deferred_sw_timeline_fd = moved_sw_tl_fd;
-      if (dst_old_sw_tl_fd >= 0 && !moved_signaled && moved_fd >= 0) {
-         watch_fd = os_dupfd_cloexec(moved_fd);
-         if (watch_fd < 0) {
-            if (pvr_sync_fd_poll_ready(moved_fd) > 0)
-               dst_immediate = true;
-            else
-               fatal_handoff_failure = true;
-         }
-      }
       if (moved_signaled || moved_fd >= 0)
          u_cnd_monotonic_broadcast(&srv_dst_sync->cond);
       mtx_unlock(&srv_dst_sync->mtx);
-
-      if (dst_old_sw_tl_fd >= 0) {
-         pvr_srv_sync_complete_deferred(dst_ws, dst_old_sw_tl_fd, watch_fd,
-                                        dst_immediate, fatal_handoff_failure);
-      }
       return VK_SUCCESS;
    }
 
@@ -579,55 +465,6 @@ static VkResult pvr_srv_sync_export_sync_file(struct vk_device *device,
                     "Cannot export sync file from unsignaled PVR Services sync without a pending payload");
 }
 
-static VkResult pvr_srv_sync_init_deferred_sync_file(struct vk_device *device,
-                                                    struct vk_sync *sync,
-                                                    int *sync_file)
-{
-   struct pvr_device *driver_device =
-      container_of(device, struct pvr_device, vk);
-   struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(driver_device->ws);
-   struct pvr_srv_sync *srv_sync = to_srv_sync(sync);
-   int timeline_fd = -1;
-   int sw_fence_fd = -1;
-   VkResult result;
-
-   mtx_lock(&srv_sync->mtx);
-   const bool already_ready = srv_sync->signaled || srv_sync->fd >= 0;
-   mtx_unlock(&srv_sync->mtx);
-   if (already_ready)
-      return pvr_srv_sync_export_sync_file(device, sync, sync_file);
-
-   result = pvr_srv_create_timeline(srv_ws->base.render_fd, &timeline_fd);
-   if (result != VK_SUCCESS)
-      return result;
-
-   result = pvr_srv_set_timeline_sw_only(timeline_fd);
-   if (result != VK_SUCCESS)
-      goto err_close_timeline;
-
-   result = pvr_srv_create_sw_fence(timeline_fd, &sw_fence_fd, NULL);
-   if (result != VK_SUCCESS)
-      goto err_close_timeline;
-
-   mtx_lock(&srv_sync->mtx);
-   if (srv_sync->signaled || srv_sync->fd >= 0) {
-      mtx_unlock(&srv_sync->mtx);
-      close(sw_fence_fd);
-      close(timeline_fd);
-      return pvr_srv_sync_export_sync_file(device, sync, sync_file);
-   }
-   assert(srv_sync->deferred_sw_timeline_fd < 0);
-   srv_sync->deferred_sw_timeline_fd = timeline_fd;
-   mtx_unlock(&srv_sync->mtx);
-
-   *sync_file = sw_fence_fd;
-   return VK_SUCCESS;
-
-err_close_timeline:
-   close(timeline_fd);
-   return result;
-}
-
 const struct vk_sync_type pvr_srv_sync_type = {
    .size = sizeof(struct pvr_srv_sync),
    /* clang-format off */
@@ -637,9 +474,7 @@ const struct vk_sync_type pvr_srv_sync_type = {
                VK_SYNC_FEATURE_CPU_WAIT |
                VK_SYNC_FEATURE_CPU_RESET |
                VK_SYNC_FEATURE_CPU_SIGNAL |
-               VK_SYNC_FEATURE_WAIT_ANY |
-               VK_SYNC_FEATURE_WAIT_PENDING |
-               VK_SYNC_FEATURE_SLICED_WAIT,
+               VK_SYNC_FEATURE_WAIT_ANY,
    /* clang-format on */
    .init = pvr_srv_sync_init,
    .finish = pvr_srv_sync_finish,
@@ -649,5 +484,4 @@ const struct vk_sync_type pvr_srv_sync_type = {
    .move = pvr_srv_sync_move,
    .import_sync_file = pvr_srv_sync_import_sync_file,
    .export_sync_file = pvr_srv_sync_export_sync_file,
-   .init_deferred_sync_file = pvr_srv_sync_init_deferred_sync_file,
 };

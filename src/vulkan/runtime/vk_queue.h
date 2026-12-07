@@ -89,12 +89,10 @@ struct vk_queue {
       enum vk_queue_submit_mode mode;
 
       mtx_t mutex;
-      mtx_t flush_mutex;
       cnd_t push;
       cnd_t pop;
 
       struct list_head submits;
-      struct vk_queue_submit *inflight_submit;
 
       bool thread_run;
       thrd_t thread;
@@ -222,8 +220,7 @@ vk_queue_is_emulated(const struct vk_queue *queue)
 static inline bool
 vk_queue_is_empty(struct vk_queue *queue)
 {
-   return list_is_empty(&queue->submit.submits) &&
-          queue->submit.inflight_submit == NULL;
+   return list_is_empty(&queue->submit.submits);
 }
 
 static inline void
@@ -253,13 +250,6 @@ VkResult vk_queue_enable_submit_thread(struct vk_queue *queue);
 
 VkResult vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out);
 
-VkResult MUST_CHECK
-vk_device_export_deferred_sync_file(struct vk_device *device,
-                                    struct vk_sync *sync,
-                                    int *sync_file);
-
-uint64_t vk_queue_get_max_abs_timeout_ns(void);
-
 VkResult PRINTFLIKE(4, 5)
 _vk_queue_set_lost(struct vk_queue *queue,
                    const char *file, int line,
@@ -279,8 +269,6 @@ vk_queue_is_lost(struct vk_queue *queue)
 
 #define vk_foreach_queue_safe(queue, device) \
    list_for_each_entry_safe(struct vk_queue, queue, &(device)->queues, link)
-
-struct vk_queue_shared_sync;
 
 struct vk_queue_submit {
    struct list_head link;
@@ -310,15 +298,7 @@ struct vk_queue_submit {
    VkSparseImageMemoryBind *_image_bind_entries;
 
    bool _has_binary_permanent_semaphore_wait;
-   bool _has_detached_wait_payload;
    struct vk_sync **_wait_temps;
-   struct vk_queue_shared_sync **_wait_handoffs;
-   struct vk_sync **_signal_temps;
-   struct vk_sync **_orig_signal_syncs;
-   struct vk_queue_shared_sync **_signal_handoffs;
-   bool *_signal_is_fence;
-   bool *_signal_consumed;
-   struct vk_queue_shared_sync *_idle_sync;
    struct vk_sync_timeline_point **_wait_points;
    struct vk_sync_timeline_point **_signal_points;
    bool is_protected;

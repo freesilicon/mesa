@@ -36,7 +36,6 @@
 #include "vk_device.h"
 #include "vk_log.h"
 #include "vk_physical_device.h"
-#include "vk_queue.h"
 #include "vk_util.h"
 
 static VkExternalSemaphoreHandleTypeFlags
@@ -343,8 +342,6 @@ vk_common_WaitSemaphores(VkDevice _device,
 
    const uint32_t wait_count = pWaitInfo->semaphoreCount;
    STACK_ARRAY(struct vk_sync_wait, waits, pWaitInfo->semaphoreCount);
-   if (!waits)
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    for (uint32_t i = 0; i < wait_count; i++) {
       VK_FROM_HANDLE(vk_semaphore, semaphore, pWaitInfo->pSemaphores[i]);
@@ -648,7 +645,7 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
          return result;
       break;
 
-   case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT: {
+   case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT:
       /* From the Vulkan 1.2.194 spec:
        *
        *    VUID-VkSemaphoreGetFdInfoKHR-handleType-03253
@@ -676,46 +673,17 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
        * However, thanks to the above bit of spec text, that wait should never
        * block for long.
        */
-      bool exported = false;
       if (vk_device_supports_threaded_submit(device)) {
          result = vk_sync_wait(device, sync, 0,
                                VK_SYNC_WAIT_PENDING,
                                UINT64_MAX);
          if (unlikely(result != VK_SUCCESS))
             return result;
-      } else if (device->submit_mode == VK_QUEUE_SUBMIT_MODE_DEFERRED &&
-                 (sync->type->features & VK_SYNC_FEATURE_WAIT_PENDING)) {
-         /* Probe target first without touching any queue mutex (avoids
-          * deadlocking on unrelated busy queues when already signaled/ready).
-          */
-         result = vk_sync_wait(device, sync, 0, VK_SYNC_WAIT_PENDING, 0);
-         if (result == VK_TIMEOUT) {
-            result = vk_device_export_deferred_sync_file(device, sync, pFd);
-            if (result == VK_SUCCESS) {
-               exported = true;
-            } else if (result == VK_TIMEOUT) {
-               result = vk_device_flush(device);
-               if (unlikely(result != VK_SUCCESS))
-                  return result;
-
-               result = vk_sync_wait(device, sync, 0,
-                                     VK_SYNC_WAIT_PENDING,
-                                     UINT64_MAX);
-               if (unlikely(result != VK_SUCCESS))
-                  return result;
-            } else {
-               return result;
-            }
-         } else if (unlikely(result != VK_SUCCESS)) {
-            return result;
-         }
       }
 
-      if (!exported) {
-         result = vk_sync_export_sync_file(device, sync, pFd);
-         if (unlikely(result != VK_SUCCESS))
-            return result;
-      }
+      result = vk_sync_export_sync_file(device, sync, pFd);
+      if (unlikely(result != VK_SUCCESS))
+         return result;
 
       /* From the Vulkan 1.2.194 spec:
        *
@@ -735,7 +703,6 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
             return result;
       }
       break;
-   }
 
    default:
       UNREACHABLE("Invalid semaphore export handle type");

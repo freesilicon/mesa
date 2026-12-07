@@ -309,9 +309,6 @@ struct vk_device {
     */
    enum vk_queue_submit_mode submit_mode;
 
-   /* Incremented when a deferred queue flush publishes signals */
-   uint32_t deferred_flush_seq;
-
    struct vk_memory_trace_data memory_trace_data;
 
    mtx_t swapchain_private_mtx;

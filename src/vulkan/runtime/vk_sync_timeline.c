@@ -137,8 +137,7 @@ vk_sync_timeline_init(struct vk_device *device,
 static VkResult
 vk_sync_timeline_gc_locked(struct vk_device *device,
                            struct vk_sync_timeline_state *state,
-                           bool drain,
-                           bool force_lost_retire);
+                           bool drain);
 
 static void
 vk_sync_timeline_finish(struct vk_device *device,
@@ -154,7 +153,7 @@ vk_sync_timeline_finish(struct vk_device *device,
     * those held by waits or vk_queue_submit().
     */
    mtx_lock(&state->mutex);
-   vk_sync_timeline_gc_locked(device, state, true, true);
+   vk_sync_timeline_gc_locked(device, state, true);
    assert(list_is_empty(&state->pending_points));
    mtx_unlock(&state->mutex);
 
@@ -184,7 +183,7 @@ vk_sync_timeline_alloc_point_locked(struct vk_device *device,
    struct vk_sync_timeline_point *point;
    VkResult result;
 
-   result = vk_sync_timeline_gc_locked(device, state, false, false);
+   result = vk_sync_timeline_gc_locked(device, state, false);
    if (unlikely(result != VK_SUCCESS))
       return result;
 
@@ -333,8 +332,7 @@ vk_sync_timeline_complete_point_locked(struct vk_device *device,
 static VkResult
 vk_sync_timeline_gc_locked(struct vk_device *device,
                            struct vk_sync_timeline_state *state,
-                           bool drain,
-                           bool force_lost_retire)
+                           bool drain)
 {
    list_for_each_entry_safe(struct vk_sync_timeline_point, point,
                             &state->pending_points, link) {
@@ -342,8 +340,7 @@ vk_sync_timeline_gc_locked(struct vk_device *device,
        * happened. If this point has a greater serial, it means the point
        * hasn't been submitted yet.
        */
-      if (point->value > state->highest_pending &&
-          !(force_lost_retire && vk_device_is_lost_no_report(device)))
+      if (point->value > state->highest_pending)
          return VK_SUCCESS;
 
       /* If someone is waiting on this time point, consider it busy and don't
@@ -363,19 +360,11 @@ vk_sync_timeline_gc_locked(struct vk_device *device,
                                      VK_SYNC_WAIT_COMPLETE,
                                      0 /* abs_timeout_ns */);
       if (result == VK_TIMEOUT) {
-         if (force_lost_retire && vk_device_is_lost_no_report(device)) {
-            vk_sync_timeline_complete_point_locked(device, state, point);
-            continue;
-         }
          /* We walk the list in-order so if this time point is still busy so
           * is every following time point
           */
          return VK_SUCCESS;
       } else if (result != VK_SUCCESS) {
-         if (force_lost_retire && vk_device_is_lost_no_report(device)) {
-            vk_sync_timeline_complete_point_locked(device, state, point);
-            continue;
-         }
          return result;
       }
 
@@ -458,7 +447,7 @@ vk_sync_timeline_signal_locked(struct vk_device *device,
                                struct vk_sync_timeline_state *state,
                                uint64_t value)
 {
-   VkResult result = vk_sync_timeline_gc_locked(device, state, true, false);
+   VkResult result = vk_sync_timeline_gc_locked(device, state, true);
    if (unlikely(result != VK_SUCCESS))
       return result;
 
@@ -500,7 +489,7 @@ vk_sync_timeline_get_value(struct vk_device *device,
    struct vk_sync_timeline_state *state = to_vk_sync_timeline_state(sync);
 
    mtx_lock(&state->mutex);
-   VkResult result = vk_sync_timeline_gc_locked(device, state, true, false);
+   VkResult result = vk_sync_timeline_gc_locked(device, state, true);
    mtx_unlock(&state->mutex);
 
    if (result != VK_SUCCESS)
@@ -518,32 +507,17 @@ vk_sync_timeline_wait_locked(struct vk_device *device,
                              enum vk_sync_wait_flags wait_flags,
                              uint64_t abs_timeout_ns)
 {
+   struct timespec abs_timeout_ts;
+   timespec_from_nsec(&abs_timeout_ts, abs_timeout_ns);
+
    /* Wait on the queue_submit condition variable until the timeline has a
     * time point pending that's at least as high as wait_value.
     */
    while (state->highest_pending < wait_value) {
-      if (vk_device_is_lost_no_report(device))
-         return VK_ERROR_DEVICE_LOST;
-
-      uint64_t step_deadline = abs_timeout_ns;
-      if (abs_timeout_ns > 0) {
-         const uint64_t slice_deadline =
-            (uint64_t)os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL);
-         if (slice_deadline < step_deadline)
-            step_deadline = slice_deadline;
-      }
-
-      struct timespec abs_timeout_ts;
-      timespec_from_nsec(&abs_timeout_ts, step_deadline);
       int ret = u_cnd_monotonic_timedwait(&state->cond, &state->mutex,
                                           &abs_timeout_ts);
-      if (ret == thrd_timedout) {
-         if (abs_timeout_ns == 0 ||
-             (abs_timeout_ns < UINT64_MAX &&
-              (uint64_t)os_time_get_nano() >= abs_timeout_ns))
-            return VK_TIMEOUT;
-         continue;
-      }
+      if (ret == thrd_timedout)
+         return VK_TIMEOUT;
 
       if (ret != thrd_success)
          return vk_errorf(device, VK_ERROR_UNKNOWN, "cnd_timedwait failed");
@@ -552,7 +526,7 @@ vk_sync_timeline_wait_locked(struct vk_device *device,
    if (wait_flags & VK_SYNC_WAIT_PENDING)
       return VK_SUCCESS;
 
-   VkResult result = vk_sync_timeline_gc_locked(device, state, false, false);
+   VkResult result = vk_sync_timeline_gc_locked(device, state, false);
    if (result != VK_SUCCESS)
       return result;
 
@@ -612,8 +586,7 @@ vk_sync_timeline_get_type(const struct vk_sync_type *point_sync_type)
                      VK_SYNC_FEATURE_CPU_WAIT |
                      VK_SYNC_FEATURE_CPU_SIGNAL |
                      VK_SYNC_FEATURE_WAIT_ANY |
-                     VK_SYNC_FEATURE_WAIT_PENDING |
-                     (point_sync_type->features & VK_SYNC_FEATURE_SLICED_WAIT),
+                     VK_SYNC_FEATURE_WAIT_PENDING,
          .init = vk_sync_timeline_init,
          .finish = vk_sync_timeline_finish,
          .signal = vk_sync_timeline_signal,

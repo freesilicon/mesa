@@ -30,6 +30,7 @@
 #include "pvr_winsys.h"
 #include "util/macros.h"
 #include "util/os_time.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -1941,6 +1942,29 @@ VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device)
    return VK_SUCCESS;
 }
 
+static once_flag pvr_volcanic_max_timeout_once = ONCE_FLAG_INIT;
+static uint64_t pvr_volcanic_max_timeout_ms = 0;
+
+static void
+pvr_volcanic_init_max_timeout_ms(void)
+{
+   int64_t val = debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
+   pvr_volcanic_max_timeout_ms = val > 0 ? (uint64_t)val : 0;
+}
+
+static uint64_t
+pvr_volcanic_get_max_abs_timeout_ns(void)
+{
+   call_once(&pvr_volcanic_max_timeout_once, pvr_volcanic_init_max_timeout_ms);
+
+   if (pvr_volcanic_max_timeout_ms == 0 ||
+       pvr_volcanic_max_timeout_ms > UINT64_MAX / 1000000ULL)
+      return UINT64_MAX;
+
+   return (uint64_t)os_time_get_absolute_timeout(
+      pvr_volcanic_max_timeout_ms * 1000000ULL);
+}
+
 static VkResult
 pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
 {
@@ -1949,7 +1973,7 @@ pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
    if (!queue->volcanic_wait_sync)
       return VK_SUCCESS;
 
-   const uint64_t overall_deadline = vk_queue_get_max_abs_timeout_ns();
+   const uint64_t overall_deadline = pvr_volcanic_get_max_abs_timeout_ns();
    for (;;) {
       if (vk_device_is_lost_no_report(&device->vk))
          return VK_ERROR_DEVICE_LOST;
@@ -2102,7 +2126,13 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    struct pvr_volcanic_deferred_bo_batch *submit_batch = NULL;
    bool any_work_accepted = false;
    bool any_gpu_kick_submitted = false;
-   const bool has_detached_wait_payload = submit->_has_detached_wait_payload;
+   bool has_detached_wait_payload = false;
+   for (uint32_t i = 0U; i < submit->wait_count; i++) {
+      if (submit->_wait_temps[i] != NULL) {
+         has_detached_wait_payload = true;
+         break;
+      }
+   }
    VkResult result = VK_SUCCESS;
 
    result = pvr_volcanic_retire_queue_bo_batches(device, queue);

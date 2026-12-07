@@ -34,12 +34,9 @@
 #include "vk_sync.h"
 
 struct vk_device;
-struct pvr_srv_winsys;
 
 struct pvr_srv_sync {
    struct vk_sync base;
-
-   struct pvr_srv_winsys *ws;
 
    mtx_t mtx;
    struct u_cnd_monotonic cond;
@@ -48,7 +45,6 @@ struct pvr_srv_sync {
    bool signaled;
 
    int fd;
-   int deferred_sw_timeline_fd;
 };
 
 extern const struct vk_sync_type pvr_srv_sync_type;

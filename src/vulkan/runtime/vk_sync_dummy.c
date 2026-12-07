@@ -52,8 +52,7 @@ const struct vk_sync_type vk_sync_dummy_type = {
                VK_SYNC_FEATURE_GPU_WAIT |
                VK_SYNC_FEATURE_CPU_WAIT |
                VK_SYNC_FEATURE_WAIT_ANY |
-               VK_SYNC_FEATURE_WAIT_PENDING |
-               VK_SYNC_FEATURE_SLICED_WAIT,
+               VK_SYNC_FEATURE_WAIT_PENDING,
    .init = vk_sync_dummy_init,
    .finish = vk_sync_dummy_finish,
    .wait_many = vk_sync_dummy_wait_many,

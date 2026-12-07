@@ -25,7 +25,6 @@
 
 #include <assert.h>
 #include <string.h>
-#include "c11/threads.h"
 
 #include "util/u_debug.h"
 #include "util/macros.h"
@@ -304,24 +303,17 @@ assert_valid_wait(struct vk_sync *sync,
       assert(sync->type->features & VK_SYNC_FEATURE_WAIT_PENDING);
 }
 
-static int max_timeout_ms = 0;
-
-static void
-init_max_timeout_ms(void)
-{
-   max_timeout_ms = debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
-}
-
 static uint64_t
 get_max_abs_timeout_ns(void)
 {
-   static once_flag max_timeout_once = ONCE_FLAG_INIT;
-   call_once(&max_timeout_once, init_max_timeout_ms);
+   static int max_timeout_ms = -1;
+   if (max_timeout_ms < 0)
+      max_timeout_ms = debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
 
-   if (max_timeout_ms <= 0)
+   if (max_timeout_ms == 0)
       return UINT64_MAX;
    else
-      return os_time_get_absolute_timeout((uint64_t)max_timeout_ms * 1000000ull);
+      return os_time_get_absolute_timeout(max_timeout_ms * 1000000ull);
 }
 
 static VkResult
@@ -350,13 +342,6 @@ __vk_sync_wait(struct vk_device *device,
    }
 }
 
-static VkResult
-vk_sync_wait_many_bounded(struct vk_device *device,
-                          uint32_t wait_count,
-                          const struct vk_sync_wait *waits,
-                          enum vk_sync_wait_flags wait_flags,
-                          uint64_t abs_timeout_ns);
-
 VkResult
 vk_sync_wait(struct vk_device *device,
              struct vk_sync *sync,
@@ -364,15 +349,18 @@ vk_sync_wait(struct vk_device *device,
              enum vk_sync_wait_flags wait_flags,
              uint64_t abs_timeout_ns)
 {
-   assert(!(wait_flags & VK_SYNC_WAIT_ANY));
-
-   struct vk_sync_wait wait = {
-      .sync = sync,
-      .stage_mask = ~(VkPipelineStageFlags2)0,
-      .wait_value = wait_value,
-   };
-   return vk_sync_wait_many_bounded(device, 1, &wait, wait_flags,
-                                    abs_timeout_ns);
+   uint64_t max_abs_timeout_ns = get_max_abs_timeout_ns();
+   if (abs_timeout_ns > max_abs_timeout_ns) {
+      VkResult result =
+         __vk_sync_wait(device, sync, wait_value, wait_flags,
+                        max_abs_timeout_ns);
+      if (unlikely(result == VK_TIMEOUT))
+         return vk_device_set_lost(device, "Maximum timeout exceeded!");
+      return result;
+   } else {
+      return __vk_sync_wait(device, sync, wait_value, wait_flags,
+                            abs_timeout_ns);
+   }
 }
 
 static bool
@@ -449,82 +437,6 @@ __vk_sync_wait_many(struct vk_device *device,
    }
 }
 
-static bool
-can_slice_wait(uint32_t wait_count, const struct vk_sync_wait *waits)
-{
-   for (uint32_t i = 0; i < wait_count; i++) {
-      if (!(waits[i].sync->type->features & VK_SYNC_FEATURE_SLICED_WAIT))
-         return false;
-   }
-   return true;
-}
-
-static VkResult
-vk_sync_wait_many_bounded(struct vk_device *device,
-                          uint32_t wait_count,
-                          const struct vk_sync_wait *waits,
-                          enum vk_sync_wait_flags wait_flags,
-                          uint64_t abs_timeout_ns)
-{
-   if (wait_count == 0)
-      return VK_SUCCESS;
-
-   /* Non-blocking polls must not short-circuit on device loss so teardown
-    * quiescence probes (timeout == 0) still observe real GPU fence state.
-    */
-   if (abs_timeout_ns == 0)
-      return __vk_sync_wait_many(device, wait_count, waits, wait_flags, 0);
-
-   const uint64_t max_abs_timeout_ns = get_max_abs_timeout_ns();
-   const bool capped = abs_timeout_ns > max_abs_timeout_ns;
-   const uint64_t deadline = capped ? max_abs_timeout_ns : abs_timeout_ns;
-
-   if (vk_device_is_lost_no_report(device))
-      return VK_ERROR_DEVICE_LOST;
-
-   if (!can_slice_wait(wait_count, waits)) {
-      VkResult result = __vk_sync_wait_many(device, wait_count, waits,
-                                            wait_flags, deadline);
-      if (vk_device_is_lost_no_report(device))
-         return VK_ERROR_DEVICE_LOST;
-      if (capped && unlikely(result == VK_TIMEOUT))
-         return vk_device_set_lost(device, "Maximum timeout exceeded!");
-      return result;
-   }
-
-   const uint64_t poll_step_ns = 10ull * 1000000ull;
-
-   while (true) {
-      if (vk_device_is_lost_no_report(device))
-         return VK_ERROR_DEVICE_LOST;
-
-      uint64_t slice_deadline = os_time_get_absolute_timeout(poll_step_ns);
-      if (slice_deadline > deadline)
-         slice_deadline = deadline;
-
-      VkResult result = __vk_sync_wait_many(device, wait_count, waits,
-                                            wait_flags, slice_deadline);
-      if (vk_device_is_lost_no_report(device))
-         return VK_ERROR_DEVICE_LOST;
-
-      if (result != VK_TIMEOUT)
-         return result;
-
-      if (vk_device_check_status(device) == VK_ERROR_DEVICE_LOST)
-         return VK_ERROR_DEVICE_LOST;
-
-      const uint64_t now = (uint64_t)os_time_get_nano();
-      if (now >= deadline) {
-         if (capped)
-            return vk_device_set_lost(device, "Maximum timeout exceeded!");
-         return VK_TIMEOUT;
-      }
-
-      if (now < slice_deadline)
-         thrd_yield();
-   }
-}
-
 VkResult
 vk_sync_wait_many(struct vk_device *device,
                   uint32_t wait_count,
@@ -532,8 +444,18 @@ vk_sync_wait_many(struct vk_device *device,
                   enum vk_sync_wait_flags wait_flags,
                   uint64_t abs_timeout_ns)
 {
-   return vk_sync_wait_many_bounded(device, wait_count, waits, wait_flags,
-                                    abs_timeout_ns);
+   uint64_t max_abs_timeout_ns = get_max_abs_timeout_ns();
+   if (abs_timeout_ns > max_abs_timeout_ns) {
+      VkResult result =
+         __vk_sync_wait_many(device, wait_count, waits, wait_flags,
+                             max_abs_timeout_ns);
+      if (unlikely(result == VK_TIMEOUT))
+         return vk_device_set_lost(device, "Maximum timeout exceeded!");
+      return result;
+   } else {
+      return __vk_sync_wait_many(device, wait_count, waits, wait_flags,
+                                 abs_timeout_ns);
+   }
 }
 
 VkResult

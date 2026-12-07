@@ -25,20 +25,16 @@
 #define PVR_SRV_H
 
 #include <stdint.h>
-#include <poll.h>
 #include <pthread.h>
 #include <vulkan/vulkan.h>
 
-#include "c11/threads.h"
 #include "pvr_srv_sync.h"
 #include "pvr_srv_sync_prim.h"
 #include "pvr_winsys.h"
 #include "util/list.h"
 #include "util/macros.h"
-#include "util/os_time.h"
 #include "util/simple_mtx.h"
 #include "util/vma.h"
-#include "vk_queue.h"
 
 /*******************************************
    Misc defines
@@ -101,26 +97,6 @@ struct pvr_srv_winsys_heap {
    void *server_heap;
 };
 
-struct pvr_srv_deferred_watch {
-   uint64_t id;
-   int gpu_fd;
-   int sw_timeline_fd;
-};
-
-struct pvr_srv_deferred_bridge {
-   mtx_t mtx;
-   bool mtx_initialized;
-   bool started;
-   bool stop;
-   bool failed;
-   thrd_t thread;
-   int wake_pipe[2];
-   uint64_t next_id;
-   uint32_t count;
-   uint32_t capacity;
-   struct pvr_srv_deferred_watch *watches;
-};
-
 struct pvr_srv_winsys {
    struct pvr_winsys base;
 
@@ -129,7 +105,6 @@ struct pvr_srv_winsys {
    simple_mtx_t presignaled_sync_mtx;
    struct pvr_device *presignaled_sync_device;
    struct pvr_srv_sync *presignaled_sync;
-   struct pvr_srv_deferred_bridge deferred_bridge;
    struct list_head retained_umq_slots;
 
    struct pvr_device_info dev_info;
@@ -178,16 +153,6 @@ struct pvr_srv_winsys {
 VkResult pvr_srv_sync_get_presignaled_sync(struct pvr_device *device,
                                            struct pvr_srv_sync **out_sync);
 
-void pvr_srv_winsys_watch_deferred_fence(struct pvr_srv_winsys *srv_ws,
-                                         int gpu_fd,
-                                         int sw_timeline_fd);
-
-void pvr_srv_winsys_mark_deferred_loss(struct pvr_srv_winsys *srv_ws,
-                                       const char *msg);
-
-static inline uint64_t pvr_srv_kick_retry_deadline_ns(void)
-{
-   return vk_queue_get_max_abs_timeout_ns();
-}
+uint64_t pvr_srv_kick_retry_deadline_ns(void);
 
 #endif /* PVR_SRV_H */
