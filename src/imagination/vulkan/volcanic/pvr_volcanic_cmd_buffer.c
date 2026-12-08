@@ -3167,7 +3167,10 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       const pvr_dev_addr_t eot_exec_off = PVR_DEV_ADDR(
          eot_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
       struct pvr_volcanic_compute_pds_prog eot_pds = { 0 };
-      pvr_volcanic_emit_eot_pds(eot_exec_off, 0U, &eot_pds);
+      pvr_volcanic_emit_eot_pds(&device->pdevice->dev_info,
+                                eot_exec_off,
+                                0U,
+                                &eot_pds);
 
       struct pvr_pds_upload eot_upload = { 0 };
       res = pvr_gpu_upload_pds(device,
@@ -3208,7 +3211,11 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
          const pvr_dev_addr_t bgnd_exec_off = PVR_DEV_ADDR(
             bgnd_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
          struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
-         pvr_volcanic_emit_fragment_pds(bgnd_exec_off, 2U, false, &bgnd_pds);
+         pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
+                                     bgnd_exec_off,
+                                     2U,
+                                     false,
+                                     &bgnd_pds);
          assert(bgnd_pds.data_size_dw == 3U && bgnd_pds.code_size_dw == 1U &&
                 bgnd_pds.code[0] == 0xf4001002U);
 
@@ -3345,7 +3352,8 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
                      bgnd_usc_bo->dev_addr.addr -
                      device->heaps.usc_heap->base_addr.addr);
                   struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
-                  pvr_volcanic_emit_fragment_pds(bgnd_exec_off, 6U, false,
+                  pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
+                                                 bgnd_exec_off, 6U, false,
                                                  &bgnd_pds);
                   uint32_t bgnd_blob[9] = { 0 };
                   bgnd_blob[0] = bgnd_pds.data[0];
@@ -3885,7 +3893,11 @@ static void pvr_volcanic_emit_dce_draw_common(
       const pvr_dev_addr_t bgnd_exec_off = PVR_DEV_ADDR(
          bgnd_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
       struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
-      pvr_volcanic_emit_fragment_pds(bgnd_exec_off, 2U, false, &bgnd_pds);
+      pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
+                                     bgnd_exec_off,
+                                     2U,
+                                     false,
+                                     &bgnd_pds);
       assert(bgnd_pds.data_size_dw == 3U && bgnd_pds.code_size_dw == 1U &&
              bgnd_pds.code[0] == 0xf4001002U);
       bisect_bgnd_blob[0] = bgnd_pds.data[0];
@@ -4334,6 +4346,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       pds_info.instance_id = instance;
       pds_info.draw_id = draw_id;
       pvr_volcanic_emit_vertex_pds_vbo_multi(
+         &device->pdevice->dev_info,
          dmas,
          dma_count,
          &pds_info,
@@ -4471,7 +4484,11 @@ static void pvr_volcanic_emit_dce_draw_common(
       }
 
       struct pvr_volcanic_compute_pds_prog ov_pds = { 0 };
-      pvr_volcanic_emit_fragment_pds(ov_usc_exec_off, ov_temps, false, &ov_pds);
+      pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
+                                     ov_usc_exec_off,
+                                     ov_temps,
+                                     false,
+                                     &ov_pds);
       struct pvr_pds_upload ov_up = { 0 };
       VkResult res = pvr_gpu_upload_pds(device,
                                         ov_pds.data,
@@ -5647,7 +5664,11 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    const pvr_dev_addr_t fs_exec_off = PVR_DEV_ADDR(
       fs_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
    struct pvr_volcanic_compute_pds_prog fs_pds = { 0 };
-   pvr_volcanic_emit_fragment_pds(fs_exec_off, 2U, false, &fs_pds);
+   pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
+                                  fs_exec_off,
+                                  2U,
+                                  false,
+                                  &fs_pds);
    assert(fs_pds.data_size_dw == 3U && fs_pds.code_size_dw == 1U);
 
    uint32_t fs_blob[9] = { 0 };
@@ -5723,7 +5744,9 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       .usc_temps = 0U,
    };
    struct pvr_volcanic_compute_pds_prog vs_pds = { 0 };
-   pvr_volcanic_emit_vertex_pds_vbo(&vbo_info, &vs_pds);
+   pvr_volcanic_emit_vertex_pds_vbo(&device->pdevice->dev_info,
+                                    &vbo_info,
+                                    &vs_pds);
    struct pvr_pds_upload vs_up = { 0 };
    res = pvr_gpu_upload_pds(device,
                             vs_pds.data,

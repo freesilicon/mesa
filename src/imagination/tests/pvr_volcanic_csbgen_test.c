@@ -379,7 +379,7 @@ int main(void)
    {
       struct pvr_volcanic_compute_pds_prog fpds = { 0 };
       pvr_volcanic_emit_fragment_pds(
-         PVR_DEV_ADDR(UINT64_C(0x1080)), 6U, false, &fpds);
+         NULL, PVR_DEV_ADDR(UINT64_C(0x1080)), 6U, false, &fpds);
       assert(fpds.code_size_dw == 1U);
       assert(fpds.code[0] == 0xf4001002U);
       assert(fpds.data_size_dw == 3U);
@@ -390,7 +390,7 @@ int main(void)
       assert(fpds.temps_used == 0U);
 
       struct pvr_volcanic_compute_pds_prog epds = { 0 };
-      pvr_volcanic_emit_eot_pds(PVR_DEV_ADDR(UINT64_C(0x2000)), 4U, &epds);
+      pvr_volcanic_emit_eot_pds(NULL, PVR_DEV_ADDR(UINT64_C(0x2000)), 4U, &epds);
       assert(epds.code_size_dw == 1U && epds.code[0] == 0xf4001002U);
       assert(epds.data_size_dw == 3U);
       assert(epds.data[0] == (0x2000U >> 2));
@@ -402,7 +402,7 @@ int main(void)
          .usc_exec_offset = PVR_DEV_ADDR(UINT64_C(0x400)),
          .usc_temps = 3U,
       };
-      pvr_volcanic_emit_vertex_pds(&vinfo0, &vpds0);
+      pvr_volcanic_emit_vertex_pds(NULL, &vinfo0, &vpds0);
       assert(vpds0.code_size_dw == 1U && vpds0.code[0] == 0xfc003012U);
       assert(vpds0.data_size_dw == 3U && vpds0.data[0] == (0x400U >> 2));
       assert(vpds0.data[1] == 4U && vpds0.data[2] == 0U);
@@ -415,7 +415,7 @@ int main(void)
          .has_vertex_id = true,
          .vertex_id_reg = 0U,
       };
-      pvr_volcanic_emit_vertex_pds(&vinfo1, &vpds1);
+      pvr_volcanic_emit_vertex_pds(NULL, &vinfo1, &vpds1);
       /* Silicon-proven shipping 2-dw VS-PDS (Stage G4-A victory lock). */
       assert(vpds1.code_size_dw == 2U);
       assert(vpds1.code[0] == 0xf0002301U); /* DOUTW temp64[0] -> c32[4] (vi0) */
@@ -426,6 +426,63 @@ int main(void)
       assert(vpds1.data[2] == (0x400U >> 2)); /* DOUTU_SRC0 task_lo */
       assert(vpds1.data[3] == 4U); /* DOUTU_SRC0 task_hi (temps=3 -> 2) */
       assert(vpds1.temps_used == 2U);
+
+      /* Volcanic C-series (BVNC 70.3.2448.1042, cdm_control_stream_format == 4):
+       * all 5 3D PDS emitters use unshifted USC byte offsets + temps_2reg << 35.
+       */
+      struct pvr_device_info dev70;
+      assert(pvr_device_info_init(&dev70, PVR_BVNC_PACK(70, 3, 2448, 1042)) == 0);
+
+      struct pvr_volcanic_compute_pds_prog fpds70 = { 0 };
+      pvr_volcanic_emit_fragment_pds(
+         &dev70, PVR_DEV_ADDR(UINT64_C(0x210180)), 6U, true, &fpds70);
+      assert(fpds70.code_size_dw == 1U && fpds70.code[0] == 0xf4001002U);
+      assert(fpds70.data[0] == 0x210180U);
+      assert(fpds70.data[1] == ((1U << 1) | (3U << 3))); /* sample_rate<<33 | temps_2reg<<35 */
+      assert(fpds70.data[2] == 0U);
+
+      struct pvr_volcanic_compute_pds_prog epds70 = { 0 };
+      pvr_volcanic_emit_eot_pds(&dev70, PVR_DEV_ADDR(UINT64_C(0x210100)), 4U, &epds70);
+      assert(epds70.data[0] == 0x210100U);
+      assert(epds70.data[1] == (2U << 3));
+
+      struct pvr_volcanic_compute_pds_prog vpds70 = { 0 };
+      const struct pvr_volcanic_vertex_pds_info vinfo70 = {
+         .usc_exec_offset = PVR_DEV_ADDR(UINT64_C(0x210200)),
+         .usc_temps = 3U,
+         .has_vertex_id = true,
+         .vertex_id_reg = 0U,
+      };
+      pvr_volcanic_emit_vertex_pds(&dev70, &vinfo70, &vpds70);
+      assert(vpds70.data[2] == 0x210200U);
+      assert(vpds70.data[3] == (2U << 3));
+
+      struct pvr_volcanic_compute_pds_prog vbo70_1 = { 0 };
+      const struct pvr_volcanic_vertex_vbo_info vi70_1 = {
+         .buffer_addr = PVR_DEV_ADDR(UINT64_C(0x123456780)),
+         .stride = 32U,
+         .usc_exec_offset = PVR_DEV_ADDR(UINT64_C(0x210200)),
+         .usc_temps = 3U,
+      };
+      pvr_volcanic_emit_vertex_pds_vbo(&dev70, &vi70_1, &vbo70_1);
+      assert(vbo70_1.data[6] == 0x210200U && vbo70_1.data[7] == (2U << 3));
+
+      struct pvr_volcanic_compute_pds_prog vbo70_2 = { 0 };
+      struct pvr_volcanic_vertex_vbo_info vi70_2 = vi70_1;
+      vi70_2.stride = 40U;
+      pvr_volcanic_emit_vertex_pds_vbo(&dev70, &vi70_2, &vbo70_2);
+      assert(vbo70_2.data[10] == 0x210200U && vbo70_2.data[11] == (2U << 3));
+
+      struct pvr_volcanic_compute_pds_prog vm70 = { 0 };
+      const struct pvr_volcanic_vertex_vbo_dma dma70 = {
+         .buffer_addr = PVR_DEV_ADDR(UINT64_C(0x8000)),
+         .stride = 16U,
+         .copy_dwords = 4U,
+         .dst_vi_offset = 0U,
+      };
+      pvr_volcanic_emit_vertex_pds_vbo_multi(&dev70, &dma70, 1U, &vinfo70, 0U, 0U, &vm70);
+      assert(vm70.data[2U * 3U + 0U] == 0x210200U &&
+             vm70.data[2U * 3U + 1U] == (2U << 3));
    }
 
    /* Verify opt-in PVR_VOLCANIC_WGID_DEST=1|2|3 override on BOTH 5-dw shipping and 6-dw IF1 PDS. */
@@ -1084,7 +1141,7 @@ int main(void)
    assert(pds_bgnd_inline[2] == 0ULL);
 
    struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
-   pvr_volcanic_emit_fragment_pds(PVR_DEV_ADDR(0x1080ULL), 2U, false, &bgnd_pds);
+   pvr_volcanic_emit_fragment_pds(NULL, PVR_DEV_ADDR(0x1080ULL), 2U, false, &bgnd_pds);
    assert(bgnd_pds.data_size_dw == 3U && bgnd_pds.code_size_dw == 1U);
    uint32_t bgnd_blob[9] = { 0 };
    bgnd_blob[0] = bgnd_pds.data[0];
@@ -1098,7 +1155,7 @@ int main(void)
    {
       struct pvr_volcanic_compute_pds_prog fs_pds = { 0 };
       pvr_volcanic_emit_fragment_pds(
-         PVR_DEV_ADDR(0x1080ULL), 5U, false, &fs_pds);
+         NULL, PVR_DEV_ADDR(0x1080ULL), 5U, false, &fs_pds);
       uint32_t fs_blob[9] = { 0 };
       fs_blob[0] = fs_pds.data[0];
       fs_blob[1] = fs_pds.data[1];
@@ -1341,7 +1398,7 @@ int main(void)
          .usc_exec_offset = PVR_DEV_ADDR(UINT64_C(0x400)),
          .usc_temps = 3U,
       };
-      pvr_volcanic_emit_vertex_pds_vbo(&v32, &vbo32);
+      pvr_volcanic_emit_vertex_pds_vbo(NULL, &v32, &vbo32);
       assert(vbo32.code_size_dw == 2U);
       assert(vbo32.code[0] == 0x00400194U && vbo32.code[1] == 0xfc00282aU);
       assert(vbo32.data_size_dw == 8U && vbo32.temps_used == 2U);
@@ -1376,7 +1433,7 @@ int main(void)
          .usc_exec_offset = PVR_DEV_ADDR(UINT64_C(0x400)),
          .usc_temps = 3U,
       };
-      pvr_volcanic_emit_vertex_pds_vbo(&v40, &vbo40);
+      pvr_volcanic_emit_vertex_pds_vbo(NULL, &v40, &vbo40);
       assert(vbo40.code_size_dw == 3U);
       assert(vbo40.code[0] == 0x00400194U && vbo40.code[1] == 0x00400296U &&
              vbo40.code[2] == 0xfc00283aU);
@@ -1569,7 +1626,7 @@ int main(void)
       };
       struct pvr_volcanic_compute_pds_prog p1 = { 0 };
       pvr_volcanic_emit_vertex_pds_vbo_multi(
-         &one, 1U, &vs, 0, 0, &p1);
+         NULL, &one, 1U, &vs, 0, 0, &p1);
       assert(p1.code_size_dw == 2U && p1.temps_used == 2U);
       /* §2.6: q_base=1, d_stride=1: DDMAD(1,0,1,2), DOUTU(0,3). */
       assert(p1.code[0] == 0x00500194U);
@@ -1589,7 +1646,7 @@ int main(void)
       };
       struct pvr_volcanic_compute_pds_prog p2 = { 0 };
       pvr_volcanic_emit_vertex_pds_vbo_multi(
-         two, 2U, &vs, 0, 0, &p2);
+         NULL, two, 2U, &vs, 0, 0, &p2);
       assert(p2.code_size_dw == 3U && p2.temps_used == 2U);
       /* §2.6: q_base=2: DDMAD(1,0,2,3), DDMAD(2,1,4,5), DOUTU(0,6). */
       assert(p2.code[0] == 0x00500215U);
@@ -1612,7 +1669,7 @@ int main(void)
       };
       struct pvr_volcanic_compute_pds_prog p3 = { 0 };
       pvr_volcanic_emit_vertex_pds_vbo_multi(
-         three, 3U, &vs, 0, 0, &p3);
+         NULL, three, 3U, &vs, 0, 0, &p3);
       assert(p3.code_size_dw == 4U && p3.temps_used == 2U);
       assert(p3.data[2 * 7 + 0] ==
              (0x80000000U | (8U << 13) | 2U)); /* final last=1 */
@@ -1626,7 +1683,7 @@ int main(void)
       vs.has_base_vertex = true;
       vs.base_vertex_reg = 1;
       vs.has_vertex_id = true;
-      pvr_volcanic_emit_vertex_pds_vbo_multi(sixteen, 16, &vs, (uint32_t)-5, 9, &p3);
+      pvr_volcanic_emit_vertex_pds_vbo_multi(NULL, sixteen, 16, &vs, (uint32_t)-5, 9, &p3);
       assert(p3.code_size_dw == 19 && p3.data_size_dw == 88);
       assert(p3.data[76] == ((16U << 13) | 1)); /* penultimate DDMAD last=0 */
       assert(p3.data[78] == sixteen[15].buffer_addr.addr);
@@ -1636,12 +1693,12 @@ int main(void)
 
       /* Boundary coverage: n == 0 and n == 1 with sysvals enabled. */
       struct pvr_volcanic_compute_pds_prog p0_sv = { 0 };
-      pvr_volcanic_emit_vertex_pds_vbo_multi(NULL, 0U, &vs, 3U, 4U, &p0_sv);
+      pvr_volcanic_emit_vertex_pds_vbo_multi(NULL, NULL, 0U, &vs, 3U, 4U, &p0_sv);
       assert(p0_sv.code_size_dw == 3U && p0_sv.data_size_dw == 8U);
       assert(p0_sv.data[6] == 1U && p0_sv.data[7] == (0x80000000U | 2U));
 
       struct pvr_volcanic_compute_pds_prog p1_sv = { 0 };
-      pvr_volcanic_emit_vertex_pds_vbo_multi(&one, 1U, &vs, 3U, 4U, &p1_sv);
+      pvr_volcanic_emit_vertex_pds_vbo_multi(NULL, &one, 1U, &vs, 3U, 4U, &p1_sv);
       assert(p1_sv.code_size_dw == 4U && p1_sv.data_size_dw == 12U);
       assert(p1_sv.data[4] ==
              (0x80000000U | (one.dst_vi_offset << 13) | one.copy_dwords)); /* sole DDMAD last=1 */
@@ -1653,7 +1710,7 @@ int main(void)
       vs.has_draw_id = true;
       vs.draw_id_reg = 3;
       vs.draw_id = 11;
-      pvr_volcanic_emit_vertex_pds_vbo_multi(sixteen, 16, &vs, 0, 5, &p3);
+      pvr_volcanic_emit_vertex_pds_vbo_multi(NULL, sixteen, 16, &vs, 0, 5, &p3);
       assert(p3.data[0] == 0 && p3.data[85] == 5);
       assert(p3.data[87] == 7 && p3.data[88] == 11);
    }
