@@ -570,6 +570,13 @@ struct pvr_srv_phys_mem_import_dmabuf_cmd {
    uint64_t flags;
 } PACKED;
 
+struct pvr_srv_phys_mem_import_dmabuf_cmd26 {
+   uint64_t flags;
+   const char *name;
+   int buffer_fd;
+   uint32_t name_size;
+} PACKED;
+
 struct pvr_srv_phys_mem_import_dmabuf_ret {
    uint64_t align;
    uint64_t size;
@@ -1090,7 +1097,6 @@ pvr_srv_lookup_abi(uint32_t ddk_major, uint32_t ddk_minor, uint32_t ddk_build)
          .mm_unmap_pages = PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPAGES,
          .dmabuf_export = PVR_SRV_BRIDGE_DMABUF_PHYSMEMEXPORTDMABUF,
          .rgxcmp_kick_cdm = PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM2,
-         .mm_devmem_reserve_range = PVR_SRV_BRIDGE_MM_DEVMEMINTRESERVERANGE,
          .mm_devmem_reserve_range_and_map_pmr = 0U,
          .mm_devmem_unreserve_range = PVR_SRV_BRIDGE_MM_DEVMEMINTUNRESERVERANGE,
          .rgxta3d_create_hwrt_dataset = PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEHWRTDATASET,
@@ -1124,7 +1130,6 @@ pvr_srv_lookup_abi(uint32_t ddk_major, uint32_t ddk_minor, uint32_t ddk_build)
          .mm_unmap_pages = 33U,
          .dmabuf_export = 1U,
          .rgxcmp_kick_cdm = 8U,
-         .mm_devmem_reserve_range = 15U,
          .mm_devmem_reserve_range_and_map_pmr = 16U,
          .mm_devmem_unreserve_range = 17U,
          .rgxta3d_create_hwrt_dataset = 11U,
@@ -1158,7 +1163,6 @@ pvr_srv_lookup_abi(uint32_t ddk_major, uint32_t ddk_minor, uint32_t ddk_build)
          .mm_unmap_pages = 34U,
          .dmabuf_export = 1U,
          .rgxcmp_kick_cdm = 8U,
-         .mm_devmem_reserve_range = 15U,
          .mm_devmem_reserve_range_and_map_pmr = 16U,
          .mm_devmem_unreserve_range = 17U,
          .rgxta3d_create_hwrt_dataset = 11U,

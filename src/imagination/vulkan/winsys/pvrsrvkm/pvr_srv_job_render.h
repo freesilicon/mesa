@@ -30,21 +30,14 @@
 
 #include "pvr_macros.h"
 #include "pvr_types.h"
+#include "pvr_winsys.h"
 #include "util/macros.h"
 
 struct rogue_fwif_cmd_3d;
 struct rogue_fwif_cmd_ta;
 struct pvr_device_info;
 struct pvr_srv_sync_prim;
-struct pvr_winsys;
-struct pvr_winsys_fragment_state;
-struct pvr_winsys_free_list;
-struct pvr_winsys_render_ctx;
-struct pvr_winsys_render_ctx_create_info;
-struct pvr_winsys_render_submit_info;
-struct pvr_winsys_rt_dataset;
-struct pvr_winsys_rt_dataset_create_info;
-struct pvr_winsys_vma;
+struct pvr_srv_winsys_heap;
 struct vk_sync;
 
 /*******************************************
@@ -53,8 +46,6 @@ struct vk_sync;
 
 #define PVR_VOLCANIC_TAFLAG_FIRSTKICK BITFIELD_BIT(0U)
 #define PVR_VOLCANIC_TAFLAG_LASTKICK BITFIELD_BIT(1U)
-#define PVR_VOLCANIC_TAFLAG_ABORT BITFIELD_BIT(3U)
-#define PVR_VOLCANIC_TAFLAG_SECURE BITFIELD_BIT(5U)
 
 #define PVR_VOLCANIC_CMDTA_DCE_DESC1_DEFAULT 0x3b9ed528ULL
 #define PVR_VOLCANIC_CMDTA_CTRL_FLAGS_DEFAULT \
@@ -229,6 +220,58 @@ union pvr_volcanic_fwif_cmd_3d {
    struct pvr_volcanic_fwif_cmd_3d_70 v70;
    struct pvr_volcanic_fwif_cmd_3d_71 v71;
 };
+
+struct pvr_srv_pm_critical_buf {
+   struct pvr_srv_winsys_heap *heap;
+   pvr_dev_addr_t dev_addr;
+   uint64_t size;
+   void *pmr;
+   void *reservation;
+};
+
+struct pvr_srv_winsys_free_list {
+   struct pvr_winsys_free_list base;
+
+   void *handle;
+
+   struct pvr_srv_winsys_free_list *parent;
+
+   /* Volcanic DDK 25.3+ fields. */
+   uint32_t max_fl_pages;
+   struct pvr_srv_pm_critical_buf pm_buf;
+};
+
+#define to_pvr_srv_winsys_free_list(free_list) \
+   container_of(free_list, struct pvr_srv_winsys_free_list, base)
+
+struct pvr_srv_winsys_rt_dataset {
+   struct pvr_winsys_rt_dataset base;
+
+   struct {
+      void *handle;
+      struct pvr_srv_sync_prim *sync_prim;
+   } rt_datas[PVR_VOLCANIC_FWIF_NUM_RTDATAS];
+};
+
+#define to_pvr_srv_winsys_rt_dataset(rt_dataset) \
+   container_of(rt_dataset, struct pvr_srv_winsys_rt_dataset, base)
+
+struct pvr_srv_winsys_render_ctx {
+   struct pvr_winsys_render_ctx base;
+
+   /* Handle to kernel context. */
+   void *handle;
+
+   int timeline_geom;
+   int timeline_frag;
+
+   /* Volcanic DDK 25.3+ optional DCE context state allocation. */
+   struct pvr_winsys_bo *dce_state_bo;
+   struct pvr_winsys_vma *dce_state_vma;
+};
+
+#define to_pvr_srv_winsys_render_ctx(ctx) \
+   container_of(ctx, struct pvr_srv_winsys_render_ctx, base)
 
 /*******************************************
    Function prototypes

@@ -24,6 +24,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -77,6 +78,40 @@ static int pvr_srv_bridge_call(int fd,
    VG(VALGRIND_MAKE_MEM_DEFINED(output, output_buffer_size));
 
    return 0U;
+}
+
+static int pvr_srv_bridge_call_retry(int fd,
+                                     uint8_t bridge_id,
+                                     uint32_t function_id,
+                                     void *input,
+                                     uint32_t input_buffer_size,
+                                     void *output,
+                                     uint32_t output_buffer_size,
+                                     size_t error_offset)
+{
+   int result = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
+
+   assert(error_offset + sizeof(enum pvr_srv_error) <= output_buffer_size);
+
+   for (unsigned attempt = 0U; attempt < 64U; attempt++) {
+      enum pvr_srv_error err = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
+
+      if (attempt > 0U)
+         usleep(1000);
+      memcpy((uint8_t *)output + error_offset, &err, sizeof(err));
+      result = pvr_srv_bridge_call(fd,
+                                   bridge_id,
+                                   function_id,
+                                   input,
+                                   input_buffer_size,
+                                   output,
+                                   output_buffer_size);
+      memcpy(&err, (uint8_t *)output + error_offset, sizeof(err));
+      if (result != PVR_SRV_ERROR_RETRY && err != PVR_SRV_ERROR_RETRY)
+         break;
+   }
+
+   return result;
 }
 
 VkResult pvr_srv_init_module(int fd, enum pvr_srvkm_module_type module)
@@ -300,27 +335,19 @@ void pvr_srv_free_sync_primitive_block(int fd, void *handle)
       .handle = handle,
    };
 
-   /* Initialize ret.error to a default error */
    struct pvr_srv_bridge_free_sync_primitive_block_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   int result = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
-
-   for (unsigned attempt = 0U; attempt < 64U; attempt++) {
-      if (attempt > 0U)
-         usleep(1000);
-      ret.error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
-      result = pvr_srv_bridge_call(fd,
-                                   PVR_SRV_BRIDGE_SYNC,
-                                   PVR_SRV_BRIDGE_SYNC_FREESYNCPRIMITIVEBLOCK,
-                                   &cmd,
-                                   sizeof(cmd),
-                                   &ret,
-                                   sizeof(ret));
-      if (result != PVR_SRV_ERROR_RETRY && ret.error != PVR_SRV_ERROR_RETRY)
-         break;
-   }
+   int result = pvr_srv_bridge_call_retry(
+      fd,
+      PVR_SRV_BRIDGE_SYNC,
+      PVR_SRV_BRIDGE_SYNC_FREESYNCPRIMITIVEBLOCK,
+      &cmd,
+      sizeof(cmd),
+      &ret,
+      sizeof(ret),
+      offsetof(struct pvr_srv_bridge_free_sync_primitive_block_ret, error));
 
    if (result || ret.error != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_UNKNOWN,
@@ -500,6 +527,10 @@ VkResult pvr_srv_get_heap_details(int fd,
       .buffer_size = buffer_size,
       .buffer = buffer_out,
    };
+   pvr_dev_addr_t base_addr;
+   uint64_t size;
+   uint64_t reserved_size;
+   uint32_t log2_page_size;
 
    if (abi->is_ddk25_plus && abi->ddk_major >= 26U) {
       struct pvr_srv_heap_cfg_details_ddk26_ret ret26 = {
@@ -523,58 +554,51 @@ VkResult pvr_srv_get_heap_details(int fd,
                               ret26);
       }
 
-      VG(VALGRIND_MAKE_MEM_DEFINED(buffer_out, buffer_size));
+      base_addr = ret26.base_addr;
+      size = ret26.size;
+      reserved_size = ret26.reserved_size;
+      log2_page_size = ret26.log2_page_size;
+   } else {
+      struct pvr_srv_heap_cfg_details_ret ret = {
+         .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+         .buffer = buffer_out,
+      };
+      int result;
 
-      if (base_address_out)
-         *base_address_out = ret26.base_addr;
+      STATIC_ASSERT(sizeof(ret) == 44U);
 
-      if (size_out)
-         *size_out = ret26.size;
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_MM,
+                                   abi->mm_heap_cfg_details,
+                                   &cmd,
+                                   sizeof(cmd),
+                                   &ret,
+                                   sizeof(ret));
+      if (result || ret.error != PVR_SRV_OK) {
+         return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                              "PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS",
+                              ret);
+      }
 
-      if (reserved_size_out)
-         *reserved_size_out = ret26.reserved_size;
-
-      if (log2_page_size_out)
-         *log2_page_size_out = ret26.log2_page_size;
-
-      return VK_SUCCESS;
-   }
-
-   struct pvr_srv_heap_cfg_details_ret ret = {
-      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
-      .buffer = buffer_out,
-   };
-
-   int result;
-
-   STATIC_ASSERT(sizeof(ret) == 44U);
-
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_MM,
-                                abi->mm_heap_cfg_details,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
-   if (result || ret.error != PVR_SRV_OK) {
-      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
-                           "PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS",
-                           ret);
+      base_addr = ret.base_addr;
+      size = ret.size;
+      reserved_size = ret.reserved_size;
+      log2_page_size = ret.log2_page_size;
    }
 
    VG(VALGRIND_MAKE_MEM_DEFINED(buffer_out, buffer_size));
 
    if (base_address_out)
-      *base_address_out = ret.base_addr;
+      *base_address_out = base_addr;
 
    if (size_out)
-      *size_out = ret.size;
+      *size_out = size;
 
    if (reserved_size_out)
-      *reserved_size_out = ret.reserved_size;
+      *reserved_size_out = reserved_size;
 
    if (log2_page_size_out)
-      *log2_page_size_out = ret.log2_page_size;
+      *log2_page_size_out = log2_page_size;
 
    return VK_SUCCESS;
 }
@@ -1235,27 +1259,21 @@ VkResult pvr_srv_physmem_import_dmabuf(int fd,
    int result;
 
    if (abi && abi->ddk_major >= 26U) {
-      struct pvr_srv_phys_mem_import_dmabuf_cmd26 {
-         uint64_t flags;
-         const char *name;
-         int buffer_fd;
-         uint32_t name_size;
-      } PACKED cmd26 = {
+      struct pvr_srv_phys_mem_import_dmabuf_cmd26 cmd26 = {
          .flags = flags,
          .name = NULL,
          .buffer_fd = buffer_fd,
          .name_size = 0U,
       };
 
-      static_assert(offsetof(struct pvr_srv_phys_mem_import_dmabuf_cmd26, flags) == 0,
-                    "DDK 26+ PHYSMEMIMPORTDMABUF flags offset mismatch");
-      static_assert(offsetof(struct pvr_srv_phys_mem_import_dmabuf_cmd26, name) == 8,
-                    "DDK 26+ PHYSMEMIMPORTDMABUF name offset mismatch");
-      static_assert(offsetof(struct pvr_srv_phys_mem_import_dmabuf_cmd26, buffer_fd) ==
-                       8 + sizeof(const char *),
-                    "DDK 26+ PHYSMEMIMPORTDMABUF buffer_fd offset mismatch");
-      static_assert(sizeof(cmd26) == 16 + sizeof(const char *),
-                    "DDK 26+ PHYSMEMIMPORTDMABUF size mismatch");
+      STATIC_ASSERT(
+         offsetof(struct pvr_srv_phys_mem_import_dmabuf_cmd26, flags) == 0U);
+      STATIC_ASSERT(
+         offsetof(struct pvr_srv_phys_mem_import_dmabuf_cmd26, name) == 8U);
+      STATIC_ASSERT(
+         offsetof(struct pvr_srv_phys_mem_import_dmabuf_cmd26, buffer_fd) ==
+         8U + sizeof(const char *));
+      STATIC_ASSERT(sizeof(cmd26) == 16U + sizeof(const char *));
 
       result = pvr_srv_bridge_call(fd,
                                    PVR_SRV_BRIDGE_DMABUF,
@@ -2241,22 +2259,15 @@ VkResult pvr_srv_rgx_destroy_free_list_abi(int fd,
    struct pvr_srv_rgx_destroy_free_list_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
-   int result = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
-
-   for (unsigned attempt = 0U; attempt < 64U; attempt++) {
-      if (attempt > 0U)
-         usleep(1000);
-      ret.error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
-      result = pvr_srv_bridge_call(fd,
-                                   PVR_SRV_BRIDGE_RGXTA3D,
-                                   abi->rgxta3d_destroy_free_list,
-                                   &cmd,
-                                   sizeof(cmd),
-                                   &ret,
-                                   sizeof(ret));
-      if (result != PVR_SRV_ERROR_RETRY && ret.error != PVR_SRV_ERROR_RETRY)
-         break;
-   }
+   int result = pvr_srv_bridge_call_retry(
+      fd,
+      PVR_SRV_BRIDGE_RGXTA3D,
+      abi->rgxta3d_destroy_free_list,
+      &cmd,
+      sizeof(cmd),
+      &ret,
+      sizeof(ret),
+      offsetof(struct pvr_srv_rgx_destroy_free_list_ret, error));
 
    if (result || ret.error != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_UNKNOWN,
@@ -2325,22 +2336,15 @@ VkResult pvr_srv_rgx_destroy_hwrt_dataset_abi(int fd,
    struct pvr_srv_rgx_destroy_hwrt_dataset_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
-   int result = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
-
-   for (unsigned attempt = 0U; attempt < 64U; attempt++) {
-      if (attempt > 0U)
-         usleep(1000);
-      ret.error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
-      result = pvr_srv_bridge_call(fd,
-                                   PVR_SRV_BRIDGE_RGXTA3D,
-                                   abi->rgxta3d_destroy_hwrt_dataset,
-                                   &cmd,
-                                   sizeof(cmd),
-                                   &ret,
-                                   sizeof(ret));
-      if (result != PVR_SRV_ERROR_RETRY && ret.error != PVR_SRV_ERROR_RETRY)
-         break;
-   }
+   int result = pvr_srv_bridge_call_retry(
+      fd,
+      PVR_SRV_BRIDGE_RGXTA3D,
+      abi->rgxta3d_destroy_hwrt_dataset,
+      &cmd,
+      sizeof(cmd),
+      &ret,
+      sizeof(ret),
+      offsetof(struct pvr_srv_rgx_destroy_hwrt_dataset_ret, error));
 
    if (result || ret.error != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_UNKNOWN,
@@ -2419,22 +2423,15 @@ VkResult pvr_srv_rgx_destroy_render_context_abi(int fd,
    struct pvr_srv_rgx_destroy_render_context_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
-   int result = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
-
-   for (unsigned attempt = 0U; attempt < 64U; attempt++) {
-      if (attempt > 0U)
-         usleep(1000);
-      ret.error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
-      result = pvr_srv_bridge_call(fd,
-                                   PVR_SRV_BRIDGE_RGXTA3D,
-                                   abi->rgxta3d_destroy_render_context,
-                                   &cmd,
-                                   sizeof(cmd),
-                                   &ret,
-                                   sizeof(ret));
-      if (result != PVR_SRV_ERROR_RETRY && ret.error != PVR_SRV_ERROR_RETRY)
-         break;
-   }
+   int result = pvr_srv_bridge_call_retry(
+      fd,
+      PVR_SRV_BRIDGE_RGXTA3D,
+      abi->rgxta3d_destroy_render_context,
+      &cmd,
+      sizeof(cmd),
+      &ret,
+      sizeof(ret),
+      offsetof(struct pvr_srv_rgx_destroy_render_context_ret, error));
 
    if (result || ret.error != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_UNKNOWN,

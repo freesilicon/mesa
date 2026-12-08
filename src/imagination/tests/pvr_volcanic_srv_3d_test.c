@@ -36,32 +36,6 @@
 #undef NDEBUG
 #include <assert.h>
 
-/* Compile-time ABI checks for DDK 25.3@6908880 and 26.1@6967606 bridge layouts. */
-static_assert(sizeof(struct pvr_srv_heap_cfg_details_ddk26_ret) == 52U, "heap_cfg_details_ddk26_ret");
-static_assert(sizeof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk25_cmd) == 56U, "pmr_ddk25_cmd");
-static_assert(offsetof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk25_cmd, flags) == 48U, "pmr_ddk25_flags");
-static_assert(sizeof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk25_ret) == 20U, "pmr_ddk25_ret");
-static_assert(sizeof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk26_cmd) == 56U, "pmr_ddk26_cmd");
-static_assert(offsetof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk26_cmd, flags) == 0U, "pmr_ddk26_flags");
-static_assert(sizeof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk26_ret) == 20U, "pmr_ddk26_ret");
-static_assert(offsetof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk26_ret, out_flags) == 0U, "pmr_ddk26_out_flags");
-static_assert(sizeof(struct pvr_srv_devmemx_int_map_pages_ddk25_cmd) == 36U, "map_pages_ddk25");
-static_assert(offsetof(struct pvr_srv_devmemx_int_map_pages_ddk25_cmd, flags) == 28U, "map_pages_ddk25_flags");
-static_assert(sizeof(struct pvr_srv_devmemx_int_map_pages_ddk26_cmd) == 36U, "map_pages_ddk26");
-static_assert(offsetof(struct pvr_srv_devmemx_int_map_pages_ddk26_cmd, flags) == 0U, "map_pages_ddk26_flags");
-static_assert(sizeof(struct pvr_srv_devmem_int_reserve_range_and_map_pmr_ddk25_cmd) == 40U, "res_map_ddk25");
-static_assert(offsetof(struct pvr_srv_devmem_int_reserve_range_and_map_pmr_ddk25_cmd, flags) == 32U, "res_map_ddk25_flags");
-static_assert(sizeof(struct pvr_srv_devmem_int_reserve_range_and_map_pmr_ddk26_cmd) == 40U, "res_map_ddk26");
-static_assert(offsetof(struct pvr_srv_devmem_int_reserve_range_and_map_pmr_ddk26_cmd, flags) == 8U, "res_map_ddk26_flags");
-static_assert(sizeof(struct pvr_srv_rgx_create_hwrt_dataset_ddk25_cmd) == 50U, "create_hwrt_ddk25");
-static_assert(sizeof(struct pvr_srv_rgx_create_free_list_ddk25_cmd) == 41U, "create_fl_ddk25");
-static_assert(sizeof(struct pvr_srv_rgx_create_render_context_ddk25_cmd) == 72U, "create_rctx_ddk25");
-static_assert(sizeof(struct pvr_srv_rgx_kick_ta3d2_ddk25_cmd) == 256U, "kick_ta3d2_ddk25");
-static_assert(sizeof(struct pvr_volcanic_fwif_cmd_shared) == 16U, "cmd_shared");
-static_assert(sizeof(struct pvr_volcanic_fwif_cmd_ta) == 0xb0U, "cmd_ta");
-static_assert(sizeof(struct pvr_volcanic_fwif_cmd_3d_70) == 0x218U, "cmd_3d_70");
-static_assert(sizeof(struct pvr_volcanic_fwif_cmd_3d_71) == 0x248U, "cmd_3d_71");
-
 /* =========================================================================
  * Minimal in-process spy harness for pvrsrvkm bridge/sync/BO calls.
  * ========================================================================= */
@@ -76,6 +50,7 @@ enum spy_event_kind {
    SPY_EV_DESTROY_FL,
    SPY_EV_CREATE_HWRT,
    SPY_EV_DESTROY_HWRT,
+   SPY_EV_FREE_SYNC_PRIM,
    SPY_EV_CREATE_RCTX,
    SPY_EV_DESTROY_RCTX,
    SPY_EV_KICK_TA3D2,
@@ -98,33 +73,25 @@ struct spy_state {
    uint32_t last_pmr_log2_page_size;
    uint64_t last_pmr_flags;
    void *last_map_heap;
-   uint64_t last_map_addr;
-   uint64_t last_map_size;
    uint64_t last_map_flags;
 
    /* Last free list create parameters */
    uint32_t last_fl_max;
    uint32_t last_fl_init;
    uint32_t last_fl_grow;
-   uint32_t last_fl_threshold;
    void *last_fl_parent;
-   void *last_fl_res;
    VkResult fail_create_fl;
-   VkResult fail_destroy_fl;
 
-   /* Last HWRT create parameters */
+   /* Last HWRT create/destroy & sync_prim fault injection */
    uint64_t last_hwrt_vheap;
-   void *last_hwrt_mlists_res;
-   void *last_hwrt_pmstates_res;
    uint64_t last_hwrt_tail_ptr;
-   void *last_hwrt_fl[2];
    uint16_t last_hwrt_max_rts;
    VkResult fail_destroy_hwrt;
+   uint32_t sync_prim_alloc_calls;
+   uint32_t sync_prim_fail_on_call;
 
    /* Last render context create parameters */
-   uint32_t last_rctx_geom_size;
    uint8_t last_rctx_geom_data[PVR_VOLCANIC_CTX_DATA_GEOM_SIZE];
-   uint32_t last_rctx_frag_size;
    uint8_t last_rctx_frag_data[PVR_VOLCANIC_CTX_DATA_FRAG_SIZE];
    uint32_t last_rctx_flags;
 
@@ -146,14 +113,12 @@ struct spy_state {
    uint32_t last_kick_cmd_geom_size;
    struct pvr_volcanic_fwif_cmd_ta last_kick_cmd_geom;
    uint32_t last_kick_cmd_pr_size;
-   union pvr_volcanic_fwif_cmd_3d last_kick_cmd_pr;
    uint32_t last_kick_cmd_frag_size;
    bool last_kick_frag_ptr_nonnull;
    union pvr_volcanic_fwif_cmd_3d last_kick_cmd_frag;
    bool last_kick_geom;
    bool last_kick_pr;
    bool last_kick_frag;
-   void *last_kick_hwrt;
    bool emit_signal_fds;
 };
 
@@ -188,17 +153,13 @@ static int make_dummy_fd(void)
    return fds[0];
 }
 
-VkResult __vk_errorf(const void *_obj,
+VkResult __vk_errorf(const void *_obj UNUSED,
                      VkResult error,
-                     const char *file,
-                     int line,
-                     const char *format,
+                     const char *file UNUSED,
+                     int line UNUSED,
+                     const char *format UNUSED,
                      ...)
 {
-   (void)_obj;
-   (void)file;
-   (void)line;
-   (void)format;
    return error;
 }
 
@@ -207,30 +168,23 @@ uint64_t pvr_srv_kick_retry_deadline_ns(void)
    return g_spy.retry_deadline_ns;
 }
 
-VkResult pvr_srv_create_timeline(int render_fd, int *const fd_out)
+VkResult pvr_srv_create_timeline(int render_fd UNUSED, int *const fd_out)
 {
-   (void)render_fd;
    *fd_out = make_dummy_fd();
    return VK_SUCCESS;
 }
 
-VkResult pvr_srv_alloc_pmr(int fd,
-                           const struct pvr_srv_abi *abi,
+VkResult pvr_srv_alloc_pmr(int fd UNUSED,
+                           const struct pvr_srv_abi *abi UNUSED,
                            uint64_t size,
-                           uint64_t block_size,
-                           uint32_t phy_blocks,
-                           uint32_t virt_blocks,
+                           uint64_t block_size UNUSED,
+                           uint32_t phy_blocks UNUSED,
+                           uint32_t virt_blocks UNUSED,
                            uint32_t log2_page_size,
                            uint64_t flags,
-                           uint32_t pid,
+                           uint32_t pid UNUSED,
                            void **const pmr_out)
 {
-   (void)fd;
-   (void)abi;
-   (void)block_size;
-   (void)phy_blocks;
-   (void)virt_blocks;
-   (void)pid;
    spy_record(SPY_EV_ALLOC_PMR);
    g_spy.last_pmr_size = size;
    g_spy.last_pmr_log2_page_size = log2_page_size;
@@ -240,10 +194,10 @@ VkResult pvr_srv_alloc_pmr(int fd,
    return VK_SUCCESS;
 }
 
-void pvr_srv_free_pmr(int fd, const struct pvr_srv_abi *abi, void *pmr)
+void pvr_srv_free_pmr(int fd UNUSED,
+                      const struct pvr_srv_abi *abi UNUSED,
+                      void *pmr)
 {
-   (void)fd;
-   (void)abi;
    assert(pmr != NULL);
    assert(g_spy.active_pmrs > 0U);
    g_spy.active_pmrs--;
@@ -251,255 +205,192 @@ void pvr_srv_free_pmr(int fd, const struct pvr_srv_abi *abi, void *pmr)
 }
 
 VkResult pvr_srv_devmem_int_reserve_range_and_map_pmr(
-   int fd,
-   const struct pvr_srv_abi *abi,
+   int fd UNUSED,
+   const struct pvr_srv_abi *abi UNUSED,
    void *server_heap,
-   pvr_dev_addr_t addr,
-   uint64_t size,
+   pvr_dev_addr_t addr UNUSED,
+   uint64_t size UNUSED,
    void *pmr,
    uint64_t flags,
    void **const reservation_out)
 {
-   (void)fd;
-   (void)abi;
    assert(server_heap != NULL);
    assert(pmr != NULL);
    spy_record(SPY_EV_RESERVE_MAP);
    g_spy.last_map_heap = server_heap;
-   g_spy.last_map_addr = addr.addr;
-   g_spy.last_map_size = size;
    g_spy.last_map_flags = flags;
    g_spy.active_reservations++;
    *reservation_out = spy_alloc_handle();
    return VK_SUCCESS;
 }
 
-void pvr_srv_int_unmap_pmr(int fd, const struct pvr_srv_abi *abi, void *mapping)
+void pvr_srv_int_unmap_pmr(int fd UNUSED,
+                           const struct pvr_srv_abi *abi UNUSED,
+                           void *mapping)
 {
-   (void)fd;
-   (void)abi;
    assert(mapping != NULL);
    spy_record(SPY_EV_UNMAP_PMR);
 }
 
-void pvr_srv_devmem_int_unreserve_range(int fd,
-                                        const struct pvr_srv_abi *abi,
+void pvr_srv_devmem_int_unreserve_range(int fd UNUSED,
+                                        const struct pvr_srv_abi *abi UNUSED,
                                         void *reservation)
 {
-   (void)fd;
-   (void)abi;
    assert(reservation != NULL);
    assert(g_spy.active_reservations > 0U);
    g_spy.active_reservations--;
    spy_record(SPY_EV_UNRESERVE_RANGE);
 }
 
-VkResult pvr_srv_rgx_create_free_list_ddk25(int fd,
-                                            const struct pvr_srv_abi *abi,
-                                            void *mem_ctx_priv_data,
+VkResult pvr_srv_rgx_create_free_list_ddk25(int fd UNUSED,
+                                            const struct pvr_srv_abi *abi UNUSED,
+                                            void *mem_ctx_priv_data UNUSED,
                                             uint32_t max_free_list_pages,
                                             uint32_t init_free_list_pages,
                                             uint32_t grow_free_list_pages,
-                                            uint32_t grow_param_threshold,
+                                            uint32_t grow_param_threshold UNUSED,
                                             void *global_free_list,
-                                            bool free_list_check,
-                                            void *free_list_and_state_res,
+                                            bool free_list_check UNUSED,
+                                            void *free_list_and_state_res UNUSED,
                                             void **const cleanup_cookie_out)
 {
-   (void)fd;
-   (void)abi;
-   (void)mem_ctx_priv_data;
-   (void)free_list_check;
    spy_record(SPY_EV_CREATE_FL);
    g_spy.last_fl_max = max_free_list_pages;
    g_spy.last_fl_init = init_free_list_pages;
    g_spy.last_fl_grow = grow_free_list_pages;
-   g_spy.last_fl_threshold = grow_param_threshold;
    g_spy.last_fl_parent = global_free_list;
-   g_spy.last_fl_res = free_list_and_state_res;
    if (g_spy.fail_create_fl != VK_SUCCESS)
       return g_spy.fail_create_fl;
    *cleanup_cookie_out = spy_alloc_handle();
    return VK_SUCCESS;
 }
 
-VkResult pvr_srv_rgx_destroy_free_list_abi(int fd,
-                                           const struct pvr_srv_abi *abi,
+VkResult pvr_srv_rgx_destroy_free_list_abi(int fd UNUSED,
+                                           const struct pvr_srv_abi *abi UNUSED,
                                            void *cleanup_cookie)
 {
-   (void)fd;
-   (void)abi;
    assert(cleanup_cookie != NULL);
    spy_record(SPY_EV_DESTROY_FL);
-   return g_spy.fail_destroy_fl;
+   return VK_SUCCESS;
 }
 
 VkResult pvr_srv_rgx_create_hwrt_dataset_ddk25(
-   int fd,
-   const struct pvr_srv_abi *abi,
+   int fd UNUSED,
+   const struct pvr_srv_abi *abi UNUSED,
    pvr_dev_addr_t vheap_table_dev_addr,
-   void *mlists_reservation,
-   void *pm_states_reservation,
+   void *mlists_reservation UNUSED,
+   void *pm_states_reservation UNUSED,
    const pvr_dev_addr_t *tail_ptrs_dev_addrs,
-   void **free_lists,
+   void **free_lists UNUSED,
    uint16_t max_rts,
    void **hwrt_dataset_out)
 {
-   (void)fd;
-   (void)abi;
    spy_record(SPY_EV_CREATE_HWRT);
    g_spy.last_hwrt_vheap = vheap_table_dev_addr.addr;
-   g_spy.last_hwrt_mlists_res = mlists_reservation;
-   g_spy.last_hwrt_pmstates_res = pm_states_reservation;
    g_spy.last_hwrt_tail_ptr = tail_ptrs_dev_addrs[0].addr;
-   g_spy.last_hwrt_fl[0] = free_lists[0];
-   g_spy.last_hwrt_fl[1] = free_lists[1];
    g_spy.last_hwrt_max_rts = max_rts;
    hwrt_dataset_out[0] = spy_alloc_handle();
    hwrt_dataset_out[1] = spy_alloc_handle();
    return VK_SUCCESS;
 }
 
-VkResult pvr_srv_rgx_destroy_hwrt_dataset_abi(int fd,
-                                              const struct pvr_srv_abi *abi,
+VkResult pvr_srv_rgx_destroy_hwrt_dataset_abi(int fd UNUSED,
+                                              const struct pvr_srv_abi *abi UNUSED,
                                               void *hwrt_dataset)
 {
-   (void)fd;
-   (void)abi;
    assert(hwrt_dataset != NULL);
    spy_record(SPY_EV_DESTROY_HWRT);
    return g_spy.fail_destroy_hwrt;
 }
 
 VkResult pvr_srv_rgx_create_render_context_ddk25(
-   int fd,
-   const struct pvr_srv_abi *abi,
-   int32_t priority,
-   uint32_t framework_cmd_size,
-   const uint8_t *framework_cmd,
-   void *priv_data,
+   int fd UNUSED,
+   const struct pvr_srv_abi *abi UNUSED,
+   int32_t priority UNUSED,
+   uint32_t framework_cmd_size UNUSED,
+   const uint8_t *framework_cmd UNUSED,
+   void *priv_data UNUSED,
    uint32_t geom_context_data_size,
    const uint8_t *geom_context_data,
    uint32_t frag_context_data_size,
    const uint8_t *frag_context_data,
-   uint32_t packed_ccb_size_u8888,
+   uint32_t packed_ccb_size_u8888 UNUSED,
    uint32_t context_flags,
-   uint64_t robustness_address,
-   uint32_t max_geom_deadline_ms,
-   uint32_t max_frag_deadline_ms,
+   uint64_t robustness_address UNUSED,
+   uint32_t max_geom_deadline_ms UNUSED,
+   uint32_t max_frag_deadline_ms UNUSED,
    void **const render_context_out)
 {
-   (void)fd;
-   (void)abi;
-   (void)priority;
-   (void)framework_cmd_size;
-   (void)framework_cmd;
-   (void)priv_data;
-   (void)packed_ccb_size_u8888;
-   (void)robustness_address;
-   (void)max_geom_deadline_ms;
-   (void)max_frag_deadline_ms;
    spy_record(SPY_EV_CREATE_RCTX);
    assert(geom_context_data_size == PVR_VOLCANIC_CTX_DATA_GEOM_SIZE);
    assert(frag_context_data_size == PVR_VOLCANIC_CTX_DATA_FRAG_SIZE);
-   g_spy.last_rctx_geom_size = geom_context_data_size;
    memcpy(g_spy.last_rctx_geom_data, geom_context_data, geom_context_data_size);
-   g_spy.last_rctx_frag_size = frag_context_data_size;
    memcpy(g_spy.last_rctx_frag_data, frag_context_data, frag_context_data_size);
    g_spy.last_rctx_flags = context_flags;
    *render_context_out = spy_alloc_handle();
    return VK_SUCCESS;
 }
 
-VkResult pvr_srv_rgx_destroy_render_context_abi(int fd,
-                                                const struct pvr_srv_abi *abi,
+VkResult pvr_srv_rgx_destroy_render_context_abi(int fd UNUSED,
+                                                const struct pvr_srv_abi *abi UNUSED,
                                                 void *render_context)
 {
-   (void)fd;
-   (void)abi;
    assert(render_context != NULL);
    spy_record(SPY_EV_DESTROY_RCTX);
    return VK_SUCCESS;
 }
 
 VkResult pvr_srv_rgx_kick_render2_ddk25(
-   int fd,
-   const struct pvr_srv_abi *abi,
-   void *render_ctx,
+   int fd UNUSED,
+   const struct pvr_srv_abi *abi UNUSED,
+   void *render_ctx UNUSED,
    uint32_t client_geom_fence_count,
-   void **client_geom_fence_sync_prim_block,
-   uint32_t *client_geom_fence_sync_offset,
+   void **client_geom_fence_sync_prim_block UNUSED,
+   uint32_t *client_geom_fence_sync_offset UNUSED,
    uint32_t *client_geom_fence_value,
    uint32_t client_geom_update_count,
-   void **client_geom_update_sync_prim_block,
-   uint32_t *client_geom_update_sync_offset,
+   void **client_geom_update_sync_prim_block UNUSED,
+   uint32_t *client_geom_update_sync_offset UNUSED,
    uint32_t *client_geom_update_value,
    uint32_t client_frag_update_count,
-   void **client_frag_update_sync_prim_block,
-   uint32_t *client_frag_update_sync_offset,
+   void **client_frag_update_sync_prim_block UNUSED,
+   uint32_t *client_frag_update_sync_offset UNUSED,
    uint32_t *client_frag_update_value,
    void *pr_fence_ufo_sync_prim_block,
    uint32_t client_pr_fence_ufo_sync_offset,
    uint32_t client_pr_fence_value,
    int32_t check_fence,
-   int32_t update_timeline,
+   int32_t update_timeline UNUSED,
    int32_t *const update_fence_out,
-   char *update_fence_name,
+   char *update_fence_name UNUSED,
    int32_t check_fence_frag,
-   int32_t update_timeline_frag,
+   int32_t update_timeline_frag UNUSED,
    int32_t *const update_fence_frag_out,
-   char *update_fence_name_frag,
+   char *update_fence_name_frag UNUSED,
    uint32_t cmd_geom_size,
    uint8_t *cmd_geom,
    uint32_t cmd_frag_pr_size,
-   uint8_t *cmd_frag_pr,
+   uint8_t *cmd_frag_pr UNUSED,
    uint32_t cmd_frag_size,
    uint8_t *cmd_frag,
-   uint32_t ext_job_ref,
+   uint32_t ext_job_ref UNUSED,
    bool kick_geom,
    bool kick_pr,
    bool kick_frag,
-   bool abort,
-   uint32_t pdump_flags,
-   void *hw_rt_dataset,
-   void *zs_buffer,
-   void *msaa_scratch_buffer,
-   uint32_t sync_pmr_count,
-   uint32_t *sync_pmr_flags,
-   void **sync_pmrs,
-   uint32_t render_target_size,
-   uint32_t num_draw_calls,
-   uint32_t num_indices,
-   uint32_t num_mrts,
-   uint64_t deadline)
+   bool abort UNUSED,
+   uint32_t pdump_flags UNUSED,
+   void *hw_rt_dataset UNUSED,
+   void *zs_buffer UNUSED,
+   void *msaa_scratch_buffer UNUSED,
+   uint32_t sync_pmr_count UNUSED,
+   uint32_t *sync_pmr_flags UNUSED,
+   void **sync_pmrs UNUSED,
+   uint32_t render_target_size UNUSED,
+   uint32_t num_draw_calls UNUSED,
+   uint32_t num_indices UNUSED,
+   uint32_t num_mrts UNUSED,
+   uint64_t deadline UNUSED)
 {
-   (void)fd;
-   (void)abi;
-   (void)render_ctx;
-   (void)client_geom_fence_sync_prim_block;
-   (void)client_geom_fence_sync_offset;
-   (void)client_geom_update_sync_prim_block;
-   (void)client_geom_update_sync_offset;
-   (void)client_frag_update_sync_prim_block;
-   (void)client_frag_update_sync_offset;
-   (void)update_timeline;
-   (void)update_fence_name;
-   (void)update_timeline_frag;
-   (void)update_fence_name_frag;
-   (void)ext_job_ref;
-   (void)abort;
-   (void)pdump_flags;
-   (void)zs_buffer;
-   (void)msaa_scratch_buffer;
-   (void)sync_pmr_count;
-   (void)sync_pmr_flags;
-   (void)sync_pmrs;
-   (void)render_target_size;
-   (void)num_draw_calls;
-   (void)num_indices;
-   (void)num_mrts;
-   (void)deadline;
-
    spy_record(SPY_EV_KICK_TA3D2);
    g_spy.kick_calls++;
 
@@ -528,9 +419,7 @@ VkResult pvr_srv_rgx_kick_render2_ddk25(
    memcpy(&g_spy.last_kick_cmd_geom, cmd_geom, cmd_geom_size);
 
    g_spy.last_kick_cmd_pr_size = cmd_frag_pr_size;
-   assert(cmd_frag_pr_size <= sizeof(g_spy.last_kick_cmd_pr));
-   memset(&g_spy.last_kick_cmd_pr, 0, sizeof(g_spy.last_kick_cmd_pr));
-   memcpy(&g_spy.last_kick_cmd_pr, cmd_frag_pr, cmd_frag_pr_size);
+   assert(cmd_frag_pr_size <= sizeof(union pvr_volcanic_fwif_cmd_3d));
 
    g_spy.last_kick_cmd_frag_size = cmd_frag_size;
    g_spy.last_kick_frag_ptr_nonnull = (cmd_frag != NULL);
@@ -543,7 +432,6 @@ VkResult pvr_srv_rgx_kick_render2_ddk25(
    g_spy.last_kick_geom = kick_geom;
    g_spy.last_kick_pr = kick_pr;
    g_spy.last_kick_frag = kick_frag;
-   g_spy.last_kick_hwrt = hw_rt_dataset;
 
    if (g_spy.emit_signal_fds) {
       *update_fence_out = make_dummy_fd();
@@ -557,91 +445,65 @@ VkResult pvr_srv_rgx_kick_render2_ddk25(
 }
 
 /* Unused Rogue bridge stubs (required to link pvr_srv_job_render.c). */
-VkResult pvr_srv_rgx_create_free_list(int fd,
-                                      void *mem_ctx_priv_data,
-                                      uint32_t max_free_list_pages,
-                                      uint32_t init_free_list_pages,
-                                      uint32_t grow_free_list_pages,
-                                      uint32_t grow_param_threshold,
-                                      void *global_free_list,
-                                      enum pvr_srv_bool free_list_check,
-                                      pvr_dev_addr_t free_list_dev_addr,
-                                      void *free_list_pmr,
-                                      uint64_t pmr_offset,
-                                      void **const cleanup_cookie_out)
+VkResult pvr_srv_rgx_create_free_list(int fd UNUSED,
+                                      void *mem_ctx_priv_data UNUSED,
+                                      uint32_t max_free_list_pages UNUSED,
+                                      uint32_t init_free_list_pages UNUSED,
+                                      uint32_t grow_free_list_pages UNUSED,
+                                      uint32_t grow_param_threshold UNUSED,
+                                      void *global_free_list UNUSED,
+                                      enum pvr_srv_bool free_list_check UNUSED,
+                                      pvr_dev_addr_t free_list_dev_addr UNUSED,
+                                      void *free_list_pmr UNUSED,
+                                      uint64_t pmr_offset UNUSED,
+                                      void **const cleanup_cookie_out UNUSED)
 {
-   (void)fd;
-   (void)mem_ctx_priv_data;
-   (void)max_free_list_pages;
-   (void)init_free_list_pages;
-   (void)grow_free_list_pages;
-   (void)grow_param_threshold;
-   (void)global_free_list;
-   (void)free_list_check;
-   (void)free_list_dev_addr;
-   (void)free_list_pmr;
-   (void)pmr_offset;
-   (void)cleanup_cookie_out;
    return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
-void pvr_srv_rgx_destroy_free_list(int fd, void *cleanup_cookie)
+void pvr_srv_rgx_destroy_free_list(int fd UNUSED, void *cleanup_cookie UNUSED)
 {
-   (void)fd;
-   (void)cleanup_cookie;
 }
 
-void pvr_srv_rgx_destroy_hwrt_dataset(int fd, void *hwrt_dataset)
+void pvr_srv_rgx_destroy_hwrt_dataset(int fd UNUSED, void *hwrt_dataset UNUSED)
 {
-   (void)fd;
-   (void)hwrt_dataset;
 }
 
 VkResult pvr_srv_rgx_create_render_context(
-   int fd,
-   uint32_t priority,
-   pvr_dev_addr_t vdm_callstack_addr,
-   uint32_t call_stack_depth,
-   uint32_t reset_framework_cmd_size,
-   uint8_t *reset_framework_cmd,
-   void *priv_data,
-   uint32_t static_render_context_state_size,
-   uint8_t *static_render_context_state,
-   uint32_t packed_ccb_size,
-   uint32_t context_flags,
-   uint64_t robustness_address,
-   uint32_t max_geom_deadline_ms,
-   uint32_t max_frag_deadline_ms,
-   void **const render_context_out)
+   int fd UNUSED,
+   uint32_t priority UNUSED,
+   pvr_dev_addr_t vdm_callstack_addr UNUSED,
+   uint32_t call_stack_depth UNUSED,
+   uint32_t reset_framework_cmd_size UNUSED,
+   uint8_t *reset_framework_cmd UNUSED,
+   void *priv_data UNUSED,
+   uint32_t static_render_context_state_size UNUSED,
+   uint8_t *static_render_context_state UNUSED,
+   uint32_t packed_ccb_size UNUSED,
+   uint32_t context_flags UNUSED,
+   uint64_t robustness_address UNUSED,
+   uint32_t max_geom_deadline_ms UNUSED,
+   uint32_t max_frag_deadline_ms UNUSED,
+   void **const render_context_out UNUSED)
 {
-   (void)fd;
-   (void)priority;
-   (void)vdm_callstack_addr;
-   (void)call_stack_depth;
-   (void)reset_framework_cmd_size;
-   (void)reset_framework_cmd;
-   (void)priv_data;
-   (void)static_render_context_state_size;
-   (void)static_render_context_state;
-   (void)packed_ccb_size;
-   (void)context_flags;
-   (void)robustness_address;
-   (void)max_geom_deadline_ms;
-   (void)max_frag_deadline_ms;
-   (void)render_context_out;
    return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
-VkResult pvr_srv_rgx_destroy_render_context(int fd, void *render_context)
+VkResult pvr_srv_rgx_destroy_render_context(int fd UNUSED,
+                                            void *render_context UNUSED)
 {
-   (void)fd;
-   (void)render_context;
    return VK_SUCCESS;
 }
 
 /* Sync prim & sync stubs */
 struct pvr_srv_sync_prim *pvr_srv_sync_prim_alloc(struct pvr_srv_winsys *srv_ws)
 {
+   g_spy.sync_prim_alloc_calls++;
+   if (g_spy.sync_prim_fail_on_call &&
+       g_spy.sync_prim_alloc_calls == g_spy.sync_prim_fail_on_call) {
+      return NULL;
+   }
+
    struct pvr_srv_sync_prim *sp = vk_zalloc(srv_ws->base.alloc,
                                             sizeof(*sp),
                                             8,
@@ -662,12 +524,12 @@ void pvr_srv_sync_prim_free(struct pvr_srv_winsys *srv_ws,
       return;
    assert(g_spy.active_sync_prims > 0U);
    g_spy.active_sync_prims--;
+   spy_record(SPY_EV_FREE_SYNC_PRIM);
    vk_free(srv_ws->base.alloc, sync_prim);
 }
 
-void pvr_srv_sync_finish(struct vk_device *device, struct vk_sync *sync)
+void pvr_srv_sync_finish(struct vk_device *device UNUSED, struct vk_sync *sync)
 {
-   (void)device;
    struct pvr_srv_sync *s = container_of(sync, struct pvr_srv_sync, base);
    if (s->fd >= 0) {
       close(s->fd);
@@ -696,14 +558,11 @@ VkResult pvr_srv_sync_dup_fd(struct pvr_srv_sync *srv_sync, int *fd_out)
 /* DCE BO/VMA stubs */
 VkResult pvr_srv_winsys_buffer_create(struct pvr_winsys *ws,
                                       uint64_t size,
-                                      uint64_t alignment,
-                                      enum pvr_winsys_bo_type type,
-                                      uint32_t ws_flags,
+                                      uint64_t alignment UNUSED,
+                                      enum pvr_winsys_bo_type type UNUSED,
+                                      uint32_t ws_flags UNUSED,
                                       struct pvr_winsys_bo **const bo_out)
 {
-   (void)alignment;
-   (void)type;
-   (void)ws_flags;
    struct pvr_srv_winsys_bo *bo = vk_zalloc(ws->alloc,
                                             sizeof(*bo),
                                             8,
@@ -759,12 +618,10 @@ void pvr_srv_winsys_heap_free(struct pvr_winsys_vma *vma)
 
 VkResult pvr_srv_winsys_vma_map(struct pvr_winsys_vma *vma,
                                 struct pvr_winsys_bo *bo,
-                                uint64_t offset,
-                                uint64_t size,
+                                uint64_t offset UNUSED,
+                                uint64_t size UNUSED,
                                 pvr_dev_addr_t *dev_addr_out)
 {
-   (void)offset;
-   (void)size;
    vma->bo = bo;
    if (dev_addr_out)
       *dev_addr_out = vma->dev_addr;
@@ -776,13 +633,11 @@ void pvr_srv_winsys_vma_unmap(struct pvr_winsys_vma *vma)
    vma->bo = NULL;
 }
 
-void pvr_srv_winsys_bo_free_unquiesced_host(struct pvr_winsys *ws,
+void pvr_srv_winsys_bo_free_unquiesced_host(struct pvr_winsys *ws UNUSED,
                                             struct pvr_winsys_bo *bo,
                                             struct pvr_winsys_vma *vma,
-                                            bool cpu_mapped)
+                                            bool cpu_mapped UNUSED)
 {
-   (void)ws;
-   (void)cpu_mapped;
    if (vma) {
       vma->bo = NULL;
       pvr_srv_winsys_heap_free(vma);
@@ -900,6 +755,33 @@ static void finish_mock_ws(struct pvr_srv_winsys *srv_ws)
 
 static void test_abi_lookup_and_fail_closed(void)
 {
+   /* Compile-time ABI checks for DDK 25.3@6908880 and 26.1@6967606 bridge layouts. */
+   STATIC_ASSERT(sizeof(struct pvr_srv_heap_cfg_details_ddk26_ret) == 52U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk25_cmd) == 56U);
+   STATIC_ASSERT(offsetof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk25_cmd, flags) == 48U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk25_ret) == 20U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk26_cmd) == 56U);
+   STATIC_ASSERT(offsetof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk26_cmd, flags) == 0U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk26_ret) == 20U);
+   STATIC_ASSERT(offsetof(struct pvr_srv_physmem_new_ram_backed_pmr_ddk26_ret, out_flags) == 0U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_devmemx_int_map_pages_ddk25_cmd) == 36U);
+   STATIC_ASSERT(offsetof(struct pvr_srv_devmemx_int_map_pages_ddk25_cmd, flags) == 28U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_devmemx_int_map_pages_ddk26_cmd) == 36U);
+   STATIC_ASSERT(offsetof(struct pvr_srv_devmemx_int_map_pages_ddk26_cmd, flags) == 0U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_devmem_int_reserve_range_and_map_pmr_ddk25_cmd) == 40U);
+   STATIC_ASSERT(offsetof(struct pvr_srv_devmem_int_reserve_range_and_map_pmr_ddk25_cmd, flags) == 32U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_devmem_int_reserve_range_and_map_pmr_ddk26_cmd) == 40U);
+   STATIC_ASSERT(offsetof(struct pvr_srv_devmem_int_reserve_range_and_map_pmr_ddk26_cmd, flags) == 8U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_phys_mem_import_dmabuf_cmd26) == 16U + sizeof(const char *));
+   STATIC_ASSERT(sizeof(struct pvr_srv_rgx_create_hwrt_dataset_ddk25_cmd) == 50U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_rgx_create_free_list_ddk25_cmd) == 41U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_rgx_create_render_context_ddk25_cmd) == 72U);
+   STATIC_ASSERT(sizeof(struct pvr_srv_rgx_kick_ta3d2_ddk25_cmd) == 256U);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cmd_shared) == 16U);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cmd_ta) == 0xb0U);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cmd_3d_70) == 0x218U);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cmd_3d_71) == 0x248U);
+
    const struct pvr_srv_abi *abi117 = pvr_srv_lookup_abi(1U, 17U, 0U);
    assert(abi117 != NULL);
    assert(!abi117->is_ddk25_plus);
@@ -915,7 +797,6 @@ static void test_abi_lookup_and_fail_closed(void)
    assert(abi25->mm_heap_cfg_details == 24U);
    assert(abi25->mm_reserve_range == 30U);
    assert(abi25->mm_map_pages == 32U);
-   assert(abi25->mm_devmem_reserve_range == 15U);
    assert(abi25->mm_devmem_reserve_range_and_map_pmr == 16U);
    assert(abi25->mm_devmem_unreserve_range == 17U);
    assert(abi25->rgxta3d_create_hwrt_dataset == 11U);
@@ -974,6 +855,17 @@ static void test_sizing_4k_and_16k(void)
    assert((ml_small_4k % 4096U) == 0U && ml_small_4k >= 8192U);
    assert((ml_small_16k % 16384U) == 0U && ml_small_16k >= 16384U);
    assert((ml_large_16k % 16384U) == 0U && ml_large_16k >= ml_small_16k);
+
+   /* Zero and 32-bit wrap-around free list page counts fail closed. */
+   uint32_t aligned_zero = 1U, aligned_wrap = 1U;
+   assert(pvr_volcanic_srv_freelist_buf_size(0U, 64U, 16384U, &aligned_zero) == 0ULL);
+   assert(aligned_zero == 0U);
+   assert(pvr_volcanic_srv_freelist_buf_size(UINT32_MAX, 64U, 16384U, &aligned_wrap) == 0ULL);
+   assert(aligned_wrap == 0U);
+
+   /* MList sizing uses DIV_ROUND_UP so non-multiple-of-512 page counts do not under-allocate. */
+   assert(pvr_volcanic_srv_mlist_total_size(&dev70, 83U * 512U, 0U, 4096U) == 8192U);
+   assert(pvr_volcanic_srv_mlist_total_size(&dev70, 83U * 512U + 1U, 0U, 4096U) == 16384U);
 }
 
 static void test_free_list_lifecycle(void)
@@ -1017,9 +909,20 @@ static void test_free_list_lifecycle(void)
    assert(g_spy.last_fl_grow == 20U);
    assert(g_spy.last_fl_parent != NULL);
 
+   /* Overflowing page counts on 16 KiB host are rejected before PM allocation. */
+   struct pvr_winsys_free_list *bad_fl = NULL;
+   res = pvr_srv_winsys_free_list_create(&srv_ws.base, NULL,
+                                         16U, UINT32_MAX, 16U, 25U, global_fl,
+                                         &bad_fl);
+   assert(res == VK_ERROR_INITIALIZATION_FAILED && bad_fl == NULL);
+   res = pvr_srv_winsys_free_list_create(&srv_ws.base, NULL,
+                                         16U, 64U, UINT32_MAX, 25U, global_fl,
+                                         &bad_fl);
+   assert(res == VK_ERROR_INITIALIZATION_FAILED && bad_fl == NULL);
+   assert(g_spy.active_pmrs == 2U && g_spy.active_reservations == 2U);
+
    /* Failure path cleans up PMR/reservation/VA cleanly. */
    g_spy.fail_create_fl = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   struct pvr_winsys_free_list *bad_fl = NULL;
    res = pvr_srv_winsys_free_list_create(&srv_ws.base, NULL,
                                          16U, 64U, 16U, 25U, global_fl,
                                          &bad_fl);
@@ -1372,7 +1275,21 @@ static void run_submit_scenario(uint32_t ddk_major,
    pvr_srv_sync_finish(NULL, &sig_geom.base);
    pvr_srv_sync_finish(NULL, &sig_frag.base);
 
+   /* Verify RT dataset teardown destroys HWRT before recycling sync_prim UFOs. */
+   g_spy.event_count = 0U;
    pvr_srv_render_target_dataset_destroy(rt);
+   assert(g_spy.event_count == 10U);
+   assert(g_spy.events[0] == SPY_EV_DESTROY_HWRT);
+   assert(g_spy.events[1] == SPY_EV_FREE_SYNC_PRIM);
+   assert(g_spy.events[2] == SPY_EV_DESTROY_HWRT);
+   assert(g_spy.events[3] == SPY_EV_FREE_SYNC_PRIM);
+   assert(g_spy.events[4] == SPY_EV_UNMAP_PMR);
+   assert(g_spy.events[5] == SPY_EV_UNRESERVE_RANGE);
+   assert(g_spy.events[6] == SPY_EV_FREE_PMR);
+   assert(g_spy.events[7] == SPY_EV_UNMAP_PMR);
+   assert(g_spy.events[8] == SPY_EV_UNRESERVE_RANGE);
+   assert(g_spy.events[9] == SPY_EV_FREE_PMR);
+
    pvr_srv_winsys_render_ctx_destroy(ctx);
    pvr_srv_winsys_free_list_destroy(local_fl);
    pvr_srv_winsys_free_list_destroy(global_fl);
@@ -1418,6 +1335,84 @@ static void test_unquiesced_and_negative_paths(void)
    pvr_srv_winsys_free_list_destroy(local_fl);
    pvr_srv_winsys_free_list_destroy(global_fl);
    assert(g_spy.event_count == 0U);
+   finish_mock_ws(&srv_ws);
+
+   /* Mid-destroy HWRT failure marks teardown unquiesced, skips sync_prim recycle & PM teardown. */
+   spy_reset();
+   init_mock_ws(&srv_ws, 26U, 1U, 6967606U, PVR_BVNC_PACK(70, 3, 2448, 1042),
+                16384U, true, false);
+   assert(pvr_srv_winsys_free_list_create(&srv_ws.base, NULL,
+                                          64U, 256U, 64U, 50U, NULL,
+                                          &global_fl) == VK_SUCCESS);
+   assert(pvr_srv_winsys_free_list_create(&srv_ws.base, NULL,
+                                          64U, 256U, 64U, 50U, global_fl,
+                                          &local_fl) == VK_SUCCESS);
+   rt_ci.local_free_list = local_fl;
+
+   /* Invalid dimensions, zero layers, and overflowing rgn_header_size fail closed. */
+   struct pvr_winsys_rt_dataset_create_info bad_rt_ci = rt_ci;
+   bad_rt_ci.layers = 0U;
+   assert(pvr_volcanic_srv_render_target_dataset_create(&srv_ws.base,
+                                                        &bad_rt_ci,
+                                                        &srv_ws.dev_info,
+                                                        &rt) ==
+          VK_ERROR_INITIALIZATION_FAILED);
+   bad_rt_ci = rt_ci;
+   bad_rt_ci.width = 65537U;
+   assert(pvr_volcanic_srv_render_target_dataset_create(&srv_ws.base,
+                                                        &bad_rt_ci,
+                                                        &srv_ws.dev_info,
+                                                        &rt) ==
+          VK_ERROR_INITIALIZATION_FAILED);
+   bad_rt_ci = rt_ci;
+   bad_rt_ci.rgn_header_size = (uint64_t)UINT32_MAX + 1ULL;
+   assert(pvr_volcanic_srv_render_target_dataset_create(&srv_ws.base,
+                                                        &bad_rt_ci,
+                                                        &srv_ws.dev_info,
+                                                        &rt) ==
+          VK_ERROR_INITIALIZATION_FAILED);
+
+   assert(pvr_volcanic_srv_render_target_dataset_create(&srv_ws.base,
+                                                        &rt_ci,
+                                                        &srv_ws.dev_info,
+                                                        &rt) == VK_SUCCESS);
+   g_spy.fail_destroy_hwrt = VK_ERROR_UNKNOWN;
+   g_spy.event_count = 0U;
+   pvr_srv_render_target_dataset_destroy(rt);
+   assert(srv_ws.base.compute_teardown_unquiesced);
+   assert(g_spy.event_count == 1U && g_spy.events[0] == SPY_EV_DESTROY_HWRT);
+   assert(g_spy.active_sync_prims == 2U); /* UFO slots not returned to pool */
+   pvr_srv_winsys_free_list_destroy(local_fl);
+   pvr_srv_winsys_free_list_destroy(global_fl);
+   finish_mock_ws(&srv_ws);
+
+   /* RT dataset create error path propagates unquiesced if HWRT destroy fails. */
+   spy_reset();
+   init_mock_ws(&srv_ws, 26U, 1U, 6967606U, PVR_BVNC_PACK(70, 3, 2448, 1042),
+                16384U, true, false);
+   assert(pvr_srv_winsys_free_list_create(&srv_ws.base, NULL,
+                                          64U, 256U, 64U, 50U, NULL,
+                                          &global_fl) == VK_SUCCESS);
+   assert(pvr_srv_winsys_free_list_create(&srv_ws.base, NULL,
+                                          64U, 256U, 64U, 50U, global_fl,
+                                          &local_fl) == VK_SUCCESS);
+   rt_ci.local_free_list = local_fl;
+   g_spy.sync_prim_fail_on_call = 2U; /* RT 0 succeeds, RT 1 fails -> err_destroy_hwrt */
+   g_spy.fail_destroy_hwrt = VK_ERROR_UNKNOWN;
+   g_spy.event_count = 0U;
+   rt = NULL;
+   assert(pvr_volcanic_srv_render_target_dataset_create(&srv_ws.base,
+                                                        &rt_ci,
+                                                        &srv_ws.dev_info,
+                                                        &rt) ==
+          VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(rt == NULL);
+   assert(srv_ws.base.compute_teardown_unquiesced);
+   /* Exactly 1 destroy attempt, 0 sync_prim_free, 0 PM unmap/unreserve/free. */
+   assert(g_spy.events[g_spy.event_count - 1U] == SPY_EV_DESTROY_HWRT);
+   assert(g_spy.active_sync_prims == 1U);
+   pvr_srv_winsys_free_list_destroy(local_fl);
+   pvr_srv_winsys_free_list_destroy(global_fl);
    finish_mock_ws(&srv_ws);
 
    /* Fail-closed translation checks: truncated stream & unsupported BVNC. */
