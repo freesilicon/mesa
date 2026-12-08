@@ -441,25 +441,31 @@ void pvr_volcanic_emit_compute_pds(
    const struct pvr_volcanic_compute_pds_info *info,
    struct pvr_volcanic_compute_pds_prog *prog_out);
 
-void pvr_volcanic_emit_fragment_pds(pvr_dev_addr_t usc_exec_offset,
-                                    uint32_t usc_temps,
-                                    bool sample_rate,
-                                    struct pvr_volcanic_compute_pds_prog *prog_out);
+void pvr_volcanic_emit_fragment_pds(
+   const struct pvr_device_info *dev_info,
+   pvr_dev_addr_t usc_exec_offset,
+   uint32_t usc_temps,
+   bool sample_rate,
+   struct pvr_volcanic_compute_pds_prog *prog_out);
 
-void pvr_volcanic_emit_eot_pds(pvr_dev_addr_t usc_exec_offset,
+void pvr_volcanic_emit_eot_pds(const struct pvr_device_info *dev_info,
+                               pvr_dev_addr_t usc_exec_offset,
                                uint32_t usc_temps,
                                struct pvr_volcanic_compute_pds_prog *prog_out);
 
 void pvr_volcanic_emit_vertex_pds(
+   const struct pvr_device_info *dev_info,
    const struct pvr_volcanic_vertex_pds_info *info,
    struct pvr_volcanic_compute_pds_prog *prog_out);
 
 void pvr_volcanic_emit_vertex_pds_vbo(
+   const struct pvr_device_info *dev_info,
    const struct pvr_volcanic_vertex_vbo_info *info,
    struct pvr_volcanic_compute_pds_prog *prog_out);
 
 /* Emit the draw's vertex fetches and all system values consumed by the VS. */
 void pvr_volcanic_emit_vertex_pds_vbo_multi(
+   const struct pvr_device_info *dev_info,
    const struct pvr_volcanic_vertex_vbo_dma *dmas,
    uint32_t dma_count,
    const struct pvr_volcanic_vertex_pds_info *info,

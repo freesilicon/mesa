@@ -254,6 +254,11 @@ struct pvr_device_memory {
    bool host_mapped;
    struct pvr_winsys_bo *bo;
    struct pvr_volcanic_deferred_mem_bo *deferred_node;
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   bool has_ahb_layout;
+   uint8_t ahb_plane_count;
+   VkSubresourceLayout ahb_plane_layouts[PVR_MAX_PLANE_COUNT];
+#endif
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
@@ -276,6 +281,11 @@ static inline void pvr_device_free_tile_buffer_state(struct pvr_device *device)
    for (uint32_t i = 0; i < device->tile_buffer_state.buffer_count; i++)
       pvr_bo_free(device, device->tile_buffer_state.buffers[i]);
 }
+
+VkResult pvr_device_memory_import_fd(struct pvr_device *device,
+                                     struct pvr_device_memory *mem,
+                                     int fd,
+                                     VkDeviceSize aligned_alloc_size);
 
 VkResult pvr_bind_memory(struct pvr_device *device,
                          struct pvr_device_memory *mem,

@@ -193,8 +193,13 @@ static VkResult pvr_srv_heap_init(
    if (result != VK_SUCCESS)
       return result;
 
-   assert(srv_heap->base.page_size == srv_ws->base.page_size);
-   assert(srv_heap->base.log2_page_size == srv_ws->base.log2_page_size);
+   assert(srv_heap->base.page_size > 0U &&
+          srv_heap->base.page_size <= srv_ws->base.page_size);
+   assert((srv_ws->base.page_size % srv_heap->base.page_size) == 0U);
+   if (!srv_ws->abi->is_ddk25_plus) {
+      assert(srv_heap->base.page_size == srv_ws->base.page_size);
+      assert(srv_heap->base.log2_page_size == srv_ws->base.log2_page_size);
+   }
    assert(srv_heap->base.static_data_carveout_size %
              PVR_SRV_CARVEOUT_SIZE_GRANULARITY ==
           0);
@@ -245,6 +250,7 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
    const struct pvr_winsys_static_data_offsets no_static_data_offsets = { 0 };
 
    char heap_name[PVR_SRV_DEVMEM_HEAPNAME_MAXLENGTH];
+   int pmmeta_protect_heap_idx = -1;
    int texture_state_heap_idx = -1;
    int pds_indirect_heap_idx = -1;
    int transfer_3d_heap_idx = -1;
@@ -252,6 +258,7 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
    int general_heap_idx = -1;
    int rgn_hdr_heap_idx = -1;
    int vdm_dce_heap_idx = -1;
+   int pm_only_heap_idx = -1;
    int pds_heap_idx = -1;
    int usc_heap_idx = -1;
    uint32_t heap_count;
@@ -329,6 +336,14 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
       } else if (pvr_srv_heap_needs_init(texture_state_heap_idx, heap_name,
                                          PVR_SRV_TEXTURE_STATE_HEAP_IDENT)) {
          texture_state_heap_idx = i;
+
+      } else if (pvr_srv_heap_needs_init(pmmeta_protect_heap_idx, heap_name,
+                                         PVR_SRV_PMMETA_PROTECT_HEAP_IDENT)) {
+         pmmeta_protect_heap_idx = i;
+
+      } else if (pvr_srv_heap_needs_init(pm_only_heap_idx, heap_name,
+                                         PVR_SRV_PM_ONLY_HEAP_IDENT)) {
+         pm_only_heap_idx = i;
       }
    }
 
@@ -436,6 +451,32 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
       srv_ws->texture_state_heap_present = false;
    }
 
+   if (pmmeta_protect_heap_idx != -1) {
+      result = pvr_srv_heap_init(srv_ws,
+                                 &srv_ws->pmmeta_protect_heap,
+                                 pmmeta_protect_heap_idx,
+                                 &no_static_data_offsets);
+      if (result != VK_SUCCESS)
+         goto err_pvr_srv_heap_finish_texture_state;
+
+      srv_ws->pmmeta_protect_heap_present = true;
+   } else {
+      srv_ws->pmmeta_protect_heap_present = false;
+   }
+
+   if (pm_only_heap_idx != -1) {
+      result = pvr_srv_heap_init(srv_ws,
+                                 &srv_ws->pm_only_heap,
+                                 pm_only_heap_idx,
+                                 &no_static_data_offsets);
+      if (result != VK_SUCCESS)
+         goto err_pvr_srv_heap_finish_pmmeta_protect;
+
+      srv_ws->pm_only_heap_present = true;
+   } else {
+      srv_ws->pm_only_heap_present = false;
+   }
+
    result =
       pvr_winsys_helper_allocate_static_memory(&srv_ws->base,
                                                pvr_srv_heap_alloc_carveout,
@@ -446,7 +487,7 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
                                                &srv_ws->pds_vma,
                                                &srv_ws->usc_vma);
    if (result != VK_SUCCESS)
-      goto err_pvr_srv_heap_finish_texture_state;
+      goto err_pvr_srv_heap_finish_pm_only;
 
    result = pvr_winsys_helper_fill_static_memory(&srv_ws->base,
                                                  srv_ws->general_vma,
@@ -461,6 +502,14 @@ err_pvr_srv_free_static_memory:
    pvr_winsys_helper_free_static_memory(srv_ws->general_vma,
                                         srv_ws->pds_vma,
                                         srv_ws->usc_vma);
+
+err_pvr_srv_heap_finish_pm_only:
+   if (srv_ws->pm_only_heap_present)
+      pvr_srv_heap_finish(srv_ws, &srv_ws->pm_only_heap);
+
+err_pvr_srv_heap_finish_pmmeta_protect:
+   if (srv_ws->pmmeta_protect_heap_present)
+      pvr_srv_heap_finish(srv_ws, &srv_ws->pmmeta_protect_heap);
 
 err_pvr_srv_heap_finish_texture_state:
    if (srv_ws->texture_state_heap_present)
@@ -507,6 +556,22 @@ static void pvr_srv_memctx_finish(struct pvr_srv_winsys *srv_ws)
    pvr_winsys_helper_free_static_memory(srv_ws->general_vma,
                                         srv_ws->pds_vma,
                                         srv_ws->usc_vma);
+
+   if (srv_ws->pm_only_heap_present) {
+      if (!pvr_srv_heap_finish(srv_ws, &srv_ws->pm_only_heap)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "PM Only heap in use, can not deinit");
+      }
+   }
+
+   if (srv_ws->pmmeta_protect_heap_present) {
+      if (!pvr_srv_heap_finish(srv_ws, &srv_ws->pmmeta_protect_heap)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "PM Meta Protected heap in use, can not deinit");
+      }
+   }
 
    if (srv_ws->texture_state_heap_present) {
       if (!pvr_srv_heap_finish(srv_ws, &srv_ws->texture_state_heap)) {
@@ -600,6 +665,10 @@ pvr_srv_memctx_finish_unquiesced_host(struct pvr_srv_winsys *srv_ws)
    pvr_srv_free_static_vma_host(alloc, srv_ws->pds_vma);
    pvr_srv_free_static_vma_host(alloc, srv_ws->general_vma);
 
+   if (srv_ws->pm_only_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->pm_only_heap);
+   if (srv_ws->pmmeta_protect_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->pmmeta_protect_heap);
    if (srv_ws->texture_state_heap_present)
       pvr_srv_heap_finish_host(&srv_ws->texture_state_heap);
    if (srv_ws->vdm_dce_heap_present)
@@ -908,84 +977,9 @@ PER_ARCH_FUNCS(volcanic);
 SRV_WINSYS(rogue);
 SRV_WINSYS(volcanic);
 
-static const struct pvr_srv_abi pvr_srv_abi_table[] = {
-   {
-      .ddk_major = 1U,
-      .ddk_minor = 17U,
-      .ddk_build = PVR_SRV_VERSION_BUILD,
-      .build_options = RGX_BUILD_OPTIONS,
-      .is_ddk25_plus = false,
-      .has_sync_prim_bridge = true,
-      .mm_pmr_unref = PVR_SRV_BRIDGE_MM_PMRUNREFUNLOCKPMR,
-      .mm_new_ram_pmr = PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR,
-      .mm_ctx_create = PVR_SRV_BRIDGE_MM_DEVMEMINTCTXCREATE,
-      .mm_ctx_destroy = PVR_SRV_BRIDGE_MM_DEVMEMINTCTXDESTROY,
-      .mm_heap_create = PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPCREATE,
-      .mm_heap_destroy = PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPDESTROY,
-      .mm_map_pmr = PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPMR,
-      .mm_unmap_pmr = PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPMR,
-      .mm_heap_cfg_count = PVR_SRV_BRIDGE_MM_HEAPCFGHEAPCOUNT,
-      .mm_heap_cfg_details = PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS,
-      .mm_reserve_range = PVR_SRV_BRIDGE_MM_DEVMEMINTRESERVERANGE,
-      .mm_unreserve_range = PVR_SRV_BRIDGE_MM_DEVMEMINTUNRESERVERANGE,
-      .mm_map_pages = PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPAGES,
-      .mm_unmap_pages = PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPAGES,
-      .dmabuf_export = PVR_SRV_BRIDGE_DMABUF_PHYSMEMEXPORTDMABUF,
-      .rgxcmp_kick_cdm = PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM2,
-   },
-   {
-      .ddk_major = 25U,
-      .ddk_minor = 3U,
-      .ddk_build = 6908880U,
-      .build_options = 0x80020018U,
-      .is_ddk25_plus = true,
-      .has_sync_prim_bridge = false,
-      .mm_pmr_unref = 7U,
-      .mm_new_ram_pmr = 8U,
-      .mm_ctx_create = 9U,
-      .mm_ctx_destroy = 10U,
-      .mm_heap_create = 11U,
-      .mm_heap_destroy = 12U,
-      .mm_map_pmr = 13U,
-      .mm_unmap_pmr = 14U,
-      .mm_heap_cfg_count = 22U,
-      .mm_heap_cfg_details = 24U,
-      .mm_reserve_range = 30U,
-      .mm_unreserve_range = 31U,
-      .mm_map_pages = 32U,
-      .mm_unmap_pages = 33U,
-      .dmabuf_export = 1U,
-      .rgxcmp_kick_cdm = 8U,
-   },
-   {
-      .ddk_major = 26U,
-      .ddk_minor = 1U,
-      .ddk_build = 6967606U,
-      .build_options = 0x80020018U,
-      .is_ddk25_plus = true,
-      .has_sync_prim_bridge = false,
-      .mm_pmr_unref = 7U,
-      .mm_new_ram_pmr = 8U,
-      .mm_ctx_create = 9U,
-      .mm_ctx_destroy = 10U,
-      .mm_heap_create = 11U,
-      .mm_heap_destroy = 12U,
-      .mm_map_pmr = 13U,
-      .mm_unmap_pmr = 14U,
-      .mm_heap_cfg_count = 23U,
-      .mm_heap_cfg_details = 25U,
-      .mm_reserve_range = 31U,
-      .mm_unreserve_range = 32U,
-      .mm_map_pages = 33U,
-      .mm_unmap_pages = 34U,
-      .dmabuf_export = 1U,
-      .rgxcmp_kick_cdm = 8U,
-   },
-};
-
 static const struct pvr_srv_abi *pvr_srv_select_abi(int render_fd)
 {
-   const struct pvr_srv_abi *selected = NULL;
+   const struct pvr_srv_abi *selected;
    drmVersionPtr version;
 
    version = drmGetVersion(render_fd);
@@ -994,22 +988,9 @@ static const struct pvr_srv_abi *pvr_srv_select_abi(int render_fd)
 
    assert(strcmp(version->name, PVR_SRV_DRIVER_NAME) == 0);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(pvr_srv_abi_table); i++) {
-      const struct pvr_srv_abi *entry = &pvr_srv_abi_table[i];
-
-      if ((uint32_t)version->version_major != entry->ddk_major ||
-          (uint32_t)version->version_minor != entry->ddk_minor) {
-         continue;
-      }
-
-      if (entry->is_ddk25_plus &&
-          (uint32_t)version->version_patchlevel != entry->ddk_build) {
-         continue;
-      }
-
-      selected = entry;
-      break;
-   }
+   selected = pvr_srv_lookup_abi((uint32_t)version->version_major,
+                                 (uint32_t)version->version_minor,
+                                 (uint32_t)version->version_patchlevel);
 
    if (!selected) {
       vk_errorf(NULL,

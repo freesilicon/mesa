@@ -41,7 +41,11 @@
 #include "util/libsync.h"
 #include "util/log.h"
 #include "util/os_file.h"
+#ifndef VK_ANDROID_NO_UGRALLOC
 #include "util/u_gralloc/u_gralloc.h"
+#else
+#include <dlfcn.h>
+#endif
 
 #include <hardware/gralloc.h>
 #include <hardware/hardware.h>
@@ -54,6 +58,7 @@
 
 #include <unistd.h>
 
+#ifndef VK_ANDROID_NO_UGRALLOC
 static struct u_gralloc *_gralloc;
 
 static void
@@ -69,6 +74,59 @@ vk_android_get_ugralloc(void)
    call_once(&once, vk_android_init_ugralloc_once);
    return _gralloc;
 }
+
+#if ANDROID_API_LEVEL >= 26
+const native_handle_t *
+vk_android_ahb_get_native_handle(const struct AHardwareBuffer *buffer)
+{
+   return buffer ? AHardwareBuffer_getNativeHandle(buffer) : NULL;
+}
+#endif
+#else
+struct u_gralloc *
+vk_android_get_ugralloc(void)
+{
+   return NULL;
+}
+
+#if ANDROID_API_LEVEL >= 26
+typedef const native_handle_t *(*vk_ahb_get_native_handle_fn_t)(
+   const struct AHardwareBuffer *);
+
+static vk_ahb_get_native_handle_fn_t vk_ahb_get_native_handle_fn;
+
+static void
+vk_android_resolve_ahb_get_native_handle_once(void)
+{
+   void *sym = dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle");
+   if (!sym) {
+      void *h = dlopen("libnativewindow.so", RTLD_LAZY | RTLD_NOLOAD);
+      if (!h)
+         h = dlopen("libnativewindow.so", RTLD_LAZY);
+      if (h)
+         sym = dlsym(h, "AHardwareBuffer_getNativeHandle");
+   }
+   if (!sym) {
+      void *h = dlopen("libandroid.so", RTLD_LAZY | RTLD_NOLOAD);
+      if (!h)
+         h = dlopen("libandroid.so", RTLD_LAZY);
+      if (h)
+         sym = dlsym(h, "AHardwareBuffer_getNativeHandle");
+   }
+   vk_ahb_get_native_handle_fn = (vk_ahb_get_native_handle_fn_t)sym;
+}
+
+const native_handle_t *
+vk_android_ahb_get_native_handle(const struct AHardwareBuffer *buffer)
+{
+   static once_flag once = ONCE_FLAG_INIT;
+   call_once(&once, vk_android_resolve_ahb_get_native_handle_once);
+   if (!vk_ahb_get_native_handle_fn || !buffer)
+      return NULL;
+   return vk_ahb_get_native_handle_fn(buffer);
+}
+#endif
+#endif
 
 static int vk_android_hal_open(const struct hw_module_t *mod, const char *id,
                                struct hw_device_t **dev);
@@ -137,6 +195,7 @@ vk_android_hal_open(const struct hw_module_t *mod, const char *id,
    return 0;
 }
 
+#ifndef VK_ANDROID_NO_UGRALLOC
 static VkResult
 vk_gralloc_to_drm_explicit_layout(
    struct u_gralloc_buffer_handle *in_hnd,
@@ -207,6 +266,7 @@ vk_gralloc_to_drm_explicit_layout(
 
    return VK_SUCCESS;
 }
+#endif
 
 VkResult
 vk_android_import_anb_memory(struct vk_device *device,
@@ -308,6 +368,7 @@ vk_android_get_anb_layout(
    VkImageDrmFormatModifierExplicitCreateInfoEXT *out,
    VkSubresourceLayout *out_layouts, int max_planes)
 {
+#ifndef VK_ANDROID_NO_UGRALLOC
    const VkNativeBufferANDROID *native_buffer =
       vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID);
 
@@ -319,6 +380,9 @@ vk_android_get_anb_layout(
 
    return vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
                                             out_layouts, max_planes);
+#else
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
 }
 
 VkResult
@@ -631,6 +695,7 @@ vk_common_QueueSignalReleaseImageANDROID(VkQueue _queue,
 uint64_t
 vk_android_get_front_buffer_usage(void)
 {
+#ifndef VK_ANDROID_NO_UGRALLOC
    struct u_gralloc *gralloc = vk_android_get_ugralloc();
    if (gralloc) {
       uint64_t usage = 0;
@@ -638,6 +703,7 @@ vk_android_get_front_buffer_usage(void)
       if (!ret)
          return usage;
    }
+#endif
    return 0;
 }
 
@@ -672,6 +738,7 @@ vk_android_get_ahb_layout(
    VkImageDrmFormatModifierExplicitCreateInfoEXT *out,
    VkSubresourceLayout *out_layouts, int max_planes)
 {
+#ifndef VK_ANDROID_NO_UGRALLOC
    AHardwareBuffer_Desc description;
    const native_handle_t *handle =
       AHardwareBuffer_getNativeHandle(ahardware_buffer);
@@ -686,6 +753,9 @@ vk_android_get_ahb_layout(
 
    return vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
                                             out_layouts, max_planes);
+#else
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
 }
 
 /* From the Android hardware_buffer.h header:
@@ -1095,6 +1165,7 @@ get_ahb_buffer_format_properties2(
     * format is not in the Equivalence table.
     */
 
+#ifndef VK_ANDROID_NO_UGRALLOC
    struct u_gralloc_buffer_handle gr_handle = {
       .handle = AHardwareBuffer_getNativeHandle(buffer),
       .pixel_stride = desc.stride,
@@ -1169,6 +1240,9 @@ get_ahb_buffer_format_properties2(
       (color_info.vertical_siting == __DRI_YUV_CHROMA_SITING_0_5)
          ? VK_CHROMA_LOCATION_MIDPOINT
          : VK_CHROMA_LOCATION_COSITED_EVEN;
+#else
+   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+#endif
 
 finish:
 
@@ -1256,8 +1330,9 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
       }
    }
 
-   const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
-   assert(handle && handle->numFds > 0);
+   const native_handle_t *handle = vk_android_ahb_get_native_handle(buffer);
+   if (!handle || handle->numFds < 1)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    pProperties->allocationSize = lseek(handle->data[0], 0, SEEK_END);
 
    VkMemoryFdPropertiesKHR fd_props = {

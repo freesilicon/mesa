@@ -45,6 +45,33 @@ test(
   suite : ['imagination', 'csbgen'],
 )
 
+pvr_volcanic_srv_3d_test = executable(
+  'pvr_volcanic_srv_3d_test',
+  [
+    files('pvr_volcanic_srv_3d_test.c'),
+    files('../vulkan/winsys/pvrsrvkm/pvr_srv_job_render.c'),
+    files('../vulkan/volcanic/pvr_volcanic_csb.c'),
+    files('../vulkan/volcanic/pvr_volcanic_formats.c'),
+  ],
+  include_directories : [
+    include_directories('../vulkan'),
+    include_directories('../vulkan/winsys'),
+    include_directories('../vulkan/winsys/pvrsrvkm'),
+    inc_imagination,
+    inc_include,
+    inc_src,
+  ],
+  link_with : [libpowervr_common],
+  dependencies : [dep_csbgen, idep_mesautil, idep_vulkan_runtime_headers, idep_vulkan_util],
+  c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
+)
+
+test(
+  'pvr_volcanic_srv_3d',
+  pvr_volcanic_srv_3d_test,
+  suite : ['imagination'],
+)
+
 pvr_volcanic_compiler_test = executable(
   'pvr_volcanic_compiler_test',
   files('pvr_volcanic_compiler_test.c'),

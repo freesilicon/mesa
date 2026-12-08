@@ -55,42 +55,6 @@
 #include "vk_log.h"
 #include "vk_util.h"
 
-struct pvr_srv_winsys_free_list {
-   struct pvr_winsys_free_list base;
-
-   void *handle;
-
-   struct pvr_srv_winsys_free_list *parent;
-};
-
-#define to_pvr_srv_winsys_free_list(free_list) \
-   container_of(free_list, struct pvr_srv_winsys_free_list, base)
-
-struct pvr_srv_winsys_rt_dataset {
-   struct pvr_winsys_rt_dataset base;
-
-   struct {
-      void *handle;
-      struct pvr_srv_sync_prim *sync_prim;
-   } rt_datas[ROGUE_FWIF_NUM_RTDATAS];
-};
-
-#define to_pvr_srv_winsys_rt_dataset(rt_dataset) \
-   container_of(rt_dataset, struct pvr_srv_winsys_rt_dataset, base)
-
-struct pvr_srv_winsys_render_ctx {
-   struct pvr_winsys_render_ctx base;
-
-   /* Handle to kernel context. */
-   void *handle;
-
-   int timeline_geom;
-   int timeline_frag;
-};
-
-#define to_pvr_srv_winsys_render_ctx(ctx) \
-   container_of(ctx, struct pvr_srv_winsys_render_ctx, base)
-
 static uint64_t pvr_rogue_get_cr_multisamplectl_val(uint32_t samples,
                                                     bool y_flip)
 {
@@ -350,6 +314,7 @@ VkResult PVR_PER_ARCH(srv_render_target_dataset_create)(
    STATIC_ASSERT(ROGUE_FWIF_NUM_GEOMDATAS == 1);
    /* If not 2 the arrays used in the bridge call will require updating. */
    STATIC_ASSERT(ROGUE_FWIF_NUM_RTDATAS == 2);
+   STATIC_ASSERT(ARRAY_SIZE(srv_rt_dataset->rt_datas) == ROGUE_FWIF_NUM_RTDATAS);
 
    pvr_arch_rt_mtile_info_init(dev_info,
                                &mtile_info,

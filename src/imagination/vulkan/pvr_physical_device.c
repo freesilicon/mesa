@@ -204,6 +204,10 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_vulkan_memory_model = true,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      .ANDROID_external_memory_android_hardware_buffer = true,
+      .ANDROID_native_buffer = true,
+#endif
       .EXT_border_color_swizzle = true,
       /* Volcanic does not yet consume vk_dynamic_graphics_state, so keep
        * extended dynamic state and color write enable out of the Volcanic

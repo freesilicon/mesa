@@ -144,6 +144,7 @@ VkResult pvr_srv_winsys_compute_ctx_create(
       }
 
       if (pvr_volcanic_uses_umq(dev_info)) {
+         const uint64_t umq_page_size = MAX2(ws->page_size, 4096U);
          pvr_dev_addr_t cbq_addr = PVR_DEV_ADDR_INVALID;
 
          srv_ctx->cb_queue_slot = vk_zalloc(ws->alloc,
@@ -158,8 +159,8 @@ VkResult pvr_srv_winsys_compute_ctx_create(
 
          result = pvr_srv_winsys_buffer_create(
             ws,
-            4096U,
-            4096U,
+            umq_page_size,
+            umq_page_size,
             PVR_WINSYS_BO_TYPE_GPU,
             PVR_WINSYS_BO_FLAG_CPU_ACCESS | PVR_WINSYS_BO_FLAG_GPU_UNCACHED,
             &srv_ctx->cb_queue_bo);
@@ -167,8 +168,8 @@ VkResult pvr_srv_winsys_compute_ctx_create(
             goto err_close_timeline;
 
          result = pvr_srv_winsys_heap_alloc(&srv_ws->general_heap.base,
-                                            4096U,
-                                            4096U,
+                                            umq_page_size,
+                                            umq_page_size,
                                             &srv_ctx->cb_queue_vma);
          if (result != VK_SUCCESS)
             goto err_destroy_cbq_bo;
@@ -176,7 +177,7 @@ VkResult pvr_srv_winsys_compute_ctx_create(
          result = pvr_srv_winsys_vma_map(srv_ctx->cb_queue_vma,
                                          srv_ctx->cb_queue_bo,
                                          0U,
-                                         4096U,
+                                         umq_page_size,
                                          &cbq_addr);
          if (result != VK_SUCCESS)
             goto err_free_cbq_vma;
@@ -185,7 +186,7 @@ VkResult pvr_srv_winsys_compute_ctx_create(
          if (result != VK_SUCCESS)
             goto err_unmap_cbq_vma;
 
-         memset(srv_ctx->cb_queue_bo->map, 0, 4096U);
+         memset(srv_ctx->cb_queue_bo->map, 0, umq_page_size);
          srv_ctx->cb_queue_va = cbq_addr.addr;
       }
 
@@ -363,10 +364,12 @@ pvr_srv_umq_slot_acquire(struct pvr_srv_winsys *srv_ws,
 
       chosen->sync_fd = -1;
 
+      const uint64_t umq_page_size = MAX2(srv_ws->base.page_size, 4096U);
+
       VkResult result = pvr_srv_winsys_buffer_create(
          &srv_ws->base,
-         4096U,
-         4096U,
+         umq_page_size,
+         umq_page_size,
          PVR_WINSYS_BO_TYPE_GPU,
          PVR_WINSYS_BO_FLAG_CPU_ACCESS | PVR_WINSYS_BO_FLAG_GPU_UNCACHED,
          &chosen->bo);
@@ -376,8 +379,8 @@ pvr_srv_umq_slot_acquire(struct pvr_srv_winsys *srv_ws,
       }
 
       result = pvr_srv_winsys_heap_alloc(&srv_ws->general_heap.base,
-                                         4096U,
-                                         4096U,
+                                         umq_page_size,
+                                         umq_page_size,
                                          &chosen->vma);
       if (result != VK_SUCCESS) {
          pvr_srv_umq_slot_destroy(chosen, srv_ws->base.alloc);
@@ -388,7 +391,7 @@ pvr_srv_umq_slot_acquire(struct pvr_srv_winsys *srv_ws,
       result = pvr_srv_winsys_vma_map(chosen->vma,
                                       chosen->bo,
                                       0U,
-                                      4096U,
+                                      umq_page_size,
                                       &slot_addr);
       if (result != VK_SUCCESS) {
          pvr_srv_umq_slot_destroy(chosen, srv_ws->base.alloc);
@@ -401,7 +404,7 @@ pvr_srv_umq_slot_acquire(struct pvr_srv_winsys *srv_ws,
          return result;
       }
 
-      memset(chosen->bo->map, 0, 4096U);
+      memset(chosen->bo->map, 0, umq_page_size);
       chosen->va = slot_addr.addr;
    }
 

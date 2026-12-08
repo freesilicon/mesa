@@ -24,6 +24,7 @@
 #include "pvr_image.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -45,6 +46,10 @@
 #include "vk_object.h"
 #include "vk_util.h"
 #include "wsi_common.h"
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+#include "pvr_android.h"
+#endif
 
 static void pvr_image_init_memlayout(struct pvr_device *device,
                                      struct pvr_image *image)
@@ -85,6 +90,12 @@ static void pvr_image_plane_init_physical_extent(
    uint8_t i)
 {
    struct pvr_image_plane *plane = &image->planes[i];
+   bool used_explicit_layout = false;
+
+   plane->has_explicit_layout = false;
+   plane->explicit_offset = 0;
+   plane->explicit_array_pitch = 0;
+
    /* clang-format off */
    if (image->vk.mip_levels > 1 ||
       image->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
@@ -109,18 +120,26 @@ static void pvr_image_plane_init_physical_extent(
             vk_find_struct_const(
                pCreateInfo->pNext,
                IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
-         if (explicit_mod) {
-            const uint32_t bpp =
-              vk_format_get_blocksize(image->vk.format);
+         if (explicit_mod && i < explicit_mod->drmFormatModifierPlaneCount) {
+            const VkFormat plane_format =
+               vk_format_get_plane_format(image->vk.format, i);
+            const uint32_t bpp = vk_format_get_blocksize(plane_format);
             plane->physical_extent.width =
-              explicit_mod->pPlaneLayouts[i].rowPitch / bpp;
+               explicit_mod->pPlaneLayouts[i].rowPitch / bpp;
+            plane->explicit_offset = explicit_mod->pPlaneLayouts[i].offset;
+            plane->explicit_array_pitch =
+               explicit_mod->pPlaneLayouts[i].arrayPitch;
+            plane->has_explicit_layout = true;
+            used_explicit_layout = true;
          }
       }
    }
 
    if (ycbcr_info) {
-      plane->physical_extent.width /=
-         ycbcr_info->planes[i].denominator_scales[0];
+      if (!used_explicit_layout) {
+         plane->physical_extent.width /=
+            ycbcr_info->planes[i].denominator_scales[0];
+      }
       plane->physical_extent.height /=
          ycbcr_info->planes[i].denominator_scales[1];
    }
@@ -198,35 +217,150 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
     * RGX_CR_TPU_TAG_CEM_4K_FACE_PACKING_EN, assuming this is where the
     * requirement comes from.
     */
-   if (image->vk.array_layers > 1)
-      plane->layer_size = align64(plane->layer_size, image->alignment);
+   if (image->vk.array_layers > 1) {
+      if (plane->has_explicit_layout && plane->explicit_array_pitch > 0)
+         plane->layer_size = plane->explicit_array_pitch;
+      else
+         plane->layer_size = align64(plane->layer_size, image->alignment);
+   }
 
    plane->size = plane->layer_size * image->vk.array_layers;
 }
 
-static void pvr_image_setup_mip_levels(struct pvr_image *image)
+void pvr_image_setup_mip_levels(struct pvr_image *image)
 {
    VkDeviceSize offset = 0;
+   VkDeviceSize total_size = 0;
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
       pvr_image_plane_setup_mip_levels(image, plane);
 
-      offset = align(offset, image->alignment);
-      image->planes[plane].offset = offset;
-      offset += image->planes[plane].size;
+      if (image->planes[plane].has_explicit_layout) {
+         image->planes[plane].offset = image->planes[plane].explicit_offset;
+         total_size = MAX2(total_size,
+                           image->planes[plane].offset +
+                              image->planes[plane].size);
+      } else {
+         offset = align64(offset, image->alignment);
+         image->planes[plane].offset = offset;
+         offset += image->planes[plane].size;
+         total_size = MAX2(total_size, offset);
+      }
    }
 
-   image->total_size = offset;
+   image->total_size = total_size;
 }
 
-static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info);
+unsigned pvr_get_pbe_stride_align(const struct pvr_device_info *dev_info)
+{
+   if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ||
+       PVR_HAS_FEATURE(dev_info, pbe_stride_align_1pixel)) {
+      return 1U;
+   }
 
-static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
-                                  unsigned pbe_stride_align,
+   /* Rogue PBE linestride unit is 2 pixels without pbe_stride_align_1pixel. */
+   return 2U;
+}
+
+VkResult pvr_validate_explicit_linear_layout(
+   const struct pvr_device *device,
+   VkFormat format,
+   VkExtent3D extent,
+   uint32_t layers,
+   int64_t fd_size,
+   bool is_external,
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *mod)
+{
+   const VkResult handle_err =
+      is_external ? VK_ERROR_INVALID_EXTERNAL_HANDLE
+                  : VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+
+   if (mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR) {
+      if (is_external) {
+         return vk_errorf(device,
+                          VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "Unsupported external modifier 0x%" PRIx64
+                          " (only DRM_FORMAT_MOD_LINEAR is supported)",
+                          mod->drmFormatModifier);
+      }
+      return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+   }
+
+   if (format == VK_FORMAT_UNDEFINED || vk_format_is_compressed(format))
+      return vk_error(device, handle_err);
+
+   const uint32_t plane_count = vk_format_get_plane_count(format);
+   if (plane_count == 0 || plane_count > PVR_MAX_PLANE_COUNT ||
+       mod->drmFormatModifierPlaneCount != plane_count) {
+      return vk_error(device, handle_err);
+   }
+
+   const struct vk_format_ycbcr_info *ycbcr_info =
+      vk_format_get_ycbcr_info(format);
+   const unsigned align_px =
+      pvr_get_pbe_stride_align(&device->pdevice->dev_info);
+
+   for (uint32_t p = 0; p < plane_count; p++) {
+      const VkSubresourceLayout *layout = &mod->pPlaneLayouts[p];
+      const VkFormat plane_format = vk_format_get_plane_format(format, p);
+      const uint32_t cpp = vk_format_get_blocksize(plane_format);
+      uint32_t plane_w = extent.width;
+      uint32_t plane_h = extent.height;
+
+      if (ycbcr_info) {
+         plane_w /= ycbcr_info->planes[p].denominator_scales[0];
+         plane_h /= ycbcr_info->planes[p].denominator_scales[1];
+      }
+      plane_w = MAX2(plane_w, 1U);
+      plane_h = MAX2(plane_h, 1U);
+
+      if (cpp == 0 || layout->rowPitch > UINT32_MAX / plane_h ||
+          layout->rowPitch < (uint64_t)plane_w * cpp ||
+          (layout->rowPitch % ((uint64_t)cpp * align_px)) != 0 ||
+          (layout->offset % cpp) != 0) {
+         return vk_error(device,
+                         VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+      }
+
+      const uint64_t min_layer_size = layout->rowPitch * plane_h;
+      uint64_t total_plane_bytes = min_layer_size;
+
+      if (layers > 1) {
+         if (layout->arrayPitch != 0) {
+            if (layout->arrayPitch < min_layer_size ||
+                (layout->arrayPitch % cpp) != 0 ||
+                layout->arrayPitch > UINT64_MAX / layers) {
+               return vk_error(device, handle_err);
+            }
+            total_plane_bytes = layout->arrayPitch * layers;
+         } else {
+            const uint64_t aligned_layer =
+               align64(min_layer_size, device->ws->page_size);
+            if (aligned_layer < min_layer_size ||
+                aligned_layer > UINT64_MAX / layers) {
+               return vk_error(device, handle_err);
+            }
+            total_plane_bytes = aligned_layer * layers;
+         }
+      }
+
+      if (layout->offset > UINT64_MAX - total_plane_bytes ||
+          (fd_size > 0 &&
+           layout->offset + total_plane_bytes > (uint64_t)fd_size)) {
+         return vk_error(device, handle_err);
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult pvr_pick_modifier(const struct pvr_device *device,
+                                  const VkImageCreateInfo *pCreateInfo,
+                                  VkFormat format,
                                   uint64_t *modifier)
 {
    const VkImageDrmFormatModifierListCreateInfoEXT *mod_list =
-         vk_find_struct_const(pCreateInfo->pNext,
-                              IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+      vk_find_struct_const(pCreateInfo->pNext,
+                           IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
 
    const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
       vk_find_struct_const(
@@ -236,30 +370,32 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
    /* Only support LINEAR now */
    *modifier = DRM_FORMAT_MOD_INVALID;
 
-   if (mod_list)
-      for (unsigned i = 0; i < mod_list->drmFormatModifierCount; i++)
+   if (mod_list) {
+      for (unsigned i = 0; i < mod_list->drmFormatModifierCount; i++) {
          if (mod_list->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_LINEAR)
             *modifier = DRM_FORMAT_MOD_LINEAR;
+      }
+
+      if (*modifier != DRM_FORMAT_MOD_LINEAR)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
 
    if (explicit_mod) {
-      const uint32_t bpp = vk_format_get_blocksize(pCreateInfo->format);
-      assert(explicit_mod->drmFormatModifier == DRM_FORMAT_MOD_LINEAR &&
-             explicit_mod->drmFormatModifierPlaneCount == 1);
+      VkResult res = pvr_validate_explicit_linear_layout(device,
+                                                         format,
+                                                         pCreateInfo->extent,
+                                                         pCreateInfo->arrayLayers,
+                                                         -1,
+                                                         false,
+                                                         explicit_mod);
+      if (res != VK_SUCCESS)
+         return res;
+
       *modifier = explicit_mod->drmFormatModifier;
-
-      if (explicit_mod->pPlaneLayouts[0].offset != 0)
-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
-
-      if (explicit_mod->pPlaneLayouts[0].rowPitch %
-          (bpp * pbe_stride_align) != 0) {
-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
-      }
-
-      if (explicit_mod->pPlaneLayouts[0].rowPitch <
-          pCreateInfo->extent.width * bpp) {
-         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
-      }
    }
+
+   if (*modifier != DRM_FORMAT_MOD_LINEAR)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    return VK_SUCCESS;
 }
@@ -271,6 +407,7 @@ VkResult pvr_CreateImage(VkDevice _device,
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
    struct pvr_image *image;
+   VkResult result;
 
    if (wsi_common_is_swapchain_image(pCreateInfo)) {
       return wsi_common_create_swapchain_image(&device->pdevice->wsi_device,
@@ -283,7 +420,20 @@ VkResult pvr_CreateImage(VkDevice _device,
    if (!image)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   pvr_image_init(device, pCreateInfo, image);
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (image->vk.android_buffer_type != ANDROID_BUFFER_NONE) {
+      result = pvr_android_image_init(device, image, pCreateInfo, pAllocator);
+   } else
+#endif
+   {
+      result = pvr_image_init(device, pCreateInfo, image);
+   }
+
+   if (result != VK_SUCCESS) {
+      pvr_image_fini(device, image);
+      vk_image_destroy(&device->vk, pAllocator, &image->vk);
+      return result;
+   }
 
    *pImage = pvr_image_to_handle(image);
 
@@ -304,28 +454,30 @@ void pvr_DestroyImage(VkDevice _device,
    vk_image_destroy(&device->vk, pAllocator, &image->vk);
 }
 
-void pvr_image_init(struct pvr_device *device,
-                    const VkImageCreateInfo *pCreateInfo,
-                    struct pvr_image *image)
+VkResult pvr_image_init(struct pvr_device *device,
+                        const VkImageCreateInfo *pCreateInfo,
+                        struct pvr_image *image)
 {
-   unsigned pbe_stride_align = get_pbe_stride_align(&device->pdevice->dev_info);
+   unsigned pbe_stride_align =
+      pvr_get_pbe_stride_align(&device->pdevice->dev_info);
 
    image->plane_count = vk_format_get_plane_count(image->vk.format);
    image->alignment = device->pdevice->ws->page_size;
 
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
-      VkResult res = pvr_pick_modifier(pCreateInfo,
-                                       pbe_stride_align,
+      VkResult res = pvr_pick_modifier(device,
+                                       pCreateInfo,
+                                       image->vk.format,
                                        &image->vk.drm_format_mod);
       if (res != VK_SUCCESS)
-         assert(res == VK_SUCCESS);
-
-      assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
+         return res;
    }
 
    pvr_image_init_memlayout(device, image);
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    pvr_image_setup_mip_levels(image);
+
+   return VK_SUCCESS;
 }
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
@@ -371,27 +523,38 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                               const VkBindImageMemoryInfo *pBindInfos)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
+   VkResult result;
    uint32_t i;
 
    for (i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(pvr_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
       VkDeviceSize offset = pBindInfos[i].memoryOffset;
-      VkResult result;
 
-#if defined(PVR_USE_WSI_PLATFORM)
-      const VkBindImageMemorySwapchainInfoKHR *swapchain_info =
-         vk_find_struct_const(pBindInfos[i].pNext,
-                              BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      result = pvr_android_bind_image_memory(device,
+                                             image,
+                                             &pBindInfos[i],
+                                             &mem,
+                                             &offset);
+      if (result != VK_SUCCESS)
+         goto err_unbind;
+#endif
+#if PVR_USE_WSI_PLATFORM
+      if (!mem) {
+         const VkBindImageMemorySwapchainInfoKHR *swapchain_info =
+            vk_find_struct_const(pBindInfos[i].pNext,
+                                 BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
 
-      if (swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE) {
-         VkDeviceMemory _swapchain_memory =
-            wsi_common_get_memory(swapchain_info->swapchain,
-                                  swapchain_info->imageIndex);
-         VK_FROM_HANDLE(pvr_device_memory, swapchain_memory, _swapchain_memory);
+         if (swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE) {
+            VkDeviceMemory _swapchain_memory =
+               wsi_common_get_memory(swapchain_info->swapchain,
+                                     swapchain_info->imageIndex);
+            VK_FROM_HANDLE(pvr_device_memory, swapchain_memory, _swapchain_memory);
 
-         mem = swapchain_memory;
-         offset = 0;
+            mem = swapchain_memory;
+            offset = 0;
+         }
       }
 #endif
 
@@ -402,20 +565,22 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                                image->alignment,
                                &image->vma,
                                &image->dev_addr);
-      if (result != VK_SUCCESS) {
-         while (i--) {
-            VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
-
-            pvr_unbind_memory(device, image->vma);
-            image->vma = NULL;
-            image->dev_addr = PVR_DEV_ADDR_INVALID;
-         }
-
-         return result;
-      }
+      if (result != VK_SUCCESS)
+         goto err_unbind;
    }
 
    return VK_SUCCESS;
+
+err_unbind:
+   while (i--) {
+      VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
+
+      pvr_unbind_memory(device, image->vma);
+      image->vma = NULL;
+      image->dev_addr = PVR_DEV_ADDR_INVALID;
+   }
+
+   return result;
 }
 
 void pvr_get_image_subresource_layout(const struct pvr_image *image,
@@ -457,24 +622,15 @@ void pvr_GetDeviceImageSubresourceLayout(
    struct pvr_image image = { 0 };
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
-   pvr_image_init(device, pInfo->pCreateInfo, &image);
-
-   pvr_GetImageSubresourceLayout2(_device,
-                                  pvr_image_to_handle(&image),
-                                  pInfo->pSubresource,
-                                  pLayout);
+   if (pvr_image_init(device, pInfo->pCreateInfo, &image) == VK_SUCCESS) {
+      pvr_GetImageSubresourceLayout2(_device,
+                                     pvr_image_to_handle(&image),
+                                     pInfo->pSubresource,
+                                     pLayout);
+   } else {
+      pLayout->subresourceLayout = (VkSubresourceLayout){ 0 };
+   }
 
    pvr_image_fini(device, &image);
    vk_image_finish(&image.vk);
-}
-
-/* Leave this at the very end, to avoid leakage of HW-defs here */
-#define PVR_BUILD_ARCH_ROGUE
-#include "pvr_csb.h"
-
-static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info)
-{
-   return PVR_HAS_FEATURE(dev_info, pbe_stride_align_1pixel)
-             ? 1
-             : ROGUE_PBESTATE_REG_WORD0_LINESTRIDE_UNIT_SIZE;
 }

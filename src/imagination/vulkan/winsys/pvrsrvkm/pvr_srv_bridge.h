@@ -156,6 +156,8 @@
 #define PVR_BUFFER_FLAG_READ BITFIELD_BIT(0U)
 #define PVR_BUFFER_FLAG_WRITE BITFIELD_BIT(1U)
 
+#define PVR_SRV_MEMALLOCFLAG_OS_LINUX_DENY_MOVE BITFIELD64_BIT(38U)
+
 /* clang-format off */
 #define PVR_U8888_TO_U32(v1, v2, v3, v4)                                \
    (((v1) & 0xFFU) | (((v2) & 0xFFU) << 8U) | (((v3) & 0xFFU) << 16U) | \
@@ -323,6 +325,18 @@ struct pvr_srv_heap_cfg_details_ret {
    uint32_t log2_alignment;
 } PACKED;
 
+struct pvr_srv_heap_cfg_details_ddk26_ret {
+   pvr_dev_addr_t base_addr;
+   uint64_t size;
+   uint64_t reserved_size;
+   char *buffer;
+   enum pvr_srv_error error;
+   uint32_t heap_manager_flags;
+   uint32_t log2_page_size;
+   uint32_t log2_alignment;
+   uint32_t policy_vmra;
+} PACKED;
+
 /******************************************************************************
    PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPCREATE structs
  ******************************************************************************/
@@ -366,6 +380,22 @@ struct pvr_srv_devmem_int_reserve_range_ret {
    enum pvr_srv_error error;
 } PACKED;
 
+struct pvr_srv_devmem_int_reserve_range_and_map_pmr_ddk25_cmd {
+   pvr_dev_addr_t addr;
+   uint64_t size;
+   void *server_heap;
+   void *pmr;
+   uint64_t flags;
+} PACKED;
+
+struct pvr_srv_devmem_int_reserve_range_and_map_pmr_ddk26_cmd {
+   pvr_dev_addr_t addr;
+   uint64_t flags;
+   uint64_t size;
+   void *server_heap;
+   void *pmr;
+} PACKED;
+
 /******************************************************************************
    PVR_SRV_BRIDGE_MM_DEVMEMINTUNRESERVERANGE structs
  ******************************************************************************/
@@ -402,6 +432,44 @@ struct pvr_srv_physmem_new_ram_backed_locked_pmr_ret {
    uint64_t out_flags;
 } PACKED;
 
+struct pvr_srv_physmem_new_ram_backed_pmr_ddk25_cmd {
+   uint64_t size;
+   uint32_t *mapping_table;
+   const char *annotation;
+   uint32_t annotation_len;
+   uint32_t log2_page_size;
+   uint32_t num_phys_chunks;
+   uint32_t num_virt_chunks;
+   uint32_t pdump_flags;
+   uint32_t pid;
+   uint64_t flags;
+} PACKED;
+
+struct pvr_srv_physmem_new_ram_backed_pmr_ddk25_ret {
+   void *pmr;
+   enum pvr_srv_error error;
+   uint64_t out_flags;
+} PACKED;
+
+struct pvr_srv_physmem_new_ram_backed_pmr_ddk26_cmd {
+   uint64_t flags;
+   uint64_t size;
+   uint32_t *mapping_table;
+   const char *annotation;
+   uint32_t annotation_len;
+   uint32_t log2_page_size;
+   uint32_t num_phys_chunks;
+   uint32_t num_virt_chunks;
+   uint32_t pdump_flags;
+   uint32_t pid;
+} PACKED;
+
+struct pvr_srv_physmem_new_ram_backed_pmr_ddk26_ret {
+   uint64_t out_flags;
+   void *pmr;
+   enum pvr_srv_error error;
+} PACKED;
+
 /******************************************************************************
    PVR_SRV_BRIDGE_MM_PMRUNREFUNLOCKPMR structs
  ******************************************************************************/
@@ -429,6 +497,24 @@ struct pvr_srv_devmem_int_map_pages_cmd {
 
 struct pvr_srv_devmem_int_map_pages_ret {
    enum pvr_srv_error error;
+} PACKED;
+
+struct pvr_srv_devmemx_int_map_pages_ddk25_cmd {
+   void *pmr;
+   void *reservation;
+   uint32_t page_count;
+   uint32_t phys_page_offset;
+   uint32_t virt_page_offset;
+   uint64_t flags;
+} PACKED;
+
+struct pvr_srv_devmemx_int_map_pages_ddk26_cmd {
+   uint64_t flags;
+   void *pmr;
+   void *reservation;
+   uint32_t page_count;
+   uint32_t phys_page_offset;
+   uint32_t virt_page_offset;
 } PACKED;
 
 /******************************************************************************
@@ -482,6 +568,13 @@ struct pvr_srv_phys_mem_import_dmabuf_cmd {
    int buffer_fd;
    uint32_t name_size;
    uint64_t flags;
+} PACKED;
+
+struct pvr_srv_phys_mem_import_dmabuf_cmd26 {
+   uint64_t flags;
+   const char *name;
+   int buffer_fd;
+   uint32_t name_size;
 } PACKED;
 
 struct pvr_srv_phys_mem_import_dmabuf_ret {
@@ -827,6 +920,95 @@ struct pvr_srv_rgx_kick_ta3d2_ret {
 } PACKED;
 
 /******************************************************************************
+   DDK 25.3+ / 26.1 RGXTA3D bridge structs
+ ******************************************************************************/
+
+struct pvr_srv_rgx_create_hwrt_dataset_ddk25_cmd {
+   pvr_dev_addr_t vheap_table_dev_addr;
+   void *mlists_reservation;
+   void *pm_states_reservation;
+   const pvr_dev_addr_t *tail_ptrs_dev_addrs;
+   void **hwrt_dataset;
+   void **free_lists;
+   uint16_t max_rts;
+} PACKED;
+
+struct pvr_srv_rgx_create_free_list_ddk25_cmd {
+   void *free_list_and_state_reservation;
+   void *mem_ctx_priv_data;
+   void *global_free_list;
+   uint32_t grow_free_list_pages;
+   uint32_t grow_param_threshold;
+   uint32_t init_free_list_pages;
+   uint32_t max_free_list_pages;
+   uint8_t free_list_check;
+} PACKED;
+
+struct pvr_srv_rgx_create_render_context_ddk25_cmd {
+   uint64_t robustness_address;
+   void *priv_data;
+   const uint8_t *frag_context_data;
+   const uint8_t *framework_cmd;
+   const uint8_t *geom_context_data;
+   int32_t priority;
+   uint32_t context_flags;
+   uint32_t frag_context_data_size;
+   uint32_t framework_cmd_size;
+   uint32_t geom_context_data_size;
+   uint32_t max_3d_deadline_ms;
+   uint32_t max_ta_deadline_ms;
+   uint32_t packed_ccb_size_u8888;
+} PACKED;
+
+struct pvr_srv_rgx_kick_ta3d2_ddk25_cmd {
+   uint64_t deadline;
+   void *hw_rt_dataset;
+   void *msaa_scratch_buffer;
+   void *pr_fence_ufo_sync_prim_block;
+   void *render_ctx;
+   void *zs_buffer;
+   uint32_t *client_3d_update_sync_offset;
+   uint32_t *client_3d_update_value;
+   uint32_t *client_ta_fence_sync_offset;
+   uint32_t *client_ta_fence_value;
+   uint32_t *client_ta_update_sync_offset;
+   uint32_t *client_ta_update_value;
+   uint32_t *sync_pmr_flags;
+   uint8_t *cmd_3d;
+   uint8_t *cmd_3d_pr;
+   uint8_t *cmd_ta;
+   char *update_fence_name;
+   char *update_fence_name_3d;
+   void **client_3d_update_sync_prim_block;
+   void **client_ta_fence_sync_prim_block;
+   void **client_ta_update_sync_prim_block;
+   void **sync_pmrs;
+   int32_t check_fence;
+   int32_t check_fence_3d;
+   int32_t update_timeline;
+   int32_t update_timeline_3d;
+   uint32_t cmd_3d_size;
+   uint32_t cmd_3d_pr_size;
+   uint32_t client_3d_update_count;
+   uint32_t client_ta_fence_count;
+   uint32_t client_ta_update_count;
+   uint32_t ext_job_ref;
+   uint32_t num_draw_calls;
+   uint32_t num_indices;
+   uint32_t num_mrts;
+   uint32_t pdump_flags;
+   uint32_t client_pr_fence_ufo_sync_offset;
+   uint32_t client_pr_fence_value;
+   uint32_t render_target_size;
+   uint32_t sync_pmr_count;
+   uint32_t cmd_ta_size;
+   uint8_t abort;
+   uint8_t kick_3d;
+   uint8_t kick_pr;
+   uint8_t kick_ta;
+} PACKED;
+
+/******************************************************************************
    Ioctl structures
  ******************************************************************************/
 
@@ -887,6 +1069,126 @@ VkResult pvr_srv_sw_sync_timeline_increment(int sw_timeline_fd,
  ******************************************************************************/
 
 struct pvr_srv_abi;
+
+static inline const struct pvr_srv_abi *
+pvr_srv_lookup_abi(uint32_t ddk_major, uint32_t ddk_minor, uint32_t ddk_build)
+{
+   static const struct pvr_srv_abi pvr_srv_abi_table[] = {
+      {
+         .ddk_major = 1U,
+         .ddk_minor = 17U,
+         .ddk_build = PVR_SRV_VERSION_BUILD,
+         .build_options = RGX_BUILD_OPTIONS,
+         .is_ddk25_plus = false,
+         .has_sync_prim_bridge = true,
+         .mm_pmr_unref = PVR_SRV_BRIDGE_MM_PMRUNREFUNLOCKPMR,
+         .mm_new_ram_pmr = PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR,
+         .mm_ctx_create = PVR_SRV_BRIDGE_MM_DEVMEMINTCTXCREATE,
+         .mm_ctx_destroy = PVR_SRV_BRIDGE_MM_DEVMEMINTCTXDESTROY,
+         .mm_heap_create = PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPCREATE,
+         .mm_heap_destroy = PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPDESTROY,
+         .mm_map_pmr = PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPMR,
+         .mm_unmap_pmr = PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPMR,
+         .mm_heap_cfg_count = PVR_SRV_BRIDGE_MM_HEAPCFGHEAPCOUNT,
+         .mm_heap_cfg_details = PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS,
+         .mm_reserve_range = PVR_SRV_BRIDGE_MM_DEVMEMINTRESERVERANGE,
+         .mm_unreserve_range = PVR_SRV_BRIDGE_MM_DEVMEMINTUNRESERVERANGE,
+         .mm_map_pages = PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPAGES,
+         .mm_unmap_pages = PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPAGES,
+         .dmabuf_export = PVR_SRV_BRIDGE_DMABUF_PHYSMEMEXPORTDMABUF,
+         .rgxcmp_kick_cdm = PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM2,
+         .mm_devmem_reserve_range_and_map_pmr = 0U,
+         .mm_devmem_unreserve_range = PVR_SRV_BRIDGE_MM_DEVMEMINTUNRESERVERANGE,
+         .rgxta3d_create_hwrt_dataset = PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEHWRTDATASET,
+         .rgxta3d_destroy_hwrt_dataset = PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYHWRTDATASET,
+         .rgxta3d_create_free_list = PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEFREELIST,
+         .rgxta3d_destroy_free_list = PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYFREELIST,
+         .rgxta3d_create_render_context = PVR_SRV_BRIDGE_RGXTA3D_RGXCREATERENDERCONTEXT,
+         .rgxta3d_destroy_render_context = PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT,
+         .rgxta3d_kick_ta3d2 = PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D2,
+      },
+      {
+         .ddk_major = 25U,
+         .ddk_minor = 3U,
+         .ddk_build = 6908880U,
+         .build_options = 0x80020018U,
+         .is_ddk25_plus = true,
+         .has_sync_prim_bridge = true,
+         .mm_pmr_unref = 7U,
+         .mm_new_ram_pmr = 8U,
+         .mm_ctx_create = 9U,
+         .mm_ctx_destroy = 10U,
+         .mm_heap_create = 11U,
+         .mm_heap_destroy = 12U,
+         .mm_map_pmr = 13U,
+         .mm_unmap_pmr = 14U,
+         .mm_heap_cfg_count = 22U,
+         .mm_heap_cfg_details = 24U,
+         .mm_reserve_range = 30U,
+         .mm_unreserve_range = 31U,
+         .mm_map_pages = 32U,
+         .mm_unmap_pages = 33U,
+         .dmabuf_export = 1U,
+         .rgxcmp_kick_cdm = 8U,
+         .mm_devmem_reserve_range_and_map_pmr = 16U,
+         .mm_devmem_unreserve_range = 17U,
+         .rgxta3d_create_hwrt_dataset = 11U,
+         .rgxta3d_destroy_hwrt_dataset = 0U,
+         .rgxta3d_create_free_list = 12U,
+         .rgxta3d_destroy_free_list = 5U,
+         .rgxta3d_create_render_context = 13U,
+         .rgxta3d_destroy_render_context = 6U,
+         .rgxta3d_kick_ta3d2 = 10U,
+      },
+      {
+         .ddk_major = 26U,
+         .ddk_minor = 1U,
+         .ddk_build = 6967606U,
+         .build_options = 0x80020018U,
+         .is_ddk25_plus = true,
+         .has_sync_prim_bridge = true,
+         .mm_pmr_unref = 7U,
+         .mm_new_ram_pmr = 8U,
+         .mm_ctx_create = 9U,
+         .mm_ctx_destroy = 10U,
+         .mm_heap_create = 11U,
+         .mm_heap_destroy = 12U,
+         .mm_map_pmr = 13U,
+         .mm_unmap_pmr = 14U,
+         .mm_heap_cfg_count = 23U,
+         .mm_heap_cfg_details = 25U,
+         .mm_reserve_range = 31U,
+         .mm_unreserve_range = 32U,
+         .mm_map_pages = 33U,
+         .mm_unmap_pages = 34U,
+         .dmabuf_export = 1U,
+         .rgxcmp_kick_cdm = 8U,
+         .mm_devmem_reserve_range_and_map_pmr = 16U,
+         .mm_devmem_unreserve_range = 17U,
+         .rgxta3d_create_hwrt_dataset = 11U,
+         .rgxta3d_destroy_hwrt_dataset = 0U,
+         .rgxta3d_create_free_list = 12U,
+         .rgxta3d_destroy_free_list = 5U,
+         .rgxta3d_create_render_context = 13U,
+         .rgxta3d_destroy_render_context = 6U,
+         .rgxta3d_kick_ta3d2 = 10U,
+      },
+   };
+
+   for (unsigned i = 0U; i < ARRAY_SIZE(pvr_srv_abi_table); i++) {
+      const struct pvr_srv_abi *entry = &pvr_srv_abi_table[i];
+
+      if (ddk_major != entry->ddk_major || ddk_minor != entry->ddk_minor)
+         continue;
+
+      if (entry->is_ddk25_plus && ddk_build != entry->ddk_build)
+         continue;
+
+      return entry;
+   }
+
+   return NULL;
+}
 
 VkResult pvr_srv_connection_create(int fd,
                                    const struct pvr_srv_abi *abi,
@@ -952,6 +1254,19 @@ void pvr_srv_int_unreserve_addr(int fd,
                                 const struct pvr_srv_abi *abi,
                                 void *reservation);
 
+VkResult pvr_srv_devmem_int_reserve_range_and_map_pmr(
+   int fd,
+   const struct pvr_srv_abi *abi,
+   void *server_heap,
+   pvr_dev_addr_t addr,
+   uint64_t size,
+   void *pmr,
+   uint64_t flags,
+   void **const reservation_out);
+void pvr_srv_devmem_int_unreserve_range(int fd,
+                                        const struct pvr_srv_abi *abi,
+                                        void *reservation);
+
 VkResult pvr_srv_alloc_pmr(int fd,
                            const struct pvr_srv_abi *abi,
                            uint64_t size,
@@ -990,6 +1305,7 @@ void pvr_srv_int_unmap_pmr(int fd,
                            void *mapping);
 
 VkResult pvr_srv_physmem_import_dmabuf(int fd,
+                                       const struct pvr_srv_abi *abi,
                                        int buffer_fd,
                                        uint64_t flags,
                                        void **const pmr_out,
@@ -1195,5 +1511,106 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
                                   uint32_t num_indices,
                                   uint32_t num_mrts,
                                   uint64_t deadline);
+
+VkResult pvr_srv_rgx_create_free_list_ddk25(int fd,
+                                            const struct pvr_srv_abi *abi,
+                                            void *mem_ctx_priv_data,
+                                            uint32_t max_free_list_pages,
+                                            uint32_t init_free_list_pages,
+                                            uint32_t grow_free_list_pages,
+                                            uint32_t grow_param_threshold,
+                                            void *global_free_list,
+                                            bool free_list_check,
+                                            void *free_list_and_state_res,
+                                            void **const cleanup_cookie_out);
+VkResult pvr_srv_rgx_destroy_free_list_abi(int fd,
+                                           const struct pvr_srv_abi *abi,
+                                           void *cleanup_cookie);
+
+VkResult pvr_srv_rgx_create_hwrt_dataset_ddk25(
+   int fd,
+   const struct pvr_srv_abi *abi,
+   pvr_dev_addr_t vheap_table_dev_addr,
+   void *mlists_reservation,
+   void *pm_states_reservation,
+   const pvr_dev_addr_t *tail_ptrs_dev_addrs,
+   void **free_lists,
+   uint16_t max_rts,
+   void **hwrt_dataset_out);
+VkResult pvr_srv_rgx_destroy_hwrt_dataset_abi(int fd,
+                                              const struct pvr_srv_abi *abi,
+                                              void *hwrt_dataset);
+
+VkResult pvr_srv_rgx_create_render_context_ddk25(
+   int fd,
+   const struct pvr_srv_abi *abi,
+   int32_t priority,
+   uint32_t framework_cmd_size,
+   const uint8_t *framework_cmd,
+   void *priv_data,
+   uint32_t geom_context_data_size,
+   const uint8_t *geom_context_data,
+   uint32_t frag_context_data_size,
+   const uint8_t *frag_context_data,
+   uint32_t packed_ccb_size_u8888,
+   uint32_t context_flags,
+   uint64_t robustness_address,
+   uint32_t max_geom_deadline_ms,
+   uint32_t max_frag_deadline_ms,
+   void **const render_context_out);
+VkResult pvr_srv_rgx_destroy_render_context_abi(int fd,
+                                                const struct pvr_srv_abi *abi,
+                                                void *render_context);
+
+VkResult pvr_srv_rgx_kick_render2_ddk25(
+   int fd,
+   const struct pvr_srv_abi *abi,
+   void *render_ctx,
+   uint32_t client_geom_fence_count,
+   void **client_geom_fence_sync_prim_block,
+   uint32_t *client_geom_fence_sync_offset,
+   uint32_t *client_geom_fence_value,
+   uint32_t client_geom_update_count,
+   void **client_geom_update_sync_prim_block,
+   uint32_t *client_geom_update_sync_offset,
+   uint32_t *client_geom_update_value,
+   uint32_t client_frag_update_count,
+   void **client_frag_update_sync_prim_block,
+   uint32_t *client_frag_update_sync_offset,
+   uint32_t *client_frag_update_value,
+   void *pr_fence_ufo_sync_prim_block,
+   uint32_t client_pr_fence_ufo_sync_offset,
+   uint32_t client_pr_fence_value,
+   int32_t check_fence,
+   int32_t update_timeline,
+   int32_t *const update_fence_out,
+   char *update_fence_name,
+   int32_t check_fence_frag,
+   int32_t update_timeline_frag,
+   int32_t *const update_fence_frag_out,
+   char *update_fence_name_frag,
+   uint32_t cmd_geom_size,
+   uint8_t *cmd_geom,
+   uint32_t cmd_frag_pr_size,
+   uint8_t *cmd_frag_pr,
+   uint32_t cmd_frag_size,
+   uint8_t *cmd_frag,
+   uint32_t ext_job_ref,
+   bool kick_geom,
+   bool kick_pr,
+   bool kick_frag,
+   bool abort,
+   uint32_t pdump_flags,
+   void *hw_rt_dataset,
+   void *zs_buffer,
+   void *msaa_scratch_buffer,
+   uint32_t sync_pmr_count,
+   uint32_t *sync_pmr_flags,
+   void **sync_pmrs,
+   uint32_t render_target_size,
+   uint32_t num_draw_calls,
+   uint32_t num_indices,
+   uint32_t num_mrts,
+   uint64_t deadline);
 
 #endif /* PVR_SRV_BRIDGE_H */

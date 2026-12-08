@@ -62,9 +62,16 @@ if dep_libdrm.found()
   vulkan_lite_runtime_deps += dep_libdrm
 endif
 
+vulkan_lite_runtime_c_args = []
+
 if with_platform_android
   vulkan_lite_runtime_files += files('vk_android.c')
-  vulkan_lite_runtime_deps += [dep_android, idep_u_gralloc]
+  vulkan_lite_runtime_deps += [dep_android]
+  if not (with_android_stub and _vulkan_drivers == ['imagination'])
+    vulkan_lite_runtime_deps += [idep_u_gralloc]
+  else
+    vulkan_lite_runtime_c_args += '-DVK_ANDROID_NO_UGRALLOC'
+  endif
 endif
 
 vk_common_entrypoints = custom_target(
@@ -206,7 +213,7 @@ libvulkan_lite_runtime = static_library(
   vulkan_lite_runtime_files,
   include_directories : [inc_include, inc_src],
   dependencies : vulkan_lite_runtime_deps,
-  c_args : [c_msvc_compat_args, soong_compat_c_args, '-DMESA_VK_LOG=@0@'.format(get_option('debug').to_int())],
+  c_args : [c_msvc_compat_args, soong_compat_c_args, vulkan_lite_runtime_c_args, '-DMESA_VK_LOG=@0@'.format(get_option('debug').to_int())],
   gnu_symbol_visibility : 'hidden',
   build_by_default : false,
 )

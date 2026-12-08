@@ -60,6 +60,10 @@ pvr_files = files(
   'pvr_utrace.c',
 )
 
+if with_platform_android
+  pvr_files += files('pvr_android.c')
+endif
+
 pvr_includes = [
   include_directories('winsys'),
   libpowervr_pds_includes,
@@ -193,6 +197,22 @@ foreach arch : ['rogue', 'volcanic']
 endforeach
 
 
+pvr_icd_link_args = vulkan_icd_link_args
+pvr_icd_link_depends = vulkan_icd_link_depends
+pvr_icd_symbols = vulkan_icd_symbols
+
+if with_platform_android
+  pvr_icd_symbols = files('pvr-icd-android-symbols.txt')
+  if with_ld_version_script
+    pvr_icd_link_args = ['-Wl,--version-script', join_paths(meson.current_source_dir(), 'pvr-android.sym')]
+    pvr_icd_link_depends = files('pvr-android.sym')
+  endif
+endif
+
+if host_machine.system() == 'android'
+  pvr_icd_link_args += cc.get_supported_link_arguments(['-Wl,-z,max-page-size=16384'])
+endif
+
 libvulkan_powervr_mesa = shared_library(
   'vulkan_powervr_mesa',
   [pvr_files, pvr_entrypoints, pvr_drirc, u_format_pack_h],
@@ -218,12 +238,12 @@ libvulkan_powervr_mesa = shared_library(
   ],
   c_args : pvr_flags,
   link_args : [
-    vulkan_icd_link_args,
+    pvr_icd_link_args,
     ld_args_build_id,
     ld_args_bsymbolic,
     ld_args_gc_sections
   ],
-  link_depends : vulkan_icd_link_depends,
+  link_depends : pvr_icd_link_depends,
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
@@ -234,7 +254,7 @@ if with_symbols_check
     symbols_check,
     args : [
       '--lib', libvulkan_powervr_mesa,
-      '--symbols-file', vulkan_icd_symbols,
+      '--symbols-file', pvr_icd_symbols,
       symbols_check_args,
     ],
     suite : ['imagination'],

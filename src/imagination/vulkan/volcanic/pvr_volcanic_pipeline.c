@@ -2227,7 +2227,7 @@ static VkResult pvr_volcanic_upload_vertex_pds(
    pds_info.draw_id_reg = vs_data->common.sys_vals[SYSTEM_VALUE_DRAW_ID].start;
    pipeline->graphics.vertex_pds_info = pds_info;
 
-   pvr_volcanic_emit_vertex_pds(&pds_info, &pds_prog);
+   pvr_volcanic_emit_vertex_pds(&device->pdevice->dev_info, &pds_info, &pds_prog);
 
    result = pvr_gpu_upload_pds(device,
                                pds_prog.data,
@@ -2280,7 +2280,8 @@ static VkResult pvr_volcanic_upload_fragment_pds(
        device->heaps.usc_heap->base_addr.addr) +
       pipeline->graphics.fs_entry_offset);
 
-   pvr_volcanic_emit_fragment_pds(usc_exec_offset,
+   pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
+                                  usc_exec_offset,
                                   pipeline->graphics.fs_usc_temps,
                                   sample_rate,
                                   &pds_prog);

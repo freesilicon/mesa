@@ -38,7 +38,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+#include "pvr_android.h"
+#endif
 
 #include "hwdef/pvr_hw_utils.h"
 #include "hwdef/rogue_hw_utils.h"
@@ -186,6 +190,39 @@ void pvr_rstate_entry_remove(struct pvr_device *device,
    simple_mtx_unlock(&device->rs_mtx);
 }
 
+VkResult pvr_device_memory_import_fd(struct pvr_device *device,
+                                     struct pvr_device_memory *mem,
+                                     int fd,
+                                     VkDeviceSize aligned_alloc_size)
+{
+   VkResult result =
+      device->ws->ops->buffer_create_from_fd(device->ws, fd, &mem->bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* For security purposes, we reject importing the bo if it's smaller
+    * than the requested allocation size. This prevents a malicious client
+    * from passing a buffer to a trusted client, lying about the size, and
+    * telling the trusted client to try and texture from an image that goes
+    * out-of-bounds. This sort of thing could lead to GPU hangs or worse
+    * in the trusted client. The trusted client can protect itself against
+    * this sort of attack but only if it can trust the buffer size.
+    */
+   if (aligned_alloc_size > mem->bo->size) {
+      result = vk_errorf(device,
+                         VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                         "Aligned requested size too large for the given fd "
+                         "%" PRIu64 "B > %" PRIu64 "B",
+                         aligned_alloc_size,
+                         mem->bo->size);
+      device->ws->ops->buffer_destroy(mem->bo);
+      mem->bo = NULL;
+      return result;
+   }
+
+   return VK_SUCCESS;
+}
+
 VkResult pvr_AllocateMemory(VkDevice _device,
                             const VkMemoryAllocateInfo *pAllocateInfo,
                             const VkAllocationCallbacks *pAllocator,
@@ -198,7 +235,9 @@ VkResult pvr_AllocateMemory(VkDevice _device,
    VkResult result;
 
    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+#if !defined(VK_USE_PLATFORM_ANDROID_KHR) || ANDROID_API_LEVEL < 26
    assert(pAllocateInfo->allocationSize > 0);
+#endif
 
    const VkMemoryType *mem_type =
       &device->pdevice->memory.memoryTypes[pAllocateInfo->memoryTypeIndex];
@@ -238,6 +277,11 @@ VkResult pvr_AllocateMemory(VkDevice _device,
       case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR:
          fd_info = ext;
          break;
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+      case VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID:
+         /* Handled below through mem->vk.ahardware_buffer. */
+         break;
+#endif
       case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
          break;
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
@@ -254,35 +298,26 @@ VkResult pvr_AllocateMemory(VkDevice _device,
       }
    }
 
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   assert(pAllocateInfo->allocationSize > 0 || mem->vk.ahardware_buffer);
+   if (mem->vk.ahardware_buffer) {
+      result = pvr_android_import_ahb(device,
+                                      mem,
+                                      pAllocateInfo,
+                                      aligned_alloc_size);
+      if (result != VK_SUCCESS)
+         goto err_vk_device_memory_destroy;
+   } else
+#endif
    if (fd_info && fd_info->handleType) {
       assert(
          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
 
-      result = device->ws->ops->buffer_create_from_fd(device->ws,
-                                                      fd_info->fd,
-                                                      &mem->bo);
+      result =
+         pvr_device_memory_import_fd(device, mem, fd_info->fd, aligned_alloc_size);
       if (result != VK_SUCCESS)
          goto err_vk_device_memory_destroy;
-
-      /* For security purposes, we reject importing the bo if it's smaller
-       * than the requested allocation size. This prevents a malicious client
-       * from passing a buffer to a trusted client, lying about the size, and
-       * telling the trusted client to try and texture from an image that goes
-       * out-of-bounds. This sort of thing could lead to GPU hangs or worse
-       * in the trusted client. The trusted client can protect itself against
-       * this sort of attack but only if it can trust the buffer size.
-       */
-      if (aligned_alloc_size > mem->bo->size) {
-         result = vk_errorf(device,
-                            VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                            "Aligned requested size too large for the given fd "
-                            "%" PRIu64 "B > %" PRIu64 "B",
-                            pAllocateInfo->allocationSize,
-                            mem->bo->size);
-         device->ws->ops->buffer_destroy(mem->bo);
-         goto err_vk_device_memory_destroy;
-      }
 
       /* From the Vulkan spec:
        *
@@ -1110,14 +1145,18 @@ void pvr_GetDeviceImageMemoryRequirements(
    struct pvr_image image = { 0 };
 
    vk_image_init(&device->vk, &image.vk, pInfo->pCreateInfo);
-   pvr_image_init(device, pInfo->pCreateInfo, &image);
+   if (pvr_image_init(device, pInfo->pCreateInfo, &image) == VK_SUCCESS) {
+      VkImageMemoryRequirementsInfo2 image_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+         .image = pvr_image_to_handle(&image),
+      };
 
-   VkImageMemoryRequirementsInfo2 image_info = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
-      .image = pvr_image_to_handle(&image),
-   };
-
-   pvr_GetImageMemoryRequirements2(_device, &image_info, pMemoryRequirements);
+      pvr_GetImageMemoryRequirements2(_device,
+                                      &image_info,
+                                      pMemoryRequirements);
+   } else {
+      pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){ 0 };
+   }
 
    pvr_image_fini(device, &image);
    vk_image_finish(&image.vk);
