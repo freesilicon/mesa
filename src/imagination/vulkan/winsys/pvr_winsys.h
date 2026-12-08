@@ -516,6 +516,7 @@ struct pvr_winsys {
    } features;
 
    bool is_volcanic;
+   bool avoid_1gib_pc_boundary;
    bool compute_teardown_unquiesced;
    int device_lost;
    struct vk_device *vk_device;

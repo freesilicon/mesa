@@ -940,6 +940,7 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                                               version->version_patchlevel);
 
    drm_ws->base.ops = &drm_winsys_ops;
+   drm_ws->base.avoid_1gib_pc_boundary = true;
    drm_ws->base.render_fd = render_fd;
    drm_ws->base.display_fd = display_fd;
    drm_ws->base.alloc = alloc;

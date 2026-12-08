@@ -122,7 +122,25 @@ static VkResult pvr_winsys_heap_init(
    heap->page_size = 1 << log2_page_size;
    heap->log2_page_size = log2_page_size;
 
-   util_vma_heap_init(&heap->vma_heap, vma_heap_begin_addr.addr, vma_heap_size);
+   uint64_t vma_start = vma_heap_begin_addr.addr;
+   uint64_t vma_size = vma_heap_size;
+   if (to_pvr_srv_winsys(ws)->abi->is_ddk25_plus && carveout_size > 0 &&
+       carveout_area_bottom_of_heap) {
+      /* DDK 25.3+ pvrsrvkm shares L2 page-table entry refcounts (512 max per
+       * 4 KiB PT) with pre-reserved carveout entries, so starting dynamic VMA
+       * allocations on the next PT boundary prevents
+       * PVR_SRV_ERROR_MMU_FAILED_TO_ALLOCATE_PAGETABLES (42) when PT0 fills.
+       */
+      const uint64_t pt_span = 1ULL << (log2_page_size + 9U);
+      const uint64_t aligned_start = ALIGN_POT(vma_start, pt_span);
+      const uint64_t pad = aligned_start - vma_start;
+      if (pad < vma_size) {
+         vma_start = aligned_start;
+         vma_size -= pad;
+      }
+   }
+
+   util_vma_heap_init(&heap->vma_heap, vma_start, vma_size);
 
    heap->vma_heap.alloc_high = false;
 

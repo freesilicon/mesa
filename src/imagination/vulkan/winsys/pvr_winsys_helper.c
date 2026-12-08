@@ -114,33 +114,40 @@ VkResult pvr_winsys_helper_heap_alloc(struct pvr_winsys_heap *const heap,
     * single page_size guard page at [boundary - page_size, boundary) whenever
     * an allocation crosses or touches a 1 GiB boundary.
     */
-   const uint64_t pc_window = 1ULL << 30;
-   if (size >= pc_window)
-      return vk_error(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   const bool avoid_1gib = heap->ws && heap->ws->avoid_1gib_pc_boundary;
+   if (avoid_1gib) {
+      const uint64_t pc_window = 1ULL << 30;
+      if (size >= pc_window)
+         return vk_error(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
    pthread_mutex_lock(&heap->lock);
    uint64_t addr = 0;
-   for (unsigned retry = 0; retry < 64; retry++) {
-      addr = util_vma_heap_alloc(&heap->vma_heap, size, alignment);
-      if (!addr)
-         break;
+   if (avoid_1gib) {
+      for (unsigned retry = 0; retry < 64; retry++) {
+         addr = util_vma_heap_alloc(&heap->vma_heap, size, alignment);
+         if (!addr)
+            break;
 
-      if (((addr + size) >> 30) == (addr >> 30))
-         break;
+         if (((addr + size) >> 30) == (addr >> 30))
+            break;
 
-      const uint64_t boundary = ((addr >> 30) + 1ULL) << 30;
-      util_vma_heap_free(&heap->vma_heap, addr, size);
-      addr = 0;
+         const uint64_t boundary = ((addr >> 30) + 1ULL) << 30;
+         util_vma_heap_free(&heap->vma_heap, addr, size);
+         addr = 0;
 
-      if (boundary >= heap->page_size) {
-         /* Permanently reserve the single guard page immediately below the
-          * 1 GiB boundary (0 bytes of RAM) so no future VMA crosses or ends
-          * on this boundary.
-          */
-         (void)util_vma_heap_alloc_addr(&heap->vma_heap,
-                                        boundary - heap->page_size,
-                                        heap->page_size);
+         if (boundary >= heap->page_size) {
+            /* Permanently reserve the single guard page immediately below the
+             * 1 GiB boundary (0 bytes of RAM) so no future VMA crosses or ends
+             * on this boundary.
+             */
+            (void)util_vma_heap_alloc_addr(&heap->vma_heap,
+                                           boundary - heap->page_size,
+                                           heap->page_size);
+         }
       }
+   } else {
+      addr = util_vma_heap_alloc(&heap->vma_heap, size, alignment);
    }
    vma.dev_addr = PVR_DEV_ADDR(addr);
    pthread_mutex_unlock(&heap->lock);
