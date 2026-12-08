@@ -142,6 +142,13 @@ jobs:
           fi
           echo "llvm_ver=${LLVM_VER}" >> "$GITHUB_OUTPUT"
 
+          SPIRV_DEV_PKGS=()
+          for pkg in spirv-tools-dev libspirv-tools-dev; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              SPIRV_DEV_PKGS+=("$pkg")
+            fi
+          done
+
           sudo apt-get install -y --no-install-recommends \
             bison \
             ccache \
@@ -163,6 +170,7 @@ jobs:
             python3-yaml \
             spirv-headers \
             spirv-tools \
+            "${SPIRV_DEV_PKGS[@]}" \
             zlib1g-dev
 
           python3 -m venv --system-site-packages "$RUNNER_TEMP/meson-venv"
@@ -316,6 +324,12 @@ jobs:
           set -euo pipefail
           LLVM_VER="${{ needs.host-imagination-tests.outputs.llvm_ver }}"
           sudo apt-get update
+          SPIRV_RT_PKGS=()
+          for pkg in spirv-tools spirv-tools-dev libspirv-tools-dev; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              SPIRV_RT_PKGS+=("$pkg")
+            fi
+          done
           sudo apt-get install -y --no-install-recommends \
             bison \
             ccache \
@@ -323,6 +337,7 @@ jobs:
             glslang-tools \
             "libclang-cpp${LLVM_VER}-dev" \
             "libllvmspirvlib-${LLVM_VER}-dev" \
+            "${SPIRV_RT_PKGS[@]}" \
             ninja-build \
             python3-mako \
             python3-packaging \
