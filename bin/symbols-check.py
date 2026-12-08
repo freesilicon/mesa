@@ -82,6 +82,8 @@ def get_symbols_nm(nm, lib):
     '''
     symbols = []
     platform_name = platform.system()
+    with open(lib, 'rb') as f:
+        is_elf = f.read(4) == b'\x7fELF'
     output = subprocess.check_output([nm, '-gP', lib],
                                      stderr=open(os.devnull, 'w')).decode("ascii")
     for line in output.splitlines():
@@ -91,7 +93,7 @@ def get_symbols_nm(nm, lib):
         if len(fields) >= 2 and fields[1] == 'U':
             continue
         symbol_name = fields[0]
-        if platform_name == 'Linux' or platform_name == 'GNU' or platform_name.startswith('GNU/'):
+        if is_elf or platform_name == 'Linux' or platform_name == 'GNU' or platform_name.startswith('GNU/'):
             if symbol_name.split('@')[0] in PLATFORM_SYMBOLS:
                 continue
         elif platform_name == 'Darwin':
