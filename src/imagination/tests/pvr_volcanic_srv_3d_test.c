@@ -1442,6 +1442,16 @@ static void test_unquiesced_and_negative_paths(void)
                                                  0U, 0U, &ta_out, &pr_out,
                                                  &frag_out, &sz_out) ==
           VK_ERROR_FEATURE_NOT_PRESENT);
+   /* UM static-data carveout clamps combined UM+KM reserved windows to one
+    * granularity slice while leaving zero carveouts at 0.
+    */
+   assert(pvr_srv_heap_um_carveout_size(0ULL) == 0ULL);
+   assert(pvr_srv_heap_um_carveout_size(PVR_SRV_CARVEOUT_SIZE_GRANULARITY) ==
+          PVR_SRV_CARVEOUT_SIZE_GRANULARITY);
+   assert(pvr_srv_heap_um_carveout_size(2ULL * PVR_SRV_CARVEOUT_SIZE_GRANULARITY) ==
+          PVR_SRV_CARVEOUT_SIZE_GRANULARITY);
+   assert(pvr_srv_heap_um_carveout_size(0x210000ULL) ==
+          PVR_SRV_CARVEOUT_SIZE_GRANULARITY);
 }
 
 int main(void)

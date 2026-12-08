@@ -1883,7 +1883,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       data->fs.uses.color_only_discard =
          no_isp_feedback && color_only_discard && nir->info.fs.uses_discard;
 
-      if (!internal && !no_isp_feedback)
+      if (!internal && !no_isp_feedback &&
+          (!is_volcanic || data->fs.uses.alpha_to_coverage))
          NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
 
       if (!internal && (!no_isp_feedback || data->fs.uses.alpha_to_one))
@@ -1897,7 +1898,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       };
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
       NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
-      if (!internal && !no_isp_feedback)
+      if (!internal && !no_isp_feedback &&
+          (!is_volcanic || writes_sample_mask ||
+           data->fs.rasterization_samples > 1U ||
+           data->fs.uses.alpha_to_coverage))
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);

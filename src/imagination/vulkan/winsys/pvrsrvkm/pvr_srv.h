@@ -43,6 +43,15 @@
 /* 64KB is MAX anticipated OS page size */
 #define PVR_SRV_CARVEOUT_SIZE_GRANULARITY 0x10000
 
+/* pvrsrvkm reports combined UM + KM reserved carveout size at heap base;
+ * userspace static-data reservations must stay within the initial UM slice so
+ * KM-owned pages already mapped in DevmemIntHeapCreate are never double-booked.
+ */
+static inline uint64_t pvr_srv_heap_um_carveout_size(uint64_t carveout_size)
+{
+   return MIN2(carveout_size, (uint64_t)PVR_SRV_CARVEOUT_SIZE_GRANULARITY);
+}
+
 #define PVR_SRV_DEVMEM_HEAPNAME_MAXLENGTH 160
 
 #define PVR_SRV_GENERAL_HEAP_IDENT "General"

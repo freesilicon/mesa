@@ -3202,9 +3202,15 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_load_sample_id:
-      instr = pco_mov(&tctx->b,
-                      dest,
-                      pco_ref_hwreg(PCO_SR_SAMP_NUM, PCO_REG_CLASS_SPEC));
+      if (tctx->pco_ctx->dev_info &&
+          tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+          tctx->shader->data.fs.rasterization_samples <= 1U) {
+         instr = pco_mov(&tctx->b, dest, pco_zero);
+      } else {
+         instr = pco_mov(&tctx->b,
+                         dest,
+                         pco_ref_hwreg(PCO_SR_SAMP_NUM, PCO_REG_CLASS_SPEC));
+      }
       break;
 
    case nir_intrinsic_load_layer_id:

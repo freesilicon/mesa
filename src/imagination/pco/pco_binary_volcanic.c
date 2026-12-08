@@ -1784,7 +1784,7 @@ static const uint8_t emi_op_to_raw[21] = {
 unsigned pco_volcanic_encode_emi(const struct pco_volcanic_emi *in,
                                  uint32_t out[4])
 {
-   if ((unsigned)in->op < 12 || (unsigned)in->op >= ARRAY_SIZE(emi_op_to_raw))
+   if ((unsigned)in->op >= ARRAY_SIZE(emi_op_to_raw))
       return 0;
    /* Volcanic final UVSW emit_endtask MUST use cc == EXEC_MASK (1), respecting
     * inactive lanes and enabling 1-dword elision against default W1 = 0x304a.
@@ -1805,6 +1805,8 @@ unsigned pco_volcanic_encode_emi(const struct pco_volcanic_emi *in,
    vbits_put(w, emi_fset_bits, 3, in->fence_set);
    vbits_put(w, emi_fwait_bits, 2, in->fence_wait);
    vbits_put(w, emi_op_bits, 5, emi_op_to_raw[in->op]);
+   if ((unsigned)in->op < (unsigned)PCO_VOLCANIC_EMI_ISP_READ_DEPTH)
+      w[1] |= ((uint32_t)in->isp_flag & 0x1U) << 8;
    w[1] |= ((uint32_t)in->stream_id & 0x3U) << 22;
 
    vbits_put(w, emi_src0_bits, 11, s0);
@@ -1844,6 +1846,8 @@ bool pco_volcanic_decode_emi(const uint32_t *words,
    out->sf = sf_decode_std(vbits_get(w, emi_sf_bits, 2));
    out->fence_set = vbits_get(w, emi_fset_bits, 3);
    out->fence_wait = vbits_get(w, emi_fwait_bits, 2);
+   out->isp_flag =
+      (op < (int)PCO_VOLCANIC_EMI_ISP_READ_DEPTH) ? ((w[1] >> 8) & 0x1U) : 0U;
    out->stream_id = (w[1] >> 22) & 0x3U;
 
    if (!vslot_decode(emi_src0_ranges, ARRAY_SIZE(emi_src0_ranges),
@@ -2415,6 +2419,8 @@ struct vemit_ctx {
    bool spill_base_folded;
    uint16_t spill_sh_base;
    bool emitted_olchk;
+   bool func_has_pout;
+   bool func_has_isp_fb;
    bool has_last_psb_wr;
    uint32_t last_psb_wr_dword;
    bool failed;
@@ -3412,8 +3418,16 @@ static bool vemit_emi(struct vemit_ctx *vc, struct pco_volcanic_emi e)
    if (graphics && !is_endtask && !vc->wf_batch_limit &&
        !vemit_drain_desched_conflict(vc, 1U))
       return false;
+   const bool is_isp_feedback =
+      ((unsigned)e.op < (unsigned)PCO_VOLCANIC_EMI_ISP_READ_DEPTH);
    const struct vwf_access access = {
-      .src = { VWF_REG(e.src0), VWF_REG(e.src1) }, .dst = { VWF_REG(e.dst) },
+      .src = {
+         VWF_REG(e.src0),
+         VWF_REG(e.src1),
+         VWF_REG(is_isp_feedback ? VWF_P0 : pco_vreg_none()),
+         VWF_REG(is_isp_feedback ? VWF_EXEC_MASK : pco_vreg_none()),
+      },
+      .dst = { VWF_REG(e.dst) },
    };
    if (vc->wf_batch_limit && e.op == PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK)
       e.fence_wait |= vc->active_wf;
@@ -3427,18 +3441,21 @@ static bool vemit_emi(struct vemit_ctx *vc, struct pco_volcanic_emi e)
       e.fence_set = 1U;
       e.fence_wait |= 1U;
    } else if (graphics) {
-      e.fence_set = e.op != PCO_VOLCANIC_EMI_UVSW_WRITE;
+      e.fence_set =
+         (e.op != PCO_VOLCANIC_EMI_UVSW_WRITE && !is_isp_feedback);
    }
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_emi(&e, w);
    if (!vemit_append_words(vc, w, len))
       return false;
-   /* UVSW_WRITE signals D0 without waiting. Register allocation can reuse
-    * its source immediately, including the scratch SLOT for a literal.
-    * Drain the deschedule fence as for SMP before that source can change.
+   /* UVSW_WRITE and ISPFEEDBACK signal D0 without waiting. Drain D0 so
+    * register allocation or downstream PSB_WR observes completion.
     */
-   if (graphics && e.op == PCO_VOLCANIC_EMI_UVSW_WRITE &&
-       (e.src1.bank == PCO_VOLCANIC_BANK_TEMP || e.src1.bank == PCO_VOLCANIC_BANK_SLOT))
+   if (graphics &&
+       (is_isp_feedback ||
+        (e.op == PCO_VOLCANIC_EMI_UVSW_WRITE &&
+         (e.src1.bank == PCO_VOLCANIC_BANK_TEMP ||
+          e.src1.bank == PCO_VOLCANIC_BANK_SLOT))))
       return vemit_ctrl(vc, (struct pco_volcanic_ctrl){
          .op = PCO_VOLCANIC_CTRL_NOP, .fence_set = 1U,
       });
@@ -3725,6 +3742,26 @@ static bool vemit_u16_hi(struct vemit_ctx *vc,
    return vemit_bit(vc, b);
 }
 
+/* Emit at most one CTRL.OLCHK per fragment shader function.
+ * imm bit 0 = PSB overlap check, bit 1 = ISP feedback overlap check.
+ */
+static bool vemit_ensure_olchk(struct vemit_ctx *vc)
+{
+   if (vc->shader->stage != MESA_SHADER_FRAGMENT || vc->emitted_olchk)
+      return true;
+   uint32_t olchk_imm =
+      (vc->func_has_pout ? 1U : 0U) | (vc->func_has_isp_fb ? 2U : 0U);
+   if (!olchk_imm)
+      olchk_imm = 1U;
+   if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
+          .op = PCO_VOLCANIC_CTRL_OLCHK,
+          .imm = olchk_imm,
+       }))
+      return false;
+   vc->emitted_olchk = true;
+   return true;
+}
+
 /* Packet 54 §2.3: stage a POUT operand into a TEMP via ISA_PSB_RD.
  * Emits CTRL.OLCHK (if needed), PSB_RD (cc=EXEC_MASK, sf=D0), then
  * CTRL.NOP (fence_set=1, 0x0000029c 0x80040000) to drain D0. */
@@ -3734,14 +3771,8 @@ static bool vemit_stage_pout_read(struct vemit_ctx *vc,
    struct pco_volcanic_reg tmp;
    if (!vemit_get_even_temp_pair(vc, &tmp))
       return false;
-   if (vc->shader->stage == MESA_SHADER_FRAGMENT && !vc->emitted_olchk) {
-      if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
-             .op = PCO_VOLCANIC_CTRL_OLCHK,
-             .imm = 1U,
-          }))
-         return false;
-      vc->emitted_olchk = true;
-   }
+   if (!vemit_ensure_olchk(vc))
+      return false;
    struct pco_volcanic_psb_rd rd = {
       .cc = PCO_VOLCANIC_CC_EXEC_MASK,
       .sf = PCO_VOLCANIC_SF_1,
@@ -4801,14 +4832,8 @@ static bool vemit_reg_copy(struct vemit_ctx *vc,
        * with Desched-Fence D0 (sf=1, fence_set=1) while waiting on any active
        * producer Wait-Fence.
        */
-      if (vc->shader->stage == MESA_SHADER_FRAGMENT && !vc->emitted_olchk) {
-         if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
-                .op = PCO_VOLCANIC_CTRL_OLCHK,
-                .imm = 1U,
-             }))
-            return false;
-         vc->emitted_olchk = true;
-      }
+      if (!vemit_ensure_olchk(vc))
+         return false;
       struct pco_volcanic_psb_wr wr = {
          .cc = (cc == PCO_VOLCANIC_CC_EXEC_MASK) ? PCO_VOLCANIC_CC_ALWAYS : cc,
          .sf = PCO_VOLCANIC_SF_1,
@@ -6218,8 +6243,15 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
          if (vemit_movi32_const(vc, imm, &val_reg)) {
             if (!vemit_reg_copy(vc, cc, d, val_reg, false, false, false))
                return false;
-         } else if (!vemit_synth_u32_to_temp(vc, cc, d, imm)) {
-            return false;
+         } else if (d.bank == PCO_VOLCANIC_BANK_TEMP) {
+            if (!vemit_synth_u32_to_temp(vc, cc, d, imm))
+               return false;
+         } else {
+            struct pco_volcanic_reg tmp;
+            if (!vemit_alloc_scratch_temp(vc, &tmp) ||
+                !vemit_synth_u32_to_temp(vc, cc, tmp, imm) ||
+                !vemit_reg_copy(vc, cc, d, tmp, false, false, false))
+               return false;
          }
       }
       break;
@@ -6390,8 +6422,14 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
                              pco_instr_get_scale(instr),
                              pco_instr_get_roundzero(instr),
                              is_unpack,
-                             &conv_fmt))
+                             &conv_fmt)) {
+         mesa_loge("pco-volcanic: unsupported %s pck_fmt=%u scale=%u rtz=%u",
+                   is_unpack ? "unpck" : "pck",
+                   (unsigned)pck_fmt,
+                   pco_instr_get_scale(instr),
+                   pco_instr_get_roundzero(instr));
          return false;
+      }
       if (src.bank == PCO_VOLCANIC_BANK_POUT &&
           !vemit_stage_pout_read(vc, &src))
          return false;
@@ -6408,8 +6446,19 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
             return false;
          src = tmp;
       }
-      if (!vslot_encode(mov_dst_ranges, ARRAY_SIZE(mov_dst_ranges), dst, &dummy))
-         return false;
+      struct pco_volcanic_reg mov_dst = dst;
+      bool stage_dst = !vslot_encode(mov_dst_ranges, ARRAY_SIZE(mov_dst_ranges),
+                                     dst, &dummy);
+      if (stage_dst) {
+         if (is_unpack || pco_ref_get_chans(instr->dest[0]) != 1U ||
+             !vemit_alloc_scratch_temp(vc, &mov_dst)) {
+            mesa_loge("pco-volcanic: %s invalid dst bank=%u idx=%u chans=%u",
+                      is_unpack ? "unpck" : "pck",
+                      (unsigned)dst.bank, dst.index,
+                      pco_ref_get_chans(instr->dest[0]));
+            return false;
+         }
+      }
       unsigned count = 1U;
       switch (pck_fmt) {
       case PCO_PCK_FMT_U8888:
@@ -6438,7 +6487,10 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
       } else if (is_unpack && pck_fmt == PCO_PCK_FMT_F16F16) {
          count = pco_ref_get_chans(instr->dest[0]);
       }
-      if (!vemit_mov_convert(vc, cc, dst, src, conv_fmt, count))
+      if (!vemit_mov_convert(vc, cc, mov_dst, src, conv_fmt, count))
+         return false;
+      if (stage_dst &&
+          !vemit_reg_copy(vc, cc, dst, mov_dst, false, false, false))
          return false;
       break;
    }
@@ -8089,7 +8141,8 @@ imadd64_unfolded:
       case PCO_SHIFTOP_ASR_MTB:
       case PCO_SHIFTOP_ASR_FTB: post_sh_c = 3; break; /* ASR */
       case PCO_SHIFTOP_ROL: post_sh_c = 6; break; /* ROL */
-      default: return false;
+      default:
+         return false;
       }
 
       /* mask_mode=4 routes BIT.src1 (value) through LUT input 0.
@@ -9120,13 +9173,101 @@ imadd64_unfolded:
       break;
    }
 
-   case PCO_OP_SAVMSK:
-      /* Volcanic coverage-mask SR read (sr54/sr55) is not yet verified on
-       * DXT-48-1536 silicon and triggers a 3D DM HWR; fail closed before
-       * submission instead of emitting an unverified SR read.
+   case PCO_OP_SAVMSK: {
+      /* Volcanic valid/input coverage masks map to special registers sr48 (VM)
+       * and sr49 (ICM) via regular MOV. Other savmsk modes remain fail-closed.
        */
-      mesa_loge("pco-volcanic: unsupported PCO op 'savmsk' (failing closed)");
-      return false;
+      enum pco_savmsk_mode mode = pco_instr_get_savmsk_mode(instr);
+      uint16_t sr_idx;
+      switch (mode) {
+      case PCO_SAVMSK_MODE_VM:
+         sr_idx = PCO_VOLCANIC_SR_VALID_MASK;
+         break;
+      case PCO_SAVMSK_MODE_ICM:
+         sr_idx = PCO_VOLCANIC_SR_INPUT_COV_MASK;
+         break;
+      default:
+         mesa_loge("pco-volcanic: unsupported PCO op 'savmsk' mode %u (failing closed)",
+                   (unsigned)mode);
+         return false;
+      }
+      if (instr->num_dests > 1 && !pco_ref_is_null(instr->dest[1])) {
+         mesa_loge("pco-volcanic: unsupported dual-dest PCO op 'savmsk' (failing closed)");
+         return false;
+      }
+      if (!pco_ref_is_null(instr->dest[0])) {
+         struct pco_volcanic_reg d0;
+         if (!vmap_ref(vc, instr->dest[0], &d0) ||
+             !vemit_reg_copy(vc, cc, d0,
+                             pco_vreg(PCO_VOLCANIC_BANK_SR, sr_idx),
+                             false, false, false))
+            return false;
+      }
+      break;
+   }
+
+   case PCO_OP_DEPTHF:
+   case PCO_OP_ALPHAF: {
+      /* Volcanic ISP feedback (ISA_EMI):
+       * - DEPTHF -> op 6 (depth feedback + implicit p0 keep/discard)
+       * - ALPHAF -> op 4 (alpha-test/discard feedback + implicit p0 keep/discard)
+       * Hardware requires CTRL.OLCHK with ISP bit (imm=2, or imm=3 combined
+       * with PSB when the fragment shader also accesses POUT) before ISP
+       * feedback, tests p0 implicitly with cc=ALWAYS, and inverts p0 when
+       * isp_flag=1. When the PCO op is unconditional, set p0=1 first.
+       */
+      enum pco_exec_cnd ec = pco_instr_get_exec_cnd(instr);
+      uint8_t isp_flag = 0U;
+      if (ec == PCO_EXEC_CND_E1_Z0) {
+         isp_flag = 1U;
+      } else if (ec != PCO_EXEC_CND_E1_Z1) {
+         if (!vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_EXEC_MASK,
+                                  PCO_TST_TYPE_MAIN_U32,
+                                  PCO_TST_OP_MAIN_EQUAL,
+                                  pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                                  false, false,
+                                  pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                                  false, false))
+            return false;
+      }
+
+      struct pco_volcanic_reg depth_reg = pco_vreg_none();
+      enum pco_volcanic_emi_op emi_op = PCO_VOLCANIC_EMI_ISP_FEEDBACK_ATST;
+      if (instr->op == PCO_OP_DEPTHF) {
+         emi_op = PCO_VOLCANIC_EMI_ISP_FEEDBACK_DEPTH;
+         if (!vmap_ref(vc, instr->src[1], &depth_reg))
+            return false;
+         if (instr->src[1].neg || instr->src[1].abs || instr->src[1].flr) {
+            struct pco_volcanic_reg tmp;
+            if (!vemit_alloc_scratch_temp(vc, &tmp) ||
+                !vemit_reg_copy(vc, PCO_VOLCANIC_CC_EXEC_MASK, tmp, depth_reg,
+                                instr->src[1].neg, instr->src[1].abs,
+                                instr->src[1].flr))
+               return false;
+            depth_reg = tmp;
+         }
+         if (!vemit_stage_src(vc, PCO_VOLCANIC_CC_EXEC_MASK,
+                              emi_src1_ranges, ARRAY_SIZE(emi_src1_ranges),
+                              &depth_reg))
+            return false;
+      }
+
+      if (!vemit_ensure_olchk(vc))
+         return false;
+
+      if (!vemit_emi(vc, (struct pco_volcanic_emi){
+             .op = emi_op,
+             .cc = PCO_VOLCANIC_CC_ALWAYS,
+             .sf = PCO_VOLCANIC_SF_1,
+             .fence_set = 0U,
+             .isp_flag = isp_flag,
+             .src0 = pco_vreg_none(),
+             .src1 = depth_reg,
+             .dst = pco_vreg_none(),
+          }))
+         return false;
+      break;
+   }
 
    case PCO_OP_EMITPIX: {
       /* Volcanic EOT PBE writeout: CTRL.WOP (0x8000021c) followed by
@@ -9398,6 +9539,8 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       vc.func_dma_st_wait_mask = 0;
       vc.drc_wait_fence_mask = 0;
       vc.emitted_olchk = false;
+      vc.func_has_pout = false;
+      vc.func_has_isp_fb = false;
       vc.has_last_psb_wr = false;
       vc.last_psb_wr_dword = 0;
       vc.spill_base_folded = false;
@@ -9433,10 +9576,26 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
                 instr->op == PCO_OP_CNDSM || instr->op == PCO_OP_CNDLT ||
                 instr->op == PCO_OP_CNDEND) {
                func_uses_cond = true;
-               break;
             }
+            if (instr->op == PCO_OP_DEPTHF || instr->op == PCO_OP_ALPHAF) {
+               vc.func_has_isp_fb = true;
+            }
+            if (!vc.func_has_pout) {
+               pco_foreach_instr_dest (pdest, instr) {
+                  if (pco_ref_is_hwreg(*pdest) &&
+                      pco_ref_get_reg_class(*pdest) == PCO_REG_CLASS_PIXOUT)
+                     vc.func_has_pout = true;
+               }
+               pco_foreach_instr_src (psrc, instr) {
+                  if (pco_ref_is_hwreg(*psrc) &&
+                      pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_PIXOUT)
+                     vc.func_has_pout = true;
+               }
+            }
+            if (func_uses_cond && vc.func_has_pout && vc.func_has_isp_fb)
+               break;
          }
-         if (func_uses_cond)
+         if (func_uses_cond && vc.func_has_pout && vc.func_has_isp_fb)
             break;
       }
       if (func_uses_cond) {

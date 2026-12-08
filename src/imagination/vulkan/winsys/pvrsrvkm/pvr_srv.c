@@ -87,6 +87,7 @@ static VkResult pvr_winsys_heap_init(
    uint64_t size,
    pvr_dev_addr_t carveout_address,
    uint64_t carveout_size,
+   uint64_t um_carveout_size,
    uint32_t log2_page_size,
    const struct pvr_winsys_static_data_offsets *const static_data_offsets,
    struct pvr_winsys_heap *const heap)
@@ -101,6 +102,7 @@ static VkResult pvr_winsys_heap_init(
 
    assert(base_address.addr);
    assert(carveout_size <= size);
+   assert(um_carveout_size <= carveout_size);
 
    /* As per the static_data_carveout_base powervr-km uapi documentation the
     * carveout region can only be at the beginning of the heap or at the end.
@@ -117,7 +119,7 @@ static VkResult pvr_winsys_heap_init(
    heap->static_data_carveout_addr = carveout_address;
 
    heap->size = size;
-   heap->static_data_carveout_size = carveout_size;
+   heap->static_data_carveout_size = um_carveout_size;
 
    heap->page_size = 1 << log2_page_size;
    heap->log2_page_size = log2_page_size;
@@ -200,11 +202,23 @@ static VkResult pvr_srv_heap_init(
    if (result != VK_SUCCESS)
       return result;
 
+   /* pvrsrvkm reports the combined UM + KM reserved region length at the
+    * bottom of the heap (for example General = 64 KiB UM + 64 KiB KM secure
+    * queue, USC = 64 KiB UM + 2 MiB KM TQ shaders). Keep the full reserved
+    * range excluded from the dynamic VMA allocator, but expose only the
+    * initial UM granularity slice for static_data_carveout_size so userspace
+    * never double-reserves KM-owned pages already mapped in DevmemIntHeapCreate
+    * (which would inflate MMU page-table entry refcounts).
+    */
+   const uint64_t um_carveout_size =
+      pvr_srv_heap_um_carveout_size(carveout_size);
+
    result = pvr_winsys_heap_init(&srv_ws->base,
                                  base_address,
                                  size,
                                  base_address,
                                  carveout_size,
+                                 um_carveout_size,
                                  log2_page_size,
                                  static_data_offsets,
                                  &srv_heap->base);
@@ -218,6 +232,7 @@ static VkResult pvr_srv_heap_init(
       assert(srv_heap->base.page_size == srv_ws->base.page_size);
       assert(srv_heap->base.log2_page_size == srv_ws->base.log2_page_size);
    }
+   assert(carveout_size % PVR_SRV_CARVEOUT_SIZE_GRANULARITY == 0);
    assert(srv_heap->base.static_data_carveout_size %
              PVR_SRV_CARVEOUT_SIZE_GRANULARITY ==
           0);

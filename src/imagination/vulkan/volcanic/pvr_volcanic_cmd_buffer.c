@@ -3396,7 +3396,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
                         tex_up.code_offset,
                         tex_up.data_offset,
                         32U,
-                        0U,
+                        bgnd_tex_pds.temps_used,
                         bgnd_tex_pds.data_size_dw,
                         sub_cmd->pds_bgnd);
                   } else {
@@ -3443,12 +3443,12 @@ static bool pvr_volcanic_build_stage_sh_pds(
    struct pvr_device *device = cmd_buffer->device;
    const bool fragment = viewport != NULL;
    const struct vk_pipeline_layout *pipe_layout = pipe->layout;
-   if (total_shareds > 256U) {
+   if (total_shareds > 512U) {
       cmd_buffer->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       return false;
    }
    const uint32_t total_sh_dw = total_shareds;
-   uint32_t sh_buf[256] = { 0 };
+   uint32_t sh_buf[512] = { 0 };
    if (!fragment && pipe->graphics.has_xfb && cmd_buffer->xfb.active) {
       unsigned start = pipe->graphics.vs_xfb_range.start;
       assert(start + PVR_VOLCANIC_XFB_SH_COUNT <= total_sh_dw);
@@ -3978,7 +3978,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       fs_tex_pds_code_off = code_off;
       fs_tex_pds_data_off = data_off;
       fs_tex_pds_data_dw = data_dw;
-      fs_usc_bytes = ALIGN_POT(MIN2(pipe->graphics.fs_usc_shareds, 256U) * 4U, 16U);
+      fs_usc_bytes = ALIGN_POT(MIN2(pipe->graphics.fs_usc_shareds, 512U) * 4U, 16U);
       if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
          fprintf(stderr,
                  "[pvr-volcanic] fs_tex_pds: (data %udw code %udw) data:",
@@ -4083,12 +4083,21 @@ static void pvr_volcanic_emit_dce_draw_common(
       .stream0_ta_output_zero = bisect_so0_zero || (pipe && pipe->graphics.rasterizer_discard),
       .stencil_test_enable = stencil_enable,
       .objtype = VOLCANIC_TA_OBJTYPE_TRIANGLE,
-      .passtype = (pipe && pipe->graphics.is_translucent)
-                     ? VOLCANIC_TA_PASSTYPE_TRANSLUCENT
-                     : VOLCANIC_TA_PASSTYPE_OPAQUE,
+      .passtype = (pipe && pipe->graphics.fs_uses_depth_feedback)
+                     ? VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK
+                     : ((pipe && pipe->graphics.fs_uses_discard &&
+                         !pipe->graphics.is_translucent)
+                           ? VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH
+                           : ((pipe && pipe->graphics.is_translucent)
+                                 ? VOLCANIC_TA_PASSTYPE_TRANSLUCENT
+                                 : VOLCANIC_TA_PASSTYPE_OPAQUE)),
       .tag_write_disable = bisect_tagwrite_disable,
-      .depth_write_disable = pipe ? !pipe->graphics.depth_write_enable : true,
-      .depth_cmp_mode = VOLCANIC_TA_CMPMODE_ALWAYS,
+      .depth_write_disable =
+         (!stencil_enable || !pipe || !pipe->graphics.depth_write_enable),
+      .depth_cmp_mode =
+         (stencil_enable && pipe)
+            ? (uint32_t)pipe->graphics.depth_compare_op
+            : VOLCANIC_TA_CMPMODE_ALWAYS,
       .point_line_width = 15U,
       .stencil_ref = 0U,
       .pds_data_addr = fs_tex_pds_data_off,
