@@ -152,8 +152,10 @@ static void init_compute_pco_data(pco_data *data, const nir_shader *nir)
       data->common.coeffs = 3;
       data->common.shareds = MAX2(data->common.shareds, 8);
    }
-   if (multislot_slot_cs)
+   if (uses_barriers)
       data->common.coeffs = MAX2(data->common.coeffs, 4U);
+   if (multislot_slot_cs)
+      data->common.coeffs = MAX2(data->common.coeffs, 5U);
 
    if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_NUM_WORKGROUPS)) {
       data->common.shareds = ALIGN_POT(data->common.shareds, 4U);
@@ -2159,6 +2161,55 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       l = pco_volcanic_encode_ctrl(&wgb, re);
       assert(l == 1U && pco_volcanic_decode_ctrl(re, l, &c, &len) &&
              c.op == PCO_VOLCANIC_CTRL_WGBARRIER);
+
+      /* ISA_AP (0x28) CSF4 LMATOM_BARRIER golden vectors & round-trip. */
+      struct pco_volcanic_ap ap_in = {
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf_type = 2U,
+         .sf_sub = 0U,
+         .fence_set = 0U,
+         .fence_wait = 1U,
+         .lm_off = 3U,
+         .op = 3U,
+         .barrier_mode = 2U,
+         .reinit = true,
+      };
+      struct pco_volcanic_ap ap_dec;
+      assert(pco_volcanic_encode_ap(&ap_in, re) == 2U);
+      assert(re[0] == 0x08245ee8U && re[1] == 0x8000009cU);
+      assert(pco_volcanic_decode_ap(re, 2U, &ap_dec, &len) && len == 2U);
+      assert(ap_dec.cc == ap_in.cc && ap_dec.sf_type == 2U &&
+             ap_dec.fence_wait == 1U && ap_dec.lm_off == 3U &&
+             ap_dec.op == 3U && ap_dec.barrier_mode == 2U && ap_dec.reinit);
+
+      ap_in.fence_wait = 0U;
+      assert(pco_volcanic_encode_ap(&ap_in, re) == 2U);
+      assert(re[0] == 0x08245ce8U && re[1] == 0x8000009cU);
+
+      ap_in.lm_off = 0U;
+      assert(pco_volcanic_encode_ap(&ap_in, re) == 1U);
+      assert(re[0] == 0x88245ce8U);
+      assert(pco_volcanic_decode_ap(re, 1U, &ap_dec, &len) && len == 1U);
+      assert(ap_dec.cc == PCO_VOLCANIC_CC_EXEC_MASK && ap_dec.lm_off == 0U &&
+             ap_dec.op == 3U && ap_dec.barrier_mode == 2U && ap_dec.reinit);
+
+      ap_in = (struct pco_volcanic_ap){
+         .cc = PCO_VOLCANIC_CC_P0,
+         .sf_type = 0U,
+         .sf_sub = 1U,
+         .fence_set = 5U,
+         .fence_wait = 2U,
+         .lm_off = 325U,
+         .op = 3U,
+         .barrier_mode = 2U,
+         .reinit = false,
+      };
+      l = pco_volcanic_encode_ap(&ap_in, re);
+      assert(l == 2U && pco_volcanic_decode_ap(re, l, &ap_dec, &len) && len == 2U);
+      assert(ap_dec.cc == PCO_VOLCANIC_CC_P0 && ap_dec.sf_type == 0U &&
+             ap_dec.sf_sub == 1U && ap_dec.fence_set == 5U &&
+             ap_dec.fence_wait == 2U && ap_dec.lm_off == 325U &&
+             ap_dec.op == 3U && ap_dec.barrier_mode == 2U && !ap_dec.reinit);
    }
 
    /* 3. Shipping DXT-48-1536 FOP vectors. */
@@ -6920,9 +6971,10 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
       }
 
       /* Multi-slot (wg=256) global_shmem on CSF4 broadcasts Wave 0's SR[11]
-       * via Common Store cs[3] across prologue/epilogue WGBARRIERs, while
-       * CSF5+ keeps SR[56]. Distinct per-lane offsets and per-WG output
-       * addressing keep every invocation independent across workgroups.
+       * via Common Store cs[4] across prologue/epilogue ISA_AP LMATOM_BARRIERs
+       * (targeting cs[3]), while CSF5+ keeps SR[56] and CTRL.WGBARRIER.
+       * Distinct per-lane offsets and per-WG output addressing keep every
+       * invocation independent across workgroups.
        */
       {
          nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -6991,6 +7043,32 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
                        "CSF4 multi-slot avoids SR[56]");
             test_check(volcanic_scan_sr_usage(words, ndw, PCO_VOLCANIC_SR_SLOT_NUM),
                        "CSF4 multi-slot reads SR[11] in Wave 0 prologue");
+
+            unsigned ap_bar_count = 0U;
+            unsigned wgb_count = 0U;
+            for (unsigned off_w = 0U; off_w < ndw; ) {
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off_w]);
+               unsigned len = pco_volcanic_packet_len(words + off_w, ndw - off_w);
+               test_check(len != 0U && len <= ndw - off_w,
+                          "CSF4 multi-slot packet len valid");
+               if (fam == PCO_VOLCANIC_FAM_AP) {
+                  struct pco_volcanic_ap ap;
+                  test_check(pco_volcanic_decode_ap(words + off_w, len, &ap, NULL),
+                             "CSF4 multi-slot ISA_AP decode OK");
+                  if (ap.op == 3U && ap.barrier_mode == 2U &&
+                      ap.lm_off == PCO_VOLCANIC_CSF4_BARRIER_CS_REG && ap.reinit)
+                     ap_bar_count++;
+               } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
+                  struct pco_volcanic_ctrl cv;
+                  test_check(pco_volcanic_decode_ctrl(words + off_w, len, &cv, NULL),
+                             "CSF4 multi-slot CTRL decode OK");
+                  if (cv.op == PCO_VOLCANIC_CTRL_WGBARRIER)
+                     wgb_count++;
+               }
+               off_w += len;
+            }
+            test_check(ap_bar_count >= 3U && wgb_count == 0U,
+                       "CSF4 multi-slot lowers barriers to ISA_AP cs[3] without WGBARRIER");
          } else {
             test_check(shader_has_intrinsic(b.shader, nir_intrinsic_load_slot_num_pco),
                        "CSF5 multi-slot keeps load_slot_num_pco");
@@ -6999,8 +7077,8 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
       }
 
       /* CSF4 multi-slot (wg=256) with NO WorkGroupID and an early return
-       * must reserve coeffs >= 4, lower returns cleanly, and emit prologue +
-       * epilogue WGBARRIERs.
+       * must reserve coeffs >= 5, lower returns cleanly, and emit prologue +
+       * epilogue ISA_AP barriers.
        */
       if (cases[i].is_csf4) {
          nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -7042,8 +7120,8 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
          data.cs.workgroup_size[2] = 1;
          test_check(data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count == 0U,
                     "early-return CSF4 multi-slot has no WorkGroupID sysval");
-         test_check(data.common.coeffs >= 4U,
-                    "early-return CSF4 multi-slot reserves coeffs >= 4");
+         test_check(data.common.coeffs >= 5U,
+                    "early-return CSF4 multi-slot reserves coeffs >= 5");
 
          nir_shader *bank_clone = nir_shader_clone(mem_ctx, b.shader);
          pco_data bank_data = data;
@@ -7060,7 +7138,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
          setenv("PVR_VOLCANIC_WGID_BANK", "dma_spill", 1);
          pco_shader *bank_shader =
             pco_trans_nir(cases[i].ctx, bank_clone, &bank_data, mem_ctx);
-         test_check(bank_shader != NULL, "cs[3] dma_spill trans_nir");
+         test_check(bank_shader != NULL, "cs[4] dma_spill trans_nir");
          pco_process_ir(cases[i].ctx, bank_shader);
          pco_encode_ir(cases[i].ctx, bank_shader);
          if (saved_bank) {
@@ -7070,7 +7148,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
             unsetenv("PVR_VOLCANIC_WGID_BANK");
          }
          test_check(pco_shader_encode_status(bank_shader) == PCO_ENCODE_STATUS_OK,
-                    "cs[3] slot broadcast encodes cleanly under PVR_VOLCANIC_WGID_BANK=dma_spill");
+                    "cs[4] slot broadcast encodes cleanly under PVR_VOLCANIC_WGID_BANK=dma_spill");
          ralloc_free(b.shader);
       }
    }

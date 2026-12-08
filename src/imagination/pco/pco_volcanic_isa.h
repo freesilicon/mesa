@@ -26,6 +26,8 @@
 #define PCO_VOLCANIC_PAYLOAD_MASK (0x7fffffffU)
 #define PCO_VOLCANIC_MAX_WORDS (4U)
 #define PCO_VOLCANIC_SC_COUNT (128U)
+#define PCO_VOLCANIC_CSF4_BARRIER_CS_REG (3U)
+#define PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG (4U)
 
 /** Volcanic USC instruction family (W0[6:0] prefix tree). */
 enum pco_volcanic_family {
@@ -48,7 +50,8 @@ enum pco_volcanic_family {
    PCO_VOLCANIC_FAM_CTRL = 16,    /* Prefix W0[5:0]=0x1c */
    PCO_VOLCANIC_FAM_COND = 17,
    PCO_VOLCANIC_FAM_TAP = 18,
-   PCO_VOLCANIC_FAM_INVALID = 19,
+   PCO_VOLCANIC_FAM_AP = 19,
+   PCO_VOLCANIC_FAM_INVALID = 20,
 };
 
 /** Canonical Volcanic USC register banks (0..15). */
@@ -581,6 +584,21 @@ struct pco_volcanic_psb_rd {
    uint8_t pout;       /* 0..31 */
 };
 
+/* ---- ISA_AP (0x28): CSF4 atomic local memory / workgroup barrier ---- */
+
+struct pco_volcanic_ap {
+   enum pco_volcanic_cc cc; /* 0=ALWAYS, 1=EXEC_MASK, 2=!p0, 3=p0 */
+   uint8_t fence_wait;      /* 0..3 */
+   uint8_t fence_set;       /* 0..7 */
+   uint8_t sf_type;         /* 0=W, 1=D, 2=NONE */
+   uint8_t sf_sub;          /* 0..2 */
+   uint16_t lm_off;         /* Common Store dword offset 0..1023 */
+   uint8_t op;              /* 3 = LMATOM_BARRIER */
+   uint8_t barrier_mode;    /* 2 = WORKGROUP */
+   bool reinit;             /* true = re-arm counter after barrier */
+   uint8_t min_words;       /* 0..2 */
+};
+
 /* ---- Core Tables & Framing API ---- */
 
 extern const uint32_t pco_volcanic_sc_table[PCO_VOLCANIC_SC_COUNT];
@@ -695,5 +713,12 @@ bool pco_volcanic_decode_psb_rd(const uint32_t *words,
                                 unsigned max_avail,
                                 struct pco_volcanic_psb_rd *out,
                                 unsigned *len_out);
+
+unsigned pco_volcanic_encode_ap(const struct pco_volcanic_ap *in,
+                                uint32_t out[4]);
+bool pco_volcanic_decode_ap(const uint32_t *words,
+                            unsigned max_avail,
+                            struct pco_volcanic_ap *out,
+                            unsigned *len_out);
 
 #endif /* PCO_VOLCANIC_ISA_H */

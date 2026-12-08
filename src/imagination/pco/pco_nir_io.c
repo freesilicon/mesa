@@ -16,6 +16,7 @@
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
+#include "pco_volcanic_isa.h"
 #include "util/macros.h"
 #include "util/set.h"
 
@@ -943,9 +944,10 @@ static bool lower_shared_io_to_global(nir_builder *b,
     * wg_idx = (cluster_num * slots_per_cluster) + slot_num
     *
     * On CSF4 where SR[56] reads 0, multi-slot workgroups broadcast Wave 0's
-    * SR[11] slot through Common Store cs[3] across a prologue WGBARRIER so
-    * all waves index by (cluster_num * slots_per_cluster) + cs[3] while Wave 0
-    * stays resident until an epilogue WGBARRIER. Rogue indexes per cluster.
+    * SR[11] slot through Common Store cs[4] across a prologue barrier (leaving
+    * cs[3] for the ISA_AP barrier counter) so all waves index by
+    * (cluster_num * slots_per_cluster) + cs[4] while Wave 0 stays resident
+    * until an epilogue barrier. Rogue indexes per cluster.
     */
    nir_def *wg_idx;
    if (single_slot) {
@@ -953,7 +955,8 @@ static bool lower_shared_io_to_global(nir_builder *b,
       wg_idx = nir_imul_imm(b, wg_idx, usc_slots);
       wg_idx = nir_iadd(b, wg_idx, nir_load_slot_num_pco(b));
    } else if (ctx->multislot_slot_broadcast) {
-      nir_def *wg_slot = nir_load_coeff_pco(b, 1, nir_imm_int(b, 3));
+      nir_def *wg_slot = nir_load_coeff_pco(
+         b, 1, nir_imm_int(b, PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG));
       wg_idx = nir_load_cluster_num_pco(b);
       wg_idx = nir_imul_imm(b, wg_idx, usc_slots);
       wg_idx = nir_iadd(b, wg_idx, wg_slot);
@@ -1070,7 +1073,8 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
       nir_push_if(&b, nir_ieq_imm(&b, lid, 0));
       {
          nir_def *slot = nir_load_slot_num_pco(&b);
-         nir_store_coeff_pco(&b, slot, nir_imm_int(&b, 3));
+         nir_store_coeff_pco(
+            &b, slot, nir_imm_int(&b, PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG));
       }
       nir_pop_if(&b, NULL);
       nir_mutex_pco(&b,

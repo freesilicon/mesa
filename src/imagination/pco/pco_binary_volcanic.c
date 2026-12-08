@@ -251,6 +251,8 @@ enum pco_volcanic_family pco_volcanic_classify_w0(uint32_t w0)
       return PCO_VOLCANIC_FAM_CTRL;
    case 0x1eU:
       return PCO_VOLCANIC_FAM_COND;
+   case 0x28U:
+      return PCO_VOLCANIC_FAM_AP;
    default:
       return PCO_VOLCANIC_FAM_INVALID;
    }
@@ -280,6 +282,7 @@ unsigned pco_volcanic_family_max_words(enum pco_volcanic_family fam)
    case PCO_VOLCANIC_FAM_RLOAD:
    case PCO_VOLCANIC_FAM_AF32:
    case PCO_VOLCANIC_FAM_TAP:
+   case PCO_VOLCANIC_FAM_AP:
       return 2U;
    default:
       return 0U;
@@ -342,6 +345,9 @@ void pco_volcanic_family_defaults(enum pco_volcanic_family fam, uint32_t def[4])
       break;
    case PCO_VOLCANIC_FAM_TAP:
       def[1] = 0x00040024U;
+      break;
+   case PCO_VOLCANIC_FAM_AP:
+      def[1] = 0x00000084U;
       break;
    default:
       break;
@@ -2291,6 +2297,85 @@ bool pco_volcanic_decode_psb_rd(const uint32_t *words,
    return true;
 }
 
+/* =========================================================================
+ * ISA_AP (0x28): CSF4 atomic local memory / LMATOM_BARRIER
+ * ========================================================================= */
+
+static const struct vbit_pos ap_cc_bits[2] = { {1,7}, {0,30} };
+static const struct vbit_pos ap_sf_bits[3] = { {0,16}, {0,13}, {1,24} };
+static const struct vbit_pos ap_fset_bits[3] = { {0,20}, {0,19}, {1,6} };
+static const struct vbit_pos ap_fwait_bits[2] = { {0,9}, {0,26} };
+static const struct vbit_pos ap_lm_bits[10] = {
+   {1,3}, {1,4}, {0,25}, {1,8}, {0,15},
+   {1,13}, {1,12}, {1,15}, {1,16}, {1,17},
+};
+static const struct vbit_pos ap_bm_bits[2] = { {1,18}, {0,11} };
+static const struct vbit_pos ap_op_bits[3] = { {0,14}, {0,27}, {0,29} };
+
+unsigned pco_volcanic_encode_ap(const struct pco_volcanic_ap *in,
+                                uint32_t out[4])
+{
+   static const uint8_t sf_enc[3] = { 4U, 1U, 0U };
+
+   if (in->sf_type > 2U || in->sf_sub > 2U || in->fence_set > 7U ||
+       in->fence_wait > 3U || in->lm_off > 1023U || in->op > 7U ||
+       in->barrier_mode > 2U)
+      return 0U;
+
+   if (in->sf_type == 2U && in->sf_sub != 0U)
+      return 0U;
+
+   uint32_t w[4] = { 0x00241468U, 0x00000004U, 0U, 0U };
+   vbits_put(w, ap_cc_bits, 2, (uint32_t)in->cc & 3U);
+   vbits_put(w, ap_sf_bits, 3, (sf_enc[in->sf_type] + in->sf_sub) & 7U);
+   vbits_put(w, ap_fset_bits, 3, in->fence_set);
+   vbits_put(w, ap_fwait_bits, 2, in->fence_wait);
+   vbits_put(w, ap_lm_bits, 10, in->lm_off);
+   vbits_put(w, ap_bm_bits, 2, in->barrier_mode);
+   vbits_put(w, ap_op_bits, 3, in->op);
+   vbit_set(w, 0, 7, in->reinit ? 1U : 0U);
+
+   return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_AP, w, in->min_words, out);
+}
+
+bool pco_volcanic_decode_ap(const uint32_t *words,
+                            unsigned max_avail,
+                            struct pco_volcanic_ap *out,
+                            unsigned *len_out)
+{
+   enum pco_volcanic_family fam;
+   uint32_t w[4];
+   unsigned len;
+   if (!pco_volcanic_unpack_words(words, max_avail, &fam, w, &len))
+      return false;
+   if (fam != PCO_VOLCANIC_FAM_AP)
+      return false;
+
+   memset(out, 0, sizeof(*out));
+   out->cc = (enum pco_volcanic_cc)(vbits_get(w, ap_cc_bits, 2) & 3U);
+   uint32_t sf_raw = vbits_get(w, ap_sf_bits, 3);
+   if (sf_raw == 0U) {
+      out->sf_type = 2U;
+      out->sf_sub = 0U;
+   } else if (sf_raw >= 4U) {
+      out->sf_type = 0U;
+      out->sf_sub = (uint8_t)(sf_raw - 4U);
+   } else {
+      out->sf_type = 1U;
+      out->sf_sub = (uint8_t)(sf_raw - 1U);
+   }
+   out->fence_set = (uint8_t)vbits_get(w, ap_fset_bits, 3);
+   out->fence_wait = (uint8_t)vbits_get(w, ap_fwait_bits, 2);
+   out->lm_off = (uint16_t)vbits_get(w, ap_lm_bits, 10);
+   out->barrier_mode = (uint8_t)vbits_get(w, ap_bm_bits, 2);
+   out->op = (uint8_t)vbits_get(w, ap_op_bits, 3);
+   out->reinit = vbit_get(w, 0, 7) != 0U;
+
+   if (len_out)
+      *len_out = len;
+   return true;
+}
+
 
 /* =========================================================================
  * PCO IR -> Volcanic USC Backend Emitter
@@ -2824,6 +2909,23 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
       }
    }
    return true;
+}
+
+static bool vemit_ap(struct vemit_ctx *vc, struct pco_volcanic_ap ap)
+{
+   if (!ap.fence_wait)
+      ap.fence_wait = vemit_consume_wait(vc);
+   if (vc->wf_batch_limit) {
+      if (!vemit_wf_split_wait(vc, &ap.fence_wait))
+         return false;
+      vemit_clear_wait(vc, ap.fence_wait);
+   }
+   vc->wf_tail.fence = 0;
+   uint32_t w[4];
+   unsigned len = pco_volcanic_encode_ap(&ap, w);
+   if (!len)
+      return false;
+   return vemit_append_words(vc, w, len);
 }
 
 static bool vemit_cond(struct vemit_ctx *vc, struct pco_volcanic_cond c)
@@ -4046,8 +4148,10 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
 
    case PCO_REG_CLASS_COEFF:
       if (vc->shader->stage == MESA_SHADER_COMPUTE) {
-         if (vc->shader->data.cs.multislot_slot_cs && ref.val == 3U) {
-            *out = pco_vreg(PCO_VOLCANIC_BANK_CS, 3U);
+         if (vc->shader->data.cs.multislot_slot_cs &&
+             ref.val == PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG) {
+            *out = pco_vreg(PCO_VOLCANIC_BANK_CS,
+                            PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG);
             return true;
          }
          const enum pco_volcanic_wgid_mode wmode =
@@ -4221,7 +4325,8 @@ static bool vemit_mov_convert(struct vemit_ctx *vc,
 {
    if (src.bank == PCO_VOLCANIC_BANK_CS &&
        vc->shader->stage == MESA_SHADER_COMPUTE &&
-       !(vc->shader->data.cs.multislot_slot_cs && src.index == 3U)) {
+       !(vc->shader->data.cs.multislot_slot_cs &&
+         src.index == PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG)) {
       const enum pco_volcanic_wgid_mode wmode =
          vget_wgid_mode(vc->shader->ctx->dev_info);
       if (wmode == PCO_VOLCANIC_WGID_DMA_SPILL) {
@@ -8728,13 +8833,35 @@ imadd64_unfolded:
                return false;
             wgb_fw = 1U;
          }
-         struct pco_volcanic_ctrl wgbar = {
-            .op = PCO_VOLCANIC_CTRL_WGBARRIER,
-            .bcc = 0U,
-            .fence_wait = wgb_fw,
-         };
-         if (!vemit_ctrl(vc, wgbar))
-            return false;
+         const struct pvr_device_info *dev_info = vc->shader->ctx->dev_info;
+         const uint32_t cdm_csf =
+            dev_info ? PVR_GET_FEATURE_VALUE(dev_info,
+                                             cdm_control_stream_format,
+                                             5U)
+                     : 5U;
+         if (cdm_csf < 5U) {
+            struct pco_volcanic_ap ap_bar = {
+               .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+               .sf_type = 2U,
+               .sf_sub = 0U,
+               .fence_set = 0U,
+               .fence_wait = wgb_fw,
+               .lm_off = PCO_VOLCANIC_CSF4_BARRIER_CS_REG,
+               .op = 3U,
+               .barrier_mode = 2U,
+               .reinit = true,
+            };
+            if (!vemit_ap(vc, ap_bar))
+               return false;
+         } else {
+            struct pco_volcanic_ctrl wgbar = {
+               .op = PCO_VOLCANIC_CTRL_WGBARRIER,
+               .bcc = 0U,
+               .fence_wait = wgb_fw,
+            };
+            if (!vemit_ctrl(vc, wgbar))
+               return false;
+         }
          break;
       }
       struct pco_volcanic_ctrl mtx = {
