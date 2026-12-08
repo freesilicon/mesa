@@ -206,6 +206,8 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_entry_offset;
          bool fs_uses_w;
          bool fs_uses_z;
+         bool fs_uses_depth_feedback;
+         bool fs_uses_discard;
 
          /* Per-set FS shared-register descriptor ranges (from
           * fs_data.common.desc_sets[s], copied at FS upload). The draw-time

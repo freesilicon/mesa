@@ -130,6 +130,9 @@ enum pco_volcanic_sr {
    PCO_VOLCANIC_SR_TILE_ST4 = 42,
    PCO_VOLCANIC_SR_TIMER_LO = 46,
    PCO_VOLCANIC_SR_TIMER_HI = 47,
+   PCO_VOLCANIC_SR_VALID_MASK = 48,
+   PCO_VOLCANIC_SR_INPUT_COV_MASK = 49,
+   PCO_VOLCANIC_SR_OUTPUT_COV_MASK = 50,
    PCO_VOLCANIC_SR_COV_MASK0 = 54,
    PCO_VOLCANIC_SR_COV_MASK1 = 55,
    PCO_VOLCANIC_SR_LOCAL_ADDR_INST_NUM = 56,
@@ -484,6 +487,9 @@ struct pco_volcanic_dma {
 /* ---- ISA_EMI (0x3a) ---- */
 
 enum pco_volcanic_emi_op {
+   PCO_VOLCANIC_EMI_ISP_FEEDBACK_CFB = 2,
+   PCO_VOLCANIC_EMI_ISP_FEEDBACK_ATST = 4,
+   PCO_VOLCANIC_EMI_ISP_FEEDBACK_DEPTH = 6,
    PCO_VOLCANIC_EMI_ISP_READ_DEPTH = 12,
    PCO_VOLCANIC_EMI_ISP_READ_STENCIL = 13,
    PCO_VOLCANIC_EMI_UVSW_WRITE = 14,
@@ -502,8 +508,9 @@ struct pco_volcanic_emi {
    uint8_t fence_wait;
    uint8_t fence_set;
    uint8_t stream_id;
-   struct pco_volcanic_reg src0; /* UVSW output slot (IMM 0..255) */
-   struct pco_volcanic_reg src1; /* value */
+   uint8_t isp_flag;             /* 1-bit predicate polarity for op < 12 */
+   struct pco_volcanic_reg src0; /* UVSW output slot (IMM 0..255) or NONE */
+   struct pco_volcanic_reg src1; /* value (UVSW data or ISP feedback depth) */
    struct pco_volcanic_reg dst;  /* ISPREAD dest or NONE */
 };
 

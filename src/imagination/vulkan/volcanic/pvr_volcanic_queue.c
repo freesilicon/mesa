@@ -1247,10 +1247,14 @@ static VkResult pvr_volcanic_process_event_sub_cmd(
    return VK_SUCCESS;
 }
 
+static VkResult
+pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue);
+
 static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
-   struct pvr_volcanic_sub_cmd *sub_cmd)
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool *kicked_out)
 {
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    struct pvr_volcanic_render_ctx *render_ctx =
@@ -1378,12 +1382,11 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       sizeof(submit_info.geometry.fw_stream));
 
    submit_info.fragment.wait = queue->volcanic_wait_sync;
-   /* Opt-in G4-A.2 bisect: disable pixel-merge (strictly NO-OP when unset). */
-   {
-      const char *g4a2_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
-      if (g4a2_bisect && strcmp(g4a2_bisect, "fs_disable_pixelmerge") == 0)
-         submit_info.fragment.flags.disable_pixel_merging = true;
-   }
+   /* Disable ISP pixel merging until per-pass safety analysis is wired up,
+    * matching the Rogue Vulkan backend. High-overdraw translucent/overlap
+    * fragment passes otherwise deadlock the 3D pipeline under pixel merging.
+    */
+   submit_info.fragment.flags.disable_pixel_merging = true;
    submit_info.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
       dev_info,
       &frag_info,
@@ -1525,6 +1528,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       return result;
    }
 
+   if (kicked_out)
+      *kicked_out = true;
+
    rt_dataset->rt_data_idx =
       (rt_dataset->rt_data_idx + 1U) % ARRAY_SIZE(rt_dataset->rt_datas);
 
@@ -1532,6 +1538,12 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    if (queue->volcanic_wait_sync)
       vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
    queue->volcanic_wait_sync = signal_sync_frag;
+
+   /* Drain each 3D kick before releasing the shared cached rt_dataset so
+    * back-to-back overlapping 3D CCB submissions cannot collide on HWRTData
+    * or shared parameter-manager resources.
+    */
+   result = pvr_volcanic_wait_queue_sync_complete(queue);
 
    if (pvr_volcanic_dump_rgn_enabled()) {
       p_atomic_inc(&rt_dataset->ref_count);
@@ -1541,7 +1553,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
    simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
 
-   return VK_SUCCESS;
+   return result;
 }
 
 static size_t pvr_volcanic_count_cmd_bos(
@@ -2046,13 +2058,15 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
             if (!deferred_rt)
                result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
-         if (result == VK_SUCCESS)
-            result = pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub);
          if (result == VK_SUCCESS) {
-            submitted = true;
-            *accepted_out = true;
-            submitted_sub = sub;
-            result = pvr_volcanic_wait_queue_sync_complete(queue);
+            bool kicked = false;
+            result =
+               pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub, &kicked);
+            if (kicked) {
+               submitted = true;
+               *accepted_out = true;
+               submitted_sub = sub;
+            }
             if (result == VK_SUCCESS)
                waited = true;
          }
@@ -2217,8 +2231,15 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                     (sub_cmd->draw_count > 0U ||
                      sub_cmd->color_clear_mask != 0U ||
                      sub_cmd->depth_clear || sub_cmd->stencil_clear)) {
-            result =
-               pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub_cmd);
+            bool kicked = false;
+            result = pvr_volcanic_submit_graphics_sub_cmd(device,
+                                                          queue,
+                                                          sub_cmd,
+                                                          &kicked);
+            if (kicked) {
+               any_work_accepted = true;
+               any_gpu_kick_submitted = true;
+            }
             if (result != VK_SUCCESS) {
                if (result == VK_ERROR_DEVICE_LOST) {
                   any_work_accepted = true;
@@ -2226,8 +2247,6 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                }
                goto out;
             }
-            any_work_accepted = true;
-            any_gpu_kick_submitted = true;
          }
       }
    }

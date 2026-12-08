@@ -899,15 +899,34 @@ static void pvr_volcanic_init_fragment_data(
    rt_count = MIN2(rt_count, PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
 
    /* Color-only discard emulation (direct demote tracking + translucent PSB_RD/PSB_WR)
-    * is sound only when no depth/stencil aspect exists, both pipeline and render
-    * pass are 1x sampled, no A2C, and at most RT0 with a proven single-dword
-    * packed UNORM accumulator format.
+    * is sound when neither depth nor stencil can be written (no D/S attachment,
+    * or static D/S state with depth write and stencil test disabled), both
+    * pipeline and render pass are 1x sampled, no A2C, and at most RT0 with a
+    * proven single-dword packed UNORM accumulator format.
     */
    const bool has_depth_stencil = pvr_volcanic_pipeline_has_depth_stencil(info);
+   bool dynamic_ds_write = false;
+   if (info && info->pDynamicState) {
+      for (unsigned i = 0; i < info->pDynamicState->dynamicStateCount; i++) {
+         VkDynamicState ds = info->pDynamicState->pDynamicStates[i];
+         if (ds == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE ||
+             ds == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE ||
+             ds == VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE) {
+            dynamic_ds_write = true;
+            break;
+         }
+      }
+   }
+   const bool may_write_ds =
+      has_depth_stencil &&
+      (dynamic_ds_write || !info || !info->pDepthStencilState ||
+       (info->pDepthStencilState->depthTestEnable &&
+        info->pDepthStencilState->depthWriteEnable) ||
+       info->pDepthStencilState->stencilTestEnable);
    const bool single_sampled_pass =
       pvr_volcanic_pipeline_is_single_sampled_pass(info);
    data->fs.uses.color_only_discard =
-      !has_depth_stencil &&
+      !may_write_ds &&
       single_sampled_pass &&
       data->fs.rasterization_samples <= 1U &&
       !data->fs.uses.alpha_to_coverage &&
@@ -2469,7 +2488,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.cull_mode = VK_CULL_MODE_NONE;
          pipeline->graphics.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
       }
-      if (info->pDepthStencilState) {
+      if (info->pDepthStencilState && info->pDepthStencilState->depthTestEnable) {
          pipeline->graphics.depth_write_enable =
             info->pDepthStencilState->depthWriteEnable;
          pipeline->graphics.depth_compare_op =
@@ -2735,6 +2754,10 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_entry_offset = sdata->common.entry_offset;
          pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
          pipeline->graphics.fs_uses_z = sdata->fs.uses.z;
+         pipeline->graphics.fs_uses_depth_feedback =
+            !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.depth_feedback;
+         pipeline->graphics.fs_uses_discard =
+            !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.discard;
          pipeline->graphics.is_translucent |= sdata->fs.uses.fbfetch;
          /* Record per-set FS shared-register descriptor ranges and the
           * fs.meta range for the draw-time SH upload (draw walks every
