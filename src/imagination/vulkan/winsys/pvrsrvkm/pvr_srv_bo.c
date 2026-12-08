@@ -72,6 +72,7 @@ static VkResult pvr_srv_alloc_display_pmr(struct pvr_srv_winsys *srv_ws,
    }
 
    result = pvr_srv_physmem_import_dmabuf(srv_ws->base.render_fd,
+                                          srv_ws->abi,
                                           fd,
                                           srv_flags,
                                           pmr_out,
@@ -84,8 +85,12 @@ static VkResult pvr_srv_alloc_display_pmr(struct pvr_srv_winsys *srv_ws,
    if (result != VK_SUCCESS)
       goto err_display_buffer_destroy;
 
-   assert(size_out >= size);
-   assert(aligment_out == srv_ws->base.page_size);
+   if (size_out < size || !util_is_power_of_two_nonzero64(aligment_out)) {
+      pvr_srv_free_pmr(srv_ws->base.render_fd, srv_ws->abi, *pmr_out);
+      *pmr_out = NULL;
+      result = vk_error(NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      goto err_display_buffer_destroy;
+   }
 
    *handle_out = handle;
 
@@ -227,6 +232,7 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
                                      int fd,
                                      struct pvr_winsys_bo **const bo_out)
 {
+   struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ws);
    /* FIXME: PVR_SRV_MEMALLOCFLAG_CPU_UNCACHED_WC should be changed to
     * PVR_SRV_MEMALLOCFLAG_CPU_CACHE_INCOHERENT, as dma-buf is always mapped
     * as cacheable by the exporter. Flags are not passed to the exporter and it
@@ -235,15 +241,19 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
     * Ref: pvr_GetMemoryFdPropertiesKHR
     * 	    https://www.kernel.org/doc/html/latest/driver-api/dma-buf.html#c.dma_buf_ops
     */
-   static const uint64_t srv_flags =
+   uint64_t srv_flags =
       PVR_SRV_MEMALLOCFLAG_CPU_READABLE | PVR_SRV_MEMALLOCFLAG_CPU_WRITEABLE |
       PVR_SRV_MEMALLOCFLAG_CPU_UNCACHED_WC | PVR_SRV_MEMALLOCFLAG_GPU_READABLE |
-      PVR_SRV_MEMALLOCFLAG_GPU_WRITEABLE |
-      PVR_SRV_MEMALLOCFLAG_GPU_CACHE_INCOHERENT;
+      PVR_SRV_MEMALLOCFLAG_GPU_WRITEABLE;
    struct pvr_srv_winsys_bo *srv_bo;
    uint64_t aligment_out;
    uint64_t size_out;
    VkResult result;
+
+   if (srv_ws->abi->is_ddk25_plus)
+      srv_flags |= PVR_SRV_MEMALLOCFLAG_GPU_UNCACHED;
+   else
+      srv_flags |= PVR_SRV_MEMALLOCFLAG_GPU_CACHE_INCOHERENT;
 
    srv_bo = vk_zalloc(ws->alloc,
                       sizeof(*srv_bo),
@@ -253,6 +263,7 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    result = pvr_srv_physmem_import_dmabuf(ws->render_fd,
+                                          srv_ws->abi,
                                           fd,
                                           srv_flags,
                                           &srv_bo->pmr,
@@ -261,7 +272,20 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
    if (result != VK_SUCCESS)
       goto err_vk_free_srv_bo;
 
-   assert(aligment_out == ws->page_size);
+   /* Do not assert exact equality with host page_size: on 16 KiB host kernels
+    * a GPU PMR may still report 4 KiB page alignment (or vice versa).
+    */
+   if (size_out == 0 || !util_is_power_of_two_nonzero64(aligment_out)) {
+      pvr_srv_free_pmr(ws->render_fd, srv_ws->abi, srv_bo->pmr);
+      result = vk_errorf(NULL,
+                         VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                         "Invalid imported dma-buf PMR geometry "
+                         "(size=%" PRIu64 ", align=%" PRIu64 ", page_size=%" PRIu64 ")",
+                         size_out,
+                         aligment_out,
+                         ws->page_size);
+      goto err_vk_free_srv_bo;
+   }
 
    srv_bo->base.ws = ws;
    srv_bo->base.size = size_out;

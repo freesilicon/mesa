@@ -1,0 +1,12 @@
+{
+	global:
+		# Android HAL loader symbol (HAL_MODULE_INFO_SYM / hwvulkan_module_t).
+		HMI;
+		# Direct ICD / Khronos loader entrypoints.
+		vk_icdGetInstanceProcAddr;
+		vk_icdGetPhysicalDeviceProcAddr;
+		vk_icdNegotiateLoaderICDInterfaceVersion;
+
+	local:
+		*;
+};

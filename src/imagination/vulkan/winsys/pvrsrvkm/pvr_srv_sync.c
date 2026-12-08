@@ -448,15 +448,20 @@ static VkResult pvr_srv_sync_export_sync_file(struct vk_device *device,
       struct pvr_srv_sync *presignaled = NULL;
 
       result = pvr_srv_sync_get_presignaled_sync(driver_device, &presignaled);
-      if (result != VK_SUCCESS)
-         return result;
+      if (result == VK_SUCCESS) {
+         result = pvr_srv_sync_dup_fd(presignaled, &fd);
+         if (result != VK_SUCCESS)
+            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-      result = pvr_srv_sync_dup_fd(presignaled, &fd);
-      if (result != VK_SUCCESS)
-         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         *sync_file = fd;
+         return VK_SUCCESS;
+      }
 
-      assert(fd >= 0);
-      *sync_file = fd;
+      /* Per Vulkan SYNC_FD semantics and Android native fence conventions,
+       * -1 represents an already-signaled fence when SW sync timelines are
+       * unavailable.
+       */
+      *sync_file = -1;
       return VK_SUCCESS;
    }
 

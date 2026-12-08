@@ -167,7 +167,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
 
    image = pvr_image_view_get_image(iview);
 
-   const uint32_t texformat = pvr_arch_get_tex_format(pCreateInfo->format);
+   const uint32_t texformat = pvr_arch_get_tex_format(iview->vk.format);
    const struct pvr_image_plane *plane = &image->planes[0];
    const uint32_t textype =
       pvr_volcanic_textype_from_view(iview->vk.view_type, image->memlayout);
@@ -185,11 +185,12 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       .baselevel = MIN2(iview->vk.base_mip_level, 15U),
       .smpcnt = pvr_volcanic_smpcnt_from_samples(image->vk.samples),
       .mipmaps_present = image->vk.mip_levels > 1U,
-      .srgb_or_aux_flag = vk_format_is_srgb(pCreateInfo->format),
+      .srgb_or_aux_flag = vk_format_is_srgb(iview->vk.format),
       .has_swizzle = true,
       .texaddr = PVR_DEV_ADDR_OFFSET(image->dev_addr,
-                                     iview->vk.base_array_layer *
-                                        plane->layer_size),
+                                     plane->offset +
+                                        iview->vk.base_array_layer *
+                                           plane->layer_size),
    };
    pvr_volcanic_compose_tex_swizzle(iview->vk.view_format,
                                     &iview->vk.swizzle,
@@ -244,7 +245,7 @@ VkResult PVR_PER_ARCH(CreateBufferView)(
    if (!bview)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   const uint32_t texformat = pvr_arch_get_tex_format(pCreateInfo->format);
+   const uint32_t texformat = pvr_arch_get_tex_format(bview->vk.format);
    const uint32_t elements = MAX2(bview->vk.elements, 1U);
    uint64_t words[4] = { 0 };
    struct pvr_volcanic_tex_image_info tex_info = {

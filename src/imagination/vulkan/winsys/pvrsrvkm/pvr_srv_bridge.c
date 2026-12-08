@@ -1221,32 +1221,66 @@ void pvr_srv_int_unmap_pmr(int fd,
 }
 
 VkResult pvr_srv_physmem_import_dmabuf(int fd,
+                                       const struct pvr_srv_abi *abi,
                                        int buffer_fd,
                                        uint64_t flags,
                                        void **const pmr_out,
                                        uint64_t *const size_out,
                                        uint64_t *const align_out)
 {
-   struct pvr_srv_phys_mem_import_dmabuf_cmd cmd = {
-      .buffer_fd = buffer_fd,
-      .flags = flags,
-      .name_size = 0,
-      .name = NULL,
-   };
-
    struct pvr_srv_phys_mem_import_dmabuf_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
    int result;
 
-   result = pvr_srv_bridge_call(fd,
-                                PVR_SRV_BRIDGE_DMABUF,
-                                PVR_SRV_BRIDGE_DMABUF_PHYSMEMIMPORTDMABUF,
-                                &cmd,
-                                sizeof(cmd),
-                                &ret,
-                                sizeof(ret));
+   if (abi && abi->ddk_major >= 26U) {
+      struct pvr_srv_phys_mem_import_dmabuf_cmd26 {
+         uint64_t flags;
+         const char *name;
+         int buffer_fd;
+         uint32_t name_size;
+      } PACKED cmd26 = {
+         .flags = flags,
+         .name = NULL,
+         .buffer_fd = buffer_fd,
+         .name_size = 0U,
+      };
+
+      static_assert(offsetof(struct pvr_srv_phys_mem_import_dmabuf_cmd26, flags) == 0,
+                    "DDK 26+ PHYSMEMIMPORTDMABUF flags offset mismatch");
+      static_assert(offsetof(struct pvr_srv_phys_mem_import_dmabuf_cmd26, name) == 8,
+                    "DDK 26+ PHYSMEMIMPORTDMABUF name offset mismatch");
+      static_assert(offsetof(struct pvr_srv_phys_mem_import_dmabuf_cmd26, buffer_fd) ==
+                       8 + sizeof(const char *),
+                    "DDK 26+ PHYSMEMIMPORTDMABUF buffer_fd offset mismatch");
+      static_assert(sizeof(cmd26) == 16 + sizeof(const char *),
+                    "DDK 26+ PHYSMEMIMPORTDMABUF size mismatch");
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_DMABUF,
+                                   PVR_SRV_BRIDGE_DMABUF_PHYSMEMIMPORTDMABUF,
+                                   &cmd26,
+                                   sizeof(cmd26),
+                                   &ret,
+                                   sizeof(ret));
+   } else {
+      struct pvr_srv_phys_mem_import_dmabuf_cmd cmd = {
+         .buffer_fd = buffer_fd,
+         .flags = flags,
+         .name_size = 0,
+         .name = NULL,
+      };
+
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_DMABUF,
+                                   PVR_SRV_BRIDGE_DMABUF_PHYSMEMIMPORTDMABUF,
+                                   &cmd,
+                                   sizeof(cmd),
+                                   &ret,
+                                   sizeof(ret));
+   }
+
    if (result || ret.error != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INVALID_EXTERNAL_HANDLE,
                            "PVR_SRV_BRIDGE_DMABUF_PHYSMEMIMPORTDMABUF",

@@ -121,7 +121,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.sample_count = image->vk.samples;
    info.addr = image->dev_addr;
 
-   info.format = pCreateInfo->format;
+   info.format = iview->vk.format;
    info.layer_size = plane->layer_size;
 
    if (image->vk.create_flags & VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT) {

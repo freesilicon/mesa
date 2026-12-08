@@ -21,9 +21,12 @@
 #include "pvr_common.h"
 #include "pvr_types.h"
 
+#ifndef PVR_MAX_PLANE_COUNT
 #define PVR_MAX_PLANE_COUNT 3
+#endif
 
 struct pvr_device;
+struct pvr_device_info;
 
 struct pvr_mip_level {
    /* Offset of the mip level in bytes */
@@ -46,6 +49,10 @@ struct pvr_image_plane {
    VkDeviceSize layer_size;
    VkDeviceSize size;
    VkDeviceSize offset;
+
+   VkDeviceSize explicit_offset;
+   VkDeviceSize explicit_array_pitch;
+   bool has_explicit_layout;
 
    struct pvr_mip_level mip_levels[14];
 };
@@ -169,9 +176,12 @@ void pvr_get_image_subresource_layout(const struct pvr_image *image,
                                       const VkImageSubresource *subresource,
                                       VkSubresourceLayout *layout);
 
-void pvr_image_init(struct pvr_device *device,
-                    const VkImageCreateInfo *pCreateInfo,
-                    struct pvr_image *image);
+VkResult pvr_image_init(struct pvr_device *device,
+                        const VkImageCreateInfo *pCreateInfo,
+                        struct pvr_image *image);
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
+
+unsigned pvr_get_pbe_stride_align(const struct pvr_device_info *dev_info);
+void pvr_image_setup_mip_levels(struct pvr_image *image);
 
 #endif /* PVR_IMAGE_H */

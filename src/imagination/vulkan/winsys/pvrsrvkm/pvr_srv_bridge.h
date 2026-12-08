@@ -1301,6 +1301,7 @@ void pvr_srv_int_unmap_pmr(int fd,
                            void *mapping);
 
 VkResult pvr_srv_physmem_import_dmabuf(int fd,
+                                       const struct pvr_srv_abi *abi,
                                        int buffer_fd,
                                        uint64_t flags,
                                        void **const pmr_out,
