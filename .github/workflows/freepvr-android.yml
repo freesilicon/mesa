@@ -1,0 +1,412 @@
+name: FreePVR Android ARM64 LL-NDK CI
+
+on:
+  pull_request:
+    branches:
+      - main
+      - feat/pvr-volcanic-dxt-48-1536
+  push:
+    branches:
+      - main
+      - feat/pvr-volcanic-dxt-48-1536
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freepvr-android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Path Filter (Fail-Closed)
+    runs-on: ubuntu-latest
+    outputs:
+      run_imagination: ${{ steps.filter.outputs.run_imagination }}
+      reason: ${{ steps.filter.outputs.reason }}
+    steps:
+      - name: Checkout shallow PR diff
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Evaluate fail-closed path filter
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+
+          emit_decision() {
+            echo "run_imagination=$1" >> "$GITHUB_OUTPUT"
+            echo "reason=$2" >> "$GITHUB_OUTPUT"
+            echo "Decision: run_imagination=$1 (reason=$2)"
+          }
+
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            emit_decision "true" "full-${EVENT_NAME}"
+            exit 0
+          fi
+
+          CHANGED=""
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            CHANGED="$(git diff --no-renames --name-only HEAD^1 HEAD || true)"
+          elif [[ -n "${BASE_SHA:-}" ]] && git fetch --no-tags --depth=1 origin "$BASE_SHA" >/dev/null 2>&1; then
+            CHANGED="$(git diff --no-renames --name-only "$BASE_SHA" HEAD || true)"
+          else
+            emit_decision "true" "fail-closed-uncomputable-diff"
+            exit 0
+          fi
+
+          if [[ -z "$CHANGED" ]]; then
+            emit_decision "true" "fail-closed-empty-diff"
+            exit 0
+          fi
+
+          MATCHED=""
+          while IFS= read -r path; do
+            case "$path" in
+              src/imagination/*|\
+              src/vulkan/runtime/*|\
+              src/vulkan/util/*|\
+              src/vulkan/wsi/*|\
+              src/android_stub/*|\
+              include/android_stub/*|\
+              src/compiler/*|\
+              src/util/*|\
+              bin/freepvr-android-build.sh|\
+              bin/symbols-check.py|\
+              .github/workflows/freepvr-android.yml|\
+              meson.build|\
+              meson.options|\
+              VERSION|\
+              subprojects/libdrm.wrap)
+                MATCHED+="${path}"$'\n'
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          if [[ -n "$MATCHED" ]]; then
+            echo "Matched Imagination/Android paths:"
+            printf '%s' "$MATCHED"
+            emit_decision "true" "matched-paths"
+          else
+            echo "No Imagination, Vulkan runtime, build-system, or workflow files modified."
+            emit_decision "false" "unrelated-paths"
+          fi
+
+  host-imagination-tests:
+    name: Linux Host Imagination Build & Unit Tests
+    needs: changes
+    if: >-
+      github.event_name != 'pull_request' ||
+      needs.changes.outputs.run_imagination != 'false'
+    runs-on: ubuntu-latest
+    outputs:
+      llvm_ver: ${{ steps.deps.outputs.llvm_ver }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: freepvr-host-ccache-${{ runner.os }}-${{ hashFiles('meson.build', 'src/imagination/**/meson.build') }}-${{ github.sha }}
+          restore-keys: |
+            freepvr-host-ccache-${{ runner.os }}-${{ hashFiles('meson.build', 'src/imagination/**/meson.build') }}-
+            freepvr-host-ccache-${{ runner.os }}-
+
+      - name: Install host build dependencies
+        id: deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+
+          LLVM_VER=""
+          for ver in 19 20 18; do
+            if apt-cache show "llvm-${ver}-dev" >/dev/null 2>&1 && \
+               apt-cache show "libllvmspirvlib-${ver}-dev" >/dev/null 2>&1; then
+              LLVM_VER="$ver"
+              break
+            fi
+          done
+          if [[ -z "$LLVM_VER" ]]; then
+            echo "ERROR: no matching llvm-N-dev + libllvmspirvlib-N-dev found" >&2
+            exit 1
+          fi
+          echo "llvm_ver=${LLVM_VER}" >> "$GITHUB_OUTPUT"
+
+          SPIRV_DEV_PKGS=()
+          for pkg in spirv-tools-dev libspirv-tools-dev; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              SPIRV_DEV_PKGS+=("$pkg")
+            fi
+          done
+
+          sudo apt-get install -y --no-install-recommends \
+            bison \
+            ccache \
+            flex \
+            glslang-tools \
+            "libclang-${LLVM_VER}-dev" \
+            "libclang-common-${LLVM_VER}-dev" \
+            "libclang-cpp${LLVM_VER}-dev" \
+            libdrm-dev \
+            libelf-dev \
+            "libllvmspirvlib-${LLVM_VER}-dev" \
+            libzstd-dev \
+            "llvm-${LLVM_VER}-dev" \
+            ninja-build \
+            pkg-config \
+            python3-mako \
+            python3-packaging \
+            python3-venv \
+            python3-yaml \
+            spirv-headers \
+            spirv-tools \
+            "${SPIRV_DEV_PKGS[@]}" \
+            zlib1g-dev
+
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/meson-venv"
+          "$RUNNER_TEMP/meson-venv/bin/pip" install --no-cache-dir 'meson>=1.7.0,<2.0'
+          echo "$RUNNER_TEMP/meson-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/meson-venv/bin/meson" --version
+
+      - name: Configure, build, and run Imagination host unit tests
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          export CCACHE_MAXSIZE=1G
+          ccache --zero-stats || true
+
+          LLVM_VER="${{ steps.deps.outputs.llvm_ver }}"
+          cat > "$RUNNER_TEMP/host-native.ini" <<EOF
+          [binaries]
+          c = ['ccache', 'cc']
+          cpp = ['ccache', 'c++']
+          llvm-config = '/usr/bin/llvm-config-${LLVM_VER}'
+          EOF
+
+          meson setup build-host \
+            --native-file="$RUNNER_TEMP/host-native.ini" \
+            -Dbuildtype=release \
+            -Dplatforms= \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=imagination \
+            -Dimagination-srv=true \
+            -Dbuild-tests=true \
+            -Dxmlconfig=disabled \
+            -Dexpat=disabled \
+            -Dmesa-clc=enabled \
+            -Dmesa-clc-bundle-headers=enabled \
+            -Dprecomp-compiler=enabled \
+            -Dallow-fallback-for=libdrm \
+            -Dtools=drm-shim
+
+          meson compile -C build-host
+          TEST_COUNT="$(meson test -C build-host --list --suite imagination --no-suite drm-shim | wc -l)"
+          echo "Imagination host tests discovered: $TEST_COUNT"
+          if (( TEST_COUNT < 6 )); then
+            echo "ERROR: expected at least 6 Imagination host tests, found $TEST_COUNT" >&2
+            exit 1
+          fi
+          meson test -C build-host --suite imagination --no-suite drm-shim --print-errorlogs
+
+          ccache --show-stats || true
+
+      - name: Stage host precomp compilers for Android cross-build
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/precomp-bin"
+          cp -f \
+            build-host/src/compiler/clc/mesa_clc \
+            build-host/src/compiler/spirv/vtn_bindgen2 \
+            build-host/src/imagination/pco/uscgen/pco_clc \
+            build-host/src/imagination/pdsc/pdsc_precomp \
+            "$RUNNER_TEMP/precomp-bin/"
+          strip --strip-unneeded "$RUNNER_TEMP/precomp-bin/"* || true
+          ls -lh "$RUNNER_TEMP/precomp-bin"
+
+      - name: Upload host precomp compilers
+        uses: actions/upload-artifact@v4
+        with:
+          name: freepvr-host-precomp
+          path: ${{ runner.temp }}/precomp-bin/
+          retention-days: 1
+
+  android-arm64-llndk:
+    name: Android ARM64 API 35 LL-NDK ICD Build, Gates & Packaging
+    needs: [changes, host-imagination-tests]
+    if: >-
+      github.event_name != 'pull_request' ||
+      needs.changes.outputs.run_imagination != 'false'
+    runs-on: ubuntu-latest
+    env:
+      PINNED_NDK_VERSION: 27.3.13750724
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download host precomp compilers
+        uses: actions/download-artifact@v4
+        with:
+          name: freepvr-host-precomp
+          path: ${{ runner.temp }}/precomp-bin
+
+      - name: Restore Meson subproject packagecache
+        uses: actions/cache@v4
+        with:
+          path: subprojects/packagecache
+          key: freepvr-subprojects-${{ hashFiles('subprojects/libdrm.wrap') }}
+
+      - name: Restore Android cross-build ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: freepvr-android-ccache-${{ runner.os }}-${{ hashFiles('meson.build', 'src/imagination/**/meson.build', 'subprojects/libdrm.wrap') }}-${{ github.sha }}
+          restore-keys: |
+            freepvr-android-ccache-${{ runner.os }}-${{ hashFiles('meson.build', 'src/imagination/**/meson.build', 'subprojects/libdrm.wrap') }}-
+            freepvr-android-ccache-${{ runner.os }}-
+
+      - name: Detect Android SDK & NDK
+        id: android_sdk
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "sdk_root=${SDK_DIR}" >> "$GITHUB_OUTPUT"
+
+          FOUND_NDK=""
+          for cand in \
+            "${ANDROID_NDK_ROOT:-}" \
+            "${ANDROID_NDK_HOME:-}" \
+            "${ANDROID_NDK_LATEST_HOME:-}" \
+            "$SDK_DIR/ndk/${PINNED_NDK_VERSION}"; do
+            if [[ -n "$cand" && -x "$cand/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang" ]]; then
+              FOUND_NDK="$cand"
+              break
+            fi
+          done
+          if [[ -z "$FOUND_NDK" && -d "$SDK_DIR/ndk" ]]; then
+            while IFS= read -r cand; do
+              if [[ -x "$cand/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang" ]]; then
+                FOUND_NDK="$cand"
+                break
+              fi
+            done < <(find "$SDK_DIR/ndk" -mindepth 1 -maxdepth 1 -type d | sort -Vr)
+          fi
+
+          if [[ -n "$FOUND_NDK" ]]; then
+            echo "ndk_root=${FOUND_NDK}" >> "$GITHUB_OUTPUT"
+            echo "need_ndk_install=false" >> "$GITHUB_OUTPUT"
+            echo "Using preinstalled Android NDK: $FOUND_NDK"
+          else
+            echo "ndk_root=${RUNNER_TEMP}/android-ndk/${PINNED_NDK_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "need_ndk_install=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore cached Android NDK (fallback if runner lacks API 35 NDK)
+        if: steps.android_sdk.outputs.need_ndk_install == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/android-ndk/${{ env.PINNED_NDK_VERSION }}
+          key: freepvr-ndk-${{ runner.os }}-${{ env.PINNED_NDK_VERSION }}
+
+      - name: Install Android build prerequisites and tools
+        run: |
+          set -euo pipefail
+          LLVM_VER="${{ needs.host-imagination-tests.outputs.llvm_ver }}"
+          sudo apt-get update
+          SPIRV_RT_PKGS=()
+          for pkg in spirv-tools spirv-tools-dev libspirv-tools-dev; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              SPIRV_RT_PKGS+=("$pkg")
+            fi
+          done
+          sudo apt-get install -y --no-install-recommends \
+            bison \
+            ccache \
+            flex \
+            glslang-tools \
+            "libclang-cpp${LLVM_VER}-dev" \
+            "libllvmspirvlib-${LLVM_VER}-dev" \
+            "${SPIRV_RT_PKGS[@]}" \
+            ninja-build \
+            python3-mako \
+            python3-packaging \
+            python3-venv \
+            python3-yaml \
+            shellcheck
+
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/meson-venv"
+          "$RUNNER_TEMP/meson-venv/bin/pip" install --no-cache-dir 'meson>=1.7.0,<2.0'
+          echo "$RUNNER_TEMP/meson-venv/bin" >> "$GITHUB_PATH"
+
+          chmod +x "$RUNNER_TEMP/precomp-bin/"*
+          ldd "$RUNNER_TEMP/precomp-bin/mesa_clc"
+
+          SDK_DIR="${{ steps.android_sdk.outputs.sdk_root }}"
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+
+          if [[ "${{ steps.android_sdk.outputs.need_ndk_install }}" == "true" ]]; then
+            NDK_TARGET="${{ steps.android_sdk.outputs.ndk_root }}"
+            if [[ ! -x "$NDK_TARGET/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang" ]]; then
+              printf 'y\n%.0s' {1..64} | "$SDKMANAGER" --sdk_root="$SDK_DIR" "ndk;${PINNED_NDK_VERSION}" >/dev/null
+              mkdir -p "$(dirname "$NDK_TARGET")"
+              cp -a "$SDK_DIR/ndk/${PINNED_NDK_VERSION}" "$NDK_TARGET"
+            fi
+          fi
+
+          HAS_ZIPALIGN=0
+          if [[ -d "$SDK_DIR/build-tools" ]]; then
+            while IFS= read -r bt; do
+              ver="$(basename "$bt")"
+              major="${ver%%.*}"
+              if [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 35 )) && [[ -x "$bt/zipalign" ]]; then
+                HAS_ZIPALIGN=1
+                break
+              fi
+            done < <(find "$SDK_DIR/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -Vr)
+          fi
+          if (( ! HAS_ZIPALIGN )); then
+            printf 'y\n%.0s' {1..64} | "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;35.0.0" >/dev/null
+          fi
+
+      - name: Lint packaging script
+        run: |
+          bash -n bin/freepvr-android-build.sh
+          shellcheck bin/freepvr-android-build.sh
+
+      - name: Build, verify ELF/16 KiB/BTI+PAC/symbols/clean-room gates, and package
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          export CCACHE_MAXSIZE=1G
+          ccache --zero-stats || true
+
+          bin/freepvr-android-build.sh \
+            --ndk-root "${{ steps.android_sdk.outputs.ndk_root }}" \
+            --sdk-root "${{ steps.android_sdk.outputs.sdk_root }}" \
+            --precomp-dir "$RUNNER_TEMP/precomp-bin" \
+            --build-dir build-android-arm64 \
+            --out-dir dist \
+            --ccache
+
+          ccache --show-stats || true
+
+      - name: Upload FreePVR Android ADPKG, Termux tarball, and SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: freepvr-android-arm64-llndk-${{ github.sha }}
+          path: |
+            dist/*.adpkg.zip
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          retention-days: 14
