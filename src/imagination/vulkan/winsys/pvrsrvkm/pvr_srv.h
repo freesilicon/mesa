@@ -54,6 +54,8 @@
 #define PVR_SRV_PDS_INDIRECT_HEAP_IDENT "PDS Indirect State"
 #define PVR_SRV_VDM_DCE_HEAP_IDENT "Component Control"
 #define PVR_SRV_TEXTURE_STATE_HEAP_IDENT "Texture State"
+#define PVR_SRV_PMMETA_PROTECT_HEAP_IDENT "PM Meta Protected"
+#define PVR_SRV_PM_ONLY_HEAP_IDENT "PM Only"
 
 #define FWIF_PDS_HEAP_TOTAL_BYTES 4096
 #define FWIF_PDS_HEAP_VDM_SYNC_OFFSET_BYTES 0
@@ -89,6 +91,16 @@ struct pvr_srv_abi {
    uint32_t mm_unmap_pages;
    uint32_t dmabuf_export;
    uint32_t rgxcmp_kick_cdm;
+   uint32_t mm_devmem_reserve_range;
+   uint32_t mm_devmem_reserve_range_and_map_pmr;
+   uint32_t mm_devmem_unreserve_range;
+   uint32_t rgxta3d_create_hwrt_dataset;
+   uint32_t rgxta3d_destroy_hwrt_dataset;
+   uint32_t rgxta3d_create_free_list;
+   uint32_t rgxta3d_destroy_free_list;
+   uint32_t rgxta3d_create_render_context;
+   uint32_t rgxta3d_destroy_render_context;
+   uint32_t rgxta3d_kick_ta3d2;
 };
 
 struct pvr_srv_winsys_heap {
@@ -129,6 +141,10 @@ struct pvr_srv_winsys {
    struct pvr_srv_winsys_heap vdm_dce_heap;
    bool texture_state_heap_present;
    struct pvr_srv_winsys_heap texture_state_heap;
+   bool pmmeta_protect_heap_present;
+   struct pvr_srv_winsys_heap pmmeta_protect_heap;
+   bool pm_only_heap_present;
+   struct pvr_srv_winsys_heap pm_only_heap;
 
    /* vma's for carveout memory regions */
    struct pvr_winsys_vma *pds_vma;
