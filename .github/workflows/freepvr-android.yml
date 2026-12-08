@@ -168,7 +168,7 @@ jobs:
           python3 -m venv --system-site-packages "$RUNNER_TEMP/meson-venv"
           "$RUNNER_TEMP/meson-venv/bin/pip" install --no-cache-dir 'meson>=1.7.0,<2.0'
           echo "$RUNNER_TEMP/meson-venv/bin" >> "$GITHUB_PATH"
-          meson --version
+          "$RUNNER_TEMP/meson-venv/bin/meson" --version
 
       - name: Configure, build, and run Imagination host unit tests
         run: |
