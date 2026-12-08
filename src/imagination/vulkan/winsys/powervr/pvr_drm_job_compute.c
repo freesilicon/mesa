@@ -161,11 +161,13 @@ void pvr_drm_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
       .handle = drm_ctx->handle,
    };
 
-   pvr_ioctlf(drm_ws->base.render_fd,
-              DRM_IOCTL_PVR_DESTROY_CONTEXT,
-              &args,
-              VK_ERROR_UNKNOWN,
-              "Error destroying compute context");
+   VkResult destroy_res = pvr_ioctlf(drm_ws->base.render_fd,
+                                     DRM_IOCTL_PVR_DESTROY_CONTEXT,
+                                     &args,
+                                     VK_ERROR_UNKNOWN,
+                                     "Error destroying compute context");
+   if (destroy_res != VK_SUCCESS)
+      drm_ws->base.compute_teardown_unquiesced = true;
 
    vk_free(drm_ws->base.alloc, drm_ctx);
 }

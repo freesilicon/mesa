@@ -2785,6 +2785,14 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       instr = trans_load_reg(tctx, intr, dest, src[0], PCO_REG_CLASS_COEFF);
       break;
 
+   case nir_intrinsic_store_coeff_pco: {
+      assert(nir_src_is_const(intr->src[1]));
+      unsigned offset = nir_src_as_uint(intr->src[1]);
+      unsigned chans = pco_ref_get_chans(src[0]);
+      pco_ref dst = pco_ref_hwreg_vec(offset, PCO_REG_CLASS_COEFF, chans);
+      return pco_mov(&tctx->b, dst, src[0], .rpt = chans);
+   }
+
    case nir_intrinsic_load_tiled_offset_pco:
       instr = trans_load_tiled_offset(tctx, intr, dest);
       break;
@@ -5316,6 +5324,12 @@ static pco_block *trans_cf_nodes(trans_ctx *tctx,
 pco_shader *
 pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
 {
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.workgroup_size_variable) {
+      mesa_loge("pco: variable workgroup size compute shaders are unsupported");
+      return NULL;
+   }
+
    pco_shader *shader = pco_shader_create(ctx, nir, mem_ctx);
 
    if (data)

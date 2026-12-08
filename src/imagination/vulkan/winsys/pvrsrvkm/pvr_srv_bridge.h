@@ -1014,7 +1014,7 @@ pvr_srv_rgx_create_compute_context(int fd,
                                    uint64_t robustness_address,
                                    uint32_t max_deadline_ms,
                                    void **const compute_context_out);
-void pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context);
+VkResult pvr_srv_rgx_destroy_compute_context(int fd, void *compute_context);
 
 VkResult pvr_srv_rgx_kick_compute2(int fd,
                                    void *compute_context,
@@ -1145,7 +1145,7 @@ pvr_srv_rgx_create_render_context(int fd,
                                   uint32_t max_frag_deadline_ms,
                                   void **const render_context_out);
 
-void pvr_srv_rgx_destroy_render_context(int fd, void *render_context);
+VkResult pvr_srv_rgx_destroy_render_context(int fd, void *render_context);
 
 VkResult pvr_srv_rgx_kick_render2(int fd,
                                   void *render_ctx,

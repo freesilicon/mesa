@@ -63,6 +63,9 @@ bool pco_nir_compute_instance_check(nir_shader *shader)
 {
    assert(shader->info.stage == MESA_SHADER_COMPUTE);
 
+   if (shader->info.workgroup_size_variable)
+      return false;
+
    nir_function_impl *entrypoint = nir_shader_get_entrypoint(shader);
 
    if (nir_cf_list_is_empty_block(&entrypoint->body))

@@ -41,6 +41,15 @@ struct pvr_volcanic_compute_ctx {
    struct pvr_bo *context_state_bo;
 };
 
+struct pvr_volcanic_deferred_bo_batch {
+   struct list_head link;
+   int sync_fd;
+   uint32_t count;
+   uint32_t rt_dataset_count;
+   struct pvr_rt_dataset **rt_datasets;
+   struct pvr_bo *bos[];
+};
+
 struct pvr_volcanic_render_ctx {
    struct pvr_device *device;
    struct pvr_winsys_render_ctx *ws_ctx;
@@ -459,6 +468,17 @@ struct pvr_volcanic_transfer_op {
    VkFilter blit_filter;
 };
 
+struct pvr_volcanic_shmem_patch {
+   uint32_t *sh_img;
+   uint32_t sh_start;
+   uint32_t sh_dwords;
+   uint32_t doutd_chunk_limit;
+   struct pvr_bo *csb_bo;
+   uint32_t csb_kernel_dword_off;
+   uint32_t sd_type;
+   bool usc_common_shared;
+};
+
 struct pvr_volcanic_sub_cmd {
    struct list_head link;
    enum pvr_sub_cmd_type type;
@@ -467,6 +487,10 @@ struct pvr_volcanic_sub_cmd {
    uint32_t draw_count;
    uint32_t num_shared_regs;
    bool uses_barrier;
+   bool uses_global_shmem;
+   bool simultaneous_use;
+   size_t global_shmem_size;
+   struct util_dynarray shmem_patches;
    bool last_was_fence;
    bool barrier_pending;
    bool cdm_terminated;
@@ -592,6 +616,7 @@ struct pvr_volcanic_cmd_buffer {
    struct list_head sub_cmds;
    struct list_head bo_list;
    struct list_head suballoc_bo_list;
+   struct util_dynarray compute_pipeline_bos;
    struct pvr_volcanic_upload_chunk shared_regs_upload;
    struct pvr_volcanic_upload_chunk shared_pds_upload;
    struct pvr_volcanic_upload_chunk general_uncached_upload;
@@ -640,13 +665,15 @@ pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer
                                       enum pvr_sub_cmd_type type);
 VkResult
 pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
-                                      struct pvr_volcanic_sub_cmd *sub_cmd);
+                                      struct pvr_volcanic_sub_cmd *sub_cmd,
+                                      bool *modified_out);
 
 VkResult pvr_volcanic_expand_indirect_draws(
    struct pvr_volcanic_cmd_buffer *work,
    const struct pvr_volcanic_cmd_buffer *recorded,
    const struct pvr_volcanic_sub_cmd *source);
-VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work);
+VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work,
+                                         bool *modified_out);
 void pvr_volcanic_cmd_buffer_reset_state(struct pvr_volcanic_cmd_buffer *cmd_buffer);
 
 VkResult pvr_volcanic_compute_ctx_create(
@@ -654,6 +681,8 @@ VkResult pvr_volcanic_compute_ctx_create(
    enum pvr_winsys_ctx_priority priority,
    struct pvr_volcanic_compute_ctx **ctx_out);
 void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx);
+void pvr_volcanic_shmem_pool_fini(struct pvr_device *device);
+void pvr_volcanic_shmem_pool_free_unquiesced_host(struct pvr_device *device);
 
 VkResult pvr_volcanic_render_ctx_create(
    struct pvr_device *device,
@@ -673,7 +702,7 @@ struct pvr_rt_dataset *
 pvr_volcanic_rt_cache_get(struct pvr_device *device,
                           uint32_t width,
                           uint32_t height);
-void pvr_volcanic_rt_cache_fini(struct pvr_device *device);
+void pvr_volcanic_rt_cache_fini(struct pvr_device *device, bool unquiesced);
 
 VkResult pvr_volcanic_render_target_dataset_create(
    struct pvr_device *device,
@@ -684,5 +713,9 @@ VkResult pvr_volcanic_render_target_dataset_create(
    struct pvr_rt_dataset **rt_dataset_out);
 void pvr_volcanic_render_target_dataset_destroy(
    struct pvr_rt_dataset *rt_dataset);
+void pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
+   struct pvr_rt_dataset *rt_dataset);
+
+VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device);
 
 #endif /* PVR_VOLCANIC_PRIVATE_H */

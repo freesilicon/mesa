@@ -74,6 +74,14 @@ void pvr_srv_sync_prim_block_finish(struct pvr_srv_winsys *srv_ws)
    srv_ws->sync_prim_ctx.block_handle = NULL;
 }
 
+void pvr_srv_sync_prim_block_finish_host(struct pvr_srv_winsys *srv_ws)
+{
+   if (srv_ws->sync_prim_ctx.block_handle) {
+      util_idalloc_mt_fini(&srv_ws->sync_prim_ctx.allocator);
+      srv_ws->sync_prim_ctx.block_handle = NULL;
+   }
+}
+
 struct pvr_srv_sync_prim *pvr_srv_sync_prim_alloc(struct pvr_srv_winsys *srv_ws)
 {
    struct pvr_srv_sync_prim_ctx *ctx = &srv_ws->sync_prim_ctx;

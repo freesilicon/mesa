@@ -13,6 +13,7 @@
 
 #include "hwdef/pvr_hw_utils.h"
 #include "hwdef/volcanic_hw_utils.h"
+#include "pco/pco.h"
 #include "pco/pco_volcanic_isa.h"
 #include "pds/pvr_pds.h"
 #include "pvr_bo.h"
@@ -105,13 +106,24 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
    return rt;
 }
 
-void pvr_volcanic_rt_cache_fini(struct pvr_device *device)
+void pvr_volcanic_rt_cache_fini(struct pvr_device *device, bool unquiesced)
 {
    simple_mtx_lock(&device->volcanic_rt_cache.mtx);
-   for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++)
+   for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++) {
+      struct pvr_rt_dataset *rt_dataset =
+         device->volcanic_rt_cache.entries[i].rt_dataset;
+      if (unquiesced)
+         pvr_volcanic_render_target_dataset_destroy_unquiesced_host(rt_dataset);
+      else
+         pvr_volcanic_render_target_dataset_destroy(rt_dataset);
+   }
+   if (unquiesced) {
+      pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
+         device->volcanic_rt_cache.last_dump);
+   } else {
       pvr_volcanic_render_target_dataset_destroy(
-         device->volcanic_rt_cache.entries[i].rt_dataset);
-   pvr_volcanic_render_target_dataset_destroy(device->volcanic_rt_cache.last_dump);
+         device->volcanic_rt_cache.last_dump);
+   }
    device->volcanic_rt_cache.last_dump = NULL;
    device->volcanic_rt_cache.count = 0U;
    simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
@@ -351,6 +363,32 @@ VkResult PVR_PER_ARCH(csb_emit_terminate)(struct pvr_csb *csb)
    return pvr_csb_get_status(csb);
 }
 
+static void
+pvr_volcanic_cmd_record_compute_bo(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                   struct pvr_bo *bo)
+{
+   if (!bo)
+      return;
+
+   util_dynarray_foreach (&cmd_buffer->compute_pipeline_bos,
+                          struct pvr_bo *,
+                          entry) {
+      if (*entry == bo)
+         return;
+   }
+
+   struct pvr_bo **slot =
+      util_dynarray_grow(&cmd_buffer->compute_pipeline_bos,
+                         struct pvr_bo *,
+                         1U);
+   if (!slot) {
+      cmd_buffer->status =
+         vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   *slot = bo;
+}
+
 static void *
 pvr_volcanic_alloc_upload_aligned(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                   struct pvr_volcanic_upload_chunk *chunk,
@@ -503,6 +541,7 @@ void pvr_volcanic_cmd_buffer_reset_state(
             vk_free(&cmd_buffer->vk.pool->alloc, op->update_data);
       }
       util_dynarray_fini(&sub_cmd->transfer_ops);
+      util_dynarray_fini(&sub_cmd->shmem_patches);
       util_dynarray_fini(&sub_cmd->indirect_draws);
       if (sub_cmd->wait_events)
          vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->wait_events);
@@ -548,6 +587,7 @@ void pvr_volcanic_cmd_buffer_reset_state(
    memset(cmd_buffer->draw.gfx_desc_sets, 0, sizeof(cmd_buffer->draw.gfx_desc_sets));
    memset(&cmd_buffer->xfb, 0, sizeof(cmd_buffer->xfb));
    util_dynarray_fini(&cmd_buffer->xfb_counter_writes);
+   util_dynarray_fini(&cmd_buffer->compute_pipeline_bos);
    cmd_buffer->draw.index_buffer = NULL;
    cmd_buffer->draw.index_buffer_va = PVR_DEV_ADDR_INVALID;
    cmd_buffer->draw.index_buffer_size = 0U;
@@ -809,7 +849,10 @@ pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer
    }
 
    sub_cmd->type = type;
+   sub_cmd->simultaneous_use =
+      (cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0U;
    sub_cmd->transfer_ops = UTIL_DYNARRAY_INIT;
+   sub_cmd->shmem_patches = UTIL_DYNARRAY_INIT;
    sub_cmd->indirect_draws = UTIL_DYNARRAY_INIT;
    if (type == PVR_SUB_CMD_TYPE_COMPUTE) {
       pvr_csb_init(cmd_buffer->device,
@@ -865,6 +908,7 @@ VkResult PVR_PER_ARCH(AllocateCommandBuffers)(
       list_inithead(&cmd_buffer->sub_cmds);
       list_inithead(&cmd_buffer->bo_list);
       list_inithead(&cmd_buffer->suballoc_bo_list);
+      cmd_buffer->compute_pipeline_bos = UTIL_DYNARRAY_INIT;
       pvr_volcanic_cmd_buffer_reset_state(cmd_buffer);
 
       pCommandBuffers[i] = pvr_volcanic_cmd_buffer_to_handle(cmd_buffer);
@@ -1138,7 +1182,9 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    (void)pDependencyInfo;
    if (sub_cmd) {
       sub_cmd->uses_barrier = true;
-      if (device->volcanic.split_barrier_subcmd) {
+      if (device->volcanic.split_barrier_subcmd ||
+          (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+           device->volcanic.split_compute_barrier_subcmd)) {
          pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
       } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
                  (mode >= PVR_VOLCANIC_CDM_FENCE_TIER2A ||
@@ -1409,6 +1455,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 {
    struct pvr_device *device = cmd_buffer->device;
    const enum pvr_volcanic_cdm_fence_mode mode = device->volcanic.cdm_fence_mode;
+   const bool prior_global_shmem = sub_cmd->uses_global_shmem;
    *emitted_shared_load = false;
    /* Two 64-dword DOUTD bursts cover the compute shared-register file. */
    uint32_t code_buf[3] = { 0 };
@@ -1477,62 +1524,27 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       sh_img[7] = 0x00000000U;
    }
 
+   const uint32_t sh_start = pipeline->compute.global_shmem_sh_start;
    if (need_global_shmem) {
       const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
       const uint32_t num_clusters =
          MAX2(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U), 6U);
-      /* Volcanic global_shmem indexes workgroups by SR[9] * 128 + SR[56]
-       * (cluster_id * 128 + per-WG local_addr_inst), matching coeff_usc spill.
-       * Reuse a single device-wide BO across serialized CDM dispatches so
-       * multi-hundred-dispatch compute workloads do not allocate a fresh
-       * multi-MiB GEM BO on every vkCmdDispatch.
+      const uint32_t aligned_shared =
+         pco_global_shmem_stride(pipeline->compute.shared_size);
+      /* All Volcanic global_shmem shaders index resident workgroup slots
+       * within SR[9] * 128 + slot (using SR[56] on CSF5+, SR[11] on CSF4
+       * single-slot, and Wave 0's cs[3] slot broadcast on CSF4 multi-slot).
+       * Bind a pooled per-submission backing BO at vkQueueSubmit time so
+       * independent queues and concurrent submissions never alias or block.
        */
       const uint32_t concurrent_wgs = num_clusters * 128U;
-      const size_t shmem_total =
-         (size_t)concurrent_wgs * ALIGN_POT(pipeline->compute.shared_size, 16U);
-      struct pvr_bo *shmem_bo = NULL;
+      const size_t shmem_total = (size_t)concurrent_wgs * aligned_shared;
 
-      simple_mtx_lock(&device->rs_mtx);
-      if (!device->compute_global_shmem_bo) {
-         const size_t alloc_size =
-            MAX2(shmem_total, (size_t)concurrent_wgs * (32U * 1024U));
-         VkResult alloc_res = pvr_bo_alloc(device,
-                                           device->heaps.general_heap,
-                                           alloc_size,
-                                           128U,
-                                           0,
-                                           &device->compute_global_shmem_bo);
-         if (alloc_res == VK_SUCCESS)
-            device->compute_global_shmem_size = alloc_size;
-      }
-      if (device->compute_global_shmem_bo &&
-          shmem_total <= device->compute_global_shmem_size) {
-         shmem_bo = device->compute_global_shmem_bo;
-      }
-      simple_mtx_unlock(&device->rs_mtx);
+      sub_cmd->uses_global_shmem = true;
+      sub_cmd->global_shmem_size = MAX2(sub_cmd->global_shmem_size, shmem_total);
 
-      if (!shmem_bo) {
-         VkResult sres = pvr_bo_alloc(device,
-                                      device->heaps.general_heap,
-                                      MAX2(shmem_total, 64U),
-                                      128U,
-                                      0U,
-                                      &shmem_bo);
-         if (sres != VK_SUCCESS || !shmem_bo) {
-            cmd_buffer->status =
-               sres != VK_SUCCESS ? sres : VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            return cmd_buffer->status;
-         }
-         list_addtail(&shmem_bo->link, &cmd_buffer->bo_list);
-      }
-
-      const uint64_t shmem_va = shmem_bo->vma->dev_addr.addr;
-      const uint32_t sh_start = pipeline->compute.global_shmem_sh_start;
-      if (sh_start + 2U <= sh_dwords) {
+      if (sh_start + 2U <= sh_dwords)
          pvr_volcanic_clear_shared_gap(sh_img, &initialized, sh_start, 2U);
-         sh_img[sh_start + 0U] = (uint32_t)(shmem_va & 0xffffffffULL);
-         sh_img[sh_start + 1U] = (uint32_t)(shmem_va >> 32);
-      }
    }
 
    if (need_num_wgs) {
@@ -1717,7 +1729,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       break;
    case PVR_VOLCANIC_CDM_FENCE_TIER3:
    case PVR_VOLCANIC_CDM_FENCE_TIER3_PDS:
-      if (prior_dispatch && sub_cmd->barrier_pending)
+      if (prior_dispatch &&
+          (sub_cmd->barrier_pending || (need_global_shmem && prior_global_shmem)))
          sd_type = VOLCANIC_CDMCTRL_SD_TYPE_USC;
       break;
    }
@@ -1779,6 +1792,29 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
          dwords += 8U;
       }
       pvr_volcanic_pack_cdm_kernel(&sh_info, dwords);
+      if (need_global_shmem && sh_start + 2U <= sh_dwords) {
+         struct pvr_volcanic_shmem_patch *patch =
+            util_dynarray_grow(&sub_cmd->shmem_patches,
+                               struct pvr_volcanic_shmem_patch,
+                               1U);
+         if (!patch) {
+            cmd_buffer->status =
+               vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         } else {
+            *patch = (struct pvr_volcanic_shmem_patch){
+               .sh_img = sh_img,
+               .sh_start = sh_start,
+               .sh_dwords = sh_dwords,
+               .doutd_chunk_limit = doutd_chunk_limit,
+               .csb_bo = sub_cmd->control_stream.pvr_bo,
+               .csb_kernel_dword_off =
+                  (uint32_t)(dwords -
+                             (uint32_t *)sub_cmd->control_stream.pvr_bo->bo->map),
+               .sd_type = sd_type,
+               .usc_common_shared = sh_info.usc_common_shared,
+            };
+         }
+      }
       *emitted_shared_load = true;
       sub_cmd->num_shared_regs = MAX2(sub_cmd->num_shared_regs, sh_dwords);
       sub_cmd->last_was_fence = false;
@@ -1879,6 +1915,17 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       pipeline && pipeline->binary_encoded &&
       pipeline->compute.pds_primary.pvr_bo != NULL;
 
+   if (has_real_pds) {
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer, pipeline->compute.pds_primary.pvr_bo->bo);
+      if (pipeline->compute.shader_bo) {
+         pvr_volcanic_cmd_record_compute_bo(cmd_buffer,
+                                            pipeline->compute.shader_bo->bo);
+      }
+      if (cmd_buffer->status != VK_SUCCESS)
+         return;
+   }
+
    bool emitted_shared_load = false;
    if (has_real_pds) {
       if (pvr_volcanic_emit_compute_shared_load(cmd_buffer,
@@ -1911,15 +1958,14 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    const uint32_t wg_y = pipeline ? pipeline->compute.workgroup_size[1] : 1U;
    const uint32_t wg_z = pipeline ? pipeline->compute.workgroup_size[2] : 1U;
    const uint32_t wg_invocations = wg_x * wg_y * wg_z;
-   /* Volcanic CDM requires KERNEL0.wg_mode=1 (BIT(20)) for 128-invocation
-    * workgroups, multi-slot workgroups that are exact multiples of 128, and
-    * any workgroup using barriers (even when wg_invocations < 128).
-    */
-   const uint32_t wg_mode =
-      ((wg_invocations >= 128U && (wg_invocations % 128U) == 0U) ||
-       (pipeline && pipeline->compute.uses_barriers))
-         ? 1U
-         : 0U;
+   const uint32_t cdm_csf =
+      PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U);
+   const uint32_t wg_mode = pvr_volcanic_compute_wg_mode(
+      cdm_csf,
+      wg_invocations,
+      pipeline && pipeline->compute.uses_barriers,
+      pipeline && pipeline->compute.global_shmem,
+      pipeline ? pipeline->compute.shared_size : 0U);
 
    const enum pvr_volcanic_cdm_fence_mode mode =
       cmd_buffer->device->volcanic.cdm_fence_mode;
@@ -1931,8 +1977,13 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
                                mode == PVR_VOLCANIC_CDM_FENCE_TIER3_PDS;
       sd_type = wait_on_pds ? VOLCANIC_CDMCTRL_SD_TYPE_PDS : VOLCANIC_CDMCTRL_SD_TYPE_USC;
    }
-   const uint32_t cdm_csf =
-      PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U);
+   const uint32_t max_instances =
+      pipeline ? pipeline->compute.max_instances
+               : volcanic_get_max_instances_per_task(dev_info);
+   const uint32_t usc_common_size = pvr_volcanic_compute_usc_common_size(
+      local_mem_bytes,
+      pipeline && (pipeline->compute.has_workgroup_id ||
+                   pipeline->compute.usc_coeffs > 0U));
    struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = false,
       .indirect_present = false,
@@ -1961,16 +2012,9 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       .workgroup_x = groupCountX - 1U,
       .workgroup_y = groupCountY - 1U,
       .workgroup_z = groupCountZ - 1U,
-      .max_instances = pipeline ? pipeline->compute.max_instances
-                                : volcanic_get_max_instances_per_task(dev_info),
+      .max_instances = max_instances,
       .event_type = has_real_pds ? 2U : 0U,
-      /* KERNEL8.usc_common_size counts 16-dword (64-byte) Common Store units,
-       * matching shared_load (DIV_ROUND_UP(sh_dwords, 16U)). A nonzero size
-       * also enables the coefficient update task used for WorkGroupID.
-       */
-      .usc_common_size = MAX2(
-         DIV_ROUND_UP(local_mem_bytes, 64U),
-         (pipeline && pipeline->compute.has_workgroup_id) ? 1U : 0U),
+      .usc_common_size = usc_common_size,
       /* Flatten 2D/3D compute workgroups to 1D (wg_invocations, 1, 1) so
        * Volcanic CDM loads linear LocalInvocationIndex (0..wg_invocations-1)
        * into vi0, matching Mesa PCO's 3D LocalInvocationID derivation from vi0.
@@ -4138,6 +4182,30 @@ static void pvr_volcanic_emit_dce_draw_common(
       return;
 
    /* 4. Emit 64-bit QWORD DCE packets: SCISSOR + SAMPLE_MASK + PPP + SHADER + DRAW. */
+   if (pipe) {
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.vs_pds_primary.pvr_bo ? pipe->graphics.vs_pds_primary.pvr_bo->bo
+                                              : NULL);
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.fs_pds_primary.pvr_bo ? pipe->graphics.fs_pds_primary.pvr_bo->bo
+                                              : NULL);
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.fs_coeff_pds.pvr_bo ? pipe->graphics.fs_coeff_pds.pvr_bo->bo
+                                            : NULL);
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.fs_tex_pds.pvr_bo ? pipe->graphics.fs_tex_pds.pvr_bo->bo
+                                          : NULL);
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.vs_shader_bo ? pipe->graphics.vs_shader_bo->bo : NULL);
+      pvr_volcanic_cmd_record_compute_bo(
+         cmd_buffer,
+         pipe->graphics.fs_shader_bo ? pipe->graphics.fs_shader_bo->bo : NULL);
+   }
    const bool has_vs_pds =
       pipe && pipe->graphics.vs_pds_primary.pvr_bo != NULL;
    const uint32_t vs_vtxins =
@@ -5323,7 +5391,8 @@ static VkResult read_xfb_counter(struct pvr_volcanic_cmd_buffer *work,
    return unmap_draw_buffer(ref.buffer, false);
 }
 
-VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work)
+VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work,
+                                         bool *modified_out)
 {
    util_dynarray_foreach(&work->xfb_counter_writes, struct pvr_volcanic_counter_write, write) {
       void *data;
@@ -5331,6 +5400,8 @@ VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work)
                                         sizeof(write->value), true, &data);
       if (result != VK_SUCCESS)
          return result;
+      if (modified_out)
+         *modified_out = true;
       memcpy(data, &write->value, sizeof(write->value));
       result = unmap_draw_buffer(write->ref.buffer, true);
       if (result != VK_SUCCESS)

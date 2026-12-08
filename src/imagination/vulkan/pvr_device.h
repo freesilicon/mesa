@@ -65,6 +65,12 @@ struct pvr_compute_query_shader {
    struct pvr_pds_upload pds_sec_code;
 };
 
+struct pvr_volcanic_deferred_mem_bo {
+   struct list_head link;
+   struct pvr_winsys_bo *bo;
+   bool host_mapped;
+};
+
 struct pvr_device {
    struct vk_device vk;
    struct pvr_instance *instance;
@@ -95,8 +101,11 @@ struct pvr_device {
    struct pvr_suballoc_bo *usc_compute_wgid_coeff_bo;
    struct pvr_suballoc_bo *usc_compute_wgid_x_coeff_bo;
    struct pvr_bo *compute_local_mem_spill_bo;
-   struct pvr_bo *compute_global_shmem_bo;
-   size_t compute_global_shmem_size;
+   simple_mtx_t compute_shmem_pool_mtx;
+   struct list_head compute_shmem_idle_slots;
+   struct list_head compute_shmem_inflight_slots[PVR_MAX_QUEUES];
+   struct list_head compute_shmem_pinned_slots;
+   unsigned compute_shmem_idle_count;
    bool compute_spill_debug_pending;
    struct {
       struct vk_device_dispatch_table command_dispatch;
@@ -106,6 +115,7 @@ struct pvr_device {
       uint32_t wgid_spill_stride;
       uint32_t wgid_spill_slots;
       bool split_barrier_subcmd;
+      bool split_compute_barrier_subcmd;
       bool keep_pds_fence;
       bool single_doutd;
       bool force_linear_morton;
@@ -130,8 +140,12 @@ struct pvr_device {
     * whose fence wait failed; released on device teardown once GPU work stops.
     */
    struct list_head volcanic_deferred_bos;
+   struct list_head volcanic_deferred_bo_batches;
    struct list_head volcanic_deferred_suballoc_bos;
    struct list_head volcanic_deferred_rt_datasets;
+   struct list_head volcanic_deferred_vmas;
+   struct list_head volcanic_deferred_mem_bos;
+   int volcanic_unquiesced_loss;
 
    struct {
       struct pvr_pds_upload pds;
@@ -239,6 +253,7 @@ struct pvr_device_memory {
    struct vk_device_memory vk;
    bool host_mapped;
    struct pvr_winsys_bo *bo;
+   struct pvr_volcanic_deferred_mem_bo *deferred_node;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,

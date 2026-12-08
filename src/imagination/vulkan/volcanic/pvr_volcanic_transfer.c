@@ -478,7 +478,8 @@ static void copy_slice(const struct transfer_surface *src,
 
 static VkResult exec_image_copy(const VkImageCopy2 *r,
                                 const struct transfer_map *src,
-                                const struct transfer_map *dst)
+                                const struct transfer_map *dst,
+                                bool *modified_out)
 {
    struct transfer_surface s, d;
    if (!image_surface(src, &r->srcSubresource, &s) ||
@@ -510,6 +511,8 @@ static VkResult exec_image_copy(const VkImageCopy2 *r,
       for (uint32_t i = 0; i < slices; i++) {
          VkOffset3D src_pos = { so.x, so.y, so.z + (src_3d ? i : 0) };
          VkOffset3D dst_pos = { doff.x, doff.y, doff.z + (dst_3d ? i : 0) };
+         if (modified_out && extent.width > 0 && extent.height > 0)
+            *modified_out = true;
          copy_slice(&s,
                     &d,
                     src_pos,
@@ -525,7 +528,8 @@ static VkResult exec_image_copy(const VkImageCopy2 *r,
 static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
                                        const struct transfer_map *buffer,
                                        const struct transfer_map *image,
-                                       bool to_image)
+                                       bool to_image,
+                                       bool *modified_out)
 {
    struct transfer_surface img;
    if (!image_surface(image, &r->imageSubresource, &img))
@@ -576,6 +580,8 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
       for (uint32_t z = 0; z < extent.depth; z++) {
          VkOffset3D io = { origin.x, origin.y, origin.z + z };
          VkOffset3D bo = { 0, 0, z };
+         if (modified_out)
+            *modified_out = true;
          if (to_image)
             copy_slice(&buf, &img, bo, io, layer, layer, extent);
          else
@@ -586,7 +592,8 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
 }
 
 static VkResult exec_clear(const struct pvr_volcanic_transfer_op *op,
-                           const struct transfer_map *dst)
+                           const struct transfer_map *dst,
+                           bool *modified_out)
 {
    const struct vk_image *image = &dst->image->vk;
    enum pipe_format fmt = vk_format_to_pipe_format(image->format);
@@ -628,8 +635,11 @@ static VkResult exec_clear(const struct pvr_volcanic_transfer_op *op,
          for (uint32_t l = 0; l < layers; l++)
             for (uint32_t z = 0; z < s.extent.depth; z++)
                for (uint32_t y = 0; y < s.extent.height; y++)
-                  for (uint32_t x = 0; x < s.extent.width; x++)
+                  for (uint32_t x = 0; x < s.extent.width; x++) {
+                     if (modified_out)
+                        *modified_out = true;
                      memcpy(surface_ptr(&s, l, z, y, x), pixel_bytes, s.bytes);
+                  }
       }
    }
    return VK_SUCCESS;
@@ -735,7 +745,8 @@ static void blit_linear_pixel(struct blit_source *src, uint32_t layer,
 
 static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
                           const struct transfer_map *src,
-                          const struct transfer_map *dst)
+                          const struct transfer_map *dst,
+                          bool *modified_out)
 {
    struct transfer_surface s, d;
    if (!image_surface(src, &r->srcSubresource, &s) ||
@@ -810,6 +821,8 @@ static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
                yt.texel[0] = blit_sample(&ay, y);
             for (int32_t x = ax.first; x < ax.end; x++) {
                uint8_t *dp = surface_ptr(&d, l, z, y, x);
+               if (modified_out)
+                  *modified_out = true;
                if (linear) {
                   blit_linear_pixel(&source, l, df, blit_linear_taps(&ax, x),
                                     yt, zt, dp);
@@ -832,7 +845,8 @@ static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
 
 static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
                            const struct transfer_map *src,
-                           const struct transfer_map *dst)
+                           const struct transfer_map *dst,
+                           bool *modified_out)
 {
    switch (op->kind) {
    case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER: {
@@ -840,38 +854,45 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
       if (!range_fits(r->srcOffset, r->size, src->size) ||
           !range_fits(r->dstOffset, r->size, dst->size))
          return VK_ERROR_UNKNOWN;
+      if (modified_out && r->size > 0)
+         *modified_out = true;
       memcpy(dst->data + r->dstOffset, src->data + r->srcOffset, r->size);
       break;
    }
    case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE:
-      return exec_image_copy(&op->image_region, src, dst);
+      return exec_image_copy(&op->image_region, src, dst, modified_out);
    case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE:
-      return exec_buffer_image_copy(&op->buffer_image_region, src, dst, true);
+      return exec_buffer_image_copy(&op->buffer_image_region, src, dst, true, modified_out);
    case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER:
-      return exec_buffer_image_copy(&op->buffer_image_region, dst, src, false);
+      return exec_buffer_image_copy(&op->buffer_image_region, dst, src, false, modified_out);
    case PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE:
-      return exec_clear(op, dst);
+      return exec_clear(op, dst, modified_out);
    case PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER:
       if (!range_fits(op->fill_offset, op->fill_size, dst->size) ||
           op->fill_size % 4)
          return VK_ERROR_UNKNOWN;
+      if (modified_out && op->fill_size > 0)
+         *modified_out = true;
       for (uint64_t i = 0; i < op->fill_size; i += 4)
          memcpy(dst->data + op->fill_offset + i, &op->fill_data, 4);
       break;
    case PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER:
       if (!range_fits(op->update_offset, op->update_size, dst->size))
          return VK_ERROR_UNKNOWN;
+      if (modified_out && op->update_size > 0)
+         *modified_out = true;
       memcpy(dst->data + op->update_offset, op->update_data, op->update_size);
       break;
    case PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE:
-      return exec_blit(&op->blit_region, op->blit_filter, src, dst);
+      return exec_blit(&op->blit_region, op->blit_filter, src, dst, modified_out);
    }
    return VK_SUCCESS;
 }
 
 VkResult
 pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
-                                      struct pvr_volcanic_sub_cmd *sub_cmd)
+                                      struct pvr_volcanic_sub_cmd *sub_cmd,
+                                      bool *modified_out)
 {
    util_dynarray_foreach (&sub_cmd->transfer_ops,
                           struct pvr_volcanic_transfer_op,
@@ -890,7 +911,7 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
                             true,
                             &dst);
       if (result == VK_SUCCESS)
-         result = execute_op(op, &src, &dst);
+         result = execute_op(op, &src, &dst, modified_out);
 
       VkResult dst_result = transfer_unmap(&dst, true);
       VkResult src_result = transfer_unmap(&src, false);

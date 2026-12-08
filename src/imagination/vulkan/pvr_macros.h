@@ -14,6 +14,11 @@
 #ifndef PVR_MACROS_H
 #define PVR_MACROS_H
 
+#include <errno.h>
+#include <poll.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
+
 #include "util/u_debug.h"
 
 #ifdef HAVE_VALGRIND
@@ -90,5 +95,62 @@
 #elif defined(PVR_BUILD_ARCH_VOLCANIC)
 #   define PVR_PER_ARCH(name) PVR_ARCH_NAME(name, volcanic)
 #endif
+
+static inline void pvr_cpu_to_device_barrier(void)
+{
+#if defined(__aarch64__)
+   __asm__ volatile("dsb sy" ::: "memory");
+#elif defined(__arm__) && defined(__ARM_ARCH) && (__ARM_ARCH >= 7)
+   __asm__ volatile("dsb" ::: "memory");
+#else
+   __sync_synchronize();
+#endif
+}
+
+struct pvr_sync_file_info_uapi {
+   char name[32];
+   int32_t status;
+   uint32_t flags;
+   uint32_t num_fences;
+   uint32_t pad;
+   uint64_t sync_fence_info;
+};
+#define PVR_SYNC_IOC_FILE_INFO \
+   _IOWR('>', 4, struct pvr_sync_file_info_uapi)
+
+static inline int pvr_sync_fd_check_status(int fd)
+{
+   struct pvr_sync_file_info_uapi info = { 0 };
+   int ret;
+   do {
+      ret = ioctl(fd, PVR_SYNC_IOC_FILE_INFO, &info);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+   if (ret < 0 || info.status < 0) {
+      errno = EIO;
+      return -1;
+   }
+   return 0;
+}
+
+static inline int pvr_sync_fd_poll_ready(int fd)
+{
+   struct pollfd pfd = {
+      .fd = fd,
+      .events = POLLIN,
+   };
+   int ret = poll(&pfd, 1, 0);
+   if (ret > 0) {
+      if (pfd.revents & (POLLERR | POLLNVAL)) {
+         errno = EINVAL;
+         return -1;
+      }
+      if (pvr_sync_fd_check_status(fd) < 0)
+         return -1;
+      return 1;
+   }
+   if (ret == 0 || errno == EINTR || errno == EAGAIN)
+      return 0;
+   return -1;
+}
 
 #endif /* PVR_MACROS_H */

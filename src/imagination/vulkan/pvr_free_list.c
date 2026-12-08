@@ -192,3 +192,16 @@ void pvr_free_list_destroy(struct pvr_free_list *free_list)
    pvr_bo_free(device, free_list->bo);
    vk_free(&device->vk.alloc, free_list);
 }
+
+void pvr_free_list_destroy_unquiesced_host(struct pvr_free_list *free_list)
+{
+   if (!free_list)
+      return;
+
+   struct pvr_device *device = free_list->device;
+
+   if (free_list->ws_free_list)
+      vk_free(device->ws->alloc, free_list->ws_free_list);
+   pvr_bo_free_unquiesced_host(device, free_list->bo);
+   vk_free(&device->vk.alloc, free_list);
+}

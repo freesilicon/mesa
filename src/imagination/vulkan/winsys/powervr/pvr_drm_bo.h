@@ -64,6 +64,10 @@ pvr_drm_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
                                      int fd,
                                      struct pvr_winsys_bo **const bo_out);
 void pvr_drm_winsys_buffer_destroy(struct pvr_winsys_bo *bo);
+void pvr_drm_winsys_bo_free_unquiesced_host(struct pvr_winsys *ws,
+                                            struct pvr_winsys_bo *bo,
+                                            struct pvr_winsys_vma *vma,
+                                            bool cpu_mapped);
 
 VkResult pvr_drm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
                                       int *const fd_out);

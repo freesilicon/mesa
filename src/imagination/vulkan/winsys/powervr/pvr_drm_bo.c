@@ -346,6 +346,60 @@ void pvr_drm_winsys_buffer_destroy(struct pvr_winsys_bo *bo)
    pvr_drm_buffer_release(drm_bo);
 }
 
+static void
+pvr_drm_buffer_release_unquiesced_host(struct pvr_drm_winsys_bo *drm_bo)
+{
+   struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(drm_bo->base.ws);
+
+   u_rwlock_rdlock(&drm_ws->dmabuf_bo_lock);
+
+   if (p_atomic_dec_return(&drm_bo->ref_count) == 0) {
+      simple_mtx_destroy(&drm_bo->base.map_mtx);
+      if (drm_bo->dmabuf_fd >= 0)
+         close(drm_bo->dmabuf_fd);
+      memset(drm_bo, 0, sizeof(*drm_bo));
+   }
+
+   u_rwlock_rdunlock(&drm_ws->dmabuf_bo_lock);
+}
+
+void pvr_drm_winsys_bo_free_unquiesced_host(struct pvr_winsys *ws,
+                                            struct pvr_winsys_bo *bo,
+                                            struct pvr_winsys_vma *vma,
+                                            bool cpu_mapped)
+{
+   bool release_map_ref = false;
+
+   if (bo && cpu_mapped) {
+      simple_mtx_lock(&bo->map_mtx);
+      if (bo->map_count > 0U && --bo->map_count == 0U && bo->map) {
+         dmabuf_cpu_sync(to_pvr_drm_winsys_bo(bo)->dmabuf_fd, false, true, true);
+         VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
+         munmap(bo->map, bo->size);
+         bo->map = NULL;
+         release_map_ref = true;
+      }
+      simple_mtx_unlock(&bo->map_mtx);
+   }
+
+   if (vma) {
+      struct pvr_winsys_bo *vma_bo = vma->bo;
+      vma->bo = NULL;
+      if (vma->heap)
+         p_atomic_dec(&vma->heap->ref_count);
+      vk_free(ws->alloc, to_pvr_drm_winsys_vma(vma));
+      if (vma_bo)
+         pvr_drm_buffer_release_unquiesced_host(to_pvr_drm_winsys_bo(vma_bo));
+   }
+
+   if (bo) {
+      struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
+      if (release_map_ref)
+         pvr_drm_buffer_release_unquiesced_host(drm_bo);
+      pvr_drm_buffer_release_unquiesced_host(drm_bo);
+   }
+}
+
 VkResult pvr_drm_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
                                       int *const fd_out)
 {

@@ -863,6 +863,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->instance = instance;
    device->pdevice = pdevice;
    device->ws = ws;
+   ws->vk_device = &device->vk;
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
 

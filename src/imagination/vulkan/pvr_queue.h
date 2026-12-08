@@ -15,6 +15,8 @@
 #define PVR_QUEUE_H
 
 #include "pvr_macros.h"
+#include "util/list.h"
+#include "util/simple_mtx.h"
 #include "vk_queue.h"
 
 #include "pvr_common.h"
@@ -40,6 +42,9 @@ struct pvr_queue {
     * completion and submit waits until cross-engine barriers are lowered.
     */
    struct vk_sync *volcanic_wait_sync;
+   struct list_head volcanic_inflight_bo_batches;
+   simple_mtx_t volcanic_inflight_mtx;
+   simple_mtx_t volcanic_submit_mtx;
    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
 };

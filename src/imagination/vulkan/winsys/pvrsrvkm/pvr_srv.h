@@ -31,7 +31,9 @@
 #include "pvr_srv_sync.h"
 #include "pvr_srv_sync_prim.h"
 #include "pvr_winsys.h"
+#include "util/list.h"
 #include "util/macros.h"
+#include "util/simple_mtx.h"
 #include "util/vma.h"
 
 /*******************************************
@@ -100,8 +102,10 @@ struct pvr_srv_winsys {
 
    const struct pvr_srv_abi *abi;
 
+   simple_mtx_t presignaled_sync_mtx;
    struct pvr_device *presignaled_sync_device;
    struct pvr_srv_sync *presignaled_sync;
+   struct list_head retained_umq_slots;
 
    struct pvr_device_info dev_info;
 
@@ -148,5 +152,7 @@ struct pvr_srv_winsys {
 
 VkResult pvr_srv_sync_get_presignaled_sync(struct pvr_device *device,
                                            struct pvr_srv_sync **out_sync);
+
+uint64_t pvr_srv_kick_retry_deadline_ns(void);
 
 #endif /* PVR_SRV_H */

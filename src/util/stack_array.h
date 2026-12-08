@@ -21,6 +21,7 @@
  * IN THE SOFTWARE.
  */
 
+#include <stdint.h>
 #include <stdlib.h>
 
 #ifndef UTIL_STACK_ARRAY_H
@@ -37,7 +38,9 @@
 #define STACK_ARRAY(type, name, size) \
    type _stack_##name[STACK_ARRAY_SIZE]; \
    type *const name = \
-     ((size) <= STACK_ARRAY_SIZE ? _stack_##name : (type *)malloc((size) * sizeof(type)))
+     ((size) <= STACK_ARRAY_SIZE ? _stack_##name : \
+      ((size_t)(size) <= SIZE_MAX / sizeof(type) ? \
+       (type *)malloc((size_t)(size) * sizeof(type)) : NULL))
 
 #define STACK_ARRAY_FINISH(name) \
    if (name != _stack_##name) free(name)

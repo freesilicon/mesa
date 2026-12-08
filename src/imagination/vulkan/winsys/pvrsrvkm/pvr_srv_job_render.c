@@ -319,8 +319,11 @@ void pvr_srv_winsys_render_ctx_destroy(struct pvr_winsys_render_ctx *ctx)
       to_pvr_srv_winsys_render_ctx(ctx);
 
    if (srv_ctx->handle) {
-      pvr_srv_rgx_destroy_render_context(srv_ws->base.render_fd,
-                                         srv_ctx->handle);
+      VkResult destroy_res =
+         pvr_srv_rgx_destroy_render_context(srv_ws->base.render_fd,
+                                            srv_ctx->handle);
+      if (destroy_res != VK_SUCCESS)
+         srv_ws->base.compute_teardown_unquiesced = true;
    }
    if (srv_ctx->timeline_frag >= 0)
       close(srv_ctx->timeline_frag);

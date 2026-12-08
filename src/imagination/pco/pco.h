@@ -15,9 +15,16 @@
 
 #include "compiler/nir/nir.h"
 #include "pvr_device_info.h"
+#include "util/u_math.h"
 
 /* Defines. */
 #define PCO_REG_UNUSED (~0U)
+#define PCO_GLOBAL_SHMEM_STRIDE_ALIGN 16U
+
+static inline uint32_t pco_global_shmem_stride(uint32_t shared_size)
+{
+   return ALIGN_POT(shared_size, PCO_GLOBAL_SHMEM_STRIDE_ALIGN);
+}
 
 /* Driver-specific forward-declarations. */
 struct pvr_device_runtime_info;

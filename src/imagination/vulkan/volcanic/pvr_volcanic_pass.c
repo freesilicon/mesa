@@ -248,6 +248,32 @@ void pvr_volcanic_render_target_dataset_destroy(
    vk_free(&device->vk.alloc, rt_dataset);
 }
 
+void pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
+   struct pvr_rt_dataset *rt_dataset)
+{
+   if (!rt_dataset || !p_atomic_dec_zero(&rt_dataset->ref_count))
+      return;
+
+   struct pvr_device *device = rt_dataset->device;
+
+   if (rt_dataset->ws_rt_dataset)
+      vk_free(device->ws->alloc, rt_dataset->ws_rt_dataset);
+   if (rt_dataset->rgn_headers_bo)
+      pvr_bo_free_unquiesced_host(device, rt_dataset->rgn_headers_bo);
+   if (rt_dataset->mlist_bo)
+      pvr_bo_free_unquiesced_host(device, rt_dataset->mlist_bo);
+   if (rt_dataset->mta_bo)
+      pvr_bo_free_unquiesced_host(device, rt_dataset->mta_bo);
+   if (rt_dataset->tpc_bo)
+      pvr_bo_free_unquiesced_host(device, rt_dataset->tpc_bo);
+   if (rt_dataset->vheap_rtc_bo)
+      pvr_bo_free_unquiesced_host(device, rt_dataset->vheap_rtc_bo);
+   if (rt_dataset->local_free_list)
+      pvr_free_list_destroy_unquiesced_host(rt_dataset->local_free_list);
+
+   vk_free(&device->vk.alloc, rt_dataset);
+}
+
 VkResult pvr_volcanic_render_target_dataset_create(
    struct pvr_device *device,
    uint32_t width,

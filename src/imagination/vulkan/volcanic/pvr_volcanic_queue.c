@@ -5,11 +5,13 @@
  */
 
 #include <assert.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "hwdef/pvr_hw_utils.h"
@@ -27,6 +29,10 @@
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/macros.h"
+#include "util/os_time.h"
+#include "util/u_debug.h"
+#include "util/u_dynarray.h"
+#include "util/u_math.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_log.h"
@@ -35,6 +41,15 @@
 #include "vk_util.h"
 
 #include "util/u_atomic.h"
+#include "util/u_thread.h"
+
+struct pvr_volcanic_submit_scope {
+   struct pvr_queue *queue;
+   bool accepted;
+};
+
+static thread_local struct pvr_volcanic_submit_scope *
+   pvr_volcanic_submit_scope_tls = NULL;
 
 static bool
 pvr_volcanic_dump_rgn_enabled(void)
@@ -116,8 +131,16 @@ void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx)
    if (ctx->ws_ctx)
       ctx->device->ws->ops->compute_ctx_destroy(ctx->ws_ctx);
 
-   if (ctx->context_state_bo)
-      pvr_bo_free(ctx->device, ctx->context_state_bo);
+   if (ctx->context_state_bo) {
+      if (ctx->device->ws->compute_teardown_unquiesced) {
+         simple_mtx_lock(&ctx->device->rs_mtx);
+         list_addtail(&ctx->context_state_bo->link,
+                      &ctx->device->volcanic_deferred_bos);
+         simple_mtx_unlock(&ctx->device->rs_mtx);
+      } else {
+         pvr_bo_free(ctx->device, ctx->context_state_bo);
+      }
+   }
 
    vk_free(&ctx->device->vk.alloc, ctx);
 }
@@ -229,14 +252,31 @@ void pvr_volcanic_render_ctx_destroy(struct pvr_volcanic_render_ctx *ctx)
    if (ctx->ws_ctx)
       ctx->device->ws->ops->render_ctx_destroy(ctx->ws_ctx);
 
-   if (ctx->context_state_3d_bo)
-      pvr_bo_free(ctx->device, ctx->context_state_3d_bo);
-   if (ctx->geom_state_bo)
-      pvr_bo_free(ctx->device, ctx->geom_state_bo);
-   if (ctx->vdm_state_bo)
-      pvr_bo_free(ctx->device, ctx->vdm_state_bo);
-   if (ctx->vdm_callstack_bo)
-      pvr_bo_free(ctx->device, ctx->vdm_callstack_bo);
+   const bool unquiesced = ctx->device->ws->compute_teardown_unquiesced;
+   if (ctx->context_state_3d_bo) {
+      if (unquiesced)
+         pvr_bo_free_unquiesced_host(ctx->device, ctx->context_state_3d_bo);
+      else
+         pvr_bo_free(ctx->device, ctx->context_state_3d_bo);
+   }
+   if (ctx->geom_state_bo) {
+      if (unquiesced)
+         pvr_bo_free_unquiesced_host(ctx->device, ctx->geom_state_bo);
+      else
+         pvr_bo_free(ctx->device, ctx->geom_state_bo);
+   }
+   if (ctx->vdm_state_bo) {
+      if (unquiesced)
+         pvr_bo_free_unquiesced_host(ctx->device, ctx->vdm_state_bo);
+      else
+         pvr_bo_free(ctx->device, ctx->vdm_state_bo);
+   }
+   if (ctx->vdm_callstack_bo) {
+      if (unquiesced)
+         pvr_bo_free_unquiesced_host(ctx->device, ctx->vdm_callstack_bo);
+      else
+         pvr_bo_free(ctx->device, ctx->vdm_callstack_bo);
+   }
 
    vk_free(&ctx->device->vk.alloc, ctx);
 }
@@ -315,6 +355,560 @@ static void pvr_volcanic_dump_compute_stream(const struct pvr_csb *csb)
    }
 }
 
+static VkResult pvr_volcanic_process_queue_waits(
+   struct pvr_queue *queue,
+   struct vk_sync_wait *waits,
+   uint32_t wait_count);
+
+struct pvr_volcanic_shmem_slot {
+   struct list_head link;
+   struct pvr_bo *bo;
+   size_t size;
+   int sync_fd;
+   struct list_head transient_bos;
+   struct list_head transient_suballoc_bos;
+};
+
+static void
+pvr_volcanic_shmem_slot_free_transients(struct pvr_device *device,
+                                        struct pvr_volcanic_shmem_slot *slot)
+{
+   list_for_each_entry_safe (struct pvr_bo, bo, &slot->transient_bos, link) {
+      list_del(&bo->link);
+      pvr_bo_free(device, bo);
+   }
+   list_for_each_entry_safe (struct pvr_suballoc_bo,
+                             sbo,
+                             &slot->transient_suballoc_bos,
+                             link) {
+      list_del(&sbo->link);
+      pvr_bo_suballoc_free(sbo);
+   }
+}
+
+static void
+pvr_volcanic_shmem_slot_destroy(struct pvr_device *device,
+                                struct pvr_volcanic_shmem_slot *slot)
+{
+   if (slot->sync_fd >= 0)
+      close(slot->sync_fd);
+   pvr_volcanic_shmem_slot_free_transients(device, slot);
+   if (slot->bo)
+      pvr_bo_free(device, slot->bo);
+   vk_free(&device->vk.alloc, slot);
+}
+
+static inline void pvr_volcanic_mark_unquiesced_loss(struct pvr_device *device)
+{
+   p_atomic_set(&device->volcanic_unquiesced_loss, 1);
+   p_atomic_set(&device->ws->device_lost, 1);
+}
+
+void pvr_volcanic_shmem_pool_fini(struct pvr_device *device)
+{
+   for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++) {
+      list_for_each_entry (struct pvr_volcanic_shmem_slot,
+                           slot,
+                           &device->compute_shmem_inflight_slots[q],
+                           link) {
+         if (slot->sync_fd < 0 || pvr_sync_fd_poll_ready(slot->sync_fd) <= 0) {
+            pvr_volcanic_mark_unquiesced_loss(device);
+            device->ws->compute_teardown_unquiesced = true;
+         }
+      }
+   }
+   list_for_each_entry (struct pvr_volcanic_shmem_slot,
+                        slot,
+                        &device->compute_shmem_pinned_slots,
+                        link) {
+      if (slot->sync_fd < 0 || pvr_sync_fd_poll_ready(slot->sync_fd) <= 0) {
+         pvr_volcanic_mark_unquiesced_loss(device);
+         device->ws->compute_teardown_unquiesced = true;
+      }
+   }
+
+   if (device->ws->compute_teardown_unquiesced) {
+      list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                                slot,
+                                &device->compute_shmem_idle_slots,
+                                link) {
+         list_del(&slot->link);
+         if (slot->sync_fd >= 0) {
+            close(slot->sync_fd);
+            slot->sync_fd = -1;
+         }
+         list_addtail(&slot->link, &device->compute_shmem_pinned_slots);
+      }
+      for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++) {
+         list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                                   slot,
+                                   &device->compute_shmem_inflight_slots[q],
+                                   link) {
+            list_del(&slot->link);
+            if (slot->sync_fd >= 0) {
+               close(slot->sync_fd);
+               slot->sync_fd = -1;
+            }
+            list_addtail(&slot->link, &device->compute_shmem_pinned_slots);
+         }
+      }
+      list_for_each_entry (struct pvr_volcanic_shmem_slot,
+                           slot,
+                           &device->compute_shmem_pinned_slots,
+                           link) {
+         if (slot->sync_fd >= 0) {
+            close(slot->sync_fd);
+            slot->sync_fd = -1;
+         }
+      }
+      device->compute_shmem_idle_count = 0U;
+      return;
+   }
+
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &device->compute_shmem_idle_slots,
+                             link) {
+      list_del(&slot->link);
+      pvr_volcanic_shmem_slot_destroy(device, slot);
+   }
+   for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++) {
+      list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                                slot,
+                                &device->compute_shmem_inflight_slots[q],
+                                link) {
+         list_del(&slot->link);
+         pvr_volcanic_shmem_slot_destroy(device, slot);
+      }
+   }
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &device->compute_shmem_pinned_slots,
+                             link) {
+      list_del(&slot->link);
+      pvr_volcanic_shmem_slot_destroy(device, slot);
+   }
+   device->compute_shmem_idle_count = 0U;
+}
+
+void pvr_volcanic_shmem_pool_free_unquiesced_host(struct pvr_device *device)
+{
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &device->compute_shmem_pinned_slots,
+                             link) {
+      if (slot->sync_fd >= 0) {
+         close(slot->sync_fd);
+         slot->sync_fd = -1;
+      }
+      list_for_each_entry_safe (struct pvr_bo, bo, &slot->transient_bos, link) {
+         list_del(&bo->link);
+         pvr_bo_free_unquiesced_host(device, bo);
+      }
+      list_for_each_entry_safe (struct pvr_suballoc_bo,
+                                sbo,
+                                &slot->transient_suballoc_bos,
+                                link) {
+         list_del(&sbo->link);
+         pvr_bo_free_unquiesced_host(device, sbo->bo);
+         vk_free(&device->vk.alloc, sbo);
+      }
+      if (slot->bo)
+         pvr_bo_free_unquiesced_host(device, slot->bo);
+      list_del(&slot->link);
+      vk_free(&device->vk.alloc, slot);
+   }
+}
+
+static void
+pvr_volcanic_shmem_slot_release_idle(struct pvr_device *device,
+                                     struct pvr_volcanic_shmem_slot *slot)
+{
+   if (slot->sync_fd >= 0) {
+      close(slot->sync_fd);
+      slot->sync_fd = -1;
+   }
+   pvr_volcanic_shmem_slot_free_transients(device, slot);
+
+   bool destroy_now = false;
+   simple_mtx_lock(&device->compute_shmem_pool_mtx);
+   if (device->compute_shmem_idle_count < 4U) {
+      list_addtail(&slot->link, &device->compute_shmem_idle_slots);
+      device->compute_shmem_idle_count++;
+   } else {
+      destroy_now = true;
+   }
+   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
+   if (destroy_now)
+      pvr_volcanic_shmem_slot_destroy(device, slot);
+}
+
+static VkResult
+pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
+                                size_t required_size,
+                                struct pvr_volcanic_shmem_slot **slot_out)
+{
+   struct list_head to_retire;
+   struct list_head to_destroy;
+   struct pvr_volcanic_shmem_slot *chosen = NULL;
+   bool fence_error = false;
+
+   list_inithead(&to_retire);
+   list_inithead(&to_destroy);
+
+   simple_mtx_lock(&device->compute_shmem_pool_mtx);
+   for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++) {
+      list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                                slot,
+                                &device->compute_shmem_inflight_slots[q],
+                                link) {
+         if (slot->sync_fd >= 0) {
+            int poll_ret = pvr_sync_fd_poll_ready(slot->sync_fd);
+            if (poll_ret <= 0) {
+               if (poll_ret == 0)
+                  break;
+               close(slot->sync_fd);
+               slot->sync_fd = -1;
+               list_del(&slot->link);
+               list_addtail(&slot->link, &device->compute_shmem_pinned_slots);
+               fence_error = true;
+               break;
+            }
+            close(slot->sync_fd);
+            slot->sync_fd = -1;
+         }
+         list_del(&slot->link);
+         list_addtail(&slot->link, &to_retire);
+      }
+   }
+   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &to_retire,
+                             link) {
+      pvr_volcanic_shmem_slot_free_transients(device, slot);
+   }
+
+   simple_mtx_lock(&device->compute_shmem_pool_mtx);
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &to_retire,
+                             link) {
+      list_del(&slot->link);
+      list_addtail(&slot->link, &device->compute_shmem_idle_slots);
+      device->compute_shmem_idle_count++;
+   }
+
+   if (fence_error) {
+      simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+      pvr_volcanic_mark_unquiesced_loss(device);
+      return vk_device_set_lost(&device->vk,
+                                "compute shared-memory slot fence error");
+   }
+
+   list_for_each_entry (struct pvr_volcanic_shmem_slot,
+                        slot,
+                        &device->compute_shmem_idle_slots,
+                        link) {
+      if (slot->size >= required_size &&
+          (!chosen || slot->size < chosen->size)) {
+         chosen = slot;
+      }
+   }
+   if (chosen) {
+      list_del(&chosen->link);
+      device->compute_shmem_idle_count--;
+   }
+
+   while (device->compute_shmem_idle_count > 4U) {
+      struct pvr_volcanic_shmem_slot *evict = list_first_entry(
+         &device->compute_shmem_idle_slots, struct pvr_volcanic_shmem_slot, link);
+      list_del(&evict->link);
+      device->compute_shmem_idle_count--;
+      list_addtail(&evict->link, &to_destroy);
+   }
+   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                             slot,
+                             &to_destroy,
+                             link) {
+      list_del(&slot->link);
+      pvr_volcanic_shmem_slot_destroy(device, slot);
+   }
+
+   if (!chosen) {
+      const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+      const uint32_t num_clusters =
+         MAX2(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U), 6U);
+      const size_t max_cached = (size_t)(num_clusters * 128U) * (32U * 1024U);
+      size_t alloc_size = MAX2((size_t)util_next_power_of_two64(required_size),
+                               (size_t)(64U * 1024U));
+      if (required_size <= max_cached && alloc_size > max_cached)
+         alloc_size = max_cached;
+
+      chosen = vk_zalloc(&device->vk.alloc,
+                         sizeof(*chosen),
+                         8U,
+                         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!chosen)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      chosen->sync_fd = -1;
+      chosen->size = alloc_size;
+      list_inithead(&chosen->transient_bos);
+      list_inithead(&chosen->transient_suballoc_bos);
+
+      VkResult res = pvr_bo_alloc(device,
+                                  device->heaps.general_heap,
+                                  alloc_size,
+                                  128U,
+                                  0U,
+                                  &chosen->bo);
+      if (res != VK_SUCCESS || !chosen->bo) {
+         pvr_volcanic_shmem_slot_destroy(device, chosen);
+         return res != VK_SUCCESS ? res : vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+   }
+
+   *slot_out = chosen;
+   return VK_SUCCESS;
+}
+
+static VkResult
+pvr_volcanic_clone_shmem_sub_cmd(struct pvr_device *device,
+                                 const struct pvr_volcanic_sub_cmd *sub_cmd,
+                                 struct pvr_volcanic_shmem_slot *slot,
+                                 uint64_t shmem_va,
+                                 pvr_dev_addr_t *ctrl_stream_base_out)
+{
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   const uint32_t csb_bo_count = list_length(&sub_cmd->control_stream.pvr_bo_list);
+   const uint32_t patch_count =
+      util_dynarray_num_elements(&sub_cmd->shmem_patches,
+                                 struct pvr_volcanic_shmem_patch);
+
+   if (csb_bo_count == 0U || patch_count == 0U) {
+      *ctrl_stream_base_out = pvr_csb_get_start_address(&sub_cmd->control_stream);
+      return VK_SUCCESS;
+   }
+
+   struct pvr_bo *orig_inline[16];
+   struct pvr_bo *cloned_inline[16];
+   struct pvr_bo **orig_bos = orig_inline;
+   struct pvr_bo **cloned_bos = cloned_inline;
+   if (csb_bo_count > ARRAY_SIZE(orig_inline)) {
+      orig_bos = vk_alloc(&device->vk.alloc,
+                          csb_bo_count * sizeof(*orig_bos),
+                          8U,
+                          VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      cloned_bos = vk_alloc(&device->vk.alloc,
+                            csb_bo_count * sizeof(*cloned_bos),
+                            8U,
+                            VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      if (!orig_bos || !cloned_bos) {
+         if (orig_bos && orig_bos != orig_inline)
+            vk_free(&device->vk.alloc, orig_bos);
+         if (cloned_bos && cloned_bos != cloned_inline)
+            vk_free(&device->vk.alloc, cloned_bos);
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   VkResult result = VK_SUCCESS;
+   uint32_t idx = 0U;
+   list_for_each_entry (struct pvr_bo, orig_bo, &sub_cmd->control_stream.pvr_bo_list, link) {
+      orig_bos[idx] = orig_bo;
+      struct pvr_bo *cloned_bo = NULL;
+      result = pvr_bo_alloc(device,
+                            device->heaps.general_heap,
+                            orig_bo->bo->size,
+                            cache_line_size,
+                            PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                            &cloned_bo);
+      if (result != VK_SUCCESS || !cloned_bo) {
+         if (result == VK_SUCCESS)
+            result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto out_free_arrays;
+      }
+      memcpy(cloned_bo->bo->map, orig_bo->bo->map, orig_bo->bo->size);
+      list_addtail(&cloned_bo->link, &slot->transient_bos);
+      cloned_bos[idx] = cloned_bo;
+      idx++;
+   }
+
+   for (uint32_t i = 0U; i + 1U < csb_bo_count; i++) {
+      uint32_t expected_link[2];
+      uint32_t new_link[2];
+      pvr_volcanic_pack_cdm_stream_link(orig_bos[i + 1U]->vma->dev_addr, expected_link);
+      pvr_volcanic_pack_cdm_stream_link(cloned_bos[i + 1U]->vma->dev_addr, new_link);
+
+      uint32_t *words = (uint32_t *)cloned_bos[i]->bo->map;
+      const uint32_t limit = cloned_bos[i]->bo->size / sizeof(uint32_t);
+      bool found = false;
+      for (uint32_t off = 0U; off + 2U <= limit; off += 8U) {
+         if (words[off] == expected_link[0] &&
+             words[off + 1U] == expected_link[1]) {
+            words[off] = new_link[0];
+            words[off + 1U] = new_link[1];
+            found = true;
+            break;
+         }
+      }
+      if (!found) {
+         result = vk_error(device, VK_ERROR_DEVICE_LOST);
+         goto out_free_arrays;
+      }
+   }
+
+   uint64_t total_sh_bytes = 0ULL;
+   uint64_t total_pds_bytes = 0ULL;
+   util_dynarray_foreach (&sub_cmd->shmem_patches,
+                          struct pvr_volcanic_shmem_patch,
+                          patch) {
+      const uint64_t sh_bytes =
+         ALIGN_POT((uint64_t)patch->sh_dwords * sizeof(uint32_t), 16ULL);
+      const uint64_t chunks =
+         DIV_ROUND_UP(patch->sh_dwords, MAX2(patch->doutd_chunk_limit, 1U));
+      const uint64_t pds_data_bytes = chunks * 16ULL;
+      const uint64_t pds_code_bytes =
+         ALIGN_POT((chunks + 1ULL) * sizeof(uint32_t), 16ULL);
+      if (total_sh_bytes > UINT32_MAX - sh_bytes ||
+          pds_data_bytes > UINT32_MAX - pds_code_bytes ||
+          total_pds_bytes > UINT32_MAX - (pds_data_bytes + pds_code_bytes)) {
+         result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto out_free_arrays;
+      }
+      total_sh_bytes += sh_bytes;
+      total_pds_bytes += pds_data_bytes + pds_code_bytes;
+   }
+
+   struct pvr_bo *sh_copy_bo = NULL;
+   result = pvr_bo_alloc(device,
+                         device->heaps.general_heap,
+                         MAX2(total_sh_bytes, 64ULL),
+                         128U,
+                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                         &sh_copy_bo);
+   if (result != VK_SUCCESS || !sh_copy_bo) {
+      if (result == VK_SUCCESS)
+         result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      goto out_free_arrays;
+   }
+   list_addtail(&sh_copy_bo->link, &slot->transient_bos);
+
+   struct pvr_suballoc_bo *pds_sbo = NULL;
+   result = pvr_bo_suballoc(&device->suballoc_pds,
+                            (uint32_t)MAX2(total_pds_bytes, 16ULL),
+                            16U,
+                            false,
+                            &pds_sbo);
+   if (result != VK_SUCCESS || !pds_sbo) {
+      if (result == VK_SUCCESS)
+         result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      goto out_free_arrays;
+   }
+   list_addtail(&pds_sbo->link, &slot->transient_suballoc_bos);
+
+   uint8_t *sh_copy_base = (uint8_t *)sh_copy_bo->bo->map;
+   uint8_t *pds_base = (uint8_t *)pvr_bo_suballoc_get_map_addr(pds_sbo);
+   const uint64_t pds_base_offset =
+      pds_sbo->dev_addr.addr - device->heaps.pds_heap->base_addr.addr;
+
+   uint64_t sh_byte_off = 0ULL;
+   uint64_t pds_byte_off = 0ULL;
+   util_dynarray_foreach (&sub_cmd->shmem_patches,
+                          struct pvr_volcanic_shmem_patch,
+                          patch) {
+      struct pvr_bo *target_csb = NULL;
+      for (uint32_t c = 0U; c < csb_bo_count; c++) {
+         if (orig_bos[c] == patch->csb_bo) {
+            target_csb = cloned_bos[c];
+            break;
+         }
+      }
+      if (!target_csb ||
+          patch->csb_kernel_dword_off + 8U >
+             target_csb->bo->size / sizeof(uint32_t)) {
+         result = vk_error(device, VK_ERROR_DEVICE_LOST);
+         goto out_free_arrays;
+      }
+
+      uint32_t *sh_dst = (uint32_t *)(sh_copy_base + sh_byte_off);
+      const pvr_dev_addr_t sh_dst_va =
+         PVR_DEV_ADDR_OFFSET(sh_copy_bo->vma->dev_addr, sh_byte_off);
+      memcpy(sh_dst, patch->sh_img, (size_t)patch->sh_dwords * sizeof(uint32_t));
+      if (patch->sh_start + 2U <= patch->sh_dwords) {
+         sh_dst[patch->sh_start + 0U] = (uint32_t)(shmem_va & 0xffffffffULL);
+         sh_dst[patch->sh_start + 1U] = (uint32_t)(shmem_va >> 32);
+      }
+
+      uint32_t *pds_dw = (uint32_t *)(pds_base + pds_byte_off);
+      const uint32_t limit = MAX2(patch->doutd_chunk_limit, 1U);
+      const uint32_t chunks = DIV_ROUND_UP(patch->sh_dwords, limit);
+      const uint64_t data_bytes = (uint64_t)chunks * 16ULL;
+      const uint64_t code_bytes =
+         ALIGN_POT(((uint64_t)chunks + 1ULL) * sizeof(uint32_t), 16ULL);
+      uint32_t *code_dw = (uint32_t *)(pds_base + pds_byte_off + data_bytes);
+      memset(code_dw, 0, code_bytes);
+
+      uint32_t chunk_idx = 0U;
+      for (uint32_t off = 0U; off < patch->sh_dwords; off += limit, chunk_idx++) {
+         const uint32_t chunk_dw = MIN2(limit, patch->sh_dwords - off);
+         const bool is_last = (off + chunk_dw >= patch->sh_dwords);
+         const pvr_dev_addr_t chunk_addr =
+            PVR_DEV_ADDR_OFFSET(sh_dst_va, (uint64_t)off * sizeof(uint32_t));
+         uint64_t doutd_src0 = 0U;
+         uint32_t doutd_src1 = 0U;
+         pvr_volcanic_pack_pds_doutd_dma(off,
+                                         chunk_dw,
+                                         chunk_addr,
+                                         VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+                                         is_last,
+                                         &doutd_src0,
+                                         &doutd_src1);
+         pds_dw[chunk_idx * 4U + 0U] = (uint32_t)(doutd_src0 & 0xffffffffULL);
+         pds_dw[chunk_idx * 4U + 1U] = (uint32_t)(doutd_src0 >> 32);
+         pds_dw[chunk_idx * 4U + 2U] = doutd_src1;
+         pds_dw[chunk_idx * 4U + 3U] = 0U;
+         code_dw[chunk_idx] = pvr_volcanic_pack_pds_inst_doutd(
+            false, is_last, chunk_idx * 2U, chunk_idx * 4U + 2U);
+      }
+      code_dw[chunk_idx] = pvr_volcanic_pack_pds_inst_halt(false);
+
+      uint32_t *kwords =
+         (uint32_t *)target_csb->bo->map + patch->csb_kernel_dword_off;
+      const pvr_dev_addr_t new_data_addr =
+         PVR_DEV_ADDR(pds_base_offset + pds_byte_off);
+      const pvr_dev_addr_t new_code_addr =
+         PVR_DEV_ADDR(pds_base_offset + pds_byte_off + data_bytes);
+      pvr_csb_pack (&kwords[1], CDMCTRL_KERNEL1, k1) {
+         k1.data_addr = new_data_addr;
+         k1.sd_type = patch->sd_type;
+         k1.usc_common_shared = patch->usc_common_shared;
+      }
+      pvr_csb_pack (&kwords[2], CDMCTRL_KERNEL2, k2) {
+         k2.code_addr = new_code_addr;
+      }
+
+      sh_byte_off +=
+         ALIGN_POT((uint64_t)patch->sh_dwords * sizeof(uint32_t), 16ULL);
+      pds_byte_off += data_bytes + code_bytes;
+   }
+
+   *ctrl_stream_base_out = cloned_bos[0]->vma->dev_addr;
+
+out_free_arrays:
+   if (orig_bos != orig_inline)
+      vk_free(&device->vk.alloc, orig_bos);
+   if (cloned_bos != cloned_inline)
+      vk_free(&device->vk.alloc, cloned_bos);
+   return result;
+}
+
 static VkResult pvr_volcanic_submit_compute_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -324,16 +918,63 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
    struct pvr_volcanic_compute_ctx *compute_ctx =
       (struct pvr_volcanic_compute_ctx *)queue->compute_ctx;
    struct pvr_winsys_compute_submit_info submit_info = { 0 };
+   struct pvr_volcanic_shmem_slot *shmem_slot = NULL;
    struct vk_sync *signal_sync = NULL;
    VkResult result;
 
    if (pvr_csb_is_empty(&sub_cmd->control_stream))
       return VK_SUCCESS;
 
+   result = vk_sync_create(&device->vk,
+                           &device->pdevice->ws->syncobj_type,
+                           0U,
+                           0UL,
+                           &signal_sync);
+   if (result != VK_SUCCESS)
+      return result;
+
+   pvr_dev_addr_t ctrl_stream_base =
+      pvr_csb_get_start_address(&sub_cmd->control_stream);
+
+   if (sub_cmd->uses_global_shmem) {
+      result = pvr_volcanic_shmem_slot_acquire(device,
+                                               sub_cmd->global_shmem_size,
+                                               &shmem_slot);
+      if (result != VK_SUCCESS) {
+         vk_sync_destroy(&device->vk, signal_sync);
+         return result;
+      }
+
+      const uint64_t shmem_va = shmem_slot->bo->vma->dev_addr.addr;
+      if (sub_cmd->simultaneous_use) {
+         result = pvr_volcanic_clone_shmem_sub_cmd(device,
+                                                   sub_cmd,
+                                                   shmem_slot,
+                                                   shmem_va,
+                                                   &ctrl_stream_base);
+         if (result != VK_SUCCESS) {
+            pvr_volcanic_shmem_slot_release_idle(device, shmem_slot);
+            vk_sync_destroy(&device->vk, signal_sync);
+            return result;
+         }
+      } else {
+         util_dynarray_foreach (&sub_cmd->shmem_patches,
+                                struct pvr_volcanic_shmem_patch,
+                                patch) {
+            if (patch->sh_start + 2U <= patch->sh_dwords) {
+               patch->sh_img[patch->sh_start + 0U] =
+                  (uint32_t)(shmem_va & 0xffffffffULL);
+               patch->sh_img[patch->sh_start + 1U] =
+                  (uint32_t)(shmem_va >> 32);
+            }
+         }
+      }
+      pvr_cpu_to_device_barrier();
+   }
+
    struct pvr_volcanic_kmd_compute_stream_info kmd_info = {
       .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
-      .cdm_ctrl_stream_base =
-         pvr_csb_get_start_address(&sub_cmd->control_stream),
+      .cdm_ctrl_stream_base = ctrl_stream_base,
       .cdm_context_state_base =
          compute_ctx->context_state_bo->vma->dev_addr,
       /* Volcanic CDM: encode shared-register count in 64-dw blocks at
@@ -391,14 +1032,6 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
       pvr_volcanic_dump_compute_stream(&sub_cmd->control_stream);
    }
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &signal_sync);
-   if (result != VK_SUCCESS)
-      return result;
-
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM) &&
        device->compute_local_mem_spill_bo &&
        device->compute_local_mem_spill_bo->bo &&
@@ -416,8 +1049,46 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
                                             dev_info,
                                             signal_sync);
    if (result != VK_SUCCESS) {
+      if (shmem_slot) {
+         if (result == VK_ERROR_DEVICE_LOST) {
+            simple_mtx_lock(&device->compute_shmem_pool_mtx);
+            list_addtail(&shmem_slot->link, &device->compute_shmem_pinned_slots);
+            simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+         } else {
+            pvr_volcanic_shmem_slot_release_idle(device, shmem_slot);
+         }
+      }
       vk_sync_destroy(&device->vk, signal_sync);
       return result;
+   }
+
+   if (shmem_slot) {
+      int slot_fd = -1;
+      VkResult exp_res =
+         vk_sync_export_sync_file(&device->vk, signal_sync, &slot_fd);
+      if (exp_res == VK_SUCCESS && slot_fd >= 0) {
+         assert(queue->vk.index_in_family <
+                ARRAY_SIZE(device->compute_shmem_inflight_slots));
+         shmem_slot->sync_fd = slot_fd;
+         simple_mtx_lock(&device->compute_shmem_pool_mtx);
+         list_addtail(
+            &shmem_slot->link,
+            &device->compute_shmem_inflight_slots[queue->vk.index_in_family]);
+         simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+      } else {
+         /* Never block the caller after kick acceptance: pin the slot and
+          * advance queue order cleanly, then report terminal failure.
+          */
+         simple_mtx_lock(&device->compute_shmem_pool_mtx);
+         list_addtail(&shmem_slot->link, &device->compute_shmem_pinned_slots);
+         simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+         if (queue->volcanic_wait_sync)
+            vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
+         queue->volcanic_wait_sync = signal_sync;
+         return vk_device_set_lost(&device->vk,
+                                   "compute shmem slot sync export failed (%d)",
+                                   exp_res);
+      }
    }
 
    if (queue->volcanic_wait_sync)
@@ -873,21 +1544,491 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    return VK_SUCCESS;
 }
 
+static size_t pvr_volcanic_count_cmd_bos(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   bool *has_gpu_work_out)
+{
+   size_t bo_count = 0U;
+   bool has_gpu_work = false;
+
+   list_for_each_entry (struct pvr_volcanic_sub_cmd,
+                        sub_cmd,
+                        &cmd_buffer->sub_cmds,
+                        link) {
+      if ((sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+           !pvr_csb_is_empty(&sub_cmd->control_stream)) ||
+          (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+           (sub_cmd->draw_count > 0U || sub_cmd->color_clear_mask != 0U ||
+            sub_cmd->depth_clear || sub_cmd->stencil_clear))) {
+         has_gpu_work = true;
+      }
+      if (sub_cmd->control_stream.stream_type != PVR_CMD_STREAM_TYPE_INVALID &&
+          sub_cmd->control_stream.stream_type !=
+             PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
+         bo_count += list_length(&sub_cmd->control_stream.pvr_bo_list);
+      }
+   }
+
+   bo_count += list_length(&cmd_buffer->bo_list);
+   list_for_each_entry (struct pvr_suballoc_bo,
+                        sbo,
+                        &cmd_buffer->suballoc_bo_list,
+                        link) {
+      if (sbo->bo)
+         bo_count++;
+   }
+   bo_count += util_dynarray_num_elements(&cmd_buffer->compute_pipeline_bos,
+                                          struct pvr_bo *);
+
+   if (has_gpu_work_out)
+      *has_gpu_work_out = has_gpu_work;
+   return bo_count;
+}
+
+static void pvr_volcanic_append_cmd_bos(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_bo **dst,
+   uint32_t *idx_io)
+{
+   uint32_t idx = *idx_io;
+
+   list_for_each_entry (struct pvr_volcanic_sub_cmd,
+                        sub_cmd,
+                        &cmd_buffer->sub_cmds,
+                        link) {
+      if (sub_cmd->control_stream.stream_type != PVR_CMD_STREAM_TYPE_INVALID &&
+          sub_cmd->control_stream.stream_type !=
+             PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
+         list_for_each_entry (struct pvr_bo,
+                              bo,
+                              &sub_cmd->control_stream.pvr_bo_list,
+                              link) {
+            p_atomic_inc(&bo->ref_count);
+            dst[idx++] = bo;
+         }
+      }
+   }
+   list_for_each_entry (struct pvr_bo, bo, &cmd_buffer->bo_list, link) {
+      p_atomic_inc(&bo->ref_count);
+      dst[idx++] = bo;
+   }
+   list_for_each_entry (struct pvr_suballoc_bo,
+                        sbo,
+                        &cmd_buffer->suballoc_bo_list,
+                        link) {
+      if (sbo->bo) {
+         p_atomic_inc(&sbo->bo->ref_count);
+         dst[idx++] = sbo->bo;
+      }
+   }
+   util_dynarray_foreach (&cmd_buffer->compute_pipeline_bos,
+                          struct pvr_bo *,
+                          entry) {
+      if (*entry) {
+         p_atomic_inc(&(*entry)->ref_count);
+         dst[idx++] = *entry;
+      }
+   }
+
+   *idx_io = idx;
+}
+
+static size_t pvr_volcanic_count_cmd_rt_datasets(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer)
+{
+   size_t count = 0U;
+
+   list_for_each_entry (struct pvr_volcanic_sub_cmd,
+                        sub_cmd,
+                        &cmd_buffer->sub_cmds,
+                        link) {
+      if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+          sub_cmd->rt_dataset != NULL &&
+          (sub_cmd->draw_count > 0U || sub_cmd->color_clear_mask != 0U ||
+           sub_cmd->depth_clear || sub_cmd->stencil_clear)) {
+         count++;
+      }
+   }
+
+   return count;
+}
+
+static void pvr_volcanic_append_cmd_rt_datasets(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_rt_dataset **dst,
+   uint32_t *idx_io)
+{
+   uint32_t idx = *idx_io;
+
+   list_for_each_entry (struct pvr_volcanic_sub_cmd,
+                        sub_cmd,
+                        &cmd_buffer->sub_cmds,
+                        link) {
+      if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+          sub_cmd->rt_dataset != NULL &&
+          (sub_cmd->draw_count > 0U || sub_cmd->color_clear_mask != 0U ||
+           sub_cmd->depth_clear || sub_cmd->stencil_clear)) {
+         p_atomic_inc(&sub_cmd->rt_dataset->ref_count);
+         dst[idx++] = sub_cmd->rt_dataset;
+      }
+   }
+
+   *idx_io = idx;
+}
+
+static VkResult pvr_volcanic_alloc_cmd_bo_batch(
+   struct pvr_device *device,
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_volcanic_deferred_bo_batch **batch_out)
+{
+   *batch_out = NULL;
+
+   const size_t bo_count = pvr_volcanic_count_cmd_bos(cmd_buffer, NULL);
+   if (bo_count == 0U)
+      return VK_SUCCESS;
+
+   if (bo_count > UINT32_MAX ||
+       bo_count > (SIZE_MAX - sizeof(struct pvr_volcanic_deferred_bo_batch)) /
+                     sizeof(struct pvr_bo *)) {
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   struct pvr_volcanic_deferred_bo_batch *batch =
+      vk_alloc(&device->vk.alloc,
+               sizeof(*batch) + bo_count * sizeof(struct pvr_bo *),
+               8U,
+               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!batch)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   uint32_t idx = 0U;
+   pvr_volcanic_append_cmd_bos(cmd_buffer, batch->bos, &idx);
+   batch->sync_fd = -1;
+   batch->count = idx;
+   batch->rt_dataset_count = 0U;
+   batch->rt_datasets = NULL;
+   *batch_out = batch;
+   return VK_SUCCESS;
+}
+
+static VkResult pvr_volcanic_alloc_submit_bo_batch(
+   struct pvr_device *device,
+   const struct vk_queue_submit *submit,
+   struct pvr_volcanic_deferred_bo_batch **batch_out)
+{
+   *batch_out = NULL;
+
+   size_t total_bos = 0U;
+   size_t total_rt_datasets = 0U;
+   for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
+      struct pvr_volcanic_cmd_buffer *cmd_buffer =
+         container_of(submit->command_buffers[i],
+                      struct pvr_volcanic_cmd_buffer,
+                      vk);
+      bool has_gpu_work = false;
+      const size_t cb_bos =
+         pvr_volcanic_count_cmd_bos(cmd_buffer, &has_gpu_work);
+      const size_t cb_rt = pvr_volcanic_count_cmd_rt_datasets(cmd_buffer);
+      if (!has_gpu_work || (cb_bos == 0U && cb_rt == 0U))
+         continue;
+      if (cb_bos > UINT32_MAX - total_bos ||
+          cb_rt > UINT32_MAX - total_rt_datasets) {
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      total_bos += cb_bos;
+      total_rt_datasets += cb_rt;
+   }
+
+   if (total_bos == 0U && total_rt_datasets == 0U)
+      return VK_SUCCESS;
+
+   if (total_bos > SIZE_MAX - total_rt_datasets ||
+       (total_bos + total_rt_datasets) >
+          (SIZE_MAX - sizeof(struct pvr_volcanic_deferred_bo_batch)) /
+             sizeof(void *)) {
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   struct pvr_volcanic_deferred_bo_batch *batch =
+      vk_alloc(&device->vk.alloc,
+               sizeof(*batch) + (total_bos + total_rt_datasets) * sizeof(void *),
+               8U,
+               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!batch)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   uint32_t idx = 0U;
+   uint32_t rt_idx = 0U;
+   struct pvr_rt_dataset **rt_dst =
+      total_rt_datasets
+         ? (struct pvr_rt_dataset **)&batch->bos[total_bos]
+         : NULL;
+   for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
+      struct pvr_volcanic_cmd_buffer *cmd_buffer =
+         container_of(submit->command_buffers[i],
+                      struct pvr_volcanic_cmd_buffer,
+                      vk);
+      bool has_gpu_work = false;
+      const size_t cb_bos =
+         pvr_volcanic_count_cmd_bos(cmd_buffer, &has_gpu_work);
+      const size_t cb_rt = pvr_volcanic_count_cmd_rt_datasets(cmd_buffer);
+      if (!has_gpu_work || (cb_bos == 0U && cb_rt == 0U))
+         continue;
+      pvr_volcanic_append_cmd_bos(cmd_buffer, batch->bos, &idx);
+      if (rt_dst && cb_rt > 0U)
+         pvr_volcanic_append_cmd_rt_datasets(cmd_buffer, rt_dst, &rt_idx);
+   }
+   batch->sync_fd = -1;
+   batch->count = idx;
+   batch->rt_dataset_count = rt_idx;
+   batch->rt_datasets = rt_dst;
+   *batch_out = batch;
+   return VK_SUCCESS;
+}
+
+static void pvr_volcanic_free_cmd_bo_batch(
+   struct pvr_device *device,
+   struct pvr_volcanic_deferred_bo_batch *batch)
+{
+   if (!batch)
+      return;
+
+   if (batch->sync_fd >= 0) {
+      close(batch->sync_fd);
+      batch->sync_fd = -1;
+   }
+   for (uint32_t i = 0U; i < batch->count; i++)
+      pvr_bo_free(device, batch->bos[i]);
+   for (uint32_t i = 0U; i < batch->rt_dataset_count; i++)
+      pvr_volcanic_render_target_dataset_destroy(batch->rt_datasets[i]);
+   vk_free(&device->vk.alloc, batch);
+}
+
+static void pvr_volcanic_retain_cmd_bo_batch(
+   struct pvr_device *device,
+   struct pvr_volcanic_deferred_bo_batch *batch)
+{
+   pvr_volcanic_mark_unquiesced_loss(device);
+   if (batch->sync_fd >= 0) {
+      close(batch->sync_fd);
+      batch->sync_fd = -1;
+   }
+   simple_mtx_lock(&device->rs_mtx);
+   list_addtail(&batch->link, &device->volcanic_deferred_bo_batches);
+   simple_mtx_unlock(&device->rs_mtx);
+}
+
+static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
+                                                     struct pvr_queue *queue)
+{
+   struct list_head completed;
+   struct list_head lost_batches;
+   bool lost = false;
+
+   list_inithead(&completed);
+   list_inithead(&lost_batches);
+
+   simple_mtx_lock(&queue->volcanic_inflight_mtx);
+   list_for_each_entry_safe (struct pvr_volcanic_deferred_bo_batch,
+                             batch,
+                             &queue->volcanic_inflight_bo_batches,
+                             link) {
+      if (batch->sync_fd < 0) {
+         list_del(&batch->link);
+         list_addtail(&batch->link, &lost_batches);
+         lost = true;
+         continue;
+      }
+
+      const int poll_ret = pvr_sync_fd_poll_ready(batch->sync_fd);
+      if (poll_ret == 0)
+         break;
+
+      list_del(&batch->link);
+      close(batch->sync_fd);
+      batch->sync_fd = -1;
+      if (poll_ret < 0) {
+         list_addtail(&batch->link, &lost_batches);
+         lost = true;
+         break;
+      }
+
+      list_addtail(&batch->link, &completed);
+   }
+   simple_mtx_unlock(&queue->volcanic_inflight_mtx);
+
+   list_for_each_entry_safe (struct pvr_volcanic_deferred_bo_batch,
+                             batch,
+                             &completed,
+                             link) {
+      list_del(&batch->link);
+      pvr_volcanic_free_cmd_bo_batch(device, batch);
+   }
+
+   if (!list_is_empty(&lost_batches)) {
+      pvr_volcanic_mark_unquiesced_loss(device);
+      simple_mtx_lock(&device->rs_mtx);
+      list_splicetail(&lost_batches, &device->volcanic_deferred_bo_batches);
+      simple_mtx_unlock(&device->rs_mtx);
+   }
+
+   if (lost) {
+      return vk_device_set_lost(&device->vk,
+                                "inflight command batch fence error");
+   }
+
+   return VK_SUCCESS;
+}
+
+VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device)
+{
+   struct pvr_device *device = container_of(vk_device, struct pvr_device, vk);
+
+   if (vk_device_is_lost_no_report(vk_device))
+      return VK_ERROR_DEVICE_LOST;
+
+   if (p_atomic_read(&device->volcanic_unquiesced_loss) ||
+       p_atomic_read(&device->ws->device_lost)) {
+      pvr_volcanic_mark_unquiesced_loss(device);
+      return vk_device_set_lost(vk_device, "Volcanic device lost");
+   }
+
+   simple_mtx_lock(&device->compute_shmem_pool_mtx);
+   for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++) {
+      list_for_each_entry (struct pvr_volcanic_shmem_slot,
+                           slot,
+                           &device->compute_shmem_inflight_slots[q],
+                           link) {
+         if (slot->sync_fd >= 0) {
+            int poll_ret = pvr_sync_fd_poll_ready(slot->sync_fd);
+            if (poll_ret == 0)
+               break;
+            if (poll_ret < 0) {
+               simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+               pvr_volcanic_mark_unquiesced_loss(device);
+               return vk_device_set_lost(vk_device,
+                                         "compute shared-memory slot fence error");
+            }
+         }
+      }
+   }
+   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
+   if (device->queues) {
+      for (uint32_t q = 0U; q < device->queue_count; q++) {
+         struct pvr_queue *queue = &device->queues[q];
+
+         simple_mtx_lock(&queue->volcanic_inflight_mtx);
+         list_for_each_entry (struct pvr_volcanic_deferred_bo_batch,
+                              batch,
+                              &queue->volcanic_inflight_bo_batches,
+                              link) {
+            if (batch->sync_fd >= 0) {
+               int poll_ret = pvr_sync_fd_poll_ready(batch->sync_fd);
+               if (poll_ret == 0)
+                  break;
+               if (poll_ret < 0) {
+                  simple_mtx_unlock(&queue->volcanic_inflight_mtx);
+                  pvr_volcanic_mark_unquiesced_loss(device);
+                  return vk_device_set_lost(vk_device,
+                                            "inflight command batch fence error");
+               }
+            }
+         }
+         simple_mtx_unlock(&queue->volcanic_inflight_mtx);
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
+static once_flag pvr_volcanic_max_timeout_once = ONCE_FLAG_INIT;
+static uint64_t pvr_volcanic_max_timeout_ms = 0;
+
+static void
+pvr_volcanic_init_max_timeout_ms(void)
+{
+   int64_t val = debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
+   pvr_volcanic_max_timeout_ms = val > 0 ? (uint64_t)val : 0;
+}
+
+static uint64_t
+pvr_volcanic_get_max_abs_timeout_ns(void)
+{
+   call_once(&pvr_volcanic_max_timeout_once, pvr_volcanic_init_max_timeout_ms);
+
+   if (pvr_volcanic_max_timeout_ms == 0 ||
+       pvr_volcanic_max_timeout_ms > UINT64_MAX / 1000000ULL)
+      return UINT64_MAX;
+
+   return (uint64_t)os_time_get_absolute_timeout(
+      pvr_volcanic_max_timeout_ms * 1000000ULL);
+}
+
+static VkResult
+pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
+{
+   struct pvr_device *device = queue->device;
+
+   if (!queue->volcanic_wait_sync)
+      return VK_SUCCESS;
+
+   const uint64_t overall_deadline = pvr_volcanic_get_max_abs_timeout_ns();
+   for (;;) {
+      if (vk_device_is_lost_no_report(&device->vk))
+         return VK_ERROR_DEVICE_LOST;
+
+      if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED) {
+         mtx_lock(&queue->vk.submit.mutex);
+         const bool stop_requested = !queue->vk.submit.thread_run;
+         mtx_unlock(&queue->vk.submit.mutex);
+         if (stop_requested) {
+            return vk_device_set_lost(&device->vk,
+                                      "queue teardown interrupted sync wait");
+         }
+      }
+
+      const uint64_t poll_deadline =
+         (uint64_t)os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL);
+      const uint64_t step_deadline = MIN2(poll_deadline, overall_deadline);
+      VkResult result = vk_sync_wait(&device->vk,
+                                     queue->volcanic_wait_sync,
+                                     0,
+                                     VK_SYNC_WAIT_COMPLETE,
+                                     step_deadline);
+      if (result != VK_TIMEOUT)
+         return result;
+
+      if (overall_deadline != UINT64_MAX &&
+          (step_deadline == overall_deadline ||
+           (uint64_t)os_time_get_nano() >= overall_deadline)) {
+         return vk_device_set_lost(&device->vk, "Maximum timeout exceeded!");
+      }
+   }
+}
+
 static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                              struct pvr_volcanic_cmd_buffer *recorded,
                                              struct pvr_volcanic_sub_cmd *source,
-                                             uint32_t xfb_offsets[PVR_XFB_MAX_BUFFERS])
+                                             uint32_t xfb_offsets[PVR_XFB_MAX_BUFFERS],
+                                             bool *accepted_out)
 {
    struct pvr_device *device = queue->device;
    if (queue->volcanic_wait_sync) {
-      VkResult result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
-                                     VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
       if (result != VK_SUCCESS)
          return result;
    }
+   struct pvr_volcanic_deferred_bo_batch *recorded_batch = NULL;
+   VkResult batch_res =
+      pvr_volcanic_alloc_cmd_bo_batch(device, recorded, &recorded_batch);
+   if (batch_res != VK_SUCCESS)
+      return batch_res;
+
    struct pvr_volcanic_cmd_buffer work = { 0 };
    memcpy(work.xfb.offsets, xfb_offsets, sizeof(work.xfb.offsets));
    VkResult result = pvr_volcanic_expand_indirect_draws(&work, recorded, source);
+   struct pvr_volcanic_deferred_bo_batch *work_batch = NULL;
    struct pvr_volcanic_sub_cmd *submitted_sub = NULL;
    struct pvr_volcanic_deferred_rt *deferred_rt = NULL;
    bool submitted = false;
@@ -896,7 +2037,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
       struct pvr_volcanic_sub_cmd *sub =
          list_first_entry(&work.sub_cmds, struct pvr_volcanic_sub_cmd, link);
       if (sub->dce_handle_map) {
-         if (sub->rt_dataset) {
+         result = pvr_volcanic_alloc_cmd_bo_batch(device, &work, &work_batch);
+         if (result == VK_SUCCESS && sub->rt_dataset) {
             deferred_rt = vk_zalloc(&device->vk.alloc,
                                     sizeof(*deferred_rt),
                                     8,
@@ -908,38 +2050,37 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
             result = pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub);
          if (result == VK_SUCCESS) {
             submitted = true;
+            *accepted_out = true;
             submitted_sub = sub;
-            result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
-                                  VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+            result = pvr_volcanic_wait_queue_sync_complete(queue);
             if (result == VK_SUCCESS)
                waited = true;
          }
       }
    }
    if (result == VK_SUCCESS)
-      result = pvr_volcanic_write_xfb_counters(&work);
+      result = pvr_volcanic_write_xfb_counters(&work, accepted_out);
    memcpy(xfb_offsets, work.xfb.offsets, sizeof(work.xfb.offsets));
    if (submitted && !waited) {
       /* GPU may still be reading expanded streams/tables, direct-draw state
        * referenced from recorded, or the render-target dataset; retain all
-       * backing allocations until device teardown and mark the device lost.
+       * backing allocations (without mutating recorded) until teardown.
        */
+      pvr_volcanic_mark_unquiesced_loss(device);
+      if (recorded_batch) {
+         pvr_volcanic_retain_cmd_bo_batch(device, recorded_batch);
+         recorded_batch = NULL;
+      }
+      if (work_batch) {
+         pvr_volcanic_retain_cmd_bo_batch(device, work_batch);
+         work_batch = NULL;
+      }
       simple_mtx_lock(&device->rs_mtx);
       list_splicetail(&work.bo_list, &device->volcanic_deferred_bos);
       list_splicetail(&work.suballoc_bo_list,
                       &device->volcanic_deferred_suballoc_bos);
       list_inithead(&work.bo_list);
       list_inithead(&work.suballoc_bo_list);
-      list_splicetail(&recorded->bo_list, &device->volcanic_deferred_bos);
-      list_splicetail(&recorded->suballoc_bo_list,
-                      &device->volcanic_deferred_suballoc_bos);
-      list_inithead(&recorded->bo_list);
-      list_inithead(&recorded->suballoc_bo_list);
-      recorded->shared_regs_upload = (struct pvr_volcanic_upload_chunk){ 0 };
-      recorded->shared_pds_upload = (struct pvr_volcanic_upload_chunk){ 0 };
-      recorded->general_uncached_upload = (struct pvr_volcanic_upload_chunk){ 0 };
-      recorded->tex_state_upload = (struct pvr_volcanic_upload_chunk){ 0 };
-      recorded->vdm_dce_upload = (struct pvr_volcanic_upload_chunk){ 0 };
       if (submitted_sub && submitted_sub->rt_dataset && deferred_rt) {
          deferred_rt->rt_dataset = submitted_sub->rt_dataset;
          list_addtail(&deferred_rt->link,
@@ -952,6 +2093,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                   "indirect draw fence wait failed (%d)",
                                   result);
    }
+   pvr_volcanic_free_cmd_bo_batch(device, work_batch);
+   pvr_volcanic_free_cmd_bo_batch(device, recorded_batch);
    if (deferred_rt)
       vk_free(&device->vk.alloc, deferred_rt);
    pvr_volcanic_cmd_buffer_reset_state(&work);
@@ -961,18 +2104,18 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
 static VkResult pvr_volcanic_submit_transfer_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
-   struct pvr_volcanic_sub_cmd *sub_cmd)
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool *accepted_out)
 {
    /* The previous GPU job or merged semaphore wait owns this dependency.
     * vk_sync_wait handles DRM syncobjs that implement only wait_many.
     */
    if (queue->volcanic_wait_sync) {
-      VkResult result = vk_sync_wait(&device->vk, queue->volcanic_wait_sync, 0,
-                                     VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
       if (result != VK_SUCCESS)
          return result;
    }
-   return pvr_volcanic_execute_transfer_sub_cmd(device, sub_cmd);
+   return pvr_volcanic_execute_transfer_sub_cmd(device, sub_cmd, accepted_out);
 }
 
 static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
@@ -980,7 +2123,25 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
 {
    struct pvr_queue *queue = container_of(vk_queue, struct pvr_queue, vk);
    struct pvr_device *device = queue->device;
-   VkResult result;
+   struct pvr_volcanic_deferred_bo_batch *submit_batch = NULL;
+   bool any_work_accepted = false;
+   bool any_gpu_kick_submitted = false;
+   bool has_detached_wait_payload = false;
+   for (uint32_t i = 0U; i < submit->wait_count; i++) {
+      if (submit->_wait_temps[i] != NULL) {
+         has_detached_wait_payload = true;
+         break;
+      }
+   }
+   VkResult result = VK_SUCCESS;
+
+   result = pvr_volcanic_retire_queue_bo_batches(device, queue);
+   if (result != VK_SUCCESS)
+      goto out;
+
+   result = pvr_volcanic_alloc_submit_bo_batch(device, submit, &submit_batch);
+   if (result != VK_SUCCESS)
+      goto out;
 
    if (submit->wait_count > 0U) {
       result = pvr_volcanic_process_queue_waits(queue,
@@ -991,8 +2152,9 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                    "(res=%d, wait_count=%u)",
                    result,
                    submit->wait_count);
-         return result;
+         goto out;
       }
+      any_work_accepted = true;
    }
 
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
@@ -1007,15 +2169,25 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                            &cmd_buffer->sub_cmds,
                            link) {
          if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
+            const bool non_empty = !pvr_csb_is_empty(&sub_cmd->control_stream);
             result = pvr_volcanic_submit_compute_sub_cmd(device, queue, sub_cmd);
-            if (result != VK_SUCCESS) {
+            if (result == VK_SUCCESS) {
+               if (non_empty) {
+                  any_work_accepted = true;
+                  any_gpu_kick_submitted = true;
+               }
+            } else {
+               if (non_empty && result == VK_ERROR_DEVICE_LOST) {
+                  any_work_accepted = true;
+                  any_gpu_kick_submitted = true;
+               }
                mesa_loge("pvr_volcanic_driver_queue_submit: submit_compute failed "
                          "(res=%d, dispatches=%u, uses_barrier=%d, shared_regs=%u)",
                          result,
                          sub_cmd->dispatch_count,
                          sub_cmd->uses_barrier ? 1 : 0,
                          sub_cmd->num_shared_regs);
-               return result;
+               goto out;
             }
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_EVENT) {
             result = pvr_volcanic_process_event_sub_cmd(device, queue, sub_cmd);
@@ -1023,25 +2195,60 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                mesa_loge("pvr_volcanic_driver_queue_submit: process_event failed "
                          "(res=%d)",
                          result);
-               return result;
+               goto out;
             }
+            any_work_accepted = true;
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_TRANSFER) {
-            result = pvr_volcanic_submit_transfer_sub_cmd(device, queue, sub_cmd);
+            result = pvr_volcanic_submit_transfer_sub_cmd(device,
+                                                          queue,
+                                                          sub_cmd,
+                                                          &any_work_accepted);
             if (result != VK_SUCCESS)
-               return result;
+               goto out;
          } else if (sub_cmd->indirect_draws.size) {
-            result = pvr_volcanic_submit_indirect(queue, cmd_buffer, sub_cmd, xfb_offsets);
+            result = pvr_volcanic_submit_indirect(queue,
+                                                  cmd_buffer,
+                                                  sub_cmd,
+                                                  xfb_offsets,
+                                                  &any_work_accepted);
             if (result != VK_SUCCESS)
-               return result;
+               goto out;
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
                     (sub_cmd->draw_count > 0U ||
                      sub_cmd->color_clear_mask != 0U ||
                      sub_cmd->depth_clear || sub_cmd->stencil_clear)) {
             result =
                pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub_cmd);
-            if (result != VK_SUCCESS)
-               return result;
+            if (result != VK_SUCCESS) {
+               if (result == VK_ERROR_DEVICE_LOST) {
+                  any_work_accepted = true;
+                  any_gpu_kick_submitted = true;
+               }
+               goto out;
+            }
+            any_work_accepted = true;
+            any_gpu_kick_submitted = true;
          }
+      }
+   }
+
+   if (any_gpu_kick_submitted && submit_batch) {
+      int batch_fd = -1;
+      VkResult exp_res = VK_ERROR_DEVICE_LOST;
+      if (queue->volcanic_wait_sync) {
+         exp_res = vk_sync_export_sync_file(&device->vk,
+                                            queue->volcanic_wait_sync,
+                                            &batch_fd);
+      }
+      if (exp_res == VK_SUCCESS && batch_fd >= 0) {
+         submit_batch->sync_fd = batch_fd;
+      } else {
+         pvr_volcanic_retain_cmd_bo_batch(device, submit_batch);
+         submit_batch = NULL;
+         result = vk_device_set_lost(&device->vk,
+                                     "GPU kick batch sync export failed (%d)",
+                                     exp_res);
+         goto out;
       }
    }
 
@@ -1068,11 +2275,107 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                    result,
                    wait_count,
                    submit->signals[i].signal_value);
-         return result;
+         goto out;
+      }
+      any_work_accepted = true;
+   }
+
+out:
+   if (any_work_accepted && pvr_volcanic_submit_scope_tls &&
+       pvr_volcanic_submit_scope_tls->queue == queue) {
+      pvr_volcanic_submit_scope_tls->accepted = true;
+   }
+
+   if (result == VK_SUCCESS) {
+      if (any_gpu_kick_submitted && submit_batch) {
+         simple_mtx_lock(&queue->volcanic_inflight_mtx);
+         list_addtail(&submit_batch->link,
+                      &queue->volcanic_inflight_bo_batches);
+         simple_mtx_unlock(&queue->volcanic_inflight_mtx);
+         submit_batch = NULL;
+      }
+   } else {
+      if (any_gpu_kick_submitted)
+         pvr_volcanic_mark_unquiesced_loss(device);
+      if (any_gpu_kick_submitted && submit_batch &&
+          (any_work_accepted || result == VK_ERROR_DEVICE_LOST)) {
+         pvr_volcanic_retain_cmd_bo_batch(device, submit_batch);
+         submit_batch = NULL;
+      }
+      if (result == VK_ERROR_DEVICE_LOST || any_work_accepted ||
+          has_detached_wait_payload) {
+         result = vk_device_set_lost(&device->vk,
+                                     "queue submission failed (%d)",
+                                     result);
       }
    }
 
-   return VK_SUCCESS;
+   pvr_volcanic_free_cmd_bo_batch(device, submit_batch);
+
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+PVR_PER_ARCH(QueueSubmit2)(VkQueue _queue,
+                           uint32_t submitCount,
+                           const VkSubmitInfo2 *pSubmits,
+                           VkFence _fence)
+{
+   VK_FROM_HANDLE(pvr_queue, queue, _queue);
+   struct pvr_volcanic_submit_scope scope = {
+      .queue = queue,
+      .accepted = false,
+   };
+
+   if (queue->vk.internally_synchronized)
+      simple_mtx_lock(&queue->volcanic_submit_mtx);
+
+   struct pvr_volcanic_submit_scope *prev_scope = pvr_volcanic_submit_scope_tls;
+   pvr_volcanic_submit_scope_tls = &scope;
+   VkResult result = VK_SUCCESS;
+
+   if (submitCount > 1U) {
+      bool any_submitted = false;
+      for (uint32_t i = 0U; i < submitCount; i++) {
+         const bool is_last = (i == submitCount - 1U);
+         const bool non_empty =
+            pSubmits[i].commandBufferInfoCount > 0U ||
+            pSubmits[i].waitSemaphoreInfoCount > 0U ||
+            pSubmits[i].signalSemaphoreInfoCount > 0U;
+         if (!is_last && !non_empty)
+            continue;
+
+         result = vk_common_QueueSubmit2(
+            _queue, 1U, &pSubmits[i], is_last ? _fence : VK_NULL_HANDLE);
+         if (result != VK_SUCCESS) {
+            if (any_submitted || scope.accepted ||
+                result == VK_ERROR_DEVICE_LOST) {
+               result = vk_device_set_lost(&queue->device->vk,
+                                           "queue submission failed (%d)",
+                                           result);
+            }
+            goto out;
+         }
+         if (non_empty)
+            any_submitted = true;
+      }
+      goto out;
+   }
+
+   result = vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
+   if (result != VK_SUCCESS &&
+       (result == VK_ERROR_DEVICE_LOST || scope.accepted)) {
+      result = vk_device_set_lost(
+         &queue->device->vk,
+         "queue submission failed after work was accepted (%d)",
+         result);
+   }
+
+out:
+   pvr_volcanic_submit_scope_tls = prev_scope;
+   if (queue->vk.internally_synchronized)
+      simple_mtx_unlock(&queue->volcanic_submit_mtx);
+   return result;
 }
 
 static VkResult pvr_volcanic_queue_init(
@@ -1095,11 +2398,17 @@ static VkResult pvr_volcanic_queue_init(
       pvr_volcanic_winsys_priority(global_priority);
 
    *queue = (struct pvr_queue){ 0 };
+   list_inithead(&queue->volcanic_inflight_bo_batches);
+   simple_mtx_init(&queue->volcanic_inflight_mtx, mtx_plain);
+   simple_mtx_init(&queue->volcanic_submit_mtx, mtx_plain);
 
    result =
       vk_queue_init(&queue->vk, &device->vk, pCreateInfo, index_in_family);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      simple_mtx_destroy(&queue->volcanic_inflight_mtx);
+      simple_mtx_destroy(&queue->volcanic_submit_mtx);
       return result;
+   }
 
    if (device->ws->features.supports_threaded_submit) {
       result = vk_queue_enable_submit_thread(&queue->vk);
@@ -1133,21 +2442,71 @@ err_transfer_ctx_destroy:
    pvr_volcanic_transfer_ctx_destroy(transfer_ctx);
 err_vk_queue_finish:
    vk_queue_finish(&queue->vk);
+   simple_mtx_destroy(&queue->volcanic_inflight_mtx);
+   simple_mtx_destroy(&queue->volcanic_submit_mtx);
    return result;
 }
 
 static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
 {
-   if (queue->volcanic_wait_sync)
-      vk_sync_destroy(&queue->device->vk, queue->volcanic_wait_sync);
+   struct pvr_device *device = queue->device;
+
+   if (queue->volcanic_wait_sync) {
+      if (vk_sync_wait(&device->vk,
+                       queue->volcanic_wait_sync,
+                       0,
+                       VK_SYNC_WAIT_COMPLETE,
+                       0) != VK_SUCCESS) {
+         pvr_volcanic_mark_unquiesced_loss(device);
+         device->ws->compute_teardown_unquiesced = true;
+      }
+      vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
+      queue->volcanic_wait_sync = NULL;
+   }
+
+   simple_mtx_lock(&queue->volcanic_inflight_mtx);
+   list_for_each_entry (struct pvr_volcanic_deferred_bo_batch,
+                        batch,
+                        &queue->volcanic_inflight_bo_batches,
+                        link) {
+      if (batch->sync_fd < 0 || pvr_sync_fd_poll_ready(batch->sync_fd) <= 0) {
+         pvr_volcanic_mark_unquiesced_loss(device);
+         device->ws->compute_teardown_unquiesced = true;
+         break;
+      }
+   }
+
+   struct list_head remaining_batches;
+   list_inithead(&remaining_batches);
+   list_splicetail(&queue->volcanic_inflight_bo_batches, &remaining_batches);
+   list_inithead(&queue->volcanic_inflight_bo_batches);
+   simple_mtx_unlock(&queue->volcanic_inflight_mtx);
+
+   list_for_each_entry_safe (struct pvr_volcanic_deferred_bo_batch,
+                             batch,
+                             &remaining_batches,
+                             link) {
+      list_del(&batch->link);
+      if (batch->sync_fd >= 0) {
+         close(batch->sync_fd);
+         batch->sync_fd = -1;
+      }
+      if (device->ws->compute_teardown_unquiesced) {
+         simple_mtx_lock(&device->rs_mtx);
+         list_addtail(&batch->link, &device->volcanic_deferred_bo_batches);
+         simple_mtx_unlock(&device->rs_mtx);
+      } else {
+         pvr_volcanic_free_cmd_bo_batch(device, batch);
+      }
+   }
 
    pvr_volcanic_render_ctx_destroy((struct pvr_volcanic_render_ctx *)queue->gfx_ctx);
    pvr_volcanic_compute_ctx_destroy(
       (struct pvr_volcanic_compute_ctx *)queue->compute_ctx);
    pvr_volcanic_transfer_ctx_destroy(
       (struct pvr_volcanic_transfer_ctx *)queue->transfer_ctx);
-
-   vk_queue_finish(&queue->vk);
+   simple_mtx_destroy(&queue->volcanic_inflight_mtx);
+   simple_mtx_destroy(&queue->volcanic_submit_mtx);
 }
 
 VkResult pvr_volcanic_queues_create(struct pvr_device *device,
@@ -1187,6 +2546,14 @@ VkResult pvr_volcanic_queues_create(struct pvr_device *device,
 
 void pvr_volcanic_queues_destroy(struct pvr_device *device)
 {
+   for (uint32_t i = 0U; i < device->queue_count; i++) {
+      if (device->queues[i].vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+         vk_queue_stop_submit_thread(&device->queues[i].vk);
+   }
+
+   for (uint32_t i = 0U; i < device->queue_count; i++)
+      vk_queue_finish(&device->queues[i].vk);
+
    for (uint32_t i = 0U; i < device->queue_count; i++)
       pvr_volcanic_queue_finish(&device->queues[i]);
 

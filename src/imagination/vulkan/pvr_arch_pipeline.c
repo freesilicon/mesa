@@ -2251,7 +2251,9 @@ static void pvr_alloc_cs_shmem(pco_data *data, nir_shader *nir)
    assert(!nir->info.cs.has_variable_shared_mem);
 
    data->cs.zero_shmem = nir->info.zero_initialize_shared_memory;
-   data->cs.shmem.count = nir->info.shared_size;
+   data->cs.shmem.count = data->cs.global_shmem
+                             ? pco_global_shmem_stride(nir->info.shared_size)
+                             : nir->info.shared_size;
 
    if (data->cs.global_shmem) {
       /* Reserve space for the shared memory buffer base address. */

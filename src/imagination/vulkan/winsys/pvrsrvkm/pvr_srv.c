@@ -24,8 +24,10 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <xf86drm.h>
 
+#include "c11/threads.h"
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
@@ -48,10 +50,33 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include "vk_log.h"
 #include "vk_sync.h"
 #include "vk_sync_timeline.h"
+
+static once_flag pvr_srv_max_timeout_once = ONCE_FLAG_INIT;
+static uint64_t pvr_srv_max_timeout_ms = 0;
+
+static void pvr_srv_init_max_timeout_ms(void)
+{
+   int64_t val = debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
+   pvr_srv_max_timeout_ms = val > 0 ? (uint64_t)val : 0;
+}
+
+uint64_t pvr_srv_kick_retry_deadline_ns(void)
+{
+   call_once(&pvr_srv_max_timeout_once, pvr_srv_init_max_timeout_ms);
+
+   if (pvr_srv_max_timeout_ms == 0 ||
+       pvr_srv_max_timeout_ms > UINT64_MAX / 1000000ULL)
+      return UINT64_MAX;
+
+   return (uint64_t)os_time_get_absolute_timeout(
+      pvr_srv_max_timeout_ms * 1000000ULL);
+}
 
 /* carveout_size can be 0 when no carveout is needed. carveout_address must
  * be 0 if carveout_size is 0.
@@ -544,6 +569,53 @@ static void pvr_srv_memctx_finish(struct pvr_srv_winsys *srv_ws)
                            srv_ws->server_memctx);
 }
 
+static void
+pvr_srv_free_static_vma_host(const VkAllocationCallbacks *alloc,
+                             struct pvr_winsys_vma *vma)
+{
+   if (!vma)
+      return;
+
+   if (vma->bo) {
+      simple_mtx_destroy(&vma->bo->map_mtx);
+      vk_free(alloc, to_pvr_srv_winsys_bo(vma->bo));
+   }
+   p_atomic_dec(&vma->heap->ref_count);
+   vk_free(alloc, to_pvr_srv_winsys_vma(vma));
+}
+
+static void
+pvr_srv_heap_finish_host(struct pvr_srv_winsys_heap *srv_heap)
+{
+   pthread_mutex_destroy(&srv_heap->base.lock);
+   util_vma_heap_finish(&srv_heap->base.vma_heap);
+}
+
+static void
+pvr_srv_memctx_finish_unquiesced_host(struct pvr_srv_winsys *srv_ws)
+{
+   const VkAllocationCallbacks *alloc = srv_ws->base.alloc;
+
+   pvr_srv_free_static_vma_host(alloc, srv_ws->usc_vma);
+   pvr_srv_free_static_vma_host(alloc, srv_ws->pds_vma);
+   pvr_srv_free_static_vma_host(alloc, srv_ws->general_vma);
+
+   if (srv_ws->texture_state_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->texture_state_heap);
+   if (srv_ws->vdm_dce_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->vdm_dce_heap);
+   if (srv_ws->pds_indirect_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->pds_indirect_heap);
+   if (srv_ws->rgn_hdr_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->rgn_hdr_heap);
+   pvr_srv_heap_finish_host(&srv_ws->vis_test_heap);
+   pvr_srv_heap_finish_host(&srv_ws->usc_heap);
+   if (srv_ws->transfer_3d_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->transfer_3d_heap);
+   pvr_srv_heap_finish_host(&srv_ws->pds_heap);
+   pvr_srv_heap_finish_host(&srv_ws->general_heap);
+}
+
 static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
 {
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ws);
@@ -552,6 +624,26 @@ static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
    if (srv_ws->presignaled_sync) {
       vk_sync_destroy(&srv_ws->presignaled_sync_device->vk,
                       &srv_ws->presignaled_sync->base);
+   }
+   simple_mtx_destroy(&srv_ws->presignaled_sync_mtx);
+
+   if (ws->compute_teardown_unquiesced) {
+      /* Close the kernel connection before freeing unquiesced host
+       * structures so kernel tears down any firmware/MMU references first.
+       */
+      pvr_srv_connection_destroy(fd);
+      list_for_each_entry_safe (struct pvr_srv_umq_slot,
+                                slot,
+                                &srv_ws->retained_umq_slots,
+                                link) {
+         list_del(&slot->link);
+         pvr_srv_umq_slot_destroy_unquiesced(slot, ws);
+      }
+      if (srv_ws->abi->has_sync_prim_bridge)
+         pvr_srv_sync_prim_block_finish_host(srv_ws);
+      pvr_srv_memctx_finish_unquiesced_host(srv_ws);
+      vk_free(ws->alloc, srv_ws);
+      return;
    }
 
    if (srv_ws->abi->has_sync_prim_bridge)
@@ -788,6 +880,7 @@ PER_ARCH_FUNCS(volcanic);
       .buffer_create = pvr_srv_winsys_buffer_create,                          \
       .buffer_create_from_fd = pvr_srv_winsys_buffer_create_from_fd,          \
       .buffer_destroy = pvr_srv_winsys_buffer_destroy,                        \
+      .bo_free_unquiesced_host = pvr_srv_winsys_bo_free_unquiesced_host,      \
       .buffer_get_fd = pvr_srv_winsys_buffer_get_fd,                          \
       .buffer_map = pvr_srv_winsys_buffer_map,                                \
       .buffer_unmap = pvr_srv_winsys_buffer_unmap,                            \
@@ -962,6 +1055,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    }
 
    srv_ws->abi = abi;
+   simple_mtx_init(&srv_ws->presignaled_sync_mtx, mtx_plain);
 
    int ret = pvr_device_info_init(&srv_ws->dev_info, bvnc);
    if (ret) {
@@ -991,6 +1085,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    srv_ws->base.render_fd = render_fd;
    srv_ws->base.display_fd = display_fd;
    srv_ws->base.alloc = alloc;
+   list_inithead(&srv_ws->retained_umq_slots);
 
    srv_ws->base.syncobj_type = pvr_srv_sync_type;
    srv_ws->base.sync_types[0] = &srv_ws->base.syncobj_type;
@@ -1023,6 +1118,7 @@ err_pvr_srv_memctx_finish:
    pvr_srv_memctx_finish(srv_ws);
 
 err_vk_free_srv_ws:
+   simple_mtx_destroy(&srv_ws->presignaled_sync_mtx);
    vk_free(alloc, srv_ws);
 
 err_pvr_srv_connection_destroy:
@@ -1071,8 +1167,13 @@ static VkResult pvr_srv_create_presignaled_sync(struct pvr_device *device,
    if (result != VK_SUCCESS)
       goto err_destroy_sync;
 
+   close(sync_fd);
+
    *out_sync = to_srv_sync(sync);
+   mtx_lock(&(*out_sync)->mtx);
    (*out_sync)->signaled = true;
+   u_cnd_monotonic_broadcast(&(*out_sync)->cond);
+   mtx_unlock(&(*out_sync)->mtx);
 
    close(timeline_fd);
 
@@ -1096,11 +1197,14 @@ VkResult pvr_srv_sync_get_presignaled_sync(struct pvr_device *device,
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(device->ws);
    VkResult result;
 
+   simple_mtx_lock(&srv_ws->presignaled_sync_mtx);
    if (!srv_ws->presignaled_sync) {
       result =
          pvr_srv_create_presignaled_sync(device, &srv_ws->presignaled_sync);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         simple_mtx_unlock(&srv_ws->presignaled_sync_mtx);
          return result;
+      }
 
       srv_ws->presignaled_sync_device = device;
    }
@@ -1108,6 +1212,7 @@ VkResult pvr_srv_sync_get_presignaled_sync(struct pvr_device *device,
    assert(device == srv_ws->presignaled_sync_device);
 
    *out_sync = srv_ws->presignaled_sync;
+   simple_mtx_unlock(&srv_ws->presignaled_sync_mtx);
 
    return VK_SUCCESS;
 }

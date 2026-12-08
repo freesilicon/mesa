@@ -38,9 +38,11 @@
 #include "pvr_limits.h"
 #include "pvr_rogue_fw.h"
 #include "pvr_types.h"
+#include "util/list.h"
 #include "util/macros.h"
 #include "util/simple_mtx.h"
 #include "util/vma.h"
+#include "vk_device.h"
 #include "vk_sync.h"
 #include "vk_sync_timeline.h"
 
@@ -49,6 +51,7 @@
 
 struct pvr_device_info;
 struct pvr_device_runtime_info;
+struct vk_device;
 
 struct pvr_winsys_heaps {
    struct pvr_winsys_heap *general_heap;
@@ -135,6 +138,7 @@ struct pvr_winsys_bo {
 };
 
 struct pvr_winsys_vma {
+   struct list_head deferred_link;
    struct pvr_winsys_heap *heap;
 
    /* Buffer and offset this vma is bound to. */
@@ -406,6 +410,10 @@ struct pvr_winsys_ops {
                                      int fd,
                                      struct pvr_winsys_bo **const bo_out);
    void (*buffer_destroy)(struct pvr_winsys_bo *bo);
+   void (*bo_free_unquiesced_host)(struct pvr_winsys *ws,
+                                   struct pvr_winsys_bo *bo,
+                                   struct pvr_winsys_vma *vma,
+                                   bool cpu_mapped);
 
    VkResult (*buffer_get_fd)(struct pvr_winsys_bo *bo, int *const fd_out);
 
@@ -508,9 +516,18 @@ struct pvr_winsys {
    } features;
 
    bool is_volcanic;
+   bool compute_teardown_unquiesced;
+   int device_lost;
+   struct vk_device *vk_device;
 
    const struct pvr_winsys_ops *ops;
 };
+
+static inline bool pvr_winsys_is_device_lost(const struct pvr_winsys *ws)
+{
+   return p_atomic_read(&ws->device_lost) != 0 ||
+          (ws->vk_device && vk_device_is_lost_no_report(ws->vk_device));
+}
 
 void pvr_winsys_destroy(struct pvr_winsys *ws);
 VkResult pvr_winsys_create(const char *render_path,

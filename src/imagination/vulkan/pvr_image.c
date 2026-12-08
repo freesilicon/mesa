@@ -407,6 +407,8 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
             VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
 
             pvr_unbind_memory(device, image->vma);
+            image->vma = NULL;
+            image->dev_addr = PVR_DEV_ADDR_INVALID;
          }
 
          return result;

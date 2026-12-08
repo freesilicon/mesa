@@ -278,6 +278,8 @@ static void pvr_volcanic_setup_compute_data(pco_data *data,
    if (nir->info.shared_size > 0U) {
       data->cs.zero_shmem = nir->info.zero_initialize_shared_memory;
       if (data->cs.global_shmem) {
+         if (data->cs.multislot_slot_cs)
+            data->common.coeffs = MAX2(data->common.coeffs, 4U);
          /* Even-aligned 64-bit base VA pair in SHARED registers for DMA. */
          data->common.shareds = ALIGN_POT(data->common.shareds, 2U);
          data->cs.shmem.start = data->common.shareds;

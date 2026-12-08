@@ -3391,3 +3391,6 @@ system_value("is_depth_clamp_emulated_kk", 1, bit_sizes=[1])
 system_value("is_viewport_z_transform_emulated_kk", 1, bit_sizes=[1])
 # Loads the viewport Z range for a given viewport index.
 load("viewport_z_range_kk", [1], [], [CAN_ELIMINATE, CAN_REORDER])
+
+# store_coeff_pco(data, offset)
+intrinsic("store_coeff_pco", src_comp=[0, 1], bit_sizes=[32])

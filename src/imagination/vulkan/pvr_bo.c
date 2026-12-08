@@ -29,6 +29,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <vulkan/vulkan.h>
 
 #if defined(HAVE_VALGRIND)
@@ -497,6 +498,42 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
    pvr_bo_free_bo(device, pvr_bo);
 }
 
+void pvr_bo_free_unquiesced_host(struct pvr_device *device, struct pvr_bo *pvr_bo)
+{
+   if (!pvr_bo)
+      return;
+
+   if (!p_atomic_dec_zero(&pvr_bo->ref_count))
+      return;
+
+#if defined(HAVE_VALGRIND)
+   if (pvr_bo->bo)
+      vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
+#endif /* defined(HAVE_VALGRIND) */
+
+   pvr_bo_store_remove(device->bo_store, pvr_bo);
+
+   if (device->ws->ops->bo_free_unquiesced_host) {
+      device->ws->ops->bo_free_unquiesced_host(device->ws,
+                                               pvr_bo->bo,
+                                               pvr_bo->vma,
+                                               pvr_bo->cpu_mapped);
+   } else {
+      if (pvr_bo->cpu_mapped && pvr_bo->bo && pvr_bo->bo->map)
+         munmap(pvr_bo->bo->map, pvr_bo->bo->size);
+
+      if (pvr_bo->vma)
+         vk_free(&device->vk.alloc, pvr_bo->vma);
+
+      if (pvr_bo->bo) {
+         simple_mtx_destroy(&pvr_bo->bo->map_mtx);
+         vk_free(&device->vk.alloc, pvr_bo->bo);
+      }
+   }
+
+   pvr_bo_free_bo(device, pvr_bo);
+}
+
 /**
  * \brief Interface to initialize a pvr_suballocator.
  *
@@ -547,6 +584,19 @@ void pvr_bo_suballocator_fini(struct pvr_suballocator *allocator)
    pvr_bo_free(allocator->device, allocator->bo);
    for (uint32_t i = 0U; i < allocator->bo_cached_count; i++)
       pvr_bo_free(allocator->device, allocator->bo_cached[i]);
+   allocator->bo_cached_count = 0U;
+
+   simple_mtx_destroy(&allocator->mtx);
+}
+
+void pvr_bo_suballocator_fini_unquiesced_host(struct pvr_suballocator *allocator)
+{
+   pvr_bo_free_unquiesced_host(allocator->device, allocator->bo);
+   allocator->bo = NULL;
+   for (uint32_t i = 0U; i < allocator->bo_cached_count; i++) {
+      pvr_bo_free_unquiesced_host(allocator->device, allocator->bo_cached[i]);
+      allocator->bo_cached[i] = NULL;
+   }
    allocator->bo_cached_count = 0U;
 
    simple_mtx_destroy(&allocator->mtx);

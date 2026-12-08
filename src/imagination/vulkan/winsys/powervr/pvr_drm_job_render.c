@@ -321,11 +321,13 @@ void pvr_drm_winsys_render_ctx_destroy(struct pvr_winsys_render_ctx *ctx)
                 strerror(errno));
    }
 
-   pvr_ioctlf(drm_ws->base.render_fd,
-              DRM_IOCTL_PVR_DESTROY_CONTEXT,
-              &args,
-              VK_ERROR_UNKNOWN,
-              "Error destroying render context");
+   VkResult destroy_res = pvr_ioctlf(drm_ws->base.render_fd,
+                                     DRM_IOCTL_PVR_DESTROY_CONTEXT,
+                                     &args,
+                                     VK_ERROR_UNKNOWN,
+                                     "Error destroying render context");
+   if (destroy_res != VK_SUCCESS)
+      drm_ws->base.compute_teardown_unquiesced = true;
 
    vk_free(drm_ws->base.alloc, drm_ctx);
 }

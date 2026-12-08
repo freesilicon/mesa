@@ -19,6 +19,17 @@
 #include "pvr_formats.h"
 #include "volcanic/pvr_volcanic_csb.h"
 
+#undef NDEBUG
+#include <assert.h>
+
+static void test_check(bool cond, const char *expr)
+{
+   if (!cond) {
+      fprintf(stderr, "FAIL: %s\n", expr);
+      abort();
+   }
+}
+
 int main(void)
 {
    assert(pvr_volcanic_instance_attribute_index(5, 7, 0) == 5);
@@ -1676,6 +1687,67 @@ int main(void)
       assert((bgnd[1] & 0xffffffffULL) == 0x3000ULL);
       assert((bgnd[2] & 0x3fULL) == 1ULL); /* unified = (32+63)>>6 */
       assert(bgnd[2] != 0ULL);
+   }
+
+   /* CSF4 production CDM helper & packet checks (evaluated even under NDEBUG). */
+   {
+      const struct {
+         uint32_t wg_x;
+         bool uses_barriers;
+         bool global_shmem;
+         uint32_t shared_size;
+         bool has_wgid;
+         uint32_t expect_wg_mode;
+         uint32_t expect_common_size;
+      } csf4_cases[] = {
+         { 16U, false, true, 64U, false, 1U, 0U },
+         { 16U, true, true, 64U, false, 1U, 0U },
+         { 16U, false, false, 0U, false, 0U, 0U },
+         { 256U, true, true, 1024U, true, 1U, 1U },
+         { 256U, true, true, 64U, true, 1U, 1U },
+         /* Multi-slot CSF4 shader using cs[3] slot broadcast without WorkGroupID:
+          * usc_coeffs == 4U must still request 1 Common Store unit.
+          */
+         { 256U, true, true, 64U, false, 1U, 1U },
+      };
+      test_check(pvr_volcanic_compute_usc_common_size(0U, false) == 0U,
+                 "zero local mem and zero coeffs gives usc_common_size=0");
+      test_check(pvr_volcanic_compute_usc_common_size(0U, true) == 1U,
+                 "zero local mem with active coeffs gives usc_common_size=1");
+      for (unsigned i = 0; i < ARRAY_SIZE(csf4_cases); ++i) {
+         const uint32_t usc_coeffs = csf4_cases[i].global_shmem && csf4_cases[i].wg_x > 128U ? 4U : 0U;
+         struct pvr_volcanic_cdm_kernel_info cinfo = {
+            .wg_mode = pvr_volcanic_compute_wg_mode(4U,
+                                                    csf4_cases[i].wg_x,
+                                                    csf4_cases[i].uses_barriers,
+                                                    csf4_cases[i].global_shmem,
+                                                    csf4_cases[i].shared_size),
+            .usc_unified_size = 16U,
+            .pds_temp_size = 1U,
+            .pds_data_size = 2U,
+            .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ANY,
+            .pds_data_addr = PVR_DEV_ADDR(UINT64_C(0x1000)),
+            .pds_code_addr = PVR_DEV_ADDR(UINT64_C(0x2000)),
+            .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE,
+            .max_instances = 128U,
+            .event_type = 2U,
+            .usc_common_size = pvr_volcanic_compute_usc_common_size(
+               0U, csf4_cases[i].has_wgid || usc_coeffs > 0U),
+            .workgroup_size_x = csf4_cases[i].wg_x,
+            .workgroup_size_y = 1U,
+            .workgroup_size_z = 1U,
+         };
+         uint32_t pkt[8] = { 0 };
+         pvr_volcanic_pack_cdm_kernel(&cinfo, pkt);
+         struct VOLCANIC_CDMCTRL_KERNEL0 uk0 =
+            pvr_csb_unpack(&pkt[0], CDMCTRL_KERNEL0);
+         struct VOLCANIC_CDMCTRL_KERNEL8 uk8 =
+            pvr_csb_unpack(&pkt[6], CDMCTRL_KERNEL8);
+         test_check(uk0.wg_mode == csf4_cases[i].expect_wg_mode,
+                    "CSF4 packed CDM wg_mode matches production helper");
+         test_check(uk8.usc_common_size == csf4_cases[i].expect_common_size,
+                    "CSF4 packed CDM usc_common_size matches production helper");
+      }
    }
 
    printf("PASS: pvr_volcanic_csbgen (CDM/DCE/PPP/CR/SOFT_RESET/ZLSv2/KMD_STREAM/TEXSTATE/PBESTATE/IPF)\n");

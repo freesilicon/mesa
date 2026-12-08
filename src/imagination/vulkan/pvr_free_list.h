@@ -33,5 +33,6 @@ VkResult pvr_free_list_create(struct pvr_device *device,
                               struct pvr_free_list **const free_list_out);
 
 void pvr_free_list_destroy(struct pvr_free_list *free_list);
+void pvr_free_list_destroy_unquiesced_host(struct pvr_free_list *free_list);
 
 #endif /* PVR_FREE_LIST */

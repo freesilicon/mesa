@@ -23,6 +23,8 @@
 
 #include "pvr_srv_job_compute.h"
 
+#include <sched.h>
+
 #include "util/os_file.h"
 
 #include "vk_log.h"
@@ -161,18 +163,12 @@ VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
 
    if (submit_info->wait) {
       struct pvr_srv_sync *srv_wait_sync = to_srv_sync(submit_info->wait);
-
-      if (srv_wait_sync->fd >= 0) {
-         in_fd = os_dupfd_cloexec(srv_wait_sync->fd);
-         if (in_fd == -1) {
-            return vk_errorf(NULL,
-                             VK_ERROR_OUT_OF_HOST_MEMORY,
-                             "dup called on wait sync failed, Errno: %s",
-                             strerror(errno));
-         }
-      }
+      result = pvr_srv_sync_dup_fd(srv_wait_sync, &in_fd);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
+   const uint64_t retry_deadline = pvr_srv_kick_retry_deadline_ns();
    do {
       result = pvr_srv_rgx_kick_compute2(srv_ws->base.render_fd,
                                          srv_ctx->handle,
@@ -194,6 +190,15 @@ VkResult PVR_PER_ARCH(srv_winsys_compute_submit)(
                                          0U,
                                          "COMPUTE",
                                          &fence);
+      if (result == VK_NOT_READY) {
+         if (pvr_winsys_is_device_lost(&srv_ws->base) ||
+             (retry_deadline != UINT64_MAX &&
+              (uint64_t)os_time_get_nano() >= retry_deadline)) {
+            result = vk_error(NULL, VK_ERROR_DEVICE_LOST);
+            break;
+         }
+         sched_yield();
+      }
    } while (result == VK_NOT_READY);
 
    if (result != VK_SUCCESS)

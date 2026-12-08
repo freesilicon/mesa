@@ -641,4 +641,36 @@ void pvr_volcanic_pack_cr_zls_v2(const struct pvr_volcanic_zls_v2_info *info,
                                  uint32_t *zlsctl_out,
                                  uint64_t zls_words_out[static 3]);
 
+static inline uint32_t
+pvr_volcanic_compute_wg_mode(uint32_t cdm_csf,
+                             uint32_t wg_invocations,
+                             bool uses_barriers,
+                             bool global_shmem,
+                             uint32_t shared_size)
+{
+   /* Volcanic CDM requires KERNEL0.wg_mode=1 (BIT(20)) for 128-invocation
+    * workgroups, multi-slot workgroups that are exact multiples of 128, and
+    * any workgroup using barriers (even when wg_invocations < 128). On CSF4
+    * global_shmem shaders, keep wg_mode=1 so short workgroups (< 128) occupy
+    * one slot each instead of sharing a USC slot ID (SR[11]).
+    */
+   return ((wg_invocations >= 128U && (wg_invocations % 128U) == 0U) ||
+           uses_barriers ||
+           (cdm_csf < 5U && global_shmem && shared_size > 0U))
+             ? 1U
+             : 0U;
+}
+
+static inline uint32_t
+pvr_volcanic_compute_usc_common_size(uint32_t local_mem_bytes,
+                                     bool has_workgroup_id)
+{
+   /* KERNEL8.usc_common_size counts 16-dword (64-byte) Common Store units,
+    * matching shared_load (DIV_ROUND_UP(sh_dwords, 16U)). A nonzero size
+    * also enables the coefficient update task used for WorkGroupID.
+    */
+   const uint32_t local_units = (local_mem_bytes + 63U) / 64U;
+   return (local_units > 0U || !has_workgroup_id) ? local_units : 1U;
+}
+
 #endif /* PVR_VOLCANIC_CSB_H */

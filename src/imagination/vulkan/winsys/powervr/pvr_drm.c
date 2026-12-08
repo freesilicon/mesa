@@ -24,6 +24,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <xf86drm.h>
 
@@ -135,12 +136,61 @@ static void pvr_drm_finish_heaps(struct pvr_drm_winsys *const drm_ws)
       vk_errorf(NULL, VK_ERROR_UNKNOWN, "General heap in use, can't deinit");
 }
 
+static void
+pvr_drm_free_static_vma_host(struct pvr_drm_winsys *const drm_ws,
+                             struct pvr_winsys_vma *const vma)
+{
+   if (!vma)
+      return;
+
+   pvr_drm_winsys_bo_free_unquiesced_host(&drm_ws->base, NULL, vma, false);
+}
+
+static void pvr_drm_heap_finish_host(struct pvr_winsys_heap *const heap)
+{
+   pthread_mutex_destroy(&heap->lock);
+   util_vma_heap_finish(&heap->vma_heap);
+}
+
+static void pvr_drm_finish_heaps_host(struct pvr_drm_winsys *const drm_ws)
+{
+   if (drm_ws->texture_state_heap_present)
+      pvr_drm_heap_finish_host(&drm_ws->texture_state_heap.base);
+
+   if (drm_ws->vdm_dce_heap_present)
+      pvr_drm_heap_finish_host(&drm_ws->vdm_dce_heap.base);
+
+   if (drm_ws->pds_indirect_heap_present)
+      pvr_drm_heap_finish_host(&drm_ws->pds_indirect_heap.base);
+
+   pvr_drm_heap_finish_host(&drm_ws->transfer_frag_heap.base);
+   pvr_drm_heap_finish_host(&drm_ws->vis_test_heap.base);
+
+   if (drm_ws->rgn_hdr_heap_present)
+      pvr_drm_heap_finish_host(&drm_ws->rgn_hdr_heap.base);
+
+   pvr_drm_heap_finish_host(&drm_ws->usc_heap.base);
+   pvr_drm_heap_finish_host(&drm_ws->pds_heap.base);
+   pvr_drm_heap_finish_host(&drm_ws->general_heap.base);
+}
+
 static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
 {
    struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(ws);
    struct drm_pvr_ioctl_destroy_vm_context_args destroy_vm_context_args = {
       .handle = drm_ws->vm_context,
    };
+
+   if (ws->compute_teardown_unquiesced) {
+      pvr_drm_free_static_vma_host(drm_ws, drm_ws->usc_vma);
+      pvr_drm_free_static_vma_host(drm_ws, drm_ws->pds_vma);
+      pvr_drm_free_static_vma_host(drm_ws, drm_ws->general_vma);
+      pvr_drm_finish_heaps_host(drm_ws);
+      util_sparse_array_finish(&drm_ws->bo_map);
+      u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
+      vk_free(ws->alloc, drm_ws);
+      return;
+   }
 
    pvr_winsys_helper_free_static_memory(drm_ws->general_vma,
                                         drm_ws->pds_vma,
@@ -544,6 +594,7 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .buffer_create = pvr_drm_winsys_buffer_create,
    .buffer_create_from_fd = pvr_drm_winsys_buffer_create_from_fd,
    .buffer_destroy = pvr_drm_winsys_buffer_destroy,
+   .bo_free_unquiesced_host = pvr_drm_winsys_bo_free_unquiesced_host,
    .buffer_get_fd = pvr_drm_winsys_buffer_get_fd,
    .buffer_cpu_sync = pvr_drm_winsys_buffer_cpu_sync,
    .buffer_map = pvr_drm_winsys_buffer_map,

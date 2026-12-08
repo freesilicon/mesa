@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -818,29 +819,20 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
       struct pvr_srv_sync *srv_wait_sync =
          to_srv_sync(submit_info->geometry.wait);
 
-      if (srv_wait_sync->fd >= 0) {
-         in_geom_fd = os_dupfd_cloexec(srv_wait_sync->fd);
-         if (in_geom_fd == -1) {
-            return vk_errorf(NULL,
-                             VK_ERROR_OUT_OF_HOST_MEMORY,
-                             "dup called on wait sync failed, Errno: %s",
-                             strerror(errno));
-         }
-      }
+      result = pvr_srv_sync_dup_fd(srv_wait_sync, &in_geom_fd);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    if (submit_info->fragment.wait) {
       struct pvr_srv_sync *srv_wait_sync =
          to_srv_sync(submit_info->fragment.wait);
 
-      if (srv_wait_sync->fd >= 0) {
-         in_frag_fd = os_dupfd_cloexec(srv_wait_sync->fd);
-         if (in_frag_fd == -1) {
-            return vk_errorf(NULL,
-                             VK_ERROR_OUT_OF_HOST_MEMORY,
-                             "dup called on wait sync failed, Errno: %s",
-                             strerror(errno));
-         }
+      result = pvr_srv_sync_dup_fd(srv_wait_sync, &in_frag_fd);
+      if (result != VK_SUCCESS) {
+         if (in_geom_fd >= 0)
+            close(in_geom_fd);
+         return result;
       }
    }
 
@@ -857,6 +849,7 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
       frag_sync_update_value = ++current_sync_value;
    }
 
+   const uint64_t retry_deadline = pvr_srv_kick_retry_deadline_ns();
    do {
       /* The fw allows the ZS and MSAA scratch buffers to be lazily allocated in
        * which case we need to provide a status update (i.e. if they are
@@ -914,6 +907,15 @@ VkResult PVR_PER_ARCH(srv_winsys_render_submit)(
                                         0,
                                         0,
                                         0);
+      if (result == VK_NOT_READY) {
+         if (pvr_winsys_is_device_lost(&srv_ws->base) ||
+             (retry_deadline != UINT64_MAX &&
+              (uint64_t)os_time_get_nano() >= retry_deadline)) {
+            result = vk_error(NULL, VK_ERROR_DEVICE_LOST);
+            break;
+         }
+         sched_yield();
+      }
    } while (result == VK_NOT_READY);
 
    if (result != VK_SUCCESS)

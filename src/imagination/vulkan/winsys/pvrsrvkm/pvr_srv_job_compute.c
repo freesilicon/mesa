@@ -24,15 +24,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sched.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "fw-api/pvr_rogue_fwif.h"
 #include "fw-api/pvr_rogue_fwif_rf.h"
 #include "pvr_device_info.h"
+#include "pvr_macros.h"
 #include "pvr_srv.h"
 #include "pvr_srv_bo.h"
 #include "pvr_srv_bridge.h"
@@ -114,12 +117,18 @@ VkResult pvr_srv_winsys_compute_ctx_create(
    struct pvr_srv_winsys_compute_ctx *srv_ctx;
    VkResult result;
 
-   srv_ctx = vk_alloc(ws->alloc,
-                      sizeof(*srv_ctx),
-                      8U,
-                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   srv_ctx = vk_zalloc(ws->alloc,
+                       sizeof(*srv_ctx),
+                       8U,
+                       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!srv_ctx)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   list_inithead(&srv_ctx->umq_idle_slots);
+   list_inithead(&srv_ctx->umq_inflight_slots);
+   list_inithead(&srv_ctx->umq_pinned_slots);
+   srv_ctx->umq_idle_count = 0U;
+   srv_ctx->umq_lost = false;
 
    result = pvr_srv_create_timeline(ws->render_fd, &srv_ctx->timeline);
    if (result != VK_SUCCESS)
@@ -136,6 +145,16 @@ VkResult pvr_srv_winsys_compute_ctx_create(
 
       if (pvr_volcanic_uses_umq(dev_info)) {
          pvr_dev_addr_t cbq_addr = PVR_DEV_ADDR_INVALID;
+
+         srv_ctx->cb_queue_slot = vk_zalloc(ws->alloc,
+                                            sizeof(*srv_ctx->cb_queue_slot),
+                                            8U,
+                                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+         if (!srv_ctx->cb_queue_slot) {
+            result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+            goto err_close_timeline;
+         }
+         srv_ctx->cb_queue_slot->sync_fd = -1;
 
          result = pvr_srv_winsys_buffer_create(
             ws,
@@ -243,6 +262,8 @@ err_destroy_cbq_bo:
    if (srv_ctx->cb_queue_bo)
       pvr_srv_winsys_buffer_destroy(srv_ctx->cb_queue_bo);
 err_close_timeline:
+   if (srv_ctx->cb_queue_slot)
+      vk_free(ws->alloc, srv_ctx->cb_queue_slot);
    close(srv_ctx->timeline);
 
 err_free_srv_ctx:
@@ -251,21 +272,227 @@ err_free_srv_ctx:
    return result;
 }
 
+static void
+pvr_srv_umq_slot_destroy(struct pvr_srv_umq_slot *slot,
+                         const VkAllocationCallbacks *alloc)
+{
+   if (slot->sync_fd >= 0)
+      close(slot->sync_fd);
+   if (slot->bo && slot->bo->map)
+      pvr_srv_winsys_buffer_unmap(slot->bo, false);
+   if (slot->vma && slot->vma->bo)
+      pvr_srv_winsys_vma_unmap(slot->vma);
+   if (slot->vma)
+      pvr_srv_winsys_heap_free(slot->vma);
+   if (slot->bo)
+      pvr_srv_winsys_buffer_destroy(slot->bo);
+   vk_free(alloc, slot);
+}
+
+void pvr_srv_umq_slot_destroy_unquiesced(struct pvr_srv_umq_slot *slot,
+                                         struct pvr_winsys *ws)
+{
+   if (slot->sync_fd >= 0)
+      close(slot->sync_fd);
+   pvr_srv_winsys_bo_free_unquiesced_host(ws,
+                                          slot->bo,
+                                          slot->vma,
+                                          slot->bo && slot->bo->map);
+   vk_free(ws->alloc, slot);
+}
+
+static void
+pvr_srv_umq_slot_release_idle(struct pvr_srv_winsys *srv_ws,
+                              struct pvr_srv_winsys_compute_ctx *srv_ctx,
+                              struct pvr_srv_umq_slot *slot)
+{
+   if (slot->sync_fd >= 0) {
+      close(slot->sync_fd);
+      slot->sync_fd = -1;
+   }
+
+   if (srv_ctx->umq_idle_count < 4U) {
+      list_addtail(&slot->link, &srv_ctx->umq_idle_slots);
+      srv_ctx->umq_idle_count++;
+   } else {
+      pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
+   }
+}
+
+static VkResult
+pvr_srv_umq_slot_acquire(struct pvr_srv_winsys *srv_ws,
+                         struct pvr_srv_winsys_compute_ctx *srv_ctx,
+                         struct pvr_srv_umq_slot **slot_out)
+{
+   list_for_each_entry_safe (struct pvr_srv_umq_slot,
+                             slot,
+                             &srv_ctx->umq_inflight_slots,
+                             link) {
+      if (slot->sync_fd >= 0) {
+         int poll_ret = pvr_sync_fd_poll_ready(slot->sync_fd);
+         if (poll_ret <= 0) {
+            if (poll_ret == 0)
+               break;
+            list_del(&slot->link);
+            list_addtail(&slot->link, &srv_ctx->umq_pinned_slots);
+            srv_ctx->umq_lost = true;
+            return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+         }
+         close(slot->sync_fd);
+         slot->sync_fd = -1;
+      }
+
+      list_del(&slot->link);
+      pvr_srv_umq_slot_release_idle(srv_ws, srv_ctx, slot);
+   }
+
+   struct pvr_srv_umq_slot *chosen = NULL;
+   if (!list_is_empty(&srv_ctx->umq_idle_slots)) {
+      chosen = list_first_entry(&srv_ctx->umq_idle_slots,
+                                struct pvr_srv_umq_slot,
+                                link);
+      list_del(&chosen->link);
+      srv_ctx->umq_idle_count--;
+   } else {
+      chosen = vk_zalloc(srv_ws->base.alloc,
+                         sizeof(*chosen),
+                         8U,
+                         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!chosen)
+         return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      chosen->sync_fd = -1;
+
+      VkResult result = pvr_srv_winsys_buffer_create(
+         &srv_ws->base,
+         4096U,
+         4096U,
+         PVR_WINSYS_BO_TYPE_GPU,
+         PVR_WINSYS_BO_FLAG_CPU_ACCESS | PVR_WINSYS_BO_FLAG_GPU_UNCACHED,
+         &chosen->bo);
+      if (result != VK_SUCCESS) {
+         pvr_srv_umq_slot_destroy(chosen, srv_ws->base.alloc);
+         return result;
+      }
+
+      result = pvr_srv_winsys_heap_alloc(&srv_ws->general_heap.base,
+                                         4096U,
+                                         4096U,
+                                         &chosen->vma);
+      if (result != VK_SUCCESS) {
+         pvr_srv_umq_slot_destroy(chosen, srv_ws->base.alloc);
+         return result;
+      }
+
+      pvr_dev_addr_t slot_addr = PVR_DEV_ADDR_INVALID;
+      result = pvr_srv_winsys_vma_map(chosen->vma,
+                                      chosen->bo,
+                                      0U,
+                                      4096U,
+                                      &slot_addr);
+      if (result != VK_SUCCESS) {
+         pvr_srv_umq_slot_destroy(chosen, srv_ws->base.alloc);
+         return result;
+      }
+
+      result = pvr_srv_winsys_buffer_map(chosen->bo, NULL);
+      if (result != VK_SUCCESS) {
+         pvr_srv_umq_slot_destroy(chosen, srv_ws->base.alloc);
+         return result;
+      }
+
+      memset(chosen->bo->map, 0, 4096U);
+      chosen->va = slot_addr.addr;
+   }
+
+   *slot_out = chosen;
+   return VK_SUCCESS;
+}
+
 void pvr_srv_winsys_compute_ctx_destroy(struct pvr_winsys_compute_ctx *ctx)
 {
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ctx->ws);
    struct pvr_srv_winsys_compute_ctx *srv_ctx =
       to_pvr_srv_winsys_compute_ctx(ctx);
 
-   pvr_srv_rgx_destroy_compute_context(srv_ws->base.render_fd, srv_ctx->handle);
-   if (srv_ctx->cb_queue_bo && srv_ctx->cb_queue_bo->map)
-      pvr_srv_winsys_buffer_unmap(srv_ctx->cb_queue_bo, false);
-   if (srv_ctx->cb_queue_vma && srv_ctx->cb_queue_vma->bo)
-      pvr_srv_winsys_vma_unmap(srv_ctx->cb_queue_vma);
-   if (srv_ctx->cb_queue_vma)
-      pvr_srv_winsys_heap_free(srv_ctx->cb_queue_vma);
-   if (srv_ctx->cb_queue_bo)
-      pvr_srv_winsys_buffer_destroy(srv_ctx->cb_queue_bo);
+   VkResult destroy_res =
+      pvr_srv_rgx_destroy_compute_context(srv_ws->base.render_fd, srv_ctx->handle);
+   if (destroy_res != VK_SUCCESS)
+      srv_ws->base.compute_teardown_unquiesced = true;
+
+   list_for_each_entry_safe (struct pvr_srv_umq_slot,
+                             slot,
+                             &srv_ctx->umq_inflight_slots,
+                             link) {
+      const bool quiesced = !srv_ws->base.compute_teardown_unquiesced &&
+                            ((destroy_res == VK_SUCCESS) ||
+                             (slot->sync_fd >= 0 &&
+                              pvr_sync_fd_poll_ready(slot->sync_fd) > 0));
+      list_del(&slot->link);
+      if (quiesced) {
+         pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
+      } else {
+         if (slot->sync_fd >= 0) {
+            close(slot->sync_fd);
+            slot->sync_fd = -1;
+         }
+         srv_ws->base.compute_teardown_unquiesced = true;
+         list_addtail(&slot->link, &srv_ws->retained_umq_slots);
+      }
+   }
+   list_for_each_entry_safe (struct pvr_srv_umq_slot,
+                             slot,
+                             &srv_ctx->umq_pinned_slots,
+                             link) {
+      const bool quiesced = !srv_ws->base.compute_teardown_unquiesced &&
+                            ((destroy_res == VK_SUCCESS) ||
+                             (slot->sync_fd >= 0 &&
+                              pvr_sync_fd_poll_ready(slot->sync_fd) > 0));
+      list_del(&slot->link);
+      if (quiesced) {
+         pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
+      } else {
+         if (slot->sync_fd >= 0) {
+            close(slot->sync_fd);
+            slot->sync_fd = -1;
+         }
+         srv_ws->base.compute_teardown_unquiesced = true;
+         list_addtail(&slot->link, &srv_ws->retained_umq_slots);
+      }
+   }
+   list_for_each_entry_safe (struct pvr_srv_umq_slot,
+                             slot,
+                             &srv_ctx->umq_idle_slots,
+                             link) {
+      list_del(&slot->link);
+      if (srv_ws->base.compute_teardown_unquiesced) {
+         if (slot->sync_fd >= 0) {
+            close(slot->sync_fd);
+            slot->sync_fd = -1;
+         }
+         list_addtail(&slot->link, &srv_ws->retained_umq_slots);
+      } else {
+         pvr_srv_umq_slot_destroy(slot, srv_ws->base.alloc);
+      }
+   }
+   if (!srv_ws->base.compute_teardown_unquiesced && destroy_res == VK_SUCCESS) {
+      if (srv_ctx->cb_queue_bo && srv_ctx->cb_queue_bo->map)
+         pvr_srv_winsys_buffer_unmap(srv_ctx->cb_queue_bo, false);
+      if (srv_ctx->cb_queue_vma && srv_ctx->cb_queue_vma->bo)
+         pvr_srv_winsys_vma_unmap(srv_ctx->cb_queue_vma);
+      if (srv_ctx->cb_queue_vma)
+         pvr_srv_winsys_heap_free(srv_ctx->cb_queue_vma);
+      if (srv_ctx->cb_queue_bo)
+         pvr_srv_winsys_buffer_destroy(srv_ctx->cb_queue_bo);
+      if (srv_ctx->cb_queue_slot)
+         vk_free(srv_ws->base.alloc, srv_ctx->cb_queue_slot);
+   } else if (srv_ctx->cb_queue_slot) {
+      srv_ws->base.compute_teardown_unquiesced = true;
+      srv_ctx->cb_queue_slot->bo = srv_ctx->cb_queue_bo;
+      srv_ctx->cb_queue_slot->vma = srv_ctx->cb_queue_vma;
+      srv_ctx->cb_queue_slot->va = srv_ctx->cb_queue_va;
+      list_addtail(&srv_ctx->cb_queue_slot->link, &srv_ws->retained_umq_slots);
+   }
    close(srv_ctx->timeline);
    vk_free(srv_ws->base.alloc, srv_ctx);
 }
@@ -276,8 +503,8 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
    const struct pvr_device_info *dev_info,
    struct vk_sync *signal_sync)
 {
-   const struct pvr_srv_winsys_compute_ctx *srv_ctx =
-      to_pvr_srv_winsys_compute_ctx(ctx);
+   struct pvr_srv_winsys_compute_ctx *srv_ctx =
+      (struct pvr_srv_winsys_compute_ctx *)to_pvr_srv_winsys_compute_ctx(ctx);
    const struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ctx->ws);
    const uint8_t *stream = submit_info->fw_stream;
    struct pvr_volcanic_fwif_cmd_cdm cmd = { 0 };
@@ -323,16 +550,30 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       off += sizeof(uint32_t);
    }
 
+   struct pvr_srv_umq_slot *umq_slot = NULL;
    if (pvr_volcanic_uses_umq(dev_info)) {
+      if (srv_ctx->umq_lost)
+         return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+
+      /* Give each in-flight UMQ kick its own control page so queued kicks do
+       * not block on prior kicks (including external pending sync-file waits).
+       */
+      result = pvr_srv_umq_slot_acquire((struct pvr_srv_winsys *)srv_ws,
+                                        srv_ctx,
+                                        &umq_slot);
+      if (result != VK_SUCCESS)
+         return result;
+
       for (unsigned slot = 0U; slot < 4U; slot++) {
          uint64_t *cbq_slot =
-            (uint64_t *)((uint8_t *)srv_ctx->cb_queue_bo->map + slot * 0x80U);
+            (uint64_t *)((uint8_t *)umq_slot->bo->map + slot * 0x80U);
          cbq_slot[0] = UINT64_MAX;
          cbq_slot[1] = 0ULL;
       }
-      uint32_t *rr_init = (uint32_t *)((uint8_t *)srv_ctx->cb_queue_bo->map + 0x400);
+      uint32_t *rr_init = (uint32_t *)((uint8_t *)umq_slot->bo->map + 0x400);
       rr_init[0] = 0U;
       rr_init[1] = 0U;
+      memset((uint8_t *)umq_slot->bo->map + 0x800, 0, 0x800U);
 
       const uint64_t yuv_csc_va =
          srv_ws->general_heap.base.static_data_carveout_addr.addr +
@@ -341,11 +582,11 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       csf4_cmd.frame_num = submit_info->frame_num;
       csf4_cmd.regs.tpu_border_colour_table = border_color_table >> 2;
       csf4_cmd.regs.tpu_yuv_csc_coeff = yuv_csc_va >> 2;
-      csf4_cmd.regs.cdm_cb_queue = srv_ctx->cb_queue_va;
+      csf4_cmd.regs.cdm_cb_queue = umq_slot->va;
       csf4_cmd.regs.cdm_cb_base = cdm_ctrl_stream_base;
       csf4_cmd.regs.cdm_cb = 0xffffffffU;
       csf4_cmd.regs.pad_2c = 0U;
-      csf4_cmd.regs.cdm_stack_state = srv_ctx->cb_queue_va + 0x800ULL;
+      csf4_cmd.regs.cdm_stack_state = umq_slot->va + 0x800ULL;
       csf4_cmd.regs.cdm_resume_pds1 = (uint64_t)cdm_resume_pds1;
       csf4_cmd.regs.cdm_context_state_base_addr =
          cdm_context_state_base & ~UINT64_C(0x7f);
@@ -373,22 +614,21 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       cmd_sz = sizeof(cmd);
    }
 
-   __asm__ volatile("dsb sy" ::: "memory");
+   pvr_cpu_to_device_barrier();
 
    if (submit_info->wait) {
       struct pvr_srv_sync *srv_wait_sync = to_srv_sync(submit_info->wait);
-
-      if (srv_wait_sync->fd >= 0) {
-         in_fd = os_dupfd_cloexec(srv_wait_sync->fd);
-         if (in_fd == -1) {
-            return vk_errorf(NULL,
-                             VK_ERROR_OUT_OF_HOST_MEMORY,
-                             "dup called on wait sync failed, Errno: %s",
-                             strerror(errno));
-         }
+      result = pvr_srv_sync_dup_fd(srv_wait_sync, &in_fd);
+      if (result != VK_SUCCESS) {
+         if (umq_slot)
+            pvr_srv_umq_slot_release_idle((struct pvr_srv_winsys *)srv_ws,
+                                          srv_ctx,
+                                          umq_slot);
+         return result;
       }
    }
 
+   const uint64_t retry_deadline = pvr_srv_kick_retry_deadline_ns();
    do {
       result = pvr_srv_rgx_kick_cdm(srv_ws->base.render_fd,
                                     srv_ws->abi,
@@ -400,13 +640,58 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
                                     cmd_ptr,
                                     submit_info->frame_num,
                                     &fence);
+      if (result == VK_NOT_READY) {
+         if (pvr_winsys_is_device_lost(&srv_ws->base) ||
+             (retry_deadline != UINT64_MAX &&
+              (uint64_t)os_time_get_nano() >= retry_deadline)) {
+            result = vk_error(NULL, VK_ERROR_DEVICE_LOST);
+            break;
+         }
+         sched_yield();
+      }
    } while (result == VK_NOT_READY);
 
    if (in_fd >= 0)
       close(in_fd);
 
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      if (umq_slot)
+         pvr_srv_umq_slot_release_idle((struct pvr_srv_winsys *)srv_ws,
+                                       srv_ctx,
+                                       umq_slot);
       return result;
+   }
+
+   if ((umq_slot || signal_sync) && fence < 0) {
+      if (umq_slot) {
+         list_addtail(&umq_slot->link, &srv_ctx->umq_pinned_slots);
+         srv_ctx->umq_lost = true;
+      }
+      return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+   }
+
+   if (umq_slot) {
+      if (!signal_sync) {
+         umq_slot->sync_fd = fence;
+         fence = -1;
+         list_addtail(&umq_slot->link, &srv_ctx->umq_inflight_slots);
+      } else {
+         int tracked_fd = os_dupfd_cloexec(fence);
+         if (tracked_fd >= 0) {
+            umq_slot->sync_fd = tracked_fd;
+            list_addtail(&umq_slot->link, &srv_ctx->umq_inflight_slots);
+         } else {
+            /* Do not block the caller after kick acceptance; pin the slot and
+             * retain ownership of the completion fence without returning it.
+             */
+            umq_slot->sync_fd = fence;
+            fence = -1;
+            list_addtail(&umq_slot->link, &srv_ctx->umq_pinned_slots);
+            srv_ctx->umq_lost = true;
+            return vk_error(NULL, VK_ERROR_DEVICE_LOST);
+         }
+      }
+   }
 
    if (signal_sync) {
       pvr_srv_set_sync_payload(to_srv_sync(signal_sync), fence);

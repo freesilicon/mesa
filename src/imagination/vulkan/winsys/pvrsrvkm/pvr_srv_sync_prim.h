@@ -49,6 +49,7 @@ struct pvr_srv_sync_prim {
 
 VkResult pvr_srv_sync_prim_block_init(struct pvr_srv_winsys *srv_ws);
 void pvr_srv_sync_prim_block_finish(struct pvr_srv_winsys *srv_ws);
+void pvr_srv_sync_prim_block_finish_host(struct pvr_srv_winsys *srv_ws);
 
 struct pvr_srv_sync_prim *
 pvr_srv_sync_prim_alloc(struct pvr_srv_winsys *srv_ws);
