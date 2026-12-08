@@ -1636,6 +1636,18 @@ VkResult pvr_srv_rgx_kick_compute2(int fd,
    return VK_SUCCESS;
 }
 
+#define PVR_SRV_SYNC_NAME_LENGTH 32U
+
+static void pvr_srv_copy_sync_name(char dst[PVR_SRV_SYNC_NAME_LENGTH],
+                                   const char *src)
+{
+   memset(dst, 0, PVR_SRV_SYNC_NAME_LENGTH);
+   if (src) {
+      size_t len = strnlen(src, PVR_SRV_SYNC_NAME_LENGTH - 1U);
+      memcpy(dst, src, len);
+   }
+}
+
 VkResult pvr_srv_rgx_kick_cdm(int fd,
                               const struct pvr_srv_abi *abi,
                               void *compute_context,
@@ -1647,6 +1659,10 @@ VkResult pvr_srv_rgx_kick_cdm(int fd,
                               uint32_t ext_job_ref,
                               int32_t *const update_fence_out)
 {
+   char fence_name_buf[PVR_SRV_SYNC_NAME_LENGTH];
+
+   pvr_srv_copy_sync_name(fence_name_buf, update_fence_name);
+
    struct {
       uint64_t deadline_in_us;
       void *compute_ctx;
@@ -1674,7 +1690,7 @@ VkResult pvr_srv_rgx_kick_cdm(int fd,
       .client_update_value = NULL,
       .sync_pmr_flags = NULL,
       .dm_cmd = dm_cmd,
-      .update_fence_name = update_fence_name,
+      .update_fence_name = fence_name_buf,
       .client_update_ufo_sync_prim_block = NULL,
       .sync_pmrs = NULL,
       .check_fence_fd = check_fence_fd,
@@ -2446,6 +2462,12 @@ VkResult pvr_srv_rgx_kick_render2_ddk25(
    uint32_t num_mrts,
    uint64_t deadline)
 {
+   char geom_fence_name_buf[PVR_SRV_SYNC_NAME_LENGTH];
+   char frag_fence_name_buf[PVR_SRV_SYNC_NAME_LENGTH];
+
+   pvr_srv_copy_sync_name(geom_fence_name_buf, update_fence_name);
+   pvr_srv_copy_sync_name(frag_fence_name_buf, update_fence_name_frag);
+
    struct pvr_srv_rgx_kick_ta3d2_ddk25_cmd cmd = {
       .deadline = deadline,
       .hw_rt_dataset = hw_rt_dataset,
@@ -2463,8 +2485,8 @@ VkResult pvr_srv_rgx_kick_render2_ddk25(
       .cmd_3d = cmd_frag,
       .cmd_3d_pr = cmd_frag_pr,
       .cmd_ta = cmd_geom,
-      .update_fence_name = update_fence_name,
-      .update_fence_name_3d = update_fence_name_frag,
+      .update_fence_name = geom_fence_name_buf,
+      .update_fence_name_3d = frag_fence_name_buf,
       .client_3d_update_sync_prim_block = client_frag_update_sync_prim_block,
       .client_ta_fence_sync_prim_block = client_geom_fence_sync_prim_block,
       .client_ta_update_sync_prim_block = client_geom_update_sync_prim_block,
