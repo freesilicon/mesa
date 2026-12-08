@@ -2412,6 +2412,8 @@ struct vemit_ctx {
    uint16_t mul64_temp_scratch; /* UINT16_MAX until allocated; 8-temp scratch for IMADD64 */
    struct vssbo_addr ssbo_addr[256]; /* per-block tracked SH+off32 SSBO pairs */
    struct vsh_copy temp_from_sh[256]; /* elided mbyp r_hi, sh_hi before ADD64_32 */
+   bool spill_base_folded;
+   uint16_t spill_sh_base;
    bool emitted_olchk;
    bool has_last_psb_wr;
    uint32_t last_psb_wr_dword;
@@ -7187,12 +7189,79 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
       if (d0.bank == PCO_VOLCANIC_BANK_NONE && d1.bank == PCO_VOLCANIC_BANK_NONE)
          break;
 
+      /* Folded RA register spill base:
+       * (r0, r1) = SH[spill_info] + LOCAL_ADDR_INST_NUM * SH[spill_info + 2].
+       * Compute flat_inst_id * spill_stride into r0 and latch spill_sh_base.
+       */
+      const pco_common_data *common = &vc->shader->data.common;
+      if (common->spilled_temps > 0U &&
+          common->spill_info.count >= 3U &&
+          common->spilled_temps * sizeof(uint32_t) <= UINT16_MAX &&
+          d0.bank == PCO_VOLCANIC_BANK_TEMP && d0.index == 0U &&
+          d1.bank == PCO_VOLCANIC_BANK_TEMP && d1.index == 1U &&
+          s2.bank == PCO_VOLCANIC_BANK_SH &&
+          s2.index == common->spill_info.start && (s2.index & 1U) == 0U &&
+          s3.bank == PCO_VOLCANIC_BANK_SH &&
+          s3.index == common->spill_info.start + 1U &&
+          !instr->src[0].neg && !instr->src[0].abs &&
+          !instr->src[1].neg && !instr->src[1].abs &&
+          !instr->src[2].neg && !instr->src[2].abs &&
+          (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK)) {
+         struct pco_volcanic_reg sh_stride = pco_vreg_none();
+         if (vreg_is_local_addr_inst_num(s1) &&
+             s0.bank == PCO_VOLCANIC_BANK_SH &&
+             s0.index == common->spill_info.start + 2U) {
+            sh_stride = s0;
+         } else if (vreg_is_local_addr_inst_num(s0) &&
+                    s1.bank == PCO_VOLCANIC_BANK_SH &&
+                    s1.index == common->spill_info.start + 2U) {
+            sh_stride = s1;
+         }
+         if (sh_stride.bank == PCO_VOLCANIC_BANK_SH) {
+            if (!vemit_flat_inst_id(vc, cc, d0) ||
+                !vemit_int_mul_or_mad_ext(vc, cc, PCO_VOLCANIC_INT_FMT_U32, d0,
+                                          d0, false, false, sh_stride, false, false,
+                                          -1, false, pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                                          false, false))
+               return false;
+            vssbo_invalidate_instr_dests(vc, instr);
+            vc->spill_base_folded = true;
+            vc->spill_sh_base = s2.index;
+            return true;
+         }
+      }
+
+      /* Folded RA per-access spill address:
+       * (r2, r3) = slot * 4 + (r0, r1) -> keep byte offset in r2 over spill_sh_base.
+       */
+      if (vc->spill_base_folded &&
+          d0.bank == PCO_VOLCANIC_BANK_TEMP && d0.index == 2U &&
+          d1.bank == PCO_VOLCANIC_BANK_TEMP && d1.index == 3U &&
+          s2.bank == PCO_VOLCANIC_BANK_TEMP && s2.index == 0U &&
+          s3.bank == PCO_VOLCANIC_BANK_TEMP && s3.index == 1U &&
+          !instr->src[0].neg && !instr->src[0].abs &&
+          !instr->src[1].neg && !instr->src[1].abs &&
+          !instr->src[2].neg && !instr->src[2].abs &&
+          (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK)) {
+         if (!vemit_int_mul_or_mad_ext(vc, cc, PCO_VOLCANIC_INT_FMT_U32, d0,
+                                       s0, false, false, s1, false, false, -1,
+                                       true, s2, false, false))
+            return false;
+         vssbo_invalidate_instr_dests(vc, instr);
+         vc->ssbo_addr[d0.index] = (struct vssbo_addr){
+            .valid = true,
+            .sh_base = vc->spill_sh_base,
+            .off_reg = d0.index,
+            .hi_reg = d1.index,
+         };
+         return true;
+      }
+
       /* Scratch/SSBO SH-base DMA fold: when (s2, s3) is an even-aligned SH
        * 64-bit base pair and (d0, d1) feeds only DMA/ADD64_32 address operands,
        * compute the 32-bit byte offset d0 = s0 * s1 directly and let hardware
        * DMA perform (sh_base + off32) natively.
        */
-      const pco_common_data *common = &vc->shader->data.common;
       uint32_t stride;
       const bool instance0 = vreg_is_local_addr_inst_num(s0);
       struct pco_volcanic_reg factor = instance0 ? s1 : s0;
@@ -9331,6 +9400,8 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       vc.emitted_olchk = false;
       vc.has_last_psb_wr = false;
       vc.last_psb_wr_dword = 0;
+      vc.spill_base_folded = false;
+      vc.spill_sh_base = 0U;
 
       /* Align subsequent functions to 16B (4 dwords) via CTRL.NOP. */
       unsigned rem = vemit_cur_dword(&vc) & 3U;

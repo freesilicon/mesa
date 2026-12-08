@@ -349,8 +349,7 @@ static void pvr_volcanic_setup_compute_data(pco_data *data,
    pvr_volcanic_setup_dynamic_descriptors(data, layout);
 
    /* Reserve spill_info (addr_lo, addr_hi, block_size) after descriptors on
-    * non-compact pipelines so large register-pressure kernels never abort in
-    * pco_ra::setup_spill_base() and instead fail closed cleanly at encode.
+    * non-compact pipelines so large register-pressure kernels can spill safely.
     */
    if (!compact_8sh) {
       data->common.shareds = ALIGN_POT(data->common.shareds, 2U);
@@ -2084,6 +2083,8 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          pipeline->compute.uses_barriers = cs_data->common.uses.barriers;
          pipeline->compute.scratch_info = cs_data->common.scratch_info;
          pipeline->compute.scratch_size = cs_data->common.scratch;
+         pipeline->compute.spill_info = cs_data->common.spill_info;
+         pipeline->compute.spill_size = cs_data->common.spilled_temps * sizeof(uint32_t);
          pipeline->compute.point_sampler = cs_data->common.point_sampler;
          pipeline->compute.push_consts_range = cs_data->common.push_consts.range;
          pipeline->compute.num_workgroups_range =

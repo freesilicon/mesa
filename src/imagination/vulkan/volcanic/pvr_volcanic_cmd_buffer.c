@@ -599,6 +599,8 @@ void pvr_volcanic_cmd_buffer_reset_state(
    cmd_buffer->draw.push_constants_size = 0U;
    cmd_buffer->scratch_bo = NULL;
    cmd_buffer->scratch_bo_size = 0U;
+   cmd_buffer->spill_bo = NULL;
+   cmd_buffer->spill_bo_size = 0U;
    cmd_buffer->status = VK_SUCCESS;
 }
 
@@ -1318,23 +1320,24 @@ static void pvr_volcanic_clear_shared_gap(uint32_t *image,
 }
 
 static bool
-pvr_volcanic_write_scratch(struct pvr_volcanic_cmd_buffer *cmd_buffer,
-                           uint32_t *sh_buf,
-                           unsigned total_sh_dw,
-                           unsigned scratch_size,
-                           pco_range range)
+pvr_volcanic_write_instance_bo(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                               struct pvr_bo **bo,
+                               size_t *bo_size,
+                               uint32_t *sh_buf,
+                               unsigned total_sh_dw,
+                               unsigned stride_bytes,
+                               pco_range range)
 {
    struct pvr_device *device = cmd_buffer->device;
-   if (range.count >= 3U && scratch_size > 0U &&
+   if (range.count >= 3U && stride_bytes > 0U &&
        range.start + 3U <= total_sh_dw) {
       /* Volcanic DXT-48-1536: 6 USC clusters * 64 slots * 128 instances = 49152
        * simultaneous hardware instances; flat_inst_id is clamped to 0..65535.
        * The shader stride stays fixed when a larger allocation is reused.
        */
       const size_t req_bytes =
-         ALIGN_POT((size_t)scratch_size * 65536ULL, 4096ULL);
-      if (!cmd_buffer->scratch_bo ||
-          cmd_buffer->scratch_bo_size < req_bytes) {
+         ALIGN_POT((size_t)stride_bytes * 65536ULL, 4096ULL);
+      if (!*bo || *bo_size < req_bytes) {
          struct pvr_bo *sbo = NULL;
          VkResult sres = pvr_bo_alloc(device,
                                       device->heaps.general_heap,
@@ -1348,13 +1351,13 @@ pvr_volcanic_write_scratch(struct pvr_volcanic_cmd_buffer *cmd_buffer,
             return false;
          }
          list_addtail(&sbo->link, &cmd_buffer->bo_list);
-         cmd_buffer->scratch_bo = sbo;
-         cmd_buffer->scratch_bo_size = req_bytes;
+         *bo = sbo;
+         *bo_size = req_bytes;
       }
-      const uint64_t sva = cmd_buffer->scratch_bo->vma->dev_addr.addr;
+      const uint64_t sva = (*bo)->vma->dev_addr.addr;
       sh_buf[range.start + 0U] = (uint32_t)(sva & 0xffffffffULL);
       sh_buf[range.start + 1U] = (uint32_t)(sva >> 32);
-      sh_buf[range.start + 2U] = scratch_size;
+      sh_buf[range.start + 2U] = stride_bytes;
    }
    return true;
 }
@@ -1472,10 +1475,14 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       pipeline->compute.global_shmem && pipeline->compute.shared_size > 0U;
    const bool need_const_pool = pipeline->compute.const_pool_count > 0U;
 
+   const bool need_reg_spill =
+      pipeline->compute.spill_info.count > 0U &&
+      pipeline->compute.spill_size > 0U;
+
    if (pipeline->compute.desc_set_used_mask == 0U && !need_spill_sh &&
        !need_push_consts && !need_num_wgs && !need_global_shmem &&
        !need_const_pool && !pipeline->compute.point_sampler.count &&
-       !pipeline->compute.scratch_info.count)
+       !pipeline->compute.scratch_info.count && !need_reg_spill)
       return VK_SUCCESS;
 
    uint32_t bound_sets = 0U;
@@ -1486,7 +1493,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    if (bound_sets == 0U && !need_spill_sh && !need_push_consts &&
        !need_num_wgs && !need_global_shmem && !need_const_pool && !pipeline->compute.point_sampler.count &&
-       !pipeline->compute.scratch_info.count) {
+       !pipeline->compute.scratch_info.count && !need_reg_spill) {
       if (mode <= PVR_VOLCANIC_CDM_FENCE_TIER1) {
          pvr_volcanic_emit_cdm_fence_with_dependency(
             cmd_buffer, sub_cmd, mode == PVR_VOLCANIC_CDM_FENCE_TIER1);
@@ -1620,8 +1627,18 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       }
    }
    pvr_volcanic_clear_shared_gap(sh_img, &initialized, sh_dwords, 0);
-   if (!pvr_volcanic_write_scratch(cmd_buffer, sh_img, sh_dwords,
-                                   pipeline->compute.scratch_size, pipeline->compute.scratch_info) ||
+   if (!pvr_volcanic_write_instance_bo(cmd_buffer,
+                                       &cmd_buffer->scratch_bo,
+                                       &cmd_buffer->scratch_bo_size,
+                                       sh_img, sh_dwords,
+                                       pipeline->compute.scratch_size,
+                                       pipeline->compute.scratch_info) ||
+       !pvr_volcanic_write_instance_bo(cmd_buffer,
+                                       &cmd_buffer->spill_bo,
+                                       &cmd_buffer->spill_bo_size,
+                                       sh_img, sh_dwords,
+                                       pipeline->compute.spill_size,
+                                       pipeline->compute.spill_info) ||
        !pvr_volcanic_write_static_sampler(cmd_buffer, sh_img, sh_dwords,
                                           pipeline->compute.point_sampler, false))
       return cmd_buffer->status;
@@ -3480,8 +3497,11 @@ static bool pvr_volcanic_build_stage_sh_pds(
          MIN2(pc_dw * 4U, (uint32_t)sizeof(cmd_buffer->draw.push_constants));
       memcpy(sh_buf + push_const_start, cmd_buffer->draw.push_constants, pc_bytes);
    }
-   if (!pvr_volcanic_write_scratch(cmd_buffer, sh_buf, total_sh_dw, scratch_size,
-                                   (pco_range){ .start = scratch_start, .count = scratch_count }))
+   if (!pvr_volcanic_write_instance_bo(cmd_buffer,
+                                       &cmd_buffer->scratch_bo,
+                                       &cmd_buffer->scratch_bo_size,
+                                       sh_buf, total_sh_dw, scratch_size,
+                                       (pco_range){ .start = scratch_start, .count = scratch_count }))
       return false;
 
    struct pvr_winsys_heap *tex_state_heap = device->heaps.texture_state_heap;
