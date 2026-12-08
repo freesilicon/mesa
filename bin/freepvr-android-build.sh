@@ -208,6 +208,23 @@ if [[ -n "$JOBS" ]] && ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
    die "--jobs must be a positive integer (got: $JOBS)"
 fi
 
+to_abs_path() {
+   local p="$1"
+   if [[ -z "$p" || "$p" == /* ]]; then
+      printf '%s\n' "$p"
+   else
+      printf '%s/%s\n' "$PWD" "$p"
+   fi
+}
+
+BUILD_DIR="$(to_abs_path "$BUILD_DIR")"
+OUT_DIR="$(to_abs_path "$OUT_DIR")"
+ADPKG_OUT="$(to_abs_path "$ADPKG_OUT")"
+TERMUX_OUT="$(to_abs_path "$TERMUX_OUT")"
+PRECOMP_DIR="$(to_abs_path "$PRECOMP_DIR")"
+VERIFY_ONLY="$(to_abs_path "$VERIFY_ONLY")"
+PACKAGE_ONLY="$(to_abs_path "$PACKAGE_ONLY")"
+
 detect_host_prebuilt() {
    case "$(uname -s)" in
       Linux)  echo "linux-x86_64" ;;
