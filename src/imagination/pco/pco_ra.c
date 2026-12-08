@@ -32,12 +32,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#define PCO_SPILL_MAX_SRC_REGS 4U
+#define PCO_SPILL_RESERVED_TEMPS (6U + PCO_SPILL_MAX_SRC_REGS)
+
 /** Live range of an SSA variable. */
 struct live_range {
    unsigned channels;
    unsigned start;
    unsigned end;
 };
+
+struct live_range_entry {
+   unsigned var;
+   unsigned start;
+   unsigned end;
+};
+
+static int cmp_live_range_entry(const void *lhs, const void *rhs)
+{
+   const struct live_range_entry *a = lhs;
+   const struct live_range_entry *b = rhs;
+
+   if (a->start != b->start)
+      return (a->start < b->start) ? -1 : 1;
+   if (a->end != b->end)
+      return (a->end < b->end) ? -1 : 1;
+   if (a->var != b->var)
+      return (a->var < b->var) ? -1 : 1;
+   return 0;
+}
 
 /** Vector override information. */
 struct vec_override {
@@ -65,6 +88,8 @@ typedef struct _pco_ra_ctx {
    pco_ref spill_inst_addr_comps[2];
    pco_ref spill_addr_comps[2];
    pco_ref spill_data;
+   pco_ref spill_off;
+   pco_ref spill_src_data[PCO_SPILL_MAX_SRC_REGS];
    pco_ref spill_addr;
    pco_ref spill_addr_data;
 } pco_ra_ctx;
@@ -87,37 +112,6 @@ static bool vec_has_repeated_ssas(pco_instr *vec)
    }
 
    return false;
-}
-
-static void pco_extend_live_range(pco_ref origin,
-                                  pco_ref current_ref,
-                                  pco_instr *current_instr,
-                                  struct hash_table_u64 *overrides,
-                                  struct live_range *live_ranges)
-{
-   pco_foreach_instr_in_func_from (instr, current_instr) {
-      pco_foreach_instr_src_ssa (psrc, instr) {
-         if (current_ref.val != psrc->val)
-            continue;
-
-         pco_foreach_instr_dest_ssa (pdest, instr) {
-            struct vec_override *override =
-               _mesa_hash_table_u64_search(overrides, pdest->val);
-
-            if (override) {
-               live_ranges[origin.val].end =
-                  MAX2(live_ranges[origin.val].end,
-                       live_ranges[override->ref.val].end);
-               break;
-            }
-
-            live_ranges[origin.val].end =
-               MAX2(live_ranges[origin.val].end, instr->index);
-         }
-
-         break;
-      }
-   }
 }
 
 typedef struct _pco_use {
@@ -378,36 +372,59 @@ static void setup_spill_base(pco_shader *shader,
                pco_ref_null());
 }
 
-static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
+static void spill_batch(const unsigned *spill_indices,
+                        unsigned spill_count,
+                        pco_func *func,
+                        pco_ra_ctx *ctx)
 {
-   unsigned spill_offset = ctx->spilled_temps++;
+   assert(spill_count > 0U);
 
-   pco_foreach_instr_in_func (instr, func) {
+   const unsigned num_ssas = func->next_ssa;
+   int32_t *ssa_to_slot = malloc(num_ssas * sizeof(*ssa_to_slot));
+   assert(ssa_to_slot != NULL);
+   for (unsigned i = 0; i < num_ssas; ++i)
+      ssa_to_slot[i] = -1;
+
+   for (unsigned k = 0; k < spill_count; ++k) {
+      unsigned ssa = spill_indices[k];
+      assert(ssa < num_ssas);
+      assert(ssa_to_slot[ssa] < 0);
+      ssa_to_slot[ssa] = (int32_t)(ctx->spilled_temps++);
+   }
+
+   const unsigned dest_reg_idx = pco_ref_get_temp(ctx->spill_data);
+   const unsigned first_src_reg = pco_ref_get_temp(ctx->spill_src_data[0]);
+
+   pco_foreach_instr_in_func_safe (instr, func) {
       pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
       pco_foreach_instr_dest_ssa (pdest, instr) {
-         if (pdest->val != spill_index)
+         if (pdest->val >= num_ssas)
             continue;
 
-         pco_ref imm_off = pco_ref_imm32(spill_offset);
-         pco_movi32(&b, ctx->spill_data, imm_off);
-         pco_imadd64(&b,
-                     ctx->spill_addr_comps[0],
-                     ctx->spill_addr_comps[1],
-                     ctx->spill_data,
-                     pco_4,
-                     ctx->spill_inst_addr_comps[0],
-                     ctx->spill_inst_addr_comps[1],
-                     pco_ref_null());
+         int32_t slot = ssa_to_slot[pdest->val];
+         if (slot < 0)
+            continue;
 
-         /**/
-
-         *pdest = ctx->spill_data;
+         pdest->type = PCO_REF_TYPE_REG;
+         pdest->reg_class = PCO_REG_CLASS_TEMP;
+         pdest->val = dest_reg_idx;
 
          pco_instr *next_instr = pco_next_instr(instr);
          if (next_instr && next_instr->op == PCO_OP_WDF)
             b.cursor = pco_cursor_after_instr(next_instr);
          else
             b.cursor = pco_cursor_after_instr(instr);
+
+         pco_ref imm_off = pco_ref_imm32((unsigned)slot);
+         pco_movi32(&b, ctx->spill_off, imm_off);
+         pco_imadd64(&b,
+                     ctx->spill_addr_comps[0],
+                     ctx->spill_addr_comps[1],
+                     ctx->spill_off,
+                     pco_4,
+                     ctx->spill_inst_addr_comps[0],
+                     ctx->spill_inst_addr_comps[1],
+                     pco_ref_null());
 
          pco_st32(&b,
                   ctx->spill_data,
@@ -422,40 +439,84 @@ static void spill(unsigned spill_index, pco_func *func, pco_ra_ctx *ctx)
          break;
       }
 
-      b.cursor = pco_cursor_before_instr(instr);
-      bool load_done = false;
-      pco_foreach_instr_src_ssa (pdest, instr) {
-         if (pdest->val != spill_index)
+      uint32_t used_src_mask = 0U;
+      pco_foreach_instr_src (psrc, instr) {
+         if (!pco_ref_is_reg(*psrc) ||
+             pco_ref_get_reg_class(*psrc) != PCO_REG_CLASS_TEMP)
             continue;
 
-         if (!load_done) {
-            pco_ref imm_off = pco_ref_imm32(spill_offset);
-            pco_movi32(&b, ctx->spill_data, imm_off);
+         unsigned reg = pco_ref_get_temp(*psrc);
+         if (reg >= first_src_reg &&
+             reg < first_src_reg + PCO_SPILL_MAX_SRC_REGS) {
+            used_src_mask |= BITFIELD_BIT(reg - first_src_reg);
+         }
+      }
+
+      b.cursor = pco_cursor_before_instr(instr);
+      unsigned loaded_ssa[PCO_SPILL_MAX_SRC_REGS];
+      unsigned loaded_reg[PCO_SPILL_MAX_SRC_REGS];
+      unsigned loaded_count = 0U;
+
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val >= num_ssas)
+            continue;
+
+         int32_t slot = ssa_to_slot[psrc->val];
+         if (slot < 0)
+            continue;
+
+         unsigned reg_idx = ~0U;
+         for (unsigned j = 0; j < loaded_count; ++j) {
+            if (loaded_ssa[j] == psrc->val) {
+               reg_idx = loaded_reg[j];
+               break;
+            }
+         }
+
+         if (reg_idx == ~0U) {
+            unsigned slot_idx = 0U;
+            while (slot_idx < PCO_SPILL_MAX_SRC_REGS &&
+                   (used_src_mask & BITFIELD_BIT(slot_idx))) {
+               ++slot_idx;
+            }
+            assert(slot_idx < PCO_SPILL_MAX_SRC_REGS);
+            used_src_mask |= BITFIELD_BIT(slot_idx);
+
+            pco_ref dst_reg = ctx->spill_src_data[slot_idx];
+            reg_idx = pco_ref_get_temp(dst_reg);
+            assert(loaded_count < PCO_SPILL_MAX_SRC_REGS);
+            loaded_ssa[loaded_count] = psrc->val;
+            loaded_reg[loaded_count] = reg_idx;
+            ++loaded_count;
+
+            pco_ref imm_off = pco_ref_imm32((unsigned)slot);
+            pco_movi32(&b, ctx->spill_off, imm_off);
             pco_imadd64(&b,
                         ctx->spill_addr_comps[0],
                         ctx->spill_addr_comps[1],
-                        ctx->spill_data,
+                        ctx->spill_off,
                         pco_4,
                         ctx->spill_inst_addr_comps[0],
                         ctx->spill_inst_addr_comps[1],
                         pco_ref_null());
 
             pco_ld(&b,
-                   ctx->spill_data,
+                   dst_reg,
                    pco_ref_drc(PCO_DRC_0),
                    pco_ref_imm8(1),
                    ctx->spill_addr,
                    .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
 
             pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
-
-            load_done = true;
          }
 
-         *pdest = ctx->spill_data;
+         psrc->type = PCO_REF_TYPE_REG;
+         psrc->reg_class = PCO_REG_CLASS_TEMP;
+         psrc->val = reg_idx;
       }
    }
 
+   free(ssa_to_slot);
    pco_index(func->parent_shader, false);
 }
 
@@ -822,6 +883,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    /* Extend lifetimes of non-overriden vecs that have comp instructions. */
+   unsigned *comp_origin =
+      ralloc_array_size(ra_regs, sizeof(*comp_origin), num_ssas);
+   memset(comp_origin, 0xff, num_ssas * sizeof(*comp_origin));
+   unsigned *comp_def_idx =
+      rzalloc_array_size(ra_regs, sizeof(*comp_def_idx), num_ssas);
+   bool has_unoverridden_comp = false;
+
    pco_foreach_instr_in_func (instr, func) {
       if (instr->op != PCO_OP_COMP)
          continue;
@@ -842,8 +910,39 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
       }
 
-      pco_extend_live_range(src_vec, dest, instr, overrides, live_ranges);
+      assert(pco_ref_is_ssa(src_vec));
+      comp_origin[dest.val] = src_vec.val;
+      comp_def_idx[dest.val] = instr->index;
+      has_unoverridden_comp = true;
    }
+
+   if (has_unoverridden_comp) {
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            unsigned origin = comp_origin[psrc->val];
+            if (origin == ~0U || instr->index <= comp_def_idx[psrc->val])
+               continue;
+
+            pco_foreach_instr_dest_ssa (pdest, instr) {
+               struct vec_override *override =
+                  _mesa_hash_table_u64_search(overrides, pdest->val);
+
+               if (override) {
+                  live_ranges[origin].end =
+                     MAX2(live_ranges[origin].end,
+                          live_ranges[override->ref.val].end);
+                  break;
+               }
+
+               live_ranges[origin].end =
+                  MAX2(live_ranges[origin].end, instr->index);
+            }
+         }
+      }
+   }
+
+   ralloc_free(comp_def_idx);
+   ralloc_free(comp_origin);
 
    /* Extend lifetimes of vars in loops. */
    pco_foreach_loop_in_func (loop, func) {
@@ -877,20 +976,48 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (live_ranges[var].start != ~0U && live_ranges[var].end == 0)
          live_ranges[var].end = live_ranges[var].start;
 
-   /* Build interference graph from overlapping live ranges. */
-   for (unsigned var0 = 0; var0 < num_vars; ++var0) {
-      if (live_ranges[var0].start == ~0U)
-         continue;
+   /* Build interference graph from overlapping live ranges via sweep line. */
+   unsigned order_count = 0;
+   struct live_range_entry *order =
+      rzalloc_array_size(ra_regs, sizeof(*order), num_vars);
+   unsigned *active = rzalloc_array_size(ra_regs, sizeof(*active), num_vars);
 
-      for (unsigned var1 = var0 + 1; var1 < num_vars; ++var1) {
-         /* If the live ranges overlap, the register nodes interfere. */
-         if (live_ranges[var1].start != ~0U &&
-             !(live_ranges[var0].start >= live_ranges[var1].end ||
-               live_ranges[var1].start >= live_ranges[var0].end)) {
-            ra_add_node_interference(ra_graph, var0, var1);
-         }
-      }
+   for (unsigned var = 0; var < num_vars; ++var) {
+      if (live_ranges[var].start == ~0U)
+         continue;
+      order[order_count++] = (struct live_range_entry){
+         .var = var,
+         .start = live_ranges[var].start,
+         .end = live_ranges[var].end,
+      };
    }
+
+   if (order_count > 1U)
+      qsort(order, order_count, sizeof(*order), cmp_live_range_entry);
+
+   unsigned active_count = 0;
+   for (unsigned i = 0; i < order_count; ++i) {
+      unsigned cur = order[i].var;
+      unsigned cur_start = order[i].start;
+      unsigned cur_end = order[i].end;
+
+      for (unsigned j = 0; j < active_count;) {
+         unsigned a = active[j];
+         if (live_ranges[a].end <= cur_start) {
+            active[j] = active[--active_count];
+            continue;
+         }
+         if (live_ranges[a].start < cur_end)
+            ra_add_node_interference(ra_graph, a, cur);
+         ++j;
+      }
+
+      if (cur_start < cur_end)
+         active[active_count++] = cur;
+   }
+
+   ralloc_free(active);
+   ralloc_free(order);
 
    pco_foreach_instr_in_func_rev (vec, func) {
       if (vec->op != PCO_OP_VEC)
@@ -924,6 +1051,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
    if (!allocated || force_spill) {
       if (ctx->state < PCO_RA_CTX_STATE_SPILLING && !ctx->temp_alloc_offset) {
+         assert(ctx->allocable_temps > PCO_SPILL_RESERVED_TEMPS);
+
          ctx->spill_inst_addr_comps[0] = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
          ctx->spill_inst_addr_comps[1] = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
 
@@ -931,37 +1060,211 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          ctx->spill_addr_comps[1] = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
 
          ctx->spill_data = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+         ctx->spill_off = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+         for (unsigned s = 0; s < PCO_SPILL_MAX_SRC_REGS; ++s) {
+            ctx->spill_src_data[s] = pco_ref_hwreg(6U + s, PCO_REG_CLASS_TEMP);
+         }
 
          ctx->spill_addr = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 2);
          ctx->spill_addr_data = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 3);
 
-         ctx->allocable_temps -= 5;
-         ctx->temp_alloc_offset = 5;
+         ctx->allocable_temps -= PCO_SPILL_RESERVED_TEMPS;
+         ctx->temp_alloc_offset = PCO_SPILL_RESERVED_TEMPS;
 
          setup_spill_base(func->parent_shader, ctx->spill_inst_addr_comps);
          ctx->state = PCO_RA_CTX_STATE_SPILLING;
       }
 
       unsigned *uses = rzalloc_array_size(ra_regs, sizeof(*uses), num_ssas);
-      pco_foreach_instr_in_func (instr, func) {
-         pco_foreach_instr_src_ssa (psrc, instr) {
-            if (pco_ref_get_chans(*psrc) > 1)
-               continue;
-
-            ++uses[psrc->val];
+      BITSET_WORD *non_spillable =
+         rzalloc_array_size(ra_regs,
+                            sizeof(*non_spillable),
+                            BITSET_WORDS(num_ssas));
+      for (unsigned u = 0; u < num_ssas; ++u) {
+         if (live_ranges[u].start == ~0U || live_ranges[u].channels != 1U ||
+             _mesa_hash_table_u64_search(overrides, u)) {
+            BITSET_SET(non_spillable, u);
          }
       }
 
-      for (unsigned u = 0; u < num_ssas; ++u)
-         ra_set_node_spill_cost(ra_graph, u, (float)uses[u]);
+      const unsigned dest_reg_idx = pco_ref_get_temp(ctx->spill_data);
+      const unsigned first_src_reg = pco_ref_get_temp(ctx->spill_src_data[0]);
 
-      unsigned spill_index = ra_get_best_spill_node(ra_graph);
-      if (spill_index == ~0) {
+      pco_foreach_instr_in_func (instr, func) {
+         bool has_spilled_dest = false;
+         pco_foreach_instr_dest (pdest, instr) {
+            if (pco_ref_is_reg(*pdest) &&
+                pco_ref_get_reg_class(*pdest) == PCO_REG_CLASS_TEMP &&
+                pco_ref_get_temp(*pdest) == dest_reg_idx) {
+               has_spilled_dest = true;
+               break;
+            }
+         }
+
+         uint32_t used_src_mask = 0U;
+         pco_foreach_instr_src (psrc, instr) {
+            if (pco_ref_is_reg(*psrc) &&
+                pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_TEMP) {
+               unsigned reg = pco_ref_get_temp(*psrc);
+               if (reg >= first_src_reg &&
+                   reg < first_src_reg + PCO_SPILL_MAX_SRC_REGS) {
+                  used_src_mask |= BITFIELD_BIT(reg - first_src_reg);
+               }
+            }
+         }
+         unsigned used_src_slots = util_bitcount(used_src_mask);
+         bool bad_rpt = pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) > 1;
+         bool is_phi = !list_is_empty(&instr->phi_srcs);
+
+         pco_foreach_instr_dest_ssa (pdest, instr) {
+            if (pco_ref_get_chans(*pdest) > 1 || bad_rpt || has_spilled_dest ||
+                is_phi) {
+               BITSET_SET(non_spillable, pdest->val);
+            }
+         }
+
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            if (pco_ref_get_chans(*psrc) > 1 || bad_rpt ||
+                instr->op == PCO_OP_COMP || is_phi ||
+                used_src_slots >= PCO_SPILL_MAX_SRC_REGS) {
+               BITSET_SET(non_spillable, psrc->val);
+            } else {
+               ++uses[psrc->val];
+            }
+         }
+      }
+
+      for (unsigned u = 0; u < num_ssas; ++u) {
+         float cost = BITSET_TEST(non_spillable, u) ? 0.0f : (float)uses[u];
+         ra_set_node_spill_cost(ra_graph, u, cost);
+      }
+
+      int first_signed = ra_get_best_spill_node(ra_graph);
+      if (first_signed < 0) {
          fprintf(stderr, "FATAL: Failed to get best spill node.\n");
          abort();
       }
+      unsigned first = (unsigned)first_signed;
 
-      spill(spill_index, func, ctx);
+      if (force_spill) {
+         spill_batch(&first, 1U, func, ctx);
+      } else {
+         unsigned batch_limit =
+            MIN2(32U, MAX2(8U, (ctx->spilled_temps / 2U) + 8U));
+         unsigned pool_cap = MIN2(32U, batch_limit);
+         unsigned pool[32];
+         unsigned pool_count = 0U;
+
+         pool[pool_count++] = first;
+         ra_set_node_spill_cost(ra_graph, first, 0.0f);
+
+         const unsigned first_start = live_ranges[first].start;
+         const unsigned first_end = live_ranges[first].end;
+         for (unsigned u = 0; u < num_ssas; ++u) {
+            if (!(live_ranges[u].start < first_end &&
+                  first_start < live_ranges[u].end)) {
+               ra_set_node_spill_cost(ra_graph, u, 0.0f);
+            }
+         }
+
+         while (pool_count < pool_cap) {
+            int next_signed = ra_get_best_spill_node(ra_graph);
+            if (next_signed < 0)
+               break;
+            unsigned next = (unsigned)next_signed;
+            ra_set_node_spill_cost(ra_graph, next, 0.0f);
+            pool[pool_count++] = next;
+         }
+
+         int8_t *ssa_pool = malloc(num_ssas * sizeof(*ssa_pool));
+         assert(ssa_pool != NULL);
+         memset(ssa_pool, -1, num_ssas * sizeof(*ssa_pool));
+         for (unsigned k = 0; k < pool_count; ++k)
+            ssa_pool[pool[k]] = (int8_t)k;
+
+         struct spill_instr_touch {
+            uint32_t dest_pool_mask;
+            uint32_t src_pool_mask;
+            uint8_t dest_count;
+            uint8_t src_count;
+         };
+         struct util_dynarray touches = UTIL_DYNARRAY_INIT;
+
+         pco_foreach_instr_in_func (instr, func) {
+            uint32_t dest_pool_mask = 0U;
+            uint8_t base_dest = 0U;
+            pco_foreach_instr_dest (pdest, instr) {
+               if (pco_ref_is_reg(*pdest) &&
+                   pco_ref_get_reg_class(*pdest) == PCO_REG_CLASS_TEMP &&
+                   pco_ref_get_temp(*pdest) == dest_reg_idx) {
+                  base_dest = 1U;
+               } else if (pco_ref_is_ssa(*pdest) && pdest->val < num_ssas &&
+                          ssa_pool[pdest->val] >= 0) {
+                  dest_pool_mask |= BITFIELD_BIT((unsigned)ssa_pool[pdest->val]);
+               }
+            }
+
+            uint32_t src_pool_mask = 0U;
+            uint32_t used_src_mask = 0U;
+            pco_foreach_instr_src (psrc, instr) {
+               if (pco_ref_is_reg(*psrc) &&
+                   pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_TEMP) {
+                  unsigned reg = pco_ref_get_temp(*psrc);
+                  if (reg >= first_src_reg &&
+                      reg < first_src_reg + PCO_SPILL_MAX_SRC_REGS) {
+                     used_src_mask |= BITFIELD_BIT(reg - first_src_reg);
+                  }
+               } else if (pco_ref_is_ssa(*psrc) && psrc->val < num_ssas &&
+                          ssa_pool[psrc->val] >= 0) {
+                  src_pool_mask |= BITFIELD_BIT((unsigned)ssa_pool[psrc->val]);
+               }
+            }
+
+            if (dest_pool_mask || src_pool_mask) {
+               struct spill_instr_touch t = {
+                  .dest_pool_mask = dest_pool_mask,
+                  .src_pool_mask = src_pool_mask,
+                  .dest_count = base_dest,
+                  .src_count = (uint8_t)util_bitcount(used_src_mask),
+               };
+               util_dynarray_append(&touches, t);
+            }
+         }
+
+         unsigned admitted[32];
+         unsigned admitted_count = 0U;
+         for (unsigned k = 0; k < pool_count && admitted_count < batch_limit; ++k) {
+            uint32_t bit = BITFIELD_BIT(k);
+            bool conflict = false;
+            util_dynarray_foreach (&touches, struct spill_instr_touch, t) {
+               if ((t->dest_pool_mask & bit) && t->dest_count >= 1U) {
+                  conflict = true;
+                  break;
+               }
+               if ((t->src_pool_mask & bit) &&
+                   t->src_count >= PCO_SPILL_MAX_SRC_REGS) {
+                  conflict = true;
+                  break;
+               }
+            }
+            if (conflict)
+               continue;
+
+            util_dynarray_foreach (&touches, struct spill_instr_touch, t) {
+               if (t->dest_pool_mask & bit)
+                  t->dest_count++;
+               if (t->src_pool_mask & bit)
+                  t->src_count++;
+            }
+            admitted[admitted_count++] = pool[k];
+         }
+         assert(admitted_count >= 1U);
+
+         util_dynarray_fini(&touches);
+         free(ssa_pool);
+
+         spill_batch(admitted, admitted_count, func, ctx);
+      }
 
       ralloc_free(ra_regs);
       return false;
@@ -1050,13 +1353,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                      dest = pco_ref_hwreg(temp_dest_base + offset -
                                              ctx->allocable_temps,
                                           PCO_REG_CLASS_VTXIN);
+                     dest = pco_ref_offset(dest, u);
                   } else {
                      dest = pco_ref_hwreg(temp_dest_base + offset,
                                           PCO_REG_CLASS_TEMP);
+                     dest = pco_ref_offset(dest, u);
+                     dest = pco_ref_offset(dest, ctx->temp_alloc_offset);
                   }
-
-                  dest = pco_ref_offset(dest, u);
-                  dest = pco_ref_offset(dest, ctx->temp_alloc_offset);
 
                   pco_ref src;
                   if (pco_ref_is_ssa(*psrc) || pco_ref_is_vreg(*psrc)) {
@@ -1064,15 +1367,16 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                         src =
                            pco_ref_hwreg(temp_src_base - ctx->allocable_temps,
                                          PCO_REG_CLASS_VTXIN);
+                        src = pco_ref_offset(src, u);
                      } else {
                         src = pco_ref_hwreg(temp_src_base, PCO_REG_CLASS_TEMP);
+                        src = pco_ref_offset(src, u);
+                        src = pco_ref_offset(src, ctx->temp_alloc_offset);
                      }
                   } else {
                      src = pco_ref_chans(*psrc, 1);
+                     src = pco_ref_offset(src, u);
                   }
-
-                  src = pco_ref_offset(src, u);
-                  src = pco_ref_offset(src, ctx->temp_alloc_offset);
 
                   pco_ref_xfer_mods(&src, psrc, false);
 
@@ -1110,7 +1414,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                   }
                }
 
-               temps = MAX2(temps, temp_dest_base + offset + chans);
+               if (temp_dest_base + offset < ctx->allocable_temps) {
+                  temps = MAX2(temps,
+                               temp_dest_base + offset + chans +
+                                  ctx->temp_alloc_offset);
+               }
             }
 
             offset += pco_ref_get_chans(*psrc);
@@ -1190,7 +1498,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             pdest->val = val - ctx->allocable_temps;
             vtxins = MAX2(vtxins, dest_temps - ctx->allocable_temps);
          } else {
-            temps = MAX2(temps, dest_temps);
+            temps = MAX2(temps, dest_temps + ctx->temp_alloc_offset);
          }
       }
 
@@ -1217,6 +1525,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    ralloc_free(ra_regs);
+
+   if (ctx->spilled_temps > 0U)
+      temps = MAX2(temps, ctx->temp_alloc_offset);
 
    func->temps = temps;
    func->vtxins = vtxins;
@@ -1303,6 +1614,9 @@ bool pco_ra(pco_shader *shader)
    pco_index(shader, false);
 
    unsigned max_temps = rogue_get_temps(shader->ctx->dev_info);
+   if (shader->ctx->dev_info &&
+       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      max_temps = MIN2(max_temps, 240U);
    unsigned opt_temps = rogue_get_optimal_temps(shader->ctx->dev_info);
    bool alloc_max = PCO_DEBUG(RA_SKIP_OPT);
 

@@ -101,6 +101,8 @@ struct pvr_volcanic_pipeline {
          pco_range dynamic_desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
          pco_range scratch_info;
          unsigned scratch_size;
+         pco_range spill_info;
+         unsigned spill_size;
          pco_range point_sampler;
          pco_range push_consts_range;
          pco_range num_workgroups_range;
@@ -641,6 +643,10 @@ struct pvr_volcanic_cmd_buffer {
    /* Cached per-command-buffer GPU scratch BO for shaders with common.scratch > 0. */
    struct pvr_bo *scratch_bo;
    size_t scratch_bo_size;
+
+   /* Cached per-command-buffer GPU spill BO for shaders with spilled_temps > 0. */
+   struct pvr_bo *spill_bo;
+   size_t spill_bo_size;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_volcanic_cmd_buffer,
