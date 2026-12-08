@@ -249,10 +249,6 @@ struct pvr_device {
    struct pvr_ds_device ds;
 };
 
-#ifndef PVR_MAX_PLANE_COUNT
-#define PVR_MAX_PLANE_COUNT 3
-#endif
-
 struct pvr_device_memory {
    struct vk_device_memory vk;
    bool host_mapped;

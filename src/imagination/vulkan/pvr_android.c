@@ -7,9 +7,7 @@
 
 #   include "pvr_android.h"
 
-#   include <dlfcn.h>
-#   include <errno.h>
-#   include <limits.h>
+#   include <inttypes.h>
 #   include <linux/dma-buf.h>
 #   include <stdbool.h>
 #   include <stdint.h>
@@ -19,15 +17,12 @@
 #   include <sys/stat.h>
 #   include <unistd.h>
 
-#   include "c11/threads.h"
 #   include "drm-uapi/drm_fourcc.h"
 #   include "pvr_device.h"
 #   include "pvr_entrypoints.h"
-#   include "pvr_formats.h"
 #   include "pvr_image.h"
 #   include "pvr_physical_device.h"
 #   include "pvr_winsys.h"
-#   include "util/log.h"
 #   include "util/macros.h"
 #   include "util/u_math.h"
 #   include "vk_android.h"
@@ -76,26 +71,15 @@
 #   define PVR_GRALLOC_META_OFF_WIDTH 0x6cU
 #   define PVR_GRALLOC_META_OFF_HEIGHT 0x70U
 #   define PVR_GRALLOC_META_OFF_LAYER_COUNT 0x74U
-#   define PVR_GRALLOC_META_OFF_USAGE 0x78U
-#   define PVR_GRALLOC_META_OFF_PIXEL_FORMAT_ENUM 0x8cU
 #   define PVR_GRALLOC_META_OFF_PIXEL_PAYLOAD_BYTES 0xa0U
 #   define PVR_GRALLOC_META_OFF_PLANES 0xa8U
 #   define PVR_GRALLOC_META_PLANE_STRIDE 0x58U
 #   define PVR_GRALLOC_META_PLANE_MAX 4U
-#   define PVR_GRALLOC_META_OFF_CHROMA_SITING 0x3308U
 #   define PVR_GRALLOC_META_OFF_COMPRESSION 0x3310U
 
 #   define PVR_GRALLOC_PLANE_OFF_OFFSET 0x00U
-#   define PVR_GRALLOC_PLANE_OFF_SAMPLE_OFFSET 0x08U
-#   define PVR_GRALLOC_PLANE_OFF_SAMPLE_INC_BITS 0x10U
 #   define PVR_GRALLOC_PLANE_OFF_STRIDE 0x18U
-#   define PVR_GRALLOC_PLANE_OFF_WIDTH_SAMPLES 0x20U
-#   define PVR_GRALLOC_PLANE_OFF_HEIGHT_SAMPLES 0x28U
-#   define PVR_GRALLOC_PLANE_OFF_HEADER_SIZE 0x30U
-#   define PVR_GRALLOC_PLANE_OFF_BODY_SIZE 0x38U
 #   define PVR_GRALLOC_PLANE_OFF_TOTAL_SIZE 0x40U
-#   define PVR_GRALLOC_PLANE_OFF_H_SUBSAMPLING 0x48U
-#   define PVR_GRALLOC_PLANE_OFF_V_SUBSAMPLING 0x50U
 
 /* DRM format modifiers decoded from the dual-FD metadata compression field. */
 #   define PVR_MOD_ARM_AFBC_BASE 0x0800000000000001ULL
@@ -107,27 +91,15 @@
 
 struct pvr_gralloc_meta_plane {
    int64_t offset;
-   int64_t sample_offset;
-   int64_t sample_inc_bits;
    int64_t stride;
-   int64_t width_samples;
-   int64_t height_samples;
-   int64_t header_size;
-   int64_t body_size;
    int64_t total_size;
-   int64_t h_subsampling;
-   int64_t v_subsampling;
 };
 
 struct pvr_gralloc_meta {
    uint32_t width;
    uint32_t height;
    uint32_t layer_count;
-   uint32_t pixel_format_enum;
-   uint64_t usage;
    uint64_t pixel_payload_bytes;
-   uint64_t chroma_siting;
-   uint64_t compression_enum;
    uint64_t drm_modifier;
    uint32_t plane_count;
    struct pvr_gralloc_meta_plane planes[PVR_GRALLOC_META_PLANE_MAX];
@@ -216,8 +188,7 @@ static bool pvr_android_read_dual_fd_metadata(const native_handle_t *handle,
    if (pixel_fd < 0 || meta_fd < 0 || is_dry != 0)
       return false;
 
-   struct stat st;
-   if (fstat(meta_fd, &st) != 0 || st.st_size < (off_t)PVR_GRALLOC_META_MIN_SIZE)
+   if (pvr_fd_get_size(meta_fd) < (int64_t)PVR_GRALLOC_META_MIN_SIZE)
       return false;
 
    struct dma_buf_sync sync_start = {
@@ -242,17 +213,10 @@ static bool pvr_android_read_dual_fd_metadata(const native_handle_t *handle,
    meta.height = pvr_read_u32_unaligned(base, PVR_GRALLOC_META_OFF_HEIGHT);
    meta.layer_count =
       pvr_read_u32_unaligned(base, PVR_GRALLOC_META_OFF_LAYER_COUNT);
-   meta.usage = pvr_read_u64_unaligned(base, PVR_GRALLOC_META_OFF_USAGE);
-   meta.pixel_format_enum =
-      pvr_read_u32_unaligned(base, PVR_GRALLOC_META_OFF_PIXEL_FORMAT_ENUM);
    meta.pixel_payload_bytes =
       pvr_read_u64_unaligned(base, PVR_GRALLOC_META_OFF_PIXEL_PAYLOAD_BYTES);
-   meta.chroma_siting =
-      pvr_read_u64_unaligned(base, PVR_GRALLOC_META_OFF_CHROMA_SITING);
-   meta.compression_enum =
-      pvr_read_u64_unaligned(base, PVR_GRALLOC_META_OFF_COMPRESSION);
-   meta.drm_modifier =
-      pvr_gralloc_compression_to_modifier(meta.compression_enum);
+   meta.drm_modifier = pvr_gralloc_compression_to_modifier(
+      pvr_read_u64_unaligned(base, PVR_GRALLOC_META_OFF_COMPRESSION));
 
    for (uint32_t p = 0; p < PVR_GRALLOC_META_PLANE_MAX; p++) {
       const size_t poff =
@@ -260,25 +224,9 @@ static bool pvr_android_read_dual_fd_metadata(const native_handle_t *handle,
       struct pvr_gralloc_meta_plane *pl = &meta.planes[p];
 
       pl->offset = pvr_read_i64_unaligned(base, poff + PVR_GRALLOC_PLANE_OFF_OFFSET);
-      pl->sample_offset =
-         pvr_read_i64_unaligned(base, poff + PVR_GRALLOC_PLANE_OFF_SAMPLE_OFFSET);
-      pl->sample_inc_bits =
-         pvr_read_i64_unaligned(base, poff + PVR_GRALLOC_PLANE_OFF_SAMPLE_INC_BITS);
       pl->stride = pvr_read_i64_unaligned(base, poff + PVR_GRALLOC_PLANE_OFF_STRIDE);
-      pl->width_samples =
-         pvr_read_i64_unaligned(base, poff + PVR_GRALLOC_PLANE_OFF_WIDTH_SAMPLES);
-      pl->height_samples =
-         pvr_read_i64_unaligned(base, poff + PVR_GRALLOC_PLANE_OFF_HEIGHT_SAMPLES);
-      pl->header_size =
-         pvr_read_i64_unaligned(base, poff + PVR_GRALLOC_PLANE_OFF_HEADER_SIZE);
-      pl->body_size =
-         pvr_read_i64_unaligned(base, poff + PVR_GRALLOC_PLANE_OFF_BODY_SIZE);
       pl->total_size =
          pvr_read_i64_unaligned(base, poff + PVR_GRALLOC_PLANE_OFF_TOTAL_SIZE);
-      pl->h_subsampling =
-         pvr_read_i64_unaligned(base, poff + PVR_GRALLOC_PLANE_OFF_H_SUBSAMPLING);
-      pl->v_subsampling =
-         pvr_read_i64_unaligned(base, poff + PVR_GRALLOC_PLANE_OFF_V_SUBSAMPLING);
 
       if (pl->stride > 0 && pl->total_size > 0)
          meta.plane_count = p + 1;
@@ -311,126 +259,6 @@ static bool pvr_android_read_dual_fd_metadata(const native_handle_t *handle,
 
    *out = meta;
    return true;
-}
-
-#   if ANDROID_API_LEVEL >= 26
-typedef const native_handle_t *(*pvr_ahb_get_native_handle_fn_t)(
-   const struct AHardwareBuffer *);
-
-static pvr_ahb_get_native_handle_fn_t pvr_ahb_get_native_handle_fn;
-
-static void pvr_ahb_resolve_native_handle_once(void)
-{
-   void *sym = dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle");
-   if (!sym) {
-      void *h = dlopen("libnativewindow.so", RTLD_LAZY | RTLD_NOLOAD);
-      if (!h)
-         h = dlopen("libnativewindow.so", RTLD_LAZY);
-      if (h)
-         sym = dlsym(h, "AHardwareBuffer_getNativeHandle");
-   }
-   if (!sym) {
-      void *h = dlopen("libandroid.so", RTLD_LAZY | RTLD_NOLOAD);
-      if (!h)
-         h = dlopen("libandroid.so", RTLD_LAZY);
-      if (h)
-         sym = dlsym(h, "AHardwareBuffer_getNativeHandle");
-   }
-   pvr_ahb_get_native_handle_fn = (pvr_ahb_get_native_handle_fn_t)sym;
-}
-
-static const native_handle_t *
-pvr_ahb_get_native_handle(const struct AHardwareBuffer *ahb)
-{
-   static once_flag once = ONCE_FLAG_INIT;
-   call_once(&once, pvr_ahb_resolve_native_handle_once);
-   if (!pvr_ahb_get_native_handle_fn || !ahb)
-      return NULL;
-   return pvr_ahb_get_native_handle_fn(ahb);
-}
-#   endif /* ANDROID_API_LEVEL >= 26 */
-
-static VkResult pvr_validate_gralloc_layout(
-   const struct pvr_device *device,
-   VkFormat format,
-   VkExtent3D extent,
-   uint32_t layers,
-   int64_t fd_size,
-   const VkImageDrmFormatModifierExplicitCreateInfoEXT *mod)
-{
-   if (mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR) {
-      return vk_errorf(device,
-                       VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                       "Unsupported external modifier 0x%" PRIx64
-                       " (only DRM_FORMAT_MOD_LINEAR is supported)",
-                       mod->drmFormatModifier);
-   }
-
-   if (format == VK_FORMAT_UNDEFINED || vk_format_is_compressed(format))
-      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
-
-   const uint32_t plane_count = vk_format_get_plane_count(format);
-   if (plane_count == 0 || plane_count > PVR_MAX_PLANE_COUNT ||
-       mod->drmFormatModifierPlaneCount != plane_count) {
-      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
-   }
-
-   const struct vk_format_ycbcr_info *ycbcr_info =
-      vk_format_get_ycbcr_info(format);
-   const unsigned align_px =
-      pvr_get_pbe_stride_align(&device->pdevice->dev_info);
-
-   for (uint32_t p = 0; p < plane_count; p++) {
-      const VkSubresourceLayout *layout = &mod->pPlaneLayouts[p];
-      const VkFormat plane_format = vk_format_get_plane_format(format, p);
-      const uint32_t cpp = vk_format_get_blocksize(plane_format);
-      uint32_t plane_w = extent.width;
-      uint32_t plane_h = extent.height;
-
-      if (ycbcr_info) {
-         plane_w /= ycbcr_info->planes[p].denominator_scales[0];
-         plane_h /= ycbcr_info->planes[p].denominator_scales[1];
-      }
-      plane_w = MAX2(plane_w, 1U);
-      plane_h = MAX2(plane_h, 1U);
-
-      if (cpp == 0 || layout->rowPitch > UINT32_MAX / plane_h ||
-          layout->rowPitch < (uint64_t)plane_w * cpp ||
-          (layout->rowPitch % ((uint64_t)cpp * align_px)) != 0 ||
-          (layout->offset % cpp) != 0) {
-         return vk_error(device,
-                         VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
-      }
-
-      const uint64_t min_layer_size = layout->rowPitch * plane_h;
-      uint64_t total_plane_bytes = min_layer_size;
-
-      if (layers > 1) {
-         if (layout->arrayPitch != 0) {
-            if (layout->arrayPitch < min_layer_size ||
-                (layout->arrayPitch % cpp) != 0 ||
-                layout->arrayPitch > UINT64_MAX / layers) {
-               return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
-            }
-            total_plane_bytes = layout->arrayPitch * layers;
-         } else {
-            const uint64_t aligned_layer =
-               align64(min_layer_size, device->ws->page_size);
-            if (aligned_layer < min_layer_size ||
-                aligned_layer > UINT64_MAX / layers) {
-               return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
-            }
-            total_plane_bytes = aligned_layer * layers;
-         }
-      }
-
-      if (layout->offset > UINT64_MAX - total_plane_bytes ||
-          (fd_size > 0 && layout->offset + total_plane_bytes > (uint64_t)fd_size)) {
-         return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
-      }
-   }
-
-   return VK_SUCCESS;
 }
 
 static VkResult pvr_android_extract_handle_layout(
@@ -568,12 +396,13 @@ static VkResult pvr_android_anb_image_init(struct pvr_device *device,
       return result;
 
    const int64_t fd_size = pvr_fd_get_size(anb->handle->data[0]);
-   result = pvr_validate_gralloc_layout(device,
-                                        info.format,
-                                        info.extent,
-                                        info.arrayLayers,
-                                        fd_size,
-                                        &mod);
+   result = pvr_validate_explicit_linear_layout(device,
+                                                info.format,
+                                                info.extent,
+                                                info.arrayLayers,
+                                                fd_size,
+                                                true,
+                                                &mod);
    if (result != VK_SUCCESS)
       return result;
 
@@ -799,22 +628,14 @@ uint64_t pvr_android_get_ahb_usage(VkFormat format,
 }
 
 static VkFormat pvr_android_resolve_external_format(
-   const native_handle_t *handle,
    const AHardwareBuffer_Desc *desc,
+   bool has_meta,
+   const struct pvr_gralloc_meta *meta,
    VkSamplerYcbcrModelConversion *ycbcr_model,
    VkSamplerYcbcrRange *ycbcr_range,
    VkChromaLocation *x_chroma,
    VkChromaLocation *y_chroma)
 {
-   struct pvr_gralloc_meta meta;
-   const bool has_meta = pvr_android_read_dual_fd_metadata(handle,
-                                                           desc->width,
-                                                           desc->height,
-                                                           &meta);
-
-   if (has_meta && meta.drm_modifier != DRM_FORMAT_MOD_LINEAR)
-      return VK_FORMAT_UNDEFINED;
-
    switch (desc->format) {
    case HAL_PIXEL_FORMAT_YCbCr_420_888:
    case HAL_PIXEL_FORMAT_YCrCb_420_SP:
@@ -822,7 +643,7 @@ static VkFormat pvr_android_resolve_external_format(
       *ycbcr_range = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
       *x_chroma = VK_CHROMA_LOCATION_MIDPOINT;
       *y_chroma = VK_CHROMA_LOCATION_MIDPOINT;
-      if (has_meta && meta.plane_count == 3)
+      if (has_meta && meta->plane_count == 3)
          return VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
       return VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
    case HAL_PIXEL_FORMAT_YV12:
@@ -838,12 +659,12 @@ static VkFormat pvr_android_resolve_external_format(
       *y_chroma = VK_CHROMA_LOCATION_MIDPOINT;
       return VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
    case HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED:
-      if (has_meta && meta.plane_count == 2) {
+      if (has_meta && meta->plane_count == 2) {
          *ycbcr_model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
          *ycbcr_range = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
          return VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
       }
-      if (has_meta && meta.plane_count == 3) {
+      if (has_meta && meta->plane_count == 3) {
          *ycbcr_model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
          *ycbcr_range = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
          return VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
@@ -875,7 +696,7 @@ pvr_GetAndroidHardwareBufferPropertiesANDROID(
    if (!gpu_usage)
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
-   const native_handle_t *handle = pvr_ahb_get_native_handle(buffer);
+   const native_handle_t *handle = vk_android_ahb_get_native_handle(buffer);
    if (!handle || handle->numFds < 1 || handle->data[0] < 0)
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
@@ -901,6 +722,19 @@ pvr_GetAndroidHardwareBufferPropertiesANDROID(
    }
 
    if (format_prop || format_prop2) {
+      struct pvr_gralloc_meta meta;
+      const bool has_meta = pvr_android_read_dual_fd_metadata(handle,
+                                                              desc.width,
+                                                              desc.height,
+                                                              &meta);
+      if (has_meta && meta.drm_modifier != DRM_FORMAT_MOD_LINEAR) {
+         return vk_errorf(device,
+                          VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "Unsupported external AHB modifier 0x%" PRIx64
+                          " (only DRM_FORMAT_MOD_LINEAR is supported)",
+                          meta.drm_modifier);
+      }
+
       VkAndroidHardwareBufferFormatProperties2ANDROID local_prop2 = {
          .sType =
             VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_2_ANDROID,
@@ -924,8 +758,9 @@ pvr_GetAndroidHardwareBufferPropertiesANDROID(
 
       if (ext_format == VK_FORMAT_UNDEFINED) {
          ext_format = pvr_android_resolve_external_format(
-            handle,
             &desc,
+            has_meta,
+            &meta,
             &p->suggestedYcbcrModel,
             &p->suggestedYcbcrRange,
             &p->suggestedXChromaOffset,
@@ -988,7 +823,7 @@ VkResult pvr_android_import_ahb(struct pvr_device *device,
                                 VkDeviceSize aligned_alloc_size)
 {
    struct AHardwareBuffer *ahb = mem->vk.ahardware_buffer;
-   const native_handle_t *handle = pvr_ahb_get_native_handle(ahb);
+   const native_handle_t *handle = vk_android_ahb_get_native_handle(ahb);
    if (!handle || handle->numFds < 1 || handle->data[0] < 0)
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
@@ -1015,12 +850,13 @@ VkResult pvr_android_import_ahb(struct pvr_device *device,
          return result;
 
       const int64_t fd_size = pvr_fd_get_size(handle->data[0]);
-      result = pvr_validate_gralloc_layout(device,
-                                           image->vk.format,
-                                           image->vk.extent,
-                                           image->vk.array_layers,
-                                           fd_size,
-                                           &mod);
+      result = pvr_validate_explicit_linear_layout(device,
+                                                   image->vk.format,
+                                                   image->vk.extent,
+                                                   image->vk.array_layers,
+                                                   fd_size,
+                                                   true,
+                                                   &mod);
       if (result != VK_SUCCESS)
          return result;
 

@@ -74,6 +74,14 @@ vk_android_get_ugralloc(void)
    call_once(&once, vk_android_init_ugralloc_once);
    return _gralloc;
 }
+
+#if ANDROID_API_LEVEL >= 26
+const native_handle_t *
+vk_android_ahb_get_native_handle(const struct AHardwareBuffer *buffer)
+{
+   return buffer ? AHardwareBuffer_getNativeHandle(buffer) : NULL;
+}
+#endif
 #else
 struct u_gralloc *
 vk_android_get_ugralloc(void)
@@ -108,7 +116,7 @@ vk_android_resolve_ahb_get_native_handle_once(void)
    vk_ahb_get_native_handle_fn = (vk_ahb_get_native_handle_fn_t)sym;
 }
 
-static const native_handle_t *
+const native_handle_t *
 vk_android_ahb_get_native_handle(const struct AHardwareBuffer *buffer)
 {
    static once_flag once = ONCE_FLAG_INIT;
@@ -1322,14 +1330,9 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
       }
    }
 
-#ifndef VK_ANDROID_NO_UGRALLOC
-   const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
-#else
    const native_handle_t *handle = vk_android_ahb_get_native_handle(buffer);
    if (!handle || handle->numFds < 1)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-#endif
-   assert(handle && handle->numFds > 0);
    pProperties->allocationSize = lseek(handle->data[0], 0, SEEK_END);
 
    VkMemoryFdPropertiesKHR fd_props = {

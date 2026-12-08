@@ -21,10 +21,6 @@
 #include "pvr_common.h"
 #include "pvr_types.h"
 
-#ifndef PVR_MAX_PLANE_COUNT
-#define PVR_MAX_PLANE_COUNT 3
-#endif
-
 struct pvr_device;
 struct pvr_device_info;
 
@@ -183,5 +179,13 @@ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
 
 unsigned pvr_get_pbe_stride_align(const struct pvr_device_info *dev_info);
 void pvr_image_setup_mip_levels(struct pvr_image *image);
+VkResult pvr_validate_explicit_linear_layout(
+   const struct pvr_device *device,
+   VkFormat format,
+   VkExtent3D extent,
+   uint32_t layers,
+   int64_t fd_size,
+   bool is_external,
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *mod);
 
 #endif /* PVR_IMAGE_H */

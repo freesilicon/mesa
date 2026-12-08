@@ -67,7 +67,7 @@ vulkan_lite_runtime_c_args = []
 if with_platform_android
   vulkan_lite_runtime_files += files('vk_android.c')
   vulkan_lite_runtime_deps += [dep_android]
-  if not with_android_stub or not with_imagination_vk
+  if not (with_android_stub and _vulkan_drivers == ['imagination'])
     vulkan_lite_runtime_deps += [idep_u_gralloc]
   else
     vulkan_lite_runtime_c_args += '-DVK_ANDROID_NO_UGRALLOC'
