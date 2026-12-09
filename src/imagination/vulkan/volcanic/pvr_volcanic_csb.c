@@ -476,7 +476,8 @@ void pvr_volcanic_emit_compute_pds(
    uint32_t next_c32 = 3U;
    uint32_t pc = 0U;
 
-   if (info->has_workgroup_id) {
+   const bool need_if1 = info->has_workgroup_id || info->has_barrier_counter;
+   if (need_if1) {
       /* Volcanic IF1 compute primary PDS:
        *  - 5-dw shipping IF1 PDS (has_coeff_update == false):
        *      code[0]: 0xdcb40002 (BRA !IF1, +(1 + wg_writes))
@@ -498,62 +499,65 @@ void pvr_volcanic_emit_compute_pds(
        *   PVR_VOLCANIC_WGID_SRC0_TEMP1=1:   use temp64[1] (0x61 -> 0xf0001b09)
        */
       uint32_t wgid_dest = info->wgid_dest;
-      const char *wgid_dest_env = getenv("PVR_VOLCANIC_WGID_DEST");
-      if (wgid_dest_env && wgid_dest_env[0] >= '0' && wgid_dest_env[0] <= '3' &&
-          wgid_dest_env[1] == '\0') {
-         wgid_dest = (uint32_t)(wgid_dest_env[0] - '0');
-      }
-
-      uint32_t wgid_base_reg = info->workgroup_id_reg;
-      const char *wgid_vi_direct = getenv("PVR_VOLCANIC_WGID_VI_DIRECT");
-      if (!info->has_coeff_update && wgid_vi_direct &&
-          wgid_vi_direct[0] == '1' && wgid_vi_direct[1] == '\0') {
-         wgid_base_reg = 1U; /* non-overlapping vi1..vi3 -> data[3]=0x80000d0e */
-      }
-
-      const char *wgid_1comp_env = getenv("PVR_VOLCANIC_WGID_1COMP");
-      const uint32_t wgid_num_comps =
-         info->wgid_comps ? info->wgid_comps :
-         (wgid_1comp_env && wgid_1comp_env[0] == '1' &&
-          wgid_1comp_env[1] == '\0')
-            ? 1U
-            : 3U;
-
-      const char *wgid_temp1_env = getenv("PVR_VOLCANIC_WGID_SRC0_TEMP1");
-      const uint32_t wgid_src0_reg64 =
-         (wgid_temp1_env && wgid_temp1_env[0] == '1' &&
-          wgid_temp1_env[1] == '\0')
-            ? (PVR_VOLCANIC_PDS_REG64_TEMP_BASE + 1U)
-            : PVR_VOLCANIC_PDS_REG64_TEMP_BASE;
-
-      /* Split workgroup_id across 4-dword groups if needed. */
+      uint32_t wgid_src0_reg64 = PVR_VOLCANIC_PDS_REG64_TEMP_BASE;
       uint32_t groups[2] = { 0U, 0U };
       uint32_t wmasks[2] = { 0U, 0U };
       uint32_t swizzles[2] = { 0U, 0U };
       uint32_t wg_writes = 0U;
 
-      for (uint32_t c = 0U; c < wgid_num_comps; c++) {
-         const uint32_t reg = wgid_base_reg + c;
-         const uint32_t grp = reg >> 2;
-         const uint32_t lane = reg & 3U;
-         /* Volcanic CDM preloaded temp64[0] components: X=0, Y=1, Z=3. */
-         const uint32_t src_comp = (c == 2U) ? 3U : c;
-         uint32_t slot = wg_writes;
-
-         if (wg_writes > 0U && groups[wg_writes - 1U] == grp) {
-            slot = wg_writes - 1U;
-         } else {
-            assert(wg_writes < 2U);
-            groups[wg_writes] = grp;
-            wg_writes++;
+      if (info->has_workgroup_id) {
+         const char *wgid_dest_env = getenv("PVR_VOLCANIC_WGID_DEST");
+         if (wgid_dest_env && wgid_dest_env[0] >= '0' &&
+             wgid_dest_env[0] <= '3' && wgid_dest_env[1] == '\0') {
+            wgid_dest = (uint32_t)(wgid_dest_env[0] - '0');
          }
 
-         wmasks[slot] |= 1U << lane;
-         swizzles[slot] |= src_comp << (lane * 2U);
+         uint32_t wgid_base_reg = info->workgroup_id_reg;
+         const char *wgid_vi_direct = getenv("PVR_VOLCANIC_WGID_VI_DIRECT");
+         if (!info->has_coeff_update && wgid_vi_direct &&
+             wgid_vi_direct[0] == '1' && wgid_vi_direct[1] == '\0') {
+            wgid_base_reg = 1U; /* non-overlapping vi1..vi3 -> data[3]=0x80000d0e */
+         }
+
+         const char *wgid_1comp_env = getenv("PVR_VOLCANIC_WGID_1COMP");
+         const uint32_t wgid_num_comps =
+            info->wgid_comps ? info->wgid_comps :
+            (wgid_1comp_env && wgid_1comp_env[0] == '1' &&
+             wgid_1comp_env[1] == '\0')
+               ? 1U
+               : 3U;
+
+         const char *wgid_temp1_env = getenv("PVR_VOLCANIC_WGID_SRC0_TEMP1");
+         if (wgid_temp1_env && wgid_temp1_env[0] == '1' &&
+             wgid_temp1_env[1] == '\0') {
+            wgid_src0_reg64 = PVR_VOLCANIC_PDS_REG64_TEMP_BASE + 1U;
+         }
+
+         /* Split workgroup_id across 4-dword groups if needed. */
+         for (uint32_t c = 0U; c < wgid_num_comps; c++) {
+            const uint32_t reg = wgid_base_reg + c;
+            const uint32_t grp = reg >> 2;
+            const uint32_t lane = reg & 3U;
+            /* Volcanic CDM preloaded temp64[0] components: X=0, Y=1, Z=3. */
+            const uint32_t src_comp = (c == 2U) ? 3U : c;
+            uint32_t slot = wg_writes;
+
+            if (wg_writes > 0U && groups[wg_writes - 1U] == grp) {
+               slot = wg_writes - 1U;
+            } else {
+               assert(wg_writes < 2U);
+               groups[wg_writes] = grp;
+               wg_writes++;
+            }
+
+            wmasks[slot] |= 1U << lane;
+            swizzles[slot] |= src_comp << (lane * 2U);
+         }
       }
 
       const uint32_t bra_rel =
-         (info->has_coeff_update ? 2U : 1U) + wg_writes;
+         (info->has_coeff_update ? 2U : 1U) + wg_writes +
+         (info->has_barrier_counter ? 1U : 0U);
       uint32_t bra_word = pvr_volcanic_pack_pds_inst_bra(
          true, PVR_VOLCANIC_PDS_PRED_IF1, (int32_t)bra_rel);
       const char *bra_env = getenv("PVR_VOLCANIC_PDS_IF1_BRA");
@@ -566,7 +570,8 @@ void pvr_volcanic_emit_compute_pds(
       prog_out->code[pc++] = bra_word;
 
       for (uint32_t i = 0U; i < wg_writes; i++) {
-         const bool is_last = (i + 1U == wg_writes);
+         const bool is_last =
+            !info->has_barrier_counter && (i + 1U == wg_writes);
          const uint32_t c32_idx = next_c32++;
          prog_out->data[c32_idx] = pvr_volcanic_pack_pds_doutw_src1(
             groups[i],
@@ -578,6 +583,25 @@ void pvr_volcanic_emit_compute_pds(
             false,
             !info->has_coeff_update && is_last,
             wgid_src0_reg64,
+            c32_idx);
+      }
+
+      if (info->has_barrier_counter) {
+         const uint32_t grp = info->barrier_counter_reg >> 2;
+         const uint32_t lane = info->barrier_counter_reg & 3U;
+         const uint32_t c32_idx = next_c32++;
+
+         /* Write const[0] lane 2 (data[2] == 0) to CSF4 Common Store (dest=3). */
+         prog_out->data[c32_idx] = pvr_volcanic_pack_pds_doutw_src1(
+            grp,
+            1U << lane,
+            2U << (lane * 2U),
+            3U,
+            true);
+         prog_out->code[pc++] = pvr_volcanic_pack_pds_inst_doutw(
+            false,
+            !info->has_coeff_update,
+            0U,
             c32_idx);
       }
 

@@ -375,6 +375,64 @@ int main(void)
              zprog.data[5] == 0U && zprog.data[6] == 0x80000001U);
    }
 
+   /* CSF4 IF1 compute primary PDS barrier counter zero-init (cs[3]). */
+   {
+      const uint32_t expect_bar_src1 = pvr_volcanic_pack_pds_doutw_src1(
+         0U, 1U << 3U, 2U << (3U * 2U), 3U, true);
+      const uint32_t expect_wg_cont = pvr_volcanic_pack_pds_doutw_src1(
+         0U, 0x7U, (3U << 4U) | (1U << 2U) | 0U, 3U, false);
+
+      struct pvr_volcanic_compute_pds_info bar_wg = {
+         .doutu_src0 = doutu_nobarrier,
+         .has_local_id = true,
+         .local_id_reg = 0U,
+         .has_workgroup_id = true,
+         .workgroup_id_reg = 0U,
+         .wgid_comps = 3U,
+         .wgid_dest = 3U,
+         .has_barrier_counter = true,
+         .barrier_counter_reg = 3U,
+      };
+      struct pvr_volcanic_compute_pds_prog bp_wg = { 0 };
+      pvr_volcanic_emit_compute_pds(&bar_wg, &bp_wg);
+      assert(bp_wg.code_size_dw == 6U && bp_wg.data_size_dw == 8U);
+      assert(bp_wg.temps_used == 4U);
+      assert(bp_wg.data[2] == 0U);
+      assert(bp_wg.data[3] == expect_wg_cont);
+      assert(bp_wg.data[4] == expect_bar_src1);
+      assert(bp_wg.data[5] == 0x80000001U);
+      assert(bp_wg.code[0] == 0xdcb40003U); /* BRA !IF1, +3 */
+      assert(bp_wg.code[1] == pvr_volcanic_pack_pds_inst_doutw(
+                                 false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, 3U));
+      assert(bp_wg.code[2] == pvr_volcanic_pack_pds_inst_doutw(false, true, 0U, 4U));
+      assert(bp_wg.code[3] == pvr_volcanic_pack_pds_inst_doutw(
+                                 false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, 5U));
+      assert(bp_wg.code[4] == 0xf8001002U);
+      assert(bp_wg.code[5] == 0xd2800000U);
+
+      struct pvr_volcanic_compute_pds_info bar_only = {
+         .doutu_src0 = doutu_nobarrier,
+         .has_local_id = true,
+         .local_id_reg = 0U,
+         .has_workgroup_id = false,
+         .has_barrier_counter = true,
+         .barrier_counter_reg = 3U,
+      };
+      struct pvr_volcanic_compute_pds_prog bp_only = { 0 };
+      pvr_volcanic_emit_compute_pds(&bar_only, &bp_only);
+      assert(bp_only.code_size_dw == 5U && bp_only.data_size_dw == 8U);
+      assert(bp_only.temps_used == 2U);
+      assert(bp_only.data[2] == 0U);
+      assert(bp_only.data[3] == expect_bar_src1);
+      assert(bp_only.data[4] == 0x80000001U);
+      assert(bp_only.code[0] == 0xdcb40002U); /* BRA !IF1, +2 */
+      assert(bp_only.code[1] == pvr_volcanic_pack_pds_inst_doutw(false, true, 0U, 3U));
+      assert(bp_only.code[2] == pvr_volcanic_pack_pds_inst_doutw(
+                                 false, false, PVR_VOLCANIC_PDS_REG64_TEMP_BASE, 4U));
+      assert(bp_only.code[3] == 0xf8001002U);
+      assert(bp_only.code[4] == 0xd2800000U);
+   }
+
    /* Stage G4-A 3D PDS emitters (Fragment, EOT, Vertex): mode=0 ALWAYS, 0xF4001002. */
    {
       struct pvr_volcanic_compute_pds_prog fpds = { 0 };

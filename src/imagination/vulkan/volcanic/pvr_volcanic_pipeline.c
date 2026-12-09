@@ -203,7 +203,8 @@ static void pvr_volcanic_setup_descriptors(pco_data *data,
    pvr_volcanic_setup_scratch(data);
 }
 
-static void pvr_volcanic_setup_compute_data(pco_data *data,
+static void pvr_volcanic_setup_compute_data(const struct pvr_device_info *dev_info,
+                                            pco_data *data,
                                             nir_shader *nir,
                                             struct vk_pipeline_layout *layout)
 {
@@ -275,11 +276,19 @@ static void pvr_volcanic_setup_compute_data(pco_data *data,
       data->common.shareds = MAX2(data->common.shareds, 8U);
    }
 
+   const uint32_t cdm_csf =
+      dev_info ? PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U)
+               : 5U;
+   if (cdm_csf < 5U && data->common.uses.barriers)
+      data->common.coeffs = MAX2(data->common.coeffs,
+                                 PCO_VOLCANIC_CSF4_BARRIER_CS_REG + 1U);
+
    if (nir->info.shared_size > 0U) {
       data->cs.zero_shmem = nir->info.zero_initialize_shared_memory;
       if (data->cs.global_shmem) {
          if (data->cs.multislot_slot_cs)
-            data->common.coeffs = MAX2(data->common.coeffs, 4U);
+            data->common.coeffs = MAX2(data->common.coeffs,
+                                       PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG + 1U);
          /* Even-aligned 64-bit base VA pair in SHARED registers for DMA. */
          data->common.shareds = ALIGN_POT(data->common.shareds, 2U);
          data->cs.shmem.start = data->common.shareds;
@@ -1118,13 +1127,14 @@ static uint32_t pvr_volcanic_count_nir_instrs(const nir_shader *nir)
 }
 
 static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
+                                               const struct pvr_device_info *dev_info,
                                                nir_shader *nir,
                                                pco_data data,
                                                struct vk_pipeline_layout *layout,
                                                void *mem_ctx)
 {
    pco_postprocess_nir(ctx, nir, &data);
-   pvr_volcanic_setup_compute_data(&data, nir, layout);
+   pvr_volcanic_setup_compute_data(dev_info, &data, nir, layout);
    pvr_volcanic_setup_scratch(&data);
    pvr_volcanic_alloc_shader_constants(&data, nir->info.stage);
    pco_shader *shader = pco_trans_nir(ctx, nir, &data, mem_ctx);
@@ -1195,7 +1205,9 @@ static bool pvr_volcanic_try_compute_variant(
    };
    if (!trial.nir)
       return false;
-   trial.shader = pvr_volcanic_compile_compute(device->pdevice->pco_ctx, trial.nir,
+   trial.shader = pvr_volcanic_compile_compute(device->pdevice->pco_ctx,
+                                             &device->pdevice->dev_info,
+                                             trial.nir,
                                              options, layout, mem_ctx);
    trial.waves = pvr_volcanic_compute_waves(device, trial.shader);
    const pco_data *compiled = trial.shader ? pco_shader_data(trial.shader) : NULL;
@@ -1312,7 +1324,8 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
        !(*nir)->info.shared_size ||
        (*nir)->info.shared_size >= 8192 ||
        !debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
-      return pvr_volcanic_compile_compute(ctx, *nir, data, layout, mem_ctx);
+      return pvr_volcanic_compile_compute(ctx, &device->pdevice->dev_info,
+                                          *nir, data, layout, mem_ctx);
 
    /* Compare occupancy after encoding, which can allocate scratch TEMPs. */
    data.volcanic.quiet = true;
@@ -1323,7 +1336,8 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
    };
    if (!best.nir)
       return NULL;
-   best.shader = pvr_volcanic_compile_compute(ctx, best.nir, data, layout, mem_ctx);
+   best.shader = pvr_volcanic_compile_compute(ctx, &device->pdevice->dev_info,
+                                            best.nir, data, layout, mem_ctx);
    best.waves = pvr_volcanic_compute_waves(device, best.shader);
    const unsigned widths[] = { 5, 3, 2, 1 };
    /* A four-wide unpack needs a contiguous destination. Try rematerializing
@@ -1597,7 +1611,8 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
    if (getenv("PCO_DEBUG_PRINT")) {
       pvr_volcanic_free_compute_variant(best);
       best.options.volcanic.quiet = false;
-      return pvr_volcanic_compile_compute(ctx, *nir, best.options, layout, mem_ctx);
+      return pvr_volcanic_compile_compute(ctx, &device->pdevice->dev_info,
+                                          *nir, best.options, layout, mem_ctx);
    }
 
    ralloc_free(*nir);
@@ -1686,13 +1701,18 @@ static VkResult pvr_volcanic_upload_compute_pds(
 
    uint64_t coeff_usc_va = 0U;
    pvr_dev_addr_t coeff_usc_exec_offset = PVR_DEV_ADDR(0U);
+   const uint32_t cdm_csf =
+      PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
+                            cdm_control_stream_format,
+                            5U);
+
+   if (!strip_doutw && cdm_csf < 5U && cs_data->common.uses.barriers) {
+      pds_info.has_barrier_counter = true;
+      pds_info.barrier_counter_reg = PCO_VOLCANIC_CSF4_BARRIER_CS_REG;
+   }
 
    if (!strip_doutw &&
        cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U) {
-      const uint32_t cdm_csf =
-         PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
-                               cdm_control_stream_format,
-                               5U);
       pds_info.has_workgroup_id = true;
       pds_info.workgroup_id_reg =
          cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start;
