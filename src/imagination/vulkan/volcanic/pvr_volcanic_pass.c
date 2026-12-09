@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "hwdef/volcanic_hw_defs.h"
@@ -221,6 +222,24 @@ static void pvr_volcanic_samples_xy(uint32_t samples,
    }
 }
 
+static void pvr_volcanic_rt_dataset_fini_slot_sync(
+   struct pvr_rt_dataset *rt_dataset)
+{
+   if (!rt_dataset->volcanic_slot_sync_init)
+      return;
+
+   for (uint32_t i = 0U; i < ARRAY_SIZE(rt_dataset->rt_datas); i++) {
+      if (rt_dataset->rt_datas[i].inflight_sync_fd >= 0) {
+         close(rt_dataset->rt_datas[i].inflight_sync_fd);
+         rt_dataset->rt_datas[i].inflight_sync_fd = -1;
+      }
+      rt_dataset->rt_datas[i].slot_busy = false;
+   }
+   u_cnd_monotonic_destroy(&rt_dataset->volcanic_slot_cnd);
+   mtx_destroy(&rt_dataset->volcanic_slot_mtx);
+   rt_dataset->volcanic_slot_sync_init = false;
+}
+
 void pvr_volcanic_render_target_dataset_destroy(
    struct pvr_rt_dataset *rt_dataset)
 {
@@ -229,6 +248,7 @@ void pvr_volcanic_render_target_dataset_destroy(
 
    struct pvr_device *device = rt_dataset->device;
 
+   pvr_volcanic_rt_dataset_fini_slot_sync(rt_dataset);
    if (rt_dataset->ws_rt_dataset)
       device->ws->ops->render_target_dataset_destroy(rt_dataset->ws_rt_dataset);
    pvr_volcanic_dump_rgn_dataset(rt_dataset);
@@ -256,6 +276,7 @@ void pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
 
    struct pvr_device *device = rt_dataset->device;
 
+   pvr_volcanic_rt_dataset_fini_slot_sync(rt_dataset);
    if (rt_dataset->ws_rt_dataset)
       vk_free(device->ws->alloc, rt_dataset->ws_rt_dataset);
    if (rt_dataset->rgn_headers_bo)
@@ -310,6 +331,18 @@ VkResult pvr_volcanic_render_target_dataset_create(
    rt->samples = MAX2(samples, 1U);
    rt->layers = layers;
    rt->global_free_list = device->global_free_list;
+   for (uint32_t i = 0U; i < ARRAY_SIZE(rt->rt_datas); i++)
+      rt->rt_datas[i].inflight_sync_fd = -1;
+   if (mtx_init(&rt->volcanic_slot_mtx, mtx_plain) != thrd_success) {
+      vk_free(&device->vk.alloc, rt);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   if (u_cnd_monotonic_init(&rt->volcanic_slot_cnd) != thrd_success) {
+      mtx_destroy(&rt->volcanic_slot_mtx);
+      vk_free(&device->vk.alloc, rt);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   rt->volcanic_slot_sync_init = true;
 
    const uint32_t local_fl_size =
       MAX2(runtime_info->min_free_list_size, 1024U * 1024U);

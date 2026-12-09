@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+#undef NDEBUG
 #include <assert.h>
 #include <dlfcn.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -20,6 +22,8 @@
 #include "pvr_buffer.h"
 #include "pvr_descriptor_set.h"
 #include "pvr_image.h"
+#include "pvr_queue.h"
+#include "pvr_rt_dataset.h"
 #include "pvr_winsys.h"
 #include "pco/pco_volcanic_isa.h"
 #include "volcanic/pvr_volcanic_private.h"
@@ -1226,7 +1230,179 @@ check_transfer_regions(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    }
 }
 
-static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
+struct slot_busy_release_args {
+   struct pvr_rt_dataset *rt;
+   uint32_t slot_idx;
+};
+
+static void *release_busy_slot_thread(void *arg)
+{
+   struct slot_busy_release_args *a = arg;
+   usleep(15000);
+   pthread_mutex_lock(&a->rt->volcanic_slot_mtx);
+   a->rt->rt_datas[a->slot_idx].slot_busy = false;
+   pthread_cond_broadcast(&a->rt->volcanic_slot_cnd.cond);
+   pthread_mutex_unlock(&a->rt->volcanic_slot_mtx);
+   return NULL;
+}
+
+static void *signal_pipe_thread(void *arg)
+{
+   int write_fd = *(int *)arg;
+   uint8_t byte = 1U;
+   usleep(15000);
+   ssize_t n = write(write_fd, &byte, sizeof(byte));
+   assert(n == (ssize_t)sizeof(byte));
+   return NULL;
+}
+
+static void check_async_3d_slot_pipelining(
+   PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+   VkDevice device,
+   VkQueue queue,
+   const VkCommandBufferAllocateInfo *allocate,
+   const VkRenderPassBeginInfo *pass,
+   VkPipeline gfx_pipe,
+   bool test_fence_error)
+{
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBeginRenderPass);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCmdEndRenderPass);
+   LOAD_DEV(vkCreateFence);
+   LOAD_DEV(vkDestroyFence);
+   LOAD_DEV(vkWaitForFences);
+   LOAD_DEV(vkResetFences);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+   LOAD_DEV(vkFreeCommandBuffers);
+
+   /* Verify Volcanic render context allocated contiguous GEOM CSW PDS HALT state. */
+   struct pvr_queue *pvr_q = pvr_queue_from_handle(queue);
+   struct pvr_volcanic_render_ctx *rctx =
+      (struct pvr_volcanic_render_ctx *)pvr_q->gfx_ctx;
+   assert(rctx != NULL);
+   assert(rctx->csw_pds.pvr_bo != NULL);
+   assert(rctx->csw_pds.code_offset == rctx->csw_pds.data_offset + 16U);
+
+   enum { NUM_ASYNC_CMDS = 6 };
+   VkCommandBuffer cmds[NUM_ASYNC_CMDS + 1] = { VK_NULL_HANDLE };
+   VkFence fences[NUM_ASYNC_CMDS + 1] = { VK_NULL_HANDLE };
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   const VkFenceCreateInfo fence_ci = {
+      .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+   };
+
+   for (unsigned i = 0U; i < NUM_ASYNC_CMDS + 1U; i++) {
+      assert(p_vkAllocateCommandBuffers(device, allocate, &cmds[i]) == VK_SUCCESS);
+      assert(p_vkCreateFence(device, &fence_ci, NULL, &fences[i]) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmds[i], &begin) == VK_SUCCESS);
+      const unsigned passes = (i == NUM_ASYNC_CMDS) ? 2U : 1U;
+      for (unsigned p = 0U; p < passes; p++) {
+         p_vkCmdBeginRenderPass(cmds[i], pass, VK_SUBPASS_CONTENTS_INLINE);
+         p_vkCmdBindPipeline(cmds[i], VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
+         p_vkCmdDraw(cmds[i], 3U, 1U, 0U, 0U);
+         p_vkCmdEndRenderPass(cmds[i]);
+      }
+      assert(p_vkEndCommandBuffer(cmds[i]) == VK_SUCCESS);
+   }
+
+   struct pvr_volcanic_cmd_buffer *first_cmd =
+      pvr_volcanic_cmd_buffer_from_handle(cmds[0]);
+   struct pvr_volcanic_sub_cmd *first_sub =
+      list_first_entry(&first_cmd->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   struct pvr_rt_dataset *rt = first_sub->rt_dataset;
+   assert(rt != NULL && rt->volcanic_slot_sync_init);
+
+   const uint32_t idx_before = rt->rt_data_idx;
+   const uint64_t gen0_before = rt->rt_datas[0].slot_gen;
+   const uint64_t gen1_before = rt->rt_datas[1].slot_gen;
+
+   /* Submit 6 single-pass submits + 1 dual-pass submit back-to-back without
+    * intermediate vkQueueWaitIdle to exercise async per-slot pipelining.
+    */
+   for (unsigned i = 0U; i < NUM_ASYNC_CMDS + 1U; i++) {
+      const VkSubmitInfo si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cmds[i],
+      };
+      assert(p_vkQueueSubmit(queue, 1U, &si, fences[i]) == VK_SUCCESS);
+   }
+
+   assert(p_vkWaitForFences(device, NUM_ASYNC_CMDS + 1U, fences, VK_TRUE,
+                            UINT64_MAX) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   assert(rt->rt_data_idx == idx_before);
+   assert(rt->rt_datas[0].slot_gen == gen0_before + 4U);
+   assert(rt->rt_datas[1].slot_gen == gen1_before + 4U);
+   assert(!rt->rt_datas[0].slot_busy && !rt->rt_datas[1].slot_busy);
+
+   /* Verify slot_busy contention waits on volcanic_slot_cnd and wakes cleanly. */
+   const uint32_t busy_slot = rt->rt_data_idx;
+   pthread_mutex_lock(&rt->volcanic_slot_mtx);
+   rt->rt_datas[busy_slot].slot_busy = true;
+   pthread_mutex_unlock(&rt->volcanic_slot_mtx);
+
+   struct slot_busy_release_args busy_args = {
+      .rt = rt,
+      .slot_idx = busy_slot,
+   };
+   pthread_t busy_thr;
+   assert(pthread_create(&busy_thr, NULL, release_busy_slot_thread, &busy_args) == 0);
+
+   assert(p_vkResetFences(device, 1U, &fences[0]) == VK_SUCCESS);
+   const VkSubmitInfo busy_si = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cmds[0],
+   };
+   assert(p_vkQueueSubmit(queue, 1U, &busy_si, fences[0]) == VK_SUCCESS);
+   assert(pthread_join(busy_thr, NULL) == 0);
+   assert(p_vkWaitForFences(device, 1U, &fences[0], VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+   assert(rt->rt_data_idx == ((idx_before + 1U) % ROGUE_NUM_RTDATAS));
+   assert(!rt->rt_datas[0].slot_busy && !rt->rt_datas[1].slot_busy);
+
+   if (test_fence_error) {
+      /* Inject a non-sync-file pipe fd into the next slot's inflight_sync_fd so
+       * pvr_volcanic_rt_slot_acquire blocks outside volcanic_slot_mtx, wakes on
+       * POLLIN, detects invalid sync status, marks unquiesced loss, and fails
+       * closed with VK_ERROR_DEVICE_LOST.
+       */
+      int pipe_fds[2] = { -1, -1 };
+      assert(pipe(pipe_fds) == 0);
+      const uint32_t err_slot = rt->rt_data_idx;
+      pthread_mutex_lock(&rt->volcanic_slot_mtx);
+      if (rt->rt_datas[err_slot].inflight_sync_fd >= 0)
+         close(rt->rt_datas[err_slot].inflight_sync_fd);
+      rt->rt_datas[err_slot].inflight_sync_fd = pipe_fds[0];
+      pthread_mutex_unlock(&rt->volcanic_slot_mtx);
+
+      pthread_t pipe_thr;
+      assert(pthread_create(&pipe_thr, NULL, signal_pipe_thread, &pipe_fds[1]) == 0);
+      assert(p_vkResetFences(device, 1U, &fences[0]) == VK_SUCCESS);
+      VkResult err_res = p_vkQueueSubmit(queue, 1U, &busy_si, fences[0]);
+      assert(pthread_join(pipe_thr, NULL) == 0);
+      close(pipe_fds[1]);
+      assert(err_res == VK_ERROR_DEVICE_LOST);
+      assert(p_atomic_read(&pvr_q->device->volcanic_unquiesced_loss) != 0);
+   }
+
+   for (unsigned i = 0U; i < NUM_ASYNC_CMDS + 1U; i++)
+      p_vkDestroyFence(device, fences[i], NULL);
+   p_vkFreeCommandBuffers(device, allocate->commandPool, NUM_ASYNC_CMDS + 1U, cmds);
+}
+
+static int run_shim_test(enum fence_mode mode,
+                         bool keep_fence,
+                         bool test_wgid,
+                         bool test_slot_error)
 {
    assert(setenv("PVR_DEBUG", "cs", 1) == 0);
 
@@ -2265,9 +2441,13 @@ static int run_shim_test(enum fence_mode mode, bool keep_fence, bool test_wgid)
       check_transfer_regions(p_vkGetDeviceProcAddr, device, queue, cpool, buf, buf_mem);
    }
 
-   if (mode == LEGACY && !test_wgid)
+   if (mode == LEGACY && !test_wgid) {
       check_xfb_commands(p_vkGetDeviceProcAddr, device, queue, &cb_alloc, &rp_begin,
                          &gp_ci, buf, buf_mem);
+      check_async_3d_slot_pipelining(p_vkGetDeviceProcAddr, device, queue,
+                                     &cb_alloc, &rp_begin, gfx_pipe,
+                                     test_slot_error);
+   }
 
    /* Clean teardown. */
    p_vkDestroyEvent(device, event, NULL);
@@ -2309,7 +2489,7 @@ static void check_fence_mode(const char *env, enum fence_mode mode, bool keep_fe
       else
          assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
       assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", keep_fence ? "1" : "0", 1) == 0);
-      int result = run_shim_test(mode, keep_fence, false);
+      int result = run_shim_test(mode, keep_fence, false, false);
       fflush(stdout);
       _exit(result);
    }
@@ -2332,7 +2512,7 @@ static void check_wgid(const char *env, unsigned stride, bool force)
                     : unsetenv("PVR_VOLCANIC_WGID_1COMP")) == 0);
       int saved = dup(STDERR_FILENO);
       assert(saved >= 0 && dup2(fileno(capture), STDERR_FILENO) >= 0);
-      int result = run_shim_test(LEGACY, true, true);
+      int result = run_shim_test(LEGACY, true, true, false);
       fflush(stderr);
       assert(dup2(saved, STDERR_FILENO) >= 0);
       close(saved);
@@ -2387,6 +2567,23 @@ static void check_wgid(const char *env, unsigned stride, bool force)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void check_async_slot_fence_error(void)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
+      assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", "1", 1) == 0);
+      int result = run_shim_test(LEGACY, true, false, true);
+      fflush(stdout);
+      _exit(result);
+   }
+
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
    const char *env = getenv("PVR_VOLCANIC_CDM_FENCE_MODE");
@@ -2397,7 +2594,7 @@ int main(void)
          if (strcmp(env, fence_modes[i]) == 0)
             mode = i;
       }
-      return run_shim_test(mode, !keep || strcmp(keep, "0") != 0, false);
+      return run_shim_test(mode, !keep || strcmp(keep, "0") != 0, false, false);
    }
 
    check_fence_mode(NULL, LEGACY, true);
@@ -2406,6 +2603,7 @@ int main(void)
    for (unsigned i = TIER1; i <= TIER3_PDS; i++)
       check_fence_mode(fence_modes[i], i, true);
    check_fence_mode("tier1", TIER1, false);
+   check_async_slot_fence_error();
    check_wgid(NULL, 2048, false);
    check_wgid("16", 16, true);
    check_wgid("64", 64, false);

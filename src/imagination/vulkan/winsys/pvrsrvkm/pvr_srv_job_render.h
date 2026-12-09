@@ -62,6 +62,23 @@ struct vk_sync;
 #define PVR_VOLCANIC_CTX_DATA_FRAG_SIZE 120U
 #define PVR_VOLCANIC_FWIF_NUM_RTDATAS 2U
 
+struct pvr_volcanic_geom_cswitch_rt_state {
+   uint64_t store_task0[3];
+   uint64_t store_task1[3];
+   uint64_t store_stream_out;
+   uint64_t resume_task0[3];
+   uint64_t resume_task1[3];
+   uint64_t resume_stream_out;
+} __attribute__((aligned(8)));
+
+struct pvr_volcanic_geom_cswitch_data {
+   uint64_t reserved_00;
+   uint64_t dce_context_state_base_addr;
+   uint64_t ta_context_state_base_addr;
+   struct pvr_volcanic_geom_cswitch_rt_state
+      rt_state[PVR_VOLCANIC_FWIF_NUM_RTDATAS];
+} __attribute__((aligned(8)));
+
 struct pvr_volcanic_fwif_cmd_shared {
    uint32_t frame_num;
    uint32_t hwrt_data_fw_addr;

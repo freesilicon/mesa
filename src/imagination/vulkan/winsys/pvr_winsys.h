@@ -230,6 +230,16 @@ struct pvr_winsys_render_ctx_create_info {
             uint32_t vdm_ctx_resume_task1;
             uint64_t vdm_ctx_resume_task2;
          } geom_state[2];
+
+         /* Volcanic DCE/TA context-switch store/resume descriptors per HWRTData slot. */
+         struct pvr_volcanic_winsys_dce_cswitch_state {
+            uint64_t store_task0[3];
+            uint64_t store_task1[3];
+            uint64_t store_stream_out;
+            uint64_t resume_task0[3];
+            uint64_t resume_task1[3];
+            uint64_t resume_stream_out;
+         } dce_cswitch[2];
       } volcanic;
    } static_state;
 };
