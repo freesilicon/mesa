@@ -53,6 +53,8 @@ struct pvr_volcanic_compute_pds_info {
    uint32_t workgroup_id_reg;
    uint32_t wgid_comps;
    uint32_t wgid_dest;
+   bool has_barrier_counter;
+   uint32_t barrier_counter_reg;
 };
 
 struct pvr_volcanic_compute_pds_prog {

@@ -2040,6 +2040,7 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    const uint32_t usc_common_size = pvr_volcanic_compute_usc_common_size(
       local_mem_bytes,
       pipeline && (pipeline->compute.has_workgroup_id ||
+                   pipeline->compute.uses_barriers ||
                    pipeline->compute.usc_coeffs > 0U));
    struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = false,
