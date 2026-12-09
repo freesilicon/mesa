@@ -118,6 +118,19 @@ struct pvr_srv_sync_prim *pvr_srv_sync_prim_alloc(struct pvr_srv_winsys *srv_ws)
 
    simple_mtx_unlock(&srv_ws->sync_prim_ctx.allocator.mutex);
 
+   /* The kernel may recycle a sync primitive block page from a prior client
+    * that exited without resetting its sync words; explicitly zero the slot
+    * before advertising value == 0 to the firmware.
+    */
+   if (pvr_srv_set_sync_primitive(srv_ws->base.render_fd,
+                                  srv_ws->sync_prim_ctx.block_handle,
+                                  id,
+                                  0U) != VK_SUCCESS) {
+      util_idalloc_mt_free(&srv_ws->sync_prim_ctx.allocator, id);
+      vk_free(srv_ws->base.alloc, sync_prim);
+      return NULL;
+   }
+
    sync_prim->offset = id * PVR_SRV_SYNC_PRIM_VALUE_SIZE;
    sync_prim->ctx = &srv_ws->sync_prim_ctx;
    sync_prim->value = 0;

@@ -1668,6 +1668,152 @@ static void test_async_rt_slot_alternation(void)
    finish_mock_ws(&srv_ws);
 }
 
+static void test_tiles_in_flight_and_pixel_merge(void)
+{
+   /* Verify Volcanic CR_ISP_CTL tiles_in_flight sizing across shared-register
+    * footprints, pixel output widths, and MSAA sample counts. The hardware
+    * 3-bit tiles_in_flight field must always remain in [1, 7] (0 stalls ISP).
+    */
+   assert(pvr_volcanic_calc_tiles_in_flight(0U, 4U, 1U) == 4U);
+   assert(pvr_volcanic_calc_tiles_in_flight(128U, 4U, 1U) == 4U);
+   assert(pvr_volcanic_calc_tiles_in_flight(144U, 4U, 1U) == 3U);
+   assert(pvr_volcanic_calc_tiles_in_flight(160U, 4U, 1U) == 3U);
+   assert(pvr_volcanic_calc_tiles_in_flight(176U, 4U, 1U) == 2U);
+   assert(pvr_volcanic_calc_tiles_in_flight(256U, 4U, 1U) == 2U);
+   assert(pvr_volcanic_calc_tiles_in_flight(272U, 4U, 1U) == 1U);
+   assert(pvr_volcanic_calc_tiles_in_flight(340U, 4U, 1U) == 1U);
+   assert(pvr_volcanic_calc_tiles_in_flight(512U, 4U, 1U) == 1U);
+   assert(pvr_volcanic_calc_tiles_in_flight(1024U, 4U, 1U) == 1U);
+
+   /* 8 dwords/pixel output width caps tiles_in_flight at 2; 4x MSAA caps at 1. */
+   assert(pvr_volcanic_calc_tiles_in_flight(32U, 8U, 1U) == 2U);
+   assert(pvr_volcanic_calc_tiles_in_flight(256U, 8U, 1U) == 2U);
+   assert(pvr_volcanic_calc_tiles_in_flight(340U, 8U, 1U) == 1U);
+   assert(pvr_volcanic_calc_tiles_in_flight(32U, 4U, 2U) == 2U);
+   assert(pvr_volcanic_calc_tiles_in_flight(32U, 4U, 4U) == 1U);
+   assert(pvr_volcanic_calc_tiles_in_flight(32U, 8U, 2U) == 1U);
+
+   const uint32_t sh_cases[] = { 0U, 16U, 64U, 128U, 160U, 256U, 340U, 512U };
+   const uint32_t pout_cases[] = { 0U, 2U, 4U, 8U };
+   const uint32_t samp_cases[] = { 0U, 1U, 2U, 4U };
+   for (unsigned i = 0U; i < ARRAY_SIZE(sh_cases); i++) {
+      for (unsigned j = 0U; j < ARRAY_SIZE(pout_cases); j++) {
+         for (unsigned k = 0U; k < ARRAY_SIZE(samp_cases); k++) {
+            const uint32_t tif = pvr_volcanic_calc_tiles_in_flight(
+               sh_cases[i], pout_cases[j], samp_cases[k]);
+            assert(tif >= 1U && tif <= 7U);
+            const uint32_t isp_ctl = pvr_volcanic_pack_cr_isp_ctl(tif, 0x7540U);
+            assert(((isp_ctl >> 16) & 0x7U) == tif);
+         }
+      }
+   }
+
+   /* Verify CMD3D disable_pixel_merging flag & dynamic isp_ctl translation. */
+   struct pvr_srv_winsys srv_ws;
+   struct pvr_winsys_free_list *global_fl = NULL;
+   struct pvr_winsys_free_list *local_fl = NULL;
+   struct pvr_winsys_render_ctx *ctx = NULL;
+   struct pvr_winsys_rt_dataset *rt = NULL;
+   spy_reset();
+   init_mock_ws(&srv_ws, 26U, 1U, 6967606U, PVR_BVNC_PACK(71, 2, 2448, 1212),
+                16384U, true, true);
+   assert(pvr_srv_winsys_free_list_create(&srv_ws.base, NULL, 256U, 1024U, 128U,
+                                          50U, NULL, &global_fl) == VK_SUCCESS);
+   assert(pvr_srv_winsys_free_list_create(&srv_ws.base, NULL, 64U, 256U, 64U,
+                                          50U, global_fl, &local_fl) == VK_SUCCESS);
+   struct pvr_winsys_render_ctx_create_info ctx_ci = {
+      .priority = PVR_WINSYS_CTX_PRIORITY_MEDIUM,
+      .static_state.volcanic = {
+         .vdm_ctx_state_base_addr = 0x10010000ULL,
+         .geom_ctx_state_base_addr = 0x10020000ULL,
+         .vdm_ctx_state_resume_addr = 0x10030000ULL,
+      },
+   };
+   assert(pvr_srv_winsys_render_ctx_create(&srv_ws.base, &ctx_ci,
+                                           &srv_ws.dev_info, &ctx) == VK_SUCCESS);
+   struct pvr_winsys_rt_dataset_create_info rt_ci = {
+      .local_free_list = local_fl,
+      .width = 640U,
+      .height = 528U,
+      .samples = 1U,
+      .layers = 1U,
+      .rgn_header_size = 256U,
+      .tpc_stride = 256U,
+      .tpc_dev_addr = PVR_DEV_ADDR(0x10200000ULL),
+      .vheap_table_dev_addr = PVR_DEV_ADDR(0x10300000ULL),
+      .rtc_dev_addr = PVR_DEV_ADDR(0x10400000ULL),
+      .rt_datas = {
+         { .rgn_header_dev_addr = PVR_DEV_ADDR(0x10500000ULL) },
+         { .rgn_header_dev_addr = PVR_DEV_ADDR(0x10600000ULL) },
+      },
+   };
+   assert(pvr_volcanic_srv_render_target_dataset_create(&srv_ws.base, &rt_ci,
+                                                        &srv_ws.dev_info, &rt) ==
+          VK_SUCCESS);
+
+   struct pvr_volcanic_kmd_geom_stream_info ginfo = {
+      .vdm_ctrl_stream_base = (2ULL << 48) | 0x11000000ULL,
+      .border_color_table_addr = PVR_DEV_ADDR(0x11100000ULL),
+      .ppp_ctrl = 0x202U,
+      .te_psg = 0x20001U,
+   };
+   struct pvr_volcanic_kmd_frag_stream_info finfo = {
+      .border_color_table_addr = PVR_DEV_ADDR(0x11100000ULL),
+      .isp_bgobjdepth = 0x3f800000U,
+      .isp_ctl = pvr_volcanic_pack_cr_isp_ctl(
+         pvr_volcanic_calc_tiles_in_flight(340U, 4U, 1U), 0x7540U),
+      .event_pixel_pds_info = (1U << 9) | 1U,
+   };
+   struct pvr_winsys_render_submit_info si = {
+      .rt_dataset = rt,
+      .rt_data_idx = 0U,
+      .frame_num = 1U,
+      .job_num = 1U,
+      .has_fragment_job = true,
+      .geometry.flags = { .is_first_geometry = true, .is_last_geometry = true },
+   };
+   si.geometry.fw_stream_len = pvr_volcanic_pack_kmd_geom_stream(
+      &srv_ws.dev_info, &ginfo, si.geometry.fw_stream,
+      sizeof(si.geometry.fw_stream));
+   si.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
+      &srv_ws.dev_info, &finfo, si.fragment.fw_stream,
+      sizeof(si.fragment.fw_stream));
+   si.fragment_pr = si.fragment;
+
+   struct vk_sync_type sync_type = { .finish = pvr_srv_sync_finish };
+   struct pvr_srv_sync sig_geom = { .base.type = &sync_type, .fd = -1 };
+   struct pvr_srv_sync sig_frag = { .base.type = &sync_type, .fd = -1 };
+   g_spy.emit_signal_fds = true;
+
+   si.fragment.flags.disable_pixel_merging = false;
+   assert(pvr_volcanic_srv_winsys_render_submit(ctx, &si, &srv_ws.dev_info,
+                                                &sig_geom.base,
+                                                &sig_frag.base) == VK_SUCCESS);
+   assert((g_spy.last_kick_cmd_frag.v71.flags &
+           PVR_VOLCANIC_3DFLAG_DISABLE_PIXELMERGE) == 0U);
+   assert(((g_spy.last_kick_cmd_frag.v71.isp_ctl[0] >> 16) & 0x7U) == 1U);
+   assert(((g_spy.last_kick_cmd_frag.v71.isp_ctl[1] >> 16) & 0x7U) == 1U);
+   pvr_srv_sync_finish(NULL, &sig_geom.base);
+   pvr_srv_sync_finish(NULL, &sig_frag.base);
+
+   si.rt_data_idx = 1U;
+   si.fragment.flags.disable_pixel_merging = true;
+   assert(pvr_volcanic_srv_winsys_render_submit(ctx, &si, &srv_ws.dev_info,
+                                                &sig_geom.base,
+                                                &sig_frag.base) == VK_SUCCESS);
+   assert((g_spy.last_kick_cmd_frag.v71.flags &
+           PVR_VOLCANIC_3DFLAG_DISABLE_PIXELMERGE) != 0U);
+   pvr_srv_sync_finish(NULL, &sig_geom.base);
+   pvr_srv_sync_finish(NULL, &sig_frag.base);
+
+   pvr_srv_render_target_dataset_destroy(rt);
+   pvr_srv_winsys_render_ctx_destroy(ctx);
+   pvr_srv_winsys_free_list_destroy(local_fl);
+   pvr_srv_winsys_free_list_destroy(global_fl);
+   assert(g_spy.active_sync_prims == 0U);
+   finish_mock_ws(&srv_ws);
+}
+
 int main(void)
 {
    test_abi_lookup_and_fail_closed();
@@ -1675,6 +1821,7 @@ int main(void)
    test_free_list_lifecycle();
    test_render_ctx_lifecycle();
    test_async_rt_slot_alternation();
+   test_tiles_in_flight_and_pixel_merge();
    run_submit_scenario(25U, 3U, 6908880U,
                        PVR_BVNC_PACK(70, 3, 2448, 1042),
                        sizeof(struct pvr_volcanic_fwif_cmd_3d_70),
