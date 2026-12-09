@@ -1291,8 +1291,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
-   if (prefs.nodes && !ctx->temp_alloc_offset && !ctx->allocable_vtxins &&
-       !vreg_read_before_definition)
+   const bool volcanic =
+      func->parent_shader->ctx->dev_info &&
+      func->parent_shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   if ((prefs.nodes || volcanic) && !ctx->temp_alloc_offset &&
+       !ctx->allocable_vtxins && !vreg_read_before_definition)
       record_live_temps(func, ra_graph, live_ranges, num_ssas + num_vregs);
 
    /* Replace vars with allocated registers. */

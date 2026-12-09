@@ -475,6 +475,112 @@ static bool schedule_volcanic_packed_folds(pco_shader *shader)
    return progress;
 }
 
+static bool is_volcanic_graphics_fop(const pco_instr *instr,
+                                     const pco_block *block)
+{
+   if (!instr || instr->parent_block != block)
+      return false;
+   if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
+       instr->op != PCO_OP_FMAD)
+      return false;
+   if (instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]) ||
+       pco_ref_get_bits(instr->dest[0]) != 32 ||
+       pco_ref_get_chans(instr->dest[0]) != 1 ||
+       !pco_instr_has_default_exec(instr) || pco_instr_get_rpt(instr) > 1 ||
+       pco_instr_get_end(instr) || pco_instr_get_atom(instr))
+      return false;
+   pco_foreach_instr_src (psrc, instr) {
+      if (pco_ref_is_vreg(*psrc))
+         return false;
+   }
+   return true;
+}
+
+/* Group contiguous pure-SSA 32-bit FOP instructions in Volcanic graphics
+ * shaders by dependency wave so independent channels (RGBA blend, lerp, 4x4
+ * matrix transforms) coalesce onto a single wait-fence tail instead of
+ * stalling on each intermediate scalar RAW dependency.
+ */
+static bool schedule_volcanic_graphics_fop_waves(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         pco_instr *instr = pco_first_instr(block);
+         while (instr && instr->parent_block == block) {
+            if (!is_volcanic_graphics_fop(instr, block)) {
+               instr = pco_next_instr(instr);
+               continue;
+            }
+
+            pco_instr *run[16];
+            unsigned count = 0;
+            pco_instr *cur = instr;
+            while (count < ARRAY_SIZE(run) &&
+                   is_volcanic_graphics_fop(cur, block)) {
+               run[count++] = cur;
+               cur = pco_next_instr(cur);
+            }
+
+            if (count >= 3) {
+               unsigned wave[16] = { 0 };
+               unsigned wave_counts[16] = { 0 };
+               unsigned max_wave = 0;
+               unsigned max_width = 0;
+
+               for (unsigned i = 0; i < count; ++i) {
+                  unsigned d = 0;
+                  pco_foreach_instr_src_ssa (psrc, run[i]) {
+                     for (unsigned j = 0; j < i; ++j) {
+                        if (psrc->val == run[j]->dest[0].val) {
+                           d = MAX2(d, wave[j] + 1U);
+                           break;
+                        }
+                     }
+                  }
+                  wave[i] = d;
+                  wave_counts[d]++;
+                  max_wave = MAX2(max_wave, d);
+                  max_width = MAX2(max_width, wave_counts[d]);
+               }
+
+               /* Only reorder when there are multiple waves, bounded live
+                * width (<= 4 channels/rows to avoid temp pressure inflation),
+                * and wave order actually differs from original order.
+                */
+               bool out_of_order = false;
+               for (unsigned i = 1; i < count; ++i) {
+                  if (wave[i] < wave[i - 1]) {
+                     out_of_order = true;
+                     break;
+                  }
+               }
+
+               if (out_of_order && max_wave >= 1 && max_width <= 4) {
+                  struct list_head *anchor = run[0]->link.prev;
+                  for (unsigned i = 0; i < count; ++i)
+                     list_del(&run[i]->link);
+                  for (unsigned w = 0; w <= max_wave; ++w) {
+                     for (unsigned i = 0; i < count; ++i) {
+                        if (wave[i] == w) {
+                           list_add(&run[i]->link, anchor);
+                           anchor = &run[i]->link;
+                        }
+                     }
+                  }
+                  progress = true;
+               }
+            }
+
+            instr = cur;
+         }
+      }
+   }
+
+   return progress;
+}
+
 /**
  * \brief Schedules instructions and inserts waits.
  *
@@ -484,6 +590,10 @@ static bool schedule_volcanic_packed_folds(pco_shader *shader)
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
+   if (shader->stage != MESA_SHADER_COMPUTE &&
+       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       pco_volcanic_wf_tail_enabled())
+      progress |= schedule_volcanic_graphics_fop_waves(shader);
    if (shader->stage == MESA_SHADER_COMPUTE &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        pco_volcanic_wf_tail_enabled())
