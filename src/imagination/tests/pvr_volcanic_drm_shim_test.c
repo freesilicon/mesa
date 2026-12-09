@@ -1738,9 +1738,12 @@ static void check_async_gpu_transfer_and_pipelining(
                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0,
                           1, &vs_bar, 0, NULL, 0, NULL);
 
-   /* Pass 3: translucent draw -> pixel merging disabled. */
+   /* Pass 3: translucent draw -> pixel merging stays enabled (single-sampled),
+    * PASSTYPE=TRANSLUCENT and disable_tri_merge=true.
+    */
    p_vkCmdBeginRenderPass(pipe_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
    p_vkCmdBindPipeline(pipe_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+   p_vkCmdDraw(pipe_cb, 3, 1, 0, 0);
    p_vkCmdDraw(pipe_cb, 3, 1, 0, 0);
    p_vkCmdEndRenderPass(pipe_cb);
 
@@ -1760,9 +1763,85 @@ static void check_async_gpu_transfer_and_pipelining(
       subs[sidx++] = sc;
    }
    assert(sidx == 3U);
-   assert(!subs[0]->has_non_opaque_draws);
-   assert(!subs[1]->has_non_opaque_draws && !subs[1]->geom_wait_frag);
-   assert(subs[2]->has_non_opaque_draws && subs[2]->geom_wait_frag);
+   assert(!subs[0]->disable_pixel_merging);
+   assert(!subs[1]->disable_pixel_merging && !subs[1]->geom_wait_frag);
+   assert(!subs[2]->disable_pixel_merging && subs[2]->geom_wait_frag);
+   assert(((subs[0]->isp_ctl >> 16) & 0x7U) == 4U);
+   assert(((subs[2]->isp_ctl >> 16) & 0x7U) == 4U);
+   {
+      struct VOLCANIC_TA_STATE_ISPA ispa2 =
+         pvr_csb_unpack(&subs[2]->last_ppp_words[2], TA_STATE_ISPA);
+      struct VOLCANIC_TA_PIXEL_SHADER_TABLE_ENTRY1 ps_e1 =
+         pvr_csb_unpack(&subs[2]->last_ps_entry[1], TA_PIXEL_SHADER_TABLE_ENTRY1);
+      assert(ispa2.passtype == VOLCANIC_TA_PASSTYPE_TRANSLUCENT);
+      assert(ps_e1.disable_tri_merge);
+      /* Two identical draws in Pass 3 dedupe into one PS table entry
+       * (3 unique entries across 4 total draws in Passes 1..3).
+       */
+      assert(subs[2]->draw_count == 2U);
+      assert(drv_pipe_cb->pds_indirect_upload.bo != NULL);
+      assert(subs[1]->last_ps_entry_va > subs[0]->last_ps_entry_va);
+      const uint64_t ps_stride =
+         subs[1]->last_ps_entry_va - subs[0]->last_ps_entry_va;
+      assert(drv_pipe_cb->pds_indirect_upload.next_offset == 3U * ps_stride);
+   }
+
+   /* Depth-feedback disables pixel merging & emits PASSTYPE_DEPTH_FEEDBACK;
+    * blended discard emits PASSTYPE_PUNCH_THROUGH while keeping PM enabled;
+    * clear-only passes skip scissor/depth-bias uncached table allocation.
+    */
+   VkCommandBuffer pm_edge_cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, cb_alloc, &pm_edge_cb) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(pm_edge_cb, &begin) == VK_SUCCESS);
+   /* Clear-only pass (0 draws). */
+   p_vkCmdBeginRenderPass(pm_edge_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+   p_vkCmdEndRenderPass(pm_edge_cb);
+   /* Depth-feedback draw -> disable_pixel_merging = true & DEPTH_FEEDBACK. */
+   struct pvr_volcanic_pipeline *drv_blend_pipe =
+      pvr_volcanic_pipeline_from_handle(blend_pipe);
+   const bool orig_depth_fb = drv_blend_pipe->graphics.fs_uses_depth_feedback;
+   const bool orig_discard = drv_blend_pipe->graphics.fs_uses_discard;
+   drv_blend_pipe->graphics.fs_uses_depth_feedback = true;
+   p_vkCmdBeginRenderPass(pm_edge_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+   p_vkCmdBindPipeline(pm_edge_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+   p_vkCmdDraw(pm_edge_cb, 3, 1, 0, 0);
+   p_vkCmdEndRenderPass(pm_edge_cb);
+   drv_blend_pipe->graphics.fs_uses_depth_feedback = orig_depth_fb;
+   /* Blended + discard -> PASSTYPE_PUNCH_THROUGH + disable_tri_merge + PM on. */
+   drv_blend_pipe->graphics.fs_uses_discard = true;
+   p_vkCmdBeginRenderPass(pm_edge_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+   p_vkCmdBindPipeline(pm_edge_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+   p_vkCmdDraw(pm_edge_cb, 3, 1, 0, 0);
+   p_vkCmdEndRenderPass(pm_edge_cb);
+   drv_blend_pipe->graphics.fs_uses_discard = orig_discard;
+   assert(p_vkEndCommandBuffer(pm_edge_cb) == VK_SUCCESS);
+
+   {
+      struct pvr_volcanic_cmd_buffer *drv_pm_cb =
+         pvr_volcanic_cmd_buffer_from_handle(pm_edge_cb);
+      struct pvr_volcanic_sub_cmd *esubs[3] = { NULL, NULL, NULL };
+      unsigned eidx = 0U;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_pm_cb->sub_cmds, link) {
+         assert(eidx < 3U && sc->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+         esubs[eidx++] = sc;
+      }
+      assert(eidx == 3U);
+      assert(esubs[0]->draw_count == 0U);
+      assert(esubs[0]->scissor_base.addr == PVR_DEV_ADDR_INVALID.addr);
+      assert(esubs[0]->dbias_base.addr == PVR_DEV_ADDR_INVALID.addr);
+      assert(esubs[1]->disable_pixel_merging);
+      struct VOLCANIC_TA_STATE_ISPA ispa_df =
+         pvr_csb_unpack(&esubs[1]->last_ppp_words[2], TA_STATE_ISPA);
+      assert(ispa_df.passtype == VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK);
+      assert(!esubs[2]->disable_pixel_merging);
+      struct VOLCANIC_TA_STATE_ISPA ispa_pt =
+         pvr_csb_unpack(&esubs[2]->last_ppp_words[2], TA_STATE_ISPA);
+      struct VOLCANIC_TA_PIXEL_SHADER_TABLE_ENTRY1 e1_pt =
+         pvr_csb_unpack(&esubs[2]->last_ps_entry[1], TA_PIXEL_SHADER_TABLE_ENTRY1);
+      assert(ispa_pt.passtype == VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH);
+      assert(e1_pt.disable_tri_merge);
+   }
+   p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &pm_edge_cb);
 
    /* External subpass dependency targeting VERTEX_INPUT marks pass->geom_wait_frag. */
    const VkAttachmentDescription dep_att = {
@@ -1879,6 +1958,38 @@ static void check_async_gpu_transfer_and_pipelining(
    assert(p_vkQueueSubmit(queue, 1, &plain_gfx, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(pvr_q->volcanic_geom_wait_sync != NULL);
    assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   /* Lazy HWRTData overflow pool: when both primary RT slots are busy, submit
+    * acquires a matching overflow dataset from volcanic_rt_cache without blocking.
+    */
+   {
+      struct pvr_volcanic_framebuffer *pvr_fb =
+         pvr_volcanic_framebuffer_from_handle(rp_begin->framebuffer);
+      struct pvr_rt_dataset *primary_rt = pvr_fb->rt_dataset;
+      assert(primary_rt != NULL && primary_rt->volcanic_slot_sync_init);
+
+      simple_mtx_lock(&pvr_q->device->volcanic_rt_cache.mtx);
+      const uint32_t cache_before = pvr_q->device->volcanic_rt_cache.count;
+      simple_mtx_unlock(&pvr_q->device->volcanic_rt_cache.mtx);
+
+      mtx_lock(&primary_rt->volcanic_slot_mtx);
+      for (uint32_t s = 0U; s < ARRAY_SIZE(primary_rt->rt_datas); s++)
+         primary_rt->rt_datas[s].slot_busy = true;
+      mtx_unlock(&primary_rt->volcanic_slot_mtx);
+
+      assert(p_vkQueueSubmit(queue, 1, &plain_gfx, VK_NULL_HANDLE) == VK_SUCCESS);
+
+      simple_mtx_lock(&pvr_q->device->volcanic_rt_cache.mtx);
+      const uint32_t cache_after = pvr_q->device->volcanic_rt_cache.count;
+      simple_mtx_unlock(&pvr_q->device->volcanic_rt_cache.mtx);
+      assert(cache_after > cache_before);
+
+      mtx_lock(&primary_rt->volcanic_slot_mtx);
+      for (uint32_t s = 0U; s < ARRAY_SIZE(primary_rt->rt_datas); s++)
+         primary_rt->rt_datas[s].slot_busy = false;
+      mtx_unlock(&primary_rt->volcanic_slot_mtx);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   }
 
    p_vkDestroySemaphore(device, sem_vs, NULL);
    p_vkDestroySemaphore(device, sem_frag, NULL);

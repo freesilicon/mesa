@@ -540,13 +540,15 @@ struct pvr_volcanic_sub_cmd {
    VkRect2D render_area;
    VkSampleCountFlagBits samples;
    VkFormat color_format;
+   uint32_t pout_dwords;
+   uint32_t max_fs_shared_dwords;
    uint32_t usc_pixel_output_ctrl;
    uint32_t color_clear_mask;
    uint32_t color_load_mask;
    uint32_t color_store_mask;
    bool depth_clear;
    bool stencil_clear;
-   bool has_non_opaque_draws;
+   bool disable_pixel_merging;
    bool geom_wait_frag;
    uint32_t clear_value_count;
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
@@ -642,11 +644,14 @@ struct pvr_volcanic_cmd_buffer {
    struct util_dynarray compute_pipeline_bos;
    struct pvr_volcanic_upload_chunk shared_regs_upload;
    struct pvr_volcanic_upload_chunk shared_pds_upload;
+   struct pvr_volcanic_upload_chunk usc_upload;
+   struct pvr_volcanic_upload_chunk pds_indirect_upload;
    struct pvr_volcanic_upload_chunk general_uncached_upload;
    struct pvr_volcanic_upload_chunk tex_state_upload;
    struct pvr_volcanic_upload_chunk vdm_dce_upload;
    /* Immutable shared-load PDS code for one or two DOUTD packets. */
    uint32_t shared_load_code_offsets[2];
+   const struct pvr_volcanic_pipeline *last_recorded_gfx_pipeline;
 
    struct pvr_volcanic_sub_cmd *current_sub_cmd;
    const struct pvr_volcanic_pipeline *compute_pipeline;
@@ -754,6 +759,7 @@ void pvr_volcanic_transfer_ctx_destroy(struct pvr_volcanic_transfer_ctx *ctx);
 
 void pvr_volcanic_dump_rt_rgn_headers(const struct pvr_rt_dataset *rt);
 
+bool pvr_volcanic_rt_dataset_is_idle(struct pvr_rt_dataset *rt_dataset);
 struct pvr_rt_dataset *
 pvr_volcanic_rt_cache_get(struct pvr_device *device,
                           uint32_t width,

@@ -9,9 +9,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "hwdef/pvr_hw_utils.h"
+#include "hwdef/rogue_hw_defs.h"
 #include "hwdef/volcanic_hw_utils.h"
 #include "pco/pco.h"
 #include "pco/pco_volcanic_isa.h"
@@ -42,6 +44,35 @@
 #include "vk_format.h"
 #include "vk_log.h"
 
+bool
+pvr_volcanic_rt_dataset_is_idle(struct pvr_rt_dataset *rt_dataset)
+{
+   if (!rt_dataset || !rt_dataset->volcanic_slot_sync_init)
+      return true;
+
+   mtx_lock(&rt_dataset->volcanic_slot_mtx);
+   bool idle = true;
+   for (uint32_t i = 0U; i < ARRAY_SIZE(rt_dataset->rt_datas); i++) {
+      if (rt_dataset->rt_datas[i].slot_busy) {
+         idle = false;
+         break;
+      }
+      if (rt_dataset->rt_datas[i].inflight_sync_fd >= 0) {
+         const int poll_ret =
+            pvr_sync_fd_poll_ready(rt_dataset->rt_datas[i].inflight_sync_fd);
+         if (poll_ret > 0) {
+            close(rt_dataset->rt_datas[i].inflight_sync_fd);
+            rt_dataset->rt_datas[i].inflight_sync_fd = -1;
+         } else {
+            idle = false;
+            break;
+         }
+      }
+   }
+   mtx_unlock(&rt_dataset->volcanic_slot_mtx);
+   return idle;
+}
+
 struct pvr_rt_dataset *
 pvr_volcanic_rt_cache_get(struct pvr_device *device,
                           uint32_t width,
@@ -50,6 +81,7 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
    struct pvr_volcanic_rt_cache_entry *cache =
       &device->volcanic_rt_cache.entries[0];
    struct pvr_rt_dataset *rt = NULL;
+   struct pvr_rt_dataset *evicted = NULL;
    const uint32_t samples = 1U;
    const uint32_t layers = 1U;
 
@@ -90,20 +122,36 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
          return existing;
       }
    }
-   if (device->volcanic_rt_cache.count >= PVR_VOLCANIC_RT_CACHE_MAX) {
-      pvr_volcanic_render_target_dataset_destroy(cache[0].rt_dataset);
-      memmove(&cache[0], &cache[1],
-              (PVR_VOLCANIC_RT_CACHE_MAX - 1U) * sizeof(cache[0]));
-      device->volcanic_rt_cache.count = PVR_VOLCANIC_RT_CACHE_MAX - 1U;
+   bool can_insert = device->volcanic_rt_cache.count < PVR_VOLCANIC_RT_CACHE_MAX;
+   if (!can_insert && !p_atomic_read(&device->volcanic_unquiesced_loss) &&
+       !device->ws->compute_teardown_unquiesced) {
+      for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++) {
+         if (pvr_volcanic_rt_dataset_is_idle(cache[i].rt_dataset)) {
+            evicted = cache[i].rt_dataset;
+            if (i + 1U < device->volcanic_rt_cache.count) {
+               memmove(&cache[i],
+                       &cache[i + 1U],
+                       (device->volcanic_rt_cache.count - 1U - i) *
+                          sizeof(cache[0]));
+            }
+            device->volcanic_rt_cache.count--;
+            can_insert = true;
+            break;
+         }
+      }
    }
-   uint32_t idx = device->volcanic_rt_cache.count++;
-   cache[idx].rt_dataset = rt;
-   p_atomic_inc(&rt->ref_count);
-   cache[idx].width = width;
-   cache[idx].height = height;
-   cache[idx].samples = samples;
-   cache[idx].layers = layers;
+   if (can_insert) {
+      uint32_t idx = device->volcanic_rt_cache.count++;
+      cache[idx].rt_dataset = rt;
+      p_atomic_inc(&rt->ref_count);
+      cache[idx].width = width;
+      cache[idx].height = height;
+      cache[idx].samples = samples;
+      cache[idx].layers = layers;
+   }
    simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
+   if (evicted)
+      pvr_volcanic_render_target_dataset_destroy(evicted);
    return rt;
 }
 
@@ -528,6 +576,98 @@ pvr_volcanic_cmd_upload(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                           addr_out);
 }
 
+static bool
+pvr_volcanic_cmd_upload_pds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                            const uint32_t *data,
+                            uint32_t data_size_dwords,
+                            const uint32_t *code,
+                            uint32_t code_size_dwords,
+                            uint32_t *data_offset_out,
+                            uint32_t *code_offset_out)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   if (!device->heaps.pds_heap || !device->suballoc_pds.heap) {
+      cmd_buffer->status = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+
+   const size_t data_size = PVR_DW_TO_BYTES(data_size_dwords);
+   const size_t code_size = PVR_DW_TO_BYTES(code_size_dwords);
+   const size_t data_aligned_size = ALIGN_POT(data_size, 16U);
+   const size_t code_aligned_size = ALIGN_POT(code_size, 16U);
+   const size_t code_rel = code ? data_aligned_size : 0U;
+   const size_t total_size =
+      code ? (code_rel + code_aligned_size) : data_aligned_size;
+
+   assert(code || data);
+   assert(!code || code_size_dwords != 0U);
+   assert(!data || data_size_dwords != 0U);
+
+   pvr_dev_addr_t base_addr = PVR_DEV_ADDR_INVALID;
+   void *map = pvr_volcanic_alloc_upload_aligned(cmd_buffer,
+                                                 &cmd_buffer->shared_pds_upload,
+                                                 &device->suballoc_pds,
+                                                 total_size,
+                                                 16U,
+                                                 &base_addr);
+   if (!map)
+      return false;
+
+   memset(map, 0, total_size);
+   if (data) {
+      memcpy(map, data, data_size);
+      if (data_offset_out) {
+         *data_offset_out =
+            (uint32_t)(base_addr.addr - device->heaps.pds_heap->base_addr.addr);
+      }
+   } else if (data_offset_out) {
+      *data_offset_out = 0U;
+   }
+
+   if (code) {
+      memcpy((uint8_t *)map + code_rel, code, code_size);
+      if (code_offset_out) {
+         *code_offset_out =
+            (uint32_t)((base_addr.addr + code_rel) -
+                       device->heaps.pds_heap->base_addr.addr);
+      }
+   } else if (code_offset_out) {
+      *code_offset_out = 0U;
+   }
+
+   return true;
+}
+
+static bool
+pvr_volcanic_cmd_upload_usc(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                            const void *code,
+                            size_t code_size,
+                            pvr_dev_addr_t *addr_out)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   if (!device->heaps.usc_heap || !device->suballoc_usc.heap) {
+      cmd_buffer->status = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
+   }
+
+   const uint32_t cache_line =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   /* Over-allocate by one max instruction length for USC prefetch safety. */
+   const size_t total_size = code_size + ROGUE_MAX_INSTR_BYTES;
+   void *map = pvr_volcanic_alloc_upload_aligned(cmd_buffer,
+                                                 &cmd_buffer->usc_upload,
+                                                 &device->suballoc_usc,
+                                                 total_size,
+                                                 cache_line,
+                                                 addr_out);
+   if (!map)
+      return false;
+
+   memcpy(map, code, code_size);
+   memset((uint8_t *)map + code_size, 0, ROGUE_MAX_INSTR_BYTES);
+   return true;
+}
+
 void pvr_volcanic_cmd_buffer_reset_state(
    struct pvr_volcanic_cmd_buffer *cmd_buffer)
 {
@@ -570,9 +710,12 @@ void pvr_volcanic_cmd_buffer_reset_state(
           sizeof(cmd_buffer->shared_load_code_offsets));
    cmd_buffer->shared_regs_upload = (struct pvr_volcanic_upload_chunk){ 0 };
    cmd_buffer->shared_pds_upload = (struct pvr_volcanic_upload_chunk){ 0 };
+   cmd_buffer->usc_upload = (struct pvr_volcanic_upload_chunk){ 0 };
+   cmd_buffer->pds_indirect_upload = (struct pvr_volcanic_upload_chunk){ 0 };
    cmd_buffer->general_uncached_upload = (struct pvr_volcanic_upload_chunk){ 0 };
    cmd_buffer->tex_state_upload = (struct pvr_volcanic_upload_chunk){ 0 };
    cmd_buffer->vdm_dce_upload = (struct pvr_volcanic_upload_chunk){ 0 };
+   cmd_buffer->last_recorded_gfx_pipeline = NULL;
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->attachments);
    cmd_buffer->attachments = NULL;
    cmd_buffer->render_sub_cmd = NULL;
@@ -765,25 +908,31 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
       sub_cmd->control_stream.next = (uint8_t *)stream_map + words->size;
       util_dynarray_fini(words);
       /* Each draw commits a viewport scissor and depth-bias/sample mask.
-       * Keep the TA output tables alive through this job's fragment phase.
+       * Clear-only passes do not bind these tables, so skip the uncached
+       * allocation when draw_count == 0.
        */
-      const size_t size =
-         ALIGN_POT(MAX2((size_t)4096, (size_t)sub_cmd->draw_count * 16), 128);
-      pvr_dev_addr_t tables_addr = PVR_DEV_ADDR_INVALID;
-      void *tables_map = pvr_volcanic_alloc_upload_aligned(
-         cmd_buffer,
-         &cmd_buffer->general_uncached_upload,
-         &cmd_buffer->device->suballoc_general_uncached,
-         2 * size,
-         128U,
-         &tables_addr);
-      if (!tables_map) {
-         cmd_buffer->current_sub_cmd = NULL;
-         return cmd_buffer->status;
+      if (sub_cmd->draw_count > 0U) {
+         const size_t size =
+            ALIGN_POT(MAX2((size_t)4096, (size_t)sub_cmd->draw_count * 16), 128);
+         pvr_dev_addr_t tables_addr = PVR_DEV_ADDR_INVALID;
+         void *tables_map = pvr_volcanic_alloc_upload_aligned(
+            cmd_buffer,
+            &cmd_buffer->general_uncached_upload,
+            &cmd_buffer->device->suballoc_general_uncached,
+            2 * size,
+            128U,
+            &tables_addr);
+         if (!tables_map) {
+            cmd_buffer->current_sub_cmd = NULL;
+            return cmd_buffer->status;
+         }
+         memset(tables_map, 0, 2 * size);
+         sub_cmd->scissor_base = tables_addr;
+         sub_cmd->dbias_base = PVR_DEV_ADDR_OFFSET(sub_cmd->scissor_base, size);
+      } else {
+         sub_cmd->scissor_base = PVR_DEV_ADDR_INVALID;
+         sub_cmd->dbias_base = PVR_DEV_ADDR_INVALID;
       }
-      memset(tables_map, 0, 2 * size);
-      sub_cmd->scissor_base = tables_addr;
-      sub_cmd->dbias_base = PVR_DEV_ADDR_OFFSET(sub_cmd->scissor_base, size);
       uint64_t handle_entry =
          pvr_volcanic_pack_dce_handle_entry(PVR_DEV_ADDR(stream_off),
                                             qword_count);
@@ -2769,14 +2918,16 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch(
    sh_code[0] = pvr_volcanic_pack_pds_inst_doutd(false, true, 0U, 2U);
    sh_code[1] = pvr_volcanic_pack_pds_inst_halt(false);
 
-   struct pvr_pds_upload sh_pds = { 0 };
-   VkResult result = pvr_gpu_upload_pds(device, sh_data, 4U, 16U, sh_code, 2U,
-                                        16U, 16U, &sh_pds);
-   if (result != VK_SUCCESS) {
-      cmd_buffer->status = result;
-      return result;
-   }
-   list_addtail(&sh_pds.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
+   uint32_t sh_data_offset = 0U;
+   uint32_t sh_code_offset = 0U;
+   if (!pvr_volcanic_cmd_upload_pds(cmd_buffer,
+                                    sh_data,
+                                    4U,
+                                    sh_code,
+                                    2U,
+                                    &sh_data_offset,
+                                    &sh_code_offset))
+      return cmd_buffer->status;
 
    struct pvr_volcanic_cdm_kernel_info sh_info = {
       .use_ext_block_type = false,
@@ -2786,8 +2937,8 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch(
       .pds_temp_size = 0U,
       .pds_data_size = 1U,
       .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ALL,
-      .pds_data_addr = PVR_DEV_ADDR(sh_pds.data_offset),
-      .pds_code_addr = PVR_DEV_ADDR(sh_pds.code_offset),
+      .pds_data_addr = PVR_DEV_ADDR(sh_data_offset),
+      .pds_code_addr = PVR_DEV_ADDR(sh_code_offset),
       .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE,
       .usc_common_shared = true,
       .max_instances = 1U,
@@ -3963,15 +4114,17 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    uint32_t height)
 {
    struct pvr_device *device = cmd_buffer->device;
-   const uint32_t cache_line_size =
-      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
 
    cmd_buffer->render_sub_cmd = sub_cmd;
    cmd_buffer->color_view = color0_iview;
    sub_cmd->rt_dataset = rt_dataset;
    sub_cmd->fb_width = width;
    sub_cmd->fb_height = height;
-   sub_cmd->isp_ctl = pvr_volcanic_pack_cr_isp_ctl(0x0004U, 0x7540U);
+   sub_cmd->isp_ctl = pvr_volcanic_pack_cr_isp_ctl(
+      pvr_volcanic_calc_tiles_in_flight(sub_cmd->max_fs_shared_dwords,
+                                        sub_cmd->pout_dwords,
+                                        sub_cmd->samples),
+      0x7540U);
    /* Opt-in G4-A.2 IPP-stall bisect modes (strictly NO-OP when unset). */
    {
       const char *g4a2_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
@@ -4074,40 +4227,26 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
     */
    sub_cmd->eot_usc_dwords = pvr_volcanic_build_eot_usc_path_a(
       sub_cmd->pbe_state_words, sub_cmd->eot_usc_words);
-   struct pvr_suballoc_bo *eot_usc_bo = NULL;
-   VkResult res = pvr_gpu_upload_usc(device,
-                                     sub_cmd->eot_usc_words,
-                                     sub_cmd->eot_usc_dwords * sizeof(uint32_t),
-                                     cache_line_size,
-                                     &eot_usc_bo);
-   if (res == VK_SUCCESS) {
-      list_addtail(&eot_usc_bo->link, &cmd_buffer->suballoc_bo_list);
+   pvr_dev_addr_t eot_usc_addr = PVR_DEV_ADDR_INVALID;
+   if (pvr_volcanic_cmd_upload_usc(cmd_buffer,
+                                   sub_cmd->eot_usc_words,
+                                   sub_cmd->eot_usc_dwords * sizeof(uint32_t),
+                                   &eot_usc_addr)) {
       const pvr_dev_addr_t eot_exec_off = PVR_DEV_ADDR(
-         eot_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
+         eot_usc_addr.addr - device->heaps.usc_heap->base_addr.addr);
       struct pvr_volcanic_compute_pds_prog eot_pds = { 0 };
       pvr_volcanic_emit_eot_pds(&device->pdevice->dev_info,
                                 eot_exec_off,
                                 0U,
                                 &eot_pds);
 
-      struct pvr_pds_upload eot_upload = { 0 };
-      res = pvr_gpu_upload_pds(device,
-                               eot_pds.data,
-                               eot_pds.data_size_dw,
-                               16U,
-                               NULL,
-                               0U,
-                               0U,
-                               16U,
-                               &eot_upload);
-      if (res == VK_SUCCESS) {
-         list_addtail(&eot_upload.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
-         sub_cmd->eot_pds_data_offset = eot_upload.data_offset;
-      } else {
-         cmd_buffer->status = res;
-      }
-   } else {
-      cmd_buffer->status = res;
+      pvr_volcanic_cmd_upload_pds(cmd_buffer,
+                                  eot_pds.data,
+                                  eot_pds.data_size_dw,
+                                  NULL,
+                                  0U,
+                                  &sub_cmd->eot_pds_data_offset,
+                                  NULL);
    }
 
    /* Upload BGND Clear USC + combined 36B PDS blob when color attachment 0 has LOAD_OP_CLEAR. */
@@ -4118,16 +4257,13 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       sub_cmd->bgnd_usc_dwords = pvr_volcanic_build_bgnd_clear_usc(
          sub_cmd->color_format, sub_cmd->clear_values[0].color, sub_cmd->bgnd_usc_words);
 
-      struct pvr_suballoc_bo *bgnd_usc_bo = NULL;
-      res = pvr_gpu_upload_usc(device,
-                               sub_cmd->bgnd_usc_words,
-                               sub_cmd->bgnd_usc_dwords * sizeof(uint32_t),
-                               cache_line_size,
-                               &bgnd_usc_bo);
-      if (res == VK_SUCCESS) {
-         list_addtail(&bgnd_usc_bo->link, &cmd_buffer->suballoc_bo_list);
+      pvr_dev_addr_t bgnd_usc_addr = PVR_DEV_ADDR_INVALID;
+      if (pvr_volcanic_cmd_upload_usc(cmd_buffer,
+                                      sub_cmd->bgnd_usc_words,
+                                      sub_cmd->bgnd_usc_dwords * sizeof(uint32_t),
+                                      &bgnd_usc_addr)) {
          const pvr_dev_addr_t bgnd_exec_off = PVR_DEV_ADDR(
-            bgnd_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
+            bgnd_usc_addr.addr - device->heaps.usc_heap->base_addr.addr);
          struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
          pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
                                      bgnd_exec_off,
@@ -4148,31 +4284,23 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
          bgnd_blob[8] = bgnd_pds.code[0];
          memcpy(sub_cmd->bgnd_pds_blob, bgnd_blob, sizeof(bgnd_blob));
 
-         struct pvr_pds_upload bgnd_upload = { 0 };
-         res = pvr_gpu_upload_pds(device,
-                                  bgnd_blob,
-                                  ARRAY_SIZE(bgnd_blob),
-                                  16U,
-                                  NULL,
-                                  0U,
-                                  0U,
-                                  16U,
-                                  &bgnd_upload);
-         if (res == VK_SUCCESS) {
-            list_addtail(&bgnd_upload.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
+         uint32_t bgnd_data_offset = 0U;
+         if (pvr_volcanic_cmd_upload_pds(cmd_buffer,
+                                         bgnd_blob,
+                                         ARRAY_SIZE(bgnd_blob),
+                                         NULL,
+                                         0U,
+                                         &bgnd_data_offset,
+                                         NULL)) {
             pvr_volcanic_pack_pds_bgnd(
-               bgnd_upload.data_offset, /* shader_addr [31:4]: combined 36B blob */
-               0ULL,                    /* texunicode_addr [63:36]: unused */
-               0ULL,                    /* texturedata_addr: unused */
-               0U,                      /* usc_shared_bytes: 0 (inline LIMM) */
-               0U,                      /* tex_pds_temps: 0 */
-               0U,                      /* tex_pds_data_dw: 0 (skip tex PDS) */
+               bgnd_data_offset, /* shader_addr [31:4]: combined 36B blob */
+               0ULL,             /* texunicode_addr [63:36]: unused */
+               0ULL,             /* texturedata_addr: unused */
+               0U,               /* usc_shared_bytes: 0 (inline LIMM) */
+               0U,               /* tex_pds_temps: 0 */
+               0U,               /* tex_pds_data_dw: 0 (skip tex PDS) */
                sub_cmd->pds_bgnd);
-         } else {
-            cmd_buffer->status = res;
          }
-      } else {
-         cmd_buffer->status = res;
       }
    }
 
@@ -4242,32 +4370,25 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
             sub_cmd->bgnd_tex_state_addr = tex_addr;
             struct pvr_volcanic_compute_pds_prog bgnd_tex_pds = { 0 };
             pvr_volcanic_emit_sh_dma_pds(sh_addr, 8U, &bgnd_tex_pds);
-            struct pvr_pds_upload tex_up = { 0 };
-            res = pvr_gpu_upload_pds(device,
-                                     bgnd_tex_pds.data,
-                                     bgnd_tex_pds.data_size_dw,
-                                     16U,
-                                     bgnd_tex_pds.code,
-                                     bgnd_tex_pds.code_size_dw,
-                                     16U,
-                                     16U,
-                                     &tex_up);
-            if (res == VK_SUCCESS) {
-               list_addtail(&tex_up.pvr_bo->link,
-                            &cmd_buffer->suballoc_bo_list);
+            uint32_t tex_data_offset = 0U;
+            uint32_t tex_code_offset = 0U;
+            if (pvr_volcanic_cmd_upload_pds(cmd_buffer,
+                                            bgnd_tex_pds.data,
+                                            bgnd_tex_pds.data_size_dw,
+                                            bgnd_tex_pds.code,
+                                            bgnd_tex_pds.code_size_dw,
+                                            &tex_data_offset,
+                                            &tex_code_offset)) {
                sub_cmd->bgnd_usc_dwords = pvr_volcanic_build_bgnd_load_usc(
                   bytes, raw, sub_cmd->bgnd_usc_words);
-               struct pvr_suballoc_bo *bgnd_usc_bo = NULL;
-               res = pvr_gpu_upload_usc(device,
-                                        sub_cmd->bgnd_usc_words,
-                                        sub_cmd->bgnd_usc_dwords * sizeof(uint32_t),
-                                        cache_line_size,
-                                        &bgnd_usc_bo);
-               if (res == VK_SUCCESS) {
-                  list_addtail(&bgnd_usc_bo->link,
-                               &cmd_buffer->suballoc_bo_list);
+               pvr_dev_addr_t bgnd_usc_addr = PVR_DEV_ADDR_INVALID;
+               if (pvr_volcanic_cmd_upload_usc(
+                      cmd_buffer,
+                      sub_cmd->bgnd_usc_words,
+                      sub_cmd->bgnd_usc_dwords * sizeof(uint32_t),
+                      &bgnd_usc_addr)) {
                   const pvr_dev_addr_t bgnd_exec_off = PVR_DEV_ADDR(
-                     bgnd_usc_bo->dev_addr.addr -
+                     bgnd_usc_addr.addr -
                      device->heaps.usc_heap->base_addr.addr);
                   struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
                   pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
@@ -4279,35 +4400,24 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
                   bgnd_blob[2] = bgnd_pds.data[2];
                   bgnd_blob[8] = bgnd_pds.code[0];
                   memcpy(sub_cmd->bgnd_pds_blob, bgnd_blob, sizeof(bgnd_blob));
-                  struct pvr_pds_upload bgnd_up = { 0 };
-                  res = pvr_gpu_upload_pds(device,
-                                           bgnd_blob,
-                                           ARRAY_SIZE(bgnd_blob),
-                                           16U,
-                                           NULL,
-                                           0U,
-                                           0U,
-                                           16U,
-                                           &bgnd_up);
-                  if (res == VK_SUCCESS) {
-                     list_addtail(&bgnd_up.pvr_bo->link,
-                                  &cmd_buffer->suballoc_bo_list);
+                  uint32_t bgnd_data_offset = 0U;
+                  if (pvr_volcanic_cmd_upload_pds(cmd_buffer,
+                                                  bgnd_blob,
+                                                  ARRAY_SIZE(bgnd_blob),
+                                                  NULL,
+                                                  0U,
+                                                  &bgnd_data_offset,
+                                                  NULL)) {
                      pvr_volcanic_pack_pds_bgnd(
-                        bgnd_up.data_offset,
-                        tex_up.code_offset,
-                        tex_up.data_offset,
+                        bgnd_data_offset,
+                        tex_code_offset,
+                        tex_data_offset,
                         32U,
                         bgnd_tex_pds.temps_used,
                         bgnd_tex_pds.data_size_dw,
                         sub_cmd->pds_bgnd);
-                  } else {
-                     cmd_buffer->status = res;
                   }
-               } else {
-                  cmd_buffer->status = res;
                }
-            } else {
-               cmd_buffer->status = res;
             }
          }
       }
@@ -4614,45 +4724,42 @@ static bool pvr_volcanic_build_stage_sh_pds(
                                 &sh_addr))
       return false;
    pvr_volcanic_emit_sh_dma_pds(sh_addr, total_sh_dw, prog_out);
-   struct pvr_pds_upload sh_up = { 0 };
-   const VkResult sh_res = pvr_gpu_upload_pds(device,
-                                              prog_out->data,
-                                              prog_out->data_size_dw,
-                                              16U,
-                                              prog_out->code,
-                                              prog_out->code_size_dw,
-                                              16U,
-                                              16U,
-                                              &sh_up);
-   if (sh_res != VK_SUCCESS) {
-      cmd_buffer->status = sh_res;
+   uint32_t sh_data_offset = 0U;
+   uint32_t sh_code_offset = 0U;
+   if (!pvr_volcanic_cmd_upload_pds(cmd_buffer,
+                                    prog_out->data,
+                                    prog_out->data_size_dw,
+                                    prog_out->code,
+                                    prog_out->code_size_dw,
+                                    &sh_data_offset,
+                                    &sh_code_offset))
       return false;
-   }
-   list_addtail(&sh_up.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
-   *code_off_out = PVR_DEV_ADDR(sh_up.code_offset);
-   *data_off_out = PVR_DEV_ADDR(sh_up.data_offset);
+   *code_off_out = PVR_DEV_ADDR(sh_code_offset);
+   *data_off_out = PVR_DEV_ADDR(sh_data_offset);
    *data_dw_out = prog_out->data_size_dw;
    return true;
 }
 
-static struct pvr_suballoc_bo *
+static bool
 pvr_volcanic_upload_pixel_shader_entry(struct pvr_volcanic_cmd_buffer *cmd_buffer,
-                                       const uint64_t entry[static 2])
+                                       const uint64_t entry[static 2],
+                                       pvr_dev_addr_t *addr_out)
 {
-   struct pvr_suballoc_bo *bo;
    struct pvr_suballocator *allocator = &cmd_buffer->device->suballoc_pds_indirect;
    if (!allocator->heap) {
       cmd_buffer->status = VK_ERROR_FEATURE_NOT_PRESENT;
-      return NULL;
+      return false;
    }
-   VkResult result = pvr_bo_suballoc(allocator, 16, 16, false, &bo);
-   if (result != VK_SUCCESS) {
-      cmd_buffer->status = result;
-      return NULL;
-   }
-   memcpy(pvr_bo_suballoc_get_map_addr(bo), entry, 16);
-   list_addtail(&bo->link, &cmd_buffer->suballoc_bo_list);
-   return bo;
+   void *map = pvr_volcanic_alloc_upload_aligned(cmd_buffer,
+                                                 &cmd_buffer->pds_indirect_upload,
+                                                 allocator,
+                                                 16U,
+                                                 16U,
+                                                 addr_out);
+   if (!map)
+      return false;
+   memcpy(map, entry, 16U);
+   return true;
 }
 
 static void pvr_volcanic_emit_dce_draw_common(
@@ -4925,6 +5032,32 @@ static void pvr_volcanic_emit_dce_draw_common(
                  fs_tex_pds_data_dw);
    }
 
+   const bool stencil_enable =
+      cmd_buffer->draw.framebuffer && cmd_buffer->draw.framebuffer->has_depth_stencil;
+   const enum VOLCANIC_TA_OBJTYPE objtype = VOLCANIC_TA_OBJTYPE_TRIANGLE;
+   enum VOLCANIC_TA_PASSTYPE passtype;
+   if (pipe && pipe->graphics.fs_uses_depth_feedback)
+      passtype = VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK;
+   else if (pipe && pipe->graphics.fs_uses_discard)
+      passtype = VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH;
+   else if (pipe && pipe->graphics.is_translucent)
+      passtype = VOLCANIC_TA_PASSTYPE_TRANSLUCENT;
+   else
+      passtype = VOLCANIC_TA_PASSTYPE_OPAQUE;
+
+   const bool depth_write_disable =
+      (!stencil_enable || !pipe || !pipe->graphics.depth_write_enable);
+   const uint32_t depth_cmp_mode =
+      (stencil_enable && pipe)
+         ? (uint32_t)pipe->graphics.depth_compare_op
+         : VOLCANIC_TA_CMPMODE_ALWAYS;
+   const bool disable_tri_merge =
+      passtype == VOLCANIC_TA_PASSTYPE_TRANSLUCENT ||
+      passtype == VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH ||
+      passtype == VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK ||
+      objtype == VOLCANIC_TA_OBJTYPE_LINE ||
+      (depth_write_disable && depth_cmp_mode == VOLCANIC_TA_CMPMODE_ALWAYS);
+
    uint64_t ps_entry[2] = { 0 };
    pvr_volcanic_pack_pixel_shader_table_entry_ex(
       fs_pds_blob_off,
@@ -4934,20 +5067,26 @@ static void pvr_volcanic_emit_dce_draw_common(
       pipe ? pipe->graphics.fs_coeff_pds_data_size_dw : 0U,
       fs_usc_bytes,
       fs_usc_coeffs,
-      (pipe && pipe->graphics.is_translucent),
+      disable_tri_merge,
       ps_entry);
    /* Strictly opt-in PSTBL ENTRY1 clear (NO-OP when unset). */
    if (bisect_pstbl_entry1_0)
       ps_entry[1] = 0ULL;
-   struct pvr_suballoc_bo *ps_tbl_bo =
-      pvr_volcanic_upload_pixel_shader_entry(cmd_buffer, ps_entry);
-   if (!ps_tbl_bo)
-      return;
+   pvr_dev_addr_t ps_entry_va = PVR_DEV_ADDR_INVALID;
+   if (sub_cmd->draw_count > 0U && sub_cmd->last_ps_entry_va != 0ULL &&
+       memcmp(sub_cmd->last_ps_entry, ps_entry, sizeof(ps_entry)) == 0) {
+      ps_entry_va = PVR_DEV_ADDR(sub_cmd->last_ps_entry_va);
+   } else {
+      if (!pvr_volcanic_upload_pixel_shader_entry(cmd_buffer,
+                                                  ps_entry,
+                                                  &ps_entry_va))
+         return;
+   }
    const uint32_t shader_table_index =
-      (ps_tbl_bo->dev_addr.addr - device->heaps.pds_indirect_heap->base_addr.addr) / 16;
+      (ps_entry_va.addr - device->heaps.pds_indirect_heap->base_addr.addr) / 16;
 
    memcpy(sub_cmd->last_ps_entry, ps_entry, sizeof(ps_entry));
-   sub_cmd->last_ps_entry_va = ps_tbl_bo->dev_addr.addr;
+   sub_cmd->last_ps_entry_va = ps_entry_va.addr;
    if (have_bisect_bgnd)
       memcpy(sub_cmd->last_fs_pds_blob,
              bisect_bgnd_blob,
@@ -4958,6 +5097,16 @@ static void pvr_volcanic_emit_dce_draw_common(
              sizeof(sub_cmd->last_fs_pds_blob));
    else
       memset(sub_cmd->last_fs_pds_blob, 0, sizeof(sub_cmd->last_fs_pds_blob));
+
+   const uint32_t fs_shared_dwords = fs_usc_bytes / 4U;
+   if (fs_shared_dwords > sub_cmd->max_fs_shared_dwords) {
+      sub_cmd->max_fs_shared_dwords = fs_shared_dwords;
+      sub_cmd->isp_ctl = pvr_volcanic_pack_cr_isp_ctl(
+         pvr_volcanic_calc_tiles_in_flight(sub_cmd->max_fs_shared_dwords,
+                                           sub_cmd->pout_dwords,
+                                           sub_cmd->samples),
+         0x7540U);
+   }
 
    /* 2. Pack and upload Volcanic single-viewport PPP_STATE (22 dw without
     *    texture/uniform PDS data addr, 23 dw with it).
@@ -4970,8 +5119,6 @@ static void pvr_volcanic_emit_dce_draw_common(
                : 4U);
    const bool sc_inactive =
       (bisect_ppp_only || bisect_fs_no_scissor || bisect_true_no_scissor);
-   const bool stencil_enable =
-      cmd_buffer->draw.framebuffer && cmd_buffer->draw.framebuffer->has_depth_stencil;
    const struct pvr_volcanic_ppp_single_vp_info ppp_info = {
       .dce_scissor_active = !sc_inactive,
       .upass = (bisect_ppp_upass_ff || bisect_ppp_mode_words) ? 0xFFU : 0U,
@@ -4983,22 +5130,11 @@ static void pvr_volcanic_emit_dce_draw_common(
       .omit_stream_out_program = bisect_no_so_cam,
       .stream0_ta_output_zero = bisect_so0_zero || (pipe && pipe->graphics.rasterizer_discard),
       .stencil_test_enable = stencil_enable,
-      .objtype = VOLCANIC_TA_OBJTYPE_TRIANGLE,
-      .passtype = (pipe && pipe->graphics.fs_uses_depth_feedback)
-                     ? VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK
-                     : ((pipe && pipe->graphics.fs_uses_discard &&
-                         !pipe->graphics.is_translucent)
-                           ? VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH
-                           : ((pipe && pipe->graphics.is_translucent)
-                                 ? VOLCANIC_TA_PASSTYPE_TRANSLUCENT
-                                 : VOLCANIC_TA_PASSTYPE_OPAQUE)),
+      .objtype = objtype,
+      .passtype = passtype,
       .tag_write_disable = bisect_tagwrite_disable,
-      .depth_write_disable =
-         (!stencil_enable || !pipe || !pipe->graphics.depth_write_enable),
-      .depth_cmp_mode =
-         (stencil_enable && pipe)
-            ? (uint32_t)pipe->graphics.depth_compare_op
-            : VOLCANIC_TA_CMPMODE_ALWAYS,
+      .depth_write_disable = depth_write_disable,
+      .depth_cmp_mode = depth_cmp_mode,
       .point_line_width = 15U,
       .stencil_ref = 0U,
       .pds_data_addr = fs_tex_pds_data_off,
@@ -5038,15 +5174,12 @@ static void pvr_volcanic_emit_dce_draw_common(
                                                   pipe->graphics.front_face)
                        : VOLCANIC_TA_CULLMODE_NO_CULLING,
    };
-   if (ppp_info.passtype != VOLCANIC_TA_PASSTYPE_OPAQUE ||
-       sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT ||
-       (pipe && (pipe->graphics.is_translucent ||
-                 pipe->graphics.fs_uses_discard ||
-                 pipe->graphics.fs_uses_depth_feedback ||
+   if (sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT ||
+       (pipe && (pipe->graphics.fs_uses_depth_feedback ||
                  pipe->graphics.fs_writes_memory ||
                  pipe->graphics.fs_sample_rate ||
                  pipe->graphics.alpha_to_coverage)))
-      sub_cmd->has_non_opaque_draws = true;
+      sub_cmd->disable_pixel_merging = true;
    uint32_t ppp_words[23] = { 0 };
    uint32_t ppp_count =
       pvr_volcanic_pack_ppp_single_viewport_state(&ppp_info,
@@ -5133,7 +5266,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       return;
 
    /* 4. Emit 64-bit QWORD DCE packets: SCISSOR + SAMPLE_MASK + PPP + SHADER + DRAW. */
-   if (pipe) {
+   if (pipe && pipe != cmd_buffer->last_recorded_gfx_pipeline) {
       pvr_volcanic_cmd_record_compute_bo(
          cmd_buffer,
          pipe->graphics.vs_pds_primary.pvr_bo ? pipe->graphics.vs_pds_primary.pvr_bo->bo
@@ -5156,6 +5289,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       pvr_volcanic_cmd_record_compute_bo(
          cmd_buffer,
          pipe->graphics.fs_shader_bo ? pipe->graphics.fs_shader_bo->bo : NULL);
+      cmd_buffer->last_recorded_gfx_pipeline = pipe;
    }
    const bool has_vs_pds =
       pipe && pipe->graphics.vs_pds_primary.pvr_bo != NULL;
@@ -5292,20 +5426,16 @@ static void pvr_volcanic_emit_dce_draw_common(
          (uint32_t)vtx_offset,
          first_instance,
          &vbo_prog);
-      struct pvr_pds_upload vbo_up = { 0 };
-      VkResult res = pvr_gpu_upload_pds(device,
-                                        vbo_prog.data,
-                                        vbo_prog.data_size_dw,
-                                        16U,
-                                        vbo_prog.code,
-                                        vbo_prog.code_size_dw,
-                                        16U,
-                                        16U,
-                                        &vbo_up);
-      if (res != VK_SUCCESS) {
-         cmd_buffer->status = res;
+      uint32_t vbo_data_offset = 0U;
+      uint32_t vbo_code_offset = 0U;
+      if (!pvr_volcanic_cmd_upload_pds(cmd_buffer,
+                                       vbo_prog.data,
+                                       vbo_prog.data_size_dw,
+                                       vbo_prog.code,
+                                       vbo_prog.code_size_dw,
+                                       &vbo_data_offset,
+                                       &vbo_code_offset))
          return;
-      }
       if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
          fprintf(stderr,
                  "[pvr-volcanic] vbo_pds_multi: (data %udw code %udw) data:",
@@ -5318,10 +5448,8 @@ static void pvr_volcanic_emit_dce_draw_common(
             fprintf(stderr, " %08x", vbo_prog.code[dw]);
          fprintf(stderr, "\n");
       }
-      list_addtail(&vbo_up.pvr_bo->link,
-                   &cmd_buffer->suballoc_bo_list);
-      vs_pds_code_addr = PVR_DEV_ADDR(vbo_up.code_offset);
-      vs_pds_data_addr = PVR_DEV_ADDR(vbo_up.data_offset);
+      vs_pds_code_addr = PVR_DEV_ADDR(vbo_code_offset);
+      vs_pds_data_addr = PVR_DEV_ADDR(vbo_data_offset);
       vs_pds_data_size = DIV_ROUND_UP(4U + vbo_prog.data_size_dw, 4U);
       vs_pds_temp_size = 1U;
       vs_usc_unified_size = DIV_ROUND_UP(vs_vtxins, 2U);
@@ -5676,6 +5804,7 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
       if (i == 0)
          color0 = state->view;
    }
+   sub->pout_dwords = pout_dwords;
    sub->usc_pixel_output_ctrl = pvr_volcanic_pack_pixel_output_ctrl(pout_dwords);
    if (sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
       unsigned index = sp->depth_stencil_attachment;
@@ -5796,6 +5925,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          if (att->storeOp == VK_ATTACHMENT_STORE_OP_STORE)
             sub_cmd->color_store_mask |= (1U << i);
       }
+      sub_cmd->pout_dwords = pout_dwords;
       sub_cmd->usc_pixel_output_ctrl =
          pvr_volcanic_pack_pixel_output_ctrl(pout_dwords);
       if (pRenderingInfo->pDepthAttachment &&
@@ -6141,6 +6271,7 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
       return NULL;
    sub->render_area = prev->render_area;
    sub->samples = prev->samples;
+   sub->pout_dwords = prev->pout_dwords;
    sub->usc_pixel_output_ctrl = prev->usc_pixel_output_ctrl;
    sub->color_load_mask = cmd->color_view ? 1 : 0;
    sub->color_store_mask = prev->color_store_mask;
@@ -6585,25 +6716,18 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    if (!color0_att || sub_cmd->color_format == VK_FORMAT_UNDEFINED)
       return;
 
-   const uint32_t cache_line_size =
-      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    uint32_t fs_usc[32];
    const uint32_t fs_usc_dw = pvr_volcanic_build_bgnd_clear_usc(
       sub_cmd->color_format, color0_att->clearValue.color, fs_usc);
-   struct pvr_suballoc_bo *fs_usc_bo = NULL;
-   VkResult res = pvr_gpu_upload_usc(device,
-                                     fs_usc,
-                                     fs_usc_dw * sizeof(uint32_t),
-                                     cache_line_size,
-                                     &fs_usc_bo);
-   if (res != VK_SUCCESS) {
-      cmd_buffer->status = res;
+   pvr_dev_addr_t fs_usc_addr = PVR_DEV_ADDR_INVALID;
+   if (!pvr_volcanic_cmd_upload_usc(cmd_buffer,
+                                    fs_usc,
+                                    fs_usc_dw * sizeof(uint32_t),
+                                    &fs_usc_addr))
       return;
-   }
-   list_addtail(&fs_usc_bo->link, &cmd_buffer->suballoc_bo_list);
 
    const pvr_dev_addr_t fs_exec_off = PVR_DEV_ADDR(
-      fs_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
+      fs_usc_addr.addr - device->heaps.usc_heap->base_addr.addr);
    struct pvr_volcanic_compute_pds_prog fs_pds = { 0 };
    pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
                                   fs_exec_off,
@@ -6617,25 +6741,19 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    fs_blob[1] = fs_pds.data[1];
    fs_blob[2] = fs_pds.data[2];
    fs_blob[8] = fs_pds.code[0];
-   struct pvr_pds_upload fs_up = { 0 };
-   res = pvr_gpu_upload_pds(device,
-                            fs_blob,
-                            ARRAY_SIZE(fs_blob),
-                            16U,
-                            NULL,
-                            0U,
-                            0U,
-                            16U,
-                            &fs_up);
-   if (res != VK_SUCCESS) {
-      cmd_buffer->status = res;
+   uint32_t fs_data_offset = 0U;
+   if (!pvr_volcanic_cmd_upload_pds(cmd_buffer,
+                                    fs_blob,
+                                    ARRAY_SIZE(fs_blob),
+                                    NULL,
+                                    0U,
+                                    &fs_data_offset,
+                                    NULL))
       return;
-   }
-   list_addtail(&fs_up.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
 
    uint64_t ps_entry[2] = { 0 };
    pvr_volcanic_pack_pixel_shader_table_entry_ex(
-      PVR_DEV_ADDR(fs_up.data_offset),
+      PVR_DEV_ADDR(fs_data_offset),
       PVR_DEV_ADDR(0U),
       PVR_DEV_ADDR(0U),
       0U,
@@ -6644,12 +6762,13 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       0U,
       false,
       ps_entry);
-   struct pvr_suballoc_bo *ps_tbl_bo =
-      pvr_volcanic_upload_pixel_shader_entry(cmd_buffer, ps_entry);
-   if (!ps_tbl_bo)
+   pvr_dev_addr_t ps_entry_va = PVR_DEV_ADDR_INVALID;
+   if (!pvr_volcanic_upload_pixel_shader_entry(cmd_buffer,
+                                               ps_entry,
+                                               &ps_entry_va))
       return;
    const uint32_t shader_table_index =
-      (ps_tbl_bo->dev_addr.addr - device->heaps.pds_indirect_heap->base_addr.addr) / 16;
+      (ps_entry_va.addr - device->heaps.pds_indirect_heap->base_addr.addr) / 16;
 
 
    /* 2. Upload fullscreen clip-space triangle VBO + pass-through VS USC + VBO PDS. */
@@ -6664,45 +6783,35 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
 
    uint32_t vs_usc[16] = { 0 };
    const uint32_t vs_usc_dw = pvr_volcanic_build_clear_vs_usc(vs_usc);
-   struct pvr_suballoc_bo *vs_usc_bo = NULL;
-   res = pvr_gpu_upload_usc(device,
-                            vs_usc,
-                            vs_usc_dw * sizeof(uint32_t),
-                            cache_line_size,
-                            &vs_usc_bo);
-   if (res != VK_SUCCESS) {
-      cmd_buffer->status = res;
+   pvr_dev_addr_t vs_usc_addr = PVR_DEV_ADDR_INVALID;
+   if (!pvr_volcanic_cmd_upload_usc(cmd_buffer,
+                                    vs_usc,
+                                    vs_usc_dw * sizeof(uint32_t),
+                                    &vs_usc_addr))
       return;
-   }
-   list_addtail(&vs_usc_bo->link, &cmd_buffer->suballoc_bo_list);
 
    const struct pvr_volcanic_vertex_vbo_info vbo_info = {
       .buffer_addr = vbo_addr,
       .stride = 16U,
       .copy_dwords = 4U,
       .usc_exec_offset = PVR_DEV_ADDR(
-         vs_usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr),
+         vs_usc_addr.addr - device->heaps.usc_heap->base_addr.addr),
       .usc_temps = 0U,
    };
    struct pvr_volcanic_compute_pds_prog vs_pds = { 0 };
    pvr_volcanic_emit_vertex_pds_vbo(&device->pdevice->dev_info,
                                     &vbo_info,
                                     &vs_pds);
-   struct pvr_pds_upload vs_up = { 0 };
-   res = pvr_gpu_upload_pds(device,
-                            vs_pds.data,
-                            vs_pds.data_size_dw,
-                            16U,
-                            vs_pds.code,
-                            vs_pds.code_size_dw,
-                            16U,
-                            16U,
-                            &vs_up);
-   if (res != VK_SUCCESS) {
-      cmd_buffer->status = res;
+   uint32_t vs_data_offset = 0U;
+   uint32_t vs_code_offset = 0U;
+   if (!pvr_volcanic_cmd_upload_pds(cmd_buffer,
+                                    vs_pds.data,
+                                    vs_pds.data_size_dw,
+                                    vs_pds.code,
+                                    vs_pds.code_size_dw,
+                                    &vs_data_offset,
+                                    &vs_code_offset))
       return;
-   }
-   list_addtail(&vs_up.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
 
    /* 3. Pack PPP state (opaque, no blend, no cull, full-fb viewport) + DCE draw. */
    const bool stencil_enable =
@@ -6792,8 +6901,8 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       .usc_unified_size = 2U,
       .pds_data_size = 3U,
       .pds_temp_size = 1U,
-      .pds_code_addr = PVR_DEV_ADDR(vs_up.code_offset),
-      .pds_data_addr = PVR_DEV_ADDR(vs_up.data_offset),
+      .pds_code_addr = PVR_DEV_ADDR(vs_code_offset),
+      .pds_data_addr = PVR_DEV_ADDR(vs_data_offset),
    };
    pvr_volcanic_pack_dce_shader_state(&vs_info, vs_qws);
 

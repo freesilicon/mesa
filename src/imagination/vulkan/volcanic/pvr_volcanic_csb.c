@@ -2121,6 +2121,46 @@ uint32_t pvr_volcanic_pack_cr_isp_mtile_size(uint32_t mtile_x,
    return word;
 }
 
+uint32_t pvr_volcanic_calc_tiles_in_flight(uint32_t max_fs_shared_dwords,
+                                           uint32_t pout_dwords,
+                                           uint32_t samples)
+{
+   /* Default per-SPU tiles in flight encoded in CR_ISP_CTL[18:16] (must never
+    * be 0, which disables all ISP pipes and locks up the 3D DM).
+    */
+   const uint32_t default_tif = 4U;
+
+   /* Pixel output partition store cap: each tile reserves output registers
+    * scaled by CR_USC_PIXEL_OUTPUT_CTRL.width (2, 4, or 8 dwords/pixel) and
+    * MSAA sample count. 8 output regs/pixel (pout > 4) exceeds partition
+    * capacity at TIF >= 4 and requires <= 2 tiles in flight.
+    */
+   const uint32_t width_dwords =
+      (pout_dwords > 4U) ? 8U : ((pout_dwords > 2U) ? 4U : 2U);
+   const uint32_t eff_pout = width_dwords * MAX2(samples, 1U);
+   uint32_t pout_tif = default_tif;
+   if (eff_pout > 8U)
+      pout_tif = 1U;
+   else if (eff_pout > 4U)
+      pout_tif = 2U;
+
+   /* Fragment shared-register common-store cap: PSTBL_ENTRY1.usc_unified_size
+    * allocates shared registers in 64-byte (16-dword) chunks from a ~1024-dword
+    * per-USC pool. Reserve 2x headroom for shader-switch fragmentation and
+    * pending allocations (budget = 512 dwords = 1024 / 2), keeping
+    * sh_dw <= 128 at TIF=4 while scaling high-shared passes down to TIF=1..3.
+    */
+   uint32_t sh_tif = default_tif;
+   if (max_fs_shared_dwords > 0U) {
+      const uint32_t sh_dw =
+         ALIGN_POT(MIN2(max_fs_shared_dwords, 512U), 16U);
+      sh_tif = 512U / sh_dw;
+   }
+
+   const uint32_t tif = MIN2(pout_tif, sh_tif);
+   return CLAMP(tif, 1U, 7U);
+}
+
 uint32_t pvr_volcanic_pack_cr_isp_ctl(uint16_t tiles_in_flight_pipe_ctl,
                                       uint16_t upass_and_mode_ctl)
 {
