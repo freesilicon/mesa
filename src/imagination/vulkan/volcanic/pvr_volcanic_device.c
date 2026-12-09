@@ -538,6 +538,16 @@ pvr_volcanic_release_suballoc_bo(struct pvr_device *device,
 static void pvr_volcanic_finish_null_pages(struct pvr_device *device,
                                            bool unquiesced)
 {
+   for (unsigned i = 0U; i < PVR_VOLCANIC_XFER_PROG_COUNT; i++) {
+      pvr_volcanic_release_suballoc_bo(
+         device,
+         &device->volcanic.xfer_progs[i].pds_primary.pvr_bo,
+         unquiesced);
+      pvr_volcanic_release_suballoc_bo(
+         device,
+         &device->volcanic.xfer_progs[i].usc_bo,
+         unquiesced);
+   }
    pvr_volcanic_release_suballoc_bo(device, &device->usc_volcanic_nop_bo, unquiesced);
    pvr_volcanic_release_suballoc_bo(device, &device->pds_volcanic_doutu_code.pvr_bo, unquiesced);
    pvr_volcanic_release_bo(device, &device->compute_local_mem_spill_bo, unquiesced);
@@ -757,6 +767,9 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    const char *cdm_item_env = getenv("PVR_VOLCANIC_CDM_ITEM");
    device->volcanic.force_linear_morton =
       !cdm_item_env || strcmp(cdm_item_env, "0") != 0;
+   const char *cpu_xfer_env = getenv("PVR_VOLCANIC_CPU_TRANSFER");
+   device->volcanic.cpu_transfer =
+      cpu_xfer_env && strcmp(cpu_xfer_env, "1") == 0;
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
 
@@ -838,6 +851,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
       goto err_finish_null_pages;
 
    result = pvr_volcanic_init_compute_wgid_coeff_usc(device);
+   if (result != VK_SUCCESS)
+      goto err_finish_null_pages;
+
+   result = pvr_volcanic_init_transfer_programs(device);
    if (result != VK_SUCCESS)
       goto err_finish_null_pages;
 

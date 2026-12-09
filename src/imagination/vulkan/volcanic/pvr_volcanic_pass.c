@@ -29,6 +29,7 @@
 #include "vk_format.h"
 #include "vk_log.h"
 #include "vk_object.h"
+#include "vk_util.h"
 
 /* Volcanic DXT-48-1536 HWRT dataset sizing constants (32x32 tiles, 4x4
  * macrotiles, 4-byte region headers, 4 KiB PM physical pages).
@@ -675,6 +676,25 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
             sp_desc->pDepthStencilAttachment
                ? sp_desc->pDepthStencilAttachment->attachment
                : VK_ATTACHMENT_UNUSED;
+      }
+   }
+
+   for (uint32_t d = 0U; d < pCreateInfo->dependencyCount; d++) {
+      const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[d];
+      if (dep->dstSubpass == VK_SUBPASS_EXTERNAL ||
+          dep->srcSubpass == dep->dstSubpass)
+         continue;
+      const VkMemoryBarrier2 *mb =
+         vk_find_struct_const(dep->pNext, MEMORY_BARRIER_2);
+      const VkPipelineStageFlags2 src =
+         mb ? mb->srcStageMask : (VkPipelineStageFlags2)dep->srcStageMask;
+      const VkPipelineStageFlags2 dst =
+         mb ? mb->dstStageMask : (VkPipelineStageFlags2)dep->dstStageMask;
+      if (src != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT &&
+          src != VK_PIPELINE_STAGE_2_NONE &&
+          !pvr_volcanic_stages_are_frag_only(dst)) {
+         pass->geom_wait_frag = true;
+         break;
       }
    }
 

@@ -63,77 +63,89 @@ pvr_volcanic_transfer_op_begin(struct pvr_volcanic_cmd_buffer *cmd_buffer)
 /* Command entrypoints                                                 */
 /* ------------------------------------------------------------------ */
 
+void pvr_volcanic_record_copy_buffer_region(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkBuffer srcBuffer,
+   VkBuffer dstBuffer,
+   const VkBufferCopy2 *region)
+{
+   if (!region)
+      return;
+   struct pvr_volcanic_transfer_op *op =
+      pvr_volcanic_transfer_op_begin(cmd_buffer);
+   if (!op)
+      return;
+   op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER;
+   op->src_buffer = srcBuffer;
+   op->dst_buffer = dstBuffer;
+   op->buffer_region = *region;
+}
+
 void pvr_volcanic_record_copy_buffer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                      const VkCopyBufferInfo2 *pCopyBufferInfo)
 {
    if (!pCopyBufferInfo || pCopyBufferInfo->regionCount == 0U)
       return;
    for (uint32_t i = 0U; i < pCopyBufferInfo->regionCount; i++) {
-      struct pvr_volcanic_transfer_op *op =
-         pvr_volcanic_transfer_op_begin(cmd_buffer);
-      if (!op)
-         return;
-      op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER;
-      op->src_buffer = pCopyBufferInfo->srcBuffer;
-      op->dst_buffer = pCopyBufferInfo->dstBuffer;
-      op->buffer_region = pCopyBufferInfo->pRegions[i];
+      pvr_volcanic_record_copy_buffer_region(cmd_buffer,
+                                             pCopyBufferInfo->srcBuffer,
+                                             pCopyBufferInfo->dstBuffer,
+                                             &pCopyBufferInfo->pRegions[i]);
    }
 }
 
-void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
-                                 const VkCopyImageInfo2 *pCopyImageInfo)
+void pvr_volcanic_record_copy_image_region(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkImage srcImage,
+   VkImage dstImage,
+   const VkImageCopy2 *region)
 {
-   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
-   if (!pCopyImageInfo || pCopyImageInfo->regionCount == 0U)
+   if (!region)
       return;
-   for (uint32_t i = 0U; i < pCopyImageInfo->regionCount; i++) {
-      struct pvr_volcanic_transfer_op *op =
-         pvr_volcanic_transfer_op_begin(cmd_buffer);
-      if (!op)
-         return;
-      op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE;
-      op->src_image = pCopyImageInfo->srcImage;
-      op->dst_image = pCopyImageInfo->dstImage;
-      op->image_region = pCopyImageInfo->pRegions[i];
-   }
+   struct pvr_volcanic_transfer_op *op =
+      pvr_volcanic_transfer_op_begin(cmd_buffer);
+   if (!op)
+      return;
+   op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE;
+   op->src_image = srcImage;
+   op->dst_image = dstImage;
+   op->image_region = *region;
 }
 
-void PVR_PER_ARCH(CmdCopyBufferToImage2)(
-   VkCommandBuffer commandBuffer,
-   const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
+void pvr_volcanic_record_copy_buffer_to_image_region(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkBuffer srcBuffer,
+   VkImage dstImage,
+   const VkBufferImageCopy2 *region)
 {
-   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
-   if (!pCopyBufferToImageInfo || pCopyBufferToImageInfo->regionCount == 0U)
+   if (!region)
       return;
-   for (uint32_t i = 0U; i < pCopyBufferToImageInfo->regionCount; i++) {
-      struct pvr_volcanic_transfer_op *op =
-         pvr_volcanic_transfer_op_begin(cmd_buffer);
-      if (!op)
-         return;
-      op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE;
-      op->src_buffer = pCopyBufferToImageInfo->srcBuffer;
-      op->dst_image = pCopyBufferToImageInfo->dstImage;
-      op->buffer_image_region = pCopyBufferToImageInfo->pRegions[i];
-   }
+   struct pvr_volcanic_transfer_op *op =
+      pvr_volcanic_transfer_op_begin(cmd_buffer);
+   if (!op)
+      return;
+   op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE;
+   op->src_buffer = srcBuffer;
+   op->dst_image = dstImage;
+   op->buffer_image_region = *region;
 }
 
-void PVR_PER_ARCH(CmdCopyImageToBuffer2)(
-   VkCommandBuffer commandBuffer,
-   const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
+void pvr_volcanic_record_copy_image_to_buffer_region(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkImage srcImage,
+   VkBuffer dstBuffer,
+   const VkBufferImageCopy2 *region)
 {
-   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
-   if (!pCopyImageToBufferInfo || pCopyImageToBufferInfo->regionCount == 0U)
+   if (!region)
       return;
-   for (uint32_t i = 0U; i < pCopyImageToBufferInfo->regionCount; i++) {
-      struct pvr_volcanic_transfer_op *op =
-         pvr_volcanic_transfer_op_begin(cmd_buffer);
-      if (!op)
-         return;
-      op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER;
-      op->src_image = pCopyImageToBufferInfo->srcImage;
-      op->dst_buffer = pCopyImageToBufferInfo->dstBuffer;
-      op->buffer_image_region = pCopyImageToBufferInfo->pRegions[i];
-   }
+   struct pvr_volcanic_transfer_op *op =
+      pvr_volcanic_transfer_op_begin(cmd_buffer);
+   if (!op)
+      return;
+   op->kind = PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER;
+   op->src_image = srcImage;
+   op->dst_buffer = dstBuffer;
+   op->buffer_image_region = *region;
 }
 
 void PVR_PER_ARCH(CmdClearColorImage)(VkCommandBuffer commandBuffer,
@@ -182,13 +194,13 @@ void pvr_volcanic_record_fill_buffer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    op->fill_data = data;
 }
 
-void PVR_PER_ARCH(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
-                                   VkBuffer dstBuffer,
-                                   VkDeviceSize dstOffset,
-                                   VkDeviceSize dataSize,
-                                   const void *pData)
+void pvr_volcanic_record_update_buffer(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkBuffer dstBuffer,
+   VkDeviceSize dstOffset,
+   VkDeviceSize dataSize,
+   const void *pData)
 {
-   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    if (!pData || dataSize == 0U)
       return;
    struct pvr_volcanic_transfer_op *op = pvr_volcanic_transfer_op_begin(cmd_buffer);

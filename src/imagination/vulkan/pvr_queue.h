@@ -39,9 +39,11 @@ struct pvr_queue {
    struct pvr_transfer_ctx *transfer_ctx;
 
    /* Volcanic jobs can use either the compute or render context. Chain their
-    * completion and submit waits until cross-engine barriers are lowered.
+    * completion and submit waits; geometry stages may advance on the prior
+    * geometry sync when no fragment-to-geometry dependency requires waiting.
     */
    struct vk_sync *volcanic_wait_sync;
+   struct vk_sync *volcanic_geom_wait_sync;
    struct list_head volcanic_inflight_bo_batches;
    simple_mtx_t volcanic_inflight_mtx;
    simple_mtx_t volcanic_submit_mtx;

@@ -2758,6 +2758,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.depth_feedback;
          pipeline->graphics.fs_uses_discard =
             !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.discard;
+         pipeline->graphics.fs_writes_memory = fs_nir->info.writes_memory;
          pipeline->graphics.is_translucent |= sdata->fs.uses.fbfetch;
          /* Record per-set FS shared-register descriptor ranges and the
           * fs.meta range for the draw-time SH upload (draw walks every
