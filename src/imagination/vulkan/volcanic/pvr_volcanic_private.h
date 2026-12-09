@@ -209,6 +209,7 @@ struct pvr_volcanic_pipeline {
          bool fs_uses_z;
          bool fs_uses_depth_feedback;
          bool fs_uses_discard;
+         bool fs_writes_memory;
 
          /* Per-set FS shared-register descriptor ranges (from
           * fs_data.common.desc_sets[s], copied at FS upload). The draw-time
@@ -292,6 +293,7 @@ struct pvr_volcanic_render_pass {
    VkSampleCountFlagBits max_samples;
    bool has_clear_load_op;
    bool has_load_load_op;
+   bool geom_wait_frag;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_render_pass,
@@ -336,6 +338,20 @@ enum pvr_volcanic_cdm_bisect_mode {
    PVR_VOLCANIC_CDM_BISECT_DUMP_CS0,
    PVR_VOLCANIC_CDM_BISECT_FULL_8000,
 };
+
+#define PVR_VOLCANIC_FRAG_ONLY_STAGES \
+   (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | \
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | \
+    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)
+
+static inline bool
+pvr_volcanic_stages_are_frag_only(VkPipelineStageFlags2 dst_stage_mask)
+{
+   return dst_stage_mask != 0ULL &&
+          (dst_stage_mask & ~PVR_VOLCANIC_FRAG_ONLY_STAGES) == 0ULL;
+}
 
 static inline enum pvr_volcanic_cdm_bisect_mode
 pvr_volcanic_get_cdm_bisect_mode(void)
@@ -530,6 +546,8 @@ struct pvr_volcanic_sub_cmd {
    uint32_t color_store_mask;
    bool depth_clear;
    bool stencil_clear;
+   bool has_non_opaque_draws;
+   bool geom_wait_frag;
    uint32_t clear_value_count;
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t isp_ctl;
@@ -634,6 +652,7 @@ struct pvr_volcanic_cmd_buffer {
    const struct pvr_volcanic_pipeline *compute_pipeline;
    const struct pvr_volcanic_render_pass *render_pass;
    bool in_render_pass;
+   bool geom_wait_frag_pending;
    uint32_t subpass_idx;
    VkRect2D render_area;
    struct pvr_volcanic_attachment_state *attachments;
@@ -661,13 +680,41 @@ VkResult pvr_volcanic_queues_create(struct pvr_device *device,
                                     const VkDeviceCreateInfo *pCreateInfo);
 void pvr_volcanic_queues_destroy(struct pvr_device *device);
 
+VkResult pvr_volcanic_init_transfer_programs(struct pvr_device *device);
+
 void pvr_volcanic_record_copy_buffer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                      const VkCopyBufferInfo2 *pCopyBufferInfo);
+void pvr_volcanic_record_copy_buffer_region(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkBuffer srcBuffer,
+   VkBuffer dstBuffer,
+   const VkBufferCopy2 *region);
+void pvr_volcanic_record_copy_image_region(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkImage srcImage,
+   VkImage dstImage,
+   const VkImageCopy2 *region);
+void pvr_volcanic_record_copy_buffer_to_image_region(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkBuffer srcBuffer,
+   VkImage dstImage,
+   const VkBufferImageCopy2 *region);
+void pvr_volcanic_record_copy_image_to_buffer_region(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkImage srcImage,
+   VkBuffer dstBuffer,
+   const VkBufferImageCopy2 *region);
 void pvr_volcanic_record_fill_buffer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                      VkBuffer dstBuffer,
                                      VkDeviceSize dstOffset,
                                      VkDeviceSize fillSize,
                                      uint32_t data);
+void pvr_volcanic_record_update_buffer(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkBuffer dstBuffer,
+   VkDeviceSize dstOffset,
+   VkDeviceSize dataSize,
+   const void *pData);
 
 struct pvr_volcanic_sub_cmd *
 pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,

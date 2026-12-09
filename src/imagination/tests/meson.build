@@ -210,18 +210,24 @@ if with_imagination_vk and with_tools.contains('drm-shim')
   )
 
   foreach mode : ['quad', 'pvr02-iadd', 'pvr05-pbe', 'xfb', 'load-texel-etc2']
+    smoke_env = {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+    }
+    if mode == 'load-texel-etc2'
+      # Noop drm-shim does not execute GPU CDM shaders, so force the CPU
+      # transfer fallback for the host-verified ETC2 upload/readback check.
+      smoke_env += {'PVR_VOLCANIC_CPU_TRANSFER' : '1'}
+    endif
     test(
       'vk_volcanic_3d_smoke_' + mode,
       vk_volcanic_3d_smoke,
       args : ['--mode', mode, '--require-binary'],
       depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
-      env : {
-        'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
-        'VK_DRIVER_FILES' : _dev_icd.full_path(),
-        'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
-        'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
-        'PVR_IGNORE_FINISHME_WARNINGS' : '1',
-      },
+      env : smoke_env,
       suite : ['imagination', 'drm-shim'],
     )
   endforeach

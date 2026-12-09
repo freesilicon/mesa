@@ -992,6 +992,15 @@ out_free_arrays:
    return result;
 }
 
+static void pvr_volcanic_clear_geom_wait_sync(struct pvr_device *device,
+                                              struct pvr_queue *queue)
+{
+   if (queue->volcanic_geom_wait_sync) {
+      vk_sync_destroy(&device->vk, queue->volcanic_geom_wait_sync);
+      queue->volcanic_geom_wait_sync = NULL;
+   }
+}
+
 static VkResult pvr_volcanic_submit_compute_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -1168,6 +1177,7 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
          simple_mtx_lock(&device->compute_shmem_pool_mtx);
          list_addtail(&shmem_slot->link, &device->compute_shmem_pinned_slots);
          simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+         pvr_volcanic_clear_geom_wait_sync(device, queue);
          if (queue->volcanic_wait_sync)
             vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
          queue->volcanic_wait_sync = signal_sync;
@@ -1177,6 +1187,7 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
       }
    }
 
+   pvr_volcanic_clear_geom_wait_sync(device, queue);
    if (queue->volcanic_wait_sync)
       vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
    queue->volcanic_wait_sync = signal_sync;
@@ -1210,7 +1221,10 @@ static VkResult pvr_volcanic_process_queue_waits(
       };
    }
 
+   bool all_frag_only = true;
    for (uint32_t i = 0U; i < wait_count; i++) {
+      if (!pvr_volcanic_stages_are_frag_only(waits[i].stage_mask))
+         all_frag_only = false;
       combined_waits[count++] = (struct vk_sync_wait){
          .sync = waits[i].sync,
          .stage_mask = ~(VkPipelineStageFlags2)0,
@@ -1244,6 +1258,8 @@ static VkResult pvr_volcanic_process_queue_waits(
       return result;
    }
 
+   if (!all_frag_only)
+      pvr_volcanic_clear_geom_wait_sync(device, queue);
    if (queue->volcanic_wait_sync)
       vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
    queue->volcanic_wait_sync = merged_wait;
@@ -1651,7 +1667,10 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    submit_info.job_num = p_atomic_fetch_add(&device->global_cmd_buffer_submit_count, 1);
    submit_info.has_fragment_job = true;
 
-   submit_info.geometry.wait = queue->volcanic_wait_sync;
+   submit_info.geometry.wait =
+      (sub_cmd->geom_wait_frag || !queue->volcanic_geom_wait_sync)
+         ? queue->volcanic_wait_sync
+         : queue->volcanic_geom_wait_sync;
    submit_info.geometry.flags.is_first_geometry = true;
    submit_info.geometry.flags.is_last_geometry = true;
    submit_info.geometry.fw_stream_len = pvr_volcanic_pack_kmd_geom_stream(
@@ -1661,11 +1680,14 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       sizeof(submit_info.geometry.fw_stream));
 
    submit_info.fragment.wait = queue->volcanic_wait_sync;
-   /* Disable ISP pixel merging until per-pass safety analysis is wired up,
-    * matching the Rogue Vulkan backend. High-overdraw translucent/overlap
-    * fragment passes otherwise deadlock the 3D pipeline under pixel merging.
+   /* Enable ISP pixel merging on strictly opaque single-sampled passes; keep
+    * it disabled whenever any draw is translucent, discards, feeds back depth,
+    * writes memory, runs at sample rate, uses alpha-to-coverage, or renders
+    * into a multisampled target.
     */
-   submit_info.fragment.flags.disable_pixel_merging = true;
+   submit_info.fragment.flags.disable_pixel_merging =
+      sub_cmd->has_non_opaque_draws ||
+      sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT;
    submit_info.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
       dev_info,
       &frag_info,
@@ -1823,7 +1845,12 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                                 rt_idx,
                                 exp_res == VK_SUCCESS ? slot_fd : -1);
 
-   vk_sync_destroy(&device->vk, signal_sync_geom);
+   pvr_volcanic_clear_geom_wait_sync(device, queue);
+   if (exp_res == VK_SUCCESS && !sub_cmd->has_xfb_writes) {
+      queue->volcanic_geom_wait_sync = signal_sync_geom;
+   } else {
+      vk_sync_destroy(&device->vk, signal_sync_geom);
+   }
    if (queue->volcanic_wait_sync)
       vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
    queue->volcanic_wait_sync = signal_sync_frag;
@@ -2308,6 +2335,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
       if (result != VK_SUCCESS)
          return result;
    }
+   pvr_volcanic_clear_geom_wait_sync(device, queue);
    struct pvr_volcanic_deferred_bo_batch *recorded_batch = NULL;
    VkResult batch_res =
       pvr_volcanic_alloc_cmd_bo_batch(device, recorded, &recorded_batch);
@@ -2408,6 +2436,7 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
       if (result != VK_SUCCESS)
          return result;
    }
+   pvr_volcanic_clear_geom_wait_sync(device, queue);
    return pvr_volcanic_execute_transfer_sub_cmd(device, sub_cmd, accepted_out);
 }
 
@@ -2528,6 +2557,8 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             }
          }
       }
+      if (cmd_buffer->geom_wait_frag_pending)
+         pvr_volcanic_clear_geom_wait_sync(device, queue);
    }
 
    if (any_gpu_kick_submitted && submit_batch) {
@@ -2752,6 +2783,19 @@ err_vk_queue_finish:
 static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
 {
    struct pvr_device *device = queue->device;
+
+   if (queue->volcanic_geom_wait_sync) {
+      if (vk_sync_wait(&device->vk,
+                       queue->volcanic_geom_wait_sync,
+                       0,
+                       VK_SYNC_WAIT_COMPLETE,
+                       0) != VK_SUCCESS) {
+         pvr_volcanic_mark_unquiesced_loss(device);
+         device->ws->compute_teardown_unquiesced = true;
+      }
+      vk_sync_destroy(&device->vk, queue->volcanic_geom_wait_sync);
+      queue->volcanic_geom_wait_sync = NULL;
+   }
 
    if (queue->volcanic_wait_sync) {
       if (vk_sync_wait(&device->vk,

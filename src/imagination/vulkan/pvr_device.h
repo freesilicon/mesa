@@ -65,6 +65,25 @@ struct pvr_compute_query_shader {
    struct pvr_pds_upload pds_sec_code;
 };
 
+enum pvr_volcanic_transfer_prog_kind {
+   PVR_VOLCANIC_XFER_PROG_COPY_1D_1B = 0,
+   PVR_VOLCANIC_XFER_PROG_COPY_1D_4B,
+   PVR_VOLCANIC_XFER_PROG_COPY_1D_16B,
+   PVR_VOLCANIC_XFER_PROG_COPY_3D_1B,
+   PVR_VOLCANIC_XFER_PROG_COPY_3D_4B,
+   PVR_VOLCANIC_XFER_PROG_COPY_3D_16B,
+   PVR_VOLCANIC_XFER_PROG_FILL_1D_4B,
+   PVR_VOLCANIC_XFER_PROG_COUNT,
+};
+
+struct pvr_volcanic_transfer_prog {
+   struct pvr_suballoc_bo *usc_bo;
+   struct pvr_pds_upload pds_primary;
+   uint32_t pds_data_size_dw;
+   uint32_t pds_temps;
+   uint32_t usc_temps;
+};
+
 struct pvr_volcanic_deferred_mem_bo {
    struct list_head link;
    struct pvr_winsys_bo *bo;
@@ -119,6 +138,9 @@ struct pvr_device {
       bool keep_pds_fence;
       bool single_doutd;
       bool force_linear_morton;
+      bool cpu_transfer;
+      struct pvr_volcanic_transfer_prog
+         xfer_progs[PVR_VOLCANIC_XFER_PROG_COUNT];
    } volcanic;
 
    /* Compute shaders for queries. */
