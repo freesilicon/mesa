@@ -87,6 +87,24 @@ struct pvr_volcanic_srv_winsys_rt_dataset {
 /* Compile-time ABI locks for Volcanic DDK 25.3+ / 26.1 FWIF commands. */
 static UNUSED void pvr_volcanic_fwif_abi_checks(void)
 {
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_geom_cswitch_rt_state) == 0x70U);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_geom_cswitch_data) ==
+                 PVR_VOLCANIC_CTX_DATA_GEOM_SIZE);
+   STATIC_ASSERT(offsetof(struct pvr_volcanic_geom_cswitch_data,
+                          dce_context_state_base_addr) == 0x08U);
+   STATIC_ASSERT(offsetof(struct pvr_volcanic_geom_cswitch_data,
+                          ta_context_state_base_addr) == 0x10U);
+   STATIC_ASSERT(offsetof(struct pvr_volcanic_geom_cswitch_data,
+                          rt_state) == 0x18U);
+   STATIC_ASSERT(offsetof(struct pvr_volcanic_geom_cswitch_rt_state,
+                          store_task1) == 0x18U);
+   STATIC_ASSERT(offsetof(struct pvr_volcanic_geom_cswitch_rt_state,
+                          store_stream_out) == 0x30U);
+   STATIC_ASSERT(offsetof(struct pvr_volcanic_geom_cswitch_rt_state,
+                          resume_task0) == 0x38U);
+   STATIC_ASSERT(offsetof(struct pvr_volcanic_geom_cswitch_rt_state,
+                          resume_stream_out) == 0x68U);
+
    STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cmd_shared) == 16U);
    STATIC_ASSERT(offsetof(struct pvr_volcanic_fwif_cmd_shared, hwrt_data_fw_addr) == 0x04U);
 
@@ -748,7 +766,7 @@ VkResult pvr_srv_winsys_render_ctx_create(
    srv_ctx->timeline_frag = -1;
 
    if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
-      uint8_t geom_ctx_data[PVR_VOLCANIC_CTX_DATA_GEOM_SIZE] = { 0 };
+      struct pvr_volcanic_geom_cswitch_data geom_ctx_data = { 0 };
       uint8_t frag_ctx_data[PVR_VOLCANIC_CTX_DATA_FRAG_SIZE] = { 0 };
       uint64_t dce_state_va =
          create_info->static_state.volcanic.vdm_ctx_state_base_addr;
@@ -808,8 +826,22 @@ VkResult pvr_srv_winsys_render_ctx_create(
 
       dce_state_va &= ~UINT64_C(0x1f);
       ta_state_va &= ~UINT64_C(0xf);
-      memcpy(geom_ctx_data + 0x08, &dce_state_va, sizeof(dce_state_va));
-      memcpy(geom_ctx_data + 0x10, &ta_state_va, sizeof(ta_state_va));
+      geom_ctx_data.dce_context_state_base_addr = dce_state_va;
+      geom_ctx_data.ta_context_state_base_addr = ta_state_va;
+      STATIC_ASSERT(ARRAY_SIZE(geom_ctx_data.rt_state) ==
+                    ARRAY_SIZE(create_info->static_state.volcanic.dce_cswitch));
+      for (uint32_t i = 0U; i < ARRAY_SIZE(geom_ctx_data.rt_state); i++) {
+         const struct pvr_volcanic_winsys_dce_cswitch_state *src =
+            &create_info->static_state.volcanic.dce_cswitch[i];
+         struct pvr_volcanic_geom_cswitch_rt_state *dst =
+            &geom_ctx_data.rt_state[i];
+         memcpy(dst->store_task0, src->store_task0, sizeof(dst->store_task0));
+         memcpy(dst->store_task1, src->store_task1, sizeof(dst->store_task1));
+         dst->store_stream_out = src->store_stream_out;
+         memcpy(dst->resume_task0, src->resume_task0, sizeof(dst->resume_task0));
+         memcpy(dst->resume_task1, src->resume_task1, sizeof(dst->resume_task1));
+         dst->resume_stream_out = src->resume_stream_out;
+      }
       memcpy(frag_ctx_data + 0x08, &ipp_state_va, sizeof(ipp_state_va));
 
       result = pvr_srv_rgx_create_render_context_ddk25(
@@ -820,7 +852,7 @@ VkResult pvr_srv_winsys_render_ctx_create(
          NULL,
          srv_ws->server_memctx_data,
          sizeof(geom_ctx_data),
-         geom_ctx_data,
+         (const uint8_t *)&geom_ctx_data,
          sizeof(frag_ctx_data),
          frag_ctx_data,
          0U,

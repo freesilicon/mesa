@@ -10,7 +10,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "c11/threads.h"
 #include "util/bitscan.h"
+#include "util/cnd_monotonic.h"
 
 #include "pvr_framebuffer.h"
 #include "pvr_rogue_fw.h"
@@ -55,10 +57,18 @@ struct pvr_rt_dataset {
 
    uint8_t rt_data_idx;
 
+   /* Volcanic per-slot in-flight 3D synchronization. */
+   mtx_t volcanic_slot_mtx;
+   struct u_cnd_monotonic volcanic_slot_cnd;
+   bool volcanic_slot_sync_init;
+
    struct {
       pvr_dev_addr_t mta_dev_addr;
       pvr_dev_addr_t mlist_dev_addr;
       pvr_dev_addr_t rgn_headers_dev_addr;
+      int inflight_sync_fd;
+      bool slot_busy;
+      uint64_t slot_gen;
    } rt_datas[ROGUE_NUM_RTDATAS];
 };
 

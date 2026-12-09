@@ -57,6 +57,7 @@ struct pvr_volcanic_render_ctx {
    struct pvr_bo *vdm_state_bo;
    struct pvr_bo *geom_state_bo;
    struct pvr_bo *context_state_3d_bo;
+   struct pvr_pds_upload csw_pds;
 };
 
 struct pvr_volcanic_transfer_ctx {
