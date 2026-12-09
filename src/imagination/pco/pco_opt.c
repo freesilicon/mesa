@@ -395,6 +395,52 @@ static bool fold_volcanic_packed_seed(struct pco_use *uses, pco_instr *move)
    return true;
 }
 
+/* Fold a single-use fadd.sat(x, +0.0) into its floating-point producer so
+ * clamp/saturate operations (such as nir_lower_blend) use native FOP .sat
+ * instead of an extra 3-dword FADD.sat instruction.
+ */
+static bool try_fold_fsat(struct pco_use *uses, pco_instr *instr)
+{
+   if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
+       instr->op != PCO_OP_FMAD)
+      return false;
+
+   pco_ref *pdest = &instr->dest[0];
+   if (instr->num_dests != 1 || !pco_ref_is_ssa(*pdest) ||
+       pco_ref_get_bits(*pdest) != 32 || pco_ref_get_chans(*pdest) != 1 ||
+       pco_ref_has_mods_set(*pdest))
+      return false;
+
+   struct pco_use *use = &uses[pdest->val];
+   pco_instr *sat = use->instr;
+   if (!sat || sat->parent_block != instr->parent_block ||
+       sat->op != PCO_OP_FADD || !pco_instr_get_sat(sat) ||
+       pco_ref_has_mods_set(*use->psrc))
+      return false;
+
+   pco_ref other = (use->psrc == &sat->src[0]) ? sat->src[1] : sat->src[0];
+   if (!pco_ref_is_hwreg(other) ||
+       pco_ref_get_reg_class(other) != PCO_REG_CLASS_CONST ||
+       other.val != 0 || pco_ref_has_mods_set(other))
+      return false;
+
+   pco_ref sat_dest = sat->dest[0];
+   if (!pco_ref_is_ssa(sat_dest) || pco_ref_get_bits(sat_dest) != 32 ||
+       pco_ref_get_chans(sat_dest) != 1 || pco_ref_has_mods_set(sat_dest))
+      return false;
+
+   if (pco_instr_get_exec_cnd(instr) != pco_instr_get_exec_cnd(sat) ||
+       pco_instr_get_rpt(instr) > 1 || pco_instr_get_rpt(sat) > 1 ||
+       pco_instr_get_olchk(sat) || pco_instr_get_atom(sat) ||
+       pco_instr_get_end(sat) || !can_back_prop_instr(instr, sat))
+      return false;
+
+   *pdest = sat_dest;
+   pco_instr_set_sat(instr, true);
+   pco_instr_delete(sat);
+   return true;
+}
+
 /**
  * \brief Instruction back-propagation pass.
  *
@@ -404,8 +450,10 @@ static bool fold_volcanic_packed_seed(struct pco_use *uses, pco_instr *move)
 static inline bool pco_opt_back_prop(pco_shader *shader)
 {
    bool progress = false;
-   const bool volcanic = shader->stage == MESA_SHADER_COMPUTE &&
+   const bool volcanic =
       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   const bool volcanic_compute =
+      volcanic && shader->stage == MESA_SHADER_COMPUTE;
    struct pco_use *uses;
    BITSET_WORD *multi_uses;
 
@@ -429,11 +477,14 @@ static inline bool pco_opt_back_prop(pco_shader *shader)
             };
          }
 
-         if (volcanic && (fold_volcanic_alu_move(uses, instr) ||
-                          (shader->data.volcanic.stream_packed_mma &&
-                           (!shader->data.volcanic.compact_packed_mma ||
-                            shader->data.volcanic.stream_row_pairs) &&
-                           fold_volcanic_packed_seed(uses, instr))))
+         if ((volcanic && fold_volcanic_alu_move(uses, instr)) ||
+             (volcanic_compute &&
+              shader->data.volcanic.stream_packed_mma &&
+              (!shader->data.volcanic.compact_packed_mma ||
+               shader->data.volcanic.stream_row_pairs) &&
+              fold_volcanic_packed_seed(uses, instr)))
+            progress = true;
+         else if (try_fold_fsat(uses, instr))
             progress = true;
          else
             progress |= try_back_prop_instr(uses, instr);
@@ -780,18 +831,9 @@ bool pco_dce(pco_shader *shader)
    return progress;
 }
 
-static inline bool only_uncollated_elems(pco_instr *vec)
-{
-   pco_foreach_instr_src (psrc, vec) {
-      if (pco_ref_get_chans(*psrc) > 1)
-         return false;
-   }
-
-   return true;
-}
-
 /**
- * \brief Shrinks vectors with unused components.
+ * \brief Shrinks vectors with unused trailing components (including vectors
+ *        containing collated multi-channel sources such as texture coordinates).
  *
  * \param[in,out] shader PCO shader.
  * \return True if the pass made progress.
@@ -801,17 +843,18 @@ bool pco_shrink_vecs(pco_shader *shader)
    bool progress = false;
 
    pco_foreach_func_in_shader (func, shader) {
-      pco_foreach_instr_in_func (vec, func) {
+      pco_foreach_instr_in_func_safe (vec, func) {
          if (vec->op != PCO_OP_VEC)
-            continue;
-
-         /* Can't shrink if has collated elems. */
-         if (!only_uncollated_elems(vec))
             continue;
 
          pco_ref *pdest = &vec->dest[0];
          unsigned chans_used = 0;
          unsigned chans = pco_ref_get_chans(*pdest);
+         bool any_use = false;
+         bool has_comp_use = false;
+         bool has_mod_use = false;
+         unsigned min_use_chans = chans;
+
          pco_foreach_instr_in_func_from (instr, vec) {
             if (instr->op == PCO_OP_COMP) {
                pco_ref src = instr->src[0];
@@ -821,6 +864,8 @@ bool pco_shrink_vecs(pco_shader *shader)
                if (src.val != pdest->val)
                   continue;
 
+               any_use = true;
+               has_comp_use = true;
                unsigned offset = pco_ref_get_imm(instr->src[1]);
                chans_used = MAX2(chans_used, offset);
 
@@ -829,20 +874,59 @@ bool pco_shrink_vecs(pco_shader *shader)
 
             pco_foreach_instr_src_ssa (psrc, instr) {
                if (psrc->val == pdest->val) {
-                  chans_used = MAX2(chans_used, pco_ref_get_chans(*psrc) - 1);
+                  unsigned src_chans = pco_ref_get_chans(*psrc);
+                  any_use = true;
+                  has_mod_use |= pco_ref_has_mods_set(*psrc);
+                  min_use_chans = MIN2(min_use_chans, src_chans);
+                  chans_used = MAX2(chans_used, src_chans - 1);
                }
             }
          }
 
+         if (!any_use)
+            continue;
+
          ++chans_used;
          assert(chans_used <= chans);
+
+         /* Find the exact source prefix covering chans_used channels. */
+         unsigned acc = 0;
+         unsigned new_num_srcs = 0;
+         while (new_num_srcs < vec->num_srcs && acc < chans_used) {
+            acc += pco_ref_get_chans(vec->src[new_num_srcs]);
+            ++new_num_srcs;
+         }
+
+         if (acc != chans_used)
+            continue;
+
+         /* Identity single-source vector: forward the source directly and drop
+          * the redundant vec so RA never allocates or copies padding lanes.
+          */
+         if (new_num_srcs == 1 && !has_comp_use && !has_mod_use &&
+             min_use_chans == chans_used &&
+             pco_ref_is_ssa(vec->src[0]) &&
+             !pco_ref_has_mods_set(vec->src[0]) &&
+             pco_ref_get_bits(vec->src[0]) == pco_ref_get_bits(*pdest) &&
+             pco_ref_get_chans(vec->src[0]) == chans_used) {
+            pco_ref repl = vec->src[0];
+            pco_foreach_instr_in_func_from (instr, vec) {
+               pco_foreach_instr_src_ssa (psrc, instr) {
+                  if (psrc->val == pdest->val)
+                     *psrc = repl;
+               }
+            }
+            pco_instr_delete(vec);
+            progress = true;
+            continue;
+         }
 
          /* Whole vec used, skip. */
          if (chans_used == chans)
             continue;
 
          /* Update the vec. */
-         vec->num_srcs = chans_used;
+         vec->num_srcs = new_num_srcs;
          *pdest = pco_ref_chans(*pdest, chans_used);
 
          progress = true;
