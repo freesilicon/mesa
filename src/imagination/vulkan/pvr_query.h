@@ -78,6 +78,18 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_query_pool,
                                VkQueryPool,
                                VK_OBJECT_TYPE_QUERY_POOL)
 
+VkResult pvr_query_get_single_result(struct pvr_device *device,
+                                     const struct pvr_query_pool *pool,
+                                     uint32_t query_idx,
+                                     bool wait,
+                                     uint64_t *value_out,
+                                     bool *available_out);
+
+void pvr_write_query_to_buffer(uint8_t *buffer,
+                               VkQueryResultFlags flags,
+                               uint32_t idx,
+                               uint64_t value);
+
 #ifdef PVR_PER_ARCH
 
 VkResult PVR_PER_ARCH(device_create_compute_query_programs)(

@@ -18,12 +18,14 @@
 #include "hwdef/pvr_hw_utils.h"
 #include "hwdef/volcanic_hw_utils.h"
 #include "pvr_bo.h"
+#include "pvr_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_debug.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_query.h"
 #include "pvr_queue.h"
 #include "pvr_rt_dataset.h"
 #include "pvr_volcanic_csb.h"
@@ -33,6 +35,7 @@
 #include "util/os_file.h"
 #include "util/os_time.h"
 #include "util/timespec.h"
+#include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
@@ -2715,6 +2718,166 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
    return pvr_volcanic_execute_transfer_sub_cmd(device, sub_cmd, accepted_out);
 }
 
+static uint64_t pvr_volcanic_next_timestamp_ns(struct pvr_device *device)
+{
+   uint64_t now = (uint64_t)os_time_get_nano();
+   if (now == 0ULL)
+      now = 1ULL;
+
+   for (;;) {
+      uint64_t prev = p_atomic_read(&device->volcanic.last_timestamp_ns);
+      uint64_t next = MAX2(now, prev);
+      if (p_atomic_cmpxchg(&device->volcanic.last_timestamp_ns, prev, next) == prev)
+         return next;
+   }
+}
+
+static VkResult pvr_volcanic_wait_prior_gpu_for_query(struct pvr_device *device,
+                                                      struct pvr_queue *queue)
+{
+   if (queue->volcanic_wait_sync) {
+      VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   pvr_volcanic_clear_geom_wait_sync(device, queue);
+   return VK_SUCCESS;
+}
+
+static VkResult pvr_volcanic_copy_query_results_to_buffer(
+   struct pvr_device *device,
+   const struct pvr_volcanic_query_op *op)
+{
+   VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
+   VK_FROM_HANDLE(pvr_buffer, dst, op->dst_buffer);
+   if (!pool || !dst || !dst->vma || !dst->vma->bo)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+
+   const VkDeviceSize elem_size =
+      ((op->flags & VK_QUERY_RESULT_64_BIT) ? sizeof(uint64_t)
+                                           : sizeof(uint32_t)) *
+      ((op->flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2U : 1U);
+   const VkDeviceSize copy_span =
+      op->query_count > 1U ? (op->query_count - 1U) * op->stride + elem_size
+                           : elem_size;
+   if (op->dst_offset > dst->vk.size ||
+       copy_span > dst->vk.size - op->dst_offset)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   struct pvr_winsys_bo *bo = dst->vma->bo;
+   const struct pvr_winsys_ops *ops = bo->ws->ops;
+   VkResult result = ops->buffer_map(bo, NULL);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (ops->buffer_cpu_sync) {
+      result = ops->buffer_cpu_sync(bo, true, false, true);
+      if (result != VK_SUCCESS) {
+         ops->buffer_unmap(bo, false);
+         return result;
+      }
+   }
+
+   uint8_t *out = (uint8_t *)bo->map + dst->vma->bo_offset + op->dst_offset;
+   for (uint32_t i = 0U; i < op->query_count; i++) {
+      const uint32_t query_idx = op->first_query + i;
+      uint64_t value = 0ULL;
+      bool available = false;
+      result = pvr_query_get_single_result(
+         device,
+         pool,
+         query_idx,
+         (op->flags & VK_QUERY_RESULT_WAIT_BIT) != 0U,
+         &value,
+         &available);
+      if (result != VK_SUCCESS)
+         break;
+
+      if (available || (op->flags & VK_QUERY_RESULT_PARTIAL_BIT))
+         pvr_write_query_to_buffer(out, op->flags, 0U, value);
+      if (op->flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+         pvr_write_query_to_buffer(out, op->flags, 1U, available ? 1ULL : 0ULL);
+
+      out += op->stride;
+   }
+
+   VkResult sync_res = ops->buffer_cpu_sync
+                          ? ops->buffer_cpu_sync(bo, false, false, true)
+                          : VK_SUCCESS;
+   VkResult unmap_res = ops->buffer_unmap(bo, false);
+#if defined(__aarch64__)
+   __asm__ volatile("dsb ish" ::: "memory");
+#endif
+   if (result != VK_SUCCESS)
+      return result;
+   return sync_res != VK_SUCCESS ? sync_res : unmap_res;
+}
+
+static VkResult pvr_volcanic_execute_query_ops(
+   struct pvr_device *device,
+   struct pvr_queue *queue,
+   const struct util_dynarray *ops_arr,
+   bool wait_top_of_pipe,
+   bool *accepted_out)
+{
+   util_dynarray_foreach (ops_arr, struct pvr_volcanic_query_op, op) {
+      switch (op->kind) {
+      case PVR_VOLCANIC_QUERY_OP_WRITE_TIMESTAMP: {
+         VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
+         if (!pool || op->first_query >= pool->query_count ||
+             !pool->result_buffer || !pool->availability_buffer)
+            continue;
+         if (queue->volcanic_wait_sync &&
+             (wait_top_of_pipe ||
+              op->stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)) {
+            VkResult wait_res =
+               pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+            if (wait_res != VK_SUCCESS)
+               return wait_res;
+         }
+         uint64_t ts = pvr_volcanic_next_timestamp_ns(device);
+         volatile uint64_t *ts_out =
+            pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+         volatile uint32_t *avail_out =
+            pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+         ts_out[op->first_query] = ts;
+         __sync_synchronize();
+         avail_out[op->first_query] = 1U;
+         if (accepted_out)
+            *accepted_out = true;
+         break;
+      }
+      case PVR_VOLCANIC_QUERY_OP_RESET_POOL: {
+         VkResult wait_res =
+            pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+         if (wait_res != VK_SUCCESS)
+            return wait_res;
+         pvr_ResetQueryPool(pvr_device_to_handle(device),
+                            op->query_pool,
+                            op->first_query,
+                            op->query_count);
+         if (accepted_out)
+            *accepted_out = true;
+         break;
+      }
+      case PVR_VOLCANIC_QUERY_OP_COPY_RESULTS: {
+         VkResult wait_res =
+            pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+         if (wait_res != VK_SUCCESS)
+            return wait_res;
+         VkResult copy_res =
+            pvr_volcanic_copy_query_results_to_buffer(device, op);
+         if (copy_res != VK_SUCCESS)
+            return copy_res;
+         if (accepted_out)
+            *accepted_out = true;
+         break;
+      }
+      }
+   }
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                  struct vk_queue_submit *submit)
 {
@@ -2802,33 +2965,63 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                           &any_work_accepted);
             if (result != VK_SUCCESS)
                goto out;
-         } else if (sub_cmd->indirect_draws.size) {
-            result = pvr_volcanic_submit_indirect(queue,
-                                                  cmd_buffer,
-                                                  sub_cmd,
-                                                  xfb_offsets,
-                                                  &any_work_accepted);
+         } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_QUERY) {
+            result = pvr_volcanic_execute_query_ops(device,
+                                                    queue,
+                                                    &sub_cmd->query_ops,
+                                                    false,
+                                                    &any_work_accepted);
             if (result != VK_SUCCESS)
                goto out;
-         } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
-                    (sub_cmd->draw_count > 0U ||
-                     sub_cmd->color_clear_mask != 0U ||
-                     sub_cmd->depth_clear || sub_cmd->stencil_clear)) {
-            bool kicked = false;
-            result = pvr_volcanic_submit_graphics_sub_cmd(device,
-                                                          queue,
-                                                          sub_cmd,
-                                                          &kicked);
-            if (kicked) {
-               any_work_accepted = true;
-               any_gpu_kick_submitted = true;
+         } else if (sub_cmd->indirect_draws.size ||
+                    sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+            if (sub_cmd->pre_timestamp_ops.size) {
+               result = pvr_volcanic_execute_query_ops(
+                  device,
+                  queue,
+                  &sub_cmd->pre_timestamp_ops,
+                  false,
+                  &any_work_accepted);
+               if (result != VK_SUCCESS)
+                  goto out;
             }
-            if (result != VK_SUCCESS) {
-               if (result == VK_ERROR_DEVICE_LOST) {
+            if (sub_cmd->indirect_draws.size) {
+               result = pvr_volcanic_submit_indirect(queue,
+                                                     cmd_buffer,
+                                                     sub_cmd,
+                                                     xfb_offsets,
+                                                     &any_work_accepted);
+               if (result != VK_SUCCESS)
+                  goto out;
+            } else if (sub_cmd->draw_count > 0U ||
+                       sub_cmd->color_clear_mask != 0U ||
+                       sub_cmd->depth_clear || sub_cmd->stencil_clear) {
+               bool kicked = false;
+               result = pvr_volcanic_submit_graphics_sub_cmd(device,
+                                                             queue,
+                                                             sub_cmd,
+                                                             &kicked);
+               if (kicked) {
                   any_work_accepted = true;
                   any_gpu_kick_submitted = true;
                }
-               goto out;
+               if (result != VK_SUCCESS) {
+                  if (result == VK_ERROR_DEVICE_LOST) {
+                     any_work_accepted = true;
+                     any_gpu_kick_submitted = true;
+                  }
+                  goto out;
+               }
+            }
+            if (sub_cmd->post_timestamp_ops.size) {
+               result = pvr_volcanic_execute_query_ops(
+                  device,
+                  queue,
+                  &sub_cmd->post_timestamp_ops,
+                  true,
+                  &any_work_accepted);
+               if (result != VK_SUCCESS)
+                  goto out;
             }
          }
       }

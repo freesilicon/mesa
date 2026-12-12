@@ -282,4 +282,20 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     },
     suite : ['imagination', 'drm-shim'],
   )
+
+  test(
+    'vk_volcanic_dxvk_zink_smoke_cpu_xfer',
+    vk_volcanic_dxvk_zink_smoke,
+    args : ['--require-binary'],
+    depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+    env : {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+      'PVR_VOLCANIC_CPU_TRANSFER' : '1',
+    },
+    suite : ['imagination', 'drm-shim'],
+  )
 endif

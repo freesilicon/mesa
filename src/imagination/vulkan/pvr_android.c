@@ -467,6 +467,71 @@ VkResult pvr_android_image_init(struct pvr_device *device,
    return pvr_image_init(device, &info, image);
 }
 
+static VkResult pvr_android_extract_image_ahb_layout(
+   const struct pvr_device *device,
+   struct AHardwareBuffer *ahb,
+   const struct pvr_image *image,
+   VkSubresourceLayout layouts_out[PVR_MAX_PLANE_COUNT],
+   uint8_t *plane_count_out)
+{
+   const native_handle_t *handle = vk_android_ahb_get_native_handle(ahb);
+   if (!handle || handle->numFds < 1 || handle->data[0] < 0)
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   AHardwareBuffer_Desc desc;
+   AHardwareBuffer_describe(ahb, &desc);
+
+   VkImageDrmFormatModifierExplicitCreateInfoEXT mod;
+   VkResult result = pvr_android_extract_handle_layout(
+      device,
+      handle,
+      image->vk.format,
+      desc.format,
+      image->vk.extent,
+      image->vk.array_layers,
+      (int32_t)desc.stride,
+      &mod,
+      layouts_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const int64_t fd_size = pvr_fd_get_size(handle->data[0]);
+   result = pvr_validate_explicit_linear_layout(device,
+                                                image->vk.format,
+                                                image->vk.extent,
+                                                image->vk.array_layers,
+                                                fd_size,
+                                                true,
+                                                &mod);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *plane_count_out = (uint8_t)mod.drmFormatModifierPlaneCount;
+   return VK_SUCCESS;
+}
+
+static void pvr_android_apply_ahb_layout(
+   struct pvr_image *image,
+   const VkSubresourceLayout *layouts,
+   uint8_t plane_count)
+{
+   for (uint8_t p = 0; p < image->plane_count && p < plane_count; p++) {
+      const VkSubresourceLayout *layout = &layouts[p];
+      const VkFormat plane_format =
+         vk_format_get_plane_format(image->vk.format, p);
+      const uint32_t cpp = vk_format_get_blocksize(plane_format);
+      if (cpp == 0)
+         continue;
+
+      image->planes[p].physical_extent.width = layout->rowPitch / cpp;
+      image->planes[p].explicit_offset = layout->offset;
+      image->planes[p].explicit_array_pitch = layout->arrayPitch;
+      image->planes[p].has_explicit_layout = true;
+   }
+
+   pvr_image_setup_mip_levels(image);
+}
+
 VkResult pvr_android_bind_image_memory(struct pvr_device *device,
                                        struct pvr_image *image,
                                        const VkBindImageMemoryInfo *info,
@@ -502,21 +567,21 @@ VkResult pvr_android_bind_image_memory(struct pvr_device *device,
       if ((*mem)->ahb_plane_count != image->plane_count)
          return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
-      for (uint8_t p = 0; p < image->plane_count; p++) {
-         const VkSubresourceLayout *layout = &(*mem)->ahb_plane_layouts[p];
-         const VkFormat plane_format =
-            vk_format_get_plane_format(image->vk.format, p);
-         const uint32_t cpp = vk_format_get_blocksize(plane_format);
-         if (cpp == 0)
-            return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      pvr_android_apply_ahb_layout(image,
+                                   (*mem)->ahb_plane_layouts,
+                                   (*mem)->ahb_plane_count);
+   } else if (*mem && (*mem)->vk.ahardware_buffer) {
+      VkSubresourceLayout layouts[PVR_MAX_PLANE_COUNT];
+      uint8_t plane_count = 0;
+      VkResult result = pvr_android_extract_image_ahb_layout(
+         device, (*mem)->vk.ahardware_buffer, image, layouts, &plane_count);
+      if (result != VK_SUCCESS)
+         return result;
 
-         image->planes[p].physical_extent.width = layout->rowPitch / cpp;
-         image->planes[p].explicit_offset = layout->offset;
-         image->planes[p].explicit_array_pitch = layout->arrayPitch;
-         image->planes[p].has_explicit_layout = true;
-      }
+      if (plane_count != image->plane_count)
+         return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
-      pvr_image_setup_mip_levels(image);
+      pvr_android_apply_ahb_layout(image, layouts, plane_count);
    }
 
    return VK_SUCCESS;
@@ -831,37 +896,15 @@ VkResult pvr_android_import_ahb(struct pvr_device *device,
       vk_find_struct_const(info->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
    if (dedicated && dedicated->image != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(pvr_image, image, dedicated->image);
-      AHardwareBuffer_Desc desc;
-      AHardwareBuffer_describe(ahb, &desc);
-
-      VkImageDrmFormatModifierExplicitCreateInfoEXT mod;
       VkSubresourceLayout layouts[PVR_MAX_PLANE_COUNT];
-      VkResult result = pvr_android_extract_handle_layout(
-         device,
-         handle,
-         image->vk.format,
-         desc.format,
-         image->vk.extent,
-         image->vk.array_layers,
-         (int32_t)desc.stride,
-         &mod,
-         layouts);
-      if (result != VK_SUCCESS)
-         return result;
-
-      const int64_t fd_size = pvr_fd_get_size(handle->data[0]);
-      result = pvr_validate_explicit_linear_layout(device,
-                                                   image->vk.format,
-                                                   image->vk.extent,
-                                                   image->vk.array_layers,
-                                                   fd_size,
-                                                   true,
-                                                   &mod);
+      uint8_t plane_count = 0;
+      VkResult result = pvr_android_extract_image_ahb_layout(
+         device, ahb, image, layouts, &plane_count);
       if (result != VK_SUCCESS)
          return result;
 
       mem->has_ahb_layout = true;
-      mem->ahb_plane_count = (uint8_t)mod.drmFormatModifierPlaneCount;
+      mem->ahb_plane_count = plane_count;
       memcpy(mem->ahb_plane_layouts,
              layouts,
              sizeof(VkSubresourceLayout) * mem->ahb_plane_count);

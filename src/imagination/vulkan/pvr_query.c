@@ -52,6 +52,7 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
 {
    switch (pool->query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
+   case VK_QUERY_TYPE_TIMESTAMP:
       return 1u;
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
@@ -115,16 +116,29 @@ static VkResult pvr_xfb_query_pool_setup(struct pvr_device *device,
                           &pool->result_buffer);
 }
 
+static VkResult pvr_timestamp_query_pool_setup(struct pvr_device *device,
+                                               struct pvr_query_pool *pool)
+{
+   const uint32_t cache_line_size =
+      pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   const uint64_t alloc_size = (uint64_t)pool->query_count * sizeof(uint64_t);
+
+   pool->result_elem_stride = sizeof(uint64_t);
+   pool->result_stride = (uint32_t)alloc_size;
+
+   if (alloc_size > UINT32_MAX)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   return pvr_bo_suballoc(&device->suballoc_general,
+                          alloc_size,
+                          cache_line_size,
+                          true,
+                          &pool->result_buffer);
+}
+
 static VkResult pvr_query_pool_setup(struct pvr_device *device,
                                      struct pvr_query_pool *pool)
 {
-   /* Vulkan 1.0 supports only occlusion, timestamp, and pipeline statistics
-    * query.
-    * We don't currently support timestamp queries.
-    * VkQueueFamilyProperties->timestampValidBits = 0.
-    * We don't currently support pipeline statistics queries.
-    * VkPhysicalDeviceFeatures->pipelineStatisticsQuery = false.
-    */
    assert(!device->vk.enabled_features.pipelineStatisticsQuery);
 
    pool->query_report_count = pvr_reports_per_query(pool);
@@ -135,6 +149,9 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       return pvr_xfb_query_pool_setup(device, pool);
+
+   case VK_QUERY_TYPE_TIMESTAMP:
+      return pvr_timestamp_query_pool_setup(device, pool);
 
    default:
       UNREACHABLE("Unsupported query type");
@@ -165,6 +182,10 @@ static inline void pvr_query_pool_cleanup(const struct pvr_query_pool *pool)
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       pvr_xfb_query_pool_cleanup(pool);
+      break;
+
+   case VK_QUERY_TYPE_TIMESTAMP:
+      pvr_bo_suballoc_free(pool->result_buffer);
       break;
 
    default:
@@ -200,7 +221,7 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
    result = pvr_bo_suballoc(&device->suballoc_general,
                             query_size,
                             sizeof(uint32_t),
-                            false,
+                            true,
                             &pool->availability_buffer);
    if (result != VK_SUCCESS)
       goto err_query_pool_cleanup;
@@ -285,10 +306,10 @@ static VkResult pvr_wait_for_available(struct pvr_device *device,
 #undef NSEC_PER_SEC
 #undef PVR_WAIT_TIMEOUT
 
-static inline void pvr_write_query_to_buffer(uint8_t *buffer,
-                                             VkQueryResultFlags flags,
-                                             uint32_t idx,
-                                             uint64_t value)
+void pvr_write_query_to_buffer(uint8_t *buffer,
+                               VkQueryResultFlags flags,
+                               uint32_t idx,
+                               uint64_t value)
 {
    if (flags & VK_QUERY_RESULT_64_BIT) {
       uint64_t *query_data = (uint64_t *)buffer;
@@ -334,6 +355,53 @@ pvr_xfb_query_pool_get_result(struct pvr_device *device,
    *result_out = result;
 }
 
+static void
+pvr_timestamp_query_pool_get_result(const struct pvr_query_pool *pool,
+                                    uint32_t query_idx,
+                                    uint64_t *result_out)
+{
+   const volatile uint64_t *ts_data =
+      pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+   *result_out = ts_data[query_idx];
+}
+
+VkResult pvr_query_get_single_result(struct pvr_device *device,
+                                     const struct pvr_query_pool *pool,
+                                     uint32_t query_idx,
+                                     bool wait,
+                                     uint64_t *value_out,
+                                     bool *available_out)
+{
+   bool is_available = pvr_query_is_available(pool, query_idx);
+   if (wait && !is_available) {
+      VkResult result = pvr_wait_for_available(device, pool, query_idx);
+      if (result != VK_SUCCESS)
+         return result;
+
+      is_available = true;
+   }
+
+   switch (pool->query_type) {
+   case VK_QUERY_TYPE_OCCLUSION:
+      pvr_occlusion_query_pool_get_result(device, pool, query_idx, value_out);
+      break;
+
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+      pvr_xfb_query_pool_get_result(device, pool, query_idx, value_out);
+      break;
+
+   case VK_QUERY_TYPE_TIMESTAMP:
+      pvr_timestamp_query_pool_get_result(pool, query_idx, value_out);
+      break;
+
+   default:
+      UNREACHABLE("Unsupported query type");
+   }
+
+   *available_out = is_available;
+   return VK_SUCCESS;
+}
+
 VkResult pvr_GetQueryPoolResults(VkDevice _device,
                                  VkQueryPool queryPool,
                                  uint32_t firstQuery,
@@ -362,37 +430,32 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
    VG(VALGRIND_MAKE_MEM_DEFINED(&available[firstQuery],
                                 queryCount * sizeof(uint32_t)));
 
-   for (uint32_t i = 0; i < core_count; i++) {
+   if (pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
+      for (uint32_t i = 0; i < core_count; i++) {
+         VG(VALGRIND_MAKE_MEM_DEFINED(
+            &query_results[firstQuery + i * pool->result_stride],
+            queryCount * sizeof(uint32_t)));
+      }
+   } else {
       VG(VALGRIND_MAKE_MEM_DEFINED(
-         &query_results[firstQuery + i * pool->result_stride],
-         queryCount * sizeof(uint32_t)));
+         &((const uint8_t *)query_results)[firstQuery * pool->result_elem_stride],
+         queryCount * pool->result_elem_stride));
    }
 
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t query_idx = firstQuery + i;
-      bool is_available = pvr_query_is_available(pool, query_idx);
-      uint64_t count;
+      bool is_available = false;
+      uint64_t count = 0;
 
-      if (flags & VK_QUERY_RESULT_WAIT_BIT && !is_available) {
-         result = pvr_wait_for_available(device, pool, query_idx);
-         if (result != VK_SUCCESS)
-            return result;
-
-         is_available = true;
-      }
-
-      switch (pool->query_type) {
-      case VK_QUERY_TYPE_OCCLUSION:
-         pvr_occlusion_query_pool_get_result(device, pool, query_idx, &count);
-         break;
-
-      case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
-         pvr_xfb_query_pool_get_result(device, pool, query_idx, &count);
-         break;
-
-      default:
-         UNREACHABLE("Unsupported query type");
-      }
+      VkResult qres = pvr_query_get_single_result(
+         device,
+         pool,
+         query_idx,
+         (flags & VK_QUERY_RESULT_WAIT_BIT) != 0,
+         &count,
+         &is_available);
+      if (qres != VK_SUCCESS)
+         return qres;
 
       if (is_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT))
          pvr_write_query_to_buffer(data, flags, 0, count);
@@ -408,10 +471,16 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
    VG(VALGRIND_MAKE_MEM_UNDEFINED(&available[firstQuery],
                                   queryCount * sizeof(uint32_t)));
 
-   for (uint32_t i = 0; i < core_count; i++) {
+   if (pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
+      for (uint32_t i = 0; i < core_count; i++) {
+         VG(VALGRIND_MAKE_MEM_UNDEFINED(
+            &query_results[firstQuery + i * pool->result_stride],
+            queryCount * sizeof(uint32_t)));
+      }
+   } else {
       VG(VALGRIND_MAKE_MEM_UNDEFINED(
-         &query_results[firstQuery + i * pool->result_stride],
-         queryCount * sizeof(uint32_t)));
+         &((const uint8_t *)query_results)[firstQuery * pool->result_elem_stride],
+         queryCount * pool->result_elem_stride));
    }
 
    return result;

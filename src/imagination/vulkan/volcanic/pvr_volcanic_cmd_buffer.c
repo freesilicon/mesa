@@ -32,6 +32,7 @@
 #include "util/u_atomic.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_query.h"
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_private.h"
 #include "util/bitscan.h"
@@ -685,6 +686,9 @@ void pvr_volcanic_cmd_buffer_reset_state(
       util_dynarray_fini(&sub_cmd->transfer_ops);
       util_dynarray_fini(&sub_cmd->shmem_patches);
       util_dynarray_fini(&sub_cmd->indirect_draws);
+      util_dynarray_fini(&sub_cmd->query_ops);
+      util_dynarray_fini(&sub_cmd->pre_timestamp_ops);
+      util_dynarray_fini(&sub_cmd->post_timestamp_ops);
       if (sub_cmd->wait_events)
          vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->wait_events);
       if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
@@ -1008,6 +1012,9 @@ pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer
    sub_cmd->transfer_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->shmem_patches = UTIL_DYNARRAY_INIT;
    sub_cmd->indirect_draws = UTIL_DYNARRAY_INIT;
+   sub_cmd->query_ops = UTIL_DYNARRAY_INIT;
+   sub_cmd->pre_timestamp_ops = UTIL_DYNARRAY_INIT;
+   sub_cmd->post_timestamp_ops = UTIL_DYNARRAY_INIT;
    if (type == PVR_SUB_CMD_TYPE_COMPUTE) {
       pvr_csb_init(cmd_buffer->device,
                    PVR_CMD_STREAM_TYPE_COMPUTE,
@@ -3546,7 +3553,10 @@ static void pvr_volcanic_cmd_copy_buffer_image(
                                                 r->imageOffset,
                                                 extent,
                                                 &origin) &&
-               aspect_pow2 && buf_bytes == isurf.bytes &&
+               aspect_pow2 &&
+               !(vk_format_has_depth(img->vk.format) &&
+                 vk_format_has_stencil(img->vk.format)) &&
+               buf_bytes == isurf.bytes &&
                b_width >= extent.width && b_height >= extent.height &&
                !__builtin_mul_overflow(buf_row_pitch, b_height, &buf_depth_pitch) &&
                !__builtin_mul_overflow(buf_depth_pitch, extent.depth, &buf_layer_pitch);
@@ -7323,4 +7333,124 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       sub_cmd->ppp_state_count++;
       sub_cmd->draw_count++;
    }
+}
+
+static struct pvr_volcanic_query_op *
+pvr_volcanic_append_query_op(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                             struct util_dynarray *arr)
+{
+   struct pvr_volcanic_query_op *op =
+      util_dynarray_grow(arr, struct pvr_volcanic_query_op, 1);
+   if (!op) {
+      cmd_buffer->status =
+         vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+   memset(op, 0, sizeof(*op));
+   return op;
+}
+
+void PVR_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
+                                     VkQueryPool queryPool,
+                                     uint32_t firstQuery,
+                                     uint32_t queryCount)
+{
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+   if (!pool || queryCount == 0U || firstQuery >= pool->query_count ||
+       queryCount > pool->query_count - firstQuery)
+      return;
+
+   struct pvr_volcanic_sub_cmd *sub_cmd =
+      pvr_volcanic_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_QUERY);
+   if (!sub_cmd)
+      return;
+
+   struct pvr_volcanic_query_op *op =
+      pvr_volcanic_append_query_op(cmd_buffer, &sub_cmd->query_ops);
+   if (!op)
+      return;
+
+   op->kind = PVR_VOLCANIC_QUERY_OP_RESET_POOL;
+   op->query_pool = queryPool;
+   op->first_query = firstQuery;
+   op->query_count = queryCount;
+}
+
+void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
+                                           VkQueryPool queryPool,
+                                           uint32_t firstQuery,
+                                           uint32_t queryCount,
+                                           VkBuffer dstBuffer,
+                                           VkDeviceSize dstOffset,
+                                           VkDeviceSize stride,
+                                           VkQueryResultFlags flags)
+{
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+   if (!pool || !dstBuffer || queryCount == 0U ||
+       firstQuery >= pool->query_count ||
+       queryCount > pool->query_count - firstQuery)
+      return;
+
+   struct pvr_volcanic_sub_cmd *sub_cmd =
+      pvr_volcanic_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_QUERY);
+   if (!sub_cmd)
+      return;
+
+   struct pvr_volcanic_query_op *op =
+      pvr_volcanic_append_query_op(cmd_buffer, &sub_cmd->query_ops);
+   if (!op)
+      return;
+
+   op->kind = PVR_VOLCANIC_QUERY_OP_COPY_RESULTS;
+   op->query_pool = queryPool;
+   op->first_query = firstQuery;
+   op->query_count = queryCount;
+   op->dst_buffer = dstBuffer;
+   op->dst_offset = dstOffset;
+   op->stride = stride;
+   op->flags = flags;
+}
+
+void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
+                                      VkPipelineStageFlags2 stage,
+                                      VkQueryPool queryPool,
+                                      uint32_t query)
+{
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+   if (!pool || pool->query_type != VK_QUERY_TYPE_TIMESTAMP ||
+       query >= pool->query_count)
+      return;
+
+   struct util_dynarray *target = NULL;
+   if (cmd_buffer->in_render_pass && cmd_buffer->current_sub_cmd &&
+       cmd_buffer->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+      struct pvr_volcanic_sub_cmd *rp_sub = cmd_buffer->current_sub_cmd;
+      if (rp_sub->draw_count == 0U &&
+          stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) {
+         target = &rp_sub->pre_timestamp_ops;
+      } else {
+         target = &rp_sub->post_timestamp_ops;
+      }
+   } else {
+      struct pvr_volcanic_sub_cmd *sub_cmd =
+         pvr_volcanic_cmd_buffer_start_sub_cmd(cmd_buffer,
+                                               PVR_SUB_CMD_TYPE_QUERY);
+      if (!sub_cmd)
+         return;
+      target = &sub_cmd->query_ops;
+   }
+
+   struct pvr_volcanic_query_op *op =
+      pvr_volcanic_append_query_op(cmd_buffer, target);
+   if (!op)
+      return;
+
+   op->kind = PVR_VOLCANIC_QUERY_OP_WRITE_TIMESTAMP;
+   op->stage = stage;
+   op->query_pool = queryPool;
+   op->first_query = query;
+   op->query_count = 1U;
 }

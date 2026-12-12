@@ -46,38 +46,6 @@ void PVR_PER_ARCH(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    pvr_finishme("Volcanic CmdEndQueryIndexedEXT unimplemented");
 }
 
-void PVR_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
-                                     VkQueryPool queryPool,
-                                     uint32_t firstQuery,
-                                     uint32_t queryCount)
-{
-   (void)commandBuffer;
-   (void)queryPool;
-   (void)firstQuery;
-   (void)queryCount;
-   pvr_finishme("Volcanic CmdResetQueryPool unimplemented");
-}
-
-void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
-                                           VkQueryPool queryPool,
-                                           uint32_t firstQuery,
-                                           uint32_t queryCount,
-                                           VkBuffer dstBuffer,
-                                           VkDeviceSize dstOffset,
-                                           VkDeviceSize stride,
-                                           VkQueryResultFlags flags)
-{
-   (void)commandBuffer;
-   (void)queryPool;
-   (void)firstQuery;
-   (void)queryCount;
-   (void)dstBuffer;
-   (void)dstOffset;
-   (void)stride;
-   (void)flags;
-   pvr_finishme("Volcanic CmdCopyQueryPoolResults unimplemented");
-}
-
 void PVR_PER_ARCH(GetRenderingAreaGranularity)(
    VkDevice device,
    const VkRenderingAreaInfoKHR *pRenderingAreaInfo,
@@ -88,23 +56,6 @@ void PVR_PER_ARCH(GetRenderingAreaGranularity)(
    pGranularity->width = 1;
    pGranularity->height = 1;
    pvr_finishme("Volcanic GetRenderingAreaGranularity unimplemented");
-}
-
-void PVR_PER_ARCH(CmdClearDepthStencilImage)(
-   VkCommandBuffer commandBuffer,
-   VkImage image,
-   VkImageLayout imageLayout,
-   const VkClearDepthStencilValue *pDepthStencil,
-   uint32_t rangeCount,
-   const VkImageSubresourceRange *pRanges)
-{
-   (void)commandBuffer;
-   (void)image;
-   (void)imageLayout;
-   (void)pDepthStencil;
-   (void)rangeCount;
-   (void)pRanges;
-   pvr_finishme("Volcanic CmdClearDepthStencilImage unimplemented");
 }
 
 void PVR_PER_ARCH(CmdPushDescriptorSet2KHR)(
@@ -141,16 +92,4 @@ void PVR_PER_ARCH(CmdSetDepthBounds)(VkCommandBuffer commandBuffer,
    (void)minDepthBounds;
    (void)maxDepthBounds;
    mesa_logd("No support for depth bounds testing.");
-}
-
-void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
-                                      VkPipelineStageFlags2 stage,
-                                      VkQueryPool queryPool,
-                                      uint32_t query)
-{
-   (void)commandBuffer;
-   (void)stage;
-   (void)queryPool;
-   (void)query;
-   pvr_finishme("Volcanic CmdWriteTimestamp2 unimplemented");
 }
