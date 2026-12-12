@@ -549,12 +549,14 @@ enum pco_pck_format pco_pipe_to_pck_format(enum pipe_format format,
 
    /* TODO: better way to do the 1x2 component. */
    case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
       pck_format = PCO_PCK_FORMAT_U1010102;
       *scale = true;
       break;
 
    /* TODO: better way to do the 1x2 component. */
    case PIPE_FORMAT_R10G10B10A2_SNORM:
+   case PIPE_FORMAT_B10G10R10A2_SNORM:
       pck_format = PCO_PCK_FORMAT_S1010102;
       *scale = true;
       break;

@@ -38,6 +38,7 @@ typedef struct _pco_ctx pco_ctx;
 typedef struct _pdsc_program pdsc_program;
 
 struct pvr_border_color_table;
+struct pvr_volcanic_border_color_table;
 struct pvr_device_static_clear_state;
 struct pvr_instance;
 struct pvr_queue;
@@ -240,6 +241,7 @@ struct pvr_device {
    } null_state;
 
    struct pvr_border_color_table *border_color_table;
+   struct pvr_volcanic_border_color_table *volcanic_border_table;
 
    /* Render target state for geometry-only kicks outside a render pass. */
    struct {

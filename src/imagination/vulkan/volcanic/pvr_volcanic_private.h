@@ -128,23 +128,40 @@ struct pvr_volcanic_pipeline {
          bool sample_shading_enable;
          bool fs_sample_rate;
          VkPrimitiveTopology topology;
+         VkPolygonMode polygon_mode;
          VkCullModeFlags cull_mode;
          VkFrontFace front_face;
+         float line_width;
          bool rasterizer_discard;
          bool depth_bias_enable;
+         float depth_bias_constant_factor;
+         float depth_bias_clamp;
+         float depth_bias_slope_factor;
+         bool depth_clamp_enable;
+         enum vk_mesa_depth_clip_enable depth_clip_enable;
+         bool depth_test_enable;
          bool depth_write_enable;
          VkCompareOp depth_compare_op;
+         bool stencil_test_enable;
+         VkStencilOpState stencil_front;
          bool has_static_viewport;
-         VkViewport static_viewport;
+         uint32_t static_viewport_count;
+         VkViewport static_viewports[PVR_VOLCANIC_MAX_VIEWPORTS];
          bool primitive_restart;
          bool dynamic_stride;
+         BITSET_DECLARE(dynamic_states, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
          bool split_instances;
          bool has_xfb;
          uint8_t xfb_buffers_written;
          uint32_t xfb_strides[PVR_XFB_MAX_BUFFERS];
          pco_range vs_xfb_range;
          bool has_static_scissor;
-         VkRect2D static_scissor;
+         uint32_t static_scissor_count;
+         VkRect2D static_scissors[PVR_VOLCANIC_MAX_VIEWPORTS];
+         bool vs_has_viewport;
+         bool vs_has_layer;
+         uint16_t vs_clip_cull_planes;
+         uint32_t vs_output_clip_planes;
 
          struct pvr_suballoc_bo *vs_shader_bo;
          struct pvr_suballoc_bo *fs_shader_bo;
@@ -548,6 +565,9 @@ struct pvr_volcanic_sub_cmd {
    uint32_t color_store_mask;
    bool depth_clear;
    bool stencil_clear;
+   bool has_depth_buffer;
+   bool has_stencil_buffer;
+   VkClearDepthStencilValue ds_clear_value;
    bool disable_pixel_merging;
    bool geom_wait_frag;
    uint32_t clear_value_count;
@@ -564,7 +584,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t bgnd_usc_words[32];
    uint32_t bgnd_usc_dwords;
    pvr_dev_addr_t bgnd_tex_state_addr;
-   uint32_t last_ppp_words[23];
+   uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
    uint32_t last_ppp_count;
    uint64_t last_ps_entry[2];
    uint64_t last_ps_entry_va;
@@ -777,6 +797,16 @@ void pvr_volcanic_render_target_dataset_destroy(
    struct pvr_rt_dataset *rt_dataset);
 void pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
    struct pvr_rt_dataset *rt_dataset);
+
+VkResult pvr_volcanic_border_color_table_init(struct pvr_device *device);
+void pvr_volcanic_border_color_table_finish(struct pvr_device *device);
+VkResult pvr_volcanic_border_color_table_get_or_create_entry(
+   struct pvr_device *device,
+   const struct pvr_sampler *sampler,
+   uint32_t *index_out);
+void pvr_volcanic_border_color_table_release_entry(struct pvr_device *device,
+                                                   uint32_t index);
+pvr_dev_addr_t pvr_volcanic_border_color_table_addr(const struct pvr_device *device);
 
 VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device);
 

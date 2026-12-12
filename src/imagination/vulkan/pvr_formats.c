@@ -237,6 +237,18 @@ void pvr_get_hw_clear_color(
 static inline const struct pvr_format *
 pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
 {
+   switch (vk_format) {
+   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+   case VK_FORMAT_BC7_UNORM_BLOCK:
+   case VK_FORMAT_BC7_SRGB_BLOCK:
+      if (!PVR_HAS_FEATURE(&pdevice->dev_info, tpu_bptc))
+         return NULL;
+      break;
+   default:
+      break;
+   }
+
    enum pipe_format format = vk_format_to_pipe_format(vk_format);
    if (format < pdevice->formats.count &&
        pdevice->formats.formats[format].bind != 0) {
@@ -433,9 +445,11 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
 
    if (desc->layout == UTIL_FORMAT_LAYOUT_PLAIN &&
        desc->colorspace == UTIL_FORMAT_COLORSPACE_RGB) {
-      if (desc->is_array && vk_format != VK_FORMAT_R32G32B32_UINT &&
-          vk_format != VK_FORMAT_R32G32B32_SINT &&
-          vk_format != VK_FORMAT_R32G32B32_SFLOAT) {
+      if (desc->is_array &&
+          (pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC ||
+           (vk_format != VK_FORMAT_R32G32B32_UINT &&
+            vk_format != VK_FORMAT_R32G32B32_SINT &&
+            vk_format != VK_FORMAT_R32G32B32_SFLOAT))) {
          flags |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
       } else if (vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
                  vk_format == VK_FORMAT_A2B10G10R10_UINT_PACK32) {
