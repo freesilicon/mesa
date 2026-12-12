@@ -20,6 +20,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_sampler.h"
 #include "pvr_volcanic_csb.h"
+#include "pvr_volcanic_private.h"
 #include "util/format/u_format.h"
 #include "util/u_math.h"
 #include "vk_format.h"
@@ -339,6 +340,20 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
    }
 
    sampler->descriptor.words[1] = pvr_volcanic_pack_tex_sampler_word1(0U);
+   if (pCreateInfo->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+       pCreateInfo->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+       pCreateInfo->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
+      VkResult border_res = pvr_volcanic_border_color_table_get_or_create_entry(
+         device, sampler, &sampler->border_color_table_index);
+      if (border_res != VK_SUCCESS) {
+         vk_sampler_destroy(&device->vk, pAllocator, &sampler->vk);
+         return border_res;
+      }
+      sampler->descriptor.words[1] =
+         pvr_volcanic_pack_tex_sampler_word1(sampler->border_color_table_index);
+   } else {
+      sampler->border_color_table_index = 0U;
+   }
    sampler->descriptor.gather_words[0] = sampler->descriptor.words[0];
    sampler->descriptor.gather_words[1] = sampler->descriptor.words[1];
 
@@ -355,6 +370,13 @@ void PVR_PER_ARCH(DestroySampler)(VkDevice _device,
 
    if (!sampler)
       return;
+
+   if (sampler->vk.address_mode_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+       sampler->vk.address_mode_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+       sampler->vk.address_mode_w == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
+      pvr_volcanic_border_color_table_release_entry(
+         device, sampler->border_color_table_index);
+   }
 
    vk_sampler_destroy(&device->vk, pAllocator, &sampler->vk);
 }

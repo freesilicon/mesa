@@ -1061,8 +1061,8 @@ int main(void)
       pvr_csb_unpack(&ppp_words[5], TA_STATE_PDS_SHADER_TABLE_FSR);
    struct VOLCANIC_TA_REGION_CLIP0 rc0_u =
       pvr_csb_unpack(&ppp_words[6], TA_REGION_CLIP0);
-   assert(ispctl_u.dce_scissor_active && ispctl_u.upass == 0U);
-   assert(ppp_words[1] == 0x20010000U);
+   assert(ispctl_u.dce_scissor_active && ispctl_u.bpres && ispctl_u.upass == 0U);
+   assert(ppp_words[1] == 0x20050000U);
    assert(ispa_u.objtype == VOLCANIC_TA_OBJTYPE_TRIANGLE &&
           ispa_u.dwritedisable);
    assert(pds_u.pds_data_addr.addr == UINT64_C(0x3000));
@@ -1863,6 +1863,104 @@ int main(void)
          test_check(uk8.usc_common_size == csf4_cases[i].expect_common_size,
                     "CSF4 packed CDM usc_common_size matches production helper");
       }
+   }
+
+   /* Multi-viewport PPP packing, non-solid OBJTYPE, clip_mode=0, stencil ops,
+    * viewport_index/layer OUTPUT_SEL, and clip/cull planes.
+    */
+   {
+      struct pvr_volcanic_ppp_state_info mv = {
+         .dce_scissor_active = true,
+         .sc_enable = true,
+         .db_enable = true,
+         .stencil_test_enable = true,
+         .objtype = VOLCANIC_TA_OBJTYPE_LINE_FILLED_TRIANGLE,
+         .passtype = VOLCANIC_TA_PASSTYPE_OPAQUE,
+         .depth_write_disable = false,
+         .depth_cmp_mode = VOLCANIC_TA_CMPMODE_LESS,
+         .point_line_width = 47U,
+         .stencil_ref = 0x5aU,
+         .stencil_front = {
+            .cmp_mode = VOLCANIC_TA_CMPMODE_EQUAL,
+            .sfail_op = VOLCANIC_TA_ISPB_STENCILOP_KEEP,
+            .dpfail_op = VOLCANIC_TA_ISPB_STENCILOP_REPLACE,
+            .dppass_op = VOLCANIC_TA_ISPB_STENCILOP_INVERT,
+            .compare_mask = 0x0fU,
+            .write_mask = 0xf0U,
+         },
+         .shader_table_index = 7U,
+         .viewport_count = 4U,
+         .vtxsize = 10U,
+         .vpt_tgt_pres = true,
+         .render_tgt_pres = true,
+         .rhw_pres = true,
+         .clip_cull_planes = 0x030fU,
+         .output_clip_planes = 2U,
+         .f32_linear = 2U,
+         .winding_ccw = true,
+         .clip_mode = false,
+         .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_1,
+         .cullmode = VOLCANIC_TA_CULLMODE_CULL_CW,
+      };
+      for (uint32_t v = 0U; v < 4U; v++) {
+         mv.viewports[v][0] = 64.0f + (float)v * 32.0f;
+         mv.viewports[v][1] = 64.0f;
+         mv.viewports[v][2] = 64.0f;
+         mv.viewports[v][3] = 64.0f;
+         mv.viewports[v][4] = 0.0f;
+         mv.viewports[v][5] = 1.0f;
+      }
+      uint32_t mv_words[PVR_VOLCANIC_MAX_PPP_DWORDS] = { 0 };
+      const uint32_t mv_len =
+         pvr_volcanic_pack_ppp_state(&mv, mv_words, ARRAY_SIZE(mv_words));
+      test_check(mv_len == 40U, "4-viewport stencil PPP state length is 40 dwords");
+
+      struct VOLCANIC_TA_STATE_HEADER hdr = pvr_csb_unpack(&mv_words[0], TA_STATE_HEADER);
+      test_check(hdr.view_port_count == 3U && hdr.pres_ispctl_fb && hdr.pres_ppp_ctrl,
+                 "multi-viewport PPP header sets view_port_count=3");
+      struct VOLCANIC_TA_STATE_ISPA ispa = pvr_csb_unpack(&mv_words[2], TA_STATE_ISPA);
+      test_check(ispa.objtype == VOLCANIC_TA_OBJTYPE_LINE_FILLED_TRIANGLE &&
+                 ispa.pointlinewidth == 47U && ispa.sref == 0x5aU,
+                 "ISPA encodes LINE_FILLED_TRIANGLE, line width, and stencil ref");
+      struct VOLCANIC_TA_STATE_ISPB ispb = pvr_csb_unpack(&mv_words[3], TA_STATE_ISPB);
+      test_check(ispb.scmpmode == VOLCANIC_TA_CMPMODE_EQUAL &&
+                 ispb.sop2 == VOLCANIC_TA_ISPB_STENCILOP_REPLACE &&
+                 ispb.sop3 == VOLCANIC_TA_ISPB_STENCILOP_INVERT &&
+                 ispb.scmpmask == 0x0fU && ispb.swmask == 0xf0U,
+                 "ISPB encodes stencil ops and compare/write masks");
+      /* Offsets after ISPB (idx 4): FSR(1) + RCLIP(2) + 4*VP(24) + WCLAMP(1) = +28 -> 32 */
+      struct VOLCANIC_TA_OUTPUT_SEL osel = pvr_csb_unpack(&mv_words[32], TA_OUTPUT_SEL);
+      test_check(osel.vpt_tgt_pres && osel.render_tgt_pres &&
+                 osel.clip_cull_planes == 0x030fU && osel.vtxsize == 10U,
+                 "OUTPUT_SEL sets vpt_tgt_pres, render_tgt_pres, and clip_cull_planes");
+      struct VOLCANIC_TA_STATE_VARYING2 v2 = pvr_csb_unpack(&mv_words[35], TA_STATE_VARYING2);
+      test_check(v2.output_clip_planes == 2U, "VARYING2 sets output_clip_planes");
+      struct VOLCANIC_TA_STATE_PPP_CTRL ctrl = pvr_csb_unpack(&mv_words[36], TA_STATE_PPP_CTRL);
+      test_check(!ctrl.clip_mode && ctrl.cullmode == VOLCANIC_TA_CULLMODE_CULL_CW,
+                 "PPP_CTRL disables clip_mode for depthClamp");
+   }
+
+   /* Volcanic format table checks for BC1..BC7, 4444, 10_10_10_2, R11G11B10_FLOAT. */
+   {
+      test_check(pvr_volcanic_get_tex_format(VK_FORMAT_BC1_RGB_UNORM_BLOCK) ==
+                 VOLCANIC_TEXSTATE_FORMAT_UBC1, "BC1_RGB -> UBC1");
+      test_check(pvr_volcanic_get_tex_format(VK_FORMAT_BC3_SRGB_BLOCK) ==
+                 VOLCANIC_TEXSTATE_FORMAT_UBC3, "BC3_SRGB -> UBC3");
+      test_check(pvr_volcanic_get_tex_format(VK_FORMAT_BC4_SNORM_BLOCK) ==
+                 VOLCANIC_TEXSTATE_FORMAT_SBC4, "BC4_SNORM -> SBC4");
+      test_check(pvr_volcanic_get_tex_format(VK_FORMAT_BC6H_SFLOAT_BLOCK) ==
+                 VOLCANIC_TEXSTATE_FORMAT_SBC6, "BC6H_SFLOAT -> SBC6");
+      test_check(pvr_volcanic_get_tex_format(VK_FORMAT_BC7_SRGB_BLOCK) ==
+                 VOLCANIC_TEXSTATE_FORMAT_UBC7, "BC7_SRGB -> UBC7");
+      test_check(pvr_volcanic_get_tex_format(VK_FORMAT_A4R4G4B4_UNORM_PACK16) ==
+                 VOLCANIC_TEXSTATE_FORMAT_A4R4G4B4, "A4R4G4B4 -> A4R4G4B4");
+      test_check(pvr_volcanic_get_tex_format(VK_FORMAT_A4B4G4R4_UNORM_PACK16) ==
+                 VOLCANIC_TEXSTATE_FORMAT_A4R4G4B4, "A4B4G4R4 -> A4R4G4B4");
+      const struct pvr_format_table ft = pvr_volcanic_get_format_table();
+      test_check((ft.formats[PIPE_FORMAT_R11G11B10_FLOAT].bind & PVR_BIND_VERTEX_BUFFER) != 0,
+                 "R11G11B10_FLOAT supports vertex buffer bind");
+      test_check((ft.formats[PIPE_FORMAT_B10G10R10A2_USCALED].bind & PVR_BIND_VERTEX_BUFFER) != 0,
+                 "B10G10R10A2_USCALED supports vertex buffer bind");
    }
 
    printf("PASS: pvr_volcanic_csbgen (CDM/DCE/PPP/CR/SOFT_RESET/ZLSv2/KMD_STREAM/TEXSTATE/PBESTATE/IPF)\n");

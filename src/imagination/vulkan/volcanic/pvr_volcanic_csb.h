@@ -229,6 +229,18 @@ struct pvr_volcanic_dce_indexed_draw_data {
    uint32_t first_instance;
 };
 
+#define PVR_VOLCANIC_MAX_VIEWPORTS 16U
+#define PVR_VOLCANIC_MAX_PPP_DWORDS 113U
+
+struct pvr_volcanic_ppp_stencil_info {
+   uint32_t cmp_mode;
+   uint32_t sfail_op;
+   uint32_t dpfail_op;
+   uint32_t dppass_op;
+   uint8_t compare_mask;
+   uint8_t write_mask;
+};
+
 struct pvr_volcanic_ppp_single_vp_info {
    bool dce_scissor_active;
    uint32_t upass;
@@ -270,6 +282,53 @@ struct pvr_volcanic_ppp_single_vp_info {
    bool omit_stream_out_program;
    /* Default false (zero-init). Zeroes TA_STATE_STREAM_OUT0 output bit
     * (packet 45 stdin oracle); default packing is unchanged. */
+   bool stream0_ta_output_zero;
+};
+
+struct pvr_volcanic_ppp_state_info {
+   bool dce_scissor_active;
+   uint32_t upass;
+   bool two_sided;
+   bool db_enable;
+   bool sc_enable;
+   bool stencil_test_enable;
+   uint32_t objtype;
+   uint32_t passtype;
+   bool tag_write_disable;
+   bool depth_write_disable;
+   uint32_t depth_cmp_mode;
+   uint32_t point_line_width;
+   uint32_t stencil_ref;
+   struct pvr_volcanic_ppp_stencil_info stencil_front;
+   pvr_dev_addr_t pds_data_addr;
+   uint32_t shader_table_index;
+   bool coeff_prog_present;
+   uint32_t fsr_width_log2;
+   uint32_t fsr_height_log2;
+   uint32_t region_clip_left;
+   uint32_t region_clip_right;
+   uint32_t region_clip_top;
+   uint32_t region_clip_bottom;
+   uint32_t viewport_count;
+   float viewports[PVR_VOLCANIC_MAX_VIEWPORTS][6];
+   uint32_t wclamp;
+   uint32_t vtxsize;
+   bool psprite_size_pres;
+   bool vpt_tgt_pres;
+   bool render_tgt_pres;
+   bool rhw_pres;
+   bool unclamped_z_pres;
+   uint16_t clip_cull_planes;
+   uint32_t output_clip_planes;
+   uint32_t f32_linear;
+   uint32_t f32_flat;
+   uint32_t f32_npc;
+   bool winding_ccw;
+   bool pres_prim_id_mode;
+   bool clip_mode;
+   uint32_t flatshade_vtx;
+   uint32_t cullmode;
+   bool omit_stream_out_program;
    bool stream0_ta_output_zero;
 };
 
@@ -562,6 +621,11 @@ uint64_t pvr_volcanic_pack_dce_scissor_dbias_emit(uint32_t viewport_count,
 uint64_t pvr_volcanic_pack_dce_barrier(void);
 
 /* PPP (Volcanic TA_STATE_* & Indirect Pixel Shader Table) */
+uint32_t pvr_volcanic_pack_ppp_state(
+   const struct pvr_volcanic_ppp_state_info *info,
+   uint32_t *dwords_out,
+   uint32_t dword_capacity);
+
 uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
    const struct pvr_volcanic_ppp_single_vp_info *info,
    uint32_t *dwords_out,

@@ -1565,26 +1565,22 @@ uint64_t pvr_volcanic_pack_dce_barrier(void)
    return word;
 }
 
-uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
-   const struct pvr_volcanic_ppp_single_vp_info *info,
+uint32_t pvr_volcanic_pack_ppp_state(
+   const struct pvr_volcanic_ppp_state_info *info,
    uint32_t *dwords_out,
    uint32_t dword_capacity)
 {
    uint32_t idx = 0U;
    const bool has_pds_data = info->pds_data_addr.addr != 0U;
    const bool stencil = info->stencil_test_enable;
+   const uint32_t vp_count =
+      CLAMP(info->viewport_count ? info->viewport_count : 1U,
+            1U, PVR_VOLCANIC_MAX_VIEWPORTS);
    const uint32_t ppp_dword_count =
-      (has_pds_data ? 23U : 22U) - (stencil ? 0U : 1U) -
-      (info->omit_stream_out_program ? 2U : 0U);
+      (has_pds_data ? 23U : 22U) + (vp_count - 1U) * VOLCANIC_TA_STATE_VIEWPORT_length -
+      (stencil ? 0U : 1U) - (info->omit_stream_out_program ? 2U : 0U);
    assert(dword_capacity >= ppp_dword_count);
 
-   /* Volcanic single-viewport PPP header: 0x00ff0d87 (23 dw with texture/uniform
-    * PDS data addr) or 0x00ff0d07 (22 dw when pres_pds_data_addr == 0) with
-    * stencil enabled. With stencil disabled: pres_ispctl_fb=0 (0x00ff0d03 /
-    * 0x00ff0d83), the ISPB word is omitted (-1 dw), and stencil write/compare
-    * masks are never 0xff. omit_stream_out_program clears pres_stream_out_program
-    * and drops STREAM_OUT1/2 (stencil-off, no PDS data: 19 dw, 0x007f0d03).
-    */
    pvr_csb_pack (&dwords_out[idx++], TA_STATE_HEADER, hdr) {
       hdr.pres_ispctl = true;
       hdr.pres_ispctl_fa = true;
@@ -1593,7 +1589,7 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
       hdr.pres_pds_shader_table_fsr = true;
       hdr.pres_region_clip = true;
       hdr.pres_viewport = true;
-      hdr.view_port_count = 0U;
+      hdr.view_port_count = vp_count - 1U;
       hdr.pres_wclamp = true;
       hdr.pres_outselects = true;
       hdr.pres_varying_word0 = true;
@@ -1608,7 +1604,7 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
       ispctl.dce_scissor_active = info->dce_scissor_active;
       ispctl.upass = info->upass;
       ispctl.two_sided = info->two_sided;
-      ispctl.bpres = false;
+      ispctl.bpres = stencil;
       ispctl.dbenable = info->db_enable;
       ispctl.scenable = info->sc_enable;
    }
@@ -1628,12 +1624,12 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
     */
    if (stencil) {
       pvr_csb_pack (&dwords_out[idx++], TA_STATE_ISPB, ispb) {
-         ispb.scmpmode = VOLCANIC_TA_CMPMODE_ALWAYS;
-         ispb.sop1 = VOLCANIC_TA_ISPB_STENCILOP_KEEP;
-         ispb.sop2 = VOLCANIC_TA_ISPB_STENCILOP_KEEP;
-         ispb.sop3 = VOLCANIC_TA_ISPB_STENCILOP_KEEP;
-         ispb.scmpmask = 0xffU;
-         ispb.swmask = 0xffU;
+         ispb.scmpmode = info->stencil_front.cmp_mode;
+         ispb.sop1 = info->stencil_front.sfail_op;
+         ispb.sop2 = info->stencil_front.dpfail_op;
+         ispb.sop3 = info->stencil_front.dppass_op;
+         ispb.scmpmask = info->stencil_front.compare_mask;
+         ispb.swmask = info->stencil_front.write_mask;
       }
    }
 
@@ -1663,16 +1659,18 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
       rc1.bottom = info->region_clip_bottom;
    }
 
-   struct VOLCANIC_TA_STATE_VIEWPORT vp = {
-      .a0 = info->viewport_a[0],
-      .a1 = info->viewport_a[1],
-      .a2 = info->viewport_a[2],
-      .a3 = info->viewport_a[3],
-      .a4 = info->viewport_a[4],
-      .a5 = info->viewport_a[5],
-   };
-   VOLCANIC_TA_STATE_VIEWPORT_pack(&dwords_out[idx], &vp);
-   idx += VOLCANIC_TA_STATE_VIEWPORT_length;
+   for (uint32_t v = 0U; v < vp_count; v++) {
+      struct VOLCANIC_TA_STATE_VIEWPORT vp = {
+         .a0 = info->viewports[v][0],
+         .a1 = info->viewports[v][1],
+         .a2 = info->viewports[v][2],
+         .a3 = info->viewports[v][3],
+         .a4 = info->viewports[v][4],
+         .a5 = info->viewports[v][5],
+      };
+      VOLCANIC_TA_STATE_VIEWPORT_pack(&dwords_out[idx], &vp);
+      idx += VOLCANIC_TA_STATE_VIEWPORT_length;
+   }
 
    pvr_csb_pack (&dwords_out[idx++], TA_WCLAMP, wclamp) {
       wclamp.val = info->wclamp ? info->wclamp : 0x29e12e13U;
@@ -1680,9 +1678,12 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
 
    pvr_csb_pack (&dwords_out[idx++], TA_OUTPUT_SEL, outsel) {
       outsel.vtxsize = info->vtxsize;
-      outsel.psprite_size_pres = info->psprite_size_pres;
-      outsel.rhw_pres = info->rhw_pres;
       outsel.tsp_unclamped_z_pres = info->unclamped_z_pres;
+      outsel.vpt_tgt_pres = info->vpt_tgt_pres;
+      outsel.psprite_size_pres = info->psprite_size_pres;
+      outsel.render_tgt_pres = info->render_tgt_pres;
+      outsel.rhw_pres = info->rhw_pres;
+      outsel.clip_cull_planes = info->clip_cull_planes;
    }
 
    pvr_csb_pack (&dwords_out[idx++], TA_STATE_VARYING0, v0) {
@@ -1696,7 +1697,7 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
    }
 
    pvr_csb_pack (&dwords_out[idx++], TA_STATE_VARYING2, v2) {
-      v2.output_clip_planes = 0U;
+      v2.output_clip_planes = info->output_clip_planes;
    }
 
    pvr_csb_pack (&dwords_out[idx++], TA_STATE_PPP_CTRL, ctrl) {
@@ -1725,6 +1726,63 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
 
    assert(idx == ppp_dword_count);
    return idx;
+}
+
+uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
+   const struct pvr_volcanic_ppp_single_vp_info *info,
+   uint32_t *dwords_out,
+   uint32_t dword_capacity)
+{
+   struct pvr_volcanic_ppp_state_info full = {
+      .dce_scissor_active = info->dce_scissor_active,
+      .upass = info->upass,
+      .two_sided = info->two_sided,
+      .db_enable = info->db_enable,
+      .sc_enable = info->sc_enable,
+      .stencil_test_enable = info->stencil_test_enable,
+      .objtype = info->objtype,
+      .passtype = info->passtype,
+      .tag_write_disable = info->tag_write_disable,
+      .depth_write_disable = info->depth_write_disable,
+      .depth_cmp_mode = info->depth_cmp_mode,
+      .point_line_width = info->point_line_width,
+      .stencil_ref = info->stencil_ref,
+      .stencil_front = {
+         .cmp_mode = VOLCANIC_TA_CMPMODE_ALWAYS,
+         .sfail_op = VOLCANIC_TA_ISPB_STENCILOP_KEEP,
+         .dpfail_op = VOLCANIC_TA_ISPB_STENCILOP_KEEP,
+         .dppass_op = VOLCANIC_TA_ISPB_STENCILOP_KEEP,
+         .compare_mask = 0xffU,
+         .write_mask = 0xffU,
+      },
+      .pds_data_addr = info->pds_data_addr,
+      .shader_table_index = info->shader_table_index,
+      .coeff_prog_present = info->coeff_prog_present,
+      .fsr_width_log2 = info->fsr_width_log2,
+      .fsr_height_log2 = info->fsr_height_log2,
+      .region_clip_left = info->region_clip_left,
+      .region_clip_right = info->region_clip_right,
+      .region_clip_top = info->region_clip_top,
+      .region_clip_bottom = info->region_clip_bottom,
+      .viewport_count = 1U,
+      .wclamp = info->wclamp,
+      .vtxsize = info->vtxsize,
+      .psprite_size_pres = info->psprite_size_pres,
+      .rhw_pres = info->rhw_pres,
+      .unclamped_z_pres = info->unclamped_z_pres,
+      .f32_linear = info->f32_linear,
+      .f32_flat = info->f32_flat,
+      .f32_npc = info->f32_npc,
+      .winding_ccw = info->winding_ccw,
+      .pres_prim_id_mode = info->pres_prim_id_mode,
+      .clip_mode = info->clip_mode,
+      .flatshade_vtx = info->flatshade_vtx,
+      .cullmode = info->cullmode,
+      .omit_stream_out_program = info->omit_stream_out_program,
+      .stream0_ta_output_zero = info->stream0_ta_output_zero,
+   };
+   memcpy(full.viewports[0], info->viewport_a, sizeof(info->viewport_a));
+   return pvr_volcanic_pack_ppp_state(&full, dwords_out, dword_capacity);
 }
 
 void pvr_volcanic_pack_ppp_terminate(uint32_t width_px,

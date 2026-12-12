@@ -783,29 +783,24 @@ static void pvr_volcanic_setup_vertex_data(
       data->vs.vtxouts += comps;
    }
 
-   /* PPP describes contiguous smooth, flat and noperspective spans. Match
-    * the consumer's interpolation mode, even when VS lowering cleared it.
+   /* PPP describes contiguous smooth, flat, noperspective and tail built-in
+    * spans. Match the consumer's interpolation mode, even when VS lowering
+    * cleared it, then place special TA_OUTPUT_SEL slots last.
     */
    const enum glsl_interp_mode modes[] = {
       INTERP_MODE_SMOOTH, INTERP_MODE_FLAT, INTERP_MODE_NOPERSPECTIVE,
-      INTERP_MODE_NONE, /* Built-in outputs follow the generic varyings. */
    };
    for (unsigned group = 0; group < ARRAY_SIZE(modes); group++) {
-      for (unsigned loc = 0; loc < VARYING_SLOT_MAX; loc++) {
-         if (loc == VARYING_SLOT_POS || (loc == VARYING_SLOT_PSIZ && !allow_psiz))
-            continue;
+      for (unsigned loc = VARYING_SLOT_VAR0; loc < VARYING_SLOT_MAX; loc++) {
          nir_variable *out =
             nir_find_variable_with_location(nir, nir_var_shader_out, loc);
          if (!out)
             continue;
-         enum glsl_interp_mode mode = INTERP_MODE_NONE;
-         if (loc >= VARYING_SLOT_VAR0) {
-            nir_variable *in = fs
-               ? nir_find_variable_with_location(fs, nir_var_shader_in, loc) : NULL;
-            mode = in ? in->data.interpolation : out->data.interpolation;
-            if (mode == INTERP_MODE_NONE)
-               mode = INTERP_MODE_SMOOTH;
-         }
+         nir_variable *in = fs
+            ? nir_find_variable_with_location(fs, nir_var_shader_in, loc) : NULL;
+         enum glsl_interp_mode mode = in ? in->data.interpolation : out->data.interpolation;
+         if (mode == INTERP_MODE_NONE)
+            mode = INTERP_MODE_SMOOTH;
          if (mode != modes[group])
             continue;
 
@@ -821,6 +816,44 @@ static void pvr_volcanic_setup_vertex_data(
          else if (mode == INTERP_MODE_NOPERSPECTIVE)
             data->vs.f32_npc += comps;
       }
+   }
+
+   const gl_varying_slot tail_slots[] = {
+      VARYING_SLOT_PSIZ,       VARYING_SLOT_VIEWPORT,   VARYING_SLOT_LAYER,
+      VARYING_SLOT_CLIP_DIST0, VARYING_SLOT_CLIP_DIST1,
+   };
+   for (unsigned u = 0; u < ARRAY_SIZE(tail_slots); u++) {
+      const gl_varying_slot loc = tail_slots[u];
+      if (loc == VARYING_SLOT_PSIZ && !allow_psiz)
+         continue;
+      nir_variable *out =
+         nir_find_variable_with_location(nir, nir_var_shader_out, loc);
+      if (!out)
+         continue;
+      unsigned comps = glsl_get_components(out->type);
+      data->vs.varyings[loc] = (pco_range){
+         .start = data->vs.vtxouts, .count = comps,
+      };
+      data->vs.vtxouts += comps;
+   }
+
+   if (pipeline) {
+      const unsigned clip_count = nir->info.clip_distance_array_size;
+      const unsigned cull_count = nir->info.cull_distance_array_size;
+      const unsigned clip_cull = MIN2(clip_count + cull_count, 8U);
+      uint16_t cc_planes = clip_cull ? (uint16_t)BITFIELD_MASK(clip_cull) : 0U;
+      for (unsigned p = clip_count; p < clip_cull; p++)
+         cc_planes |= (uint16_t)BITFIELD_BIT(8U + p);
+
+      pipeline->graphics.vs_has_viewport =
+         data->vs.varyings[VARYING_SLOT_VIEWPORT].count > 0U;
+      pipeline->graphics.vs_has_layer =
+         data->vs.varyings[VARYING_SLOT_LAYER].count > 0U;
+      pipeline->graphics.vs_clip_cull_planes = cc_planes;
+      pipeline->graphics.vs_output_clip_planes =
+         (fs && (fs->info.inputs_read &
+                 (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)))
+            ? clip_cull : 0U;
    }
 
    data->common.shareds = MAX2(data->common.shareds, data->common.preamble.count);
@@ -958,7 +991,10 @@ static void pvr_volcanic_init_fragment_data(
       for (uint32_t i = 0U; i < 4U; i++)
          pipeline->graphics.blend_constants[i] =
             info->pColorBlendState->blendConstants[i];
-      if (!data->fs.blend_opts.logicop_enable) {
+      if (data->fs.blend_opts.logicop_enable) {
+         if (data->fs.blend_opts.logicop_func != PIPE_LOGICOP_COPY)
+            translucent = true;
+      } else {
          for (uint32_t u = 0U;
               u < info->pColorBlendState->attachmentCount &&
                 u < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS;
@@ -1040,8 +1076,15 @@ static void pvr_volcanic_setup_fragment_data(pco_data *data,
    unsigned next_pout = 0U;
    for (unsigned u = 0; u < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; u++) {
       gl_frag_result loc = FRAG_RESULT_DATA0 + u;
-      nir_variable *var =
-         nir_find_variable_with_location(nir, nir_var_shader_out, loc);
+      nir_variable *var = NULL;
+      nir_foreach_shader_out_variable (candidate, nir) {
+         if (candidate->data.location == loc && candidate->data.index == 0U) {
+            var = candidate;
+            break;
+         }
+      }
+      if (!var)
+         var = nir_find_variable_with_location(nir, nir_var_shader_out, loc);
       if (!var)
          continue;
       /* Output lowering has already packed the accumulator into dwords. */
@@ -2479,28 +2522,71 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                        ? info->pInputAssemblyState->topology
                                        : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
       if (info->pRasterizationState) {
-         pipeline->graphics.rasterizer_discard = info->pRasterizationState->rasterizerDiscardEnable;
-         pipeline->graphics.cull_mode = info->pRasterizationState->cullMode;
-         pipeline->graphics.front_face = info->pRasterizationState->frontFace;
-         pipeline->graphics.depth_bias_enable =
-            info->pRasterizationState->depthBiasEnable;
+         const VkPipelineRasterizationStateCreateInfo *rs =
+            info->pRasterizationState;
+         const VkPipelineRasterizationDepthClipStateCreateInfoEXT *dc =
+            vk_find_struct_const(rs->pNext,
+                                 PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT);
+         pipeline->graphics.rasterizer_discard = rs->rasterizerDiscardEnable == VK_TRUE;
+         pipeline->graphics.polygon_mode = rs->polygonMode;
+         pipeline->graphics.cull_mode = rs->cullMode;
+         pipeline->graphics.front_face = rs->frontFace;
+         pipeline->graphics.line_width = rs->lineWidth;
+         pipeline->graphics.depth_bias_enable = rs->depthBiasEnable == VK_TRUE;
+         pipeline->graphics.depth_bias_constant_factor = rs->depthBiasConstantFactor;
+         pipeline->graphics.depth_bias_clamp = rs->depthBiasClamp;
+         pipeline->graphics.depth_bias_slope_factor = rs->depthBiasSlopeFactor;
+         pipeline->graphics.depth_clamp_enable = rs->depthClampEnable == VK_TRUE;
+         if (dc) {
+            pipeline->graphics.depth_clip_enable = dc->depthClipEnable
+               ? VK_MESA_DEPTH_CLIP_ENABLE_TRUE
+               : VK_MESA_DEPTH_CLIP_ENABLE_FALSE;
+         } else {
+            pipeline->graphics.depth_clip_enable =
+               VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP;
+         }
       } else {
+         pipeline->graphics.polygon_mode = VK_POLYGON_MODE_FILL;
          pipeline->graphics.cull_mode = VK_CULL_MODE_NONE;
          pipeline->graphics.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+         pipeline->graphics.line_width = 1.0f;
+         pipeline->graphics.depth_clip_enable = VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP;
       }
-      if (info->pDepthStencilState && info->pDepthStencilState->depthTestEnable) {
-         pipeline->graphics.depth_write_enable =
-            info->pDepthStencilState->depthWriteEnable;
-         pipeline->graphics.depth_compare_op =
-            info->pDepthStencilState->depthCompareOp;
+      if (info->pDepthStencilState) {
+         const VkPipelineDepthStencilStateCreateInfo *ds =
+            info->pDepthStencilState;
+         pipeline->graphics.depth_test_enable = ds->depthTestEnable == VK_TRUE;
+         if (ds->depthTestEnable) {
+            pipeline->graphics.depth_write_enable = ds->depthWriteEnable == VK_TRUE;
+            pipeline->graphics.depth_compare_op = ds->depthCompareOp;
+         } else {
+            pipeline->graphics.depth_write_enable = false;
+            pipeline->graphics.depth_compare_op = VK_COMPARE_OP_ALWAYS;
+         }
+         pipeline->graphics.stencil_test_enable = ds->stencilTestEnable == VK_TRUE;
+         pipeline->graphics.stencil_front = ds->front;
       } else {
+         pipeline->graphics.depth_test_enable = false;
          pipeline->graphics.depth_write_enable = false;
          pipeline->graphics.depth_compare_op = VK_COMPARE_OP_ALWAYS;
+         pipeline->graphics.stencil_test_enable = false;
+         pipeline->graphics.stencil_front = (VkStencilOpState){
+            .failOp = VK_STENCIL_OP_KEEP,
+            .passOp = VK_STENCIL_OP_KEEP,
+            .depthFailOp = VK_STENCIL_OP_KEEP,
+            .compareOp = VK_COMPARE_OP_ALWAYS,
+            .compareMask = 0xffU,
+            .writeMask = 0xffU,
+            .reference = 0U,
+         };
       }
       pipeline->graphics.primitive_restart =
          info->pInputAssemblyState && info->pInputAssemblyState->primitiveRestartEnable;
       bool dynamic_viewport = false, dynamic_scissor = false;
       if (info->pDynamicState) {
+         vk_get_dynamic_graphics_states(pipeline->graphics.dynamic_states,
+                                        info->pDynamicState,
+                                        &device->vk);
          for (unsigned j = 0; j < info->pDynamicState->dynamicStateCount; j++) {
             VkDynamicState state = info->pDynamicState->pDynamicStates[j];
             dynamic_viewport |= state == VK_DYNAMIC_STATE_VIEWPORT ||
@@ -2513,15 +2599,23 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       if (info->pViewportState) {
          if (!dynamic_viewport && info->pViewportState->viewportCount > 0U &&
              info->pViewportState->pViewports) {
+            const uint32_t vp_count =
+               MIN2(info->pViewportState->viewportCount, PVR_VOLCANIC_MAX_VIEWPORTS);
             pipeline->graphics.has_static_viewport = true;
-            pipeline->graphics.static_viewport =
-               info->pViewportState->pViewports[0];
+            pipeline->graphics.static_viewport_count = vp_count;
+            memcpy(pipeline->graphics.static_viewports,
+                   info->pViewportState->pViewports,
+                   vp_count * sizeof(VkViewport));
          }
          if (!dynamic_scissor && info->pViewportState->scissorCount > 0U &&
              info->pViewportState->pScissors) {
+            const uint32_t sc_count =
+               MIN2(info->pViewportState->scissorCount, PVR_VOLCANIC_MAX_VIEWPORTS);
             pipeline->graphics.has_static_scissor = true;
-            pipeline->graphics.static_scissor =
-               info->pViewportState->pScissors[0];
+            pipeline->graphics.static_scissor_count = sc_count;
+            memcpy(pipeline->graphics.static_scissors,
+                   info->pViewportState->pScissors,
+                   sc_count * sizeof(VkRect2D));
          }
       }
 
@@ -2607,8 +2701,16 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
 
       nir_shader *vs_nir = NULL;
       nir_shader *fs_nir = NULL;
-      pco_data vs_data = { 0 };
-      pco_data fs_data = { 0 };
+      pco_data vs_data = {
+         .common = {
+            .robust_buffer_access = device->vk.enabled_features.robustBufferAccess,
+         },
+      };
+      pco_data fs_data = {
+         .common = {
+            .robust_buffer_access = device->vk.enabled_features.robustBufferAccess,
+         },
+      };
 
       for (uint32_t s = 0; s < info->stageCount; s++) {
          const VkPipelineShaderStageCreateInfo *stage_info = &info->pStages[s];

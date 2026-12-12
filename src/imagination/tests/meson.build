@@ -72,6 +72,31 @@ test(
   suite : ['imagination'],
 )
 
+pvr_volcanic_dxvk_zink_test = executable(
+  'pvr_volcanic_dxvk_zink_test',
+  [
+    files('pvr_volcanic_dxvk_zink_test.c'),
+    files('../vulkan/volcanic/pvr_volcanic_csb.c'),
+    files('../vulkan/volcanic/pvr_volcanic_formats.c'),
+  ],
+  include_directories : [
+    include_directories('../vulkan'),
+    include_directories('../vulkan/winsys'),
+    inc_imagination,
+    inc_include,
+    inc_src,
+  ],
+  link_with : [libpowervr_common],
+  dependencies : [dep_csbgen, idep_mesautil, idep_vulkan_runtime_headers, idep_vulkan_util],
+  c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
+)
+
+test(
+  'pvr_volcanic_dxvk_zink',
+  pvr_volcanic_dxvk_zink_test,
+  suite : ['imagination'],
+)
+
 pvr_volcanic_compiler_test = executable(
   'pvr_volcanic_compiler_test',
   files('pvr_volcanic_compiler_test.c'),
@@ -231,4 +256,30 @@ if with_imagination_vk and with_tools.contains('drm-shim')
       suite : ['imagination', 'drm-shim'],
     )
   endforeach
+
+  vk_volcanic_dxvk_zink_smoke = executable(
+    'vk_volcanic_dxvk_zink_smoke',
+    files('vk_volcanic_dxvk_zink_smoke.c'),
+    include_directories : [
+      inc_include,
+      inc_src,
+    ],
+    dependencies : [dep_dl],
+    c_args : [imagination_c_args, no_override_init_args],
+  )
+
+  test(
+    'vk_volcanic_dxvk_zink_smoke',
+    vk_volcanic_dxvk_zink_smoke,
+    args : ['--require-binary'],
+    depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+    env : {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+    },
+    suite : ['imagination', 'drm-shim'],
+  )
 endif
