@@ -36,8 +36,8 @@ test_volcanic_dxvk_limits_and_ppp(void)
 {
    check_true(PVR_VOLCANIC_MAX_VIEWPORTS == 16U,
               "PVR_VOLCANIC_MAX_VIEWPORTS must equal 16");
-   check_true(PVR_VOLCANIC_MAX_PPP_DWORDS == 113U,
-              "PVR_VOLCANIC_MAX_PPP_DWORDS must accommodate 16 viewports");
+   check_true(PVR_VOLCANIC_MAX_PPP_DWORDS == 115U,
+              "PVR_VOLCANIC_MAX_PPP_DWORDS must accommodate 16 viewports and two-sided stencil");
    check_true(VOLCANIC_MAX_COMPUTE_WORKGROUP_INVOCATIONS == 1024U,
               "VOLCANIC_MAX_COMPUTE_WORKGROUP_INVOCATIONS must equal 1024");
    check_true(PVR_VOLCANIC_MAX_COMPUTE_WORKGROUP_INVOCATIONS == 1024U,
@@ -109,6 +109,86 @@ test_volcanic_dxvk_limits_and_ppp(void)
 }
 
 static void
+test_volcanic_two_sided_stencil_ppp(void)
+{
+   struct pvr_volcanic_ppp_state_info info = {
+      .fsr_width_log2 = VOLCANIC_TA_FSR_SIZE_4PX,
+      .fsr_height_log2 = VOLCANIC_TA_FSR_SIZE_4PX,
+      .region_clip_right = 15U,
+      .region_clip_bottom = 15U,
+      .vtxsize = 4U,
+      .viewport_count = PVR_VOLCANIC_MAX_VIEWPORTS,
+      .two_sided = true,
+      .stencil_test_enable = true,
+      .stencil_ref = 0xAAU,
+      .stencil_front = {
+         .cmp_mode = VOLCANIC_TA_CMPMODE_ALWAYS,
+         .sfail_op = VOLCANIC_TA_ISPB_STENCILOP_KEEP,
+         .dpfail_op = VOLCANIC_TA_ISPB_STENCILOP_KEEP,
+         .dppass_op = VOLCANIC_TA_ISPB_STENCILOP_REPLACE,
+         .compare_mask = 0xffU,
+         .write_mask = 0xffU,
+      },
+      .stencil_back_ref = 0x55U,
+      .stencil_back = {
+         .cmp_mode = VOLCANIC_TA_CMPMODE_EQUAL,
+         .sfail_op = VOLCANIC_TA_ISPB_STENCILOP_ZERO,
+         .dpfail_op = VOLCANIC_TA_ISPB_STENCILOP_INVERT,
+         .dppass_op = VOLCANIC_TA_ISPB_STENCILOP_INCREMENT,
+         .compare_mask = 0x0fU,
+         .write_mask = 0xf0U,
+      },
+      .pds_data_addr = PVR_DEV_ADDR(0x1000U),
+      .winding_ccw = true,
+      .cullmode = VOLCANIC_TA_CULLMODE_NO_CULLING,
+   };
+   for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_VIEWPORTS; i++) {
+      info.viewports[i][0] = 32.0f;
+      info.viewports[i][1] = 32.0f;
+      info.viewports[i][2] = 32.0f;
+      info.viewports[i][3] = 32.0f;
+      info.viewports[i][5] = 1.0f;
+   }
+
+   uint32_t words[PVR_VOLCANIC_MAX_PPP_DWORDS] = { 0 };
+   uint32_t dwords = pvr_volcanic_pack_ppp_state(&info, words, ARRAY_SIZE(words));
+   check_true(dwords == PVR_VOLCANIC_MAX_PPP_DWORDS,
+              "16-VP two-sided stencil + pds_data uses max 115 PPP dwords");
+
+   struct VOLCANIC_TA_STATE_HEADER hdr = pvr_csb_unpack(&words[0], TA_STATE_HEADER);
+   struct VOLCANIC_TA_STATE_ISPCTL ctl = pvr_csb_unpack(&words[1], TA_STATE_ISPCTL);
+   struct VOLCANIC_TA_STATE_ISPA fa = pvr_csb_unpack(&words[2], TA_STATE_ISPA);
+   struct VOLCANIC_TA_STATE_ISPB fb = pvr_csb_unpack(&words[3], TA_STATE_ISPB);
+   struct VOLCANIC_TA_STATE_ISPA ba = pvr_csb_unpack(&words[4], TA_STATE_ISPA);
+   struct VOLCANIC_TA_STATE_ISPB bb = pvr_csb_unpack(&words[5], TA_STATE_ISPB);
+   check_true(hdr.pres_ispctl_fa && hdr.pres_ispctl_fb &&
+              hdr.pres_ispctl_ba && hdr.pres_ispctl_bb,
+              "two-sided stencil sets fa/fb/ba/bb header bits");
+   check_true(ctl.two_sided && ctl.bpres,
+              "two-sided stencil sets ISPCTL.two_sided and bpres");
+   check_true(fa.sref == 0xAAU && fb.scmpmask == 0xffU && fb.swmask == 0xffU &&
+              fb.sop3 == VOLCANIC_TA_ISPB_STENCILOP_REPLACE,
+              "front stencil ISPA/ISPB fields mismatch");
+   check_true(ba.sref == 0x55U && bb.scmpmode == VOLCANIC_TA_CMPMODE_EQUAL &&
+              bb.sop1 == VOLCANIC_TA_ISPB_STENCILOP_ZERO &&
+              bb.sop2 == VOLCANIC_TA_ISPB_STENCILOP_INVERT &&
+              bb.sop3 == VOLCANIC_TA_ISPB_STENCILOP_INCREMENT &&
+              bb.scmpmask == 0x0fU && bb.swmask == 0xf0U,
+              "back stencil ISPA/ISPB fields mismatch");
+
+   /* Single-VP two-sided without stencil emits ISPA_B without ISPB_F/ISPB_B. */
+   info.viewport_count = 1U;
+   info.stencil_test_enable = false;
+   info.pds_data_addr = PVR_DEV_ADDR(0U);
+   dwords = pvr_volcanic_pack_ppp_state(&info, words, ARRAY_SIZE(words));
+   check_true(dwords == 22U,
+              "two_sided without stencil or pds_data packs 22 dwords");
+   hdr = pvr_csb_unpack(&words[0], TA_STATE_HEADER);
+   check_true(hdr.pres_ispctl_ba && !hdr.pres_ispctl_fb && !hdr.pres_ispctl_bb,
+              "two_sided without stencil omits fb/bb words");
+}
+
+static void
 test_volcanic_dxvk_formats(void)
 {
    static const struct {
@@ -171,7 +251,8 @@ int
 main(void)
 {
    test_volcanic_dxvk_limits_and_ppp();
+   test_volcanic_two_sided_stencil_ppp();
    test_volcanic_dxvk_formats();
-   printf("PASS: pvr_volcanic_dxvk_zink (16-VP PPP/stencil, BC1-7/4444/vertex formats, 1024-thread limits)\n");
+   printf("PASS: pvr_volcanic_dxvk_zink (16-VP two-sided PPP/stencil, BC1-7/4444/vertex formats, 1024-thread limits)\n");
    return 0;
 }

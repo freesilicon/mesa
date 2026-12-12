@@ -144,6 +144,7 @@ struct pvr_volcanic_pipeline {
          VkCompareOp depth_compare_op;
          bool stencil_test_enable;
          VkStencilOpState stencil_front;
+         VkStencilOpState stencil_back;
          bool has_static_viewport;
          uint32_t static_viewport_count;
          VkViewport static_viewports[PVR_VOLCANIC_MAX_VIEWPORTS];
@@ -252,6 +253,9 @@ struct pvr_volcanic_pipeline {
          /* fs.meta shared-register range (from fs_data.fs.meta). */
          uint32_t fs_meta_start;
          uint32_t fs_meta_count;
+         /* gl_FrontFacing op shared register (from sys_vals[FRONT_FACE]). */
+         uint32_t fs_front_face_op_start;
+         uint32_t fs_front_face_op_count;
          /* Per-stage scratch memory info (from sdata->common.scratch{,_info}). */
          uint32_t fs_scratch_size;
          uint32_t fs_scratch_start;

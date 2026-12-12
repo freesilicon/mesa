@@ -1573,18 +1573,22 @@ uint32_t pvr_volcanic_pack_ppp_state(
    uint32_t idx = 0U;
    const bool has_pds_data = info->pds_data_addr.addr != 0U;
    const bool stencil = info->stencil_test_enable;
+   const bool two_sided = info->two_sided;
+   const uint32_t two_sided_dwords = two_sided ? (stencil ? 2U : 1U) : 0U;
    const uint32_t vp_count =
       CLAMP(info->viewport_count ? info->viewport_count : 1U,
             1U, PVR_VOLCANIC_MAX_VIEWPORTS);
    const uint32_t ppp_dword_count =
       (has_pds_data ? 23U : 22U) + (vp_count - 1U) * VOLCANIC_TA_STATE_VIEWPORT_length -
-      (stencil ? 0U : 1U) - (info->omit_stream_out_program ? 2U : 0U);
+      (stencil ? 0U : 1U) + two_sided_dwords - (info->omit_stream_out_program ? 2U : 0U);
    assert(dword_capacity >= ppp_dword_count);
 
    pvr_csb_pack (&dwords_out[idx++], TA_STATE_HEADER, hdr) {
       hdr.pres_ispctl = true;
       hdr.pres_ispctl_fa = true;
       hdr.pres_ispctl_fb = stencil;
+      hdr.pres_ispctl_ba = two_sided;
+      hdr.pres_ispctl_bb = two_sided && stencil;
       hdr.pres_pds_data_addr = has_pds_data;
       hdr.pres_pds_shader_table_fsr = true;
       hdr.pres_region_clip = true;
@@ -1630,6 +1634,29 @@ uint32_t pvr_volcanic_pack_ppp_state(
          ispb.sop3 = info->stencil_front.dppass_op;
          ispb.scmpmask = info->stencil_front.compare_mask;
          ispb.swmask = info->stencil_front.write_mask;
+      }
+   }
+
+   if (two_sided) {
+      pvr_csb_pack (&dwords_out[idx++], TA_STATE_ISPA, ispa) {
+         ispa.objtype = info->objtype;
+         ispa.passtype = info->passtype;
+         ispa.tagwritedisable = info->tag_write_disable;
+         ispa.dwritedisable = info->depth_write_disable;
+         ispa.dcmpmode = info->depth_cmp_mode;
+         ispa.pointlinewidth = info->point_line_width;
+         ispa.sref = info->stencil_back_ref;
+      }
+
+      if (stencil) {
+         pvr_csb_pack (&dwords_out[idx++], TA_STATE_ISPB, ispb) {
+            ispb.scmpmode = info->stencil_back.cmp_mode;
+            ispb.sop1 = info->stencil_back.sfail_op;
+            ispb.sop2 = info->stencil_back.dpfail_op;
+            ispb.sop3 = info->stencil_back.dppass_op;
+            ispb.scmpmask = info->stencil_back.compare_mask;
+            ispb.swmask = info->stencil_back.write_mask;
+         }
       }
    }
 

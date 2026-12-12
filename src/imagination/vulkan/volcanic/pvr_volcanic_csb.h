@@ -230,7 +230,7 @@ struct pvr_volcanic_dce_indexed_draw_data {
 };
 
 #define PVR_VOLCANIC_MAX_VIEWPORTS 16U
-#define PVR_VOLCANIC_MAX_PPP_DWORDS 113U
+#define PVR_VOLCANIC_MAX_PPP_DWORDS 115U
 
 struct pvr_volcanic_ppp_stencil_info {
    uint32_t cmp_mode;
@@ -300,6 +300,8 @@ struct pvr_volcanic_ppp_state_info {
    uint32_t point_line_width;
    uint32_t stencil_ref;
    struct pvr_volcanic_ppp_stencil_info stencil_front;
+   uint32_t stencil_back_ref;
+   struct pvr_volcanic_ppp_stencil_info stencil_back;
    pvr_dev_addr_t pds_data_addr;
    uint32_t shader_table_index;
    bool coeff_prog_present;

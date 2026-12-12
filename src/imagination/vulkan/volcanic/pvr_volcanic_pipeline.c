@@ -1132,6 +1132,14 @@ static void pvr_volcanic_setup_fragment_data(pco_data *data,
    if (data->common.coeffs)
       data->common.coeffs = MAX2(data->common.coeffs, first_varying + exports * 3U);
 
+   if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE)) {
+      data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE] = (pco_range){
+         .start = data->common.shareds,
+         .count = 1U,
+      };
+      data->common.shareds += 1U;
+   }
+
    /* Allocate fs.meta shared register whenever ISP feedback, meta flags,
     * gl_FragCoord/VARYING_BIT_POS, or sample queries read fs_is_single_sampled_meta.
     */
@@ -2565,12 +2573,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
          pipeline->graphics.stencil_test_enable = ds->stencilTestEnable == VK_TRUE;
          pipeline->graphics.stencil_front = ds->front;
+         pipeline->graphics.stencil_back = ds->back;
       } else {
-         pipeline->graphics.depth_test_enable = false;
-         pipeline->graphics.depth_write_enable = false;
-         pipeline->graphics.depth_compare_op = VK_COMPARE_OP_ALWAYS;
-         pipeline->graphics.stencil_test_enable = false;
-         pipeline->graphics.stencil_front = (VkStencilOpState){
+         const VkStencilOpState default_stencil = {
             .failOp = VK_STENCIL_OP_KEEP,
             .passOp = VK_STENCIL_OP_KEEP,
             .depthFailOp = VK_STENCIL_OP_KEEP,
@@ -2579,6 +2584,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             .writeMask = 0xffU,
             .reference = 0U,
          };
+         pipeline->graphics.depth_test_enable = false;
+         pipeline->graphics.depth_write_enable = false;
+         pipeline->graphics.depth_compare_op = VK_COMPARE_OP_ALWAYS;
+         pipeline->graphics.stencil_test_enable = false;
+         pipeline->graphics.stencil_front = default_stencil;
+         pipeline->graphics.stencil_back = default_stencil;
       }
       pipeline->graphics.primitive_restart =
          info->pInputAssemblyState && info->pInputAssemblyState->primitiveRestartEnable;
@@ -2887,6 +2898,10 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_blend_consts_needed = sdata->fs.blend_consts_needed;
          pipeline->graphics.fs_meta_start = sdata->fs.meta.start;
          pipeline->graphics.fs_meta_count = sdata->fs.meta.count;
+         pipeline->graphics.fs_front_face_op_start =
+            sdata->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].start;
+         pipeline->graphics.fs_front_face_op_count =
+            sdata->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count;
          pipeline->graphics.fs_scratch_size = sdata->common.scratch;
          pipeline->graphics.fs_scratch_start = sdata->common.scratch_info.start;
          pipeline->graphics.fs_scratch_count = sdata->common.scratch_info.count;
