@@ -171,6 +171,30 @@ void PVR_PER_ARCH(CmdClearColorImage)(VkCommandBuffer commandBuffer,
    }
 }
 
+void PVR_PER_ARCH(CmdClearDepthStencilImage)(
+   VkCommandBuffer commandBuffer,
+   VkImage image,
+   VkImageLayout imageLayout,
+   const VkClearDepthStencilValue *pDepthStencil,
+   uint32_t rangeCount,
+   const VkImageSubresourceRange *pRanges)
+{
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   (void)imageLayout;
+   if (!image || !pDepthStencil || rangeCount == 0U)
+      return;
+   for (uint32_t i = 0U; i < rangeCount; i++) {
+      struct pvr_volcanic_transfer_op *op =
+         pvr_volcanic_transfer_op_begin(cmd_buffer);
+      if (!op)
+         return;
+      op->kind = PVR_VOLCANIC_TRANSFER_OP_CLEAR_DEPTH_STENCIL_IMAGE;
+      op->dst_image = image;
+      op->clear_ds = *pDepthStencil;
+      op->clear_range = pRanges[i];
+   }
+}
+
 void pvr_volcanic_record_fill_buffer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                      VkBuffer dstBuffer,
                                      VkDeviceSize dstOffset,
@@ -297,6 +321,10 @@ static VkResult transfer_unmap(const struct transfer_map *map, bool write)
       sync = ops->buffer_cpu_sync(map->bo, false, !write, write);
 
    VkResult result = ops->buffer_unmap(map->bo, false);
+#if defined(__aarch64__)
+   if (write)
+      __asm__ volatile("dsb ish" ::: "memory");
+#endif
    return sync != VK_SUCCESS ? sync : result;
 }
 
@@ -643,6 +671,44 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
    return VK_SUCCESS;
 }
 
+static VkResult fill_image_range(const struct transfer_map *dst,
+                               const VkImageSubresourceRange *range,
+                               VkImageAspectFlags aspect_mask,
+                               const uint8_t *pixel_bytes,
+                               bool *modified_out)
+{
+   const struct vk_image *image = &dst->image->vk;
+   uint32_t levels =
+      bounded_count(range->baseMipLevel, range->levelCount, image->mip_levels);
+   uint32_t layers = bounded_count(range->baseArrayLayer,
+                                   range->layerCount,
+                                   image->array_layers);
+   for (uint32_t m = 0; layers && m < levels; m++) {
+      VkImageSubresourceLayers sub = { aspect_mask,
+                                       range->baseMipLevel + m,
+                                       range->baseArrayLayer,
+                                       layers };
+      struct transfer_surface s;
+      if (!image_surface(dst, &sub, &s))
+         return VK_ERROR_UNKNOWN;
+      uint8_t *base = s.base;
+      for (unsigned sample = 0; sample < image->samples; ++sample) {
+         s.base = base + sample * s.sample_pitch;
+         for (uint32_t l = 0; l < layers; l++)
+            for (uint32_t z = 0; z < s.extent.depth; z++)
+               for (uint32_t y = 0; y < s.extent.height; y++)
+                  for (uint32_t x = 0; x < s.extent.width; x++) {
+                     if (modified_out)
+                        *modified_out = true;
+                     memcpy(surface_ptr(&s, l, z, y, x),
+                            pixel_bytes + s.component_offset,
+                            s.copy_bytes);
+                  }
+      }
+   }
+   return VK_SUCCESS;
+}
+
 static VkResult exec_clear(const struct pvr_volcanic_transfer_op *op,
                            const struct transfer_map *dst,
                            bool *modified_out)
@@ -650,7 +716,7 @@ static VkResult exec_clear(const struct pvr_volcanic_transfer_op *op,
    const struct vk_image *image = &dst->image->vk;
    enum pipe_format fmt = vk_format_to_pipe_format(image->format);
    const VkImageSubresourceRange *range = &op->clear_range;
-   alignas(16) uint8_t pixel_bytes[16];
+   alignas(16) uint8_t pixel_bytes[16] = { 0 };
    if (fmt == PIPE_FORMAT_NONE ||
        range->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
        image->aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
@@ -668,33 +734,50 @@ static VkResult exec_clear(const struct pvr_volcanic_transfer_op *op,
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    util_format_pack_rgba(fmt, pixel_bytes, &op->clear_color, 1);
 
-   uint32_t levels =
-      bounded_count(range->baseMipLevel, range->levelCount, image->mip_levels);
-   uint32_t layers = bounded_count(range->baseArrayLayer,
-                                   range->layerCount,
-                                   image->array_layers);
-   for (uint32_t m = 0; layers && m < levels; m++) {
-      VkImageSubresourceLayers sub = { range->aspectMask,
-                                       range->baseMipLevel + m,
-                                       range->baseArrayLayer,
-                                       layers };
-      struct transfer_surface s;
-      if (!image_surface(dst, &sub, &s))
-         return VK_ERROR_UNKNOWN;
-      uint8_t *base = s.base;
-      for (unsigned sample = 0; sample < image->samples; ++sample) {
-         s.base = base + sample * s.sample_pitch;
-         for (uint32_t l = 0; l < layers; l++)
-            for (uint32_t z = 0; z < s.extent.depth; z++)
-               for (uint32_t y = 0; y < s.extent.height; y++)
-                  for (uint32_t x = 0; x < s.extent.width; x++) {
-                     if (modified_out)
-                        *modified_out = true;
-                     memcpy(surface_ptr(&s, l, z, y, x), pixel_bytes, s.bytes);
-                  }
-      }
+   return fill_image_range(dst, range, range->aspectMask, pixel_bytes, modified_out);
+}
+
+static VkResult exec_clear_ds(const struct pvr_volcanic_transfer_op *op,
+                              const struct transfer_map *dst,
+                              bool *modified_out)
+{
+   const struct vk_image *image = &dst->image->vk;
+   enum pipe_format fmt = vk_format_to_pipe_format(image->format);
+   const VkImageSubresourceRange *range = &op->clear_range;
+   const VkImageAspectFlags ds_aspects =
+      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   VkImageAspectFlags clear_aspects = range->aspectMask & image->aspects;
+   alignas(16) uint8_t pixel_bytes[16] = { 0 };
+
+   if (!clear_aspects)
+      return VK_SUCCESS;
+
+   if (fmt == PIPE_FORMAT_NONE || (image->aspects & ~ds_aspects) != 0 ||
+       (range->aspectMask & ~ds_aspects) != 0 ||
+       util_format_is_compressed(fmt) ||
+       vk_format_get_blockwidth(image->format) != 1 ||
+       vk_format_get_blockheight(image->format) != 1 ||
+       !vk_format_get_blocksize(image->format) ||
+       vk_format_get_blocksize(image->format) > sizeof(pixel_bytes))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   const struct util_format_pack_description *pack =
+      util_format_pack_description(fmt);
+   if ((clear_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) && !pack->pack_z_float)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if ((clear_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) && !pack->pack_s_8uint)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   if (clear_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+      float z = op->clear_ds.depth;
+      util_format_pack_z_float(fmt, pixel_bytes, &z, 1);
    }
-   return VK_SUCCESS;
+   if (clear_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+      uint8_t s = (uint8_t)op->clear_ds.stencil;
+      util_format_pack_s_8uint(fmt, pixel_bytes, &s, 1);
+   }
+
+   return fill_image_range(dst, range, clear_aspects, pixel_bytes, modified_out);
 }
 
 struct blit_axis {
@@ -919,6 +1002,8 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
       return exec_buffer_image_copy(&op->buffer_image_region, dst, src, false, modified_out);
    case PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE:
       return exec_clear(op, dst, modified_out);
+   case PVR_VOLCANIC_TRANSFER_OP_CLEAR_DEPTH_STENCIL_IMAGE:
+      return exec_clear_ds(op, dst, modified_out);
    case PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER:
       if (!range_fits(op->fill_offset, op->fill_size, dst->size) ||
           op->fill_size % 4)

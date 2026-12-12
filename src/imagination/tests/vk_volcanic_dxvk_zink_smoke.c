@@ -609,6 +609,14 @@ struct vk_ctx {
    PFN_vkCmdSetPolygonModeEXT CmdSetPolygonModeEXT;
    PFN_vkCmdSetDepthClampEnableEXT CmdSetDepthClampEnableEXT;
    PFN_vkCmdSetDepthClipEnableEXT CmdSetDepthClipEnableEXT;
+   PFN_vkCmdClearDepthStencilImage CmdClearDepthStencilImage;
+   PFN_vkCreateQueryPool CreateQueryPool;
+   PFN_vkDestroyQueryPool DestroyQueryPool;
+   PFN_vkGetQueryPoolResults GetQueryPoolResults;
+   PFN_vkCmdResetQueryPool CmdResetQueryPool;
+   PFN_vkCmdCopyQueryPoolResults CmdCopyQueryPoolResults;
+   PFN_vkCmdWriteTimestamp CmdWriteTimestamp;
+   PFN_vkCmdWriteTimestamp2 CmdWriteTimestamp2KHR;
 };
 
 static uint32_t
@@ -1412,6 +1420,15 @@ main(int argc, char **argv)
               "maxComputeWorkGroupInvocations==1024");
    CHECK_TRUE(p2.properties.limits.maxFragmentDualSrcAttachments == 1U,
               "maxFragmentDualSrcAttachments==1");
+   CHECK_TRUE(p2.properties.limits.timestampComputeAndGraphics == VK_TRUE,
+              "timestampComputeAndGraphics");
+   CHECK_TRUE(p2.properties.limits.timestampPeriod == 1.0f,
+              "timestampPeriod==1.0");
+   uint32_t qf_cnt = 1U;
+   VkQueueFamilyProperties qf_props = { 0 };
+   p_GetPhysicalDeviceQueueFamilyProperties(c.pdev, &qf_cnt, &qf_props);
+   CHECK_TRUE(qf_cnt >= 1U && qf_props.timestampValidBits == 64U,
+              "timestampValidBits==64");
 
    /* Format probe: BC1-5, optional BC7, ETC2, 4444, R32G32B32_SFLOAT uniform texel buffer. */
    VkFormatProperties2 fp2 = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2 };
@@ -1445,6 +1462,7 @@ main(int argc, char **argv)
 
    const char *exts[] = {
       VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME,
+      VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
       VK_EXT_4444_FORMATS_EXTENSION_NAME,
       VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
       VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
@@ -1472,8 +1490,13 @@ main(int argc, char **argv)
       .drawIndirectFirstInstance = VK_TRUE,
       .robustBufferAccess = VK_TRUE,
    };
+   VkPhysicalDeviceSynchronization2Features en_sync2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+      .synchronization2 = VK_TRUE,
+   };
    VkPhysicalDeviceRobustness2FeaturesEXT en_rob2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+      .pNext = &en_sync2,
       .robustBufferAccess2 = VK_TRUE,
    };
    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT en_eds3 = {
@@ -1582,6 +1605,16 @@ main(int argc, char **argv)
    L_DEV(CmdPipelineBarrier);
    L_DEV(CmdCopyBufferToImage);
    L_DEV(CmdCopyImageToBuffer);
+   L_DEV(CmdClearDepthStencilImage);
+   L_DEV(CreateQueryPool);
+   L_DEV(DestroyQueryPool);
+   L_DEV(GetQueryPoolResults);
+   L_DEV(CmdResetQueryPool);
+   L_DEV(CmdCopyQueryPoolResults);
+   L_DEV(CmdWriteTimestamp);
+   c.CmdWriteTimestamp2KHR = (PFN_vkCmdWriteTimestamp2)p_GetDeviceProcAddr(
+      c.dev, "vkCmdWriteTimestamp2KHR");
+   CHECK_TRUE(c.CmdWriteTimestamp2KHR != NULL, "missing vkCmdWriteTimestamp2KHR");
    c.CmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)p_GetDeviceProcAddr(
       c.dev, "vkCmdDrawIndirectCountKHR");
    CHECK_TRUE(c.CmdDrawIndirectCount != NULL, "missing vkCmdDrawIndirectCountKHR");
@@ -2828,6 +2861,371 @@ main(int argc, char **argv)
       c.DestroyShaderModule(c.dev, fs_red, NULL);
       c.DestroyShaderModule(c.dev, vs_lp, NULL);
       c.DestroyShaderModule(c.dev, vs_tris, NULL);
+   }
+
+   /* 9. CmdClearDepthStencilImage across formats, aspect isolation, mips/layers & 3D DS LOAD_OP_LOAD */
+   {
+      struct {
+         VkFormat fmt;
+         VkImageAspectFlags aspects;
+         uint32_t mips;
+         uint32_t layers;
+         uint32_t d_bytes;
+         uint32_t s_bytes;
+      } ds_cases[] = {
+         { VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1, 2, 0 },
+         { VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1, 4, 0 },
+         { VK_FORMAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT, 1, 1, 0, 1 },
+         { VK_FORMAT_D24_UNORM_S8_UINT,
+           VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 2, 2, 4, 1 },
+         { VK_FORMAT_D32_SFLOAT_S8_UINT,
+           VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1, 1, 4, 1 },
+      };
+
+      for (unsigned ci = 0U; ci < sizeof(ds_cases) / sizeof(ds_cases[0]); ci++) {
+         VkFormat fmt = ds_cases[ci].fmt;
+         VkImageAspectFlags aspects = ds_cases[ci].aspects;
+         uint32_t mips = ds_cases[ci].mips;
+         uint32_t layers = ds_cases[ci].layers;
+         const uint32_t w = 8U, h = 8U;
+
+         VkImageCreateInfo ici_ds = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = fmt,
+            .extent = { w, h, 1 },
+            .mipLevels = mips,
+            .arrayLayers = layers,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         };
+         VkImage ds_img;
+         CHECK_VK(c.CreateImage(c.dev, &ici_ds, NULL, &ds_img));
+         VkMemoryRequirements mreq;
+         c.GetImageMemoryRequirements(c.dev, ds_img, &mreq);
+         VkMemoryAllocateInfo mai_ds = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mreq.size,
+            .memoryTypeIndex = find_mem_type(&c, mreq.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+         };
+         VkDeviceMemory ds_mem;
+         CHECK_VK(c.AllocateMemory(c.dev, &mai_ds, NULL, &ds_mem));
+         CHECK_VK(c.BindImageMemory(c.dev, ds_img, ds_mem, 0));
+
+         VkBuffer rbuf;
+         VkDeviceMemory rmem;
+         create_buf(&c, 1024U, VK_BUFFER_USAGE_TRANSFER_DST_BIT, NULL, &rbuf, &rmem);
+
+         begin_cmd(&c);
+         VkImageMemoryBarrier ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .image = ds_img,
+            .subresourceRange = { aspects, 0, mips, 0, layers },
+         };
+         c.CmdPipelineBarrier(c.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
+                              1, &ib);
+
+         VkClearDepthStencilValue ds_val = { .depth = 0.25f, .stencil = 0x5AU };
+         VkImageSubresourceRange clr_rng = {
+            aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS
+         };
+         c.CmdClearDepthStencilImage(c.cmd, ds_img,
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     &ds_val, 1, &clr_rng);
+
+         /* For packed depth/stencil, test aspect-isolated partial clears preserve the other aspect. */
+         if (aspects == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+            VkClearDepthStencilValue d_only = { .depth = 0.75f, .stencil = 0x11U };
+            VkImageSubresourceRange rng_d = {
+               VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1
+            };
+            c.CmdClearDepthStencilImage(c.cmd, ds_img,
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        &d_only, 1, &rng_d);
+
+            VkClearDepthStencilValue s_only = { .depth = 0.1f, .stencil = 0xA5U };
+            VkImageSubresourceRange rng_s = {
+               VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1
+            };
+            c.CmdClearDepthStencilImage(c.cmd, ds_img,
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        &s_only, 1, &rng_s);
+         }
+
+         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+         ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+         ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+         ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+         c.CmdPipelineBarrier(c.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
+                              1, &ib);
+
+         if (ds_cases[ci].d_bytes) {
+            VkBufferImageCopy bic_d = {
+               .bufferOffset = 0,
+               .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
+               .imageExtent = { w, h, 1 },
+            };
+            c.CmdCopyImageToBuffer(c.cmd, ds_img,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   rbuf, 1, &bic_d);
+            if (mips > 1 && layers > 1) {
+               VkBufferImageCopy bic_d2 = {
+                  .bufferOffset = 512,
+                  .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1, 1 },
+                  .imageExtent = { w >> 1, h >> 1, 1 },
+               };
+               c.CmdCopyImageToBuffer(c.cmd, ds_img,
+                                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      rbuf, 1, &bic_d2);
+            }
+         }
+         if (ds_cases[ci].s_bytes) {
+            VkBufferImageCopy bic_s = {
+               .bufferOffset = 256,
+               .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 },
+               .imageExtent = { w, h, 1 },
+            };
+            c.CmdCopyImageToBuffer(c.cmd, ds_img,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   rbuf, 1, &bic_s);
+         }
+         submit_wait(&c);
+
+         uint8_t *rp = NULL;
+         CHECK_VK(c.MapMemory(c.dev, rmem, 0, 1024U, 0, (void **)&rp));
+         const char *cpu_xfer_env = getenv("PVR_VOLCANIC_CPU_TRANSFER");
+         const bool check_ds_bytes =
+            verify_pixels || (cpu_xfer_env && atoi(cpu_xfer_env) > 0);
+         if (check_ds_bytes) {
+            if (fmt == VK_FORMAT_D16_UNORM) {
+               uint16_t z16;
+               memcpy(&z16, rp, 2);
+               CHECK_TRUE(z16 >= 0x3FFFU && z16 <= 0x4001U, "D16_UNORM clear 0.25");
+            } else if (fmt == VK_FORMAT_D32_SFLOAT) {
+               float zf;
+               memcpy(&zf, rp, 4);
+               CHECK_TRUE(fabsf(zf - 0.25f) < 1e-6f, "D32_SFLOAT clear 0.25");
+            } else if (fmt == VK_FORMAT_S8_UINT) {
+               CHECK_TRUE(rp[256] == 0x5AU && rp[256 + 63] == 0x5AU,
+                          "S8_UINT clear 0x5A");
+            } else if (fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
+               uint32_t z24 = (uint32_t)rp[0] | ((uint32_t)rp[1] << 8) |
+                              ((uint32_t)rp[2] << 16);
+               uint32_t z24_m1 = (uint32_t)rp[512] | ((uint32_t)rp[513] << 8) |
+                                 ((uint32_t)rp[514] << 16);
+               CHECK_TRUE(abs((int)z24 - (int)0xC00000) <= 2,
+                          "D24_S8 mip0 depth 0.75 preserved across stencil clear");
+               CHECK_TRUE(rp[256] == 0xA5U && rp[256 + 63] == 0xA5U,
+                          "D24_S8 mip0 stencil 0xA5 preserved");
+               CHECK_TRUE(abs((int)z24_m1 - (int)0x400000) <= 2,
+                          "D24_S8 mip1 layer1 depth 0.25");
+            } else if (fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+               float zf;
+               memcpy(&zf, rp, 4);
+               CHECK_TRUE(fabsf(zf - 0.75f) < 1e-6f,
+                          "D32_S8 depth 0.75 preserved across stencil clear");
+               CHECK_TRUE(rp[256] == 0xA5U && rp[256 + 63] == 0xA5U,
+                          "D32_S8 stencil 0xA5 preserved");
+            }
+         }
+         c.UnmapMemory(c.dev, rmem);
+         c.DestroyBuffer(c.dev, rbuf, NULL);
+         c.FreeMemory(c.dev, rmem, NULL);
+         c.DestroyImage(c.dev, ds_img, NULL);
+         c.FreeMemory(c.dev, ds_mem, NULL);
+      }
+
+      /* 64x64 OPTIMAL (twiddled) D24_UNORM_S8_UINT sub-region roundtrip. */
+      {
+         const uint32_t w = 64U, h = 64U;
+         VkImageCreateInfo ici_tw = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_D24_UNORM_S8_UINT,
+            .extent = { w, h, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         };
+         VkImage tw_img;
+         CHECK_VK(c.CreateImage(c.dev, &ici_tw, NULL, &tw_img));
+         VkMemoryRequirements mreq;
+         c.GetImageMemoryRequirements(c.dev, tw_img, &mreq);
+         VkMemoryAllocateInfo mai_tw = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mreq.size,
+            .memoryTypeIndex = find_mem_type(&c, mreq.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+         };
+         VkDeviceMemory tw_mem;
+         CHECK_VK(c.AllocateMemory(c.dev, &mai_tw, NULL, &tw_mem));
+         CHECK_VK(c.BindImageMemory(c.dev, tw_img, tw_mem, 0));
+
+         VkBuffer tbuf;
+         VkDeviceMemory tmem;
+         create_buf(&c, 512U, VK_BUFFER_USAGE_TRANSFER_DST_BIT, NULL, &tbuf, &tmem);
+
+         begin_cmd(&c);
+         VkImageMemoryBarrier ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .image = tw_img,
+            .subresourceRange = {
+               VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1
+            },
+         };
+         c.CmdPipelineBarrier(c.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
+                              1, &ib);
+         VkClearDepthStencilValue clr_tw = { .depth = 0.25f, .stencil = 0x3CU };
+         VkImageSubresourceRange rng_tw = {
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1
+         };
+         c.CmdClearDepthStencilImage(c.cmd, tw_img,
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     &clr_tw, 1, &rng_tw);
+         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+         ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+         ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+         ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+         c.CmdPipelineBarrier(c.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
+                              1, &ib);
+
+         VkBufferImageCopy bic_d = {
+            .bufferOffset = 0U,
+            .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
+            .imageOffset = { 17, 29, 0 },
+            .imageExtent = { 4, 4, 1 },
+         };
+         VkBufferImageCopy bic_s = {
+            .bufferOffset = 256U,
+            .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 },
+            .imageOffset = { 17, 29, 0 },
+            .imageExtent = { 4, 4, 1 },
+         };
+         c.CmdCopyImageToBuffer(c.cmd, tw_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                tbuf, 1, &bic_d);
+         c.CmdCopyImageToBuffer(c.cmd, tw_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                tbuf, 1, &bic_s);
+         submit_wait(&c);
+
+         const char *cpu_xfer_env = getenv("PVR_VOLCANIC_CPU_TRANSFER");
+         if (verify_pixels || (cpu_xfer_env && atoi(cpu_xfer_env) > 0)) {
+            uint8_t *tp = NULL;
+            CHECK_VK(c.MapMemory(c.dev, tmem, 0, 512U, 0, (void **)&tp));
+            uint32_t z24 = (uint32_t)tp[0] | ((uint32_t)tp[1] << 8) |
+                           ((uint32_t)tp[2] << 16);
+            CHECK_TRUE(abs((int)z24 - (int)0x400000) <= 2,
+                       "64x64 twiddled D24_S8 depth 0.25");
+            CHECK_TRUE(tp[256] == 0x3CU && tp[256 + 15] == 0x3CU,
+                       "64x64 twiddled D24_S8 stencil 0x3C");
+            c.UnmapMemory(c.dev, tmem);
+         }
+         c.DestroyBuffer(c.dev, tbuf, NULL);
+         c.FreeMemory(c.dev, tmem, NULL);
+         c.DestroyImage(c.dev, tw_img, NULL);
+         c.FreeMemory(c.dev, tw_mem, NULL);
+      }
+      printf("  PASS [CmdClearDepthStencilImage] (5 DS formats + aspect/mip/layer + 64x64 twiddled)\n");
+   }
+
+   /* 10. CmdWriteTimestamp2 + VK_QUERY_TYPE_TIMESTAMP + CmdResetQueryPool + CmdCopyQueryPoolResults */
+   {
+      VkQueryPoolCreateInfo qpci = {
+         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+         .queryType = VK_QUERY_TYPE_TIMESTAMP,
+         .queryCount = 4U,
+      };
+      VkQueryPool qp;
+      CHECK_VK(c.CreateQueryPool(c.dev, &qpci, NULL, &qp));
+
+      uint64_t ts_init[2] = { 0 };
+      VkResult pre_r = c.GetQueryPoolResults(
+         c.dev, qp, 0U, 1U, sizeof(ts_init), ts_init, sizeof(ts_init),
+         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+      CHECK_TRUE(pre_r == VK_NOT_READY && ts_init[1] == 0ULL,
+                 "fresh timestamp pool starts unavailable");
+
+      VkBuffer qbuf;
+      VkDeviceMemory qmem;
+      create_buf(&c, 128U, VK_BUFFER_USAGE_TRANSFER_DST_BIT, NULL, &qbuf, &qmem);
+
+      begin_cmd(&c);
+      c.CmdResetQueryPool(c.cmd, qp, 0U, 4U);
+      c.CmdWriteTimestamp2KHR(c.cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, qp, 0U);
+      begin_rp_clear(&c, &rt, (const float[]){ 0.0f, 0.5f, 1.0f, 1.0f }, false);
+      c.CmdWriteTimestamp2KHR(c.cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, qp, 1U);
+      c.CmdEndRenderPass(c.cmd);
+      c.CmdWriteTimestamp2KHR(c.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 2U);
+      c.CmdWriteTimestamp(c.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 3U);
+      c.CmdCopyQueryPoolResults(
+         c.cmd, qp, 0U, 4U, qbuf, 0U, 16U,
+         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+            VK_QUERY_RESULT_WAIT_BIT);
+      submit_wait(&c);
+
+      uint64_t direct_res[8] = { 0 };
+      CHECK_VK(c.GetQueryPoolResults(
+         c.dev, qp, 0U, 4U, sizeof(direct_res), direct_res, 16U,
+         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+            VK_QUERY_RESULT_WAIT_BIT));
+
+      uint64_t *copied = NULL;
+      CHECK_VK(c.MapMemory(c.dev, qmem, 0U, 128U, 0U, (void **)&copied));
+      for (uint32_t q = 0U; q < 4U; q++) {
+         CHECK_TRUE(direct_res[q * 2U + 1U] == 1ULL, "timestamp available");
+         CHECK_TRUE(direct_res[q * 2U] > 0ULL, "timestamp non-zero");
+         CHECK_TRUE(copied[q * 2U] == direct_res[q * 2U] &&
+                       copied[q * 2U + 1U] == 1ULL,
+                    "CmdCopyQueryPoolResults matches GetQueryPoolResults");
+      }
+      CHECK_TRUE(direct_res[2] >= direct_res[0] &&
+                 direct_res[4] >= direct_res[2] &&
+                 direct_res[6] >= direct_res[4],
+                 "timestamps monotonic");
+      if (verify_pixels) {
+         CHECK_TRUE(direct_res[4] > direct_res[0],
+                    "live GPU timestamp advances across render pass");
+      }
+      c.UnmapMemory(c.dev, qmem);
+
+      begin_cmd(&c);
+      c.CmdResetQueryPool(c.cmd, qp, 0U, 2U);
+      submit_wait(&c);
+
+      uint64_t after_reset[8] = { 0 };
+      VkResult reset_r = c.GetQueryPoolResults(
+         c.dev, qp, 0U, 4U, sizeof(after_reset), after_reset, 16U,
+         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+      CHECK_TRUE(reset_r == VK_NOT_READY && after_reset[1] == 0ULL &&
+                 after_reset[3] == 0ULL && after_reset[5] == 1ULL &&
+                 after_reset[7] == 1ULL,
+                 "CmdResetQueryPool resets subset availability");
+
+      c.DestroyBuffer(c.dev, qbuf, NULL);
+      c.FreeMemory(c.dev, qmem, NULL);
+      c.DestroyQueryPool(c.dev, qp, NULL);
+      printf("  PASS [CmdWriteTimestamp2 + QueryPool] (t0=%" PRIu64 ", t1=%" PRIu64 ", t2=%" PRIu64 ", t3=%" PRIu64 ")\n",
+             direct_res[0], direct_res[2], direct_res[4], direct_res[6]);
    }
 
    c.DestroyPipelineLayout(c.dev, pl_basic, NULL);

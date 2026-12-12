@@ -848,8 +848,10 @@ static bool pvr_physical_device_get_properties(
       .sampledImageStencilSampleCounts = max_sample_bits,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT, /* Requires shaderStorageImageMultisample */
       .maxSampleMaskWords = 1U,
-      .timestampComputeAndGraphics = false,
-      .timestampPeriod = 0.0f,
+      .timestampComputeAndGraphics =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC,
+      .timestampPeriod =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 1.0f : 0.0f,
 
       .maxClipDistances = PVR_MAX_USER_PLANES,
       .maxCullDistances = PVR_MAX_USER_PLANES,
@@ -1435,6 +1437,7 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
    uint32_t *pQueueFamilyPropertyCount,
    VkQueueFamilyProperties2 *pQueueFamilyProperties)
 {
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2,
                           out,
                           pQueueFamilyProperties,
@@ -1442,6 +1445,8 @@ void pvr_GetPhysicalDeviceQueueFamilyProperties2(
 
    vk_outarray_append_typed (VkQueueFamilyProperties2, &out, p) {
       p->queueFamilyProperties = pvr_queue_family_properties;
+      if (pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+         p->queueFamilyProperties.timestampValidBits = 64U;
 
       vk_foreach_struct (sType, ext, p->pNext) {
          switch (sType) {

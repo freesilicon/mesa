@@ -482,12 +482,29 @@ enum pvr_volcanic_transfer_op_kind {
    PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE,
    PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER,
    PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE,
+   PVR_VOLCANIC_TRANSFER_OP_CLEAR_DEPTH_STENCIL_IMAGE,
    PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER,
    PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER,
    PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE,
 };
 
+enum pvr_volcanic_query_op_kind {
+   PVR_VOLCANIC_QUERY_OP_WRITE_TIMESTAMP = 0,
+   PVR_VOLCANIC_QUERY_OP_RESET_POOL,
+   PVR_VOLCANIC_QUERY_OP_COPY_RESULTS,
+};
 
+struct pvr_volcanic_query_op {
+   enum pvr_volcanic_query_op_kind kind;
+   VkPipelineStageFlags2 stage;
+   VkQueryPool query_pool;
+   uint32_t first_query;
+   uint32_t query_count;
+   VkBuffer dst_buffer;
+   VkDeviceSize dst_offset;
+   VkDeviceSize stride;
+   VkQueryResultFlags flags;
+};
 
 struct pvr_volcanic_transfer_op {
    enum pvr_volcanic_transfer_op_kind kind;
@@ -499,6 +516,7 @@ struct pvr_volcanic_transfer_op {
    VkImageCopy2 image_region;
    VkBufferImageCopy2 buffer_image_region;
    VkClearColorValue clear_color;
+   VkClearDepthStencilValue clear_ds;
    VkImageSubresourceRange clear_range;
    VkDeviceSize fill_offset;
    VkDeviceSize fill_size;
@@ -538,6 +556,9 @@ struct pvr_volcanic_sub_cmd {
    bool cdm_terminated;
    struct util_dynarray transfer_ops;
    struct util_dynarray indirect_draws;
+   struct util_dynarray query_ops;
+   struct util_dynarray pre_timestamp_ops;
+   struct util_dynarray post_timestamp_ops;
    bool has_xfb_writes;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
