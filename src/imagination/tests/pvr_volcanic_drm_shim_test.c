@@ -2086,9 +2086,9 @@ static int run_shim_test(enum fence_mode mode,
          assert(sg.subgroupSize == 128U);
          assert(sg_ctrl.minSubgroupSize == 128U);
          assert(sg_ctrl.maxSubgroupSize == 128U);
-         assert(sg_ctrl.maxComputeWorkgroupSubgroups == 4U);
+         assert(sg_ctrl.maxComputeWorkgroupSubgroups == 8U);
          assert(props2.properties.limits.maxComputeWorkGroupInvocations ==
-                512U);
+                1024U);
          assert(props2.properties.limits.maxComputeSharedMemorySize ==
                 32768U);
          assert(props2.properties.limits.maxStorageBufferRange >=

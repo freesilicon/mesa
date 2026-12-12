@@ -162,23 +162,23 @@ SPDX-License-Identifier: MIT
     <value name="ASTC_10x10"                value="105"/>
     <value name="ASTC_12x10"                value="106"/>
     <value name="ASTC_12x12"                value="107"/>
-    <value name="UBC1"                      value="108"/>
-    <value name="UBC2"                      value="109"/>
-    <value name="UBC3"                      value="110"/>
-    <value name="UBC4"                      value="111"/>
-    <value name="SBC4"                      value="112"/>
-    <value name="UBC5"                      value="113"/>
-    <value name="SBC5"                      value="114"/>
-    <value name="UBC6"                      value="115"/>
-    <value name="SBC6"                      value="116"/>
-    <value name="UBC7"                      value="117"/>
-    <value name="ETC2_RGB"                  value="118"/>
-    <value name="ETC2A_RGBA"                value="119"/>
-    <value name="ETC2_PUNCHTHROUGHA"        value="120"/>
-    <value name="EAC_R11_UNSIGNED"          value="121"/>
-    <value name="EAC_R11_SIGNED"            value="122"/>
-    <value name="EAC_RG11_UNSIGNED"         value="123"/>
-    <value name="EAC_RG11_SIGNED"           value="124"/>
+    <value name="UBC1"                      value="116"/>
+    <value name="UBC2"                      value="117"/>
+    <value name="UBC3"                      value="118"/>
+    <value name="UBC4"                      value="119"/>
+    <value name="SBC4"                      value="120"/>
+    <value name="UBC5"                      value="121"/>
+    <value name="SBC5"                      value="122"/>
+    <value name="UBC6"                      value="123"/>
+    <value name="SBC6"                      value="124"/>
+    <value name="UBC7"                      value="125"/>
+    <value name="ETC2_RGB"                  value="126"/>
+    <value name="ETC2A_RGBA"                value="127"/>
+    <value name="ETC2_PUNCHTHROUGHA"        value="128"/>
+    <value name="EAC_R11_UNSIGNED"          value="129"/>
+    <value name="EAC_R11_SIGNED"            value="130"/>
+    <value name="EAC_RG11_UNSIGNED"         value="131"/>
+    <value name="EAC_RG11_SIGNED"           value="132"/>
     <!-- 125..138 -->
   </enum>
 

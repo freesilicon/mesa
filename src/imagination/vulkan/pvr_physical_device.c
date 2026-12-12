@@ -139,6 +139,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
       .KHR_device_group = true,
+      .KHR_draw_indirect_count = is_volcanic,
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
       .KHR_external_fence = true,
@@ -208,10 +209,10 @@ static void pvr_physical_device_get_supported_extensions(
       .ANDROID_external_memory_android_hardware_buffer = true,
       .ANDROID_native_buffer = true,
 #endif
+      .EXT_4444_formats = is_volcanic,
       .EXT_border_color_swizzle = true,
-      /* Volcanic does not yet consume vk_dynamic_graphics_state, so keep
-       * extended dynamic state and color write enable out of the Volcanic
-       * surface and let users bake them into static pipeline state. */
+      /* Volcanic does not yet consume dynamic color write enable via fs_meta,
+       * so keep EXT_color_write_enable out of the Volcanic surface. */
       .EXT_color_write_enable = !is_volcanic,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
@@ -219,9 +220,9 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_depth_clip_enable = true,
       .EXT_device_memory_report = true,
       .EXT_display_control = PVR_USE_WSI_PLATFORM_DISPLAY,
-      .EXT_extended_dynamic_state = !is_volcanic,
-      .EXT_extended_dynamic_state2 = !is_volcanic,
-      .EXT_extended_dynamic_state3 = !is_volcanic,
+      .EXT_extended_dynamic_state = true,
+      .EXT_extended_dynamic_state2 = true,
+      .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = true,
       .EXT_global_priority = true,
@@ -248,6 +249,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_shader_replicated_composites = true,
       .EXT_shader_subgroup_ballot = true,
       .EXT_shader_subgroup_vote = true,
+      .EXT_shader_viewport_index_layer = false,
       .EXT_subgroup_size_control = true,
       .EXT_texel_buffer_alignment = true,
       .EXT_tooling_info = true,
@@ -278,25 +280,25 @@ static void pvr_physical_device_get_supported_features(
       .geometryShader = false,
       .tessellationShader = false,
       .sampleRateShading = true,
-      .dualSrcBlend = false,
+      .dualSrcBlend = is_volcanic,
       .logicOp = true,
       .multiDrawIndirect = true,
       .drawIndirectFirstInstance = true,
-      .depthClamp = false,
+      .depthClamp = is_volcanic,
       .depthBiasClamp = true,
-      .fillModeNonSolid = false,
+      .fillModeNonSolid = is_volcanic,
       .depthBounds = false,
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = true,
-      .multiViewport = false,
+      .multiViewport = is_volcanic,
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
       .textureCompressionASTC_LDR = false,
-      .textureCompressionBC = false,
+      .textureCompressionBC = is_volcanic && PVR_HAS_FEATURE(dev_info, tpu_bptc),
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
-      .vertexPipelineStoresAndAtomics = false,
+      .vertexPipelineStoresAndAtomics = is_volcanic,
       .fragmentStoresAndAtomics = true,
       .shaderTessellationAndGeometryPointSize = false,
       .shaderImageGatherExtended = true,
@@ -311,7 +313,7 @@ static void pvr_physical_device_get_supported_features(
       .shaderClipDistance = true,
       .shaderCullDistance = true,
       .shaderFloat64 = false,
-      .shaderInt64 = false,
+      .shaderInt64 = is_volcanic,
       .shaderInt16 = is_volcanic,
       .shaderResourceResidency = false,
       .shaderResourceMinLod = false,
@@ -338,7 +340,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.2 */
       .samplerMirrorClampToEdge = true,
-      .drawIndirectCount = false,
+      .drawIndirectCount = is_volcanic,
       .storageBuffer8BitAccess = is_volcanic,
       .uniformAndStorageBuffer8BitAccess = is_volcanic,
       .storagePushConstant8 = false,
@@ -371,8 +373,9 @@ static void pvr_physical_device_get_supported_features(
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
       .vulkanMemoryModelAvailabilityVisibilityChains = false,
+      /* CXTP silicon / DDK does not expose VS ViewportIndex output cleanly. */
       .shaderOutputViewportIndex = false,
-      .shaderOutputLayer = false,
+      .shaderOutputLayer = is_volcanic,
       .subgroupBroadcastDynamicId = true,
 
       /* VK_EXT_depth_clamp_zero_one */
@@ -432,7 +435,7 @@ static void pvr_physical_device_get_supported_features(
       .shaderSubgroupUniformControlFlow = true,
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
-      .robustBufferAccess2 = false,
+      .robustBufferAccess2 = is_volcanic,
       .robustImageAccess2 = false,
       .nullDescriptor = true,
 
@@ -443,17 +446,17 @@ static void pvr_physical_device_get_supported_features(
       .colorWriteEnable = !is_volcanic,
 
       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state */
-      .extendedDynamicState = !is_volcanic,
+      .extendedDynamicState = true,
 
       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state2 */
-      .extendedDynamicState2 = !is_volcanic,
+      .extendedDynamicState2 = true,
       .extendedDynamicState2LogicOp = false,
       .extendedDynamicState2PatchControlPoints = false,
 
       /* VK_EXT_extended_dynamic_state3 */
       .extendedDynamicState3TessellationDomainOrigin = false,
-      .extendedDynamicState3DepthClampEnable = false,
-      .extendedDynamicState3PolygonMode = false,
+      .extendedDynamicState3DepthClampEnable = is_volcanic,
+      .extendedDynamicState3PolygonMode = is_volcanic,
       .extendedDynamicState3RasterizationSamples = !is_volcanic,
       .extendedDynamicState3SampleMask = !is_volcanic,
       .extendedDynamicState3AlphaToCoverageEnable = !is_volcanic,
@@ -465,7 +468,7 @@ static void pvr_physical_device_get_supported_features(
       .extendedDynamicState3RasterizationStream = false,
       .extendedDynamicState3ConservativeRasterizationMode = false,
       .extendedDynamicState3ExtraPrimitiveOverestimationSize = false,
-      .extendedDynamicState3DepthClipEnable = false,
+      .extendedDynamicState3DepthClipEnable = is_volcanic,
       .extendedDynamicState3SampleLocationsEnable = false,
       .extendedDynamicState3ColorBlendAdvanced = false,
       .extendedDynamicState3ProvokingVertexMode = false,
@@ -589,6 +592,11 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_custom_border_color */
       .customBorderColors = true,
+      .customBorderColorWithoutFormat = is_volcanic,
+
+      /* VK_EXT_4444_formats */
+      .formatA4R4G4B4 = is_volcanic,
+      .formatA4B4G4R4 = is_volcanic,
 
       /* VK_EXT_depth_clip_enable */
       .depthClipEnable = true,
@@ -769,7 +777,8 @@ static bool pvr_physical_device_get_properties(
       /* Fragment Shader Limits */
       .maxFragmentInputComponents = 64U,
       .maxFragmentOutputAttachments = 4U,
-      .maxFragmentDualSrcAttachments = 0U, /* Requires dualSrcBlend */
+      .maxFragmentDualSrcAttachments =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 1U : 0U,
       .maxFragmentCombinedOutputResources = 4U,
 
       /* Compute Shader Limits */
@@ -797,7 +806,8 @@ static bool pvr_physical_device_get_properties(
       .maxDrawIndirectCount = 2U * 1024U * 1024U * 1024U,
       .maxSamplerLodBias = 16.0f,
       .maxSamplerAnisotropy = 16.0f, /* Requires samplerAnisotropy */
-      .maxViewports = 1U, /* Requires multiViewport */
+      .maxViewports =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 16U : 1U,
 
       .maxViewportDimensions[0] = max_render_size,
       .maxViewportDimensions[1] = max_render_size,

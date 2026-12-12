@@ -87,7 +87,7 @@ int main(void)
    /* Subgroup & CDM resume sizing. */
    assert(pvr_get_max_instances_per_task(&by_bvnc) == 128U);
    assert(volcanic_get_max_instances_per_task(&by_bvnc) == 128U);
-   assert(volcanic_get_compute_max_work_group_invocations(&by_bvnc) == 512U);
+   assert(volcanic_get_compute_max_work_group_invocations(&by_bvnc) == 1024U);
    assert(volcanic_get_cdm_context_resume_buffer_size(&by_bvnc) == 128U);
    assert(volcanic_get_cdm_context_resume_buffer_alignment(&by_bvnc) == 128U);
 

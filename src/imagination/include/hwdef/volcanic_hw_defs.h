@@ -22,7 +22,7 @@
  * is 7-bit [31:25], giving up to 128 instances per PDS/USC task).
  */
 #define VOLCANIC_MAX_INSTANCES_PER_TASK 128U
-#define VOLCANIC_MAX_COMPUTE_WORKGROUP_INVOCATIONS 512U
+#define VOLCANIC_MAX_COMPUTE_WORKGROUP_INVOCATIONS 1024U
 
 /* Volcanic MMUv4 addressing constants (aligned with drm/imagination Stage G1). */
 #define VOLCANIC_MMU_VERSION 4U
@@ -47,6 +47,6 @@
 #define VOLCANIC_TEXSTATE_FORMAT_INVALID 0xFFU
 
 /* Volcanic border color table capacity (matches Vulkan custom border count). */
-#define VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES 4096U
+#define VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES 128U
 
 #endif /* VOLCANIC_HW_DEFS_H */

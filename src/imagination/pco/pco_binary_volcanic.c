@@ -6796,6 +6796,9 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
       case PCO_PCK_FMT_F16F16:
          count = 2U;
          break;
+      case PCO_PCK_FMT_F111110:
+         count = 3U;
+         break;
       default:
          count = 1U;
          break;

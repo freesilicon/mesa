@@ -1065,7 +1065,7 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd(
    }
 
    struct pvr_volcanic_kmd_compute_stream_info kmd_info = {
-      .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
+      .border_color_table_addr = pvr_volcanic_border_color_table_addr(device),
       .cdm_ctrl_stream_base = ctrl_stream_base,
       .cdm_context_state_base =
          compute_ctx->context_state_bo->vma->dev_addr,
@@ -1853,7 +1853,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
    struct pvr_volcanic_kmd_geom_stream_info geom_info = {
       .vdm_ctrl_stream_base = vdm_ctrl_stream_base,
-      .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
+      .border_color_table_addr = pvr_volcanic_border_color_table_addr(device),
       .ppp_ctrl = (1U << 9) | (1U << 1), /* fixed_point_format=1 (16.8), wclampen=1 */
       .te_psg = (1U << 17) |
                 (uint32_t)(rt_dataset->rgn_headers_stride / 4096U),
@@ -1889,10 +1889,14 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       .isp_zlsctl = 0ULL,
       .isp_zload_store_base = PVR_DEV_ADDR_INVALID,
       .isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID,
-      .border_color_table_addr = device->null_state.zero_bo->vma->dev_addr,
+      .border_color_table_addr = pvr_volcanic_border_color_table_addr(device),
       .usc_pixel_output_ctrl = sub_cmd->usc_pixel_output_ctrl,
-      .isp_bgobjdepth = 0x3f800000U,        /* 1.0f */
-      .isp_bgobjvals = enable_bg_tag ? 0x200U : 0U,
+      .isp_bgobjdepth = sub_cmd->depth_clear ? fui(sub_cmd->ds_clear_value.depth)
+                                             : 0x3f800000U, /* 1.0f */
+      .isp_bgobjvals =
+         (enable_bg_tag ? 0x200U : 0U) |
+         ((sub_cmd->has_stencil_buffer || sub_cmd->stencil_clear) ? 0x100U : 0U) |
+         (sub_cmd->stencil_clear ? (sub_cmd->ds_clear_value.stencil & 0xffU) : 0U),
       .isp_aa = 0U,
       .isp_xtp_pipe_enable = sub_cmd->isp_xtp_pipe_enable,
       .isp_ctl = sub_cmd->isp_ctl,
@@ -1944,6 +1948,10 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
     * memory, runs at sample rate, uses alpha-to-coverage, or renders into a
     * multisampled target.
     */
+   submit_info.fragment.flags.has_depth_buffer =
+      sub_cmd->has_depth_buffer || sub_cmd->depth_clear;
+   submit_info.fragment.flags.has_stencil_buffer =
+      sub_cmd->has_stencil_buffer || sub_cmd->stencil_clear;
    submit_info.fragment.flags.disable_pixel_merging =
       sub_cmd->disable_pixel_merging ||
       sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT;

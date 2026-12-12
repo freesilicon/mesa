@@ -73,8 +73,6 @@ static const nir_shader_compiler_options nir_options = {
 
    .lower_int64_options = ~0U,
    .lower_pack_64_2x32 = true,
-   .lower_pack_64_2x32_split = true,
-   .lower_unpack_64_2x32_split = true,
 
    .lower_interpolate_at = true,
 
@@ -83,7 +81,8 @@ static const nir_shader_compiler_options nir_options = {
    .max_unroll_iterations = 16,
    .max_samples = 4,
 
-   .io_options = nir_io_vectorizer_ignores_types,
+   .io_options = nir_io_vectorizer_ignores_types |
+                 nir_io_use_frag_result_dual_src_blend,
 };
 
 /**
@@ -158,6 +157,7 @@ void pco_setup_nir_options(
       out_nir_options->lower_unpack_32_2x16_split = true;
       out_nir_options->lower_pack_half_2x16 = true;
       out_nir_options->lower_unpack_half_2x16 = true;
+      out_nir_options->lower_pack_split = true;
    }
 }
 
@@ -2121,6 +2121,70 @@ static bool remat_cheap_alu(nir_builder *b, nir_instr *instr, UNUSED void *cb_da
    if (nir_def_is_unused(&alu->def))
       nir_instr_remove(instr);
 
+   return progress;
+}
+
+static bool remat_volcanic_shared_base_ptrs(nir_shader *shader)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      nir_intrinsic_instr **bases = NULL;
+      unsigned count = 0;
+      unsigned cap = 0;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_shared_base_ptr)
+               continue;
+            if (count == cap) {
+               cap = cap ? cap * 2 : 8;
+               bases = reralloc(shader, bases, nir_intrinsic_instr *, cap);
+            }
+            bases[count++] = intr;
+         }
+      }
+
+      for (unsigned i = 0; i < count; i++) {
+         nir_intrinsic_instr *intr = bases[i];
+         bool changed = false;
+
+         for (;;) {
+            nir_instr *use_instr = NULL;
+            nir_foreach_use (src, &intr->def) {
+               if (nir_src_is_if(src))
+                  continue;
+               nir_instr *cand = nir_src_use_instr(src);
+               if (cand->type == nir_instr_type_phi)
+                  continue;
+               use_instr = cand;
+               break;
+            }
+            if (!use_instr)
+               break;
+
+            nir_instr *clone = nir_instr_clone(shader, &intr->instr);
+            nir_instr_insert_before(use_instr, clone);
+            nir_def *clone_def = &nir_instr_as_intrinsic(clone)->def;
+            nir_foreach_use_safe (src, &intr->def) {
+               if (!nir_src_is_if(src) && nir_src_use_instr(src) == use_instr)
+                  nir_src_rewrite(src, clone_def);
+            }
+            changed = true;
+         }
+
+         if (changed) {
+            if (nir_def_is_unused(&intr->def))
+               nir_instr_remove(&intr->instr);
+            progress = true;
+         }
+      }
+      ralloc_free(bases);
+      if (progress)
+         nir_progress(true, impl, nir_metadata_control_flow);
+   }
    return progress;
 }
 /* Group pairs of short buffer reads inside a straight-line ALU sequence.
@@ -4185,6 +4249,11 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir->info.workgroup_size[2] > pco_ctx_subgroup_size(ctx))))
       NIR_PASS(_, nir, hoist_volcanic_workgroup_id);
 
+   if (pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data) &&
+       data->cs.global_shmem) {
+      NIR_PASS(_, nir, remat_volcanic_shared_base_ptrs);
+   }
+
    if (data->volcanic.hoist_imad_products) {
       bool hoisted = false;
       NIR_PASS(hoisted, nir, hoist_volcanic_imad_products,
@@ -4215,7 +4284,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    NIR_PASS(_, nir, nir_opt_copy_prop);
-   NIR_PASS(_, nir, nir_move_vec_src_uses_to_dest, false);
+   NIR_PASS(_, nir, nir_move_vec_src_uses_to_dest, true);
    NIR_PASS(_, nir, nir_opt_dce);
 
    progress = false;

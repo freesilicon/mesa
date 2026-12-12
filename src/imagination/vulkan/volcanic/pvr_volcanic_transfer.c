@@ -322,10 +322,12 @@ static uint32_t block_count(uint32_t texels, uint32_t block)
 struct transfer_surface {
    uint8_t *base;
    VkExtent3D extent;
+   VkExtent3D twiddled_extent;
    uint32_t layers;
    unsigned bw, bh, bytes, copy_bytes, component_offset;
    uint64_t row_pitch, depth_pitch, layer_pitch, sample_pitch;
    bool twiddled;
+   bool twiddled_3d;
 };
 
 static bool image_surface(const struct transfer_map *map,
@@ -390,7 +392,8 @@ static bool image_surface(const struct transfer_map *map,
    s->depth_pitch = layout.depthPitch;
    s->layer_pitch = layout.arrayPitch;
    s->sample_pitch = layout.size / image->vk.samples;
-   s->twiddled = image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
+   s->twiddled = image->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
+                 image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
 
    if (!range_fits(layout.offset, layout.size, map->size) ||
        !layout.arrayPitch || layout.size > layout.arrayPitch ||
@@ -402,13 +405,34 @@ static bool image_surface(const struct transfer_map *map,
       return false;
 
    if (s->twiddled) {
-      /* Twiddling rounds each block dimension up to a power of two and
-       * allocates a minimum 4x4x4 cube, including for small mips.
-       */
-      uint64_t width = MAX2(util_next_power_of_two(s->extent.width), 4);
-      uint64_t height = MAX2(util_next_power_of_two(s->extent.height), 4);
-      uint64_t depth = MAX2(util_next_power_of_two(s->extent.depth), 4);
-      if (width * height > s->sample_pitch / s->bytes / depth)
+      if (image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
+         /* 3D twiddling rounds each block dimension up to a power of two and
+          * allocates a minimum 4x4x4 cube, including for small mips.
+          */
+         uint64_t width = MAX2(util_next_power_of_two(s->extent.width), 4);
+         uint64_t height = MAX2(util_next_power_of_two(s->extent.height), 4);
+         uint64_t depth = MAX2(util_next_power_of_two(s->extent.depth), 4);
+         s->twiddled_3d = true;
+         s->twiddled_extent = (VkExtent3D){ width, height, depth };
+      } else {
+         uint64_t width = MAX2(util_next_power_of_two(s->extent.width), 1U);
+         uint64_t height = MAX2(util_next_power_of_two(s->extent.height), 1U);
+         s->twiddled_3d = false;
+         s->twiddled_extent = (VkExtent3D){ width, height, 1U };
+      }
+      if (s->extent.width > UINT32_MAX / s->bytes ||
+          (uint64_t)s->twiddled_extent.width * s->twiddled_extent.height >
+             SIZE_MAX / s->bytes ||
+          s->twiddled_extent.depth >
+             SIZE_MAX / ((uint64_t)s->twiddled_extent.width *
+                         s->twiddled_extent.height * s->bytes) ||
+          !range_fits(layout.offset,
+                      (uint64_t)s->twiddled_extent.width *
+                         s->twiddled_extent.height *
+                         s->twiddled_extent.depth * s->bytes,
+                      map->size) ||
+          (uint64_t)s->twiddled_extent.width * s->twiddled_extent.height >
+             s->sample_pitch / s->bytes / s->twiddled_extent.depth)
          return false;
    }
 
@@ -416,25 +440,41 @@ static bool image_surface(const struct transfer_map *map,
    return true;
 }
 
-/* Same ordering as usclib_twiddle3d: 4x4 slices inside a 4x4x4 cube,
- * followed by interleaved cube coordinates on the remaining active axes.
+/* Same ordering as usclib_twiddle3d when 3D (4x4 slices inside a 4x4x4 cube),
+ * or standard PowerVR 2D Morton interleaving (y0, x0, y1, x1, ...) for 2D.
  */
 static uint64_t twiddled_block(const struct transfer_surface *s,
                                uint32_t x,
                                uint32_t y,
                                uint32_t z)
 {
+   if (!s->twiddled_3d) {
+      uint64_t index = 0;
+      unsigned shift = 0;
+      const uint32_t max_dim =
+         MAX2(s->twiddled_extent.width, s->twiddled_extent.height);
+      for (uint64_t bit = 1; bit < max_dim; bit <<= 1) {
+         if (bit < s->twiddled_extent.height)
+            index |= (uint64_t)!!(y & bit) << shift++;
+         if (bit < s->twiddled_extent.width)
+            index |= (uint64_t)!!(x & bit) << shift++;
+      }
+      return index;
+   }
+
    uint64_t index = (y & 1) | ((x & 1) << 1) | ((y & 2) << 1) | ((x & 2) << 2) |
                     ((z & 3) << 4);
    unsigned shift = 6;
    for (uint64_t bit = 4;
-        bit < MAX3(s->extent.width, s->extent.height, s->extent.depth);
+        bit < MAX3(s->twiddled_extent.width,
+                   s->twiddled_extent.height,
+                   s->twiddled_extent.depth);
         bit <<= 1) {
-      if (bit < s->extent.height)
+      if (bit < s->twiddled_extent.height)
          index |= (uint64_t)!!(y & bit) << shift++;
-      if (bit < s->extent.width)
+      if (bit < s->twiddled_extent.width)
          index |= (uint64_t)!!(x & bit) << shift++;
-      if (bit < s->extent.depth)
+      if (bit < s->twiddled_extent.depth)
          index |= (uint64_t)!!(z & bit) << shift++;
    }
    return index;

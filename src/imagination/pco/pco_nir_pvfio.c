@@ -229,21 +229,25 @@ static nir_def *unpack_from_format(nir_builder *b,
    }
 
    /* Special case: can't be unpacked with op, need bit-unpacking instead. */
-   else if (util_format_is_pure_integer(format)) {
-      nir_def *(*nir_bitfield_extract_imm)(nir_builder *,
-                                           nir_def *,
-                                           uint32_t,
-                                           uint32_t) =
-         util_format_is_pure_uint(format) ? nir_ubitfield_extract_imm
-                                          : nir_ibitfield_extract_imm;
+   else if (util_format_is_pure_integer(format) ||
+            util_format_is_scaled(format)) {
+      const bool is_signed = !util_format_is_pure_uint(format) &&
+                             desc->channel[0].type == UTIL_FORMAT_TYPE_SIGNED;
+      nir_def *(*extract_imm)(nir_builder *, nir_def *, uint32_t, uint32_t) =
+         is_signed ? nir_ibitfield_extract_imm : nir_ubitfield_extract_imm;
 
       for (unsigned u = 0; u < desc->nr_channels; ++u) {
          unsigned dword = desc->channel[u].shift / 32;
          unsigned offset = desc->channel[u].shift % 32;
          unsigned size = desc->channel[u].size;
 
-         unpacked_comps[u] =
-            nir_bitfield_extract_imm(b, packed_comps[dword], offset, size);
+         nir_def *extracted = extract_imm(b, packed_comps[dword], offset, size);
+         if (util_format_is_scaled(format)) {
+            unpacked_comps[u] =
+               is_signed ? nir_i2f32(b, extracted) : nir_u2f32(b, extracted);
+         } else {
+            unpacked_comps[u] = extracted;
+         }
       }
    }
 
@@ -358,9 +362,17 @@ static bool lower_pfo_store(nir_builder *b,
 
    util_dynarray_append(&state->stores, store);
 
-   /* Update the type of the stored variable. */
-   nir_variable *var =
-      nir_find_variable_with_location(b->shader, nir_var_shader_out, location);
+   /* Update the type of the stored variable matching dual-source index. */
+   nir_variable *var = NULL;
+   nir_foreach_shader_out_variable (candidate, b->shader) {
+      if (candidate->data.location == location &&
+          candidate->data.index == io_semantics.dual_source_blend_index) {
+         var = candidate;
+         break;
+      }
+   }
+   if (!var)
+      var = nir_find_variable_with_location(b->shader, nir_var_shader_out, location);
    assert(var);
    var->type = glsl_uvec_type(output->num_components);
 

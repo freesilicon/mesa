@@ -838,6 +838,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_dec_device_count;
 
+   result = pvr_volcanic_border_color_table_init(device);
+   if (result != VK_SUCCESS)
+      goto err_finish_null_pages;
+
    result = pvr_volcanic_init_compute_fence_pds(device);
    if (result != VK_SUCCESS)
       goto err_finish_null_pages;
@@ -917,6 +921,7 @@ err_free_list_destroy:
    simple_mtx_destroy(&device->compute_shmem_pool_mtx);
    simple_mtx_destroy(&device->rs_mtx);
 err_finish_null_pages:
+   pvr_volcanic_border_color_table_finish(device);
    pvr_volcanic_finish_null_pages(device, unquiesced);
 err_dec_device_count:
    p_atomic_dec(&instance->active_device_count);
@@ -978,6 +983,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
       vk_free(&device->vk.alloc, deferred_rt);
    }
 
+   pvr_volcanic_border_color_table_finish(device);
    pvr_volcanic_finish_null_pages(device, unquiesced);
    pvr_volcanic_drain_deferred_bos(device, unquiesced);
    pvr_volcanic_finish_suballocators(device, unquiesced);
