@@ -8771,6 +8771,56 @@ test_volcanic_dxvk_zink_shaders(pco_ctx *ctx)
       ralloc_free(b.shader);
    }
 
+   /* 5. gl_FrontFacing FS lowering (SYSTEM_VALUE_FRONT_FACE / PCO_SR_FACE_ORIENT). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "fs_front_facing");
+      b.shader->info.internal = false;
+      nir_variable *out0 = nir_variable_create(b.shader, nir_var_shader_out,
+                                               glsl_vec4_type(), "out0");
+      out0->data.location = FRAG_RESULT_DATA0;
+      nir_def *ff = nir_load_front_face(&b, 1);
+      nir_def *col = nir_bcsel(&b, ff,
+                               nir_imm_vec4(&b, 0.0f, 1.0f, 0.0f, 1.0f),
+                               nir_imm_vec4(&b, 0.0f, 0.0f, 1.0f, 1.0f));
+      nir_store_var(&b, out0, col, 0xf);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+      data.fs.meta = (pco_range){ .start = 0U, .count = 1U };
+      data.common.shareds = 1U;
+      data.fs.rasterization_samples = 1U;
+      data.fs.blend_opts.scalar_blend_const = true;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].rgb = (nir_lower_blend_channel){
+         .func = PIPE_BLEND_ADD,
+         .src_factor = PIPE_BLENDFACTOR_ONE,
+         .dst_factor = PIPE_BLENDFACTOR_ZERO,
+      };
+      data.fs.blend_opts.rt[0].alpha = data.fs.blend_opts.rt[0].rgb;
+      data.fs.blend_opts.rt[0].colormask = 0xfU;
+
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+      test_check(BITSET_TEST(b.shader->info.system_values_read, SYSTEM_VALUE_FRONT_FACE),
+                 "gl_FrontFacing sets SYSTEM_VALUE_FRONT_FACE after pco_postprocess_nir");
+      data.common.sys_vals[SYSTEM_VALUE_FRONT_FACE] =
+         (pco_range){ .start = data.common.shareds, .count = 1U };
+      data.common.shareds += 1U;
+
+      pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, mem_ctx);
+      test_check(sh != NULL, "gl_FrontFacing trans_nir");
+      pco_process_ir(ctx, sh);
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK &&
+                    pco_shader_binary_size(sh) > 0U,
+                 "gl_FrontFacing Volcanic binary encode");
+      ralloc_free(b.shader);
+   }
+
    ralloc_free(mem_ctx);
 }
 

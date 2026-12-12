@@ -371,6 +371,151 @@ static const uint32_t spv_cs_int64_1024[446] = {
    0x000200f9u, 0x00000039u, 0x000200f8u, 0x00000039u, 0x000100fdu, 0x00010038u,
 };
 
+static const uint32_t spv_vs_two_tris[311] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000030u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+   0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+   0x0007000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000du, 0x00000023u, 0x00030003u,
+   0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00060005u, 0x0000000bu,
+   0x505f6c67u, 0x65567265u, 0x78657472u, 0x00000000u, 0x00060006u, 0x0000000bu, 0x00000000u, 0x505f6c67u,
+   0x7469736fu, 0x006e6f69u, 0x00070006u, 0x0000000bu, 0x00000001u, 0x505f6c67u, 0x746e696fu, 0x657a6953u,
+   0x00000000u, 0x00070006u, 0x0000000bu, 0x00000002u, 0x435f6c67u, 0x4470696cu, 0x61747369u, 0x0065636eu,
+   0x00070006u, 0x0000000bu, 0x00000003u, 0x435f6c67u, 0x446c6c75u, 0x61747369u, 0x0065636eu, 0x00030005u,
+   0x0000000du, 0x00000000u, 0x00060005u, 0x00000023u, 0x565f6c67u, 0x65747265u, 0x646e4978u, 0x00007865u,
+   0x00050005u, 0x00000026u, 0x65646e69u, 0x6c626178u, 0x00000065u, 0x00030047u, 0x0000000bu, 0x00000002u,
+   0x00050048u, 0x0000000bu, 0x00000000u, 0x0000000bu, 0x00000000u, 0x00050048u, 0x0000000bu, 0x00000001u,
+   0x0000000bu, 0x00000001u, 0x00050048u, 0x0000000bu, 0x00000002u, 0x0000000bu, 0x00000003u, 0x00050048u,
+   0x0000000bu, 0x00000003u, 0x0000000bu, 0x00000004u, 0x00040047u, 0x00000023u, 0x0000000bu, 0x0000002au,
+   0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u,
+   0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040015u, 0x00000008u, 0x00000020u, 0x00000000u,
+   0x0004002bu, 0x00000008u, 0x00000009u, 0x00000001u, 0x0004001cu, 0x0000000au, 0x00000006u, 0x00000009u,
+   0x0006001eu, 0x0000000bu, 0x00000007u, 0x00000006u, 0x0000000au, 0x0000000au, 0x00040020u, 0x0000000cu,
+   0x00000003u, 0x0000000bu, 0x0004003bu, 0x0000000cu, 0x0000000du, 0x00000003u, 0x00040015u, 0x0000000eu,
+   0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000eu, 0x0000000fu, 0x00000000u, 0x00040017u, 0x00000010u,
+   0x00000006u, 0x00000002u, 0x0004002bu, 0x00000008u, 0x00000011u, 0x00000006u, 0x0004001cu, 0x00000012u,
+   0x00000010u, 0x00000011u, 0x0004002bu, 0x00000006u, 0x00000013u, 0xbf4ccccdu, 0x0004002bu, 0x00000006u,
+   0x00000014u, 0xbf19999au, 0x0005002cu, 0x00000010u, 0x00000015u, 0x00000013u, 0x00000014u, 0x0004002bu,
+   0x00000006u, 0x00000016u, 0xbe4ccccdu, 0x0005002cu, 0x00000010u, 0x00000017u, 0x00000016u, 0x00000014u,
+   0x0004002bu, 0x00000006u, 0x00000018u, 0xbf000000u, 0x0004002bu, 0x00000006u, 0x00000019u, 0x3f19999au,
+   0x0005002cu, 0x00000010u, 0x0000001au, 0x00000018u, 0x00000019u, 0x0004002bu, 0x00000006u, 0x0000001bu,
+   0x3e4ccccdu, 0x0005002cu, 0x00000010u, 0x0000001cu, 0x0000001bu, 0x00000014u, 0x0004002bu, 0x00000006u,
+   0x0000001du, 0x3f000000u, 0x0005002cu, 0x00000010u, 0x0000001eu, 0x0000001du, 0x00000019u, 0x0004002bu,
+   0x00000006u, 0x0000001fu, 0x3f4ccccdu, 0x0005002cu, 0x00000010u, 0x00000020u, 0x0000001fu, 0x00000014u,
+   0x0009002cu, 0x00000012u, 0x00000021u, 0x00000015u, 0x00000017u, 0x0000001au, 0x0000001cu, 0x0000001eu,
+   0x00000020u, 0x00040020u, 0x00000022u, 0x00000001u, 0x0000000eu, 0x0004003bu, 0x00000022u, 0x00000023u,
+   0x00000001u, 0x00040020u, 0x00000025u, 0x00000007u, 0x00000012u, 0x00040020u, 0x00000027u, 0x00000007u,
+   0x00000010u, 0x0004002bu, 0x00000006u, 0x0000002au, 0x3f800000u, 0x00040020u, 0x0000002eu, 0x00000003u,
+   0x00000007u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u,
+   0x0004003bu, 0x00000025u, 0x00000026u, 0x00000007u, 0x0004003du, 0x0000000eu, 0x00000024u, 0x00000023u,
+   0x0003003eu, 0x00000026u, 0x00000021u, 0x00050041u, 0x00000027u, 0x00000028u, 0x00000026u, 0x00000024u,
+   0x0004003du, 0x00000010u, 0x00000029u, 0x00000028u, 0x00050051u, 0x00000006u, 0x0000002bu, 0x00000029u,
+   0x00000000u, 0x00050051u, 0x00000006u, 0x0000002cu, 0x00000029u, 0x00000001u, 0x00070050u, 0x00000007u,
+   0x0000002du, 0x0000002bu, 0x0000002cu, 0x0000001du, 0x0000002au, 0x00050041u, 0x0000002eu, 0x0000002fu,
+   0x0000000du, 0x0000000fu, 0x0003003eu, 0x0000002fu, 0x0000002du, 0x000100fdu, 0x00010038u,
+};
+static const uint32_t spv_vs_line_pt[334] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000034u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+   0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+   0x0007000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000008u, 0x00000024u, 0x00030003u,
+   0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00060005u, 0x00000008u,
+   0x565f6c67u, 0x65747265u, 0x646e4978u, 0x00007865u, 0x00030005u, 0x00000012u, 0x00000070u, 0x00060005u,
+   0x00000022u, 0x505f6c67u, 0x65567265u, 0x78657472u, 0x00000000u, 0x00060006u, 0x00000022u, 0x00000000u,
+   0x505f6c67u, 0x7469736fu, 0x006e6f69u, 0x00070006u, 0x00000022u, 0x00000001u, 0x505f6c67u, 0x746e696fu,
+   0x657a6953u, 0x00000000u, 0x00070006u, 0x00000022u, 0x00000002u, 0x435f6c67u, 0x4470696cu, 0x61747369u,
+   0x0065636eu, 0x00070006u, 0x00000022u, 0x00000003u, 0x435f6c67u, 0x446c6c75u, 0x61747369u, 0x0065636eu,
+   0x00030005u, 0x00000024u, 0x00000000u, 0x00040047u, 0x00000008u, 0x0000000bu, 0x0000002au, 0x00030047u,
+   0x00000022u, 0x00000002u, 0x00050048u, 0x00000022u, 0x00000000u, 0x0000000bu, 0x00000000u, 0x00050048u,
+   0x00000022u, 0x00000001u, 0x0000000bu, 0x00000001u, 0x00050048u, 0x00000022u, 0x00000002u, 0x0000000bu,
+   0x00000003u, 0x00050048u, 0x00000022u, 0x00000003u, 0x0000000bu, 0x00000004u, 0x00020013u, 0x00000002u,
+   0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000001u, 0x00040020u,
+   0x00000007u, 0x00000001u, 0x00000006u, 0x0004003bu, 0x00000007u, 0x00000008u, 0x00000001u, 0x0004002bu,
+   0x00000006u, 0x0000000au, 0x00000002u, 0x00020014u, 0x0000000bu, 0x00030016u, 0x0000000fu, 0x00000020u,
+   0x00040017u, 0x00000010u, 0x0000000fu, 0x00000002u, 0x00040020u, 0x00000011u, 0x00000007u, 0x00000010u,
+   0x0004002bu, 0x00000006u, 0x00000014u, 0x00000000u, 0x0004002bu, 0x0000000fu, 0x00000016u, 0xbf666666u,
+   0x0004002bu, 0x0000000fu, 0x00000017u, 0x00000000u, 0x0005002cu, 0x00000010u, 0x00000018u, 0x00000016u,
+   0x00000017u, 0x0004002bu, 0x0000000fu, 0x00000019u, 0x3f666666u, 0x0005002cu, 0x00000010u, 0x0000001au,
+   0x00000019u, 0x00000017u, 0x00040017u, 0x0000001bu, 0x0000000bu, 0x00000002u, 0x00040017u, 0x0000001eu,
+   0x0000000fu, 0x00000004u, 0x00040015u, 0x0000001fu, 0x00000020u, 0x00000000u, 0x0004002bu, 0x0000001fu,
+   0x00000020u, 0x00000001u, 0x0004001cu, 0x00000021u, 0x0000000fu, 0x00000020u, 0x0006001eu, 0x00000022u,
+   0x0000001eu, 0x0000000fu, 0x00000021u, 0x00000021u, 0x00040020u, 0x00000023u, 0x00000003u, 0x00000022u,
+   0x0004003bu, 0x00000023u, 0x00000024u, 0x00000003u, 0x0004002bu, 0x0000000fu, 0x00000026u, 0x3f000000u,
+   0x0004002bu, 0x0000000fu, 0x00000027u, 0x3f800000u, 0x00040020u, 0x0000002bu, 0x00000003u, 0x0000001eu,
+   0x0007002cu, 0x0000001eu, 0x0000002eu, 0x00000017u, 0x00000017u, 0x00000026u, 0x00000027u, 0x0004002bu,
+   0x00000006u, 0x00000030u, 0x00000001u, 0x0004002bu, 0x0000000fu, 0x00000031u, 0x41000000u, 0x00040020u,
+   0x00000032u, 0x00000003u, 0x0000000fu, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
+   0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000011u, 0x00000012u, 0x00000007u, 0x0004003du, 0x00000006u,
+   0x00000009u, 0x00000008u, 0x000500b1u, 0x0000000bu, 0x0000000cu, 0x00000009u, 0x0000000au, 0x000300f7u,
+   0x0000000eu, 0x00000000u, 0x000400fau, 0x0000000cu, 0x0000000du, 0x0000002du, 0x000200f8u, 0x0000000du,
+   0x0004003du, 0x00000006u, 0x00000013u, 0x00000008u, 0x000500aau, 0x0000000bu, 0x00000015u, 0x00000013u,
+   0x00000014u, 0x00050050u, 0x0000001bu, 0x0000001cu, 0x00000015u, 0x00000015u, 0x000600a9u, 0x00000010u,
+   0x0000001du, 0x0000001cu, 0x00000018u, 0x0000001au, 0x0003003eu, 0x00000012u, 0x0000001du, 0x0004003du,
+   0x00000010u, 0x00000025u, 0x00000012u, 0x00050051u, 0x0000000fu, 0x00000028u, 0x00000025u, 0x00000000u,
+   0x00050051u, 0x0000000fu, 0x00000029u, 0x00000025u, 0x00000001u, 0x00070050u, 0x0000001eu, 0x0000002au,
+   0x00000028u, 0x00000029u, 0x00000026u, 0x00000027u, 0x00050041u, 0x0000002bu, 0x0000002cu, 0x00000024u,
+   0x00000014u, 0x0003003eu, 0x0000002cu, 0x0000002au, 0x000200f9u, 0x0000000eu, 0x000200f8u, 0x0000002du,
+   0x00050041u, 0x0000002bu, 0x0000002fu, 0x00000024u, 0x00000014u, 0x0003003eu, 0x0000002fu, 0x0000002eu,
+   0x00050041u, 0x00000032u, 0x00000033u, 0x00000024u, 0x00000030u, 0x0003003eu, 0x00000033u, 0x00000031u,
+   0x000200f9u, 0x0000000eu, 0x000200f8u, 0x0000000eu, 0x000100fdu, 0x00010038u,
+};
+static const uint32_t spv_fs_solid_red[88] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x0000000du, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+   0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+   0x0006000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00030010u, 0x00000004u,
+   0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u,
+   0x00050005u, 0x00000009u, 0x5f74756fu, 0x6f6c6f63u, 0x00000072u, 0x00040047u, 0x00000009u, 0x0000001eu,
+   0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
+   0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u,
+   0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000000au,
+   0x3f800000u, 0x0004002bu, 0x00000006u, 0x0000000bu, 0x00000000u, 0x0007002cu, 0x00000007u, 0x0000000cu,
+   0x0000000au, 0x0000000bu, 0x0000000bu, 0x0000000au, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
+   0x00000003u, 0x000200f8u, 0x00000005u, 0x0003003eu, 0x00000009u, 0x0000000cu, 0x000100fdu, 0x00010038u,
+};
+static const uint32_t spv_fs_solid_green[88] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x0000000du, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+   0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+   0x0006000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00030010u, 0x00000004u,
+   0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u,
+   0x00050005u, 0x00000009u, 0x5f74756fu, 0x6f6c6f63u, 0x00000072u, 0x00040047u, 0x00000009u, 0x0000001eu,
+   0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
+   0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u,
+   0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000000au,
+   0x00000000u, 0x0004002bu, 0x00000006u, 0x0000000bu, 0x3f800000u, 0x0007002cu, 0x00000007u, 0x0000000cu,
+   0x0000000au, 0x0000000bu, 0x0000000au, 0x0000000bu, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
+   0x00000003u, 0x000200f8u, 0x00000005u, 0x0003003eu, 0x00000009u, 0x0000000cu, 0x000100fdu, 0x00010038u,
+};
+static const uint32_t spv_fs_solid_blue[88] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x0000000du, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+   0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+   0x0006000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00030010u, 0x00000004u,
+   0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u,
+   0x00050005u, 0x00000009u, 0x5f74756fu, 0x6f6c6f63u, 0x00000072u, 0x00040047u, 0x00000009u, 0x0000001eu,
+   0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
+   0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u,
+   0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000000au,
+   0x00000000u, 0x0004002bu, 0x00000006u, 0x0000000bu, 0x3f800000u, 0x0007002cu, 0x00000007u, 0x0000000cu,
+   0x0000000au, 0x0000000au, 0x0000000bu, 0x0000000bu, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
+   0x00000003u, 0x000200f8u, 0x00000005u, 0x0003003eu, 0x00000009u, 0x0000000cu, 0x000100fdu, 0x00010038u,
+};
+static const uint32_t spv_fs_front_facing[137] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000015u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+   0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+   0x0007000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x0000000cu, 0x00030010u,
+   0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du,
+   0x00000000u, 0x00050005u, 0x00000009u, 0x5f74756fu, 0x6f6c6f63u, 0x00000072u, 0x00060005u, 0x0000000cu,
+   0x465f6c67u, 0x746e6f72u, 0x69636146u, 0x0000676eu, 0x00040047u, 0x00000009u, 0x0000001eu, 0x00000000u,
+   0x00040047u, 0x0000000cu, 0x0000000bu, 0x00000011u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
+   0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u,
+   0x00040020u, 0x00000008u, 0x00000003u, 0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u,
+   0x00020014u, 0x0000000au, 0x00040020u, 0x0000000bu, 0x00000001u, 0x0000000au, 0x0004003bu, 0x0000000bu,
+   0x0000000cu, 0x00000001u, 0x0004002bu, 0x00000006u, 0x0000000eu, 0x00000000u, 0x0004002bu, 0x00000006u,
+   0x0000000fu, 0x3f800000u, 0x0007002cu, 0x00000007u, 0x00000010u, 0x0000000eu, 0x0000000fu, 0x0000000eu,
+   0x0000000fu, 0x0007002cu, 0x00000007u, 0x00000011u, 0x0000000eu, 0x0000000eu, 0x0000000fu, 0x0000000fu,
+   0x00040017u, 0x00000012u, 0x0000000au, 0x00000004u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
+   0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003du, 0x0000000au, 0x0000000du, 0x0000000cu, 0x00070050u,
+   0x00000012u, 0x00000013u, 0x0000000du, 0x0000000du, 0x0000000du, 0x0000000du, 0x000600a9u, 0x00000007u,
+   0x00000014u, 0x00000013u, 0x00000010u, 0x00000011u, 0x0003003eu, 0x00000009u, 0x00000014u, 0x000100fdu,
+   0x00010038u,
+};
+
 struct pc_data {
    float color[4];
    float uv[2];
@@ -459,6 +604,8 @@ struct vk_ctx {
    PFN_vkCmdSetStencilTestEnable CmdSetStencilTestEnable;
    PFN_vkCmdSetStencilOp CmdSetStencilOp;
    PFN_vkCmdSetStencilReference CmdSetStencilReference;
+   PFN_vkCmdSetCullMode CmdSetCullModeEXT;
+   PFN_vkCmdSetFrontFace CmdSetFrontFaceEXT;
    PFN_vkCmdSetPolygonModeEXT CmdSetPolygonModeEXT;
    PFN_vkCmdSetDepthClampEnableEXT CmdSetDepthClampEnableEXT;
    PFN_vkCmdSetDepthClipEnableEXT CmdSetDepthClipEnableEXT;
@@ -1444,6 +1591,10 @@ main(int argc, char **argv)
       c.dev, "vkCmdSetStencilOpEXT");
    c.CmdSetStencilReference = (PFN_vkCmdSetStencilReference)p_GetDeviceProcAddr(
       c.dev, "vkCmdSetStencilReference");
+   c.CmdSetCullModeEXT = (PFN_vkCmdSetCullMode)p_GetDeviceProcAddr(
+      c.dev, "vkCmdSetCullModeEXT");
+   c.CmdSetFrontFaceEXT = (PFN_vkCmdSetFrontFace)p_GetDeviceProcAddr(
+      c.dev, "vkCmdSetFrontFaceEXT");
    c.CmdSetPolygonModeEXT = (PFN_vkCmdSetPolygonModeEXT)p_GetDeviceProcAddr(
       c.dev, "vkCmdSetPolygonModeEXT");
    c.CmdSetDepthClampEnableEXT = (PFN_vkCmdSetDepthClampEnableEXT)p_GetDeviceProcAddr(
@@ -1451,7 +1602,8 @@ main(int argc, char **argv)
    c.CmdSetDepthClipEnableEXT = (PFN_vkCmdSetDepthClipEnableEXT)p_GetDeviceProcAddr(
       c.dev, "vkCmdSetDepthClipEnableEXT");
    CHECK_TRUE(c.CmdSetStencilTestEnable && c.CmdSetStencilOp &&
-              c.CmdSetStencilReference && c.CmdSetPolygonModeEXT &&
+              c.CmdSetStencilReference && c.CmdSetCullModeEXT &&
+              c.CmdSetFrontFaceEXT && c.CmdSetPolygonModeEXT &&
               c.CmdSetDepthClampEnableEXT && c.CmdSetDepthClipEnableEXT,
               "missing dynamic state entrypoints");
 
@@ -1961,6 +2113,10 @@ main(int argc, char **argv)
             .compareMask = 0xff,
             .writeMask = 0xff,
          },
+         .back = {
+            .compareMask = 0xff,
+            .writeMask = 0xff,
+         },
       };
       VkGraphicsPipelineCreateInfo gpci_lo = {
          .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -2357,6 +2513,321 @@ main(int argc, char **argv)
       c.DestroyDescriptorSetLayout(c.dev, dsl, NULL);
       c.DestroyBuffer(c.dev, ssbo, NULL);
       c.FreeMemory(c.dev, smem, NULL);
+   }
+
+   /* 9. Face culling, winding_ccw, negative viewport height, dynamic
+    *    CmdSetCullMode/CmdSetFrontFace, gl_FrontFacing, and two-sided stencil.
+    */
+   {
+      VkShaderModule vs_tris = create_sm(&c, spv_vs_two_tris, sizeof(spv_vs_two_tris) / sizeof(spv_vs_two_tris[0]));
+      VkShaderModule vs_lp = create_sm(&c, spv_vs_line_pt, sizeof(spv_vs_line_pt) / sizeof(spv_vs_line_pt[0]));
+      VkShaderModule fs_red = create_sm(&c, spv_fs_solid_red, sizeof(spv_fs_solid_red) / sizeof(spv_fs_solid_red[0]));
+      VkShaderModule fs_green = create_sm(&c, spv_fs_solid_green, sizeof(spv_fs_solid_green) / sizeof(spv_fs_solid_green[0]));
+      VkShaderModule fs_blue = create_sm(&c, spv_fs_solid_blue, sizeof(spv_fs_solid_blue) / sizeof(spv_fs_solid_blue[0]));
+      VkShaderModule fs_ff = create_sm(&c, spv_fs_front_facing, sizeof(spv_fs_front_facing) / sizeof(spv_fs_front_facing[0]));
+      VkPipelineLayout pl_empty;
+      CHECK_VK(c.CreatePipelineLayout(
+         c.dev, &(VkPipelineLayoutCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO },
+         NULL, &pl_empty));
+
+      const VkCullModeFlags culls[4] = {
+         VK_CULL_MODE_NONE, VK_CULL_MODE_FRONT_BIT,
+         VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_AND_BACK,
+      };
+      const VkFrontFace ffs[2] = { VK_FRONT_FACE_CLOCKWISE, VK_FRONT_FACE_COUNTER_CLOCKWISE };
+      const float clr_black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+      const uint8_t px_black[4] = { 0x00, 0x00, 0x00, 0xff };
+      const uint8_t px_red[4] = { 0xff, 0x00, 0x00, 0xff };
+      const uint8_t px_green[4] = { 0x00, 0xff, 0x00, 0xff };
+      const uint8_t px_blue[4] = { 0x00, 0x00, 0xff, 0xff };
+
+      /* 9a/9b: Dynamic CmdSetCullMode + CmdSetFrontFace across +H and -H viewports. */
+      VkDynamicState dyn_cf[] = {
+         VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+         VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
+      };
+      VkPipelineShaderStageCreateInfo st_tri[2] = {
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_tris, .pName = "main" },
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_red, .pName = "main" },
+      };
+      VkPipelineVertexInputStateCreateInfo vi0 = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      };
+      VkPipelineInputAssemblyStateCreateInfo ia0 = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      };
+      VkPipelineViewportStateCreateInfo vps0 = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1, .scissorCount = 1,
+      };
+      VkPipelineRasterizationStateCreateInfo rs0 = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .polygonMode = VK_POLYGON_MODE_FILL,
+         .cullMode = VK_CULL_MODE_NONE,
+         .frontFace = VK_FRONT_FACE_CLOCKWISE,
+         .lineWidth = 1.0f,
+      };
+      VkPipelineMultisampleStateCreateInfo ms0 = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      };
+      VkPipelineDepthStencilStateCreateInfo dss0 = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      };
+      VkPipelineColorBlendAttachmentState cba0 = { .colorWriteMask = 0xf };
+      VkPipelineColorBlendStateCreateInfo cb0 = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1, .pAttachments = &cba0,
+      };
+      VkPipelineDynamicStateCreateInfo dyns0 = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .dynamicStateCount = 4U, .pDynamicStates = dyn_cf,
+      };
+      VkGraphicsPipelineCreateInfo gpci0 = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .stageCount = 2, .pStages = st_tri,
+         .pVertexInputState = &vi0, .pInputAssemblyState = &ia0,
+         .pViewportState = &vps0, .pRasterizationState = &rs0,
+         .pMultisampleState = &ms0, .pDepthStencilState = &dss0,
+         .pColorBlendState = &cb0, .pDynamicState = &dyns0,
+         .layout = pl_empty, .renderPass = rt.rp,
+      };
+      VkPipeline pipe_dyn;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gpci0, NULL, &pipe_dyn));
+
+      VkRect2D sc_full = { { 0, 0 }, { rt.w, rt.h } };
+      for (int neg_vp = 0; neg_vp <= 1; neg_vp++) {
+         VkViewport vp = neg_vp
+            ? (VkViewport){ 0.0f, (float)rt.h, (float)rt.w, -(float)rt.h, 0.0f, 1.0f }
+            : (VkViewport){ 0.0f, 0.0f, (float)rt.w, (float)rt.h, 0.0f, 1.0f };
+         for (int fi = 0; fi < 2; fi++) {
+            for (int ci = 0; ci < 4; ci++) {
+               /* Left tri is CW in +H screen space, CCW in -H screen space. */
+               const bool left_is_front = (fi == 0) ^ (neg_vp != 0);
+               const bool expect_left =
+                  (culls[ci] == VK_CULL_MODE_NONE) ||
+                  (culls[ci] == VK_CULL_MODE_BACK_BIT && left_is_front) ||
+                  (culls[ci] == VK_CULL_MODE_FRONT_BIT && !left_is_front);
+               const bool expect_right =
+                  (culls[ci] == VK_CULL_MODE_NONE) ||
+                  (culls[ci] == VK_CULL_MODE_BACK_BIT && !left_is_front) ||
+                  (culls[ci] == VK_CULL_MODE_FRONT_BIT && left_is_front);
+
+               begin_cmd(&c);
+               begin_rp_clear(&c, &rt, clr_black, true);
+               c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_dyn);
+               c.CmdSetViewport(c.cmd, 0, 1, &vp);
+               c.CmdSetScissor(c.cmd, 0, 1, &sc_full);
+               c.CmdSetCullModeEXT(c.cmd, culls[ci]);
+               c.CmdSetFrontFaceEXT(c.cmd, ffs[fi]);
+               c.CmdDraw(c.cmd, 6, 1, 0, 0);
+               c.CmdEndRenderPass(c.cmd);
+               copy_rt_to_readback(&c, &rt);
+               submit_wait(&c);
+
+               if (verify_pixels) {
+                  char label[64];
+                  snprintf(label, sizeof(label), "cull_left(vp=%s,ff=%s,c=%d)",
+                           neg_vp ? "-H" : "+H", fi ? "CCW" : "CW", ci);
+                  verify_rt_px(&c, &rt, 16, 32, expect_left ? px_red : px_black, 2, label);
+                  snprintf(label, sizeof(label), "cull_right(vp=%s,ff=%s,c=%d)",
+                           neg_vp ? "-H" : "+H", fi ? "CCW" : "CW", ci);
+                  verify_rt_px(&c, &rt, 48, 32, expect_right ? px_red : px_black, 2, label);
+               }
+            }
+         }
+      }
+      c.DestroyPipeline(c.dev, pipe_dyn, NULL);
+      if (verify_pixels)
+         printf("  PASS [cull/winding x16 dyn] (CW/CCW x +H/-H x NONE/FRONT/BACK/BOTH)\n");
+      else
+         printf("  PASS [cull/winding x16 dyn] (submitted under drm-shim)\n");
+
+      /* 9c: gl_FrontFacing across +H/-H and CW/CCW. */
+      st_tri[1].module = fs_ff;
+      VkPipeline pipe_ff;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gpci0, NULL, &pipe_ff));
+      for (int neg_vp = 0; neg_vp <= 1; neg_vp++) {
+         VkViewport vp = neg_vp
+            ? (VkViewport){ 0.0f, (float)rt.h, (float)rt.w, -(float)rt.h, 0.0f, 1.0f }
+            : (VkViewport){ 0.0f, 0.0f, (float)rt.w, (float)rt.h, 0.0f, 1.0f };
+         for (int fi = 0; fi < 2; fi++) {
+            const bool left_is_front = (fi == 0) ^ (neg_vp != 0);
+            begin_cmd(&c);
+            begin_rp_clear(&c, &rt, clr_black, true);
+            c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_ff);
+            c.CmdSetViewport(c.cmd, 0, 1, &vp);
+            c.CmdSetScissor(c.cmd, 0, 1, &sc_full);
+            c.CmdSetCullModeEXT(c.cmd, VK_CULL_MODE_NONE);
+            c.CmdSetFrontFaceEXT(c.cmd, ffs[fi]);
+            c.CmdDraw(c.cmd, 6, 1, 0, 0);
+            c.CmdEndRenderPass(c.cmd);
+            copy_rt_to_readback(&c, &rt);
+            submit_wait(&c);
+            if (verify_pixels) {
+               char label[64];
+               snprintf(label, sizeof(label), "gl_FrontFacing_L(vp=%s,ff=%s)",
+                        neg_vp ? "-H" : "+H", fi ? "CCW" : "CW");
+               verify_rt_px(&c, &rt, 16, 32, left_is_front ? px_green : px_blue, 2, label);
+               snprintf(label, sizeof(label), "gl_FrontFacing_R(vp=%s,ff=%s)",
+                        neg_vp ? "-H" : "+H", fi ? "CCW" : "CW");
+               verify_rt_px(&c, &rt, 48, 32, left_is_front ? px_blue : px_green, 2, label);
+            }
+         }
+      }
+      c.DestroyPipeline(c.dev, pipe_ff, NULL);
+      if (verify_pixels)
+         printf("  PASS [gl_FrontFacing x4] (CW/CCW x +H/-H)\n");
+      else
+         printf("  PASS [gl_FrontFacing x4] (submitted under drm-shim)\n");
+
+      /* 9d: Non-triangle primitives ignore FRONT_AND_BACK and have gl_FrontFacing==true. */
+      st_tri[0].module = vs_lp;
+      st_tri[1].module = fs_ff;
+      ia0.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+      rs0.cullMode = VK_CULL_MODE_FRONT_AND_BACK;
+      rs0.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+      VkDynamicState dyn_vp_sc[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+      dyns0.dynamicStateCount = 2;
+      dyns0.pDynamicStates = dyn_vp_sc;
+      VkPipeline pipe_line_fb;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gpci0, NULL, &pipe_line_fb));
+      begin_cmd(&c);
+      begin_rp_clear(&c, &rt, clr_black, true);
+      c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_line_fb);
+      VkViewport vp_pos = { 0.0f, 0.0f, (float)rt.w, (float)rt.h, 0.0f, 1.0f };
+      c.CmdSetViewport(c.cmd, 0, 1, &vp_pos);
+      c.CmdSetScissor(c.cmd, 0, 1, &sc_full);
+      c.CmdDraw(c.cmd, 2, 1, 0, 0);
+      c.CmdEndRenderPass(c.cmd);
+      copy_rt_to_readback(&c, &rt);
+      submit_wait(&c);
+      c.DestroyPipeline(c.dev, pipe_line_fb, NULL);
+      if (verify_pixels) {
+         void *ptr = NULL;
+         CHECK_VK(c.MapMemory(c.dev, rt.read_mem, 0, (VkDeviceSize)rt.w * rt.h * 4U, 0, &ptr));
+         const uint8_t *px = (const uint8_t *)ptr;
+         uint32_t gcnt = 0U, bcnt = 0U;
+         for (uint32_t k = 0U; k < rt.w * rt.h; k++) {
+            if (px[k * 4U + 1U] > 200U && px[k * 4U + 0U] < 30U && px[k * 4U + 2U] < 30U)
+               gcnt++;
+            else if (px[k * 4U + 2U] > 200U && px[k * 4U + 0U] < 30U && px[k * 4U + 1U] < 30U)
+               bcnt++;
+         }
+         c.UnmapMemory(c.dev, rt.read_mem);
+         CHECK_TRUE(gcnt > 0U && bcnt == 0U,
+                    "LINE_LIST with FRONT_AND_BACK must draw with gl_FrontFacing==true");
+         printf("  PASS [line FRONT_AND_BACK + gl_FrontFacing] green_px=%u\n", gcnt);
+      }
+
+      /* 9e: Two-sided stencil (front.ref=0xAA -> green, back.ref=0x55 -> blue). */
+      st_tri[0].module = vs_tris;
+      st_tri[1].module = fs_red;
+      ia0.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      rs0.cullMode = VK_CULL_MODE_NONE;
+      dyns0.dynamicStateCount = 4U;
+      dyns0.pDynamicStates = dyn_cf;
+      VkStencilOpState sf_w = {
+         .failOp = VK_STENCIL_OP_REPLACE, .passOp = VK_STENCIL_OP_REPLACE,
+         .depthFailOp = VK_STENCIL_OP_REPLACE, .compareOp = VK_COMPARE_OP_ALWAYS,
+         .compareMask = 0xffU, .writeMask = 0xffU, .reference = 0xAAU,
+      };
+      VkStencilOpState sb_w = sf_w;
+      sb_w.reference = 0x55U;
+      VkPipelineDepthStencilStateCreateInfo dss_w = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+         .stencilTestEnable = VK_TRUE, .front = sf_w, .back = sb_w,
+      };
+      VkPipelineColorBlendAttachmentState cba_none = { .colorWriteMask = 0x0 };
+      VkPipelineColorBlendStateCreateInfo cb_none = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1, .pAttachments = &cba_none,
+      };
+      gpci0.pDepthStencilState = &dss_w;
+      gpci0.pColorBlendState = &cb_none;
+      VkPipeline pipe_st_w, pipe_st_g, pipe_st_b;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gpci0, NULL, &pipe_st_w));
+
+      VkPipelineShaderStageCreateInfo st_quad[2] = {
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_fsz, .pName = "main" },
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_green, .pName = "main" },
+      };
+      VkStencilOpState sf_eq_aa = {
+         .failOp = VK_STENCIL_OP_KEEP, .passOp = VK_STENCIL_OP_KEEP,
+         .depthFailOp = VK_STENCIL_OP_KEEP, .compareOp = VK_COMPARE_OP_EQUAL,
+         .compareMask = 0xffU, .writeMask = 0x00U, .reference = 0xAAU,
+      };
+      VkPipelineDepthStencilStateCreateInfo dss_eq = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+         .stencilTestEnable = VK_TRUE, .front = sf_eq_aa, .back = sf_eq_aa,
+      };
+      dyns0.dynamicStateCount = 2;
+      dyns0.pDynamicStates = dyn_vp_sc;
+      gpci0.pStages = st_quad;
+      gpci0.pDepthStencilState = &dss_eq;
+      gpci0.pColorBlendState = &cb0;
+      gpci0.layout = pl_basic;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gpci0, NULL, &pipe_st_g));
+
+      st_quad[1].module = fs_blue;
+      dss_eq.front.reference = 0x55U;
+      dss_eq.back.reference = 0x55U;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gpci0, NULL, &pipe_st_b));
+
+      for (int neg_vp = 0; neg_vp <= 1; neg_vp++) {
+         VkViewport vp = neg_vp
+            ? (VkViewport){ 0.0f, (float)rt.h, (float)rt.w, -(float)rt.h, 0.0f, 1.0f }
+            : (VkViewport){ 0.0f, 0.0f, (float)rt.w, (float)rt.h, 0.0f, 1.0f };
+         for (int fi = 0; fi < 2; fi++) {
+            const bool left_is_front = (fi == 0) ^ (neg_vp != 0);
+            begin_cmd(&c);
+            begin_rp_clear(&c, &rt, clr_black, true);
+            c.CmdSetScissor(c.cmd, 0, 1, &sc_full);
+            c.CmdSetViewport(c.cmd, 0, 1, &vp);
+            c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_st_w);
+            c.CmdSetCullModeEXT(c.cmd, VK_CULL_MODE_NONE);
+            c.CmdSetFrontFaceEXT(c.cmd, ffs[fi]);
+            c.CmdDraw(c.cmd, 6, 1, 0, 0);
+
+            struct pc_data pc_id = { .color = { 1, 1, 1, 1 }, .zval = 0.5f };
+            c.CmdPushConstants(c.cmd, pl_basic, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                               sizeof(pc_id), &pc_id);
+            c.CmdSetViewport(c.cmd, 0, 1, &vp_pos);
+            c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_st_g);
+            c.CmdDraw(c.cmd, 3, 1, 0, 0);
+            c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_st_b);
+            c.CmdDraw(c.cmd, 3, 1, 0, 0);
+            c.CmdEndRenderPass(c.cmd);
+            copy_rt_to_readback(&c, &rt);
+            submit_wait(&c);
+            if (verify_pixels) {
+               verify_rt_px(&c, &rt, 16, 32, left_is_front ? px_green : px_blue, 2,
+                            "two_sided_stencil_L");
+               verify_rt_px(&c, &rt, 48, 32, left_is_front ? px_blue : px_green, 2,
+                            "two_sided_stencil_R");
+            }
+         }
+      }
+      if (verify_pixels)
+         printf("  PASS [two-sided stencil x4] (CW/CCW x +H/-H)\n");
+      else
+         printf("  PASS [two-sided stencil x4] (submitted under drm-shim)\n");
+
+      c.DestroyPipeline(c.dev, pipe_st_b, NULL);
+      c.DestroyPipeline(c.dev, pipe_st_g, NULL);
+      c.DestroyPipeline(c.dev, pipe_st_w, NULL);
+      c.DestroyPipelineLayout(c.dev, pl_empty, NULL);
+      c.DestroyShaderModule(c.dev, fs_ff, NULL);
+      c.DestroyShaderModule(c.dev, fs_blue, NULL);
+      c.DestroyShaderModule(c.dev, fs_green, NULL);
+      c.DestroyShaderModule(c.dev, fs_red, NULL);
+      c.DestroyShaderModule(c.dev, vs_lp, NULL);
+      c.DestroyShaderModule(c.dev, vs_tris, NULL);
    }
 
    c.DestroyPipelineLayout(c.dev, pl_basic, NULL);
