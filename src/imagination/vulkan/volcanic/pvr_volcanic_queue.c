@@ -1792,6 +1792,23 @@ pvr_volcanic_rt_slot_release(struct pvr_rt_dataset *rt_dataset,
    mtx_unlock(&rt_dataset->volcanic_slot_mtx);
 }
 
+static uint32_t
+pvr_volcanic_encode_bgobjdepth(VkFormat ds_format, float depth)
+{
+   const double clamped =
+      isnan(depth) ? 0.0 : (double)CLAMP(depth, 0.0f, 1.0f);
+
+   switch (ds_format) {
+   case VK_FORMAT_D24_UNORM_S8_UINT:
+   case VK_FORMAT_X8_D24_UNORM_PACK32:
+      return (uint32_t)(clamped * 16777215.0 + 0.5);
+   case VK_FORMAT_D16_UNORM:
+      return (uint32_t)(clamped * 65535.0 + 0.5);
+   default:
+      return fui(depth);
+   }
+}
+
 static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
@@ -1889,13 +1906,14 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          bind_scissor_dbias ? sub_cmd->dbias_base
             : PVR_DEV_ADDR_INVALID,
       .isp_oclqry_base = PVR_DEV_ADDR_INVALID,
-      .isp_zlsctl = 0ULL,
-      .isp_zload_store_base = PVR_DEV_ADDR_INVALID,
-      .isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID,
+      .isp_zlsctl = sub_cmd->isp_zlsctl,
+      .isp_zload_store_base = sub_cmd->isp_zload_store_base,
+      .isp_stencil_load_store_base = sub_cmd->isp_stencil_load_store_base,
       .border_color_table_addr = pvr_volcanic_border_color_table_addr(device),
       .usc_pixel_output_ctrl = sub_cmd->usc_pixel_output_ctrl,
-      .isp_bgobjdepth = sub_cmd->depth_clear ? fui(sub_cmd->ds_clear_value.depth)
-                                             : 0x3f800000U, /* 1.0f */
+      .isp_bgobjdepth = pvr_volcanic_encode_bgobjdepth(
+         sub_cmd->ds_format,
+         sub_cmd->depth_clear ? sub_cmd->ds_clear_value.depth : 1.0f),
       .isp_bgobjvals =
          (enable_bg_tag ? 0x200U : 0U) |
          ((sub_cmd->has_stencil_buffer || sub_cmd->stencil_clear) ? 0x100U : 0U) |
@@ -1906,9 +1924,10 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       .event_pixel_pds_info = (1U << 9) | 1U, /* usc_sr_size=1, const_size=1 */
       .view_idx = 0U,
       .event_pixel_pds_data = sub_cmd->eot_pds_data_offset,
-      .zls_stride = 0U,
-      .sls_stride = 0U,
+      .zls_stride = sub_cmd->zls_stride,
+      .sls_stride = sub_cmd->sls_stride,
    };
+   memcpy(frag_info.zls_words, sub_cmd->zls_words, sizeof(frag_info.zls_words));
    memcpy(frag_info.pbe_word[0],
           sub_cmd->pbe_reg_words,
           sizeof(sub_cmd->pbe_reg_words));

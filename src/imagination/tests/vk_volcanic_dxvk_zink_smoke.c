@@ -610,6 +610,8 @@ struct vk_ctx {
    PFN_vkCmdSetDepthClampEnableEXT CmdSetDepthClampEnableEXT;
    PFN_vkCmdSetDepthClipEnableEXT CmdSetDepthClipEnableEXT;
    PFN_vkCmdClearDepthStencilImage CmdClearDepthStencilImage;
+   PFN_vkCmdBeginRenderingKHR CmdBeginRenderingKHR;
+   PFN_vkCmdEndRenderingKHR CmdEndRenderingKHR;
    PFN_vkCreateQueryPool CreateQueryPool;
    PFN_vkDestroyQueryPool DestroyQueryPool;
    PFN_vkGetQueryPoolResults GetQueryPoolResults;
@@ -1462,6 +1464,7 @@ main(int argc, char **argv)
 
    const char *exts[] = {
       VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME,
+      VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
       VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
       VK_EXT_4444_FORMATS_EXTENSION_NAME,
       VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
@@ -1494,9 +1497,14 @@ main(int argc, char **argv)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
       .synchronization2 = VK_TRUE,
    };
+   VkPhysicalDeviceDynamicRenderingFeatures en_dyn_ren = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+      .pNext = &en_sync2,
+      .dynamicRendering = VK_TRUE,
+   };
    VkPhysicalDeviceRobustness2FeaturesEXT en_rob2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
-      .pNext = &en_sync2,
+      .pNext = &en_dyn_ren,
       .robustBufferAccess2 = VK_TRUE,
    };
    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT en_eds3 = {
@@ -1634,10 +1642,15 @@ main(int argc, char **argv)
       c.dev, "vkCmdSetDepthClampEnableEXT");
    c.CmdSetDepthClipEnableEXT = (PFN_vkCmdSetDepthClipEnableEXT)p_GetDeviceProcAddr(
       c.dev, "vkCmdSetDepthClipEnableEXT");
+   c.CmdBeginRenderingKHR = (PFN_vkCmdBeginRenderingKHR)p_GetDeviceProcAddr(
+      c.dev, "vkCmdBeginRenderingKHR");
+   c.CmdEndRenderingKHR = (PFN_vkCmdEndRenderingKHR)p_GetDeviceProcAddr(
+      c.dev, "vkCmdEndRenderingKHR");
    CHECK_TRUE(c.CmdSetStencilTestEnable && c.CmdSetStencilOp &&
               c.CmdSetStencilReference && c.CmdSetCullModeEXT &&
               c.CmdSetFrontFaceEXT && c.CmdSetPolygonModeEXT &&
-              c.CmdSetDepthClampEnableEXT && c.CmdSetDepthClipEnableEXT,
+              c.CmdSetDepthClampEnableEXT && c.CmdSetDepthClipEnableEXT &&
+              c.CmdBeginRenderingKHR && c.CmdEndRenderingKHR,
               "missing dynamic state entrypoints");
 
    PFN_vkGetDeviceQueue p_gdq =
@@ -3146,6 +3159,584 @@ main(int argc, char **argv)
          c.FreeMemory(c.dev, tw_mem, NULL);
       }
       printf("  PASS [CmdClearDepthStencilImage] (5 DS formats + aspect/mip/layer + 64x64 twiddled)\n");
+   }
+
+   /* 9b. ZLS External Depth/Stencil LOAD_OP_LOAD & STORE_OP_STORE across RenderPass & DynamicRendering */
+   {
+      const VkFormat zls_fmts[] = {
+         VK_FORMAT_D24_UNORM_S8_UINT,
+         VK_FORMAT_D32_SFLOAT_S8_UINT,
+         VK_FORMAT_D32_SFLOAT,
+         VK_FORMAT_D16_UNORM,
+         VK_FORMAT_S8_UINT,
+      };
+      const char *zls_names[] = {
+         "ZLS_D24S8",
+         "ZLS_D32S8",
+         "ZLS_D32F",
+         "ZLS_D16",
+         "ZLS_S8",
+      };
+      for (uint32_t fi = 0U; fi < 5U; fi++) {
+         const VkFormat ds_fmt = zls_fmts[fi];
+         const bool has_d = ds_fmt != VK_FORMAT_S8_UINT;
+         const bool has_s = ds_fmt == VK_FORMAT_D24_UNORM_S8_UINT ||
+                            ds_fmt == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+                            ds_fmt == VK_FORMAT_S8_UINT;
+         const VkImageAspectFlags ds_asp =
+            (has_d ? VK_IMAGE_ASPECT_DEPTH_BIT : 0U) |
+            (has_s ? VK_IMAGE_ASPECT_STENCIL_BIT : 0U);
+
+         VkImage ds_img;
+         VkDeviceMemory ds_mem;
+         VkImageView ds_view;
+         VkImageCreateInfo dci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = ds_fmt,
+            .extent = { 64U, 64U, 1U },
+            .mipLevels = 1U,
+            .arrayLayers = 1U,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         };
+         CHECK_VK(c.CreateImage(c.dev, &dci, NULL, &ds_img));
+         VkMemoryRequirements dreq;
+         c.GetImageMemoryRequirements(c.dev, ds_img, &dreq);
+         VkMemoryAllocateInfo dmai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = dreq.size,
+            .memoryTypeIndex = find_mem_type(&c, dreq.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+         };
+         CHECK_VK(c.AllocateMemory(c.dev, &dmai, NULL, &ds_mem));
+         CHECK_VK(c.BindImageMemory(c.dev, ds_img, ds_mem, 0));
+         VkImageViewCreateInfo dvci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = ds_img,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = ds_fmt,
+            .subresourceRange = { ds_asp, 0U, 1U, 0U, 1U },
+         };
+         CHECK_VK(c.CreateImageView(c.dev, &dvci, NULL, &ds_view));
+
+         VkAttachmentDescription rp1_atts[2] = {
+            {
+               .format = VK_FORMAT_R8G8B8A8_UNORM,
+               .samples = VK_SAMPLE_COUNT_1_BIT,
+               .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+               .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+               .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+               .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+               .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            },
+            {
+               .format = ds_fmt,
+               .samples = VK_SAMPLE_COUNT_1_BIT,
+               .loadOp = has_d ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+               .storeOp = has_d ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+               .stencilLoadOp = has_s ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+               .stencilStoreOp = has_s ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+               .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+               .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            },
+         };
+         VkAttachmentDescription rp2_atts[2] = {
+            {
+               .format = VK_FORMAT_R8G8B8A8_UNORM,
+               .samples = VK_SAMPLE_COUNT_1_BIT,
+               .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+               .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+               .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+               .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            },
+            {
+               .format = ds_fmt,
+               .samples = VK_SAMPLE_COUNT_1_BIT,
+               .loadOp = has_d ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+               .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+               .stencilLoadOp = has_s ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+               .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+               .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+               .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            },
+         };
+         VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+         VkAttachmentReference dref = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+         VkSubpassDescription subp = {
+            .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &cref,
+            .pDepthStencilAttachment = &dref,
+         };
+         VkRenderPass rp1, rp2;
+         VkFramebuffer fb1, fb2;
+         VkRenderPassCreateInfo rpci1 = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            .attachmentCount = 2U, .pAttachments = rp1_atts,
+            .subpassCount = 1U, .pSubpasses = &subp,
+         };
+         VkRenderPassCreateInfo rpci2 = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            .attachmentCount = 2U, .pAttachments = rp2_atts,
+            .subpassCount = 1U, .pSubpasses = &subp,
+         };
+         CHECK_VK(c.CreateRenderPass(c.dev, &rpci1, NULL, &rp1));
+         CHECK_VK(c.CreateRenderPass(c.dev, &rpci2, NULL, &rp2));
+         VkImageView fbvs[2] = { rt.color_view, ds_view };
+         VkFramebufferCreateInfo fbci1 = {
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .renderPass = rp1, .attachmentCount = 2U, .pAttachments = fbvs,
+            .width = 64U, .height = 64U, .layers = 1U,
+         };
+         VkFramebufferCreateInfo fbci2 = {
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .renderPass = rp2, .attachmentCount = 2U, .pAttachments = fbvs,
+            .width = 64U, .height = 64U, .layers = 1U,
+         };
+         CHECK_VK(c.CreateFramebuffer(c.dev, &fbci1, NULL, &fb1));
+         CHECK_VK(c.CreateFramebuffer(c.dev, &fbci2, NULL, &fb2));
+
+         VkDynamicState dstates[4] = {
+            VK_DYNAMIC_STATE_SCISSOR,
+            VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
+            VK_DYNAMIC_STATE_STENCIL_OP,
+            VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+         };
+         VkPipelineDynamicStateCreateInfo dyn_ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = 4U, .pDynamicStates = dstates,
+         };
+         VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_fsz, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_vc, .pName = "main" },
+         };
+         VkPipelineVertexInputStateCreateInfo vi = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         };
+         VkPipelineInputAssemblyStateCreateInfo ia = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         };
+         VkViewport vp = { 0, 0, 64, 64, 0, 1 };
+         VkRect2D sc = { { 0, 0 }, { 64, 64 } };
+         VkPipelineViewportStateCreateInfo vps = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1U, .pViewports = &vp,
+            .scissorCount = 1U, .pScissors = &sc,
+         };
+         VkPipelineRasterizationStateCreateInfo rs = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL,
+            .cullMode = VK_CULL_MODE_NONE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            .lineWidth = 1.0f,
+         };
+         VkPipelineMultisampleStateCreateInfo ms = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+         };
+         VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xfU };
+         VkPipelineColorBlendStateCreateInfo cb = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1U, .pAttachments = &cba,
+         };
+         VkPipelineDepthStencilStateCreateInfo dss_w = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            .depthTestEnable = has_d ? VK_TRUE : VK_FALSE,
+            .depthWriteEnable = has_d ? VK_TRUE : VK_FALSE,
+            .depthCompareOp = VK_COMPARE_OP_LESS,
+            .front = { .compareMask = 0xffU, .writeMask = 0xffU },
+            .back = { .compareMask = 0xffU, .writeMask = 0xffU },
+         };
+         VkPipelineDepthStencilStateCreateInfo dss_test_d = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            .depthTestEnable = has_d ? VK_TRUE : VK_FALSE,
+            .depthWriteEnable = VK_FALSE,
+            .depthCompareOp = VK_COMPARE_OP_LESS,
+            .front = { .compareMask = 0xffU, .writeMask = 0xffU },
+            .back = { .compareMask = 0xffU, .writeMask = 0xffU },
+         };
+         VkGraphicsPipelineCreateInfo gpci_zls = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .stageCount = 2U, .pStages = stages,
+            .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+            .pViewportState = &vps, .pRasterizationState = &rs,
+            .pMultisampleState = &ms, .pDepthStencilState = &dss_w,
+            .pColorBlendState = &cb, .pDynamicState = &dyn_ci,
+            .layout = pl_basic, .renderPass = rp1,
+         };
+         VkPipeline p_w, p_test_d;
+         CHECK_VK(c.CreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gpci_zls,
+                                            NULL, &p_w));
+         gpci_zls.pDepthStencilState = &dss_test_d;
+         gpci_zls.renderPass = rp2;
+         CHECK_VK(c.CreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gpci_zls,
+                                            NULL, &p_test_d));
+
+         /* Pass 1: Clear DS (z=0.8, s=0x11) and draw center [16,48) at z=0.3, s=0x55 green -> STORE */
+         begin_cmd(&c);
+         VkClearValue cvs[2] = { 0 };
+         cvs[0].color.float32[3] = 1.0f;
+         cvs[1].depthStencil.depth = 0.8f;
+         cvs[1].depthStencil.stencil = 0x11U;
+         VkRenderPassBeginInfo rbi = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = rp1, .framebuffer = fb1,
+            .renderArea = { { 0, 0 }, { 64U, 64U } },
+            .clearValueCount = 2U, .pClearValues = cvs,
+         };
+         c.CmdBeginRenderPass(c.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+         c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_w);
+         VkRect2D sc_center = { { 16, 16 }, { 32U, 32U } };
+         c.CmdSetScissor(c.cmd, 0U, 1U, &sc_center);
+         c.CmdSetStencilTestEnable(c.cmd, has_s ? VK_TRUE : VK_FALSE);
+         c.CmdSetStencilOp(c.cmd, VK_STENCIL_FACE_FRONT_AND_BACK,
+                           VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE,
+                           VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS);
+         c.CmdSetStencilReference(c.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0x55U);
+         struct pc_data pc_g = { .color = { 0.0f, 1.0f, 0.0f, 1.0f }, .zval = 0.3f };
+         c.CmdPushConstants(c.cmd, pl_basic, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                            sizeof(pc_g), &pc_g);
+         c.CmdDraw(c.cmd, 3U, 1U, 0U, 0U);
+         c.CmdEndRenderPass(c.cmd);
+         submit_wait(&c);
+
+         /* Pass 2: Separate submit + LOAD_OP_LOAD DS & Color:
+          *  - if has_d: draw full at z=0.5 red (LESS) -> outer passes (0.5<0.8 -> red), center fails (0.5<0.3 -> green)
+          *  - if has_s: draw [32,48)x[16,48) blue with stencil EQUAL 0x55 -> center-right turns blue, outer-right stays!
+          */
+         begin_cmd(&c);
+         rbi.renderPass = rp2;
+         rbi.framebuffer = fb2;
+         rbi.clearValueCount = 0U;
+         rbi.pClearValues = NULL;
+         c.CmdBeginRenderPass(c.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+         c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_test_d);
+         VkRect2D sc_full = { { 0, 0 }, { 64U, 64U } };
+         if (has_d) {
+            c.CmdSetScissor(c.cmd, 0U, 1U, &sc_full);
+            c.CmdSetStencilTestEnable(c.cmd, VK_FALSE);
+            struct pc_data pc_r = { .color = { 1.0f, 0.0f, 0.0f, 1.0f }, .zval = 0.5f };
+            c.CmdPushConstants(c.cmd, pl_basic, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                               sizeof(pc_r), &pc_r);
+            c.CmdDraw(c.cmd, 3U, 1U, 0U, 0U);
+         }
+         if (has_s) {
+            VkRect2D sc_right = { { 32, 16 }, { 24U, 32U } };
+            c.CmdSetScissor(c.cmd, 0U, 1U, &sc_right);
+            c.CmdSetStencilTestEnable(c.cmd, VK_TRUE);
+            c.CmdSetStencilOp(c.cmd, VK_STENCIL_FACE_FRONT_AND_BACK,
+                              VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                              VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL);
+            c.CmdSetStencilReference(c.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0x55U);
+            struct pc_data pc_b = { .color = { 0.0f, 0.0f, 1.0f, 1.0f }, .zval = 0.0f };
+            c.CmdPushConstants(c.cmd, pl_basic, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                               sizeof(pc_b), &pc_b);
+            c.CmdDraw(c.cmd, 3U, 1U, 0U, 0U);
+         }
+         c.CmdEndRenderPass(c.cmd);
+         copy_rt_to_readback(&c, &rt);
+         submit_wait(&c);
+
+         if (verify_pixels) {
+            if (has_d) {
+               verify_rt_px(&c, &rt, 8U, 8U,
+                            (const uint8_t[]){ 0xff, 0x00, 0x00, 0xff }, 2,
+                            zls_names[fi]);
+               verify_rt_px(&c, &rt, 24U, 32U,
+                            (const uint8_t[]){ 0x00, 0xff, 0x00, 0xff }, 2,
+                            zls_names[fi]);
+            }
+            if (has_s) {
+               verify_rt_px(&c, &rt, 40U, 32U,
+                            (const uint8_t[]){ 0x00, 0x00, 0xff, 0xff }, 2,
+                            zls_names[fi]);
+               const uint8_t exp_out[4] = {
+                  has_d ? 0xff : 0x00, 0x00, 0x00, 0xff
+               };
+               verify_rt_px(&c, &rt, 52U, 32U, exp_out, 2, zls_names[fi]);
+            }
+         }
+
+         c.DestroyPipeline(c.dev, p_w, NULL);
+         c.DestroyPipeline(c.dev, p_test_d, NULL);
+         c.DestroyFramebuffer(c.dev, fb1, NULL);
+         c.DestroyFramebuffer(c.dev, fb2, NULL);
+         c.DestroyRenderPass(c.dev, rp1, NULL);
+         c.DestroyRenderPass(c.dev, rp2, NULL);
+         c.DestroyImageView(c.dev, ds_view, NULL);
+         c.DestroyImage(c.dev, ds_img, NULL);
+         c.FreeMemory(c.dev, ds_mem, NULL);
+      }
+
+      /* Dynamic rendering + CmdClearDepthStencilImage -> LOAD_OP_LOAD +
+       * packed D24S8 single-aspect depth store preserving stencil 0x42U.
+       */
+      {
+         VkImage ds_img;
+         VkDeviceMemory ds_mem;
+         VkImageView ds_view;
+         VkImageCreateInfo dci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_D24_UNORM_S8_UINT,
+            .extent = { 64U, 64U, 1U },
+            .mipLevels = 1U,
+            .arrayLayers = 1U,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         };
+         CHECK_VK(c.CreateImage(c.dev, &dci, NULL, &ds_img));
+         VkMemoryRequirements dreq;
+         c.GetImageMemoryRequirements(c.dev, ds_img, &dreq);
+         VkMemoryAllocateInfo dmai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = dreq.size,
+            .memoryTypeIndex = find_mem_type(&c, dreq.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+         };
+         CHECK_VK(c.AllocateMemory(c.dev, &dmai, NULL, &ds_mem));
+         CHECK_VK(c.BindImageMemory(c.dev, ds_img, ds_mem, 0));
+         VkImageViewCreateInfo dvci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = ds_img,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_D24_UNORM_S8_UINT,
+            .subresourceRange = {
+               VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+               0U, 1U, 0U, 1U,
+            },
+         };
+         CHECK_VK(c.CreateImageView(c.dev, &dvci, NULL, &ds_view));
+
+         const VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+         VkPipelineRenderingCreateInfo prci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            .colorAttachmentCount = 1U,
+            .pColorAttachmentFormats = &cfmt,
+            .depthAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT,
+            .stencilAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT,
+         };
+         VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_fsz, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_vc, .pName = "main" },
+         };
+         VkPipelineVertexInputStateCreateInfo vi = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         };
+         VkPipelineInputAssemblyStateCreateInfo ia = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         };
+         VkViewport vp = { 0, 0, 64, 64, 0, 1 };
+         VkRect2D sc = { { 0, 0 }, { 64, 64 } };
+         VkPipelineViewportStateCreateInfo vps = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1U, .pViewports = &vp,
+            .scissorCount = 1U, .pScissors = &sc,
+         };
+         VkPipelineRasterizationStateCreateInfo rs = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL,
+            .cullMode = VK_CULL_MODE_NONE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            .lineWidth = 1.0f,
+         };
+         VkPipelineMultisampleStateCreateInfo ms = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+         };
+         VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xfU };
+         VkPipelineColorBlendStateCreateInfo cb = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1U, .pAttachments = &cba,
+         };
+         VkPipelineDepthStencilStateCreateInfo dss_dyn = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            .depthTestEnable = VK_TRUE,
+            .depthWriteEnable = VK_FALSE,
+            .depthCompareOp = VK_COMPARE_OP_LESS,
+            .stencilTestEnable = VK_TRUE,
+            .front = {
+               .failOp = VK_STENCIL_OP_KEEP,
+               .passOp = VK_STENCIL_OP_KEEP,
+               .depthFailOp = VK_STENCIL_OP_KEEP,
+               .compareOp = VK_COMPARE_OP_EQUAL,
+               .compareMask = 0xffU,
+               .writeMask = 0U,
+               .reference = 0x42U,
+            },
+            .back = {
+               .failOp = VK_STENCIL_OP_KEEP,
+               .passOp = VK_STENCIL_OP_KEEP,
+               .depthFailOp = VK_STENCIL_OP_KEEP,
+               .compareOp = VK_COMPARE_OP_EQUAL,
+               .compareMask = 0xffU,
+               .writeMask = 0U,
+               .reference = 0x42U,
+            },
+         };
+         VkDynamicState dstates_dr[2] = {
+            VK_DYNAMIC_STATE_SCISSOR,
+            VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+         };
+         VkPipelineDynamicStateCreateInfo dyn_dr = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = 2U, .pDynamicStates = dstates_dr,
+         };
+         VkGraphicsPipelineCreateInfo gpci_dr = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .pNext = &prci,
+            .stageCount = 2U, .pStages = stages,
+            .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+            .pViewportState = &vps, .pRasterizationState = &rs,
+            .pMultisampleState = &ms, .pDepthStencilState = &dss_dyn,
+            .pColorBlendState = &cb, .pDynamicState = &dyn_dr,
+            .layout = pl_basic,
+         };
+         VkPipeline p_dr;
+         CHECK_VK(c.CreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gpci_dr,
+                                            NULL, &p_dr));
+
+         /* Clear DS via CmdClearDepthStencilImage: z=0.25f, s=0x42U */
+         begin_cmd(&c);
+         VkImageMemoryBarrier ib_clr = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0U,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = ds_img,
+            .subresourceRange = {
+               VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+               0U, 1U, 0U, 1U,
+            },
+         };
+         c.CmdPipelineBarrier(c.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+                              NULL, 1, &ib_clr);
+         VkClearDepthStencilValue clr_ds = { .depth = 0.25f, .stencil = 0x42U };
+         VkImageSubresourceRange ds_rng = {
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+            0U, 1U, 0U, 1U,
+         };
+         c.CmdClearDepthStencilImage(c.cmd, ds_img,
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     &clr_ds, 1U, &ds_rng);
+         submit_wait(&c);
+
+         /* Pass A: DynamicRendering with ONLY pDepthAttachment (clear depth to 0.75, store=STORE),
+          * leaving pStencilAttachment == NULL; stencil 0x42U in packed D24S8 must be preserved.
+          */
+         begin_cmd(&c);
+         VkRenderingAttachmentInfo color_att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = rt.color_view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue.color.float32 = { 0.0f, 0.0f, 0.0f, 1.0f },
+         };
+         VkRenderingAttachmentInfo depth_only_att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ds_view,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue.depthStencil.depth = 0.75f,
+         };
+         VkRenderingInfo ria = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { { 0, 0 }, { 64U, 64U } },
+            .layerCount = 1U,
+            .colorAttachmentCount = 1U,
+            .pColorAttachments = &color_att,
+            .pDepthAttachment = &depth_only_att,
+         };
+         c.CmdBeginRenderingKHR(c.cmd, &ria);
+         c.CmdEndRenderingKHR(c.cmd);
+         submit_wait(&c);
+
+         /* Pass B: LOAD both depth (0.75 from Pass A) & stencil (0x42 preserved from CmdClearDS):
+          *  - Left [0,32): z=0.5 (<0.75), stencil ref=0x42 -> GREEN
+          *  - Right [32,64): z=0.5, stencil ref=0x43 (fails) -> BLACK
+          */
+         begin_cmd(&c);
+         VkRenderingAttachmentInfo d_load_att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ds_view,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         };
+         VkRenderingAttachmentInfo s_load_att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ds_view,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         };
+         VkRenderingInfo rib = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { { 0, 0 }, { 64U, 64U } },
+            .layerCount = 1U,
+            .colorAttachmentCount = 1U,
+            .pColorAttachments = &color_att,
+            .pDepthAttachment = &d_load_att,
+            .pStencilAttachment = &s_load_att,
+         };
+         c.CmdBeginRenderingKHR(c.cmd, &rib);
+         c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p_dr);
+         VkRect2D sc_l = { { 0, 0 }, { 32U, 64U } };
+         c.CmdSetScissor(c.cmd, 0U, 1U, &sc_l);
+         c.CmdSetStencilReference(c.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0x42U);
+         struct pc_data pc_ok = { .color = { 0.0f, 1.0f, 0.0f, 1.0f }, .zval = 0.5f };
+         c.CmdPushConstants(c.cmd, pl_basic, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                            sizeof(pc_ok), &pc_ok);
+         c.CmdDraw(c.cmd, 3U, 1U, 0U, 0U);
+         VkRect2D sc_r = { { 32, 0 }, { 32U, 64U } };
+         c.CmdSetScissor(c.cmd, 0U, 1U, &sc_r);
+         c.CmdSetStencilReference(c.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0x43U);
+         struct pc_data pc_bad = { .color = { 1.0f, 0.0f, 0.0f, 1.0f }, .zval = 0.5f };
+         c.CmdPushConstants(c.cmd, pl_basic, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                            sizeof(pc_bad), &pc_bad);
+         c.CmdDraw(c.cmd, 3U, 1U, 0U, 0U);
+         c.CmdEndRenderingKHR(c.cmd);
+         copy_rt_to_readback(&c, &rt);
+         submit_wait(&c);
+
+         if (verify_pixels) {
+            verify_rt_px(&c, &rt, 16U, 32U,
+                         (const uint8_t[]){ 0x00, 0xff, 0x00, 0xff }, 2,
+                         "ZLS_DynRen_CmdClearDS_StencilPreserve_L");
+            verify_rt_px(&c, &rt, 48U, 32U,
+                         (const uint8_t[]){ 0x00, 0x00, 0x00, 0xff }, 2,
+                         "ZLS_DynRen_CmdClearDS_StencilPreserve_R");
+         }
+
+         c.DestroyPipeline(c.dev, p_dr, NULL);
+         c.DestroyImageView(c.dev, ds_view, NULL);
+         c.DestroyImage(c.dev, ds_img, NULL);
+         c.FreeMemory(c.dev, ds_mem, NULL);
+      }
+
+      printf("  PASS [ZLS External DS LOAD/STORE] (D24S8/D32S8/D32F/D16/S8 + DynRendering + CmdClearDS)\n");
    }
 
    /* 10. CmdWriteTimestamp2 + VK_QUERY_TYPE_TIMESTAMP + CmdResetQueryPool + CmdCopyQueryPoolResults */

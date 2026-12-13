@@ -1159,6 +1159,9 @@ static void run_submit_scenario(uint32_t ddk_major,
       .zls_stride = 512U,
       .sls_stride = 128U,
    };
+   frag_info.zls_words[0] = 0x1111111111111111ULL;
+   frag_info.zls_words[1] = 0x2222222222222222ULL;
+   frag_info.zls_words[2] = 0x3333333333333333ULL;
    frag_info.pbe_word[0][0] = 0xaa00000000000001ULL;
    frag_info.pbe_word[0][1] = 0xbb00000000000002ULL;
    frag_info.pbe_word[0][2] = 0xcc00000000000003ULL;
@@ -1178,7 +1181,7 @@ static void run_submit_scenario(uint32_t ddk_major,
                                                          frag_stream,
                                                          sizeof(frag_stream));
    assert(geom_len == 44U);
-   assert(frag_len == 380U || frag_len == 392U);
+   assert(frag_len == 380U + 24U || frag_len == 392U + 24U);
 
    /* Prepare wait + signal syncs using real pipe FDs. */
    struct vk_sync_type sync_type = { .finish = pvr_srv_sync_finish };
@@ -1287,6 +1290,10 @@ static void run_submit_scenario(uint32_t ddk_major,
       assert(c3d->flags == (PVR_VOLCANIC_3DFLAG_DEPTHBUFFER |
                             PVR_VOLCANIC_3DFLAG_DISABLE_PIXELMERGE));
       assert(c3d->zls_z_stride == 512U && c3d->zls_s_stride == 128U);
+      assert(c3d->zls_ext[0] == 0ULL &&
+             c3d->zls_ext[1] == 0x1111111111111111ULL &&
+             c3d->zls_ext[2] == 0x2222222222222222ULL &&
+             c3d->zls_ext[3] == 0x3333333333333333ULL);
       assert(c3d->isp_rgn_stride == (layers > 1U ? 16384U : 0U));
    } else {
       const struct pvr_volcanic_fwif_cmd_3d_71 *c3d = &g_spy.last_kick_cmd_frag.v71;
@@ -1300,6 +1307,10 @@ static void run_submit_scenario(uint32_t ddk_major,
       assert(c3d->isp_dbias_base[0] == 0x11210000ULL);
       assert(c3d->isp_dbias_base[1] == 0x11210000ULL);
       assert(c3d->zls_v2[1] == 0x11230000ULL && c3d->zls_v2[2] == 0x11230000ULL);
+      assert(c3d->zls_ext[0] == 0ULL &&
+             c3d->zls_ext[1] == 0x1111111111111111ULL &&
+             c3d->zls_ext[2] == 0x2222222222222222ULL &&
+             c3d->zls_ext[3] == 0x3333333333333333ULL);
       assert(c3d->pbe_word[0][0] == 0xaa00000000000001ULL);
       assert(c3d->flags == (PVR_VOLCANIC_3DFLAG_DEPTHBUFFER |
                             PVR_VOLCANIC_3DFLAG_DISABLE_PIXELMERGE));

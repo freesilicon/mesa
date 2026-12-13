@@ -5194,7 +5194,11 @@ static void pvr_volcanic_emit_dce_draw_common(
    }
 
    const bool has_ds_attachment =
-      cmd_buffer->draw.framebuffer && cmd_buffer->draw.framebuffer->has_depth_stencil;
+      (cmd_buffer->draw.framebuffer &&
+       cmd_buffer->draw.framebuffer->has_depth_stencil) ||
+      (cmd_buffer->render_sub_cmd &&
+       (cmd_buffer->render_sub_cmd->has_depth_buffer ||
+        cmd_buffer->render_sub_cmd->has_stencil_buffer));
    const float line_width =
       (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_LINE_WIDTH) &&
        BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_LINE_WIDTH))
@@ -6073,6 +6077,136 @@ pvr_volcanic_account_pout_dwords(unsigned *pout_dwords, VkFormat format)
    *pout_dwords += dwords;
 }
 
+static bool
+pvr_volcanic_ds_zls_format(VkFormat format, uint32_t *zformat_out)
+{
+   switch (format) {
+   case VK_FORMAT_D32_SFLOAT:
+   case VK_FORMAT_S8_UINT:
+      *zformat_out = VOLCANIC_CR_ZLS_FORMAT_F32Z;
+      return true;
+   case VK_FORMAT_D24_UNORM_S8_UINT:
+   case VK_FORMAT_X8_D24_UNORM_PACK32:
+      *zformat_out = VOLCANIC_CR_ZLS_FORMAT_D24S8;
+      return true;
+   case VK_FORMAT_D16_UNORM:
+      *zformat_out = VOLCANIC_CR_ZLS_FORMAT_U16;
+      return true;
+   case VK_FORMAT_D32_SFLOAT_S8_UINT:
+      *zformat_out = VOLCANIC_CR_ZLS_FORMAT_EXT;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
+                               const struct pvr_image_view *ds_view)
+{
+   sub_cmd->isp_zlsctl = 0ULL;
+   memset(sub_cmd->zls_words, 0, sizeof(sub_cmd->zls_words));
+   sub_cmd->isp_zload_store_base = PVR_DEV_ADDR_INVALID;
+   sub_cmd->isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID;
+   sub_cmd->zls_stride = 0U;
+   sub_cmd->sls_stride = 0U;
+
+   if (!ds_view)
+      return;
+
+   const struct pvr_image *ds_img = pvr_image_view_get_image(ds_view);
+   if (!ds_img || !ds_img->dev_addr.addr)
+      return;
+
+   const VkFormat ds_fmt = ds_view->vk.format;
+   uint32_t zformat = 0U;
+   if (!pvr_volcanic_ds_zls_format(ds_fmt, &zformat))
+      return;
+
+   bool zloaden = sub_cmd->has_depth_buffer && sub_cmd->depth_load;
+   bool zstoreen = sub_cmd->has_depth_buffer && sub_cmd->depth_store;
+   bool sloaden = sub_cmd->has_stencil_buffer && sub_cmd->stencil_load;
+   bool sstoreen = sub_cmd->has_stencil_buffer && sub_cmd->stencil_store;
+
+   /* Packed depth+stencil formats cannot store a single aspect without
+    * overwriting the sibling aspect; load any un-cleared aspect first.
+    */
+   if (vk_format_has_depth(ds_fmt) && vk_format_has_stencil(ds_fmt) &&
+       (zstoreen || sstoreen)) {
+      zstoreen = true;
+      sstoreen = true;
+      sub_cmd->has_depth_buffer = true;
+      sub_cmd->has_stencil_buffer = true;
+      if (!sub_cmd->depth_clear)
+         zloaden = true;
+      if (!sub_cmd->stencil_clear)
+         sloaden = true;
+   }
+
+   if (!(zloaden || zstoreen || sloaden || sstoreen))
+      return;
+
+   const VkExtent3D extent = ds_view->vk.extent;
+   const VkRect2D area = sub_cmd->render_area;
+   const int64_t x0 = MAX2(area.offset.x, 0);
+   const int64_t y0 = MAX2(area.offset.y, 0);
+   const int64_t x1 =
+      MIN2((int64_t)extent.width, (int64_t)area.offset.x + area.extent.width);
+   const int64_t y1 =
+      MIN2((int64_t)extent.height, (int64_t)area.offset.y + area.extent.height);
+   if (x1 <= x0 || y1 <= y0)
+      return;
+
+   const VkImageSubresource ds_res = {
+      .aspectMask = ds_view->vk.aspects,
+      .mipLevel = ds_view->vk.base_mip_level,
+      .arrayLayer = ds_view->vk.base_array_layer,
+   };
+   VkSubresourceLayout ds_layout = { 0 };
+   pvr_get_image_subresource_layout(ds_img, &ds_res, &ds_layout);
+
+   const uint32_t bpp = MAX2(vk_format_get_blocksize(ds_fmt), 1U);
+   const bool twiddled = ds_img->memlayout != PVR_MEMLAYOUT_LINEAR;
+   const uint32_t stride_pixels =
+      twiddled ? 0U : (uint32_t)(ds_layout.rowPitch / bpp);
+
+   const struct pvr_volcanic_zls_v2_info zls_info = {
+      .zformat = zformat,
+      .z_resolve_mode = VOLCANIC_CR_ZLS_RESOLVE_MODE_NONE,
+      .s_resolve_mode = VOLCANIC_CR_ZLS_RESOLVE_MODE_NONE,
+      .zloaden = zloaden,
+      .zstoreen = zstoreen,
+      .sloaden = sloaden,
+      .sstoreen = sstoreen,
+      .z_fbc_or_flush = false,
+      .s_fbc_or_flush = false,
+      .size_x_log2 = util_logbase2_ceil(extent.width),
+      .size_y_log2 = util_logbase2_ceil(extent.height),
+      .twiddled = twiddled,
+      .fbcdc_enable = false,
+      .min_x = (uint16_t)x0,
+      .max_x = (uint16_t)x1,
+      .min_y = (uint16_t)y0,
+      .max_y = (uint16_t)y1,
+      .stride_pixels = (uint16_t)stride_pixels,
+   };
+
+   uint32_t zlsctl = 0U;
+   pvr_volcanic_pack_cr_zls_v2(&zls_info, &zlsctl, sub_cmd->zls_words);
+   sub_cmd->isp_zlsctl = (uint64_t)zlsctl;
+
+   const pvr_dev_addr_t ds_addr =
+      PVR_DEV_ADDR_OFFSET(ds_img->dev_addr, ds_layout.offset);
+   if (zloaden || zstoreen) {
+      sub_cmd->isp_zload_store_base = ds_addr;
+      sub_cmd->zls_stride = (uint32_t)ds_layout.arrayPitch;
+   }
+   if (sloaden || sstoreen) {
+      sub_cmd->isp_stencil_load_store_base = ds_addr;
+      sub_cmd->sls_stride = (uint32_t)ds_layout.arrayPitch;
+   }
+}
+
 static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
 {
    const struct pvr_volcanic_render_pass *pass = cmd->render_pass;
@@ -6112,20 +6246,48 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
    }
    sub->pout_dwords = pout_dwords;
    sub->usc_pixel_output_ctrl = pvr_volcanic_pack_pixel_output_ctrl(pout_dwords);
+   const struct pvr_image_view *ds_view = NULL;
    if (sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
       unsigned index = sp->depth_stencil_attachment;
       const struct pvr_volcanic_render_pass_attachment *ds = &pass->attachments[index];
-      const struct pvr_image_view *ds_view = cmd->attachments[index].view;
+      ds_view = cmd->attachments[index].view;
       const VkFormat ds_fmt = ds_view ? ds_view->vk.format : ds->format;
+      sub->ds_format = ds_fmt;
       sub->has_depth_buffer = vk_format_has_depth(ds_fmt);
       sub->has_stencil_buffer = vk_format_has_stencil(ds_fmt);
+      bool has_later_ds_subpass = false;
+      for (uint32_t s = cmd->subpass_idx + 1U; s < pass->subpass_count; ++s) {
+         if (pass->subpasses[s].depth_stencil_attachment == index) {
+            has_later_ds_subpass = true;
+            break;
+         }
+      }
       if (!cmd->attachments[index].used) {
-         sub->depth_clear = ds->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
-         sub->stencil_clear = ds->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+         sub->depth_clear =
+            sub->has_depth_buffer && ds->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+         sub->depth_load =
+            sub->has_depth_buffer && ds->load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
+         sub->stencil_clear =
+            sub->has_stencil_buffer &&
+            ds->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+         sub->stencil_load =
+            sub->has_stencil_buffer &&
+            ds->stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
          sub->ds_clear_value = cmd->attachments[index].clear.depthStencil;
          cmd->attachments[index].used = true;
+      } else {
+         sub->depth_load = sub->has_depth_buffer;
+         sub->stencil_load = sub->has_stencil_buffer;
       }
+      sub->depth_store =
+         sub->has_depth_buffer &&
+         (ds->store_op == VK_ATTACHMENT_STORE_OP_STORE || has_later_ds_subpass);
+      sub->stencil_store =
+         sub->has_stencil_buffer &&
+         (ds->stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+          has_later_ds_subpass);
    }
+   pvr_volcanic_setup_sub_cmd_zls(sub, ds_view);
    if (fb->rt_dataset)
       p_atomic_inc(&fb->rt_dataset->ref_count);
    pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, fb->rt_dataset, color0,
@@ -6213,6 +6375,10 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       sub_cmd->color_store_mask = 0U;
       sub_cmd->depth_clear = false;
       sub_cmd->stencil_clear = false;
+      sub_cmd->depth_load = false;
+      sub_cmd->depth_store = false;
+      sub_cmd->stencil_load = false;
+      sub_cmd->stencil_store = false;
 
       const uint32_t ccount =
          pRenderingInfo->pColorAttachments
@@ -6239,24 +6405,49 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       sub_cmd->pout_dwords = pout_dwords;
       sub_cmd->usc_pixel_output_ctrl =
          pvr_volcanic_pack_pixel_output_ctrl(pout_dwords);
+      const struct pvr_image_view *ds_iview = NULL;
       if (pRenderingInfo->pDepthAttachment &&
           pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(pvr_image_view, iv,
+                        pRenderingInfo->pDepthAttachment->imageView);
+         ds_iview = iv;
          sub_cmd->has_depth_buffer = true;
          if (pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
             sub_cmd->depth_clear = true;
             sub_cmd->ds_clear_value.depth =
                pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth;
+         } else if (pRenderingInfo->pDepthAttachment->loadOp ==
+                    VK_ATTACHMENT_LOAD_OP_LOAD) {
+            sub_cmd->depth_load = true;
+         }
+         if (pRenderingInfo->pDepthAttachment->storeOp ==
+             VK_ATTACHMENT_STORE_OP_STORE) {
+            sub_cmd->depth_store = true;
          }
       }
       if (pRenderingInfo->pStencilAttachment &&
           pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(pvr_image_view, iv,
+                        pRenderingInfo->pStencilAttachment->imageView);
+         if (!ds_iview)
+            ds_iview = iv;
          sub_cmd->has_stencil_buffer = true;
          if (pRenderingInfo->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
             sub_cmd->stencil_clear = true;
             sub_cmd->ds_clear_value.stencil =
                pRenderingInfo->pStencilAttachment->clearValue.depthStencil.stencil;
+         } else if (pRenderingInfo->pStencilAttachment->loadOp ==
+                    VK_ATTACHMENT_LOAD_OP_LOAD) {
+            sub_cmd->stencil_load = true;
+         }
+         if (pRenderingInfo->pStencilAttachment->storeOp ==
+             VK_ATTACHMENT_STORE_OP_STORE) {
+            sub_cmd->stencil_store = true;
          }
       }
+      if (ds_iview)
+         sub_cmd->ds_format = ds_iview->vk.format;
+      pvr_volcanic_setup_sub_cmd_zls(sub_cmd, ds_iview);
 
       const struct pvr_image_view *color0_iview = NULL;
       if (pRenderingInfo->colorAttachmentCount > 0U &&
@@ -6272,6 +6463,9 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       if (color0_iview) {
          w = color0_iview->vk.extent.width;
          h = color0_iview->vk.extent.height;
+      } else if (ds_iview) {
+         w = ds_iview->vk.extent.width;
+         h = ds_iview->vk.extent.height;
       }
       struct pvr_rt_dataset *rt_dataset =
          pvr_volcanic_rt_cache_get(cmd_buffer->device, w, h);
@@ -6599,6 +6793,19 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
    sub->usc_pixel_output_ctrl = prev->usc_pixel_output_ctrl;
    sub->color_load_mask = cmd->color_view ? 1 : 0;
    sub->color_store_mask = prev->color_store_mask;
+   sub->has_depth_buffer = prev->has_depth_buffer;
+   sub->has_stencil_buffer = prev->has_stencil_buffer;
+   sub->ds_format = prev->ds_format;
+   sub->depth_load = prev->depth_load;
+   sub->depth_store = prev->depth_store;
+   sub->stencil_load = prev->stencil_load;
+   sub->stencil_store = prev->stencil_store;
+   sub->isp_zlsctl = prev->isp_zlsctl;
+   memcpy(sub->zls_words, prev->zls_words, sizeof(sub->zls_words));
+   sub->isp_zload_store_base = prev->isp_zload_store_base;
+   sub->isp_stencil_load_store_base = prev->isp_stencil_load_store_base;
+   sub->zls_stride = prev->zls_stride;
+   sub->sls_stride = prev->sls_stride;
    if (prev->rt_dataset)
       p_atomic_inc(&prev->rt_dataset->ref_count);
    pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, prev->rt_dataset,
@@ -7176,7 +7383,11 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
 
    /* 3. Pack PPP state (opaque, no blend, no cull, full-fb viewport) + DCE draw. */
    const bool stencil_enable =
-      cmd_buffer->draw.framebuffer && cmd_buffer->draw.framebuffer->has_depth_stencil;
+      (cmd_buffer->draw.framebuffer &&
+       cmd_buffer->draw.framebuffer->has_depth_stencil) ||
+      (cmd_buffer->render_sub_cmd &&
+       (cmd_buffer->render_sub_cmd->has_depth_buffer ||
+        cmd_buffer->render_sub_cmd->has_stencil_buffer));
    const struct pvr_volcanic_ppp_single_vp_info ppp_info = {
       .dce_scissor_active = true,
       .upass = 0U,

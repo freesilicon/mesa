@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <xf86drm.h>
 
 #include "pvr_macros.h"
@@ -121,6 +122,11 @@ static void buffer_release(struct pvr_srv_winsys_bo *srv_bo)
    if (srv_bo->is_display_buffer)
       pvr_winsys_helper_display_buffer_destroy(ws, srv_bo->handle);
 
+   if (srv_bo->dmabuf_fd >= 0) {
+      close(srv_bo->dmabuf_fd);
+      srv_bo->dmabuf_fd = -1;
+   }
+
    simple_mtx_destroy(&srv_bo->base.map_mtx);
    vk_free(ws->alloc, srv_bo);
 }
@@ -212,6 +218,7 @@ VkResult pvr_srv_winsys_buffer_create(struct pvr_winsys *ws,
 
    srv_bo->base.size = size;
    srv_bo->base.ws = ws;
+   srv_bo->dmabuf_fd = -1;
    srv_bo->flags = srv_flags;
 
    simple_mtx_init(&srv_bo->base.map_mtx, mtx_plain);
@@ -262,6 +269,12 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
    if (!srv_bo)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   srv_bo->dmabuf_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+   if (srv_bo->dmabuf_fd < 0) {
+      result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_vk_free_srv_bo;
+   }
+
    result = pvr_srv_physmem_import_dmabuf(ws->render_fd,
                                           srv_ws->abi,
                                           fd,
@@ -270,7 +283,7 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
                                           &size_out,
                                           &aligment_out);
    if (result != VK_SUCCESS)
-      goto err_vk_free_srv_bo;
+      goto err_close_dmabuf_fd;
 
    /* Do not assert exact equality with host page_size: on 16 KiB host kernels
     * a GPU PMR may still report 4 KiB page alignment (or vice versa).
@@ -284,7 +297,7 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
                          size_out,
                          aligment_out,
                          ws->page_size);
-      goto err_vk_free_srv_bo;
+      goto err_close_dmabuf_fd;
    }
 
    srv_bo->base.ws = ws;
@@ -299,6 +312,8 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
 
    return VK_SUCCESS;
 
+err_close_dmabuf_fd:
+   close(srv_bo->dmabuf_fd);
 err_vk_free_srv_bo:
    vk_free(ws->alloc, srv_bo);
 
@@ -321,6 +336,10 @@ buffer_release_unquiesced_host(struct pvr_srv_winsys_bo *srv_bo)
       return;
 
    ws = srv_bo->base.ws;
+   if (srv_bo->dmabuf_fd >= 0) {
+      close(srv_bo->dmabuf_fd);
+      srv_bo->dmabuf_fd = -1;
+   }
    simple_mtx_destroy(&srv_bo->base.map_mtx);
    vk_free(ws->alloc, srv_bo);
 }
@@ -333,8 +352,10 @@ void pvr_srv_winsys_bo_free_unquiesced_host(struct pvr_winsys *ws,
    bool release_map_ref = false;
 
    if (bo && cpu_mapped) {
+      struct pvr_srv_winsys_bo *srv_bo = to_pvr_srv_winsys_bo(bo);
       simple_mtx_lock(&bo->map_mtx);
       if (bo->map_count > 0U && --bo->map_count == 0U && bo->map) {
+         pvr_dmabuf_cpu_sync(srv_bo->dmabuf_fd, false, true, true);
          VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
          munmap(bo->map, bo->size);
          bo->map = NULL;
@@ -382,6 +403,18 @@ VkResult pvr_srv_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
    return VK_SUCCESS;
 }
 
+VkResult pvr_srv_winsys_buffer_cpu_sync(struct pvr_winsys_bo *bo,
+                                        bool start,
+                                        bool read,
+                                        bool write)
+{
+   simple_mtx_lock(&bo->map_mtx);
+   VkResult result = pvr_dmabuf_cpu_sync(to_pvr_srv_winsys_bo(bo)->dmabuf_fd,
+                                         start, read, write);
+   simple_mtx_unlock(&bo->map_mtx);
+   return result;
+}
+
 VkResult pvr_srv_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
 {
    struct pvr_srv_winsys_bo *srv_bo = to_pvr_srv_winsys_bo(bo);
@@ -403,6 +436,12 @@ VkResult pvr_srv_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
       return result;
    }
 
+   result = pvr_dmabuf_cpu_sync(srv_bo->dmabuf_fd, true, true, true);
+   if (result != VK_SUCCESS) {
+      simple_mtx_unlock(&bo->map_mtx);
+      return result;
+   }
+
    /* Map the full PMR to CPU space */
    result = pvr_mmap(addr,
                      bo->size,
@@ -412,6 +451,7 @@ VkResult pvr_srv_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
                      (off_t)srv_bo->pmr << ws->log2_page_size,
                      &bo->map);
    if (result != VK_SUCCESS) {
+      pvr_dmabuf_cpu_sync(srv_bo->dmabuf_fd, false, true, true);
       simple_mtx_unlock(&bo->map_mtx);
       return result;
    }
@@ -441,9 +481,17 @@ VkResult pvr_srv_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
       return VK_SUCCESS;
    }
 
+   VkResult sync = pvr_dmabuf_cpu_sync(srv_bo->dmabuf_fd, false, true, true);
+   if (reserve && sync != VK_SUCCESS) {
+      bo->map_count = 1;
+      simple_mtx_unlock(&bo->map_mtx);
+      return sync;
+   }
+
    /* Unmap the whole PMR from CPU space */
    result = pvr_munmap(bo->map, bo->size, reserve);
    if (reserve && result != VK_SUCCESS) {
+      pvr_dmabuf_cpu_sync(srv_bo->dmabuf_fd, true, true, true);
       bo->map_count = 1;
       simple_mtx_unlock(&bo->map_mtx);
       return result;
@@ -456,7 +504,7 @@ VkResult pvr_srv_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
 
    buffer_release(srv_bo);
 
-   return result;
+   return result == VK_SUCCESS ? sync : result;
 }
 
 /* This function must be used to allocate from a heap carveout and must only be

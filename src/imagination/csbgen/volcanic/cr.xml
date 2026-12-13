@@ -274,10 +274,10 @@ Clean-room Volcanic Control Register (CR) definitions with verified provenance:
     <field name="z_fbc_or_flush" start="22" end="22" type="bool"/>
     <field name="z_resolve_mode" start="19" end="20" type="ZLS_RESOLVE_MODE"/>
     <field name="zformat" start="17" end="18" type="ZLS_FORMAT"/>
-    <field name="sstoreen" start="13" end="13" type="bool"/>
-    <field name="sloaden" start="12" end="12" type="bool"/>
-    <field name="zstoreen" start="9" end="9" type="bool"/>
-    <field name="zloaden" start="8" end="8" type="bool"/>
+    <field name="zstoreen" start="13" end="13" type="bool"/>
+    <field name="sstoreen" start="12" end="12" type="bool"/>
+    <field name="zloaden" start="9" end="9" type="bool"/>
+    <field name="sloaden" start="8" end="8" type="bool"/>
   </struct>
 
   <struct name="ZLS_WORD0" length="2">

@@ -2125,6 +2125,15 @@ uint32_t pvr_volcanic_pack_kmd_frag_stream(
       hdr.length = stream_len;
    }
 
+   /* Carry ZLS_WORD0..2 in a 24 B trailer when ZLS is active so KMD_STREAM_HDR
+    * keeps the fixed DRM main stream length (380/392 B) for non-ZLS passes.
+    */
+   if (info->zls_words[0] || info->zls_words[1] || info->zls_words[2]) {
+      assert(stream_len + sizeof(info->zls_words) <= stream_capacity);
+      memcpy(stream_out + stream_len, info->zls_words, sizeof(info->zls_words));
+      stream_len += (uint32_t)sizeof(info->zls_words);
+   }
+
    return stream_len;
 }
 
