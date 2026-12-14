@@ -58,24 +58,6 @@ void PVR_PER_ARCH(GetRenderingAreaGranularity)(
    pvr_finishme("Volcanic GetRenderingAreaGranularity unimplemented");
 }
 
-void PVR_PER_ARCH(CmdPushDescriptorSet2KHR)(
-   VkCommandBuffer commandBuffer,
-   const VkPushDescriptorSetInfoKHR *pPushDescriptorSetInfo)
-{
-   (void)commandBuffer;
-   (void)pPushDescriptorSetInfo;
-   pvr_finishme("Volcanic CmdPushDescriptorSet2KHR unimplemented");
-}
-
-void PVR_PER_ARCH(CmdPushDescriptorSetWithTemplate2KHR)(
-   VkCommandBuffer commandBuffer,
-   const VkPushDescriptorSetWithTemplateInfoKHR *pPushDescriptorSetInfo)
-{
-   (void)commandBuffer;
-   (void)pPushDescriptorSetInfo;
-   pvr_finishme("Volcanic CmdPushDescriptorSetWithTemplate2KHR unimplemented");
-}
-
 void PVR_PER_ARCH(CmdResolveImage2)(VkCommandBuffer commandBuffer,
                                     const VkResolveImageInfo2 *pResolveImageInfo)
 {

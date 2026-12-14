@@ -412,6 +412,10 @@ pvr_descriptor_set_create(struct pvr_device *device,
       result = pvr_pool_alloc(pool, set->size, &set->dev_addr, &set->mapping);
       if (result != VK_SUCCESS)
          goto err_free_descriptor_set;
+
+      /* Zero descriptor storage so partially-bound sets never expose stale
+       * descriptors from previously freed pool slots. */
+      memset(set->mapping, 0, set->size);
    }
 
    vk_descriptor_set_layout_ref(&layout->vk);
@@ -501,10 +505,32 @@ void pvr_GetDescriptorSetLayoutSupport(
    const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
    VkDescriptorSetLayoutSupport *pSupport)
 {
-   uint32_t descriptor_count = 0;
+   uint64_t descriptor_count = 0;
+   uint32_t inline_ub_count = 0;
+   uint64_t inline_ub_bytes = 0;
+   bool supported = true;
 
-   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
-      descriptor_count += pCreateInfo->pBindings[i].descriptorCount;
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[i];
+      if (binding->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         if (binding->descriptorCount > 256U)
+            supported = false;
+         inline_ub_count += 1U;
+         inline_ub_bytes += binding->descriptorCount;
+         descriptor_count += 1U;
+      } else {
+         descriptor_count += binding->descriptorCount;
+      }
+   }
 
-   pSupport->supported = descriptor_count <= PVR_MAX_DESCRIPTORS_PER_SET;
+   const uint32_t max_descriptors =
+      (pCreateInfo->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR)
+         ? PVR_MAX_PUSH_DESCRIPTORS
+         : PVR_MAX_DESCRIPTORS_PER_SET;
+
+   if (descriptor_count > max_descriptors || inline_ub_count > 4U ||
+       inline_ub_bytes > 4U * 256U)
+      supported = false;
+
+   pSupport->supported = supported;
 }

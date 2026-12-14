@@ -171,8 +171,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_present_id2 = PVR_USE_WSI_PLATFORM,
       .KHR_present_wait = PVR_USE_WSI_PLATFORM,
       .KHR_present_wait2 = PVR_USE_WSI_PLATFORM,
-      /* Volcanic descriptor templates do not yet implement push descriptors. */
-      .KHR_push_descriptor = !is_volcanic,
+      .KHR_push_descriptor = true,
       .KHR_relaxed_block_layout = true,
       .KHR_robustness2 = true,
       .KHR_sampler_mirror_clamp_to_edge = true,
@@ -218,6 +217,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_debug_marker = true,
       .EXT_depth_clamp_zero_one = true,
       .EXT_depth_clip_enable = true,
+      .EXT_descriptor_indexing = is_volcanic,
       .EXT_device_memory_report = true,
       .EXT_display_control = PVR_USE_WSI_PLATFORM_DISPLAY,
       .EXT_extended_dynamic_state = true,
@@ -238,6 +238,8 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_map_memory_placed = true,
       .EXT_non_seamless_cube_map = true,
       .EXT_physical_device_drm = true,
+      .EXT_pipeline_creation_cache_control = is_volcanic,
+      .EXT_pipeline_creation_feedback = is_volcanic,
       .EXT_pipeline_robustness = is_volcanic,
       .EXT_primitive_topology_list_restart = true,
       .EXT_private_data = true,
@@ -349,7 +351,7 @@ static void pvr_physical_device_get_supported_features(
       .shaderSharedInt64Atomics = false,
       .shaderFloat16 = is_volcanic,
       .shaderInt8 = is_volcanic,
-      .descriptorIndexing = false,
+      .descriptorIndexing = is_volcanic,
       .shaderInputAttachmentArrayDynamicIndexing = true,
       .shaderUniformTexelBufferArrayDynamicIndexing = true,
       .shaderStorageTexelBufferArrayDynamicIndexing = true,
@@ -366,8 +368,8 @@ static void pvr_physical_device_get_supported_features(
       .descriptorBindingStorageBufferUpdateAfterBind = false,
       .descriptorBindingUniformTexelBufferUpdateAfterBind = false,
       .descriptorBindingStorageTexelBufferUpdateAfterBind = false,
-      .descriptorBindingUpdateUnusedWhilePending = false,
-      .descriptorBindingPartiallyBound = false,
+      .descriptorBindingUpdateUnusedWhilePending = is_volcanic,
+      .descriptorBindingPartiallyBound = is_volcanic,
       .descriptorBindingVariableDescriptorCount = false,
       .runtimeDescriptorArray = false,
       .samplerFilterMinmax = false,
@@ -495,7 +497,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.3 / VK_EXT_inline_uniform_block */
       .inlineUniformBlock = true,
-      .descriptorBindingInlineUniformBlockUpdateAfterBind = true,
+      /* Volcanic snapshots descriptor set contents at draw/dispatch record time,
+       * so updates made after binding are not visible to already-recorded draws. */
+      .descriptorBindingInlineUniformBlockUpdateAfterBind = !is_volcanic,
 
       /* VK_EXT_image_2d_view_of_3d */
       .image2DViewOf3D = true,
@@ -511,6 +515,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_non_seamless_cube_map */
       .nonSeamlessCubeMap = true,
+
+      /* Vulkan 1.3 / VK_EXT_pipeline_creation_cache_control */
+      .pipelineCreationCacheControl = is_volcanic,
 
       /* Vulkan 1.4 / VK_EXT_pipeline_robustness */
       .pipelineRobustness = is_volcanic,
@@ -631,11 +638,14 @@ static void pvr_physical_device_get_supported_features(
    };
 }
 
-static uint32_t get_api_version(void)
+static uint32_t get_api_version(const struct pvr_device_info *const dev_info)
 {
    const uint32_t version_override = vk_get_version_override();
    if (version_override)
       return version_override;
+
+   if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
 
    return VK_MAKE_API_VERSION(0, 1, 2, VK_HEADER_VERSION);
 }
@@ -711,7 +721,7 @@ static bool pvr_physical_device_get_properties(
 
    *properties = (struct vk_properties){
       /* Vulkan 1.0 */
-      .apiVersion = get_api_version(),
+      .apiVersion = get_api_version(dev_info),
       .driverVersion = vk_get_driver_version(),
       .vendorID = pdevice->instance->drirc.debug.force_vk_vendor ?
                   pdevice->instance->drirc.debug.force_vk_vendor : VK_VENDOR_ID_IMAGINATION,
@@ -901,7 +911,10 @@ static bool pvr_physical_device_get_properties(
       .protectedNoFault = false,
 
       /* Vulkan 1.2 */
-      .maxUpdateAfterBindDescriptorsInAllPools = 0,
+      .maxUpdateAfterBindDescriptorsInAllPools =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? PVR_MAX_DESCRIPTORS_PER_SET
+            : 0,
       .shaderUniformBufferArrayNonUniformIndexingNative = false,
       .shaderSampledImageArrayNonUniformIndexingNative = false,
       .shaderStorageBufferArrayNonUniformIndexingNative = false,
@@ -909,21 +922,36 @@ static bool pvr_physical_device_get_properties(
       .shaderInputAttachmentArrayNonUniformIndexingNative = false,
       .robustBufferAccessUpdateAfterBind = false,
       .quadDivergentImplicitLod = false,
-      .maxPerStageDescriptorUpdateAfterBindSamplers = 0,
-      .maxPerStageDescriptorUpdateAfterBindUniformBuffers = 0,
-      .maxPerStageDescriptorUpdateAfterBindStorageBuffers = 0,
-      .maxPerStageDescriptorUpdateAfterBindSampledImages = 0,
-      .maxPerStageDescriptorUpdateAfterBindStorageImages = 0,
-      .maxPerStageDescriptorUpdateAfterBindInputAttachments = 0,
-      .maxPerStageUpdateAfterBindResources = 0,
-      .maxDescriptorSetUpdateAfterBindSamplers = 0,
-      .maxDescriptorSetUpdateAfterBindUniformBuffers = 0,
-      .maxDescriptorSetUpdateAfterBindUniformBuffersDynamic = 0,
-      .maxDescriptorSetUpdateAfterBindStorageBuffers = 0,
-      .maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = 0,
-      .maxDescriptorSetUpdateAfterBindSampledImages = 0,
-      .maxDescriptorSetUpdateAfterBindStorageImages = 0,
-      .maxDescriptorSetUpdateAfterBindInputAttachments = 0,
+      .maxPerStageDescriptorUpdateAfterBindSamplers =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 16U : 0U,
+      .maxPerStageDescriptorUpdateAfterBindUniformBuffers =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 13U : 0U,
+      .maxPerStageDescriptorUpdateAfterBindStorageBuffers =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 16U : 0U,
+      .maxPerStageDescriptorUpdateAfterBindSampledImages =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 16U : 0U,
+      .maxPerStageDescriptorUpdateAfterBindStorageImages =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 4U : 0U,
+      .maxPerStageDescriptorUpdateAfterBindInputAttachments =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 4U : 0U,
+      .maxPerStageUpdateAfterBindResources =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 57U : 0U,
+      .maxDescriptorSetUpdateAfterBindSamplers =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? (3U * 16U) : 0U,
+      .maxDescriptorSetUpdateAfterBindUniformBuffers =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? (3U * 12U) : 0U,
+      .maxDescriptorSetUpdateAfterBindUniformBuffersDynamic =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 8U : 0U,
+      .maxDescriptorSetUpdateAfterBindStorageBuffers =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? (3U * 16U) : 0U,
+      .maxDescriptorSetUpdateAfterBindStorageBuffersDynamic =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 4U : 0U,
+      .maxDescriptorSetUpdateAfterBindSampledImages =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? (3U * 16U) : 0U,
+      .maxDescriptorSetUpdateAfterBindStorageImages =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? (3U * 4U) : 0U,
+      .maxDescriptorSetUpdateAfterBindInputAttachments =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 4U : 0U,
       .filterMinmaxSingleComponentFormats = false,
       .filterMinmaxImageComponentMapping = false,
       .framebufferIntegerColorSampleCounts = max_sample_bits,
@@ -960,6 +988,7 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4U,
       .maxDescriptorSetInlineUniformBlocks = 4U,
       .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4U,
+      .maxInlineUniformTotalSize = 4U * 256U,
 
       /* VK_EXT_map_memory_placed */
       .minPlacedMemoryMapAlignment = pdevice->ws->page_size,

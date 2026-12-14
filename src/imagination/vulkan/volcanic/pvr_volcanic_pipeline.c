@@ -31,6 +31,7 @@
 #include "pvr_volcanic_shader_layout.h"
 #include "util/bitset.h"
 #include "util/mesa-blake3.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "vk_blend.h"
 #include "util/u_math.h"
@@ -2254,6 +2255,43 @@ static VkResult pvr_volcanic_upload_compute_pds(
       allocator);
 }
 
+static void pvr_volcanic_write_pipeline_feedback(
+   const void *pNext,
+   uint32_t stage_count,
+   int64_t pipeline_start_ns,
+   const uint64_t *stage_durations,
+   bool hit_app_cache,
+   bool success)
+{
+   const VkPipelineCreationFeedbackCreateInfo *fb =
+      vk_find_struct_const(pNext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
+   if (!fb)
+      return;
+
+   const VkPipelineCreationFeedbackFlags flags =
+      success ? (VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT |
+                 (hit_app_cache
+                     ? VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT
+                     : 0U))
+              : 0U;
+   const uint64_t total_ns =
+      success ? (uint64_t)MAX2(os_time_get_nano() - pipeline_start_ns, 0) : 0U;
+
+   if (fb->pPipelineCreationFeedback) {
+      fb->pPipelineCreationFeedback->flags = flags;
+      fb->pPipelineCreationFeedback->duration = total_ns;
+   }
+
+   if (fb->pPipelineStageCreationFeedbacks) {
+      const uint32_t count = MIN2(fb->pipelineStageCreationFeedbackCount, stage_count);
+      for (uint32_t s = 0U; s < count; s++) {
+         fb->pPipelineStageCreationFeedbacks[s].flags = flags;
+         fb->pPipelineStageCreationFeedbacks[s].duration =
+            (success && stage_durations) ? stage_durations[s] : 0U;
+      }
+   }
+}
+
 VkResult PVR_PER_ARCH(CreateComputePipelines)(
    VkDevice _device,
    VkPipelineCache pipelineCache,
@@ -2268,11 +2306,14 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
    VkResult batch_result = VK_SUCCESS;
 
+   const bool has_app_cache = (pipelineCache != VK_NULL_HANDLE);
    if (!cache)
       cache = device->volcanic.mem_cache;
 
    for (uint32_t i = 0; i < createInfoCount; i++) {
       const VkComputePipelineCreateInfo *info = &pCreateInfos[i];
+      const int64_t pipeline_start_ns = os_time_get_nano();
+      uint64_t stage_duration_ns = 0U;
       struct pvr_volcanic_pipeline *pipeline;
       nir_shader *nir = NULL;
       pco_shader *shader = NULL;
@@ -2387,17 +2428,21 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                   vk_pipeline_cache_object_unref(&device->vk, obj);
                   if (result != VK_SUCCESS)
                      goto fail;
+                  pvr_volcanic_write_pipeline_feedback(
+                     info->pNext, 1U, pipeline_start_ns, NULL,
+                     has_app_cache && cache_hit, true);
                   pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
                   continue;
                }
             }
             vk_pipeline_cache_object_unref(&device->vk, obj);
          }
-         if (pipeline->pipeline_flags &
-             VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
-            result = VK_PIPELINE_COMPILE_REQUIRED;
-            goto fail;
-         }
+      }
+
+      if (pipeline->pipeline_flags &
+          VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+         result = VK_PIPELINE_COMPILE_REQUIRED;
+         goto fail;
       }
 
       mem_ctx = ralloc_context(NULL);
@@ -2411,6 +2456,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          pvr_volcanic_pipeline_robust_buffer_access(device,
                                                     info->pNext,
                                                     info->stage.pNext);
+      const int64_t cs_stage_start_ns = os_time_get_nano();
       result = pvr_volcanic_compile_stage_nir(device,
                                               pipeline->pipeline_flags,
                                               &info->stage,
@@ -2421,6 +2467,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                                               &shader,
                                               &pipeline->compute.nir_instr_count,
                                               &encode_status);
+      stage_duration_ns = (uint64_t)MAX2(os_time_get_nano() - cs_stage_start_ns, 0);
       if (result != VK_SUCCESS)
          goto fail;
       if (!shader || encode_status != PCO_ENCODE_STATUS_OK ||
@@ -2781,14 +2828,20 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
 
       ralloc_free(mem_ctx);
 
+      pvr_volcanic_write_pipeline_feedback(
+         info->pNext, 1U, pipeline_start_ns, &stage_duration_ns, false, true);
       pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
       continue;
 
 fail:
+      pvr_volcanic_write_pipeline_feedback(
+         info->pNext, 1U, pipeline_start_ns, NULL, false, false);
       ralloc_free(mem_ctx);
       PVR_PER_ARCH(DestroyPipeline)(_device, pvr_volcanic_pipeline_to_handle(pipeline),
                                     pAllocator);
-      batch_result = result;
+      if (batch_result == VK_SUCCESS ||
+          (batch_result == VK_PIPELINE_COMPILE_REQUIRED && result < 0))
+         batch_result = result;
       if (vk_compute_pipeline_create_flags(info) &
           VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) {
          for (++i; i < createInfoCount; ++i)
@@ -3036,11 +3089,14 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
    pco_ctx *ctx = device->pdevice->pco_ctx;
    VkResult batch_result = VK_SUCCESS;
 
+   const bool has_app_cache = (pipelineCache != VK_NULL_HANDLE);
    if (!cache)
       cache = device->volcanic.mem_cache;
 
    for (uint32_t i = 0; i < createInfoCount; i++) {
       const VkGraphicsPipelineCreateInfo *info = &pCreateInfos[i];
+      const int64_t pipeline_start_ns = os_time_get_nano();
+      uint64_t stage_durations[8] = { 0 };
       struct pvr_volcanic_pipeline *pipeline;
       void *mem_ctx = NULL;
       VkResult result = VK_SUCCESS;
@@ -3442,21 +3498,26 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      goto fail;
                   pipeline->binary_encoded = true;
                   ralloc_free(mem_ctx);
+                  pvr_volcanic_write_pipeline_feedback(
+                     info->pNext, info->stageCount, pipeline_start_ns, NULL,
+                     has_app_cache && cache_hit, true);
                   pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
                   continue;
                }
             }
             vk_pipeline_cache_object_unref(&device->vk, obj);
          }
-         if (pipeline->pipeline_flags &
-             VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
-            result = VK_PIPELINE_COMPILE_REQUIRED;
-            goto fail;
-         }
+      }
+
+      if (pipeline->pipeline_flags &
+          VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+         result = VK_PIPELINE_COMPILE_REQUIRED;
+         goto fail;
       }
 
       for (uint32_t s = 0; s < info->stageCount; s++) {
          const VkPipelineShaderStageCreateInfo *stage_info = &info->pStages[s];
+         const int64_t stage_start_ns = os_time_get_nano();
          const bool stage_robust =
             pvr_volcanic_pipeline_robust_buffer_access(device,
                                                        info->pNext,
@@ -3494,6 +3555,10 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             pipeline->graphics.fs_nir_instr_count =
                pvr_volcanic_count_nir_instrs(nir);
             fs_nir = nir;
+         }
+         if (s < ARRAY_SIZE(stage_durations)) {
+            stage_durations[s] =
+               (uint64_t)MAX2(os_time_get_nano() - stage_start_ns, 0);
          }
       }
 
@@ -3803,14 +3868,21 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       }
       pipeline->binary_encoded = true;
       ralloc_free(mem_ctx);
+      pvr_volcanic_write_pipeline_feedback(
+         info->pNext, info->stageCount, pipeline_start_ns, stage_durations,
+         false, true);
       pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
       continue;
 
 fail:
+      pvr_volcanic_write_pipeline_feedback(
+         info->pNext, info->stageCount, pipeline_start_ns, NULL, false, false);
       ralloc_free(mem_ctx);
       PVR_PER_ARCH(DestroyPipeline)(_device, pvr_volcanic_pipeline_to_handle(pipeline),
                                     pAllocator);
-      batch_result = result;
+      if (batch_result == VK_SUCCESS ||
+          (batch_result == VK_PIPELINE_COMPILE_REQUIRED && result < 0))
+         batch_result = result;
       if (vk_graphics_pipeline_create_flags(info) &
           VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) {
          for (++i; i < createInfoCount; ++i)

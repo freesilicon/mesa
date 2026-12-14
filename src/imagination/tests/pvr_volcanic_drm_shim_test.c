@@ -2121,7 +2121,7 @@ static int run_shim_test(enum fence_mode mode,
    const VkApplicationInfo app_info = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
       .pApplicationName = "pvr_volcanic_drm_shim_test",
-      .apiVersion = VK_API_VERSION_1_2,
+      .apiVersion = VK_API_VERSION_1_3,
    };
    const VkInstanceCreateInfo inst_ci = {
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -2150,7 +2150,19 @@ static int run_shim_test(enum fence_mode mode,
 
    VkPhysicalDevice pdev = VK_NULL_HANDLE;
    for (uint32_t i = 0; i < pd_count; i++) {
+      VkPhysicalDevicePushDescriptorPropertiesKHR push_props = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR,
+      };
+      VkPhysicalDeviceVulkan13Properties props13 = {
+         .pNext = &push_props,
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
+      };
+      VkPhysicalDeviceVulkan12Properties props12 = {
+         .pNext = &props13,
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
+      };
       VkPhysicalDeviceTransformFeedbackPropertiesEXT xfb_props = {
+         .pNext = &props12,
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT,
       };
       VkPhysicalDeviceSubgroupSizeControlProperties sg_ctrl = {
@@ -2170,6 +2182,14 @@ static int run_shim_test(enum fence_mode mode,
 
       if (strstr(props2.properties.deviceName, "DXT-48-1536") != NULL) {
          pdev = pdevs[i];
+         assert(VK_VERSION_MAJOR(props2.properties.apiVersion) == 1U &&
+                VK_VERSION_MINOR(props2.properties.apiVersion) >= 3U);
+         assert(push_props.maxPushDescriptors == 32U);
+         assert(props13.maxInlineUniformTotalSize == 4U * 256U);
+         assert(props12.maxUpdateAfterBindDescriptorsInAllPools >= 57U);
+         assert(props12.maxPerStageDescriptorUpdateAfterBindSamplers == 16U);
+         assert(props12.maxPerStageDescriptorUpdateAfterBindUniformBuffers == 13U);
+         assert(props12.maxPerStageDescriptorUpdateAfterBindStorageBuffers == 16U);
          assert(xfb_props.transformFeedbackDraw && xfb_props.maxTransformFeedbackBuffers == 4);
          assert(sg.subgroupSize == 128U);
          assert(sg_ctrl.minSubgroupSize == 128U);
@@ -2185,7 +2205,11 @@ static int run_shim_test(enum fence_mode mode,
          assert(props2.properties.limits.maxFramebufferWidth == 32768U);
 
          LOAD_INST(vkGetPhysicalDeviceFeatures2);
+         VkPhysicalDeviceVulkan13Features feat13 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+         };
          VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb_caps = {
+            .pNext = &feat13,
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
          };
          VkPhysicalDeviceVulkan12Features feat12 = {
@@ -2206,6 +2230,12 @@ static int run_shim_test(enum fence_mode mode,
          assert(feat12.storageBuffer8BitAccess == VK_TRUE);
          assert(feat12.shaderFloat16 == VK_TRUE);
          assert(feat12.shaderInt8 == VK_TRUE);
+         assert(feat12.descriptorIndexing == VK_TRUE);
+         assert(feat12.descriptorBindingPartiallyBound == VK_TRUE);
+         assert(feat12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE);
+         assert(feat12.descriptorBindingUniformBufferUpdateAfterBind == VK_FALSE);
+         assert(feat13.pipelineCreationCacheControl == VK_TRUE);
+         assert(feat13.descriptorBindingInlineUniformBlockUpdateAfterBind == VK_FALSE);
 
          printf("Enumerated Volcanic device: %s (subgroupSize=%u, maxInvoc=%u, maxSSBO=%u)\n",
                 props2.properties.deviceName,
@@ -2224,9 +2254,18 @@ static int run_shim_test(enum fence_mode mode,
    assert(extensions);
    assert(p_vkEnumerateDeviceExtensionProperties(pdev, NULL, &extension_count, extensions) == VK_SUCCESS);
    bool has_xfb = false;
-   for (unsigned i = 0; i < extension_count; i++)
+   bool has_push_desc = false;
+   bool has_cache_ctrl = false;
+   bool has_feedback = false;
+   bool has_desc_indexing = false;
+   for (unsigned i = 0; i < extension_count; i++) {
       has_xfb |= !strcmp(extensions[i].extensionName, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
-   assert(has_xfb);
+      has_push_desc |= !strcmp(extensions[i].extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+      has_cache_ctrl |= !strcmp(extensions[i].extensionName, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
+      has_feedback |= !strcmp(extensions[i].extensionName, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
+      has_desc_indexing |= !strcmp(extensions[i].extensionName, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+   }
+   assert(has_xfb && has_push_desc && has_cache_ctrl && has_feedback && has_desc_indexing);
    free(extensions);
 
    /* Create real Volcanic VkDevice. */
@@ -2239,11 +2278,26 @@ static int run_shim_test(enum fence_mode mode,
    };
    const char *enabled_extensions[] = { VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME,
                                        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+                                       VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+                                       VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
+                                       VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME,
+                                       VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
                                        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
                                        VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
                                        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME };
+   const VkPhysicalDeviceDescriptorIndexingFeatures desc_indexing_feature = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
+      .descriptorBindingPartiallyBound = VK_TRUE,
+      .descriptorBindingUpdateUnusedWhilePending = VK_TRUE,
+   };
+   const VkPhysicalDevicePipelineCreationCacheControlFeatures cache_ctrl_feature = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES,
+      .pNext = (void *)&desc_indexing_feature,
+      .pipelineCreationCacheControl = VK_TRUE,
+   };
    const VkPhysicalDeviceSynchronization2Features sync2_feature = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+      .pNext = (void *)&cache_ctrl_feature,
       .synchronization2 = VK_TRUE,
    };
    const VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable_feature = {
@@ -2540,6 +2594,236 @@ static int run_shim_test(enum fence_mode mode,
    VkPipeline comp_pipe = VK_NULL_HANDLE;
    res = p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp_ci, NULL, &comp_pipe);
    assert(res == VK_SUCCESS && comp_pipe != VK_NULL_HANDLE);
+
+   /* Verify Vulkan 1.3 cache control + pipeline creation feedback + push descriptors +
+    * GetDescriptorSetLayoutSupport + partially-bound descriptor indexing. */
+   {
+      LOAD_DEV(vkCreatePipelineCache);
+      LOAD_DEV(vkDestroyPipelineCache);
+      LOAD_DEV(vkGetDescriptorSetLayoutSupport);
+      LOAD_DEV(vkCreateDescriptorUpdateTemplate);
+      LOAD_DEV(vkDestroyDescriptorUpdateTemplate);
+      LOAD_DEV(vkCmdPushDescriptorSetKHR);
+      LOAD_DEV(vkCmdPushDescriptorSetWithTemplateKHR);
+
+      /* Layout support: push descriptor cap (32) + inline uniform block cap (256B). */
+      VkDescriptorSetLayoutBinding push_ok_bind = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 32,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      VkDescriptorSetLayoutCreateInfo push_sup_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+         .bindingCount = 1,
+         .pBindings = &push_ok_bind,
+      };
+      VkDescriptorSetLayoutSupport sup = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+      };
+      p_vkGetDescriptorSetLayoutSupport(device, &push_sup_ci, &sup);
+      assert(sup.supported == VK_TRUE);
+      push_ok_bind.descriptorCount = 33;
+      p_vkGetDescriptorSetLayoutSupport(device, &push_sup_ci, &sup);
+      assert(sup.supported == VK_FALSE);
+
+      VkDescriptorSetLayoutBinding iub_bind = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK,
+         .descriptorCount = 256,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      VkDescriptorSetLayoutCreateInfo iub_sup_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &iub_bind,
+      };
+      p_vkGetDescriptorSetLayoutSupport(device, &iub_sup_ci, &sup);
+      assert(sup.supported == VK_TRUE);
+      iub_bind.descriptorCount = 512;
+      p_vkGetDescriptorSetLayoutSupport(device, &iub_sup_ci, &sup);
+      assert(sup.supported == VK_FALSE);
+
+      /* Cache control + creation feedback on fresh application pipeline cache.
+       * Attach a per-run unused specialization constant so Mesa's on-disk
+       * shader cache cannot satisfy the initial cold-miss probe. */
+      struct timespec cc_ts = { 0 };
+      clock_gettime(CLOCK_MONOTONIC, &cc_ts);
+      const uint64_t cc_nonce =
+         ((uint64_t)getpid() << 32) ^ (uint64_t)cc_ts.tv_nsec ^
+         ((uint64_t)cc_ts.tv_sec << 12);
+      const VkSpecializationMapEntry cc_spec_map = {
+         .constantID = 0x7fffU,
+         .offset = 0,
+         .size = sizeof(cc_nonce),
+      };
+      const VkSpecializationInfo cc_spec = {
+         .mapEntryCount = 1,
+         .pMapEntries = &cc_spec_map,
+         .dataSize = sizeof(cc_nonce),
+         .pData = &cc_nonce,
+      };
+      const VkPipelineCacheCreateInfo pcci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+         .flags = VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT,
+      };
+      VkPipelineCache pcache = VK_NULL_HANDLE;
+      assert(p_vkCreatePipelineCache(device, &pcci, NULL, &pcache) == VK_SUCCESS);
+
+      VkPipelineCreationFeedback pipe_fb = { 0 };
+      VkPipelineCreationFeedback stage_fb = { 0 };
+      const VkPipelineCreationFeedbackCreateInfo fb_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+         .pPipelineCreationFeedback = &pipe_fb,
+         .pipelineStageCreationFeedbackCount = 1,
+         .pPipelineStageCreationFeedbacks = &stage_fb,
+      };
+      VkComputePipelineCreateInfo cc_ci = cp_ci;
+      cc_ci.stage.pSpecializationInfo = &cc_spec;
+      cc_ci.pNext = &fb_ci;
+      cc_ci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
+                    VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT;
+      VkComputePipelineCreateInfo batch_ci[2] = { cc_ci, cp_ci };
+      VkPipeline batch_pipes[2] = { (VkPipeline)1, (VkPipeline)1 };
+      res = p_vkCreateComputePipelines(device, pcache, 2, batch_ci, NULL, batch_pipes);
+      assert(res == VK_PIPELINE_COMPILE_REQUIRED);
+      assert(batch_pipes[0] == VK_NULL_HANDLE && batch_pipes[1] == VK_NULL_HANDLE);
+      assert(pipe_fb.flags == 0U);
+
+      /* Cold compile populates pcache and sets VALID_BIT without APP_CACHE_HIT_BIT. */
+      cc_ci.flags = 0;
+      VkPipeline cold_pipe = VK_NULL_HANDLE;
+      res = p_vkCreateComputePipelines(device, pcache, 1, &cc_ci, NULL, &cold_pipe);
+      assert(res == VK_SUCCESS && cold_pipe != VK_NULL_HANDLE);
+      assert((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0U);
+      assert((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) == 0U);
+      assert((stage_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0U);
+
+      /* Warm hit succeeds even with FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT and sets HIT bit. */
+      cc_ci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+      VkPipeline warm_pipe = VK_NULL_HANDLE;
+      res = p_vkCreateComputePipelines(device, pcache, 1, &cc_ci, NULL, &warm_pipe);
+      assert(res == VK_SUCCESS && warm_pipe != VK_NULL_HANDLE);
+      assert((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0U);
+      assert((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0U);
+      assert((stage_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0U);
+
+      p_vkDestroyPipeline(device, warm_pipe, NULL);
+      p_vkDestroyPipeline(device, cold_pipe, NULL);
+      p_vkDestroyPipelineCache(device, pcache, NULL);
+
+      /* Push descriptor set + template + partially-bound layout smoke. */
+      const VkDescriptorSetLayoutBinding pbind = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      const VkDescriptorSetLayoutCreateInfo pdsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+         .bindingCount = 1,
+         .pBindings = &pbind,
+      };
+      VkDescriptorSetLayout pdsl = VK_NULL_HANDLE;
+      assert(p_vkCreateDescriptorSetLayout(device, &pdsl_ci, NULL, &pdsl) == VK_SUCCESS);
+      const VkPipelineLayoutCreateInfo ppl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &pdsl,
+      };
+      VkPipelineLayout pplayout = VK_NULL_HANDLE;
+      assert(p_vkCreatePipelineLayout(device, &ppl_ci, NULL, &pplayout) == VK_SUCCESS);
+
+      const VkDescriptorUpdateTemplateEntry pt_entry = {
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .offset = 0,
+         .stride = sizeof(VkDescriptorBufferInfo),
+      };
+      const VkDescriptorUpdateTemplateCreateInfo pt_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+         .descriptorUpdateEntryCount = 1,
+         .pDescriptorUpdateEntries = &pt_entry,
+         .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR,
+         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_COMPUTE,
+         .pipelineLayout = pplayout,
+         .set = 0,
+      };
+      VkDescriptorUpdateTemplate ptmpl = VK_NULL_HANDLE;
+      assert(p_vkCreateDescriptorUpdateTemplate(device, &pt_ci, NULL, &ptmpl) == VK_SUCCESS);
+
+      /* Partially-bound layout creation + allocation check. */
+      const VkDescriptorBindingFlags pb_flags[2] = {
+         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+      };
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo pb_flags_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindingFlags = pb_flags,
+      };
+      const VkDescriptorSetLayoutBinding pb_binds[2] = {
+         { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+           .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+         { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+           .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+      };
+      const VkDescriptorSetLayoutCreateInfo pb_dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &pb_flags_ci,
+         .bindingCount = 2,
+         .pBindings = pb_binds,
+      };
+      VkDescriptorSetLayout pb_dsl = VK_NULL_HANDLE;
+      assert(p_vkCreateDescriptorSetLayout(device, &pb_dsl_ci, NULL, &pb_dsl) == VK_SUCCESS);
+
+      LOAD_DEV(vkCreateCommandPool);
+      LOAD_DEV(vkDestroyCommandPool);
+      LOAD_DEV(vkAllocateCommandBuffers);
+      LOAD_DEV(vkBeginCommandBuffer);
+      LOAD_DEV(vkEndCommandBuffer);
+      LOAD_DEV(vkCmdBindPipeline);
+      LOAD_DEV(vkCmdDispatch);
+
+      const VkCommandPoolCreateInfo pcp_ci = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+         .queueFamilyIndex = 0,
+      };
+      VkCommandPool pcp = VK_NULL_HANDLE;
+      assert(p_vkCreateCommandPool(device, &pcp_ci, NULL, &pcp) == VK_SUCCESS);
+      const VkCommandBufferAllocateInfo pcb_ai = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = pcp,
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1,
+      };
+      VkCommandBuffer pcb = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, &pcb_ai, &pcb) == VK_SUCCESS);
+      const VkCommandBufferBeginInfo pcb_bi = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+      assert(p_vkBeginCommandBuffer(pcb, &pcb_bi) == VK_SUCCESS);
+      p_vkCmdBindPipeline(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+      VkWriteDescriptorSet push_w = wds;
+      push_w.dstSet = VK_NULL_HANDLE;
+      p_vkCmdPushDescriptorSetKHR(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, pplayout, 0, 1, &push_w);
+      p_vkCmdDispatch(pcb, 1, 1, 1);
+      p_vkCmdPushDescriptorSetWithTemplateKHR(pcb, ptmpl, pplayout, 0, &dbi);
+      p_vkCmdDispatch(pcb, 1, 1, 1);
+      assert(p_vkEndCommandBuffer(pcb) == VK_SUCCESS);
+
+      p_vkDestroyCommandPool(device, pcp, NULL);
+      p_vkDestroyDescriptorSetLayout(device, pb_dsl, NULL);
+      p_vkDestroyDescriptorUpdateTemplate(device, ptmpl, NULL);
+      p_vkDestroyPipelineLayout(device, pplayout, NULL);
+      p_vkDestroyDescriptorSetLayout(device, pdsl, NULL);
+   }
 
    if (test_wgid) {
       /* Select GlobalInvocationID.z by replacing the access-chain index. */
