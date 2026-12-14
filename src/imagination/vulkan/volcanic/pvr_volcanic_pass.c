@@ -676,6 +676,65 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
             sp_desc->pDepthStencilAttachment
                ? sp_desc->pDepthStencilAttachment->attachment
                : VK_ATTACHMENT_UNUSED;
+         sp->input_attachment_count = sp_desc->inputAttachmentCount;
+         sp->merges_with_prev = false;
+      }
+
+      /* Determine which consecutive subpasses can merge into the same
+       * Volcanic on-chip TBDR hardware render pass without splitting into a
+       * separate 3D kick + DRAM PBE/ZLS round-trip.
+       */
+      for (uint32_t s = 1U; s < pass->subpass_count; s++) {
+         struct pvr_volcanic_subpass *sp = &pass->subpasses[s];
+         const struct pvr_volcanic_subpass *prev = &pass->subpasses[s - 1U];
+         if (sp->input_attachment_count > 0U ||
+             sp->color_attachment_count != prev->color_attachment_count ||
+             sp->depth_stencil_attachment != prev->depth_stencil_attachment)
+            continue;
+         bool same_colors = true;
+         for (uint32_t c = 0U; c < sp->color_attachment_count; c++) {
+            if (sp->color_attachments[c] != prev->color_attachments[c]) {
+               same_colors = false;
+               break;
+            }
+         }
+         if (!same_colors)
+            continue;
+
+         bool deps_mergeable = true;
+         for (uint32_t d = 0U; d < pCreateInfo->dependencyCount; d++) {
+            const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[d];
+            if (dep->dstSubpass != s || dep->srcSubpass == VK_SUBPASS_EXTERNAL ||
+                dep->srcSubpass >= s)
+               continue;
+            const VkMemoryBarrier2 *mb =
+               vk_find_struct_const(dep->pNext, MEMORY_BARRIER_2);
+            const VkPipelineStageFlags2 src =
+               mb ? mb->srcStageMask : (VkPipelineStageFlags2)dep->srcStageMask;
+            const VkPipelineStageFlags2 dst =
+               mb ? mb->dstStageMask : (VkPipelineStageFlags2)dep->dstStageMask;
+            const VkAccessFlags2 dst_acc =
+               mb ? mb->dstAccessMask : (VkAccessFlags2)dep->dstAccessMask;
+            const VkPipelineStageFlags2 tile_stages =
+               VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+               VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+               VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+            const VkAccessFlags2 tile_acc =
+               VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            if ((src & ~tile_stages) != 0ULL ||
+                (dst & ~tile_stages) != 0ULL ||
+                (dst_acc & ~tile_acc) != 0ULL) {
+               deps_mergeable = false;
+               break;
+            }
+         }
+         sp->merges_with_prev = deps_mergeable;
       }
    }
 

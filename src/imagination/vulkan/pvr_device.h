@@ -140,7 +140,12 @@ struct pvr_device {
       bool single_doutd;
       bool force_linear_morton;
       bool cpu_transfer;
+      bool dump_rgn;
+      const char *g4a2_bisect;
       uint64_t last_timestamp_ns;
+      struct vk_pipeline_cache *mem_cache;
+      struct pvr_pds_upload sh_dma_pds_code;
+      struct pvr_bo *dce_arg_desc_bo;
       struct pvr_volcanic_transfer_prog
          xfer_progs[PVR_VOLCANIC_XFER_PROG_COUNT];
    } volcanic;

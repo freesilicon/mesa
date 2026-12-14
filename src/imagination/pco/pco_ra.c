@@ -1556,6 +1556,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          }
       }
 
+      const bool src0_was_virt =
+         instr->op == PCO_OP_MBYP &&
+         (pco_ref_is_ssa(instr->src[0]) || pco_ref_is_vreg(instr->src[0]));
+
       pco_foreach_instr_dest_ssa (pdest, instr) {
          struct vec_override *override =
             _mesa_hash_table_u64_search(overrides, pdest->val);
@@ -1635,8 +1639,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       /* Drop no-ops. */
-      if (instr->op == PCO_OP_MBYP &&
-          (pco_ref_is_ssa(instr->src[0]) || pco_ref_is_vreg(instr->src[0])) &&
+      if (src0_was_virt &&
           pco_refs_are_equal(instr->src[0], instr->dest[0], true)) {
          pco_instr_delete(instr);
       }
