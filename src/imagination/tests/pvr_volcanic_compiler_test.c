@@ -9039,6 +9039,146 @@ int main(void)
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
 
+   /* Intra-block vreg dead-gap liveness: 128 loop-carried accumulators updated
+    * through 128 simultaneously live SSA intermediates must reuse vacated vreg
+    * physical registers instead of spilling (> 240 temps without dead gaps).
+    */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_vreg_dead_gap");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *base = nir_vec2(&b, nir_imm_int(&b, 0x20000), nir_imm_int(&b, 0));
+      nir_def *scale_addr = nir_uadd64_32(&b, nir_channel(&b, base, 0),
+                                          nir_channel(&b, base, 1),
+                                          nir_ishl_imm(&b, lid, 2));
+      nir_def *scale = nir_load_global_2x32(&b, 1, 32, scale_addr, .align_mul = 4);
+      nir_def *limit = nir_load_global_2x32(
+         &b, 1, 32,
+         nir_uadd64_32(&b, nir_channel(&b, base, 0), nir_channel(&b, base, 1),
+                       nir_imm_int(&b, 0x400)),
+         .align_mul = 4);
+
+      enum { N_ACC = 128 };
+      nir_variable *acc[N_ACC];
+      for (unsigned i = 0; i < N_ACC; i++) {
+         acc[i] = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+         nir_store_var(&b, acc[i], nir_imm_float(&b, (float)i * 0.25f), 1);
+      }
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      nir_def *cur = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, cur, limit));
+
+      nir_def *step_addr = nir_uadd64_32(&b, nir_channel(&b, base, 0),
+                                         nir_channel(&b, base, 1),
+                                         nir_ishl_imm(&b, nir_iadd(&b, lid, cur), 2));
+      nir_def *x = nir_load_global_2x32(&b, 1, 32, step_addr, .align_mul = 4);
+      nir_def *next[N_ACC];
+      for (unsigned i = 0; i < N_ACC; i++)
+         next[i] = nir_ffma(&b, x, scale, nir_load_var(&b, acc[i]));
+      /* Second wave keeps all 128 next[i] live simultaneously before writing back. */
+      for (unsigned i = 0; i < N_ACC; i++)
+         nir_store_var(&b, acc[i], nir_ffma(&b, next[i], scale, x), 1);
+
+      nir_store_var(&b, iv, nir_iadd_imm(&b, cur, 1), 1);
+      nir_pop_loop(&b, NULL);
+
+      nir_def *total = nir_imm_float(&b, 0.0f);
+      for (unsigned i = 0; i < N_ACC; i++)
+         total = nir_fadd(&b, total, nir_load_var(&b, acc[i]));
+      nir_store_global_2x32(&b, total, scale_addr, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_data lowered = data;
+      init_compute_pco_data(&data, b.shader);
+      data.volcanic = lowered.volcanic;
+
+      pco_shader *sh = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(sh != NULL, "vreg_dead_gap trans_nir");
+      pco_process_ir(volcanic_ctx, sh);
+      pco_encode_ir(volcanic_ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "vreg_dead_gap encode OK");
+      const pco_common_data *compiled = &pco_shader_data(sh)->common;
+      test_check(compiled->spilled_temps == 0U && compiled->temps <= 180U,
+                 "vreg_dead_gap reuses vacated vreg temps without spilling");
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+
+   /* CSF4 coherency: global 32-bit atomics must set cache_bypass + cache_coherent
+    * on CSF4 (< 5) while preserving !cache_bypass on CSF5 (DXT).
+    */
+   {
+      struct pvr_device_info csf4_info = volcanic_info;
+      csf4_info.features.has_cdm_control_stream_format = true;
+      csf4_info.features.cdm_control_stream_format = 4U;
+      pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, &runtime_info, NULL);
+      test_check(csf4_ctx != NULL, "pco_ctx_create csf4");
+
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(csf4_ctx),
+                                                     "volcanic_atom32_bypass");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *addr = nir_uadd64_32(&b, nir_imm_int(&b, 0x30000), nir_imm_int(&b, 0),
+                                    nir_ishl_imm(&b, lid, 2));
+      nir_def *prev = nir_global_atomic_2x32(&b, 32, addr, nir_imm_int(&b, 1),
+                                             .atomic_op = nir_atomic_op_iadd);
+      nir_store_global_2x32(&b, prev, addr, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(csf4_ctx, b.shader, &data);
+      pco_lower_nir(csf4_ctx, b.shader, &data);
+      pco_postprocess_nir(csf4_ctx, b.shader, &data);
+      pco_data lowered = data;
+      init_compute_pco_data(&data, b.shader);
+      data.volcanic = lowered.volcanic;
+
+      pco_shader *sh = pco_trans_nir(csf4_ctx, b.shader, &data, mem_ctx);
+      test_check(sh != NULL, "atom32_bypass trans_nir");
+      pco_process_ir(csf4_ctx, sh);
+      pco_encode_ir(csf4_ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "atom32_bypass encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
+      bool saw_atom32_bypass = false;
+      for (unsigned i = 0, len; i < count; i += len) {
+         len = pco_volcanic_packet_len(words + i, count - i);
+         test_check(len && i + len <= count, "atom32_bypass packet length");
+         struct pco_volcanic_dma dma;
+         if (pco_volcanic_decode_dma(words + i, len, &dma, NULL) &&
+             dma.op == PCO_VOLCANIC_DMA_ATOM32) {
+            test_check(dma.cache_bypass && dma.cache_coherent,
+                       "CSF4 DMA_ATOM32 sets cache_bypass and cache_coherent");
+            saw_atom32_bypass = true;
+         }
+      }
+      test_check(saw_atom32_bypass, "atom32_bypass emitted DMA_ATOM32");
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+      ralloc_free(csf4_ctx);
+   }
+
    /* Packet 54 §2.3: ISA_PSB_RD r0 <- pout0 must encode 0x802000ac. */
    {
       uint32_t w[4] = { 0 };

@@ -9011,6 +9011,10 @@ imadd64_unfolded:
       struct pco_volcanic_reg addr = addr_data;
       if (!vemit_resolve_dma_addr(vc, cc, &addr, &addr_off))
          return false;
+      const struct pvr_device_info *dev_info = vc->shader->ctx->dev_info;
+      const uint32_t cdm_csf =
+         dev_info ? PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U)
+                  : 5U;
       uint16_t bytes = (aop == PCO_VOLCANIC_ATOM_CMPXCHG) ? 8U : 4U;
       struct pco_volcanic_dma at = {
          .op = PCO_VOLCANIC_DMA_ATOM32,
@@ -9021,6 +9025,7 @@ imadd64_unfolded:
           */
          .sf = (uint8_t)(1U + (drc & 1U)),
          .fence_set = (uint8_t)(1U << (drc & 1U)),
+         .cache_bypass = cdm_csf < 5U,
          .cache_coherent = true,
          .data = data,
          .index = pco_vreg_none(),
@@ -9881,9 +9886,10 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       (wf_mode && (!strcmp(wf_mode, "multi1") || !strcmp(wf_mode, "multi3") ||
                    !strcmp(wf_mode, "multi7")));
    /* The dot-tree opt-out selects the Round 16 instruction schedule. */
+   const uint32_t dev_id = ctx->dev_info->ident.device_id;
    vc.optimize_waits = vc.wf_tail_enabled &&
                        shader->stage == MESA_SHADER_COMPUTE &&
-                       ctx->dev_info->ident.device_id == 0x71244812 &&
+                       (dev_id == 0x71244812 || dev_id == 0x70244810) &&
                        pco_volcanic_dot_tree_width() != 0;
    vc.mov_wf = compute && debug_get_bool_option("PVR_VOLCANIC_MOV_WF", true);
    shader->data.volcanic.uses_wait_scoreboard = vc.wf_batch_limit != 0;

@@ -2000,6 +2000,42 @@ int main(void)
                  "B10G10R10A2_USCALED supports vertex buffer bind");
    }
 
+   /* CSF4 intra-stream USC MCU flush kernel packing. */
+   {
+      uint32_t flush_dw[8] = { 0 };
+      pvr_volcanic_pack_cdm_usc_flush_kernel(PVR_DEV_ADDR(UINT64_C(0x3000)),
+                                             PVR_DEV_ADDR(UINT64_C(0x4000)),
+                                             2U,
+                                             1U,
+                                             128U,
+                                             flush_dw);
+      struct VOLCANIC_CDMCTRL_KERNEL0 fk0 =
+         pvr_csb_unpack(&flush_dw[0], CDMCTRL_KERNEL0);
+      struct VOLCANIC_CDMCTRL_KERNEL1 fk1 =
+         pvr_csb_unpack(&flush_dw[1], CDMCTRL_KERNEL1);
+      struct VOLCANIC_CDMCTRL_KERNEL2 fk2 =
+         pvr_csb_unpack(&flush_dw[2], CDMCTRL_KERNEL2);
+      struct VOLCANIC_CDMCTRL_KERNEL8 fk8 =
+         pvr_csb_unpack(&flush_dw[6], CDMCTRL_KERNEL8);
+      struct VOLCANIC_CDMCTRL_KERNEL9 fk9 =
+         pvr_csb_unpack(&flush_dw[7], CDMCTRL_KERNEL9);
+      test_check(fk0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL &&
+                 fk0.usc_target == VOLCANIC_CDMCTRL_USC_TARGET_ALL &&
+                 fk0.pds_data_size == 2U,
+                 "CSF4 USC flush kernel0 packs ALL target and PDS data chunks");
+      test_check(fk1.data_addr.addr == UINT64_C(0x3000) &&
+                 fk1.sd_type == VOLCANIC_CDMCTRL_SD_TYPE_USC &&
+                 fk1.usc_common_shared,
+                 "CSF4 USC flush kernel1 packs SD_TYPE_USC and shared flag");
+      test_check(fk2.code_addr.addr == UINT64_C(0x4000),
+                 "CSF4 USC flush kernel2 packs PDS code offset");
+      test_check(fk8.max_instances == 0U && fk8.usc_common_size == 1U,
+                 "CSF4 USC flush kernel8 packs 128 max_instances and 1 common chunk");
+      test_check(fk9.workgroup_size_x == 0U && fk9.workgroup_size_y == 0U &&
+                 fk9.workgroup_size_z == 0U,
+                 "CSF4 USC flush kernel9 packs 1x1x1 workgroup");
+   }
+
    printf("PASS: pvr_volcanic_csbgen (CDM/DCE/PPP/CR/SOFT_RESET/ZLSv2/KMD_STREAM/TEXSTATE/PBESTATE/IPF)\n");
    return 0;
 }

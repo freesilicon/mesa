@@ -3117,26 +3117,68 @@ static bool remat_volcanic_half_accumulators(nir_shader *nir)
       bool changed = false;
       nir_foreach_block (block, impl) {
          nir_foreach_instr_safe (instr, block) {
-            if (instr->type != nir_instr_type_alu ||
-                nir_instr_as_alu(instr)->op != nir_op_u2u16)
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_u2u16) {
+               nir_alu_instr *narrow = nir_instr_as_alu(instr);
+               nir_instr *src = nir_def_instr(narrow->src[0].src.ssa);
+               if (src->block != block || src->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *load = nir_instr_as_intrinsic(src);
+               if (load->intrinsic != nir_intrinsic_load_reg || load->def.num_components != 1 ||
+                   !list_is_singular(&load->def.uses))
+                  continue;
+               bool cross_block = false, valid = true;
+               nir_foreach_use_including_if (use, &narrow->def) {
+                  if (nir_src_is_if(use)) {
+                     valid = false;
+                     break;
+                  }
+                  nir_instr *user = nir_src_use_instr(use);
+                  if (user->type == nir_instr_type_phi ||
+                      !volcanic_reg_value_reaches(load, user, blocks, seen, impl->num_blocks)) {
+                     valid = false;
+                     break;
+                  }
+                  cross_block |= user->block != block;
+               }
+               if (!valid || !cross_block)
+                  continue;
+               nir_foreach_use_safe (use, &narrow->def) {
+                  nir_instr *user = nir_src_use_instr(use);
+                  nir_instr *copy = nir_instr_clone(nir, src);
+                  nir_instr_insert_before(user, copy);
+                  nir_instr *cast = nir_instr_clone(nir, instr);
+                  nir_instr_insert_before(user, cast);
+                  nir_src_rewrite(&nir_instr_as_alu(cast)->src[0].src, nir_instr_def(copy));
+                  nir_src_rewrite(use, nir_instr_def(cast));
+               }
+               changed = true;
                continue;
-            nir_alu_instr *narrow = nir_instr_as_alu(instr);
-            nir_instr *src = nir_def_instr(narrow->src[0].src.ssa);
-            if (src->block != block || src->type != nir_instr_type_intrinsic)
+            }
+
+            if (instr->type != nir_instr_type_intrinsic)
                continue;
-            nir_intrinsic_instr *load = nir_instr_as_intrinsic(src);
-            if (load->intrinsic != nir_intrinsic_load_reg || load->def.num_components != 1 ||
-                !list_is_singular(&load->def.uses))
+            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+            if (load->intrinsic != nir_intrinsic_load_reg || load->def.num_components != 1)
                continue;
+            if (list_is_singular(&load->def.uses)) {
+               nir_src *sole = list_first_entry(&load->def.uses, nir_src, use_link);
+               if (!nir_src_is_if(sole)) {
+                  nir_instr *sole_user = nir_src_use_instr(sole);
+                  if (sole_user->block == block &&
+                      sole_user->type == nir_instr_type_alu &&
+                      nir_instr_as_alu(sole_user)->op == nir_op_u2u16)
+                     continue;
+               }
+            }
             bool cross_block = false, valid = true;
-            nir_foreach_use_including_if (use, &narrow->def) {
+            nir_foreach_use_including_if (use, &load->def) {
                if (nir_src_is_if(use)) {
                   valid = false;
                   break;
                }
                nir_instr *user = nir_src_use_instr(use);
-               if (user->type != nir_instr_type_alu ||
-                   nir_instr_as_alu(user)->op != nir_op_f2f32 ||
+               if (user->type == nir_instr_type_phi ||
                    !volcanic_reg_value_reaches(load, user, blocks, seen, impl->num_blocks)) {
                   valid = false;
                   break;
@@ -3145,14 +3187,11 @@ static bool remat_volcanic_half_accumulators(nir_shader *nir)
             }
             if (!valid || !cross_block)
                continue;
-            nir_foreach_use_safe (use, &narrow->def) {
+            nir_foreach_use_safe (use, &load->def) {
                nir_instr *user = nir_src_use_instr(use);
-               nir_instr *copy = nir_instr_clone(nir, src);
+               nir_instr *copy = nir_instr_clone(nir, instr);
                nir_instr_insert_before(user, copy);
-               nir_instr *cast = nir_instr_clone(nir, instr);
-               nir_instr_insert_before(user, cast);
-               nir_src_rewrite(&nir_instr_as_alu(cast)->src[0].src, nir_instr_def(copy));
-               nir_src_rewrite(use, nir_instr_def(cast));
+               nir_src_rewrite(use, nir_instr_def(copy));
             }
             changed = true;
          }
@@ -4181,7 +4220,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          if (schedule_buffers)
             NIR_PASS(_, nir, nir_opt_move, nir_move_alu);
       }
-      if (schedule_buffers && nir->info.shared_size < 8192) {
+      if (schedule_buffers) {
          NIR_PASS(_, nir, sink_volcanic_tile_reads);
          NIR_PASS(_, nir, nir_opt_move, move_options);
          if (data->volcanic.shared_load_pairs) {
@@ -4232,7 +4271,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (volcanic_compute)
       NIR_PASS(_, nir, sink_volcanic_post_loop_defs);
-   if (schedule_buffers && data->cs.global_shmem && nir->info.shared_size < 8192) {
+   if (schedule_buffers && data->cs.global_shmem) {
       bool rematerialized = false;
       NIR_PASS(rematerialized, nir, remat_volcanic_loop_inputs, data->volcanic.keep_lane_inputs);
       if (rematerialized)
@@ -4294,7 +4333,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_trivialize_registers);
 
-   if (data->volcanic.stream_shared_loads && !data->volcanic.stream_legacy_schedule) {
+   if (volcanic_compute &&
+       (!data->volcanic.stream_shared_loads || !data->volcanic.stream_legacy_schedule)) {
       bool remat_acc = false;
       NIR_PASS(remat_acc, nir, remat_volcanic_half_accumulators);
       if (remat_acc)

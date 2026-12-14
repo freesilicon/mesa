@@ -1049,6 +1049,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    struct pvr_srv_winsys *srv_ws;
    VkResult result;
    uint64_t bvnc;
+   bool ddk26_release_cdm_v2 = false;
 
    abi = pvr_srv_select_abi(render_fd);
    if (!abi)
@@ -1058,7 +1059,8 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    if (result != VK_SUCCESS)
       goto err_out;
 
-   result = pvr_srv_connection_create(render_fd, abi, &bvnc);
+   result = pvr_srv_connection_create(render_fd, abi, &bvnc,
+                                      &ddk26_release_cdm_v2);
    if (result != VK_SUCCESS)
       goto err_out;
 
@@ -1070,6 +1072,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
    }
 
    srv_ws->abi = abi;
+   srv_ws->ddk26_release_cdm_v2 = ddk26_release_cdm_v2;
    simple_mtx_init(&srv_ws->presignaled_sync_mtx, mtx_plain);
 
    int ret = pvr_device_info_init(&srv_ws->dev_info, bvnc);

@@ -1192,7 +1192,8 @@ pvr_srv_lookup_abi(uint32_t ddk_major, uint32_t ddk_minor, uint32_t ddk_build)
 
 VkResult pvr_srv_connection_create(int fd,
                                    const struct pvr_srv_abi *abi,
-                                   uint64_t *const bvnc_out);
+                                   uint64_t *const bvnc_out,
+                                   bool *const ddk26_release_out);
 void pvr_srv_connection_destroy(int fd);
 
 VkResult pvr_srv_get_multicore_info(int fd,

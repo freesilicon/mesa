@@ -421,6 +421,13 @@ void pvr_volcanic_pack_cdm_usc_drain_kernel(pvr_dev_addr_t pds_data_offset,
                                             uint32_t pds_data_size_chunks,
                                             uint32_t dwords_out[static 8]);
 
+void pvr_volcanic_pack_cdm_usc_flush_kernel(pvr_dev_addr_t pds_data_offset,
+                                            pvr_dev_addr_t pds_code_offset,
+                                            uint32_t pds_data_size_chunks,
+                                            uint32_t usc_common_size_chunks,
+                                            uint32_t max_instances,
+                                            uint32_t dwords_out[static 8]);
+
 void pvr_volcanic_pack_cdm_fence_kernel(pvr_dev_addr_t pds_data_offset,
                                         pvr_dev_addr_t pds_code_offset,
                                         uint32_t pds_data_size_chunks,
@@ -431,6 +438,7 @@ void pvr_volcanic_pack_cdm_fence_kernel_dep(pvr_dev_addr_t pds_data_offset,
                                           uint32_t pds_data_size_chunks,
                                           uint32_t sd_type,
                                           bool use_ext_block_type,
+                                          bool pds_seq_dep,
                                           uint32_t dwords_out[static 8]);
 
 void pvr_volcanic_pack_cdm_terminate_kernel(pvr_dev_addr_t pds_data_offset,

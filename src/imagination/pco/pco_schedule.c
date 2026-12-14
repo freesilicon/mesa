@@ -615,7 +615,6 @@ bool pco_schedule(pco_shader *shader)
     */
    if (shader->stage == MESA_SHADER_COMPUTE && shader->data.cs.global_shmem &&
        shader->data.cs.shmem.count &&
-       shader->nir->info.shared_size < 8192 &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        (width > 2 || shader->data.volcanic.schedule_for_pressure ||
         shader->data.volcanic.batch_staging_loads || shader->data.volcanic.matvec_dual_batch) &&

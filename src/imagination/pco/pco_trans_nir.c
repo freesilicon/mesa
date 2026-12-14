@@ -5361,10 +5361,12 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
    if (shader->stage == MESA_SHADER_COMPUTE && shader->data.cs.global_shmem &&
        ctx->dev_info && ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       tctx.volcanic_cached_loads = debug_get_bool_option("PVR_VOLCANIC_CACHED_LD", true);
-      tctx.volcanic_f16x2_mma = ctx->dev_info->ident.device_id == 0x71244812 &&
-                              nir->info.shared_size < 8192 &&
-                              (pco_volcanic_paired_mma_enabled() ||
-                               debug_get_bool_option("PVR_VOLCANIC_F16X2_MMA", false));
+      const uint32_t dev_id = ctx->dev_info->ident.device_id;
+      tctx.volcanic_f16x2_mma =
+         (dev_id == 0x71244812 || dev_id == 0x70244810) &&
+         nir->info.shared_size < 8192 &&
+         (pco_volcanic_paired_mma_enabled() ||
+          debug_get_bool_option("PVR_VOLCANIC_F16X2_MMA", false));
    }
 
    nir_foreach_function_with_impl (func, impl, nir) {

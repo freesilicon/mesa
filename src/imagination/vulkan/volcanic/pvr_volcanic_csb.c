@@ -104,17 +104,18 @@ uint32_t pvr_volcanic_pack_cdm_terminate(void)
    return word;
 }
 
-void pvr_volcanic_pack_cdm_usc_drain_kernel(pvr_dev_addr_t pds_data_offset,
+void pvr_volcanic_pack_cdm_usc_flush_kernel(pvr_dev_addr_t pds_data_offset,
                                             pvr_dev_addr_t pds_code_offset,
                                             uint32_t pds_data_size_chunks,
+                                            uint32_t usc_common_size_chunks,
+                                            uint32_t max_instances,
                                             uint32_t dwords_out[static 8])
 {
-   /* Volcanic CDM USC drain block emitted before a PDS fence on compute
-    * barriers, shared-register reloads, and stream termination:
+   /* Volcanic CDM USC drain / memory-flush block emitted before a PDS fence on
+    * compute barriers, shared-register reloads, and stream termination:
     * block_type=0 (COMPUTE_KERNEL), sd_type=USC (2), usc_common_shared=1,
-    * usc_target=ALL, 1x1x1 workgroup, max_instances=1. Stalls across all
-    * clusters until prior USC compute waves complete before launching the
-    * lightweight NOP USC task.
+    * usc_target=ALL, 1x1x1 workgroup. Stalls across all clusters until prior
+    * USC compute waves complete before launching the drain/flush USC task.
     */
    const struct pvr_volcanic_cdm_kernel_info info = {
       .use_ext_block_type = false,
@@ -133,9 +134,9 @@ void pvr_volcanic_pack_cdm_usc_drain_kernel(pvr_dev_addr_t pds_data_offset,
       .workgroup_x = 0U,
       .workgroup_y = 0U,
       .workgroup_z = 0U,
-      .max_instances = 1U,
+      .max_instances = max_instances,
       .event_type = 0U,
-      .usc_common_size = 0U,
+      .usc_common_size = usc_common_size_chunks,
       .workgroup_size_x = 1U,
       .workgroup_size_y = 1U,
       .workgroup_size_z = 1U,
@@ -144,21 +145,36 @@ void pvr_volcanic_pack_cdm_usc_drain_kernel(pvr_dev_addr_t pds_data_offset,
    pvr_volcanic_pack_cdm_kernel(&info, dwords_out);
 }
 
+void pvr_volcanic_pack_cdm_usc_drain_kernel(pvr_dev_addr_t pds_data_offset,
+                                            pvr_dev_addr_t pds_code_offset,
+                                            uint32_t pds_data_size_chunks,
+                                            uint32_t dwords_out[static 8])
+{
+   pvr_volcanic_pack_cdm_usc_flush_kernel(pds_data_offset,
+                                          pds_code_offset,
+                                          pds_data_size_chunks,
+                                          0U,
+                                          1U,
+                                          dwords_out);
+}
+
 void pvr_volcanic_pack_cdm_fence_kernel_dep(pvr_dev_addr_t pds_data_offset,
                                           pvr_dev_addr_t pds_code_offset,
                                           uint32_t pds_data_size_chunks,
                                           uint32_t sd_type,
                                           bool use_ext_block_type,
+                                          bool pds_seq_dep,
                                           uint32_t dwords_out[static 8])
 {
-   /* Volcanic CDM non-terminating PDS fence block: CSF5 uses block_type=3
-    * (COMPUTE_KERNEL_EXT), while CSF4 (< 5) uses block_type=0 (COMPUTE_KERNEL).
+   /* Volcanic CDM non-terminating PDS fence block: both CSF4 and CSF5 use
+    * block_type=3 (COMPUTE_KERNEL_EXT), while CSF5 sets pds_seq_dep=true and
+    * CSF4 leaves pds_seq_dep=false after the preceding USC flush block.
     */
    const struct pvr_volcanic_cdm_kernel_info info = {
       .use_ext_block_type = use_ext_block_type,
       .indirect_present = false,
       .event_object_present = false,
-      .pds_seq_dep = use_ext_block_type,
+      .pds_seq_dep = pds_seq_dep,
       .wg_mode = 0U,
       .usc_unified_size = 0U,
       .pds_temp_size = 0U,
@@ -191,6 +207,7 @@ void pvr_volcanic_pack_cdm_fence_kernel(pvr_dev_addr_t pds_data_offset,
                                           pds_code_offset,
                                           pds_data_size_chunks,
                                           VOLCANIC_CDMCTRL_SD_TYPE_PDS,
+                                          true,
                                           true,
                                           dwords_out);
 }

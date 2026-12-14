@@ -540,6 +540,31 @@ static unsigned select_dma_addr_reg(unsigned node, BITSET_WORD *available,
    return first;
 }
 
+struct vreg_dead_gap {
+   unsigned start;
+   unsigned end;
+};
+
+struct vreg_dead_gaps {
+   struct util_dynarray gaps;
+};
+
+static inline bool
+vreg_dead_during(const struct vreg_dead_gaps *vreg_gaps, unsigned vreg_idx,
+                 unsigned ssa_start, unsigned ssa_end)
+{
+   if (!vreg_gaps)
+      return false;
+
+   util_dynarray_foreach (&vreg_gaps[vreg_idx].gaps, struct vreg_dead_gap, gap) {
+      if (ssa_start >= gap->start && ssa_end <= gap->end &&
+          ssa_start < gap->end)
+         return true;
+   }
+
+   return false;
+}
+
 /* The Volcanic encoder may need an aligned TEMP pair and scalar staging
  * registers for a single instruction. Both inputs and outputs are occupied
  * during that expansion. Include the endpoints of the allocator's ranges.
@@ -976,6 +1001,81 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       if (live_ranges[var].start != ~0U && live_ranges[var].end == 0)
          live_ranges[var].end = live_ranges[var].start;
 
+   /* Collect intra-block dead gaps [last_read, next_uncond_write] for vregs.
+    * Inside a straight-line basic block, once a vreg is read and later
+    * unconditionally overwritten without any intervening read, SSA values
+    * whose entire (loop-extended) live range lies inside [read, write] do not
+    * interfere with that vreg and can reuse its physical register.
+    */
+   struct vreg_dead_gaps *vreg_gaps = NULL;
+   if (num_vregs > 0) {
+      vreg_gaps = rzalloc_array_size(ra_regs, sizeof(*vreg_gaps), num_vregs);
+      for (unsigned v = 0; v < num_vregs; ++v)
+         util_dynarray_init(&vreg_gaps[v].gaps, ra_regs);
+
+      unsigned *vreg_dead_start =
+         ralloc_array_size(ra_regs, sizeof(*vreg_dead_start), num_vregs);
+
+      pco_foreach_block_in_func (block, func) {
+         memset(vreg_dead_start, 0xff, num_vregs * sizeof(*vreg_dead_start));
+
+         pco_foreach_instr_in_block (instr, block) {
+            /* Instructions executing on inactive lanes (EX_ZX) could clobber
+             * an inactive lane's vreg if a gap crossed them.
+             */
+            if (pco_instr_has_exec_cnd(instr) &&
+                pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_EX_ZX) {
+               memset(vreg_dead_start, 0xff,
+                      num_vregs * sizeof(*vreg_dead_start));
+               continue;
+            }
+
+            bool bad_rpt =
+               pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) > 1;
+            bool single_scalar_dest =
+               instr->num_dests == 1 &&
+               pco_ref_get_chans(instr->dest[0]) == 1 &&
+               instr->op != PCO_OP_VEC && instr->op != PCO_OP_LD &&
+               instr->op != PCO_OP_ST32;
+            bool allow_same_instr_dest = !bad_rpt && single_scalar_dest;
+
+            pco_foreach_instr_src_vreg (psrc, instr) {
+               vreg_dead_start[psrc->val] =
+                  allow_same_instr_dest ? instr->index : instr->index + 1U;
+            }
+
+            bool can_close =
+               !bad_rpt && single_scalar_dest &&
+               (!pco_instr_has_exec_cnd(instr) ||
+                pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_E1_ZX);
+
+            pco_foreach_instr_dest_vreg (pdest, instr) {
+               unsigned v = pdest->val;
+               bool reads_v = false;
+               pco_foreach_instr_src_vreg (psrc, instr) {
+                  if (psrc->val == v) {
+                     reads_v = true;
+                     break;
+                  }
+               }
+
+               if (can_close && !reads_v && vreg_dead_start[v] != ~0U &&
+                   vreg_dead_start[v] < instr->index) {
+                  struct vreg_dead_gap gap = {
+                     .start = vreg_dead_start[v],
+                     .end = instr->index,
+                  };
+                  util_dynarray_append(&vreg_gaps[v].gaps, gap);
+               }
+
+               vreg_dead_start[v] = ~0U;
+            }
+         }
+      }
+
+      ralloc_free(vreg_dead_start);
+   }
+
    /* Build interference graph from overlapping live ranges via sweep line. */
    unsigned order_count = 0;
    struct live_range_entry *order =
@@ -1007,8 +1107,23 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             active[j] = active[--active_count];
             continue;
          }
-         if (live_ranges[a].start < cur_end)
-            ra_add_node_interference(ra_graph, a, cur);
+         if (live_ranges[a].start < cur_end) {
+            bool skip = false;
+            if (vreg_gaps) {
+               if (a >= num_ssas && a < num_ssas + num_vregs &&
+                   cur < num_ssas) {
+                  skip = vreg_dead_during(vreg_gaps, a - num_ssas, cur_start,
+                                          cur_end);
+               } else if (cur >= num_ssas && cur < num_ssas + num_vregs &&
+                          a < num_ssas) {
+                  skip = vreg_dead_during(vreg_gaps, cur - num_ssas,
+                                          live_ranges[a].start,
+                                          live_ranges[a].end);
+               }
+            }
+            if (!skip)
+               ra_add_node_interference(ra_graph, a, cur);
+         }
          ++j;
       }
 
