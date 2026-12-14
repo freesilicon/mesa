@@ -233,6 +233,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       if (!set || !set->layout)
          continue;
       const struct pvr_descriptor_set_layout *layout = set->layout;
+      set->update_gen++;
       if (write->dstBinding >= layout->binding_count)
          continue;
 
@@ -312,6 +313,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
       if (!src || !dst || !src->layout || !dst->layout)
          continue;
+      dst->update_gen++;
       if (copy->srcBinding >= src->layout->binding_count ||
           copy->dstBinding >= dst->layout->binding_count)
          continue;
@@ -354,6 +356,7 @@ void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
 
    if (!templ || !set || !set->layout || !pData)
       return;
+   set->update_gen++;
 
    for (uint32_t i = 0; i < templ->entry_count; i++) {
       const struct vk_descriptor_template_entry *entry = &templ->entries[i];

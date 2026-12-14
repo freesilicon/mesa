@@ -302,6 +302,8 @@ struct pvr_volcanic_subpass {
    uint32_t color_attachment_count;
    uint32_t color_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t depth_stencil_attachment;
+   uint32_t input_attachment_count;
+   bool merges_with_prev;
 };
 
 struct pvr_volcanic_render_pass {
@@ -592,8 +594,10 @@ struct pvr_volcanic_sub_cmd {
    bool stencil_clear;
    bool depth_load;
    bool depth_store;
+   bool depth_dont_care;
    bool stencil_load;
    bool stencil_store;
+   bool stencil_dont_care;
    bool has_depth_buffer;
    bool has_stencil_buffer;
    VkFormat ds_format;
@@ -622,9 +626,25 @@ struct pvr_volcanic_sub_cmd {
    pvr_dev_addr_t bgnd_tex_state_addr;
    uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
    uint32_t last_ppp_count;
+   pvr_dev_addr_t last_ppp_addr;
+   bool last_ppp_valid;
    uint64_t last_ps_entry[2];
    uint64_t last_ps_entry_va;
    uint32_t last_fs_pds_blob[9];
+   uint32_t scissor_emit_count;
+   bool last_dce_sc_valid;
+   uint32_t last_sc_vp_count;
+   uint64_t last_sc_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
+   uint64_t last_vp_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
+   uint32_t last_sample_mask;
+   bool last_db_enable;
+   float last_db_const;
+   float last_db_slope;
+   float last_db_clamp;
+   bool last_vs_sh_valid;
+   uint64_t last_vs_sh_qws[3];
+   bool last_vs_qws_valid;
+   uint64_t last_vs_qws[3];
 };
 
 struct pvr_volcanic_vertex_binding_state {
@@ -671,12 +691,76 @@ struct pvr_volcanic_draw_state {
    uint32_t vertex_bindings_mask;
    uint8_t push_constants[PVR_MAX_PUSH_CONSTANTS_SIZE];
    uint32_t push_constants_size;
+   uint32_t push_const_gen;
+   uint32_t dyn_offset_gen;
 };
 
 struct pvr_volcanic_attachment_state {
    const struct pvr_image_view *view;
    VkClearValue clear;
    bool used;
+};
+
+#define PVR_VOLCANIC_TEX_STATE_CACHE_SIZE 64U
+
+struct pvr_volcanic_tex_state_cache_entry {
+   uint64_t words[6];
+   uint32_t size;
+   uint32_t base_idx;
+};
+
+struct pvr_volcanic_stage_sh_cache {
+   bool valid;
+   bool has_tmpl_gens;
+   uint32_t tmpl_gen;
+   uint32_t push_gen;
+   uint32_t dyn_gen;
+   uint32_t total_dw;
+   uint64_t hash;
+   uint32_t words[512];
+   pvr_dev_addr_t code_off;
+   pvr_dev_addr_t data_off;
+   uint32_t data_dw;
+};
+
+struct pvr_volcanic_dyn_sh_patch {
+   uint32_t dst_dw;
+   uint8_t set_idx;
+   uint8_t dyn_idx;
+   bool active;
+};
+
+struct pvr_volcanic_stage_desc_template {
+   bool valid;
+   uint32_t gen;
+   const struct pvr_volcanic_pipeline *pipe;
+   const struct pvr_descriptor_set *sets[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t set_gens[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t total_dw;
+   uint32_t front_face_op;
+   bool xfb_active;
+   VkViewport viewport;
+   float blend_consts[4];
+   uint32_t dyn_patch_count;
+   struct pvr_volcanic_dyn_sh_patch
+      dyn_patches[PVR_MAX_DESCRIPTOR_SETS * PVR_MAX_DYNAMIC_BUFFERS];
+   uint32_t words[512];
+};
+
+struct pvr_volcanic_vbo_pds_cache {
+   bool valid;
+   const struct pvr_volcanic_pipeline *pipe;
+   uint32_t bindings_mask;
+   uint64_t binding_addrs[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   uint32_t binding_strides[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   int64_t vtx_offset;
+   uint32_t first_instance;
+   uint32_t instance;
+   uint32_t draw_id;
+   pvr_dev_addr_t code_addr;
+   pvr_dev_addr_t data_addr;
+   uint32_t data_size;
+   uint32_t temp_size;
 };
 
 struct pvr_volcanic_cmd_buffer {
@@ -730,6 +814,15 @@ struct pvr_volcanic_cmd_buffer {
    /* Cached per-command-buffer GPU spill BO for shaders with spilled_temps > 0. */
    struct pvr_bo *spill_bo;
    size_t spill_bo_size;
+
+   /* Per-command-buffer draw-path caches (texture states, SH uploads, VBO PDS). */
+   struct pvr_volcanic_tex_state_cache_entry
+      tex_state_cache[PVR_VOLCANIC_TEX_STATE_CACHE_SIZE];
+   struct pvr_volcanic_stage_sh_cache fs_sh_cache;
+   struct pvr_volcanic_stage_sh_cache vs_sh_cache;
+   struct pvr_volcanic_stage_desc_template fs_desc_tmpl;
+   struct pvr_volcanic_stage_desc_template vs_desc_tmpl;
+   struct pvr_volcanic_vbo_pds_cache vbo_pds_cache;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_volcanic_cmd_buffer,

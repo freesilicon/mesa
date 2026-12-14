@@ -81,6 +81,7 @@ struct pvr_descriptor_set {
    unsigned size; /** Descriptor set size. */
    pvr_dev_addr_t dev_addr; /** Descriptor set device address. */
    void *mapping; /** Descriptor set CPU mapping. */
+   uint32_t update_gen; /** Monotonic generation bumped on descriptor writes. */
 
    struct pvr_buffer_descriptor dynamic_buffers[];
 };

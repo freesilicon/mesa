@@ -1880,6 +1880,88 @@ static void check_async_gpu_transfer_and_pipelining(
    assert(pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
    p_vkDestroyRenderPass(device, dep_rp, NULL);
 
+   /* TBDR subpass merging: compatible color+DS subpasses merge into one
+    * pass, whereas input-attachment subpasses do not merge. */
+   {
+      const VkAttachmentDescription m_atts[2] = {
+         {
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         },
+         {
+            .format = VK_FORMAT_D24_UNORM_S8_UINT,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         },
+      };
+      const VkAttachmentReference m_col = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+      const VkAttachmentReference m_ds = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+      const VkSubpassDescription m_sps[2] = {
+         {
+            .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &m_col,
+            .pDepthStencilAttachment = &m_ds,
+         },
+         {
+            .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &m_col,
+            .pDepthStencilAttachment = &m_ds,
+         },
+      };
+      const VkSubpassDependency m_dep = {
+         .srcSubpass = 0,
+         .dstSubpass = 1,
+         .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+         .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+      };
+      const VkRenderPassCreateInfo m_ci = {
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+         .attachmentCount = 2,
+         .pAttachments = m_atts,
+         .subpassCount = 2,
+         .pSubpasses = m_sps,
+         .dependencyCount = 1,
+         .pDependencies = &m_dep,
+      };
+      VkRenderPass merge_rp = VK_NULL_HANDLE;
+      assert(p_vkCreateRenderPass(device, &m_ci, NULL, &merge_rp) == VK_SUCCESS);
+      const struct pvr_volcanic_render_pass *mrp =
+         pvr_volcanic_render_pass_from_handle(merge_rp);
+      assert(!mrp->subpasses[0].merges_with_prev);
+      assert(mrp->subpasses[1].merges_with_prev);
+      p_vkDestroyRenderPass(device, merge_rp, NULL);
+
+      VkSubpassDescription nomerge_sps[2] = { m_sps[0], m_sps[1] };
+      const VkAttachmentReference m_in = { 0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      nomerge_sps[1].inputAttachmentCount = 1;
+      nomerge_sps[1].pInputAttachments = &m_in;
+      VkRenderPassCreateInfo nm_ci = m_ci;
+      nm_ci.pSubpasses = nomerge_sps;
+      VkRenderPass nomerge_rp = VK_NULL_HANDLE;
+      assert(p_vkCreateRenderPass(device, &nm_ci, NULL, &nomerge_rp) == VK_SUCCESS);
+      assert(!pvr_volcanic_render_pass_from_handle(nomerge_rp)->subpasses[1].merges_with_prev);
+      p_vkDestroyRenderPass(device, nomerge_rp, NULL);
+   }
+
    /* Queue sync-chain behavior:
     * - Single opaque pass sets volcanic_geom_wait_sync.
     * - Frag-only semaphore wait preserves volcanic_geom_wait_sync.
@@ -2227,6 +2309,9 @@ static int run_shim_test(enum fence_mode mode,
    LOAD_DEV(vkDestroyFramebuffer);
    LOAD_DEV(vkCreateGraphicsPipelines);
    LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkCreatePipelineCache);
+   LOAD_DEV(vkGetPipelineCacheData);
+   LOAD_DEV(vkDestroyPipelineCache);
    LOAD_DEV(vkCreateCommandPool);
    LOAD_DEV(vkDestroyCommandPool);
    LOAD_DEV(vkAllocateCommandBuffers);
@@ -2672,6 +2757,58 @@ static int run_shim_test(enum fence_mode mode,
       p_vkDestroyShaderModule(device, stages[1].module, NULL);
       p_vkDestroyPipelineLayout(device, volume_layout, NULL);
       p_vkDestroyDescriptorSetLayout(device, volume_set, NULL);
+
+      /* Volcanic VkPipelineCache round-trip: cold compile -> serialize ->
+       * deserialize into fresh cache -> warm hit with
+       * FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT (exact + cull-variant + compute). */
+      VkPipelineCacheCreateInfo cache_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      };
+      VkPipelineCache cold_cache = VK_NULL_HANDLE;
+      assert(p_vkCreatePipelineCache(device, &cache_ci, NULL, &cold_cache) == VK_SUCCESS);
+
+      VkPipeline cached_gfx = VK_NULL_HANDLE;
+      VkPipeline cached_cs = VK_NULL_HANDLE;
+      assert(p_vkCreateGraphicsPipelines(device, cold_cache, 1, &gp_ci, NULL, &cached_gfx) == VK_SUCCESS);
+      assert(p_vkCreateComputePipelines(device, cold_cache, 1, &cp_ci, NULL, &cached_cs) == VK_SUCCESS);
+      p_vkDestroyPipeline(device, cached_gfx, NULL);
+      p_vkDestroyPipeline(device, cached_cs, NULL);
+
+      size_t blob_sz = 0;
+      assert(p_vkGetPipelineCacheData(device, cold_cache, &blob_sz, NULL) == VK_SUCCESS);
+      assert(blob_sz > 256);
+      void *blob = malloc(blob_sz);
+      assert(blob != NULL);
+      assert(p_vkGetPipelineCacheData(device, cold_cache, &blob_sz, blob) == VK_SUCCESS);
+      p_vkDestroyPipelineCache(device, cold_cache, NULL);
+
+      VkPipelineCacheCreateInfo warm_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+         .initialDataSize = blob_sz,
+         .pInitialData = blob,
+      };
+      VkPipelineCache warm_cache = VK_NULL_HANDLE;
+      assert(p_vkCreatePipelineCache(device, &warm_ci, NULL, &warm_cache) == VK_SUCCESS);
+      free(blob);
+
+      VkGraphicsPipelineCreateInfo warm_gp = gp_ci;
+      warm_gp.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+      assert(p_vkCreateGraphicsPipelines(device, warm_cache, 1, &warm_gp, NULL, &cached_gfx) == VK_SUCCESS);
+      p_vkDestroyPipeline(device, cached_gfx, NULL);
+
+      /* Rasterizer-only state permutation (cullMode) must also hit warm cache. */
+      VkPipelineRasterizationStateCreateInfo rs_alt = rs_ci;
+      rs_alt.cullMode = VK_CULL_MODE_FRONT_BIT;
+      warm_gp.pRasterizationState = &rs_alt;
+      assert(p_vkCreateGraphicsPipelines(device, warm_cache, 1, &warm_gp, NULL, &cached_gfx) == VK_SUCCESS);
+      p_vkDestroyPipeline(device, cached_gfx, NULL);
+
+      VkComputePipelineCreateInfo warm_cp = cp_ci;
+      warm_cp.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+      assert(p_vkCreateComputePipelines(device, warm_cache, 1, &warm_cp, NULL, &cached_cs) == VK_SUCCESS);
+      p_vkDestroyPipeline(device, cached_cs, NULL);
+
+      p_vkDestroyPipelineCache(device, warm_cache, NULL);
    }
 
    unsigned alloc_calls = 0;

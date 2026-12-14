@@ -1888,7 +1888,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    /* Opt-in: true_no_scissor_* matches has_draws==false (NO-OP when unset).
     * pvr_laguna copies these ISP bases into CMDTA ppp_scissor_base/ppp_dbias_base.
     */
-   const char *g4a2_bisect_sc = getenv("PVR_VOLCANIC_G4A2_BISECT");
+   const char *g4a2_bisect_sc = device->volcanic.g4a2_bisect;
    const bool bisect_true_no_scissor =
       g4a2_bisect_sc &&
       (strcmp(g4a2_bisect_sc, "true_no_scissor_dbias") == 0 ||
@@ -1938,7 +1938,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
     * (strictly NO-OP when unset). isp_bgobjvals is built here since
     * sub_cmd carries no isp_bgobjvals field. */
    {
-      const char *g4a2_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
+      const char *g4a2_bisect = device->volcanic.g4a2_bisect;
       if (g4a2_bisect && strcmp(g4a2_bisect, "no_bgnd") == 0 && has_draws) {
          frag_info.isp_bgobjvals = 0U;
          memset(frag_info.pds_bgnd, 0, sizeof(frag_info.pds_bgnd));
@@ -2152,7 +2152,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       return VK_ERROR_DEVICE_LOST;
    }
 
-   if (pvr_volcanic_dump_rgn_enabled()) {
+   if (device->volcanic.dump_rgn) {
       simple_mtx_lock(&device->volcanic_rt_cache.mtx);
       p_atomic_inc(&rt_dataset->ref_count);
       pvr_volcanic_render_target_dataset_destroy(device->volcanic_rt_cache.last_dump);

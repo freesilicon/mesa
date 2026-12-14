@@ -8958,6 +8958,98 @@ static void test_volcanic_tail_fence_block_boundary(pco_ctx *ctx)
    }
 }
 
+static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   const nir_lower_blend_channel replace = {
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_ZERO,
+   };
+
+   for (unsigned mode = 0U; mode < 2U; mode++) {
+      const bool dependent = (mode == 1U);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT,
+         pco_ctx_nir_options(ctx),
+         dependent ? "volcanic_dep_smp_fs" : "volcanic_indep_smp_fs");
+      b.shader->info.internal = false;
+      nir_variable *in_uv = nir_variable_create(b.shader, nir_var_shader_in,
+                                                glsl_vec2_type(), "uv");
+      in_uv->data.location = VARYING_SLOT_VAR0;
+      in_uv->data.interpolation = INTERP_MODE_SMOOTH;
+      nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "color");
+      out_c->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *uv = nir_load_var(&b, in_uv);
+      nir_def *c0 = build_volcanic_perf_tex2d(&b, 0, 0, uv, NULL);
+      nir_def *uv2 = dependent
+                        ? nir_fadd(&b, uv, nir_trim_vector(&b, c0, 2))
+                        : nir_fadd_imm(&b, uv, 0.25);
+      nir_def *c1 = build_volcanic_perf_tex2d(&b, 0, 1, uv2, NULL);
+      nir_store_var(&b, out_c, nir_fadd(&b, c0, c1), 0xf);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 1U;
+      data.fs.uses.no_isp_feedback = true;
+      data.fs.uses.w = true;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.scalar_blend_const = true;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].rgb = replace;
+      data.fs.blend_opts.rt[0].alpha = replace;
+      data.fs.blend_opts.rt[0].colormask = 0xfU;
+
+      pco_binding_data binds[2] = {
+         { .is_img_smp = true, .used = true },
+         { .is_img_smp = true, .used = true },
+      };
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = 2;
+      data.common.desc_sets[0].bindings = binds;
+
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+      data.fs.varyings[VARYING_SLOT_POS] = (pco_range){ .start = 0U, .count = 3U };
+      data.fs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 3U, .count = 6U };
+      data.common.coeffs = 9U;
+      data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 24U };
+      data.common.desc_sets[0].bindings[0].range =
+         (pco_range){ .start = 0U, .count = 12U, .stride = 12U };
+      data.common.desc_sets[0].bindings[1].range =
+         (pco_range){ .start = 12U, .count = 12U, .stride = 12U };
+      data.common.shareds = 24U;
+
+      pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, mem_ctx);
+      test_check(shader != NULL, "async_smp trans_nir");
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "async_smp encode ok");
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned nwords = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      unsigned d0_drains = 0U;
+      for (unsigned i = 0U; i + 1U < nwords; i++) {
+         if (words[i] == 0x0000029cU && words[i + 1U] == 0x80040000U)
+            d0_drains++;
+      }
+      if (!dependent) {
+         test_check(d0_drains == 1U,
+                    "independent 2x SMP must coalesce into 1 D0 drain CTRL.NOP");
+      } else {
+         test_check(d0_drains >= 2U,
+                    "dependent 2x SMP must drain D0 before reading tex0 into tex1 UV");
+      }
+   }
+
+   ralloc_free(mem_ctx);
+}
+
 int main(void)
 {
    struct pvr_device_info rogue_info = { 0 };
@@ -9036,6 +9128,7 @@ int main(void)
    test_volcanic_register_spill_multi_src_and_vec(volcanic_ctx);
    test_volcanic_isp_feedback_and_large_shareds(volcanic_ctx);
    test_volcanic_graphics_codegen_perf(volcanic_ctx);
+   test_volcanic_async_smp_pipelining(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
 
