@@ -295,7 +295,9 @@ Clean-room Volcanic Control Register (CR) definitions with verified provenance:
   </struct>
 
   <struct name="ZLS_WORD2" length="2">
-    <field name="stride_m1" start="32" end="47" type="uint"/>
+    <field name="stride_m1" start="32" end="47" type="uint">
+      <doc>Linear ZLS row stride minus 1 in pixels; hardware quantizes up to an 8-pixel multiple.</doc>
+    </field>
   </struct>
 
   <!-- Shared drm/imagination KMD GEOM/FRAG stream CR bitfield definitions -->

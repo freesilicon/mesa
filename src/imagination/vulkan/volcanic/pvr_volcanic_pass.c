@@ -5,6 +5,8 @@
  */
 
 #include <assert.h>
+#include <errno.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -224,14 +226,31 @@ static void pvr_volcanic_samples_xy(uint32_t samples,
 }
 
 static void pvr_volcanic_rt_dataset_fini_slot_sync(
-   struct pvr_rt_dataset *rt_dataset)
+   struct pvr_rt_dataset *rt_dataset,
+   bool wait_inflight)
 {
    if (!rt_dataset->volcanic_slot_sync_init)
       return;
 
+   struct pvr_device *device = rt_dataset->device;
+   const bool can_wait = wait_inflight && device && device->ws &&
+                         !p_atomic_read(&device->volcanic_unquiesced_loss) &&
+                         !device->ws->compute_teardown_unquiesced;
+
    for (uint32_t i = 0U; i < ARRAY_SIZE(rt_dataset->rt_datas); i++) {
-      if (rt_dataset->rt_datas[i].inflight_sync_fd >= 0) {
-         close(rt_dataset->rt_datas[i].inflight_sync_fd);
+      const int fd = rt_dataset->rt_datas[i].inflight_sync_fd;
+      if (fd >= 0) {
+         if (can_wait) {
+            struct pollfd pfd = {
+               .fd = fd,
+               .events = POLLIN,
+            };
+            int ret;
+            do {
+               ret = poll(&pfd, 1, 5000);
+            } while (ret < 0 && errno == EINTR);
+         }
+         close(fd);
          rt_dataset->rt_datas[i].inflight_sync_fd = -1;
       }
       rt_dataset->rt_datas[i].slot_busy = false;
@@ -249,7 +268,7 @@ void pvr_volcanic_render_target_dataset_destroy(
 
    struct pvr_device *device = rt_dataset->device;
 
-   pvr_volcanic_rt_dataset_fini_slot_sync(rt_dataset);
+   pvr_volcanic_rt_dataset_fini_slot_sync(rt_dataset, true);
    if (rt_dataset->ws_rt_dataset)
       device->ws->ops->render_target_dataset_destroy(rt_dataset->ws_rt_dataset);
    pvr_volcanic_dump_rgn_dataset(rt_dataset);
@@ -277,7 +296,7 @@ void pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
 
    struct pvr_device *device = rt_dataset->device;
 
-   pvr_volcanic_rt_dataset_fini_slot_sync(rt_dataset);
+   pvr_volcanic_rt_dataset_fini_slot_sync(rt_dataset, false);
    if (rt_dataset->ws_rt_dataset)
       vk_free(device->ws->alloc, rt_dataset->ws_rt_dataset);
    if (rt_dataset->rgn_headers_bo)
@@ -848,17 +867,16 @@ VkResult PVR_PER_ARCH(CreateFramebuffer)(
    }
 
    if (fb->width > 0U && fb->height > 0U) {
-      VkResult rt_res = pvr_volcanic_render_target_dataset_create(
+      fb->rt_dataset = pvr_volcanic_rt_cache_get(
          device,
          fb->width,
          fb->height,
          MAX2((uint32_t)fb->samples, 1U),
-         MAX2(fb->layers, 1U),
-         &fb->rt_dataset);
-      if (rt_res != VK_SUCCESS) {
+         MAX2(fb->layers, 1U));
+      if (!fb->rt_dataset) {
          vk_free2(&device->vk.alloc, pAllocator, fb->attachments);
          vk_object_free(&device->vk, pAllocator, fb);
-         return rt_res;
+         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
    }
 

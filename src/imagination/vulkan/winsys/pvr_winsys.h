@@ -131,6 +131,7 @@ struct pvr_winsys_bo {
    uint64_t size;
 
    bool is_imported;
+   bool is_exported;
 
 #if defined(HAVE_VALGRIND)
    char *vbits;

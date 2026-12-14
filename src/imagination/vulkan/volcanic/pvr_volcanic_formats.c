@@ -203,3 +203,55 @@ uint32_t PVR_PER_ARCH(get_tex_format)(VkFormat vk_format)
 
    return VOLCANIC_TEXSTATE_FORMAT_INVALID;
 }
+
+unsigned pvr_volcanic_image_stride_align(VkFormat vk_format)
+{
+   /* Volcanic linear ZLS (CR_ZLS_WORD2.stride_m1) quantizes row stride up
+    * to an 8-pixel multiple in hardware for all depth/stencil formats
+    * (D24S8, D32F, D32S8, D16, S8). Align linear depth/stencil widths to
+    * 8 pixels so allocation size, rowPitch, TEXSTATE stride, transfers,
+    * and ZLS_WORD2 stay consistent without OOB GPU MMU page faults / HWR.
+    */
+   return vk_format_is_depth_or_stencil(vk_format) ? 8U : 1U;
+}
+
+void pvr_volcanic_bgnd_load_pck_info(unsigned bytes,
+                                     enum pvr_pbe_accum_format accum_fmt,
+                                     unsigned *pck_idx_addr_out,
+                                     unsigned *channels_out)
+{
+   if (bytes == 6U) {
+      /* RGB16 targets fetch via U16U16U16 to preserve the 6-byte stride. */
+      *pck_idx_addr_out = 57U;
+      *channels_out = 2U;
+      return;
+   }
+
+   switch (accum_fmt) {
+   case PVR_PBE_ACCUM_FORMAT_F16:
+      *pck_idx_addr_out = 14U; /* PCO_PCK_FMT_F16F16 RN */
+      *channels_out = 2U;
+      break;
+   case PVR_PBE_ACCUM_FORMAT_U16:
+   case PVR_PBE_ACCUM_FORMAT_UINT16:
+      *pck_idx_addr_out = 57U; /* PCO_PCK_FMT_U1616 scaled */
+      *channels_out = 2U;
+      break;
+   case PVR_PBE_ACCUM_FORMAT_S16:
+   case PVR_PBE_ACCUM_FORMAT_SINT16:
+      *pck_idx_addr_out = 39U; /* PCO_PCK_FMT_S1616 scaled */
+      *channels_out = 2U;
+      break;
+   case PVR_PBE_ACCUM_FORMAT_S8:
+   case PVR_PBE_ACCUM_FORMAT_SINT8:
+      *pck_idx_addr_out = 41U; /* PCO_PCK_FMT_S8888 scaled */
+      *channels_out = 4U;
+      break;
+   case PVR_PBE_ACCUM_FORMAT_U8:
+   case PVR_PBE_ACCUM_FORMAT_UINT8:
+   default:
+      *pck_idx_addr_out = 59U; /* PCO_PCK_FMT_U8888 scaled */
+      *channels_out = 4U;
+      break;
+   }
+}

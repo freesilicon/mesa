@@ -247,12 +247,72 @@ test_volcanic_dxvk_formats(void)
    }
 }
 
+static void
+test_volcanic_zls_stride_and_bgnd_pck(void)
+{
+   /* Linear ZLS v2 quantizes stride_m1 up to an 8-pixel multiple in hardware
+    * for all depth/stencil formats while color attachments keep 1-px stride.
+    */
+   static const VkFormat ds_formats[] = {
+      VK_FORMAT_D24_UNORM_S8_UINT,
+      VK_FORMAT_X8_D24_UNORM_PACK32,
+      VK_FORMAT_D32_SFLOAT,
+      VK_FORMAT_D32_SFLOAT_S8_UINT,
+      VK_FORMAT_D16_UNORM,
+      VK_FORMAT_S8_UINT,
+   };
+   for (uint32_t i = 0U; i < ARRAY_SIZE(ds_formats); i++) {
+      check_true(pvr_volcanic_image_stride_align(ds_formats[i]) == 8U,
+                 "Volcanic linear depth/stencil images must align width to 8 px");
+   }
+   static const VkFormat color_formats[] = {
+      VK_FORMAT_R8G8B8A8_UNORM,
+      VK_FORMAT_R8G8B8A8_SRGB,
+      VK_FORMAT_B8G8R8A8_UNORM,
+      VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+      VK_FORMAT_R16G16B16A16_SFLOAT,
+   };
+   for (uint32_t i = 0U; i < ARRAY_SIZE(color_formats); i++) {
+      check_true(pvr_volcanic_image_stride_align(color_formats[i]) == 1U,
+                 "Volcanic linear color images keep 1-px stride alignment");
+   }
+
+   /* Background-load USC PCK encoding must match the PBE accumulator format
+    * so F16-accumulated targets (e.g. A2B10G10R10_UNORM, R8G8B8A8_SRGB) pack
+    * two F16F16 output dwords instead of corrupting output registers as U8888.
+    */
+   static const struct {
+      unsigned bytes;
+      enum pvr_pbe_accum_format accum;
+      unsigned exp_pck;
+      unsigned exp_ch;
+   } pck_cases[] = {
+      { 4U, PVR_PBE_ACCUM_FORMAT_F16, 14U, 2U },
+      { 8U, PVR_PBE_ACCUM_FORMAT_F16, 14U, 2U },
+      { 4U, PVR_PBE_ACCUM_FORMAT_U8, 59U, 4U },
+      { 4U, PVR_PBE_ACCUM_FORMAT_S8, 41U, 4U },
+      { 4U, PVR_PBE_ACCUM_FORMAT_U16, 57U, 2U },
+      { 4U, PVR_PBE_ACCUM_FORMAT_S16, 39U, 2U },
+      { 6U, PVR_PBE_ACCUM_FORMAT_U16, 57U, 2U },
+   };
+   for (uint32_t i = 0U; i < ARRAY_SIZE(pck_cases); i++) {
+      unsigned pck = 0U, ch = 0U;
+      pvr_volcanic_bgnd_load_pck_info(pck_cases[i].bytes,
+                                      pck_cases[i].accum,
+                                      &pck,
+                                      &ch);
+      check_true(pck == pck_cases[i].exp_pck && ch == pck_cases[i].exp_ch,
+                 "Volcanic bgnd load PCK mode/channels mismatch");
+   }
+}
+
 int
 main(void)
 {
    test_volcanic_dxvk_limits_and_ppp();
    test_volcanic_two_sided_stencil_ppp();
    test_volcanic_dxvk_formats();
-   printf("PASS: pvr_volcanic_dxvk_zink (16-VP two-sided PPP/stencil, BC1-7/4444/vertex formats, 1024-thread limits)\n");
+   test_volcanic_zls_stride_and_bgnd_pck();
+   printf("PASS: pvr_volcanic_dxvk_zink (16-VP two-sided PPP/stencil, BC1-7/4444/vertex formats, ZLS 8px stride, bgnd F16 PCK, 1024-thread limits)\n");
    return 0;
 }

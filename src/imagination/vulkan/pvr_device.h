@@ -227,7 +227,7 @@ struct pvr_device {
 
    struct vk_sync *presignaled_sync;
 
-#define PVR_VOLCANIC_RT_CACHE_MAX 8U
+#define PVR_VOLCANIC_RT_CACHE_MAX 16U
 
    struct {
       simple_mtx_t mtx;

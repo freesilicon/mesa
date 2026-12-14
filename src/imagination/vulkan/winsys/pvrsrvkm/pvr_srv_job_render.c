@@ -472,11 +472,14 @@ static void pvr_srv_pm_critical_buf_free(struct pvr_srv_winsys *srv_ws,
       }
       if (buf->pmr)
          pvr_srv_free_pmr(srv_ws->base.render_fd, srv_ws->abi, buf->pmr);
+
+      pthread_mutex_lock(&buf->heap->base.lock);
+      util_vma_heap_free(&buf->heap->base.vma_heap,
+                         buf->dev_addr.addr,
+                         buf->size);
+      pthread_mutex_unlock(&buf->heap->base.lock);
    }
 
-   pthread_mutex_lock(&buf->heap->base.lock);
-   util_vma_heap_free(&buf->heap->base.vma_heap, buf->dev_addr.addr, buf->size);
-   pthread_mutex_unlock(&buf->heap->base.lock);
    p_atomic_dec(&buf->heap->base.ref_count);
 
    memset(buf, 0, sizeof(*buf));
@@ -793,7 +796,7 @@ VkResult pvr_srv_winsys_render_ctx_create(
        */
       if (srv_ws->vdm_dce_heap_present) {
          const uint64_t state_size =
-            MAX2(ws->page_size, PVR_VOLCANIC_PM_PAGE_SIZE);
+            MAX2(ws->page_size, 65536ULL);
          pvr_dev_addr_t dce_addr = PVR_DEV_ADDR_INVALID;
 
          result = pvr_srv_winsys_buffer_create(
@@ -847,7 +850,7 @@ VkResult pvr_srv_winsys_render_ctx_create(
       result = pvr_srv_rgx_create_render_context_ddk25(
          ws->render_fd,
          srv_ws->abi,
-         (int32_t)pvr_srv_from_winsys_priority(create_info->priority),
+         pvr_srv_from_winsys_priority(create_info->priority),
          0U,
          NULL,
          srv_ws->server_memctx_data,
