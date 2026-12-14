@@ -25,9 +25,7 @@
 #include <fcntl.h>
 #include <stdbool.h>
 #include <errno.h>
-#include <linux/dma-buf.h>
 #include <stddef.h>
-#include <sys/ioctl.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/types.h>
@@ -234,24 +232,6 @@ VkResult pvr_drm_winsys_buffer_create(struct pvr_winsys *ws,
    return VK_SUCCESS;
 }
 
-static VkResult dmabuf_cpu_sync(int fd, bool start, bool read, bool write)
-{
-   if (fd < 0)
-      return VK_SUCCESS;
-
-   struct dma_buf_sync sync = {
-      .flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) |
-               (read ? DMA_BUF_SYNC_READ : 0) |
-               (write ? DMA_BUF_SYNC_WRITE : 0),
-   };
-   int ret;
-   do {
-      ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
-   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
-
-   return ret < 0 ? vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED) : VK_SUCCESS;
-}
-
 /* Called under map_mtx and the cache write lock. */
 static VkResult retain_dmabuf_fd(struct pvr_drm_winsys_bo *bo, int fd)
 {
@@ -265,7 +245,7 @@ static VkResult retain_dmabuf_fd(struct pvr_drm_winsys_bo *bo, int fd)
     * back. Pair its eventual unmap with a START on the retained fd.
     */
    if (bo->base.map_count) {
-      VkResult result = dmabuf_cpu_sync(retained, true, true, true);
+      VkResult result = pvr_dmabuf_cpu_sync(retained, true, true, true);
       if (result != VK_SUCCESS) {
          close(retained);
          return result;
@@ -373,7 +353,7 @@ void pvr_drm_winsys_bo_free_unquiesced_host(struct pvr_winsys *ws,
    if (bo && cpu_mapped) {
       simple_mtx_lock(&bo->map_mtx);
       if (bo->map_count > 0U && --bo->map_count == 0U && bo->map) {
-         dmabuf_cpu_sync(to_pvr_drm_winsys_bo(bo)->dmabuf_fd, false, true, true);
+         pvr_dmabuf_cpu_sync(to_pvr_drm_winsys_bo(bo)->dmabuf_fd, false, true, true);
          VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
          munmap(bo->map, bo->size);
          bo->map = NULL;
@@ -423,8 +403,8 @@ VkResult pvr_drm_winsys_buffer_cpu_sync(struct pvr_winsys_bo *bo,
                                         bool write)
 {
    simple_mtx_lock(&bo->map_mtx);
-   VkResult result = dmabuf_cpu_sync(to_pvr_drm_winsys_bo(bo)->dmabuf_fd,
-                                     start, read, write);
+   VkResult result = pvr_dmabuf_cpu_sync(to_pvr_drm_winsys_bo(bo)->dmabuf_fd,
+                                         start, read, write);
    simple_mtx_unlock(&bo->map_mtx);
    return result;
 }
@@ -454,7 +434,7 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
          goto out;
    }
 
-   result = dmabuf_cpu_sync(drm_bo->dmabuf_fd, true, true, true);
+   result = pvr_dmabuf_cpu_sync(drm_bo->dmabuf_fd, true, true, true);
    if (result != VK_SUCCESS)
       goto out;
 
@@ -466,7 +446,7 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
                      offset,
                      &bo->map);
    if (result != VK_SUCCESS) {
-      dmabuf_cpu_sync(drm_bo->dmabuf_fd, false, true, true);
+      pvr_dmabuf_cpu_sync(drm_bo->dmabuf_fd, false, true, true);
       goto out;
    }
 
@@ -495,7 +475,7 @@ VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
       return VK_SUCCESS;
    }
 
-   VkResult sync = dmabuf_cpu_sync(drm_bo->dmabuf_fd, false, true, true);
+   VkResult sync = pvr_dmabuf_cpu_sync(drm_bo->dmabuf_fd, false, true, true);
    if (reserve && sync != VK_SUCCESS) {
       bo->map_count = 1;
       simple_mtx_unlock(&bo->map_mtx);
@@ -504,7 +484,7 @@ VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
 
    VkResult result = pvr_munmap(bo->map, bo->size, reserve);
    if (reserve && result != VK_SUCCESS) {
-      dmabuf_cpu_sync(drm_bo->dmabuf_fd, true, true, true);
+      pvr_dmabuf_cpu_sync(drm_bo->dmabuf_fd, true, true, true);
       bo->map_count = 1;
       simple_mtx_unlock(&bo->map_mtx);
       return result;

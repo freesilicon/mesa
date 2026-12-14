@@ -1127,6 +1127,7 @@ struct pvr_volcanic_parsed_frag {
    uint64_t isp_dbias_base;
    uint64_t isp_oclqry_base;
    uint64_t isp_zlsctl;
+   uint64_t zls_words[3];
    uint64_t isp_zload_store_base;
    uint64_t isp_stencil_load_store_base;
    uint64_t fb_cdc_zls;
@@ -1291,7 +1292,16 @@ static bool pvr_volcanic_parse_kmd_frag_stream(
          return false;
    }
 
-   return off == main_len;
+   if (off != main_len)
+      return false;
+
+   if (stream_len > main_len) {
+      if (stream_len - main_len != sizeof(out->zls_words))
+         return false;
+      memcpy(out->zls_words, stream + main_len, sizeof(out->zls_words));
+   }
+
+   return true;
 }
 
 static uint32_t pvr_volcanic_frag_flags(
@@ -1393,6 +1403,8 @@ static void pvr_volcanic_fill_cmd_3d_70(
    dst->isp_zstore_base = parsed->isp_zload_store_base;
    dst->isp_sload_base = parsed->isp_stencil_load_store_base;
    dst->isp_sstore_base = parsed->isp_stencil_load_store_base;
+   dst->zls_ext[0] = 0ULL;
+   memcpy(&dst->zls_ext[1], parsed->zls_words, sizeof(parsed->zls_words));
    memcpy(dst->pbe_word, parsed->pbe_word, sizeof(dst->pbe_word));
    dst->tpu_border_colour_table = parsed->tpu_border_colour_table;
    dst->tpu_yuv_csc = c.tpu_yuv_csc;
@@ -1450,6 +1462,8 @@ static void pvr_volcanic_fill_cmd_3d_71(
    dst->zls_v2[2] = parsed->isp_zload_store_base;
    dst->zls_v2[3] = parsed->isp_stencil_load_store_base;
    dst->zls_v2[4] = parsed->isp_stencil_load_store_base;
+   dst->zls_ext[0] = 0ULL;
+   memcpy(&dst->zls_ext[1], parsed->zls_words, sizeof(parsed->zls_words));
    memcpy(dst->pbe_word, parsed->pbe_word, sizeof(dst->pbe_word));
    dst->tpu_border_colour_table = parsed->tpu_border_colour_table;
    dst->tpu_yuv_csc = c.tpu_yuv_csc;

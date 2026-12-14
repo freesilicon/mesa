@@ -10021,10 +10021,12 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
             break;
          }
 
-         /* Branch packets drain their predecessor. A tail-mode fallthrough
-          * can instead carry its sole wait into the next block.
+         /* Branch packets drain their predecessor. Any non-branch basic-block
+          * transition (including CF/EMC transitions and fallthrough into a
+          * branch target) must also drain vc.active_wf before entering the
+          * successor block.
           */
-         if (vc.active_wf && (!vc.wf_tail_enabled || !pco_next_block(block)) &&
+         if (vc.active_wf &&
              (vc.wf_batch_limit || !vemit_chain_block_wait(&vc, block))) {
             if (!vemit_ctrl(&vc, (struct pco_volcanic_ctrl){
                    .op = PCO_VOLCANIC_CTRL_NOP,

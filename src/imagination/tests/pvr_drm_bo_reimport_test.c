@@ -12,9 +12,12 @@
 
 #include "drm-uapi/pvr_drm.h"
 #include "powervr/pvr_drm_bo.h"
+#include "pvr_winsys_helper.h"
 
 static int retained_fd = -1;
 static unsigned sync_count;
+static uint64_t expected_sync_flags[8];
+static unsigned expected_sync_count;
 
 int __wrap_drmPrimeFDToHandle(int render_fd, int prime_fd, uint32_t *handle);
 int __wrap_ioctl(int fd, unsigned long request, ...);
@@ -52,8 +55,13 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
    va_start(args, request);
    const struct dma_buf_sync *sync = va_arg(args, struct dma_buf_sync *);
    va_end(args);
-   assert(sync->flags == (DMA_BUF_SYNC_RW |
-                          (sync_count == 0 ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END)));
+   if (expected_sync_count > 0U) {
+      assert(sync_count < expected_sync_count);
+      assert(sync->flags == expected_sync_flags[sync_count]);
+   } else {
+      assert(sync->flags == (DMA_BUF_SYNC_RW |
+                             (sync_count == 0 ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END)));
+   }
    sync_count++;
    return 0;
 }
@@ -94,8 +102,18 @@ static void check_reimport(bool already_mapped)
 
    if (!already_mapped)
       assert(pvr_drm_winsys_buffer_map(again, NULL) == VK_SUCCESS);
+
+   expected_sync_flags[sync_count] = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+   expected_sync_flags[sync_count + 1U] = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
+   expected_sync_flags[sync_count + 2U] = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
+   expected_sync_count = sync_count + 3U;
+   assert(pvr_drm_winsys_buffer_cpu_sync(again, true, true, false) == VK_SUCCESS);
+   assert(pvr_drm_winsys_buffer_cpu_sync(again, false, true, true) == VK_SUCCESS);
    assert(pvr_drm_winsys_buffer_unmap(again, false) == VK_SUCCESS);
-   assert(sync_count == 2);
+   assert(sync_count == expected_sync_count);
+   expected_sync_count = 0U;
+
+   assert(pvr_dmabuf_cpu_sync(-1, true, true, true) == VK_SUCCESS);
    pvr_drm_winsys_buffer_destroy(again);
    pvr_drm_winsys_buffer_destroy(first);
    assert(cached->ref_count == 1);

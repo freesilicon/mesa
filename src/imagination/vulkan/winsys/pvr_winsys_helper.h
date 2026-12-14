@@ -25,10 +25,12 @@
 #define PVR_WINSYS_HELPER_H
 
 #include <errno.h>
+#include <linux/dma-buf.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <xf86drm.h>
@@ -142,6 +144,25 @@ pvr_munmap(void *const addr, const size_t len, bool reserve)
    }
 
    return VK_SUCCESS;
+}
+
+static inline VkResult
+pvr_dmabuf_cpu_sync(int fd, bool start, bool read, bool write)
+{
+   if (fd < 0)
+      return VK_SUCCESS;
+
+   struct dma_buf_sync sync = {
+      .flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) |
+               (read ? DMA_BUF_SYNC_READ : 0) |
+               (write ? DMA_BUF_SYNC_WRITE : 0),
+   };
+   int ret;
+   do {
+      ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+
+   return ret < 0 ? vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED) : VK_SUCCESS;
 }
 
 #define pvr_ioctlf(fd, request, arg, error, fmt, args...) \

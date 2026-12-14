@@ -1306,11 +1306,35 @@ int main(void)
    struct VOLCANIC_CR_ZLS_WORD1 zw1_u = pvr_csb_unpack(&zwords[1], CR_ZLS_WORD1);
    struct VOLCANIC_CR_ZLS_WORD2 zw2_u = pvr_csb_unpack(&zwords[2], CR_ZLS_WORD2);
    assert(zc_u.zformat == VOLCANIC_CR_ZLS_FORMAT_D24S8 &&
-          zc_u.zloaden && zc_u.zstoreen);
+          zc_u.zloaden && zc_u.zstoreen &&
+          !zc_u.sloaden && !zc_u.sstoreen);
+   assert((zlsctl & (1U << 8)) == 0U &&
+          (zlsctl & (1U << 9)) != 0U &&
+          (zlsctl & (1U << 12)) == 0U &&
+          (zlsctl & (1U << 13)) != 0U);
    assert(zw0_u.size_x_log2 == 11U && zw0_u.size_y_log2 == 12U &&
           zw0_u.twiddled && zw0_u.fbcdc_enable);
    assert(zw1_u.max_x_m1 == 1079U && zw1_u.max_y_m1 == 2423U);
    assert(zw2_u.stride_m1 == 1087U);
+
+   const struct pvr_volcanic_zls_v2_info sz_info = {
+      .zformat = VOLCANIC_CR_ZLS_FORMAT_F32Z,
+      .sloaden = true,
+      .sstoreen = true,
+      .size_x_log2 = 6U,
+      .size_y_log2 = 6U,
+      .min_x = 0U,
+      .max_x = 64U,
+      .min_y = 0U,
+      .max_y = 64U,
+      .stride_pixels = 64U,
+   };
+   uint32_t sz_ctl = 0U;
+   uint64_t sz_words[3] = { 0 };
+   pvr_volcanic_pack_cr_zls_v2(&sz_info, &sz_ctl, sz_words);
+   assert((sz_ctl & (1U << 8)) != 0U &&
+          (sz_ctl & (1U << 12)) != 0U &&
+          (sz_ctl & ((1U << 9) | (1U << 13))) == 0U);
 
    /* 9. Verified Volcanic KMD_STREAM compute submit stream round-trip. */
    struct pvr_device_info dev_info = { 0 };
@@ -1414,6 +1438,19 @@ int main(void)
    memcpy(&packed_dbias_base, &frag_buf[16], sizeof(packed_dbias_base));
    assert(packed_scissor_base == UINT64_C(0x8000060000));
    assert(packed_dbias_base == UINT64_C(0x8000070000));
+
+   /* Optional 24 B ZLS_WORD0..2 trailer preserves KMD_STREAM_HDR.length=380. */
+   finfo.zls_words[0] = zwords[0];
+   finfo.zls_words[1] = zwords[1];
+   finfo.zls_words[2] = zwords[2];
+   uint32_t zls_frag_len = pvr_volcanic_pack_kmd_frag_stream(
+      &dev_info, &finfo, frag_buf, sizeof(frag_buf));
+   assert(zls_frag_len == 380U + 24U);
+   assert(pvr_csb_unpack((uint64_t *)&frag_buf[0], KMD_STREAM_HDR).length ==
+          380U);
+   uint64_t unpacked_words[3] = { 0 };
+   memcpy(unpacked_words, &frag_buf[380], sizeof(unpacked_words));
+   assert(memcmp(unpacked_words, zwords, sizeof(zwords)) == 0);
 
    /* 11. Volcanic HWRT dataset sizing: 16 B/entry TPC + aligned rgn headers
     * (mirrors pvr_volcanic_pass.c: aligned_tiles = ALIGN_POT(num_tiles, 4),

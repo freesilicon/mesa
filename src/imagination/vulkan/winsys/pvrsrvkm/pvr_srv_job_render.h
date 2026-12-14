@@ -193,7 +193,7 @@ struct pvr_volcanic_fwif_cmd_3d_71 {
    uint64_t isp_scissor_base;
    uint64_t isp_dbias_base[2];
    uint64_t zls_v2[5];
-   uint8_t reserved_d8[0x20];
+   uint64_t zls_ext[4];
    uint64_t pbe_word[8][3];
    uint64_t tpu_border_colour_table;
    uint64_t tpu_yuv_csc;

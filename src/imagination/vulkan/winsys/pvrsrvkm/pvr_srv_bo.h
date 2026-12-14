@@ -125,6 +125,7 @@ struct pvr_srv_winsys_bo {
 
    bool is_display_buffer;
    uint32_t handle;
+   int dmabuf_fd;
    uint64_t flags;
 };
 
@@ -159,6 +160,10 @@ void pvr_srv_winsys_bo_free_unquiesced_host(struct pvr_winsys *ws,
 VkResult pvr_srv_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
                                       int *const fd_out);
 
+VkResult pvr_srv_winsys_buffer_cpu_sync(struct pvr_winsys_bo *bo,
+                                        bool start,
+                                        bool read,
+                                        bool write);
 VkResult pvr_srv_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr);
 VkResult pvr_srv_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve);
 

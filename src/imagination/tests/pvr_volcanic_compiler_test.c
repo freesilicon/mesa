@@ -8824,6 +8824,140 @@ test_volcanic_dxvk_zink_shaders(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+static void test_volcanic_tail_fence_block_boundary(pco_ctx *ctx)
+{
+   const char *mode = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved = mode ? strdup(mode) : NULL;
+   assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
+
+   /* 1. Two basic blocks where block 0 leaves an unresolved tail fence.
+    * Transitioning to block 1 must drain vc.active_wf via CTRL.NOP so the
+    * trailing fence never leaks across a basic-block boundary or branch target.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_tail_bb_drain");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 32;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+
+      pco_block *b0 = pco_block_create(func);
+      b0->cf_node.parent = &func->cf_node;
+      list_addtail(&b0->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+      pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+      pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+      pco_fadd(&b, r5, r5, r6);
+      pco_fadd(&b, r5, r5, r6);
+
+      pco_block *b1 = pco_block_create(func);
+      b1->cf_node.parent = &func->cf_node;
+      list_addtail(&b1->cf_node.link, &func->body);
+      b = pco_builder_create(func, pco_cursor_after_block(b1));
+      pco_fadd(&b, r5, r5, r6);
+      pco_nop(&b, .end = true);
+
+      assert(pco_encode_volcanic_shader(ctx, shader));
+      const uint32_t *words = shader->binary.data;
+      const unsigned ndw = shader->binary.size / sizeof(uint32_t);
+      unsigned nop_waits = 0U;
+      for (unsigned off = 0U; off < ndw;) {
+         unsigned len = pco_volcanic_packet_len(words + off, ndw - off);
+         assert(len >= 1U && off + len <= ndw);
+         if (pco_volcanic_classify_w0(words[off]) == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl c = { 0 };
+            assert(pco_volcanic_decode_ctrl(words + off, ndw - off, &c, NULL));
+            if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait != 0U)
+               nop_waits++;
+         }
+         off += len;
+      }
+      assert(nop_waits >= 1U);
+      ralloc_free(nir.shader);
+   }
+
+   /* 2. Multi-diamond CF shader (if/else blocks creating CNDST/BR/CNDEND
+    * block boundaries across basic-block transitions). Verify Volcanic binary
+    * encoding succeeds with valid CF packets and drained block fences.
+    */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "cs_multi_cf_tail_drain");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_variable *acc = nir_local_variable_create(b.shader->info.stage == MESA_SHADER_COMPUTE ? nir_shader_get_entrypoint(b.shader) : NULL,
+                                                    glsl_uint_type(), "acc");
+      nir_store_var(&b, acc, idx, 1);
+      for (unsigned d = 0U; d < 2U; d++) {
+         nir_def *cond = nir_ult_imm(&b, idx, 32U - d * 8U);
+         nir_def *addr = nir_vec2(&b,
+                                  nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 2), d * 256U),
+                                  nir_imm_int(&b, 0));
+         nir_push_if(&b, cond);
+         nir_def *v_then = nir_iadd_imm(&b, nir_load_var(&b, acc), 1 + d);
+         nir_store_global_2x32(&b, v_then, addr, .write_mask = 1, .align_mul = 4);
+         nir_store_var(&b, acc, v_then, 1);
+         nir_push_else(&b, NULL);
+         nir_def *v_else =
+            nir_ixor(&b, nir_load_var(&b, acc), nir_imm_int(&b, 0xffU));
+         nir_store_global_2x32(&b, v_else, addr, .write_mask = 1, .align_mul = 4);
+         nir_store_var(&b, acc, v_else, 1);
+         nir_pop_if(&b, NULL);
+      }
+      nir_def *res = nir_load_var(&b, acc);
+      nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, idx, 2), nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, res, out, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = {
+         .common = {
+            .robust_buffer_access = true,
+         },
+      };
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+      if (BITSET_TEST(b.shader->info.system_values_read,
+                      SYSTEM_VALUE_LOCAL_INVOCATION_INDEX)) {
+         data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX] =
+            (pco_range){ .start = 0, .count = 1 };
+         data.common.vtxins = 1;
+      }
+
+      pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, mem_ctx);
+      assert(sh != NULL);
+      pco_process_ir(ctx, sh);
+      pco_encode_ir(ctx, sh);
+      assert(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned ndw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      unsigned cf_cnt = 0U;
+      for (unsigned off = 0U; off < ndw;) {
+         unsigned len = pco_volcanic_packet_len(words + off, ndw - off);
+         assert(len >= 1U && off + len <= ndw);
+         if (pco_volcanic_classify_w0(words[off]) == PCO_VOLCANIC_FAM_COND)
+            cf_cnt++;
+         off += len;
+      }
+      assert(cf_cnt >= 2U);
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+
+   if (saved) {
+      assert(setenv("PVR_VOLCANIC_WF_MODE", saved, 1) == 0);
+      free(saved);
+   } else {
+      assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
+   }
+}
+
 int main(void)
 {
    struct pvr_device_info rogue_info = { 0 };
@@ -8903,6 +9037,7 @@ int main(void)
    test_volcanic_isp_feedback_and_large_shareds(volcanic_ctx);
    test_volcanic_graphics_codegen_perf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
+   test_volcanic_tail_fence_block_boundary(volcanic_ctx);
 
    /* Packet 54 §2.3: ISA_PSB_RD r0 <- pout0 must encode 0x802000ac. */
    {

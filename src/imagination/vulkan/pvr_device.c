@@ -554,11 +554,41 @@ VkResult pvr_UnmapMemory2(VkDevice _device,
    return VK_SUCCESS;
 }
 
+static VkResult
+pvr_sync_mapped_memory_ranges(VkDevice _device,
+                              uint32_t memoryRangeCount,
+                              const VkMappedMemoryRange *pMemoryRanges,
+                              bool flush)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   if (!device->ws->ops->buffer_cpu_sync)
+      return VK_SUCCESS;
+
+   for (uint32_t i = 0; i < memoryRangeCount; i++) {
+      VK_FROM_HANDLE(pvr_device_memory, mem, pMemoryRanges[i].memory);
+      if (!mem || !mem->bo || !mem->bo->is_imported)
+         continue;
+      VkResult res = device->ws->ops->buffer_cpu_sync(mem->bo,
+                                                      false,
+                                                      !flush,
+                                                      flush);
+      if (res != VK_SUCCESS)
+         return res;
+      res = device->ws->ops->buffer_cpu_sync(mem->bo, true, true, flush);
+      if (res != VK_SUCCESS)
+         return res;
+   }
+   return VK_SUCCESS;
+}
+
 VkResult pvr_FlushMappedMemoryRanges(VkDevice _device,
                                      uint32_t memoryRangeCount,
                                      const VkMappedMemoryRange *pMemoryRanges)
 {
-   return VK_SUCCESS;
+   return pvr_sync_mapped_memory_ranges(_device,
+                                        memoryRangeCount,
+                                        pMemoryRanges,
+                                        true);
 }
 
 VkResult
@@ -566,7 +596,10 @@ pvr_InvalidateMappedMemoryRanges(VkDevice _device,
                                  uint32_t memoryRangeCount,
                                  const VkMappedMemoryRange *pMemoryRanges)
 {
-   return VK_SUCCESS;
+   return pvr_sync_mapped_memory_ranges(_device,
+                                        memoryRangeCount,
+                                        pMemoryRanges,
+                                        false);
 }
 
 void pvr_GetImageSparseMemoryRequirements2(

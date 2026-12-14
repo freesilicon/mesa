@@ -385,6 +385,7 @@ struct pvr_volcanic_kmd_frag_stream_info {
    pvr_dev_addr_t isp_dbias_base;
    pvr_dev_addr_t isp_oclqry_base;
    uint64_t isp_zlsctl;
+   uint64_t zls_words[3];
    pvr_dev_addr_t isp_zload_store_base;
    pvr_dev_addr_t isp_stencil_load_store_base;
    uint64_t pbe_word[8][3];
