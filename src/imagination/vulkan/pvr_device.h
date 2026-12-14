@@ -174,6 +174,7 @@ struct pvr_device {
    struct {
       struct pvr_pds_upload pds;
       struct pvr_suballoc_bo *usc;
+      struct pvr_suballoc_bo *consts;
    } nop_program;
 
    /* Issue Data Fence, Wait for Data Fence state. */

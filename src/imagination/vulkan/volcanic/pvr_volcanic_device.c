@@ -14,6 +14,7 @@
 #include <vulkan/vulkan.h>
 
 #include "hwdef/volcanic_hw_utils.h"
+#include "pco/pco_volcanic_isa.h"
 #include "pvr_bo.h"
 #include "pvr_debug.h"
 #include "pvr_entrypoints.h"
@@ -161,14 +162,140 @@ static VkResult pvr_volcanic_init_compute_fence_pds(struct pvr_device *device)
 static VkResult
 pvr_volcanic_init_compute_usc_drain_program(struct pvr_device *device)
 {
-   static const uint32_t nop_usc[1] = { 0x8000031cU }; /* CTRL.NOP.END */
+   const uint32_t cdm_csf =
+      PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
+                            cdm_control_stream_format,
+                            5U);
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    VkResult result;
 
+   if (cdm_csf >= 5U) {
+      static const uint32_t nop_usc[1] = { 0x8000031cU }; /* CTRL.NOP.END */
+
+      result = pvr_gpu_upload_usc(device,
+                                  nop_usc,
+                                  sizeof(nop_usc),
+                                  cache_line_size,
+                                  &device->nop_program.usc);
+      if (result != VK_SUCCESS)
+         return result;
+
+      const pvr_dev_addr_t usc_exec = PVR_DEV_ADDR(
+         device->nop_program.usc->dev_addr.addr -
+         device->heaps.usc_heap->base_addr.addr);
+      const uint64_t doutu_src0 =
+         pvr_volcanic_pack_pds_doutu_src0_for_dev(
+            &device->pdevice->dev_info, usc_exec, 0U, false, false, false);
+
+      const uint32_t pds_data[4] = {
+         (uint32_t)(doutu_src0 & 0xffffffffU),
+         (uint32_t)(doutu_src0 >> 32),
+         0U,
+         0U,
+      };
+      const uint32_t pds_code[2] = {
+         pvr_volcanic_pack_pds_inst_doutu(false, true, 0U, 2U),
+         pvr_volcanic_pack_pds_inst_halt(false),
+      };
+
+      result = pvr_gpu_upload_pds(device,
+                                  pds_data,
+                                  ARRAY_SIZE(pds_data),
+                                  16U,
+                                  pds_code,
+                                  ARRAY_SIZE(pds_code),
+                                  16U,
+                                  16U,
+                                  &device->nop_program.pds);
+      if (result != VK_SUCCESS)
+         return result;
+
+      if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+         fprintf(stderr,
+                 "[pvr-volcanic] compute USC drain NOP: usc_exec=0x%" PRIx64
+                 " pds_data_off=0x%" PRIx32 "(%udw) pds_code_off=0x%" PRIx32
+                 "(%udw)\n",
+                 usc_exec.addr,
+                 device->nop_program.pds.data_offset,
+                 device->nop_program.pds.data_size,
+                 device->nop_program.pds.code_offset,
+                 device->nop_program.pds.code_size);
+      }
+
+      return VK_SUCCESS;
+   }
+
+   /* CSF4 (< 5): intra-stream compute barriers need an MCU memory barrier and
+    * data-fence flush across both VA apertures (SH[4..5]=0, SH[6..7]=BIT(47))
+    * so prior stores are coherent in SLC before subsequent dispatches read.
+    */
+   static const uint32_t flush_consts[8] = {
+      1U, 0U, 0U, 0U, 0U, 0U, 0U, 0x8000U,
+   };
+   result = pvr_gpu_upload(device,
+                           device->heaps.general_heap,
+                           flush_consts,
+                           sizeof(flush_consts),
+                           128U,
+                           &device->nop_program.consts);
+   if (result != VK_SUCCESS)
+      return result;
+
+   uint32_t flush_usc[13];
+   uint32_t usc_dw = 0U;
+   const struct pco_volcanic_dma mbar = {
+      .op = PCO_VOLCANIC_DMA_MEMBARRIER2,
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .sf = 1U,
+      .fence_set = 1U,
+      .cache_bypass = true,
+      .cache_coherent = true,
+      .persist = 2U,
+      .data = pco_vreg_none(),
+      .index = pco_vreg_none(),
+      .addr_base = pco_vreg_none(),
+      .addr_off = pco_vreg_none(),
+      .dst = pco_vreg_none(),
+      .stride_src = pco_vreg_none(),
+      .burst_bytes = pco_vreg_none(),
+      .elem_count = pco_vreg_none(),
+      .aux_state = pco_vreg_none(),
+   };
+   usc_dw += pco_volcanic_encode_dma(&mbar, &flush_usc[usc_dw]);
+
+   for (unsigned i = 0U; i < 2U; i++) {
+      const struct pco_volcanic_dma idf = {
+         .op = PCO_VOLCANIC_DMA_IDF,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = (uint8_t)(2U + i),
+         .fence_set = (uint8_t)(2U << i),
+         .cache_bypass = true,
+         .cache_coherent = true,
+         .persist = 0U,
+         .data = pco_vreg_none(),
+         .index = pco_vreg_none(),
+         .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, (uint16_t)(4U + i * 2U)),
+         .addr_off = pco_vreg_none(),
+         .dst = pco_vreg_none(),
+         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
+         .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
+         .elem_count = pco_vreg_none(),
+         .aux_state = pco_vreg_none(),
+      };
+      usc_dw += pco_volcanic_encode_dma(&idf, &flush_usc[usc_dw]);
+   }
+
+   const struct pco_volcanic_ctrl end = {
+      .op = PCO_VOLCANIC_CTRL_END,
+      .min_words = 1U,
+   };
+   usc_dw += pco_volcanic_encode_ctrl(&end, &flush_usc[usc_dw]);
+   assert(usc_dw == ARRAY_SIZE(flush_usc));
+
    result = pvr_gpu_upload_usc(device,
-                               nop_usc,
-                               sizeof(nop_usc),
+                               flush_usc,
+                               usc_dw * sizeof(uint32_t),
                                cache_line_size,
                                &device->nop_program.usc);
    if (result != VK_SUCCESS)
@@ -181,13 +308,28 @@ pvr_volcanic_init_compute_usc_drain_program(struct pvr_device *device)
       pvr_volcanic_pack_pds_doutu_src0_for_dev(
          &device->pdevice->dev_info, usc_exec, 0U, false, false, false);
 
-   const uint32_t pds_data[4] = {
+   uint64_t doutd_src0 = 0U;
+   uint32_t doutd_src1 = 0U;
+   pvr_volcanic_pack_pds_doutd_dma(0U,
+                                   ARRAY_SIZE(flush_consts),
+                                   device->nop_program.consts->dev_addr,
+                                   VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+                                   true,
+                                   &doutd_src0,
+                                   &doutd_src1);
+
+   const uint32_t pds_data[8] = {
       (uint32_t)(doutu_src0 & 0xffffffffU),
       (uint32_t)(doutu_src0 >> 32),
       0U,
       0U,
+      (uint32_t)(doutd_src0 & 0xffffffffU),
+      (uint32_t)(doutd_src0 >> 32),
+      doutd_src1,
+      0U,
    };
-   const uint32_t pds_code[2] = {
+   const uint32_t pds_code[3] = {
+      pvr_volcanic_pack_pds_inst_doutd(false, false, 2U, 6U),
       pvr_volcanic_pack_pds_inst_doutu(false, true, 0U, 2U),
       pvr_volcanic_pack_pds_inst_halt(false),
    };
@@ -206,10 +348,11 @@ pvr_volcanic_init_compute_usc_drain_program(struct pvr_device *device)
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
       fprintf(stderr,
-              "[pvr-volcanic] compute USC drain NOP: usc_exec=0x%" PRIx64
-              " pds_data_off=0x%" PRIx32 "(%udw) pds_code_off=0x%" PRIx32
-              "(%udw)\n",
+              "[pvr-volcanic] compute USC MCU flush: usc_exec=0x%" PRIx64
+              " consts=0x%" PRIx64 " pds_data_off=0x%" PRIx32
+              "(%udw) pds_code_off=0x%" PRIx32 "(%udw)\n",
               usc_exec.addr,
+              device->nop_program.consts->dev_addr.addr,
               device->nop_program.pds.data_offset,
               device->nop_program.pds.data_size,
               device->nop_program.pds.code_offset,
@@ -555,6 +698,7 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device,
    pvr_volcanic_release_suballoc_bo(device, &device->usc_compute_wgid_x_coeff_bo, unquiesced);
    pvr_volcanic_release_suballoc_bo(device, &device->nop_program.pds.pvr_bo, unquiesced);
    pvr_volcanic_release_suballoc_bo(device, &device->nop_program.usc, unquiesced);
+   pvr_volcanic_release_suballoc_bo(device, &device->nop_program.consts, unquiesced);
    pvr_volcanic_release_suballoc_bo(device, &device->pds_compute_fence_program.pvr_bo, unquiesced);
    pvr_volcanic_release_bo(device, &device->null_state.null_bo, unquiesced);
    pvr_volcanic_release_bo(device, &device->null_state.zero_bo, unquiesced);
@@ -760,7 +904,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->volcanic.split_barrier_subcmd =
       split_env && strcmp(split_env, "1") == 0;
    device->volcanic.split_compute_barrier_subcmd =
-      split_env ? device->volcanic.split_barrier_subcmd : (cdm_csf < 5U);
+      split_env ? device->volcanic.split_barrier_subcmd : false;
    const char *single_doutd_env = getenv("PVR_VOLCANIC_SINGLE_DOUTD");
    device->volcanic.single_doutd =
       single_doutd_env && strcmp(single_doutd_env, "1") == 0;

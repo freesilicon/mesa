@@ -100,6 +100,38 @@ struct pvr_volcanic_csf4_fwif_cmd_cdm {
    uint64_t secure_csw[4];
 } __attribute__((aligned(8)));
 
+/* Release DDK 26.1+ (build_options bit 3 cleared) inserts an 8-byte register
+ * slot between cdm_cb_queue (+0x18) and cdm_cb_base (+0x28), extending the
+ * CSF4 CDM FWIF command from 136 B to 144 B.
+ */
+struct pvr_volcanic_csf4_fwif_cdm_regs_v2 {
+   uint64_t tpu_border_colour_table;
+   uint64_t tpu_yuv_csc_coeff;
+   uint64_t cdm_cb_queue;
+   uint64_t reserved_20;
+   uint64_t cdm_cb_base;
+   uint32_t cdm_cb;
+   uint32_t pad_34;
+   uint64_t cdm_stack_state;
+   uint64_t cdm_resume_pds1;
+   uint64_t cdm_context_state_base_addr;
+   uint32_t cdm_item;
+   uint32_t compute_cluster;
+} __attribute__((aligned(8)));
+
+struct pvr_volcanic_csf4_fwif_cmd_cdm_v2 {
+   uint32_t frame_num;
+   uint32_t pad_04;
+   struct pvr_volcanic_csf4_fwif_cdm_regs_v2 regs;
+   uint32_t flags;
+   uint32_t max_num_of_tasks;
+   uint32_t max_num_temp_regions;
+   uint32_t usc_tasks_stride;
+   uint32_t pad_68;
+   uint32_t execute_count;
+   uint64_t secure_csw[4];
+} __attribute__((aligned(8)));
+
 static bool pvr_volcanic_uses_umq(const struct pvr_device_info *dev_info)
 {
    const uint32_t cdm_csf =
@@ -512,6 +544,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
    const uint8_t *stream = submit_info->fw_stream;
    struct pvr_volcanic_fwif_cmd_cdm cmd = { 0 };
    struct pvr_volcanic_csf4_fwif_cmd_cdm csf4_cmd = { 0 };
+   struct pvr_volcanic_csf4_fwif_cmd_cdm_v2 csf4_cmd_v2 = { 0 };
    uint64_t border_color_table = 0;
    uint64_t cdm_ctrl_stream_base = 0;
    uint64_t cdm_context_state_base = 0;
@@ -529,6 +562,8 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
    STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cmd_cdm) == 120);
    STATIC_ASSERT(sizeof(struct pvr_volcanic_csf4_fwif_cdm_regs) == 72);
    STATIC_ASSERT(sizeof(struct pvr_volcanic_csf4_fwif_cmd_cdm) == 136);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_csf4_fwif_cdm_regs_v2) == 80);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_csf4_fwif_cmd_cdm_v2) == 144);
 
    assert(submit_info->fw_stream_len >= 36U);
 
@@ -582,24 +617,46 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
          srv_ws->general_heap.base.static_data_carveout_addr.addr +
          FWIF_GENERAL_HEAP_YUV_CSC_OFFSET_BYTES;
 
-      csf4_cmd.frame_num = submit_info->frame_num;
-      csf4_cmd.regs.tpu_border_colour_table = border_color_table >> 2;
-      csf4_cmd.regs.tpu_yuv_csc_coeff = yuv_csc_va >> 2;
-      csf4_cmd.regs.cdm_cb_queue = umq_slot->va;
-      csf4_cmd.regs.cdm_cb_base = cdm_ctrl_stream_base;
-      csf4_cmd.regs.cdm_cb = 0xffffffffU;
-      csf4_cmd.regs.pad_2c = 0U;
-      csf4_cmd.regs.cdm_stack_state = umq_slot->va + 0x800ULL;
-      csf4_cmd.regs.cdm_resume_pds1 = (uint64_t)cdm_resume_pds1;
-      csf4_cmd.regs.cdm_context_state_base_addr =
-         cdm_context_state_base & ~UINT64_C(0x7f);
-      csf4_cmd.regs.cdm_item = 0U;
-      csf4_cmd.regs.compute_cluster = 0U;
-      csf4_cmd.flags =
+      const uint32_t csf4_flags =
          0x100U | (submit_info->flags.prevent_all_overlap ? BITFIELD_BIT(1) : 0U);
+      const uint64_t ctx_state_va = cdm_context_state_base & ~UINT64_C(0x7f);
 
-      cmd_ptr = (const uint8_t *)&csf4_cmd;
-      cmd_sz = sizeof(csf4_cmd);
+      if (srv_ws->ddk26_release_cdm_v2) {
+         csf4_cmd_v2.frame_num = submit_info->frame_num;
+         csf4_cmd_v2.regs.tpu_border_colour_table = border_color_table >> 2;
+         csf4_cmd_v2.regs.tpu_yuv_csc_coeff = yuv_csc_va >> 2;
+         csf4_cmd_v2.regs.cdm_cb_queue = umq_slot->va;
+         csf4_cmd_v2.regs.reserved_20 = 0ULL;
+         csf4_cmd_v2.regs.cdm_cb_base = cdm_ctrl_stream_base;
+         csf4_cmd_v2.regs.cdm_cb = 0xffffffffU;
+         csf4_cmd_v2.regs.pad_34 = 0U;
+         csf4_cmd_v2.regs.cdm_stack_state = umq_slot->va + 0x800ULL;
+         csf4_cmd_v2.regs.cdm_resume_pds1 = (uint64_t)cdm_resume_pds1;
+         csf4_cmd_v2.regs.cdm_context_state_base_addr = ctx_state_va;
+         csf4_cmd_v2.regs.cdm_item = 0U;
+         csf4_cmd_v2.regs.compute_cluster = 0U;
+         csf4_cmd_v2.flags = csf4_flags;
+
+         cmd_ptr = (const uint8_t *)&csf4_cmd_v2;
+         cmd_sz = sizeof(csf4_cmd_v2);
+      } else {
+         csf4_cmd.frame_num = submit_info->frame_num;
+         csf4_cmd.regs.tpu_border_colour_table = border_color_table >> 2;
+         csf4_cmd.regs.tpu_yuv_csc_coeff = yuv_csc_va >> 2;
+         csf4_cmd.regs.cdm_cb_queue = umq_slot->va;
+         csf4_cmd.regs.cdm_cb_base = cdm_ctrl_stream_base;
+         csf4_cmd.regs.cdm_cb = 0xffffffffU;
+         csf4_cmd.regs.pad_2c = 0U;
+         csf4_cmd.regs.cdm_stack_state = umq_slot->va + 0x800ULL;
+         csf4_cmd.regs.cdm_resume_pds1 = (uint64_t)cdm_resume_pds1;
+         csf4_cmd.regs.cdm_context_state_base_addr = ctx_state_va;
+         csf4_cmd.regs.cdm_item = 0U;
+         csf4_cmd.regs.compute_cluster = 0U;
+         csf4_cmd.flags = csf4_flags;
+
+         cmd_ptr = (const uint8_t *)&csf4_cmd;
+         cmd_sz = sizeof(csf4_cmd);
+      }
    } else {
       cmd.frame_num = submit_info->frame_num;
       cmd.regs.tpu_border_colour_table = border_color_table;

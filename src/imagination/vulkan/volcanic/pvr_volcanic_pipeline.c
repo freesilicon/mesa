@@ -1371,7 +1371,8 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
 {
    pco_ctx *ctx = device->pdevice->pco_ctx;
    const struct pvr_device_ident *ident = &device->pdevice->dev_info.ident;
-   if (ident->device_id != 0x71244812 || !data.cs.global_shmem ||
+   if ((ident->device_id != 0x71244812 && ident->device_id != 0x70244810) ||
+       !data.cs.global_shmem ||
        !(*nir)->info.shared_size ||
        (*nir)->info.shared_size >= 8192 ||
        !debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
@@ -1671,10 +1672,27 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
    return best.shader;
 }
 
+static bool
+pvr_volcanic_pipeline_robust_buffer_access(const struct pvr_device *device,
+                                           const void *pipeline_pNext,
+                                           const void *stage_pNext)
+{
+   struct vk_pipeline_robustness_state rs;
+   vk_pipeline_robustness_state_fill(&device->vk.robustness_state,
+                                     &rs,
+                                     pipeline_pNext,
+                                     stage_pNext);
+   return rs.storage_buffers !=
+             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+          rs.uniform_buffers !=
+             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+}
+
 static VkResult pvr_volcanic_compile_stage_nir(
    struct pvr_device *device,
    VkPipelineCreateFlags2KHR flags,
    const VkPipelineShaderStageCreateInfo *stage_info,
+   bool robust_buffer_access,
    struct vk_pipeline_layout *layout,
    void *mem_ctx,
    nir_shader **nir_out,
@@ -1685,7 +1703,7 @@ static VkResult pvr_volcanic_compile_stage_nir(
    pco_ctx *ctx = device->pdevice->pco_ctx;
    pco_data data = {
       .common = {
-         .robust_buffer_access = device->vk.enabled_features.robustBufferAccess,
+         .robust_buffer_access = robust_buffer_access,
       },
    };
    nir_shader *nir = NULL;
@@ -1945,9 +1963,14 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
       }
 
       enum pco_encode_status encode_status = PCO_ENCODE_STATUS_NOT_ENCODED;
+      const bool robust_buffer_access =
+         pvr_volcanic_pipeline_robust_buffer_access(device,
+                                                    info->pNext,
+                                                    info->stage.pNext);
       result = pvr_volcanic_compile_stage_nir(device,
                                               pipeline->pipeline_flags,
                                               &info->stage,
+                                              robust_buffer_access,
                                               pipeline->layout,
                                               mem_ctx,
                                               &nir,
@@ -2725,6 +2748,10 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
 
       for (uint32_t s = 0; s < info->stageCount; s++) {
          const VkPipelineShaderStageCreateInfo *stage_info = &info->pStages[s];
+         const bool stage_robust =
+            pvr_volcanic_pipeline_robust_buffer_access(device,
+                                                       info->pNext,
+                                                       stage_info->pNext);
          nir_shader *nir = NULL;
 
          result = vk_pipeline_shader_stage_to_nir(&device->vk,
@@ -2741,6 +2768,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
 
          pipeline->graphics.stage_mask |= stage_info->stage;
          if (stage_info->stage == VK_SHADER_STAGE_VERTEX_BIT) {
+            vs_data.common.robust_buffer_access = stage_robust;
             pco_preprocess_nir(ctx, nir, &vs_data);
             result = pvr_volcanic_lower_xfb(nir, &vs_data, pipeline);
             if (result != VK_SUCCESS)
@@ -2751,6 +2779,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                pvr_volcanic_count_nir_instrs(nir);
             vs_nir = nir;
          } else if (stage_info->stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+            fs_data.common.robust_buffer_access = stage_robust;
             pco_preprocess_nir(ctx, nir, &fs_data);
             pvr_volcanic_init_descriptors(&fs_data, nir, pipeline->layout, mem_ctx);
             pvr_volcanic_init_fragment_data(&fs_data, pipeline, info);

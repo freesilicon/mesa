@@ -201,7 +201,8 @@ VkResult pvr_srv_sw_sync_timeline_increment(int sw_timeline_fd,
 
 VkResult pvr_srv_connection_create(int fd,
                                    const struct pvr_srv_abi *abi,
-                                   uint64_t *const bvnc_out)
+                                   uint64_t *const bvnc_out,
+                                   bool *const ddk26_release_out)
 {
    struct pvr_srv_bridge_connect_cmd cmd = {
       .flags = PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT,
@@ -218,6 +219,7 @@ VkResult pvr_srv_connection_create(int fd,
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
+   bool ddk26_release = false;
    int result;
 
    result = pvr_srv_bridge_call(fd,
@@ -227,6 +229,23 @@ VkResult pvr_srv_connection_create(int fd,
                                 sizeof(cmd),
                                 &ret,
                                 sizeof(ret));
+   if (!result && ret.error == 28 && abi->is_ddk25_plus &&
+       (cmd.build_options & 0x8U)) {
+      /* Release DDK 26.1+ kernels (e.g. Android 17 6.12.81+) omit
+       * build_options bit 3 while sharing the same DDK version/build.
+       */
+      cmd.build_options &= ~0x8U;
+      ret.error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
+      result = pvr_srv_bridge_call(fd,
+                                   PVR_SRV_BRIDGE_SRVCORE,
+                                   PVR_SRV_BRIDGE_SRVCORE_CONNECT,
+                                   &cmd,
+                                   sizeof(cmd),
+                                   &ret,
+                                   sizeof(ret));
+      if (!result && ret.error == PVR_SRV_OK)
+         ddk26_release = true;
+   }
    if (result || ret.error != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
                            "PVR_SRV_BRIDGE_SRVCORE_CONNECT",
@@ -234,6 +253,8 @@ VkResult pvr_srv_connection_create(int fd,
    }
 
    *bvnc_out = ret.bvnc;
+   if (ddk26_release_out)
+      *ddk26_release_out = ddk26_release;
 
    return VK_SUCCESS;
 }
