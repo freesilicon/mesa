@@ -4454,6 +4454,17 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
       },
    };
    pco_preprocess_nir(ctx, fs_nir, &fs_data);
+   /* Normalize FS input interpolation modes as pco_rev_link_nir does for
+    * monolithic pipelines, since GPL FS libraries compile without a VS.
+    */
+   nir_foreach_shader_in_variable (in_var, fs_nir) {
+      if (in_var->data.location == VARYING_SLOT_POS ||
+          in_var->data.location == VARYING_SLOT_PNTC) {
+         in_var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+      } else if (in_var->data.interpolation == INTERP_MODE_NONE) {
+         in_var->data.interpolation = INTERP_MODE_SMOOTH;
+      }
+   }
    pvr_volcanic_init_descriptors(&fs_data, fs_nir, stage_layout, mem_ctx);
    pipeline->graphics.fs_nir_instr_count = pvr_volcanic_count_nir_instrs(fs_nir);
 

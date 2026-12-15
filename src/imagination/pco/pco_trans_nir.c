@@ -663,7 +663,6 @@ trans_load_fs_coeffs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
    gl_varying_slot location = io_semantics.location;
 
    if (fs_data->gpl_epilogue) {
-      assert(!interp);
       assert(location < ARRAY_SIZE(fs_data->varyings));
       const pco_range *range = &fs_data->varyings[location];
       assert(component + chans <= range->count);
