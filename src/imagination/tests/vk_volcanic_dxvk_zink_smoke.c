@@ -41,6 +41,94 @@
       }                                                                       \
    } while (0)
 
+static const uint32_t spv_vs_gpl_remap[309] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000028u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+   0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+   0x000b000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000du, 0x00000012u, 0x0000001bu,
+   0x00000022u, 0x00000024u, 0x00000026u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u,
+   0x6e69616du, 0x00000000u, 0x00060005u, 0x0000000bu, 0x505f6c67u, 0x65567265u, 0x78657472u, 0x00000000u,
+   0x00060006u, 0x0000000bu, 0x00000000u, 0x505f6c67u, 0x7469736fu, 0x006e6f69u, 0x00070006u, 0x0000000bu,
+   0x00000001u, 0x505f6c67u, 0x746e696fu, 0x657a6953u, 0x00000000u, 0x00070006u, 0x0000000bu, 0x00000002u,
+   0x435f6c67u, 0x4470696cu, 0x61747369u, 0x0065636eu, 0x00070006u, 0x0000000bu, 0x00000003u, 0x435f6c67u,
+   0x446c6c75u, 0x61747369u, 0x0065636eu, 0x00030005u, 0x0000000du, 0x00000000u, 0x00040005u, 0x00000012u,
+   0x6f705f61u, 0x00000073u, 0x00050005u, 0x0000001bu, 0x6e755f76u, 0x64657375u, 0x00000000u, 0x00040005u,
+   0x00000022u, 0x61745f76u, 0x00000067u, 0x00040005u, 0x00000024u, 0x6f635f76u, 0x0000006cu, 0x00040005u,
+   0x00000026u, 0x6f635f61u, 0x0000006cu, 0x00030047u, 0x0000000bu, 0x00000002u, 0x00050048u, 0x0000000bu,
+   0x00000000u, 0x0000000bu, 0x00000000u, 0x00050048u, 0x0000000bu, 0x00000001u, 0x0000000bu, 0x00000001u,
+   0x00050048u, 0x0000000bu, 0x00000002u, 0x0000000bu, 0x00000003u, 0x00050048u, 0x0000000bu, 0x00000003u,
+   0x0000000bu, 0x00000004u, 0x00040047u, 0x00000012u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x0000001bu,
+   0x0000001eu, 0x00000000u, 0x00030047u, 0x00000022u, 0x0000000eu, 0x00040047u, 0x00000022u, 0x0000001eu,
+   0x00000001u, 0x00040047u, 0x00000024u, 0x0000001eu, 0x00000002u, 0x00040047u, 0x00000026u, 0x0000001eu,
+   0x00000001u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
+   0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040015u, 0x00000008u, 0x00000020u,
+   0x00000000u, 0x0004002bu, 0x00000008u, 0x00000009u, 0x00000001u, 0x0004001cu, 0x0000000au, 0x00000006u,
+   0x00000009u, 0x0006001eu, 0x0000000bu, 0x00000007u, 0x00000006u, 0x0000000au, 0x0000000au, 0x00040020u,
+   0x0000000cu, 0x00000003u, 0x0000000bu, 0x0004003bu, 0x0000000cu, 0x0000000du, 0x00000003u, 0x00040015u,
+   0x0000000eu, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000eu, 0x0000000fu, 0x00000000u, 0x00040017u,
+   0x00000010u, 0x00000006u, 0x00000002u, 0x00040020u, 0x00000011u, 0x00000001u, 0x00000010u, 0x0004003bu,
+   0x00000011u, 0x00000012u, 0x00000001u, 0x0004002bu, 0x00000006u, 0x00000014u, 0x00000000u, 0x0004002bu,
+   0x00000006u, 0x00000015u, 0x3f800000u, 0x00040020u, 0x00000019u, 0x00000003u, 0x00000007u, 0x0004003bu,
+   0x00000019u, 0x0000001bu, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000001cu, 0x3dcccccdu, 0x0004002bu,
+   0x00000006u, 0x0000001du, 0x3e4ccccdu, 0x0004002bu, 0x00000006u, 0x0000001eu, 0x3e99999au, 0x0004002bu,
+   0x00000006u, 0x0000001fu, 0x3ecccccdu, 0x0007002cu, 0x00000007u, 0x00000020u, 0x0000001cu, 0x0000001du,
+   0x0000001eu, 0x0000001fu, 0x00040020u, 0x00000021u, 0x00000003u, 0x00000008u, 0x0004003bu, 0x00000021u,
+   0x00000022u, 0x00000003u, 0x0004002bu, 0x00000008u, 0x00000023u, 0x00000007u, 0x0004003bu, 0x00000019u,
+   0x00000024u, 0x00000003u, 0x00040020u, 0x00000025u, 0x00000001u, 0x00000007u, 0x0004003bu, 0x00000025u,
+   0x00000026u, 0x00000001u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+   0x00000005u, 0x0004003du, 0x00000010u, 0x00000013u, 0x00000012u, 0x00050051u, 0x00000006u, 0x00000016u,
+   0x00000013u, 0x00000000u, 0x00050051u, 0x00000006u, 0x00000017u, 0x00000013u, 0x00000001u, 0x00070050u,
+   0x00000007u, 0x00000018u, 0x00000016u, 0x00000017u, 0x00000014u, 0x00000015u, 0x00050041u, 0x00000019u,
+   0x0000001au, 0x0000000du, 0x0000000fu, 0x0003003eu, 0x0000001au, 0x00000018u, 0x0003003eu, 0x0000001bu,
+   0x00000020u, 0x0003003eu, 0x00000022u, 0x00000023u, 0x0004003du, 0x00000007u, 0x00000027u, 0x00000026u,
+   0x0003003eu, 0x00000024u, 0x00000027u, 0x000100fdu, 0x00010038u,
+};
+
+static const uint32_t spv_fs_gpl_remap[94] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x0000000du, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+   0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+   0x0007000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x0000000bu, 0x00030010u,
+   0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du,
+   0x00000000u, 0x00050005u, 0x00000009u, 0x5f74756fu, 0x6f6c6f63u, 0x00000072u, 0x00040005u, 0x0000000bu,
+   0x6f635f76u, 0x0000006cu, 0x00040047u, 0x00000009u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x0000000bu,
+   0x0000001eu, 0x00000002u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u,
+   0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u,
+   0x00000003u, 0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x00040020u, 0x0000000au,
+   0x00000001u, 0x00000007u, 0x0004003bu, 0x0000000au, 0x0000000bu, 0x00000001u, 0x00050036u, 0x00000002u,
+   0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003du, 0x00000007u, 0x0000000cu,
+   0x0000000bu, 0x0003003eu, 0x00000009u, 0x0000000cu, 0x000100fdu, 0x00010038u,
+};
+
+static const uint32_t spv_fs_gpl_fc_discard[218] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000024u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+   0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+   0x0009000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00000016u, 0x00000018u,
+   0x0000001cu, 0x00030010u, 0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x00060005u, 0x00000009u, 0x465f6c67u, 0x43676172u, 0x64726f6fu,
+   0x00000000u, 0x00050005u, 0x00000016u, 0x5f74756fu, 0x6f6c6f63u, 0x00000072u, 0x00040005u, 0x00000018u,
+   0x61745f76u, 0x00000067u, 0x00040005u, 0x0000001cu, 0x6f635f76u, 0x0000006cu, 0x00040047u, 0x00000009u,
+   0x0000000bu, 0x0000000fu, 0x00040047u, 0x00000016u, 0x0000001eu, 0x00000000u, 0x00030047u, 0x00000018u,
+   0x0000000eu, 0x00040047u, 0x00000018u, 0x0000001eu, 0x00000001u, 0x00040047u, 0x0000001cu, 0x0000001eu,
+   0x00000002u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
+   0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000001u,
+   0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000001u, 0x00040015u, 0x0000000au, 0x00000020u,
+   0x00000000u, 0x0004002bu, 0x0000000au, 0x0000000bu, 0x00000000u, 0x00040020u, 0x0000000cu, 0x00000001u,
+   0x00000006u, 0x0004002bu, 0x00000006u, 0x0000000fu, 0x42000000u, 0x00020014u, 0x00000010u, 0x00040020u,
+   0x00000015u, 0x00000003u, 0x00000007u, 0x0004003bu, 0x00000015u, 0x00000016u, 0x00000003u, 0x00040020u,
+   0x00000017u, 0x00000001u, 0x0000000au, 0x0004003bu, 0x00000017u, 0x00000018u, 0x00000001u, 0x0004002bu,
+   0x0000000au, 0x0000001au, 0x00000007u, 0x0004003bu, 0x00000008u, 0x0000001cu, 0x00000001u, 0x0004002bu,
+   0x00000006u, 0x0000001eu, 0x3f800000u, 0x0004002bu, 0x00000006u, 0x0000001fu, 0x00000000u, 0x0007002cu,
+   0x00000007u, 0x00000020u, 0x0000001eu, 0x0000001fu, 0x0000001eu, 0x0000001eu, 0x00040017u, 0x00000021u,
+   0x00000010u, 0x00000004u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+   0x00000005u, 0x00050041u, 0x0000000cu, 0x0000000du, 0x00000009u, 0x0000000bu, 0x0004003du, 0x00000006u,
+   0x0000000eu, 0x0000000du, 0x000500b8u, 0x00000010u, 0x00000011u, 0x0000000eu, 0x0000000fu, 0x000300f7u,
+   0x00000013u, 0x00000000u, 0x000400fau, 0x00000011u, 0x00000012u, 0x00000013u, 0x000200f8u, 0x00000012u,
+   0x000100fcu, 0x000200f8u, 0x00000013u, 0x0004003du, 0x0000000au, 0x00000019u, 0x00000018u, 0x000500aau,
+   0x00000010u, 0x0000001bu, 0x00000019u, 0x0000001au, 0x0004003du, 0x00000007u, 0x0000001du, 0x0000001cu,
+   0x00070050u, 0x00000021u, 0x00000022u, 0x0000001bu, 0x0000001bu, 0x0000001bu, 0x0000001bu, 0x000600a9u,
+   0x00000007u, 0x00000023u, 0x00000022u, 0x0000001du, 0x00000020u, 0x0003003eu, 0x00000016u, 0x00000023u,
+   0x000100fdu, 0x00010038u,
+};
+
 static const uint32_t spv_vs_fullscreen_z[397] = {
    0x07230203u, 0x00010500u, 0x0008000bu, 0x00000037u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
@@ -1389,8 +1477,12 @@ main(int argc, char **argv)
    CHECK_TRUE(c.pdev != VK_NULL_HANDLE, "no PowerVR physical device found");
 
    /* 1. Probe physical device features, limits, properties & extensions. */
+   VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_feat = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+   };
    VkPhysicalDeviceVulkan14Features vk14 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
+      .pNext = &gpl_feat,
    };
    VkPhysicalDeviceVulkan13Features vk13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
@@ -1434,8 +1526,12 @@ main(int argc, char **argv)
    };
    p_GetPhysicalDeviceFeatures2(c.pdev, &f2);
 
+   VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gpl_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT,
+   };
    VkPhysicalDeviceVulkan14Properties props14 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES,
+      .pNext = &gpl_props,
    };
    VkPhysicalDevicePushDescriptorPropertiesKHR push_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR,
@@ -1463,6 +1559,12 @@ main(int argc, char **argv)
                  VK_VERSION_MINOR(p2.properties.apiVersion) >= 4U,
               "apiVersion >= 1.4");
    CHECK_TRUE(push_props.maxPushDescriptors == 32U, "maxPushDescriptors==32");
+   CHECK_TRUE(gpl_feat.graphicsPipelineLibrary == VK_TRUE,
+              "graphicsPipelineLibrary");
+   CHECK_TRUE(gpl_props.graphicsPipelineLibraryFastLinking == VK_TRUE,
+              "graphicsPipelineLibraryFastLinking");
+   CHECK_TRUE(gpl_props.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_FALSE,
+              "honest graphicsPipelineLibraryIndependentInterpolationDecoration==false");
    CHECK_TRUE(props14.maxPushDescriptors == 32U, "vk14.maxPushDescriptors==32");
    CHECK_TRUE(props14.maxCombinedImageSamplerDescriptorCount == 3U,
               "maxCombinedImageSamplerDescriptorCount==3");
@@ -1591,6 +1693,7 @@ main(int argc, char **argv)
       VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
       VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME,
       VK_KHR_MAINTENANCE_6_EXTENSION_NAME,
+      VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
       VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
       VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
       VK_EXT_4444_FORMATS_EXTENSION_NAME,
@@ -1599,6 +1702,7 @@ main(int argc, char **argv)
       VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
       VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
       VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
+      VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
       VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME,
       VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
       VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
@@ -1623,8 +1727,13 @@ main(int argc, char **argv)
       .drawIndirectFirstInstance = VK_TRUE,
       .robustBufferAccess = VK_TRUE,
    };
+   VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT en_gpl = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+      .graphicsPipelineLibrary = VK_TRUE,
+   };
    VkPhysicalDeviceDynamicRenderingLocalReadFeatures en_local_read = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES,
+      .pNext = &en_gpl,
       .dynamicRenderingLocalRead = VK_TRUE,
    };
    VkPhysicalDeviceMaintenance6Features en_maint6 = {
@@ -4387,7 +4496,511 @@ main(int argc, char **argv)
       printf("  PASS [Vulkan 1.3 + Push Descriptors (gfx/template/compute) + CacheControl/Feedback + PartiallyBound]\n");
    }
 
-   /* 12. Vulkan 1.4: VK_KHR_maintenance6 (VkBindMemoryStatus + BindDescriptorSets2/PushConstants2 +
+   /* 12. True Fast-Link VK_EXT_graphics_pipeline_library (DXVK 2.x path):
+    *   - Independent pipeline layouts (NULL set slot)
+    *   - 4-subset library creation + zero-recompile fast-link
+    *     (FAIL_ON_PIPELINE_COMPILE_REQUIRED -> VK_SUCCESS)
+    *   - Packed R8G8B8A8_UNORM Vertex Input Prolog + 0-byte identity fast path
+    *   - Re-linking SAME FS library with Opaque / Alpha-Blend / Const-Blend FOUTs
+    *   - Hardware PDS DOUTI non-contiguous varying + flat + gl_FragCoord.xy
+    *   - discard (OLCHK imm=3) + early library destruction lifetime safety
+    *   - LTO path + fast-link latency measurement
+    */
+   {
+      VkPipelineCacheCreateInfo gpl_pcci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      };
+      VkPipelineCache gpl_cache = VK_NULL_HANDLE;
+      CHECK_VK(c.CreatePipelineCache(c.dev, &gpl_pcci, NULL, &gpl_cache));
+
+      /* Independent-sets pipeline layout with a NULL set 0 slot. */
+      VkDescriptorSetLayoutBinding dummy_b = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      };
+      VkDescriptorSetLayoutCreateInfo gpl_dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &dummy_b,
+      };
+      VkDescriptorSetLayout gpl_dsl = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateDescriptorSetLayout(c.dev, &gpl_dsl_ci, NULL, &gpl_dsl));
+
+      VkDescriptorSetLayout ind_sets[2] = { VK_NULL_HANDLE, gpl_dsl };
+      VkPipelineLayoutCreateInfo ind_pl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT,
+         .setLayoutCount = 2,
+         .pSetLayouts = ind_sets,
+      };
+      VkPipelineLayout gpl_ind_layout = VK_NULL_HANDLE;
+      CHECK_VK(c.CreatePipelineLayout(c.dev, &ind_pl_ci, NULL, &gpl_ind_layout));
+
+      VkShaderModule vs_gpl = create_sm(&c, spv_vs_gpl_remap,
+                                        sizeof(spv_vs_gpl_remap) / 4U);
+      VkShaderModule fs_gpl = create_sm(&c, spv_fs_gpl_remap,
+                                        sizeof(spv_fs_gpl_remap) / 4U);
+      VkShaderModule fs_gpl_disc = create_sm(&c, spv_fs_gpl_fc_discard,
+                                             sizeof(spv_fs_gpl_fc_discard) / 4U);
+
+      /* VI library 1: packed R8G8B8A8_UNORM color (triggers Vertex Input Prolog). */
+      VkVertexInputBindingDescription vi_packed_b = {
+         .binding = 0, .stride = 12, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+      };
+      VkVertexInputAttributeDescription vi_packed_a[2] = {
+         { .location = 0, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 0 },
+         { .location = 1, .binding = 0, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 8 },
+      };
+      VkPipelineVertexInputStateCreateInfo vi_packed = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         .vertexBindingDescriptionCount = 1,
+         .pVertexBindingDescriptions = &vi_packed_b,
+         .vertexAttributeDescriptionCount = 2,
+         .pVertexAttributeDescriptions = vi_packed_a,
+      };
+      VkPipelineInputAssemblyStateCreateInfo ia_tri = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      };
+      VkGraphicsPipelineLibraryCreateInfoEXT lib_vi_info = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+         .flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,
+      };
+      VkGraphicsPipelineCreateInfo vi_packed_ci = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &lib_vi_info,
+         .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+                  VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
+         .pVertexInputState = &vi_packed,
+         .pInputAssemblyState = &ia_tri,
+      };
+      VkPipeline lib_vi_packed = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &vi_packed_ci,
+                                         NULL, &lib_vi_packed));
+
+      /* VI library 2: identity R32G32 + R32G32B32A32 (0-byte prolog fast path). */
+      VkVertexInputBindingDescription vi_id_b = {
+         .binding = 0, .stride = 24, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+      };
+      VkVertexInputAttributeDescription vi_id_a[2] = {
+         { .location = 0, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 0 },
+         { .location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 8 },
+      };
+      VkPipelineVertexInputStateCreateInfo vi_id = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         .vertexBindingDescriptionCount = 1,
+         .pVertexBindingDescriptions = &vi_id_b,
+         .vertexAttributeDescriptionCount = 2,
+         .pVertexAttributeDescriptions = vi_id_a,
+      };
+      VkGraphicsPipelineCreateInfo vi_id_ci = vi_packed_ci;
+      vi_id_ci.pVertexInputState = &vi_id;
+      VkPipeline lib_vi_id = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &vi_id_ci,
+                                         NULL, &lib_vi_id));
+
+      /* PRE_RAST library: VS with unused loc 0, flat loc 1, smooth loc 2. */
+      VkPipelineShaderStageCreateInfo vs_st = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vs_gpl,
+         .pName = "main",
+      };
+      VkViewport gpl_vp = { 0.0f, 0.0f, (float)rt.w, (float)rt.h, 0.0f, 1.0f };
+      VkRect2D gpl_sc = { { 0, 0 }, { rt.w, rt.h } };
+      VkPipelineViewportStateCreateInfo gpl_vps = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1, .pViewports = &gpl_vp,
+         .scissorCount = 1, .pScissors = &gpl_sc,
+      };
+      VkPipelineRasterizationStateCreateInfo gpl_rs = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .polygonMode = VK_POLYGON_MODE_FILL,
+         .cullMode = VK_CULL_MODE_NONE,
+         .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+         .lineWidth = 1.0f,
+      };
+      VkGraphicsPipelineLibraryCreateInfoEXT lib_pr_info = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+         .flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,
+      };
+      VkGraphicsPipelineCreateInfo pr_ci = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &lib_pr_info,
+         .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+                  VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
+         .stageCount = 1,
+         .pStages = &vs_st,
+         .pViewportState = &gpl_vps,
+         .pRasterizationState = &gpl_rs,
+         .layout = gpl_ind_layout,
+         .renderPass = rt.rp,
+         .subpass = 0,
+      };
+      VkPipeline lib_pr = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &pr_ci,
+                                         NULL, &lib_pr));
+
+      /* FS library 1: reads loc 2 only. */
+      VkPipelineShaderStageCreateInfo fs_st = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = fs_gpl,
+         .pName = "main",
+      };
+      VkPipelineMultisampleStateCreateInfo gpl_ms = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      };
+      VkPipelineDepthStencilStateCreateInfo gpl_ds = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      };
+      VkGraphicsPipelineLibraryCreateInfoEXT lib_fs_info = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+         .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,
+      };
+      VkGraphicsPipelineCreateInfo fs_ci = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &lib_fs_info,
+         .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+                  VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
+         .stageCount = 1,
+         .pStages = &fs_st,
+         .pMultisampleState = &gpl_ms,
+         .pDepthStencilState = &gpl_ds,
+         .layout = gpl_ind_layout,
+         .renderPass = rt.rp,
+         .subpass = 0,
+      };
+      VkPipeline lib_fs = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &fs_ci,
+                                         NULL, &lib_fs));
+
+      /* FS library 2: gl_FragCoord.x < 32 discard + flat v_tag + smooth v_col. */
+      VkPipelineShaderStageCreateInfo fs_disc_st = fs_st;
+      fs_disc_st.module = fs_gpl_disc;
+      VkGraphicsPipelineCreateInfo fs_disc_ci = fs_ci;
+      fs_disc_ci.pStages = &fs_disc_st;
+      VkPipeline lib_fs_disc = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &fs_disc_ci,
+                                         NULL, &lib_fs_disc));
+
+      /* FOUT library 1: Opaque R8G8B8A8_UNORM. */
+      VkPipelineColorBlendAttachmentState cb_opaque = {
+         .blendEnable = VK_FALSE,
+         .colorWriteMask = 0xf,
+      };
+      VkPipelineColorBlendStateCreateInfo cbs_opaque = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1,
+         .pAttachments = &cb_opaque,
+      };
+      VkGraphicsPipelineLibraryCreateInfoEXT lib_fout_info = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+         .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT,
+      };
+      VkGraphicsPipelineCreateInfo fout_opaque_ci = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &lib_fout_info,
+         .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+                  VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
+         .pMultisampleState = &gpl_ms,
+         .pColorBlendState = &cbs_opaque,
+         .renderPass = rt.rp,
+         .subpass = 0,
+      };
+      VkPipeline lib_fout_opaque = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &fout_opaque_ci,
+                                         NULL, &lib_fout_opaque));
+
+      /* FOUT library 2: Alpha blend (SRC_ALPHA / ONE_MINUS_SRC_ALPHA). */
+      VkPipelineColorBlendAttachmentState cb_alpha = {
+         .blendEnable = VK_TRUE,
+         .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+         .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+         .colorBlendOp = VK_BLEND_OP_ADD,
+         .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+         .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+         .alphaBlendOp = VK_BLEND_OP_ADD,
+         .colorWriteMask = 0xf,
+      };
+      VkPipelineColorBlendStateCreateInfo cbs_alpha = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1,
+         .pAttachments = &cb_alpha,
+      };
+      VkGraphicsPipelineCreateInfo fout_alpha_ci = fout_opaque_ci;
+      fout_alpha_ci.pColorBlendState = &cbs_alpha;
+      VkPipeline lib_fout_alpha = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &fout_alpha_ci,
+                                         NULL, &lib_fout_alpha));
+
+      /* FOUT library 3: Constant-color blend (0.5). */
+      VkPipelineColorBlendAttachmentState cb_const = {
+         .blendEnable = VK_TRUE,
+         .srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR,
+         .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+         .colorBlendOp = VK_BLEND_OP_ADD,
+         .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+         .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+         .alphaBlendOp = VK_BLEND_OP_ADD,
+         .colorWriteMask = 0xf,
+      };
+      VkPipelineColorBlendStateCreateInfo cbs_const = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1,
+         .pAttachments = &cb_const,
+         .blendConstants = { 0.5f, 0.5f, 0.5f, 1.0f },
+      };
+      VkGraphicsPipelineCreateInfo fout_const_ci = fout_opaque_ci;
+      fout_const_ci.pColorBlendState = &cbs_const;
+      VkPipeline lib_fout_const = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &fout_const_ci,
+                                         NULL, &lib_fout_const));
+
+      /* Link pipelines using True Fast-Link (FAIL_ON_PIPELINE_COMPILE_REQUIRED
+       * MUST return VK_SUCCESS, proving zero VS/FS recompilation!).
+       */
+      VkPipeline libs_opaque[4] = { lib_vi_packed, lib_pr, lib_fs, lib_fout_opaque };
+      VkPipelineLibraryCreateInfoKHR link_info = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+         .libraryCount = 4,
+         .pLibraries = libs_opaque,
+      };
+      VkGraphicsPipelineCreateInfo link_ci = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &link_info,
+         .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+         .layout = gpl_ind_layout,
+      };
+      VkPipeline pipe_gpl_opaque = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &link_ci,
+                                         NULL, &pipe_gpl_opaque));
+
+      VkPipeline libs_alpha[4] = { lib_vi_packed, lib_pr, lib_fs, lib_fout_alpha };
+      link_info.pLibraries = libs_alpha;
+      VkPipeline pipe_gpl_alpha = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &link_ci,
+                                         NULL, &pipe_gpl_alpha));
+
+      VkPipeline libs_const[4] = { lib_vi_packed, lib_pr, lib_fs, lib_fout_const };
+      link_info.pLibraries = libs_const;
+      VkPipeline pipe_gpl_const = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &link_ci,
+                                         NULL, &pipe_gpl_const));
+
+      VkPipeline libs_disc[4] = { lib_vi_id, lib_pr, lib_fs_disc, lib_fout_opaque };
+      link_info.pLibraries = libs_disc;
+      VkPipeline pipe_gpl_disc = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &link_ci,
+                                         NULL, &pipe_gpl_disc));
+
+      /* LTO link: FAIL_ON_PIPELINE_COMPILE_REQUIRED returns COMPILE_REQUIRED;
+       * without the flag, full LTO link succeeds.
+       */
+      VkGraphicsPipelineCreateInfo lto_ci = link_ci;
+      link_info.pLibraries = libs_opaque;
+      lto_ci.flags = VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT |
+                     VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+      VkPipeline pipe_gpl_lto_fail = VK_NULL_HANDLE;
+      VkResult lto_fail_res = c.CreateGraphicsPipelines(
+         c.dev, gpl_cache, 1, &lto_ci, NULL, &pipe_gpl_lto_fail);
+      CHECK_TRUE(lto_fail_res == VK_PIPELINE_COMPILE_REQUIRED &&
+                 pipe_gpl_lto_fail == VK_NULL_HANDLE,
+                 "LTO with FAIL_ON_PIPELINE_COMPILE_REQUIRED returns COMPILE_REQUIRED");
+
+      lto_ci.flags = VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
+      VkPipeline pipe_gpl_lto = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &lto_ci,
+                                         NULL, &pipe_gpl_lto));
+
+      /* Warm fast-link timing benchmark (10 iterations with cached prolog/epilog). */
+      struct timespec ts0, ts1;
+      clock_gettime(CLOCK_MONOTONIC, &ts0);
+      for (int it = 0; it < 10; it++) {
+         VkPipeline tmp_pipe = VK_NULL_HANDLE;
+         link_info.pLibraries = libs_alpha;
+         CHECK_VK(c.CreateGraphicsPipelines(c.dev, gpl_cache, 1, &link_ci,
+                                            NULL, &tmp_pipe));
+         c.DestroyPipeline(c.dev, tmp_pipe, NULL);
+      }
+      clock_gettime(CLOCK_MONOTONIC, &ts1);
+      double avg_link_us =
+         ((double)(ts1.tv_sec - ts0.tv_sec) * 1e6 +
+          (double)(ts1.tv_nsec - ts0.tv_nsec) * 1e-3) / 10.0;
+
+      /* Destroy ALL source libraries BEFORE drawing to prove lifetime independence. */
+      c.DestroyPipeline(c.dev, lib_vi_packed, NULL);
+      c.DestroyPipeline(c.dev, lib_vi_id, NULL);
+      c.DestroyPipeline(c.dev, lib_pr, NULL);
+      c.DestroyPipeline(c.dev, lib_fs, NULL);
+      c.DestroyPipeline(c.dev, lib_fs_disc, NULL);
+      c.DestroyPipeline(c.dev, lib_fout_opaque, NULL);
+      c.DestroyPipeline(c.dev, lib_fout_alpha, NULL);
+      c.DestroyPipeline(c.dev, lib_fout_const, NULL);
+
+      /* Upload packed VBO (R32G32 pos + R8G8B8A8_UNORM color) and identity VBO. */
+      struct gpl_vtx_packed { float x, y; uint8_t r, g, b, a; };
+      const struct gpl_vtx_packed packed_quad[6] = {
+         { -1.0f, -1.0f, 200, 100, 50, 255 },
+         {  1.0f, -1.0f, 200, 100, 50, 255 },
+         {  1.0f,  1.0f, 200, 100, 50, 255 },
+         { -1.0f, -1.0f, 200, 100, 50, 255 },
+         {  1.0f,  1.0f, 200, 100, 50, 255 },
+         { -1.0f,  1.0f, 200, 100, 50, 255 },
+      };
+      const struct gpl_vtx_packed packed_alpha_quad[6] = {
+         { -1.0f, -1.0f, 200, 160, 40, 128 },
+         {  1.0f, -1.0f, 200, 160, 40, 128 },
+         {  1.0f,  1.0f, 200, 160, 40, 128 },
+         { -1.0f, -1.0f, 200, 160, 40, 128 },
+         {  1.0f,  1.0f, 200, 160, 40, 128 },
+         { -1.0f,  1.0f, 200, 160, 40, 128 },
+      };
+      const struct gpl_vtx_packed packed_const_quad[6] = {
+         { -1.0f, -1.0f, 200, 200, 0, 255 },
+         {  1.0f, -1.0f, 200, 200, 0, 255 },
+         {  1.0f,  1.0f, 200, 200, 0, 255 },
+         { -1.0f, -1.0f, 200, 200, 0, 255 },
+         {  1.0f,  1.0f, 200, 200, 0, 255 },
+         { -1.0f,  1.0f, 200, 200, 0, 255 },
+      };
+      struct gpl_vtx_id { float x, y, r, g, b, a; };
+      const struct gpl_vtx_id id_quad[6] = {
+         { -1.0f, -1.0f, 0.2f, 0.8f, 0.4f, 1.0f },
+         {  1.0f, -1.0f, 0.2f, 0.8f, 0.4f, 1.0f },
+         {  1.0f,  1.0f, 0.2f, 0.8f, 0.4f, 1.0f },
+         { -1.0f, -1.0f, 0.2f, 0.8f, 0.4f, 1.0f },
+         {  1.0f,  1.0f, 0.2f, 0.8f, 0.4f, 1.0f },
+         { -1.0f,  1.0f, 0.2f, 0.8f, 0.4f, 1.0f },
+      };
+      VkBuffer vb_op, vb_al, vb_co, vb_id;
+      VkDeviceMemory vm_op, vm_al, vm_co, vm_id;
+      create_buf(&c, sizeof(packed_quad), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                 packed_quad, &vb_op, &vm_op);
+      create_buf(&c, sizeof(packed_alpha_quad), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                 packed_alpha_quad, &vb_al, &vm_al);
+      create_buf(&c, sizeof(packed_const_quad), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                 packed_const_quad, &vb_co, &vm_co);
+      create_buf(&c, sizeof(id_quad), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                 id_quad, &vb_id, &vm_id);
+      VkDeviceSize zero_off = 0;
+
+      /* Subtest GPL-1: Packed VI prolog + opaque FOUT + DOUTI remap. */
+      {
+         const float clr[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+         begin_cmd(&c);
+         begin_rp_clear(&c, &rt, clr, true);
+         c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_gpl_opaque);
+         c.CmdBindVertexBuffers(c.cmd, 0, 1, &vb_op, &zero_off);
+         c.CmdDraw(c.cmd, 6, 1, 0, 0);
+         c.CmdEndRenderPass(c.cmd);
+         copy_rt_to_readback(&c, &rt);
+         submit_wait(&c);
+         if (verify_pixels) {
+            const uint8_t exp[4] = { 200, 100, 50, 255 };
+            verify_rt_px(&c, &rt, 32, 32, exp, 2, "GPL-1 fast-link packed VI + opaque FOUT");
+         }
+      }
+
+      /* Subtest GPL-2a: Re-linked SAME FS with alpha-blend FOUT. */
+      {
+         const float clr[4] = { 40.0f / 255.0f, 80.0f / 255.0f, 120.0f / 255.0f, 1.0f };
+         begin_cmd(&c);
+         begin_rp_clear(&c, &rt, clr, true);
+         c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_gpl_alpha);
+         c.CmdBindVertexBuffers(c.cmd, 0, 1, &vb_al, &zero_off);
+         c.CmdDraw(c.cmd, 6, 1, 0, 0);
+         c.CmdEndRenderPass(c.cmd);
+         copy_rt_to_readback(&c, &rt);
+         submit_wait(&c);
+         if (verify_pixels) {
+            /* a=128/255 (~0.502): 200*a + 40*(1-a)=120, 160*a + 80*(1-a)=120, 40*a + 120*(1-a)=80 */
+            const uint8_t exp[4] = { 120, 120, 80, 128 };
+            verify_rt_px(&c, &rt, 32, 32, exp, 3, "GPL-2a fast-link alpha-blend FOUT");
+         }
+      }
+
+      /* Subtest GPL-2b: Re-linked SAME FS with constant-color blend FOUT (0.5). */
+      {
+         const float clr[4] = { 100.0f / 255.0f, 0.0f, 200.0f / 255.0f, 1.0f };
+         begin_cmd(&c);
+         begin_rp_clear(&c, &rt, clr, true);
+         c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_gpl_const);
+         c.CmdBindVertexBuffers(c.cmd, 0, 1, &vb_co, &zero_off);
+         c.CmdDraw(c.cmd, 6, 1, 0, 0);
+         c.CmdEndRenderPass(c.cmd);
+         copy_rt_to_readback(&c, &rt);
+         submit_wait(&c);
+         if (verify_pixels) {
+            const uint8_t exp[4] = { 150, 100, 100, 255 };
+            verify_rt_px(&c, &rt, 32, 32, exp, 3, "GPL-2b fast-link const-blend FOUT");
+         }
+      }
+
+      /* Subtest GPL-3: Identity 0-byte VI + gl_FragCoord.xy + flat v_tag + discard (OLCHK imm=3). */
+      {
+         const float clr[4] = { 10.0f / 255.0f, 20.0f / 255.0f, 30.0f / 255.0f, 1.0f };
+         begin_cmd(&c);
+         begin_rp_clear(&c, &rt, clr, true);
+         c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_gpl_disc);
+         c.CmdBindVertexBuffers(c.cmd, 0, 1, &vb_id, &zero_off);
+         c.CmdDraw(c.cmd, 6, 1, 0, 0);
+         c.CmdEndRenderPass(c.cmd);
+         copy_rt_to_readback(&c, &rt);
+         submit_wait(&c);
+         if (verify_pixels) {
+            const uint8_t exp_left[4] = { 10, 20, 30, 255 };
+            const uint8_t exp_right[4] = { 51, 204, 102, 255 };
+            verify_rt_px(&c, &rt, 16, 32, exp_left, 2, "GPL-3 gl_FragCoord.x<32 discard left");
+            verify_rt_px(&c, &rt, 48, 32, exp_right, 2, "GPL-3 flat v_tag + smooth v_col right");
+         }
+      }
+
+      /* Subtest GPL-4: Full LTO linked pipeline pixel proof. */
+      {
+         const float clr[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+         begin_cmd(&c);
+         begin_rp_clear(&c, &rt, clr, true);
+         c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_gpl_lto);
+         c.CmdBindVertexBuffers(c.cmd, 0, 1, &vb_op, &zero_off);
+         c.CmdDraw(c.cmd, 6, 1, 0, 0);
+         c.CmdEndRenderPass(c.cmd);
+         copy_rt_to_readback(&c, &rt);
+         submit_wait(&c);
+         if (verify_pixels) {
+            const uint8_t exp[4] = { 200, 100, 50, 255 };
+            verify_rt_px(&c, &rt, 32, 32, exp, 2, "GPL-4 LTO linked pipeline");
+         }
+      }
+
+      c.DestroyBuffer(c.dev, vb_id, NULL);
+      c.DestroyBuffer(c.dev, vb_co, NULL);
+      c.DestroyBuffer(c.dev, vb_al, NULL);
+      c.DestroyBuffer(c.dev, vb_op, NULL);
+      c.FreeMemory(c.dev, vm_id, NULL);
+      c.FreeMemory(c.dev, vm_co, NULL);
+      c.FreeMemory(c.dev, vm_al, NULL);
+      c.FreeMemory(c.dev, vm_op, NULL);
+      c.DestroyPipeline(c.dev, pipe_gpl_lto, NULL);
+      c.DestroyPipeline(c.dev, pipe_gpl_disc, NULL);
+      c.DestroyPipeline(c.dev, pipe_gpl_const, NULL);
+      c.DestroyPipeline(c.dev, pipe_gpl_alpha, NULL);
+      c.DestroyPipeline(c.dev, pipe_gpl_opaque, NULL);
+      c.DestroyShaderModule(c.dev, fs_gpl_disc, NULL);
+      c.DestroyShaderModule(c.dev, fs_gpl, NULL);
+      c.DestroyShaderModule(c.dev, vs_gpl, NULL);
+      c.DestroyPipelineLayout(c.dev, gpl_ind_layout, NULL);
+      c.DestroyDescriptorSetLayout(c.dev, gpl_dsl, NULL);
+      c.DestroyPipelineCache(c.dev, gpl_cache, NULL);
+
+      printf("  PASS [True Fast-Link GPL (prolog/epilogue/DOUTI/discard/LTO, avg_fast_link=%.1f us)]\n",
+             avg_link_us);
+   }
+
+   /* 13. Vulkan 1.4: VK_KHR_maintenance6 (VkBindMemoryStatus + BindDescriptorSets2/PushConstants2 +
     * null CmdBindIndexBuffer2) + VK_KHR_dynamic_rendering_local_read (VkRenderingAttachmentLocationInfo
     * location=1 remap + CmdSetRenderingAttachmentLocations/InputAttachmentIndices + BY_REGION barrier
     * tile flush + subpassLoad Red -> Yellow pixel proof). */

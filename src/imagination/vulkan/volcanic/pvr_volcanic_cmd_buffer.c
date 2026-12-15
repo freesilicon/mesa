@@ -5930,7 +5930,8 @@ static void pvr_volcanic_emit_dce_draw_common(
       .f32_flat = pipe ? pipe->graphics.vs_f32_flat : 0U,
       .f32_npc = pipe ? pipe->graphics.vs_f32_npc : 0U,
       .psprite_size_pres =
-         (pipe && topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && vs_vtxouts > 4U),
+         (pipe && topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
+          pipe->graphics.vs_has_psiz),
       .vpt_tgt_pres = pipe && pipe->graphics.vs_has_viewport,
       .render_tgt_pres = pipe && pipe->graphics.vs_has_layer,
       .rhw_pres = true,

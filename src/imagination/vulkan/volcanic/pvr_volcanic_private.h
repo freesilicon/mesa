@@ -35,6 +35,28 @@
 #define PVR_VOLCANIC_MAX_VERTEX_BINDINGS 16U
 #define PVR_VOLCANIC_MAX_VERTEX_ATTRIBS 16U
 #define PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS 8U
+#define PVR_VOLCANIC_MAX_GPL_VARYINGS 32U
+
+struct pvr_volcanic_gpl_vs_input {
+   bool used;
+   uint8_t vi_start;
+   uint8_t comps;     /* 1..4 */
+   uint8_t base_type; /* 0=float32, 1=int32, 2=uint32 */
+};
+
+struct pvr_volcanic_gpl_vs_output {
+   uint8_t slot;       /* gl_varying_slot */
+   uint8_t vtxout_off; /* offset after POS */
+   uint8_t comps;      /* 1..4 */
+   uint8_t interp;     /* enum glsl_interp_mode */
+};
+
+struct pvr_volcanic_gpl_fs_input {
+   uint8_t slot;      /* gl_varying_slot */
+   uint16_t cf_start; /* coefficient register start (multiple of 3) */
+   uint8_t comps;     /* 1..4 */
+   uint8_t interp;    /* enum glsl_interp_mode */
+};
 
 struct pvr_volcanic_compute_ctx {
    struct pvr_device *device;
@@ -166,6 +188,7 @@ struct pvr_volcanic_pipeline {
          bool has_static_scissor;
          uint32_t static_scissor_count;
          VkRect2D static_scissors[PVR_VOLCANIC_MAX_VIEWPORTS];
+         bool vs_has_psiz;
          bool vs_has_viewport;
          bool vs_has_layer;
          uint16_t vs_clip_cull_planes;
@@ -280,6 +303,50 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_binary_size;
          char *vs_nir_str;
          char *fs_nir_str;
+
+         /* VK_EXT_graphics_pipeline_library state */
+         bool is_library;
+         VkGraphicsPipelineLibraryFlagsEXT lib_flags;
+         BITSET_DECLARE(vi_dynamic_states, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+         BITSET_DECLARE(pre_rast_dynamic_states, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+         BITSET_DECLARE(fs_dynamic_states, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+         BITSET_DECLARE(fout_dynamic_states, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+         struct vk_pipeline_layout *vs_layout;
+         struct vk_pipeline_layout *fs_layout;
+
+         bool vs_gpl_decoupled;
+         bool vs_gpl_has_clip_xy;
+         uint8_t vs_gpl_clip_xy_off;
+         struct pvr_volcanic_gpl_vs_input vs_gpl_inputs[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
+         uint8_t vs_gpl_output_count;
+         struct pvr_volcanic_gpl_vs_output vs_gpl_outputs[PVR_VOLCANIC_MAX_GPL_VARYINGS];
+
+         bool fs_gpl_decoupled;
+         bool fs_gpl_has_outputs;
+         bool fs_gpl_olchk_emitted;
+         bool fs_gpl_uses_clip_xy;
+         uint16_t fs_gpl_clip_xy_cf;
+         uint8_t fs_gpl_abi_temps;
+         uint8_t fs_gpl_output_mask;
+         bool fs_gpl_dual_src;
+         uint8_t fs_gpl_output_comps[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+         uint8_t fs_gpl_output_types[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+         uint8_t fs_gpl_dual_src_comps;
+         uint8_t fs_gpl_dual_src_type;
+         uint8_t fs_gpl_input_count;
+         struct pvr_volcanic_gpl_fs_input fs_gpl_inputs[PVR_VOLCANIC_MAX_GPL_VARYINGS];
+
+         uint16_t fout_rasterization_samples;
+         bool fout_has_depth_stencil;
+         bool fout_single_sampled_pass;
+         nir_lower_blend_options fout_blend_opts;
+
+         uint8_t *lto_vs_nir_blob;
+         size_t lto_vs_nir_size;
+         bool lto_vs_robust;
+         uint8_t *lto_fs_nir_blob;
+         size_t lto_fs_nir_size;
+         bool lto_fs_robust;
       } graphics;
    };
 };
@@ -288,7 +355,6 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_pipeline,
                                base,
                                VkPipeline,
                                VK_OBJECT_TYPE_PIPELINE)
-
 
 struct pvr_rt_dataset;
 

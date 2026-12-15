@@ -1069,6 +1069,56 @@ void pvr_volcanic_emit_coeff_pds(
    prog_out->temps_used = 0U;
 }
 
+void pvr_volcanic_emit_coeff_pds_mapped(
+   const struct pvr_volcanic_coeff_pds_mapped_info *info,
+   struct pvr_volcanic_compute_pds_prog *prog_out)
+{
+   memset(prog_out, 0, sizeof(*prog_out));
+
+   uint64_t qws[ARRAY_SIZE(prog_out->code)] = { 0 };
+   uint32_t num_qws = 0U;
+   uint32_t dest_cf = 0U;
+   const unsigned gouraud = VOLCANIC_PDSINST_DOUTI_SHADEMODEL_GOURUAD;
+
+   if (info->emit_z)
+      qws[num_qws++] = pvr_volcanic_pack_douti_qw(dest_cf++, 1U, 1U, false, gouraud);
+   if (info->emit_w)
+      qws[num_qws++] = pvr_volcanic_pack_douti_qw(dest_cf++, 0U, 1U, false, gouraud);
+
+   for (uint32_t i = 0U; i < info->entry_count; i++) {
+      const struct pvr_volcanic_coeff_map_entry *e = &info->entries[i];
+      if (!e->count)
+         continue;
+      const unsigned shade = e->flat ? info->flat_vertex : gouraud;
+      uint32_t dst = e->dest_cf_set;
+      uint32_t src = e->src_slot;
+      uint32_t rem = e->count;
+      while (rem > 0U) {
+         const uint32_t chunk = MIN2(4U, rem);
+         assert(num_qws < ARRAY_SIZE(qws));
+         qws[num_qws++] =
+            pvr_volcanic_pack_douti_qw(dst, src, chunk, e->persp, shade);
+         dst += chunk;
+         src += chunk;
+         rem -= chunk;
+      }
+   }
+
+   if (num_qws == 0U)
+      return;
+
+   qws[num_qws - 1U] |= UINT64_C(1) << 63;
+   for (uint32_t q = 0U; q < num_qws; q++) {
+      prog_out->data[q * 2U + 0U] = (uint32_t)(qws[q] & 0xffffffffU);
+      prog_out->data[q * 2U + 1U] = (uint32_t)(qws[q] >> 32);
+      prog_out->code[q] =
+         pvr_volcanic_pack_pds_inst_douti(false, q + 1U == num_qws, q, q);
+   }
+   prog_out->code_size_dw = num_qws;
+   prog_out->data_size_dw = (num_qws * 2U + 3U) & ~3U;
+   prog_out->temps_used = 0U;
+}
+
 void pvr_volcanic_emit_sh_dma_pds(pvr_dev_addr_t sh_buf_va,
                                  uint32_t total_dwords,
                                  struct pvr_volcanic_compute_pds_prog *prog_out)

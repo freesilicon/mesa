@@ -2036,6 +2036,46 @@ int main(void)
                  "CSF4 USC flush kernel9 packs 1x1x1 workgroup");
    }
 
+   /* GPL Fast-Link mapped PDS DOUTI varying linker. */
+   {
+      struct pvr_volcanic_coeff_pds_mapped_info map = {
+         .emit_z = true,
+         .emit_w = true,
+         .flat_vertex = 0U,
+         .entry_count = 3U,
+         .entries = {
+            /* location=2 vec4 smooth mapped from VS slot 7 -> FS cf_set 2 */
+            { .dest_cf_set = 2U, .src_slot = 7U, .count = 4U, .persp = true, .flat = false },
+            /* location=1 scalar flat mapped from VS slot 6 -> FS cf_set 6 */
+            { .dest_cf_set = 6U, .src_slot = 6U, .count = 1U, .persp = false, .flat = true },
+            /* 6-component span splits cleanly into 4 + 2 DOUTI instructions */
+            { .dest_cf_set = 7U, .src_slot = 12U, .count = 6U, .persp = true, .flat = false },
+         },
+      };
+      struct pvr_volcanic_compute_pds_prog prog = { 0 };
+      pvr_volcanic_emit_coeff_pds_mapped(&map, &prog);
+      /* 1(Z) + 1(W) + 1(4-comp) + 1(1-comp) + 2(4+2 split) = 6 DOUTI insts */
+      test_check(prog.code_size_dw == 6U,
+                 "mapped DOUTI emits expected instruction count");
+      test_check(prog.data_size_dw == 12U,
+                 "mapped DOUTI pads data size to 4-dword chunk");
+      const uint64_t last_qw =
+         (uint64_t)prog.data[10] | ((uint64_t)prog.data[11] << 32);
+      const uint64_t prev_qw =
+         (uint64_t)prog.data[8] | ((uint64_t)prog.data[9] << 32);
+      test_check((last_qw & (UINT64_C(1) << 63)) != 0ULL &&
+                 (prev_qw & (UINT64_C(1) << 63)) == 0ULL,
+                 "mapped DOUTI sets end bit only on final quadword");
+      test_check((prog.code[5] & (1U << 26)) != 0U &&
+                 (prog.code[4] & (1U << 26)) == 0U,
+                 "mapped DOUTI sets PDS end flag only on final instruction");
+
+      struct pvr_volcanic_coeff_pds_mapped_info empty_map = { 0 };
+      pvr_volcanic_emit_coeff_pds_mapped(&empty_map, &prog);
+      test_check(prog.code_size_dw == 0U && prog.data_size_dw == 0U,
+                 "empty mapped DOUTI emits zero instructions");
+   }
+
    printf("PASS: pvr_volcanic_csbgen (CDM/DCE/PPP/CR/SOFT_RESET/ZLSv2/KMD_STREAM/TEXSTATE/PBESTATE/IPF)\n");
    return 0;
 }
