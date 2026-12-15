@@ -317,7 +317,7 @@ static bool lower_pfo_store(nir_builder *b,
                             struct pfo_state *state)
 {
    /* Skip stores we've already processed. */
-   if (is_processed(intr)) {
+   if (is_processed(intr) || state->fs->gpl_defer_epilogue) {
       util_dynarray_append(&state->stores, intr);
       return false;
    }

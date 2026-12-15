@@ -1165,26 +1165,27 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       return false;
    }
    if (!allocated || force_spill) {
-      if (ctx->state < PCO_RA_CTX_STATE_SPILLING && !ctx->temp_alloc_offset) {
+      if (ctx->state < PCO_RA_CTX_STATE_SPILLING) {
+         const unsigned spill_base = ctx->temp_alloc_offset;
          assert(ctx->allocable_temps > PCO_SPILL_RESERVED_TEMPS);
 
-         ctx->spill_inst_addr_comps[0] = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
-         ctx->spill_inst_addr_comps[1] = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+         ctx->spill_inst_addr_comps[0] = pco_ref_hwreg(spill_base + 0, PCO_REG_CLASS_TEMP);
+         ctx->spill_inst_addr_comps[1] = pco_ref_hwreg(spill_base + 1, PCO_REG_CLASS_TEMP);
 
-         ctx->spill_addr_comps[0] = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
-         ctx->spill_addr_comps[1] = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+         ctx->spill_addr_comps[0] = pco_ref_hwreg(spill_base + 2, PCO_REG_CLASS_TEMP);
+         ctx->spill_addr_comps[1] = pco_ref_hwreg(spill_base + 3, PCO_REG_CLASS_TEMP);
 
-         ctx->spill_data = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
-         ctx->spill_off = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+         ctx->spill_data = pco_ref_hwreg(spill_base + 4, PCO_REG_CLASS_TEMP);
+         ctx->spill_off = pco_ref_hwreg(spill_base + 5, PCO_REG_CLASS_TEMP);
          for (unsigned s = 0; s < PCO_SPILL_MAX_SRC_REGS; ++s) {
-            ctx->spill_src_data[s] = pco_ref_hwreg(6U + s, PCO_REG_CLASS_TEMP);
+            ctx->spill_src_data[s] = pco_ref_hwreg(spill_base + 6U + s, PCO_REG_CLASS_TEMP);
          }
 
-         ctx->spill_addr = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 2);
-         ctx->spill_addr_data = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 3);
+         ctx->spill_addr = pco_ref_hwreg_vec(spill_base + 2, PCO_REG_CLASS_TEMP, 2);
+         ctx->spill_addr_data = pco_ref_hwreg_vec(spill_base + 2, PCO_REG_CLASS_TEMP, 3);
 
          ctx->allocable_temps -= PCO_SPILL_RESERVED_TEMPS;
-         ctx->temp_alloc_offset = PCO_SPILL_RESERVED_TEMPS;
+         ctx->temp_alloc_offset += PCO_SPILL_RESERVED_TEMPS;
 
          setup_spill_base(func->parent_shader, ctx->spill_inst_addr_comps);
          ctx->state = PCO_RA_CTX_STATE_SPILLING;
@@ -1802,38 +1803,48 @@ bool pco_ra(pco_shader *shader)
       assert(!preamble->vtxins);
    }
 
+   const unsigned reserved_temps = shader->data.volcanic.reserved_temps;
+   assert(max_temps > reserved_temps + PCO_SPILL_RESERVED_TEMPS);
+   const unsigned avail_max_temps = max_temps - reserved_temps;
+   const unsigned avail_opt_temps =
+      opt_temps > reserved_temps ? (opt_temps - reserved_temps) : MIN2(avail_max_temps, 16U);
+
    /* Perform register allocation for each function. */
    pco_foreach_func_in_shader (func, shader) {
       /* Skip preamble, has its own temps. */
       if (func->type == PCO_FUNC_TYPE_PREAMBLE)
          continue;
 
+      ctx.temp_alloc_offset = reserved_temps;
       ctx.state = PCO_RA_CTX_STATE_OPTIMAL;
-      ctx.allocable_temps = opt_temps;
+      ctx.allocable_temps = avail_opt_temps;
       if (alloc_max) {
          ctx.state = PCO_RA_CTX_STATE_MAXIMUM;
-         ctx.allocable_temps = max_temps;
+         ctx.allocable_temps = avail_max_temps;
       }
       progress |= preproc_vecs(func);
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
          progress |= pco_ra_func(func, &ctx);
          if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
             unsigned limit = shader->data.volcanic.temp_limit;
-            if (ctx.allocable_temps < limit && limit < max_temps) {
+            unsigned avail_limit =
+               limit > reserved_temps ? (limit - reserved_temps) : 0U;
+            if (ctx.allocable_temps < avail_limit && avail_limit < avail_max_temps) {
                /* Leave room for encoder scratch when the live ranges fit.
                 * Retry up to the limit before using the full register file.
                 */
-               ctx.allocable_temps = MAX2(ctx.allocable_temps + 1, limit - 2);
+               ctx.allocable_temps = MAX2(ctx.allocable_temps + 1, avail_limit - 2);
                continue;
             }
             /* Fallback to maximum temp allocation in case optimal allocation
              * fails
              */
-            ctx.allocable_temps = max_temps;
+            ctx.allocable_temps = avail_max_temps;
             ctx.state = PCO_RA_CTX_STATE_MAXIMUM;
          }
       }
-      shader->data.common.temps = MAX2(shader->data.common.temps, func->temps);
+      shader->data.common.temps =
+         MAX2(shader->data.common.temps, MAX2(func->temps, reserved_temps));
       shader->data.common.vtxins =
          MAX2(shader->data.common.vtxins, func->vtxins);
    }

@@ -263,7 +263,9 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
       return false;
 
    if (pco_ref_is_reg(*pdest_from) &&
-       pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_PIXOUT) {
+       (pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_PIXOUT ||
+        pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_VTXIN ||
+        pco_ref_get_reg_class(*pdest_from) == PCO_REG_CLASS_TEMP)) {
       return false;
 
       bool has_isp_fb = false;
@@ -539,7 +541,11 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
     */
 
    if (pco_ref_is_reg(*from) &&
-       pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT) {
+       (pco_ref_get_reg_class(*from) == PCO_REG_CLASS_PIXOUT ||
+        pco_ref_get_reg_class(*from) == PCO_REG_CLASS_TEMP ||
+        (to_instr->parent_func->parent_shader->stage == MESA_SHADER_VERTEX &&
+         to_instr->parent_func->parent_shader->data.vs.gpl_prolog &&
+         pco_ref_get_reg_class(*from) == PCO_REG_CLASS_VTXIN))) {
       return false;
    }
 

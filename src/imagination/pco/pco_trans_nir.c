@@ -295,6 +295,12 @@ trans_store_output_vs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
    const pco_range *range = &tctx->shader->data.vs.varyings[location];
    assert(component + chans <= range->count);
 
+   if (tctx->shader->data.vs.gpl_prolog) {
+      pco_ref dst =
+         pco_ref_hwreg_vec(range->start + component, PCO_REG_CLASS_VTXIN, chans);
+      return pco_mov(&tctx->b, dst, src, .rpt = chans);
+   }
+
    pco_ref vtxout_addr = pco_ref_val8(range->start + component);
    return pco_uvsw_write(&tctx->b, src, vtxout_addr, .rpt = chans);
 }
@@ -486,6 +492,16 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
    struct nir_io_semantics io_semantics = nir_intrinsic_io_semantics(intr);
    gl_varying_slot location = io_semantics.location;
 
+   if (fs_data->gpl_epilogue) {
+      assert(!interp);
+      assert(location < ARRAY_SIZE(fs_data->varyings));
+      const pco_range *range = &fs_data->varyings[location];
+      assert(component + chans <= range->count);
+      pco_ref src =
+         pco_ref_hwreg_vec(range->start + component, PCO_REG_CLASS_TEMP, chans);
+      return pco_mov(&tctx->b, dest, src, .rpt = chans);
+   }
+
    nir_variable *var = nir_find_variable_with_location(tctx->shader->nir,
                                                        nir_var_shader_in,
                                                        location);
@@ -646,6 +662,16 @@ trans_load_fs_coeffs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
    struct nir_io_semantics io_semantics = nir_intrinsic_io_semantics(intr);
    gl_varying_slot location = io_semantics.location;
 
+   if (fs_data->gpl_epilogue) {
+      assert(!interp);
+      assert(location < ARRAY_SIZE(fs_data->varyings));
+      const pco_range *range = &fs_data->varyings[location];
+      assert(component + chans <= range->count);
+      pco_ref src =
+         pco_ref_hwreg_vec(range->start + component, PCO_REG_CLASS_TEMP, chans);
+      return pco_mov(&tctx->b, dest, src, .rpt = chans);
+   }
+
    const unsigned coeff_set_size =
       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
          ? 3U : ROGUE_USC_COEFFICIENT_SET_SIZE;
@@ -707,7 +733,19 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
    ASSERTED const nir_src offset = intr->src[1];
    assert(nir_src_as_uint(offset) == 0);
 
-   gl_frag_result location = nir_intrinsic_io_semantics(intr).location;
+   struct nir_io_semantics io_semantics = nir_intrinsic_io_semantics(intr);
+   gl_frag_result location = io_semantics.location;
+
+   if (fs_data->gpl_defer_epilogue) {
+      const pco_range *range =
+         (location == FRAG_RESULT_DATA0 && io_semantics.dual_source_blend_index == 1U)
+            ? &fs_data->gpl_dual_src_output
+            : &fs_data->outputs[location];
+      assert(location < ARRAY_SIZE(fs_data->outputs));
+      assert(component < range->count);
+      pco_ref dest = pco_ref_hwreg(range->start + component, PCO_REG_CLASS_TEMP);
+      return pco_mov(&tctx->b, dest, src);
+   }
 
    assert(location < ARRAY_SIZE(fs_data->outputs));
    const pco_range *range = &fs_data->outputs[location];

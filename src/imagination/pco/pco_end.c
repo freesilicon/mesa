@@ -99,11 +99,17 @@ bool pco_end(pco_shader *shader)
    bool progress = false;
 
    pco_foreach_func_in_shader(func, shader) {
+      if (shader->data.volcanic.omit_ctrl_end &&
+          func->type == PCO_FUNC_TYPE_ENTRYPOINT) {
+         continue;
+      }
+
       pco_block *last_block = pco_func_last_block(func);
       pco_instr *last_instr = pco_last_instr(last_block);
 
       if (shader->stage == MESA_SHADER_VERTEX &&
-          func->type == PCO_FUNC_TYPE_ENTRYPOINT) {
+          func->type == PCO_FUNC_TYPE_ENTRYPOINT &&
+          !shader->data.vs.gpl_prolog) {
          progress |= pco_insert_uvsw_endtask(func, &last_instr);
       }
 
