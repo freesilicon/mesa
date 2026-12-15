@@ -284,7 +284,7 @@ static void pvr_physical_device_get_supported_features(
       .fullDrawIndexUint32 = true,
       .imageCubeArray = true,
       .independentBlend = true,
-      .geometryShader = false,
+      .geometryShader = is_volcanic,
       .tessellationShader = false,
       .sampleRateShading = true,
       .dualSrcBlend = is_volcanic,
@@ -799,11 +799,16 @@ static bool pvr_physical_device_get_properties(
 
       /* Geometry Shader Limits */
       /* Requires geometryShader */
-      .maxGeometryShaderInvocations = 0U,
-      .maxGeometryInputComponents = 0U,
-      .maxGeometryOutputComponents = 0U,
-      .maxGeometryOutputVertices = 0U,
-      .maxGeometryTotalOutputComponents = 0U,
+      .maxGeometryShaderInvocations =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 32U : 0U,
+      .maxGeometryInputComponents =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 64U : 0U,
+      .maxGeometryOutputComponents =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 64U : 0U,
+      .maxGeometryOutputVertices =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 256U : 0U,
+      .maxGeometryTotalOutputComponents =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 1024U : 0U,
 
       /* Fragment Shader Limits */
       .maxFragmentInputComponents = 64U,

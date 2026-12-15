@@ -4118,6 +4118,13 @@ static bool hoist_volcanic_shared_base(nir_shader *nir)
  * \param[in,out] nir NIR shader.
  * \param[in,out] data Shader data.
  */
+bool pco_lower_vertex_inputs(nir_shader *nir, pco_data *data)
+{
+   bool progress = false;
+   NIR_PASS(progress, nir, pco_nir_pvi, &data->vs);
+   return progress;
+}
+
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    bool internal = nir->info.internal;

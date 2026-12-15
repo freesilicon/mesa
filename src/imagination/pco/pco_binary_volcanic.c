@@ -6832,7 +6832,10 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
       }
       if (is_unpack && pco_instr_has_rpt(instr) && rpt > 0U && rpt < count)
          count = (uint16_t)rpt;
-      if (vc->shader->stage == MESA_SHADER_COMPUTE)
+      if (is_unpack && pco_ref_get_chans(instr->dest[0]) < count)
+         count = pco_ref_get_chans(instr->dest[0]);
+      if (vc->shader->stage == MESA_SHADER_COMPUTE &&
+          !(is_unpack && pco_ref_get_chans(instr->dest[0]) > 1U))
          count = 1;
       if (is_unpack && pck_fmt == PCO_PCK_FMT_S8888 && rpt == 4 &&
           pco_ref_get_chans(instr->dest[0]) == 4) {
