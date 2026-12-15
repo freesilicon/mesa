@@ -178,6 +178,8 @@ VkResult pvr_image_init(struct pvr_device *device,
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
 
 unsigned pvr_get_pbe_stride_align(const struct pvr_device_info *dev_info);
+unsigned pvr_get_image_stride_align(const struct pvr_device_info *dev_info,
+                                    VkFormat format);
 void pvr_image_setup_mip_levels(struct pvr_image *image);
 VkResult pvr_validate_explicit_linear_layout(
    const struct pvr_device *device,

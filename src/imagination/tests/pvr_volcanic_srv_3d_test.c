@@ -67,6 +67,7 @@ struct spy_state {
    uint32_t active_sync_prims;
    uint32_t active_dce_bos;
    uint32_t active_dce_vmas;
+   uint64_t last_dce_bo_size;
 
    /* Last PMR / reserve_map parameters */
    uint64_t last_pmr_size;
@@ -74,6 +75,7 @@ struct spy_state {
    uint64_t last_pmr_flags;
    void *last_map_heap;
    uint64_t last_map_flags;
+   uint64_t last_map_addr;
 
    /* Last free list create parameters */
    uint32_t last_fl_max;
@@ -223,6 +225,7 @@ VkResult pvr_srv_devmem_int_reserve_range_and_map_pmr(
    spy_record(SPY_EV_RESERVE_MAP);
    g_spy.last_map_heap = server_heap;
    g_spy.last_map_flags = flags;
+   g_spy.last_map_addr = addr.addr;
    g_spy.active_reservations++;
    *reservation_out = spy_alloc_handle();
    return VK_SUCCESS;
@@ -581,6 +584,7 @@ VkResult pvr_srv_winsys_buffer_create(struct pvr_winsys *ws,
    assert(bo != NULL);
    bo->base.ws = ws;
    bo->base.size = size;
+   g_spy.last_dce_bo_size = size;
    g_spy.active_dce_bos++;
    *bo_out = &bo->base;
    return VK_SUCCESS;
@@ -1016,6 +1020,7 @@ static void test_render_ctx_lifecycle(void)
    assert(pvr_srv_winsys_render_ctx_create(&srv_ws.base, &ci, &srv_ws.dev_info, &ctx) == VK_SUCCESS);
    assert(ctx != NULL);
    assert(g_spy.active_dce_bos == 1U && g_spy.active_dce_vmas == 1U);
+   assert(g_spy.last_dce_bo_size == 65536ULL);
    assert(g_spy.last_rctx_flags == RGX_CONTEXT_FLAG_DISABLESLR);
 
    struct pvr_volcanic_geom_cswitch_data geom_data;
@@ -1377,7 +1382,9 @@ static void test_unquiesced_and_negative_paths(void)
    struct pvr_winsys_free_list *local_fl = NULL;
    struct pvr_winsys_rt_dataset *rt = NULL;
 
-   /* Unquiesced RT dataset teardown skips kernel calls while releasing host VAs. */
+   /* Unquiesced RT dataset teardown skips kernel calls and retains live PM VAs
+    * so in-flight GPU work cannot collide with a recycled VA.
+    */
    spy_reset();
    init_mock_ws(&srv_ws, 25U, 3U, 6908880U, PVR_BVNC_PACK(70, 3, 2448, 1042),
                 16384U, true, false);
@@ -1400,12 +1407,23 @@ static void test_unquiesced_and_negative_paths(void)
                                                         &rt_ci,
                                                         &srv_ws.dev_info,
                                                         &rt) == VK_SUCCESS);
+   const uint64_t unquiesced_pm_va = g_spy.last_map_addr;
+   struct pvr_srv_winsys_heap *pm_heap =
+      (g_spy.last_map_heap == srv_ws.pm_only_heap.server_heap)
+         ? &srv_ws.pm_only_heap
+         : &srv_ws.pmmeta_protect_heap;
+   assert(unquiesced_pm_va != 0ULL);
    srv_ws.base.compute_teardown_unquiesced = true;
    g_spy.event_count = 0U;
    pvr_srv_render_target_dataset_destroy(rt);
    pvr_srv_winsys_free_list_destroy(local_fl);
    pvr_srv_winsys_free_list_destroy(global_fl);
    assert(g_spy.event_count == 0U);
+   /* Confirm the unquiesced PM VA was not returned to the allocator. */
+   const uint64_t probe_va =
+      util_vma_heap_alloc(&pm_heap->base.vma_heap, 4096U, 4096U);
+   assert(probe_va != 0ULL && probe_va != unquiesced_pm_va);
+   util_vma_heap_free(&pm_heap->base.vma_heap, probe_va, 4096U);
    finish_mock_ws(&srv_ws);
 
    /* Mid-destroy HWRT failure marks teardown unquiesced, skips sync_prim recycle & PM teardown. */

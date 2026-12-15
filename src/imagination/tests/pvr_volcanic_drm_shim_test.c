@@ -1280,13 +1280,19 @@ static void check_async_3d_slot_pipelining(
    LOAD_DEV(vkQueueWaitIdle);
    LOAD_DEV(vkFreeCommandBuffers);
 
-   /* Verify Volcanic render context allocated contiguous GEOM CSW PDS HALT state. */
+   /* Verify Volcanic render context allocated GEOM CSW SR save/resume + task1 state. */
    struct pvr_queue *pvr_q = pvr_queue_from_handle(queue);
    struct pvr_volcanic_render_ctx *rctx =
       (struct pvr_volcanic_render_ctx *)pvr_q->gfx_ctx;
    assert(rctx != NULL);
-   assert(rctx->csw_pds.pvr_bo != NULL);
-   assert(rctx->csw_pds.code_offset == rctx->csw_pds.data_offset + 16U);
+   assert(rctx->sr_state_bo != NULL);
+   assert(rctx->csw_noop_usc_bo != NULL);
+   assert(rctx->csw_noop_pds.pvr_bo != NULL);
+   for (unsigned i = 0U; i < 2U; i++) {
+      assert(rctx->csw_store_usc_bo[i] != NULL);
+      assert(rctx->csw_store_pds[i].pvr_bo != NULL);
+      assert(rctx->csw_resume_pds[i].pvr_bo != NULL);
+   }
 
    enum { NUM_ASYNC_CMDS = 6 };
    VkCommandBuffer cmds[NUM_ASYNC_CMDS + 1] = { VK_NULL_HANDLE };

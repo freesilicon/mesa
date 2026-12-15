@@ -78,17 +78,19 @@ pvr_volcanic_rt_dataset_is_idle(struct pvr_rt_dataset *rt_dataset)
 struct pvr_rt_dataset *
 pvr_volcanic_rt_cache_get(struct pvr_device *device,
                           uint32_t width,
-                          uint32_t height)
+                          uint32_t height,
+                          uint32_t samples,
+                          uint32_t layers)
 {
    struct pvr_volcanic_rt_cache_entry *cache =
       &device->volcanic_rt_cache.entries[0];
    struct pvr_rt_dataset *rt = NULL;
    struct pvr_rt_dataset *evicted = NULL;
-   const uint32_t samples = 1U;
-   const uint32_t layers = 1U;
 
    width = MAX2(width, 1U);
    height = MAX2(height, 1U);
+   samples = MAX2(samples, 1U);
+   layers = MAX2(layers, 1U);
 
    simple_mtx_lock(&device->volcanic_rt_cache.mtx);
    for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++) {
@@ -4112,8 +4114,12 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
    return n;
 }
 
-static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
-                                                 uint32_t out[static 32])
+static uint32_t
+pvr_volcanic_build_bgnd_load_usc(unsigned bytes,
+                                 enum pvr_pbe_accum_format accum_fmt,
+                                 unsigned accum_bytes,
+                                 bool raw,
+                                 uint32_t out[static 32])
 {
    uint32_t n = 0U;
    uint32_t w[4];
@@ -4123,10 +4129,10 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    out[n++] = 0x4301e1e0U;
    out[n++] = 0xd091a13aU;
 
-   const unsigned outputs = DIV_ROUND_UP(bytes, 4);
+   const unsigned outputs = DIV_ROUND_UP(accum_bytes, 4U);
 
    /* A U32-vector view yields one accumulator word per sample channel.
-    * Narrow normalized views need the four color channels for USC packing.
+    * Normalized and F16-accumulated views sample RGBA floats for USC packing.
     */
    len = pco_volcanic_encode_smp(&(struct pco_volcanic_smp){
       .cc = PCO_VOLCANIC_CC_EXEC_MASK,
@@ -4156,10 +4162,17 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
    out[n++] = 0x0000029cU;
    out[n++] = 0x80040000U;
 
+   unsigned pck_idx_addr = 59U;
+   unsigned channels = 4U;
+   if (!raw) {
+      pvr_volcanic_bgnd_load_pck_info(bytes,
+                                      accum_fmt,
+                                      &pck_idx_addr,
+                                      &channels);
+   }
+
    for (unsigned i = 0; i < outputs; ++i) {
       if (!raw) {
-         /* U8888 for narrow targets, U1616 for each pair in RGB16. */
-         unsigned channels = bytes == 6 ? 2 : 4;
          len = pco_volcanic_encode_mov(&(struct pco_volcanic_mov){
             .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
             .cc = PCO_VOLCANIC_CC_EXEC_MASK,
@@ -4171,7 +4184,7 @@ static uint32_t pvr_volcanic_build_bgnd_load_usc(unsigned bytes, bool raw,
             .src = pco_vreg(PCO_VOLCANIC_BANK_TEMP, i * channels),
             .bst_len = pco_vreg_none(),
             .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U),
-            .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, bytes == 6 ? 57U : 59U),
+            .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, pck_idx_addr),
             .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, channels),
          }, w);
          assert(len > 0U && n + len <= 32U);
@@ -4531,9 +4544,11 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
          pvr_rogue_get_pbe_accum_format(color0->vk.format);
       const unsigned accum_bytes =
          pvr_get_pbe_accum_format_size_in_bytes(color0->vk.format);
-      const bool raw = bytes >= 8 ||
-                       (bytes == 4 && accum_bytes == 4 &&
-                        accum_fmt != PVR_PBE_ACCUM_FORMAT_U8);
+      const bool raw =
+         bytes == accum_bytes &&
+         (bytes == 4U || bytes == 8U || bytes == 12U || bytes == 16U) &&
+         accum_fmt != PVR_PBE_ACCUM_FORMAT_U8 &&
+         accum_fmt != PVR_PBE_ACCUM_FORMAT_S8;
       if (raw || bytes == 6) {
          /* Fetch the stored accumulator bits directly. RGB16 needs a
           * three-channel fetch to preserve the six-byte texel stride.
@@ -4587,7 +4602,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
                                             &tex_data_offset,
                                             &tex_code_offset)) {
                sub_cmd->bgnd_usc_dwords = pvr_volcanic_build_bgnd_load_usc(
-                  bytes, raw, sub_cmd->bgnd_usc_words);
+                  bytes, accum_fmt, accum_bytes, raw, sub_cmd->bgnd_usc_words);
                pvr_dev_addr_t bgnd_usc_addr = PVR_DEV_ADDR_INVALID;
                if (pvr_volcanic_cmd_upload_usc(
                       cmd_buffer,
@@ -6252,8 +6267,10 @@ static void pvr_volcanic_emit_dce_draw_common(
          .stage_aux_flag = false,
          .present = false,
          .vertex_output_stride = 1U,
-         .usc_common_size = DIV_ROUND_UP(PVR_DW_TO_BYTES(pipe->graphics.vs_usc_shareds),
-                                         VOLCANIC_DCE_SHADER_STATE1_USC_COMMON_SIZE_UNIT_SIZE),
+         .usc_common_size = MAX2(
+            DIV_ROUND_UP(PVR_DW_TO_BYTES(pipe->graphics.vs_usc_shareds),
+                         VOLCANIC_DCE_SHADER_STATE1_USC_COMMON_SIZE_UNIT_SIZE),
+            2U),
          .pds_data_size = DIV_ROUND_UP(vs_sh_pds.data_size_dw, 4U),
          .pds_temp_size = 0U,
          .pds_code_addr = vs_sh_code,
@@ -6542,6 +6559,7 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    const bool twiddled = ds_img->memlayout != PVR_MEMLAYOUT_LINEAR;
    const uint32_t stride_pixels =
       twiddled ? 0U : (uint32_t)(ds_layout.rowPitch / bpp);
+   assert(twiddled || (stride_pixels > 0U && (stride_pixels % 8U) == 0U));
 
    const struct pvr_volcanic_zls_v2_info zls_info = {
       .zformat = zformat,
@@ -6578,6 +6596,22 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
       sub_cmd->isp_stencil_load_store_base = ds_addr;
       sub_cmd->sls_stride = (uint32_t)ds_layout.arrayPitch;
    }
+}
+
+static void pvr_volcanic_sub_cmd_mark_external_write(
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   const struct pvr_image_view *iview)
+{
+   if (!sub_cmd || !iview)
+      return;
+
+   const struct pvr_image *img = pvr_image_view_get_image(iview);
+   if (!img || !img->vma || !img->vma->bo)
+      return;
+
+   struct pvr_winsys_bo *bo = img->vma->bo;
+   if (bo->is_imported || bo->is_exported)
+      sub_cmd->writes_external_bo = true;
 }
 
 static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
@@ -6629,8 +6663,10 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
          if (has_later_color_subpass)
             break;
       }
-      if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE || has_later_color_subpass)
+      if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE || has_later_color_subpass) {
          sub->color_store_mask |= BITFIELD_BIT(i);
+         pvr_volcanic_sub_cmd_mark_external_write(sub, state->view);
+      }
       if (i == 0)
          color0 = state->view;
    }
@@ -6683,6 +6719,8 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
          sub->has_stencil_buffer && !sub->stencil_load && !sub->stencil_clear &&
          !sub->stencil_store && ds->stencil_load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
    }
+   if (sub->depth_store || sub->stencil_store)
+      pvr_volcanic_sub_cmd_mark_external_write(sub, ds_view);
    pvr_volcanic_setup_sub_cmd_zls(sub, ds_view);
    if (fb->rt_dataset)
       p_atomic_inc(&fb->rt_dataset->ref_count);
@@ -6805,8 +6843,13 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
             sub_cmd->color_clear_mask |= (1U << i);
          else if (att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
             sub_cmd->color_load_mask |= (1U << i);
-         if (att->storeOp == VK_ATTACHMENT_STORE_OP_STORE)
+         if (att->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
             sub_cmd->color_store_mask |= (1U << i);
+            if (att->imageView != VK_NULL_HANDLE) {
+               VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
+               pvr_volcanic_sub_cmd_mark_external_write(sub_cmd, iv);
+            }
+         }
       }
       sub_cmd->pout_dwords = pout_dwords;
       sub_cmd->usc_pixel_output_ctrl =
@@ -6859,6 +6902,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       }
       if (ds_iview)
          sub_cmd->ds_format = ds_iview->vk.format;
+      if (sub_cmd->depth_store || sub_cmd->stencil_store)
+         pvr_volcanic_sub_cmd_mark_external_write(sub_cmd, ds_iview);
       pvr_volcanic_setup_sub_cmd_zls(sub_cmd, ds_iview);
 
       const struct pvr_image_view *color0_iview = NULL;
@@ -6879,8 +6924,12 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          w = ds_iview->vk.extent.width;
          h = ds_iview->vk.extent.height;
       }
-      struct pvr_rt_dataset *rt_dataset =
-         pvr_volcanic_rt_cache_get(cmd_buffer->device, w, h);
+      struct pvr_rt_dataset *rt_dataset = pvr_volcanic_rt_cache_get(
+         cmd_buffer->device,
+         w,
+         h,
+         MAX2((uint32_t)sub_cmd->samples, 1U),
+         MAX2(pRenderingInfo->layerCount, 1U));
       pvr_volcanic_setup_render_pass_pbe_isp(cmd_buffer,
                                              sub_cmd,
                                              rt_dataset,
@@ -7218,6 +7267,7 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
    sub->isp_stencil_load_store_base = prev->isp_stencil_load_store_base;
    sub->zls_stride = prev->zls_stride;
    sub->sls_stride = prev->sls_stride;
+   sub->writes_external_bo = prev->writes_external_bo;
    if (prev->rt_dataset)
       p_atomic_inc(&prev->rt_dataset->ref_count);
    pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, prev->rt_dataset,

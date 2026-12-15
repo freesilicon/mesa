@@ -85,7 +85,7 @@ static void pvr_image_init_memlayout(struct pvr_device *device,
 static void pvr_image_plane_init_physical_extent(
    struct pvr_image *image,
    const VkImageCreateInfo *pCreateInfo,
-   unsigned pbe_stride_align,
+   unsigned stride_align,
    const struct vk_format_ycbcr_info *ycbcr_info,
    uint8_t i)
 {
@@ -107,13 +107,18 @@ static void pvr_image_plane_init_physical_extent(
          util_next_power_of_two(image->vk.extent.height);
       plane->physical_extent.depth =
          util_next_power_of_two(image->vk.extent.depth);
+
+      if (image->memlayout == PVR_MEMLAYOUT_LINEAR) {
+         plane->physical_extent.width =
+            align(plane->physical_extent.width, stride_align);
+      }
    } else {
       assert(image->memlayout == PVR_MEMLAYOUT_LINEAR);
       plane->physical_extent = image->vk.extent;
 
-      /* Align the image for being rendered to (written by the PBE). */
+      /* Align the image for being rendered to (written by the PBE or ZLS). */
       plane->physical_extent.width =
-         align(plane->physical_extent.width, pbe_stride_align);
+         align(plane->physical_extent.width, stride_align);
 
       if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
          const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
@@ -147,7 +152,7 @@ static void pvr_image_plane_init_physical_extent(
 
 static void pvr_image_init_physical_extent(struct pvr_image *image,
                                            const VkImageCreateInfo *pCreateInfo,
-                                           unsigned pbe_stride_align)
+                                           unsigned stride_align)
 {
    assert(image->memlayout != PVR_MEMLAYOUT_UNDEFINED);
 
@@ -157,7 +162,7 @@ static void pvr_image_init_physical_extent(struct pvr_image *image,
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
       pvr_image_plane_init_physical_extent(image,
                                            pCreateInfo,
-                                           pbe_stride_align,
+                                           stride_align,
                                            ycbcr_info,
                                            plane);
    }
@@ -167,9 +172,17 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
 {
    struct pvr_image_plane *plane = &image->planes[i];
    VkFormat plane_format = vk_format_get_plane_format(image->vk.format, i);
+   const struct pvr_device *device =
+      container_of(image->vk.base.device, struct pvr_device, vk);
+   const bool volcanic_linear_ds =
+      device->pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+      image->memlayout == PVR_MEMLAYOUT_LINEAR &&
+      vk_format_is_depth_or_stencil(image->vk.format);
 
    const uint32_t extent_alignment =
-      image->vk.image_type == VK_IMAGE_TYPE_3D ? 4 : 1;
+      image->vk.image_type == VK_IMAGE_TYPE_3D ? 4U : 1U;
+   const uint32_t width_alignment =
+      volcanic_linear_ds ? 8U : extent_alignment;
    const unsigned int cpp = vk_format_get_blocksize(plane_format);
    VkExtent3D extent =
       vk_image_extent_to_elements(&image->vk, plane->physical_extent);
@@ -181,7 +194,7 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    for (uint32_t i = 0; i < image->vk.mip_levels; i++) {
       struct pvr_mip_level *mip_level = &plane->mip_levels[i];
 
-      mip_level->pitch = cpp * align(extent.width, extent_alignment);
+      mip_level->pitch = cpp * align(extent.width, width_alignment);
       mip_level->height_pitch = align(extent.height, extent_alignment);
       mip_level->size = image->vk.samples * mip_level->pitch *
                         mip_level->height_pitch *
@@ -201,7 +214,7 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
        */
       while (extent.height != 1 || extent.width != 1 || extent.depth != 1) {
          const uint32_t height_pitch = align(extent.height, extent_alignment);
-         const uint32_t pitch = cpp * align(extent.width, extent_alignment);
+         const uint32_t pitch = cpp * align(extent.width, width_alignment);
 
          plane->layer_size += image->vk.samples * pitch * height_pitch *
                               align(extent.depth, extent_alignment);
@@ -261,6 +274,15 @@ unsigned pvr_get_pbe_stride_align(const struct pvr_device_info *dev_info)
    return 2U;
 }
 
+unsigned pvr_get_image_stride_align(const struct pvr_device_info *dev_info,
+                                    VkFormat format)
+{
+   if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      return pvr_volcanic_image_stride_align(format);
+
+   return pvr_get_pbe_stride_align(dev_info);
+}
+
 VkResult pvr_validate_explicit_linear_layout(
    const struct pvr_device *device,
    VkFormat format,
@@ -297,7 +319,7 @@ VkResult pvr_validate_explicit_linear_layout(
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(format);
    const unsigned align_px =
-      pvr_get_pbe_stride_align(&device->pdevice->dev_info);
+      pvr_get_image_stride_align(&device->pdevice->dev_info, format);
 
    for (uint32_t p = 0; p < plane_count; p++) {
       const VkSubresourceLayout *layout = &mod->pPlaneLayouts[p];
@@ -458,8 +480,8 @@ VkResult pvr_image_init(struct pvr_device *device,
                         const VkImageCreateInfo *pCreateInfo,
                         struct pvr_image *image)
 {
-   unsigned pbe_stride_align =
-      pvr_get_pbe_stride_align(&device->pdevice->dev_info);
+   unsigned stride_align =
+      pvr_get_image_stride_align(&device->pdevice->dev_info, image->vk.format);
 
    image->plane_count = vk_format_get_plane_count(image->vk.format);
    image->alignment = device->pdevice->ws->page_size;
@@ -474,7 +496,7 @@ VkResult pvr_image_init(struct pvr_device *device,
    }
 
    pvr_image_init_memlayout(device, image);
-   pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
+   pvr_image_init_physical_extent(image, pCreateInfo, stride_align);
    pvr_image_setup_mip_levels(image);
 
    return VK_SUCCESS;

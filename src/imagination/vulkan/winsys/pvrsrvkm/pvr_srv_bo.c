@@ -250,17 +250,13 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
     */
    uint64_t srv_flags =
       PVR_SRV_MEMALLOCFLAG_CPU_READABLE | PVR_SRV_MEMALLOCFLAG_CPU_WRITEABLE |
-      PVR_SRV_MEMALLOCFLAG_CPU_UNCACHED_WC | PVR_SRV_MEMALLOCFLAG_GPU_READABLE |
-      PVR_SRV_MEMALLOCFLAG_GPU_WRITEABLE;
+      PVR_SRV_MEMALLOCFLAG_CPU_CACHE_INCOHERENT | PVR_SRV_MEMALLOCFLAG_GPU_READABLE |
+      PVR_SRV_MEMALLOCFLAG_GPU_WRITEABLE |
+      PVR_SRV_MEMALLOCFLAG_GPU_CACHE_COHERENT;
    struct pvr_srv_winsys_bo *srv_bo;
    uint64_t aligment_out;
    uint64_t size_out;
    VkResult result;
-
-   if (srv_ws->abi->is_ddk25_plus)
-      srv_flags |= PVR_SRV_MEMALLOCFLAG_GPU_UNCACHED;
-   else
-      srv_flags |= PVR_SRV_MEMALLOCFLAG_GPU_CACHE_INCOHERENT;
 
    srv_bo = vk_zalloc(ws->alloc,
                       sizeof(*srv_bo),
@@ -389,17 +385,31 @@ VkResult pvr_srv_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
    struct pvr_winsys *ws = bo->ws;
    int ret;
 
-   if (!srv_bo->is_display_buffer)
-      return pvr_srv_physmem_export_dmabuf(ws->render_fd,
-                                           to_pvr_srv_winsys(ws)->abi,
-                                           srv_bo->pmr,
-                                           fd_out);
+   if (!srv_bo->is_display_buffer) {
+      VkResult result = pvr_srv_physmem_export_dmabuf(ws->render_fd,
+                                                      to_pvr_srv_winsys(ws)->abi,
+                                                      srv_bo->pmr,
+                                                      fd_out);
+      if (result == VK_SUCCESS) {
+         simple_mtx_lock(&bo->map_mtx);
+         if (srv_bo->dmabuf_fd < 0 && *fd_out >= 0)
+            srv_bo->dmabuf_fd = fcntl(*fd_out, F_DUPFD_CLOEXEC, 0);
+         bo->is_exported = true;
+         simple_mtx_unlock(&bo->map_mtx);
+      }
+      return result;
+   }
 
    /* For display buffers, export using saved buffer handle */
    ret = drmPrimeHandleToFD(ws->display_fd, srv_bo->handle, DRM_CLOEXEC | DRM_RDWR, fd_out);
    if (ret)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   simple_mtx_lock(&bo->map_mtx);
+   if (srv_bo->dmabuf_fd < 0 && *fd_out >= 0)
+      srv_bo->dmabuf_fd = fcntl(*fd_out, F_DUPFD_CLOEXEC, 0);
+   bo->is_exported = true;
+   simple_mtx_unlock(&bo->map_mtx);
    return VK_SUCCESS;
 }
 

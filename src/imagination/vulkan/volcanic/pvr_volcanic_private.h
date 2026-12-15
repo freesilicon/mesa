@@ -57,7 +57,12 @@ struct pvr_volcanic_render_ctx {
    struct pvr_bo *vdm_state_bo;
    struct pvr_bo *geom_state_bo;
    struct pvr_bo *context_state_3d_bo;
-   struct pvr_pds_upload csw_pds;
+   struct pvr_bo *sr_state_bo;
+   struct pvr_suballoc_bo *csw_store_usc_bo[2];
+   struct pvr_pds_upload csw_store_pds[2];
+   struct pvr_pds_upload csw_resume_pds[2];
+   struct pvr_suballoc_bo *csw_noop_usc_bo;
+   struct pvr_pds_upload csw_noop_pds;
 };
 
 struct pvr_volcanic_transfer_ctx {
@@ -645,6 +650,9 @@ struct pvr_volcanic_sub_cmd {
    uint64_t last_vs_sh_qws[3];
    bool last_vs_qws_valid;
    uint64_t last_vs_qws[3];
+
+   /* True when any stored attachment is backed by an imported/exported BO. */
+   bool writes_external_bo;
 };
 
 struct pvr_volcanic_vertex_binding_state {
@@ -912,7 +920,9 @@ bool pvr_volcanic_rt_dataset_is_idle(struct pvr_rt_dataset *rt_dataset);
 struct pvr_rt_dataset *
 pvr_volcanic_rt_cache_get(struct pvr_device *device,
                           uint32_t width,
-                          uint32_t height);
+                          uint32_t height,
+                          uint32_t samples,
+                          uint32_t layers);
 void pvr_volcanic_rt_cache_fini(struct pvr_device *device, bool unquiesced);
 
 VkResult pvr_volcanic_render_target_dataset_create(

@@ -318,6 +318,12 @@ pvr_vk_format_get_common_color_channel_count(VkFormat src_format,
    return count;
 }
 
+unsigned pvr_volcanic_image_stride_align(VkFormat vk_format);
+void pvr_volcanic_bgnd_load_pck_info(unsigned bytes,
+                                     enum pvr_pbe_accum_format accum_fmt,
+                                     unsigned *pck_idx_addr_out,
+                                     unsigned *channels_out);
+
 #ifdef PVR_PER_ARCH
 
 struct pvr_format_table PVR_PER_ARCH(get_format_table)(void);
