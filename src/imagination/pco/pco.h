@@ -95,6 +95,7 @@ void pco_link_nir(pco_ctx *ctx,
                   pco_data *consumer_data);
 void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer);
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
+bool pco_lower_vertex_inputs(nir_shader *nir, pco_data *data);
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 
 pco_shader *

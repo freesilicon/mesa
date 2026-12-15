@@ -115,6 +115,8 @@ struct pvr_volcanic_pipeline {
          uint32_t const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
          uint32_t const_pool_count;
          uint32_t const_pool_sh_start;
+         uint32_t gs_params_sh_start;
+         uint32_t gs_params_sh_count;
 
          uint8_t *binary_copy;
          uint32_t binary_size;
@@ -271,6 +273,18 @@ struct pvr_volcanic_pipeline {
          uint32_t vs_f32_linear;
          uint32_t vs_f32_npc;
          uint32_t vs_f32_flat;
+
+         /* Compute-lowered geometry shader state (VK_SHADER_STAGE_GEOMETRY_BIT). */
+         bool has_gs;
+         VkPrimitiveTopology gs_input_topology;
+         VkPrimitiveTopology gs_output_topology;
+         uint32_t gs_invocations;
+         uint32_t gs_out_dwords;
+         uint32_t gs_out_verts_per_prim;
+         uint32_t gs_max_prims_per_inv;
+         uint32_t vs_gs_out_va_start;
+         uint32_t vs_gs_out_va_count;
+         struct pvr_volcanic_pipeline *gs_cs_pipeline;
 
          uint8_t *vs_binary_copy;
          uint32_t vs_binary_size;
@@ -653,6 +667,9 @@ struct pvr_volcanic_sub_cmd {
 
    /* True when any stored attachment is backed by an imported/exported BO. */
    bool writes_external_bo;
+
+   /* Pre-pass compute sub-command for compute-lowered GS draws in this pass. */
+   struct pvr_volcanic_sub_cmd *gs_pre_compute_sub_cmd;
 };
 
 struct pvr_volcanic_vertex_binding_state {
@@ -701,6 +718,7 @@ struct pvr_volcanic_draw_state {
    uint32_t push_constants_size;
    uint32_t push_const_gen;
    uint32_t dyn_offset_gen;
+   uint64_t gs_out_vbo_va;
 };
 
 struct pvr_volcanic_attachment_state {
@@ -969,5 +987,59 @@ void pvr_volcanic_update_descriptor_set_with_template(
    const void *pData);
 
 VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device);
+
+/* Shared register slot for compute-lowered GS runtime parameter pointer. */
+#define PVR_VOLCANIC_GS_PARAMS_SH_START 8U
+#define PVR_VOLCANIC_GS_WORKGROUP_SIZE  64U
+
+struct pvr_volcanic_gs_vbo_desc {
+   uint64_t addr;
+   uint32_t stride;
+   uint32_t size;
+};
+
+struct pvr_volcanic_gs_params {
+   uint64_t out_vbo_va;
+   uint64_t draw_cmd_va;
+   uint64_t index_buf_va;
+   uint32_t max_out_verts;
+   uint32_t prim_count;
+   uint32_t instance_count;
+   uint32_t first_vertex_or_index;
+   int32_t vertex_offset;
+   uint32_t first_instance;
+   uint32_t input_topology;
+   uint32_t index_type; /* 0=none, 1=u16, 2=u32, 3=u8 */
+   uint32_t prim_restart;
+   uint32_t index_count;
+   uint32_t draw_id;
+   uint32_t pad;
+   struct pvr_volcanic_gs_vbo_desc vbos[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+};
+
+VkResult pvr_volcanic_compile_compute_nir(
+   struct pvr_device *device,
+   struct vk_pipeline_layout *layout,
+   nir_shader *cs_nir,
+   pco_data cs_data,
+   uint32_t gs_params_sh_start,
+   uint32_t gs_params_sh_count,
+   const VkAllocationCallbacks *allocator,
+   void *mem_ctx,
+   struct pvr_volcanic_pipeline **pipeline_out);
+
+VkResult pvr_volcanic_build_gs_shaders(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline *pipeline,
+   const VkGraphicsPipelineCreateInfo *info,
+   nir_shader *vs_nir,
+   nir_shader *gs_nir,
+   nir_shader *fs_nir,
+   bool vs_robust,
+   bool gs_robust,
+   const VkAllocationCallbacks *allocator,
+   void *mem_ctx,
+   nir_shader **post_gs_vs_out,
+   pco_data *post_gs_vs_data_out);
 
 #endif /* PVR_VOLCANIC_PRIVATE_H */

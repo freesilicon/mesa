@@ -154,6 +154,7 @@ volcanic_files = files(
   'volcanic/pvr_volcanic_descriptor_set.c',
   'volcanic/pvr_volcanic_device.c',
   'volcanic/pvr_volcanic_formats.c',
+  'volcanic/pvr_volcanic_gs.c',
   'volcanic/pvr_volcanic_image.c',
   'volcanic/pvr_volcanic_pass.c',
   'volcanic/pvr_volcanic_pipeline.c',
