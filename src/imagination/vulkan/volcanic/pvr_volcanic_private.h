@@ -771,6 +771,14 @@ struct pvr_volcanic_vbo_pds_cache {
    uint32_t temp_size;
 };
 
+struct pvr_volcanic_push_set {
+   struct pvr_descriptor_set *set;
+   uint8_t *storage;
+   size_t storage_cap;
+   bool bound;
+   uint32_t bound_set;
+};
+
 struct pvr_volcanic_cmd_buffer {
    struct vk_command_buffer vk;
    struct pvr_device *device;
@@ -814,6 +822,8 @@ struct pvr_volcanic_cmd_buffer {
 
    const struct pvr_descriptor_set *compute_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t compute_dynamic_offsets[PVR_MAX_DESCRIPTOR_SETS][PVR_MAX_DYNAMIC_BUFFERS];
+   struct pvr_volcanic_push_set push_set_gfx;
+   struct pvr_volcanic_push_set push_set_compute;
 
    /* Cached per-command-buffer GPU scratch BO for shaders with common.scratch > 0. */
    struct pvr_bo *scratch_bo;
@@ -946,6 +956,17 @@ VkResult pvr_volcanic_border_color_table_get_or_create_entry(
 void pvr_volcanic_border_color_table_release_entry(struct pvr_device *device,
                                                    uint32_t index);
 pvr_dev_addr_t pvr_volcanic_border_color_table_addr(const struct pvr_device *device);
+
+struct vk_descriptor_update_template;
+
+void pvr_volcanic_write_descriptor_set(struct pvr_device *device,
+                                       struct pvr_descriptor_set *set,
+                                       const VkWriteDescriptorSet *write);
+void pvr_volcanic_update_descriptor_set_with_template(
+   struct pvr_device *device,
+   struct pvr_descriptor_set *set,
+   const struct vk_descriptor_update_template *templ,
+   const void *pData);
 
 VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device);
 

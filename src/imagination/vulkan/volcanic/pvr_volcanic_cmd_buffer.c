@@ -43,6 +43,7 @@
 #include "vk_alloc.h"
 #include "vk_command_buffer.h"
 #include "vk_command_pool.h"
+#include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 #include "vk_log.h"
 
@@ -738,6 +739,33 @@ pvr_volcanic_cmd_upload_usc(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return true;
 }
 
+static void pvr_volcanic_push_set_reset(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_volcanic_push_set *push_set,
+   bool release_resources)
+{
+   if (push_set->set) {
+      if (push_set->set->layout) {
+         vk_descriptor_set_layout_unref(&cmd_buffer->device->vk,
+                                        &push_set->set->layout->vk);
+         push_set->set->layout = NULL;
+      }
+      push_set->set->size = 0U;
+      push_set->set->mapping = NULL;
+      if (release_resources) {
+         vk_free(&cmd_buffer->vk.pool->alloc, push_set->set);
+         push_set->set = NULL;
+      }
+   }
+   push_set->bound = false;
+   push_set->bound_set = 0U;
+   if (release_resources && push_set->storage) {
+      vk_free(&cmd_buffer->vk.pool->alloc, push_set->storage);
+      push_set->storage = NULL;
+      push_set->storage_cap = 0U;
+   }
+}
+
 static void pvr_volcanic_cmd_buffer_reset_state_ex(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    bool release_resources)
@@ -833,6 +861,8 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
           0,
           sizeof(cmd_buffer->compute_desc_sets));
    memset(cmd_buffer->draw.gfx_desc_sets, 0, sizeof(cmd_buffer->draw.gfx_desc_sets));
+   pvr_volcanic_push_set_reset(cmd_buffer, &cmd_buffer->push_set_gfx, release_resources);
+   pvr_volcanic_push_set_reset(cmd_buffer, &cmd_buffer->push_set_compute, release_resources);
    memset(&cmd_buffer->xfb, 0, sizeof(cmd_buffer->xfb));
    util_dynarray_fini(&cmd_buffer->xfb_counter_writes);
    util_dynarray_fini(&cmd_buffer->compute_pipeline_bos);
@@ -1278,6 +1308,142 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(
          }
          dyn_off += count;
       }
+   }
+}
+
+static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_volcanic_push_set *push_set,
+   const struct pvr_descriptor_set **desc_sets,
+   const struct vk_pipeline_layout *pipe_layout,
+   uint32_t set_idx)
+{
+   if (!pipe_layout || set_idx >= PVR_MAX_DESCRIPTOR_SETS ||
+       set_idx >= pipe_layout->set_count || !pipe_layout->set_layouts[set_idx])
+      return NULL;
+
+   struct pvr_descriptor_set_layout *set_layout =
+      vk_to_pvr_descriptor_set_layout(pipe_layout->set_layouts[set_idx]);
+
+   if (!push_set->set) {
+      push_set->set = vk_zalloc(&cmd_buffer->vk.pool->alloc,
+                                sizeof(*push_set->set),
+                                8U,
+                                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!push_set->set) {
+         cmd_buffer->status = vk_error(cmd_buffer->device,
+                                       VK_ERROR_OUT_OF_HOST_MEMORY);
+         return NULL;
+      }
+   }
+
+   if (push_set->bound && push_set->bound_set != set_idx &&
+       desc_sets[push_set->bound_set] == push_set->set) {
+      desc_sets[push_set->bound_set] = NULL;
+   }
+
+   const bool reinit =
+      push_set->set->layout != set_layout || desc_sets[set_idx] != push_set->set;
+   if (reinit) {
+      if (set_layout->size > push_set->storage_cap) {
+         uint8_t *new_storage = vk_realloc(&cmd_buffer->vk.pool->alloc,
+                                           push_set->storage,
+                                           set_layout->size,
+                                           8U,
+                                           VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (!new_storage) {
+            cmd_buffer->status = vk_error(cmd_buffer->device,
+                                          VK_ERROR_OUT_OF_HOST_MEMORY);
+            return NULL;
+         }
+         push_set->storage = new_storage;
+         push_set->storage_cap = set_layout->size;
+      }
+
+      if (set_layout->size > 0U)
+         memset(push_set->storage, 0, set_layout->size);
+
+      if (push_set->set->layout != set_layout) {
+         vk_descriptor_set_layout_ref(&set_layout->vk);
+         if (push_set->set->layout) {
+            vk_descriptor_set_layout_unref(&cmd_buffer->device->vk,
+                                           &push_set->set->layout->vk);
+         }
+         push_set->set->layout = set_layout;
+      }
+      push_set->set->size = set_layout->size;
+      push_set->set->mapping = set_layout->size > 0U ? push_set->storage : NULL;
+      push_set->set->update_gen++;
+      PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(set_layout,
+                                                            push_set->set);
+   }
+
+   desc_sets[set_idx] = push_set->set;
+   push_set->bound = true;
+   push_set->bound_set = set_idx;
+   return push_set->set;
+}
+
+void PVR_PER_ARCH(CmdPushDescriptorSet2KHR)(
+   VkCommandBuffer commandBuffer,
+   const VkPushDescriptorSetInfoKHR *pPushDescriptorSetInfo)
+{
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(vk_pipeline_layout, pipe_layout, pPushDescriptorSetInfo->layout);
+
+   const bool push_compute =
+      (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) != 0U;
+   const bool push_gfx =
+      (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) != 0U ||
+      !push_compute;
+
+   if (push_compute) {
+      struct pvr_descriptor_set *set = pvr_volcanic_push_set_prepare(
+         cmd_buffer, &cmd_buffer->push_set_compute, cmd_buffer->compute_desc_sets,
+         pipe_layout, pPushDescriptorSetInfo->set);
+      if (set) {
+         for (uint32_t i = 0U; i < pPushDescriptorSetInfo->descriptorWriteCount; i++) {
+            pvr_volcanic_write_descriptor_set(
+               cmd_buffer->device, set, &pPushDescriptorSetInfo->pDescriptorWrites[i]);
+         }
+      }
+   }
+
+   if (push_gfx) {
+      struct pvr_descriptor_set *set = pvr_volcanic_push_set_prepare(
+         cmd_buffer, &cmd_buffer->push_set_gfx, cmd_buffer->draw.gfx_desc_sets,
+         pipe_layout, pPushDescriptorSetInfo->set);
+      if (set) {
+         for (uint32_t i = 0U; i < pPushDescriptorSetInfo->descriptorWriteCount; i++) {
+            pvr_volcanic_write_descriptor_set(
+               cmd_buffer->device, set, &pPushDescriptorSetInfo->pDescriptorWrites[i]);
+         }
+      }
+   }
+}
+
+void PVR_PER_ARCH(CmdPushDescriptorSetWithTemplate2KHR)(
+   VkCommandBuffer commandBuffer,
+   const VkPushDescriptorSetWithTemplateInfoKHR *pPushDescriptorSetInfo)
+{
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(vk_pipeline_layout, pipe_layout, pPushDescriptorSetInfo->layout);
+   VK_FROM_HANDLE(vk_descriptor_update_template,
+                  templ,
+                  pPushDescriptorSetInfo->descriptorUpdateTemplate);
+   if (!templ)
+      return;
+
+   const bool is_compute = (templ->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE);
+   struct pvr_descriptor_set *set = pvr_volcanic_push_set_prepare(
+      cmd_buffer,
+      is_compute ? &cmd_buffer->push_set_compute : &cmd_buffer->push_set_gfx,
+      is_compute ? cmd_buffer->compute_desc_sets : cmd_buffer->draw.gfx_desc_sets,
+      pipe_layout,
+      pPushDescriptorSetInfo->set);
+   if (set) {
+      pvr_volcanic_update_descriptor_set_with_template(
+         cmd_buffer->device, set, templ, pPushDescriptorSetInfo->pData);
    }
 }
 

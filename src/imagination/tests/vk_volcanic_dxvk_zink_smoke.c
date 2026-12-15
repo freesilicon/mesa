@@ -19,6 +19,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #define CHECK_VK(call)                                                        \
@@ -571,6 +573,11 @@ struct vk_ctx {
    PFN_vkDestroyDescriptorPool DestroyDescriptorPool;
    PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
    PFN_vkUpdateDescriptorSets UpdateDescriptorSets;
+   PFN_vkGetDescriptorSetLayoutSupport GetDescriptorSetLayoutSupport;
+   PFN_vkCreateDescriptorUpdateTemplate CreateDescriptorUpdateTemplate;
+   PFN_vkDestroyDescriptorUpdateTemplate DestroyDescriptorUpdateTemplate;
+   PFN_vkCreatePipelineCache CreatePipelineCache;
+   PFN_vkDestroyPipelineCache DestroyPipelineCache;
    PFN_vkCreatePipelineLayout CreatePipelineLayout;
    PFN_vkDestroyPipelineLayout DestroyPipelineLayout;
    PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
@@ -590,6 +597,8 @@ struct vk_ctx {
    PFN_vkCmdEndRenderPass CmdEndRenderPass;
    PFN_vkCmdBindPipeline CmdBindPipeline;
    PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets;
+   PFN_vkCmdPushDescriptorSetKHR CmdPushDescriptorSetKHR;
+   PFN_vkCmdPushDescriptorSetWithTemplateKHR CmdPushDescriptorSetWithTemplateKHR;
    PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers;
    PFN_vkCmdPushConstants CmdPushConstants;
    PFN_vkCmdSetViewport CmdSetViewport;
@@ -1283,7 +1292,7 @@ main(int argc, char **argv)
    VkApplicationInfo app = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
       .pApplicationName = "vk_volcanic_dxvk_zink_smoke",
-      .apiVersion = VK_API_VERSION_1_2,
+      .apiVersion = VK_API_VERSION_1_3,
    };
    VkInstanceCreateInfo ici = {
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -1333,8 +1342,12 @@ main(int argc, char **argv)
    CHECK_TRUE(c.pdev != VK_NULL_HANDLE, "no PowerVR physical device found");
 
    /* 1. Probe physical device features, limits, properties & extensions. */
+   VkPhysicalDeviceVulkan13Features vk13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+   };
    VkPhysicalDeviceRobustness2FeaturesEXT rob2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+      .pNext = &vk13,
    };
    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
@@ -1370,14 +1383,37 @@ main(int argc, char **argv)
    };
    p_GetPhysicalDeviceFeatures2(c.pdev, &f2);
 
+   VkPhysicalDevicePushDescriptorPropertiesKHR push_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR,
+   };
+   VkPhysicalDeviceVulkan13Properties props13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
+      .pNext = &push_props,
+   };
+   VkPhysicalDeviceVulkan12Properties props12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
+      .pNext = &props13,
+   };
    VkPhysicalDeviceCustomBorderColorPropertiesEXT cbc_props = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT,
+      .pNext = &props12,
    };
    VkPhysicalDeviceProperties2 p2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
       .pNext = &cbc_props,
    };
    p_GetPhysicalDeviceProperties2(c.pdev, &p2);
+
+   CHECK_TRUE(VK_VERSION_MAJOR(p2.properties.apiVersion) == 1U &&
+                 VK_VERSION_MINOR(p2.properties.apiVersion) >= 3U,
+              "apiVersion >= 1.3");
+   CHECK_TRUE(push_props.maxPushDescriptors == 32U, "maxPushDescriptors==32");
+   CHECK_TRUE(props13.maxInlineUniformTotalSize == 1024U,
+              "maxInlineUniformTotalSize==1024");
+   CHECK_TRUE(props12.maxUpdateAfterBindDescriptorsInAllPools >= 57U,
+              "maxUpdateAfterBindDescriptorsInAllPools>=57");
+   CHECK_TRUE(props12.maxPerStageDescriptorUpdateAfterBindSamplers == 16U,
+              "maxPerStageDescriptorUpdateAfterBindSamplers==16");
 
    CHECK_TRUE(f2.features.depthClamp == VK_TRUE, "depthClamp");
    CHECK_TRUE(f2.features.fillModeNonSolid == VK_TRUE, "fillModeNonSolid");
@@ -1399,6 +1435,17 @@ main(int argc, char **argv)
               "honest tessellationShader==false");
 
    CHECK_TRUE(vk12.drawIndirectCount == VK_TRUE, "drawIndirectCount");
+   CHECK_TRUE(vk12.descriptorIndexing == VK_TRUE, "descriptorIndexing");
+   CHECK_TRUE(vk12.descriptorBindingPartiallyBound == VK_TRUE,
+              "descriptorBindingPartiallyBound");
+   CHECK_TRUE(vk12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE,
+              "descriptorBindingUpdateUnusedWhilePending");
+   CHECK_TRUE(vk12.descriptorBindingUniformBufferUpdateAfterBind == VK_FALSE,
+              "honest descriptorBindingUniformBufferUpdateAfterBind==false");
+   CHECK_TRUE(vk13.pipelineCreationCacheControl == VK_TRUE,
+              "pipelineCreationCacheControl");
+   CHECK_TRUE(vk13.descriptorBindingInlineUniformBlockUpdateAfterBind == VK_FALSE,
+              "honest descriptorBindingInlineUniformBlockUpdateAfterBind==false");
    CHECK_TRUE(vk12.shaderOutputViewportIndex == VK_FALSE,
               "honest shaderOutputViewportIndex==false");
    CHECK_TRUE(vk12.shaderOutputLayer == VK_TRUE, "shaderOutputLayer");
@@ -1465,12 +1512,16 @@ main(int argc, char **argv)
    const char *exts[] = {
       VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME,
       VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
+      VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
       VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
       VK_EXT_4444_FORMATS_EXTENSION_NAME,
       VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
+      VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
       VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
       VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
       VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
+      VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME,
+      VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
       VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
    };
 
@@ -1493,8 +1544,19 @@ main(int argc, char **argv)
       .drawIndirectFirstInstance = VK_TRUE,
       .robustBufferAccess = VK_TRUE,
    };
+   VkPhysicalDeviceDescriptorIndexingFeatures en_desc_idx = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
+      .descriptorBindingPartiallyBound = VK_TRUE,
+      .descriptorBindingUpdateUnusedWhilePending = VK_TRUE,
+   };
+   VkPhysicalDevicePipelineCreationCacheControlFeatures en_cache_ctrl = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES,
+      .pNext = &en_desc_idx,
+      .pipelineCreationCacheControl = VK_TRUE,
+   };
    VkPhysicalDeviceSynchronization2Features en_sync2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+      .pNext = &en_cache_ctrl,
       .synchronization2 = VK_TRUE,
    };
    VkPhysicalDeviceDynamicRenderingFeatures en_dyn_ren = {
@@ -1584,6 +1646,11 @@ main(int argc, char **argv)
    L_DEV(DestroyDescriptorPool);
    L_DEV(AllocateDescriptorSets);
    L_DEV(UpdateDescriptorSets);
+   L_DEV(GetDescriptorSetLayoutSupport);
+   L_DEV(CreateDescriptorUpdateTemplate);
+   L_DEV(DestroyDescriptorUpdateTemplate);
+   L_DEV(CreatePipelineCache);
+   L_DEV(DestroyPipelineCache);
    L_DEV(CreatePipelineLayout);
    L_DEV(DestroyPipelineLayout);
    L_DEV(CreateGraphicsPipelines);
@@ -1603,6 +1670,8 @@ main(int argc, char **argv)
    L_DEV(CmdEndRenderPass);
    L_DEV(CmdBindPipeline);
    L_DEV(CmdBindDescriptorSets);
+   L_DEV(CmdPushDescriptorSetKHR);
+   L_DEV(CmdPushDescriptorSetWithTemplateKHR);
    L_DEV(CmdBindVertexBuffers);
    L_DEV(CmdPushConstants);
    L_DEV(CmdSetViewport);
@@ -3817,6 +3886,408 @@ main(int argc, char **argv)
       c.DestroyQueryPool(c.dev, qp, NULL);
       printf("  PASS [CmdWriteTimestamp2 + QueryPool] (t0=%" PRIu64 ", t1=%" PRIu64 ", t2=%" PRIu64 ", t3=%" PRIu64 ")\n",
              direct_res[0], direct_res[2], direct_res[4], direct_res[6]);
+   }
+
+   /* 11. Vulkan 1.3 DXVK 2.x surface: Push Descriptors (gfx + template + compute),
+    * pipeline creation cache control + feedback, and partially-bound descriptor indexing. */
+   {
+      /* 11A. Graphics push descriptors (2 draws with different texel buffers in one pass) +
+       * pipeline creation cache control & creation feedback. */
+      const float red_rgb[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+      const float green_rgb[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+      VkBuffer tbuf_r, tbuf_g;
+      VkDeviceMemory tmem_r, tmem_g;
+      create_buf(&c, sizeof(red_rgb), VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
+                 red_rgb, &tbuf_r, &tmem_r);
+      create_buf(&c, sizeof(green_rgb), VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
+                 green_rgb, &tbuf_g, &tmem_g);
+      VkBufferViewCreateInfo bvci = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+         .buffer = tbuf_r,
+         .format = VK_FORMAT_R32G32B32_SFLOAT,
+         .offset = 0,
+         .range = 12,
+      };
+      VkBufferView bview_r, bview_g;
+      CHECK_VK(c.CreateBufferView(c.dev, &bvci, NULL, &bview_r));
+      bvci.buffer = tbuf_g;
+      CHECK_VK(c.CreateBufferView(c.dev, &bvci, NULL, &bview_g));
+
+      VkDescriptorSetLayoutBinding push_bind = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      };
+      VkDescriptorSetLayoutCreateInfo pdsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+         .bindingCount = 1,
+         .pBindings = &push_bind,
+      };
+      VkDescriptorSetLayoutSupport sup = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+      };
+      c.GetDescriptorSetLayoutSupport(c.dev, &pdsl_ci, &sup);
+      CHECK_TRUE(sup.supported == VK_TRUE, "push descriptor layout supported");
+
+      VkDescriptorSetLayout pdsl;
+      CHECK_VK(c.CreateDescriptorSetLayout(c.dev, &pdsl_ci, NULL, &pdsl));
+      VkPushConstantRange pc_rng = {
+         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+         .offset = 0,
+         .size = sizeof(struct pc_data),
+      };
+      VkPipelineLayoutCreateInfo ppl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &pdsl,
+         .pushConstantRangeCount = 1,
+         .pPushConstantRanges = &pc_rng,
+      };
+      VkPipelineLayout pplayout;
+      CHECK_VK(c.CreatePipelineLayout(c.dev, &ppl_ci, NULL, &pplayout));
+
+      VkDescriptorUpdateTemplateEntry pt_entry = {
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+         .offset = 0,
+         .stride = sizeof(VkBufferView),
+      };
+      VkDescriptorUpdateTemplateCreateInfo pt_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+         .descriptorUpdateEntryCount = 1,
+         .pDescriptorUpdateEntries = &pt_entry,
+         .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR,
+         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+         .pipelineLayout = pplayout,
+         .set = 0,
+      };
+      VkDescriptorUpdateTemplate ptmpl;
+      CHECK_VK(c.CreateDescriptorUpdateTemplate(c.dev, &pt_ci, NULL, &ptmpl));
+
+      VkShaderModule fs_tb = create_sm(&c, spv_fs_texel_buf,
+                                       sizeof(spv_fs_texel_buf) / 4U);
+      VkPipelineShaderStageCreateInfo st[2] = {
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_fsz, .pName = "main" },
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_tb, .pName = "main" },
+      };
+      VkPipelineVertexInputStateCreateInfo vi = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      };
+      VkPipelineInputAssemblyStateCreateInfo ia = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      };
+      VkViewport vp = { 0, 0, 64, 64, 0, 1 };
+      VkRect2D sc = { { 0, 0 }, { 64, 64 } };
+      VkPipelineViewportStateCreateInfo vps = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc,
+      };
+      VkPipelineRasterizationStateCreateInfo rs = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
+         .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f,
+      };
+      VkPipelineMultisampleStateCreateInfo ms = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      };
+      VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+      VkPipelineColorBlendStateCreateInfo cb = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1, .pAttachments = &cba,
+      };
+      const VkDynamicState dyn_sc = VK_DYNAMIC_STATE_SCISSOR;
+      VkPipelineDynamicStateCreateInfo ds_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .dynamicStateCount = 1,
+         .pDynamicStates = &dyn_sc,
+      };
+
+      struct timespec cc_ts = { 0 };
+      clock_gettime(CLOCK_MONOTONIC, &cc_ts);
+      const uint64_t cc_nonce =
+         ((uint64_t)getpid() << 32) ^ (uint64_t)cc_ts.tv_nsec ^
+         ((uint64_t)cc_ts.tv_sec << 12);
+      const VkSpecializationMapEntry cc_spec_map = {
+         .constantID = 0x7fffU,
+         .offset = 0,
+         .size = sizeof(cc_nonce),
+      };
+      const VkSpecializationInfo cc_spec = {
+         .mapEntryCount = 1,
+         .pMapEntries = &cc_spec_map,
+         .dataSize = sizeof(cc_nonce),
+         .pData = &cc_nonce,
+      };
+      st[1].pSpecializationInfo = &cc_spec;
+
+      VkPipelineCacheCreateInfo pcci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+         .flags = VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT,
+      };
+      VkPipelineCache pcache;
+      CHECK_VK(c.CreatePipelineCache(c.dev, &pcci, NULL, &pcache));
+
+      VkPipelineCreationFeedback pipe_fb = { 0 };
+      VkPipelineCreationFeedback stage_fbs[2] = { { 0 }, { 0 } };
+      VkPipelineCreationFeedbackCreateInfo fb_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+         .pPipelineCreationFeedback = &pipe_fb,
+         .pipelineStageCreationFeedbackCount = 2,
+         .pPipelineStageCreationFeedbacks = stage_fbs,
+      };
+      VkGraphicsPipelineCreateInfo gpci = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &fb_ci,
+         .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+         .stageCount = 2, .pStages = st, .pVertexInputState = &vi,
+         .pInputAssemblyState = &ia, .pViewportState = &vps,
+         .pRasterizationState = &rs, .pMultisampleState = &ms,
+         .pColorBlendState = &cb, .pDynamicState = &ds_ci,
+         .layout = pplayout, .renderPass = rt.rp,
+      };
+      VkPipeline miss_pipe = VK_NULL_HANDLE;
+      VkResult miss_r = c.CreateGraphicsPipelines(c.dev, pcache, 1, &gpci, NULL, &miss_pipe);
+      CHECK_TRUE(miss_r == VK_PIPELINE_COMPILE_REQUIRED && miss_pipe == VK_NULL_HANDLE,
+                 "cold gfx FAIL_ON_PIPELINE_COMPILE_REQUIRED");
+      CHECK_TRUE(pipe_fb.flags == 0U, "failed pipeline feedback cleared");
+
+      gpci.flags = 0;
+      VkPipeline cold_pipe = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, pcache, 1, &gpci, NULL, &cold_pipe));
+      CHECK_TRUE((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0U &&
+                    (pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) == 0U,
+                 "cold gfx feedback valid without app-cache hit");
+      CHECK_TRUE((stage_fbs[0].flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0U &&
+                    (stage_fbs[1].flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0U,
+                 "cold gfx stage feedbacks valid");
+
+      gpci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+      VkPipeline warm_pipe = VK_NULL_HANDLE;
+      CHECK_VK(c.CreateGraphicsPipelines(c.dev, pcache, 1, &gpci, NULL, &warm_pipe));
+      CHECK_TRUE((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0U &&
+                    (pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0U,
+                 "warm gfx feedback sets app-cache hit");
+
+      begin_cmd(&c);
+      const float clr[4] = { 0, 0, 0, 1 };
+      begin_rp_clear(&c, &rt, clr, true);
+      c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, warm_pipe);
+      struct pc_data pc = { .zval = 0.5f };
+      c.CmdPushConstants(c.cmd, pplayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+
+      /* Left half: push red via CmdPushDescriptorSetKHR. */
+      VkRect2D sc_l = { { 0, 0 }, { 32, 64 } };
+      c.CmdSetScissor(c.cmd, 0, 1, &sc_l);
+      VkWriteDescriptorSet push_w = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+         .pTexelBufferView = &bview_r,
+      };
+      c.CmdPushDescriptorSetKHR(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pplayout, 0, 1, &push_w);
+      c.CmdDraw(c.cmd, 3, 1, 0, 0);
+
+      /* Right half: push green via CmdPushDescriptorSetWithTemplateKHR (proves update_gen invalidation). */
+      VkRect2D sc_r = { { 32, 0 }, { 32, 64 } };
+      c.CmdSetScissor(c.cmd, 0, 1, &sc_r);
+      c.CmdPushDescriptorSetWithTemplateKHR(c.cmd, ptmpl, pplayout, 0, &bview_g);
+      c.CmdDraw(c.cmd, 3, 1, 0, 0);
+
+      c.CmdEndRenderPass(c.cmd);
+      copy_rt_to_readback(&c, &rt);
+      submit_wait(&c);
+
+      if (verify_pixels) {
+         verify_rt_px(&c, &rt, 16, 32, (const uint8_t[]){ 0xff, 0x00, 0x00, 0xff }, 4,
+                      "PushDesc_Gfx_Red_L");
+         verify_rt_px(&c, &rt, 48, 32, (const uint8_t[]){ 0x00, 0xff, 0x00, 0xff }, 4,
+                      "PushDesc_Template_Gfx_Green_R");
+      }
+
+      c.DestroyPipeline(c.dev, warm_pipe, NULL);
+      c.DestroyPipeline(c.dev, cold_pipe, NULL);
+      c.DestroyPipelineCache(c.dev, pcache, NULL);
+      c.DestroyShaderModule(c.dev, fs_tb, NULL);
+      c.DestroyDescriptorUpdateTemplate(c.dev, ptmpl, NULL);
+      c.DestroyPipelineLayout(c.dev, pplayout, NULL);
+      c.DestroyDescriptorSetLayout(c.dev, pdsl, NULL);
+      c.DestroyBufferView(c.dev, bview_r, NULL);
+      c.DestroyBufferView(c.dev, bview_g, NULL);
+      c.DestroyBuffer(c.dev, tbuf_r, NULL);
+      c.DestroyBuffer(c.dev, tbuf_g, NULL);
+      c.FreeMemory(c.dev, tmem_r, NULL);
+      c.FreeMemory(c.dev, tmem_g, NULL);
+
+      /* 11B. Compute push descriptors + partially-bound descriptor indexing. */
+      uint64_t zero_out[2] = { 0ULL, 0ULL };
+      VkBuffer ssbo_push, ssbo_pb;
+      VkDeviceMemory smem_push, smem_pb;
+      create_buf(&c, sizeof(zero_out), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                 zero_out, &ssbo_push, &smem_push);
+      create_buf(&c, sizeof(zero_out), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                 zero_out, &ssbo_pb, &smem_pb);
+
+      VkDescriptorSetLayoutBinding cs_push_bind = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      VkDescriptorSetLayoutCreateInfo cs_pdsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+         .bindingCount = 1,
+         .pBindings = &cs_push_bind,
+      };
+      VkDescriptorSetLayout cs_pdsl;
+      CHECK_VK(c.CreateDescriptorSetLayout(c.dev, &cs_pdsl_ci, NULL, &cs_pdsl));
+      VkPipelineLayoutCreateInfo cs_ppl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &cs_pdsl,
+      };
+      VkPipelineLayout cs_pplayout;
+      CHECK_VK(c.CreatePipelineLayout(c.dev, &cs_ppl_ci, NULL, &cs_pplayout));
+
+      VkShaderModule cs = create_sm(&c, spv_cs_int64_1024,
+                                    sizeof(spv_cs_int64_1024) / 4U);
+      VkComputePipelineCreateInfo cp_push_ci = {
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = cs,
+            .pName = "main",
+         },
+         .layout = cs_pplayout,
+      };
+      VkPipeline cs_push_pipe;
+      CHECK_VK(c.CreateComputePipelines(c.dev, VK_NULL_HANDLE, 1, &cp_push_ci, NULL,
+                                         &cs_push_pipe));
+      VkDescriptorBufferInfo cs_dbi = {
+         .buffer = ssbo_push, .offset = 0, .range = sizeof(zero_out),
+      };
+      VkWriteDescriptorSet cs_push_w = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &cs_dbi,
+      };
+      begin_cmd(&c);
+      c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs_push_pipe);
+      c.CmdPushDescriptorSetKHR(c.cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                cs_pplayout, 0, 1, &cs_push_w);
+      c.CmdDispatch(c.cmd, 1, 1, 1);
+      submit_wait(&c);
+
+      /* Partially-bound descriptor set: binding 0 written, binding 1 intentionally unwritten. */
+      const VkDescriptorBindingFlags pb_flags[2] = {
+         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+      };
+      VkDescriptorSetLayoutBindingFlagsCreateInfo pb_flags_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindingFlags = pb_flags,
+      };
+      VkDescriptorSetLayoutBinding pb_binds[2] = {
+         { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+           .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+         { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+           .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+      };
+      VkDescriptorSetLayoutCreateInfo pb_dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &pb_flags_ci,
+         .bindingCount = 2,
+         .pBindings = pb_binds,
+      };
+      VkDescriptorSetLayout pb_dsl;
+      CHECK_VK(c.CreateDescriptorSetLayout(c.dev, &pb_dsl_ci, NULL, &pb_dsl));
+      VkDescriptorPoolSize pb_psz = {
+         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2,
+      };
+      VkDescriptorPoolCreateInfo pb_dpci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &pb_psz,
+      };
+      VkDescriptorPool pb_pool;
+      CHECK_VK(c.CreateDescriptorPool(c.dev, &pb_dpci, NULL, &pb_pool));
+      VkDescriptorSetAllocateInfo pb_dsai = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = pb_pool, .descriptorSetCount = 1, .pSetLayouts = &pb_dsl,
+      };
+      VkDescriptorSet pb_set;
+      CHECK_VK(c.AllocateDescriptorSets(c.dev, &pb_dsai, &pb_set));
+      VkDescriptorBufferInfo pb_dbi = {
+         .buffer = ssbo_pb, .offset = 0, .range = sizeof(zero_out),
+      };
+      VkWriteDescriptorSet pb_w = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = pb_set, .dstBinding = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &pb_dbi,
+      };
+      c.UpdateDescriptorSets(c.dev, 1, &pb_w, 0, NULL);
+
+      VkPipelineLayoutCreateInfo pb_pl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1, .pSetLayouts = &pb_dsl,
+      };
+      VkPipelineLayout pb_playout;
+      CHECK_VK(c.CreatePipelineLayout(c.dev, &pb_pl_ci, NULL, &pb_playout));
+      cp_push_ci.layout = pb_playout;
+      VkPipeline pb_pipe;
+      CHECK_VK(c.CreateComputePipelines(c.dev, VK_NULL_HANDLE, 1, &cp_push_ci, NULL,
+                                         &pb_pipe));
+
+      begin_cmd(&c);
+      c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pb_pipe);
+      c.CmdBindDescriptorSets(c.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pb_playout,
+                              0, 1, &pb_set, 0, NULL);
+      c.CmdDispatch(c.cmd, 1, 1, 1);
+      submit_wait(&c);
+
+      if (verify_pixels) {
+         uint64_t *res_p = NULL;
+         CHECK_VK(c.MapMemory(c.dev, smem_push, 0, sizeof(zero_out), 0, (void **)&res_p));
+         CHECK_TRUE(res_p[0] == 524800ULL && res_p[1] == UINT64_C(0x123456789abcdef0),
+                    "compute push descriptor SSBO output mismatch");
+         c.UnmapMemory(c.dev, smem_push);
+
+         uint64_t *res_pb = NULL;
+         CHECK_VK(c.MapMemory(c.dev, smem_pb, 0, sizeof(zero_out), 0, (void **)&res_pb));
+         CHECK_TRUE(res_pb[0] == 524800ULL && res_pb[1] == UINT64_C(0x123456789abcdef0),
+                    "partially-bound descriptor set SSBO output mismatch");
+         c.UnmapMemory(c.dev, smem_pb);
+      }
+
+      c.DestroyPipeline(c.dev, pb_pipe, NULL);
+      c.DestroyPipelineLayout(c.dev, pb_playout, NULL);
+      c.DestroyDescriptorPool(c.dev, pb_pool, NULL);
+      c.DestroyDescriptorSetLayout(c.dev, pb_dsl, NULL);
+      c.DestroyPipeline(c.dev, cs_push_pipe, NULL);
+      c.DestroyShaderModule(c.dev, cs, NULL);
+      c.DestroyPipelineLayout(c.dev, cs_pplayout, NULL);
+      c.DestroyDescriptorSetLayout(c.dev, cs_pdsl, NULL);
+      c.DestroyBuffer(c.dev, ssbo_pb, NULL);
+      c.DestroyBuffer(c.dev, ssbo_push, NULL);
+      c.FreeMemory(c.dev, smem_pb, NULL);
+      c.FreeMemory(c.dev, smem_push, NULL);
+
+      printf("  PASS [Vulkan 1.3 + Push Descriptors (gfx/template/compute) + CacheControl/Feedback + PartiallyBound]\n");
    }
 
    c.DestroyPipelineLayout(c.dev, pl_basic, NULL);
