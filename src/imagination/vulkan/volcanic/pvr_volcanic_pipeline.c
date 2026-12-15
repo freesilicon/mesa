@@ -25,6 +25,7 @@
 #include "pvr_descriptor_set.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
+#include "pvr_formats.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_volcanic_csb.h"
@@ -282,6 +283,9 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
    _mesa_blake3_update(&ctx, &robust, sizeof(robust));
    _mesa_blake3_update(&ctx, &allow_psiz, sizeof(allow_psiz));
    _mesa_blake3_update(&ctx, &stage_mask, sizeof(stage_mask));
+   _mesa_blake3_update(&ctx,
+                       pipeline->graphics.color_attachment_locations,
+                       sizeof(pipeline->graphics.color_attachment_locations));
 
    if (vs_stage) {
       if (!pvr_volcanic_stage_can_hash(vs_stage))
@@ -326,10 +330,13 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
       _mesa_blake3_update(&ctx, fs_meta, sizeof(fs_meta));
       const uint32_t rt_count = MIN2(pipeline->graphics.color_attachment_count,
                                      PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
-      for (uint32_t u = 0U; u < rt_count; u++) {
-         const nir_lower_blend_rt *rt = &fs_data->fs.blend_opts.rt[u];
+      for (uint32_t a = 0U; a < rt_count; a++) {
+         const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
+         if (loc_idx >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+            continue;
+         const nir_lower_blend_rt *rt = &fs_data->fs.blend_opts.rt[loc_idx];
          uint32_t rt_words[9] = {
-            (uint32_t)fs_data->fs.output_formats[FRAG_RESULT_DATA0 + u],
+            (uint32_t)fs_data->fs.output_formats[FRAG_RESULT_DATA0 + loc_idx],
             (uint32_t)rt->format,
             (uint32_t)rt->rgb.func,
             (uint32_t)rt->rgb.src_factor,
@@ -1314,7 +1321,8 @@ static void pvr_volcanic_init_fragment_data(
       !data->fs.uses.alpha_to_coverage &&
       rt_count <= 1U &&
       (rt_count == 0U ||
-       pvr_volcanic_is_single_dword_unorm_rt(pipeline->graphics.color_formats[0]));
+       (pipeline->graphics.color_attachment_locations[0] == 0U &&
+        pvr_volcanic_is_single_dword_unorm_rt(pipeline->graphics.color_formats[0])));
 
    if (info && info->pDynamicState) {
       for (unsigned i = 0; i < info->pDynamicState->dynamicStateCount; i++) {
@@ -1357,35 +1365,39 @@ static void pvr_volcanic_init_fragment_data(
    }
    pipeline->graphics.is_translucent = translucent;
 
-   for (uint32_t u = 0; u < rt_count; u++) {
-      const VkFormat vk_fmt = pipeline->graphics.color_formats[u];
+   for (uint32_t a = 0; a < rt_count; a++) {
+      const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
+      if (loc_idx >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+         continue;
+
+      const VkFormat vk_fmt = pipeline->graphics.color_formats[a];
       const enum pipe_format pfmt = vk_format_to_pipe_format(vk_fmt);
-      const gl_frag_result loc = FRAG_RESULT_DATA0 + u;
+      const gl_frag_result loc = FRAG_RESULT_DATA0 + loc_idx;
 
       data->fs.output_formats[loc] = pfmt;
-      data->fs.blend_opts.rt[u].format = pfmt;
-      data->fs.blend_opts.rt[u].rgb = replace;
-      data->fs.blend_opts.rt[u].alpha = replace;
-      data->fs.blend_opts.rt[u].colormask = 0xfU;
+      data->fs.blend_opts.rt[loc_idx].format = pfmt;
+      data->fs.blend_opts.rt[loc_idx].rgb = replace;
+      data->fs.blend_opts.rt[loc_idx].alpha = replace;
+      data->fs.blend_opts.rt[loc_idx].colormask = 0xfU;
 
       if (info && info->pColorBlendState &&
-          u < info->pColorBlendState->attachmentCount &&
+          a < info->pColorBlendState->attachmentCount &&
           info->pColorBlendState->pAttachments) {
          const VkPipelineColorBlendAttachmentState *att =
-            &info->pColorBlendState->pAttachments[u];
-         data->fs.blend_opts.rt[u].colormask = att->colorWriteMask;
+            &info->pColorBlendState->pAttachments[a];
+         data->fs.blend_opts.rt[loc_idx].colormask = att->colorWriteMask;
          if (!data->fs.blend_opts.logicop_enable && att->blendEnable == VK_TRUE) {
-            data->fs.blend_opts.rt[u].rgb.func =
+            data->fs.blend_opts.rt[loc_idx].rgb.func =
                vk_blend_op_to_pipe(att->colorBlendOp);
-            data->fs.blend_opts.rt[u].rgb.src_factor =
+            data->fs.blend_opts.rt[loc_idx].rgb.src_factor =
                vk_blend_factor_to_pipe(att->srcColorBlendFactor);
-            data->fs.blend_opts.rt[u].rgb.dst_factor =
+            data->fs.blend_opts.rt[loc_idx].rgb.dst_factor =
                vk_blend_factor_to_pipe(att->dstColorBlendFactor);
-            data->fs.blend_opts.rt[u].alpha.func =
+            data->fs.blend_opts.rt[loc_idx].alpha.func =
                vk_blend_op_to_pipe(att->alphaBlendOp);
-            data->fs.blend_opts.rt[u].alpha.src_factor =
+            data->fs.blend_opts.rt[loc_idx].alpha.src_factor =
                vk_blend_factor_to_pipe(att->srcAlphaBlendFactor);
-            data->fs.blend_opts.rt[u].alpha.dst_factor =
+            data->fs.blend_opts.rt[loc_idx].alpha.dst_factor =
                vk_blend_factor_to_pipe(att->dstAlphaBlendFactor);
          }
       }
@@ -1414,17 +1426,35 @@ static bool pvr_volcanic_nir_uses_fs_meta(const nir_shader *nir)
    return pvr_volcanic_nir_uses_intrinsic(nir, nir_intrinsic_load_fs_meta_pco);
 }
 
-static void pvr_volcanic_setup_fragment_data(pco_data *data,
-                                             const pco_data *vs,
-                                             nir_shader *nir,
-                                             struct vk_pipeline_layout *layout)
+static void pvr_volcanic_setup_fragment_data(
+   const struct pvr_volcanic_pipeline *pipeline,
+   pco_data *data,
+   const pco_data *vs,
+   nir_shader *nir,
+   struct vk_pipeline_layout *layout)
 {
    /* Allocate POUT registers (1 dword per R8G8B8A8_UNORM packed RT, or N dwords
-    * for wider formats) for every color output written by the shader.
+    * for wider formats) in attachment order, matching the PBE emission layout
+    * and honoring VkRenderingAttachmentLocationInfo remapping when present.
     */
+   const unsigned rt_count = MIN2(pipeline->graphics.color_attachment_count,
+                                  PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
    unsigned next_pout = 0U;
-   for (unsigned u = 0; u < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; u++) {
-      gl_frag_result loc = FRAG_RESULT_DATA0 + u;
+   for (unsigned a = 0; a < rt_count; a++) {
+      const VkFormat vk_fmt = pipeline->graphics.color_formats[a];
+      const unsigned fmt_dwords =
+         vk_fmt != VK_FORMAT_UNDEFINED
+            ? DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(vk_fmt), 4U)
+            : 1U;
+      if (fmt_dwords >= 2U && (next_pout & 1U))
+         next_pout++;
+      const unsigned att_pout = next_pout;
+      next_pout += fmt_dwords;
+
+      const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
+      if (loc_idx >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+         continue;
+      gl_frag_result loc = FRAG_RESULT_DATA0 + loc_idx;
       nir_variable *var = NULL;
       nir_foreach_shader_out_variable (candidate, nir) {
          if (candidate->data.location == loc && candidate->data.index == 0U) {
@@ -1438,13 +1468,10 @@ static void pvr_volcanic_setup_fragment_data(pco_data *data,
          continue;
       /* Output lowering has already packed the accumulator into dwords. */
       const unsigned dwords = glsl_get_components(var->type);
-      if (dwords >= 2U && (next_pout & 1U))
-         next_pout++;
       data->fs.outputs[loc] = (pco_range){
-         .start = next_pout,
+         .start = att_pout,
          .count = dwords,
       };
-      next_pout += dwords;
    }
 
    /* Allocate coefficient sets (3 dwords per scalar varying) for FS inputs. */
@@ -3432,6 +3459,8 @@ static void pvr_volcanic_gpl_capture_fout_state(
 
    pipeline->graphics.color_attachment_count = 0U;
    memset(pipeline->graphics.color_formats, 0, sizeof(pipeline->graphics.color_formats));
+   memset(pipeline->graphics.color_attachment_locations, MESA_VK_ATTACHMENT_UNUSED,
+          sizeof(pipeline->graphics.color_attachment_locations));
    if (info->renderPass != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, info->renderPass);
       const struct pvr_volcanic_subpass *subpass = &pass->subpasses[info->subpass];
@@ -3440,6 +3469,7 @@ static void pvr_volcanic_gpl_capture_fout_state(
          uint32_t index = subpass->color_attachments[a];
          if (index != VK_ATTACHMENT_UNUSED)
             pipeline->graphics.color_formats[a] = pass->attachment_formats[index];
+         pipeline->graphics.color_attachment_locations[a] = (uint8_t)a;
       }
    } else {
       const VkPipelineRenderingCreateInfo *rendering =
@@ -3449,6 +3479,23 @@ static void pvr_volcanic_gpl_capture_fout_state(
             MIN2(rendering->colorAttachmentCount, ARRAY_SIZE(pipeline->graphics.color_formats));
          memcpy(pipeline->graphics.color_formats, rendering->pColorAttachmentFormats,
                 pipeline->graphics.color_attachment_count * sizeof(VkFormat));
+         for (uint32_t a = 0U; a < pipeline->graphics.color_attachment_count; a++)
+            pipeline->graphics.color_attachment_locations[a] = (uint8_t)a;
+      }
+      const VkRenderingAttachmentLocationInfo *loc_info =
+         vk_find_struct_const(info->pNext, RENDERING_ATTACHMENT_LOCATION_INFO);
+      if (loc_info && loc_info->pColorAttachmentLocations) {
+         const uint32_t loc_cnt =
+            MIN2(loc_info->colorAttachmentCount,
+                 MIN2(pipeline->graphics.color_attachment_count,
+                      PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS));
+         for (uint32_t a = 0U; a < loc_cnt; a++) {
+            const uint32_t loc = loc_info->pColorAttachmentLocations[a];
+            pipeline->graphics.color_attachment_locations[a] =
+               (loc < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+                  ? (uint8_t)loc
+                  : MESA_VK_ATTACHMENT_UNUSED;
+         }
       }
    }
 
@@ -3704,6 +3751,9 @@ static VkResult pvr_volcanic_gpl_merge_library(
       dst->graphics.color_attachment_count = src->graphics.color_attachment_count;
       memcpy(dst->graphics.color_formats, src->graphics.color_formats,
              sizeof(dst->graphics.color_formats));
+      memcpy(dst->graphics.color_attachment_locations,
+             src->graphics.color_attachment_locations,
+             sizeof(dst->graphics.color_attachment_locations));
       dst->graphics.sample_mask = src->graphics.sample_mask;
       dst->graphics.alpha_to_coverage = src->graphics.alpha_to_coverage;
       dst->graphics.alpha_to_one = src->graphics.alpha_to_one;
@@ -5054,8 +5104,14 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
       _mesa_blake3_update(&bctx, pipeline->graphics.fs_gpl_output_types,
                           sizeof(pipeline->graphics.fs_gpl_output_types));
       _mesa_blake3_update(&bctx, &rt_count, sizeof(rt_count));
+      _mesa_blake3_update(&bctx, pipeline->graphics.color_attachment_locations,
+                          sizeof(pipeline->graphics.color_attachment_locations));
       for (uint32_t u = 0U; u < rt_count; u++) {
-         const nir_lower_blend_rt *rt = &pipeline->graphics.fout_blend_opts.rt[u];
+         const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[u];
+         const nir_lower_blend_rt *rt =
+            loc_idx < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS
+               ? &pipeline->graphics.fout_blend_opts.rt[loc_idx]
+               : &pipeline->graphics.fout_blend_opts.rt[u];
          uint32_t rtw[9] = {
             (uint32_t)vk_format_to_pipe_format(pipeline->graphics.color_formats[u]),
             (uint32_t)rt->format,
@@ -5135,11 +5191,16 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
       };
       epilog_data.common.shareds = MAX2(epilog_data.common.shareds, fs_meta_sh_start + 1U);
    }
-   for (uint32_t u = 0U; u < rt_count; u++) {
+   uint32_t mapped_loc_mask = 0U;
+   for (uint32_t a = 0U; a < rt_count; a++) {
+      const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
+      if (loc_idx >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+         continue;
+      mapped_loc_mask |= BITFIELD_BIT(loc_idx);
       const enum pipe_format pfmt =
-         vk_format_to_pipe_format(pipeline->graphics.color_formats[u]);
-      epilog_data.fs.output_formats[FRAG_RESULT_DATA0 + u] = pfmt;
-      epilog_data.fs.blend_opts.rt[u].format = pfmt;
+         vk_format_to_pipe_format(pipeline->graphics.color_formats[a]);
+      epilog_data.fs.output_formats[FRAG_RESULT_DATA0 + loc_idx] = pfmt;
+      epilog_data.fs.blend_opts.rt[loc_idx].format = pfmt;
    }
 
    unsigned slot_idx = 0U;
@@ -5147,6 +5208,10 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
    for (unsigned rt = 0U; rt < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; rt++) {
       if (!(pipeline->graphics.fs_gpl_output_mask & BITFIELD_BIT(rt)))
          continue;
+      if (!(mapped_loc_mask & BITFIELD_BIT(rt))) {
+         next_abi_temp += 4U;
+         continue;
+      }
       const uint8_t comps = CLAMP(pipeline->graphics.fs_gpl_output_comps[rt], 1U, 4U);
       const uint8_t btype = pipeline->graphics.fs_gpl_output_types[rt];
       const enum glsl_base_type gtype = pvr_volcanic_gpl_base_type_to_glsl(btype);
@@ -5183,7 +5248,7 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
          .io_semantics = { .location = FRAG_RESULT_DATA0 + rt, .num_slots = 1 });
    }
 
-   if (pipeline->graphics.fs_gpl_dual_src) {
+   if (pipeline->graphics.fs_gpl_dual_src && (mapped_loc_mask & BITFIELD_BIT(0))) {
       const uint8_t comps = CLAMP(pipeline->graphics.fs_gpl_dual_src_comps, 1U, 4U);
       const uint8_t btype = pipeline->graphics.fs_gpl_dual_src_type;
       const enum glsl_base_type gtype = pvr_volcanic_gpl_base_type_to_glsl(btype);
@@ -5229,8 +5294,21 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
    pco_postprocess_nir(ctx, b.shader, &epilog_data);
 
    unsigned next_pout = 0U;
-   for (unsigned u = 0U; u < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; u++) {
-      gl_frag_result loc = FRAG_RESULT_DATA0 + u;
+   for (unsigned a = 0U; a < rt_count; a++) {
+      const VkFormat vk_fmt = pipeline->graphics.color_formats[a];
+      const unsigned fmt_dwords =
+         vk_fmt != VK_FORMAT_UNDEFINED
+            ? DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(vk_fmt), 4U)
+            : 1U;
+      if (fmt_dwords >= 2U && (next_pout & 1U))
+         next_pout++;
+      const unsigned att_pout = next_pout;
+      next_pout += fmt_dwords;
+
+      const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
+      if (loc_idx >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+         continue;
+      gl_frag_result loc = FRAG_RESULT_DATA0 + loc_idx;
       nir_variable *var = NULL;
       nir_foreach_shader_out_variable (candidate, b.shader) {
          if (candidate->data.location == loc && candidate->data.index == 0U) {
@@ -5243,13 +5321,10 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
       if (!var)
          continue;
       const unsigned dwords = glsl_get_components(var->type);
-      if (dwords >= 2U && (next_pout & 1U))
-         next_pout++;
       epilog_data.fs.outputs[loc] = (pco_range){
-         .start = next_pout,
+         .start = att_pout,
          .count = dwords,
       };
-      next_pout += dwords;
    }
    pvr_volcanic_alloc_shader_constants(&epilog_data, MESA_SHADER_FRAGMENT);
 
@@ -5502,7 +5577,7 @@ static VkResult pvr_volcanic_gpl_link_lto(
 
    if (fs_nir) {
       pco_postprocess_nir(ctx, fs_nir, &fs_data);
-      pvr_volcanic_setup_fragment_data(&fs_data, &vs_data, fs_nir, fs_layout);
+      pvr_volcanic_setup_fragment_data(pipeline, &fs_data, &vs_data, fs_nir, fs_layout);
       pco_shader *fs_shader = pco_trans_nir(ctx, fs_nir, &fs_data, mem_ctx);
       vk_free2(&device->vk.alloc, allocator, pipeline->graphics.fs_binary_copy);
       pipeline->graphics.fs_binary_copy = NULL;
@@ -6055,6 +6130,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
       }
 
+      for (uint32_t a = 0U; a < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; a++)
+         pipeline->graphics.color_attachment_locations[a] = MESA_VK_ATTACHMENT_UNUSED;
+
       if (info->renderPass != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, info->renderPass);
          const struct pvr_volcanic_subpass *subpass = &pass->subpasses[info->subpass];
@@ -6063,6 +6141,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             uint32_t index = subpass->color_attachments[a];
             if (index != VK_ATTACHMENT_UNUSED)
                pipeline->graphics.color_formats[a] = pass->attachment_formats[index];
+            pipeline->graphics.color_attachment_locations[a] = (uint8_t)a;
          }
       } else {
          const VkPipelineRenderingCreateInfo *rendering =
@@ -6072,6 +6151,23 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                MIN2(rendering->colorAttachmentCount, ARRAY_SIZE(pipeline->graphics.color_formats));
             memcpy(pipeline->graphics.color_formats, rendering->pColorAttachmentFormats,
                    pipeline->graphics.color_attachment_count * sizeof(VkFormat));
+            for (uint32_t a = 0U; a < pipeline->graphics.color_attachment_count; a++)
+               pipeline->graphics.color_attachment_locations[a] = (uint8_t)a;
+         }
+         const VkRenderingAttachmentLocationInfo *loc_info =
+            vk_find_struct_const(info->pNext, RENDERING_ATTACHMENT_LOCATION_INFO);
+         if (loc_info && loc_info->pColorAttachmentLocations) {
+            const uint32_t loc_cnt =
+               MIN2(loc_info->colorAttachmentCount,
+                    MIN2(pipeline->graphics.color_attachment_count,
+                         PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS));
+            for (uint32_t a = 0U; a < loc_cnt; a++) {
+               const uint32_t loc = loc_info->pColorAttachmentLocations[a];
+               pipeline->graphics.color_attachment_locations[a] =
+                  (loc < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+                     ? (uint8_t)loc
+                     : MESA_VK_ATTACHMENT_UNUSED;
+            }
          }
       }
 
@@ -6419,7 +6515,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
 
       if (result == VK_SUCCESS && fs_nir) {
          pco_postprocess_nir(ctx, fs_nir, &fs_data);
-         pvr_volcanic_setup_fragment_data(&fs_data, &vs_data, fs_nir, pipeline->layout);
+         pvr_volcanic_setup_fragment_data(pipeline, &fs_data, &vs_data, fs_nir,
+                                          pipeline->layout);
          if (pvr_volcanic_nir_uses_intrinsic(fs_nir, nir_intrinsic_load_packed_sample_location_pco) &&
              fs_data.fs.sample_locations.count == 0U) {
             mesa_loge("pvr/volcanic: gl_SamplePosition requires sample-location shared table (unsupported)");

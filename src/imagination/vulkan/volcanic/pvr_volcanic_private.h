@@ -149,6 +149,7 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_nir_instr_count;
          uint32_t color_attachment_count;
          VkFormat color_formats[8];
+         uint8_t color_attachment_locations[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
 
          VkSampleMask sample_mask;
          bool alpha_to_coverage;
@@ -879,12 +880,17 @@ struct pvr_volcanic_cmd_buffer {
    const struct pvr_volcanic_pipeline *compute_pipeline;
    const struct pvr_volcanic_render_pass *render_pass;
    bool in_render_pass;
+   bool in_dynamic_rendering;
+   uint32_t dyn_color_store_mask;
+   bool dyn_depth_store;
+   bool dyn_stencil_store;
    bool geom_wait_frag_pending;
    uint32_t subpass_idx;
    VkRect2D render_area;
    struct pvr_volcanic_attachment_state *attachments;
    const struct pvr_volcanic_sub_cmd *render_sub_cmd;
    const struct pvr_image_view *color_view;
+   const struct pvr_image_view *ds_view;
 
    const struct pvr_descriptor_set *compute_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t compute_dynamic_offsets[PVR_MAX_DESCRIPTOR_SETS][PVR_MAX_DYNAMIC_BUFFERS];

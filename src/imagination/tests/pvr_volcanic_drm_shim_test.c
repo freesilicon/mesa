@@ -2121,7 +2121,7 @@ static int run_shim_test(enum fence_mode mode,
    const VkApplicationInfo app_info = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
       .pApplicationName = "pvr_volcanic_drm_shim_test",
-      .apiVersion = VK_API_VERSION_1_3,
+      .apiVersion = VK_API_VERSION_1_4,
    };
    const VkInstanceCreateInfo inst_ci = {
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -2150,7 +2150,11 @@ static int run_shim_test(enum fence_mode mode,
 
    VkPhysicalDevice pdev = VK_NULL_HANDLE;
    for (uint32_t i = 0; i < pd_count; i++) {
+      VkPhysicalDeviceVulkan14Properties props14 = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES,
+      };
       VkPhysicalDevicePushDescriptorPropertiesKHR push_props = {
+         .pNext = &props14,
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR,
       };
       VkPhysicalDeviceVulkan13Properties props13 = {
@@ -2183,8 +2187,15 @@ static int run_shim_test(enum fence_mode mode,
       if (strstr(props2.properties.deviceName, "DXT-48-1536") != NULL) {
          pdev = pdevs[i];
          assert(VK_VERSION_MAJOR(props2.properties.apiVersion) == 1U &&
-                VK_VERSION_MINOR(props2.properties.apiVersion) >= 3U);
+                VK_VERSION_MINOR(props2.properties.apiVersion) >= 4U);
          assert(push_props.maxPushDescriptors == 32U);
+         assert(props14.maxPushDescriptors == 32U);
+         assert(props14.maxCombinedImageSamplerDescriptorCount == 3U);
+         assert(props14.blockTexelViewCompatibleMultipleLayers == VK_FALSE);
+         assert(props14.fragmentShadingRateClampCombinerInputs == VK_FALSE);
+         assert(props14.dynamicRenderingLocalReadDepthStencilAttachments == VK_FALSE);
+         assert(props14.dynamicRenderingLocalReadMultisampledAttachments == VK_FALSE);
+         assert(props14.identicalMemoryTypeRequirements == VK_FALSE);
          assert(props13.maxInlineUniformTotalSize == 4U * 256U);
          assert(props12.maxUpdateAfterBindDescriptorsInAllPools >= 57U);
          assert(props12.maxPerStageDescriptorUpdateAfterBindSamplers == 16U);
@@ -2205,7 +2216,11 @@ static int run_shim_test(enum fence_mode mode,
          assert(props2.properties.limits.maxFramebufferWidth == 32768U);
 
          LOAD_INST(vkGetPhysicalDeviceFeatures2);
+         VkPhysicalDeviceVulkan14Features feat14 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
+         };
          VkPhysicalDeviceVulkan13Features feat13 = {
+            .pNext = &feat14,
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
          };
          VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb_caps = {
@@ -2236,6 +2251,14 @@ static int run_shim_test(enum fence_mode mode,
          assert(feat12.descriptorBindingUniformBufferUpdateAfterBind == VK_FALSE);
          assert(feat13.pipelineCreationCacheControl == VK_TRUE);
          assert(feat13.descriptorBindingInlineUniformBlockUpdateAfterBind == VK_FALSE);
+         assert(feat14.maintenance6 == VK_TRUE);
+         assert(feat14.dynamicRenderingLocalRead == VK_TRUE);
+         assert(feat14.maintenance5 == VK_TRUE);
+         assert(feat14.pushDescriptor == VK_TRUE);
+         assert(feat14.pipelineRobustness == VK_TRUE);
+         assert(feat14.indexTypeUint8 == VK_TRUE);
+         assert(feat14.hostImageCopy == VK_FALSE);
+         assert(feat14.pipelineProtectedAccess == VK_FALSE);
 
          printf("Enumerated Volcanic device: %s (subgroupSize=%u, maxInvoc=%u, maxSSBO=%u)\n",
                 props2.properties.deviceName,
@@ -2258,14 +2281,19 @@ static int run_shim_test(enum fence_mode mode,
    bool has_cache_ctrl = false;
    bool has_feedback = false;
    bool has_desc_indexing = false;
+   bool has_maint6 = false;
+   bool has_dyn_local_read = false;
    for (unsigned i = 0; i < extension_count; i++) {
       has_xfb |= !strcmp(extensions[i].extensionName, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
       has_push_desc |= !strcmp(extensions[i].extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
       has_cache_ctrl |= !strcmp(extensions[i].extensionName, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
       has_feedback |= !strcmp(extensions[i].extensionName, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
       has_desc_indexing |= !strcmp(extensions[i].extensionName, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+      has_maint6 |= !strcmp(extensions[i].extensionName, VK_KHR_MAINTENANCE_6_EXTENSION_NAME);
+      has_dyn_local_read |= !strcmp(extensions[i].extensionName, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
    }
-   assert(has_xfb && has_push_desc && has_cache_ctrl && has_feedback && has_desc_indexing);
+   assert(has_xfb && has_push_desc && has_cache_ctrl && has_feedback &&
+          has_desc_indexing && has_maint6 && has_dyn_local_read);
    free(extensions);
 
    /* Create real Volcanic VkDevice. */
@@ -2279,14 +2307,26 @@ static int run_shim_test(enum fence_mode mode,
    const char *enabled_extensions[] = { VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME,
                                        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
                                        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+                                       VK_KHR_MAINTENANCE_6_EXTENSION_NAME,
+                                       VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME,
                                        VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
                                        VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME,
                                        VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
                                        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
                                        VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
                                        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME };
+   const VkPhysicalDeviceDynamicRenderingLocalReadFeatures dyn_local_read_feature = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES,
+      .dynamicRenderingLocalRead = VK_TRUE,
+   };
+   const VkPhysicalDeviceMaintenance6Features maint6_feature = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES,
+      .pNext = (void *)&dyn_local_read_feature,
+      .maintenance6 = VK_TRUE,
+   };
    const VkPhysicalDeviceDescriptorIndexingFeatures desc_indexing_feature = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
+      .pNext = (void *)&maint6_feature,
       .descriptorBindingPartiallyBound = VK_TRUE,
       .descriptorBindingUpdateUnusedWhilePending = VK_TRUE,
    };
@@ -2816,6 +2856,105 @@ static int run_shim_test(enum fence_mode mode,
       p_vkCmdDispatch(pcb, 1, 1, 1);
       p_vkCmdPushDescriptorSetWithTemplateKHR(pcb, ptmpl, pplayout, 0, &dbi);
       p_vkCmdDispatch(pcb, 1, 1, 1);
+
+      /* Vulkan 1.4: maintenance6 BindBufferMemory2/BindImageMemory2 VkBindMemoryStatus,
+       * null CmdBindIndexBuffer2, and dynamic_rendering_local_read commands. */
+      {
+         LOAD_DEV(vkBindBufferMemory2);
+         LOAD_DEV(vkBindImageMemory2);
+         LOAD_DEV(vkCmdBindIndexBuffer2);
+         LOAD_DEV(vkCmdSetRenderingAttachmentLocations);
+         LOAD_DEV(vkCmdSetRenderingInputAttachmentIndices);
+
+         const VkBufferCreateInfo m6_bci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = 256,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+         };
+         VkBuffer m6_buf = VK_NULL_HANDLE;
+         assert(p_vkCreateBuffer(device, &m6_bci, NULL, &m6_buf) == VK_SUCCESS);
+         VkMemoryRequirements m6_breq;
+         p_vkGetBufferMemoryRequirements(device, m6_buf, &m6_breq);
+         const VkMemoryAllocateInfo m6_bai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = m6_breq.size,
+            .memoryTypeIndex = 0,
+         };
+         VkDeviceMemory m6_bmem = VK_NULL_HANDLE;
+         assert(p_vkAllocateMemory(device, &m6_bai, NULL, &m6_bmem) == VK_SUCCESS);
+         VkResult bind_buf_status_res = VK_ERROR_UNKNOWN;
+         const VkBindMemoryStatus bind_buf_status = {
+            .sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS,
+            .pResult = &bind_buf_status_res,
+         };
+         const VkBindBufferMemoryInfo bind_buf_info = {
+            .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+            .pNext = &bind_buf_status,
+            .buffer = m6_buf,
+            .memory = m6_bmem,
+            .memoryOffset = 0,
+         };
+         assert(p_vkBindBufferMemory2(device, 1, &bind_buf_info) == VK_SUCCESS);
+         assert(bind_buf_status_res == VK_SUCCESS);
+         p_vkDestroyBuffer(device, m6_buf, NULL);
+         p_vkFreeMemory(device, m6_bmem, NULL);
+
+         const VkImageCreateInfo m6_ici = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = { 32, 32, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         };
+         VkImage m6_img = VK_NULL_HANDLE;
+         assert(p_vkCreateImage(device, &m6_ici, NULL, &m6_img) == VK_SUCCESS);
+         VkMemoryRequirements m6_ireq;
+         p_vkGetImageMemoryRequirements(device, m6_img, &m6_ireq);
+         const VkMemoryAllocateInfo m6_iai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = m6_ireq.size,
+            .memoryTypeIndex = 0,
+         };
+         VkDeviceMemory m6_imem = VK_NULL_HANDLE;
+         assert(p_vkAllocateMemory(device, &m6_iai, NULL, &m6_imem) == VK_SUCCESS);
+         VkResult bind_img_status_res = VK_ERROR_UNKNOWN;
+         const VkBindMemoryStatus bind_img_status = {
+            .sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS,
+            .pResult = &bind_img_status_res,
+         };
+         const VkBindImageMemoryInfo bind_img_info = {
+            .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+            .pNext = &bind_img_status,
+            .image = m6_img,
+            .memory = m6_imem,
+            .memoryOffset = 0,
+         };
+         assert(p_vkBindImageMemory2(device, 1, &bind_img_info) == VK_SUCCESS);
+         assert(bind_img_status_res == VK_SUCCESS);
+         p_vkDestroyImage(device, m6_img, NULL);
+         p_vkFreeMemory(device, m6_imem, NULL);
+
+         p_vkCmdBindIndexBuffer2(pcb, VK_NULL_HANDLE, 0, 0, VK_INDEX_TYPE_UINT16);
+         const uint32_t loc0 = 0U;
+         const VkRenderingAttachmentLocationInfo loc_info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO,
+            .colorAttachmentCount = 1,
+            .pColorAttachmentLocations = &loc0,
+         };
+         const VkRenderingInputAttachmentIndexInfo ia_info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO,
+            .colorAttachmentCount = 1,
+            .pColorAttachmentInputIndices = &loc0,
+         };
+         p_vkCmdSetRenderingAttachmentLocations(pcb, &loc_info);
+         p_vkCmdSetRenderingInputAttachmentIndices(pcb, &ia_info);
+      }
+
       assert(p_vkEndCommandBuffer(pcb) == VK_SUCCESS);
 
       p_vkDestroyCommandPool(device, pcp, NULL);
