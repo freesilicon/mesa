@@ -688,11 +688,16 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
                                const VkBindBufferMemoryInfo *pBindInfos)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
-   uint32_t i;
+   VkResult first_error = VK_SUCCESS;
 
-   for (i = 0; i < bindInfoCount; i++) {
+   /* VK_KHR_maintenance6: attempt every bind without rolling back earlier
+    * successful binds, report per-entry VkBindMemoryStatus when chained, and
+    * return the first error if any bind failed. */
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(pvr_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
+      const VkBindMemoryStatus *status =
+         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
 
       VkResult result = pvr_bind_memory(device,
                                         mem,
@@ -701,21 +706,19 @@ VkResult pvr_BindBufferMemory2(VkDevice _device,
                                         buffer->alignment,
                                         &buffer->vma,
                                         &buffer->dev_addr);
-      if (result != VK_SUCCESS) {
-         while (i--) {
-            VK_FROM_HANDLE(pvr_buffer, buffer, pBindInfos[i].buffer);
-            pvr_unbind_memory(device, buffer->vma);
-            buffer->vma = NULL;
-            buffer->dev_addr = PVR_DEV_ADDR_INVALID;
-            buffer->vk.device_address = 0;
-         }
+      if (status && status->pResult)
+         *status->pResult = result;
 
-         return result;
+      if (result != VK_SUCCESS) {
+         if (first_error == VK_SUCCESS)
+            first_error = result;
+         continue;
       }
+
       buffer->vk.device_address = buffer->dev_addr.addr;
    }
 
-   return VK_SUCCESS;
+   return first_error;
 }
 
 /* Event functions. */

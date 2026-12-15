@@ -545,13 +545,18 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                               const VkBindImageMemoryInfo *pBindInfos)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
-   VkResult result;
-   uint32_t i;
+   VkResult first_error = VK_SUCCESS;
 
-   for (i = 0; i < bindInfoCount; i++) {
+   /* VK_KHR_maintenance6: attempt every bind without rolling back earlier
+    * successful binds, report per-entry VkBindMemoryStatus when chained, and
+    * return the first error if any bind failed. */
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(pvr_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
+      const VkBindMemoryStatus *status =
+         vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
       VkDeviceSize offset = pBindInfos[i].memoryOffset;
+      VkResult result = VK_SUCCESS;
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
       result = pvr_android_bind_image_memory(device,
@@ -559,11 +564,9 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                                              &pBindInfos[i],
                                              &mem,
                                              &offset);
-      if (result != VK_SUCCESS)
-         goto err_unbind;
 #endif
 #if PVR_USE_WSI_PLATFORM
-      if (!mem) {
+      if (result == VK_SUCCESS && !mem) {
          const VkBindImageMemorySwapchainInfoKHR *swapchain_info =
             vk_find_struct_const(pBindInfos[i].pNext,
                                  BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
@@ -580,29 +583,22 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
       }
 #endif
 
-      result = pvr_bind_memory(device,
-                               mem,
-                               offset,
-                               image->total_size,
-                               image->alignment,
-                               &image->vma,
-                               &image->dev_addr);
-      if (result != VK_SUCCESS)
-         goto err_unbind;
+      if (result == VK_SUCCESS) {
+         result = pvr_bind_memory(device,
+                                  mem,
+                                  offset,
+                                  image->total_size,
+                                  image->alignment,
+                                  &image->vma,
+                                  &image->dev_addr);
+      }
+      if (status && status->pResult)
+         *status->pResult = result;
+      if (result != VK_SUCCESS && first_error == VK_SUCCESS)
+         first_error = result;
    }
 
-   return VK_SUCCESS;
-
-err_unbind:
-   while (i--) {
-      VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
-
-      pvr_unbind_memory(device, image->vma);
-      image->vma = NULL;
-      image->dev_addr = PVR_DEV_ADDR_INVALID;
-   }
-
-   return result;
+   return first_error;
 }
 
 void pvr_get_image_subresource_layout(const struct pvr_image *image,
