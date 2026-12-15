@@ -84,6 +84,8 @@ typedef struct _pco_vs_data {
    unsigned f16_npc; /** Number of F16 NPC varyings. */
 
    unsigned vtxouts; /** How many vertex outputs are written to. */
+
+   bool gpl_prolog; /** Emit stores to VTXIN registers instead of UVSW. */
 } pco_vs_data;
 
 enum pco_front_face_op {
@@ -154,6 +156,10 @@ typedef struct _pco_fs_data {
    struct {
       bool color_write_enable;
    } meta_present;
+
+   bool gpl_defer_epilogue; /** Write raw color outputs to reserved TEMP ABI regs. */
+   bool gpl_epilogue; /** Read raw color inputs from reserved TEMP ABI regs. */
+   pco_range gpl_dual_src_output; /** Reserved TEMP range for dual-source RT0 index=1. */
 } pco_fs_data;
 
 /** PCO compute shader-specific data. */
@@ -316,6 +322,10 @@ typedef struct _pco_data {
       bool schedule_for_pressure;
       bool uses_wait_scoreboard;
       bool quiet;
+      unsigned reserved_temps; /**< Reserved TEMP[0..N-1] ABI handoff registers. */
+      bool omit_ctrl_end; /**< Drain fences and fall through instead of CTRL.END. */
+      bool olchk_pre_emitted; /**< Predecessor phase already emitted CTRL.OLCHK. */
+      bool olchk_was_emitted; /**< Output: whether CTRL.OLCHK was emitted. */
    } volcanic;
 } pco_data;
 

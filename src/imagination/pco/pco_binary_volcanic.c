@@ -3869,6 +3869,7 @@ static unsigned vemit_scratch_temp_base(struct vemit_ctx *vc)
 {
    if (vc->scratch_temp_base == UINT16_MAX) {
       unsigned temps = vc->live_temps ? vc->live_temps : vc->ra_temps;
+      temps = MAX2(temps, vc->shader->data.volcanic.reserved_temps);
       /* A folded DMA address can refer to an offset after its last PCO
        * use. Keep these deferred reads outside the scratch region too.
        */
@@ -5140,7 +5141,9 @@ static bool vemit_reg_copy(struct vemit_ctx *vc,
                            bool abs,
                            bool flr)
 {
-   if (dst.bank == PCO_VOLCANIC_BANK_TEMP && src.bank == dst.bank &&
+   if ((dst.bank == PCO_VOLCANIC_BANK_TEMP ||
+        dst.bank == PCO_VOLCANIC_BANK_VI) &&
+       src.bank == dst.bank &&
        src.index == dst.index && !neg && !abs && !flr)
       return true;
 
@@ -9936,8 +9939,13 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       vc.drc_wait_fence_mask = 0;
       vc.wf0_from_mov_d0 = false;
       vemit_clear_d0_state(&vc);
-      vc.emitted_olchk = false;
-      vc.func_has_pout = false;
+      vc.emitted_olchk =
+         (func->type == PCO_FUNC_TYPE_ENTRYPOINT) &&
+         shader->data.volcanic.olchk_pre_emitted;
+      vc.func_has_pout =
+         (func->type == PCO_FUNC_TYPE_ENTRYPOINT) &&
+         shader->stage == MESA_SHADER_FRAGMENT &&
+         shader->data.fs.gpl_defer_epilogue;
       vc.func_has_isp_fb = false;
       vc.has_last_psb_wr = false;
       vc.last_psb_wr_dword = 0;
@@ -10075,6 +10083,23 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       }
       if (!ok)
          break;
+
+      if (func->type == PCO_FUNC_TYPE_ENTRYPOINT)
+         shader->data.volcanic.olchk_was_emitted = vc.emitted_olchk;
+
+      if (shader->data.volcanic.omit_ctrl_end &&
+          func->type == PCO_FUNC_TYPE_ENTRYPOINT) {
+         uint8_t end_fw = vemit_end_wait(&vc, vc.wf_batch_limit);
+         if (end_fw != 0U) {
+            ok = vemit_ctrl(&vc, (struct pco_volcanic_ctrl){
+               .op = PCO_VOLCANIC_CTRL_NOP,
+               .fence_wait = end_fw & 0x3U,
+            });
+            if (!ok)
+               break;
+         }
+         continue;
+      }
 
       /* Mark the final direct POUTWRITE (ISA_PSB_WR wr_mode=1) in a fragment
        * shader with end_flag=1 (W0[13]=1) before CTRL.END.

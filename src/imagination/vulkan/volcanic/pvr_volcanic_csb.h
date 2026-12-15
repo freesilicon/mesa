@@ -117,6 +117,22 @@ struct pvr_volcanic_coeff_pds_info {
    bool emit_w;
 };
 
+struct pvr_volcanic_coeff_map_entry {
+   uint16_t dest_cf_set;
+   uint16_t src_slot;
+   uint8_t count; /* 1..4 */
+   bool persp;
+   bool flat;
+};
+
+struct pvr_volcanic_coeff_pds_mapped_info {
+   bool emit_z;
+   bool emit_w;
+   uint32_t flat_vertex;
+   uint32_t entry_count;
+   struct pvr_volcanic_coeff_map_entry entries[32];
+};
+
 struct pvr_volcanic_tex_image_info {
    uint32_t width;
    uint32_t height;
@@ -547,6 +563,10 @@ void pvr_volcanic_emit_vertex_pds_vbo_multi(
 
 void pvr_volcanic_emit_coeff_pds(
    const struct pvr_volcanic_coeff_pds_info *info,
+   struct pvr_volcanic_compute_pds_prog *prog_out);
+
+void pvr_volcanic_emit_coeff_pds_mapped(
+   const struct pvr_volcanic_coeff_pds_mapped_info *info,
    struct pvr_volcanic_compute_pds_prog *prog_out);
 
 void pvr_volcanic_emit_sh_dma_pds(

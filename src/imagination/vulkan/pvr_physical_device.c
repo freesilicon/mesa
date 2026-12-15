@@ -142,6 +142,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_draw_indirect_count = is_volcanic,
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
+      .KHR_dynamic_rendering_local_read = is_volcanic,
       .KHR_external_fence = true,
       .KHR_external_fence_fd = true,
       .KHR_external_memory = true,
@@ -163,10 +164,12 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_maintenance3 = true,
       .KHR_maintenance4 = true,
       .KHR_maintenance5 = true,
+      .KHR_maintenance6 = is_volcanic,
       .KHR_maintenance7 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_pipeline_executable_properties = true,
+      .KHR_pipeline_library = is_volcanic,
       .KHR_present_id = PVR_USE_WSI_PLATFORM,
       .KHR_present_id2 = PVR_USE_WSI_PLATFORM,
       .KHR_present_wait = PVR_USE_WSI_PLATFORM,
@@ -227,6 +230,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_external_memory_dma_buf = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
+      .EXT_graphics_pipeline_library = is_volcanic,
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
       .EXT_image_drm_format_modifier = true,
@@ -401,6 +405,9 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.4 / VK_KHR_maintenance5 */
       .maintenance5 = true,
 
+      /* Vulkan 1.4 / VK_KHR_maintenance6 */
+      .maintenance6 = is_volcanic,
+
       /* VK_KHR_maintenance7 */
       .maintenance7 = true,
 
@@ -522,6 +529,10 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.4 / VK_EXT_pipeline_robustness */
       .pipelineRobustness = is_volcanic,
 
+      /* Vulkan 1.4 optional features (honest false) */
+      .pipelineProtectedAccess = false,
+      .hostImageCopy = false,
+
       /* Vulkan 1.3 / VK_EXT_private_data */
       .privateData = true,
 
@@ -621,8 +632,11 @@ static void pvr_physical_device_get_supported_features(
       /* VK_EXT_zero_initialize_device_memory */
       .zeroInitializeDeviceMemory = true,
 
-      /* Vulkan 1.2 / VK_KHR_dynamic_rendering */
+      /* Vulkan 1.3 / VK_KHR_dynamic_rendering */
       .dynamicRendering = true,
+
+      /* Vulkan 1.4 / VK_KHR_dynamic_rendering_local_read */
+      .dynamicRenderingLocalRead = is_volcanic,
 
       /* VK_KHR_pipeline_executable_properties */
       .pipelineExecutableInfo = true,
@@ -635,6 +649,9 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_KHR_internally_synchronized_queues */
       .internallySynchronizedQueues = true,
+
+      /* VK_EXT_graphics_pipeline_library */
+      .graphicsPipelineLibrary = is_volcanic,
    };
 }
 
@@ -645,7 +662,7 @@ static uint32_t get_api_version(const struct pvr_device_info *const dev_info)
       return version_override;
 
    if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
-      return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
+      return VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
 
    return VK_MAKE_API_VERSION(0, 1, 2, VK_HEADER_VERSION);
 }
@@ -1098,6 +1115,18 @@ static bool pvr_physical_device_get_properties(
       .nonStrictSinglePixelWideLinesUseParallelogram = false,
       .nonStrictWideLinesUseParallelogram = true,
 
+      /* Vulkan 1.4 / VK_KHR_maintenance6 */
+      .blockTexelViewCompatibleMultipleLayers = false,
+      .maxCombinedImageSamplerDescriptorCount = 3U,
+      .fragmentShadingRateClampCombinerInputs = false,
+
+      /* Vulkan 1.4 / VK_KHR_dynamic_rendering_local_read */
+      .dynamicRenderingLocalReadDepthStencilAttachments = false,
+      .dynamicRenderingLocalReadMultisampledAttachments = false,
+
+      /* Vulkan 1.4 / VK_EXT_host_image_copy (disabled) */
+      .identicalMemoryTypeRequirements = false,
+
       /* Vulkan 1.4 / VK_EXT_vertex_attribute_divisor / VK_KHR_vertex_attribute_divisor */
       .maxVertexAttribDivisor = UINT32_MAX,
       .supportsNonZeroFirstInstance = true,
@@ -1149,6 +1178,11 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic = PVR_MAX_DESCRIPTOR_SET_UNIFORM_DYNAMIC_BUFFERS,
       .maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = PVR_MAX_DESCRIPTOR_SET_STORAGE_DYNAMIC_BUFFERS,
       .maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = PVR_MAX_DYNAMIC_BUFFERS,
+
+      /* VK_EXT_graphics_pipeline_library */
+      .graphicsPipelineLibraryFastLinking =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC,
+      .graphicsPipelineLibraryIndependentInterpolationDecoration = false,
    };
 
    if (strlen(pdevice->instance->drirc.debug.force_vk_devicename) > 0) {
