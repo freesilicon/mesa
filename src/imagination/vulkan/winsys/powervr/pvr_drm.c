@@ -22,8 +22,13 @@
  */
 
 #include <assert.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <xf86drm.h>
@@ -230,39 +235,182 @@ pvr_u32_in_array(const uint32_t *array, const size_t len, const uint32_t val)
    return false;
 }
 
-static VkResult pvr_drm_get_fw_info(struct pvr_drm_winsys *drm_ws,
-                                    struct pvr_device_fw_info *fw_info)
+#define PVR_FW_INFO_BLOCK_SIZE      4096U
+#define PVR_FW_INFO_VERSION_V3      3U
+#define PVR_FW_INFO_HEADER_LEN_V3   48U
+#define PVR_FW_INFO_MAX_ENTRIES     8U
+#define PVR_FW_INFO_OPEN_SOURCE_BIT UINT32_C(1)
+
+static inline uint16_t pvr_read_le16(const uint8_t *p)
 {
-   /* Default to oldest firmware version when FW info dev query is unsupported. */
-   struct drm_pvr_dev_query_fw_info query_fw_info = {
-      .major_version = 1,
-      .minor_version = 0,
-   };
+   return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
 
-   VkResult result = VK_SUCCESS;
+static inline uint32_t pvr_read_le32(const uint8_t *p)
+{
+   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+          ((uint32_t)p[3] << 24);
+}
 
-   if (drm_ws->drm_version >= PVR_DRM_VERSION_PACK(1, 1, 0)) {
-      struct drm_pvr_ioctl_dev_query_args args = {
-         .type = DRM_PVR_DEV_QUERY_FW_INFO_GET,
-         .size = sizeof(query_fw_info),
-         .pointer = (__u64)&query_fw_info
-      };
+static inline uint64_t pvr_read_le64(const uint8_t *p)
+{
+   return (uint64_t)pvr_read_le32(p) | ((uint64_t)pvr_read_le32(p + 4) << 32);
+}
 
-      result = pvr_ioctl(drm_ws->base.render_fd,
-                         DRM_IOCTL_PVR_DEV_QUERY,
-                         &args,
-                         VK_ERROR_INITIALIZATION_FAILED);
-      if (result != VK_SUCCESS)
-         return result;
+static bool pvr_read_fw_info_from_file(const char *path,
+                                       uint64_t expected_bvnc,
+                                       uint16_t *major_out,
+                                       uint16_t *minor_out)
+{
+   uint8_t hdr[PVR_FW_INFO_HEADER_LEN_V3];
+   struct stat st;
+   ssize_t got;
+   size_t off = 0;
+   int fd;
+
+   fd = open(path, O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return false;
+
+   if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+       st.st_size < (off_t)PVR_FW_INFO_BLOCK_SIZE ||
+       ((uint64_t)st.st_size % PVR_FW_INFO_BLOCK_SIZE) != 0) {
+      close(fd);
+      return false;
    }
 
-   assert(PVR_FW_VERSION_VALID(query_fw_info.major_version,
-                               query_fw_info.minor_version));
+   while (off < sizeof(hdr)) {
+      got = pread(fd,
+                  hdr + off,
+                  sizeof(hdr) - off,
+                  st.st_size - (off_t)PVR_FW_INFO_BLOCK_SIZE + (off_t)off);
+      if (got <= 0) {
+         close(fd);
+         return false;
+      }
+      off += (size_t)got;
+   }
+   close(fd);
 
-   fw_info->fw_version =
-      PVR_FW_VERSION_PACK(query_fw_info.major_version, query_fw_info.minor_version);
+   const uint32_t info_version = pvr_read_le32(hdr + 0x00);
+   const uint32_t header_len = pvr_read_le32(hdr + 0x04);
+   const uint32_t layout_entry_num = pvr_read_le32(hdr + 0x08);
+   const uint64_t bvnc = pvr_read_le64(hdr + 0x10);
+   const uint32_t flags = pvr_read_le32(hdr + 0x1c);
+   const uint16_t fw_major = pvr_read_le16(hdr + 0x20);
+   const uint16_t fw_minor = pvr_read_le16(hdr + 0x22);
 
-   return result;
+   if (info_version != PVR_FW_INFO_VERSION_V3 ||
+       header_len != PVR_FW_INFO_HEADER_LEN_V3 ||
+       layout_entry_num == 0 ||
+       layout_entry_num > PVR_FW_INFO_MAX_ENTRIES ||
+       bvnc != expected_bvnc ||
+       (flags & PVR_FW_INFO_OPEN_SOURCE_BIT) == 0 ||
+       fw_major == 0 ||
+       !PVR_FW_VERSION_VALID(fw_major, fw_minor))
+      return false;
+
+   *major_out = fw_major;
+   *minor_out = fw_minor;
+   return true;
+}
+
+static bool pvr_read_custom_fw_search_dir(char *buf, size_t size)
+{
+   ssize_t got;
+   size_t len;
+   int fd;
+
+   if (size == 0)
+      return false;
+
+   fd = open("/sys/module/firmware_class/parameters/path", O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return false;
+
+   got = read(fd, buf, size - 1);
+   close(fd);
+   if (got <= 0)
+      return false;
+
+   len = (size_t)got;
+   while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+      len--;
+   buf[len] = '\0';
+
+   return len > 0;
+}
+
+static bool pvr_try_read_fw_image_version(const struct pvr_drm_winsys *drm_ws,
+                                          const struct pvr_device_info *dev_info,
+                                          uint16_t *major_out,
+                                          uint16_t *minor_out)
+{
+   const struct pvr_device_ident *ident = &dev_info->ident;
+   char custom_dir[PATH_MAX];
+   const char *bases[4];
+   size_t base_count = 0;
+
+   if (pvr_read_custom_fw_search_dir(custom_dir, sizeof(custom_dir)))
+      bases[base_count++] = custom_dir;
+   bases[base_count++] = "/lib/firmware/updates";
+   bases[base_count++] = "/lib/firmware";
+   bases[base_count++] = "/usr/lib/firmware";
+
+   const char *prefixes[2] = { "powervr/rogue", NULL };
+   size_t prefix_count = 1;
+   if (ident->arch == PVR_DEVICE_ARCH_VOLCANIC)
+      prefixes[prefix_count++] = "powervr/volcanic";
+
+   for (size_t p = 0; p < prefix_count; p++) {
+      for (size_t b = 0; b < base_count; b++) {
+         char path[PATH_MAX];
+         int n = snprintf(path,
+                          sizeof(path),
+                          "%s/%s_%u.%u.%u.%u_v1.fw",
+                          bases[b],
+                          prefixes[p],
+                          ident->b,
+                          ident->v,
+                          ident->n,
+                          ident->c);
+         if (n <= 0 || (size_t)n >= sizeof(path))
+            continue;
+         if (pvr_read_fw_info_from_file(path,
+                                        drm_ws->bvnc,
+                                        major_out,
+                                        minor_out))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static VkResult pvr_drm_get_fw_info(struct pvr_drm_winsys *drm_ws,
+                                    const struct pvr_device_info *dev_info,
+                                    struct pvr_device_fw_info *fw_info)
+{
+   /* Read the open-source firmware trailer directly when present so userspace
+    * does not rely on an unmerged DRM_PVR_DEV_QUERY_FW_INFO_GET uAPI enum.
+    * When no open-source trailer is present on disk, Volcanic DDK 25.x+
+    * signed firmware supports GS RTA (1.1), while Rogue keeps the safe
+    * pre-1.1 baseline (1.0).
+    */
+   uint16_t major_version = 1;
+   uint16_t minor_version =
+      dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 1 : 0;
+
+   pvr_try_read_fw_image_version(drm_ws,
+                                 dev_info,
+                                 &major_version,
+                                 &minor_version);
+
+   assert(PVR_FW_VERSION_VALID(major_version, minor_version));
+
+   fw_info->fw_version = PVR_FW_VERSION_PACK(major_version, minor_version);
+
+   return VK_SUCCESS;
 }
 
 static VkResult pvr_drm_override_quirks(struct pvr_drm_winsys *drm_ws,
@@ -508,7 +656,7 @@ pvr_drm_winsys_device_info_init(struct pvr_winsys *ws,
       goto err_out;
    }
 
-   result = pvr_drm_get_fw_info(drm_ws, &runtime_info->fw_info);
+   result = pvr_drm_get_fw_info(drm_ws, dev_info, &runtime_info->fw_info);
    if (result != VK_SUCCESS) {
       mesa_logw("Failed to check FW feature support for this GPU\n");
       goto err_out;
