@@ -159,6 +159,25 @@ struct pvr_device {
       struct pvr_bo *dce_arg_desc_bo;
       struct pvr_volcanic_transfer_prog
          xfer_progs[PVR_VOLCANIC_XFER_PROG_COUNT];
+      simple_mtx_t gpu_xfer_mtx;
+      bool gpu_xfer_blit_ready;
+      bool gpu_xfer_comp_ready;
+      VkDescriptorSetLayout blit_dsl;
+      VkPipelineLayout blit_pl;
+      VkSampler blit_samplers[2];
+      VkShaderModule blit_vs;
+      VkShaderModule blit_fs;
+      struct {
+         VkFormat fmt;
+         VkPipeline pipe;
+      } blit_pipes[32];
+      uint32_t blit_pipe_count;
+      VkPipelineLayout twiddle_copy_pl;
+      VkShaderModule twiddle_copy_cs;
+      VkPipeline twiddle_copy_pipe;
+      VkPipelineLayout query_ts_pl;
+      VkShaderModule query_ts_cs;
+      VkPipeline query_ts_pipe;
    } volcanic;
 
    /* Compute shaders for queries. */

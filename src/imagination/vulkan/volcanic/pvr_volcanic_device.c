@@ -765,6 +765,13 @@ static void pvr_volcanic_drain_deferred_bos(struct pvr_device *device,
          else
             pvr_volcanic_render_target_dataset_destroy(batch->rt_datasets[i]);
       }
+      list_for_each_entry_safe (struct pvr_suballoc_bo,
+                                deferred_sbo,
+                                &batch->suballoc_bos,
+                                link) {
+         list_del(&deferred_sbo->link);
+         pvr_volcanic_release_suballoc_bo(device, &deferred_sbo, unquiesced);
+      }
       vk_free(&device->vk.alloc, batch);
    }
    list_for_each_entry_safe (struct pvr_bo,
@@ -935,6 +942,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->ws = ws;
    ws->vk_device = &device->vk;
    device->vk.check_status = pvr_volcanic_device_check_status;
+   simple_mtx_init(&device->volcanic.gpu_xfer_mtx, mtx_plain);
    device->volcanic.cdm_bisect = pvr_volcanic_get_cdm_bisect_mode();
    device->volcanic.cdm_fence_mode = pvr_volcanic_get_cdm_fence_mode();
    device->volcanic.min_vtxins = pvr_volcanic_get_min_vtxins();
@@ -1217,11 +1225,14 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
       vk_free(&device->vk.alloc, deferred_rt);
    }
 
+   pvr_volcanic_finish_gpu_xfer(device, unquiesced);
    pvr_volcanic_fbcdc_table_finish(device, unquiesced);
    pvr_volcanic_border_color_table_finish(device);
    pvr_volcanic_finish_null_pages(device, unquiesced);
    pvr_volcanic_drain_deferred_bos(device, unquiesced);
    pvr_volcanic_finish_suballocators(device, unquiesced);
+
+   simple_mtx_destroy(&device->volcanic.gpu_xfer_mtx);
 
    simple_mtx_destroy(&device->compute_shmem_pool_mtx);
    simple_mtx_destroy(&device->rs_mtx);
