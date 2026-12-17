@@ -661,7 +661,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       lod_set = true;
    }
 
-   if (tex->is_array && tex->op != nir_texop_lod) {
+   if (tex->is_array && tex->op != nir_texop_lod &&
+       !(dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+         !PCO_DEBUG(VOLCANIC_ARRAY_TAO))) {
       if (hw_array_support) {
          params.array_index = int_array_index;
          UNREACHABLE("Hardware support for array indexing not implemented");
@@ -1525,7 +1527,9 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       .int_mode = hw_int_support,
    };
 
-   if (is_array) {
+   if (is_array &&
+       !(dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+         !PCO_DEBUG(VOLCANIC_ARRAY_TAO))) {
       if (hw_array_support) {
          params.array_index = int_array_index;
          UNREACHABLE("Hardware support for array indexing not implemented");
