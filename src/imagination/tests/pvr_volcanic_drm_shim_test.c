@@ -2550,7 +2550,7 @@ static void check_async_gpu_transfer_and_pipelining(
                       (VkExtent3D){ 4, 4, 1 }, 1, 1, xfer_usage);
    struct transfer_test_image clr_img =
       make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_R32G32B32A32_SFLOAT,
-                      (VkExtent3D){ 4, 4, 1 }, 1, 1, xfer_usage);
+                      (VkExtent3D){ 4, 4, 2 }, 1, 1, xfer_usage);
 
    VkCommandBuffer fb_cb = VK_NULL_HANDLE;
    assert(p_vkAllocateCommandBuffers(device, cb_alloc, &fb_cb) == VK_SUCCESS);
@@ -2619,6 +2619,84 @@ static void check_async_gpu_transfer_and_pipelining(
    assert(clr_px[0] == 1.5f && clr_px[1] == -2.0f &&
           clr_px[2] == 3.25f && clr_px[3] == 4.0f);
    p_vkUnmapMemory(device, buf_mem);
+
+   /* 3b. Default GPU acceleration for 2D ClearColor/Blit (GRAPHICS) and
+    * 2D twiddled BC1 Buffer<->Image copies (COMPUTE).
+    */
+   struct transfer_test_image gpu_clr_img =
+      make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_R8G8B8A8_UNORM,
+                      (VkExtent3D){ 4, 4, 1 }, 1, 1,
+                      xfer_usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_SAMPLED_BIT);
+   struct transfer_test_image gpu_blit_img =
+      make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_R8G8B8A8_UNORM,
+                      (VkExtent3D){ 4, 4, 1 }, 1, 1,
+                      xfer_usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+   struct transfer_test_image bc1_img =
+      make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
+                      (VkExtent3D){ 8, 8, 1 }, 1, 1,
+                      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         VK_IMAGE_USAGE_SAMPLED_BIT);
+   VkCommandBuffer gpu_xfer_cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, cb_alloc, &gpu_xfer_cb) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(gpu_xfer_cb, &begin) == VK_SUCCESS);
+   const VkClearColorValue gpu_clr = { .float32 = { 0.25f, 0.5f, 0.75f, 1.0f } };
+   p_vkCmdClearColorImage(gpu_xfer_cb, gpu_clr_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                          &gpu_clr, 1, &clr_rng);
+   const VkImageBlit gpu_blit = {
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .srcOffsets = { { 0, 0, 0 }, { 4, 4, 1 } },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .dstOffsets = { { 0, 0, 0 }, { 4, 4, 1 } },
+   };
+   p_vkCmdBlitImage(gpu_xfer_cb, gpu_clr_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                    gpu_blit_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                    1, &gpu_blit, VK_FILTER_LINEAR);
+   const VkBufferImageCopy bc1_copy = {
+      .bufferOffset = 0,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageExtent = { 8, 8, 1 },
+   };
+   p_vkCmdCopyBufferToImage(gpu_xfer_cb, buf, bc1_img.image,
+                            VK_IMAGE_LAYOUT_GENERAL, 1, &bc1_copy);
+   p_vkCmdCopyImageToBuffer(gpu_xfer_cb, bc1_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                            buf, 1, &bc1_copy);
+   assert(p_vkEndCommandBuffer(gpu_xfer_cb) == VK_SUCCESS);
+   struct pvr_volcanic_cmd_buffer *drv_gpu_xfer_cb =
+      pvr_volcanic_cmd_buffer_from_handle(gpu_xfer_cb);
+   unsigned gpu_gfx_cnt = 0;
+   unsigned gpu_comp_cnt = 0;
+   unsigned gpu_comp_dispatches = 0;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc,
+                        &drv_gpu_xfer_cb->sub_cmds, link) {
+      assert(sc->type != PVR_SUB_CMD_TYPE_TRANSFER);
+      if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+         gpu_gfx_cnt++;
+      else if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE) {
+         gpu_comp_cnt++;
+         gpu_comp_dispatches += sc->dispatch_count;
+      }
+   }
+   assert(gpu_gfx_cnt >= 2 && gpu_comp_cnt >= 1 && gpu_comp_dispatches >= 2);
+   const VkSubmitInfo gpu_xfer_si = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &gpu_xfer_cb,
+   };
+   assert(p_vkQueueSubmit(queue, 1, &gpu_xfer_si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &gpu_xfer_cb);
+   struct transfer_test_image gpu_xfer_imgs[3] = {
+      gpu_clr_img,
+      gpu_blit_img,
+      bc1_img,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(gpu_xfer_imgs); i++) {
+      p_vkUnmapMemory(device, gpu_xfer_imgs[i].memory);
+      p_vkDestroyImage(device, gpu_xfer_imgs[i].image, NULL);
+      p_vkFreeMemory(device, gpu_xfer_imgs[i].memory, NULL);
+   }
 
    /* 4. Selective ISP pixel merging & geometry-wait decoupling. */
    VkPipelineColorBlendAttachmentState blend_att = {

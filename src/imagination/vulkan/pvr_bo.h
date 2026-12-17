@@ -60,7 +60,7 @@ struct pvr_bo {
    uint32_t ref_count;
 };
 
-#define PVR_SUBALLOC_CACHE_SIZE 4U
+#define PVR_SUBALLOC_CACHE_SIZE 32U
 
 struct pvr_suballocator {
    /* Pointer to the pvr_device this allocator is associated with */

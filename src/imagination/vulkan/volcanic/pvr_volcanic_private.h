@@ -66,6 +66,7 @@ struct pvr_volcanic_compute_ctx {
 
 struct pvr_volcanic_deferred_bo_batch {
    struct list_head link;
+   struct list_head suballoc_bos;
    int sync_fd;
    uint32_t count;
    uint32_t rt_dataset_count;
@@ -643,6 +644,7 @@ struct pvr_volcanic_query_op {
    VkDeviceSize dst_offset;
    VkDeviceSize stride;
    VkQueryResultFlags flags;
+   uint64_t timestamp_ns;
 };
 
 struct pvr_volcanic_transfer_op {
@@ -1001,13 +1003,27 @@ struct pvr_volcanic_cmd_buffer {
    size_t spill_bo_size;
 
    /* Per-command-buffer draw-path caches (texture states, SH uploads, VBO PDS). */
+#define PVR_VOLCANIC_STAGE_SH_CACHE_SIZE 16U
+#define PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE 16U
+#define PVR_VOLCANIC_VBO_PDS_CACHE_SIZE 8U
    struct pvr_volcanic_tex_state_cache_entry
       tex_state_cache[PVR_VOLCANIC_TEX_STATE_CACHE_SIZE];
-   struct pvr_volcanic_stage_sh_cache fs_sh_cache;
-   struct pvr_volcanic_stage_sh_cache vs_sh_cache;
-   struct pvr_volcanic_stage_desc_template fs_desc_tmpl;
-   struct pvr_volcanic_stage_desc_template vs_desc_tmpl;
-   struct pvr_volcanic_vbo_pds_cache vbo_pds_cache;
+   struct pvr_volcanic_stage_sh_cache
+      fs_sh_cache[PVR_VOLCANIC_STAGE_SH_CACHE_SIZE];
+   struct pvr_volcanic_stage_sh_cache
+      vs_sh_cache[PVR_VOLCANIC_STAGE_SH_CACHE_SIZE];
+   uint32_t fs_sh_cache_next;
+   uint32_t vs_sh_cache_next;
+   struct pvr_volcanic_stage_desc_template
+      fs_desc_tmpl[PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE];
+   struct pvr_volcanic_stage_desc_template
+      vs_desc_tmpl[PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE];
+   uint32_t fs_desc_tmpl_next;
+   uint32_t vs_desc_tmpl_next;
+   uint32_t desc_tmpl_gen_next;
+   struct pvr_volcanic_vbo_pds_cache
+      vbo_pds_cache[PVR_VOLCANIC_VBO_PDS_CACHE_SIZE];
+   uint32_t vbo_pds_cache_next;
    struct pvr_queue *expand_queue;
    bool expand_accepted;
 };
@@ -1090,10 +1106,53 @@ void pvr_volcanic_record_update_buffer(
 struct pvr_volcanic_sub_cmd *
 pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                       enum pvr_sub_cmd_type type);
+struct pvr_buffer;
+struct pvr_image;
+struct pvr_query_pool;
+
 VkResult
 pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
                                       struct pvr_volcanic_sub_cmd *sub_cmd,
                                       bool *modified_out);
+bool pvr_volcanic_gpu_transfer_enabled(const struct pvr_device *device);
+void pvr_volcanic_emit_cdm_fence(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                 struct pvr_volcanic_sub_cmd *sub_cmd);
+void pvr_volcanic_finish_gpu_xfer(struct pvr_device *device, bool unquiesced);
+bool pvr_volcanic_try_gpu_clear_color(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                      VkImage imageHandle,
+                                      const VkClearColorValue *pClearColor,
+                                      const VkImageSubresourceRange *range);
+bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                   VkImage imageHandle,
+                                   const VkClearDepthStencilValue *pDepthStencil,
+                                   const VkImageSubresourceRange *range);
+bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                  VkImage srcImage,
+                                  VkImage dstImage,
+                                  const VkImageBlit2 *region,
+                                  VkFilter filter);
+bool pvr_volcanic_try_gpu_twiddle_b2i(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_buffer *buf,
+   struct pvr_image *img,
+   const VkBufferImageCopy2 *region,
+   bool to_image);
+bool pvr_volcanic_try_gpu_twiddle_i2i(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_image *src_img,
+   struct pvr_image *dst_img,
+   const VkImageCopy2 *region);
+VkResult pvr_volcanic_emit_gpu_fill_buffer(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   uint64_t dst_va,
+   uint64_t fill_size,
+   uint32_t data);
+bool pvr_volcanic_try_gpu_query_ts(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_query_pool *pool,
+   uint32_t query,
+   uint64_t ts_ns);
+uint64_t pvr_volcanic_next_timestamp_ns(struct pvr_device *device);
 
 VkResult pvr_volcanic_expand_indirect_draws(
    struct pvr_volcanic_cmd_buffer *work,
