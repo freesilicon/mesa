@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run_imagination: ${{ steps.filter.outputs.run_imagination }}
+      run_feed: ${{ steps.filter.outputs.run_feed }}
       reason: ${{ steps.filter.outputs.reason }}
     steps:
       - name: Checkout shallow PR diff
@@ -42,12 +43,13 @@ jobs:
 
           emit_decision() {
             echo "run_imagination=$1" >> "$GITHUB_OUTPUT"
-            echo "reason=$2" >> "$GITHUB_OUTPUT"
-            echo "Decision: run_imagination=$1 (reason=$2)"
+            echo "run_feed=$2" >> "$GITHUB_OUTPUT"
+            echo "reason=$3" >> "$GITHUB_OUTPUT"
+            echo "Decision: run_imagination=$1 run_feed=$2 (reason=$3)"
           }
 
           if [[ "$EVENT_NAME" != "pull_request" ]]; then
-            emit_decision "true" "full-${EVENT_NAME}"
+            emit_decision "true" "true" "full-${EVENT_NAME}"
             exit 0
           fi
 
@@ -57,16 +59,17 @@ jobs:
           elif [[ -n "${BASE_SHA:-}" ]] && git fetch --no-tags --depth=1 origin "$BASE_SHA" >/dev/null 2>&1; then
             CHANGED="$(git diff --no-renames --name-only "$BASE_SHA" HEAD || true)"
           else
-            emit_decision "true" "fail-closed-uncomputable-diff"
+            emit_decision "true" "true" "fail-closed-uncomputable-diff"
             exit 0
           fi
 
           if [[ -z "$CHANGED" ]]; then
-            emit_decision "true" "fail-closed-empty-diff"
+            emit_decision "true" "true" "fail-closed-empty-diff"
             exit 0
           fi
 
-          MATCHED=""
+          MATCHED_IMG=""
+          MATCHED_FEED=""
           while IFS= read -r path; do
             case "$path" in
               src/imagination/*|\
@@ -84,19 +87,74 @@ jobs:
               meson.options|\
               VERSION|\
               subprojects/libdrm.wrap)
-                MATCHED+="${path}"$'\n'
+                MATCHED_IMG+="${path}"$'\n'
+                ;;
+            esac
+            case "$path" in
+              bin/freepvr-feed*|\
+              bin/freepvr-proof-bundle.sh|\
+              feed/*|\
+              docs/freepvr/*|\
+              .github/workflows/freepvr-android.yml)
+                MATCHED_FEED+="${path}"$'\n'
                 ;;
             esac
           done <<< "$CHANGED"
 
-          if [[ -n "$MATCHED" ]]; then
+          RUN_IMG="false"
+          RUN_FEED="false"
+          if [[ -n "$MATCHED_IMG" ]]; then
             echo "Matched Imagination/Android paths:"
-            printf '%s' "$MATCHED"
-            emit_decision "true" "matched-paths"
-          else
-            echo "No Imagination, Vulkan runtime, build-system, or workflow files modified."
-            emit_decision "false" "unrelated-paths"
+            printf '%s' "$MATCHED_IMG"
+            RUN_IMG="true"
           fi
+          if [[ -n "$MATCHED_FEED" ]]; then
+            echo "Matched FreePVR feed/matrix paths:"
+            printf '%s' "$MATCHED_FEED"
+            RUN_FEED="true"
+          fi
+          if [[ "$RUN_IMG" == "true" || "$RUN_FEED" == "true" ]]; then
+            emit_decision "$RUN_IMG" "$RUN_FEED" "matched-paths"
+          else
+            echo "No Imagination, Android, feed, or workflow files modified."
+            emit_decision "false" "false" "unrelated-paths"
+          fi
+
+  freepvr-feed-tests:
+    name: FreePVR Feed, Profiles & Matrix Gate
+    needs: changes
+    if: >-
+      github.event_name != 'pull_request' ||
+      needs.changes.outputs.run_feed != 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install shellcheck
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Run FreePVR feed unit tests, manifest gates, and proof script checks
+        run: |
+          set -euo pipefail
+          python3 bin/freepvr-feed-test.py
+          python3 bin/freepvr-feed.py verify \
+            --index feed/index.json \
+            --profiles feed/profiles.json \
+            --matrix feed/matrix.json \
+            --allow-unsigned-draft
+          python3 bin/freepvr-feed.py render-matrix \
+            --matrix feed/matrix.json \
+            --out docs/freepvr/COMPATIBILITY.md \
+            --check
+          bash -n bin/freepvr-proof-bundle.sh
+          shellcheck bin/freepvr-proof-bundle.sh
+          bin/freepvr-proof-bundle.sh --dry-run --out /tmp/freepvr-proof-dryrun.json
 
   host-imagination-tests:
     name: Linux Host Imagination Build & Unit Tests
@@ -399,9 +457,16 @@ jobs:
             --out-dir dist \
             --ccache
 
+          SHORT_SHA="${GITHUB_SHA::8}"
+          python3 bin/freepvr-feed.py build-draft \
+            --dist-dir dist \
+            --commit "$GITHUB_SHA" \
+            --release-tag "freepvr-android-${SHORT_SHA}" \
+            --out dist/index.draft.json
+
           ccache --show-stats || true
 
-      - name: Upload FreePVR Android ADPKG, Termux tarball, and SHA256SUMS
+      - name: Upload FreePVR Android ADPKG, Termux tarball, SHA256SUMS, and draft index
         uses: actions/upload-artifact@v4
         with:
           name: freepvr-android-arm64-llndk-${{ github.sha }}
@@ -409,4 +474,5 @@ jobs:
             dist/*.adpkg.zip
             dist/*.tar.gz
             dist/SHA256SUMS.txt
+            dist/index.draft.json
           retention-days: 14
