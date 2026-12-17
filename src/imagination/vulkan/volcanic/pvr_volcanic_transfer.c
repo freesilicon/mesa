@@ -483,7 +483,7 @@ static bool image_surface(const struct transfer_map *map,
 }
 
 /* Same ordering as usclib_twiddle3d when 3D (4x4 slices inside a 4x4x4 cube),
- * or standard PowerVR 2D Morton interleaving (y0, x0, y1, x1, ...) for 2D.
+ * or Volcanic 2D Morton interleaving (x0, y0, x1, y1, ...) for 2D.
  */
 static uint64_t twiddled_block(const struct transfer_surface *s,
                                uint32_t x,
@@ -496,10 +496,10 @@ static uint64_t twiddled_block(const struct transfer_surface *s,
       const uint32_t max_dim =
          MAX2(s->twiddled_extent.width, s->twiddled_extent.height);
       for (uint64_t bit = 1; bit < max_dim; bit <<= 1) {
-         if (bit < s->twiddled_extent.height)
-            index |= (uint64_t)!!(y & bit) << shift++;
          if (bit < s->twiddled_extent.width)
             index |= (uint64_t)!!(x & bit) << shift++;
+         if (bit < s->twiddled_extent.height)
+            index |= (uint64_t)!!(y & bit) << shift++;
       }
       return index;
    }

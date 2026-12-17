@@ -149,6 +149,22 @@ usclib_twiddle2d(uint2 coords, uint2 size)
    return nir_bitfield_insert(common, remaining, common_bits * 2u, 32u - common_bits);
 }
 
+uint32_t
+usclib_volcanic_twiddle2d(uint2 coords, uint2 size)
+{
+   size.x = util_next_power_of_two(size.x);
+   size.y = util_next_power_of_two(size.y);
+
+   uint common_bits = nir_ufind_msb(MIN2(size.x, size.y));
+   uint32_t remaining = ((coords.x >> common_bits) | (coords.y >> common_bits));
+
+   uint32_t common_mask = (1u << common_bits) - 1u;
+   /* Volcanic TPU TWIDDLED_2D interleaves x0, y0, x1, y1, ... */
+   uint32_t common = nir_interleave(coords.x & common_mask, coords.y & common_mask);
+
+   return nir_bitfield_insert(common, remaining, common_bits * 2u, 32u - common_bits);
+}
+
 /* TODO: this can probably be optimized with nir_interleave. */
 uint32_t
 usclib_twiddle3d(uint3 coords, uint3 size)

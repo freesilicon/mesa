@@ -2162,9 +2162,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       .sls_stride = sub_cmd->sls_stride,
    };
    memcpy(frag_info.zls_words, sub_cmd->zls_words, sizeof(frag_info.zls_words));
-   memcpy(frag_info.pbe_word[0],
+   memcpy(frag_info.pbe_word,
           sub_cmd->pbe_reg_words,
-          sizeof(sub_cmd->pbe_reg_words));
+          sizeof(frag_info.pbe_word));
    memcpy(frag_info.pds_bgnd, sub_cmd->pds_bgnd, sizeof(frag_info.pds_bgnd));
    memcpy(frag_info.pds_pr_bgnd, sub_cmd->pds_bgnd, sizeof(sub_cmd->pds_bgnd));
 
@@ -2286,12 +2286,12 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       fprintf(stderr,
               "[pvr-volcanic]   pbe_sw: %08x %08x %08x  pbe_rw: %016" PRIx64
               " %016" PRIx64 " %016" PRIx64 "\n",
-              sub_cmd->pbe_state_words[0],
-              sub_cmd->pbe_state_words[1],
-              sub_cmd->pbe_state_words[2],
-              sub_cmd->pbe_reg_words[0],
-              sub_cmd->pbe_reg_words[1],
-              sub_cmd->pbe_reg_words[2]);
+              sub_cmd->pbe_state_words[0][0],
+              sub_cmd->pbe_state_words[0][1],
+              sub_cmd->pbe_state_words[0][2],
+              sub_cmd->pbe_reg_words[0][0],
+              sub_cmd->pbe_reg_words[0][1],
+              sub_cmd->pbe_reg_words[0][2]);
       fprintf(stderr,
               "[pvr-volcanic]   eot_pds_data_off=0x%x eot_usc(%udw):",
               sub_cmd->eot_pds_data_offset,

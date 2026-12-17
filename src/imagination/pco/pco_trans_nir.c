@@ -2656,6 +2656,16 @@ static pco_instr *lower_load_tex_smp_state_meta(trans_ctx *tctx,
                                                    &state_elem,
                                                    &state_stride);
 
+   /* On Volcanic shared-register bindings, word +0 (+8 for sampler in
+    * combined image-sampler) holds the texture_state_heap index while
+    * IMAGE_WORD0..2 / SAMPLER_WORD0 are staged starting at +1.
+    */
+   if (tctx->pco_ctx->dev_info &&
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       (!meta || (!smp && start_comp == 0U && chans == 2U))) {
+      state_words = pco_ref_offset(state_words, 1U);
+   }
+
    bool is_dynidx = !nir_src_is_const(intr->src[0]);
    if (is_dynidx) {
       return pco_dynidx(&tctx->b,
