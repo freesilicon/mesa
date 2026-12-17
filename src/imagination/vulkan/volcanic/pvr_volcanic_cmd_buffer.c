@@ -962,6 +962,10 @@ static void pvr_volcanic_setup_sub_cmd_zls(
    struct pvr_volcanic_sub_cmd *sub_cmd,
    const struct pvr_image_view *ds_view);
 
+static void pvr_volcanic_finalize_sub_cmd_zls(
+   const struct pvr_device *device,
+   struct pvr_volcanic_sub_cmd *sub_cmd);
+
 static void pvr_volcanic_sub_cmd_mark_external_write(
    struct pvr_volcanic_sub_cmd *sub,
    const struct pvr_image_view *view);
@@ -1022,6 +1026,9 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
                pvr_volcanic_pack_cr_isp_ctl(0x0007U, 0x7540U);
       }
    }
+
+   if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+      pvr_volcanic_finalize_sub_cmd_zls(cmd_buffer->device, sub_cmd);
 
    if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
        !pvr_csb_is_empty(&sub_cmd->control_stream) &&
@@ -2148,7 +2155,16 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    u_foreach_bit(s, bound_sets) {
       const struct pvr_descriptor_set *set = desc_sets[s];
       const pco_range range = pipeline->compute.desc_set_ranges[s];
-      if (set->mapping && range.count && range.start + range.count <= sh_dwords) {
+      if ((pipeline->compute.desc_set_in_memory_mask & BITFIELD_BIT(s)) &&
+          range.count >= 3U && range.start + range.count <= sh_dwords) {
+         pvr_volcanic_clear_shared_gap(sh_img, &initialized, range.start, range.count);
+         const uint64_t set_va = set->dev_addr.addr;
+         sh_img[range.start + 0U] = (uint32_t)(set_va & 0xffffffffULL);
+         sh_img[range.start + 1U] = (uint32_t)(set_va >> 32);
+         sh_img[range.start + 2U] = set->tex_state_base_idx;
+         if (range.count > 3U)
+            sh_img[range.start + 3U] = 0U;
+      } else if (set->mapping && range.count && range.start + range.count <= sh_dwords) {
          pvr_volcanic_clear_shared_gap(sh_img, &initialized, range.start, range.count);
          memcpy(&sh_img[range.start],
                 set->mapping,
@@ -3907,6 +3923,7 @@ static void pvr_volcanic_cmd_copy_buffer_image(
       pvr_volcanic_gpu_transfer_enabled(device) && buf && img && buf->vma &&
       buf->vma->bo && img->vma && img->vma->bo &&
       img->memlayout == PVR_MEMLAYOUT_LINEAR &&
+      !(to_image && img->has_bptc_shadow) &&
       img->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
       buf->vma->bo_offset <= buf->vma->bo->size;
 
@@ -4102,6 +4119,7 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
       src_img->vma && src_img->vma->bo && dst_img->vma && dst_img->vma->bo &&
       src_img->memlayout == PVR_MEMLAYOUT_LINEAR &&
       dst_img->memlayout == PVR_MEMLAYOUT_LINEAR &&
+      !dst_img->has_bptc_shadow &&
       src_img->vk.samples == dst_img->vk.samples;
 
    for (uint32_t i = 0U; i < pCopyImageInfo->regionCount; i++) {
@@ -4547,91 +4565,9 @@ static uint32_t pvr_volcanic_build_bgnd_clear_usc(VkFormat format,
 {
    uint32_t packed[PVR_CLEAR_COLOR_ARRAY_SIZE];
    pvr_get_hw_clear_color(format, value, packed);
-   const unsigned count = DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
-   uint32_t n = 0;
-   uint32_t w[4];
-   unsigned len;
-   for (unsigned i = 0; i < count; ++i) {
-      /* CTRL.LIMM sl0, accumulator word (2-dw LIMM requires bcc=1 / W1[10]=1 on Volcanic). */
-      len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-         .op = PCO_VOLCANIC_CTRL_LIMM,
-         .bcc = 1U,
-         .dst = 0U,
-         .imm = packed[i],
-         .min_words = 2U,
-      }, w);
-      assert(len == 2U);
-      memcpy(&out[n], w, len * sizeof(uint32_t));
-      n += len;
-
-      /* INT.IADD r0, sl0, sc0 (u32, sf=W0, cc=ALWAYS) */
-      len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
-         .op = PCO_VOLCANIC_INT_TEST_NONE,
-         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-         .cc = PCO_VOLCANIC_CC_ALWAYS,
-         .sf = PCO_VOLCANIC_SF_0,
-         .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
-         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .dest_mask = true,
-         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
-         .dst1 = pco_vreg_none(),
-         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0U),
-         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .src3_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      }, w);
-      assert(len > 0U);
-      memcpy(&out[n], w, len * sizeof(uint32_t));
-      n += len;
-
-      if (i == 0) {
-         /* CTRL.OLCHK (0x800101dc) before pixel-output write. */
-         len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-            .op = PCO_VOLCANIC_CTRL_OLCHK,
-            .imm = 1U,
-         }, w);
-         assert(len == 1U && w[0] == 0x800101dcU);
-         out[n++] = w[0];
-      }
-
-      /* Only the final accumulator word ends the pixel output sequence. */
-      len = pco_volcanic_encode_psb_wr(&(struct pco_volcanic_psb_wr){
-         .cc = PCO_VOLCANIC_CC_ALWAYS,
-         .sf = PCO_VOLCANIC_SF_1,
-         .fence_set = 1U,
-         .fence_wait = 1U,
-         .wr_mode = 1U,
-         .end_flag = i + 1 == count,
-         .fmt_src0 = 2U,
-         .fmt_src1 = 1U,
-         .write_mask = 2U,
-         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
-         .src1 = pco_vreg_none(),
-         .pout = i,
-      }, w);
-      assert(len == 1U);
-      out[n++] = w[0];
-
-      if (i + 1 < count) {
-         /* Drain Desched-Fence D0 before the next PSB.WR sets D0 again. */
-         assert(n + 2U <= 32U);
-         out[n++] = 0x0000029cU;
-         out[n++] = 0x80040000U;
-      }
-   }
-
-   /* CTRL.END (0x8000031c) */
-   len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-      .op = PCO_VOLCANIC_CTRL_END,
-   }, w);
-   assert(len == 1U && w[0] == 0x8000031cU);
-   out[n++] = w[0];
-
-   return n;
+   const unsigned count =
+      DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
+   return pco_volcanic_build_bgnd_clear_usc(packed, count, out);
 }
 
 static void pvr_volcanic_setup_render_pass_pbe_isp(
@@ -5002,6 +4938,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
    const VkViewport *viewport,
    uint32_t front_face_op,
    const bool *desc_set_used,
+   const bool *desc_set_in_memory,
    const uint32_t *desc_set_sh_start,
    const uint32_t *desc_set_sh_count,
    const uint32_t *desc_set_dyn_sh_start,
@@ -5056,7 +4993,10 @@ static bool pvr_volcanic_build_stage_sh_pds(
          if (!desc_set_used[s])
             continue;
          const struct pvr_descriptor_set *set = cmd_buffer->draw.gfx_desc_sets[s];
-         if (tmpl->sets[s] != set || (set && tmpl->set_gens[s] != set->update_gen)) {
+         const bool in_mem = desc_set_in_memory && desc_set_in_memory[s];
+         const bool check_gen =
+            set && (!in_mem || (set->layout && set->layout->dynamic_buffer_count > 0U));
+         if (tmpl->sets[s] != set || (check_gen && tmpl->set_gens[s] != set->update_gen)) {
             tmpl_hit = false;
             break;
          }
@@ -5231,11 +5171,22 @@ static bool pvr_volcanic_build_stage_sh_pds(
       const uint32_t dyn_sh_base = desc_set_dyn_sh_start[s];
       assert(sh_base <= total_sh_dw);
       const unsigned set_dw = MIN2(desc_set_sh_count[s], total_sh_dw - sh_base);
+      const bool in_mem = desc_set_in_memory && desc_set_in_memory[s];
+      if (in_mem && desc_set_sh_count[s] >= 3U &&
+          sh_base + desc_set_sh_count[s] <= total_sh_dw) {
+         const uint64_t set_va =
+            (set && set->dev_addr.addr) ? set->dev_addr.addr : zero_va;
+         sh_buf[sh_base + 0U] = (uint32_t)(set_va & 0xffffffffULL);
+         sh_buf[sh_base + 1U] = (uint32_t)(set_va >> 32);
+         sh_buf[sh_base + 2U] = set ? set->tex_state_base_idx : 0U;
+         if (desc_set_sh_count[s] > 3U)
+            sh_buf[sh_base + 3U] = 0U;
+      }
       for (uint32_t b = 0U; b < layout->binding_count; b++) {
          const struct pvr_descriptor_set_layout_binding *bind =
             &layout->bindings[b];
          const bool is_dynamic = (bind->dynamic_buffer_idx != ~0U);
-         if (!is_dynamic && bind->offset == ~0U)
+         if (!is_dynamic && (in_mem || bind->offset == ~0U))
             continue;
          if (bind->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
             if (set && set->mapping &&
@@ -5729,6 +5680,7 @@ static void pvr_volcanic_emit_dce_draw_common(
                                            &vp,
                                            front_face_op,
                                            pipe->graphics.fs_desc_set_used,
+                                           pipe->graphics.fs_desc_set_in_memory,
                                            pipe->graphics.fs_desc_set_sh_start,
                                            pipe->graphics.fs_desc_set_sh_count,
                                            pipe->graphics.fs_desc_set_dyn_sh_start,
@@ -5901,6 +5853,36 @@ static void pvr_volcanic_emit_dce_draw_common(
          two_sided = true;
       }
    }
+
+   const bool draw_reads_depth =
+      (depth_test_enable && depth_cmp_vk != VK_COMPARE_OP_ALWAYS &&
+       depth_cmp_vk != VK_COMPARE_OP_NEVER) ||
+      (pipe && pipe->graphics.fs_uses_depth_feedback);
+   const bool draw_writes_depth = depth_write_flag;
+   const bool draw_reads_stencil =
+      stencil_enable &&
+      ((st_front.compareOp != VK_COMPARE_OP_ALWAYS &&
+        st_front.compareOp != VK_COMPARE_OP_NEVER) ||
+       (two_sided && st_back.compareOp != VK_COMPARE_OP_ALWAYS &&
+        st_back.compareOp != VK_COMPARE_OP_NEVER));
+   const bool draw_writes_stencil =
+      stencil_enable &&
+      ((st_front.writeMask != 0U &&
+        (st_front.failOp != VK_STENCIL_OP_KEEP ||
+         st_front.passOp != VK_STENCIL_OP_KEEP ||
+         st_front.depthFailOp != VK_STENCIL_OP_KEEP)) ||
+       (two_sided && st_back.writeMask != 0U &&
+        (st_back.failOp != VK_STENCIL_OP_KEEP ||
+         st_back.passOp != VK_STENCIL_OP_KEEP ||
+         st_back.depthFailOp != VK_STENCIL_OP_KEEP)));
+   if (draw_reads_depth)
+      sub_cmd->any_draw_reads_depth = true;
+   if (draw_writes_depth)
+      sub_cmd->any_draw_writes_depth = true;
+   if (draw_reads_stencil)
+      sub_cmd->any_draw_reads_stencil = true;
+   if (draw_writes_stencil)
+      sub_cmd->any_draw_writes_stencil = true;
 
    const enum VOLCANIC_TA_OBJTYPE objtype =
       pvr_volcanic_ta_objtype(topology, polygon_mode);
@@ -6564,6 +6546,7 @@ static void pvr_volcanic_emit_dce_draw_common(
                                            NULL,
                                            0U,
                                            pipe->graphics.vs_desc_set_used,
+                                           pipe->graphics.vs_desc_set_in_memory,
                                            pipe->graphics.vs_desc_set_sh_start,
                                            pipe->graphics.vs_desc_set_sh_count,
                                            pipe->graphics.vs_desc_set_dyn_sh_start,
@@ -6815,6 +6798,12 @@ static void
 pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
                                const struct pvr_image_view *ds_view)
 {
+   sub_cmd->zls_configured = false;
+   sub_cmd->zls_packed_ds = false;
+   sub_cmd->zls_has_depth = sub_cmd->has_depth_buffer || sub_cmd->depth_clear;
+   sub_cmd->zls_has_stencil = sub_cmd->has_stencil_buffer || sub_cmd->stencil_clear;
+   sub_cmd->zls_ds_addr = PVR_DEV_ADDR_INVALID;
+   sub_cmd->zls_array_pitch = 0U;
    sub_cmd->isp_zlsctl = 0ULL;
    memset(sub_cmd->zls_words, 0, sizeof(sub_cmd->zls_words));
    sub_cmd->isp_zload_store_base = PVR_DEV_ADDR_INVALID;
@@ -6834,6 +6823,8 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    if (!pvr_volcanic_ds_zls_format(ds_fmt, &zformat))
       return;
 
+   const bool packed_ds =
+      vk_format_has_depth(ds_fmt) && vk_format_has_stencil(ds_fmt);
    bool zloaden = sub_cmd->has_depth_buffer && sub_cmd->depth_load;
    bool zstoreen = sub_cmd->has_depth_buffer && sub_cmd->depth_store;
    bool sloaden = sub_cmd->has_stencil_buffer && sub_cmd->stencil_load;
@@ -6844,12 +6835,11 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
     * unless the app explicitly marked that aspect DONT_CARE for both load
     * and store.
     */
-   if (vk_format_has_depth(ds_fmt) && vk_format_has_stencil(ds_fmt) &&
-       (zstoreen || sstoreen)) {
+   if (packed_ds && (zstoreen || sstoreen)) {
       zstoreen = true;
       sstoreen = true;
-      sub_cmd->has_depth_buffer = true;
-      sub_cmd->has_stencil_buffer = true;
+      sub_cmd->zls_has_depth = true;
+      sub_cmd->zls_has_stencil = true;
       if (!sub_cmd->depth_clear && !sub_cmd->depth_dont_care)
          zloaden = true;
       if (!sub_cmd->stencil_clear && !sub_cmd->stencil_dont_care)
@@ -6911,6 +6901,10 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
 
    const pvr_dev_addr_t ds_addr =
       PVR_DEV_ADDR_OFFSET(ds_img->dev_addr, ds_layout.offset);
+   sub_cmd->zls_configured = true;
+   sub_cmd->zls_packed_ds = packed_ds;
+   sub_cmd->zls_ds_addr = ds_addr;
+   sub_cmd->zls_array_pitch = (uint32_t)ds_layout.arrayPitch;
    if (zloaden || zstoreen) {
       sub_cmd->isp_zload_store_base = ds_addr;
       sub_cmd->zls_stride = (uint32_t)ds_layout.arrayPitch;
@@ -6918,6 +6912,82 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    if (sloaden || sstoreen) {
       sub_cmd->isp_stencil_load_store_base = ds_addr;
       sub_cmd->sls_stride = (uint32_t)ds_layout.arrayPitch;
+   }
+}
+
+static void
+pvr_volcanic_finalize_sub_cmd_zls(const struct pvr_device *device,
+                                  struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   if (!device->volcanic.elide_noop_zls || !sub_cmd->zls_configured)
+      return;
+
+   const bool depth_modified =
+      sub_cmd->depth_clear || sub_cmd->any_draw_writes_depth;
+   const bool stencil_modified =
+      sub_cmd->stencil_clear || sub_cmd->any_draw_writes_stencil;
+
+   bool zstoreen = sub_cmd->has_depth_buffer && sub_cmd->depth_store &&
+                   depth_modified;
+   bool zloaden = sub_cmd->has_depth_buffer && sub_cmd->depth_load &&
+                  (sub_cmd->any_draw_reads_depth || zstoreen);
+   bool sstoreen = sub_cmd->has_stencil_buffer && sub_cmd->stencil_store &&
+                   stencil_modified;
+   bool sloaden = sub_cmd->has_stencil_buffer && sub_cmd->stencil_load &&
+                  (sub_cmd->any_draw_reads_stencil || sstoreen);
+
+   sub_cmd->zls_has_depth = zloaden || zstoreen || depth_modified ||
+                            sub_cmd->any_draw_reads_depth;
+   sub_cmd->zls_has_stencil = sloaden || sstoreen || stencil_modified ||
+                              sub_cmd->any_draw_reads_stencil;
+
+   if (sub_cmd->zls_packed_ds && (zstoreen || sstoreen)) {
+      zstoreen = true;
+      sstoreen = true;
+      sub_cmd->zls_has_depth = true;
+      sub_cmd->zls_has_stencil = true;
+      if (!sub_cmd->depth_clear && !sub_cmd->depth_dont_care)
+         zloaden = true;
+      if (!sub_cmd->stencil_clear && !sub_cmd->stencil_dont_care)
+         sloaden = true;
+   }
+
+   if (!(zloaden || zstoreen || sloaden || sstoreen)) {
+      sub_cmd->isp_zlsctl = 0ULL;
+      memset(sub_cmd->zls_words, 0, sizeof(sub_cmd->zls_words));
+      sub_cmd->isp_zload_store_base = PVR_DEV_ADDR_INVALID;
+      sub_cmd->isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID;
+      sub_cmd->zls_stride = 0U;
+      sub_cmd->sls_stride = 0U;
+      return;
+   }
+
+   uint32_t zlsctl_val = (uint32_t)sub_cmd->isp_zlsctl;
+   struct VOLCANIC_CR_ISP_ZLSCTL zlsctl =
+      pvr_csb_unpack(&zlsctl_val, CR_ISP_ZLSCTL);
+   zlsctl.zloaden = zloaden;
+   zlsctl.zstoreen = zstoreen;
+   zlsctl.sloaden = sloaden;
+   zlsctl.sstoreen = sstoreen;
+   pvr_csb_pack (&zlsctl_val, CR_ISP_ZLSCTL, packed) {
+      packed = zlsctl;
+   }
+   sub_cmd->isp_zlsctl = (uint64_t)zlsctl_val;
+
+   if (zloaden || zstoreen) {
+      sub_cmd->isp_zload_store_base = sub_cmd->zls_ds_addr;
+      sub_cmd->zls_stride = sub_cmd->zls_array_pitch;
+   } else {
+      sub_cmd->isp_zload_store_base = PVR_DEV_ADDR_INVALID;
+      sub_cmd->zls_stride = 0U;
+   }
+
+   if (sloaden || sstoreen) {
+      sub_cmd->isp_stencil_load_store_base = sub_cmd->zls_ds_addr;
+      sub_cmd->sls_stride = sub_cmd->zls_array_pitch;
+   } else {
+      sub_cmd->isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID;
+      sub_cmd->sls_stride = 0U;
    }
 }
 
@@ -7615,6 +7685,12 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
    if (cmd->ds_view) {
       pvr_volcanic_setup_sub_cmd_zls(sub, cmd->ds_view);
    } else {
+      sub->zls_configured = prev->zls_configured;
+      sub->zls_packed_ds = prev->zls_packed_ds;
+      sub->zls_has_depth = prev->zls_has_depth;
+      sub->zls_has_stencil = prev->zls_has_stencil;
+      sub->zls_ds_addr = prev->zls_ds_addr;
+      sub->zls_array_pitch = prev->zls_array_pitch;
       sub->isp_zlsctl = prev->isp_zlsctl;
       memcpy(sub->zls_words, prev->zls_words, sizeof(sub->zls_words));
       sub->isp_zload_store_base = prev->isp_zload_store_base;

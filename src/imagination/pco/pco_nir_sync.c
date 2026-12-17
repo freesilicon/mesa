@@ -159,16 +159,18 @@ bool pco_nir_lower_barriers(nir_shader *shader,
 struct pco_atomic_ctx {
    bool *uses_usclib;
    unsigned max_instances;
+   bool is_volcanic;
 };
 
 static bool
 lower_usclib_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
-   if (intr->intrinsic != nir_intrinsic_ssbo_atomic_swap &&
-       intr->intrinsic != nir_intrinsic_global_atomic_swap_pco)
-      return false;
-
    struct pco_atomic_ctx *ctx = cb_data;
+
+   if (intr->intrinsic != nir_intrinsic_ssbo_atomic_swap &&
+       (ctx->is_volcanic ||
+        intr->intrinsic != nir_intrinsic_global_atomic_swap_pco))
+      return false;
 
    b->cursor = nir_before_instr(&intr->instr);
 
@@ -278,13 +280,15 @@ static bool lower_global_atomic_intrinsic(nir_builder *b,
  */
 bool pco_nir_lower_atomics(nir_shader *shader,
                            pco_data *data,
-                           unsigned max_instances)
+                           unsigned max_instances,
+                           bool is_volcanic)
 {
    assert(util_is_power_of_two_nonzero(max_instances));
 
    struct pco_atomic_ctx ctx = {
       .uses_usclib = &data->common.uses.usclib,
       .max_instances = max_instances,
+      .is_volcanic = is_volcanic,
    };
 
    bool progress = false;
