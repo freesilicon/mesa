@@ -1192,6 +1192,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_global_tr_amd:
    case nir_intrinsic_trace_ray_intel:
    case nir_intrinsic_smp_write_pco:
+   case nir_intrinsic_dma_ld_pco:
+   case nir_intrinsic_dma_st_pco:
    case nir_intrinsic_load_instance_num_pco:
    case nir_intrinsic_load_savmsk_vm_pco:
       is_divergent = true;

@@ -829,6 +829,16 @@ bool pco_dce(pco_shader *shader)
          if (has_dce_dests && !dests_used && !instr_has_side_effects(instr)) {
             pco_instr_delete(instr);
             progress = true;
+         } else if (instr->op == PCO_OP_UADD_CARRY) {
+            pco_foreach_instr_dest_vreg_ssa (pdest, instr) {
+               bool used = pco_ref_is_ssa(*pdest)
+                              ? BITSET_TEST(ssa_used, pdest->val)
+                              : BITSET_TEST(vreg_used, pdest->val);
+               if (!used) {
+                  *pdest = pco_ref_null();
+                  progress = true;
+               }
+            }
          }
       }
 
