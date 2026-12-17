@@ -1679,7 +1679,6 @@ static void compile_and_check_minimal_shaders(pco_ctx *ctx, bool expect_encoded)
             unsigned off = 0U;
             while (off < ndw) {
                enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
-               assert(fam != PCO_VOLCANIC_FAM_BIT_LUT32);
                unsigned len = pco_volcanic_packet_len(w + off, ndw - off);
                last_is_end = false;
                if (fam == PCO_VOLCANIC_FAM_EMI) {
@@ -1937,7 +1936,6 @@ static void compile_and_check_minimal_shaders(pco_ctx *ctx, bool expect_encoded)
             while (off < ndw) {
                enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
                assert(fam != PCO_VOLCANIC_FAM_INVALID);
-               assert(fam != PCO_VOLCANIC_FAM_BIT_LUT32);
                unsigned len = pco_volcanic_packet_len(w + off, ndw - off);
                assert(len >= 1U && off + len <= ndw);
                last_is_end = false;
@@ -2094,7 +2092,7 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
               (i.src1.bank == PCO_VOLCANIC_BANK_SR && i.src1.index == PCO_VOLCANIC_SR_INST_NUM) ||
               (i.src2.bank == PCO_VOLCANIC_BANK_SR && i.src2.index == PCO_VOLCANIC_SR_INST_NUM)))
             *saw_sr14_out = true;
-      } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT32 || fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+      } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
          struct pco_volcanic_bit b;
          unsigned dlen = 0;
          assert(pco_volcanic_decode_bit(words + off, num_dwords - off, &b, &dlen));
@@ -2104,8 +2102,7 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
          if (b.src0.bank == PCO_VOLCANIC_BANK_SLOT) assert(b.src0.index < 4U);
          if (b.src1.bank == PCO_VOLCANIC_BANK_SLOT) assert(b.src1.index < 4U);
          if (b.src2.bank == PCO_VOLCANIC_BANK_SLOT) assert(b.src2.index < 4U);
-         if (fam == PCO_VOLCANIC_FAM_BIT_LUT16)
-            assert(b.sh_c <= 3U || b.sh_c == 6U);
+         assert(b.sh_c <= 3U || b.sh_c == 6U);
          if (b.sh_c != 0U)
             assert(b.src0.bank != PCO_VOLCANIC_BANK_INTERNAL);
          if (saw_sr14_out &&
@@ -3281,19 +3278,18 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       }
    }
 
-   /* 7. BIT (0x06 32-bit LUT round-trip & 0x38 shipping decode), AF32 + BRN73233, COND, EMI, ITR, PSB. */
+   /* 7. BIT (0x38 shipping 16-bit LUT round-trip & decode), AF32 + BRN73233, COND, EMI, ITR, PSB. */
    {
       uint32_t re[4] = { 0 };
       unsigned dlen = 0;
 
       struct pco_volcanic_bit b_in = {
-         .use_lut32 = true,
          .cc = PCO_VOLCANIC_CC_EXEC_MASK,
          .sf = PCO_VOLCANIC_SF_NONE,
          .mask_en = true,
          .tst_op0 = 2,
          .src_sel = 3,
-         .lut = 0xaaaaccccU,
+         .lut = 0xccccU,
          .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 3),
          .dst1 = pco_vreg_none(),
          .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1),
@@ -3304,10 +3300,8 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       unsigned elen = pco_volcanic_encode_bit(&b_in, re);
       struct pco_volcanic_bit b_out;
       assert(elen > 0 && pco_volcanic_decode_bit(re, elen, &b_out, &dlen) && dlen == elen);
-      assert(b_out.use_lut32 && b_out.lut == 0xaaaaccccU && b_out.dst0.index == 3);
+      assert(b_out.lut == 0xccccU && b_out.dst0.index == 3);
       assert(b_out.mask_en && b_out.tst_op0 == 2U && b_out.src_sel == 3U);
-      /* Verify bit06_tst0_bits = {{2,20},{0,26},{0,27}}: tst_op0=2 sets W0[26]=1, W2[20]=0. */
-      assert((re[0] & (1U << 26)) != 0U && (re[0] & (1U << 27)) == 0U);
 
       /* Shipping unconditional CTRL.LIMM (bcc=1, W1[10]=1, sl0=128 -> 2-dw
        * 0000019c 80000480; min_words=3 -> 0000019c 00000480 80000000).
@@ -3376,7 +3370,7 @@ static void test_volcanic_isa_roundtrip_vectors(void)
              re[2] == 0x040c0a98U && re[3] == 0x80008000U);
 
       const uint32_t bit38_vec[2] = { 0x00069278U, 0xa5b608a0U };
-      assert(pco_volcanic_decode_bit(bit38_vec, 2, &b_out, &dlen) && dlen == 2U && !b_out.use_lut32);
+      assert(pco_volcanic_decode_bit(bit38_vec, 2, &b_out, &dlen) && dlen == 2U);
 
       /* BRN73233: AF32 FSIN/FCOS must reject abs/neg modifiers. */
       struct pco_volcanic_af32 af = {
@@ -3629,7 +3623,7 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       const uint32_t bit38_rt_vec[2] = { 0x00069278U, 0xa5b608a0U };
       struct pco_volcanic_bit b38;
       assert(pco_volcanic_decode_bit(bit38_rt_vec, 2, &b38, &dlen) && dlen == 2U);
-      assert(!b38.use_lut32 && b38.lut == 0x8888U && b38.mask_en && b38.src_sel == 3U &&
+      assert(b38.lut == 0x8888U && b38.mask_en && b38.src_sel == 3U &&
              b38.dst0.bank == PCO_VOLCANIC_BANK_TEMP && b38.dst0.index == 0U &&
              b38.dst1.bank == PCO_VOLCANIC_BANK_NONE);
       assert(pco_volcanic_encode_bit(&b38, re) == 2U &&
@@ -4050,7 +4044,6 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
       for (unsigned off = 0; off < ssbo_dw; ) {
          enum pco_volcanic_family fam = pco_volcanic_classify_w0(ssbo_words[off]);
          unsigned len = pco_volcanic_packet_len(ssbo_words + off, ssbo_dw - off);
-         assert(fam != PCO_VOLCANIC_FAM_BIT_LUT32);
          if (fam == PCO_VOLCANIC_FAM_COND) {
             assert(ssbo_words[off] != 0x8000101eU);
             struct pco_volcanic_cond cd;
@@ -4436,11 +4429,10 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
     *     first verify exact shipping bit-vector 0x34600278 0xa5b62840, then
     *     verify compiled vi0 >> 7 uses mask_en=1, mask_mode=4, lut=0xaaaa,
     *     src_sel=3, sft1_mode=0, tst_op0=0, sft2_mode=0, sh_c=2, src0=sc59(7),
-    *     src1=vi0, and ZERO BIT_LUT32 (0x06) instructions.
+    *     src1=vi0.
     */
    {
       struct pco_volcanic_bit lsr_ref = {
-         .use_lut32 = false,
          .cc = PCO_VOLCANIC_CC_EXEC_MASK,
          .sf = PCO_VOLCANIC_SF_NONE,
          .sft1_mode = 0,
@@ -4487,11 +4479,10 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
       for (unsigned off = 0; off < num_dw; ) {
          enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
          unsigned len = pco_volcanic_packet_len(words + off, num_dw - off);
-         assert(fam != PCO_VOLCANIC_FAM_BIT_LUT32);
          if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
             struct pco_volcanic_bit bit_dec;
             assert(pco_volcanic_decode_bit(words + off, num_dw - off, &bit_dec, NULL));
-            assert(!bit_dec.use_lut32 && (bit_dec.src_sel == 2U || bit_dec.src_sel == 3U));
+            assert(bit_dec.src_sel == 2U || bit_dec.src_sel == 3U);
             if (bit_dec.dst0.bank == PCO_VOLCANIC_BANK_TEMP) {
                assert(bit_dec.src0.bank != PCO_VOLCANIC_BANK_SH &&
                       bit_dec.src1.bank != PCO_VOLCANIC_BANK_SH);
@@ -4779,7 +4770,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
 
    /* 4. Volcanic LLM compute regressions:
     *    - AF32 FSIN/FCOS with BRN73233 guard (zero folded abs/neg on AF32),
-    *    - zero unshipped BIT_LUT32 (0x06) on logical/bitwise ops,
+    *    - BIT_LUT16-only (0x38) logical/bitwise ops ([V-PROBE:bit_3in_mux]),
     *    - zero ISA_INT 2-TEMP read-port conflicts when s2 == TEMP,
     *    - ISA_MOV conv_fmt placed in +0x40 (idx_addr) with +0x38 (conv_fmt) == #0,
     *    - IEEE-754 FP16 f2f32/f2f16 lowered in NIR to pure 32-bit Volcanic ops.
@@ -4818,7 +4809,6 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
       for (unsigned off = 0; off < dw; ) {
          enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
          unsigned len = pco_volcanic_packet_len(w + off, dw - off);
-         assert(fam != PCO_VOLCANIC_FAM_BIT_LUT32);
          if (fam == PCO_VOLCANIC_FAM_CTRL) {
             struct pco_volcanic_ctrl cv;
             assert(pco_volcanic_decode_ctrl(w + off, dw - off, &cv, NULL));
@@ -6847,7 +6837,7 @@ static bool volcanic_scan_sr_usage(const uint32_t *words,
              (i.src2.bank == PCO_VOLCANIC_BANK_SR && i.src2.index == sr_index) ||
              (i.src3.bank == PCO_VOLCANIC_BANK_SR && i.src3.index == sr_index))
             return true;
-      } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT32 || fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+      } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
          struct pco_volcanic_bit b;
          test_check(pco_volcanic_decode_bit(words + off, num_dwords - off, &b, NULL),
                     "decode Volcanic BIT packet");
@@ -8153,7 +8143,6 @@ static void validate_and_measure_volcanic_gfx(pco_shader *shader,
       test_check(pco_volcanic_unpack_words(words + pos, count - pos, &fam, uw, &len),
                  label);
       test_check(len > 0U && pos + len <= count, label);
-      test_check(fam != PCO_VOLCANIC_FAM_BIT_LUT32, label);
       st->instrs++;
 
       switch (fam) {

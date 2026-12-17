@@ -29,28 +29,27 @@
 #define PCO_VOLCANIC_CSF4_BARRIER_CS_REG (3U)
 #define PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG (4U)
 
-/** Volcanic USC instruction family (W0[6:0] prefix tree). */
+/** Volcanic USC instruction family (W0[6:0] prefix tree).
+ *  [V-PROBE] Clean-room prefix tree verified via VK_KHR_pipeline_binary captures.
+ */
 enum pco_volcanic_family {
    PCO_VOLCANIC_FAM_FOP = 0,
    PCO_VOLCANIC_FAM_DOT8 = 1,
    PCO_VOLCANIC_FAM_INT = 2,
-   PCO_VOLCANIC_FAM_BIT_LUT32 = 3, /* Prefix W0[3:0]=0x6 (NO_DST1_TST_OP1) */
-   PCO_VOLCANIC_FAM_BIT_LUT16 = 4, /* Prefix W0[5:0]=0x38 (NO_P0_LUT) */
-   PCO_VOLCANIC_FAM_MOV = 5,
-   PCO_VOLCANIC_FAM_ITR = 6,
-   PCO_VOLCANIC_FAM_DMA = 7,
-   PCO_VOLCANIC_FAM_EMI = 8,
-   PCO_VOLCANIC_FAM_RSTORE = 9,
-   PCO_VOLCANIC_FAM_PSB_WR = 10,
-   PCO_VOLCANIC_FAM_PSB_RD = 11,
-   PCO_VOLCANIC_FAM_RLOAD = 12,
-   PCO_VOLCANIC_FAM_SMP = 13,
-   PCO_VOLCANIC_FAM_AF32 = 14,
-   PCO_VOLCANIC_FAM_CTRL_BP = 15, /* Prefix W0[5:0]=0x08 */
-   PCO_VOLCANIC_FAM_CTRL = 16,    /* Prefix W0[5:0]=0x1c */
-   PCO_VOLCANIC_FAM_COND = 17,
-   PCO_VOLCANIC_FAM_TAP = 18,
-   PCO_VOLCANIC_FAM_AP = 19,
+   PCO_VOLCANIC_FAM_BIT_LUT16 = 3, /* [V-PROBE:bit_3in_mux] [V-HW:hw_bit_lut16] Prefix W0[5:0]=0x38 */
+   PCO_VOLCANIC_FAM_MOV = 4,
+   PCO_VOLCANIC_FAM_ITR = 5,
+   PCO_VOLCANIC_FAM_DMA = 6,
+   PCO_VOLCANIC_FAM_EMI = 7,
+   PCO_VOLCANIC_FAM_PSB_WR = 8,
+   PCO_VOLCANIC_FAM_PSB_RD = 9,
+   PCO_VOLCANIC_FAM_SMP = 10,
+   PCO_VOLCANIC_FAM_AF32 = 11,
+   PCO_VOLCANIC_FAM_CTRL_BP = 12, /* Prefix W0[5:0]=0x08 */
+   PCO_VOLCANIC_FAM_CTRL = 13,    /* Prefix W0[5:0]=0x1c */
+   PCO_VOLCANIC_FAM_COND = 14,
+   PCO_VOLCANIC_FAM_TAP = 15,
+   PCO_VOLCANIC_FAM_AP = 16,
    PCO_VOLCANIC_FAM_INVALID = 20,
 };
 
@@ -376,10 +375,9 @@ struct pco_volcanic_int {
    bool src2_neg, src2_abs;
 };
 
-/* ---- ISA_BIT (0x06 full 32-bit LUT & 0x38 16-bit LUT) ---- */
+/* ---- ISA_BIT (0x38 16-bit LUT) [V-PROBE:bit_3in_mux] [V-HW:hw_bit_lut16] ---- */
 
 struct pco_volcanic_bit {
-   bool use_lut32; /* true = 0x06 (BIT_NO_DST1_TST_OP1), false = 0x38 */
    enum pco_volcanic_cc cc;
    enum pco_volcanic_sf sf;
    uint8_t fence_wait;

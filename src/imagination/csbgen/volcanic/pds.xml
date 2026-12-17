@@ -7,74 +7,73 @@ SPDX-License-Identifier: MIT
 -->
 
 <csbgen name="VOLCANIC" prefix="PDSINST">
-
+  <!-- [UPSTREAM-ROGUE] enum DOUTI_SHADEMODEL -->
   <enum name="DOUTI_SHADEMODEL">
-    <value name="FLAT_VERTEX0" value="0"/>
-    <value name="FLAT_VERTEX1" value="1"/>
-    <value name="FLAT_VERTEX2" value="2"/>
-    <value name="GOURUAD"      value="3"/>
+    <value name="FLAT_VERTEX0" value="0" />
+    <value name="FLAT_VERTEX1" value="1" />
+    <value name="FLAT_VERTEX2" value="2" />
+    <value name="GOURUAD" value="3" />
   </enum>
-
+  <!-- [UPSTREAM-ROGUE] enum DOUTI_SIZE -->
   <enum name="DOUTI_SIZE">
-    <value name="1D" value="0"/>
-    <value name="2D" value="1"/>
-    <value name="3D" value="2"/>
-    <value name="4D" value="3"/>
+    <value name="1D" value="0" />
+    <value name="2D" value="1" />
+    <value name="3D" value="2" />
+    <value name="4D" value="3" />
   </enum>
-
+  <!-- [UPSTREAM-ROGUE] enum DOUTU_SAMPLE_RATE -->
   <enum name="DOUTU_SAMPLE_RATE">
-    <value name="INSTANCE"  value="0"/>
-    <value name="SELECTIVE" value="1"/>
-    <value name="FULL"      value="2"/>
+    <value name="INSTANCE" value="0" />
+    <value name="SELECTIVE" value="1" />
+    <value name="FULL" value="2" />
   </enum>
-
+  <!-- [UPSTREAM-ROGUE] enum DOUTD_DEST -->
   <enum name="DOUTD_DEST">
-    <value name="UNIFIED_STORE" value="0"/>
-    <value name="COMMON_STORE"  value="1"/>
+    <value name="UNIFIED_STORE" value="0" />
+    <value name="COMMON_STORE" value="1" />
   </enum>
-
+  <!-- [V-HW:hw_csb_render_compute] struct DOUT_FIELDS_DOUTD_SRC0 -->
   <struct name="DOUT_FIELDS_DOUTD_SRC0" length="2">
-    <field name="sbase" start="0" end="47" shift="0" type="address"/>
+    <field name="sbase" start="0" end="47" shift="0" type="address" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct DOUT_FIELDS_DOUTD_SRC1 -->
   <struct name="DOUT_FIELDS_DOUTD_SRC1" length="1">
-    <field name="last" start="31" end="31" type="bool"/>
-    <field name="dest" start="28" end="30" type="DOUTD_DEST"/>
-    <field name="doffset" start="13" end="25" type="uint"/>
-    <field name="bsize" start="0" end="11" type="uint"/>
+    <field name="last" start="31" end="31" type="bool" />
+    <field name="dest" start="28" end="30" type="DOUTD_DEST" />
+    <field name="doffset" start="13" end="25" type="uint" />
+    <field name="bsize" start="0" end="11" type="uint" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct DOUT_FIELDS_DOUTW_SRC1 -->
   <struct name="DOUT_FIELDS_DOUTW_SRC1" length="1">
-    <field name="last" start="31" end="31" type="bool"/>
-    <field name="dest" start="28" end="30" type="DOUTD_DEST"/>
-    <field name="doffset" start="13" end="25" type="uint"/>
-    <field name="swizzle" start="4" end="11" type="uint"/>
-    <field name="wmask" start="0" end="3" type="uint"/>
+    <field name="last" start="31" end="31" type="bool" />
+    <field name="dest" start="28" end="30" type="DOUTD_DEST" />
+    <field name="doffset" start="13" end="25" type="uint" />
+    <field name="swizzle" start="4" end="11" type="uint" />
+    <field name="wmask" start="0" end="3" type="uint" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct DOUT_FIELDS_DOUTU_SRC0 -->
   <struct name="DOUT_FIELDS_DOUTU_SRC0" length="2">
     <field name="temps" start="33" end="39" type="uint">
-      <define name="UNIT_SIZE" value="2"/>
+      <define name="UNIT_SIZE" value="2" />
     </field>
-    <field name="instance_rate" start="32" end="32" type="bool"/>
-    <field name="sample_rate" start="31" end="31" type="bool"/>
-    <field name="mode" start="30" end="30" type="bool"/>
-    <field name="exe_addr" start="0" end="29" shift="2" type="address"/>
+    <field name="instance_rate" start="32" end="32" type="bool" />
+    <field name="sample_rate" start="31" end="31" type="bool" />
+    <field name="mode" start="30" end="30" type="bool" />
+    <field name="exe_addr" start="0" end="29" shift="2" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] struct DOUT_FIELDS_DOUTI_SRC -->
   <struct name="DOUT_FIELDS_DOUTI_SRC" length="1">
-    <field name="depthbias" start="27" end="27" type="bool"/>
-    <field name="primitiveid" start="26" end="26" type="bool"/>
-    <field name="shademodel" start="24" end="25" type="DOUTI_SHADEMODEL"/>
-    <field name="pointsprite" start="23" end="23" type="bool"/>
-    <field name="wraps" start="22" end="22" type="bool"/>
-    <field name="wrapv" start="21" end="21" type="bool"/>
-    <field name="wrapu" start="20" end="20" type="bool"/>
-    <field name="size" start="18" end="19" type="DOUTI_SIZE"/>
-    <field name="f16" start="17" end="17" type="bool"/>
-    <field name="perspective" start="16" end="16" type="bool"/>
-    <field name="f32_offset" start="8" end="15" type="uint"/>
-    <field name="f16_offset" start="0" end="7" type="uint"/>
+    <field name="depthbias" start="27" end="27" type="bool" />
+    <field name="primitiveid" start="26" end="26" type="bool" />
+    <field name="shademodel" start="24" end="25" type="DOUTI_SHADEMODEL" />
+    <field name="pointsprite" start="23" end="23" type="bool" />
+    <field name="wraps" start="22" end="22" type="bool" />
+    <field name="wrapv" start="21" end="21" type="bool" />
+    <field name="wrapu" start="20" end="20" type="bool" />
+    <field name="size" start="18" end="19" type="DOUTI_SIZE" />
+    <field name="f16" start="17" end="17" type="bool" />
+    <field name="perspective" start="16" end="16" type="bool" />
+    <field name="f32_offset" start="8" end="15" type="uint" />
+    <field name="f16_offset" start="0" end="7" type="uint" />
   </struct>
-
 </csbgen>

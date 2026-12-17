@@ -21,194 +21,195 @@ Verified provenance:
   - Includes S7_TOP_INFRASTRUCTURE (isp_xtp_pipe_enable) and
     VDM_OBJECT_LEVEL_LLS (vdm_context_resume_task3_size) stream fields.
 -->
+
 <csbgen name="VOLCANIC" prefix="KMD_STREAM">
-
-  <define name="EXTHDR_DATA_MASK" value="0xFFFFFFF"/>
-  <define name="USC_CLEAR_REGISTER_COUNT" value="8"/>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] define EXTHDR_DATA_MASK -->
+  <define name="EXTHDR_DATA_MASK" value="0xFFFFFFF" />
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] define USC_CLEAR_REGISTER_COUNT -->
+  <define name="USC_CLEAR_REGISTER_COUNT" value="8" />
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] enum EXTHDR_TYPE_COMPUTE -->
   <enum name="EXTHDR_TYPE_COMPUTE">
-    <value name="0" value="0"/>
+    <value name="0" value="0" />
   </enum>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] enum EXTHDR_TYPE_FRAG -->
   <enum name="EXTHDR_TYPE_FRAG">
-    <value name="0" value="0"/>
+    <value name="0" value="0" />
   </enum>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] enum EXTHDR_TYPE_GEOM -->
   <enum name="EXTHDR_TYPE_GEOM">
-    <value name="0" value="0"/>
+    <value name="0" value="0" />
   </enum>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] enum PIXEL_PHANTOM_STATE -->
   <enum name="PIXEL_PHANTOM_STATE">
-    <value name="DISABLED" value="0x0"/>
-    <value name="ENABLED"  value="0xF"/>
+    <value name="DISABLED" value="0x0" />
+    <value name="ENABLED" value="0xF" />
   </enum>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] struct EXTHDR_COMPUTE0 -->
   <struct name="EXTHDR_COMPUTE0" length="1">
-    <field name="type" start="29" end="31" type="EXTHDR_TYPE_COMPUTE" default="0"/>
-    <field name="continuation" start="28" end="28" type="bool"/>
-    <field name="has_brn49927" start="0" end="0" type="bool"/>
+    <field name="type" start="29" end="31" type="EXTHDR_TYPE_COMPUTE" default="0" />
+    <field name="continuation" start="28" end="28" type="bool" />
+    <field name="has_brn49927" start="0" end="0" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] struct EXTHDR_FRAG0 -->
   <struct name="EXTHDR_FRAG0" length="1">
-    <field name="type" start="29" end="31" type="EXTHDR_TYPE_FRAG" default="0"/>
-    <field name="continuation" start="28" end="28" type="bool"/>
-    <field name="has_brn49927" start="1" end="1" type="bool"/>
-    <field name="has_brn47217" start="0" end="0" type="bool"/>
+    <field name="type" start="29" end="31" type="EXTHDR_TYPE_FRAG" default="0" />
+    <field name="continuation" start="28" end="28" type="bool" />
+    <field name="has_brn49927" start="1" end="1" type="bool" />
+    <field name="has_brn47217" start="0" end="0" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] struct EXTHDR_GEOM0 -->
   <struct name="EXTHDR_GEOM0" length="1">
-    <field name="type" start="29" end="31" type="EXTHDR_TYPE_GEOM" default="0"/>
-    <field name="continuation" start="28" end="28" type="bool"/>
-    <field name="has_brn49927" start="0" end="0" type="bool"/>
+    <field name="type" start="29" end="31" type="EXTHDR_TYPE_GEOM" default="0" />
+    <field name="continuation" start="28" end="28" type="bool" />
+    <field name="has_brn49927" start="0" end="0" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] struct HDR -->
   <struct name="HDR" length="2">
-    <field name="length" start="0" end="31" type="uint"/>
+    <field name="length" start="0" end="31" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] struct PIXEL_PHANTOM -->
   <struct name="PIXEL_PHANTOM" length="1">
-    <field name="phantom_1" start="4" end="7" type="PIXEL_PHANTOM_STATE"/>
-    <field name="phantom_0" start="0" end="3" type="PIXEL_PHANTOM_STATE"/>
+    <field name="phantom_1" start="4" end="7" type="PIXEL_PHANTOM_STATE" />
+    <field name="phantom_0" start="0" end="3" type="PIXEL_PHANTOM_STATE" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] struct VIEW_IDX -->
   <struct name="VIEW_IDX" length="1">
-    <field name="idx" start="0" end="7" type="uint"/>
+    <field name="idx" start="0" end="7" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] stream CMD_COMPUTE -->
   <stream name="CMD_COMPUTE" length="18">
-    <field name="tpu_border_colour_table" size="64" type="uint"/>
-    <field name="cdm_cb_queue" size="64" type="uint" feature="PVR_FEATURE_CDM_USER_MODE_QUEUE"/>
-    <field name="cbm_cb_base" size="64" type="address" shift="0" feature="PVR_FEATURE_CDM_USER_MODE_QUEUE"/>
-    <field name="cdm_cb" size="64" type="uint" feature="PVR_FEATURE_CDM_USER_MODE_QUEUE"/>
-    <field name="cdm_ctrl_stream_base" size="64" type="address" shift="0" feature="PVR_FEATURE_CDM_USER_MODE_QUEUE"/>
-    <field name="cdm_context_state_base_addr" size="64" type="address" shift="0"/>
-    <field name="cdm_resume_pds1" size="32" type="uint"/>
-    <field name="cdm_item" size="32" type="uint" feature="PVR_FEATURE_COMPUTE_MORTON_CAPABLE"/>
-    <field name="compute_cluster" size="32" type="uint" feature="PVR_FEATURE_CLUSTER_GROUPING"/>
-    <field name="tpu_tag_cdm_ctrl" size="32" type="uint" feature="PVR_FEATURE_TPU_DM_GLOBAL_REGISTERS"/>
-    <field name="stream_start_offset" size="32" type="uint" feature="PVR_FEATURE_CDM_USER_MODE_QUEUE"/>
-    <field name="execute_count" size="32" type="uint" feature="PVR_FEATURE_GPU_MULTICORE_SUPPORT"/>
+    <field name="tpu_border_colour_table" size="64" type="uint" />
+    <field name="cdm_cb_queue" size="64" type="uint" feature="PVR_FEATURE_CDM_USER_MODE_QUEUE" />
+    <field name="cbm_cb_base" size="64" type="address" shift="0" feature="PVR_FEATURE_CDM_USER_MODE_QUEUE" />
+    <field name="cdm_cb" size="64" type="uint" feature="PVR_FEATURE_CDM_USER_MODE_QUEUE" />
+    <field name="cdm_ctrl_stream_base" size="64" type="address" shift="0" feature="PVR_FEATURE_CDM_USER_MODE_QUEUE" />
+    <field name="cdm_context_state_base_addr" size="64" type="address" shift="0" />
+    <field name="cdm_resume_pds1" size="32" type="uint" />
+    <field name="cdm_item" size="32" type="uint" feature="PVR_FEATURE_COMPUTE_MORTON_CAPABLE" />
+    <field name="compute_cluster" size="32" type="uint" feature="PVR_FEATURE_CLUSTER_GROUPING" />
+    <field name="tpu_tag_cdm_ctrl" size="32" type="uint" feature="PVR_FEATURE_TPU_DM_GLOBAL_REGISTERS" />
+    <field name="stream_start_offset" size="32" type="uint" feature="PVR_FEATURE_CDM_USER_MODE_QUEUE" />
+    <field name="execute_count" size="32" type="uint" feature="PVR_FEATURE_GPU_MULTICORE_SUPPORT" />
   </stream>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] stream CMD_COMPUTE_EXT_BRN49927 -->
   <stream name="CMD_COMPUTE_EXT_BRN49927" length="1">
-    <field name="tpu" size="32" type="uint"/>
+    <field name="tpu" size="32" type="uint" />
   </stream>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] stream CMD_FRAG -->
   <stream name="CMD_FRAG" length="100">
-    <field name="isp_scissor_base" size="64" type="address" shift="0"/>
-    <field name="isp_dbias_base" size="64" type="address" shift="0"/>
-    <field name="isp_oclqry_base" size="64" type="address" shift="0"/>
-    <field name="isp_zlsctl" size="64" type="address" shift="0"/>
-    <field name="isp_zload_store_base" size="64" type="address" shift="0"/>
-    <field name="isp_stencil_load_store_base" size="64" type="address" shift="0"/>
-    <field name="fb_cdc_zls" size="64" type="uint" feature="PVR_FEATURE_REQUIRES_FB_CDC_ZLS_SETUP"/>
-    <field name="pbe_word" size="1536" type="uint_array"/>
-    <field name="tpu_border_colour_table" size="64" type="uint"/>
-    <field name="pds_bgnd" size="192" type="uint_array"/>
-    <field name="pds_pr_bgnd" size="192" type="uint_array"/>
-    <field name="usc_clear_register" size="256" type="uint_array"/>
-    <field name="usc_pixel_output_ctrl" size="32" type="uint"/>
-    <field name="isp_bgobjdepth" size="32" type="uint"/>
-    <field name="isp_bgobjvals" size="32" type="uint"/>
-    <field name="isp_aa" size="32" type="uint"/>
-    <field name="isp_xtp_pipe_enable" size="32" type="uint" feature="PVR_FEATURE_S7_TOP_INFRASTRUCTURE"/>
-    <field name="isp_ctl" size="32" type="uint"/>
-    <field name="event_pixel_pds_info" size="32" type="uint"/>
-    <field name="pixel_phantom" size="32" type="uint" feature="PVR_FEATURE_CLUSTER_GROUPING"/>
-    <field name="view_idx" size="32" type="uint"/>
-    <field name="event_pixel_pds_data" size="32" type="uint"/>
-    <field name="isp_oclqry_stride" size="32" type="uint" feature="PVR_FEATURE_GPU_MULTICORE_SUPPORT"/>
-    <field name="isp_zls_pixels" size="32" type="uint" feature="PVR_FEATURE_ZLS_SUBTILE"/>
-    <field name="rgx_cr_blackpearl_fix" size="32" type="uint" feature="PVR_FEATURE_ISP_ZLS_D24_S8_PACKING_OGL_MODE"/>
-    <field name="zls_stride" size="32" type="uint"/>
-    <field name="sls_stride" size="32" type="uint"/>
-    <field name="execute_count" size="32" type="uint" feature="PVR_FEATURE_GPU_MULTICORE_SUPPORT"/>
+    <field name="isp_scissor_base" size="64" type="address" shift="0" />
+    <field name="isp_dbias_base" size="64" type="address" shift="0" />
+    <field name="isp_oclqry_base" size="64" type="address" shift="0" />
+    <field name="isp_zlsctl" size="64" type="address" shift="0" />
+    <field name="isp_zload_store_base" size="64" type="address" shift="0" />
+    <field name="isp_stencil_load_store_base" size="64" type="address" shift="0" />
+    <field name="fb_cdc_zls" size="64" type="uint" feature="PVR_FEATURE_REQUIRES_FB_CDC_ZLS_SETUP" />
+    <field name="pbe_word" size="1536" type="uint_array" />
+    <field name="tpu_border_colour_table" size="64" type="uint" />
+    <field name="pds_bgnd" size="192" type="uint_array" />
+    <field name="pds_pr_bgnd" size="192" type="uint_array" />
+    <field name="usc_clear_register" size="256" type="uint_array" />
+    <field name="usc_pixel_output_ctrl" size="32" type="uint" />
+    <field name="isp_bgobjdepth" size="32" type="uint" />
+    <field name="isp_bgobjvals" size="32" type="uint" />
+    <field name="isp_aa" size="32" type="uint" />
+    <field name="isp_xtp_pipe_enable" size="32" type="uint" feature="PVR_FEATURE_S7_TOP_INFRASTRUCTURE" />
+    <field name="isp_ctl" size="32" type="uint" />
+    <field name="event_pixel_pds_info" size="32" type="uint" />
+    <field name="pixel_phantom" size="32" type="uint" feature="PVR_FEATURE_CLUSTER_GROUPING" />
+    <field name="view_idx" size="32" type="uint" />
+    <field name="event_pixel_pds_data" size="32" type="uint" />
+    <field name="isp_oclqry_stride" size="32" type="uint" feature="PVR_FEATURE_GPU_MULTICORE_SUPPORT" />
+    <field name="isp_zls_pixels" size="32" type="uint" feature="PVR_FEATURE_ZLS_SUBTILE" />
+    <field name="rgx_cr_blackpearl_fix" size="32" type="uint" feature="PVR_FEATURE_ISP_ZLS_D24_S8_PACKING_OGL_MODE" />
+    <field name="zls_stride" size="32" type="uint" />
+    <field name="sls_stride" size="32" type="uint" />
+    <field name="execute_count" size="32" type="uint" feature="PVR_FEATURE_GPU_MULTICORE_SUPPORT" />
   </stream>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] stream CMD_FRAG_EXT_BRN47217 -->
   <stream name="CMD_FRAG_EXT_BRN47217" length="1">
-    <field name="isp_oclqry_stride" size="32" type="uint"/>
+    <field name="isp_oclqry_stride" size="32" type="uint" />
   </stream>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] stream CMD_FRAG_EXT_BRN49927 -->
   <stream name="CMD_FRAG_EXT_BRN49927" length="1">
-    <field name="tpu" size="32" type="uint"/>
+    <field name="tpu" size="32" type="uint" />
   </stream>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] stream CMD_GEOM -->
   <stream name="CMD_GEOM" length="13">
-    <field name="vdm_ctrl_stream_base" size="64" type="address" shift="0"/>
-    <field name="tpu_border_colour_table" size="64" type="uint"/>
-    <field name="vdm_draw_indirect0" size="64" type="uint" feature="PVR_FEATURE_VDM_DRAWINDIRECT"/>
-    <field name="vdm_draw_indirect1" size="32" type="uint" feature="PVR_FEATURE_VDM_DRAWINDIRECT"/>
-    <field name="ppp_ctrl" size="32" type="uint"/>
-    <field name="te_psg" size="32" type="uint"/>
-    <field name="vdm_context_resume_task0_size" size="32" type="uint"/>
-    <field name="vdm_context_resume_task3_size" size="32" type="uint" feature="PVR_FEATURE_VDM_OBJECT_LEVEL_LLS"/>
-    <field name="view_idx" size="32" type="uint"/>
-    <field name="pds_coeff_free_prog" size="32" type="uint" feature="PVR_FEATURE_TESSELLATION"/>
+    <field name="vdm_ctrl_stream_base" size="64" type="address" shift="0" />
+    <field name="tpu_border_colour_table" size="64" type="uint" />
+    <field name="vdm_draw_indirect0" size="64" type="uint" feature="PVR_FEATURE_VDM_DRAWINDIRECT" />
+    <field name="vdm_draw_indirect1" size="32" type="uint" feature="PVR_FEATURE_VDM_DRAWINDIRECT" />
+    <field name="ppp_ctrl" size="32" type="uint" />
+    <field name="te_psg" size="32" type="uint" />
+    <field name="vdm_context_resume_task0_size" size="32" type="uint" />
+    <field name="vdm_context_resume_task3_size" size="32" type="uint" feature="PVR_FEATURE_VDM_OBJECT_LEVEL_LLS" />
+    <field name="view_idx" size="32" type="uint" />
+    <field name="pds_coeff_free_prog" size="32" type="uint" feature="PVR_FEATURE_TESSELLATION" />
   </stream>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] stream CMD_GEOM_EXT_BRN49927 -->
   <stream name="CMD_GEOM_EXT_BRN49927" length="1">
-    <field name="tpu" size="32" type="uint"/>
+    <field name="tpu" size="32" type="uint" />
   </stream>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] stream CMD_TRANSFER -->
   <stream name="CMD_TRANSFER" length="43">
-    <field name="pds_bgnd0_base" size="64" type="address" shift="0"/>
-    <field name="pds_bgnd1_base" size="64" type="address" shift="0"/>
-    <field name="pds_bgnd3_sizeinfo" size="64" type="uint"/>
-    <field name="isp_mtile_base" size="64" type="address" shift="0"/>
-    <field name="pbr_wordx_mrty" size="576" type="uint_array"/>
-    <field name="isp_bgobjvals" size="32" type="uint"/>
-    <field name="usc_pixel_output_ctrl" size="32" type="uint"/>
-    <field name="usc_clear_register0" size="32" type="uint"/>
-    <field name="usc_clear_register1" size="32" type="uint"/>
-    <field name="usc_clear_register2" size="32" type="uint"/>
-    <field name="usc_clear_register3" size="32" type="uint"/>
-    <field name="isp_mtile_size" size="32" type="uint"/>
-    <field name="isp_render_origin" size="32" type="uint"/>
-    <field name="isp_ctl" size="32" type="uint"/>
-    <field name="isp_aa" size="32" type="uint"/>
-    <field name="event_pixel_pds_info" size="32" type="uint"/>
-    <field name="event_pixel_pds_code" size="32" type="uint"/>
-    <field name="event_pixel_pds_data" size="32" type="uint"/>
-    <field name="isp_render" size="32" type="uint"/>
-    <field name="isp_rgn" size="32" type="uint"/>
-    <field name="isp_xtp_pipe_enable" size="32" type="uint" feature="PVR_FEATURE_S7_TOP_INFRASTRUCTURE"/>
-    <field name="frag_screen" size="32" type="uint" feature="PVR_FEATURE_GPU_MULTICORE_SUPPORT"/>
+    <field name="pds_bgnd0_base" size="64" type="address" shift="0" />
+    <field name="pds_bgnd1_base" size="64" type="address" shift="0" />
+    <field name="pds_bgnd3_sizeinfo" size="64" type="uint" />
+    <field name="isp_mtile_base" size="64" type="address" shift="0" />
+    <field name="pbr_wordx_mrty" size="576" type="uint_array" />
+    <field name="isp_bgobjvals" size="32" type="uint" />
+    <field name="usc_pixel_output_ctrl" size="32" type="uint" />
+    <field name="usc_clear_register0" size="32" type="uint" />
+    <field name="usc_clear_register1" size="32" type="uint" />
+    <field name="usc_clear_register2" size="32" type="uint" />
+    <field name="usc_clear_register3" size="32" type="uint" />
+    <field name="isp_mtile_size" size="32" type="uint" />
+    <field name="isp_render_origin" size="32" type="uint" />
+    <field name="isp_ctl" size="32" type="uint" />
+    <field name="isp_aa" size="32" type="uint" />
+    <field name="event_pixel_pds_info" size="32" type="uint" />
+    <field name="event_pixel_pds_code" size="32" type="uint" />
+    <field name="event_pixel_pds_data" size="32" type="uint" />
+    <field name="isp_render" size="32" type="uint" />
+    <field name="isp_rgn" size="32" type="uint" />
+    <field name="isp_xtp_pipe_enable" size="32" type="uint" feature="PVR_FEATURE_S7_TOP_INFRASTRUCTURE" />
+    <field name="frag_screen" size="32" type="uint" feature="PVR_FEATURE_GPU_MULTICORE_SUPPORT" />
   </stream>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] stream STATIC_COMPUTE_CONTEXT_STATE -->
   <stream name="STATIC_COMPUTE_CONTEXT_STATE" length="14">
-    <field name="cdm_reg_context_pds0" size="64" type="uint"/>
-    <field name="cdm_reg_context_pds1" size="64" type="uint"/>
-    <field name="cdm_reg_terminate_pds0" size="64" type="uint"/>
-    <field name="cdm_reg_terminate_pds1" size="64" type="uint"/>
-    <field name="cdm_reg_resume_pds0" size="64" type="uint"/>
-    <field name="cdm_reg_context_pds0_b" size="64" type="uint"/>
-    <field name="cdm_reg_resume_pds0_b" size="64" type="uint"/>
+    <field name="cdm_reg_context_pds0" size="64" type="uint" />
+    <field name="cdm_reg_context_pds1" size="64" type="uint" />
+    <field name="cdm_reg_terminate_pds0" size="64" type="uint" />
+    <field name="cdm_reg_terminate_pds1" size="64" type="uint" />
+    <field name="cdm_reg_resume_pds0" size="64" type="uint" />
+    <field name="cdm_reg_context_pds0_b" size="64" type="uint" />
+    <field name="cdm_reg_resume_pds0_b" size="64" type="uint" />
   </stream>
-
+  <!-- [UPSTREAM-DRM] [UPSTREAM-ROGUE] stream STATIC_RENDER_CONTEXT_STATE -->
   <stream name="STATIC_RENDER_CONTEXT_STATE" length="46">
-    <field name="geom_reg_vdm_context_state_base_addr" size="64" type="address" shift="0"/>
-    <field name="geom_reg_vdm_context_state_resume_addr" size="64" type="address" shift="0"/>
-    <field name="geom_reg_ta_context_state_base_addr" size="64" type="address" shift="0"/>
-    <field name="geom_state0_geom_reg_vdm_context_store_task0" size="64" type="uint"/>
-    <field name="geom_state0_geom_reg_vdm_context_store_task1" size="64" type="uint"/>
-    <field name="geom_state0_geom_reg_vdm_context_store_task2" size="64" type="uint"/>
-    <field name="geom_state0_geom_reg_vdm_context_store_task3" size="64" type="uint"/>
-    <field name="geom_state0_geom_reg_vdm_context_store_task4" size="64" type="uint"/>
-    <field name="geom_state0_geom_reg_vdm_context_resume_task0" size="64" type="uint"/>
-    <field name="geom_state0_geom_reg_vdm_context_resume_task1" size="64" type="uint"/>
-    <field name="geom_state0_geom_reg_vdm_context_resume_task2" size="64" type="uint"/>
-    <field name="geom_state0_geom_reg_vdm_context_resume_task3" size="64" type="uint"/>
-    <field name="geom_state0_geom_reg_vdm_context_resume_task4" size="64" type="uint"/>
-    <field name="geom_state1_geom_reg_vdm_context_store_task0" size="64" type="uint"/>
-    <field name="geom_state1_geom_reg_vdm_context_store_task1" size="64" type="uint"/>
-    <field name="geom_state1_geom_reg_vdm_context_store_task2" size="64" type="uint"/>
-    <field name="geom_state1_geom_reg_vdm_context_store_task3" size="64" type="uint"/>
-    <field name="geom_state1_geom_reg_vdm_context_store_task4" size="64" type="uint"/>
-    <field name="geom_state1_geom_reg_vdm_context_resume_task0" size="64" type="uint"/>
-    <field name="geom_state1_geom_reg_vdm_context_resume_task1" size="64" type="uint"/>
-    <field name="geom_state1_geom_reg_vdm_context_resume_task2" size="64" type="uint"/>
-    <field name="geom_state1_geom_reg_vdm_context_resume_task3" size="64" type="uint"/>
-    <field name="geom_state1_geom_reg_vdm_context_resume_task4" size="64" type="uint"/>
+    <field name="geom_reg_vdm_context_state_base_addr" size="64" type="address" shift="0" />
+    <field name="geom_reg_vdm_context_state_resume_addr" size="64" type="address" shift="0" />
+    <field name="geom_reg_ta_context_state_base_addr" size="64" type="address" shift="0" />
+    <field name="geom_state0_geom_reg_vdm_context_store_task0" size="64" type="uint" />
+    <field name="geom_state0_geom_reg_vdm_context_store_task1" size="64" type="uint" />
+    <field name="geom_state0_geom_reg_vdm_context_store_task2" size="64" type="uint" />
+    <field name="geom_state0_geom_reg_vdm_context_store_task3" size="64" type="uint" />
+    <field name="geom_state0_geom_reg_vdm_context_store_task4" size="64" type="uint" />
+    <field name="geom_state0_geom_reg_vdm_context_resume_task0" size="64" type="uint" />
+    <field name="geom_state0_geom_reg_vdm_context_resume_task1" size="64" type="uint" />
+    <field name="geom_state0_geom_reg_vdm_context_resume_task2" size="64" type="uint" />
+    <field name="geom_state0_geom_reg_vdm_context_resume_task3" size="64" type="uint" />
+    <field name="geom_state0_geom_reg_vdm_context_resume_task4" size="64" type="uint" />
+    <field name="geom_state1_geom_reg_vdm_context_store_task0" size="64" type="uint" />
+    <field name="geom_state1_geom_reg_vdm_context_store_task1" size="64" type="uint" />
+    <field name="geom_state1_geom_reg_vdm_context_store_task2" size="64" type="uint" />
+    <field name="geom_state1_geom_reg_vdm_context_store_task3" size="64" type="uint" />
+    <field name="geom_state1_geom_reg_vdm_context_store_task4" size="64" type="uint" />
+    <field name="geom_state1_geom_reg_vdm_context_resume_task0" size="64" type="uint" />
+    <field name="geom_state1_geom_reg_vdm_context_resume_task1" size="64" type="uint" />
+    <field name="geom_state1_geom_reg_vdm_context_resume_task2" size="64" type="uint" />
+    <field name="geom_state1_geom_reg_vdm_context_resume_task3" size="64" type="uint" />
+    <field name="geom_state1_geom_reg_vdm_context_resume_task4" size="64" type="uint" />
   </stream>
-
 </csbgen>
