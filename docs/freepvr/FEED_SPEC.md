@@ -18,7 +18,7 @@
    - `verifiedCompatibilityRefs` explicitly links only to empirically proven tuples in `feed/matrix.json`. Untested hardware (including unverified SoCs) MUST have zero matrix claims.
 4. **Trust & Supply-Chain Contract:**
    - `feed/index.json` canonical UTF-8 sorted-key bytes are detached-signed offline using **Minisign (Ed25519)** (`index.json.minisig`).
-   - The verification public key is pinned independently of the feed (`feed/freepvr-feed.pub`, once the offline ceremony completes).
+   - The verification public key is pinned independently of the feed (`feed/freepvr-feed.pub`).
    - Signing keys live exclusively offline / outside source repositories and ordinary CI jobs.
    - Anti-replay & anti-freeze: monotonic `sequence`, `publishedAt`, `expiresAt`, explicit `revocations`, and `rollbackTo` targets.
    - Manual `.adpkg.zip` user import (`NON_ROOT_INSTALL_AND_ROLLBACK.md`) remains first-class.

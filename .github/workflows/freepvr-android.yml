@@ -147,7 +147,8 @@ jobs:
             --index feed/index.json \
             --profiles feed/profiles.json \
             --matrix feed/matrix.json \
-            --allow-unsigned-draft
+            --pubkey feed/freepvr-feed.pub \
+            --signature feed/index.json.minisig
           python3 bin/freepvr-feed.py render-matrix \
             --matrix feed/matrix.json \
             --out docs/freepvr/COMPATIBILITY.md \
