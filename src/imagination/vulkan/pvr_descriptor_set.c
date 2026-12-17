@@ -389,6 +389,7 @@ static void pvr_free_descriptor_set(struct pvr_device *device,
 {
    list_del(&set->link);
    vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
+   vk_free(&device->vk.alloc, set->storage_pck_info);
    if (set->tex_state_bo)
       pvr_bo_suballoc_free(set->tex_state_bo);
    if (set->size > 0)

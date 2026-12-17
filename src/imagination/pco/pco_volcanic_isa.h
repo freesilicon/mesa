@@ -552,6 +552,7 @@ struct pco_volcanic_smp {
    bool nncoords;     /* W2[25]: true for non-normalized float coordinates */
    bool proj;         /* W2[14]: true for projective coordinate divide (u/q, v/q) */
    bool pplod;        /* W2[12]: true for per-pixel LOD appended after (u, v) */
+   bool wrt;          /* W1[3]: true for image write (smp.wrt) */
    bool array;        /* W2[1]: true for arrayed texture lookup */
    struct pco_volcanic_reg img_base; /* SH (4..512 aligned conceptually) */
    struct pco_volcanic_reg smp_base; /* SH */
@@ -562,6 +563,21 @@ struct pco_volcanic_smp {
    bool lod_high;                    /* decoded W0[24] */
    uint8_t img_off[4];
    uint8_t smp_off[3];
+};
+
+/* ---- ISA_TAP (0x3c, GetTexelAddress, 1..2 dwords) ---- */
+
+struct pco_volcanic_tap {
+   enum pco_volcanic_cc cc;
+   enum pco_volcanic_sf sf;
+   uint8_t fence_wait;
+   uint8_t fence_set;
+   bool oob_pred_en;
+   uint8_t dim_flags; /* {w1[21], w1[2], w0[17]}: 2 = 2D */
+   struct pco_volcanic_reg dst;
+   struct pco_volcanic_reg img_base;
+   struct pco_volcanic_reg img_off;
+   struct pco_volcanic_reg coord;
 };
 
 /* ---- ISA_PSB_WR (0x2a) & ISA_PSB_RD (0x2c) ---- */
@@ -707,6 +723,13 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
 bool pco_volcanic_decode_smp(const uint32_t *words,
                              unsigned max_avail,
                              struct pco_volcanic_smp *out,
+                             unsigned *len_out);
+
+unsigned pco_volcanic_encode_tap(const struct pco_volcanic_tap *in,
+                                 uint32_t out[4]);
+bool pco_volcanic_decode_tap(const uint32_t *words,
+                             unsigned max_avail,
+                             struct pco_volcanic_tap *out,
                              unsigned *len_out);
 
 unsigned pco_volcanic_encode_psb_wr(const struct pco_volcanic_psb_wr *in,

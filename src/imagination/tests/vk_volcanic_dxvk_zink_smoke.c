@@ -4090,6 +4090,881 @@ static void test_d10_load_tile_clip(struct vk_ctx *c,
           (unsigned)verify_pixels);
 }
 
+static const uint32_t spv_cs_img_store_packed[585] = {
+   0x07230203U, 0x00010000U, 0x0008000bU, 0x00000055U, 0x00000000U, 0x00020011U,
+   0x00000001U, 0x00020011U, 0x00000031U, 0x0006000bU, 0x00000001U, 0x4c534c47U,
+   0x6474732eU, 0x3035342eU, 0x00000000U, 0x0003000eU, 0x00000000U, 0x00000001U,
+   0x0006000fU, 0x00000005U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x0000000dU,
+   0x00060010U, 0x00000004U, 0x00000011U, 0x00000001U, 0x00000001U, 0x00000001U,
+   0x00030003U, 0x00000002U, 0x000001c2U, 0x00040005U, 0x00000004U, 0x6e69616dU,
+   0x00000000U, 0x00030005U, 0x00000009U, 0x00000070U, 0x00080005U, 0x0000000dU,
+   0x475f6c67U, 0x61626f6cU, 0x766e496cU, 0x7461636fU, 0x496e6f69U, 0x00000044U,
+   0x00050005U, 0x00000015U, 0x5f676d69U, 0x726f6e75U, 0x0000006dU, 0x00050005U,
+   0x00000020U, 0x5f676d69U, 0x726f6e73U, 0x0000006dU, 0x00040005U, 0x00000028U,
+   0x5f676d69U, 0x00363166U, 0x00040005U, 0x00000031U, 0x5f676d69U, 0x00313172U,
+   0x00050005U, 0x00000039U, 0x5f676d69U, 0x31626772U, 0x00326130U, 0x00040005U,
+   0x0000003fU, 0x5f676d69U, 0x00363175U, 0x00040005U, 0x0000004aU, 0x5f676d69U,
+   0x00363173U, 0x00040047U, 0x0000000dU, 0x0000000bU, 0x0000001cU, 0x00030047U,
+   0x00000015U, 0x00000019U, 0x00040047U, 0x00000015U, 0x00000021U, 0x00000000U,
+   0x00040047U, 0x00000015U, 0x00000022U, 0x00000000U, 0x00030047U, 0x00000020U,
+   0x00000019U, 0x00040047U, 0x00000020U, 0x00000021U, 0x00000001U, 0x00040047U,
+   0x00000020U, 0x00000022U, 0x00000000U, 0x00030047U, 0x00000028U, 0x00000019U,
+   0x00040047U, 0x00000028U, 0x00000021U, 0x00000002U, 0x00040047U, 0x00000028U,
+   0x00000022U, 0x00000000U, 0x00030047U, 0x00000031U, 0x00000019U, 0x00040047U,
+   0x00000031U, 0x00000021U, 0x00000003U, 0x00040047U, 0x00000031U, 0x00000022U,
+   0x00000000U, 0x00030047U, 0x00000039U, 0x00000019U, 0x00040047U, 0x00000039U,
+   0x00000021U, 0x00000004U, 0x00040047U, 0x00000039U, 0x00000022U, 0x00000000U,
+   0x00030047U, 0x0000003fU, 0x00000019U, 0x00040047U, 0x0000003fU, 0x00000021U,
+   0x00000005U, 0x00040047U, 0x0000003fU, 0x00000022U, 0x00000000U, 0x00030047U,
+   0x0000004aU, 0x00000019U, 0x00040047U, 0x0000004aU, 0x00000021U, 0x00000006U,
+   0x00040047U, 0x0000004aU, 0x00000022U, 0x00000000U, 0x00040047U, 0x00000054U,
+   0x0000000bU, 0x00000019U, 0x00020013U, 0x00000002U, 0x00030021U, 0x00000003U,
+   0x00000002U, 0x00040015U, 0x00000006U, 0x00000020U, 0x00000001U, 0x00040017U,
+   0x00000007U, 0x00000006U, 0x00000002U, 0x00040020U, 0x00000008U, 0x00000007U,
+   0x00000007U, 0x00040015U, 0x0000000aU, 0x00000020U, 0x00000000U, 0x00040017U,
+   0x0000000bU, 0x0000000aU, 0x00000003U, 0x00040020U, 0x0000000cU, 0x00000001U,
+   0x0000000bU, 0x0004003bU, 0x0000000cU, 0x0000000dU, 0x00000001U, 0x00040017U,
+   0x0000000eU, 0x0000000aU, 0x00000002U, 0x00030016U, 0x00000012U, 0x00000020U,
+   0x00090019U, 0x00000013U, 0x00000012U, 0x00000001U, 0x00000000U, 0x00000000U,
+   0x00000000U, 0x00000002U, 0x00000004U, 0x00040020U, 0x00000014U, 0x00000000U,
+   0x00000013U, 0x0004003bU, 0x00000014U, 0x00000015U, 0x00000000U, 0x00040017U,
+   0x00000018U, 0x00000012U, 0x00000004U, 0x0004002bU, 0x00000012U, 0x00000019U,
+   0x3e800000U, 0x0004002bU, 0x00000012U, 0x0000001aU, 0x3f000000U, 0x0004002bU,
+   0x00000012U, 0x0000001bU, 0x3f400000U, 0x0004002bU, 0x00000012U, 0x0000001cU,
+   0x3f800000U, 0x0007002cU, 0x00000018U, 0x0000001dU, 0x00000019U, 0x0000001aU,
+   0x0000001bU, 0x0000001cU, 0x00090019U, 0x0000001eU, 0x00000012U, 0x00000001U,
+   0x00000000U, 0x00000000U, 0x00000000U, 0x00000002U, 0x00000005U, 0x00040020U,
+   0x0000001fU, 0x00000000U, 0x0000001eU, 0x0004003bU, 0x0000001fU, 0x00000020U,
+   0x00000000U, 0x0004002bU, 0x00000012U, 0x00000023U, 0xbf000000U, 0x0004002bU,
+   0x00000012U, 0x00000024U, 0xbf800000U, 0x0007002cU, 0x00000018U, 0x00000025U,
+   0x00000023U, 0x00000019U, 0x00000024U, 0x0000001aU, 0x00090019U, 0x00000026U,
+   0x00000012U, 0x00000001U, 0x00000000U, 0x00000000U, 0x00000000U, 0x00000002U,
+   0x00000002U, 0x00040020U, 0x00000027U, 0x00000000U, 0x00000026U, 0x0004003bU,
+   0x00000027U, 0x00000028U, 0x00000000U, 0x0004002bU, 0x00000012U, 0x0000002bU,
+   0x3fc00000U, 0x0004002bU, 0x00000012U, 0x0000002cU, 0xc0000000U, 0x0004002bU,
+   0x00000012U, 0x0000002dU, 0x40800000U, 0x0007002cU, 0x00000018U, 0x0000002eU,
+   0x0000002bU, 0x0000002cU, 0x00000019U, 0x0000002dU, 0x00090019U, 0x0000002fU,
+   0x00000012U, 0x00000001U, 0x00000000U, 0x00000000U, 0x00000000U, 0x00000002U,
+   0x00000008U, 0x00040020U, 0x00000030U, 0x00000000U, 0x0000002fU, 0x0004003bU,
+   0x00000030U, 0x00000031U, 0x00000000U, 0x0004002bU, 0x00000012U, 0x00000034U,
+   0x40200000U, 0x0004002bU, 0x00000012U, 0x00000035U, 0x40400000U, 0x0007002cU,
+   0x00000018U, 0x00000036U, 0x0000002bU, 0x00000034U, 0x00000035U, 0x0000001cU,
+   0x00090019U, 0x00000037U, 0x00000012U, 0x00000001U, 0x00000000U, 0x00000000U,
+   0x00000000U, 0x00000002U, 0x0000000bU, 0x00040020U, 0x00000038U, 0x00000000U,
+   0x00000037U, 0x0004003bU, 0x00000038U, 0x00000039U, 0x00000000U, 0x0007002cU,
+   0x00000018U, 0x0000003cU, 0x0000001aU, 0x00000019U, 0x0000001bU, 0x0000001cU,
+   0x00090019U, 0x0000003dU, 0x0000000aU, 0x00000001U, 0x00000000U, 0x00000000U,
+   0x00000000U, 0x00000002U, 0x0000001fU, 0x00040020U, 0x0000003eU, 0x00000000U,
+   0x0000003dU, 0x0004003bU, 0x0000003eU, 0x0000003fU, 0x00000000U, 0x00040017U,
+   0x00000042U, 0x0000000aU, 0x00000004U, 0x0004002bU, 0x0000000aU, 0x00000043U,
+   0x00000064U, 0x0004002bU, 0x0000000aU, 0x00000044U, 0x000007d0U, 0x0004002bU,
+   0x0000000aU, 0x00000045U, 0x00007530U, 0x0004002bU, 0x0000000aU, 0x00000046U,
+   0x0000ffffU, 0x0007002cU, 0x00000042U, 0x00000047U, 0x00000043U, 0x00000044U,
+   0x00000045U, 0x00000046U, 0x00090019U, 0x00000048U, 0x00000006U, 0x00000001U,
+   0x00000000U, 0x00000000U, 0x00000000U, 0x00000002U, 0x00000016U, 0x00040020U,
+   0x00000049U, 0x00000000U, 0x00000048U, 0x0004003bU, 0x00000049U, 0x0000004aU,
+   0x00000000U, 0x00040017U, 0x0000004dU, 0x00000006U, 0x00000004U, 0x0004002bU,
+   0x00000006U, 0x0000004eU, 0xffffff9cU, 0x0004002bU, 0x00000006U, 0x0000004fU,
+   0x000007d0U, 0x0004002bU, 0x00000006U, 0x00000050U, 0xffff8ad0U, 0x0004002bU,
+   0x00000006U, 0x00000051U, 0x00007fffU, 0x0007002cU, 0x0000004dU, 0x00000052U,
+   0x0000004eU, 0x0000004fU, 0x00000050U, 0x00000051U, 0x0004002bU, 0x0000000aU,
+   0x00000053U, 0x00000001U, 0x0006002cU, 0x0000000bU, 0x00000054U, 0x00000053U,
+   0x00000053U, 0x00000053U, 0x00050036U, 0x00000002U, 0x00000004U, 0x00000000U,
+   0x00000003U, 0x000200f8U, 0x00000005U, 0x0004003bU, 0x00000008U, 0x00000009U,
+   0x00000007U, 0x0004003dU, 0x0000000bU, 0x0000000fU, 0x0000000dU, 0x0007004fU,
+   0x0000000eU, 0x00000010U, 0x0000000fU, 0x0000000fU, 0x00000000U, 0x00000001U,
+   0x0004007cU, 0x00000007U, 0x00000011U, 0x00000010U, 0x0003003eU, 0x00000009U,
+   0x00000011U, 0x0004003dU, 0x00000013U, 0x00000016U, 0x00000015U, 0x0004003dU,
+   0x00000007U, 0x00000017U, 0x00000009U, 0x00040063U, 0x00000016U, 0x00000017U,
+   0x0000001dU, 0x0004003dU, 0x0000001eU, 0x00000021U, 0x00000020U, 0x0004003dU,
+   0x00000007U, 0x00000022U, 0x00000009U, 0x00040063U, 0x00000021U, 0x00000022U,
+   0x00000025U, 0x0004003dU, 0x00000026U, 0x00000029U, 0x00000028U, 0x0004003dU,
+   0x00000007U, 0x0000002aU, 0x00000009U, 0x00040063U, 0x00000029U, 0x0000002aU,
+   0x0000002eU, 0x0004003dU, 0x0000002fU, 0x00000032U, 0x00000031U, 0x0004003dU,
+   0x00000007U, 0x00000033U, 0x00000009U, 0x00040063U, 0x00000032U, 0x00000033U,
+   0x00000036U, 0x0004003dU, 0x00000037U, 0x0000003aU, 0x00000039U, 0x0004003dU,
+   0x00000007U, 0x0000003bU, 0x00000009U, 0x00040063U, 0x0000003aU, 0x0000003bU,
+   0x0000003cU, 0x0004003dU, 0x0000003dU, 0x00000040U, 0x0000003fU, 0x0004003dU,
+   0x00000007U, 0x00000041U, 0x00000009U, 0x00040063U, 0x00000040U, 0x00000041U,
+   0x00000047U, 0x0004003dU, 0x00000048U, 0x0000004bU, 0x0000004aU, 0x0004003dU,
+   0x00000007U, 0x0000004cU, 0x00000009U, 0x00040063U, 0x0000004bU, 0x0000004cU,
+   0x00000052U, 0x000100fdU, 0x00010038U,
+};
+
+static const uint32_t spv_cs_img_store_formatless[231] = {
+   0x07230203U, 0x00010000U, 0x0008000bU, 0x00000022U, 0x00000000U, 0x00020011U,
+   0x00000001U, 0x00020011U, 0x00000038U, 0x0006000bU, 0x00000001U, 0x4c534c47U,
+   0x6474732eU, 0x3035342eU, 0x00000000U, 0x0003000eU, 0x00000000U, 0x00000001U,
+   0x0006000fU, 0x00000005U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x0000000dU,
+   0x00060010U, 0x00000004U, 0x00000011U, 0x00000001U, 0x00000001U, 0x00000001U,
+   0x00030003U, 0x00000002U, 0x000001c2U, 0x00040005U, 0x00000004U, 0x6e69616dU,
+   0x00000000U, 0x00030005U, 0x00000009U, 0x00000070U, 0x00080005U, 0x0000000dU,
+   0x475f6c67U, 0x61626f6cU, 0x766e496cU, 0x7461636fU, 0x496e6f69U, 0x00000044U,
+   0x00040005U, 0x00000015U, 0x5f676d69U, 0x0074756fU, 0x00030005U, 0x00000019U,
+   0x00004350U, 0x00040006U, 0x00000019U, 0x00000000U, 0x006c6176U, 0x00030005U,
+   0x0000001bU, 0x00006370U, 0x00040047U, 0x0000000dU, 0x0000000bU, 0x0000001cU,
+   0x00030047U, 0x00000015U, 0x00000019U, 0x00040047U, 0x00000015U, 0x00000021U,
+   0x00000000U, 0x00040047U, 0x00000015U, 0x00000022U, 0x00000000U, 0x00030047U,
+   0x00000019U, 0x00000002U, 0x00050048U, 0x00000019U, 0x00000000U, 0x00000023U,
+   0x00000000U, 0x00040047U, 0x00000021U, 0x0000000bU, 0x00000019U, 0x00020013U,
+   0x00000002U, 0x00030021U, 0x00000003U, 0x00000002U, 0x00040015U, 0x00000006U,
+   0x00000020U, 0x00000001U, 0x00040017U, 0x00000007U, 0x00000006U, 0x00000002U,
+   0x00040020U, 0x00000008U, 0x00000007U, 0x00000007U, 0x00040015U, 0x0000000aU,
+   0x00000020U, 0x00000000U, 0x00040017U, 0x0000000bU, 0x0000000aU, 0x00000003U,
+   0x00040020U, 0x0000000cU, 0x00000001U, 0x0000000bU, 0x0004003bU, 0x0000000cU,
+   0x0000000dU, 0x00000001U, 0x00040017U, 0x0000000eU, 0x0000000aU, 0x00000002U,
+   0x00030016U, 0x00000012U, 0x00000020U, 0x00090019U, 0x00000013U, 0x00000012U,
+   0x00000001U, 0x00000000U, 0x00000000U, 0x00000000U, 0x00000002U, 0x00000000U,
+   0x00040020U, 0x00000014U, 0x00000000U, 0x00000013U, 0x0004003bU, 0x00000014U,
+   0x00000015U, 0x00000000U, 0x00040017U, 0x00000018U, 0x00000012U, 0x00000004U,
+   0x0003001eU, 0x00000019U, 0x00000018U, 0x00040020U, 0x0000001aU, 0x00000009U,
+   0x00000019U, 0x0004003bU, 0x0000001aU, 0x0000001bU, 0x00000009U, 0x0004002bU,
+   0x00000006U, 0x0000001cU, 0x00000000U, 0x00040020U, 0x0000001dU, 0x00000009U,
+   0x00000018U, 0x0004002bU, 0x0000000aU, 0x00000020U, 0x00000001U, 0x0006002cU,
+   0x0000000bU, 0x00000021U, 0x00000020U, 0x00000020U, 0x00000020U, 0x00050036U,
+   0x00000002U, 0x00000004U, 0x00000000U, 0x00000003U, 0x000200f8U, 0x00000005U,
+   0x0004003bU, 0x00000008U, 0x00000009U, 0x00000007U, 0x0004003dU, 0x0000000bU,
+   0x0000000fU, 0x0000000dU, 0x0007004fU, 0x0000000eU, 0x00000010U, 0x0000000fU,
+   0x0000000fU, 0x00000000U, 0x00000001U, 0x0004007cU, 0x00000007U, 0x00000011U,
+   0x00000010U, 0x0003003eU, 0x00000009U, 0x00000011U, 0x0004003dU, 0x00000013U,
+   0x00000016U, 0x00000015U, 0x0004003dU, 0x00000007U, 0x00000017U, 0x00000009U,
+   0x00050041U, 0x0000001dU, 0x0000001eU, 0x0000001bU, 0x0000001cU, 0x0004003dU,
+   0x00000018U, 0x0000001fU, 0x0000001eU, 0x00040063U, 0x00000016U, 0x00000017U,
+   0x0000001fU, 0x000100fdU, 0x00010038U,
+};
+
+static const uint32_t spv_cs_img_load_store[280] = {
+   0x07230203U, 0x00010000U, 0x0008000bU, 0x00000030U, 0x00000000U, 0x00020011U,
+   0x00000001U, 0x0006000bU, 0x00000001U, 0x4c534c47U, 0x6474732eU, 0x3035342eU,
+   0x00000000U, 0x0003000eU, 0x00000000U, 0x00000001U, 0x0006000fU, 0x00000005U,
+   0x00000004U, 0x6e69616dU, 0x00000000U, 0x0000000dU, 0x00060010U, 0x00000004U,
+   0x00000011U, 0x00000001U, 0x00000001U, 0x00000001U, 0x00030003U, 0x00000002U,
+   0x000001c2U, 0x00040005U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x00030005U,
+   0x00000009U, 0x00000070U, 0x00080005U, 0x0000000dU, 0x475f6c67U, 0x61626f6cU,
+   0x766e496cU, 0x7461636fU, 0x496e6f69U, 0x00000044U, 0x00030005U, 0x00000015U,
+   0x00000076U, 0x00040005U, 0x00000018U, 0x5f676d69U, 0x00007772U, 0x00040047U,
+   0x0000000dU, 0x0000000bU, 0x0000001cU, 0x00040047U, 0x00000018U, 0x00000021U,
+   0x00000000U, 0x00040047U, 0x00000018U, 0x00000022U, 0x00000000U, 0x00040047U,
+   0x0000002fU, 0x0000000bU, 0x00000019U, 0x00020013U, 0x00000002U, 0x00030021U,
+   0x00000003U, 0x00000002U, 0x00040015U, 0x00000006U, 0x00000020U, 0x00000001U,
+   0x00040017U, 0x00000007U, 0x00000006U, 0x00000002U, 0x00040020U, 0x00000008U,
+   0x00000007U, 0x00000007U, 0x00040015U, 0x0000000aU, 0x00000020U, 0x00000000U,
+   0x00040017U, 0x0000000bU, 0x0000000aU, 0x00000003U, 0x00040020U, 0x0000000cU,
+   0x00000001U, 0x0000000bU, 0x0004003bU, 0x0000000cU, 0x0000000dU, 0x00000001U,
+   0x00040017U, 0x0000000eU, 0x0000000aU, 0x00000002U, 0x00030016U, 0x00000012U,
+   0x00000020U, 0x00040017U, 0x00000013U, 0x00000012U, 0x00000004U, 0x00040020U,
+   0x00000014U, 0x00000007U, 0x00000013U, 0x00090019U, 0x00000016U, 0x00000012U,
+   0x00000001U, 0x00000000U, 0x00000000U, 0x00000000U, 0x00000002U, 0x00000004U,
+   0x00040020U, 0x00000017U, 0x00000000U, 0x00000016U, 0x0004003bU, 0x00000017U,
+   0x00000018U, 0x00000000U, 0x0004002bU, 0x0000000aU, 0x0000001eU, 0x00000000U,
+   0x00040020U, 0x0000001fU, 0x00000007U, 0x00000012U, 0x0004002bU, 0x00000012U,
+   0x00000022U, 0x3e800000U, 0x0004002bU, 0x0000000aU, 0x00000024U, 0x00000001U,
+   0x0004002bU, 0x00000012U, 0x00000027U, 0x3f000000U, 0x0004002bU, 0x00000012U,
+   0x00000029U, 0x3f800000U, 0x0004002bU, 0x0000000aU, 0x0000002aU, 0x00000002U,
+   0x0006002cU, 0x0000000bU, 0x0000002fU, 0x00000024U, 0x00000024U, 0x00000024U,
+   0x00050036U, 0x00000002U, 0x00000004U, 0x00000000U, 0x00000003U, 0x000200f8U,
+   0x00000005U, 0x0004003bU, 0x00000008U, 0x00000009U, 0x00000007U, 0x0004003bU,
+   0x00000014U, 0x00000015U, 0x00000007U, 0x0004003dU, 0x0000000bU, 0x0000000fU,
+   0x0000000dU, 0x0007004fU, 0x0000000eU, 0x00000010U, 0x0000000fU, 0x0000000fU,
+   0x00000000U, 0x00000001U, 0x0004007cU, 0x00000007U, 0x00000011U, 0x00000010U,
+   0x0003003eU, 0x00000009U, 0x00000011U, 0x0004003dU, 0x00000016U, 0x00000019U,
+   0x00000018U, 0x0004003dU, 0x00000007U, 0x0000001aU, 0x00000009U, 0x00050062U,
+   0x00000013U, 0x0000001bU, 0x00000019U, 0x0000001aU, 0x0003003eU, 0x00000015U,
+   0x0000001bU, 0x0004003dU, 0x00000016U, 0x0000001cU, 0x00000018U, 0x0004003dU,
+   0x00000007U, 0x0000001dU, 0x00000009U, 0x00050041U, 0x0000001fU, 0x00000020U,
+   0x00000015U, 0x0000001eU, 0x0004003dU, 0x00000012U, 0x00000021U, 0x00000020U,
+   0x00050081U, 0x00000012U, 0x00000023U, 0x00000021U, 0x00000022U, 0x00050041U,
+   0x0000001fU, 0x00000025U, 0x00000015U, 0x00000024U, 0x0004003dU, 0x00000012U,
+   0x00000026U, 0x00000025U, 0x00050085U, 0x00000012U, 0x00000028U, 0x00000026U,
+   0x00000027U, 0x00050041U, 0x0000001fU, 0x0000002bU, 0x00000015U, 0x0000002aU,
+   0x0004003dU, 0x00000012U, 0x0000002cU, 0x0000002bU, 0x00050083U, 0x00000012U,
+   0x0000002dU, 0x00000029U, 0x0000002cU, 0x00070050U, 0x00000013U, 0x0000002eU,
+   0x00000023U, 0x00000028U, 0x0000002dU, 0x00000029U, 0x00040063U, 0x0000001cU,
+   0x0000001dU, 0x0000002eU, 0x000100fdU, 0x00010038U,
+};
+
+static const uint32_t spv_fs_img_store[280] = {
+   0x07230203U, 0x00010000U, 0x0008000bU, 0x00000029U, 0x00000000U, 0x00020011U,
+   0x00000001U, 0x00020011U, 0x00000038U, 0x0006000bU, 0x00000001U, 0x4c534c47U,
+   0x6474732eU, 0x3035342eU, 0x00000000U, 0x0003000eU, 0x00000000U, 0x00000001U,
+   0x0007000fU, 0x00000004U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x0000000dU,
+   0x00000026U, 0x00030010U, 0x00000004U, 0x00000007U, 0x00030003U, 0x00000002U,
+   0x000001c2U, 0x00040005U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x00030005U,
+   0x00000009U, 0x00000070U, 0x00060005U, 0x0000000dU, 0x465f6c67U, 0x43676172U,
+   0x64726f6fU, 0x00000000U, 0x00060005U, 0x00000014U, 0x5f676d69U, 0x745f7366U,
+   0x64657079U, 0x00000000U, 0x00060005U, 0x0000001eU, 0x5f676d69U, 0x665f7366U,
+   0x656c746dU, 0x00007373U, 0x00050005U, 0x00000026U, 0x67617266U, 0x6f6c6f43U,
+   0x00000072U, 0x00040047U, 0x0000000dU, 0x0000000bU, 0x0000000fU, 0x00030047U,
+   0x00000014U, 0x00000019U, 0x00040047U, 0x00000014U, 0x00000021U, 0x00000000U,
+   0x00040047U, 0x00000014U, 0x00000022U, 0x00000000U, 0x00030047U, 0x0000001eU,
+   0x00000019U, 0x00040047U, 0x0000001eU, 0x00000021U, 0x00000001U, 0x00040047U,
+   0x0000001eU, 0x00000022U, 0x00000000U, 0x00040047U, 0x00000026U, 0x0000001eU,
+   0x00000000U, 0x00020013U, 0x00000002U, 0x00030021U, 0x00000003U, 0x00000002U,
+   0x00040015U, 0x00000006U, 0x00000020U, 0x00000001U, 0x00040017U, 0x00000007U,
+   0x00000006U, 0x00000002U, 0x00040020U, 0x00000008U, 0x00000007U, 0x00000007U,
+   0x00030016U, 0x0000000aU, 0x00000020U, 0x00040017U, 0x0000000bU, 0x0000000aU,
+   0x00000004U, 0x00040020U, 0x0000000cU, 0x00000001U, 0x0000000bU, 0x0004003bU,
+   0x0000000cU, 0x0000000dU, 0x00000001U, 0x00040017U, 0x0000000eU, 0x0000000aU,
+   0x00000002U, 0x00090019U, 0x00000012U, 0x0000000aU, 0x00000001U, 0x00000000U,
+   0x00000000U, 0x00000000U, 0x00000002U, 0x00000004U, 0x00040020U, 0x00000013U,
+   0x00000000U, 0x00000012U, 0x0004003bU, 0x00000013U, 0x00000014U, 0x00000000U,
+   0x0004002bU, 0x0000000aU, 0x00000017U, 0x3e800000U, 0x0004002bU, 0x0000000aU,
+   0x00000018U, 0x3f000000U, 0x0004002bU, 0x0000000aU, 0x00000019U, 0x3f400000U,
+   0x0004002bU, 0x0000000aU, 0x0000001aU, 0x3f800000U, 0x0007002cU, 0x0000000bU,
+   0x0000001bU, 0x00000017U, 0x00000018U, 0x00000019U, 0x0000001aU, 0x00090019U,
+   0x0000001cU, 0x0000000aU, 0x00000001U, 0x00000000U, 0x00000000U, 0x00000000U,
+   0x00000002U, 0x00000000U, 0x00040020U, 0x0000001dU, 0x00000000U, 0x0000001cU,
+   0x0004003bU, 0x0000001dU, 0x0000001eU, 0x00000000U, 0x0004002bU, 0x0000000aU,
+   0x00000021U, 0x3fc00000U, 0x0004002bU, 0x0000000aU, 0x00000022U, 0xc0000000U,
+   0x0004002bU, 0x0000000aU, 0x00000023U, 0x40800000U, 0x0007002cU, 0x0000000bU,
+   0x00000024U, 0x00000021U, 0x00000022U, 0x00000017U, 0x00000023U, 0x00040020U,
+   0x00000025U, 0x00000003U, 0x0000000bU, 0x0004003bU, 0x00000025U, 0x00000026U,
+   0x00000003U, 0x0004002bU, 0x0000000aU, 0x00000027U, 0x00000000U, 0x0007002cU,
+   0x0000000bU, 0x00000028U, 0x00000027U, 0x0000001aU, 0x00000027U, 0x0000001aU,
+   0x00050036U, 0x00000002U, 0x00000004U, 0x00000000U, 0x00000003U, 0x000200f8U,
+   0x00000005U, 0x0004003bU, 0x00000008U, 0x00000009U, 0x00000007U, 0x0004003dU,
+   0x0000000bU, 0x0000000fU, 0x0000000dU, 0x0007004fU, 0x0000000eU, 0x00000010U,
+   0x0000000fU, 0x0000000fU, 0x00000000U, 0x00000001U, 0x0004006eU, 0x00000007U,
+   0x00000011U, 0x00000010U, 0x0003003eU, 0x00000009U, 0x00000011U, 0x0004003dU,
+   0x00000012U, 0x00000015U, 0x00000014U, 0x0004003dU, 0x00000007U, 0x00000016U,
+   0x00000009U, 0x00040063U, 0x00000015U, 0x00000016U, 0x0000001bU, 0x0004003dU,
+   0x0000001cU, 0x0000001fU, 0x0000001eU, 0x0004003dU, 0x00000007U, 0x00000020U,
+   0x00000009U, 0x00040063U, 0x0000001fU, 0x00000020U, 0x00000024U, 0x0003003eU,
+   0x00000026U, 0x00000028U, 0x000100fdU, 0x00010038U,
+};
+
+struct st_img {
+   VkImage img;
+   VkDeviceMemory mem;
+   VkImageView view;
+   VkBuffer rb_buf;
+   VkDeviceMemory rb_mem;
+   VkDeviceSize rb_bytes;
+};
+
+static void
+create_storage_img(struct vk_ctx *c, struct st_img *s, VkFormat fmt,
+                   uint32_t w, uint32_t h, uint32_t bpp,
+                   const void *init_data)
+{
+   s->rb_bytes = (VkDeviceSize)w * h * bpp;
+   CHECK_VK(c->CreateImage(c->dev, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = fmt,
+      .extent = { w, h, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   }, NULL, &s->img));
+
+   VkMemoryRequirements req;
+   c->GetImageMemoryRequirements(c->dev, s->img, &req);
+   CHECK_VK(c->AllocateMemory(c->dev, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size,
+      .memoryTypeIndex = find_mem_type(c, req.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+   }, NULL, &s->mem));
+   CHECK_VK(c->BindImageMemory(c->dev, s->img, s->mem, 0));
+
+   CHECK_VK(c->CreateImageView(c->dev, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = s->img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = fmt,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+   }, NULL, &s->view));
+
+   uint8_t zeros[256] = { 0 };
+   CHECK_TRUE(s->rb_bytes <= sizeof(zeros), "storage image readback size");
+   create_buf(c, s->rb_bytes,
+              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+              init_data ? init_data : zeros, &s->rb_buf, &s->rb_mem);
+}
+
+static void
+destroy_storage_img(struct vk_ctx *c, struct st_img *s)
+{
+   c->DestroyBuffer(c->dev, s->rb_buf, NULL);
+   c->FreeMemory(c->dev, s->rb_mem, NULL);
+   c->DestroyImageView(c->dev, s->view, NULL);
+   c->DestroyImage(c->dev, s->img, NULL);
+   c->FreeMemory(c->dev, s->mem, NULL);
+}
+
+static void
+cmd_barrier_img(struct vk_ctx *c, VkImage img,
+                VkImageLayout old_l, VkImageLayout new_l,
+                VkAccessFlags src_acc, VkAccessFlags dst_acc,
+                VkPipelineStageFlags src_st, VkPipelineStageFlags dst_st)
+{
+   c->CmdPipelineBarrier(c->cmd, src_st, dst_st, 0, 0, NULL, 0, NULL, 1,
+                         &(VkImageMemoryBarrier){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .srcAccessMask = src_acc,
+      .dstAccessMask = dst_acc,
+      .oldLayout = old_l,
+      .newLayout = new_l,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = img,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+   });
+}
+
+static void
+readback_storage_img(struct vk_ctx *c, struct st_img *s, uint32_t w, uint32_t h,
+                     void *out_bytes)
+{
+   begin_cmd(c);
+   cmd_barrier_img(c, s->img, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT);
+   c->CmdCopyImageToBuffer(c->cmd, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           s->rb_buf, 1, &(VkBufferImageCopy){
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageExtent = { w, h, 1 },
+   });
+   submit_wait(c);
+
+   void *ptr = NULL;
+   CHECK_VK(c->MapMemory(c->dev, s->rb_mem, 0, s->rb_bytes, 0, &ptr));
+   memcpy(out_bytes, ptr, (size_t)s->rb_bytes);
+   c->UnmapMemory(c->dev, s->rb_mem);
+}
+
+static void
+test_image_store_and_pck_prog(struct vk_ctx *c, struct render_target *rt,
+                              bool verify_pixels)
+{
+   printf("\n--- Stage PckProg: Compute & Fragment imageStore (typed + formatless + RW) ---\n");
+
+   /* 1. Compute typed imageStore across 7 packed/integer formats. */
+   {
+      const VkFormat fmts[7] = {
+         VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_R8G8B8A8_SNORM,
+         VK_FORMAT_R16G16B16A16_SFLOAT,
+         VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+         VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+         VK_FORMAT_R16G16B16A16_UINT,
+         VK_FORMAT_R16G16B16A16_SINT,
+      };
+      const uint32_t bpps[7] = { 4, 4, 8, 4, 4, 8, 8 };
+      const uint32_t w = 4, h = 4;
+      struct st_img imgs[7];
+      VkDescriptorSetLayoutBinding binds[7];
+      VkDescriptorImageInfo dii[7];
+      for (unsigned i = 0; i < 7; i++) {
+         create_storage_img(c, &imgs[i], fmts[i], w, h, bpps[i], NULL);
+         binds[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         };
+         dii[i] = (VkDescriptorImageInfo){
+            .imageView = imgs[i].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         };
+      }
+
+      VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateDescriptorSetLayout(c->dev, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 7, .pBindings = binds,
+      }, NULL, &dsl));
+      VkPipelineLayout pl = VK_NULL_HANDLE;
+      CHECK_VK(c->CreatePipelineLayout(c->dev, &(VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1, .pSetLayouts = &dsl,
+      }, NULL, &pl));
+      VkDescriptorPool dp = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateDescriptorPool(c->dev, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1, .poolSizeCount = 1,
+         .pPoolSizes = &(VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 7,
+         },
+      }, NULL, &dp));
+      VkDescriptorSet ds = VK_NULL_HANDLE;
+      CHECK_VK(c->AllocateDescriptorSets(c->dev, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl,
+      }, &ds));
+
+      VkWriteDescriptorSet writes[7];
+      for (unsigned i = 0; i < 7; i++) {
+         writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = ds, .dstBinding = i, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .pImageInfo = &dii[i],
+         };
+      }
+      c->UpdateDescriptorSets(c->dev, 7, writes, 0, NULL);
+
+      VkShaderModule cs = create_sm(c, spv_cs_img_store_packed,
+                                    sizeof(spv_cs_img_store_packed) / 4U);
+      VkPipeline pipe = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateComputePipelines(c->dev, VK_NULL_HANDLE, 1,
+                                         &(VkComputePipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = cs,
+            .pName = "main",
+         },
+         .layout = pl,
+      }, NULL, &pipe));
+
+      begin_cmd(c);
+      for (unsigned i = 0; i < 7; i++) {
+         cmd_barrier_img(c, imgs[i].img, VK_IMAGE_LAYOUT_UNDEFINED,
+                         VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+      }
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+      c->CmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl,
+                               0, 1, &ds, 0, NULL);
+      c->CmdDispatch(c->cmd, w, h, 1);
+      submit_wait(c);
+
+      for (unsigned i = 0; i < 7; i++) {
+         uint8_t buf[256] = { 0 };
+         readback_storage_img(c, &imgs[i], w, h, buf);
+         if (!verify_pixels)
+            continue;
+         const uint32_t px_off = (2U * w + 2U) * bpps[i];
+         if (i == 0) {
+            const uint8_t exp[4] = { 0x40, 0x80, 0xbf, 0xff };
+            for (int k = 0; k < 4; k++) {
+               if (abs((int)buf[px_off + k] - (int)exp[k]) > 2) {
+                  fprintf(stderr, "  PIXEL MISMATCH [CS imageStore RGBA8_UNORM ch%d]: got=0x%02x exp=0x%02x\n",
+                          k, buf[px_off + k], exp[k]);
+                  g_pixel_failures++;
+               }
+            }
+         } else if (i == 1) {
+            const int8_t *sb = (const int8_t *)(buf + px_off);
+            const int8_t exp[4] = { -64, 32, -127, 64 };
+            for (int k = 0; k < 4; k++) {
+               if (abs((int)sb[k] - (int)exp[k]) > 2) {
+                  fprintf(stderr, "  PIXEL MISMATCH [CS imageStore RGBA8_SNORM ch%d]: got=%d exp=%d\n",
+                          k, (int)sb[k], (int)exp[k]);
+                  g_pixel_failures++;
+               }
+            }
+         } else if (i == 2) {
+            const uint16_t *hb = (const uint16_t *)(buf + px_off);
+            const uint16_t exp[4] = { 0x3e00U, 0xc000U, 0x3400U, 0x4400U };
+            if (memcmp(hb, exp, sizeof(exp)) != 0) {
+               fprintf(stderr, "  PIXEL MISMATCH [CS imageStore RGBA16F]: got=%04x %04x %04x %04x exp=3e00 c000 3400 4400\n",
+                       hb[0], hb[1], hb[2], hb[3]);
+               g_pixel_failures++;
+            }
+         } else if (i == 3) {
+            uint32_t v = 0;
+            memcpy(&v, buf + px_off, sizeof(v));
+            const uint32_t r = v & 0x7ffU;
+            const uint32_t g = (v >> 11) & 0x7ffU;
+            const uint32_t b = (v >> 22) & 0x3ffU;
+            if (r != 0x3e0U || g != 0x410U || b != 0x210U) {
+               fprintf(stderr, "  PIXEL MISMATCH [CS imageStore R11G11B10F]: got=0x%08x (r=0x%x g=0x%x b=0x%x) exp=0x842083e0\n",
+                       v, r, g, b);
+               g_pixel_failures++;
+            }
+         } else if (i == 4) {
+            uint32_t v = 0;
+            memcpy(&v, buf + px_off, sizeof(v));
+            const int r = (int)(v & 0x3ffU);
+            const int g = (int)((v >> 10) & 0x3ffU);
+            const int b = (int)((v >> 20) & 0x3ffU);
+            const int a = (int)((v >> 30) & 0x3U);
+            if (abs(r - 512) > 2 || abs(g - 256) > 2 || abs(b - 767) > 2 || a != 3) {
+               fprintf(stderr, "  PIXEL MISMATCH [CS imageStore RGB10A2]: got=0x%08x (r=%d g=%d b=%d a=%d) exp=(512,256,767,3)\n",
+                       v, r, g, b, a);
+               g_pixel_failures++;
+            }
+         } else if (i == 5) {
+            const uint16_t *ub = (const uint16_t *)(buf + px_off);
+            const uint16_t exp[4] = { 100U, 2000U, 30000U, 65535U };
+            if (memcmp(ub, exp, sizeof(exp)) != 0) {
+               fprintf(stderr, "  PIXEL MISMATCH [CS imageStore RGBA16_UINT]: got=%u %u %u %u\n",
+                       ub[0], ub[1], ub[2], ub[3]);
+               g_pixel_failures++;
+            }
+         } else if (i == 6) {
+            const int16_t *sb = (const int16_t *)(buf + px_off);
+            const int16_t exp[4] = { -100, 2000, -30000, 32767 };
+            if (memcmp(sb, exp, sizeof(exp)) != 0) {
+               fprintf(stderr, "  PIXEL MISMATCH [CS imageStore RGBA16_SINT]: got=%d %d %d %d\n",
+                       sb[0], sb[1], sb[2], sb[3]);
+               g_pixel_failures++;
+            }
+         }
+      }
+
+      c->DestroyPipeline(c->dev, pipe, NULL);
+      c->DestroyShaderModule(c->dev, cs, NULL);
+      c->DestroyDescriptorPool(c->dev, dp, NULL);
+      c->DestroyPipelineLayout(c->dev, pl, NULL);
+      c->DestroyDescriptorSetLayout(c->dev, dsl, NULL);
+      for (unsigned i = 0; i < 7; i++)
+         destroy_storage_img(c, &imgs[i]);
+      printf("  PASS [Compute typed imageStore x7 packed/int formats] (verify_pixels=%u)\n",
+             (unsigned)verify_pixels);
+   }
+
+   /* 2. Compute formatless imageStore (dynamic pck.prog + PCO_IMAGE_META_PCK_INFO). */
+   {
+      const VkFormat fmts[3] = {
+         VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_R16G16B16A16_SFLOAT,
+         VK_FORMAT_R32G32B32A32_SFLOAT,
+      };
+      const uint32_t bpps[3] = { 4, 8, 16 };
+      const float pc_vals[3][4] = {
+         { 0.25f, 0.5f, 0.75f, 1.0f },
+         { 1.5f, -2.0f, 0.25f, 4.0f },
+         { 1.5f, -2.0f, 0.25f, 4.0f },
+      };
+      const uint32_t w = 2, h = 2;
+      struct st_img imgs[3];
+      for (unsigned i = 0; i < 3; i++)
+         create_storage_img(c, &imgs[i], fmts[i], w, h, bpps[i], NULL);
+
+      VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateDescriptorSetLayout(c->dev, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &(VkDescriptorSetLayoutBinding){
+            0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL,
+         },
+      }, NULL, &dsl));
+      VkPipelineLayout pl = VK_NULL_HANDLE;
+      CHECK_VK(c->CreatePipelineLayout(c->dev, &(VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1, .pSetLayouts = &dsl,
+         .pushConstantRangeCount = 1,
+         .pPushConstantRanges = &(VkPushConstantRange){
+            VK_SHADER_STAGE_COMPUTE_BIT, 0, 16,
+         },
+      }, NULL, &pl));
+      VkDescriptorPool dp = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateDescriptorPool(c->dev, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 3, .poolSizeCount = 1,
+         .pPoolSizes = &(VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3,
+         },
+      }, NULL, &dp));
+      VkDescriptorSetLayout dsls[3] = { dsl, dsl, dsl };
+      VkDescriptorSet ds[3];
+      CHECK_VK(c->AllocateDescriptorSets(c->dev, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp, .descriptorSetCount = 3, .pSetLayouts = dsls,
+      }, ds));
+
+      VkShaderModule cs = create_sm(c, spv_cs_img_store_formatless,
+                                    sizeof(spv_cs_img_store_formatless) / 4U);
+      VkPipeline pipe = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateComputePipelines(c->dev, VK_NULL_HANDLE, 1,
+                                         &(VkComputePipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = cs,
+            .pName = "main",
+         },
+         .layout = pl,
+      }, NULL, &pipe));
+
+      for (unsigned i = 0; i < 3; i++) {
+         c->UpdateDescriptorSets(c->dev, 1, &(VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = ds[i], .dstBinding = 0, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .pImageInfo = &(VkDescriptorImageInfo){
+               .imageView = imgs[i].view,
+               .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            },
+         }, 0, NULL);
+
+         begin_cmd(c);
+         cmd_barrier_img(c, imgs[i].img, VK_IMAGE_LAYOUT_UNDEFINED,
+                         VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+         c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+         c->CmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl,
+                                  0, 1, &ds[i], 0, NULL);
+         c->CmdPushConstants(c->cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16,
+                             pc_vals[i]);
+         c->CmdDispatch(c->cmd, w, h, 1);
+         submit_wait(c);
+
+         uint8_t buf[256] = { 0 };
+         readback_storage_img(c, &imgs[i], w, h, buf);
+         if (!verify_pixels)
+            continue;
+         const uint32_t off = (1U * w + 1U) * bpps[i];
+         if (i == 0) {
+            const uint8_t exp[4] = { 0x40, 0x80, 0xbf, 0xff };
+            for (int k = 0; k < 4; k++) {
+               if (abs((int)buf[off + k] - (int)exp[k]) > 2) {
+                  fprintf(stderr, "  PIXEL MISMATCH [CS formatless RGBA8 ch%d]: got=0x%02x exp=0x%02x\n",
+                          k, buf[off + k], exp[k]);
+                  g_pixel_failures++;
+               }
+            }
+         } else if (i == 1) {
+            const uint16_t *hb = (const uint16_t *)(buf + off);
+            const uint16_t exp[4] = { 0x3e00U, 0xc000U, 0x3400U, 0x4400U };
+            if (memcmp(hb, exp, sizeof(exp)) != 0) {
+               fprintf(stderr, "  PIXEL MISMATCH [CS formatless RGBA16F]: got=%04x %04x %04x %04x\n",
+                       hb[0], hb[1], hb[2], hb[3]);
+               g_pixel_failures++;
+            }
+         } else {
+            const uint32_t *fb = (const uint32_t *)(buf + off);
+            const uint32_t exp[4] = { 0x3fc00000U, 0xc0000000U, 0x3e800000U, 0x40800000U };
+            if (memcmp(fb, exp, sizeof(exp)) != 0) {
+               fprintf(stderr, "  PIXEL MISMATCH [CS formatless RGBA32F skip]: got=%08x %08x %08x %08x\n",
+                       fb[0], fb[1], fb[2], fb[3]);
+               g_pixel_failures++;
+            }
+         }
+      }
+
+      c->DestroyPipeline(c->dev, pipe, NULL);
+      c->DestroyShaderModule(c->dev, cs, NULL);
+      c->DestroyDescriptorPool(c->dev, dp, NULL);
+      c->DestroyPipelineLayout(c->dev, pl, NULL);
+      c->DestroyDescriptorSetLayout(c->dev, dsl, NULL);
+      for (unsigned i = 0; i < 3; i++)
+         destroy_storage_img(c, &imgs[i]);
+      printf("  PASS [Compute formatless pck.prog (RGBA8/RGBA16F/RGBA32F skip)] (verify_pixels=%u)\n",
+             (unsigned)verify_pixels);
+   }
+
+   /* 3. Compute read-modify-write (imageLoad + imageStore) + Graphics FS imageStore. */
+   {
+      const uint8_t init_rgba[16] = {
+         0x40, 0x80, 0x40, 0xbf, 0x40, 0x80, 0x40, 0xbf,
+         0x40, 0x80, 0x40, 0xbf, 0x40, 0x80, 0x40, 0xbf,
+      };
+      struct st_img rw_img, fs_typed, fs_fmtless;
+      create_storage_img(c, &rw_img, VK_FORMAT_R8G8B8A8_UNORM, 2, 2, 4, init_rgba);
+      create_storage_img(c, &fs_typed, VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 4, NULL);
+      create_storage_img(c, &fs_fmtless, VK_FORMAT_R16G16B16A16_SFLOAT, 4, 4, 8, NULL);
+
+      VkDescriptorSetLayoutBinding binds[2] = {
+         { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+           VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+         { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+           VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      };
+      VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateDescriptorSetLayout(c->dev, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 2, .pBindings = binds,
+      }, NULL, &dsl));
+      VkPipelineLayout pl = VK_NULL_HANDLE;
+      CHECK_VK(c->CreatePipelineLayout(c->dev, &(VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1, .pSetLayouts = &dsl,
+      }, NULL, &pl));
+      VkDescriptorPool dp = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateDescriptorPool(c->dev, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 2, .poolSizeCount = 1,
+         .pPoolSizes = &(VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4,
+         },
+      }, NULL, &dp));
+      VkDescriptorSetLayout dsls[2] = { dsl, dsl };
+      VkDescriptorSet ds[2];
+      CHECK_VK(c->AllocateDescriptorSets(c->dev, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp, .descriptorSetCount = 2, .pSetLayouts = dsls,
+      }, ds));
+      c->UpdateDescriptorSets(c->dev, 3, (VkWriteDescriptorSet[]){
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+           .dstSet = ds[0], .dstBinding = 0, .descriptorCount = 1,
+           .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+           .pImageInfo = &(VkDescriptorImageInfo){ .imageView = rw_img.view,
+                                                   .imageLayout = VK_IMAGE_LAYOUT_GENERAL } },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+           .dstSet = ds[1], .dstBinding = 0, .descriptorCount = 1,
+           .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+           .pImageInfo = &(VkDescriptorImageInfo){ .imageView = fs_typed.view,
+                                                   .imageLayout = VK_IMAGE_LAYOUT_GENERAL } },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+           .dstSet = ds[1], .dstBinding = 1, .descriptorCount = 1,
+           .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+           .pImageInfo = &(VkDescriptorImageInfo){ .imageView = fs_fmtless.view,
+                                                   .imageLayout = VK_IMAGE_LAYOUT_GENERAL } },
+      }, 0, NULL);
+
+      VkShaderModule cs_rw = create_sm(c, spv_cs_img_load_store,
+                                       sizeof(spv_cs_img_load_store) / 4U);
+      VkPipeline cp = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateComputePipelines(c->dev, VK_NULL_HANDLE, 1,
+                                         &(VkComputePipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs_rw, .pName = "main" },
+         .layout = pl,
+      }, NULL, &cp));
+
+      begin_cmd(c);
+      cmd_barrier_img(c, rw_img.img, VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+      c->CmdCopyBufferToImage(c->cmd, rw_img.rb_buf, rw_img.img,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                              &(VkBufferImageCopy){
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageExtent = { 2, 2, 1 },
+      });
+      cmd_barrier_img(c, rw_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp);
+      c->CmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl,
+                               0, 1, &ds[0], 0, NULL);
+      c->CmdDispatch(c->cmd, 2, 2, 1);
+      submit_wait(c);
+
+      uint8_t rb[256] = { 0 };
+      readback_storage_img(c, &rw_img, 2, 2, rb);
+      if (verify_pixels) {
+         const uint8_t exp_rw[4] = { 0x80, 0x40, 0xbf, 0xff };
+         for (int k = 0; k < 4; k++) {
+            if (abs((int)rb[4 + k] - (int)exp_rw[k]) > 3) {
+               fprintf(stderr, "  PIXEL MISMATCH [CS imageLoad+imageStore ch%d]: got=0x%02x exp=0x%02x\n",
+                       k, rb[4 + k], exp_rw[k]);
+               g_pixel_failures++;
+            }
+         }
+      }
+
+      VkShaderModule vs = create_sm(c, spv_vs_di, sizeof(spv_vs_di) / 4U);
+      VkShaderModule fs = create_sm(c, spv_fs_img_store,
+                                    sizeof(spv_fs_img_store) / 4U);
+      VkPipeline gp = VK_NULL_HANDLE;
+      VkPipelineShaderStageCreateInfo st[2] = {
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main" },
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" },
+      };
+      VkViewport vp = { 0, 0, (float)rt->w, (float)rt->h, 0.0f, 1.0f };
+      VkRect2D sc = { { 0, 0 }, { rt->w, rt->h } };
+      VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+      CHECK_VK(c->CreateGraphicsPipelines(c->dev, VK_NULL_HANDLE, 1,
+                                          &(VkGraphicsPipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .stageCount = 2, .pStages = st,
+         .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         },
+         .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         },
+         .pViewportState = &(VkPipelineViewportStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1, .pViewports = &vp,
+            .scissorCount = 1, .pScissors = &sc,
+         },
+         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f,
+         },
+         .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+         },
+         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1, .pAttachments = &cba,
+         },
+         .layout = pl, .renderPass = rt->rp,
+      }, NULL, &gp));
+
+      begin_cmd(c);
+      cmd_barrier_img(c, fs_typed.img, VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+      cmd_barrier_img(c, fs_fmtless.img, VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+      const float clr[4] = { 0, 0, 0, 1 };
+      begin_rp_clear(c, rt, clr, true);
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
+      c->CmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl,
+                               0, 1, &ds[1], 0, NULL);
+      c->CmdDraw(c->cmd, 3, 1, 0, 0);
+      c->CmdEndRenderPass(c->cmd);
+      copy_rt_to_readback(c, rt);
+      submit_wait(c);
+
+      uint8_t fs_t_buf[256] = { 0 }, fs_f_buf[256] = { 0 };
+      readback_storage_img(c, &fs_typed, 4, 4, fs_t_buf);
+      readback_storage_img(c, &fs_fmtless, 4, 4, fs_f_buf);
+      if (verify_pixels) {
+         verify_rt_px(c, rt, 2, 2, (const uint8_t[]){ 0, 255, 0, 255 }, 2,
+                      "FS imageStore RT green");
+         const uint8_t exp_t[4] = { 0x40, 0x80, 0xbf, 0xff };
+         for (int k = 0; k < 4; k++) {
+            if (abs((int)fs_t_buf[(2 * 4 + 2) * 4 + k] - (int)exp_t[k]) > 2) {
+               fprintf(stderr, "  PIXEL MISMATCH [FS typed imageStore ch%d]: got=0x%02x exp=0x%02x\n",
+                       k, fs_t_buf[(2 * 4 + 2) * 4 + k], exp_t[k]);
+               g_pixel_failures++;
+            }
+         }
+         const uint16_t *hb = (const uint16_t *)(fs_f_buf + (2 * 4 + 2) * 8);
+         const uint16_t exp_f[4] = { 0x3e00U, 0xc000U, 0x3400U, 0x4400U };
+         if (memcmp(hb, exp_f, sizeof(exp_f)) != 0) {
+            fprintf(stderr, "  PIXEL MISMATCH [FS formatless imageStore]: got=%04x %04x %04x %04x\n",
+                    hb[0], hb[1], hb[2], hb[3]);
+            g_pixel_failures++;
+         }
+      }
+
+      c->DestroyPipeline(c->dev, gp, NULL);
+      c->DestroyShaderModule(c->dev, fs, NULL);
+      c->DestroyShaderModule(c->dev, vs, NULL);
+      c->DestroyPipeline(c->dev, cp, NULL);
+      c->DestroyShaderModule(c->dev, cs_rw, NULL);
+      c->DestroyDescriptorPool(c->dev, dp, NULL);
+      c->DestroyPipelineLayout(c->dev, pl, NULL);
+      c->DestroyDescriptorSetLayout(c->dev, dsl, NULL);
+      destroy_storage_img(c, &fs_fmtless);
+      destroy_storage_img(c, &fs_typed);
+      destroy_storage_img(c, &rw_img);
+      printf("  PASS [Compute imageLoad+imageStore & FS typed+formatless imageStore] (verify_pixels=%u)\n",
+             (unsigned)verify_pixels);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4488,7 +5363,9 @@ main(int argc, char **argv)
       .logicOp = VK_TRUE,
       .textureCompressionBC = has_bptc ? VK_TRUE : VK_FALSE,
       .vertexPipelineStoresAndAtomics = VK_TRUE,
+      .fragmentStoresAndAtomics = VK_TRUE,
       .shaderInt64 = VK_TRUE,
+      .shaderStorageImageWriteWithoutFormat = VK_TRUE,
       .drawIndirectFirstInstance = VK_TRUE,
       .robustBufferAccess = VK_TRUE,
    };
@@ -8592,6 +9469,8 @@ main(int argc, char **argv)
    run_descriptor_indexing_tests(&c, &rt, verify_pixels);
 
    test_d10_load_tile_clip(&c, pl_basic, vs_fsz, fs_vc, verify_pixels);
+
+   test_image_store_and_pck_prog(&c, &rt, verify_pixels);
 
    /* 16. Vulkan 1.0 tessellationShader (compute-lowered TCS/TES CDM prepass):
     *   - TESS-1: TRIANGLE_LIST equal_spacing ccw + barrier() + patch out + indexed UINT16

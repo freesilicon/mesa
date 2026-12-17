@@ -152,6 +152,7 @@ typedef struct _pco_smp_params {
    nir_def *ms_index;
 
    nir_def *write_data;
+   uint8_t write_bytes;
 
    bool sample_coeffs;
    bool sample_raw;
@@ -165,4 +166,5 @@ enum pco_pck_format pco_pipe_to_pck_format(enum pipe_format format,
                                            bool *scale,
                                            bool *roundzero,
                                            bool *split);
+uint32_t pco_setup_pck_info(enum pipe_format format);
 #endif /* PCO_H */

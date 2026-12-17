@@ -288,6 +288,8 @@ VkResult PVR_PER_ARCH(CreateBufferView)(
    bview->image_state.words[1] = words[1];
    memset(bview->image_state.meta, 0, sizeof(bview->image_state.meta));
    bview->image_state.meta[PCO_IMAGE_META_BUFFER_ELEMS] = bview->vk.elements;
+   bview->image_state.meta[PCO_IMAGE_META_PCK_INFO] =
+      pco_setup_pck_info(vk_format_to_pipe_format(bview->vk.format));
 
    *pView = pvr_buffer_view_to_handle(bview);
    return VK_SUCCESS;
