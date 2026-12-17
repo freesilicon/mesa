@@ -298,6 +298,13 @@ struct pvr_volcanic_pipeline {
          uint32_t vs_scratch_size;
          uint32_t vs_scratch_start;
          uint32_t vs_scratch_count;
+         /* Per-stage register spill info (from sdata->common.spilled_temps / spill_info). */
+         uint32_t fs_spill_size;
+         uint32_t fs_spill_start;
+         uint32_t fs_spill_count;
+         uint32_t vs_spill_size;
+         uint32_t vs_spill_start;
+         uint32_t vs_spill_count;
          uint32_t vs_f32_linear;
          uint32_t vs_f32_npc;
          uint32_t vs_f32_flat;

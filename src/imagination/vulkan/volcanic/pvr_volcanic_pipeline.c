@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          3U
+#define PVR_VOLCANIC_CACHE_VERSION          4U
 
 struct pvr_volcanic_gfx_cache_header {
    uint32_t magic;
@@ -94,6 +94,9 @@ struct pvr_volcanic_gfx_cache_header {
    uint32_t vs_scratch_size;
    uint32_t vs_scratch_start;
    uint32_t vs_scratch_count;
+   uint32_t vs_spill_size;
+   uint32_t vs_spill_start;
+   uint32_t vs_spill_count;
    uint32_t vs_f32_linear;
    uint32_t vs_f32_npc;
    uint32_t vs_f32_flat;
@@ -132,6 +135,9 @@ struct pvr_volcanic_gfx_cache_header {
    uint32_t fs_scratch_size;
    uint32_t fs_scratch_start;
    uint32_t fs_scratch_count;
+   uint32_t fs_spill_size;
+   uint32_t fs_spill_start;
+   uint32_t fs_spill_count;
 };
 
 struct pvr_volcanic_cs_cache_header {
@@ -569,7 +575,10 @@ static void pvr_volcanic_setup_descriptors(pco_data *data,
       data->common.shareds += count;
    }
 
-   if (data->common.spilled_temps) {
+   /* Reserve spill_info (addr_lo, addr_hi, block_size) before RA runs so any
+    * graphics stage that spills has an aligned shared-register descriptor.
+    */
+   if (true || data->common.spilled_temps) {
       data->common.shareds = ALIGN_POT(data->common.shareds, 2U);
       data->common.spill_info = (pco_range){
          .start = data->common.shareds,
@@ -647,6 +656,7 @@ static void pvr_volcanic_setup_compute_data(const struct pvr_device_info *dev_in
    }
 
    const bool compact_8sh =
+      !data->common.spill_info.count &&
       has_wgid && total_desc_dw <= 4U && !uses_push_consts &&
       !uses_num_wgs && !data->cs.global_shmem && !data->common.uses.point_sampler &&
       !data->common.scratch && !data->common.preamble.count;
@@ -1656,6 +1666,8 @@ static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
                                                void *mem_ctx)
 {
    pco_postprocess_nir(ctx, nir, &data);
+   pco_data post_data = data;
+
    pvr_volcanic_setup_compute_data(dev_info, &data, nir, layout);
    pvr_volcanic_setup_scratch(&data);
    pvr_volcanic_alloc_shader_constants(&data, nir->info.stage);
@@ -1663,6 +1675,27 @@ static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
    if (shader) {
       pco_process_ir(ctx, shader);
       pco_encode_ir(ctx, shader);
+      if (pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK &&
+          pco_shader_data(shader)->common.spill_info.count == 0U) {
+         /* Compact 8-SH compute pipelines omit spill_info; retry once with
+          * non-compact spill_info reserved if RA required spilling.
+          */
+         pco_data retry_data = post_data;
+         retry_data.common.spill_info.count = 3U;
+         pvr_volcanic_setup_compute_data(dev_info, &retry_data, nir, layout);
+         pvr_volcanic_setup_scratch(&retry_data);
+         pvr_volcanic_alloc_shader_constants(&retry_data, nir->info.stage);
+         pco_shader *retry_shader = pco_trans_nir(ctx, nir, &retry_data, mem_ctx);
+         if (retry_shader) {
+            pco_process_ir(ctx, retry_shader);
+            pco_encode_ir(ctx, retry_shader);
+            if (pco_shader_encode_status(retry_shader) == PCO_ENCODE_STATUS_OK) {
+               ralloc_free(shader);
+               return retry_shader;
+            }
+            ralloc_free(retry_shader);
+         }
+      }
    }
    return shader;
 }
@@ -3883,6 +3916,9 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.vs_scratch_size = src->graphics.vs_scratch_size;
          dst->graphics.vs_scratch_start = src->graphics.vs_scratch_start;
          dst->graphics.vs_scratch_count = src->graphics.vs_scratch_count;
+         dst->graphics.vs_spill_size = src->graphics.vs_spill_size;
+         dst->graphics.vs_spill_start = src->graphics.vs_spill_start;
+         dst->graphics.vs_spill_count = src->graphics.vs_spill_count;
          dst->graphics.vs_f32_linear = src->graphics.vs_f32_linear;
          dst->graphics.vs_f32_npc = src->graphics.vs_f32_npc;
          dst->graphics.vs_f32_flat = src->graphics.vs_f32_flat;
@@ -3973,6 +4009,9 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.fs_scratch_size = src->graphics.fs_scratch_size;
          dst->graphics.fs_scratch_start = src->graphics.fs_scratch_start;
          dst->graphics.fs_scratch_count = src->graphics.fs_scratch_count;
+         dst->graphics.fs_spill_size = src->graphics.fs_spill_size;
+         dst->graphics.fs_spill_start = src->graphics.fs_spill_start;
+         dst->graphics.fs_spill_count = src->graphics.fs_spill_count;
          dst->graphics.fs_gpl_decoupled = src->graphics.fs_gpl_decoupled;
          dst->graphics.fs_gpl_has_outputs = src->graphics.fs_gpl_has_outputs;
          dst->graphics.fs_gpl_olchk_emitted = src->graphics.fs_gpl_olchk_emitted;
@@ -4068,6 +4107,9 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    uint32_t vs_scratch_size;
    uint32_t vs_scratch_start;
    uint32_t vs_scratch_count;
+   uint32_t vs_spill_size;
+   uint32_t vs_spill_start;
+   uint32_t vs_spill_count;
    uint32_t vs_f32_linear;
    uint32_t vs_f32_npc;
    uint32_t vs_f32_flat;
@@ -4116,6 +4158,9 @@ struct pvr_volcanic_gpl_fs_cache_hdr {
    uint32_t fs_scratch_size;
    uint32_t fs_scratch_start;
    uint32_t fs_scratch_count;
+   uint32_t fs_spill_size;
+   uint32_t fs_spill_start;
+   uint32_t fs_spill_count;
    bool fs_gpl_decoupled;
    bool fs_gpl_has_outputs;
    bool fs_gpl_olchk_emitted;
@@ -4250,6 +4295,9 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                   pipeline->graphics.vs_scratch_size = hdr->vs_scratch_size;
                   pipeline->graphics.vs_scratch_start = hdr->vs_scratch_start;
                   pipeline->graphics.vs_scratch_count = hdr->vs_scratch_count;
+                  pipeline->graphics.vs_spill_size = hdr->vs_spill_size;
+                  pipeline->graphics.vs_spill_start = hdr->vs_spill_start;
+                  pipeline->graphics.vs_spill_count = hdr->vs_spill_count;
                   pipeline->graphics.vs_f32_linear = hdr->vs_f32_linear;
                   pipeline->graphics.vs_f32_npc = hdr->vs_f32_npc;
                   pipeline->graphics.vs_f32_flat = hdr->vs_f32_flat;
@@ -4420,6 +4468,9 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
    pipeline->graphics.vs_scratch_size = sdata->common.scratch;
    pipeline->graphics.vs_scratch_start = sdata->common.scratch_info.start;
    pipeline->graphics.vs_scratch_count = sdata->common.scratch_info.count;
+   pipeline->graphics.vs_spill_size = sdata->common.spilled_temps * sizeof(uint32_t);
+   pipeline->graphics.vs_spill_start = sdata->common.spill_info.start;
+   pipeline->graphics.vs_spill_count = sdata->common.spill_info.count;
    pipeline->graphics.vs_f32_linear = sdata->vs.f32_smooth;
    pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
    pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
@@ -4529,6 +4580,9 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
          hdr->vs_scratch_size = pipeline->graphics.vs_scratch_size;
          hdr->vs_scratch_start = pipeline->graphics.vs_scratch_start;
          hdr->vs_scratch_count = pipeline->graphics.vs_scratch_count;
+         hdr->vs_spill_size = pipeline->graphics.vs_spill_size;
+         hdr->vs_spill_start = pipeline->graphics.vs_spill_start;
+         hdr->vs_spill_count = pipeline->graphics.vs_spill_count;
          hdr->vs_f32_linear = pipeline->graphics.vs_f32_linear;
          hdr->vs_f32_npc = pipeline->graphics.vs_f32_npc;
          hdr->vs_f32_flat = pipeline->graphics.vs_f32_flat;
@@ -4663,6 +4717,9 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                   pipeline->graphics.fs_scratch_size = hdr->fs_scratch_size;
                   pipeline->graphics.fs_scratch_start = hdr->fs_scratch_start;
                   pipeline->graphics.fs_scratch_count = hdr->fs_scratch_count;
+                  pipeline->graphics.fs_spill_size = hdr->fs_spill_size;
+                  pipeline->graphics.fs_spill_start = hdr->fs_spill_start;
+                  pipeline->graphics.fs_spill_count = hdr->fs_spill_count;
                   pipeline->graphics.fs_gpl_decoupled = hdr->fs_gpl_decoupled;
                   pipeline->graphics.fs_gpl_has_outputs = hdr->fs_gpl_has_outputs;
                   pipeline->graphics.fs_gpl_olchk_emitted = hdr->fs_gpl_olchk_emitted;
@@ -4968,6 +5025,9 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    pipeline->graphics.fs_scratch_size = sdata->common.scratch;
    pipeline->graphics.fs_scratch_start = sdata->common.scratch_info.start;
    pipeline->graphics.fs_scratch_count = sdata->common.scratch_info.count;
+   pipeline->graphics.fs_spill_size = sdata->common.spilled_temps * sizeof(uint32_t);
+   pipeline->graphics.fs_spill_start = sdata->common.spill_info.start;
+   pipeline->graphics.fs_spill_count = sdata->common.spill_info.count;
    pipeline->graphics.fs_sample_rate = sdata->fs.uses.sample_shading;
 
    pipeline->graphics.fs_gpl_decoupled = true;
@@ -5030,6 +5090,9 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
          hdr->fs_scratch_size = pipeline->graphics.fs_scratch_size;
          hdr->fs_scratch_start = pipeline->graphics.fs_scratch_start;
          hdr->fs_scratch_count = pipeline->graphics.fs_scratch_count;
+         hdr->fs_spill_size = pipeline->graphics.fs_spill_size;
+         hdr->fs_spill_start = pipeline->graphics.fs_spill_start;
+         hdr->fs_spill_count = pipeline->graphics.fs_spill_count;
          hdr->fs_gpl_decoupled = pipeline->graphics.fs_gpl_decoupled;
          hdr->fs_gpl_has_outputs = pipeline->graphics.fs_gpl_has_outputs;
          hdr->fs_gpl_olchk_emitted = pipeline->graphics.fs_gpl_olchk_emitted;
@@ -5864,6 +5927,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.vs_scratch_size = sdata->common.scratch;
       pipeline->graphics.vs_scratch_start = sdata->common.scratch_info.start;
       pipeline->graphics.vs_scratch_count = sdata->common.scratch_info.count;
+      pipeline->graphics.vs_spill_size = sdata->common.spilled_temps * sizeof(uint32_t);
+      pipeline->graphics.vs_spill_start = sdata->common.spill_info.start;
+      pipeline->graphics.vs_spill_count = sdata->common.spill_info.count;
       pipeline->graphics.vs_f32_linear = sdata->vs.f32_smooth;
       pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
       pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
@@ -5923,6 +5989,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.fs_scratch_size = sdata->common.scratch;
       pipeline->graphics.fs_scratch_start = sdata->common.scratch_info.start;
       pipeline->graphics.fs_scratch_count = sdata->common.scratch_info.count;
+      pipeline->graphics.fs_spill_size = sdata->common.spilled_temps * sizeof(uint32_t);
+      pipeline->graphics.fs_spill_start = sdata->common.spill_info.start;
+      pipeline->graphics.fs_spill_count = sdata->common.spill_info.count;
       const bool sample_rate =
          (sdata->fs.uses.sample_shading || pipeline->graphics.sample_shading_enable) &&
          sdata->fs.rasterization_samples > 1U;
@@ -6559,6 +6628,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.vs_scratch_size = hdr->vs_scratch_size;
                      pipeline->graphics.vs_scratch_start = hdr->vs_scratch_start;
                      pipeline->graphics.vs_scratch_count = hdr->vs_scratch_count;
+                     pipeline->graphics.vs_spill_size = hdr->vs_spill_size;
+                     pipeline->graphics.vs_spill_start = hdr->vs_spill_start;
+                     pipeline->graphics.vs_spill_count = hdr->vs_spill_count;
                      pipeline->graphics.vs_f32_linear = hdr->vs_f32_linear;
                      pipeline->graphics.vs_f32_npc = hdr->vs_f32_npc;
                      pipeline->graphics.vs_f32_flat = hdr->vs_f32_flat;
@@ -6624,6 +6696,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.fs_scratch_size = hdr->fs_scratch_size;
                      pipeline->graphics.fs_scratch_start = hdr->fs_scratch_start;
                      pipeline->graphics.fs_scratch_count = hdr->fs_scratch_count;
+                     pipeline->graphics.fs_spill_size = hdr->fs_spill_size;
+                     pipeline->graphics.fs_spill_start = hdr->fs_spill_start;
+                     pipeline->graphics.fs_spill_count = hdr->fs_spill_count;
 
                      pipeline->graphics.fs_binary_copy = vk_alloc2(
                         &device->vk.alloc, pAllocator, hdr->fs_binary_size, 8,
@@ -6813,6 +6888,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.vs_scratch_size = sdata->common.scratch;
          pipeline->graphics.vs_scratch_start = sdata->common.scratch_info.start;
          pipeline->graphics.vs_scratch_count = sdata->common.scratch_info.count;
+         pipeline->graphics.vs_spill_size = sdata->common.spilled_temps * sizeof(uint32_t);
+         pipeline->graphics.vs_spill_start = sdata->common.spill_info.start;
+         pipeline->graphics.vs_spill_count = sdata->common.spill_info.count;
          pipeline->graphics.vs_f32_linear = sdata->vs.f32_smooth;
          pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
          pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
@@ -6894,6 +6972,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_scratch_size = sdata->common.scratch;
          pipeline->graphics.fs_scratch_start = sdata->common.scratch_info.start;
          pipeline->graphics.fs_scratch_count = sdata->common.scratch_info.count;
+         pipeline->graphics.fs_spill_size = sdata->common.spilled_temps * sizeof(uint32_t);
+         pipeline->graphics.fs_spill_start = sdata->common.spill_info.start;
+         pipeline->graphics.fs_spill_count = sdata->common.spill_info.count;
          const bool sample_rate =
             (sdata->fs.uses.sample_shading ||
              pipeline->graphics.sample_shading_enable) &&
@@ -6970,6 +7051,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                hdr->vs_scratch_size = pipeline->graphics.vs_scratch_size;
                hdr->vs_scratch_start = pipeline->graphics.vs_scratch_start;
                hdr->vs_scratch_count = pipeline->graphics.vs_scratch_count;
+               hdr->vs_spill_size = pipeline->graphics.vs_spill_size;
+               hdr->vs_spill_start = pipeline->graphics.vs_spill_start;
+               hdr->vs_spill_count = pipeline->graphics.vs_spill_count;
                hdr->vs_f32_linear = pipeline->graphics.vs_f32_linear;
                hdr->vs_f32_npc = pipeline->graphics.vs_f32_npc;
                hdr->vs_f32_flat = pipeline->graphics.vs_f32_flat;
@@ -7018,6 +7102,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                hdr->fs_scratch_size = pipeline->graphics.fs_scratch_size;
                hdr->fs_scratch_start = pipeline->graphics.fs_scratch_start;
                hdr->fs_scratch_count = pipeline->graphics.fs_scratch_count;
+               hdr->fs_spill_size = pipeline->graphics.fs_spill_size;
+               hdr->fs_spill_start = pipeline->graphics.fs_spill_start;
+               hdr->fs_spill_count = pipeline->graphics.fs_spill_count;
             }
 
             uint8_t *dst = blob_buf + sizeof(*hdr);
