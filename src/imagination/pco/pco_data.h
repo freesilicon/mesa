@@ -205,6 +205,12 @@ typedef struct _pco_binding_data {
 
    /** The uploaded buffer base already includes the binding offset. */
    bool buffer_offset_is_zero;
+
+   /** Volcanic in-memory descriptor byte/slot offsets (~0U if none/dynamic). */
+   uint32_t offset;
+   uint32_t stride;
+   uint32_t tex_slot_offset;
+   uint32_t tex_slot_stride;
 } pco_binding_data;
 
 /** PCO descriptor set data. */
@@ -216,6 +222,9 @@ typedef struct _pco_descriptor_set_data {
    pco_binding_data *bindings; /** Descriptor set bindings. */
 
    bool used; /** Whether the descriptor set is used by the shader. */
+   bool in_memory; /** True when descriptors live in GPU memory + tex_state_bo. */
+   bool is_push; /** True for VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR. */
+   bool dynamic_access; /** True when any binding in the set is dynamically indexed. */
 } pco_descriptor_set_data;
 
 /** PCO push constant data. */

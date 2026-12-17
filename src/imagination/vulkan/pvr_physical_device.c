@@ -359,23 +359,23 @@ static void pvr_physical_device_get_supported_features(
       .shaderInputAttachmentArrayDynamicIndexing = true,
       .shaderUniformTexelBufferArrayDynamicIndexing = true,
       .shaderStorageTexelBufferArrayDynamicIndexing = true,
-      .shaderUniformBufferArrayNonUniformIndexing = false,
-      .shaderSampledImageArrayNonUniformIndexing = false,
-      .shaderStorageBufferArrayNonUniformIndexing = false,
+      .shaderUniformBufferArrayNonUniformIndexing = is_volcanic,
+      .shaderSampledImageArrayNonUniformIndexing = is_volcanic,
+      .shaderStorageBufferArrayNonUniformIndexing = is_volcanic,
       .shaderStorageImageArrayNonUniformIndexing = false,
       .shaderInputAttachmentArrayNonUniformIndexing = false,
-      .shaderUniformTexelBufferArrayNonUniformIndexing = false,
+      .shaderUniformTexelBufferArrayNonUniformIndexing = is_volcanic,
       .shaderStorageTexelBufferArrayNonUniformIndexing = false,
-      .descriptorBindingUniformBufferUpdateAfterBind = false,
-      .descriptorBindingSampledImageUpdateAfterBind = false,
+      .descriptorBindingUniformBufferUpdateAfterBind = is_volcanic,
+      .descriptorBindingSampledImageUpdateAfterBind = is_volcanic,
       .descriptorBindingStorageImageUpdateAfterBind = false,
-      .descriptorBindingStorageBufferUpdateAfterBind = false,
-      .descriptorBindingUniformTexelBufferUpdateAfterBind = false,
+      .descriptorBindingStorageBufferUpdateAfterBind = is_volcanic,
+      .descriptorBindingUniformTexelBufferUpdateAfterBind = is_volcanic,
       .descriptorBindingStorageTexelBufferUpdateAfterBind = false,
       .descriptorBindingUpdateUnusedWhilePending = is_volcanic,
       .descriptorBindingPartiallyBound = is_volcanic,
-      .descriptorBindingVariableDescriptorCount = false,
-      .runtimeDescriptorArray = false,
+      .descriptorBindingVariableDescriptorCount = is_volcanic,
+      .runtimeDescriptorArray = is_volcanic,
       .samplerFilterMinmax = false,
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
@@ -504,9 +504,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.3 / VK_EXT_inline_uniform_block */
       .inlineUniformBlock = true,
-      /* Volcanic snapshots descriptor set contents at draw/dispatch record time,
-       * so updates made after binding are not visible to already-recorded draws. */
-      .descriptorBindingInlineUniformBlockUpdateAfterBind = !is_volcanic,
+      .descriptorBindingInlineUniformBlockUpdateAfterBind = is_volcanic,
 
       /* VK_EXT_image_2d_view_of_3d */
       .image2DViewOf3D = true,
@@ -935,7 +933,7 @@ static bool pvr_physical_device_get_properties(
       /* Vulkan 1.2 */
       .maxUpdateAfterBindDescriptorsInAllPools =
          dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
-            ? PVR_MAX_DESCRIPTORS_PER_SET
+            ? PVR_VOLCANIC_MAX_BINDLESS_DESCRIPTORS
             : 0,
       .shaderUniformBufferArrayNonUniformIndexingNative = false,
       .shaderSampledImageArrayNonUniformIndexingNative = false,
@@ -945,31 +943,49 @@ static bool pvr_physical_device_get_properties(
       .robustBufferAccessUpdateAfterBind = false,
       .quadDivergentImplicitLod = false,
       .maxPerStageDescriptorUpdateAfterBindSamplers =
-         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 16U : 0U,
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? PVR_VOLCANIC_MAX_BINDLESS_DESCRIPTORS
+            : 0U,
       .maxPerStageDescriptorUpdateAfterBindUniformBuffers =
-         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 13U : 0U,
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? PVR_VOLCANIC_MAX_BINDLESS_DESCRIPTORS
+            : 0U,
       .maxPerStageDescriptorUpdateAfterBindStorageBuffers =
-         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 16U : 0U,
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? PVR_VOLCANIC_MAX_BINDLESS_DESCRIPTORS
+            : 0U,
       .maxPerStageDescriptorUpdateAfterBindSampledImages =
-         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 16U : 0U,
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? PVR_VOLCANIC_MAX_BINDLESS_DESCRIPTORS
+            : 0U,
       .maxPerStageDescriptorUpdateAfterBindStorageImages =
          dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 4U : 0U,
       .maxPerStageDescriptorUpdateAfterBindInputAttachments =
          dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 4U : 0U,
       .maxPerStageUpdateAfterBindResources =
-         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 57U : 0U,
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? PVR_VOLCANIC_MAX_BINDLESS_DESCRIPTORS
+            : 0U,
       .maxDescriptorSetUpdateAfterBindSamplers =
-         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? (3U * 16U) : 0U,
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? PVR_VOLCANIC_MAX_BINDLESS_DESCRIPTORS
+            : 0U,
       .maxDescriptorSetUpdateAfterBindUniformBuffers =
-         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? (3U * 12U) : 0U,
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? PVR_VOLCANIC_MAX_BINDLESS_DESCRIPTORS
+            : 0U,
       .maxDescriptorSetUpdateAfterBindUniformBuffersDynamic =
          dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 8U : 0U,
       .maxDescriptorSetUpdateAfterBindStorageBuffers =
-         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? (3U * 16U) : 0U,
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? PVR_VOLCANIC_MAX_BINDLESS_DESCRIPTORS
+            : 0U,
       .maxDescriptorSetUpdateAfterBindStorageBuffersDynamic =
          dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 4U : 0U,
       .maxDescriptorSetUpdateAfterBindSampledImages =
-         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? (3U * 16U) : 0U,
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? PVR_VOLCANIC_MAX_BINDLESS_DESCRIPTORS
+            : 0U,
       .maxDescriptorSetUpdateAfterBindStorageImages =
          dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? (3U * 4U) : 0U,
       .maxDescriptorSetUpdateAfterBindInputAttachments =
@@ -983,7 +999,10 @@ static bool pvr_physical_device_get_properties(
          VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY,
 
       /* Vulkan 1.1 / VK_KHR_maintenance3 */
-      .maxPerSetDescriptors = PVR_MAX_DESCRIPTORS_PER_SET,
+      .maxPerSetDescriptors =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? PVR_VOLCANIC_MAX_BINDLESS_DESCRIPTORS
+            : PVR_MAX_DESCRIPTORS_PER_SET,
       .maxMemoryAllocationSize = max_memory_alloc_size,
 
       /* Vulkan 1.1 / VK_KHR_multiview */

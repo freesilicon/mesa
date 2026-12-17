@@ -2124,7 +2124,16 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    u_foreach_bit(s, bound_sets) {
       const struct pvr_descriptor_set *set = desc_sets[s];
       const pco_range range = pipeline->compute.desc_set_ranges[s];
-      if (set->mapping && range.count && range.start + range.count <= sh_dwords) {
+      if ((pipeline->compute.desc_set_in_memory_mask & BITFIELD_BIT(s)) &&
+          range.count >= 3U && range.start + range.count <= sh_dwords) {
+         pvr_volcanic_clear_shared_gap(sh_img, &initialized, range.start, range.count);
+         const uint64_t set_va = set->dev_addr.addr;
+         sh_img[range.start + 0U] = (uint32_t)(set_va & 0xffffffffULL);
+         sh_img[range.start + 1U] = (uint32_t)(set_va >> 32);
+         sh_img[range.start + 2U] = set->tex_state_base_idx;
+         if (range.count > 3U)
+            sh_img[range.start + 3U] = 0U;
+      } else if (set->mapping && range.count && range.start + range.count <= sh_dwords) {
          pvr_volcanic_clear_shared_gap(sh_img, &initialized, range.start, range.count);
          memcpy(&sh_img[range.start],
                 set->mapping,
@@ -4979,6 +4988,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
    const VkViewport *viewport,
    uint32_t front_face_op,
    const bool *desc_set_used,
+   const bool *desc_set_in_memory,
    const uint32_t *desc_set_sh_start,
    const uint32_t *desc_set_sh_count,
    const uint32_t *desc_set_dyn_sh_start,
@@ -5033,7 +5043,10 @@ static bool pvr_volcanic_build_stage_sh_pds(
          if (!desc_set_used[s])
             continue;
          const struct pvr_descriptor_set *set = cmd_buffer->draw.gfx_desc_sets[s];
-         if (tmpl->sets[s] != set || (set && tmpl->set_gens[s] != set->update_gen)) {
+         const bool in_mem = desc_set_in_memory && desc_set_in_memory[s];
+         const bool check_gen =
+            set && (!in_mem || (set->layout && set->layout->dynamic_buffer_count > 0U));
+         if (tmpl->sets[s] != set || (check_gen && tmpl->set_gens[s] != set->update_gen)) {
             tmpl_hit = false;
             break;
          }
@@ -5208,11 +5221,22 @@ static bool pvr_volcanic_build_stage_sh_pds(
       const uint32_t dyn_sh_base = desc_set_dyn_sh_start[s];
       assert(sh_base <= total_sh_dw);
       const unsigned set_dw = MIN2(desc_set_sh_count[s], total_sh_dw - sh_base);
+      const bool in_mem = desc_set_in_memory && desc_set_in_memory[s];
+      if (in_mem && desc_set_sh_count[s] >= 3U &&
+          sh_base + desc_set_sh_count[s] <= total_sh_dw) {
+         const uint64_t set_va =
+            (set && set->dev_addr.addr) ? set->dev_addr.addr : zero_va;
+         sh_buf[sh_base + 0U] = (uint32_t)(set_va & 0xffffffffULL);
+         sh_buf[sh_base + 1U] = (uint32_t)(set_va >> 32);
+         sh_buf[sh_base + 2U] = set ? set->tex_state_base_idx : 0U;
+         if (desc_set_sh_count[s] > 3U)
+            sh_buf[sh_base + 3U] = 0U;
+      }
       for (uint32_t b = 0U; b < layout->binding_count; b++) {
          const struct pvr_descriptor_set_layout_binding *bind =
             &layout->bindings[b];
          const bool is_dynamic = (bind->dynamic_buffer_idx != ~0U);
-         if (!is_dynamic && bind->offset == ~0U)
+         if (!is_dynamic && (in_mem || bind->offset == ~0U))
             continue;
          if (bind->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
             if (set && set->mapping &&
@@ -5706,6 +5730,7 @@ static void pvr_volcanic_emit_dce_draw_common(
                                            &vp,
                                            front_face_op,
                                            pipe->graphics.fs_desc_set_used,
+                                           pipe->graphics.fs_desc_set_in_memory,
                                            pipe->graphics.fs_desc_set_sh_start,
                                            pipe->graphics.fs_desc_set_sh_count,
                                            pipe->graphics.fs_desc_set_dyn_sh_start,
@@ -6541,6 +6566,7 @@ static void pvr_volcanic_emit_dce_draw_common(
                                            NULL,
                                            0U,
                                            pipe->graphics.vs_desc_set_used,
+                                           pipe->graphics.vs_desc_set_in_memory,
                                            pipe->graphics.vs_desc_set_sh_start,
                                            pipe->graphics.vs_desc_set_sh_count,
                                            pipe->graphics.vs_desc_set_dyn_sh_start,
