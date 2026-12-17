@@ -140,6 +140,10 @@ struct pvr_device {
       bool single_doutd;
       bool force_linear_morton;
       bool cpu_transfer;
+      bool cache_env_opts;
+      bool recycle_csb_bos;
+      bool elide_unused_geom_sync;
+      bool debug_3d;
       bool opaque_blend_hsr;
       bool dump_rgn;
       const char *g4a2_bisect;

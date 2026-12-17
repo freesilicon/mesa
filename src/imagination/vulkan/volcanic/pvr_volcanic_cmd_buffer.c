@@ -198,20 +198,26 @@ static bool pvr_volcanic_csb_buffer_extend(struct pvr_csb *csb)
          ? 16U * 1024U
          : PVR_CMD_BUFFER_CSB_BO_SIZE;
    size_t current_state_update_size = 0;
-   struct pvr_bo *pvr_bo;
+   struct pvr_bo *pvr_bo = NULL;
    VkResult result;
 
    assert(csb->stream_type == PVR_CMD_STREAM_TYPE_COMPUTE);
-   result = pvr_bo_alloc(csb->device,
-                         csb->device->heaps.general_heap,
-                         bo_size,
-                         cache_line_size,
-                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                         &pvr_bo);
-   if (result != VK_SUCCESS) {
-      vk_error(csb->device, result);
-      csb->status = result;
-      return false;
+   if (csb->recycle_bo_list && bo_size == PVR_CMD_BUFFER_CSB_BO_SIZE &&
+       !list_is_empty(csb->recycle_bo_list)) {
+      pvr_bo = list_first_entry(csb->recycle_bo_list, struct pvr_bo, link);
+      list_del(&pvr_bo->link);
+   } else {
+      result = pvr_bo_alloc(csb->device,
+                            csb->device->heaps.general_heap,
+                            bo_size,
+                            cache_line_size,
+                            PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                            &pvr_bo);
+      if (result != VK_SUCCESS) {
+         vk_error(csb->device, result);
+         csb->status = result;
+         return false;
+      }
    }
 
    if (csb->pvr_bo) {
@@ -810,6 +816,11 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    };
 
    if (release_resources) {
+      list_for_each_entry_safe (struct pvr_bo, pvr_bo,
+                                &cmd_buffer->free_csb_bos, link) {
+         list_del(&pvr_bo->link);
+         pvr_bo_free(cmd_buffer->device, pvr_bo);
+      }
       list_for_each_entry_safe (struct pvr_suballoc_bo,
                                 suballoc_bo,
                                 &cmd_buffer->suballoc_bo_list,
@@ -820,6 +831,16 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       for (unsigned k = 0U; k < ARRAY_SIZE(upload_chunks); k++)
          *upload_chunks[k] = (struct pvr_volcanic_upload_chunk){ 0 };
    } else {
+      uint32_t recycled_count = 0U;
+      list_for_each_entry_safe (struct pvr_bo, pvr_bo,
+                                &cmd_buffer->free_csb_bos, link) {
+         if (recycled_count < 4U) {
+            recycled_count++;
+            continue;
+         }
+         list_del(&pvr_bo->link);
+         pvr_bo_free(cmd_buffer->device, pvr_bo);
+      }
       for (unsigned k = 0U; k < ARRAY_SIZE(upload_chunks); k++) {
          if (upload_chunks[k]->bo && upload_chunks[k]->bo->size > 65536U)
             upload_chunks[k]->bo = NULL;
@@ -991,7 +1012,7 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
 
    /* Opt-in G4-A.2 IPP-stall bisect overrides (strictly NO-OP when unset). */
    {
-      const char *g4a2_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
+      const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(cmd_buffer->device);
       if (g4a2_bisect && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
           sub_cmd->draw_count > 0U) {
          if (strcmp(g4a2_bisect, "no_bgnd") == 0)
@@ -1048,7 +1069,7 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
          /* Opt-in: PVR_VOLCANIC_G4A2_BISECT=dce_barrier_term emits a
           * DCE_BARRIER QWORD immediately before PPP_TERMINATE. */
          {
-            const char *term_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
+            const char *term_bisect = pvr_volcanic_g4a2_bisect(cmd_buffer->device);
             if (term_bisect && strcmp(term_bisect, "dce_barrier_term") == 0) {
                uint64_t *bw =
                   pvr_arch_csb_alloc_dwords(&sub_cmd->control_stream, 2U);
@@ -1212,6 +1233,8 @@ pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer
       pvr_csb_init(cmd_buffer->device,
                    PVR_CMD_STREAM_TYPE_COMPUTE,
                    &sub_cmd->control_stream);
+      if (cmd_buffer->device->volcanic.recycle_csb_bos)
+         sub_cmd->control_stream.recycle_bo_list = &cmd_buffer->free_csb_bos;
    } else if (type == PVR_SUB_CMD_TYPE_GRAPHICS) {
       sub_cmd->geom_wait_frag = cmd_buffer->geom_wait_frag_pending;
       cmd_buffer->geom_wait_frag_pending = false;
@@ -1264,6 +1287,7 @@ VkResult PVR_PER_ARCH(AllocateCommandBuffers)(
       list_inithead(&cmd_buffer->sub_cmds);
       list_inithead(&cmd_buffer->bo_list);
       list_inithead(&cmd_buffer->suballoc_bo_list);
+      list_inithead(&cmd_buffer->free_csb_bos);
       cmd_buffer->compute_pipeline_bos = UTIL_DYNARRAY_INIT;
       pvr_volcanic_cmd_buffer_reset_state(cmd_buffer);
 
@@ -4315,7 +4339,8 @@ static inline bool pvr_volcanic_pipe_is_dyn(
    return !pipe || BITSET_TEST(pipe->graphics.dynamic_states, state);
 }
 
-static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
+static uint32_t pvr_volcanic_build_eot_usc_path_a(const struct pvr_device *device,
+                                                  const uint32_t state_words[3],
                                                   uint32_t out[static 16])
 {
    uint32_t n = 0U;
@@ -4332,7 +4357,7 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
     * PVR_VOLCANIC_G4A2_BISECT=eot_no_wop_shipping skips CTRL.WOP,
     * emits shipping EMITPIX.FREEP, and END fw=0.
     */
-   const char *eot_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
+   const char *eot_bisect = pvr_volcanic_g4a2_bisect(device);
    const bool eot_end_fw0 =
       eot_bisect && strcmp(eot_bisect, "eot_end_fw0") == 0;
    const bool eot_shipping =
@@ -4567,7 +4592,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       0x7540U);
    /* Opt-in G4-A.2 IPP-stall bisect modes (strictly NO-OP when unset). */
    {
-      const char *g4a2_bisect = device->volcanic.g4a2_bisect;
+      const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(cmd_buffer->device);
       if (g4a2_bisect &&
           (strcmp(g4a2_bisect, "tagwrite_disable") == 0 ||
            strcmp(g4a2_bisect, "no_bgnd") == 0 ||
@@ -4669,7 +4694,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
     * PDS data paired with static DRM_PVR_STATIC_DATA_AREA_EOT (0xF4001002).
     */
    sub_cmd->eot_usc_dwords = pvr_volcanic_build_eot_usc_path_a(
-      sub_cmd->pbe_state_words, sub_cmd->eot_usc_words);
+      cmd_buffer->device, sub_cmd->pbe_state_words, sub_cmd->eot_usc_words);
    pvr_dev_addr_t eot_usc_addr = PVR_DEV_ADDR_INVALID;
    if (pvr_volcanic_cmd_upload_usc(cmd_buffer,
                                    sub_cmd->eot_usc_words,
@@ -5453,7 +5478,7 @@ static void pvr_volcanic_emit_dce_draw_common(
    VkRect2D sc = scs[0];
 
    /* Optional env-gated bisect hooks (strictly NO-OP when unset). */
-   const char *g4a2_bisect = device->volcanic.g4a2_bisect;
+   const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(device);
    const bool bisect_ppp_only =
       g4a2_bisect && strcmp(g4a2_bisect, "ppp_only") == 0;
    const bool bisect_scissor_ppp =
@@ -7769,6 +7794,8 @@ pvr_volcanic_ensure_gs_pre_compute_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd,
    gs_sub->pre_timestamp_ops = UTIL_DYNARRAY_INIT;
    gs_sub->post_timestamp_ops = UTIL_DYNARRAY_INIT;
    pvr_csb_init(cmd->device, PVR_CMD_STREAM_TYPE_COMPUTE, &gs_sub->control_stream);
+   if (cmd->device->volcanic.recycle_csb_bos)
+      gs_sub->control_stream.recycle_bo_list = &cmd->free_csb_bos;
    /* Insert immediately before gfx_sub so CDM completes before TA/3D reads out_vbo. */
    list_addtail(&gs_sub->link, &gfx_sub->link);
    gfx_sub->gs_pre_compute_sub_cmd = gs_sub;
@@ -8265,6 +8292,7 @@ VkResult pvr_volcanic_expand_indirect_draws(
    work->vk.pool = recorded->vk.pool;
    list_inithead(&work->bo_list);
    list_inithead(&work->suballoc_bo_list);
+   list_inithead(&work->free_csb_bos);
    list_inithead(&work->sub_cmds);
    struct pvr_volcanic_sub_cmd *sub =
       pvr_volcanic_cmd_buffer_start_sub_cmd(work, PVR_SUB_CMD_TYPE_GRAPHICS);

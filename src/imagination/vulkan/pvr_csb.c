@@ -44,6 +44,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_types.h"
 #include "util/list.h"
+#include "util/u_atomic.h"
 #include "util/u_dynarray.h"
 #include "vk_log.h"
 
@@ -91,6 +92,7 @@ void pvr_csb_init(struct pvr_device *device,
    csb->device = device;
    csb->stream_type = stream_type;
    csb->status = VK_SUCCESS;
+   csb->recycle_bo_list = NULL;
 
    if (stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED)
       csb->deferred_cs_mem = UTIL_DYNARRAY_INIT;
@@ -118,7 +120,14 @@ void pvr_csb_finish(struct pvr_csb *csb)
    } else {
       list_for_each_entry_safe (struct pvr_bo, pvr_bo, &csb->pvr_bo_list, link) {
          list_del(&pvr_bo->link);
-         pvr_bo_free(csb->device, pvr_bo);
+         if (csb->recycle_bo_list &&
+             csb->stream_type == PVR_CMD_STREAM_TYPE_COMPUTE &&
+             pvr_bo->bo->size == PVR_CMD_BUFFER_CSB_BO_SIZE &&
+             p_atomic_read(&pvr_bo->ref_count) == 1) {
+            list_addtail(&pvr_bo->link, csb->recycle_bo_list);
+         } else {
+            pvr_bo_free(csb->device, pvr_bo);
+         }
       }
    }
 

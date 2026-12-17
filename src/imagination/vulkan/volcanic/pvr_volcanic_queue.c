@@ -58,15 +58,6 @@ struct pvr_volcanic_submit_scope {
 static thread_local struct pvr_volcanic_submit_scope *
    pvr_volcanic_submit_scope_tls = NULL;
 
-static bool
-pvr_volcanic_dump_rgn_enabled(void)
-{
-   const char *env = getenv("PVR_VOLCANIC_DUMP_RGN");
-
-   /* Unset, empty, or "0..." stays a strict no-op. */
-   return env && env[0] != '\0' && env[0] != '0';
-}
-
 static inline enum pvr_winsys_ctx_priority
 pvr_volcanic_winsys_priority(const VkQueueGlobalPriority priority)
 {
@@ -2064,13 +2055,18 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
    }
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &signal_sync_geom);
-   if (result != VK_SUCCESS)
-      return result;
+   const bool need_geom_sync =
+      !device->volcanic.elide_unused_geom_sync ||
+      device->pdevice->ws->syncobj_type.import_opaque_fd != NULL;
+   if (need_geom_sync) {
+      result = vk_sync_create(&device->vk,
+                              &device->pdevice->ws->syncobj_type,
+                              0U,
+                              0UL,
+                              &signal_sync_geom);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    result = vk_sync_create(&device->vk,
                            &device->pdevice->ws->syncobj_type,
@@ -2078,7 +2074,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                            0UL,
                            &signal_sync_frag);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, signal_sync_geom);
+      if (signal_sync_geom)
+         vk_sync_destroy(&device->vk, signal_sync_geom);
       return result;
    }
 
@@ -2094,7 +2091,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                                                   &rt_idx,
                                                   &borrowed_rt_ref);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, signal_sync_geom);
+      if (signal_sync_geom)
+         vk_sync_destroy(&device->vk, signal_sync_geom);
       vk_sync_destroy(&device->vk, signal_sync_frag);
       return result;
    }
@@ -2174,7 +2172,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
     * (strictly NO-OP when unset). isp_bgobjvals is built here since
     * sub_cmd carries no isp_bgobjvals field. */
    {
-      const char *g4a2_bisect = device->volcanic.g4a2_bisect;
+      const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(device);
       if (g4a2_bisect && strcmp(g4a2_bisect, "no_bgnd") == 0 && has_draws) {
          frag_info.isp_bgobjvals = 0U;
          memset(frag_info.pds_bgnd, 0, sizeof(frag_info.pds_bgnd));
@@ -2346,7 +2344,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       pvr_volcanic_rt_slot_release(rt_dataset, rt_idx, -1);
       if (borrowed_rt_ref)
          pvr_volcanic_render_target_dataset_destroy(rt_dataset);
-      vk_sync_destroy(&device->vk, signal_sync_geom);
+      if (signal_sync_geom)
+         vk_sync_destroy(&device->vk, signal_sync_geom);
       vk_sync_destroy(&device->vk, signal_sync_frag);
       return result;
    }
@@ -2382,11 +2381,13 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                                 exp_res == VK_SUCCESS ? slot_fd : -1);
 
    pvr_volcanic_clear_geom_wait_sync(device, queue);
-   if (exp_res == VK_SUCCESS && ext_wait_res == VK_SUCCESS &&
-       !sub_cmd->has_xfb_writes) {
-      queue->volcanic_geom_wait_sync = signal_sync_geom;
-   } else {
-      vk_sync_destroy(&device->vk, signal_sync_geom);
+   if (signal_sync_geom) {
+      if (exp_res == VK_SUCCESS && ext_wait_res == VK_SUCCESS &&
+          !sub_cmd->has_xfb_writes) {
+         queue->volcanic_geom_wait_sync = signal_sync_geom;
+      } else {
+         vk_sync_destroy(&device->vk, signal_sync_geom);
+      }
    }
    if (queue->volcanic_wait_sync)
       vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
@@ -3703,7 +3704,7 @@ VkResult PVR_PER_ARCH(WaitForFences)(VkDevice _device,
       vk_common_WaitForFences(_device, fenceCount, pFences, waitAll, timeout);
    if (result == VK_SUCCESS && PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
       pvr_volcanic_dump_compute_spill_bo(device);
-   if (result == VK_SUCCESS && pvr_volcanic_dump_rgn_enabled()) {
+   if (result == VK_SUCCESS && pvr_volcanic_dump_rgn_enabled(device)) {
       simple_mtx_lock(&device->volcanic_rt_cache.mtx);
       pvr_volcanic_dump_rt_rgn_headers(device->volcanic_rt_cache.last_dump);
       simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
@@ -3717,7 +3718,7 @@ VkResult PVR_PER_ARCH(QueueWaitIdle)(VkQueue _queue)
    VkResult result = vk_common_QueueWaitIdle(_queue);
    if (result == VK_SUCCESS && PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
       pvr_volcanic_dump_compute_spill_bo(queue->device);
-   if (result == VK_SUCCESS && pvr_volcanic_dump_rgn_enabled()) {
+   if (result == VK_SUCCESS && pvr_volcanic_dump_rgn_enabled(queue->device)) {
       simple_mtx_lock(&queue->device->volcanic_rt_cache.mtx);
       pvr_volcanic_dump_rt_rgn_headers(queue->device->volcanic_rt_cache.last_dump);
       simple_mtx_unlock(&queue->device->volcanic_rt_cache.mtx);

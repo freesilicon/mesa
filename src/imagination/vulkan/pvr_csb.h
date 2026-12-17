@@ -122,6 +122,7 @@ struct pvr_csb {
 
    /* List of csb buffer objects */
    struct list_head pvr_bo_list;
+   struct list_head *recycle_bo_list;
 
    struct util_dynarray deferred_cs_mem;
 

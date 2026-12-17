@@ -955,6 +955,15 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    const char *cpu_xfer_env = getenv("PVR_VOLCANIC_CPU_TRANSFER");
    device->volcanic.cpu_transfer =
       cpu_xfer_env && strcmp(cpu_xfer_env, "1") == 0;
+   const char *cache_env_opts_env = getenv("PVR_VOLCANIC_CACHE_ENV_OPTS");
+   device->volcanic.cache_env_opts =
+      !cache_env_opts_env || strcmp(cache_env_opts_env, "0") != 0;
+   const char *csb_recycle_env = getenv("PVR_VOLCANIC_CSB_BO_RECYCLE");
+   device->volcanic.recycle_csb_bos =
+      !csb_recycle_env || strcmp(csb_recycle_env, "0") != 0;
+   const char *geom_sync_env = getenv("PVR_VOLCANIC_ELIDE_GEOM_SYNC");
+   device->volcanic.elide_unused_geom_sync =
+      !geom_sync_env || strcmp(geom_sync_env, "0") != 0;
    const char *opaque_hsr_env = getenv("PVR_VOLCANIC_OPAQUE_BLEND_HSR");
    device->volcanic.opaque_blend_hsr =
       !(opaque_hsr_env && strcmp(opaque_hsr_env, "0") == 0);
@@ -966,6 +975,9 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    const char *dump_rgn_env = getenv("PVR_VOLCANIC_DUMP_RGN");
    device->volcanic.dump_rgn =
       dump_rgn_env && dump_rgn_env[0] != '\0' && dump_rgn_env[0] != '0';
+   const char *debug_3d_env = getenv("PVR_VOLCANIC_DEBUG_3D");
+   device->volcanic.debug_3d =
+      debug_3d_env && debug_3d_env[0] != '\0' && debug_3d_env[0] != '0';
 
    const struct vk_pipeline_cache_create_info mem_cache_info = {
       .force_enable = true,
