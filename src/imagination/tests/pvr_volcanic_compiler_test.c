@@ -13661,6 +13661,122 @@ int main(void)
       ralloc_free(b.shader);
    }
 
+   /* Verify Volcanic fragment nonuniformEXT texture waterfall drains D0
+    * (CTRL.NOP fence_set=1) after ISA_SMP and strictly before CNDSM/CNDEND
+    * changes EMC, preventing slow TPU writebacks from being dropped.
+    */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_fs_nonuniform_smp_cndsm");
+      b.shader->info.internal = false;
+
+      const struct glsl_type *sampler_type =
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
+      const struct glsl_type *arr_type = glsl_array_type(sampler_type, 4, 0);
+      nir_variable *tex_var =
+         nir_variable_create(b.shader, nir_var_uniform, arr_type, "c_imgs");
+      tex_var->data.descriptor_set = 0;
+      tex_var->data.binding = 0;
+
+      nir_variable *out_c =
+         nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "out_color");
+      out_c->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *px = nir_f2u32(&b, nir_channel(&b, fc, 0));
+      nir_def *py = nir_f2u32(&b, nir_channel(&b, fc, 1));
+      nir_def *idx = nir_iand_imm(&b, nir_iadd(&b, px, nir_ishl_imm(&b, py, 1)), 3);
+
+      nir_deref_instr *tex_deref =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, tex_var), idx);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->texture_non_uniform = true;
+      tex->sampler_non_uniform = true;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_vec2(&b, nir_imm_float(&b, 0.5f),
+                                                 nir_imm_float(&b, 0.5f)));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &tex_deref->def);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_var(&b, out_c, &tex->def, 0xf);
+
+      pco_binding_data bind0 = {
+         .is_img_smp = true,
+         .offset = 0U,
+         .stride = 64U,
+         .tex_slot_offset = 0U,
+         .tex_slot_stride = 4U,
+      };
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 1U;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].colormask = 0xfU;
+      data.common.desc_sets[0].binding_count = 1U;
+      data.common.desc_sets[0].bindings = &bind0;
+
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      test_check(data.common.desc_sets[0].dynamic_access &&
+                    data.common.desc_sets[0].in_memory,
+                 "volcanic fs nonuniform smp promotes descriptor set to in_memory");
+
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+      data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 4U };
+      data.common.shareds = 4U;
+
+      pco_shader *shader = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(shader != NULL, "volcanic_fs_nonuniform_smp_cndsm trans_nir");
+      pco_process_ir(volcanic_ctx, shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK &&
+                 pco_shader_binary_size(shader) > 0U,
+                 "volcanic_fs_nonuniform_smp_cndsm encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+      bool d0_pending = false;
+      bool saw_smp_drain_before_cond = false;
+      for (unsigned pos = 0U, len = 0U; pos < count; pos += len) {
+         len = pco_volcanic_packet_len(words + pos, count - pos);
+         test_check(len > 0U && pos + len <= count,
+                    "volcanic_fs_nonuniform_smp_cndsm packet len");
+         struct pco_volcanic_smp smp;
+         struct pco_volcanic_ctrl ctrl;
+         struct pco_volcanic_cond cond;
+         if (pco_volcanic_decode_smp(words + pos, len, &smp, NULL)) {
+            if (smp.sf == PCO_VOLCANIC_SF_1 && smp.fence_set == 0U)
+               d0_pending = true;
+         } else if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL)) {
+            if (ctrl.op == PCO_VOLCANIC_CTRL_NOP && (ctrl.fence_set & 1U)) {
+               if (d0_pending)
+                  saw_smp_drain_before_cond = true;
+               d0_pending = false;
+            }
+         } else if (pco_volcanic_decode_cond(words + pos, len, &cond, NULL)) {
+            test_check(!d0_pending,
+                       "ISA_COND must never run with pending D0 SMP/TAP");
+         }
+      }
+      test_check(saw_smp_drain_before_cond,
+                 "volcanic_fs_nonuniform_smp_cndsm drained D0 before ISA_COND");
+
+      ralloc_free(mem_ctx);
+      ralloc_free(b.shader);
+   }
+
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 
