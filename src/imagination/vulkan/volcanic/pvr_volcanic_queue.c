@@ -1230,7 +1230,7 @@ static void pvr_volcanic_clear_geom_wait_sync(struct pvr_device *device,
    }
 }
 
-static VkResult pvr_volcanic_submit_compute_sub_cmd(
+VkResult pvr_volcanic_submit_compute_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
    struct pvr_volcanic_sub_cmd *sub_cmd)
@@ -1581,7 +1581,7 @@ static VkResult pvr_volcanic_process_event_sub_cmd(
 static uint64_t
 pvr_volcanic_get_max_abs_timeout_ns(void);
 
-static VkResult
+VkResult
 pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue);
 
 static VkResult
@@ -2839,7 +2839,7 @@ pvr_volcanic_get_max_abs_timeout_ns(void)
       pvr_volcanic_max_timeout_ms * 1000000ULL);
 }
 
-static VkResult
+VkResult
 pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
 {
    struct pvr_device *device = queue->device;
@@ -2893,7 +2893,11 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
 
    struct pvr_volcanic_cmd_buffer work = { 0 };
    memcpy(work.xfb.offsets, xfb_offsets, sizeof(work.xfb.offsets));
+   work.expand_queue = queue;
+   work.expand_accepted = false;
    VkResult result = pvr_volcanic_expand_indirect_draws(&work, recorded, source);
+   if (work.expand_accepted)
+      *accepted_out = true;
    struct pvr_volcanic_deferred_bo_batch *work_batch = NULL;
    struct pvr_volcanic_sub_cmd *submitted_sub = NULL;
    struct pvr_volcanic_deferred_rt *deferred_rt = NULL;
