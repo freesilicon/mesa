@@ -278,6 +278,88 @@ static void test_target_metadata(const struct pvr_device_info *rogue_info,
    assert(pco_ctx_spirv_options(volcanic_ctx)->phys_ssbo_addr_format ==
           nir_address_format_2x32bit_global);
    ralloc_free(cxtp_ctx);
+   /* Unbound or missing-var VS vertex attributes must not dereference NULL
+    * in pco_nir_pvi / lower_pvi:
+    *   - PIPE_FORMAT_NONE drops unused shader-in var and lowers load_input to (0,0,0,1).
+    *   - Bound format with already-removed shader-in var creates canonical slot var and encodes.
+    */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "pvi_unbound_and_missing_var");
+      b.shader->info.internal = false;
+
+      nir_variable *in_pos =
+         nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in_pos");
+      in_pos->data.location = VERT_ATTRIB_GENERIC0;
+      nir_variable *in_unbound =
+         nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in_unbound");
+      in_unbound->data.location = VERT_ATTRIB_GENERIC1;
+      nir_variable *out_pos =
+         nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+      out_pos->data.location = VARYING_SLOT_POS;
+
+      nir_def *pos = nir_load_var(&b, in_pos);
+      nir_def *unbound = nir_load_var(&b, in_unbound);
+      nir_store_var(&b, out_pos, nir_fadd(&b, pos, unbound), 0xf);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      data.vs.attrib_formats[VERT_ATTRIB_GENERIC0] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      /* Intentionally leave VERT_ATTRIB_GENERIC1 as PIPE_FORMAT_NONE. */
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      test_check(nir_find_variable_with_location(b.shader, nir_var_shader_in,
+                                                 VERT_ATTRIB_GENERIC1) == NULL,
+                 "pco_nir_pvi drops unbound shader_in var");
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      data.vs.attribs[VERT_ATTRIB_GENERIC0] = (pco_range){ .start = 0U, .count = 4U };
+      data.common.vtxins = 4U;
+      data.vs.varyings[VARYING_SLOT_POS] = (pco_range){ .start = 0U, .count = 4U };
+      data.vs.vtxouts = 4U;
+
+      pco_shader *sh = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(sh != NULL, "pvi_unbound trans_nir");
+      pco_process_ir(volcanic_ctx, sh);
+      pco_encode_ir(volcanic_ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "pvi_unbound encode OK");
+
+      /* Case B: bound format when nir_var_shader_in var was already removed. */
+      nir_builder b2 = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "pvi_missing_var");
+      b2.shader->info.internal = false;
+      nir_variable *out_pos2 =
+         nir_variable_create(b2.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+      out_pos2->data.location = VARYING_SLOT_POS;
+      nir_def *loaded = nir_load_input(&b2, 4, 32, nir_imm_int(&b2, 0),
+                                       .dest_type = nir_type_float32,
+                                       .io_semantics = {
+                                          .location = VERT_ATTRIB_GENERIC2,
+                                          .num_slots = 1,
+                                       });
+      nir_store_output(&b2, loaded, nir_imm_int(&b2, 0),
+                       .write_mask = 0xf,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {
+                          .location = VARYING_SLOT_POS,
+                          .num_slots = 1,
+                       });
+
+      pco_data data2 = { 0 };
+      data2.vs.attrib_formats[VERT_ATTRIB_GENERIC2] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      test_check(pco_lower_vertex_inputs(b2.shader, &data2),
+                 "pco_lower_vertex_inputs lowers load_input without var");
+      test_check(nir_find_variable_with_location(b2.shader, nir_var_shader_in,
+                                                 VERT_ATTRIB_GENERIC2) != NULL,
+                 "pco_nir_pvi recreates canonical slot var");
+
+      ralloc_free(b2.shader);
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 }
@@ -9284,6 +9366,88 @@ int main(void)
          },
          w);
       test_check(len == 1U && w[0] == 0x802000acU, "psb_rd r0 <- pout0");
+   }
+
+   /* Unbound or missing-var VS vertex attributes must not dereference NULL
+    * in pco_nir_pvi / lower_pvi:
+    *   - PIPE_FORMAT_NONE drops unused shader-in var and lowers load_input to (0,0,0,1).
+    *   - Bound format with already-removed shader-in var creates canonical slot var and encodes.
+    */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "pvi_unbound_and_missing_var");
+      b.shader->info.internal = false;
+
+      nir_variable *in_pos =
+         nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in_pos");
+      in_pos->data.location = VERT_ATTRIB_GENERIC0;
+      nir_variable *in_unbound =
+         nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in_unbound");
+      in_unbound->data.location = VERT_ATTRIB_GENERIC1;
+      nir_variable *out_pos =
+         nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+      out_pos->data.location = VARYING_SLOT_POS;
+
+      nir_def *pos = nir_load_var(&b, in_pos);
+      nir_def *unbound = nir_load_var(&b, in_unbound);
+      nir_store_var(&b, out_pos, nir_fadd(&b, pos, unbound), 0xf);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      data.vs.attrib_formats[VERT_ATTRIB_GENERIC0] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      /* Intentionally leave VERT_ATTRIB_GENERIC1 as PIPE_FORMAT_NONE. */
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      test_check(nir_find_variable_with_location(b.shader, nir_var_shader_in,
+                                                 VERT_ATTRIB_GENERIC1) == NULL,
+                 "pco_nir_pvi drops unbound shader_in var");
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      data.vs.attribs[VERT_ATTRIB_GENERIC0] = (pco_range){ .start = 0U, .count = 4U };
+      data.common.vtxins = 4U;
+      data.vs.varyings[VARYING_SLOT_POS] = (pco_range){ .start = 0U, .count = 4U };
+      data.vs.vtxouts = 4U;
+
+      pco_shader *sh = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(sh != NULL, "pvi_unbound trans_nir");
+      pco_process_ir(volcanic_ctx, sh);
+      pco_encode_ir(volcanic_ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "pvi_unbound encode OK");
+
+      /* Case B: bound format when nir_var_shader_in var was already removed. */
+      nir_builder b2 = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "pvi_missing_var");
+      b2.shader->info.internal = false;
+      nir_variable *out_pos2 =
+         nir_variable_create(b2.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+      out_pos2->data.location = VARYING_SLOT_POS;
+      nir_def *loaded = nir_load_input(&b2, 4, 32, nir_imm_int(&b2, 0),
+                                       .dest_type = nir_type_float32,
+                                       .io_semantics = {
+                                          .location = VERT_ATTRIB_GENERIC2,
+                                          .num_slots = 1,
+                                       });
+      nir_store_output(&b2, loaded, nir_imm_int(&b2, 0),
+                       .write_mask = 0xf,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {
+                          .location = VARYING_SLOT_POS,
+                          .num_slots = 1,
+                       });
+
+      pco_data data2 = { 0 };
+      data2.vs.attrib_formats[VERT_ATTRIB_GENERIC2] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      test_check(pco_lower_vertex_inputs(b2.shader, &data2),
+                 "pco_lower_vertex_inputs lowers load_input without var");
+      test_check(nir_find_variable_with_location(b2.shader, nir_var_shader_in,
+                                                 VERT_ATTRIB_GENERIC2) != NULL,
+                 "pco_nir_pvi recreates canonical slot var");
+
+      ralloc_free(b2.shader);
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
    }
 
    ralloc_free(volcanic_ctx);

@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <inttypes.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1590,6 +1591,72 @@ test_texture_sample(struct vk_ctx *c, struct render_target *rt, VkFormat fmt,
    c->FreeMemory(c->dev, tex_mem, NULL);
    c->DestroyBuffer(c->dev, stag_buf, NULL);
    c->FreeMemory(c->dev, stag_mem, NULL);
+}
+
+struct pipe_thread_args {
+   struct vk_ctx *ctx;
+   VkPipelineLayout layout;
+   VkRenderPass rp;
+   const VkPipelineShaderStageCreateInfo *stages;
+   const VkPipelineVertexInputStateCreateInfo *vi;
+   const VkPipelineInputAssemblyStateCreateInfo *ia;
+   const VkPipelineRasterizationStateCreateInfo *rs;
+   const VkPipelineRasterizationStateCreateInfo *rs_discard;
+   const VkPipelineDynamicStateCreateInfo *dyn;
+   VkPipeline out_pipe;
+   VkResult res;
+};
+
+static void *pipe_thread_worker(void *arg)
+{
+   struct pipe_thread_args *a = arg;
+   VkPipelineVertexInputStateCreateInfo empty_vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   VkGraphicsPipelineCreateInfo ci_discard = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .stageCount = 1,
+      .pStages = &a->stages[0],
+      .pVertexInputState = &empty_vi,
+      .pInputAssemblyState = a->ia,
+      .pViewportState = NULL,
+      .pRasterizationState = a->rs_discard,
+      .pMultisampleState = NULL,
+      .pDepthStencilState = NULL,
+      .pColorBlendState = NULL,
+      .pDynamicState = a->dyn,
+      .layout = a->layout,
+      .renderPass = a->rp,
+      .subpass = 0,
+   };
+   VkPipeline p_disc = VK_NULL_HANDLE;
+   VkResult r0 = a->ctx->CreateGraphicsPipelines(
+      a->ctx->dev, VK_NULL_HANDLE, 1, &ci_discard, NULL, &p_disc);
+   if (r0 != VK_SUCCESS) {
+      a->res = r0;
+      return NULL;
+   }
+   a->ctx->DestroyPipeline(a->ctx->dev, p_disc, NULL);
+
+   VkGraphicsPipelineCreateInfo ci_unbound = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .stageCount = 2,
+      .pStages = a->stages,
+      .pVertexInputState = a->vi,
+      .pInputAssemblyState = a->ia,
+      .pViewportState = NULL,
+      .pRasterizationState = a->rs,
+      .pMultisampleState = NULL,
+      .pDepthStencilState = NULL,
+      .pColorBlendState = NULL,
+      .pDynamicState = a->dyn,
+      .layout = a->layout,
+      .renderPass = a->rp,
+      .subpass = 0,
+   };
+   a->res = a->ctx->CreateGraphicsPipelines(
+      a->ctx->dev, VK_NULL_HANDLE, 1, &ci_unbound, NULL, &a->out_pipe);
+   return NULL;
 }
 
 int
@@ -5771,6 +5838,129 @@ main(int argc, char **argv)
       c.DestroyShaderModule(c.dev, vs_gs, NULL);
 
       printf("  PASS [Vulkan 1.0 geometryShader (point->quad/winding/invocations=2/line_strip/cull)]\n");
+   }
+
+   /* 15. Unbound vertex attribute + NULL optional pipeline states + concurrent
+    * vkCreateGraphicsPipelines regression (Vulkan default (0,0,0,1) for unbound
+    * attributes and multi-thread pipeline compilation safety).
+    */
+   {
+      VkShaderModule vs_gpl = create_sm(&c, spv_vs_gpl_remap,
+                                        sizeof(spv_vs_gpl_remap) / 4U);
+      VkShaderModule fs_gpl = create_sm(&c, spv_fs_gpl_remap,
+                                        sizeof(spv_fs_gpl_remap) / 4U);
+
+      /* spv_vs_gpl_remap reads a_pos (loc 0) and a_col (loc 1). Intentionally
+       * omit loc 1 from VkPipelineVertexInputStateCreateInfo so loc 1 is
+       * PIPE_FORMAT_NONE and must lower to Vulkan default (0, 0, 0, 1).
+       */
+      VkVertexInputBindingDescription ub_vb = {
+         .binding = 0, .stride = 8, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+      };
+      VkVertexInputAttributeDescription ub_va = {
+         .location = 0, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 0,
+      };
+      VkPipelineVertexInputStateCreateInfo ub_vi = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &ub_vb,
+         .vertexAttributeDescriptionCount = 1, .pVertexAttributeDescriptions = &ub_va,
+      };
+      VkPipelineInputAssemblyStateCreateInfo ub_ia = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      };
+      VkPipelineRasterizationStateCreateInfo ub_rs = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .polygonMode = VK_POLYGON_MODE_FILL,
+         .cullMode = VK_CULL_MODE_NONE,
+         .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+         .lineWidth = 1.0f,
+      };
+      VkPipelineRasterizationStateCreateInfo ub_rs_discard = ub_rs;
+      ub_rs_discard.rasterizerDiscardEnable = VK_TRUE;
+      VkDynamicState ub_dyn_states[2] = {
+         VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+      };
+      VkPipelineDynamicStateCreateInfo ub_dyn = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .dynamicStateCount = 2, .pDynamicStates = ub_dyn_states,
+      };
+      VkPipelineShaderStageCreateInfo ub_stages[2] = {
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_gpl, .pName = "main" },
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_gpl, .pName = "main" },
+      };
+
+      /* Thread worker builds both an unbound-attribute pipeline with NULL
+       * pViewportState/pMultisampleState/pDepthStencilState/pColorBlendState
+       * and a rasterizerDiscard pipeline with NULL FS/MS/DS/CB/VI descriptions.
+       */
+      struct pipe_thread_args args[4];
+      pthread_t threads[4];
+
+      for (int t = 0; t < 4; t++) {
+         args[t] = (struct pipe_thread_args){
+            .ctx = &c,
+            .layout = pl_basic,
+            .rp = rt.rp,
+            .stages = ub_stages,
+            .vi = &ub_vi,
+            .ia = &ub_ia,
+            .rs = &ub_rs,
+            .rs_discard = &ub_rs_discard,
+            .dyn = &ub_dyn,
+            .out_pipe = VK_NULL_HANDLE,
+            .res = VK_ERROR_INITIALIZATION_FAILED,
+         };
+      }
+
+      /* Run concurrent pipeline compilations across 4 threads. */
+      for (int t = 0; t < 4; t++) {
+         CHECK_TRUE(pthread_create(&threads[t], NULL, pipe_thread_worker, &args[t]) == 0,
+                    "pthread_create pipeline concurrency");
+      }
+      for (int t = 0; t < 4; t++) {
+         pthread_join(threads[t], NULL);
+         CHECK_VK(args[t].res);
+         CHECK_TRUE(args[t].out_pipe != VK_NULL_HANDLE,
+                    "concurrent unbound-attrib pipeline created");
+      }
+
+      /* Draw with args[0].out_pipe; unbound loc 1 must read (0,0,0,1). */
+      const float ub_tri[6] = { -1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f };
+      VkBuffer vb_ub;
+      VkDeviceMemory vm_ub;
+      create_buf(&c, sizeof(ub_tri), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                 ub_tri, &vb_ub, &vm_ub);
+      VkDeviceSize zero_off = 0;
+      const float clr[4] = { 0.5f, 0.5f, 0.5f, 1.0f };
+      VkViewport vp = { 0.0f, 0.0f, (float)rt.w, (float)rt.h, 0.0f, 1.0f };
+      VkRect2D sc = { { 0, 0 }, { rt.w, rt.h } };
+      begin_cmd(&c);
+      begin_rp_clear(&c, &rt, clr, true);
+      c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, args[0].out_pipe);
+      c.CmdSetViewport(c.cmd, 0, 1, &vp);
+      c.CmdSetScissor(c.cmd, 0, 1, &sc);
+      c.CmdBindVertexBuffers(c.cmd, 0, 1, &vb_ub, &zero_off);
+      c.CmdDraw(c.cmd, 3, 1, 0, 0);
+      c.CmdEndRenderPass(c.cmd);
+      copy_rt_to_readback(&c, &rt);
+      submit_wait(&c);
+      if (verify_pixels) {
+         const uint8_t exp[4] = { 0, 0, 0, 255 };
+         verify_rt_px(&c, &rt, 32, 32, exp, 2,
+                      "unbound vertex attribute defaults to (0,0,0,1)");
+      }
+
+      c.DestroyBuffer(c.dev, vb_ub, NULL);
+      c.FreeMemory(c.dev, vm_ub, NULL);
+      for (int t = 0; t < 4; t++)
+         c.DestroyPipeline(c.dev, args[t].out_pipe, NULL);
+      c.DestroyShaderModule(c.dev, fs_gpl, NULL);
+      c.DestroyShaderModule(c.dev, vs_gpl, NULL);
+
+      printf("  PASS [Unbound vertex attrib (0,0,0,1) + NULL optional states + 4-thread CreateGraphicsPipelines]\n");
    }
 
    c.DestroyPipelineLayout(c.dev, pl_basic, NULL);
