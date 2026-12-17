@@ -2707,7 +2707,29 @@ static pco_instr *lower_smp(trans_ctx *tctx,
       break;
 
    case nir_intrinsic_smp_write_pco:
-      chans = 4;
+      if (tctx->pco_ctx->dev_info &&
+          tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+         unsigned coord_comps = (unsigned)smp_flags.dim + 1U;
+         if (smp_flags.proj)
+            coord_comps++;
+         if (smp_flags.array)
+            coord_comps++;
+         if (smp_flags.pplod)
+            coord_comps++;
+         if (smp_flags.tao)
+            coord_comps += 2U;
+         if (smp_flags.soo || smp_flags.sno)
+            coord_comps++;
+         unsigned dwords = (data_comps > coord_comps)
+                              ? MIN2(data_comps - coord_comps, 4U)
+                              : 4U;
+         unsigned bytes = smp_flags.wrt_subdw_bytes
+                             ? smp_flags.wrt_subdw_bytes
+                             : (dwords * 4U);
+         chans = 0x80U | bytes;
+      } else {
+         chans = 4;
+      }
       break;
 
    default:

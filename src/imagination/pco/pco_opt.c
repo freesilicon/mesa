@@ -744,6 +744,8 @@ static inline bool instr_has_side_effects(pco_instr *instr)
     * idfwdf does smp without using the results.
     */
    case PCO_OP_SMP:
+   case PCO_OP_SMP_WRT:
+   case PCO_OP_SMP_WRT_DYNIDX:
 
    case PCO_OP_IADD32_ATOMIC:
    case PCO_OP_XCHG_ATOMIC:

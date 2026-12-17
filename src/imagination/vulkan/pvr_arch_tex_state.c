@@ -83,32 +83,7 @@ pvr_chroma_swap_format(enum ROGUE_TEXSTATE_FORMAT format)
 
 static uint32_t setup_pck_info(VkFormat vk_format)
 {
-   enum pipe_format format = vk_format_to_pipe_format(vk_format);
-   bool scale = false;
-   bool roundzero = false;
-   bool split = false;
-   enum pco_pck_format pck_format =
-      pco_pipe_to_pck_format(format, &scale, &roundzero, &split);
-
-   /* Invalidate the format bits, but clear the rest so they can still be set.
-    */
-   if (pck_format == ~0)
-      pck_format = PVR_PCK_FORMAT_INVALID;
-
-   uint32_t pck_info = pck_format;
-   if (split)
-      pck_info |= PVR_PCK_INFO_SPLIT_BIT;
-
-   if (scale)
-      pck_info |= PVR_PCK_INFO_SCALE_BIT;
-
-   if (roundzero)
-      pck_info |= PVR_PCK_INFO_ROUNDZERO_BIT;
-
-   if (util_format_is_unorm(format))
-      pck_info |= PVR_PCK_INFO_UNORM_BIT;
-
-   return pck_info;
+   return pco_setup_pck_info(vk_format_to_pipe_format(vk_format));
 }
 
 VkResult pvr_arch_pack_tex_state(struct pvr_device *device,

@@ -26,6 +26,7 @@
 #include "pvr_descriptor_set.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
+#include "pvr_iface.h"
 #include "pvr_image.h"
 #include "pvr_formats.h"
 #include "pvr_rt_dataset.h"
@@ -759,6 +760,9 @@ static void pvr_volcanic_push_set_reset(
       push_set->set->size = 0U;
       push_set->set->mapping = NULL;
       if (release_resources) {
+         vk_free(&cmd_buffer->device->vk.alloc, push_set->set->storage_pck_info);
+         push_set->set->storage_pck_info = NULL;
+         push_set->set->storage_pck_info_count = 0U;
          vk_free(&cmd_buffer->vk.pool->alloc, push_set->set);
          push_set->set = NULL;
       }
@@ -1684,6 +1688,8 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
       }
       push_set->set->size = set_layout->size;
       push_set->set->mapping = set_layout->size > 0U ? push_set->storage : NULL;
+      for (uint32_t i = 0U; i < push_set->set->storage_pck_info_count; i++)
+         push_set->set->storage_pck_info[i] = PVR_PCK_FORMAT_INVALID;
       push_set->set->update_gen++;
       PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(set_layout,
                                                             push_set->set);
@@ -2236,6 +2242,93 @@ static bool upload_texel_buffer(struct pvr_volcanic_cmd_buffer *cmd,
                                                &shared[0]);
 }
 
+static bool pvr_volcanic_upload_static_desc(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_descriptor_set *set,
+   const struct pvr_descriptor_set_layout_binding *binding,
+   uint32_t elem,
+   size_t set_bytes,
+   uint32_t total_sh_dw,
+   uint32_t sh_base,
+   uint32_t *sh_buf,
+   bool check_words_fit)
+{
+   if (!set || !set->mapping || binding->offset == ~0U)
+      return true;
+
+   const size_t src_off = binding->offset + (size_t)elem * binding->stride;
+   if (src_off + binding->stride > set_bytes)
+      return true;
+
+   const uint32_t dst_dw = sh_base + (uint32_t)(src_off / sizeof(uint32_t));
+   const bool words_fit = !check_words_fit || dst_dw < total_sh_dw;
+   const uint8_t *src = (const uint8_t *)set->mapping + src_off;
+
+   switch (binding->type) {
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      if (words_fit && dst_dw + 8U <= total_sh_dw &&
+          !upload_texel_buffer(cmd_buffer,
+                               (const struct pvr_image_descriptor *)src,
+                               sh_buf + dst_dw))
+         return false;
+      break;
+
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
+      uint8_t tex_desc[48];
+      memcpy(tex_desc, src, 32U);
+      memcpy(tex_desc + 32U, src + sizeof(struct pvr_image_descriptor), 16U);
+      uint32_t img_idx = 0U;
+      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, tex_desc,
+                                                sizeof(tex_desc), 2U, &img_idx))
+         return false;
+      if (words_fit && dst_dw + 12U <= total_sh_dw) {
+         sh_buf[dst_dw + 0U] = img_idx;
+         sh_buf[dst_dw + 8U] = img_idx + 2U;
+      }
+      break;
+   }
+
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
+      uint32_t img_idx = 0U;
+      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, src, 32U, 0U,
+                                                &img_idx))
+         return false;
+      if (words_fit && dst_dw + 8U <= total_sh_dw) {
+         sh_buf[dst_dw + 0U] = img_idx;
+         if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+             set->storage_pck_info) {
+            const uint32_t slot =
+               (binding->offset / (uint32_t)sizeof(struct pvr_image_descriptor)) +
+               elem;
+            if (slot < set->storage_pck_info_count) {
+               sh_buf[dst_dw + ROGUE_NUM_TEXSTATE_DWORDS +
+                      PCO_IMAGE_META_PCK_INFO] = set->storage_pck_info[slot];
+            }
+         }
+      }
+      break;
+   }
+
+   case VK_DESCRIPTOR_TYPE_SAMPLER: {
+      uint32_t smp_idx = 0U;
+      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, src, 16U, 0U,
+                                                &smp_idx))
+         return false;
+      if (words_fit && dst_dw + 4U <= total_sh_dw)
+         sh_buf[dst_dw + 0U] = smp_idx;
+      break;
+   }
+
+   default:
+      break;
+   }
+
+   return true;
+}
+
 static VkResult pvr_volcanic_emit_compute_shared_load(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -2407,21 +2500,22 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
          memcpy(&sh_img[range.start],
                 set->mapping,
                 range.count * sizeof(uint32_t));
-         /* Inline uniform blocks are already in the copied bytes. Point
-          * the sampler at a TEXSTATE allocation for each live texel view.
+         /* Inline uniform blocks are already in the copied bytes. Upload
+          * hardware tex/sampler state to the texture state heap and expose
+          * storage-image pack metadata in shared registers.
           */
          for (unsigned b = 0; b < set->layout->binding_count; ++b) {
             const struct pvr_descriptor_set_layout_binding *binding = &set->layout->bindings[b];
-            if (binding->type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
-                binding->type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
-               continue;
             for (unsigned e = 0; e < binding->descriptor_count; ++e) {
-               size_t offset = binding->offset + (size_t)e * binding->stride;
-               if (offset + binding->stride > range.count * sizeof(uint32_t))
-                  break;
-               const void *desc = (const uint8_t *)set->mapping + offset;
-               if (!upload_texel_buffer(cmd_buffer, desc,
-                                        sh_img + range.start + offset / sizeof(uint32_t)))
+               if (!pvr_volcanic_upload_static_desc(cmd_buffer,
+                                                    set,
+                                                    binding,
+                                                    e,
+                                                    range.count * sizeof(uint32_t),
+                                                    sh_dwords,
+                                                    range.start,
+                                                    sh_img,
+                                                    false))
                   return cmd_buffer->status;
             }
          }
@@ -5477,15 +5571,6 @@ static bool pvr_volcanic_build_stage_sh_pds(
             const uint32_t dst_dw = sh_base + src_off / 4U;
             const bool words_fit = dst_dw < total_sh_dw;
             switch (bind->type) {
-            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-               if (set && set->mapping &&
-                   src_off + (size_t)bind->stride <= set_dw * sizeof(uint32_t)) {
-                  const void *desc = (const uint8_t *)set->mapping + src_off;
-                  if (!upload_texel_buffer(cmd_buffer, desc, sh_buf + dst_dw))
-                     return false;
-               }
-               break;
             case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
             case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
                if (words_fit && dst_dw + 4U <= total_sh_dw) {
@@ -5501,64 +5586,17 @@ static bool pvr_volcanic_build_stage_sh_pds(
                   }
                }
                break;
-            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
-               if (!set || !set->mapping)
-                  break;
-               uint8_t tex_desc[48];
-               memcpy(tex_desc,
-                      (const uint8_t *)set->mapping + src_off,
-                      32U);
-               memcpy(tex_desc + 32U,
-                      (const uint8_t *)set->mapping + src_off +
-                         sizeof(struct pvr_image_descriptor),
-                      16U);
-               uint32_t img_idx = 0U;
-               if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer,
-                                                         tex_desc,
-                                                         sizeof(tex_desc),
-                                                         2U,
-                                                         &img_idx))
-                  return false;
-               const uint32_t smp_idx = img_idx + 2U;
-               if (words_fit && dst_dw + 12U <= total_sh_dw) {
-                  sh_buf[dst_dw + 0U] = img_idx;
-                  sh_buf[dst_dw + 8U] = smp_idx;
-               }
-               break;
-            }
-            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-            case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
-               if (!set || !set->mapping)
-                  break;
-               uint32_t img_idx = 0U;
-               if (!pvr_volcanic_upload_tex_state_cached(
-                      cmd_buffer,
-                      (const uint8_t *)set->mapping + src_off,
-                      32U,
-                      0U,
-                      &img_idx))
-                  return false;
-               if (words_fit)
-                  sh_buf[dst_dw + 0U] = img_idx;
-               break;
-            }
-            case VK_DESCRIPTOR_TYPE_SAMPLER: {
-               if (!set || !set->mapping)
-                  break;
-               uint32_t smp_idx = 0U;
-               if (!pvr_volcanic_upload_tex_state_cached(
-                      cmd_buffer,
-                      (const uint8_t *)set->mapping + src_off,
-                      16U,
-                      0U,
-                      &smp_idx))
-                  return false;
-               if (words_fit)
-                  sh_buf[dst_dw + 0U] = smp_idx;
-               break;
-            }
             default:
+               if (!pvr_volcanic_upload_static_desc(cmd_buffer,
+                                                    set,
+                                                    bind,
+                                                    elem,
+                                                    set_dw * sizeof(uint32_t),
+                                                    total_sh_dw,
+                                                    sh_base,
+                                                    sh_buf,
+                                                    true))
+                  return false;
                break;
             }
          }

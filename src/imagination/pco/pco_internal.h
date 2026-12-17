@@ -1800,7 +1800,7 @@ typedef union PACKED _pco_smp_flags {
       bool array : 1;
       bool integer : 1;
       bool wrt : 1;
-      unsigned pad : 2;
+      unsigned wrt_subdw_bytes : 2;
    };
 
    uint16_t _;

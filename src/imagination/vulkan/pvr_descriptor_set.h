@@ -102,6 +102,10 @@ struct pvr_descriptor_set {
    void *tex_state_mapping;
    uint32_t tex_state_base_idx;
 
+   /* Host-side PCO_IMAGE_META_PCK_INFO for Volcanic STORAGE_IMAGE bindings. */
+   uint32_t *storage_pck_info;
+   uint32_t storage_pck_info_count;
+
    struct pvr_buffer_descriptor dynamic_buffers[];
 };
 

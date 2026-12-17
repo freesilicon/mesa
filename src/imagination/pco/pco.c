@@ -16,8 +16,10 @@
 #include "nir_serialize.h"
 #include "pco.h"
 #include "pco_internal.h"
+#include "pvr_iface.h"
 #include "pvr_limits.h"
 #include "util/blob.h"
+#include "util/format/u_format.h"
 #include "util/hash_table.h"
 #include "util/list.h"
 #include "util/macros.h"
@@ -592,4 +594,38 @@ enum pco_pck_format pco_pipe_to_pck_format(enum pipe_format format,
    }
 
    return pck_format;
+}
+
+uint32_t pco_setup_pck_info(enum pipe_format format)
+{
+   bool scale = false;
+   bool roundzero = false;
+   bool split = false;
+   enum pco_pck_format pck_format =
+      pco_pipe_to_pck_format(format, &scale, &roundzero, &split);
+
+   /* Invalidate the format bits, but clear the rest so they can still be set. */
+   if (pck_format == ~0)
+      pck_format = PVR_PCK_FORMAT_INVALID;
+
+   uint32_t pck_info = pck_format;
+   if (split)
+      pck_info |= PVR_PCK_INFO_SPLIT_BIT;
+
+   if (scale)
+      pck_info |= PVR_PCK_INFO_SCALE_BIT;
+
+   if (roundzero)
+      pck_info |= PVR_PCK_INFO_ROUNDZERO_BIT;
+
+   if (util_format_is_unorm(format))
+      pck_info |= PVR_PCK_INFO_UNORM_BIT;
+
+   if (format != PIPE_FORMAT_NONE) {
+      const uint32_t bytes = util_format_get_blocksize(format);
+      pck_info |= (bytes & ((1U << PVR_PCK_INFO_BYTES_LENGTH) - 1U))
+                  << PVR_PCK_INFO_BYTES_OFFSET;
+   }
+
+   return pck_info;
 }
