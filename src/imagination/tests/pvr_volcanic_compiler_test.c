@@ -5,6 +5,8 @@
  */
 
 #include <assert.h>
+#include <execinfo.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +17,10 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/spirv/nir_spirv.h"
+#ifdef HAVE_PVR_VK_TESS_GEN_SPV
+#include "pvr_volcanic_tess_gen_spv.h"
+#endif
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
@@ -2008,8 +2014,8 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
    assert(words != NULL);
    assert(num_dwords > 0U);
 
-   bool is_boundary[16384] = { false };
-   assert(num_dwords < ARRAY_SIZE(is_boundary));
+   bool *is_boundary = calloc(num_dwords, sizeof(bool));
+   assert(is_boundary != NULL);
 
    unsigned off = 0;
    unsigned insts = 0;
@@ -2178,6 +2184,8 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
       }
       off += len;
    }
+
+   free(is_boundary);
 
    if (inst_count_out)
       *inst_count_out = insts;
@@ -10178,6 +10186,228 @@ int main(void)
       ralloc_free(fb.shader);
       ralloc_free(mem_ctx);
    }
+
+   /* Rank 4: Compute-lowered tessellation compiler readiness:
+    *  1. pco_tess_count() lowers and encodes to Volcanic compute ISA.
+    *  2. tess_tri_gen / tess_quad_gen / tess_iso_gen SPIR-V kernels lower and
+    *     encode cleanly to Volcanic compute ISA with zero scratch/constant leaks.
+    */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_tess_count_test");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *outer = nir_vec4(&b, nir_imm_float(&b, 4.0f), nir_imm_float(&b, 5.0f),
+                                nir_imm_float(&b, 6.0f), nir_imm_float(&b, 7.0f));
+      nir_def *inner = nir_vec2(&b, nir_imm_float(&b, 3.5f), nir_imm_float(&b, 4.5f));
+      nir_def *counts = pco_tess_count(&b, outer, inner,
+                                       nir_iand_imm(&b, lid, 1),
+                                       nir_iand_imm(&b, lid, 2),
+                                       nir_imm_int(&b, 0));
+      nir_def *addr = nir_uadd64_32(&b, nir_imm_int(&b, 0x10000), nir_imm_int(&b, 0),
+                                    nir_ishl_imm(&b, lid, 3));
+      nir_store_global_2x32(&b, counts, addr, .write_mask = 0x3, .align_mul = 8);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_data lowered = data;
+      init_compute_pco_data(&data, b.shader);
+      data.volcanic = lowered.volcanic;
+
+      pco_shader *sh = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(sh != NULL, "tess_count trans_nir");
+      pco_process_ir(volcanic_ctx, sh);
+      pco_encode_ir(volcanic_ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "tess_count encode OK");
+      validate_volcanic_binary_stream(pco_shader_binary_data(sh),
+                                      pco_shader_binary_size(sh) / sizeof(uint32_t),
+                                      NULL, NULL, NULL, NULL, NULL);
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+
+#ifdef HAVE_PVR_VK_TESS_GEN_SPV
+   {
+      static const char *const eps[3] = {
+         "tess_tri_gen",
+         "tess_quad_gen",
+         "tess_iso_gen",
+      };
+      const struct spirv_to_nir_options spv_opts = {
+         .environment = NIR_SPIRV_OPENCL,
+         .create_library = true,
+         .shared_addr_format = nir_address_format_62bit_generic,
+         .global_addr_format = nir_address_format_62bit_generic,
+         .temp_addr_format = nir_address_format_62bit_generic,
+         .constant_addr_format = nir_address_format_64bit_global,
+      };
+      const nir_lower_compute_system_values_options cs_opts = {
+         .global_id_is_32bit = true,
+      };
+      uint32_t *aligned_spv = malloc(sizeof(pvr_volcanic_tess_gen_spv));
+      memcpy(aligned_spv, pvr_volcanic_tess_gen_spv, sizeof(pvr_volcanic_tess_gen_spv));
+      for (unsigned e = 0; e < 3U; ++e) {
+         void *mem_ctx = ralloc_context(NULL);
+         nir_shader *nir = spirv_to_nir(aligned_spv,
+                                        sizeof(pvr_volcanic_tess_gen_spv) / sizeof(uint32_t),
+                                        NULL, MESA_SHADER_KERNEL, eps[e],
+                                        &spv_opts, pco_ctx_nir_options(volcanic_ctx));
+         test_check(nir != NULL, "tess_gen spirv_to_nir");
+         nir->info.stage = MESA_SHADER_COMPUTE;
+         nir->info.internal = false;
+         nir->info.workgroup_size_variable = false;
+         nir->info.workgroup_size[0] = 64U;
+         nir->info.workgroup_size[1] = 1U;
+         nir->info.workgroup_size[2] = 1U;
+
+         bool found_ep = false;
+         nir_foreach_function (fn, nir) {
+            fn->is_entrypoint = fn->name && strcmp(fn->name, eps[e]) == 0;
+            if (fn->is_entrypoint)
+               found_ep = true;
+         }
+         test_check(found_ep, "tess_gen found entrypoint");
+
+         NIR_PASS(_, nir, nir_lower_system_values);
+         NIR_PASS(_, nir, nir_lower_calls_to_builtins);
+         NIR_PASS(_, nir, nir_lower_compute_system_values, &cs_opts);
+         NIR_PASS(_, nir, nir_lower_returns);
+         NIR_PASS(_, nir, nir_inline_functions);
+         nir_remove_non_entrypoints(nir);
+         NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+         NIR_PASS(_, nir, nir_split_var_copies);
+         NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
+         NIR_PASS(_, nir, nir_split_array_vars, nir_var_function_temp);
+         NIR_PASS(_, nir, nir_lower_var_copies);
+         NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+         bool progress;
+         do {
+            progress = false;
+            NIR_PASS(progress, nir, nir_opt_deref);
+            NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
+            NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+            NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+            NIR_PASS(progress, nir, nir_opt_dce);
+         } while (progress);
+         NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+                  nir_var_function_temp | nir_var_shader_temp, 64);
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, nir, nir_remove_dead_derefs);
+         NIR_PASS(_, nir, nir_remove_dead_variables,
+                  nir_var_function_temp | nir_var_shader_temp, NULL);
+         NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
+                  nir_var_shader_temp | nir_var_function_temp,
+                  glsl_get_cl_type_size_align);
+         NIR_PASS(_, nir, nir_lower_explicit_io,
+                  nir_var_shader_temp | nir_var_function_temp | nir_var_mem_global,
+                  nir_address_format_62bit_generic);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+
+         pco_data data = { 0 };
+         pco_preprocess_nir(volcanic_ctx, nir, &data);
+         pco_lower_nir(volcanic_ctx, nir, &data);
+         pco_postprocess_nir(volcanic_ctx, nir, &data);
+         pco_data lowered = data;
+         init_compute_pco_data(&data, nir);
+         data.volcanic = lowered.volcanic;
+         if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_WORKGROUP_ID)) {
+            data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID] =
+               (pco_range){ .start = 0, .count = 3 };
+            data.common.coeffs = 3;
+         }
+         if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_LOCAL_INVOCATION_INDEX)) {
+            data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX] =
+               (pco_range){ .start = 0, .count = 1 };
+            data.common.vtxins = 1;
+         }
+         data.common.shareds = MAX2(data.common.shareds, 10U);
+
+         pco_shader *sh = pco_trans_nir(volcanic_ctx, nir, &data, mem_ctx);
+         test_check(sh != NULL, "tess_gen trans_nir");
+         pco_process_ir(volcanic_ctx, sh);
+         pco_encode_ir(volcanic_ctx, sh);
+         test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                    "tess_gen encode OK");
+         unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+         validate_volcanic_binary_stream(pco_shader_binary_data(sh), dw,
+                                         NULL, NULL, NULL, NULL, NULL);
+         ralloc_free(nir);
+         ralloc_free(mem_ctx);
+      }
+      free(aligned_spv);
+   }
+#endif
+   /* Verify PCO_SR_RENDER_TGT_ID lowers to Volcanic sr37 cleanly. */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_layer_id_fs");
+      b.shader->info.internal = false;
+      nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_int_type(), "out_layer");
+      out_c->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&b, out_c, nir_load_layer_id(&b), 0x1);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 1U;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R32_SINT;
+      data.fs.uses.olchk_skip = true;
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+      pco_shader *shader = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(shader != NULL, "layer_id_fs trans_nir");
+      pco_process_ir(volcanic_ctx, shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK &&
+                 pco_shader_binary_size(shader) > 0U,
+                 "layer_id_fs encode OK");
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      bool saw_rta_sr = false;
+      for (unsigned i = 0, len; i < count; i += len) {
+         len = pco_volcanic_packet_len(words + i, count - i);
+         test_check(len && i + len <= count, "layer_id_fs valid packet len");
+         struct pco_volcanic_int iv;
+         if (pco_volcanic_decode_int(words + i, len, &iv, NULL) &&
+             ((iv.src0.bank == PCO_VOLCANIC_BANK_SR &&
+               iv.src0.index == PCO_VOLCANIC_SR_RENDER_TGT_ID) ||
+              (iv.src1.bank == PCO_VOLCANIC_BANK_SR &&
+               iv.src1.index == PCO_VOLCANIC_SR_RENDER_TGT_ID))) {
+            saw_rta_sr = true;
+         }
+         struct pco_volcanic_bit bv;
+         if (pco_volcanic_decode_bit(words + i, len, &bv, NULL) &&
+             ((bv.src0.bank == PCO_VOLCANIC_BANK_SR &&
+               bv.src0.index == PCO_VOLCANIC_SR_RENDER_TGT_ID) ||
+              (bv.src1.bank == PCO_VOLCANIC_BANK_SR &&
+               bv.src1.index == PCO_VOLCANIC_SR_RENDER_TGT_ID))) {
+            saw_rta_sr = true;
+         }
+         struct pco_volcanic_mov mv;
+         if (pco_volcanic_decode_mov(words + i, len, &mv, NULL) &&
+             mv.src.bank == PCO_VOLCANIC_BANK_SR &&
+             mv.src.index == PCO_VOLCANIC_SR_RENDER_TGT_ID) {
+            saw_rta_sr = true;
+         }
+      }
+      test_check(saw_rta_sr, "load_layer_id reads sr37 RENDER_TGT_ID");
+      ralloc_free(mem_ctx);
+      ralloc_free(b.shader);
+   }
+
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 

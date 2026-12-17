@@ -4358,6 +4358,9 @@ static bool vmap_sr(const struct pvr_device_info *dev_info,
    case PCO_SR_TILE_Y_P:
       *volcanic_sr_out = PCO_VOLCANIC_SR_PIX_Y;
       return true;
+   case PCO_SR_RENDER_TGT_ID:
+      *volcanic_sr_out = PCO_VOLCANIC_SR_RENDER_TGT_ID;
+      return true;
    default:
       return false;
    }
