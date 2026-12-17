@@ -131,6 +131,23 @@ static void buffer_release(struct pvr_srv_winsys_bo *srv_bo)
    vk_free(ws->alloc, srv_bo);
 }
 
+/**
+ * Returns the GPU cacheability flag for a pvrsrvkm allocation or dma-buf import.
+ *
+ * Shared/CPU-accessible buffers on DDK25+ (including imported dma-buf / AHB
+ * swapchain images) must bypass the GPU SLC via GPU_UNCACHED rather than
+ * GPU_CACHE_COHERENT so external consumers (display/SurfaceFlinger, CPU) never
+ * scan out stale GPU cache lines on non-snooping SoCs.
+ */
+static uint64_t
+pvr_srv_get_gpu_cache_flag(bool is_ddk25_plus, bool force_uncached, bool cpu_access)
+{
+   if (force_uncached || (is_ddk25_plus && cpu_access))
+      return PVR_SRV_MEMALLOCFLAG_GPU_UNCACHED;
+
+   return PVR_SRV_MEMALLOCFLAG_GPU_CACHE_INCOHERENT;
+}
+
 static uint64_t pvr_srv_get_alloc_flags(bool is_ddk25_plus, uint32_t ws_flags)
 {
    /* TODO: For now we assume that buffers should always be accessible to the
@@ -150,11 +167,10 @@ static uint64_t pvr_srv_get_alloc_flags(bool is_ddk25_plus, uint32_t ws_flags)
                    PVR_SRV_MEMALLOCFLAG_CPU_WRITEABLE;
    }
 
-   if ((ws_flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED) ||
-       (is_ddk25_plus && (ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS)))
-      srv_flags |= PVR_SRV_MEMALLOCFLAG_GPU_UNCACHED;
-   else
-      srv_flags |= PVR_SRV_MEMALLOCFLAG_GPU_CACHE_INCOHERENT;
+   srv_flags |= pvr_srv_get_gpu_cache_flag(
+      is_ddk25_plus,
+      ws_flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED,
+      ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS);
 
    if (!is_ddk25_plus && (ws_flags & PVR_WINSYS_BO_FLAG_PM_FW_PROTECT))
       srv_flags |= PVR_SRV_MEMALLOCFLAG_DEVICE_FLAG(PM_FW_PROTECT);
@@ -254,7 +270,7 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
       PVR_SRV_MEMALLOCFLAG_CPU_READABLE | PVR_SRV_MEMALLOCFLAG_CPU_WRITEABLE |
       PVR_SRV_MEMALLOCFLAG_CPU_CACHE_INCOHERENT | PVR_SRV_MEMALLOCFLAG_GPU_READABLE |
       PVR_SRV_MEMALLOCFLAG_GPU_WRITEABLE |
-      PVR_SRV_MEMALLOCFLAG_GPU_CACHE_COHERENT;
+      pvr_srv_get_gpu_cache_flag(srv_ws->abi->is_ddk25_plus, false, true);
    struct pvr_srv_winsys_bo *srv_bo;
    uint64_t aligment_out;
    uint64_t size_out;
