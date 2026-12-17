@@ -209,13 +209,19 @@ static void pvr_volcanic_write_image(
          ? pco_setup_pck_info(vk_format_to_pipe_format(iview->vk.format))
          : PVR_PCK_FORMAT_INVALID;
 
+   const enum pvr_texture_state state_type =
+      (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+       binding->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+         ? PVR_TEXTURE_STATE_STORAGE
+         : PVR_TEXTURE_STATE_SAMPLE;
+
    uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
    if (dst) {
       if (!iview) {
          if (binding->stride > 0U)
             memset(dst, 0, binding->stride);
       } else if (binding->stride >= sizeof(iview->image_state[0])) {
-         memcpy(dst, &iview->image_state[PVR_TEXTURE_STATE_SAMPLE],
+         memcpy(dst, &iview->image_state[state_type],
                 sizeof(iview->image_state[0]));
       }
    }
@@ -225,7 +231,7 @@ static void pvr_volcanic_write_image(
    uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);
    if (tex_dst && binding->tex_state_stride >= sizeof(iview->image_state[0])) {
       if (iview)
-         memcpy(tex_dst, &iview->image_state[PVR_TEXTURE_STATE_SAMPLE],
+         memcpy(tex_dst, &iview->image_state[state_type],
                 sizeof(iview->image_state[0]));
       else
          memset(tex_dst, 0, sizeof(iview->image_state[0]));
