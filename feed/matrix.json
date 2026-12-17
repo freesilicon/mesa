@@ -1,0 +1,39 @@
+{
+  "disclaimer": "Strictly verified on unrooted hardware only. Rows expire to unverified across wrapper or OS updates. No SLA on public feeds.",
+  "entries": [
+    {
+      "appPackage": "com.winlator.cmod",
+      "buildFingerprintPattern": "google/yogi/*",
+      "device": "Pixel 11 Pro Fold (yogi, unrooted)",
+      "driverKind": "stock_ddk",
+      "driverReleaseId": null,
+      "driverVersion": "25.3@6908880",
+      "entryId": "yogi-stock-ddk-winlator-witcher3",
+      "notes": "Stock PowerVR DDK reports textureCompressionBC=0 and lacks VK_KHR_present_wait; aborts before D3D11 init at ../dlls/winevulkan/loader.c:257.",
+      "profileId": null,
+      "socModel": "Tensor G6",
+      "status": "d3d11_init_abort",
+      "verifiedAt": "2026-12-16",
+      "workload": "The Witcher 3 (D3D11 baseline)",
+      "wrapperVersion": "cmod"
+    },
+    {
+      "appPackage": "app.gamenative",
+      "buildFingerprintPattern": "google/yogi/*",
+      "device": "Pixel 11 Pro Fold (yogi, unrooted)",
+      "driverKind": "freepvr",
+      "driverReleaseId": "freepvr-android-9ab761c7",
+      "driverVersion": "9ab761c7",
+      "entryId": "yogi-freepvr-9ab761c7-gamenative-doom2016",
+      "notes": "Exposes textureCompressionBC=1, geometryShader=1, VK_EXT_graphics_pipeline_library, VK_EXT_descriptor_indexing, and bufferDeviceAddress; rendered 2,180 intro cube frames. Intro rendering demonstrated, NOT playable-qualified.",
+      "profileId": "gamenative-1.4.2-yogi-freepvr-9ab761c7",
+      "socModel": "Tensor G6",
+      "status": "intro_rendered_not_playable",
+      "verifiedAt": "2026-12-17",
+      "workload": "DOOM (2016) Vulkan",
+      "wrapperVersion": "1.4.2"
+    }
+  ],
+  "pilotIntakeUrl": "https://github.com/freesilicon/.github#contact",
+  "schemaVersion": 1
+}

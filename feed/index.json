@@ -1,0 +1,67 @@
+{
+  "channel": "experimental",
+  "disclaimer": "No SLA on public feeds. Untested hardware/OS combinations fail closed.",
+  "expiresAt": "2027-01-16T01:30:00Z",
+  "pilotIntakeUrl": "https://github.com/freesilicon/.github#contact",
+  "publishedAt": "2026-12-17T01:30:00Z",
+  "releases": [
+    {
+      "artifacts": {
+        "adpkg": {
+          "filename": "freepvr-volcanic-android-arm64-9ab761c7.adpkg.zip",
+          "innerIcdSha256": "536704415b3e101655c5fd3cefb18686df2fd38e6d1a1fdec0a56568b9d47cb5",
+          "innerIcdSizeBytes": 9039048,
+          "sha256": "e3dde17e708d6777422f3c09d217ee0d04f12c4059e04e3803468289e422e082",
+          "sizeBytes": 9055580,
+          "url": "https://github.com/freesilicon/mesa/releases/download/freepvr-android-9ab761c7/freepvr-volcanic-android-arm64-9ab761c7.adpkg.zip"
+        },
+        "checksums": {
+          "filename": "SHA256SUMS.txt",
+          "url": "https://github.com/freesilicon/mesa/releases/download/freepvr-android-9ab761c7/SHA256SUMS.txt"
+        },
+        "installDoc": {
+          "filename": "NON_ROOT_INSTALL_AND_ROLLBACK.md",
+          "url": "https://github.com/freesilicon/mesa/releases/download/freepvr-android-9ab761c7/NON_ROOT_INSTALL_AND_ROLLBACK.md"
+        },
+        "termux": {
+          "filename": "freepvr-volcanic-termux-aarch64-9ab761c7.tar.gz",
+          "sha256": "90b7968189866c36e9b07c88b74a3d5eb44fb1b1b9968bb188ca065a1c278389",
+          "sizeBytes": 2753811,
+          "url": "https://github.com/freesilicon/mesa/releases/download/freepvr-android-9ab761c7/freepvr-volcanic-termux-aarch64-9ab761c7.tar.gz"
+        }
+      },
+      "channel": "experimental",
+      "commit": "9ab761c7263bfac1ff91dca315c2e355b1114146",
+      "knownIssues": [
+        "Experimental preview with no SLA.",
+        "GameNative v1.4.2 default Wrapper-gamenative overrides device identity to Wrapper() and forces BCn compute emulation unless disabled via profile.",
+        "DOOM (2016) on unrooted Pixel 11 Pro Fold (yogi) is intro-rendered only (2,180 frames), not playable-qualified."
+      ],
+      "packageEligibility": {
+        "abi": "arm64-v8a",
+        "buildFingerprintPatterns": [
+          "google/yogi/*"
+        ],
+        "gpuVendorId": "0x1010",
+        "minApi": 35,
+        "pageSizeBytes": 16384,
+        "socModels": [
+          "Tensor G6"
+        ],
+        "stockDdkVersions": [
+          "25.3@6908880"
+        ]
+      },
+      "releaseId": "freepvr-android-9ab761c7",
+      "releaseUrl": "https://github.com/freesilicon/mesa/releases/tag/freepvr-android-9ab761c7",
+      "rollbackTo": "freepvr-android-9a1a6ba6",
+      "verifiedCompatibilityRefs": [
+        "yogi-freepvr-9ab761c7-gamenative-doom2016"
+      ]
+    }
+  ],
+  "revocations": [],
+  "schemaVersion": 1,
+  "sequence": 1,
+  "signatureStatus": "unsigned-draft"
+}

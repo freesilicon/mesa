@@ -1,0 +1,62 @@
+{
+  "disclaimer": "Declarative allowlisted settings only. Unknown hardware/OS/app tuples fail closed to no-op.",
+  "profiles": [
+    {
+      "appPackage": "app.gamenative",
+      "driverReleaseId": "freepvr-android-9ab761c7",
+      "notes": "Disables Wrapper-gamenative BCn compute override against native FreePVR BC7, avoids swapchain count deadlock on DOOM intro, and preserves VkPhysicalDevice identity.",
+      "profileId": "gamenative-1.4.2-yogi-freepvr-9ab761c7",
+      "restoreOnExit": true,
+      "selector": {
+        "abi": "arm64-v8a",
+        "buildFingerprintPatterns": [
+          "google/yogi/*"
+        ],
+        "minApi": 35,
+        "pageSizeBytes": 16384,
+        "socModels": [
+          "Tensor G6"
+        ],
+        "stockDdkVersions": [
+          "25.3@6908880"
+        ]
+      },
+      "settings": {
+        "bcnEmulation": "off",
+        "minImageCount": 2,
+        "presentMode": "fifo",
+        "preserveDeviceIdentity": true
+      },
+      "status": "experimental",
+      "wrapperVersion": "1.4.2"
+    },
+    {
+      "appPackage": "com.winlator.cmod",
+      "driverReleaseId": "freepvr-android-9ab761c7",
+      "notes": "Winlator Cmod imports .adpkg.zip without device renaming; disables redundant BCn emulation against native FreePVR BC7.",
+      "profileId": "winlator-cmod-yogi-freepvr-9ab761c7",
+      "restoreOnExit": true,
+      "selector": {
+        "abi": "arm64-v8a",
+        "buildFingerprintPatterns": [
+          "google/yogi/*"
+        ],
+        "minApi": 35,
+        "pageSizeBytes": 16384,
+        "socModels": [
+          "Tensor G6"
+        ],
+        "stockDdkVersions": [
+          "25.3@6908880"
+        ]
+      },
+      "settings": {
+        "bcnEmulation": "off",
+        "preserveDeviceIdentity": true
+      },
+      "status": "experimental",
+      "wrapperVersion": "*"
+    }
+  ],
+  "schemaVersion": 1
+}
