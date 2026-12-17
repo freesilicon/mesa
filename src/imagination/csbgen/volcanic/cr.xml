@@ -18,355 +18,363 @@ Clean-room Volcanic Control Register (CR) definitions with verified provenance:
   3. Shared drm/imagination KMD-stream client CRs verified in Linux
      drivers/gpu/drm/imagination/pvr_rogue_cr_defs_client.h and pvr_rogue_cr_defs.h.
 -->
+
 <csbgen name="VOLCANIC" prefix="CR">
-
-  <!-- Verified Volcanic CR byte offsets (relative to rgx MMIO base) -->
-  <define name="CLK_CTRL0_OFFSET" value="0x0000"/>
-  <define name="CORE_ID_OFFSET" value="0x0020"/>
-  <define name="SPU_ENABLE_OFFSET" value="0x0050"/>
-  <define name="SOFT_RESET_OFFSET" value="0x0100"/>
-  <define name="SOFT_RESET2_OFFSET" value="0x0108"/>
-  <define name="EVENT_STATUS_OFFSET" value="0x0130"/>
-  <define name="SOFT_RESET_SPU_BANK0_OFFSET" value="0x0630"/>
-  <define name="SOFT_RESET_SPU_BANK1_OFFSET" value="0x0640"/>
-  <define name="SOFT_RESET_SPU_BANK2_OFFSET" value="0x0650"/>
-  <define name="MTS_SCHEDULE_OFFSET" value="0x0B00"/>
-  <define name="MTS_GARTEN_WRAPPER_CONFIG_OFFSET" value="0x0B50"/>
-  <define name="MTS_INTCTX_OFFSET" value="0x0B98"/>
-  <define name="IRQ_OS0_EVENT_STATUS_OFFSET" value="0x0BD0"/>
-  <define name="IRQ_OS0_EVENT_CLEAR_OFFSET" value="0x0BE0"/>
-  <define name="FWCORE_ADDR_REMAP_CONFIG0_OFFSET" value="0x7020"/>
-  <define name="FWCORE_BOOT_OFFSET" value="0x70C0"/>
-  <define name="JONES_IDLE_OFFSET" value="0x8328"/>
-  <define name="MMU_CBASE_MAPPING_CONTEXT_OFFSET" value="0xE140"/>
-  <define name="MMU_CBASE_MAPPING_OFFSET" value="0xE148"/>
-
-  <!-- Verified Volcanic SOFT_RESET (0x0100) masks (32-bit halves) -->
-  <define name="SOFT_RESET_MASKFULL_LO" value="0x007bdeff"/>
-  <define name="SOFT_RESET_MASKFULL_HI" value="0x7fffffe0"/>
-  <define name="SOFT_RESET_INTERCONNECT_LO" value="0x00000800"/>
-  <define name="SOFT_RESET_INTERCONNECT_HI" value="0x00003840"/>
-  <define name="SOFT_RESET_JONES_CORE_LO" value="0x000080f2"/>
-  <define name="SOFT_RESET2_MASKFULL" value="0xffffffff"/>
-
-  <!-- Verified Linux drm/imagination client CR byte offsets -->
-  <define name="TE_AA_OFFSET" value="0x0C00"/>
-  <define name="TE_MTILE1_OFFSET" value="0x0C08"/>
-  <define name="TE_MTILE2_OFFSET" value="0x0C10"/>
-  <define name="TE_SCREEN_OFFSET" value="0x0C18"/>
-  <define name="PPP_SCREEN_OFFSET" value="0x0C98"/>
-  <define name="ISP_MTILE_SIZE_OFFSET" value="0x0F18"/>
-
+  <!-- [UPSTREAM-DRM] define CLK_CTRL0_OFFSET -->
+  <define name="CLK_CTRL0_OFFSET" value="0x0000" />
+  <!-- [UPSTREAM-DRM] define CORE_ID_OFFSET -->
+  <define name="CORE_ID_OFFSET" value="0x0020" />
+  <!-- [UPSTREAM-DRM] define SPU_ENABLE_OFFSET -->
+  <define name="SPU_ENABLE_OFFSET" value="0x0050" />
+  <!-- [UPSTREAM-DRM] define SOFT_RESET_OFFSET -->
+  <define name="SOFT_RESET_OFFSET" value="0x0100" />
+  <!-- [UPSTREAM-DRM] define SOFT_RESET2_OFFSET -->
+  <define name="SOFT_RESET2_OFFSET" value="0x0108" />
+  <!-- [UPSTREAM-DRM] define EVENT_STATUS_OFFSET -->
+  <define name="EVENT_STATUS_OFFSET" value="0x0130" />
+  <!-- [UPSTREAM-DRM] define SOFT_RESET_SPU_BANK0_OFFSET -->
+  <define name="SOFT_RESET_SPU_BANK0_OFFSET" value="0x0630" />
+  <!-- [UPSTREAM-DRM] define SOFT_RESET_SPU_BANK1_OFFSET -->
+  <define name="SOFT_RESET_SPU_BANK1_OFFSET" value="0x0640" />
+  <!-- [UPSTREAM-DRM] define SOFT_RESET_SPU_BANK2_OFFSET -->
+  <define name="SOFT_RESET_SPU_BANK2_OFFSET" value="0x0650" />
+  <!-- [UPSTREAM-DRM] define MTS_SCHEDULE_OFFSET -->
+  <define name="MTS_SCHEDULE_OFFSET" value="0x0B00" />
+  <!-- [UPSTREAM-DRM] define MTS_GARTEN_WRAPPER_CONFIG_OFFSET -->
+  <define name="MTS_GARTEN_WRAPPER_CONFIG_OFFSET" value="0x0B50" />
+  <!-- [UPSTREAM-DRM] define MTS_INTCTX_OFFSET -->
+  <define name="MTS_INTCTX_OFFSET" value="0x0B98" />
+  <!-- [UPSTREAM-DRM] define IRQ_OS0_EVENT_STATUS_OFFSET -->
+  <define name="IRQ_OS0_EVENT_STATUS_OFFSET" value="0x0BD0" />
+  <!-- [UPSTREAM-DRM] define IRQ_OS0_EVENT_CLEAR_OFFSET -->
+  <define name="IRQ_OS0_EVENT_CLEAR_OFFSET" value="0x0BE0" />
+  <!-- [UPSTREAM-DRM] define FWCORE_ADDR_REMAP_CONFIG0_OFFSET -->
+  <define name="FWCORE_ADDR_REMAP_CONFIG0_OFFSET" value="0x7020" />
+  <!-- [UPSTREAM-DRM] define FWCORE_BOOT_OFFSET -->
+  <define name="FWCORE_BOOT_OFFSET" value="0x70C0" />
+  <!-- [UPSTREAM-DRM] define JONES_IDLE_OFFSET -->
+  <define name="JONES_IDLE_OFFSET" value="0x8328" />
+  <!-- [UPSTREAM-DRM] define MMU_CBASE_MAPPING_CONTEXT_OFFSET -->
+  <define name="MMU_CBASE_MAPPING_CONTEXT_OFFSET" value="0xE140" />
+  <!-- [UPSTREAM-DRM] define MMU_CBASE_MAPPING_OFFSET -->
+  <define name="MMU_CBASE_MAPPING_OFFSET" value="0xE148" />
+  <!-- [UPSTREAM-DRM] define SOFT_RESET_MASKFULL_LO -->
+  <define name="SOFT_RESET_MASKFULL_LO" value="0x007bdeff" />
+  <!-- [UPSTREAM-DRM] define SOFT_RESET_MASKFULL_HI -->
+  <define name="SOFT_RESET_MASKFULL_HI" value="0x7fffffe0" />
+  <!-- [UPSTREAM-DRM] define SOFT_RESET_INTERCONNECT_LO -->
+  <define name="SOFT_RESET_INTERCONNECT_LO" value="0x00000800" />
+  <!-- [UPSTREAM-DRM] define SOFT_RESET_INTERCONNECT_HI -->
+  <define name="SOFT_RESET_INTERCONNECT_HI" value="0x00003840" />
+  <!-- [UPSTREAM-DRM] define SOFT_RESET_JONES_CORE_LO -->
+  <define name="SOFT_RESET_JONES_CORE_LO" value="0x000080f2" />
+  <!-- [UPSTREAM-DRM] define SOFT_RESET2_MASKFULL -->
+  <define name="SOFT_RESET2_MASKFULL" value="0xffffffff" />
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] define TE_AA_OFFSET -->
+  <define name="TE_AA_OFFSET" value="0x0C00" />
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] define TE_MTILE1_OFFSET -->
+  <define name="TE_MTILE1_OFFSET" value="0x0C08" />
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] define TE_MTILE2_OFFSET -->
+  <define name="TE_MTILE2_OFFSET" value="0x0C10" />
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] define TE_SCREEN_OFFSET -->
+  <define name="TE_SCREEN_OFFSET" value="0x0C18" />
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] define PPP_SCREEN_OFFSET -->
+  <define name="PPP_SCREEN_OFFSET" value="0x0C98" />
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] define ISP_MTILE_SIZE_OFFSET -->
+  <define name="ISP_MTILE_SIZE_OFFSET" value="0x0F18" />
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] enum CDM_ITEM_MODE -->
   <enum name="CDM_ITEM_MODE">
-    <value name="FORCE_LINEAR" value="0"/>
-    <value name="2D_MORTON"    value="1"/>
-    <value name="3D_MORTON"    value="2"/>
+    <value name="FORCE_LINEAR" value="0" />
+    <value name="2D_MORTON" value="1" />
+    <value name="3D_MORTON" value="2" />
   </enum>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] enum ISP_AA_MODE -->
   <enum name="ISP_AA_MODE">
-    <value name="1X" value="0"/>
-    <value name="2X" value="1"/>
-    <value name="4X" value="2"/>
-    <value name="8X" value="3"/>
+    <value name="1X" value="0" />
+    <value name="2X" value="1" />
+    <value name="4X" value="2" />
+    <value name="8X" value="3" />
   </enum>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] enum ISP_XTP_PIPE_WIDTH -->
   <enum name="ISP_XTP_PIPE_WIDTH">
-    <value name="UP_TO_2DW" value="0"/>
-    <value name="4DW"       value="1"/>
-    <value name="8DW"       value="2"/>
+    <value name="4DW" value="1" />
+    <value name="8DW" value="2" />
   </enum>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] enum ZLS_FORMAT -->
   <enum name="ZLS_FORMAT">
-    <value name="F32Z"  value="0"/>
-    <value name="D24S8" value="1"/>
-    <value name="U16"   value="2"/>
-    <value name="EXT"   value="3"/>
+    <value name="F32Z" value="0" />
+    <value name="D24S8" value="1" />
+    <value name="U16" value="2" />
+    <value name="EXT" value="3" />
   </enum>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] enum ZLS_RESOLVE_MODE -->
   <enum name="ZLS_RESOLVE_MODE">
-    <value name="NONE"       value="0"/>
-    <value name="MIN_SAMPLE0" value="1"/>
-    <value name="MAX"        value="2"/>
-    <value name="AVG"        value="3"/>
+    <value name="NONE" value="0" />
+    <value name="MIN_SAMPLE0" value="1" />
+    <value name="MAX" value="2" />
   </enum>
-
-  <!-- Volcanic PBVNC CORE_ID register (0x0020) -->
+  <!-- [UPSTREAM-DRM] struct CORE_ID -->
   <struct name="CORE_ID" length="2">
-    <field name="branch_id" start="48" end="63" type="uint"/>
-    <field name="version_id" start="32" end="47" type="uint"/>
-    <field name="number_of_scalable_units" start="16" end="31" type="uint"/>
-    <field name="config_id" start="0" end="15" type="uint"/>
+    <field name="branch_id" start="48" end="63" type="uint" />
+    <field name="version_id" start="32" end="47" type="uint" />
+    <field name="number_of_scalable_units" start="16" end="31" type="uint" />
+    <field name="config_id" start="0" end="15" type="uint" />
   </struct>
-
-  <!-- Volcanic multi-SPU enable mask (0x0050) -->
+  <!-- [UPSTREAM-DRM] struct SPU_ENABLE -->
   <struct name="SPU_ENABLE" length="1">
-    <field name="mask" start="0" end="1" type="uint"/>
+    <field name="mask" start="0" end="1" type="uint" />
   </struct>
-
-  <!-- Volcanic 64-bit SOFT_RESET (0x0100) & SOFT_RESET2 (0x0108) -->
+  <!-- [UPSTREAM-DRM] struct SOFT_RESET -->
   <struct name="SOFT_RESET" length="2">
-    <field name="garten_en" start="37" end="37" type="bool"/>
+    <field name="garten_en" start="37" end="37" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] struct SOFT_RESET2 -->
   <struct name="SOFT_RESET2" length="1">
-    <field name="mask" start="0" end="31" type="uint"/>
+    <field name="mask" start="0" end="31" type="uint" />
   </struct>
-
-  <!-- Volcanic OS0 IRQ status / clear (0x0BD0 / 0x0BE0) -->
+  <!-- [UPSTREAM-DRM] struct IRQ_OS0_EVENT_STATUS -->
   <struct name="IRQ_OS0_EVENT_STATUS" length="1">
-    <field name="source_en" start="0" end="0" type="bool"/>
+    <field name="source_en" start="0" end="0" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] struct IRQ_OS0_EVENT_CLEAR -->
   <struct name="IRQ_OS0_EVENT_CLEAR" length="1">
-    <field name="source_en" start="0" end="0" type="bool"/>
+    <field name="source_en" start="0" end="0" type="bool" />
   </struct>
-
-  <!-- Volcanic RISC-V FW wrapper boot register (0x70C0) -->
+  <!-- [UPSTREAM-DRM] struct FWCORE_BOOT -->
   <struct name="FWCORE_BOOT" length="1">
-    <field name="enable_en" start="0" end="0" type="bool"/>
+    <field name="enable_en" start="0" end="0" type="bool" />
   </struct>
-
-  <!-- Volcanic S7_TOP Jones idle status (0x8328) -->
+  <!-- [UPSTREAM-DRM] struct JONES_IDLE -->
   <struct name="JONES_IDLE" length="1">
-    <field name="maskfull" start="0" end="14" type="uint"/>
+    <field name="maskfull" start="0" end="14" type="uint" />
   </struct>
-
-  <!-- Volcanic MMUv4 40-bit catalogue base register (0xE148) -->
+  <!-- [UPSTREAM-DRM] struct MMU_CBASE_MAPPING -->
   <struct name="MMU_CBASE_MAPPING" length="1">
-    <field name="addr" start="0" end="27" shift="12" type="address"/>
+    <field name="addr" start="0" end="27" shift="12" type="address" />
   </struct>
-
-  <!-- Shared KMD-stream CDM / VDM / TPU address & PDS registers -->
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct VDM_CTRL_STREAM_BASE -->
   <struct name="VDM_CTRL_STREAM_BASE" length="2">
-    <field name="addr" start="2" end="39" shift="2" type="address"/>
+    <field name="addr" start="2" end="39" shift="2" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct VDM_CALL_STACK_POINTER -->
   <struct name="VDM_CALL_STACK_POINTER" length="2">
-    <field name="addr" start="3" end="39" shift="3" type="address"/>
+    <field name="addr" start="3" end="39" shift="3" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct VDM_CONTEXT_STATE_BASE -->
   <struct name="VDM_CONTEXT_STATE_BASE" length="2">
-    <field name="addr" start="4" end="39" shift="4" type="address"/>
+    <field name="addr" start="4" end="39" shift="4" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct CDM_CTRL_STREAM_BASE -->
   <struct name="CDM_CTRL_STREAM_BASE" length="2">
-    <field name="addr" start="2" end="39" shift="2" type="address"/>
+    <field name="addr" start="2" end="39" shift="2" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct CDM_CONTEXT_STATE_BASE -->
   <struct name="CDM_CONTEXT_STATE_BASE" length="2">
-    <field name="addr" start="4" end="39" shift="4" type="address"/>
+    <field name="addr" start="4" end="39" shift="4" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct CDM_CONTEXT_PDS0 -->
   <struct name="CDM_CONTEXT_PDS0" length="2">
-    <field name="data_addr" start="36" end="63" shift="4" type="address"/>
-    <field name="code_addr" start="4" end="31" shift="4" type="address"/>
+    <field name="data_addr" start="36" end="63" shift="4" type="address" />
+    <field name="code_addr" start="4" end="31" shift="4" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct CDM_CONTEXT_PDS1 -->
   <struct name="CDM_CONTEXT_PDS1" length="1">
-    <field name="pds_seq_dep" start="29" end="29" type="bool"/>
-    <field name="usc_seq_dep" start="28" end="28" type="bool"/>
-    <field name="target" start="27" end="27" type="bool"/>
-    <field name="unified_size" start="21" end="26" type="uint"/>
-    <field name="common_shared" start="20" end="20" type="bool"/>
+    <field name="pds_seq_dep" start="29" end="29" type="bool" />
+    <field name="usc_seq_dep" start="28" end="28" type="bool" />
+    <field name="target" start="27" end="27" type="bool" />
+    <field name="unified_size" start="21" end="26" type="uint" />
+    <field name="common_shared" start="20" end="20" type="bool" />
     <field name="common_size" start="11" end="19" type="uint">
-      <define name="UNIT_SIZE" value="64"/>
+      <define name="UNIT_SIZE" value="64" />
     </field>
-    <field name="temp_size" start="7" end="10" type="uint"/>
+    <field name="temp_size" start="7" end="10" type="uint" />
     <field name="data_size" start="1" end="6" type="uint">
-      <define name="UNIT_SIZE" value="16"/>
+      <define name="UNIT_SIZE" value="16" />
     </field>
-    <field name="fence" start="0" end="0" type="bool"/>
+    <field name="fence" start="0" end="0" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct CDM_TERMINATE_PDS -->
   <struct name="CDM_TERMINATE_PDS" length="2">
-    <field name="data_addr" start="36" end="63" shift="4" type="address"/>
-    <field name="code_addr" start="4" end="31" shift="4" type="address"/>
+    <field name="data_addr" start="36" end="63" shift="4" type="address" />
+    <field name="code_addr" start="4" end="31" shift="4" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct CDM_TERMINATE_PDS1 -->
   <struct name="CDM_TERMINATE_PDS1" length="1">
-    <field name="pds_seq_dep" start="29" end="29" type="bool"/>
-    <field name="usc_seq_dep" start="28" end="28" type="bool"/>
-    <field name="target" start="27" end="27" type="bool"/>
-    <field name="unified_size" start="21" end="26" type="uint"/>
-    <field name="common_shared" start="20" end="20" type="bool"/>
-    <field name="common_size" start="11" end="19" type="uint"/>
-    <field name="temp_size" start="7" end="10" type="uint"/>
-    <field name="data_size" start="1" end="6" type="uint"/>
-    <field name="fence" start="0" end="0" type="bool"/>
+    <field name="pds_seq_dep" start="29" end="29" type="bool" />
+    <field name="usc_seq_dep" start="28" end="28" type="bool" />
+    <field name="target" start="27" end="27" type="bool" />
+    <field name="unified_size" start="21" end="26" type="uint" />
+    <field name="common_shared" start="20" end="20" type="bool" />
+    <field name="common_size" start="11" end="19" type="uint" />
+    <field name="temp_size" start="7" end="10" type="uint" />
+    <field name="data_size" start="1" end="6" type="uint" />
+    <field name="fence" start="0" end="0" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct COMPUTE_CLUSTER -->
   <struct name="COMPUTE_CLUSTER" length="1">
-    <field name="mask" start="0" end="31" type="uint"/>
+    <field name="mask" start="0" end="31" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct CDM_ITEM -->
   <struct name="CDM_ITEM" length="1">
-    <field name="mode" start="0" end="1" type="CDM_ITEM_MODE"/>
+    <field name="mode" start="0" end="1" type="CDM_ITEM_MODE" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct TPU_BORDER_COLOUR_TABLE_PDM -->
   <struct name="TPU_BORDER_COLOUR_TABLE_PDM" length="2">
-    <field name="border_colour_table_address" start="0" end="37" shift="2" type="address"/>
+    <field name="border_colour_table_address" start="0" end="37" shift="2" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct TPU_BORDER_COLOUR_TABLE_VDM -->
   <struct name="TPU_BORDER_COLOUR_TABLE_VDM" length="2">
-    <field name="border_colour_table_address" start="0" end="37" shift="2" type="address"/>
+    <field name="border_colour_table_address" start="0" end="37" shift="2" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct TPU_BORDER_COLOUR_TABLE_CDM -->
   <struct name="TPU_BORDER_COLOUR_TABLE_CDM" length="2">
-    <field name="border_colour_table_address" start="0" end="37" shift="2" type="address"/>
+    <field name="border_colour_table_address" start="0" end="37" shift="2" type="address" />
   </struct>
-
-  <!-- Verified Linux drm/imagination client tiling / screen registers -->
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct TE_AA -->
   <struct name="TE_AA" length="1">
-    <field name="y2" start="3" end="3" type="bool"/>
-    <field name="y" start="2" end="2" type="bool"/>
-    <field name="x" start="1" end="1" type="bool"/>
-    <field name="x2" start="0" end="0" type="bool"/>
+    <field name="y2" start="3" end="3" type="bool" />
+    <field name="y" start="2" end="2" type="bool" />
+    <field name="x" start="1" end="1" type="bool" />
+    <field name="x2" start="0" end="0" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct TE_MTILE1 -->
   <struct name="TE_MTILE1" length="1">
-    <field name="x1" start="18" end="26" type="uint"/>
-    <field name="x2" start="9" end="17" type="uint"/>
-    <field name="x3" start="0" end="8" type="uint"/>
+    <field name="x1" start="18" end="26" type="uint" />
+    <field name="x2" start="9" end="17" type="uint" />
+    <field name="x3" start="0" end="8" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct TE_MTILE2 -->
   <struct name="TE_MTILE2" length="1">
-    <field name="y1" start="18" end="26" type="uint"/>
-    <field name="y2" start="9" end="17" type="uint"/>
-    <field name="y3" start="0" end="8" type="uint"/>
+    <field name="y1" start="18" end="26" type="uint" />
+    <field name="y2" start="9" end="17" type="uint" />
+    <field name="y3" start="0" end="8" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct TE_SCREEN -->
   <struct name="TE_SCREEN" length="1">
-    <field name="ymax" start="12" end="20" type="uint"/>
-    <field name="xmax" start="0" end="8" type="uint"/>
+    <field name="ymax" start="12" end="20" type="uint" />
+    <field name="xmax" start="0" end="8" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct PPP_SCREEN -->
   <struct name="PPP_SCREEN" length="1">
-    <field name="pixymax" start="16" end="30" type="uint"/>
-    <field name="pixxmax" start="0" end="14" type="uint"/>
+    <field name="pixymax" start="16" end="30" type="uint" />
+    <field name="pixxmax" start="0" end="14" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct ISP_MTILE_SIZE -->
   <struct name="ISP_MTILE_SIZE" length="1">
-    <field name="x" start="16" end="25" type="uint"/>
-    <field name="y" start="0" end="9" type="uint"/>
+    <field name="x" start="16" end="25" type="uint" />
+    <field name="y" start="0" end="9" type="uint" />
   </struct>
-
-  <!-- Volcanic S7_TOP ISP & multi-word ZLS v2 registers -->
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct ISP_CTL -->
   <struct name="ISP_CTL" length="1">
-    <field name="tiles_in_flight_pipe_ctl" start="16" end="31" type="uint"/>
-    <field name="upass_and_mode_ctl" start="0" end="15" type="uint"/>
+    <field name="tiles_in_flight_pipe_ctl" start="16" end="31" type="uint" />
+    <field name="upass_and_mode_ctl" start="0" end="15" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct ISP_XTP_PIPE_ENABLE -->
   <struct name="ISP_XTP_PIPE_ENABLE" length="1">
-    <field name="pipe_width_mode" start="0" end="1" type="ISP_XTP_PIPE_WIDTH"/>
+    <field name="pipe_width_mode" start="0" end="1" type="ISP_XTP_PIPE_WIDTH" />
   </struct>
-
-  <struct name="ISP_XTP_PIPE_AUX" length="1">
-    <field name="xtp_base_cfg" start="0" end="22" type="uint"/>
-  </struct>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct ISP_AA -->
   <struct name="ISP_AA" length="1">
-    <field name="mode" start="0" end="1" type="ISP_AA_MODE"/>
+    <field name="mode" start="0" end="1" type="ISP_AA_MODE" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct ISP_ZLSCTL -->
   <struct name="ISP_ZLSCTL" length="1">
-    <field name="s_resolve_mode" start="24" end="25" type="ZLS_RESOLVE_MODE"/>
-    <field name="s_fbc_or_flush" start="23" end="23" type="bool"/>
-    <field name="z_fbc_or_flush" start="22" end="22" type="bool"/>
-    <field name="z_resolve_mode" start="19" end="20" type="ZLS_RESOLVE_MODE"/>
-    <field name="zformat" start="17" end="18" type="ZLS_FORMAT"/>
-    <field name="zstoreen" start="13" end="13" type="bool"/>
-    <field name="sstoreen" start="12" end="12" type="bool"/>
-    <field name="zloaden" start="9" end="9" type="bool"/>
-    <field name="sloaden" start="8" end="8" type="bool"/>
+    <field name="s_resolve_mode" start="24" end="25" type="ZLS_RESOLVE_MODE" />
+    <field name="s_fbc_or_flush" start="23" end="23" type="bool" />
+    <field name="z_fbc_or_flush" start="22" end="22" type="bool" />
+    <field name="z_resolve_mode" start="19" end="20" type="ZLS_RESOLVE_MODE" />
+    <field name="zformat" start="17" end="18" type="ZLS_FORMAT" />
+    <field name="zstoreen" start="13" end="13" type="bool" />
+    <field name="sstoreen" start="12" end="12" type="bool" />
+    <field name="zloaden" start="9" end="9" type="bool" />
+    <field name="sloaden" start="8" end="8" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct ZLS_WORD0 -->
   <struct name="ZLS_WORD0" length="2">
-    <field name="size_y_log2" start="29" end="33" type="uint"/>
-    <field name="size_x_log2" start="24" end="28" type="uint"/>
-    <field name="twiddled" start="22" end="22" type="bool"/>
-    <field name="fbcdc_enable" start="3" end="3" type="bool"/>
+    <field name="size_y_log2" start="29" end="33" type="uint" />
+    <field name="size_x_log2" start="24" end="28" type="uint" />
+    <field name="twiddled" start="22" end="22" type="bool" />
+    <field name="fbcdc_enable" start="3" end="3" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct ZLS_WORD1 -->
   <struct name="ZLS_WORD1" length="2">
-    <field name="min_x" start="48" end="63" type="uint"/>
-    <field name="max_x_m1" start="32" end="47" type="uint"/>
-    <field name="min_y" start="16" end="31" type="uint"/>
-    <field name="max_y_m1" start="0" end="15" type="uint"/>
+    <field name="min_x" start="48" end="63" type="uint" />
+    <field name="max_x_m1" start="32" end="47" type="uint" />
+    <field name="min_y" start="16" end="31" type="uint" />
+    <field name="max_y_m1" start="0" end="15" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct ZLS_WORD2 -->
   <struct name="ZLS_WORD2" length="2">
     <field name="stride_m1" start="32" end="47" type="uint">
       <doc>Linear ZLS row stride minus 1 in pixels; hardware quantizes up to an 8-pixel multiple.</doc>
     </field>
   </struct>
-
-  <!-- Shared drm/imagination KMD GEOM/FRAG stream CR bitfield definitions -->
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct PPP_CTRL -->
   <struct name="PPP_CTRL" length="1">
-    <field name="fixed_point_format" start="9" end="9" type="uint"/>
-    <field name="wclampen" start="1" end="1" type="bool"/>
-    <field name="opengl" start="0" end="0" type="bool"/>
+    <field name="fixed_point_format" start="9" end="9" type="uint" />
+    <field name="wclampen" start="1" end="1" type="bool" />
+    <field name="opengl" start="0" end="0" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct TE_PSG -->
   <struct name="TE_PSG" length="1">
-    <field name="zonlyrender" start="18" end="18" type="bool"/>
-    <field name="completeonterminate" start="17" end="17" type="bool"/>
-    <field name="forcenewstate" start="13" end="13" type="bool"/>
+    <field name="zonlyrender" start="18" end="18" type="bool" />
+    <field name="completeonterminate" start="17" end="17" type="bool" />
+    <field name="forcenewstate" start="13" end="13" type="bool" />
     <field name="region_stride" start="0" end="10" type="uint">
-      <define name="UNIT_SIZE" value="4096"/>
+      <define name="UNIT_SIZE" value="4096" />
     </field>
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct ISP_SCISSOR_BASE -->
   <struct name="ISP_SCISSOR_BASE" length="2">
-    <field name="addr" start="2" end="39" shift="2" type="address"/>
+    <field name="addr" start="2" end="39" shift="2" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct ISP_DBIAS_BASE -->
   <struct name="ISP_DBIAS_BASE" length="2">
-    <field name="addr" start="2" end="39" shift="2" type="address"/>
+    <field name="addr" start="2" end="39" shift="2" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct ISP_OCLQRY_BASE -->
   <struct name="ISP_OCLQRY_BASE" length="2">
-    <field name="addr" start="4" end="39" shift="4" type="address"/>
+    <field name="addr" start="4" end="39" shift="4" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct ISP_ZLOAD_BASE -->
   <struct name="ISP_ZLOAD_BASE" length="2">
-    <field name="addr" start="4" end="47" shift="4" type="address"/>
+    <field name="addr" start="4" end="47" shift="4" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct ISP_STENCIL_LOAD_BASE -->
   <struct name="ISP_STENCIL_LOAD_BASE" length="2">
-    <field name="addr" start="4" end="47" shift="4" type="address"/>
-    <field name="enable" start="0" end="0" type="bool"/>
+    <field name="addr" start="4" end="47" shift="4" type="address" />
+    <field name="enable" start="0" end="0" type="bool" />
   </struct>
-
+  <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct USC_PIXEL_OUTPUT_CTRL -->
   <struct name="USC_PIXEL_OUTPUT_CTRL" length="1">
-    <field name="partition_mask" start="3" end="20" type="uint"/>
-    <field name="enable_4th_partition" start="2" end="2" type="bool"/>
-    <field name="width" start="0" end="1" type="uint"/>
+    <field name="partition_mask" start="3" end="20" type="uint" />
+    <field name="enable_4th_partition" start="2" end="2" type="bool" />
+    <field name="width" start="0" end="1" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct ISP_BGOBJDEPTH -->
   <struct name="ISP_BGOBJDEPTH" length="1">
-    <field name="value" start="0" end="31" type="uint"/>
+    <field name="value" start="0" end="31" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct ISP_BGOBJVALS -->
   <struct name="ISP_BGOBJVALS" length="1">
-    <field name="enablebgtag" start="9" end="9" type="bool"/>
-    <field name="mask" start="8" end="8" type="bool"/>
-    <field name="stencil" start="0" end="7" type="uint"/>
+    <field name="enablebgtag" start="9" end="9" type="bool" />
+    <field name="mask" start="8" end="8" type="bool" />
+    <field name="stencil" start="0" end="7" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct EVENT_PIXEL_PDS_INFO -->
   <struct name="EVENT_PIXEL_PDS_INFO" length="1">
     <field name="usc_sr_size" start="9" end="14" type="uint">
-      <define name="UNIT_SIZE" value="16"/>
+      <define name="UNIT_SIZE" value="16" />
     </field>
     <field name="temp_stride" start="5" end="8" type="uint">
-      <define name="UNIT_SIZE" value="4"/>
+      <define name="UNIT_SIZE" value="4" />
     </field>
     <field name="const_size" start="0" end="4" type="uint">
-      <define name="UNIT_SIZE" value="4"/>
+      <define name="UNIT_SIZE" value="4" />
     </field>
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] [V-HW:hw_csb_render_compute] struct EVENT_PIXEL_PDS_DATA -->
   <struct name="EVENT_PIXEL_PDS_DATA" length="1">
-    <field name="addr" start="4" end="31" shift="4" type="address"/>
+    <field name="addr" start="4" end="31" shift="4" type="address" />
   </struct>
-
 </csbgen>

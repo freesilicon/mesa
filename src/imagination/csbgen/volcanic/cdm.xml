@@ -7,110 +7,101 @@ SPDX-License-Identifier: MIT
 -->
 
 <csbgen name="VOLCANIC" prefix="CDMCTRL">
-
-  <define name="GUARD_SIZE_DEFAULT" value="64"/>
-
+  <!-- [UPSTREAM-ROGUE] define GUARD_SIZE_DEFAULT -->
+  <define name="GUARD_SIZE_DEFAULT" value="64" />
+  <!-- [V-HW:hw_csb_render_compute] enum BLOCK_TYPE -->
   <enum name="BLOCK_TYPE">
-    <value name="COMPUTE_KERNEL"     value="0"/>
-    <value name="STREAM_LINK"        value="1"/>
-    <value name="STREAM_TERMINATE"   value="2"/>
-    <value name="COMPUTE_KERNEL_EXT" value="3"/>
+    <value name="COMPUTE_KERNEL" value="0" />
+    <value name="STREAM_LINK" value="1" />
+    <value name="STREAM_TERMINATE" value="2" />
+    <value name="COMPUTE_KERNEL_EXT" value="3" />
   </enum>
-
+  <!-- [UPSTREAM-ROGUE] enum USC_TARGET -->
   <enum name="USC_TARGET">
-    <value name="ALL" value="0"/>
-    <value name="ANY" value="1"/>
+    <value name="ALL" value="0" />
+    <value name="ANY" value="1" />
   </enum>
-
+  <!-- [UPSTREAM-ROGUE] enum SD_TYPE -->
   <enum name="SD_TYPE">
-    <value name="NONE" value="0"/>
-    <value name="PDS"  value="1"/>
-    <value name="USC"  value="2"/>
+    <value name="NONE" value="0" />
+    <value name="PDS" value="1" />
+    <value name="USC" value="2" />
   </enum>
-
+  <!-- [V-HW:hw_csb_render_compute] struct KERNEL0 -->
   <struct name="KERNEL0" length="1">
-    <field name="block_type" start="30" end="31" type="BLOCK_TYPE" default="COMPUTE_KERNEL"/>
-    <field name="indirect_present" start="29" end="29" type="bool"/>
-    <field name="event_object_present" start="28" end="28" type="bool"/>
-    <field name="pds_seq_dep" start="27" end="27" type="bool"/>
-    <field name="wg_mode" start="20" end="21" type="uint"/>
-
-    <field name="usc_unified_size" start="12" end="19" type="uint"/>
-    <field name="pds_temp_size" start="7" end="11" type="uint"/>
-    <field name="pds_data_size" start="1" end="6" type="uint"/>
-
-    <field name="usc_target" start="0" end="0" type="USC_TARGET"/>
+    <field name="block_type" start="30" end="31" type="BLOCK_TYPE" default="COMPUTE_KERNEL" />
+    <field name="indirect_present" start="29" end="29" type="bool" />
+    <field name="event_object_present" start="28" end="28" type="bool" />
+    <field name="pds_seq_dep" start="27" end="27" type="bool" />
+    <field name="wg_mode" start="20" end="21" type="uint" />
+    <field name="usc_unified_size" start="12" end="19" type="uint" />
+    <field name="pds_temp_size" start="7" end="11" type="uint" />
+    <field name="pds_data_size" start="1" end="6" type="uint" />
+    <field name="usc_target" start="0" end="0" type="USC_TARGET" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] struct KERNEL1 -->
   <struct name="KERNEL1" length="1">
-    <field name="data_addr" start="4" end="31" shift="4" type="address"/>
-    <field name="sd_type" start="2" end="3" type="SD_TYPE"/>
-    <field name="usc_common_shared" start="1" end="1" type="bool"/>
+    <field name="data_addr" start="4" end="31" shift="4" type="address" />
+    <field name="sd_type" start="2" end="3" type="SD_TYPE" />
+    <field name="usc_common_shared" start="1" end="1" type="bool" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct KERNEL2 -->
   <struct name="KERNEL2" length="1">
-    <field name="code_addr" start="4" end="31" shift="4" type="address"/>
+    <field name="code_addr" start="4" end="31" shift="4" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] struct KERNEL3 -->
   <struct name="KERNEL3" length="1">
-    <field name="workgroup_x" start="0" end="31" type="uint"/>
+    <field name="workgroup_x" start="0" end="31" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] struct KERNEL4 -->
   <struct name="KERNEL4" length="1">
-    <field name="workgroup_y" start="0" end="31" type="uint"/>
+    <field name="workgroup_y" start="0" end="31" type="uint" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] struct KERNEL5 -->
   <struct name="KERNEL5" length="1">
-    <field name="workgroup_z" start="0" end="31" type="uint"/>
+    <field name="workgroup_z" start="0" end="31" type="uint" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct KERNEL6 -->
   <struct name="KERNEL6" length="1">
-    <field name="indirect_addrmsb" start="0" end="15" shift="32" type="address"/>
+    <field name="indirect_addrmsb" start="0" end="15" shift="32" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] struct KERNEL7 -->
   <struct name="KERNEL7" length="1">
-    <field name="indirect_addrlsb" start="2" end="31" shift="2" type="address"/>
+    <field name="indirect_addrlsb" start="2" end="31" shift="2" type="address" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct KERNEL8 -->
   <struct name="KERNEL8" length="1">
     <field name="max_instances" start="25" end="31" type="uint">
-      <define name="MAX_SIZE" value="127"/>
+      <define name="MAX_SIZE" value="127" />
     </field>
-    <field name="event_type" start="11" end="12" type="uint"/>
+    <field name="event_type" start="11" end="12" type="uint" />
     <field name="usc_common_size" start="0" end="10" type="uint">
-      <define name="UNIT_SIZE" value="16"/>
+      <define name="UNIT_SIZE" value="16" />
     </field>
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct KERNEL9 -->
   <struct name="KERNEL9" length="1">
-    <field name="workgroup_size_x" start="20" end="29" type="uint"/>
-    <field name="workgroup_size_y" start="10" end="19" type="uint"/>
-    <field name="workgroup_size_z" start="0" end="9" type="uint"/>
+    <field name="workgroup_size_x" start="20" end="29" type="uint" />
+    <field name="workgroup_size_y" start="10" end="19" type="uint" />
+    <field name="workgroup_size_z" start="0" end="9" type="uint" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct KERNEL10 -->
   <struct name="KERNEL10" length="1">
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct KERNEL11 -->
   <struct name="KERNEL11" length="1">
   </struct>
-
-  <struct name="KERNEL12" length="1">
-  </struct>
-
-  <struct name="KERNEL13" length="1">
-  </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct STREAM_LINK0 -->
   <struct name="STREAM_LINK0" length="1">
-    <field name="block_type" start="30" end="31" type="BLOCK_TYPE" default="STREAM_LINK"/>
-    <field name="link_addrmsb" start="0" end="15" shift="32"  type="address"/>
+    <field name="block_type" start="30" end="31" type="BLOCK_TYPE" default="STREAM_LINK" />
+    <field name="link_addrmsb" start="0" end="15" shift="32" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] struct STREAM_LINK1 -->
   <struct name="STREAM_LINK1" length="1">
-    <field name="link_addrlsb" start="2" end="31" shift="2" type="address"/>
+    <field name="link_addrlsb" start="2" end="31" shift="2" type="address" />
   </struct>
-
+  <!-- [UPSTREAM-ROGUE] struct STREAM_TERMINATE -->
   <struct name="STREAM_TERMINATE" length="1">
-    <field name="block_type" start="30" end="31" type="BLOCK_TYPE" default="STREAM_TERMINATE"/>
+    <field name="block_type" start="30" end="31" type="BLOCK_TYPE" default="STREAM_TERMINATE" />
   </struct>
-
 </csbgen>

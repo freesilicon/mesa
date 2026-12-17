@@ -14,216 +14,185 @@ On Volcanic, Rogue's 32-bit VDMCTRL stream is replaced by two-level 64-bit
 QWORD DCE streams: a resident Handle Buffer pointing to 8-byte-aligned
 component streams whose QWORD0[63:56] carries an 8-bit DCE opcode.
 -->
+
 <csbgen name="VOLCANIC" prefix="DCE">
-
-  <!-- DCE QWORD0[63:56] opcodes -->
+  <!-- [V-HW:hw_csb_render_compute] enum OPCODE -->
   <enum name="OPCODE">
-    <value name="PPP_STATE_UPDATE"    value="0x01"/>
-    <value name="TESS_DDM_CONFIG"     value="0x03"/>
-    <value name="SHADER_STATE_UPDATE" value="0x04"/>
-    <value name="PREDICATE_WRAPPER"   value="0x05"/>
-    <value name="DRAW_COMMAND"        value="0x06"/>
-    <value name="DEPTH_BIAS_UPDATE"   value="0x07"/>
-    <value name="SAMPLE_MASK_UPDATE"  value="0x08"/>
-    <value name="SCISSOR_ARRAY"       value="0x09"/>
-    <value name="SCISSOR_DBIAS_EMIT"  value="0x0a"/>
-    <value name="BARRIER"             value="0x0c"/>
+    <value name="PPP_STATE_UPDATE" value="0x01" />
+    <value name="SHADER_STATE_UPDATE" value="0x04" />
+    <value name="DRAW_COMMAND" value="0x06" />
+    <value name="DEPTH_BIAS_UPDATE" value="0x07" />
+    <value name="SAMPLE_MASK_UPDATE" value="0x08" />
+    <value name="SCISSOR_ARRAY" value="0x09" />
+    <value name="SCISSOR_DBIAS_EMIT" value="0x0a" />
+    <value name="BARRIER" value="0x0c" />
   </enum>
-
+  <!-- [V-HW:hw_csb_render_compute] enum SHADER_STAGE -->
   <enum name="SHADER_STAGE">
-    <value name="VERTEX"        value="0"/>
-    <value name="HULL"          value="1"/>
-    <value name="DOMAIN"        value="2"/>
-    <value name="GEOMETRY"      value="3"/>
-    <value name="DDM_SECONDARY" value="4"/>
+    <value name="VERTEX" value="0" />
+    <value name="DOMAIN" value="2" />
+    <value name="GEOMETRY" value="3" />
+    <value name="DDM_SECONDARY" value="4" />
   </enum>
-
+  <!-- [V-HW:hw_csb_render_compute] enum FLATSHADE_CTRL -->
   <enum name="FLATSHADE_CTRL">
-    <value name="DEFAULT" value="0"/>
-    <value name="FIRST"   value="1"/>
-    <value name="LAST"    value="2"/>
+    <value name="DEFAULT" value="0" />
+    <value name="FIRST" value="1" />
+    <value name="LAST" value="2" />
   </enum>
-
+  <!-- [V-HW:hw_csb_render_compute] enum PRIM_TOPOLOGY -->
   <enum name="PRIM_TOPOLOGY">
-    <value name="POINT_LIST"                   value="0"/>
-    <value name="LINE_LIST"                    value="1"/>
-    <value name="LINE_STRIP"                   value="2"/>
-    <value name="TRIANGLE_LIST"                value="4"/>
-    <value name="TRIANGLE_STRIP"               value="5"/>
-    <value name="TRIANGLE_FAN"                 value="6"/>
-    <value name="PATCH_LIST"                   value="7"/>
-    <value name="LINE_LIST_WITH_ADJACENCY"     value="9"/>
-    <value name="LINE_STRIP_WITH_ADJACENCY"    value="10"/>
-    <value name="TRIANGLE_LIST_WITH_ADJACENCY" value="12"/>
-    <value name="TRIANGLE_STRIP_WITH_ADJACENCY" value="13"/>
+    <value name="POINT_LIST" value="0" />
+    <value name="LINE_LIST" value="1" />
+    <value name="LINE_STRIP" value="2" />
+    <value name="TRIANGLE_LIST" value="4" />
+    <value name="TRIANGLE_STRIP" value="5" />
+    <value name="TRIANGLE_FAN" value="6" />
+    <value name="PATCH_LIST" value="7" />
+    <value name="LINE_LIST_WITH_ADJACENCY" value="9" />
+    <value name="LINE_STRIP_WITH_ADJACENCY" value="10" />
+    <value name="TRIANGLE_LIST_WITH_ADJACENCY" value="12" />
+    <value name="TRIANGLE_STRIP_WITH_ADJACENCY" value="13" />
   </enum>
-
+  <!-- [V-HW:hw_csb_render_compute] enum SCISSOR_TABLE -->
   <enum name="SCISSOR_TABLE">
-    <value name="USER"          value="0"/>
-    <value name="VIEWPORT_CLIP" value="1"/>
+    <value name="USER" value="0" />
+    <value name="VIEWPORT_CLIP" value="1" />
   </enum>
-
+  <!-- [V-HW:hw_csb_render_compute] enum INDEX_TYPE -->
   <enum name="INDEX_TYPE">
-    <value name="UINT16" value="0"/>
-    <value name="UINT32" value="1"/>
-    <value name="UINT8"  value="2"/>
+    <value name="UINT16" value="0" />
+    <value name="UINT32" value="1" />
+    <value name="UINT8" value="2" />
   </enum>
-
-  <!-- Handle Buffer & Residency Descriptors -->
+  <!-- [V-HW:hw_csb_render_compute] struct HANDLE_ENTRY -->
   <struct name="HANDLE_ENTRY" length="2">
-    <field name="qword_count" start="32" end="63" type="uint"/>
-    <field name="stream_addr" start="0" end="31" shift="3" type="address"/>
+    <field name="qword_count" start="32" end="63" type="uint" />
+    <field name="stream_addr" start="0" end="31" shift="3" type="address" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct RESIDENT_DESC0 -->
   <struct name="RESIDENT_DESC0" length="2">
-    <field name="resident_enable" start="45" end="45" type="bool" default="1"/>
-    <field name="handle_buf_addr" start="0" end="36" shift="3" type="address"/>
+    <field name="resident_enable" start="45" end="45" type="bool" default="1" />
+    <field name="handle_buf_addr" start="0" end="36" shift="3" type="address" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct RESIDENT_DESC1 -->
   <struct name="RESIDENT_DESC1" length="2">
-    <field name="desc_valid" start="48" end="48" type="bool" default="1"/>
-    <field name="desc_addr" start="3" end="39" shift="3" type="address"/>
+    <field name="desc_valid" start="48" end="48" type="bool" default="1" />
+    <field name="desc_addr" start="3" end="39" shift="3" type="address" />
   </struct>
-
-  <!-- 0x01: PPP State Update (also used for stream terminate with word_count=3) -->
+  <!-- [V-HW:hw_csb_render_compute] struct PPP_STATE_UPDATE -->
   <struct name="PPP_STATE_UPDATE" length="2">
-    <field name="opcode" start="56" end="63" type="OPCODE" default="PPP_STATE_UPDATE"/>
-    <field name="word_count" start="46" end="55" type="uint"/>
-    <field name="addr" start="0" end="45" shift="2" type="address"/>
+    <field name="opcode" start="56" end="63" type="OPCODE" default="PPP_STATE_UPDATE" />
+    <field name="word_count" start="46" end="55" type="uint" />
+    <field name="addr" start="0" end="45" shift="2" type="address" />
   </struct>
-
-  <!-- 0x03: Tessellation / DDM Configuration -->
-  <struct name="TESS_DDM_CONFIG" length="2">
-    <field name="opcode" start="56" end="63" type="OPCODE" default="TESS_DDM_CONFIG"/>
-    <field name="tess_mode" start="0" end="5" type="uint"/>
-  </struct>
-
-  <!-- 0x04: Shader State Update (3 QWORDs) -->
+  <!-- [V-HW:hw_csb_render_compute] struct SHADER_STATE0 -->
   <struct name="SHADER_STATE0" length="2">
-    <field name="opcode" start="56" end="63" type="OPCODE" default="SHADER_STATE_UPDATE"/>
-    <field name="stage" start="53" end="55" type="SHADER_STAGE"/>
-    <field name="sync_or_pred_flags" start="51" end="52" type="uint"/>
-    <field name="stage_aux_flag" start="50" end="50" type="bool"/>
-    <field name="present" start="49" end="49" type="bool"/>
-    <field name="max_instances_m1" start="41" end="48" type="uint"/>
-    <field name="prim_id_enable" start="39" end="39" type="bool"/>
-    <field name="flatshade_ctrl" start="37" end="38" type="FLATSHADE_CTRL"/>
-    <field name="vertex_output_stride" start="27" end="36" type="uint"/>
-    <field name="output_size" start="19" end="26" type="uint"/>
-    <field name="input_size_m1" start="14" end="18" type="uint"/>
-    <field name="cam_vertex_count" start="7" end="13" type="uint"/>
-    <field name="cam_size" start="0" end="6" type="uint"/>
+    <field name="opcode" start="56" end="63" type="OPCODE" default="SHADER_STATE_UPDATE" />
+    <field name="stage" start="53" end="55" type="SHADER_STAGE" />
+    <field name="sync_or_pred_flags" start="51" end="52" type="uint" />
+    <field name="stage_aux_flag" start="50" end="50" type="bool" />
+    <field name="present" start="49" end="49" type="bool" />
+    <field name="max_instances_m1" start="41" end="48" type="uint" />
+    <field name="prim_id_enable" start="39" end="39" type="bool" />
+    <field name="flatshade_ctrl" start="37" end="38" type="FLATSHADE_CTRL" />
+    <field name="vertex_output_stride" start="27" end="36" type="uint" />
+    <field name="output_size" start="19" end="26" type="uint" />
+    <field name="input_size_m1" start="14" end="18" type="uint" />
+    <field name="cam_vertex_count" start="7" end="13" type="uint" />
+    <field name="cam_size" start="0" end="6" type="uint" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct SHADER_STATE1 -->
   <struct name="SHADER_STATE1" length="2">
-    <field name="usc_unified_size" start="54" end="60" type="uint"/>
+    <field name="usc_unified_size" start="54" end="60" type="uint" />
     <field name="usc_common_size" start="48" end="53" type="uint">
-      <define name="UNIT_SIZE" value="64"/>
+      <define name="UNIT_SIZE" value="64" />
     </field>
     <field name="local_mem_alloc" start="39" end="47" type="uint">
-      <define name="UNIT_SIZE" value="8192"/>
+      <define name="UNIT_SIZE" value="8192" />
     </field>
     <field name="pds_data_size" start="33" end="38" type="uint">
-      <define name="UNIT_SIZE" value="16"/>
+      <define name="UNIT_SIZE" value="16" />
     </field>
     <field name="pds_temp_size" start="28" end="32" type="uint">
-      <define name="UNIT_SIZE" value="8"/>
+      <define name="UNIT_SIZE" value="8" />
     </field>
-    <field name="pds_code_addr" start="0" end="27" shift="4" type="address"/>
+    <field name="pds_code_addr" start="0" end="27" shift="4" type="address" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct SHADER_STATE2 -->
   <struct name="SHADER_STATE2" length="2">
-    <field name="pds_data_addr" start="4" end="31" shift="4" type="address"/>
+    <field name="pds_data_addr" start="4" end="31" shift="4" type="address" />
   </struct>
-
-  <!-- 0x05: Conditional Rendering Predicate Wrapper (2 QWORD header) -->
-  <struct name="PREDICATE0" length="2">
-    <field name="opcode" start="56" end="63" type="OPCODE" default="PREDICATE_WRAPPER"/>
-    <field name="cond_word_count" start="46" end="55" type="uint"/>
-    <field name="cond_addr" start="0" end="45" shift="2" type="address"/>
-  </struct>
-
-  <struct name="PREDICATE1" length="2">
-    <field name="wrapped_qword_count" start="32" end="63" type="uint"/>
-    <field name="flags" start="0" end="31" type="uint"/>
-  </struct>
-
-  <!-- 0x06: Draw Command (3 to 5 QWORDs) -->
+  <!-- [V-HW:hw_csb_render_compute] struct DRAW0 -->
   <struct name="DRAW0" length="2">
-    <field name="opcode" start="56" end="63" type="OPCODE" default="DRAW_COMMAND"/>
-    <field name="cut_index" start="24" end="55" type="uint"/>
-    <field name="cut_index_enable" start="23" end="23" type="bool"/>
-    <field name="primitive_topology" start="19" end="22" type="PRIM_TOPOLOGY"/>
-    <field name="patch_count_m1" start="14" end="18" type="uint"/>
-    <field name="tess_enable" start="13" end="13" type="bool"/>
-    <field name="gs_enable" start="12" end="12" type="bool"/>
-    <field name="aux_geom_flag" start="8" end="8" type="bool"/>
-    <field name="degen_cull_enable" start="7" end="7" type="bool"/>
-    <field name="indirect_count_present" start="1" end="1" type="bool"/>
-    <field name="multi_draw_present" start="0" end="0" type="bool"/>
+    <field name="opcode" start="56" end="63" type="OPCODE" default="DRAW_COMMAND" />
+    <field name="cut_index" start="24" end="55" type="uint" />
+    <field name="cut_index_enable" start="23" end="23" type="bool" />
+    <field name="primitive_topology" start="19" end="22" type="PRIM_TOPOLOGY" />
+    <field name="patch_count_m1" start="14" end="18" type="uint" />
+    <field name="tess_enable" start="13" end="13" type="bool" />
+    <field name="gs_enable" start="12" end="12" type="bool" />
+    <field name="aux_geom_flag" start="8" end="8" type="bool" />
+    <field name="degen_cull_enable" start="7" end="7" type="bool" />
+    <field name="indirect_count_present" start="1" end="1" type="bool" />
+    <field name="multi_draw_present" start="0" end="0" type="bool" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct DRAW1 -->
   <struct name="DRAW1" length="2">
-    <field name="arg_desc_count" start="55" end="57" type="uint"/>
-    <field name="arg_desc_addr" start="0" end="36" shift="3" type="address"/>
+    <field name="arg_desc_count" start="55" end="57" type="uint" />
+    <field name="arg_desc_addr" start="0" end="36" shift="3" type="address" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct DRAW2 -->
   <struct name="DRAW2" length="2">
-    <field name="split_count" start="48" end="55" type="uint"/>
-    <field name="draw_data_addr" start="0" end="45" shift="2" type="address"/>
+    <field name="split_count" start="48" end="55" type="uint" />
+    <field name="draw_data_addr" start="0" end="45" shift="2" type="address" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct DRAW3 -->
   <struct name="DRAW3" length="2">
-    <field name="indirect_count_addr" start="0" end="45" shift="2" type="address"/>
+    <field name="indirect_count_addr" start="0" end="45" shift="2" type="address" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct DRAW4 -->
   <struct name="DRAW4" length="2">
-    <field name="draw_stride_dwords" start="34" end="63" type="uint"/>
-    <field name="max_draw_count" start="0" end="31" type="uint"/>
+    <field name="draw_stride_dwords" start="34" end="63" type="uint" />
+    <field name="max_draw_count" start="0" end="31" type="uint" />
   </struct>
-
-  <!-- 0x07: Inline Depth Bias Update (2 QWORDs) -->
+  <!-- [V-HW:hw_csb_render_compute] struct DEPTH_BIAS0 -->
   <struct name="DEPTH_BIAS0" length="2">
-    <field name="opcode" start="56" end="63" type="OPCODE" default="DEPTH_BIAS_UPDATE"/>
-    <field name="constant_factor" start="0" end="31" type="float"/>
+    <field name="opcode" start="56" end="63" type="OPCODE" default="DEPTH_BIAS_UPDATE" />
+    <field name="constant_factor" start="0" end="31" type="float" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct DEPTH_BIAS1 -->
   <struct name="DEPTH_BIAS1" length="2">
-    <field name="clamp" start="32" end="63" type="float"/>
-    <field name="slope_factor" start="0" end="31" type="float"/>
+    <field name="clamp" start="32" end="63" type="float" />
+    <field name="slope_factor" start="0" end="31" type="float" />
   </struct>
-
-  <!-- 0x08: Inline Sample Mask Update (1 QWORD) -->
+  <!-- [V-HW:hw_csb_render_compute] struct SAMPLE_MASK -->
   <struct name="SAMPLE_MASK" length="2">
-    <field name="opcode" start="56" end="63" type="OPCODE" default="SAMPLE_MASK_UPDATE"/>
-    <field name="sample_mask" start="0" end="31" type="uint"/>
+    <field name="opcode" start="56" end="63" type="OPCODE" default="SAMPLE_MASK_UPDATE" />
+    <field name="sample_mask" start="0" end="31" type="uint" />
   </struct>
-
-  <!-- 0x09: Inline Scissor Array Update (1 + count QWORDs) -->
+  <!-- [V-HW:hw_csb_render_compute] struct SCISSOR_HDR -->
   <struct name="SCISSOR_HDR" length="2">
-    <field name="opcode" start="56" end="63" type="OPCODE" default="SCISSOR_ARRAY"/>
-    <field name="count_m1" start="4" end="7" type="uint"/>
-    <field name="table_select" start="0" end="3" type="SCISSOR_TABLE"/>
+    <field name="opcode" start="56" end="63" type="OPCODE" default="SCISSOR_ARRAY" />
+    <field name="count_m1" start="4" end="7" type="uint" />
+    <field name="table_select" start="0" end="3" type="SCISSOR_TABLE" />
   </struct>
-
+  <!-- [V-HW:hw_csb_render_compute] struct SCISSOR_RECT -->
   <struct name="SCISSOR_RECT" length="2">
-    <field name="max_y" start="48" end="63" type="uint"/>
-    <field name="min_y" start="32" end="47" type="uint"/>
-    <field name="max_x" start="16" end="31" type="uint"/>
-    <field name="min_x" start="0" end="15" type="uint"/>
+    <field name="max_y" start="48" end="63" type="uint" />
+    <field name="min_y" start="32" end="47" type="uint" />
+    <field name="max_x" start="16" end="31" type="uint" />
+    <field name="min_x" start="0" end="15" type="uint" />
   </struct>
-
-  <!-- 0x0a: Commit Scissor / Depth-Bias / Sample-Mask State to ISP (1 QWORD) -->
+  <!-- [V-HW:hw_csb_render_compute] struct SCISSOR_DBIAS_EMIT -->
   <struct name="SCISSOR_DBIAS_EMIT" length="2">
-    <field name="opcode" start="56" end="63" type="OPCODE" default="SCISSOR_DBIAS_EMIT"/>
-    <field name="viewport_count_m1" start="4" end="7" type="uint"/>
-    <field name="scissor_emit" start="1" end="1" type="bool"/>
-    <field name="dbias_mask_emit" start="0" end="0" type="bool"/>
+    <field name="opcode" start="56" end="63" type="OPCODE" default="SCISSOR_DBIAS_EMIT" />
+    <field name="viewport_count_m1" start="4" end="7" type="uint" />
+    <field name="scissor_emit" start="1" end="1" type="bool" />
+    <field name="dbias_mask_emit" start="0" end="0" type="bool" />
   </struct>
-
-  <!-- 0x0c: Geometry Pipeline Barrier (1 QWORD) -->
+  <!-- [V-HW:hw_csb_render_compute] struct BARRIER -->
   <struct name="BARRIER" length="2">
-    <field name="opcode" start="56" end="63" type="OPCODE" default="BARRIER"/>
+    <field name="opcode" start="56" end="63" type="OPCODE" default="BARRIER" />
   </struct>
-
 </csbgen>

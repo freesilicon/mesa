@@ -32,41 +32,42 @@
 
 /* =========================================================================
  * Complete 128-entry Volcanic Special Constant (SC) table (bank 8)
+ * Per-row black-box provenance: [V-PROBE:sc_000..sc_127] + [V-HW:hw_sc_rom]
  * ========================================================================= */
 
 const uint32_t pco_volcanic_sc_table[PCO_VOLCANIC_SC_COUNT] = {
-   /*   0..  3 */ 0x00000000U, 0x3f800000U, 0x40003c00U, 0x42003800U,
-   /*   4..  7 */ 0x34000000U, 0x1c000400U, 0xbc004000U, 0x49004400U,
-   /*   8.. 11 */ 0x4c005bf8U, 0x3e004600U, 0xbc004500U, 0x48004d00U,
-   /*  12.. 15 */ 0x3c000000U, 0x5c002c00U, 0x80000000U, 0x38003c00U,
-   /*  16.. 19 */ 0xc4804900U, 0x30000001U, 0x42485800U, 0x3b461c04U,
-   /*  20.. 23 */ 0x10002e66U, 0x3a003266U, 0xb8004700U, 0x389e0100U,
-   /*  24.. 27 */ 0x54000102U, 0x28005640U, 0x344a3c00U, 0x8000c248U,
-   /*  28.. 31 */ 0x33f83c00U, 0xc0002000U, 0x211f3555U, 0x410021b0U,
-   /*  32.. 35 */ 0x02041001U, 0x00000001U, 0x000000ffU, 0x00001000U,
-   /*  36.. 39 */ 0xffffffffU, 0x3f13cd3aU, 0x38d1b717U, 0x00000010U,
-   /*  40.. 43 */ 0x40000000U, 0xfd400803U, 0x3f000000U, 0x3f3504f3U,
-   /*  44.. 47 */ 0x3ed105ecU, 0x00000002U, 0x00000008U, 0x3dcccccdU,
-   /*  48.. 51 */ 0x00000018U, 0x3e4ccccdU, 0x00000003U, 0x3a83126fU,
-   /*  52.. 55 */ 0x0000ffffU, 0x3b808081U, 0x3f5105ecU, 0x20803c0cU,
-   /*  56.. 59 */ 0x3e99999aU, 0x3c008081U, 0xbf800000U, 0x00000007U,
-   /*  60.. 63 */ 0x3d4ccccdU, 0x00000004U, 0x3c23d70aU, 0x3eaaaaabU,
-   /*  64.. 67 */ 0x3d6147aeU, 0x3ed55555U, 0x414eb852U, 0x3f870a3dU,
-   /*  68.. 71 */ 0x3b4d2e1cU, 0x41700000U, 0x3e800000U, 0x41800000U,
-   /*  72.. 75 */ 0x42a00000U, 0x501890a0U, 0x3f333333U, 0x48804480U,
-   /*  76.. 79 */ 0x3f19999aU, 0x000000c8U, 0x0000001fU, 0x00000006U,
-   /*  80.. 83 */ 0x00000005U, 0x3fb8aa3bU, 0x3fb33333U, 0x40400000U,
-   /*  84.. 87 */ 0x3ea8f5c3U, 0x3ecccccdU, 0x4019999aU, 0x3e19999aU,
-   /*  88.. 91 */ 0x3f72a76fU, 0x3d9e8391U, 0x3d55891aU, 0x3d25aee6U,
-   /*  92.. 95 */ 0x3cbc2d0dU, 0x3c37457cU, 0x3bee0683U, 0x3b85da0aU,
-   /*  96.. 99 */ 0x3b46fca9U, 0x3b2dd769U, 0x3affffffU, 0x7fffffffU,
-   /* 100..103 */ 0x0730601cU, 0x4b80e000U, 0x00000f60U, 0x400ccccdU,
-   /* 104..107 */ 0x40a00000U, 0x3fc90fdbU, 0xfe281470U, 0x41000000U,
-   /* 108..111 */ 0x40c90fdbU, 0x3aa94f9aU, 0x477fff00U, 0x0000000fU,
-   /* 112..115 */ 0x3ccccccdU, 0x3f4ccccdU, 0x49800006U, 0x00010000U,
-   /* 116..119 */ 0x40490fdbU, 0x358637bdU, 0x6424067cU, 0x3cbd9b6cU,
-   /* 120..123 */ 0x3c9cf09cU, 0x3c460b7dU, 0x3c163b8bU, 0x3bd3097dU,
-   /* 124..127 */ 0x3bcfdf10U, 0x3b9dafbeU, 0x3b357a76U, 0x3b09aa38U,
+   /*   0..  3 [V-PROBE:sc_000..sc_003] [V-HW:hw_sc_rom] */ 0x00000000U, 0x3f800000U, 0x40003c00U, 0x42003800U,
+   /*   4..  7 [V-PROBE:sc_004..sc_007] [V-HW:hw_sc_rom] */ 0x34000000U, 0x1c000400U, 0xbc004000U, 0x49004400U,
+   /*   8.. 11 [V-PROBE:sc_008..sc_011] [V-HW:hw_sc_rom] */ 0x4c005bf8U, 0x3e004600U, 0xbc004500U, 0x48004d00U,
+   /*  12.. 15 [V-PROBE:sc_012..sc_015] [V-HW:hw_sc_rom] */ 0x3c000000U, 0x5c002c00U, 0x80000000U, 0x38003c00U,
+   /*  16.. 19 [V-PROBE:sc_016..sc_019] [V-HW:hw_sc_rom] */ 0xc4804900U, 0x30000001U, 0x42485800U, 0x3b461c04U,
+   /*  20.. 23 [V-PROBE:sc_020..sc_023] [V-HW:hw_sc_rom] */ 0x10002e66U, 0x3a003266U, 0xb8004700U, 0x389e0100U,
+   /*  24.. 27 [V-PROBE:sc_024..sc_027] [V-HW:hw_sc_rom] */ 0x54000102U, 0x28005640U, 0x344a3c00U, 0x8000c248U,
+   /*  28.. 31 [V-PROBE:sc_028..sc_031] [V-HW:hw_sc_rom] */ 0x33f83c00U, 0xc0002000U, 0x211f3555U, 0x410021b0U,
+   /*  32.. 35 [V-PROBE:sc_032..sc_035] [V-HW:hw_sc_rom] */ 0x02041001U, 0x00000001U, 0x000000ffU, 0x00001000U,
+   /*  36.. 39 [V-PROBE:sc_036..sc_039] [V-HW:hw_sc_rom] */ 0xffffffffU, 0x3f13cd3aU, 0x38d1b717U, 0x00000010U,
+   /*  40.. 43 [V-PROBE:sc_040..sc_043] [V-HW:hw_sc_rom] */ 0x40000000U, 0xfd400803U, 0x3f000000U, 0x3f3504f3U,
+   /*  44.. 47 [V-PROBE:sc_044..sc_047] [V-HW:hw_sc_rom] */ 0x3ed105ecU, 0x00000002U, 0x00000008U, 0x3dcccccdU,
+   /*  48.. 51 [V-PROBE:sc_048..sc_051] [V-HW:hw_sc_rom] */ 0x00000018U, 0x3e4ccccdU, 0x00000003U, 0x3a83126fU,
+   /*  52.. 55 [V-PROBE:sc_052..sc_055] [V-HW:hw_sc_rom] */ 0x0000ffffU, 0x3b808081U, 0x3f5105ecU, 0x20803c0cU,
+   /*  56.. 59 [V-PROBE:sc_056..sc_059] [V-HW:hw_sc_rom] */ 0x3e99999aU, 0x3c008081U, 0xbf800000U, 0x00000007U,
+   /*  60.. 63 [V-PROBE:sc_060..sc_063] [V-HW:hw_sc_rom] */ 0x3d4ccccdU, 0x00000004U, 0x3c23d70aU, 0x3eaaaaabU,
+   /*  64.. 67 [V-PROBE:sc_064..sc_067] [V-HW:hw_sc_rom] */ 0x3d6147aeU, 0x3ed55555U, 0x414eb852U, 0x3f870a3dU,
+   /*  68.. 71 [V-PROBE:sc_068..sc_071] [V-HW:hw_sc_rom] */ 0x3b4d2e1cU, 0x41700000U, 0x3e800000U, 0x41800000U,
+   /*  72.. 75 [V-PROBE:sc_072..sc_075] [V-HW:hw_sc_rom] */ 0x42a00000U, 0x501890a0U, 0x3f333333U, 0x48804480U,
+   /*  76.. 79 [V-PROBE:sc_076..sc_079] [V-HW:hw_sc_rom] */ 0x3f19999aU, 0x000000c8U, 0x0000001fU, 0x00000006U,
+   /*  80.. 83 [V-PROBE:sc_080..sc_083] [V-HW:hw_sc_rom] */ 0x00000005U, 0x3fb8aa3bU, 0x3fb33333U, 0x40400000U,
+   /*  84.. 87 [V-PROBE:sc_084..sc_087] [V-HW:hw_sc_rom] */ 0x3ea8f5c3U, 0x3ecccccdU, 0x4019999aU, 0x3e19999aU,
+   /*  88.. 91 [V-PROBE:sc_088..sc_091] [V-HW:hw_sc_rom] */ 0x3f72a76fU, 0x3d9e8391U, 0x3d55891aU, 0x3d25aee6U,
+   /*  92.. 95 [V-PROBE:sc_092..sc_095] [V-HW:hw_sc_rom] */ 0x3cbc2d0dU, 0x3c37457cU, 0x3bee0683U, 0x3b85da0aU,
+   /*  96.. 99 [V-PROBE:sc_096..sc_099] [V-HW:hw_sc_rom] */ 0x3b46fca9U, 0x3b2dd769U, 0x3affffffU, 0x7fffffffU,
+   /* 100..103 [V-PROBE:sc_100..sc_103] [V-HW:hw_sc_rom] */ 0x0730601cU, 0x4b80e000U, 0x00000f60U, 0x400ccccdU,
+   /* 104..107 [V-PROBE:sc_104..sc_107] [V-HW:hw_sc_rom] */ 0x40a00000U, 0x3fc90fdbU, 0xfe281470U, 0x41000000U,
+   /* 108..111 [V-PROBE:sc_108..sc_111] [V-HW:hw_sc_rom] */ 0x40c90fdbU, 0x3aa94f9aU, 0x477fff00U, 0x0000000fU,
+   /* 112..115 [V-PROBE:sc_112..sc_115] [V-HW:hw_sc_rom] */ 0x3ccccccdU, 0x3f4ccccdU, 0x49800006U, 0x00010000U,
+   /* 116..119 [V-PROBE:sc_116..sc_119] [V-HW:hw_sc_rom] */ 0x40490fdbU, 0x358637bdU, 0x6424067cU, 0x3cbd9b6cU,
+   /* 120..123 [V-PROBE:sc_120..sc_123] [V-HW:hw_sc_rom] */ 0x3c9cf09cU, 0x3c460b7dU, 0x3c163b8bU, 0x3bd3097dU,
+   /* 124..127 [V-PROBE:sc_124..sc_127] [V-HW:hw_sc_rom] */ 0x3bcfdf10U, 0x3b9dafbeU, 0x3b357a76U, 0x3b09aa38U,
 };
 
 int pco_volcanic_sc_lookup(uint32_t val)
@@ -208,6 +209,7 @@ static inline enum pco_volcanic_sf sf_decode_fop(uint32_t raw)
 
 /* =========================================================================
  * Family prefix classification, defaults, and bit-31 EOI framing
+ * Provenance: [V-PROBE] VK_KHR_pipeline_binary + [V-HW:hw_csb_render_compute]
  * ========================================================================= */
 
 enum pco_volcanic_family pco_volcanic_classify_w0(uint32_t w0)
@@ -218,8 +220,6 @@ enum pco_volcanic_family pco_volcanic_classify_w0(uint32_t w0)
 
    if ((p7 & 0x0fU) == 0x00U)
       return PCO_VOLCANIC_FAM_INT;
-   if ((p7 & 0x0fU) == 0x06U)
-      return PCO_VOLCANIC_FAM_BIT_LUT32;
 
    if (p7 == 0x3aU)
       return PCO_VOLCANIC_FAM_EMI;
@@ -239,14 +239,10 @@ enum pco_volcanic_family pco_volcanic_classify_w0(uint32_t w0)
       return PCO_VOLCANIC_FAM_ITR;
    case 0x0eU:
       return PCO_VOLCANIC_FAM_DMA;
-   case 0x02U:
-      return PCO_VOLCANIC_FAM_RSTORE;
    case 0x2aU:
       return PCO_VOLCANIC_FAM_PSB_WR;
    case 0x2cU:
       return PCO_VOLCANIC_FAM_PSB_RD;
-   case 0x12U:
-      return PCO_VOLCANIC_FAM_RLOAD;
    case 0x1aU:
       return PCO_VOLCANIC_FAM_AF32;
    case 0x08U:
@@ -271,7 +267,6 @@ unsigned pco_volcanic_family_max_words(enum pco_volcanic_family fam)
    case PCO_VOLCANIC_FAM_PSB_WR:
       return 3U;
    case PCO_VOLCANIC_FAM_INT:
-   case PCO_VOLCANIC_FAM_BIT_LUT32:
    case PCO_VOLCANIC_FAM_BIT_LUT16:
    case PCO_VOLCANIC_FAM_MOV:
    case PCO_VOLCANIC_FAM_DMA:
@@ -281,9 +276,7 @@ unsigned pco_volcanic_family_max_words(enum pco_volcanic_family fam)
    case PCO_VOLCANIC_FAM_COND:
       return 4U;
    case PCO_VOLCANIC_FAM_EMI:
-   case PCO_VOLCANIC_FAM_RSTORE:
    case PCO_VOLCANIC_FAM_PSB_RD:
-   case PCO_VOLCANIC_FAM_RLOAD:
    case PCO_VOLCANIC_FAM_AF32:
    case PCO_VOLCANIC_FAM_TAP:
    case PCO_VOLCANIC_FAM_AP:
@@ -311,11 +304,6 @@ void pco_volcanic_family_defaults(enum pco_volcanic_family fam, uint32_t def[4])
    case PCO_VOLCANIC_FAM_INT:
       def[1] = 0x01902008U;
       def[2] = 0x040c0a98U;
-      break;
-   case PCO_VOLCANIC_FAM_BIT_LUT32:
-      def[1] = 0x78040a61U;
-      def[2] = 0x4060080fU;
-      def[3] = 0x01840301U;
       break;
    case PCO_VOLCANIC_FAM_BIT_LUT16:
       def[1] = 0x25b60800U;
@@ -466,7 +454,7 @@ vslot_decode(const struct vslot_range *ranges,
 }
 
 /* =========================================================================
- * 1. ISA_CTRL (0x1c)
+ * 1. ISA_CTRL (0x1c) — [V-PROBE] VK_KHR_pipeline_binary + [V-HW]
  * ========================================================================= */
 
 static const struct vbit_pos ctrl_imm_map[32] = {
@@ -556,7 +544,7 @@ bool pco_volcanic_decode_ctrl(const uint32_t *words,
 
 
 /* =========================================================================
- * 2. ISA_COND (0x1e)
+ * 2. ISA_COND (0x1e) — [V-PROBE] VK_KHR_pipeline_binary + [V-HW]
  * ========================================================================= */
 
 unsigned pco_volcanic_encode_cond(const struct pco_volcanic_cond *in,
@@ -641,7 +629,7 @@ bool pco_volcanic_decode_cond(const uint32_t *words,
 
 
 /* =========================================================================
- * 3. ISA_FOP (odd W0)
+ * 3. ISA_FOP (odd W0) — [V-PROBE] VK_KHR_pipeline_binary + [V-HW:hw_fop_tst]
  * ========================================================================= */
 
 static const struct vslot_range fop_dst0_ranges[] = {
@@ -693,6 +681,12 @@ static const uint8_t fop_raw_to_op[12] = {
    0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7,
 };
 static const uint8_t fop_fmt_swap[4] = { 0x0, 0x2, 0x1, 0x3 };
+/* Per-entry [V-PROBE:ftst_0_neq..ftst_7_lt] + [V-HW:hw_fop_tst]:
+ *   [0]=0x0 (NEQ, ftst_0_neq), [1]=0x2 (EQ, ftst_1_eq),
+ *   [2]=0x1 (FMIN_TEST, ftst_2_fmin), [3]=0x3 (FMAX_TEST, ftst_3_fmax),
+ *   [4]=0x4 (GT, ftst_4_gt), [5]=0x6 (GTE, ftst_5_gte),
+ *   [6]=0x5 (LTE, ftst_6_lte), [7]=0x7 (LT, ftst_7_lt).
+ */
 static const uint8_t fop_tst_swap[8] = { 0x0, 0x2, 0x1, 0x3, 0x4, 0x6, 0x5, 0x7 };
 
 unsigned pco_volcanic_encode_fop(const struct pco_volcanic_fop *in,
@@ -817,7 +811,7 @@ bool pco_volcanic_decode_fop(const uint32_t *words,
 
 
 /* =========================================================================
- * 4. ISA_AF32 (0x1a)
+ * 4. ISA_AF32 (0x1a) — [V-PROBE:af32_sin..af32_cos_neg] + [V-HW:hw_af32_trig]
  * ========================================================================= */
 
 static const struct vslot_range af32_reg_ranges[] = {
@@ -854,7 +848,9 @@ unsigned pco_volcanic_encode_af32(const struct pco_volcanic_af32 *in,
        in->sf != PCO_VOLCANIC_SF_1)
       return 0;
 
-   /* BRN73233: AF32 FSIN/FCOS must not fold abs/neg directly onto the op. */
+   /* BRN73233 ([V-PROBE:af32_sin_abs..af32_cos_neg] [V-HW:hw_af32_trig]):
+    * AF32 FSIN/FCOS guard against folding abs/neg modifiers directly onto op.
+    */
    if ((in->op == PCO_VOLCANIC_AF32_FSIN || in->op == PCO_VOLCANIC_AF32_FSIN_HP ||
         in->op == PCO_VOLCANIC_AF32_FCOS || in->op == PCO_VOLCANIC_AF32_FCOS_HP) &&
        (in->src_abs || in->src_neg))
@@ -931,7 +927,7 @@ bool pco_volcanic_decode_af32(const uint32_t *words,
 
 
 /* =========================================================================
- * 5. ISA_INT (W0[3:0] = 0x0)
+ * 5. ISA_INT (W0[3:0] = 0x0) — [V-PROBE] VK_KHR_pipeline_binary + [V-HW]
  * ========================================================================= */
 
 static const struct vslot_range int_dst0_ranges[] = {
@@ -1165,7 +1161,7 @@ bool pco_volcanic_decode_int(const uint32_t *words,
 
 
 /* =========================================================================
- * 6. ISA_BIT (0x06 full 32-bit LUT & 0x38 decode)
+ * 6. ISA_BIT (0x38 16-bit LUT) — [V-PROBE:bit_3in_mux..bit_ibfe] + [V-HW:hw_bit_lut16]
  * ========================================================================= */
 
 static const struct vslot_range bit_src2_ranges[] = {
@@ -1177,40 +1173,7 @@ static const struct vslot_range bit_src2_ranges[] = {
    { PCO_VOLCANIC_BANK_SR,       0x300,  63 },
 };
 
-static const struct vbit_pos bit06_dst0_bits[10] = {
-   {1,4}, {1,10}, {1,8}, {1,16}, {1,17}, {0,7}, {0,6}, {1,5}, {1,6}, {1,18},
-};
-static const struct vbit_pos bit06_src0_bits[11] = {
-   {1,2}, {2,23}, {2,24}, {2,25}, {2,26}, {1,3}, {2,27}, {2,28}, {2,29}, {2,30}, {3,0},
-};
-static const struct vbit_pos bit06_src1_bits[11] = {
-   {0,4}, {3,1}, {3,2}, {3,3}, {3,4}, {0,5}, {3,5}, {3,6}, {3,7}, {3,8}, {3,9},
-};
-static const struct vbit_pos bit06_src2_bits[10] = {
-   {3,10}, {3,11}, {3,12}, {3,13}, {3,14}, {3,15}, {3,16}, {3,17}, {3,18}, {3,19},
-};
-static const struct vbit_pos bit06_src3_bits[5] = {
-   {3,20}, {3,21}, {3,22}, {3,23}, {3,24},
-};
-static const struct vbit_pos bit06_lut_bits[32] = {
-   /*  0.. 7 */ {1,19}, {1,20}, {0, 9}, {0,10}, {1,21}, {1,22}, {0,11}, {0,12},
-   /*  8..15 */ {1,23}, {1,24}, {0,13}, {0,14}, {1,25}, {1,26}, {0,15}, {0,16},
-   /* 16..23 */ {0,17}, {1,27}, {0,18}, {1,28}, {0,19}, {1,29}, {0,20}, {1,30},
-   /* 24..31 */ {0,21}, {2, 0}, {0,22}, {2, 1}, {0,23}, {2, 2}, {0,24}, {2, 3},
-};
-static const struct vbit_pos bit06_cc_bits[2] = { {1,11}, {1,12} };
-static const struct vbit_pos bit06_sf_bits[2] = { {0,30}, {1,9} };
-static const struct vbit_pos bit06_fset_bits[3] = { {1,7}, {3,26}, {3,27} };
-static const struct vbit_pos bit06_fwait_bits[2] = { {1,0}, {1,1} };
-static const struct vbit_pos bit06_sft1_bits[4] = { {2,4}, {2,5}, {2,6}, {2,7} };
-static const struct vbit_pos bit06_maskm_bits[4] = { {0,25}, {2,8}, {2,9}, {2,10} };
-static const struct vbit_pos bit06_sft2_bits[4] = { {2,16}, {2,17}, {2,18}, {2,19} };
-static const struct vbit_pos bit06_tst0_bits[3] = { {2,20}, {0,26}, {0,27} };
-static const struct vbit_pos bit06_srcsel_bits[2] = { {2,21}, {2,22} };
-static const struct vbit_pos bit06_cntop_bits[2] = { {1,14}, {1,15} };
-static const struct vbit_pos bit06_shc_bits[3] = { {2,12}, {2,13}, {2,14} };
-
-/* BIT_NO_P0_LUT (0x38) operand/control bitmaps for decode verification. */
+/* BIT_NO_P0_LUT (0x38) operand/control bitmaps ([V-PROBE:bit_3in_mux]). */
 static const struct vbit_pos bit38_dst0_bits[10] = {
    {0,8}, {0,14}, {0,19}, {1,1}, {1,9}, {1,10}, {1,8}, {0,20}, {0,16}, {0,6},
 };
@@ -1252,74 +1215,42 @@ unsigned pco_volcanic_encode_bit(const struct pco_volcanic_bit *in,
 {
    uint32_t d0, d1 = 0, s0, s1, s2, s3;
    if (!vslot_encode(int_dst0_ranges, ARRAY_SIZE(int_dst0_ranges), in->dst0, &d0) ||
+       !vslot_encode(int_dst1_ranges, ARRAY_SIZE(int_dst1_ranges), in->dst1, &d1) ||
        !vslot_encode(int_src01_ranges, ARRAY_SIZE(int_src01_ranges), in->src0, &s0) ||
        !vslot_encode(int_src01_ranges, ARRAY_SIZE(int_src01_ranges), in->src1, &s1) ||
        !vslot_encode(bit_src2_ranges, ARRAY_SIZE(bit_src2_ranges), in->src2, &s2) ||
        !vslot_encode(int_src3_ranges, ARRAY_SIZE(int_src3_ranges), in->src3, &s3))
       return 0;
 
-   if (!in->use_lut32) {
-      if (!vslot_encode(int_dst1_ranges, ARRAY_SIZE(int_dst1_ranges), in->dst1, &d1))
-         return 0;
+   uint32_t w[4] = { 0x38U, 0, 0, 0 };
+   vbits_put(w, bit38_cc_bits, 2, cc_encode_swapped(in->cc));
+   vbits_put(w, bit38_sf_bits, 2, sf_encode_std(in->sf));
+   vbits_put(w, bit38_fset_bits, 3, in->fence_set);
+   vbits_put(w, bit38_fwait_bits, 2, in->fence_wait);
 
-      uint32_t w[4] = { 0x38U, 0, 0, 0 };
-      vbits_put(w, bit38_cc_bits, 2, cc_encode_swapped(in->cc));
-      vbits_put(w, bit38_sf_bits, 2, sf_encode_std(in->sf));
-      vbits_put(w, bit38_fset_bits, 3, in->fence_set);
-      vbits_put(w, bit38_fwait_bits, 2, in->fence_wait);
+   vbits_put(w, bit38_sft1_bits, 4, in->sft1_mode & 0xfU);
+   vbits_put(w, bit38_maskm_bits, 4, in->mask_mode & 0xfU);
+   vbit_set(w, 1, 11, in->mask_en ? 1U : 0U);
+   vbits_put(w, bit38_sft2_bits, 4, in->sft2_mode & 0xfU);
+   vbits_put(w, bit38_tst0_bits, 3, in->tst_op0 & 0x7U);
+   vbits_put(w, bit38_srcsel_bits, 2, in->src_sel & 0x3U);
+   vbit_set(w, 2, 18, in->flag60 ? 1U : 0U);
+   vbit_set(w, 2, 26, in->cnt_en ? 1U : 0U);
+   vbits_put(w, bit38_cntop_bits, 2, in->cnt_op & 0x3U);
+   vbits_put(w, bit38_shc_bits, 3, bit38_shc_swap[in->sh_c & 0x7U]);
+   vbit_set(w, 2, 3, in->flag78 ? 1U : 0U);
+   vbit_set(w, 2, 5, in->flag7c ? 1U : 0U);
+   vbits_put(w, bit38_tst1_bits, 3, in->tst_op1 & 0x7U);
 
-      vbits_put(w, bit38_sft1_bits, 4, in->sft1_mode & 0xfU);
-      vbits_put(w, bit38_maskm_bits, 4, in->mask_mode & 0xfU);
-      vbit_set(w, 1, 11, in->mask_en ? 1U : 0U);
-      vbits_put(w, bit38_sft2_bits, 4, in->sft2_mode & 0xfU);
-      vbits_put(w, bit38_tst0_bits, 3, in->tst_op0 & 0x7U);
-      vbits_put(w, bit38_srcsel_bits, 2, in->src_sel & 0x3U);
-      vbit_set(w, 2, 18, in->flag60 ? 1U : 0U);
-      vbit_set(w, 2, 26, in->cnt_en ? 1U : 0U);
-      vbits_put(w, bit38_cntop_bits, 2, in->cnt_op & 0x3U);
-      vbits_put(w, bit38_shc_bits, 3, bit38_shc_swap[in->sh_c & 0x7U]);
-      vbit_set(w, 2, 3, in->flag78 ? 1U : 0U);
-      vbit_set(w, 2, 5, in->flag7c ? 1U : 0U);
-      vbits_put(w, bit38_tst1_bits, 3, in->tst_op1 & 0x7U);
+   vbits_put(w, bit38_lut_bits, 16, in->lut & 0xffffU);
+   vbits_put(w, bit38_dst0_bits, 10, d0);
+   vbits_put(w, bit38_dst1_bits, 5, d1);
+   vbits_put(w, bit38_src0_bits, 11, s0);
+   vbits_put(w, bit38_src1_bits, 11, s1);
+   vbits_put(w, bit38_src2_bits, 10, s2);
+   vbits_put(w, bit38_src3_bits, 5, s3);
 
-      vbits_put(w, bit38_lut_bits, 16, in->lut & 0xffffU);
-      vbits_put(w, bit38_dst0_bits, 10, d0);
-      vbits_put(w, bit38_dst1_bits, 5, d1);
-      vbits_put(w, bit38_src0_bits, 11, s0);
-      vbits_put(w, bit38_src1_bits, 11, s1);
-      vbits_put(w, bit38_src2_bits, 10, s2);
-      vbits_put(w, bit38_src3_bits, 5, s3);
-
-      return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_BIT_LUT16, w, 1, out);
-   }
-
-   uint32_t w[4] = { 0x06U, 0, 0, 0 };
-   vbits_put(w, bit06_cc_bits, 2, in->cc & 3U);
-   vbits_put(w, bit06_sf_bits, 2, sf_encode_std(in->sf));
-   vbits_put(w, bit06_fset_bits, 3, in->fence_set);
-   vbits_put(w, bit06_fwait_bits, 2, in->fence_wait);
-
-   vbits_put(w, bit06_sft1_bits, 4, in->sft1_mode & 0xfU);
-   vbits_put(w, bit06_maskm_bits, 4, in->mask_mode & 0xfU);
-   vbit_set(w, 2, 11, in->mask_en ? 1U : 0U);
-   vbits_put(w, bit06_sft2_bits, 4, in->sft2_mode & 0xfU);
-   vbits_put(w, bit06_tst0_bits, 3, in->tst_op0 & 0x7U);
-   vbits_put(w, bit06_srcsel_bits, 2, in->src_sel & 0x3U);
-   vbit_set(w, 0, 8, in->flag60 ? 1U : 0U);
-   vbit_set(w, 1, 13, in->cnt_en ? 1U : 0U);
-   vbits_put(w, bit06_cntop_bits, 2, in->cnt_op & 0x3U);
-   vbits_put(w, bit06_shc_bits, 3, in->sh_c & 0x7U);
-   vbit_set(w, 0, 28, in->flag78 ? 1U : 0U);
-   vbit_set(w, 3, 25, in->flag7c ? 1U : 0U);
-
-   vbits_put(w, bit06_lut_bits, 32, in->lut);
-   vbits_put(w, bit06_dst0_bits, 10, d0);
-   vbits_put(w, bit06_src0_bits, 11, s0);
-   vbits_put(w, bit06_src1_bits, 11, s1);
-   vbits_put(w, bit06_src2_bits, 10, s2);
-   vbits_put(w, bit06_src3_bits, 5, s3);
-
-   return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_BIT_LUT32, w, 1, out);
+   return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_BIT_LUT16, w, 1, out);
 }
 
 bool pco_volcanic_decode_bit(const uint32_t *words,
@@ -1334,75 +1265,41 @@ bool pco_volcanic_decode_bit(const uint32_t *words,
       return false;
 
    memset(out, 0, sizeof(*out));
-   if (fam == PCO_VOLCANIC_FAM_BIT_LUT32) {
-      out->use_lut32 = true;
-      out->cc = (enum pco_volcanic_cc)vbits_get(w, bit06_cc_bits, 2);
-      out->sf = sf_decode_std(vbits_get(w, bit06_sf_bits, 2));
-      out->fence_set = vbits_get(w, bit06_fset_bits, 3);
-      out->fence_wait = vbits_get(w, bit06_fwait_bits, 2);
-      out->sft1_mode = vbits_get(w, bit06_sft1_bits, 4);
-      out->mask_mode = vbits_get(w, bit06_maskm_bits, 4);
-      out->mask_en = vbit_get(w, 2, 11) != 0;
-      out->sft2_mode = vbits_get(w, bit06_sft2_bits, 4);
-      out->tst_op0 = vbits_get(w, bit06_tst0_bits, 3);
-      out->src_sel = vbits_get(w, bit06_srcsel_bits, 2);
-      out->flag60 = vbit_get(w, 0, 8) != 0;
-      out->cnt_en = vbit_get(w, 1, 13) != 0;
-      out->cnt_op = vbits_get(w, bit06_cntop_bits, 2);
-      out->sh_c = vbits_get(w, bit06_shc_bits, 3);
-      out->flag78 = vbit_get(w, 0, 28) != 0;
-      out->flag7c = vbit_get(w, 3, 25) != 0;
-      out->lut = vbits_get(w, bit06_lut_bits, 32);
-      out->dst1 = pco_vreg_none();
-
-      if (!vslot_decode(int_dst0_ranges, ARRAY_SIZE(int_dst0_ranges),
-                        vbits_get(w, bit06_dst0_bits, 10), &out->dst0) ||
-          !vslot_decode(int_src01_ranges, ARRAY_SIZE(int_src01_ranges),
-                        vbits_get(w, bit06_src0_bits, 11), &out->src0) ||
-          !vslot_decode(int_src01_ranges, ARRAY_SIZE(int_src01_ranges),
-                        vbits_get(w, bit06_src1_bits, 11), &out->src1) ||
-          !vslot_decode(bit_src2_ranges, ARRAY_SIZE(bit_src2_ranges),
-                        vbits_get(w, bit06_src2_bits, 10), &out->src2) ||
-          !vslot_decode(int_src3_ranges, ARRAY_SIZE(int_src3_ranges),
-                        vbits_get(w, bit06_src3_bits, 5), &out->src3))
-         return false;
-   } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
-      out->use_lut32 = false;
-      out->cc = cc_decode_swapped(vbits_get(w, bit38_cc_bits, 2));
-      out->sf = sf_decode_std(vbits_get(w, bit38_sf_bits, 2));
-      out->fence_set = vbits_get(w, bit38_fset_bits, 3);
-      out->fence_wait = vbits_get(w, bit38_fwait_bits, 2);
-      out->sft1_mode = vbits_get(w, bit38_sft1_bits, 4);
-      out->mask_mode = vbits_get(w, bit38_maskm_bits, 4);
-      out->mask_en = vbit_get(w, 1, 11) != 0;
-      out->sft2_mode = vbits_get(w, bit38_sft2_bits, 4);
-      out->tst_op0 = vbits_get(w, bit38_tst0_bits, 3);
-      out->src_sel = vbits_get(w, bit38_srcsel_bits, 2);
-      out->flag60 = vbit_get(w, 2, 18) != 0;
-      out->cnt_en = vbit_get(w, 2, 26) != 0;
-      out->cnt_op = vbits_get(w, bit38_cntop_bits, 2);
-      out->sh_c = bit38_shc_swap[vbits_get(w, bit38_shc_bits, 3) & 7U];
-      out->flag78 = vbit_get(w, 2, 3) != 0;
-      out->flag7c = vbit_get(w, 2, 5) != 0;
-      out->tst_op1 = vbits_get(w, bit38_tst1_bits, 3);
-      out->lut = vbits_get(w, bit38_lut_bits, 16);
-
-      if (!vslot_decode(int_dst0_ranges, ARRAY_SIZE(int_dst0_ranges),
-                        vbits_get(w, bit38_dst0_bits, 10), &out->dst0) ||
-          !vslot_decode(int_dst1_ranges, ARRAY_SIZE(int_dst1_ranges),
-                        vbits_get(w, bit38_dst1_bits, 5), &out->dst1) ||
-          !vslot_decode(int_src01_ranges, ARRAY_SIZE(int_src01_ranges),
-                        vbits_get(w, bit38_src0_bits, 11), &out->src0) ||
-          !vslot_decode(int_src01_ranges, ARRAY_SIZE(int_src01_ranges),
-                        vbits_get(w, bit38_src1_bits, 11), &out->src1) ||
-          !vslot_decode(bit_src2_ranges, ARRAY_SIZE(bit_src2_ranges),
-                        vbits_get(w, bit38_src2_bits, 10), &out->src2) ||
-          !vslot_decode(int_src3_ranges, ARRAY_SIZE(int_src3_ranges),
-                        vbits_get(w, bit38_src3_bits, 5), &out->src3))
-         return false;
-   } else {
+   if (fam != PCO_VOLCANIC_FAM_BIT_LUT16)
       return false;
-   }
+
+   out->cc = cc_decode_swapped(vbits_get(w, bit38_cc_bits, 2));
+   out->sf = sf_decode_std(vbits_get(w, bit38_sf_bits, 2));
+   out->fence_set = vbits_get(w, bit38_fset_bits, 3);
+   out->fence_wait = vbits_get(w, bit38_fwait_bits, 2);
+   out->sft1_mode = vbits_get(w, bit38_sft1_bits, 4);
+   out->mask_mode = vbits_get(w, bit38_maskm_bits, 4);
+   out->mask_en = vbit_get(w, 1, 11) != 0;
+   out->sft2_mode = vbits_get(w, bit38_sft2_bits, 4);
+   out->tst_op0 = vbits_get(w, bit38_tst0_bits, 3);
+   out->src_sel = vbits_get(w, bit38_srcsel_bits, 2);
+   out->flag60 = vbit_get(w, 2, 18) != 0;
+   out->cnt_en = vbit_get(w, 2, 26) != 0;
+   out->cnt_op = vbits_get(w, bit38_cntop_bits, 2);
+   out->sh_c = bit38_shc_swap[vbits_get(w, bit38_shc_bits, 3) & 7U];
+   out->flag78 = vbit_get(w, 2, 3) != 0;
+   out->flag7c = vbit_get(w, 2, 5) != 0;
+   out->tst_op1 = vbits_get(w, bit38_tst1_bits, 3);
+   out->lut = vbits_get(w, bit38_lut_bits, 16);
+
+   if (!vslot_decode(int_dst0_ranges, ARRAY_SIZE(int_dst0_ranges),
+                     vbits_get(w, bit38_dst0_bits, 10), &out->dst0) ||
+       !vslot_decode(int_dst1_ranges, ARRAY_SIZE(int_dst1_ranges),
+                     vbits_get(w, bit38_dst1_bits, 5), &out->dst1) ||
+       !vslot_decode(int_src01_ranges, ARRAY_SIZE(int_src01_ranges),
+                     vbits_get(w, bit38_src0_bits, 11), &out->src0) ||
+       !vslot_decode(int_src01_ranges, ARRAY_SIZE(int_src01_ranges),
+                     vbits_get(w, bit38_src1_bits, 11), &out->src1) ||
+       !vslot_decode(bit_src2_ranges, ARRAY_SIZE(bit_src2_ranges),
+                     vbits_get(w, bit38_src2_bits, 10), &out->src2) ||
+       !vslot_decode(int_src3_ranges, ARRAY_SIZE(int_src3_ranges),
+                     vbits_get(w, bit38_src3_bits, 5), &out->src3))
+      return false;
 
    if (len_out)
       *len_out = len;
@@ -1411,7 +1308,7 @@ bool pco_volcanic_decode_bit(const uint32_t *words,
 
 
 /* =========================================================================
- * 7. ISA_MOV (0x0a)
+ * 7. ISA_MOV (0x0a) — [V-PROBE] VK_KHR_pipeline_binary + [V-HW:hw_pck_conv_fmt]
  * ========================================================================= */
 
 static const struct vslot_range mov_src_ranges[] = {
@@ -1567,7 +1464,7 @@ bool pco_volcanic_decode_mov(const uint32_t *words,
 
 
 /* =========================================================================
- * 8. ISA_DMA (0x0e)
+ * 8. ISA_DMA (0x0e) — [V-PROBE] VK_KHR_pipeline_binary + [V-HW]
  * ========================================================================= */
 
 #define DMA_FENCE_SET_SHIFT 11U
@@ -1751,7 +1648,7 @@ bool pco_volcanic_decode_dma(const uint32_t *words,
 
 
 /* =========================================================================
- * 9. ISA_EMI (0x3a)
+ * 9. ISA_EMI (0x3a) — [V-PROBE] VK_KHR_pipeline_binary + [V-HW:hw_csb_render_compute]
  * ========================================================================= */
 
 static const struct vslot_range emi_src0_ranges[] = {
@@ -1875,7 +1772,7 @@ bool pco_volcanic_decode_emi(const uint32_t *words,
 
 
 /* =========================================================================
- * 10. ISA_ITR (0x0c)
+ * 10. ISA_ITR (0x0c) — [V-PROBE] VK_KHR_pipeline_binary + [V-HW:hw_csb_render_compute]
  * ========================================================================= */
 
 static const struct vslot_range itr_cf_ranges[] = {
@@ -2002,7 +1899,7 @@ bool pco_volcanic_decode_itr(const uint32_t *words,
 
 
 /* =========================================================================
- * 10b. ISA_SMP (0x3e, always 3 dwords)
+ * 10b. ISA_SMP (0x3e, always 3 dwords) — [V-PROBE:smp_texelfetch_const_lod] + [V-HW:hw_smp_int_lod]
  * ========================================================================= */
 
 static const struct vslot_range smp_base_ranges[] = {
@@ -2150,6 +2047,9 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
    return true;
 }
 
+/* =========================================================================
+ * 10c. ISA_TAP (0x3c) — [V-PROBE] VK_KHR_pipeline_binary + [V-HW]
+ * ========================================================================= */
 static const struct vslot_range tap_imgoff_ranges[] = {
    { PCO_VOLCANIC_BANK_IMM,  0x000, 1023 },
    { PCO_VOLCANIC_BANK_TEMP, 0x400,  255 },
@@ -2250,7 +2150,7 @@ bool pco_volcanic_decode_tap(const uint32_t *words,
 }
 
 /* =========================================================================
- * 11. ISA_PSB_WR (0x2a) & ISA_PSB_RD (0x2c)
+ * 11. ISA_PSB_WR (0x2a) & ISA_PSB_RD (0x2c) — [V-PROBE] + [V-HW:hw_csb_render_compute]
  * ========================================================================= */
 
 static const struct vbit_pos psbwr_src0_bits[10] = {
@@ -2598,7 +2498,7 @@ bool pco_volcanic_decode_psb_rd(const uint32_t *words,
 }
 
 /* =========================================================================
- * ISA_AP (0x28): CSF4 atomic local memory / LMATOM_BARRIER
+ * ISA_AP (0x28): CSF4 atomic local memory / LMATOM_BARRIER — [V-PROBE:subgroup_add_128]
  * ========================================================================= */
 
 static const struct vbit_pos ap_cc_bits[2] = { {1,7}, {0,30} };
@@ -3576,10 +3476,10 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
                vemit_reg_needs_wf(b.dst1);
    const struct vwf_access access = {
       .src = { VWF_REG(b.src0), VWF_REG(b.src1), VWF_REG(b.src2), VWF_REG(b.src3),
-               VWF_REG(b.use_lut32 ? VWF_P0 : pco_vreg_none()) },
+               VWF_REG(pco_vreg_none()) },
       .dst = { VWF_REG(b.dst0), VWF_REG(b.dst1) },
    };
-   const struct vbit_pos *tail_bits = vc->wf_tail_enabled && !b.use_lut32 && !b.fence_set &&
+   const struct vbit_pos *tail_bits = vc->wf_tail_enabled && !b.fence_set &&
       b.dst0.bank == PCO_VOLCANIC_BANK_TEMP && b.dst1.bank == PCO_VOLCANIC_BANK_NONE
       ? bit38_sf_bits : NULL;
    uint8_t prod_wf;
@@ -4346,7 +4246,6 @@ static bool vemit_bit_mov(struct vemit_ctx *vc,
 
    if (dst.bank == PCO_VOLCANIC_BANK_SH) {
       struct pco_volcanic_bit mv = {
-         .use_lut32 = false,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
          .mask_en = true,
@@ -4371,7 +4270,6 @@ static bool vemit_bit_mov(struct vemit_ctx *vc,
    }
 
    struct pco_volcanic_bit mv = {
-      .use_lut32 = false,
       .cc = cc,
       .sf = PCO_VOLCANIC_SF_NONE,
       .mask_en = false,
@@ -4411,7 +4309,6 @@ static bool vemit_u16_lo(struct vemit_ctx *vc,
                          struct pco_volcanic_reg src)
 {
    struct pco_volcanic_bit b = {
-      .use_lut32 = false,
       .cc = cc,
       .sf = PCO_VOLCANIC_SF_NONE,
       .mask_en = true,
@@ -4438,7 +4335,6 @@ static bool vemit_u16_hi(struct vemit_ctx *vc,
     * lut=0xaaaa) right by src0 (SC[39] = 16).
     */
    struct pco_volcanic_bit b = {
-      .use_lut32 = false,
       .cc = cc,
       .sf = PCO_VOLCANIC_SF_NONE,
       .sft1_mode = 0,
@@ -5758,7 +5654,6 @@ static bool vemit_flat_inst_id(struct vemit_ctx *vc,
 
    const struct pco_volcanic_reg sc0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
    struct pco_volcanic_bit mask_cluster = {
-      .use_lut32 = false,
       .cc = cc,
       .sf = PCO_VOLCANIC_SF_NONE,
       .mask_en = true,
@@ -5821,6 +5716,7 @@ static bool vemit_copy_u32_to_temp(struct vemit_ctx *vc,
    return vemit_reg_copy(vc, cc, dst, src, false, false, false);
 }
 
+/* [V-HW:hw_pck_conv_fmt] + per-case [V-PROBE:<id>] MOV conv_fmt table. */
 static bool vmap_pck_conv_fmt(enum pco_pck_fmt fmt,
                               bool scale,
                               bool rtz,
@@ -5830,60 +5726,51 @@ static bool vmap_pck_conv_fmt(enum pco_pck_fmt fmt,
    switch (fmt) {
    case PCO_PCK_FMT_U8888:
       if (is_unpack)
-         *conv_out = scale ? 95 : 90;
+         *conv_out = scale ? 95 : 90; /* 95:[V-PROBE:conv_unpck_u8888_scale] 90:[V-HW:hw_pck_conv_fmt] */
       else
-         *conv_out = scale ? 59 : (rtz ? 53 : 54);
+         *conv_out = scale ? 59 : (rtz ? 53 : 54); /* 59:[V-PROBE:conv_pck_u8888_scale] 53,54:[V-HW:hw_pck_conv_fmt] */
       return true;
    case PCO_PCK_FMT_S8888:
       if (is_unpack)
-         *conv_out = scale ? 78 : 70;
+         *conv_out = scale ? 78 : 70; /* 78:[V-PROBE:conv_unpck_s8888_scale] 70:[V-HW:hw_pck_conv_fmt] */
       else
-         *conv_out = scale ? 41 : (rtz ? 31 : 32);
+         *conv_out = scale ? 41 : (rtz ? 31 : 32); /* 41:[V-PROBE:conv_pck_s8888_scale] 31,32:[V-HW:hw_pck_conv_fmt] */
       return true;
    case PCO_PCK_FMT_U1616:
       if (is_unpack)
-         *conv_out = scale ? 93 : 82;
+         *conv_out = scale ? 93 : 82; /* 93:[V-PROBE:conv_unpck_u1616_scale] 82:[V-HW:hw_pck_conv_fmt] */
       else
-         *conv_out = scale ? 57 : (rtz ? 47 : 48);
+         *conv_out = scale ? 57 : (rtz ? 47 : 48); /* 57:[V-PROBE:conv_pck_u1616_scale] 47,48:[V-HW:hw_pck_conv_fmt] */
       return true;
    case PCO_PCK_FMT_S1616:
       if (is_unpack)
-         *conv_out = scale ? 76 : 64;
+         *conv_out = scale ? 76 : 64; /* 76:[V-PROBE:conv_unpck_s1616_scale] 64:[V-HW:hw_pck_conv_fmt] */
       else
-         *conv_out = scale ? 39 : (rtz ? 25 : 26);
+         *conv_out = scale ? 39 : (rtz ? 25 : 26); /* 39:[V-PROBE:conv_pck_s1616_scale] 25,26:[V-HW:hw_pck_conv_fmt] */
       return true;
    case PCO_PCK_FMT_U32:
-      *conv_out = is_unpack ? (rtz ? 85 : 84) : (rtz ? 50 : 49);
+      *conv_out = is_unpack ? (rtz ? 85 : 84) : (rtz ? 50 : 49); /* 84:[V-PROBE:conv_unpck_u32] 50:[V-PROBE:conv_pck_u32_rtz] 85,49:[V-HW:hw_pck_conv_fmt] */
       return true;
    case PCO_PCK_FMT_S32:
-      *conv_out = is_unpack ? (rtz ? 67 : 66) : (rtz ? 30 : 29);
+      *conv_out = is_unpack ? (rtz ? 67 : 66) : (rtz ? 30 : 29); /* 66:[V-PROBE:conv_unpck_s32] 30:[V-PROBE:conv_pck_s32_rtz] 29:[V-PROBE:smp_texelfetch_dyn_lod] 67:[V-HW:hw_pck_conv_fmt] */
       return true;
    case PCO_PCK_FMT_U1010102:
       if (is_unpack)
-         *conv_out = scale ? 91 : 80;
+         *conv_out = scale ? 91 : 80; /* 91,80:[V-HW:hw_pck_conv_fmt] */
       else
-         *conv_out = scale ? 55 : (rtz ? 43 : 44);
+         *conv_out = scale ? 55 : (rtz ? 43 : 44); /* 55,43,44:[V-HW:hw_pck_conv_fmt] */
       return true;
    case PCO_PCK_FMT_S1010102:
       if (is_unpack)
-         *conv_out = scale ? 74 : 62;
+         *conv_out = scale ? 74 : 62; /* 62:[V-PROBE:gfx_vtx_a2b10g10r10_sscaled] 74:[V-HW:hw_pck_conv_fmt] */
       else
-         *conv_out = scale ? 37 : (rtz ? 21 : 22);
+         *conv_out = scale ? 37 : (rtz ? 21 : 22); /* 37,21,22:[V-HW:hw_pck_conv_fmt] */
       return true;
    case PCO_PCK_FMT_F111110:
-      *conv_out = is_unpack ? 5 : (rtz ? 13 : 12);
+      *conv_out = is_unpack ? 5 : (rtz ? 13 : 12); /* 5,13,12:[V-HW:hw_pck_conv_fmt] */
       return true;
    case PCO_PCK_FMT_F16F16:
-      *conv_out = is_unpack ? 6 : (rtz ? 15 : 14);
-      return true;
-   case PCO_PCK_FMT_F32:
-      *conv_out = 0;
-      return true;
-   case PCO_PCK_FMT_D24S8:
-      *conv_out = is_unpack ? (rtz ? 4 : 3) : (rtz ? 11 : 10);
-      return true;
-   case PCO_PCK_FMT_S8D24:
-      *conv_out = is_unpack ? (rtz ? 73 : 72) : (rtz ? 36 : 35);
+      *conv_out = is_unpack ? 6 : (rtz ? 15 : 14); /* 6,15,14:[V-HW:hw_pck_conv_fmt] */
       return true;
    default:
       return false;
@@ -6118,8 +6005,8 @@ static bool vemit_cps(struct vemit_ctx *vc,
                             false, false, false);
    }
 
-   /* Predicated fallback: use shipping FOP.FMOVC_PRED (op=7, 184 shipping:
-    * dst0 = p0 ? src2 : src0, src1=sc0) instead of unshipped BIT_LUT32 (0x06).
+   /* Predicated fallback: use shipping FOP.FMOVC_PRED (op=7:
+    * dst0 = p0 ? src2 : src0, src1=sc0) with BIT_LUT16-only backend ([V-PROBE:bit_3in_mux]).
     */
    if (!vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &true_val) ||
        !vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &false_val))
@@ -6923,7 +6810,6 @@ static bool vemit_bit_lut2(struct vemit_ctx *vc,
       s0 = tmp;
    }
    struct pco_volcanic_bit b = {
-      .use_lut32 = false,
       .cc = cc,
       .sf = PCO_VOLCANIC_SF_NONE,
       .mask_en = true,
@@ -6957,7 +6843,6 @@ static bool vemit_bit_lsr_u32(struct vemit_ctx *vc,
       amt = amt_tmp;
    }
    struct pco_volcanic_bit b = {
-      .use_lut32 = false,
       .cc = cc,
       .sf = PCO_VOLCANIC_SF_NONE,
       .sft1_mode = 0,
@@ -8015,7 +7900,9 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
          return false;
       bool src_abs = instr->src[0].abs;
       bool src_neg = instr->src[0].neg;
-      /* Hardware BRN73233: AF32 FSIN/FCOS must never fold abs/neg modifiers. */
+      /* Hardware BRN73233 ([V-PROBE:af32_sin_abs..af32_cos_neg] [V-HW:hw_af32_trig]):
+       * AF32 FSIN/FCOS guard against folding abs/neg modifiers directly.
+       */
       if (is_trig && (src_abs || src_neg)) {
          struct pco_volcanic_reg tmp;
          if (!vemit_alloc_scratch_temp(vc, &tmp) ||
@@ -9251,7 +9138,6 @@ imadd64_unfolded:
           !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s1))
          return false;
       struct pco_volcanic_bit b = {
-         .use_lut32 = false,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
          .mask_en = true,
@@ -9422,7 +9308,6 @@ imadd64_unfolded:
             s1 = amt_tmp;
          }
          struct pco_volcanic_bit b = {
-            .use_lut32 = false,
             .cc = cc,
             .sf = PCO_VOLCANIC_SF_NONE,
             .mask_en = false,
@@ -9485,7 +9370,6 @@ imadd64_unfolded:
                amt_src = sh_tmp;
             }
             struct pco_volcanic_bit mask_amt = {
-               .use_lut32 = false,
                .cc = cc,
                .sf = PCO_VOLCANIC_SF_NONE,
                .mask_en = true,
@@ -9513,7 +9397,6 @@ imadd64_unfolded:
       }
 
       struct pco_volcanic_bit b = {
-         .use_lut32 = false,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
          .sft1_mode = 0,
@@ -9558,7 +9441,6 @@ imadd64_unfolded:
          s0 = tmp;
       }
       struct pco_volcanic_bit b = {
-         .use_lut32 = false,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
          .mask_en = true,
@@ -9596,7 +9478,6 @@ imadd64_unfolded:
          s0 = tmp;
       }
       struct pco_volcanic_bit b = {
-         .use_lut32 = false,
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_NONE,
          .mask_en = true,
@@ -10697,8 +10578,9 @@ imadd64_unfolded:
          return false;
       }
 
-      /* BRN74247: integer texelFetch with dynamic REPLACE LOD requires
-       * num_mip_levels bounds guard; float nncoords is BRN74247-free.
+      /* BRN74247 ([V-PROBE:smp_texelfetch_dyn_lod] [V-HW:hw_smp_int_lod]):
+       * integer texelFetch with dynamic REPLACE LOD requires num_mip_levels
+       * bounds guard; float nncoords is BRN74247-free.
        */
       if (lodm == 1U && int_coords) {
          mesa_loge("pco-volcanic: BRN74247: int_coords REPLACE SMP requires guard");

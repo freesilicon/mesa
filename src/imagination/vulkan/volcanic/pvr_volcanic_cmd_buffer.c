@@ -3539,7 +3539,6 @@ static unsigned pvr_volcanic_build_fill_buffer_usc(bool use_cs_wgid,
    off += pvr_volcanic_encode_sh_to_i0(out + off, 2U, 1U);
 
    struct pco_volcanic_bit copy_val = {
-      .use_lut32 = false,
       .cc = PCO_VOLCANIC_CC_P0,
       .sf = PCO_VOLCANIC_SF_0,
       .fence_wait = 2U,
