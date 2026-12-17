@@ -114,10 +114,10 @@ SPDX-License-Identifier: MIT
     <value name="R10B10G10A2"               value="55"/>
     <value name="X8S8S8U8"                  value="56"/>
     <value name="U24ST8"                    value="57"/>
-    <value name="F10F11F11"                 value="58"/>
+    <!-- 58: 10-10-10-2 variant -->
     <value name="VYUY"                      value="59"/>
     <value name="UYVY"                      value="60"/>
-    <value name="YVYU"                      value="61"/>
+    <value name="F10F11F11"                 value="61"/>
     <value name="YUYV"                      value="62"/>
     <value name="F10F10F10A2"               value="63"/>
     <value name="YUV420_2PLANE_MACRO_BLOCK" value="64"/>

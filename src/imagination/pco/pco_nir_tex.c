@@ -50,21 +50,36 @@ static bool lower_tex_query_basic(nir_builder *b,
                                   nir_tex_instr *tex,
                                   nir_def *tex_state,
                                   nir_def *tex_meta,
+                                  nir_def *tex_elem,
+                                  unsigned tex_desc_set,
+                                  unsigned tex_binding,
+                                  bool is_volcanic,
                                   pco_data *data)
 {
    nir_def *new_def;
+   nir_def *tex_word2 = NULL;
 
    b->cursor = nir_before_instr(&tex->instr);
+
+   if (is_volcanic && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF) {
+      tex_word2 = nir_load_tex_meta_pco(b,
+                                        2U,
+                                        tex_elem,
+                                        .desc_set = tex_desc_set,
+                                        .binding = tex_binding);
+   }
 
    switch (tex->op) {
    case nir_texop_query_levels:
       data->common.uses.usclib = true;
-      new_def = usclib_tex_state_levels(b, tex_state);
+      new_def = is_volcanic ? usclib_volcanic_tex_state_levels(b, tex_word2)
+                            : usclib_tex_state_levels(b, tex_state);
       break;
 
    case nir_texop_texture_samples:
       data->common.uses.usclib = true;
-      new_def = usclib_tex_state_samples(b, tex_state);
+      new_def = is_volcanic ? usclib_volcanic_tex_state_samples(b, tex_word2)
+                            : usclib_tex_state_samples(b, tex_state);
       break;
 
    case nir_texop_txs: {
@@ -81,13 +96,24 @@ static bool lower_tex_query_basic(nir_builder *b,
       nir_def *is_array = nir_imm_bool(b, tex->is_array);
       nir_def *is_image = nir_imm_bool(b, false);
       nir_def *lod = get_src_def(tex, nir_tex_src_lod);
-      nir_def *size_comps = usclib_tex_state_size(b,
-                                                  tex_state,
-                                                  num_comps,
-                                                  dim,
-                                                  is_array,
-                                                  is_image,
-                                                  lod);
+      nir_def *size_comps =
+         is_volcanic
+            ? usclib_volcanic_tex_state_size(b,
+                                             nir_channels(b, tex_state, 0x3),
+                                             nir_channels(b, tex_state, 0xc),
+                                             tex_word2,
+                                             num_comps,
+                                             dim,
+                                             is_array,
+                                             is_image,
+                                             lod)
+            : usclib_tex_state_size(b,
+                                    tex_state,
+                                    num_comps,
+                                    dim,
+                                    is_array,
+                                    is_image,
+                                    lod);
 
       data->common.uses.usclib = true;
 
@@ -515,7 +541,15 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                              .binding = tex_binding);
 
    if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod)
-      return lower_tex_query_basic(b, tex, tex_state, tex_meta, data);
+      return lower_tex_query_basic(b,
+                                   tex,
+                                   tex_state,
+                                   tex_meta,
+                                   tex_elem,
+                                   tex_desc_set,
+                                   tex_binding,
+                                   dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC,
+                                   data);
 
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
@@ -675,7 +709,11 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          nir_def *array_index = int_array_index;
          assert(array_index);
 
-         nir_def *array_max = usclib_tex_state_array_max(b, tex_state);
+         nir_def *array_max =
+            dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+               ? usclib_volcanic_tex_state_array_max(
+                    b, nir_channels(b, tex_state, 0xc))
+               : usclib_tex_state_array_max(b, tex_state);
          array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
          if (is_cube_array)
             array_index = nir_imul_imm(b, array_index, 6);
@@ -691,7 +729,11 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
          nir_def *array_offset = nir_imul(b, array_index, array_stride);
 
-         nir_def *base_addr = usclib_tex_state_address(b, tex_state);
+         nir_def *base_addr =
+            dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+               ? usclib_volcanic_tex_state_address(
+                    b, nir_channels(b, tex_state, 0xc))
+               : usclib_tex_state_address(b, tex_state);
          nir_def *base_addr_lo = nir_channel(b, base_addr, 0);
          nir_def *base_addr_hi = nir_channel(b, base_addr, 1);
 
@@ -1106,13 +1148,32 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       nir_def *dim = nir_imm_int(b, image_dim);
       nir_def *is_array_ = nir_imm_bool(b, is_array);
       nir_def *is_image = nir_imm_bool(b, true);
-      nir_def *size_comps = usclib_tex_state_size(b,
-                                                  tex_state,
-                                                  num_comps,
-                                                  dim,
-                                                  is_array_,
-                                                  is_image,
-                                                  lod);
+      nir_def *size_comps;
+      if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+         nir_def *tex_word2 = nir_load_tex_meta_pco(b,
+                                                    2U,
+                                                    elem,
+                                                    .desc_set = desc_set,
+                                                    .binding = binding);
+         size_comps =
+            usclib_volcanic_tex_state_size(b,
+                                           nir_channels(b, tex_state, 0x3),
+                                           nir_channels(b, tex_state, 0xc),
+                                           tex_word2,
+                                           num_comps,
+                                           dim,
+                                           is_array_,
+                                           is_image,
+                                           lod);
+      } else {
+         size_comps = usclib_tex_state_size(b,
+                                            tex_state,
+                                            num_comps,
+                                            dim,
+                                            is_array_,
+                                            is_image,
+                                            lod);
+      }
 
       data->common.uses.usclib = true;
 
@@ -1429,17 +1490,42 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          nir_def *dim = nir_imm_int(b, image_dim);
          nir_def *_is_array = nir_imm_bool(b, is_array);
          nir_def *is_image = nir_imm_bool(b, true);
-         nir_def *size_comps = usclib_tex_state_size(b,
-                                                     tex_state,
-                                                     num_comps,
-                                                     dim,
-                                                     _is_array,
-                                                     is_image,
-                                                     lod);
-
-         twiddled_offset = usclib_twiddle2d(b,
-                                            nir_channels(b, coords, 0b11),
-                                            nir_channels(b, size_comps, 0b11));
+         const bool is_volcanic =
+            dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+         nir_def *size_comps;
+         if (is_volcanic) {
+            nir_def *tex_word2 = nir_load_tex_meta_pco(b,
+                                                       2U,
+                                                       elem,
+                                                       .desc_set = desc_set,
+                                                       .binding = binding);
+            size_comps =
+               usclib_volcanic_tex_state_size(b,
+                                              nir_channels(b, tex_state, 0x3),
+                                              nir_channels(b, tex_state, 0xc),
+                                              tex_word2,
+                                              num_comps,
+                                              dim,
+                                              _is_array,
+                                              is_image,
+                                              lod);
+            twiddled_offset =
+               usclib_volcanic_twiddle2d(b,
+                                         nir_channels(b, coords, 0b11),
+                                         nir_channels(b, size_comps, 0b11));
+         } else {
+            size_comps = usclib_tex_state_size(b,
+                                               tex_state,
+                                               num_comps,
+                                               dim,
+                                               _is_array,
+                                               is_image,
+                                               lod);
+            twiddled_offset =
+               usclib_twiddle2d(b,
+                                nir_channels(b, coords, 0b11),
+                                nir_channels(b, size_comps, 0b11));
+         }
          data->common.uses.usclib = true;
 
          twiddled_offset =
@@ -1459,13 +1545,32 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          nir_def *dim = nir_imm_int(b, image_dim);
          nir_def *_is_array = nir_imm_bool(b, is_array);
          nir_def *is_image = nir_imm_bool(b, true);
-         nir_def *size_comps = usclib_tex_state_size(b,
-                                                     tex_state,
-                                                     num_comps,
-                                                     dim,
-                                                     _is_array,
-                                                     is_image,
-                                                     lod);
+         nir_def *size_comps;
+         if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+            nir_def *tex_word2 = nir_load_tex_meta_pco(b,
+                                                       2U,
+                                                       elem,
+                                                       .desc_set = desc_set,
+                                                       .binding = binding);
+            size_comps =
+               usclib_volcanic_tex_state_size(b,
+                                              nir_channels(b, tex_state, 0x3),
+                                              nir_channels(b, tex_state, 0xc),
+                                              tex_word2,
+                                              num_comps,
+                                              dim,
+                                              _is_array,
+                                              is_image,
+                                              lod);
+         } else {
+            size_comps = usclib_tex_state_size(b,
+                                               tex_state,
+                                               num_comps,
+                                               dim,
+                                               _is_array,
+                                               is_image,
+                                               lod);
+         }
 
          twiddled_offset = usclib_twiddle3d(b, coords, size_comps);
          data->common.uses.usclib = true;
@@ -1484,7 +1589,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       if (is_array) {
          assert(array_index);
-         nir_def *array_max = usclib_tex_state_array_max(b, tex_state);
+         nir_def *array_max =
+            dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+               ? usclib_volcanic_tex_state_array_max(
+                    b, nir_channels(b, tex_state, 0xc))
+               : usclib_tex_state_array_max(b, tex_state);
          array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
 
          nir_def *tex_meta = nir_load_tex_meta_pco(b,
@@ -1503,9 +1612,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       /* Buffer atomics use the linear byte address in STRIDE_IMAGE_WORD1.
        * The shared heap index occupies WORD0 and does not affect WORD1.
        */
-      nir_def *base_addr = volcanic_buffer
-                              ? usclib_volcanic_tex_state_address(b, nir_channels(b, tex_state, 0xc))
-                              : usclib_tex_state_address(b, tex_state);
+      nir_def *base_addr =
+         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+            ? usclib_volcanic_tex_state_address(
+                 b, nir_channels(b, tex_state, 0xc))
+            : usclib_tex_state_address(b, tex_state);
       data->common.uses.usclib = true;
       nir_def *base_addr_lo = nir_channel(b, base_addr, 0);
       nir_def *base_addr_hi = nir_channel(b, base_addr, 1);
@@ -1690,7 +1801,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          nir_def *array_index = int_array_index;
          assert(array_index);
 
-         nir_def *array_max = usclib_tex_state_array_max(b, tex_state);
+         nir_def *array_max =
+            dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+               ? usclib_volcanic_tex_state_array_max(
+                    b, nir_channels(b, tex_state, 0xc))
+               : usclib_tex_state_array_max(b, tex_state);
          array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
 
          nir_def *tex_meta = nir_load_tex_meta_pco(b,
@@ -1704,7 +1819,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
          nir_def *array_offset = nir_imul(b, array_index, array_stride);
 
-         nir_def *base_addr = usclib_tex_state_address(b, tex_state);
+         nir_def *base_addr =
+            dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+               ? usclib_volcanic_tex_state_address(
+                    b, nir_channels(b, tex_state, 0xc))
+               : usclib_tex_state_address(b, tex_state);
          nir_def *base_addr_lo = nir_channel(b, base_addr, 0);
          nir_def *base_addr_hi = nir_channel(b, base_addr, 1);
 

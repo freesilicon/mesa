@@ -734,7 +734,7 @@ struct pvr_volcanic_sub_cmd {
    uint16_t draw_bbox_min_y;
    uint16_t draw_bbox_max_x;
    uint16_t draw_bbox_max_y;
-   VkFormat color_format;
+   VkFormat color_formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t pout_dwords;
    uint32_t max_fs_shared_dwords;
    uint32_t usc_pixel_output_ctrl;
@@ -775,14 +775,14 @@ struct pvr_volcanic_sub_cmd {
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t isp_ctl;
    uint32_t isp_xtp_pipe_enable;
-   uint32_t pbe_state_words[3];
-   uint64_t pbe_reg_words[3];
+   uint32_t pbe_state_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
+   uint64_t pbe_reg_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
    uint64_t pds_bgnd[3];
    uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
-   uint32_t eot_usc_words[40];
+   uint32_t eot_usc_words[256];
    uint32_t eot_usc_dwords;
-   uint32_t bgnd_usc_words[32];
+   uint32_t bgnd_usc_words[256];
    uint32_t bgnd_usc_dwords;
    pvr_dev_addr_t bgnd_tex_state_addr;
    uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
@@ -984,7 +984,7 @@ struct pvr_volcanic_cmd_buffer {
    VkRect2D render_area;
    struct pvr_volcanic_attachment_state *attachments;
    const struct pvr_volcanic_sub_cmd *render_sub_cmd;
-   const struct pvr_image_view *color_view;
+   const struct pvr_image_view *color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    const struct pvr_image_view *ds_view;
 
    const struct pvr_descriptor_set *compute_desc_sets[PVR_MAX_DESCRIPTOR_SETS];

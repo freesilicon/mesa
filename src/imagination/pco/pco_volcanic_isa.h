@@ -742,6 +742,18 @@ bool pco_volcanic_psb_wr_is_valid(const struct pco_volcanic_psb_wr *in);
 bool pco_volcanic_validate_binary(const uint32_t *words,
                                   unsigned num_dwords,
                                   unsigned *fail_dword_out);
+struct pco_volcanic_bgnd_clear_rt {
+   uint32_t packed_words[4];
+   unsigned word_count;
+   unsigned pout_offset;
+};
+
+uint32_t pco_volcanic_build_bgnd_clear_mrt_usc(
+   const struct pco_volcanic_bgnd_clear_rt *rts,
+   unsigned rt_count,
+   uint32_t *out,
+   unsigned out_cap);
+
 uint32_t pco_volcanic_build_bgnd_clear_usc(const uint32_t *packed_words,
                                            unsigned word_count,
                                            uint32_t out[static 32]);

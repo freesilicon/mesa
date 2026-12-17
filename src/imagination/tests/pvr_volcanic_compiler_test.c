@@ -13587,6 +13587,91 @@ int main(void)
    test_volcanic_wide_vec_small_budget(volcanic_ctx);
    test_volcanic_multi_dest_no_alias(volcanic_ctx);
 
+   /* Verify multi-RT BGND clear encoding (including multi-dword pout>=2 PSB_WR). */
+   {
+      const struct pco_volcanic_bgnd_clear_rt rts[2] = {
+         { .pout_offset = 0U, .word_count = 1U, .packed_words = { 0x11223344U } },
+         { .pout_offset = 2U, .word_count = 2U, .packed_words = { 0x55667788U, 0x99aabbccU } },
+      };
+      uint32_t usc[64] = { 0 };
+      const uint32_t ndw =
+         pco_volcanic_build_bgnd_clear_mrt_usc(rts, ARRAY_SIZE(rts), usc, ARRAY_SIZE(usc));
+      test_check(ndw > 0U && ndw <= ARRAY_SIZE(usc), "bgnd_clear_mrt_usc size");
+      test_check(pco_volcanic_validate_binary(usc, ndw, NULL),
+                 "bgnd_clear_mrt_usc passes binary validator");
+      unsigned wr_idx = 0U;
+      const unsigned exp_pout[3] = { 0U, 2U, 3U };
+      for (unsigned pos = 0U, len = 0U; pos < ndw; pos += len) {
+         len = pco_volcanic_packet_len(usc + pos, ndw - pos);
+         test_check(len > 0U && pos + len <= ndw, "bgnd_clear_mrt_usc packet len");
+         if (pco_volcanic_classify_w0(usc[pos]) == PCO_VOLCANIC_FAM_PSB_WR) {
+            struct pco_volcanic_psb_wr wr = { 0 };
+            test_check(pco_volcanic_decode_psb_wr(usc + pos, len, &wr, NULL),
+                       "bgnd_clear_mrt_usc decode psb_wr");
+            test_check(wr_idx < ARRAY_SIZE(exp_pout) &&
+                       wr.wr_mode == 1U && wr.pout == exp_pout[wr_idx] &&
+                       wr.end_flag == (wr_idx + 1U == ARRAY_SIZE(exp_pout)),
+                       "bgnd_clear_mrt_usc pout & end_flag");
+            wr_idx++;
+         }
+      }
+      test_check(wr_idx == ARRAY_SIZE(exp_pout), "bgnd_clear_mrt_usc write count");
+   }
+
+   /* Verify Volcanic txs lowers against tex_meta (IMAGE_WORD2) and encodes cleanly. */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_txs_fs");
+      b.shader->info.internal = false;
+      nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_ivec_type(2), "out_sz");
+      out_c->data.location = FRAG_RESULT_DATA0;
+      nir_tex_instr *txs = nir_tex_instr_create(b.shader, 1);
+      txs->op = nir_texop_txs;
+      txs->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txs->dest_type = nir_type_int32;
+      txs->texture_index = pco_pack_desc(0, 0);
+      txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+      nir_def_init(&txs->instr, &txs->def, 2, 32);
+      nir_builder_instr_insert(&b, &txs->instr);
+      nir_store_var(&b, out_c, &txs->def, 0x3);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 1U;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R32G32_SINT;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R32G32_SINT;
+      data.fs.blend_opts.rt[0].colormask = 0xfU;
+      data.fs.uses.olchk_skip = true;
+      pco_binding_data bind0 = { .is_img_smp = true, .used = true };
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = 1U;
+      data.common.desc_sets[0].bindings = &bind0;
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      test_check(data.common.uses.usclib, "volcanic_txs_fs lowers via usclib");
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 2U };
+      data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 8U };
+      data.common.desc_sets[0].bindings[0].range =
+         (pco_range){ .start = 0U, .count = 8U, .stride = 8U };
+      data.common.shareds = 8U;
+      pco_shader *shader = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(shader != NULL, "volcanic_txs_fs trans_nir");
+      pco_process_ir(volcanic_ctx, shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK &&
+                 pco_shader_binary_size(shader) > 0U,
+                 "volcanic_txs_fs encode OK");
+      validate_volcanic_binary_stream(pco_shader_binary_data(shader),
+                                      pco_shader_binary_size(shader) / sizeof(uint32_t),
+                                      NULL, NULL, NULL, NULL, NULL);
+      ralloc_free(mem_ctx);
+      ralloc_free(b.shader);
+   }
+
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 

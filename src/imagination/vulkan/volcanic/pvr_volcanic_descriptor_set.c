@@ -184,16 +184,14 @@ static void pvr_volcanic_set_storage_pck_info(
    }
    set->storage_pck_info[slot] = pck_info;
 
-   /* In-memory sets keep hardware TEXSTATE in tex_state_mapping and expose
-    * formatless pack metadata through mapping->meta[].
+   /* In-memory sets keep hardware TEXSTATE in set->mapping and expose
+    * formatless pack metadata through meta[PCO_IMAGE_META_PCK_INFO].
     */
-   if (set->tex_state_mapping) {
-      uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
-      if (dst && binding->stride >= sizeof(struct pvr_image_descriptor)) {
-         struct pvr_image_descriptor *img_desc =
-            (struct pvr_image_descriptor *)dst;
-         img_desc->meta[PCO_IMAGE_META_PCK_INFO] = pck_info;
-      }
+   uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
+   if (dst && binding->stride >= sizeof(struct pvr_image_descriptor)) {
+      struct pvr_image_descriptor *img_desc =
+         (struct pvr_image_descriptor *)dst;
+      img_desc->meta[PCO_IMAGE_META_PCK_INFO] = pck_info;
    }
 }
 

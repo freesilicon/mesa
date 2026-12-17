@@ -66,6 +66,7 @@ static void pvr_image_init_memlayout(struct pvr_device *device,
          image->memlayout = PVR_MEMLAYOUT_TWIDDLED;
       else if (device->pdevice->dev_info.ident.arch ==
                PVR_DEVICE_ARCH_VOLCANIC &&
+               !vk_format_is_block_compressed(image->vk.format) &&
                !(image->vk.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
                !(image->vk.array_layers > 1U &&
                  (image->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
