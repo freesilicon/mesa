@@ -36,6 +36,10 @@ struct pvr_descriptor_set_layout_binding {
    unsigned offset; /** Offset within the descriptor set. */
    unsigned dynamic_buffer_idx;
    unsigned stride; /** Stride of each descriptor in this binding. */
+
+   /* Volcanic persistent texture_state_heap layout for in-memory sets. */
+   uint32_t tex_state_offset; /** Byte offset inside tex_state_bo (~0U if none). */
+   uint32_t tex_state_stride; /** Byte stride inside tex_state_bo (16/32/64 or 0). */
 };
 
 struct pvr_descriptor_set_layout {
@@ -54,6 +58,14 @@ struct pvr_descriptor_set_layout {
    uint32_t stage_flags; /** Which stages can use this binding. */
 
    unsigned size; /** Size in bytes. */
+
+   /* Volcanic descriptor indexing metadata. */
+   bool has_update_after_bind;
+   bool has_variable_descriptor_count;
+   bool in_memory;
+   uint32_t variable_binding;
+   uint32_t tex_state_size;
+   uint32_t fixed_tex_state_size;
 };
 
 struct pvr_descriptor_pool {
@@ -82,6 +94,13 @@ struct pvr_descriptor_set {
    pvr_dev_addr_t dev_addr; /** Descriptor set device address. */
    void *mapping; /** Descriptor set CPU mapping. */
    uint32_t update_gen; /** Monotonic generation bumped on descriptor writes. */
+
+   /* Volcanic persistent texture_state_heap slice for bindless/UAB sets. */
+   uint32_t variable_descriptor_count;
+   uint32_t tex_state_size;
+   struct pvr_suballoc_bo *tex_state_bo;
+   void *tex_state_mapping;
+   uint32_t tex_state_base_idx;
 
    struct pvr_buffer_descriptor dynamic_buffers[];
 };
