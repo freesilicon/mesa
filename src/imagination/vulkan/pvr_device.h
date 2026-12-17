@@ -143,6 +143,7 @@ struct pvr_device {
       bool opaque_blend_hsr;
       bool dump_rgn;
       const char *g4a2_bisect;
+      bool elide_noop_zls;
       uint64_t last_timestamp_ns;
       struct vk_pipeline_cache *mem_cache;
       struct pvr_pds_upload sh_dma_pds_code;

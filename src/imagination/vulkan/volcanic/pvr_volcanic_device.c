@@ -959,6 +959,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->volcanic.opaque_blend_hsr =
       !(opaque_hsr_env && strcmp(opaque_hsr_env, "0") == 0);
    device->volcanic.g4a2_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
+   const char *zls_elision_env = getenv("PVR_VOLCANIC_ZLS_ELISION");
+   device->volcanic.elide_noop_zls =
+      !zls_elision_env || (strcmp(zls_elision_env, "0") != 0 &&
+                           strcasecmp(zls_elision_env, "false") != 0);
    const char *dump_rgn_env = getenv("PVR_VOLCANIC_DUMP_RGN");
    device->volcanic.dump_rgn =
       dump_rgn_env && dump_rgn_env[0] != '\0' && dump_rgn_env[0] != '0';
