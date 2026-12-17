@@ -140,6 +140,7 @@ struct pvr_device {
       bool single_doutd;
       bool force_linear_morton;
       bool cpu_transfer;
+      bool opaque_blend_hsr;
       bool dump_rgn;
       const char *g4a2_bisect;
       bool elide_noop_zls;

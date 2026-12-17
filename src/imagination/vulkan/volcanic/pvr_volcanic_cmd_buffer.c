@@ -2131,7 +2131,16 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    u_foreach_bit(s, bound_sets) {
       const struct pvr_descriptor_set *set = desc_sets[s];
       const pco_range range = pipeline->compute.desc_set_ranges[s];
-      if (set->mapping && range.count && range.start + range.count <= sh_dwords) {
+      if ((pipeline->compute.desc_set_in_memory_mask & BITFIELD_BIT(s)) &&
+          range.count >= 3U && range.start + range.count <= sh_dwords) {
+         pvr_volcanic_clear_shared_gap(sh_img, &initialized, range.start, range.count);
+         const uint64_t set_va = set->dev_addr.addr;
+         sh_img[range.start + 0U] = (uint32_t)(set_va & 0xffffffffULL);
+         sh_img[range.start + 1U] = (uint32_t)(set_va >> 32);
+         sh_img[range.start + 2U] = set->tex_state_base_idx;
+         if (range.count > 3U)
+            sh_img[range.start + 3U] = 0U;
+      } else if (set->mapping && range.count && range.start + range.count <= sh_dwords) {
          pvr_volcanic_clear_shared_gap(sh_img, &initialized, range.start, range.count);
          memcpy(&sh_img[range.start],
                 set->mapping,
@@ -3890,6 +3899,7 @@ static void pvr_volcanic_cmd_copy_buffer_image(
       pvr_volcanic_gpu_transfer_enabled(device) && buf && img && buf->vma &&
       buf->vma->bo && img->vma && img->vma->bo &&
       img->memlayout == PVR_MEMLAYOUT_LINEAR &&
+      !(to_image && img->has_bptc_shadow) &&
       img->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
       buf->vma->bo_offset <= buf->vma->bo->size;
 
@@ -4085,6 +4095,7 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
       src_img->vma && src_img->vma->bo && dst_img->vma && dst_img->vma->bo &&
       src_img->memlayout == PVR_MEMLAYOUT_LINEAR &&
       dst_img->memlayout == PVR_MEMLAYOUT_LINEAR &&
+      !dst_img->has_bptc_shadow &&
       src_img->vk.samples == dst_img->vk.samples;
 
    for (uint32_t i = 0U; i < pCopyImageInfo->regionCount; i++) {
@@ -4529,91 +4540,9 @@ static uint32_t pvr_volcanic_build_bgnd_clear_usc(VkFormat format,
 {
    uint32_t packed[PVR_CLEAR_COLOR_ARRAY_SIZE];
    pvr_get_hw_clear_color(format, value, packed);
-   const unsigned count = DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
-   uint32_t n = 0;
-   uint32_t w[4];
-   unsigned len;
-   for (unsigned i = 0; i < count; ++i) {
-      /* CTRL.LIMM sl0, accumulator word (2-dw LIMM requires bcc=1 / W1[10]=1 on Volcanic). */
-      len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-         .op = PCO_VOLCANIC_CTRL_LIMM,
-         .bcc = 1U,
-         .dst = 0U,
-         .imm = packed[i],
-         .min_words = 2U,
-      }, w);
-      assert(len == 2U);
-      memcpy(&out[n], w, len * sizeof(uint32_t));
-      n += len;
-
-      /* INT.IADD r0, sl0, sc0 (u32, sf=W0, cc=ALWAYS) */
-      len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
-         .op = PCO_VOLCANIC_INT_TEST_NONE,
-         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-         .cc = PCO_VOLCANIC_CC_ALWAYS,
-         .sf = PCO_VOLCANIC_SF_0,
-         .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
-         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .dest_mask = true,
-         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
-         .dst1 = pco_vreg_none(),
-         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0U),
-         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .src3_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      }, w);
-      assert(len > 0U);
-      memcpy(&out[n], w, len * sizeof(uint32_t));
-      n += len;
-
-      if (i == 0) {
-         /* CTRL.OLCHK (0x800101dc) before pixel-output write. */
-         len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-            .op = PCO_VOLCANIC_CTRL_OLCHK,
-            .imm = 1U,
-         }, w);
-         assert(len == 1U && w[0] == 0x800101dcU);
-         out[n++] = w[0];
-      }
-
-      /* Only the final accumulator word ends the pixel output sequence. */
-      len = pco_volcanic_encode_psb_wr(&(struct pco_volcanic_psb_wr){
-         .cc = PCO_VOLCANIC_CC_ALWAYS,
-         .sf = PCO_VOLCANIC_SF_1,
-         .fence_set = 1U,
-         .fence_wait = 1U,
-         .wr_mode = 1U,
-         .end_flag = i + 1 == count,
-         .fmt_src0 = 2U,
-         .fmt_src1 = 1U,
-         .write_mask = 2U,
-         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
-         .src1 = pco_vreg_none(),
-         .pout = i,
-      }, w);
-      assert(len == 1U);
-      out[n++] = w[0];
-
-      if (i + 1 < count) {
-         /* Drain Desched-Fence D0 before the next PSB.WR sets D0 again. */
-         assert(n + 2U <= 32U);
-         out[n++] = 0x0000029cU;
-         out[n++] = 0x80040000U;
-      }
-   }
-
-   /* CTRL.END (0x8000031c) */
-   len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-      .op = PCO_VOLCANIC_CTRL_END,
-   }, w);
-   assert(len == 1U && w[0] == 0x8000031cU);
-   out[n++] = w[0];
-
-   return n;
+   const unsigned count =
+      DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
+   return pco_volcanic_build_bgnd_clear_usc(packed, count, out);
 }
 
 static void pvr_volcanic_setup_render_pass_pbe_isp(
@@ -4984,6 +4913,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
    const VkViewport *viewport,
    uint32_t front_face_op,
    const bool *desc_set_used,
+   const bool *desc_set_in_memory,
    const uint32_t *desc_set_sh_start,
    const uint32_t *desc_set_sh_count,
    const uint32_t *desc_set_dyn_sh_start,
@@ -5038,7 +4968,10 @@ static bool pvr_volcanic_build_stage_sh_pds(
          if (!desc_set_used[s])
             continue;
          const struct pvr_descriptor_set *set = cmd_buffer->draw.gfx_desc_sets[s];
-         if (tmpl->sets[s] != set || (set && tmpl->set_gens[s] != set->update_gen)) {
+         const bool in_mem = desc_set_in_memory && desc_set_in_memory[s];
+         const bool check_gen =
+            set && (!in_mem || (set->layout && set->layout->dynamic_buffer_count > 0U));
+         if (tmpl->sets[s] != set || (check_gen && tmpl->set_gens[s] != set->update_gen)) {
             tmpl_hit = false;
             break;
          }
@@ -5213,11 +5146,22 @@ static bool pvr_volcanic_build_stage_sh_pds(
       const uint32_t dyn_sh_base = desc_set_dyn_sh_start[s];
       assert(sh_base <= total_sh_dw);
       const unsigned set_dw = MIN2(desc_set_sh_count[s], total_sh_dw - sh_base);
+      const bool in_mem = desc_set_in_memory && desc_set_in_memory[s];
+      if (in_mem && desc_set_sh_count[s] >= 3U &&
+          sh_base + desc_set_sh_count[s] <= total_sh_dw) {
+         const uint64_t set_va =
+            (set && set->dev_addr.addr) ? set->dev_addr.addr : zero_va;
+         sh_buf[sh_base + 0U] = (uint32_t)(set_va & 0xffffffffULL);
+         sh_buf[sh_base + 1U] = (uint32_t)(set_va >> 32);
+         sh_buf[sh_base + 2U] = set ? set->tex_state_base_idx : 0U;
+         if (desc_set_sh_count[s] > 3U)
+            sh_buf[sh_base + 3U] = 0U;
+      }
       for (uint32_t b = 0U; b < layout->binding_count; b++) {
          const struct pvr_descriptor_set_layout_binding *bind =
             &layout->bindings[b];
          const bool is_dynamic = (bind->dynamic_buffer_idx != ~0U);
-         if (!is_dynamic && bind->offset == ~0U)
+         if (!is_dynamic && (in_mem || bind->offset == ~0U))
             continue;
          if (bind->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
             if (set && set->mapping &&
@@ -5711,6 +5655,7 @@ static void pvr_volcanic_emit_dce_draw_common(
                                            &vp,
                                            front_face_op,
                                            pipe->graphics.fs_desc_set_used,
+                                           pipe->graphics.fs_desc_set_in_memory,
                                            pipe->graphics.fs_desc_set_sh_start,
                                            pipe->graphics.fs_desc_set_sh_count,
                                            pipe->graphics.fs_desc_set_dyn_sh_start,
@@ -6576,6 +6521,7 @@ static void pvr_volcanic_emit_dce_draw_common(
                                            NULL,
                                            0U,
                                            pipe->graphics.vs_desc_set_used,
+                                           pipe->graphics.vs_desc_set_in_memory,
                                            pipe->graphics.vs_desc_set_sh_start,
                                            pipe->graphics.vs_desc_set_sh_count,
                                            pipe->graphics.vs_desc_set_dyn_sh_start,
