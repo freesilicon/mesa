@@ -48,6 +48,11 @@ struct live_range_entry {
    unsigned end;
 };
 
+static inline unsigned live_range_sweep_end(unsigned start, unsigned end)
+{
+   return end <= start ? start + 1U : end;
+}
+
 static int cmp_live_range_entry(const void *lhs, const void *rhs)
 {
    const struct live_range_entry *a = lhs;
@@ -714,6 +719,361 @@ static void spill_scalar_with_tmp_reload(unsigned var,
    pco_index(func->parent_shader, false);
 }
 
+static bool split_rpt_vec_mbyps(pco_func *func)
+{
+   bool progress = false;
+   unsigned num_ssas = func->next_ssa;
+   if (!num_ssas)
+      return false;
+
+   void *mem_ctx = ralloc_context(NULL);
+   pco_instr **ssa_defs = rzalloc_array_size(mem_ctx, sizeof(*ssa_defs), num_ssas);
+   unsigned *ssa_uses = rzalloc_array_size(mem_ctx, sizeof(*ssa_uses), num_ssas);
+   BITSET_WORD *unpacked_vecs =
+      rzalloc_array_size(mem_ctx, sizeof(*unpacked_vecs), BITSET_WORDS(num_ssas));
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest_ssa (pdest, instr) {
+         if (pdest->val < num_ssas)
+            ssa_defs[pdest->val] = instr;
+      }
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         if (psrc->val < num_ssas)
+            ++ssa_uses[psrc->val];
+      }
+   }
+
+   pco_foreach_instr_in_func_safe (instr, func) {
+      if (instr->op != PCO_OP_MBYP || !pco_instr_has_rpt(instr))
+         continue;
+
+      unsigned rpt = pco_instr_get_rpt(instr);
+      pco_ref comps[16];
+      if (rpt <= 1 || rpt > ARRAY_SIZE(comps))
+         continue;
+
+      pco_ref dest = instr->dest[0];
+      pco_ref src = instr->src[0];
+      if (!pco_ref_is_ssa(dest) || !pco_ref_is_ssa(src) ||
+          pco_ref_get_chans(dest) != rpt || pco_ref_get_chans(src) != rpt ||
+          !pco_refs_are_equal(src, pco_ref_reset_mods(src), true))
+         continue;
+
+      enum pco_exec_cnd exec_cnd = pco_instr_has_exec_cnd(instr)
+                                      ? pco_instr_get_exec_cnd(instr)
+                                      : PCO_EXEC_CND_E1_ZX;
+
+      pco_instr *src_def = src.val < num_ssas ? ssa_defs[src.val] : NULL;
+      bool can_unpack_vec =
+         src_def && src_def->op == PCO_OP_VEC && src_def->num_srcs == rpt &&
+         (!pco_instr_has_exec_cnd(src_def) ||
+          pco_instr_get_exec_cnd(src_def) == PCO_EXEC_CND_E1_ZX ||
+          pco_instr_get_exec_cnd(src_def) == exec_cnd);
+      if (can_unpack_vec) {
+         for (unsigned u = 0; u < rpt; ++u) {
+            if (!pco_ref_is_ssa(src_def->src[u]) ||
+                pco_ref_get_chans(src_def->src[u]) != 1) {
+               can_unpack_vec = false;
+               break;
+            }
+         }
+      }
+
+      pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
+      unsigned bits = pco_ref_get_bits(dest);
+      for (unsigned u = 0; u < rpt; ++u) {
+         pco_ref elem = can_unpack_vec ? src_def->src[u]
+                                       : pco_ref_new_ssa(func, bits, 1);
+         if (!can_unpack_vec)
+            pco_comp(&b, elem, src, pco_ref_val16(u));
+
+         pco_ref dst_elem = pco_ref_new_ssa(func, bits, 1);
+         pco_mbyp(&b, dst_elem, elem, .exec_cnd = exec_cnd);
+         comps[u] = dst_elem;
+      }
+
+      pco_vec(&b, dest, rpt, comps, .exec_cnd = exec_cnd);
+
+      if (can_unpack_vec)
+         BITSET_SET(unpacked_vecs, src.val);
+      if (src.val < num_ssas)
+         --ssa_uses[src.val];
+
+      pco_instr_delete(instr);
+      progress = true;
+   }
+
+   if (progress) {
+      pco_foreach_instr_in_func_safe_rev (instr, func) {
+         if (instr->op != PCO_OP_VEC || !pco_ref_is_ssa(instr->dest[0]))
+            continue;
+         unsigned val = instr->dest[0].val;
+         if (val < num_ssas && BITSET_TEST(unpacked_vecs, val) &&
+             !ssa_uses[val]) {
+            pco_foreach_instr_src_ssa (psrc, instr) {
+               if (psrc->val < num_ssas && ssa_uses[psrc->val])
+                  --ssa_uses[psrc->val];
+            }
+            pco_instr_delete(instr);
+         }
+      }
+
+      pco_index(func->parent_shader, false);
+   }
+
+   ralloc_free(mem_ctx);
+   return progress;
+}
+
+struct wide_vec_load_info {
+   pco_instr *instr;
+   struct util_dynarray comps;
+   bool can_split;
+};
+
+static pco_ref ra_offset_byte_ref(pco_builder *b,
+                                  pco_func *func,
+                                  pco_ref base_ref,
+                                  unsigned byte_off,
+                                  enum pco_exec_cnd exec_cnd)
+{
+   if (!byte_off)
+      return base_ref;
+
+   if (pco_ref_is_imm(base_ref)) {
+      pco_ref sum = pco_ref_new_ssa32(func);
+      pco_movi32(b, sum, pco_ref_imm32(pco_ref_get_imm(base_ref) + byte_off),
+                 .exec_cnd = exec_cnd);
+      return sum;
+   }
+
+   pco_ref imm = pco_ref_new_ssa32(func);
+   pco_movi32(b, imm, pco_ref_imm32(byte_off), .exec_cnd = exec_cnd);
+
+   if (pco_refs_are_equal(base_ref, pco_zero, true))
+      return imm;
+
+   pco_ref base_ssa = base_ref;
+   if (!pco_ref_is_ssa(base_ssa)) {
+      base_ssa = pco_ref_new_ssa32(func);
+      if (pco_ref_is_reg(base_ref) &&
+          pco_ref_get_reg_class(base_ref) == PCO_REG_CLASS_SPEC) {
+         pco_movs1(b, base_ssa, base_ref, .exec_cnd = exec_cnd);
+      } else {
+         pco_mbyp(b, base_ssa, base_ref, .exec_cnd = exec_cnd);
+      }
+   }
+
+   pco_ref sum = pco_ref_new_ssa32(func);
+   pco_iadd32(b, sum, base_ssa, imm, pco_ref_null(), .exec_cnd = exec_cnd);
+   return sum;
+}
+
+static pco_ref ra_offset_addr64_ref(pco_builder *b,
+                                    pco_func *func,
+                                    pco_ref addr,
+                                    unsigned byte_off,
+                                    enum pco_exec_cnd exec_cnd)
+{
+   if (!byte_off)
+      return addr;
+
+   pco_ref lo = pco_ref_new_ssa32(func);
+   pco_ref hi = pco_ref_new_ssa32(func);
+   if (pco_ref_is_ssa(addr)) {
+      pco_comp(b, lo, addr, pco_ref_val16(0));
+      pco_comp(b, hi, addr, pco_ref_val16(1));
+   } else {
+      pco_mbyp(b, lo, pco_ref_offset(pco_ref_chans(addr, 1U), 0U),
+               .exec_cnd = exec_cnd);
+      pco_mbyp(b, hi, pco_ref_offset(pco_ref_chans(addr, 1U), 1U),
+               .exec_cnd = exec_cnd);
+   }
+
+   pco_ref imm = pco_ref_new_ssa32(func);
+   pco_movi32(b, imm, pco_ref_imm32(byte_off), .exec_cnd = exec_cnd);
+
+   pco_ref new_lo = pco_ref_new_ssa32(func);
+   pco_ref new_hi = pco_ref_new_ssa32(func);
+   pco_add64_32(b, new_lo, new_hi, lo, hi, imm, pco_ref_null(),
+                .exec_cnd = exec_cnd);
+
+   pco_ref new_addr = pco_ref_new_ssa(func, 32, 2);
+   pco_ref comps[2] = { new_lo, new_hi };
+   pco_vec(b, new_addr, 2, comps, .exec_cnd = exec_cnd);
+   return new_addr;
+}
+
+static pco_ref emit_split_ld_chunk(pco_builder *b,
+                                   pco_func *func,
+                                   pco_instr *ld,
+                                   unsigned off_dwords,
+                                   unsigned chunk_dwords,
+                                   bool is_last,
+                                   enum pco_exec_cnd exec_cnd)
+{
+   unsigned byte_off = off_dwords * 4U;
+   pco_ref dest = pco_ref_new_ssa(func, 32, chunk_dwords);
+   bool olchk = pco_instr_has_olchk(ld) && pco_instr_get_olchk(ld);
+   bool atom = pco_instr_has_atom(ld) && pco_instr_get_atom(ld);
+   bool end = is_last && pco_instr_has_end(ld) && pco_instr_get_end(ld);
+   enum pco_mcu_cache_mode_ld cache_mode =
+      pco_instr_get_mcu_cache_mode_ld(ld);
+
+   switch (ld->op) {
+   case PCO_OP_LD_BUFFER: {
+      pco_ref off =
+         ra_offset_byte_ref(b, func, ld->src[3], byte_off, exec_cnd);
+      pco_ld_buffer(b, dest, ld->src[0], pco_ref_imm8(chunk_dwords),
+                    ld->src[2], off,
+                    .olchk = olchk, .exec_cnd = exec_cnd, .end = end,
+                    .atom = atom, .mcu_cache_mode_ld = cache_mode);
+      break;
+   }
+
+   case PCO_OP_LD: {
+      pco_ref addr =
+         ra_offset_addr64_ref(b, func, ld->src[2], byte_off, exec_cnd);
+      pco_ld(b, dest, ld->src[0], pco_ref_imm8(chunk_dwords), addr,
+             .olchk = olchk, .exec_cnd = exec_cnd, .end = end,
+             .atom = atom, .mcu_cache_mode_ld = cache_mode);
+      break;
+   }
+
+   case PCO_OP_LD_BOUNDED: {
+      pco_ref addr = ld->src[2];
+      pco_ref off = ld->src[3];
+      if (pco_ref_is_reg(addr) &&
+          pco_ref_get_reg_class(addr) == PCO_REG_CLASS_SHARED) {
+         off = ra_offset_byte_ref(b, func, off, byte_off, exec_cnd);
+      } else {
+         addr = ra_offset_addr64_ref(b, func, addr, byte_off, exec_cnd);
+      }
+      pco_ref access_off =
+         ra_offset_byte_ref(b, func, ld->src[4], byte_off, exec_cnd);
+      pco_ld_bounded(b, dest, ld->src[0], pco_ref_imm8(chunk_dwords),
+                     addr, off, access_off, ld->src[5],
+                     .olchk = olchk, .exec_cnd = exec_cnd, .end = end,
+                     .atom = atom, .mcu_cache_mode_ld = cache_mode);
+      break;
+   }
+
+   default:
+      UNREACHABLE("");
+   }
+
+   if (!is_last)
+      pco_wdf(b, ld->src[0]);
+
+   return dest;
+}
+
+/**
+ * \brief Splits wide (> PCO_SPILL_MAX_SRC_REGS) DMA loads consumed solely by
+ *        component extracts into spillable <= 4-channel chunks on RA retry.
+ */
+static bool split_wide_vec_loads(pco_func *func)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   struct hash_table_u64 *wide_loads = _mesa_hash_table_u64_create(mem_ctx);
+   struct util_dynarray load_list;
+   util_dynarray_init(&load_list, mem_ctx);
+
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op != PCO_OP_LD_BUFFER && instr->op != PCO_OP_LD &&
+          instr->op != PCO_OP_LD_BOUNDED)
+         continue;
+
+      if (!pco_ref_is_ssa(instr->dest[0]) ||
+          pco_ref_get_bits(instr->dest[0]) != 32U ||
+          !pco_ref_is_imm(instr->src[1]))
+         continue;
+
+      unsigned chans = pco_ref_get_chans(instr->dest[0]);
+      unsigned dwords = pco_ref_get_imm(instr->src[1]);
+      if (chans <= PCO_SPILL_MAX_SRC_REGS || dwords != chans)
+         continue;
+
+      struct wide_vec_load_info *info = rzalloc(mem_ctx, struct wide_vec_load_info);
+      info->instr = instr;
+      info->can_split = true;
+      util_dynarray_init(&info->comps, mem_ctx);
+
+      _mesa_hash_table_u64_insert(wide_loads, instr->dest[0].val, info);
+      util_dynarray_append(&load_list, info);
+   }
+
+   if (!util_dynarray_num_elements(&load_list, struct wide_vec_load_info *)) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src (psrc, instr) {
+         if (!pco_ref_is_ssa(*psrc))
+            continue;
+
+         struct wide_vec_load_info *info =
+            _mesa_hash_table_u64_search(wide_loads, psrc->val);
+         if (!info)
+            continue;
+
+         if (instr->op == PCO_OP_COMP && psrc == &instr->src[0] &&
+             pco_ref_is_imm(instr->src[1]) &&
+             pco_ref_get_chans(instr->dest[0]) == 1U &&
+             pco_ref_get_imm(instr->src[1]) <
+                pco_ref_get_chans(info->instr->dest[0])) {
+            util_dynarray_append(&info->comps, instr);
+         } else {
+            info->can_split = false;
+         }
+      }
+   }
+
+   bool progress = false;
+   util_dynarray_foreach (&load_list, struct wide_vec_load_info *, pinfo) {
+      struct wide_vec_load_info *info = *pinfo;
+      if (!info->can_split)
+         continue;
+
+      pco_instr *ld = info->instr;
+      unsigned total_chans = pco_ref_get_chans(ld->dest[0]);
+      unsigned num_chunks = DIV_ROUND_UP(total_chans, PCO_SPILL_MAX_SRC_REGS);
+      pco_ref *chunk_dests = rzalloc_array(mem_ctx, pco_ref, num_chunks);
+
+      enum pco_exec_cnd exec_cnd = pco_instr_has_exec_cnd(ld)
+                                      ? pco_instr_get_exec_cnd(ld)
+                                      : PCO_EXEC_CND_E1_ZX;
+      pco_builder b = pco_builder_create(func, pco_cursor_before_instr(ld));
+
+      for (unsigned c = 0; c < num_chunks; ++c) {
+         unsigned off = c * PCO_SPILL_MAX_SRC_REGS;
+         unsigned chunk = MIN2(PCO_SPILL_MAX_SRC_REGS, total_chans - off);
+         chunk_dests[c] = emit_split_ld_chunk(&b, func, ld, off, chunk,
+                                              c + 1U == num_chunks, exec_cnd);
+      }
+
+      util_dynarray_foreach (&info->comps, pco_instr *, pcomp) {
+         pco_instr *comp = *pcomp;
+         unsigned orig_chan = pco_ref_get_imm(comp->src[1]);
+         unsigned chunk_idx = orig_chan / PCO_SPILL_MAX_SRC_REGS;
+         unsigned new_chan = orig_chan % PCO_SPILL_MAX_SRC_REGS;
+
+         comp->src[0] = chunk_dests[chunk_idx];
+         comp->src[1] = pco_ref_val16(new_chan);
+      }
+
+      pco_instr_delete(ld);
+      progress = true;
+   }
+
+   if (progress)
+      pco_index(func->parent_shader, false);
+
+   ralloc_free(mem_ctx);
+   return progress;
+}
+
 struct dma_addr_preferences {
    BITSET_WORD *nodes;
    unsigned temp_count;
@@ -953,6 +1313,14 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    bool only_32bit = used_bits == (1 << PCO_BITS_32);
    assert(only_32bit);
 
+   if (!ctx->allocable_temps && !ctx->allocable_vtxins) {
+      if (ctx->state >= PCO_RA_CTX_STATE_MAXIMUM) {
+         func->parent_shader->encode_status = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
+         ctx->state = PCO_RA_CTX_STATE_DONE;
+      }
+      return false;
+   }
+
    struct ra_regs *ra_regs =
       ra_alloc_reg_set(func,
                        ctx->allocable_temps + ctx->allocable_vtxins,
@@ -1072,17 +1440,30 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    /* Assign registers to classes. */
+   bool has_empty_class = false;
    hash_table_u64_foreach (ra_classes, entry) {
       const unsigned stride = entry.key;
       struct ra_class *ra_class = entry.data;
+      bool added = false;
 
-      for (unsigned t = 0; t < ctx->allocable_temps - (stride - 1); ++t)
-         ra_class_add_reg(ra_class, t);
+      if (stride > 0U && ctx->allocable_temps >= stride) {
+         for (unsigned t = 0; t <= ctx->allocable_temps - stride; ++t) {
+            ra_class_add_reg(ra_class, t);
+            added = true;
+         }
+      }
 
-      for (unsigned t = ctx->allocable_temps;
-           t < ctx->allocable_temps + ctx->allocable_vtxins - (stride - 1);
-           ++t)
-         ra_class_add_reg(ra_class, t);
+      if (stride > 0U && ctx->allocable_vtxins >= stride) {
+         for (unsigned t = ctx->allocable_temps;
+              t <= ctx->allocable_temps + ctx->allocable_vtxins - stride;
+              ++t) {
+            ra_class_add_reg(ra_class, t);
+            added = true;
+         }
+      }
+
+      if (!added)
+         has_empty_class = true;
    }
 
    ra_set_finalize(ra_regs, NULL);
@@ -1396,7 +1777,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       order[order_count++] = (struct live_range_entry){
          .var = var,
          .start = live_ranges[var].start,
-         .end = live_ranges[var].end,
+         .end = live_range_sweep_end(live_ranges[var].start,
+                                     live_ranges[var].end),
       };
    }
 
@@ -1411,7 +1793,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
       for (unsigned j = 0; j < active_count;) {
          unsigned a = active[j];
-         if (live_ranges[a].end <= cur_start) {
+         unsigned a_end =
+            live_range_sweep_end(live_ranges[a].start, live_ranges[a].end);
+         if (a_end <= cur_start) {
             active[j] = active[--active_count];
             continue;
          }
@@ -1425,8 +1809,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                } else if (cur >= num_ssas && cur < num_ssas + num_vregs &&
                           a < num_ssas) {
                   skip = vreg_dead_during(vreg_gaps, cur - num_ssas,
-                                          live_ranges[a].start,
-                                          live_ranges[a].end);
+                                          live_ranges[a].start, a_end);
                }
             }
             if (!skip)
@@ -1466,6 +1849,32 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
+   /* Ensure multi-dest instructions never alias distinct destinations. */
+   pco_foreach_instr_in_func_rev (instr, func) {
+      if (instr->num_dests < 2U)
+         continue;
+
+      unsigned nodes[8];
+      unsigned count = 0U;
+      for (unsigned d = 0U; d < instr->num_dests && count < ARRAY_SIZE(nodes); ++d) {
+         pco_ref dst = instr->dest[d];
+         if (pco_ref_is_ssa(dst)) {
+            struct vec_override *override =
+               _mesa_hash_table_u64_search(overrides, dst.val);
+            nodes[count++] = override ? override->ref.val : dst.val;
+         } else if (pco_ref_is_vreg(dst)) {
+            nodes[count++] = dst.val + num_ssas;
+         }
+      }
+
+      for (unsigned a = 0U; a < count; ++a) {
+         for (unsigned b = a + 1U; b < count; ++b) {
+            if (nodes[a] != nodes[b])
+               ra_add_node_interference(ra_graph, nodes[a], nodes[b]);
+         }
+      }
+   }
+
    bool allocated = ra_allocate(ra_graph);
    bool force_spill = PCO_DEBUG(RA_FORCE_SPILL);
    if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !allocated && !force_spill) {
@@ -1473,6 +1882,22 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       return false;
    }
    if (!allocated || force_spill) {
+      if (!force_spill && has_empty_class && ctx->state >= PCO_RA_CTX_STATE_MAXIMUM) {
+         if (split_wide_vec_loads(func)) {
+            ralloc_free(ra_regs);
+            return false;
+         }
+         if (ctx->state == PCO_RA_CTX_STATE_SPILLING) {
+            mesa_loge("pco_ra: vector register class exceeds allocable temps (%u); "
+                      "failing shader compilation cleanly",
+                      ctx->allocable_temps);
+            func->parent_shader->encode_status = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
+            ctx->state = PCO_RA_CTX_STATE_DONE;
+            ralloc_free(ra_regs);
+            return false;
+         }
+      }
+
       if (!force_spill && !ctx->no_overrides) {
          ctx->no_overrides = true;
          ralloc_free(ra_regs);
@@ -1551,10 +1976,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             ra_set_node_spill_cost(ra_graph, first, 0.0f);
 
             const unsigned first_start = live_ranges[first].start;
-            const unsigned first_end = live_ranges[first].end;
+            const unsigned first_end =
+               live_range_sweep_end(first_start, live_ranges[first].end);
             for (unsigned u = 0; u < num_spill_vars; ++u) {
+               unsigned u_end =
+                  live_range_sweep_end(live_ranges[u].start, live_ranges[u].end);
                if (!(live_ranges[u].start < first_end &&
-                     first_start < live_ranges[u].end)) {
+                     first_start < u_end)) {
                   ra_set_node_spill_cost(ra_graph, u, 0.0f);
                }
             }
@@ -1670,6 +2098,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          return false;
       }
 
+      if (split_wide_vec_loads(func)) {
+         ralloc_free(ra_regs);
+         return false;
+      }
+
       /* Phase 2: Fall back to spilling multi-channel SSAs (vec2/3/4/8, etc.)
        * when scalar and vreg spill candidates are exhausted.
        */
@@ -1746,6 +2179,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       first_signed = ra_get_best_spill_node(ra_graph);
       if (first_signed >= 0) {
          spill_scalar_with_tmp_reload((unsigned)first_signed, func, ctx);
+         ralloc_free(ra_regs);
+         return false;
+      }
+
+      if (split_rpt_vec_mbyps(func)) {
          ralloc_free(ra_regs);
          return false;
       }
@@ -2209,7 +2647,9 @@ bool pco_ra(pco_shader *shader)
                /* Leave room for encoder scratch when the live ranges fit.
                 * Retry up to the limit before using the full register file.
                 */
-               ctx.allocable_temps = MAX2(ctx.allocable_temps + 1, avail_limit - 2);
+               ctx.allocable_temps =
+                  MAX2(ctx.allocable_temps + 1,
+                       avail_limit > 2U ? avail_limit - 2U : 0U);
                continue;
             }
             /* Fallback to maximum temp allocation in case optimal allocation

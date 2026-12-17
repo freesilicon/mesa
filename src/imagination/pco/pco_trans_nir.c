@@ -1818,12 +1818,11 @@ static bool single_slot_workgroup(trans_ctx *tctx)
  * both halves still have SSA provenance. The encoder may subsequently copy
  * the pair through TEMPs and across block boundaries.
  */
-static nir_alu_instr *single_slot_shared_addr(trans_ctx *tctx, nir_def *addr)
+static nir_alu_instr *volcanic_shared_addr(trans_ctx *tctx, nir_def *addr)
 {
    if (tctx->stage != MESA_SHADER_COMPUTE || !tctx->shader->data.cs.global_shmem ||
        !tctx->pco_ctx->dev_info ||
-       tctx->pco_ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC ||
-       !single_slot_workgroup(tctx))
+       tctx->pco_ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC)
       return NULL;
 
    nir_scalar lo = nir_scalar_resolved(addr, 0);
@@ -1900,14 +1899,13 @@ static pco_instr *trans_load_global(trans_ctx *tctx,
    const enum pco_mcu_cache_mode_ld cache = get_ld_cache_mode(intr);
    nir_alu_instr *add = (chans <= 4 || chans == 8) && tctx->volcanic_cached_loads &&
                       cache != PCO_MCU_CACHE_MODE_LD_BYPASS
-      ? single_slot_shared_addr(tctx, intr->src[0].ssa)
+      ? volcanic_shared_addr(tctx, intr->src[0].ssa)
       : NULL;
    if (add) {
       const unsigned sh_base = tctx->shader->data.cs.shmem.start;
       assert(!(sh_base & 1U));
-      /* A cluster/slot offset into at most 32 KiB of shared memory per
-       * workgroup fits the signed DMA byte offset. Use the same coherent
-       * SH base + TEMP offset load as SSBOs.
+      /* A cluster/slot offset into global shared memory fits the signed
+       * DMA byte offset. Keep the SH base out of RA.
        */
       return pco_ld_buffer(&tctx->b,
                            dest,
@@ -1935,10 +1933,12 @@ static pco_instr *trans_store_global(trans_ctx *tctx,
    unsigned bits = pco_ref_get_bits(data_src);
    assert(bits == 32 && chans >= 1 && chans <= 4);
 
-   nir_alu_instr *add = single_slot_shared_addr(tctx, intr->src[1].ssa);
-   if (add && bits == 32) {
-      /* The bounded cluster/slot byte offset fits DMA's signed offset.
-       * Keep both words of the backing BO address in SH through RA.
+   nir_alu_instr *add = volcanic_shared_addr(tctx, intr->src[1].ssa);
+   const bool single_slot = single_slot_workgroup(tctx);
+   if (add && bits == 32 && (chans == 1 || pco_ref_is_ssa(data_src))) {
+      /* A cluster/slot offset into global shared memory fits DMA's signed
+       * offset. Keep both words of the backing BO address in SH through RA,
+       * and restrict workgroup_local caching to single-slot workgroups.
        */
       unsigned base = tctx->shader->data.cs.shmem.start;
       assert(!(base & 1U));
@@ -1948,7 +1948,7 @@ static pco_instr *trans_store_global(trans_ctx *tctx,
                              pco_ref_imm8(chans),
                              pco_ref_hwreg_vec(base, PCO_REG_CLASS_SHARED, 2),
                              pco_ref_nir_alu_src_t(add, 2, tctx),
-                             .workgroup_local = true,
+                             .workgroup_local = single_slot,
                              .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
    }
 
@@ -1974,7 +1974,7 @@ static pco_instr *trans_store_global(trans_ctx *tctx,
                       pco_ref_imm8(chans),
                       addr_data,
                       pco_ref_null(),
-                      .workgroup_local = add != NULL,
+                      .workgroup_local = add != NULL && single_slot,
                       .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
 
    default:
@@ -3692,8 +3692,12 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       return pco_idf(&tctx->b, pco_ref_drc(PCO_DRC_0),
                      pco_ref_hwreg_vec(tctx->shader->data.cs.shmem.start,
                                        PCO_REG_CLASS_SHARED, 2),
-                     .workgroup_local = single_slot_workgroup(tctx) &&
-                        nir_intrinsic_memory_modes(intr) == (nir_var_mem_shared | nir_var_mem_global));
+                     .workgroup_local =
+                        (single_slot_workgroup(tctx) ||
+                         (nir_intrinsic_memory_scope(intr) <= SCOPE_SUBGROUP &&
+                          nir_intrinsic_execution_scope(intr) <= SCOPE_SUBGROUP)) &&
+                        nir_intrinsic_memory_modes(intr) ==
+                           (nir_var_mem_shared | nir_var_mem_global));
 
    case nir_intrinsic_mutex_pco:
       instr = pco_mutex(&tctx->b,

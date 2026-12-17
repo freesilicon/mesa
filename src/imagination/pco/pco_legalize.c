@@ -675,13 +675,33 @@ static bool legalize_pseudo_post_ra(pco_instr *instr)
       pco_ref src = instr->src[0];
 
       unsigned chan = pco_ref_get_imm(instr->src[1]);
-      assert(chan < pco_ref_get_chans(src));
+      unsigned chans = pco_ref_get_chans(dest);
+      assert(chans >= 1U);
+      assert(chan + chans <= pco_ref_get_chans(src));
 
-      /* Select the component/channel. */
-      src = pco_ref_chans(src, 1u);
-      src = pco_ref_offset(src, chan);
+      enum pco_exec_cnd exec_cnd = pco_instr_has_exec_cnd(instr)
+                                      ? pco_instr_get_exec_cnd(instr)
+                                      : PCO_EXEC_CND_E1_ZX;
+      if (chans == 1U) {
+         pco_ref src_elem = pco_ref_offset(pco_ref_chans(src, 1u), chan);
+         if (!pco_refs_are_equal(dest, src_elem, true))
+            pco_mbyp(&b, dest, src_elem, .exec_cnd = exec_cnd);
+      } else {
+         bool copy_rev = pco_ref_is_reg(dest) && pco_ref_is_reg(src) &&
+                         pco_ref_get_reg_class(dest) ==
+                            pco_ref_get_reg_class(src) &&
+                         dest.val > src.val + chan &&
+                         dest.val < src.val + chan + chans;
 
-      pco_mbyp(&b, dest, src);
+         for (unsigned i = 0U; i < chans; ++i) {
+            unsigned u = copy_rev ? (chans - 1U - i) : i;
+            pco_ref dst_elem = pco_ref_offset(pco_ref_chans(dest, 1u), u);
+            pco_ref src_elem =
+               pco_ref_offset(pco_ref_chans(src, 1u), chan + u);
+            if (!pco_refs_are_equal(dst_elem, src_elem, true))
+               pco_mbyp(&b, dst_elem, src_elem, .exec_cnd = exec_cnd);
+         }
+      }
 
       pco_instr_delete(instr);
       return true;

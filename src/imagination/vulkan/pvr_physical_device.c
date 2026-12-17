@@ -914,23 +914,16 @@ static bool pvr_physical_device_get_properties(
       /* Vulkan 1.1 */
       .subgroupSize = subgroup_size,
       .subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
-      /* Volcanic does not implement Rogue SETL/SAVL first-active-lane link
-       * election; advertise only BASIC_BIT until native Volcanic subgroup
-       * reduction/ballot lowering is verified so compute apps use shared-mem
-       * tree reductions instead of serialized first_invocation loops.
-       */
       .subgroupSupportedOperations =
-         dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
-            ? VK_SUBGROUP_FEATURE_BASIC_BIT
-            : (VK_SUBGROUP_FEATURE_BASIC_BIT |
-               VK_SUBGROUP_FEATURE_VOTE_BIT |
-               VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
-               VK_SUBGROUP_FEATURE_BALLOT_BIT |
-               VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
-               VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
-               VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
-               VK_SUBGROUP_FEATURE_ROTATE_BIT |
-               VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT),
+         VK_SUBGROUP_FEATURE_BASIC_BIT |
+         VK_SUBGROUP_FEATURE_VOTE_BIT |
+         VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+         VK_SUBGROUP_FEATURE_BALLOT_BIT |
+         VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+         VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
+         VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
+         VK_SUBGROUP_FEATURE_ROTATE_BIT |
+         VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT,
       .subgroupQuadOperationsInAllStages = false,
       .protectedNoFault = false,
 

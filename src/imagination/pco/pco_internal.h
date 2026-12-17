@@ -1859,7 +1859,9 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
                                        unsigned max_instances,
                                        bool multislot_slot_broadcast);
 #define PCO_VOLCANIC_FLAT_LOCAL_TAG 0x10000U
-bool pco_nir_lower_subgroups(nir_shader *shader, unsigned subgroup_size);
+bool pco_nir_lower_subgroups(nir_shader *shader,
+                             unsigned subgroup_size,
+                             bool is_volcanic);
 bool pco_nir_lower_tex(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_variables(nir_shader *shader, bool inputs, bool outputs);
 bool pco_nir_lower_vk(nir_shader *shader, pco_data *data);
