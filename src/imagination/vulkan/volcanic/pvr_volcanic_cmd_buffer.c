@@ -941,6 +941,10 @@ static void pvr_volcanic_setup_sub_cmd_zls(
    struct pvr_volcanic_sub_cmd *sub_cmd,
    const struct pvr_image_view *ds_view);
 
+static void pvr_volcanic_finalize_sub_cmd_zls(
+   const struct pvr_device *device,
+   struct pvr_volcanic_sub_cmd *sub_cmd);
+
 static void pvr_volcanic_sub_cmd_mark_external_write(
    struct pvr_volcanic_sub_cmd *sub,
    const struct pvr_image_view *view);
@@ -1001,6 +1005,9 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
                pvr_volcanic_pack_cr_isp_ctl(0x0007U, 0x7540U);
       }
    }
+
+   if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+      pvr_volcanic_finalize_sub_cmd_zls(cmd_buffer->device, sub_cmd);
 
    if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
        !pvr_csb_is_empty(&sub_cmd->control_stream) &&
@@ -5877,6 +5884,36 @@ static void pvr_volcanic_emit_dce_draw_common(
       }
    }
 
+   const bool draw_reads_depth =
+      (depth_test_enable && depth_cmp_vk != VK_COMPARE_OP_ALWAYS &&
+       depth_cmp_vk != VK_COMPARE_OP_NEVER) ||
+      (pipe && pipe->graphics.fs_uses_depth_feedback);
+   const bool draw_writes_depth = depth_write_flag;
+   const bool draw_reads_stencil =
+      stencil_enable &&
+      ((st_front.compareOp != VK_COMPARE_OP_ALWAYS &&
+        st_front.compareOp != VK_COMPARE_OP_NEVER) ||
+       (two_sided && st_back.compareOp != VK_COMPARE_OP_ALWAYS &&
+        st_back.compareOp != VK_COMPARE_OP_NEVER));
+   const bool draw_writes_stencil =
+      stencil_enable &&
+      ((st_front.writeMask != 0U &&
+        (st_front.failOp != VK_STENCIL_OP_KEEP ||
+         st_front.passOp != VK_STENCIL_OP_KEEP ||
+         st_front.depthFailOp != VK_STENCIL_OP_KEEP)) ||
+       (two_sided && st_back.writeMask != 0U &&
+        (st_back.failOp != VK_STENCIL_OP_KEEP ||
+         st_back.passOp != VK_STENCIL_OP_KEEP ||
+         st_back.depthFailOp != VK_STENCIL_OP_KEEP)));
+   if (draw_reads_depth)
+      sub_cmd->any_draw_reads_depth = true;
+   if (draw_writes_depth)
+      sub_cmd->any_draw_writes_depth = true;
+   if (draw_reads_stencil)
+      sub_cmd->any_draw_reads_stencil = true;
+   if (draw_writes_stencil)
+      sub_cmd->any_draw_writes_stencil = true;
+
    const enum VOLCANIC_TA_OBJTYPE objtype =
       pvr_volcanic_ta_objtype(topology, polygon_mode);
    enum VOLCANIC_TA_PASSTYPE passtype;
@@ -6790,6 +6827,12 @@ static void
 pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
                                const struct pvr_image_view *ds_view)
 {
+   sub_cmd->zls_configured = false;
+   sub_cmd->zls_packed_ds = false;
+   sub_cmd->zls_has_depth = sub_cmd->has_depth_buffer || sub_cmd->depth_clear;
+   sub_cmd->zls_has_stencil = sub_cmd->has_stencil_buffer || sub_cmd->stencil_clear;
+   sub_cmd->zls_ds_addr = PVR_DEV_ADDR_INVALID;
+   sub_cmd->zls_array_pitch = 0U;
    sub_cmd->isp_zlsctl = 0ULL;
    memset(sub_cmd->zls_words, 0, sizeof(sub_cmd->zls_words));
    sub_cmd->isp_zload_store_base = PVR_DEV_ADDR_INVALID;
@@ -6809,6 +6852,8 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    if (!pvr_volcanic_ds_zls_format(ds_fmt, &zformat))
       return;
 
+   const bool packed_ds =
+      vk_format_has_depth(ds_fmt) && vk_format_has_stencil(ds_fmt);
    bool zloaden = sub_cmd->has_depth_buffer && sub_cmd->depth_load;
    bool zstoreen = sub_cmd->has_depth_buffer && sub_cmd->depth_store;
    bool sloaden = sub_cmd->has_stencil_buffer && sub_cmd->stencil_load;
@@ -6819,12 +6864,11 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
     * unless the app explicitly marked that aspect DONT_CARE for both load
     * and store.
     */
-   if (vk_format_has_depth(ds_fmt) && vk_format_has_stencil(ds_fmt) &&
-       (zstoreen || sstoreen)) {
+   if (packed_ds && (zstoreen || sstoreen)) {
       zstoreen = true;
       sstoreen = true;
-      sub_cmd->has_depth_buffer = true;
-      sub_cmd->has_stencil_buffer = true;
+      sub_cmd->zls_has_depth = true;
+      sub_cmd->zls_has_stencil = true;
       if (!sub_cmd->depth_clear && !sub_cmd->depth_dont_care)
          zloaden = true;
       if (!sub_cmd->stencil_clear && !sub_cmd->stencil_dont_care)
@@ -6886,6 +6930,10 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
 
    const pvr_dev_addr_t ds_addr =
       PVR_DEV_ADDR_OFFSET(ds_img->dev_addr, ds_layout.offset);
+   sub_cmd->zls_configured = true;
+   sub_cmd->zls_packed_ds = packed_ds;
+   sub_cmd->zls_ds_addr = ds_addr;
+   sub_cmd->zls_array_pitch = (uint32_t)ds_layout.arrayPitch;
    if (zloaden || zstoreen) {
       sub_cmd->isp_zload_store_base = ds_addr;
       sub_cmd->zls_stride = (uint32_t)ds_layout.arrayPitch;
@@ -6893,6 +6941,82 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    if (sloaden || sstoreen) {
       sub_cmd->isp_stencil_load_store_base = ds_addr;
       sub_cmd->sls_stride = (uint32_t)ds_layout.arrayPitch;
+   }
+}
+
+static void
+pvr_volcanic_finalize_sub_cmd_zls(const struct pvr_device *device,
+                                  struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   if (!device->volcanic.elide_noop_zls || !sub_cmd->zls_configured)
+      return;
+
+   const bool depth_modified =
+      sub_cmd->depth_clear || sub_cmd->any_draw_writes_depth;
+   const bool stencil_modified =
+      sub_cmd->stencil_clear || sub_cmd->any_draw_writes_stencil;
+
+   bool zstoreen = sub_cmd->has_depth_buffer && sub_cmd->depth_store &&
+                   depth_modified;
+   bool zloaden = sub_cmd->has_depth_buffer && sub_cmd->depth_load &&
+                  (sub_cmd->any_draw_reads_depth || zstoreen);
+   bool sstoreen = sub_cmd->has_stencil_buffer && sub_cmd->stencil_store &&
+                   stencil_modified;
+   bool sloaden = sub_cmd->has_stencil_buffer && sub_cmd->stencil_load &&
+                  (sub_cmd->any_draw_reads_stencil || sstoreen);
+
+   sub_cmd->zls_has_depth = zloaden || zstoreen || depth_modified ||
+                            sub_cmd->any_draw_reads_depth;
+   sub_cmd->zls_has_stencil = sloaden || sstoreen || stencil_modified ||
+                              sub_cmd->any_draw_reads_stencil;
+
+   if (sub_cmd->zls_packed_ds && (zstoreen || sstoreen)) {
+      zstoreen = true;
+      sstoreen = true;
+      sub_cmd->zls_has_depth = true;
+      sub_cmd->zls_has_stencil = true;
+      if (!sub_cmd->depth_clear && !sub_cmd->depth_dont_care)
+         zloaden = true;
+      if (!sub_cmd->stencil_clear && !sub_cmd->stencil_dont_care)
+         sloaden = true;
+   }
+
+   if (!(zloaden || zstoreen || sloaden || sstoreen)) {
+      sub_cmd->isp_zlsctl = 0ULL;
+      memset(sub_cmd->zls_words, 0, sizeof(sub_cmd->zls_words));
+      sub_cmd->isp_zload_store_base = PVR_DEV_ADDR_INVALID;
+      sub_cmd->isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID;
+      sub_cmd->zls_stride = 0U;
+      sub_cmd->sls_stride = 0U;
+      return;
+   }
+
+   uint32_t zlsctl_val = (uint32_t)sub_cmd->isp_zlsctl;
+   struct VOLCANIC_CR_ISP_ZLSCTL zlsctl =
+      pvr_csb_unpack(&zlsctl_val, CR_ISP_ZLSCTL);
+   zlsctl.zloaden = zloaden;
+   zlsctl.zstoreen = zstoreen;
+   zlsctl.sloaden = sloaden;
+   zlsctl.sstoreen = sstoreen;
+   pvr_csb_pack (&zlsctl_val, CR_ISP_ZLSCTL, packed) {
+      packed = zlsctl;
+   }
+   sub_cmd->isp_zlsctl = (uint64_t)zlsctl_val;
+
+   if (zloaden || zstoreen) {
+      sub_cmd->isp_zload_store_base = sub_cmd->zls_ds_addr;
+      sub_cmd->zls_stride = sub_cmd->zls_array_pitch;
+   } else {
+      sub_cmd->isp_zload_store_base = PVR_DEV_ADDR_INVALID;
+      sub_cmd->zls_stride = 0U;
+   }
+
+   if (sloaden || sstoreen) {
+      sub_cmd->isp_stencil_load_store_base = sub_cmd->zls_ds_addr;
+      sub_cmd->sls_stride = sub_cmd->zls_array_pitch;
+   } else {
+      sub_cmd->isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID;
+      sub_cmd->sls_stride = 0U;
    }
 }
 
@@ -7590,6 +7714,12 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
    if (cmd->ds_view) {
       pvr_volcanic_setup_sub_cmd_zls(sub, cmd->ds_view);
    } else {
+      sub->zls_configured = prev->zls_configured;
+      sub->zls_packed_ds = prev->zls_packed_ds;
+      sub->zls_has_depth = prev->zls_has_depth;
+      sub->zls_has_stencil = prev->zls_has_stencil;
+      sub->zls_ds_addr = prev->zls_ds_addr;
+      sub->zls_array_pitch = prev->zls_array_pitch;
       sub->isp_zlsctl = prev->isp_zlsctl;
       memcpy(sub->zls_words, prev->zls_words, sizeof(sub->zls_words));
       sub->isp_zload_store_base = prev->isp_zload_store_base;

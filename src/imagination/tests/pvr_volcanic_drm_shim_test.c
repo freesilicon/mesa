@@ -2095,11 +2095,492 @@ static void check_async_gpu_transfer_and_pipelining(
    printf("Verified async GPU transfer (7 cached progs, CPU fallbacks, pixel merging, geom decoupling)\n");
 }
 
+struct zls_elision_expect {
+   bool zload;
+   bool zstore;
+   bool sload;
+   bool sstore;
+   bool has_depth;
+   bool has_stencil;
+};
+
+static void assert_zls_sub_cmd(const struct pvr_volcanic_sub_cmd *sub,
+                               const struct zls_elision_expect *exp)
+{
+   assert(sub != NULL && sub->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+   assert(sub->zls_has_depth == exp->has_depth);
+   assert(sub->zls_has_stencil == exp->has_stencil);
+
+   const bool any_zls = exp->zload || exp->zstore || exp->sload || exp->sstore;
+   if (!any_zls) {
+      assert(sub->isp_zlsctl == 0ULL);
+      assert(sub->zls_words[0] == 0ULL && sub->zls_words[1] == 0ULL &&
+             sub->zls_words[2] == 0ULL);
+      assert(sub->isp_zload_store_base.addr == PVR_DEV_ADDR_INVALID.addr);
+      assert(sub->isp_stencil_load_store_base.addr == PVR_DEV_ADDR_INVALID.addr);
+      assert(sub->zls_stride == 0U && sub->sls_stride == 0U);
+      return;
+   }
+
+   uint32_t zlsctl_u32 = (uint32_t)sub->isp_zlsctl;
+   struct VOLCANIC_CR_ISP_ZLSCTL zc =
+      pvr_csb_unpack(&zlsctl_u32, CR_ISP_ZLSCTL);
+   assert(zc.zloaden == exp->zload);
+   assert(zc.zstoreen == exp->zstore);
+   assert(zc.sloaden == exp->sload);
+   assert(zc.sstoreen == exp->sstore);
+   assert((sub->isp_zload_store_base.addr != PVR_DEV_ADDR_INVALID.addr) ==
+          (exp->zload || exp->zstore));
+   assert((sub->isp_stencil_load_store_base.addr != PVR_DEV_ADDR_INVALID.addr) ==
+          (exp->sload || exp->sstore));
+}
+
+static void check_zls_rp_case(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                              VkDevice device,
+                              const VkCommandBufferAllocateInfo *cb_alloc,
+                              const VkImageView views[2],
+                              VkAttachmentLoadOp d_load,
+                              VkAttachmentStoreOp d_store,
+                              VkAttachmentLoadOp s_load,
+                              VkAttachmentStoreOp s_store,
+                              VkPipeline pipe,
+                              bool do_draw,
+                              const struct zls_elision_expect *exp)
+{
+   LOAD_DEV(vkCreateRenderPass);
+   LOAD_DEV(vkDestroyRenderPass);
+   LOAD_DEV(vkCreateFramebuffer);
+   LOAD_DEV(vkDestroyFramebuffer);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBeginRenderPass);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCmdEndRenderPass);
+
+   const VkAttachmentDescription atts[2] = {
+      {
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      },
+      {
+         .format = VK_FORMAT_D24_UNORM_S8_UINT,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = d_load,
+         .storeOp = d_store,
+         .stencilLoadOp = s_load,
+         .stencilStoreOp = s_store,
+         .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      },
+   };
+   const VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+   const VkAttachmentReference dsref = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+   const VkSubpassDescription sp = {
+      .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &cref,
+      .pDepthStencilAttachment = &dsref,
+   };
+   const VkRenderPassCreateInfo rp_ci = {
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = 2,
+      .pAttachments = atts,
+      .subpassCount = 1,
+      .pSubpasses = &sp,
+   };
+   VkRenderPass rp = VK_NULL_HANDLE;
+   assert(p_vkCreateRenderPass(device, &rp_ci, NULL, &rp) == VK_SUCCESS);
+
+   const VkFramebufferCreateInfo fb_ci = {
+      .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+      .renderPass = rp,
+      .attachmentCount = 2,
+      .pAttachments = views,
+      .width = 256,
+      .height = 256,
+      .layers = 1,
+   };
+   VkFramebuffer fb = VK_NULL_HANDLE;
+   assert(p_vkCreateFramebuffer(device, &fb_ci, NULL, &fb) == VK_SUCCESS);
+
+   const VkClearValue clears[2] = {
+      { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } },
+      { .depthStencil = { .depth = 1.0f, .stencil = 0U } },
+   };
+   const VkRenderPassBeginInfo rpb = {
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = rp,
+      .framebuffer = fb,
+      .renderArea = { { 0, 0 }, { 256, 256 } },
+      .clearValueCount = 2,
+      .pClearValues = clears,
+   };
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdBeginRenderPass(cb, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+   if (do_draw && pipe != VK_NULL_HANDLE) {
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      p_vkCmdDraw(cb, 3, 1, 0, 0);
+   }
+   p_vkCmdEndRenderPass(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   struct pvr_volcanic_cmd_buffer *drv_cb = pvr_volcanic_cmd_buffer_from_handle(cb);
+   assert(!list_is_empty(&drv_cb->sub_cmds));
+   struct pvr_volcanic_sub_cmd *sub = list_first_entry(&drv_cb->sub_cmds,
+                                                       struct pvr_volcanic_sub_cmd,
+                                                       link);
+   assert_zls_sub_cmd(sub, exp);
+
+   p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
+   p_vkDestroyFramebuffer(device, fb, NULL);
+   p_vkDestroyRenderPass(device, rp, NULL);
+}
+
+static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                    VkDevice device,
+                                    const VkCommandBufferAllocateInfo *cb_alloc,
+                                    const VkGraphicsPipelineCreateInfo *gp_ci)
+{
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkUnmapMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkCreateRenderPass);
+   LOAD_DEV(vkDestroyRenderPass);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   const char *env = getenv("PVR_VOLCANIC_ZLS_ELISION");
+   const bool elision_on = !env || strcmp(env, "0") != 0;
+   assert(pvr_dev->volcanic.elide_noop_zls == elision_on);
+
+   struct transfer_test_image col_img = make_test_image(
+      p_vkGetDeviceProcAddr, device, VK_FORMAT_R8G8B8A8_UNORM,
+      (VkExtent3D){ 256, 256, 1 }, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+   struct transfer_test_image ds_img = make_test_image(
+      p_vkGetDeviceProcAddr, device, VK_FORMAT_D24_UNORM_S8_UINT,
+      (VkExtent3D){ 256, 256, 1 }, 1, 1, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+
+   VkImageView col_view = VK_NULL_HANDLE, ds_view = VK_NULL_HANDLE;
+   const VkImageViewCreateInfo col_iv_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = col_img.image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+   };
+   const VkImageViewCreateInfo ds_iv_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = ds_img.image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_D24_UNORM_S8_UINT,
+      .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                            0, 1, 0, 1 },
+   };
+   assert(p_vkCreateImageView(device, &col_iv_ci, NULL, &col_view) == VK_SUCCESS);
+   assert(p_vkCreateImageView(device, &ds_iv_ci, NULL, &ds_view) == VK_SUCCESS);
+   const VkImageView views[2] = { col_view, ds_view };
+
+   const VkAttachmentDescription compat_atts[2] = {
+      {
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      },
+      {
+         .format = VK_FORMAT_D24_UNORM_S8_UINT,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      },
+   };
+   const VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+   const VkAttachmentReference dsref = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+   const VkSubpassDescription sp = {
+      .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &cref,
+      .pDepthStencilAttachment = &dsref,
+   };
+   const VkRenderPassCreateInfo rp_ci = {
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = 2,
+      .pAttachments = compat_atts,
+      .subpassCount = 1,
+      .pSubpasses = &sp,
+   };
+   VkRenderPass compat_rp = VK_NULL_HANDLE;
+   assert(p_vkCreateRenderPass(device, &rp_ci, NULL, &compat_rp) == VK_SUCCESS);
+
+   const VkPipelineDepthStencilStateCreateInfo ds_off = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+   };
+   const VkPipelineDepthStencilStateCreateInfo ds_z_read = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = VK_TRUE,
+      .depthWriteEnable = VK_FALSE,
+      .depthCompareOp = VK_COMPARE_OP_LESS,
+   };
+   const VkPipelineDepthStencilStateCreateInfo ds_z_write_always = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = VK_TRUE,
+      .depthWriteEnable = VK_TRUE,
+      .depthCompareOp = VK_COMPARE_OP_ALWAYS,
+   };
+   const VkStencilOpState st_noop = {
+      .failOp = VK_STENCIL_OP_KEEP,
+      .passOp = VK_STENCIL_OP_KEEP,
+      .depthFailOp = VK_STENCIL_OP_KEEP,
+      .compareOp = VK_COMPARE_OP_ALWAYS,
+      .compareMask = 0xffU,
+      .writeMask = 0xffU,
+      .reference = 0U,
+   };
+   const VkPipelineDepthStencilStateCreateInfo ds_noop = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = VK_TRUE,
+      .depthWriteEnable = VK_FALSE,
+      .depthCompareOp = VK_COMPARE_OP_ALWAYS,
+      .stencilTestEnable = VK_TRUE,
+      .front = st_noop,
+      .back = st_noop,
+   };
+   VkGraphicsPipelineCreateInfo ds_gp = *gp_ci;
+   ds_gp.renderPass = compat_rp;
+   VkPipeline pipe_color_only = VK_NULL_HANDLE;
+   VkPipeline pipe_z_read = VK_NULL_HANDLE;
+   VkPipeline pipe_z_write = VK_NULL_HANDLE;
+   VkPipeline pipe_noop_ds = VK_NULL_HANDLE;
+   ds_gp.pDepthStencilState = &ds_off;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ds_gp, NULL, &pipe_color_only) == VK_SUCCESS);
+   ds_gp.pDepthStencilState = &ds_z_read;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ds_gp, NULL, &pipe_z_read) == VK_SUCCESS);
+   ds_gp.pDepthStencilState = &ds_z_write_always;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ds_gp, NULL, &pipe_z_write) == VK_SUCCESS);
+   ds_gp.pDepthStencilState = &ds_noop;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ds_gp, NULL, &pipe_noop_ds) == VK_SUCCESS);
+
+   /* 1. LOAD + DONT_CARE with 0 draws, color-only draw, and ALWAYS/KEEP no-op draw. */
+   const struct zls_elision_expect exp_load_dc = elision_on
+      ? (struct zls_elision_expect){ false, false, false, false, false, false }
+      : (struct zls_elision_expect){ true, false, true, false, true, true };
+   check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     VK_NULL_HANDLE, false, &exp_load_dc);
+   check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     pipe_color_only, true, &exp_load_dc);
+   check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     pipe_noop_ds, true, &exp_load_dc);
+
+   /* 2. LOAD + STORE with color-only draw: no writes -> ZLS elided completely. */
+   const struct zls_elision_expect exp_load_store_color = elision_on
+      ? (struct zls_elision_expect){ false, false, false, false, false, false }
+      : (struct zls_elision_expect){ true, true, true, true, true, true };
+   check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+                     pipe_color_only, true, &exp_load_store_color);
+
+   /* 3. Depth read-only draw (LOAD+DONT_CARE): only zload stays enabled when elision is ON. */
+   const struct zls_elision_expect exp_z_read = elision_on
+      ? (struct zls_elision_expect){ true, false, false, false, true, false }
+      : (struct zls_elision_expect){ true, false, true, false, true, true };
+   check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     pipe_z_read, true, &exp_z_read);
+
+   /* 4. CLEAR + STORE with 0 draws: packed D24S8 preserves store of both aspects, no load. */
+   const struct zls_elision_expect exp_clear_store =
+      { false, true, false, true, true, true };
+   check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                     VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+                     VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+                     VK_NULL_HANDLE, false, &exp_clear_store);
+
+   /* 5. CLEAR + DONT_CARE: zero DRAM ZLS while keeping on-chip DS active. */
+   const struct zls_elision_expect exp_clear_dc =
+      { false, false, false, false, true, true };
+   check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                     VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     pipe_color_only, true, &exp_clear_dc);
+
+   /* 6. Depth write (ALWAYS) with STORE on D24S8 + sibling stencil (LOAD+DONT_CARE):
+    *    packed D24S8 keeps both stores AND loads both aspects so untouched pixels survive.
+    */
+   const struct zls_elision_expect exp_z_write =
+      { true, true, true, true, true, true };
+   check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     pipe_z_write, true, &exp_z_write);
+
+   /* 7. Dynamic rendering with pDepthAttachment=NULL and D24S8 pStencilAttachment=(LOAD, STORE):
+    *    color-only draw elides ZLS without promoting depth; stencil write promotes packed D24S8.
+    */
+   {
+      const VkFormat col_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+      const VkPipelineRenderingCreateInfo dyn_info = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+         .colorAttachmentCount = 1,
+         .pColorAttachmentFormats = &col_fmt,
+         .stencilAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT,
+      };
+      const VkStencilOpState st_write = {
+         .failOp = VK_STENCIL_OP_REPLACE,
+         .passOp = VK_STENCIL_OP_REPLACE,
+         .depthFailOp = VK_STENCIL_OP_KEEP,
+         .compareOp = VK_COMPARE_OP_ALWAYS,
+         .compareMask = 0xffU,
+         .writeMask = 0xffU,
+         .reference = 1U,
+      };
+      const VkPipelineDepthStencilStateCreateInfo ds_st_write = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+         .stencilTestEnable = VK_TRUE,
+         .front = st_write,
+         .back = st_write,
+      };
+      VkGraphicsPipelineCreateInfo dyn_gp = *gp_ci;
+      dyn_gp.renderPass = VK_NULL_HANDLE;
+      dyn_gp.pNext = &dyn_info;
+      dyn_gp.pDepthStencilState = &ds_off;
+      VkPipeline dyn_pipe_color = VK_NULL_HANDLE;
+      VkPipeline dyn_pipe_st_write = VK_NULL_HANDLE;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &dyn_gp,
+                                         NULL, &dyn_pipe_color) == VK_SUCCESS);
+      dyn_gp.pDepthStencilState = &ds_st_write;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &dyn_gp,
+                                         NULL, &dyn_pipe_st_write) == VK_SUCCESS);
+
+      const VkRenderingAttachmentInfo col_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = col_view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo st_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ds_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo ri = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { 256, 256 } },
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &col_att,
+         .pDepthAttachment = NULL,
+         .pStencilAttachment = &st_att,
+      };
+      const VkCommandBufferBeginInfo bi = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+
+      VkCommandBuffer cb_no_write = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb_no_write) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb_no_write, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb_no_write, &ri);
+      p_vkCmdBindPipeline(cb_no_write, VK_PIPELINE_BIND_POINT_GRAPHICS, dyn_pipe_color);
+      p_vkCmdDraw(cb_no_write, 3, 1, 0, 0);
+      p_vkCmdEndRendering(cb_no_write);
+      assert(p_vkEndCommandBuffer(cb_no_write) == VK_SUCCESS);
+
+      struct pvr_volcanic_cmd_buffer *drv_nw =
+         pvr_volcanic_cmd_buffer_from_handle(cb_no_write);
+      struct pvr_volcanic_sub_cmd *sub_nw = list_first_entry(&drv_nw->sub_cmds,
+                                                             struct pvr_volcanic_sub_cmd,
+                                                             link);
+      const struct zls_elision_expect exp_dyn_nw = elision_on
+         ? (struct zls_elision_expect){ false, false, false, false, false, false }
+         : (struct zls_elision_expect){ true, true, true, true, true, true };
+      assert_zls_sub_cmd(sub_nw, &exp_dyn_nw);
+      if (elision_on)
+         assert(!sub_nw->has_depth_buffer);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb_no_write);
+
+      VkCommandBuffer cb_st_write = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb_st_write) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb_st_write, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb_st_write, &ri);
+      p_vkCmdBindPipeline(cb_st_write, VK_PIPELINE_BIND_POINT_GRAPHICS, dyn_pipe_st_write);
+      p_vkCmdDraw(cb_st_write, 3, 1, 0, 0);
+      p_vkCmdEndRendering(cb_st_write);
+      assert(p_vkEndCommandBuffer(cb_st_write) == VK_SUCCESS);
+
+      struct pvr_volcanic_cmd_buffer *drv_sw =
+         pvr_volcanic_cmd_buffer_from_handle(cb_st_write);
+      struct pvr_volcanic_sub_cmd *sub_sw = list_first_entry(&drv_sw->sub_cmds,
+                                                             struct pvr_volcanic_sub_cmd,
+                                                             link);
+      const struct zls_elision_expect exp_dyn_sw =
+         { true, true, true, true, true, true };
+      assert_zls_sub_cmd(sub_sw, &exp_dyn_sw);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb_st_write);
+
+      p_vkDestroyPipeline(device, dyn_pipe_color, NULL);
+      p_vkDestroyPipeline(device, dyn_pipe_st_write, NULL);
+   }
+
+   p_vkDestroyPipeline(device, pipe_color_only, NULL);
+   p_vkDestroyPipeline(device, pipe_z_read, NULL);
+   p_vkDestroyPipeline(device, pipe_z_write, NULL);
+   p_vkDestroyPipeline(device, pipe_noop_ds, NULL);
+   p_vkDestroyRenderPass(device, compat_rp, NULL);
+   p_vkDestroyImageView(device, ds_view, NULL);
+   p_vkDestroyImageView(device, col_view, NULL);
+   p_vkUnmapMemory(device, ds_img.memory);
+   p_vkDestroyImage(device, ds_img.image, NULL);
+   p_vkFreeMemory(device, ds_img.memory, NULL);
+   p_vkUnmapMemory(device, col_img.memory);
+   p_vkDestroyImage(device, col_img.image, NULL);
+   p_vkFreeMemory(device, col_img.memory, NULL);
+}
+
 static int run_shim_test(enum fence_mode mode,
                          bool keep_fence,
                          bool test_wgid,
                          bool test_slot_error,
-                         bool test_gpu_transfer)
+                         bool test_gpu_transfer,
+                         bool test_zls_elision)
 {
    assert(setenv("PVR_DEBUG", "cs", 1) == 0);
 
@@ -2315,8 +2796,13 @@ static int run_shim_test(enum fence_mode mode,
                                        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
                                        VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
                                        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME };
+   const VkPhysicalDeviceDynamicRenderingFeatures dyn_rendering_feature = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+      .dynamicRendering = VK_TRUE,
+   };
    const VkPhysicalDeviceDynamicRenderingLocalReadFeatures dyn_local_read_feature = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES,
+      .pNext = (void *)&dyn_rendering_feature,
       .dynamicRenderingLocalRead = VK_TRUE,
    };
    const VkPhysicalDeviceMaintenance6Features maint6_feature = {
@@ -3284,16 +3770,20 @@ static int run_shim_test(enum fence_mode mode,
       .pClearValues = &clear_val,
    };
 
-   if (test_gpu_transfer) {
-      check_async_gpu_transfer_and_pipelining(p_vkGetDeviceProcAddr,
-                                              device,
-                                              queue,
-                                              &cb_alloc,
-                                              &rp_begin,
-                                              &gp_ci,
-                                              gfx_pipe,
-                                              buf,
-                                              buf_mem);
+   if (test_gpu_transfer || test_zls_elision) {
+      if (test_gpu_transfer) {
+         check_async_gpu_transfer_and_pipelining(p_vkGetDeviceProcAddr,
+                                                 device,
+                                                 queue,
+                                                 &cb_alloc,
+                                                 &rp_begin,
+                                                 &gp_ci,
+                                                 gfx_pipe,
+                                                 buf,
+                                                 buf_mem);
+      } else {
+         check_zls_elision_cases(p_vkGetDeviceProcAddr, device, &cb_alloc, &gp_ci);
+      }
       p_vkDestroyCommandPool(device, cpool, NULL);
       p_vkDestroyPipeline(device, gfx_pipe, NULL);
       p_vkDestroyShaderModule(device, frag_mod, NULL);
@@ -3699,7 +4189,7 @@ static void check_fence_mode(const char *env, enum fence_mode mode, bool keep_fe
          assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
       assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", keep_fence ? "1" : "0", 1) == 0);
       assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
-      int result = run_shim_test(mode, keep_fence, false, false, false);
+      int result = run_shim_test(mode, keep_fence, false, false, false, false);
       fflush(stdout);
       _exit(result);
    }
@@ -3723,7 +4213,7 @@ static void check_wgid(const char *env, unsigned stride, bool force)
       assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
       int saved = dup(STDERR_FILENO);
       assert(saved >= 0 && dup2(fileno(capture), STDERR_FILENO) >= 0);
-      int result = run_shim_test(LEGACY, true, true, false, false);
+      int result = run_shim_test(LEGACY, true, true, false, false, false);
       fflush(stderr);
       assert(dup2(saved, STDERR_FILENO) >= 0);
       close(saved);
@@ -3786,7 +4276,7 @@ static void check_async_slot_fence_error(void)
       assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
       assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", "1", 1) == 0);
       assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
-      int result = run_shim_test(LEGACY, true, false, true, false);
+      int result = run_shim_test(LEGACY, true, false, true, false, false);
       fflush(stdout);
       _exit(result);
    }
@@ -3804,7 +4294,27 @@ static void check_async_gpu_transfer_mode(void)
       assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
       assert(unsetenv("PVR_VOLCANIC_CPU_TRANSFER") == 0);
       assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", "1", 1) == 0);
-      int result = run_shim_test(LEGACY, true, false, false, true);
+      int result = run_shim_test(LEGACY, true, false, false, true, false);
+      fflush(stdout);
+      _exit(result);
+   }
+
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void check_zls_elision_mode(bool disable_elision)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
+      assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", "1", 1) == 0);
+      assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
+      assert((disable_elision ? setenv("PVR_VOLCANIC_ZLS_ELISION", "0", 1)
+                              : unsetenv("PVR_VOLCANIC_ZLS_ELISION")) == 0);
+      int result = run_shim_test(LEGACY, true, false, false, false, true);
       fflush(stdout);
       _exit(result);
    }
@@ -3825,7 +4335,7 @@ int main(void)
             mode = i;
       }
       assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
-      return run_shim_test(mode, !keep || strcmp(keep, "0") != 0, false, false, false);
+      return run_shim_test(mode, !keep || strcmp(keep, "0") != 0, false, false, false, false);
    }
 
    check_fence_mode(NULL, LEGACY, true);
@@ -3836,6 +4346,8 @@ int main(void)
    check_fence_mode("tier1", TIER1, false);
    check_async_slot_fence_error();
    check_async_gpu_transfer_mode();
+   check_zls_elision_mode(false);
+   check_zls_elision_mode(true);
    check_wgid(NULL, 2048, false);
    check_wgid("16", 16, true);
    check_wgid("64", 64, false);

@@ -2152,7 +2152,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          sub_cmd->depth_clear ? sub_cmd->ds_clear_value.depth : 1.0f),
       .isp_bgobjvals =
          (enable_bg_tag ? 0x200U : 0U) |
-         ((sub_cmd->has_stencil_buffer || sub_cmd->stencil_clear) ? 0x100U : 0U) |
+         (sub_cmd->zls_has_stencil ? 0x100U : 0U) |
          (sub_cmd->stencil_clear ? (sub_cmd->ds_clear_value.stencil & 0xffU) : 0U),
       .isp_aa = 0U,
       .isp_xtp_pipe_enable = sub_cmd->isp_xtp_pipe_enable,
@@ -2203,10 +2203,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
     * memory, runs at sample rate, uses alpha-to-coverage, or renders into a
     * multisampled target.
     */
-   submit_info.fragment.flags.has_depth_buffer =
-      sub_cmd->has_depth_buffer || sub_cmd->depth_clear;
-   submit_info.fragment.flags.has_stencil_buffer =
-      sub_cmd->has_stencil_buffer || sub_cmd->stencil_clear;
+   submit_info.fragment.flags.has_depth_buffer = sub_cmd->zls_has_depth;
+   submit_info.fragment.flags.has_stencil_buffer = sub_cmd->zls_has_stencil;
    submit_info.fragment.flags.disable_pixel_merging =
       sub_cmd->disable_pixel_merging ||
       sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT;
