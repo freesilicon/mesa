@@ -1171,6 +1171,9 @@ static inline enum pco_atom_op to_atom_op(nir_atomic_op op)
    case nir_atomic_op_iadd:
       return PCO_ATOM_OP_ADD;
 
+   case nir_atomic_op_isub:
+      return PCO_ATOM_OP_SUB;
+
    case nir_atomic_op_xchg:
       return PCO_ATOM_OP_XCHG;
 
@@ -1645,6 +1648,7 @@ static pco_instr *trans_store_global(trans_ctx *tctx,
 {
    unsigned chans = pco_ref_get_chans(data_src);
    unsigned bits = pco_ref_get_bits(data_src);
+   assert(bits == 32 && chans >= 1 && chans <= 4);
 
    nir_alu_instr *add = single_slot_shared_addr(tctx, intr->src[1].ssa);
    if (add && bits == 32) {
@@ -1914,8 +1918,10 @@ static pco_instr *trans_global_atomic_buffer(trans_ctx *tctx,
                                              pco_ref addr_data)
 {
    enum pco_atom_op atom_op = to_atom_op(nir_intrinsic_atomic_op(intr));
-   /* Should have been lowered. */
-   assert(atom_op != PCO_ATOM_OP_CMPXCHG);
+   /* Emulated on non-Volcanic; native DMA.ATOM32 CMPXCHG on Volcanic. */
+   assert(atom_op != PCO_ATOM_OP_CMPXCHG ||
+          (tctx->pco_ctx->dev_info &&
+           tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC));
 
    ASSERTED unsigned chans = pco_ref_get_chans(dest);
    unsigned bits = pco_ref_get_bits(dest);
@@ -1924,6 +1930,21 @@ static pco_instr *trans_global_atomic_buffer(trans_ctx *tctx,
 
    switch (bits) {
    case 32:
+      if (atom_op == PCO_ATOM_OP_CMPXCHG) {
+         /* Volcanic DMA.ATOM32 CMPXCHG reads [swap, compare] from data[0..1],
+          * whereas global_atomic_swap_pco packs [addr_lo, addr_hi, cmp, swap].
+          */
+         pco_ref comps[4];
+         for (unsigned c = 0; c < ARRAY_SIZE(comps); ++c)
+            comps[c] = pco_ref_new_ssa32(tctx->func);
+         pco_comp(&tctx->b, comps[0], addr_data, pco_ref_val16(0));
+         pco_comp(&tctx->b, comps[1], addr_data, pco_ref_val16(1));
+         pco_comp(&tctx->b, comps[2], addr_data, pco_ref_val16(3));
+         pco_comp(&tctx->b, comps[3], addr_data, pco_ref_val16(2));
+         pco_ref hw_addr_data = pco_ref_new_ssa_addr_data(tctx->func, 2);
+         pco_vec(&tctx->b, hw_addr_data, ARRAY_SIZE(comps), comps);
+         addr_data = hw_addr_data;
+      }
       return pco_atomic(&tctx->b,
                         dest,
                         pco_ref_drc(PCO_DRC_0),
@@ -2981,6 +3002,7 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_global_atomic_pco:
+   case nir_intrinsic_global_atomic_swap_pco:
       instr = trans_global_atomic_buffer(tctx, intr, dest, src[0]);
       break;
 

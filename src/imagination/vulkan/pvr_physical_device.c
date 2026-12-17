@@ -132,7 +132,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_16bit_storage = is_volcanic,
       .KHR_8bit_storage = is_volcanic,
       .KHR_bind_memory2 = true,
-      .KHR_buffer_device_address = false,
+      .KHR_buffer_device_address = is_volcanic,
       .KHR_copy_commands2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
@@ -553,7 +553,7 @@ static void pvr_physical_device_get_supported_features(
       .transformFeedback = true,
 
       /* Vulkan 1.2 / VK_KHR_buffer_device_address */
-      .bufferDeviceAddress = false,
+      .bufferDeviceAddress = is_volcanic,
       .bufferDeviceAddressCaptureReplay = false,
       .bufferDeviceAddressMultiDevice = false,
 

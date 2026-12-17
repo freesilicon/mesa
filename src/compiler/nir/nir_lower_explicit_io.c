@@ -2379,8 +2379,8 @@ nir_build_addr_isub(nir_builder *b, nir_def *addr0, nir_def *addr1,
       return nir_isub(b, addr0, addr1);
 
    case nir_address_format_2x32bit_global:
-      return nir_isub(b, addr_to_global(b, addr0, addr_format),
-                      addr_to_global(b, addr1, addr_format));
+      return nir_isub(b, nir_pack_64_2x32(b, addr_to_global(b, addr0, addr_format)),
+                      nir_pack_64_2x32(b, addr_to_global(b, addr1, addr_format)));
 
    case nir_address_format_32bit_offset_as_64bit:
       assert(addr0->num_components == 1);

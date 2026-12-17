@@ -525,6 +525,7 @@ static inline bool intr_op_is_atomic(nir_intrinsic_op op)
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:
    case nir_intrinsic_global_atomic_pco:
+   case nir_intrinsic_global_atomic_swap_pco:
       return true;
 
    default:
@@ -1759,6 +1760,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                   .may_lower_unaligned_stores_to_atomics = true,
                   .cb_data = &local_shmem,
                });
+      NIR_PASS(_, nir, pco_nir_lower_global_2x32_access);
       pco_nir_lower_volcanic_sub32(nir);
       NIR_PASS(_, nir, pco_nir_lower_volcanic_sdot_4x8);
       NIR_PASS(_, nir, nir_opt_cse);
@@ -1843,7 +1845,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       pco_nir_lower_clip_cull_vars(nir);
 
    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
-   NIR_PASS(_, nir, pco_nir_lower_atomics, data, max_instances);
+   NIR_PASS(_, nir, pco_nir_lower_atomics, data, max_instances, is_volcanic);
    NIR_PASS(_,
             nir,
             nir_lower_tex,

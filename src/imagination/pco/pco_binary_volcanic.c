@@ -5890,8 +5890,10 @@ static unsigned vinstr_src_chans(const pco_instr *instr, unsigned idx)
       if (chans < 2U)
          chans = 2U;
    } else if (instr->op == PCO_OP_ATOMIC && idx == 1U) {
-      if (chans < 3U)
-         chans = 3U;
+      const unsigned min_chans =
+         pco_instr_get_atom_op(instr) == PCO_ATOM_OP_CMPXCHG ? 4U : 3U;
+      if (chans < min_chans)
+         chans = min_chans;
    } else if (instr->op == PCO_OP_ST32 && idx == 0U && pco_ref_is_imm(instr->src[2])) {
       unsigned dwords = pco_ref_get_imm(instr->src[2]);
       if (dwords > chans)
@@ -8884,7 +8886,7 @@ imadd64_unfolded:
                return false;
          }
       }
-      const bool vertex_bypass = vc->shader->stage == MESA_SHADER_VERTEX && bypass;
+      const bool gfx_bypass = vc->shader->stage != MESA_SHADER_COMPUTE && bypass;
       struct pco_volcanic_dma ld = {
          .op = PCO_VOLCANIC_DMA_LD,
          .cc = cc,
@@ -8893,9 +8895,9 @@ imadd64_unfolded:
           */
          .sf = (uint8_t)(1U + (drc & 1U)),
          .fence_set = (uint8_t)(1U << (drc & 1U)),
-         .cache_bypass = vertex_bypass ||
+         .cache_bypass = gfx_bypass ||
             (vc->shader->stage == MESA_SHADER_COMPUTE && (bypass || !vc->cached_ld)),
-         .cache_coherent = vertex_bypass ||
+         .cache_coherent = bypass ||
             (vc->shader->stage == MESA_SHADER_COMPUTE && vc->ld_coherent),
          .data = pco_vreg_none(),
          .index = pco_vreg_none(),
@@ -8964,17 +8966,20 @@ imadd64_unfolded:
       /* A single slot reads its private scratch through the same MCU. */
       const bool local = pco_instr_get_workgroup_local(instr) && vc->cached_ld;
       const bool compute = vc->shader->stage == MESA_SHADER_COMPUTE;
-      /* Captured vertex outputs are consumed outside the vertex MCU. */
-      const bool vertex_write_through = vc->shader->stage == MESA_SHADER_VERTEX &&
+      /* Coherent/volatile stores and captured vertex outputs bypass/write through MCU. */
+      const bool write_through =
          pco_instr_get_mcu_cache_mode_st(instr) == PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH;
+      const bool gfx_write_through = !compute && write_through;
+      const bool write_through_dma =
+         gfx_write_through || (compute && !local && write_through);
       struct pco_volcanic_dma st = {
          .op = PCO_VOLCANIC_DMA_ST,
          .cc = cc,
          /* Volcanic SF=4/5 sets Wait-Fence 0/1; fence_set is desched-wait (0). */
          .sf = (uint8_t)(4U + (drc & 1U)),
          .fence_set = 0U,
-         .cache_bypass = vertex_write_through || (compute && !(local || vc->st_cached)),
-         .cache_coherent = vertex_write_through || (compute && (vc->ld_coherent || !vc->st_cached)),
+         .cache_bypass = write_through_dma || (compute && !(local || vc->st_cached)),
+         .cache_coherent = write_through_dma || (compute && (vc->ld_coherent || !vc->st_cached)),
          .data = data,
          .index = pco_vreg_none(),
          .addr_base = addr,
@@ -8991,21 +8996,21 @@ imadd64_unfolded:
        * the store's Wait-Fence (tracked inside vemit_dma -> func_dma_st_wait_mask).
        */
       vc->drc_wait_fence_mask |= (uint8_t)(1U << (drc & 1U));
-      if (vertex_write_through || (!vc->skip_st_idf && compute && vc->shader->data.cs.global_shmem)) {
+      if (gfx_write_through || (!vc->skip_st_idf && compute && vc->shader->data.cs.global_shmem)) {
          /* The store wait fence releases its USC sources. Drain MCU writes
-          * with IDF and a D0 wait. A vertex address in TEMP is only defined
-          * for lanes that executed the store.
+          * with IDF and a D0 wait. A TEMP address is only defined for active
+          * lanes that executed the store.
           */
          struct pco_volcanic_dma idf = {
             .op = PCO_VOLCANIC_DMA_IDF,
-            .cc = vertex_write_through ? cc : PCO_VOLCANIC_CC_ALWAYS,
+            .cc = gfx_write_through ? cc : PCO_VOLCANIC_CC_ALWAYS,
             .sf = 1U,
             .fence_set = 1U,
             .cache_bypass = true,
             .cache_coherent = true,
             .data = pco_vreg_none(),
             .index = pco_vreg_none(),
-            .addr_base = vertex_write_through ? addr :
+            .addr_base = gfx_write_through ? addr :
                pco_vreg(PCO_VOLCANIC_BANK_SH, vc->shader->data.cs.shmem.start),
             .addr_off = pco_vreg_none(),
             .dst = pco_vreg_none(),
