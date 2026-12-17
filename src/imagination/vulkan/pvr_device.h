@@ -146,6 +146,8 @@ struct pvr_device {
       bool debug_3d;
       bool opaque_blend_hsr;
       bool dump_rgn;
+      bool load_tile_clip;
+      bool region_clip;
       const char *g4a2_bisect;
       bool elide_noop_zls;
       uint64_t last_timestamp_ns;

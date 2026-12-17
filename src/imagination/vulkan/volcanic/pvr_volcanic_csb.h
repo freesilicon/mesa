@@ -662,6 +662,11 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
    uint32_t *dwords_out,
    uint32_t dword_capacity);
 
+void pvr_volcanic_pack_ppp_terminate_tiles(uint32_t tile_left,
+                                           uint32_t tile_right,
+                                           uint32_t tile_bottom,
+                                           uint32_t dwords_out[static 3]);
+
 void pvr_volcanic_pack_ppp_terminate(uint32_t width_px,
                                      uint32_t height_px,
                                      uint32_t dwords_out[static 3]);

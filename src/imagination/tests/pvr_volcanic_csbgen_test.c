@@ -1093,6 +1093,16 @@ int main(void)
       pvr_csb_unpack(&ppp_term[1], TA_STATE_TERMINATE0);
    assert(pt0.clip_right == 1023U && pt0.clip_bottom == 1023U);
 
+   uint32_t ppp_term_clipped[3] = { 0 };
+   pvr_volcanic_pack_ppp_terminate_tiles(2U, 5U, 7U, ppp_term_clipped);
+   assert(ppp_term_clipped[0] == 0x02000000U);
+   struct VOLCANIC_TA_STATE_TERMINATE0 ptc0 =
+      pvr_csb_unpack(&ppp_term_clipped[1], TA_STATE_TERMINATE0);
+   struct VOLCANIC_TA_STATE_TERMINATE1 ptc1 =
+      pvr_csb_unpack(&ppp_term_clipped[2], TA_STATE_TERMINATE1);
+   assert(ptc0.clip_right == 5U && ptc0.clip_bottom == 7U);
+   assert(ptc1.clip_left == 2U && ptc1.render_target == 0U);
+
    uint64_t ps_entry[2] = { 0 };
    pvr_volcanic_pack_pixel_shader_table_entry(PVR_DEV_ADDR(UINT64_C(0x1000)),
                                               PVR_DEV_ADDR(UINT64_C(0x2000)),

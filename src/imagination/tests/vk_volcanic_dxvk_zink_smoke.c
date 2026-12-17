@@ -1273,6 +1273,7 @@ struct vk_ctx {
    PFN_vkCmdSetDepthClampEnableEXT CmdSetDepthClampEnableEXT;
    PFN_vkCmdSetDepthClipEnableEXT CmdSetDepthClipEnableEXT;
    PFN_vkCmdClearDepthStencilImage CmdClearDepthStencilImage;
+   PFN_vkCmdClearAttachments CmdClearAttachments;
    PFN_vkCmdBeginRenderingKHR CmdBeginRenderingKHR;
    PFN_vkCmdEndRenderingKHR CmdEndRenderingKHR;
    PFN_vkCmdSetRenderingAttachmentLocations CmdSetRenderingAttachmentLocations;
@@ -2688,6 +2689,784 @@ run_descriptor_indexing_tests(struct vk_ctx *c, struct render_target *rt,
    c->DestroyShaderModule(c->dev, vs_di, NULL);
 }
 
+struct d10_surface {
+   VkImage color_img, ds_img;
+   VkDeviceMemory color_mem, ds_mem;
+   VkImageView color_view, ds_view;
+   VkBuffer read_buf;
+   VkDeviceMemory read_mem;
+   uint32_t w, h;
+   bool has_depth;
+};
+
+static void create_d10_surface(struct vk_ctx *c,
+                               struct d10_surface *s,
+                               uint32_t w,
+                               uint32_t h,
+                               VkImageTiling color_tiling,
+                               bool with_depth)
+{
+   memset(s, 0, sizeof(*s));
+   s->w = w;
+   s->h = h;
+   s->has_depth = with_depth;
+
+   VkImageCreateInfo ici = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { w, h, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = color_tiling,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   CHECK_VK(c->CreateImage(c->dev, &ici, NULL, &s->color_img));
+   VkMemoryRequirements mr = { 0 };
+   c->GetImageMemoryRequirements(c->dev, s->color_img, &mr);
+   VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex =
+         find_mem_type(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+   };
+   CHECK_VK(c->AllocateMemory(c->dev, &mai, NULL, &s->color_mem));
+   CHECK_VK(c->BindImageMemory(c->dev, s->color_img, s->color_mem, 0U));
+
+   VkImageViewCreateInfo ivci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = s->color_img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+   };
+   CHECK_VK(c->CreateImageView(c->dev, &ivci, NULL, &s->color_view));
+
+   if (with_depth) {
+      VkImageCreateInfo dci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT,
+         .extent = { w, h, 1U },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      CHECK_VK(c->CreateImage(c->dev, &dci, NULL, &s->ds_img));
+      c->GetImageMemoryRequirements(c->dev, s->ds_img, &mr);
+      mai.allocationSize = mr.size;
+      mai.memoryTypeIndex =
+         find_mem_type(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      CHECK_VK(c->AllocateMemory(c->dev, &mai, NULL, &s->ds_mem));
+      CHECK_VK(c->BindImageMemory(c->dev, s->ds_img, s->ds_mem, 0U));
+
+      VkImageViewCreateInfo dvci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = s->ds_img,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT,
+         .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 1U, 0U, 1U },
+      };
+      CHECK_VK(c->CreateImageView(c->dev, &dvci, NULL, &s->ds_view));
+   }
+
+   create_buf(c, (VkDeviceSize)w * h * 4U, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+              NULL, &s->read_buf, &s->read_mem);
+}
+
+static void destroy_d10_surface(struct vk_ctx *c, struct d10_surface *s)
+{
+   c->DestroyBuffer(c->dev, s->read_buf, NULL);
+   c->FreeMemory(c->dev, s->read_mem, NULL);
+   if (s->has_depth) {
+      c->DestroyImageView(c->dev, s->ds_view, NULL);
+      c->DestroyImage(c->dev, s->ds_img, NULL);
+      c->FreeMemory(c->dev, s->ds_mem, NULL);
+   }
+   c->DestroyImageView(c->dev, s->color_view, NULL);
+   c->DestroyImage(c->dev, s->color_img, NULL);
+   c->FreeMemory(c->dev, s->color_mem, NULL);
+}
+
+static VkRenderPass create_d10_rp(struct vk_ctx *c,
+                                  VkAttachmentLoadOp color_load,
+                                  VkAttachmentStoreOp color_store,
+                                  bool with_depth,
+                                  VkAttachmentLoadOp depth_load,
+                                  VkAttachmentStoreOp depth_store)
+{
+   VkAttachmentDescription atts[2] = {
+      {
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = color_load,
+         .storeOp = color_store,
+         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .initialLayout = color_load == VK_ATTACHMENT_LOAD_OP_CLEAR
+                             ? VK_IMAGE_LAYOUT_UNDEFINED
+                             : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      },
+      {
+         .format = VK_FORMAT_D32_SFLOAT,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = depth_load,
+         .storeOp = depth_store,
+         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .initialLayout = depth_load == VK_ATTACHMENT_LOAD_OP_CLEAR
+                             ? VK_IMAGE_LAYOUT_UNDEFINED
+                             : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      },
+   };
+   VkAttachmentReference cref = { 0U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+   VkAttachmentReference dref = { 1U, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+   VkSubpassDescription sp = {
+      .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+      .colorAttachmentCount = 1U,
+      .pColorAttachments = &cref,
+      .pDepthStencilAttachment = with_depth ? &dref : NULL,
+   };
+   VkRenderPass rp = VK_NULL_HANDLE;
+   VkRenderPassCreateInfo rpci = {
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = with_depth ? 2U : 1U,
+      .pAttachments = atts,
+      .subpassCount = 1U,
+      .pSubpasses = &sp,
+   };
+   CHECK_VK(c->CreateRenderPass(c->dev, &rpci, NULL, &rp));
+   return rp;
+}
+
+static VkPipeline create_d10_pipe(struct vk_ctx *c,
+                                  VkPipelineLayout pl,
+                                  VkShaderModule vs,
+                                  VkShaderModule fs,
+                                  VkRenderPass rp,
+                                  bool depth_test,
+                                  bool depth_write,
+                                  VkCompareOp depth_cmp)
+{
+   VkDynamicState dstates[2] = {
+      VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+   };
+   VkPipelineDynamicStateCreateInfo dyn = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 2U, .pDynamicStates = dstates,
+   };
+   VkPipelineShaderStageCreateInfo st[2] = {
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main" },
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" },
+   };
+   VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   VkViewport vp = { 0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f };
+   VkRect2D sc = { { 0, 0 }, { 128U, 128U } };
+   VkPipelineViewportStateCreateInfo vps = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1U, .pViewports = &vp, .scissorCount = 1U, .pScissors = &sc,
+   };
+   VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .polygonMode = VK_POLYGON_MODE_FILL,
+      .cullMode = VK_CULL_MODE_NONE,
+      .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+      .lineWidth = 1.0f,
+   };
+   VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   VkPipelineDepthStencilStateCreateInfo ds = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = depth_test ? VK_TRUE : VK_FALSE,
+      .depthWriteEnable = depth_write ? VK_TRUE : VK_FALSE,
+      .depthCompareOp = depth_cmp,
+   };
+   VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xfU };
+   VkPipelineColorBlendStateCreateInfo cb = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1U, .pAttachments = &cba,
+   };
+   VkGraphicsPipelineCreateInfo gpci = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .stageCount = 2U, .pStages = st,
+      .pVertexInputState = &vi,
+      .pInputAssemblyState = &ia,
+      .pViewportState = &vps,
+      .pRasterizationState = &rs,
+      .pMultisampleState = &ms,
+      .pDepthStencilState = &ds,
+      .pColorBlendState = &cb,
+      .pDynamicState = &dyn,
+      .layout = pl,
+      .renderPass = rp,
+   };
+   VkPipeline pipe = VK_NULL_HANDLE;
+   CHECK_VK(c->CreateGraphicsPipelines(c->dev, VK_NULL_HANDLE, 1U, &gpci, NULL, &pipe));
+   return pipe;
+}
+
+static void readback_d10_verify(struct vk_ctx *c,
+                                const struct d10_surface *s,
+                                uint32_t x,
+                                uint32_t y,
+                                const uint8_t exp[4],
+                                const char *tag)
+{
+   void *ptr = NULL;
+   CHECK_VK(c->MapMemory(c->dev, s->read_mem, 0U, VK_WHOLE_SIZE, 0U, &ptr));
+   const uint8_t *px = (const uint8_t *)ptr + ((size_t)y * s->w + x) * 4U;
+   if (!px_near(px, exp, 2)) {
+      fprintf(stderr, "FAIL [%s] at (%u,%u): got=(%u,%u,%u,%u) exp=(%u,%u,%u,%u)\n",
+              tag, x, y, px[0], px[1], px[2], px[3], exp[0], exp[1], exp[2], exp[3]);
+      g_pixel_failures++;
+   } else {
+      printf("  PASS [%s] at (%u,%u)\n", tag, x, y);
+   }
+   c->UnmapMemory(c->dev, s->read_mem);
+}
+
+static void d10_copy_surface_to_readback(struct vk_ctx *c, const struct d10_surface *s)
+{
+   VkImageMemoryBarrier to_src = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .image = s->color_img,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+   };
+   c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0U, 0U, NULL, 0U, NULL,
+                         1U, &to_src);
+   VkBufferImageCopy bic = {
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .imageExtent = { s->w, s->h, 1U },
+   };
+   c->CmdCopyImageToBuffer(c->cmd, s->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           s->read_buf, 1U, &bic);
+}
+
+static void test_d10_load_tile_clip(struct vk_ctx *c,
+                                    VkPipelineLayout pl,
+                                    VkShaderModule vs,
+                                    VkShaderModule fs,
+                                    bool verify_pixels)
+{
+   printf("\n--- Stage D10: Vulkan definedness & sentinel preservation tests ---\n");
+   VkRenderPass rp_clr = create_d10_rp(c, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                       VK_ATTACHMENT_STORE_OP_STORE, false,
+                                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                       VK_ATTACHMENT_STORE_OP_DONT_CARE);
+   VkRenderPass rp_load = create_d10_rp(c, VK_ATTACHMENT_LOAD_OP_LOAD,
+                                        VK_ATTACHMENT_STORE_OP_STORE, false,
+                                        VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                        VK_ATTACHMENT_STORE_OP_DONT_CARE);
+   VkRenderPass rp_dc = create_d10_rp(c, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                      VK_ATTACHMENT_STORE_OP_STORE, false,
+                                      VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                      VK_ATTACHMENT_STORE_OP_DONT_CARE);
+   VkPipeline pipe = create_d10_pipe(c, pl, vs, fs, rp_load, false, false, VK_COMPARE_OP_ALWAYS);
+
+   /* D10-1: Unaligned 100x84 linear image, unaligned renderArea=(10,10,70,60),
+    * partial draw crossing 32x32 tile edges at (16,16,40,40) with LOAD_OP_LOAD.
+    */
+   {
+      struct d10_surface s;
+      create_d10_surface(c, &s, 100U, 84U, VK_IMAGE_TILING_LINEAR, false);
+      VkFramebuffer fb_clr = VK_NULL_HANDLE, fb_load = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_clr, .attachmentCount = 1U, .pAttachments = &s.color_view,
+         .width = 100U, .height = 84U, .layers = 1U,
+      }, NULL, &fb_clr));
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_load, .attachmentCount = 1U, .pAttachments = &s.color_view,
+         .width = 100U, .height = 84U, .layers = 1U,
+      }, NULL, &fb_load));
+
+      const VkClearValue blue_clr = { .color = { .float32 = { 0.0f, 0.0f, 1.0f, 1.0f } } };
+      begin_cmd(c);
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_clr, .framebuffer = fb_clr,
+         .renderArea = { { 0, 0 }, { 100U, 84U } },
+         .clearValueCount = 1U, .pClearValues = &blue_clr,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdEndRenderPass(c->cmd);
+
+      c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            0U, 1U, &(VkMemoryBarrier){
+                               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                               .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                               .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                            }, 0U, NULL, 0U, NULL);
+
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_load, .framebuffer = fb_load,
+         .renderArea = { { 10, 10 }, { 70U, 60U } },
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      const VkViewport vp = { 0.0f, 0.0f, 100.0f, 84.0f, 0.0f, 1.0f };
+      const VkRect2D sc = { { 16, 16 }, { 40U, 40U } };
+      c->CmdSetViewport(c->cmd, 0U, 1U, &vp);
+      c->CmdSetScissor(c->cmd, 0U, 1U, &sc);
+      const struct pc_data pc_red = { .color = { 1.0f, 0.0f, 0.0f, 1.0f }, .zval = 0.5f };
+      c->CmdPushConstants(c->cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc_red), &pc_red);
+      c->CmdDraw(c->cmd, 3U, 1U, 0U, 0U);
+      c->CmdEndRenderPass(c->cmd);
+      d10_copy_surface_to_readback(c, &s);
+      submit_wait(c);
+
+      if (verify_pixels) {
+         const uint8_t red[4] = { 255, 0, 0, 255 };
+         const uint8_t blue[4] = { 0, 0, 255, 255 };
+         readback_d10_verify(c, &s, 24U, 24U, red, "D10-1 draw tile(0,0)");
+         readback_d10_verify(c, &s, 44U, 44U, red, "D10-1 draw tile(1,1)");
+         readback_d10_verify(c, &s, 68U, 20U, blue, "D10-1 untouched inside renderArea");
+         readback_d10_verify(c, &s, 20U, 62U, blue, "D10-1 untouched tile boundary");
+         readback_d10_verify(c, &s, 5U, 5U, blue, "D10-1 sentinel outside top-left renderArea");
+         readback_d10_verify(c, &s, 90U, 20U, blue, "D10-1 sentinel outside right renderArea");
+         readback_d10_verify(c, &s, 95U, 80U, blue, "D10-1 sentinel outside bottom-right");
+      }
+      c->DestroyFramebuffer(c->dev, fb_load, NULL);
+      c->DestroyFramebuffer(c->dev, fb_clr, NULL);
+      destroy_d10_surface(c, &s);
+   }
+
+   /* D10-2: DONT_CARE undefined region separation via store-enabled inspection pass. */
+   {
+      struct d10_surface s;
+      create_d10_surface(c, &s, 128U, 128U, VK_IMAGE_TILING_LINEAR, false);
+      VkFramebuffer fb_clr = VK_NULL_HANDLE, fb_dc = VK_NULL_HANDLE, fb_load = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_clr, .attachmentCount = 1U, .pAttachments = &s.color_view,
+         .width = 128U, .height = 128U, .layers = 1U,
+      }, NULL, &fb_clr));
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_dc, .attachmentCount = 1U, .pAttachments = &s.color_view,
+         .width = 128U, .height = 128U, .layers = 1U,
+      }, NULL, &fb_dc));
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_load, .attachmentCount = 1U, .pAttachments = &s.color_view,
+         .width = 128U, .height = 128U, .layers = 1U,
+      }, NULL, &fb_load));
+
+      const VkClearValue grn_clr = { .color = { .float32 = { 0.0f, 1.0f, 0.0f, 1.0f } } };
+      begin_cmd(c);
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_clr, .framebuffer = fb_clr,
+         .renderArea = { { 0, 0 }, { 128U, 128U } },
+         .clearValueCount = 1U, .pClearValues = &grn_clr,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdEndRenderPass(c->cmd);
+
+      const VkMemoryBarrier col_bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      };
+      c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            0U, 1U, &col_bar, 0U, NULL, 0U, NULL);
+
+      const VkViewport vp128 = { 0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f };
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_dc, .framebuffer = fb_dc,
+         .renderArea = { { 16, 16 }, { 96U, 96U } },
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      c->CmdSetViewport(c->cmd, 0U, 1U, &vp128);
+      c->CmdSetScissor(c->cmd, 0U, 1U, &(VkRect2D){ { 40, 40 }, { 20U, 20U } });
+      const struct pc_data pc_cyan = { .color = { 0.0f, 1.0f, 1.0f, 1.0f }, .zval = 0.5f };
+      c->CmdPushConstants(c->cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc_cyan), &pc_cyan);
+      c->CmdDraw(c->cmd, 3U, 1U, 0U, 0U);
+      c->CmdEndRenderPass(c->cmd);
+
+      c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            0U, 1U, &col_bar, 0U, NULL, 0U, NULL);
+
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_load, .framebuffer = fb_load,
+         .renderArea = { { 0, 0 }, { 128U, 128U } },
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      c->CmdSetViewport(c->cmd, 0U, 1U, &vp128);
+      c->CmdSetScissor(c->cmd, 0U, 1U, &(VkRect2D){ { 100, 100 }, { 8U, 8U } });
+      const struct pc_data pc_yel = { .color = { 1.0f, 1.0f, 0.0f, 1.0f }, .zval = 0.5f };
+      c->CmdPushConstants(c->cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc_yel), &pc_yel);
+      c->CmdDraw(c->cmd, 3U, 1U, 0U, 0U);
+      c->CmdEndRenderPass(c->cmd);
+      d10_copy_surface_to_readback(c, &s);
+      submit_wait(c);
+
+      if (verify_pixels) {
+         const uint8_t cyan[4] = { 0, 255, 255, 255 };
+         const uint8_t yel[4] = { 255, 255, 0, 255 };
+         const uint8_t grn[4] = { 0, 255, 0, 255 };
+         readback_d10_verify(c, &s, 48U, 48U, cyan, "D10-2 DONT_CARE defined draw");
+         readback_d10_verify(c, &s, 104U, 104U, yel, "D10-2 store inspection draw");
+         readback_d10_verify(c, &s, 8U, 8U, grn, "D10-2 sentinel TL outside renderArea");
+         readback_d10_verify(c, &s, 120U, 8U, grn, "D10-2 sentinel TR outside renderArea");
+         readback_d10_verify(c, &s, 8U, 120U, grn, "D10-2 sentinel BL outside renderArea");
+         readback_d10_verify(c, &s, 120U, 120U, grn, "D10-2 sentinel BR outside renderArea");
+      }
+      c->DestroyFramebuffer(c->dev, fb_load, NULL);
+      c->DestroyFramebuffer(c->dev, fb_dc, NULL);
+      c->DestroyFramebuffer(c->dev, fb_clr, NULL);
+      destroy_d10_surface(c, &s);
+   }
+
+   /* D10-3: LOAD_OP_CLEAR full-coverage fallback + CmdClearAttachments partial rect. */
+   {
+      struct d10_surface s;
+      create_d10_surface(c, &s, 128U, 128U, VK_IMAGE_TILING_LINEAR, false);
+      VkFramebuffer fb_clr = VK_NULL_HANDLE, fb_load = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_clr, .attachmentCount = 1U, .pAttachments = &s.color_view,
+         .width = 128U, .height = 128U, .layers = 1U,
+      }, NULL, &fb_clr));
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_load, .attachmentCount = 1U, .pAttachments = &s.color_view,
+         .width = 128U, .height = 128U, .layers = 1U,
+      }, NULL, &fb_load));
+
+      const VkClearValue mag_clr = { .color = { .float32 = { 1.0f, 0.0f, 1.0f, 1.0f } } };
+      const VkViewport vp128 = { 0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f };
+      begin_cmd(c);
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_clr, .framebuffer = fb_clr,
+         .renderArea = { { 0, 0 }, { 128U, 128U } },
+         .clearValueCount = 1U, .pClearValues = &mag_clr,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      c->CmdSetViewport(c->cmd, 0U, 1U, &vp128);
+      c->CmdSetScissor(c->cmd, 0U, 1U, &(VkRect2D){ { 40, 40 }, { 20U, 20U } });
+      const struct pc_data pc_wht = { .color = { 1.0f, 1.0f, 1.0f, 1.0f }, .zval = 0.5f };
+      c->CmdPushConstants(c->cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc_wht), &pc_wht);
+      c->CmdDraw(c->cmd, 3U, 1U, 0U, 0U);
+      c->CmdEndRenderPass(c->cmd);
+
+      c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            0U, 1U, &(VkMemoryBarrier){
+                               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                               .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                               .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                            }, 0U, NULL, 0U, NULL);
+
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_load, .framebuffer = fb_load,
+         .renderArea = { { 0, 0 }, { 128U, 128U } },
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      const VkClearAttachment ca = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .colorAttachment = 0U,
+         .clearValue = { .color = { .float32 = { 0.0f, 0.0f, 1.0f, 1.0f } } },
+      };
+      const VkClearRect cr = { .rect = { { 80, 16 }, { 20U, 20U } }, .layerCount = 1U };
+      c->CmdClearAttachments(c->cmd, 1U, &ca, 1U, &cr);
+      c->CmdEndRenderPass(c->cmd);
+      d10_copy_surface_to_readback(c, &s);
+      submit_wait(c);
+
+      if (verify_pixels) {
+         const uint8_t mag[4] = { 255, 0, 255, 255 };
+         const uint8_t wht[4] = { 255, 255, 255, 255 };
+         const uint8_t blue[4] = { 0, 0, 255, 255 };
+         readback_d10_verify(c, &s, 8U, 8U, mag, "D10-3 LOAD_OP_CLEAR fallback TL");
+         readback_d10_verify(c, &s, 120U, 120U, mag, "D10-3 LOAD_OP_CLEAR fallback BR");
+         readback_d10_verify(c, &s, 48U, 48U, wht, "D10-3 draw preserved");
+         readback_d10_verify(c, &s, 88U, 24U, blue, "D10-3 CmdClearAttachments partial rect");
+      }
+      c->DestroyFramebuffer(c->dev, fb_load, NULL);
+      c->DestroyFramebuffer(c->dev, fb_clr, NULL);
+      destroy_d10_surface(c, &s);
+   }
+
+   /* D10-4: Depth LOAD_OP_LOAD + STORE_OP_STORE across clipped and untouched tiles. */
+   {
+      struct d10_surface s;
+      create_d10_surface(c, &s, 128U, 128U, VK_IMAGE_TILING_OPTIMAL, true);
+      VkRenderPass rp_ds_clr = create_d10_rp(c, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                             VK_ATTACHMENT_STORE_OP_STORE, true,
+                                             VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                             VK_ATTACHMENT_STORE_OP_STORE);
+      VkRenderPass rp_ds_load = create_d10_rp(c, VK_ATTACHMENT_LOAD_OP_LOAD,
+                                              VK_ATTACHMENT_STORE_OP_STORE, true,
+                                              VK_ATTACHMENT_LOAD_OP_LOAD,
+                                              VK_ATTACHMENT_STORE_OP_STORE);
+      VkPipeline pipe_lt = create_d10_pipe(c, pl, vs, fs, rp_ds_load, true, true, VK_COMPARE_OP_LESS);
+      VkPipeline pipe_gt = create_d10_pipe(c, pl, vs, fs, rp_ds_load, true, false, VK_COMPARE_OP_GREATER);
+      VkImageView vs_arr[2] = { s.color_view, s.ds_view };
+      VkFramebuffer fb1 = VK_NULL_HANDLE, fb2 = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_ds_clr, .attachmentCount = 2U, .pAttachments = vs_arr,
+         .width = 128U, .height = 128U, .layers = 1U,
+      }, NULL, &fb1));
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_ds_load, .attachmentCount = 2U, .pAttachments = vs_arr,
+         .width = 128U, .height = 128U, .layers = 1U,
+      }, NULL, &fb2));
+
+      const VkClearValue clrs[2] = {
+         { .color = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } } },
+         { .depthStencil = { 0.5f, 0U } },
+      };
+      const VkMemoryBarrier ds_bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      };
+      const VkViewport vp128 = { 0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f };
+
+      begin_cmd(c);
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_ds_clr, .framebuffer = fb1,
+         .renderArea = { { 0, 0 }, { 128U, 128U } },
+         .clearValueCount = 2U, .pClearValues = clrs,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdEndRenderPass(c->cmd);
+
+      c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                            VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                            0U, 1U, &ds_bar, 0U, NULL, 0U, NULL);
+
+      /* Update only tile (0,0) depth to 0.25. */
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_ds_load, .framebuffer = fb2,
+         .renderArea = { { 0, 0 }, { 128U, 128U } },
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_lt);
+      c->CmdSetViewport(c->cmd, 0U, 1U, &vp128);
+      c->CmdSetScissor(c->cmd, 0U, 1U, &(VkRect2D){ { 0, 0 }, { 32U, 32U } });
+      const struct pc_data pc_z025 = { .color = { 0.0f, 1.0f, 0.0f, 1.0f }, .zval = 0.25f };
+      c->CmdPushConstants(c->cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc_z025), &pc_z025);
+      c->CmdDraw(c->cmd, 3U, 1U, 0U, 0U);
+      c->CmdEndRenderPass(c->cmd);
+
+      c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                            VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                            0U, 1U, &ds_bar, 0U, NULL, 0U, NULL);
+
+      /* Fullscreen GREATER at z=0.35 passes only where z=0.25 stored; tile (3,3) keeps 0.5 -> fails. */
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_ds_load, .framebuffer = fb2,
+         .renderArea = { { 0, 0 }, { 128U, 128U } },
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_gt);
+      c->CmdSetViewport(c->cmd, 0U, 1U, &vp128);
+      c->CmdSetScissor(c->cmd, 0U, 1U, &(VkRect2D){ { 0, 0 }, { 128U, 128U } });
+      const struct pc_data pc_z035 = { .color = { 0.0f, 0.0f, 1.0f, 1.0f }, .zval = 0.35f };
+      c->CmdPushConstants(c->cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc_z035), &pc_z035);
+      c->CmdDraw(c->cmd, 3U, 1U, 0U, 0U);
+      c->CmdEndRenderPass(c->cmd);
+      d10_copy_surface_to_readback(c, &s);
+      submit_wait(c);
+
+      if (verify_pixels) {
+         const uint8_t blue[4] = { 0, 0, 255, 255 };
+         const uint8_t blk[4] = { 0, 0, 0, 255 };
+         readback_d10_verify(c, &s, 16U, 16U, blue, "D10-4 stored depth 0.25 preserved");
+         readback_d10_verify(c, &s, 100U, 100U, blk, "D10-4 untouched tile depth 0.5 preserved");
+      }
+      c->DestroyFramebuffer(c->dev, fb2, NULL);
+      c->DestroyFramebuffer(c->dev, fb1, NULL);
+      c->DestroyPipeline(c->dev, pipe_gt, NULL);
+      c->DestroyPipeline(c->dev, pipe_lt, NULL);
+      c->DestroyRenderPass(c->dev, rp_ds_load, NULL);
+      c->DestroyRenderPass(c->dev, rp_ds_clr, NULL);
+      destroy_d10_surface(c, &s);
+   }
+
+   /* D10-5: Swapchain 3-image rotation and recreated rotated 64x96 surface. */
+   {
+      struct d10_surface imgs[3];
+      VkFramebuffer fb_clr[3], fb_load[3];
+      const VkClearValue sent_clrs[3] = {
+         { .color = { .float32 = { 1.0f, 0.0f, 0.0f, 1.0f } } },
+         { .color = { .float32 = { 0.0f, 1.0f, 0.0f, 1.0f } } },
+         { .color = { .float32 = { 0.0f, 0.0f, 1.0f, 1.0f } } },
+      };
+      const uint8_t exp_sent[3][4] = {
+         { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 0, 0, 255, 255 },
+      };
+      const VkViewport vp96x64 = { 0.0f, 0.0f, 96.0f, 64.0f, 0.0f, 1.0f };
+      for (uint32_t i = 0U; i < 3U; i++) {
+         create_d10_surface(c, &imgs[i], 96U, 64U, VK_IMAGE_TILING_LINEAR, false);
+         CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .renderPass = rp_clr, .attachmentCount = 1U, .pAttachments = &imgs[i].color_view,
+            .width = 96U, .height = 64U, .layers = 1U,
+         }, NULL, &fb_clr[i]));
+         CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .renderPass = rp_load, .attachmentCount = 1U, .pAttachments = &imgs[i].color_view,
+            .width = 96U, .height = 64U, .layers = 1U,
+         }, NULL, &fb_load[i]));
+      }
+      begin_cmd(c);
+      for (uint32_t i = 0U; i < 3U; i++) {
+         c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = rp_clr, .framebuffer = fb_clr[i],
+            .renderArea = { { 0, 0 }, { 96U, 64U } },
+            .clearValueCount = 1U, .pClearValues = &sent_clrs[i],
+         }, VK_SUBPASS_CONTENTS_INLINE);
+         c->CmdEndRenderPass(c->cmd);
+      }
+      c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            0U, 1U, &(VkMemoryBarrier){
+                               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                               .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                               .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                            }, 0U, NULL, 0U, NULL);
+      for (uint32_t f = 0U; f < 6U; f++) {
+         const uint32_t idx = f % 3U;
+         const VkRect2D sc = (f < 3U) ? (VkRect2D){ { 8, 8 }, { 24U, 24U } }
+                                      : (VkRect2D){ { 48, 20 }, { 32U, 32U } };
+         c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = rp_load, .framebuffer = fb_load[idx],
+            .renderArea = { { 0, 0 }, { 96U, 64U } },
+         }, VK_SUBPASS_CONTENTS_INLINE);
+         c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+         c->CmdSetViewport(c->cmd, 0U, 1U, &vp96x64);
+         c->CmdSetScissor(c->cmd, 0U, 1U, &sc);
+         const struct pc_data pc_wht = { .color = { 1.0f, 1.0f, 1.0f, 1.0f }, .zval = 0.5f };
+         c->CmdPushConstants(c->cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc_wht), &pc_wht);
+         c->CmdDraw(c->cmd, 3U, 1U, 0U, 0U);
+         c->CmdEndRenderPass(c->cmd);
+      }
+      for (uint32_t i = 0U; i < 3U; i++)
+         d10_copy_surface_to_readback(c, &imgs[i]);
+      submit_wait(c);
+
+      const uint8_t wht[4] = { 255, 255, 255, 255 };
+      for (uint32_t i = 0U; i < 3U; i++) {
+         if (verify_pixels) {
+            readback_d10_verify(c, &imgs[i], 20U, 20U, wht, "D10-5 swapchain draw A");
+            readback_d10_verify(c, &imgs[i], 60U, 36U, wht, "D10-5 swapchain draw B");
+            readback_d10_verify(c, &imgs[i], 90U, 60U, exp_sent[i], "D10-5 swapchain sentinel");
+         }
+         c->DestroyFramebuffer(c->dev, fb_load[i], NULL);
+         c->DestroyFramebuffer(c->dev, fb_clr[i], NULL);
+         destroy_d10_surface(c, &imgs[i]);
+      }
+
+      /* Recreated / rotated 64x96 swapchain image. */
+      struct d10_surface rot;
+      create_d10_surface(c, &rot, 64U, 96U, VK_IMAGE_TILING_LINEAR, false);
+      VkFramebuffer fb_rc = VK_NULL_HANDLE, fb_rl = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_clr, .attachmentCount = 1U, .pAttachments = &rot.color_view,
+         .width = 64U, .height = 96U, .layers = 1U,
+      }, NULL, &fb_rc));
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_load, .attachmentCount = 1U, .pAttachments = &rot.color_view,
+         .width = 64U, .height = 96U, .layers = 1U,
+      }, NULL, &fb_rl));
+      const VkClearValue mag_clr = { .color = { .float32 = { 1.0f, 0.0f, 1.0f, 1.0f } } };
+      const VkViewport vp64x96 = { 0.0f, 0.0f, 64.0f, 96.0f, 0.0f, 1.0f };
+      begin_cmd(c);
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_clr, .framebuffer = fb_rc,
+         .renderArea = { { 0, 0 }, { 64U, 96U } },
+         .clearValueCount = 1U, .pClearValues = &mag_clr,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdEndRenderPass(c->cmd);
+      c->CmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            0U, 1U, &(VkMemoryBarrier){
+                               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                               .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                               .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                            }, 0U, NULL, 0U, NULL);
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_load, .framebuffer = fb_rl,
+         .renderArea = { { 0, 0 }, { 64U, 96U } },
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      c->CmdSetViewport(c->cmd, 0U, 1U, &vp64x96);
+      c->CmdSetScissor(c->cmd, 0U, 1U, &(VkRect2D){ { 8, 40 }, { 24U, 24U } });
+      const struct pc_data pc_yel = { .color = { 1.0f, 1.0f, 0.0f, 1.0f }, .zval = 0.5f };
+      c->CmdPushConstants(c->cmd, pl, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc_yel), &pc_yel);
+      c->CmdDraw(c->cmd, 3U, 1U, 0U, 0U);
+      c->CmdEndRenderPass(c->cmd);
+      d10_copy_surface_to_readback(c, &rot);
+      submit_wait(c);
+
+      if (verify_pixels) {
+         const uint8_t yel[4] = { 255, 255, 0, 255 };
+         const uint8_t mag[4] = { 255, 0, 255, 255 };
+         readback_d10_verify(c, &rot, 20U, 52U, yel, "D10-5 rotated recreated draw");
+         readback_d10_verify(c, &rot, 56U, 88U, mag, "D10-5 rotated recreated sentinel");
+      }
+      c->DestroyFramebuffer(c->dev, fb_rl, NULL);
+      c->DestroyFramebuffer(c->dev, fb_rc, NULL);
+      destroy_d10_surface(c, &rot);
+   }
+
+   c->DestroyPipeline(c->dev, pipe, NULL);
+   c->DestroyRenderPass(c->dev, rp_dc, NULL);
+   c->DestroyRenderPass(c->dev, rp_load, NULL);
+   c->DestroyRenderPass(c->dev, rp_clr, NULL);
+   printf("  PASS [Stage D10 load-tile-clip definedness & sentinel tests] (verify_pixels=%u)\n",
+          (unsigned)verify_pixels);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3257,6 +4036,7 @@ main(int argc, char **argv)
    L_DEV(CmdCopyBufferToImage);
    L_DEV(CmdCopyImageToBuffer);
    L_DEV(CmdClearDepthStencilImage);
+   L_DEV(CmdClearAttachments);
    L_DEV(CreateQueryPool);
    L_DEV(DestroyQueryPool);
    L_DEV(GetQueryPoolResults);
@@ -7143,6 +7923,8 @@ main(int argc, char **argv)
    }
 
    run_descriptor_indexing_tests(&c, &rt, verify_pixels);
+
+   test_d10_load_tile_clip(&c, pl_basic, vs_fsz, fs_vc, verify_pixels);
 
    c.DestroyPipelineLayout(c.dev, pl_basic, NULL);
    c.DestroyShaderModule(c.dev, fs_vc, NULL);

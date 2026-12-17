@@ -672,6 +672,14 @@ struct pvr_volcanic_sub_cmd {
    uint32_t fb_height;
    VkRect2D render_area;
    VkSampleCountFlagBits samples;
+   uint32_t layers;
+   bool has_resolve_attachment;
+   bool has_active_draw_bbox;
+   bool load_tile_clip_uncertain;
+   uint16_t draw_bbox_min_x;
+   uint16_t draw_bbox_min_y;
+   uint16_t draw_bbox_max_x;
+   uint16_t draw_bbox_max_y;
    VkFormat color_format;
    uint32_t pout_dwords;
    uint32_t max_fs_shared_dwords;
