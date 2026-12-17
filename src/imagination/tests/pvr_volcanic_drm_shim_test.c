@@ -1405,6 +1405,186 @@ static void check_async_3d_slot_pipelining(
    p_vkFreeCommandBuffers(device, allocate->commandPool, NUM_ASYNC_CMDS + 1U, cmds);
 }
 
+static void check_opaque_blend_hsr_cases(
+   PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+   VkDevice device,
+   const VkCommandBufferAllocateInfo *cb_alloc,
+   const VkRenderPassBeginInfo *rp_begin,
+   const VkGraphicsPipelineCreateInfo *gp_ci)
+{
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBeginRenderPass);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCmdEndRenderPass);
+
+   const char *hsr_env = getenv("PVR_VOLCANIC_OPAQUE_BLEND_HSR");
+   const bool hsr_enabled = !(hsr_env && strcmp(hsr_env, "0") == 0);
+
+   struct {
+      const char *name;
+      VkPipelineColorBlendAttachmentState att;
+      bool expect_translucent;
+   } cases[] = {
+      {
+         .name = "blend ONE/ZERO ADD",
+         .att = {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .colorBlendOp = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = 0xf,
+         },
+         .expect_translucent = !hsr_enabled,
+      },
+      {
+         .name = "blend SRC_ALPHA/ZERO ADD",
+         .att = {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .colorBlendOp = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = 0xf,
+         },
+         .expect_translucent = !hsr_enabled,
+      },
+      {
+         .name = "blend ONE/ZERO SUBTRACT",
+         .att = {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .colorBlendOp = VK_BLEND_OP_SUBTRACT,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .alphaBlendOp = VK_BLEND_OP_SUBTRACT,
+            .colorWriteMask = 0xf,
+         },
+         .expect_translucent = !hsr_enabled,
+      },
+      {
+         .name = "blend DST_COLOR/ZERO ADD",
+         .att = {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .colorBlendOp = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = 0xf,
+         },
+         .expect_translucent = true,
+      },
+      {
+         .name = "blend SRC_ALPHA_SATURATE/ZERO ADD",
+         .att = {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .colorBlendOp = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = 0xf,
+         },
+         .expect_translucent = true,
+      },
+      {
+         .name = "blend ONE/ZERO REVERSE_SUBTRACT",
+         .att = {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = 0xf,
+         },
+         .expect_translucent = true,
+      },
+      {
+         .name = "blend ONE/ZERO MIN",
+         .att = {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .colorBlendOp = VK_BLEND_OP_MIN,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = 0xf,
+         },
+         .expect_translucent = true,
+      },
+      {
+         .name = "partial write mask",
+         .att = {
+            .blendEnable = VK_FALSE,
+            .colorWriteMask = 0x7,
+         },
+         .expect_translucent = true,
+      },
+   };
+
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      VkPipelineColorBlendStateCreateInfo cb_state = *gp_ci->pColorBlendState;
+      cb_state.pAttachments = &cases[i].att;
+      VkGraphicsPipelineCreateInfo pipe_ci = *gp_ci;
+      pipe_ci.pColorBlendState = &cb_state;
+
+      VkPipeline pipe = VK_NULL_HANDLE;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipe_ci,
+                                         NULL, &pipe) == VK_SUCCESS);
+      struct pvr_volcanic_pipeline *pvr_pipe = pvr_volcanic_pipeline_from_handle(pipe);
+      if (pvr_pipe->graphics.is_translucent != cases[i].expect_translucent) {
+         fprintf(stderr, "FAIL opaque_blend_hsr %s (hsr=%d got=%d exp=%d)\n",
+                 cases[i].name, hsr_enabled,
+                 pvr_pipe->graphics.is_translucent, cases[i].expect_translucent);
+         assert(false);
+      }
+
+      VkCommandBuffer cmd = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cmd) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cmd, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      p_vkCmdDraw(cmd, 3, 1, 0, 0);
+      p_vkCmdEndRenderPass(cmd);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+      struct pvr_volcanic_cmd_buffer *drv = pvr_volcanic_cmd_buffer_from_handle(cmd);
+      struct pvr_volcanic_sub_cmd *sub =
+         list_first_entry(&drv->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      struct VOLCANIC_TA_STATE_ISPA ispa =
+         pvr_csb_unpack(&sub->last_ppp_words[2], TA_STATE_ISPA);
+      const uint32_t exp_pass = cases[i].expect_translucent
+                                   ? VOLCANIC_TA_PASSTYPE_TRANSLUCENT
+                                   : VOLCANIC_TA_PASSTYPE_OPAQUE;
+      assert(ispa.passtype == exp_pass);
+
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cmd);
+      p_vkDestroyPipeline(device, pipe, NULL);
+   }
+}
+
 static void check_async_gpu_transfer_and_pipelining(
    PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    VkDevice device,
@@ -1792,6 +1972,9 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(drv_pipe_cb->pds_indirect_upload.next_offset == 3U * ps_stride);
    }
 
+   check_opaque_blend_hsr_cases(p_vkGetDeviceProcAddr, device, cb_alloc,
+                                rp_begin, gp_ci);
+
    /* Depth-feedback disables pixel merging & emits PASSTYPE_DEPTH_FEEDBACK;
     * blended discard emits PASSTYPE_PUNCH_THROUGH while keeping PM enabled;
     * clear-only passes skip scissor/depth-bias uncached table allocation.
@@ -2095,11 +2278,14 @@ static void check_async_gpu_transfer_and_pipelining(
    printf("Verified async GPU transfer (7 cached progs, CPU fallbacks, pixel merging, geom decoupling)\n");
 }
 
-static int run_shim_test(enum fence_mode mode,
-                         bool keep_fence,
-                         bool test_wgid,
-                         bool test_slot_error,
-                         bool test_gpu_transfer)
+static int run_shim_test_cache(enum fence_mode mode,
+                               bool keep_fence,
+                               bool test_wgid,
+                               bool test_slot_error,
+                               bool test_gpu_transfer,
+                               int cache_out_fd,
+                               const void *foreign_blob,
+                               size_t foreign_size)
 {
    assert(setenv("PVR_DEBUG", "cs", 1) == 0);
 
@@ -3211,6 +3397,50 @@ static int run_shim_test(enum fence_mode mode,
       assert(p_vkGetPipelineCacheData(device, cold_cache, &blob_sz, blob) == VK_SUCCESS);
       p_vkDestroyPipelineCache(device, cold_cache, NULL);
 
+      if (cache_out_fd >= 0) {
+         assert(write(cache_out_fd, &blob_sz, sizeof(blob_sz)) == (ssize_t)sizeof(blob_sz));
+         size_t off = 0;
+         while (off < blob_sz) {
+            ssize_t nw = write(cache_out_fd, (const uint8_t *)blob + off, blob_sz - off);
+            assert(nw > 0);
+            off += (size_t)nw;
+         }
+      }
+
+      if (foreign_blob && foreign_size > 0) {
+         VkPipelineCacheCreateInfo foreign_ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            .initialDataSize = foreign_size,
+            .pInitialData = foreign_blob,
+         };
+         VkPipelineCache foreign_cache = VK_NULL_HANDLE;
+         assert(p_vkCreatePipelineCache(device, &foreign_ci, NULL, &foreign_cache) == VK_SUCCESS);
+
+         VkGraphicsPipelineCreateInfo miss_gp = gp_ci;
+         miss_gp.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+         VkPipeline miss_gfx = VK_NULL_HANDLE;
+         assert(p_vkCreateGraphicsPipelines(device, foreign_cache, 1, &miss_gp,
+                                            NULL, &miss_gfx) ==
+                VK_PIPELINE_COMPILE_REQUIRED);
+         assert(miss_gfx == VK_NULL_HANDLE);
+
+         VkComputePipelineCreateInfo miss_cp = cp_ci;
+         miss_cp.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+         VkPipeline miss_cs = VK_NULL_HANDLE;
+         assert(p_vkCreateComputePipelines(device, foreign_cache, 1, &miss_cp,
+                                           NULL, &miss_cs) ==
+                VK_PIPELINE_COMPILE_REQUIRED);
+         assert(miss_cs == VK_NULL_HANDLE);
+
+         assert(p_vkCreateGraphicsPipelines(device, foreign_cache, 1, &gp_ci,
+                                            NULL, &miss_gfx) == VK_SUCCESS);
+         assert(p_vkCreateComputePipelines(device, foreign_cache, 1, &cp_ci,
+                                           NULL, &miss_cs) == VK_SUCCESS);
+         p_vkDestroyPipeline(device, miss_gfx, NULL);
+         p_vkDestroyPipeline(device, miss_cs, NULL);
+         p_vkDestroyPipelineCache(device, foreign_cache, NULL);
+      }
+
       VkPipelineCacheCreateInfo warm_ci = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
          .initialDataSize = blob_sz,
@@ -3688,6 +3918,16 @@ static int run_shim_test(enum fence_mode mode,
    return 0;
 }
 
+static int run_shim_test(enum fence_mode mode,
+                         bool keep_fence,
+                         bool test_wgid,
+                         bool test_slot_error,
+                         bool test_gpu_transfer)
+{
+   return run_shim_test_cache(mode, keep_fence, test_wgid, test_slot_error,
+                              test_gpu_transfer, -1, NULL, 0);
+}
+
 static void check_fence_mode(const char *env, enum fence_mode mode, bool keep_fence)
 {
    pid_t child = fork();
@@ -3814,6 +4054,84 @@ static void check_async_gpu_transfer_mode(void)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void check_opaque_blend_hsr_disabled(void)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
+      assert(unsetenv("PVR_VOLCANIC_CPU_TRANSFER") == 0);
+      assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", "1", 1) == 0);
+      assert(setenv("PVR_VOLCANIC_OPAQUE_BLEND_HSR", "0", 1) == 0);
+      int result = run_shim_test(LEGACY, true, false, false, true);
+      fflush(stdout);
+      _exit(result);
+   }
+
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void check_array_tao_cache_isolation(void)
+{
+   int pfd[2];
+   assert(pipe(pfd) == 0);
+
+   pid_t producer = fork();
+   assert(producer >= 0);
+   if (producer == 0) {
+      close(pfd[0]);
+      assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
+      assert(unsetenv("PCO_DEBUG") == 0);
+      assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
+      assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", "1", 1) == 0);
+      assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
+      int result = run_shim_test_cache(LEGACY, true, false, false, false,
+                                       pfd[1], NULL, 0);
+      close(pfd[1]);
+      fflush(stdout);
+      _exit(result);
+   }
+   close(pfd[1]);
+
+   size_t blob_sz = 0;
+   assert(read(pfd[0], &blob_sz, sizeof(blob_sz)) == (ssize_t)sizeof(blob_sz));
+   assert(blob_sz > 256 && blob_sz < 16U * 1024U * 1024U);
+   void *blob = malloc(blob_sz);
+   assert(blob != NULL);
+   size_t off = 0;
+   while (off < blob_sz) {
+      ssize_t nr = read(pfd[0], (uint8_t *)blob + off, blob_sz - off);
+      assert(nr > 0);
+      off += (size_t)nr;
+   }
+   close(pfd[0]);
+
+   int pstatus;
+   assert(waitpid(producer, &pstatus, 0) == producer);
+   assert(WIFEXITED(pstatus) && WEXITSTATUS(pstatus) == 0);
+
+   pid_t consumer = fork();
+   assert(consumer >= 0);
+   if (consumer == 0) {
+      assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
+      assert(setenv("PCO_DEBUG", "volcanic_array_tao", 1) == 0);
+      assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
+      assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", "1", 1) == 0);
+      assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
+      int result = run_shim_test_cache(LEGACY, true, false, false, false,
+                                       -1, blob, blob_sz);
+      fflush(stdout);
+      _exit(result);
+   }
+
+   int cstatus;
+   assert(waitpid(consumer, &cstatus, 0) == consumer);
+   free(blob);
+   assert(WIFEXITED(cstatus) && WEXITSTATUS(cstatus) == 0);
+}
+
 int main(void)
 {
    const char *env = getenv("PVR_VOLCANIC_CDM_FENCE_MODE");
@@ -3836,6 +4154,8 @@ int main(void)
    check_fence_mode("tier1", TIER1, false);
    check_async_slot_fence_error();
    check_async_gpu_transfer_mode();
+   check_opaque_blend_hsr_disabled();
+   check_array_tao_cache_isolation();
    check_wgid(NULL, 2048, false);
    check_wgid("16", 16, true);
    check_wgid("64", 64, false);

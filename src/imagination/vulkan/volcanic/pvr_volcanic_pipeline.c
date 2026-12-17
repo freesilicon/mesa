@@ -1264,7 +1264,30 @@ static bool pvr_volcanic_is_single_dword_unorm_rt(VkFormat format)
           format == VK_FORMAT_B8G8R8A8_UNORM;
 }
 
+static bool pvr_volcanic_blend_channel_is_opaque(VkBlendOp op,
+                                                 VkBlendFactor src,
+                                                 VkBlendFactor dst,
+                                                 bool is_rgb)
+{
+   if (dst != VK_BLEND_FACTOR_ZERO)
+      return false;
+   if (op != VK_BLEND_OP_ADD && op != VK_BLEND_OP_SUBTRACT)
+      return false;
+   switch (src) {
+   case VK_BLEND_FACTOR_DST_COLOR:
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR:
+   case VK_BLEND_FACTOR_DST_ALPHA:
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA:
+      return false;
+   case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE:
+      return !is_rgb;
+   default:
+      return true;
+   }
+}
+
 static void pvr_volcanic_init_fragment_data(
+   const struct pvr_device *device,
    pco_data *data,
    struct pvr_volcanic_pipeline *pipeline,
    const VkGraphicsPipelineCreateInfo *info)
@@ -1357,6 +1380,32 @@ static void pvr_volcanic_init_fragment_data(
       if (data->fs.blend_opts.logicop_enable) {
          if (data->fs.blend_opts.logicop_func != PIPE_LOGICOP_COPY)
             translucent = true;
+      } else if (device->volcanic.opaque_blend_hsr) {
+         for (uint32_t u = 0U;
+              u < rt_count &&
+                u < info->pColorBlendState->attachmentCount &&
+                u < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS;
+              u++) {
+            if (pipeline->graphics.color_formats[u] == VK_FORMAT_UNDEFINED)
+               continue;
+            const VkPipelineColorBlendAttachmentState *att =
+               &info->pColorBlendState->pAttachments[u];
+            if (att->colorWriteMask != 0xfU) {
+               translucent = true;
+               continue;
+            }
+            if (att->blendEnable == VK_TRUE &&
+                (!pvr_volcanic_blend_channel_is_opaque(att->colorBlendOp,
+                                                       att->srcColorBlendFactor,
+                                                       att->dstColorBlendFactor,
+                                                       true) ||
+                 !pvr_volcanic_blend_channel_is_opaque(att->alphaBlendOp,
+                                                       att->srcAlphaBlendFactor,
+                                                       att->dstAlphaBlendFactor,
+                                                       false))) {
+               translucent = true;
+            }
+         }
       } else {
          for (uint32_t u = 0U;
               u < info->pColorBlendState->attachmentCount &&
@@ -3643,7 +3692,7 @@ static void pvr_volcanic_gpl_capture_fout_state(
    }
 
    pco_data tmp_fs_data = { 0 };
-   pvr_volcanic_init_fragment_data(&tmp_fs_data, pipeline, info);
+   pvr_volcanic_init_fragment_data(device, &tmp_fs_data, pipeline, info);
    pipeline->graphics.fout_blend_opts = tmp_fs_data.fs.blend_opts;
 }
 
@@ -6373,7 +6422,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       };
 
       if (fs_stage_info)
-         pvr_volcanic_init_fragment_data(&fs_data, pipeline, info);
+         pvr_volcanic_init_fragment_data(device, &fs_data, pipeline, info);
       const bool init_color_only_discard = fs_data.fs.uses.color_only_discard;
 
       blake3_hash cache_key;
