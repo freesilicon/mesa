@@ -160,7 +160,42 @@ volcanic_files = files(
   'volcanic/pvr_volcanic_pipeline.c',
   'volcanic/pvr_volcanic_queue.c',
   'volcanic/pvr_volcanic_stubs.c',
+  'volcanic/pvr_volcanic_tess.c',
   'volcanic/pvr_volcanic_transfer.c',
+)
+
+pvr_volcanic_tess_gen_spv = custom_target(
+  'pvr_volcanic_tess_gen.spv',
+  input : files('volcanic/pvr_volcanic_tess_gen.cl'),
+  output : 'pvr_volcanic_tess_gen.spv',
+  command : [
+    prog_mesa_clc,
+    '-o', '@OUTPUT@', '--depfile', '@DEPFILE@',
+    '@INPUT@', '--',
+    '-I' + join_paths(meson.project_source_root(), 'include'),
+    '-I' + join_paths(meson.project_source_root(), 'src/compiler/libcl'),
+    '-I' + join_paths(meson.current_source_dir(), '../pco/usclib'),
+    '-I' + join_paths(meson.current_source_dir(), '..'),
+    '-I' + join_paths(meson.current_source_dir(), '../include'),
+    '-I' + join_paths(meson.current_source_dir(), '../..'),
+    '-I' + join_paths(meson.current_build_dir(), '..'),
+    cl_args,
+  ],
+  depends : [pco_pygen_sources, pvr_xml_pack],
+  depfile : 'pvr_volcanic_tess_gen.spv.d',
+)
+
+pvr_volcanic_tess_gen_spv_h = custom_target(
+  'pvr_volcanic_tess_gen_spv.h',
+  input : pvr_volcanic_tess_gen_spv,
+  output : 'pvr_volcanic_tess_gen_spv.h',
+  command : [prog_python, files_xxd, '-b', '@INPUT@', '@OUTPUT@', '--name', 'pvr_volcanic_tess_gen_spv'],
+  depend_files : files_xxd,
+)
+
+idep_pvr_volcanic_tess_gen_spv = declare_dependency(
+  sources : [pvr_volcanic_tess_gen_spv_h],
+  include_directories : include_directories('.'),
 )
 
 powervr_per_arch_libs = []
@@ -169,7 +204,7 @@ foreach arch : ['rogue', 'volcanic']
   if arch == 'rogue'
     per_arch_files = common_per_arch_files + rogue_files
   elif arch == 'volcanic'
-    per_arch_files = [pvr_entrypoints[0], pvr_drirc[1], sha1_h] + volcanic_files
+    per_arch_files = [pvr_entrypoints[0], pvr_drirc[1], sha1_h, pvr_volcanic_tess_gen_spv_h] + volcanic_files
   endif
 
   powervr_per_arch_libs += static_library(

@@ -4,6 +4,7 @@
 pco_usclib_shader_files = files(
   'common.cl',
   'sync.cl',
+  'tess.cl',
   'tex.cl',
 )
 

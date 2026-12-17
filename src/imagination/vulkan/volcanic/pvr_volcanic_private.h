@@ -314,6 +314,26 @@ struct pvr_volcanic_pipeline {
          uint32_t vs_gs_out_va_count;
          struct pvr_volcanic_pipeline *gs_cs_pipeline;
 
+         /* Compute-lowered tessellation state (TCS / TES -> CDM prepass). */
+         bool is_tess;
+         bool tess_ccw;
+         bool tess_point_mode;
+         bool tess_has_gs;
+         uint8_t tess_domain;  /* 0 = triangles, 1 = quads, 2 = isolines */
+         uint8_t tess_spacing; /* 0 = equal, 1 = frac_odd, 2 = frac_even */
+         uint8_t tess_tcs_out_cp;
+         uint8_t tess_patch_cp_static;
+         uint8_t tess_domain_origin_static;
+         uint32_t tess_vs_out_dwords;
+         uint32_t tess_vtx_out_dwords;
+         uint32_t tess_patch_out_dwords;
+         uint32_t tess_patch_stride_dw;
+         uint32_t tess_tes_out_dwords;
+         uint32_t tess_patch_buf_total_dw;
+         struct pvr_volcanic_pipeline *tcs_cs_pipeline;
+         struct pvr_volcanic_pipeline *tess_gen_pipeline;
+         struct pvr_volcanic_pipeline *tes_cs_pipeline;
+
          uint8_t *vs_binary_copy;
          uint32_t vs_binary_size;
          uint8_t *fs_binary_copy;
@@ -361,6 +381,15 @@ struct pvr_volcanic_pipeline {
          uint8_t *lto_vs_nir_blob;
          size_t lto_vs_nir_size;
          bool lto_vs_robust;
+         uint8_t *lto_tcs_nir_blob;
+         size_t lto_tcs_nir_size;
+         bool lto_tcs_robust;
+         uint8_t *lto_tes_nir_blob;
+         size_t lto_tes_nir_size;
+         bool lto_tes_robust;
+         uint8_t *lto_gs_nir_blob;
+         size_t lto_gs_nir_size;
+         bool lto_gs_robust;
          uint8_t *lto_fs_nir_blob;
          size_t lto_fs_nir_size;
          bool lto_fs_robust;
@@ -630,6 +659,11 @@ struct pvr_volcanic_shmem_patch {
    bool usc_common_shared;
 };
 
+struct pvr_volcanic_tess_reset {
+   struct pvr_bo *draw_cmd_bo;
+   uint32_t patch_count;
+};
+
 struct pvr_volcanic_sub_cmd {
    struct list_head link;
    enum pvr_sub_cmd_type type;
@@ -650,6 +684,7 @@ struct pvr_volcanic_sub_cmd {
    struct util_dynarray query_ops;
    struct util_dynarray pre_timestamp_ops;
    struct util_dynarray post_timestamp_ops;
+   struct util_dynarray tess_resets;
    bool has_xfb_writes;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
@@ -726,7 +761,7 @@ struct pvr_volcanic_sub_cmd {
    uint64_t pds_bgnd[3];
    uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
-   uint32_t eot_usc_words[16];
+   uint32_t eot_usc_words[40];
    uint32_t eot_usc_dwords;
    uint32_t bgnd_usc_words[32];
    uint32_t bgnd_usc_dwords;
@@ -807,6 +842,7 @@ struct pvr_volcanic_draw_state {
    uint32_t push_const_gen;
    uint32_t dyn_offset_gen;
    uint64_t gs_out_vbo_va;
+   struct pvr_bo *tess_ibo_bo;
 };
 
 struct pvr_volcanic_attachment_state {
@@ -953,6 +989,8 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_stage_desc_template fs_desc_tmpl;
    struct pvr_volcanic_stage_desc_template vs_desc_tmpl;
    struct pvr_volcanic_vbo_pds_cache vbo_pds_cache;
+   struct pvr_queue *expand_queue;
+   bool expand_accepted;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_volcanic_cmd_buffer,
@@ -1042,6 +1080,11 @@ VkResult pvr_volcanic_expand_indirect_draws(
    struct pvr_volcanic_cmd_buffer *work,
    const struct pvr_volcanic_cmd_buffer *recorded,
    const struct pvr_volcanic_sub_cmd *source);
+VkResult pvr_volcanic_submit_compute_sub_cmd(
+   struct pvr_device *device,
+   struct pvr_queue *queue,
+   struct pvr_volcanic_sub_cmd *sub_cmd);
+VkResult pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue);
 VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work,
                                          bool *modified_out);
 void pvr_volcanic_cmd_buffer_reset_state(struct pvr_volcanic_cmd_buffer *cmd_buffer);
@@ -1112,9 +1155,25 @@ void pvr_volcanic_update_descriptor_set_with_template(
 
 VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device);
 
-/* Shared register slot for compute-lowered GS runtime parameter pointer. */
-#define PVR_VOLCANIC_GS_PARAMS_SH_START 8U
-#define PVR_VOLCANIC_GS_WORKGROUP_SIZE  64U
+/* Shared register slot for compute-lowered GS/Tess runtime parameter pointer. */
+#define PVR_VOLCANIC_GS_PARAMS_SH_START  8U
+#define PVR_VOLCANIC_GS_WORKGROUP_SIZE   64U
+#define PVR_VOLCANIC_TESS_WORKGROUP_SIZE 64U
+#define PVR_GS_MAX_SLOTS                 48U
+
+struct pvr_gs_slot_info {
+   gl_varying_slot location;
+   uint8_t comps;
+   uint16_t offset_dw;
+   enum glsl_base_type base_type;
+   enum glsl_interp_mode interp;
+};
+
+struct pvr_gs_slot_table {
+   struct pvr_gs_slot_info slots[PVR_GS_MAX_SLOTS];
+   uint32_t count;
+   uint32_t total_dwords;
+};
 
 struct pvr_volcanic_gs_vbo_desc {
    uint64_t addr;
@@ -1141,6 +1200,158 @@ struct pvr_volcanic_gs_params {
    struct pvr_volcanic_gs_vbo_desc vbos[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
 };
 
+struct pvr_volcanic_tess_patch_desc {
+   uint32_t vtx_base;
+   uint32_t idx_base;
+   uint32_t vtx_count;
+   uint32_t idx_count;
+   uint32_t outer[4];
+   uint32_t inner[2];
+   uint32_t pad[2];
+};
+
+struct pvr_volcanic_tess_draw_cmd {
+   uint32_t vtx_count;
+   uint32_t idx_count;
+   uint32_t overflow;
+   uint32_t cpu_chunk_mode;
+   uint32_t chunk_patch_start;
+   uint32_t chunk_patch_end;
+   uint32_t gs_vtx_count;
+   uint32_t gs_overflow;
+   uint32_t gs_prim_start;
+   uint32_t gs_prim_end;
+   uint32_t pad[6];
+};
+
+/* Layout of bytes 0..35 MUST match TESS_PARAM_* in pvr_volcanic_tess_gen.cl. */
+struct pvr_volcanic_tess_params {
+   uint64_t draw_cmd_va;       /* offset 0 */
+   uint64_t patch_desc_va;     /* offset 8 */
+   uint64_t tess_coord_va;     /* offset 16 */
+   uint64_t tess_ibo_va;       /* offset 24 */
+   uint32_t tess_flags;        /* offset 32: spacing[1:0] | point_mode<<2 | swap_winding<<3 */
+
+   uint32_t patch_count;
+   uint32_t prims_per_instance;
+   uint32_t patch_cp;
+   uint32_t first_vertex_or_index;
+   int32_t vertex_offset;
+   uint32_t first_instance;
+   uint32_t index_type; /* 0=none, 1=u16, 2=u32, 3=u8 */
+   uint32_t prim_restart;
+   uint32_t index_count;
+   uint32_t draw_id;
+   uint32_t chunk_vtx_limit;
+   uint32_t chunk_idx_limit;
+   uint32_t gs_vtx_limit;
+   uint32_t tes_threads;
+   uint32_t gs_threads;
+
+   uint64_t index_buf_va;
+   uint64_t vs_scratch_va;
+   uint64_t patch_buf_va;
+   uint64_t tes_vbo_va;
+   uint64_t gs_vbo_va;
+   struct pvr_volcanic_gs_vbo_desc vbos[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+};
+
+struct pvr_gs_vs_rewrite_ctx {
+   const struct pvr_volcanic_pipeline *pipeline;
+   const struct pvr_gs_slot_table *vs_to_gs;
+   nir_variable *vs_out_var;
+   nir_def *vs_out_global_va;
+   nir_def *params_va;
+   uint32_t vbos_param_off;
+   nir_def *v_idx;
+   nir_def *base_v;
+   nir_def *inst_idx;
+   nir_def *first_inst;
+   nir_def *draw_id;
+   nir_def *k_idx;
+};
+
+struct pvr_gs_body_rewrite_ctx {
+   const struct pvr_gs_slot_table *vs_to_gs;
+   const struct pvr_gs_slot_table *gs_out;
+   nir_variable *vs_out_var;
+   nir_variable *cur_out_var;
+   nir_variable *prev0_var;
+   nir_variable *prev1_var;
+   nir_variable *strip_len_var;
+   nir_variable *emitted_verts_var;
+   nir_def *prim_id;
+   nir_def *invocation_id;
+   nir_def *out_vbo_va;
+   nir_def *draw_cmd_va;
+   nir_def *overflow_va;
+   nir_def *max_out_verts;
+   enum mesa_prim output_prim;
+   uint32_t max_vertices;
+};
+
+uint32_t pvr_gs_input_prim_verts(enum mesa_prim prim);
+bool pvr_gs_output_prim_info(enum mesa_prim prim,
+                             VkPrimitiveTopology *topo_out,
+                             uint32_t *verts_per_prim_out);
+const struct pvr_gs_slot_info *pvr_gs_find_slot(const struct pvr_gs_slot_table *tbl,
+                                                gl_varying_slot loc);
+void pvr_gs_add_slot(struct pvr_gs_slot_table *tbl,
+                     gl_varying_slot loc,
+                     uint8_t comps,
+                     enum glsl_base_type base_type,
+                     enum glsl_interp_mode interp);
+void pvr_gs_add_var_slots(struct pvr_gs_slot_table *tbl,
+                          const nir_variable *var,
+                          bool arrayed_io);
+void pvr_gs_finalize_slot_table(struct pvr_gs_slot_table *tbl);
+void pvr_gs_collect_intrinsics(nir_function_impl *impl, struct util_dynarray *out);
+void pvr_gs_collect_slots_from_shader_inputs(const nir_shader *nir,
+                                             struct pvr_gs_slot_table *tbl,
+                                             bool include_pos_fallback,
+                                             bool skip_patch);
+void pvr_gs_collect_slots_from_shader_outputs(const nir_shader *nir,
+                                              struct pvr_gs_slot_table *tbl,
+                                              bool skip_patch);
+unsigned pvr_gs_type_size_vec4(const struct glsl_type *type, bool bindless);
+nir_def *pvr_gs_addr_add(nir_builder *b, nir_def *base_va, nir_def *byte_off);
+nir_def *pvr_gs_addr_add_imm(nir_builder *b, nir_def *base_va, uint32_t byte_off);
+nir_def *pvr_gs_load_u32(nir_builder *b, nir_def *base_va, uint32_t byte_off);
+nir_def *pvr_gs_load_u64(nir_builder *b, nir_def *base_va, uint32_t byte_off);
+nir_def *pvr_gs_load_va_preamble(nir_builder *b, uint32_t sh_start);
+bool pvr_gs_rewrite_vs_intrinsics(nir_builder *b,
+                                  nir_intrinsic_instr *intr,
+                                  void *data);
+bool pvr_gs_rewrite_gs_intrinsics(nir_builder *b,
+                                  nir_intrinsic_instr *intr,
+                                  void *data);
+nir_def *pvr_gs_fetch_vertex_index(nir_builder *b,
+                                   nir_def *raw_idx,
+                                   nir_def *first_v,
+                                   nir_def *vertex_offset,
+                                   nir_def *index_buf_va,
+                                   nir_def *index_type,
+                                   nir_def *prim_restart,
+                                   nir_def *index_count,
+                                   nir_variable *valid_var);
+nir_shader *pvr_gs_build_post_gs_vs(pco_ctx *ctx,
+                                    const struct pvr_gs_slot_table *gs_out,
+                                    const nir_shader *gs_nir,
+                                    void *mem_ctx,
+                                    uint32_t out_va_sh_start);
+
+VkResult pvr_volcanic_compile_compute_nir_ex(
+   struct pvr_device *device,
+   struct vk_pipeline_layout *layout,
+   VkShaderStageFlags desc_stage_mask,
+   nir_shader *cs_nir,
+   pco_data cs_data,
+   uint32_t gs_params_sh_start,
+   uint32_t gs_params_sh_count,
+   const VkAllocationCallbacks *allocator,
+   void *mem_ctx,
+   struct pvr_volcanic_pipeline **pipeline_out);
+
 VkResult pvr_volcanic_compile_compute_nir(
    struct pvr_device *device,
    struct vk_pipeline_layout *layout,
@@ -1165,5 +1376,23 @@ VkResult pvr_volcanic_build_gs_shaders(
    void *mem_ctx,
    nir_shader **post_gs_vs_out,
    pco_data *post_gs_vs_data_out);
+
+VkResult pvr_volcanic_build_tess_shaders(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline *pipeline,
+   const VkGraphicsPipelineCreateInfo *info,
+   nir_shader *vs_nir,
+   nir_shader *tcs_nir,
+   nir_shader *tes_nir,
+   nir_shader *gs_nir,
+   nir_shader *fs_nir,
+   bool vs_robust,
+   bool tcs_robust,
+   bool tes_robust,
+   bool gs_robust,
+   const VkAllocationCallbacks *allocator,
+   void *mem_ctx,
+   nir_shader **post_tess_vs_out,
+   pco_data *post_tess_vs_data_out);
 
 #endif /* PVR_VOLCANIC_PRIVATE_H */
