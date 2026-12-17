@@ -2163,13 +2163,33 @@ static const struct vbit_pos psbwr_fmt0_bits[2] = { {2,11}, {2,12} };
 static const struct vbit_pos psbwr_fmt1_bits[2] = { {0,9}, {1,27} };
 static const struct vbit_pos psbwr_wmask_bits[2] = { {0,17}, {1,16} };
 
+bool pco_volcanic_psb_wr_is_valid(const struct pco_volcanic_psb_wr *in)
+{
+   if (!in || in->pout > 31 || in->wr_mode > 3 ||
+       in->fmt_src0 > 2 || in->fmt_src1 > 2)
+      return false;
+
+   /* 64-bit POUT writes require an even pout register index. */
+   if (in->is_64bit && (in->pout & 1U) != 0U)
+      return false;
+
+   /* Direct POUTWRITE (wr_mode=1) forbids SLOT and SC source banks on Volcanic
+    * silicon; stage constants or uniforms through a temporary register first.
+    */
+   if (in->wr_mode == 1U &&
+       (in->src0.bank == PCO_VOLCANIC_BANK_SLOT ||
+        in->src0.bank == PCO_VOLCANIC_BANK_SC ||
+        in->src1.bank == PCO_VOLCANIC_BANK_SLOT ||
+        in->src1.bank == PCO_VOLCANIC_BANK_SC))
+      return false;
+
+   return true;
+}
+
 unsigned pco_volcanic_encode_psb_wr(const struct pco_volcanic_psb_wr *in,
                                     uint32_t out[4])
 {
-   if (in->pout > 31 || in->wr_mode > 3 || in->fmt_src0 > 2 || in->fmt_src1 > 2)
-      return 0;
-   /* 64-bit POUT writes require an even pout register index. */
-   if (in->is_64bit && (in->pout & 1U) != 0U)
+   if (!pco_volcanic_psb_wr_is_valid(in))
       return 0;
 
    uint32_t s0, s1;
@@ -2232,6 +2252,135 @@ bool pco_volcanic_decode_psb_wr(const uint32_t *words,
    if (len_out)
       *len_out = len;
    return true;
+}
+
+bool pco_volcanic_validate_binary(const uint32_t *words,
+                                  unsigned num_dwords,
+                                  unsigned *fail_dword_out)
+{
+   if (!words && num_dwords > 0U) {
+      if (fail_dword_out)
+         *fail_dword_out = 0U;
+      return false;
+   }
+
+   for (unsigned pos = 0U, len = 0U; pos < num_dwords; pos += len) {
+      enum pco_volcanic_family fam;
+      uint32_t w[4];
+      if (!pco_volcanic_unpack_words(words + pos, num_dwords - pos, &fam, w, &len) ||
+          len == 0U || pos + len > num_dwords) {
+         if (fail_dword_out)
+            *fail_dword_out = pos;
+         return false;
+      }
+
+      if (fam == PCO_VOLCANIC_FAM_PSB_WR) {
+         struct pco_volcanic_psb_wr psb;
+         unsigned dlen = 0U;
+         if (!pco_volcanic_decode_psb_wr(words + pos, len, &psb, &dlen) ||
+             dlen != len || !pco_volcanic_psb_wr_is_valid(&psb)) {
+            if (fail_dword_out)
+               *fail_dword_out = pos;
+            return false;
+         }
+      }
+   }
+
+   return true;
+}
+
+uint32_t pco_volcanic_build_bgnd_clear_usc(const uint32_t *packed_words,
+                                           unsigned word_count,
+                                           uint32_t out[static 32])
+{
+   if (!packed_words || word_count == 0U || word_count > 4U)
+      return 0U;
+
+   uint32_t n = 0U;
+   uint32_t w[4];
+   unsigned len;
+   for (unsigned i = 0U; i < word_count; ++i) {
+      /* CTRL.LIMM sl0, accumulator word (2-dw LIMM requires bcc=1 / W1[10]=1 on Volcanic). */
+      len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+         .op = PCO_VOLCANIC_CTRL_LIMM,
+         .bcc = 1U,
+         .dst = 0U,
+         .imm = packed_words[i],
+         .min_words = 2U,
+      }, w);
+      assert(len == 2U && n + len <= 32U);
+      memcpy(&out[n], w, len * sizeof(uint32_t));
+      n += len;
+
+      /* Stage sl0 into temp r0 so direct POUTWRITE (wr_mode=1) reads r0, not SLOT. */
+      len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = PCO_VOLCANIC_CC_ALWAYS,
+         .sf = PCO_VOLCANIC_SF_0,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .dest_mask = true,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0U),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U32,
+      }, w);
+      assert(len > 0U && n + len <= 32U);
+      memcpy(&out[n], w, len * sizeof(uint32_t));
+      n += len;
+
+      if (i == 0U) {
+         /* CTRL.OLCHK (0x800101dc) before pixel-output write. */
+         len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+            .op = PCO_VOLCANIC_CTRL_OLCHK,
+            .imm = 1U,
+         }, w);
+         assert(len == 1U && w[0] == 0x800101dcU && n + 1U <= 32U);
+         out[n++] = w[0];
+      }
+
+      /* Only the final accumulator word ends the pixel output sequence. */
+      len = pco_volcanic_encode_psb_wr(&(struct pco_volcanic_psb_wr){
+         .cc = PCO_VOLCANIC_CC_ALWAYS,
+         .sf = PCO_VOLCANIC_SF_1,
+         .fence_set = 1U,
+         .fence_wait = 1U,
+         .wr_mode = 1U,
+         .end_flag = i + 1U == word_count,
+         .fmt_src0 = 2U,
+         .fmt_src1 = 1U,
+         .write_mask = 2U,
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .src1 = pco_vreg_none(),
+         .pout = i,
+      }, w);
+      assert(len == 1U && n + 1U <= 32U);
+      out[n++] = w[0];
+
+      if (i + 1U < word_count) {
+         /* Drain Desched-Fence D0 before the next PSB.WR sets D0 again. */
+         assert(n + 2U <= 32U);
+         out[n++] = 0x0000029cU;
+         out[n++] = 0x80040000U;
+      }
+   }
+
+   /* CTRL.END (0x8000031c) */
+   len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+      .op = PCO_VOLCANIC_CTRL_END,
+   }, w);
+   assert(len == 1U && w[0] == 0x8000031cU && n + 1U <= 32U);
+   out[n++] = w[0];
+   assert(pco_volcanic_validate_binary(out, n, NULL));
+
+   return n;
 }
 
 
@@ -10136,6 +10285,16 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       ok = vpatch_branches(&vc);
       if (!ok)
          mesa_loge("pco-volcanic: vpatch_branches failed (stage=%d)", shader->stage);
+   }
+
+   if (ok && !vc.failed && vc.dwords.size > 0) {
+      unsigned fail_dw = 0U;
+      if (!pco_volcanic_validate_binary((const uint32_t *)vc.dwords.data,
+                                        vemit_cur_dword(&vc), &fail_dw)) {
+         mesa_loge("pco-volcanic: invalid Volcanic encoding at dw %u (stage=%d)",
+                   fail_dw, shader->stage);
+         ok = false;
+      }
    }
 
    if (ok && !vc.failed && vc.dwords.size > 0) {

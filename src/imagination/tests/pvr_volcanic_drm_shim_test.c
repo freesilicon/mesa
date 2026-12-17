@@ -920,6 +920,27 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       struct pvr_volcanic_cmd_buffer *driver_cmd = pvr_volcanic_cmd_buffer_from_handle(cmd);
       const struct pvr_volcanic_sub_cmd *job = driver_cmd->current_sub_cmd;
       assert(job && job->usc_pixel_output_ctrl == 2U);
+      assert(job->bgnd_usc_dwords > 0U);
+      assert(pco_volcanic_validate_binary(job->bgnd_usc_words,
+                                          job->bgnd_usc_dwords,
+                                          NULL));
+      bool saw_clear_psb_wr = false;
+      for (unsigned pos = 0U, len = 0U; pos < job->bgnd_usc_dwords; pos += len) {
+         enum pco_volcanic_family fam =
+            pco_volcanic_classify_w0(job->bgnd_usc_words[pos]);
+         len = pco_volcanic_packet_len(job->bgnd_usc_words + pos,
+                                       job->bgnd_usc_dwords - pos);
+         assert(len > 0U && pos + len <= job->bgnd_usc_dwords);
+         if (fam == PCO_VOLCANIC_FAM_PSB_WR) {
+            struct pco_volcanic_psb_wr wr;
+            assert(pco_volcanic_decode_psb_wr(job->bgnd_usc_words + pos,
+                                              len, &wr, NULL));
+            assert(wr.wr_mode == 1U);
+            assert(wr.src0.bank == PCO_VOLCANIC_BANK_TEMP && wr.src0.index == 0U);
+            saw_clear_psb_wr = true;
+         }
+      }
+      assert(saw_clear_psb_wr);
       p_vkCmdEndRenderPass(cmd);
       assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
       p_vkFreeCommandBuffers(device, allocate->commandPool, 1, &cmd);
