@@ -168,10 +168,18 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
 
    image = pvr_image_view_get_image(iview);
 
-   const uint32_t texformat = pvr_arch_get_tex_format(iview->vk.format);
-   const struct pvr_image_plane *plane = &image->planes[0];
+   const bool use_bptc_shadow =
+      image->has_bptc_shadow && pvr_vk_format_is_bptc(iview->vk.format);
+   const VkFormat tex_vk_format =
+      use_bptc_shadow ? pvr_volcanic_bptc_shadow_format(iview->vk.format)
+                      : iview->vk.format;
+   const uint32_t texformat = pvr_arch_get_tex_format(tex_vk_format);
+   const struct pvr_image_plane *plane =
+      use_bptc_shadow ? &image->bptc_shadow_plane : &image->planes[0];
+   const enum pvr_memlayout plane_memlayout =
+      use_bptc_shadow ? image->bptc_shadow_memlayout : image->memlayout;
    const uint32_t textype =
-      pvr_volcanic_textype_from_view(iview->vk.view_type, image->memlayout);
+      pvr_volcanic_textype_from_view(iview->vk.view_type, plane_memlayout);
 
    struct pvr_volcanic_tex_image_info tex_info = {
       .width = MAX2(image->vk.extent.width, 1U),
@@ -186,7 +194,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       .baselevel = MIN2(iview->vk.base_mip_level, 15U),
       .smpcnt = pvr_volcanic_smpcnt_from_samples(image->vk.samples),
       .mipmaps_present = image->vk.mip_levels > 1U,
-      .srgb_or_aux_flag = vk_format_is_srgb(iview->vk.format),
+      .srgb_or_aux_flag = vk_format_is_srgb(tex_vk_format),
       .has_swizzle = true,
       .texaddr = PVR_DEV_ADDR_OFFSET(image->dev_addr,
                                      plane->offset +
@@ -197,7 +205,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
                                     &iview->vk.swizzle,
                                     tex_info.swiz);
 
-   if (image->memlayout == PVR_MEMLAYOUT_LINEAR)
+   if (plane_memlayout == PVR_MEMLAYOUT_LINEAR)
       pvr_volcanic_pack_tex_stride_image_words(&tex_info, words);
    else
       pvr_volcanic_pack_tex_image_words(&tex_info, words);

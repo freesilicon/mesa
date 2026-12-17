@@ -9132,6 +9132,270 @@ static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+static void test_volcanic_descriptor_indexing(pco_ctx *volcanic_ctx)
+{
+   /* 1. ISA_SMP 10-bit img_base/smp_base encoding/decoding across SH/TEMP/VI/SLOT. */
+   const struct {
+      struct pco_volcanic_reg img_base;
+      struct pco_volcanic_reg smp_base;
+   } smp_cases[] = {
+      { { PCO_VOLCANIC_BANK_TEMP, 123U }, { PCO_VOLCANIC_BANK_SLOT, 3U } },
+      { { PCO_VOLCANIC_BANK_VI, 45U }, { PCO_VOLCANIC_BANK_TEMP, 255U } },
+      { { PCO_VOLCANIC_BANK_SH, 260U }, { PCO_VOLCANIC_BANK_VI, 7U } },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(smp_cases); i++) {
+      struct pco_volcanic_smp smp = {
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_1,
+         .fence_wait = 1U,
+         .fence_set = 0U,
+         .dmn = 1U,
+         .lodm = 3U,
+         .chan = 3U,
+         .sb_mode = 3U,
+         .fcnorm = true,
+         .img_base = smp_cases[i].img_base,
+         .smp_base = smp_cases[i].smp_base,
+         .coord = { PCO_VOLCANIC_BANK_TEMP, 4U },
+         .dst = { PCO_VOLCANIC_BANK_TEMP, 8U },
+         .lod = { PCO_VOLCANIC_BANK_NONE, 0U },
+         .lod_mode = 3U,
+      };
+      uint32_t enc[4] = { 0 };
+      uint32_t rt[4] = { 0 };
+      unsigned dlen = 0U;
+      test_check(pco_volcanic_encode_smp(&smp, enc) == 3U,
+                 "volcanic SMP encode with dynamic img_base/smp_base bank");
+      struct pco_volcanic_smp dec = { 0 };
+      test_check(pco_volcanic_decode_smp(enc, 3U, &dec, &dlen) && dlen == 3U,
+                 "volcanic SMP decode with dynamic img_base/smp_base bank");
+      test_check(dec.img_base.bank == smp.img_base.bank &&
+                    dec.img_base.index == smp.img_base.index,
+                 "volcanic SMP img_base bank/index round-trip");
+      test_check(dec.smp_base.bank == smp.smp_base.bank &&
+                    dec.smp_base.index == smp.smp_base.index,
+                 "volcanic SMP smp_base bank/index round-trip");
+      test_check(pco_volcanic_encode_smp(&dec, rt) == 3U &&
+                    rt[0] == enc[0] && rt[1] == enc[1] && rt[2] == enc[2],
+                 "volcanic SMP dynamic bank re-encode exact");
+   }
+
+   /* 2. FS read_first_invocation -> SETL/SAVL reserves sl3 cleanly. */
+   {
+      const nir_lower_blend_channel replace = {
+         .func = PIPE_BLEND_ADD,
+         .src_factor = PIPE_BLENDFACTOR_ONE,
+         .dst_factor = PIPE_BLENDFACTOR_ZERO,
+      };
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_fs_read_first");
+      b.shader->info.internal = false;
+      nir_variable *in_v = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_vec4_type(), "v");
+      in_v->data.location = VARYING_SLOT_VAR0;
+      nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "color");
+      out_c->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *v = nir_load_var(&b, in_v);
+      nir_def *x = nir_f2u32(&b, nir_channel(&b, v, 0));
+      nir_def *first = nir_read_first_invocation(&b, x);
+      nir_def *f0 = nir_fmul_imm(&b, nir_u2f32(&b, first), 0.1427f);
+      nir_def *f1 = nir_fadd_imm(&b, f0, 0.5711f);
+      nir_store_var(&b, out_c, nir_vec4(&b, f1, f0, nir_channel(&b, v, 2), nir_imm_float(&b, 1.0f)), 0xf);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0U;
+      data.fs.rasterization_samples = 1U;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.scalar_blend_const = true;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].rgb = replace;
+      data.fs.blend_opts.rt[0].alpha = replace;
+      data.fs.blend_opts.rt[0].colormask = 0xfU;
+
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+      data.fs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 0U, .count = 12U };
+      data.common.coeffs = 12U;
+      data.fs.meta = (pco_range){ .start = 0U, .count = 1U };
+      data.common.shareds = 1U;
+
+      pco_shader *sh = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(sh != NULL, "fs read_first_invocation trans_nir");
+      pco_process_ir(volcanic_ctx, sh);
+      pco_encode_ir(volcanic_ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "fs read_first_invocation encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
+      validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+      bool saw_sl3_bit_wr = false;
+      bool saw_sl3_int_rd = false;
+      bool limm_hit_sl3 = false;
+      for (unsigned i = 0, len; i < count; i += len) {
+         len = pco_volcanic_packet_len(words + i, count - i);
+         struct pco_volcanic_ctrl ctrl;
+         struct pco_volcanic_bit bit;
+         struct pco_volcanic_int alu_int;
+         if (pco_volcanic_decode_bit(words + i, len, &bit, NULL) &&
+             bit.dst0.bank == PCO_VOLCANIC_BANK_SLOT && bit.dst0.index == 3U) {
+            saw_sl3_bit_wr = true;
+         }
+         if (pco_volcanic_decode_int(words + i, len, &alu_int, NULL) &&
+             alu_int.src0.bank == PCO_VOLCANIC_BANK_SLOT && alu_int.src0.index == 3U) {
+            saw_sl3_int_rd = true;
+         }
+         if (pco_volcanic_decode_ctrl(words + i, len, &ctrl, NULL) &&
+             ctrl.op == PCO_VOLCANIC_CTRL_LIMM && ctrl.dst == 3U) {
+            limm_hit_sl3 = true;
+         }
+      }
+      test_check(saw_sl3_bit_wr && saw_sl3_int_rd && !limm_hit_sl3,
+                 "FS read_first_invocation broadcasts via sl3 and keeps sl3 reserved");
+
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+
+   /* 3. Compute in_memory dynamic descriptor indexing + inline UBO + non-uniform sampler2D[]. */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_in_memory_desc_idx");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 128;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      const struct glsl_type *sampler_arr =
+         glsl_array_type(glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+                         8, 0);
+      nir_variable *tex_var = nir_variable_create(b.shader, nir_var_uniform, sampler_arr, "texs");
+      tex_var->data.descriptor_set = 0;
+      tex_var->data.binding = 3;
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *idx = nir_iand_imm(&b, lid, 3U);
+
+      /* Inline UBO load (binding 0, byte offset 4). */
+      nir_def *iub_idx = nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+                                                   .desc_set = 0, .binding = 0,
+                                                   .desc_type = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
+      nir_def *iub_desc = nir_load_vulkan_descriptor(&b, 2, 32, iub_idx,
+                                                     .desc_type = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
+      nir_def *iub_val = nir_load_ubo(&b, 1, 32, iub_desc,
+                                      nir_imm_int(&b, 4), .align_mul = 4, .range = 16);
+
+      /* Dynamic UBO array load (binding 1). */
+      nir_def *ubo_base = nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+                                                    .desc_set = 0, .binding = 1,
+                                                    .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_def *ubo_re = nir_vulkan_resource_reindex(&b, 32, ubo_base, idx,
+                                                    .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_def *ubo_desc = nir_load_vulkan_descriptor(&b, 2, 32, ubo_re,
+                                                     .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_def *ubo_val = nir_load_ubo(&b, 1, 32, ubo_desc,
+                                      nir_imm_int(&b, 0), .align_mul = 4, .range = 16);
+
+      /* Dynamic combined sampler2D array sample with non_uniform flags (binding 3). */
+      nir_deref_instr *tex_deref =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, tex_var), idx);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->texture_non_uniform = true;
+      tex->sampler_non_uniform = true;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_vec2(&b, nir_imm_float(&b, 0.5f),
+                                                 nir_imm_float(&b, 0.5f)));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &tex_deref->def);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      /* Dynamic SSBO array store (binding 2). */
+      nir_def *ssbo_base = nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+                                                     .desc_set = 0, .binding = 2,
+                                                     .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_def *ssbo_re = nir_vulkan_resource_reindex(&b, 32, ssbo_base, idx,
+                                                     .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_def *ssbo_desc = nir_load_vulkan_descriptor(&b, 2, 32, ssbo_re,
+                                                      .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, iub_val, ubo_val),
+                              nir_f2u32(&b, nir_channel(&b, &tex->def, 0)));
+      nir_store_ssbo(&b, sum, ssbo_desc, nir_ishl_imm(&b, lid, 2),
+                     .write_mask = 1, .align_mul = 4);
+
+      pco_binding_data bindings[4] = {
+         [0] = { .is_inline_ubo = true, .offset = 0U, .stride = 16U,
+                 .tex_slot_offset = ~0U, .tex_slot_stride = 0U },
+         [1] = { .offset = 64U, .stride = 16U,
+                 .tex_slot_offset = ~0U, .tex_slot_stride = 0U },
+         [2] = { .offset = 128U, .stride = 16U,
+                 .tex_slot_offset = ~0U, .tex_slot_stride = 0U },
+         [3] = { .is_img_smp = true, .offset = 192U, .stride = 32U,
+                 .tex_slot_offset = 0U, .tex_slot_stride = 2U },
+      };
+      pco_data data = { 0 };
+      data.common.desc_sets[0].binding_count = ARRAY_SIZE(bindings);
+      data.common.desc_sets[0].bindings = bindings;
+
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      test_check(data.common.desc_sets[0].dynamic_access &&
+                    data.common.desc_sets[0].in_memory,
+                 "volcanic promoted dynamic descriptor set to in_memory");
+
+      data.cs.workgroup_size[0] = 128U;
+      data.cs.workgroup_size[1] = 1U;
+      data.cs.workgroup_size[2] = 1U;
+      data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX] = (pco_range){ .start = 0U, .count = 1U };
+      data.common.vtxins = 1U;
+      data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 4U };
+      data.common.shareds = 4U;
+
+      pco_shader *sh = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(sh != NULL, "volcanic in_memory compute trans_nir");
+      pco_process_ir(volcanic_ctx, sh);
+      pco_encode_ir(volcanic_ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "volcanic in_memory compute encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
+      validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+      bool saw_dyn_smp = false;
+      for (unsigned i = 0, len; i < count; i += len) {
+         len = pco_volcanic_packet_len(words + i, count - i);
+         struct pco_volcanic_smp smp;
+         if (pco_volcanic_decode_smp(words + i, len, &smp, NULL) &&
+             smp.img_base.bank != PCO_VOLCANIC_BANK_SH &&
+             smp.smp_base.bank != PCO_VOLCANIC_BANK_SH) {
+            saw_dyn_smp = true;
+         }
+      }
+      test_check(saw_dyn_smp,
+                 "volcanic in_memory compute emitted non-SH ISA_SMP img_base/smp_base");
+
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+}
+
 int main(void)
 {
    struct pvr_device_info rogue_info = { 0 };
@@ -9195,6 +9459,7 @@ int main(void)
    compile_and_check_minimal_shaders(rogue_ctx, true);
    compile_and_check_minimal_shaders(volcanic_ctx, true);
    test_volcanic_compute_binary_e2e(volcanic_ctx);
+   test_volcanic_descriptor_indexing(volcanic_ctx);
    test_volcanic_graphics_floor(volcanic_ctx, MESA_SHADER_VERTEX);
    test_volcanic_graphics_floor(volcanic_ctx, MESA_SHADER_FRAGMENT);
    test_volcanic_graphics_constant_moves(volcanic_ctx, MESA_SHADER_VERTEX);

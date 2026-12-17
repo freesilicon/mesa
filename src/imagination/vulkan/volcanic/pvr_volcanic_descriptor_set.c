@@ -27,9 +27,41 @@ pvr_volcanic_desc_dst(struct pvr_descriptor_set *set,
                       const struct pvr_descriptor_set_layout_binding *binding,
                       uint32_t elem)
 {
-   if (!set->mapping)
+   if (!set->mapping || binding->offset == ~0U)
       return NULL;
    return (uint8_t *)set->mapping + binding->offset + elem * binding->stride;
+}
+
+static uint8_t *
+pvr_volcanic_tex_state_dst(
+   struct pvr_descriptor_set *set,
+   const struct pvr_descriptor_set_layout_binding *binding,
+   uint32_t elem)
+{
+   if (!set->tex_state_mapping || binding->tex_state_offset == ~0U ||
+       !binding->tex_state_stride)
+      return NULL;
+   return (uint8_t *)set->tex_state_mapping + binding->tex_state_offset +
+          elem * binding->tex_state_stride;
+}
+
+static uint32_t
+pvr_volcanic_binding_elem_count(
+   const struct pvr_descriptor_set *set,
+   const struct pvr_descriptor_set_layout_binding *binding)
+{
+   if (binding->flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+      return set->variable_descriptor_count;
+   return binding->descriptor_count;
+}
+
+static inline void pvr_volcanic_desc_write_barrier(void)
+{
+#if defined(__aarch64__)
+   __asm__ volatile("dsb ishst" ::: "memory");
+#else
+   __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
 }
 
 static void pvr_volcanic_write_buffer_desc(
@@ -95,12 +127,23 @@ static void pvr_volcanic_write_sampler(
    uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
    const size_t offset = binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                             ? sizeof(struct pvr_image_descriptor) : 0;
-   if (!dst || binding->stride < offset + sizeof(sampler->descriptor))
-      return;
-   if (sampler)
-      memcpy(dst + offset, &sampler->descriptor, sizeof(sampler->descriptor));
-   else
-      memset(dst + offset, 0, sizeof(sampler->descriptor));
+   if (dst && binding->stride >= offset + sizeof(sampler->descriptor)) {
+      if (sampler)
+         memcpy(dst + offset, &sampler->descriptor, sizeof(sampler->descriptor));
+      else
+         memset(dst + offset, 0, sizeof(sampler->descriptor));
+   }
+
+   uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);
+   if (tex_dst &&
+       binding->tex_state_stride >= offset + sizeof(sampler->descriptor.words)) {
+      if (sampler)
+         memcpy(tex_dst + offset,
+                sampler->descriptor.words,
+                sizeof(sampler->descriptor.words));
+      else
+         memset(tex_dst + offset, 0, sizeof(sampler->descriptor.words));
+   }
 }
 
 static void pvr_volcanic_write_image(
@@ -110,16 +153,24 @@ static void pvr_volcanic_write_image(
    const struct pvr_image_view *iview)
 {
    uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
-   if (!dst)
-      return;
-   if (!iview) {
-      if (binding->stride > 0U)
-         memset(dst, 0, binding->stride);
-      return;
+   if (dst) {
+      if (!iview) {
+         if (binding->stride > 0U)
+            memset(dst, 0, binding->stride);
+      } else if (binding->stride >= sizeof(iview->image_state[0])) {
+         memcpy(dst, &iview->image_state[PVR_TEXTURE_STATE_SAMPLE],
+                sizeof(iview->image_state[0]));
+      }
    }
-   if (binding->stride >= sizeof(iview->image_state[0]))
-      memcpy(dst, &iview->image_state[PVR_TEXTURE_STATE_SAMPLE],
-             sizeof(iview->image_state[0]));
+
+   uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);
+   if (tex_dst && binding->tex_state_stride >= sizeof(iview->image_state[0])) {
+      if (iview)
+         memcpy(tex_dst, &iview->image_state[PVR_TEXTURE_STATE_SAMPLE],
+                sizeof(iview->image_state[0]));
+      else
+         memset(tex_dst, 0, sizeof(iview->image_state[0]));
+   }
 }
 
 static void pvr_volcanic_write_buffer_view(
@@ -130,11 +181,23 @@ static void pvr_volcanic_write_buffer_view(
 {
    VK_FROM_HANDLE(pvr_buffer_view, bview, view);
    uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
-   if (dst) {
+   if (dst && binding->stride >= sizeof(bview->image_state)) {
       if (bview)
          memcpy(dst, &bview->image_state, sizeof(bview->image_state));
       else
          memset(dst, 0, sizeof(bview->image_state));
+   }
+
+   uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);
+   if (tex_dst && binding->tex_state_stride >= sizeof(bview->image_state)) {
+      if (bview) {
+         memcpy(tex_dst, bview->image_state.words, sizeof(bview->image_state.words));
+         memset(tex_dst + sizeof(bview->image_state.words),
+                0,
+                sizeof(bview->image_state) - sizeof(bview->image_state.words));
+      } else {
+         memset(tex_dst, 0, sizeof(bview->image_state));
+      }
    }
 }
 
@@ -146,19 +209,28 @@ static void pvr_volcanic_write_combined(
    const struct pvr_sampler *sampler)
 {
    uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
-   if (!dst)
-      return;
    const size_t img_sz = sizeof(struct pvr_image_descriptor);
    const size_t smp_sz = sizeof(struct pvr_sampler_descriptor);
-   if (binding->stride < img_sz + smp_sz) {
-      if (binding->stride > 0U)
-         memset(dst, 0, binding->stride);
-      return;
+   if (dst) {
+      if (binding->stride < img_sz + smp_sz) {
+         if (binding->stride > 0U)
+            memset(dst, 0, binding->stride);
+      } else if (iview) {
+         memcpy(dst, &iview->image_state[PVR_TEXTURE_STATE_SAMPLE], img_sz);
+      } else {
+         memset(dst, 0, img_sz);
+      }
    }
-   if (iview)
-      memcpy(dst, &iview->image_state[PVR_TEXTURE_STATE_SAMPLE], img_sz);
-   else
-      memset(dst, 0, img_sz);
+
+   uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);
+   if (tex_dst &&
+       binding->tex_state_stride >= img_sz + sizeof(sampler->descriptor.words)) {
+      if (iview)
+         memcpy(tex_dst, &iview->image_state[PVR_TEXTURE_STATE_SAMPLE], img_sz);
+      else
+         memset(tex_dst, 0, img_sz);
+   }
+
    if (!binding->immutable_samplers)
       pvr_volcanic_write_sampler(set, binding, elem, sampler);
 }
@@ -167,7 +239,7 @@ void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
    struct pvr_descriptor_set_layout *layout,
    struct pvr_descriptor_set *set)
 {
-   if (!layout || !set || !set->mapping)
+   if (!layout || !set || (!set->mapping && !set->tex_state_mapping))
       return;
 
    for (uint32_t b = 0; b < layout->binding_count; b++) {
@@ -177,7 +249,10 @@ void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
       if (!binding->immutable_samplers)
          continue;
 
-      for (uint32_t i = 0; i < binding->immutable_sampler_count; i++) {
+      const uint32_t elem_count =
+         MIN2(binding->immutable_sampler_count,
+              pvr_volcanic_binding_elem_count(set, binding));
+      for (uint32_t i = 0; i < elem_count; i++) {
          pvr_volcanic_write_sampler(set,
                                     binding,
                                     i,
@@ -190,14 +265,16 @@ void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
  * including across empty binding numbers.
  */
 static bool pvr_volcanic_descriptor_element(
-   const struct pvr_descriptor_set_layout *layout,
+   const struct pvr_descriptor_set *set,
    const struct pvr_descriptor_set_layout_binding **binding,
    uint32_t *element)
 {
+   const struct pvr_descriptor_set_layout *layout = set->layout;
    while (*binding < layout->bindings + layout->binding_count) {
-      if (*element < (*binding)->descriptor_count)
+      const uint32_t count = pvr_volcanic_binding_elem_count(set, *binding);
+      if (*element < count)
          return true;
-      *element -= (*binding)->descriptor_count;
+      *element -= count;
       ++*binding;
    }
    return false;
@@ -210,8 +287,9 @@ static void pvr_volcanic_write_inline_block(
    const uint8_t *data,
    uint32_t size)
 {
-   while (size && pvr_volcanic_descriptor_element(set->layout, &binding, &element)) {
-      const uint32_t count = MIN2(size, binding->descriptor_count - element);
+   while (size && pvr_volcanic_descriptor_element(set, &binding, &element)) {
+      const uint32_t count =
+         MIN2(size, pvr_volcanic_binding_elem_count(set, binding) - element);
       uint8_t *dst = pvr_volcanic_desc_dst(set, binding, element);
       if (dst)
          memcpy(dst, data, count);
@@ -248,7 +326,7 @@ void pvr_volcanic_write_descriptor_set(struct pvr_device *device,
 
    uint32_t elem = write->dstArrayElement;
    for (uint32_t j = 0; j < write->descriptorCount; j++, elem++) {
-      if (!pvr_volcanic_descriptor_element(layout, &binding, &elem))
+      if (!pvr_volcanic_descriptor_element(set, &binding, &elem))
          break;
 
       switch (write->descriptorType) {
@@ -337,23 +415,41 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
       uint32_t si = copy->srcArrayElement, di = copy->dstArrayElement;
       for (unsigned j = 0; j < copy->descriptorCount; j++, si++, di++) {
-         if (!pvr_volcanic_descriptor_element(src->layout, &sb, &si) ||
-             !pvr_volcanic_descriptor_element(dst->layout, &db, &di))
+         if (!pvr_volcanic_descriptor_element(src, &sb, &si) ||
+             !pvr_volcanic_descriptor_element(dst, &db, &di))
             break;
          if (sb->dynamic_buffer_idx != ~0U && db->dynamic_buffer_idx != ~0U) {
             dst->dynamic_buffers[db->dynamic_buffer_idx + di] =
                src->dynamic_buffers[sb->dynamic_buffer_idx + si];
-         } else if (src->mapping && dst->mapping && sb->stride == db->stride &&
-                    sb->offset != ~0U && db->offset != ~0U) {
-            size_t size = db->stride;
-            if (db->immutable_samplers)
-               size = db->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                         ? sizeof(struct pvr_image_descriptor) : 0;
-            memcpy(pvr_volcanic_desc_dst(dst, db, di),
-                   pvr_volcanic_desc_dst(src, sb, si), size);
+         } else {
+            if (src->mapping && dst->mapping && sb->stride == db->stride &&
+                sb->offset != ~0U && db->offset != ~0U) {
+               size_t size = db->stride;
+               if (db->immutable_samplers)
+                  size = db->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                            ? sizeof(struct pvr_image_descriptor) : 0;
+               if (size)
+                  memcpy(pvr_volcanic_desc_dst(dst, db, di),
+                         pvr_volcanic_desc_dst(src, sb, si), size);
+            }
+            if (src->tex_state_mapping && dst->tex_state_mapping &&
+                sb->tex_state_stride == db->tex_state_stride &&
+                sb->tex_state_offset != ~0U && db->tex_state_offset != ~0U &&
+                db->tex_state_stride) {
+               size_t tex_size = db->tex_state_stride;
+               if (db->immutable_samplers)
+                  tex_size = db->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                ? sizeof(struct pvr_image_descriptor) : 0;
+               if (tex_size)
+                  memcpy(pvr_volcanic_tex_state_dst(dst, db, di),
+                         pvr_volcanic_tex_state_dst(src, sb, si), tex_size);
+            }
          }
       }
    }
+
+   if (descriptorWriteCount > 0U || descriptorCopyCount > 0U)
+      pvr_volcanic_desc_write_barrier();
 }
 
 void pvr_volcanic_update_descriptor_set_with_template(
@@ -382,7 +478,7 @@ void pvr_volcanic_update_descriptor_set_with_template(
 
       uint32_t elem = entry->array_element;
       for (uint32_t j = 0; j < entry->array_count; j++, elem++) {
-         if (!pvr_volcanic_descriptor_element(set->layout, &binding, &elem))
+         if (!pvr_volcanic_descriptor_element(set, &binding, &elem))
             break;
          const void *elem_data = data + j * entry->stride;
 
@@ -445,6 +541,8 @@ void pvr_volcanic_update_descriptor_set_with_template(
          }
       }
    }
+
+   pvr_volcanic_desc_write_barrier();
 }
 
 void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(
