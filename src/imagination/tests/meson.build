@@ -123,6 +123,31 @@ test(
   suite : ['imagination'],
 )
 
+pvr_volcanic_srv_dmabuf_test = executable(
+  'pvr_volcanic_srv_dmabuf_test',
+  [
+    files('pvr_volcanic_srv_dmabuf_test.c'),
+    files('../vulkan/winsys/pvrsrvkm/pvr_srv_bo.c'),
+  ],
+  include_directories : [
+    include_directories('../vulkan'),
+    include_directories('../vulkan/winsys'),
+    include_directories('../vulkan/winsys/pvrsrvkm'),
+    inc_imagination,
+    inc_include,
+    inc_src,
+  ],
+  dependencies : [dep_libdrm, dep_valgrind, idep_mesautil, idep_vulkan_runtime],
+  c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC', '-ffunction-sections'],
+  link_args : ['-Wl,--gc-sections'],
+)
+
+test(
+  'pvr_volcanic_srv_dmabuf',
+  pvr_volcanic_srv_dmabuf_test,
+  suite : ['imagination'],
+)
+
 pvr_volcanic_dxvk_zink_test = executable(
   'pvr_volcanic_dxvk_zink_test',
   [
