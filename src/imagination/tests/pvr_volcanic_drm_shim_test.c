@@ -22,6 +22,7 @@
 #include "pvr_buffer.h"
 #include "pvr_descriptor_set.h"
 #include "pvr_image.h"
+#include "pvr_physical_device.h"
 #include "pvr_queue.h"
 #include "pvr_rt_dataset.h"
 #include "pvr_winsys.h"
@@ -999,6 +1000,22 @@ static void check_compute_packets(FILE *log, enum fence_mode mode, bool keep_fen
           fence_modes[mode], keep_fence, counts[0], counts[1], counts[2], counts[3]);
 }
 
+static uint32_t
+find_host_visible_mem_type(VkDevice device, uint32_t type_bits)
+{
+   const struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   const VkPhysicalDeviceMemoryProperties *mem = &pvr_dev->pdevice->memory;
+   const VkMemoryPropertyFlags req =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   for (uint32_t i = 0U; i < mem->memoryTypeCount; i++) {
+      if ((type_bits & (1U << i)) &&
+          (mem->memoryTypes[i].propertyFlags & req) == req)
+         return i;
+   }
+   assert(false && "no host visible memory type");
+   return 0U;
+}
+
 struct transfer_test_image {
    VkImage image;
    VkDeviceMemory memory;
@@ -1041,7 +1058,7 @@ make_test_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    VkMemoryAllocateInfo alloc = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .allocationSize = img.size,
-      .memoryTypeIndex = 0,
+      .memoryTypeIndex = find_host_visible_mem_type(device, req.memoryTypeBits),
    };
    assert(p_vkAllocateMemory(device, &alloc, NULL, &img.memory) == VK_SUCCESS);
    assert(p_vkBindImageMemory(device, img.image, img.memory, img.bind_offset) ==
@@ -1485,7 +1502,7 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    const VkMemoryAllocateInfo mai = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .allocationSize = ireq.size,
-      .memoryTypeIndex = 0,
+      .memoryTypeIndex = find_host_visible_mem_type(device, ireq.memoryTypeBits),
    };
    assert(p_vkAllocateMemory(device, &mai, NULL, &src_mem) == VK_SUCCESS);
    assert(p_vkAllocateMemory(device, &mai, NULL, &dst_mem) == VK_SUCCESS);
@@ -1538,7 +1555,7 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    const VkMemoryAllocateInfo bc6_mai = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .allocationSize = bc6_req.size,
-      .memoryTypeIndex = 0,
+      .memoryTypeIndex = find_host_visible_mem_type(device, bc6_req.memoryTypeBits),
    };
    assert(p_vkAllocateMemory(device, &bc6_mai, NULL, &bc6_mem) == VK_SUCCESS);
    assert(p_vkBindImageMemory(device, bc6_img, bc6_mem, 0) == VK_SUCCESS);
@@ -4704,8 +4721,43 @@ static int run_shim_test_cache(enum fence_mode mode,
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &buf_alloc_flags,
       .allocationSize = buf_req.size,
-      .memoryTypeIndex = 0,
+      .memoryTypeIndex = find_host_visible_mem_type(device, buf_req.memoryTypeBits),
    };
+   /* Verify split DEVICE_LOCAL-only memory type 0 vs HOST_VISIBLE type 1. */
+   {
+      LOAD_INST(vkGetPhysicalDeviceProperties);
+      LOAD_INST(vkGetPhysicalDeviceMemoryProperties);
+      VkPhysicalDeviceProperties pd_props = { 0 };
+      p_vkGetPhysicalDeviceProperties(pdev, &pd_props);
+      assert(pd_props.limits.maxMemoryAllocationCount == UINT32_MAX);
+
+      VkPhysicalDeviceMemoryProperties mp = { 0 };
+      p_vkGetPhysicalDeviceMemoryProperties(pdev, &mp);
+      assert(mp.memoryTypeCount == 2U);
+      assert(mp.memoryTypes[0].propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      assert(mp.memoryTypes[1].propertyFlags ==
+             (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+
+      VkDeviceMemory dl_mem = VK_NULL_HANDLE;
+      const VkMemoryAllocateInfo dl_ai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = 4096,
+         .memoryTypeIndex = 0U,
+      };
+      assert(p_vkAllocateMemory(device, &dl_ai, NULL, &dl_mem) == VK_SUCCESS);
+      const struct pvr_device_memory *pvr_dl_mem =
+         pvr_device_memory_from_handle(dl_mem);
+      if (!pvr_device_from_handle(device)->volcanic.cpu_transfer)
+         assert(!pvr_dl_mem->bo->cpu_accessible);
+      void *dl_map = NULL;
+      assert(p_vkMapMemory(device, dl_mem, 0, 4096, 0, &dl_map) ==
+             VK_ERROR_MEMORY_MAP_FAILED);
+      assert(dl_map == NULL);
+      p_vkFreeMemory(device, dl_mem, NULL);
+   }
+
    res = p_vkAllocateMemory(device, &buf_alloc, NULL, &buf_mem);
    assert(res == VK_SUCCESS);
 

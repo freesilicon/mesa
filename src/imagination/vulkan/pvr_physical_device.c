@@ -760,7 +760,7 @@ static bool pvr_physical_device_get_properties(
             ? (uint32_t)MIN2(max_memory_alloc_size, 0x80000000ULL)
             : 128U * 1024U * 1024U,
       .maxPushConstantsSize = 128U,
-      .maxMemoryAllocationCount = 4096U,
+      .maxMemoryAllocationCount = is_volcanic ? UINT32_MAX : 4096U,
       .maxSamplerAllocationCount = 4000U,
       .bufferImageGranularity = 1U,
       .sparseAddressSpaceSize = 0U, /* Requires sparseBinding */
@@ -1425,17 +1425,26 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       vk_warn_non_conformant_implementation("FreePVR");
    }
 
-   /* Setup available memory heaps and types */
+   /* Setup available memory heaps and types.
+    * Expose a DEVICE_LOCAL-only type first (matching stock PowerVR, allowing
+    * Android wrappers to skip dma-buf/FD placement for device-only resources
+    * and allowing pvrsrvkm to enable GPU SLC caching), followed by the
+    * HOST_VISIBLE | HOST_COHERENT type.
+    */
    pdevice->memory.memoryHeapCount = 1;
    pdevice->memory.memoryHeaps[0].size = pvr_compute_heap_size(instance);
    pdevice->memory.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
 
-   pdevice->memory.memoryTypeCount = 1;
+   pdevice->memory.memoryTypeCount = 2;
    pdevice->memory.memoryTypes[0].propertyFlags =
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+   pdevice->memory.memoryTypes[0].heapIndex = 0;
+
+   pdevice->memory.memoryTypes[1].propertyFlags =
       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-   pdevice->memory.memoryTypes[0].heapIndex = 0;
+   pdevice->memory.memoryTypes[1].heapIndex = 0;
 
    pvr_physical_device_get_supported_extensions(&pdevice->dev_info,
                                                 &supported_extensions,

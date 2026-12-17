@@ -220,6 +220,7 @@ VkResult pvr_drm_winsys_buffer_create(struct pvr_winsys *ws,
 
    drm_bo->base.size = size;
    drm_bo->base.ws = ws;
+   drm_bo->base.cpu_accessible = !!(ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS);
    drm_bo->handle = handle;
    drm_bo->flags = drm_flags;
    drm_bo->dmabuf_fd = -1;
@@ -297,8 +298,10 @@ pvr_drm_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
 
    simple_mtx_lock(&drm_bo->base.map_mtx);
    VkResult result = retain_dmabuf_fd(drm_bo, fd);
-   if (result == VK_SUCCESS)
+   if (result == VK_SUCCESS) {
+      drm_bo->base.cpu_accessible = true;
       drm_bo->base.is_imported = true;
+   }
    simple_mtx_unlock(&drm_bo->base.map_mtx);
 
    if (result != VK_SUCCESS) {
@@ -417,6 +420,9 @@ VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
    uint64_t offset = 0;
    VkResult result = VK_SUCCESS;
 
+   if (!bo->cpu_accessible)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
    simple_mtx_lock(&bo->map_mtx);
    if (bo->map_count) {
       if ((addr && addr != bo->map) || bo->map_count == UINT32_MAX)
@@ -462,6 +468,9 @@ out:
 VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
 {
    struct pvr_drm_winsys_bo *drm_bo = to_pvr_drm_winsys_bo(bo);
+
+   if (!bo->cpu_accessible)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
 
    simple_mtx_lock(&bo->map_mtx);
    assert(bo->map_count);

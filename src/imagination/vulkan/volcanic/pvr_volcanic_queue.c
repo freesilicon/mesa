@@ -1230,19 +1230,21 @@ static void pvr_volcanic_clear_geom_wait_sync(struct pvr_device *device,
    }
 }
 
-VkResult pvr_volcanic_submit_compute_sub_cmd(
+static VkResult pvr_volcanic_submit_compute_on_ctx(
    struct pvr_device *device,
-   struct pvr_queue *queue,
-   struct pvr_volcanic_sub_cmd *sub_cmd)
+   struct pvr_volcanic_compute_ctx *compute_ctx,
+   uint32_t queue_index_in_family,
+   struct vk_sync *wait_sync,
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   struct vk_sync **signal_sync_out)
 {
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
-   struct pvr_volcanic_compute_ctx *compute_ctx =
-      (struct pvr_volcanic_compute_ctx *)queue->compute_ctx;
    struct pvr_winsys_compute_submit_info submit_info = { 0 };
    struct pvr_volcanic_shmem_slot *shmem_slot = NULL;
    struct vk_sync *signal_sync = NULL;
    VkResult result;
 
+   *signal_sync_out = NULL;
    if (pvr_csb_is_empty(&sub_cmd->control_stream))
       return VK_SUCCESS;
 
@@ -1314,7 +1316,7 @@ VkResult pvr_volcanic_submit_compute_sub_cmd(
 
    submit_info.frame_num = device->global_queue_present_count;
    submit_info.job_num = p_atomic_fetch_add(&device->global_cmd_buffer_submit_count, 1);
-   submit_info.wait = queue->volcanic_wait_sync;
+   submit_info.wait = wait_sync;
    submit_info.fw_stream_len = pvr_volcanic_pack_kmd_compute_stream(
       dev_info,
       &kmd_info,
@@ -1388,13 +1390,13 @@ VkResult pvr_volcanic_submit_compute_sub_cmd(
       VkResult exp_res =
          vk_sync_export_sync_file(&device->vk, signal_sync, &slot_fd);
       if (exp_res == VK_SUCCESS && slot_fd >= 0) {
-         assert(queue->vk.index_in_family <
+         assert(queue_index_in_family <
                 ARRAY_SIZE(device->compute_shmem_inflight_slots));
          shmem_slot->sync_fd = slot_fd;
          simple_mtx_lock(&device->compute_shmem_pool_mtx);
          list_addtail(
             &shmem_slot->link,
-            &device->compute_shmem_inflight_slots[queue->vk.index_in_family]);
+            &device->compute_shmem_inflight_slots[queue_index_in_family]);
          simple_mtx_unlock(&device->compute_shmem_pool_mtx);
       } else if (exp_res == VK_SUCCESS) {
          /* Already-signaled sync_file (-1): work is complete, recycle slot. */
@@ -1406,22 +1408,89 @@ VkResult pvr_volcanic_submit_compute_sub_cmd(
          simple_mtx_lock(&device->compute_shmem_pool_mtx);
          list_addtail(&shmem_slot->link, &device->compute_shmem_pinned_slots);
          simple_mtx_unlock(&device->compute_shmem_pool_mtx);
-         pvr_volcanic_clear_geom_wait_sync(device, queue);
-         if (queue->volcanic_wait_sync)
-            vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
-         queue->volcanic_wait_sync = signal_sync;
+         *signal_sync_out = signal_sync;
          return vk_device_set_lost(&device->vk,
                                    "compute shmem slot sync export failed (%d)",
                                    exp_res);
       }
    }
 
-   pvr_volcanic_clear_geom_wait_sync(device, queue);
-   if (queue->volcanic_wait_sync)
-      vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
-   queue->volcanic_wait_sync = signal_sync;
+   *signal_sync_out = signal_sync;
 
    return VK_SUCCESS;
+}
+
+VkResult pvr_volcanic_submit_compute_sub_cmd(
+   struct pvr_device *device,
+   struct pvr_queue *queue,
+   struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   struct vk_sync *signal_sync = NULL;
+   VkResult result = pvr_volcanic_submit_compute_on_ctx(
+      device,
+      (struct pvr_volcanic_compute_ctx *)queue->compute_ctx,
+      queue->vk.index_in_family,
+      queue->volcanic_wait_sync,
+      sub_cmd,
+      &signal_sync);
+
+   if (signal_sync) {
+      pvr_volcanic_clear_geom_wait_sync(device, queue);
+      if (queue->volcanic_wait_sync)
+         vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
+      queue->volcanic_wait_sync = signal_sync;
+   }
+
+   return result;
+}
+
+VkResult pvr_volcanic_run_internal_compute(
+   struct pvr_device *device,
+   struct pvr_queue *queue_opt,
+   struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   if (pvr_csb_is_empty(&sub_cmd->control_stream))
+      return VK_SUCCESS;
+
+   if (queue_opt) {
+      VkResult res = pvr_volcanic_submit_compute_sub_cmd(device, queue_opt, sub_cmd);
+      if (res != VK_SUCCESS)
+         return res;
+      return pvr_volcanic_wait_queue_sync_complete(queue_opt);
+   }
+
+   simple_mtx_lock(&device->volcanic.internal_compute_mtx);
+   if (!device->volcanic.internal_compute_ctx) {
+      VkResult ctx_res = pvr_volcanic_compute_ctx_create(
+         device,
+         PVR_WINSYS_CTX_PRIORITY_MEDIUM,
+         &device->volcanic.internal_compute_ctx);
+      if (ctx_res != VK_SUCCESS) {
+         simple_mtx_unlock(&device->volcanic.internal_compute_mtx);
+         return ctx_res;
+      }
+   }
+
+   struct vk_sync *signal_sync = NULL;
+   VkResult res = pvr_volcanic_submit_compute_on_ctx(
+      device,
+      device->volcanic.internal_compute_ctx,
+      0U,
+      NULL,
+      sub_cmd,
+      &signal_sync);
+   if (signal_sync) {
+      if (res == VK_SUCCESS) {
+         res = vk_sync_wait(&device->vk,
+                            signal_sync,
+                            0U,
+                            VK_SYNC_WAIT_COMPLETE,
+                            UINT64_MAX);
+      }
+      vk_sync_destroy(&device->vk, signal_sync);
+   }
+   simple_mtx_unlock(&device->volcanic.internal_compute_mtx);
+   return res;
 }
 
 static VkResult pvr_volcanic_process_queue_waits(
@@ -3102,7 +3171,7 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
          return result;
    }
    pvr_volcanic_clear_geom_wait_sync(device, queue);
-   return pvr_volcanic_execute_transfer_sub_cmd(device, sub_cmd, accepted_out);
+   return pvr_volcanic_execute_transfer_sub_cmd(device, queue, sub_cmd, accepted_out);
 }
 
 uint64_t pvr_volcanic_next_timestamp_ns(struct pvr_device *device)
@@ -3133,7 +3202,9 @@ static VkResult pvr_volcanic_wait_prior_gpu_for_query(struct pvr_device *device,
 
 static VkResult pvr_volcanic_copy_query_results_to_buffer(
    struct pvr_device *device,
-   const struct pvr_volcanic_query_op *op)
+   struct pvr_queue *queue,
+   const struct pvr_volcanic_query_op *op,
+   bool *accepted_out)
 {
    VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
    VK_FROM_HANDLE(pvr_buffer, dst, op->dst_buffer);
@@ -3151,21 +3222,24 @@ static VkResult pvr_volcanic_copy_query_results_to_buffer(
        copy_span > dst->vk.size - op->dst_offset)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   struct pvr_winsys_bo *bo = dst->vma->bo;
-   const struct pvr_winsys_ops *ops = bo->ws->ops;
-   VkResult result = ops->buffer_map(bo, NULL);
+   const bool preserve =
+      (op->query_count > 1U && op->stride > elem_size) ||
+      !(op->flags & VK_QUERY_RESULT_PARTIAL_BIT);
+   struct pvr_volcanic_bo_cpu_view view = { 0 };
+   VkResult result = pvr_volcanic_bo_cpu_view_map(
+      device,
+      queue,
+      dst->vma->bo,
+      dst->dev_addr.addr + op->dst_offset,
+      dst->vma->bo_offset + op->dst_offset,
+      copy_span,
+      true,
+      preserve,
+      &view);
    if (result != VK_SUCCESS)
       return result;
 
-   if (ops->buffer_cpu_sync) {
-      result = ops->buffer_cpu_sync(bo, true, false, true);
-      if (result != VK_SUCCESS) {
-         ops->buffer_unmap(bo, false);
-         return result;
-      }
-   }
-
-   uint8_t *out = (uint8_t *)bo->map + dst->vma->bo_offset + op->dst_offset;
+   uint8_t *out = (uint8_t *)view.data;
    for (uint32_t i = 0U; i < op->query_count; i++) {
       const uint32_t query_idx = op->first_query + i;
       uint64_t value = 0ULL;
@@ -3188,16 +3262,9 @@ static VkResult pvr_volcanic_copy_query_results_to_buffer(
       out += op->stride;
    }
 
-   VkResult sync_res = ops->buffer_cpu_sync
-                          ? ops->buffer_cpu_sync(bo, false, false, true)
-                          : VK_SUCCESS;
-   VkResult unmap_res = ops->buffer_unmap(bo, false);
-#if defined(__aarch64__)
-   __asm__ volatile("dsb ish" ::: "memory");
-#endif
-   if (result != VK_SUCCESS)
-      return result;
-   return sync_res != VK_SUCCESS ? sync_res : unmap_res;
+   VkResult unmap_res =
+      pvr_volcanic_bo_cpu_view_unmap(device, queue, &view, accepted_out);
+   return result != VK_SUCCESS ? result : unmap_res;
 }
 
 static VkResult pvr_volcanic_execute_query_ops(
@@ -3254,7 +3321,7 @@ static VkResult pvr_volcanic_execute_query_ops(
          if (wait_res != VK_SUCCESS)
             return wait_res;
          VkResult copy_res =
-            pvr_volcanic_copy_query_results_to_buffer(device, op);
+            pvr_volcanic_copy_query_results_to_buffer(device, queue, op, accepted_out);
          if (copy_res != VK_SUCCESS)
             return copy_res;
          if (accepted_out)

@@ -1503,8 +1503,12 @@ static int probe_etc2(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice de
       CHECK_VK(p_vkCreateImage(device, &info, NULL, &images[i]));
       VkMemoryRequirements req;
       p_vkGetImageMemoryRequirements(device, images[i], &req);
+      const char *cpu_xfer = getenv("PVR_VOLCANIC_CPU_TRANSFER");
+      uint32_t img_mem_type = (cpu_xfer && strcmp(cpu_xfer, "1") == 0)
+                                 ? coherent_memory_type(props, req)
+                                 : (uint32_t)__builtin_ctz(req.memoryTypeBits);
       VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-         .allocationSize = req.size, .memoryTypeIndex = (uint32_t)__builtin_ctz(req.memoryTypeBits) };
+         .allocationSize = req.size, .memoryTypeIndex = img_mem_type };
       CHECK_VK(p_vkAllocateMemory(device, &alloc, NULL, &memory[i]));
       CHECK_VK(p_vkBindImageMemory(device, images[i], memory[i], 0));
       barriers[i] = (VkImageMemoryBarrier){

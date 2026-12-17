@@ -1115,6 +1115,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    simple_mtx_init(&device->tile_buffer_state.mtx, mtx_plain);
    simple_mtx_init(&device->rs_mtx, mtx_plain);
+   simple_mtx_init(&device->volcanic.internal_compute_mtx, mtx_plain);
+   device->volcanic.internal_compute_ctx = NULL;
    simple_mtx_init(&device->compute_shmem_pool_mtx, mtx_plain);
    list_inithead(&device->compute_shmem_idle_slots);
    for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++)
@@ -1154,6 +1156,11 @@ err_free_list_destroy:
    pvr_volcanic_rt_cache_fini(device, unquiesced);
    simple_mtx_destroy(&device->volcanic_rt_cache.mtx);
    simple_mtx_destroy(&device->tile_buffer_state.mtx);
+   if (device->volcanic.internal_compute_ctx) {
+      pvr_volcanic_compute_ctx_destroy(device->volcanic.internal_compute_ctx);
+      device->volcanic.internal_compute_ctx = NULL;
+   }
+   simple_mtx_destroy(&device->volcanic.internal_compute_mtx);
    pvr_volcanic_drain_deferred_bos(device, unquiesced);
    simple_mtx_destroy(&device->compute_shmem_pool_mtx);
    simple_mtx_destroy(&device->rs_mtx);
@@ -1190,6 +1197,11 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
       vk_device_is_lost_no_report(&device->vk);
 
    pvr_volcanic_queues_destroy(device);
+   if (device->volcanic.internal_compute_ctx) {
+      pvr_volcanic_compute_ctx_destroy(device->volcanic.internal_compute_ctx);
+      device->volcanic.internal_compute_ctx = NULL;
+   }
+   simple_mtx_destroy(&device->volcanic.internal_compute_mtx);
    pvr_volcanic_shmem_pool_fini(device);
 
    const bool unquiesced = device->ws->compute_teardown_unquiesced ||

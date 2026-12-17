@@ -298,68 +298,6 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
 /* Execution                                                           */
 /* ------------------------------------------------------------------ */
 
-struct transfer_map {
-   struct pvr_winsys_bo *bo;
-   struct pvr_image *image;
-   uint8_t *data;
-   VkDeviceSize size;
-};
-
-static VkResult transfer_map(const struct pvr_winsys_ops *ops,
-                             VkBuffer buffer_handle,
-                             VkImage image_handle,
-                             bool write,
-                             struct transfer_map *map)
-{
-   VK_FROM_HANDLE(pvr_buffer, buffer, buffer_handle);
-   VK_FROM_HANDLE(pvr_image, image, image_handle);
-   if (!image && !buffer)
-      return VK_SUCCESS;
-
-   struct pvr_winsys_vma *vma = image ? image->vma : buffer->vma;
-   if (!vma || !vma->bo || vma->bo->size > SIZE_MAX ||
-       vma->bo_offset > vma->bo->size)
-      return VK_ERROR_MEMORY_MAP_FAILED;
-
-   struct pvr_winsys_bo *bo = vma->bo;
-   VkResult result = ops->buffer_map(bo, NULL);
-   if (result != VK_SUCCESS)
-      return result;
-
-   if (ops->buffer_cpu_sync) {
-      result = ops->buffer_cpu_sync(bo, true, !write, write);
-      if (result != VK_SUCCESS) {
-         ops->buffer_unmap(bo, false);
-         return result;
-      }
-   }
-
-   map->bo = bo;
-   map->image = image;
-   map->data = (uint8_t *)bo->map + vma->bo_offset;
-   map->size = MIN2(bo->size - vma->bo_offset,
-                    image ? image->total_size : buffer->vk.size);
-   return VK_SUCCESS;
-}
-
-static VkResult transfer_unmap(const struct transfer_map *map, bool write)
-{
-   if (!map->bo)
-      return VK_SUCCESS;
-
-   const struct pvr_winsys_ops *ops = map->bo->ws->ops;
-   VkResult sync = VK_SUCCESS;
-   if (ops->buffer_cpu_sync)
-      sync = ops->buffer_cpu_sync(map->bo, false, !write, write);
-
-   VkResult result = ops->buffer_unmap(map->bo, false);
-#if defined(__aarch64__)
-   if (write)
-      __asm__ volatile("dsb ish" ::: "memory");
-#endif
-   return sync != VK_SUCCESS ? sync : result;
-}
-
 static bool range_fits(uint64_t offset, uint64_t length, uint64_t size)
 {
    return offset <= size && length <= size - offset;
@@ -374,6 +312,181 @@ static uint32_t bounded_count(uint32_t base, uint32_t count, uint32_t total)
 static uint32_t block_count(uint32_t texels, uint32_t block)
 {
    return DIV_ROUND_UP((uint64_t)texels, block);
+}
+
+struct transfer_map {
+   struct pvr_volcanic_bo_cpu_view view;
+   struct pvr_image *image;
+   uint8_t *data;
+   VkDeviceSize base_offset;
+   VkDeviceSize size;
+};
+
+static bool
+buffer_image_copy_span(const VkBufferImageCopy2 *r,
+                       const struct pvr_image *image,
+                       uint64_t *span_out)
+{
+   if (!image || !util_is_power_of_two_nonzero(r->imageSubresource.aspectMask))
+      return false;
+
+   const struct pvr_image_plane *plane =
+      pvr_plane_from_aspect_const(image, r->imageSubresource.aspectMask);
+   const unsigned plane_idx = (unsigned)(plane - image->planes);
+   const VkFormat fmt = vk_format_get_plane_format(image->vk.format, plane_idx);
+   const unsigned bw = vk_format_get_blockwidth(fmt);
+   const unsigned bh = vk_format_get_blockheight(fmt);
+   const uint32_t layers = bounded_count(r->imageSubresource.baseArrayLayer,
+                                         r->imageSubresource.layerCount,
+                                         image->vk.array_layers);
+   if (!bw || !bh || !layers || !r->imageExtent.width ||
+       !r->imageExtent.height || !r->imageExtent.depth)
+      return false;
+
+   const uint32_t ew = block_count(r->imageExtent.width, bw);
+   const uint32_t eh = block_count(r->imageExtent.height, bh);
+   const uint32_t width = r->bufferRowLength ? block_count(r->bufferRowLength, bw) : ew;
+   const uint32_t height = r->bufferImageHeight ? block_count(r->bufferImageHeight, bh) : eh;
+   const VkFormat buf_fmt =
+      vk_format_get_aspect_format(image->vk.format, r->imageSubresource.aspectMask);
+   const unsigned bytes = vk_format_get_blocksize(buf_fmt);
+   if (!bytes || width < ew || height < eh)
+      return false;
+
+   const uint64_t row_pitch = (uint64_t)width * bytes;
+   uint64_t depth_pitch = 0U, layer_pitch = 0U;
+   if (__builtin_mul_overflow(row_pitch, height, &depth_pitch) ||
+       __builtin_mul_overflow(depth_pitch, r->imageExtent.depth, &layer_pitch))
+      return false;
+
+   const uint64_t last_row_end = (uint64_t)(eh - 1U) * row_pitch + (uint64_t)ew * bytes;
+   const uint64_t last_layer_end = (uint64_t)(r->imageExtent.depth - 1U) * depth_pitch + last_row_end;
+   if ((uint64_t)(layers - 1U) > (UINT64_MAX - last_layer_end) / (layer_pitch ? layer_pitch : 1U))
+      return false;
+
+   *span_out = (uint64_t)(layers - 1U) * layer_pitch + last_layer_end;
+   return true;
+}
+
+static void transfer_op_buffer_range(const struct pvr_volcanic_transfer_op *op,
+                                     bool is_src,
+                                     VkDeviceSize *offset_out,
+                                     VkDeviceSize *size_out,
+                                     bool *preserve_out)
+{
+   *offset_out = 0U;
+   *size_out = 0U;
+   *preserve_out = true;
+
+   switch (op->kind) {
+   case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER:
+      *offset_out = is_src ? op->buffer_region.srcOffset : op->buffer_region.dstOffset;
+      *size_out = op->buffer_region.size;
+      *preserve_out = is_src ||
+                      (op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER &&
+                       (op->buffer_image_region.bufferRowLength != 0U ||
+                        op->buffer_image_region.bufferImageHeight != 0U));
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER:
+      *offset_out = op->fill_offset;
+      *size_out = op->fill_size;
+      *preserve_out = false;
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER:
+      *offset_out = op->update_offset;
+      *size_out = op->update_size;
+      *preserve_out = false;
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE:
+   case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER: {
+      VkImage img_h = op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE
+                         ? op->dst_image
+                         : op->src_image;
+      VK_FROM_HANDLE(pvr_image, image, img_h);
+      uint64_t span = 0U;
+      *offset_out = op->buffer_image_region.bufferOffset;
+      *size_out = buffer_image_copy_span(&op->buffer_image_region, image, &span) ? span : 0U;
+      *preserve_out = is_src ||
+                      (op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER &&
+                       (op->buffer_image_region.bufferRowLength != 0U ||
+                        op->buffer_image_region.bufferImageHeight != 0U));
+      break;
+   }
+   default:
+      break;
+   }
+}
+
+static VkResult transfer_map(struct pvr_device *device,
+                             struct pvr_queue *queue,
+                             VkBuffer buffer_handle,
+                             VkImage image_handle,
+                             VkDeviceSize req_offset,
+                             VkDeviceSize req_size,
+                             bool write,
+                             bool preserve_existing,
+                             struct transfer_map *map)
+{
+   VK_FROM_HANDLE(pvr_buffer, buffer, buffer_handle);
+   VK_FROM_HANDLE(pvr_image, image, image_handle);
+   if (!image && !buffer)
+      return VK_SUCCESS;
+
+   struct pvr_winsys_vma *vma = image ? image->vma : buffer->vma;
+   if (!vma || !vma->bo || vma->bo->size > SIZE_MAX ||
+       vma->bo_offset > vma->bo->size)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+
+   struct pvr_winsys_bo *bo = vma->bo;
+   const VkDeviceSize avail_size = MIN2(bo->size - vma->bo_offset,
+                                        image ? image->total_size : buffer->vk.size);
+   VkDeviceSize map_offset = 0U;
+   VkDeviceSize map_size = avail_size;
+   uint64_t dev_addr = image ? image->dev_addr.addr : buffer->dev_addr.addr;
+
+   if (!bo->cpu_accessible) {
+      if (image) {
+         map_offset = 0U;
+         map_size = avail_size;
+      } else if (req_size == 0U || req_offset > avail_size ||
+                 req_size > avail_size - req_offset) {
+         /* Out-of-bounds or zero-length range: execute_op validates and fails cleanly. */
+         map->image = NULL;
+         map->data = NULL;
+         map->base_offset = 0U;
+         map->size = 0U;
+         return VK_SUCCESS;
+      } else {
+         map_offset = req_offset;
+         map_size = req_size;
+      }
+   }
+
+   VkResult result = pvr_volcanic_bo_cpu_view_map(device,
+                                                  queue,
+                                                  bo,
+                                                  dev_addr + map_offset,
+                                                  vma->bo_offset + map_offset,
+                                                  map_size,
+                                                  write,
+                                                  preserve_existing,
+                                                  &map->view);
+   if (result != VK_SUCCESS)
+      return result;
+
+   map->image = image;
+   map->data = (uint8_t *)map->view.data;
+   map->base_offset = map_offset;
+   map->size = map_size;
+   return VK_SUCCESS;
+}
+
+static VkResult transfer_unmap(struct pvr_device *device,
+                               struct pvr_queue *queue,
+                               struct transfer_map *map,
+                               bool *modified_out)
+{
+   return pvr_volcanic_bo_cpu_view_unmap(device, queue, &map->view, modified_out);
 }
 
 /* Coordinates and extents are in format blocks. The whole addressed mip,
@@ -816,12 +929,15 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
       (extent.height - 1) * buf.row_pitch + (uint64_t)extent.width * bytes;
    uint64_t last_layer_end =
       (extent.depth - 1) * buf.depth_pitch + last_row_end;
-   if (!range_fits(r->bufferOffset, last_layer_end, buffer->size) ||
+   if (r->bufferOffset < buffer->base_offset)
+      return VK_ERROR_UNKNOWN;
+   uint64_t buf_rel_offset = r->bufferOffset - buffer->base_offset;
+   if (!range_fits(buf_rel_offset, last_layer_end, buffer->size) ||
        img.layers - 1 >
-          (buffer->size - r->bufferOffset - last_layer_end) / buf.layer_pitch)
+          (buffer->size - buf_rel_offset - last_layer_end) / buf.layer_pitch)
       return VK_ERROR_UNKNOWN;
 
-   buf.base = buffer->data + r->bufferOffset;
+   buf.base = buffer->data + buf_rel_offset;
    for (uint32_t layer = 0; layer < img.layers; layer++) {
       for (uint32_t z = 0; z < extent.depth; z++) {
          VkOffset3D io = { origin.x, origin.y, origin.z + z };
@@ -1159,12 +1275,16 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
    switch (op->kind) {
    case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER: {
       const VkBufferCopy2 *r = &op->buffer_region;
-      if (!range_fits(r->srcOffset, r->size, src->size) ||
-          !range_fits(r->dstOffset, r->size, dst->size))
+      if (r->srcOffset < src->base_offset || r->dstOffset < dst->base_offset)
+         return VK_ERROR_UNKNOWN;
+      const uint64_t src_off = r->srcOffset - src->base_offset;
+      const uint64_t dst_off = r->dstOffset - dst->base_offset;
+      if (!range_fits(src_off, r->size, src->size) ||
+          !range_fits(dst_off, r->size, dst->size))
          return VK_ERROR_UNKNOWN;
       if (modified_out && r->size > 0)
          *modified_out = true;
-      memcpy(dst->data + r->dstOffset, src->data + r->srcOffset, r->size);
+      memcpy(dst->data + dst_off, src->data + src_off, r->size);
       break;
    }
    case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE:
@@ -1177,22 +1297,30 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
       return exec_clear(op, dst, modified_out);
    case PVR_VOLCANIC_TRANSFER_OP_CLEAR_DEPTH_STENCIL_IMAGE:
       return exec_clear_ds(op, dst, modified_out);
-   case PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER:
-      if (!range_fits(op->fill_offset, op->fill_size, dst->size) ||
+   case PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER: {
+      if (op->fill_offset < dst->base_offset)
+         return VK_ERROR_UNKNOWN;
+      const uint64_t dst_off = op->fill_offset - dst->base_offset;
+      if (!range_fits(dst_off, op->fill_size, dst->size) ||
           op->fill_size % 4)
          return VK_ERROR_UNKNOWN;
       if (modified_out && op->fill_size > 0)
          *modified_out = true;
       for (uint64_t i = 0; i < op->fill_size; i += 4)
-         memcpy(dst->data + op->fill_offset + i, &op->fill_data, 4);
+         memcpy(dst->data + dst_off + i, &op->fill_data, 4);
       break;
-   case PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER:
-      if (!range_fits(op->update_offset, op->update_size, dst->size))
+   }
+   case PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER: {
+      if (op->update_offset < dst->base_offset)
+         return VK_ERROR_UNKNOWN;
+      const uint64_t dst_off = op->update_offset - dst->base_offset;
+      if (!range_fits(dst_off, op->update_size, dst->size))
          return VK_ERROR_UNKNOWN;
       if (modified_out && op->update_size > 0)
          *modified_out = true;
-      memcpy(dst->data + op->update_offset, op->update_data, op->update_size);
+      memcpy(dst->data + dst_off, op->update_data, op->update_size);
       break;
+   }
    case PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE:
       return exec_blit(&op->blit_region, op->blit_filter, src, dst, modified_out);
    }
@@ -1201,6 +1329,7 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
 
 VkResult
 pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
+                                      struct pvr_queue *queue,
                                       struct pvr_volcanic_sub_cmd *sub_cmd,
                                       bool *modified_out)
 {
@@ -1208,23 +1337,36 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
                           struct pvr_volcanic_transfer_op,
                           op) {
       struct transfer_map src = { 0 }, dst = { 0 };
-      VkResult result = transfer_map(device->ws->ops,
+      VkDeviceSize src_off = 0U, src_size = 0U, dst_off = 0U, dst_size = 0U;
+      bool src_preserve = true, dst_preserve = true;
+      transfer_op_buffer_range(op, true, &src_off, &src_size, &src_preserve);
+      transfer_op_buffer_range(op, false, &dst_off, &dst_size, &dst_preserve);
+
+      VkResult result = transfer_map(device,
+                                     queue,
                                      op->src_buffer,
                                      op->src_image,
+                                     src_off,
+                                     src_size,
                                      false,
+                                     src_preserve,
                                      &src);
       if (result != VK_SUCCESS)
          return result;
-      result = transfer_map(device->ws->ops,
+      result = transfer_map(device,
+                            queue,
                             op->dst_buffer,
                             op->dst_image,
+                            dst_off,
+                            dst_size,
                             true,
+                            dst_preserve,
                             &dst);
       if (result == VK_SUCCESS)
          result = execute_op(op, &src, &dst, modified_out);
 
-      VkResult dst_result = transfer_unmap(&dst, true);
-      VkResult src_result = transfer_unmap(&src, false);
+      VkResult dst_result = transfer_unmap(device, queue, &dst, modified_out);
+      VkResult src_result = transfer_unmap(device, queue, &src, NULL);
       if (result != VK_SUCCESS)
          return result;
       if (dst_result != VK_SUCCESS)

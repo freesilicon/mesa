@@ -236,6 +236,7 @@ VkResult pvr_srv_winsys_buffer_create(struct pvr_winsys *ws,
 
    srv_bo->base.size = size;
    srv_bo->base.ws = ws;
+   srv_bo->base.cpu_accessible = !!(ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS);
    srv_bo->dmabuf_fd = -1;
    srv_bo->flags = srv_flags;
 
@@ -316,6 +317,7 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
 
    srv_bo->base.ws = ws;
    srv_bo->base.size = size_out;
+   srv_bo->base.cpu_accessible = true;
    srv_bo->base.is_imported = true;
    srv_bo->flags = srv_flags;
 
@@ -451,6 +453,9 @@ VkResult pvr_srv_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
       (srv_bo->flags & PVR_SRV_MEMALLOCFLAG_CPU_WRITEABLE ? PROT_WRITE : 0) |
       (srv_bo->flags & PVR_SRV_MEMALLOCFLAG_CPU_READABLE ? PROT_READ : 0);
    VkResult result;
+
+   if (!bo->cpu_accessible || prot == 0)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
 
    simple_mtx_lock(&bo->map_mtx);
    if (bo->map_count) {
