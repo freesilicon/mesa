@@ -1837,7 +1837,8 @@ bool pco_nir_lower_alu(nir_shader *shader);
 bool pco_nir_lower_volcanic_fp16(nir_shader *shader);
 bool pco_nir_lower_atomics(nir_shader *shader,
                            pco_data *data,
-                           unsigned max_instances);
+                           unsigned max_instances,
+                           bool is_volcanic);
 bool pco_nir_lower_barriers(nir_shader *shader,
                             pco_data *data,
                             unsigned max_instances,
@@ -1848,6 +1849,7 @@ bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
 bool pco_nir_lower_io(nir_shader *shader, pco_data *data, bool local_shmem);
+bool pco_nir_lower_global_2x32_access(nir_shader *shader);
 bool pco_nir_lower_preamble_to_scalar(nir_shader *shader);
 bool pco_nir_lower_sample_mask_out(nir_shader *shader);
 bool pco_nir_forward_lane_loads(nir_shader *shader);

@@ -84,6 +84,7 @@ struct pvr_volcanic_gfx_cache_header {
    uint32_t vs_entry_offset;
    struct pvr_volcanic_vertex_pds_info vertex_pds_info;
    bool vs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
+   bool vs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t vs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t vs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t vs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
@@ -117,6 +118,7 @@ struct pvr_volcanic_gfx_cache_header {
    bool fs_writes_memory;
    bool fs_sample_rate;
    bool fs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
+   bool fs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
@@ -149,6 +151,7 @@ struct pvr_volcanic_cs_cache_header {
    bool uses_barriers;
    uint32_t global_shmem_sh_start;
    uint32_t desc_set_used_mask;
+   uint32_t desc_set_in_memory_mask;
    pco_range desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
    pco_range dynamic_desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
    pco_range scratch_info;
@@ -307,7 +310,8 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
    pvr_volcanic_hash_pipeline_layout(&ctx, pipeline->layout);
 
    uint32_t attrib_fmts[16] = { 0 };
-   if (info && info->pVertexInputState) {
+   if (info && info->pVertexInputState &&
+       info->pVertexInputState->pVertexAttributeDescriptions) {
       const VkPipelineVertexInputStateCreateInfo *vi = info->pVertexInputState;
       for (uint32_t i = 0U; i < vi->vertexAttributeDescriptionCount; i++) {
          const VkVertexInputAttributeDescription *attr =
@@ -416,6 +420,9 @@ static void pvr_volcanic_init_descriptors(pco_data *data,
       if (!(BITFIELD_BIT(nir->info.stage) & set_layout->stage_flags))
          continue;
 
+      desc_set_data->in_memory = set_layout->in_memory;
+      desc_set_data->is_push =
+         (set_layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) != 0;
       desc_set_data->binding_count = set_layout->binding_count;
       desc_set_data->bindings =
          rzalloc_array_size(mem_ctx,
@@ -432,6 +439,11 @@ static void pvr_volcanic_init_descriptors(pco_data *data,
             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
          desc_set_data->bindings[b].is_inline_ubo =
             lb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+         desc_set_data->bindings[b].offset = lb->offset;
+         desc_set_data->bindings[b].stride = lb->stride;
+         desc_set_data->bindings[b].tex_slot_offset =
+            (lb->tex_state_offset != ~0U) ? (lb->tex_state_offset >> 4) : ~0U;
+         desc_set_data->bindings[b].tex_slot_stride = lb->tex_state_stride >> 4;
       }
    }
 }
@@ -505,6 +517,15 @@ static void pvr_volcanic_setup_descriptors(pco_data *data,
 
          if (!desc_set_data->used)
             continue;
+
+         if (desc_set_data->in_memory) {
+            desc_set_data->range = (pco_range){
+               .start = data->common.shareds,
+               .count = 4U,
+            };
+            data->common.shareds += 4U;
+            continue;
+         }
 
          const unsigned desc_set_size_dw = set_layout->size / sizeof(uint32_t);
          desc_set_data->range.start = data->common.shareds;
@@ -614,9 +635,14 @@ static void pvr_volcanic_setup_compute_data(const struct pvr_device_info *dev_in
             continue;
          const struct pvr_descriptor_set_layout *set_layout =
             vk_to_pvr_descriptor_set_layout(layout->set_layouts[s]);
-         if (data->common.desc_sets[s].used)
-            total_desc_dw += (set_layout->size + set_layout->dynamic_buffer_count *
-                              sizeof(struct pvr_buffer_descriptor)) / sizeof(uint32_t);
+         if (data->common.desc_sets[s].used) {
+            total_desc_dw += (data->common.desc_sets[s].in_memory
+                                 ? 4U
+                                 : (set_layout->size / sizeof(uint32_t))) +
+                             (set_layout->dynamic_buffer_count *
+                              sizeof(struct pvr_buffer_descriptor)) /
+                                sizeof(uint32_t);
+         }
       }
    }
 
@@ -692,6 +718,15 @@ static void pvr_volcanic_setup_compute_data(const struct pvr_device_info *dev_in
       if (!desc_set_data->used)
          continue;
 
+      if (desc_set_data->in_memory) {
+         desc_set_data->range = (pco_range){
+            .start = data->common.shareds,
+            .count = 4U,
+         };
+         data->common.shareds += 4U;
+         continue;
+      }
+
       /* Upload the prefix through the last live binding. Keeping the
        * original offsets and full array extents preserves dynamic indexing.
        */
@@ -734,7 +769,8 @@ static void pvr_volcanic_init_vertex_data(
    pco_data *data,
    const VkGraphicsPipelineCreateInfo *info)
 {
-   if (!info || !info->pVertexInputState)
+   if (!info || !info->pVertexInputState ||
+       !info->pVertexInputState->pVertexAttributeDescriptions)
       return;
 
    const VkPipelineVertexInputStateCreateInfo *vi = info->pVertexInputState;
@@ -1231,6 +1267,8 @@ static bool pvr_volcanic_pipeline_has_depth_stencil(
 
    if (info->renderPass != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, info->renderPass);
+      if (!pass || info->subpass >= pass->subpass_count || !pass->subpasses)
+         return true;
       const struct pvr_volcanic_subpass *subpass = &pass->subpasses[info->subpass];
       return subpass->depth_stencil_attachment != VK_ATTACHMENT_UNUSED;
    }
@@ -1324,7 +1362,7 @@ static void pvr_volcanic_init_fragment_data(
     */
    const bool has_depth_stencil = pvr_volcanic_pipeline_has_depth_stencil(info);
    bool dynamic_ds_write = false;
-   if (info && info->pDynamicState) {
+   if (info && info->pDynamicState && info->pDynamicState->pDynamicStates) {
       for (unsigned i = 0; i < info->pDynamicState->dynamicStateCount; i++) {
          VkDynamicState ds = info->pDynamicState->pDynamicStates[i];
          if (ds == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE ||
@@ -1353,7 +1391,7 @@ static void pvr_volcanic_init_fragment_data(
        (pipeline->graphics.color_attachment_locations[0] == 0U &&
         pvr_volcanic_is_single_dword_unorm_rt(pipeline->graphics.color_formats[0])));
 
-   if (info && info->pDynamicState) {
+   if (info && info->pDynamicState && info->pDynamicState->pDynamicStates) {
       for (unsigned i = 0; i < info->pDynamicState->dynamicStateCount; i++) {
          if (info->pDynamicState->pDynamicStates[i] == VK_DYNAMIC_STATE_BLEND_CONSTANTS)
             pipeline->graphics.dynamic_blend_constants = true;
@@ -1382,6 +1420,7 @@ static void pvr_volcanic_init_fragment_data(
             translucent = true;
       } else if (device->volcanic.opaque_blend_hsr) {
          for (uint32_t u = 0U;
+              info->pColorBlendState->pAttachments &&
               u < rt_count &&
                 u < info->pColorBlendState->attachmentCount &&
                 u < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS;
@@ -1408,8 +1447,9 @@ static void pvr_volcanic_init_fragment_data(
          }
       } else {
          for (uint32_t u = 0U;
+              info->pColorBlendState->pAttachments &&
               u < info->pColorBlendState->attachmentCount &&
-                u < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS;
+              u < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS;
               u++) {
             const VkPipelineColorBlendAttachmentState *att =
                &info->pColorBlendState->pAttachments[u];
@@ -2479,6 +2519,8 @@ pvr_volcanic_compile_compute_nir(struct pvr_device *device,
           (sdata->common.desc_sets[s].range.count ||
            sdata->common.desc_sets[s].dynamic_range.count)) {
          pipe->compute.desc_set_used_mask |= BITFIELD_BIT(s);
+         if (sdata->common.desc_sets[s].in_memory)
+            pipe->compute.desc_set_in_memory_mask |= BITFIELD_BIT(s);
          pipe->compute.desc_set_ranges[s] = sdata->common.desc_sets[s].range;
          pipe->compute.dynamic_desc_set_ranges[s] =
             sdata->common.desc_sets[s].dynamic_range;
@@ -2605,6 +2647,8 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                   pipeline->compute.uses_barriers = hdr->uses_barriers;
                   pipeline->compute.global_shmem_sh_start = hdr->global_shmem_sh_start;
                   pipeline->compute.desc_set_used_mask = hdr->desc_set_used_mask;
+                  pipeline->compute.desc_set_in_memory_mask =
+                     hdr->desc_set_in_memory_mask;
                   memcpy(pipeline->compute.desc_set_ranges, hdr->desc_set_ranges,
                          sizeof(hdr->desc_set_ranges));
                   memcpy(pipeline->compute.dynamic_desc_set_ranges,
@@ -2936,6 +2980,8 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                 (cs_data->common.desc_sets[s].range.count ||
                  cs_data->common.desc_sets[s].dynamic_range.count)) {
                pipeline->compute.desc_set_used_mask |= BITFIELD_BIT(s);
+               if (cs_data->common.desc_sets[s].in_memory)
+                  pipeline->compute.desc_set_in_memory_mask |= BITFIELD_BIT(s);
                pipeline->compute.desc_set_ranges[s] =
                   cs_data->common.desc_sets[s].range;
                pipeline->compute.dynamic_desc_set_ranges[s] =
@@ -3000,6 +3046,8 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                hdr->uses_barriers = pipeline->compute.uses_barriers;
                hdr->global_shmem_sh_start = pipeline->compute.global_shmem_sh_start;
                hdr->desc_set_used_mask = pipeline->compute.desc_set_used_mask;
+               hdr->desc_set_in_memory_mask =
+                  pipeline->compute.desc_set_in_memory_mask;
                memcpy(hdr->desc_set_ranges, pipeline->compute.desc_set_ranges,
                       sizeof(hdr->desc_set_ranges));
                memcpy(hdr->dynamic_desc_set_ranges,
@@ -3439,7 +3487,7 @@ static void pvr_volcanic_gpl_capture_vi(struct pvr_device *device,
       info->pInputAssemblyState && info->pInputAssemblyState->primitiveRestartEnable;
    pipeline->graphics.dynamic_stride = false;
    BITSET_ZERO(pipeline->graphics.vi_dynamic_states);
-   if (info->pDynamicState) {
+   if (info->pDynamicState && info->pDynamicState->pDynamicStates) {
       vk_get_dynamic_graphics_states(pipeline->graphics.vi_dynamic_states,
                                      info->pDynamicState,
                                      &device->vk);
@@ -3539,7 +3587,7 @@ static void pvr_volcanic_gpl_capture_pre_rast_state(
 
    bool dynamic_viewport = false, dynamic_scissor = false;
    BITSET_ZERO(pipeline->graphics.pre_rast_dynamic_states);
-   if (info->pDynamicState) {
+   if (info->pDynamicState && info->pDynamicState->pDynamicStates) {
       vk_get_dynamic_graphics_states(pipeline->graphics.pre_rast_dynamic_states,
                                      info->pDynamicState,
                                      &device->vk);
@@ -3617,10 +3665,73 @@ static void pvr_volcanic_gpl_capture_fs_state(
    }
 
    BITSET_ZERO(pipeline->graphics.fs_dynamic_states);
-   if (info->pDynamicState) {
+   if (info->pDynamicState && info->pDynamicState->pDynamicStates) {
       vk_get_dynamic_graphics_states(pipeline->graphics.fs_dynamic_states,
                                      info->pDynamicState,
                                      &device->vk);
+   }
+}
+
+/* Populate graphics color attachment formats and locations from renderPass or dynamic rendering. */
+static void pvr_volcanic_init_color_attachments(
+   struct pvr_volcanic_pipeline *pipeline,
+   const VkGraphicsPipelineCreateInfo *info)
+{
+   pipeline->graphics.color_attachment_count = 0U;
+   memset(pipeline->graphics.color_formats, 0,
+          sizeof(pipeline->graphics.color_formats));
+   memset(pipeline->graphics.color_attachment_locations,
+          MESA_VK_ATTACHMENT_UNUSED,
+          sizeof(pipeline->graphics.color_attachment_locations));
+
+   if (info->renderPass != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, info->renderPass);
+      if (pass && info->subpass < pass->subpass_count && pass->subpasses) {
+         const struct pvr_volcanic_subpass *subpass =
+            &pass->subpasses[info->subpass];
+         pipeline->graphics.color_attachment_count =
+            MIN2(subpass->color_attachment_count,
+                 ARRAY_SIZE(pipeline->graphics.color_formats));
+         for (uint32_t a = 0U; a < pipeline->graphics.color_attachment_count; ++a) {
+            uint32_t index = subpass->color_attachments[a];
+            if (index != VK_ATTACHMENT_UNUSED && pass->attachment_formats &&
+                index < pass->attachment_count)
+               pipeline->graphics.color_formats[a] =
+                  pass->attachment_formats[index];
+            pipeline->graphics.color_attachment_locations[a] = (uint8_t)a;
+         }
+      }
+      return;
+   }
+
+   const VkPipelineRenderingCreateInfo *rendering =
+      vk_find_struct_const(info->pNext, PIPELINE_RENDERING_CREATE_INFO);
+   if (rendering && rendering->colorAttachmentCount &&
+       rendering->pColorAttachmentFormats) {
+      pipeline->graphics.color_attachment_count =
+         MIN2(rendering->colorAttachmentCount,
+              ARRAY_SIZE(pipeline->graphics.color_formats));
+      memcpy(pipeline->graphics.color_formats,
+             rendering->pColorAttachmentFormats,
+             pipeline->graphics.color_attachment_count * sizeof(VkFormat));
+      for (uint32_t a = 0U; a < pipeline->graphics.color_attachment_count; a++)
+         pipeline->graphics.color_attachment_locations[a] = (uint8_t)a;
+   }
+
+   const VkRenderingAttachmentLocationInfo *loc_info =
+      vk_find_struct_const(info->pNext, RENDERING_ATTACHMENT_LOCATION_INFO);
+   if (loc_info && loc_info->pColorAttachmentLocations) {
+      const uint32_t loc_cnt =
+         MIN2(loc_info->colorAttachmentCount,
+              MIN2(pipeline->graphics.color_attachment_count,
+                   PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS));
+      for (uint32_t a = 0U; a < loc_cnt; a++) {
+         const uint32_t loc = loc_info->pColorAttachmentLocations[a];
+         pipeline->graphics.color_attachment_locations[a] =
+            (loc < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+               ? (uint8_t)loc
+               : MESA_VK_ATTACHMENT_UNUSED;
+      }
    }
 }
 
@@ -3642,50 +3753,10 @@ static void pvr_volcanic_gpl_capture_fout_state(
    pipeline->graphics.fout_single_sampled_pass =
       pvr_volcanic_pipeline_is_single_sampled_pass(info);
 
-   pipeline->graphics.color_attachment_count = 0U;
-   memset(pipeline->graphics.color_formats, 0, sizeof(pipeline->graphics.color_formats));
-   memset(pipeline->graphics.color_attachment_locations, MESA_VK_ATTACHMENT_UNUSED,
-          sizeof(pipeline->graphics.color_attachment_locations));
-   if (info->renderPass != VK_NULL_HANDLE) {
-      VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, info->renderPass);
-      const struct pvr_volcanic_subpass *subpass = &pass->subpasses[info->subpass];
-      pipeline->graphics.color_attachment_count = subpass->color_attachment_count;
-      for (uint32_t a = 0U; a < subpass->color_attachment_count; ++a) {
-         uint32_t index = subpass->color_attachments[a];
-         if (index != VK_ATTACHMENT_UNUSED)
-            pipeline->graphics.color_formats[a] = pass->attachment_formats[index];
-         pipeline->graphics.color_attachment_locations[a] = (uint8_t)a;
-      }
-   } else {
-      const VkPipelineRenderingCreateInfo *rendering =
-         vk_find_struct_const(info->pNext, PIPELINE_RENDERING_CREATE_INFO);
-      if (rendering && rendering->colorAttachmentCount) {
-         pipeline->graphics.color_attachment_count =
-            MIN2(rendering->colorAttachmentCount, ARRAY_SIZE(pipeline->graphics.color_formats));
-         memcpy(pipeline->graphics.color_formats, rendering->pColorAttachmentFormats,
-                pipeline->graphics.color_attachment_count * sizeof(VkFormat));
-         for (uint32_t a = 0U; a < pipeline->graphics.color_attachment_count; a++)
-            pipeline->graphics.color_attachment_locations[a] = (uint8_t)a;
-      }
-      const VkRenderingAttachmentLocationInfo *loc_info =
-         vk_find_struct_const(info->pNext, RENDERING_ATTACHMENT_LOCATION_INFO);
-      if (loc_info && loc_info->pColorAttachmentLocations) {
-         const uint32_t loc_cnt =
-            MIN2(loc_info->colorAttachmentCount,
-                 MIN2(pipeline->graphics.color_attachment_count,
-                      PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS));
-         for (uint32_t a = 0U; a < loc_cnt; a++) {
-            const uint32_t loc = loc_info->pColorAttachmentLocations[a];
-            pipeline->graphics.color_attachment_locations[a] =
-               (loc < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
-                  ? (uint8_t)loc
-                  : MESA_VK_ATTACHMENT_UNUSED;
-         }
-      }
-   }
+   pvr_volcanic_init_color_attachments(pipeline, info);
 
    BITSET_ZERO(pipeline->graphics.fout_dynamic_states);
-   if (info->pDynamicState) {
+   if (info->pDynamicState && info->pDynamicState->pDynamicStates) {
       vk_get_dynamic_graphics_states(pipeline->graphics.fout_dynamic_states,
                                      info->pDynamicState,
                                      &device->vk);
@@ -3794,6 +3865,9 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.vertex_pds_info = src->graphics.vertex_pds_info;
          memcpy(dst->graphics.vs_desc_set_used, src->graphics.vs_desc_set_used,
                 sizeof(dst->graphics.vs_desc_set_used));
+         memcpy(dst->graphics.vs_desc_set_in_memory,
+                src->graphics.vs_desc_set_in_memory,
+                sizeof(dst->graphics.vs_desc_set_in_memory));
          memcpy(dst->graphics.vs_desc_set_sh_start, src->graphics.vs_desc_set_sh_start,
                 sizeof(dst->graphics.vs_desc_set_sh_start));
          memcpy(dst->graphics.vs_desc_set_sh_count, src->graphics.vs_desc_set_sh_count,
@@ -3877,6 +3951,9 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.fs_sample_rate = src->graphics.fs_sample_rate;
          memcpy(dst->graphics.fs_desc_set_used, src->graphics.fs_desc_set_used,
                 sizeof(dst->graphics.fs_desc_set_used));
+         memcpy(dst->graphics.fs_desc_set_in_memory,
+                src->graphics.fs_desc_set_in_memory,
+                sizeof(dst->graphics.fs_desc_set_in_memory));
          memcpy(dst->graphics.fs_desc_set_sh_start, src->graphics.fs_desc_set_sh_start,
                 sizeof(dst->graphics.fs_desc_set_sh_start));
          memcpy(dst->graphics.fs_desc_set_sh_count, src->graphics.fs_desc_set_sh_count,
@@ -3981,6 +4058,7 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    uint32_t vs_entry_offset;
    struct pvr_volcanic_vertex_pds_info vertex_pds_info;
    bool vs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
+   bool vs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t vs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t vs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t vs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
@@ -4024,6 +4102,7 @@ struct pvr_volcanic_gpl_fs_cache_hdr {
    bool fs_writes_memory;
    bool fs_sample_rate;
    bool fs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
+   bool fs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
@@ -4153,6 +4232,9 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                   pipeline->graphics.vertex_pds_info = hdr->vertex_pds_info;
                   memcpy(pipeline->graphics.vs_desc_set_used, hdr->vs_desc_set_used,
                          sizeof(hdr->vs_desc_set_used));
+                  memcpy(pipeline->graphics.vs_desc_set_in_memory,
+                         hdr->vs_desc_set_in_memory,
+                         sizeof(hdr->vs_desc_set_in_memory));
                   memcpy(pipeline->graphics.vs_desc_set_sh_start, hdr->vs_desc_set_sh_start,
                          sizeof(hdr->vs_desc_set_sh_start));
                   memcpy(pipeline->graphics.vs_desc_set_sh_count, hdr->vs_desc_set_sh_count,
@@ -4324,6 +4406,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
    pipeline->graphics.vs_entry_offset = sdata->common.entry_offset;
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       pipeline->graphics.vs_desc_set_used[s] = sdata->common.desc_sets[s].used;
+      pipeline->graphics.vs_desc_set_in_memory[s] =
+         sdata->common.desc_sets[s].in_memory;
       pipeline->graphics.vs_desc_set_sh_start[s] = sdata->common.desc_sets[s].range.start;
       pipeline->graphics.vs_desc_set_sh_count[s] = sdata->common.desc_sets[s].range.count;
       pipeline->graphics.vs_desc_set_dyn_sh_start[s] =
@@ -4430,6 +4514,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
          hdr->vertex_pds_info = pipeline->graphics.vertex_pds_info;
          memcpy(hdr->vs_desc_set_used, pipeline->graphics.vs_desc_set_used,
                 sizeof(hdr->vs_desc_set_used));
+         memcpy(hdr->vs_desc_set_in_memory, pipeline->graphics.vs_desc_set_in_memory,
+                sizeof(hdr->vs_desc_set_in_memory));
          memcpy(hdr->vs_desc_set_sh_start, pipeline->graphics.vs_desc_set_sh_start,
                 sizeof(hdr->vs_desc_set_sh_start));
          memcpy(hdr->vs_desc_set_sh_count, pipeline->graphics.vs_desc_set_sh_count,
@@ -4555,6 +4641,9 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                   pipeline->graphics.fs_sample_rate = hdr->fs_sample_rate;
                   memcpy(pipeline->graphics.fs_desc_set_used, hdr->fs_desc_set_used,
                          sizeof(hdr->fs_desc_set_used));
+                  memcpy(pipeline->graphics.fs_desc_set_in_memory,
+                         hdr->fs_desc_set_in_memory,
+                         sizeof(hdr->fs_desc_set_in_memory));
                   memcpy(pipeline->graphics.fs_desc_set_sh_start, hdr->fs_desc_set_sh_start,
                          sizeof(hdr->fs_desc_set_sh_start));
                   memcpy(pipeline->graphics.fs_desc_set_sh_count, hdr->fs_desc_set_sh_count,
@@ -4855,6 +4944,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    pipeline->graphics.fs_writes_memory = fs_nir->info.writes_memory;
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       pipeline->graphics.fs_desc_set_used[s] = sdata->common.desc_sets[s].used;
+      pipeline->graphics.fs_desc_set_in_memory[s] =
+         sdata->common.desc_sets[s].in_memory;
       pipeline->graphics.fs_desc_set_sh_start[s] = sdata->common.desc_sets[s].range.start;
       pipeline->graphics.fs_desc_set_sh_count[s] = sdata->common.desc_sets[s].range.count;
       pipeline->graphics.fs_desc_set_dyn_sh_start[s] =
@@ -4920,6 +5011,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
          hdr->fs_sample_rate = pipeline->graphics.fs_sample_rate;
          memcpy(hdr->fs_desc_set_used, pipeline->graphics.fs_desc_set_used,
                 sizeof(hdr->fs_desc_set_used));
+         memcpy(hdr->fs_desc_set_in_memory, pipeline->graphics.fs_desc_set_in_memory,
+                sizeof(hdr->fs_desc_set_in_memory));
          memcpy(hdr->fs_desc_set_sh_start, pipeline->graphics.fs_desc_set_sh_start,
                 sizeof(hdr->fs_desc_set_sh_start));
          memcpy(hdr->fs_desc_set_sh_count, pipeline->graphics.fs_desc_set_sh_count,
@@ -5757,6 +5850,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.vs_entry_offset = sdata->common.entry_offset;
       for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
          pipeline->graphics.vs_desc_set_used[s] = sdata->common.desc_sets[s].used;
+         pipeline->graphics.vs_desc_set_in_memory[s] =
+            sdata->common.desc_sets[s].in_memory;
          pipeline->graphics.vs_desc_set_sh_start[s] = sdata->common.desc_sets[s].range.start;
          pipeline->graphics.vs_desc_set_sh_count[s] = sdata->common.desc_sets[s].range.count;
          pipeline->graphics.vs_desc_set_dyn_sh_start[s] =
@@ -5804,6 +5899,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.is_translucent |= sdata->fs.uses.fbfetch;
       for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
          pipeline->graphics.fs_desc_set_used[s] = sdata->common.desc_sets[s].used;
+         pipeline->graphics.fs_desc_set_in_memory[s] =
+            sdata->common.desc_sets[s].in_memory;
          pipeline->graphics.fs_desc_set_sh_start[s] = sdata->common.desc_sets[s].range.start;
          pipeline->graphics.fs_desc_set_sh_count[s] = sdata->common.desc_sets[s].range.count;
          pipeline->graphics.fs_desc_set_dyn_sh_start[s] =
@@ -5897,7 +5994,7 @@ static VkResult pvr_volcanic_create_gpl_pipeline(
             vk_pipeline_layout_unref(&device->vk, pipeline->graphics.vs_layout);
          pipeline->graphics.vs_layout = vk_pipeline_layout_ref(pipeline->layout);
       }
-      for (uint32_t s = 0U; s < info->stageCount; s++) {
+      for (uint32_t s = 0U; info->pStages && s < info->stageCount; s++) {
          if (info->pStages[s].stage == VK_SHADER_STAGE_GEOMETRY_BIT)
             return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
                              "pvr/volcanic: geometry shader in graphics pipeline library is not supported");
@@ -5924,7 +6021,7 @@ static VkResult pvr_volcanic_create_gpl_pipeline(
             vk_pipeline_layout_unref(&device->vk, pipeline->graphics.fs_layout);
          pipeline->graphics.fs_layout = vk_pipeline_layout_ref(pipeline->layout);
       }
-      for (uint32_t s = 0U; s < info->stageCount; s++) {
+      for (uint32_t s = 0U; info->pStages && s < info->stageCount; s++) {
          if (info->pStages[s].stage != VK_SHADER_STAGE_FRAGMENT_BIT)
             continue;
          const int64_t t0 = os_time_get_nano();
@@ -6251,7 +6348,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       pipeline->graphics.primitive_restart =
          info->pInputAssemblyState && info->pInputAssemblyState->primitiveRestartEnable;
       bool dynamic_viewport = false, dynamic_scissor = false;
-      if (info->pDynamicState) {
+      if (info->pDynamicState && info->pDynamicState->pDynamicStates) {
          vk_get_dynamic_graphics_states(pipeline->graphics.dynamic_states,
                                         info->pDynamicState,
                                         &device->vk);
@@ -6335,46 +6432,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
       }
 
-      for (uint32_t a = 0U; a < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; a++)
-         pipeline->graphics.color_attachment_locations[a] = MESA_VK_ATTACHMENT_UNUSED;
-
-      if (info->renderPass != VK_NULL_HANDLE) {
-         VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, info->renderPass);
-         const struct pvr_volcanic_subpass *subpass = &pass->subpasses[info->subpass];
-         pipeline->graphics.color_attachment_count = subpass->color_attachment_count;
-         for (uint32_t a = 0; a < subpass->color_attachment_count; ++a) {
-            uint32_t index = subpass->color_attachments[a];
-            if (index != VK_ATTACHMENT_UNUSED)
-               pipeline->graphics.color_formats[a] = pass->attachment_formats[index];
-            pipeline->graphics.color_attachment_locations[a] = (uint8_t)a;
-         }
-      } else {
-         const VkPipelineRenderingCreateInfo *rendering =
-            vk_find_struct_const(info->pNext, PIPELINE_RENDERING_CREATE_INFO);
-         if (rendering && rendering->colorAttachmentCount) {
-            pipeline->graphics.color_attachment_count =
-               MIN2(rendering->colorAttachmentCount, ARRAY_SIZE(pipeline->graphics.color_formats));
-            memcpy(pipeline->graphics.color_formats, rendering->pColorAttachmentFormats,
-                   pipeline->graphics.color_attachment_count * sizeof(VkFormat));
-            for (uint32_t a = 0U; a < pipeline->graphics.color_attachment_count; a++)
-               pipeline->graphics.color_attachment_locations[a] = (uint8_t)a;
-         }
-         const VkRenderingAttachmentLocationInfo *loc_info =
-            vk_find_struct_const(info->pNext, RENDERING_ATTACHMENT_LOCATION_INFO);
-         if (loc_info && loc_info->pColorAttachmentLocations) {
-            const uint32_t loc_cnt =
-               MIN2(loc_info->colorAttachmentCount,
-                    MIN2(pipeline->graphics.color_attachment_count,
-                         PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS));
-            for (uint32_t a = 0U; a < loc_cnt; a++) {
-               const uint32_t loc = loc_info->pColorAttachmentLocations[a];
-               pipeline->graphics.color_attachment_locations[a] =
-                  (loc < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
-                     ? (uint8_t)loc
-                     : MESA_VK_ATTACHMENT_UNUSED;
-            }
-         }
-      }
+      pvr_volcanic_init_color_attachments(pipeline, info);
 
       mem_ctx = ralloc_context(NULL);
       if (!mem_ctx) {
@@ -6392,7 +6450,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       const VkPipelineShaderStageCreateInfo *gs_stage_info = NULL;
       const VkPipelineShaderStageCreateInfo *fs_stage_info = NULL;
       bool has_other_stages = false;
-      for (uint32_t s = 0; s < info->stageCount; s++) {
+      for (uint32_t s = 0; info->pStages && s < info->stageCount; s++) {
          if (info->pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT)
             vs_stage_info = &info->pStages[s];
          else if (info->pStages[s].stage == VK_SHADER_STAGE_GEOMETRY_BIT) {
@@ -6483,6 +6541,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.vs_entry_offset = hdr->vs_entry_offset;
                      memcpy(pipeline->graphics.vs_desc_set_used, hdr->vs_desc_set_used,
                             sizeof(hdr->vs_desc_set_used));
+                     memcpy(pipeline->graphics.vs_desc_set_in_memory,
+                            hdr->vs_desc_set_in_memory,
+                            sizeof(hdr->vs_desc_set_in_memory));
                      memcpy(pipeline->graphics.vs_desc_set_sh_start, hdr->vs_desc_set_sh_start,
                             sizeof(hdr->vs_desc_set_sh_start));
                      memcpy(pipeline->graphics.vs_desc_set_sh_count, hdr->vs_desc_set_sh_count,
@@ -6541,6 +6602,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.fs_sample_rate = hdr->fs_sample_rate;
                      memcpy(pipeline->graphics.fs_desc_set_used, hdr->fs_desc_set_used,
                             sizeof(hdr->fs_desc_set_used));
+                     memcpy(pipeline->graphics.fs_desc_set_in_memory,
+                            hdr->fs_desc_set_in_memory,
+                            sizeof(hdr->fs_desc_set_in_memory));
                      memcpy(pipeline->graphics.fs_desc_set_sh_start, hdr->fs_desc_set_sh_start,
                             sizeof(hdr->fs_desc_set_sh_start));
                      memcpy(pipeline->graphics.fs_desc_set_sh_count, hdr->fs_desc_set_sh_count,
@@ -6603,7 +6667,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          goto fail;
       }
 
-      for (uint32_t s = 0; s < info->stageCount; s++) {
+      for (uint32_t s = 0; info->pStages && s < info->stageCount; s++) {
          const VkPipelineShaderStageCreateInfo *stage_info = &info->pStages[s];
          const int64_t stage_start_ns = os_time_get_nano();
          const bool stage_robust =
@@ -6731,6 +6795,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
             pipeline->graphics.vs_desc_set_used[s] =
                sdata->common.desc_sets[s].used;
+            pipeline->graphics.vs_desc_set_in_memory[s] =
+               sdata->common.desc_sets[s].in_memory;
             pipeline->graphics.vs_desc_set_sh_start[s] =
                sdata->common.desc_sets[s].range.start;
             pipeline->graphics.vs_desc_set_sh_count[s] =
@@ -6800,6 +6866,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
             pipeline->graphics.fs_desc_set_used[s] =
                sdata->common.desc_sets[s].used;
+            pipeline->graphics.fs_desc_set_in_memory[s] =
+               sdata->common.desc_sets[s].in_memory;
             pipeline->graphics.fs_desc_set_sh_start[s] =
                sdata->common.desc_sets[s].range.start;
             pipeline->graphics.fs_desc_set_sh_count[s] =
@@ -6884,6 +6952,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                hdr->vertex_pds_info.usc_exec_offset = PVR_DEV_ADDR(0U);
                memcpy(hdr->vs_desc_set_used, pipeline->graphics.vs_desc_set_used,
                       sizeof(hdr->vs_desc_set_used));
+               memcpy(hdr->vs_desc_set_in_memory,
+                      pipeline->graphics.vs_desc_set_in_memory,
+                      sizeof(hdr->vs_desc_set_in_memory));
                memcpy(hdr->vs_desc_set_sh_start, pipeline->graphics.vs_desc_set_sh_start,
                       sizeof(hdr->vs_desc_set_sh_start));
                memcpy(hdr->vs_desc_set_sh_count, pipeline->graphics.vs_desc_set_sh_count,
@@ -6925,6 +6996,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                hdr->fs_sample_rate = pipeline->graphics.fs_sample_rate;
                memcpy(hdr->fs_desc_set_used, pipeline->graphics.fs_desc_set_used,
                       sizeof(hdr->fs_desc_set_used));
+               memcpy(hdr->fs_desc_set_in_memory,
+                      pipeline->graphics.fs_desc_set_in_memory,
+                      sizeof(hdr->fs_desc_set_in_memory));
                memcpy(hdr->fs_desc_set_sh_start, pipeline->graphics.fs_desc_set_sh_start,
                       sizeof(hdr->fs_desc_set_sh_start));
                memcpy(hdr->fs_desc_set_sh_count, pipeline->graphics.fs_desc_set_sh_count,

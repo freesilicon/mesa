@@ -82,14 +82,16 @@ static void pvr_image_init_memlayout(struct pvr_device *device,
    }
 }
 
-static void pvr_image_plane_init_physical_extent(
+static void pvr_image_plane_init_physical_extent_for(
    struct pvr_image *image,
+   struct pvr_image_plane *plane,
+   enum pvr_memlayout memlayout,
+   VkFormat plane_format,
    const VkImageCreateInfo *pCreateInfo,
    unsigned stride_align,
    const struct vk_format_ycbcr_info *ycbcr_info,
-   uint8_t i)
+   uint8_t plane_idx)
 {
-   struct pvr_image_plane *plane = &image->planes[i];
    bool used_explicit_layout = false;
 
    plane->has_explicit_layout = false;
@@ -98,8 +100,8 @@ static void pvr_image_plane_init_physical_extent(
 
    /* clang-format off */
    if (image->vk.mip_levels > 1 ||
-      image->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
-      image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
+      memlayout == PVR_MEMLAYOUT_TWIDDLED ||
+      memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
       /* clang-format on */
       plane->physical_extent.width =
          util_next_power_of_two(image->vk.extent.width);
@@ -108,32 +110,33 @@ static void pvr_image_plane_init_physical_extent(
       plane->physical_extent.depth =
          util_next_power_of_two(image->vk.extent.depth);
 
-      if (image->memlayout == PVR_MEMLAYOUT_LINEAR) {
+      if (memlayout == PVR_MEMLAYOUT_LINEAR) {
          plane->physical_extent.width =
             align(plane->physical_extent.width, stride_align);
       }
    } else {
-      assert(image->memlayout == PVR_MEMLAYOUT_LINEAR);
+      assert(memlayout == PVR_MEMLAYOUT_LINEAR);
       plane->physical_extent = image->vk.extent;
 
       /* Align the image for being rendered to (written by the PBE or ZLS). */
       plane->physical_extent.width =
          align(plane->physical_extent.width, stride_align);
 
-      if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      if (pCreateInfo &&
+          image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
          const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
             vk_find_struct_const(
                pCreateInfo->pNext,
                IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
-         if (explicit_mod && i < explicit_mod->drmFormatModifierPlaneCount) {
-            const VkFormat plane_format =
-               vk_format_get_plane_format(image->vk.format, i);
+         if (explicit_mod &&
+             plane_idx < explicit_mod->drmFormatModifierPlaneCount) {
             const uint32_t bpp = vk_format_get_blocksize(plane_format);
             plane->physical_extent.width =
-               explicit_mod->pPlaneLayouts[i].rowPitch / bpp;
-            plane->explicit_offset = explicit_mod->pPlaneLayouts[i].offset;
+               explicit_mod->pPlaneLayouts[plane_idx].rowPitch / bpp;
+            plane->explicit_offset =
+               explicit_mod->pPlaneLayouts[plane_idx].offset;
             plane->explicit_array_pitch =
-               explicit_mod->pPlaneLayouts[i].arrayPitch;
+               explicit_mod->pPlaneLayouts[plane_idx].arrayPitch;
             plane->has_explicit_layout = true;
             used_explicit_layout = true;
          }
@@ -143,10 +146,10 @@ static void pvr_image_plane_init_physical_extent(
    if (ycbcr_info) {
       if (!used_explicit_layout) {
          plane->physical_extent.width /=
-            ycbcr_info->planes[i].denominator_scales[0];
+            ycbcr_info->planes[plane_idx].denominator_scales[0];
       }
       plane->physical_extent.height /=
-         ycbcr_info->planes[i].denominator_scales[1];
+         ycbcr_info->planes[plane_idx].denominator_scales[1];
    }
 }
 
@@ -160,21 +163,46 @@ static void pvr_image_init_physical_extent(struct pvr_image *image,
       vk_format_get_ycbcr_info(image->vk.format);
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
-      pvr_image_plane_init_physical_extent(image,
-                                           pCreateInfo,
-                                           stride_align,
-                                           ycbcr_info,
-                                           plane);
+      const VkFormat plane_format =
+         vk_format_get_plane_format(image->vk.format, plane);
+      pvr_image_plane_init_physical_extent_for(image,
+                                               &image->planes[plane],
+                                               image->memlayout,
+                                               plane_format,
+                                               pCreateInfo,
+                                               stride_align,
+                                               ycbcr_info,
+                                               plane);
+   }
+
+   if (image->has_bptc_shadow) {
+      const struct pvr_device *device =
+         container_of(image->vk.base.device, struct pvr_device, vk);
+      const VkFormat shadow_format =
+         pvr_volcanic_bptc_shadow_format(image->vk.format);
+      const unsigned shadow_align =
+         pvr_get_image_stride_align(&device->pdevice->dev_info, shadow_format);
+      pvr_image_plane_init_physical_extent_for(image,
+                                               &image->bptc_shadow_plane,
+                                               image->bptc_shadow_memlayout,
+                                               shadow_format,
+                                               NULL,
+                                               shadow_align,
+                                               NULL,
+                                               0);
    }
 }
 
-static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
+static void pvr_image_setup_plane_layout(struct pvr_image *image,
+                                         struct pvr_image_plane *plane,
+                                         VkFormat plane_format,
+                                         VkExtent3D extent,
+                                         bool check_volcanic_linear_ds)
 {
-   struct pvr_image_plane *plane = &image->planes[i];
-   VkFormat plane_format = vk_format_get_plane_format(image->vk.format, i);
    const struct pvr_device *device =
       container_of(image->vk.base.device, struct pvr_device, vk);
    const bool volcanic_linear_ds =
+      check_volcanic_linear_ds &&
       device->pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
       image->memlayout == PVR_MEMLAYOUT_LINEAR &&
       vk_format_is_depth_or_stencil(image->vk.format);
@@ -184,8 +212,6 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    const uint32_t width_alignment =
       volcanic_linear_ds ? 8U : extent_alignment;
    const unsigned int cpp = vk_format_get_blocksize(plane_format);
-   VkExtent3D extent =
-      vk_image_extent_to_elements(&image->vk, plane->physical_extent);
 
    assert(image->vk.mip_levels <= ARRAY_SIZE(plane->mip_levels));
 
@@ -245,7 +271,16 @@ void pvr_image_setup_mip_levels(struct pvr_image *image)
    VkDeviceSize offset = 0;
    VkDeviceSize total_size = 0;
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
-      pvr_image_plane_setup_mip_levels(image, plane);
+      const VkFormat plane_format =
+         vk_format_get_plane_format(image->vk.format, plane);
+      const VkExtent3D extent =
+         vk_image_extent_to_elements(&image->vk,
+                                     image->planes[plane].physical_extent);
+      pvr_image_setup_plane_layout(image,
+                                   &image->planes[plane],
+                                   plane_format,
+                                   extent,
+                                   true);
 
       if (image->planes[plane].has_explicit_layout) {
          image->planes[plane].offset = image->planes[plane].explicit_offset;
@@ -258,6 +293,19 @@ void pvr_image_setup_mip_levels(struct pvr_image *image)
          offset += image->planes[plane].size;
          total_size = MAX2(total_size, offset);
       }
+   }
+
+   if (image->has_bptc_shadow) {
+      const VkFormat shadow_format =
+         pvr_volcanic_bptc_shadow_format(image->vk.format);
+      pvr_image_setup_plane_layout(image,
+                                   &image->bptc_shadow_plane,
+                                   shadow_format,
+                                   image->bptc_shadow_plane.physical_extent,
+                                   false);
+      offset = align64(total_size, image->alignment);
+      image->bptc_shadow_plane.offset = offset;
+      total_size = offset + image->bptc_shadow_plane.size;
    }
 
    image->total_size = total_size;
@@ -485,6 +533,12 @@ VkResult pvr_image_init(struct pvr_device *device,
 
    image->plane_count = vk_format_get_plane_count(image->vk.format);
    image->alignment = device->pdevice->ws->page_size;
+   image->has_bptc_shadow =
+      device->pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+      pvr_vk_format_is_bptc(image->vk.format);
+   image->bptc_shadow_memlayout =
+      image->vk.image_type == VK_IMAGE_TYPE_3D ? PVR_MEMLAYOUT_3DTWIDDLED
+                                               : PVR_MEMLAYOUT_TWIDDLED;
 
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       VkResult res = pvr_pick_modifier(device,
@@ -601,22 +655,32 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
    return first_error;
 }
 
+void pvr_get_plane_subresource_layout(const struct pvr_image_plane *plane,
+                                      uint32_t mip_level_idx,
+                                      uint32_t array_layer,
+                                      VkSubresourceLayout *layout)
+{
+   const struct pvr_mip_level *mip_level = &plane->mip_levels[mip_level_idx];
+
+   layout->offset =
+      plane->offset + array_layer * plane->layer_size + mip_level->offset;
+   layout->rowPitch = mip_level->pitch;
+   layout->depthPitch = mip_level->pitch * mip_level->height_pitch;
+   layout->arrayPitch = plane->layer_size;
+   layout->size = mip_level->size;
+}
+
 void pvr_get_image_subresource_layout(const struct pvr_image *image,
                                       const VkImageSubresource *subresource,
                                       VkSubresourceLayout *layout)
 {
    const struct pvr_image_plane *plane =
       pvr_plane_from_aspect_const(image, subresource->aspectMask);
-   const struct pvr_mip_level *mip_level =
-      &plane->mip_levels[subresource->mipLevel];
 
-   layout->offset = plane->offset +
-                    subresource->arrayLayer * plane->layer_size +
-                    mip_level->offset;
-   layout->rowPitch = mip_level->pitch;
-   layout->depthPitch = mip_level->pitch * mip_level->height_pitch;
-   layout->arrayPitch = plane->layer_size;
-   layout->size = mip_level->size;
+   pvr_get_plane_subresource_layout(plane,
+                                    subresource->mipLevel,
+                                    subresource->arrayLayer,
+                                    layout);
 }
 
 void pvr_GetImageSubresourceLayout2(VkDevice device,

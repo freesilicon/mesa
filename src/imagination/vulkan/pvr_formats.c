@@ -242,7 +242,8 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
    case VK_FORMAT_BC6H_SFLOAT_BLOCK:
    case VK_FORMAT_BC7_UNORM_BLOCK:
    case VK_FORMAT_BC7_SRGB_BLOCK:
-      if (!PVR_HAS_FEATURE(&pdevice->dev_info, tpu_bptc))
+      if (pdevice->dev_info.ident.arch != PVR_DEVICE_ARCH_VOLCANIC &&
+          !PVR_HAS_FEATURE(&pdevice->dev_info, tpu_bptc))
          return NULL;
       break;
    default:

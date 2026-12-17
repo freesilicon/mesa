@@ -878,7 +878,6 @@ uint64_t
 pvr_GetBufferOpaqueCaptureAddress(UNUSED VkDevice device,
                                   UNUSED const VkBufferDeviceAddressInfo *pInfo)
 {
-   pvr_finishme("Missing support for bufferDeviceAddressCaptureReplay");
    return 0;
 }
 
@@ -886,7 +885,6 @@ uint64_t pvr_GetDeviceMemoryOpaqueCaptureAddress(
    UNUSED VkDevice device,
    UNUSED const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
 {
-   pvr_finishme("Missing support for bufferDeviceAddressCaptureReplay");
    return 0;
 }
 

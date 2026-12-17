@@ -931,6 +931,35 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    return progress;
 }
 
+static bool pco_pvi_find_load_input_type(const nir_shader *shader,
+                                         gl_vert_attrib location,
+                                         nir_alu_type *type_out)
+{
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_input ||
+                is_processed(intr))
+               continue;
+
+            unsigned loc = nir_intrinsic_io_semantics(intr).location;
+            if (nir_src_is_const(intr->src[0]))
+               loc += nir_src_as_uint(intr->src[0]);
+            if (loc != location)
+               continue;
+
+            *type_out = nir_intrinsic_dest_type(intr);
+            return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 static bool lower_pvi(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
    struct pvi_state *state = cb_data;
@@ -944,18 +973,40 @@ static bool lower_pvi(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    unsigned start_comp = nir_intrinsic_component(intr);
    unsigned num_comps = intr->def.num_components;
 
-   ASSERTED gl_vert_attrib location = nir_intrinsic_io_semantics(intr).location;
-   assert(location >= VERT_ATTRIB_GENERIC0 &&
-          location <= VERT_ATTRIB_GENERIC15);
-
-   ASSERTED nir_src *offset = &intr->src[0];
-   assert(nir_src_as_uint(*offset) == 0);
-
-   nir_def *attrib = state->attribs[location - VERT_ATTRIB_GENERIC0];
-   assert(attrib);
+   gl_vert_attrib location = nir_intrinsic_io_semantics(intr).location;
+   nir_src *offset = &intr->src[0];
+   nir_def *attrib = NULL;
+   if (nir_src_is_const(*offset)) {
+      unsigned eff_loc = location + nir_src_as_uint(*offset);
+      if (eff_loc >= VERT_ATTRIB_GENERIC0 &&
+          eff_loc < VERT_ATTRIB_GENERIC0 + ARRAY_SIZE(state->attribs)) {
+         attrib = state->attribs[eff_loc - VERT_ATTRIB_GENERIC0];
+      }
+   }
 
    b->cursor = nir_before_instr(&intr->instr);
-   attrib = nir_channels(b, attrib, BITFIELD_RANGE(start_comp, num_comps));
+   if (!attrib) {
+      /* Unbound or missing vertex attributes read Vulkan default (0, 0, 0, 1). */
+      const bool is_float =
+         nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) ==
+         nir_type_float;
+      const unsigned bit_size = intr->def.bit_size;
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < num_comps; ++c) {
+         const unsigned comp = start_comp + c;
+         if (comp == 3) {
+            comps[c] = is_float ? nir_imm_floatN_t(b, 1.0, bit_size)
+                                : nir_imm_intN_t(b, 1, bit_size);
+         } else {
+            comps[c] = is_float ? nir_imm_floatN_t(b, 0.0, bit_size)
+                                : nir_imm_intN_t(b, 0, bit_size);
+         }
+      }
+      attrib = nir_vec(b, comps, num_comps);
+   } else {
+      attrib = nir_channels(b, attrib, BITFIELD_RANGE(start_comp, num_comps));
+   }
+
    nir_def_rewrite_uses(&intr->def, attrib);
    nir_instr_remove(&intr->instr);
    return true;
@@ -979,8 +1030,15 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs)
    for (unsigned u = 0; u < ARRAY_SIZE(state.attribs); ++u) {
       gl_vert_attrib location = u + VERT_ATTRIB_GENERIC0;
       enum pipe_format format = vs->attrib_formats[location];
-      if (format == PIPE_FORMAT_NONE)
+      if (format == PIPE_FORMAT_NONE) {
+         nir_foreach_variable_with_modes_safe (iter_var,
+                                               shader,
+                                               nir_var_shader_in) {
+            if (iter_var->data.location == location)
+               exec_node_remove(&iter_var->node);
+         }
          continue;
+      }
 
       /* Update the type of the stored variable, remove any fractional vars. */
       nir_variable *var = NULL;
@@ -991,27 +1049,39 @@ bool pco_nir_pvi(nir_shader *shader, pco_vs_data *vs)
          if (iter_var->data.location != location)
             continue;
 
+         const struct glsl_type *elem_type =
+            glsl_without_array_or_matrix(iter_var->type);
+         nir_alu_type var_type = nir_get_nir_type_for_glsl_type(elem_type);
          if (!base_type)
-            base_type = nir_get_nir_type_for_glsl_type(iter_var->type);
-#ifndef NDEBUG
-         else
-            assert(base_type == nir_get_nir_type_for_glsl_type(iter_var->type));
-#endif /* NDEBUG */
+            base_type = var_type;
 
          if (!iter_var->data.location_frac) {
-            assert(!var);
-            var = iter_var;
-            continue;
+            if (!var) {
+               var = iter_var;
+               continue;
+            }
          }
 
          exec_node_remove(&iter_var->node);
+      }
+
+      if (!var && !base_type) {
+         nir_alu_type load_type = 0;
+         if (!pco_pvi_find_load_input_type(shader, location, &load_type))
+            continue;
+         base_type = nir_alu_type_get_base_type(load_type);
+         if (!base_type) {
+            enum glsl_base_type fmt_gtype = base_type_from_fmt(format);
+            if (fmt_gtype != GLSL_TYPE_ERROR)
+               base_type = nir_get_nir_type_for_glsl_base_type(fmt_gtype);
+         }
       }
 
       if (!var) {
          if (!base_type)
             continue;
 
-         /* An attrib var was found but was fractional so we dropped it. */
+         /* An attrib var was missing or fractional; create the canonical slot var. */
          var = nir_variable_create(shader, nir_var_shader_in, NULL, NULL);
          var->data.location = location;
       }
