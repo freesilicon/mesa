@@ -1300,17 +1300,21 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
    nir_function_impl *gs_impl = nir_shader_get_entrypoint(gs_nir);
    nir_function *gs_fn = gs_impl->function;
    gs_fn->is_entrypoint = false;
-   nir_parameter gs_param_specs[6] = {
+   nir_parameter gs_param_specs[7] = {
       { .num_components = 1, .bit_size = 32 }, /* 0: prim_id */
       { .num_components = 1, .bit_size = 32 }, /* 1: invocation_id */
       { .num_components = 2, .bit_size = 32 }, /* 2: gs_vbo_va */
       { .num_components = 2, .bit_size = 32 }, /* 3: gs_vtx_count_va */
       { .num_components = 2, .bit_size = 32 }, /* 4: gs_overflow_va */
       { .num_components = 1, .bit_size = 32 }, /* 5: gs_vtx_limit */
+      { .num_components = 2, .bit_size = 32 }, /* 6: params_va */
    };
    gs_fn->num_params = ARRAY_SIZE(gs_param_specs);
    gs_fn->params = ralloc_array(gs_nir, nir_parameter, gs_fn->num_params);
    memcpy(gs_fn->params, gs_param_specs, sizeof(gs_param_specs));
+
+   struct pvr_gs_slot_table stream_tables[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   pvr_gs_setup_stream_xfb(gs_nir, pipeline, stream_tables);
 
    {
       nir_builder gb = nir_builder_at(nir_before_impl(gs_impl));
@@ -1326,6 +1330,9 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
       for (uint32_t d = 0U; d < gs_out->total_dwords; d++)
          nir_store_deref(&gb, nir_build_deref_array_imm(&gb, cur_d, d), nir_imm_int(&gb, 0U), 1);
 
+      nir_def *gs_params_va = nir_load_param(&gb, 6);
+      nir_def *gs_draw_cmd_va = pvr_gs_load_u64(
+         &gb, gs_params_va, (uint32_t)offsetof(struct pvr_volcanic_tess_params, draw_cmd_va));
       struct pvr_gs_body_rewrite_ctx gctx = {
          .vs_to_gs = tes_out,
          .gs_out = gs_out,
@@ -1344,6 +1351,13 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
          .output_prim = gs_nir->info.gs.output_primitive,
          .max_vertices = max_vertices,
       };
+      pvr_gs_init_stream_vars(
+         &gb, gs_impl, gs_out, stream_tables, gs_params_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_params, gs_stream_vbo_va),
+         (uint32_t)offsetof(struct pvr_volcanic_tess_params, gs_stream_max_verts),
+         gs_draw_cmd_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd, gs_stream_vtx_count),
+         &gctx);
       struct util_dynarray gs_intrs = UTIL_DYNARRAY_INIT;
       pvr_gs_collect_intrinsics(gs_impl, &gs_intrs);
       util_dynarray_foreach (&gs_intrs, nir_intrinsic_instr *, intr_ptr) {
@@ -1447,8 +1461,8 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
             }
          }
 
-         nir_def *gs_args[6] = {
-            prim_id, inv_id, gs_vbo_va, gs_vtx_count_va, gs_overflow_va, gs_vtx_limit,
+         nir_def *gs_args[7] = {
+            prim_id, inv_id, gs_vbo_va, gs_vtx_count_va, gs_overflow_va, gs_vtx_limit, params_va,
          };
          nir_inline_function_impl(&b, gs_impl, gs_args, gs_remap);
 
@@ -1479,18 +1493,6 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
       b.shader, cs_data,
       PVR_VOLCANIC_GS_PARAMS_SH_START, 2U, allocator, mem_ctx,
       &pipeline->graphics.gs_cs_pipeline);
-}
-
-static void
-pvr_tess_copy_xfb_info(nir_shader *dst, const nir_shader *src)
-{
-   if (!src->xfb_info || !src->xfb_info->output_count)
-      return;
-   const nir_xfb_info *s = src->xfb_info;
-   const size_t sz = nir_xfb_info_size(s->output_count);
-   nir_xfb_info *d = ralloc_size(dst, sz);
-   memcpy(d, s, sz);
-   dst->xfb_info = d;
 }
 
 VkResult
@@ -1572,10 +1574,7 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
       final_topo = gs_out_topo;
    }
 
-   /* Extract XFB metadata before dead variable removal strips unused outputs. */
    nir_shader *final_nir = gs_nir ? gs_nir : tes_nir;
-   if (!final_nir->xfb_info)
-      nir_gather_xfb_info_from_intrinsics(final_nir);
 
    /* Preprocess TES (IO lowering + tess_coord Z) and TCS/GS IO. */
    pvr_tess_preprocess_stage_io(tcs_nir, false);
@@ -1583,6 +1582,10 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
    NIR_PASS(_, tes_nir, nir_lower_tess_coord_z, tess_domain == 0U);
    if (gs_nir)
       pvr_tess_preprocess_stage_io(gs_nir, true);
+
+   /* Extract XFB metadata after IO lowering and before dead variable removal. */
+   if (!final_nir->xfb_info)
+      nir_gather_xfb_info_from_intrinsics(final_nir);
 
    /* Build slot tables across VS -> TCS -> TES [-> GS] -> FS. */
    struct pvr_gs_slot_table vs_to_tcs;
@@ -1699,12 +1702,15 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
          return res;
    }
 
-   const bool has_xfb = final_nir->xfb_info && final_nir->xfb_info->output_count > 0U;
+   const bool has_xfb =
+      final_nir->xfb_info &&
+      (final_nir->xfb_info->streams_written & BITFIELD_BIT(0)) &&
+      final_nir->xfb_info->output_count > 0U;
    const uint32_t out_va_sh_start = has_xfb ? PVR_VOLCANIC_XFB_SH_COUNT : 0U;
    nir_shader *post_vs = pvr_gs_build_post_gs_vs(
       ctx, final_out_tbl, final_nir, mem_ctx, out_va_sh_start);
    if (has_xfb)
-      pvr_tess_copy_xfb_info(post_vs, final_nir);
+      pvr_gs_copy_stream0_xfb_info(post_vs, final_nir);
 
    pipeline->graphics.is_tess = true;
    pipeline->graphics.tess_domain = (uint8_t)tess_domain;

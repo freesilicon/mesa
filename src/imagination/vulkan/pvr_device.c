@@ -244,11 +244,31 @@ VkResult pvr_AllocateMemory(VkDevice _device,
    const VkMemoryHeap *mem_heap =
       &device->pdevice->memory.memoryHeaps[mem_type->heapIndex];
 
+   if (pAllocateInfo->allocationSize > mem_heap->size ||
+       pAllocateInfo->allocationSize > UINT64_MAX - device->ws->page_size + 1) {
+      mesa_loge("pvr_AllocateMemory failed: requested=%" PRIu64
+                " > heap_size=%" PRIu64 " (heap=%u, mem_type=%u)",
+                (uint64_t)pAllocateInfo->allocationSize,
+                (uint64_t)mem_heap->size,
+                mem_type->heapIndex,
+                pAllocateInfo->memoryTypeIndex);
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
    VkDeviceSize aligned_alloc_size =
       ALIGN_POT(pAllocateInfo->allocationSize, device->ws->page_size);
 
-   if (aligned_alloc_size > mem_heap->size)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (aligned_alloc_size > mem_heap->size) {
+      mesa_loge("pvr_AllocateMemory failed: aligned=%" PRIu64
+                " (requested=%" PRIu64 ") > heap_size=%" PRIu64
+                " (heap=%u, mem_type=%u)",
+                (uint64_t)aligned_alloc_size,
+                (uint64_t)pAllocateInfo->allocationSize,
+                (uint64_t)mem_heap->size,
+                mem_type->heapIndex,
+                pAllocateInfo->memoryTypeIndex);
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
    mem = vk_device_memory_create(&device->vk,
                                  pAllocateInfo,
@@ -365,6 +385,17 @@ VkResult pvr_AllocateMemory(VkDevice _device,
    return VK_SUCCESS;
 
 err_vk_device_memory_destroy:
+   mesa_loge("pvr_AllocateMemory failed: result=%d requested=%" PRIu64
+             " aligned=%" PRIu64 " heap_size=%" PRIu64
+             " heap=%u mem_type=%u import_handle_type=0x%x",
+             result,
+             (uint64_t)pAllocateInfo->allocationSize,
+             (uint64_t)aligned_alloc_size,
+             (uint64_t)mem_heap->size,
+             mem_type->heapIndex,
+             pAllocateInfo->memoryTypeIndex,
+             mem->vk.import_handle_type);
+
    vk_device_memory_report_emit(&device->vk, result, /* is_alloc */ true,
                                 mem->vk.import_handle_type != 0,
                                 mem->bo ? (uintptr_t)mem->bo : 0,

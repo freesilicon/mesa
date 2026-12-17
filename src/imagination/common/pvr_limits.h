@@ -79,6 +79,7 @@
 #define PVR_MAX_VERTEX_INPUT_BINDINGS 16U
 
 #define PVR_XFB_MAX_STREAMS 1U
+#define PVR_VOLCANIC_XFB_MAX_STREAMS 4U
 #define PVR_XFB_MAX_BUFFERS 4U
 #define PVR_XFB_PTEMP_ENTRIES_PER_VARYING 3U
 /* Number of 64-bit persistent temps declared by the XFB PDS programs. */

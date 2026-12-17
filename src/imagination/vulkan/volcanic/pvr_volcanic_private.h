@@ -188,6 +188,18 @@ struct pvr_volcanic_pipeline {
          uint8_t xfb_buffers_written;
          uint32_t xfb_strides[PVR_XFB_MAX_BUFFERS];
          pco_range vs_xfb_range;
+         uint8_t gs_xfb_streams_written;
+         uint8_t gs_xfb_buffers_written;
+         uint32_t gs_xfb_strides[PVR_XFB_MAX_BUFFERS];
+         uint32_t gs_xfb_stream_dwords[PVR_VOLCANIC_XFB_MAX_STREAMS];
+         uint32_t gs_xfb_output_count;
+         struct pvr_volcanic_gs_xfb_output {
+            uint8_t stream;
+            uint8_t buffer;
+            uint16_t src_dword;
+            uint16_t dst_byte_offset;
+            uint8_t num_components;
+         } gs_xfb_outputs[PVR_XFB_MAX_TOTAL_VARYINGS];
          bool has_static_scissor;
          uint32_t static_scissor_count;
          VkRect2D static_scissors[PVR_VOLCANIC_MAX_VIEWPORTS];
@@ -1204,6 +1216,9 @@ struct pvr_volcanic_gs_params {
    uint32_t index_count;
    uint32_t draw_id;
    uint32_t pad;
+   uint64_t stream_vbo_va[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U];
+   uint32_t stream_max_verts[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U];
+   uint32_t pad2;
    struct pvr_volcanic_gs_vbo_desc vbos[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
 };
 
@@ -1228,7 +1243,8 @@ struct pvr_volcanic_tess_draw_cmd {
    uint32_t gs_overflow;
    uint32_t gs_prim_start;
    uint32_t gs_prim_end;
-   uint32_t pad[6];
+   uint32_t gs_stream_vtx_count[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U];
+   uint32_t pad[3];
 };
 
 /* Layout of bytes 0..35 MUST match TESS_PARAM_* in pvr_volcanic_tess_gen.cl. */
@@ -1260,6 +1276,9 @@ struct pvr_volcanic_tess_params {
    uint64_t patch_buf_va;
    uint64_t tes_vbo_va;
    uint64_t gs_vbo_va;
+   uint64_t gs_stream_vbo_va[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U];
+   uint32_t gs_stream_max_verts[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U];
+   uint32_t gs_stream_pad;
    struct pvr_volcanic_gs_vbo_desc vbos[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
 };
 
@@ -1281,11 +1300,16 @@ struct pvr_gs_vs_rewrite_ctx {
 struct pvr_gs_body_rewrite_ctx {
    const struct pvr_gs_slot_table *vs_to_gs;
    const struct pvr_gs_slot_table *gs_out;
+   const struct pvr_gs_slot_table *stream_out[PVR_VOLCANIC_XFB_MAX_STREAMS];
    nir_variable *vs_out_var;
    nir_variable *cur_out_var;
    nir_variable *prev0_var;
    nir_variable *prev1_var;
    nir_variable *strip_len_var;
+   nir_variable *stream_cur_var[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   nir_variable *stream_prev0_var[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   nir_variable *stream_prev1_var[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   nir_variable *stream_strip_len_var[PVR_VOLCANIC_XFB_MAX_STREAMS];
    nir_variable *emitted_verts_var;
    nir_def *prim_id;
    nir_def *invocation_id;
@@ -1293,6 +1317,9 @@ struct pvr_gs_body_rewrite_ctx {
    nir_def *draw_cmd_va;
    nir_def *overflow_va;
    nir_def *max_out_verts;
+   nir_def *stream_vbo_va[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   nir_def *stream_count_va[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   nir_def *stream_max_verts[PVR_VOLCANIC_XFB_MAX_STREAMS];
    enum mesa_prim output_prim;
    uint32_t max_vertices;
 };
@@ -1341,6 +1368,20 @@ nir_def *pvr_gs_fetch_vertex_index(nir_builder *b,
                                    nir_def *prim_restart,
                                    nir_def *index_count,
                                    nir_variable *valid_var);
+bool pvr_gs_setup_stream_xfb(const nir_shader *gs_nir,
+                              struct pvr_volcanic_pipeline *pipeline,
+                              struct pvr_gs_slot_table stream_tables[PVR_VOLCANIC_XFB_MAX_STREAMS]);
+void pvr_gs_copy_stream0_xfb_info(nir_shader *dst, const nir_shader *src);
+void pvr_gs_init_stream_vars(nir_builder *b,
+                             nir_function_impl *impl,
+                             const struct pvr_gs_slot_table *gs_out,
+                             struct pvr_gs_slot_table stream_tables[PVR_VOLCANIC_XFB_MAX_STREAMS],
+                             nir_def *params_va,
+                             uint32_t params_vbo_va_off,
+                             uint32_t params_max_verts_off,
+                             nir_def *draw_cmd_va,
+                             uint32_t draw_cmd_stream_count_off,
+                             struct pvr_gs_body_rewrite_ctx *gctx);
 nir_shader *pvr_gs_build_post_gs_vs(pco_ctx *ctx,
                                     const struct pvr_gs_slot_table *gs_out,
                                     const nir_shader *gs_nir,

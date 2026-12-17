@@ -181,6 +181,8 @@ VkResult pvr_srv_winsys_buffer_create(struct pvr_winsys *ws,
     * all the allocated memory.
     */
    alignment = MAX2(alignment, ws->page_size);
+   if (size == 0 || size > UINT64_MAX - alignment + 1)
+      return vk_error(NULL, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    size = ALIGN_POT(size, alignment);
 
    srv_bo = vk_zalloc(ws->alloc,

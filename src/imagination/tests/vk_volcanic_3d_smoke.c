@@ -1865,6 +1865,7 @@ int main(int argc, char **argv)
    VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb_feature = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
       .transformFeedback = VK_TRUE,
+      .geometryStreams = VK_TRUE,
    };
    VkPhysicalDeviceSynchronization2Features sync2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
