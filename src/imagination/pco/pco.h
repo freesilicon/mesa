@@ -119,6 +119,13 @@ void pco_print_binary(pco_shader *shader, FILE *fp, const char *when);
 
 #include "compiler/nir/nir_builder.h"
 
+nir_def *pco_tess_count(nir_builder *b,
+                        nir_def *outer,
+                        nir_def *inner,
+                        nir_def *domain,
+                        nir_def *spacing,
+                        nir_def *point_mode);
+
 typedef struct _pco_smp_params {
    nir_def *tex_state;
    nir_def *smp_state;

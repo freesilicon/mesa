@@ -468,7 +468,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    unsigned smp_binding;
    pco_unpack_desc(tex->sampler_index, &smp_desc_set, &smp_binding);
 
-   bool hw_array_support = false;
+   bool hw_array_support =
+      dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+      !PCO_DEBUG(VOLCANIC_ARRAY_TAO);
    bool hw_int_support =
       PCO_DEBUG(INT_SMP)
          ? PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)
@@ -666,10 +668,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    if (tex->is_array && tex->op != nir_texop_lod &&
        !(dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-         !PCO_DEBUG(VOLCANIC_ARRAY_TAO))) {
+         !PCO_DEBUG(VOLCANIC_ARRAY_TAO) && !hw_array_support)) {
       if (hw_array_support) {
-         params.array_index = int_array_index;
-         UNREACHABLE("Hardware support for array indexing not implemented");
+         params.array_index = float_array_index;
       } else {
          nir_def *array_index = int_array_index;
          assert(array_index);
@@ -782,11 +783,16 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
        * -> Clamp the comparator to the range 0.0 - 1.0 for unorm formats.
        */
 
-      nir_def *pck_info = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
-      nir_def *is_unorm = nir_ubitfield_extract_imm(b, pck_info, 8, 1);
-      is_unorm = nir_ine_imm(b, is_unorm, 0);
+      /* Volcanic stores hardware IMAGE_WORD2..3 in tex_meta rather than Rogue's
+       * PCO_IMAGE_META_PCK_INFO.
+       */
+      if (dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC) {
+         nir_def *pck_info = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
+         nir_def *is_unorm = nir_ubitfield_extract_imm(b, pck_info, 8, 1);
+         is_unorm = nir_ine_imm(b, is_unorm, 0);
 
-      comparator = nir_bcsel(b, is_unorm, nir_fsat(b, comparator), comparator);
+         comparator = nir_bcsel(b, is_unorm, nir_fsat(b, comparator), comparator);
+      }
 
       result = lower_tex_shadow(b, result, comparator, compare_op);
    }

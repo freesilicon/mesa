@@ -64,6 +64,8 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_schedule);
    PCO_PASS(_, shader, pco_pre_ra_legalize);
    PCO_PASS(_, shader, pco_ra);
+   if (shader->encode_status != PCO_ENCODE_STATUS_NOT_ENCODED)
+      return;
    PCO_PASS(_, shader, pco_post_ra_legalize);
    PCO_PASS(_, shader, pco_end);
    if (ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC)

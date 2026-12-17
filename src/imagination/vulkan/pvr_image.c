@@ -63,6 +63,10 @@ static void pvr_image_init_memlayout(struct pvr_device *device,
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       else if (device->pdevice->dev_info.ident.arch ==
                PVR_DEVICE_ARCH_VOLCANIC &&
+               !(image->vk.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+               !(image->vk.array_layers > 1U &&
+                 (image->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
+                                     VK_IMAGE_USAGE_STORAGE_BIT))) &&
                (image->vk.image_type == VK_IMAGE_TYPE_1D ||
                 image->vk.image_type == VK_IMAGE_TYPE_2D))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
@@ -257,10 +261,15 @@ static void pvr_image_setup_plane_layout(struct pvr_image *image,
     * requirement comes from.
     */
    if (image->vk.array_layers > 1) {
-      if (plane->has_explicit_layout && plane->explicit_array_pitch > 0)
+      if (plane->has_explicit_layout && plane->explicit_array_pitch > 0) {
          plane->layer_size = plane->explicit_array_pitch;
-      else
+      } else if (device->pdevice->dev_info.ident.arch ==
+                 PVR_DEVICE_ARCH_VOLCANIC) {
+         /* Volcanic TPU aligns cube faces and array layers to 256 bytes. */
+         plane->layer_size = align64(plane->layer_size, 256U);
+      } else {
          plane->layer_size = align64(plane->layer_size, image->alignment);
+      }
    }
 
    plane->size = plane->layer_size * image->vk.array_layers;

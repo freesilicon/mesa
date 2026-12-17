@@ -285,7 +285,7 @@ static void pvr_physical_device_get_supported_features(
       .imageCubeArray = true,
       .independentBlend = true,
       .geometryShader = is_volcanic,
-      .tessellationShader = false,
+      .tessellationShader = is_volcanic,
       .sampleRateShading = true,
       .dualSrcBlend = is_volcanic,
       .logicOp = true,
@@ -461,10 +461,10 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state2 */
       .extendedDynamicState2 = true,
       .extendedDynamicState2LogicOp = false,
-      .extendedDynamicState2PatchControlPoints = false,
+      .extendedDynamicState2PatchControlPoints = is_volcanic,
 
       /* VK_EXT_extended_dynamic_state3 */
-      .extendedDynamicState3TessellationDomainOrigin = false,
+      .extendedDynamicState3TessellationDomainOrigin = is_volcanic,
       .extendedDynamicState3DepthClampEnable = is_volcanic,
       .extendedDynamicState3PolygonMode = is_volcanic,
       .extendedDynamicState3RasterizationSamples = !is_volcanic,
@@ -734,6 +734,9 @@ static bool pvr_physical_device_get_properties(
    const uint32_t line_sub_pixel_precision_bits =
       PVR_HAS_FEATURE(dev_info, simple_internal_parameter_format) ? 4U : 8U;
 
+   const bool is_volcanic =
+      dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+
    *properties = (struct vk_properties){
       /* Vulkan 1.0 */
       .apiVersion = get_api_version(dev_info),
@@ -786,14 +789,14 @@ static bool pvr_physical_device_get_properties(
 
       /* Tessellation Limits */
       /* Requires tessellationShader */
-      .maxTessellationGenerationLevel = 0U,
-      .maxTessellationPatchSize = 0U,
-      .maxTessellationControlPerVertexInputComponents = 0U,
-      .maxTessellationControlPerVertexOutputComponents = 0U,
-      .maxTessellationControlPerPatchOutputComponents = 0U,
-      .maxTessellationControlTotalOutputComponents = 0U,
-      .maxTessellationEvaluationInputComponents = 0U,
-      .maxTessellationEvaluationOutputComponents = 0U,
+      .maxTessellationGenerationLevel = is_volcanic ? 64U : 0U,
+      .maxTessellationPatchSize = is_volcanic ? 32U : 0U,
+      .maxTessellationControlPerVertexInputComponents = is_volcanic ? 64U : 0U,
+      .maxTessellationControlPerVertexOutputComponents = is_volcanic ? 64U : 0U,
+      .maxTessellationControlPerPatchOutputComponents = is_volcanic ? 120U : 0U,
+      .maxTessellationControlTotalOutputComponents = is_volcanic ? 2048U : 0U,
+      .maxTessellationEvaluationInputComponents = is_volcanic ? 64U : 0U,
+      .maxTessellationEvaluationOutputComponents = is_volcanic ? 64U : 0U,
 
       /* Geometry Shader Limits */
       /* Requires geometryShader */

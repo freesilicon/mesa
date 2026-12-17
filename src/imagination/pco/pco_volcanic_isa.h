@@ -126,6 +126,7 @@ enum pco_volcanic_sr {
    PCO_VOLCANIC_SR_CENTROID_X = 34,
    PCO_VOLCANIC_SR_PIX_Y = 35,
    PCO_VOLCANIC_SR_CENTROID_Y = 36,
+   PCO_VOLCANIC_SR_RENDER_TGT_ID = 37,
    PCO_VOLCANIC_SR_TILE_LD4 = 38,
    PCO_VOLCANIC_SR_TILE_ST4 = 42,
    PCO_VOLCANIC_SR_TIMER_LO = 46,
@@ -535,7 +536,7 @@ struct pco_volcanic_itr {
    struct pco_volcanic_reg fsc;         /* SH or NONE */
 };
 
-/* ---- ISA_SMP (0x3e, SMP2D, always 3 dwords) ---- */
+/* ---- ISA_SMP (0x3e, always 3 dwords) ---- */
 
 struct pco_volcanic_smp {
    enum pco_volcanic_cc cc;
@@ -552,6 +553,7 @@ struct pco_volcanic_smp {
    bool proj;         /* W2[14]: true for projective coordinate divide (u/q, v/q) */
    bool pplod;        /* W2[12]: true for per-pixel LOD appended after (u, v) */
    bool wrt;          /* W1[3]: true for image write (smp.wrt) */
+   bool array;        /* W2[1]: true for arrayed texture lookup */
    struct pco_volcanic_reg img_base; /* SH (4..512 aligned conceptually) */
    struct pco_volcanic_reg smp_base; /* SH */
    struct pco_volcanic_reg coord;    /* TEMP/VI */

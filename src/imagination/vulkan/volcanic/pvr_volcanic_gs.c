@@ -31,23 +31,7 @@
 #include <stddef.h>
 #include <string.h>
 
-#define PVR_GS_MAX_SLOTS 40U
-
-struct pvr_gs_slot_info {
-   gl_varying_slot location;
-   uint8_t comps;
-   uint8_t offset_dw;
-   enum glsl_base_type base_type;
-   enum glsl_interp_mode interp;
-};
-
-struct pvr_gs_slot_table {
-   struct pvr_gs_slot_info slots[PVR_GS_MAX_SLOTS];
-   uint32_t count;
-   uint32_t total_dwords;
-};
-
-static uint32_t
+uint32_t
 pvr_gs_input_prim_verts(enum mesa_prim prim)
 {
    switch (prim) {
@@ -66,7 +50,7 @@ pvr_gs_input_prim_verts(enum mesa_prim prim)
    }
 }
 
-static bool
+bool
 pvr_gs_output_prim_info(enum mesa_prim prim,
                         VkPrimitiveTopology *topo_out,
                         uint32_t *verts_per_prim_out)
@@ -89,7 +73,7 @@ pvr_gs_output_prim_info(enum mesa_prim prim,
    }
 }
 
-static const struct pvr_gs_slot_info *
+const struct pvr_gs_slot_info *
 pvr_gs_find_slot(const struct pvr_gs_slot_table *tbl, gl_varying_slot loc)
 {
    for (uint32_t i = 0U; i < tbl->count; i++) {
@@ -99,7 +83,7 @@ pvr_gs_find_slot(const struct pvr_gs_slot_table *tbl, gl_varying_slot loc)
    return NULL;
 }
 
-static void
+void
 pvr_gs_add_slot(struct pvr_gs_slot_table *tbl,
                 gl_varying_slot loc,
                 uint8_t comps,
@@ -124,18 +108,28 @@ pvr_gs_add_slot(struct pvr_gs_slot_table *tbl,
    };
 }
 
-static void
+void
 pvr_gs_finalize_slot_table(struct pvr_gs_slot_table *tbl)
 {
+   for (uint32_t i = 0U; i < tbl->count; i++) {
+      for (uint32_t j = i + 1U; j < tbl->count; j++) {
+         if (tbl->slots[j].location < tbl->slots[i].location) {
+            struct pvr_gs_slot_info tmp = tbl->slots[i];
+            tbl->slots[i] = tbl->slots[j];
+            tbl->slots[j] = tmp;
+         }
+      }
+   }
+
    uint32_t off = 0U;
    for (uint32_t i = 0U; i < tbl->count; i++) {
-      tbl->slots[i].offset_dw = (uint8_t)off;
+      tbl->slots[i].offset_dw = (uint16_t)off;
       off += tbl->slots[i].comps;
    }
    tbl->total_dwords = MAX2(off, 4U);
 }
 
-static void
+void
 pvr_gs_collect_intrinsics(nir_function_impl *impl, struct util_dynarray *out)
 {
    nir_foreach_block (block, impl) {
@@ -149,33 +143,131 @@ pvr_gs_collect_intrinsics(nir_function_impl *impl, struct util_dynarray *out)
 }
 
 static void
-pvr_gs_collect_vs_to_gs_slots(const nir_shader *gs_nir,
-                              struct pvr_gs_slot_table *tbl)
+pvr_gs_add_type_slots(struct pvr_gs_slot_table *tbl,
+                      const struct glsl_type *type,
+                      gl_varying_slot base_loc,
+                      uint8_t location_frac,
+                      enum glsl_interp_mode interp,
+                      bool align_vec4)
+{
+   if (base_loc == VARYING_SLOT_PRIMITIVE_ID ||
+       base_loc == VARYING_SLOT_TESS_LEVEL_OUTER ||
+       base_loc == VARYING_SLOT_TESS_LEVEL_INNER)
+      return;
+
+   if (glsl_type_is_struct_or_ifc(type)) {
+      gl_varying_slot cur_loc = base_loc;
+      const unsigned nfields = glsl_get_length(type);
+      for (unsigned f = 0U; f < nfields; f++) {
+         const struct glsl_struct_field *field = glsl_get_struct_field_data(type, f);
+         const gl_varying_slot f_loc =
+            field->location >= 0 ? (gl_varying_slot)field->location : cur_loc;
+         const uint8_t f_frac =
+            field->component >= 0 ? (uint8_t)field->component : 0U;
+         pvr_gs_add_type_slots(tbl, field->type, f_loc, f_frac, interp, true);
+         cur_loc = f_loc + glsl_count_attribute_slots(field->type, false);
+      }
+      return;
+   }
+
+   if (glsl_type_is_array(type) &&
+       glsl_type_is_struct_or_ifc(glsl_without_array(type))) {
+      const struct glsl_type *elem = glsl_get_array_element(type);
+      const unsigned elem_slots = MAX2(glsl_count_attribute_slots(elem, false), 1U);
+      const unsigned arr_len = glsl_get_length(type);
+      for (unsigned a = 0U; a < arr_len; a++) {
+         pvr_gs_add_type_slots(tbl, elem, base_loc + a * elem_slots,
+                               location_frac, interp, true);
+      }
+      return;
+   }
+
+   const struct glsl_type *leaf = glsl_without_array(type);
+   enum glsl_base_type btype = glsl_get_base_type(leaf);
+   if (btype == GLSL_TYPE_INT64)
+      btype = GLSL_TYPE_INT;
+   else if (btype == GLSL_TYPE_UINT64)
+      btype = GLSL_TYPE_UINT;
+   else if (btype != GLSL_TYPE_INT && btype != GLSL_TYPE_UINT)
+      btype = GLSL_TYPE_FLOAT;
+
+   unsigned num_slots = glsl_count_attribute_slots(type, false);
+   if (num_slots <= 1U) {
+      unsigned elem_comps = MAX2(glsl_get_components(leaf), 1U);
+      if (glsl_type_is_64bit(leaf))
+         elem_comps *= 2U;
+      if (align_vec4 && base_loc >= VARYING_SLOT_VAR0)
+         elem_comps = 4U;
+      const uint8_t comps = (uint8_t)CLAMP(location_frac + elem_comps, 1U, 4U);
+      pvr_gs_add_slot(tbl, base_loc, comps, btype, interp);
+   } else {
+      for (unsigned s = 0U; s < num_slots; s++) {
+         pvr_gs_add_slot(tbl, base_loc + s, 4U, btype, interp);
+      }
+   }
+}
+
+void
+pvr_gs_add_var_slots(struct pvr_gs_slot_table *tbl,
+                     const nir_variable *var,
+                     bool arrayed_io)
+{
+   const struct glsl_type *elem_type = var->type;
+   if (arrayed_io && glsl_type_is_array(elem_type))
+      elem_type = glsl_get_array_element(elem_type);
+   pvr_gs_add_type_slots(tbl, elem_type, var->data.location,
+                         var->data.location_frac, var->data.interpolation,
+                         false);
+}
+
+void
+pvr_gs_collect_slots_from_shader_inputs(const nir_shader *nir,
+                                        struct pvr_gs_slot_table *tbl,
+                                        bool include_pos_fallback,
+                                        bool skip_patch)
 {
    memset(tbl, 0, sizeof(*tbl));
-   nir_foreach_shader_in_variable (var, gs_nir) {
-      const struct glsl_type *elem_type = var->type;
-      if (glsl_type_is_array(elem_type))
-         elem_type = glsl_get_array_element(elem_type);
-      if (var->data.location == VARYING_SLOT_PRIMITIVE_ID)
+   nir_foreach_shader_in_variable (var, nir) {
+      if (skip_patch && var->data.patch)
          continue;
-      if (glsl_type_is_struct_or_ifc(elem_type))
+      if (var->data.location == VARYING_SLOT_PRIMITIVE_ID ||
+          var->data.location == VARYING_SLOT_TESS_LEVEL_OUTER ||
+          var->data.location == VARYING_SLOT_TESS_LEVEL_INNER)
          continue;
-      const uint8_t comps = (uint8_t)CLAMP(
-         var->data.location_frac + glsl_get_components(elem_type), 1U, 4U);
-      enum glsl_base_type btype = glsl_get_base_type(elem_type);
-      if (btype != GLSL_TYPE_INT && btype != GLSL_TYPE_UINT)
-         btype = GLSL_TYPE_FLOAT;
-      pvr_gs_add_slot(tbl, var->data.location, comps, btype,
-                      var->data.interpolation);
+      pvr_gs_add_var_slots(tbl, var, nir_is_arrayed_io(var, nir->info.stage));
    }
-   /* Ensure gl_Position is always present if the GS reads it via per-vertex IO. */
-   if (gs_nir->info.inputs_read & VARYING_BIT_POS)
+   if (include_pos_fallback && (nir->info.inputs_read & VARYING_BIT_POS))
       pvr_gs_add_slot(tbl, VARYING_SLOT_POS, 4U, GLSL_TYPE_FLOAT, INTERP_MODE_NONE);
    pvr_gs_finalize_slot_table(tbl);
 }
 
-static unsigned
+void
+pvr_gs_collect_slots_from_shader_outputs(const nir_shader *nir,
+                                         struct pvr_gs_slot_table *tbl,
+                                         bool skip_patch)
+{
+   memset(tbl, 0, sizeof(*tbl));
+   nir_foreach_shader_out_variable (var, nir) {
+      if (skip_patch && var->data.patch)
+         continue;
+      if (var->data.location == VARYING_SLOT_TESS_LEVEL_OUTER ||
+          var->data.location == VARYING_SLOT_TESS_LEVEL_INNER)
+         continue;
+      pvr_gs_add_var_slots(tbl, var, nir_is_arrayed_io(var, nir->info.stage));
+   }
+   if (nir->info.outputs_written & VARYING_BIT_POS)
+      pvr_gs_add_slot(tbl, VARYING_SLOT_POS, 4U, GLSL_TYPE_FLOAT, INTERP_MODE_NONE);
+   pvr_gs_finalize_slot_table(tbl);
+}
+
+static void
+pvr_gs_collect_vs_to_gs_slots(const nir_shader *gs_nir,
+                              struct pvr_gs_slot_table *tbl)
+{
+   pvr_gs_collect_slots_from_shader_inputs(gs_nir, tbl, true, false);
+}
+
+unsigned
 pvr_gs_type_size_vec4(const struct glsl_type *type, bool bindless)
 {
    (void)bindless;
@@ -219,54 +311,41 @@ pvr_gs_collect_gs_out_slots(const nir_shader *gs_nir,
    pvr_gs_finalize_slot_table(tbl);
 }
 
-static nir_def *
+nir_def *
 pvr_gs_addr_add(nir_builder *b, nir_def *base_va, nir_def *byte_off)
 {
    return nir_build_addr_iadd(b, base_va, nir_address_format_2x32bit_global,
                               nir_var_mem_global, byte_off);
 }
 
-static nir_def *
+nir_def *
 pvr_gs_addr_add_imm(nir_builder *b, nir_def *base_va, uint32_t byte_off)
 {
    return byte_off ? pvr_gs_addr_add(b, base_va, nir_imm_int(b, byte_off))
                    : base_va;
 }
 
-static nir_def *
+nir_def *
 pvr_gs_load_u32(nir_builder *b, nir_def *base_va, uint32_t byte_off)
 {
    return nir_load_global_2x32(b, 1, 32, pvr_gs_addr_add_imm(b, base_va, byte_off),
                                .align_mul = 4);
 }
 
-static nir_def *
+nir_def *
 pvr_gs_load_u64(nir_builder *b, nir_def *base_va, uint32_t byte_off)
 {
    return nir_load_global_2x32(b, 2, 32, pvr_gs_addr_add_imm(b, base_va, byte_off),
                                .align_mul = 4);
 }
 
-static nir_def *
+nir_def *
 pvr_gs_load_va_preamble(nir_builder *b, uint32_t sh_start)
 {
    return nir_load_preamble(b, 2, 32, .base = sh_start);
 }
 
-struct pvr_gs_vs_rewrite_ctx {
-   const struct pvr_volcanic_pipeline *pipeline;
-   const struct pvr_gs_slot_table *vs_to_gs;
-   nir_variable *vs_out_var;
-   nir_def *params_va;
-   nir_def *v_idx;
-   nir_def *base_v;
-   nir_def *inst_idx;
-   nir_def *first_inst;
-   nir_def *draw_id;
-   nir_def *k_idx;
-};
-
-static bool
+bool
 pvr_gs_rewrite_vs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct pvr_gs_vs_rewrite_ctx *ctx = data;
@@ -331,8 +410,11 @@ pvr_gs_rewrite_vs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *da
          return true;
       }
 
+      const uint32_t base_vbos_off = ctx->vbos_param_off
+         ? ctx->vbos_param_off
+         : (uint32_t)offsetof(struct pvr_volcanic_gs_params, vbos);
       const uint32_t vbo_off =
-         (uint32_t)offsetof(struct pvr_volcanic_gs_params, vbos) +
+         base_vbos_off +
          binding * (uint32_t)sizeof(struct pvr_volcanic_gs_vbo_desc);
       nir_def *vbo_addr = pvr_gs_load_u64(b, ctx->params_va, vbo_off);
       nir_def *vbo_stride = pvr_gs_load_u32(b, ctx->params_va, vbo_off + 8U);
@@ -380,17 +462,29 @@ pvr_gs_rewrite_vs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *da
          const unsigned comp = nir_intrinsic_component(intr);
          const unsigned wmask = nir_intrinsic_write_mask(intr);
          nir_def *src = intr->src[0].ssa;
-         nir_deref_instr *base_deref = nir_build_deref_var(b, ctx->vs_out_var);
+         nir_def *io_off = nir_get_io_offset_src(intr)->ssa;
+         nir_def *slot_dw = nir_iadd_imm(b, nir_imul_imm(b, io_off, 4U),
+                                         slot->offset_dw + comp);
          nir_def *vtx_base = nir_imul_imm(b, ctx->k_idx, ctx->vs_to_gs->total_dwords);
          u_foreach_bit (c, wmask) {
-            if (comp + c >= slot->comps)
+            if (nir_src_is_const(*nir_get_io_offset_src(intr)) &&
+                nir_src_as_uint(*nir_get_io_offset_src(intr)) == 0U &&
+                comp + c >= slot->comps)
                continue;
-            nir_def *idx = nir_iadd_imm(b, vtx_base, slot->offset_dw + comp + c);
-            nir_deref_instr *elem = nir_build_deref_array(b, base_deref, idx);
+            nir_def *idx = nir_iadd_imm(b, nir_iadd(b, vtx_base, slot_dw), c);
             nir_def *val = nir_channel(b, src, c);
             if (val->bit_size != 32)
                val = nir_u2u32(b, val);
-            nir_store_deref(b, elem, val, 1);
+            if (ctx->vs_out_global_va) {
+               nir_def *addr = pvr_gs_addr_add(b, ctx->vs_out_global_va,
+                                               nir_ishl_imm(b, idx, 2U));
+               nir_store_global_2x32(b, val, addr, .write_mask = 1,
+                                     .access = ACCESS_COHERENT, .align_mul = 4);
+            } else {
+               nir_deref_instr *base_deref = nir_build_deref_var(b, ctx->vs_out_var);
+               nir_deref_instr *elem = nir_build_deref_array(b, base_deref, idx);
+               nir_store_deref(b, elem, val, 1);
+            }
          }
       }
       nir_instr_remove(&intr->instr);
@@ -401,24 +495,6 @@ pvr_gs_rewrite_vs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *da
       return false;
    }
 }
-
-struct pvr_gs_body_rewrite_ctx {
-   const struct pvr_gs_slot_table *vs_to_gs;
-   const struct pvr_gs_slot_table *gs_out;
-   nir_variable *vs_out_var;
-   nir_variable *cur_out_var;
-   nir_variable *prev0_var;
-   nir_variable *prev1_var;
-   nir_variable *strip_len_var;
-   nir_variable *emitted_verts_var;
-   nir_def *prim_id;
-   nir_def *invocation_id;
-   nir_def *out_vbo_va;
-   nir_def *draw_cmd_va;
-   nir_def *max_out_verts;
-   enum mesa_prim output_prim;
-   uint32_t max_vertices;
-};
 
 static void
 pvr_gs_emit_store_vertex(nir_builder *b,
@@ -453,7 +529,7 @@ pvr_gs_copy_vertex_var(nir_builder *b,
    }
 }
 
-static bool
+bool
 pvr_gs_rewrite_gs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct pvr_gs_body_rewrite_ctx *ctx = data;
@@ -477,15 +553,22 @@ pvr_gs_rewrite_gs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *da
          return true;
       }
       nir_def *vtx_idx = intr->src[0].ssa;
+      nir_def *io_off = nir_get_io_offset_src(intr)->ssa;
       nir_def *vtx_base = nir_imul_imm(b, vtx_idx, ctx->vs_to_gs->total_dwords);
+      nir_def *slot_dw = nir_iadd_imm(b, nir_imul_imm(b, io_off, 4U), slot->offset_dw + comp);
       nir_deref_instr *base_deref = nir_build_deref_var(b, ctx->vs_out_var);
       nir_def *chans[4] = { NULL };
       for (unsigned c = 0U; c < ncomps; c++) {
-         if (comp + c < slot->comps) {
-            nir_def *idx = nir_iadd_imm(b, vtx_base, slot->offset_dw + comp + c);
-            chans[c] = nir_load_deref(b, nir_build_deref_array(b, base_deref, idx));
-         } else {
+         if (nir_src_is_const(*nir_get_io_offset_src(intr)) &&
+             nir_src_as_uint(*nir_get_io_offset_src(intr)) == 0U &&
+             comp + c >= slot->comps) {
             chans[c] = nir_imm_int(b, 0);
+         } else {
+            nir_def *idx = nir_iadd_imm(b, nir_iadd(b, vtx_base, slot_dw), c);
+            nir_def *val = nir_load_deref(b, nir_build_deref_array(b, base_deref, idx));
+            if (intr->def.bit_size == 16U)
+               val = nir_u2u16(b, val);
+            chans[c] = val;
          }
       }
       nir_def_replace(&intr->def, nir_vec(b, chans, ncomps));
@@ -499,12 +582,16 @@ pvr_gs_rewrite_gs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *da
          const unsigned comp = nir_intrinsic_component(intr);
          const unsigned wmask = nir_intrinsic_write_mask(intr);
          nir_def *src = intr->src[0].ssa;
+         nir_def *io_off = nir_get_io_offset_src(intr)->ssa;
+         nir_def *slot_dw = nir_iadd_imm(b, nir_imul_imm(b, io_off, 4U), slot->offset_dw + comp);
          nir_deref_instr *base_deref = nir_build_deref_var(b, ctx->cur_out_var);
          u_foreach_bit (c, wmask) {
-            if (comp + c >= slot->comps)
+            if (nir_src_is_const(*nir_get_io_offset_src(intr)) &&
+                nir_src_as_uint(*nir_get_io_offset_src(intr)) == 0U &&
+                comp + c >= slot->comps)
                continue;
             nir_deref_instr *elem =
-               nir_build_deref_array_imm(b, base_deref, slot->offset_dw + comp + c);
+               nir_build_deref_array(b, base_deref, nir_iadd_imm(b, slot_dw, c));
             nir_def *val = nir_channel(b, src, c);
             if (val->bit_size != 32)
                val = nir_u2u32(b, val);
@@ -540,6 +627,12 @@ pvr_gs_rewrite_gs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *da
                                                 .atomic_op = nir_atomic_op_iadd);
          nir_push_if(b, nir_ult(b, base, ctx->max_out_verts));
          pvr_gs_emit_store_vertex(b, ctx->cur_out_var, ctx->out_vbo_va, base, out_dw);
+         if (ctx->overflow_va) {
+            nir_push_else(b, NULL);
+            nir_store_global_2x32(b, nir_imm_int(b, 1), ctx->overflow_va,
+                                  .write_mask = 1, .access = ACCESS_COHERENT,
+                                  .align_mul = 4);
+         }
          nir_pop_if(b, NULL);
       } else if (ctx->output_prim == MESA_PRIM_LINE_STRIP) {
          nir_def *slen = nir_load_var(b, ctx->strip_len_var);
@@ -550,6 +643,12 @@ pvr_gs_rewrite_gs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *da
          pvr_gs_emit_store_vertex(b, ctx->prev0_var, ctx->out_vbo_va, base, out_dw);
          pvr_gs_emit_store_vertex(b, ctx->cur_out_var, ctx->out_vbo_va,
                                   nir_iadd_imm(b, base, 1U), out_dw);
+         if (ctx->overflow_va) {
+            nir_push_else(b, NULL);
+            nir_store_global_2x32(b, nir_imm_int(b, 1), ctx->overflow_va,
+                                  .write_mask = 1, .access = ACCESS_COHERENT,
+                                  .align_mul = 4);
+         }
          nir_pop_if(b, NULL);
          nir_pop_if(b, NULL);
          pvr_gs_copy_vertex_var(b, ctx->prev0_var, ctx->cur_out_var, out_dw);
@@ -573,6 +672,12 @@ pvr_gs_rewrite_gs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *da
          nir_pop_if(b, NULL);
          pvr_gs_emit_store_vertex(b, ctx->cur_out_var, ctx->out_vbo_va,
                                   nir_iadd_imm(b, base, 2U), out_dw);
+         if (ctx->overflow_va) {
+            nir_push_else(b, NULL);
+            nir_store_global_2x32(b, nir_imm_int(b, 1), ctx->overflow_va,
+                                  .write_mask = 1, .access = ACCESS_COHERENT,
+                                  .align_mul = 4);
+         }
          nir_pop_if(b, NULL);
          nir_pop_if(b, NULL);
          pvr_gs_copy_vertex_var(b, ctx->prev0_var, ctx->prev1_var, out_dw);
@@ -644,7 +749,7 @@ pvr_gs_compute_prim_vertex_indices(nir_builder *b,
    }
 }
 
-static nir_def *
+nir_def *
 pvr_gs_fetch_vertex_index(nir_builder *b,
                           nir_def *raw_idx,
                           nir_def *first_v,
@@ -720,7 +825,7 @@ pvr_gs_fetch_vertex_index(nir_builder *b,
    return nir_load_var(b, res_var);
 }
 
-static nir_shader *
+nir_shader *
 pvr_gs_build_post_gs_vs(pco_ctx *ctx,
                         const struct pvr_gs_slot_table *gs_out,
                         const nir_shader *gs_nir,
@@ -1064,8 +1169,10 @@ pvr_volcanic_build_gs_shaders(struct pvr_device *device,
          .shareds = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
       },
    };
-   VkResult res = pvr_volcanic_compile_compute_nir(
-      device, pipeline->layout, b.shader, cs_data,
+   VkResult res = pvr_volcanic_compile_compute_nir_ex(
+      device, pipeline->layout,
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT,
+      b.shader, cs_data,
       PVR_VOLCANIC_GS_PARAMS_SH_START, 2U, allocator, mem_ctx,
       &pipeline->graphics.gs_cs_pipeline);
    if (res != VK_SUCCESS)
@@ -1090,8 +1197,8 @@ pvr_volcanic_build_gs_shaders(struct pvr_device *device,
    memset(post_gs_vs_data_out, 0, sizeof(*post_gs_vs_data_out));
    post_gs_vs_data_out->common.robust_buffer_access = gs_robust;
    post_gs_vs_data_out->common.preamble = (pco_range){
-      .start = vs_out_va_sh_start,
-      .count = 2U,
+      .start = 0U,
+      .count = vs_out_va_sh_start + 2U,
    };
    post_gs_vs_data_out->common.shareds = vs_out_va_sh_start + 2U;
    *post_gs_vs_out = post_vs;

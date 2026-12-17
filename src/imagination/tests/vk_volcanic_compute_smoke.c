@@ -127,6 +127,8 @@ static const uint32_t volcanic_comp_fma32_spv[257] = {
    0x0003003eu, 0x00000024u, 0x00000023u, 0x000100fdu, 0x00010038u,
 };
 
+#include "vk_volcanic_compute_spill_spv.h"
+
 #define CHECK_VK(call)                                                      \
    do {                                                                     \
       VkResult _r = (call);                                                 \
@@ -150,12 +152,61 @@ static const uint32_t volcanic_comp_fma32_spv[257] = {
       return 1;                                                          \
    }
 
+enum smoke_kernel_kind {
+   SMOKE_KERNEL_IADD_SG = 0,
+   SMOKE_KERNEL_FMA32,
+   SMOKE_KERNEL_SPILL,
+};
+
 struct smoke_kernel {
    const char *name;
    const uint32_t *spv;
    size_t spv_bytes;
-   bool is_float_fma;
+   enum smoke_kernel_kind kind;
 };
+
+static uint32_t compute_spill_expected(uint32_t gid)
+{
+   uint32_t x = gid + 1U;
+   uint32_t a = x;
+   uint32_t b = x ^ 0x9e3779b9U;
+   uint32_t c = x + 0x7f4a7c15U;
+   uint32_t d = (x << 5U) ^ (x >> 3U);
+   uint32_t v[76][4];
+   for (unsigned i = 0; i < 76U; i++) {
+      a = a * 1664525U + 1013904223U;
+      b = b * 22695477U + 1U;
+      c = c * 69069U + 5U;
+      d = d * 1103515245U + 12345U;
+      v[i][0] = a;
+      v[i][1] = b;
+      v[i][2] = c;
+      v[i][3] = d;
+   }
+   uint32_t acc[4];
+   if ((x & 1U) != 0U) {
+      acc[0] = a + 7U;
+      acc[1] = b ^ 0x55U;
+      acc[2] = c + 11U;
+      acc[3] = d ^ 0x33U;
+   } else {
+      acc[0] = a ^ 0x99U;
+      acc[1] = b + 13U;
+      acc[2] = c ^ 0x77U;
+      acc[3] = d + 19U;
+   }
+   for (unsigned i = 76U; i-- > 0U;) {
+      acc[0] += v[i][3];
+      acc[1] += v[i][2];
+      acc[2] += v[i][1];
+      acc[3] += v[i][0];
+   }
+   uint32_t packed = (acc[0] & 0xffU) |
+                     ((acc[1] & 0xffU) << 8U) |
+                     ((acc[2] & 0xffU) << 16U) |
+                     (((acc[3] >> 8U) & 0xffU) << 24U);
+   return acc[0] ^ acc[1] ^ acc[2] ^ acc[3] ^ packed;
+}
 
 int main(int argc, char **argv)
 {
@@ -180,7 +231,7 @@ int main(int argc, char **argv)
             workgroups = 1U;
       } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
          printf("Usage: %s [--icd <libvulkan_powervr_mesa.so>] "
-                "[--shader all|iadd|fma] [--workgroups N] "
+                "[--shader all|iadd|fma|spill] [--workgroups N] "
                 "[--require-binary] [--verify-output]\n",
                 argv[0]);
          return 0;
@@ -504,13 +555,19 @@ int main(int argc, char **argv)
          .name = "iadd_sg",
          .spv = volcanic_comp_iadd_sg_spv,
          .spv_bytes = sizeof(volcanic_comp_iadd_sg_spv),
-         .is_float_fma = false,
+         .kind = SMOKE_KERNEL_IADD_SG,
       },
       {
          .name = "fma32",
          .spv = volcanic_comp_fma32_spv,
          .spv_bytes = sizeof(volcanic_comp_fma32_spv),
-         .is_float_fma = true,
+         .kind = SMOKE_KERNEL_FMA32,
+      },
+      {
+         .name = "spill_vec4_phi",
+         .spv = volcanic_comp_spill_spv,
+         .spv_bytes = sizeof(volcanic_comp_spill_spv),
+         .kind = SMOKE_KERNEL_SPILL,
       },
    };
 
@@ -519,8 +576,9 @@ int main(int argc, char **argv)
 
    for (size_t k = 0; k < sizeof(kernels) / sizeof(kernels[0]); k++) {
       if (strcmp(shader_sel, "all") != 0 &&
-          ((strcmp(shader_sel, "iadd") == 0 && kernels[k].is_float_fma) ||
-           (strcmp(shader_sel, "fma") == 0 && !kernels[k].is_float_fma))) {
+          ((strcmp(shader_sel, "iadd") == 0 && kernels[k].kind != SMOKE_KERNEL_IADD_SG) ||
+           (strcmp(shader_sel, "fma") == 0 && kernels[k].kind != SMOKE_KERNEL_FMA32) ||
+           (strcmp(shader_sel, "spill") == 0 && kernels[k].kind != SMOKE_KERNEL_SPILL))) {
          continue;
       }
 
@@ -529,10 +587,14 @@ int main(int argc, char **argv)
       const uint32_t buf_elems = (uint32_t)(buf_size / sizeof(uint32_t));
       void *mapped = NULL;
       CHECK_VK(p_vkMapMemory(device, buf_mem, 0, buf_size, 0, &mapped));
-      if (kernels[k].is_float_fma) {
+      if (kernels[k].kind == SMOKE_KERNEL_FMA32) {
          float *f_buf = (float *)mapped;
          for (uint32_t i = 0; i < buf_elems; i++)
             f_buf[i] = (float)i;
+      } else if (kernels[k].kind == SMOKE_KERNEL_SPILL) {
+         uint32_t *u_buf = (uint32_t *)mapped;
+         for (uint32_t i = 0; i < buf_elems; i++)
+            u_buf[i] = i + 1U;
       } else {
          uint32_t *u_buf = (uint32_t *)mapped;
          for (uint32_t i = 0; i < buf_elems; i++)
@@ -641,12 +703,19 @@ int main(int argc, char **argv)
                       usc_binary_bytes,
                       usc_binary_bytes / 4U);
                const uint32_t *dw = (const uint32_t *)bin;
-               for (size_t w = 0; w < usc_binary_bytes / 4U; w++) {
+               size_t dump_words = usc_binary_bytes / 4U;
+               if (dump_words > 256U)
+                  dump_words = 64U;
+               for (size_t w = 0; w < dump_words; w++) {
                   if ((w % 8U) == 0U)
                      printf("  [%04zx]:", w * 4U);
                   printf(" %08x", dw[w]);
-                  if (((w + 1U) % 8U) == 0U || w + 1U == usc_binary_bytes / 4U)
+                  if (((w + 1U) % 8U) == 0U || w + 1U == dump_words)
                      printf("\n");
+               }
+               if (usc_binary_bytes / 4U > 256U) {
+                  printf("  ... (%zu more dwords omitted)\n",
+                         usc_binary_bytes / 4U - dump_words);
                }
                free(bin);
             }
@@ -691,7 +760,7 @@ int main(int argc, char **argv)
              workgroups);
 
       CHECK_VK(p_vkMapMemory(device, buf_mem, 0, buf_size, 0, &mapped));
-      if (kernels[k].is_float_fma) {
+      if (kernels[k].kind == SMOKE_KERNEL_FMA32) {
          const float *f_buf = (const float *)mapped;
          printf("Output SSBO[0..7] (float):");
          for (uint32_t i = 0; i < 8U && i < elem_count; i++)
@@ -760,7 +829,9 @@ int main(int argc, char **argv)
          if (verify_output) {
             uint32_t mismatches = 0U;
             for (uint32_t i = 0; i < elem_count; i++) {
-               uint32_t expected = i + 1U;
+               uint32_t expected = kernels[k].kind == SMOKE_KERNEL_SPILL
+                                      ? compute_spill_expected(i)
+                                      : i + 1U;
                if (u_buf[i] != expected) {
                   if (mismatches < 8U) {
                      fprintf(stderr,
@@ -775,7 +846,8 @@ int main(int argc, char **argv)
             if (mismatches > 0U) {
                uint32_t first_mod = buf_elems;
                for (uint32_t i = 0; i < buf_elems; i++) {
-                  if (u_buf[i] != 0xdeadbeefU) {
+                  uint32_t init = kernels[k].kind == SMOKE_KERNEL_SPILL ? (i + 1U) : 0xdeadbeefU;
+                  if (u_buf[i] != init) {
                      first_mod = i;
                      break;
                   }

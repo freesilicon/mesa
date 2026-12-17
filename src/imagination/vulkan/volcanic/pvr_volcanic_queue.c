@@ -1230,7 +1230,7 @@ static void pvr_volcanic_clear_geom_wait_sync(struct pvr_device *device,
    }
 }
 
-static VkResult pvr_volcanic_submit_compute_sub_cmd(
+VkResult pvr_volcanic_submit_compute_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
    struct pvr_volcanic_sub_cmd *sub_cmd)
@@ -1581,7 +1581,7 @@ static VkResult pvr_volcanic_process_event_sub_cmd(
 static uint64_t
 pvr_volcanic_get_max_abs_timeout_ns(void);
 
-static VkResult
+VkResult
 pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue);
 
 static VkResult
@@ -2839,7 +2839,7 @@ pvr_volcanic_get_max_abs_timeout_ns(void)
       pvr_volcanic_max_timeout_ms * 1000000ULL);
 }
 
-static VkResult
+VkResult
 pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
 {
    struct pvr_device *device = queue->device;
@@ -2893,7 +2893,11 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
 
    struct pvr_volcanic_cmd_buffer work = { 0 };
    memcpy(work.xfb.offsets, xfb_offsets, sizeof(work.xfb.offsets));
+   work.expand_queue = queue;
+   work.expand_accepted = false;
    VkResult result = pvr_volcanic_expand_indirect_draws(&work, recorded, source);
+   if (work.expand_accepted)
+      *accepted_out = true;
    struct pvr_volcanic_deferred_bo_batch *work_batch = NULL;
    struct pvr_volcanic_sub_cmd *submitted_sub = NULL;
    struct pvr_volcanic_deferred_rt *deferred_rt = NULL;
@@ -3200,6 +3204,27 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                            &cmd_buffer->sub_cmds,
                            link) {
          if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
+            if (sub_cmd->tess_resets.size) {
+               /* Reset per-draw atomic/chunk headers before re-running Pass 1
+                * so resubmitting a recorded command buffer starts cleanly even
+                * after a prior chunked overflow replay.
+                */
+               if (queue->volcanic_wait_sync) {
+                  result = pvr_volcanic_wait_queue_sync_complete(queue);
+                  if (result != VK_SUCCESS)
+                     goto out;
+               }
+               util_dynarray_foreach (&sub_cmd->tess_resets,
+                                      struct pvr_volcanic_tess_reset,
+                                      reset) {
+                  struct pvr_volcanic_tess_draw_cmd init_cmd = {
+                     .chunk_patch_start = 0U,
+                     .chunk_patch_end = reset->patch_count,
+                  };
+                  memcpy(reset->draw_cmd_bo->bo->map, &init_cmd, sizeof(init_cmd));
+               }
+               pvr_cpu_to_device_barrier();
+            }
             const bool non_empty = !pvr_csb_is_empty(&sub_cmd->control_stream);
             result = pvr_volcanic_submit_compute_sub_cmd(device, queue, sub_cmd);
             if (result == VK_SUCCESS) {
