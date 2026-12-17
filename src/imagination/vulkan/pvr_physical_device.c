@@ -302,7 +302,7 @@ static void pvr_physical_device_get_supported_features(
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
       .textureCompressionASTC_LDR = false,
-      .textureCompressionBC = is_volcanic && PVR_HAS_FEATURE(dev_info, tpu_bptc),
+      .textureCompressionBC = is_volcanic,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
       .vertexPipelineStoresAndAtomics = is_volcanic,

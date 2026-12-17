@@ -25,6 +25,8 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_volcanic_private.h"
+#include "util/format/u_format_bptc.h"
+#include "util/half_float.h"
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/texcompress_etc.h"
@@ -358,16 +360,20 @@ struct transfer_surface {
    bool twiddled_3d;
 };
 
-static bool image_surface(const struct transfer_map *map,
-                          const VkImageSubresourceLayers *sub,
-                          struct transfer_surface *s)
+static bool image_surface_plane(const struct transfer_map *map,
+                                const VkImageSubresourceLayers *sub,
+                                const struct pvr_image_plane *plane,
+                                enum pvr_memlayout memlayout,
+                                uint32_t plane_idx,
+                                VkFormat fmt,
+                                struct transfer_surface *s)
 {
    const struct pvr_image *image = map->image;
    bool packed_ds = image->vk.aspects ==
                     (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
    bool whole_ds = packed_ds && sub->aspectMask == image->vk.aspects;
    if (sub->mipLevel >= image->vk.mip_levels ||
-       sub->mipLevel >= ARRAY_SIZE(image->planes[0].mip_levels) ||
+       sub->mipLevel >= ARRAY_SIZE(plane->mip_levels) ||
        !(sub->aspectMask & image->vk.aspects) ||
        (!whole_ds && !util_is_power_of_two_nonzero(sub->aspectMask)))
       return false;
@@ -378,10 +384,6 @@ static bool image_surface(const struct transfer_map *map,
    if (!s->layers)
       return false;
 
-   const struct pvr_image_plane *plane =
-      pvr_plane_from_aspect_const(image, sub->aspectMask);
-   unsigned plane_idx = plane - image->planes;
-   VkFormat fmt = vk_format_get_plane_format(image->vk.format, plane_idx);
    if (vk_format_to_pipe_format(fmt) == PIPE_FORMAT_NONE)
       return false;
 
@@ -411,17 +413,17 @@ static bool image_surface(const struct transfer_map *map,
    s->extent.width = block_count(s->extent.width, s->bw);
    s->extent.height = block_count(s->extent.height, s->bh);
 
-   VkImageSubresource resource = { sub->aspectMask,
-                                   sub->mipLevel,
-                                   sub->baseArrayLayer };
    VkSubresourceLayout layout;
-   pvr_get_image_subresource_layout(image, &resource, &layout);
+   pvr_get_plane_subresource_layout(plane,
+                                    sub->mipLevel,
+                                    sub->baseArrayLayer,
+                                    &layout);
    s->row_pitch = layout.rowPitch;
    s->depth_pitch = layout.depthPitch;
    s->layer_pitch = layout.arrayPitch;
    s->sample_pitch = layout.size / image->vk.samples;
-   s->twiddled = image->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
-                 image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
+   s->twiddled = memlayout == PVR_MEMLAYOUT_TWIDDLED ||
+                 memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
 
    if (!range_fits(layout.offset, layout.size, map->size) ||
        !layout.arrayPitch || layout.size > layout.arrayPitch ||
@@ -433,7 +435,7 @@ static bool image_surface(const struct transfer_map *map,
       return false;
 
    if (s->twiddled) {
-      if (image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
+      if (memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
          /* 3D twiddling rounds each block dimension up to a power of two and
           * allocates a minimum 4x4x4 cube, including for small mips.
           */
@@ -466,6 +468,18 @@ static bool image_surface(const struct transfer_map *map,
 
    s->base = map->data + layout.offset;
    return true;
+}
+
+static bool image_surface(const struct transfer_map *map,
+                          const VkImageSubresourceLayers *sub,
+                          struct transfer_surface *s)
+{
+   const struct pvr_image *image = map->image;
+   const struct pvr_image_plane *plane =
+      pvr_plane_from_aspect_const(image, sub->aspectMask);
+   unsigned plane_idx = plane - image->planes;
+   VkFormat fmt = vk_format_get_plane_format(image->vk.format, plane_idx);
+   return image_surface_plane(map, sub, plane, image->memlayout, plane_idx, fmt, s);
 }
 
 /* Same ordering as usclib_twiddle3d when 3D (4x4 slices inside a 4x4x4 cube),
@@ -556,6 +570,119 @@ static void copy_slice(const struct transfer_surface *src,
    }
 }
 
+static void bptc_decode_block(VkFormat fmt,
+                              const uint8_t *blk,
+                              uint32_t bw,
+                              uint32_t bh,
+                              const struct transfer_surface *dst,
+                              uint32_t layer,
+                              uint32_t z,
+                              uint32_t tx,
+                              uint32_t ty)
+{
+   if (fmt == VK_FORMAT_BC7_UNORM_BLOCK || fmt == VK_FORMAT_BC7_SRGB_BLOCK) {
+      uint8_t rgba8[4U * 4U * 4U];
+      if (fmt == VK_FORMAT_BC7_SRGB_BLOCK)
+         util_format_bptc_srgba_unpack_rgba_8unorm(rgba8, 16U, blk, 16U, bw, bh);
+      else
+         util_format_bptc_rgba_unorm_unpack_rgba_8unorm(rgba8, 16U, blk, 16U, bw, bh);
+
+      for (uint32_t dy = 0; dy < bh; dy++) {
+         const uint8_t *row = &rgba8[dy * 16U];
+         if (!dst->twiddled) {
+            memcpy(surface_ptr(dst, layer, z, ty + dy, tx), row, bw * 4U);
+         } else {
+            for (uint32_t dx = 0; dx < bw; dx++) {
+               memcpy(surface_ptr(dst, layer, z, ty + dy, tx + dx),
+                      &row[dx * 4U],
+                      4U);
+            }
+         }
+      }
+      return;
+   }
+
+   float rgbaf[4U * 4U * 4U];
+   if (fmt == VK_FORMAT_BC6H_UFLOAT_BLOCK)
+      util_format_bptc_rgb_ufloat_unpack_rgba_float(rgbaf, 64U, blk, 16U, bw, bh);
+   else
+      util_format_bptc_rgb_float_unpack_rgba_float(rgbaf, 64U, blk, 16U, bw, bh);
+
+   uint16_t rgba16[4U * 4U * 4U];
+   for (uint32_t dy = 0; dy < bh; dy++) {
+      for (uint32_t dx = 0; dx < bw; dx++) {
+         const uint32_t px = dy * 4U + dx;
+         for (uint32_t c = 0; c < 4U; c++)
+            rgba16[px * 4U + c] = _mesa_float_to_half(rgbaf[px * 4U + c]);
+      }
+      const uint16_t *row = &rgba16[dy * 16U];
+      if (!dst->twiddled) {
+         memcpy(surface_ptr(dst, layer, z, ty + dy, tx), row, bw * 8U);
+      } else {
+         for (uint32_t dx = 0; dx < bw; dx++) {
+            memcpy(surface_ptr(dst, layer, z, ty + dy, tx + dx),
+                   &row[dx * 4U],
+                   8U);
+         }
+      }
+   }
+}
+
+static bool bptc_decode_shadow_region(const struct transfer_map *map,
+                                      const VkImageSubresourceLayers *sub,
+                                      uint32_t layer_count,
+                                      VkOffset3D block_origin,
+                                      VkExtent3D block_extent)
+{
+   const struct pvr_image *image = map->image;
+   if (!image || !image->has_bptc_shadow || !layer_count ||
+       !block_extent.width || !block_extent.height || !block_extent.depth)
+      return true;
+
+   const VkFormat src_fmt = image->vk.format;
+   const VkFormat shadow_fmt = pvr_volcanic_bptc_shadow_format(src_fmt);
+   struct transfer_surface src, dst;
+   if (!image_surface_plane(map, sub, &image->planes[0], image->memlayout, 0, src_fmt, &src) ||
+       !image_surface_plane(map,
+                            sub,
+                            &image->bptc_shadow_plane,
+                            image->bptc_shadow_memlayout,
+                            0,
+                            shadow_fmt,
+                            &dst))
+      return false;
+
+   const uint32_t layers = MIN2(layer_count, src.layers);
+   const VkExtent3D mip_extent =
+      vk_image_mip_level_extent(&image->vk, sub->mipLevel);
+
+   for (uint32_t layer = 0; layer < layers; layer++) {
+      for (uint32_t bz = 0; bz < block_extent.depth; bz++) {
+         const uint32_t z = block_origin.z + bz;
+         for (uint32_t by = 0; by < block_extent.height; by++) {
+            const uint32_t ty = (block_origin.y + by) * 4U;
+            if (ty >= mip_extent.height)
+               break;
+            const uint32_t bh = MIN2(4U, mip_extent.height - ty);
+            for (uint32_t bx = 0; bx < block_extent.width; bx++) {
+               const uint32_t tx = (block_origin.x + bx) * 4U;
+               if (tx >= mip_extent.width)
+                  break;
+               const uint32_t bw = MIN2(4U, mip_extent.width - tx);
+               const uint8_t *blk = surface_ptr(&src,
+                                                layer,
+                                                z,
+                                                block_origin.y + by,
+                                                block_origin.x + bx);
+               bptc_decode_block(src_fmt, blk, bw, bh, &dst, layer, z, tx, ty);
+            }
+         }
+      }
+   }
+
+   return true;
+}
+
 static VkResult exec_image_copy(const VkImageCopy2 *r,
                                 const struct transfer_map *src,
                                 const struct transfer_map *dst,
@@ -602,6 +729,15 @@ static VkResult exec_image_copy(const VkImageCopy2 *r,
                     extent);
       }
    }
+   if (dst->image->has_bptc_shadow &&
+       !bptc_decode_shadow_region(dst,
+                                  &r->dstSubresource,
+                                  dst_3d ? 1U : slices,
+                                  doff,
+                                  (VkExtent3D){ extent.width,
+                                                extent.height,
+                                                dst_3d ? slices : 1U }))
+      return VK_ERROR_UNKNOWN;
    return VK_SUCCESS;
 }
 
@@ -668,6 +804,13 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
             copy_slice(&img, &buf, io, bo, layer, layer, extent);
       }
    }
+   if (to_image && image->image->has_bptc_shadow &&
+       !bptc_decode_shadow_region(image,
+                                  &r->imageSubresource,
+                                  img.layers,
+                                  origin,
+                                  extent))
+      return VK_ERROR_UNKNOWN;
    return VK_SUCCESS;
 }
 

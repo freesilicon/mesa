@@ -3883,6 +3883,7 @@ static void pvr_volcanic_cmd_copy_buffer_image(
       pvr_volcanic_gpu_transfer_enabled(device) && buf && img && buf->vma &&
       buf->vma->bo && img->vma && img->vma->bo &&
       img->memlayout == PVR_MEMLAYOUT_LINEAR &&
+      !(to_image && img->has_bptc_shadow) &&
       img->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
       buf->vma->bo_offset <= buf->vma->bo->size;
 
@@ -4078,6 +4079,7 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
       src_img->vma && src_img->vma->bo && dst_img->vma && dst_img->vma->bo &&
       src_img->memlayout == PVR_MEMLAYOUT_LINEAR &&
       dst_img->memlayout == PVR_MEMLAYOUT_LINEAR &&
+      !dst_img->has_bptc_shadow &&
       src_img->vk.samples == dst_img->vk.samples;
 
    for (uint32_t i = 0U; i < pCopyImageInfo->regionCount; i++) {

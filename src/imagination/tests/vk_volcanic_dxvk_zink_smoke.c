@@ -1892,18 +1892,23 @@ main(int argc, char **argv)
    CHECK_TRUE((fp2.formatProperties.optimalTilingFeatures &
                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0,
               "BC3 optimal sampled");
+   CHECK_TRUE(has_bptc, "Volcanic textureCompressionBC enabled");
    p_GetPhysicalDeviceFormatProperties2(c.pdev, VK_FORMAT_BC7_UNORM_BLOCK, &fp2);
-   if (has_bptc) {
-      CHECK_TRUE((fp2.formatProperties.optimalTilingFeatures &
-                  VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0,
-                 "BC7 optimal sampled");
-   } else {
-      CHECK_TRUE(fp2.formatProperties.optimalTilingFeatures == 0,
-                 "honest BC7 unsupported without tpu_bptc");
-      p_GetPhysicalDeviceFormatProperties2(c.pdev, VK_FORMAT_BC6H_UFLOAT_BLOCK, &fp2);
-      CHECK_TRUE(fp2.formatProperties.optimalTilingFeatures == 0,
-                 "honest BC6H unsupported without tpu_bptc");
-   }
+   CHECK_TRUE((fp2.formatProperties.optimalTilingFeatures &
+               VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0,
+              "BC7_UNORM optimal sampled");
+   p_GetPhysicalDeviceFormatProperties2(c.pdev, VK_FORMAT_BC7_SRGB_BLOCK, &fp2);
+   CHECK_TRUE((fp2.formatProperties.optimalTilingFeatures &
+               VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0,
+              "BC7_SRGB optimal sampled");
+   p_GetPhysicalDeviceFormatProperties2(c.pdev, VK_FORMAT_BC6H_UFLOAT_BLOCK, &fp2);
+   CHECK_TRUE((fp2.formatProperties.optimalTilingFeatures &
+               VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0,
+              "BC6H_UFLOAT optimal sampled");
+   p_GetPhysicalDeviceFormatProperties2(c.pdev, VK_FORMAT_BC6H_SFLOAT_BLOCK, &fp2);
+   CHECK_TRUE((fp2.formatProperties.optimalTilingFeatures &
+               VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0,
+              "BC6H_SFLOAT optimal sampled");
    p_GetPhysicalDeviceFormatProperties2(c.pdev, VK_FORMAT_R32G32B32_SFLOAT, &fp2);
    CHECK_TRUE((fp2.formatProperties.bufferFeatures &
                VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) != 0,
@@ -2248,7 +2253,110 @@ main(int argc, char **argv)
                           bc7_blue_words, sizeof(bc7_blue_words),
                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
                           0.5f, 0.5f, verify_pixels,
-                          (const uint8_t[]){ 0x00, 0x00, 0xff, 0xff }, "BC7_UNORM");
+                          (const uint8_t[]){ 0x01, 0x01, 0xff, 0xff }, "BC7_UNORM_m6");
+
+      static const uint8_t bc7_m0[16] = {
+         0xe1, 0xff, 0xff, 0x1f, 0x00, 0x00, 0x00, 0x11,
+         0x11, 0xb1, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+      };
+      test_texture_sample(&c, &rt, VK_FORMAT_BC7_UNORM_BLOCK, 4, 4,
+                          bc7_m0, sizeof(bc7_m0),
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
+                          0.5f, 0.5f, verify_pixels,
+                          (const uint8_t[]){ 0xff, 0x08, 0x8c, 0xff }, "BC7_UNORM_m0");
+
+      static const uint8_t bc7_m1[16] = {
+         0x02, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x10,
+         0x04, 0x41, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+      };
+      test_texture_sample(&c, &rt, VK_FORMAT_BC7_UNORM_BLOCK, 4, 4,
+                          bc7_m1, sizeof(bc7_m1),
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
+                          0.5f, 0.5f, verify_pixels,
+                          (const uint8_t[]){ 0x02, 0xff, 0x42, 0xff }, "BC7_UNORM_m1");
+
+      static const uint8_t bc7_m3[16] = {
+         0x08, 0xfc, 0xff, 0xff, 0x3f, 0x10, 0x08, 0x04,
+         0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      };
+      test_texture_sample(&c, &rt, VK_FORMAT_BC7_UNORM_BLOCK, 4, 4,
+                          bc7_m3, sizeof(bc7_m3),
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
+                          0.5f, 0.5f, verify_pixels,
+                          (const uint8_t[]){ 0xfe, 0x80, 0x00, 0xff }, "BC7_UNORM_m3");
+
+      static const uint8_t bc7_m5[16] = {
+         0x20, 0x40, 0x20, 0x08, 0x04, 0x06, 0x03, 0x02,
+         0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      };
+      test_texture_sample(&c, &rt, VK_FORMAT_BC7_UNORM_BLOCK, 4, 4,
+                          bc7_m5, sizeof(bc7_m5),
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
+                          0.5f, 0.5f, verify_pixels,
+                          (const uint8_t[]){ 0x81, 0x40, 0xc1, 0x80 }, "BC7_UNORM_m5");
+
+      static const uint8_t bc7_m7[16] = {
+         0x80, 0x00, 0x84, 0x10, 0x22, 0x84, 0x10, 0xc6,
+         0x18, 0x43, 0x08, 0x21, 0x00, 0x00, 0x00, 0x00,
+      };
+      test_texture_sample(&c, &rt, VK_FORMAT_BC7_UNORM_BLOCK, 4, 4,
+                          bc7_m7, sizeof(bc7_m7),
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
+                          0.5f, 0.5f, verify_pixels,
+                          (const uint8_t[]){ 0x82, 0x41, 0xc3, 0x82 }, "BC7_UNORM_m7");
+
+      /* 6x6 NPOT (2x2 blocks) sampling bottom-right partial block texel (5,5). */
+      uint8_t bc7_npot[64];
+      memcpy(bc7_npot + 0, bc7_m0, 16);
+      memcpy(bc7_npot + 16, bc7_m1, 16);
+      memcpy(bc7_npot + 32, bc7_m3, 16);
+      memcpy(bc7_npot + 48, bc7_m7, 16);
+      test_texture_sample(&c, &rt, VK_FORMAT_BC7_UNORM_BLOCK, 6, 6,
+                          bc7_npot, sizeof(bc7_npot),
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
+                          0.85f, 0.85f, verify_pixels,
+                          (const uint8_t[]){ 0x82, 0x41, 0xc3, 0x82 }, "BC7_UNORM_NPOT_6x6");
+
+      /* BC7_SRGB sRGB(0xbc=188) -> linear RT(~0x80). */
+      static const uint8_t bc7_srgb_188[16] = {
+         0x40, 0xaf, 0x17, 0x00, 0x00, 0x00, 0xfe, 0x7f,
+         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      };
+      test_texture_sample(&c, &rt, VK_FORMAT_BC7_SRGB_BLOCK, 4, 4,
+                          bc7_srgb_188, sizeof(bc7_srgb_188),
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
+                          0.5f, 0.5f, verify_pixels,
+                          (const uint8_t[]){ 0x80, 0x00, 0x00, 0xfe }, "BC7_SRGB");
+
+      static const uint8_t bc6h_u[16] = {
+         0xc3, 0xbb, 0xde, 0xac, 0xb3, 0xee, 0x3d, 0xef,
+         0xf0, 0x0c, 0xf0, 0x0c, 0xf0, 0x0c, 0xf0, 0x0c,
+      };
+      test_texture_sample(&c, &rt, VK_FORMAT_BC6H_UFLOAT_BLOCK, 4, 4,
+                          bc6h_u, sizeof(bc6h_u),
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
+                          0.125f, 0.125f, verify_pixels,
+                          (const uint8_t[]){ 0xbd, 0x5f, 0x9f, 0xff }, "BC6H_UFLOAT_0");
+      test_texture_sample(&c, &rt, VK_FORMAT_BC6H_UFLOAT_BLOCK, 4, 4,
+                          bc6h_u, sizeof(bc6h_u),
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
+                          0.625f, 0.625f, verify_pixels,
+                          (const uint8_t[]){ 0xa5, 0xd8, 0xb7, 0xff }, "BC6H_UFLOAT_2");
+
+      static const uint8_t bc6h_s[16] = {
+         0xc3, 0x9b, 0x79, 0xbc, 0x99, 0xc7, 0x9b, 0x79,
+         0xf0, 0xb3, 0xf0, 0xb3, 0xf0, 0xb3, 0xf0, 0xb3,
+      };
+      test_texture_sample(&c, &rt, VK_FORMAT_BC6H_SFLOAT_BLOCK, 4, 4,
+                          bc6h_s, sizeof(bc6h_s),
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
+                          0.125f, 0.125f, verify_pixels,
+                          (const uint8_t[]){ 0x5e, 0xde, 0x5e, 0xff }, "BC6H_SFLOAT_0");
+      test_texture_sample(&c, &rt, VK_FORMAT_BC6H_SFLOAT_BLOCK, 4, 4,
+                          bc6h_s, sizeof(bc6h_s),
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, NULL, false,
+                          0.625f, 0.625f, verify_pixels,
+                          (const uint8_t[]){ 0x6e, 0xbd, 0x6e, 0xff }, "BC6H_SFLOAT_2");
    }
 
    const uint16_t a4r4g4b4_px[4] = { 0xf840U, 0xf840U, 0xf840U, 0xf840U };

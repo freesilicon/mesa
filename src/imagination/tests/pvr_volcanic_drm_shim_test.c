@@ -937,6 +937,254 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
 }
 
 static void
+check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                           VkDevice device,
+                           VkQueue queue,
+                           VkCommandPool pool,
+                           VkBuffer buf,
+                           VkDeviceMemory memory)
+{
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkMapMemory);
+   LOAD_DEV(vkUnmapMemory);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdCopyBufferToImage);
+   LOAD_DEV(vkCmdCopyImageToBuffer);
+   LOAD_DEV(vkCmdCopyImage);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+   LOAD_DEV(vkFreeCommandBuffers);
+
+   static const uint8_t bc7_blocks[4][16] = {
+      /* Mode 0 -> [ff, 08, 8c, ff] */
+      { 0xe1, 0xff, 0xff, 0x1f, 0x00, 0x00, 0x00, 0x11, 0x11, 0xb1, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00 },
+      /* Mode 1 -> [02, ff, 42, ff] */
+      { 0x02, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x10, 0x04, 0x41, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 },
+      /* Mode 3 -> [fe, 80, 00, ff] */
+      { 0x08, 0xfc, 0xff, 0xff, 0x3f, 0x10, 0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+      /* Mode 7 -> [82, 41, c3, 82] */
+      { 0x80, 0x00, 0x84, 0x10, 0x22, 0x84, 0x10, 0xc6, 0x18, 0x43, 0x08, 0x21, 0x00, 0x00, 0x00, 0x00 },
+   };
+   static const uint8_t bc7_m5_blk[16] = {
+      0x20, 0x40, 0x20, 0x08, 0x04, 0x06, 0x03, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+   };
+   static const uint8_t bc6h_ufloat_blk[16] = {
+      0xc3, 0xbb, 0xde, 0xac, 0xb3, 0xee, 0x3d, 0xef, 0xf0, 0x0c, 0xf0, 0x0c, 0xf0, 0x0c, 0xf0, 0x0c,
+   };
+
+   const VkImageCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_BC7_UNORM_BLOCK,
+      .extent = { 6, 6, 1 },
+      .mipLevels = 2,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   VkImage src_img = VK_NULL_HANDLE, dst_img = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &ci, NULL, &src_img) == VK_SUCCESS);
+   assert(p_vkCreateImage(device, &ci, NULL, &dst_img) == VK_SUCCESS);
+
+   const struct pvr_image *pvr_src = pvr_image_from_handle(src_img);
+   const struct pvr_image *pvr_dst = pvr_image_from_handle(dst_img);
+   assert(pvr_src->has_bptc_shadow && pvr_dst->has_bptc_shadow);
+   assert(pvr_src->total_size >=
+          pvr_src->bptc_shadow_plane.offset + pvr_src->bptc_shadow_plane.size);
+
+   VkMemoryRequirements ireq = { 0 };
+   p_vkGetImageMemoryRequirements(device, src_img, &ireq);
+   assert(ireq.size >= pvr_src->total_size);
+   VkDeviceMemory src_mem = VK_NULL_HANDLE, dst_mem = VK_NULL_HANDLE;
+   const VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = ireq.size,
+      .memoryTypeIndex = 0,
+   };
+   assert(p_vkAllocateMemory(device, &mai, NULL, &src_mem) == VK_SUCCESS);
+   assert(p_vkAllocateMemory(device, &mai, NULL, &dst_mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, src_img, src_mem, 0) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, dst_img, dst_mem, 0) == VK_SUCCESS);
+
+   /* Verify views preserve UNORM vs SRGB while sampling the shadow plane. */
+   VkImageView unorm_view = VK_NULL_HANDLE, srgb_view = VK_NULL_HANDLE;
+   VkImageViewCreateInfo iv_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = dst_img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_BC7_UNORM_BLOCK,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 0, 1 },
+   };
+   assert(p_vkCreateImageView(device, &iv_ci, NULL, &unorm_view) == VK_SUCCESS);
+   iv_ci.format = VK_FORMAT_BC7_SRGB_BLOCK;
+   assert(p_vkCreateImageView(device, &iv_ci, NULL, &srgb_view) == VK_SUCCESS);
+   const struct pvr_image_view *pvr_uv = pvr_image_view_from_handle(unorm_view);
+   const struct pvr_image_view *pvr_sv = pvr_image_view_from_handle(srgb_view);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD0 uw0 =
+      pvr_csb_unpack(&pvr_uv->image_state[0].words[0], TEXSTATE_IMAGE_WORD0);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD1 uw1 =
+      pvr_csb_unpack(&pvr_uv->image_state[0].words[1], TEXSTATE_IMAGE_WORD1);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD0 sw0 =
+      pvr_csb_unpack(&pvr_sv->image_state[0].words[0], TEXSTATE_IMAGE_WORD0);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD1 sw1 =
+      pvr_csb_unpack(&pvr_sv->image_state[0].words[1], TEXSTATE_IMAGE_WORD1);
+   uint64_t expected_addr =
+      pvr_dst->dev_addr.addr + pvr_dst->bptc_shadow_plane.offset;
+   uint64_t got_addr = uw1.texaddr.addr | ((uint64_t)uw1.texaddr_top << 47);
+   assert(got_addr == expected_addr);
+   assert(uw0.textype == VOLCANIC_TEXSTATE_TEXTYPE_2D);
+   assert(uw0.texformat == VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8);
+   assert(sw0.texformat == VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8);
+   assert(!uw1.srgb_or_aux_flag && sw1.srgb_or_aux_flag);
+   assert((sw1.texaddr.addr | ((uint64_t)sw1.texaddr_top << 47)) == expected_addr);
+
+   /* BC6H image shadow check. */
+   VkImageCreateInfo bc6_ci = ci;
+   bc6_ci.flags = 0;
+   bc6_ci.format = VK_FORMAT_BC6H_UFLOAT_BLOCK;
+   bc6_ci.extent = (VkExtent3D){ 4, 4, 1 };
+   bc6_ci.mipLevels = 1;
+   VkImage bc6_img = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &bc6_ci, NULL, &bc6_img) == VK_SUCCESS);
+   VkMemoryRequirements bc6_req = { 0 };
+   p_vkGetImageMemoryRequirements(device, bc6_img, &bc6_req);
+   VkDeviceMemory bc6_mem = VK_NULL_HANDLE;
+   const VkMemoryAllocateInfo bc6_mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = bc6_req.size,
+      .memoryTypeIndex = 0,
+   };
+   assert(p_vkAllocateMemory(device, &bc6_mai, NULL, &bc6_mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, bc6_img, bc6_mem, 0) == VK_SUCCESS);
+
+   void *buf_map = NULL;
+   assert(p_vkMapMemory(device, memory, 0, 4096, 0, &buf_map) == VK_SUCCESS);
+   uint8_t *b = buf_map;
+   memset(b, 0, 1024);
+   memcpy(b + 0, bc7_blocks, 64);
+   memcpy(b + 64, bc7_m5_blk, 16);
+   memcpy(b + 128, bc6h_ufloat_blk, 16);
+   p_vkUnmapMemory(device, memory);
+
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+   const VkCommandBufferAllocateInfo cb_ai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   assert(p_vkAllocateCommandBuffers(device, &cb_ai, &cmd) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+   const VkBufferImageCopy up_mip0 = {
+      .bufferOffset = 0,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageExtent = { 6, 6, 1 },
+   };
+   const VkBufferImageCopy up_mip1 = {
+      .bufferOffset = 64,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1 },
+      .imageExtent = { 3, 3, 1 },
+   };
+   p_vkCmdCopyBufferToImage(cmd, buf, src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1, &up_mip0);
+   p_vkCmdCopyBufferToImage(cmd, buf, src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1, &up_mip1);
+   const VkImageCopy cpy = {
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .extent = { 6, 6, 1 },
+   };
+   p_vkCmdCopyImage(cmd, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cpy);
+   const VkBufferImageCopy dn_mip0 = {
+      .bufferOffset = 512,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageExtent = { 6, 6, 1 },
+   };
+   p_vkCmdCopyImageToBuffer(cmd, dst_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            buf, 1, &dn_mip0);
+   const VkBufferImageCopy up_bc6 = {
+      .bufferOffset = 128,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageExtent = { 4, 4, 1 },
+   };
+   p_vkCmdCopyBufferToImage(cmd, buf, bc6_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1, &up_bc6);
+   assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+   const VkSubmitInfo sub = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &cmd,
+   };
+   assert(p_vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   /* Raw compressed BC7 blocks round-tripped identically. */
+   assert(p_vkMapMemory(device, memory, 0, 4096, 0, &buf_map) == VK_SUCCESS);
+   assert(memcmp((const uint8_t *)buf_map + 512, bc7_blocks, 64) == 0);
+   p_vkUnmapMemory(device, memory);
+
+   /* Verify shadow decoded RGBA8 in src/dst mip 0 & src mip 1. */
+   void *img_map = NULL;
+   assert(p_vkMapMemory(device, dst_mem, 0, ireq.size, 0, &img_map) == VK_SUCCESS);
+   const struct pvr_image_plane *sh = &pvr_dst->bptc_shadow_plane;
+   const uint8_t *mip0_px = (const uint8_t *)img_map + sh->offset + sh->mip_levels[0].offset;
+#define TW2D_IDX(x, y) \
+   (((y) & 1U) | (((x) & 1U) << 1) | (((y) & 2U) << 1) | (((x) & 2U) << 2) | \
+    (((y) & 4U) << 2) | (((x) & 4U) << 3))
+   assert(memcmp(mip0_px + TW2D_IDX(0, 0) * 4U, ((const uint8_t[]){ 0xff, 0x08, 0x8c, 0xff }), 4) == 0);
+   assert(memcmp(mip0_px + TW2D_IDX(5, 0) * 4U, ((const uint8_t[]){ 0x02, 0xff, 0x42, 0xff }), 4) == 0);
+   assert(memcmp(mip0_px + TW2D_IDX(0, 5) * 4U, ((const uint8_t[]){ 0xfe, 0x80, 0x00, 0xff }), 4) == 0);
+   assert(memcmp(mip0_px + TW2D_IDX(5, 5) * 4U, ((const uint8_t[]){ 0x82, 0x41, 0xc3, 0x82 }), 4) == 0);
+   p_vkUnmapMemory(device, dst_mem);
+
+   assert(p_vkMapMemory(device, src_mem, 0, ireq.size, 0, &img_map) == VK_SUCCESS);
+   const struct pvr_image_plane *src_sh = &pvr_src->bptc_shadow_plane;
+   const uint8_t *mip1_px = (const uint8_t *)img_map + src_sh->offset + src_sh->mip_levels[1].offset;
+   assert(memcmp(mip1_px + TW2D_IDX(1, 1) * 4U,
+                 ((const uint8_t[]){ 0x81, 0x40, 0xc1, 0x80 }), 4) == 0);
+#undef TW2D_IDX
+   p_vkUnmapMemory(device, src_mem);
+
+   assert(p_vkMapMemory(device, bc6_mem, 0, bc6_req.size, 0, &img_map) == VK_SUCCESS);
+   const struct pvr_image *pvr_bc6 = pvr_image_from_handle(bc6_img);
+   const uint16_t *bc6_px =
+      (const uint16_t *)((const uint8_t *)img_map + pvr_bc6->bptc_shadow_plane.offset);
+   assert(bc6_px[3] == 0x3c00U); /* alpha == 1.0h */
+   assert(bc6_px[0] > 0x3800U && bc6_px[1] > 0x3400U && bc6_px[2] > 0x3800U);
+   p_vkUnmapMemory(device, bc6_mem);
+
+   p_vkFreeCommandBuffers(device, pool, 1, &cmd);
+   p_vkDestroyImageView(device, srgb_view, NULL);
+   p_vkDestroyImageView(device, unorm_view, NULL);
+   p_vkDestroyImage(device, bc6_img, NULL);
+   p_vkFreeMemory(device, bc6_mem, NULL);
+   p_vkDestroyImage(device, dst_img, NULL);
+   p_vkDestroyImage(device, src_img, NULL);
+   p_vkFreeMemory(device, dst_mem, NULL);
+   p_vkFreeMemory(device, src_mem, NULL);
+   printf("Verified Volcanic BPTC (BC7 multi-mode/NPOT/mipmap/SRGB-view + BC6H) shadow decode\n");
+}
+
+static void
 check_transfer_regions(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
                        VkDevice device,
                        VkQueue queue,
@@ -3648,6 +3896,7 @@ static int run_shim_test(enum fence_mode mode,
       }
       check_load_jobs(p_vkGetDeviceProcAddr, device, &cb_alloc);
       check_transfer_regions(p_vkGetDeviceProcAddr, device, queue, cpool, buf, buf_mem);
+      check_bptc_shadow_transfer(p_vkGetDeviceProcAddr, device, queue, cpool, buf, buf_mem);
    }
 
    if (mode == LEGACY && !test_wgid) {
