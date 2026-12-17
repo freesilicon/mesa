@@ -188,6 +188,11 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    else if (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
       tex_depth = MAX2(iview->vk.layer_count / 6U, 1U);
 
+   const bool use_fbcdc = !use_bptc_shadow && image->fbcdc.bound;
+   const pvr_dev_addr_t base_addr =
+      use_fbcdc ? image->fbcdc.encoded_addr
+                : PVR_DEV_ADDR_OFFSET(image->dev_addr, plane->offset);
+
    struct pvr_volcanic_tex_image_info tex_info = {
       .width = MAX2(image->vk.extent.width, 1U),
       .height = MAX2(image->vk.extent.height, 1U),
@@ -200,13 +205,14 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       .num_mip_levels = MIN2(iview->vk.level_count, 15U),
       .baselevel = MIN2(iview->vk.base_mip_level, 15U),
       .smpcnt = pvr_volcanic_smpcnt_from_samples(image->vk.samples),
+      .fbc_mode = use_fbcdc ? image->fbcdc.tile_shape
+                            : VOLCANIC_TEXSTATE_FBC_MODE_NONE,
       .mipmaps_present = image->vk.mip_levels > 1U,
       .srgb_or_aux_flag = vk_format_is_srgb(tex_vk_format),
       .has_swizzle = true,
-      .texaddr = PVR_DEV_ADDR_OFFSET(image->dev_addr,
-                                     plane->offset +
-                                        iview->vk.base_array_layer *
-                                           plane->layer_size),
+      .texaddr = PVR_DEV_ADDR_OFFSET(base_addr,
+                                     iview->vk.base_array_layer *
+                                        plane->layer_size),
    };
    pvr_volcanic_compose_tex_swizzle(iview->vk.view_format,
                                     &iview->vk.swizzle,

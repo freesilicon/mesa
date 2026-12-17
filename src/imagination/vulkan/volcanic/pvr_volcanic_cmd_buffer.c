@@ -5144,7 +5144,9 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       pbe_info.emptytile = x1 <= x0 || y1 <= y0;
       pbe_info.maxclip_x = MAX2(x1 - 1, 0);
       pbe_info.maxclip_y = MAX2(y1 - 1, 0);
-      pbe_info.surface_addr = PVR_DEV_ADDR_OFFSET(img->dev_addr, layout.offset);
+      pbe_info.surface_addr =
+         img->fbcdc.bound ? img->fbcdc.encoded_addr
+                          : PVR_DEV_ADDR_OFFSET(img->dev_addr, layout.offset);
       if (sub_cmd->layers > 1U)
          layer_stride = layout.arrayPitch;
       pbe_info.packmode = pvr_arch_get_pbe_packmode(format);
@@ -5156,11 +5158,19 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       pbe_info.gamma = vk_format_is_srgb(format);
       pbe_info.gamma_reg = pbe_info.gamma ? 1U : 0U;
       pbe_info.linestride = layout.rowPitch / vk_format_get_blocksize(format);
-      pbe_info.size_x_log2 = util_logbase2_ceil(extent.width);
-      pbe_info.size_y_log2 = util_logbase2_ceil(extent.height);
+      pbe_info.size_x_log2 = util_logbase2_ceil(
+         (img->fbcdc.bound && img->memlayout != PVR_MEMLAYOUT_LINEAR)
+            ? img->planes[0].physical_extent.width
+            : extent.width);
+      pbe_info.size_y_log2 = util_logbase2_ceil(
+         (img->fbcdc.bound && img->memlayout != PVR_MEMLAYOUT_LINEAR)
+            ? img->planes[0].physical_extent.height
+            : extent.height);
       pbe_info.memlayout = img->memlayout == PVR_MEMLAYOUT_LINEAR
                               ? VOLCANIC_PBESTATE_MEMLAYOUT_STRIDE
                               : VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D;
+      pbe_info.fbc_mode = img->fbcdc.bound ? img->fbcdc.tile_shape
+                                           : VOLCANIC_PBESTATE_FBC_MODE_NONE;
       /* The format swizzle selects storage channels for RGBA reads.
        * PBE selects the RGBA source for each storage channel on write.
        */
@@ -7373,10 +7383,16 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
       .sstoreen = sstoreen,
       .z_fbc_or_flush = false,
       .s_fbc_or_flush = false,
-      .size_x_log2 = util_logbase2_ceil(extent.width),
-      .size_y_log2 = util_logbase2_ceil(extent.height),
+      .size_x_log2 = util_logbase2_ceil(
+         (ds_img->fbcdc.bound && twiddled)
+            ? ds_img->planes[0].physical_extent.width
+            : extent.width),
+      .size_y_log2 = util_logbase2_ceil(
+         (ds_img->fbcdc.bound && twiddled)
+            ? ds_img->planes[0].physical_extent.height
+            : extent.height),
       .twiddled = twiddled,
-      .fbcdc_enable = false,
+      .fbcdc_enable = ds_img->fbcdc.bound,
       .min_x = (uint16_t)x0,
       .max_x = (uint16_t)x1,
       .min_y = (uint16_t)y0,
@@ -7389,7 +7405,8 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    sub_cmd->isp_zlsctl = (uint64_t)zlsctl;
 
    const pvr_dev_addr_t ds_addr =
-      PVR_DEV_ADDR_OFFSET(ds_img->dev_addr, ds_layout.offset);
+      ds_img->fbcdc.bound ? ds_img->fbcdc.encoded_addr
+                          : PVR_DEV_ADDR_OFFSET(ds_img->dev_addr, ds_layout.offset);
    sub_cmd->zls_configured = true;
    sub_cmd->zls_packed_ds = packed_ds;
    sub_cmd->zls_ds_addr = ds_addr;

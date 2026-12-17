@@ -287,11 +287,13 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
    int texture_state_heap_idx = -1;
    int pds_indirect_heap_idx = -1;
    int transfer_3d_heap_idx = -1;
+   int fbcdc_large_heap_idx = -1;
    int vis_test_heap_idx = -1;
    int general_heap_idx = -1;
    int rgn_hdr_heap_idx = -1;
    int vdm_dce_heap_idx = -1;
    int pm_only_heap_idx = -1;
+   int fbcdc_heap_idx = -1;
    int pds_heap_idx = -1;
    int usc_heap_idx = -1;
    uint32_t heap_count;
@@ -377,6 +379,14 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
       } else if (pvr_srv_heap_needs_init(pm_only_heap_idx, heap_name,
                                          PVR_SRV_PM_ONLY_HEAP_IDENT)) {
          pm_only_heap_idx = i;
+
+      } else if (pvr_srv_heap_needs_init(fbcdc_heap_idx, heap_name,
+                                         PVR_SRV_FBCDC_HEAP_IDENT)) {
+         fbcdc_heap_idx = i;
+
+      } else if (pvr_srv_heap_needs_init(fbcdc_large_heap_idx, heap_name,
+                                         PVR_SRV_FBCDC_LARGE_HEAP_IDENT)) {
+         fbcdc_large_heap_idx = i;
       }
    }
 
@@ -510,6 +520,32 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
       srv_ws->pm_only_heap_present = false;
    }
 
+   if (fbcdc_heap_idx != -1) {
+      result = pvr_srv_heap_init(srv_ws,
+                                 &srv_ws->fbcdc_heap,
+                                 fbcdc_heap_idx,
+                                 &no_static_data_offsets);
+      if (result != VK_SUCCESS)
+         goto err_pvr_srv_heap_finish_pm_only;
+
+      srv_ws->fbcdc_heap_present = true;
+   } else {
+      srv_ws->fbcdc_heap_present = false;
+   }
+
+   if (fbcdc_large_heap_idx != -1) {
+      result = pvr_srv_heap_init(srv_ws,
+                                 &srv_ws->fbcdc_large_heap,
+                                 fbcdc_large_heap_idx,
+                                 &no_static_data_offsets);
+      if (result != VK_SUCCESS)
+         goto err_pvr_srv_heap_finish_fbcdc;
+
+      srv_ws->fbcdc_large_heap_present = true;
+   } else {
+      srv_ws->fbcdc_large_heap_present = false;
+   }
+
    result =
       pvr_winsys_helper_allocate_static_memory(&srv_ws->base,
                                                pvr_srv_heap_alloc_carveout,
@@ -520,7 +556,7 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
                                                &srv_ws->pds_vma,
                                                &srv_ws->usc_vma);
    if (result != VK_SUCCESS)
-      goto err_pvr_srv_heap_finish_pm_only;
+      goto err_pvr_srv_heap_finish_fbcdc_large;
 
    result = pvr_winsys_helper_fill_static_memory(&srv_ws->base,
                                                  srv_ws->general_vma,
@@ -535,6 +571,14 @@ err_pvr_srv_free_static_memory:
    pvr_winsys_helper_free_static_memory(srv_ws->general_vma,
                                         srv_ws->pds_vma,
                                         srv_ws->usc_vma);
+
+err_pvr_srv_heap_finish_fbcdc_large:
+   if (srv_ws->fbcdc_large_heap_present)
+      pvr_srv_heap_finish(srv_ws, &srv_ws->fbcdc_large_heap);
+
+err_pvr_srv_heap_finish_fbcdc:
+   if (srv_ws->fbcdc_heap_present)
+      pvr_srv_heap_finish(srv_ws, &srv_ws->fbcdc_heap);
 
 err_pvr_srv_heap_finish_pm_only:
    if (srv_ws->pm_only_heap_present)
@@ -589,6 +633,22 @@ static void pvr_srv_memctx_finish(struct pvr_srv_winsys *srv_ws)
    pvr_winsys_helper_free_static_memory(srv_ws->general_vma,
                                         srv_ws->pds_vma,
                                         srv_ws->usc_vma);
+
+   if (srv_ws->fbcdc_large_heap_present) {
+      if (!pvr_srv_heap_finish(srv_ws, &srv_ws->fbcdc_large_heap)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "Large FBCDC heap in use, can not deinit");
+      }
+   }
+
+   if (srv_ws->fbcdc_heap_present) {
+      if (!pvr_srv_heap_finish(srv_ws, &srv_ws->fbcdc_heap)) {
+         vk_errorf(NULL,
+                   VK_ERROR_UNKNOWN,
+                   "FBCDC heap in use, can not deinit");
+      }
+   }
 
    if (srv_ws->pm_only_heap_present) {
       if (!pvr_srv_heap_finish(srv_ws, &srv_ws->pm_only_heap)) {
@@ -700,6 +760,10 @@ pvr_srv_memctx_finish_unquiesced_host(struct pvr_srv_winsys *srv_ws)
 
    if (srv_ws->pm_only_heap_present)
       pvr_srv_heap_finish_host(&srv_ws->pm_only_heap);
+   if (srv_ws->fbcdc_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->fbcdc_heap);
+   if (srv_ws->fbcdc_large_heap_present)
+      pvr_srv_heap_finish_host(&srv_ws->fbcdc_large_heap);
    if (srv_ws->pmmeta_protect_heap_present)
       pvr_srv_heap_finish_host(&srv_ws->pmmeta_protect_heap);
    if (srv_ws->texture_state_heap_present)
@@ -943,6 +1007,28 @@ static void pvr_srv_winsys_get_heaps_info(struct pvr_winsys *ws,
       heaps->texture_state_heap = &srv_ws->texture_state_heap.base;
    else
       heaps->texture_state_heap = NULL;
+
+   if (srv_ws->fbcdc_heap_present && srv_ws->abi->mm_invalidate_fbsc_table)
+      heaps->fbcdc_heap = &srv_ws->fbcdc_heap.base;
+   else
+      heaps->fbcdc_heap = NULL;
+
+   if (srv_ws->fbcdc_large_heap_present &&
+       srv_ws->abi->mm_invalidate_fbsc_table)
+      heaps->fbcdc_large_heap = &srv_ws->fbcdc_large_heap.base;
+   else
+      heaps->fbcdc_large_heap = NULL;
+}
+
+static VkResult pvr_srv_winsys_fbsc_invalidate(struct pvr_winsys *ws,
+                                               uint64_t entry_mask)
+{
+   struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ws);
+
+   return pvr_srv_devmem_invalidate_fbsc_table(ws->render_fd,
+                                               srv_ws->abi,
+                                               entry_mask,
+                                               srv_ws->server_memctx);
 }
 
 #define PER_ARCH_FUNCS(arch)                                       \
@@ -1006,6 +1092,7 @@ PER_ARCH_FUNCS(volcanic);
       .transfer_ctx_destroy = pvr_srv_winsys_transfer_ctx_destroy,            \
       .transfer_submit = pvr_##arch##_srv_winsys_transfer_submit,             \
       .null_job_submit = pvr_srv_winsys_null_job_submit,                      \
+      .fbsc_invalidate = pvr_srv_winsys_fbsc_invalidate,                      \
    }
 
 SRV_WINSYS(rogue);

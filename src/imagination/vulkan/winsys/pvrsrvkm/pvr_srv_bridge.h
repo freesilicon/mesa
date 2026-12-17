@@ -64,6 +64,7 @@
 #define PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPAGES 25UL
 #define PVR_SRV_BRIDGE_MM_HEAPCFGHEAPCOUNT 30UL
 #define PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS 32UL
+#define PVR_SRV_BRIDGE_MM_DEVMEMINVALIDATEFBSCTABLE_DDK26 21UL
 
 #define PVR_SRV_BRIDGE_DMABUF 11UL
 
@@ -394,6 +395,19 @@ struct pvr_srv_devmem_int_reserve_range_and_map_pmr_ddk26_cmd {
    uint64_t size;
    void *server_heap;
    void *pmr;
+} PACKED;
+
+/******************************************************************************
+   PVR_SRV_BRIDGE_MM_DEVMEMINVALIDATEFBSCTABLE structs
+ ******************************************************************************/
+
+struct pvr_srv_devmem_invalidate_fbsc_table_cmd {
+   uint64_t entry_mask;
+   uint64_t devmem_server_ctx;
+} PACKED;
+
+struct pvr_srv_devmem_invalidate_fbsc_table_ret {
+   enum pvr_srv_error error;
 } PACKED;
 
 /******************************************************************************
@@ -1165,6 +1179,8 @@ pvr_srv_lookup_abi(uint32_t ddk_major, uint32_t ddk_minor, uint32_t ddk_build)
          .rgxcmp_kick_cdm = 8U,
          .mm_devmem_reserve_range_and_map_pmr = 16U,
          .mm_devmem_unreserve_range = 17U,
+         .mm_invalidate_fbsc_table =
+            PVR_SRV_BRIDGE_MM_DEVMEMINVALIDATEFBSCTABLE_DDK26,
          .rgxta3d_create_hwrt_dataset = 11U,
          .rgxta3d_destroy_hwrt_dataset = 0U,
          .rgxta3d_create_free_list = 12U,
@@ -1613,5 +1629,10 @@ VkResult pvr_srv_rgx_kick_render2_ddk25(
    uint32_t num_indices,
    uint32_t num_mrts,
    uint64_t deadline);
+
+VkResult pvr_srv_devmem_invalidate_fbsc_table(int fd,
+                                              const struct pvr_srv_abi *abi,
+                                              uint64_t entry_mask,
+                                              void *server_memctx);
 
 #endif /* PVR_SRV_BRIDGE_H */

@@ -2598,3 +2598,38 @@ VkResult pvr_srv_rgx_kick_render2_ddk25(
 
    return VK_SUCCESS;
 }
+
+VkResult pvr_srv_devmem_invalidate_fbsc_table(int fd,
+                                              const struct pvr_srv_abi *abi,
+                                              uint64_t entry_mask,
+                                              void *server_memctx)
+{
+   if (!abi->mm_invalidate_fbsc_table)
+      return VK_SUCCESS;
+
+   struct pvr_srv_devmem_invalidate_fbsc_table_cmd cmd = {
+      .entry_mask = entry_mask,
+      .devmem_server_ctx = (uint64_t)(uintptr_t)server_memctx,
+   };
+   struct pvr_srv_devmem_invalidate_fbsc_table_ret ret = {
+      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   STATIC_ASSERT(sizeof(cmd) == 16U);
+   STATIC_ASSERT(sizeof(ret) == 4U);
+
+   int result = pvr_srv_bridge_call(fd,
+                                    PVR_SRV_BRIDGE_MM,
+                                    abi->mm_invalidate_fbsc_table,
+                                    &cmd,
+                                    sizeof(cmd),
+                                    &ret,
+                                    sizeof(ret));
+   if (result || ret.error != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "PVR_SRV_BRIDGE_MM_DEVMEMINVALIDATEFBSCTABLE",
+                           ret);
+   }
+
+   return VK_SUCCESS;
+}

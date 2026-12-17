@@ -329,11 +329,11 @@ Clean-room Volcanic Control Register (CR) definitions with verified provenance:
   </struct>
 
   <struct name="ISP_ZLOAD_BASE" length="2">
-    <field name="addr" start="4" end="39" shift="4" type="address"/>
+    <field name="addr" start="4" end="47" shift="4" type="address"/>
   </struct>
 
   <struct name="ISP_STENCIL_LOAD_BASE" length="2">
-    <field name="addr" start="4" end="39" shift="4" type="address"/>
+    <field name="addr" start="4" end="47" shift="4" type="address"/>
     <field name="enable" start="0" end="0" type="bool"/>
   </struct>
 

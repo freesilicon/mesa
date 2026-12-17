@@ -63,6 +63,8 @@ struct pvr_winsys_heaps {
    struct pvr_winsys_heap *pds_indirect_heap;
    struct pvr_winsys_heap *vdm_dce_heap;
    struct pvr_winsys_heap *texture_state_heap;
+   struct pvr_winsys_heap *fbcdc_heap;
+   struct pvr_winsys_heap *fbcdc_large_heap;
 };
 
 struct pvr_winsys_static_data_offsets {
@@ -507,6 +509,8 @@ struct pvr_winsys_ops {
                                struct vk_sync_wait *waits,
                                uint32_t wait_count,
                                struct vk_sync_signal *signal_sync);
+
+   VkResult (*fbsc_invalidate)(struct pvr_winsys *ws, uint64_t entry_mask);
 };
 
 struct pvr_winsys {

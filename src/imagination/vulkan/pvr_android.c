@@ -23,6 +23,7 @@
 #   include "pvr_image.h"
 #   include "pvr_physical_device.h"
 #   include "pvr_winsys.h"
+#   include "volcanic/pvr_volcanic_fbcdc.h"
 #   include "util/macros.h"
 #   include "util/u_math.h"
 #   include "vk_android.h"
@@ -86,8 +87,6 @@
 #   define PVR_MOD_FBCDC_8x8_V14 0x9200000000000022ULL
 #   define PVR_MOD_FBCDC_16x4_V14 0x9200000000000027ULL
 #   define PVR_MOD_FBCDC_32x2_V14 0x920000000000002cULL
-#   define PVR_MOD_FBCDC_LOSSY50_8x8_V14 0x9200000000000025ULL
-#   define PVR_MOD_FBCDC_LOSSY50_16x4_V14 0x920000000000002aULL
 
 struct pvr_gralloc_meta_plane {
    int64_t offset;
@@ -134,15 +133,14 @@ static uint64_t pvr_gralloc_compression_to_modifier(uint64_t compression_enum)
    case 2:
       return PVR_MOD_ARM_AFBC_BASE;
    case 3:
+   case 6:
       return PVR_MOD_FBCDC_8x8_V14;
    case 4:
+   case 7:
       return PVR_MOD_FBCDC_16x4_V14;
    case 5:
+   case 8:
       return PVR_MOD_FBCDC_32x2_V14;
-   case 6:
-      return PVR_MOD_FBCDC_LOSSY50_8x8_V14;
-   case 7:
-      return PVR_MOD_FBCDC_LOSSY50_16x4_V14;
    default:
       return DRM_FORMAT_MOD_INVALID;
    }
@@ -472,7 +470,8 @@ static VkResult pvr_android_extract_image_ahb_layout(
    struct AHardwareBuffer *ahb,
    const struct pvr_image *image,
    VkSubresourceLayout layouts_out[PVR_MAX_PLANE_COUNT],
-   uint8_t *plane_count_out)
+   uint8_t *plane_count_out,
+   uint64_t *drm_modifier_out)
 {
    const native_handle_t *handle = vk_android_ahb_get_native_handle(ahb);
    if (!handle || handle->numFds < 1 || handle->data[0] < 0)
@@ -507,14 +506,21 @@ static VkResult pvr_android_extract_image_ahb_layout(
       return result;
 
    *plane_count_out = (uint8_t)mod.drmFormatModifierPlaneCount;
+   if (drm_modifier_out)
+      *drm_modifier_out = mod.drmFormatModifier;
    return VK_SUCCESS;
 }
 
-static void pvr_android_apply_ahb_layout(
+static VkResult pvr_android_apply_ahb_layout(
+   const struct pvr_device *device,
    struct pvr_image *image,
+   uint64_t drm_modifier,
    const VkSubresourceLayout *layouts,
    uint8_t plane_count)
 {
+   image->vk.drm_format_mod = drm_modifier;
+   image->memlayout = PVR_MEMLAYOUT_LINEAR;
+
    for (uint8_t p = 0; p < image->plane_count && p < plane_count; p++) {
       const VkSubresourceLayout *layout = &layouts[p];
       const VkFormat plane_format =
@@ -529,7 +535,18 @@ static void pvr_android_apply_ahb_layout(
       image->planes[p].has_explicit_layout = true;
    }
 
+   if (drm_modifier != DRM_FORMAT_MOD_LINEAR) {
+      if (image->plane_count == 0U ||
+          !pvr_volcanic_fbcdc_setup_external_image(
+             device, image, drm_modifier, image->planes[0].physical_extent.width)) {
+         return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      }
+   } else {
+      memset(&image->fbcdc, 0, sizeof(image->fbcdc));
+   }
+
    pvr_image_setup_mip_levels(image);
+   return VK_SUCCESS;
 }
 
 VkResult pvr_android_bind_image_memory(struct pvr_device *device,
@@ -567,21 +584,26 @@ VkResult pvr_android_bind_image_memory(struct pvr_device *device,
       if ((*mem)->ahb_plane_count != image->plane_count)
          return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
-      pvr_android_apply_ahb_layout(image,
-                                   (*mem)->ahb_plane_layouts,
-                                   (*mem)->ahb_plane_count);
+      return pvr_android_apply_ahb_layout(device,
+                                          image,
+                                          (*mem)->ahb_drm_modifier,
+                                          (*mem)->ahb_plane_layouts,
+                                          (*mem)->ahb_plane_count);
    } else if (*mem && (*mem)->vk.ahardware_buffer) {
       VkSubresourceLayout layouts[PVR_MAX_PLANE_COUNT];
       uint8_t plane_count = 0;
+      uint64_t drm_modifier = DRM_FORMAT_MOD_LINEAR;
       VkResult result = pvr_android_extract_image_ahb_layout(
-         device, (*mem)->vk.ahardware_buffer, image, layouts, &plane_count);
+         device, (*mem)->vk.ahardware_buffer, image, layouts, &plane_count,
+         &drm_modifier);
       if (result != VK_SUCCESS)
          return result;
 
       if (plane_count != image->plane_count)
          return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
-      pvr_android_apply_ahb_layout(image, layouts, plane_count);
+      return pvr_android_apply_ahb_layout(
+         device, image, drm_modifier, layouts, plane_count);
    }
 
    return VK_SUCCESS;
@@ -792,7 +814,9 @@ pvr_GetAndroidHardwareBufferPropertiesANDROID(
                                                               desc.width,
                                                               desc.height,
                                                               &meta);
-      if (has_meta && meta.drm_modifier != DRM_FORMAT_MOD_LINEAR) {
+      if (has_meta && meta.drm_modifier != DRM_FORMAT_MOD_LINEAR &&
+          !(pvr_volcanic_fbcdc_is_enabled(device) &&
+            pvr_volcanic_fbcdc_modifier_info(meta.drm_modifier, NULL, NULL))) {
          return vk_errorf(device,
                           VK_ERROR_INVALID_EXTERNAL_HANDLE,
                           "Unsupported external AHB modifier 0x%" PRIx64
@@ -898,13 +922,15 @@ VkResult pvr_android_import_ahb(struct pvr_device *device,
       VK_FROM_HANDLE(pvr_image, image, dedicated->image);
       VkSubresourceLayout layouts[PVR_MAX_PLANE_COUNT];
       uint8_t plane_count = 0;
+      uint64_t drm_modifier = DRM_FORMAT_MOD_LINEAR;
       VkResult result = pvr_android_extract_image_ahb_layout(
-         device, ahb, image, layouts, &plane_count);
+         device, ahb, image, layouts, &plane_count, &drm_modifier);
       if (result != VK_SUCCESS)
          return result;
 
       mem->has_ahb_layout = true;
       mem->ahb_plane_count = plane_count;
+      mem->ahb_drm_modifier = drm_modifier;
       memcpy(mem->ahb_plane_layouts,
              layouts,
              sizeof(VkSubresourceLayout) * mem->ahb_plane_count);

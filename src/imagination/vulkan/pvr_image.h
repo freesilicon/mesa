@@ -20,6 +20,7 @@
 
 #include "pvr_common.h"
 #include "pvr_types.h"
+#include "volcanic/pvr_volcanic_fbcdc.h"
 
 struct pvr_device;
 struct pvr_device_info;
@@ -78,6 +79,8 @@ struct pvr_image {
    bool has_bptc_shadow;
    enum pvr_memlayout bptc_shadow_memlayout;
    struct pvr_image_plane bptc_shadow_plane;
+
+   struct pvr_volcanic_fbcdc_image fbcdc;
 };
 
 /* Gets the first plane and asserts we only have one plane. For use in areas
