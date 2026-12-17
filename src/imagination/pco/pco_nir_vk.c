@@ -33,6 +33,21 @@ set_resource_used(pco_common_data *common, unsigned desc_set, unsigned binding)
    binding_data->used = true;
 }
 
+static void
+mark_resource_access(pco_common_data *common,
+                     unsigned desc_set,
+                     unsigned binding,
+                     nir_def *elem)
+{
+   set_resource_used(common, desc_set, binding);
+   pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
+   const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
+   if (!desc_set_data->is_push && binding_data->offset != ~0U && elem &&
+       !nir_scalar_is_const(nir_scalar_resolved(elem, 0))) {
+      desc_set_data->dynamic_access = true;
+   }
+}
+
 /**
  * \brief Lowers load_vulkan_descriptor.
  *
@@ -47,18 +62,34 @@ static bool lower_load_vulkan_descriptor(nir_builder *b,
                                          nir_intrinsic_instr *intr,
                                          pco_common_data *common)
 {
-   nir_intrinsic_instr *vk_res_idx = nir_src_as_intrinsic(intr->src[0]);
-   assert(vk_res_idx->intrinsic == nir_intrinsic_vulkan_resource_index);
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *elem = nir_imm_int(b, 0);
+   bool has_elem = false;
+   nir_intrinsic_instr *vk_res_idx = NULL;
+   nir_def *cur = intr->src[0].ssa;
+   while (true) {
+      nir_intrinsic_instr *src_intr = nir_def_as_intrinsic(cur);
+      if (src_intr->intrinsic == nir_intrinsic_vulkan_resource_reindex) {
+         nir_def *idx = src_intr->src[1].ssa;
+         elem = has_elem ? nir_iadd(b, elem, idx) : idx;
+         has_elem = true;
+         cur = src_intr->src[0].ssa;
+      } else {
+         assert(src_intr->intrinsic == nir_intrinsic_vulkan_resource_index);
+         vk_res_idx = src_intr;
+         nir_def *idx = vk_res_idx->src[0].ssa;
+         elem = has_elem ? nir_iadd(b, elem, idx) : idx;
+         break;
+      }
+   }
 
    assert(nir_intrinsic_desc_type(intr) == nir_intrinsic_desc_type(vk_res_idx));
 
    unsigned desc_set = nir_intrinsic_desc_set(vk_res_idx);
    unsigned binding = nir_intrinsic_binding(vk_res_idx);
-   nir_def *elem = vk_res_idx->src[0].ssa;
 
-   set_resource_used(common, desc_set, binding);
-
-   b->cursor = nir_before_instr(&intr->instr);
+   mark_resource_access(common, desc_set, binding, elem);
 
    uint32_t desc_set_binding = pco_pack_desc(desc_set, binding);
    nir_def *desc_ref =
@@ -70,17 +101,24 @@ static bool lower_load_vulkan_descriptor(nir_builder *b,
 
 static nir_def *array_elem_from_deref(nir_builder *b, nir_deref_instr *deref)
 {
-   nir_def *array_elem = nir_imm_int(b, 0);
-   if (deref->deref_type != nir_deref_type_var) {
-      assert(deref->deref_type == nir_deref_type_array);
+   nir_def *array_elem = NULL;
+   nir_deref_instr *cur = deref;
+   while (cur && cur->deref_type != nir_deref_type_var) {
+      if (cur->deref_type == nir_deref_type_array) {
+         nir_def *idx = cur->arr.index.ssa;
+         unsigned elem_mult = MAX2(glsl_get_aoa_size(cur->type), 1U);
+         if (elem_mult > 1U)
+            idx = nir_imul_imm(b, idx, elem_mult);
+         array_elem = array_elem ? nir_iadd(b, array_elem, idx) : idx;
+      } else {
+         assert(cur->deref_type == nir_deref_type_cast);
+      }
 
-      array_elem = deref->arr.index.ssa;
-
-      deref = nir_deref_instr_parent(deref);
+      cur = nir_deref_instr_parent(cur);
    }
 
-   assert(deref->deref_type == nir_deref_type_var);
-   return array_elem;
+   assert(cur && cur->deref_type == nir_deref_type_var);
+   return array_elem ? array_elem : nir_imm_int(b, 0);
 }
 
 static inline bool is_comb_img_smp(unsigned desc_set,
@@ -110,7 +148,7 @@ static bool lower_tex_deref_to_binding(nir_builder *b,
    unsigned binding = var->data.binding;
    nir_def *elem = array_elem_from_deref(b, deref);
 
-   set_resource_used(common, desc_set, binding);
+   mark_resource_access(common, desc_set, binding, elem);
 
    uint32_t desc_set_binding = pco_pack_desc(desc_set, binding);
    if (deref_src->src_type == nir_tex_src_texture_deref) {
@@ -185,7 +223,8 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
 
    unsigned desc_set = var->data.descriptor_set;
    unsigned binding = var->data.binding;
-   set_resource_used(&data->common, desc_set, binding);
+   nir_def *elem = array_elem_from_deref(b, deref);
+   mark_resource_access(&data->common, desc_set, binding, elem);
 
    if (nir_intrinsic_format(intr) == PIPE_FORMAT_NONE)
       nir_intrinsic_set_format(intr, var->data.image.format);
@@ -204,7 +243,6 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
       onchip &= !is_stencil;
 
       if (onchip) {
-         nir_def *elem = array_elem_from_deref(b, deref);
          nir_def *index = nir_vec4(b,
                                    nir_imm_int(b, desc_set),
                                    nir_imm_int(b, binding),
@@ -226,7 +264,6 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
       data->common.uses.point_sampler = true;
    }
 
-   nir_def *elem = array_elem_from_deref(b, deref);
    nir_def *index =
       nir_vec3(b, nir_imm_int(b, desc_set), nir_imm_int(b, binding), elem);
 
