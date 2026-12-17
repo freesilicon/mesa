@@ -3204,6 +3204,27 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                            &cmd_buffer->sub_cmds,
                            link) {
          if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
+            if (sub_cmd->tess_resets.size) {
+               /* Reset per-draw atomic/chunk headers before re-running Pass 1
+                * so resubmitting a recorded command buffer starts cleanly even
+                * after a prior chunked overflow replay.
+                */
+               if (queue->volcanic_wait_sync) {
+                  result = pvr_volcanic_wait_queue_sync_complete(queue);
+                  if (result != VK_SUCCESS)
+                     goto out;
+               }
+               util_dynarray_foreach (&sub_cmd->tess_resets,
+                                      struct pvr_volcanic_tess_reset,
+                                      reset) {
+                  struct pvr_volcanic_tess_draw_cmd init_cmd = {
+                     .chunk_patch_start = 0U,
+                     .chunk_patch_end = reset->patch_count,
+                  };
+                  memcpy(reset->draw_cmd_bo->bo->map, &init_cmd, sizeof(init_cmd));
+               }
+               pvr_cpu_to_device_barrier();
+            }
             const bool non_empty = !pvr_csb_is_empty(&sub_cmd->control_stream);
             result = pvr_volcanic_submit_compute_sub_cmd(device, queue, sub_cmd);
             if (result == VK_SUCCESS) {

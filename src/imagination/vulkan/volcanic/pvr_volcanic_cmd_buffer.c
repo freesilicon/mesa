@@ -792,6 +792,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       util_dynarray_fini(&sub_cmd->query_ops);
       util_dynarray_fini(&sub_cmd->pre_timestamp_ops);
       util_dynarray_fini(&sub_cmd->post_timestamp_ops);
+      util_dynarray_fini(&sub_cmd->tess_resets);
       if (sub_cmd->wait_events)
          vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->wait_events);
       if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
@@ -1467,6 +1468,7 @@ pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer
    sub_cmd->query_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->pre_timestamp_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->post_timestamp_ops = UTIL_DYNARRAY_INIT;
+   sub_cmd->tess_resets = UTIL_DYNARRAY_INIT;
    if (type == PVR_SUB_CMD_TYPE_COMPUTE) {
       pvr_csb_init(cmd_buffer->device,
                    PVR_CMD_STREAM_TYPE_COMPUTE,
@@ -8258,6 +8260,7 @@ pvr_volcanic_ensure_gs_pre_compute_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd,
    gs_sub->query_ops = UTIL_DYNARRAY_INIT;
    gs_sub->pre_timestamp_ops = UTIL_DYNARRAY_INIT;
    gs_sub->post_timestamp_ops = UTIL_DYNARRAY_INIT;
+   gs_sub->tess_resets = UTIL_DYNARRAY_INIT;
    pvr_csb_init(cmd->device, PVR_CMD_STREAM_TYPE_COMPUTE, &gs_sub->control_stream);
    if (cmd->device->volcanic.recycle_csb_bos)
       gs_sub->control_stream.recycle_bo_list = &cmd->free_csb_bos;
@@ -8650,6 +8653,11 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
       .chunk_patch_end = patch_count,
    };
    memcpy(draw_cmd_bo->bo->map, &init_cmd, sizeof(init_cmd));
+   const struct pvr_volcanic_tess_reset tess_reset = {
+      .draw_cmd_bo = draw_cmd_bo,
+      .patch_count = patch_count,
+   };
+   util_dynarray_append(&comp_sub->tess_resets, tess_reset);
 
    struct pvr_volcanic_tess_params params = {
       .draw_cmd_va = draw_cmd_bo->vma->dev_addr.addr,
@@ -9183,6 +9191,7 @@ pvr_volcanic_run_work_compute_sub(struct pvr_volcanic_cmd_buffer *work,
    }
    pvr_csb_finish(&comp_sub->control_stream);
    util_dynarray_fini(&comp_sub->shmem_patches);
+   util_dynarray_fini(&comp_sub->tess_resets);
    return res;
 }
 
@@ -9198,6 +9207,7 @@ pvr_volcanic_init_work_compute_sub(struct pvr_volcanic_cmd_buffer *work,
       .query_ops = UTIL_DYNARRAY_INIT,
       .pre_timestamp_ops = UTIL_DYNARRAY_INIT,
       .post_timestamp_ops = UTIL_DYNARRAY_INIT,
+      .tess_resets = UTIL_DYNARRAY_INIT,
    };
    pvr_csb_init(work->device, PVR_CMD_STREAM_TYPE_COMPUTE, &comp_sub->control_stream);
 }
@@ -9646,6 +9656,7 @@ static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
             else {
                pvr_csb_finish(&comp_sub.control_stream);
                util_dynarray_fini(&comp_sub.shmem_patches);
+               util_dynarray_fini(&comp_sub.tess_resets);
             }
             if (t_res != VK_SUCCESS) {
                work->status = t_res;

@@ -9115,6 +9115,51 @@ main(int argc, char **argv)
             const uint8_t exp_c[4] = { 64, 128, 128, 255 };
             verify_rt_px(&c, &rt, 32, 32, exp_c, 6, "TESS-7b 72x64x64 overflow chunk stress");
          }
+
+         /* TESS-7c: Resubmit the same 72x64x64 chunked-overflow VkCommandBuffer
+          * twice without re-recording to verify draw_cmd_bo / cpu_chunk_mode reset.
+          */
+         CHECK_VK(c.ResetFences(c.dev, 1, &c.fence));
+         CHECK_VK(c.ResetCommandBuffer(c.cmd, 0));
+         {
+            VkCommandBufferBeginInfo cbi = {
+               .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+               .flags = 0U,
+            };
+            CHECK_VK(c.BeginCommandBuffer(c.cmd, &cbi));
+         }
+         begin_rp_clear(&c, &rt, clr, true);
+         c.CmdBindPipeline(c.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_fodd);
+         c.CmdPushConstants(c.cmd, tess_pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                            0, sizeof(stress_lvl), &stress_lvl);
+         c.CmdBindVertexBuffers(c.cmd, 0, 1, &vb_t, &zero_off);
+         c.CmdDraw(c.cmd, 4, 72, 3, 0);
+         c.CmdEndRenderPass(c.cmd);
+         copy_rt_to_readback(&c, &rt);
+         CHECK_VK(c.EndCommandBuffer(c.cmd));
+         for (uint32_t sub_iter = 0U; sub_iter < 2U; sub_iter++) {
+            if (verify_pixels) {
+               void *rmap = NULL;
+               CHECK_VK(c.MapMemory(c.dev, rt.read_mem, 0,
+                                    (VkDeviceSize)rt.w * rt.h * 4U, 0, &rmap));
+               memset(rmap, 0x33, (size_t)rt.w * rt.h * 4U);
+               c.UnmapMemory(c.dev, rt.read_mem);
+            }
+            CHECK_VK(c.ResetFences(c.dev, 1, &c.fence));
+            VkSubmitInfo si = {
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1,
+               .pCommandBuffers = &c.cmd,
+            };
+            CHECK_VK(c.QueueSubmit(c.queue, 1, &si, c.fence));
+            CHECK_VK(c.WaitForFences(c.dev, 1, &c.fence, VK_TRUE, 10000000000ULL));
+            if (verify_pixels) {
+               const uint8_t exp_c[4] = { 64, 128, 128, 255 };
+               verify_rt_px(&c, &rt, 32, 32, exp_c, 6,
+                            sub_iter == 0U ? "TESS-7c overflow resubmit 1"
+                                           : "TESS-7c overflow resubmit 2");
+            }
+         }
       }
 
       c.DestroyBuffer(c.dev, xfb_t, NULL);

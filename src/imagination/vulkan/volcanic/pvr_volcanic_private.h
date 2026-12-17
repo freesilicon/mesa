@@ -659,6 +659,11 @@ struct pvr_volcanic_shmem_patch {
    bool usc_common_shared;
 };
 
+struct pvr_volcanic_tess_reset {
+   struct pvr_bo *draw_cmd_bo;
+   uint32_t patch_count;
+};
+
 struct pvr_volcanic_sub_cmd {
    struct list_head link;
    enum pvr_sub_cmd_type type;
@@ -679,6 +684,7 @@ struct pvr_volcanic_sub_cmd {
    struct util_dynarray query_ops;
    struct util_dynarray pre_timestamp_ops;
    struct util_dynarray post_timestamp_ops;
+   struct util_dynarray tess_resets;
    bool has_xfb_writes;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
