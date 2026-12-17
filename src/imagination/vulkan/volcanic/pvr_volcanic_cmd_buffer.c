@@ -5340,6 +5340,9 @@ static bool pvr_volcanic_build_stage_sh_pds(
    uint32_t scratch_size,
    uint32_t scratch_start,
    uint32_t scratch_count,
+   uint32_t spill_size,
+   uint32_t spill_start,
+   uint32_t spill_count,
    struct pvr_volcanic_compute_pds_prog *prog_out,
    pvr_dev_addr_t *code_off_out,
    pvr_dev_addr_t *data_off_out,
@@ -5367,6 +5370,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
    bool tmpl_hit =
       tmpl->valid &&
       scratch_size == 0U &&
+      spill_size == 0U &&
       !xfb_active &&
       !(!fragment && pipe->graphics.vs_gs_out_va_count == 2U) &&
       tmpl->pipe == pipe &&
@@ -5539,7 +5543,12 @@ static bool pvr_volcanic_build_stage_sh_pds(
                                        &cmd_buffer->scratch_bo,
                                        &cmd_buffer->scratch_bo_size,
                                        sh_buf, total_sh_dw, scratch_size,
-                                       (pco_range){ .start = scratch_start, .count = scratch_count }))
+                                       (pco_range){ .start = scratch_start, .count = scratch_count }) ||
+       !pvr_volcanic_write_instance_bo(cmd_buffer,
+                                       &cmd_buffer->spill_bo,
+                                       &cmd_buffer->spill_bo_size,
+                                       sh_buf, total_sh_dw, spill_size,
+                                       (pco_range){ .start = spill_start, .count = spill_count }))
       return false;
 
    for (uint32_t s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
@@ -6084,6 +6093,9 @@ static void pvr_volcanic_emit_dce_draw_common(
                                            pipe->graphics.fs_scratch_size,
                                            pipe->graphics.fs_scratch_start,
                                            pipe->graphics.fs_scratch_count,
+                                           pipe->graphics.fs_spill_size,
+                                           pipe->graphics.fs_spill_start,
+                                           pipe->graphics.fs_spill_count,
                                            &tex_pds,
                                            &code_off,
                                            &data_off,
@@ -7022,6 +7034,9 @@ static void pvr_volcanic_emit_dce_draw_common(
                                            pipe->graphics.vs_scratch_size,
                                            pipe->graphics.vs_scratch_start,
                                            pipe->graphics.vs_scratch_count,
+                                           pipe->graphics.vs_spill_size,
+                                           pipe->graphics.vs_spill_start,
+                                           pipe->graphics.vs_spill_count,
                                            &vs_sh_pds,
                                            &vs_sh_code,
                                            &vs_sh_data,

@@ -113,6 +113,9 @@ void pco_encode_ir(pco_ctx *ctx, pco_shader *shader)
 {
    util_dynarray_init(&shader->binary, shader);
 
+   if (shader->encode_status != PCO_ENCODE_STATUS_NOT_ENCODED)
+      return;
+
    if (!pco_arch_supports_binary_encoding(ctx->dev_info)) {
       shader->encode_status = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
       mesa_loge("PCO binary encoding is not supported for target architecture");

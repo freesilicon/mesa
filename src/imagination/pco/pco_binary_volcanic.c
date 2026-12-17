@@ -3380,6 +3380,9 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
    return vemit_append_packet(vc, w, len);
 }
 
+static bool vemit_alloc_scratch_temp(struct vemit_ctx *vc,
+                                     struct pco_volcanic_reg *out);
+
 static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
 {
    /* Shipping DXT-48-1536 BIT_LUT16 writing TEMP never reads SH directly in
@@ -3390,6 +3393,14 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
        b.src0.bank == PCO_VOLCANIC_BANK_SH) {
       struct pco_volcanic_reg tmp = vemit_pick_scratch_int(b.src1, b.src2);
       if (!vemit_sh_to_int(vc, b.cc, tmp, b.src0))
+         return false;
+      b.src0 = tmp;
+   }
+   /* Post-LUT shifts (sh_c != 0) must not read INTERNAL in src0. */
+   if (b.sh_c != 0U && b.src0.bank == PCO_VOLCANIC_BANK_INTERNAL) {
+      struct pco_volcanic_reg tmp;
+      if (!vemit_alloc_scratch_temp(vc, &tmp) ||
+          !vemit_bit_mov(vc, b.cc, tmp, b.src0))
          return false;
       b.src0 = tmp;
    }
@@ -7774,11 +7785,12 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
        * Compute flat_inst_id * spill_stride into r0 and latch spill_sh_base.
        */
       const pco_common_data *common = &vc->shader->data.common;
+      const unsigned spill_base = vc->shader->data.volcanic.reserved_temps;
       if (common->spilled_temps > 0U &&
           common->spill_info.count >= 3U &&
           common->spilled_temps * sizeof(uint32_t) <= UINT16_MAX &&
-          d0.bank == PCO_VOLCANIC_BANK_TEMP && d0.index == 0U &&
-          d1.bank == PCO_VOLCANIC_BANK_TEMP && d1.index == 1U &&
+          d0.bank == PCO_VOLCANIC_BANK_TEMP && d0.index == spill_base + 0U &&
+          d1.bank == PCO_VOLCANIC_BANK_TEMP && d1.index == spill_base + 1U &&
           s2.bank == PCO_VOLCANIC_BANK_SH &&
           s2.index == common->spill_info.start && (s2.index & 1U) == 0U &&
           s3.bank == PCO_VOLCANIC_BANK_SH &&
@@ -7815,10 +7827,10 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
        * (r2, r3) = slot * 4 + (r0, r1) -> keep byte offset in r2 over spill_sh_base.
        */
       if (vc->spill_base_folded &&
-          d0.bank == PCO_VOLCANIC_BANK_TEMP && d0.index == 2U &&
-          d1.bank == PCO_VOLCANIC_BANK_TEMP && d1.index == 3U &&
-          s2.bank == PCO_VOLCANIC_BANK_TEMP && s2.index == 0U &&
-          s3.bank == PCO_VOLCANIC_BANK_TEMP && s3.index == 1U &&
+          d0.bank == PCO_VOLCANIC_BANK_TEMP && d0.index == spill_base + 2U &&
+          d1.bank == PCO_VOLCANIC_BANK_TEMP && d1.index == spill_base + 3U &&
+          s2.bank == PCO_VOLCANIC_BANK_TEMP && s2.index == spill_base + 0U &&
+          s3.bank == PCO_VOLCANIC_BANK_TEMP && s3.index == spill_base + 1U &&
           !instr->src[0].neg && !instr->src[0].abs &&
           !instr->src[1].neg && !instr->src[1].abs &&
           !instr->src[2].neg && !instr->src[2].abs &&
