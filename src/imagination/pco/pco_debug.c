@@ -43,6 +43,9 @@ static const struct debug_named_value pco_debug_options[] = {
      "Skip attempting to allocate temps with the optimal amount during RA." },
    { "no_dma_cache", PCO_DEBUG_NO_DMA_CACHE, "Disable DMA cache." },
    { "preamble", PCO_DEBUG_PREAMBLE, "Enable preamble shader." },
+   { "volcanic_array_tao",
+     PCO_DEBUG_VOLCANIC_ARRAY_TAO,
+     "Keep legacy array TAO address-override lowering on Volcanic." },
    DEBUG_NAMED_VALUE_END,
 };
 
@@ -99,4 +102,10 @@ void pco_debug_init(void)
 {
    static util_once_flag flag = UTIL_ONCE_FLAG_INIT;
    util_call_once(&flag, pco_debug_init_once);
+}
+
+bool pco_volcanic_elide_array_tao(void)
+{
+   pco_debug_init();
+   return !PCO_DEBUG(VOLCANIC_ARRAY_TAO);
 }

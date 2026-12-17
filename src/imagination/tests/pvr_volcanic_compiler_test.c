@@ -9050,6 +9050,115 @@ static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+static void test_volcanic_array_tao_elision(pco_ctx *ctx)
+{
+   const uint64_t saved_debug = pco_debug;
+   const nir_lower_blend_channel replace = {
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_ZERO,
+   };
+
+   for (unsigned legacy = 0U; legacy <= 1U; legacy++) {
+      if (legacy)
+         pco_debug |= PCO_DEBUG_VOLCANIC_ARRAY_TAO;
+      else
+         pco_debug &= ~PCO_DEBUG_VOLCANIC_ARRAY_TAO;
+
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_sampler2darray");
+      b.shader->info.internal = false;
+      nir_variable *in_uv = nir_variable_create(b.shader, nir_var_shader_in,
+                                                glsl_vec_type(3), "uvw");
+      in_uv->data.location = VARYING_SLOT_VAR0;
+      in_uv->data.interpolation = INTERP_MODE_SMOOTH;
+      nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "color");
+      out_c->data.location = FRAG_RESULT_DATA0;
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = true;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 3;
+      tex->texture_index = pco_pack_desc(0, 0);
+      tex->sampler_index = pco_pack_desc(0, 0);
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_load_var(&b, in_uv));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_var(&b, out_c, &tex->def, 0xf);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 1U;
+      data.fs.uses.no_isp_feedback = true;
+      data.fs.uses.w = true;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.scalar_blend_const = true;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].rgb = replace;
+      data.fs.blend_opts.rt[0].alpha = replace;
+      data.fs.blend_opts.rt[0].colormask = 0xfU;
+
+      pco_binding_data bind0 = { .is_img_smp = true, .used = true };
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = 1;
+      data.common.desc_sets[0].bindings = &bind0;
+
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+      test_check(data.common.uses.usclib == (legacy != 0U),
+                 "sampler2DArray TAO elision drops unused usclib by default");
+
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+      data.fs.varyings[VARYING_SLOT_POS] = (pco_range){ .start = 0U, .count = 3U };
+      data.fs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 3U, .count = 9U };
+      data.common.coeffs = 12U;
+      data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 8U };
+      data.common.desc_sets[0].bindings[0].range =
+         (pco_range){ .start = 0U, .count = 8U, .stride = 8U };
+      data.common.shareds = 8U;
+
+      pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, mem_ctx);
+      test_check(shader != NULL, "sampler2DArray trans_nir");
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "sampler2DArray encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned ndw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      bool saw_smp = false;
+      for (unsigned pos = 0U, len = 0U; pos < ndw; pos += len) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[pos]);
+         len = pco_volcanic_packet_len(words + pos, ndw - pos);
+         test_check(len > 0U && pos + len <= ndw, "sampler2DArray packet len");
+         if (fam == PCO_VOLCANIC_FAM_SMP) {
+            struct pco_volcanic_smp smp = { 0 };
+            test_check(pco_volcanic_decode_smp(words + pos, len, &smp, NULL),
+                       "sampler2DArray decode smp");
+            if (legacy) {
+               test_check(smp.lodm == 0U && smp.pplod,
+                          "legacy array TAO uses BIAS+pplod");
+            } else {
+               test_check(smp.lodm == 3U && !smp.pplod,
+                          "elided array TAO keeps NORMAL lodm without pplod");
+            }
+            saw_smp = true;
+         }
+      }
+      test_check(saw_smp, "sampler2DArray emitted ISA_SMP");
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+
+   pco_debug = saved_debug;
+}
+
 int main(void)
 {
    struct pvr_device_info rogue_info = { 0 };
@@ -9131,6 +9240,7 @@ int main(void)
    test_volcanic_async_smp_pipelining(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
+   test_volcanic_array_tao_elision(volcanic_ctx);
 
    /* Intra-block vreg dead-gap liveness: 128 loop-carried accumulators updated
     * through 128 simultaneously live SSA intermediates must reuse vacated vreg

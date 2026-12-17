@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          2U
+#define PVR_VOLCANIC_CACHE_VERSION          3U
 
 struct pvr_volcanic_gfx_cache_header {
    uint32_t magic;
@@ -275,6 +275,7 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
    uint8_t robust = (uint8_t)(vs_robust | (fs_robust << 1));
    uint8_t allow_psiz =
       (pipeline->graphics.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) ? 1U : 0U;
+   uint8_t elide_tao = pco_volcanic_elide_array_tao() ? 1U : 0U;
    uint32_t stage_mask = (vs_stage ? VK_SHADER_STAGE_VERTEX_BIT : 0U) |
                          (fs_stage ? VK_SHADER_STAGE_FRAGMENT_BIT : 0U);
    _mesa_blake3_update(&ctx, &magic, sizeof(magic));
@@ -282,6 +283,7 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
    _mesa_blake3_update(&ctx, &bvnc, sizeof(bvnc));
    _mesa_blake3_update(&ctx, &robust, sizeof(robust));
    _mesa_blake3_update(&ctx, &allow_psiz, sizeof(allow_psiz));
+   _mesa_blake3_update(&ctx, &elide_tao, sizeof(elide_tao));
    _mesa_blake3_update(&ctx, &stage_mask, sizeof(stage_mask));
    _mesa_blake3_update(&ctx,
                        pipeline->graphics.color_attachment_locations,
@@ -378,6 +380,7 @@ pvr_volcanic_hash_compute_pipeline(struct pvr_device *device,
       (pco_volcanic_address_ivs_enabled() ? 8U : 0U) |
       (pco_volcanic_dual_batch_enabled() ? 16U : 0U) |
       (debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true) ? 32U : 0U) |
+      (pco_volcanic_elide_array_tao() ? 64U : 0U) |
       ((pco_volcanic_dot_tree_width() & 0xfU) << 8);
    _mesa_blake3_update(&ctx, &magic, sizeof(magic));
    _mesa_blake3_update(&ctx, &version, sizeof(version));
@@ -4049,12 +4052,14 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       uint32_t version = PVR_VOLCANIC_CACHE_VERSION;
       uint64_t bvnc = pvr_get_packed_bvnc(&device->pdevice->dev_info);
       uint8_t robust_u8 = stage_robust ? 1U : 0U;
+      uint8_t elide_tao = pco_volcanic_elide_array_tao() ? 1U : 0U;
       blake3_hash sh;
       vk_pipeline_hash_shader_stage(pipeline->pipeline_flags, vs_stage, NULL, sh);
       _mesa_blake3_update(&bctx, &magic, sizeof(magic));
       _mesa_blake3_update(&bctx, &version, sizeof(version));
       _mesa_blake3_update(&bctx, &bvnc, sizeof(bvnc));
       _mesa_blake3_update(&bctx, &robust_u8, sizeof(robust_u8));
+      _mesa_blake3_update(&bctx, &elide_tao, sizeof(elide_tao));
       _mesa_blake3_update(&bctx, sh, sizeof(sh));
       pvr_volcanic_hash_pipeline_layout(&bctx, stage_layout);
       _mesa_blake3_final(&bctx, cache_key);
@@ -4446,7 +4451,11 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
       uint32_t magic = PVR_VOLCANIC_GPL_FS_CACHE_MAGIC;
       uint32_t version = PVR_VOLCANIC_CACHE_VERSION;
       uint64_t bvnc = pvr_get_packed_bvnc(&device->pdevice->dev_info);
-      uint32_t meta[2] = { stage_robust ? 1U : 0U, samples };
+      uint32_t meta[3] = {
+         stage_robust ? 1U : 0U,
+         samples,
+         pco_volcanic_elide_array_tao() ? 1U : 0U,
+      };
       blake3_hash sh;
       vk_pipeline_hash_shader_stage(pipeline->pipeline_flags, fs_stage, NULL, sh);
       _mesa_blake3_update(&bctx, &magic, sizeof(magic));
