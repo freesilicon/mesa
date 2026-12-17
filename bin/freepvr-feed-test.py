@@ -62,16 +62,31 @@ def _make_adpkg(path: Path, bad_member: str | None = None, bad_meta: dict | None
 
 class FreePvrFeedTests(unittest.TestCase):
     def test_repo_feed_valid_and_matrix_in_sync(self) -> None:
+        idx_path = REPO_ROOT / "feed" / "index.json"
+        profs_path = REPO_ROOT / "feed" / "profiles.json"
+        matrix_path = REPO_ROOT / "feed" / "matrix.json"
+        pub_path = REPO_ROOT / "feed" / "freepvr-feed.pub"
+        sig_path = REPO_ROOT / "feed" / "index.json.minisig"
+
         res = ff.verify_all(
-            REPO_ROOT / "feed" / "index.json",
-            REPO_ROOT / "feed" / "profiles.json",
-            REPO_ROOT / "feed" / "matrix.json",
+            idx_path,
+            profs_path,
+            matrix_path,
             now_iso="2026-12-17T02:00:00Z",
-            allow_unsigned_draft=True,
+            pubkey_path=pub_path,
+            sig_path=sig_path,
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["channel"], "experimental")
-        expected_md = ff.render_matrix_markdown(REPO_ROOT / "feed" / "matrix.json")
+        with self.assertRaises(ff.FeedError):
+            ff.verify_all(
+                idx_path,
+                profs_path,
+                matrix_path,
+                now_iso="2026-12-17T02:00:00Z",
+                allow_unsigned_draft=True,
+            )
+        expected_md = ff.render_matrix_markdown(matrix_path)
         actual_md = (REPO_ROOT / "docs" / "freepvr" / "COMPATIBILITY.md").read_text(encoding="utf-8")
         self.assertEqual(actual_md, expected_md)
 
@@ -110,7 +125,7 @@ class FreePvrFeedTests(unittest.TestCase):
 
             # Tamper payload -> fail
             tampered_data = copy.deepcopy(idx_data)
-            tampered_data["sequence"] = 2
+            tampered_data["sequence"] = 99
             _write_json(idx_path, tampered_data)
             with self.assertRaises(ff.FeedError):
                 ff.verify_minisign_file(pub, sig_path, idx_path)
@@ -147,6 +162,7 @@ class FreePvrFeedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             idx = json.loads((REPO_ROOT / "feed" / "index.json").read_text(encoding="utf-8"))
+            idx["signatureStatus"] = "unsigned-draft"
             idx_path = _write_json(tmp / "index.json", idx)
             prev_path = _write_json(tmp / "prev.json", idx)
 
@@ -173,7 +189,7 @@ class FreePvrFeedTests(unittest.TestCase):
 
             # Revoked releaseId
             revoked = copy.deepcopy(idx)
-            revoked["sequence"] = 2
+            revoked["sequence"] = idx["sequence"] + 1
             revoked["revocations"] = ["freepvr-android-9ab761c7"]
             rev_path = _write_json(tmp / "revoked.json", revoked)
             with self.assertRaises(ff.FeedError):
@@ -259,14 +275,28 @@ class FreePvrFeedTests(unittest.TestCase):
             bad_prof["profiles"][0]["selector"]["deviceName"] = "Wrapper()"
             p_prof = _write_json(tmp / "bad_prof.json", bad_prof)
             with self.assertRaises(ff.FeedError):
-                ff.verify_all(REPO_ROOT / "feed" / "index.json", p_prof, REPO_ROOT / "feed" / "matrix.json", now_iso="2026-12-17T02:00:00Z", allow_unsigned_draft=True)
+                ff.verify_all(
+                    REPO_ROOT / "feed" / "index.json",
+                    p_prof,
+                    REPO_ROOT / "feed" / "matrix.json",
+                    now_iso="2026-12-17T02:00:00Z",
+                    pubkey_path=REPO_ROOT / "feed" / "freepvr-feed.pub",
+                    sig_path=REPO_ROOT / "feed" / "index.json.minisig",
+                )
 
             # Non-allowlisted profile setting -> fail
             bad_prof2 = copy.deepcopy(profs)
             bad_prof2["profiles"][0]["settings"]["arbitraryShellEnv"] = "rm -rf /"
             p_prof2 = _write_json(tmp / "bad_prof2.json", bad_prof2)
             with self.assertRaises(ff.FeedError):
-                ff.verify_all(REPO_ROOT / "feed" / "index.json", p_prof2, REPO_ROOT / "feed" / "matrix.json", now_iso="2026-12-17T02:00:00Z", allow_unsigned_draft=True)
+                ff.verify_all(
+                    REPO_ROOT / "feed" / "index.json",
+                    p_prof2,
+                    REPO_ROOT / "feed" / "matrix.json",
+                    now_iso="2026-12-17T02:00:00Z",
+                    pubkey_path=REPO_ROOT / "feed" / "freepvr-feed.pub",
+                    sig_path=REPO_ROOT / "feed" / "index.json.minisig",
+                )
 
     def test_adpkg_zip_slip_meta_and_build_draft_determinism(self) -> None:
         with tempfile.TemporaryDirectory() as td:
