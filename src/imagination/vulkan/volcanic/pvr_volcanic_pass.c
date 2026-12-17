@@ -52,27 +52,6 @@
 #define PVR_VOLCANIC_FL_ENTRY_SIZE 4U
 #define PVR_VOLCANIC_RT_ALIGN 64U
 
-static bool
-pvr_volcanic_env_flag_enabled(const char *name)
-{
-   const char *env = getenv(name);
-
-   /* Unset, empty, or "0..." stays a strict no-op. */
-   return env && env[0] != '\0' && env[0] != '0';
-}
-
-static bool
-pvr_volcanic_dump_rgn_enabled(void)
-{
-   return pvr_volcanic_env_flag_enabled("PVR_VOLCANIC_DUMP_RGN");
-}
-
-static bool
-pvr_volcanic_debug_3d_enabled(void)
-{
-   return pvr_volcanic_env_flag_enabled("PVR_VOLCANIC_DEBUG_3D");
-}
-
 static void
 pvr_volcanic_dump_u32_rows(const char *label,
                            const uint32_t *words,
@@ -105,9 +84,7 @@ pvr_volcanic_mapped_words(const struct pvr_bo *bo,
 void
 pvr_volcanic_dump_rt_rgn_headers(const struct pvr_rt_dataset *rt)
 {
-   if (!pvr_volcanic_dump_rgn_enabled())
-      return;
-   if (!rt)
+   if (!rt || !pvr_volcanic_dump_rgn_enabled(rt->device))
       return;
 
    /* Submit increments rt_data_idx before this dump runs. The slice that
@@ -329,7 +306,7 @@ VkResult pvr_volcanic_render_target_dataset_create(
    struct pvr_winsys_rt_dataset_create_info ws_info = { 0 };
    struct pvr_rt_dataset *rt;
    VkResult result;
-   const bool dump_rgn = pvr_volcanic_dump_rgn_enabled();
+   const bool dump_rgn = pvr_volcanic_dump_rgn_enabled(device);
    const uint32_t dump_map_flag =
       dump_rgn ? PVR_BO_ALLOC_FLAG_CPU_MAPPED : 0U;
 
@@ -427,7 +404,7 @@ VkResult pvr_volcanic_render_target_dataset_create(
    /* Opt-in: PVR_VOLCANIC_G4A2_BISECT=tpc_uncached marks the TPC
     * GPU-uncached. Unset (or any other value) leaves the cached alloc.
     */
-   const char *g4a2_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
+   const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(device);
    const bool tpc_uncached =
       g4a2_bisect && strcmp(g4a2_bisect, "tpc_uncached") == 0;
    const uint64_t tpc_flags =
@@ -482,7 +459,7 @@ VkResult pvr_volcanic_render_target_dataset_create(
       ALIGN_POT((num_pce + num_pde + num_pte) * PVR_VOLCANIC_PM_ADDRESS_SPACES *
                    PVR_VOLCANIC_MLIST_ENTRY_STRIDE,
                 PVR_VOLCANIC_PM_PAGE_SIZE);
-   if (dump_rgn || pvr_volcanic_debug_3d_enabled()) {
+   if (dump_rgn || pvr_volcanic_debug_3d_enabled(device)) {
       fprintf(stderr,
               "[pvr-volcanic] mlist_size=%u total_fl_pages=%llu\n",
               mlist_size,

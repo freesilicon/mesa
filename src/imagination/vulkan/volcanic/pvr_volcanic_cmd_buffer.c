@@ -987,7 +987,7 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
 
    /* Opt-in G4-A.2 IPP-stall bisect overrides (strictly NO-OP when unset). */
    {
-      const char *g4a2_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
+      const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(cmd_buffer->device);
       if (g4a2_bisect && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
           sub_cmd->draw_count > 0U) {
          if (strcmp(g4a2_bisect, "no_bgnd") == 0)
@@ -1041,7 +1041,7 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
          /* Opt-in: PVR_VOLCANIC_G4A2_BISECT=dce_barrier_term emits a
           * DCE_BARRIER QWORD immediately before PPP_TERMINATE. */
          {
-            const char *term_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
+            const char *term_bisect = pvr_volcanic_g4a2_bisect(cmd_buffer->device);
             if (term_bisect && strcmp(term_bisect, "dce_barrier_term") == 0) {
                uint64_t *bw =
                   pvr_arch_csb_alloc_dwords(&sub_cmd->control_stream, 2U);
@@ -4297,7 +4297,8 @@ static inline bool pvr_volcanic_pipe_is_dyn(
    return !pipe || BITSET_TEST(pipe->graphics.dynamic_states, state);
 }
 
-static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
+static uint32_t pvr_volcanic_build_eot_usc_path_a(const struct pvr_device *device,
+                                                  const uint32_t state_words[3],
                                                   uint32_t out[static 16])
 {
    uint32_t n = 0U;
@@ -4314,7 +4315,7 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(const uint32_t state_words[3],
     * PVR_VOLCANIC_G4A2_BISECT=eot_no_wop_shipping skips CTRL.WOP,
     * emits shipping EMITPIX.FREEP, and END fw=0.
     */
-   const char *eot_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
+   const char *eot_bisect = pvr_volcanic_g4a2_bisect(device);
    const bool eot_end_fw0 =
       eot_bisect && strcmp(eot_bisect, "eot_end_fw0") == 0;
    const bool eot_shipping =
@@ -4631,7 +4632,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       0x7540U);
    /* Opt-in G4-A.2 IPP-stall bisect modes (strictly NO-OP when unset). */
    {
-      const char *g4a2_bisect = device->volcanic.g4a2_bisect;
+      const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(cmd_buffer->device);
       if (g4a2_bisect &&
           (strcmp(g4a2_bisect, "tagwrite_disable") == 0 ||
            strcmp(g4a2_bisect, "no_bgnd") == 0 ||
@@ -4733,7 +4734,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
     * PDS data paired with static DRM_PVR_STATIC_DATA_AREA_EOT (0xF4001002).
     */
    sub_cmd->eot_usc_dwords = pvr_volcanic_build_eot_usc_path_a(
-      sub_cmd->pbe_state_words, sub_cmd->eot_usc_words);
+      cmd_buffer->device, sub_cmd->pbe_state_words, sub_cmd->eot_usc_words);
    pvr_dev_addr_t eot_usc_addr = PVR_DEV_ADDR_INVALID;
    if (pvr_volcanic_cmd_upload_usc(cmd_buffer,
                                    sub_cmd->eot_usc_words,
@@ -5502,7 +5503,7 @@ static void pvr_volcanic_emit_dce_draw_common(
    VkRect2D sc = scs[0];
 
    /* Optional env-gated bisect hooks (strictly NO-OP when unset). */
-   const char *g4a2_bisect = device->volcanic.g4a2_bisect;
+   const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(device);
    const bool bisect_ppp_only =
       g4a2_bisect && strcmp(g4a2_bisect, "ppp_only") == 0;
    const bool bisect_scissor_ppp =

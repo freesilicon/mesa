@@ -938,6 +938,36 @@ VK_DEFINE_HANDLE_CASTS(pvr_volcanic_cmd_buffer,
                        VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
 
+static inline bool
+pvr_volcanic_env_flag_is_set(const char *env)
+{
+   return env && env[0] != '\0' && env[0] != '0';
+}
+
+static inline const char *
+pvr_volcanic_g4a2_bisect(const struct pvr_device *device)
+{
+   if (device && device->volcanic.cache_env_opts)
+      return device->volcanic.g4a2_bisect;
+   return getenv("PVR_VOLCANIC_G4A2_BISECT");
+}
+
+static inline bool
+pvr_volcanic_dump_rgn_enabled(const struct pvr_device *device)
+{
+   if (device && device->volcanic.cache_env_opts)
+      return device->volcanic.dump_rgn;
+   return pvr_volcanic_env_flag_is_set(getenv("PVR_VOLCANIC_DUMP_RGN"));
+}
+
+static inline bool
+pvr_volcanic_debug_3d_enabled(const struct pvr_device *device)
+{
+   if (device && device->volcanic.cache_env_opts)
+      return device->volcanic.debug_3d;
+   return pvr_volcanic_env_flag_is_set(getenv("PVR_VOLCANIC_DEBUG_3D"));
+}
+
 VkResult pvr_volcanic_queues_create(struct pvr_device *device,
                                     const VkDeviceCreateInfo *pCreateInfo);
 void pvr_volcanic_queues_destroy(struct pvr_device *device);
