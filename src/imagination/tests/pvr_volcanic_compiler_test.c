@@ -2060,7 +2060,8 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
             assert(d.elem_count.bank == PCO_VOLCANIC_BANK_NONE);
          }
          if (d.op == PCO_VOLCANIC_DMA_IDF) {
-            assert(d.cc == PCO_VOLCANIC_CC_ALWAYS);
+            assert(d.cc == PCO_VOLCANIC_CC_ALWAYS ||
+                   d.cc == PCO_VOLCANIC_CC_EXEC_MASK);
             assert(d.sf == 1U || d.sf == 2U);
             assert(d.fence_set == (1U << (d.sf - 1U)));
             assert(d.cache_bypass && d.cache_coherent);
@@ -9633,6 +9634,85 @@ int main(void)
       test_check(len == 1U && w[0] == 0x802000acU, "psb_rd r0 <- pout0");
    }
 
+   /* Rank 3 BDA compiler tests: 8/16/64-bit, unaligned, PtrDiff, CMPXCHG/SUB,
+    * and fragment coherent global IO.
+    */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_bda_bit_sizes_ptrdiff");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *off = nir_ishl_imm(&b, lid, 4);
+      nir_def *addr0 = nir_uadd64_32(&b, nir_imm_int(&b, 0x40000), nir_imm_int(&b, 0), off);
+      nir_def *addr1 = nir_uadd64_32(&b, nir_imm_int(&b, 0x40000), nir_imm_int(&b, 0),
+                                     nir_iadd_imm(&b, off, 1));
+
+      /* 64-bit PtrDiff regression guard (must return 1x64, not uvec2). */
+      nir_def *diff = nir_build_addr_isub(&b, addr1, addr0,
+                                          nir_address_format_2x32bit_global);
+      test_check(diff->num_components == 1 && diff->bit_size == 64,
+                 "PtrDiff 2x32bit_global returns scalar 64-bit");
+      nir_store_global_2x32(&b, diff, addr0, .write_mask = 1, .align_mul = 8);
+
+      /* Unaligned 8-bit load and store must lower cleanly via RMW atomics. */
+      nir_def *byte_val = nir_load_global_2x32(&b, 1, 8, addr1, .align_mul = 1);
+      nir_store_global_2x32(&b, byte_val, addr1, .write_mask = 1, .align_mul = 1);
+
+      /* >4-component 32-bit and sparse write_mask store. */
+      nir_def *vec8 = nir_load_global_2x32(&b, 8, 32, addr0, .align_mul = 8);
+      nir_def *first4 = nir_channels(&b, vec8, 0xf);
+      nir_store_global_2x32(&b, first4, addr0, .write_mask = 0x5, .align_mul = 8);
+
+      /* Native 32-bit global atomic SUB + CMPXCHG. */
+      nir_def *sub_old = nir_global_atomic_2x32(&b, 32, addr0, nir_imm_int(&b, 3),
+                                                .atomic_op = nir_atomic_op_isub);
+      nir_def *cas_old = nir_global_atomic_swap_2x32(&b, 32, addr0, sub_old,
+                                                     nir_imm_int(&b, 9),
+                                                     .atomic_op = nir_atomic_op_cmpxchg);
+      nir_store_global_2x32(&b, cas_old, addr0, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *sh = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(sh != NULL && pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "bda compute shader encode OK");
+      test_check(!data.common.uses.usclib, "native CMPXCHG avoids usclib");
+
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
+      validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+      bool saw_sub = false, saw_cmpxchg = false, saw_and = false, saw_or = false;
+      for (unsigned i = 0, len; i < count; i += len) {
+         len = pco_volcanic_packet_len(words + i, count - i);
+         test_check(len && i + len <= count, "bda packet length");
+         struct pco_volcanic_dma dma;
+         if (pco_volcanic_decode_dma(words + i, len, &dma, NULL) &&
+             dma.op == PCO_VOLCANIC_DMA_ATOM32) {
+            if (dma.atomop == PCO_VOLCANIC_ATOM_SUB) {
+               test_check(dma.burst_bytes.index == 4U, "SUB burst_bytes=4");
+               saw_sub = true;
+            } else if (dma.atomop == PCO_VOLCANIC_ATOM_CMPXCHG) {
+               test_check(dma.burst_bytes.index == 8U, "CMPXCHG burst_bytes=8");
+               saw_cmpxchg = true;
+            } else if (dma.atomop == PCO_VOLCANIC_ATOM_AND) {
+               saw_and = true;
+            } else if (dma.atomop == PCO_VOLCANIC_ATOM_OR) {
+               saw_or = true;
+            }
+         }
+      }
+      test_check(saw_sub && saw_cmpxchg && saw_and && saw_or,
+                 "bda compute emitted ATOM32 SUB, CMPXCHG, AND, and OR");
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+
    /* Unbound or missing-var VS vertex attributes must not dereference NULL
     * in pco_nir_pvi / lower_pvi:
     *   - PIPE_FORMAT_NONE drops unused shader-in var and lowers load_input to (0,0,0,1).
@@ -9715,6 +9795,73 @@ int main(void)
       ralloc_free(mem_ctx);
    }
 
+   /* Fragment shader coherent BDA load/store must set bypass + coherent + IDF. */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "volcanic_fs_bda_coherent");
+      fb.shader->info.internal = false;
+
+      nir_def *addr = nir_vec2(&fb, nir_imm_int(&fb, 0x50000), nir_imm_int(&fb, 0));
+      nir_def *val = nir_load_global_2x32(&fb, 1, 32, addr,
+                                          .access = ACCESS_COHERENT,
+                                          .align_mul = 4);
+      nir_store_global_2x32(&fb, nir_iadd_imm(&fb, val, 1), addr,
+                            .write_mask = 1,
+                            .access = ACCESS_COHERENT,
+                            .align_mul = 4);
+
+      nir_variable *out_c = nir_variable_create(fb.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "color");
+      out_c->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&fb, out_c, nir_imm_vec4(&fb, 0.0f, 1.0f, 0.0f, 1.0f), 0xf);
+
+      pco_data fdata = { 0 };
+      fdata.fs.z_replicate = ~0u;
+      fdata.fs.rasterization_samples = 1U;
+      fdata.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      fdata.fs.blend_opts.scalar_blend_const = true;
+      fdata.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      fdata.fs.blend_opts.rt[0].colormask = 0xfU;
+
+      pco_preprocess_nir(volcanic_ctx, fb.shader, &fdata);
+      pco_lower_nir(volcanic_ctx, fb.shader, &fdata);
+      pco_postprocess_nir(volcanic_ctx, fb.shader, &fdata);
+      pco_shader *fsh = pco_trans_nir(volcanic_ctx, fb.shader, &fdata, mem_ctx);
+      test_check(fsh != NULL, "fs bda trans_nir");
+      pco_process_ir(volcanic_ctx, fsh);
+      pco_encode_ir(volcanic_ctx, fsh);
+      test_check(pco_shader_encode_status(fsh) == PCO_ENCODE_STATUS_OK,
+                 "fs bda encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(fsh);
+      const unsigned count = pco_shader_binary_size(fsh) / sizeof(*words);
+      validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+      bool saw_ld = false, saw_st = false, saw_idf = false;
+      for (unsigned i = 0, len; i < count; i += len) {
+         len = pco_volcanic_packet_len(words + i, count - i);
+         test_check(len && i + len <= count, "fs bda packet length");
+         struct pco_volcanic_dma dma;
+         if (pco_volcanic_decode_dma(words + i, len, &dma, NULL)) {
+            if (dma.op == PCO_VOLCANIC_DMA_LD) {
+               test_check(dma.cache_bypass && dma.cache_coherent,
+                          "FS coherent LD sets bypass and coherent");
+               saw_ld = true;
+            } else if (dma.op == PCO_VOLCANIC_DMA_ST) {
+               test_check(dma.cache_bypass && dma.cache_coherent,
+                          "FS coherent ST sets bypass and coherent");
+               saw_st = true;
+            } else if (dma.op == PCO_VOLCANIC_DMA_IDF) {
+               saw_idf = true;
+            }
+         }
+      }
+      test_check(saw_ld && saw_st && saw_idf, "fs bda emitted LD, ST, and IDF");
+      ralloc_free(fb.shader);
+      ralloc_free(mem_ctx);
+   }
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 

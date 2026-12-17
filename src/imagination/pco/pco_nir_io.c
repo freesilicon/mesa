@@ -1194,3 +1194,253 @@ bool pco_nir_prop_access(nir_shader *shader)
 
    return progress;
 }
+
+static nir_def *
+addr_2x32_add_imm(nir_builder *b, nir_def *addr, uint32_t offset)
+{
+   if (offset == 0)
+      return addr;
+
+   return nir_build_addr_iadd_imm(b,
+                                  addr,
+                                  nir_address_format_2x32bit_global,
+                                  nir_var_mem_global,
+                                  offset);
+}
+
+static nir_def *
+addr_2x32_align_down(nir_builder *b, nir_def *addr, uint32_t align_mask)
+{
+   nir_def *lo = nir_iand_imm(b, nir_channel(b, addr, 0), ~align_mask);
+   return nir_vec2(b, lo, nir_channel(b, addr, 1));
+}
+
+static bool
+lower_global_2x32_load(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   const unsigned bit_size = intr->def.bit_size;
+   const unsigned num_components = intr->def.num_components;
+   uint32_t align_mul = nir_intrinsic_align_mul(intr);
+   uint32_t whole_align_offset = nir_intrinsic_align_offset(intr);
+   if (align_mul == 0) {
+      align_mul = 1;
+      whole_align_offset = 0;
+   } else {
+      whole_align_offset %= align_mul;
+   }
+
+   const uint32_t whole_align = nir_combined_align(align_mul, whole_align_offset);
+   if (bit_size == 32 && num_components <= 4 && whole_align >= 4)
+      return false;
+
+   assert(bit_size >= 8 && util_is_power_of_two_nonzero(bit_size));
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *addr = intr->src[0].ssa;
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   const unsigned bytes_read = num_components * (bit_size / 8);
+
+   nir_def *chunks[NIR_MAX_VEC_COMPONENTS * sizeof(uint64_t)];
+   unsigned num_chunks = 0;
+   unsigned chunk_start = 0;
+
+   while (chunk_start < bytes_read) {
+      const unsigned bytes_left = bytes_read - chunk_start;
+      const uint32_t chunk_align_offset = (whole_align_offset + chunk_start) % align_mul;
+      const uint32_t chunk_align = nir_combined_align(align_mul, chunk_align_offset);
+      nir_def *chunk_addr = addr_2x32_add_imm(b, addr, chunk_start);
+
+      unsigned chunk_bytes;
+      if (chunk_align >= 4 && bytes_left >= 4) {
+         const unsigned chunk_dwords = MIN2(4U, bytes_left / 4U);
+         chunk_bytes = chunk_dwords * 4U;
+
+         nir_def *load = nir_load_global_2x32(b, chunk_dwords, 32, chunk_addr,
+                                              .access = access,
+                                              .align_mul = chunk_align,
+                                              .align_offset = 0);
+         assert(num_chunks < ARRAY_SIZE(chunks));
+         chunks[num_chunks++] = load;
+      } else {
+         nir_def *aligned_addr =
+            chunk_align < 4 ? addr_2x32_align_down(b, chunk_addr, 3) : chunk_addr;
+         const unsigned max_pad = chunk_align < 4 ? 4 - chunk_align : 0;
+         chunk_bytes = MIN2(bytes_left, 4U - max_pad);
+
+         nir_def *load = nir_load_global_2x32(b, 1, 32, aligned_addr,
+                                              .access = access,
+                                              .align_mul = 4,
+                                              .align_offset = 0);
+         if (chunk_align < 4) {
+            nir_def *pad = nir_iand_imm(b, nir_channel(b, chunk_addr, 0), 3);
+            load = nir_ushr(b, load, nir_imul_imm(b, pad, 8));
+         }
+
+         const unsigned chunk_bit_size =
+            MIN2(8U << (ffs(chunk_bytes) - 1), bit_size);
+         const unsigned chunk_num_components =
+            chunk_bytes / (chunk_bit_size / 8);
+
+         for (unsigned i = 0; i < chunk_num_components; i++) {
+            assert(num_chunks < ARRAY_SIZE(chunks));
+            chunks[num_chunks++] =
+               nir_extract_bits(b, &load, 1, i * chunk_bit_size,
+                                1, chunk_bit_size);
+         }
+      }
+
+      chunk_start += chunk_bytes;
+   }
+
+   nir_def *result =
+      nir_extract_bits(b, chunks, num_chunks, 0, num_components, bit_size);
+   nir_def_replace(&intr->def, result);
+   return true;
+}
+
+static bool
+lower_global_2x32_store(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   nir_def *value = intr->src[0].ssa;
+   const unsigned bit_size = value->bit_size;
+   const unsigned byte_size = bit_size / 8;
+   const unsigned num_components = value->num_components;
+   const unsigned bytes_written = num_components * byte_size;
+
+   uint32_t align_mul = nir_intrinsic_align_mul(intr);
+   uint32_t whole_align_offset = nir_intrinsic_align_offset(intr);
+   if (align_mul == 0) {
+      align_mul = 1;
+      whole_align_offset = 0;
+   } else {
+      whole_align_offset %= align_mul;
+   }
+
+   const uint32_t whole_align = nir_combined_align(align_mul, whole_align_offset);
+   const nir_component_mask_t writemask = nir_intrinsic_write_mask(intr);
+
+   if (bit_size == 32 && num_components <= 4 && whole_align >= 4 &&
+       writemask == BITFIELD_MASK(num_components))
+      return false;
+
+   assert(bit_size >= 8 && byte_size <= sizeof(uint64_t));
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *addr = intr->src[1].ssa;
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+
+   BITSET_DECLARE(mask, NIR_MAX_VEC_COMPONENTS * sizeof(uint64_t));
+   BITSET_ZERO(mask);
+
+   for (unsigned i = 0; i < num_components; i++) {
+      if (writemask & (1u << i)) {
+         for (unsigned byte = 0; byte < byte_size; byte++)
+            BITSET_SET(mask, i * byte_size + byte);
+      }
+   }
+
+   while (BITSET_FFS(mask) != 0) {
+      const uint32_t chunk_start = BITSET_FFS(mask) - 1;
+      uint32_t end;
+      for (end = chunk_start + 1; end < bytes_written; end++) {
+         if (!BITSET_TEST(mask, end))
+            break;
+      }
+
+      const uint32_t max_chunk_bytes = end - chunk_start;
+      const uint32_t chunk_align_offset =
+         (whole_align_offset + chunk_start) % align_mul;
+      const uint32_t chunk_align =
+         nir_combined_align(align_mul, chunk_align_offset);
+      nir_def *chunk_addr = addr_2x32_add_imm(b, addr, chunk_start);
+
+      unsigned chunk_bytes;
+      if (chunk_align >= 4 && max_chunk_bytes >= 4) {
+         const unsigned chunk_dwords = MIN2(4U, max_chunk_bytes / 4U);
+         chunk_bytes = chunk_dwords * 4U;
+
+         nir_def *chunk_data =
+            nir_extract_bits(b, &value, 1, chunk_start * 8, chunk_dwords, 32);
+         nir_store_global_2x32(b, chunk_data, chunk_addr,
+                               .write_mask = BITFIELD_MASK(chunk_dwords),
+                               .access = access,
+                               .align_mul = chunk_align,
+                               .align_offset = 0);
+      } else {
+         nir_def *aligned_addr =
+            chunk_align < 4 ? addr_2x32_align_down(b, chunk_addr, 3) : chunk_addr;
+         const unsigned max_pad = chunk_align < 4 ? 4 - chunk_align : 0;
+         chunk_bytes = MIN2(max_chunk_bytes, 4U - max_pad);
+         const unsigned chunk_bits = chunk_bytes * 8;
+
+         nir_def *data;
+         if (chunk_bits == 24) {
+            nir_def *bytes =
+               nir_extract_bits(b, &value, 1, chunk_start * 8, 3, 8);
+            data = nir_pack_bits(b, nir_pad_vector_imm_int(b, bytes, 0, 4), 32);
+         } else {
+            data = nir_u2u32(
+               b, nir_extract_bits(b, &value, 1, chunk_start * 8, 1, chunk_bits));
+         }
+
+         const uint32_t mask_imm =
+            chunk_bits == 32 ? 0xffffffffu : (1u << chunk_bits) - 1;
+         nir_def *iand_mask = nir_imm_int(b, mask_imm);
+
+         if (chunk_align < 4) {
+            nir_def *pad = nir_iand_imm(b, nir_channel(b, chunk_addr, 0), 3);
+            nir_def *shift = nir_imul_imm(b, pad, 8);
+            data = nir_ishl(b, data, shift);
+            iand_mask = nir_ishl(b, iand_mask, shift);
+         }
+
+         iand_mask = nir_inot(b, iand_mask);
+
+         nir_global_atomic_2x32(b, 32, aligned_addr, iand_mask,
+                                .atomic_op = nir_atomic_op_iand,
+                                .access = access);
+         nir_global_atomic_2x32(b, 32, aligned_addr, data,
+                                .atomic_op = nir_atomic_op_ior,
+                                .access = access);
+      }
+
+      for (unsigned byte = 0; byte < chunk_bytes; byte++)
+         BITSET_CLEAR(mask, chunk_start + byte);
+   }
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_global_2x32_access_instr(nir_builder *b,
+                               nir_intrinsic_instr *intr,
+                               UNUSED void *cb_data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global_2x32:
+      return lower_global_2x32_load(b, intr);
+   case nir_intrinsic_store_global_2x32:
+      return lower_global_2x32_store(b, intr);
+   default:
+      return false;
+   }
+}
+
+/**
+ * \brief Lowers load_global_2x32 / store_global_2x32 accesses to aligned
+ *        32-bit chunks (up to 4 dwords) and read-modify-write atomics for
+ *        unaligned or sub-dword stores.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if progress was made.
+ */
+bool pco_nir_lower_global_2x32_access(nir_shader *shader)
+{
+   return nir_shader_intrinsics_pass(shader,
+                                     lower_global_2x32_access_instr,
+                                     nir_metadata_control_flow,
+                                     NULL);
+}

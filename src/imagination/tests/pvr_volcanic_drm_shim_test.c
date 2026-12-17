@@ -2514,6 +2514,9 @@ static int run_shim_test(enum fence_mode mode,
          assert(feat12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE);
          assert(feat12.descriptorBindingVariableDescriptorCount == VK_TRUE);
          assert(feat12.runtimeDescriptorArray == VK_TRUE);
+         assert(feat12.bufferDeviceAddress == VK_TRUE);
+         assert(feat12.bufferDeviceAddressCaptureReplay == VK_FALSE);
+         assert(feat12.bufferDeviceAddressMultiDevice == VK_FALSE);
          assert(feat13.pipelineCreationCacheControl == VK_TRUE);
          assert(feat13.descriptorBindingInlineUniformBlockUpdateAfterBind == VK_TRUE);
          assert(feat14.maintenance6 == VK_TRUE);
@@ -2548,6 +2551,7 @@ static int run_shim_test(enum fence_mode mode,
    bool has_desc_indexing = false;
    bool has_maint6 = false;
    bool has_dyn_local_read = false;
+   bool has_bda = false;
    for (unsigned i = 0; i < extension_count; i++) {
       has_xfb |= !strcmp(extensions[i].extensionName, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
       has_push_desc |= !strcmp(extensions[i].extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
@@ -2556,9 +2560,10 @@ static int run_shim_test(enum fence_mode mode,
       has_desc_indexing |= !strcmp(extensions[i].extensionName, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
       has_maint6 |= !strcmp(extensions[i].extensionName, VK_KHR_MAINTENANCE_6_EXTENSION_NAME);
       has_dyn_local_read |= !strcmp(extensions[i].extensionName, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+      has_bda |= !strcmp(extensions[i].extensionName, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
    }
    assert(has_xfb && has_push_desc && has_cache_ctrl && has_feedback &&
-          has_desc_indexing && has_maint6 && has_dyn_local_read);
+          has_desc_indexing && has_maint6 && has_dyn_local_read && has_bda);
    free(extensions);
 
    /* Create real Volcanic VkDevice. */
@@ -2579,9 +2584,15 @@ static int run_shim_test(enum fence_mode mode,
                                        VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME,
                                        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
                                        VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
+                                       VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
                                        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME };
+   const VkPhysicalDeviceBufferDeviceAddressFeatures bda_feature = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+      .bufferDeviceAddress = VK_TRUE,
+   };
    const VkPhysicalDeviceDynamicRenderingLocalReadFeatures dyn_local_read_feature = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES,
+      .pNext = (void *)&bda_feature,
       .dynamicRenderingLocalRead = VK_TRUE,
    };
    const VkPhysicalDeviceMaintenance6Features maint6_feature = {
@@ -2660,6 +2671,10 @@ static int run_shim_test(enum fence_mode mode,
    LOAD_DEV(vkMapMemory);
    LOAD_DEV(vkUnmapMemory);
    LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkGetBufferDeviceAddress);
+   LOAD_DEV(vkGetBufferDeviceAddressKHR);
+   LOAD_DEV(vkGetBufferOpaqueCaptureAddress);
+   LOAD_DEV(vkGetDeviceMemoryOpaqueCaptureAddress);
    LOAD_DEV(vkCreateImage);
    LOAD_DEV(vkDestroyImage);
    LOAD_DEV(vkGetImageMemoryRequirements);
@@ -2731,8 +2746,8 @@ static int run_shim_test(enum fence_mode mode,
       .usage = VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-               VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
    };
    res = p_vkCreateBuffer(device, &buf_ci, NULL, &buf);
@@ -2743,8 +2758,13 @@ static int run_shim_test(enum fence_mode mode,
    assert(buf_req.size >= 4096);
 
    VkDeviceMemory buf_mem = VK_NULL_HANDLE;
+   const VkMemoryAllocateFlagsInfo buf_alloc_flags = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+   };
    const VkMemoryAllocateInfo buf_alloc = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &buf_alloc_flags,
       .allocationSize = buf_req.size,
       .memoryTypeIndex = 0,
    };
@@ -2759,6 +2779,21 @@ static int run_shim_test(enum fence_mode mode,
 
    res = p_vkBindBufferMemory(device, buf, buf_mem, 0);
    assert(res == VK_SUCCESS);
+
+   const VkBufferDeviceAddressInfo bda_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+      .buffer = buf,
+   };
+   const VkDeviceAddress bda_core = p_vkGetBufferDeviceAddress(device, &bda_info);
+   const VkDeviceAddress bda_khr = p_vkGetBufferDeviceAddressKHR(device, &bda_info);
+   assert(bda_core != 0 && bda_core == bda_khr);
+   assert((bda_core & 0xff) == 0);
+   assert(p_vkGetBufferOpaqueCaptureAddress(device, &bda_info) == 0);
+   const VkDeviceMemoryOpaqueCaptureAddressInfo mem_bda_info = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO,
+      .memory = buf_mem,
+   };
+   assert(p_vkGetDeviceMemoryOpaqueCaptureAddress(device, &mem_bda_info) == 0);
 
    const VkFormat atlas_format = mode == TIER1 ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
    const unsigned pixel_bytes = atlas_format == VK_FORMAT_R8_UNORM ? 1 : 4;
