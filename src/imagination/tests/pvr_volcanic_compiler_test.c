@@ -7625,6 +7625,11 @@ static void test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(pco_ctx
 {
    /* 1. Fragment shader with high vec4 + COMP + VEC + rpt>1 pressure (> 240 live channels). */
    {
+      const nir_lower_blend_channel replace = {
+         .func = PIPE_BLEND_ADD,
+         .src_factor = PIPE_BLENDFACTOR_ONE,
+         .dst_factor = PIPE_BLENDFACTOR_ZERO,
+      };
       void *mem_ctx = ralloc_context(NULL);
       nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                       pco_ctx_nir_options(ctx),
@@ -7668,11 +7673,15 @@ static void test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(pco_ctx
       fdata.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
       fdata.fs.blend_opts.scalar_blend_const = true;
       fdata.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      fdata.fs.blend_opts.rt[0].rgb = replace;
+      fdata.fs.blend_opts.rt[0].alpha = replace;
       fdata.fs.blend_opts.rt[0].colormask = 0xfU;
 
       pco_preprocess_nir(ctx, fb.shader, &fdata);
       pco_lower_nir(ctx, fb.shader, &fdata);
       pco_postprocess_nir(ctx, fb.shader, &fdata);
+      fdata.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+      fdata.fs.meta = (pco_range){ .start = 0U, .count = 1U };
       fdata.common.spill_info = (pco_range){ .start = 16U, .count = 3U };
       fdata.common.shareds = MAX2(fdata.common.shareds, 20U);
 
