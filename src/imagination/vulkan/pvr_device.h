@@ -178,6 +178,8 @@ struct pvr_device {
       VkPipelineLayout query_ts_pl;
       VkShaderModule query_ts_cs;
       VkPipeline query_ts_pipe;
+      simple_mtx_t internal_compute_mtx;
+      struct pvr_volcanic_compute_ctx *internal_compute_ctx;
    } volcanic;
 
    /* Compute shaders for queries. */

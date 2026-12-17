@@ -355,19 +355,17 @@ VkResult pvr_AllocateMemory(VkDevice _device,
        * entire allocation can be mapped.
        */
       const uint64_t alignment = device->heaps.general_heap->page_size;
+      uint32_t ws_flags = 0U;
 
-      /* FIXME: Need to determine the flags based on
-       * device->pdevice->memory.memoryTypes[pAllocateInfo->memoryTypeIndex].propertyFlags.
-       *
-       * The alternative would be to store the flags alongside the memory
-       * types as an array that's indexed by pAllocateInfo->memoryTypeIndex so
-       * that they can be looked up.
-       */
+      if ((mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
+          (device->ws->is_volcanic && device->volcanic.cpu_transfer))
+         ws_flags |= PVR_WINSYS_BO_FLAG_CPU_ACCESS;
+
       result = device->ws->ops->buffer_create(device->ws,
                                               pAllocateInfo->allocationSize,
                                               alignment,
                                               type,
-                                              PVR_WINSYS_BO_FLAG_CPU_ACCESS,
+                                              ws_flags,
                                               &mem->bo);
       if (result != VK_SUCCESS)
          goto err_vk_device_memory_destroy;
@@ -518,6 +516,15 @@ VkResult pvr_MapMemory2(VkDevice _device,
    if (!mem) {
       *ppData = NULL;
       return VK_SUCCESS;
+   }
+
+   const VkMemoryType *mem_type =
+      &device->pdevice->memory.memoryTypes[mem->vk.memory_type_index];
+   if (!(mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+      return vk_errorf(device,
+                       VK_ERROR_MEMORY_MAP_FAILED,
+                       "Memory type %u is not host visible",
+                       mem->vk.memory_type_index);
    }
 
    offset = pMemoryMapInfo->offset;

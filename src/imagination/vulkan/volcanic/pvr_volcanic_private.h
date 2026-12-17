@@ -1112,6 +1112,7 @@ struct pvr_query_pool;
 
 VkResult
 pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
+                                      struct pvr_queue *queue,
                                       struct pvr_volcanic_sub_cmd *sub_cmd,
                                       bool *modified_out);
 bool pvr_volcanic_gpu_transfer_enabled(const struct pvr_device *device);
@@ -1153,6 +1154,44 @@ bool pvr_volcanic_try_gpu_query_ts(
    uint32_t query,
    uint64_t ts_ns);
 uint64_t pvr_volcanic_next_timestamp_ns(struct pvr_device *device);
+
+bool pvr_volcanic_gpu_transfer_enabled(const struct pvr_device *device);
+VkResult pvr_volcanic_run_internal_compute(struct pvr_device *device,
+                                           struct pvr_queue *queue_opt,
+                                           struct pvr_volcanic_sub_cmd *sub_cmd);
+VkResult pvr_volcanic_gpu_copy_range(struct pvr_device *device,
+                                     struct pvr_queue *queue_opt,
+                                     uint64_t src_va,
+                                     uint64_t dst_va,
+                                     uint64_t size);
+VkResult pvr_volcanic_gpu_fill_range(struct pvr_device *device,
+                                     struct pvr_queue *queue_opt,
+                                     uint64_t dst_va,
+                                     uint64_t size,
+                                     uint32_t data);
+
+struct pvr_volcanic_bo_cpu_view {
+   struct pvr_winsys_bo *bo;
+   struct pvr_bo *staging_bo;
+   uint64_t dev_addr;
+   uint64_t size;
+   void *data;
+   bool write;
+};
+
+VkResult pvr_volcanic_bo_cpu_view_map(struct pvr_device *device,
+                                      struct pvr_queue *queue_opt,
+                                      struct pvr_winsys_bo *bo,
+                                      uint64_t dev_addr,
+                                      uint64_t bo_offset,
+                                      uint64_t size,
+                                      bool write,
+                                      bool preserve_existing,
+                                      struct pvr_volcanic_bo_cpu_view *view);
+VkResult pvr_volcanic_bo_cpu_view_unmap(struct pvr_device *device,
+                                        struct pvr_queue *queue_opt,
+                                        struct pvr_volcanic_bo_cpu_view *view,
+                                        bool *accepted_out);
 
 VkResult pvr_volcanic_expand_indirect_draws(
    struct pvr_volcanic_cmd_buffer *work,

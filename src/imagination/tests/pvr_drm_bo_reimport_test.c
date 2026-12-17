@@ -78,6 +78,7 @@ static void check_reimport(bool already_mapped)
    struct pvr_drm_winsys_bo *cached = util_sparse_array_get(&ws.bo_map, 1);
    cached->base.ws = &ws.base;
    cached->base.size = 4096;
+   cached->base.cpu_accessible = true;
    cached->handle = 1;
    cached->ref_count = 1;
    cached->dmabuf_fd = -1;
@@ -114,6 +115,14 @@ static void check_reimport(bool already_mapped)
    expected_sync_count = 0U;
 
    assert(pvr_dmabuf_cpu_sync(-1, true, true, true) == VK_SUCCESS);
+
+   /* Non-CPU-accessible BOs must fail closed in buffer_map without ioctl/mmap. */
+   struct pvr_drm_winsys_bo non_cpu = { 0 };
+   non_cpu.base.ws = &ws.base;
+   non_cpu.base.size = 4096;
+   non_cpu.base.cpu_accessible = false;
+   assert(pvr_drm_winsys_buffer_map(&non_cpu.base, NULL) == VK_ERROR_MEMORY_MAP_FAILED);
+
    pvr_drm_winsys_buffer_destroy(again);
    pvr_drm_winsys_buffer_destroy(first);
    assert(cached->ref_count == 1);

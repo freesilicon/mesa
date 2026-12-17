@@ -132,6 +132,7 @@ struct pvr_winsys_bo {
    void *map;
    uint64_t size;
 
+   bool cpu_accessible;
    bool is_imported;
    bool is_exported;
 

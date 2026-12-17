@@ -19,6 +19,7 @@
 #include "pvr_formats.h"
 #include "pvr_image.h"
 #include "pvr_physical_device.h"
+#include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/bitset.h"
 #include "util/macros.h"
@@ -417,11 +418,17 @@ static void pvr_volcanic_fbcdc_free_slot(struct pvr_volcanic_fbcdc_table *table,
 
 static VkResult pvr_volcanic_fbcdc_zero_headers(struct pvr_device *device,
                                                 struct pvr_winsys_bo *bo,
+                                                uint64_t surface_vaddr,
                                                 VkDeviceSize bo_offset,
                                                 uint32_t header_size)
 {
    if (!header_size)
       return VK_SUCCESS;
+
+   if (!bo->cpu_accessible) {
+      return pvr_volcanic_gpu_fill_range(
+         device, NULL, surface_vaddr, header_size, 0U);
+   }
 
    const struct pvr_winsys_ops *ops = device->ws->ops;
    VkResult res = ops->buffer_map(bo, NULL);
@@ -470,7 +477,7 @@ VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
 
    if (!image->fbcdc.is_external && mem && mem->bo) {
       VkResult zero_res = pvr_volcanic_fbcdc_zero_headers(
-         device, mem->bo, offset + image->planes[0].offset,
+         device, mem->bo, surface_vaddr, offset + image->planes[0].offset,
          image->fbcdc.header_size);
       if (zero_res != VK_SUCCESS)
          return zero_res;

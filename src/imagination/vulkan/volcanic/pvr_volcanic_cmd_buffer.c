@@ -3920,6 +3920,217 @@ static VkResult pvr_volcanic_emit_gpu_linear_copy(
    return VK_SUCCESS;
 }
 
+static VkResult pvr_volcanic_run_internal_transfer_sub(
+   struct pvr_device *device,
+   struct pvr_queue *queue_opt,
+   bool is_fill,
+   uint64_t src_va,
+   uint64_t dst_va,
+   uint64_t size,
+   uint32_t fill_data)
+{
+   if (size == 0U)
+      return VK_SUCCESS;
+
+   if (!pvr_volcanic_gpu_transfer_enabled(device))
+      return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
+
+   struct pvr_volcanic_sub_cmd sub = {
+      .type = PVR_SUB_CMD_TYPE_COMPUTE,
+      .transfer_ops = UTIL_DYNARRAY_INIT,
+      .shmem_patches = UTIL_DYNARRAY_INIT,
+      .indirect_draws = UTIL_DYNARRAY_INIT,
+      .query_ops = UTIL_DYNARRAY_INIT,
+      .pre_timestamp_ops = UTIL_DYNARRAY_INIT,
+      .post_timestamp_ops = UTIL_DYNARRAY_INIT,
+      .tess_resets = UTIL_DYNARRAY_INIT,
+   };
+   pvr_csb_init(device, PVR_CMD_STREAM_TYPE_COMPUTE, &sub.control_stream);
+
+   struct pvr_volcanic_cmd_buffer helper = {
+      .device = device,
+      .current_sub_cmd = &sub,
+      .status = VK_SUCCESS,
+   };
+   list_inithead(&helper.bo_list);
+   list_inithead(&helper.suballoc_bo_list);
+   list_inithead(&helper.free_csb_bos);
+   list_inithead(&helper.sub_cmds);
+
+   VkResult res = is_fill
+      ? pvr_volcanic_emit_gpu_fill_buffer(&helper, dst_va, size, fill_data)
+      : pvr_volcanic_emit_gpu_linear_copy(&helper, src_va, dst_va, size);
+   if (res == VK_SUCCESS)
+      res = helper.status;
+   if (res == VK_SUCCESS)
+      res = pvr_volcanic_terminate_compute(&sub.control_stream, false);
+   if (res == VK_SUCCESS)
+      res = pvr_volcanic_run_internal_compute(device, queue_opt, &sub);
+
+   const bool unquiesced =
+      device->ws->compute_teardown_unquiesced ||
+      p_atomic_read(&device->volcanic_unquiesced_loss) ||
+      vk_device_is_lost_no_report(&device->vk);
+
+   if (res == VK_SUCCESS || !unquiesced) {
+      list_for_each_entry_safe (struct pvr_suballoc_bo, suballoc_bo,
+                                &helper.suballoc_bo_list, link) {
+         list_del(&suballoc_bo->link);
+         pvr_bo_suballoc_free(suballoc_bo);
+      }
+      list_for_each_entry_safe (struct pvr_bo, bo, &helper.bo_list, link) {
+         list_del(&bo->link);
+         pvr_bo_free(device, bo);
+      }
+      list_for_each_entry_safe (struct pvr_bo, bo, &helper.free_csb_bos, link) {
+         list_del(&bo->link);
+         pvr_bo_free(device, bo);
+      }
+   } else {
+      simple_mtx_lock(&device->rs_mtx);
+      list_splicetail(&helper.bo_list, &device->volcanic_deferred_bos);
+      list_splicetail(&helper.free_csb_bos, &device->volcanic_deferred_bos);
+      list_splicetail(&helper.suballoc_bo_list,
+                      &device->volcanic_deferred_suballoc_bos);
+      simple_mtx_unlock(&device->rs_mtx);
+   }
+
+   pvr_csb_finish(&sub.control_stream);
+   return res;
+}
+
+VkResult pvr_volcanic_gpu_copy_range(struct pvr_device *device,
+                                     struct pvr_queue *queue_opt,
+                                     uint64_t src_va,
+                                     uint64_t dst_va,
+                                     uint64_t size)
+{
+   return pvr_volcanic_run_internal_transfer_sub(
+      device, queue_opt, false, src_va, dst_va, size, 0U);
+}
+
+VkResult pvr_volcanic_gpu_fill_range(struct pvr_device *device,
+                                     struct pvr_queue *queue_opt,
+                                     uint64_t dst_va,
+                                     uint64_t size,
+                                     uint32_t data)
+{
+   assert((dst_va & 3ULL) == 0ULL && (size & 3ULL) == 0ULL);
+   return pvr_volcanic_run_internal_transfer_sub(
+      device, queue_opt, true, 0ULL, dst_va, size, data);
+}
+
+VkResult pvr_volcanic_bo_cpu_view_map(struct pvr_device *device,
+                                      struct pvr_queue *queue_opt,
+                                      struct pvr_winsys_bo *bo,
+                                      uint64_t dev_addr,
+                                      uint64_t bo_offset,
+                                      uint64_t size,
+                                      bool write,
+                                      bool preserve_existing,
+                                      struct pvr_volcanic_bo_cpu_view *view)
+{
+   *view = (struct pvr_volcanic_bo_cpu_view){
+      .dev_addr = dev_addr,
+      .size = size,
+      .write = write,
+   };
+
+   if (size == 0U)
+      return VK_SUCCESS;
+
+   if (bo->cpu_accessible) {
+      const struct pvr_winsys_ops *ops = bo->ws->ops;
+      VkResult result = ops->buffer_map(bo, NULL);
+      if (result != VK_SUCCESS)
+         return result;
+
+      if (ops->buffer_cpu_sync) {
+         result = ops->buffer_cpu_sync(bo, true, !write, write);
+         if (result != VK_SUCCESS) {
+            ops->buffer_unmap(bo, false);
+            return result;
+         }
+      }
+
+      view->bo = bo;
+      view->data = (uint8_t *)bo->map + bo_offset;
+      return VK_SUCCESS;
+   }
+
+   if (!pvr_volcanic_gpu_transfer_enabled(device))
+      return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
+
+   struct pvr_bo *staging = NULL;
+   VkResult result = pvr_bo_alloc(device,
+                                  device->heaps.general_heap,
+                                  size,
+                                  16U,
+                                  PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                                  &staging);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (!write || preserve_existing) {
+      result = pvr_volcanic_gpu_copy_range(device,
+                                           queue_opt,
+                                           dev_addr,
+                                           staging->vma->dev_addr.addr,
+                                           size);
+      if (result != VK_SUCCESS) {
+         pvr_bo_free(device, staging);
+         return result;
+      }
+   }
+
+   view->staging_bo = staging;
+   view->data = staging->bo->map;
+   return VK_SUCCESS;
+}
+
+VkResult pvr_volcanic_bo_cpu_view_unmap(struct pvr_device *device,
+                                        struct pvr_queue *queue_opt,
+                                        struct pvr_volcanic_bo_cpu_view *view,
+                                        bool *accepted_out)
+{
+   if (view->bo) {
+      const struct pvr_winsys_ops *ops = view->bo->ws->ops;
+      VkResult sync = VK_SUCCESS;
+      if (ops->buffer_cpu_sync)
+         sync = ops->buffer_cpu_sync(view->bo, false, !view->write, view->write);
+      VkResult result = ops->buffer_unmap(view->bo, false);
+#if defined(__aarch64__)
+      if (view->write)
+         __asm__ volatile("dsb ish" ::: "memory");
+#endif
+      view->bo = NULL;
+      view->data = NULL;
+      return sync != VK_SUCCESS ? sync : result;
+   }
+
+   if (view->staging_bo) {
+      VkResult result = VK_SUCCESS;
+      if (view->write && view->size > 0U) {
+#if defined(__aarch64__)
+         __asm__ volatile("dsb ish" ::: "memory");
+#endif
+         result = pvr_volcanic_gpu_copy_range(device,
+                                              queue_opt,
+                                              view->staging_bo->vma->dev_addr.addr,
+                                              view->dev_addr,
+                                              view->size);
+         if (result == VK_SUCCESS && accepted_out)
+            *accepted_out = true;
+      }
+      pvr_bo_free(device, view->staging_bo);
+      view->staging_bo = NULL;
+      view->data = NULL;
+      return result;
+   }
+
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_volcanic_emit_gpu_strided_copy(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    uint64_t src_va,
@@ -8467,39 +8678,42 @@ void PVR_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
 }
 
 /* Queue expansion runs after the preceding job (including semaphore waits).
- * Take a map reference even when the application already has a host mapping.
+ * Take a map reference even when the application already has a host mapping,
+ * or GPU-bounce non-HOST_VISIBLE buffers via a temporary staging BO.
  */
-static VkResult map_draw_buffer(struct pvr_buffer *buffer, VkDeviceSize offset,
-                                VkDeviceSize size, bool write, void **data)
+static VkResult map_draw_buffer(struct pvr_volcanic_cmd_buffer *work,
+                                struct pvr_buffer *buffer,
+                                VkDeviceSize offset,
+                                VkDeviceSize size,
+                                bool write,
+                                struct pvr_volcanic_bo_cpu_view *view,
+                                void **data)
 {
    const struct pvr_winsys_vma *vma = buffer ? buffer->vma : NULL;
    if (!vma || !vma->bo || offset > buffer->vk.size || size > buffer->vk.size - offset ||
        vma->bo_offset > vma->bo->size || buffer->vk.size > vma->bo->size - vma->bo_offset)
       return VK_ERROR_MEMORY_MAP_FAILED;
-   struct pvr_winsys_bo *bo = vma->bo;
-   const struct pvr_winsys_ops *ops = bo->ws->ops;
-   VkResult result = ops->buffer_map(bo, NULL);
+   VkResult result = pvr_volcanic_bo_cpu_view_map(
+      work->device,
+      work->expand_queue,
+      vma->bo,
+      buffer->dev_addr.addr + offset,
+      vma->bo_offset + offset,
+      size,
+      write,
+      false,
+      view);
    if (result != VK_SUCCESS)
       return result;
-   if (ops->buffer_cpu_sync) {
-      result = ops->buffer_cpu_sync(bo, true, !write, write);
-      if (result != VK_SUCCESS) {
-         ops->buffer_unmap(bo, false);
-         return result;
-      }
-   }
-   *data = (uint8_t *)bo->map + vma->bo_offset + offset;
+   *data = view->data;
    return VK_SUCCESS;
 }
 
-static VkResult unmap_draw_buffer(struct pvr_buffer *buffer, bool write)
+static VkResult unmap_draw_buffer(struct pvr_volcanic_cmd_buffer *work,
+                                  struct pvr_volcanic_bo_cpu_view *view)
 {
-   struct pvr_winsys_bo *bo = buffer->vma->bo;
-   const struct pvr_winsys_ops *ops = bo->ws->ops;
-   VkResult result = ops->buffer_cpu_sync ?
-      ops->buffer_cpu_sync(bo, false, !write, write) : VK_SUCCESS;
-   VkResult unmap = ops->buffer_unmap(bo, false);
-   return result != VK_SUCCESS ? result : unmap;
+   return pvr_volcanic_bo_cpu_view_unmap(
+      work->device, work->expand_queue, view, &work->expand_accepted);
 }
 
 static unsigned xfb_primitive_size(VkPrimitiveTopology topology)
@@ -8561,6 +8775,7 @@ static VkResult prepare_xfb_map(struct pvr_volcanic_cmd_buffer *cmd,
    }
 
    void *indices = NULL;
+   struct pvr_volcanic_bo_cpu_view idx_view = { 0 };
    if (indexed) {
       VkDeviceSize offset = (VkDeviceSize)first * width;
       VkDeviceSize bytes = (VkDeviceSize)count * width;
@@ -8569,8 +8784,8 @@ static VkResult prepare_xfb_map(struct pvr_volcanic_cmd_buffer *cmd,
       if (tess_ibo) {
          indices = (uint8_t *)cmd->draw.tess_ibo_bo->bo->map + offset;
       } else {
-         VkResult result = map_draw_buffer(cmd->draw.index_buffer,
-            cmd->draw.index_buffer_offset + offset, bytes, false, &indices);
+         VkResult result = map_draw_buffer(cmd, cmd->draw.index_buffer,
+            cmd->draw.index_buffer_offset + offset, bytes, false, &idx_view, &indices);
          if (result != VK_SUCCESS)
             return result;
       }
@@ -8639,7 +8854,7 @@ static VkResult prepare_xfb_map(struct pvr_volcanic_cmd_buffer *cmd,
    result = VK_SUCCESS;
 done:
    if (indexed && !tess_ibo) {
-      VkResult unmap = unmap_draw_buffer(cmd->draw.index_buffer, false);
+      VkResult unmap = unmap_draw_buffer(cmd, &idx_view);
       if (result == VK_SUCCESS)
          result = unmap;
    }
@@ -9045,8 +9260,9 @@ pvr_volcanic_scatter_gs_stream_xfb(
 
          const uint64_t dst_bytes = (uint64_t)emit_vtx * dst_stride;
          void *dst_map = NULL;
+         struct pvr_volcanic_bo_cpu_view xfb_view = { 0 };
          VkResult map_res = map_draw_buffer(
-            binding->buffer, binding->offset + start, dst_bytes, true, &dst_map);
+            work, binding->buffer, binding->offset + start, dst_bytes, true, &xfb_view, &dst_map);
          if (map_res != VK_SUCCESS)
             return map_res;
 
@@ -9064,7 +9280,7 @@ pvr_volcanic_scatter_gs_stream_xfb(
             }
          }
 
-         VkResult unmap_res = unmap_draw_buffer(binding->buffer, true);
+         VkResult unmap_res = unmap_draw_buffer(work, &xfb_view);
          if (unmap_res != VK_SUCCESS)
             return unmap_res;
 
@@ -9912,11 +10128,12 @@ static VkResult read_xfb_counter(struct pvr_volcanic_cmd_buffer *work,
       }
    }
    void *data;
-   VkResult result = map_draw_buffer(ref.buffer, ref.offset, sizeof(*value), false, &data);
+   struct pvr_volcanic_bo_cpu_view cnt_view = { 0 };
+   VkResult result = map_draw_buffer(work, ref.buffer, ref.offset, sizeof(*value), false, &cnt_view, &data);
    if (result != VK_SUCCESS)
       return result;
    memcpy(value, data, sizeof(*value));
-   return unmap_draw_buffer(ref.buffer, false);
+   return unmap_draw_buffer(work, &cnt_view);
 }
 
 VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work,
@@ -9924,14 +10141,15 @@ VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work,
 {
    util_dynarray_foreach(&work->xfb_counter_writes, struct pvr_volcanic_counter_write, write) {
       void *data;
-      VkResult result = map_draw_buffer(write->ref.buffer, write->ref.offset,
-                                        sizeof(write->value), true, &data);
+      struct pvr_volcanic_bo_cpu_view cnt_view = { 0 };
+      VkResult result = map_draw_buffer(work, write->ref.buffer, write->ref.offset,
+                                        sizeof(write->value), true, &cnt_view, &data);
       if (result != VK_SUCCESS)
          return result;
       if (modified_out)
          *modified_out = true;
       memcpy(data, &write->value, sizeof(write->value));
-      result = unmap_draw_buffer(write->ref.buffer, true);
+      result = unmap_draw_buffer(work, &cnt_view);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -10477,8 +10695,9 @@ static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
    const size_t size = draw->indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                      : sizeof(VkDrawIndirectCommand);
    void *data;
-   VkResult result = map_draw_buffer(draw->buffer, draw->offset,
-      (uint64_t)(draw_count - 1) * draw->stride + size, false, &data);
+   struct pvr_volcanic_bo_cpu_view draw_view = { 0 };
+   VkResult result = map_draw_buffer(work, draw->buffer, draw->offset,
+      (uint64_t)(draw_count - 1) * draw->stride + size, false, &draw_view, &data);
    if (result != VK_SUCCESS)
       return result;
    const struct pvr_volcanic_pipeline *pipe = draw->state.gfx_pipeline;
@@ -10562,7 +10781,7 @@ static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
                            0, cmd.firstInstance, i);
       }
    }
-   result = unmap_draw_buffer(draw->buffer, false);
+   result = unmap_draw_buffer(work, &draw_view);
    return work->status != VK_SUCCESS ? work->status : result;
 }
 
