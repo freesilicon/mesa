@@ -926,7 +926,7 @@ VkResult pvr_srv_alloc_pmr(int fd,
                                        &ret26,
                                        sizeof(ret26));
       if (result || ret26.error != PVR_SRV_OK) {
-         return vk_bridge_err(VK_ERROR_MEMORY_MAP_FAILED,
+         return vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
                               "PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDPMR",
                               ret26);
       }
@@ -963,7 +963,7 @@ VkResult pvr_srv_alloc_pmr(int fd,
                                        &ret25,
                                        sizeof(ret25));
       if (result || ret25.error != PVR_SRV_OK) {
-         return vk_bridge_err(VK_ERROR_MEMORY_MAP_FAILED,
+         return vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
                               "PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDPMR",
                               ret25);
       }
@@ -1000,7 +1000,7 @@ VkResult pvr_srv_alloc_pmr(int fd,
                                 &ret,
                                 sizeof(ret));
    if (result || ret.error != PVR_SRV_OK) {
-      return vk_bridge_err(VK_ERROR_MEMORY_MAP_FAILED,
+      return vk_bridge_err(VK_ERROR_OUT_OF_DEVICE_MEMORY,
                            "PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDLOCKEDPMR",
                            ret);
    }

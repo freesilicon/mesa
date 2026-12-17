@@ -549,6 +549,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* VK_EXT_transform_feedback */
       .transformFeedback = true,
+      .geometryStreams = is_volcanic,
 
       /* Vulkan 1.2 / VK_KHR_buffer_device_address */
       .bufferDeviceAddress = is_volcanic,
@@ -1158,7 +1159,8 @@ static bool pvr_physical_device_get_properties(
          get_custom_border_color_samplers(&pdevice->dev_info),
 
       /* EXT_transform_feedback */
-      .maxTransformFeedbackStreams = PVR_XFB_MAX_STREAMS,
+      .maxTransformFeedbackStreams =
+         is_volcanic ? PVR_VOLCANIC_XFB_MAX_STREAMS : PVR_XFB_MAX_STREAMS,
       .maxTransformFeedbackBuffers = PVR_XFB_MAX_BUFFERS,
       .maxTransformFeedbackBufferSize = UINT32_MAX,
       .maxTransformFeedbackStreamDataSize = PVR_XFB_MAX_DATA_SIZE,

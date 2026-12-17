@@ -3924,6 +3924,15 @@ static VkResult pvr_volcanic_gpl_merge_library(
          memcpy(dst->graphics.xfb_strides, src->graphics.xfb_strides,
                 sizeof(dst->graphics.xfb_strides));
          dst->graphics.vs_xfb_range = src->graphics.vs_xfb_range;
+         dst->graphics.gs_xfb_streams_written = src->graphics.gs_xfb_streams_written;
+         dst->graphics.gs_xfb_buffers_written = src->graphics.gs_xfb_buffers_written;
+         memcpy(dst->graphics.gs_xfb_strides, src->graphics.gs_xfb_strides,
+                sizeof(dst->graphics.gs_xfb_strides));
+         memcpy(dst->graphics.gs_xfb_stream_dwords, src->graphics.gs_xfb_stream_dwords,
+                sizeof(dst->graphics.gs_xfb_stream_dwords));
+         dst->graphics.gs_xfb_output_count = src->graphics.gs_xfb_output_count;
+         memcpy(dst->graphics.gs_xfb_outputs, src->graphics.gs_xfb_outputs,
+                sizeof(dst->graphics.gs_xfb_outputs));
          dst->graphics.vs_has_psiz = src->graphics.vs_has_psiz;
          dst->graphics.vs_has_viewport = src->graphics.vs_has_viewport;
          dst->graphics.vs_has_layer = src->graphics.vs_has_layer;
@@ -7128,6 +7137,10 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          vs_nir = post_gs_vs;
          vs_data = post_gs_vs_data;
          pco_preprocess_nir(ctx, vs_nir, &vs_data);
+         result = pvr_volcanic_lower_xfb(vs_nir, &vs_data, pipeline);
+         if (result != VK_SUCCESS)
+            goto fail;
+         pvr_volcanic_init_descriptors(&vs_data, vs_nir, pipeline->layout, mem_ctx);
          pipeline->graphics.vs_nir_instr_count =
             pvr_volcanic_count_nir_instrs(vs_nir);
       }
