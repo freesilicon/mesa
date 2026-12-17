@@ -882,6 +882,7 @@ struct pvr_volcanic_cmd_buffer {
    struct list_head sub_cmds;
    struct list_head bo_list;
    struct list_head suballoc_bo_list;
+   struct list_head free_csb_bos;
    struct util_dynarray compute_pipeline_bos;
    struct pvr_volcanic_upload_chunk shared_regs_upload;
    struct pvr_volcanic_upload_chunk shared_pds_upload;

@@ -198,20 +198,26 @@ static bool pvr_volcanic_csb_buffer_extend(struct pvr_csb *csb)
          ? 16U * 1024U
          : PVR_CMD_BUFFER_CSB_BO_SIZE;
    size_t current_state_update_size = 0;
-   struct pvr_bo *pvr_bo;
+   struct pvr_bo *pvr_bo = NULL;
    VkResult result;
 
    assert(csb->stream_type == PVR_CMD_STREAM_TYPE_COMPUTE);
-   result = pvr_bo_alloc(csb->device,
-                         csb->device->heaps.general_heap,
-                         bo_size,
-                         cache_line_size,
-                         PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                         &pvr_bo);
-   if (result != VK_SUCCESS) {
-      vk_error(csb->device, result);
-      csb->status = result;
-      return false;
+   if (csb->recycle_bo_list && bo_size == PVR_CMD_BUFFER_CSB_BO_SIZE &&
+       !list_is_empty(csb->recycle_bo_list)) {
+      pvr_bo = list_first_entry(csb->recycle_bo_list, struct pvr_bo, link);
+      list_del(&pvr_bo->link);
+   } else {
+      result = pvr_bo_alloc(csb->device,
+                            csb->device->heaps.general_heap,
+                            bo_size,
+                            cache_line_size,
+                            PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                            &pvr_bo);
+      if (result != VK_SUCCESS) {
+         vk_error(csb->device, result);
+         csb->status = result;
+         return false;
+      }
    }
 
    if (csb->pvr_bo) {
@@ -810,6 +816,11 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    };
 
    if (release_resources) {
+      list_for_each_entry_safe (struct pvr_bo, pvr_bo,
+                                &cmd_buffer->free_csb_bos, link) {
+         list_del(&pvr_bo->link);
+         pvr_bo_free(cmd_buffer->device, pvr_bo);
+      }
       list_for_each_entry_safe (struct pvr_suballoc_bo,
                                 suballoc_bo,
                                 &cmd_buffer->suballoc_bo_list,
@@ -820,6 +831,16 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       for (unsigned k = 0U; k < ARRAY_SIZE(upload_chunks); k++)
          *upload_chunks[k] = (struct pvr_volcanic_upload_chunk){ 0 };
    } else {
+      uint32_t recycled_count = 0U;
+      list_for_each_entry_safe (struct pvr_bo, pvr_bo,
+                                &cmd_buffer->free_csb_bos, link) {
+         if (recycled_count < 4U) {
+            recycled_count++;
+            continue;
+         }
+         list_del(&pvr_bo->link);
+         pvr_bo_free(cmd_buffer->device, pvr_bo);
+      }
       for (unsigned k = 0U; k < ARRAY_SIZE(upload_chunks); k++) {
          if (upload_chunks[k]->bo && upload_chunks[k]->bo->size > 65536U)
             upload_chunks[k]->bo = NULL;
@@ -1205,6 +1226,8 @@ pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer
       pvr_csb_init(cmd_buffer->device,
                    PVR_CMD_STREAM_TYPE_COMPUTE,
                    &sub_cmd->control_stream);
+      if (cmd_buffer->device->volcanic.recycle_csb_bos)
+         sub_cmd->control_stream.recycle_bo_list = &cmd_buffer->free_csb_bos;
    } else if (type == PVR_SUB_CMD_TYPE_GRAPHICS) {
       sub_cmd->geom_wait_frag = cmd_buffer->geom_wait_frag_pending;
       cmd_buffer->geom_wait_frag_pending = false;
@@ -1257,6 +1280,7 @@ VkResult PVR_PER_ARCH(AllocateCommandBuffers)(
       list_inithead(&cmd_buffer->sub_cmds);
       list_inithead(&cmd_buffer->bo_list);
       list_inithead(&cmd_buffer->suballoc_bo_list);
+      list_inithead(&cmd_buffer->free_csb_bos);
       cmd_buffer->compute_pipeline_bos = UTIL_DYNARRAY_INIT;
       pvr_volcanic_cmd_buffer_reset_state(cmd_buffer);
 
@@ -7694,6 +7718,8 @@ pvr_volcanic_ensure_gs_pre_compute_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd,
    gs_sub->pre_timestamp_ops = UTIL_DYNARRAY_INIT;
    gs_sub->post_timestamp_ops = UTIL_DYNARRAY_INIT;
    pvr_csb_init(cmd->device, PVR_CMD_STREAM_TYPE_COMPUTE, &gs_sub->control_stream);
+   if (cmd->device->volcanic.recycle_csb_bos)
+      gs_sub->control_stream.recycle_bo_list = &cmd->free_csb_bos;
    /* Insert immediately before gfx_sub so CDM completes before TA/3D reads out_vbo. */
    list_addtail(&gs_sub->link, &gfx_sub->link);
    gfx_sub->gs_pre_compute_sub_cmd = gs_sub;
@@ -8190,6 +8216,7 @@ VkResult pvr_volcanic_expand_indirect_draws(
    work->vk.pool = recorded->vk.pool;
    list_inithead(&work->bo_list);
    list_inithead(&work->suballoc_bo_list);
+   list_inithead(&work->free_csb_bos);
    list_inithead(&work->sub_cmds);
    struct pvr_volcanic_sub_cmd *sub =
       pvr_volcanic_cmd_buffer_start_sub_cmd(work, PVR_SUB_CMD_TYPE_GRAPHICS);

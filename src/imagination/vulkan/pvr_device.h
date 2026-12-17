@@ -141,6 +141,7 @@ struct pvr_device {
       bool force_linear_morton;
       bool cpu_transfer;
       bool cache_env_opts;
+      bool recycle_csb_bos;
       bool debug_3d;
       bool dump_rgn;
       const char *g4a2_bisect;
