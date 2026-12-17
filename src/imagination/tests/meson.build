@@ -148,7 +148,13 @@ test(
   suite : ['imagination'],
 )
 
-pvr_volcanic_compiler_test_deps = [dep_csbgen, idep_nir, idep_vtn, idep_mesautil]
+pvr_volcanic_compiler_test_deps = [
+  dep_csbgen,
+  idep_nir,
+  idep_vtn,
+  idep_mesautil,
+  idep_pco_uscgen_programs_headers,
+]
 pvr_volcanic_compiler_test_c_args = [imagination_c_args, no_override_init_args]
 if with_imagination_vk
   pvr_volcanic_compiler_test_deps += [idep_pvr_volcanic_tess_gen_spv]
@@ -165,7 +171,7 @@ pvr_volcanic_compiler_test = executable(
     inc_compiler,
     inc_src,
   ],
-  link_with : [libpowervr_compiler, libpowervr_common],
+  link_with : [libpowervr_compiler, libpowervr_common, libpowervr_uscgen],
   dependencies : pvr_volcanic_compiler_test_deps,
   c_args : pvr_volcanic_compiler_test_c_args,
 )
