@@ -2055,13 +2055,18 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
    }
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->ws->syncobj_type,
-                           0U,
-                           0UL,
-                           &signal_sync_geom);
-   if (result != VK_SUCCESS)
-      return result;
+   const bool need_geom_sync =
+      !device->volcanic.elide_unused_geom_sync ||
+      device->pdevice->ws->syncobj_type.import_opaque_fd != NULL;
+   if (need_geom_sync) {
+      result = vk_sync_create(&device->vk,
+                              &device->pdevice->ws->syncobj_type,
+                              0U,
+                              0UL,
+                              &signal_sync_geom);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    result = vk_sync_create(&device->vk,
                            &device->pdevice->ws->syncobj_type,
@@ -2069,7 +2074,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                            0UL,
                            &signal_sync_frag);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, signal_sync_geom);
+      if (signal_sync_geom)
+         vk_sync_destroy(&device->vk, signal_sync_geom);
       return result;
    }
 
@@ -2085,7 +2091,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                                                   &rt_idx,
                                                   &borrowed_rt_ref);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, signal_sync_geom);
+      if (signal_sync_geom)
+         vk_sync_destroy(&device->vk, signal_sync_geom);
       vk_sync_destroy(&device->vk, signal_sync_frag);
       return result;
    }
@@ -2339,7 +2346,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       pvr_volcanic_rt_slot_release(rt_dataset, rt_idx, -1);
       if (borrowed_rt_ref)
          pvr_volcanic_render_target_dataset_destroy(rt_dataset);
-      vk_sync_destroy(&device->vk, signal_sync_geom);
+      if (signal_sync_geom)
+         vk_sync_destroy(&device->vk, signal_sync_geom);
       vk_sync_destroy(&device->vk, signal_sync_frag);
       return result;
    }
@@ -2375,11 +2383,13 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                                 exp_res == VK_SUCCESS ? slot_fd : -1);
 
    pvr_volcanic_clear_geom_wait_sync(device, queue);
-   if (exp_res == VK_SUCCESS && ext_wait_res == VK_SUCCESS &&
-       !sub_cmd->has_xfb_writes) {
-      queue->volcanic_geom_wait_sync = signal_sync_geom;
-   } else {
-      vk_sync_destroy(&device->vk, signal_sync_geom);
+   if (signal_sync_geom) {
+      if (exp_res == VK_SUCCESS && ext_wait_res == VK_SUCCESS &&
+          !sub_cmd->has_xfb_writes) {
+         queue->volcanic_geom_wait_sync = signal_sync_geom;
+      } else {
+         vk_sync_destroy(&device->vk, signal_sync_geom);
+      }
    }
    if (queue->volcanic_wait_sync)
       vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);

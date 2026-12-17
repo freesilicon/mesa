@@ -142,6 +142,7 @@ struct pvr_device {
       bool cpu_transfer;
       bool cache_env_opts;
       bool recycle_csb_bos;
+      bool elide_unused_geom_sync;
       bool debug_3d;
       bool dump_rgn;
       const char *g4a2_bisect;

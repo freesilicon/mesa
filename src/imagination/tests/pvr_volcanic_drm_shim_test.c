@@ -2095,11 +2095,130 @@ static void check_async_gpu_transfer_and_pipelining(
    printf("Verified async GPU transfer (7 cached progs, CPU fallbacks, pixel merging, geom decoupling)\n");
 }
 
+static void check_hotpath_cleanups_cases(
+   PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+   VkDevice device,
+   VkPipeline comp_pipe,
+   VkPipelineLayout playout,
+   VkDescriptorSet dset)
+{
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdBindDescriptorSets);
+   LOAD_DEV(vkCmdDispatch);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   const char *cache_env = getenv("PVR_VOLCANIC_CACHE_ENV_OPTS");
+   const bool cache_opts = !cache_env || strcmp(cache_env, "0") != 0;
+   const char *recycle_env = getenv("PVR_VOLCANIC_CSB_BO_RECYCLE");
+   const bool recycle_on = !recycle_env || strcmp(recycle_env, "0") != 0;
+   const char *geom_env = getenv("PVR_VOLCANIC_ELIDE_GEOM_SYNC");
+   const bool elide_geom = !geom_env || strcmp(geom_env, "0") != 0;
+
+   assert(pvr_dev->volcanic.cache_env_opts == cache_opts);
+   assert(pvr_dev->volcanic.recycle_csb_bos == recycle_on);
+   assert(pvr_dev->volcanic.elide_unused_geom_sync == elide_geom);
+
+   /* 1. Cached env options ignore post-init env mutations when enabled and
+    *    pick them up dynamically when PVR_VOLCANIC_CACHE_ENV_OPTS=0.
+    */
+   assert(pvr_volcanic_g4a2_bisect(pvr_dev) == NULL);
+   assert(!pvr_volcanic_dump_rgn_enabled(pvr_dev));
+   assert(!pvr_volcanic_debug_3d_enabled(pvr_dev));
+   assert(setenv("PVR_VOLCANIC_G4A2_BISECT", "post_init_probe", 1) == 0);
+   assert(setenv("PVR_VOLCANIC_DUMP_RGN", "1", 1) == 0);
+   assert(setenv("PVR_VOLCANIC_DEBUG_3D", "1", 1) == 0);
+   if (cache_opts) {
+      assert(pvr_volcanic_g4a2_bisect(pvr_dev) == NULL);
+      assert(!pvr_volcanic_dump_rgn_enabled(pvr_dev));
+      assert(!pvr_volcanic_debug_3d_enabled(pvr_dev));
+   } else {
+      const char *bisect = pvr_volcanic_g4a2_bisect(pvr_dev);
+      assert(bisect && strcmp(bisect, "post_init_probe") == 0);
+      assert(pvr_volcanic_dump_rgn_enabled(pvr_dev));
+      assert(pvr_volcanic_debug_3d_enabled(pvr_dev));
+   }
+   assert(unsetenv("PVR_VOLCANIC_G4A2_BISECT") == 0);
+   assert(unsetenv("PVR_VOLCANIC_DUMP_RGN") == 0);
+   assert(unsetenv("PVR_VOLCANIC_DEBUG_3D") == 0);
+
+   /* 2. Compute CSB BO recycling reuses first BO across ResetCommandBuffer(0)
+    *    and frees cached BOs on RELEASE_RESOURCES or PVR_VOLCANIC_CSB_BO_RECYCLE=0.
+    */
+   const VkCommandPoolCreateInfo rpool_ci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0,
+   };
+   VkCommandPool rpool = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &rpool_ci, NULL, &rpool) == VK_SUCCESS);
+
+   const VkCommandBufferAllocateInfo rcb_ai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = rpool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer rcb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &rcb_ai, &rcb) == VK_SUCCESS);
+
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(p_vkBeginCommandBuffer(rcb, &bi) == VK_SUCCESS);
+   p_vkCmdBindPipeline(rcb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+   p_vkCmdBindDescriptorSets(rcb, VK_PIPELINE_BIND_POINT_COMPUTE, playout,
+                             0, 1, &dset, 0, NULL);
+   p_vkCmdDispatch(rcb, 1, 1, 1);
+   assert(p_vkEndCommandBuffer(rcb) == VK_SUCCESS);
+
+   struct pvr_volcanic_cmd_buffer *drv_cb =
+      pvr_volcanic_cmd_buffer_from_handle(rcb);
+   struct pvr_volcanic_sub_cmd *sub0 = list_first_entry(
+      &drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   struct pvr_bo *first_bo = sub0->control_stream.pvr_bo;
+   assert(first_bo != NULL);
+
+   assert(p_vkResetCommandBuffer(rcb, 0) == VK_SUCCESS);
+   if (recycle_on) {
+      assert(list_length(&drv_cb->free_csb_bos) == 1U);
+      assert(list_first_entry(&drv_cb->free_csb_bos, struct pvr_bo, link) == first_bo);
+
+      assert(p_vkBeginCommandBuffer(rcb, &bi) == VK_SUCCESS);
+      p_vkCmdBindPipeline(rcb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+      p_vkCmdBindDescriptorSets(rcb, VK_PIPELINE_BIND_POINT_COMPUTE, playout,
+                                0, 1, &dset, 0, NULL);
+      p_vkCmdDispatch(rcb, 1, 1, 1);
+      assert(p_vkEndCommandBuffer(rcb) == VK_SUCCESS);
+
+      struct pvr_volcanic_sub_cmd *sub1 = list_first_entry(
+         &drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(sub1->control_stream.pvr_bo == first_bo);
+      assert(list_is_empty(&drv_cb->free_csb_bos));
+
+      assert(p_vkResetCommandBuffer(
+         rcb, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
+      assert(list_is_empty(&drv_cb->free_csb_bos));
+   } else {
+      assert(list_is_empty(&drv_cb->free_csb_bos));
+   }
+
+   p_vkFreeCommandBuffers(device, rpool, 1, &rcb);
+   p_vkDestroyCommandPool(device, rpool, NULL);
+}
+
 static int run_shim_test(enum fence_mode mode,
                          bool keep_fence,
                          bool test_wgid,
                          bool test_slot_error,
-                         bool test_gpu_transfer)
+                         bool test_gpu_transfer,
+                         bool test_hotpath_cleanups)
 {
    assert(setenv("PVR_DEBUG", "cs", 1) == 0);
 
@@ -3284,16 +3403,21 @@ static int run_shim_test(enum fence_mode mode,
       .pClearValues = &clear_val,
    };
 
-   if (test_gpu_transfer) {
-      check_async_gpu_transfer_and_pipelining(p_vkGetDeviceProcAddr,
-                                              device,
-                                              queue,
-                                              &cb_alloc,
-                                              &rp_begin,
-                                              &gp_ci,
-                                              gfx_pipe,
-                                              buf,
-                                              buf_mem);
+   if (test_gpu_transfer || test_hotpath_cleanups) {
+      if (test_gpu_transfer) {
+         check_async_gpu_transfer_and_pipelining(p_vkGetDeviceProcAddr,
+                                                 device,
+                                                 queue,
+                                                 &cb_alloc,
+                                                 &rp_begin,
+                                                 &gp_ci,
+                                                 gfx_pipe,
+                                                 buf,
+                                                 buf_mem);
+      } else {
+         check_hotpath_cleanups_cases(p_vkGetDeviceProcAddr, device,
+                                      comp_pipe, playout, dset);
+      }
       p_vkDestroyCommandPool(device, cpool, NULL);
       p_vkDestroyPipeline(device, gfx_pipe, NULL);
       p_vkDestroyShaderModule(device, frag_mod, NULL);
@@ -3699,7 +3823,7 @@ static void check_fence_mode(const char *env, enum fence_mode mode, bool keep_fe
          assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
       assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", keep_fence ? "1" : "0", 1) == 0);
       assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
-      int result = run_shim_test(mode, keep_fence, false, false, false);
+      int result = run_shim_test(mode, keep_fence, false, false, false, false);
       fflush(stdout);
       _exit(result);
    }
@@ -3723,7 +3847,7 @@ static void check_wgid(const char *env, unsigned stride, bool force)
       assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
       int saved = dup(STDERR_FILENO);
       assert(saved >= 0 && dup2(fileno(capture), STDERR_FILENO) >= 0);
-      int result = run_shim_test(LEGACY, true, true, false, false);
+      int result = run_shim_test(LEGACY, true, true, false, false, false);
       fflush(stderr);
       assert(dup2(saved, STDERR_FILENO) >= 0);
       close(saved);
@@ -3786,7 +3910,7 @@ static void check_async_slot_fence_error(void)
       assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
       assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", "1", 1) == 0);
       assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
-      int result = run_shim_test(LEGACY, true, false, true, false);
+      int result = run_shim_test(LEGACY, true, false, true, false, false);
       fflush(stdout);
       _exit(result);
    }
@@ -3804,7 +3928,35 @@ static void check_async_gpu_transfer_mode(void)
       assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
       assert(unsetenv("PVR_VOLCANIC_CPU_TRANSFER") == 0);
       assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", "1", 1) == 0);
-      int result = run_shim_test(LEGACY, true, false, false, true);
+      int result = run_shim_test(LEGACY, true, false, false, true, false);
+      fflush(stdout);
+      _exit(result);
+   }
+
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void check_hotpath_cleanups_mode(bool disable_toggles)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(unsetenv("PVR_VOLCANIC_CDM_FENCE_MODE") == 0);
+      assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", "1", 1) == 0);
+      assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
+      const char *val = disable_toggles ? "0" : "1";
+      if (disable_toggles) {
+         assert(setenv("PVR_VOLCANIC_CACHE_ENV_OPTS", val, 1) == 0);
+         assert(setenv("PVR_VOLCANIC_CSB_BO_RECYCLE", val, 1) == 0);
+         assert(setenv("PVR_VOLCANIC_ELIDE_GEOM_SYNC", val, 1) == 0);
+      } else {
+         assert(unsetenv("PVR_VOLCANIC_CACHE_ENV_OPTS") == 0);
+         assert(unsetenv("PVR_VOLCANIC_CSB_BO_RECYCLE") == 0);
+         assert(unsetenv("PVR_VOLCANIC_ELIDE_GEOM_SYNC") == 0);
+      }
+      int result = run_shim_test(LEGACY, true, false, false, false, true);
       fflush(stdout);
       _exit(result);
    }
@@ -3825,7 +3977,7 @@ int main(void)
             mode = i;
       }
       assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
-      return run_shim_test(mode, !keep || strcmp(keep, "0") != 0, false, false, false);
+      return run_shim_test(mode, !keep || strcmp(keep, "0") != 0, false, false, false, false);
    }
 
    check_fence_mode(NULL, LEGACY, true);
@@ -3836,6 +3988,8 @@ int main(void)
    check_fence_mode("tier1", TIER1, false);
    check_async_slot_fence_error();
    check_async_gpu_transfer_mode();
+   check_hotpath_cleanups_mode(false);
+   check_hotpath_cleanups_mode(true);
    check_wgid(NULL, 2048, false);
    check_wgid("16", 16, true);
    check_wgid("64", 64, false);

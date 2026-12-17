@@ -1693,14 +1693,19 @@ VkResult pvr_volcanic_srv_winsys_render_submit(
    }
 
    if (submit_info->fragment.wait) {
-      struct pvr_srv_sync *srv_wait_sync =
-         to_srv_sync(submit_info->fragment.wait);
+      if (submit_info->fragment.wait == submit_info->geometry.wait &&
+          in_geom_fd >= 0) {
+         in_frag_fd = in_geom_fd;
+      } else {
+         struct pvr_srv_sync *srv_wait_sync =
+            to_srv_sync(submit_info->fragment.wait);
 
-      result = pvr_srv_sync_dup_fd(srv_wait_sync, &in_frag_fd);
-      if (result != VK_SUCCESS) {
-         if (in_geom_fd >= 0)
-            close(in_geom_fd);
-         return result;
+         result = pvr_srv_sync_dup_fd(srv_wait_sync, &in_frag_fd);
+         if (result != VK_SUCCESS) {
+            if (in_geom_fd >= 0)
+               close(in_geom_fd);
+            return result;
+         }
       }
    }
 
@@ -1744,11 +1749,11 @@ VkResult pvr_volcanic_srv_winsys_render_submit(
          sync_prim->offset,
          geom_sync_update_value,
          in_geom_fd,
-         srv_ctx->timeline_geom,
+         signal_sync_geom ? srv_ctx->timeline_geom : -1,
          &fence_geom,
          "GEOM",
          in_frag_fd,
-         srv_ctx->timeline_frag,
+         signal_sync_frag ? srv_ctx->timeline_frag : -1,
          &fence_frag,
          "FRAG",
          sizeof(geom_cmd),
@@ -1806,7 +1811,7 @@ end_close_in_fds:
    if (in_geom_fd >= 0)
       close(in_geom_fd);
 
-   if (in_frag_fd >= 0)
+   if (in_frag_fd >= 0 && in_frag_fd != in_geom_fd)
       close(in_frag_fd);
 
    return result;

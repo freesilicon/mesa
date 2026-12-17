@@ -961,6 +961,9 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    const char *csb_recycle_env = getenv("PVR_VOLCANIC_CSB_BO_RECYCLE");
    device->volcanic.recycle_csb_bos =
       !csb_recycle_env || strcmp(csb_recycle_env, "0") != 0;
+   const char *geom_sync_env = getenv("PVR_VOLCANIC_ELIDE_GEOM_SYNC");
+   device->volcanic.elide_unused_geom_sync =
+      !geom_sync_env || strcmp(geom_sync_env, "0") != 0;
    device->volcanic.g4a2_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
    const char *dump_rgn_env = getenv("PVR_VOLCANIC_DUMP_RGN");
    device->volcanic.dump_rgn =

@@ -116,6 +116,8 @@ struct spy_state {
    void *last_kick_hwrt;
    int32_t last_kick_check_geom_fd;
    int32_t last_kick_check_frag_fd;
+   int32_t last_kick_update_timeline_geom;
+   int32_t last_kick_update_timeline_frag;
    uint32_t last_kick_cmd_geom_size;
    struct pvr_volcanic_fwif_cmd_ta last_kick_cmd_geom;
    uint32_t last_kick_cmd_pr_size;
@@ -137,6 +139,8 @@ static void spy_reset(void)
    g_spy.retry_deadline_ns = UINT64_MAX;
    g_spy.last_kick_check_geom_fd = -1;
    g_spy.last_kick_check_frag_fd = -1;
+   g_spy.last_kick_update_timeline_geom = -1;
+   g_spy.last_kick_update_timeline_frag = -1;
 }
 
 static void spy_record(enum spy_event_kind ev)
@@ -427,6 +431,8 @@ VkResult pvr_srv_rgx_kick_render2_ddk25(
    g_spy.last_kick_hwrt = hw_rt_dataset;
    g_spy.last_kick_check_geom_fd = check_fence;
    g_spy.last_kick_check_frag_fd = check_fence_frag;
+   g_spy.last_kick_update_timeline_geom = update_timeline;
+   g_spy.last_kick_update_timeline_frag = update_timeline_frag;
 
    g_spy.last_kick_cmd_geom_size = cmd_geom_size;
    assert(cmd_geom_size == sizeof(g_spy.last_kick_cmd_geom));
@@ -448,8 +454,9 @@ VkResult pvr_srv_rgx_kick_render2_ddk25(
    g_spy.last_kick_frag = kick_frag;
 
    if (g_spy.emit_signal_fds) {
-      *update_fence_out = make_dummy_fd();
-      *update_fence_frag_out = kick_frag ? make_dummy_fd() : -1;
+      *update_fence_out = update_timeline >= 0 ? make_dummy_fd() : -1;
+      *update_fence_frag_out =
+         (kick_frag && update_timeline_frag >= 0) ? make_dummy_fd() : -1;
    } else {
       *update_fence_out = -1;
       *update_fence_frag_out = -1;
@@ -1833,6 +1840,23 @@ static void test_tiles_in_flight_and_pixel_merge(void)
    assert((g_spy.last_kick_cmd_frag.v71.flags &
            PVR_VOLCANIC_3DFLAG_DISABLE_PIXELMERGE) != 0U);
    pvr_srv_sync_finish(NULL, &sig_geom.base);
+   pvr_srv_sync_finish(NULL, &sig_frag.base);
+
+   /* When signal_sync_geom is omitted and geom+frag share one wait sync,
+    * render_submit reuses a single duped check fd and omits the geom timeline.
+    */
+   struct pvr_srv_sync wait_shared = { .base.type = &sync_type, .fd = make_dummy_fd() };
+   si.rt_data_idx = 0U;
+   si.geometry.wait = &wait_shared.base;
+   si.fragment.wait = &wait_shared.base;
+   assert(pvr_volcanic_srv_winsys_render_submit(ctx, &si, &srv_ws.dev_info,
+                                                NULL, &sig_frag.base) == VK_SUCCESS);
+   assert(g_spy.last_kick_update_timeline_geom == -1);
+   assert(g_spy.last_kick_update_timeline_frag >= 0);
+   assert(g_spy.last_kick_check_geom_fd >= 0);
+   assert(g_spy.last_kick_check_frag_fd == g_spy.last_kick_check_geom_fd);
+   assert(sig_frag.fd >= 0);
+   pvr_srv_sync_finish(NULL, &wait_shared.base);
    pvr_srv_sync_finish(NULL, &sig_frag.base);
 
    pvr_srv_render_target_dataset_destroy(rt);
