@@ -178,13 +178,20 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       use_bptc_shadow ? &image->bptc_shadow_plane : &image->planes[0];
    const enum pvr_memlayout plane_memlayout =
       use_bptc_shadow ? image->bptc_shadow_memlayout : image->memlayout;
-   const uint32_t textype =
+   uint32_t textype =
       pvr_volcanic_textype_from_view(iview->vk.view_type, plane_memlayout);
+
+   uint32_t tex_depth = MAX2(image->vk.extent.depth, 1U);
+   if (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ||
+       iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
+      tex_depth = MAX2(iview->vk.layer_count, 1U);
+   else if (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+      tex_depth = MAX2(iview->vk.layer_count / 6U, 1U);
 
    struct pvr_volcanic_tex_image_info tex_info = {
       .width = MAX2(image->vk.extent.width, 1U),
       .height = MAX2(image->vk.extent.height, 1U),
-      .depth = MAX2(image->vk.extent.depth, 1U),
+      .depth = tex_depth,
       .stride = MAX2(plane->physical_extent.width, 1U),
       .texformat = texformat == VOLCANIC_TEXSTATE_FORMAT_INVALID
                       ? VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8
@@ -331,6 +338,16 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
       word.addrmode_w =
          pvr_volcanic_sampler_addr_mode(pCreateInfo->addressModeW);
       word.dadjust = VOLCANIC_TEXSTATE_DADJUST_ZERO_UINT;
+      const float lod_clamp_max =
+         (float)((1U << (VOLCANIC_TEXSTATE_CLAMP_INTEGER_BITS +
+                         VOLCANIC_TEXSTATE_CLAMP_FRACTIONAL_BITS)) - 1U) /
+         (1U << VOLCANIC_TEXSTATE_CLAMP_FRACTIONAL_BITS);
+      word.minlod = util_unsigned_fixed(
+         CLAMP(pCreateInfo->minLod, 0.0f, lod_clamp_max),
+         VOLCANIC_TEXSTATE_CLAMP_FRACTIONAL_BITS);
+      word.maxlod = util_unsigned_fixed(
+         CLAMP(pCreateInfo->maxLod, 0.0f, lod_clamp_max),
+         VOLCANIC_TEXSTATE_CLAMP_FRACTIONAL_BITS);
       word.anisoctl = VOLCANIC_TEXSTATE_ANISOCTL_DISABLED;
       if (pCreateInfo->anisotropyEnable) {
          if (pCreateInfo->maxAnisotropy >= 16.0f)
