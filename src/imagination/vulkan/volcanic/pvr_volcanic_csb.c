@@ -1879,6 +1879,26 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
    return pvr_volcanic_pack_ppp_state(&full, dwords_out, dword_capacity);
 }
 
+void pvr_volcanic_pack_ppp_terminate_tiles(uint32_t tile_left,
+                                           uint32_t tile_right,
+                                           uint32_t tile_bottom,
+                                           uint32_t dwords_out[static 3])
+{
+   pvr_csb_pack (&dwords_out[0], TA_STATE_HEADER, hdr) {
+      hdr.pres_terminate = true;
+   }
+
+   pvr_csb_pack (&dwords_out[1], TA_STATE_TERMINATE0, term0) {
+      term0.clip_right = tile_right;
+      term0.clip_bottom = tile_bottom;
+   }
+
+   pvr_csb_pack (&dwords_out[2], TA_STATE_TERMINATE1, term1) {
+      term1.clip_left = tile_left;
+      term1.render_target = 0U;
+   }
+}
+
 void pvr_volcanic_pack_ppp_terminate(uint32_t width_px,
                                      uint32_t height_px,
                                      uint32_t dwords_out[static 3])
@@ -1886,19 +1906,10 @@ void pvr_volcanic_pack_ppp_terminate(uint32_t width_px,
    const uint32_t tiles_x = width_px > 0U ? ((width_px + 31U) >> 5) : 1U;
    const uint32_t tiles_y = height_px > 0U ? ((height_px + 31U) >> 5) : 1U;
 
-   pvr_csb_pack (&dwords_out[0], TA_STATE_HEADER, hdr) {
-      hdr.pres_terminate = true;
-   }
-
-   pvr_csb_pack (&dwords_out[1], TA_STATE_TERMINATE0, term0) {
-      term0.clip_right = tiles_x - 1U;
-      term0.clip_bottom = tiles_y - 1U;
-   }
-
-   pvr_csb_pack (&dwords_out[2], TA_STATE_TERMINATE1, term1) {
-      term1.clip_left = 0U;
-      term1.render_target = 0U;
-   }
+   pvr_volcanic_pack_ppp_terminate_tiles(0U,
+                                         tiles_x - 1U,
+                                         tiles_y - 1U,
+                                         dwords_out);
 }
 
 void pvr_volcanic_pack_pixel_shader_table_entry_ex(

@@ -141,6 +141,8 @@ struct pvr_device {
       bool force_linear_morton;
       bool cpu_transfer;
       bool dump_rgn;
+      bool load_tile_clip;
+      bool region_clip;
       const char *g4a2_bisect;
       uint64_t last_timestamp_ns;
       struct vk_pipeline_cache *mem_cache;

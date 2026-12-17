@@ -955,6 +955,12 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    const char *cpu_xfer_env = getenv("PVR_VOLCANIC_CPU_TRANSFER");
    device->volcanic.cpu_transfer =
       cpu_xfer_env && strcmp(cpu_xfer_env, "1") == 0;
+   const char *load_clip_env = getenv("PVR_VOLCANIC_LOAD_TILE_CLIP");
+   device->volcanic.load_tile_clip =
+      load_clip_env && strcmp(load_clip_env, "1") == 0;
+   const char *region_clip_env = getenv("PVR_VOLCANIC_REGION_CLIP");
+   device->volcanic.region_clip =
+      region_clip_env && strcmp(region_clip_env, "1") == 0;
    device->volcanic.g4a2_bisect = getenv("PVR_VOLCANIC_G4A2_BISECT");
    const char *dump_rgn_env = getenv("PVR_VOLCANIC_DUMP_RGN");
    device->volcanic.dump_rgn =

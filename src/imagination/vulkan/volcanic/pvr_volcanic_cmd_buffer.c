@@ -949,6 +949,237 @@ static void pvr_volcanic_emit_cdm_fence(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd);
 
+static inline void pvr_volcanic_extend_bbox_fields(bool *has,
+                                                    uint16_t *min_x,
+                                                    uint16_t *min_y,
+                                                    uint16_t *max_x,
+                                                    uint16_t *max_y,
+                                                    uint16_t x0,
+                                                    uint16_t y0,
+                                                    uint16_t x1,
+                                                    uint16_t y1)
+{
+   if (x1 <= x0 || y1 <= y0)
+      return;
+
+   if (!*has) {
+      *has = true;
+      *min_x = x0;
+      *min_y = y0;
+      *max_x = x1;
+      *max_y = y1;
+   } else {
+      *min_x = MIN2(*min_x, x0);
+      *min_y = MIN2(*min_y, y0);
+      *max_x = MAX2(*max_x, x1);
+      *max_y = MAX2(*max_y, y1);
+   }
+}
+
+static inline void pvr_volcanic_sub_cmd_extend_bbox(
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   uint16_t min_x,
+   uint16_t min_y,
+   uint16_t max_x,
+   uint16_t max_y)
+{
+   pvr_volcanic_extend_bbox_fields(&sub_cmd->has_active_draw_bbox,
+                                   &sub_cmd->draw_bbox_min_x,
+                                   &sub_cmd->draw_bbox_min_y,
+                                   &sub_cmd->draw_bbox_max_x,
+                                   &sub_cmd->draw_bbox_max_y,
+                                   min_x, min_y, max_x, max_y);
+}
+
+static bool pvr_volcanic_clamp_rect_to_bounds(const VkRect2D rect,
+                                              const VkRect2D *area,
+                                              uint32_t fb_w,
+                                              uint32_t fb_h,
+                                              uint16_t *x0_out,
+                                              uint16_t *y0_out,
+                                              uint16_t *x1_out,
+                                              uint16_t *y1_out)
+{
+   const int64_t fb_lim_x = (int64_t)fb_w;
+   const int64_t fb_lim_y = (int64_t)fb_h;
+   const int64_t rx0 = area ? MAX2((int64_t)rect.offset.x, (int64_t)area->offset.x)
+                            : (int64_t)rect.offset.x;
+   const int64_t ry0 = area ? MAX2((int64_t)rect.offset.y, (int64_t)area->offset.y)
+                            : (int64_t)rect.offset.y;
+   int64_t rx1 = (int64_t)rect.offset.x + (int64_t)rect.extent.width;
+   int64_t ry1 = (int64_t)rect.offset.y + (int64_t)rect.extent.height;
+   if (area) {
+      rx1 = MIN2(rx1, (int64_t)area->offset.x + (int64_t)area->extent.width);
+      ry1 = MIN2(ry1, (int64_t)area->offset.y + (int64_t)area->extent.height);
+   }
+
+   const uint16_t min_x = (uint16_t)CLAMP(rx0, 0, fb_lim_x);
+   const uint16_t min_y = (uint16_t)CLAMP(ry0, 0, fb_lim_y);
+   const uint16_t max_x = (uint16_t)CLAMP(MAX2((int64_t)min_x, rx1),
+                                          (int64_t)min_x, fb_lim_x);
+   const uint16_t max_y = (uint16_t)CLAMP(MAX2((int64_t)min_y, ry1),
+                                          (int64_t)min_y, fb_lim_y);
+   *x0_out = min_x;
+   *y0_out = min_y;
+   *x1_out = max_x;
+   *y1_out = max_y;
+   return max_x > min_x && max_y > min_y;
+}
+
+static void pvr_volcanic_compute_region_clip_tiles(
+   const struct pvr_device *device,
+   const struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool has_bbox,
+   uint16_t min_x,
+   uint16_t min_y,
+   uint16_t max_x,
+   uint16_t max_y,
+   uint32_t fb_w,
+   uint32_t fb_h,
+   uint32_t *left_out,
+   uint32_t *right_out,
+   uint32_t *top_out,
+   uint32_t *bottom_out)
+{
+   const uint32_t full_r =
+      MIN2(((MAX2(fb_w, 1U) + 31U) >> 5) - 1U, VOLCANIC_TA_REGION_CLIP_MAX);
+   const uint32_t full_b =
+      MIN2(((MAX2(fb_h, 1U) + 31U) >> 5) - 1U, VOLCANIC_TA_REGION_CLIP_MAX);
+
+   *left_out = 0U;
+   *right_out = full_r;
+   *top_out = 0U;
+   *bottom_out = full_b;
+
+   uint32_t tile_x = 0U, tile_y = 0U;
+   volcanic_get_tile_size_xy(&device->pdevice->dev_info, &tile_x, &tile_y);
+   if (!device->volcanic.region_clip ||
+       device->volcanic.g4a2_bisect ||
+       sub_cmd->layers > 1U ||
+       sub_cmd->has_resolve_attachment ||
+       !has_bbox || max_x <= min_x || max_y <= min_y ||
+       tile_x != 32U || tile_y != 32U) {
+      return;
+   }
+
+   const uint32_t t_left = MIN2((uint32_t)min_x >> 5, full_r);
+   const uint32_t t_right = MIN2(((uint32_t)max_x - 1U) >> 5, full_r);
+   const uint32_t t_top = MIN2((uint32_t)min_y >> 5, full_b);
+   const uint32_t t_bottom = MIN2(((uint32_t)max_y - 1U) >> 5, full_b);
+   if (t_left <= t_right && t_top <= t_bottom) {
+      *left_out = t_left;
+      *right_out = t_right;
+      *top_out = t_top;
+      *bottom_out = t_bottom;
+   }
+}
+
+static void pvr_volcanic_try_clip_load_tiles(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   uint32_t fb_w,
+   uint32_t fb_h,
+   uint32_t *term_left_out,
+   uint32_t *term_right_out,
+   uint32_t *term_bottom_out)
+{
+   const uint32_t full_r = ((fb_w + 31U) >> 5) - 1U;
+   const uint32_t full_b = ((fb_h + 31U) >> 5) - 1U;
+
+   *term_left_out = 0U;
+   *term_right_out = full_r;
+   *term_bottom_out = full_b;
+
+   uint32_t tile_x = 0U, tile_y = 0U;
+   volcanic_get_tile_size_xy(&cmd_buffer->device->pdevice->dev_info,
+                             &tile_x, &tile_y);
+   if (!cmd_buffer->device->volcanic.load_tile_clip ||
+       cmd_buffer->device->volcanic.g4a2_bisect ||
+       tile_x != 32U || tile_y != 32U ||
+       sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT ||
+       sub_cmd->layers > 1U ||
+       sub_cmd->has_resolve_attachment ||
+       (sub_cmd->color_store_mask & ~1U) != 0U ||
+       sub_cmd->color_clear_mask != 0U ||
+       sub_cmd->depth_clear ||
+       sub_cmd->stencil_clear ||
+       sub_cmd->load_tile_clip_uncertain ||
+       !sub_cmd->has_active_draw_bbox ||
+       sub_cmd->draw_bbox_max_x <= sub_cmd->draw_bbox_min_x ||
+       sub_cmd->draw_bbox_max_y <= sub_cmd->draw_bbox_min_y) {
+      return;
+   }
+
+   const uint32_t t_left =
+      MIN2((uint32_t)sub_cmd->draw_bbox_min_x >> 5, full_r);
+   const uint32_t t_right =
+      MIN2(((uint32_t)sub_cmd->draw_bbox_max_x - 1U) >> 5, full_r);
+   const uint32_t t_top =
+      MIN2((uint32_t)sub_cmd->draw_bbox_min_y >> 5, full_b);
+   const uint32_t t_bottom =
+      MIN2(((uint32_t)sub_cmd->draw_bbox_max_y - 1U) >> 5, full_b);
+   if (t_left > t_right || t_top > t_bottom)
+      return;
+
+   const uint32_t px_min_x = t_left * 32U;
+   const uint32_t px_max_x = MIN2(t_right * 32U + 31U, fb_w - 1U);
+   const uint32_t px_min_y = t_top * 32U;
+   const uint32_t px_max_y = MIN2(t_bottom * 32U + 31U, fb_h - 1U);
+
+   bool update_pbe = false;
+   uint32_t nx0 = 0U, nx1 = 0U, ny0 = 0U, ny1 = 0U;
+   if ((sub_cmd->color_store_mask & 1U) != 0U) {
+      const struct VOLCANIC_PBESTATE_STATE_WORD1 psw1 =
+         pvr_csb_unpack(&sub_cmd->pbe_state_words[1], PBESTATE_STATE_WORD1);
+      if (!psw1.emptytile) {
+         const struct VOLCANIC_PBESTATE_REG_WORD1 prw1 =
+            pvr_csb_unpack(&sub_cmd->pbe_reg_words[1], PBESTATE_REG_WORD1);
+         nx0 = MAX2(prw1.minclip_x, px_min_x);
+         nx1 = MIN2(prw1.maxclip_x, px_max_x);
+         ny0 = MAX2(prw1.minclip_y, px_min_y);
+         ny1 = MIN2(prw1.maxclip_y, px_max_y);
+         if (nx0 > nx1 || ny0 > ny1)
+            return;
+         update_pbe = true;
+      }
+   }
+
+   bool update_zls = false;
+   uint32_t zx0 = 0U, zx1 = 0U, zy0 = 0U, zy1 = 0U;
+   if (sub_cmd->isp_zlsctl != 0ULL) {
+      const struct VOLCANIC_CR_ZLS_WORD1 zw1 =
+         pvr_csb_unpack(&sub_cmd->zls_words[1], CR_ZLS_WORD1);
+      zx0 = MAX2(zw1.min_x, px_min_x);
+      zx1 = MIN2(zw1.max_x_m1, px_max_x);
+      zy0 = MAX2(zw1.min_y, px_min_y);
+      zy1 = MIN2(zw1.max_y_m1, px_max_y);
+      if (zx0 > zx1 || zy0 > zy1)
+         return;
+      update_zls = true;
+   }
+
+   if (update_pbe) {
+      pvr_csb_pack (&sub_cmd->pbe_reg_words[1], PBESTATE_REG_WORD1, r1) {
+         r1.minclip_x = nx0;
+         r1.maxclip_x = nx1;
+         r1.minclip_y = ny0;
+         r1.maxclip_y = ny1;
+      }
+   }
+   if (update_zls) {
+      pvr_csb_pack (&sub_cmd->zls_words[1], CR_ZLS_WORD1, w1) {
+         w1.min_x = zx0;
+         w1.max_x_m1 = zx1;
+         w1.min_y = zy0;
+         w1.max_y_m1 = zy1;
+      }
+   }
+
+   *term_left_out = t_left;
+   *term_right_out = t_right;
+   *term_bottom_out = t_bottom;
+}
+
 static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
    struct pvr_volcanic_cmd_buffer *cmd_buffer)
 {
@@ -1027,10 +1258,17 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
               (sub_cmd->control_stream.deferred_cs_mem.size ||
                sub_cmd->color_clear_mask != 0U || sub_cmd->depth_clear ||
                sub_cmd->stencil_clear)) {
+      const uint32_t fb_w = MAX2(sub_cmd->fb_width, 1U);
+      const uint32_t fb_h = MAX2(sub_cmd->fb_height, 1U);
+      uint32_t term_left = 0U, term_right = 0U, term_bottom = 0U;
+      pvr_volcanic_try_clip_load_tiles(cmd_buffer, sub_cmd, fb_w, fb_h,
+                                       &term_left, &term_right, &term_bottom);
+
       uint32_t term_ppp[3] = { 0 };
-      pvr_volcanic_pack_ppp_terminate(MAX2(sub_cmd->fb_width, 1U),
-                                      MAX2(sub_cmd->fb_height, 1U),
-                                      term_ppp);
+      pvr_volcanic_pack_ppp_terminate_tiles(term_left,
+                                            term_right,
+                                            term_bottom,
+                                            term_ppp);
 
       pvr_dev_addr_t term_addr = PVR_DEV_ADDR_INVALID;
       if (pvr_volcanic_cmd_upload(cmd_buffer,
@@ -5969,6 +6207,77 @@ static void pvr_volcanic_emit_dce_draw_common(
    const bool cull_all_tris =
       cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
       pvr_volcanic_is_polygon_topology(topology);
+
+   const VkRect2D area = sub_cmd->render_area;
+   uint64_t sc_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
+   uint64_t vp_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
+   bool has_draw_bbox = false;
+   uint16_t draw_min_x = 0U, draw_min_y = 0U, draw_max_x = 0U, draw_max_y = 0U;
+   for (uint32_t v = 0U; v < effective_vp_count; v++) {
+      const VkRect2D cur_sc = (v < sc_count) ? scs[v] : sc;
+      uint16_t sc_min_x = 0U, sc_min_y = 0U, sc_max_x = 0U, sc_max_y = 0U;
+      (void)pvr_volcanic_clamp_rect_to_bounds(cur_sc, &area, fb_w, fb_h,
+                                              &sc_min_x, &sc_min_y,
+                                              &sc_max_x, &sc_max_y);
+      sc_rects[v] = pvr_volcanic_pack_dce_scissor_rect(sc_min_x, sc_max_x,
+                                                       sc_min_y, sc_max_y);
+
+      const VkViewport cur_vp = vps[v];
+      const float vp_x0_f = MIN2(cur_vp.x, cur_vp.x + cur_vp.width);
+      const float vp_x1_f = MAX2(cur_vp.x, cur_vp.x + cur_vp.width);
+      const float vp_y0_f = MIN2(cur_vp.y, cur_vp.y + cur_vp.height);
+      const float vp_y1_f = MAX2(cur_vp.y, cur_vp.y + cur_vp.height);
+      const int64_t vp_x0_i =
+         (int64_t)vp_x0_f - ((float)(int64_t)vp_x0_f > vp_x0_f ? 1 : 0);
+      const int64_t vp_x1_ceil =
+         (int64_t)vp_x1_f + ((float)(int64_t)vp_x1_f < vp_x1_f ? 1 : 0);
+      const int64_t vp_y0_i =
+         (int64_t)vp_y0_f - ((float)(int64_t)vp_y0_f > vp_y0_f ? 1 : 0);
+      const int64_t vp_y1_ceil =
+         (int64_t)vp_y1_f + ((float)(int64_t)vp_y1_f < vp_y1_f ? 1 : 0);
+      const int64_t fb_lim_x = (int64_t)fb_w;
+      const int64_t fb_lim_y = (int64_t)fb_h;
+      const uint16_t vp_min_x = (uint16_t)CLAMP(vp_x0_i, 0, fb_lim_x);
+      const uint16_t vp_max_x = (uint16_t)CLAMP(
+         MAX2((int64_t)vp_min_x, vp_x1_ceil), (int64_t)vp_min_x, fb_lim_x);
+      const uint16_t vp_min_y = (uint16_t)CLAMP(vp_y0_i, 0, fb_lim_y);
+      const uint16_t vp_max_y = (uint16_t)CLAMP(
+         MAX2((int64_t)vp_min_y, vp_y1_ceil), (int64_t)vp_min_y, fb_lim_y);
+      vp_rects[v] = pvr_volcanic_pack_dce_scissor_rect(vp_min_x, vp_max_x,
+                                                       vp_min_y, vp_max_y);
+
+      uint16_t eff_min_x = sc_inactive ? 0U : sc_min_x;
+      uint16_t eff_max_x = sc_inactive ? (uint16_t)fb_w : sc_max_x;
+      uint16_t eff_min_y = sc_inactive ? 0U : sc_min_y;
+      uint16_t eff_max_y = sc_inactive ? (uint16_t)fb_h : sc_max_y;
+      if (objtype == VOLCANIC_TA_OBJTYPE_TRIANGLE) {
+         eff_min_x = MAX2(eff_min_x, vp_min_x);
+         eff_max_x = MIN2(eff_max_x, vp_max_x);
+         eff_min_y = MAX2(eff_min_y, vp_min_y);
+         eff_max_y = MIN2(eff_max_y, vp_max_y);
+      }
+      if (!rasterizer_discard && !cull_all_tris) {
+         pvr_volcanic_extend_bbox_fields(&has_draw_bbox, &draw_min_x,
+                                         &draw_min_y, &draw_max_x, &draw_max_y,
+                                         eff_min_x, eff_min_y,
+                                         eff_max_x, eff_max_y);
+      }
+   }
+   if (has_draw_bbox)
+      pvr_volcanic_sub_cmd_extend_bbox(sub_cmd, draw_min_x, draw_min_y,
+                                       draw_max_x, draw_max_y);
+   if (pipe && pipe->graphics.vs_has_viewport && effective_vp_count > 1U)
+      sub_cmd->load_tile_clip_uncertain = true;
+
+   uint32_t rc_left = 0U, rc_right = 0U, rc_top = 0U, rc_bottom = 0U;
+   pvr_volcanic_compute_region_clip_tiles(device, sub_cmd,
+                                          has_draw_bbox,
+                                          draw_min_x, draw_min_y,
+                                          draw_max_x, draw_max_y,
+                                          fb_w, fb_h,
+                                          &rc_left, &rc_right,
+                                          &rc_top, &rc_bottom);
+
    struct pvr_volcanic_ppp_state_info ppp_info = {
       .dce_scissor_active = !sc_inactive,
       .upass = (bisect_ppp_upass_ff || bisect_ppp_mode_words) ? 0xFFU : 0U,
@@ -5993,10 +6302,10 @@ static void pvr_volcanic_emit_dce_draw_common(
       .coeff_prog_present = (fs_usc_coeffs > 0U && fs_coeff_off.addr != 0U),
       .fsr_width_log2 = VOLCANIC_TA_FSR_SIZE_1PX,
       .fsr_height_log2 = VOLCANIC_TA_FSR_SIZE_1PX,
-      .region_clip_left = 0U,
-      .region_clip_right = ((fb_w + 31U) >> 5) - 1U,
-      .region_clip_top = 0U,
-      .region_clip_bottom = ((fb_h + 31U) >> 5) - 1U,
+      .region_clip_left = rc_left,
+      .region_clip_right = rc_right,
+      .region_clip_top = rc_top,
+      .region_clip_bottom = rc_bottom,
       .viewport_count = effective_vp_count,
       .wclamp = 0x29e12e13U,
       .vtxsize = vs_vtxouts,
@@ -6595,49 +6904,8 @@ static void pvr_volcanic_emit_dce_draw_common(
    /* 4. Emit 64-bit QWORD DCE packets in Volcanic hardware order:
     *    SCISSOR(USER) -> SCISSOR(VIEWPORT_CLIP) -> SAMPLE_MASK ->
     *    [DEPTH_BIAS] -> SCISSOR_DBIAS_EMIT -> PPP_UPDATE -> SHADER -> DRAW.
-    *    All scissor rects use EXCLUSIVE upper bounds (offset + extent),
-    *    clamped to fb size.
+    *    All scissor rects and viewport clips were computed above.
     */
-   const int64_t fb_lim_x = (int64_t)fb_w;
-   const int64_t fb_lim_y = (int64_t)fb_h;
-   const VkRect2D area = sub_cmd->render_area;
-   uint64_t sc_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
-   uint64_t vp_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
-   for (uint32_t v = 0U; v < effective_vp_count; v++) {
-      const VkRect2D cur_sc = (v < sc_count) ? scs[v] : sc;
-      const uint16_t sc_min_x = CLAMP(MAX2(cur_sc.offset.x, area.offset.x), 0, fb_lim_x);
-      const uint16_t sc_min_y = CLAMP(MAX2(cur_sc.offset.y, area.offset.y), 0, fb_lim_y);
-      const uint16_t sc_max_x = CLAMP(MIN2((int64_t)cur_sc.offset.x + cur_sc.extent.width,
-                                           (int64_t)area.offset.x + area.extent.width),
-                                      sc_min_x, fb_lim_x);
-      const uint16_t sc_max_y = CLAMP(MIN2((int64_t)cur_sc.offset.y + cur_sc.extent.height,
-                                           (int64_t)area.offset.y + area.extent.height),
-                                      sc_min_y, fb_lim_y);
-      sc_rects[v] = pvr_volcanic_pack_dce_scissor_rect(sc_min_x, sc_max_x,
-                                                       sc_min_y, sc_max_y);
-
-      const VkViewport cur_vp = vps[v];
-      const float vp_x0_f = MIN2(cur_vp.x, cur_vp.x + cur_vp.width);
-      const float vp_x1_f = MAX2(cur_vp.x, cur_vp.x + cur_vp.width);
-      const float vp_y0_f = MIN2(cur_vp.y, cur_vp.y + cur_vp.height);
-      const float vp_y1_f = MAX2(cur_vp.y, cur_vp.y + cur_vp.height);
-      const int64_t vp_x0_i =
-         (int64_t)vp_x0_f - ((float)(int64_t)vp_x0_f > vp_x0_f ? 1 : 0);
-      const int64_t vp_x1_ceil =
-         (int64_t)vp_x1_f + ((float)(int64_t)vp_x1_f < vp_x1_f ? 1 : 0);
-      const int64_t vp_y0_i =
-         (int64_t)vp_y0_f - ((float)(int64_t)vp_y0_f > vp_y0_f ? 1 : 0);
-      const int64_t vp_y1_ceil =
-         (int64_t)vp_y1_f + ((float)(int64_t)vp_y1_f < vp_y1_f ? 1 : 0);
-      const uint16_t vp_min_x = (uint16_t)CLAMP(vp_x0_i, 0, fb_lim_x);
-      const uint16_t vp_max_x = (uint16_t)CLAMP(
-         MAX2((int64_t)vp_min_x, vp_x1_ceil), (int64_t)vp_min_x, fb_lim_x);
-      const uint16_t vp_min_y = (uint16_t)CLAMP(vp_y0_i, 0, fb_lim_y);
-      const uint16_t vp_max_y = (uint16_t)CLAMP(
-         MAX2((int64_t)vp_min_y, vp_y1_ceil), (int64_t)vp_min_y, fb_lim_y);
-      vp_rects[v] = pvr_volcanic_pack_dce_scissor_rect(vp_min_x, vp_max_x,
-                                                       vp_min_y, vp_max_y);
-   }
 
    const uint32_t cur_sample_mask = pipe ? pipe->graphics.sample_mask : 0xffffU;
    float db_const = 0.0f, db_slope = 0.0f, db_clamp = 0.0f;
@@ -6924,6 +7192,7 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
 
    sub->render_area = cmd->render_area;
    sub->samples = fb->samples;
+   sub->layers = MAX2(fb->layers, 1U);
    if (pass->geom_wait_frag)
       sub->geom_wait_frag = true;
    sub->clear_value_count = sp->color_attachment_count;
@@ -7118,6 +7387,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    if (sub_cmd && pRenderingInfo) {
       sub_cmd->render_area = pRenderingInfo->renderArea;
       sub_cmd->samples = VK_SAMPLE_COUNT_1_BIT;
+      sub_cmd->layers = MAX2(pRenderingInfo->layerCount, 1U);
+      sub_cmd->has_resolve_attachment = false;
       sub_cmd->color_clear_mask = 0U;
       sub_cmd->color_load_mask = 0U;
       sub_cmd->color_store_mask = 0U;
@@ -7142,6 +7413,10 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
             VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
             pvr_volcanic_account_pout_dwords(&pout_dwords, iv->vk.format);
          }
+         if (att->resolveMode != VK_RESOLVE_MODE_NONE ||
+             att->resolveImageView != VK_NULL_HANDLE) {
+            sub_cmd->has_resolve_attachment = true;
+         }
          sub_cmd->clear_values[i] = att->clearValue;
          if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
             sub_cmd->color_clear_mask |= (1U << i);
@@ -7164,6 +7439,10 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
           pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(pvr_image_view, iv,
                         pRenderingInfo->pDepthAttachment->imageView);
+         if (pRenderingInfo->pDepthAttachment->resolveMode != VK_RESOLVE_MODE_NONE ||
+             pRenderingInfo->pDepthAttachment->resolveImageView != VK_NULL_HANDLE) {
+            sub_cmd->has_resolve_attachment = true;
+         }
          ds_iview = iv;
          sub_cmd->has_depth_buffer = true;
          if (pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
@@ -7186,6 +7465,10 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
           pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(pvr_image_view, iv,
                         pRenderingInfo->pStencilAttachment->imageView);
+         if (pRenderingInfo->pStencilAttachment->resolveMode != VK_RESOLVE_MODE_NONE ||
+             pRenderingInfo->pStencilAttachment->resolveImageView != VK_NULL_HANDLE) {
+            sub_cmd->has_resolve_attachment = true;
+         }
          if (!ds_iview)
             ds_iview = iv;
          sub_cmd->has_stencil_buffer = true;
@@ -7571,6 +7854,8 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
       return NULL;
    sub->render_area = prev->render_area;
    sub->samples = prev->samples;
+   sub->layers = prev->layers;
+   sub->has_resolve_attachment = prev->has_resolve_attachment;
    sub->pout_dwords = prev->pout_dwords;
    sub->usc_pixel_output_ctrl = prev->usc_pixel_output_ctrl;
    sub->color_load_mask = cmd->color_view ? 1 : 0;
@@ -8410,6 +8695,32 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       (cmd_buffer->render_sub_cmd &&
        (cmd_buffer->render_sub_cmd->has_depth_buffer ||
         cmd_buffer->render_sub_cmd->has_stencil_buffer));
+   bool has_clear_bbox = false;
+   uint16_t clear_min_x = 0U, clear_min_y = 0U, clear_max_x = 0U, clear_max_y = 0U;
+   for (uint32_t r = 0U; r < rectCount; r++) {
+      if (pRects[r].baseArrayLayer != 0U || pRects[r].layerCount != 1U)
+         sub_cmd->load_tile_clip_uncertain = true;
+      uint16_t rx0 = 0U, ry0 = 0U, rx1 = 0U, ry1 = 0U;
+      if (pvr_volcanic_clamp_rect_to_bounds(pRects[r].rect, NULL, fb_w, fb_h,
+                                            &rx0, &ry0, &rx1, &ry1)) {
+         pvr_volcanic_extend_bbox_fields(&has_clear_bbox, &clear_min_x,
+                                         &clear_min_y, &clear_max_x, &clear_max_y,
+                                         rx0, ry0, rx1, ry1);
+      }
+   }
+   if (has_clear_bbox)
+      pvr_volcanic_sub_cmd_extend_bbox(sub_cmd, clear_min_x, clear_min_y,
+                                       clear_max_x, clear_max_y);
+
+   uint32_t rc_left = 0U, rc_right = 0U, rc_top = 0U, rc_bottom = 0U;
+   pvr_volcanic_compute_region_clip_tiles(device, sub_cmd,
+                                          has_clear_bbox,
+                                          clear_min_x, clear_min_y,
+                                          clear_max_x, clear_max_y,
+                                          fb_w, fb_h,
+                                          &rc_left, &rc_right,
+                                          &rc_top, &rc_bottom);
+
    const struct pvr_volcanic_ppp_single_vp_info ppp_info = {
       .dce_scissor_active = true,
       .upass = 0U,
@@ -8429,10 +8740,10 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       .coeff_prog_present = false,
       .fsr_width_log2 = VOLCANIC_TA_FSR_SIZE_1PX,
       .fsr_height_log2 = VOLCANIC_TA_FSR_SIZE_1PX,
-      .region_clip_left = 0U,
-      .region_clip_right = ((fb_w + 31U) >> 5) - 1U,
-      .region_clip_top = 0U,
-      .region_clip_bottom = ((fb_h + 31U) >> 5) - 1U,
+      .region_clip_left = rc_left,
+      .region_clip_right = rc_right,
+      .region_clip_top = rc_top,
+      .region_clip_bottom = rc_bottom,
       .viewport_a = {
          (float)fb_w * 0.5f,
          (float)fb_w * 0.5f,
@@ -8513,25 +8824,11 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    const uint32_t draw_qw_count = pvr_volcanic_pack_dce_draw(&dinfo, draw_qws);
 
    /* 4. Emit one scissored DCE draw per non-empty clear rect. */
-   const int64_t fb_lim_x = (int64_t)fb_w;
-   const int64_t fb_lim_y = (int64_t)fb_h;
    for (uint32_t r = 0U; r < rectCount; r++) {
-      const VkRect2D rect = pRects[r].rect;
-      const uint16_t sc_min_x =
-         (uint16_t)CLAMP((int64_t)rect.offset.x, 0, fb_lim_x);
-      const uint16_t sc_max_x = (uint16_t)CLAMP(
-         MAX2((int64_t)sc_min_x,
-              (int64_t)rect.offset.x + (int64_t)rect.extent.width),
-         (int64_t)sc_min_x,
-         fb_lim_x);
-      const uint16_t sc_min_y =
-         (uint16_t)CLAMP((int64_t)rect.offset.y, 0, fb_lim_y);
-      const uint16_t sc_max_y = (uint16_t)CLAMP(
-         MAX2((int64_t)sc_min_y,
-              (int64_t)rect.offset.y + (int64_t)rect.extent.height),
-         (int64_t)sc_min_y,
-         fb_lim_y);
-      if (sc_max_x <= sc_min_x || sc_max_y <= sc_min_y)
+      uint16_t sc_min_x = 0U, sc_min_y = 0U, sc_max_x = 0U, sc_max_y = 0U;
+      if (!pvr_volcanic_clamp_rect_to_bounds(pRects[r].rect, NULL, fb_w, fb_h,
+                                             &sc_min_x, &sc_min_y,
+                                             &sc_max_x, &sc_max_y))
          continue;
 
       const uint32_t total_qws = 6U + 1U + 3U + draw_qw_count;
