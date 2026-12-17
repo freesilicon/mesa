@@ -729,6 +729,66 @@ int main(void)
           UINT64_C(0x0012400000000fff));
    assert(pvr_volcanic_pack_tex_sampler_word1(0U) == 0ULL);
 
+   /* 3c. BC1-BC7/BC6H multi-mip TEXSTATE packing (mipLevels >= 2, POT & NPOT). */
+   {
+      static const struct {
+         VkFormat vk_fmt;
+         uint32_t hw_fmt;
+         bool srgb;
+      } bcn_cases[] = {
+         { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC1, false },
+         { VK_FORMAT_BC2_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC2, false },
+         { VK_FORMAT_BC3_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC3, false },
+         { VK_FORMAT_BC4_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC4, false },
+         { VK_FORMAT_BC5_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC5, false },
+         { VK_FORMAT_BC6H_UFLOAT_BLOCK, VOLCANIC_TEXSTATE_FORMAT_F16F16F16F16, false },
+         { VK_FORMAT_BC6H_SFLOAT_BLOCK, VOLCANIC_TEXSTATE_FORMAT_F16F16F16F16, false },
+         { VK_FORMAT_BC7_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8, false },
+         { VK_FORMAT_BC7_SRGB_BLOCK, VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8, true },
+      };
+      static const struct {
+         uint32_t width, height, mips, base_mip, view_mips;
+      } mip_shapes[] = {
+         { 64U, 64U, 2U, 0U, 2U },
+         { 64U, 64U, 4U, 1U, 3U },
+         { 24U, 12U, 4U, 0U, 4U },
+         { 10U,  6U, 3U, 1U, 2U },
+      };
+      for (uint32_t fi = 0U; fi < ARRAY_SIZE(bcn_cases); fi++) {
+         for (uint32_t si = 0U; si < ARRAY_SIZE(mip_shapes); si++) {
+            const struct pvr_volcanic_tex_image_info binfo = {
+               .width = mip_shapes[si].width,
+               .height = mip_shapes[si].height,
+               .depth = 1U,
+               .stride = util_next_power_of_two(mip_shapes[si].width),
+               .texformat = bcn_cases[fi].hw_fmt,
+               .textype = VOLCANIC_TEXSTATE_TEXTYPE_2D,
+               .num_mip_levels = mip_shapes[si].view_mips,
+               .baselevel = mip_shapes[si].base_mip,
+               .smpcnt = VOLCANIC_TEXSTATE_SMPCNT_1X,
+               .mipmaps_present = mip_shapes[si].mips > 1U,
+               .srgb_or_aux_flag = bcn_cases[fi].srgb,
+               .texaddr = PVR_DEV_ADDR(UINT64_C(0x123456000)),
+            };
+            uint64_t bw[4] = { 0 };
+            pvr_volcanic_pack_tex_image_words(&binfo, bw);
+            struct VOLCANIC_TEXSTATE_IMAGE_WORD0 bw0 =
+               pvr_csb_unpack(&bw[0], TEXSTATE_IMAGE_WORD0);
+            struct VOLCANIC_TEXSTATE_IMAGE_WORD1 bw1 =
+               pvr_csb_unpack(&bw[1], TEXSTATE_IMAGE_WORD1);
+            struct VOLCANIC_TEXSTATE_IMAGE_WORD2 bw2 =
+               pvr_csb_unpack(&bw[2], TEXSTATE_IMAGE_WORD2);
+            assert(bw0.width == mip_shapes[si].width - 1U);
+            assert(bw0.height == mip_shapes[si].height - 1U);
+            assert(bw0.texformat == bcn_cases[fi].hw_fmt);
+            assert(bw1.mipmaps_present);
+            assert(bw1.srgb_or_aux_flag == bcn_cases[fi].srgb);
+            assert(bw2.num_mip_levels == mip_shapes[si].view_mips - 1U);
+            assert(bw2.baselevel == mip_shapes[si].base_mip);
+         }
+      }
+   }
+
    /* G4-B.2 texture descriptor PDS (Packet 47 §4). */
    struct pvr_volcanic_compute_pds_prog tex_pds = { 0 };
    pvr_volcanic_emit_texture_pds(PVR_DEV_ADDR(UINT64_C(0x123456780)),
