@@ -1921,6 +1921,7 @@ static void compile_and_check_minimal_shaders(pco_ctx *ctx, bool expect_encoded)
                (const uint32_t *)pco_shader_binary_data(shader);
             const unsigned ndw =
                pco_shader_binary_size(shader) / sizeof(uint32_t);
+            assert(pco_volcanic_validate_binary(w, ndw, NULL));
             bool saw_olchk = false;
             bool saw_psb_wr = false;
             bool saw_psb_wr_end = false;
@@ -9133,6 +9134,210 @@ static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+static void test_volcanic_psb_wr_validator(pco_ctx *ctx)
+{
+   uint32_t w[4] = { 0 };
+   struct pco_volcanic_psb_wr psb = {
+      .cc = PCO_VOLCANIC_CC_ALWAYS,
+      .sf = PCO_VOLCANIC_SF_1,
+      .fence_set = 1U,
+      .fence_wait = 1U,
+      .wr_mode = 1U,
+      .end_flag = true,
+      .fmt_src0 = 2U,
+      .fmt_src1 = 1U,
+      .write_mask = 2U,
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+      .src1 = pco_vreg_none(),
+      .pout = 0U,
+   };
+   test_check(pco_volcanic_psb_wr_is_valid(&psb), "valid wr_mode=1 TEMP(0)");
+   test_check(pco_volcanic_encode_psb_wr(&psb, w) == 1U,
+              "encode wr_mode=1 TEMP(0)");
+
+   psb.src0 = pco_vreg(PCO_VOLCANIC_BANK_VI, 0U);
+   test_check(pco_volcanic_encode_psb_wr(&psb, w) > 0U,
+              "encode wr_mode=1 VI(0)");
+   psb.src0 = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U);
+   test_check(pco_volcanic_encode_psb_wr(&psb, w) > 0U,
+              "encode wr_mode=1 SH(0)");
+
+   /* Direct POUTWRITE (wr_mode=1) forbids SLOT and SC source banks. */
+   const struct pco_volcanic_reg bad_srcs[] = {
+      pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0U),
+      pco_vreg(PCO_VOLCANIC_BANK_SLOT, 3U),
+      pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(bad_srcs); ++i) {
+      struct pco_volcanic_psb_wr bad = psb;
+      bad.src0 = bad_srcs[i];
+      bad.src1 = pco_vreg_none();
+      test_check(!pco_volcanic_psb_wr_is_valid(&bad),
+                 "reject wr_mode=1 src0 SLOT/SC");
+      test_check(pco_volcanic_encode_psb_wr(&bad, w) == 0U,
+                 "encode rejects wr_mode=1 src0 SLOT/SC");
+
+      bad.src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U);
+      bad.src1 = bad_srcs[i];
+      test_check(!pco_volcanic_psb_wr_is_valid(&bad),
+                 "reject wr_mode=1 src1 SLOT/SC");
+      test_check(pco_volcanic_encode_psb_wr(&bad, w) == 0U,
+                 "encode rejects wr_mode=1 src1 SLOT/SC");
+   }
+
+   /* EMITPIX.FREEP (wr_mode=3) legitimately consumes SLOT(0) or SH(0). */
+   struct pco_volcanic_psb_wr freep = {
+      .cc = PCO_VOLCANIC_CC_ALWAYS,
+      .sf = PCO_VOLCANIC_SF_1,
+      .fence_set = 1U,
+      .wr_mode = 3U,
+      .emit_tile_done = true,
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0U),
+      .src1 = pco_vreg_none(),
+      .pout = 0U,
+   };
+   uint32_t freep_w[4] = { 0 };
+   unsigned freep_len = pco_volcanic_encode_psb_wr(&freep, freep_w);
+   test_check(freep_len == 3U && pco_volcanic_psb_wr_is_valid(&freep),
+              "encode wr_mode=3 SLOT(0)");
+
+   /* Binary validator catches raw wr_mode=1 with SLOT src0 even if unencoded. */
+   uint32_t bad_stream[6] = { 0 };
+   uint32_t ctrl_w[4] = { 0 };
+   test_check(pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+                 .op = PCO_VOLCANIC_CTRL_OLCHK,
+                 .imm = 1U,
+              }, ctrl_w) == 1U, "olchk prefix");
+   bad_stream[0] = ctrl_w[0];
+   memcpy(&bad_stream[1], freep_w, freep_len * sizeof(uint32_t));
+   bad_stream[2] &= ~(1U << 24); /* flip wr_mode from 3 to 1 */
+   struct pco_volcanic_psb_wr decoded = { 0 };
+   unsigned dlen = 0U;
+   test_check(pco_volcanic_decode_psb_wr(&bad_stream[1], freep_len, &decoded, &dlen) &&
+              dlen == freep_len && decoded.wr_mode == 1U &&
+              decoded.src0.bank == PCO_VOLCANIC_BANK_SLOT,
+              "raw wr_mode=1 SLOT(0) bitstream decodes");
+   test_check(pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+                 .op = PCO_VOLCANIC_CTRL_END,
+              }, ctrl_w) == 1U, "end suffix");
+   bad_stream[1 + freep_len] = ctrl_w[0];
+   unsigned fail_dw = 0U;
+   test_check(!pco_volcanic_validate_binary(bad_stream, 2U + freep_len, &fail_dw) &&
+              fail_dw == 1U,
+              "binary validator rejects raw wr_mode=1 SLOT(0) at exact dword");
+
+   /* bgnd_clear_usc must stage constants through r0 and pass validation. */
+   const uint32_t packed[4] = { 0x3f800000U, 0x3f000000U, 0x3e800000U, 0x00000000U };
+   const unsigned counts[3] = { 1U, 2U, 4U };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(counts); ++ci) {
+      const unsigned wc = counts[ci];
+      uint32_t usc[32] = { 0 };
+      const uint32_t ndw = pco_volcanic_build_bgnd_clear_usc(packed, wc, usc);
+      test_check(ndw > 0U && ndw <= ARRAY_SIZE(usc), "bgnd_clear_usc size");
+      test_check(pco_volcanic_validate_binary(usc, ndw, NULL),
+                 "bgnd_clear_usc passes binary validator");
+
+      unsigned pos = 0U;
+      for (unsigned i = 0; i < wc; ++i) {
+         struct pco_volcanic_ctrl limm = { 0 };
+         unsigned len = 0U;
+         test_check(pco_volcanic_decode_ctrl(usc + pos, ndw - pos, &limm, &len) &&
+                    limm.op == PCO_VOLCANIC_CTRL_LIMM && limm.dst == 0U &&
+                    limm.imm == packed[i],
+                    "bgnd_clear_usc CTRL.LIMM sl0");
+         pos += len;
+
+         struct pco_volcanic_int iadd = { 0 };
+         test_check(pco_volcanic_decode_int(usc + pos, ndw - pos, &iadd, &len) &&
+                    iadd.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+                    iadd.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                    iadd.dst0.index == 0U &&
+                    iadd.src0.bank == PCO_VOLCANIC_BANK_SLOT &&
+                    iadd.src0.index == 0U &&
+                    iadd.src1.bank == PCO_VOLCANIC_BANK_SC &&
+                    iadd.src1.index == 0U,
+                    "bgnd_clear_usc stages sl0 through r0");
+         pos += len;
+
+         if (i == 0U) {
+            struct pco_volcanic_ctrl olchk = { 0 };
+            test_check(pco_volcanic_decode_ctrl(usc + pos, ndw - pos, &olchk, &len) &&
+                       olchk.op == PCO_VOLCANIC_CTRL_OLCHK,
+                       "bgnd_clear_usc CTRL.OLCHK");
+            pos += len;
+         }
+
+         struct pco_volcanic_psb_wr wr = { 0 };
+         test_check(pco_volcanic_decode_psb_wr(usc + pos, ndw - pos, &wr, &len) &&
+                    wr.wr_mode == 1U && wr.pout == i &&
+                    wr.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                    wr.src0.index == 0U &&
+                    wr.end_flag == (i + 1U == wc),
+                    "bgnd_clear_usc wr_mode=1 reads r0");
+         pos += len;
+
+         if (i + 1U < wc) {
+            struct pco_volcanic_ctrl nop = { 0 };
+            test_check(pco_volcanic_decode_ctrl(usc + pos, ndw - pos, &nop, &len) &&
+                       nop.op == PCO_VOLCANIC_CTRL_NOP &&
+                       nop.fence_set == 1U,
+                       "bgnd_clear_usc drains D0 between PSB_WRs");
+            pos += len;
+         }
+      }
+      struct pco_volcanic_ctrl end = { 0 };
+      unsigned len = 0U;
+      test_check(pco_volcanic_decode_ctrl(usc + pos, ndw - pos, &end, &len) &&
+                 end.op == PCO_VOLCANIC_CTRL_END && pos + len == ndw,
+                 "bgnd_clear_usc terminates with CTRL.END");
+   }
+
+   /* Constant-output fragment shader must pass binary validation without SLOT/SC PSB_WR. */
+   void *mem_ctx = ralloc_context(NULL);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "volcanic_const_pout_validator");
+   b.shader->info.internal = false;
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, nir_imm_vec4(&b, 0.125f, 0.25f, 0.5f, 1.0f), 0xf);
+
+   pco_data data = { 0 };
+   data.fs.z_replicate = ~0u;
+   data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+   data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0, .count = 1 };
+   data.fs.meta = (pco_range){ .start = 0, .count = 1 };
+   data.common.shareds = 1U;
+   data.fs.rasterization_samples = 1U;
+   const nir_lower_blend_channel replace = {
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_ZERO,
+   };
+   data.fs.blend_opts.scalar_blend_const = true;
+   data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   data.fs.blend_opts.rt[0].rgb = replace;
+   data.fs.blend_opts.rt[0].alpha = replace;
+   data.fs.blend_opts.rt[0].colormask = 0xfU;
+
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   pco_postprocess_nir(ctx, b.shader, &data);
+   pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, mem_ctx);
+   test_check(sh != NULL, "const_pout trans_nir");
+   pco_process_ir(ctx, sh);
+   pco_encode_ir(ctx, sh);
+   test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+              "const_pout encode OK");
+   const uint32_t *words = pco_shader_binary_data(sh);
+   const unsigned ndw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+   test_check(pco_volcanic_validate_binary(words, ndw, NULL),
+              "const_pout passes binary validator");
+   ralloc_free(b.shader);
+   ralloc_free(mem_ctx);
+}
+
 static void test_volcanic_descriptor_indexing(pco_ctx *volcanic_ctx)
 {
    /* 1. ISA_SMP 10-bit img_base/smp_base encoding/decoding across SH/TEMP/VI/SLOT. */
@@ -9479,6 +9684,7 @@ int main(void)
    test_volcanic_async_smp_pipelining(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
+   test_volcanic_psb_wr_validator(volcanic_ctx);
 
    /* Intra-block vreg dead-gap liveness: 128 loop-carried accumulators updated
     * through 128 simultaneously live SSA intermediates must reuse vacated vreg

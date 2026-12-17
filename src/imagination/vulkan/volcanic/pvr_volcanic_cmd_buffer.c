@@ -4533,91 +4533,9 @@ static uint32_t pvr_volcanic_build_bgnd_clear_usc(VkFormat format,
 {
    uint32_t packed[PVR_CLEAR_COLOR_ARRAY_SIZE];
    pvr_get_hw_clear_color(format, value, packed);
-   const unsigned count = DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
-   uint32_t n = 0;
-   uint32_t w[4];
-   unsigned len;
-   for (unsigned i = 0; i < count; ++i) {
-      /* CTRL.LIMM sl0, accumulator word (2-dw LIMM requires bcc=1 / W1[10]=1 on Volcanic). */
-      len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-         .op = PCO_VOLCANIC_CTRL_LIMM,
-         .bcc = 1U,
-         .dst = 0U,
-         .imm = packed[i],
-         .min_words = 2U,
-      }, w);
-      assert(len == 2U);
-      memcpy(&out[n], w, len * sizeof(uint32_t));
-      n += len;
-
-      /* INT.IADD r0, sl0, sc0 (u32, sf=W0, cc=ALWAYS) */
-      len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
-         .op = PCO_VOLCANIC_INT_TEST_NONE,
-         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-         .cc = PCO_VOLCANIC_CC_ALWAYS,
-         .sf = PCO_VOLCANIC_SF_0,
-         .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
-         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .dest_mask = true,
-         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
-         .dst1 = pco_vreg_none(),
-         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0U),
-         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         .src3_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      }, w);
-      assert(len > 0U);
-      memcpy(&out[n], w, len * sizeof(uint32_t));
-      n += len;
-
-      if (i == 0) {
-         /* CTRL.OLCHK (0x800101dc) before pixel-output write. */
-         len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-            .op = PCO_VOLCANIC_CTRL_OLCHK,
-            .imm = 1U,
-         }, w);
-         assert(len == 1U && w[0] == 0x800101dcU);
-         out[n++] = w[0];
-      }
-
-      /* Only the final accumulator word ends the pixel output sequence. */
-      len = pco_volcanic_encode_psb_wr(&(struct pco_volcanic_psb_wr){
-         .cc = PCO_VOLCANIC_CC_ALWAYS,
-         .sf = PCO_VOLCANIC_SF_1,
-         .fence_set = 1U,
-         .fence_wait = 1U,
-         .wr_mode = 1U,
-         .end_flag = i + 1 == count,
-         .fmt_src0 = 2U,
-         .fmt_src1 = 1U,
-         .write_mask = 2U,
-         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
-         .src1 = pco_vreg_none(),
-         .pout = i,
-      }, w);
-      assert(len == 1U);
-      out[n++] = w[0];
-
-      if (i + 1 < count) {
-         /* Drain Desched-Fence D0 before the next PSB.WR sets D0 again. */
-         assert(n + 2U <= 32U);
-         out[n++] = 0x0000029cU;
-         out[n++] = 0x80040000U;
-      }
-   }
-
-   /* CTRL.END (0x8000031c) */
-   len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-      .op = PCO_VOLCANIC_CTRL_END,
-   }, w);
-   assert(len == 1U && w[0] == 0x8000031cU);
-   out[n++] = w[0];
-
-   return n;
+   const unsigned count =
+      DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
+   return pco_volcanic_build_bgnd_clear_usc(packed, count, out);
 }
 
 static void pvr_volcanic_setup_render_pass_pbe_isp(
