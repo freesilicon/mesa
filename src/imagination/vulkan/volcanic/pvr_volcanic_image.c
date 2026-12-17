@@ -149,6 +149,18 @@ static void pvr_volcanic_compose_tex_swizzle(VkFormat vk_format,
       swiz_out[i] = pvr_volcanic_pipe_swizzle_to_tex(composed[i]);
 }
 
+static void pvr_volcanic_pack_tex_words(
+   enum pvr_memlayout memlayout,
+   const struct pvr_volcanic_tex_image_info *info,
+   uint64_t words[4])
+{
+   memset(words, 0, sizeof(uint64_t) * 4U);
+   if (memlayout == PVR_MEMLAYOUT_LINEAR)
+      pvr_volcanic_pack_tex_stride_image_words(info, words);
+   else
+      pvr_volcanic_pack_tex_image_words(info, words);
+}
+
 VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
                                        const VkImageViewCreateInfo *pCreateInfo,
                                        const VkAllocationCallbacks *pAllocator,
@@ -218,19 +230,31 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
                                     &iview->vk.swizzle,
                                     tex_info.swiz);
 
-   if (plane_memlayout == PVR_MEMLAYOUT_LINEAR)
-      pvr_volcanic_pack_tex_stride_image_words(&tex_info, words);
-   else
-      pvr_volcanic_pack_tex_image_words(&tex_info, words);
+   pvr_volcanic_pack_tex_words(plane_memlayout, &tex_info, words);
+
+   uint64_t storage_words[4];
+   const uint64_t *storage_src = words;
+   if (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+       iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+      struct pvr_volcanic_tex_image_info storage_info = tex_info;
+      storage_info.textype =
+         pvr_volcanic_textype_from_view(VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                        plane_memlayout);
+      storage_info.depth = MAX2(iview->vk.layer_count, 1U);
+      pvr_volcanic_pack_tex_words(plane_memlayout, &storage_info, storage_words);
+      storage_src = storage_words;
+   }
 
    /* Volcanic TEXSTATE is 4x64b: WORD0..1 in words[], WORD2..3 in meta[] so
     * the 32-byte descriptor at offset 0 of the mapping is contiguous
     * (image at 0..31 B, sampler at 32..47 B for the FS DOUTD 12-dw copy).
     */
    for (unsigned i = 0; i < PVR_TEXTURE_STATE_MAX_ENUM; i++) {
-      iview->image_state[i].words[0] = words[0];
-      iview->image_state[i].words[1] = words[1];
-      memcpy(iview->image_state[i].meta, &words[2], 16U);
+      const uint64_t *src_w =
+         (i == PVR_TEXTURE_STATE_STORAGE) ? storage_src : words;
+      iview->image_state[i].words[0] = src_w[0];
+      iview->image_state[i].words[1] = src_w[1];
+      memcpy(iview->image_state[i].meta, &src_w[2], 16U);
    }
 
    *pView = pvr_image_view_to_handle(iview);
@@ -387,7 +411,12 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
    } else {
       sampler->border_color_table_index = 0U;
    }
-   sampler->descriptor.gather_words[0] = sampler->descriptor.words[0];
+   pvr_csb_pack (&sampler->descriptor.gather_words[0], TEXSTATE_SAMPLER_WORD0, word) {
+      word = pvr_csb_unpack(&sampler->descriptor.words[0], TEXSTATE_SAMPLER_WORD0);
+      word.magfilter = VOLCANIC_TEXSTATE_FILTER_LINEAR;
+      word.minfilter = VOLCANIC_TEXSTATE_FILTER_LINEAR;
+      word.mipfilter = false;
+   }
    sampler->descriptor.gather_words[1] = sampler->descriptor.words[1];
 
    *pSampler = pvr_sampler_to_handle(sampler);

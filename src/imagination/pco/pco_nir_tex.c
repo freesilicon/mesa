@@ -1162,7 +1162,9 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                             ? intr->src[3].ssa
                             : NULL;
 
-   bool hw_array_support = false;
+   bool hw_array_support =
+      dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+      !PCO_DEBUG(VOLCANIC_ARRAY_TAO);
    bool hw_int_support =
       PCO_DEBUG(INT_SMP)
          ? PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)
@@ -1679,12 +1681,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       .int_mode = volcanic_wrt ? true : hw_int_support,
    };
 
-   if (is_array &&
-       !(dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-         !PCO_DEBUG(VOLCANIC_ARRAY_TAO))) {
+   if (is_array) {
       if (hw_array_support) {
-         params.array_index = int_array_index;
-         UNREACHABLE("Hardware support for array indexing not implemented");
+         params.array_index = (volcanic_wrt || hw_int_support)
+                                 ? int_array_index
+                                 : float_array_index;
       } else {
          nir_def *array_index = int_array_index;
          assert(array_index);

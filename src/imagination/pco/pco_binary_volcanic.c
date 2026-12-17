@@ -4065,22 +4065,38 @@ static bool vemit_tap(struct vemit_ctx *vc, struct pco_volcanic_tap t,
    if (vc->uvsw_d0_pending &&
        (vc->d0_has_uvsw || vc->d0_inflight_count >= 6U ||
         vemit_uvsw_d0_conflict(vc, &access)) &&
-       !vemit_drain_uvsw_d0(vc))
+       !vemit_drain_uvsw_d0(vc)) {
+      mesa_loge("pco-volcanic: vemit_tap failed to drain D0");
       return false;
+   }
    if (!t.fence_wait)
       vemit_try_rename_w0_to_w1(vc);
-   if (!vc->wf_batch_limit && !vemit_drain_desched_conflict(vc, 1U))
+   if (!vc->wf_batch_limit && !vemit_drain_desched_conflict(vc, 1U)) {
+      mesa_loge("pco-volcanic: vemit_tap failed to drain desched conflict");
       return false;
+   }
    uint8_t prod_wf;
    if (!vemit_wf_issue(vc, t.cc, &access, false, false, false, 1, NULL,
-                       &t.fence_wait, &prod_wf))
+                       &t.fence_wait, &prod_wf)) {
+      mesa_loge("pco-volcanic: vemit_tap failed wf_issue");
       return false;
+   }
    t.sf = PCO_VOLCANIC_SF_1;
    t.fence_set = 0U;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_tap(&t, w);
-   if (!len || !vemit_append_words(vc, w, len))
+   if (!len) {
+      mesa_loge("pco-volcanic: pco_volcanic_encode_tap failed (dst=%u:%u img=%u:%u coord=%u:%u dim_flags=%u)",
+                (unsigned)t.dst.bank, t.dst.index,
+                (unsigned)t.img_base.bank, t.img_base.index,
+                (unsigned)t.coord.bank, t.coord.index,
+                (unsigned)t.dim_flags);
       return false;
+   }
+   if (!vemit_append_words(vc, w, len)) {
+      mesa_loge("pco-volcanic: vemit_tap failed append_words (len=%u)", len);
+      return false;
+   }
    for (unsigned j = 0U; j < ARRAY_SIZE(access.src); j++)
       vwf_mark(vc->uvsw_d0_reads, access.src[j]);
    vwf_mark(vc->smp_d0_writes, access.dst[0]);
@@ -4090,7 +4106,7 @@ static bool vemit_tap(struct vemit_ctx *vc, struct pco_volcanic_tap t,
 }
 
 static bool vemit_smp(struct vemit_ctx *vc, struct pco_volcanic_smp s,
-                      unsigned coord_chans)
+                      unsigned coord_chans, unsigned dst_chans)
 {
    /* Indirect heap base registers (TEMP/SLOT/VI) hold a single 32-bit base index;
     * direct SH descriptors span 4 contiguous registers.
@@ -4099,31 +4115,49 @@ static bool vemit_smp(struct vemit_ctx *vc, struct pco_volcanic_smp s,
       (s.img_base.bank == PCO_VOLCANIC_BANK_SH) ? 4U : 1U;
    const unsigned smp_count =
       (s.smp_base.bank == PCO_VOLCANIC_BANK_SH) ? 4U : 1U;
+   const unsigned total_dst_chans =
+      s.wrt ? 0U : MAX2(dst_chans, (unsigned)s.chan + 1U);
    const struct vwf_access access = {
       .src = { { s.coord, MAX2(coord_chans, 1U) }, { s.img_base, img_count },
                { s.smp_base, smp_count }, VWF_REG(s.lod) },
-      .dst = { { s.wrt ? pco_vreg_none() : s.dst,
-                 s.wrt ? 0U : (unsigned)s.chan + 1U } },
+      .dst = { { s.wrt ? pco_vreg_none() : s.dst, total_dst_chans } },
    };
    if (vc->uvsw_d0_pending &&
        (vc->d0_has_uvsw || vc->d0_inflight_count >= 6U ||
         vemit_uvsw_d0_conflict(vc, &access)) &&
-       !vemit_drain_uvsw_d0(vc))
+       !vemit_drain_uvsw_d0(vc)) {
+      mesa_loge("pco-volcanic: vemit_smp failed to drain D0");
       return false;
+   }
    if (!s.fence_wait)
       vemit_try_rename_w0_to_w1(vc);
-   if (!vc->wf_batch_limit && !vemit_drain_desched_conflict(vc, 1U))
+   if (!vc->wf_batch_limit && !vemit_drain_desched_conflict(vc, 1U)) {
+      mesa_loge("pco-volcanic: vemit_smp failed to drain desched conflict");
       return false;
+   }
    uint8_t prod_wf;
    if (!vemit_wf_issue(vc, s.cc, &access, false, false, s.wrt, 1, NULL,
-                        &s.fence_wait, &prod_wf))
+                        &s.fence_wait, &prod_wf)) {
+      mesa_loge("pco-volcanic: vemit_smp failed wf_issue");
       return false;
+   }
    s.sf = PCO_VOLCANIC_SF_1; /* Desched-Fence D0 (W0[28]=1) */
    s.fence_set = 0U;         /* dfw=0 (W1[5]=1 was self-wait on D0!) */
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_smp(&s, w);
-   if (!vemit_append_words(vc, w, len))
+   if (!len) {
+      mesa_loge("pco-volcanic: pco_volcanic_encode_smp failed (img=%u:%u smp=%u:%u coord=%u:%u dst=%u:%u lod=%u:%u)",
+                (unsigned)s.img_base.bank, s.img_base.index,
+                (unsigned)s.smp_base.bank, s.smp_base.index,
+                (unsigned)s.coord.bank, s.coord.index,
+                (unsigned)s.dst.bank, s.dst.index,
+                (unsigned)s.lod.bank, s.lod.index);
       return false;
+   }
+   if (!vemit_append_words(vc, w, len)) {
+      mesa_loge("pco-volcanic: vemit_smp failed append_words (len=%u)", len);
+      return false;
+   }
    /* Queue SMP asynchronously on D0 so independent texture fetches overlap.
     * Any subsequent consumer of s.dst, overwrite of s.coord/descriptors,
     * conflicting D0 op, control transfer, or block exit drains D0 lazily. */
@@ -10326,21 +10360,46 @@ imadd64_unfolded:
    }
 
    case PCO_OP_SMP_WRT: {
-      if (pco_instr_get_dim(instr) != PCO_DIM_2D) {
-         mesa_loge("pco-volcanic: unsupported non-2D smp.wrt");
+      const enum pco_dim dim = pco_instr_get_dim(instr);
+      const bool is_array = pco_instr_get_array(instr);
+      unsigned base_coords = 0U;
+      switch (dim) {
+      case PCO_DIM_1D:
+         base_coords = 1U;
+         break;
+      case PCO_DIM_2D:
+         base_coords = 2U;
+         break;
+      case PCO_DIM_3D:
+         base_coords = 3U;
+         break;
+      default:
+         mesa_loge("pco-volcanic: unsupported smp.wrt dim %u", (unsigned)dim);
          return false;
       }
+      if (dim == PCO_DIM_3D && is_array) {
+         mesa_loge("pco-volcanic: unsupported arrayed 3D smp.wrt");
+         return false;
+      }
+
       struct pco_volcanic_reg img, coord;
       if (!vmap_ref(vc, instr->src[1], &img) ||
-          !vmap_ref(vc, instr->src[2], &coord))
+          !vmap_ref(vc, instr->src[2], &coord)) {
+         mesa_loge("pco-volcanic: smp.wrt vmap_ref failed (src1.type=%u src2.type=%u)",
+                   (unsigned)instr->src[1].type, (unsigned)instr->src[2].type);
          return false;
+      }
       if ((img.bank != PCO_VOLCANIC_BANK_SH &&
            img.bank != PCO_VOLCANIC_BANK_TEMP &&
            img.bank != PCO_VOLCANIC_BANK_VI &&
            img.bank != PCO_VOLCANIC_BANK_SLOT) ||
           (coord.bank != PCO_VOLCANIC_BANK_TEMP &&
-           coord.bank != PCO_VOLCANIC_BANK_VI))
+           coord.bank != PCO_VOLCANIC_BANK_VI)) {
+         mesa_loge("pco-volcanic: invalid smp.wrt operand bank (img=%u:%u coord=%u:%u)",
+                   (unsigned)img.bank, img.index,
+                   (unsigned)coord.bank, coord.index);
          return false;
+      }
 
       unsigned raw_chans = 4U;
       if (instr->num_srcs > 5 && pco_ref_is_imm(instr->src[5]))
@@ -10353,15 +10412,24 @@ imadd64_unfolded:
          return false;
       }
 
-      unsigned data_off = 2U;
+      unsigned tap_coord_count = base_coords + (is_array ? 1U : 0U);
+      unsigned data_off = base_coords;
       if (pco_instr_get_proj(instr))
+         data_off++;
+      if (is_array)
          data_off++;
       if (pco_instr_get_pplod(instr))
          data_off++;
+      if (pco_instr_get_tao(instr))
+         data_off += 2U;
+      if (pco_instr_get_soo(instr) || pco_instr_get_sno(instr))
+         data_off++;
 
       struct pco_volcanic_reg tap_addr;
-      if (!vemit_get_even_temp_pair(vc, &tap_addr))
+      if (!vemit_get_even_temp_pair(vc, &tap_addr)) {
+         mesa_loge("pco-volcanic: smp.wrt failed to allocate even temp pair");
          return false;
+      }
 
       /* Seed p0 = 1 (OOB/skip) across all lanes so EM=0 helper/branch-disabled
        * lanes stay predicated off when DMA.ST executes under !p0.
@@ -10375,40 +10443,51 @@ imadd64_unfolded:
              !vemit_cps(vc, PCO_VOLCANIC_CC_ALWAYS, cond_tmp, sc_true, sc0) ||
              !vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_ALWAYS,
                                   PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_EQUAL,
-                                  sc0, false, false, sc0, false, false))
+                                  sc0, false, false, sc0, false, false)) {
+            mesa_loge("pco-volcanic: smp.wrt failed P0 predicate setup");
             return false;
+         }
       } else if (cc == PCO_VOLCANIC_CC_NOT_P0) {
          tap_cc = PCO_VOLCANIC_CC_NOT_P0;
       } else {
          if (!vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_ALWAYS,
                                   PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_EQUAL,
-                                  sc0, false, false, sc0, false, false))
+                                  sc0, false, false, sc0, false, false)) {
+            mesa_loge("pco-volcanic: smp.wrt failed p0 seed");
             return false;
+         }
       }
 
+      const uint8_t dim_flags =
+         (uint8_t)(((dim == PCO_DIM_1D) ? 4U : 0U) | 2U |
+                   ((dim == PCO_DIM_3D || is_array) ? 1U : 0U));
       struct pco_volcanic_tap tap = {
          .cc = tap_cc,
          .sf = PCO_VOLCANIC_SF_1,
          .oob_pred_en = true,
-         .dim_flags = 2U,
+         .dim_flags = dim_flags,
          .dst = tap_addr,
          .img_base = img,
          .img_off = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U),
          .coord = coord,
       };
-      if (!vemit_tap(vc, tap, 2U))
+      if (!vemit_tap(vc, tap, tap_coord_count))
          return false;
       if (cc == PCO_VOLCANIC_CC_P0 &&
           !vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_NOT_P0,
                                PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_EQUAL,
-                               cond_tmp, false, false, sc0, false, false))
+                               cond_tmp, false, false, sc0, false, false)) {
+         mesa_loge("pco-volcanic: smp.wrt failed P0 predicate restore");
          return false;
+      }
 
       /* TAP writes 48-bit VA + hardware status bits [63:48]; mask upper 16 bits. */
       struct pco_volcanic_reg tap_hi =
          pco_vreg(tap_addr.bank, (uint16_t)(tap_addr.index + 1U));
-      if (!vemit_u16_lo(vc, PCO_VOLCANIC_CC_ALWAYS, tap_hi, tap_hi))
+      if (!vemit_u16_lo(vc, PCO_VOLCANIC_CC_ALWAYS, tap_hi, tap_hi)) {
+         mesa_loge("pco-volcanic: smp.wrt failed u16_lo mask");
          return false;
+      }
 
       const bool compute = vc->shader->stage == MESA_SHADER_COMPUTE;
       const bool write_through =
@@ -10431,8 +10510,10 @@ imadd64_unfolded:
          .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
          .aux_state = pco_vreg_none(),
       };
-      if (!vemit_dma(vc, st))
+      if (!vemit_dma(vc, st)) {
+         mesa_loge("pco-volcanic: smp.wrt failed DMA.ST");
          return false;
+      }
       if (gfx_write_through ||
           (!vc->skip_st_idf && compute && vc->shader->data.cs.global_shmem)) {
          struct pco_volcanic_dma idf = {
@@ -10455,14 +10536,18 @@ imadd64_unfolded:
             .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U),
             .aux_state = pco_vreg_none(),
          };
-         if (!vemit_dma(vc, idf))
+         if (!vemit_dma(vc, idf)) {
+            mesa_loge("pco-volcanic: smp.wrt failed DMA.IDF");
             return false;
+         }
          struct pco_volcanic_ctrl idf_wait = {
             .op = PCO_VOLCANIC_CTRL_NOP,
             .fence_wait = 1U,
          };
-         if (!vemit_ctrl(vc, idf_wait))
+         if (!vemit_ctrl(vc, idf_wait)) {
+            mesa_loge("pco-volcanic: smp.wrt failed IDF wait");
             return false;
+         }
       }
       break;
    }
@@ -10487,8 +10572,23 @@ imadd64_unfolded:
                    (unsigned)pco_instr_get_dim(instr));
          return false;
       }
-      if (pco_instr_get_sb_mode(instr) != PCO_SB_MODE_NONE)
+
+      uint8_t sb_mode = 3U;
+      switch (pco_instr_get_sb_mode(instr)) {
+      case PCO_SB_MODE_NONE:
+         sb_mode = 3U;
+         break;
+      case PCO_SB_MODE_RAWDATA:
+         sb_mode = 4U;
+         break;
+      case PCO_SB_MODE_COEFFS:
+         sb_mode = 1U;
+         break;
+      default:
+         mesa_loge("pco-volcanic: unsupported SMP sb_mode %u",
+                   (unsigned)pco_instr_get_sb_mode(instr));
          return false;
+      }
 
       (void)pco_instr_get_mcu_cache_mode_ld(instr);
 
@@ -10503,14 +10603,18 @@ imadd64_unfolded:
 
       switch (pco_lod) {
       case PCO_LOD_MODE_NORMAL:
-         if (!pco_ref_is_null(instr->src[4]))
+         if (!pco_ref_is_null(instr->src[4])) {
+            mesa_loge("pco-volcanic: SMP NORMAL unexpectedly has src[4]");
             return false;
+         }
          lodm = 3U;
          pplod = false;
          break;
       case PCO_LOD_MODE_GRADIENTS:
-         if (!pco_ref_is_null(instr->src[4]))
+         if (!pco_ref_is_null(instr->src[4])) {
+            mesa_loge("pco-volcanic: SMP GRADIENTS unexpectedly has src[4]");
             return false;
+         }
          lodm = 2U;
          pplod = false;
          break;
@@ -10520,10 +10624,15 @@ imadd64_unfolded:
          if (pplod) {
             lod_reg = pco_vreg_none();
          } else if (!pco_ref_is_null(instr->src[4])) {
-            if (!vmap_ref(vc, instr->src[4], &lod_reg) ||
-                (lod_reg.bank != PCO_VOLCANIC_BANK_SH &&
-                 lod_reg.bank != PCO_VOLCANIC_BANK_SLOT)) {
-               mesa_loge("pco-volcanic: SMP scalar lod requires SH or SLOT bank");
+            if (!vmap_ref(vc, instr->src[4], &lod_reg)) {
+               mesa_loge("pco-volcanic: SMP vmap_ref failed for src[4] lod (type=%u)",
+                         (unsigned)instr->src[4].type);
+               return false;
+            }
+            if (lod_reg.bank != PCO_VOLCANIC_BANK_SH &&
+                lod_reg.bank != PCO_VOLCANIC_BANK_SLOT) {
+               mesa_loge("pco-volcanic: SMP scalar lod requires SH or SLOT bank (got %u:%u)",
+                         (unsigned)lod_reg.bank, lod_reg.index);
                return false;
             }
          } else {
@@ -10555,8 +10664,27 @@ imadd64_unfolded:
       if (!vmap_ref(vc, instr->dest[0], &dst) ||
           !vmap_ref(vc, instr->src[1], &img) ||
           !vmap_ref(vc, instr->src[3], &smpb) ||
-          !vmap_ref(vc, instr->src[2], &coord))
+          !vmap_ref(vc, instr->src[2], &coord)) {
+         mesa_loge("pco-volcanic: SMP vmap_ref failed (dst.type=%u img.type=%u smp.type=%u coord.type=%u)",
+                   (unsigned)instr->dest[0].type,
+                   (unsigned)instr->src[1].type,
+                   (unsigned)instr->src[3].type,
+                   (unsigned)instr->src[2].type);
          return false;
+      }
+      const unsigned coord_chans = pco_ref_get_chans(instr->src[2]);
+      if (coord.bank != PCO_VOLCANIC_BANK_TEMP &&
+          coord.bank != PCO_VOLCANIC_BANK_VI &&
+          coord_chans == 1U) {
+         struct pco_volcanic_reg coord_tmp;
+         if (!vemit_alloc_scratch_temp(vc, &coord_tmp) ||
+             !vemit_reg_copy(vc, cc, coord_tmp, coord, false, false, false)) {
+            mesa_loge("pco-volcanic: SMP failed to stage scalar coord (bank=%u:%u)",
+                      (unsigned)coord.bank, coord.index);
+            return false;
+         }
+         coord = coord_tmp;
+      }
       if ((img.bank != PCO_VOLCANIC_BANK_SH &&
            img.bank != PCO_VOLCANIC_BANK_TEMP &&
            img.bank != PCO_VOLCANIC_BANK_VI &&
@@ -10566,8 +10694,14 @@ imadd64_unfolded:
            smpb.bank != PCO_VOLCANIC_BANK_VI &&
            smpb.bank != PCO_VOLCANIC_BANK_SLOT) ||
           (coord.bank != PCO_VOLCANIC_BANK_TEMP && coord.bank != PCO_VOLCANIC_BANK_VI) ||
-          (dst.bank != PCO_VOLCANIC_BANK_TEMP && dst.bank != PCO_VOLCANIC_BANK_VI))
+          (dst.bank != PCO_VOLCANIC_BANK_TEMP && dst.bank != PCO_VOLCANIC_BANK_VI)) {
+         mesa_loge("pco-volcanic: invalid SMP operand bank (img=%u:%u smp=%u:%u coord=%u:%u dst=%u:%u)",
+                   (unsigned)img.bank, img.index,
+                   (unsigned)smpb.bank, smpb.index,
+                   (unsigned)coord.bank, coord.index,
+                   (unsigned)dst.bank, dst.index);
          return false;
+      }
       /* A built-in sampler has four in-register descriptor words followed
        * by the heap index consumed by Volcanic's indirect texture fetch.
        */
@@ -10586,8 +10720,10 @@ imadd64_unfolded:
          while (lod_reg.bank == PCO_VOLCANIC_BANK_SLOT &&
                 smpb_slot.index == lod_reg.index)
             smpb_slot = vemit_alloc_slot(vc);
-         if (!vemit_bit_mov(vc, cc, smpb_slot, smpb))
+         if (!vemit_bit_mov(vc, cc, smpb_slot, smpb)) {
+            mesa_loge("pco-volcanic: SMP failed to stage indirect sampler into SLOT");
             return false;
+         }
          smpb = smpb_slot;
       }
       struct pco_volcanic_smp s = {
@@ -10598,7 +10734,7 @@ imadd64_unfolded:
          .dmn = dmn,
          .lodm = lodm,
          .chan = chan,
-         .sb_mode = 3U,
+         .sb_mode = sb_mode,
          .fcnorm = fcnorm,
          .int_coords = int_coords,
          .nncoords = nncoords,
@@ -10612,7 +10748,7 @@ imadd64_unfolded:
          .dst = dst,
          .lod = lod_reg,
       };
-      if (!vemit_smp(vc, s, pco_ref_get_chans(instr->src[2])))
+      if (!vemit_smp(vc, s, coord_chans, pco_ref_get_chans(instr->dest[0])))
          return false;
       unsigned drc = pco_ref_get_drc(instr->src[0]);
       vc->drc_wait_fence_mask |= (uint8_t)(1U << (drc & 1U));

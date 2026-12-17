@@ -546,7 +546,7 @@ struct pco_volcanic_smp {
    uint8_t dmn;  /* W1[23:22]: 0=1D, 1=2D, 2=3D */
    uint8_t lodm; /* {W0[23], W1[25]}: 0=BIAS, 1=REPLACE, 2=GRAD, 3=NORMAL */
    uint8_t chan; /* 0..3 = channels - 1, 3 for RGBA */
-   uint8_t sb_mode; /* W2[20:18]: 3=NONE */
+   uint8_t sb_mode; /* W2[20:18]: 1=COEFFS, 3=NONE, 4=RAWDATA */
    bool fcnorm;  /* W1[30]: true for float-normalized sample, false for raw integer */
    bool int_coords;   /* W1[27]: true for integer texel coordinates (texelFetch) */
    bool nncoords;     /* W2[25]: true for non-normalized float coordinates */
@@ -573,7 +573,7 @@ struct pco_volcanic_tap {
    uint8_t fence_wait;
    uint8_t fence_set;
    bool oob_pred_en;
-   uint8_t dim_flags; /* {w1[21], w1[2], w0[17]}: 2 = 2D */
+   uint8_t dim_flags; /* {w1[21], w1[2], w0[17]}: 2=2D, 3=2D-Array/3D, 6=1D, 7=1D-Array */
    struct pco_volcanic_reg dst;
    struct pco_volcanic_reg img_base;
    struct pco_volcanic_reg img_off;

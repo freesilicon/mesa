@@ -2244,6 +2244,24 @@ static bool upload_texel_buffer(struct pvr_volcanic_cmd_buffer *cmd,
                                                &shared[0]);
 }
 
+static bool pvr_volcanic_upload_gather_sampler(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const uint8_t *sampler_src,
+   bool write_gather,
+   uint32_t *gather_dst)
+{
+   if (!write_gather)
+      return true;
+   uint32_t gather_idx = 0U;
+   const uint8_t *gather_src =
+      sampler_src + offsetof(struct pvr_sampler_descriptor, gather_words);
+   if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, gather_src, 16U,
+                                             0U, &gather_idx))
+      return false;
+   *gather_dst = gather_idx;
+   return true;
+}
+
 static bool pvr_volcanic_upload_static_desc(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    const struct pvr_descriptor_set *set,
@@ -2280,6 +2298,7 @@ static bool pvr_volcanic_upload_static_desc(
       uint8_t tex_desc[48];
       memcpy(tex_desc, src, 32U);
       memcpy(tex_desc + 32U, src + sizeof(struct pvr_image_descriptor), 16U);
+      const uint8_t *smp_src = src + sizeof(struct pvr_image_descriptor);
       uint32_t img_idx = 0U;
       if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, tex_desc,
                                                 sizeof(tex_desc), 2U, &img_idx))
@@ -2289,10 +2308,13 @@ static bool pvr_volcanic_upload_static_desc(
          sh_buf[dst_dw + 8U] = img_idx + 2U;
          if (dst_dw + 12U + PCO_SAMPLER_META_COUNT <= total_sh_dw) {
             memcpy(sh_buf + dst_dw + 12U,
-                   src + sizeof(struct pvr_image_descriptor) +
-                      ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * sizeof(uint64_t),
+                   smp_src + ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * sizeof(uint64_t),
                    PCO_SAMPLER_META_COUNT * sizeof(uint32_t));
          }
+         if (!pvr_volcanic_upload_gather_sampler(cmd_buffer, smp_src,
+                                                 dst_dw + 16U < total_sh_dw,
+                                                 &sh_buf[dst_dw + 16U]))
+            return false;
       }
       break;
    }
@@ -2332,6 +2354,10 @@ static bool pvr_volcanic_upload_static_desc(
                    src + ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * sizeof(uint64_t),
                    PCO_SAMPLER_META_COUNT * sizeof(uint32_t));
          }
+         if (!pvr_volcanic_upload_gather_sampler(cmd_buffer, src,
+                                                 dst_dw + 8U < total_sh_dw,
+                                                 &sh_buf[dst_dw + 8U]))
+            return false;
       }
       break;
    }
