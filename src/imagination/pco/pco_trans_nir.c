@@ -933,6 +933,263 @@ static unsigned fetch_resource_base_reg(const pco_common_data *common,
    return reg_index;
 }
 
+static bool is_in_memory_binding(const pco_common_data *common,
+                                 unsigned desc_set,
+                                 unsigned binding,
+                                 bool require_tex_slot)
+{
+   if (desc_set >= ARRAY_SIZE(common->desc_sets))
+      return false;
+
+   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
+   if (!desc_set_data->used || !desc_set_data->in_memory)
+      return false;
+
+   assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
+   const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
+   assert(binding_data->used);
+
+   return require_tex_slot ? (binding_data->tex_slot_offset != ~0U)
+                           : (binding_data->offset != ~0U);
+}
+
+static void trans_in_memory_byte_addr(trans_ctx *tctx,
+                                      unsigned desc_set,
+                                      unsigned binding,
+                                      bool is_dynidx,
+                                      unsigned const_elem,
+                                      pco_ref dynidx_elem,
+                                      uint32_t extra_byte_off,
+                                      pco_ref dyn_byte_off,
+                                      pco_ref addr_comps[2])
+{
+   const pco_common_data *common = &tctx->shader->data.common;
+   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
+   const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
+   assert(desc_set_data->in_memory && desc_set_data->range.count >= 3U);
+   assert(binding_data->offset != ~0U);
+
+   pco_ref off_ref = pco_ref_new_ssa32(tctx->func);
+   if (!is_dynidx) {
+      uint32_t byte_off = binding_data->offset + extra_byte_off +
+                          const_elem * binding_data->stride;
+      if (!pco_ref_is_null(dyn_byte_off) && byte_off == 0U) {
+         pco_mov(&tctx->b, off_ref, dyn_byte_off);
+      } else if (!pco_ref_is_null(dyn_byte_off)) {
+         pco_ref base_ref = pco_ref_new_ssa32(tctx->func);
+         pco_movi32(&tctx->b, base_ref, pco_ref_imm32(byte_off));
+         pco_iadd32(&tctx->b, off_ref, base_ref, dyn_byte_off, pco_ref_null());
+      } else {
+         pco_movi32(&tctx->b, off_ref, pco_ref_imm32(byte_off));
+      }
+   } else {
+      uint32_t base_off = binding_data->offset + extra_byte_off;
+      pco_ref stride_ref = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, stride_ref, pco_ref_imm32(binding_data->stride));
+      pco_ref elem_off =
+         pco_ref_is_null(dyn_byte_off) ? off_ref : pco_ref_new_ssa32(tctx->func);
+      if (base_off == 0U) {
+         pco_imul32(&tctx->b, elem_off, dynidx_elem, stride_ref, pco_ref_null());
+      } else {
+         pco_ref base_ref = pco_ref_new_ssa32(tctx->func);
+         pco_movi32(&tctx->b, base_ref, pco_ref_imm32(base_off));
+         pco_imadd32(&tctx->b,
+                     elem_off,
+                     dynidx_elem,
+                     stride_ref,
+                     base_ref,
+                     pco_ref_null());
+      }
+      if (!pco_ref_is_null(dyn_byte_off))
+         pco_iadd32(&tctx->b, off_ref, elem_off, dyn_byte_off, pco_ref_null());
+   }
+
+   pco_ref set_addr[2];
+   pco_ref_hwreg_addr_comps(desc_set_data->range.start,
+                            PCO_REG_CLASS_SHARED,
+                            set_addr);
+   pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
+   pco_add64_32(&tctx->b,
+                addr_comps[0],
+                addr_comps[1],
+                set_addr[0],
+                set_addr[1],
+                off_ref,
+                pco_ref_null(),
+                .s = false);
+}
+
+static pco_instr *trans_load_in_memory_dwords(trans_ctx *tctx,
+                                              unsigned desc_set,
+                                              unsigned binding,
+                                              bool is_dynidx,
+                                              unsigned const_elem,
+                                              pco_ref dynidx_elem,
+                                              uint32_t extra_byte_off,
+                                              pco_ref dest,
+                                              unsigned chans,
+                                              enum pco_mcu_cache_mode_ld cache)
+{
+   pco_ref desc_addr_comps[2];
+   trans_in_memory_byte_addr(tctx,
+                             desc_set,
+                             binding,
+                             is_dynidx,
+                             const_elem,
+                             dynidx_elem,
+                             extra_byte_off,
+                             pco_ref_null(),
+                             desc_addr_comps);
+
+   pco_ref desc_addr = pco_ref_new_ssa_addr(tctx->func);
+   pco_vec(&tctx->b, desc_addr, ARRAY_SIZE(desc_addr_comps), desc_addr_comps);
+
+   return pco_ld(&tctx->b,
+                 dest,
+                 pco_ref_drc(PCO_DRC_0),
+                 pco_ref_imm8(chans),
+                 desc_addr,
+                 .mcu_cache_mode_ld = cache);
+}
+
+static void trans_in_memory_buffer_addr(trans_ctx *tctx,
+                                        unsigned desc_set,
+                                        unsigned binding,
+                                        bool is_dynidx,
+                                        unsigned const_elem,
+                                        pco_ref dynidx_elem,
+                                        pco_ref offset_src,
+                                        pco_ref addr_comps[2])
+{
+   const pco_common_data *common = &tctx->shader->data.common;
+   const pco_binding_data *bdata = &common->desc_sets[desc_set].bindings[binding];
+   unsigned dwords = bdata->buffer_offset_is_zero ? 2U : 4U;
+
+   pco_ref desc_words = pco_ref_new_ssa(tctx->func, 32, dwords);
+   trans_load_in_memory_dwords(tctx,
+                               desc_set,
+                               binding,
+                               is_dynidx,
+                               const_elem,
+                               dynidx_elem,
+                               0U,
+                               desc_words,
+                               dwords,
+                               PCO_MCU_CACHE_MODE_LD_NORMAL);
+
+   pco_ref base_lo = pco_ref_new_ssa32(tctx->func);
+   pco_ref base_hi = pco_ref_new_ssa32(tctx->func);
+   pco_comp(&tctx->b, base_lo, desc_words, pco_ref_val16(0));
+   pco_comp(&tctx->b, base_hi, desc_words, pco_ref_val16(1));
+
+   pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
+   pco_add64_32(&tctx->b,
+                addr_comps[0],
+                addr_comps[1],
+                base_lo,
+                base_hi,
+                offset_src,
+                pco_ref_null(),
+                .s = true);
+
+   if (!bdata->buffer_offset_is_zero) {
+      pco_ref buf_off = pco_ref_new_ssa32(tctx->func);
+      pco_comp(&tctx->b, buf_off, desc_words, pco_ref_val16(3));
+
+      pco_ref with_off[2];
+      pco_ref_new_ssa_addr_comps(tctx->func, with_off);
+      pco_add64_32(&tctx->b,
+                   with_off[0],
+                   with_off[1],
+                   addr_comps[0],
+                   addr_comps[1],
+                   buf_off,
+                   pco_ref_null(),
+                   .s = true);
+      addr_comps[0] = with_off[0];
+      addr_comps[1] = with_off[1];
+   }
+}
+
+static pco_ref trans_in_memory_tex_slot(trans_ctx *tctx,
+                                        unsigned desc_set,
+                                        unsigned binding,
+                                        nir_src elem_src,
+                                        bool is_smp)
+{
+   const pco_common_data *common = &tctx->shader->data.common;
+   const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
+   const pco_binding_data *bdata = &desc_set_data->bindings[binding];
+   assert(desc_set_data->in_memory && desc_set_data->range.count >= 3U);
+   assert(bdata->tex_slot_offset != ~0U && bdata->tex_slot_stride);
+
+   uint32_t slot_off = bdata->tex_slot_offset;
+   if (is_smp && bdata->is_img_smp)
+      slot_off += 2U;
+
+   pco_ref base_idx_reg =
+      pco_ref_hwreg(desc_set_data->range.start + 2U, PCO_REG_CLASS_SHARED);
+
+   pco_ref total_slot_off;
+   if (nir_src_is_const(elem_src)) {
+      uint32_t off =
+         slot_off + nir_src_as_uint(elem_src) * bdata->tex_slot_stride;
+      if (off == 0U)
+         return base_idx_reg;
+      total_slot_off = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, total_slot_off, pco_ref_imm32(off));
+   } else {
+      pco_ref elem_ref = pco_ref_nir_src_t(&elem_src, tctx);
+      pco_ref stride_ref = pco_ref_new_ssa32(tctx->func);
+      pco_movi32(&tctx->b, stride_ref, pco_ref_imm32(bdata->tex_slot_stride));
+      total_slot_off = pco_ref_new_ssa32(tctx->func);
+      if (slot_off == 0U) {
+         pco_imul32(&tctx->b, total_slot_off, elem_ref, stride_ref, pco_ref_null());
+      } else {
+         pco_ref off_ref = pco_ref_new_ssa32(tctx->func);
+         pco_movi32(&tctx->b, off_ref, pco_ref_imm32(slot_off));
+         pco_imadd32(&tctx->b,
+                     total_slot_off,
+                     elem_ref,
+                     stride_ref,
+                     off_ref,
+                     pco_ref_null());
+      }
+   }
+
+   pco_ref out_idx = pco_ref_new_ssa32(tctx->func);
+   pco_iadd32(&tctx->b, out_idx, base_idx_reg, total_slot_off, pco_ref_null());
+   return out_idx;
+}
+
+static bool tex_smp_state_only_used_by_smp(nir_intrinsic_instr *intr)
+{
+   nir_foreach_use_including_if (use, &intr->def) {
+      if (nir_src_is_if(use))
+         return false;
+
+      const nir_instr *u = nir_src_use_instr(use);
+      if (u->type != nir_instr_type_intrinsic)
+         return false;
+
+      const nir_intrinsic_instr *ui = nir_instr_as_intrinsic(u);
+      switch (ui->intrinsic) {
+      case nir_intrinsic_smp_coeffs_pco:
+      case nir_intrinsic_smp_raw_pco:
+      case nir_intrinsic_smp_pco:
+      case nir_intrinsic_smp_write_pco:
+         if (use != &ui->src[1] && use != &ui->src[2])
+            return false;
+         break;
+
+      default:
+         return false;
+      }
+   }
+
+   return true;
+}
+
 static unsigned fetch_resource_base_reg_packed(const pco_common_data *common,
                                                uint32_t packed_desc,
                                                unsigned elem,
@@ -1458,6 +1715,36 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
       elem = nir_src_comp_as_uint(intr->src[0], 1);
    }
 
+   unsigned set, binding;
+   pco_unpack_desc(packed_desc, &set, &binding);
+   if (is_in_memory_binding(common, set, binding, false)) {
+      const pco_binding_data *bdata = &common->desc_sets[set].bindings[binding];
+      pco_ref addr_comps[2];
+      if (bdata->is_inline_ubo) {
+         trans_in_memory_byte_addr(tctx, set, binding, is_dynidx, elem,
+                                   dynidx_elem, 0U, offset_src, addr_comps);
+         pco_ref addr = pco_ref_new_ssa_addr(tctx->func);
+         pco_vec(&tctx->b, addr, ARRAY_SIZE(addr_comps), addr_comps);
+         return pco_ld(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
+                       pco_ref_imm8(chans), addr,
+                       .mcu_cache_mode_ld = get_ld_cache_mode(intr));
+      }
+
+      trans_in_memory_buffer_addr(tctx, set, binding, is_dynidx, elem,
+                                  dynidx_elem, offset_src, addr_comps);
+      pco_ref addr = pco_ref_new_ssa_addr(tctx->func);
+      pco_vec(&tctx->b, addr, ARRAY_SIZE(addr_comps), addr_comps);
+
+      if (!pco_ref_is_null(limit))
+         return pco_ld_bounded(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
+                               pco_ref_imm8(chans), addr, offset_src,
+                               access_offset, limit,
+                               .mcu_cache_mode_ld = get_ld_cache_mode(intr));
+      return pco_ld(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
+                    pco_ref_imm8(chans), addr,
+                    .mcu_cache_mode_ld = get_ld_cache_mode(intr));
+   }
+
    unsigned stride;
    unsigned count;
    bool is_inline_ubo;
@@ -1480,8 +1767,6 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
                                      });
    }
 
-   unsigned set, binding;
-   pco_unpack_desc(packed_desc, &set, &binding);
    if (!is_dynidx && !(sh_index & 1U) && !common->robust_buffer_access &&
        tctx->pco_ctx->dev_info &&
        tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
@@ -1715,7 +2000,7 @@ static pco_instr *trans_get_buffer_size(trans_ctx *tctx,
    bool is_dynidx = !nir_src_is_const(intr->src[0]);
    uint32_t packed_desc;
    unsigned elem;
-   pco_ref dynidx_elem;
+   pco_ref dynidx_elem = pco_ref_null();
    pco_ref dynidx_stride;
    if (is_dynidx) {
       /* Extract the descriptor, which should still always be const. */
@@ -1731,6 +2016,22 @@ static pco_instr *trans_get_buffer_size(trans_ctx *tctx,
    } else {
       packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
       elem = nir_src_comp_as_uint(intr->src[0], 1);
+   }
+
+   unsigned set, binding;
+   pco_unpack_desc(packed_desc, &set, &binding);
+   if (is_in_memory_binding(common, set, binding, false)) {
+      assert(!common->desc_sets[set].bindings[binding].is_inline_ubo);
+      return trans_load_in_memory_dwords(tctx,
+                                         set,
+                                         binding,
+                                         is_dynidx,
+                                         elem,
+                                         dynidx_elem,
+                                         8U /* offsetof(size) */,
+                                         dest,
+                                         1U,
+                                         PCO_MCU_CACHE_MODE_LD_NORMAL);
    }
 
    ASSERTED bool is_inline_ubo;
@@ -1793,12 +2094,32 @@ static pco_instr *trans_store_buffer(trans_ctx *tctx,
       elem = nir_src_comp_as_uint(intr->src[1], 1);
    }
 
+   unsigned set, binding;
+   pco_unpack_desc(packed_desc, &set, &binding);
+   if (is_in_memory_binding(common, set, binding, false)) {
+      pco_ref addr_data_comps[3] = { [2] = data_src };
+      trans_in_memory_buffer_addr(tctx, set, binding, is_dynidx, elem,
+                                  dynidx_elem, offset_src, addr_data_comps);
+      pco_ref addr_data = pco_ref_new_ssa_addr_data(tctx->func, chans);
+      pco_vec(&tctx->b, addr_data, ARRAY_SIZE(addr_data_comps), addr_data_comps);
+      pco_ref data_comp = pco_ref_new_ssa(tctx->func,
+                                          pco_ref_get_bits(data_src),
+                                          pco_ref_get_chans(data_src));
+      pco_comp(&tctx->b, data_comp, addr_data, pco_ref_val16(2));
+      assert(bits == 32);
+      return pco_st32(&tctx->b,
+                      data_comp,
+                      pco_ref_drc(PCO_DRC_0),
+                      pco_ref_imm8(chans),
+                      addr_data,
+                      pco_ref_null(),
+                      .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
+   }
+
    unsigned stride;
    unsigned sh_index =
       fetch_resource_base_reg_packed(common, packed_desc, elem, &stride, NULL, NULL, NULL);
 
-   unsigned set, binding;
-   pco_unpack_desc(packed_desc, &set, &binding);
    if (chans == 1 && bits == 32 && !is_dynidx && !(sh_index & 1U) &&
        !common->robust_buffer_access &&
        common->desc_sets[set].bindings[binding].buffer_offset_is_zero &&
@@ -1881,6 +2202,22 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
    } else {
       packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
       elem = nir_src_comp_as_uint(intr->src[0], 1);
+   }
+
+   unsigned set, binding;
+   pco_unpack_desc(packed_desc, &set, &binding);
+   if (is_in_memory_binding(common, set, binding, false)) {
+      pco_ref addr_data_comps[3] = { [2] = data_src };
+      trans_in_memory_buffer_addr(tctx, set, binding, is_dynidx, elem,
+                                  dynidx_elem, offset_src, addr_data_comps);
+      pco_ref addr_data = pco_ref_new_ssa_addr_data(tctx->func, chans);
+      pco_vec(&tctx->b, addr_data, ARRAY_SIZE(addr_data_comps), addr_data_comps);
+      assert(bits == 32);
+      return pco_atomic(&tctx->b,
+                        dest,
+                        pco_ref_drc(PCO_DRC_0),
+                        addr_data,
+                        .atom_op = atom_op);
    }
 
    unsigned stride;
@@ -2263,10 +2600,54 @@ static pco_instr *lower_load_tex_smp_state_meta(trans_ctx *tctx,
                                                 bool smp,
                                                 bool meta)
 {
+   unsigned desc_set = nir_intrinsic_desc_set(intr);
+   unsigned binding = nir_intrinsic_binding(intr);
+   unsigned start_comp = nir_intrinsic_component(intr);
+   const pco_common_data *common = &tctx->shader->data.common;
+   unsigned chans = pco_ref_get_chans(dest);
+
+   if (!meta && tex_smp_state_only_used_by_smp(intr) &&
+       (is_in_memory_binding(common, desc_set, binding, true) ||
+        is_in_memory_binding(common, desc_set, binding, false)))
+      return NULL;
+
+   if (is_in_memory_binding(common, desc_set, binding, false)) {
+      const pco_binding_data *bdata = &common->desc_sets[desc_set].bindings[binding];
+      bool is_dynidx = !nir_src_is_const(intr->src[0]);
+      unsigned elem = is_dynidx ? 0U : nir_src_as_uint(intr->src[0]);
+      pco_ref dynidx_elem =
+         is_dynidx ? pco_ref_nir_src_t(&intr->src[0], tctx) : pco_ref_null();
+
+      uint32_t word_off = start_comp;
+      if (meta) {
+         assert(start_comp + chans <=
+                (smp ? PCO_SAMPLER_META_COUNT : PCO_IMAGE_META_COUNT));
+         word_off += ROGUE_NUM_TEXSTATE_DWORDS;
+         if (smp && bdata->is_img_smp)
+            word_off += PCO_IMAGE_META_COUNT + ROGUE_NUM_TEXSTATE_DWORDS;
+      } else {
+         assert(start_comp + chans <= ROGUE_NUM_TEXSTATE_DWORDS);
+         if (smp && bdata->is_img_smp)
+            word_off += ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT;
+         if (smp && nir_intrinsic_flags(intr))
+            word_off += ROGUE_NUM_TEXSTATE_DWORDS + PCO_SAMPLER_META_COUNT;
+      }
+
+      return trans_load_in_memory_dwords(tctx,
+                                         desc_set,
+                                         binding,
+                                         is_dynidx,
+                                         elem,
+                                         dynidx_elem,
+                                         word_off * sizeof(uint32_t),
+                                         dest,
+                                         chans,
+                                         PCO_MCU_CACHE_MODE_LD_NORMAL);
+   }
+
    pco_ref state_elem = pco_ref_null();
    pco_ref state_stride = pco_ref_null();
 
-   unsigned chans = pco_ref_get_chans(dest);
    pco_ref state_words = lookup_load_tex_smp_state(tctx,
                                                    intr,
                                                    chans,
@@ -2371,24 +2752,35 @@ static pco_instr *lower_smp(trans_ctx *tctx,
       assert((nir_tex_state->intrinsic == nir_intrinsic_load_tex_state_pco) &&
              (nir_smp_state->intrinsic == nir_intrinsic_load_smp_state_pco));
 
-      is_dynidx_tex_state = !nir_src_is_const(nir_tex_state->src[0]);
-      is_dynidx_smp_state = !nir_src_is_const(nir_smp_state->src[0]);
+      const pco_common_data *common = &tctx->shader->data.common;
+      nir_intrinsic_instr *states[2] = { nir_tex_state, nir_smp_state };
+      bool *dyn_flags[2] = { &is_dynidx_tex_state, &is_dynidx_smp_state };
+      pco_ref *state_refs[2] = { &tex_state, &smp_state };
+      pco_ref *elem_refs[2] = { &tex_state_elem, &smp_state_elem };
+      pco_ref *stride_refs[2] = { &tex_state_stride, &smp_state_stride };
 
-      tex_state = lookup_load_tex_smp_state(tctx,
-                                            nir_tex_state,
-                                            ROGUE_NUM_TEXSTATE_DWORDS,
-                                            false,
-                                            false,
-                                            &tex_state_elem,
-                                            &tex_state_stride);
-
-      smp_state = lookup_load_tex_smp_state(tctx,
-                                            nir_smp_state,
-                                            ROGUE_NUM_TEXSTATE_DWORDS,
-                                            true,
-                                            false,
-                                            &smp_state_elem,
-                                            &smp_state_stride);
+      for (unsigned s = 0; s < 2U; ++s) {
+         bool is_smp = (s == 1U);
+         unsigned set = nir_intrinsic_desc_set(states[s]);
+         unsigned binding = nir_intrinsic_binding(states[s]);
+         if (is_in_memory_binding(common, set, binding, true)) {
+            *dyn_flags[s] = false;
+            *state_refs[s] = trans_in_memory_tex_slot(tctx,
+                                                      set,
+                                                      binding,
+                                                      states[s]->src[0],
+                                                      is_smp);
+         } else {
+            *dyn_flags[s] = !nir_src_is_const(states[s]->src[0]);
+            *state_refs[s] = lookup_load_tex_smp_state(tctx,
+                                                       states[s],
+                                                       ROGUE_NUM_TEXSTATE_DWORDS,
+                                                       is_smp,
+                                                       false,
+                                                       elem_refs[s],
+                                                       stride_refs[s]);
+         }
+      }
    }
 
    pco_ref shared_lod = pco_ref_null();
@@ -2656,7 +3048,7 @@ static pco_instr *trans_is_null_desc(trans_ctx *tctx,
    bool is_dynidx = !nir_src_is_const(intr->src[0]);
    uint32_t packed_desc;
    unsigned elem;
-   pco_ref dynidx_elem;
+   pco_ref dynidx_elem = pco_ref_null();
    pco_ref dynidx_stride;
    if (is_dynidx) {
       /* Extract the descriptor, which should still always be const. */
@@ -2672,6 +3064,57 @@ static pco_instr *trans_is_null_desc(trans_ctx *tctx,
    } else {
       packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
       elem = nir_src_comp_as_uint(intr->src[0], 1);
+   }
+
+   unsigned desc_set, binding;
+   pco_unpack_desc(packed_desc, &desc_set, &binding);
+   if (is_in_memory_binding(common, desc_set, binding, false)) {
+      const pco_binding_data *bdata =
+         &common->desc_sets[desc_set].bindings[binding];
+      unsigned num_dwords =
+         bdata->is_img_smp ? ROGUE_NUM_TEXSTATE_DWORDS : (bdata->stride / 4U);
+      pco_ref desc_words = pco_ref_new_ssa(tctx->func, 32, num_dwords);
+      trans_load_in_memory_dwords(tctx,
+                                  desc_set,
+                                  binding,
+                                  is_dynidx,
+                                  elem,
+                                  dynidx_elem,
+                                  0U,
+                                  desc_words,
+                                  num_dwords,
+                                  PCO_MCU_CACHE_MODE_LD_NORMAL);
+
+      pco_ref all_dwords_zero = pco_ref_null();
+      for (unsigned u = 0; u < num_dwords; ++u) {
+         pco_ref word = pco_ref_new_ssa32(tctx->func);
+         pco_comp(&tctx->b, word, desc_words, pco_ref_val16(u));
+
+         pco_ref dword_is_zero =
+            pco_ref_new_ssa(tctx->func, pco_ref_get_bits(dest), 1);
+         pco_tstz(&tctx->b,
+                  dword_is_zero,
+                  pco_ref_null(),
+                  word,
+                  .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+         if (!u) {
+            all_dwords_zero = dword_is_zero;
+            continue;
+         }
+
+         pco_ref _all_dwords_zero =
+            pco_ref_new_ssa(tctx->func, pco_ref_get_bits(dest), 1);
+         pco_logical(&tctx->b,
+                     _all_dwords_zero,
+                     pco_ref_null(),
+                     all_dwords_zero,
+                     pco_ref_null(),
+                     dword_is_zero,
+                     .logiop = PCO_LOGIOP_AND);
+         all_dwords_zero = _all_dwords_zero;
+      }
+
+      return pco_mov(&tctx->b, dest, all_dwords_zero);
    }
 
    unsigned stride;
@@ -3370,6 +3813,15 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       instr = trans_subgroup_first_invocation(tctx, dest);
       break;
 
+   case nir_intrinsic_read_first_invocation: {
+      ASSERTED unsigned chans = pco_ref_get_chans(dest);
+      ASSERTED unsigned bits = pco_ref_get_bits(dest);
+      assert(bits == 32 && chans == 1);
+      pco_setl(&tctx->b, src[0]);
+      instr = pco_savl(&tctx->b, dest);
+      break;
+   }
+
    case nir_intrinsic_vote_any:
    case nir_intrinsic_vote_all:
       instr = pco_vote(&tctx->b,
@@ -3387,6 +3839,9 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       UNREACHABLE("");
       break;
    }
+
+   if (!instr)
+      return NULL;
 
    if (!pco_ref_is_scalar(dest))
       split_dest_comps(tctx, instr, dest);

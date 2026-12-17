@@ -126,6 +126,7 @@ struct pvr_volcanic_pipeline {
          uint32_t global_shmem_sh_start;
 
          uint32_t desc_set_used_mask;
+         uint32_t desc_set_in_memory_mask;
          pco_range desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
          pco_range dynamic_desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
          pco_range scratch_info;
@@ -267,12 +268,14 @@ struct pvr_volcanic_pipeline {
           * range.start so fs.meta (sh[0], when present) does not alias the
           * descriptor words. */
          bool fs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
+         bool fs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t fs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t fs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t fs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t fs_desc_set_dyn_sh_count[PVR_MAX_DESCRIPTOR_SETS];
          /* Per-set VS shared-register descriptor ranges (mirrors fs). */
          bool vs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
+         bool vs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t vs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t vs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t vs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];

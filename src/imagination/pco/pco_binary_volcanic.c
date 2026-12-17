@@ -71,6 +71,9 @@ const uint32_t pco_volcanic_sc_table[PCO_VOLCANIC_SC_COUNT] = {
 int pco_volcanic_sc_lookup(uint32_t val)
 {
    for (unsigned i = 0; i < PCO_VOLCANIC_SC_COUNT; ++i) {
+      /* Avoid SC115 (0x00010000), which emits a hanging 4-dw BIT38 on HW. */
+      if (i == 115U)
+         continue;
       if (pco_volcanic_sc_table[i] == val)
          return (int)i;
    }
@@ -2001,9 +2004,12 @@ bool pco_volcanic_decode_itr(const uint32_t *words,
  * 10b. ISA_SMP (0x3e, always 3 dwords)
  * ========================================================================= */
 
-static const struct vslot_range smp_sh_ranges[] = {
-   { PCO_VOLCANIC_BANK_SH,   0x00, 511 },
-   { PCO_VOLCANIC_BANK_NONE, 0x00,   0 },
+static const struct vslot_range smp_base_ranges[] = {
+   { PCO_VOLCANIC_BANK_SH,   0x000, 511 }, /* 0x000..0x1ff (hi=0) */
+   { PCO_VOLCANIC_BANK_TEMP, 0x200, 255 }, /* 0x200..0x2ff (hi=1) */
+   { PCO_VOLCANIC_BANK_VI,   0x300, 127 }, /* 0x300..0x37f (hi=1) */
+   { PCO_VOLCANIC_BANK_SLOT, 0x380,  15 }, /* 0x380..0x38f (hi=1) */
+   { PCO_VOLCANIC_BANK_NONE, 0x3c0,   0 }, /* 0x3c0 (hi=1) */
 };
 
 static const struct vslot_range smp_temp_vi_ranges[] = {
@@ -2025,10 +2031,10 @@ static const struct vbit_pos smp_fwait_bits[2] = { {0,12}, {0,21} };
 static const struct vbit_pos smp_dmn_bits[2]   = { {1,22}, {1,23} };
 static const struct vbit_pos smp_lodm_bits[2]  = { {1,25}, {0,23} };
 static const struct vbit_pos smp_chan_bits[2]  = { {0,13}, {0,29} };
-static const struct vbit_pos smp_img_bits[9]   = {
-   {0,20}, {0,11}, {0,7}, {0,9}, {0,27}, {1,7}, {1,18}, {2,0}, {2,5} };
-static const struct vbit_pos smp_smp_bits[9]   = {
-   {0,19}, {0,14}, {0,8}, {0,10}, {0,30}, {1,9}, {1,19}, {2,2}, {2,6} };
+static const struct vbit_pos smp_img_bits[10]  = {
+   {0,20}, {0,11}, {0,7}, {0,9}, {0,27}, {1,7}, {1,18}, {2,0}, {2,5}, {2,17} };
+static const struct vbit_pos smp_smp_bits[10]  = {
+   {0,19}, {0,14}, {0,8}, {0,10}, {0,30}, {1,9}, {1,19}, {2,2}, {2,6}, {2,21} };
 static const struct vbit_pos smp_coord_bits[8] = {
    {1,2}, {0,16}, {0,18}, {1,1}, {1,16}, {1,29}, {2,11}, {2,29} };
 static const struct vbit_pos smp_dst_bits[8]   = {
@@ -2046,8 +2052,8 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
           (in->lodm == 3U || in->lodm == 1U || in->lodm == 0U));
 
    uint32_t im, sm, co, ds, lo;
-   if (!vslot_encode(smp_sh_ranges, ARRAY_SIZE(smp_sh_ranges), in->img_base, &im) ||
-       !vslot_encode(smp_sh_ranges, ARRAY_SIZE(smp_sh_ranges), in->smp_base, &sm) ||
+   if (!vslot_encode(smp_base_ranges, ARRAY_SIZE(smp_base_ranges), in->img_base, &im) ||
+       !vslot_encode(smp_base_ranges, ARRAY_SIZE(smp_base_ranges), in->smp_base, &sm) ||
        !vslot_encode(smp_temp_vi_ranges, ARRAY_SIZE(smp_temp_vi_ranges), in->coord, &co) ||
        !vslot_encode(smp_temp_vi_ranges, ARRAY_SIZE(smp_temp_vi_ranges), in->dst, &ds) ||
        !vslot_encode(smp_lod_ranges, ARRAY_SIZE(smp_lod_ranges), in->lod, &lo))
@@ -2067,8 +2073,8 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
    vbit_set(w, 2, 25, in->nncoords ? 1U : 0U);
    vbit_set(w, 2, 14, in->proj ? 1U : 0U);
    vbit_set(w, 2, 12, in->pplod ? 1U : 0U);
-   vbits_put(w, smp_img_bits, 9, im);
-   vbits_put(w, smp_smp_bits, 9, sm);
+   vbits_put(w, smp_img_bits, 10, im);
+   vbits_put(w, smp_smp_bits, 10, sm);
    vbits_put(w, smp_dst_bits, 8, ds);
    vbits_put(w, smp_coord_bits, 8, co);
    vbits_put(w, smp_lod_bits, 10, lo);
@@ -2113,14 +2119,14 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
    out->lod_high = vbit_get(w, 0, 24) != 0;
 
    uint32_t im, sm, co, ds, lo;
-   im = vbits_get(w, smp_img_bits, 9);
-   sm = vbits_get(w, smp_smp_bits, 9);
+   im = vbits_get(w, smp_img_bits, 10);
+   sm = vbits_get(w, smp_smp_bits, 10);
    co = vbits_get(w, smp_coord_bits, 8);
    ds = vbits_get(w, smp_dst_bits, 8);
    lo = vbits_get(w, smp_lod_bits, 10);
 
-   if (!vslot_decode(smp_sh_ranges, ARRAY_SIZE(smp_sh_ranges), im, &out->img_base) ||
-       !vslot_decode(smp_sh_ranges, ARRAY_SIZE(smp_sh_ranges), sm, &out->smp_base))
+   if (!vslot_decode(smp_base_ranges, ARRAY_SIZE(smp_base_ranges), im, &out->img_base) ||
+       !vslot_decode(smp_base_ranges, ARRAY_SIZE(smp_base_ranges), sm, &out->smp_base))
       return false;
 
    /* Coord/dst bank bits are recorded separately from the slot index. */
@@ -2512,6 +2518,7 @@ struct vemit_ctx {
    bool emitted_olchk;
    bool func_has_pout;
    bool func_has_isp_fb;
+   bool func_uses_setl;
    bool has_last_psb_wr;
    uint32_t last_psb_wr_dword;
    uint8_t limm_min_words;
@@ -3753,9 +3760,16 @@ static bool vemit_itr(struct vemit_ctx *vc, struct pco_volcanic_itr it)
 static bool vemit_smp(struct vemit_ctx *vc, struct pco_volcanic_smp s,
                       unsigned coord_chans)
 {
+   /* Indirect heap base registers (TEMP/SLOT/VI) hold a single 32-bit base index;
+    * direct SH descriptors span 4 contiguous registers.
+    */
+   const unsigned img_count =
+      (s.img_base.bank == PCO_VOLCANIC_BANK_SH) ? 4U : 1U;
+   const unsigned smp_count =
+      (s.smp_base.bank == PCO_VOLCANIC_BANK_SH) ? 4U : 1U;
    const struct vwf_access access = {
-      .src = { { s.coord, MAX2(coord_chans, 1U) }, { s.img_base, 4 },
-               { s.smp_base, 4 }, VWF_REG(s.lod) },
+      .src = { { s.coord, MAX2(coord_chans, 1U) }, { s.img_base, img_count },
+               { s.smp_base, smp_count }, VWF_REG(s.lod) },
       .dst = { { s.dst, (unsigned)s.chan + 1U } },
    };
    if (vc->uvsw_d0_pending &&
@@ -3851,9 +3865,9 @@ static bool vemit_psb_wr(struct vemit_ctx *vc, struct pco_volcanic_psb_wr p)
 static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc)
 {
    /* Volcanic DXT-48-1536 implements only 4 hardware SLOT registers (sl0..sl3).
-    * Compute reserves sl3 for cross-lane PCO_OP_SETL/SAVL subgroup election.
+    * Reserve sl3 whenever cross-lane PCO_OP_SETL/SAVL subgroup election runs.
     */
-   unsigned count = vc->shader->stage == MESA_SHADER_COMPUTE ? 3U : 4U;
+   unsigned count = vc->func_uses_setl ? 3U : 4U;
    uint8_t s = vc->next_scratch_slot++ % count;
    return pco_vreg(PCO_VOLCANIC_BANK_SLOT, s);
 }
@@ -9531,8 +9545,14 @@ imadd64_unfolded:
           !vmap_ref(vc, instr->src[3], &smpb) ||
           !vmap_ref(vc, instr->src[2], &coord))
          return false;
-      if (img.bank != PCO_VOLCANIC_BANK_SH ||
-          smpb.bank != PCO_VOLCANIC_BANK_SH ||
+      if ((img.bank != PCO_VOLCANIC_BANK_SH &&
+           img.bank != PCO_VOLCANIC_BANK_TEMP &&
+           img.bank != PCO_VOLCANIC_BANK_VI &&
+           img.bank != PCO_VOLCANIC_BANK_SLOT) ||
+          (smpb.bank != PCO_VOLCANIC_BANK_SH &&
+           smpb.bank != PCO_VOLCANIC_BANK_TEMP &&
+           smpb.bank != PCO_VOLCANIC_BANK_VI &&
+           smpb.bank != PCO_VOLCANIC_BANK_SLOT) ||
           (coord.bank != PCO_VOLCANIC_BANK_TEMP && coord.bank != PCO_VOLCANIC_BANK_VI) ||
           (dst.bank != PCO_VOLCANIC_BANK_TEMP && dst.bank != PCO_VOLCANIC_BANK_VI))
          return false;
@@ -9540,10 +9560,24 @@ imadd64_unfolded:
        * by the heap index consumed by Volcanic's indirect texture fetch.
        */
       const pco_common_data *common = &vc->shader->data.common;
-      if (common->point_sampler.count && smpb.index == common->point_sampler.start)
-         smpb.index += common->point_sampler.count;
-      else if (common->ia_sampler.count && smpb.index == common->ia_sampler.start)
-         smpb.index += common->ia_sampler.count;
+      if (smpb.bank == PCO_VOLCANIC_BANK_SH) {
+         if (common->point_sampler.count && smpb.index == common->point_sampler.start)
+            smpb.index += common->point_sampler.count;
+         else if (common->ia_sampler.count && smpb.index == common->ia_sampler.start)
+            smpb.index += common->ia_sampler.count;
+      } else if (smpb.bank == PCO_VOLCANIC_BANK_TEMP ||
+                 smpb.bank == PCO_VOLCANIC_BANK_VI) {
+         /* Stage dynamic indirect sampler bases into a scalar SLOT register
+          * so divergent/nonuniform waterfall iterations execute uniformly.
+          */
+         struct pco_volcanic_reg smpb_slot = vemit_alloc_slot(vc);
+         while (lod_reg.bank == PCO_VOLCANIC_BANK_SLOT &&
+                smpb_slot.index == lod_reg.index)
+            smpb_slot = vemit_alloc_slot(vc);
+         if (!vemit_bit_mov(vc, cc, smpb_slot, smpb))
+            return false;
+         smpb = smpb_slot;
+      }
       struct pco_volcanic_smp s = {
          .cc = cc,
          .sf = PCO_VOLCANIC_SF_1,
@@ -9981,12 +10015,16 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
        * once at function entry (strictly outside all loops/branches).
        */
       bool func_uses_cond = false;
+      vc.func_uses_setl = (func->parent_shader->stage == MESA_SHADER_COMPUTE);
       pco_foreach_block_in_func (block, func) {
          pco_foreach_instr_in_block (instr, block) {
             if (instr->op == PCO_OP_CNDST || instr->op == PCO_OP_CNDEF ||
                 instr->op == PCO_OP_CNDSM || instr->op == PCO_OP_CNDLT ||
                 instr->op == PCO_OP_CNDEND) {
                func_uses_cond = true;
+            }
+            if (instr->op == PCO_OP_SETL || instr->op == PCO_OP_SAVL) {
+               vc.func_uses_setl = true;
             }
             if (instr->op == PCO_OP_DEPTHF || instr->op == PCO_OP_ALPHAF) {
                vc.func_has_isp_fb = true;
@@ -10003,10 +10041,12 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
                      vc.func_has_pout = true;
                }
             }
-            if (func_uses_cond && vc.func_has_pout && vc.func_has_isp_fb)
+            if (func_uses_cond && vc.func_has_pout && vc.func_has_isp_fb &&
+                vc.func_uses_setl)
                break;
          }
-         if (func_uses_cond && vc.func_has_pout && vc.func_has_isp_fb)
+         if (func_uses_cond && vc.func_has_pout && vc.func_has_isp_fb &&
+             vc.func_uses_setl)
             break;
       }
       if (func_uses_cond) {

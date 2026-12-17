@@ -947,6 +947,8 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
    bool progress = false;
 
    pco_foreach_func_in_shader (func, shader) {
+      struct util_dynarray dead_vecs = UTIL_DYNARRAY_INIT;
+
       pco_foreach_instr_in_func (vec, func) {
          if (vec->op != PCO_OP_VEC)
             continue;
@@ -982,8 +984,14 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
          }
 
          /* Has collated vec, skip. */
-         /* TODO: support this. */
-         if (vec->num_srcs != util_dynarray_num_elements(&comps, pco_instr *)) {
+         bool has_vector_src = false;
+         for (unsigned u = 0; u < vec->num_srcs; ++u) {
+            if (pco_ref_get_chans(vec->src[u]) != 1U) {
+               has_vector_src = true;
+               break;
+            }
+         }
+         if (has_vector_src) {
             util_dynarray_fini(&comps);
             continue;
          }
@@ -1003,9 +1011,15 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
             pco_instr_delete(comp);
          }
 
+         util_dynarray_append(&dead_vecs, vec);
          util_dynarray_fini(&comps);
          progress = true;
       }
+
+      util_dynarray_foreach (&dead_vecs, pco_instr *, dead_vec)
+         pco_instr_delete(*dead_vec);
+
+      util_dynarray_fini(&dead_vecs);
    }
 
    return progress;

@@ -35,6 +35,13 @@ static inline bool is_inline_ubo(unsigned desc_set,
    return binding_data->is_inline_ubo;
 }
 
+static inline bool is_in_memory_desc_set(unsigned desc_set,
+                                         const pco_common_data *common)
+{
+   return desc_set < ARRAY_SIZE(common->desc_sets) &&
+          common->desc_sets[desc_set].in_memory;
+}
+
 struct lower_io_ctx {
    pco_common_data *common;
    bool local_shmem;
@@ -90,7 +97,8 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       pco_unpack_desc(packed_desc, &desc_set, &binding);
 
-      if (!is_inline_ubo(desc_set, binding, ctx->common))
+      if (!is_inline_ubo(desc_set, binding, ctx->common) ||
+          is_in_memory_desc_set(desc_set, ctx->common))
          return false;
 
       break;
