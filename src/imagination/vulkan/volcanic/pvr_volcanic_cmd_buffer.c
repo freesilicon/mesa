@@ -5523,6 +5523,13 @@ static bool pvr_volcanic_build_stage_sh_pds(
                if (words_fit && dst_dw + 12U <= total_sh_dw) {
                   sh_buf[dst_dw + 0U] = img_idx;
                   sh_buf[dst_dw + 8U] = smp_idx;
+                  if (dst_dw + 12U + PCO_SAMPLER_META_COUNT <= total_sh_dw) {
+                     memcpy(sh_buf + dst_dw + 12U,
+                            (const uint8_t *)set->mapping + src_off +
+                               sizeof(struct pvr_image_descriptor) +
+                               ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * sizeof(uint64_t),
+                            PCO_SAMPLER_META_COUNT * sizeof(uint32_t));
+                  }
                }
                break;
             }
@@ -5554,8 +5561,15 @@ static bool pvr_volcanic_build_stage_sh_pds(
                       0U,
                       &smp_idx))
                   return false;
-               if (words_fit)
+               if (words_fit) {
                   sh_buf[dst_dw + 0U] = smp_idx;
+                  if (dst_dw + 4U + PCO_SAMPLER_META_COUNT <= total_sh_dw) {
+                     memcpy(sh_buf + dst_dw + 4U,
+                            (const uint8_t *)set->mapping + src_off +
+                               ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * sizeof(uint64_t),
+                            PCO_SAMPLER_META_COUNT * sizeof(uint32_t));
+                  }
+               }
                break;
             }
             default:

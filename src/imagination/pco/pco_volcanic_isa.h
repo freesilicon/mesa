@@ -535,7 +535,7 @@ struct pco_volcanic_itr {
    struct pco_volcanic_reg fsc;         /* SH or NONE */
 };
 
-/* ---- ISA_SMP (0x3e, SMP2D, always 3 dwords) ---- */
+/* ---- ISA_SMP (0x3e, always 3 dwords) ---- */
 
 struct pco_volcanic_smp {
    enum pco_volcanic_cc cc;
@@ -551,6 +551,7 @@ struct pco_volcanic_smp {
    bool nncoords;     /* W2[25]: true for non-normalized float coordinates */
    bool proj;         /* W2[14]: true for projective coordinate divide (u/q, v/q) */
    bool pplod;        /* W2[12]: true for per-pixel LOD appended after (u, v) */
+   bool array;        /* W2[1]: true for arrayed texture lookup */
    struct pco_volcanic_reg img_base; /* SH (4..512 aligned conceptually) */
    struct pco_volcanic_reg smp_base; /* SH */
    struct pco_volcanic_reg coord;    /* TEMP/VI */
