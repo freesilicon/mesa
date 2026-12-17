@@ -23,6 +23,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_volcanic_csb.h"
+#include "pvr_volcanic_fbcdc.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/u_atomic.h"
@@ -978,6 +979,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->volcanic.elide_noop_zls =
       !zls_elision_env || (strcmp(zls_elision_env, "0") != 0 &&
                            strcasecmp(zls_elision_env, "false") != 0);
+   const char *fbcdc_env = getenv("PVR_VOLCANIC_FBCDC");
+   device->volcanic.fbcdc_enable =
+      !fbcdc_env || (strcmp(fbcdc_env, "0") != 0 &&
+                     strcasecmp(fbcdc_env, "false") != 0);
    const char *dump_rgn_env = getenv("PVR_VOLCANIC_DUMP_RGN");
    device->volcanic.dump_rgn =
       dump_rgn_env && dump_rgn_env[0] != '\0' && dump_rgn_env[0] != '0';
@@ -1062,6 +1067,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    if (result != VK_SUCCESS)
       goto err_finish_null_pages;
 
+   result = pvr_volcanic_fbcdc_table_init(device);
+   if (result != VK_SUCCESS)
+      goto err_finish_null_pages;
+
    result = pvr_volcanic_init_compute_fence_pds(device);
    if (result != VK_SUCCESS)
       goto err_finish_null_pages;
@@ -1141,6 +1150,7 @@ err_free_list_destroy:
    simple_mtx_destroy(&device->compute_shmem_pool_mtx);
    simple_mtx_destroy(&device->rs_mtx);
 err_finish_null_pages:
+   pvr_volcanic_fbcdc_table_finish(device, unquiesced);
    pvr_volcanic_border_color_table_finish(device);
    pvr_volcanic_finish_null_pages(device, unquiesced);
 err_dec_device_count:
@@ -1207,6 +1217,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
       vk_free(&device->vk.alloc, deferred_rt);
    }
 
+   pvr_volcanic_fbcdc_table_finish(device, unquiesced);
    pvr_volcanic_border_color_table_finish(device);
    pvr_volcanic_finish_null_pages(device, unquiesced);
    pvr_volcanic_drain_deferred_bos(device, unquiesced);

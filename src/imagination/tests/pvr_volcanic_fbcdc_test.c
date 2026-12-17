@@ -1,0 +1,326 @@
+/*
+ * Copyright © 2026 Omamobile Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#undef NDEBUG
+#include <assert.h>
+
+#include "hwdef/volcanic_hw_defs.h"
+#include "pvr_csb.h"
+#include "pvr_device_info.h"
+#include "pvr_formats.h"
+#include "volcanic/pvr_volcanic_csb.h"
+#include "volcanic/pvr_volcanic_fbcdc.h"
+
+int main(void)
+{
+   /* 1. encoded_vaddr construction (default 2048 slots & large 32 slots). */
+   assert(pvr_volcanic_fbcdc_encode_vaddr(0U, false) ==
+          UINT64_C(0x800000000000));
+   assert(pvr_volcanic_fbcdc_encode_vaddr(1U, false) ==
+          UINT64_C(0x800010000000));
+   assert(pvr_volcanic_fbcdc_encode_vaddr(8U, false) ==
+          UINT64_C(0x800080000000));
+   assert(pvr_volcanic_fbcdc_encode_vaddr(25U, false) ==
+          UINT64_C(0x800190000000));
+   assert(pvr_volcanic_fbcdc_encode_vaddr(2047U, false) ==
+          UINT64_C(0x807ff0000000));
+
+   assert(pvr_volcanic_fbcdc_encode_vaddr(0U, true) ==
+          UINT64_C(0x808000000000));
+   assert(pvr_volcanic_fbcdc_encode_vaddr(3U, true) ==
+          UINT64_C(0x808c00000000));
+   assert(pvr_volcanic_fbcdc_encode_vaddr(31U, true) ==
+          UINT64_C(0x80fc00000000));
+
+   /* 2. MM fid=21 invalidation mask calculation. */
+   assert(pvr_volcanic_fbcdc_inval_mask(0U, false) == UINT64_C(0x1));
+   assert(pvr_volcanic_fbcdc_inval_mask(7U, false) == UINT64_C(0x1));
+   assert(pvr_volcanic_fbcdc_inval_mask(8U, false) == UINT64_C(0x3));
+   assert(pvr_volcanic_fbcdc_inval_mask(16U, false) == UINT64_C(0x5));
+   assert(pvr_volcanic_fbcdc_inval_mask(32U, false) == UINT64_C(0x12));
+   assert(pvr_volcanic_fbcdc_inval_mask(2047U, false) ==
+          ((UINT64_C(1) << 63) | (UINT64_C(1) << 63)));
+
+   assert(pvr_volcanic_fbcdc_inval_mask(0U, true) == UINT64_C(0x1));
+   assert(pvr_volcanic_fbcdc_inval_mask(3U, true) == UINT64_C(0x8));
+   assert(pvr_volcanic_fbcdc_inval_mask(31U, true) == (UINT64_C(1) << 31));
+
+   /* 3. Tile dimensions and right-aligned header size calculation. */
+   uint32_t tw = 0U, th = 0U, tslices = 0U;
+   assert(pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+                                        true, 32U, &tw, &th, &tslices) &&
+          tw == 8U && th == 8U && tslices == 1U);
+   assert(pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+                                        true, 8U, &tw, &th, &tslices) &&
+          tw == 16U && th == 16U && tslices == 1U);
+   assert(pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+                                        false, 8U, &tw, &th, &tslices) &&
+          tw == 32U && th == 8U && tslices == 1U);
+   assert(pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+                                        true, 64U, &tw, &th, &tslices) &&
+          tw == 8U && th == 4U && tslices == 2U);
+   assert(pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+                                        true, 128U, &tw, &th, &tslices) &&
+          tw == 8U && th == 2U && tslices == 2U);
+   assert(pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_16X4,
+                                        false, 32U, &tw, &th, &tslices) &&
+          tw == 16U && th == 4U && tslices == 1U);
+   assert(pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_32X2,
+                                        false, 32U, &tw, &th, &tslices) &&
+          tw == 32U && th == 2U && tslices == 1U);
+   assert(!pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_NONE,
+                                         false, 32U, &tw, &th, &tslices));
+
+   /* 64x64 RGBA8 = 16384B (64 tiles -> 64B -> 256B aligned). */
+   assert(pvr_volcanic_fbcdc_calc_header_size(UINT64_C(0x4000)) == 0x100U);
+   /* 256 tiles (0x10000B) -> 0x100B; 257 tiles (0x10100B) -> 0x200B. */
+   assert(pvr_volcanic_fbcdc_calc_header_size(UINT64_C(0x10000)) == 0x100U);
+   assert(pvr_volcanic_fbcdc_calc_header_size(UINT64_C(0x10100)) == 0x200U);
+   /* 1024x1024 RGBA8 = 0x400000B (16384 tiles) -> 0x4000B header. */
+   assert(pvr_volcanic_fbcdc_calc_header_size(UINT64_C(0x400000)) == 0x4000U);
+
+   /* 4. FBC_PIXFMT & SWIZ format mapping. */
+   uint8_t pixfmt = 0U, swiz = 0U;
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R8G8B8A8_UNORM, &pixfmt, &swiz) &&
+          pixfmt == 0x0cU && swiz == 0x4U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R8G8B8A8_SRGB, &pixfmt, &swiz) &&
+          pixfmt == 0x0cU && swiz == 0x4U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_B8G8R8A8_UNORM, &pixfmt, &swiz) &&
+          pixfmt == 0x0cU && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R8G8B8A8_UINT, &pixfmt, &swiz) &&
+          pixfmt == 0x0cU && swiz == 0x4U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R16G16B16A16_SFLOAT, &pixfmt, &swiz) &&
+          pixfmt == 0x1cU && swiz == 0x4U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_D32_SFLOAT, &pixfmt, &swiz) &&
+          pixfmt == 0x12U && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_X8_D24_UNORM_PACK32, &pixfmt, &swiz) &&
+          pixfmt == 0x15U && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_D24_UNORM_S8_UINT, &pixfmt, &swiz) &&
+          pixfmt == 0x16U && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_D16_UNORM, &pixfmt, &swiz) &&
+          pixfmt == 0x09U && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_S8_UINT, &pixfmt, &swiz) &&
+          pixfmt == 0x00U && swiz == 0x0U);
+   assert(!pvr_volcanic_fbcdc_format_info(VK_FORMAT_D32_SFLOAT_S8_UINT, &pixfmt, &swiz));
+   assert(!pvr_volcanic_fbcdc_format_info(VK_FORMAT_R8G8_UNORM, &pixfmt, &swiz));
+
+   /* 5. Exact 16-byte FBSC descriptor word packing against hardware spec. */
+   uint32_t desc[4] = { 0 };
+
+   const struct pvr_volcanic_fbcdc_desc_info r8g8b8a8_twid = {
+      .data_addr = UINT64_C(0x920080001100),
+      .pixfmt = 0x0cU,
+      .swizzle = 0x4U,
+      .twiddled = true,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+      .packed_8x8 = true,
+      .clear_color = UINT64_C(0x1122334455667788),
+   };
+   pvr_volcanic_fbcdc_build_desc(&r8g8b8a8_twid, desc);
+   assert(desc[0] == 0x00800011U);
+   assert(desc[1] == 0x8a040c92U);
+   assert(desc[2] == 0x55667788U);
+   assert(desc[3] == 0x11223344U);
+
+   /* AHB strided 8x8 (packed=0, twiddled=0) & 16x4. */
+   const struct pvr_volcanic_fbcdc_desc_info ahb_8x8 = {
+      .data_addr = UINT64_C(0x800000010000),
+      .pixfmt = 0x0cU,
+      .swizzle = 0x4U,
+      .twiddled = false,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+      .packed_8x8 = false,
+   };
+   pvr_volcanic_fbcdc_build_desc(&ahb_8x8, desc);
+   assert(desc[0] == 0x000100U);
+   assert(desc[1] == 0x08040c80U);
+
+   const struct pvr_volcanic_fbcdc_desc_info ahb_16x4 = {
+      .data_addr = UINT64_C(0x0000010000),
+      .pixfmt = 0x0cU,
+      .swizzle = 0x4U,
+      .twiddled = false,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_16X4,
+      .packed_8x8 = false,
+   };
+   pvr_volcanic_fbcdc_build_desc(&ahb_16x4, desc);
+   assert(desc[1] == 0x10040c00U);
+
+   /* B8G8R8A8 twiddled, D32F twiddled, D24S8 strided/twiddled, D16, S8. */
+   const struct pvr_volcanic_fbcdc_desc_info bgra_twid = {
+      .pixfmt = 0x0cU, .swizzle = 0x0U, .twiddled = true,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8, .packed_8x8 = true,
+   };
+   pvr_volcanic_fbcdc_build_desc(&bgra_twid, desc);
+   assert(desc[1] == 0x8a000c00U);
+
+   const struct pvr_volcanic_fbcdc_desc_info d32f_twid = {
+      .pixfmt = 0x12U, .swizzle = 0x0U, .twiddled = true,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8, .packed_8x8 = true,
+   };
+   pvr_volcanic_fbcdc_build_desc(&d32f_twid, desc);
+   assert(desc[1] == 0x8a001200U);
+
+   const struct pvr_volcanic_fbcdc_desc_info d24s8_strided = {
+      .pixfmt = 0x16U, .swizzle = 0x0U, .twiddled = false,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8, .packed_8x8 = false,
+   };
+   pvr_volcanic_fbcdc_build_desc(&d24s8_strided, desc);
+   assert(desc[1] == 0x08001600U);
+
+   const struct pvr_volcanic_fbcdc_desc_info d24s8_twid = {
+      .pixfmt = 0x16U, .swizzle = 0x0U, .twiddled = true,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8, .packed_8x8 = true,
+   };
+   pvr_volcanic_fbcdc_build_desc(&d24s8_twid, desc);
+   assert(desc[1] == 0x8a001600U);
+
+   const struct pvr_volcanic_fbcdc_desc_info d16_twid = {
+      .pixfmt = 0x09U, .swizzle = 0x0U, .twiddled = true,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8, .packed_8x8 = true,
+   };
+   pvr_volcanic_fbcdc_build_desc(&d16_twid, desc);
+   assert(desc[1] == 0x8a000900U);
+
+   const struct pvr_volcanic_fbcdc_desc_info s8_twid = {
+      .pixfmt = 0x00U, .swizzle = 0x0U, .twiddled = true,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8, .packed_8x8 = false,
+   };
+   pvr_volcanic_fbcdc_build_desc(&s8_twid, desc);
+   assert(desc[1] == 0x0a000000U);
+
+   /* 6. AHB DRM format modifier mapping. */
+   uint32_t tile_shape = 0U;
+   bool lossy = false;
+   assert(pvr_volcanic_fbcdc_modifier_info(UINT64_C(0x9200000000000022),
+                                           &tile_shape, &lossy) &&
+          tile_shape == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8 && !lossy);
+   assert(pvr_volcanic_fbcdc_modifier_info(UINT64_C(0x9200000000000027),
+                                           &tile_shape, &lossy) &&
+          tile_shape == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_16X4 && !lossy);
+   assert(pvr_volcanic_fbcdc_modifier_info(UINT64_C(0x920000000000002c),
+                                           &tile_shape, &lossy) &&
+          tile_shape == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_32X2 && !lossy);
+   assert(pvr_volcanic_fbcdc_modifier_info(UINT64_C(0x9200000000000025),
+                                           &tile_shape, &lossy) &&
+          tile_shape == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8 && lossy);
+   assert(pvr_volcanic_fbcdc_modifier_info(UINT64_C(0x920000000000002a),
+                                           &tile_shape, &lossy) &&
+          tile_shape == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_16X4 && lossy);
+   assert(!pvr_volcanic_fbcdc_modifier_info(0ULL, &tile_shape, &lossy));
+
+   /* 7. CSB indirect VA bit 47 + PBE/ZLS/TPU fbc_mode wiring. */
+   const uint64_t enc_va = pvr_volcanic_fbcdc_encode_vaddr(1U, false);
+   assert(enc_va == UINT64_C(0x800010000000));
+
+   const struct pvr_volcanic_pbe_info pbe_info = {
+      .surface_addr = PVR_DEV_ADDR(enc_va),
+      .packmode = VOLCANIC_PBESTATE_PACKMODE_U8U8U8U8,
+      .memlayout = VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D,
+      .fbc_mode = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+      .size_x_log2 = 6U,
+      .size_y_log2 = 6U,
+      .maxclip_x = 63U,
+      .maxclip_y = 63U,
+      .linestride = 64U,
+   };
+   uint32_t pbe_sw[3] = { 0 };
+   uint64_t pbe_rw[3] = { 0 };
+   pvr_volcanic_pack_pbe_state_words(&pbe_info, pbe_sw);
+   pvr_volcanic_pack_pbe_reg_words(&pbe_info, pbe_rw);
+   assert((pbe_sw[1] & (1U << 13)) != 0U);
+   struct VOLCANIC_PBESTATE_STATE_WORD0 psw0 =
+      pvr_csb_unpack(&pbe_sw[0], PBESTATE_STATE_WORD0);
+   struct VOLCANIC_PBESTATE_STATE_WORD1 psw1 =
+      pvr_csb_unpack(&pbe_sw[1], PBESTATE_STATE_WORD1);
+   assert(psw1.address_top);
+   assert((psw0.address_low.addr | psw1.address_high.addr |
+           ((uint64_t)psw1.address_top << 47)) == enc_va);
+   struct VOLCANIC_PBESTATE_REG_WORD0 prw0 =
+      pvr_csb_unpack(&pbe_rw[0], PBESTATE_REG_WORD0);
+   assert(prw0.fbc_mode == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8);
+
+   const struct pvr_volcanic_tex_image_info tex_info = {
+      .width = 64U,
+      .height = 64U,
+      .depth = 1U,
+      .stride = 64U,
+      .texformat = VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8,
+      .textype = VOLCANIC_TEXSTATE_TEXTYPE_STRIDE,
+      .num_mip_levels = 1U,
+      .smpcnt = VOLCANIC_TEXSTATE_SMPCNT_1X,
+      .fbc_mode = VOLCANIC_TEXSTATE_FBC_MODE_DIRECT_16X4,
+      .texaddr = PVR_DEV_ADDR(enc_va),
+   };
+   uint64_t tex_words[4] = { 0 };
+   pvr_volcanic_pack_tex_stride_image_words(&tex_info, tex_words);
+   assert((tex_words[1] & BITFIELD64_BIT(45)) != 0ULL);
+   struct VOLCANIC_TEXSTATE_STRIDE_IMAGE_WORD1 sw1 =
+      pvr_csb_unpack(&tex_words[1], TEXSTATE_STRIDE_IMAGE_WORD1);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD3 tw3 =
+      pvr_csb_unpack(&tex_words[3], TEXSTATE_IMAGE_WORD3);
+   assert(sw1.texaddr_top);
+   assert((sw1.texaddr.addr | ((uint64_t)sw1.texaddr_top << 47)) == enc_va);
+   assert(tw3.fbc_mode == VOLCANIC_TEXSTATE_FBC_MODE_DIRECT_16X4);
+
+   const struct pvr_volcanic_tex_image_info tex2d_info = {
+      .width = 64U,
+      .height = 64U,
+      .depth = 1U,
+      .texformat = VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8,
+      .textype = VOLCANIC_TEXSTATE_TEXTYPE_2D,
+      .num_mip_levels = 1U,
+      .smpcnt = VOLCANIC_TEXSTATE_SMPCNT_1X,
+      .fbc_mode = VOLCANIC_TEXSTATE_FBC_MODE_DIRECT_8X8,
+      .texaddr = PVR_DEV_ADDR(enc_va),
+   };
+   uint64_t tex2d_words[4] = { 0 };
+   pvr_volcanic_pack_tex_image_words(&tex2d_info, tex2d_words);
+   assert((tex2d_words[1] & BITFIELD64_BIT(45)) != 0ULL);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD1 iw1 =
+      pvr_csb_unpack(&tex2d_words[1], TEXSTATE_IMAGE_WORD1);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD3 iw3 =
+      pvr_csb_unpack(&tex2d_words[3], TEXSTATE_IMAGE_WORD3);
+   assert(iw1.texaddr_top);
+   assert((iw1.texaddr.addr | ((uint64_t)iw1.texaddr_top << 47)) == enc_va);
+   assert(iw3.fbc_mode == VOLCANIC_TEXSTATE_FBC_MODE_DIRECT_8X8);
+
+   const struct pvr_volcanic_zls_v2_info zinfo = {
+      .zformat = VOLCANIC_CR_ZLS_FORMAT_D24S8,
+      .zloaden = true,
+      .zstoreen = true,
+      .size_x_log2 = 6U,
+      .size_y_log2 = 6U,
+      .twiddled = true,
+      .fbcdc_enable = true,
+      .max_x = 64U,
+      .max_y = 64U,
+      .stride_pixels = 64U,
+   };
+   uint32_t zlsctl = 0U;
+   uint64_t zwords[3] = { 0 };
+   pvr_volcanic_pack_cr_zls_v2(&zinfo, &zlsctl, zwords);
+   assert((zwords[0] & BITFIELD64_BIT(3)) != 0ULL);
+   assert((zwords[0] & BITFIELD64_BIT(22)) != 0ULL);
+
+   uint64_t zload_base = 0ULL;
+   pvr_csb_pack(&zload_base, CR_ISP_ZLOAD_BASE, v) {
+      v.addr = PVR_DEV_ADDR(enc_va);
+   }
+   assert(zload_base == enc_va);
+
+   uint64_t sload_base = 0ULL;
+   pvr_csb_pack(&sload_base, CR_ISP_STENCIL_LOAD_BASE, v) {
+      v.addr = PVR_DEV_ADDR(enc_va);
+   }
+   assert(sload_base == enc_va);
+
+   return 0;
+}

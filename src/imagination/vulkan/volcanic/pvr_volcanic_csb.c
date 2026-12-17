@@ -1207,7 +1207,7 @@ void pvr_volcanic_pack_tex_image_words(
    }
 
    words_out[3] = pvr_volcanic_pack_tex_image_word3(
-      VOLCANIC_TEXSTATE_FBC_MODE_NONE, false, 0U, PVR_DEV_ADDR(0U));
+      info->fbc_mode, false, 0U, PVR_DEV_ADDR(0U));
 }
 
 void pvr_volcanic_pack_tex_stride_image_words(
@@ -1248,7 +1248,7 @@ void pvr_volcanic_pack_tex_stride_image_words(
    }
 
    words_out[3] = pvr_volcanic_pack_tex_image_word3(
-      VOLCANIC_TEXSTATE_FBC_MODE_NONE, false, 0U, PVR_DEV_ADDR(0U));
+      info->fbc_mode, false, 0U, PVR_DEV_ADDR(0U));
 }
 
 uint64_t pvr_volcanic_pack_tex_image_word3(uint32_t fbc_mode,

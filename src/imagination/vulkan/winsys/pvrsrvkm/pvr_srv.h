@@ -65,6 +65,8 @@ static inline uint64_t pvr_srv_heap_um_carveout_size(uint64_t carveout_size)
 #define PVR_SRV_TEXTURE_STATE_HEAP_IDENT "Texture State"
 #define PVR_SRV_PMMETA_PROTECT_HEAP_IDENT "PM Meta Protected"
 #define PVR_SRV_PM_ONLY_HEAP_IDENT "PM Only"
+#define PVR_SRV_FBCDC_HEAP_IDENT "FBCDC"
+#define PVR_SRV_FBCDC_LARGE_HEAP_IDENT "Large FBCDC"
 
 #define FWIF_PDS_HEAP_TOTAL_BYTES 4096
 #define FWIF_PDS_HEAP_VDM_SYNC_OFFSET_BYTES 0
@@ -102,6 +104,7 @@ struct pvr_srv_abi {
    uint32_t rgxcmp_kick_cdm;
    uint32_t mm_devmem_reserve_range_and_map_pmr;
    uint32_t mm_devmem_unreserve_range;
+   uint32_t mm_invalidate_fbsc_table;
    uint32_t rgxta3d_create_hwrt_dataset;
    uint32_t rgxta3d_destroy_hwrt_dataset;
    uint32_t rgxta3d_create_free_list;
@@ -154,6 +157,10 @@ struct pvr_srv_winsys {
    struct pvr_srv_winsys_heap pmmeta_protect_heap;
    bool pm_only_heap_present;
    struct pvr_srv_winsys_heap pm_only_heap;
+   bool fbcdc_heap_present;
+   struct pvr_srv_winsys_heap fbcdc_heap;
+   bool fbcdc_large_heap_present;
+   struct pvr_srv_winsys_heap fbcdc_large_heap;
 
    /* vma's for carveout memory regions */
    struct pvr_winsys_vma *pds_vma;

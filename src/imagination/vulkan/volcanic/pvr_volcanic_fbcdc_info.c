@@ -1,0 +1,300 @@
+/*
+ * Copyright © 2026 Omamobile Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "pvr_volcanic_fbcdc.h"
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "hwdef/volcanic_hw_defs.h"
+#include "pvr_csb.h"
+#include "pvr_formats.h"
+#include "util/format/u_format.h"
+#include "util/macros.h"
+#include "vk_format.h"
+
+uint64_t pvr_volcanic_fbcdc_encode_vaddr(uint32_t slot_index, bool is_large)
+{
+   if (is_large) {
+      return VOLCANIC_FBCDC_INDIRECT_BIT | VOLCANIC_FBCDC_LARGE_BIT |
+             ((uint64_t)(slot_index & (VOLCANIC_FBCDC_LARGE_MAX_SLOTS - 1U))
+              << VOLCANIC_FBCDC_LARGE_SLOT_SHIFT);
+   }
+
+   return VOLCANIC_FBCDC_INDIRECT_BIT |
+          ((uint64_t)(slot_index & (VOLCANIC_FBCDC_DEFAULT_MAX_SLOTS - 1U))
+           << VOLCANIC_FBCDC_DEFAULT_SLOT_SHIFT);
+}
+
+uint64_t pvr_volcanic_fbcdc_inval_mask(uint32_t slot_index, bool is_large)
+{
+   if (is_large)
+      return UINT64_C(1) << (slot_index & 63U);
+
+   return (UINT64_C(1) << ((slot_index >> 3) & 63U)) |
+          (UINT64_C(1) << ((slot_index >> 5) & 63U));
+}
+
+int pvr_volcanic_fbcdc_pixfmt_from_tag(uint32_t tag_fmt)
+{
+   if (tag_fmt <= 0x12U || (tag_fmt >= 0x14U && tag_fmt <= 0x27U))
+      return (int)tag_fmt;
+   if (tag_fmt >= 0x28U && tag_fmt <= 0x34U)
+      return (int)(tag_fmt + 0x0eU);
+   if ((tag_fmt >= 0x38U && tag_fmt <= 0x44U) ||
+       (tag_fmt >= 0x46U && tag_fmt <= 0x57U))
+      return (int)(tag_fmt + 0x1bU);
+   if (tag_fmt >= 0x87U && tag_fmt <= 0x8aU)
+      return 0x80;
+   if (tag_fmt >= 0x8bU && tag_fmt <= 0x8eU)
+      return 0x81;
+
+   return -1;
+}
+
+int pvr_volcanic_fbcdc_swizzle_from_vk(VkFormat vk_format)
+{
+   if (vk_format_is_depth_or_stencil(vk_format))
+      return 0;
+
+   const struct util_format_description *desc = vk_format_description(vk_format);
+   if (!desc || desc->nr_channels == 0 || desc->nr_channels > 4)
+      return -1;
+
+   if (desc->nr_channels == 1)
+      return desc->swizzle[0] == PIPE_SWIZZLE_X ? 0 : -1;
+
+   if (desc->nr_channels == 2)
+      return -1;
+
+   uint8_t lane[4] = { 0xffU, 0xffU, 0xffU, 0xffU };
+   for (unsigned c = 0; c < 4U; c++) {
+      const unsigned s = desc->swizzle[c];
+      if (s < 4U) {
+         if (lane[s] != 0xffU)
+            return -1;
+         lane[s] = (uint8_t)c;
+      }
+   }
+
+   if (lane[0] > 3U || lane[1] > 3U || lane[2] > 3U)
+      return -1;
+
+   struct swiz_entry {
+      uint8_t l0, l1, l2, l3;
+      uint8_t code;
+   };
+   static const struct swiz_entry table[] = {
+      { 2, 1, 0, 3, 0x0 }, /* BGRA */
+      { 1, 2, 0, 3, 0x1 }, /* GBRA */
+      { 2, 0, 1, 3, 0x2 }, /* BRGA */
+      { 0, 2, 1, 3, 0x3 }, /* RBGA */
+      { 0, 1, 2, 3, 0x4 }, /* RGBA */
+      { 1, 0, 2, 3, 0x5 }, /* GRBA */
+      { 3, 2, 1, 0, 0x8 }, /* ABGR */
+      { 3, 1, 2, 0, 0x9 }, /* AGBR */
+      { 2, 3, 1, 0, 0xa }, /* BAGR */
+      { 2, 1, 3, 0, 0xb }, /* BGAR */
+      { 1, 2, 3, 0, 0xc }, /* GBAR */
+      { 1, 3, 2, 0, 0xd }, /* GABR */
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(table); i++) {
+      if (lane[0] == table[i].l0 && lane[1] == table[i].l1 &&
+          lane[2] == table[i].l2 &&
+          (lane[3] == table[i].l3 ||
+           (desc->nr_channels == 3 && lane[3] == 0xffU))) {
+         return table[i].code;
+      }
+   }
+
+   return -1;
+}
+
+bool pvr_volcanic_fbcdc_tile_dims(uint32_t tile_shape,
+                                  bool twiddled,
+                                  uint32_t bpp_bits,
+                                  uint32_t *tw_out,
+                                  uint32_t *th_out,
+                                  uint32_t *tslices_out)
+{
+   uint32_t tw = 0U, th = 0U, tslices = 1U;
+
+   switch (tile_shape) {
+   case VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8:
+      if (bpp_bits <= 8U) {
+         tw = twiddled ? 16U : 32U;
+         th = twiddled ? 16U : 8U;
+      } else if (bpp_bits <= 16U) {
+         tw = 16U;
+         th = 8U;
+      } else if (bpp_bits <= 32U) {
+         tw = 8U;
+         th = 8U;
+      } else if (bpp_bits <= 64U) {
+         tw = 8U;
+         th = 4U;
+         tslices = 2U;
+      } else {
+         tw = 8U;
+         th = 2U;
+         tslices = 2U;
+      }
+      break;
+   case VOLCANIC_PBESTATE_FBC_MODE_DIRECT_16X4:
+      if (bpp_bits <= 8U) {
+         tw = 64U;
+         th = 4U;
+      } else if (bpp_bits <= 16U) {
+         tw = 32U;
+         th = 4U;
+      } else if (bpp_bits <= 32U) {
+         tw = 16U;
+         th = 4U;
+      } else {
+         tw = 16U;
+         th = 4U;
+         tslices = 2U;
+      }
+      break;
+   case VOLCANIC_PBESTATE_FBC_MODE_DIRECT_32X2:
+      if (bpp_bits <= 8U) {
+         tw = 128U;
+         th = 2U;
+      } else if (bpp_bits <= 16U) {
+         tw = 64U;
+         th = 2U;
+      } else if (bpp_bits <= 32U) {
+         tw = 32U;
+         th = 2U;
+      } else {
+         tw = 32U;
+         th = 2U;
+         tslices = 2U;
+      }
+      break;
+   default:
+      return false;
+   }
+
+   if (tw_out)
+      *tw_out = tw;
+   if (th_out)
+      *th_out = th;
+   if (tslices_out)
+      *tslices_out = tslices;
+   return true;
+}
+
+uint32_t pvr_volcanic_fbcdc_calc_header_size(uint64_t data_bytes)
+{
+   const uint64_t num_tiles =
+      (data_bytes + (VOLCANIC_FBCDC_TILE_BYTES - 1U)) >> 8;
+   return (uint32_t)((num_tiles + (VOLCANIC_FBCDC_HEADER_ALIGN_BYTES - 1U)) &
+                     UINT64_C(0x3fffff00));
+}
+
+void pvr_volcanic_fbcdc_build_desc(
+   const struct pvr_volcanic_fbcdc_desc_info *info,
+   uint32_t desc_out[static 4])
+{
+   const uint64_t daddr = info->data_addr;
+
+   assert((daddr & (VOLCANIC_FBCDC_HEADER_ALIGN_BYTES - 1U)) == 0ULL);
+
+   desc_out[0] = (uint32_t)(daddr >> 8);
+   desc_out[1] =
+      ((uint32_t)((daddr >> 40) & 0xffULL)) |
+      ((uint32_t)info->pixfmt << 8) |
+      (((uint32_t)info->swizzle & 0xfU) << 16) |
+      ((info->lossy ? 1U : 0U) << 20) |
+      (((uint32_t)info->decorr_mode & 0x3U) << 22) |
+      ((info->twiddled ? 1U : 0U) << 25) |
+      (((uint32_t)info->tile_shape & 0x3U) << 27) |
+      (((uint32_t)info->msaa & 0x3U) << 29) |
+      ((info->packed_8x8 ? 1U : 0U) << 31);
+   desc_out[2] = (uint32_t)(info->clear_color & 0xffffffffULL);
+   desc_out[3] = (uint32_t)(info->clear_color >> 32);
+}
+
+bool pvr_volcanic_fbcdc_modifier_info(uint64_t modifier,
+                                      uint32_t *tile_shape_out,
+                                      bool *lossy_out)
+{
+   uint32_t tile_shape = 0U;
+   bool lossy = false;
+
+   switch (modifier) {
+   case UINT64_C(0x9200000000000022):
+      tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+      lossy = false;
+      break;
+   case UINT64_C(0x9200000000000023):
+   case UINT64_C(0x9200000000000024):
+   case UINT64_C(0x9200000000000025):
+   case UINT64_C(0x9200000000000026):
+      tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+      lossy = true;
+      break;
+   case UINT64_C(0x9200000000000027):
+      tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_16X4;
+      lossy = false;
+      break;
+   case UINT64_C(0x9200000000000028):
+   case UINT64_C(0x9200000000000029):
+   case UINT64_C(0x920000000000002a):
+   case UINT64_C(0x920000000000002b):
+      tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_16X4;
+      lossy = true;
+      break;
+   case UINT64_C(0x920000000000002c):
+      tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_32X2;
+      lossy = false;
+      break;
+   case UINT64_C(0x920000000000002d):
+   case UINT64_C(0x920000000000002e):
+   case UINT64_C(0x920000000000002f):
+   case UINT64_C(0x9200000000000030):
+      tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_32X2;
+      lossy = true;
+      break;
+   default:
+      return false;
+   }
+
+   if (tile_shape_out)
+      *tile_shape_out = tile_shape;
+   if (lossy_out)
+      *lossy_out = lossy;
+   return true;
+}
+
+bool pvr_volcanic_fbcdc_format_info(VkFormat vk_format,
+                                    uint8_t *pixfmt_out,
+                                    uint8_t *swizzle_out)
+{
+   if (vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+      return false;
+
+   const uint32_t tag_fmt = pvr_volcanic_get_tex_format(vk_format);
+   if (tag_fmt == VOLCANIC_TEXSTATE_FORMAT_INVALID)
+      return false;
+
+   const int pixfmt = pvr_volcanic_fbcdc_pixfmt_from_tag(tag_fmt);
+   if (pixfmt < 0)
+      return false;
+
+   const int swizzle = pvr_volcanic_fbcdc_swizzle_from_vk(vk_format);
+   if (swizzle < 0)
+      return false;
+
+   if (pixfmt_out)
+      *pixfmt_out = (uint8_t)pixfmt;
+   if (swizzle_out)
+      *swizzle_out = (uint8_t)swizzle;
+   return true;
+}

@@ -30,6 +30,7 @@
 #include <string.h>
 
 #include "drm-uapi/drm_fourcc.h"
+#include "hwdef/volcanic_hw_defs.h"
 #include "pvr_buffer.h"
 #include "pvr_device.h"
 #include "pvr_device_info.h"
@@ -61,6 +62,8 @@ static void pvr_image_init_memlayout(struct pvr_device *device,
       if (image->vk.wsi_legacy_scanout ||
           vk_format_get_ycbcr_info(image->vk.format))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
+      else if (pvr_volcanic_fbcdc_setup_internal_image(device, image))
+         image->memlayout = PVR_MEMLAYOUT_TWIDDLED;
       else if (device->pdevice->dev_info.ident.arch ==
                PVR_DEVICE_ARCH_VOLCANIC &&
                !(image->vk.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
@@ -79,8 +82,8 @@ static void pvr_image_init_memlayout(struct pvr_device *device,
       image->memlayout = PVR_MEMLAYOUT_LINEAR;
       break;
    case VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT:
-      /* Support only LINEAR now */
-      assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR);
+      assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR ||
+             pvr_volcanic_fbcdc_modifier_info(image->vk.drm_format_mod, NULL, NULL));
       image->memlayout = PVR_MEMLAYOUT_LINEAR;
       break;
    }
@@ -113,6 +116,24 @@ static void pvr_image_plane_init_physical_extent_for(
          util_next_power_of_two(image->vk.extent.height);
       plane->physical_extent.depth =
          util_next_power_of_two(image->vk.extent.depth);
+
+      if (image->fbcdc.requested && plane_idx == 0U &&
+          memlayout == PVR_MEMLAYOUT_TWIDDLED) {
+         const uint32_t cpp = vk_format_get_blocksize(plane_format);
+         uint32_t tw = 0U, th = 0U;
+         if (cpp &&
+             pvr_volcanic_fbcdc_tile_dims(image->fbcdc.tile_shape,
+                                          true,
+                                          cpp * 8U,
+                                          &tw,
+                                          &th,
+                                          NULL)) {
+            plane->physical_extent.width =
+               MAX2(plane->physical_extent.width, tw);
+            plane->physical_extent.height =
+               MAX2(plane->physical_extent.height, th);
+         }
+      }
 
       if (memlayout == PVR_MEMLAYOUT_LINEAR) {
          plane->physical_extent.width =
@@ -318,6 +339,7 @@ void pvr_image_setup_mip_levels(struct pvr_image *image)
    }
 
    image->total_size = total_size;
+   pvr_volcanic_fbcdc_update_image_geometry(image);
 }
 
 unsigned pvr_get_pbe_stride_align(const struct pvr_device_info *dev_info)
@@ -353,7 +375,14 @@ VkResult pvr_validate_explicit_linear_layout(
       is_external ? VK_ERROR_INVALID_EXTERNAL_HANDLE
                   : VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
 
-   if (mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR) {
+   uint32_t fbcdc_tile_shape = 0U;
+   const bool is_fbcdc_mod =
+      pvr_volcanic_fbcdc_modifier_info(mod->drmFormatModifier,
+                                       &fbcdc_tile_shape,
+                                       NULL);
+
+   if (mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR &&
+       !(is_fbcdc_mod && pvr_volcanic_fbcdc_is_enabled(device))) {
       if (is_external) {
          return vk_errorf(device,
                           VK_ERROR_INVALID_EXTERNAL_HANDLE,
@@ -369,7 +398,8 @@ VkResult pvr_validate_explicit_linear_layout(
 
    const uint32_t plane_count = vk_format_get_plane_count(format);
    if (plane_count == 0 || plane_count > PVR_MAX_PLANE_COUNT ||
-       mod->drmFormatModifierPlaneCount != plane_count) {
+       mod->drmFormatModifierPlaneCount != plane_count ||
+       (is_fbcdc_mod && plane_count != 1U)) {
       return vk_error(device, handle_err);
    }
 
@@ -402,6 +432,30 @@ VkResult pvr_validate_explicit_linear_layout(
 
       const uint64_t min_layer_size = layout->rowPitch * plane_h;
       uint64_t total_plane_bytes = min_layer_size;
+
+      if (is_fbcdc_mod) {
+         uint32_t tw = 0U, th = 0U, tslices = 1U;
+         if (!pvr_volcanic_fbcdc_tile_dims(fbcdc_tile_shape,
+                                           false,
+                                           cpp * 8U,
+                                           &tw,
+                                           &th,
+                                           &tslices) ||
+             (layout->offset & (VOLCANIC_FBCDC_HEADER_ALIGN_BYTES - 1U)) !=
+                0ULL) {
+            return vk_error(device, handle_err);
+         }
+
+         const uint32_t stride_px = (uint32_t)(layout->rowPitch / cpp);
+         const uint32_t padded_w = align(MAX2(stride_px, plane_w), tw);
+         const uint32_t padded_h = align(MAX2(plane_h, 1U), th);
+         const uint64_t data_bytes =
+            (uint64_t)padded_w * padded_h * cpp * tslices;
+         const uint32_t header_size =
+            pvr_volcanic_fbcdc_calc_header_size(data_bytes);
+         total_plane_bytes = MAX2(total_plane_bytes,
+                                  (uint64_t)header_size + data_bytes);
+      }
 
       if (layers > 1) {
          if (layout->arrayPitch != 0) {
@@ -451,11 +505,19 @@ static VkResult pvr_pick_modifier(const struct pvr_device *device,
 
    if (mod_list) {
       for (unsigned i = 0; i < mod_list->drmFormatModifierCount; i++) {
-         if (mod_list->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_LINEAR)
+         const uint64_t cand = mod_list->pDrmFormatModifiers[i];
+         if (cand == DRM_FORMAT_MOD_LINEAR) {
             *modifier = DRM_FORMAT_MOD_LINEAR;
+            break;
+         }
+         if (*modifier == DRM_FORMAT_MOD_INVALID &&
+             pvr_volcanic_fbcdc_is_enabled(device) &&
+             pvr_volcanic_fbcdc_modifier_info(cand, NULL, NULL)) {
+            *modifier = cand;
+         }
       }
 
-      if (*modifier != DRM_FORMAT_MOD_LINEAR)
+      if (*modifier == DRM_FORMAT_MOD_INVALID)
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
 
@@ -473,7 +535,9 @@ static VkResult pvr_pick_modifier(const struct pvr_device *device,
       *modifier = explicit_mod->drmFormatModifier;
    }
 
-   if (*modifier != DRM_FORMAT_MOD_LINEAR)
+   if (*modifier != DRM_FORMAT_MOD_LINEAR &&
+       !(pvr_volcanic_fbcdc_is_enabled(device) &&
+         pvr_volcanic_fbcdc_modifier_info(*modifier, NULL, NULL)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    return VK_SUCCESS;
@@ -560,6 +624,18 @@ VkResult pvr_image_init(struct pvr_device *device,
 
    pvr_image_init_memlayout(device, image);
    pvr_image_init_physical_extent(image, pCreateInfo, stride_align);
+   if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       image->vk.drm_format_mod != DRM_FORMAT_MOD_LINEAR &&
+       pvr_volcanic_fbcdc_modifier_info(image->vk.drm_format_mod, NULL, NULL) &&
+       image->plane_count > 0U) {
+      if (!pvr_volcanic_fbcdc_setup_external_image(
+             device,
+             image,
+             image->vk.drm_format_mod,
+             image->planes[0].physical_extent.width)) {
+         return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+      }
+   }
    pvr_image_setup_mip_levels(image);
 
    return VK_SUCCESS;
@@ -567,6 +643,8 @@ VkResult pvr_image_init(struct pvr_device *device,
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
 {
+   pvr_volcanic_fbcdc_unbind_image(device, image);
+
    if (image->vma)
       pvr_unbind_memory(device, image->vma);
 }
@@ -654,6 +732,14 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                                   image->alignment,
                                   &image->vma,
                                   &image->dev_addr);
+         if (result == VK_SUCCESS && image->fbcdc.requested) {
+            result = pvr_volcanic_fbcdc_bind_image(device, image, mem, offset);
+            if (result != VK_SUCCESS) {
+               pvr_unbind_memory(device, image->vma);
+               image->vma = NULL;
+               image->dev_addr = PVR_DEV_ADDR_INVALID;
+            }
+         }
       }
       if (status && status->pResult)
          *status->pResult = result;

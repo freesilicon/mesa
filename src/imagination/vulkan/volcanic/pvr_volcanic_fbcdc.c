@@ -1,0 +1,539 @@
+/*
+ * Copyright © 2026 Omamobile Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "pvr_volcanic_fbcdc.h"
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "hwdef/volcanic_hw_defs.h"
+#include "pvr_bo.h"
+#include "pvr_csb.h"
+#include "pvr_device.h"
+#include "pvr_device_info.h"
+#include "pvr_formats.h"
+#include "pvr_image.h"
+#include "pvr_physical_device.h"
+#include "pvr_winsys.h"
+#include "util/bitset.h"
+#include "util/macros.h"
+#include "util/simple_mtx.h"
+#include "util/u_math.h"
+#include "vk_alloc.h"
+#include "vk_format.h"
+#include "vk_log.h"
+
+#define PVR_VOLCANIC_FBCDC_MAX_PAGES 8U
+
+struct pvr_volcanic_fbcdc_pool {
+   struct pvr_winsys_heap *heap;
+   uint32_t max_slots;
+   uint32_t slots_per_page;
+   uint32_t page_size;
+   uint32_t next_hint;
+   struct pvr_bo *pages[PVR_VOLCANIC_FBCDC_MAX_PAGES];
+   BITSET_DECLARE(used, VOLCANIC_FBCDC_DEFAULT_MAX_SLOTS);
+};
+
+struct pvr_volcanic_fbcdc_table {
+   simple_mtx_t mtx;
+   struct pvr_volcanic_fbcdc_pool default_pool;
+   struct pvr_volcanic_fbcdc_pool large_pool;
+};
+
+static inline void pvr_volcanic_fbcdc_write_barrier(void)
+{
+#if defined(__aarch64__)
+   __asm__ volatile("dsb ishst" ::: "memory");
+#else
+   __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+
+static inline void pvr_volcanic_fbcdc_full_barrier(void)
+{
+#if defined(__aarch64__)
+   __asm__ volatile("dsb ish" ::: "memory");
+#else
+   __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+bool pvr_volcanic_fbcdc_is_enabled(const struct pvr_device *device)
+{
+   if (!device || !device->pdevice)
+      return false;
+
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   return dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+          PVR_HAS_FEATURE(dev_info, fbcdc_algorithm) &&
+          PVR_GET_FEATURE_VALUE(dev_info, fbcdc_algorithm, 0U) ==
+             VOLCANIC_FBCDC_ALGORITHM &&
+          PVR_HAS_FEATURE(dev_info, fbcdc_architecture) &&
+          PVR_GET_FEATURE_VALUE(dev_info, fbcdc_architecture, 0U) ==
+             VOLCANIC_FBCDC_ARCHITECTURE &&
+          device->volcanic.fbcdc_enable &&
+          device->volcanic.fbcdc_table != NULL &&
+          device->heaps.fbcdc_heap != NULL &&
+          device->ws->ops->fbsc_invalidate != NULL;
+}
+
+static void pvr_volcanic_fbcdc_pool_init(struct pvr_volcanic_fbcdc_pool *pool,
+                                         struct pvr_winsys_heap *heap,
+                                         uint32_t max_slots)
+{
+   memset(pool, 0, sizeof(*pool));
+   if (!heap || heap->page_size < VOLCANIC_FBCDC_DESC_SIZE)
+      return;
+
+   pool->heap = heap;
+   pool->page_size = heap->page_size;
+   pool->slots_per_page = pool->page_size / VOLCANIC_FBCDC_DESC_SIZE;
+   pool->max_slots = MIN2(max_slots,
+                          (uint32_t)(heap->size / VOLCANIC_FBCDC_DESC_SIZE));
+   pool->max_slots =
+      MIN2(pool->max_slots, PVR_VOLCANIC_FBCDC_MAX_PAGES * pool->slots_per_page);
+   pool->next_hint = 0U;
+}
+
+static void pvr_volcanic_fbcdc_pool_finish(struct pvr_device *device,
+                                           struct pvr_volcanic_fbcdc_pool *pool,
+                                           bool unquiesced)
+{
+   for (uint32_t i = 0U; i < ARRAY_SIZE(pool->pages); i++) {
+      if (!pool->pages[i])
+         continue;
+      if (unquiesced)
+         pvr_bo_free_unquiesced_host(device, pool->pages[i]);
+      else
+         pvr_bo_free(device, pool->pages[i]);
+      pool->pages[i] = NULL;
+   }
+}
+
+VkResult pvr_volcanic_fbcdc_table_init(struct pvr_device *device)
+{
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+
+   if (!device->volcanic.fbcdc_enable ||
+       dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC ||
+       !PVR_HAS_FEATURE(dev_info, fbcdc_algorithm) ||
+       PVR_GET_FEATURE_VALUE(dev_info, fbcdc_algorithm, 0U) !=
+          VOLCANIC_FBCDC_ALGORITHM ||
+       !PVR_HAS_FEATURE(dev_info, fbcdc_architecture) ||
+       PVR_GET_FEATURE_VALUE(dev_info, fbcdc_architecture, 0U) !=
+          VOLCANIC_FBCDC_ARCHITECTURE ||
+       !device->heaps.fbcdc_heap || !device->ws->ops->fbsc_invalidate) {
+      device->volcanic.fbcdc_table = NULL;
+      return VK_SUCCESS;
+   }
+
+   struct pvr_volcanic_fbcdc_table *table =
+      vk_zalloc(&device->vk.alloc,
+                sizeof(*table),
+                8U,
+                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!table)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   simple_mtx_init(&table->mtx, mtx_plain);
+   pvr_volcanic_fbcdc_pool_init(&table->default_pool,
+                                device->heaps.fbcdc_heap,
+                                VOLCANIC_FBCDC_DEFAULT_MAX_SLOTS);
+   pvr_volcanic_fbcdc_pool_init(&table->large_pool,
+                                device->heaps.fbcdc_large_heap,
+                                VOLCANIC_FBCDC_LARGE_MAX_SLOTS);
+
+   device->volcanic.fbcdc_table = table;
+   return VK_SUCCESS;
+}
+
+void pvr_volcanic_fbcdc_table_finish(struct pvr_device *device, bool unquiesced)
+{
+   struct pvr_volcanic_fbcdc_table *table = device->volcanic.fbcdc_table;
+   if (!table)
+      return;
+
+   pvr_volcanic_fbcdc_pool_finish(device, &table->large_pool, unquiesced);
+   pvr_volcanic_fbcdc_pool_finish(device, &table->default_pool, unquiesced);
+   simple_mtx_destroy(&table->mtx);
+   vk_free(&device->vk.alloc, table);
+   device->volcanic.fbcdc_table = NULL;
+}
+
+static uint8_t pvr_volcanic_fbcdc_msaa_code(VkSampleCountFlagBits samples)
+{
+   switch (samples) {
+   case VK_SAMPLE_COUNT_2_BIT:
+      return 1U;
+   case VK_SAMPLE_COUNT_4_BIT:
+      return 2U;
+   case VK_SAMPLE_COUNT_8_BIT:
+      return 3U;
+   case VK_SAMPLE_COUNT_1_BIT:
+   default:
+      return 0U;
+   }
+}
+
+bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
+                                             struct pvr_image *image)
+{
+   memset(&image->fbcdc, 0, sizeof(image->fbcdc));
+
+   if (!pvr_volcanic_fbcdc_is_enabled(device))
+      return false;
+
+   if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->vk.mip_levels != 1U ||
+       image->vk.array_layers != 1U ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       image->vk.wsi_legacy_scanout ||
+       (image->vk.compr_flags & VK_IMAGE_COMPRESSION_DISABLED_EXT) ||
+       vk_format_get_ycbcr_info(image->vk.format) ||
+       vk_format_is_block_compressed(image->vk.format) ||
+       image->has_bptc_shadow)
+      return false;
+
+   const VkImageUsageFlags required_usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+   const VkImageUsageFlags disallowed_usage =
+      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+   const VkImageCreateFlags disallowed_flags =
+      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_ALIAS_BIT |
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+
+   if (!(image->vk.usage & required_usage) ||
+       (image->vk.usage & disallowed_usage) ||
+       (image->vk.create_flags & disallowed_flags))
+      return false;
+
+   uint8_t pixfmt = 0U, swizzle = 0U;
+   if (!pvr_volcanic_fbcdc_format_info(image->vk.format, &pixfmt, &swizzle))
+      return false;
+
+   const bool is_ds = vk_format_is_depth_or_stencil(image->vk.format);
+   const bool is_depth_only =
+      vk_format_has_depth(image->vk.format) &&
+      !vk_format_has_stencil(image->vk.format);
+
+   image->fbcdc.requested = true;
+   image->fbcdc.is_external = false;
+   image->fbcdc.twiddled = true;
+   image->fbcdc.lossy = false;
+   image->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+   image->fbcdc.pixfmt = pixfmt;
+   image->fbcdc.swizzle = swizzle;
+   image->fbcdc.msaa = pvr_volcanic_fbcdc_msaa_code(image->vk.samples);
+   image->fbcdc.packed_8x8 =
+      (!is_ds || is_depth_only) &&
+      image->vk.extent.width > 8U && image->vk.extent.height > 8U;
+
+   return true;
+}
+
+bool pvr_volcanic_fbcdc_setup_external_image(const struct pvr_device *device,
+                                             struct pvr_image *image,
+                                             uint64_t drm_modifier,
+                                             uint32_t stride_pixels)
+{
+   memset(&image->fbcdc, 0, sizeof(image->fbcdc));
+
+   if (!pvr_volcanic_fbcdc_is_enabled(device))
+      return false;
+
+   uint32_t tile_shape = 0U;
+   bool lossy = false;
+   if (!pvr_volcanic_fbcdc_modifier_info(drm_modifier, &tile_shape, &lossy))
+      return false;
+
+   if (image->plane_count != 1U ||
+       image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->vk.mip_levels != 1U ||
+       image->vk.array_layers != 1U ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT))
+      return false;
+
+   uint8_t pixfmt = 0U, swizzle = 0U;
+   if (!pvr_volcanic_fbcdc_format_info(image->vk.format, &pixfmt, &swizzle))
+      return false;
+
+   const uint32_t cpp = vk_format_get_blocksize(image->vk.format);
+   uint32_t tw = 0U, th = 0U, tslices = 1U;
+   if (!cpp ||
+       !pvr_volcanic_fbcdc_tile_dims(tile_shape, false, cpp * 8U,
+                                     &tw, &th, &tslices))
+      return false;
+
+   const uint32_t padded_w = align(MAX2(stride_pixels, image->vk.extent.width), tw);
+   const uint32_t padded_h = align(MAX2(image->vk.extent.height, 1U), th);
+
+   image->fbcdc.requested = true;
+   image->fbcdc.is_external = true;
+   image->fbcdc.twiddled = false;
+   image->fbcdc.packed_8x8 = false;
+   image->fbcdc.lossy = lossy;
+   image->fbcdc.tile_shape = (uint8_t)tile_shape;
+   image->fbcdc.pixfmt = pixfmt;
+   image->fbcdc.swizzle = swizzle;
+   image->fbcdc.msaa = pvr_volcanic_fbcdc_msaa_code(image->vk.samples);
+   image->fbcdc.data_bytes = (uint64_t)padded_w * padded_h * cpp * tslices;
+   image->fbcdc.header_size =
+      pvr_volcanic_fbcdc_calc_header_size(image->fbcdc.data_bytes);
+   image->fbcdc.is_large =
+      image->fbcdc.data_bytes > VOLCANIC_FBCDC_LARGE_THRESHOLD;
+
+   return true;
+}
+
+void pvr_volcanic_fbcdc_update_image_geometry(struct pvr_image *image)
+{
+   if (!image->fbcdc.requested)
+      return;
+
+   if (!image->fbcdc.is_external) {
+      image->fbcdc.data_bytes = image->planes[0].size;
+      image->fbcdc.header_size =
+         pvr_volcanic_fbcdc_calc_header_size(image->fbcdc.data_bytes);
+      image->fbcdc.is_large =
+         image->fbcdc.data_bytes > VOLCANIC_FBCDC_LARGE_THRESHOLD;
+      image->total_size = image->fbcdc.header_size + image->fbcdc.data_bytes;
+   } else {
+      image->total_size = MAX2(image->total_size,
+                               image->planes[0].offset +
+                                  image->fbcdc.header_size +
+                                  image->fbcdc.data_bytes);
+   }
+}
+
+static VkResult pvr_volcanic_fbcdc_alloc_slot(
+   struct pvr_device *device,
+   struct pvr_volcanic_fbcdc_table *table,
+   bool is_large,
+   uint32_t *slot_out,
+   uint32_t **desc_cpu_out)
+{
+   struct pvr_volcanic_fbcdc_pool *pool =
+      is_large ? &table->large_pool : &table->default_pool;
+
+   if (!pool->heap || pool->max_slots == 0U || pool->slots_per_page == 0U)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   simple_mtx_lock(&table->mtx);
+
+   uint32_t chosen = UINT32_MAX;
+   for (uint32_t off = 0U; off < pool->max_slots; off++) {
+      const uint32_t cand = (pool->next_hint + off) % pool->max_slots;
+      if (!BITSET_TEST(pool->used, cand)) {
+         chosen = cand;
+         break;
+      }
+   }
+
+   if (chosen == UINT32_MAX) {
+      simple_mtx_unlock(&table->mtx);
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
+   const uint32_t page_idx = chosen / pool->slots_per_page;
+   const uint32_t slot_in_page = chosen % pool->slots_per_page;
+   assert(page_idx < ARRAY_SIZE(pool->pages));
+
+   if (!pool->pages[page_idx]) {
+      VkResult res = pvr_bo_alloc(device,
+                                  pool->heap,
+                                  pool->page_size,
+                                  pool->page_size,
+                                  PVR_BO_ALLOC_FLAG_CPU_MAPPED |
+                                     PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
+                                  &pool->pages[page_idx]);
+      if (res != VK_SUCCESS) {
+         simple_mtx_unlock(&table->mtx);
+         return res;
+      }
+      memset(pool->pages[page_idx]->bo->map, 0, pool->page_size);
+      pvr_volcanic_fbcdc_write_barrier();
+   }
+
+   const uint64_t slot_dev_addr =
+      pool->pages[page_idx]->vma->dev_addr.addr +
+      (uint64_t)slot_in_page * VOLCANIC_FBCDC_DESC_SIZE;
+   const uint32_t hw_slot =
+      (uint32_t)((slot_dev_addr - pool->heap->base_addr.addr) >> 4);
+   assert(hw_slot < pool->max_slots);
+
+   BITSET_SET(pool->used, chosen);
+   pool->next_hint = (chosen + 1U) % pool->max_slots;
+
+   uint8_t *page_map = (uint8_t *)pool->pages[page_idx]->bo->map;
+   *desc_cpu_out =
+      (uint32_t *)(page_map + (size_t)slot_in_page * VOLCANIC_FBCDC_DESC_SIZE);
+   *slot_out = hw_slot;
+
+   simple_mtx_unlock(&table->mtx);
+   return VK_SUCCESS;
+}
+
+static void pvr_volcanic_fbcdc_free_slot(struct pvr_volcanic_fbcdc_table *table,
+                                         bool is_large,
+                                         uint32_t hw_slot)
+{
+   struct pvr_volcanic_fbcdc_pool *pool =
+      is_large ? &table->large_pool : &table->default_pool;
+
+   if (!pool->heap || pool->slots_per_page == 0U)
+      return;
+
+   const uint64_t target_addr =
+      pool->heap->base_addr.addr +
+      (uint64_t)hw_slot * VOLCANIC_FBCDC_DESC_SIZE;
+
+   simple_mtx_lock(&table->mtx);
+   for (uint32_t p = 0U; p < ARRAY_SIZE(pool->pages); p++) {
+      if (!pool->pages[p])
+         continue;
+      const uint64_t base = pool->pages[p]->vma->dev_addr.addr;
+      if (target_addr >= base && target_addr < base + pool->page_size) {
+         const uint32_t slot_in_page =
+            (uint32_t)((target_addr - base) / VOLCANIC_FBCDC_DESC_SIZE);
+         const uint32_t bit = p * pool->slots_per_page + slot_in_page;
+         if (bit < pool->max_slots)
+            BITSET_CLEAR(pool->used, bit);
+         break;
+      }
+   }
+   simple_mtx_unlock(&table->mtx);
+}
+
+static VkResult pvr_volcanic_fbcdc_zero_headers(struct pvr_device *device,
+                                                struct pvr_winsys_bo *bo,
+                                                VkDeviceSize bo_offset,
+                                                uint32_t header_size)
+{
+   if (!header_size)
+      return VK_SUCCESS;
+
+   const struct pvr_winsys_ops *ops = device->ws->ops;
+   VkResult res = ops->buffer_map(bo, NULL);
+   if (res != VK_SUCCESS)
+      return res;
+
+   if (ops->buffer_cpu_sync) {
+      res = ops->buffer_cpu_sync(bo, true, false, true);
+      if (res != VK_SUCCESS) {
+         ops->buffer_unmap(bo, false);
+         return res;
+      }
+   }
+
+   memset((uint8_t *)bo->map + bo_offset, 0, header_size);
+   pvr_volcanic_fbcdc_full_barrier();
+
+   VkResult sync_res = VK_SUCCESS;
+   if (ops->buffer_cpu_sync)
+      sync_res = ops->buffer_cpu_sync(bo, false, false, true);
+
+   VkResult unmap_res = ops->buffer_unmap(bo, false);
+   return sync_res != VK_SUCCESS ? sync_res : unmap_res;
+}
+
+VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
+                                       struct pvr_image *image,
+                                       struct pvr_device_memory *mem,
+                                       VkDeviceSize offset)
+{
+   if (!image->fbcdc.requested)
+      return VK_SUCCESS;
+
+   if (!pvr_volcanic_fbcdc_is_enabled(device))
+      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   const uint64_t surface_vaddr =
+      image->dev_addr.addr + image->planes[0].offset;
+   const uint64_t data_addr = surface_vaddr + image->fbcdc.header_size;
+   if ((data_addr & (VOLCANIC_FBCDC_HEADER_ALIGN_BYTES - 1U)) != 0ULL) {
+      return vk_errorf(device,
+                       VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "FBCDC data address 0x%" PRIx64 " is not 256B-aligned",
+                       data_addr);
+   }
+
+   if (!image->fbcdc.is_external && mem && mem->bo) {
+      VkResult zero_res = pvr_volcanic_fbcdc_zero_headers(
+         device, mem->bo, offset + image->planes[0].offset,
+         image->fbcdc.header_size);
+      if (zero_res != VK_SUCCESS)
+         return zero_res;
+   }
+
+   struct pvr_volcanic_fbcdc_table *table = device->volcanic.fbcdc_table;
+   uint32_t slot_index = 0U;
+   uint32_t *desc_cpu = NULL;
+   VkResult res = pvr_volcanic_fbcdc_alloc_slot(device,
+                                                table,
+                                                image->fbcdc.is_large,
+                                                &slot_index,
+                                                &desc_cpu);
+   if (res != VK_SUCCESS)
+      return res;
+
+   const struct pvr_volcanic_fbcdc_desc_info desc_info = {
+      .data_addr = data_addr,
+      .pixfmt = image->fbcdc.pixfmt,
+      .swizzle = image->fbcdc.swizzle,
+      .lossy = image->fbcdc.lossy,
+      .decorr_mode = 0U,
+      .twiddled = image->fbcdc.twiddled,
+      .tile_shape = image->fbcdc.tile_shape,
+      .msaa = image->fbcdc.msaa,
+      .packed_8x8 = image->fbcdc.packed_8x8,
+      .clear_color = 0ULL,
+   };
+
+   uint32_t desc[4];
+   pvr_volcanic_fbcdc_build_desc(&desc_info, desc);
+   desc_cpu[0] = desc[0];
+   desc_cpu[1] = desc[1];
+   desc_cpu[2] = desc[2];
+   desc_cpu[3] = desc[3];
+   pvr_volcanic_fbcdc_write_barrier();
+
+   const uint64_t mask =
+      pvr_volcanic_fbcdc_inval_mask(slot_index, image->fbcdc.is_large);
+   res = device->ws->ops->fbsc_invalidate(device->ws, mask);
+   if (res != VK_SUCCESS) {
+      pvr_volcanic_fbcdc_free_slot(table, image->fbcdc.is_large, slot_index);
+      return res;
+   }
+
+   image->fbcdc.slot_index = slot_index;
+   image->fbcdc.encoded_addr =
+      PVR_DEV_ADDR(pvr_volcanic_fbcdc_encode_vaddr(slot_index,
+                                                   image->fbcdc.is_large));
+   image->fbcdc.bound = true;
+
+   return VK_SUCCESS;
+}
+
+void pvr_volcanic_fbcdc_unbind_image(struct pvr_device *device,
+                                     struct pvr_image *image)
+{
+   if (!image->fbcdc.bound || !device || !device->volcanic.fbcdc_table)
+      return;
+
+   pvr_volcanic_fbcdc_free_slot(device->volcanic.fbcdc_table,
+                                image->fbcdc.is_large,
+                                image->fbcdc.slot_index);
+   image->fbcdc.bound = false;
+   image->fbcdc.encoded_addr = PVR_DEV_ADDR_INVALID;
+}

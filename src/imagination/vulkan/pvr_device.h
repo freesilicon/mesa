@@ -39,6 +39,7 @@ typedef struct _pdsc_program pdsc_program;
 
 struct pvr_border_color_table;
 struct pvr_volcanic_border_color_table;
+struct pvr_volcanic_fbcdc_table;
 struct pvr_device_static_clear_state;
 struct pvr_instance;
 struct pvr_queue;
@@ -150,8 +151,10 @@ struct pvr_device {
       bool region_clip;
       const char *g4a2_bisect;
       bool elide_noop_zls;
+      bool fbcdc_enable;
       uint64_t last_timestamp_ns;
       struct vk_pipeline_cache *mem_cache;
+      struct pvr_volcanic_fbcdc_table *fbcdc_table;
       struct pvr_pds_upload sh_dma_pds_code;
       struct pvr_bo *dce_arg_desc_bo;
       struct pvr_volcanic_transfer_prog
@@ -296,6 +299,7 @@ struct pvr_device_memory {
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
    bool has_ahb_layout;
    uint8_t ahb_plane_count;
+   uint64_t ahb_drm_modifier;
    VkSubresourceLayout ahb_plane_layouts[PVR_MAX_PLANE_COUNT];
 #endif
 };
