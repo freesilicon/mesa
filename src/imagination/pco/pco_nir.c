@@ -525,6 +525,7 @@ static inline bool intr_op_is_atomic(nir_intrinsic_op op)
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:
    case nir_intrinsic_global_atomic_pco:
+   case nir_intrinsic_global_atomic_swap_pco:
       return true;
 
    default:
@@ -669,9 +670,14 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
       unsigned binding;
 
       nir_scalar scalar = nir_scalar_resolved(low->src[0].ssa, 0);
+      if (!nir_scalar_is_const(scalar))
+         return false;
       uint32_t packed_desc = nir_scalar_as_uint(scalar);
 
       pco_unpack_desc(packed_desc, &desc_set, &binding);
+      if (desc_set < ARRAY_SIZE(common->desc_sets) &&
+          common->desc_sets[desc_set].in_memory)
+         return true;
       return !is_inline_ubo(desc_set, binding, common);
    }
 
@@ -1092,7 +1098,8 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          .lower_vote_feq = true,
          .lower_vote_ieq = true,
          .lower_vote_bool_eq = true,
-         .lower_read_first_invocation = true,
+         .lower_read_first_invocation =
+            (nir->info.stage == MESA_SHADER_COMPUTE) || !is_volcanic,
          .lower_subgroup_masks = true,
          .lower_relative_shuffle = true,
          .lower_quad_vote = true,
@@ -1400,16 +1407,25 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
          return false;
 
       nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
+      if (!nir_scalar_is_intrinsic(scalar))
+         return false;
       nir_intrinsic_instr *load_vk_desc = nir_scalar_as_intrinsic(scalar);
-      assert(load_vk_desc->intrinsic == nir_intrinsic_load_vulkan_descriptor);
+      if (load_vk_desc->intrinsic != nir_intrinsic_load_vulkan_descriptor)
+         return false;
 
-      nir_intrinsic_instr *vk_res_idx = nir_src_as_intrinsic(load_vk_desc->src[0]);
-      assert(vk_res_idx->intrinsic == nir_intrinsic_vulkan_resource_index);
-
-      unsigned desc_set = nir_intrinsic_desc_set(vk_res_idx);
-      unsigned binding = nir_intrinsic_binding(vk_res_idx);
-
-      return !is_inline_ubo(desc_set, binding, common);
+      nir_def *idx_def = load_vk_desc->src[0].ssa;
+      while (idx_def && nir_def_is_intrinsic(idx_def)) {
+         nir_intrinsic_instr *idx_intr = nir_def_as_intrinsic(idx_def);
+         if (idx_intr->intrinsic == nir_intrinsic_vulkan_resource_reindex) {
+            idx_def = idx_intr->src[0].ssa;
+            continue;
+         }
+         assert(idx_intr->intrinsic == nir_intrinsic_vulkan_resource_index);
+         unsigned desc_set = nir_intrinsic_desc_set(idx_intr);
+         unsigned binding = nir_intrinsic_binding(idx_intr);
+         return !is_inline_ubo(desc_set, binding, common);
+      }
+      UNREACHABLE("Expected vulkan_resource_index");
    }
 
    default:
@@ -1759,6 +1775,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                   .may_lower_unaligned_stores_to_atomics = true,
                   .cb_data = &local_shmem,
                });
+      NIR_PASS(_, nir, pco_nir_lower_global_2x32_access);
       pco_nir_lower_volcanic_sub32(nir);
       NIR_PASS(_, nir, pco_nir_lower_volcanic_sdot_4x8);
       NIR_PASS(_, nir, nir_opt_cse);
@@ -1807,7 +1824,26 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                pco_nir_lower_null_descriptor_all);
    }
 
+   if (is_volcanic) {
+      NIR_PASS(_,
+               nir,
+               nir_lower_non_uniform_access,
+               &(nir_lower_non_uniform_access_options){
+                  .types = nir_lower_non_uniform_texture_access |
+                           nir_lower_non_uniform_texture_query |
+                           nir_lower_non_uniform_image_access |
+                           nir_lower_non_uniform_image_query,
+               });
+   }
+
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
+   if (is_volcanic) {
+      for (unsigned s = 0; s < ARRAY_SIZE(data->common.desc_sets); ++s) {
+         pco_descriptor_set_data *set_data = &data->common.desc_sets[s];
+         if (set_data->dynamic_access && !set_data->is_push)
+            set_data->in_memory = true;
+      }
+   }
    NIR_PASS(_, nir, pco_nir_lower_io, data, local_shmem);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -1843,7 +1879,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       pco_nir_lower_clip_cull_vars(nir);
 
    NIR_PASS(_, nir, pco_nir_lower_images, data, ctx);
-   NIR_PASS(_, nir, pco_nir_lower_atomics, data, max_instances);
+   NIR_PASS(_, nir, pco_nir_lower_atomics, data, max_instances, is_volcanic);
    NIR_PASS(_,
             nir,
             nir_lower_tex,

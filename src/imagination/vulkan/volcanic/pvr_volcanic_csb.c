@@ -1200,7 +1200,9 @@ void pvr_volcanic_pack_tex_image_words(
          pvr_volcanic_num_mip_levels_field(info->num_mip_levels);
       w2.fmt_flags = info->fmt_flags;
       w2.smpcnt = info->smpcnt;
-      w2.twocomp_gamma = VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF;
+      w2.twocomp_gamma = info->srgb_or_aux_flag
+                            ? VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_R
+                            : VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF;
       w2.baselevel = info->baselevel;
    }
 
@@ -1239,7 +1241,9 @@ void pvr_volcanic_pack_tex_stride_image_words(
          pvr_volcanic_num_mip_levels_field(info->num_mip_levels);
       w2.fmt_flags = info->fmt_flags;
       w2.smpcnt = info->smpcnt;
-      w2.twocomp_gamma = VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF;
+      w2.twocomp_gamma = info->srgb_or_aux_flag
+                            ? VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_R
+                            : VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF;
       w2.baselevel = info->baselevel;
    }
 

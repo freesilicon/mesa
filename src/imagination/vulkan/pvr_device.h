@@ -140,10 +140,16 @@ struct pvr_device {
       bool single_doutd;
       bool force_linear_morton;
       bool cpu_transfer;
+      bool cache_env_opts;
+      bool recycle_csb_bos;
+      bool elide_unused_geom_sync;
+      bool debug_3d;
+      bool opaque_blend_hsr;
       bool dump_rgn;
       bool load_tile_clip;
       bool region_clip;
       const char *g4a2_bisect;
+      bool elide_noop_zls;
       uint64_t last_timestamp_ns;
       struct vk_pipeline_cache *mem_cache;
       struct pvr_pds_upload sh_dma_pds_code;

@@ -69,6 +69,15 @@ struct pvr_image {
 
    uint8_t plane_count;
    struct pvr_image_plane planes[PVR_MAX_PLANE_COUNT];
+
+   /* Volcanic decodes BPTC (BC6H/BC7) blocks into a twiddled shadow plane so
+    * hardware without TPU BPTC (and linear/edge-case blocks) samples exact
+    * uncompressed texels (and preserves sRGB via IMAGE_WORD1) while planes[0]
+    * keeps raw blocks for buffer/image copies.
+    */
+   bool has_bptc_shadow;
+   enum pvr_memlayout bptc_shadow_memlayout;
+   struct pvr_image_plane bptc_shadow_plane;
 };
 
 /* Gets the first plane and asserts we only have one plane. For use in areas
@@ -168,6 +177,10 @@ pvr_image_view_get_image(const struct pvr_image_view *const iview)
    return vk_to_pvr_image(iview->vk.image);
 }
 
+void pvr_get_plane_subresource_layout(const struct pvr_image_plane *plane,
+                                      uint32_t mip_level,
+                                      uint32_t array_layer,
+                                      VkSubresourceLayout *layout);
 void pvr_get_image_subresource_layout(const struct pvr_image *image,
                                       const VkImageSubresource *subresource,
                                       VkSubresourceLayout *layout);
