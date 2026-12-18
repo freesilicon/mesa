@@ -6128,18 +6128,25 @@ static bool vemit_compare_to_p0(struct vemit_ctx *vc,
    return vemit_int(vc, cmp);
 }
 
-/* Emit p0 ? true_val : false_val into dst.
- * Shipping DXT-48-1536 shaders use predicated ISA_INT (cc=P0/NOT_P0) rather
- * than unshipped BIT06 (0x06) CPS; lower via predicated copies whenever the
- * enclosing execution predicate is ALWAYS or EXEC_MASK.
- */
+/* Emit p0 ? true_val : false_val into dst. */
 static bool vemit_cps(struct vemit_ctx *vc,
                       enum pco_volcanic_cc cc,
                       struct pco_volcanic_reg dst,
                       struct pco_volcanic_reg true_val,
                       struct pco_volcanic_reg false_val)
 {
-   if (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK) {
+   /* Adjacent channel selects can share one FOP tail fence. Predicated
+    * copies instead serialize each channel on a write to the same TEMP.
+    */
+   uint32_t slot;
+   const bool native_select =
+      vc->wf_tail_enabled && vc->shader->stage == MESA_SHADER_COMPUTE &&
+      (vc->shader->data.cs.local_shmem || vc->shader->data.cs.global_shmem) &&
+      dst.bank == PCO_VOLCANIC_BANK_TEMP &&
+      vslot_encode(fop_src_ranges, ARRAY_SIZE(fop_src_ranges), true_val, &slot) &&
+      vslot_encode(fop_src_ranges, ARRAY_SIZE(fop_src_ranges), false_val, &slot);
+   if (cc == PCO_VOLCANIC_CC_ALWAYS ||
+       (cc == PCO_VOLCANIC_CC_EXEC_MASK && !native_select)) {
       bool dst_is_true = (dst.bank == true_val.bank && dst.index == true_val.index);
       bool dst_is_false = (dst.bank == false_val.bank && dst.index == false_val.index);
       if (dst_is_true && dst_is_false)
@@ -6170,9 +6177,7 @@ static bool vemit_cps(struct vemit_ctx *vc,
                             false, false, false);
    }
 
-   /* Predicated fallback: use shipping FOP.FMOVC_PRED (op=7:
-    * dst0 = p0 ? src2 : src0, src1=sc0) with BIT_LUT16-only backend ([V-PROBE:bit_3in_mux]).
-    */
+   /* FMOVC_PRED selects src2 when P0 is set and src0 otherwise. */
    if (!vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &true_val) ||
        !vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &false_val))
       return false;

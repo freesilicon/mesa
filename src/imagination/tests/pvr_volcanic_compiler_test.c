@@ -1195,6 +1195,55 @@ static void test_volcanic_pre_dma_wait(pco_ctx *ctx, bool legacy)
    assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
 }
 
+/* A channel group needs one wait on the comparison and one tail signal.
+ * Neither a predicate clobber nor a source modifier may be ignored.
+ */
+static void test_volcanic_select_group(pco_ctx *ctx, bool interrupted, bool modifier)
+{
+   pco_builder b = volcanic_schedule_test_builder(ctx, "select_group");
+   pco_shader *shader = b.func->parent_shader;
+   pco_ref cond = pco_ref_new_ssa32(b.func);
+   pco_ref a = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref z = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_instr *cmp = pco_bcmp(&b, cond, a, z,
+                             .tst_type_main = PCO_TST_TYPE_MAIN_F32,
+                             .tst_op_main = PCO_TST_OP_MAIN_LESS);
+   for (unsigned i = 0; i < 3; i++) {
+      if (interrupted && i == 1)
+         pco_bcmp(&b, pco_p0, z, a, .tst_type_main = PCO_TST_TYPE_MAIN_F32,
+                  .tst_op_main = PCO_TST_OP_MAIN_LESS);
+      pco_ref dst = pco_ref_hwreg(2 + i, PCO_REG_CLASS_TEMP);
+      pco_bcsel(&b, dst, cond, modifier && i == 2 ? pco_ref_neg(a) : a, z);
+   }
+
+   bool fold = !interrupted && !modifier;
+   assert(pco_schedule(shader) == fold);
+   assert(pco_ref_is_pred(cmp->dest[0]) == fold);
+   if (fold) {
+      shader->data.common.temps = 5;
+      pco_end(shader);
+      pco_encode_ir(ctx, shader);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *words = pco_shader_binary_data(shader);
+      unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      unsigned selects = 0;
+      for (unsigned i = 0, len; i < count; i += len) {
+         len = pco_volcanic_packet_len(words + i, count - i);
+         assert(len && len <= count - i);
+         struct pco_volcanic_fop f;
+         if (!pco_volcanic_decode_fop(words + i, len, &f, NULL) ||
+             f.op != PCO_VOLCANIC_FOP_FMOVC_PRED)
+            continue;
+         assert(f.src0.index == 1 && f.src2.index == 0);
+         assert((f.fence_wait != 0) == (selects == 0));
+         assert((f.sf != PCO_VOLCANIC_SF_NONE) == (selects == 2));
+         selects++;
+      }
+      assert(selects == 3);
+   }
+   ralloc_free(shader->nir);
+}
+
 static void test_volcanic_fmad_rows(pco_ctx *ctx, bool dependent)
 {
    pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_fmad_rows");
@@ -13117,6 +13166,9 @@ int main(void)
    test_volcanic_barriers(volcanic_ctx, rogue_ctx);
    test_volcanic_shared_io_to_global(volcanic_ctx, rogue_ctx);
    test_volcanic_halfword_ssbo_burst(volcanic_ctx);
+   test_volcanic_select_group(volcanic_ctx, false, false);
+   test_volcanic_select_group(volcanic_ctx, true, false);
+   test_volcanic_select_group(volcanic_ctx, false, true);
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 2, 4, 2 }, 3);
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 2, 4, 4, 4 }, 4);
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 1, 2, 8, 1, 2, 8 }, 6);
