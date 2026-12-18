@@ -249,6 +249,26 @@ int main(void)
    assert((g_spy.last_pmr_flags & PVR_SRV_MEMALLOCFLAG_GPU_CACHE_MODE_MASK) ==
           PVR_SRV_MEMALLOCFLAG_GPU_CACHE_INCOHERENT);
    pvr_srv_winsys_buffer_destroy(legacy_bo);
+   assert(g_spy.alloc_calls == 1U && g_spy.free_calls == 1U);
+
+   /* 4. DDK25+ explicit GPU_UNCACHED on DEVICE_LOCAL-only BO still forces uncached
+    * while blocking CPU map; alloc/free balance stays 1:1.
+    */
+   spy_reset();
+   init_ws(&srv_ws, &abi, true, render_fd);
+   struct pvr_winsys_bo *dl_uncached = NULL;
+   assert(pvr_srv_winsys_buffer_create(&srv_ws.base, 8192U, 4096U,
+                                       PVR_WINSYS_BO_TYPE_GPU,
+                                       PVR_WINSYS_BO_FLAG_GPU_UNCACHED,
+                                       &dl_uncached) == VK_SUCCESS);
+   assert(!dl_uncached->cpu_accessible);
+   assert((g_spy.last_pmr_flags & PVR_SRV_MEMALLOCFLAG_GPU_CACHE_MODE_MASK) ==
+          PVR_SRV_MEMALLOCFLAG_GPU_UNCACHED);
+   assert((g_spy.last_pmr_flags & (PVR_SRV_MEMALLOCFLAG_CPU_READABLE |
+                                   PVR_SRV_MEMALLOCFLAG_CPU_WRITEABLE)) == 0ULL);
+   assert(pvr_srv_winsys_buffer_map(dl_uncached, NULL) == VK_ERROR_MEMORY_MAP_FAILED);
+   pvr_srv_winsys_buffer_destroy(dl_uncached);
+   assert(g_spy.alloc_calls == 1U && g_spy.free_calls == 1U);
    fclose(render_file);
 
    printf("PASS: pvr_volcanic_srv_bo (DEVICE_LOCAL GPU_CACHE_INCOHERENT vs CPU_ACCESS)\n");
