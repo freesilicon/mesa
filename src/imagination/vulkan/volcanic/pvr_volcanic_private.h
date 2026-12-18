@@ -688,6 +688,9 @@ struct pvr_volcanic_tess_reset {
    uint32_t patch_count;
 };
 
+#define PVR_VOLCANIC_EOT_USC_MAX_DW 1024U
+#define PVR_VOLCANIC_BGND_USC_MAX_DW 2048U
+
 struct pvr_volcanic_sub_cmd {
    struct list_head link;
    enum pvr_sub_cmd_type type;
@@ -786,9 +789,9 @@ struct pvr_volcanic_sub_cmd {
    uint32_t usc_clear_register[8];
    uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
-   uint32_t eot_usc_words[512];
+   uint32_t eot_usc_words[PVR_VOLCANIC_EOT_USC_MAX_DW];
    uint32_t eot_usc_dwords;
-   uint32_t bgnd_usc_words[512];
+   uint32_t bgnd_usc_words[PVR_VOLCANIC_BGND_USC_MAX_DW];
    uint32_t bgnd_usc_dwords;
    pvr_dev_addr_t bgnd_tex_state_addr;
    uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
