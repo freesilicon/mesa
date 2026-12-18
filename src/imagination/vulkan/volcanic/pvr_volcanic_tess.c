@@ -74,6 +74,71 @@ pvr_tess_preprocess_stage_io(nir_shader *nir, bool lower_out_to_temps)
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
 
+/* Recognize unconditional stores and the common invocation-zero idiom.
+ * Do not infer a grid from constants written only on a data-dependent path:
+ * that would turn culled patches into live geometry.
+ */
+static uint32_t pvr_tess_grid_level(nir_shader *tcs)
+{
+   uint32_t mask = 0, level = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(tcs);
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+         unsigned loc = nir_intrinsic_io_semantics(intr).location;
+         if (loc != VARYING_SLOT_TESS_LEVEL_OUTER && loc != VARYING_SLOT_TESS_LEVEL_INNER)
+            continue;
+         nir_src *offset = nir_get_io_offset_src(intr);
+         if (!nir_src_is_const(*offset) || nir_src_as_uint(*offset))
+            return 0;
+
+         nir_cf_node *parent = block->cf_node.parent;
+         if (parent->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(parent);
+            nir_alu_instr *cond = nir_src_as_alu(nif->condition);
+            if (block != nir_if_first_then_block(nif) || !cond || cond->op != nir_op_ieq)
+               return 0;
+            nir_src a = cond->src[0].src, b = cond->src[1].src;
+            if (nir_src_is_const(a))
+               SWAP(a, b);
+            nir_intrinsic_instr *id = nir_src_as_intrinsic(a);
+            if (!id || id->intrinsic != nir_intrinsic_load_invocation_id ||
+                !nir_src_is_const(b) || nir_src_as_uint(b) != 0)
+               return 0;
+            parent = parent->parent;
+         }
+         if (parent->type != nir_cf_node_function)
+            return 0;
+
+         u_foreach_bit (c, nir_intrinsic_write_mask(intr)) {
+            nir_scalar value = nir_scalar_resolved(intr->src[0].ssa, c);
+            if (!nir_scalar_is_const(value))
+               return 0;
+            float f = nir_scalar_as_float(value);
+            if (!(f >= 2.0f && f <= 64.0f) || (uint32_t)f != f ||
+                !util_is_power_of_two_nonzero((uint32_t)f) || (level && level != f))
+               return 0;
+            level = (uint32_t)f;
+            unsigned comp = nir_intrinsic_component(intr) + c;
+            if (comp >= (loc == VARYING_SLOT_TESS_LEVEL_OUTER ? 4 : 2))
+               return 0;
+            mask |= BITFIELD_BIT(comp + (loc == VARYING_SLOT_TESS_LEVEL_INNER ? 4 : 0));
+         }
+      }
+   }
+   return mask == 0x3f ? level : 0;
+}
+
+static nir_def *pvr_tess_is_grid(nir_builder *b, nir_def *params)
+{
+   nir_def *flags = pvr_gs_load_u32(b, params, offsetof(struct pvr_volcanic_tess_params, tess_flags));
+   return nir_ine_imm(b, nir_iand_imm(b, flags, PVR_VOLCANIC_TESS_GRID_BIT), 0);
+}
+
 static void
 pvr_tess_collect_stage_slots_union(const nir_shader *producer,
                                      const nir_shader *consumer,
@@ -1010,7 +1075,13 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
          nir_store_var(&b, vtx_base_var, nir_imm_int(&b, 0U), 1);
          nir_store_var(&b, idx_base_var, nir_imm_int(&b, 0U), 1);
 
-         nir_push_if(&b, nir_ugt_imm(&b, num_pts, 0U));
+         /* Grid draws use an immutable, pre-sized header. Still export
+          * the actual TCS levels for TES input reads.
+          */
+         nir_def *allocate = nir_ugt_imm(&b, num_pts, 0U);
+         if (pipeline->graphics.tess_grid_level)
+            allocate = nir_iand(&b, allocate, nir_inot(&b, pvr_tess_is_grid(&b, params_va)));
+         nir_push_if(&b, allocate);
          {
             nir_def *vb_alloc = nir_global_atomic_2x32(
                &b, 32, draw_cmd_va, num_pts, .atomic_op = nir_atomic_op_iadd);
@@ -1212,11 +1283,32 @@ pvr_tess_build_pass3_cs(struct pvr_device *device,
          nir_jump(&b, nir_jump_break);
          nir_pop_if(&b, NULL);
 
+         /* With power-of-two spacing the 16.16 generator coordinates are
+          * exact binary fractions. Reconstruct them in parallel, rather than
+          * serially generating and reloading a 16-byte record per vertex.
+          */
+         const unsigned level = pipeline->graphics.tess_grid_level;
+         nir_def *grid_uv = NULL, *grid_patch = NULL;
+         if (level) {
+            nir_push_if(&b, pvr_tess_is_grid(&b, params_va));
+            const unsigned edge = level + 1;
+            grid_patch = nir_udiv_imm(&b, vid, edge * edge);
+            nir_def *local = nir_isub(&b, vid, nir_imul_imm(&b, grid_patch, edge * edge));
+            nir_def *y = nir_udiv_imm(&b, local, edge);
+            nir_def *x = nir_isub(&b, local, nir_imul_imm(&b, y, edge));
+            grid_uv = nir_fmul_imm(&b, nir_u2f32(&b, nir_vec2(&b, x, y)), 1.0f / level);
+            nir_push_else(&b, NULL);
+         }
          nir_def *coord_addr = pvr_gs_addr_add(&b, tess_coord_va, nir_ishl_imm(&b, vid, 4U));
          nir_def *coord3 = nir_load_global_2x32(&b, 3, 32, coord_addr,
                                                 .access = ACCESS_COHERENT, .align_mul = 16);
          nir_def *uv = nir_channels(&b, coord3, 0x3);
          nir_def *patch_idx = nir_channel(&b, coord3, 2);
+         if (level) {
+            nir_pop_if(&b, NULL);
+            uv = nir_if_phi(&b, grid_uv, uv);
+            patch_idx = nir_if_phi(&b, grid_patch, patch_idx);
+         }
 
          nir_def *inst_idx = nir_udiv(&b, patch_idx, nir_umax(&b, prims_per_inst, nir_imm_int(&b, 1U)));
          nir_def *prim_idx = nir_isub(&b, patch_idx, nir_imul(&b, inst_idx, prims_per_inst));
@@ -1240,10 +1332,18 @@ pvr_tess_build_pass3_cs(struct pvr_device *device,
 
          nir_def *dst_addr = pvr_gs_addr_add(
             &b, tes_vbo_va, nir_imul_imm(&b, vid, tes_out->total_dwords * 4U));
-         for (uint32_t d = 0U; d < tes_out->total_dwords; d++) {
-            nir_def *v = nir_load_deref(&b, nir_build_deref_array_imm(&b, arr_d, d));
-            nir_store_global_2x32(&b, v, pvr_gs_addr_add_imm(&b, dst_addr, d * 4U),
-                                  .write_mask = 1, .access = ACCESS_COHERENT, .align_mul = 4);
+         /* The post-TES fetch consumes contiguous slots. Export full DMA
+          * bursts, without padding the last vertex or overrunning its tail.
+          */
+         for (uint32_t d = 0; d < tes_out->total_dwords; d += 4) {
+            nir_def *values[4];
+            const unsigned n = MIN2(4U, tes_out->total_dwords - d);
+            for (unsigned c = 0; c < n; c++)
+               values[c] = nir_load_deref(&b, nir_build_deref_array_imm(&b, arr_d, d + c));
+            nir_store_global_2x32(&b, nir_vec(&b, values, n),
+                                  pvr_gs_addr_add_imm(&b, dst_addr, d * 4U),
+                                  .write_mask = BITFIELD_MASK(n),
+                                  .access = ACCESS_COHERENT, .align_mul = 4);
          }
 
          nir_store_var(&b, vid_var, nir_iadd(&b, vid, tes_threads), 1);
@@ -1579,6 +1679,10 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
 
    /* Preprocess TES (IO lowering + tess_coord Z) and TCS/GS IO. */
    pvr_tess_preprocess_stage_io(tcs_nir, false);
+   if (tess_domain == 1 && !tess_spacing && !point_mode && !gs_nir) {
+      NIR_PASS(_, tcs_nir, nir_opt_constant_folding);
+      pipeline->graphics.tess_grid_level = pvr_tess_grid_level(tcs_nir);
+   }
    pvr_tess_preprocess_stage_io(tes_nir, true);
    NIR_PASS(_, tes_nir, nir_lower_tess_coord_z, tess_domain == 0U);
    if (gs_nir)

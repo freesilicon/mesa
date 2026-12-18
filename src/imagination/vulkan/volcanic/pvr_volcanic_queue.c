@@ -1378,8 +1378,12 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
             }
          }
       }
-      pvr_cpu_to_device_barrier();
    }
+
+   /* Publish all host writes, not only shared-memory patches. Tessellation
+    * replay also patches descriptor bases and private per-chunk headers.
+    */
+   pvr_cpu_to_device_barrier();
 
    struct pvr_volcanic_kmd_compute_stream_info kmd_info = {
       .border_color_table_addr = pvr_volcanic_border_color_table_addr(device),
@@ -2611,6 +2615,11 @@ static size_t pvr_volcanic_count_cmd_bos(
       }
    }
 
+   /* Superseded instance BOs are on bo_list, but the most recent pair
+    * lives outside it. In particular the tessellator spills registers and
+    * the transient expansion command buffer is reset immediately after kick.
+    */
+   bo_count += !!cmd_buffer->scratch_bo + !!cmd_buffer->spill_bo;
    bo_count += list_length(&cmd_buffer->bo_list);
    list_for_each_entry (struct pvr_suballoc_bo,
                         sbo,
@@ -2691,6 +2700,8 @@ static void pvr_volcanic_append_cmd_bos(
          }
       }
    }
+   pvr_volcanic_batch_append_bo(dst, idx_io, seen, seen_count_io, cmd_buffer->scratch_bo);
+   pvr_volcanic_batch_append_bo(dst, idx_io, seen, seen_count_io, cmd_buffer->spill_bo);
    list_for_each_entry (struct pvr_bo, bo, &cmd_buffer->bo_list, link) {
       pvr_volcanic_batch_append_bo(dst, idx_io, seen, seen_count_io, bo);
    }
@@ -3176,7 +3187,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
    bool waited = false;
    if (result == VK_SUCCESS) {
       struct pvr_volcanic_sub_cmd *sub =
-         list_first_entry(&work.sub_cmds, struct pvr_volcanic_sub_cmd, link);
+         list_last_entry(&work.sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(sub->type == PVR_SUB_CMD_TYPE_GRAPHICS);
       if (sub->dce_handle_map) {
          result = pvr_volcanic_alloc_indirect_work_bo_batch(
             device, &work, sub->rt_dataset, &work_batch);
@@ -3187,6 +3199,20 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
             if (!deferred_rt)
                result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         /* The work batch already references the replay CSB. Chain CDM to
+          * geometry through queue->volcanic_wait_sync, without a host wait.
+          */
+         bool replay = false;
+         if (result == VK_SUCCESS && sub->gs_pre_compute_sub_cmd) {
+            assert(sub->gs_pre_compute_sub_cmd->cdm_terminated);
+            result = pvr_volcanic_submit_compute_sub_cmd(
+               device, queue, sub->gs_pre_compute_sub_cmd);
+            if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
+               *accepted_out = true;
+               submitted = true;
+               replay = true;
+            }
          }
          if (result == VK_SUCCESS) {
             bool kicked = false;
@@ -3253,6 +3279,12 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                   if (result == VK_SUCCESS)
                      waited = true;
                }
+            } else if (replay && !kicked) {
+               /* No graphics fence to own the replay allocations. */
+               VkResult wait = pvr_volcanic_wait_queue_sync_complete(queue);
+               waited = wait == VK_SUCCESS;
+               if (!waited)
+                  result = wait;
             } else if (result == VK_SUCCESS) {
                waited = true;
             }
@@ -3593,7 +3625,6 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   };
                   memcpy(reset->draw_cmd_map, &init_cmd, sizeof(init_cmd));
                }
-               pvr_cpu_to_device_barrier();
             }
             const bool non_empty = !pvr_csb_is_empty(&sub_cmd->control_stream);
             result = pvr_volcanic_submit_compute_sub_cmd(device, queue, sub_cmd);

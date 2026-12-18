@@ -518,6 +518,7 @@ static struct {
    uint64_t mapped_bytes_live;
    uint32_t compute_submits;
    uint32_t render_submits;
+   const struct util_dynarray *inject_tess_overflow;
    uint32_t last_isp_bgobjdepth;
    uint64_t last_isp_zlsctl;
    uint32_t last_isp_bgobjvals;
@@ -643,6 +644,25 @@ static VkResult spy_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
                                    struct vk_sync *signal_sync)
 {
    p_atomic_inc(&g_spy.compute_submits);
+   /* The shim executes no shaders. Emulate pass 1 returning maximum-size
+    * quads, and check that resubmission cleared the previous overflow.
+    */
+   if (g_spy.inject_tess_overflow) {
+      util_dynarray_foreach (g_spy.inject_tess_overflow,
+                             struct pvr_volcanic_tess_reset, reset) {
+         struct pvr_volcanic_tess_draw_cmd *dc = reset->draw_cmd_map;
+         struct pvr_volcanic_tess_patch_desc *desc = (void *)(dc + 1);
+         assert(!dc->overflow && !dc->cpu_chunk_mode && !dc->vtx_count);
+         dc->overflow = 1;
+         dc->vtx_count = reset->patch_count * 4225;
+         dc->idx_count = reset->patch_count * 24576;
+         for (unsigned i = 0; i < reset->patch_count; i++) {
+            desc[i].vtx_count = 4225;
+            desc[i].idx_count = 24576;
+         }
+      }
+      g_spy.inject_tess_overflow = NULL;
+   }
    return g_spy.orig_ops.compute_submit(ctx, submit_info, dev_info, signal_sync);
 }
 
@@ -2793,7 +2813,14 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
 
    struct pvr_device *pvr_dev = pvr_device_from_handle(device);
    assert(pvr_dev->suballoc_tess_gpu.default_size == PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE);
-   assert(pvr_dev->suballoc_tess_gpu.bo_flags == 0U);
+   assert(pvr_dev->suballoc_tess_gpu.bo_flags == PVR_BO_ALLOC_FLAG_GPU_UNCACHED);
+   const struct pvr_volcanic_tess_limits medium =
+      pvr_volcanic_tess_limits(100, 48, 0, false);
+   assert(medium.vertices == 28900 && medium.indices == 153600);
+   const struct pvr_volcanic_tess_limits large =
+      pvr_volcanic_tess_limits(UINT32_MAX, 128, 0, false);
+   assert(large.vertices == 131072 && large.indices == 1048576);
+   assert(pvr_volcanic_tess_limits(1, 128, 0, true).indices == 0);
 
    VkImage rt_img = VK_NULL_HANDLE;
    assert(p_vkCreateImage(device, &(VkImageCreateInfo){
@@ -2886,7 +2913,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
    spv_build_fragment_shader(&fsb, 1U, 1U);
    VkShaderModule fsm = create_spv_mod(p_vkGetDeviceProcAddr, device, &fsb);
 
-   const VkPipelineShaderStageCreateInfo gstages[4] = {
+   VkPipelineShaderStageCreateInfo gstages[4] = {
       { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
         .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vsm, .pName = "main" },
       { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -2902,7 +2929,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
       .colorWriteMask = 0xFU,
    };
    VkPipeline gp = VK_NULL_HANDLE;
-   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+   const VkGraphicsPipelineCreateInfo gp_info = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .stageCount = 4U,
       .pStages = gstages,
@@ -2941,7 +2968,9 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
       .layout = playout,
       .renderPass = rp,
       .subpass = 0U,
-   }, NULL, &gp) == VK_SUCCESS);
+   };
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &gp_info,
+                                      NULL, &gp) == VK_SUCCESS);
 
    VkCommandBuffer cmd = VK_NULL_HANDLE;
    assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
@@ -2977,28 +3006,13 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
    const uint32_t cold_bos = cold_bo_after - cold_bo_before;
    assert(cold_bos < tess_draws);
 
-   uint32_t found_tess_resets = 0U;
-   void *seen_draw_cmd_maps[16] = { 0 };
    list_for_each_entry (struct pvr_volcanic_sub_cmd, sub, &drv->sub_cmds, link) {
-      if (sub->tess_resets.size > 0U) {
-         const uint32_t n =
-            (uint32_t)(sub->tess_resets.size / sizeof(struct pvr_volcanic_tess_reset));
-         const struct pvr_volcanic_tess_reset *resets =
-            (const struct pvr_volcanic_tess_reset *)sub->tess_resets.data;
-         for (uint32_t i = 0U; i < n; ++i) {
-            assert(found_tess_resets < tess_draws);
-            assert(resets[i].draw_cmd_map != NULL);
-            assert(resets[i].patch_count == 100U);
-            for (uint32_t j = 0U; j < found_tess_resets; ++j)
-               assert(resets[i].draw_cmd_map != seen_draw_cmd_maps[j]);
-            seen_draw_cmd_maps[found_tess_resets++] = resets[i].draw_cmd_map;
-         }
-      }
+      assert(!sub->tess_resets.size && !sub->indirect_draws.size);
+      if (sub->type == PVR_SUB_CMD_TYPE_COMPUTE)
+         assert(sub->cdm_terminated && sub->dispatch_count == 2 * tess_draws);
    }
-   assert(found_tess_resets == tess_draws);
-   assert(drv->tess_coord_va != 0U);
-   if (gp_drv->graphics.tess_use_global_vs)
-      assert(drv->tess_vs_scratch_va != 0U);
+   assert(gp_drv->graphics.tess_grid_level == 4);
+   assert(drv->tess_grid.va != 0 && drv->tess_grid.patches == 100);
 
    assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -3009,7 +3023,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
 
    /* Warm 16-draw pass after vkResetCommandBuffer: 0 new BO allocations. */
    assert(p_vkResetCommandBuffer(cmd, 0U) == VK_SUCCESS);
-   assert(drv->tess_coord_va == 0U && drv->tess_vs_scratch_va == 0U);
+   assert(!drv->tess_grid.va && !drv->tess_grid.patches);
 
    const uint32_t warm_bo_before = p_atomic_read(&g_spy.bo_creates);
    p_atomic_set(&g_spy.non_csb_bo_creates, 0U);
@@ -3038,6 +3052,96 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
    const uint32_t warm_tess_bos = p_atomic_read(&g_spy.non_csb_bo_creates);
    assert(warm_tess_bos == 0U);
    assert(warm_bos <= 1U);
+
+   /* Reuse the clean-room TCS, changing just its float OpConstant. Level
+    * three exercises the general generator; sixteen and thirty-two must
+    * avoid CPU expansion, including across a store/load job boundary.
+    */
+   const unsigned levels[] = { 3, 16, 32 };
+   for (unsigned i = 0; i < ARRAY_SIZE(levels); i++) {
+      uint32_t code[ARRAY_SIZE(spv_tess4_tcs)];
+      memcpy(code, spv_tess4_tcs, sizeof(code));
+      unsigned changed = 0;
+      for (unsigned w = 5; w < ARRAY_SIZE(code); w += code[w] >> 16) {
+         if (code[w] == 0x0004002b && code[w + 3] == 0x40800000) {
+            const float level = levels[i];
+            memcpy(&code[w + 3], &level, sizeof(level));
+            changed++;
+         }
+      }
+      assert(changed == 1);
+      assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(code), .pCode = code,
+      }, NULL, &gstages[1].module) == VK_SUCCESS);
+      VkPipeline variant;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gp_info,
+                                         NULL, &variant) == VK_SUCCESS);
+      const unsigned draws = levels[i] == 3 ? 2 : 50;
+      const unsigned patches = levels[i] == 32 ? 200 : 100;
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp, .framebuffer = fb, .renderArea = sc,
+         .clearValueCount = 1, .pClearValues = &cv,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
+      for (unsigned d = 0; d < draws; d++)
+         p_vkCmdDraw(cmd, 4 * patches, 1, 0, 0);
+      p_vkCmdEndRenderPass(cmd);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      unsigned jobs = 0, dispatches = 0;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sub, &drv->sub_cmds, link) {
+         if (sub->type != PVR_SUB_CMD_TYPE_GRAPHICS)
+            continue;
+         const struct pvr_volcanic_sub_cmd *pre = sub->gs_pre_compute_sub_cmd;
+         assert(pre && pre->cdm_terminated && pre->link.next == &sub->link);
+         dispatches += pre->dispatch_count;
+         assert(sub->tess_triangles <= PVR_VOLCANIC_TESS_KICK_TRIANGLES);
+         if (jobs++)
+            assert(sub->color_load_mask == 1 && !sub->color_clear_mask);
+         if (levels[i] == 3) {
+            const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
+            assert(pre->tess_resets.size == 2 * sizeof(*r));
+            assert(r[0].draw_cmd_map && r[1].draw_cmd_map);
+            assert(r[0].draw_cmd_map != r[1].draw_cmd_map);
+            assert(r[0].patch_count == patches && r[1].patch_count == patches);
+            assert(sub->indirect_draws.size);
+            for (unsigned repeat = 0; repeat < 2; repeat++) {
+               const unsigned cs = g_spy.compute_submits, gfx = g_spy.render_submits;
+               g_spy.inject_tess_overflow = &pre->tess_resets;
+               assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                  .commandBufferCount = 1, .pCommandBuffers = &cmd,
+               }, VK_NULL_HANDLE) == VK_SUCCESS);
+               assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+               /* Two draws, three chunks each: one prepass, one replay. */
+               assert(!g_spy.inject_tess_overflow);
+               assert(g_spy.compute_submits == cs + 2);
+               assert(g_spy.render_submits == gfx + 1);
+               for (unsigned d = 0; d < draws; d++) {
+                  const struct pvr_volcanic_tess_draw_cmd *dc = r[d].draw_cmd_map;
+                  const struct pvr_volcanic_tess_patch_desc *desc = (const void *)(dc + 1);
+                  assert(dc->overflow && !dc->cpu_chunk_mode);
+                  assert(desc[41].idx_base == 41 * 24576);
+                  assert(!desc[42].idx_base && !desc[84].vtx_base);
+               }
+            }
+         } else {
+            assert(!pre->tess_resets.size && !sub->indirect_draws.size);
+            assert(drv->tess_grid.level == levels[i]);
+            assert(drv->tess_grid.patches == (levels[i] == 32 ? 60 : 100));
+         }
+      }
+      assert(jobs == (levels[i] == 32 ? 10 : levels[i] == 16 ? 2 : 1));
+      assert(dispatches == draws * (levels[i] == 3 ? 3 : 2));
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      p_vkDestroyPipeline(device, variant, NULL);
+      p_vkDestroyShaderModule(device, gstages[1].module, NULL);
+   }
 
    /* Part B: compute_shmem_pool reuse across 16 dispatches with shmem barriers. */
    VkDescriptorSetLayout c_dsl = VK_NULL_HANDLE;

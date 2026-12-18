@@ -1083,7 +1083,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                   device->heaps.general_heap,
                                   device,
                                   PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE,
-                                  0U);
+                                  PVR_BO_ALLOC_FLAG_GPU_UNCACHED);
    pvr_bo_suballocator_init(&device->suballoc_pds,
                             device->heaps.pds_heap,
                             device,
