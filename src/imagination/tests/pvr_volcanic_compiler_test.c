@@ -8646,9 +8646,13 @@ static void test_volcanic_graphics_codegen_perf(pco_ctx *ctx)
          &b, 2, 32, nir_imm_int(&b, 0), .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
       nir_def *desc = nir_load_vulkan_descriptor(
          &b, 3, 32, idx, .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-      nir_deref_instr *base = nir_build_deref_cast(
-         &b, desc, nir_var_mem_ubo, glsl_vec4_type(), 16);
-      nir_deref_instr *elem = nir_build_deref_ptr_as_array(&b, base, nir_imm_int(&b, 1));
+      /* A block member and an array index contribute separate offsets. */
+      const glsl_struct_field field = {
+         .type = glsl_array_type(glsl_vec4_type(), 2, 16), .name = "values", .offset = 0,
+      };
+      nir_deref_instr *base = nir_build_deref_cast_with_alignment(
+         &b, desc, nir_var_mem_ubo, glsl_struct_type(&field, 1, "Block", false), 0, 4, 0);
+      nir_deref_instr *elem = nir_build_deref_array_imm(&b, nir_build_deref_struct(&b, base, 0), 1);
       nir_store_var(&b, out, nir_load_deref(&b, elem), 0xf);
 
       pco_binding_data binding = {

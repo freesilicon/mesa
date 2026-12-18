@@ -1800,15 +1800,16 @@ static bool static_gfx_ubo(const nir_intrinsic_instr *intr, const void *data)
       return false;
 
    nir_scalar off = nir_scalar_resolved(intr->src[1].ssa, 0);
-   uint32_t offset = 0;
-   if (nir_scalar_is_alu(off) && nir_scalar_alu_op(off) == nir_op_iadd) {
+   /* Block members and array indices can each add a displacement. */
+   uint64_t offset = 0;
+   while (nir_scalar_is_alu(off) && nir_scalar_alu_op(off) == nir_op_iadd) {
       nir_scalar a = nir_scalar_chase_alu_src(off, 0);
       nir_scalar c = nir_scalar_chase_alu_src(off, 1);
       if (nir_scalar_is_const(a))
          SWAP(a, c);
       if (!nir_scalar_is_const(c))
          return false;
-      offset = nir_scalar_as_uint(c);
+      offset += nir_scalar_as_uint(c);
       off = a;
    }
    if (nir_scalar_is_const(off))
