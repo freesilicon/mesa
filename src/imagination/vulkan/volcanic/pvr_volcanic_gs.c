@@ -1072,14 +1072,10 @@ pvr_gs_build_post_gs_vs(pco_ctx *ctx,
       ovar->data.location = slot->location;
       ovar->data.interpolation = slot->interp;
 
-      nir_def *chans[4] = { NULL };
-      for (uint32_t c = 0U; c < slot->comps; c++) {
-         chans[c] = nir_load_global_2x32(
-            &b, 1, 32,
-            pvr_gs_addr_add_imm(&b, vtx_addr, (slot->offset_dw + c) * 4U),
-            .access = ACCESS_COHERENT, .align_mul = 4);
-      }
-      nir_def *vec = nir_vec(&b, chans, slot->comps);
+      nir_def *vec = nir_load_global_2x32(
+         &b, slot->comps, 32,
+         pvr_gs_addr_add_imm(&b, vtx_addr, slot->offset_dw * 4U),
+         .access = ACCESS_COHERENT, .align_mul = 4);
       nir_store_var(&b, ovar, vec, BITFIELD_MASK(slot->comps));
       b.shader->info.outputs_written |= BITFIELD64_BIT(slot->location);
    }

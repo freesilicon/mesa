@@ -350,6 +350,7 @@ struct pvr_volcanic_pipeline {
          bool tess_use_global_vs;
          uint8_t tess_domain;  /* 0 = triangles, 1 = quads, 2 = isolines */
          uint8_t tess_spacing; /* 0 = equal, 1 = frac_odd, 2 = frac_even */
+         uint8_t tess_grid_level; /* Proven uniform, equal-spaced quad grid, or 0. */
          uint8_t tess_tcs_out_cp;
          uint8_t tess_patch_cp_static;
          uint8_t tess_domain_origin_static;
@@ -694,6 +695,30 @@ struct pvr_volcanic_shmem_patch {
 };
 
 #define PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE (2U * 1024U * 1024U)
+#define PVR_VOLCANIC_TESS_GRID_BIT BITFIELD_BIT(4)
+#define PVR_VOLCANIC_TESS_KICK_TRIANGLES (2U * 1024U * 1024U)
+
+struct pvr_volcanic_tess_limits {
+   uint32_t vertices;
+   uint32_t indices;
+};
+
+static inline struct pvr_volcanic_tess_limits
+pvr_volcanic_tess_limits(uint32_t patches, uint32_t stride, uint32_t level,
+                         bool points)
+{
+   /* Unknown factors: cover a full 16x16 quad per patch, and always
+    * accommodate at least one maximum-size patch for overflow replay.
+    */
+   const uint64_t n = level ? level : 16U;
+   const uint64_t vertices = patches * (n + 1) * (n + 1);
+   const uint64_t indices = patches * 6ULL * n * n;
+   const uint32_t cap = MAX2(4225U, MIN2(262144U, (16U << 20) / MAX2(stride, 16U)));
+   return (struct pvr_volcanic_tess_limits){
+      .vertices = MIN2(MAX2(vertices, 4225U), cap),
+      .indices = points ? 0 : MIN2(MAX2(indices, 24576U), 1048576U),
+   };
+}
 
 struct pvr_volcanic_tess_reset {
    void *draw_cmd_map;
@@ -724,6 +749,8 @@ struct pvr_volcanic_sub_cmd {
    struct util_dynarray pre_timestamp_ops;
    struct util_dynarray post_timestamp_ops;
    struct util_dynarray tess_resets;
+   uint64_t tess_triangles;
+   uint32_t tess_grid_vbos;
    bool has_xfb_writes;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
@@ -1072,11 +1099,21 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_bo *spill_bo;
    size_t spill_bo_size;
 
-   /* Reusable per-command-buffer GPU scratch ranges for tessellation prepasses. */
-   uint64_t tess_coord_va;
-   uint64_t tess_coord_size;
-   uint64_t tess_vs_scratch_va;
-   uint64_t tess_vs_scratch_size;
+   /* Large grid outputs can be recycled only after the consuming graphics
+    * job. A following CDM kick waits on that job's fragment fence.
+    */
+   struct {
+      uint64_t va;
+      uint32_t size;
+   } tess_grid_vbos[8];
+
+   /* Immutable topology can be shared even within a single kick. */
+   struct {
+      uint64_t va;
+      uint32_t patches;
+      uint32_t level;
+      bool swap;
+   } tess_grid;
 
    /* Lazily allocated per-command-buffer draw-path caches (zero stack footprint). */
    uint32_t cache_gen;
@@ -1422,7 +1459,7 @@ struct pvr_volcanic_tess_params {
    uint64_t patch_desc_va;     /* offset 8 */
    uint64_t tess_coord_va;     /* offset 16 */
    uint64_t tess_ibo_va;       /* offset 24 */
-   uint32_t tess_flags;        /* offset 32: spacing[1:0] | point_mode<<2 | swap_winding<<3 */
+   uint32_t tess_flags;        /* offset 32: spacing[1:0] | point<<2 | swap<<3 | grid<<4 */
 
    uint32_t patch_count;
    uint32_t prims_per_instance;

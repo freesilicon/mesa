@@ -532,8 +532,8 @@ set_int4_comp(int idx, int4 v, int val)
    uint2 cmd1 = nir_dma_ld_pco(2, nir_uadd64_32(cmd_va.x, cmd_va.y, 16u));                \
    if (cmd0.z != 0u && cmd0.w == 0u)                                                      \
       return;                                                                             \
-   uint patch = get_global_id(0);                                                         \
-   if (patch < cmd1.x || patch >= cmd1.y)                                                 \
+   uint patch = cmd1.x + get_global_id(0);                                                \
+   if (patch >= cmd1.y)                                                                   \
       return;                                                                             \
    uint2 pdesc_va = nir_dma_ld_pco(2, nir_uadd64_32(params_lo, params_hi, TESS_PARAM_PATCH_DESC_LO)); \
    uint2 paddr0 = nir_umad64_32(patch, TESS_PATCH_DESC_STRIDE, pdesc_va.x, pdesc_va.y);   \
