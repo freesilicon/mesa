@@ -2421,6 +2421,33 @@ static bool pvr_volcanic_upload_static_desc(
    return true;
 }
 
+struct pvr_doutd_burst {
+   uint32_t sh_off;
+   uint32_t dwords;
+   pvr_dev_addr_t addr;
+};
+
+static inline bool
+pvr_volcanic_append_doutd_burst(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                struct pvr_doutd_burst *bursts,
+                                uint32_t max_bursts,
+                                uint32_t *chunk_idx,
+                                uint32_t sh_off,
+                                uint32_t dwords,
+                                pvr_dev_addr_t addr)
+{
+   if (unlikely(*chunk_idx >= max_bursts)) {
+      cmd_buffer->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      return false;
+   }
+   bursts[(*chunk_idx)++] = (struct pvr_doutd_burst){
+      .sh_off = sh_off,
+      .dwords = dwords,
+      .addr = addr,
+   };
+   return true;
+}
+
 static VkResult pvr_volcanic_emit_compute_shared_load(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -2437,8 +2464,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    const bool prior_global_shmem = sub_cmd->uses_global_shmem;
    *emitted_shared_load = false;
    /* Up to 32 DOUTD bursts cover SH base, preloaded UBO spans, and const pool. */
-   uint32_t code_buf[33] = { 0 };
-   uint32_t data_buf[128] = { 0 };
+   uint32_t code_buf[PVR_VOLCANIC_MAX_DOUTD_BURSTS + 1U] = { 0 };
+   uint32_t data_buf[PVR_VOLCANIC_MAX_DOUTD_BURSTS * 4U] = { 0 };
 
    const bool need_spill_sh =
       pipeline->compute.has_workgroup_id &&
@@ -2663,23 +2690,21 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
     */
    const uint32_t doutd_chunk_limit =
       device->volcanic.single_doutd ? sh_dwords : 64U;
-   struct pvr_doutd_burst {
-      uint32_t sh_off;
-      uint32_t dwords;
-      pvr_dev_addr_t addr;
-   } bursts[32];
+   struct pvr_doutd_burst bursts[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
    uint32_t chunk_idx = 0U;
+
+   STATIC_ASSERT(ARRAY_SIZE(bursts) <=
+                 ARRAY_SIZE(cmd_buffer->shared_load_code_offsets));
 
    if (!need_ubo_spans && !need_const_pool)
       base_sh_dwords = sh_dwords;
    for (uint32_t off = 0U; off < base_sh_dwords; off += doutd_chunk_limit) {
-      assert(chunk_idx < ARRAY_SIZE(bursts));
       const uint32_t chunk_dw = MIN2(doutd_chunk_limit, base_sh_dwords - off);
-      bursts[chunk_idx++] = (struct pvr_doutd_burst){
-         .sh_off = off,
-         .dwords = chunk_dw,
-         .addr = PVR_DEV_ADDR_OFFSET(sh_addr, off * sizeof(uint32_t)),
-      };
+      if (!pvr_volcanic_append_doutd_burst(
+             cmd_buffer, bursts, ARRAY_SIZE(bursts), &chunk_idx, off, chunk_dw,
+             PVR_DEV_ADDR_OFFSET(sh_addr, off * sizeof(uint32_t)))) {
+         return cmd_buffer->status;
+      }
    }
 
    for (uint32_t i = 0U; i < pipeline->compute.ubo_sh_span_count; i++) {
@@ -2705,24 +2730,22 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
             }
          }
       }
-      if (valid_dw > 0U) {
-         assert(chunk_idx < ARRAY_SIZE(bursts));
-         bursts[chunk_idx++] = (struct pvr_doutd_burst){
-            .sh_off = sp->sh_start,
-            .dwords = valid_dw,
-            .addr = ubo_va,
-         };
+      if (valid_dw > 0U &&
+          !pvr_volcanic_append_doutd_burst(
+             cmd_buffer, bursts, ARRAY_SIZE(bursts), &chunk_idx, sp->sh_start,
+             valid_dw, ubo_va)) {
+         return cmd_buffer->status;
       }
       if (valid_dw < sp->dword_count) {
          const uint32_t rem_dw = sp->dword_count - valid_dw;
          const uint32_t rem_sh = sp->sh_start + valid_dw;
          memset(&sh_img[rem_sh], 0, rem_dw * sizeof(uint32_t));
-         assert(chunk_idx < ARRAY_SIZE(bursts));
-         bursts[chunk_idx++] = (struct pvr_doutd_burst){
-            .sh_off = rem_sh,
-            .dwords = rem_dw,
-            .addr = PVR_DEV_ADDR_OFFSET(sh_addr, rem_sh * sizeof(uint32_t)),
-         };
+         if (!pvr_volcanic_append_doutd_burst(
+                cmd_buffer, bursts, ARRAY_SIZE(bursts), &chunk_idx, rem_sh,
+                rem_dw,
+                PVR_DEV_ADDR_OFFSET(sh_addr, rem_sh * sizeof(uint32_t)))) {
+            return cmd_buffer->status;
+         }
       }
    }
 
@@ -2732,13 +2755,13 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
          cp_start + pipeline->compute.const_pool_count;
       const uint32_t emit_start = MAX2(cp_start, base_sh_dwords);
       for (uint32_t off = emit_start; off < cp_end; off += doutd_chunk_limit) {
-         assert(chunk_idx < ARRAY_SIZE(bursts));
          const uint32_t chunk_dw = MIN2(doutd_chunk_limit, cp_end - off);
-         bursts[chunk_idx++] = (struct pvr_doutd_burst){
-            .sh_off = off,
-            .dwords = chunk_dw,
-            .addr = PVR_DEV_ADDR_OFFSET(sh_addr, off * sizeof(uint32_t)),
-         };
+         if (!pvr_volcanic_append_doutd_burst(
+                cmd_buffer, bursts, ARRAY_SIZE(bursts), &chunk_idx, off,
+                chunk_dw,
+                PVR_DEV_ADDR_OFFSET(sh_addr, off * sizeof(uint32_t)))) {
+            return cmd_buffer->status;
+         }
       }
    }
 

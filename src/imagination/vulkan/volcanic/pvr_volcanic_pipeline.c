@@ -1731,11 +1731,19 @@ static void pvr_volcanic_setup_compute_ubo_sh_spans(
    if (data->common.shareds >= max_ubo_sh_end)
       return;
 
-   const unsigned base_bursts = DIV_ROUND_UP(MAX2(data->common.shareds, 1U), 64U);
-   if (base_bursts >= 30U)
+   /* Worst-case runtime DOUTD bursts: base SH chunks + up to 2 bursts per
+    * promoted UBO span (in-range UBO DMA + zero-filled tail) + worst-case
+    * const_pool chunks (+1 slack if spill/gs_params crosses a 64-dword step).
+    */
+   const unsigned base_bursts = DIV_ROUND_UP(MAX2(data->common.shareds, 8U), 64U);
+   const unsigned const_pool_bursts =
+      DIV_ROUND_UP(PCO_VOLCANIC_MAX_CONST_POOL, 64U);
+   const unsigned reserved_bursts = base_bursts + const_pool_bursts + 1U;
+   if (reserved_bursts + 2U > PVR_VOLCANIC_MAX_DOUTD_BURSTS)
       return;
    const unsigned max_spans =
-      MIN2(PCO_VOLCANIC_MAX_UBO_SH_SPANS, 30U - base_bursts);
+      MIN2(PCO_VOLCANIC_MAX_UBO_SH_SPANS,
+           (PVR_VOLCANIC_MAX_DOUTD_BURSTS - reserved_bursts) / 2U);
 
    struct pvr_ubo_sh_cand cands[512];
    unsigned cand_count = 0U;

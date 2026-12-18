@@ -158,6 +158,7 @@ enum smoke_kernel_kind {
    SMOKE_KERNEL_FMA32,
    SMOKE_KERNEL_SPILL,
    SMOKE_KERNEL_TILED,
+   SMOKE_KERNEL_UBO_PARTIAL_SPANS,
 };
 
 struct smoke_kernel {
@@ -165,6 +166,7 @@ struct smoke_kernel {
    const uint32_t *spv;
    size_t spv_bytes;
    enum smoke_kernel_kind kind;
+   bool multi_ubo;
 };
 
 static uint32_t compute_spill_expected(uint32_t gid)
@@ -596,6 +598,85 @@ int main(int argc, char **argv)
    VkPipelineLayout playout = VK_NULL_HANDLE;
    CHECK_VK(p_vkCreatePipelineLayout(device, &pl_ci, NULL, &playout));
 
+   VkDescriptorSetLayoutBinding multi_dsl_bindings[19] = { 0 };
+   multi_dsl_bindings[0] = (VkDescriptorSetLayoutBinding){
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   for (uint32_t b = 1U; b <= 18U; b++) {
+      multi_dsl_bindings[b] = (VkDescriptorSetLayoutBinding){
+         .binding = b,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+   }
+   const VkDescriptorSetLayoutCreateInfo multi_dsl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 19,
+      .pBindings = multi_dsl_bindings,
+   };
+   VkDescriptorSetLayout multi_dsl = VK_NULL_HANDLE;
+   CHECK_VK(p_vkCreateDescriptorSetLayout(device, &multi_dsl_ci, NULL, &multi_dsl));
+
+   const VkDescriptorPoolSize multi_pool_sizes[2] = {
+      { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 },
+      { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 18 },
+   };
+   const VkDescriptorPoolCreateInfo multi_dpool_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 1,
+      .poolSizeCount = 2,
+      .pPoolSizes = multi_pool_sizes,
+   };
+   VkDescriptorPool multi_dpool = VK_NULL_HANDLE;
+   CHECK_VK(p_vkCreateDescriptorPool(device, &multi_dpool_ci, NULL, &multi_dpool));
+
+   const VkDescriptorSetAllocateInfo multi_ds_alloc = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = multi_dpool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &multi_dsl,
+   };
+   VkDescriptorSet multi_dset = VK_NULL_HANDLE;
+   CHECK_VK(p_vkAllocateDescriptorSets(device, &multi_ds_alloc, &multi_dset));
+
+   const VkDescriptorBufferInfo partial_ubo_dbi = {
+      .buffer = ubo_buf,
+      .offset = 0,
+      .range = 8U,
+   };
+   VkWriteDescriptorSet multi_wds[19] = { 0 };
+   multi_wds[0] = (VkWriteDescriptorSet){
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = multi_dset,
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .pBufferInfo = &dbi,
+   };
+   for (uint32_t b = 1U; b <= 18U; b++) {
+      multi_wds[b] = (VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = multi_dset,
+         .dstBinding = b,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &partial_ubo_dbi,
+      };
+   }
+   p_vkUpdateDescriptorSets(device, 19, multi_wds, 0, NULL);
+
+   const VkPipelineLayoutCreateInfo multi_pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &multi_dsl,
+   };
+   VkPipelineLayout multi_playout = VK_NULL_HANDLE;
+   CHECK_VK(p_vkCreatePipelineLayout(device, &multi_pl_ci, NULL, &multi_playout));
+
    const VkCommandPoolCreateInfo cpool_ci = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -644,6 +725,13 @@ int main(int argc, char **argv)
          .spv_bytes = sizeof(volcanic_comp_tiled_spv),
          .kind = SMOKE_KERNEL_TILED,
       },
+      {
+         .name = "ubo_partial_spans",
+         .spv = volcanic_comp_ubo_partial_spans_spv,
+         .spv_bytes = sizeof(volcanic_comp_ubo_partial_spans_spv),
+         .kind = SMOKE_KERNEL_UBO_PARTIAL_SPANS,
+         .multi_ubo = true,
+      },
    };
 
    size_t total_usc_bytes = 0U;
@@ -654,7 +742,9 @@ int main(int argc, char **argv)
           ((strcmp(shader_sel, "iadd") == 0 && kernels[k].kind != SMOKE_KERNEL_IADD_SG) ||
            (strcmp(shader_sel, "fma") == 0 && kernels[k].kind != SMOKE_KERNEL_FMA32) ||
            (strcmp(shader_sel, "spill") == 0 && kernels[k].kind != SMOKE_KERNEL_SPILL) ||
-           (strcmp(shader_sel, "tiled") == 0 && kernels[k].kind != SMOKE_KERNEL_TILED))) {
+           (strcmp(shader_sel, "tiled") == 0 && kernels[k].kind != SMOKE_KERNEL_TILED) ||
+           (strcmp(shader_sel, "ubo_spans") == 0 &&
+            kernels[k].kind != SMOKE_KERNEL_UBO_PARTIAL_SPANS))) {
          continue;
       }
 
@@ -696,7 +786,7 @@ int main(int argc, char **argv)
             .module = comp_mod,
             .pName = "main",
          },
-         .layout = playout,
+         .layout = kernels[k].multi_ubo ? multi_playout : playout,
       };
       VkPipeline comp_pipe = VK_NULL_HANDLE;
       CHECK_VK(p_vkCreateComputePipelines(
@@ -813,10 +903,10 @@ int main(int argc, char **argv)
       p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
       p_vkCmdBindDescriptorSets(cmd,
                                 VK_PIPELINE_BIND_POINT_COMPUTE,
-                                playout,
+                                kernels[k].multi_ubo ? multi_playout : playout,
                                 0,
                                 1,
-                                &dset,
+                                kernels[k].multi_ubo ? &multi_dset : &dset,
                                 0,
                                 NULL);
       p_vkCmdDispatch(cmd, workgroups, 1U, 1U);
@@ -903,16 +993,20 @@ int main(int argc, char **argv)
          printf("\n");
 
          if (verify_output) {
-            uint32_t check_elems = kernels[k].kind == SMOKE_KERNEL_TILED
-                                      ? workgroups * 256U
-                                      : elem_count;
+            uint32_t check_elems = elem_count;
+            if (kernels[k].kind == SMOKE_KERNEL_TILED)
+               check_elems = workgroups * 256U;
+            else if (kernels[k].kind == SMOKE_KERNEL_UBO_PARTIAL_SPANS)
+               check_elems = workgroups * 16U;
             uint32_t mismatches = 0U;
             for (uint32_t i = 0; i < check_elems; i++) {
-               uint32_t expected = kernels[k].kind == SMOKE_KERNEL_SPILL
-                                      ? compute_spill_expected(i)
-                                      : (kernels[k].kind == SMOKE_KERNEL_TILED
-                                            ? compute_tiled_expected(i)
-                                            : i + 1U);
+               uint32_t expected = i + 1U;
+               if (kernels[k].kind == SMOKE_KERNEL_SPILL)
+                  expected = compute_spill_expected(i);
+               else if (kernels[k].kind == SMOKE_KERNEL_TILED)
+                  expected = compute_tiled_expected(i);
+               else if (kernels[k].kind == SMOKE_KERNEL_UBO_PARTIAL_SPANS)
+                  expected = 0x80000000U + i;
                if (u_buf[i] != expected) {
                   if (mismatches < 8U) {
                      fprintf(stderr,
@@ -968,6 +1062,9 @@ int main(int argc, char **argv)
    /* Clean teardown. */
    p_vkDestroyFence(device, fence, NULL);
    p_vkDestroyCommandPool(device, cpool, NULL);
+   p_vkDestroyPipelineLayout(device, multi_playout, NULL);
+   p_vkDestroyDescriptorPool(device, multi_dpool, NULL);
+   p_vkDestroyDescriptorSetLayout(device, multi_dsl, NULL);
    p_vkDestroyPipelineLayout(device, playout, NULL);
    p_vkDestroyDescriptorPool(device, dpool, NULL);
    p_vkDestroyDescriptorSetLayout(device, dsl, NULL);

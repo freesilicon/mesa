@@ -952,6 +952,8 @@ struct pvr_volcanic_push_set {
    uint32_t bound_set;
 };
 
+#define PVR_VOLCANIC_MAX_DOUTD_BURSTS 32U
+
 struct pvr_volcanic_cmd_buffer {
    struct vk_command_buffer vk;
    struct pvr_device *device;
@@ -980,7 +982,7 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_upload_chunk tex_state_upload;
    struct pvr_volcanic_upload_chunk vdm_dce_upload;
    /* Immutable shared-load PDS code for up to 32 DOUTD packets. */
-   uint32_t shared_load_code_offsets[32];
+   uint32_t shared_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
    const struct pvr_volcanic_pipeline *last_recorded_gfx_pipeline;
 
    struct pvr_volcanic_sub_cmd *current_sub_cmd;
