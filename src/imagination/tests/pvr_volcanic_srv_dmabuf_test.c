@@ -82,7 +82,7 @@ VkResult pvr_srv_physmem_import_dmabuf(int fd UNUSED,
    g_spy.import_calls++;
    g_spy.last_import_flags = flags;
    *pmr_out = (void *)0x2002ULL;
-   *size_out = 4096U;
+   *size_out = 8192U;
    *align_out = 4096U;
    return VK_SUCCESS;
 }
@@ -240,6 +240,23 @@ check_dmabuf_import_flags(bool is_ddk25_plus, uint64_t expected_gpu_cache_flag)
 
    pvr_srv_winsys_vma_unmap(vma);
    pvr_srv_winsys_heap_free(vma);
+
+   /* Offset VMA mapping of an imported dma-buf must retain the same cache mode. */
+   struct pvr_winsys_vma *off_vma = NULL;
+   assert(pvr_srv_winsys_heap_alloc(&srv_ws.general_heap.base,
+                                    8192U,
+                                    4096U,
+                                    &off_vma) == VK_SUCCESS);
+   g_spy.last_map_pmr_flags = 0ULL;
+   assert(pvr_srv_winsys_vma_map(off_vma, bo, 4096U, 4096U, &dev_addr) == VK_SUCCESS);
+   assert(g_spy.map_pmr_calls == 2U);
+   assert((g_spy.last_map_pmr_flags & GPU_CACHE_MODE_MASK) !=
+          PVR_SRV_MEMALLOCFLAG_GPU_CACHE_COHERENT);
+   assert((g_spy.last_map_pmr_flags & GPU_CACHE_MODE_MASK) ==
+          expected_gpu_cache_flag);
+   pvr_srv_winsys_vma_unmap(off_vma);
+   pvr_srv_winsys_heap_free(off_vma);
+
    pvr_srv_winsys_buffer_destroy(bo);
    assert(g_spy.free_calls == 1U);
 
@@ -256,6 +273,37 @@ check_dmabuf_import_flags(bool is_ddk25_plus, uint64_t expected_gpu_cache_flag)
    assert((g_spy.last_alloc_flags & GPU_CACHE_MODE_MASK) ==
           expected_gpu_cache_flag);
    pvr_srv_winsys_buffer_destroy(cpu_bo);
+   assert(g_spy.free_calls == 2U);
+
+   /* DEVICE_LOCAL-only (!CPU_ACCESS) BO must use cached GPU_CACHE_INCOHERENT on
+    * both DDK25+ and legacy, while GPU_UNCACHED forces uncached even on legacy.
+    */
+   struct pvr_winsys_bo *dl_bo = NULL;
+   res = pvr_srv_winsys_buffer_create(&srv_ws.base,
+                                      4096U,
+                                      4096U,
+                                      PVR_WINSYS_BO_TYPE_GPU,
+                                      0U,
+                                      &dl_bo);
+   assert(res == VK_SUCCESS);
+   assert(!dl_bo->cpu_accessible);
+   assert((g_spy.last_alloc_flags & GPU_CACHE_MODE_MASK) ==
+          PVR_SRV_MEMALLOCFLAG_GPU_CACHE_INCOHERENT);
+   pvr_srv_winsys_buffer_destroy(dl_bo);
+   assert(g_spy.free_calls == 3U);
+
+   struct pvr_winsys_bo *uncached_bo = NULL;
+   res = pvr_srv_winsys_buffer_create(&srv_ws.base,
+                                      4096U,
+                                      4096U,
+                                      PVR_WINSYS_BO_TYPE_GPU,
+                                      PVR_WINSYS_BO_FLAG_GPU_UNCACHED,
+                                      &uncached_bo);
+   assert(res == VK_SUCCESS);
+   assert((g_spy.last_alloc_flags & GPU_CACHE_MODE_MASK) ==
+          PVR_SRV_MEMALLOCFLAG_GPU_UNCACHED);
+   pvr_srv_winsys_buffer_destroy(uncached_bo);
+   assert(g_spy.free_calls == 4U);
 }
 
 int
