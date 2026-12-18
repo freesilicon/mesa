@@ -176,13 +176,24 @@ channel_uses_dest(nir_lower_blend_channel chan)
 }
 
 static nir_def *
+round_to_fp16(nir_builder *b, nir_def *value)
+{
+   /* Keep the conversion pair through algebraic optimization. */
+   const unsigned saved = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_exact;
+   nir_def *rounded = nir_f2f32(b, nir_f2f16_rtne(b, value));
+   b->fp_math_ctrl = saved;
+   return rounded;
+}
+
+static nir_def *
 nir_blend_factor(
    nir_builder *b,
    nir_def *raw_scalar,
    nir_def *src, nir_def *src1, nir_def *dst, nir_def *bconst,
    unsigned chan,
    enum pipe_blendfactor factor,
-   enum pipe_format format)
+   bool fp16)
 {
    nir_def *f =
       nir_blend_factor_value(b, src, src1, dst, bconst, chan,
@@ -191,7 +202,15 @@ nir_blend_factor(
    if (util_blendfactor_is_inverted(factor))
       f = nir_fadd_imm(b, nir_fneg(b, f), 1.0);
 
-   return nir_fmul(b, raw_scalar, f);
+   if (!fp16 || factor == PIPE_BLENDFACTOR_ONE || factor == PIPE_BLENDFACTOR_ZERO)
+      return nir_fmul(b, raw_scalar, f);
+
+   /* Direct factors are already representable in half precision. */
+   if (util_blendfactor_is_inverted(factor) ||
+       factor == PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE)
+      f = round_to_fp16(b, f);
+
+   return round_to_fp16(b, nir_fmul(b, raw_scalar, f));
 }
 
 /* Given a colormask, "blend" with the destination */
@@ -935,6 +954,10 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
    if (src->bit_size == 16) {
       bconst = nir_f2f16(b, bconst);
       src1 = nir_f2f16(b, src1);
+   } else if (src->bit_size == 32 && rt->fp16_inputs) {
+      src = round_to_fp16(b, src);
+      src1 = round_to_fp16(b, src1);
+      bconst = round_to_fp16(b, bconst);
    }
 
    /* The input colours need to be clamped to the format. Contrary to the
@@ -971,15 +994,12 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
       nir_def *pdst = nir_channel(b, dst, c);
 
       if (nir_blend_factored(chan.func)) {
-         psrc = nir_blend_factor(
-            b, psrc,
-            src, src1, dst, bconst, c,
-            chan.src_factor, rt->format);
-
-         pdst = nir_blend_factor(
-            b, pdst,
-            src, src1, dst, bconst, c,
-            chan.dst_factor, rt->format);
+         bool fp16 = src->bit_size == 32 && rt->fp16_inputs &&
+                     (rt->fp16_products & BITFIELD_BIT(c));
+         psrc = nir_blend_factor(b, psrc, src, src1, dst, bconst, c,
+                                 chan.src_factor, fp16);
+         pdst = nir_blend_factor(b, pdst, src, src1, dst, bconst, c,
+                                 chan.dst_factor, fp16);
       }
 
       channels[c] = nir_blend_func(b, chan.func, psrc, pdst);

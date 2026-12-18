@@ -2313,6 +2313,29 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
    return partitioned;
 }
 
+static void volcanic_blend_precision(nir_lower_blend_options *opts)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(opts->rt); ++i) {
+      nir_lower_blend_rt *rt = &opts->rt[i];
+      if (rt->format != PIPE_FORMAT_R16G16B16A16_FLOAT)
+         continue;
+
+      /* Model the two half lanes in each output word. Complete RG and BA
+       * pairs round both weighted terms; an unpaired channel accumulates
+       * in FP32. A constant zero alpha equation leaves B unpaired too.
+       */
+      unsigned mask = rt->colormask;
+      if (rt->alpha.func == PIPE_BLEND_ADD &&
+          rt->alpha.src_factor == PIPE_BLENDFACTOR_ZERO &&
+          rt->alpha.dst_factor == PIPE_BLENDFACTOR_ZERO)
+         mask &= ~BITFIELD_BIT(3);
+
+      rt->fp16_inputs = true;
+      rt->fp16_products = ((mask & 0x3) == 0x3 ? 0x3 : 0) |
+                          ((mask & 0xc) == 0xc ? 0xc : 0);
+   }
+}
+
 /**
  * \brief Lowers a NIR shader.
  *
@@ -2706,6 +2729,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
          if (!internal && (!no_isp_feedback || data->fs.uses.alpha_to_one))
             NIR_PASS(_, nir, pco_nir_lower_alpha_to_one);
+
+         if (is_volcanic)
+            volcanic_blend_precision(&data->fs.blend_opts);
 
          NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
       }
