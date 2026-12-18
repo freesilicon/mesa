@@ -3218,6 +3218,13 @@ static bool vemit_ap(struct vemit_ctx *vc, struct pco_volcanic_ap ap)
 
 static bool vemit_cond(struct vemit_ctx *vc, struct pco_volcanic_cond c)
 {
+   /* Drain any pending async D0 ops (SMP/TAP/UVSW_WRITE) before an ISA_COND op
+    * changes EMC; otherwise a slow D0 writeback can arrive after CNDSM/CNDEND
+    * masks the lane off and drop its destination write.
+    */
+   if (vc->uvsw_d0_pending && !vemit_drain_uvsw_d0(vc))
+      return false;
+
    /* All ISA_COND ops (CNDST/CNDEF/CNDSM/CNDLT/CNDLTB/CNDEND) update hardware
     * EMC asynchronously behind Wait-Fence W0/W1 (sf=4/5). Always ping-pong sf
     * against any incoming fw so wait != set and arm active_wf so a following
