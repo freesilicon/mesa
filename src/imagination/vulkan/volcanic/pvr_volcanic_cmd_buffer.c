@@ -10950,22 +10950,54 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    if (fb_w == 0U || fb_h == 0U)
       return;
 
-   /* Find the last color attachment 0 clear (depth/stencil and MRT > 0 are
+   /* Find the last color attachment 0 and depth/stencil clears (MRT > 0 is
     * currently ignored rather than crashing).
     */
    const VkClearAttachment *color0_att = NULL;
+   bool clear_depth = false;
+   bool clear_stencil = false;
+   float clear_depth_val = 1.0f;
+   uint32_t clear_stencil_val = 0U;
    for (uint32_t a = 0U; a < attachmentCount; a++) {
       if ((pAttachments[a].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0U &&
-          pAttachments[a].colorAttachment == 0U) {
+          pAttachments[a].colorAttachment == 0U &&
+          sub_cmd->color_formats[0] != VK_FORMAT_UNDEFINED) {
          color0_att = &pAttachments[a];
       }
+      if ((pAttachments[a].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0U &&
+          sub_cmd->has_depth_buffer) {
+         clear_depth = true;
+         clear_depth_val =
+            CLAMP(pAttachments[a].clearValue.depthStencil.depth, 0.0f, 1.0f);
+      }
+      if ((pAttachments[a].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0U &&
+          sub_cmd->has_stencil_buffer) {
+         clear_stencil = true;
+         clear_stencil_val = pAttachments[a].clearValue.depthStencil.stencil;
+      }
    }
-   if (!color0_att || sub_cmd->color_formats[0] == VK_FORMAT_UNDEFINED)
+   if (!color0_att && !clear_depth && !clear_stencil)
       return;
 
    uint32_t fs_usc[32];
-   const uint32_t fs_usc_dw = pvr_volcanic_build_bgnd_clear_usc(
-      sub_cmd->color_formats[0], color0_att->clearValue.color, fs_usc);
+   uint32_t fs_usc_dw;
+   uint32_t fs_temps;
+   if (color0_att) {
+      fs_usc_dw = pvr_volcanic_build_bgnd_clear_usc(
+         sub_cmd->color_formats[0], color0_att->clearValue.color, fs_usc);
+      fs_temps = MAX2(
+         2U,
+         DIV_ROUND_UP(
+            pvr_get_pbe_accum_format_size_in_bytes(sub_cmd->color_formats[0]),
+            4U));
+   } else {
+      fs_usc[0] = 0x8000031cU; /* CTRL.END fw=0 */
+      fs_usc[1] = 0U;
+      fs_usc[2] = 0U;
+      fs_usc[3] = 0U;
+      fs_usc_dw = 4U;
+      fs_temps = 0U;
+   }
    pvr_dev_addr_t fs_usc_addr = PVR_DEV_ADDR_INVALID;
    if (!pvr_volcanic_cmd_upload_usc(cmd_buffer,
                                     fs_usc,
@@ -10975,8 +11007,6 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
 
    const pvr_dev_addr_t fs_exec_off = PVR_DEV_ADDR(
       fs_usc_addr.addr - device->heaps.usc_heap->base_addr.addr);
-   const uint32_t fs_temps = MAX2(
-      2U, DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(sub_cmd->color_formats[0]), 4U));
    struct pvr_volcanic_compute_pds_prog fs_pds = { 0 };
    pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
                                   fs_exec_off,
@@ -11009,7 +11039,7 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       0U,
       0U,
       0U,
-      false,
+      !color0_att,
       ps_entry);
    pvr_dev_addr_t ps_entry_va = PVR_DEV_ADDR_INVALID;
    if (!pvr_volcanic_upload_pixel_shader_entry(cmd_buffer,
@@ -11021,10 +11051,11 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
 
 
    /* 2. Upload fullscreen clip-space triangle VBO + pass-through VS USC + VBO PDS. */
-   static const float fs_tri[12] = {
-      -1.0f, -1.0f, 0.0f, 1.0f,
-       3.0f, -1.0f, 0.0f, 1.0f,
-      -1.0f,  3.0f, 0.0f, 1.0f,
+   const float clear_z = clear_depth ? clear_depth_val : 0.0f;
+   const float fs_tri[12] = {
+      -1.0f, -1.0f, clear_z, 1.0f,
+       3.0f, -1.0f, clear_z, 1.0f,
+      -1.0f,  3.0f, clear_z, 1.0f,
    };
    pvr_dev_addr_t vbo_addr = PVR_DEV_ADDR_INVALID;
    if (!pvr_volcanic_cmd_upload(cmd_buffer, sizeof(fs_tri), 16U, fs_tri, &vbo_addr))
@@ -11062,13 +11093,12 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
                                     &vs_code_offset))
       return;
 
-   /* 3. Pack PPP state (opaque, no blend, no cull, full-fb viewport) + DCE draw. */
-   const bool stencil_enable =
-      (cmd_buffer->draw.framebuffer &&
-       cmd_buffer->draw.framebuffer->has_depth_stencil) ||
-      (cmd_buffer->render_sub_cmd &&
-       (cmd_buffer->render_sub_cmd->has_depth_buffer ||
-        cmd_buffer->render_sub_cmd->has_stencil_buffer));
+   /* 3. Pack PPP state + DCE draw. */
+   if (clear_depth)
+      sub_cmd->any_draw_writes_depth = true;
+   if (clear_stencil)
+      sub_cmd->any_draw_writes_stencil = true;
+
    bool has_clear_bbox = false;
    uint16_t clear_min_x = 0U, clear_min_y = 0U, clear_max_x = 0U, clear_max_y = 0U;
    for (uint32_t r = 0U; r < rectCount; r++) {
@@ -11095,20 +11125,30 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
                                           &rc_left, &rc_right,
                                           &rc_top, &rc_bottom);
 
-   const struct pvr_volcanic_ppp_single_vp_info ppp_info = {
+   const struct pvr_volcanic_ppp_state_info ppp_info = {
       .dce_scissor_active = true,
       .upass = 0U,
       .two_sided = false,
       .db_enable = false,
       .sc_enable = true,
-      .stencil_test_enable = stencil_enable,
+      .stencil_test_enable = clear_stencil,
       .objtype = VOLCANIC_TA_OBJTYPE_TRIANGLE,
-      .passtype = VOLCANIC_TA_PASSTYPE_OPAQUE,
-      .tag_write_disable = false,
-      .depth_write_disable = true,
+      .passtype = color0_att ? VOLCANIC_TA_PASSTYPE_OPAQUE
+                             : VOLCANIC_TA_PASSTYPE_TRANSLUCENT,
+      .tag_write_disable = !color0_att,
+      .depth_write_disable = !clear_depth,
       .depth_cmp_mode = VOLCANIC_TA_CMPMODE_ALWAYS,
       .point_line_width = 15U,
-      .stencil_ref = 0U,
+      .stencil_ref = clear_stencil ? (clear_stencil_val & 0xffU) : 0U,
+      .stencil_front = {
+         .cmp_mode = VOLCANIC_TA_CMPMODE_ALWAYS,
+         .sfail_op = VOLCANIC_TA_ISPB_STENCILOP_KEEP,
+         .dpfail_op = VOLCANIC_TA_ISPB_STENCILOP_KEEP,
+         .dppass_op = clear_stencil ? VOLCANIC_TA_ISPB_STENCILOP_REPLACE
+                                    : VOLCANIC_TA_ISPB_STENCILOP_KEEP,
+         .compare_mask = 0xffU,
+         .write_mask = clear_stencil ? 0xffU : 0U,
+      },
       .pds_data_addr = PVR_DEV_ADDR(0U),
       .shader_table_index = shader_table_index,
       .coeff_prog_present = false,
@@ -11118,19 +11158,19 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       .region_clip_right = rc_right,
       .region_clip_top = rc_top,
       .region_clip_bottom = rc_bottom,
-      .viewport_a = {
-         (float)fb_w * 0.5f,
-         (float)fb_w * 0.5f,
-         (float)fb_h * 0.5f,
-         (float)fb_h * 0.5f,
-         0.0f,
-         1.0f,
+      .viewport_count = 1U,
+      .viewports = {
+         {
+            (float)fb_w * 0.5f,
+            (float)fb_w * 0.5f,
+            (float)fb_h * 0.5f,
+            (float)fb_h * 0.5f,
+            0.0f,
+            1.0f,
+         },
       },
       .wclamp = 0x29e12e13U,
       .vtxsize = 4U,
-      .f32_linear = 0U,
-      .f32_flat = 0U,
-      .f32_npc = 0U,
       .psprite_size_pres = false,
       .rhw_pres = true,
       .winding_ccw = true,
@@ -11139,11 +11179,9 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_1,
       .cullmode = VOLCANIC_TA_CULLMODE_NO_CULLING,
    };
-   uint32_t ppp_words[23] = { 0 };
+   uint32_t ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS] = { 0 };
    const uint32_t ppp_count =
-      pvr_volcanic_pack_ppp_single_viewport_state(&ppp_info,
-                                                  ppp_words,
-                                                  ARRAY_SIZE(ppp_words));
+      pvr_volcanic_pack_ppp_state(&ppp_info, ppp_words, ARRAY_SIZE(ppp_words));
    pvr_dev_addr_t ppp_addr = PVR_DEV_ADDR_INVALID;
    if (!pvr_volcanic_cmd_upload(cmd_buffer,
                                 PVR_DW_TO_BYTES(ppp_count),
