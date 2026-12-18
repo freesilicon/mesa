@@ -1727,7 +1727,7 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
 
    unsigned set, binding;
    pco_unpack_desc(packed_desc, &set, &binding);
-   if (intr->intrinsic == nir_intrinsic_load_ubo &&
+   if (intr->intrinsic == pco_ubo_sh_load_op(common) &&
        tctx->shader->stage == MESA_SHADER_COMPUTE && !is_dynidx && !elem &&
        nir_src_is_const(intr->src[1]) && chans <= 16U) {
       const uint32_t byte_off = nir_src_as_uint(intr->src[1]);

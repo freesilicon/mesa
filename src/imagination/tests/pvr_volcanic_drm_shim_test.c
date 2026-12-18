@@ -19,6 +19,7 @@
 #include <vulkan/vulkan.h>
 
 #include "pvr_volcanic_xfb_shader.h"
+#include "vk_volcanic_compute_tiled_spv.h"
 #include "pvr_buffer.h"
 #include "pvr_descriptor_set.h"
 #include "pvr_image.h"
@@ -7953,6 +7954,7 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
    const VkDeviceCreateInfo dci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &exe_feat,
+      .pEnabledFeatures = &(VkPhysicalDeviceFeatures){ .robustBufferAccess = VK_TRUE },
       .queueCreateInfoCount = 1U,
       .pQueueCreateInfos = &qci,
       .enabledExtensionCount = ARRAY_SIZE(exts),
@@ -8099,6 +8101,139 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
    };
+
+   /* Read x and w from 18 UBOs. The dynamic binding must stay on the
+    * guarded path, and even a split on every span must fit the PDS program.
+    */
+   {
+      VkDescriptorSetLayoutBinding bindings[19];
+      for (unsigned i = 0; i < ARRAY_SIZE(bindings); i++) {
+         bindings[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i,
+            .descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
+                              i == 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC :
+                                       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         };
+      }
+      VkDescriptorSetLayout dsl;
+      const VkDescriptorSetLayoutCreateInfo dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = ARRAY_SIZE(bindings), .pBindings = bindings,
+      };
+      assert(p_vkCreateDescriptorSetLayout(device, &dsl_ci, NULL, &dsl) == VK_SUCCESS);
+      VkPipelineLayout pl;
+      const VkPipelineLayoutCreateInfo pl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1, .pSetLayouts = &dsl,
+      };
+      assert(p_vkCreatePipelineLayout(device, &pl_ci, NULL, &pl) == VK_SUCCESS);
+      VkShaderModule sm;
+      const VkShaderModuleCreateInfo sm_ci = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(volcanic_comp_ubo_partial_spans_spv),
+         .pCode = volcanic_comp_ubo_partial_spans_spv,
+      };
+      assert(p_vkCreateShaderModule(device, &sm_ci, NULL, &sm) == VK_SUCCESS);
+      VkPipeline pipe;
+      const VkComputePipelineCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main" },
+         .layout = pl,
+      };
+      assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, NULL, &pipe) == VK_SUCCESS);
+      const struct pvr_volcanic_pipeline *p = pvr_volcanic_pipeline_from_handle(pipe);
+      const unsigned spans = p->compute.ubo_sh_span_count;
+      const unsigned base = DIV_ROUND_UP(p->compute.usc_base_shareds, 64U);
+      const unsigned pool = DIV_ROUND_UP(p->compute.const_pool_count, 64U);
+      assert(spans == (PVR_VOLCANIC_MAX_DOUTD_BURSTS - base -
+                       DIV_ROUND_UP(PCO_VOLCANIC_MAX_CONST_POOL, 64U) - 1) / 2);
+      assert(base + 2 * spans + pool <= PVR_VOLCANIC_MAX_DOUTD_BURSTS);
+      for (unsigned i = 0; i < spans; i++) {
+         const pco_ubo_sh_span *sp = &p->compute.ubo_sh_spans[i];
+         assert(sp->binding > 1 && sp->dword_count == 4);
+         assert(sp->sh_start + sp->dword_count <= 512 - PCO_VOLCANIC_CONST_POOL_HEADROOM);
+      }
+
+      const VkDescriptorPoolSize sizes[] = {
+         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 },
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 },
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 17 },
+      };
+      const VkDescriptorPoolCreateInfo dp_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
+         .poolSizeCount = ARRAY_SIZE(sizes), .pPoolSizes = sizes,
+      };
+      VkDescriptorPool dp;
+      assert(p_vkCreateDescriptorPool(device, &dp_ci, NULL, &dp) == VK_SUCCESS);
+      const VkDescriptorSetAllocateInfo ai = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl,
+      };
+      VkDescriptorSet set;
+      assert(p_vkAllocateDescriptorSets(device, &ai, &set) == VK_SUCCESS);
+      const unsigned ranges[] = { 3, 6, 10, 14, 16 };
+      for (unsigned r = 0; r < ARRAY_SIZE(ranges); r++) {
+         const VkDescriptorBufferInfo ubo = { buf, 256, ranges[r] };
+         const VkDescriptorBufferInfo ssbo = { buf, 0, 64 };
+         VkWriteDescriptorSet writes[ARRAY_SIZE(bindings)];
+         for (unsigned i = 0; i < ARRAY_SIZE(writes); i++) {
+            writes[i] = (VkWriteDescriptorSet){
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = set, .dstBinding = i, .descriptorCount = 1,
+               .descriptorType = bindings[i].descriptorType,
+               .pBufferInfo = i ? &ubo : &ssbo,
+            };
+         }
+         p_vkUpdateDescriptorSets(device, ARRAY_SIZE(writes), writes, 0, NULL);
+         assert(p_vkBeginCommandBuffer(cmd, &cbbi) == VK_SUCCESS);
+         p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+         const uint32_t dyn = 4096 - 256 - 16;
+         p_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 1, &dyn);
+         /* The second dispatch reuses the code and uploads just the DMA data. */
+         p_vkCmdDispatch(cmd, 1, 1, 1);
+         p_vkCmdDispatch(cmd, 1, 1, 1);
+         assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+         const struct pvr_volcanic_cmd_buffer *cb = pvr_volcanic_cmd_buffer_from_handle(cmd);
+         const unsigned valid = ranges[r] / 4;
+         const unsigned bursts = base + spans * (valid && valid < 4 ? 2 : 1) + pool;
+         assert(cb->shared_load_code_offsets[bursts - 1]);
+         const struct pvr_suballoc_bo *bo = cb->shared_pds_upload.bo;
+         assert(bo && cb->shared_pds_upload.next_offset >= bursts * 16);
+         const uint32_t *dma = (const uint32_t *)((const uint8_t *)bo->bo->bo->map +
+            bo->offset + cb->shared_pds_upload.next_offset - bursts * 16);
+         const uint64_t sh_va = dma[0] | ((uint64_t)dma[1] << 32);
+         const struct pvr_suballoc_bo *regs = cb->shared_regs_upload.bo;
+         assert(regs && sh_va >= regs->dev_addr.addr &&
+                sh_va - regs->dev_addr.addr + p->compute.usc_shareds * 4 <= regs->size);
+         const uint32_t *sh = (const uint32_t *)((const uint8_t *)regs->bo->bo->map +
+            regs->offset + (sh_va - regs->dev_addr.addr));
+         dma += 4 * base;
+         for (unsigned i = 0; i < spans; i++) {
+            const unsigned start = p->compute.ubo_sh_spans[i].sh_start;
+            if (valid) {
+               assert((dma[0] | ((uint64_t)dma[1] << 32)) ==
+                      pvr_buffer_from_handle(buf)->dev_addr.addr + ubo.offset);
+               assert(((dma[2] >> 13) & 0x1fff) == start && (dma[2] & 0xfff) == valid);
+               dma += 4;
+            }
+            if (valid < 4) {
+               assert((dma[0] | ((uint64_t)dma[1] << 32)) == sh_va + (start + valid) * 4);
+               assert(((dma[2] >> 13) & 0x1fff) == start + valid && (dma[2] & 0xfff) == 4 - valid);
+               for (unsigned j = valid; j < 4; j++)
+                  assert(sh[start + j] == 0);
+               dma += 4;
+            }
+         }
+      }
+      p_vkDestroyDescriptorPool(device, dp, NULL);
+      p_vkDestroyPipeline(device, pipe, NULL);
+      p_vkDestroyShaderModule(device, sm, NULL);
+      p_vkDestroyPipelineLayout(device, pl, NULL);
+      p_vkDestroyDescriptorSetLayout(device, dsl, NULL);
+   }
 
    /* Case 1: 16-binding compute shader with >128 shareds, 0x7f7fffff, atomicMin, barrier. */
    {
