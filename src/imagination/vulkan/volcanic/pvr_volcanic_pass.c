@@ -586,6 +586,7 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
 
    pass->attachment_count = pCreateInfo->attachmentCount;
    pass->subpass_count = pCreateInfo->subpassCount;
+   pass->has_dependencies = pCreateInfo->dependencyCount != 0U;
    pass->max_samples = VK_SAMPLE_COUNT_1_BIT;
    pass->has_clear_load_op = false;
 

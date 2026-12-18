@@ -3153,16 +3153,17 @@ pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
 static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                              struct pvr_volcanic_cmd_buffer *recorded,
                                              struct pvr_volcanic_sub_cmd *source,
+                                             bool wait_for_args,
                                              uint32_t xfb_offsets[PVR_XFB_MAX_BUFFERS],
                                              bool *accepted_out)
 {
    struct pvr_device *device = queue->device;
-   if (queue->volcanic_wait_sync) {
+   if (wait_for_args) {
       VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
       if (result != VK_SUCCESS)
          return result;
+      pvr_volcanic_clear_geom_wait_sync(device, queue);
    }
-   pvr_volcanic_clear_geom_wait_sync(device, queue);
    struct pvr_volcanic_deferred_bo_batch *recorded_batch = NULL;
    VkResult batch_res =
       pvr_volcanic_alloc_cmd_bo_batch(device, recorded, &recorded_batch);
@@ -3173,6 +3174,18 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
    memcpy(work.xfb.offsets, xfb_offsets, sizeof(work.xfb.offsets));
    work.expand_queue = queue;
    work.expand_accepted = false;
+   /* The large host-side draw caches are scratch, not part of the recorded
+    * stream. An exclusively pending command buffer can lend their storage to
+    * each expansion. Never reuse entries: their GPU addresses belong to the
+    * previous pass. On generation wrap let the normal reset invalidate them.
+    */
+   const bool reuse_caches = !source->simultaneous_use &&
+                             recorded->cache_gen != UINT32_MAX;
+   work.cache_gen = 1U;
+   if (reuse_caches) {
+      work.cache_gen = ++recorded->cache_gen;
+      work.caches = recorded->caches;
+   }
    VkResult result = pvr_volcanic_expand_indirect_draws(&work, recorded, source);
    if (work.expand_accepted)
       *accepted_out = true;
@@ -3326,6 +3339,10 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
    pvr_volcanic_free_cmd_bo_batch(device, recorded_batch);
    if (deferred_rt)
       vk_free(&device->vk.alloc, deferred_rt);
+   if (reuse_caches) {
+      recorded->caches = work.caches;
+      work.caches = NULL;
+   }
    pvr_volcanic_cmd_buffer_reset_state(&work);
    return result;
 }
@@ -3597,10 +3614,24 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                       vk);
 
       uint32_t xfb_offsets[PVR_XFB_MAX_BUFFERS] = { 0 };
+      bool previous_plain_indirect = false;
       list_for_each_entry (struct pvr_volcanic_sub_cmd,
                            sub_cmd,
                            &cmd_buffer->sub_cmds,
                            link) {
+         /* Wait once before reading a run of independent argument buffers.
+          * A write consumed by DRAW_INDIRECT requires a dependency into
+          * geometry, not just fragment ordering. Keep the GPU fence chain
+          * intact between passes. Any intervening compute, copy, event or
+          * query, or an expansion with its own producers, ends the run.
+          */
+         const bool plain_indirect = sub_cmd->indirect_draws.size &&
+            !sub_cmd->serial_indirect && !sub_cmd->uses_barrier &&
+            !sub_cmd->gs_pre_compute_sub_cmd && !sub_cmd->pre_timestamp_ops.size &&
+            !sub_cmd->post_timestamp_ops.size && !sub_cmd->query_ops.size;
+         const bool wait_for_args = !previous_plain_indirect || !plain_indirect ||
+                                    sub_cmd->geom_wait_frag;
+         previous_plain_indirect = plain_indirect;
          if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
             if (sub_cmd->tess_resets.size) {
                /* Reset per-draw atomic/chunk headers before re-running Pass 1
@@ -3682,6 +3713,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                result = pvr_volcanic_submit_indirect(queue,
                                                      cmd_buffer,
                                                      sub_cmd,
+                                                     wait_for_args,
                                                      xfb_offsets,
                                                      &any_work_accepted);
                if (result != VK_SUCCESS)

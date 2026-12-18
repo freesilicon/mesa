@@ -630,8 +630,12 @@ pvr_volcanic_alloc_upload_aligned(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                   pvr_dev_addr_t *addr)
 {
    void *map = NULL;
+   /* An expansion lives for a single render pass rather than an entire
+    * command buffer. Pack small passes into the same backing BO.
+    */
+   const uint32_t chunk_size = cmd_buffer->expand_queue ? 4096U : 65536U;
    *addr = pvr_volcanic_alloc_arena_aligned(cmd_buffer, chunk, allocator,
-                                            65536U, size, alignment, &map);
+                                            chunk_size, size, alignment, &map);
    return map;
 }
 
@@ -10229,6 +10233,17 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
    return cmd->status == VK_SUCCESS ? sub : NULL;
 }
 
+/* A deferred draw can change state between two recorded draws, and vice
+ * versa. Delta packets are valid only within one uninterrupted run.
+ */
+static void invalidate_draw_packets(struct pvr_volcanic_sub_cmd *sub)
+{
+   sub->last_dce_sc_valid = false;
+   sub->last_ppp_valid = false;
+   sub->last_vs_sh_valid = false;
+   sub->last_vs_qws_valid = false;
+}
+
 static struct pvr_volcanic_indirect_draw *
 record_draw_op(struct pvr_volcanic_cmd_buffer *cmd, enum pvr_volcanic_draw_op op)
 {
@@ -10249,6 +10264,10 @@ record_draw_op(struct pvr_volcanic_cmd_buffer *cmd, enum pvr_volcanic_draw_op op
     * must finish before another draw reads its arguments on the CPU.
     */
    sub->has_xfb_writes |= cmd->xfb.active;
+   sub->serial_indirect |= op != PVR_VOLCANIC_DRAW_INDIRECT || cmd->xfb.active ||
+                           (cmd->render_pass && cmd->render_pass->has_dependencies) ||
+                           (cmd->draw.gfx_pipeline && cmd->draw.gfx_pipeline->graphics.has_gs);
+   invalidate_draw_packets(sub);
    struct pvr_volcanic_indirect_draw *draw =
       util_dynarray_grow(&sub->indirect_draws, struct pvr_volcanic_indirect_draw, 1);
    if (!draw) {
@@ -11224,6 +11243,47 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer, uint32_t indexC
    record_direct_draw(cmd, true, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 }
 
+/* A sequence of single draws from a CPU-visible argument array needs only
+ * one state snapshot and one map. Never extend a staging copy over gaps,
+ * or change the DrawIndex seen by a shader. For a single record Vulkan
+ * ignores stride, so infer the spacing from the first two offsets.
+ */
+static bool try_append_indirect(struct pvr_volcanic_cmd_buffer *cmd,
+                                struct pvr_buffer *buffer,
+                                VkDeviceSize offset,
+                                bool indexed)
+{
+   struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+   const struct pvr_volcanic_pipeline *pipe = cmd->draw.gfx_pipeline;
+   if (cmd->status != VK_SUCCESS || !sub || !sub->indirect_draws.size ||
+       sub->has_xfb_writes || sub->uses_barrier || cmd->xfb.active ||
+       cmd->push_set_gfx.bound || !pipe || pipe->graphics.is_tess ||
+       pipe->graphics.has_gs || pipe->graphics.vertex_pds_info.has_draw_id ||
+       !buffer || !buffer->vma || !buffer->vma->bo || !buffer->vma->bo->cpu_accessible)
+      return false;
+
+   struct pvr_volcanic_indirect_draw *prev =
+      util_dynarray_top_ptr(&sub->indirect_draws, struct pvr_volcanic_indirect_draw);
+   if (prev->op != PVR_VOLCANIC_DRAW_INDIRECT || prev->has_count_buffer ||
+       prev->buffer != buffer || prev->indexed != indexed || prev->count == UINT32_MAX ||
+       prev->stream_offset != sub->control_stream.deferred_cs_mem.size ||
+       offset <= prev->offset)
+      return false;
+
+   const VkDeviceSize distance = offset - prev->offset;
+   const VkDeviceSize stride = prev->count == 1 ? distance : prev->stride;
+   const size_t size = indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                               : sizeof(VkDrawIndirectCommand);
+   if (stride < size || stride > UINT32_MAX || distance != stride * prev->count ||
+       memcmp(&prev->state, &cmd->draw, sizeof(prev->state)) ||
+       memcmp(&prev->dynamic, &cmd->vk.dynamic_graphics_state, sizeof(prev->dynamic)))
+      return false;
+
+   prev->stride = stride;
+   prev->count++;
+   return true;
+}
+
 static void pvr_volcanic_record_indirect(VkCommandBuffer commandBuffer,
                                          VkBuffer buffer, VkDeviceSize offset,
                                          VkBuffer countBuffer, VkDeviceSize countOffset,
@@ -11232,6 +11292,9 @@ static void pvr_volcanic_record_indirect(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd, commandBuffer);
    if (!count)
+      return;
+   if (count == 1 && !has_count_buffer &&
+       try_append_indirect(cmd, pvr_buffer_from_handle(buffer), offset, indexed))
       return;
    const bool is_tess =
       cmd->draw.gfx_pipeline && cmd->draw.gfx_pipeline->graphics.is_tess;
@@ -12055,9 +12118,16 @@ VkResult pvr_volcanic_expand_indirect_draws(
    if (sub->rt_dataset)
       p_atomic_inc(&sub->rt_dataset->ref_count);
 
+   /* Dynamic rendering has no framebuffer. The draw path consults this
+    * pass for depth/stencil attachment presence when building PPP state.
+    */
+   work->render_sub_cmd = sub;
+   invalidate_draw_packets(sub);
    uint32_t cursor = 0;
    const struct util_dynarray *packets = &source->control_stream.deferred_cs_mem;
    util_dynarray_foreach(&source->indirect_draws, struct pvr_volcanic_indirect_draw, draw) {
+      if (cursor != draw->stream_offset)
+         invalidate_draw_packets(sub);
       VkResult result = pvr_volcanic_copy_draw_packets(&sub->control_stream, packets,
                                                        cursor, draw->stream_offset);
       if (result != VK_SUCCESS)
@@ -12460,10 +12530,7 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       pvr_csb_clear_relocation_mark(&sub_cmd->control_stream);
 
       sub_cmd->scissor_emit_count++;
-      sub_cmd->last_dce_sc_valid = false;
-      sub_cmd->last_ppp_valid = false;
-      sub_cmd->last_vs_sh_valid = false;
-      sub_cmd->last_vs_qws_valid = false;
+      invalidate_draw_packets(sub_cmd);
       sub_cmd->ppp_state_count++;
       sub_cmd->draw_count++;
    }
