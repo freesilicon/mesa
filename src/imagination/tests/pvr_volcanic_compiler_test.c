@@ -208,6 +208,84 @@ static pco_shader *compile_compute_end_to_end(pco_ctx *ctx,
    return shader;
 }
 
+static void test_fsqrt(pco_ctx *volcanic_ctx, pco_ctx *rogue_ctx)
+{
+   enum { ROGUE, EXACT, ABS_SRC, NEG_SRC, NEG_RESULT, SAT_RESULT };
+   for (unsigned mode = ROGUE; mode <= SAT_RESULT; mode++) {
+      pco_ctx *ctx = mode == ROGUE ? rogue_ctx : volcanic_ctx;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "fsqrt");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 1;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *addr = nir_imm_ivec2(&b, 0x10000, 0);
+      nir_def *x = nir_load_global_2x32(&b, 1, 32, addr, .align_mul = 4);
+      if (mode == ABS_SRC)
+         x = nir_fabs(&b, x);
+      if (mode == NEG_SRC)
+         x = nir_fneg(&b, x);
+      if (mode == EXACT)
+         b.fp_math_ctrl = nir_fp_exact;
+      nir_def *y = nir_fsqrt(&b, x);
+      if (mode == NEG_RESULT)
+         y = nir_fneg(&b, y);
+      if (mode == SAT_RESULT)
+         y = nir_fsat(&b, y);
+      nir_intrinsic_instr *store =
+         nir_store_global_2x32(&b, y, addr, .write_mask = 1, .align_mul = 4);
+
+      if (mode == ROGUE) {
+         nir_opt_algebraic(b.shader);
+         nir_alu_instr *rcp = nir_def_as_alu(store->src[0].ssa);
+         assert(rcp->op == nir_op_frcp);
+         assert(nir_def_as_alu(rcp->src[0].src.ssa)->op == nir_op_frsq);
+         ralloc_free(b.shader);
+         continue;
+      }
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *w = pco_shader_binary_data(shader);
+      unsigned dw = pco_shader_binary_size(shader) / sizeof(*w);
+      unsigned roots = 0;
+      bool neg = false, sat = false;
+      for (unsigned off = 0; off < dw;) {
+         unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+         assert(len && len <= dw - off);
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
+         if (fam == PCO_VOLCANIC_FAM_AF32) {
+            struct pco_volcanic_af32 a;
+            assert(pco_volcanic_decode_af32(w + off, len, &a, NULL));
+            assert(a.op == PCO_VOLCANIC_AF32_FSQRT);
+            assert(w[off] & BITFIELD_BIT(25)); /* AF32 op 2: raw selector 4. */
+            assert(!a.src_f16 && a.dst_fmt == PCO_VOLCANIC_AF32_DST_F32);
+            assert(a.sf == PCO_VOLCANIC_SF_1 && a.fence_set == 1);
+            assert(a.src_abs == (mode == ABS_SRC));
+            assert(a.src_neg == (mode == NEG_SRC));
+            roots++;
+         } else if (fam == PCO_VOLCANIC_FAM_FOP) {
+            struct pco_volcanic_fop f;
+            assert(pco_volcanic_decode_fop(w + off, len, &f, NULL));
+            sat |= f.sat;
+         } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+            struct pco_volcanic_bit bit;
+            assert(pco_volcanic_decode_bit(w + off, len, &bit, NULL));
+            /* Standalone fneg XORs the sign bit (SC14). */
+            neg |= bit.lut == 0x6666 && bit.src1.bank == PCO_VOLCANIC_BANK_SC &&
+                   bit.src1.index == 14;
+         }
+         off += len;
+      }
+      assert(roots == 1);
+      assert(neg == (mode == NEG_RESULT));
+      assert(sat == (mode == SAT_RESULT));
+      ralloc_free(b.shader);
+   }
+}
+
 static void test_target_metadata(const struct pvr_device_info *rogue_info,
                                  const struct pvr_device_info *volcanic_info,
                                  const struct pvr_device_runtime_info *rt_info)
@@ -13037,6 +13115,7 @@ int main(void)
    test_volcanic_128wide_vote_and_reductions(volcanic_ctx);
    test_forward_lane_loads(volcanic_ctx);
    test_shared_reductions(volcanic_ctx);
+   test_fsqrt(volcanic_ctx, rogue_ctx);
    test_volcanic_barriers(volcanic_ctx, rogue_ctx);
    test_volcanic_shared_io_to_global(volcanic_ctx, rogue_ctx);
    test_volcanic_halfword_ssbo_burst(volcanic_ctx);

@@ -578,6 +578,9 @@ O_CONTINUE = pseudo_op('continue', [OM_EXEC_CND])
 
 O_VOTE = pseudo_op('vote', [OM_EXEC_CND, OM_VOTE_OP], 1, 1)
 
+# Volcanic AF32 FSQRT takes source modifiers only; keep result saturation separate.
+O_FSQRT = pseudo_op('fsqrt', OM_ALU, 1, 1, [], [[RM_ABS, RM_NEG]])
+
 # Volcanic native AF32 trigonometric ops (no abs/neg src mods per BRN73233).
 O_FSIN = pseudo_op('fsin', OM_ALU, 1, 1)
 O_FCOS = pseudo_op('fcos', OM_ALU, 1, 1)

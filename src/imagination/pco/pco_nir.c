@@ -145,6 +145,7 @@ void pco_setup_nir_options(
       out_nir_options->lower_mul_high = true;
       out_nir_options->lower_mul_high16 = true;
       out_nir_options->lower_fceil = true;
+      out_nir_options->lower_fsqrt = false;
       out_nir_options->lower_fsign = true;
       out_nir_options->lower_isign = true;
       out_nir_options->lower_uadd_sat = true;

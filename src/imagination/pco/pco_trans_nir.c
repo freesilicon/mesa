@@ -5055,6 +5055,11 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       instr = pco_frsq(&tctx->b, dest, src[0]);
       break;
 
+   case nir_op_fsqrt:
+      assert(volcanic && alu->def.bit_size == 32);
+      instr = pco_fsqrt(&tctx->b, dest, src[0]);
+      break;
+
    case nir_op_fexp2:
       instr = pco_fexp(&tctx->b, dest, src[0]);
       break;

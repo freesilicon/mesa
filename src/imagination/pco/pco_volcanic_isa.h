@@ -256,6 +256,7 @@ struct pco_volcanic_fop {
 enum pco_volcanic_af32_op {
    PCO_VOLCANIC_AF32_FRCP = 0,
    PCO_VOLCANIC_AF32_FRSQ = 1,
+   PCO_VOLCANIC_AF32_FSQRT = 2,
    PCO_VOLCANIC_AF32_FLOG = 3,
    PCO_VOLCANIC_AF32_FEXP = 5,
    PCO_VOLCANIC_AF32_FSIN = 8,
