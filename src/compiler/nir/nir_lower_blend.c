@@ -954,10 +954,6 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
    if (src->bit_size == 16) {
       bconst = nir_f2f16(b, bconst);
       src1 = nir_f2f16(b, src1);
-   } else if (src->bit_size == 32 && rt->fp16_inputs) {
-      src = round_to_fp16(b, src);
-      src1 = round_to_fp16(b, src1);
-      bconst = round_to_fp16(b, bconst);
    }
 
    /* The input colours need to be clamped to the format. Contrary to the
@@ -969,6 +965,13 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
 
    if (src1)
       src1 = nir_fsat_to_format(b, src1, rt->format);
+
+   const bool fp16_inputs = src->bit_size == 32 && rt->fp16_inputs;
+   if (fp16_inputs) {
+      src = round_to_fp16(b, src);
+      src1 = round_to_fp16(b, src1);
+      bconst = round_to_fp16(b, bconst);
+   }
 
    /* DST_ALPHA reads back 1.0 if there is no alpha channel */
    const struct util_format_description *desc =
@@ -994,8 +997,7 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
       nir_def *pdst = nir_channel(b, dst, c);
 
       if (nir_blend_factored(chan.func)) {
-         bool fp16 = src->bit_size == 32 && rt->fp16_inputs &&
-                     (rt->fp16_products & BITFIELD_BIT(c));
+         bool fp16 = fp16_inputs && (rt->fp16_products & BITFIELD_BIT(c));
          psrc = nir_blend_factor(b, psrc, src, src1, dst, bconst, c,
                                  chan.src_factor, fp16);
          pdst = nir_blend_factor(b, pdst, src, src1, dst, bconst, c,

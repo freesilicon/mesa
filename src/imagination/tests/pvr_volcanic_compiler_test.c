@@ -6291,11 +6291,14 @@ static void test_volcanic_half_blend(pco_ctx *ctx)
     * from just rounding the result. With 0.8125, the products matter too.
     */
    const struct {
+      enum pipe_format format;
       float dst;
       uint16_t expected[2]; /* First half of each packed word. */
    } cases[] = {
-      { 0.0f, { 0x211e, 0x211e } },
-      { 0.8125f, { 0x39ed, 0x39ee } },
+      { PIPE_FORMAT_R16G16B16A16_FLOAT, 0.0f, { 0x211e, 0x211e } },
+      { PIPE_FORMAT_R16G16B16A16_FLOAT, 0.8125f, { 0x39ed, 0x39ee } },
+      { PIPE_FORMAT_R8G8B8A8_SRGB, 0.8125f, { 0x39ed, 0x39ee } },
+      { PIPE_FORMAT_B8G8R8A8_SRGB, 0.8125f, { 0x39ed, 0x39ee } },
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
@@ -6309,9 +6312,9 @@ static void test_volcanic_half_blend(pco_ctx *ctx)
 
       pco_data data = { 0 };
       data.fs.z_replicate = ~0u;
-      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R16G16B16A16_FLOAT;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = cases[i].format;
       data.fs.blend_opts.rt[0] = (nir_lower_blend_rt){
-         .format = PIPE_FORMAT_R16G16B16A16_FLOAT,
+         .format = cases[i].format,
          .colormask = 0xf,
          .rgb = { PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA,
                   PIPE_BLENDFACTOR_INV_SRC_ALPHA },

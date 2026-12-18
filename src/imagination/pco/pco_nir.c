@@ -2317,7 +2317,12 @@ static void volcanic_blend_precision(nir_lower_blend_options *opts)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(opts->rt); ++i) {
       nir_lower_blend_rt *rt = &opts->rt[i];
-      if (rt->format != PIPE_FORMAT_R16G16B16A16_FLOAT)
+      /* sRGB also uses a linear RGBA16F tile until PBE emit. Ordinary
+       * RGBA8/BGRA8 UNORM instead read and write packed bytes.
+       */
+      if (rt->format != PIPE_FORMAT_R16G16B16A16_FLOAT &&
+          rt->format != PIPE_FORMAT_R8G8B8A8_SRGB &&
+          rt->format != PIPE_FORMAT_B8G8R8A8_SRGB)
          continue;
 
       /* Model the two half lanes in each output word. Complete RG and BA
