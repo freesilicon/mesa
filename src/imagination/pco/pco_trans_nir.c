@@ -1717,6 +1717,36 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
 
    unsigned set, binding;
    pco_unpack_desc(packed_desc, &set, &binding);
+   if (intr->intrinsic == nir_intrinsic_load_ubo &&
+       tctx->shader->stage == MESA_SHADER_COMPUTE && !is_dynidx && !elem &&
+       nir_src_is_const(intr->src[1]) && chans <= 16U) {
+      const uint32_t byte_off = nir_src_as_uint(intr->src[1]);
+      if ((byte_off & 3U) == 0U) {
+         const uint32_t dw_off = byte_off >> 2;
+         const pco_cs_data *cs = &tctx->shader->data.cs;
+         for (unsigned i = 0; i < cs->ubo_sh_span_count; i++) {
+            const pco_ubo_sh_span *sp = &cs->ubo_sh_spans[i];
+            if (sp->set == set && sp->binding == binding &&
+                dw_off >= sp->ubo_dword_offset &&
+                dw_off + chans <= sp->ubo_dword_offset + sp->dword_count) {
+               const unsigned sh_base =
+                  sp->sh_start + (dw_off - sp->ubo_dword_offset);
+               if (chans == 1U) {
+                  return pco_mov(&tctx->b, dest,
+                                 pco_ref_hwreg(sh_base, PCO_REG_CLASS_SHARED));
+               }
+               pco_ref comps[16];
+               for (unsigned c = 0; c < chans; c++) {
+                  comps[c] = pco_ref_new_ssa32(tctx->func);
+                  pco_mov(&tctx->b, comps[c],
+                          pco_ref_hwreg(sh_base + c, PCO_REG_CLASS_SHARED));
+               }
+               return pco_vec(&tctx->b, dest, chans, comps);
+            }
+         }
+      }
+   }
+
    if (is_in_memory_binding(common, set, binding, false)) {
       const pco_binding_data *bdata = &common->desc_sets[set].bindings[binding];
       pco_ref addr_comps[2];

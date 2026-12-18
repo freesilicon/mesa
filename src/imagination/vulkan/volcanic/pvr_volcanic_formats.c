@@ -195,16 +195,29 @@ uint32_t PVR_PER_ARCH(get_pbe_packmode)(VkFormat format)
    return pvr_volcanic_format_table[pf].pbe_packmode;
 }
 
-uint32_t PVR_PER_ARCH(get_tex_format)(VkFormat vk_format)
+uint32_t PVR_PER_ARCH(get_tex_format_aspect)(VkFormat vk_format,
+                                             VkImageAspectFlags aspect_mask)
 {
    const enum pipe_format pformat = vk_format_to_pipe_format(vk_format);
 
    if (pformat < ARRAY_SIZE(pvr_volcanic_format_table) &&
        pvr_volcanic_format_table[pformat].bind != 0) {
-      return pvr_volcanic_format_table[pformat].tex_format;
+      const struct pvr_format *fmt = &pvr_volcanic_format_table[pformat];
+
+      if (aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT)
+         return fmt->depth_tex_format;
+      if (aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT)
+         return fmt->stencil_tex_format;
+
+      return fmt->tex_format;
    }
 
    return VOLCANIC_TEXSTATE_FORMAT_INVALID;
+}
+
+uint32_t PVR_PER_ARCH(get_tex_format)(VkFormat vk_format)
+{
+   return PVR_PER_ARCH(get_tex_format_aspect)(vk_format, VK_IMAGE_ASPECT_NONE);
 }
 
 unsigned pvr_volcanic_image_stride_align(VkFormat vk_format)

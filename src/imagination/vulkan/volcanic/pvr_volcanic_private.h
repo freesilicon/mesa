@@ -120,6 +120,7 @@ struct pvr_volcanic_pipeline {
          uint32_t usc_vtxins;
          uint32_t usc_coeffs;
          uint32_t usc_shareds;
+         uint32_t usc_base_shareds;
          uint32_t entry_offset;
          bool has_workgroup_id;
          bool global_shmem;
@@ -137,6 +138,8 @@ struct pvr_volcanic_pipeline {
          pco_range point_sampler;
          pco_range push_consts_range;
          pco_range num_workgroups_range;
+         uint32_t ubo_sh_span_count;
+         pco_ubo_sh_span ubo_sh_spans[PCO_VOLCANIC_MAX_UBO_SH_SPANS];
          uint32_t const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
          uint32_t const_pool_count;
          uint32_t const_pool_sh_start;
@@ -678,6 +681,9 @@ struct pvr_volcanic_shmem_patch {
    uint32_t sh_start;
    uint32_t sh_dwords;
    uint32_t doutd_chunk_limit;
+   uint64_t orig_sh_addr;
+   const uint32_t *pds_data_ptr;
+   uint32_t burst_count;
    struct pvr_bo *csb_bo;
    uint32_t csb_kernel_dword_off;
    uint32_t sd_type;
@@ -688,6 +694,9 @@ struct pvr_volcanic_tess_reset {
    struct pvr_bo *draw_cmd_bo;
    uint32_t patch_count;
 };
+
+#define PVR_VOLCANIC_EOT_USC_MAX_DW 1024U
+#define PVR_VOLCANIC_BGND_USC_MAX_DW 2048U
 
 struct pvr_volcanic_sub_cmd {
    struct list_head link;
@@ -787,9 +796,9 @@ struct pvr_volcanic_sub_cmd {
    uint32_t usc_clear_register[8];
    uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
-   uint32_t eot_usc_words[512];
+   uint32_t eot_usc_words[PVR_VOLCANIC_EOT_USC_MAX_DW];
    uint32_t eot_usc_dwords;
-   uint32_t bgnd_usc_words[512];
+   uint32_t bgnd_usc_words[PVR_VOLCANIC_BGND_USC_MAX_DW];
    uint32_t bgnd_usc_dwords;
    pvr_dev_addr_t bgnd_tex_state_addr;
    uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
@@ -993,6 +1002,8 @@ struct pvr_volcanic_cmd_draw_caches {
    uint32_t vbo_pds_cache_next;
 };
 
+#define PVR_VOLCANIC_MAX_DOUTD_BURSTS 32U
+
 struct pvr_volcanic_cmd_buffer {
    struct vk_command_buffer vk;
    struct pvr_device *device;
@@ -1021,8 +1032,8 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_upload_chunk general_uncached_upload;
    struct pvr_volcanic_upload_chunk tex_state_upload;
    struct pvr_volcanic_upload_chunk vdm_dce_upload;
-   /* Immutable shared-load PDS code for one or two DOUTD packets. */
-   uint32_t shared_load_code_offsets[2];
+   /* Immutable shared-load PDS code for up to 32 DOUTD packets. */
+   uint32_t shared_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
    const struct pvr_volcanic_pipeline *last_recorded_gfx_pipeline;
 
    struct pvr_volcanic_sub_cmd *current_sub_cmd;

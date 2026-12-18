@@ -193,8 +193,9 @@ bool pco_const_imms(pco_shader *shader)
             continue;
 
          uint32_t value = pco_ref_get_imm(instr->src[0]);
-         const struct const_reg_def *const_reg_def = constreg_lookup(value);
-         int sc = volcanic && !const_reg_def ? pco_volcanic_sc_lookup(value) : -1;
+         const struct const_reg_def *const_reg_def =
+            volcanic ? NULL : constreg_lookup(value);
+         int sc = volcanic ? pco_volcanic_sc_lookup(value) : -1;
          if (!const_reg_def && sc < 0)
             continue;
 

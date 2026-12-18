@@ -1083,8 +1083,9 @@ pvr_volcanic_clone_shmem_sub_cmd(struct pvr_device *device,
                           patch) {
       const uint64_t sh_bytes =
          ALIGN_POT((uint64_t)patch->sh_dwords * sizeof(uint32_t), 16ULL);
-      const uint64_t chunks =
-         DIV_ROUND_UP(patch->sh_dwords, MAX2(patch->doutd_chunk_limit, 1U));
+      const uint64_t chunks = patch->burst_count
+         ? (uint64_t)patch->burst_count
+         : DIV_ROUND_UP(patch->sh_dwords, MAX2(patch->doutd_chunk_limit, 1U));
       const uint64_t pds_data_bytes = chunks * 16ULL;
       const uint64_t pds_code_bytes =
          ALIGN_POT((chunks + 1ULL) * sizeof(uint32_t), 16ULL);
@@ -1160,7 +1161,9 @@ pvr_volcanic_clone_shmem_sub_cmd(struct pvr_device *device,
 
       uint32_t *pds_dw = (uint32_t *)(pds_base + pds_byte_off);
       const uint32_t limit = MAX2(patch->doutd_chunk_limit, 1U);
-      const uint32_t chunks = DIV_ROUND_UP(patch->sh_dwords, limit);
+      const uint32_t chunks = patch->burst_count
+         ? patch->burst_count
+         : DIV_ROUND_UP(patch->sh_dwords, limit);
       const uint64_t data_bytes = (uint64_t)chunks * 16ULL;
       const uint64_t code_bytes =
          ALIGN_POT(((uint64_t)chunks + 1ULL) * sizeof(uint32_t), 16ULL);
@@ -1168,26 +1171,50 @@ pvr_volcanic_clone_shmem_sub_cmd(struct pvr_device *device,
       memset(code_dw, 0, code_bytes);
 
       uint32_t chunk_idx = 0U;
-      for (uint32_t off = 0U; off < patch->sh_dwords; off += limit, chunk_idx++) {
-         const uint32_t chunk_dw = MIN2(limit, patch->sh_dwords - off);
-         const bool is_last = (off + chunk_dw >= patch->sh_dwords);
-         const pvr_dev_addr_t chunk_addr =
-            PVR_DEV_ADDR_OFFSET(sh_dst_va, (uint64_t)off * sizeof(uint32_t));
-         uint64_t doutd_src0 = 0U;
-         uint32_t doutd_src1 = 0U;
-         pvr_volcanic_pack_pds_doutd_dma(off,
-                                         chunk_dw,
-                                         chunk_addr,
-                                         VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
-                                         is_last,
-                                         &doutd_src0,
-                                         &doutd_src1);
-         pds_dw[chunk_idx * 4U + 0U] = (uint32_t)(doutd_src0 & 0xffffffffULL);
-         pds_dw[chunk_idx * 4U + 1U] = (uint32_t)(doutd_src0 >> 32);
-         pds_dw[chunk_idx * 4U + 2U] = doutd_src1;
-         pds_dw[chunk_idx * 4U + 3U] = 0U;
-         code_dw[chunk_idx] = pvr_volcanic_pack_pds_inst_doutd(
-            false, is_last, chunk_idx * 2U, chunk_idx * 4U + 2U);
+      if (patch->burst_count && patch->pds_data_ptr) {
+         memcpy(pds_dw, patch->pds_data_ptr, (size_t)chunks * 16ULL);
+         const uint64_t orig_lo = patch->orig_sh_addr;
+         const uint64_t orig_hi =
+            orig_lo + (uint64_t)patch->sh_dwords * sizeof(uint32_t);
+         const uint64_t addr_mask = (UINT64_C(1) << 48) - 1U;
+         for (; chunk_idx < chunks; chunk_idx++) {
+            const uint64_t raw =
+               (uint64_t)pds_dw[chunk_idx * 4U + 0U] |
+               ((uint64_t)pds_dw[chunk_idx * 4U + 1U] << 32);
+            const uint64_t sbase = raw & addr_mask;
+            if (sbase >= orig_lo && sbase < orig_hi) {
+               const uint64_t new_sbase =
+                  (sh_dst_va.addr + (sbase - orig_lo)) & addr_mask;
+               const uint64_t patched = (raw & ~addr_mask) | new_sbase;
+               pds_dw[chunk_idx * 4U + 0U] = (uint32_t)(patched & 0xffffffffULL);
+               pds_dw[chunk_idx * 4U + 1U] = (uint32_t)(patched >> 32);
+            }
+            const bool is_last = (chunk_idx + 1U == chunks);
+            code_dw[chunk_idx] = pvr_volcanic_pack_pds_inst_doutd(
+               false, is_last, chunk_idx * 2U, chunk_idx * 4U + 2U);
+         }
+      } else {
+         for (uint32_t off = 0U; off < patch->sh_dwords; off += limit, chunk_idx++) {
+            const uint32_t chunk_dw = MIN2(limit, patch->sh_dwords - off);
+            const bool is_last = (off + chunk_dw >= patch->sh_dwords);
+            const pvr_dev_addr_t chunk_addr =
+               PVR_DEV_ADDR_OFFSET(sh_dst_va, (uint64_t)off * sizeof(uint32_t));
+            uint64_t doutd_src0 = 0U;
+            uint32_t doutd_src1 = 0U;
+            pvr_volcanic_pack_pds_doutd_dma(off,
+                                            chunk_dw,
+                                            chunk_addr,
+                                            VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+                                            is_last,
+                                            &doutd_src0,
+                                            &doutd_src1);
+            pds_dw[chunk_idx * 4U + 0U] = (uint32_t)(doutd_src0 & 0xffffffffULL);
+            pds_dw[chunk_idx * 4U + 1U] = (uint32_t)(doutd_src0 >> 32);
+            pds_dw[chunk_idx * 4U + 2U] = doutd_src1;
+            pds_dw[chunk_idx * 4U + 3U] = 0U;
+            code_dw[chunk_idx] = pvr_volcanic_pack_pds_inst_doutd(
+               false, is_last, chunk_idx * 2U, chunk_idx * 4U + 2U);
+         }
       }
       code_dw[chunk_idx] = pvr_volcanic_pack_pds_inst_halt(false);
 
@@ -2251,7 +2278,14 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          (enable_bg_tag ? 0x200U : 0U) |
          (sub_cmd->zls_has_stencil ? 0x100U : 0U) |
          (sub_cmd->stencil_clear ? (sub_cmd->ds_clear_value.stencil & 0xffU) : 0U),
-      .isp_aa = 0U,
+      .isp_aa = pvr_volcanic_pack_cr_isp_aa(
+         sub_cmd->samples == VK_SAMPLE_COUNT_8_BIT
+            ? VOLCANIC_CR_ISP_AA_MODE_8X
+            : (sub_cmd->samples == VK_SAMPLE_COUNT_4_BIT
+                  ? VOLCANIC_CR_ISP_AA_MODE_4X
+                  : (sub_cmd->samples == VK_SAMPLE_COUNT_2_BIT
+                        ? VOLCANIC_CR_ISP_AA_MODE_2X
+                        : VOLCANIC_CR_ISP_AA_MODE_1X))),
       .isp_xtp_pipe_enable = sub_cmd->isp_xtp_pipe_enable,
       .isp_ctl = sub_cmd->isp_ctl,
       .event_pixel_pds_info = (1U << 9) | 1U, /* usc_sr_size=1, const_size=1 */

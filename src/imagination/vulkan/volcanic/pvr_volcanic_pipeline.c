@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          5U
+#define PVR_VOLCANIC_CACHE_VERSION          6U
 
 struct pvr_volcanic_gfx_cache_header {
    uint32_t magic;
@@ -169,6 +169,9 @@ struct pvr_volcanic_cs_cache_header {
    pco_range point_sampler;
    pco_range push_consts_range;
    pco_range num_workgroups_range;
+   uint32_t usc_base_shareds;
+   uint32_t ubo_sh_span_count;
+   pco_ubo_sh_span ubo_sh_spans[PCO_VOLCANIC_MAX_UBO_SH_SPANS];
    uint32_t const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
    uint32_t const_pool_count;
    uint32_t const_pool_sh_start;
@@ -1677,6 +1680,178 @@ static uint32_t pvr_volcanic_count_nir_instrs(const nir_shader *nir)
    return count;
 }
 
+struct pvr_ubo_sh_cand {
+   uint16_t set;
+   uint16_t binding;
+   uint16_t start_dw;
+   uint16_t end_dw;
+   uint32_t weight;
+};
+
+static int cmp_ubo_sh_cand_pos(const void *a, const void *b)
+{
+   const struct pvr_ubo_sh_cand *ca = a;
+   const struct pvr_ubo_sh_cand *cb = b;
+   if (ca->set != cb->set)
+      return (int)ca->set - (int)cb->set;
+   if (ca->binding != cb->binding)
+      return (int)ca->binding - (int)cb->binding;
+   if (ca->start_dw != cb->start_dw)
+      return (int)ca->start_dw - (int)cb->start_dw;
+   return (int)ca->end_dw - (int)cb->end_dw;
+}
+
+static int cmp_ubo_sh_cand_score(const void *a, const void *b)
+{
+   const struct pvr_ubo_sh_cand *ca = a;
+   const struct pvr_ubo_sh_cand *cb = b;
+   const uint64_t dw_a = MAX2(ca->end_dw - ca->start_dw, 1U);
+   const uint64_t dw_b = MAX2(cb->end_dw - cb->start_dw, 1U);
+   const uint64_t sa = (uint64_t)ca->weight * dw_b;
+   const uint64_t sb = (uint64_t)cb->weight * dw_a;
+   if (sa != sb)
+      return sa > sb ? -1 : 1;
+   if (ca->weight != cb->weight)
+      return ca->weight > cb->weight ? -1 : 1;
+   return cmp_ubo_sh_cand_pos(a, b);
+}
+
+static void pvr_volcanic_setup_compute_ubo_sh_spans(
+   pco_data *data,
+   nir_shader *nir,
+   struct vk_pipeline_layout *layout)
+{
+   data->cs.usc_base_shareds = data->common.shareds;
+   data->cs.ubo_sh_span_count = 0U;
+
+   if (!layout || data->common.robust_buffer_access)
+      return;
+
+   const unsigned max_ubo_sh_end = 480U;
+   if (data->common.shareds >= max_ubo_sh_end)
+      return;
+
+   /* Worst-case runtime DOUTD bursts: base SH chunks + up to 2 bursts per
+    * promoted UBO span (in-range UBO DMA + zero-filled tail) + worst-case
+    * const_pool chunks (+1 slack if spill/gs_params crosses a 64-dword step).
+    */
+   const unsigned base_bursts = DIV_ROUND_UP(MAX2(data->common.shareds, 8U), 64U);
+   const unsigned const_pool_bursts =
+      DIV_ROUND_UP(PCO_VOLCANIC_MAX_CONST_POOL, 64U);
+   const unsigned reserved_bursts = base_bursts + const_pool_bursts + 1U;
+   if (reserved_bursts + 2U > PVR_VOLCANIC_MAX_DOUTD_BURSTS)
+      return;
+   const unsigned max_spans =
+      MIN2(PCO_VOLCANIC_MAX_UBO_SH_SPANS,
+           (PVR_VOLCANIC_MAX_DOUTD_BURSTS - reserved_bursts) / 2U);
+
+   struct pvr_ubo_sh_cand cands[512];
+   unsigned cand_count = 0U;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         unsigned weight = 1U;
+         for (nir_cf_node *n = block->cf_node.parent; n != NULL; n = n->parent) {
+            if (n->type == nir_cf_node_loop) {
+               weight = 8U;
+               break;
+            }
+         }
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo ||
+                !nir_src_is_const(intr->src[0]) ||
+                !nir_src_is_const(intr->src[1]) ||
+                intr->def.bit_size != 32U ||
+                intr->def.num_components > 16U)
+               continue;
+
+            const uint32_t packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
+            const uint32_t elem = nir_src_comp_as_uint(intr->src[0], 1);
+            if (elem != 0U)
+               continue;
+
+            const unsigned set = packed_desc & 0xffffU;
+            const unsigned binding = packed_desc >> 16;
+            if (set >= layout->set_count || !layout->set_layouts[set])
+               continue;
+            const struct pvr_descriptor_set_layout *set_layout =
+               vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
+            const pco_descriptor_set_data *ds = &data->common.desc_sets[set];
+            if (binding >= set_layout->binding_count || !ds->bindings ||
+                ds->in_memory || ds->bindings[binding].is_inline_ubo ||
+                !ds->bindings[binding].buffer_offset_is_zero ||
+                set_layout->bindings[binding].type !=
+                   VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                set_layout->bindings[binding].descriptor_count != 1U)
+               continue;
+
+            const uint32_t byte_off = nir_src_as_uint(intr->src[1]);
+            if (byte_off & 3U)
+               continue;
+            const uint32_t dw_off = byte_off >> 2;
+            const uint32_t end_dw = dw_off + intr->def.num_components;
+            if (end_dw > 16384U)
+               continue;
+
+            if (cand_count >= ARRAY_SIZE(cands))
+               break;
+            cands[cand_count++] = (struct pvr_ubo_sh_cand){
+               .set = (uint16_t)set,
+               .binding = (uint16_t)binding,
+               .start_dw = (uint16_t)dw_off,
+               .end_dw = (uint16_t)end_dw,
+               .weight = weight * intr->def.num_components,
+            };
+         }
+         if (cand_count >= ARRAY_SIZE(cands))
+            break;
+      }
+      if (cand_count >= ARRAY_SIZE(cands))
+         break;
+   }
+
+   if (cand_count == 0U)
+      return;
+
+   qsort(cands, cand_count, sizeof(cands[0]), cmp_ubo_sh_cand_pos);
+
+   /* Merge nearby accesses on the same UBO binding into <= 64-dword bursts. */
+   unsigned merged = 0U;
+   for (unsigned i = 0U; i < cand_count; i++) {
+      struct pvr_ubo_sh_cand c = cands[i];
+      if (merged > 0U &&
+          cands[merged - 1U].set == c.set &&
+          cands[merged - 1U].binding == c.binding &&
+          c.start_dw <= cands[merged - 1U].end_dw + 4U &&
+          MAX2(cands[merged - 1U].end_dw, c.end_dw) -
+                cands[merged - 1U].start_dw <= 64U) {
+         cands[merged - 1U].end_dw = MAX2(cands[merged - 1U].end_dw, c.end_dw);
+         cands[merged - 1U].weight += c.weight;
+      } else {
+         cands[merged++] = c;
+      }
+   }
+
+   qsort(cands, merged, sizeof(cands[0]), cmp_ubo_sh_cand_score);
+
+   for (unsigned i = 0U; i < merged && data->cs.ubo_sh_span_count < max_spans; i++) {
+      const unsigned dw = cands[i].end_dw - cands[i].start_dw;
+      if (data->common.shareds + dw > max_ubo_sh_end)
+         continue;
+      data->cs.ubo_sh_spans[data->cs.ubo_sh_span_count++] = (pco_ubo_sh_span){
+         .set = cands[i].set,
+         .binding = cands[i].binding,
+         .ubo_dword_offset = cands[i].start_dw,
+         .dword_count = (uint16_t)dw,
+         .sh_start = (uint16_t)data->common.shareds,
+      };
+      data->common.shareds += dw;
+   }
+}
+
 static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
                                                const struct pvr_device_info *dev_info,
                                                nir_shader *nir,
@@ -1690,6 +1865,7 @@ static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
    pvr_volcanic_setup_compute_data(dev_info, &data, nir, layout);
    pvr_volcanic_setup_scratch(&data);
    pvr_volcanic_alloc_shader_constants(&data, nir->info.stage);
+   pvr_volcanic_setup_compute_ubo_sh_spans(&data, nir, layout);
    pco_shader *shader = pco_trans_nir(ctx, nir, &data, mem_ctx);
    if (shader) {
       pco_process_ir(ctx, shader);
@@ -1704,6 +1880,7 @@ static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
          pvr_volcanic_setup_compute_data(dev_info, &retry_data, nir, layout);
          pvr_volcanic_setup_scratch(&retry_data);
          pvr_volcanic_alloc_shader_constants(&retry_data, nir->info.stage);
+         pvr_volcanic_setup_compute_ubo_sh_spans(&retry_data, nir, layout);
          pco_shader *retry_shader = pco_trans_nir(ctx, nir, &retry_data, mem_ctx);
          if (retry_shader) {
             pco_process_ir(ctx, retry_shader);
@@ -2182,6 +2359,57 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
       }
    }
 
+   /* For low-occupancy multi-slot compute (<= 4 resident waves, e.g. tiled
+    * deferred lighting), trade excess register budget for extra resident waves
+    * as long as the shader stays spill-free.
+    */
+   if (best.shader && best.waves > 0 && best.waves < 6 &&
+       !pco_shader_data(best.shader)->common.spilled_temps &&
+       !pco_shader_data(best.shader)->volcanic.uses_packed_mma &&
+       !best.options.volcanic.shared_load_pairs) {
+      static const struct {
+         unsigned min_waves;
+         unsigned temp_limit;
+      } occ_tiers[] = {
+         { 6, 58 },
+         { 5, 70 },
+         { 4, 90 },
+      };
+      for (unsigned t = 0; t < ARRAY_SIZE(occ_tiers); t++) {
+         if (occ_tiers[t].min_waves <= best.waves)
+            break;
+         for (unsigned mode = 0; mode < 2; mode++) {
+            data = best.options;
+            data.volcanic.temp_limit = occ_tiers[t].temp_limit;
+            data.volcanic.remat_pooled_constants = true;
+            data.volcanic.schedule_for_pressure = (mode == 1);
+            struct pvr_volcanic_compute_variant cand = {
+               .nir = nir_shader_clone(NULL, *nir),
+               .options = data,
+            };
+            cand.shader = cand.nir
+               ? pvr_volcanic_compile_compute(ctx, &device->pdevice->dev_info,
+                                              cand.nir, cand.options, layout, mem_ctx)
+               : NULL;
+            if (cand.shader)
+               cand.waves = pvr_volcanic_compute_waves(device, cand.shader);
+            const pco_data *cd = cand.shader ? pco_shader_data(cand.shader) : NULL;
+            if (cd && !cd->common.spilled_temps &&
+                !cd->common.scratch &&
+                cand.waves >= occ_tiers[t].min_waves &&
+                cand.waves > best.waves &&
+                cd->common.temps <= occ_tiers[t].temp_limit) {
+               pvr_volcanic_free_compute_variant(best);
+               best = cand;
+               break;
+            }
+            pvr_volcanic_free_compute_variant(cand);
+         }
+         if (best.waves >= occ_tiers[t].min_waves)
+            break;
+      }
+   }
+
    /* Keep the normal compiler dumps tied to the selected schedule. */
    if (getenv("PCO_DEBUG_PRINT")) {
       pvr_volcanic_free_compute_variant(best);
@@ -2567,6 +2795,15 @@ pvr_volcanic_compile_compute_nir_ex(struct pvr_device *device,
    pipe->compute.usc_shareds =
       MAX2(sdata->common.shareds,
            MAX2(has_wgid ? 8U : 0U, gs_params_sh_start + gs_params_sh_count));
+   pipe->compute.usc_base_shareds =
+      MAX2(sdata->cs.usc_base_shareds,
+           MAX2(has_wgid ? 8U : 0U, gs_params_sh_start + gs_params_sh_count));
+   pipe->compute.ubo_sh_span_count =
+      MIN2(sdata->cs.ubo_sh_span_count, PCO_VOLCANIC_MAX_UBO_SH_SPANS);
+   if (pipe->compute.ubo_sh_span_count > 0U) {
+      memcpy(pipe->compute.ubo_sh_spans, sdata->cs.ubo_sh_spans,
+             pipe->compute.ubo_sh_span_count * sizeof(pco_ubo_sh_span));
+   }
    pipe->compute.entry_offset = sdata->common.entry_offset;
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       if (sdata->common.desc_sets[s].used &&
@@ -2731,6 +2968,14 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                   pipeline->compute.point_sampler = hdr->point_sampler;
                   pipeline->compute.push_consts_range = hdr->push_consts_range;
                   pipeline->compute.num_workgroups_range = hdr->num_workgroups_range;
+                  pipeline->compute.usc_base_shareds = hdr->usc_base_shareds;
+                  pipeline->compute.ubo_sh_span_count =
+                     MIN2(hdr->ubo_sh_span_count, PCO_VOLCANIC_MAX_UBO_SH_SPANS);
+                  if (pipeline->compute.ubo_sh_span_count > 0U) {
+                     memcpy(pipeline->compute.ubo_sh_spans, hdr->ubo_sh_spans,
+                            pipeline->compute.ubo_sh_span_count *
+                               sizeof(pco_ubo_sh_span));
+                  }
                   pipeline->compute.const_pool_count =
                      MIN2(hdr->const_pool_count, PCO_VOLCANIC_MAX_CONST_POOL);
                   pipeline->compute.const_pool_sh_start = hdr->const_pool_sh_start;
@@ -3040,6 +3285,15 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          pipeline->compute.usc_shareds =
             MAX2(cs_data->common.shareds,
                  pipeline->compute.has_workgroup_id ? 8U : 0U);
+         pipeline->compute.usc_base_shareds =
+            MAX2(cs_data->cs.usc_base_shareds,
+                 pipeline->compute.has_workgroup_id ? 8U : 0U);
+         pipeline->compute.ubo_sh_span_count =
+            MIN2(cs_data->cs.ubo_sh_span_count, PCO_VOLCANIC_MAX_UBO_SH_SPANS);
+         if (pipeline->compute.ubo_sh_span_count > 0U) {
+            memcpy(pipeline->compute.ubo_sh_spans, cs_data->cs.ubo_sh_spans,
+                   pipeline->compute.ubo_sh_span_count * sizeof(pco_ubo_sh_span));
+         }
          pipeline->compute.entry_offset =
             (use_nop_usc || use_min_dma_st || use_dump_probe)
                ? 0U
@@ -3130,6 +3384,12 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                hdr->point_sampler = pipeline->compute.point_sampler;
                hdr->push_consts_range = pipeline->compute.push_consts_range;
                hdr->num_workgroups_range = pipeline->compute.num_workgroups_range;
+               hdr->usc_base_shareds = pipeline->compute.usc_base_shareds;
+               hdr->ubo_sh_span_count = pipeline->compute.ubo_sh_span_count;
+               if (hdr->ubo_sh_span_count > 0U) {
+                  memcpy(hdr->ubo_sh_spans, pipeline->compute.ubo_sh_spans,
+                         hdr->ubo_sh_span_count * sizeof(pco_ubo_sh_span));
+               }
                hdr->const_pool_count = pipeline->compute.const_pool_count;
                hdr->const_pool_sh_start = pipeline->compute.const_pool_sh_start;
                if (hdr->const_pool_count > 0U) {
@@ -3295,7 +3555,8 @@ static VkResult pvr_volcanic_upload_vertex_pds(
 static VkResult pvr_volcanic_upload_fragment_pds(
    struct pvr_device *device,
    struct pvr_volcanic_pipeline *pipeline,
-   bool sample_rate)
+   bool sample_rate,
+   uint32_t samples)
 {
    struct pvr_volcanic_compute_pds_prog pds_prog = { 0 };
    VkResult result;
@@ -3305,9 +3566,20 @@ static VkResult pvr_volcanic_upload_fragment_pds(
        device->heaps.usc_heap->base_addr.addr) +
       pipeline->graphics.fs_entry_offset);
 
-   pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   const uint32_t cdm_csf =
+      PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U);
+   const uint32_t clamped_samples = MAX2(samples, 1U);
+   uint32_t pds_temps = pipeline->graphics.fs_usc_temps;
+   /* On CSF4 with DOUTU_SAMPLE_RATE_FULL, hardware divides the DOUTU_SRC0
+    * temp allocation across per-pixel samples, so pass per-pixel total temps.
+    */
+   if (cdm_csf < 5U && sample_rate && clamped_samples > 1U)
+      pds_temps = MIN2(pds_temps * clamped_samples, 254U);
+
+   pvr_volcanic_emit_fragment_pds(dev_info,
                                   usc_exec_offset,
-                                  pipeline->graphics.fs_usc_temps,
+                                  pds_temps,
                                   sample_rate,
                                   &pds_prog);
    assert(pds_prog.data_size_dw == 3U && pds_prog.code_size_dw == 1U &&
@@ -6016,7 +6288,7 @@ static VkResult pvr_volcanic_gpl_finish_fast_link_fs(
       (pipeline->graphics.fs_sample_rate || pipeline->graphics.sample_shading_enable) &&
       samples > 1U;
    pipeline->graphics.fs_sample_rate = sample_rate;
-   res = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate);
+   res = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate, samples);
    if (res != VK_SUCCESS)
       return res;
    return pvr_volcanic_gpl_upload_coeff_pds(device, pipeline);
@@ -6332,7 +6604,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
          (sdata->fs.uses.sample_shading || pipeline->graphics.sample_shading_enable) &&
          sdata->fs.rasterization_samples > 1U;
       pipeline->graphics.fs_sample_rate = sample_rate;
-      result = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate);
+      result = pvr_volcanic_upload_fragment_pds(
+         device, pipeline, sample_rate, MAX2(sdata->fs.rasterization_samples, 1U));
       if (result == VK_SUCCESS)
          result = pvr_volcanic_upload_coeff_pds(device, pipeline);
    } else if (result == VK_SUCCESS) {
@@ -7048,8 +7321,13 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                                     slc_align,
                                                     &pipeline->graphics.fs_shader_bo);
                         if (result == VK_SUCCESS) {
+                           const uint32_t cache_samples =
+                              (info->pMultisampleState &&
+                               info->pMultisampleState->rasterizationSamples)
+                                 ? (uint32_t)info->pMultisampleState->rasterizationSamples
+                                 : 1U;
                            result = pvr_volcanic_upload_fragment_pds(
-                              device, pipeline, hdr->fs_sample_rate);
+                              device, pipeline, hdr->fs_sample_rate, cache_samples);
                         }
                         if (result == VK_SUCCESS)
                            result = pvr_volcanic_upload_coeff_pds(device, pipeline);
@@ -7351,7 +7629,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
              pipeline->graphics.sample_shading_enable) &&
             sdata->fs.rasterization_samples > 1;
          pipeline->graphics.fs_sample_rate = sample_rate;
-         result = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate);
+         result = pvr_volcanic_upload_fragment_pds(
+            device, pipeline, sample_rate, MAX2(sdata->fs.rasterization_samples, 1U));
          if (result == VK_SUCCESS)
             result = pvr_volcanic_upload_coeff_pds(device, pipeline);
       }

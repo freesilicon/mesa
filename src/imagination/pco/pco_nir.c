@@ -1261,6 +1261,36 @@ volcanic_unroll_small_indirect_temp_loops(nir_shader *nir)
    return progress;
 }
 
+/* Unroll innermost constant-bound loops up to 32 iterations when they
+ * indirectly index function_temp arrays, preventing lower_indirect_derefs
+ * from exploding into bcsel mux trees and occupancy-killing TEMP counts.
+ */
+static bool volcanic_unroll_indirect_func_temp_loops(nir_shader *nir)
+{
+   bool marked = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_loop_analysis, nir_var_all);
+      nir_foreach_block (block, impl) {
+         nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
+         if (!prev || prev->type != nir_cf_node_loop)
+            continue;
+         nir_loop *loop = nir_cf_node_as_loop(prev);
+         if (loop->control == nir_loop_control_none &&
+             loop->info && !loop->info->complex_loop &&
+             loop->info->exact_trip_count_known &&
+             loop->info->max_trip_count <= 32U &&
+             loop->info->instr_cost <= 64U &&
+             !volcanic_cf_list_has_loop(&loop->body) &&
+             !volcanic_cf_list_has_barrier(&loop->body) &&
+             volcanic_loop_has_indirect_func_temp(loop)) {
+            loop->control = nir_loop_control_unroll;
+            marked = true;
+         }
+      }
+   }
+   return marked ? nir_opt_loop_unroll(nir) : false;
+}
+
 static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
 {
    const bool avoid_unroll =
@@ -1343,10 +1373,14 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       NIR_PASS(progress, nir, nir_opt_loop);
       NIR_PASS(progress, nir, nir_lower_alu_to_scalar, NULL, NULL);
       NIR_PASS(progress, nir, nir_opt_undef);
-      if (!avoid_unroll)
+      if (!avoid_unroll) {
          NIR_PASS(progress, nir, nir_opt_loop_unroll);
-      else
+         if (ctx->dev_info &&
+             ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+            NIR_PASS(progress, nir, volcanic_unroll_indirect_func_temp_loops);
+      } else {
          NIR_PASS(progress, nir, volcanic_unroll_small_indirect_temp_loops);
+      }
    } while (progress);
 }
 
@@ -3432,6 +3466,17 @@ static bool sink_volcanic_tile_reads(nir_shader *nir)
 
 static unsigned volcanic_batch_load_words(nir_instr *instr, bool batch_xyz)
 {
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *ubo = nir_instr_as_intrinsic(instr);
+      if (ubo->intrinsic == nir_intrinsic_load_ubo) {
+         if (ubo->def.bit_size != 32 ||
+             (ubo->def.num_components == 3 && !batch_xyz) ||
+             ubo->def.num_components > 8 ||
+             !nir_src_is_const(ubo->src[0]))
+            return 0;
+         return ubo->def.num_components;
+      }
+   }
    if (!volcanic_tile_read(instr))
       return 0;
    nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
@@ -3612,11 +3657,12 @@ static bool group_volcanic_dma_loads(nir_shader *nir, unsigned width, bool scala
             unsigned first_words = words;
             unsigned batch_width = scalar ? MAX2(3, width) : width;
             bool shared = kind == nir_intrinsic_load_global_2x32;
+            bool ubo = kind == nir_intrinsic_load_ubo;
             bool staging = batch_staging && kind == nir_intrinsic_load_ssbo;
-            if (staging)
+            if (staging || ubo)
                batch_width = MAX2(batch_width, 5);
-            unsigned window = shared ? (width > 5 ? 160 : 96) : 64;
-            unsigned word_limit = shared ? (width > 5 ? 24 : 20) : 12;
+            unsigned window = shared ? (width > 5 ? 160 : 96) : ubo ? 96 : 64;
+            unsigned word_limit = shared ? (width > 5 ? 24 : 20) : ubo ? 20 : 12;
             unsigned count = 1;
             for (nir_instr *scan = nir_instr_next(first), *next; scan; scan = next) {
                next = nir_instr_next(scan);
@@ -3644,7 +3690,9 @@ static bool group_volcanic_dma_loads(nir_shader *nir, unsigned width, bool scala
                unsigned load_words = volcanic_batch_load_words(scan, false);
                if (!load_words || (!staging && scalar && load_words != 1) ||
                    words + load_words > word_limit ||
-                   nir_instr_as_intrinsic(scan)->intrinsic != kind)
+                   nir_instr_as_intrinsic(scan)->intrinsic != kind ||
+                   (ubo && nir_src_as_uint(nir_instr_as_intrinsic(scan)->src[0]) !=
+                           nir_src_as_uint(nir_instr_as_intrinsic(first)->src[0])))
                   break;
                struct volcanic_load_deps deps = { .first = first };
                if (!nir_foreach_src(scan, collect_volcanic_load_deps, &deps))
@@ -5526,6 +5574,12 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
              debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
             NIR_PASS(_, nir, group_volcanic_dma_loads, width, scalar_batches, batch_staging,
                      data->volcanic.stream_shared_loads && data->volcanic.stream_packed_mma);
+      }
+      if (!schedule_buffers && data->volcanic.schedule_for_pressure) {
+         NIR_PASS(_, nir, nir_opt_sink,
+                  move_options | nir_move_load_ubo | nir_move_load_ssbo);
+         NIR_PASS(_, nir, nir_opt_move,
+                  move_options | nir_move_load_ubo | nir_move_load_ssbo);
       }
       if (!schedule_buffers &&
           debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))

@@ -231,6 +231,46 @@ test(
   suite : ['imagination', 'compiler'],
 )
 
+if with_imagination_vk
+  pvr_volcanic_regression_corpus_test = executable(
+    'pvr_volcanic_regression_corpus_test',
+    [
+      files('pvr_volcanic_regression_corpus_test.c'),
+      files('../vulkan/volcanic/pvr_volcanic_csb.c'),
+      files('../vulkan/volcanic/pvr_volcanic_formats.c'),
+      files('../vulkan/volcanic/pvr_volcanic_fbcdc_info.c'),
+    ],
+    include_directories : [
+      include_directories('../vulkan'),
+      pvr_includes,
+      inc_imagination,
+      inc_powervr_compiler,
+      inc_include,
+      inc_compiler,
+      inc_src,
+    ],
+    link_with : [libpowervr_compiler, libpowervr_common, libpowervr_uscgen],
+    dependencies : [
+      dep_csbgen,
+      dep_libdrm,
+      idep_nir,
+      idep_vtn,
+      idep_mesautil,
+      idep_pco_uscgen_programs_headers,
+      idep_vulkan_runtime_headers,
+      idep_vulkan_wsi_headers,
+      idep_vulkan_util,
+    ],
+    c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
+  )
+
+  test(
+    'pvr_volcanic_regression_corpus',
+    pvr_volcanic_regression_corpus_test,
+    suite : ['imagination', 'compiler'],
+  )
+endif
+
 if with_imagination_vk and with_tools.contains('drm-shim')
   # The generic DRM shim does not implement PRIME. Exercise the real BO
   # cache and map paths with a fixed PRIME handle and observable sync ioctls.
@@ -269,6 +309,39 @@ if with_imagination_vk and with_tools.contains('drm-shim')
   test(
     'pvr_volcanic_drm_shim',
     pvr_volcanic_drm_shim_test,
+    depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+    env : {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+    },
+    suite : ['imagination', 'drm-shim'],
+  )
+
+  pvr_volcanic_matrix_drm_shim_test = executable(
+    'pvr_volcanic_matrix_drm_shim_test',
+    files('pvr_volcanic_matrix_drm_shim_test.c'),
+    include_directories : [
+      include_directories('../vulkan'), pvr_includes,
+      inc_compiler,
+      inc_imagination,
+      inc_include,
+      inc_src,
+    ],
+    link_with : [libpowervr_compiler],
+    dependencies : [
+      dep_csbgen, dep_libdrm, idep_nir, idep_vulkan_wsi_headers,
+      dep_dl, dep_valgrind, idep_mesautilformat,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+    ],
+    c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
+  )
+
+  test(
+    'pvr_volcanic_matrix_drm_shim',
+    pvr_volcanic_matrix_drm_shim_test,
     depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
     env : {
       'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
@@ -347,7 +420,7 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     suite : ['imagination', 'drm-shim'],
   )
 
-  foreach mode : ['quad', 'pvr02-iadd', 'pvr05-pbe', 'xfb', 'load-texel-etc2']
+  foreach mode : ['quad', 'pvr02-iadd', 'pvr05-pbe', 'xfb', 'load-texel-etc2', 'msaa4x']
     smoke_env = {
       'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
       'VK_DRIVER_FILES' : _dev_icd.full_path(),
