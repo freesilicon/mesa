@@ -2679,7 +2679,7 @@ enum vwf_reg_index {
    VWF_VI = VWF_SH + 512,
    VWF_POUT = VWF_VI + 128,
    VWF_CF = VWF_POUT + 32,
-   VWF_CS = VWF_CF + 132,
+   VWF_CS = VWF_CF + 396,
    VWF_REG_COUNT = VWF_CS + 1024,
 };
 
@@ -2985,7 +2985,7 @@ static unsigned vwf_range_index(struct vwf_range *range)
    case PCO_VOLCANIC_BANK_SH:           base = VWF_SH; size = 512; break;
    case PCO_VOLCANIC_BANK_VI:           base = VWF_VI; size = 128; break;
    case PCO_VOLCANIC_BANK_POUT:         base = VWF_POUT; size = 32; break;
-   case PCO_VOLCANIC_BANK_CF:           base = VWF_CF; size = 132; break;
+   case PCO_VOLCANIC_BANK_CF:           base = VWF_CF; size = 396; break;
    case PCO_VOLCANIC_BANK_CS:           base = VWF_CS; size = 1024; break;
    default:                            range->count = 0; return 0;
    }
@@ -4883,7 +4883,7 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
             return true;
          }
       }
-      if (ref.val > 131)
+      if (ref.val > 395U)
          return false;
       *out = pco_vreg(PCO_VOLCANIC_BANK_CF, (uint16_t)ref.val);
       return true;

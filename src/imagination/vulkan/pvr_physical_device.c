@@ -784,9 +784,9 @@ static bool pvr_physical_device_get_properties(
       /* Vertex Shader Limits */
       .maxVertexInputAttributes = 16U,
       .maxVertexInputBindings = 16U,
-      .maxVertexInputAttributeOffset = 2048U - 1U,
-      .maxVertexInputBindingStride = 2048U,
-      .maxVertexOutputComponents = 64U,
+      .maxVertexInputAttributeOffset = is_volcanic ? 65535U : (2048U - 1U),
+      .maxVertexInputBindingStride = is_volcanic ? 0x80000000U : 2048U,
+      .maxVertexOutputComponents = is_volcanic ? 128U : 64U,
 
       /* Tessellation Limits */
       /* Requires tessellationShader */
@@ -813,7 +813,7 @@ static bool pvr_physical_device_get_properties(
          dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 1024U : 0U,
 
       /* Fragment Shader Limits */
-      .maxFragmentInputComponents = 64U,
+      .maxFragmentInputComponents = is_volcanic ? 128U : 64U,
       .maxFragmentOutputAttachments = 4U,
       .maxFragmentDualSrcAttachments =
          dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC ? 1U : 0U,

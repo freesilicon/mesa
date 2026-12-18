@@ -58,9 +58,9 @@ struct pvr_volcanic_compute_pds_info {
 };
 
 struct pvr_volcanic_compute_pds_prog {
-   uint32_t code[32];
+   uint32_t code[48];
    uint32_t code_size_dw;
-   uint32_t data[96];
+   uint32_t data[256];
    uint32_t data_size_dw;
    uint32_t temps_used;
 };

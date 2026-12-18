@@ -2147,6 +2147,55 @@ int main(void)
                  "empty mapped DOUTI emits zero instructions");
    }
 
+   /* > 16 VBO DMAs and > 32 input dwords clamp cleanly without overflow. */
+   {
+      struct pvr_volcanic_vertex_vbo_dma dmas[18];
+      for (uint32_t i = 0U; i < ARRAY_SIZE(dmas); i++) {
+         dmas[i] = (struct pvr_volcanic_vertex_vbo_dma){
+            .buffer_addr = PVR_DEV_ADDR(UINT64_C(0x100000) + i * 16U),
+            .stride = 144U,
+            .copy_dwords = 4U,
+            .dst_vi_offset = i * 4U,
+            .instanced = (i >= 6U),
+         };
+      }
+      struct pvr_volcanic_vertex_pds_info vinfo = {
+         .usc_exec_offset = PVR_DEV_ADDR(UINT64_C(0x400)),
+         .usc_temps = 4U,
+         .has_instance_id = true,
+         .instance_id_reg = 72U,
+      };
+      struct pvr_volcanic_compute_pds_prog vbo_multi = { 0 };
+      pvr_volcanic_emit_vertex_pds_vbo_multi(NULL, dmas, ARRAY_SIZE(dmas),
+                                             &vinfo, 0U, 0U, &vbo_multi);
+      test_check(vbo_multi.code_size_dw == ARRAY_SIZE(dmas) + 2U &&
+                 vbo_multi.code_size_dw <= ARRAY_SIZE(vbo_multi.code) &&
+                 vbo_multi.data_size_dw <= ARRAY_SIZE(vbo_multi.data),
+                 "18-DMA multi-VBO PDS fits inside prog_out arrays");
+
+      const struct pvr_volcanic_dce_shader_info ss46 = {
+         .stage = VOLCANIC_DCE_SHADER_STAGE_VERTEX,
+         .present = true,
+         .max_instances = 64U,
+         .flatshade_ctrl = VOLCANIC_DCE_FLATSHADE_CTRL_DEFAULT,
+         .vertex_output_stride = 1U,
+         .output_size = 8U,
+         .input_size = 46U,
+         .usc_unified_size = 23U,
+         .pds_data_size = DIV_ROUND_UP(4U + vbo_multi.data_size_dw, 4U),
+         .pds_temp_size = 1U,
+         .pds_code_addr = PVR_DEV_ADDR(UINT64_C(0x600)),
+      };
+      uint64_t ss46_qws[3] = { 0 };
+      pvr_volcanic_pack_dce_shader_state(&ss46, ss46_qws);
+      struct VOLCANIC_DCE_SHADER_STATE0 s0 =
+         pvr_csb_unpack(&ss46_qws[0], DCE_SHADER_STATE0);
+      struct VOLCANIC_DCE_SHADER_STATE1 s1 =
+         pvr_csb_unpack(&ss46_qws[1], DCE_SHADER_STATE1);
+      test_check(s0.input_size_m1 == 31U && s1.usc_unified_size == 23U,
+                 "DCE_SHADER_STATE clamps 5-bit input_size_m1 while keeping full usc_unified_size");
+   }
+
    printf("PASS: pvr_volcanic_csbgen (CDM/DCE/PPP/CR/SOFT_RESET/ZLSv2/KMD_STREAM/TEXSTATE/PBESTATE/IPF)\n");
    return 0;
 }

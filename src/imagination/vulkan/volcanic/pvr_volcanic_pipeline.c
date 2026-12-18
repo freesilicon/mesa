@@ -69,8 +69,8 @@ struct pvr_volcanic_gfx_cache_header {
    uint8_t xfb_buffers_written;
    uint32_t xfb_strides[PVR_XFB_MAX_BUFFERS];
    pco_range vs_xfb_range;
-   uint32_t vs_attrib_vi_start[16];
-   uint32_t vs_attrib_vi_dwords[16];
+   uint32_t vs_attrib_vi_start[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
+   uint32_t vs_attrib_vi_dwords[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
    bool vs_has_psiz;
    bool vs_has_viewport;
    bool vs_has_layer;
@@ -317,14 +317,14 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
 
    pvr_volcanic_hash_pipeline_layout(&ctx, pipeline->layout);
 
-   uint32_t attrib_fmts[16] = { 0 };
+   uint32_t attrib_fmts[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS] = { 0 };
    if (info && info->pVertexInputState &&
        info->pVertexInputState->pVertexAttributeDescriptions) {
       const VkPipelineVertexInputStateCreateInfo *vi = info->pVertexInputState;
       for (uint32_t i = 0U; i < vi->vertexAttributeDescriptionCount; i++) {
          const VkVertexInputAttributeDescription *attr =
             &vi->pVertexAttributeDescriptions[i];
-         if (attr->location < 16U)
+         if (attr->location < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS)
             attrib_fmts[attr->location] = (uint32_t)vk_format_to_pipe_format(attr->format);
       }
    }
@@ -800,7 +800,7 @@ static void pvr_volcanic_init_vertex_data(
    for (uint32_t i = 0; i < vi->vertexAttributeDescriptionCount; i++) {
       const VkVertexInputAttributeDescription *attr =
          &vi->pVertexAttributeDescriptions[i];
-      if (attr->location < 16U) {
+      if (attr->location < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS) {
          data->vs.attrib_formats[VERT_ATTRIB_GENERIC0 + attr->location] =
             vk_format_to_pipe_format(attr->format);
       }
@@ -1157,12 +1157,14 @@ static void pvr_volcanic_setup_vertex_data(
    }
 
    /* Assign VBO vertex inputs in deterministic ascending location order
-    * (VERT_ATTRIB_GENERIC0..VERT_ATTRIB_MAX) rather than arbitrary NIR
-    * variable declaration order. Note that Zink binds each attribute in its
+    * (VERT_ATTRIB_GENERIC0..VERT_ATTRIB_GENERIC0 + MAX) rather than arbitrary
+    * NIR variable declaration order. Note that Zink binds each attribute in its
     * own binding slot with attr.offset == 0 (passing per-attribute byte
     * offsets in vkCmdBindVertexBuffers), so we must NOT alias distinct
     * bindings to the same vi[] slot. */
-   for (unsigned loc = VERT_ATTRIB_GENERIC0; loc < VERT_ATTRIB_MAX; loc++) {
+   for (unsigned loc = VERT_ATTRIB_GENERIC0;
+        loc < VERT_ATTRIB_GENERIC0 + PVR_VOLCANIC_MAX_VERTEX_ATTRIBS;
+        loc++) {
       nir_variable *var =
          nir_find_variable_with_location(nir, nir_var_shader_in, loc);
       if (!var)
@@ -1174,13 +1176,13 @@ static void pvr_volcanic_setup_vertex_data(
    }
 
    /* Record per-attribute vi[] destination for multi-VBO DDMAD (Packet 55
-    * §2). Vulkan attribute locations (0..15) map to NIR VERT_ATTRIB_GENERIC0
-    * + location. */
+    * §2). Vulkan attribute locations map to NIR VERT_ATTRIB_GENERIC0 +
+    * location. */
    if (pipeline) {
       for (uint32_t a = 0U; a < pipeline->graphics.vertex_attrib_count; a++) {
          const uint32_t vk_loc = pipeline->graphics.vertex_attribs[a].location;
          const uint32_t loc = VERT_ATTRIB_GENERIC0 + vk_loc;
-         if (loc >= VERT_ATTRIB_MAX) {
+         if (vk_loc >= PVR_VOLCANIC_MAX_VERTEX_ATTRIBS) {
             pipeline->graphics.vertex_attribs[a].vi_start = 0U;
             pipeline->graphics.vertex_attribs[a].vi_dwords = 0U;
             continue;
@@ -3199,10 +3201,13 @@ static VkResult pvr_volcanic_upload_vertex_pds_from_info(
    struct pvr_volcanic_compute_pds_prog pds_prog = { 0 };
    VkResult result;
 
-   /* DCE_SHADER_STATE0 has five bits for input_size_m1. */
-   if (pipeline->graphics.vs_usc_vtxins > 32U)
+   /* Volcanic PCO VTXIN bank encodes 0..127 (7 bits); DCE_SHADER_STATE0
+    * clamps input_size_m1 at 31 while usc_unified_size allocates pairs up to
+    * 254 dwords.
+    */
+   if (pipeline->graphics.vs_usc_vtxins > 128U)
       return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "Volcanic VS requires %u input dwords (maximum 32)",
+                       "Volcanic VS requires %u input dwords (maximum 128)",
                        pipeline->graphics.vs_usc_vtxins);
 
    const pvr_dev_addr_t usc_exec_offset = PVR_DEV_ADDR(
@@ -6919,7 +6924,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.vs_xfb_range = hdr->vs_xfb_range;
                      for (uint32_t a = 0U; a < pipeline->graphics.vertex_attrib_count; a++) {
                         uint32_t vk_loc = pipeline->graphics.vertex_attribs[a].location;
-                        if (vk_loc < 16U) {
+                        if (vk_loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS) {
                            pipeline->graphics.vertex_attribs[a].vi_start =
                               hdr->vs_attrib_vi_start[vk_loc];
                            pipeline->graphics.vertex_attribs[a].vi_dwords =
@@ -7378,7 +7383,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                memcpy(hdr->xfb_strides, pipeline->graphics.xfb_strides,
                       sizeof(hdr->xfb_strides));
                hdr->vs_xfb_range = pipeline->graphics.vs_xfb_range;
-               for (uint32_t loc = 0U; loc < 16U; loc++) {
+               for (uint32_t loc = 0U; loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS; loc++) {
                   hdr->vs_attrib_vi_start[loc] =
                      vs_data.vs.attribs[VERT_ATTRIB_GENERIC0 + loc].start;
                   hdr->vs_attrib_vi_dwords[loc] =

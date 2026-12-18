@@ -815,7 +815,7 @@ static unsigned max_direct_hwreg_offset(const pco_shader *shader,
       case PCO_REG_CLASS_SHARED:
          return 511U;
       case PCO_REG_CLASS_COEFF:
-         return shader->stage == MESA_SHADER_COMPUTE ? 1023U : 131U;
+         return shader->stage == MESA_SHADER_COMPUTE ? 1023U : 395U;
       case PCO_REG_CLASS_TEMP:
          return 255U;
       case PCO_REG_CLASS_VTXIN:

@@ -945,7 +945,7 @@ void pvr_volcanic_emit_vertex_pds_vbo_multi(
    const uint32_t doutu_lo = (uint32_t)(doutu_src0 & 0xffffffffU);
    const uint32_t doutu_hi = (uint32_t)(doutu_src0 >> 32);
 
-   assert(dma_count <= 16);
+   assert(dma_count <= 32U);
    const unsigned n = dma_count;
    const bool sysvals = info->has_vertex_id || info->has_instance_id ||
                         info->has_base_vertex || info->has_base_instance || info->has_draw_id;
@@ -1467,7 +1467,8 @@ void pvr_volcanic_pack_dce_shader_state(
       s0.flatshade_ctrl = info->flatshade_ctrl;
       s0.vertex_output_stride = info->vertex_output_stride;
       s0.output_size = info->output_size;
-      s0.input_size_m1 = info->input_size > 0U ? info->input_size - 1U : 0U;
+      const uint32_t clamped_input = MIN2(info->input_size, 32U);
+      s0.input_size_m1 = clamped_input > 0U ? clamped_input - 1U : 0U;
       s0.cam_vertex_count = info->cam_vertex_count;
       s0.cam_size = info->cam_size;
    }

@@ -40,7 +40,7 @@ struct pfo_state {
 
 /** Per-vertex input pass state. */
 struct pvi_state {
-   nir_def *attribs[MAX_VERTEX_GENERIC_ATTRIBS]; /** Loaded vertex attribs. */
+   nir_def *attribs[PCO_MAX_VERTEX_ATTRIBS]; /** Loaded vertex attribs. */
    pco_vs_data *vs; /** Vertex-specific data. */
 };
 
