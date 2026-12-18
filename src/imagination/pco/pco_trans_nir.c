@@ -797,26 +797,33 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
       pco_ref_new_ssa(tctx->func, pco_ref_get_bits(src), chans);
    pco_comp(&tctx->b, data_comp, addr_data, pco_ref_val16(2));
 
-   pco_ref cov_mask_ss = pco_ref_new_ssa32(tctx->func);
-   pco_savmsk(&tctx->b,
-              cov_mask_ss,
-              pco_ref_null(),
-              .savmsk_mode = PCO_SAVMSK_MODE_VM);
-
-   pco_ref cov_mask_ms = pco_ref_new_ssa32(tctx->func);
-   pco_savmsk(&tctx->b,
-              cov_mask_ms,
-              pco_ref_null(),
-              .savmsk_mode = PCO_SAVMSK_MODE_ICM);
-
    pco_ref cov_mask = pco_ref_new_ssa32(tctx->func);
-   pco_csel(&tctx->b,
-            cov_mask,
-            fs_is_single_sampled(tctx),
-            cov_mask_ss,
-            cov_mask_ms,
-            .tst_op_main = PCO_TST_OP_MAIN_GZERO,
-            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   if (fs_data->rasterization_samples == 1U) {
+      pco_savmsk(&tctx->b,
+                 cov_mask,
+                 pco_ref_null(),
+                 .savmsk_mode = PCO_SAVMSK_MODE_VM);
+   } else {
+      pco_ref cov_mask_ss = pco_ref_new_ssa32(tctx->func);
+      pco_savmsk(&tctx->b,
+                 cov_mask_ss,
+                 pco_ref_null(),
+                 .savmsk_mode = PCO_SAVMSK_MODE_VM);
+
+      pco_ref cov_mask_ms = pco_ref_new_ssa32(tctx->func);
+      pco_savmsk(&tctx->b,
+                 cov_mask_ms,
+                 pco_ref_null(),
+                 .savmsk_mode = PCO_SAVMSK_MODE_ICM);
+
+      pco_csel(&tctx->b,
+               cov_mask,
+               fs_is_single_sampled(tctx),
+               cov_mask_ss,
+               cov_mask_ms,
+               .tst_op_main = PCO_TST_OP_MAIN_GZERO,
+               .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   }
 
    return pco_st_tiled(&tctx->b,
                        data_comp,
@@ -826,7 +833,10 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
                        addr_data,
                        cov_mask,
                        .olchk = tctx->olchk,
-                       .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
+                       .mcu_cache_mode_st =
+                          PCO_DEBUG(NO_DMA_CACHE)
+                             ? PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH
+                             : PCO_MCU_CACHE_MODE_ST_WRITE_BACK);
 }
 
 static pco_instr *trans_flush_tile_buffer(trans_ctx *tctx,

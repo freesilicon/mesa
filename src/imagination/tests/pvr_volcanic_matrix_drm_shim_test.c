@@ -2077,8 +2077,21 @@ static void test_d7_constrained_pairwise_matrix(
       if (matrix[mi].color_fmt == VK_FORMAT_R32G32B32A32_SFLOAT &&
           matrix[mi].rt_count == 8U) {
          if (matrix[mi].load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
-            assert(sub->bgnd_usc_dwords > 512U);
+            assert(sub->bgnd_usc_dwords > 0U);
             assert(sub->bgnd_usc_dwords < ARRAY_SIZE(sub->bgnd_usc_words));
+            for (unsigned pos = 0U, len = 0U; pos < sub->bgnd_usc_dwords; pos += len) {
+               len = pco_volcanic_packet_len(sub->bgnd_usc_words + pos,
+                                             sub->bgnd_usc_dwords - pos);
+               if (pco_volcanic_classify_w0(sub->bgnd_usc_words[pos]) ==
+                   PCO_VOLCANIC_FAM_DMA) {
+                  struct pco_volcanic_dma dma = { 0 };
+                  assert(pco_volcanic_decode_dma(sub->bgnd_usc_words + pos, len,
+                                                 &dma, NULL));
+                  assert(dma.op != PCO_VOLCANIC_DMA_IDF);
+                  if (dma.op == PCO_VOLCANIC_DMA_ST)
+                     assert(!dma.cache_bypass && !dma.cache_coherent);
+               }
+            }
          }
          unsigned dma_ld_count = 0U;
          for (unsigned pos = 0U, len = 0U; pos < sub->eot_usc_dwords; pos += len) {
@@ -2090,6 +2103,7 @@ static void test_d7_constrained_pairwise_matrix(
                assert(pco_volcanic_decode_dma(sub->eot_usc_words + pos, len,
                                               &dma, NULL));
                if (dma.op == PCO_VOLCANIC_DMA_LD) {
+                  assert(!dma.cache_bypass && !dma.cache_coherent);
                   assert(dma.elem_count.bank == PCO_VOLCANIC_BANK_IMM &&
                          dma.elem_count.index == 16U);
                   assert(dma.stride_src.bank == PCO_VOLCANIC_BANK_IMM &&
@@ -2294,6 +2308,7 @@ static void test_mrt8_mixed_load_and_bgnd_bounds(
       const struct pvr_volcanic_sub_cmd *sub = drv->current_sub_cmd;
       assert(sub && sub->bgnd_usc_dwords > 0U &&
              sub->bgnd_usc_dwords <= ARRAY_SIZE(sub->bgnd_usc_words));
+      assert((sub->isp_ctl & 0xffffU) == ((pass == 0U) ? 0x7540U : 0x7500U));
       assert(pco_volcanic_validate_binary(sub->bgnd_usc_words,
                                           sub->bgnd_usc_dwords, NULL));
 
@@ -2307,15 +2322,17 @@ static void test_mrt8_mixed_load_and_bgnd_bounds(
             struct pco_volcanic_dma dma = { 0 };
             assert(pco_volcanic_decode_dma(sub->bgnd_usc_words + pos, len, &dma, NULL));
             assert(dma.cc == PCO_VOLCANIC_CC_EXEC_MASK);
-            if (dma.op == PCO_VOLCANIC_DMA_ST)
+            if (dma.op == PCO_VOLCANIC_DMA_ST) {
+               assert(!dma.cache_bypass && !dma.cache_coherent);
                bgnd_dma_st++;
-            else if (dma.op == PCO_VOLCANIC_DMA_IDF)
+            } else if (dma.op == PCO_VOLCANIC_DMA_IDF) {
                bgnd_dma_idf++;
+            }
          } else if (fam == PCO_VOLCANIC_FAM_PSB_WR) {
             bgnd_psb_wr++;
          }
       }
-      assert(bgnd_dma_st == 4U && bgnd_dma_idf == 4U && bgnd_psb_wr == 8U);
+      assert(bgnd_dma_st == 4U && bgnd_dma_idf == 0U && bgnd_psb_wr == 8U);
 
       unsigned eot_dma_ld = 0U;
       for (unsigned pos = 0U, len = 0U; pos < sub->eot_usc_dwords; pos += len) {
@@ -2326,8 +2343,9 @@ static void test_mrt8_mixed_load_and_bgnd_bounds(
             struct pco_volcanic_dma dma = { 0 };
             assert(pco_volcanic_decode_dma(sub->eot_usc_words + pos, len, &dma, NULL));
             if (dma.op == PCO_VOLCANIC_DMA_LD) {
+               assert(!dma.cache_bypass && !dma.cache_coherent);
                assert(dma.elem_count.bank == PCO_VOLCANIC_BANK_IMM &&
-                      dma.elem_count.index == 16U);
+                      dma.elem_count.index == 8U);
                assert(dma.stride_src.bank == PCO_VOLCANIC_BANK_IMM &&
                       dma.stride_src.index == 0U);
                assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&

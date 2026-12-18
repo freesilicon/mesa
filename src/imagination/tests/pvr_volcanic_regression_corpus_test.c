@@ -790,7 +790,7 @@ static void test_reg_65_mrt_layout_pbe_and_spill(pco_ctx *ctx)
       const unsigned ndw = pco_shader_binary_size(sh) / sizeof(uint32_t);
       validate_volcanic_stream(words, ndw);
 
-      unsigned dma_st_cnt = 0U;
+      unsigned dma_st_cnt = 0U, dma_st_folded = 0U;
       bool saw_olchk = false, saw_idf = false;
       for (unsigned pos = 0U, len = 0U; pos < ndw; pos += len) {
          len = pco_volcanic_packet_len(words + pos, ndw - pos);
@@ -800,14 +800,19 @@ static void test_reg_65_mrt_layout_pbe_and_spill(pco_ctx *ctx)
              ctrl.op == PCO_VOLCANIC_CTRL_OLCHK) {
             saw_olchk = true;
          } else if (pco_volcanic_decode_dma(words + pos, len, &dma, NULL)) {
-            if (dma.op == PCO_VOLCANIC_DMA_ST && dma.cc == PCO_VOLCANIC_CC_P0)
+            if (dma.op == PCO_VOLCANIC_DMA_ST && dma.cc == PCO_VOLCANIC_CC_P0) {
+               test_check(!dma.cache_bypass && !dma.cache_coherent,
+                          "c3_fs_8rt_tile_spill cached DMA.ST");
+               if (dma.addr_base.bank == PCO_VOLCANIC_BANK_SH)
+                  dma_st_folded++;
                dma_st_cnt++;
-            else if (dma.op == PCO_VOLCANIC_DMA_IDF && dma.cc == PCO_VOLCANIC_CC_P0)
+            } else if (dma.op == PCO_VOLCANIC_DMA_IDF && dma.cc == PCO_VOLCANIC_CC_P0) {
                saw_idf = true;
+            }
          }
       }
-      test_check(saw_olchk && dma_st_cnt == 8U && saw_idf,
-                 "c3_fs_8rt_tile_spill emitted OLCHK + 8 tile DMA.ST + DMA.IDF");
+      test_check(saw_olchk && dma_st_cnt == 8U && dma_st_folded == 8U && !saw_idf,
+                 "c3_fs_8rt_tile_spill emitted OLCHK + 8 cached folded DMA.ST without DMA.IDF");
       ralloc_free(b.shader);
       ralloc_free(mem_ctx);
    }
