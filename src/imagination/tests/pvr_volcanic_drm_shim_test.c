@@ -5732,6 +5732,7 @@ static int run_shim_test_cache(enum fence_mode mode,
                                        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
                                        VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
                                        VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
+                                       VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME,
                                        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME };
    const VkPhysicalDeviceDynamicRenderingFeatures dyn_rendering_feature = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
@@ -5872,6 +5873,8 @@ static int run_shim_test_cache(enum fence_mode mode,
    LOAD_DEV(vkCmdDrawIndexed);
    LOAD_DEV(vkCmdDrawIndirect);
    LOAD_DEV(vkCmdDrawIndexedIndirect);
+   LOAD_DEV(vkCmdDrawIndirectCountKHR);
+   LOAD_DEV(vkCmdDrawIndexedIndirectCountKHR);
    LOAD_DEV(vkCmdExecuteCommands);
    LOAD_DEV(vkCmdBindIndexBuffer);
    LOAD_DEV(vkCmdUpdateBuffer);
@@ -7068,6 +7071,8 @@ static int run_shim_test_cache(enum fence_mode mode,
    const VkDrawIndexedIndirectCommand indexed = { 7, 2, 1, -4, 0 };
    p_vkCmdUpdateBuffer(cmd, buf, 3904, sizeof(draws), draws);
    p_vkCmdUpdateBuffer(cmd, buf, 3968, sizeof(indexed), &indexed);
+   const uint32_t counts[] = { 0, 1, 3 };
+   p_vkCmdUpdateBuffer(cmd, buf, 4000, sizeof(counts), counts);
    const VkMemoryBarrier index_barrier = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
       .dstAccessMask = VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
@@ -7102,6 +7107,32 @@ static int run_shim_test_cache(enum fence_mode mode,
    p_vkCmdWaitEvents2KHR(cmd, 1, &event, &dependency);
    p_vkCmdDrawIndexedIndirect(cmd, buf, 3968, 1, sizeof(indexed));
    p_vkCmdEndRenderPass(cmd);
+
+   /* The divisor pipeline splits each instance. Check zero-count elision,
+    * padded argument strides, and partial/clamped counts in adjacent passes.
+    */
+   struct pvr_volcanic_cmd_buffer *indirect_cb = pvr_volcanic_cmd_buffer_from_handle(cmd);
+   for (unsigned i = 0; i < 2; i++) {
+      p_vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
+      p_vkCmdBindIndexBuffer(cmd, buf, 3840, VK_INDEX_TYPE_UINT16);
+      p_vkCmdDrawIndirect(cmd, buf, 3904, 0, 0);
+      p_vkCmdDrawIndexedIndirectCountKHR(cmd, buf, 3968, buf, 4008, 0, 32);
+      assert(!indirect_cb->current_sub_cmd->indirect_draws.size);
+      /* Ignore each single draw's stride. The two records share a map,
+       * but a following count-buffer command must remain independent.
+       */
+      p_vkCmdDrawIndirect(cmd, buf, 3904, 1, 0);
+      const unsigned one_op = indirect_cb->current_sub_cmd->indirect_draws.size;
+      p_vkCmdDrawIndirect(cmd, buf, 3936, 1, 48);
+      assert(one_op && indirect_cb->current_sub_cmd->indirect_draws.size == one_op);
+      p_vkCmdDrawIndirectCountKHR(cmd, buf, 3904, buf, 4000, 2, 32);
+      p_vkCmdDrawIndirectCountKHR(cmd, buf, 3904, buf, 4004 + 4 * i, 2, 32);
+      p_vkCmdDrawIndexedIndirectCountKHR(cmd, buf, 3968, buf, 4008, 1, 32);
+      assert(indirect_cb->current_sub_cmd->indirect_draws.size == 4 * one_op);
+      assert(indirect_cb->current_sub_cmd->serial_indirect); /* subpass dependency */
+      p_vkCmdEndRenderPass(cmd);
+   }
 
    VkCommandBuffer secondary;
    assert(p_vkAllocateCommandBuffers(device, &sec_alloc, &secondary) == VK_SUCCESS);
@@ -7235,6 +7266,7 @@ static int run_shim_test_cache(enum fence_mode mode,
    fflush(stderr);
    int saved_fd = dup(STDERR_FILENO);
    assert(saved_fd >= 0 && dup2(fileno(render_packets), STDERR_FILENO) >= 0);
+   const uint32_t recorded_gen = indirect_cb->cache_gen;
    res = p_vkQueueSubmit(queue, 1, &smoke_submit, VK_NULL_HANDLE);
    fflush(stderr);
    assert(dup2(saved_fd, STDERR_FILENO) >= 0);
@@ -7246,7 +7278,10 @@ static int run_shim_test_cache(enum fence_mode mode,
    unsigned qwords = 0;
    bool strip_restart = false, saw_sample_mask = false, saw_draws = false;
    bool resumed_draw = false, resumed_indexed_draw = false;
+   bool partial = false, clamped = false;
    while (fgets(packet_line, sizeof(packet_line), render_packets)) {
+      partial |= strstr(packet_line, " draws=13 ") != NULL; /* 7 + 4 + 2 */
+      clamped |= strstr(packet_line, " draws=16 ") != NULL; /* 7 + 4 + 3 + 2 */
       resumed_draw |= strstr(packet_line, " draws=7 ") != NULL;
       resumed_indexed_draw |= strstr(packet_line, " draws=2 ") != NULL;
       /* One indexed draw, 4+3 indirect instances, two indexed indirect
@@ -7270,6 +7305,8 @@ static int run_shim_test_cache(enum fence_mode mode,
       }
    }
    assert(resumed_draw && resumed_indexed_draw);
+   assert(partial && clamped);
+   assert(indirect_cb->caches && indirect_cb->cache_gen == recorded_gen + 5);
    assert(strip_restart && saw_sample_mask && saw_draws);
    assert(qwords > 65536 / 8 && handle >> 32 == qwords);
    /* All per-draw / per-pass graphics transient uploads must be suballocated

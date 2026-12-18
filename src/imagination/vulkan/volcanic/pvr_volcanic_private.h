@@ -463,6 +463,7 @@ struct pvr_volcanic_render_pass {
    uint32_t subpass_count;
    struct pvr_volcanic_subpass *subpasses;
    VkSampleCountFlagBits max_samples;
+   bool has_dependencies;
    bool has_clear_load_op;
    bool has_load_load_op;
    bool geom_wait_frag;
@@ -756,6 +757,7 @@ struct pvr_volcanic_sub_cmd {
    uint64_t tess_triangles;
    uint32_t tess_grid_vbos;
    bool has_xfb_writes;
+   bool serial_indirect;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
    enum pvr_event_type event_type;
