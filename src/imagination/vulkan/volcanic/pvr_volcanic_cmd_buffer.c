@@ -36,6 +36,7 @@
 #include "pvr_query.h"
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_private.h"
+#include "pvr_volcanic_shader_layout.h"
 #include "pvr_volcanic_tess_grid.h"
 #include "util/bitscan.h"
 #include "util/list.h"
@@ -2849,6 +2850,28 @@ pvr_volcanic_append_doutd_burst(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return true;
 }
 
+static void pvr_volcanic_pack_doutd_bursts(const struct pvr_doutd_burst *bursts,
+                                           uint32_t count,
+                                           uint32_t *data,
+                                           uint32_t *code)
+{
+   for (uint32_t b = 0; b < count; b++) {
+      const bool last = b + 1 == count;
+      uint64_t src0;
+      uint32_t src1;
+      pvr_volcanic_pack_pds_doutd_dma(bursts[b].sh_off,
+                                      bursts[b].dwords,
+                                      bursts[b].addr,
+                                      VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+                                      last, &src0, &src1);
+      data[4 * b] = (uint32_t)src0;
+      data[4 * b + 1] = src0 >> 32;
+      data[4 * b + 2] = src1;
+      data[4 * b + 3] = 0;
+      code[b] = pvr_volcanic_pack_pds_inst_doutd(false, last, 2 * b, 4 * b + 2);
+   }
+}
+
 static VkResult pvr_volcanic_emit_compute_shared_load(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -3134,14 +3157,9 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                ((const uint8_t *)set->mapping + lb->offset);
             const uint32_t byte_off =
                (uint32_t)sp->ubo_dword_offset * sizeof(uint32_t);
-            /* Never round a short descriptor up or issue an unaligned DMA.
-             * The zero burst below covers all missing or incomplete dwords.
-             */
-            if (desc->addr && !(desc->addr & 3U) && desc->size > byte_off) {
-               valid_dw = MIN2((uint32_t)sp->dword_count,
-                               (desc->size - byte_off) / sizeof(uint32_t));
+            valid_dw = pvr_volcanic_ubo_dma_dwords(sp, desc->addr, desc->size);
+            if (valid_dw)
                ubo_va = PVR_DEV_ADDR_OFFSET(PVR_DEV_ADDR(desc->addr), byte_off);
-            }
          }
       }
       if (valid_dw > 0U &&
@@ -3180,24 +3198,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    }
 
    assert(chunk_idx > 0U && chunk_idx <= ARRAY_SIZE(cmd_buffer->shared_load_code_offsets));
-   for (uint32_t b = 0U; b < chunk_idx; b++) {
-      const bool is_last = (b + 1U == chunk_idx);
-      uint64_t doutd_src0 = 0U;
-      uint32_t doutd_src1 = 0U;
-      pvr_volcanic_pack_pds_doutd_dma(bursts[b].sh_off,
-                                      bursts[b].dwords,
-                                      bursts[b].addr,
-                                      VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
-                                      is_last,
-                                      &doutd_src0,
-                                      &doutd_src1);
-      data_buf[b * 4U + 0U] = (uint32_t)(doutd_src0 & 0xffffffffU);
-      data_buf[b * 4U + 1U] = (uint32_t)(doutd_src0 >> 32);
-      data_buf[b * 4U + 2U] = doutd_src1;
-      data_buf[b * 4U + 3U] = 0U;
-      code_buf[b] = pvr_volcanic_pack_pds_inst_doutd(
-         false, is_last, b * 2U, b * 4U + 2U);
-   }
+   pvr_volcanic_pack_doutd_bursts(bursts, chunk_idx, data_buf, code_buf);
    code_buf[chunk_idx] = pvr_volcanic_pack_pds_inst_halt(false);
 
    const uint32_t data_size_dw = chunk_idx * 4U;
@@ -7207,12 +7208,52 @@ static bool pvr_volcanic_upload_sh_dma_pds(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    pvr_dev_addr_t sh_addr,
    uint32_t total_sh_dw,
+   const uint32_t *sh_buf,
+   const pco_gfx_ubo_sh *ubo_sh,
    struct pvr_volcanic_compute_pds_prog *prog_out,
    uint32_t *code_offset_out,
    uint32_t *data_offset_out)
 {
    struct pvr_device *device = cmd_buffer->device;
-   pvr_volcanic_emit_sh_dma_pds(sh_addr, total_sh_dw, prog_out);
+   /* Splice GPU reads into the zero-initialized stage image. The gaps
+    * include any short descriptor tails and linked epilogue constants.
+    * Use the final descriptor words, including template offset patches.
+    */
+   struct pvr_doutd_burst bursts[2 * ARRAY_SIZE(ubo_sh->spans) + 1];
+   STATIC_ASSERT(ARRAY_SIZE(bursts) < 32); /* Five-bit pixel PDS data size. */
+   uint32_t n = 0, cursor = 0;
+   if (ubo_sh->count > ARRAY_SIZE(ubo_sh->spans))
+      goto invalid;
+   for (unsigned i = 0; i < ubo_sh->count; i++) {
+      const pco_ubo_sh_span *sp = &ubo_sh->spans[i];
+      if (sp->desc_sh + 4U > ubo_sh->spans[0].sh_start || sp->sh_start < cursor ||
+          sp->sh_start + sp->dword_count > total_sh_dw)
+         goto invalid;
+
+      const uint32_t *desc = sh_buf + sp->desc_sh;
+      const uint64_t base = (((uint64_t)desc[1] << 32) | desc[0]) + desc[3];
+      const unsigned valid = pvr_volcanic_ubo_dma_dwords(sp, base, desc[2]);
+      if (!valid)
+         continue;
+      if (sp->sh_start > cursor) {
+         bursts[n++] = (struct pvr_doutd_burst){
+            cursor, sp->sh_start - cursor, PVR_DEV_ADDR_OFFSET(sh_addr, cursor * 4U)
+         };
+      }
+      bursts[n++] = (struct pvr_doutd_burst){
+         sp->sh_start, valid, PVR_DEV_ADDR(base + sp->ubo_dword_offset * 4U)
+      };
+      cursor = sp->sh_start + valid;
+   }
+   if (cursor < total_sh_dw) {
+      bursts[n++] = (struct pvr_doutd_burst){
+         cursor, total_sh_dw - cursor, PVR_DEV_ADDR_OFFSET(sh_addr, cursor * 4U)
+      };
+   }
+   pvr_volcanic_pack_doutd_bursts(bursts, n, prog_out->data, prog_out->code);
+   prog_out->code_size_dw = n;
+   prog_out->data_size_dw = 4 * n;
+   prog_out->temps_used = 1;
    if (device->volcanic.sh_dma_pds_code.pvr_bo &&
        prog_out->code_size_dw == 1U &&
        prog_out->code[0] == 0xf4001000U) {
@@ -7234,12 +7275,15 @@ static bool pvr_volcanic_upload_sh_dma_pds(
                                       prog_out->code_size_dw,
                                       data_offset_out,
                                       code_offset_out);
+invalid:
+   cmd_buffer->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   return false;
 }
 
 /* Shared SH register image builder (Packets 54/55): assemble the full
  * shared-register image from every used descriptor set (static and dynamic
  * UBOs/SSBOs, indirect texture/sampler indices), push constants, and per-stage
- * scratch memory, and upload it with pvr_volcanic_emit_sh_dma_pds() (DOUTD -> SH).
+ * scratch memory, and upload it with DOUTD to SH.
  * Used by BOTH FS and VS. */
 static bool pvr_volcanic_ensure_cache_words(const VkAllocationCallbacks *alloc,
                                             uint32_t **words_io,
@@ -7291,6 +7335,8 @@ static bool pvr_volcanic_build_stage_sh_pds(
 {
    struct pvr_device *device = cmd_buffer->device;
    const bool fragment = viewport != NULL;
+   const pco_gfx_ubo_sh *ubo_sh = fragment ? &pipe->graphics.fs_ubo_sh
+                                          : &pipe->graphics.vs_ubo_sh;
    const struct vk_pipeline_layout *pipe_layout = pipe->layout;
    if (total_shareds > 512U) {
       cmd_buffer->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -7424,7 +7470,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
       uint32_t sh_data_offset = 0U;
       uint32_t sh_code_offset = 0U;
       if (!pvr_volcanic_upload_sh_dma_pds(cmd_buffer, sh_addr, total_sh_dw,
-                                          prog_out, &sh_code_offset,
+                                          sh_buf, ubo_sh, prog_out, &sh_code_offset,
                                           &sh_data_offset))
          return false;
 
@@ -7751,7 +7797,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
          struct pvr_volcanic_stage_sh_cache *sc =
             &sh_caches[sh_bucket * PVR_VOLCANIC_STAGE_SH_CACHE_WAYS + w];
          if (sc->valid_gen == cmd_buffer->cache_gen &&
-             !sc->has_tmpl_gens &&
+             !sc->has_tmpl_gens && sc->ubo_sh == ubo_sh &&
              sc->total_dw == total_sh_dw &&
              sc->hash == sh_hash &&
              sc->words &&
@@ -7776,7 +7822,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
    uint32_t sh_data_offset = 0U;
    uint32_t sh_code_offset = 0U;
    if (!pvr_volcanic_upload_sh_dma_pds(cmd_buffer, sh_addr, total_sh_dw,
-                                       prog_out, &sh_code_offset,
+                                       sh_buf, ubo_sh, prog_out, &sh_code_offset,
                                        &sh_data_offset))
       return false;
 
@@ -7792,6 +7838,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
    }
    struct pvr_volcanic_stage_sh_cache *stage_cache = &sh_caches[sh_slot];
    if (!updated_tmpl) {
+      stage_cache->ubo_sh = ubo_sh;
       if (!pvr_volcanic_ensure_cache_words(&cmd_buffer->vk.pool->alloc,
                                            &stage_cache->words,
                                            &stage_cache->words_cap,
@@ -8299,17 +8346,11 @@ static void pvr_volcanic_emit_dce_draw_common(
 
    const enum VOLCANIC_TA_OBJTYPE objtype =
       pvr_volcanic_ta_objtype(topology, polygon_mode);
-   enum VOLCANIC_TA_PASSTYPE passtype;
-   if (!has_fs_pds || rasterizer_discard)
-      passtype = VOLCANIC_TA_PASSTYPE_OPAQUE;
-   else if (pipe && pipe->graphics.fs_uses_depth_feedback)
-      passtype = VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK;
-   else if (pipe && pipe->graphics.fs_uses_discard)
-      passtype = VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH;
-   else if (pipe && pipe->graphics.is_translucent)
-      passtype = VOLCANIC_TA_PASSTYPE_TRANSLUCENT;
-   else
-      passtype = VOLCANIC_TA_PASSTYPE_OPAQUE;
+   const enum VOLCANIC_TA_PASSTYPE passtype =
+      pvr_volcanic_passtype(has_fs_pds && !rasterizer_discard,
+                            pipe && pipe->graphics.fs_uses_depth_feedback,
+                            pipe && pipe->graphics.fs_uses_discard,
+                            pipe && pipe->graphics.is_translucent);
 
    const bool depth_write_disable = !depth_write_flag;
    const uint32_t depth_cmp_mode = (uint32_t)depth_cmp_vk;

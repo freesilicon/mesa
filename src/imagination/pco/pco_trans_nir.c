@@ -1727,15 +1727,18 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
 
    unsigned set, binding;
    pco_unpack_desc(packed_desc, &set, &binding);
-   if (intr->intrinsic == pco_ubo_sh_load_op(common) &&
-       tctx->shader->stage == MESA_SHADER_COMPUTE && !is_dynidx && !elem &&
+   const pco_data *data = &tctx->shader->data;
+   const pco_gfx_ubo_sh *gfx = data->volcanic.gfx_ubo_sh;
+   if ((gfx || tctx->shader->stage == MESA_SHADER_COMPUTE) &&
+       intr->intrinsic == pco_ubo_sh_load_op(common) && !is_dynidx && !elem &&
        nir_src_is_const(intr->src[1]) && chans <= 16U) {
       const uint32_t byte_off = nir_src_as_uint(intr->src[1]);
       if ((byte_off & 3U) == 0U) {
          const uint32_t dw_off = byte_off >> 2;
-         const pco_cs_data *cs = &tctx->shader->data.cs;
-         for (unsigned i = 0; i < cs->ubo_sh_span_count; i++) {
-            const pco_ubo_sh_span *sp = &cs->ubo_sh_spans[i];
+         const unsigned count = gfx ? gfx->count : data->cs.ubo_sh_span_count;
+         const pco_ubo_sh_span *spans = gfx ? gfx->spans : data->cs.ubo_sh_spans;
+         for (unsigned i = 0; i < count; i++) {
+            const pco_ubo_sh_span *sp = &spans[i];
             if (sp->set == set && sp->binding == binding &&
                 dw_off >= sp->ubo_dword_offset &&
                 dw_off + chans <= sp->ubo_dword_offset + sp->dword_count) {

@@ -1881,6 +1881,15 @@ int main(void)
       assert(p3.data[87] == 7 && p3.data[88] == 11);
    }
 
+   /* Ordinary depth testing does not require shader feedback. Depth-only
+    * draws bypass all FS flags; depth export takes priority over discard.
+    */
+   assert(pvr_volcanic_passtype(true, false, false, false) == VOLCANIC_TA_PASSTYPE_OPAQUE);
+   assert(pvr_volcanic_passtype(false, true, true, true) == VOLCANIC_TA_PASSTYPE_OPAQUE);
+   assert(pvr_volcanic_passtype(true, false, false, true) == VOLCANIC_TA_PASSTYPE_TRANSLUCENT);
+   assert(pvr_volcanic_passtype(true, false, true, true) == VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH);
+   assert(pvr_volcanic_passtype(true, true, true, true) == VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK);
+
    /* Packet 54 §2.3: PASSTYPE_TRANSLUCENT + disable_tri_merge via _ex. */
    {
       uint64_t e_tr[2] = { 0 };

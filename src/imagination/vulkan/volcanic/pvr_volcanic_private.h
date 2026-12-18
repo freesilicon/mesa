@@ -267,12 +267,14 @@ struct pvr_volcanic_pipeline {
          uint32_t vs_usc_vtxins;
          uint32_t vs_usc_vtxouts;
          uint32_t vs_usc_shareds;
+         pco_gfx_ubo_sh vs_ubo_sh;
          uint32_t vs_entry_offset;
          struct pvr_volcanic_vertex_pds_info vertex_pds_info;
 
          uint32_t fs_usc_temps;
          uint32_t fs_usc_coeffs;
          uint32_t fs_usc_shareds;
+         pco_gfx_ubo_sh fs_ubo_sh;
          uint32_t fs_entry_offset;
          bool fs_uses_w;
          bool fs_uses_z;
@@ -940,6 +942,7 @@ struct pvr_volcanic_tex_state_cache_entry {
 };
 
 struct pvr_volcanic_stage_sh_cache {
+   const pco_gfx_ubo_sh *ubo_sh;
    uint32_t valid_gen;
    bool has_tmpl_gens;
    uint32_t tmpl_gen;

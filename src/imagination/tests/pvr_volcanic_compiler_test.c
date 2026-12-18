@@ -8616,6 +8616,79 @@ static void test_volcanic_graphics_codegen_perf(pco_ctx *ctx)
    char *saved_copy = saved_mode ? strdup(saved_mode) : NULL;
    assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
 
+   /* Exercise both graphics stages through descriptor lowering. The robust
+    * fallback must check each channel when only part of a vector fits.
+    */
+   const pco_gfx_ubo_sh ubo = {
+      .count = 1,
+      .spans = { { .sh_start = 16, .ubo_dword_offset = 4, .dword_count = 4 } },
+   };
+   const pco_ubo_sh_span *span = &ubo.spans[0];
+   assert(pvr_volcanic_ubo_dma_dwords(span, 0, 32) == 0);
+   assert(pvr_volcanic_ubo_dma_dwords(span, 0x1002, 32) == 0);
+   assert(pvr_volcanic_ubo_dma_dwords(span, 0x1000, 16) == 0);
+   assert(pvr_volcanic_ubo_dma_dwords(span, 0x1000, 19) == 0);
+   assert(pvr_volcanic_ubo_dma_dwords(span, 0x1000, 31) == 3);
+   assert(pvr_volcanic_ubo_dma_dwords(span, 0x1000, 32) == 4);
+   assert(pvr_volcanic_ubo_dma_dwords(span, 0x1000, UINT32_MAX) == 4);
+   for (unsigned i = 0; i < 6; i++) {
+      const bool fs = i & 1;
+      const bool robust = i >= 2;
+      const bool promote = i < 4;
+      nir_builder b = nir_builder_init_simple_shader(
+         fs ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX,
+         pco_ctx_nir_options(ctx), "volcanic_gfx_ubo_%u", i);
+      b.shader->info.internal = false;
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                               glsl_vec4_type(), "out");
+      out->data.location = fs ? FRAG_RESULT_DATA0 : VARYING_SLOT_POS;
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, 2, 32, nir_imm_int(&b, 0), .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 3, 32, idx, .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_deref_instr *base = nir_build_deref_cast(
+         &b, desc, nir_var_mem_ubo, glsl_vec4_type(), 16);
+      nir_deref_instr *elem = nir_build_deref_ptr_as_array(&b, base, nir_imm_int(&b, 1));
+      nir_store_var(&b, out, nir_load_deref(&b, elem), 0xf);
+
+      pco_binding_data binding = {
+         .range = { .count = 4, .stride = 4 }, .ubo_sh_eligible = true,
+      };
+      pco_data data = { .common.robust_buffer_access = robust };
+      data.common.desc_sets[0] = (pco_descriptor_set_data){
+         .binding_count = 1, .bindings = &binding, .used = true,
+         .range = { .count = 4 },
+      };
+      if (fs) {
+         data.fs.rasterization_samples = 1;
+         data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+         data.fs.blend_opts.rt[0] = (nir_lower_blend_rt){
+            .format = PIPE_FORMAT_R8G8B8A8_UNORM, .rgb = replace, .alpha = replace,
+            .colormask = 0xf,
+         };
+      }
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+      if (fs) {
+         data.fs.outputs[FRAG_RESULT_DATA0].count = 1;
+         data.fs.meta = (pco_range){ .start = 4, .count = 1 };
+      } else {
+         data.vs.varyings[VARYING_SLOT_POS].count = 4;
+         data.vs.vtxouts = 4;
+      }
+      data.common.shareds = 20;
+      data.volcanic.gfx_ubo_sh = promote ? &ubo : NULL;
+      pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, mem_ctx);
+      assert(shader);
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+      struct volcanic_gfx_stats st;
+      validate_and_measure_volcanic_gfx(shader, &st, "gfx static UBO");
+      assert(st.dma_ld_ops == (promote ? 0 : 4));
+      ralloc_free(b.shader);
+   }
+
    /* Shader A: Full-screen textured blit FS (tex2D + PCK U8888 + PSB_WR). */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,

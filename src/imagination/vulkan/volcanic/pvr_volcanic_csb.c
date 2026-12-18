@@ -1922,6 +1922,21 @@ void pvr_volcanic_pack_ppp_terminate(uint32_t width_px,
                                          dwords_out);
 }
 
+uint32_t pvr_volcanic_passtype(bool run_fs,
+                               bool depth_feedback,
+                               bool discard,
+                               bool translucent)
+{
+   if (!run_fs)
+      return VOLCANIC_TA_PASSTYPE_OPAQUE;
+   if (depth_feedback)
+      return VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK;
+   if (discard)
+      return VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH;
+   return translucent ? VOLCANIC_TA_PASSTYPE_TRANSLUCENT
+                      : VOLCANIC_TA_PASSTYPE_OPAQUE;
+}
+
 void pvr_volcanic_pack_pixel_shader_table_entry_ex(
    pvr_dev_addr_t pds_shader_base,
    pvr_dev_addr_t pds_tex_unicode_base,
