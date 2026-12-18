@@ -4747,6 +4747,112 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
       p_vkDestroyPipeline(device, dyn_pipe_st_write, NULL);
    }
 
+   /* 8. CmdClearAttachments depth/stencil-only clears mark DS writes and keep ZLS store. */
+   {
+      LOAD_DEV(vkCmdClearAttachments);
+      const VkClearRect cr = { .rect = { { 0, 0 }, { 256, 256 } }, .layerCount = 1 };
+      const VkAttachmentDescription ds_att_descs[2] = {
+         {
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         },
+         {
+            .format = VK_FORMAT_D24_UNORM_S8_UINT,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         },
+      };
+      const VkAttachmentReference cref_ds = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+      const VkAttachmentReference dsref_ds = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+      const VkSubpassDescription sp_ds = {
+         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &cref_ds,
+         .pDepthStencilAttachment = &dsref_ds,
+      };
+      VkRenderPass rp_dc_store = VK_NULL_HANDLE;
+      assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+         .attachmentCount = 2,
+         .pAttachments = ds_att_descs,
+         .subpassCount = 1,
+         .pSubpasses = &sp_ds,
+      }, NULL, &rp_dc_store) == VK_SUCCESS);
+
+      LOAD_DEV(vkCreateFramebuffer);
+      LOAD_DEV(vkDestroyFramebuffer);
+      LOAD_DEV(vkCmdBeginRenderPass);
+      LOAD_DEV(vkCmdEndRenderPass);
+      VkFramebuffer fb_dc_store = VK_NULL_HANDLE;
+      assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_dc_store,
+         .attachmentCount = 2,
+         .pAttachments = views,
+         .width = 256,
+         .height = 256,
+         .layers = 1,
+      }, NULL, &fb_dc_store) == VK_SUCCESS);
+
+      const VkCommandBufferBeginInfo bi = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+      const VkRenderPassBeginInfo rpb = {
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_dc_store,
+         .framebuffer = fb_dc_store,
+         .renderArea = { { 0, 0 }, { 256, 256 } },
+      };
+
+      VkCommandBuffer cb_d = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb_d) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb_d, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb_d, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdClearAttachments(cb_d, 1, &(VkClearAttachment){
+         .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+         .clearValue.depthStencil = { .depth = 1.0f, .stencil = 0U },
+      }, 1, &cr);
+      p_vkCmdEndRenderPass(cb_d);
+      assert(p_vkEndCommandBuffer(cb_d) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *drv_d = pvr_volcanic_cmd_buffer_from_handle(cb_d);
+      struct pvr_volcanic_sub_cmd *sub_d =
+         list_first_entry(&drv_d->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(sub_d->draw_count == 1U && sub_d->any_draw_writes_depth);
+      const struct zls_elision_expect exp_clear_d =
+         { true, true, true, true, true, true };
+      assert_zls_sub_cmd(sub_d, &exp_clear_d);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb_d);
+
+      VkCommandBuffer cb_s = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb_s) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb_s, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb_s, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdClearAttachments(cb_s, 1, &(VkClearAttachment){
+         .aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT,
+         .clearValue.depthStencil = { .depth = 1.0f, .stencil = 0x42U },
+      }, 1, &cr);
+      p_vkCmdEndRenderPass(cb_s);
+      assert(p_vkEndCommandBuffer(cb_s) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *drv_s = pvr_volcanic_cmd_buffer_from_handle(cb_s);
+      struct pvr_volcanic_sub_cmd *sub_s =
+         list_first_entry(&drv_s->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(sub_s->draw_count == 1U && sub_s->any_draw_writes_stencil);
+      assert_zls_sub_cmd(sub_s, &exp_clear_d);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb_s);
+
+      p_vkDestroyFramebuffer(device, fb_dc_store, NULL);
+      p_vkDestroyRenderPass(device, rp_dc_store, NULL);
+   }
+
    p_vkDestroyPipeline(device, pipe_color_only, NULL);
    p_vkDestroyPipeline(device, pipe_z_read, NULL);
    p_vkDestroyPipeline(device, pipe_z_write, NULL);

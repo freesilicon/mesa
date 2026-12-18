@@ -2088,17 +2088,24 @@ pvr_volcanic_rt_slot_release(struct pvr_rt_dataset *rt_dataset,
 }
 
 static uint32_t
-pvr_volcanic_encode_bgobjdepth(VkFormat ds_format, float depth)
+pvr_volcanic_encode_bgobjdepth(uint64_t isp_zlsctl, float depth)
 {
+   if (isp_zlsctl == 0ULL)
+      return fui(depth);
+
+   uint32_t zlsctl_val = (uint32_t)isp_zlsctl;
+   const struct VOLCANIC_CR_ISP_ZLSCTL zlsctl =
+      pvr_csb_unpack(&zlsctl_val, CR_ISP_ZLSCTL);
    const double clamped =
       isnan(depth) ? 0.0 : (double)CLAMP(depth, 0.0f, 1.0f);
 
-   switch (ds_format) {
-   case VK_FORMAT_D24_UNORM_S8_UINT:
-   case VK_FORMAT_X8_D24_UNORM_PACK32:
+   switch (zlsctl.zformat) {
+   case VOLCANIC_CR_ZLS_FORMAT_D24S8:
       return (uint32_t)(clamped * 16777215.0 + 0.5);
-   case VK_FORMAT_D16_UNORM:
+   case VOLCANIC_CR_ZLS_FORMAT_U16:
       return (uint32_t)(clamped * 65535.0 + 0.5);
+   case VOLCANIC_CR_ZLS_FORMAT_F32Z:
+   case VOLCANIC_CR_ZLS_FORMAT_EXT:
    default:
       return fui(depth);
    }
@@ -2213,7 +2220,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       .border_color_table_addr = pvr_volcanic_border_color_table_addr(device),
       .usc_pixel_output_ctrl = sub_cmd->usc_pixel_output_ctrl,
       .isp_bgobjdepth = pvr_volcanic_encode_bgobjdepth(
-         sub_cmd->ds_format,
+         sub_cmd->isp_zlsctl,
          sub_cmd->depth_clear ? sub_cmd->ds_clear_value.depth : 1.0f),
       .isp_bgobjvals =
          (enable_bg_tag ? 0x200U : 0U) |
