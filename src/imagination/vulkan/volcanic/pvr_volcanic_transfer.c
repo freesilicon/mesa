@@ -1492,18 +1492,6 @@ void pvr_volcanic_finish_gpu_xfer(struct pvr_device *device, bool unquiesced)
       device->volcanic.twiddle_copy_pl = VK_NULL_HANDLE;
    }
 
-   pvr_volcanic_destroy_internal_pipeline(
-      device, device->volcanic.query_ts_pipe, unquiesced);
-   device->volcanic.query_ts_pipe = VK_NULL_HANDLE;
-   if (device->volcanic.query_ts_cs != VK_NULL_HANDLE) {
-      vk_common_DestroyShaderModule(dev_h, device->volcanic.query_ts_cs, NULL);
-      device->volcanic.query_ts_cs = VK_NULL_HANDLE;
-   }
-   if (device->volcanic.query_ts_pl != VK_NULL_HANDLE) {
-      vk_common_DestroyPipelineLayout(dev_h, device->volcanic.query_ts_pl, NULL);
-      device->volcanic.query_ts_pl = VK_NULL_HANDLE;
-   }
-
    device->volcanic.gpu_xfer_comp_ready = false;
 
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
@@ -1572,16 +1560,6 @@ static bool pvr_volcanic_ensure_gpu_comp_xfer(struct pvr_device *device)
       &device->volcanic.twiddle_copy_pl,
       &device->volcanic.twiddle_copy_cs,
       &device->volcanic.twiddle_copy_pipe);
-   if (res == VK_SUCCESS) {
-      res = pvr_volcanic_create_compute_xfer_pipe(
-         device,
-         pvr_volcanic_query_ts_cs_spv,
-         sizeof(pvr_volcanic_query_ts_cs_spv),
-         24U,
-         &device->volcanic.query_ts_pl,
-         &device->volcanic.query_ts_cs,
-         &device->volcanic.query_ts_pipe);
-   }
 
    if (res == VK_SUCCESS)
       device->volcanic.gpu_xfer_comp_ready = true;
@@ -1875,7 +1853,8 @@ bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
        img->vk.image_type != VK_IMAGE_TYPE_2D ||
        img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        !vk_format_is_depth_or_stencil(img->vk.format) ||
-       (range->aspectMask & img->vk.aspects) != img->vk.aspects)
+       (range->aspectMask & img->vk.aspects) == 0U ||
+       !pvr_volcanic_ds_zls_format(img->vk.format, &(uint32_t){ 0 }))
       return false;
 
    const uint32_t mips =
@@ -1887,6 +1866,8 @@ bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 
    const bool has_d = vk_format_has_depth(img->vk.format);
    const bool has_s = vk_format_has_stencil(img->vk.format);
+   const bool clear_d = has_d && (range->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0U;
+   const bool clear_s = has_s && (range->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0U;
    VkDevice dev_h = pvr_device_to_handle(device);
    VkCommandBuffer cb_h = pvr_volcanic_cmd_buffer_to_handle(cmd_buffer);
 
@@ -1912,11 +1893,21 @@ bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          if (PVR_PER_ARCH(CreateImageView)(dev_h, &ivci, NULL, &iv) != VK_SUCCESS)
             return false;
 
-         const VkRenderingAttachmentInfo att = {
+         const VkRenderingAttachmentInfo depth_att = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView = iv,
             .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .loadOp = clear_d ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                              : VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = { .depthStencil = *pDepthStencil },
+         };
+         const VkRenderingAttachmentInfo stencil_att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = iv,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = clear_s ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                              : VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
             .clearValue = { .depthStencil = *pDepthStencil },
          };
@@ -1924,8 +1915,8 @@ bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
             .renderArea = { { 0, 0 }, { ext.width, ext.height } },
             .layerCount = 1U,
-            .pDepthAttachment = has_d ? &att : NULL,
-            .pStencilAttachment = has_s ? &att : NULL,
+            .pDepthAttachment = has_d ? &depth_att : NULL,
+            .pStencilAttachment = has_s ? &stencil_att : NULL,
          };
          PVR_PER_ARCH(CmdBeginRendering)(cb_h, &ri);
          PVR_PER_ARCH(CmdEndRendering)(cb_h);
@@ -2536,40 +2527,6 @@ bool pvr_volcanic_try_gpu_twiddle_i2i(
       DIV_ROUND_UP(w, 8U),
       DIV_ROUND_UP(h, 8U),
       layers);
-   return true;
-}
-
-bool pvr_volcanic_try_gpu_query_ts(
-   struct pvr_volcanic_cmd_buffer *cmd_buffer,
-   struct pvr_query_pool *pool,
-   uint32_t query,
-   uint64_t ts_ns)
-{
-   struct pvr_device *device = cmd_buffer->device;
-   if (!pool || query >= pool->query_count ||
-       !pool->result_buffer || !pool->availability_buffer ||
-       !pvr_volcanic_ensure_gpu_comp_xfer(device))
-      return false;
-
-   const struct {
-      uint64_t result_va;
-      uint64_t avail_va;
-      uint64_t ts_val;
-   } pc = {
-      .result_va = pool->result_buffer->dev_addr.addr + (uint64_t)query * 8ULL,
-      .avail_va = pool->availability_buffer->dev_addr.addr + (uint64_t)query * 4ULL,
-      .ts_val = ts_ns,
-   };
-
-   pvr_volcanic_dispatch_internal_compute(
-      cmd_buffer,
-      device->volcanic.query_ts_pipe,
-      device->volcanic.query_ts_pl,
-      &pc,
-      sizeof(pc),
-      1U,
-      1U,
-      1U);
    return true;
 }
 

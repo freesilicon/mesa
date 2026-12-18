@@ -636,6 +636,7 @@ enum pvr_volcanic_transfer_op_kind {
 
 enum pvr_volcanic_query_op_kind {
    PVR_VOLCANIC_QUERY_OP_WRITE_TIMESTAMP = 0,
+   PVR_VOLCANIC_QUERY_OP_FLUSH_TIMESTAMPS,
    PVR_VOLCANIC_QUERY_OP_RESET_POOL,
    PVR_VOLCANIC_QUERY_OP_COPY_RESULTS,
 };
@@ -888,20 +889,22 @@ struct pvr_volcanic_attachment_state {
 #define PVR_VOLCANIC_TEX_STATE_CACHE_SIZE 64U
 
 struct pvr_volcanic_tex_state_cache_entry {
+   uint32_t valid_gen;
    uint64_t words[6];
    uint32_t size;
    uint32_t base_idx;
 };
 
 struct pvr_volcanic_stage_sh_cache {
-   bool valid;
+   uint32_t valid_gen;
    bool has_tmpl_gens;
    uint32_t tmpl_gen;
    uint32_t push_gen;
    uint32_t dyn_gen;
    uint32_t total_dw;
    uint64_t hash;
-   uint32_t words[512];
+   uint32_t *words;
+   uint32_t words_cap;
    pvr_dev_addr_t code_off;
    pvr_dev_addr_t data_off;
    uint32_t data_dw;
@@ -915,7 +918,7 @@ struct pvr_volcanic_dyn_sh_patch {
 };
 
 struct pvr_volcanic_stage_desc_template {
-   bool valid;
+   uint32_t valid_gen;
    uint32_t gen;
    const struct pvr_volcanic_pipeline *pipe;
    const struct pvr_descriptor_set *sets[PVR_MAX_DESCRIPTOR_SETS];
@@ -928,11 +931,12 @@ struct pvr_volcanic_stage_desc_template {
    uint32_t dyn_patch_count;
    struct pvr_volcanic_dyn_sh_patch
       dyn_patches[PVR_MAX_DESCRIPTOR_SETS * PVR_MAX_DYNAMIC_BUFFERS];
-   uint32_t words[512];
+   uint32_t *words;
+   uint32_t words_cap;
 };
 
 struct pvr_volcanic_vbo_pds_cache {
-   bool valid;
+   uint32_t valid_gen;
    const struct pvr_volcanic_pipeline *pipe;
    uint32_t bindings_mask;
    uint64_t binding_addrs[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
@@ -955,6 +959,49 @@ struct pvr_volcanic_push_set {
    uint32_t bound_set;
 };
 
+#define PVR_VOLCANIC_STAGE_SH_CACHE_WAYS 4U
+#define PVR_VOLCANIC_STAGE_SH_CACHE_SIZE 1024U
+#define PVR_VOLCANIC_STAGE_SH_CACHE_BUCKETS (PVR_VOLCANIC_STAGE_SH_CACHE_SIZE / PVR_VOLCANIC_STAGE_SH_CACHE_WAYS)
+#define PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS 4U
+#define PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE 1024U
+#define PVR_VOLCANIC_STAGE_TMPL_CACHE_BUCKETS (PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE / PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS)
+#define PVR_VOLCANIC_VBO_PDS_CACHE_SIZE 128U
+#define PVR_VOLCANIC_VBO_PDS_CACHE_BUCKETS (PVR_VOLCANIC_VBO_PDS_CACHE_SIZE / 2U)
+#define PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE 512U
+#define PVR_VOLCANIC_RECORDED_BO_CACHE_BUCKETS (PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE / 2U)
+#define PVR_VOLCANIC_RECORDED_PIPE_CACHE_SIZE 512U
+#define PVR_VOLCANIC_RECORDED_PIPE_CACHE_BUCKETS (PVR_VOLCANIC_RECORDED_PIPE_CACHE_SIZE / 2U)
+
+struct pvr_volcanic_cmd_draw_caches {
+   struct {
+      struct pvr_bo *bo;
+      uint32_t valid_gen;
+   } recorded_bo_cache[PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE];
+   uint32_t recorded_bo_cache_next;
+   struct {
+      const struct pvr_volcanic_pipeline *pipe;
+      uint32_t valid_gen;
+   } recorded_pipe_cache[PVR_VOLCANIC_RECORDED_PIPE_CACHE_SIZE];
+   uint32_t recorded_pipe_cache_next;
+   struct pvr_volcanic_tex_state_cache_entry
+      tex_state_cache[PVR_VOLCANIC_TEX_STATE_CACHE_SIZE];
+   struct pvr_volcanic_stage_sh_cache
+      fs_sh_cache[PVR_VOLCANIC_STAGE_SH_CACHE_SIZE];
+   struct pvr_volcanic_stage_sh_cache
+      vs_sh_cache[PVR_VOLCANIC_STAGE_SH_CACHE_SIZE];
+   uint32_t fs_sh_cache_next;
+   uint32_t vs_sh_cache_next;
+   struct pvr_volcanic_stage_desc_template
+      fs_desc_tmpl[PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE];
+   struct pvr_volcanic_stage_desc_template
+      vs_desc_tmpl[PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE];
+   uint32_t fs_desc_tmpl_next;
+   uint32_t vs_desc_tmpl_next;
+   struct pvr_volcanic_vbo_pds_cache
+      vbo_pds_cache[PVR_VOLCANIC_VBO_PDS_CACHE_SIZE];
+   uint32_t vbo_pds_cache_next;
+};
+
 #define PVR_VOLCANIC_MAX_DOUTD_BURSTS 32U
 
 struct pvr_volcanic_cmd_buffer {
@@ -973,6 +1020,7 @@ struct pvr_volcanic_cmd_buffer {
    struct util_dynarray xfb_counter_writes;
 
    struct list_head sub_cmds;
+   struct list_head free_sub_cmds;
    struct list_head bo_list;
    struct list_head suballoc_bo_list;
    struct list_head free_csb_bos;
@@ -1017,28 +1065,10 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_bo *spill_bo;
    size_t spill_bo_size;
 
-   /* Per-command-buffer draw-path caches (texture states, SH uploads, VBO PDS). */
-#define PVR_VOLCANIC_STAGE_SH_CACHE_SIZE 16U
-#define PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE 16U
-#define PVR_VOLCANIC_VBO_PDS_CACHE_SIZE 8U
-   struct pvr_volcanic_tex_state_cache_entry
-      tex_state_cache[PVR_VOLCANIC_TEX_STATE_CACHE_SIZE];
-   struct pvr_volcanic_stage_sh_cache
-      fs_sh_cache[PVR_VOLCANIC_STAGE_SH_CACHE_SIZE];
-   struct pvr_volcanic_stage_sh_cache
-      vs_sh_cache[PVR_VOLCANIC_STAGE_SH_CACHE_SIZE];
-   uint32_t fs_sh_cache_next;
-   uint32_t vs_sh_cache_next;
-   struct pvr_volcanic_stage_desc_template
-      fs_desc_tmpl[PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE];
-   struct pvr_volcanic_stage_desc_template
-      vs_desc_tmpl[PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE];
-   uint32_t fs_desc_tmpl_next;
-   uint32_t vs_desc_tmpl_next;
+   /* Lazily allocated per-command-buffer draw-path caches (zero stack footprint). */
+   uint32_t cache_gen;
    uint32_t desc_tmpl_gen_next;
-   struct pvr_volcanic_vbo_pds_cache
-      vbo_pds_cache[PVR_VOLCANIC_VBO_PDS_CACHE_SIZE];
-   uint32_t vbo_pds_cache_next;
+   struct pvr_volcanic_cmd_draw_caches *caches;
    struct pvr_queue *expand_queue;
    bool expand_accepted;
 };
@@ -1178,11 +1208,6 @@ VkResult pvr_volcanic_emit_gpu_fill_buffer(
    uint64_t dst_va,
    uint64_t fill_size,
    uint32_t data);
-bool pvr_volcanic_try_gpu_query_ts(
-   struct pvr_volcanic_cmd_buffer *cmd_buffer,
-   struct pvr_query_pool *pool,
-   uint32_t query,
-   uint64_t ts_ns);
 uint64_t pvr_volcanic_next_timestamp_ns(struct pvr_device *device);
 
 bool pvr_volcanic_gpu_transfer_enabled(const struct pvr_device *device);
@@ -1258,7 +1283,10 @@ void pvr_volcanic_transfer_ctx_destroy(struct pvr_volcanic_transfer_ctx *ctx);
 
 void pvr_volcanic_dump_rt_rgn_headers(const struct pvr_rt_dataset *rt);
 
+bool pvr_volcanic_ds_zls_format(VkFormat format, uint32_t *zformat_out);
 bool pvr_volcanic_rt_dataset_is_idle(struct pvr_rt_dataset *rt_dataset);
+void pvr_volcanic_rt_cache_promote_mru_locked(struct pvr_device *device,
+                                              uint32_t idx);
 struct pvr_rt_dataset *
 pvr_volcanic_rt_cache_get(struct pvr_device *device,
                           uint32_t width,
