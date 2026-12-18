@@ -2196,6 +2196,29 @@ int main(void)
                  "DCE_SHADER_STATE clamps 5-bit input_size_m1 while keeping full usc_unified_size");
    }
 
+   /* Aspect-specific depth/stencil TEXSTATE formats. */
+   test_check(pvr_volcanic_get_tex_format_aspect(
+                 VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT) ==
+                 VOLCANIC_TEXSTATE_FORMAT_X8U24,
+              "D24_UNORM_S8_UINT depth aspect selects X8U24");
+   test_check(pvr_volcanic_get_tex_format_aspect(
+                 VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT) ==
+                 VOLCANIC_TEXSTATE_FORMAT_U8X24,
+              "D24_UNORM_S8_UINT stencil aspect selects U8X24");
+   test_check(pvr_volcanic_get_tex_format_aspect(
+                 VK_FORMAT_D24_UNORM_S8_UINT,
+                 VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) ==
+                 VOLCANIC_TEXSTATE_FORMAT_ST8U24,
+              "D24_UNORM_S8_UINT combined aspect selects ST8U24");
+   test_check(pvr_volcanic_get_tex_format_aspect(
+                 VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT) ==
+                 VOLCANIC_TEXSTATE_FORMAT_X24X8F32,
+              "D32_SFLOAT_S8_UINT depth aspect selects X24X8F32");
+   test_check(pvr_volcanic_get_tex_format_aspect(
+                 VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT) ==
+                 VOLCANIC_TEXSTATE_FORMAT_X24G8X32,
+              "D32_SFLOAT_S8_UINT stencil aspect selects X24G8X32");
+
    printf("PASS: pvr_volcanic_csbgen (CDM/DCE/PPP/CR/SOFT_RESET/ZLSv2/KMD_STREAM/TEXSTATE/PBESTATE/IPF)\n");
    return 0;
 }

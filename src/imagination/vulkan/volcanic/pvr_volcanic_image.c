@@ -94,7 +94,8 @@ static uint32_t pvr_volcanic_textype_from_view(VkImageViewType view_type,
    }
 }
 
-static uint8_t pvr_volcanic_pipe_swizzle_to_tex(uint8_t pipe_swiz)
+static uint8_t pvr_volcanic_pipe_swizzle_to_tex(unsigned comp,
+                                                uint8_t pipe_swiz)
 {
    switch (pipe_swiz) {
    case PIPE_SWIZZLE_X:
@@ -107,6 +108,9 @@ static uint8_t pvr_volcanic_pipe_swizzle_to_tex(uint8_t pipe_swiz)
       return VOLCANIC_TEXSTATE_SWIZ_SRCCHAN_3;
    case PIPE_SWIZZLE_1:
       return VOLCANIC_TEXSTATE_SWIZ_SRC_ONE;
+   case PIPE_SWIZZLE_NONE:
+      return (comp == 3U) ? VOLCANIC_TEXSTATE_SWIZ_SRC_ONE
+                          : VOLCANIC_TEXSTATE_SWIZ_SRC_ZERO;
    case PIPE_SWIZZLE_0:
    default:
       return VOLCANIC_TEXSTATE_SWIZ_SRC_ZERO;
@@ -132,7 +136,10 @@ static void pvr_volcanic_compose_tex_swizzle(VkFormat vk_format,
       case PIPE_FORMAT_Z16_UNORM:
          pipe_format = PIPE_FORMAT_R16_UINT;
          break;
+      case PIPE_FORMAT_Z24X8_UNORM:
+      case PIPE_FORMAT_Z24_UNORM_S8_UINT:
       case PIPE_FORMAT_Z32_FLOAT:
+      case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
          pipe_format = PIPE_FORMAT_R32_FLOAT;
          break;
       default:
@@ -146,7 +153,7 @@ static void pvr_volcanic_compose_tex_swizzle(VkFormat vk_format,
    util_format_compose_swizzles(fmt_swizzle, input_swizzle, composed);
 
    for (unsigned i = 0; i < 4U; i++)
-      swiz_out[i] = pvr_volcanic_pipe_swizzle_to_tex(composed[i]);
+      swiz_out[i] = pvr_volcanic_pipe_swizzle_to_tex(i, composed[i]);
 }
 
 static void pvr_volcanic_pack_tex_words(
@@ -185,7 +192,10 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    const VkFormat tex_vk_format =
       use_bptc_shadow ? pvr_volcanic_bptc_shadow_format(iview->vk.format)
                       : iview->vk.format;
-   const uint32_t texformat = pvr_arch_get_tex_format(tex_vk_format);
+   const uint32_t texformat =
+      use_bptc_shadow
+         ? pvr_arch_get_tex_format(tex_vk_format)
+         : pvr_arch_get_tex_format_aspect(tex_vk_format, iview->vk.aspects);
    const struct pvr_image_plane *plane =
       use_bptc_shadow ? &image->bptc_shadow_plane : &image->planes[0];
    const enum pvr_memlayout plane_memlayout =

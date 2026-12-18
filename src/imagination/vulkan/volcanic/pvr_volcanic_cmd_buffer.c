@@ -7482,7 +7482,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       pipe && pipe->graphics.fs_pds_primary.pvr_bo != NULL;
    pvr_dev_addr_t fs_pds_blob_off =
       has_fs_pds ? PVR_DEV_ADDR(pipe->graphics.fs_pds_primary.data_offset)
-                 : PVR_DEV_ADDR(device->pds_volcanic_doutu_code.code_offset);
+                 : PVR_DEV_ADDR(device->volcanic.fs_nop_pds.data_offset);
    uint32_t bisect_bgnd_blob[9] = { 0 };
    bool have_bisect_bgnd = false;
    if (bisect_pstbl_bgnd_blob && sub_cmd->color_formats[0] != VK_FORMAT_UNDEFINED) {
@@ -7789,7 +7789,9 @@ static void pvr_volcanic_emit_dce_draw_common(
    const enum VOLCANIC_TA_OBJTYPE objtype =
       pvr_volcanic_ta_objtype(topology, polygon_mode);
    enum VOLCANIC_TA_PASSTYPE passtype;
-   if (pipe && pipe->graphics.fs_uses_depth_feedback)
+   if (!has_fs_pds || rasterizer_discard)
+      passtype = VOLCANIC_TA_PASSTYPE_OPAQUE;
+   else if (pipe && pipe->graphics.fs_uses_depth_feedback)
       passtype = VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK;
    else if (pipe && pipe->graphics.fs_uses_discard)
       passtype = VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH;
@@ -7845,7 +7847,9 @@ static void pvr_volcanic_emit_dce_draw_common(
              pipe->graphics.fs_pds_blob,
              sizeof(sub_cmd->last_fs_pds_blob));
    else
-      memset(sub_cmd->last_fs_pds_blob, 0, sizeof(sub_cmd->last_fs_pds_blob));
+      memcpy(sub_cmd->last_fs_pds_blob,
+             device->volcanic.fs_nop_pds_blob,
+             sizeof(sub_cmd->last_fs_pds_blob));
 
    const uint32_t fs_shared_dwords = fs_usc_bytes / 4U;
    if (fs_shared_dwords > sub_cmd->max_fs_shared_dwords) {
@@ -7949,6 +7953,9 @@ static void pvr_volcanic_emit_dce_draw_common(
                                           &rc_left, &rc_right,
                                           &rc_top, &rc_bottom);
 
+   const bool tag_write_disable =
+      bisect_tagwrite_disable || rasterizer_discard || !has_fs_pds;
+
    struct pvr_volcanic_ppp_state_info ppp_info = {
       .dce_scissor_active = !sc_inactive,
       .upass = (bisect_ppp_upass_ff || bisect_ppp_mode_words) ? 0xFFU : 0U,
@@ -7960,7 +7967,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       .stencil_test_enable = stencil_enable,
       .objtype = objtype,
       .passtype = passtype,
-      .tag_write_disable = bisect_tagwrite_disable,
+      .tag_write_disable = tag_write_disable,
       .depth_write_disable = depth_write_disable,
       .depth_cmp_mode = depth_cmp_mode,
       .point_line_width = point_line_width,
