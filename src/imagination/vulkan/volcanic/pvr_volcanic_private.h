@@ -301,6 +301,9 @@ struct pvr_volcanic_pipeline {
          /* fs.meta shared-register range (from fs_data.fs.meta). */
          uint32_t fs_meta_start;
          uint32_t fs_meta_count;
+         /* Spill tile-buffer VA pairs in SH (2 dwords per tile buffer). */
+         uint32_t fs_tile_buffers_start;
+         uint32_t fs_tile_buffers_count;
          /* gl_FrontFacing op shared register (from sys_vals[FRONT_FACE]). */
          uint32_t fs_front_face_op_start;
          uint32_t fs_front_face_op_count;
@@ -783,9 +786,9 @@ struct pvr_volcanic_sub_cmd {
    uint32_t usc_clear_register[8];
    uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
-   uint32_t eot_usc_words[256];
+   uint32_t eot_usc_words[512];
    uint32_t eot_usc_dwords;
-   uint32_t bgnd_usc_words[256];
+   uint32_t bgnd_usc_words[512];
    uint32_t bgnd_usc_dwords;
    pvr_dev_addr_t bgnd_tex_state_addr;
    uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
@@ -1556,5 +1559,103 @@ VkResult pvr_volcanic_build_tess_shaders(
    void *mem_ctx,
    nir_shader **post_tess_vs_out,
    pco_data *post_tess_vs_data_out);
+
+struct pvr_volcanic_mrt_rt {
+   bool in_tile_buffer;
+   uint8_t pout_or_tb;
+   uint8_t offset_dw;
+   uint8_t dwords;
+};
+
+struct pvr_volcanic_mrt_layout {
+   struct pvr_volcanic_mrt_rt rts[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint32_t onchip_dwords;
+   uint32_t tile_buffer_regs;
+   uint32_t num_tile_buffers;
+};
+
+static inline int
+pvr_volcanic_mrt_alloc_slot(uint32_t *mask,
+                            uint32_t max_out_regs,
+                            uint32_t dwords)
+{
+   const uint32_t align = (dwords >= 2U) ? 2U : 1U;
+   const uint32_t span_mask = BITFIELD_MASK(dwords);
+
+   if (dwords > max_out_regs)
+      return -1;
+
+   for (uint32_t pos = 0U; pos <= (max_out_regs - dwords); pos += align) {
+      if (((*mask >> pos) & span_mask) == 0U) {
+         *mask |= span_mask << pos;
+         return (int)pos;
+      }
+   }
+
+   return -1;
+}
+
+static inline void
+pvr_volcanic_alloc_mrt_layout(const struct pvr_device_info *dev_info,
+                              const VkFormat *formats,
+                              unsigned rt_count,
+                              struct pvr_volcanic_mrt_layout *out)
+{
+   memset(out, 0, sizeof(*out));
+   const uint32_t max_out_regs =
+      (dev_info && PVR_HAS_FEATURE(dev_info, eight_output_registers)) ? 8U : 4U;
+   const unsigned count = MIN2(rt_count, PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+
+   uint32_t onchip_mask = 0U;
+   uint32_t tb_masks[PVR_MAX_TILE_BUFFER_COUNT] = { 0U };
+
+   for (unsigned a = 0U; a < count; a++) {
+      const VkFormat fmt = formats[a];
+      if (fmt == VK_FORMAT_UNDEFINED)
+         continue;
+      const uint32_t fmt_dwords =
+         DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(fmt), 4U);
+      const uint32_t dwords = CLAMP(fmt_dwords, 1U, max_out_regs);
+
+      int pos = pvr_volcanic_mrt_alloc_slot(&onchip_mask, max_out_regs, dwords);
+      if (pos >= 0) {
+         out->rts[a] = (struct pvr_volcanic_mrt_rt){
+            .in_tile_buffer = false,
+            .pout_or_tb = (uint8_t)pos,
+            .offset_dw = 0U,
+            .dwords = (uint8_t)dwords,
+         };
+         out->onchip_dwords = MAX2(out->onchip_dwords, (uint32_t)pos + dwords);
+         out->tile_buffer_regs =
+            MAX2(out->tile_buffer_regs, (uint32_t)pos + dwords);
+         continue;
+      }
+
+      uint32_t tb = 0U;
+      for (; tb < out->num_tile_buffers; tb++) {
+         pos = pvr_volcanic_mrt_alloc_slot(&tb_masks[tb], max_out_regs, dwords);
+         if (pos >= 0)
+            break;
+      }
+
+      if (tb == out->num_tile_buffers) {
+         assert(out->num_tile_buffers < PVR_MAX_TILE_BUFFER_COUNT);
+         tb = MIN2(out->num_tile_buffers, PVR_MAX_TILE_BUFFER_COUNT - 1U);
+         if (out->num_tile_buffers < PVR_MAX_TILE_BUFFER_COUNT)
+            out->num_tile_buffers++;
+         pos = pvr_volcanic_mrt_alloc_slot(&tb_masks[tb], max_out_regs, dwords);
+         assert(pos >= 0);
+      }
+
+      const uint32_t off = (pos >= 0) ? (uint32_t)pos : 0U;
+      out->rts[a] = (struct pvr_volcanic_mrt_rt){
+         .in_tile_buffer = true,
+         .pout_or_tb = (uint8_t)tb,
+         .offset_dw = (uint8_t)off,
+         .dwords = (uint8_t)dwords,
+      };
+      out->tile_buffer_regs = MAX2(out->tile_buffer_regs, off + dwords);
+   }
+}
 
 #endif /* PVR_VOLCANIC_PRIVATE_H */

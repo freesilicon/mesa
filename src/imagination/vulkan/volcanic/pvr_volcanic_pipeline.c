@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          4U
+#define PVR_VOLCANIC_CACHE_VERSION          5U
 
 struct pvr_volcanic_gfx_cache_header {
    uint32_t magic;
@@ -130,6 +130,8 @@ struct pvr_volcanic_gfx_cache_header {
    uint32_t fs_push_const_count;
    uint32_t fs_meta_start;
    uint32_t fs_meta_count;
+   uint32_t fs_tile_buffers_start;
+   uint32_t fs_tile_buffers_count;
    uint32_t fs_front_face_op_start;
    uint32_t fs_front_face_op_count;
    uint32_t fs_scratch_size;
@@ -1543,30 +1545,23 @@ static bool pvr_volcanic_nir_uses_fs_meta(const nir_shader *nir)
 }
 
 static void pvr_volcanic_setup_fragment_data(
+   const struct pvr_device_info *dev_info,
    const struct pvr_volcanic_pipeline *pipeline,
    pco_data *data,
    const pco_data *vs,
    nir_shader *nir,
    struct vk_pipeline_layout *layout)
 {
-   /* Allocate POUT registers (1 dword per R8G8B8A8_UNORM packed RT, or N dwords
-    * for wider formats) in attachment order, matching the PBE emission layout
-    * and honoring VkRenderingAttachmentLocationInfo remapping when present.
-    */
    const unsigned rt_count = MIN2(pipeline->graphics.color_attachment_count,
                                   PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
-   unsigned next_pout = 0U;
-   for (unsigned a = 0; a < rt_count; a++) {
-      const VkFormat vk_fmt = pipeline->graphics.color_formats[a];
-      const unsigned fmt_dwords =
-         vk_fmt != VK_FORMAT_UNDEFINED
-            ? DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(vk_fmt), 4U)
-            : 1U;
-      if (fmt_dwords >= 2U && (next_pout & 1U))
-         next_pout++;
-      const unsigned att_pout = next_pout;
-      next_pout += fmt_dwords;
+   struct pvr_volcanic_mrt_layout mrt;
+   pvr_volcanic_alloc_mrt_layout(dev_info,
+                                 pipeline->graphics.color_formats,
+                                 rt_count,
+                                 &mrt);
 
+   for (unsigned a = 0; a < rt_count; a++) {
+      const struct pvr_volcanic_mrt_rt *rt_loc = &mrt.rts[a];
       const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
       if (loc_idx >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
          continue;
@@ -1584,10 +1579,21 @@ static void pvr_volcanic_setup_fragment_data(
          continue;
       /* Output lowering has already packed the accumulator into dwords. */
       const unsigned dwords = glsl_get_components(var->type);
-      data->fs.outputs[loc] = (pco_range){
-         .start = att_pout,
-         .count = dwords,
-      };
+      if (rt_loc->in_tile_buffer) {
+         data->fs.num_tile_buffers =
+            MAX2(data->fs.num_tile_buffers, (unsigned)rt_loc->pout_or_tb + 1U);
+         data->fs.output_tile_buffers |= BITFIELD_BIT(loc_idx);
+         data->fs.outputs[loc] = (pco_range){
+            .start = rt_loc->pout_or_tb,
+            .offset = rt_loc->offset_dw,
+            .count = dwords,
+         };
+      } else {
+         data->fs.outputs[loc] = (pco_range){
+            .start = rt_loc->pout_or_tb,
+            .count = dwords,
+         };
+      }
    }
 
    /* Allocate coefficient sets (3 dwords per scalar varying) for FS inputs. */
@@ -4081,6 +4087,8 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.fs_push_const_count = src->graphics.fs_push_const_count;
          dst->graphics.fs_meta_start = src->graphics.fs_meta_start;
          dst->graphics.fs_meta_count = src->graphics.fs_meta_count;
+         dst->graphics.fs_tile_buffers_start = src->graphics.fs_tile_buffers_start;
+         dst->graphics.fs_tile_buffers_count = src->graphics.fs_tile_buffers_count;
          dst->graphics.fs_front_face_op_start = src->graphics.fs_front_face_op_start;
          dst->graphics.fs_front_face_op_count = src->graphics.fs_front_face_op_count;
          dst->graphics.fs_scratch_size = src->graphics.fs_scratch_size;
@@ -4230,6 +4238,8 @@ struct pvr_volcanic_gpl_fs_cache_hdr {
    uint32_t fs_push_const_count;
    uint32_t fs_meta_start;
    uint32_t fs_meta_count;
+   uint32_t fs_tile_buffers_start;
+   uint32_t fs_tile_buffers_count;
    uint32_t fs_front_face_op_start;
    uint32_t fs_front_face_op_count;
    uint32_t fs_scratch_size;
@@ -4270,6 +4280,8 @@ struct pvr_volcanic_gpl_epilog_cache_hdr {
    uint32_t usc_shareds;
    uint32_t blend_consts_start;
    uint32_t blend_consts_count;
+   uint32_t tile_buffers_start;
+   uint32_t tile_buffers_count;
    uint8_t blend_consts_needed;
    bool uses_fbfetch;
 };
@@ -4789,6 +4801,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                   pipeline->graphics.fs_push_const_count = hdr->fs_push_const_count;
                   pipeline->graphics.fs_meta_start = hdr->fs_meta_start;
                   pipeline->graphics.fs_meta_count = hdr->fs_meta_count;
+                  pipeline->graphics.fs_tile_buffers_start = hdr->fs_tile_buffers_start;
+                  pipeline->graphics.fs_tile_buffers_count = hdr->fs_tile_buffers_count;
                   pipeline->graphics.fs_front_face_op_start = hdr->fs_front_face_op_start;
                   pipeline->graphics.fs_front_face_op_count = hdr->fs_front_face_op_count;
                   pipeline->graphics.fs_scratch_size = hdr->fs_scratch_size;
@@ -5095,6 +5109,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    pipeline->graphics.fs_blend_consts_needed = sdata->fs.blend_consts_needed;
    pipeline->graphics.fs_meta_start = sdata->fs.meta.start;
    pipeline->graphics.fs_meta_count = sdata->fs.meta.count;
+   pipeline->graphics.fs_tile_buffers_start = sdata->fs.tile_buffers.start;
+   pipeline->graphics.fs_tile_buffers_count = sdata->fs.tile_buffers.count;
    pipeline->graphics.fs_front_face_op_start =
       sdata->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].start;
    pipeline->graphics.fs_front_face_op_count =
@@ -5162,6 +5178,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
          hdr->fs_push_const_count = pipeline->graphics.fs_push_const_count;
          hdr->fs_meta_start = pipeline->graphics.fs_meta_start;
          hdr->fs_meta_count = pipeline->graphics.fs_meta_count;
+         hdr->fs_tile_buffers_start = pipeline->graphics.fs_tile_buffers_start;
+         hdr->fs_tile_buffers_count = pipeline->graphics.fs_tile_buffers_count;
          hdr->fs_front_face_op_start = pipeline->graphics.fs_front_face_op_start;
          hdr->fs_front_face_op_count = pipeline->graphics.fs_front_face_op_count;
          hdr->fs_scratch_size = pipeline->graphics.fs_scratch_size;
@@ -5612,7 +5630,7 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
          },
       },
       .common = {
-         .shareds = blend_const_sh_base,
+         .shareds = uses_blend_consts ? blend_const_sh_base : sh_after_meta,
       },
       .volcanic = {
          .reserved_temps = pipeline->graphics.fs_gpl_abi_temps,
@@ -5728,18 +5746,14 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
    pco_lower_nir(ctx, b.shader, &epilog_data);
    pco_postprocess_nir(ctx, b.shader, &epilog_data);
 
-   unsigned next_pout = 0U;
-   for (unsigned a = 0U; a < rt_count; a++) {
-      const VkFormat vk_fmt = pipeline->graphics.color_formats[a];
-      const unsigned fmt_dwords =
-         vk_fmt != VK_FORMAT_UNDEFINED
-            ? DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(vk_fmt), 4U)
-            : 1U;
-      if (fmt_dwords >= 2U && (next_pout & 1U))
-         next_pout++;
-      const unsigned att_pout = next_pout;
-      next_pout += fmt_dwords;
+   struct pvr_volcanic_mrt_layout mrt;
+   pvr_volcanic_alloc_mrt_layout(&device->pdevice->dev_info,
+                                 pipeline->graphics.color_formats,
+                                 rt_count,
+                                 &mrt);
 
+   for (unsigned a = 0U; a < rt_count; a++) {
+      const struct pvr_volcanic_mrt_rt *rt_loc = &mrt.rts[a];
       const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
       if (loc_idx >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
          continue;
@@ -5756,10 +5770,21 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
       if (!var)
          continue;
       const unsigned dwords = glsl_get_components(var->type);
-      epilog_data.fs.outputs[loc] = (pco_range){
-         .start = att_pout,
-         .count = dwords,
-      };
+      if (rt_loc->in_tile_buffer) {
+         epilog_data.fs.num_tile_buffers =
+            MAX2(epilog_data.fs.num_tile_buffers, (unsigned)rt_loc->pout_or_tb + 1U);
+         epilog_data.fs.output_tile_buffers |= BITFIELD_BIT(loc_idx);
+         epilog_data.fs.outputs[loc] = (pco_range){
+            .start = rt_loc->pout_or_tb,
+            .offset = rt_loc->offset_dw,
+            .count = dwords,
+         };
+      } else {
+         epilog_data.fs.outputs[loc] = (pco_range){
+            .start = rt_loc->pout_or_tb,
+            .count = dwords,
+         };
+      }
    }
    pvr_volcanic_alloc_shader_constants(&epilog_data, MESA_SHADER_FRAGMENT);
 
@@ -5789,6 +5814,8 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
    meta_out->usc_shareds = sdata->common.shareds;
    meta_out->blend_consts_start = sdata->fs.blend_consts.start;
    meta_out->blend_consts_count = sdata->fs.blend_consts.count;
+   meta_out->tile_buffers_start = sdata->fs.tile_buffers.start;
+   meta_out->tile_buffers_count = sdata->fs.tile_buffers.count;
    meta_out->blend_consts_needed = sdata->fs.blend_consts_needed;
    meta_out->uses_fbfetch = sdata->fs.uses.fbfetch;
 
@@ -5961,6 +5988,10 @@ static VkResult pvr_volcanic_gpl_finish_fast_link_fs(
          MAX2(pipeline->graphics.fs_usc_shareds, ep_meta.usc_shareds);
       pipeline->graphics.fs_blend_consts_start = ep_meta.blend_consts_start;
       pipeline->graphics.fs_blend_consts_count = ep_meta.blend_consts_count;
+      if (ep_meta.tile_buffers_count > 0U) {
+         pipeline->graphics.fs_tile_buffers_start = ep_meta.tile_buffers_start;
+         pipeline->graphics.fs_tile_buffers_count = ep_meta.tile_buffers_count;
+      }
       pipeline->graphics.fs_blend_consts_needed = ep_meta.blend_consts_needed;
       pipeline->graphics.is_translucent |= ep_meta.uses_fbfetch;
    }
@@ -6237,7 +6268,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
 
    if (fs_nir) {
       pco_postprocess_nir(ctx, fs_nir, &fs_data);
-      pvr_volcanic_setup_fragment_data(pipeline, &fs_data, &vs_data, fs_nir, fs_layout);
+      pvr_volcanic_setup_fragment_data(&device->pdevice->dev_info,
+                                       pipeline, &fs_data, &vs_data, fs_nir, fs_layout);
       pco_shader *fs_shader = pco_trans_nir(ctx, fs_nir, &fs_data, mem_ctx);
       vk_free2(&device->vk.alloc, allocator, pipeline->graphics.fs_binary_copy);
       pipeline->graphics.fs_binary_copy = NULL;
@@ -6279,6 +6311,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.fs_blend_consts_needed = sdata->fs.blend_consts_needed;
       pipeline->graphics.fs_meta_start = sdata->fs.meta.start;
       pipeline->graphics.fs_meta_count = sdata->fs.meta.count;
+      pipeline->graphics.fs_tile_buffers_start = sdata->fs.tile_buffers.start;
+      pipeline->graphics.fs_tile_buffers_count = sdata->fs.tile_buffers.count;
       pipeline->graphics.fs_front_face_op_start =
          sdata->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].start;
       pipeline->graphics.fs_front_face_op_count =
@@ -6986,6 +7020,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.fs_push_const_count = hdr->fs_push_const_count;
                      pipeline->graphics.fs_meta_start = hdr->fs_meta_start;
                      pipeline->graphics.fs_meta_count = hdr->fs_meta_count;
+                     pipeline->graphics.fs_tile_buffers_start = hdr->fs_tile_buffers_start;
+                     pipeline->graphics.fs_tile_buffers_count = hdr->fs_tile_buffers_count;
                      pipeline->graphics.fs_front_face_op_start = hdr->fs_front_face_op_start;
                      pipeline->graphics.fs_front_face_op_count = hdr->fs_front_face_op_count;
                      pipeline->graphics.fs_scratch_size = hdr->fs_scratch_size;
@@ -7227,7 +7263,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
 
       if (result == VK_SUCCESS && fs_nir) {
          pco_postprocess_nir(ctx, fs_nir, &fs_data);
-         pvr_volcanic_setup_fragment_data(pipeline, &fs_data, &vs_data, fs_nir,
+         pvr_volcanic_setup_fragment_data(&device->pdevice->dev_info,
+                                          pipeline, &fs_data, &vs_data, fs_nir,
                                           pipeline->layout);
          if (pvr_volcanic_nir_uses_intrinsic(fs_nir, nir_intrinsic_load_packed_sample_location_pco) &&
              fs_data.fs.sample_locations.count == 0U) {
@@ -7292,6 +7329,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_blend_consts_needed = sdata->fs.blend_consts_needed;
          pipeline->graphics.fs_meta_start = sdata->fs.meta.start;
          pipeline->graphics.fs_meta_count = sdata->fs.meta.count;
+         pipeline->graphics.fs_tile_buffers_start = sdata->fs.tile_buffers.start;
+         pipeline->graphics.fs_tile_buffers_count = sdata->fs.tile_buffers.count;
          pipeline->graphics.fs_front_face_op_start =
             sdata->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].start;
          pipeline->graphics.fs_front_face_op_count =
@@ -7424,6 +7463,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                hdr->fs_push_const_count = pipeline->graphics.fs_push_const_count;
                hdr->fs_meta_start = pipeline->graphics.fs_meta_start;
                hdr->fs_meta_count = pipeline->graphics.fs_meta_count;
+               hdr->fs_tile_buffers_start = pipeline->graphics.fs_tile_buffers_start;
+               hdr->fs_tile_buffers_count = pipeline->graphics.fs_tile_buffers_count;
                hdr->fs_front_face_op_start = pipeline->graphics.fs_front_face_op_start;
                hdr->fs_front_face_op_count = pipeline->graphics.fs_front_face_op_count;
                hdr->fs_scratch_size = pipeline->graphics.fs_scratch_size;
