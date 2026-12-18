@@ -2362,13 +2362,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       sizeof(submit_info.geometry.fw_stream));
 
    submit_info.fragment.wait = queue->volcanic_wait_sync;
-   /* Enable ISP pixel merging across opaque, translucent, and punch-through
-    * single-sampled passes; disable it when a draw feeds back depth, writes
-    * memory, runs at sample rate, uses alpha-to-coverage, or renders into a
-    * multisampled target.
-    */
    submit_info.fragment.flags.has_depth_buffer = sub_cmd->zls_has_depth;
    submit_info.fragment.flags.has_stencil_buffer = sub_cmd->zls_has_stencil;
+   /* Also cover multisampled jobs without draws (e.g. clear-only passes). */
    submit_info.fragment.flags.disable_pixel_merging =
       sub_cmd->disable_pixel_merging ||
       sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT;
