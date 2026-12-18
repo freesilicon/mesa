@@ -35,6 +35,7 @@
 #include "vk_sync.h"
 #include "volcanic/pvr_volcanic_csb.h"
 #include "volcanic/pvr_volcanic_private.h"
+#include "volcanic/pvr_volcanic_tess_grid.h"
 #include "winsys/powervr/pvr_drm.h"
 
 #define LOAD_INST(fn)                                                \
@@ -2717,6 +2718,69 @@ static void test_d9_quiescent_churn_deltas(
           iterations);
 }
 
+/* Exhaust all supported integral levels at the top of the 16-bit range.
+ * Each cell must contain exactly two unit-area (doubled) triangles, with
+ * the same provoking vertex under winding reversal.
+ */
+static void test_regular_quads(void)
+{
+   const uint8_t alternating[] = { 30, 31, 30, 31, 30, 31 };
+   const uint8_t uniform[] = { 32, 32, 32 };
+   assert(pvr_tess_regular_period(uniform, 3) == 1);
+   assert(pvr_tess_regular_period(alternating, 6) == 2);
+   assert(pvr_tess_regular_period(alternating, 5) == 5);
+
+   uint16_t cw[6 * 64 * 64], ccw[6 * 64 * 64];
+   for (unsigned n = 2; n <= 64; n++) {
+      const unsigned edge = n + 1, base = 65536 - edge * edge;
+      const uint32_t f = fui((float)n);
+      struct pvr_volcanic_tess_patch_desc desc = {
+         .vtx_count = edge * edge, .idx_count = 6 * n * n,
+         .outer = { f, f, f, f }, .inner = { f, f },
+      };
+      assert(pvr_tess_regular_level(&desc) == n);
+      desc.idx_count--;
+      assert(!pvr_tess_regular_level(&desc));
+      desc.idx_count++;
+      desc.outer[1] = fui(n - 1.0f);
+      desc.outer[2] = fui(n + 1.0f);
+      assert(!pvr_tess_regular_level(&desc));
+      desc.outer[1] = desc.outer[2] = f;
+      desc.inner[0] = fui(n - 0.25f);
+      assert(!pvr_tess_regular_level(&desc));
+      desc.inner[0] = f;
+      desc.vtx_count = 0;
+      assert(!pvr_tess_regular_level(&desc));
+      desc.outer[0] = 0x7fc00000; /* NaN */
+      assert(!pvr_tess_regular_level(&desc));
+      for (unsigned i = 0; i <= n; i++) {
+         const float u = pvr_tess_regular_coord(i, n);
+         assert(u + pvr_tess_regular_coord(n - i, n) == 1.0f);
+         assert(!i ? u == 0 : u > pvr_tess_regular_coord(i - 1, n));
+      }
+      memset(cw, 0, sizeof(cw));
+      memset(ccw, 0, sizeof(ccw));
+      pvr_tess_regular_strips(cw, n, base, false);
+      pvr_tess_regular_strips(ccw, n, base, true);
+      uint8_t cells[64 * 64] = { 0 };
+      for (unsigned i = 0; i < desc.idx_count; i += 3) {
+         assert(cw[i] == ccw[i] && cw[i + 1] == ccw[i + 2] && cw[i + 2] == ccw[i + 1]);
+         int x[3], y[3];
+         for (unsigned k = 0; k < 3; k++) {
+            assert(cw[i + k] >= base);
+            x[k] = (cw[i + k] - base) % edge;
+            y[k] = (cw[i + k] - base) / edge;
+         }
+         int u = MIN3(x[0], x[1], x[2]), v = MIN3(y[0], y[1], y[2]);
+         assert(MAX3(x[0], x[1], x[2]) == u + 1 && MAX3(y[0], y[1], y[2]) == v + 1);
+         assert((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]) == 1);
+         cells[v * n + u]++;
+      }
+      for (unsigned i = 0; i < n * n; i++)
+         assert(cells[i] == 2);
+   }
+}
+
 static void test_30_tess_prepass_arena_and_shmem_pool(
    PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    VkDevice device,
@@ -3173,11 +3237,11 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
    assert(warm_tess_bos == 0U);
    assert(warm_bos <= 1U);
 
-   /* Reuse the clean-room TCS, changing just its float OpConstant. Level
-    * three exercises the general generator; sixteen and thirty-two must
-    * avoid CPU expansion, including across a store/load job boundary.
+   /* Level three exercises the fused VS with both general generation
+    * (simultaneous use) and count-only recording. Sixteen and thirty-two
+    * keep the static grid, including across store/load job boundaries.
     */
-   const unsigned levels[] = { 3, 16, 32 };
+   const unsigned levels[] = { 3, 16, 32, 3 };
    for (unsigned i = 0; i < ARRAY_SIZE(levels); i++) {
       uint32_t code[ARRAY_SIZE(spv_tess4_tcs)];
       memcpy(code, spv_tess4_tcs, sizeof(code));
@@ -3197,11 +3261,17 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
       VkPipeline variant;
       assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gp_info,
                                          NULL, &variant) == VK_SUCCESS);
+      const struct pvr_volcanic_pipeline *v = pvr_volcanic_pipeline_from_handle(variant);
+      assert(v->graphics.tess_eval_vs == (levels[i] == 3));
+      assert(v->graphics.vs_gs_out_va_count == (levels[i] == 3 ? 4 : 2));
+      assert(!!v->graphics.tes_cs_pipeline == (levels[i] != 3));
       const unsigned draws = levels[i] == 3 ? 2 : 50;
       const unsigned patches = levels[i] == 32 ? 200 : 100;
+      const bool count_only = levels[i] == 3 && i != 0;
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = i == 0 ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT : 0,
       }) == VK_SUCCESS);
       p_vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
          .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -3223,7 +3293,9 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
          assert(sub->tess_triangles <= PVR_VOLCANIC_TESS_KICK_TRIANGLES);
          if (jobs++)
             assert(sub->color_load_mask == 1 && !sub->color_clear_mask);
-         if (levels[i] == 3) {
+         if (count_only) {
+            assert(!pre->tess_resets.size && sub->indirect_draws.size);
+         } else if (levels[i] == 3) {
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
             assert(pre->tess_resets.size == 2 * sizeof(*r));
             assert(r[0].draw_cmd_map && r[1].draw_cmd_map);
@@ -3257,7 +3329,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
          }
       }
       assert(jobs == (levels[i] == 32 ? 10 : levels[i] == 16 ? 2 : 1));
-      assert(dispatches == draws * (levels[i] == 3 ? 3 : 2));
+      assert(dispatches == draws * (count_only ? 1 : 2));
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       p_vkDestroyPipeline(device, variant, NULL);
       p_vkDestroyShaderModule(device, gstages[1].module, NULL);
@@ -3539,6 +3611,7 @@ int main(void)
    test_d7_constrained_pairwise_matrix(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
    test_mrt8_mixed_load_and_bgnd_bounds(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
    test_d9_quiescent_churn_deltas(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
+   test_regular_quads();
    test_30_tess_prepass_arena_and_shmem_pool(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
 
    uninstall_winsys_spy(pvr_dev);

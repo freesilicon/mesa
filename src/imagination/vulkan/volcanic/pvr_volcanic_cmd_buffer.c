@@ -36,6 +36,7 @@
 #include "pvr_query.h"
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_private.h"
+#include "pvr_volcanic_tess_grid.h"
 #include "util/bitscan.h"
 #include "util/list.h"
 #include "util/macros.h"
@@ -7317,7 +7318,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
    if (scratch_size == 0U &&
        spill_size == 0U &&
        !xfb_active &&
-       !(!fragment && pipe->graphics.vs_gs_out_va_count == 2U)) {
+       (fragment || !pipe->graphics.vs_gs_out_va_count)) {
       for (uint32_t w = 0U; w < PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS; w++) {
          struct pvr_volcanic_stage_desc_template *cand =
             &tmpls[tmpl_bucket * PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS + w];
@@ -7457,11 +7458,15 @@ static bool pvr_volcanic_build_stage_sh_pds(
       assert(start + PVR_VOLCANIC_XFB_SH_COUNT <= total_sh_dw);
       memcpy(sh_buf + start, cmd_buffer->xfb.shared, sizeof(cmd_buffer->xfb.shared));
    }
-   if (!fragment && pipe->graphics.vs_gs_out_va_count == 2U) {
+   if (!fragment && pipe->graphics.vs_gs_out_va_count) {
       unsigned start = pipe->graphics.vs_gs_out_va_start;
-      assert(start + 2U <= total_sh_dw);
-      sh_buf[start + 0U] = (uint32_t)(cmd_buffer->draw.gs_out_vbo_va & 0xffffffffULL);
+      assert(start + pipe->graphics.vs_gs_out_va_count <= total_sh_dw);
+      sh_buf[start + 0U] = (uint32_t)cmd_buffer->draw.gs_out_vbo_va;
       sh_buf[start + 1U] = (uint32_t)(cmd_buffer->draw.gs_out_vbo_va >> 32);
+      if (pipe->graphics.tess_eval_vs) {
+         sh_buf[start + 2U] = (uint32_t)cmd_buffer->draw.tess_patch_buf_va;
+         sh_buf[start + 3U] = (uint32_t)(cmd_buffer->draw.tess_patch_buf_va >> 32);
+      }
    }
    const uint64_t zero_va =
       (device->null_state.zero_bo && device->null_state.zero_bo->vma)
@@ -7666,7 +7671,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
 
    bool updated_tmpl = false;
    if (scratch_size == 0U && spill_size == 0U && !xfb_active &&
-       !(!fragment && pipe->graphics.vs_gs_out_va_count == 2U)) {
+       (fragment || !pipe->graphics.vs_gs_out_va_count)) {
       const uint32_t tmpl_base_slot =
          tmpl_bucket * PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS;
       uint32_t tmpl_slot =
@@ -10850,6 +10855,7 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
       MAX2(pipe->graphics.tess_tes_out_dwords, 1U) * 4U;
    const uint32_t level = pipe->graphics.tess_grid_level;
    const bool grid = tess_flags & PVR_VOLCANIC_TESS_GRID_BIT;
+   const bool count_only = tess_flags & PVR_VOLCANIC_TESS_COUNT_ONLY_BIT;
    const struct pvr_volcanic_tess_limits limits =
       pvr_volcanic_tess_limits(patch_count, tes_stride_bytes, level, point_mode);
    const uint32_t alloc_vtx = grid ? patch_count * (level + 1) * (level + 1)
@@ -10922,9 +10928,9 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
       res = pvr_volcanic_alloc_tess_gpu(cmd, vs_scratch_bytes, &vs_scratch_va);
    if (res == VK_SUCCESS)
       res = pvr_volcanic_alloc_tess_gpu(cmd, patch_buf_bytes, &patch_buf_va);
-   if (res == VK_SUCCESS && !grid)
+   if (res == VK_SUCCESS && !grid && !count_only)
       res = pvr_volcanic_alloc_tess_gpu(cmd, (uint64_t)alloc_vtx * 16U, &coord_va);
-   if (res == VK_SUCCESS) {
+   if (res == VK_SUCCESS && !count_only && !pipe->graphics.tess_eval_vs) {
       const uint64_t size = (uint64_t)alloc_vtx * tes_stride_bytes;
       /* Each slot is used at most once in a graphics job. Never alias
        * draw-local scratch, or depend on a CDM fence to retire TA reads.
@@ -10943,7 +10949,7 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
          res = pvr_volcanic_alloc_tess_gpu(cmd, size, &tes_vbo_va);
       }
    }
-   if (res == VK_SUCCESS && !point_mode && !grid) {
+   if (res == VK_SUCCESS && !point_mode && !grid && !count_only) {
       if (cmd->xfb.active && !has_gs) {
          res = pvr_volcanic_alloc_tess_uncached(
             cmd, (uint64_t)alloc_idx * 4U, &ibo_va, &ibo_map);
@@ -10975,7 +10981,7 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
    };
    if (grid) {
       draw_cmd_map->vtx_count = alloc_vtx;
-   } else {
+   } else if (!count_only) {
       const struct pvr_volcanic_tess_reset tess_reset = {
          .draw_cmd_map = draw_cmd_map,
          .patch_count = patch_count,
@@ -11043,6 +11049,9 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
    if (cmd->status != VK_SUCCESS)
       return cmd->status;
 
+   if (count_only)
+      goto done;
+
    pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
 
    if (!grid) {
@@ -11054,6 +11063,11 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
       if (cmd->status != VK_SUCCESS)
          return cmd->status;
       pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
+   }
+
+   if (pipe->graphics.tess_eval_vs) {
+      tes_vbo_va = coord_va;
+      goto done;
    }
 
    /* Pass 3: Tessellation evaluation shader. */
@@ -11075,6 +11089,7 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
          return cmd->status;
    }
 
+done:
    *params_map_out = params_map;
    *draw_cmd_map_out = draw_cmd_map;
    *patch_desc_map_out = patch_desc_map;
@@ -11103,7 +11118,8 @@ pvr_volcanic_record_tess_draw(struct pvr_volcanic_cmd_buffer *cmd,
 {
    const struct pvr_volcanic_pipeline *pipe = cmd->draw.gfx_pipeline;
    if (!pipe || !pipe->graphics.is_tess || !pipe->graphics.tcs_cs_pipeline ||
-       !pipe->graphics.tess_gen_pipeline || !pipe->graphics.tes_cs_pipeline)
+       !pipe->graphics.tess_gen_pipeline ||
+       (!pipe->graphics.tes_cs_pipeline && !pipe->graphics.tess_eval_vs))
       return;
 
    const uint32_t patch_cp = pvr_volcanic_tess_patch_cp_for_draw(cmd, pipe);
@@ -11118,6 +11134,12 @@ pvr_volcanic_record_tess_draw(struct pvr_volcanic_cmd_buffer *cmd,
    const uint32_t level = pipe->graphics.tess_grid_level;
    const uint32_t stride = MAX2(pipe->graphics.tess_tes_out_dwords, 1U) * 4U;
    const uint64_t patches = (uint64_t)prims_per_inst * instances;
+   /* Direct, exclusively pending draws can use the existing post-CDM
+    * readback to choose topology before allocating coordinates or indices.
+    * Do not rewrite descriptors shared by simultaneous submissions.
+    */
+   if (pipe->graphics.tess_eval_vs && !cmd->xfb.active && !gfx_sub->simultaneous_use)
+      tess_flags |= PVR_VOLCANIC_TESS_COUNT_ONLY_BIT;
    const uint32_t density = level ? level : 16U;
    const uint64_t triangles = MIN2(patches, UINT32_MAX) * 2 * density * density;
    /* Bound parameter-buffer pressure on long overlapping draws. Only
@@ -11752,6 +11774,56 @@ pvr_volcanic_replay_tess_gs_slices(struct pvr_volcanic_cmd_buffer *work,
    return work->status;
 }
 
+/* The template is immutable and contains no shader data. Its fourth
+ * coordinate word steps the control patch index between instances.
+ */
+static VkResult
+pvr_volcanic_tess_template(struct pvr_volcanic_cmd_buffer *work,
+                           const uint8_t *levels,
+                           unsigned count, unsigned vertices, unsigned indices,
+                           bool swap, uint64_t *coord_va, uint64_t *ibo_va)
+{
+   if (work->tess_template.swap == swap && work->tess_template.count == count &&
+       !memcmp(work->tess_template.levels, levels, count)) {
+      *coord_va = work->tess_template.coords;
+      *ibo_va = work->tess_template.indices;
+      return VK_SUCCESS;
+   }
+
+   struct coord {
+      float u, v;
+      uint32_t patch, period;
+   };
+   const size_t bytes = vertices * sizeof(struct coord) + indices * sizeof(uint16_t);
+   void *map;
+   VkResult res = pvr_volcanic_alloc_tess_uncached(work, bytes, coord_va, &map);
+   if (res != VK_SUCCESS)
+      return res;
+   struct coord *out = map;
+   uint16_t *ibo = (uint16_t *)(out + vertices);
+   *ibo_va = *coord_va + vertices * sizeof(*out);
+   work->tess_template.coords = *coord_va;
+   work->tess_template.indices = *ibo_va;
+   work->tess_template.count = count;
+   memcpy(work->tess_template.levels, levels, count);
+   work->tess_template.swap = swap;
+   unsigned base = 0;
+   for (unsigned i = 0; i < count; i++) {
+      const unsigned n = levels[i];
+      pvr_tess_regular_strips(ibo, n, base, swap);
+      ibo += 6 * n * n;
+      base += (n + 1) * (n + 1);
+      float uv[65];
+      for (unsigned x = 0; x <= n; x++)
+         uv[x] = pvr_tess_regular_coord(x, n);
+      for (unsigned y = 0; y <= n; y++) {
+         for (unsigned x = 0; x <= n; x++)
+            *out++ = (struct coord){ uv[x], uv[y], i, count };
+      }
+   }
+   return VK_SUCCESS;
+}
+
 static VkResult
 pvr_volcanic_expand_tess_draw(
    struct pvr_volcanic_cmd_buffer *work,
@@ -11774,13 +11846,19 @@ pvr_volcanic_expand_tess_draw(
 
    struct pvr_volcanic_tess_draw_cmd cmd0;
    memcpy(&cmd0, dc, sizeof(cmd0));
+   const bool eval_vs = pipe->graphics.tess_eval_vs;
+   if (eval_vs && !params_map)
+      return vk_error(work->device, VK_ERROR_INITIALIZATION_FAILED);
+   const bool count_only = eval_vs && (params_map->tess_flags & PVR_VOLCANIC_TESS_COUNT_ONLY_BIT);
 
    const bool point_mode = pipe->graphics.tess_point_mode;
    const bool has_gs = pipe->graphics.tess_has_gs;
    const uint32_t k_verts =
       point_mode ? 1U : (pipe->graphics.tess_domain == 2U ? 2U : 3U);
 
-   if (cmd0.overflow == 0U) {
+   if (!count_only && cmd0.overflow == 0U) {
+      if (eval_vs)
+         work->draw.tess_patch_buf_va = params_map->patch_buf_va;
       if (has_gs && cmd0.gs_overflow != 0U) {
          const uint32_t total_prims =
             point_mode ? cmd0.vtx_count : (cmd0.idx_count / k_verts);
@@ -11814,22 +11892,34 @@ pvr_volcanic_expand_tess_draw(
       if (p >= patch_count)
          break;
 
+      /* Split at patch boundaries. A nonregular run keeps absolute patch
+       * IDs and goes through the normal generator with its own header.
+       */
+      uint8_t levels[ARRAY_SIZE(work->tess_template.levels)];
+      const bool regular = count_only && pvr_tess_regular_level(&pdescs[p]);
+      const uint32_t vtx_limit = regular ? 65536U : eff_vtx_limit;
       uint32_t p_start = p;
       uint32_t c_vtx = 0U;
       uint32_t c_idx = 0U;
       while (p < patch_count) {
-         uint32_t pv = pdescs[p].vtx_count;
-         uint32_t pi = pdescs[p].idx_count;
+         const uint32_t pv = pdescs[p].vtx_count;
+         const uint32_t pi = pdescs[p].idx_count;
+         const unsigned n = count_only ? pvr_tess_regular_level(&pdescs[p]) : 0;
          if (p > p_start &&
-             ((uint64_t)c_vtx + pv > eff_vtx_limit ||
-              (!point_mode && (uint64_t)c_idx + pi > eff_idx_limit)))
+             ((uint64_t)c_vtx + pv > vtx_limit ||
+              (!point_mode && (uint64_t)c_idx + pi > eff_idx_limit) ||
+              regular != (n != 0) || (regular && p - p_start == ARRAY_SIZE(levels))))
             break;
-         pdescs[p].vtx_base = c_vtx;
-         pdescs[p].idx_base = c_idx;
+         if (regular) {
+            levels[p - p_start] = n;
+         } else {
+            pdescs[p].vtx_base = c_vtx;
+            pdescs[p].idx_base = c_idx;
+         }
          c_vtx += pv;
          c_idx += pi;
          p++;
-         if (c_vtx >= eff_vtx_limit || (!point_mode && c_idx >= eff_idx_limit))
+         if (c_vtx >= vtx_limit || (!point_mode && c_idx >= eff_idx_limit))
             break;
       }
       uint32_t p_end = p;
@@ -11845,9 +11935,29 @@ pvr_volcanic_expand_tess_draw(
       uint64_t c_gs_stream_vas[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U] = { 0 };
       uint32_t c_gs_stream_max[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U] = { 0 };
 
-      VkResult res = pvr_volcanic_alloc_tess_gpu(work, (uint64_t)c_vtx * 16U,
-                                                 &c_coord_va);
-      if (res == VK_SUCCESS) {
+      VkResult res;
+      if (regular) {
+         const unsigned period = pvr_tess_regular_period(levels, p_end - p_start);
+         const unsigned repeats = (p_end - p_start) / period;
+         const unsigned indices = c_idx / repeats;
+         res = pvr_volcanic_tess_template(work, levels, period, c_vtx / repeats,
+                                          indices, params_map->tess_flags & BITFIELD_BIT(3),
+                                          &c_coord_va, &c_ibo_va);
+         if (res != VK_SUCCESS)
+            return res;
+         work->draw.tess_patch_buf_va = params_map->patch_buf_va +
+            (uint64_t)p_start * pipe->graphics.tess_patch_stride_dw * 4;
+         work->draw.gs_out_vbo_va = c_coord_va;
+         work->draw.is_tess_ibo = true;
+         work->draw.tess_ibo_map = NULL;
+         work->draw.index_buffer_va = PVR_DEV_ADDR(c_ibo_va);
+         work->draw.index_buffer_size = indices * 2U;
+         work->draw.index_type = VOLCANIC_DCE_INDEX_TYPE_UINT16;
+         pvr_volcanic_draw(work, true, indices, repeats, 0U, 0, 0U, 0U);
+         continue;
+      }
+      res = pvr_volcanic_alloc_tess_gpu(work, (uint64_t)c_vtx * 16U, &c_coord_va);
+      if (res == VK_SUCCESS && !eval_vs) {
          res = pvr_volcanic_alloc_tess_gpu(
             work, (uint64_t)c_vtx * tes_stride_bytes, &c_tes_vbo_va);
       }
@@ -11936,7 +12046,10 @@ pvr_volcanic_expand_tess_draw(
                                          pipe->graphics.tess_gen_pipeline,
                                          DIV_ROUND_UP(p_end - p_start, 64U), 1U, 1U,
                                          false, c_params_addr.addr);
-      if (work->status == VK_SUCCESS) {
+      if (eval_vs) {
+         work->draw.tess_patch_buf_va = params_map->patch_buf_va;
+         c_tes_vbo_va = c_coord_va;
+      } else if (work->status == VK_SUCCESS) {
          pvr_volcanic_emit_cdm_fence(work, comp);
          pvr_volcanic_emit_compute_dispatch(work, comp,
                                             pipe->graphics.tes_cs_pipeline,

@@ -347,6 +347,7 @@ struct pvr_volcanic_pipeline {
          bool tess_ccw;
          bool tess_point_mode;
          bool tess_has_gs;
+         bool tess_eval_vs; /* Pure TES evaluated directly by the indexed VS. */
          bool tess_use_global_vs;
          uint8_t tess_domain;  /* 0 = triangles, 1 = quads, 2 = isolines */
          uint8_t tess_spacing; /* 0 = equal, 1 = frac_odd, 2 = frac_even */
@@ -700,6 +701,7 @@ struct pvr_volcanic_shmem_patch {
 
 #define PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE (2U * 1024U * 1024U)
 #define PVR_VOLCANIC_TESS_GRID_BIT BITFIELD_BIT(4)
+#define PVR_VOLCANIC_TESS_COUNT_ONLY_BIT BITFIELD_BIT(5)
 #define PVR_VOLCANIC_TESS_KICK_TRIANGLES (2U * 1024U * 1024U)
 
 struct pvr_volcanic_tess_limits {
@@ -917,6 +919,7 @@ struct pvr_volcanic_draw_state {
    uint32_t push_const_gen;
    uint32_t dyn_offset_gen;
    uint64_t gs_out_vbo_va;
+   uint64_t tess_patch_buf_va; /* Second VA for the fused TES vertex shader. */
    bool is_tess_ibo;
    void *tess_ibo_map;
 };
@@ -1123,6 +1126,14 @@ struct pvr_volcanic_cmd_buffer {
       uint32_t level;
       bool swap;
    } tess_grid;
+
+   /* Read-only regular quad template, local to one submit-time expansion. */
+   struct {
+      uint64_t coords, indices;
+      unsigned count;
+      bool swap;
+      uint8_t levels[256];
+   } tess_template;
 
    /* Lazily allocated per-command-buffer draw-path caches (zero stack footprint). */
    uint32_t cache_gen;
@@ -1468,7 +1479,7 @@ struct pvr_volcanic_tess_params {
    uint64_t patch_desc_va;     /* offset 8 */
    uint64_t tess_coord_va;     /* offset 16 */
    uint64_t tess_ibo_va;       /* offset 24 */
-   uint32_t tess_flags;        /* offset 32: spacing[1:0] | point<<2 | swap<<3 | grid<<4 */
+   uint32_t tess_flags;        /* offset 32: spacing[1:0] | point<<2 | swap<<3 | grid<<4 | count_only<<5 */
 
    uint32_t patch_count;
    uint32_t prims_per_instance;
