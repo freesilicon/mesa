@@ -60,12 +60,15 @@ typedef struct _pco_range {
    };
 } pco_range;
 
+#define PCO_MAX_VERTEX_ATTRIBS 32U
+#define PCO_VS_ATTRIB_SLOTS (VERT_ATTRIB_GENERIC0 + PCO_MAX_VERTEX_ATTRIBS)
+
 /** PCO vertex shader-specific data. */
 typedef struct _pco_vs_data {
    /** Attributes/input mappings. */
-   pco_range attribs[VERT_ATTRIB_MAX];
+   pco_range attribs[PCO_VS_ATTRIB_SLOTS];
 
-   enum pipe_format attrib_formats[VERT_ATTRIB_MAX];
+   enum pipe_format attrib_formats[PCO_VS_ATTRIB_SLOTS];
 
    /** Varyings/output mappings. */
    pco_range varyings[VARYING_SLOT_MAX];

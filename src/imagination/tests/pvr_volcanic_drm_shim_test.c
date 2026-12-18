@@ -5347,6 +5347,10 @@ static int run_shim_test_cache(enum fence_mode mode,
          assert(feat14.indexTypeUint8 == VK_TRUE);
          assert(feat14.hostImageCopy == VK_FALSE);
          assert(feat14.pipelineProtectedAccess == VK_FALSE);
+         assert(props2.properties.limits.maxVertexInputAttributeOffset >= 65535U);
+         assert(props2.properties.limits.maxVertexInputBindingStride >= 0x80000000U);
+         assert(props2.properties.limits.maxVertexOutputComponents >= 128U);
+         assert(props2.properties.limits.maxFragmentInputComponents >= 128U);
 
          printf("Enumerated Volcanic device: %s (subgroupSize=%u, maxInvoc=%u, maxSSBO=%u)\n",
                 props2.properties.deviceName,
