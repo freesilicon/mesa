@@ -452,6 +452,11 @@ static void pvr_volcanic_init_descriptors_for_stages(
          desc_set_data->bindings[b].buffer_offset_is_zero =
             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+         desc_set_data->bindings[b].ubo_sh_eligible =
+            nir->info.stage == MESA_SHADER_COMPUTE && !set_layout->in_memory &&
+            lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+            lb->descriptor_count == 1 &&
+            !(lb->flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
          desc_set_data->bindings[b].is_inline_ubo =
             lb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
          desc_set_data->bindings[b].offset = lb->offset;
@@ -1726,10 +1731,10 @@ static void pvr_volcanic_setup_compute_ubo_sh_spans(
    data->cs.usc_base_shareds = data->common.shareds;
    data->cs.ubo_sh_span_count = 0U;
 
-   if (!layout || data->common.robust_buffer_access)
+   if (!layout)
       return;
 
-   const unsigned max_ubo_sh_end = 480U;
+   const unsigned max_ubo_sh_end = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
    if (data->common.shareds >= max_ubo_sh_end)
       return;
 
@@ -1763,7 +1768,7 @@ static void pvr_volcanic_setup_compute_ubo_sh_spans(
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_load_ubo ||
+            if (intr->intrinsic != pco_ubo_sh_load_op(&data->common) ||
                 !nir_src_is_const(intr->src[0]) ||
                 !nir_src_is_const(intr->src[1]) ||
                 intr->def.bit_size != 32U ||
@@ -1779,15 +1784,9 @@ static void pvr_volcanic_setup_compute_ubo_sh_spans(
             const unsigned binding = packed_desc >> 16;
             if (set >= layout->set_count || !layout->set_layouts[set])
                continue;
-            const struct pvr_descriptor_set_layout *set_layout =
-               vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
             const pco_descriptor_set_data *ds = &data->common.desc_sets[set];
-            if (binding >= set_layout->binding_count || !ds->bindings ||
-                ds->in_memory || ds->bindings[binding].is_inline_ubo ||
-                !ds->bindings[binding].buffer_offset_is_zero ||
-                set_layout->bindings[binding].type !=
-                   VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                set_layout->bindings[binding].descriptor_count != 1U)
+            if (binding >= ds->binding_count || !ds->bindings ||
+                ds->in_memory || !ds->bindings[binding].ubo_sh_eligible)
                continue;
 
             const uint32_t byte_off = nir_src_as_uint(intr->src[1]);

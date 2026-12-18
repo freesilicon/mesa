@@ -15,6 +15,7 @@
 
 #include "common/pvr_limits.h"
 #include "compiler/shader_enums.h"
+#include "nir/nir_intrinsics.h"
 #include "nir/nir_lower_blend.h"
 #include "nir/nir_xfb_info.h"
 #include "util/format/u_format.h"
@@ -226,6 +227,9 @@ typedef struct _pco_binding_data {
    /** The uploaded buffer base already includes the binding offset. */
    bool buffer_offset_is_zero;
 
+   /** A single static compute UBO eligible for a direct DOUTD preload. */
+   bool ubo_sh_eligible;
+
    /** Volcanic in-memory descriptor byte/slot offsets (~0U if none/dynamic). */
    uint32_t offset;
    uint32_t stride;
@@ -311,6 +315,16 @@ typedef struct _pco_common_data {
    bool image_sliced_view_of_3d;
    bool multiview;
 } pco_common_data;
+
+/* The bounded PCO buffer op uses the same descriptor ABI for UBOs and
+ * SSBOs. Only a static UBO binding can own a span. Never match an ordinary
+ * robust load_ubo: it may be a widened subword read in a partial dword.
+ */
+static inline nir_intrinsic_op pco_ubo_sh_load_op(const pco_common_data *common)
+{
+   return common->robust_buffer_access ? nir_intrinsic_load_ssbo_bounded_pco
+                                       : nir_intrinsic_load_ubo;
+}
 
 /** PCO shader data. */
 typedef struct _pco_data {

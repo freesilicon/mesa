@@ -14942,6 +14942,65 @@ int main(void)
          ralloc_free(cb.shader);
       }
 
+      /* A variable offset and a widened halfword must still issue guarded
+       * DMA.LDs even if the same binding and dword have a promoted span.
+       * Also exercise the bounded fallback when the span budget runs out.
+       */
+      enum { CONSTANT, VARIABLE, HALFWORD, NO_SPAN };
+      for (unsigned mode = CONSTANT; mode <= NO_SPAN; mode++) {
+         nir_builder cb = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+            "volcanic_robust_ubo_sh_%u", mode);
+         cb.shader->info.internal = false;
+         cb.shader->info.workgroup_size[0] = 16;
+         cb.shader->info.workgroup_size[1] = cb.shader->info.workgroup_size[2] = 1;
+         nir_def *idx = nir_vulkan_resource_index(
+            &cb, 2, 32, nir_imm_int(&cb, 0), .desc_set = 0, .binding = 0,
+            .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+         nir_def *desc = nir_load_vulkan_descriptor(
+            &cb, 3, 32, idx, .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+         nir_deref_instr *array = nir_build_deref_cast(
+            &cb, desc, nir_var_mem_ubo, glsl_uint_type(), 4);
+         nir_def *lid = nir_load_local_invocation_index(&cb);
+         nir_def *val = nir_load_deref(&cb, array);
+         if (mode == VARIABLE) {
+            nir_deref_instr *elem = nir_build_deref_ptr_as_array(&cb, array, lid);
+            val = nir_iadd(&cb, val, nir_load_deref(&cb, elem));
+         } else if (mode == HALFWORD) {
+            nir_deref_instr *half = nir_build_deref_cast(
+               &cb, desc, nir_var_mem_ubo, glsl_uint16_t_type(), 2);
+            val = nir_iadd(&cb, val, nir_u2u32(&cb, nir_load_deref(&cb, half)));
+         }
+         nir_def *out = nir_vec2(&cb, nir_ishl_imm(&cb, lid, 2), nir_imm_int(&cb, 0));
+         nir_store_global_2x32(&cb, val, out, .write_mask = 1, .align_mul = 4);
+
+         pco_binding_data binding = {
+            .range = { .count = 4, .stride = 4 }, .buffer_offset_is_zero = true,
+            .ubo_sh_eligible = true,
+         };
+         pco_data data = { .common.robust_buffer_access = true };
+         data.common.desc_sets[0] = (pco_descriptor_set_data){
+            .binding_count = 1, .bindings = &binding, .used = true,
+            .range = { .count = 4 },
+         };
+         pco_preprocess_nir(volcanic_ctx, cb.shader, &data);
+         pco_lower_nir(volcanic_ctx, cb.shader, &data);
+         pco_postprocess_nir(volcanic_ctx, cb.shader, &data);
+         data.cs.workgroup_size[0] = 16;
+         data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+         data.common.shareds = 20;
+         data.cs.ubo_sh_spans[0] = (pco_ubo_sh_span){ .sh_start = 16, .dword_count = 4 };
+         data.cs.ubo_sh_span_count = mode != NO_SPAN;
+         pco_shader *sh = pco_trans_nir(volcanic_ctx, cb.shader, &data, mem_ctx);
+         test_check(sh != NULL, "robust compute UBO translation");
+         pco_process_ir(volcanic_ctx, sh);
+         pco_encode_ir(volcanic_ctx, sh);
+         test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK &&
+                       pco_shader_data(sh)->volcanic.dma_loads == (mode != CONSTANT),
+                    "only promoted whole dwords bypass robust DMA.LD");
+         ralloc_free(cb.shader);
+      }
+
       /* 7. Compute shared atomic + redundant SCOPE_NONE barrier compiles on CSF4. */
       {
          struct pvr_device_info dev70;

@@ -3060,7 +3060,10 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                ((const uint8_t *)set->mapping + lb->offset);
             const uint32_t byte_off =
                (uint32_t)sp->ubo_dword_offset * sizeof(uint32_t);
-            if (desc->addr != 0ULL && desc->size > byte_off) {
+            /* Never round a short descriptor up or issue an unaligned DMA.
+             * The zero burst below covers all missing or incomplete dwords.
+             */
+            if (desc->addr && !(desc->addr & 3U) && desc->size > byte_off) {
                valid_dw = MIN2((uint32_t)sp->dword_count,
                                (desc->size - byte_off) / sizeof(uint32_t));
                ubo_va = PVR_DEV_ADDR_OFFSET(PVR_DEV_ADDR(desc->addr), byte_off);
