@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          6U
+#define PVR_VOLCANIC_CACHE_VERSION          7U
 
 struct pvr_volcanic_gfx_cache_header {
    uint32_t magic;
@@ -156,8 +156,10 @@ struct pvr_volcanic_cs_cache_header {
    uint32_t entry_offset;
    bool has_workgroup_id;
    bool global_shmem;
+   bool local_shmem;
    bool uses_barriers;
    uint32_t global_shmem_sh_start;
+   uint32_t global_shmem_size;
    uint32_t desc_set_used_mask;
    uint32_t desc_set_in_memory_mask;
    pco_range desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
@@ -2073,6 +2075,7 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
    const struct pvr_device_ident *ident = &device->pdevice->dev_info.ident;
    if ((ident->device_id != 0x71244812 && ident->device_id != 0x70244810) ||
        !data.cs.global_shmem ||
+       data.cs.local_shmem ||
        !(*nir)->info.shared_size ||
        (*nir)->info.shared_size >= 8192 ||
        !debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
@@ -2774,8 +2777,14 @@ pvr_volcanic_compile_compute_nir_ex(struct pvr_device *device,
    pipe->compute.usc_coeffs = sdata->common.coeffs;
    pipe->compute.has_workgroup_id = has_wgid;
    pipe->compute.global_shmem = sdata->cs.global_shmem;
+   pipe->compute.local_shmem = sdata->cs.local_shmem;
    pipe->compute.global_shmem_sh_start =
       sdata->cs.global_shmem ? sdata->cs.shmem.start : 0U;
+   pipe->compute.global_shmem_size =
+      sdata->cs.global_shmem
+         ? (sdata->cs.global_shmem_size ? sdata->cs.global_shmem_size
+                                        : cs_nir->info.shared_size)
+         : 0U;
    pipe->compute.uses_barriers = sdata->common.uses.barriers;
    pipe->compute.scratch_info = sdata->common.scratch_info;
    pipe->compute.scratch_size = sdata->common.scratch;
@@ -2951,8 +2960,10 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                   pipeline->compute.entry_offset = hdr->entry_offset;
                   pipeline->compute.has_workgroup_id = hdr->has_workgroup_id;
                   pipeline->compute.global_shmem = hdr->global_shmem;
+                  pipeline->compute.local_shmem = hdr->local_shmem;
                   pipeline->compute.uses_barriers = hdr->uses_barriers;
                   pipeline->compute.global_shmem_sh_start = hdr->global_shmem_sh_start;
+                  pipeline->compute.global_shmem_size = hdr->global_shmem_size;
                   pipeline->compute.desc_set_used_mask = hdr->desc_set_used_mask;
                   pipeline->compute.desc_set_in_memory_mask =
                      hdr->desc_set_in_memory_mask;
@@ -3262,8 +3273,14 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          pipeline->compute.has_workgroup_id =
             (bisect != PVR_VOLCANIC_CDM_BISECT_NOP_PDS) && has_wgid;
          pipeline->compute.global_shmem = cs_data->cs.global_shmem;
+         pipeline->compute.local_shmem = cs_data->cs.local_shmem;
          pipeline->compute.global_shmem_sh_start =
             cs_data->cs.global_shmem ? cs_data->cs.shmem.start : 0U;
+         pipeline->compute.global_shmem_size =
+            cs_data->cs.global_shmem
+               ? (cs_data->cs.global_shmem_size ? cs_data->cs.global_shmem_size
+                                                : pipeline->compute.shared_size)
+               : 0U;
          pipeline->compute.uses_barriers = cs_data->common.uses.barriers;
          pipeline->compute.scratch_info = cs_data->common.scratch_info;
          pipeline->compute.scratch_size = cs_data->common.scratch;
@@ -3367,8 +3384,10 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                hdr->entry_offset = pipeline->compute.entry_offset;
                hdr->has_workgroup_id = pipeline->compute.has_workgroup_id;
                hdr->global_shmem = pipeline->compute.global_shmem;
+               hdr->local_shmem = pipeline->compute.local_shmem;
                hdr->uses_barriers = pipeline->compute.uses_barriers;
                hdr->global_shmem_sh_start = pipeline->compute.global_shmem_sh_start;
+               hdr->global_shmem_size = pipeline->compute.global_shmem_size;
                hdr->desc_set_used_mask = pipeline->compute.desc_set_used_mask;
                hdr->desc_set_in_memory_mask =
                   pipeline->compute.desc_set_in_memory_mask;

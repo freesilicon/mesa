@@ -770,7 +770,7 @@ pvr_volcanic_compute_wg_mode(uint32_t cdm_csf,
     */
    return ((wg_invocations >= 128U && (wg_invocations % 128U) == 0U) ||
            uses_barriers ||
-           (cdm_csf < 5U && global_shmem && shared_size > 0U))
+           (cdm_csf < 5U && shared_size > 0U))
              ? 1U
              : 0U;
 }

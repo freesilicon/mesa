@@ -124,8 +124,10 @@ struct pvr_volcanic_pipeline {
          uint32_t entry_offset;
          bool has_workgroup_id;
          bool global_shmem;
+         bool local_shmem;
          bool uses_barriers;
          uint32_t global_shmem_sh_start;
+         uint32_t global_shmem_size;
 
          uint32_t desc_set_used_mask;
          uint32_t desc_set_in_memory_mask;
