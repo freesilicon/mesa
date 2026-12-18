@@ -1271,11 +1271,28 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
       assert(p_vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
       VkClearValue values[2] = { 0 };
-      VkRenderPassBeginInfo render = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      values[0].color.uint32[0] = 0x11223344U;
+      values[1].color.uint32[0] = 0x55667788U;
+      values[1].color.uint32[3] = 0x99aabbccU;
+      /* Full-fb clear fits in CR_USC_CLEAR_REGISTER[0..7] without BGND shader. */
+      VkRenderPassBeginInfo hw_render = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
          .renderPass = pass, .framebuffer = fb, .renderArea.extent = {32, 32},
          .clearValueCount = 2, .pClearValues = values };
-      p_vkCmdBeginRenderPass(cmd, &render, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBeginRenderPass(cmd, &hw_render, VK_SUBPASS_CONTENTS_INLINE);
       struct pvr_volcanic_cmd_buffer *driver_cmd = pvr_volcanic_cmd_buffer_from_handle(cmd);
+      const struct pvr_volcanic_sub_cmd *hw_job = driver_cmd->current_sub_cmd;
+      assert(hw_job && hw_job->usc_pixel_output_ctrl == 2U);
+      assert(hw_job->bgnd_usc_dwords == 0U && hw_job->pds_bgnd[0] == 0ULL);
+      assert(hw_job->usc_clear_register[0] == 0x11223344U &&
+             hw_job->usc_clear_register[2] == 0x55667788U &&
+             hw_job->usc_clear_register[5] == 0x99aabbccU);
+      p_vkCmdEndRenderPass(cmd);
+
+      /* Partial renderArea must keep the scissored BGND USC clear shader. */
+      VkRenderPassBeginInfo render = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = pass, .framebuffer = fb, .renderArea.extent = {16, 16},
+         .clearValueCount = 2, .pClearValues = values };
+      p_vkCmdBeginRenderPass(cmd, &render, VK_SUBPASS_CONTENTS_INLINE);
       const struct pvr_volcanic_sub_cmd *job = driver_cmd->current_sub_cmd;
       assert(job && job->usc_pixel_output_ctrl == 2U);
       assert(job->bgnd_usc_dwords > 0U);
@@ -1294,7 +1311,7 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
             assert(pco_volcanic_decode_psb_wr(job->bgnd_usc_words + pos,
                                               len, &wr, NULL));
             assert(wr.wr_mode == 1U);
-            assert(wr.src0.bank == PCO_VOLCANIC_BANK_TEMP && wr.src0.index == 0U);
+            assert(wr.src0.bank == PCO_VOLCANIC_BANK_TEMP && wr.src0.index < 32U);
             saw_clear_psb_wr = true;
          }
       }
@@ -1399,17 +1416,26 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       assert(job->eot_usc_dwords > 0U &&
              pco_volcanic_validate_binary(job->eot_usc_words, job->eot_usc_dwords, NULL));
       unsigned eot_emits = 0U;
+      unsigned eot_wops = 0U;
+      bool wop_before_emit = false;
       for (unsigned pos = 0U, len = 0U; pos < job->eot_usc_dwords; pos += len) {
          len = pco_volcanic_packet_len(job->eot_usc_words + pos, job->eot_usc_dwords - pos);
          assert(len > 0U && pos + len <= job->eot_usc_dwords);
-         if (pco_volcanic_classify_w0(job->eot_usc_words[pos]) == PCO_VOLCANIC_FAM_PSB_WR) {
+         const uint32_t w0 = job->eot_usc_words[pos];
+         if (pco_volcanic_classify_w0(w0) == PCO_VOLCANIC_FAM_CTRL && w0 == 0x8000021cU) {
+            eot_wops++;
+            wop_before_emit = true;
+         } else if (pco_volcanic_classify_w0(w0) == PCO_VOLCANIC_FAM_PSB_WR) {
             struct pco_volcanic_psb_wr wr = { 0 };
             assert(pco_volcanic_decode_psb_wr(job->eot_usc_words + pos, len, &wr, NULL));
+            assert(wop_before_emit);
             assert(wr.wr_mode == (eot_emits == 0U ? 2U : 3U));
+            assert(wr.emit_tile_done);
+            wop_before_emit = false;
             eot_emits++;
          }
       }
-      assert(eot_emits == 2U);
+      assert(eot_emits == 2U && eot_wops == 2U);
       p_vkCmdEndRenderPass(cmd);
       assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
       p_vkFreeCommandBuffers(device, allocate->commandPool, 1, &cmd);
@@ -3103,6 +3129,34 @@ static void check_async_gpu_transfer_and_pipelining(
                             VK_IMAGE_LAYOUT_GENERAL, 1, &bc1_copy);
    p_vkCmdCopyImageToBuffer(gpu_xfer_cb, bc1_img.image, VK_IMAGE_LAYOUT_GENERAL,
                             buf, 1, &bc1_copy);
+   struct pvr_image *clr_pvr = pvr_image_from_handle(gpu_clr_img.image);
+   struct pvr_image *blit_pvr = pvr_image_from_handle(gpu_blit_img.image);
+   const bool clr_was_fbcdc = clr_pvr->fbcdc.bound;
+   const bool blit_was_fbcdc = blit_pvr->fbcdc.bound;
+   clr_pvr->fbcdc.bound = true;
+   clr_pvr->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+   clr_pvr->fbcdc.encoded_addr = PVR_DEV_ADDR(UINT64_C(0x800010000000));
+   blit_pvr->fbcdc.bound = true;
+   blit_pvr->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+   blit_pvr->fbcdc.encoded_addr = PVR_DEV_ADDR(UINT64_C(0x800020000000));
+   const VkBufferImageCopy fbcdc_copy = {
+      .bufferOffset = 0,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageExtent = { 4, 4, 1 },
+   };
+   const VkImageCopy fbcdc_i2i = {
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .extent = { 4, 4, 1 },
+   };
+   p_vkCmdCopyBufferToImage(gpu_xfer_cb, buf, gpu_clr_img.image,
+                            VK_IMAGE_LAYOUT_GENERAL, 1, &fbcdc_copy);
+   p_vkCmdCopyImage(gpu_xfer_cb, gpu_clr_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                    gpu_blit_img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &fbcdc_i2i);
+   p_vkCmdCopyImageToBuffer(gpu_xfer_cb, gpu_blit_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                            buf, 1, &fbcdc_copy);
+   clr_pvr->fbcdc.bound = clr_was_fbcdc;
+   blit_pvr->fbcdc.bound = blit_was_fbcdc;
    assert(p_vkEndCommandBuffer(gpu_xfer_cb) == VK_SUCCESS);
    struct pvr_volcanic_cmd_buffer *drv_gpu_xfer_cb =
       pvr_volcanic_cmd_buffer_from_handle(gpu_xfer_cb);

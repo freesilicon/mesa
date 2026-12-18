@@ -202,12 +202,20 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
        image->has_bptc_shadow)
       return false;
 
+   const bool is_ds = vk_format_is_depth_or_stencil(image->vk.format);
+   const bool allow_gpu_xfer =
+      !is_ds && !device->volcanic.cpu_transfer &&
+      pvr_volcanic_fbcdc_supports_gpu_transfer(image->vk.format);
+
    const VkImageUsageFlags required_usage =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-   const VkImageUsageFlags disallowed_usage =
-      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+   VkImageUsageFlags disallowed_usage =
+      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+   if (!allow_gpu_xfer) {
+      disallowed_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   }
    const VkImageCreateFlags disallowed_flags =
       VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_ALIAS_BIT |
@@ -222,7 +230,6 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    if (!pvr_volcanic_fbcdc_format_info(image->vk.format, &pixfmt, &swizzle))
       return false;
 
-   const bool is_ds = vk_format_is_depth_or_stencil(image->vk.format);
    const bool is_depth_only =
       vk_format_has_depth(image->vk.format) &&
       !vk_format_has_stencil(image->vk.format);

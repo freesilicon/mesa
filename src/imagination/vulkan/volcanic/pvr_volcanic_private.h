@@ -780,6 +780,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t pbe_state_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
    uint64_t pbe_reg_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
    uint64_t pds_bgnd[3];
+   uint32_t usc_clear_register[8];
    uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
    uint32_t eot_usc_words[256];
@@ -1139,6 +1140,21 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
    const VkBufferImageCopy2 *region,
    bool to_image);
 bool pvr_volcanic_try_gpu_twiddle_i2i(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_image *src_img,
+   struct pvr_image *dst_img,
+   const VkImageCopy2 *region);
+bool pvr_volcanic_try_gpu_fbcdc_i2b(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_buffer *buf,
+   struct pvr_image *img,
+   const VkBufferImageCopy2 *region);
+bool pvr_volcanic_try_gpu_fbcdc_b2i(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_buffer *buf,
+   struct pvr_image *img,
+   const VkBufferImageCopy2 *region);
+bool pvr_volcanic_try_gpu_fbcdc_i2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_image *src_img,
    struct pvr_image *dst_img,

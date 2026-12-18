@@ -1181,6 +1181,8 @@ static void run_submit_scenario(uint32_t ddk_major,
    frag_info.pds_bgnd[1] = 0x2020202020202020ULL;
    frag_info.pds_bgnd[2] = 0x3030303030303030ULL;
    frag_info.pds_pr_bgnd[0] = 0x4040404040404040ULL;
+   for (unsigned i = 0U; i < ARRAY_SIZE(frag_info.usc_clear_register); i++)
+      frag_info.usc_clear_register[i] = 0x55aa0000U + i;
 
    uint8_t geom_stream[256] = { 0 };
    uint8_t frag_stream[512] = { 0 };
@@ -1294,10 +1296,14 @@ static void run_submit_scenario(uint32_t ddk_major,
       assert(c3d->isp_zload_base == 0x11230000ULL);
       assert(c3d->isp_zstore_base == 0x11230000ULL);
       assert(c3d->pbe_word[0][0] == 0xaa00000000000001ULL);
+      for (unsigned i = 0U; i < 8U; i++)
+         assert(c3d->usc_clear_register[i] == 0x55aa0000U + i);
       assert(c3d->pbe_word[0][1] == 0xbb00000000000002ULL);
       assert(c3d->pbe_word[0][2] == 0xcc00000000000003ULL);
       assert(c3d->pds_bgnd[0] == 0x1010101010101010ULL);
       assert(c3d->pds_pr_bgnd[0] == 0x4040404040404040ULL);
+      for (unsigned i = 0U; i < 8U; i++)
+         assert(c3d->usc_clear_register[i] == 0x55aa0000U + i);
       assert(c3d->tpu_border_colour_table == (0x11100000ULL >> 2));
       assert(c3d->flags == (PVR_VOLCANIC_3DFLAG_DEPTHBUFFER |
                             PVR_VOLCANIC_3DFLAG_DISABLE_PIXELMERGE));
@@ -1324,6 +1330,8 @@ static void run_submit_scenario(uint32_t ddk_major,
              c3d->zls_ext[2] == 0x2222222222222222ULL &&
              c3d->zls_ext[3] == 0x3333333333333333ULL);
       assert(c3d->pbe_word[0][0] == 0xaa00000000000001ULL);
+      for (unsigned i = 0U; i < 8U; i++)
+         assert(c3d->usc_clear_register[i] == 0x55aa0000U + i);
       assert(c3d->flags == (PVR_VOLCANIC_3DFLAG_DEPTHBUFFER |
                             PVR_VOLCANIC_3DFLAG_DISABLE_PIXELMERGE));
       assert(c3d->isp_rgn_stride == (layers > 1U ? 16384U : 0U));

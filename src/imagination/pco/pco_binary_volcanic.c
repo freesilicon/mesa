@@ -2322,71 +2322,128 @@ uint32_t pco_volcanic_build_bgnd_clear_mrt_usc(
       total_words += rts[r].word_count;
    }
 
+   if (total_words > 32U)
+      return 0U;
+
    uint32_t n = 0U;
    uint32_t w[4];
    unsigned len;
+
+   /* Deduplicate packed clear words into distinct temp registers r0..r(U-1)
+    * so all POUTWRITEs can issue back-to-back without stalling D0 between words.
+    */
+   uint32_t uniq_val[32];
+   uint8_t word_reg[32];
+   unsigned uniq_count = 0U;
+   unsigned word_idx = 0U;
+   unsigned non_zero_idx = 0U;
+
+   for (unsigned r = 0U; r < rt_count; ++r) {
+      for (unsigned i = 0U; i < rts[r].word_count; ++i) {
+         const uint32_t val = rts[r].packed_words[i];
+         unsigned reg = uniq_count;
+         for (unsigned u = 0U; u < uniq_count; ++u) {
+            if (uniq_val[u] == val) {
+               reg = u;
+               break;
+            }
+         }
+         if (reg == uniq_count) {
+            assert(uniq_count < ARRAY_SIZE(uniq_val));
+            uniq_val[uniq_count++] = val;
+            if (val != 0U) {
+               const uint8_t slot = (uint8_t)(non_zero_idx++ & 3U);
+               len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+                  .op = PCO_VOLCANIC_CTRL_LIMM,
+                  .bcc = 1U,
+                  .dst = slot,
+                  .imm = val,
+                  .min_words = 2U,
+               }, w);
+               assert(len == 2U && n + len <= out_cap);
+               memcpy(&out[n], w, len * sizeof(uint32_t));
+               n += len;
+
+               len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
+                  .op = PCO_VOLCANIC_INT_TEST_NONE,
+                  .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+                  .cc = PCO_VOLCANIC_CC_ALWAYS,
+                  .sf = PCO_VOLCANIC_SF_0,
+                  .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+                  .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+                  .dest_mask = true,
+                  .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)reg),
+                  .dst1 = pco_vreg_none(),
+                  .src0 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, slot),
+                  .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+                  .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+                  .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+                  .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+                  .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+                  .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+                  .src3_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               }, w);
+               assert(len > 0U && n + len <= out_cap);
+               memcpy(&out[n], w, len * sizeof(uint32_t));
+               n += len;
+            } else {
+               /* Zero words come directly from sc0 without a CTRL.LIMM. */
+               len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
+                  .op = PCO_VOLCANIC_INT_TEST_NONE,
+                  .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+                  .cc = PCO_VOLCANIC_CC_ALWAYS,
+                  .sf = PCO_VOLCANIC_SF_0,
+                  .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+                  .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+                  .dest_mask = true,
+                  .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)reg),
+                  .dst1 = pco_vreg_none(),
+                  .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+                  .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+                  .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+                  .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+                  .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+                  .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+                  .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+                  .src3_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               }, w);
+               assert(len > 0U && n + len <= out_cap);
+               memcpy(&out[n], w, len * sizeof(uint32_t));
+               n += len;
+            }
+         }
+         assert(word_idx < ARRAY_SIZE(word_reg));
+         word_reg[word_idx++] = (uint8_t)reg;
+      }
+   }
+
+   /* CTRL.OLCHK (0x800101dc) before pixel-output writes. */
+   len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+      .op = PCO_VOLCANIC_CTRL_OLCHK,
+      .imm = 1U,
+   }, w);
+   assert(len == 1U && w[0] == 0x800101dcU && n + 1U <= out_cap);
+   out[n++] = w[0];
+
    unsigned emitted = 0U;
    for (unsigned r = 0U; r < rt_count; ++r) {
       for (unsigned i = 0U; i < rts[r].word_count; ++i) {
-         /* CTRL.LIMM sl0, accumulator word (2-dw LIMM requires bcc=1 / W1[10]=1 on Volcanic). */
-         len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-            .op = PCO_VOLCANIC_CTRL_LIMM,
-            .bcc = 1U,
-            .dst = 0U,
-            .imm = rts[r].packed_words[i],
-            .min_words = 2U,
-         }, w);
-         assert(len == 2U && n + len <= out_cap);
-         memcpy(&out[n], w, len * sizeof(uint32_t));
-         n += len;
-
-         /* Stage sl0 into temp r0 so direct POUTWRITE (wr_mode=1) reads r0, not SLOT. */
-         len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
-            .op = PCO_VOLCANIC_INT_TEST_NONE,
-            .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-            .cc = PCO_VOLCANIC_CC_ALWAYS,
-            .sf = PCO_VOLCANIC_SF_0,
-            .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
-            .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
-            .dest_mask = true,
-            .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
-            .dst1 = pco_vreg_none(),
-            .src0 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0U),
-            .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-            .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-            .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-            .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-            .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
-            .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
-            .src3_fmt = PCO_VOLCANIC_INT_FMT_U32,
-         }, w);
-         assert(len > 0U && n + len <= out_cap);
-         memcpy(&out[n], w, len * sizeof(uint32_t));
-         n += len;
-
-         if (emitted == 0U) {
-            /* CTRL.OLCHK (0x800101dc) before pixel-output write. */
-            len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-               .op = PCO_VOLCANIC_CTRL_OLCHK,
-               .imm = 1U,
-            }, w);
-            assert(len == 1U && w[0] == 0x800101dcU && n + 1U <= out_cap);
-            out[n++] = w[0];
-         }
-
          const bool is_last = (emitted + 1U == total_words);
-         /* Only the final accumulator word ends the pixel output sequence. */
+         /* INT.ADD writes r_reg under Wait-Fence W0 (sf=0); wait for W0 on the
+          * first PSB.WR so r0..r(U-1) are ready even for 1-word FS clears.
+          * Remaining POUTWRITEs share the already-drained regs without stalling.
+          */
          len = pco_volcanic_encode_psb_wr(&(struct pco_volcanic_psb_wr){
             .cc = PCO_VOLCANIC_CC_ALWAYS,
             .sf = PCO_VOLCANIC_SF_1,
             .fence_set = 1U,
-            .fence_wait = 1U,
+            .fence_wait = (emitted == 0U) ? 1U : 0U,
             .wr_mode = 1U,
             .end_flag = is_last,
             .fmt_src0 = 2U,
             .fmt_src1 = 1U,
             .write_mask = 2U,
-            .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+            .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, word_reg[emitted]),
             .src1 = pco_vreg_none(),
             .pout = rts[r].pout_offset + i,
          }, w);

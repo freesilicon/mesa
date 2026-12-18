@@ -298,3 +298,54 @@ bool pvr_volcanic_fbcdc_format_info(VkFormat vk_format,
       *swizzle_out = (uint8_t)swizzle;
    return true;
 }
+
+bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
+                                          uint32_t *mode_out,
+                                          uint32_t *bpp_out)
+{
+   uint32_t mode = 0U, bpp = 0U;
+   switch (vk_format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      mode = 0U;
+      bpp = 4U;
+      break;
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      mode = 1U;
+      bpp = 4U;
+      break;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+      mode = 2U;
+      bpp = 8U;
+      break;
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+      mode = 3U;
+      bpp = 4U;
+      break;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      mode = 4U;
+      bpp = 4U;
+      break;
+   case VK_FORMAT_R32_SFLOAT:
+      mode = 5U;
+      bpp = 4U;
+      break;
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      mode = 6U;
+      bpp = 16U;
+      break;
+   default:
+      return false;
+   }
+   if (mode_out)
+      *mode_out = mode;
+   if (bpp_out)
+      *bpp_out = bpp;
+   return true;
+}
+
+bool pvr_volcanic_fbcdc_supports_gpu_transfer(VkFormat vk_format)
+{
+   return pvr_volcanic_fbcdc_gpu_transfer_info(vk_format, NULL, NULL);
+}

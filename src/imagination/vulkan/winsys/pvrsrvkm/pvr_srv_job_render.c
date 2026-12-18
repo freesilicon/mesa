@@ -1380,6 +1380,9 @@ static void pvr_volcanic_fill_cmd_3d_70(
 
    dst->cmd_shared.frame_num = frame_num;
    dst->usc_pixel_output_ctrl = parsed->usc_pixel_output_ctrl;
+   memcpy(dst->usc_clear_register,
+          parsed->usc_clear_register,
+          sizeof(dst->usc_clear_register));
    dst->isp_bgobjdepth = parsed->isp_bgobjdepth;
    dst->isp_bgobjvals = parsed->isp_bgobjvals;
    dst->isp_msaa_mode = c.msaa_mode;
@@ -1435,6 +1438,9 @@ static void pvr_volcanic_fill_cmd_3d_71(
 
    dst->cmd_shared.frame_num = frame_num;
    dst->usc_pixel_output_ctrl = parsed->usc_pixel_output_ctrl;
+   memcpy(dst->usc_clear_register,
+          parsed->usc_clear_register,
+          sizeof(dst->usc_clear_register));
    dst->isp_bgobjdepth = parsed->isp_bgobjdepth;
    dst->isp_bgobjvals = parsed->isp_bgobjvals;
    dst->isp_msaa_mode[0] = c.msaa_mode;
