@@ -1807,7 +1807,8 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
                                      });
    }
 
-   if (!is_dynidx && !(sh_index & 1U) && !common->robust_buffer_access &&
+   if (!is_dynidx && !(sh_index & 1U) &&
+       (!common->robust_buffer_access || !pco_ref_is_null(limit)) &&
        tctx->pco_ctx->dev_info &&
        tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        common->desc_sets[set].bindings[binding].buffer_offset_is_zero) {

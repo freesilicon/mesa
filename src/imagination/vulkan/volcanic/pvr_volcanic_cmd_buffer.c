@@ -3058,7 +3058,12 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
          pvr_volcanic_clear_shared_gap(sh_img, &initialized, dyn.start, dyn.count);
          for (unsigned i = 0; i < dyn.count / 4; i++) {
             struct pvr_buffer_descriptor desc = set->dynamic_buffers[i];
-            desc.offset = desc.size ? dyn_offsets[s][i] : 0;
+            /* Dynamic offsets are unsigned and can exceed the signed DMA
+             * offset range. Rebase in 64 bits, leaving the shader offset
+             * relative to the unchanged descriptor range.
+             */
+            if (desc.size)
+               desc.addr += dyn_offsets[s][i];
             memcpy(sh_img + dyn.start + 4 * i, &desc, sizeof(desc));
          }
       }

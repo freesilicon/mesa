@@ -4676,11 +4676,9 @@ static bool vmap_sr(const struct pvr_device_info *dev_info,
    }
 }
 
-/* Inline graphics constants have no draw-time SH upload. Order the load
- * after the previous consumer before reusing its scratch slot.
- */
-static bool vemit_graphics_limm(struct vemit_ctx *vc, uint32_t value,
-                                struct pco_volcanic_reg slot)
+/* Order the load after the previous consumer before reusing its slot. */
+static bool vemit_limm(struct vemit_ctx *vc, uint32_t value,
+                       struct pco_volcanic_reg slot)
 {
    return vemit_ctrl(vc, (struct pco_volcanic_ctrl){
       .op = PCO_VOLCANIC_CTRL_LIMM,
@@ -4706,7 +4704,7 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
 
    if (vc->shader->stage != MESA_SHADER_COMPUTE) {
       *out = vemit_alloc_slot(vc);
-      return vemit_graphics_limm(vc, val, *out);
+      return vemit_limm(vc, val, *out);
    }
 
    pco_common_data *common = &vc->shader->data.common;
@@ -5273,7 +5271,7 @@ static bool vemit_stage_src(struct vemit_ctx *vc,
    if (vc->shader->stage != MESA_SHADER_COMPUTE && reg->bank == PCO_VOLCANIC_BANK_SC &&
        vslot_encode(ranges, num_ranges, pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0), &dummy)) {
       struct pco_volcanic_reg slot = vemit_alloc_slot(vc);
-      if (!vemit_graphics_limm(vc, pco_volcanic_sc_table[reg->index], slot))
+      if (!vemit_limm(vc, pco_volcanic_sc_table[reg->index], slot))
          return false;
       *reg = slot;
       return true;
@@ -6911,6 +6909,17 @@ static bool vemit_synth_u32_to_temp(struct vemit_ctx *vc,
    if (dst.bank != PCO_VOLCANIC_BANK_TEMP)
       return false;
 
+   /* Promoted UBOs can crowd out the constant pool. Use the first free
+    * scratch slot of this instruction and immediately copy to the allocated
+    * TEMP. Never wrap onto a slot held by an earlier operand.
+    */
+   if (vc->shader->stage == MESA_SHADER_COMPUTE &&
+       vc->shader->data.cs.ubo_sh_span_count && !vc->next_scratch_slot) {
+      struct pco_volcanic_reg slot = vemit_alloc_slot(vc);
+      return vemit_limm(vc, imm, slot) &&
+             vemit_reg_copy(vc, cc, dst, slot, false, false, false);
+   }
+
    if (!vemit_fmov_raw(vc, cc, dst, pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
                        false, false, false))
       return false;
@@ -7479,10 +7488,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
             continue;
          }
          struct pco_volcanic_reg val_reg;
-         /* Keep total shared registers <= 128 (<= 2 PDS DOUTD chunks, 0 sh>=128)
-          * by reserving sh104..sh127 for non-MOVI32 inline immediate operands
-          * and synthesizing excess MOVI32 constants via full-width SC adds.
-          */
+         /* Preserve the SH pool reserve for implicit operands. */
          if (vemit_movi32_const(vc, imm, &val_reg)) {
             if (!vemit_reg_copy(vc, cc, d, val_reg, false, false, false))
                return false;

@@ -1834,6 +1834,35 @@ static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
    return false;
 }
 
+/* Scalarization adds a byte displacement per channel. If the last channel
+ * can wrap, cap the vector base at a congruent, always out-of-bounds offset.
+ * Volcanic buffer ranges are at most 2 GiB and align_mul <= 2^30.
+ */
+static bool clamp_volcanic_vector_offset(nir_builder *b,
+                                         nir_intrinsic_instr *intr,
+                                         void *data)
+{
+   if (intr->num_components <= 1 ||
+       (intr->intrinsic != nir_intrinsic_load_ubo &&
+        intr->intrinsic != nir_intrinsic_load_ssbo &&
+        intr->intrinsic != nir_intrinsic_store_ssbo) ||
+       !robustness_filter(intr, data))
+      return false;
+
+   const unsigned bits = intr->intrinsic == nir_intrinsic_store_ssbo
+                            ? nir_src_bit_size(intr->src[0]) : intr->def.bit_size;
+   const unsigned last = (intr->num_components - 1) * (bits / 8);
+   const unsigned residue = nir_intrinsic_align_offset(intr);
+   if (nir_intrinsic_align_mul(intr) - residue > last)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src *off = nir_get_io_offset_src(intr);
+   nir_def *cap = nir_imm_int(b, 0x80000000u + residue);
+   nir_src_rewrite(off, nir_umin(b, off->ssa, cap));
+   return true;
+}
+
 /* Keep a potential DOUTD read as a single bounded buffer operation until
  * SH allocation. A promoted read gets per-dword zero fill without control
  * flow; if it doesn't fit, LD.BOUNDED still tests the original access.
@@ -1844,7 +1873,7 @@ static bool lower_volcanic_bounded_ubo_load(nir_builder *b,
                                             void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_ubo || intr->def.bit_size != 32 ||
-       intr->def.num_components > 4)
+       intr->def.num_components != 1 || nir_intrinsic_align(intr) < 4)
       return false;
 
    nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
@@ -1869,38 +1898,14 @@ static bool lower_volcanic_bounded_ubo_load(nir_builder *b,
        !ds->bindings[binding].ubo_sh_eligible)
       return false;
 
-   /* Explicit IO still includes descriptor.z, which lower_vk replaces
-    * with zero. Accept only constant additions to that exact component.
+   /* For aligned offsets, offset < round_down(size, 4) iff the entire
+    * dword fits. Neither offset + 3 nor size - 4 needs to be formed.
     */
-   nir_scalar off = nir_scalar_resolved(intr->src[1].ssa, 0);
-   uint32_t offset = 0;
-   while (nir_scalar_is_alu(off) && nir_scalar_alu_op(off) == nir_op_iadd) {
-      nir_scalar a = nir_scalar_chase_alu_src(off, 0);
-      nir_scalar c = nir_scalar_chase_alu_src(off, 1);
-      if (nir_scalar_is_const(a))
-         SWAP(a, c);
-      if (!nir_scalar_is_const(c))
-         return false;
-      offset += nir_scalar_as_uint(c);
-      off = a;
-   }
-   if (nir_scalar_is_const(off))
-      offset += nir_scalar_as_uint(off);
-   else if (off.def != &desc->def || off.comp != 2)
-      return false;
-
-   const unsigned bytes = intr->def.num_components * 4;
-   if ((offset & 3) || offset > 65536 - bytes)
-      return false;
-
    b->cursor = nir_before_instr(&intr->instr);
-   /* The 64 KiB check makes last_byte < size overflow-safe even for an
-    * empty descriptor. Dynamic offsets retain the generic NIR predicate.
-    */
    nir_def *size = nir_get_ubo_size(b, 32, intr->src[0].ssa);
+   nir_def *offset = intr->src[1].ssa;
    nir_def *load = nir_load_ssbo_bounded_pco(
-      b, intr->def.num_components, intr->src[0].ssa, nir_imm_int(b, offset),
-      nir_imm_int(b, offset + bytes - 1), size,
+      b, 1, intr->src[0].ssa, offset, offset, nir_iand_imm(b, size, -4),
       .access = nir_intrinsic_access(intr) & ~ACCESS_CAN_SPECULATE);
    nir_def_replace(&intr->def, load);
    return true;
@@ -2478,10 +2483,19 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
           */
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_cse);
-         if (data->common.robust_buffer_access && nir->info.stage == MESA_SHADER_COMPUTE)
+         if (data->common.robust_buffer_access &&
+             nir->info.stage == MESA_SHADER_COMPUTE) {
+            /* A descriptor can end between two components of a vector. */
+            NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                     clamp_volcanic_vector_offset,
+                     nir_metadata_control_flow, &data->common);
+            NIR_PASS(_, nir, nir_lower_io_to_scalar,
+                     nir_var_mem_ubo | nir_var_mem_ssbo,
+                     robustness_filter, &data->common);
             NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                      lower_volcanic_bounded_ubo_load,
                      nir_metadata_control_flow, &data->common);
+         }
          /* Keep branch-based bounds checks by default until the pre-zeroed
           * predicated load sequence is exercised on hardware.
           */

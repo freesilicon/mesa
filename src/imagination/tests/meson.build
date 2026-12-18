@@ -212,7 +212,7 @@ endif
 
 pvr_volcanic_compiler_test = executable(
   'pvr_volcanic_compiler_test',
-  files('pvr_volcanic_compiler_test.c'),
+  files('pvr_volcanic_compiler_test.c', '../pco/pco_robust_test.c'),
   include_directories : [
     inc_imagination,
     inc_powervr_compiler,
