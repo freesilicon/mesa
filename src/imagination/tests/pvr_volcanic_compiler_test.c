@@ -14164,6 +14164,270 @@ int main(void)
       ralloc_free(mem_ctx);
    }
 
+   /* Volcanic pco_const_imms skips Rogue const_reg_defs[], compute const_pool
+    * works across sh128..sh511 and rejects >= 512U, and SH 128..511 round-trips
+    * across all Volcanic ISA encoders.
+    */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+
+      /* 1. pco_const_imms leaves Rogue-only constants as MOVI32 on Volcanic. */
+      nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "volcanic_const_imms_only_sc");
+      nb.shader->info.internal = false;
+      pco_shader *sh = pco_shader_create(volcanic_ctx, nb.shader, mem_ctx);
+      pco_func *func = pco_func_create(sh, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+      pco_movi32(&b, pco_ref_new_ssa32(func), pco_ref_imm32(0x3f800000U));
+      pco_movi32(&b, pco_ref_new_ssa32(func), pco_ref_imm32(0x7f7fffffU));
+      pco_movi32(&b, pco_ref_new_ssa32(func), pco_ref_imm32(0x3ea2f983U));
+      pco_movi32(&b, pco_ref_new_ssa32(func), pco_ref_imm32(0x3e2aaaabU));
+
+      test_check(pco_const_imms(sh), "volcanic pco_const_imms lowered 1.0f");
+      unsigned vsc_movs = 0U, movi32_left = 0U;
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_MOV) {
+            test_check(pco_ref_get_reg_class(instr->src[0]) ==
+                          PCO_REG_CLASS_VOLCANIC_CONST &&
+                          instr->src[0].val == 1U,
+                       "volcanic pco_const_imms uses VOLCANIC_CONST sc1");
+            vsc_movs++;
+         } else if (instr->op == PCO_OP_MOVI32) {
+            movi32_left++;
+         }
+      }
+      test_check(vsc_movs == 1U && movi32_left == 3U,
+                 "volcanic pco_const_imms kept non-Volcanic-SC immediates as MOVI32");
+      ralloc_free(nb.shader);
+
+      /* 2. Compute NIR shader with shareds=145, 16x16 WG, shared atomicMin +
+       *    barrier + Rogue-only constants compiles cleanly without bloating const_pool.
+       */
+      nir_builder cb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "volcanic_cs_shareds_145_rogue_consts");
+      cb.shader->info.internal = false;
+      cb.shader->info.workgroup_size[0] = 16U;
+      cb.shader->info.workgroup_size[1] = 16U;
+      cb.shader->info.workgroup_size[2] = 1U;
+      cb.shader->info.shared_size = 1028U;
+
+      nir_def *lid = nir_load_local_invocation_index(&cb);
+      nir_def *wgid = nir_load_workgroup_id(&cb);
+      nir_def *init_val = nir_imm_int(&cb, 0x7f7fffff);
+      nir_if *nif = nir_push_if(&cb, nir_ieq_imm(&cb, lid, 0U));
+      nir_store_shared(&cb, init_val, nir_imm_int(&cb, 0U));
+      nir_pop_if(&cb, nif);
+      nir_barrier(&cb, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_def *k1 = nir_imm_float(&cb, uif(0x3ea2f983U));
+      nir_def *k2 = nir_imm_float(&cb, uif(0x3e2aaaabU));
+      nir_def *fval = nir_fadd(&cb, nir_fmul(&cb, nir_u2f32(&cb, lid), k1), k2);
+      nir_shared_atomic(&cb, 32, nir_imm_int(&cb, 0U), fval,
+                        .atomic_op = nir_atomic_op_umin);
+      nir_barrier(&cb, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_def *res_u = nir_iadd(&cb, nir_load_shared(&cb, 1, 32, nir_imm_int(&cb, 0U)),
+                                nir_channel(&cb, wgid, 0U));
+      nir_def *base = nir_pack_64_2x32(
+         &cb, nir_vec2(&cb, nir_imm_int(&cb, 0x100000), nir_imm_int(&cb, 0)));
+      nir_def *addr = nir_iadd(&cb, base, nir_u2u64(&cb, nir_imul_imm(&cb, lid, 4U)));
+      nir_store_global_2x32(&cb, res_u, nir_unpack_64_2x32(&cb, addr),
+                            .write_mask = 0x1, .align_mul = 4);
+
+      pco_data cdata = { 0 };
+      pco_preprocess_nir(volcanic_ctx, cb.shader, &cdata);
+      pco_lower_nir(volcanic_ctx, cb.shader, &cdata);
+      pco_postprocess_nir(volcanic_ctx, cb.shader, &cdata);
+      pco_data lowered = cdata;
+      init_compute_pco_data(&cdata, cb.shader);
+      cdata.volcanic = lowered.volcanic;
+      cdata.cs.workgroup_size[0] = 16U;
+      cdata.cs.workgroup_size[1] = 16U;
+      cdata.cs.workgroup_size[2] = 1U;
+      cdata.cs.global_shmem = true;
+      cdata.cs.shmem = (pco_range){ .start = 8U, .count = 2U };
+      cdata.common.spill_info = (pco_range){ .start = 141U, .count = 3U };
+      cdata.common.shareds = 145U;
+
+      pco_shader *csh = pco_trans_nir(volcanic_ctx, cb.shader, &cdata, mem_ctx);
+      test_check(csh != NULL, "volcanic_cs_shareds_145_rogue_consts trans_nir");
+      pco_process_ir(volcanic_ctx, csh);
+      pco_encode_ir(volcanic_ctx, csh);
+      test_check(pco_shader_encode_status(csh) == PCO_ENCODE_STATUS_OK &&
+                 pco_shader_binary_size(csh) > 0U,
+                 "volcanic_cs_shareds_145_rogue_consts encode OK");
+      test_check(pco_shader_data(csh)->common.const_pool_count == 0U,
+                 "volcanic_cs_shareds_145 kept MOVI32 out of const_pool");
+      validate_volcanic_binary_stream(pco_shader_binary_data(csh),
+                                      pco_shader_binary_size(csh) / sizeof(uint32_t),
+                                      NULL, NULL, NULL, NULL, NULL);
+      ralloc_free(cb.shader);
+
+      /* 3. Compute const_pool succeeds at sh145..sh147 and sh509..sh511, and
+       *    fails cleanly at shareds >= 512U.
+       */
+      const unsigned start_cases[] = { 145U, 509U, 512U };
+      for (unsigned ci = 0U; ci < ARRAY_SIZE(start_cases); ++ci) {
+         nir_builder pb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                         pco_ctx_nir_options(volcanic_ctx),
+                                                         "volcanic_cs_const_pool_sh_limit");
+         pb.shader->info.internal = false;
+         pco_shader *psh = pco_shader_create(volcanic_ctx, pb.shader, mem_ctx);
+         util_dynarray_init(&psh->binary, psh);
+         psh->data.common.temps = 3U;
+         psh->data.common.shareds = start_cases[ci];
+         pco_func *pf = pco_func_create(psh, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+         pco_block *pb_blk = pco_block_create(pf);
+         pb_blk->cf_node.parent = &pf->cf_node;
+         list_addtail(&pb_blk->cf_node.link, &pf->body);
+         pco_builder pbb = pco_builder_create(pf, pco_cursor_after_block(pb_blk));
+         pco_mbyp(&pbb, pco_ref_hwreg(0, PCO_REG_CLASS_TEMP),
+                  pco_ref_hwreg(148, PCO_REG_CLASS_CONST));
+         pco_mbyp(&pbb, pco_ref_hwreg(1, PCO_REG_CLASS_TEMP),
+                  pco_ref_hwreg(128, PCO_REG_CLASS_CONST));
+         pco_mbyp(&pbb, pco_ref_hwreg(2, PCO_REG_CLASS_TEMP),
+                  pco_ref_hwreg(153, PCO_REG_CLASS_CONST));
+         pco_nop(&pbb, .end = true);
+
+         bool ok = pco_encode_volcanic_shader(volcanic_ctx, psh);
+         if (start_cases[ci] < 512U) {
+            test_check(ok, "volcanic_cs_const_pool_sh_limit encode OK below 512");
+            test_check(psh->data.common.const_pool_count == 3U &&
+                       psh->data.common.const_pool_sh_start == start_cases[ci] &&
+                       psh->data.common.shareds == start_cases[ci] + 3U,
+                       "volcanic_cs_const_pool_sh_limit allocated expected SH slots");
+            validate_volcanic_binary_stream(psh->binary.data,
+                                            psh->binary.size / sizeof(uint32_t),
+                                            NULL, NULL, NULL, NULL, NULL);
+         } else {
+            test_check(!ok, "volcanic_cs_const_pool_sh_limit rejects >= 512U");
+         }
+         ralloc_free(pb.shader);
+      }
+
+      /* 4. Audit SH indices 128..511 round-trip across Volcanic ISA encoders. */
+      const uint16_t sh_vals[] = { 128U, 145U, 255U, 256U, 384U, 510U, 511U };
+      for (unsigned si = 0U; si < ARRAY_SIZE(sh_vals); ++si) {
+         const uint16_t idx = sh_vals[si];
+         const struct pco_volcanic_reg sh = pco_vreg(PCO_VOLCANIC_BANK_SH, idx);
+         const struct pco_volcanic_reg sh_even =
+            pco_vreg(PCO_VOLCANIC_BANK_SH, (uint16_t)(idx & ~1U));
+         uint32_t w[4] = { 0 };
+         unsigned len = 0U, dlen = 0U;
+
+         struct pco_volcanic_fop fop_in = {
+            .op = PCO_VOLCANIC_FOP_FMOV,
+            .cc = PCO_VOLCANIC_CC_ALWAYS,
+            .sf = PCO_VOLCANIC_SF_0,
+            .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+            .dst1 = pco_vreg_none(),
+            .src0 = sh,
+            .src1 = sh,
+            .src2 = sh,
+            .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+            .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+            .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+            .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         }, fop_out;
+         len = pco_volcanic_encode_fop(&fop_in, w);
+         test_check(len > 0U && pco_volcanic_decode_fop(w, len, &fop_out, &dlen) &&
+                    dlen == len && fop_out.src0.bank == PCO_VOLCANIC_BANK_SH &&
+                    fop_out.src0.index == idx && fop_out.src1.index == idx &&
+                    fop_out.src2.index == idx,
+                    "FOP SH 128..511 round-trip");
+
+         struct pco_volcanic_int int_in = {
+            .op = PCO_VOLCANIC_INT_TEST_NONE,
+            .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+            .cc = PCO_VOLCANIC_CC_ALWAYS,
+            .sf = PCO_VOLCANIC_SF_0,
+            .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+            .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+            .dest_mask = true,
+            .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+            .dst1 = pco_vreg_none(),
+            .src0 = sh,
+            .src1 = sh,
+            .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+            .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+            .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+            .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+            .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+            .src3_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         }, int_out;
+         len = pco_volcanic_encode_int(&int_in, w);
+         test_check(len > 0U && pco_volcanic_decode_int(w, len, &int_out, &dlen) &&
+                    dlen == len && int_out.src0.bank == PCO_VOLCANIC_BANK_SH &&
+                    int_out.src0.index == idx && int_out.src1.index == idx,
+                    "INT SH 128..511 round-trip");
+
+         struct pco_volcanic_dma dma_in = {
+            .op = PCO_VOLCANIC_DMA_LD,
+            .cc = PCO_VOLCANIC_CC_ALWAYS,
+            .sf = 1U,
+            .data = pco_vreg_none(),
+            .index = pco_vreg_none(),
+            .addr_base = sh_even,
+            .addr_off = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+            .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1U),
+            .stride_src = sh,
+            .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4U),
+            .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
+            .aux_state = sh,
+         }, dma_out;
+         len = pco_volcanic_encode_dma(&dma_in, w);
+         test_check(len > 0U && pco_volcanic_decode_dma(w, len, &dma_out, &dlen) &&
+                    dlen == len && dma_out.addr_base.bank == PCO_VOLCANIC_BANK_SH &&
+                    dma_out.addr_base.index == sh_even.index &&
+                    dma_out.stride_src.index == idx && dma_out.aux_state.index == idx,
+                    "DMA SH 128..511 round-trip");
+
+         struct pco_volcanic_smp smp_in = {
+            .cc = PCO_VOLCANIC_CC_ALWAYS,
+            .sf = PCO_VOLCANIC_SF_1,
+            .dmn = 1U,
+            .lodm = 1U,
+            .chan = 3U,
+            .img_base = sh,
+            .smp_base = sh,
+            .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+            .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4U),
+            .lod = sh,
+         }, smp_out;
+         len = pco_volcanic_encode_smp(&smp_in, w);
+         test_check(len > 0U && pco_volcanic_decode_smp(w, len, &smp_out, &dlen) &&
+                    dlen == len && smp_out.img_base.bank == PCO_VOLCANIC_BANK_SH &&
+                    smp_out.img_base.index == idx && smp_out.smp_base.index == idx &&
+                    smp_out.lod.index == idx,
+                    "SMP SH 128..511 round-trip");
+
+         struct pco_volcanic_tap tap_in = {
+            .cc = PCO_VOLCANIC_CC_ALWAYS,
+            .sf = PCO_VOLCANIC_SF_1,
+            .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+            .img_base = sh,
+            .img_off = pco_vreg_none(),
+            .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4U),
+         }, tap_out;
+         len = pco_volcanic_encode_tap(&tap_in, w);
+         test_check(len > 0U && pco_volcanic_decode_tap(w, len, &tap_out, &dlen) &&
+                    dlen == len && tap_out.img_base.bank == PCO_VOLCANIC_BANK_SH &&
+                    tap_out.img_base.index == idx,
+                    "TAP SH 128..511 round-trip");
+      }
+
+      ralloc_free(mem_ctx);
+   }
+
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 

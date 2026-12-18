@@ -422,7 +422,8 @@ static bool try_fold_fsat(struct pco_use *uses, pco_instr *instr)
 
    pco_ref other = (use->psrc == &sat->src[0]) ? sat->src[1] : sat->src[0];
    if (!pco_ref_is_hwreg(other) ||
-       pco_ref_get_reg_class(other) != PCO_REG_CLASS_CONST ||
+       (pco_ref_get_reg_class(other) != PCO_REG_CLASS_CONST &&
+        pco_ref_get_reg_class(other) != PCO_REG_CLASS_VOLCANIC_CONST) ||
        other.val != 0 || pco_ref_has_mods_set(other))
       return false;
 

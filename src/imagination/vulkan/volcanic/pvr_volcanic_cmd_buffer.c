@@ -2436,9 +2436,9 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    const enum pvr_volcanic_cdm_fence_mode mode = device->volcanic.cdm_fence_mode;
    const bool prior_global_shmem = sub_cmd->uses_global_shmem;
    *emitted_shared_load = false;
-   /* Two 64-dword DOUTD bursts cover the compute shared-register file. */
-   uint32_t code_buf[3] = { 0 };
-   uint32_t data_buf[8] = { 0 };
+   /* Up to eight 64-dword DOUTD bursts cover the 512-dword compute shared-register file. */
+   uint32_t code_buf[9] = { 0 };
+   uint32_t data_buf[32] = { 0 };
 
    const bool need_spill_sh =
       pipeline->compute.has_workgroup_id &&
@@ -2499,7 +2499,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                        pipeline->compute.const_pool_sh_start +
                           pipeline->compute.const_pool_count);
    }
-   if (sh_dwords == 0U || sh_dwords > 128U) {
+   if (sh_dwords == 0U || sh_dwords > 512U) {
       cmd_buffer->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       return cmd_buffer->status;
    }
@@ -2651,8 +2651,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                                           pipeline->compute.point_sampler, false))
       return cmd_buffer->status;
 
-   /* Chunk PDS DOUTD bursts to <= 64 dwords per transfer by default (silicon-
-    * proven for <= 128 shareds); optional PVR_VOLCANIC_SINGLE_DOUTD=1 emits a
+   /* Chunk PDS DOUTD bursts to <= 64 dwords per transfer by default (up to
+    * 8 bursts for 512 shareds); optional PVR_VOLCANIC_SINGLE_DOUTD=1 emits a
     * single DOUTD burst (doffset=0, bsize=sh_dwords) for A/B isolation.
     */
    const uint32_t doutd_chunk_limit =

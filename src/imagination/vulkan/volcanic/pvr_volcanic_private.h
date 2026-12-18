@@ -973,8 +973,8 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_upload_chunk general_uncached_upload;
    struct pvr_volcanic_upload_chunk tex_state_upload;
    struct pvr_volcanic_upload_chunk vdm_dce_upload;
-   /* Immutable shared-load PDS code for one or two DOUTD packets. */
-   uint32_t shared_load_code_offsets[2];
+   /* Immutable shared-load PDS code for up to eight 64-dw DOUTD packets. */
+   uint32_t shared_load_code_offsets[8];
    const struct pvr_volcanic_pipeline *last_recorded_gfx_pipeline;
 
    struct pvr_volcanic_sub_cmd *current_sub_cmd;
