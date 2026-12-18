@@ -94,6 +94,20 @@ static void test_ubo(pco_ctx *ctx, unsigned offset, bool variable,
    pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, b.shader);
    assert(sh);
    pco_process_ir(ctx, sh);
+   unsigned checked = 0;
+   pco_foreach_func_in_shader (func, sh) {
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op != PCO_OP_LD_BOUNDED)
+            continue;
+         /* Dword UBOs use the same byte offset for the check and DMA,
+          * even after constant rematerialization. Zero-fill must not kill it.
+          */
+         assert(pco_refs_are_equal(instr->src[3], instr->src[4], true));
+         assert(!pco_refs_are_equal(instr->src[3], instr->dest[0], true));
+         checked++;
+      }
+   }
+   assert(checked == expected_dma);
    pco_encode_ir(ctx, sh);
    assert(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK);
    assert(pco_shader_data(sh)->volcanic.dma_loads == expected_dma);

@@ -16,6 +16,7 @@
 #include "util/macros.h"
 
 #include <stdbool.h>
+#include <stdlib.h>
 
 static bool is_tile_load(const pco_instr *instr, unsigned sh_base)
 {
@@ -753,6 +754,56 @@ static bool schedule_volcanic_compute_fop_waves(pco_shader *shader)
    return progress;
 }
 
+/* Scalarized vector selects often share a comparison. Keep it in P0 when
+ * every use is in the immediately following run: an intervening instruction
+ * (including a bounded load) could implicitly overwrite the predicate.
+ */
+static bool schedule_volcanic_selects(pco_func *func)
+{
+   unsigned *uses = calloc(func->next_ssa, sizeof(*uses));
+   if (!uses)
+      return false;
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_ssa (src, instr)
+         uses[src->val]++;
+   }
+
+   bool progress = false;
+   pco_foreach_instr_in_func (cmp, func) {
+      if (cmp->op != PCO_OP_BCMP || !pco_ref_is_ssa(cmp->dest[0]) ||
+          !pco_ref_is_scalar(cmp->dest[0]) || !pco_instr_has_default_exec(cmp) ||
+          pco_instr_get_rpt(cmp) != 1 || pco_instr_get_end(cmp) ||
+          pco_instr_get_atom(cmp))
+         continue;
+
+      unsigned count = 0;
+      pco_instr *end = pco_next_instr(cmp);
+      while (end && end->parent_block == cmp->parent_block &&
+             end->op == PCO_OP_BCSEL && pco_instr_has_default_exec(end) &&
+             pco_instr_get_rpt(end) == 1 && !pco_instr_get_atom(end) &&
+             !pco_instr_get_end(end) &&
+             pco_refs_are_equal(end->src[0], cmp->dest[0], true) &&
+             !pco_ref_has_mods_set(end->src[1]) &&
+             !pco_ref_has_mods_set(end->src[2])) {
+         count++;
+         end = pco_next_instr(end);
+      }
+      if (!count || count != uses[cmp->dest[0].val])
+         continue;
+
+      cmp->dest[0] = pco_p0;
+      for (pco_instr *sel = pco_next_instr(cmp); sel != end;
+           sel = pco_next_instr(sel)) {
+         sel->op = PCO_OP_PSEL;
+         sel->src[0] = pco_p0;
+      }
+      progress = true;
+   }
+   free(uses);
+   return progress;
+}
+
 /**
  * \brief Schedules instructions and inserts waits.
  *
@@ -771,6 +822,10 @@ bool pco_schedule(pco_shader *shader)
        pco_volcanic_wf_tail_enabled()) {
       progress |= schedule_volcanic_fmad_rows(shader);
       progress |= schedule_volcanic_compute_fop_waves(shader);
+      if (shader->data.cs.local_shmem || shader->data.cs.global_shmem) {
+         pco_foreach_func_in_shader (func, shader)
+            progress |= schedule_volcanic_selects(func);
+      }
    }
    if (shader->data.volcanic.stream_shared_loads &&
        shader->data.volcanic.stream_row_pairs && pco_volcanic_wf_tail_enabled())
@@ -816,6 +871,16 @@ bool pco_schedule(pco_shader *shader)
             }
 
             pco_wdf(&b, *psrc);
+
+            /* LD.BOUNDED zeroes its destination before issuing DMA. Don't
+             * let RA overlap the result with the still-needed byte offset.
+             */
+            if (instr->op == PCO_OP_LD_BOUNDED &&
+                shader->stage == MESA_SHADER_COMPUTE &&
+                shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+                pco_ref_is_ssa(instr->src[3]) && pco_ref_is_reg(instr->src[2]) &&
+                pco_ref_get_reg_class(instr->src[2]) == PCO_REG_CLASS_SHARED)
+               pco_keep_dma_offset(&b, instr->src[3]);
 
             progress = true;
             break;

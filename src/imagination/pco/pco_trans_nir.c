@@ -3496,6 +3496,14 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
                                 pco_ref_null(), pco_ref_null());
       break;
    case nir_intrinsic_load_ssbo_bounded_pco:
+      /* Constant rematerialization can split a single byte offset into two
+       * MOVI32s. Share it between DMA and the bounds check, but not when a
+       * widened load uses a different address than the original access.
+       */
+      if (tctx->stage == MESA_SHADER_COMPUTE &&
+          nir_src_is_const(intr->src[1]) && nir_src_is_const(intr->src[2]) &&
+          nir_src_as_uint(intr->src[1]) == nir_src_as_uint(intr->src[2]))
+         src[2] = src[1];
       instr = trans_load_buffer(tctx, intr, dest, src[0], src[1], src[2], src[3]);
       break;
 
