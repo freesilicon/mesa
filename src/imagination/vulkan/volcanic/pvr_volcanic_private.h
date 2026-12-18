@@ -464,6 +464,7 @@ struct pvr_volcanic_render_pass {
    bool has_clear_load_op;
    bool has_load_load_op;
    bool geom_wait_frag;
+   bool external_geom_wait_frag;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_render_pass,
@@ -828,7 +829,7 @@ struct pvr_volcanic_sub_cmd {
    bool last_vs_qws_valid;
    uint64_t last_vs_qws[3];
 
-   /* True when any stored attachment is backed by an imported/exported BO. */
+   /* The kick writes an imported/exported BO (attachment or CDM destination). */
    bool writes_external_bo;
 
    /* Pre-pass compute sub-command for compute-lowered GS draws in this pass. */

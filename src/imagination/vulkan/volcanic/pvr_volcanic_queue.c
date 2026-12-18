@@ -2348,8 +2348,13 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    submit_info.job_num = p_atomic_fetch_add(&device->global_cmd_buffer_submit_count, 1);
    submit_info.has_fragment_job = true;
 
-   const bool wait_frag_in_geom =
-      sub_cmd->geom_wait_frag || !queue->volcanic_wait_sync_is_frag_only;
+   /* At an external store boundary even the vertex stage can consume the
+    * preceding render (e.g. a vertex texture fetch in a present pass).
+    * Keep independent internal passes pipelined.
+    */
+   const bool wait_frag_in_geom = sub_cmd->geom_wait_frag ||
+                                  sub_cmd->writes_external_bo ||
+                                  !queue->volcanic_wait_sync_is_frag_only;
    submit_info.geometry.wait =
       wait_frag_in_geom ? queue->volcanic_wait_sync
                         : queue->volcanic_geom_wait_sync;
@@ -3601,6 +3606,14 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                if (non_empty) {
                   any_work_accepted = true;
                   any_gpu_kick_submitted = true;
+                  /* CDM copies need the same external completion guarantee as
+                   * PBE stores. Account for the accepted kick before waiting.
+                   */
+                  if (sub_cmd->writes_external_bo) {
+                     result = pvr_volcanic_wait_queue_sync_complete(queue);
+                     if (result != VK_SUCCESS)
+                        goto out;
+                  }
                }
             } else {
                if (non_empty && result == VK_ERROR_DEVICE_LOST) {

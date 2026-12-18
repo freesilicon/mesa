@@ -735,8 +735,7 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
 
    for (uint32_t d = 0U; d < pCreateInfo->dependencyCount; d++) {
       const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[d];
-      if (dep->dstSubpass == VK_SUBPASS_EXTERNAL ||
-          dep->srcSubpass == dep->dstSubpass)
+      if (dep->srcSubpass == dep->dstSubpass)
          continue;
       const VkMemoryBarrier2 *mb =
          vk_find_struct_const(dep->pNext, MEMORY_BARRIER_2);
@@ -747,8 +746,13 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
       if (src != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT &&
           src != VK_PIPELINE_STAGE_2_NONE &&
           !pvr_volcanic_stages_are_frag_only(dst)) {
-         pass->geom_wait_frag = true;
-         break;
+         /* An outgoing dependency orders the next kick, not this pass's
+          * geometry. A pass can have both incoming and outgoing edges.
+          */
+         if (dep->dstSubpass == VK_SUBPASS_EXTERNAL)
+            pass->external_geom_wait_frag = true;
+         else
+            pass->geom_wait_frag = true;
       }
    }
 

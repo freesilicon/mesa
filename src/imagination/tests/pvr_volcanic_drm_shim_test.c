@@ -3239,6 +3239,7 @@ static void check_async_gpu_transfer_and_pipelining(
    uint32_t gpu_dispatches = 0U;
    list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_gpu_cb->sub_cmds, link) {
       assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+      assert(!sc->writes_external_bo);
       gpu_dispatches += sc->dispatch_count;
    }
    assert(gpu_dispatches >= 9U);
@@ -3382,6 +3383,66 @@ static void check_async_gpu_transfer_and_pipelining(
           clr_px[2] == 3.25f && clr_px[3] == 4.0f);
    p_vkUnmapMemory(device, buf_mem);
 
+   /* Simulate the winsys flags of an AHB import and a dma-buf export.
+    * Reading the import must not force completion. Writing either must,
+    * even when a later internal copy shares the CDM kick.
+    */
+   VkCommandBuffer ext_cb;
+   assert(p_vkAllocateCommandBuffers(device, cb_alloc, &ext_cb) == VK_SUCCESS);
+   struct pvr_volcanic_cmd_buffer *ext = pvr_volcanic_cmd_buffer_from_handle(ext_cb);
+   struct pvr_winsys_bo *external = pvr_img_a->vma->bo;
+   assert(!external->is_imported && !external->is_exported);
+   external->is_imported = true;
+   assert(p_vkBeginCommandBuffer(ext_cb, &begin) == VK_SUCCESS);
+   p_vkCmdCopyImage(ext_cb, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                    img_b.image, VK_IMAGE_LAYOUT_GENERAL, 1, &i2i);
+   assert(ext->current_sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE);
+   assert(!ext->current_sub_cmd->writes_external_bo);
+   p_vkCmdCopyImage(ext_cb, img_b.image, VK_IMAGE_LAYOUT_GENERAL,
+                    img_a.image, VK_IMAGE_LAYOUT_GENERAL, 1, &i2i);
+   assert(ext->current_sub_cmd->writes_external_bo);
+   p_vkCmdCopyBufferToImage(ext_cb, buf, img_b.image, VK_IMAGE_LAYOUT_GENERAL,
+                            1, &b2i_1d);
+   assert(ext->current_sub_cmd->writes_external_bo);
+   assert(p_vkEndCommandBuffer(ext_cb) == VK_SUCCESS);
+   external->is_imported = false;
+   external->is_exported = true;
+   assert(p_vkResetCommandBuffer(ext_cb, 0) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(ext_cb, &begin) == VK_SUCCESS);
+   p_vkCmdCopyBufferToImage(ext_cb, buf, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                            1, &b2i_3d);
+   assert(ext->current_sub_cmd->writes_external_bo);
+   assert(p_vkEndCommandBuffer(ext_cb) == VK_SUCCESS);
+   external->is_exported = false;
+   const VkSubmitInfo ext_si = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &ext_cb,
+   };
+   assert(p_vkQueueSubmit(queue, 1, &ext_si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   assert(p_vkResetCommandBuffer(ext_cb, 0) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(ext_cb, &begin) == VK_SUCCESS);
+   p_vkCmdFillBuffer(ext_cb, buf, 0, 64, 0);
+   assert(!ext->current_sub_cmd->writes_external_bo);
+   const VkBufferMemoryBarrier release = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .buffer = buf,
+      .size = 64,
+   };
+   struct pvr_winsys_bo *buffer_bo = pvr_buffer_from_handle(buf)->vma->bo;
+   buffer_bo->is_exported = true;
+   p_vkCmdPipelineBarrier(ext_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                          0, NULL, 1, &release, 0, NULL);
+   buffer_bo->is_exported = false;
+   assert(ext->current_sub_cmd->writes_external_bo);
+   assert(p_vkEndCommandBuffer(ext_cb) == VK_SUCCESS);
+   p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &ext_cb);
+
    /* 3b. Default GPU acceleration for 2D ClearColor/Blit (GRAPHICS) and
     * 2D twiddled BC1 Buffer<->Image copies (COMPUTE).
     */
@@ -3412,9 +3473,17 @@ static void check_async_gpu_transfer_and_pipelining(
       .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       .dstOffsets = { { 0, 0, 0 }, { 4, 4, 1 } },
    };
+   struct pvr_image *blit_pvr = pvr_image_from_handle(gpu_blit_img.image);
+   blit_pvr->vma->bo->is_imported = true;
    p_vkCmdBlitImage(gpu_xfer_cb, gpu_clr_img.image, VK_IMAGE_LAYOUT_GENERAL,
                     gpu_blit_img.image, VK_IMAGE_LAYOUT_GENERAL,
                     1, &gpu_blit, VK_FILTER_LINEAR);
+   blit_pvr->vma->bo->is_imported = false;
+   const struct pvr_volcanic_sub_cmd *blit_sub = list_last_entry(
+      &pvr_volcanic_cmd_buffer_from_handle(gpu_xfer_cb)->sub_cmds,
+      struct pvr_volcanic_sub_cmd, link);
+   assert(blit_sub->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+   assert(blit_sub->writes_external_bo);
    const VkBufferImageCopy bc1_copy = {
       .bufferOffset = 0,
       .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
@@ -3425,7 +3494,6 @@ static void check_async_gpu_transfer_and_pipelining(
    p_vkCmdCopyImageToBuffer(gpu_xfer_cb, bc1_img.image, VK_IMAGE_LAYOUT_GENERAL,
                             buf, 1, &bc1_copy);
    struct pvr_image *clr_pvr = pvr_image_from_handle(gpu_clr_img.image);
-   struct pvr_image *blit_pvr = pvr_image_from_handle(gpu_blit_img.image);
    const bool clr_was_fbcdc = clr_pvr->fbcdc.bound;
    const bool blit_was_fbcdc = blit_pvr->fbcdc.bound;
    clr_pvr->fbcdc.bound = true;
@@ -3685,6 +3753,66 @@ static void check_async_gpu_transfer_and_pipelining(
    VkRenderPass dep_rp = VK_NULL_HANDLE;
    assert(p_vkCreateRenderPass(device, &dep_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
    assert(pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
+   assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_wait_frag);
+   p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+   /* COLOR_ATTACHMENT_OUTPUT -> external VTF orders the next geometry
+    * kick. An earlier incoming dependency must not hide that edge.
+    */
+   VkSubpassDependency edges[] = { dep_edge, {
+      .srcSubpass = 0,
+      .dstSubpass = VK_SUBPASS_EXTERNAL,
+      .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+   } };
+   VkRenderPassCreateInfo outgoing = dep_rp_ci;
+   outgoing.pDependencies = edges;
+   outgoing.dependencyCount = ARRAY_SIZE(edges);
+   assert(p_vkCreateRenderPass(device, &outgoing, NULL, &dep_rp) == VK_SUCCESS);
+   assert(pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
+   assert(pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_wait_frag);
+   p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+   outgoing.pDependencies = &edges[1];
+   outgoing.dependencyCount = 1;
+   assert(p_vkCreateRenderPass(device, &outgoing, NULL, &dep_rp) == VK_SUCCESS);
+   assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
+   VkRenderPassBeginInfo producer = *rp_begin;
+   producer.renderPass = dep_rp;
+   VkImageView color_view = pvr_image_view_to_handle(
+      pvr_volcanic_framebuffer_from_handle(rp_begin->framebuffer)->attachments[0]);
+   const VkFramebufferCreateInfo producer_fb = {
+      .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+      .renderPass = dep_rp,
+      .attachmentCount = 1,
+      .pAttachments = &color_view,
+      .width = producer.renderArea.extent.width,
+      .height = producer.renderArea.extent.height,
+      .layers = 1,
+   };
+   assert(p_vkCreateFramebuffer(device, &producer_fb, NULL, &producer.framebuffer) == VK_SUCCESS);
+   VkCommandBuffer vtf_cb;
+   assert(p_vkAllocateCommandBuffers(device, cb_alloc, &vtf_cb) == VK_SUCCESS);
+   struct pvr_volcanic_cmd_buffer *vtf = pvr_volcanic_cmd_buffer_from_handle(vtf_cb);
+   assert(p_vkBeginCommandBuffer(vtf_cb, &begin) == VK_SUCCESS);
+   p_vkCmdBeginRenderPass(vtf_cb, &producer, VK_SUBPASS_CONTENTS_INLINE);
+   assert(!vtf->current_sub_cmd->geom_wait_frag);
+   p_vkCmdEndRenderPass(vtf_cb);
+   assert(vtf->geom_wait_frag_pending);
+   p_vkCmdBeginRenderPass(vtf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+   assert(vtf->current_sub_cmd->geom_wait_frag);
+   p_vkCmdEndRenderPass(vtf_cb);
+   assert(!vtf->geom_wait_frag_pending);
+   assert(p_vkEndCommandBuffer(vtf_cb) == VK_SUCCESS);
+   p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &vtf_cb);
+   p_vkDestroyFramebuffer(device, producer.framebuffer, NULL);
+   p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+   edges[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+   assert(p_vkCreateRenderPass(device, &outgoing, NULL, &dep_rp) == VK_SUCCESS);
+   assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_wait_frag);
    p_vkDestroyRenderPass(device, dep_rp, NULL);
 
    /* TBDR subpass merging: compatible color+DS subpasses merge into one
