@@ -340,5 +340,11 @@ int main(void)
    assert(!pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_R8G8_UNORM));
    assert(pvr_volcanic_fbcdc_calc_header_size(UINT64_C(2048) * 1024U * 4U) == 0x8000U);
 
+   /* 9. Twiddled 64bpp DIRECT_8X8 tile block alignment (8x8 pixels = 8x4 x 2). */
+   uint32_t b64_tw = 0U, b64_th = 0U, b64_ts = 0U;
+   assert(pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+                                       true, 64U, &b64_tw, &b64_th, &b64_ts));
+   assert(b64_tw == 8U && b64_th * b64_ts == 8U);
+
    return 0;
 }

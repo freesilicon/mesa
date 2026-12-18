@@ -156,6 +156,8 @@ struct pvr_device {
       struct vk_pipeline_cache *mem_cache;
       struct pvr_volcanic_fbcdc_table *fbcdc_table;
       struct pvr_pds_upload sh_dma_pds_code;
+      struct pvr_pds_upload fs_nop_pds;
+      uint32_t fs_nop_pds_blob[9];
       struct pvr_bo *dce_arg_desc_bo;
       struct pvr_volcanic_transfer_prog
          xfer_progs[PVR_VOLCANIC_XFER_PROG_COUNT];
@@ -194,11 +196,20 @@ struct pvr_device {
       VkSampler fbcdc_i2b_sampler;
       VkShaderModule fbcdc_i2b_cs;
       VkPipeline fbcdc_i2b_pipe;
-      VkPipelineLayout query_ts_pl;
-      VkShaderModule query_ts_cs;
-      VkPipeline query_ts_pipe;
       simple_mtx_t internal_compute_mtx;
       struct pvr_volcanic_compute_ctx *internal_compute_ctx;
+#define PVR_VOLCANIC_USC_PROG_CACHE_SIZE 128U
+#define PVR_VOLCANIC_USC_PROG_CACHE_MAX_DW 160U
+      simple_mtx_t usc_prog_cache_mtx;
+      struct pvr_volcanic_usc_prog_cache_entry {
+         bool valid;
+         uint64_t hash;
+         uint32_t dwords;
+         uint32_t words[PVR_VOLCANIC_USC_PROG_CACHE_MAX_DW];
+         struct pvr_suballoc_bo *bo;
+         pvr_dev_addr_t dev_addr;
+      } usc_prog_cache[PVR_VOLCANIC_USC_PROG_CACHE_SIZE];
+      uint32_t usc_prog_cache_next;
    } volcanic;
 
    /* Compute shaders for queries. */
@@ -215,6 +226,7 @@ struct pvr_device {
    struct pvr_suballocator suballoc_transfer;
    struct pvr_suballocator suballoc_usc;
    struct pvr_suballocator suballoc_vis_test;
+   struct pvr_suballocator suballoc_csb;
 
    /* Deferred cleanup lists for submitted indirect-draw scratch allocations
     * whose fence wait failed; released on device teardown once GPU work stops.
@@ -278,7 +290,7 @@ struct pvr_device {
 
    struct vk_sync *presignaled_sync;
 
-#define PVR_VOLCANIC_RT_CACHE_MAX 16U
+#define PVR_VOLCANIC_RT_CACHE_MAX 128U
 
    struct {
       simple_mtx_t mtx;

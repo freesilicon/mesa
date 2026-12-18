@@ -126,7 +126,7 @@ void pvr_csb_finish(struct pvr_csb *csb)
              p_atomic_read(&pvr_bo->ref_count) == 1) {
             list_addtail(&pvr_bo->link, csb->recycle_bo_list);
          } else {
-            pvr_bo_free(csb->device, pvr_bo);
+            pvr_bo_free_or_cache(csb->device, pvr_bo);
          }
       }
    }

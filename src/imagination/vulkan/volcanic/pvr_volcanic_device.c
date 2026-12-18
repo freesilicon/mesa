@@ -280,9 +280,9 @@ pvr_volcanic_init_compute_usc_drain_program(struct pvr_device *device)
          .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, (uint16_t)(4U + i * 2U)),
          .addr_off = pco_vreg_none(),
          .dst = pco_vreg_none(),
-         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
+         .stride_src = pco_vreg_none(),
          .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
-         .elem_count = pco_vreg_none(),
+         .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
          .aux_state = pco_vreg_none(),
       };
       usc_dw += pco_volcanic_encode_dma(&idf, &flush_usc[usc_dw]);
@@ -618,7 +618,7 @@ static VkResult pvr_volcanic_init_graphics_static_programs(struct pvr_device *de
     */
    static const uint32_t doutu_code[4] = { 0xf4001002U, 0U, 0U, 0U };
    static const uint32_t sh_dma_code[4] = { 0xf4001000U, 0U, 0U, 0U };
-   static const uint32_t nop_usc[1] = { 0x8000031cU }; /* CTRL.END */
+   static const uint32_t nop_usc[4] = { 0x8000031cU, 0U, 0U, 0U }; /* CTRL.END */
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    VkResult result;
@@ -683,6 +683,46 @@ static VkResult pvr_volcanic_init_graphics_static_programs(struct pvr_device *de
       return result;
    }
 
+   const pvr_dev_addr_t nop_exec_off = PVR_DEV_ADDR(
+      device->usc_volcanic_nop_bo->dev_addr.addr -
+      device->heaps.usc_heap->base_addr.addr);
+   struct pvr_volcanic_compute_pds_prog nop_fs_pds = { 0 };
+   pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
+                                  nop_exec_off,
+                                  0U,
+                                  false,
+                                  &nop_fs_pds);
+   assert(nop_fs_pds.data_size_dw == 3U && nop_fs_pds.code_size_dw == 1U &&
+          nop_fs_pds.code[0] == 0xf4001002U);
+
+   memset(device->volcanic.fs_nop_pds_blob,
+          0,
+          sizeof(device->volcanic.fs_nop_pds_blob));
+   device->volcanic.fs_nop_pds_blob[0] = nop_fs_pds.data[0];
+   device->volcanic.fs_nop_pds_blob[1] = nop_fs_pds.data[1];
+   device->volcanic.fs_nop_pds_blob[2] = nop_fs_pds.data[2];
+   device->volcanic.fs_nop_pds_blob[8] = nop_fs_pds.code[0];
+   result = pvr_gpu_upload_pds(device,
+                               device->volcanic.fs_nop_pds_blob,
+                               ARRAY_SIZE(device->volcanic.fs_nop_pds_blob),
+                               16U,
+                               NULL,
+                               0U,
+                               0U,
+                               16U,
+                               &device->volcanic.fs_nop_pds);
+   if (result != VK_SUCCESS) {
+      pvr_bo_suballoc_free(device->usc_volcanic_nop_bo);
+      device->usc_volcanic_nop_bo = NULL;
+      pvr_bo_free(device, device->volcanic.dce_arg_desc_bo);
+      device->volcanic.dce_arg_desc_bo = NULL;
+      pvr_bo_suballoc_free(device->volcanic.sh_dma_pds_code.pvr_bo);
+      device->volcanic.sh_dma_pds_code.pvr_bo = NULL;
+      pvr_bo_suballoc_free(device->pds_volcanic_doutu_code.pvr_bo);
+      device->pds_volcanic_doutu_code.pvr_bo = NULL;
+      return result;
+   }
+
    return VK_SUCCESS;
 }
 
@@ -731,6 +771,7 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device,
          &device->volcanic.xfer_progs[i].usc_bo,
          unquiesced);
    }
+   pvr_volcanic_release_suballoc_bo(device, &device->volcanic.fs_nop_pds.pvr_bo, unquiesced);
    pvr_volcanic_release_suballoc_bo(device, &device->usc_volcanic_nop_bo, unquiesced);
    pvr_volcanic_release_bo(device, &device->volcanic.dce_arg_desc_bo, unquiesced);
    pvr_volcanic_release_suballoc_bo(device, &device->volcanic.sh_dma_pds_code.pvr_bo, unquiesced);
@@ -744,6 +785,13 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device,
    pvr_volcanic_release_suballoc_bo(device, &device->pds_compute_fence_program.pvr_bo, unquiesced);
    pvr_volcanic_release_bo(device, &device->null_state.null_bo, unquiesced);
    pvr_volcanic_release_bo(device, &device->null_state.zero_bo, unquiesced);
+   for (unsigned i = 0U; i < ARRAY_SIZE(device->volcanic.usc_prog_cache); i++) {
+      pvr_volcanic_release_suballoc_bo(
+         device,
+         &device->volcanic.usc_prog_cache[i].bo,
+         unquiesced);
+      device->volcanic.usc_prog_cache[i].valid = false;
+   }
 }
 
 static void pvr_volcanic_drain_deferred_bos(struct pvr_device *device,
@@ -829,6 +877,7 @@ static void pvr_volcanic_finish_suballocators(struct pvr_device *device,
                                               bool unquiesced)
 {
    struct pvr_suballocator *suballocs[] = {
+      &device->suballoc_csb,
       &device->suballoc_vis_test,
       &device->suballoc_usc,
       &device->suballoc_transfer,
@@ -1064,6 +1113,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.vis_test_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   pvr_bo_suballocator_init(&device->suballoc_csb,
+                            device->heaps.general_heap,
+                            device,
+                            PVR_CMD_BUFFER_CSB_BO_SIZE);
 
    p_atomic_inc(&instance->active_device_count);
 
@@ -1116,6 +1169,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->tile_buffer_state.mtx, mtx_plain);
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    simple_mtx_init(&device->volcanic.internal_compute_mtx, mtx_plain);
+   simple_mtx_init(&device->volcanic.usc_prog_cache_mtx, mtx_plain);
    device->volcanic.internal_compute_ctx = NULL;
    simple_mtx_init(&device->compute_shmem_pool_mtx, mtx_plain);
    list_inithead(&device->compute_shmem_idle_slots);
@@ -1161,6 +1215,7 @@ err_free_list_destroy:
       device->volcanic.internal_compute_ctx = NULL;
    }
    simple_mtx_destroy(&device->volcanic.internal_compute_mtx);
+   simple_mtx_destroy(&device->volcanic.usc_prog_cache_mtx);
    pvr_volcanic_drain_deferred_bos(device, unquiesced);
    simple_mtx_destroy(&device->compute_shmem_pool_mtx);
    simple_mtx_destroy(&device->rs_mtx);
@@ -1202,6 +1257,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
       device->volcanic.internal_compute_ctx = NULL;
    }
    simple_mtx_destroy(&device->volcanic.internal_compute_mtx);
+   simple_mtx_destroy(&device->volcanic.usc_prog_cache_mtx);
    pvr_volcanic_shmem_pool_fini(device);
 
    const bool unquiesced = device->ws->compute_teardown_unquiesced ||

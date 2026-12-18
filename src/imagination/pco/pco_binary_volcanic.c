@@ -1567,14 +1567,14 @@ unsigned pco_volcanic_encode_dma(const struct pco_volcanic_dma *in,
    w[1] |= (dst & 0x3U) << 29;
    w[2] |= (dst >> 2) & 0x1ffU;
 
-   /* stride_src (12b): w2[20:9] */
-   w[2] |= (stride & 0xfffU) << 9;
+   /* elem_count (12b): w2[20:9] */
+   w[2] |= (ecnt & 0xfffU) << 9;
    /* burst_bytes (12b): b0..b9 -> w2[30:21], b10..b11 -> w3[1:0] */
    w[2] |= (burst & 0x3ffU) << 21;
    w[3] |= (burst >> 10) & 0x3U;
 
-   /* elem_count (12b): w3[13:2] */
-   w[3] |= (ecnt & 0xfffU) << 2;
+   /* stride_src (12b): w3[13:2] */
+   w[3] |= (stride & 0xfffU) << 2;
    vbit_set(w, 3, 14, in->flag64 ? 1U : 0U);
    vbit_set(w, 3, 15, in->flag65 ? 1U : 0U);
    /* aux_state (10b): w3[25:16] */
@@ -1625,9 +1625,9 @@ bool pco_volcanic_decode_dma(const uint32_t *words,
    uint32_t base = (w[1] >> 10) & 0x3ffU;
    uint32_t aoff = (w[1] >> 20) & 0x1ffU;
    uint32_t dst = ((w[1] >> 29) & 0x3U) | ((w[2] & 0x1ffU) << 2);
-   uint32_t stride = (w[2] >> 9) & 0xfffU;
+   uint32_t ecnt = (w[2] >> 9) & 0xfffU;
    uint32_t burst = ((w[2] >> 21) & 0x3ffU) | ((w[3] & 0x3U) << 10);
-   uint32_t ecnt = (w[3] >> 2) & 0xfffU;
+   uint32_t stride = (w[3] >> 2) & 0xfffU;
    uint32_t aux = (w[3] >> 16) & 0x3ffU;
 
    if (!vslot_decode(dma_data_ranges, ARRAY_SIZE(dma_data_ranges), data, &out->data) ||
@@ -2353,7 +2353,8 @@ uint32_t pco_volcanic_build_bgnd_clear_mrt_usc(
             }
          }
          if (reg == uniq_count) {
-            assert(uniq_count < ARRAY_SIZE(uniq_val));
+            if (uniq_count >= ARRAY_SIZE(uniq_val))
+               return 0U;
             uniq_val[uniq_count++] = val;
             if (val != 0U) {
                const uint8_t slot = (uint8_t)(non_zero_idx++ & 3U);
@@ -2364,7 +2365,8 @@ uint32_t pco_volcanic_build_bgnd_clear_mrt_usc(
                   .imm = val,
                   .min_words = 2U,
                }, w);
-               assert(len == 2U && n + len <= out_cap);
+               if (len != 2U || len > out_cap - n)
+                  return 0U;
                memcpy(&out[n], w, len * sizeof(uint32_t));
                n += len;
 
@@ -2387,7 +2389,8 @@ uint32_t pco_volcanic_build_bgnd_clear_mrt_usc(
                   .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
                   .src3_fmt = PCO_VOLCANIC_INT_FMT_U32,
                }, w);
-               assert(len > 0U && n + len <= out_cap);
+               if (len == 0U || len > out_cap - n)
+                  return 0U;
                memcpy(&out[n], w, len * sizeof(uint32_t));
                n += len;
             } else {
@@ -2411,12 +2414,14 @@ uint32_t pco_volcanic_build_bgnd_clear_mrt_usc(
                   .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
                   .src3_fmt = PCO_VOLCANIC_INT_FMT_U32,
                }, w);
-               assert(len > 0U && n + len <= out_cap);
+               if (len == 0U || len > out_cap - n)
+                  return 0U;
                memcpy(&out[n], w, len * sizeof(uint32_t));
                n += len;
             }
          }
-         assert(word_idx < ARRAY_SIZE(word_reg));
+         if (word_idx >= ARRAY_SIZE(word_reg))
+            return 0U;
          word_reg[word_idx++] = (uint8_t)reg;
       }
    }
@@ -2426,7 +2431,8 @@ uint32_t pco_volcanic_build_bgnd_clear_mrt_usc(
       .op = PCO_VOLCANIC_CTRL_OLCHK,
       .imm = 1U,
    }, w);
-   assert(len == 1U && w[0] == 0x800101dcU && n + 1U <= out_cap);
+   if (len != 1U || w[0] != 0x800101dcU || 1U > out_cap - n)
+      return 0U;
    out[n++] = w[0];
 
    unsigned emitted = 0U;
@@ -2451,13 +2457,15 @@ uint32_t pco_volcanic_build_bgnd_clear_mrt_usc(
             .src1 = pco_vreg_none(),
             .pout = rts[r].pout_offset + i,
          }, w);
-         assert(len > 0U && n + len <= out_cap);
+         if (len == 0U || len > out_cap - n)
+            return 0U;
          memcpy(&out[n], w, len * sizeof(uint32_t));
          n += len;
 
          if (!is_last) {
             /* Drain Desched-Fence D0 before the next PSB.WR sets D0 again. */
-            assert(n + 2U <= out_cap);
+            if (2U > out_cap - n)
+               return 0U;
             out[n++] = 0x0000029cU;
             out[n++] = 0x80040000U;
          }
@@ -2469,9 +2477,11 @@ uint32_t pco_volcanic_build_bgnd_clear_mrt_usc(
    len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
       .op = PCO_VOLCANIC_CTRL_END,
    }, w);
-   assert(len == 1U && w[0] == 0x8000031cU && n + 1U <= out_cap);
+   if (len != 1U || w[0] != 0x8000031cU || 1U > out_cap - n)
+      return 0U;
    out[n++] = w[0];
-   assert(pco_volcanic_validate_binary(out, n, NULL));
+   if (!pco_volcanic_validate_binary(out, n, NULL))
+      return 0U;
 
    return n;
 }
@@ -10048,9 +10058,9 @@ imadd64_unfolded:
                pco_vreg(PCO_VOLCANIC_BANK_SH, vc->shader->data.cs.shmem.start),
             .addr_off = pco_vreg_none(),
             .dst = pco_vreg_none(),
-            .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+            .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
             .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
-            .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+            .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
             .aux_state = pco_vreg_none(),
          };
          if (!vemit_dma(vc, idf))
@@ -10124,9 +10134,9 @@ imadd64_unfolded:
          .addr_base = addr,
          .addr_off = pco_vreg_none(),
          .dst = pco_vreg_none(),
-         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
          .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
-         .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+         .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
          .aux_state = pco_vreg_none(),
       };
       if (!vemit_dma(vc, idf) ||
@@ -10174,9 +10184,9 @@ imadd64_unfolded:
          .addr_base = addr,
          .addr_off = addr_off,
          .dst = dst,
-         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         .stride_src = pco_vreg_none(),
          .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, bytes),
-         .elem_count = pco_vreg_none(),
+         .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
          .aux_state = pco_vreg_none(),
       };
       if (!vemit_dma(vc, at))
@@ -10230,9 +10240,9 @@ imadd64_unfolded:
          .addr_base = addr,
          .addr_off = addr_off,
          .dst = pco_vreg_none(),
-         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
          .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
-         .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+         .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
          .aux_state = pco_vreg_none(),
       };
       if (!vemit_dma(vc, idf))
@@ -10739,9 +10749,9 @@ imadd64_unfolded:
                                        vc->shader->data.cs.shmem.start),
             .addr_off = pco_vreg_none(),
             .dst = pco_vreg_none(),
-            .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
+            .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U),
             .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
-            .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U),
+            .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
             .aux_state = pco_vreg_none(),
          };
          if (!vemit_dma(vc, idf)) {

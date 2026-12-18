@@ -477,9 +477,9 @@ struct pco_volcanic_dma {
    struct pco_volcanic_reg addr_base;  /* 10b: 64-bit BDA base pair (SH even) */
    struct pco_volcanic_reg addr_off;   /* 9b: dynamic byte offset or NONE */
    struct pco_volcanic_reg dst;        /* 11b: load/atomic result or NONE */
-   struct pco_volcanic_reg stride_src; /* 12b: IMM 1 for 1D */
+   struct pco_volcanic_reg stride_src; /* 12b: 2D byte stride (0=2048B) */
    struct pco_volcanic_reg burst_bytes;/* 12b: op54 (IMM 4/8/16, 0=2048) */
-   struct pco_volcanic_reg elem_count; /* 12b: op5c (IMM 1 for 1D) */
+   struct pco_volcanic_reg elem_count; /* 12b: element count (IMM 1 for 1D) */
    struct pco_volcanic_reg aux_state;  /* 10b: op68 (NONE) */
 };
 

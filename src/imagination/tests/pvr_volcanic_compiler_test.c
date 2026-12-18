@@ -2067,7 +2067,7 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
             if (saw_dma_atom_out)
                *saw_dma_atom_out = true;
             assert(!d.cache_bypass && d.cache_coherent);
-            assert(d.elem_count.bank == PCO_VOLCANIC_BANK_NONE);
+            assert(d.stride_src.bank == PCO_VOLCANIC_BANK_NONE);
          }
          if (d.op == PCO_VOLCANIC_DMA_IDF) {
             assert(d.cc == PCO_VOLCANIC_CC_ALWAYS ||
@@ -2076,8 +2076,8 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
             assert(d.sf == 1U || d.sf == 2U);
             assert(d.fence_set == (1U << (d.sf - 1U)));
             assert(d.cache_bypass && d.cache_coherent);
-            assert(d.stride_src.bank == PCO_VOLCANIC_BANK_IMM &&
-                   d.stride_src.index == 1U);
+            assert(d.elem_count.bank == PCO_VOLCANIC_BANK_IMM &&
+                   d.elem_count.index == 1U);
             assert(d.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
                    d.burst_bytes.index == 1U);
          }

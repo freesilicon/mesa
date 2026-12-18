@@ -27,9 +27,12 @@
 #include "pvr_query.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "hwdef/pvr_hw_utils.h"
@@ -226,6 +229,15 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
    if (result != VK_SUCCESS)
       goto err_query_pool_cleanup;
 
+   if (mtx_init(&pool->volcanic_ts_mtx, mtx_plain) != thrd_success) {
+      pvr_bo_suballoc_free(pool->availability_buffer);
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_query_pool_cleanup;
+   }
+   pool->volcanic_ts_mtx_init = true;
+   pool->volcanic_pending_fds = NULL;
+   pool->volcanic_pending_ts = NULL;
+
    *pQueryPool = pvr_query_pool_to_handle(pool);
 
    return VK_SUCCESS;
@@ -249,6 +261,16 @@ void pvr_DestroyQueryPool(VkDevice _device,
    if (!pool)
       return;
 
+   if (pool->volcanic_ts_mtx_init) {
+      pvr_query_pool_clear_volcanic_ts(pool, 0U, pool->query_count);
+      vk_free(&device->vk.alloc, pool->volcanic_pending_fds);
+      vk_free(&device->vk.alloc, pool->volcanic_pending_ts);
+      pool->volcanic_pending_fds = NULL;
+      pool->volcanic_pending_ts = NULL;
+      mtx_destroy(&pool->volcanic_ts_mtx);
+      pool->volcanic_ts_mtx_init = false;
+   }
+
    pvr_bo_suballoc_free(pool->availability_buffer);
    pvr_query_pool_cleanup(pool);
 
@@ -261,6 +283,142 @@ void pvr_DestroyQueryPool(VkDevice _device,
  * buffer region being accessed wasn't expect to have been written by the
  * device.
  */
+#define NSEC_PER_SEC UINT64_C(1000000000)
+#define PVR_WAIT_TIMEOUT UINT64_C(5)
+
+void pvr_query_pool_defer_volcanic_ts(struct pvr_device *device,
+                                      struct pvr_query_pool *pool,
+                                      uint32_t query_idx,
+                                      int sync_fd,
+                                      uint64_t ts_ns)
+{
+   if (!pool || query_idx >= pool->query_count || !pool->volcanic_ts_mtx_init) {
+      if (sync_fd >= 0)
+         close(sync_fd);
+      return;
+   }
+
+   mtx_lock(&pool->volcanic_ts_mtx);
+   if (!pool->volcanic_pending_fds) {
+      int *fds = vk_alloc(&device->vk.alloc,
+                          pool->query_count * sizeof(int),
+                          8U,
+                          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      uint64_t *ts = vk_zalloc(&device->vk.alloc,
+                               pool->query_count * sizeof(uint64_t),
+                               8U,
+                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!fds || !ts) {
+         vk_free(&device->vk.alloc, fds);
+         vk_free(&device->vk.alloc, ts);
+         mtx_unlock(&pool->volcanic_ts_mtx);
+         if (sync_fd >= 0)
+            close(sync_fd);
+         return;
+      }
+      for (uint32_t i = 0U; i < pool->query_count; i++)
+         fds[i] = -1;
+      pool->volcanic_pending_fds = fds;
+      pool->volcanic_pending_ts = ts;
+   }
+
+   if (pool->volcanic_pending_fds[query_idx] >= 0)
+      close(pool->volcanic_pending_fds[query_idx]);
+   pool->volcanic_pending_fds[query_idx] = sync_fd;
+   pool->volcanic_pending_ts[query_idx] = ts_ns;
+   mtx_unlock(&pool->volcanic_ts_mtx);
+}
+
+void pvr_query_pool_clear_volcanic_ts(struct pvr_query_pool *pool,
+                                      uint32_t first_query,
+                                      uint32_t query_count)
+{
+   if (!pool || !pool->volcanic_ts_mtx_init || !pool->volcanic_pending_fds ||
+       first_query >= pool->query_count)
+      return;
+
+   const uint32_t end = MIN2(pool->query_count, first_query + query_count);
+   mtx_lock(&pool->volcanic_ts_mtx);
+   for (uint32_t q = first_query; q < end; q++) {
+      if (pool->volcanic_pending_fds[q] >= 0) {
+         close(pool->volcanic_pending_fds[q]);
+         pool->volcanic_pending_fds[q] = -1;
+      }
+      pool->volcanic_pending_ts[q] = 0ULL;
+   }
+   mtx_unlock(&pool->volcanic_ts_mtx);
+}
+
+VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
+                                            struct pvr_query_pool *pool,
+                                            uint32_t query_idx,
+                                            bool wait)
+{
+   if (!pool || query_idx >= pool->query_count || !pool->volcanic_ts_mtx_init ||
+       !pool->volcanic_pending_fds)
+      return VK_SUCCESS;
+
+   mtx_lock(&pool->volcanic_ts_mtx);
+   int fd = pool->volcanic_pending_fds[query_idx];
+   if (fd < 0) {
+      mtx_unlock(&pool->volcanic_ts_mtx);
+      return VK_SUCCESS;
+   }
+
+   const uint64_t ts_ns = pool->volcanic_pending_ts[query_idx];
+   bool ready = false;
+   const uint64_t abs_timeout =
+      wait ? os_time_get_absolute_timeout(PVR_WAIT_TIMEOUT * NSEC_PER_SEC) : 0ULL;
+   for (;;) {
+      int timeout_ms = 0;
+      if (wait) {
+         const uint64_t now = (uint64_t)os_time_get_nano();
+         if (now >= abs_timeout) {
+            mtx_unlock(&pool->volcanic_ts_mtx);
+            return vk_error(device, VK_ERROR_DEVICE_LOST);
+         }
+         timeout_ms = (int)MIN2((abs_timeout - now) / 1000000ULL + 1ULL, 1000ULL);
+      }
+      struct pollfd pfd = { .fd = fd, .events = POLLIN };
+      int ret = poll(&pfd, 1, timeout_ms);
+      if (ret < 0) {
+         if (errno == EINTR)
+            continue;
+         mtx_unlock(&pool->volcanic_ts_mtx);
+         return vk_error(device, VK_ERROR_DEVICE_LOST);
+      }
+      if (ret > 0) {
+         if (pfd.revents & (POLLERR | POLLNVAL)) {
+            close(fd);
+            pool->volcanic_pending_fds[query_idx] = -1;
+            mtx_unlock(&pool->volcanic_ts_mtx);
+            return vk_error(device, VK_ERROR_DEVICE_LOST);
+         }
+         ready = (pfd.revents & POLLIN) != 0;
+         if (ready || !wait)
+            break;
+      } else if (!wait) {
+         break;
+      }
+   }
+
+   if (ready) {
+      if (pool->result_buffer && pool->availability_buffer) {
+         volatile uint64_t *ts_out =
+            pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+         volatile uint32_t *avail_out =
+            pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+         ts_out[query_idx] = ts_ns;
+         __sync_synchronize();
+         avail_out[query_idx] = 1U;
+      }
+      close(fd);
+      pool->volcanic_pending_fds[query_idx] = -1;
+   }
+   mtx_unlock(&pool->volcanic_ts_mtx);
+   return VK_SUCCESS;
+}
+
 static inline bool pvr_query_is_available(const struct pvr_query_pool *pool,
                                           uint32_t query_idx)
 {
@@ -268,9 +426,6 @@ static inline bool pvr_query_is_available(const struct pvr_query_pool *pool,
       pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
    return !!available[query_idx];
 }
-
-#define NSEC_PER_SEC UINT64_C(1000000000)
-#define PVR_WAIT_TIMEOUT UINT64_C(5)
 
 /* Note: make sure to make the availability buffer's memory defined in
  * accordance to how the device is expected to fill it. We don't make it defined
@@ -280,9 +435,14 @@ static inline bool pvr_query_is_available(const struct pvr_query_pool *pool,
  */
 /* TODO: Handle device loss scenario properly. */
 static VkResult pvr_wait_for_available(struct pvr_device *device,
-                                       const struct pvr_query_pool *pool,
+                                       struct pvr_query_pool *pool,
                                        uint32_t query_idx)
 {
+   VkResult ts_res =
+      pvr_query_pool_resolve_volcanic_ts(device, pool, query_idx, true);
+   if (ts_res != VK_SUCCESS)
+      return ts_res;
+
    const uint64_t abs_timeout =
       os_time_get_absolute_timeout(PVR_WAIT_TIMEOUT * NSEC_PER_SEC);
 
@@ -366,12 +526,17 @@ pvr_timestamp_query_pool_get_result(const struct pvr_query_pool *pool,
 }
 
 VkResult pvr_query_get_single_result(struct pvr_device *device,
-                                     const struct pvr_query_pool *pool,
+                                     struct pvr_query_pool *pool,
                                      uint32_t query_idx,
                                      bool wait,
                                      uint64_t *value_out,
                                      bool *available_out)
 {
+   VkResult ts_res =
+      pvr_query_pool_resolve_volcanic_ts(device, pool, query_idx, wait);
+   if (ts_res != VK_SUCCESS)
+      return ts_res;
+
    bool is_available = pvr_query_is_available(pool, query_idx);
    if (wait && !is_available) {
       VkResult result = pvr_wait_for_available(device, pool, query_idx);
@@ -492,6 +657,7 @@ void pvr_ResetQueryPool(VkDevice _device,
                         uint32_t queryCount)
 {
    VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+   pvr_query_pool_clear_volcanic_ts(pool, firstQuery, queryCount);
    uint32_t *availability =
       pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
 
