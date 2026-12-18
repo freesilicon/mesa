@@ -280,9 +280,9 @@ pvr_volcanic_init_compute_usc_drain_program(struct pvr_device *device)
          .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, (uint16_t)(4U + i * 2U)),
          .addr_off = pco_vreg_none(),
          .dst = pco_vreg_none(),
-         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
+         .stride_src = pco_vreg_none(),
          .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
-         .elem_count = pco_vreg_none(),
+         .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
          .aux_state = pco_vreg_none(),
       };
       usc_dw += pco_volcanic_encode_dma(&idf, &flush_usc[usc_dw]);
