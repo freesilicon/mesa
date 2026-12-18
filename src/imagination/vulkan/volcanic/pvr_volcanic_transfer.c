@@ -382,10 +382,7 @@ static void transfer_op_buffer_range(const struct pvr_volcanic_transfer_op *op,
    case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER:
       *offset_out = is_src ? op->buffer_region.srcOffset : op->buffer_region.dstOffset;
       *size_out = op->buffer_region.size;
-      *preserve_out = is_src ||
-                      (op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER &&
-                       (op->buffer_image_region.bufferRowLength != 0U ||
-                        op->buffer_image_region.bufferImageHeight != 0U));
+      *preserve_out = is_src;
       break;
    case PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER:
       *offset_out = op->fill_offset;
@@ -399,17 +396,23 @@ static void transfer_op_buffer_range(const struct pvr_volcanic_transfer_op *op,
       break;
    case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE:
    case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER: {
-      VkImage img_h = op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE
-                         ? op->dst_image
-                         : op->src_image;
-      VK_FROM_HANDLE(pvr_image, image, img_h);
-      uint64_t span = 0U;
-      *offset_out = op->buffer_image_region.bufferOffset;
-      *size_out = buffer_image_copy_span(&op->buffer_image_region, image, &span) ? span : 0U;
-      *preserve_out = is_src ||
-                      (op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER &&
-                       (op->buffer_image_region.bufferRowLength != 0U ||
-                        op->buffer_image_region.bufferImageHeight != 0U));
+      const bool to_image =
+         op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE;
+      if (is_src == to_image) {
+         VK_FROM_HANDLE(pvr_image, image,
+                        to_image ? op->dst_image : op->src_image);
+         uint64_t span = 0U;
+         *offset_out = op->buffer_image_region.bufferOffset;
+         *size_out =
+            buffer_image_copy_span(&op->buffer_image_region, image, &span) ? span : 0U;
+      }
+      /* Image maps span the entire allocation (including other mip levels and
+       * BPTC shadow planes), so destination images must preserve existing bytes.
+       */
+      *preserve_out =
+         is_src || to_image ||
+         op->buffer_image_region.bufferRowLength != 0U ||
+         op->buffer_image_region.bufferImageHeight != 0U;
       break;
    }
    default:
