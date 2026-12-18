@@ -13,6 +13,7 @@
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
+#include "pco_volcanic_isa.h"
 #include "util/bitscan.h"
 #include "util/bitset.h"
 #include "util/macros.h"
@@ -334,10 +335,80 @@ static bool volcanic_alu_accepts_imm(const pco_instr *alu, unsigned src,
    }
 }
 
+struct pco_const_pool_tracker {
+   bool active;
+   bool overflow;
+   unsigned cap;
+   unsigned count;
+   uint32_t vals[PCO_VOLCANIC_MAX_CONST_POOL];
+};
+
+static bool pco_const_pool_track_imm(struct pco_const_pool_tracker *pool,
+                                     uint32_t imm,
+                                     bool enforce_cap)
+{
+   if (!pool || !pool->active || pco_volcanic_sc_lookup(imm) >= 0)
+      return true;
+
+   for (unsigned i = 0U; i < pool->count; ++i) {
+      if (pool->vals[i] == imm)
+         return true;
+   }
+
+   const unsigned limit = enforce_cap ? pool->cap : ARRAY_SIZE(pool->vals);
+   if (pool->overflow || pool->count >= limit) {
+      if (!enforce_cap)
+         pool->overflow = true;
+      return false;
+   }
+
+   pool->vals[pool->count++] = imm;
+   return true;
+}
+
+static void pco_const_pool_tracker_init(struct pco_const_pool_tracker *pool,
+                                        pco_shader *shader)
+{
+   pool->active = shader->ctx && shader->ctx->dev_info &&
+                  shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+                  shader->stage == MESA_SHADER_COMPUTE;
+   pool->overflow = false;
+   pool->cap = 0U;
+   pool->count = 0U;
+   if (!pool->active)
+      return;
+
+   unsigned sh_start = shader->data.common.shareds;
+   if (shader->data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U &&
+       sh_start < 8U)
+      sh_start = 8U;
+
+   const unsigned avail =
+      (sh_start < 512U) ? MIN2(PCO_VOLCANIC_MAX_CONST_POOL, 512U - sh_start) : 0U;
+   pool->cap = (avail > PCO_VOLCANIC_CONST_POOL_HEADROOM)
+                  ? (avail - PCO_VOLCANIC_CONST_POOL_HEADROOM)
+                  : 0U;
+
+   /* Seed with any pre-existing non-SC folded ALU immediates so repeated opt
+    * passes and back/forward propagation share one bounded const_pool budget.
+    */
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src (psrc, instr) {
+            if (pco_ref_is_imm(*psrc) &&
+                volcanic_alu_accepts_imm(instr, psrc - instr->src, true))
+               pco_const_pool_track_imm(pool, pco_ref_get_imm(*psrc), false);
+         }
+      }
+   }
+}
+
 /* Let the Volcanic encoder stage a constant or shared register directly for the
  * consuming ALU rather than allocating a TEMP for the move.
  */
-static bool fold_volcanic_alu_move(struct pco_use *uses, pco_instr *move)
+static bool fold_volcanic_alu_move(struct pco_use *uses,
+                                   struct pco_const_pool_tracker *pool,
+                                   pco_instr *move)
 {
    if ((move->op != PCO_OP_MOVI32 && move->op != PCO_OP_MBYP) ||
        !pco_ref_is_ssa(move->dest[0]) ||
@@ -401,6 +472,8 @@ static bool fold_volcanic_alu_move(struct pco_use *uses, pco_instr *move)
             pco_ref_get_reg_class(alu->src[0]) == PCO_REG_CLASS_PIXOUT ||
             pco_ref_get_reg_class(alu->src[0]) == PCO_REG_CLASS_INDEX)))
          return false;
+   } else if (!pco_const_pool_track_imm(pool, pco_ref_get_imm(from), true)) {
+      return false;
    }
 
    use->psrc->type = from.type;
@@ -503,6 +576,8 @@ static inline bool pco_opt_back_prop(pco_shader *shader)
       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
    const bool volcanic_compute =
       volcanic && shader->stage == MESA_SHADER_COMPUTE;
+   struct pco_const_pool_tracker pool;
+   pco_const_pool_tracker_init(&pool, shader);
    struct pco_use *uses;
    BITSET_WORD *multi_uses;
 
@@ -526,7 +601,7 @@ static inline bool pco_opt_back_prop(pco_shader *shader)
             };
          }
 
-         if ((volcanic && fold_volcanic_alu_move(uses, instr)) ||
+         if ((volcanic && fold_volcanic_alu_move(uses, &pool, instr)) ||
              (volcanic_compute &&
               shader->data.volcanic.stream_packed_mma &&
               (!shader->data.volcanic.compact_packed_mma ||
@@ -608,9 +683,7 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
  */
 static inline bool try_fwd_prop_instr(pco_instr **writes,
                                       pco_instr *instr,
-                                      bool volcanic_compute,
-                                      uint32_t *pool_imms,
-                                      unsigned *num_pool_imms)
+                                      struct pco_const_pool_tracker *pool)
 {
    bool progress = false;
 
@@ -619,7 +692,7 @@ static inline bool try_fwd_prop_instr(pco_instr **writes,
       if (!parent_instr)
          continue;
 
-      if (volcanic_compute && parent_instr->op == PCO_OP_MOVI32 &&
+      if (pool->active && parent_instr->op == PCO_OP_MOVI32 &&
           pco_ref_get_bits(*psrc) == 32 && pco_ref_get_chans(*psrc) == 1 &&
           !pco_ref_has_mods_set(*psrc) &&
           volcanic_alu_accepts_imm(instr, psrc - instr->src, true) &&
@@ -636,18 +709,7 @@ static inline bool try_fwd_prop_instr(pco_instr **writes,
            pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_E1_ZX) &&
           (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr))) {
          uint32_t imm = pco_ref_get_imm(parent_instr->src[0]);
-         bool pooled = false;
-         for (unsigned k = 0; k < *num_pool_imms; ++k) {
-            if (pool_imms[k] == imm) {
-               pooled = true;
-               break;
-            }
-         }
-         if (!pooled && *num_pool_imms < 64U) {
-            pool_imms[(*num_pool_imms)++] = imm;
-            pooled = true;
-         }
-         if (pooled) {
+         if (pco_const_pool_track_imm(pool, imm, true)) {
             *psrc = pco_ref_imm32(imm);
             progress = true;
             continue;
@@ -693,12 +755,8 @@ static inline bool try_fwd_prop_instr(pco_instr **writes,
 static inline bool pco_opt_fwd_prop(pco_shader *shader)
 {
    bool progress = false;
-   const bool volcanic_compute =
-      shader->ctx->dev_info &&
-      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-      shader->stage == MESA_SHADER_COMPUTE;
-   uint32_t pool_imms[64];
-   unsigned num_pool_imms = 0U;
+   struct pco_const_pool_tracker pool;
+   pco_const_pool_tracker_init(&pool, shader);
    pco_instr **writes;
 
    pco_foreach_func_in_shader (func, shader) {
@@ -709,11 +767,7 @@ static inline bool pco_opt_fwd_prop(pco_shader *shader)
             writes[pdest->val] = instr;
          }
 
-         progress |= try_fwd_prop_instr(writes,
-                                        instr,
-                                        volcanic_compute,
-                                        pool_imms,
-                                        &num_pool_imms);
+         progress |= try_fwd_prop_instr(writes, instr, &pool);
       }
 
       ralloc_free(writes);

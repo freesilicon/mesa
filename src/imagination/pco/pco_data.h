@@ -282,6 +282,7 @@ typedef struct _pco_common_data {
 
    /** Volcanic inline 32-bit constant pool allocated in SH shared registers. */
 #define PCO_VOLCANIC_MAX_CONST_POOL 256U
+#define PCO_VOLCANIC_CONST_POOL_HEADROOM 32U
    uint32_t const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
    unsigned const_pool_count;
    unsigned const_pool_sh_start;

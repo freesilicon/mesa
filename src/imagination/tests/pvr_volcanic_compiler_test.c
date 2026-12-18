@@ -14644,6 +14644,119 @@ int main(void)
          ralloc_free(pb.shader);
       }
 
+      /* 9. Compute shaders with >256 unique non-SC ALU/bcmp immediates under
+       *    robustBufferAccess=true + dynamic pck.prog imageStore must cap
+       *    const_pool folding and preserve headroom for late vemit_const_u32().
+       */
+      {
+         const unsigned test_shareds[] = { 145U, 470U };
+         for (unsigned si = 0U; si < ARRAY_SIZE(test_shareds); ++si) {
+            nir_builder cb = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+               "volcanic_cs_const_pool_imm_cap");
+            cb.shader->info.internal = false;
+            cb.shader->info.writes_memory = true;
+            cb.shader->info.workgroup_size[0] = 64U;
+            cb.shader->info.workgroup_size[1] = 1U;
+            cb.shader->info.workgroup_size[2] = 1U;
+
+            const struct glsl_type *img_type =
+               glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT);
+            nir_variable *img_var =
+               nir_variable_create(cb.shader, nir_var_image, img_type, "out_img");
+            img_var->data.descriptor_set = 0U;
+            img_var->data.binding = 1U;
+            img_var->data.image.format = PIPE_FORMAT_NONE;
+
+            nir_def *lid = nir_load_local_invocation_index(&cb);
+            nir_def *ubo_idx = nir_vec2(&cb, nir_imm_int(&cb, pco_pack_desc(0U, 0U)),
+                                        nir_imm_int(&cb, 0));
+            nir_def *ubo_v = nir_load_ubo(&cb, 4, 32, ubo_idx, nir_imm_int(&cb, 0),
+                                          .align_mul = 16, .range = 16);
+            nir_def *acc_u = nir_iadd(&cb, lid, nir_channel(&cb, ubo_v, 0));
+            nir_def *acc_f = nir_u2f32(&cb, acc_u);
+
+            const unsigned n_imms = (test_shareds[si] < 400U) ? 300U : 80U;
+            for (unsigned i = 0U; i < n_imms; ++i) {
+               uint32_t imm_u = 0x100001U + i * 17U;
+               nir_def *cmp = nir_ult_imm(&cb, acc_u, imm_u);
+               nir_def *step = nir_bcsel(&cb, cmp, nir_imm_int(&cb, imm_u ^ 0x55aa0001U), lid);
+               acc_u = nir_ixor(&cb, acc_u, step);
+
+               float imm_f = 1.125f + (float)i * 0.03125f;
+               acc_f = nir_fmax(&cb, acc_f,
+                                nir_fadd(&cb, nir_u2f32(&cb, acc_u),
+                                         nir_imm_float(&cb, imm_f)));
+            }
+            /* Re-use an already-tracked constant + SC-native constants after cap. */
+            acc_u = nir_iadd_imm(&cb, acc_u, 0x100001U);
+            acc_f = nir_ffma(&cb, acc_f, nir_imm_float(&cb, 0.5f),
+                             nir_imm_float(&cb, 1.0f));
+
+            nir_deref_instr *deref = nir_build_deref_var(&cb, img_var);
+            nir_def *coord = nir_vec4(&cb, lid, nir_imm_int(&cb, 0),
+                                      nir_imm_int(&cb, 0), nir_imm_int(&cb, 0));
+            nir_def *out_val = nir_vec4(&cb, acc_f, nir_u2f32(&cb, acc_u),
+                                        nir_imm_float(&cb, 0.25f),
+                                        nir_imm_float(&cb, 1.0f));
+            nir_image_deref_store(&cb, &deref->def, coord, nir_imm_int(&cb, 0),
+                                  out_val, nir_imm_int(&cb, 0),
+                                  .image_dim = GLSL_SAMPLER_DIM_2D,
+                                  .src_type = nir_type_float32);
+
+            pco_binding_data binds[2] = {
+               [0] = { .buffer_offset_is_zero = true, .used = true },
+               [1] = { .used = true, .stride = 32U, .tex_slot_offset = ~0U },
+            };
+            pco_data cdata = {
+               .common = {
+                  .robust_buffer_access = true,
+               },
+            };
+            cdata.common.desc_sets[0].used = true;
+            cdata.common.desc_sets[0].binding_count = 2U;
+            cdata.common.desc_sets[0].bindings = binds;
+            pco_preprocess_nir(volcanic_ctx, cb.shader, &cdata);
+            pco_lower_nir(volcanic_ctx, cb.shader, &cdata);
+            pco_postprocess_nir(volcanic_ctx, cb.shader, &cdata);
+
+            pco_data lowered = cdata;
+            init_compute_pco_data(&cdata, cb.shader);
+            cdata.volcanic = lowered.volcanic;
+            cdata.common.robust_buffer_access = true;
+            cdata.common.desc_sets[0].used = true;
+            cdata.common.desc_sets[0].binding_count = 2U;
+            cdata.common.desc_sets[0].bindings = binds;
+            cdata.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 16U };
+            cdata.common.desc_sets[0].bindings[0].range =
+               (pco_range){ .start = 0U, .count = 4U };
+            cdata.common.desc_sets[0].bindings[1].range =
+               (pco_range){ .start = 4U, .count = 8U, .stride = 8U };
+            cdata.cs.workgroup_size[0] = 64U;
+            cdata.cs.workgroup_size[1] = 1U;
+            cdata.cs.workgroup_size[2] = 1U;
+            cdata.common.shareds = test_shareds[si];
+            pvr_volcanic_alloc_shader_constants(&cdata, MESA_SHADER_COMPUTE);
+
+            pco_shader *csh = pco_trans_nir(volcanic_ctx, cb.shader, &cdata, mem_ctx);
+            test_check(csh != NULL, "volcanic_cs_const_pool_imm_cap trans_nir");
+            pco_process_ir(volcanic_ctx, csh);
+            pco_encode_ir(volcanic_ctx, csh);
+            test_check(pco_shader_encode_status(csh) == PCO_ENCODE_STATUS_OK &&
+                       pco_shader_binary_size(csh) > 0U,
+                       "volcanic_cs_const_pool_imm_cap encode OK with pck.prog");
+            const pco_common_data *common = &pco_shader_data(csh)->common;
+            test_check(common->const_pool_count <= PCO_VOLCANIC_MAX_CONST_POOL &&
+                       common->const_pool_sh_start + common->const_pool_count <= 512U &&
+                       common->shareds <= 512U,
+                       "volcanic_cs_const_pool_imm_cap stays within const_pool and SH512 limits");
+            validate_volcanic_binary_stream(pco_shader_binary_data(csh),
+                                            pco_shader_binary_size(csh) / sizeof(uint32_t),
+                                            NULL, NULL, NULL, NULL, NULL);
+            ralloc_free(cb.shader);
+         }
+      }
+
       ralloc_free(mem_ctx);
    }
 
