@@ -656,7 +656,7 @@ void pvr_bo_suballocator_init_flags(struct pvr_suballocator *allocator,
       .device = device,
       .default_size = default_size,
       .heap = heap,
-      .bo_flags = bo_flags | PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+      .bo_flags = bo_flags,
    };
 
    simple_mtx_init(&allocator->mtx, mtx_plain);
@@ -750,6 +750,9 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
    VkResult result;
 
    if (!allocator->heap)
+      return vk_error(allocator->device, VK_ERROR_INITIALIZATION_FAILED);
+
+   if (zero_on_alloc && !(allocator->bo_flags & PVR_BO_ALLOC_FLAG_CPU_MAPPED))
       return vk_error(allocator->device, VK_ERROR_INITIALIZATION_FAILED);
 
    /* This cache line value is used for all type of allocations (i.e. USC, PDS,

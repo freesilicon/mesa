@@ -886,6 +886,7 @@ static void pvr_volcanic_finish_suballocators(struct pvr_device *device,
       &device->suballoc_pds_indirect,
       &device->suballoc_pds,
       &device->suballoc_general_uncached,
+      &device->suballoc_tess_gpu,
       &device->suballoc_general,
    };
 
@@ -1078,6 +1079,11 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                   PVR_VOLCANIC_SUBALLOCATOR_SIZE,
                                   PVR_BO_ALLOC_FLAG_CPU_MAPPED |
                                      PVR_BO_ALLOC_FLAG_GPU_UNCACHED);
+   pvr_bo_suballocator_init_flags(&device->suballoc_tess_gpu,
+                                  device->heaps.general_heap,
+                                  device,
+                                  PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE,
+                                  0U);
    pvr_bo_suballocator_init(&device->suballoc_pds,
                             device->heaps.pds_heap,
                             device,
