@@ -21,6 +21,7 @@
 
 #include "pco/pco_volcanic_isa.h"
 #include "pvr_bo.h"
+#include "pvr_query.h"
 #include "pvr_buffer.h"
 #include "pvr_device.h"
 #include "pvr_image.h"
@@ -521,6 +522,8 @@ static struct {
    const struct util_dynarray *inject_tess_overflow;
    uint32_t last_isp_bgobjdepth;
    uint64_t last_isp_zlsctl;
+   uint64_t last_oclqry_base;
+   bool last_get_vis_results;
    uint32_t last_isp_bgobjvals;
    bool capture_render;
    bool track_non_csb_bo;
@@ -539,6 +542,7 @@ static void decode_kmd_frag_fields(const struct pvr_device_info *dev_info,
    uint32_t idx = 2U; /* KMD_STREAM_HDR */
    idx += 2U;         /* CR_ISP_SCISSOR_BASE */
    idx += 2U;         /* CR_ISP_DBIAS_BASE */
+   memcpy(&g_spy.last_oclqry_base, &dw[idx], sizeof(uint64_t));
    idx += 2U;         /* CR_ISP_OCLQRY_BASE */
    uint64_t zlsctl = 0ULL;
    memcpy(&zlsctl, &dw[idx], sizeof(zlsctl));
@@ -674,6 +678,7 @@ static VkResult spy_render_submit(const struct pvr_winsys_render_ctx *ctx,
 {
    p_atomic_inc(&g_spy.render_submits);
    if (g_spy.capture_render && submit_info->has_fragment_job) {
+      g_spy.last_get_vis_results = submit_info->fragment.flags.get_vis_results;
       decode_kmd_frag_fields(dev_info,
                              submit_info->fragment.fw_stream,
                              &g_spy.last_isp_zlsctl,
@@ -1127,6 +1132,111 @@ static void test_61_bcn_multimip_separate_submits(
 /* --------------------------------------------------------------------------
  * 3. #64 bgobjdepth under ZLS elision + CmdClearAttachments D24_UNORM_S8_UINT
  * -------------------------------------------------------------------------- */
+static void test_occlusion_queries(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                   VkDevice device, VkQueue queue,
+                                   VkCommandPool pool, VkPipeline pipe,
+                                   const VkRenderPassBeginInfo *begin)
+{
+   LOAD_DEV(vkCreateQueryPool);
+   LOAD_DEV(vkDestroyQueryPool);
+   LOAD_DEV(vkGetQueryPoolResults);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdResetQueryPool);
+   LOAD_DEV(vkCmdBeginRenderPass);
+   LOAD_DEV(vkCmdEndRenderPass);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdBeginQuery);
+   LOAD_DEV(vkCmdEndQuery);
+   LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+
+   VkQueryPool qp;
+   assert(p_vkCreateQueryPool(device, &(VkQueryPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_OCCLUSION,
+      .queryCount = 16384,
+   }, NULL, &qp) == VK_SUCCESS);
+   struct pvr_query_pool *queries = pvr_query_pool_from_handle(qp);
+   const struct pvr_suballoc_bo *results = queries->result_buffer;
+   assert(queries->result_elem_stride == sizeof(uint64_t));
+   uint64_t *counts = (uint64_t *)((uint8_t *)results->bo->bo->map + results->offset);
+   /* The shim doesn't rasterize. Seed stale counts and guard the reset range. */
+   for (unsigned i = 0; i < 4; i++)
+      counts[i] = UINT64_MAX;
+
+   VkCommandBuffer cmd;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .commandBufferCount = 1,
+   }, &cmd) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdResetQueryPool(cmd, qp, 1, 2);
+   p_vkCmdResetQueryPool(cmd, qp, 16383, 1);
+   p_vkCmdBeginRenderPass(cmd, begin, VK_SUBPASS_CONTENTS_INLINE);
+   p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   struct pvr_volcanic_sub_cmd *sub =
+      pvr_volcanic_cmd_buffer_from_handle(cmd)->current_sub_cmd;
+   for (unsigned i = 1; i <= 2; i++) {
+      p_vkCmdBeginQuery(cmd, qp, i, 0);
+      p_vkCmdDraw(cmd, 3, 1, 0, 0);
+      struct VOLCANIC_TA_STATE_ISPCTL isp =
+         pvr_csb_unpack(&sub->last_ppp_words[1], TA_STATE_ISPCTL);
+      assert(isp.vistest && isp.visreg == i);
+      p_vkCmdEndQuery(cmd, qp, i);
+   }
+   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   struct VOLCANIC_TA_STATE_ISPCTL isp =
+      pvr_csb_unpack(&sub->last_ppp_words[1], TA_STATE_ISPCTL);
+   assert(!isp.vistest && !isp.visreg);
+   assert(sub->vis_test_base.addr == results->dev_addr.addr);
+
+   /* Large indices must select a new window rather than wrap or alias. */
+   p_vkCmdBeginQuery(cmd, qp, 16383, 0);
+   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   struct pvr_volcanic_sub_cmd *next =
+      pvr_volcanic_cmd_buffer_from_handle(cmd)->current_sub_cmd;
+   assert(next && next != sub);
+   isp = pvr_csb_unpack(&next->last_ppp_words[1], TA_STATE_ISPCTL);
+   assert(isp.vistest && isp.visreg == 4095);
+   p_vkCmdEndQuery(cmd, qp, 16383);
+   p_vkCmdEndRenderPass(cmd);
+   p_vkCmdResetQueryPool(cmd, qp, 2, 1);
+   assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+   assert(counts[1] == UINT64_MAX);
+   assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1, .pCommandBuffers = &cmd,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   assert(g_spy.last_get_vis_results);
+   assert(g_spy.last_oclqry_base == results->dev_addr.addr + 12288 * sizeof(*counts));
+   assert(counts[0] == UINT64_MAX && !counts[1] && !counts[2] && counts[3] == UINT64_MAX);
+   uint64_t out[4] = { 99, 99, 99, 99 };
+   const VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT |
+                                    VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+   assert(p_vkGetQueryPoolResults(device, qp, 1, 2, sizeof(out), out, 16,
+                                  flags) == VK_NOT_READY);
+   assert(!out[0] && out[1] && out[2] == 99 && !out[3]);
+   assert(p_vkGetQueryPoolResults(device, qp, 2, 1, sizeof(out), out, 16,
+                                  flags | VK_QUERY_RESULT_PARTIAL_BIT) == VK_SUCCESS);
+   assert(!out[0] && !out[1]);
+
+   /* Emulate a completed ISP write beyond the 32-bit range. */
+   counts[1] = (1ULL << 32) + 17;
+   assert(p_vkGetQueryPoolResults(device, qp, 1, 1, sizeof(out), out, 16,
+                                  flags | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS);
+   assert(out[0] == counts[1] && out[1]);
+   p_vkFreeCommandBuffers(device, pool, 1, &cmd);
+   p_vkDestroyQueryPool(device, qp, NULL);
+}
+
 static void test_64_bgobjdepth_and_clear_attachments(
    PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    VkDevice device,
@@ -1400,6 +1510,16 @@ static void test_64_bgobjdepth_and_clear_attachments(
 
       assert((g_spy.last_isp_zlsctl != 0ULL) == z_cases[zi].expect_zls_nonzero);
       assert(g_spy.last_isp_bgobjdepth == z_cases[zi].expected_bgobjdepth);
+
+      assert(!g_spy.last_get_vis_results && !g_spy.last_oclqry_base);
+      if (zi == 0)
+         test_occlusion_queries(p_vkGetDeviceProcAddr, device, queue, pool, pipe,
+                                &(VkRenderPassBeginInfo){
+                                   .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                   .renderPass = rp, .framebuffer = fb,
+                                   .renderArea = sc, .clearValueCount = 2,
+                                   .pClearValues = cvs,
+                                });
 
       /* Check CmdClearAttachments depth+stencil clear on D24_UNORM_S8_UINT. */
       if (z_cases[zi].fmt == VK_FORMAT_D24_UNORM_S8_UINT &&

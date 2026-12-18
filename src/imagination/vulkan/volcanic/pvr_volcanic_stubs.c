@@ -20,32 +20,6 @@
 #include "pvr_macros.h"
 #include "util/log.h"
 
-void PVR_PER_ARCH(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
-                                            VkQueryPool queryPool,
-                                            uint32_t query,
-                                            VkQueryControlFlags flags,
-                                            uint32_t index)
-{
-   (void)commandBuffer;
-   (void)queryPool;
-   (void)query;
-   (void)flags;
-   (void)index;
-   pvr_finishme("Volcanic CmdBeginQueryIndexedEXT unimplemented");
-}
-
-void PVR_PER_ARCH(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
-                                          VkQueryPool queryPool,
-                                          uint32_t query,
-                                          uint32_t index)
-{
-   (void)commandBuffer;
-   (void)queryPool;
-   (void)query;
-   (void)index;
-   pvr_finishme("Volcanic CmdEndQueryIndexedEXT unimplemented");
-}
-
 void PVR_PER_ARCH(GetRenderingAreaGranularity)(
    VkDevice device,
    const VkRenderingAreaInfoKHR *pRenderingAreaInfo,

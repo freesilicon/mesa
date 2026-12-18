@@ -48,6 +48,7 @@
 #include "pvr_xfb.h"
 #include "util/macros.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "vk_log.h"
 #include "vk_object.h"
 
@@ -63,32 +64,34 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
       return 2u;
 
    default:
-      break;
+      return 0;
    }
-
-   UNREACHABLE("Unsupported query type");
 }
 
 static VkResult pvr_occlusion_query_pool_setup(struct pvr_device *device,
                                                struct pvr_query_pool *pool)
 {
    const uint32_t core_count = device->pdevice->dev_runtime_info.core_count;
-   uint64_t alloc_size;
-   uint32_t result_size;
 
-   /* Occlusion queries return 1 result per query. */
-   pool->result_elem_stride = sizeof(uint32_t);
-
-   result_size = pool->query_count * pool->result_elem_stride;
-   pool->result_stride = ALIGN_POT(result_size, ROGUE_OQUERY_ALIGN);
+   /* Consecutive ISPCTL.VISREG values select 8-byte counters on Volcanic,
+    * independent of the requested Vulkan result width.
+    */
+   pool->result_elem_stride =
+      device->pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+         ? sizeof(uint64_t)
+         : sizeof(uint32_t);
+   const uint64_t result_size =
+      (uint64_t)pool->query_count * pool->result_elem_stride;
+   const uint64_t stride = ALIGN_POT(result_size, ROGUE_OQUERY_ALIGN);
+   if (!core_count || stride > UINT32_MAX / core_count)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   pool->result_stride = stride;
 
    /* Each Phantom writes to a separate offset within the vis test heap so
     * allocate space for the total number of Phantoms.
     */
-   alloc_size = (uint64_t)pool->result_stride * core_count;
-
    return pvr_bo_suballoc(&device->suballoc_vis_test,
-                          alloc_size,
+                          pool->result_stride * core_count,
                           ROGUE_OQUERY_ALIGN,
                           false,
                           &pool->result_buffer);
@@ -145,6 +148,8 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
    assert(!device->vk.enabled_features.pipelineStatisticsQuery);
 
    pool->query_report_count = pvr_reports_per_query(pool);
+   if (!pool->query_report_count)
+      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
 
    switch (pool->query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
@@ -424,7 +429,7 @@ static inline bool pvr_query_is_available(const struct pvr_query_pool *pool,
 {
    volatile uint32_t *available =
       pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
-   return !!available[query_idx];
+   return p_atomic_read(&available[query_idx]) != 0;
 }
 
 /* Note: make sure to make the availability buffer's memory defined in
@@ -486,13 +491,17 @@ pvr_occlusion_query_pool_get_result(struct pvr_device *device,
                                     uint32_t query_idx,
                                     uint64_t *count_out)
 {
-   volatile uint32_t *query_results =
-      pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+   const uint8_t *results = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
    const uint32_t core_count = device->pdevice->dev_runtime_info.core_count;
    uint64_t count = 0;
 
-   for (uint32_t i = 0; i < core_count; i++)
-      count += query_results[pool->result_stride * i + query_idx];
+   for (uint32_t i = 0; i < core_count; i++) {
+      const void *base = results + pool->result_stride * i;
+      if (pool->result_elem_stride == sizeof(uint64_t))
+         count += ((const volatile uint64_t *)base)[query_idx];
+      else
+         count += ((const volatile uint32_t *)base)[query_idx];
+   }
 
    *count_out = count;
 }
@@ -598,8 +607,9 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
    if (pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
       for (uint32_t i = 0; i < core_count; i++) {
          VG(VALGRIND_MAKE_MEM_DEFINED(
-            &query_results[firstQuery + i * pool->result_stride],
-            queryCount * sizeof(uint32_t)));
+            (const uint8_t *)query_results + i * pool->result_stride +
+               firstQuery * pool->result_elem_stride,
+            queryCount * pool->result_elem_stride));
       }
    } else {
       VG(VALGRIND_MAKE_MEM_DEFINED(
@@ -639,8 +649,9 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
    if (pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
       for (uint32_t i = 0; i < core_count; i++) {
          VG(VALGRIND_MAKE_MEM_UNDEFINED(
-            &query_results[firstQuery + i * pool->result_stride],
-            queryCount * sizeof(uint32_t)));
+            (const uint8_t *)query_results + i * pool->result_stride +
+               firstQuery * pool->result_elem_stride,
+            queryCount * pool->result_elem_stride));
       }
    } else {
       VG(VALGRIND_MAKE_MEM_UNDEFINED(
@@ -662,4 +673,13 @@ void pvr_ResetQueryPool(VkDevice _device,
       pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
 
    memset(availability + firstQuery, 0, sizeof(uint32_t) * queryCount);
+
+   if (pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
+      VK_FROM_HANDLE(pvr_device, device, _device);
+      uint8_t *results = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+      results += firstQuery * pool->result_elem_stride;
+      for (uint32_t i = 0; i < device->pdevice->dev_runtime_info.core_count; i++)
+         memset(results + pool->result_stride * i, 0,
+                queryCount * pool->result_elem_stride);
+   }
 }

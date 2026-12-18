@@ -447,6 +447,7 @@ struct pvr_volcanic_render_pass_attachment {
 };
 
 struct pvr_volcanic_subpass {
+   uint32_t view_mask;
    uint32_t color_attachment_count;
    uint32_t color_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t depth_stencil_attachment;
@@ -642,6 +643,7 @@ enum pvr_volcanic_transfer_op_kind {
 enum pvr_volcanic_query_op_kind {
    PVR_VOLCANIC_QUERY_OP_WRITE_TIMESTAMP = 0,
    PVR_VOLCANIC_QUERY_OP_FLUSH_TIMESTAMPS,
+   PVR_VOLCANIC_QUERY_OP_END_OCCLUSION,
    PVR_VOLCANIC_QUERY_OP_RESET_POOL,
    PVR_VOLCANIC_QUERY_OP_COPY_RESULTS,
 };
@@ -746,6 +748,7 @@ struct pvr_volcanic_sub_cmd {
    bool cdm_terminated;
    struct util_dynarray transfer_ops;
    struct util_dynarray indirect_draws;
+   pvr_dev_addr_t vis_test_base;
    struct util_dynarray query_ops;
    struct util_dynarray pre_timestamp_ops;
    struct util_dynarray post_timestamp_ops;
@@ -893,6 +896,8 @@ struct pvr_volcanic_xfb_binding {
 #define PVR_VOLCANIC_XFB_SH_COUNT (PVR_VOLCANIC_XFB_MAP_SH + 3)
 
 struct pvr_volcanic_draw_state {
+   struct pvr_query_pool *occlusion_pool;
+   uint32_t occlusion_query;
    const struct pvr_volcanic_pipeline *gfx_pipeline;
    const struct pvr_volcanic_framebuffer *framebuffer;
    const struct pvr_descriptor_set *gfx_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
@@ -1076,6 +1081,7 @@ struct pvr_volcanic_cmd_buffer {
    const struct pvr_volcanic_render_pass *render_pass;
    bool in_render_pass;
    bool in_dynamic_rendering;
+   uint32_t dyn_view_mask;
    uint32_t dyn_color_store_mask;
    bool dyn_depth_store;
    bool dyn_stencil_store;

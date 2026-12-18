@@ -1218,7 +1218,8 @@ static void run_submit_scenario(uint32_t ddk_major,
       .fragment = {
          .fw_stream_len = frag_len,
          .wait = &wait_frag.base,
-         .flags = { .has_depth_buffer = true, .disable_pixel_merging = true },
+         .flags = { .has_depth_buffer = true, .disable_pixel_merging = true,
+                    .get_vis_results = true },
       },
       .fragment_pr = {
          .fw_stream_len = frag_len,
@@ -1293,6 +1294,7 @@ static void run_submit_scenario(uint32_t ddk_major,
       assert(c3d->pm_region_slot_base == 0x10500000ULL);
       assert(c3d->isp_scissor_base == 0x11200000ULL);
       assert(c3d->isp_dbias_base == 0x11210000ULL);
+      assert(c3d->isp_oclqry_base == 0x11220000ULL);
       assert(c3d->isp_zload_base == 0x11230000ULL);
       assert(c3d->isp_zstore_base == 0x11230000ULL);
       assert(c3d->pbe_word[0][0] == 0xaa00000000000001ULL);
@@ -1306,6 +1308,7 @@ static void run_submit_scenario(uint32_t ddk_major,
          assert(c3d->usc_clear_register[i] == 0x55aa0000U + i);
       assert(c3d->tpu_border_colour_table == (0x11100000ULL >> 2));
       assert(c3d->flags == (PVR_VOLCANIC_3DFLAG_DEPTHBUFFER |
+                            PVR_VOLCANIC_3DFLAG_GETVISRESULTS |
                             PVR_VOLCANIC_3DFLAG_DISABLE_PIXELMERGE));
       assert(c3d->zls_z_stride == 512U && c3d->zls_s_stride == 128U);
       assert(c3d->zls_ext[0] == 0ULL &&
@@ -1324,6 +1327,7 @@ static void run_submit_scenario(uint32_t ddk_major,
       assert(c3d->isp_scissor_base == 0x11200000ULL);
       assert(c3d->isp_dbias_base[0] == 0x11210000ULL);
       assert(c3d->isp_dbias_base[1] == 0x11210000ULL);
+      assert(c3d->zls_v2[0] == 0x11220000ULL);
       assert(c3d->zls_v2[1] == 0x11230000ULL && c3d->zls_v2[2] == 0x11230000ULL);
       assert(c3d->zls_ext[0] == 0ULL &&
              c3d->zls_ext[1] == 0x1111111111111111ULL &&
@@ -1333,6 +1337,7 @@ static void run_submit_scenario(uint32_t ddk_major,
       for (unsigned i = 0U; i < 8U; i++)
          assert(c3d->usc_clear_register[i] == 0x55aa0000U + i);
       assert(c3d->flags == (PVR_VOLCANIC_3DFLAG_DEPTHBUFFER |
+                            PVR_VOLCANIC_3DFLAG_GETVISRESULTS |
                             PVR_VOLCANIC_3DFLAG_DISABLE_PIXELMERGE));
       assert(c3d->isp_rgn_stride == (layers > 1U ? 16384U : 0U));
    }

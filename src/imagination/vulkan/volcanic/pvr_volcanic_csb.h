@@ -303,6 +303,8 @@ struct pvr_volcanic_ppp_single_vp_info {
 };
 
 struct pvr_volcanic_ppp_state_info {
+   bool vis_test;
+   uint16_t vis_reg;
    bool dce_scissor_active;
    uint32_t upass;
    bool two_sided;

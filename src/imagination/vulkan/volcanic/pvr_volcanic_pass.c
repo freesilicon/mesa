@@ -660,6 +660,7 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          const uint32_t ccount = MIN2(sp_desc->colorAttachmentCount,
                                       PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
 
+         sp->view_mask = sp_desc->viewMask;
          sp->color_attachment_count = ccount;
          for (uint32_t c = 0; c < ccount; c++) {
             sp->color_attachments[c] =
