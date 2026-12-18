@@ -1025,6 +1025,75 @@ static VkResult pvr_drm_setup_heaps(struct pvr_drm_winsys *const drm_ws)
       }
    }
 
+   /* Upstream drm/imagination only exposes the 6 Rogue heaps. When running a
+    * Volcanic device on that UAPI, sub-carve the Volcanic-specific heaps from
+    * the top of general_heap so VM maps land within DRM_PVR_HEAP_GENERAL.
+    */
+   if (drm_ws->base.is_volcanic) {
+      struct pvr_winsys_heap *const gen = &drm_ws->general_heap.base;
+      struct {
+         struct pvr_winsys_heap *heap;
+         bool *present;
+         uint64_t size;
+      } subheaps[] = {
+         { &drm_ws->texture_state_heap.base, &drm_ws->texture_state_heap_present, UINT64_C(1) << 31 },
+         { &drm_ws->vdm_dce_heap.base, &drm_ws->vdm_dce_heap_present, UINT64_C(1) << 31 },
+         { &drm_ws->pds_indirect_heap.base, &drm_ws->pds_indirect_heap_present, UINT64_C(1) << 25 },
+      };
+      uint64_t total_carve = 0;
+
+      for (size_t s = 0; s < ARRAY_SIZE(subheaps); s++) {
+         if (!*subheaps[s].present)
+            total_carve += subheaps[s].size;
+      }
+
+      if (total_carve > 0) {
+         const uint64_t min_gen_vma = UINT64_C(1) << 30;
+         const uint64_t gen_avail = gen->size - gen->static_data_carveout_size;
+
+         if (gen_avail <= total_carve + min_gen_vma) {
+            result = vk_errorf(NULL,
+                               VK_ERROR_INITIALIZATION_FAILED,
+                               "General heap too small for Volcanic sub-heaps");
+            goto err_pvr_drm_heap_finish_all_heaps;
+         }
+
+         uint64_t cursor = gen->base_addr.addr + gen->size;
+
+         util_vma_heap_finish(&gen->vma_heap);
+         gen->size -= total_carve;
+         util_vma_heap_init(&gen->vma_heap,
+                            gen->base_addr.addr + gen->static_data_carveout_size,
+                            gen->size - gen->static_data_carveout_size);
+         gen->vma_heap.alloc_high = false;
+
+         for (size_t s = 0; s < ARRAY_SIZE(subheaps); s++) {
+            struct pvr_winsys_heap *const h = subheaps[s].heap;
+
+            if (*subheaps[s].present)
+               continue;
+
+            cursor -= subheaps[s].size;
+            h->ws = &drm_ws->base;
+            h->base_addr = PVR_DEV_ADDR(cursor);
+            h->static_data_carveout_addr = h->base_addr;
+            h->size = subheaps[s].size;
+            h->static_data_carveout_size = 0;
+            h->page_size = drm_ws->base.page_size;
+            h->log2_page_size = drm_ws->base.log2_page_size;
+            util_vma_heap_init(&h->vma_heap, h->base_addr.addr, h->size);
+            h->vma_heap.alloc_high = false;
+            p_atomic_set(&h->ref_count, 0);
+            if (pthread_mutex_init(&h->lock, NULL)) {
+               util_vma_heap_finish(&h->vma_heap);
+               result = vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
+               goto err_pvr_drm_heap_finish_all_heaps;
+            }
+            *subheaps[s].present = true;
+         }
+      }
+   }
+
    return VK_SUCCESS;
 
 err_pvr_drm_heap_finish_all_heaps:
