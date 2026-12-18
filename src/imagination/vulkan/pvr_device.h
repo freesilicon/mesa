@@ -156,6 +156,8 @@ struct pvr_device {
       struct vk_pipeline_cache *mem_cache;
       struct pvr_volcanic_fbcdc_table *fbcdc_table;
       struct pvr_pds_upload sh_dma_pds_code;
+      struct pvr_pds_upload fs_nop_pds;
+      uint32_t fs_nop_pds_blob[9];
       struct pvr_bo *dce_arg_desc_bo;
       struct pvr_volcanic_transfer_prog
          xfer_progs[PVR_VOLCANIC_XFER_PROG_COUNT];

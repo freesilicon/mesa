@@ -3589,6 +3589,608 @@ static void d10_copy_surface_to_readback(struct vk_ctx *c, const struct d10_surf
                            s->read_buf, 1U, &bic);
 }
 
+static const uint32_t spv_cs_depth_texelfetch[256] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000027u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+   0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+   0x0006000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000du, 0x00060010u, 0x00000004u,
+   0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000009u, 0x00007978u, 0x00080005u, 0x0000000du,
+   0x475f6c67u, 0x61626f6cu, 0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00030005u, 0x00000015u,
+   0x00000076u, 0x00040005u, 0x00000019u, 0x65745f75u, 0x00000078u, 0x00040005u, 0x00000021u, 0x756f5f75u,
+   0x00000074u, 0x00040047u, 0x0000000du, 0x0000000bu, 0x0000001cu, 0x00040047u, 0x00000019u, 0x00000021u,
+   0x00000000u, 0x00040047u, 0x00000019u, 0x00000022u, 0x00000000u, 0x00030047u, 0x00000021u, 0x00000019u,
+   0x00040047u, 0x00000021u, 0x00000021u, 0x00000001u, 0x00040047u, 0x00000021u, 0x00000022u, 0x00000000u,
+   0x00040047u, 0x00000026u, 0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
+   0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000001u, 0x00040017u, 0x00000007u, 0x00000006u,
+   0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u, 0x00040015u, 0x0000000au, 0x00000020u,
+   0x00000000u, 0x00040017u, 0x0000000bu, 0x0000000au, 0x00000003u, 0x00040020u, 0x0000000cu, 0x00000001u,
+   0x0000000bu, 0x0004003bu, 0x0000000cu, 0x0000000du, 0x00000001u, 0x00040017u, 0x0000000eu, 0x0000000au,
+   0x00000002u, 0x00030016u, 0x00000012u, 0x00000020u, 0x00040017u, 0x00000013u, 0x00000012u, 0x00000004u,
+   0x00040020u, 0x00000014u, 0x00000007u, 0x00000013u, 0x00090019u, 0x00000016u, 0x00000012u, 0x00000001u,
+   0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x0003001bu, 0x00000017u, 0x00000016u,
+   0x00040020u, 0x00000018u, 0x00000000u, 0x00000017u, 0x0004003bu, 0x00000018u, 0x00000019u, 0x00000000u,
+   0x0004002bu, 0x00000006u, 0x0000001cu, 0x00000000u, 0x00090019u, 0x0000001fu, 0x00000012u, 0x00000001u,
+   0x00000000u, 0x00000000u, 0x00000000u, 0x00000002u, 0x00000002u, 0x00040020u, 0x00000020u, 0x00000000u,
+   0x0000001fu, 0x0004003bu, 0x00000020u, 0x00000021u, 0x00000000u, 0x0004002bu, 0x0000000au, 0x00000025u,
+   0x00000001u, 0x0006002cu, 0x0000000bu, 0x00000026u, 0x00000025u, 0x00000025u, 0x00000025u, 0x00050036u,
+   0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000008u,
+   0x00000009u, 0x00000007u, 0x0004003bu, 0x00000014u, 0x00000015u, 0x00000007u, 0x0004003du, 0x0000000bu,
+   0x0000000fu, 0x0000000du, 0x0007004fu, 0x0000000eu, 0x00000010u, 0x0000000fu, 0x0000000fu, 0x00000000u,
+   0x00000001u, 0x0004007cu, 0x00000007u, 0x00000011u, 0x00000010u, 0x0003003eu, 0x00000009u, 0x00000011u,
+   0x0004003du, 0x00000017u, 0x0000001au, 0x00000019u, 0x0004003du, 0x00000007u, 0x0000001bu, 0x00000009u,
+   0x00040064u, 0x00000016u, 0x0000001du, 0x0000001au, 0x0007005fu, 0x00000013u, 0x0000001eu, 0x0000001du,
+   0x0000001bu, 0x00000002u, 0x0000001cu, 0x0003003eu, 0x00000015u, 0x0000001eu, 0x0004003du, 0x0000001fu,
+   0x00000022u, 0x00000021u, 0x0004003du, 0x00000007u, 0x00000023u, 0x00000009u, 0x0004003du, 0x00000013u,
+   0x00000024u, 0x00000015u, 0x00040063u, 0x00000022u, 0x00000023u, 0x00000024u, 0x000100fdu, 0x00010038u,
+};
+
+static const uint32_t spv_cs_stencil_texelfetch[309] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000030u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+   0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+   0x0006000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000du, 0x00060010u, 0x00000004u,
+   0x00000011u, 0x00000001u, 0x00000001u, 0x00000001u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000009u, 0x00007978u, 0x00080005u, 0x0000000du,
+   0x475f6c67u, 0x61626f6cu, 0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00030005u, 0x00000013u,
+   0x00786469u, 0x00040005u, 0x00000020u, 0x4274754fu, 0x00006675u, 0x00050006u, 0x00000020u, 0x00000000u,
+   0x61746164u, 0x00000000u, 0x00040005u, 0x00000022u, 0x756f5f75u, 0x00000074u, 0x00040005u, 0x00000028u,
+   0x65745f75u, 0x00000078u, 0x00040047u, 0x0000000du, 0x0000000bu, 0x0000001cu, 0x00040047u, 0x0000001fu,
+   0x00000006u, 0x00000010u, 0x00030047u, 0x00000020u, 0x00000003u, 0x00050048u, 0x00000020u, 0x00000000u,
+   0x00000023u, 0x00000000u, 0x00040047u, 0x00000022u, 0x00000021u, 0x00000001u, 0x00040047u, 0x00000022u,
+   0x00000022u, 0x00000000u, 0x00040047u, 0x00000028u, 0x00000021u, 0x00000000u, 0x00040047u, 0x00000028u,
+   0x00000022u, 0x00000000u, 0x00040047u, 0x0000002fu, 0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u,
+   0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u, 0x00000006u, 0x00000020u, 0x00000001u, 0x00040017u,
+   0x00000007u, 0x00000006u, 0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u, 0x00040015u,
+   0x0000000au, 0x00000020u, 0x00000000u, 0x00040017u, 0x0000000bu, 0x0000000au, 0x00000003u, 0x00040020u,
+   0x0000000cu, 0x00000001u, 0x0000000bu, 0x0004003bu, 0x0000000cu, 0x0000000du, 0x00000001u, 0x00040017u,
+   0x0000000eu, 0x0000000au, 0x00000002u, 0x00040020u, 0x00000012u, 0x00000007u, 0x0000000au, 0x0004002bu,
+   0x0000000au, 0x00000014u, 0x00000001u, 0x00040020u, 0x00000015u, 0x00000001u, 0x0000000au, 0x0004002bu,
+   0x0000000au, 0x00000018u, 0x00000040u, 0x0004002bu, 0x0000000au, 0x0000001au, 0x00000000u, 0x00040017u,
+   0x0000001eu, 0x0000000au, 0x00000004u, 0x0003001du, 0x0000001fu, 0x0000001eu, 0x0003001eu, 0x00000020u,
+   0x0000001fu, 0x00040020u, 0x00000021u, 0x00000002u, 0x00000020u, 0x0004003bu, 0x00000021u, 0x00000022u,
+   0x00000002u, 0x0004002bu, 0x00000006u, 0x00000023u, 0x00000000u, 0x00090019u, 0x00000025u, 0x0000000au,
+   0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x0003001bu, 0x00000026u,
+   0x00000025u, 0x00040020u, 0x00000027u, 0x00000000u, 0x00000026u, 0x0004003bu, 0x00000027u, 0x00000028u,
+   0x00000000u, 0x00040020u, 0x0000002du, 0x00000002u, 0x0000001eu, 0x0006002cu, 0x0000000bu, 0x0000002fu,
+   0x00000014u, 0x00000014u, 0x00000014u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
+   0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000007u, 0x0004003bu, 0x00000012u,
+   0x00000013u, 0x00000007u, 0x0004003du, 0x0000000bu, 0x0000000fu, 0x0000000du, 0x0007004fu, 0x0000000eu,
+   0x00000010u, 0x0000000fu, 0x0000000fu, 0x00000000u, 0x00000001u, 0x0004007cu, 0x00000007u, 0x00000011u,
+   0x00000010u, 0x0003003eu, 0x00000009u, 0x00000011u, 0x00050041u, 0x00000015u, 0x00000016u, 0x0000000du,
+   0x00000014u, 0x0004003du, 0x0000000au, 0x00000017u, 0x00000016u, 0x00050084u, 0x0000000au, 0x00000019u,
+   0x00000017u, 0x00000018u, 0x00050041u, 0x00000015u, 0x0000001bu, 0x0000000du, 0x0000001au, 0x0004003du,
+   0x0000000au, 0x0000001cu, 0x0000001bu, 0x00050080u, 0x0000000au, 0x0000001du, 0x00000019u, 0x0000001cu,
+   0x0003003eu, 0x00000013u, 0x0000001du, 0x0004003du, 0x0000000au, 0x00000024u, 0x00000013u, 0x0004003du,
+   0x00000026u, 0x00000029u, 0x00000028u, 0x0004003du, 0x00000007u, 0x0000002au, 0x00000009u, 0x00040064u,
+   0x00000025u, 0x0000002bu, 0x00000029u, 0x0007005fu, 0x0000001eu, 0x0000002cu, 0x0000002bu, 0x0000002au,
+   0x00000002u, 0x00000023u, 0x00060041u, 0x0000002du, 0x0000002eu, 0x00000022u, 0x00000023u, 0x00000024u,
+   0x0003003eu, 0x0000002eu, 0x0000002cu, 0x000100fdu, 0x00010038u,
+};
+
+static void test_depth_only_nofs_and_d24s8_texelfetch(struct vk_ctx *c,
+                                                      VkPipelineLayout pl_basic,
+                                                      VkShaderModule vs_fsz,
+                                                      VkShaderModule fs_vc,
+                                                      bool verify_pixels)
+{
+   printf("\n--- Stage DepthOnly-NoFS & D24S8 texelFetch: D32F/D24S8 (FBCDC ON/OFF, stencil, color+noFS) ---\n");
+   const uint32_t w = 64U, h = 64U;
+
+   VkSampler samp = VK_NULL_HANDLE;
+   CHECK_VK(c->CreateSampler(c->dev, &(VkSamplerCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_NEAREST,
+      .minFilter = VK_FILTER_NEAREST,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+   }, NULL, &samp));
+
+   VkImage out_img = VK_NULL_HANDLE;
+   VkDeviceMemory out_mem = VK_NULL_HANDLE;
+   VkImageView out_iv = VK_NULL_HANDLE;
+   CHECK_VK(c->CreateImage(c->dev, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+      .extent = { w, h, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+   }, NULL, &out_img));
+   VkMemoryRequirements oreq;
+   c->GetImageMemoryRequirements(c->dev, out_img, &oreq);
+   CHECK_VK(c->AllocateMemory(c->dev, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = oreq.size,
+      .memoryTypeIndex = find_mem_type(c, oreq.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+   }, NULL, &out_mem));
+   CHECK_VK(c->BindImageMemory(c->dev, out_img, out_mem, 0U));
+   CHECK_VK(c->CreateImageView(c->dev, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = out_img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+   }, NULL, &out_iv));
+
+   VkBuffer rb_buf = VK_NULL_HANDLE;
+   VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+   create_buf(c, (VkDeviceSize)w * h * 8U, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+              NULL, &rb_buf, &rb_mem);
+
+   VkBuffer st_buf = VK_NULL_HANDLE;
+   VkDeviceMemory st_mem = VK_NULL_HANDLE;
+   create_buf(c, (VkDeviceSize)w * h * 16U, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+              NULL, &st_buf, &st_mem);
+
+   VkBuffer crb_buf = VK_NULL_HANDLE;
+   VkDeviceMemory crb_mem = VK_NULL_HANDLE;
+   create_buf(c, (VkDeviceSize)w * h * 4U, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+              NULL, &crb_buf, &crb_mem);
+
+   VkDescriptorSetLayout dsl_d = VK_NULL_HANDLE, dsl_s = VK_NULL_HANDLE;
+   const VkDescriptorSetLayoutBinding b_d[2] = {
+      { 0U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 1U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+   };
+   const VkDescriptorSetLayoutBinding b_s[2] = {
+      { 0U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+   };
+   CHECK_VK(c->CreateDescriptorSetLayout(c->dev, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 2U, .pBindings = b_d,
+   }, NULL, &dsl_d));
+   CHECK_VK(c->CreateDescriptorSetLayout(c->dev, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 2U, .pBindings = b_s,
+   }, NULL, &dsl_s));
+
+   VkPipelineLayout pl_d = VK_NULL_HANDLE, pl_s = VK_NULL_HANDLE;
+   CHECK_VK(c->CreatePipelineLayout(c->dev, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1U, .pSetLayouts = &dsl_d,
+   }, NULL, &pl_d));
+   CHECK_VK(c->CreatePipelineLayout(c->dev, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1U, .pSetLayouts = &dsl_s,
+   }, NULL, &pl_s));
+
+   VkShaderModule cs_d = create_sm(c, spv_cs_depth_texelfetch,
+                                   sizeof(spv_cs_depth_texelfetch) / 4U);
+   VkShaderModule cs_s = create_sm(c, spv_cs_stencil_texelfetch,
+                                   sizeof(spv_cs_stencil_texelfetch) / 4U);
+   VkPipeline pipe_cs_d = VK_NULL_HANDLE, pipe_cs_s = VK_NULL_HANDLE;
+   CHECK_VK(c->CreateComputePipelines(c->dev, VK_NULL_HANDLE, 1U, &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs_d, .pName = "main" },
+      .layout = pl_d,
+   }, NULL, &pipe_cs_d));
+   CHECK_VK(c->CreateComputePipelines(c->dev, VK_NULL_HANDLE, 1U, &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs_s, .pName = "main" },
+      .layout = pl_s,
+   }, NULL, &pipe_cs_s));
+
+   const VkDescriptorPoolSize dps[] = {
+      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2U },
+      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U },
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U },
+   };
+   VkDescriptorPool dp = VK_NULL_HANDLE;
+   CHECK_VK(c->CreateDescriptorPool(c->dev, &(VkDescriptorPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 2U, .poolSizeCount = (uint32_t)(sizeof(dps) / sizeof(dps[0])), .pPoolSizes = dps,
+   }, NULL, &dp));
+   const VkDescriptorSetLayout dsls_both[2] = { dsl_d, dsl_s };
+   VkDescriptorSet dsets[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   CHECK_VK(c->AllocateDescriptorSets(c->dev, &(VkDescriptorSetAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = dp, .descriptorSetCount = 2U, .pSetLayouts = dsls_both,
+   }, dsets));
+
+   static const struct {
+      const char *name;
+      VkFormat ds_fmt;
+      bool no_fbcdc;
+      bool with_color;
+      bool with_fs;
+      bool write_stencil;
+   } cases[] = {
+      { "D32F_nofs_fbcdc_on",        VK_FORMAT_D32_SFLOAT,        false, false, false, false },
+      { "D32F_nofs_fbcdc_off",       VK_FORMAT_D32_SFLOAT,        true,  false, false, false },
+      { "D24S8_nofs_fbcdc_on",       VK_FORMAT_D24_UNORM_S8_UINT, false, false, false, true  },
+      { "D24S8_nofs_fbcdc_off",      VK_FORMAT_D24_UNORM_S8_UINT, true,  false, false, true  },
+      { "D24S8_color_nofs",          VK_FORMAT_D24_UNORM_S8_UINT, false, true,  false, true  },
+      { "D24S8_ctrl_with_fs",        VK_FORMAT_D24_UNORM_S8_UINT, false, false, true,  true  },
+   };
+
+   for (unsigned ci = 0U; ci < (sizeof(cases) / sizeof(cases[0])); ci++) {
+      const bool has_s = (cases[ci].ds_fmt == VK_FORMAT_D24_UNORM_S8_UINT);
+      const VkImageAspectFlags full_asp =
+         VK_IMAGE_ASPECT_DEPTH_BIT | (has_s ? VK_IMAGE_ASPECT_STENCIL_BIT : 0U);
+      VkImage ds_img = VK_NULL_HANDLE;
+      VkDeviceMemory ds_mem = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateImage(c->dev, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = cases[ci].ds_fmt,
+         .extent = { w, h, 1U },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT |
+                  (cases[ci].no_fbcdc ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0U),
+      }, NULL, &ds_img));
+      VkMemoryRequirements dreq;
+      c->GetImageMemoryRequirements(c->dev, ds_img, &dreq);
+      CHECK_VK(c->AllocateMemory(c->dev, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = dreq.size,
+         .memoryTypeIndex = find_mem_type(c, dreq.memoryTypeBits,
+                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+      }, NULL, &ds_mem));
+      CHECK_VK(c->BindImageMemory(c->dev, ds_img, ds_mem, 0U));
+
+      VkImageView ds_att_iv = VK_NULL_HANDLE, ds_d_iv = VK_NULL_HANDLE, ds_s_iv = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateImageView(c->dev, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = ds_img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = cases[ci].ds_fmt,
+         .subresourceRange = { full_asp, 0U, 1U, 0U, 1U },
+      }, NULL, &ds_att_iv));
+      CHECK_VK(c->CreateImageView(c->dev, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = ds_img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = cases[ci].ds_fmt,
+         .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 1U, 0U, 1U },
+      }, NULL, &ds_d_iv));
+      if (has_s) {
+         CHECK_VK(c->CreateImageView(c->dev, &(VkImageViewCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = ds_img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = cases[ci].ds_fmt,
+            .subresourceRange = { VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 1U, 0U, 1U },
+         }, NULL, &ds_s_iv));
+      }
+
+      VkImage col_img = VK_NULL_HANDLE;
+      VkDeviceMemory col_mem = VK_NULL_HANDLE;
+      VkImageView col_iv = VK_NULL_HANDLE;
+      if (cases[ci].with_color) {
+         CHECK_VK(c->CreateImage(c->dev, &(VkImageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = { w, h, 1U },
+            .mipLevels = 1U,
+            .arrayLayers = 1U,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+         }, NULL, &col_img));
+         VkMemoryRequirements creq;
+         c->GetImageMemoryRequirements(c->dev, col_img, &creq);
+         CHECK_VK(c->AllocateMemory(c->dev, &(VkMemoryAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = creq.size,
+            .memoryTypeIndex = find_mem_type(c, creq.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+         }, NULL, &col_mem));
+         CHECK_VK(c->BindImageMemory(c->dev, col_img, col_mem, 0U));
+         CHECK_VK(c->CreateImageView(c->dev, &(VkImageViewCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = col_img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+         }, NULL, &col_iv));
+      }
+
+      VkAttachmentDescription atts[2];
+      uint32_t att_cnt = 0U;
+      VkAttachmentReference cref = { 0U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+      VkAttachmentReference dref = { 0U, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+      if (cases[ci].with_color) {
+         atts[att_cnt++] = (VkAttachmentDescription){
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         };
+         dref.attachment = 1U;
+      }
+      atts[att_cnt++] = (VkAttachmentDescription){
+         .format = cases[ci].ds_fmt,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .stencilLoadOp = has_s ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .stencilStoreOp = has_s ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      VkSubpassDescription sub = {
+         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+         .colorAttachmentCount = cases[ci].with_color ? 1U : 0U,
+         .pColorAttachments = cases[ci].with_color ? &cref : NULL,
+         .pDepthStencilAttachment = &dref,
+      };
+      VkRenderPass rp = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateRenderPass(c->dev, &(VkRenderPassCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+         .attachmentCount = att_cnt, .pAttachments = atts,
+         .subpassCount = 1U, .pSubpasses = &sub,
+      }, NULL, &rp));
+      VkImageView fb_ivs[2] = { cases[ci].with_color ? col_iv : ds_att_iv, ds_att_iv };
+      VkFramebuffer fb = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateFramebuffer(c->dev, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp, .attachmentCount = att_cnt, .pAttachments = fb_ivs,
+         .width = w, .height = h, .layers = 1U,
+      }, NULL, &fb));
+
+      VkPipelineShaderStageCreateInfo stages[2] = {
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_fsz, .pName = "main" },
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_vc, .pName = "main" },
+      };
+      VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+      VkRect2D sc = { { 0, 0 }, { w, h } };
+      VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xfU };
+      VkPipelineDepthStencilStateCreateInfo dss = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+         .depthTestEnable = VK_TRUE,
+         .depthWriteEnable = VK_TRUE,
+         .depthCompareOp = VK_COMPARE_OP_ALWAYS,
+         .stencilTestEnable = cases[ci].write_stencil ? VK_TRUE : VK_FALSE,
+         .front = {
+            .failOp = VK_STENCIL_OP_KEEP,
+            .passOp = VK_STENCIL_OP_REPLACE,
+            .depthFailOp = VK_STENCIL_OP_KEEP,
+            .compareOp = VK_COMPARE_OP_ALWAYS,
+            .compareMask = 0xffU,
+            .writeMask = 0xffU,
+            .reference = 0xA5U,
+         },
+         .back = {
+            .failOp = VK_STENCIL_OP_KEEP,
+            .passOp = VK_STENCIL_OP_REPLACE,
+            .depthFailOp = VK_STENCIL_OP_KEEP,
+            .compareOp = VK_COMPARE_OP_ALWAYS,
+            .compareMask = 0xffU,
+            .writeMask = 0xffU,
+            .reference = 0xA5U,
+         },
+      };
+      VkPipeline pipe = VK_NULL_HANDLE;
+      CHECK_VK(c->CreateGraphicsPipelines(c->dev, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .stageCount = cases[ci].with_fs ? 2U : 1U,
+         .pStages = stages,
+         .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         },
+         .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         },
+         .pViewportState = &(VkPipelineViewportStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1U, .pViewports = &vp,
+            .scissorCount = 1U, .pScissors = &sc,
+         },
+         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL,
+            .cullMode = VK_CULL_MODE_NONE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            .lineWidth = 1.0f,
+         },
+         .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+         },
+         .pDepthStencilState = &dss,
+         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = cases[ci].with_color ? 1U : 0U,
+            .pAttachments = cases[ci].with_color ? &cba : NULL,
+         },
+         .layout = pl_basic,
+         .renderPass = rp,
+      }, NULL, &pipe));
+
+      const VkDescriptorImageInfo dii_samp_d = {
+         .sampler = samp, .imageView = ds_d_iv, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      const VkDescriptorImageInfo dii_out = {
+         .imageView = out_iv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      VkWriteDescriptorSet wds[4] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[0],
+           .dstBinding = 0U, .descriptorCount = 1U,
+           .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii_samp_d },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[0],
+           .dstBinding = 1U, .descriptorCount = 1U,
+           .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &dii_out },
+      };
+      uint32_t wds_cnt = 2U;
+      VkDescriptorImageInfo dii_samp_s = {
+         .sampler = samp, .imageView = ds_s_iv, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      VkDescriptorBufferInfo dbi_st = { st_buf, 0U, (VkDeviceSize)w * h * 16U };
+      if (has_s) {
+         wds[wds_cnt++] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[1],
+            .dstBinding = 0U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii_samp_s,
+         };
+         wds[wds_cnt++] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dsets[1],
+            .dstBinding = 1U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi_st,
+         };
+      }
+      c->UpdateDescriptorSets(c->dev, wds_cnt, wds, 0U, NULL);
+
+      begin_cmd(c);
+      VkClearValue clrs[2];
+      uint32_t clr_cnt = 0U;
+      if (cases[ci].with_color)
+         clrs[clr_cnt++] = (VkClearValue){ .color = { .float32 = { 0.2f, 0.4f, 0.6f, 1.0f } } };
+      clrs[clr_cnt++] = (VkClearValue){ .depthStencil = { 1.0f, 0U } };
+      c->CmdBeginRenderPass(c->cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp, .framebuffer = fb,
+         .renderArea = { { 0, 0 }, { w, h } },
+         .clearValueCount = clr_cnt, .pClearValues = clrs,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      struct pc_data pc = { .color = { 1.0f, 0.0f, 0.0f, 1.0f }, .zval = 0.5f };
+      c->CmdPushConstants(c->cmd, pl_basic, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc), &pc);
+      c->CmdDraw(c->cmd, 3U, 1U, 0U, 0U);
+      c->CmdEndRenderPass(c->cmd);
+
+      VkImageMemoryBarrier to_gen = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask = 0U,
+         .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .image = out_img,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      };
+      VkImageMemoryBarrier ds_to_cs = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .image = ds_img,
+         .subresourceRange = { full_asp, 0U, 1U, 0U, 1U },
+      };
+      VkImageMemoryBarrier pre_cs[2] = { to_gen, ds_to_cs };
+      c->CmdPipelineBarrier(c->cmd,
+                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            0U, 0U, NULL, 0U, NULL, 2U, pre_cs);
+
+      c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cs_d);
+      c->CmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_d, 0U, 1U, &dsets[0], 0U, NULL);
+      c->CmdDispatch(c->cmd, w, h, 1U);
+      if (has_s) {
+         c->CmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_cs_s);
+         c->CmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_s, 0U, 1U, &dsets[1], 0U, NULL);
+         c->CmdDispatch(c->cmd, w, h, 1U);
+      }
+
+      VkImageMemoryBarrier out_to_src = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .image = out_img,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      };
+      c->CmdPipelineBarrier(c->cmd,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0U, 0U, NULL, 0U, NULL, 1U, &out_to_src);
+      VkBufferImageCopy bic = {
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+         .imageExtent = { w, h, 1U },
+      };
+      c->CmdCopyImageToBuffer(c->cmd, out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              rb_buf, 1U, &bic);
+      if (cases[ci].with_color)
+         c->CmdCopyImageToBuffer(c->cmd, col_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                 crb_buf, 1U, &bic);
+      submit_wait(c);
+
+      if (verify_pixels) {
+         const uint16_t *rb = NULL;
+         CHECK_VK(c->MapMemory(c->dev, rb_mem, 0U, (VkDeviceSize)w * h * 8U, 0U, (void **)&rb));
+         const uint16_t *px = rb + ((h / 2U) * w + (w / 2U)) * 4U;
+         if (px[0] != 0x3800U || px[1] != 0x0000U || px[2] != 0x0000U || px[3] != 0x3c00U) {
+            fprintf(stderr, "  PIXEL MISMATCH [%s depth texelFetch]: got=[%04x,%04x,%04x,%04x] exp=[3800,0000,0000,3c00]\n",
+                    cases[ci].name, px[0], px[1], px[2], px[3]);
+            g_pixel_failures++;
+         }
+         c->UnmapMemory(c->dev, rb_mem);
+
+         if (has_s) {
+            const uint32_t *st = NULL;
+            CHECK_VK(c->MapMemory(c->dev, st_mem, 0U, (VkDeviceSize)w * h * 16U, 0U, (void **)&st));
+            const uint32_t *sp = st + ((h / 2U) * w + (w / 2U)) * 4U;
+            if (sp[0] != 0xA5U || sp[1] != 0U || sp[2] != 0U || sp[3] != 1U) {
+               fprintf(stderr, "  PIXEL MISMATCH [%s stencil texelFetch]: got=[%u,%u,%u,%u] exp=[165,0,0,1]\n",
+                       cases[ci].name, sp[0], sp[1], sp[2], sp[3]);
+               g_pixel_failures++;
+            }
+            c->UnmapMemory(c->dev, st_mem);
+         }
+
+         if (cases[ci].with_color) {
+            const uint8_t *cb = NULL;
+            CHECK_VK(c->MapMemory(c->dev, crb_mem, 0U, (VkDeviceSize)w * h * 4U, 0U, (void **)&cb));
+            const uint8_t *cp = cb + ((h / 2U) * w + (w / 2U)) * 4U;
+            if (abs((int)cp[0] - 51) > 2 || abs((int)cp[1] - 102) > 2 ||
+                abs((int)cp[2] - 153) > 2 || cp[3] != 255U) {
+               fprintf(stderr, "  PIXEL MISMATCH [%s color preserved]: got=[%u,%u,%u,%u] exp=[51,102,153,255]\n",
+                       cases[ci].name, cp[0], cp[1], cp[2], cp[3]);
+               g_pixel_failures++;
+            }
+            c->UnmapMemory(c->dev, crb_mem);
+         }
+      }
+
+      c->DestroyPipeline(c->dev, pipe, NULL);
+      c->DestroyFramebuffer(c->dev, fb, NULL);
+      c->DestroyRenderPass(c->dev, rp, NULL);
+      if (cases[ci].with_color) {
+         c->DestroyImageView(c->dev, col_iv, NULL);
+         c->DestroyImage(c->dev, col_img, NULL);
+         c->FreeMemory(c->dev, col_mem, NULL);
+      }
+      if (has_s)
+         c->DestroyImageView(c->dev, ds_s_iv, NULL);
+      c->DestroyImageView(c->dev, ds_d_iv, NULL);
+      c->DestroyImageView(c->dev, ds_att_iv, NULL);
+      c->DestroyImage(c->dev, ds_img, NULL);
+      c->FreeMemory(c->dev, ds_mem, NULL);
+   }
+
+   c->DestroyDescriptorPool(c->dev, dp, NULL);
+   c->DestroyPipeline(c->dev, pipe_cs_s, NULL);
+   c->DestroyPipeline(c->dev, pipe_cs_d, NULL);
+   c->DestroyShaderModule(c->dev, cs_s, NULL);
+   c->DestroyShaderModule(c->dev, cs_d, NULL);
+   c->DestroyPipelineLayout(c->dev, pl_s, NULL);
+   c->DestroyPipelineLayout(c->dev, pl_d, NULL);
+   c->DestroyDescriptorSetLayout(c->dev, dsl_s, NULL);
+   c->DestroyDescriptorSetLayout(c->dev, dsl_d, NULL);
+   c->DestroyBuffer(c->dev, crb_buf, NULL);
+   c->FreeMemory(c->dev, crb_mem, NULL);
+   c->DestroyBuffer(c->dev, st_buf, NULL);
+   c->FreeMemory(c->dev, st_mem, NULL);
+   c->DestroyBuffer(c->dev, rb_buf, NULL);
+   c->FreeMemory(c->dev, rb_mem, NULL);
+   c->DestroyImageView(c->dev, out_iv, NULL);
+   c->DestroyImage(c->dev, out_img, NULL);
+   c->FreeMemory(c->dev, out_mem, NULL);
+   c->DestroySampler(c->dev, samp, NULL);
+   printf("  PASS [DepthOnly-NoFS (D32F/D24S8 FBCDC ON/OFF, stencil, color+noFS) + D24S8 alpha=1.0]\n");
+}
+
 static void test_d10_load_tile_clip(struct vk_ctx *c,
                                     VkPipelineLayout pl,
                                     VkShaderModule vs,
@@ -10655,6 +11257,8 @@ main(int argc, char **argv)
    run_descriptor_indexing_tests(&c, &rt, verify_pixels);
 
    test_d10_load_tile_clip(&c, pl_basic, vs_fsz, fs_vc, verify_pixels);
+
+   test_depth_only_nofs_and_d24s8_texelfetch(&c, pl_basic, vs_fsz, fs_vc, verify_pixels);
 
    test_image_store_and_pck_prog(&c, &rt, verify_pixels);
 
