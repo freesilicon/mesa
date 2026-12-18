@@ -119,7 +119,7 @@ struct pvr_volcanic_fwif_cmd_ta {
 struct pvr_volcanic_fwif_cmd_3d_70 {
    struct pvr_volcanic_fwif_cmd_shared cmd_shared;
    uint32_t usc_pixel_output_ctrl;
-   uint8_t reserved_14[0x20];
+   uint32_t usc_clear_register[8];
    uint32_t isp_bgobjdepth;
    uint32_t isp_bgobjvals;
    uint32_t isp_msaa_mode;
@@ -169,7 +169,7 @@ struct pvr_volcanic_fwif_cmd_3d_70 {
 struct pvr_volcanic_fwif_cmd_3d_71 {
    struct pvr_volcanic_fwif_cmd_shared cmd_shared;
    uint32_t usc_pixel_output_ctrl;
-   uint8_t reserved_14[0x20];
+   uint32_t usc_clear_register[8];
    uint32_t isp_bgobjdepth;
    uint32_t isp_bgobjvals;
    uint32_t isp_msaa_mode[2];

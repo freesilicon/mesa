@@ -172,9 +172,28 @@ struct pvr_device {
          VkPipeline pipe;
       } blit_pipes[32];
       uint32_t blit_pipe_count;
+      VkPipelineLayout fbcdc_b2i_pl;
+      VkShaderModule fbcdc_b2i_fs;
+      struct {
+         VkFormat fmt;
+         VkPipeline pipe;
+      } fbcdc_b2i_pipes[16];
+      uint32_t fbcdc_b2i_pipe_count;
+      VkPipelineLayout fbcdc_i2i_pl;
+      VkShaderModule fbcdc_i2i_fs;
+      struct {
+         VkFormat fmt;
+         VkPipeline pipe;
+      } fbcdc_i2i_pipes[16];
+      uint32_t fbcdc_i2i_pipe_count;
       VkPipelineLayout twiddle_copy_pl;
       VkShaderModule twiddle_copy_cs;
       VkPipeline twiddle_copy_pipe;
+      VkDescriptorSetLayout fbcdc_i2b_dsl;
+      VkPipelineLayout fbcdc_i2b_pl;
+      VkSampler fbcdc_i2b_sampler;
+      VkShaderModule fbcdc_i2b_cs;
+      VkPipeline fbcdc_i2b_pipe;
       VkPipelineLayout query_ts_pl;
       VkShaderModule query_ts_cs;
       VkPipeline query_ts_pipe;

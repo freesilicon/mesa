@@ -69,6 +69,10 @@ bool pvr_volcanic_fbcdc_modifier_info(uint64_t modifier,
 bool pvr_volcanic_fbcdc_format_info(VkFormat vk_format,
                                     uint8_t *pixfmt_out,
                                     uint8_t *swizzle_out);
+bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
+                                          uint32_t *mode_out,
+                                          uint32_t *bpp_out);
+bool pvr_volcanic_fbcdc_supports_gpu_transfer(VkFormat vk_format);
 bool pvr_volcanic_fbcdc_is_enabled(const struct pvr_device *device);
 
 VkResult pvr_volcanic_fbcdc_table_init(struct pvr_device *device);

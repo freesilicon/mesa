@@ -94,6 +94,10 @@ int main(void)
           pixfmt == 0x0cU && swiz == 0x4U);
    assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_B8G8R8A8_UNORM, &pixfmt, &swiz) &&
           pixfmt == 0x0cU && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_B8G8R8A8_SRGB, &pixfmt, &swiz) &&
+          pixfmt == 0x0cU && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_B10G11R11_UFLOAT_PACK32, &pixfmt, &swiz) &&
+          pixfmt == 0x58U && swiz == 0x4U);
    assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R8G8B8A8_UINT, &pixfmt, &swiz) &&
           pixfmt == 0x0cU && swiz == 0x4U);
    assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R16G16B16A16_SFLOAT, &pixfmt, &swiz) &&
@@ -321,6 +325,20 @@ int main(void)
       v.addr = PVR_DEV_ADDR(enc_va);
    }
    assert(sload_base == enc_va);
+
+   /* 8. GPU-transferable FBCDC format whitelist & mode/bpp mapping. */
+   uint32_t xfer_mode = 0U, xfer_bpp = 0U;
+   assert(pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_R8G8B8A8_UNORM));
+   assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R8G8B8A8_UNORM, &xfer_mode, &xfer_bpp) &&
+          xfer_mode == 0U && xfer_bpp == 4U);
+   assert(pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_R16G16B16A16_SFLOAT));
+   assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R16G16B16A16_SFLOAT, &xfer_mode, &xfer_bpp) &&
+          xfer_mode == 2U && xfer_bpp == 8U);
+   assert(pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_B10G11R11_UFLOAT_PACK32));
+   assert(pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_B8G8R8A8_SRGB));
+   assert(!pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_D32_SFLOAT_S8_UINT));
+   assert(!pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_R8G8_UNORM));
+   assert(pvr_volcanic_fbcdc_calc_header_size(UINT64_C(2048) * 1024U * 4U) == 0x8000U);
 
    return 0;
 }

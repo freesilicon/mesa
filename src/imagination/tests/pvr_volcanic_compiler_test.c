@@ -9991,7 +9991,7 @@ static void test_volcanic_psb_wr_validator(pco_ctx *ctx)
               fail_dw == 1U,
               "binary validator rejects raw wr_mode=1 SLOT(0) at exact dword");
 
-   /* bgnd_clear_usc must stage constants through r0 and pass validation. */
+   /* bgnd_clear_usc must stage constants through distinct temp regs and pass validation. */
    const uint32_t packed[4] = { 0x3f800000U, 0x3f000000U, 0x3e800000U, 0x00000000U };
    const unsigned counts[3] = { 1U, 2U, 4U };
    for (unsigned ci = 0; ci < ARRAY_SIZE(counts); ++ci) {
@@ -10004,54 +10004,57 @@ static void test_volcanic_psb_wr_validator(pco_ctx *ctx)
 
       unsigned pos = 0U;
       for (unsigned i = 0; i < wc; ++i) {
-         struct pco_volcanic_ctrl limm = { 0 };
-         unsigned len = 0U;
-         test_check(pco_volcanic_decode_ctrl(usc + pos, ndw - pos, &limm, &len) &&
-                    limm.op == PCO_VOLCANIC_CTRL_LIMM && limm.dst == 0U &&
-                    limm.imm == packed[i],
-                    "bgnd_clear_usc CTRL.LIMM sl0");
-         pos += len;
+         if (packed[i] != 0U) {
+            struct pco_volcanic_ctrl limm = { 0 };
+            unsigned len = 0U;
+            test_check(pco_volcanic_decode_ctrl(usc + pos, ndw - pos, &limm, &len) &&
+                       limm.op == PCO_VOLCANIC_CTRL_LIMM &&
+                       limm.dst == (i & 3U) && limm.imm == packed[i],
+                       "bgnd_clear_usc CTRL.LIMM sl");
+            pos += len;
+         }
 
          struct pco_volcanic_int iadd = { 0 };
+         unsigned len = 0U;
          test_check(pco_volcanic_decode_int(usc + pos, ndw - pos, &iadd, &len) &&
                     iadd.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
                     iadd.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
-                    iadd.dst0.index == 0U &&
-                    iadd.src0.bank == PCO_VOLCANIC_BANK_SLOT &&
-                    iadd.src0.index == 0U &&
+                    iadd.dst0.index == i &&
+                    iadd.src0.bank == (packed[i] != 0U ? PCO_VOLCANIC_BANK_SLOT
+                                                       : PCO_VOLCANIC_BANK_SC) &&
                     iadd.src1.bank == PCO_VOLCANIC_BANK_SC &&
                     iadd.src1.index == 0U,
-                    "bgnd_clear_usc stages sl0 through r0");
+                    "bgnd_clear_usc stages through temp reg");
          pos += len;
+      }
 
-         if (i == 0U) {
-            struct pco_volcanic_ctrl olchk = { 0 };
-            test_check(pco_volcanic_decode_ctrl(usc + pos, ndw - pos, &olchk, &len) &&
-                       olchk.op == PCO_VOLCANIC_CTRL_OLCHK,
-                       "bgnd_clear_usc CTRL.OLCHK");
-            pos += len;
-         }
+      unsigned len = 0U;
+      struct pco_volcanic_ctrl olchk = { 0 };
+      test_check(pco_volcanic_decode_ctrl(usc + pos, ndw - pos, &olchk, &len) &&
+                 olchk.op == PCO_VOLCANIC_CTRL_OLCHK,
+                 "bgnd_clear_usc CTRL.OLCHK");
+      pos += len;
 
+      for (unsigned i = 0; i < wc; ++i) {
          struct pco_volcanic_psb_wr wr = { 0 };
          test_check(pco_volcanic_decode_psb_wr(usc + pos, ndw - pos, &wr, &len) &&
                     wr.wr_mode == 1U && wr.pout == i &&
+                    wr.fence_wait == (i == 0U ? 1U : 0U) &&
                     wr.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
-                    wr.src0.index == 0U &&
+                    wr.src0.index == i &&
                     wr.end_flag == (i + 1U == wc),
-                    "bgnd_clear_usc wr_mode=1 reads r0");
+                    "bgnd_clear_usc wr_mode=1 reads distinct temp reg");
          pos += len;
-
          if (i + 1U < wc) {
-            struct pco_volcanic_ctrl nop = { 0 };
-            test_check(pco_volcanic_decode_ctrl(usc + pos, ndw - pos, &nop, &len) &&
-                       nop.op == PCO_VOLCANIC_CTRL_NOP &&
-                       nop.fence_set == 1U,
-                       "bgnd_clear_usc drains D0 between PSB_WRs");
-            pos += len;
+            test_check(pos + 2U <= ndw &&
+                       usc[pos] == 0x0000029cU &&
+                       usc[pos + 1U] == 0x80040000U,
+                       "bgnd_clear_usc drains D0 before next PSB_WR");
+            pos += 2U;
          }
       }
+
       struct pco_volcanic_ctrl end = { 0 };
-      unsigned len = 0U;
       test_check(pco_volcanic_decode_ctrl(usc + pos, ndw - pos, &end, &len) &&
                  end.op == PCO_VOLCANIC_CTRL_END && pos + len == ndw,
                  "bgnd_clear_usc terminates with CTRL.END");
@@ -13605,6 +13608,43 @@ int main(void)
          }
       }
       test_check(wr_idx == ARRAY_SIZE(exp_pout), "bgnd_clear_mrt_usc write count");
+
+      /* Duplicate zero words reuse r0 (only 1 W0-wait on emit 0) and drain D0
+       * between consecutive PSB_WR instructions.
+       */
+      const struct pco_volcanic_bgnd_clear_rt z_rts[4] = {
+         { .pout_offset = 0U, .word_count = 1U, .packed_words = { 0U } },
+         { .pout_offset = 2U, .word_count = 2U, .packed_words = { 0U, 0U } },
+         { .pout_offset = 4U, .word_count = 1U, .packed_words = { 0U } },
+         { .pout_offset = 5U, .word_count = 1U, .packed_words = { 0U } },
+      };
+      uint32_t z_usc[64] = { 0 };
+      const uint32_t z_ndw =
+         pco_volcanic_build_bgnd_clear_mrt_usc(z_rts, ARRAY_SIZE(z_rts), z_usc, ARRAY_SIZE(z_usc));
+      test_check(z_ndw > 0U && z_ndw <= 28U, "bgnd_clear_mrt_usc zero-dedup compact");
+      test_check(pco_volcanic_validate_binary(z_usc, z_ndw, NULL),
+                 "bgnd_clear_mrt_usc zero-dedup passes binary validator");
+      unsigned nop_cnt = 0U;
+      unsigned psb_cnt = 0U;
+      for (unsigned pos = 0U, len = 0U; pos < z_ndw; pos += len) {
+         len = pco_volcanic_packet_len(z_usc + pos, z_ndw - pos);
+         if (pco_volcanic_classify_w0(z_usc[pos]) == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl c = { 0 };
+            if (pco_volcanic_decode_ctrl(z_usc + pos, len, &c, NULL) &&
+                c.op == PCO_VOLCANIC_CTRL_NOP)
+               nop_cnt++;
+         } else if (pco_volcanic_classify_w0(z_usc[pos]) == PCO_VOLCANIC_FAM_PSB_WR) {
+            struct pco_volcanic_psb_wr wr = { 0 };
+            test_check(pco_volcanic_decode_psb_wr(z_usc + pos, len, &wr, NULL) &&
+                       wr.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                       wr.src0.index == 0U &&
+                       wr.fence_wait == (psb_cnt == 0U ? 1U : 0U),
+                       "bgnd_clear_mrt_usc zero-dedup reuses r0");
+            psb_cnt++;
+         }
+      }
+      test_check(psb_cnt == 5U && nop_cnt == 4U,
+                 "bgnd_clear_mrt_usc drains D0 between consecutive PSB_WRs");
    }
 
    /* Verify Volcanic txs lowers against tex_meta (IMAGE_WORD2) and encodes cleanly. */
