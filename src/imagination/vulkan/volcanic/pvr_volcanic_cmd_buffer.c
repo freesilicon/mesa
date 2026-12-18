@@ -1800,8 +1800,10 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
    return result;
 }
 
-/* ISPCTL has a 14-bit index relative to one aligned base per render. */
-#define PVR_VOLCANIC_VISREG_MASK BITFIELD_MASK(14)
+/* ISPCTL.VISREG is 14 bits wide, but high indices alias other counters
+ * on DXT. Use the verified low 4096 slots and rebase larger pools.
+ */
+#define PVR_VOLCANIC_VISREG_MASK BITFIELD_MASK(12)
 
 static pvr_dev_addr_t
 pvr_volcanic_vis_base(const struct pvr_volcanic_draw_state *draw)

@@ -1158,7 +1158,7 @@ static void test_occlusion_queries(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    assert(p_vkCreateQueryPool(device, &(VkQueryPoolCreateInfo){
       .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
       .queryType = VK_QUERY_TYPE_OCCLUSION,
-      .queryCount = 4,
+      .queryCount = 16384,
    }, NULL, &qp) == VK_SUCCESS);
    struct pvr_query_pool *queries = pvr_query_pool_from_handle(qp);
    const struct pvr_suballoc_bo *results = queries->result_buffer;
@@ -1178,6 +1178,7 @@ static void test_occlusion_queries(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
    }) == VK_SUCCESS);
    p_vkCmdResetQueryPool(cmd, qp, 1, 2);
+   p_vkCmdResetQueryPool(cmd, qp, 16383, 1);
    p_vkCmdBeginRenderPass(cmd, begin, VK_SUBPASS_CONTENTS_INLINE);
    p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
    struct pvr_volcanic_sub_cmd *sub =
@@ -1194,6 +1195,17 @@ static void test_occlusion_queries(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    struct VOLCANIC_TA_STATE_ISPCTL isp =
       pvr_csb_unpack(&sub->last_ppp_words[1], TA_STATE_ISPCTL);
    assert(!isp.vistest && !isp.visreg);
+   assert(sub->vis_test_base.addr == results->dev_addr.addr);
+
+   /* Large indices must select a new window rather than wrap or alias. */
+   p_vkCmdBeginQuery(cmd, qp, 16383, 0);
+   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   struct pvr_volcanic_sub_cmd *next =
+      pvr_volcanic_cmd_buffer_from_handle(cmd)->current_sub_cmd;
+   assert(next && next != sub);
+   isp = pvr_csb_unpack(&next->last_ppp_words[1], TA_STATE_ISPCTL);
+   assert(isp.vistest && isp.visreg == 4095);
+   p_vkCmdEndQuery(cmd, qp, 16383);
    p_vkCmdEndRenderPass(cmd);
    p_vkCmdResetQueryPool(cmd, qp, 2, 1);
    assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
@@ -1204,7 +1216,7 @@ static void test_occlusion_queries(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    }, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
    assert(g_spy.last_get_vis_results);
-   assert(g_spy.last_oclqry_base == queries->result_buffer->dev_addr.addr);
+   assert(g_spy.last_oclqry_base == results->dev_addr.addr + 12288 * sizeof(*counts));
    assert(counts[0] == UINT64_MAX && !counts[1] && !counts[2] && counts[3] == UINT64_MAX);
    uint64_t out[4] = { 99, 99, 99, 99 };
    const VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT |
