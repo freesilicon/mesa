@@ -1686,6 +1686,8 @@ uint32_t pvr_volcanic_pack_ppp_state(
       ispctl.bpres = stencil;
       ispctl.dbenable = info->db_enable;
       ispctl.scenable = info->sc_enable;
+      ispctl.vistest = info->vis_test;
+      ispctl.visreg = info->vis_test ? info->vis_reg : 0U;
    }
 
    pvr_csb_pack (&dwords_out[idx++], TA_STATE_ISPA, ispa) {

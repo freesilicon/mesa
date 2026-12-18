@@ -2295,7 +2295,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       .isp_dbias_base =
          bind_scissor_dbias ? sub_cmd->dbias_base
             : PVR_DEV_ADDR_INVALID,
-      .isp_oclqry_base = PVR_DEV_ADDR_INVALID,
+      .isp_oclqry_base = sub_cmd->vis_test_base,
       .isp_zlsctl = sub_cmd->isp_zlsctl,
       .isp_zload_store_base = sub_cmd->isp_zload_store_base,
       .isp_stencil_load_store_base = sub_cmd->isp_stencil_load_store_base,
@@ -2366,6 +2366,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       sizeof(submit_info.geometry.fw_stream));
 
    submit_info.fragment.wait = queue->volcanic_wait_sync;
+   submit_info.fragment.flags.get_vis_results = sub_cmd->vis_test_base.addr != 0;
    submit_info.fragment.flags.has_depth_buffer = sub_cmd->zls_has_depth;
    submit_info.fragment.flags.has_stencil_buffer = sub_cmd->zls_has_stencil;
    /* Also cover multisampled jobs without draws (e.g. clear-only passes). */
@@ -3448,8 +3449,26 @@ static VkResult pvr_volcanic_execute_query_ops(
    bool wait_top_of_pipe,
    bool *accepted_out)
 {
+   bool waited_for_visibility = false;
    util_dynarray_foreach (ops_arr, struct pvr_volcanic_query_op, op) {
       switch (op->kind) {
+      case PVR_VOLCANIC_QUERY_OP_END_OCCLUSION: {
+         VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
+         /* The fragment fence covers all ISP writes in this render. Wait
+          * once, then publish availability to both host and copy queries.
+          */
+         if (!waited_for_visibility) {
+            VkResult result = pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+            if (result != VK_SUCCESS)
+               return result;
+            waited_for_visibility = true;
+         }
+         uint32_t *available =
+            pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+         for (uint32_t i = 0; i < op->query_count; i++)
+            p_atomic_set(&available[op->first_query + i], 1U);
+         break;
+      }
       case PVR_VOLCANIC_QUERY_OP_WRITE_TIMESTAMP: {
          VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
          if (!pool || op->first_query >= pool->query_count ||
@@ -3705,6 +3724,15 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   }
                   goto out;
                }
+            }
+            if (sub_cmd->query_ops.size) {
+               result = pvr_volcanic_execute_query_ops(device,
+                                                       queue,
+                                                       &sub_cmd->query_ops,
+                                                       true,
+                                                       &any_work_accepted);
+               if (result != VK_SUCCESS)
+                  goto out;
             }
             if (sub_cmd->post_timestamp_ops.size) {
                result = pvr_volcanic_execute_query_ops(

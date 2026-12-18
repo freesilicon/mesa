@@ -1314,6 +1314,8 @@ static uint32_t pvr_volcanic_frag_flags(
 {
    uint32_t flags = 0U;
 
+   if (state->flags.get_vis_results)
+      flags |= PVR_VOLCANIC_3DFLAG_GETVISRESULTS;
    if (state->flags.has_depth_buffer)
       flags |= PVR_VOLCANIC_3DFLAG_DEPTHBUFFER;
    if (state->flags.has_stencil_buffer)
