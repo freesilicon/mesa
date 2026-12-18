@@ -1360,12 +1360,12 @@ bool pvr_volcanic_ds_zls_format(VkFormat format, uint32_t *zformat_out);
 bool pvr_volcanic_rt_dataset_is_idle(struct pvr_rt_dataset *rt_dataset);
 void pvr_volcanic_rt_cache_promote_mru_locked(struct pvr_device *device,
                                               uint32_t idx);
-struct pvr_rt_dataset *
-pvr_volcanic_rt_cache_get(struct pvr_device *device,
-                          uint32_t width,
-                          uint32_t height,
-                          uint32_t samples,
-                          uint32_t layers);
+VkResult pvr_volcanic_rt_cache_get(struct pvr_device *device,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint32_t samples,
+                                   uint32_t layers,
+                                   struct pvr_rt_dataset **rt_dataset_out);
 void pvr_volcanic_rt_cache_fini(struct pvr_device *device, bool unquiesced);
 
 VkResult pvr_volcanic_render_target_dataset_create(
