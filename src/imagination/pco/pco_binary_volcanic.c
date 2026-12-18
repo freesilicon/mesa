@@ -6275,12 +6275,17 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       return false;
    }
 
-   /* Local loads use D0, local stores use W0. Drain either wait fence so
-    * the memory instruction never carries a wait of its own.
+   /* Local loads use D0 and local stores use W0. Drain pending wait fences so
+    * LDMOV/STMOV never carries a wait of its own (fence_wait == 0).
     */
-   if (vc->active_wf &&
-       !vemit_ctrl(vc, (struct pco_volcanic_ctrl){ .op = PCO_VOLCANIC_CTRL_NOP }))
-      return false;
+   if (vc->active_wf) {
+      if (vc->wf_batch_limit) {
+         if (!vemit_wf_nop(vc, vc->active_wf))
+            return false;
+      } else if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){ .op = PCO_VOLCANIC_CTRL_NOP })) {
+         return false;
+      }
+   }
 
    const struct pco_volcanic_reg dummy = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0);
    struct pco_volcanic_mov mov = {
@@ -6296,15 +6301,23 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, bits == 32 ? 0 : bits == 16 ? 1 : 2),
       .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, count),
    };
-   if (vc->wf_batch_limit)
+   if (vc->wf_batch_limit && !load)
       return vemit_mov(vc, mov);
    uint32_t words[4];
    unsigned len = pco_volcanic_encode_mov(&mov, words);
-   if (!load) {
-      vc->active_wf = 1U;
+   if (!vemit_append_words(vc, words, len))
+      return false;
+   vc->active_wf |= 1U;
+   if (load) {
+      if (vc->wf_batch_limit) {
+         vc->wf[0].count = 1U;
+         vwf_mark(vc->wf[0].writes, (struct vwf_range){ reg, count });
+         vwf_mark(vc->wf[0].reads, (struct vwf_range){ addr_reg, 1U });
+      }
+   } else {
       vc->active_wf_is_store = true;
    }
-   return vemit_append_words(vc, words, len);
+   return true;
 }
 
 static unsigned vpck_fmt_chan_count(enum pco_pck_fmt pck_fmt)

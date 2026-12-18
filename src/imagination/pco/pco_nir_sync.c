@@ -4323,3 +4323,360 @@ bool pco_nir_lower_subgroups(nir_shader *shader,
                                           &state);
    return progress;
 }
+
+static bool cs_shared_atomic_is_associative(nir_atomic_op op)
+{
+   switch (op) {
+   case nir_atomic_op_iadd:
+   case nir_atomic_op_imin:
+   case nir_atomic_op_umin:
+   case nir_atomic_op_imax:
+   case nir_atomic_op_umax:
+   case nir_atomic_op_iand:
+   case nir_atomic_op_ior:
+   case nir_atomic_op_ixor:
+   case nir_atomic_op_fmin:
+   case nir_atomic_op_fmax:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *cs_shared_atomic_compute(nir_builder *b,
+                                         nir_intrinsic_instr *intr,
+                                         nir_def *old_val)
+{
+   nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
+   nir_def *data = intr->src[1].ssa;
+   if (aop == nir_atomic_op_xchg)
+      return data;
+   if (aop == nir_atomic_op_cmpxchg)
+      return nir_bcsel(b, nir_ieq(b, old_val, data), intr->src[2].ssa, old_val);
+   if (aop == nir_atomic_op_fcmpxchg)
+      return nir_bcsel(b, nir_feq(b, old_val, data), intr->src[2].ssa, old_val);
+   nir_op alu_op = nir_atomic_op_to_alu(aop);
+   assert(alu_op != nir_num_opcodes);
+   return nir_build_alu2(b, alu_op, old_val, data);
+}
+
+static nir_def *cs_shared_atomic_emit_add1(nir_builder *b,
+                                           nir_intrinsic_instr *intr,
+                                           unsigned scratch_base,
+                                           nir_def *invoc,
+                                           nir_def *elected)
+{
+   nir_def *addr = intr->src[0].ssa;
+   bool is_unused = nir_def_is_unused(&intr->def);
+   unsigned bcast_base = scratch_base + 128U;
+
+   nir_if *nif_clear = nir_push_if(b, elected);
+   {
+      nir_def *zero4 = nir_imm_zero(b, 4, 32);
+      for (unsigned i = 0; i < 8U; ++i) {
+         nir_store_shared(b,
+                          zero4,
+                          nir_imm_int(b, scratch_base + i * 16U),
+                          .write_mask = 0xf,
+                          .align_mul = 16);
+      }
+   }
+   nir_pop_if(b, nif_clear);
+
+   nir_store_shared(b,
+                    nir_imm_intN_t(b, 1, 8),
+                    nir_iadd_imm(b, invoc, scratch_base),
+                    .write_mask = 0x1,
+                    .align_mul = 1);
+
+   nir_if *nif_elected = nir_push_if(b, elected);
+   {
+      nir_def *ballot[4];
+      nir_def *cnt[4];
+      for (unsigned q = 0; q < 4U; ++q) {
+         nir_def *word = nir_imm_int(b, 0);
+         for (unsigned v = 0; v < 2U; ++v) {
+            nir_def *ld4 = nir_load_shared(
+               b,
+               4,
+               32,
+               nir_imm_int(b, scratch_base + (q * 2U + v) * 16U),
+               .align_mul = 16);
+            for (unsigned c = 0; c < 4U; ++c) {
+               nir_def *dw = nir_channel(b, ld4, c);
+               nir_def *nib = nir_ushr_imm(b, nir_imul_imm(b, dw, 0x01020408U), 24);
+               unsigned shift = (v * 4U + c) * 4U;
+               if (shift)
+                  nib = nir_ishl_imm(b, nib, shift);
+               word = nir_ior(b, word, nib);
+            }
+         }
+         ballot[q] = word;
+         cnt[q] = nir_bit_count(b, word);
+      }
+      nir_def *total =
+         nir_iadd(b, nir_iadd(b, cnt[0], cnt[1]), nir_iadd(b, cnt[2], cnt[3]));
+      nir_def *old_val = nir_load_shared(b, 1, 32, addr, .align_mul = 4);
+      nir_store_shared(b,
+                       nir_iadd(b, old_val, total),
+                       addr,
+                       .write_mask = 0x1,
+                       .align_mul = 4);
+      if (!is_unused) {
+         nir_store_shared(b,
+                          nir_vec4(b, ballot[0], ballot[1], ballot[2], ballot[3]),
+                          nir_imm_int(b, bcast_base),
+                          .write_mask = 0xf,
+                          .align_mul = 16);
+         nir_store_shared(b,
+                          old_val,
+                          nir_imm_int(b, bcast_base + 16U),
+                          .write_mask = 0x1,
+                          .align_mul = 4);
+      }
+   }
+   nir_pop_if(b, nif_elected);
+
+   if (is_unused)
+      return NULL;
+
+   nir_def *bvec =
+      nir_load_shared(b, 4, 32, nir_imm_int(b, bcast_base), .align_mul = 16);
+   nir_def *old_b = nir_load_shared(b,
+                                    1,
+                                    32,
+                                    nir_imm_int(b, bcast_base + 16U),
+                                    .align_mul = 4);
+   nir_def *b0 = nir_channel(b, bvec, 0);
+   nir_def *b1 = nir_channel(b, bvec, 1);
+   nir_def *b2 = nir_channel(b, bvec, 2);
+   nir_def *b3 = nir_channel(b, bvec, 3);
+   nir_def *c0 = nir_bit_count(b, b0);
+   nir_def *c1 = nir_bit_count(b, b1);
+   nir_def *c2 = nir_bit_count(b, b2);
+   nir_def *widx = nir_ushr_imm(b, invoc, 5);
+   nir_def *bidx = nir_iand_imm(b, invoc, 31U);
+   nir_def *mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), bidx), -1);
+   nir_def *word = nir_bcsel(
+      b,
+      nir_ieq_imm(b, widx, 0),
+      b0,
+      nir_bcsel(b,
+                nir_ieq_imm(b, widx, 1),
+                b1,
+                nir_bcsel(b, nir_ieq_imm(b, widx, 2), b2, b3)));
+   nir_def *in_word = nir_bit_count(b, nir_iand(b, word, mask));
+   nir_def *prior = nir_bcsel(
+      b,
+      nir_ieq_imm(b, widx, 0),
+      nir_imm_int(b, 0),
+      nir_bcsel(b,
+                nir_ieq_imm(b, widx, 1),
+                c0,
+                nir_bcsel(b,
+                          nir_ieq_imm(b, widx, 2),
+                          nir_iadd(b, c0, c1),
+                          nir_iadd(b, nir_iadd(b, c0, c1), c2))));
+   return nir_iadd(b, old_b, nir_iadd(b, prior, in_word));
+}
+
+static void cs_shared_atomic_emit_reduce(nir_builder *b,
+                                         nir_intrinsic_instr *intr,
+                                         nir_def *invoc,
+                                         nir_def *elected,
+                                         unsigned scratch_base)
+{
+   nir_def *addr = intr->src[0].ssa;
+   nir_def *data = intr->src[1].ssa;
+   nir_op alu_op = nir_atomic_op_to_alu(nir_intrinsic_atomic_op(intr));
+   nir_def *id = reduction_op_init_val(alu_op, b, 32U);
+   nir_def *id4 = nir_replicate(b, id, 4);
+
+   nir_if *nif_clear = nir_push_if(b, elected);
+   {
+      nir_variable *clr_i =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "cs_red_clr_i");
+      nir_store_var(b, clr_i, nir_imm_int(b, 0), 0x1);
+      nir_loop *clr_loop = nir_push_loop(b);
+      clr_loop->control = nir_loop_control_dont_unroll;
+      {
+         nir_def *off = nir_load_var(b, clr_i);
+         nir_break_if(b, nir_uge_imm(b, off, 512U));
+         nir_def *base = nir_iadd_imm(b, off, scratch_base);
+         for (unsigned u = 0; u < 4U; ++u) {
+            nir_store_shared(b,
+                             id4,
+                             u ? nir_iadd_imm(b, base, u * 16U) : base,
+                             .write_mask = 0xf,
+                             .align_mul = 16);
+         }
+         nir_store_var(b, clr_i, nir_iadd_imm(b, off, 64U), 0x1);
+      }
+      nir_pop_loop(b, clr_loop);
+   }
+   nir_pop_if(b, nif_clear);
+
+   nir_store_shared(b,
+                    data,
+                    nir_iadd_imm(b, nir_ishl_imm(b, invoc, 2), scratch_base),
+                    .write_mask = 0x1,
+                    .align_mul = 4);
+
+   nir_if *nif_elected = nir_push_if(b, elected);
+   {
+      nir_variable *red_i =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "cs_red_i");
+      nir_variable *acc_var =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "cs_red_acc");
+      nir_store_var(b, red_i, nir_imm_int(b, 0), 0x1);
+      nir_store_var(b, acc_var, id, 0x1);
+
+      nir_loop *red_loop = nir_push_loop(b);
+      red_loop->control = nir_loop_control_dont_unroll;
+      {
+         nir_def *off = nir_load_var(b, red_i);
+         nir_break_if(b, nir_uge_imm(b, off, 512U));
+         nir_def *base = nir_iadd_imm(b, off, scratch_base);
+         nir_def *vals[16];
+         for (unsigned u = 0; u < 4U; ++u) {
+            nir_def *ld4 = nir_load_shared(
+               b,
+               4,
+               32,
+               u ? nir_iadd_imm(b, base, u * 16U) : base,
+               .align_mul = 16);
+            for (unsigned c = 0; c < 4U; ++c)
+               vals[u * 4U + c] = nir_channel(b, ld4, c);
+         }
+         nir_def *chunk = combine_tree(b, alu_op, vals, 16U);
+         nir_store_var(b,
+                       acc_var,
+                       nir_build_alu2(b, alu_op, nir_load_var(b, acc_var), chunk),
+                       0x1);
+         nir_store_var(b, red_i, nir_iadd_imm(b, off, 64U), 0x1);
+      }
+      nir_pop_loop(b, red_loop);
+
+      nir_def *slot_val = nir_load_var(b, acc_var);
+      nir_def *old_val = nir_load_shared(b, 1, 32, addr, .align_mul = 4);
+      nir_def *new_val = nir_build_alu2(b, alu_op, old_val, slot_val);
+      nir_store_shared(b, new_val, addr, .write_mask = 0x1, .align_mul = 4);
+   }
+   nir_pop_if(b, nif_elected);
+}
+
+static nir_def *cs_shared_atomic_emit_loop(nir_builder *b,
+                                           nir_intrinsic_instr *intr,
+                                           nir_def *invoc,
+                                           unsigned trip_count)
+{
+   nir_def *addr = intr->src[0].ssa;
+   bool is_unused = nir_def_is_unused(&intr->def);
+   nir_variable *res_var =
+      is_unused
+         ? NULL
+         : nir_local_variable_create(b->impl, glsl_uint_type(), "cs_atom_res");
+   nir_variable *u_var =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "cs_atom_u");
+   nir_store_var(b, u_var, nir_imm_int(b, 0), 0x1);
+
+   nir_loop *loop = nir_push_loop(b);
+   loop->control = nir_loop_control_dont_unroll;
+   {
+      nir_def *u = nir_load_var(b, u_var);
+      nir_break_if(b, nir_uge_imm(b, u, trip_count));
+
+      nir_if *nif = nir_push_if(b, nir_ieq(b, u, invoc));
+      {
+         nir_def *old_val = nir_load_shared(b, 1, 32, addr, .align_mul = 4);
+         nir_def *new_val = cs_shared_atomic_compute(b, intr, old_val);
+         nir_store_shared(b, new_val, addr, .write_mask = 0x1, .align_mul = 4);
+         if (res_var)
+            nir_store_var(b, res_var, old_val, 0x1);
+      }
+      nir_pop_if(b, nif);
+
+      nir_store_var(b, u_var, nir_iadd_imm(b, u, 1U), 0x1);
+   }
+   nir_pop_loop(b, loop);
+
+   return res_var ? nir_load_var(b, res_var) : NULL;
+}
+
+bool pco_nir_lower_shared_atomics_to_cs(nir_shader *shader,
+                                        unsigned max_instances)
+{
+   assert(util_is_power_of_two_nonzero(max_instances));
+
+   unsigned wg_size = shader->info.workgroup_size[0] *
+                      shader->info.workgroup_size[1] *
+                      shader->info.workgroup_size[2];
+   if (shader->info.workgroup_size_variable ||
+       wg_size == 0U || wg_size > max_instances)
+      return false;
+
+   struct util_dynarray atomics;
+   util_dynarray_init(&atomics, NULL);
+
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_shared_atomic ||
+                intr->intrinsic == nir_intrinsic_shared_atomic_swap)
+               util_dynarray_append(&atomics, intr);
+         }
+      }
+   }
+
+   if (!atomics.size) {
+      util_dynarray_fini(&atomics);
+      return false;
+   }
+
+   unsigned scratch_base = ALIGN_POT(shader->info.shared_size, 16U);
+   shader->info.shared_size = scratch_base + PCO_VOLCANIC_CS_ATOMIC_SCRATCH_BYTES;
+
+   nir_divergence_analysis(shader);
+
+   util_dynarray_foreach (&atomics, nir_intrinsic_instr *, pintr) {
+      nir_intrinsic_instr *intr = *pintr;
+      assert(intr->def.bit_size == 32 && intr->def.num_components == 1);
+
+      nir_function_impl *impl =
+         nir_cf_node_get_function(&intr->instr.block->cf_node);
+      nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
+      nir_def *invoc = nir_load_instance_num_pco(&b);
+      nir_def *elected = nir_ieq(&b, invoc, nir_first_invocation(&b));
+      nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
+      bool addr_uniform =
+         !intr->src[0].ssa->divergent || nir_src_is_const(intr->src[0]);
+
+      nir_def *repl = NULL;
+      if (addr_uniform &&
+          intr->intrinsic == nir_intrinsic_shared_atomic &&
+          aop == nir_atomic_op_iadd &&
+          nir_src_is_const(intr->src[1]) &&
+          nir_src_as_uint(intr->src[1]) == 1U) {
+         repl = cs_shared_atomic_emit_add1(&b, intr, scratch_base,
+                                           invoc, elected);
+      } else if (addr_uniform &&
+                 intr->intrinsic == nir_intrinsic_shared_atomic &&
+                 nir_def_is_unused(&intr->def) &&
+                 cs_shared_atomic_is_associative(aop)) {
+         cs_shared_atomic_emit_reduce(&b, intr, invoc, elected, scratch_base);
+      } else {
+         repl = cs_shared_atomic_emit_loop(&b, intr, invoc, wg_size);
+      }
+
+      if (repl)
+         nir_def_rewrite_uses(&intr->def, repl);
+      nir_instr_remove(&intr->instr);
+      nir_progress(true, impl, nir_metadata_none);
+   }
+
+   util_dynarray_fini(&atomics);
+   return true;
+}

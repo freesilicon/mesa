@@ -2719,8 +2719,13 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       pipeline->compute.push_consts_range.count > 0U;
    const bool need_num_wgs =
       pipeline->compute.num_workgroups_range.count > 0U;
+   const uint32_t global_shmem_bytes =
+      pipeline->compute.global_shmem
+         ? (pipeline->compute.global_shmem_size ? pipeline->compute.global_shmem_size
+                                                : pipeline->compute.shared_size)
+         : 0U;
    const bool need_global_shmem =
-      pipeline->compute.global_shmem && pipeline->compute.shared_size > 0U;
+      pipeline->compute.global_shmem && global_shmem_bytes > 0U;
    const bool need_const_pool = pipeline->compute.const_pool_count > 0U;
    const bool need_ubo_spans = pipeline->compute.ubo_sh_span_count > 0U;
    const bool need_gs_params = pipeline->compute.gs_params_sh_count == 2U;
@@ -2814,7 +2819,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       const uint32_t num_clusters =
          MAX2(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U), 6U);
       const uint32_t aligned_shared =
-         pco_global_shmem_stride(pipeline->compute.shared_size);
+         pco_global_shmem_stride(global_shmem_bytes);
       /* All Volcanic global_shmem shaders index resident workgroup slots
        * within SR[9] * 128 + slot (using SR[56] on CSF5+, SR[11] on CSF4
        * single-slot, and Wave 0's cs[3] slot broadcast on CSF4 multi-slot).
@@ -3281,7 +3286,9 @@ static void pvr_volcanic_emit_compute_dispatch(
    if (bisect != PVR_VOLCANIC_CDM_BISECT_NOP_PDS && min_vtxins > unified_dwords)
       unified_dwords = min_vtxins;
    const uint32_t local_mem_bytes =
-      (pipeline && !pipeline->compute.global_shmem) ? pipeline->compute.shared_size : 0U;
+      (pipeline && (pipeline->compute.local_shmem || !pipeline->compute.global_shmem))
+         ? pipeline->compute.shared_size
+         : 0U;
    const uint32_t wg_x = pipeline ? pipeline->compute.workgroup_size[0] : 1U;
    const uint32_t wg_y = pipeline ? pipeline->compute.workgroup_size[1] : 1U;
    const uint32_t wg_z = pipeline ? pipeline->compute.workgroup_size[2] : 1U;
@@ -3308,8 +3315,12 @@ static void pvr_volcanic_emit_compute_dispatch(
    const uint32_t max_instances =
       pipeline ? pipeline->compute.max_instances
                : volcanic_get_max_instances_per_task(dev_info);
+   const uint32_t local_mem_offset =
+      (pipeline && local_mem_bytes > 0U)
+         ? ALIGN_POT(pipeline->compute.usc_coeffs * 4U, 16U)
+         : 0U;
    const uint32_t usc_common_size = pvr_volcanic_compute_usc_common_size(
-      local_mem_bytes,
+      local_mem_offset + local_mem_bytes,
       pipeline && (pipeline->compute.has_workgroup_id ||
                    pipeline->compute.uses_barriers ||
                    pipeline->compute.usc_coeffs > 0U));

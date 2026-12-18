@@ -898,9 +898,99 @@ bool pco_nir_forward_lane_loads(nir_shader *shader)
 struct shared_io_global_ctx {
    unsigned usc_slots;
    unsigned max_instances;
+   unsigned shared_bytes;
    bool multislot_slot_broadcast;
    bool lowered_multislot;
 };
+
+static nir_def *
+build_volcanic_global_shmem_addr(nir_builder *b,
+                                 struct shared_io_global_ctx *ctx,
+                                 const struct shader_info *info,
+                                 nir_def *byte_off)
+{
+   unsigned usc_slots = ctx->usc_slots;
+   assert(usc_slots);
+   assert(ctx->max_instances);
+
+   uint64_t local_size = (uint64_t)info->workgroup_size[0] *
+                         (uint64_t)info->workgroup_size[1] *
+                         (uint64_t)info->workgroup_size[2];
+   const bool single_slot =
+      (ctx->max_instances == UINT32_MAX) ||
+      (!info->workgroup_size_variable && local_size > 0U &&
+       local_size <= ctx->max_instances);
+
+   /* Single-slot workgroups stay isolated per hardware slot:
+    *
+    * wg_idx = (cluster_num * slots_per_cluster) + slot_num
+    *
+    * On CSF4 where SR[56] reads 0, multi-slot workgroups broadcast Wave 0's
+    * SR[11] slot through Common Store cs[4] across a prologue barrier (leaving
+    * cs[3] for the ISA_AP barrier counter) so all waves index by
+    * (cluster_num * slots_per_cluster) + cs[4] while Wave 0 stays resident
+    * until an epilogue barrier. Rogue indexes per cluster.
+    */
+   nir_def *wg_idx;
+   if (single_slot) {
+      wg_idx = nir_load_cluster_num_pco(b);
+      wg_idx = nir_imul_imm(b, wg_idx, usc_slots);
+      wg_idx = nir_iadd(b, wg_idx, nir_load_slot_num_pco(b));
+   } else if (ctx->multislot_slot_broadcast) {
+      nir_def *wg_slot = nir_load_coeff_pco(
+         b, 1, nir_imm_int(b, PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG));
+      wg_idx = nir_load_cluster_num_pco(b);
+      wg_idx = nir_imul_imm(b, wg_idx, usc_slots);
+      wg_idx = nir_iadd(b, wg_idx, wg_slot);
+      ctx->lowered_multislot = true;
+   } else {
+      wg_idx = nir_load_cluster_num_pco(b);
+   }
+
+   nir_def *shmem_buf_offset =
+      nir_imul_imm(b, wg_idx, pco_global_shmem_stride(ctx->shared_bytes));
+   nir_def *offset = nir_iadd(b, byte_off, shmem_buf_offset);
+
+   nir_def *shared_base_ptr = nir_load_shared_base_ptr(b, 2, 32);
+   nir_def *shared_base_ptr_lo = nir_channel(b, shared_base_ptr, 0);
+   nir_def *shared_base_ptr_hi = nir_channel(b, shared_base_ptr, 1);
+   return nir_uadd64_32(b, shared_base_ptr_lo, shared_base_ptr_hi, offset);
+}
+
+static void
+finish_volcanic_multislot_slot_broadcast(nir_shader *shader, pco_data *data)
+{
+   if (data && data->cs.multislot_slot_cs)
+      return;
+
+   nir_lower_returns(shader);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_push_if(&b, nir_ieq_imm(&b, lid, 0));
+   {
+      nir_def *slot = nir_load_slot_num_pco(&b);
+      nir_store_coeff_pco(
+         &b, slot, nir_imm_int(&b, PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG));
+   }
+   nir_pop_if(&b, NULL);
+   nir_mutex_pco(&b,
+                 .mutex_id_pco = PCO_MUTEX_ID_BARRIER,
+                 .mutex_op_pco = PCO_MUTEX_OP_RELEASE_WAKEUP);
+
+   b.cursor = nir_after_impl(impl);
+   nir_mutex_pco(&b,
+                 .mutex_id_pco = PCO_MUTEX_ID_BARRIER,
+                 .mutex_op_pco = PCO_MUTEX_OP_RELEASE_WAKEUP);
+   nir_progress(true, impl, nir_metadata_none);
+
+   if (data) {
+      data->cs.multislot_slot_cs = true;
+      data->common.uses.barriers = true;
+   }
+   nir_shader_gather_info(shader, impl);
+}
 
 static bool lower_shared_io_to_global(nir_builder *b,
                                       nir_intrinsic_instr *intr,
@@ -931,61 +1021,15 @@ static bool lower_shared_io_to_global(nir_builder *b,
       return false;
    }
 
-   struct shader_info *info = &b->shader->info;
-   const struct shared_io_global_ctx *ctx = cb_data;
-   unsigned usc_slots = ctx->usc_slots;
-   assert(usc_slots);
-   assert(ctx->max_instances);
-
-   uint64_t local_size = (uint64_t)info->workgroup_size[0] *
-                         (uint64_t)info->workgroup_size[1] *
-                         (uint64_t)info->workgroup_size[2];
-   const bool single_slot =
-      (ctx->max_instances == UINT32_MAX) ||
-      (!info->workgroup_size_variable && local_size > 0U &&
-       local_size <= ctx->max_instances);
-
+   struct shared_io_global_ctx *ctx = cb_data;
    b->cursor = nir_before_instr(&intr->instr);
 
-   /* Single-slot workgroups stay isolated per hardware slot:
-    *
-    * wg_idx = (cluster_num * slots_per_cluster) + slot_num
-    *
-    * On CSF4 where SR[56] reads 0, multi-slot workgroups broadcast Wave 0's
-    * SR[11] slot through Common Store cs[4] across a prologue barrier (leaving
-    * cs[3] for the ISA_AP barrier counter) so all waves index by
-    * (cluster_num * slots_per_cluster) + cs[4] while Wave 0 stays resident
-    * until an epilogue barrier. Rogue indexes per cluster.
-    */
-   nir_def *wg_idx;
-   if (single_slot) {
-      wg_idx = nir_load_cluster_num_pco(b);
-      wg_idx = nir_imul_imm(b, wg_idx, usc_slots);
-      wg_idx = nir_iadd(b, wg_idx, nir_load_slot_num_pco(b));
-   } else if (ctx->multislot_slot_broadcast) {
-      nir_def *wg_slot = nir_load_coeff_pco(
-         b, 1, nir_imm_int(b, PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG));
-      wg_idx = nir_load_cluster_num_pco(b);
-      wg_idx = nir_imul_imm(b, wg_idx, usc_slots);
-      wg_idx = nir_iadd(b, wg_idx, wg_slot);
-      ((struct shared_io_global_ctx *)cb_data)->lowered_multislot = true;
-   } else {
-      wg_idx = nir_load_cluster_num_pco(b);
-   }
-
    nir_src *offset_src = nir_get_io_offset_src(intr);
-   nir_def *shmem_buf_offset =
-      nir_imul_imm(b, wg_idx, pco_global_shmem_stride(info->shared_size));
    nir_def *byte_off = offset_src->ssa;
    if (nir_intrinsic_has_base(intr))
       byte_off = nir_iadd_imm(b, byte_off, nir_intrinsic_base(intr));
-   nir_def *offset = nir_iadd(b, byte_off, shmem_buf_offset);
-
-   nir_def *shared_base_ptr = nir_load_shared_base_ptr(b, 2, 32);
-   nir_def *shared_base_ptr_lo = nir_channel(b, shared_base_ptr, 0);
-   nir_def *shared_base_ptr_hi = nir_channel(b, shared_base_ptr, 1);
    nir_def *addr =
-      nir_uadd64_32(b, shared_base_ptr_lo, shared_base_ptr_hi, offset);
+      build_volcanic_global_shmem_addr(b, ctx, &b->shader->info, byte_off);
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_shared: {
@@ -1063,6 +1107,9 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
    struct shared_io_global_ctx ctx = {
       .usc_slots = usc_slots,
       .max_instances = max_instances,
+      .shared_bytes = (data && data->cs.global_shmem_size)
+                         ? data->cs.global_shmem_size
+                         : shader->info.shared_size,
       .multislot_slot_broadcast = multislot_slot_broadcast,
       .lowered_multislot = false,
    };
@@ -1071,36 +1118,176 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
                                               lower_shared_io_to_global,
                                               nir_metadata_control_flow,
                                               &ctx);
-   if (progress && ctx.lowered_multislot &&
-       !(data && data->cs.multislot_slot_cs)) {
-      nir_lower_returns(shader);
+   if (progress && ctx.lowered_multislot)
+      finish_volcanic_multislot_slot_broadcast(shader, data);
 
+   return progress;
+}
+
+struct shared_deref_global_ctx {
+   struct shared_io_global_ctx global;
+   const struct set *vars;
+   glsl_type_size_align_func size_align;
+};
+
+static bool lower_shared_deref_to_global(nir_builder *b,
+                                         nir_intrinsic_instr *intr,
+                                         void *cb_data)
+{
+   struct shared_deref_global_ctx *ctx = cb_data;
+
+   if (intr->intrinsic == nir_intrinsic_barrier) {
+      nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+      if (!(modes & nir_var_mem_shared))
+         return false;
+
+      nir_intrinsic_set_memory_modes(intr, modes | nir_var_mem_global);
+      return true;
+   }
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+      break;
+   default:
+      return false;
+   }
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref || !nir_deref_mode_is(deref, nir_var_mem_shared))
+      return false;
+
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || !_mesa_set_search(ctx->vars, var))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *byte_off = nir_iadd_imm(
+      b, nir_build_deref_offset(b, deref, ctx->size_align), var->data.driver_location);
+   nir_def *addr =
+      build_volcanic_global_shmem_addr(b, &ctx->global, &b->shader->info, byte_off);
+
+   unsigned align = 4U;
+   if (glsl_type_is_vector_or_scalar(deref->type)) {
+      unsigned unused_size = 0U;
+      ctx->size_align(deref->type, &unused_size, &align);
+   }
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_deref: {
+      unsigned bit_size = intr->def.bit_size;
+      nir_def *repl =
+         nir_load_global_2x32(b,
+                              intr->num_components,
+                              bit_size == 1 ? 32 : bit_size,
+                              addr,
+                              .align_mul = align);
+      if (bit_size == 1)
+         repl = nir_b2b1(b, repl);
+      nir_def_replace(&intr->def, repl);
+      nir_instr_free(&intr->instr);
+      break;
+   }
+
+   case nir_intrinsic_store_deref: {
+      nir_def *value = intr->src[1].ssa;
+      if (value->bit_size == 1)
+         value = nir_b2b32(b, value);
+      nir_store_global_2x32(b,
+                            value,
+                            addr,
+                            .write_mask = nir_intrinsic_write_mask(intr),
+                            .align_mul = align);
+      nir_instr_remove(&intr->instr);
+      break;
+   }
+
+   case nir_intrinsic_deref_atomic: {
+      nir_def *repl =
+         nir_global_atomic_2x32(b,
+                                intr->def.bit_size,
+                                addr,
+                                intr->src[1].ssa,
+                                .atomic_op = nir_intrinsic_atomic_op(intr),
+                                .access = nir_intrinsic_access(intr));
+      nir_def_replace(&intr->def, repl);
+      nir_instr_free(&intr->instr);
+      break;
+   }
+
+   case nir_intrinsic_deref_atomic_swap: {
+      nir_def *repl =
+         nir_global_atomic_swap_2x32(b,
+                                     intr->def.bit_size,
+                                     addr,
+                                     intr->src[1].ssa,
+                                     intr->src[2].ssa,
+                                     .atomic_op = nir_intrinsic_atomic_op(intr),
+                                     .access = nir_intrinsic_access(intr));
+      nir_def_replace(&intr->def, repl);
+      nir_instr_free(&intr->instr);
+      break;
+   }
+
+   default:
+      UNREACHABLE("Unexpected intrinsic.");
+   }
+
+   nir_deref_instr_remove_if_unused(deref);
+   return true;
+}
+
+bool pco_nir_lower_shared_derefs_to_global(nir_shader *shader,
+                                           pco_data *data,
+                                           const struct set *atomic_vars,
+                                           unsigned atomic_bytes,
+                                           unsigned usc_slots,
+                                           unsigned max_instances,
+                                           bool multislot_slot_broadcast,
+                                           glsl_type_size_align_func size_align)
+{
+   struct shared_deref_global_ctx ctx = {
+      .global = {
+         .usc_slots = usc_slots,
+         .max_instances = max_instances,
+         .shared_bytes = atomic_bytes,
+         .multislot_slot_broadcast = multislot_slot_broadcast,
+         .lowered_multislot = false,
+      },
+      .vars = atomic_vars,
+      .size_align = size_align,
+   };
+
+   bool progress = nir_shader_intrinsics_pass(shader,
+                                              lower_shared_deref_to_global,
+                                              nir_metadata_control_flow,
+                                              &ctx);
+
+   if (shader->info.zero_initialize_shared_memory && atomic_bytes > 0U) {
+      const unsigned zero_size = ALIGN_POT(atomic_bytes, 16U);
       nir_function_impl *impl = nir_shader_get_entrypoint(shader);
       nir_builder b = nir_builder_at(nir_before_impl(impl));
       nir_def *lid = nir_load_local_invocation_index(&b);
       nir_push_if(&b, nir_ieq_imm(&b, lid, 0));
       {
-         nir_def *slot = nir_load_slot_num_pco(&b);
-         nir_store_coeff_pco(
-            &b, slot, nir_imm_int(&b, PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG));
+         for (unsigned off = 0U; off < zero_size; off += 16U) {
+            nir_def *addr =
+               build_volcanic_global_shmem_addr(&b, &ctx.global, &shader->info,
+                                                nir_imm_int(&b, off));
+            nir_store_global_2x32(&b, nir_imm_zero(&b, 4, 32), addr,
+                                  .write_mask = 0xfU, .align_mul = 16U);
+         }
       }
       nir_pop_if(&b, NULL);
-      nir_mutex_pco(&b,
-                    .mutex_id_pco = PCO_MUTEX_ID_BARRIER,
-                    .mutex_op_pco = PCO_MUTEX_OP_RELEASE_WAKEUP);
-
-      b.cursor = nir_after_impl(impl);
-      nir_mutex_pco(&b,
-                    .mutex_id_pco = PCO_MUTEX_ID_BARRIER,
-                    .mutex_op_pco = PCO_MUTEX_OP_RELEASE_WAKEUP);
       nir_progress(true, impl, nir_metadata_none);
-
-      if (data) {
-         data->cs.multislot_slot_cs = true;
-         data->common.uses.barriers = true;
-      }
-      nir_shader_gather_info(shader, impl);
+      progress = true;
    }
+
+   if (progress && ctx.global.lowered_multislot)
+      finish_volcanic_multislot_slot_broadcast(shader, data);
 
    return progress;
 }

@@ -602,6 +602,157 @@ static bool schedule_volcanic_graphics_fop_waves(pco_shader *shader)
    return progress;
 }
 
+static bool is_volcanic_compute_fop(const pco_instr *instr, const pco_block *block)
+{
+   return instr && instr->parent_block == block &&
+          (instr->op == PCO_OP_FADD || instr->op == PCO_OP_FMUL ||
+           instr->op == PCO_OP_FMAD) &&
+          instr->num_dests == 1 &&
+          (pco_ref_is_ssa(instr->dest[0]) || pco_ref_is_vreg(instr->dest[0])) &&
+          pco_ref_get_bits(instr->dest[0]) == 32 &&
+          pco_ref_get_chans(instr->dest[0]) == 1 &&
+          pco_instr_has_default_exec(instr) && pco_instr_get_rpt(instr) <= 1 &&
+          !pco_instr_get_end(instr) && !pco_instr_get_atom(instr);
+}
+
+static bool match_compute_fma_chain(pco_instr *start, pco_block *block,
+                                    pco_instr **mul_out,
+                                    pco_instr **mad_out,
+                                    pco_ref *vreg_out,
+                                    pco_instr **next_out)
+{
+   if (!is_volcanic_compute_fop(start, block) || start->op != PCO_OP_FMUL ||
+       !pco_ref_is_ssa(start->dest[0]))
+      return false;
+
+   pco_instr *p1 = pco_next_instr(start);
+   if (!is_volcanic_compute_fop(p1, block) || p1->op != PCO_OP_FMAD)
+      return false;
+
+   bool uses_mul = false;
+   pco_foreach_instr_src_ssa (psrc, p1)
+      uses_mul |= (psrc->val == start->dest[0].val);
+   if (!uses_mul)
+      return false;
+
+   *mul_out = start;
+   *mad_out = p1;
+   *vreg_out = pco_ref_is_vreg(p1->dest[0]) ? p1->dest[0] : pco_ref_null();
+   *next_out = pco_next_instr(p1);
+   return true;
+}
+
+static bool block_in_loop(const pco_block *block)
+{
+   for (const pco_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == PCO_CF_NODE_TYPE_LOOP)
+         return true;
+   }
+   return false;
+}
+
+static bool fop_chain_reads_prev(const pco_instr *ins,
+                                 const pco_instr *prev_mul,
+                                 const pco_instr *prev_mad,
+                                 pco_ref prev_vreg)
+{
+   pco_foreach_instr_src_ssa (psrc, ins) {
+      if (psrc->val == prev_mul->dest[0].val ||
+          (pco_ref_is_ssa(prev_mad->dest[0]) &&
+           psrc->val == prev_mad->dest[0].val))
+         return true;
+   }
+   pco_foreach_instr_src (psrc, ins) {
+      if (pco_ref_is_vreg(*psrc) && pco_ref_is_vreg(prev_vreg) &&
+          psrc->val == prev_vreg.val)
+         return true;
+   }
+   return false;
+}
+
+static bool pco_instr_reads_vreg(const pco_instr *ins, pco_ref vreg)
+{
+   if (!pco_ref_is_vreg(vreg))
+      return false;
+   pco_foreach_instr_src (psrc, ins) {
+      if (pco_ref_is_vreg(*psrc) && psrc->val == vreg.val)
+         return true;
+   }
+   return false;
+}
+
+/* Group runs of 4 independent compute (fmul + fmad) chains inside loops so
+ * the 4 fmuls coalesce onto one tail fence and the 4 fmads wait once
+ * instead of stalling on every scalar pair.
+ */
+static bool schedule_volcanic_compute_fop_waves(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      if (func->next_vreg > 96U)
+         continue;
+      pco_foreach_block_in_func (block, func) {
+         if (!block_in_loop(block))
+            continue;
+         pco_instr *instr = pco_first_instr(block);
+         while (instr && instr->parent_block == block) {
+            pco_instr *muls[4], *mads[4];
+            pco_ref vregs[4];
+            unsigned count = 0;
+            pco_instr *cur = instr;
+
+            while (count < 4U) {
+               pco_instr *next = NULL;
+               if (!match_compute_fma_chain(cur, block, &muls[count],
+                                            &mads[count], &vregs[count], &next))
+                  break;
+
+               bool conflict = false;
+               for (unsigned prev = 0; prev < count && !conflict; ++prev) {
+                  if ((pco_ref_is_vreg(vregs[count]) &&
+                       pco_ref_is_vreg(vregs[prev]) &&
+                       vregs[count].val == vregs[prev].val) ||
+                      fop_chain_reads_prev(muls[count], muls[prev], mads[prev],
+                                           vregs[prev]) ||
+                      fop_chain_reads_prev(mads[count], muls[prev], mads[prev],
+                                           vregs[prev]) ||
+                      pco_instr_reads_vreg(muls[prev], vregs[count]) ||
+                      pco_instr_reads_vreg(mads[prev], vregs[count]))
+                     conflict = true;
+               }
+               if (conflict)
+                  break;
+
+               count++;
+               cur = next;
+            }
+
+            if (count >= 2U) {
+               struct list_head *anchor = muls[0]->link.prev;
+               for (unsigned i = 0; i < count; ++i) {
+                  list_del(&muls[i]->link);
+                  list_add(&muls[i]->link, anchor);
+                  anchor = &muls[i]->link;
+               }
+               for (unsigned i = 0; i < count; ++i) {
+                  list_del(&mads[i]->link);
+                  list_add(&mads[i]->link, anchor);
+                  anchor = &mads[i]->link;
+               }
+               progress = true;
+               instr = cur;
+               continue;
+            }
+
+            instr = pco_next_instr(instr);
+         }
+      }
+   }
+
+   return progress;
+}
+
 /**
  * \brief Schedules instructions and inserts waits.
  *
@@ -617,8 +768,10 @@ bool pco_schedule(pco_shader *shader)
       progress |= schedule_volcanic_graphics_fop_waves(shader);
    if (shader->stage == MESA_SHADER_COMPUTE &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-       pco_volcanic_wf_tail_enabled())
+       pco_volcanic_wf_tail_enabled()) {
       progress |= schedule_volcanic_fmad_rows(shader);
+      progress |= schedule_volcanic_compute_fop_waves(shader);
+   }
    if (shader->data.volcanic.stream_shared_loads &&
        shader->data.volcanic.stream_row_pairs && pco_volcanic_wf_tail_enabled())
       progress |= schedule_volcanic_fmad_seeds(shader);
@@ -634,8 +787,9 @@ bool pco_schedule(pco_shader *shader)
    /* At width two, let the encoder check whether the allocator left
     * the two addresses independent without retaining extra TEMPs.
     */
-   if (shader->stage == MESA_SHADER_COMPUTE && shader->data.cs.global_shmem &&
-       shader->data.cs.shmem.count &&
+   if (shader->stage == MESA_SHADER_COMPUTE &&
+       ((shader->data.cs.global_shmem && shader->data.cs.shmem.count) ||
+        shader->data.cs.local_shmem) &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        (width > 2 || shader->data.volcanic.schedule_for_pressure ||
         shader->data.volcanic.batch_staging_loads || shader->data.volcanic.matvec_dual_batch) &&

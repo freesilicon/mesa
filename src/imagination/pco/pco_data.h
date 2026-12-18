@@ -183,7 +183,9 @@ typedef struct _pco_cs_data {
    pco_range shmem;
    bool zero_shmem;
    bool global_shmem;
+   bool local_shmem;
    bool multislot_slot_cs;
+   uint32_t global_shmem_size;
 
    unsigned usc_base_shareds;
    unsigned ubo_sh_span_count;

@@ -1839,6 +1839,9 @@ bool pco_nir_lower_atomics(nir_shader *shader,
                            pco_data *data,
                            unsigned max_instances,
                            bool is_volcanic);
+#define PCO_VOLCANIC_CS_ATOMIC_SCRATCH_BYTES 544U
+bool pco_nir_lower_shared_atomics_to_cs(nir_shader *shader,
+                                        unsigned max_instances);
 bool pco_nir_lower_barriers(nir_shader *shader,
                             pco_data *data,
                             unsigned max_instances,
@@ -1858,6 +1861,15 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
                                        unsigned usc_slots,
                                        unsigned max_instances,
                                        bool multislot_slot_broadcast);
+struct set;
+bool pco_nir_lower_shared_derefs_to_global(nir_shader *shader,
+                                           pco_data *data,
+                                           const struct set *atomic_vars,
+                                           unsigned atomic_bytes,
+                                           unsigned usc_slots,
+                                           unsigned max_instances,
+                                           bool multislot_slot_broadcast,
+                                           glsl_type_size_align_func size_align);
 #define PCO_VOLCANIC_FLAT_LOCAL_TAG 0x10000U
 bool pco_nir_lower_subgroups(nir_shader *shader,
                              unsigned subgroup_size,
