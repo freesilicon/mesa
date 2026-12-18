@@ -4711,7 +4711,7 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
    }
 
    if (common->const_pool_count >= PCO_VOLCANIC_MAX_CONST_POOL ||
-       common->const_pool_sh_start + common->const_pool_count >= 128U) {
+       common->const_pool_sh_start + common->const_pool_count >= 512U) {
       return false;
    }
 
@@ -6651,7 +6651,8 @@ static bool vssbo_can_fold_add64(const pco_instr *instr,
                          (pco_ref_is_reg(next->src[2]) &&
                           (pco_ref_get_reg_class(next->src[2]) == PCO_REG_CLASS_TEMP ||
                            pco_ref_get_reg_class(next->src[2]) == PCO_REG_CLASS_SHARED ||
-                           pco_ref_get_reg_class(next->src[2]) == PCO_REG_CLASS_CONST));
+                           pco_ref_get_reg_class(next->src[2]) == PCO_REG_CLASS_CONST ||
+                           pco_ref_get_reg_class(next->src[2]) == PCO_REG_CLASS_VOLCANIC_CONST));
             if (!ok_cc || !ok_s2 ||
                 !vssbo_can_fold_add64(next, (uint16_t)next->dest[0].val,
                                       (uint16_t)next->dest[1].val, depth + 1U))
@@ -9510,13 +9511,18 @@ imadd64_unfolded:
             pco_volcanic_sc_table[s1.index] < 32U)) {
          uint32_t shift_imm = 0U;
          struct pco_volcanic_reg amt_src = s1;
-         struct pco_volcanic_reg amt_masked;
-         if (!vemit_alloc_scratch_temp(vc, &amt_masked))
-            return false;
-         if (vref_const_val(instr->src[1], &shift_imm) && shift_imm < 32U) {
-            if (!vemit_reg_copy(vc, cc, amt_masked, amt_src, false, false, false))
-               return false;
+         if (vresolve_const_u32(vc, instr->src[1], &shift_imm) && shift_imm < 32U) {
+            if (amt_src.bank != PCO_VOLCANIC_BANK_TEMP) {
+               struct pco_volcanic_reg amt_masked;
+               if (!vemit_alloc_scratch_temp(vc, &amt_masked) ||
+                   !vemit_reg_copy(vc, cc, amt_masked, amt_src, false, false, false))
+                  return false;
+               s1 = amt_masked;
+            }
          } else {
+            struct pco_volcanic_reg amt_masked;
+            if (!vemit_alloc_scratch_temp(vc, &amt_masked))
+               return false;
             if (amt_src.bank == PCO_VOLCANIC_BANK_SH) {
                struct pco_volcanic_reg sh_tmp =
                   vemit_pick_scratch_int(s0, pco_vreg_none());
@@ -9540,8 +9546,8 @@ imadd64_unfolded:
             };
             if (!vemit_bit(vc, mask_amt))
                return false;
+            s1 = amt_masked;
          }
-         s1 = amt_masked;
       } else if (s1.bank == PCO_VOLCANIC_BANK_SH ||
                  s1.bank == PCO_VOLCANIC_BANK_INTERNAL) {
          struct pco_volcanic_reg amt_tmp;
