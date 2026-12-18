@@ -13001,6 +13001,8 @@ static void test_volcanic_multi_dest_no_alias(pco_ctx *ctx)
    }
 }
 
+void test_volcanic_robust_ubo(pco_ctx *ctx);
+
 int main(void)
 {
    struct pvr_device_info rogue_info = { 0 };
@@ -13028,6 +13030,7 @@ int main(void)
                         pco_usclib_0_nir,
                         sizeof(pco_usclib_0_nir));
 
+   test_volcanic_robust_ubo(volcanic_ctx);
    test_volcanic_signed_dot8(volcanic_ctx);
    test_volcanic_128wide_ballot(volcanic_ctx);
    test_volcanic_128wide_shuffle_rotate(volcanic_ctx);

@@ -1712,8 +1712,11 @@ static int cmp_ubo_sh_cand_score(const void *a, const void *b)
 {
    const struct pvr_ubo_sh_cand *ca = a;
    const struct pvr_ubo_sh_cand *cb = b;
-   const uint64_t dw_a = MAX2(ca->end_dw - ca->start_dw, 1U);
-   const uint64_t dw_b = MAX2(cb->end_dw - cb->start_dw, 1U);
+   /* Each span consumes a burst even for a scalar. Charge one vec4 of
+    * fixed overhead so isolated scalars don't crowd out longer runs.
+    */
+   const uint64_t dw_a = ca->end_dw - ca->start_dw + 4U;
+   const uint64_t dw_b = cb->end_dw - cb->start_dw + 4U;
    const uint64_t sa = (uint64_t)ca->weight * dw_b;
    const uint64_t sb = (uint64_t)cb->weight * dw_a;
    if (sa != sb)
