@@ -1386,8 +1386,9 @@ static void pvr_volcanic_fill_cmd_3d_70(
    dst->isp_bgobjdepth = parsed->isp_bgobjdepth;
    dst->isp_bgobjvals = parsed->isp_bgobjvals;
    dst->isp_msaa_mode = c.msaa_mode;
-   /* BIT(0) must remain clear on Volcanic 3D ISP_CTL base. */
-   dst->isp_xtp_pipe_enable = PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK;
+   /* BIT(0) must remain clear on Volcanic 3D ISP_CTL base; preserve 8DW (BIT(1)). */
+   dst->isp_xtp_pipe_enable =
+      PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK | (parsed->isp_xtp_pipe_enable & 2U);
    dst->isp_ctl = c.isp_ctl;
    dst->event_pixel_pds_data = parsed->event_pixel_pds_data;
    dst->render_target_index = parsed->view_idx;
@@ -1445,8 +1446,9 @@ static void pvr_volcanic_fill_cmd_3d_71(
    dst->isp_bgobjvals = parsed->isp_bgobjvals;
    dst->isp_msaa_mode[0] = c.msaa_mode;
    dst->isp_msaa_mode[1] = c.msaa_mode;
-   dst->isp_xtp_pipe_enable[0] = PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK;
-   dst->isp_xtp_pipe_enable[1] = PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK;
+   const uint32_t xtp_width = parsed->isp_xtp_pipe_enable & 2U;
+   dst->isp_xtp_pipe_enable[0] = PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK | xtp_width;
+   dst->isp_xtp_pipe_enable[1] = PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK | xtp_width;
    dst->isp_ctl[0] = c.isp_ctl;
    dst->isp_ctl[1] = c.isp_ctl;
    dst->event_pixel_pds_data = parsed->event_pixel_pds_data;

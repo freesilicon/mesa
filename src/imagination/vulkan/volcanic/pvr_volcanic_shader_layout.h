@@ -33,6 +33,17 @@ pvr_volcanic_alloc_shader_constants(pco_data *data, mesa_shader_stage stage)
       data->common.shareds += count;
    }
 
+   if (stage == MESA_SHADER_FRAGMENT && data->fs.num_tile_buffers > 0U) {
+      const unsigned start = ALIGN_POT(data->common.shareds, 2U);
+      const unsigned count = data->fs.num_tile_buffers * 2U;
+      data->fs.tile_buffers = (pco_range){
+         .start = start,
+         .count = count,
+         .stride = 2U,
+      };
+      data->common.shareds = start + count;
+   }
+
    if (data->common.uses.point_sampler)
       data->common.point_sampler = pvr_volcanic_alloc_static_sampler(data);
    if (data->common.uses.ia_sampler)

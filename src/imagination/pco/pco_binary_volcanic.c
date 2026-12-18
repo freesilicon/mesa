@@ -4642,6 +4642,18 @@ static bool vmap_sr(const struct pvr_device_info *dev_info,
    case PCO_SR_RENDER_TGT_ID:
       *volcanic_sr_out = PCO_VOLCANIC_SR_RENDER_TGT_ID;
       return true;
+   case PCO_SR_TILED_LD_COMP0 ... PCO_SR_TILED_LD_COMP3:
+      *volcanic_sr_out = PCO_VOLCANIC_SR_TILE_LD0 + (pco_sr - PCO_SR_TILED_LD_COMP0);
+      return true;
+   case PCO_SR_TILED_LD_COMP4 ... PCO_SR_TILED_LD_COMP7:
+      *volcanic_sr_out = PCO_VOLCANIC_SR_TILE_LD4 + (pco_sr - PCO_SR_TILED_LD_COMP4);
+      return true;
+   case PCO_SR_TILED_ST_COMP0 ... PCO_SR_TILED_ST_COMP3:
+      *volcanic_sr_out = PCO_VOLCANIC_SR_TILE_ST0 + (pco_sr - PCO_SR_TILED_ST_COMP0);
+      return true;
+   case PCO_SR_TILED_ST_COMP4 ... PCO_SR_TILED_ST_COMP7:
+      *volcanic_sr_out = PCO_VOLCANIC_SR_TILE_ST4 + (pco_sr - PCO_SR_TILED_ST_COMP4);
+      return true;
    default:
       return false;
    }
@@ -7353,6 +7365,11 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
    bool has_end = pco_instr_has_end(instr) && pco_instr_get_end(instr);
    unsigned rpt = pco_instr_has_rpt(instr) ? pco_instr_get_rpt(instr) : 1U;
 
+   if (vc->shader->stage == MESA_SHADER_FRAGMENT &&
+       pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr) &&
+       !vemit_ensure_olchk(vc))
+      return false;
+
    switch (instr->op) {
    case PCO_OP_KEEP_DMA_OFFSET:
       return true;
@@ -10000,6 +10017,79 @@ imadd64_unfolded:
             return false;
          vc->drc_wait_fence_mask &= (uint8_t)~(1U << (drc & 1U));
       }
+      break;
+   }
+
+   case PCO_OP_ST_TILED: {
+      /* st.tiled(data=src[0], dsize=src[1], drc=src[2], chans=src[3],
+       *          addr_data=src[4], cov=src[5])
+       */
+      if (pco_ref_get_imm(instr->src[1]) != PCO_DSIZE_32BIT)
+         return false;
+      struct pco_volcanic_reg data, addr, addr_off, cov;
+      if (!vmap_ref(vc, instr->src[0], &data) ||
+          !vmap_ref(vc, instr->src[4], &addr) ||
+          !vmap_ref(vc, instr->src[5], &cov) ||
+          !vemit_resolve_dma_addr(vc, cc, &addr, &addr_off))
+         return false;
+      unsigned drc = pco_ref_get_drc(instr->src[2]);
+      unsigned chans = pco_ref_get_imm(instr->src[3]);
+      unsigned bytes = chans * 4U;
+      if (bytes == 0 || bytes > 2048U)
+         return false;
+      if (cc != PCO_VOLCANIC_CC_EXEC_MASK && cc != PCO_VOLCANIC_CC_ALWAYS &&
+          cc != PCO_VOLCANIC_CC_P0)
+         return false;
+      if (!vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32,
+                               PCO_TST_OP_MAIN_NOTEQUAL, cov, false, false,
+                               pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                               false, false))
+         return false;
+      const enum pco_volcanic_cc st_cc = PCO_VOLCANIC_CC_P0;
+      struct pco_volcanic_dma st = {
+         .op = PCO_VOLCANIC_DMA_ST,
+         .cc = st_cc,
+         .sf = (uint8_t)(4U + (drc & 1U)),
+         .fence_set = 0U,
+         .cache_bypass = true,
+         .cache_coherent = true,
+         .data = data,
+         .index = pco_vreg_none(),
+         .addr_base = addr,
+         .addr_off = addr_off,
+         .dst = pco_vreg_none(),
+         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM,
+                                 (uint16_t)(bytes == 2048U ? 0U : bytes)),
+         .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         .aux_state = pco_vreg_none(),
+      };
+      if (!vemit_dma(vc, st))
+         return false;
+      struct pco_volcanic_dma idf = {
+         .op = PCO_VOLCANIC_DMA_IDF,
+         .cc = st_cc,
+         .sf = 1U,
+         .fence_set = 1U,
+         .cache_bypass = true,
+         .cache_coherent = true,
+         .data = pco_vreg_none(),
+         .index = pco_vreg_none(),
+         .addr_base = addr,
+         .addr_off = pco_vreg_none(),
+         .dst = pco_vreg_none(),
+         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+         .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+         .aux_state = pco_vreg_none(),
+      };
+      if (!vemit_dma(vc, idf) ||
+          !vemit_ctrl(vc, (struct pco_volcanic_ctrl){
+             .op = PCO_VOLCANIC_CTRL_NOP,
+             .fence_set = 1U,
+          }))
+         return false;
+      vc->drc_wait_fence_mask &= (uint8_t)~(1U << (drc & 1U));
       break;
    }
 

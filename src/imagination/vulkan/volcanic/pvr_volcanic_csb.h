@@ -745,7 +745,8 @@ uint32_t pvr_volcanic_calc_tiles_in_flight(uint32_t max_fs_shared_dwords,
 uint32_t pvr_volcanic_pack_cr_isp_ctl(uint16_t tiles_in_flight_pipe_ctl,
                                       uint16_t upass_and_mode_ctl);
 
-uint32_t pvr_volcanic_pack_pixel_output_ctrl(unsigned output_dwords);
+uint32_t pvr_volcanic_pack_pixel_output_ctrl(const struct pvr_device_info *dev_info,
+                                             unsigned output_dwords);
 uint32_t pvr_volcanic_pack_cr_isp_xtp_pipe_enable(uint32_t pipe_width_mode);
 
 uint32_t pvr_volcanic_pack_cr_isp_aa(uint32_t mode);

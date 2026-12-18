@@ -81,18 +81,24 @@
 static uint32_t
 pvr_get_tile_buffer_size_per_core(const struct pvr_device *device)
 {
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    uint32_t clusters =
-      PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info, num_clusters, 1U);
+      PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 1U);
 
    /* Round the number of clusters up to the next power of two. */
-   if (!PVR_HAS_FEATURE(&device->pdevice->dev_info, tile_per_usc))
+   if (!PVR_HAS_FEATURE(dev_info, tile_per_usc))
       clusters = util_next_power_of_two(clusters);
 
    /* Tile buffer is (total number of partitions across all clusters) * 16 * 16
-    * (quadrant size in pixels).
+    * (quadrant size in pixels) * max output dwords/pixel. On 32x32 tiles,
+    * total_reserved_partition_size reserves 1024 dw/partition (4 dw/px);
+    * devices with eight_output_registers can address 2048 dw/partition (8 dw/px).
     */
+   const uint32_t tile_x = PVR_GET_FEATURE_VALUE(dev_info, tile_size_x, 32U);
+   const uint32_t out_scale =
+      (tile_x > 16U && PVR_HAS_FEATURE(dev_info, eight_output_registers)) ? 2U : 1U;
    return device->pdevice->dev_runtime_info.total_reserved_partition_size *
-          clusters * sizeof(uint32_t);
+          clusters * sizeof(uint32_t) * out_scale;
 }
 
 /**

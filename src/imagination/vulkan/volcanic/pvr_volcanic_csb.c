@@ -1330,7 +1330,7 @@ void pvr_volcanic_pack_pbe_state_words(const struct pvr_volcanic_pbe_info *info,
    pvr_csb_pack (&state_words_out[1], PBESTATE_STATE_WORD1, w1) {
       w1.yuv_pack_flags = info->yuv_pack_flags;
       w1.gamma = info->gamma;
-      w1.mrt_index = info->mrt_index;
+      w1.source_pos = info->source_pos;
       w1.norm = info->norm;
       w1.packmode = info->packmode;
       w1.emptytile = false;
@@ -1340,7 +1340,7 @@ void pvr_volcanic_pack_pbe_state_words(const struct pvr_volcanic_pbe_info *info,
    }
 
    pvr_csb_pack (&state_words_out[2], PBESTATE_STATE_WORD2, w2) {
-      w2.source_pos = info->source_pos;
+      w2.mrt_index = info->mrt_index;
       w2.source_format = info->source_format;
    }
 }
@@ -2350,7 +2350,8 @@ uint32_t pvr_volcanic_pack_cr_isp_ctl(uint16_t tiles_in_flight_pipe_ctl,
    return word;
 }
 
-uint32_t pvr_volcanic_pack_pixel_output_ctrl(unsigned output_dwords)
+uint32_t pvr_volcanic_pack_pixel_output_ctrl(const struct pvr_device_info *dev_info,
+                                             unsigned output_dwords)
 {
    uint32_t word;
    pvr_csb_pack (&word, CR_USC_PIXEL_OUTPUT_CTRL, ctrl) {
@@ -2361,6 +2362,12 @@ uint32_t pvr_volcanic_pack_pixel_output_ctrl(unsigned output_dwords)
          ctrl.width = 1U;
       else
          ctrl.width = 0U;
+
+      if (dev_info && PVR_HAS_FEATURE(dev_info, usc_pixel_partition_mask)) {
+         const unsigned max_partitions =
+            PVR_GET_FEATURE_VALUE(dev_info, max_partitions, 16U);
+         ctrl.partition_mask = (1U << max_partitions) - 1U;
+      }
    }
    return word;
 }
