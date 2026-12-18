@@ -2421,6 +2421,33 @@ static bool pvr_volcanic_upload_static_desc(
    return true;
 }
 
+struct pvr_doutd_burst {
+   uint32_t sh_off;
+   uint32_t dwords;
+   pvr_dev_addr_t addr;
+};
+
+static inline bool
+pvr_volcanic_append_doutd_burst(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                struct pvr_doutd_burst *bursts,
+                                uint32_t max_bursts,
+                                uint32_t *chunk_idx,
+                                uint32_t sh_off,
+                                uint32_t dwords,
+                                pvr_dev_addr_t addr)
+{
+   if (unlikely(*chunk_idx >= max_bursts)) {
+      cmd_buffer->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      return false;
+   }
+   bursts[(*chunk_idx)++] = (struct pvr_doutd_burst){
+      .sh_off = sh_off,
+      .dwords = dwords,
+      .addr = addr,
+   };
+   return true;
+}
+
 static VkResult pvr_volcanic_emit_compute_shared_load(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -2436,9 +2463,9 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    const enum pvr_volcanic_cdm_fence_mode mode = device->volcanic.cdm_fence_mode;
    const bool prior_global_shmem = sub_cmd->uses_global_shmem;
    *emitted_shared_load = false;
-   /* Up to eight 64-dword DOUTD bursts cover the 512-dword compute shared-register file. */
-   uint32_t code_buf[9] = { 0 };
-   uint32_t data_buf[32] = { 0 };
+   /* Up to 32 DOUTD bursts cover SH base, preloaded UBO spans, and const pool. */
+   uint32_t code_buf[PVR_VOLCANIC_MAX_DOUTD_BURSTS + 1U] = { 0 };
+   uint32_t data_buf[PVR_VOLCANIC_MAX_DOUTD_BURSTS * 4U] = { 0 };
 
    const bool need_spill_sh =
       pipeline->compute.has_workgroup_id &&
@@ -2450,6 +2477,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    const bool need_global_shmem =
       pipeline->compute.global_shmem && pipeline->compute.shared_size > 0U;
    const bool need_const_pool = pipeline->compute.const_pool_count > 0U;
+   const bool need_ubo_spans = pipeline->compute.ubo_sh_span_count > 0U;
    const bool need_gs_params = pipeline->compute.gs_params_sh_count == 2U;
 
    const bool need_reg_spill =
@@ -2458,7 +2486,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    if (pipeline->compute.desc_set_used_mask == 0U && !need_spill_sh &&
        !need_push_consts && !need_num_wgs && !need_global_shmem &&
-       !need_const_pool && !need_gs_params && !pipeline->compute.point_sampler.count &&
+       !need_const_pool && !need_ubo_spans && !need_gs_params &&
+       !pipeline->compute.point_sampler.count &&
        !pipeline->compute.scratch_info.count && !need_reg_spill)
       return VK_SUCCESS;
 
@@ -2475,8 +2504,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    }
 
    if (bound_sets == 0U && !need_spill_sh && !need_push_consts &&
-       !need_num_wgs && !need_global_shmem && !need_const_pool && !need_gs_params &&
-       !pipeline->compute.point_sampler.count &&
+       !need_num_wgs && !need_global_shmem && !need_const_pool && !need_ubo_spans &&
+       !need_gs_params && !pipeline->compute.point_sampler.count &&
        !pipeline->compute.scratch_info.count && !need_reg_spill) {
       if (mode <= PVR_VOLCANIC_CDM_FENCE_TIER1) {
          pvr_volcanic_emit_cdm_fence_with_dependency(
@@ -2485,14 +2514,19 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       return cmd_buffer->status;
    }
 
-   /* Pack the dispatch state into one contiguous DOUTD source. */
-   uint32_t sh_dwords = pipeline->compute.usc_shareds;
+   uint32_t base_sh_dwords =
+      pipeline->compute.usc_base_shareds ?: pipeline->compute.usc_shareds;
    if (need_spill_sh)
-      sh_dwords = MAX2(sh_dwords, 8U);
+      base_sh_dwords = MAX2(base_sh_dwords, 8U);
    if (need_gs_params) {
-      sh_dwords = MAX2(sh_dwords,
-                       pipeline->compute.gs_params_sh_start +
-                          pipeline->compute.gs_params_sh_count);
+      base_sh_dwords = MAX2(base_sh_dwords,
+                            pipeline->compute.gs_params_sh_start +
+                               pipeline->compute.gs_params_sh_count);
+   }
+   uint32_t sh_dwords = MAX2(pipeline->compute.usc_shareds, base_sh_dwords);
+   for (uint32_t i = 0U; i < pipeline->compute.ubo_sh_span_count; i++) {
+      const pco_ubo_sh_span *sp = &pipeline->compute.ubo_sh_spans[i];
+      sh_dwords = MAX2(sh_dwords, (uint32_t)sp->sh_start + sp->dword_count);
    }
    if (need_const_pool) {
       sh_dwords = MAX2(sh_dwords,
@@ -2651,34 +2685,104 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                                           pipeline->compute.point_sampler, false))
       return cmd_buffer->status;
 
-   /* Chunk PDS DOUTD bursts to <= 64 dwords per transfer by default (up to
-    * 8 bursts for 512 shareds); optional PVR_VOLCANIC_SINGLE_DOUTD=1 emits a
-    * single DOUTD burst (doffset=0, bsize=sh_dwords) for A/B isolation.
+   /* Chunk PDS DOUTD bursts to <= 64 dwords per transfer by default, plus
+    * direct UBO-to-SH DMA bursts and any constant pool tail.
     */
    const uint32_t doutd_chunk_limit =
       device->volcanic.single_doutd ? sh_dwords : 64U;
+   struct pvr_doutd_burst bursts[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
    uint32_t chunk_idx = 0U;
-   for (uint32_t off = 0U; off < sh_dwords; off += doutd_chunk_limit, chunk_idx++) {
-      assert(chunk_idx < ARRAY_SIZE(data_buf) / 4U);
-      const uint32_t chunk_dw = MIN2(doutd_chunk_limit, sh_dwords - off);
-      const bool is_last = (off + chunk_dw >= sh_dwords);
-      const pvr_dev_addr_t chunk_addr =
-         PVR_DEV_ADDR_OFFSET(sh_addr, off * sizeof(uint32_t));
+
+   STATIC_ASSERT(ARRAY_SIZE(bursts) <=
+                 ARRAY_SIZE(cmd_buffer->shared_load_code_offsets));
+
+   if (!need_ubo_spans && !need_const_pool)
+      base_sh_dwords = sh_dwords;
+   for (uint32_t off = 0U; off < base_sh_dwords; off += doutd_chunk_limit) {
+      const uint32_t chunk_dw = MIN2(doutd_chunk_limit, base_sh_dwords - off);
+      if (!pvr_volcanic_append_doutd_burst(
+             cmd_buffer, bursts, ARRAY_SIZE(bursts), &chunk_idx, off, chunk_dw,
+             PVR_DEV_ADDR_OFFSET(sh_addr, off * sizeof(uint32_t)))) {
+         return cmd_buffer->status;
+      }
+   }
+
+   for (uint32_t i = 0U; i < pipeline->compute.ubo_sh_span_count; i++) {
+      const pco_ubo_sh_span *sp = &pipeline->compute.ubo_sh_spans[i];
+      const struct pvr_descriptor_set *set =
+         (sp->set < PVR_MAX_DESCRIPTOR_SETS) ? desc_sets[sp->set] : NULL;
+      uint32_t valid_dw = 0U;
+      pvr_dev_addr_t ubo_va = PVR_DEV_ADDR(0ULL);
+      if (set && set->mapping && set->layout &&
+          sp->binding < set->layout->binding_count) {
+         const struct pvr_descriptor_set_layout_binding *lb =
+            &set->layout->bindings[sp->binding];
+         if (lb->offset != ~0U) {
+            const struct pvr_buffer_descriptor *desc =
+               (const struct pvr_buffer_descriptor *)
+               ((const uint8_t *)set->mapping + lb->offset);
+            const uint32_t byte_off =
+               (uint32_t)sp->ubo_dword_offset * sizeof(uint32_t);
+            if (desc->addr != 0ULL && desc->size > byte_off) {
+               valid_dw = MIN2((uint32_t)sp->dword_count,
+                               (desc->size - byte_off) / sizeof(uint32_t));
+               ubo_va = PVR_DEV_ADDR_OFFSET(PVR_DEV_ADDR(desc->addr), byte_off);
+            }
+         }
+      }
+      if (valid_dw > 0U &&
+          !pvr_volcanic_append_doutd_burst(
+             cmd_buffer, bursts, ARRAY_SIZE(bursts), &chunk_idx, sp->sh_start,
+             valid_dw, ubo_va)) {
+         return cmd_buffer->status;
+      }
+      if (valid_dw < sp->dword_count) {
+         const uint32_t rem_dw = sp->dword_count - valid_dw;
+         const uint32_t rem_sh = sp->sh_start + valid_dw;
+         memset(&sh_img[rem_sh], 0, rem_dw * sizeof(uint32_t));
+         if (!pvr_volcanic_append_doutd_burst(
+                cmd_buffer, bursts, ARRAY_SIZE(bursts), &chunk_idx, rem_sh,
+                rem_dw,
+                PVR_DEV_ADDR_OFFSET(sh_addr, rem_sh * sizeof(uint32_t)))) {
+            return cmd_buffer->status;
+         }
+      }
+   }
+
+   if (need_const_pool) {
+      const uint32_t cp_start = pipeline->compute.const_pool_sh_start;
+      const uint32_t cp_end =
+         cp_start + pipeline->compute.const_pool_count;
+      const uint32_t emit_start = MAX2(cp_start, base_sh_dwords);
+      for (uint32_t off = emit_start; off < cp_end; off += doutd_chunk_limit) {
+         const uint32_t chunk_dw = MIN2(doutd_chunk_limit, cp_end - off);
+         if (!pvr_volcanic_append_doutd_burst(
+                cmd_buffer, bursts, ARRAY_SIZE(bursts), &chunk_idx, off,
+                chunk_dw,
+                PVR_DEV_ADDR_OFFSET(sh_addr, off * sizeof(uint32_t)))) {
+            return cmd_buffer->status;
+         }
+      }
+   }
+
+   assert(chunk_idx > 0U && chunk_idx <= ARRAY_SIZE(cmd_buffer->shared_load_code_offsets));
+   for (uint32_t b = 0U; b < chunk_idx; b++) {
+      const bool is_last = (b + 1U == chunk_idx);
       uint64_t doutd_src0 = 0U;
       uint32_t doutd_src1 = 0U;
-      pvr_volcanic_pack_pds_doutd_dma(off,
-                                      chunk_dw,
-                                      chunk_addr,
+      pvr_volcanic_pack_pds_doutd_dma(bursts[b].sh_off,
+                                      bursts[b].dwords,
+                                      bursts[b].addr,
                                       VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
                                       is_last,
                                       &doutd_src0,
                                       &doutd_src1);
-      data_buf[chunk_idx * 4U + 0U] = (uint32_t)(doutd_src0 & 0xffffffffU);
-      data_buf[chunk_idx * 4U + 1U] = (uint32_t)(doutd_src0 >> 32);
-      data_buf[chunk_idx * 4U + 2U] = doutd_src1;
-      data_buf[chunk_idx * 4U + 3U] = 0U;
-      code_buf[chunk_idx] = pvr_volcanic_pack_pds_inst_doutd(
-         false, is_last, chunk_idx * 2U, chunk_idx * 4U + 2U);
+      data_buf[b * 4U + 0U] = (uint32_t)(doutd_src0 & 0xffffffffU);
+      data_buf[b * 4U + 1U] = (uint32_t)(doutd_src0 >> 32);
+      data_buf[b * 4U + 2U] = doutd_src1;
+      data_buf[b * 4U + 3U] = 0U;
+      code_buf[b] = pvr_volcanic_pack_pds_inst_doutd(
+         false, is_last, b * 2U, b * 4U + 2U);
    }
    code_buf[chunk_idx] = pvr_volcanic_pack_pds_inst_halt(false);
 
@@ -2690,6 +2794,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    uint32_t *code_offset = &cmd_buffer->shared_load_code_offsets[chunk_idx - 1U];
 
    uint32_t data_offset;
+   const uint32_t *pds_data_ptr = NULL;
    if (*code_offset) {
       pvr_dev_addr_t data_addr;
       const uint32_t size = data_size_dw * sizeof(uint32_t);
@@ -2701,6 +2806,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       if (!data)
          return cmd_buffer->status;
       memcpy(data, data_buf, size);
+      pds_data_ptr = data;
       data_offset = data_addr.addr - device->heaps.pds_heap->base_addr.addr;
    } else {
       struct pvr_pds_upload pds_upload;
@@ -2720,6 +2826,12 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       list_addtail(&pds_upload.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
       *code_offset = pds_upload.code_offset;
       data_offset = pds_upload.data_offset;
+      const uint64_t bo_off =
+         (device->heaps.pds_heap->base_addr.addr + data_offset) -
+         pds_upload.pvr_bo->dev_addr.addr;
+      pds_data_ptr =
+         (const uint32_t *)((const uint8_t *)pvr_bo_suballoc_get_map_addr(pds_upload.pvr_bo) +
+                            bo_off);
    }
 
    const bool prior_dispatch = sub_cmd->dispatch_count > 0U &&
@@ -2840,6 +2952,9 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                .sh_start = sh_start,
                .sh_dwords = sh_dwords,
                .doutd_chunk_limit = doutd_chunk_limit,
+               .orig_sh_addr = sh_addr.addr,
+               .pds_data_ptr = pds_data_ptr,
+               .burst_count = chunk_idx,
                .csb_bo = sub_cmd->control_stream.pvr_bo,
                .csb_kernel_dword_off =
                   (uint32_t)(dwords -
@@ -9208,6 +9323,14 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       } else if (ds_iview) {
          w = ds_iview->vk.extent.width;
          h = ds_iview->vk.extent.height;
+      }
+      const struct pvr_image_view *sample_iview =
+         first_color_iview ? first_color_iview : ds_iview;
+      if (sample_iview) {
+         const struct pvr_image *sample_img =
+            pvr_image_view_get_image(sample_iview);
+         if (sample_img && sample_img->vk.samples > 1)
+            sub_cmd->samples = sample_img->vk.samples;
       }
       struct pvr_rt_dataset *rt_dataset = pvr_volcanic_rt_cache_get(
          cmd_buffer->device,

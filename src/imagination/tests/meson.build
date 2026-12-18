@@ -420,7 +420,7 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     suite : ['imagination', 'drm-shim'],
   )
 
-  foreach mode : ['quad', 'pvr02-iadd', 'pvr05-pbe', 'xfb', 'load-texel-etc2']
+  foreach mode : ['quad', 'pvr02-iadd', 'pvr05-pbe', 'xfb', 'load-texel-etc2', 'msaa4x']
     smoke_env = {
       'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
       'VK_DRIVER_FILES' : _dev_icd.full_path(),

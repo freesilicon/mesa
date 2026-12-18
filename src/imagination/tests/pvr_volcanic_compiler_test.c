@@ -14265,8 +14265,9 @@ int main(void)
       test_check(pco_shader_encode_status(csh) == PCO_ENCODE_STATUS_OK &&
                  pco_shader_binary_size(csh) > 0U,
                  "volcanic_cs_shareds_145_rogue_consts encode OK");
-      test_check(pco_shader_data(csh)->common.const_pool_count == 0U,
-                 "volcanic_cs_shareds_145 kept MOVI32 out of const_pool");
+      test_check(pco_shader_data(csh)->common.const_pool_count > 0U &&
+                 pco_shader_data(csh)->common.const_pool_sh_start == 145U,
+                 "volcanic_cs_shareds_145 pools MOVI32 into const_pool");
       validate_volcanic_binary_stream(pco_shader_binary_data(csh),
                                       pco_shader_binary_size(csh) / sizeof(uint32_t),
                                       NULL, NULL, NULL, NULL, NULL);
@@ -14397,6 +14398,8 @@ int main(void)
             .dmn = 1U,
             .lodm = 1U,
             .chan = 3U,
+            .soo = true,
+            .sno = true,
             .img_base = sh,
             .smp_base = sh,
             .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
@@ -14407,8 +14410,8 @@ int main(void)
          test_check(len > 0U && pco_volcanic_decode_smp(w, len, &smp_out, &dlen) &&
                     dlen == len && smp_out.img_base.bank == PCO_VOLCANIC_BANK_SH &&
                     smp_out.img_base.index == idx && smp_out.smp_base.index == idx &&
-                    smp_out.lod.index == idx,
-                    "SMP SH 128..511 round-trip");
+                    smp_out.lod.index == idx && smp_out.soo && smp_out.sno,
+                    "SMP SH 128..511 + soo/sno round-trip");
 
          struct pco_volcanic_tap tap_in = {
             .cc = PCO_VOLCANIC_CC_ALWAYS,
@@ -14423,6 +14426,222 @@ int main(void)
                     dlen == len && tap_out.img_base.bank == PCO_VOLCANIC_BANK_SH &&
                     tap_out.img_base.index == idx,
                     "TAP SH 128..511 round-trip");
+      }
+
+      /* 5. MSAA 2DMS texelFetch + gl_SampleID + non-TEMP DEPTHF staging. */
+      {
+         nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                         pco_ctx_nir_options(volcanic_ctx),
+                                                         "volcanic_msaa_txf_ms_depthf_fs");
+         fb.shader->info.internal = false;
+         nir_variable *in_xy = nir_variable_create(fb.shader, nir_var_shader_in,
+                                                   glsl_ivec2_type(), "xy");
+         in_xy->data.location = VARYING_SLOT_VAR0;
+         in_xy->data.interpolation = INTERP_MODE_FLAT;
+         nir_variable *out_c = nir_variable_create(fb.shader, nir_var_shader_out,
+                                                   glsl_vec4_type(), "color");
+         out_c->data.location = FRAG_RESULT_DATA0;
+         nir_variable *out_z = nir_variable_create(fb.shader, nir_var_shader_out,
+                                                   glsl_float_type(), "depth");
+         out_z->data.location = FRAG_RESULT_DEPTH;
+
+         nir_def *sid = nir_load_sample_id(&fb);
+         nir_tex_instr *tex = nir_tex_instr_create(fb.shader, 2);
+         tex->op = nir_texop_txf_ms;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_MS;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2U;
+         tex->texture_index = pco_pack_desc(0U, 0U);
+         tex->sampler_index = pco_pack_desc(0U, 0U);
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_load_var(&fb, in_xy));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_ms_index, sid);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&fb, &tex->instr);
+         nir_store_var(&fb, out_c, &tex->def, 0xf);
+         nir_store_var(&fb, out_z, nir_imm_float(&fb, 0.375f), 0x1);
+
+         pco_shader *fsh = compile_volcanic_tex_test_fs(volcanic_ctx, &fb, mem_ctx, 1U, false, false);
+         const uint32_t *words = pco_shader_binary_data(fsh);
+         const unsigned count = pco_shader_binary_size(fsh) / sizeof(*words);
+         bool saw_sno_smp = false;
+         for (unsigned w = 0, len; w < count; w += len) {
+            len = pco_volcanic_packet_len(words + w, count - w);
+            struct pco_volcanic_smp dec;
+            if (pco_volcanic_decode_smp(words + w, len, &dec, NULL) && dec.sno)
+               saw_sno_smp = true;
+         }
+         test_check(saw_sno_smp, "2DMS txf_ms emits ISA_SMP.sno");
+         ralloc_free(fb.shader);
+      }
+
+      /* 6. Compute indirect function_temp unroll + UBO-to-sh spans + FMA const/vreg folding. */
+      {
+         nir_builder cb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                         pco_ctx_nir_options(volcanic_ctx),
+                                                         "volcanic_cs_unroll_ubo_sh_fma_opt");
+         cb.shader->info.internal = false;
+         cb.shader->info.workgroup_size[0] = 16U;
+         cb.shader->info.workgroup_size[1] = 16U;
+         cb.shader->info.workgroup_size[2] = 1U;
+
+         nir_variable *arr_var = nir_local_variable_create(
+            cb.impl, glsl_array_type(glsl_float_type(), 8U, 4U), "arr");
+         nir_def *lid = nir_load_local_invocation_index(&cb);
+         nir_def *ubo_idx = nir_vec2(&cb, nir_imm_int(&cb, pco_pack_desc(0U, 0U)),
+                                     nir_imm_int(&cb, 0));
+         nir_def *ubo_v = nir_load_ubo(&cb, 4, 32, ubo_idx, nir_imm_int(&cb, 0),
+                                       .align_mul = 16, .range = 16);
+
+         /* Indirect write then loop-accumulated FMA read over function_temp array. */
+         nir_def *init_idx = nir_iand_imm(&cb, lid, 7U);
+         for (unsigned k = 0U; k < 8U; ++k) {
+            nir_deref_instr *d = nir_build_deref_array_imm(&cb, nir_build_deref_var(&cb, arr_var), k);
+            nir_store_deref(&cb, d, nir_imm_float(&cb, (float)k * 0.25f), 0x1);
+         }
+         nir_deref_instr *dyn_w = nir_build_deref_array(&cb, nir_build_deref_var(&cb, arr_var), init_idx);
+         nir_store_deref(&cb, dyn_w, nir_channel(&cb, ubo_v, 0), 0x1);
+
+         nir_variable *iv = nir_local_variable_create(cb.impl, glsl_uint_type(), "i");
+         nir_variable *accv = nir_local_variable_create(cb.impl, glsl_float_type(), "acc");
+         nir_store_var(&cb, iv, nir_imm_int(&cb, 0), 0x1);
+         nir_store_var(&cb, accv, nir_channel(&cb, ubo_v, 1), 0x1);
+         nir_loop *loop = nir_push_loop(&cb);
+         nir_def *ci = nir_load_var(&cb, iv);
+         nir_break_if(&cb, nir_uge_imm(&cb, ci, 8U));
+         nir_deref_instr *dyn_r = nir_build_deref_array(&cb, nir_build_deref_var(&cb, arr_var), ci);
+         nir_def *elem = nir_load_deref(&cb, dyn_r);
+         nir_def *cur = nir_load_var(&cb, accv);
+         nir_def *next = nir_ffma(&cb, cur, nir_imm_float(&cb, 0.5f),
+                                  nir_fadd(&cb, elem, nir_imm_float(&cb, 1.25f)));
+         nir_store_var(&cb, accv, next, 0x1);
+         nir_store_var(&cb, iv, nir_iadd_imm(&cb, ci, 1), 0x1);
+         nir_pop_loop(&cb, loop);
+
+         nir_def *base = nir_vec2(&cb, nir_imm_int(&cb, 0x200000), nir_imm_int(&cb, 0));
+         nir_def *byte_off = nir_u2u64(&cb, nir_imul_imm(&cb, lid, 4U));
+         nir_def *addr = nir_unpack_64_2x32(&cb, nir_iadd(&cb, nir_pack_64_2x32(&cb, base), byte_off));
+         nir_store_global_2x32(&cb, nir_load_var(&cb, accv), addr, .write_mask = 0x1, .align_mul = 4);
+
+         pco_binding_data binds[1] = {
+            [0] = { .buffer_offset_is_zero = true, .used = true },
+         };
+         pco_data cdata = { 0 };
+         cdata.common.desc_sets[0].used = true;
+         cdata.common.desc_sets[0].binding_count = 1U;
+         cdata.common.desc_sets[0].bindings = binds;
+         pco_preprocess_nir(volcanic_ctx, cb.shader, &cdata);
+         pco_lower_nir(volcanic_ctx, cb.shader, &cdata);
+         pco_postprocess_nir(volcanic_ctx, cb.shader, &cdata);
+         pco_data lowered = cdata;
+         init_compute_pco_data(&cdata, cb.shader);
+         cdata.volcanic = lowered.volcanic;
+         cdata.common.desc_sets[0].used = true;
+         cdata.common.desc_sets[0].binding_count = 1U;
+         cdata.common.desc_sets[0].bindings = binds;
+         cdata.cs.workgroup_size[0] = 16U;
+         cdata.cs.workgroup_size[1] = 16U;
+         cdata.cs.workgroup_size[2] = 1U;
+         cdata.common.shareds = MAX2(cdata.common.shareds, 16U);
+         cdata.cs.ubo_sh_spans[0] = (pco_ubo_sh_span){
+            .set = 0U,
+            .binding = 0U,
+            .ubo_dword_offset = 0U,
+            .dword_count = 4U,
+            .sh_start = cdata.common.shareds,
+         };
+         cdata.cs.ubo_sh_span_count = 1U;
+         cdata.common.shareds += 4U;
+
+         pco_shader *csh = pco_trans_nir(volcanic_ctx, cb.shader, &cdata, mem_ctx);
+         test_check(csh != NULL, "volcanic_cs_unroll_ubo_sh_fma_opt trans_nir");
+         pco_process_ir(volcanic_ctx, csh);
+         pco_encode_ir(volcanic_ctx, csh);
+         test_check(pco_shader_encode_status(csh) == PCO_ENCODE_STATUS_OK,
+                    "volcanic_cs_unroll_ubo_sh_fma_opt encode OK");
+         test_check(pco_shader_data(csh)->common.scratch == 0U &&
+                    !pco_shader_data(csh)->common.spilled_temps,
+                    "indirect function_temp loop unrolls with zero scratch/spill");
+         bool saw_dma_ld = false;
+         validate_volcanic_binary_stream(pco_shader_binary_data(csh),
+                                         pco_shader_binary_size(csh) / sizeof(uint32_t),
+                                         NULL, &saw_dma_ld, NULL, NULL, NULL);
+         test_check(!saw_dma_ld, "UBO-to-sh span lowers load_ubo without DMA.LD");
+         ralloc_free(cb.shader);
+      }
+
+      /* 7. Compute shared atomic + redundant SCOPE_NONE barrier compiles on CSF4. */
+      {
+         struct pvr_device_info dev70;
+         test_check(pvr_device_info_init(&dev70, PVR_BVNC_PACK(70, 3, 2448, 1042)) == 0,
+                    "init dev70 for CSF4 barrier test");
+         pco_ctx *ctx70 = pco_ctx_create(&dev70, &runtime_info, mem_ctx);
+         nir_builder cb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                         pco_ctx_nir_options(ctx70),
+                                                         "volcanic_cs_csf4_barrier_atomic");
+         cb.shader->info.internal = false;
+         cb.shader->info.workgroup_size[0] = 16U;
+         cb.shader->info.workgroup_size[1] = 16U;
+         cb.shader->info.workgroup_size[2] = 1U;
+         nir_variable *shv = nir_variable_create(cb.shader, nir_var_mem_shared,
+                                                 glsl_uint_type(), "acc");
+         cb.shader->info.shared_size = 4U;
+         nir_def *lid = nir_load_local_invocation_index(&cb);
+         nir_deref_instr *sd = nir_build_deref_var(&cb, shv);
+         nir_def *prev = nir_deref_atomic(&cb, 32, &sd->def, lid,
+                                          .atomic_op = nir_atomic_op_iadd);
+         nir_barrier(&cb, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_NONE);
+         nir_barrier(&cb, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+         nir_def *rval = nir_load_deref(&cb, sd);
+         nir_def *base = nir_vec2(&cb, nir_imm_int(&cb, 0x300000), nir_imm_int(&cb, 0));
+         nir_def *addr = nir_unpack_64_2x32(&cb, nir_iadd(&cb, nir_pack_64_2x32(&cb, base),
+                                                          nir_u2u64(&cb, nir_imul_imm(&cb, lid, 4U))));
+         nir_store_global_2x32(&cb, nir_iadd(&cb, prev, rval), addr, .write_mask = 0x1, .align_mul = 4);
+
+         pco_data cdata = { .cs.global_shmem = true };
+         pco_shader *csh = compile_compute_end_to_end(ctx70, cb.shader, &cdata, mem_ctx);
+         test_check(pco_shader_encode_status(csh) == PCO_ENCODE_STATUS_OK &&
+                    pco_shader_binary_size(csh) > 0U,
+                    "CSF4 atomic+barrier encode OK");
+         ralloc_free(cb.shader);
+      }
+
+      /* 8. Parallel MBYP2 swap (r0, r1 = r1, r0) must stage through scratch. */
+      {
+         nir_builder pb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                         pco_ctx_nir_options(volcanic_ctx),
+                                                         "volcanic_mbyp2_swap");
+         pb.shader->info.internal = false;
+         pco_shader *psh = pco_shader_create(volcanic_ctx, pb.shader, mem_ctx);
+         util_dynarray_init(&psh->binary, psh);
+         psh->data.common.temps = 2U;
+         pco_func *pf = pco_func_create(psh, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+         pco_block *pb_blk = pco_block_create(pf);
+         pb_blk->cf_node.parent = &pf->cf_node;
+         list_addtail(&pb_blk->cf_node.link, &pf->body);
+         pco_builder pbb = pco_builder_create(pf, pco_cursor_after_block(pb_blk));
+         pco_instr *swap = pco_mbyp2(&pbb,
+                                     pco_ref_hwreg(0, PCO_REG_CLASS_TEMP),
+                                     pco_ref_hwreg(1, PCO_REG_CLASS_TEMP),
+                                     pco_ref_hwreg(1, PCO_REG_CLASS_TEMP),
+                                     pco_ref_hwreg(0, PCO_REG_CLASS_TEMP));
+         swap->live_temps = 2U;
+         pco_nop(&pbb, .end = true);
+
+         test_check(pco_encode_volcanic_shader(volcanic_ctx, psh),
+                    "MBYP2 parallel swap encodes cleanly");
+         test_check(psh->data.common.temps >= 3U,
+                    "MBYP2 parallel swap allocates scratch TEMP >= 3");
+         unsigned sw_insts = 0U;
+         validate_volcanic_binary_stream(psh->binary.data,
+                                         psh->binary.size / sizeof(uint32_t),
+                                         &sw_insts, NULL, NULL, NULL, NULL);
+         test_check(sw_insts >= 4U,
+                    "MBYP2 parallel swap emits 3 copies + NOP.END");
+         ralloc_free(pb.shader);
       }
 
       ralloc_free(mem_ctx);

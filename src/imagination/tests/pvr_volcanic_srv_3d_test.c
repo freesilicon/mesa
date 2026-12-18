@@ -1524,8 +1524,14 @@ static void test_unquiesced_and_negative_paths(void)
    assert(pvr_device_info_init(&dev70, PVR_BVNC_PACK(70, 3, 2448, 1042)) == 0);
    struct pvr_volcanic_rt_meta meta;
    pvr_volcanic_srv_init_rt_meta(&rt_ci, &dev70, &meta);
-   assert(meta.te_aa != 0U);
+   assert(meta.te_aa == BITFIELD_BIT(2U));
    assert(meta.multisample_ctl != 0x88ULL);
+
+   struct pvr_winsys_rt_dataset_create_info rt_ci_2x = rt_ci;
+   rt_ci_2x.samples = 2U;
+   struct pvr_volcanic_rt_meta meta_2x;
+   pvr_volcanic_srv_init_rt_meta(&rt_ci_2x, &dev70, &meta_2x);
+   assert(meta_2x.te_aa == 0U);
 
    struct pvr_winsys_render_submit_info bad_si = {
       .rt_data_idx = 0U,
