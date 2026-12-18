@@ -14238,6 +14238,7 @@ int main(void)
       bool saw_olchk = false;
       bool saw_dma_st = false;
       bool saw_dma_idf = false;
+      unsigned dma_st_folded = 0U;
       for (unsigned pos = 0U, len = 0U; pos < count; pos += len) {
          len = pco_volcanic_packet_len(words + pos, count - pos);
          test_check(len > 0U && pos + len <= count,
@@ -14248,14 +14249,109 @@ int main(void)
             if (ctrl.op == PCO_VOLCANIC_CTRL_OLCHK)
                saw_olchk = true;
          } else if (pco_volcanic_decode_dma(words + pos, len, &dma, NULL)) {
-            if (dma.op == PCO_VOLCANIC_DMA_ST && dma.cc == PCO_VOLCANIC_CC_P0)
+            if (dma.op == PCO_VOLCANIC_DMA_ST && dma.cc == PCO_VOLCANIC_CC_P0) {
                saw_dma_st = true;
-            else if (dma.op == PCO_VOLCANIC_DMA_IDF && dma.cc == PCO_VOLCANIC_CC_P0)
+               test_check(!dma.cache_bypass && !dma.cache_coherent,
+                          "volcanic_fs_mrt_tile_buffer_store cached write-back DMA.ST");
+               if (dma.addr_base.bank == PCO_VOLCANIC_BANK_SH)
+                  dma_st_folded++;
+            } else if (dma.op == PCO_VOLCANIC_DMA_IDF && dma.cc == PCO_VOLCANIC_CC_P0) {
                saw_dma_idf = true;
+            }
          }
       }
-      test_check(saw_olchk && saw_dma_st && saw_dma_idf,
-                 "volcanic_fs_mrt_tile_buffer_store emitted OLCHK + DMA.ST + DMA.IDF");
+      test_check(saw_olchk && saw_dma_st && !saw_dma_idf && dma_st_folded == 2U,
+                 "volcanic_fs_mrt_tile_buffer_store emitted cached folded DMA.ST without DMA.IDF");
+
+      unsigned savmsk_ss = 0U;
+      pco_foreach_func_in_shader (fn, shader) {
+         pco_foreach_instr_in_func (ins, fn) {
+            if (ins->op == PCO_OP_SAVMSK)
+               savmsk_ss++;
+         }
+      }
+      test_check(savmsk_ss == 2U,
+                 "volcanic_fs_mrt_tile_buffer_store 1x MSAA skips ICM savmsk");
+
+      ralloc_free(mem_ctx);
+      ralloc_free(b.shader);
+   }
+
+   /* Verify MSAA (samples > 1) keeps dynamic VM/ICM coverage selection on tile DMA.ST. */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_nir_options(),
+                                                     "volcanic_fs_mrt_tile_buffer_msaa");
+
+      nir_variable *out0 =
+         nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "out0");
+      out0->data.location = FRAG_RESULT_DATA0;
+      nir_variable *out1 =
+         nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "out1");
+      out1->data.location = FRAG_RESULT_DATA1;
+
+      nir_store_var(&b, out0, nir_imm_vec4(&b, 1.0f, 0.25f, 0.5f, 1.0f), 0xf);
+      nir_store_var(&b, out1, nir_imm_vec4(&b, 0.1f, 0.2f, 0.3f, 0.4f), 0xf);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 4U;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R16G16B16A16_FLOAT;
+      data.fs.output_formats[FRAG_RESULT_DATA1] = PIPE_FORMAT_R16G16B16A16_FLOAT;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R16G16B16A16_FLOAT;
+      data.fs.blend_opts.rt[0].colormask = 0xfU;
+      data.fs.blend_opts.rt[1].format = PIPE_FORMAT_R16G16B16A16_FLOAT;
+      data.fs.blend_opts.rt[1].colormask = 0xfU;
+
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 2U };
+      data.fs.outputs[FRAG_RESULT_DATA1] = (pco_range){ .start = 0U, .count = 2U };
+      data.fs.output_tile_buffers = BITFIELD_BIT(1);
+      data.fs.num_tile_buffers = 1U;
+      data.fs.tile_buffers = (pco_range){ .start = 4U, .count = 2U, .stride = 2U };
+      data.common.shareds = 6U;
+
+      pco_shader *shader = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(shader != NULL, "volcanic_fs_mrt_tile_buffer_msaa trans_nir");
+      pco_process_ir(volcanic_ctx, shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK &&
+                 pco_shader_binary_size(shader) > 0U,
+                 "volcanic_fs_mrt_tile_buffer_msaa encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned dma_st_msaa = 0U;
+      bool saw_idf_msaa = false;
+      for (unsigned pos = 0U, len = 0U; pos < count; pos += len) {
+         len = pco_volcanic_packet_len(words + pos, count - pos);
+         struct pco_volcanic_dma dma;
+         if (pco_volcanic_decode_dma(words + pos, len, &dma, NULL)) {
+            if (dma.op == PCO_VOLCANIC_DMA_ST && dma.cc == PCO_VOLCANIC_CC_P0) {
+               test_check(!dma.cache_bypass && !dma.cache_coherent &&
+                          dma.addr_base.bank == PCO_VOLCANIC_BANK_SH,
+                          "volcanic_fs_mrt_tile_buffer_msaa folded cached DMA.ST");
+               dma_st_msaa++;
+            } else if (dma.op == PCO_VOLCANIC_DMA_IDF && dma.cc == PCO_VOLCANIC_CC_P0) {
+               saw_idf_msaa = true;
+            }
+         }
+      }
+      unsigned savmsk_msaa = 0U;
+      pco_foreach_func_in_shader (fn, shader) {
+         pco_foreach_instr_in_func (ins, fn) {
+            if (ins->op == PCO_OP_SAVMSK)
+               savmsk_msaa++;
+         }
+      }
+      test_check(dma_st_msaa == 2U && !saw_idf_msaa && savmsk_msaa == 4U,
+                 "volcanic_fs_mrt_tile_buffer_msaa keeps VM+ICM savmsk");
 
       ralloc_free(mem_ctx);
       ralloc_free(b.shader);

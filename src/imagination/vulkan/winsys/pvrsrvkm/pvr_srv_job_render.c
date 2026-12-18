@@ -1348,7 +1348,7 @@ static struct pvr_volcanic_cmd_3d_common pvr_volcanic_compute_cmd_3d_common(
       .msaa_mode = parsed->isp_aa
                       ? (parsed->isp_aa & 0x3U)
                       : MIN2(util_logbase2(MAX2(meta->samples, 1U)), 3U),
-      .isp_ctl = parsed->isp_ctl ? (parsed->isp_ctl | 0x40U) : 0U,
+      .isp_ctl = parsed->isp_ctl,
       .flags = pvr_volcanic_frag_flags(state),
    };
 

@@ -1289,7 +1289,7 @@ static void run_submit_scenario(uint32_t ddk_major,
       assert(c3d->cmd_shared.frame_num == 7U);
       assert(c3d->isp_xtp_pipe_enable == PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK);
       assert((c3d->isp_xtp_pipe_enable & 1U) == 0U);
-      assert(c3d->isp_ctl == (0x10U | 0x40U));
+      assert(c3d->isp_ctl == 0x10U);
       assert(c3d->pm_region_slot_base == 0x10500000ULL);
       assert(c3d->isp_scissor_base == 0x11200000ULL);
       assert(c3d->isp_dbias_base == 0x11210000ULL);
@@ -1318,8 +1318,8 @@ static void run_submit_scenario(uint32_t ddk_major,
       assert(c3d->cmd_shared.frame_num == 7U);
       assert(c3d->isp_xtp_pipe_enable[0] == PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK);
       assert(c3d->isp_xtp_pipe_enable[1] == PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK);
-      assert(c3d->isp_ctl[0] == (0x10U | 0x40U));
-      assert(c3d->isp_ctl[1] == (0x10U | 0x40U));
+      assert(c3d->isp_ctl[0] == 0x10U);
+      assert(c3d->isp_ctl[1] == 0x10U);
       assert(c3d->pm_region_slot_base == 0x10500000ULL);
       assert(c3d->isp_scissor_base == 0x11200000ULL);
       assert(c3d->isp_dbias_base[0] == 0x11210000ULL);

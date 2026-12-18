@@ -5400,6 +5400,7 @@ struct pvr_volcanic_eot_rt {
    uint32_t pout_offset;
    bool in_tile_buffer;
    uint8_t tile_buffer_idx;
+   uint8_t dwords;
    uint64_t tile_buffer_addr;
 };
 
@@ -5548,9 +5549,20 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(
          /* On Volcanic 32x32 tiles, a single EOT task drains the full tile
           * across 512-dword (2048B) slabs via 2D DMA.LD elem_count + stride_src=0
           * (2048B), loading o0..o(out_regs-1) into POUT without per-burst index regs.
+          * Bound out_regs to the registers actually consumed in this tile buffer.
           */
+         uint32_t tb_regs = 0U;
+         for (uint32_t k = rt; k < rt_count; k++) {
+            if (rts[k].in_tile_buffer &&
+                rts[k].tile_buffer_idx == rts[rt].tile_buffer_idx) {
+               tb_regs = MAX2(tb_regs,
+                              rts[k].pout_offset + MAX2((uint32_t)rts[k].dwords, 1U));
+            }
+         }
+         if (tb_regs == 0U)
+            tb_regs = tile_buffer_regs;
          const uint32_t out_regs =
-            (tile_buffer_regs > 4U) ? 8U : ((tile_buffer_regs > 2U) ? 4U : 2U);
+            (tb_regs > 4U) ? 8U : ((tb_regs > 2U) ? 4U : 2U);
          const uint32_t tile_x = PVR_GET_FEATURE_VALUE(dev_info, tile_size_x, 32U);
          const uint32_t tile_y = PVR_GET_FEATURE_VALUE(dev_info, tile_size_y, 32U);
          uint32_t data_size = tile_x * tile_y * out_regs;
@@ -5569,8 +5581,8 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(
             .sf = 1U,
             .fence_set = 1U,
             .fence_wait = 0U,
-            .cache_bypass = true,
-            .cache_coherent = true,
+            .cache_bypass = false,
+            .cache_coherent = false,
             .data = pco_vreg_none(),
             .index = pco_vreg_none(),
             .addr_base = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
@@ -6023,6 +6035,8 @@ pvr_volcanic_emit_bgnd_tile_store(uint32_t tb_sh_start,
                                   uint8_t tile_buffer_idx,
                                   uint8_t tile_offset_dw,
                                   uint8_t src_temp_reg,
+                                  uint8_t off_temp_reg,
+                                  uint8_t addr_fw,
                                   uint32_t *out,
                                   unsigned out_cap,
                                   uint32_t *n)
@@ -6034,15 +6048,16 @@ pvr_volcanic_emit_bgnd_tile_store(uint32_t tb_sh_start,
                             : (PCO_VOLCANIC_SR_TILE_ST4 + tile_offset_dw - 4U);
    const uint16_t addr_sh = (uint16_t)(tb_sh_start + (uint32_t)tile_buffer_idx * 2U);
 
-   /* r5 = sr(TILE_ST*), sf=W0. */
+   /* r_off = sr(TILE_ST*), sf=W0 (waits on addr_fw if reusing r_off from prior DMA.ST). */
    len = pco_volcanic_encode_bit(&(struct pco_volcanic_bit){
       .cc = PCO_VOLCANIC_CC_ALWAYS,
       .sf = PCO_VOLCANIC_SF_0,
+      .fence_wait = addr_fw,
       .mask_en = false,
       .tst_op0 = 2U,
       .src_sel = 2U,
       .lut = 0xccccU,
-      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 5U),
+      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, off_temp_reg),
       .dst1 = pco_vreg_none(),
       .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
       .src1 = pco_vreg(PCO_VOLCANIC_BANK_SR, sr_st),
@@ -6052,171 +6067,28 @@ pvr_volcanic_emit_bgnd_tile_store(uint32_t tb_sh_start,
    if (!pvr_volcanic_usc_append(out, out_cap, n, w, len))
       return false;
 
-   /* Compute 64-bit destination address r6:r7 = sh[addr_sh..+1] + r5. */
-   len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-      .op = PCO_VOLCANIC_CTRL_NOP,
-      .fence_wait = 1U,
-   }, w);
-   if (!pvr_volcanic_usc_append(out, out_cap, n, w, len))
-      return false;
-
-   /* r6 = sh[addr_sh] + r5, sf=W0. */
-   len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
-      .op = PCO_VOLCANIC_INT_TEST_NONE,
-      .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-      .cc = PCO_VOLCANIC_CC_ALWAYS,
-      .sf = PCO_VOLCANIC_SF_0,
-      .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
-      .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .dest_mask = true,
-      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 6U),
-      .dst1 = pco_vreg_none(),
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SH, addr_sh),
-      .src1 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 5U),
-      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-      .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
-      .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
-   }, w);
-   if (!pvr_volcanic_usc_append(out, out_cap, n, w, len))
-      return false;
-
-   /* p0 = (r6 < sh[addr_sh]), fw=W0 (1), sf=W1. */
-   len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
-      .op = PCO_VOLCANIC_INT_TEST_LT,
-      .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-      .cc = PCO_VOLCANIC_CC_ALWAYS,
-      .sf = PCO_VOLCANIC_SF_ALT,
-      .fence_wait = 1U,
-      .res_fmt = PCO_VOLCANIC_INT_ALU_MOV_TEST,
-      .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .dest_mask = false,
-      .pred_out_en = true,
-      .dst0 = pco_vreg_none(),
-      .dst1 = pco_vreg_none(),
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 6U),
-      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SH, addr_sh),
-      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-      .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
-      .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
-   }, w);
-   if (!pvr_volcanic_usc_append(out, out_cap, n, w, len))
-      return false;
-
-   /* r7 = sh[addr_sh + 1] + 0, sf=W0. */
-   len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
-      .op = PCO_VOLCANIC_INT_TEST_NONE,
-      .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-      .cc = PCO_VOLCANIC_CC_ALWAYS,
-      .sf = PCO_VOLCANIC_SF_0,
-      .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
-      .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .dest_mask = true,
-      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 7U),
-      .dst1 = pco_vreg_none(),
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SH, (uint16_t)(addr_sh + 1U)),
-      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-      .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
-      .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
-   }, w);
-   if (!pvr_volcanic_usc_append(out, out_cap, n, w, len))
-      return false;
-
-   /* Drain W0|W1 before conditional carry increment on r7. */
-   len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-      .op = PCO_VOLCANIC_CTRL_NOP,
-      .fence_wait = 3U,
-   }, w);
-   if (!pvr_volcanic_usc_append(out, out_cap, n, w, len))
-      return false;
-
-   /* if (p0) r7 += 1, sf=W0. */
-   len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
-      .op = PCO_VOLCANIC_INT_TEST_NONE,
-      .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
-      .cc = PCO_VOLCANIC_CC_P0,
-      .sf = PCO_VOLCANIC_SF_0,
-      .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
-      .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .dest_mask = true,
-      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 7U),
-      .dst1 = pco_vreg_none(),
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 7U),
-      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 33U),
-      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
-      .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
-      .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
-      .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
-   }, w);
-   if (!pvr_volcanic_usc_append(out, out_cap, n, w, len))
-      return false;
-
-   /* Wait W0 (r7 carry increment + src_temp_reg) before DMA.ST. */
-   len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-      .op = PCO_VOLCANIC_CTRL_NOP,
-      .fence_wait = 1U,
-   }, w);
-   if (!pvr_volcanic_usc_append(out, out_cap, n, w, len))
-      return false;
-
-   /* DMA.ST cc=EXEC_MASK, sf=5 (W1), fw=0, 64-bit TEMP addr_base r6:r7. */
+   /* Cached write-back DMA.ST via hardware SH base + TEMP offset:
+    * cc=EXEC_MASK, sf=5 (W1), fw=1 (W0: src_temp_reg + off_temp_reg).
+    */
    len = pco_volcanic_encode_dma(&(struct pco_volcanic_dma){
       .op = PCO_VOLCANIC_DMA_ST,
       .cc = PCO_VOLCANIC_CC_EXEC_MASK,
       .sf = 5U,
       .fence_set = 0U,
-      .fence_wait = 0U,
-      .cache_bypass = true,
-      .cache_coherent = true,
+      .fence_wait = 1U,
+      .cache_bypass = false,
+      .cache_coherent = false,
       .data = pco_vreg(PCO_VOLCANIC_BANK_TEMP, src_temp_reg),
       .index = pco_vreg_none(),
-      .addr_base = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 6U),
-      .addr_off = pco_vreg_none(),
+      .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, addr_sh),
+      .addr_off = pco_vreg(PCO_VOLCANIC_BANK_TEMP, off_temp_reg),
       .dst = pco_vreg_none(),
       .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
       .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 4U),
       .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
       .aux_state = pco_vreg_none(),
    }, w);
-   if (!pvr_volcanic_usc_append(out, out_cap, n, w, len))
-      return false;
-
-   /* DMA.IDF cc=EXEC_MASK, sf=1 (D0), fset=1, fw=2 (W1: store wait-fence). */
-   len = pco_volcanic_encode_dma(&(struct pco_volcanic_dma){
-      .op = PCO_VOLCANIC_DMA_IDF,
-      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
-      .sf = 1U,
-      .fence_set = 1U,
-      .fence_wait = 2U,
-      .cache_bypass = true,
-      .cache_coherent = true,
-      .data = pco_vreg_none(),
-      .index = pco_vreg_none(),
-      .addr_base = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 6U),
-      .addr_off = pco_vreg_none(),
-      .dst = pco_vreg_none(),
-      .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U),
-      .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
-      .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
-      .aux_state = pco_vreg_none(),
-   }, w);
-   if (!pvr_volcanic_usc_append(out, out_cap, n, w, len))
-      return false;
-
-   /* Drain IDF D0 fence. */
-   static const uint32_t d0_nop[2] = { 0x0000029cU, 0x80040000U };
-   return pvr_volcanic_usc_append(out, out_cap, n, d0_nop, 2U);
+   return pvr_volcanic_usc_append(out, out_cap, n, w, len);
 }
 
 static bool
@@ -6249,6 +6121,26 @@ pvr_volcanic_emit_bgnd_psb_wr(uint8_t src_temp_reg,
       return false;
 
    return is_last || pvr_volcanic_usc_append(out, out_cap, n, d0_nop, 2U);
+}
+
+static bool
+pvr_volcanic_emit_bgnd_w1_drain(uint32_t *tb_w1_slot_mask,
+                                uint32_t *tb_w1_bank_mask,
+                                uint32_t *out,
+                                unsigned out_cap,
+                                uint32_t *n)
+{
+   /* Drain tile-buffer DMA.ST Wait-Fence W1 before reusing slots/banks or POUT. */
+   uint32_t w[4];
+   const unsigned len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+      .op = PCO_VOLCANIC_CTRL_NOP,
+      .fence_wait = 2U,
+   }, w);
+   if (!pvr_volcanic_usc_append(out, out_cap, n, w, len))
+      return false;
+   *tb_w1_slot_mask = 0U;
+   *tb_w1_bank_mask = 0U;
+   return true;
 }
 
 static uint32_t
@@ -6286,15 +6178,48 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
    if (!pvr_volcanic_usc_append(out, out_cap, &n, &olchk_word, 1U))
       return 0U;
 
-   /* Emit tile-buffer writes before on-chip PSB_WRs so PSB_WR end_flag stays last. */
+   /* Emit tile-buffer writes before on-chip PSB_WRs so PSB_WR end_flag stays last.
+    * r0 holds coord_pack across both passes once packed; r4..r7 (bank 0) and
+    * r12..r15 (bank 1) ping-pong raw SMP/clear data and packed non-raw LOAD data;
+    * r8..r11 and r16..r19 hold TILE_ST offsets in an 8-way ring (each
+    * tile_buffer plane has a planar 4 KiB stride).
+    */
+   bool coord_packed = false;
+   uint32_t tb_w1_slot_mask = 0U;
+   uint32_t tb_w1_bank_mask = 0U;
+   unsigned tb_ring = 0U;
+   unsigned raw_bank = 0U;
+
    for (unsigned pass = 0U; pass < 2U; pass++) {
       const bool want_tb = (pass == 0U);
+      if (pass == 1U && (tb_w1_slot_mask != 0U || tb_w1_bank_mask != 0U)) {
+         if (!pvr_volcanic_emit_bgnd_w1_drain(&tb_w1_slot_mask, &tb_w1_bank_mask,
+                                              out, out_cap, &n))
+            return 0U;
+      }
       for (unsigned r = 0U; r < rt_count; r++) {
          const struct pvr_volcanic_bgnd_mrt_rt *rt = &rts[r];
          if (rt->in_tile_buffer != want_tb)
             continue;
          if (rt->is_clear) {
             for (unsigned i = 0U; i < rt->clear_word_count; i++) {
+               unsigned slot = 0U;
+               unsigned bank = 0U;
+               if (rt->in_tile_buffer) {
+                  slot = tb_ring & 7U;
+                  bank = slot >> 2;
+                  if ((tb_w1_slot_mask & BITFIELD_BIT(slot)) ||
+                      (tb_w1_bank_mask & BITFIELD_BIT(bank))) {
+                     if (!pvr_volcanic_emit_bgnd_w1_drain(&tb_w1_slot_mask,
+                                                          &tb_w1_bank_mask,
+                                                          out, out_cap, &n))
+                        return 0U;
+                  }
+               }
+               const uint8_t data_reg = rt->in_tile_buffer
+                  ? (uint8_t)((bank ? 12U : 4U) + (slot & 3U))
+                  : 1U;
+               const uint8_t off_reg = (uint8_t)((slot < 4U) ? (8U + slot) : (16U + (slot & 3U)));
                len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
                   .op = PCO_VOLCANIC_CTRL_LIMM,
                   .bcc = 1U,
@@ -6310,10 +6235,11 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
                   .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
                   .cc = PCO_VOLCANIC_CC_ALWAYS,
                   .sf = PCO_VOLCANIC_SF_0,
+                  .fence_wait = 0U,
                   .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
                   .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
                   .dest_mask = true,
-                  .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, rt->in_tile_buffer ? 4U : 0U),
+                  .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, data_reg),
                   .dst1 = pco_vreg_none(),
                   .src0 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0U),
                   .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
@@ -6328,23 +6254,17 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
                   return 0U;
 
                if (rt->in_tile_buffer) {
-                  /* Wait W0 from INT r4 before BIT_LUT16 reuses W0 for sr(TILE_ST). */
-                  len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
-                     .op = PCO_VOLCANIC_CTRL_NOP,
-                     .fence_wait = 1U,
-                  }, w);
-                  if (!pvr_volcanic_usc_append(out, out_cap, &n, w, len))
-                     return 0U;
-
                   if (!pvr_volcanic_emit_bgnd_tile_store(
-                         tb_sh_start, rt->tile_buffer_idx, rt->tile_offset_dw + i, 4U,
-                         out, out_cap, &n))
+                         tb_sh_start, rt->tile_buffer_idx, rt->tile_offset_dw + i,
+                         data_reg, off_reg, 0U, out, out_cap, &n))
                      return 0U;
+                  tb_w1_slot_mask |= BITFIELD_BIT(slot);
+                  tb_ring++;
                } else {
                   const bool is_last_psb = (++psb_emitted == psb_writes);
                   const bool is_last = (emitted + 1U == total_writes);
                   if (!pvr_volcanic_emit_bgnd_psb_wr(
-                         0U, rt->pout_offset + i, 1U, is_last_psb, is_last,
+                         data_reg, rt->pout_offset + i, 1U, is_last_psb, is_last,
                          out, out_cap, &n))
                      return 0U;
                }
@@ -6353,10 +6273,27 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
             continue;
          }
 
-         /* Pack screen-space pixel coordinates (sr27=x, sr29=y) into r0 (sf=W0). */
-         if (!pvr_volcanic_usc_append(out, out_cap, &n, coord_pack, 2U))
-            return 0U;
+         unsigned smp_bank = 0U;
+         if (rt->in_tile_buffer && rt->load_raw) {
+            smp_bank = raw_bank;
+            raw_bank ^= 1U;
+         }
+         if (rt->in_tile_buffer && (tb_w1_bank_mask & BITFIELD_BIT(smp_bank))) {
+            /* Drain W1 before SMP overwrites this data bank. */
+            if (!pvr_volcanic_emit_bgnd_w1_drain(&tb_w1_slot_mask,
+                                                 &tb_w1_bank_mask,
+                                                 out, out_cap, &n))
+               return 0U;
+         }
 
+         if (!coord_packed) {
+            /* Pack screen-space pixel coordinates (sr27=x, sr29=y) into r0 (sf=W0). */
+            if (!pvr_volcanic_usc_append(out, out_cap, &n, coord_pack, 2U))
+               return 0U;
+            coord_packed = true;
+         }
+
+         const uint8_t smp_dst = smp_bank ? 12U : 4U;
          len = pco_volcanic_encode_smp(&(struct pco_volcanic_smp){
             .cc = PCO_VOLCANIC_CC_EXEC_MASK,
             .sf = PCO_VOLCANIC_SF_1,
@@ -6370,7 +6307,7 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
             .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
             .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
             .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
-            .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+            .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, smp_dst),
             .lod = pco_vreg(PCO_VOLCANIC_BANK_SH, lod_sh_reg),
             .img_off = {
                (rt->load_tex_slot >> 0) & 1U,
@@ -6379,15 +6316,27 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
                (rt->load_tex_slot >> 3) & 1U,
             },
          }, w);
-         if (len != 3U || !pvr_volcanic_usc_append(out, out_cap, &n, w, len))
-            return 0U;
-
-         /* Drain SMP Desched-Fence D0 before reading r0..r3. */
-         if (!pvr_volcanic_usc_append(out, out_cap, &n, d0_nop, 2U))
+         if (len != 3U || !pvr_volcanic_usc_append(out, out_cap, &n, w, len) ||
+             !pvr_volcanic_usc_append(out, out_cap, &n, d0_nop, 2U))
             return 0U;
 
          for (unsigned i = 0U; i < rt->load_outputs; i++) {
+            unsigned slot = 0U;
+            uint8_t off_reg = 8U;
+            if (rt->in_tile_buffer) {
+               slot = tb_ring & 7U;
+               off_reg = (uint8_t)((slot < 4U) ? (8U + slot) : (16U + (slot & 3U)));
+               if ((tb_w1_slot_mask & BITFIELD_BIT(slot)) ||
+                   (!rt->load_raw && (tb_w1_bank_mask & BITFIELD_BIT(1U)))) {
+                  if (!pvr_volcanic_emit_bgnd_w1_drain(&tb_w1_slot_mask,
+                                                       &tb_w1_bank_mask,
+                                                       out, out_cap, &n))
+                     return 0U;
+               }
+            }
+
             if (!rt->load_raw) {
+               const uint8_t pck_dst = rt->in_tile_buffer ? (uint8_t)(12U + (slot & 3U)) : 12U;
                len = pco_volcanic_encode_mov(&(struct pco_volcanic_mov){
                   .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
                   .cc = PCO_VOLCANIC_CC_EXEC_MASK,
@@ -6395,8 +6344,8 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
                   .fence_set = 1U,
                   .fence_wait = 0U,
                   .elem_size = 0U,
-                  .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4U),
-                  .src = pco_vreg(PCO_VOLCANIC_BANK_TEMP, i * rt->load_channels),
+                  .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, pck_dst),
+                  .src = pco_vreg(PCO_VOLCANIC_BANK_TEMP, smp_dst + i * rt->load_channels),
                   .bst_len = pco_vreg_none(),
                   .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U),
                   .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, rt->load_pck_idx_addr),
@@ -6408,21 +6357,36 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
             }
 
             if (rt->in_tile_buffer) {
+               const uint8_t st_src =
+                  (uint8_t)(rt->load_raw ? (smp_dst + i) : (12U + (slot & 3U)));
                if (!pvr_volcanic_emit_bgnd_tile_store(
                       tb_sh_start, rt->tile_buffer_idx, rt->tile_offset_dw + i,
-                      (uint8_t)(rt->load_raw ? i : 4U), out, out_cap, &n))
+                      st_src, off_reg, 0U, out, out_cap, &n))
                   return 0U;
+               tb_w1_slot_mask |= BITFIELD_BIT(slot);
+               if (rt->load_raw)
+                  tb_w1_bank_mask |= BITFIELD_BIT(smp_bank);
+               else if ((slot & 3U) == 3U)
+                  tb_w1_bank_mask |= BITFIELD_BIT(1U);
+               tb_ring++;
             } else {
                const bool is_last_psb = (++psb_emitted == psb_writes);
                const bool is_last = (emitted + 1U == total_writes);
                if (!pvr_volcanic_emit_bgnd_psb_wr(
-                      (uint8_t)(rt->load_raw ? i : 4U), rt->pout_offset + i,
-                      0U, is_last_psb, is_last, out, out_cap, &n))
+                      (uint8_t)(rt->load_raw ? (smp_dst + i) : 12U),
+                      rt->pout_offset + i, 0U, is_last_psb, is_last,
+                      out, out_cap, &n))
                   return 0U;
             }
             emitted++;
          }
       }
+   }
+
+   if (tb_w1_slot_mask != 0U || tb_w1_bank_mask != 0U) {
+      if (!pvr_volcanic_emit_bgnd_w1_drain(&tb_w1_slot_mask, &tb_w1_bank_mask,
+                                           out, out_cap, &n))
+         return 0U;
    }
 
    if (!pvr_volcanic_usc_append(out, out_cap, &n, &end_word, 1U) ||
@@ -6441,6 +6405,17 @@ static uint32_t pvr_volcanic_build_bgnd_clear_usc(VkFormat format,
    const unsigned count =
       DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
    return pco_volcanic_build_bgnd_clear_usc(packed, count, out);
+}
+
+static inline uint16_t
+pvr_volcanic_sub_cmd_isp_mode_ctl(const struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   const bool process_empty_tiles =
+      sub_cmd->color_clear_mask != 0U ||
+      sub_cmd->depth_clear ||
+      sub_cmd->stencil_clear ||
+      sub_cmd->has_resolve_attachment;
+   return process_empty_tiles ? 0x7540U : 0x7500U;
 }
 
 static void pvr_volcanic_setup_render_pass_pbe_isp(
@@ -6463,7 +6438,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       pvr_volcanic_calc_tiles_in_flight(sub_cmd->max_fs_shared_dwords,
                                         sub_cmd->pout_dwords,
                                         sub_cmd->samples),
-      0x7540U);
+      pvr_volcanic_sub_cmd_isp_mode_ctl(sub_cmd));
    /* Opt-in G4-A.2 IPP-stall bisect modes (strictly NO-OP when unset). */
    {
       const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(cmd_buffer->device);
@@ -6614,6 +6589,8 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
             .pout_offset = rt_loc->in_tile_buffer ? rt_loc->offset_dw : rt_loc->pout_or_tb,
             .in_tile_buffer = rt_loc->in_tile_buffer,
             .tile_buffer_idx = rt_loc->in_tile_buffer ? rt_loc->pout_or_tb : 0U,
+            .dwords = (uint8_t)DIV_ROUND_UP(
+               pvr_get_pbe_accum_format_size_in_bytes(iview->vk.format), 4U),
             .tile_buffer_addr = tb_addr,
          };
       }
@@ -7017,7 +6994,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
                   device->heaps.usc_heap->base_addr.addr);
                struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
                const uint32_t bgnd_temps =
-                  (load_count > 0U || tb_count > 0U) ? 8U : 2U;
+                  (load_count > 0U || tb_count > 0U) ? 20U : 2U;
                pvr_volcanic_emit_fragment_pds(&device->pdevice->dev_info,
                                               bgnd_exec_off, bgnd_temps, false,
                                               &bgnd_pds);
@@ -8212,7 +8189,7 @@ static void pvr_volcanic_emit_dce_draw_common(
          pvr_volcanic_calc_tiles_in_flight(sub_cmd->max_fs_shared_dwords,
                                            sub_cmd->pout_dwords,
                                            sub_cmd->samples),
-         0x7540U);
+         pvr_volcanic_sub_cmd_isp_mode_ctl(sub_cmd));
    }
 
    /* 2. Pack and upload Volcanic single-viewport PPP_STATE (22 dw without
