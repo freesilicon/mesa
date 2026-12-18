@@ -8115,6 +8115,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
 
    case PCO_OP_FRCP:
    case PCO_OP_FRSQ:
+   case PCO_OP_FSQRT:
    case PCO_OP_FLOG:
    case PCO_OP_FLOGCN:
    case PCO_OP_FEXP:
@@ -8124,6 +8125,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
       enum pco_volcanic_af32_op aop =
          instr->op == PCO_OP_FRCP ? PCO_VOLCANIC_AF32_FRCP :
          instr->op == PCO_OP_FRSQ ? PCO_VOLCANIC_AF32_FRSQ :
+         instr->op == PCO_OP_FSQRT ? PCO_VOLCANIC_AF32_FSQRT :
          instr->op == PCO_OP_FEXP ? PCO_VOLCANIC_AF32_FEXP :
          instr->op == PCO_OP_FSIN ? PCO_VOLCANIC_AF32_FSIN :
          instr->op == PCO_OP_FCOS ? PCO_VOLCANIC_AF32_FCOS :
