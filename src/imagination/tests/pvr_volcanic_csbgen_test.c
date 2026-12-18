@@ -496,7 +496,7 @@ int main(void)
          &dev70, PVR_DEV_ADDR(UINT64_C(0x210180)), 6U, true, &fpds70);
       assert(fpds70.code_size_dw == 1U && fpds70.code[0] == 0xf4001002U);
       assert(fpds70.data[0] == 0x210180U);
-      assert(fpds70.data[1] == ((1U << 1) | (3U << 3))); /* sample_rate<<33 | temps_2reg<<35 */
+      assert(fpds70.data[1] == ((2U << 1) | (3U << 3))); /* DOUTU_SAMPLE_RATE_FULL<<33 | temps_2reg<<35 */
       assert(fpds70.data[2] == 0U);
 
       struct pvr_volcanic_compute_pds_prog epds70 = { 0 };

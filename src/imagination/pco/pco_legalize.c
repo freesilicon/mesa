@@ -86,6 +86,23 @@ static void insert_mov_ref(pco_instr *instr, pco_ref *ref, bool needs_s124)
    *ref = new_ref;
 }
 
+static bool is_commutable_s0_s1_op(enum pco_op op)
+{
+   switch (op) {
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_IMADD32:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /**
  * \brief Try to legalize an instruction's hardware source mappings.
  *
@@ -98,6 +115,18 @@ static bool try_legalize_src_mappings(pco_instr *instr,
 {
    bool progress = false;
    bool needs_s124;
+
+   if (is_commutable_s0_s1_op(instr->op) && instr->num_srcs >= 2 &&
+       info->src_intrn_map[0] == 1 && info->src_intrn_map[1] == 2 &&
+       !instr->src[0].flr && !instr->src[1].flr &&
+       !ref_src_map_valid(instr->src[1], PCO_IO_S1, &needs_s124) &&
+       ref_src_map_valid(instr->src[1], PCO_IO_S0, &needs_s124) &&
+       ref_src_map_valid(instr->src[0], PCO_IO_S1, &needs_s124)) {
+      pco_ref tmp = instr->src[0];
+      instr->src[0] = instr->src[1];
+      instr->src[1] = tmp;
+      progress = true;
+   }
 
    /* Check dests. */
    pco_foreach_instr_dest (pdest, instr) {

@@ -165,6 +165,17 @@ typedef struct _pco_fs_data {
    pco_range gpl_dual_src_output; /** Reserved TEMP range for dual-source RT0 index=1. */
 } pco_fs_data;
 
+#define PCO_VOLCANIC_MAX_UBO_SH_SPANS 24U
+
+/** Preloaded compute UBO span promoted directly into SH registers via DOUTD. */
+typedef struct _pco_ubo_sh_span {
+   uint16_t set;
+   uint16_t binding;
+   uint16_t ubo_dword_offset;
+   uint16_t dword_count;
+   uint16_t sh_start;
+} pco_ubo_sh_span;
+
 /** PCO compute shader-specific data. */
 typedef struct _pco_cs_data {
    unsigned workgroup_size[3]; /** Workgroup size. */
@@ -173,6 +184,10 @@ typedef struct _pco_cs_data {
    bool zero_shmem;
    bool global_shmem;
    bool multislot_slot_cs;
+
+   unsigned usc_base_shareds;
+   unsigned ubo_sh_span_count;
+   pco_ubo_sh_span ubo_sh_spans[PCO_VOLCANIC_MAX_UBO_SH_SPANS];
 } pco_cs_data;
 
 /** PCO image descriptor metadata. */

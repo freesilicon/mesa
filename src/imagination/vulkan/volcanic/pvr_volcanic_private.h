@@ -120,6 +120,7 @@ struct pvr_volcanic_pipeline {
          uint32_t usc_vtxins;
          uint32_t usc_coeffs;
          uint32_t usc_shareds;
+         uint32_t usc_base_shareds;
          uint32_t entry_offset;
          bool has_workgroup_id;
          bool global_shmem;
@@ -137,6 +138,8 @@ struct pvr_volcanic_pipeline {
          pco_range point_sampler;
          pco_range push_consts_range;
          pco_range num_workgroups_range;
+         uint32_t ubo_sh_span_count;
+         pco_ubo_sh_span ubo_sh_spans[PCO_VOLCANIC_MAX_UBO_SH_SPANS];
          uint32_t const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
          uint32_t const_pool_count;
          uint32_t const_pool_sh_start;
@@ -677,6 +680,9 @@ struct pvr_volcanic_shmem_patch {
    uint32_t sh_start;
    uint32_t sh_dwords;
    uint32_t doutd_chunk_limit;
+   uint64_t orig_sh_addr;
+   const uint32_t *pds_data_ptr;
+   uint32_t burst_count;
    struct pvr_bo *csb_bo;
    uint32_t csb_kernel_dword_off;
    uint32_t sd_type;
@@ -973,8 +979,8 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_upload_chunk general_uncached_upload;
    struct pvr_volcanic_upload_chunk tex_state_upload;
    struct pvr_volcanic_upload_chunk vdm_dce_upload;
-   /* Immutable shared-load PDS code for up to eight 64-dw DOUTD packets. */
-   uint32_t shared_load_code_offsets[8];
+   /* Immutable shared-load PDS code for up to 32 DOUTD packets. */
+   uint32_t shared_load_code_offsets[32];
    const struct pvr_volcanic_pipeline *last_recorded_gfx_pipeline;
 
    struct pvr_volcanic_sub_cmd *current_sub_cmd;

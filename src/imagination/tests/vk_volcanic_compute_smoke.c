@@ -128,6 +128,7 @@ static const uint32_t volcanic_comp_fma32_spv[257] = {
 };
 
 #include "vk_volcanic_compute_spill_spv.h"
+#include "vk_volcanic_compute_tiled_spv.h"
 
 #define CHECK_VK(call)                                                      \
    do {                                                                     \
@@ -156,6 +157,7 @@ enum smoke_kernel_kind {
    SMOKE_KERNEL_IADD_SG = 0,
    SMOKE_KERNEL_FMA32,
    SMOKE_KERNEL_SPILL,
+   SMOKE_KERNEL_TILED,
 };
 
 struct smoke_kernel {
@@ -208,6 +210,24 @@ static uint32_t compute_spill_expected(uint32_t gid)
    return acc[0] ^ acc[1] ^ acc[2] ^ acc[3] ^ packed;
 }
 
+static uint32_t compute_tiled_expected(uint32_t gidx)
+{
+   uint32_t lid = gidx & 255U;
+   uint32_t wg = gidx >> 8U;
+   uint32_t sum = 32896U + wg * 768U;
+   uint32_t minv = 1U + wg * 3U;
+   uint32_t maxv = 256U + wg * 3U;
+   float acc = (float)(((lid ^ 15U) & 255U) + 1U + wg * 3U) * 2.0f;
+   for (int i = 0; i < 8; i++)
+      acc = fmaf(acc, 0.5f, 1.0f + (float)i * 0.25f);
+   float x = acc * 128.0f;
+   float f = floorf(x);
+   float diff = x - f;
+   uint32_t fi = (uint32_t)f;
+   uint32_t q = (diff > 0.5f || (diff == 0.5f && (fi & 1U))) ? fi + 1U : fi;
+   return sum ^ (minv << 8U) ^ (maxv << 12U) ^ q;
+}
+
 int main(int argc, char **argv)
 {
    const char *icd_path = getenv("PVR_SMOKE_ICD_LIB");
@@ -231,7 +251,7 @@ int main(int argc, char **argv)
             workgroups = 1U;
       } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
          printf("Usage: %s [--icd <libvulkan_powervr_mesa.so>] "
-                "[--shader all|iadd|fma|spill] [--workgroups N] "
+                "[--shader all|iadd|fma|spill|tiled] [--workgroups N] "
                 "[--require-binary] [--verify-output]\n",
                 argv[0]);
          return 0;
@@ -443,8 +463,8 @@ int main(int argc, char **argv)
 
    const uint32_t elem_count = workgroups * 128U;
    const VkDeviceSize buf_size =
-      (VkDeviceSize)elem_count * sizeof(uint32_t) > 4096U
-         ? (VkDeviceSize)elem_count * sizeof(uint32_t)
+      (VkDeviceSize)(workgroups * 256U) * sizeof(uint32_t) > 4096U
+         ? (VkDeviceSize)(workgroups * 256U) * sizeof(uint32_t)
          : 4096U;
 
    VkBuffer buf = VK_NULL_HANDLE;
@@ -468,29 +488,63 @@ int main(int argc, char **argv)
    CHECK_VK(p_vkAllocateMemory(device, &buf_alloc, NULL, &buf_mem));
    CHECK_VK(p_vkBindBufferMemory(device, buf, buf_mem, 0));
 
-   const VkDescriptorSetLayoutBinding dsl_binding = {
-      .binding = 0,
-      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-      .descriptorCount = 1,
-      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   VkBuffer ubo_buf = VK_NULL_HANDLE;
+   const VkBufferCreateInfo ubo_ci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 256U,
+      .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   CHECK_VK(p_vkCreateBuffer(device, &ubo_ci, NULL, &ubo_buf));
+   VkMemoryRequirements ubo_req = { 0 };
+   p_vkGetBufferMemoryRequirements(device, ubo_buf, &ubo_req);
+   VkDeviceMemory ubo_mem = VK_NULL_HANDLE;
+   const VkMemoryAllocateInfo ubo_alloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = ubo_req.size,
+      .memoryTypeIndex = mem_type_idx,
+   };
+   CHECK_VK(p_vkAllocateMemory(device, &ubo_alloc, NULL, &ubo_mem));
+   CHECK_VK(p_vkBindBufferMemory(device, ubo_buf, ubo_mem, 0));
+   {
+      void *ubo_mapped = NULL;
+      CHECK_VK(p_vkMapMemory(device, ubo_mem, 0, 256U, 0, &ubo_mapped));
+      float params_init[8] = { 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+      memcpy(ubo_mapped, params_init, sizeof(params_init));
+      p_vkUnmapMemory(device, ubo_mem);
+   }
+
+   const VkDescriptorSetLayoutBinding dsl_bindings[2] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
    };
    const VkDescriptorSetLayoutCreateInfo dsl_ci = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .bindingCount = 1,
-      .pBindings = &dsl_binding,
+      .bindingCount = 2,
+      .pBindings = dsl_bindings,
    };
    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
    CHECK_VK(p_vkCreateDescriptorSetLayout(device, &dsl_ci, NULL, &dsl));
 
-   const VkDescriptorPoolSize pool_size = {
-      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-      .descriptorCount = 1,
+   const VkDescriptorPoolSize pool_sizes[2] = {
+      { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 },
+      { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1 },
    };
    const VkDescriptorPoolCreateInfo dpool_ci = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .maxSets = 1,
-      .poolSizeCount = 1,
-      .pPoolSizes = &pool_size,
+      .poolSizeCount = 2,
+      .pPoolSizes = pool_sizes,
    };
    VkDescriptorPool dpool = VK_NULL_HANDLE;
    CHECK_VK(p_vkCreateDescriptorPool(device, &dpool_ci, NULL, &dpool));
@@ -509,15 +563,30 @@ int main(int argc, char **argv)
       .offset = 0,
       .range = buf_size,
    };
-   const VkWriteDescriptorSet wds = {
-      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-      .dstSet = dset,
-      .dstBinding = 0,
-      .descriptorCount = 1,
-      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-      .pBufferInfo = &dbi,
+   const VkDescriptorBufferInfo ubo_dbi = {
+      .buffer = ubo_buf,
+      .offset = 0,
+      .range = 32U,
    };
-   p_vkUpdateDescriptorSets(device, 1, &wds, 0, NULL);
+   const VkWriteDescriptorSet wds[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = dset,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &dbi,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = dset,
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &ubo_dbi,
+      },
+   };
+   p_vkUpdateDescriptorSets(device, 2, wds, 0, NULL);
 
    const VkPipelineLayoutCreateInfo pl_ci = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -569,6 +638,12 @@ int main(int argc, char **argv)
          .spv_bytes = sizeof(volcanic_comp_spill_spv),
          .kind = SMOKE_KERNEL_SPILL,
       },
+      {
+         .name = "tiled_fma_shmem",
+         .spv = volcanic_comp_tiled_spv,
+         .spv_bytes = sizeof(volcanic_comp_tiled_spv),
+         .kind = SMOKE_KERNEL_TILED,
+      },
    };
 
    size_t total_usc_bytes = 0U;
@@ -578,7 +653,8 @@ int main(int argc, char **argv)
       if (strcmp(shader_sel, "all") != 0 &&
           ((strcmp(shader_sel, "iadd") == 0 && kernels[k].kind != SMOKE_KERNEL_IADD_SG) ||
            (strcmp(shader_sel, "fma") == 0 && kernels[k].kind != SMOKE_KERNEL_FMA32) ||
-           (strcmp(shader_sel, "spill") == 0 && kernels[k].kind != SMOKE_KERNEL_SPILL))) {
+           (strcmp(shader_sel, "spill") == 0 && kernels[k].kind != SMOKE_KERNEL_SPILL) ||
+           (strcmp(shader_sel, "tiled") == 0 && kernels[k].kind != SMOKE_KERNEL_TILED))) {
          continue;
       }
 
@@ -827,11 +903,16 @@ int main(int argc, char **argv)
          printf("\n");
 
          if (verify_output) {
+            uint32_t check_elems = kernels[k].kind == SMOKE_KERNEL_TILED
+                                      ? workgroups * 256U
+                                      : elem_count;
             uint32_t mismatches = 0U;
-            for (uint32_t i = 0; i < elem_count; i++) {
+            for (uint32_t i = 0; i < check_elems; i++) {
                uint32_t expected = kernels[k].kind == SMOKE_KERNEL_SPILL
                                       ? compute_spill_expected(i)
-                                      : i + 1U;
+                                      : (kernels[k].kind == SMOKE_KERNEL_TILED
+                                            ? compute_tiled_expected(i)
+                                            : i + 1U);
                if (u_buf[i] != expected) {
                   if (mismatches < 8U) {
                      fprintf(stderr,
@@ -867,14 +948,14 @@ int main(int argc, char **argv)
                fprintf(stderr, "FAIL: %s %u/%u elements mismatched\n",
                        kernels[k].name,
                        mismatches,
-                       elem_count);
+                       check_elems);
                p_vkUnmapMemory(device, buf_mem);
                return 1;
             }
             printf("Output verification (%s): %u/%u elements MATCH\n",
                    kernels[k].name,
-                   elem_count,
-                   elem_count);
+                   check_elems,
+                   check_elems);
          }
       }
       p_vkUnmapMemory(device, buf_mem);
@@ -890,6 +971,8 @@ int main(int argc, char **argv)
    p_vkDestroyPipelineLayout(device, playout, NULL);
    p_vkDestroyDescriptorPool(device, dpool, NULL);
    p_vkDestroyDescriptorSetLayout(device, dsl, NULL);
+   p_vkDestroyBuffer(device, ubo_buf, NULL);
+   p_vkFreeMemory(device, ubo_mem, NULL);
    p_vkDestroyBuffer(device, buf, NULL);
    p_vkFreeMemory(device, buf_mem, NULL);
    p_vkDestroyDevice(device, NULL);

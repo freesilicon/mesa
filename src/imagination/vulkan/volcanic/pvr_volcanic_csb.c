@@ -288,9 +288,12 @@ uint64_t pvr_volcanic_pack_pds_doutu_src0_for_dev(
       const uint32_t temps_2reg = (usc_temps + 1U) >> 1;
       assert((usc_exec_offset.addr & 3U) == 0U);
       assert(temps_2reg <= 0x7fU);
+      /* CSF4 DOUTU_SRC0.sample_rate[34:33] uses DOUTU_SAMPLE_RATE_FULL (2)
+       * for per-sample execution; SELECTIVE (1) does not vary sr16 per sample.
+       */
       return (usc_exec_offset.addr & UINT64_C(0xfffffffc)) |
              ((uint64_t)(mode ? 1U : 0U) << 32) |
-             ((uint64_t)(sample_rate ? 1U : 0U) << 33) |
+             ((uint64_t)(sample_rate ? 2U : 0U) << 33) |
              ((uint64_t)(instance_rate ? 1U : 0U) << 34) |
              ((uint64_t)temps_2reg << 35);
    }

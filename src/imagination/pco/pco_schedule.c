@@ -118,16 +118,25 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
             if (!affine && shader->data.volcanic.keep_lane_inputs &&
                 (scale || weights) && !scalar)
                weights = scale = false;
-            if (!staging && !scalar && !xyz && !weights && !scale && !short_ssbo &&
+            bool buf_batch = !staging && !scalar && !xyz && !weights && !scale && !short_ssbo &&
+                             (width > 2 || batch_scalars) &&
+                             instr->op == PCO_OP_LD_BUFFER &&
+                             pco_instr_get_mcu_cache_mode_ld(instr) == PCO_MCU_CACHE_MODE_LD_NORMAL &&
+                             pco_ref_is_reg(instr->src[2]) &&
+                             pco_ref_get_reg_class(instr->src[2]) == PCO_REG_CLASS_SHARED &&
+                             instr->src[2].val != sh_base &&
+                             pco_ref_get_imm(instr->src[1]) <= 8 &&
+                             (pco_ref_get_imm(instr->src[1]) != 3 || batch_xyz);
+            if (!buf_batch && !staging && !scalar && !xyz && !weights && !scale && !short_ssbo &&
                 (width <= 2 || !is_tile_load(instr, sh_base)))
                continue;
             /* Limit how many offsets compete with the tile data for TEMPs. */
             pco_instr *loads[6] = { instr };
             unsigned count = 1;
-            unsigned batch_width = staging ? 5 : scalar || xyz || weights || scale ? 3 : width;
+            unsigned batch_width = (staging || buf_batch) ? 5 : scalar || xyz || weights || scale ? 3 : width;
             if (short_ssbo && shader->data.volcanic.batch_short_reads)
                batch_width = width;
-            unsigned words = 1;
+            unsigned words = buf_batch ? pco_ref_get_imm(instr->src[1]) : 1;
             pco_instr *offset_copy = NULL;
             for (pco_instr *next = pco_next_instr(instr);
                  next && next->parent_block == block && count < batch_width;
@@ -141,7 +150,19 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
                   continue;
                }
                bool match = is_tile_load(next, sh_base);
-               if (staging) {
+               if (buf_batch) {
+                  match = next->op == PCO_OP_LD_BUFFER &&
+                          pco_instr_get_mcu_cache_mode_ld(next) == PCO_MCU_CACHE_MODE_LD_NORMAL &&
+                          pco_ref_is_reg(next->src[2]) &&
+                          pco_ref_get_reg_class(next->src[2]) == PCO_REG_CLASS_SHARED &&
+                          next->src[2].val == instr->src[2].val &&
+                          pco_ref_get_imm(next->src[1]) != 3 &&
+                          pco_ref_get_imm(next->src[1]) <= 8;
+                  if (match) {
+                     words += pco_ref_get_imm(next->src[1]);
+                     match = words <= 20;
+                  }
+               } else if (staging) {
                   match = (is_cached_buffer_load(next, 1) || is_cached_buffer_load(next, 8)) &&
                           next->src[2].val != sh_base;
                   if (match) {

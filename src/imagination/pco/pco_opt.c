@@ -308,15 +308,44 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
    return true;
 }
 
-/* Let the Volcanic encoder stage a single-use constant directly for the
+static bool volcanic_alu_accepts_imm(const pco_instr *alu, unsigned src,
+                                   bool for_movi32)
+{
+   switch (alu->op) {
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+      return src < 2;
+   case PCO_OP_IMADD32:
+      return src < 3;
+   case PCO_OP_LOGICAL:
+      return src == 1 || src == 3;
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+      return src < 2;
+   case PCO_OP_FMAD:
+      return src < 3;
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_BCMP:
+   case PCO_OP_SCMP:
+      return for_movi32 && src < 2;
+   default:
+      return false;
+   }
+}
+
+/* Let the Volcanic encoder stage a constant or shared register directly for the
  * consuming ALU rather than allocating a TEMP for the move.
  */
 static bool fold_volcanic_alu_move(struct pco_use *uses, pco_instr *move)
 {
    if ((move->op != PCO_OP_MOVI32 && move->op != PCO_OP_MBYP) ||
-       !pco_ref_is_ssa(move->dest[0]) || pco_instr_get_rpt(move) > 1 ||
-       pco_instr_get_exec_cnd(move) != PCO_EXEC_CND_E1_ZX ||
-       pco_instr_get_olchk(move) || pco_instr_get_atom(move) ||
+       !pco_ref_is_ssa(move->dest[0]) ||
+       (pco_instr_has_rpt(move) && pco_instr_get_rpt(move) > 1) ||
+       (pco_instr_has_exec_cnd(move) &&
+        pco_instr_get_exec_cnd(move) != PCO_EXEC_CND_E1_ZX) ||
+       (pco_instr_has_olchk(move) && pco_instr_get_olchk(move)) ||
+       (pco_instr_has_atom(move) && pco_instr_get_atom(move)) ||
        pco_ref_has_mods_set(move->src[0]))
       return false;
 
@@ -326,34 +355,51 @@ static bool fold_volcanic_alu_move(struct pco_use *uses, pco_instr *move)
        pco_ref_get_bits(*use->psrc) != 32 || pco_ref_get_chans(*use->psrc) != 1)
       return false;
 
+   const pco_shader *shader = move->parent_func->parent_shader;
+   const bool compute = shader->stage == MESA_SHADER_COMPUTE;
    unsigned src = use->psrc - alu->src;
-   switch (alu->op) {
-   case PCO_OP_IADD32:
-   case PCO_OP_IMUL32:
-      if (src >= 2)
-         return false;
-      break;
-   case PCO_OP_IMADD32:
-      if (src >= 3)
-         return false;
-      break;
-   case PCO_OP_LOGICAL:
-      if (src != 1 && src != 3)
-         return false;
-      break;
-   default:
+   if (!volcanic_alu_accepts_imm(alu, src, move->op == PCO_OP_MOVI32))
       return false;
-   }
+   if (!compute &&
+       (alu->op == PCO_OP_FADD || alu->op == PCO_OP_FMUL ||
+        alu->op == PCO_OP_FMAD || alu->op == PCO_OP_MIN ||
+        alu->op == PCO_OP_MAX || alu->op == PCO_OP_BCMP ||
+        alu->op == PCO_OP_SCMP))
+      return false;
 
-   if (pco_instr_get_exec_cnd(alu) != PCO_EXEC_CND_E1_ZX || pco_instr_get_rpt(alu) > 1)
+   if ((pco_instr_has_exec_cnd(alu) &&
+        pco_instr_get_exec_cnd(alu) != PCO_EXEC_CND_E1_ZX) ||
+       (pco_instr_has_rpt(alu) && pco_instr_get_rpt(alu) > 1) ||
+       (pco_instr_has_olchk(alu) && pco_instr_get_olchk(alu)))
       return false;
+   if ((alu->op == PCO_OP_MIN || alu->op == PCO_OP_MAX ||
+        alu->op == PCO_OP_BCMP || alu->op == PCO_OP_SCMP) &&
+       pco_ref_has_mods_set(*use->psrc))
+      return false;
+
    pco_ref from = move->src[0];
    if (move->op == PCO_OP_MBYP) {
-      const pco_data *data = &move->parent_func->parent_shader->data;
+      const pco_data *data = &shader->data;
       pco_range push = data->common.push_consts.range;
       bool adjacent = pco_next_instr(move) == alu;
       if (!pco_ref_is_reg(from) || pco_ref_get_reg_class(from) != PCO_REG_CLASS_SHARED ||
           (!adjacent && (from.val < push.start || from.val - push.start >= push.count)))
+         return false;
+      if (pco_ref_has_mods_set(*use->psrc) &&
+          (alu->op == PCO_OP_FADD || alu->op == PCO_OP_FMUL ||
+           alu->op == PCO_OP_FMAD))
+         return false;
+      /* SH cannot reside directly in S1 on legalize validation; allow S1 only
+       * when try_legalize_src_mappings can commute S0<->S1 without adding a move.
+       */
+      if ((alu->op == PCO_OP_FADD || alu->op == PCO_OP_FMUL ||
+           alu->op == PCO_OP_FMAD) &&
+          src == 1 &&
+          (pco_ref_is_reg(alu->src[0]) &&
+           (pco_ref_get_reg_class(alu->src[0]) == PCO_REG_CLASS_SHARED ||
+            pco_ref_get_reg_class(alu->src[0]) == PCO_REG_CLASS_COEFF ||
+            pco_ref_get_reg_class(alu->src[0]) == PCO_REG_CLASS_PIXOUT ||
+            pco_ref_get_reg_class(alu->src[0]) == PCO_REG_CLASS_INDEX)))
          return false;
    }
 
@@ -560,14 +606,55 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
  * \param[in] instr Instruction to try and forward-propagate.
  * \return True if forward-propagation was successful.
  */
-static inline bool try_fwd_prop_instr(pco_instr **writes, pco_instr *instr)
+static inline bool try_fwd_prop_instr(pco_instr **writes,
+                                      pco_instr *instr,
+                                      bool volcanic_compute,
+                                      uint32_t *pool_imms,
+                                      unsigned *num_pool_imms)
 {
    bool progress = false;
 
    pco_foreach_instr_src_ssa (psrc, instr) {
       pco_instr *parent_instr = writes[psrc->val];
+      if (!parent_instr)
+         continue;
 
-      if (!parent_instr || parent_instr->op != PCO_OP_MOV)
+      if (volcanic_compute && parent_instr->op == PCO_OP_MOVI32 &&
+          pco_ref_get_bits(*psrc) == 32 && pco_ref_get_chans(*psrc) == 1 &&
+          !pco_ref_has_mods_set(*psrc) &&
+          volcanic_alu_accepts_imm(instr, psrc - instr->src, true) &&
+          (!pco_instr_has_rpt(parent_instr) ||
+           pco_instr_get_rpt(parent_instr) == 1) &&
+          (!pco_instr_has_exec_cnd(parent_instr) ||
+           pco_instr_get_exec_cnd(parent_instr) == PCO_EXEC_CND_E1_ZX) &&
+          (!pco_instr_has_olchk(parent_instr) ||
+           !pco_instr_get_olchk(parent_instr)) &&
+          (!pco_instr_has_atom(parent_instr) ||
+           !pco_instr_get_atom(parent_instr)) &&
+          (!pco_instr_has_rpt(instr) || pco_instr_get_rpt(instr) == 1) &&
+          (!pco_instr_has_exec_cnd(instr) ||
+           pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_E1_ZX) &&
+          (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr))) {
+         uint32_t imm = pco_ref_get_imm(parent_instr->src[0]);
+         bool pooled = false;
+         for (unsigned k = 0; k < *num_pool_imms; ++k) {
+            if (pool_imms[k] == imm) {
+               pooled = true;
+               break;
+            }
+         }
+         if (!pooled && *num_pool_imms < 64U) {
+            pool_imms[(*num_pool_imms)++] = imm;
+            pooled = true;
+         }
+         if (pooled) {
+            *psrc = pco_ref_imm32(imm);
+            progress = true;
+            continue;
+         }
+      }
+
+      if (parent_instr->op != PCO_OP_MOV)
          continue;
 
       if (!can_fwd_prop_src(instr, psrc, &parent_instr->src[0]))
@@ -606,6 +693,12 @@ static inline bool try_fwd_prop_instr(pco_instr **writes, pco_instr *instr)
 static inline bool pco_opt_fwd_prop(pco_shader *shader)
 {
    bool progress = false;
+   const bool volcanic_compute =
+      shader->ctx->dev_info &&
+      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+      shader->stage == MESA_SHADER_COMPUTE;
+   uint32_t pool_imms[64];
+   unsigned num_pool_imms = 0U;
    pco_instr **writes;
 
    pco_foreach_func_in_shader (func, shader) {
@@ -616,7 +709,11 @@ static inline bool pco_opt_fwd_prop(pco_shader *shader)
             writes[pdest->val] = instr;
          }
 
-         progress |= try_fwd_prop_instr(writes, instr);
+         progress |= try_fwd_prop_instr(writes,
+                                        instr,
+                                        volcanic_compute,
+                                        pool_imms,
+                                        &num_pool_imms);
       }
 
       ralloc_free(writes);
@@ -704,10 +801,192 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
  * \param[in,out] shader PCO shader.
  * \return True if the pass made progress.
  */
+static bool volcanic_op_allows_direct_vreg_dest(enum pco_op op)
+{
+   switch (op) {
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_FADD_HALF:
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_IMADD32:
+   case PCO_OP_MBYP:
+   case PCO_OP_MOV:
+   case PCO_OP_MOVI32:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_SHIFT:
+   case PCO_OP_PCK:
+   case PCO_OP_UNPCK:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool pco_opt_vreg_mbyps(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      if (!func->next_vreg || !func->next_ssa)
+         continue;
+
+      unsigned *use_count = rzalloc_array_size(NULL, sizeof(*use_count), func->next_ssa);
+      struct pco_use *single_use =
+         rzalloc_array_size(use_count, sizeof(*single_use), func->next_ssa);
+      pco_instr **ssa_def =
+         rzalloc_array_size(use_count, sizeof(*ssa_def), func->next_ssa);
+
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_dest_ssa (pdest, instr)
+            ssa_def[pdest->val] = instr;
+
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            unsigned id = psrc->val;
+            if (use_count[id] == 0U) {
+               single_use[id] = (struct pco_use){ .instr = instr, .psrc = psrc };
+            } else {
+               single_use[id].instr = NULL;
+            }
+            use_count[id]++;
+         }
+      }
+
+      /* Fold load_reg copies (mbyp %ssa, $vreg) directly into single scalar uses. */
+      pco_foreach_instr_in_func_safe (move, func) {
+         if (move->op != PCO_OP_MBYP || !pco_ref_is_ssa(move->dest[0]) ||
+             !pco_ref_is_vreg(move->src[0]) ||
+             !pco_ref_is_scalar(move->dest[0]) ||
+             !pco_ref_is_scalar(move->src[0]) ||
+             pco_ref_has_mods_set(move->src[0]) ||
+             pco_instr_get_rpt(move) != 1 || pco_instr_get_olchk(move) ||
+             pco_instr_get_atom(move) || pco_instr_get_end(move) ||
+             pco_instr_get_exec_cnd(move) != PCO_EXEC_CND_E1_ZX)
+            continue;
+
+         unsigned id = move->dest[0].val;
+         if (use_count[id] != 1U || !single_use[id].instr)
+            continue;
+
+         pco_instr *use = single_use[id].instr;
+         pco_ref *psrc = single_use[id].psrc;
+         if (use->parent_block != move->parent_block ||
+             use->op == PCO_OP_COMP ||
+             !list_is_empty(&use->phi_srcs) ||
+             !pco_ref_is_scalar(*psrc) ||
+             (pco_instr_has_rpt(use) && pco_instr_get_rpt(use) > 1) ||
+             (pco_instr_has_exec_cnd(use) &&
+              pco_instr_get_exec_cnd(use) != PCO_EXEC_CND_E1_ZX) ||
+             (pco_instr_has_olchk(use) && pco_instr_get_olchk(use)))
+            continue;
+
+         bool clobbered = false;
+         for (pco_instr *scan = pco_next_instr(move);
+              scan && scan != use;
+              scan = pco_next_instr(scan)) {
+            if (!pco_instr_has_default_exec(scan)) {
+               clobbered = true;
+               break;
+            }
+            pco_foreach_instr_dest_vreg (pdest, scan) {
+               if (pdest->val == move->src[0].val) {
+                  clobbered = true;
+                  break;
+               }
+            }
+            if (clobbered)
+               break;
+         }
+         if (clobbered)
+            continue;
+
+         psrc->type = move->src[0].type;
+         psrc->reg_class = move->src[0].reg_class;
+         psrc->val = move->src[0].val;
+         pco_instr_delete(move);
+         progress = true;
+      }
+
+      /* Fold store_reg copies (mbyp $vreg, %ssa) directly into producer dests. */
+      pco_foreach_instr_in_func_safe (store, func) {
+         if (store->op != PCO_OP_MBYP || !pco_ref_is_vreg(store->dest[0]) ||
+             !pco_ref_is_ssa(store->src[0]) ||
+             !pco_ref_is_scalar(store->dest[0]) ||
+             !pco_ref_is_scalar(store->src[0]) ||
+             pco_ref_has_mods_set(store->src[0]) ||
+             pco_instr_get_rpt(store) != 1 || pco_instr_get_olchk(store) ||
+             pco_instr_get_atom(store) || pco_instr_get_end(store) ||
+             pco_instr_get_exec_cnd(store) != PCO_EXEC_CND_E1_ZX)
+            continue;
+
+         unsigned id = store->src[0].val;
+         if (use_count[id] != 1U)
+            continue;
+
+         pco_instr *prod = ssa_def[id];
+         if (!prod || prod->parent_block != store->parent_block ||
+             prod->num_dests != 1U ||
+             !pco_refs_are_equal(prod->dest[0], store->src[0], true) ||
+             pco_ref_has_mods_set(prod->dest[0]) ||
+             !list_is_empty(&prod->phi_srcs) ||
+             !volcanic_op_allows_direct_vreg_dest(prod->op) ||
+             (pco_instr_has_rpt(prod) && pco_instr_get_rpt(prod) > 1) ||
+             (pco_instr_has_exec_cnd(prod) &&
+              pco_instr_get_exec_cnd(prod) != PCO_EXEC_CND_E1_ZX) ||
+             (pco_instr_has_olchk(prod) && pco_instr_get_olchk(prod)) ||
+             (pco_instr_has_atom(prod) && pco_instr_get_atom(prod)) ||
+             (pco_instr_has_end(prod) && pco_instr_get_end(prod)))
+            continue;
+
+         bool conflict = false;
+         for (pco_instr *scan = pco_next_instr(prod);
+              scan && scan != store;
+              scan = pco_next_instr(scan)) {
+            if (!pco_instr_has_default_exec(scan)) {
+               conflict = true;
+               break;
+            }
+            pco_foreach_instr_dest_vreg (pdest, scan) {
+               if (pdest->val == store->dest[0].val) {
+                  conflict = true;
+                  break;
+               }
+            }
+            if (conflict)
+               break;
+            pco_foreach_instr_src_vreg (psrc, scan) {
+               if (psrc->val == store->dest[0].val) {
+                  conflict = true;
+                  break;
+               }
+            }
+            if (conflict)
+               break;
+         }
+         if (conflict)
+            continue;
+
+         prod->dest[0] = store->dest[0];
+         pco_instr_delete(store);
+         progress = true;
+      }
+
+      ralloc_free(use_count);
+   }
+
+   return progress;
+}
+
 bool pco_opt(pco_shader *shader)
 {
    bool progress = false;
    struct pco_opt_ctx ctx = { .mem_ctx = ralloc_context(NULL) };
+   const bool volcanic =
+      shader->ctx->dev_info &&
+      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
 
    PCO_PASS(progress, shader, pco_opt_prep_mods, &ctx);
    PCO_PASS(progress, shader, pco_opt_back_prop);
@@ -720,6 +999,15 @@ bool pco_opt(pco_shader *shader)
    PCO_PASS(progress, shader, pco_opt_prop_hw_comps);
 
    PCO_PASS(progress, shader, pco_opt_lower_mods, &ctx);
+   if (volcanic) {
+      bool vreg_progress = false;
+      PCO_PASS(vreg_progress, shader, pco_opt_vreg_mbyps);
+      if (vreg_progress) {
+         progress = true;
+         PCO_PASS(progress, shader, pco_opt_back_prop);
+         PCO_PASS(progress, shader, pco_opt_fwd_prop);
+      }
+   }
    ralloc_free(ctx.mem_ctx);
    return progress;
 }

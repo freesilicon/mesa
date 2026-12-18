@@ -360,12 +360,11 @@ VkResult pvr_volcanic_render_target_dataset_create(
 
    const uint32_t num_tiles_x = DIV_ROUND_UP(width, tile_x);
    const uint32_t num_tiles_y = DIV_ROUND_UP(height, tile_y);
-   /* Volcanic 4x4 mtile rounding: 16 B/entry TPC, 4-byte region headers. */
-   const uint32_t aligned_tiles_x = ALIGN_POT(num_tiles_x, 4U);
-   const uint32_t aligned_tiles_y = ALIGN_POT(num_tiles_y, 4U);
-   /* Tiles-per-mtile only affects sample-packed rgn sizing at 1x MSAA. */
-   (void)sx;
-   (void)sy;
+   /* Volcanic 4x4 mtile rounding scaled by per-axis MSAA sample grid so
+    * region headers and TPC accommodate sample/TE-expanded tile counts.
+    */
+   const uint32_t aligned_tiles_x = ALIGN_POT(num_tiles_x, 4U) * sx;
+   const uint32_t aligned_tiles_y = ALIGN_POT(num_tiles_y, 4U) * sy;
 
    /* 1. VHeap table (layers == 1 skips aux sRTC/sRAA). */
    const uint64_t vheap_size = PVR_VOLCANIC_VHEAP_TABLE_SIZE;

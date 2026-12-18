@@ -34,6 +34,224 @@ struct pco_barrier_ctx {
    unsigned max_instances;
 };
 
+static bool instr_is_shared_atomic(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic == nir_intrinsic_shared_atomic ||
+       intr->intrinsic == nir_intrinsic_shared_atomic_swap)
+      return true;
+
+   if (intr->intrinsic == nir_intrinsic_deref_atomic ||
+       intr->intrinsic == nir_intrinsic_deref_atomic_swap) {
+      return nir_deref_mode_is(nir_src_as_deref(intr->src[0]),
+                               nir_var_mem_shared);
+   }
+
+   return false;
+}
+
+static bool instr_is_shared_read(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic == nir_intrinsic_load_shared)
+      return true;
+
+   if (intr->intrinsic == nir_intrinsic_load_deref) {
+      return nir_deref_mode_is(nir_src_as_deref(intr->src[0]),
+                               nir_var_mem_shared);
+   }
+
+   return false;
+}
+
+static bool instr_is_shared_store(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic == nir_intrinsic_store_shared)
+      return true;
+
+   if (intr->intrinsic == nir_intrinsic_store_deref) {
+      return nir_deref_mode_is(nir_src_as_deref(intr->src[0]),
+                               nir_var_mem_shared);
+   }
+
+   return false;
+}
+
+static bool instr_is_workgroup_barrier(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   return (intr->intrinsic == nir_intrinsic_barrier &&
+           nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP) ||
+          (intr->intrinsic == nir_intrinsic_mutex_pco &&
+           nir_intrinsic_mutex_id_pco(intr) == PCO_MUTEX_ID_BARRIER);
+}
+
+static bool cf_walk_forward_no_shared_read(nir_cf_node *start_node,
+                                         bool *hit_barrier,
+                                         unsigned depth)
+{
+   if (depth > 4U)
+      return false;
+
+   for (nir_cf_node *node = start_node;
+        node != NULL;
+        node = nir_cf_node_next(node)) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr (instr, blk) {
+            if (instr_is_shared_read(instr))
+               return false;
+            if (instr_is_workgroup_barrier(instr)) {
+               *hit_barrier = true;
+               return true;
+            }
+         }
+         continue;
+      }
+
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool then_bar = false;
+         bool else_bar = false;
+         if (!cf_walk_forward_no_shared_read(
+                &nir_if_first_then_block(nif)->cf_node, &then_bar, depth + 1U) ||
+             !cf_walk_forward_no_shared_read(
+                &nir_if_first_else_block(nif)->cf_node, &else_bar, depth + 1U))
+            return false;
+         if (then_bar && else_bar) {
+            *hit_barrier = true;
+            return true;
+         }
+         continue;
+      }
+
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (nir_loop_has_continue_construct(loop))
+            return false;
+         bool loop_bar = false;
+         if (!cf_walk_forward_no_shared_read(
+                &nir_loop_first_block(loop)->cf_node, &loop_bar, depth + 1U))
+            return false;
+         continue;
+      }
+
+      return false;
+   }
+
+   nir_cf_node *parent = start_node ? start_node->parent : NULL;
+   if (parent && parent->type == nir_cf_node_if)
+      return cf_walk_forward_no_shared_read(nir_cf_node_next(parent),
+                                            hit_barrier, depth);
+   if (parent && parent->type == nir_cf_node_loop) {
+      nir_loop *loop = nir_cf_node_as_loop(parent);
+      if (nir_loop_has_continue_construct(loop))
+         return false;
+      /* Verify the loop header/body before start_node has no shared reads
+       * reachable across the backedge before hitting a workgroup barrier.
+       */
+      for (nir_cf_node *n = &nir_loop_first_block(loop)->cf_node;
+           n != NULL && n != start_node;
+           n = nir_cf_node_next(n)) {
+         if (n->type == nir_cf_node_block) {
+            nir_foreach_instr (instr, nir_cf_node_as_block(n)) {
+               if (instr_is_shared_read(instr))
+                  return false;
+               if (instr_is_workgroup_barrier(instr)) {
+                  *hit_barrier = true;
+                  return true;
+               }
+            }
+         } else {
+            return false;
+         }
+      }
+      return cf_walk_forward_no_shared_read(nir_cf_node_next(parent),
+                                            hit_barrier, depth + 1U);
+   }
+   if (parent && parent->type == nir_cf_node_function)
+      return true;
+
+   return false;
+}
+
+static bool volcanic_atomic_barrier_is_redundant(nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_execution_scope(intr) != SCOPE_NONE ||
+       nir_intrinsic_memory_modes(intr) != nir_var_mem_shared ||
+       nir_intrinsic_memory_scope(intr) > SCOPE_WORKGROUP)
+      return false;
+
+   const unsigned sem = nir_intrinsic_memory_semantics(intr);
+   if (sem == NIR_MEMORY_RELEASE) {
+      for (nir_instr *next = nir_instr_next(&intr->instr);
+           next != NULL;
+           next = nir_instr_next(next)) {
+         if (instr_is_shared_atomic(next))
+            return true;
+         if (instr_is_shared_read(next) || instr_is_shared_store(next))
+            return false;
+         if (next->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(next)->intrinsic == nir_intrinsic_barrier)
+            return false;
+      }
+      return false;
+   }
+
+   if (sem == NIR_MEMORY_ACQUIRE) {
+      bool preceded_by_atomic = false;
+      for (nir_instr *prev = nir_instr_prev(&intr->instr);
+           prev != NULL;
+           prev = nir_instr_prev(prev)) {
+         if (instr_is_shared_atomic(prev)) {
+            preceded_by_atomic = true;
+            break;
+         }
+         if (instr_is_shared_read(prev) || instr_is_shared_store(prev) ||
+             instr_is_workgroup_barrier(prev))
+            return false;
+      }
+      if (!preceded_by_atomic)
+         return false;
+
+      for (nir_instr *next = nir_instr_next(&intr->instr);
+           next != NULL;
+           next = nir_instr_next(next)) {
+         if (instr_is_shared_read(next))
+            return false;
+         if (instr_is_workgroup_barrier(next))
+            return true;
+      }
+
+      nir_block *blk = intr->instr.block;
+      nir_cf_node *next_cf = nir_cf_node_next(&blk->cf_node);
+      bool hit_barrier = false;
+      if (next_cf)
+         return cf_walk_forward_no_shared_read(next_cf, &hit_barrier, 0U);
+
+      nir_cf_node *parent = blk->cf_node.parent;
+      if (parent && parent->type == nir_cf_node_if)
+         return cf_walk_forward_no_shared_read(nir_cf_node_next(parent),
+                                               &hit_barrier, 0U);
+      return parent && parent->type == nir_cf_node_function;
+   }
+
+   return false;
+}
+
 /**
  * \brief Lowers a barrier instruction.
  *
@@ -62,10 +280,13 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        exec_scope == SCOPE_SUBGROUP) {
       /* A single slot executes in lockstep, but its spilled shared stores
        * still need a memory fence before peer lanes read them. Keep the
-       * barrier visible to NIR memory optimizations until PCO translation.
+       * barrier visible to NIR memory optimizations until PCO translation,
+       * except for redundant SPIR-V acquire/release wrappers around coherent
+       * global_shmem atomics on multi-slot Volcanic workgroups.
        */
       if (ctx->is_volcanic && info->stage == MESA_SHADER_COMPUTE &&
-          (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared))
+          (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared) &&
+          (single_slot || !volcanic_atomic_barrier_is_redundant(intr)))
          return false;
 
       nir_instr_remove(&intr->instr);
