@@ -849,16 +849,17 @@ VkResult PVR_PER_ARCH(CreateFramebuffer)(
    }
 
    if (fb->width > 0U && fb->height > 0U) {
-      fb->rt_dataset = pvr_volcanic_rt_cache_get(
+      VkResult rt_res = pvr_volcanic_rt_cache_get(
          device,
          fb->width,
          fb->height,
          MAX2((uint32_t)fb->samples, 1U),
-         MAX2(fb->layers, 1U));
-      if (!fb->rt_dataset) {
+         MAX2(fb->layers, 1U),
+         &fb->rt_dataset);
+      if (rt_res != VK_SUCCESS) {
          vk_free2(&device->vk.alloc, pAllocator, fb->attachments);
          vk_object_free(&device->vk, pAllocator, fb);
-         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return vk_error(device, rt_res);
       }
    }
 

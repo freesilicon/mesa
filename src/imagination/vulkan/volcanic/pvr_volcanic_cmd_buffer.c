@@ -112,18 +112,19 @@ void pvr_volcanic_rt_cache_promote_mru_locked(struct pvr_device *device,
    }
 }
 
-struct pvr_rt_dataset *
-pvr_volcanic_rt_cache_get(struct pvr_device *device,
-                          uint32_t width,
-                          uint32_t height,
-                          uint32_t samples,
-                          uint32_t layers)
+VkResult pvr_volcanic_rt_cache_get(struct pvr_device *device,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint32_t samples,
+                                   uint32_t layers,
+                                   struct pvr_rt_dataset **rt_dataset_out)
 {
    struct pvr_volcanic_rt_cache_entry *cache =
       &device->volcanic_rt_cache.entries[0];
    struct pvr_rt_dataset *rt = NULL;
    struct pvr_rt_dataset *evicted = NULL;
 
+   *rt_dataset_out = NULL;
    width = MAX2(width, 1U);
    height = MAX2(height, 1U);
    samples = MAX2(samples, 1U);
@@ -140,8 +141,10 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
       }
    }
    simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
-   if (rt)
-      return rt;
+   if (rt) {
+      *rt_dataset_out = rt;
+      return VK_SUCCESS;
+   }
 
    VkResult res = pvr_volcanic_render_target_dataset_create(device,
                                                             width,
@@ -150,7 +153,7 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
                                                             layers,
                                                             &rt);
    if (res != VK_SUCCESS)
-      return NULL;
+      return res;
 
    simple_mtx_lock(&device->volcanic_rt_cache.mtx);
    /* Re-check under lock (another thread may have inserted). */
@@ -161,7 +164,8 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
          p_atomic_inc(&existing->ref_count);
          simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
          pvr_volcanic_render_target_dataset_destroy(rt);
-         return existing;
+         *rt_dataset_out = existing;
+         return VK_SUCCESS;
       }
    }
    bool can_insert = device->volcanic_rt_cache.count < PVR_VOLCANIC_RT_CACHE_MAX;
@@ -194,7 +198,8 @@ pvr_volcanic_rt_cache_get(struct pvr_device *device,
    simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
    if (evicted)
       pvr_volcanic_render_target_dataset_destroy(evicted);
-   return rt;
+   *rt_dataset_out = rt;
+   return VK_SUCCESS;
 }
 
 void pvr_volcanic_rt_cache_fini(struct pvr_device *device, bool unquiesced)
@@ -9932,12 +9937,19 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          if (sample_img && sample_img->vk.samples > 1)
             sub_cmd->samples = sample_img->vk.samples;
       }
-      struct pvr_rt_dataset *rt_dataset = pvr_volcanic_rt_cache_get(
+      struct pvr_rt_dataset *rt_dataset = NULL;
+      VkResult rt_res = pvr_volcanic_rt_cache_get(
          cmd_buffer->device,
          w,
          h,
          MAX2((uint32_t)sub_cmd->samples, 1U),
-         MAX2(pRenderingInfo->layerCount, 1U));
+         MAX2(pRenderingInfo->layerCount, 1U),
+         &rt_dataset);
+      if (rt_res != VK_SUCCESS) {
+         cmd_buffer->status = rt_res;
+         vk_command_buffer_set_error(&cmd_buffer->vk, rt_res);
+         return;
+      }
       pvr_volcanic_setup_render_pass_pbe_isp(cmd_buffer,
                                              sub_cmd,
                                              rt_dataset,

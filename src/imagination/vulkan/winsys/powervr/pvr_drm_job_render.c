@@ -409,13 +409,28 @@ VkResult pvr_drm_render_target_dataset_create(
    }
 
    /* Returns VK_ERROR_INITIALIZATION_FAILED to match pvrsrv. */
-   result = pvr_ioctlf(ws->render_fd,
-                       DRM_IOCTL_PVR_CREATE_HWRT_DATASET,
-                       &args,
-                       VK_ERROR_INITIALIZATION_FAILED,
-                       "Failed to create render target dataset");
-   if (result != VK_SUCCESS)
+   if (drmIoctl(ws->render_fd, DRM_IOCTL_PVR_CREATE_HWRT_DATASET, &args)) {
+      const int ioctl_errno = errno;
+      mesa_loge("pvr_drm_render_target_dataset_create: "
+                "DRM_IOCTL_PVR_CREATE_HWRT_DATASET failed "
+                "(errno=%d %s, w=%u, h=%u, samples=%u, layers=%u, "
+                "rgn_hdr_sz=%u, fl=[%u,%u])",
+                ioctl_errno,
+                strerror(ioctl_errno),
+                args.width,
+                args.height,
+                args.samples,
+                args.layers,
+                args.region_header_size,
+                args.free_list_handles[PVR_DRM_FREE_LIST_LOCAL],
+                args.free_list_handles[PVR_DRM_FREE_LIST_GLOBAL]);
+      result = vk_errorf(NULL,
+                         VK_ERROR_INITIALIZATION_FAILED,
+                         "Failed to create render target dataset (errno %d: %s)",
+                         ioctl_errno,
+                         strerror(ioctl_errno));
       goto err_free_dataset;
+   }
 
    drm_rt_dataset->handle = args.handle;
    drm_rt_dataset->base.ws = ws;
