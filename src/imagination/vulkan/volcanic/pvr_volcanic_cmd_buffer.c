@@ -1328,9 +1328,21 @@ static void pvr_volcanic_finalize_sub_cmd_zls(
    const struct pvr_device *device,
    struct pvr_volcanic_sub_cmd *sub_cmd);
 
+static void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
+                                       const struct pvr_winsys_vma *vma)
+{
+   if (sub && vma && vma->bo && (vma->bo->is_imported || vma->bo->is_exported))
+      sub->writes_external_bo = true;
+}
+
 static void pvr_volcanic_sub_cmd_mark_external_write(
    struct pvr_volcanic_sub_cmd *sub,
-   const struct pvr_image_view *view);
+   const struct pvr_image_view *view)
+{
+   const struct pvr_image *image = view ? pvr_image_view_get_image(view) : NULL;
+   if (image)
+      pvr_volcanic_mark_bo_write(sub, image->vma);
+}
 
 static inline void pvr_volcanic_extend_bbox_fields(bool *has,
                                                     uint16_t *min_x,
@@ -1578,6 +1590,13 @@ static VkResult pvr_volcanic_cmd_buffer_end_sub_cmd(
 
    if (!sub_cmd)
       return VK_SUCCESS;
+
+   /* A graphics pass with no kick can't consume a pending geometry wait. */
+   if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS && sub_cmd->geom_wait_frag &&
+       !sub_cmd->draw_count && !sub_cmd->indirect_draws.size &&
+       !sub_cmd->color_clear_mask && !sub_cmd->depth_clear && !sub_cmd->stencil_clear)
+      cmd_buffer->geom_wait_frag_pending = true;
+
    if (sub_cmd->gs_pre_compute_sub_cmd &&
        !pvr_csb_is_empty(&sub_cmd->gs_pre_compute_sub_cmd->control_stream) &&
        !sub_cmd->gs_pre_compute_sub_cmd->cdm_terminated) {
@@ -2315,6 +2334,29 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    const struct pvr_device *device = cmd_buffer->device;
    const enum pvr_volcanic_cdm_fence_mode mode = device->volcanic.cdm_fence_mode;
    struct pvr_volcanic_sub_cmd *sub_cmd = cmd_buffer->current_sub_cmd;
+
+   /* Storage descriptors can change after recording. Track explicit CDM
+    * releases by the barrier resource rather than snapshotting descriptors.
+    */
+   if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE && pDependencyInfo) {
+      const VkAccessFlags2 writes = VK_ACCESS_2_SHADER_WRITE_BIT |
+                                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                    VK_ACCESS_2_MEMORY_WRITE_BIT;
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+         const VkImageMemoryBarrier2 *b = &pDependencyInfo->pImageMemoryBarriers[i];
+         if (b->srcAccessMask & writes) {
+            VK_FROM_HANDLE(pvr_image, image, b->image);
+            pvr_volcanic_mark_bo_write(sub_cmd, image->vma);
+         }
+      }
+      for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
+         const VkBufferMemoryBarrier2 *b = &pDependencyInfo->pBufferMemoryBarriers[i];
+         if (b->srcAccessMask & writes) {
+            VK_FROM_HANDLE(pvr_buffer, buffer, b->buffer);
+            pvr_volcanic_mark_bo_write(sub_cmd, buffer->vma);
+         }
+      }
+   }
 
    bool geom_needs_frag = false;
    if (!pDependencyInfo ||
@@ -4897,6 +4939,7 @@ void PVR_PER_ARCH(CmdCopyBuffer2)(VkCommandBuffer commandBuffer,
                                             dst_buf->dev_addr.addr + reg->dstOffset,
                                             reg->size) != VK_SUCCESS)
          return;
+      pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst_buf->vma);
    }
 }
 
@@ -4975,6 +5018,8 @@ void PVR_PER_ARCH(CmdFillBuffer)(VkCommandBuffer commandBuffer,
                                      dst_buf->dev_addr.addr + dstOffset,
                                      eff_size,
                                      data);
+   if (eff_size)
+      pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst_buf->vma);
 }
 
 void PVR_PER_ARCH(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
@@ -5014,6 +5059,7 @@ void PVR_PER_ARCH(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
                                      src_addr.addr,
                                      dst_buf->dev_addr.addr + dstOffset,
                                      dataSize);
+   pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst_buf->vma);
 }
 
 static void pvr_volcanic_cmd_copy_buffer_image(
@@ -5177,7 +5223,13 @@ static void pvr_volcanic_cmd_copy_buffer_image(
          }
       }
 
-      if (!handled) {
+      if (handled) {
+         /* Linear and twiddle copies use CDM. GPU render paths already
+          * track the attachment store; CPU fallbacks complete inline.
+          */
+         pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd,
+                                    to_image ? img->vma : buf->vma);
+      } else {
          if (to_image) {
             pvr_volcanic_record_copy_buffer_to_image_region(cmd_buffer,
                                                             bufferHandle,
@@ -5322,7 +5374,9 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
          }
       }
 
-      if (!handled) {
+      if (handled) {
+         pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst_img->vma);
+      } else {
          pvr_volcanic_record_copy_image_region(cmd_buffer,
                                                pCopyImageInfo->srcImage,
                                                pCopyImageInfo->dstImage,
@@ -9439,22 +9493,6 @@ pvr_volcanic_finalize_sub_cmd_zls(const struct pvr_device *device,
    }
 }
 
-static void pvr_volcanic_sub_cmd_mark_external_write(
-   struct pvr_volcanic_sub_cmd *sub_cmd,
-   const struct pvr_image_view *iview)
-{
-   if (!sub_cmd || !iview)
-      return;
-
-   const struct pvr_image *img = pvr_image_view_get_image(iview);
-   if (!img || !img->vma || !img->vma->bo)
-      return;
-
-   struct pvr_winsys_bo *bo = img->vma->bo;
-   if (bo->is_imported || bo->is_exported)
-      sub_cmd->writes_external_bo = true;
-}
-
 static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
 {
    const struct pvr_volcanic_render_pass *pass = cmd->render_pass;
@@ -9643,6 +9681,8 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
 
    (void)pSubpassEndInfo;
    pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
+   if (cmd_buffer->render_pass && cmd_buffer->render_pass->external_geom_wait_frag)
+      cmd_buffer->geom_wait_frag_pending = true;
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->attachments);
    cmd_buffer->attachments = NULL;
    cmd_buffer->render_sub_cmd = NULL;
@@ -12581,8 +12621,10 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
              pool->result_buffer->dev_addr.addr +
                 (uint64_t)firstQuery * sizeof(uint64_t),
              dst_buf->dev_addr.addr + dstOffset,
-             copy_bytes) == VK_SUCCESS)
+             copy_bytes) == VK_SUCCESS) {
+         pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst_buf->vma);
          return;
+      }
    }
 
    struct pvr_volcanic_sub_cmd *sub_cmd =
