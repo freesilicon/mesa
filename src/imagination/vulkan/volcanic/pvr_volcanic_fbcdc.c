@@ -230,6 +230,26 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    if (!pvr_volcanic_fbcdc_format_info(image->vk.format, &pixfmt, &swizzle))
       return false;
 
+   /* Volcanic twiddled DIRECT_8X8 drops partial trailing FBCDC tile blocks when
+    * extent dimensions are not aligned to the format's tile block (e.g. 80x45
+    * RGBA16F losing rows 40..44). Fall back to uncompressed twiddled for those.
+    */
+   const uint32_t cpp = vk_format_get_blocksize(image->vk.format);
+   uint32_t tw = 0U, th = 0U, tslices = 1U;
+   if (!cpp ||
+       !pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+                                     true,
+                                     cpp * 8U,
+                                     &tw,
+                                     &th,
+                                     &tslices))
+      return false;
+   const uint32_t block_w = tw;
+   const uint32_t block_h = th * tslices;
+   if ((image->vk.extent.width & (block_w - 1U)) != 0U ||
+       (image->vk.extent.height & (block_h - 1U)) != 0U)
+      return false;
+
    const bool is_depth_only =
       vk_format_has_depth(image->vk.format) &&
       !vk_format_has_stencil(image->vk.format);

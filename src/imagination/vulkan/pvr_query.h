@@ -15,6 +15,7 @@
 #define PVR_QUERY_H
 
 #include "vk_object.h"
+#include "util/u_thread.h"
 
 #include "pvr_common.h"
 
@@ -37,6 +38,11 @@ struct pvr_query_pool {
 
    struct pvr_suballoc_bo *result_buffer;
    struct pvr_suballoc_bo *availability_buffer;
+
+   mtx_t volcanic_ts_mtx;
+   bool volcanic_ts_mtx_init;
+   int *volcanic_pending_fds;
+   uint64_t *volcanic_pending_ts;
 };
 
 struct pvr_query_info {
@@ -79,11 +85,26 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_query_pool,
                                VK_OBJECT_TYPE_QUERY_POOL)
 
 VkResult pvr_query_get_single_result(struct pvr_device *device,
-                                     const struct pvr_query_pool *pool,
+                                     struct pvr_query_pool *pool,
                                      uint32_t query_idx,
                                      bool wait,
                                      uint64_t *value_out,
                                      bool *available_out);
+
+void pvr_query_pool_defer_volcanic_ts(struct pvr_device *device,
+                                      struct pvr_query_pool *pool,
+                                      uint32_t query_idx,
+                                      int sync_fd,
+                                      uint64_t ts_ns);
+
+void pvr_query_pool_clear_volcanic_ts(struct pvr_query_pool *pool,
+                                      uint32_t first_query,
+                                      uint32_t query_count);
+
+VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
+                                            struct pvr_query_pool *pool,
+                                            uint32_t query_idx,
+                                            bool wait);
 
 void pvr_write_query_to_buffer(uint8_t *buffer,
                                VkQueryResultFlags flags,

@@ -2920,6 +2920,7 @@ static void check_opaque_blend_hsr_cases(
    LOAD_DEV(vkDestroyPipeline);
    LOAD_DEV(vkAllocateCommandBuffers);
    LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkResetCommandBuffer);
    LOAD_DEV(vkBeginCommandBuffer);
    LOAD_DEV(vkEndCommandBuffer);
    LOAD_DEV(vkCmdBeginRenderPass);
@@ -3100,8 +3101,11 @@ static void check_async_gpu_transfer_and_pipelining(
    VkBuffer buf,
    VkDeviceMemory buf_mem)
 {
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
    LOAD_DEV(vkAllocateCommandBuffers);
    LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkResetCommandBuffer);
    LOAD_DEV(vkBeginCommandBuffer);
    LOAD_DEV(vkEndCommandBuffer);
    LOAD_DEV(vkCmdCopyBuffer);
@@ -3111,12 +3115,15 @@ static void check_async_gpu_transfer_and_pipelining(
    LOAD_DEV(vkCmdCopyImageToBuffer);
    LOAD_DEV(vkCmdCopyImage);
    LOAD_DEV(vkCmdClearColorImage);
+   LOAD_DEV(vkCmdClearDepthStencilImage);
    LOAD_DEV(vkCmdBlitImage);
    LOAD_DEV(vkCmdPipelineBarrier);
    LOAD_DEV(vkCmdBeginRenderPass);
+   LOAD_DEV(vkCmdEndRenderPass);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
    LOAD_DEV(vkCmdBindPipeline);
    LOAD_DEV(vkCmdDraw);
-   LOAD_DEV(vkCmdEndRenderPass);
    LOAD_DEV(vkCreateGraphicsPipelines);
    LOAD_DEV(vkDestroyPipeline);
    LOAD_DEV(vkCreateRenderPass);
@@ -3135,6 +3142,7 @@ static void check_async_gpu_transfer_and_pipelining(
    LOAD_DEV(vkQueueWaitIdle);
    LOAD_DEV(vkMapMemory);
    LOAD_DEV(vkUnmapMemory);
+   LOAD_DEV(vkCreateImage);
    LOAD_DEV(vkDestroyImage);
    LOAD_DEV(vkFreeMemory);
 
@@ -3791,6 +3799,7 @@ static void check_async_gpu_transfer_and_pipelining(
    };
    assert(p_vkQueueSubmit(queue, 1, &sig_gfx, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(pvr_q->volcanic_geom_wait_sync != NULL);
+   assert(pvr_q->volcanic_wait_sync_is_frag_only);
 
    const VkPipelineStageFlags frag_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
    const VkSubmitInfo wait_frag = {
@@ -3813,6 +3822,7 @@ static void check_async_gpu_transfer_and_pipelining(
    };
    assert(p_vkQueueSubmit(queue, 1, &wait_vs, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(pvr_q->volcanic_geom_wait_sync == NULL);
+   assert(!pvr_q->volcanic_wait_sync_is_frag_only);
 
    /* Trailing non-frag barrier in pipe_cb clears geom_wait_sync on submit. */
    const VkSubmitInfo pipe_si = {
@@ -3822,6 +3832,7 @@ static void check_async_gpu_transfer_and_pipelining(
    };
    assert(p_vkQueueSubmit(queue, 1, &pipe_si, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(pvr_q->volcanic_geom_wait_sync == NULL);
+   assert(!pvr_q->volcanic_wait_sync_is_frag_only);
 
    /* Async GPU transfer after graphics clears geom_wait_sync without blocking. */
    const VkSubmitInfo plain_gfx = {
@@ -3831,8 +3842,10 @@ static void check_async_gpu_transfer_and_pipelining(
    };
    assert(p_vkQueueSubmit(queue, 1, &plain_gfx, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(pvr_q->volcanic_geom_wait_sync != NULL);
+   assert(pvr_q->volcanic_wait_sync_is_frag_only);
    assert(p_vkQueueSubmit(queue, 1, &gpu_si, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(pvr_q->volcanic_geom_wait_sync == NULL);
+   assert(!pvr_q->volcanic_wait_sync_is_frag_only);
    assert(pvr_q->volcanic_wait_sync != NULL);
 
    /* Leave geom_wait_sync live across QueueWaitIdle to exercise clean teardown. */
@@ -3870,6 +3883,156 @@ static void check_async_gpu_transfer_and_pipelining(
          primary_rt->rt_datas[s].slot_busy = false;
       mtx_unlock(&primary_rt->volcanic_slot_mtx);
       assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   }
+
+   /* 5. Multi-pass perf & partial-aspect GPU DS clear regressions:
+    *    - Single-aspect DEPTH_BIT clear on D24S8 stays on GPU ZLS path.
+    *    - Deferred submit batch retirement recycles suballoc BOs via bo_cached.
+    *    - volcanic_rt_cache retains >16 distinct RT sizes without eviction.
+    */
+   {
+      VkCommandBuffer ds_cb = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &ds_cb) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(ds_cb, &begin) == VK_SUCCESS);
+      const VkClearDepthStencilValue ds_cv = { 1.0f, 0 };
+      const VkImageSubresourceRange d_rng = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+      p_vkCmdClearDepthStencilImage(ds_cb, ds_img.image,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    &ds_cv, 1, &d_rng);
+      assert(p_vkEndCommandBuffer(ds_cb) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *drv_ds =
+         pvr_volcanic_cmd_buffer_from_handle(ds_cb);
+      bool saw_gpu_ds = false;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_ds->sub_cmds, link) {
+         assert(sc->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+         assert(sc->depth_clear && !sc->stencil_clear &&
+                sc->stencil_load && sc->zls_packed_ds);
+         saw_gpu_ds = true;
+      }
+      assert(saw_gpu_ds);
+      const VkSubmitInfo ds_si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &ds_cb,
+      };
+      assert(p_vkQueueSubmit(queue, 1, &ds_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &ds_cb);
+
+      const VkCommandPoolCreateInfo rpool_ci = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+         .queueFamilyIndex = 0,
+      };
+      VkCommandPool rpool = VK_NULL_HANDLE;
+      assert(p_vkCreateCommandPool(device, &rpool_ci, NULL, &rpool) == VK_SUCCESS);
+      VkCommandBufferAllocateInfo rcb_ai = *cb_alloc;
+      rcb_ai.commandPool = rpool;
+      rcb_ai.commandBufferCount = 3U;
+      VkCommandBuffer rec_cbs[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+      assert(p_vkAllocateCommandBuffers(device, &rcb_ai, rec_cbs) == VK_SUCCESS);
+
+      /* Record 3 CBs so Slab A (128 KiB) in suballoc_vdm_dce is filled by
+       * rec_cbs[0..1] (64 KiB each) and superseded by rec_cbs[2] (Slab B).
+       * Releasing rec_cbs[0..1] while batch 1 holds a ref cannot cache Slab A
+       * yet; retiring batch 1 on the next submit caches Slab A via
+       * pvr_bo_free_or_cache().
+       */
+      const VkCommandBufferBeginInfo reuse_begin = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+      for (unsigned k = 0U; k < 3U; k++) {
+         assert(p_vkBeginCommandBuffer(rec_cbs[k], &reuse_begin) == VK_SUCCESS);
+         p_vkCmdBeginRenderPass(rec_cbs[k], rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+         p_vkCmdBindPipeline(rec_cbs[k], VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
+         p_vkCmdDraw(rec_cbs[k], 3, 1, 0, 0);
+         p_vkCmdEndRenderPass(rec_cbs[k]);
+         assert(p_vkEndCommandBuffer(rec_cbs[k]) == VK_SUCCESS);
+      }
+
+      VkFence rec_fence = VK_NULL_HANDLE;
+      const VkFenceCreateInfo rf_ci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+      assert(p_vkCreateFence(device, &rf_ci, NULL, &rec_fence) == VK_SUCCESS);
+      const VkSubmitInfo rec_si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 2U,
+         .pCommandBuffers = rec_cbs,
+      };
+      assert(p_vkQueueSubmit(queue, 1, &rec_si, rec_fence) == VK_SUCCESS);
+      assert(p_vkWaitForFences(device, 1, &rec_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+      assert(p_vkResetFences(device, 1, &rec_fence) == VK_SUCCESS);
+
+      const uint32_t vdm_cached_before =
+         pvr_q->device->suballoc_vdm_dce.bo_cached_count;
+      assert(p_vkResetCommandBuffer(
+         rec_cbs[0], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
+      assert(p_vkResetCommandBuffer(
+         rec_cbs[1], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
+
+      assert(p_vkQueueSubmit(queue, 1, &plain_gfx, rec_fence) == VK_SUCCESS);
+      assert(p_vkWaitForFences(device, 1, &rec_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+      assert(pvr_q->device->suballoc_vdm_dce.bo_cached_count > vdm_cached_before);
+
+      /* Record 20 distinct RT sizes in volcanic_rt_cache without eviction. */
+      assert(p_vkBeginCommandBuffer(rec_cbs[0], &reuse_begin) == VK_SUCCESS);
+      for (uint32_t k = 0U; k < 20U; k++) {
+         const VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { { 0, 0 }, { 64U + k * 8U, 64U } },
+            .layerCount = 1U,
+         };
+         p_vkCmdBeginRendering(rec_cbs[0], &ri);
+         p_vkCmdEndRendering(rec_cbs[0]);
+      }
+      assert(p_vkEndCommandBuffer(rec_cbs[0]) == VK_SUCCESS);
+
+      simple_mtx_lock(&pvr_q->device->volcanic_rt_cache.mtx);
+      assert(pvr_q->device->volcanic_rt_cache.count >= 20U);
+      simple_mtx_unlock(&pvr_q->device->volcanic_rt_cache.mtx);
+
+      /* Check NPOT FBCDC block-alignment guard (80x45 RGBA16F vs 1280x720)
+       * and O(1) cache_gen + free_sub_cmds recycling on ResetCommandBuffer(0).
+       */
+      VkImage npot_img = VK_NULL_HANDLE, pot_img = VK_NULL_HANDLE;
+      VkImageCreateInfo rt_ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+         .extent = { 80U, 45U, 1U },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      };
+      assert(p_vkCreateImage(device, &rt_ici, NULL, &npot_img) == VK_SUCCESS);
+      assert(!pvr_image_from_handle(npot_img)->fbcdc.requested);
+      rt_ici.extent = (VkExtent3D){ 1280U, 720U, 1U };
+      assert(p_vkCreateImage(device, &rt_ici, NULL, &pot_img) == VK_SUCCESS);
+      if (pvr_q->device->volcanic.fbcdc_enable && pvr_q->device->volcanic.fbcdc_table)
+         assert(pvr_image_from_handle(pot_img)->fbcdc.requested);
+      p_vkDestroyImage(device, npot_img, NULL);
+      p_vkDestroyImage(device, pot_img, NULL);
+
+      struct pvr_volcanic_cmd_buffer *drv_rec =
+         pvr_volcanic_cmd_buffer_from_handle(rec_cbs[0]);
+      const uint32_t gen_before = drv_rec->cache_gen;
+      assert(p_vkResetCommandBuffer(rec_cbs[0], 0U) == VK_SUCCESS);
+      assert(drv_rec->cache_gen == gen_before + 1U);
+      assert(!list_is_empty(&drv_rec->free_sub_cmds));
+      const unsigned free_before = list_length(&drv_rec->free_sub_cmds);
+      assert(free_before >= 1U);
+      assert(p_vkBeginCommandBuffer(rec_cbs[0], &reuse_begin) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(rec_cbs[0], rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(rec_cbs[0], VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
+      p_vkCmdDraw(rec_cbs[0], 3, 1, 0, 0);
+      p_vkCmdEndRenderPass(rec_cbs[0]);
+      assert(p_vkEndCommandBuffer(rec_cbs[0]) == VK_SUCCESS);
+      assert(list_length(&drv_rec->free_sub_cmds) == free_before - 1U);
+
+      p_vkDestroyFence(device, rec_fence, NULL);
+      p_vkDestroyCommandPool(device, rpool, NULL);
    }
 
    p_vkDestroySemaphore(device, sem_vs, NULL);

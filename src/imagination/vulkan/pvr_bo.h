@@ -56,11 +56,12 @@ struct pvr_bo {
 
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
+   struct pvr_suballocator *cache_allocator;
    bool cpu_mapped;
    uint32_t ref_count;
 };
 
-#define PVR_SUBALLOC_CACHE_SIZE 32U
+#define PVR_SUBALLOC_CACHE_SIZE 64U
 
 struct pvr_suballocator {
    /* Pointer to the pvr_device this allocator is associated with */
@@ -129,9 +130,14 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
                       uint64_t alignment,
                       uint64_t flags,
                       struct pvr_bo **const bo_out);
+VkResult pvr_bo_alloc_cached(struct pvr_suballocator *allocator,
+                             uint64_t size,
+                             uint64_t alignment,
+                             struct pvr_bo **const bo_out);
 VkResult pvr_bo_cpu_map(struct pvr_device *device, struct pvr_bo *bo);
 void pvr_bo_cpu_unmap(struct pvr_device *device, struct pvr_bo *bo);
 void pvr_bo_free(struct pvr_device *device, struct pvr_bo *bo);
+void pvr_bo_free_or_cache(struct pvr_device *device, struct pvr_bo *bo);
 void pvr_bo_free_unquiesced_host(struct pvr_device *device, struct pvr_bo *bo);
 
 void pvr_bo_suballocator_init(struct pvr_suballocator *allocator,
