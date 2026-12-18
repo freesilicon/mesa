@@ -3593,8 +3593,8 @@ static void check_async_gpu_transfer_and_pipelining(
    check_opaque_blend_hsr_cases(p_vkGetDeviceProcAddr, device, cb_alloc,
                                 rp_begin, gp_ci);
 
-   /* Depth-feedback disables pixel merging & emits PASSTYPE_DEPTH_FEEDBACK;
-    * blended discard emits PASSTYPE_PUNCH_THROUGH while keeping PM enabled;
+   /* Depth feedback and discard restrict triangle merging, not pixel merging;
+    * sample-rate shading and alpha-to-coverage restrict the whole job;
     * clear-only passes skip scissor/depth-bias uncached table allocation.
     */
    VkCommandBuffer pm_edge_cb = VK_NULL_HANDLE;
@@ -3603,7 +3603,7 @@ static void check_async_gpu_transfer_and_pipelining(
    /* Clear-only pass (0 draws). */
    p_vkCmdBeginRenderPass(pm_edge_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
    p_vkCmdEndRenderPass(pm_edge_cb);
-   /* Depth-feedback draw -> disable_pixel_merging = true & DEPTH_FEEDBACK. */
+   /* Depth feedback takes precedence over blending. */
    struct pvr_volcanic_pipeline *drv_blend_pipe =
       pvr_volcanic_pipeline_from_handle(blend_pipe);
    const bool orig_depth_fb = drv_blend_pipe->graphics.fs_uses_depth_feedback;
@@ -3621,22 +3621,52 @@ static void check_async_gpu_transfer_and_pipelining(
    p_vkCmdDraw(pm_edge_cb, 3, 1, 0, 0);
    p_vkCmdEndRenderPass(pm_edge_cb);
    drv_blend_pipe->graphics.fs_uses_discard = orig_discard;
+
+   /* Isolate the pipeline bits even at 1x. Follow each draw with a plain
+    * one: the job flag must remain set if any draw required it.
+    */
+   const struct {
+      bool *flag;
+      bool disable_pixel_merging;
+   } cases[] = {
+      { &drv_blend_pipe->graphics.fs_writes_memory, false },
+      { &drv_blend_pipe->graphics.fs_sample_rate, true },
+      { &drv_blend_pipe->graphics.alpha_to_coverage, true },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const bool saved = *cases[i].flag;
+      *cases[i].flag = true;
+      p_vkCmdBeginRenderPass(pm_edge_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(pm_edge_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+      p_vkCmdDraw(pm_edge_cb, 3, 1, 0, 0);
+      *cases[i].flag = saved;
+      p_vkCmdBindPipeline(pm_edge_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
+      p_vkCmdDraw(pm_edge_cb, 3, 1, 0, 0);
+      p_vkCmdEndRenderPass(pm_edge_cb);
+   }
    assert(p_vkEndCommandBuffer(pm_edge_cb) == VK_SUCCESS);
 
    {
       struct pvr_volcanic_cmd_buffer *drv_pm_cb =
          pvr_volcanic_cmd_buffer_from_handle(pm_edge_cb);
-      struct pvr_volcanic_sub_cmd *esubs[3] = { NULL, NULL, NULL };
+      struct pvr_volcanic_sub_cmd *esubs[3 + ARRAY_SIZE(cases)] = { 0 };
       unsigned eidx = 0U;
       list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_pm_cb->sub_cmds, link) {
-         assert(eidx < 3U && sc->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+         assert(eidx < ARRAY_SIZE(esubs) && sc->type == PVR_SUB_CMD_TYPE_GRAPHICS);
          esubs[eidx++] = sc;
       }
-      assert(eidx == 3U);
+      assert(eidx == ARRAY_SIZE(esubs));
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+         assert(esubs[3 + i]->draw_count == 2U);
+         assert(esubs[3 + i]->disable_pixel_merging == cases[i].disable_pixel_merging);
+      }
       assert(esubs[0]->draw_count == 0U);
       assert(esubs[0]->scissor_base.addr == PVR_DEV_ADDR_INVALID.addr);
       assert(esubs[0]->dbias_base.addr == PVR_DEV_ADDR_INVALID.addr);
-      assert(esubs[1]->disable_pixel_merging);
+      assert(!esubs[1]->disable_pixel_merging);
+      struct VOLCANIC_TA_PIXEL_SHADER_TABLE_ENTRY1 e1_df =
+         pvr_csb_unpack(&esubs[1]->last_ps_entry[1], TA_PIXEL_SHADER_TABLE_ENTRY1);
+      assert(e1_df.disable_tri_merge);
       struct VOLCANIC_TA_STATE_ISPA ispa_df =
          pvr_csb_unpack(&esubs[1]->last_ppp_words[2], TA_STATE_ISPA);
       assert(ispa_df.passtype == VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK);
@@ -4502,6 +4532,7 @@ static void check_load_tile_clip_cases(
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    p_vkCmdEndRenderPass(cb);
    sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   assert(sub->disable_pixel_merging);
    inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
    assert(tl == 0U && tr == 7U && tb == 7U);
 

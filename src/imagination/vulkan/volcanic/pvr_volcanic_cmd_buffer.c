@@ -8447,10 +8447,13 @@ static void pvr_volcanic_emit_dce_draw_common(
       ppp_info.viewports[v][4] = cur_vp->minDepth;
       ppp_info.viewports[v][5] = cur_vp->maxDepth - cur_vp->minDepth;
    }
+   /* Pixel merging is a whole-job setting, distinct from triangle merging.
+    * DEPTH_FEEDBACK (including that synthesized for late-tested stores)
+    * already disables triangle merging per draw. Early-tested stores use
+    * the ISP test result directly. Neither needs to serialize the whole job.
+    */
    if (sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT ||
-       (pipe && (pipe->graphics.fs_uses_depth_feedback ||
-                 pipe->graphics.fs_writes_memory ||
-                 pipe->graphics.fs_sample_rate ||
+       (pipe && (pipe->graphics.fs_sample_rate ||
                  pipe->graphics.alpha_to_coverage)))
       sub_cmd->disable_pixel_merging = true;
    uint32_t ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS] = { 0 };
