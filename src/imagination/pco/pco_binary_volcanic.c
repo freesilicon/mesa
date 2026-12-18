@@ -2722,6 +2722,12 @@ struct vemit_ctx {
    bool mov_wf;
    struct vwf_fence wf[2];
    struct vwf_tail wf_tail;
+   /* Wait-fence(s) (1=W0, 2=W1) whose prior SLOT reads/writes have not yet
+    * been synchronized by a CTRL instruction. Non-CTRL packets wait on fw in
+    * the ALU pipe and do not stall CTRL.LIMM, so slot_ctrl_fence forwards the
+    * dependency until a CTRL packet waits on that fence.
+    */
+   uint8_t slot_ctrl_fence[16];
    uint32_t wf_chain_start;
    bool optimize_waits;
    uint8_t wf_current;
@@ -2780,6 +2786,54 @@ struct vemit_ctx {
 static inline uint32_t vemit_cur_dword(const struct vemit_ctx *vc)
 {
    return util_dynarray_num_elements(&vc->dwords, uint32_t);
+}
+
+static inline uint8_t vemit_slot_ctrl_fence_mask(const struct vemit_ctx *vc)
+{
+   uint8_t mask = 0U;
+   for (unsigned i = 0; i < ARRAY_SIZE(vc->slot_ctrl_fence); ++i)
+      mask |= vc->slot_ctrl_fence[i];
+   return mask;
+}
+
+static inline void vemit_clear_slot_ctrl_fence(struct vemit_ctx *vc, uint8_t wait)
+{
+   if (!wait)
+      return;
+   for (unsigned i = 0; i < ARRAY_SIZE(vc->slot_ctrl_fence); ++i)
+      vc->slot_ctrl_fence[i] &= ~wait;
+}
+
+static inline void vemit_mark_slot_ctrl_ranges(struct vemit_ctx *vc,
+                                               const struct vwf_range *ranges,
+                                               unsigned count, uint8_t prod)
+{
+   for (unsigned j = 0; j < count; ++j) {
+      struct vwf_range r = ranges[j];
+      if (r.reg.bank != PCO_VOLCANIC_BANK_SLOT)
+         continue;
+      unsigned end = MIN2((unsigned)r.reg.index + r.count,
+                          ARRAY_SIZE(vc->slot_ctrl_fence));
+      for (unsigned idx = r.reg.index; idx < end; ++idx)
+         vc->slot_ctrl_fence[idx] |= prod;
+   }
+}
+
+static void vemit_update_slot_ctrl_fence(struct vemit_ctx *vc,
+                                         const struct vwf_access *access,
+                                         uint8_t wait, uint8_t prod)
+{
+   /* If !prod, keep wait bit set until CTRL drains or waits on it. */
+   if (!prod)
+      return;
+   if (wait) {
+      for (unsigned i = 0; i < ARRAY_SIZE(vc->slot_ctrl_fence); ++i) {
+         if (vc->slot_ctrl_fence[i] & wait)
+            vc->slot_ctrl_fence[i] = (vc->slot_ctrl_fence[i] & ~wait) | prod;
+      }
+   }
+   vemit_mark_slot_ctrl_ranges(vc, access->src, ARRAY_SIZE(access->src), prod);
+   vemit_mark_slot_ctrl_ranges(vc, access->dst, ARRAY_SIZE(access->dst), prod);
 }
 
 static void vemit_clear_wait(struct vemit_ctx *vc, uint8_t wait)
@@ -2991,6 +3045,7 @@ static bool vemit_wf_nop(struct vemit_ctx *vc, uint8_t wait)
       .fence_wait = wait,
    }, words);
    vemit_clear_wait(vc, wait);
+   vemit_clear_slot_ctrl_fence(vc, wait);
    vc->wf_tail.fence = 0;
    return vemit_append_words(vc, words, len);
 }
@@ -3180,6 +3235,7 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       if (store)
          vc->wf_stores |= *prod;
    }
+   vemit_update_slot_ctrl_fence(vc, access, *wait, *prod);
    return true;
 }
 
@@ -3211,6 +3267,8 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
             .dst = { VWF_REG(pco_vreg(PCO_VOLCANIC_BANK_SLOT, c.dst)) },
          };
          uint8_t wait = vemit_wf_hazards(vc, PCO_VOLCANIC_CC_ALWAYS, &access);
+         if (c.dst < ARRAY_SIZE(vc->slot_ctrl_fence))
+            wait |= vc->slot_ctrl_fence[c.dst];
          if (wait) {
             if (vc->shader->stage == MESA_SHADER_COMPUTE) {
                if (!vemit_wf_nop(vc, wait))
@@ -3240,12 +3298,15 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
       }
    }
    vc->wf_tail.fence = 0;
+   vemit_clear_slot_ctrl_fence(vc, c.fence_wait);
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_ctrl(&c, w);
    if (!vemit_append_words(vc, w, len))
       return false;
    if (c.op == PCO_VOLCANIC_CTRL_NOP && (c.fence_set & 1U))
       vemit_clear_d0_state(vc);
+   if (c.op == PCO_VOLCANIC_CTRL_END)
+      vemit_clear_slot_ctrl_fence(vc, 3U);
    if (c.op == PCO_VOLCANIC_CTRL_LIMM && vc->limm_nop) {
       static const uint32_t nop_w[4] = { 0x8000029cU, 0U, 0U, 0U };
       if (!vemit_append_words(vc, nop_w, 1U))
@@ -3808,6 +3869,10 @@ static bool vemit_try_rename_w0_to_w1(struct vemit_ctx *vc)
    vc->wf[1] = vc->wf[0];
    memset(&vc->wf[0], 0, sizeof(vc->wf[0]));
    vc->active_wf = 2U;
+   for (unsigned i = 0; i < ARRAY_SIZE(vc->slot_ctrl_fence); ++i) {
+      if (vc->slot_ctrl_fence[i] & 1U)
+         vc->slot_ctrl_fence[i] = (vc->slot_ctrl_fence[i] & ~1U) | 2U;
+   }
    vc->wf_tail.fence = 0;
    return true;
 }
@@ -4226,10 +4291,19 @@ static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc)
 {
    /* Volcanic DXT-48-1536 implements only 4 hardware SLOT registers (sl0..sl3).
     * Reserve sl3 whenever cross-lane PCO_OP_SETL/SAVL subgroup election runs.
+    * Prefer a slot with no outstanding Wait-Fence read/write so back-to-back
+    * LIMM loads avoid stalls; slot_ctrl_fence still serializes wrap-around.
     */
    unsigned count = vc->func_uses_setl ? 3U : 4U;
-   uint8_t s = vc->next_scratch_slot++ % count;
-   return pco_vreg(PCO_VOLCANIC_BANK_SLOT, s);
+   uint8_t base = vc->next_scratch_slot++;
+   if (vc->shader->stage != MESA_SHADER_COMPUTE) {
+      for (unsigned i = 0U; i < count; ++i) {
+         uint8_t s = (base + i) % count;
+         if (vc->slot_ctrl_fence[s] == 0U)
+            return pco_vreg(PCO_VOLCANIC_BANK_SLOT, s);
+      }
+   }
+   return pco_vreg(PCO_VOLCANIC_BANK_SLOT, base % count);
 }
 
 static struct pco_volcanic_reg vemit_alloc_int(struct vemit_ctx *vc)
@@ -11130,6 +11204,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
    pco_foreach_func_in_shader (func, shader) {
       vc.func_dma_st_wait_mask = 0;
       vc.drc_wait_fence_mask = 0;
+      memset(vc.slot_ctrl_fence, 0, sizeof(vc.slot_ctrl_fence));
       vc.wf0_from_mov_d0 = false;
       vemit_clear_d0_state(&vc);
       vc.emitted_olchk =
@@ -11271,11 +11346,12 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
           * branch target) must also drain vc.active_wf before entering the
           * successor block.
           */
-         if (vc.active_wf &&
+         uint8_t bwait = vc.active_wf;
+         if (pco_next_block(block))
+            bwait |= vemit_slot_ctrl_fence_mask(&vc);
+         if (bwait &&
              (vc.wf_batch_limit || !vemit_chain_block_wait(&vc, block))) {
-            if (!vemit_ctrl(&vc, (struct pco_volcanic_ctrl){
-                   .op = PCO_VOLCANIC_CTRL_NOP,
-                })) {
+            if (!vemit_wf_nop(&vc, bwait)) {
                ok = false;
                break;
             }

@@ -13817,6 +13817,92 @@ int main(void)
       ralloc_free(b.shader);
    }
 
+   /* Regression: CTRL.LIMM must preserve transitive Wait-Fence dependencies across
+    * non-CTRL consumers of SLOT registers and rotate sl0..sl3 when live.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                       pco_ctx_nir_options(volcanic_ctx),
+                                                       "volcanic_fs_ctrl_limm_slot_fence");
+      pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 6;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *block = pco_block_create(func);
+      block->cf_node.parent = &func->cf_node;
+      list_addtail(&block->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+      /* 5 non-SC constants so the 5th LIMM wraps around sl0..sl3 while
+       * earlier SLOT readers have chained through non-CTRL ALU ops (W0 -> W1).
+       */
+      const uint32_t imms[5] = {
+         0xbf000000U, 0x40800000U, 0x41f00000U, 0x40200000U, 0x40c00000U,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(imms); ++i) {
+         pco_ref dst = pco_ref_hwreg(i, PCO_REG_CLASS_TEMP);
+         pco_mbyp(&b, dst, pco_ref_imm32(imms[i]));
+         pco_fadd(&b, dst, dst, pco_ref_hwreg(76, PCO_REG_CLASS_CONST));
+      }
+      pco_ref packed = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+      pco_pck(&b, packed, pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 4),
+              .pck_fmt = PCO_PCK_FMT_U8888, .scale = true, .rpt = 4);
+      pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), packed, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                 "volcanic_fs_ctrl_limm_slot_fence encode OK");
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+      uint8_t slot_pending_wf[16] = { 0 };
+      uint8_t distinct_slot_mask = 0U;
+      unsigned limm_count = 0U;
+      bool saw_wrapped_limm_wait = false;
+      for (unsigned pos = 0U, len = 0U; pos < count; pos += len) {
+         len = pco_volcanic_packet_len(words + pos, count - pos);
+         test_check(len > 0U && pos + len <= count,
+                    "volcanic_fs_ctrl_limm_slot_fence packet len");
+         struct pco_volcanic_ctrl ctrl;
+         struct pco_volcanic_int alu_int;
+         struct pco_volcanic_fop fop;
+         if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL)) {
+            for (unsigned s = 0U; s < ARRAY_SIZE(slot_pending_wf); ++s)
+               slot_pending_wf[s] &= ~ctrl.fence_wait;
+            if (ctrl.op == PCO_VOLCANIC_CTRL_LIMM) {
+               test_check(ctrl.dst < 4U, "CTRL.LIMM uses valid DXT slot");
+               test_check(slot_pending_wf[ctrl.dst] == 0U,
+                          "CTRL.LIMM must not overwrite slot with unsynchronized WF");
+               if (limm_count == 4U && ctrl.fence_wait != 0U)
+                  saw_wrapped_limm_wait = true;
+               distinct_slot_mask |= 1U << ctrl.dst;
+               limm_count++;
+            }
+         } else if (pco_volcanic_decode_int(words + pos, len, &alu_int, NULL)) {
+            uint8_t prod = alu_int.sf == PCO_VOLCANIC_SF_0 ? 1U :
+                           alu_int.sf == PCO_VOLCANIC_SF_ALT ? 2U : 0U;
+            for (unsigned s = 0U; s < ARRAY_SIZE(slot_pending_wf); ++s) {
+               if (slot_pending_wf[s] & alu_int.fence_wait)
+                  slot_pending_wf[s] = (slot_pending_wf[s] & ~alu_int.fence_wait) | prod;
+            }
+            if (prod && alu_int.src0.bank == PCO_VOLCANIC_BANK_SLOT)
+               slot_pending_wf[alu_int.src0.index] |= prod;
+         } else if (pco_volcanic_decode_fop(words + pos, len, &fop, NULL)) {
+            uint8_t prod = fop.sf == PCO_VOLCANIC_SF_0 ? 1U :
+                           fop.sf == PCO_VOLCANIC_SF_ALT ? 2U : 0U;
+            for (unsigned s = 0U; s < ARRAY_SIZE(slot_pending_wf); ++s) {
+               if (slot_pending_wf[s] & fop.fence_wait)
+                  slot_pending_wf[s] = (slot_pending_wf[s] & ~fop.fence_wait) | prod;
+            }
+         }
+      }
+      test_check(limm_count == 5U && distinct_slot_mask == 0xfU &&
+                 saw_wrapped_limm_wait,
+                 "volcanic_fs_ctrl_limm_slot_fence rotates sl0..sl3 and serializes wrap");
+
+      ralloc_free(nir.shader);
+   }
+
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 
