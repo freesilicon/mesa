@@ -6952,7 +6952,7 @@ static bool vemit_movi32_const(struct vemit_ctx *vc, uint32_t imm,
                                struct pco_volcanic_reg *reg)
 {
    const pco_common_data *common = &vc->shader->data.common;
-   if (vc->shader->stage != MESA_SHADER_COMPUTE || common->shareds < 488U ||
+   if (vc->shader->stage != MESA_SHADER_COMPUTE ||
        pco_volcanic_sc_lookup(imm) >= 0)
       return vemit_const_u32(vc, imm, reg);
 
@@ -6960,7 +6960,13 @@ static bool vemit_movi32_const(struct vemit_ctx *vc, uint32_t imm,
       if (common->const_pool[i] == imm)
          return vemit_const_u32(vc, imm, reg);
    }
-   return false;
+
+   if (common->shareds >= 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM ||
+       common->const_pool_count >=
+          PCO_VOLCANIC_MAX_CONST_POOL - PCO_VOLCANIC_CONST_POOL_HEADROOM)
+      return false;
+
+   return vemit_const_u32(vc, imm, reg);
 }
 
 static bool vmap_alu_ref(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
