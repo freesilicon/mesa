@@ -832,6 +832,8 @@ void pvr_volcanic_shmem_pool_free_unquiesced_host(struct pvr_device *device)
    }
 }
 
+#define PVR_VOLCANIC_SHMEM_POOL_IDLE_MAX 16U
+
 static void
 pvr_volcanic_shmem_slot_release_idle(struct pvr_device *device,
                                      struct pvr_volcanic_shmem_slot *slot)
@@ -844,7 +846,7 @@ pvr_volcanic_shmem_slot_release_idle(struct pvr_device *device,
 
    bool destroy_now = false;
    simple_mtx_lock(&device->compute_shmem_pool_mtx);
-   if (device->compute_shmem_idle_count < 4U) {
+   if (device->compute_shmem_idle_count < PVR_VOLCANIC_SHMEM_POOL_IDLE_MAX) {
       list_addtail(&slot->link, &device->compute_shmem_idle_slots);
       device->compute_shmem_idle_count++;
    } else {
@@ -934,7 +936,7 @@ pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
       device->compute_shmem_idle_count--;
    }
 
-   while (device->compute_shmem_idle_count > 4U) {
+   while (device->compute_shmem_idle_count > PVR_VOLCANIC_SHMEM_POOL_IDLE_MAX) {
       struct pvr_volcanic_shmem_slot *evict = list_first_entry(
          &device->compute_shmem_idle_slots, struct pvr_volcanic_shmem_slot, link);
       list_del(&evict->link);
@@ -979,6 +981,30 @@ pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
                                   128U,
                                   0U,
                                   &chosen->bo);
+      if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+         struct list_head oom_evict;
+         list_inithead(&oom_evict);
+         simple_mtx_lock(&device->compute_shmem_pool_mtx);
+         list_splicetail(&device->compute_shmem_idle_slots, &oom_evict);
+         list_inithead(&device->compute_shmem_idle_slots);
+         device->compute_shmem_idle_count = 0U;
+         simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
+         list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
+                                   slot,
+                                   &oom_evict,
+                                   link) {
+            list_del(&slot->link);
+            pvr_volcanic_shmem_slot_destroy(device, slot);
+         }
+
+         res = pvr_bo_alloc(device,
+                            device->heaps.general_heap,
+                            alloc_size,
+                            128U,
+                            0U,
+                            &chosen->bo);
+      }
       if (res != VK_SUCCESS || !chosen->bo) {
          pvr_volcanic_shmem_slot_destroy(device, chosen);
          return res != VK_SUCCESS ? res : vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -3565,7 +3591,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                      .chunk_patch_start = 0U,
                      .chunk_patch_end = reset->patch_count,
                   };
-                  memcpy(reset->draw_cmd_bo->bo->map, &init_cmd, sizeof(init_cmd));
+                  memcpy(reset->draw_cmd_map, &init_cmd, sizeof(init_cmd));
                }
                pvr_cpu_to_device_barrier();
             }

@@ -347,6 +347,7 @@ struct pvr_volcanic_pipeline {
          bool tess_ccw;
          bool tess_point_mode;
          bool tess_has_gs;
+         bool tess_use_global_vs;
          uint8_t tess_domain;  /* 0 = triangles, 1 = quads, 2 = isolines */
          uint8_t tess_spacing; /* 0 = equal, 1 = frac_odd, 2 = frac_even */
          uint8_t tess_tcs_out_cp;
@@ -692,8 +693,10 @@ struct pvr_volcanic_shmem_patch {
    bool usc_common_shared;
 };
 
+#define PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE (2U * 1024U * 1024U)
+
 struct pvr_volcanic_tess_reset {
-   struct pvr_bo *draw_cmd_bo;
+   void *draw_cmd_map;
    uint32_t patch_count;
 };
 
@@ -879,7 +882,8 @@ struct pvr_volcanic_draw_state {
    uint32_t push_const_gen;
    uint32_t dyn_offset_gen;
    uint64_t gs_out_vbo_va;
-   struct pvr_bo *tess_ibo_bo;
+   bool is_tess_ibo;
+   void *tess_ibo_map;
 };
 
 struct pvr_volcanic_attachment_state {
@@ -1032,6 +1036,7 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_upload_chunk usc_upload;
    struct pvr_volcanic_upload_chunk pds_indirect_upload;
    struct pvr_volcanic_upload_chunk general_uncached_upload;
+   struct pvr_volcanic_upload_chunk tess_gpu_upload;
    struct pvr_volcanic_upload_chunk tex_state_upload;
    struct pvr_volcanic_upload_chunk vdm_dce_upload;
    /* Immutable shared-load PDS code for up to 32 DOUTD packets. */
@@ -1066,6 +1071,12 @@ struct pvr_volcanic_cmd_buffer {
    /* Cached per-command-buffer GPU spill BO for shaders with spilled_temps > 0. */
    struct pvr_bo *spill_bo;
    size_t spill_bo_size;
+
+   /* Reusable per-command-buffer GPU scratch ranges for tessellation prepasses. */
+   uint64_t tess_coord_va;
+   uint64_t tess_coord_size;
+   uint64_t tess_vs_scratch_va;
+   uint64_t tess_vs_scratch_size;
 
    /* Lazily allocated per-command-buffer draw-path caches (zero stack footprint). */
    uint32_t cache_gen;

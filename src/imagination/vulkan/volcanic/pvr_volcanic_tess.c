@@ -720,6 +720,7 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
    const bool use_global_vs =
       use_global_tcs ||
       ((vs_ring_dw + tcs_vtx_dw + tcs_patch_dw + tess_lvl_dw) * 4U > PVR_TESS_MAX_SHARED_BYTES);
+   pipeline->graphics.tess_use_global_vs = use_global_vs;
 
    const uint32_t vs_sh_base = 0U;
    const uint32_t tcs_vtx_sh_base = use_global_vs ? 0U : vs_ring_dw;
