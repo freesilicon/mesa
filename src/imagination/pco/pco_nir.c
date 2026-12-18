@@ -1790,6 +1790,36 @@ pco_nir_lower_volcanic_sdot_4x8(nir_shader *nir)
    return progress;
 }
 
+/* Scalarize static graphics UBO vectors before guarding them: a descriptor
+ * can end between channels, including when SH allocation later falls back.
+ * Explicit IO offsets still include load_vulkan_descriptor.z (zero).
+ */
+static bool static_gfx_ubo(const nir_intrinsic_instr *intr, const void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ubo || intr->def.bit_size != 32)
+      return false;
+
+   nir_scalar off = nir_scalar_resolved(intr->src[1].ssa, 0);
+   /* Block members and array indices can each add a displacement. */
+   uint64_t offset = 0;
+   while (nir_scalar_is_alu(off) && nir_scalar_alu_op(off) == nir_op_iadd) {
+      nir_scalar a = nir_scalar_chase_alu_src(off, 0);
+      nir_scalar c = nir_scalar_chase_alu_src(off, 1);
+      if (nir_scalar_is_const(a))
+         SWAP(a, c);
+      if (!nir_scalar_is_const(c))
+         return false;
+      offset += nir_scalar_as_uint(c);
+      off = a;
+   }
+   if (nir_scalar_is_const(off))
+      offset += nir_scalar_as_uint(off);
+   else if (off.def != nir_scalar_resolved(intr->src[0].ssa, 0).def || off.comp != 2)
+      return false;
+
+   return !(offset & 3) && offset <= 65536 - intr->def.num_components * 4U;
+}
+
 static bool robustness_filter(const nir_intrinsic_instr *intr, const void *data)
 {
    const pco_common_data *common = data;
@@ -2473,6 +2503,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          nir->info.shared_size > subgroup_scratch_bytes
             ? nir->info.shared_size - subgroup_scratch_bytes
             : nir->info.shared_size;
+      if (data->common.robust_buffer_access &&
+          (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_FRAGMENT)) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_ubo, static_gfx_ubo, NULL);
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                  lower_volcanic_bounded_ubo_load,
+                  nir_metadata_control_flow, &data->common);
+      }
       const bool tiled_compute = nir->info.stage == MESA_SHADER_COMPUTE &&
                                  effective_shared_size >= 1536;
       if (data->common.robust_buffer_access || tiled_compute) {
@@ -6031,7 +6069,14 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (!internal) {
-      bool reuse_pooled = schedule_buffers && !data->volcanic.remat_pooled_constants;
+      /* Keep hot non-SC constants in a TEMP on Volcanic graphics. Repeating
+       * LIMM before each FMA can cost more than the promoted UBO reads.
+       */
+      const bool volcanic_gfx = ctx->dev_info &&
+         ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+         (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_FRAGMENT);
+      bool reuse_pooled = volcanic_gfx ||
+         (schedule_buffers && !data->volcanic.remat_pooled_constants);
       nir_shader_instructions_pass(nir,
                                    remat_load_const,
                                    nir_metadata_none,

@@ -674,6 +674,11 @@ void pvr_volcanic_pack_ppp_terminate(uint32_t width_px,
                                      uint32_t height_px,
                                      uint32_t dwords_out[static 3]);
 
+uint32_t pvr_volcanic_passtype(bool run_fs,
+                               bool depth_feedback,
+                               bool discard,
+                               bool translucent);
+
 void pvr_volcanic_pack_pixel_shader_table_entry_ex(
    pvr_dev_addr_t pds_shader_base,
    pvr_dev_addr_t pds_tex_unicode_base,

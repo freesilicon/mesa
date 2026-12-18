@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          7U
+#define PVR_VOLCANIC_CACHE_VERSION          8U
 
 struct pvr_volcanic_gfx_cache_header {
    uint32_t magic;
@@ -63,6 +63,9 @@ struct pvr_volcanic_gfx_cache_header {
    uint32_t fs_nir_instr_count;
    uint32_t vs_binary_size;
    uint32_t fs_binary_size;
+
+   pco_gfx_ubo_sh vs_ubo_sh;
+   pco_gfx_ubo_sh fs_ubo_sh;
 
    /* Vertex stage metadata */
    bool has_xfb;
@@ -453,8 +456,10 @@ static void pvr_volcanic_init_descriptors_for_stages(
             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
          desc_set_data->bindings[b].ubo_sh_eligible =
-            nir->info.stage == MESA_SHADER_COMPUTE && !set_layout->in_memory &&
-            lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+            !set_layout->in_memory &&
+            (lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+             (nir->info.stage != MESA_SHADER_COMPUTE &&
+              lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) &&
             lb->descriptor_count == 1 &&
             !(lb->flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
          desc_set_data->bindings[b].is_inline_ubo =
@@ -1029,6 +1034,7 @@ static bool pvr_volcanic_lower_vertex_index(nir_builder *b,
 struct fragcoord_state {
    unsigned location;
    unsigned vp_start;
+   bool pixel_center;
 };
 
 static bool is_fragcoord_xy(nir_intrinsic_instr *intr)
@@ -1072,7 +1078,13 @@ static bool lower_fragcoord_xy(nir_builder *b, nir_intrinsic_instr *intr, void *
       .io_semantics = { .location = VARYING_SLOT_POS, .num_slots = 1 });
    nir_def *center = nir_load_preamble(b, 1, 32, .base = state->vp_start + axis);
    nir_def *half = nir_load_preamble(b, 1, 32, .base = state->vp_start + 2 + axis);
-   nir_def_replace(&intr->def, nir_ffma(b, nir_fmul(b, clip, rhw), half, center));
+   nir_def *coord = nir_ffma(b, nir_fmul(b, clip, rhw), half, center);
+   /* Cancel interpolation error before e.g. converting x + y to a UBO
+    * index. Single-sample fragment coordinates are exact pixel centers.
+    */
+   if (state->pixel_center)
+      coord = nir_fadd_imm(b, nir_ffloor(b, coord), 0.5f);
+   nir_def_replace(&intr->def, coord);
    return true;
 }
 
@@ -1123,6 +1135,7 @@ static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
    struct fragcoord_state state = {
       .location = VARYING_SLOT_VAR0 + u_bit_scan(&free_slots),
       .vp_start = MAX2(fs_data->common.preamble.count, fs_data->common.shareds),
+      .pixel_center = fs_data->fs.rasterization_samples == 1,
    };
 
    nir_variable *out = nir_variable_create(vs, nir_var_shader_out, glsl_vec2_type(), "clip_xy");
@@ -1726,13 +1739,17 @@ static int cmp_ubo_sh_cand_score(const void *a, const void *b)
    return cmp_ubo_sh_cand_pos(a, b);
 }
 
-static void pvr_volcanic_setup_compute_ubo_sh_spans(
-   pco_data *data,
-   nir_shader *nir,
-   struct vk_pipeline_layout *layout)
+static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
+                                             nir_shader *nir,
+                                             struct vk_pipeline_layout *layout,
+                                             pco_gfx_ubo_sh *gfx)
 {
-   data->cs.usc_base_shareds = data->common.shareds;
-   data->cs.ubo_sh_span_count = 0U;
+   pco_ubo_sh_span *spans = gfx ? gfx->spans : data->cs.ubo_sh_spans;
+   unsigned *count = gfx ? &gfx->count : &data->cs.ubo_sh_span_count;
+   *count = 0;
+   data->volcanic.gfx_ubo_sh = gfx;
+   if (!gfx)
+      data->cs.usc_base_shareds = data->common.shareds;
 
    if (!layout)
       return;
@@ -1751,7 +1768,8 @@ static void pvr_volcanic_setup_compute_ubo_sh_spans(
    const unsigned reserved_bursts = base_bursts + const_pool_bursts + 1U;
    if (reserved_bursts + 2U > PVR_VOLCANIC_MAX_DOUTD_BURSTS)
       return;
-   const unsigned max_spans =
+   /* Graphics copies the base and zero-filled gaps as contiguous runs. */
+   const unsigned max_spans = gfx ? ARRAY_SIZE(gfx->spans) :
       MIN2(PCO_VOLCANIC_MAX_UBO_SH_SPANS,
            (PVR_VOLCANIC_MAX_DOUTD_BURSTS - reserved_bursts) / 2U);
 
@@ -1789,7 +1807,8 @@ static void pvr_volcanic_setup_compute_ubo_sh_spans(
                continue;
             const pco_descriptor_set_data *ds = &data->common.desc_sets[set];
             if (binding >= ds->binding_count || !ds->bindings ||
-                ds->in_memory || !ds->bindings[binding].ubo_sh_eligible)
+                ds->in_memory || !ds->bindings[binding].ubo_sh_eligible ||
+                (gfx && ds->bindings[binding].range.start + 4U > data->common.shareds))
                continue;
 
             const uint32_t byte_off = nir_src_as_uint(intr->src[1]);
@@ -1841,11 +1860,13 @@ static void pvr_volcanic_setup_compute_ubo_sh_spans(
 
    qsort(cands, merged, sizeof(cands[0]), cmp_ubo_sh_cand_score);
 
-   for (unsigned i = 0U; i < merged && data->cs.ubo_sh_span_count < max_spans; i++) {
+   for (unsigned i = 0U; i < merged && *count < max_spans; i++) {
       const unsigned dw = cands[i].end_dw - cands[i].start_dw;
       if (data->common.shareds + dw > max_ubo_sh_end)
          continue;
-      data->cs.ubo_sh_spans[data->cs.ubo_sh_span_count++] = (pco_ubo_sh_span){
+      const pco_descriptor_set_data *ds = &data->common.desc_sets[cands[i].set];
+      spans[(*count)++] = (pco_ubo_sh_span){
+         .desc_sh = ds->bindings[cands[i].binding].range.start,
          .set = cands[i].set,
          .binding = cands[i].binding,
          .ubo_dword_offset = cands[i].start_dw,
@@ -1869,7 +1890,7 @@ static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
    pvr_volcanic_setup_compute_data(dev_info, &data, nir, layout);
    pvr_volcanic_setup_scratch(&data);
    pvr_volcanic_alloc_shader_constants(&data, nir->info.stage);
-   pvr_volcanic_setup_compute_ubo_sh_spans(&data, nir, layout);
+   pvr_volcanic_setup_ubo_sh_spans(&data, nir, layout, NULL);
    pco_shader *shader = pco_trans_nir(ctx, nir, &data, mem_ctx);
    if (shader) {
       pco_process_ir(ctx, shader);
@@ -1884,7 +1905,7 @@ static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
          pvr_volcanic_setup_compute_data(dev_info, &retry_data, nir, layout);
          pvr_volcanic_setup_scratch(&retry_data);
          pvr_volcanic_alloc_shader_constants(&retry_data, nir->info.stage);
-         pvr_volcanic_setup_compute_ubo_sh_spans(&retry_data, nir, layout);
+         pvr_volcanic_setup_ubo_sh_spans(&retry_data, nir, layout, NULL);
          pco_shader *retry_shader = pco_trans_nir(ctx, nir, &retry_data, mem_ctx);
          if (retry_shader) {
             pco_process_ir(ctx, retry_shader);
@@ -4247,6 +4268,7 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.vs_usc_vtxins = src->graphics.vs_usc_vtxins;
          dst->graphics.vs_usc_vtxouts = src->graphics.vs_usc_vtxouts;
          dst->graphics.vs_usc_shareds = src->graphics.vs_usc_shareds;
+         dst->graphics.vs_ubo_sh = src->graphics.vs_ubo_sh;
          dst->graphics.vs_entry_offset = src->graphics.vs_entry_offset;
          dst->graphics.vertex_pds_info = src->graphics.vertex_pds_info;
          memcpy(dst->graphics.vs_desc_set_used, src->graphics.vs_desc_set_used,
@@ -4359,6 +4381,7 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.fs_usc_temps = src->graphics.fs_usc_temps;
          dst->graphics.fs_usc_coeffs = src->graphics.fs_usc_coeffs;
          dst->graphics.fs_usc_shareds = src->graphics.fs_usc_shareds;
+         dst->graphics.fs_ubo_sh = src->graphics.fs_ubo_sh;
          dst->graphics.fs_entry_offset = src->graphics.fs_entry_offset;
          dst->graphics.fs_uses_w = src->graphics.fs_uses_w;
          dst->graphics.fs_uses_z = src->graphics.fs_uses_z;
@@ -4463,6 +4486,7 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    uint32_t version;
    uint32_t binary_size;
    uint32_t vs_nir_instr_count;
+   pco_gfx_ubo_sh vs_ubo_sh;
    bool has_xfb;
    uint8_t xfb_buffers_written;
    uint32_t xfb_strides[PVR_XFB_MAX_BUFFERS];
@@ -4509,6 +4533,7 @@ struct pvr_volcanic_gpl_fs_cache_hdr {
    uint32_t version;
    uint32_t binary_size;
    uint32_t fs_nir_instr_count;
+   pco_gfx_ubo_sh fs_ubo_sh;
    uint32_t fs_fragcoord_vp_start;
    uint32_t fs_fragcoord_vp_count;
    uint32_t fs_blend_consts_start;
@@ -4660,6 +4685,7 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                   pipeline->graphics.vs_usc_vtxins = hdr->vs_usc_vtxins;
                   pipeline->graphics.vs_usc_vtxouts = hdr->vs_usc_vtxouts;
                   pipeline->graphics.vs_usc_shareds = hdr->vs_usc_shareds;
+                  pipeline->graphics.vs_ubo_sh = hdr->vs_ubo_sh;
                   pipeline->graphics.vs_entry_offset = hdr->vs_entry_offset;
                   pipeline->graphics.vertex_pds_info = hdr->vertex_pds_info;
                   memcpy(pipeline->graphics.vs_desc_set_used, hdr->vs_desc_set_used,
@@ -4813,6 +4839,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, stage_layout,
+                                   &pipeline->graphics.vs_ubo_sh);
    pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
    if (!vs_shader)
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
@@ -4948,6 +4976,7 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
          hdr->vs_usc_vtxins = pipeline->graphics.vs_usc_vtxins;
          hdr->vs_usc_vtxouts = pipeline->graphics.vs_usc_vtxouts;
          hdr->vs_usc_shareds = pipeline->graphics.vs_usc_shareds;
+         hdr->vs_ubo_sh = pipeline->graphics.vs_ubo_sh;
          hdr->vs_entry_offset = pipeline->graphics.vs_entry_offset;
          hdr->vertex_pds_info = pipeline->graphics.vertex_pds_info;
          memcpy(hdr->vs_desc_set_used, pipeline->graphics.vs_desc_set_used,
@@ -5073,6 +5102,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                   pipeline->graphics.fs_usc_temps = hdr->fs_usc_temps;
                   pipeline->graphics.fs_usc_coeffs = hdr->fs_usc_coeffs;
                   pipeline->graphics.fs_usc_shareds = hdr->fs_usc_shareds;
+                  pipeline->graphics.fs_ubo_sh = hdr->fs_ubo_sh;
                   pipeline->graphics.fs_entry_offset = hdr->fs_entry_offset;
                   pipeline->graphics.fs_uses_w = hdr->fs_uses_w;
                   pipeline->graphics.fs_uses_z = hdr->fs_uses_z;
@@ -5261,6 +5291,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
       struct fragcoord_state fc_state = {
          .location = clip_xy_loc,
          .vp_start = MAX2(fs_data.common.preamble.count, fs_data.common.shareds),
+         .pixel_center = fs_data.fs.rasterization_samples == 1,
       };
       nir_variable *in_clip =
          nir_variable_create(fs_nir, nir_var_shader_in, glsl_vec2_type(), "gpl_clip_xy");
@@ -5356,6 +5387,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   pvr_volcanic_setup_ubo_sh_spans(&fs_data, fs_nir, stage_layout,
+                                   &pipeline->graphics.fs_ubo_sh);
    pco_shader *fs_shader = pco_trans_nir(ctx, fs_nir, &fs_data, mem_ctx);
    if (!fs_shader)
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
@@ -5453,6 +5486,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
          hdr->fs_usc_temps = pipeline->graphics.fs_usc_temps;
          hdr->fs_usc_coeffs = pipeline->graphics.fs_usc_coeffs;
          hdr->fs_usc_shareds = pipeline->graphics.fs_usc_shareds;
+         hdr->fs_ubo_sh = pipeline->graphics.fs_ubo_sh;
          hdr->fs_entry_offset = pipeline->graphics.fs_entry_offset;
          hdr->fs_uses_w = pipeline->graphics.fs_uses_w;
          hdr->fs_uses_z = pipeline->graphics.fs_uses_z;
@@ -6522,6 +6556,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
                };
          }
       }
+      pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, vs_layout,
+                                      &pipeline->graphics.vs_ubo_sh);
       pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
       vk_free2(&device->vk.alloc, allocator, pipeline->graphics.vs_binary_copy);
       pipeline->graphics.vs_binary_copy = NULL;
@@ -6568,6 +6604,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pco_postprocess_nir(ctx, fs_nir, &fs_data);
       pvr_volcanic_setup_fragment_data(&device->pdevice->dev_info,
                                        pipeline, &fs_data, &vs_data, fs_nir, fs_layout);
+      pvr_volcanic_setup_ubo_sh_spans(&fs_data, fs_nir, fs_layout,
+                                      &pipeline->graphics.fs_ubo_sh);
       pco_shader *fs_shader = pco_trans_nir(ctx, fs_nir, &fs_data, mem_ctx);
       vk_free2(&device->vk.alloc, allocator, pipeline->graphics.fs_binary_copy);
       pipeline->graphics.fs_binary_copy = NULL;
@@ -7235,6 +7273,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.vs_usc_vtxins = hdr->vs_usc_vtxins;
                      pipeline->graphics.vs_usc_vtxouts = hdr->vs_usc_vtxouts;
                      pipeline->graphics.vs_usc_shareds = hdr->vs_usc_shareds;
+                     pipeline->graphics.vs_ubo_sh = hdr->vs_ubo_sh;
                      pipeline->graphics.vs_entry_offset = hdr->vs_entry_offset;
                      memcpy(pipeline->graphics.vs_desc_set_used, hdr->vs_desc_set_used,
                             sizeof(hdr->vs_desc_set_used));
@@ -7293,6 +7332,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.fs_usc_temps = hdr->fs_usc_temps;
                      pipeline->graphics.fs_usc_coeffs = hdr->fs_usc_coeffs;
                      pipeline->graphics.fs_usc_shareds = hdr->fs_usc_shareds;
+                     pipeline->graphics.fs_ubo_sh = hdr->fs_ubo_sh;
                      pipeline->graphics.fs_entry_offset = hdr->fs_entry_offset;
                      pipeline->graphics.fs_uses_w = hdr->fs_uses_w;
                      pipeline->graphics.fs_uses_z = hdr->fs_uses_z;
@@ -7520,6 +7560,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             }
          }
 
+         pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, pipeline->layout,
+                                         &pipeline->graphics.vs_ubo_sh);
          pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
          result = pvr_volcanic_upload_graphics_shader(device, pAllocator, vs_shader,
             &pipeline->graphics.vs_shader_bo, &pipeline->graphics.vs_binary_copy,
@@ -7584,6 +7626,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             }
          }
 
+         pvr_volcanic_setup_ubo_sh_spans(&fs_data, fs_nir, pipeline->layout,
+                                         &pipeline->graphics.fs_ubo_sh);
          pco_shader *fs_shader = pco_trans_nir(ctx, fs_nir, &fs_data, mem_ctx);
          result = pvr_volcanic_upload_graphics_shader(device, pAllocator, fs_shader,
             &pipeline->graphics.fs_shader_bo, &pipeline->graphics.fs_binary_copy,
@@ -7699,6 +7743,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                hdr->vs_usc_vtxins = pipeline->graphics.vs_usc_vtxins;
                hdr->vs_usc_vtxouts = pipeline->graphics.vs_usc_vtxouts;
                hdr->vs_usc_shareds = pipeline->graphics.vs_usc_shareds;
+               hdr->vs_ubo_sh = pipeline->graphics.vs_ubo_sh;
                hdr->vs_entry_offset = pipeline->graphics.vs_entry_offset;
                hdr->vertex_pds_info = pipeline->graphics.vertex_pds_info;
                hdr->vertex_pds_info.usc_exec_offset = PVR_DEV_ADDR(0U);
@@ -7742,6 +7787,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                hdr->fs_usc_temps = pipeline->graphics.fs_usc_temps;
                hdr->fs_usc_coeffs = pipeline->graphics.fs_usc_coeffs;
                hdr->fs_usc_shareds = pipeline->graphics.fs_usc_shareds;
+               hdr->fs_ubo_sh = pipeline->graphics.fs_ubo_sh;
                hdr->fs_entry_offset = pipeline->graphics.fs_entry_offset;
                hdr->fs_uses_w = pipeline->graphics.fs_uses_w;
                hdr->fs_uses_z = pipeline->graphics.fs_uses_z;

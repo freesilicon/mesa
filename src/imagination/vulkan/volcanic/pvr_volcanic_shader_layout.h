@@ -10,6 +10,19 @@
 #include "util/bitscan.h"
 #include "util/u_math.h"
 
+/* Only complete dwords are accessible. A dynamic descriptor's offset moves
+ * its base, not the end of the range relative to that base.
+ */
+static inline unsigned
+pvr_volcanic_ubo_dma_dwords(const pco_ubo_sh_span *span, uint64_t base, uint32_t size)
+{
+   const unsigned start = span->ubo_dword_offset * 4U;
+   if (!base || (base & 3U) || size <= start)
+      return 0;
+
+   return MIN2(span->dword_count, (size - start) / 4U);
+}
+
 static inline pco_range
 pvr_volcanic_alloc_static_sampler(pco_data *data)
 {

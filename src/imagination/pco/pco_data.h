@@ -168,14 +168,21 @@ typedef struct _pco_fs_data {
 
 #define PCO_VOLCANIC_MAX_UBO_SH_SPANS 24U
 
-/** Preloaded compute UBO span promoted directly into SH registers via DOUTD. */
+/** Preloaded UBO span promoted directly into SH registers via DOUTD. */
 typedef struct _pco_ubo_sh_span {
    uint16_t set;
    uint16_t binding;
    uint16_t ubo_dword_offset;
    uint16_t dword_count;
    uint16_t sh_start;
+   uint16_t desc_sh; /** Graphics descriptor in the patched stage SH image. */
 } pco_ubo_sh_span;
+
+typedef struct _pco_gfx_ubo_sh {
+   unsigned count;
+   /* Pixel PDS has room for 31 bursts: two per span and one tail. */
+   pco_ubo_sh_span spans[15];
+} pco_gfx_ubo_sh;
 
 /** PCO compute shader-specific data. */
 typedef struct _pco_cs_data {
@@ -227,7 +234,7 @@ typedef struct _pco_binding_data {
    /** The uploaded buffer base already includes the binding offset. */
    bool buffer_offset_is_zero;
 
-   /** A single static compute UBO eligible for a direct DOUTD preload. */
+   /** A single UBO eligible for a direct DOUTD preload. */
    bool ubo_sh_eligible;
 
    /** Volcanic in-memory descriptor byte/slot offsets (~0U if none/dynamic). */
@@ -336,6 +343,7 @@ typedef struct _pco_data {
 
    pco_common_data common;
    struct {
+      const pco_gfx_ubo_sh *gfx_ubo_sh;
       unsigned dma_batch_width; /**< Zero selects the default width. */
       unsigned shared_load_pairs; /**< Maximum lookahead for widening shared reads. */
       unsigned shared_load_words; /**< Maximum widened shared read size in dwords. */
