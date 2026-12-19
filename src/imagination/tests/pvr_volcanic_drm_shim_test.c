@@ -4190,6 +4190,25 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(p_vkEndCommandBuffer(rec_cbs[0]) == VK_SUCCESS);
       assert(list_length(&drv_rec->free_sub_cmds) == free_before - 1U);
 
+      /* A stream of single-use sizes should recycle idle datasets rather
+       * than fill the slots reserved for concurrent rendering.
+       */
+      const uint32_t limit = MAX2(pvr_q->device->volcanic_rt_cache.count,
+                                  PVR_VOLCANIC_RT_CACHE_REUSE_LIMIT);
+      for (uint32_t i = 0; i < limit * 2; i++) {
+         const VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { { 0, 0 }, { 256U + i, 96U } },
+            .layerCount = 1U,
+         };
+         assert(p_vkBeginCommandBuffer(rec_cbs[0], &reuse_begin) == VK_SUCCESS);
+         p_vkCmdBeginRendering(rec_cbs[0], &ri);
+         p_vkCmdEndRendering(rec_cbs[0]);
+         assert(p_vkEndCommandBuffer(rec_cbs[0]) == VK_SUCCESS);
+         assert(p_vkResetCommandBuffer(rec_cbs[0], 0) == VK_SUCCESS);
+         assert(pvr_q->device->volcanic_rt_cache.count <= limit);
+      }
+
       p_vkDestroyFence(device, rec_fence, NULL);
       p_vkDestroyCommandPool(device, rpool, NULL);
    }
@@ -6254,6 +6273,41 @@ static int run_shim_test_cache(enum fence_mode mode,
 
       p_vkDestroyPipeline(device, warm_pipe, NULL);
       p_vkDestroyPipeline(device, cold_pipe, NULL);
+
+      /* The cache producer runs with disk caching disabled. Force the
+       * implicit cache to wrap, then probe the newest and oldest keys.
+       */
+      if (cache_out_fd >= 0) {
+         const struct pvr_volcanic_pipeline_cache *mem =
+            &pvr_device_from_handle(device)->volcanic.mem_cache;
+         VkSpecializationInfo spec = cc_spec;
+         uint64_t key = cc_nonce;
+         spec.pData = &key;
+         VkComputePipelineCreateInfo ci = cc_ci;
+         ci.stage.pSpecializationInfo = &spec;
+         ci.flags = 0;
+         VkPipeline pipe;
+         for (unsigned i = 0; i <= ARRAY_SIZE(mem->entries); i++) {
+            key = cc_nonce + i;
+            assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci,
+                                              NULL, &pipe) == VK_SUCCESS);
+            p_vkDestroyPipeline(device, pipe, NULL);
+            assert(mem->bytes <= PVR_VOLCANIC_PIPELINE_CACHE_BYTES);
+            assert(mem->count <= ARRAY_SIZE(mem->entries));
+         }
+         ci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+         assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci,
+                                           NULL, &pipe) == VK_SUCCESS);
+         p_vkDestroyPipeline(device, pipe, NULL);
+         key = cc_nonce;
+         assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci,
+                                           NULL, &pipe) == VK_PIPELINE_COMPILE_REQUIRED);
+         assert(pipe == VK_NULL_HANDLE);
+         /* Evicting the implicit entry must not affect the application cache. */
+         assert(p_vkCreateComputePipelines(device, pcache, 1, &ci,
+                                           NULL, &pipe) == VK_SUCCESS);
+         p_vkDestroyPipeline(device, pipe, NULL);
+      }
       p_vkDestroyPipelineCache(device, pcache, NULL);
 
       /* Push descriptor set + template + partially-bound layout smoke. */

@@ -919,6 +919,20 @@ static enum pvr_volcanic_cdm_fence_mode pvr_volcanic_get_cdm_fence_mode(void)
    return PVR_VOLCANIC_CDM_FENCE_LEGACY;
 }
 
+static void pvr_volcanic_finish_pipeline_cache(struct pvr_device *device)
+{
+   struct pvr_volcanic_pipeline_cache *mem = &device->volcanic.mem_cache;
+
+   /* Weak references are removed on the last unref, before cache teardown. */
+   for (uint32_t i = 0; i < mem->count; i++) {
+      const uint32_t idx = (mem->first + i) % ARRAY_SIZE(mem->entries);
+      vk_pipeline_cache_object_unref(&device->vk, &mem->entries[idx]->base);
+   }
+   simple_mtx_destroy(&mem->mtx);
+   if (mem->cache)
+      vk_pipeline_cache_destroy(mem->cache, NULL);
+}
+
 VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                      const VkDeviceCreateInfo *pCreateInfo,
                                      const VkAllocationCallbacks *pAllocator,
@@ -1050,8 +1064,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    const struct vk_pipeline_cache_create_info mem_cache_info = {
       .force_enable = true,
+      .weak_ref = true,
    };
-   device->volcanic.mem_cache =
+   simple_mtx_init(&device->volcanic.mem_cache.mtx, mtx_plain);
+   device->volcanic.mem_cache.cache =
       vk_pipeline_cache_create(&device->vk, &mem_cache_info, NULL);
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
@@ -1234,10 +1250,7 @@ err_dec_device_count:
    pvr_volcanic_finish_suballocators(device, unquiesced);
    pvr_bo_store_destroy(device);
 err_vk_device_finish:
-   if (device->volcanic.mem_cache) {
-      vk_pipeline_cache_destroy(device->volcanic.mem_cache, NULL);
-      device->volcanic.mem_cache = NULL;
-   }
+   pvr_volcanic_finish_pipeline_cache(device);
    vk_device_finish(&device->vk);
 err_free_device:
    vk_free2(&instance->vk.alloc, pAllocator, device);
@@ -1314,10 +1327,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_winsys_destroy(device->ws);
    p_atomic_dec(&device->instance->active_device_count);
 
-   if (device->volcanic.mem_cache) {
-      vk_pipeline_cache_destroy(device->volcanic.mem_cache, NULL);
-      device->volcanic.mem_cache = NULL;
-   }
+   pvr_volcanic_finish_pipeline_cache(device);
    vk_device_finish(&device->vk);
    vk_free2(&device->instance->vk.alloc, pAllocator, device);
 }
