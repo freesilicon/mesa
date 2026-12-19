@@ -281,6 +281,14 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
       smp_flags.array = true;
    }
 
+   /* Volcanic compares each tap before filtering. Dref follows the layer
+    * and precedes the LOD or gradients.
+    */
+   if (params->dref) {
+      comps[count++] = params->dref;
+      smp_flags.dref = true;
+   }
+
    /* Emit LOD (if present). */
    bool lod_present = false;
    assert(!!params->lod_ddx == !!params->lod_ddy);
@@ -366,8 +374,6 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
    if (params->write_data) {
       for (unsigned c = 0; c < params->write_data->num_components; ++c)
          comps[count++] = nir_channel(b, params->write_data, c);
-
-      smp_flags.wrt = true;
    }
 
    /* Pad out the rest of the data words. */
@@ -765,6 +771,10 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       if (proj)
          comparator = nir_fdiv(b, comparator, proj);
 
+      if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC && tex->is_shadow &&
+          tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->op != nir_texop_tg4)
+         params.dref = comparator;
+
       BITSET_CLEAR(tex_src_set, nir_tex_src_comparator);
    }
 
@@ -807,7 +817,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
    nir_intrinsic_set_access(smp, (enum gl_access_qualifier)tex->backend_flags);
 
-   if (tex->is_shadow) {
+   if (tex->is_shadow && !params.dref) {
       nir_def *compare_op =
          nir_load_smp_meta_pco(b,
                                1,

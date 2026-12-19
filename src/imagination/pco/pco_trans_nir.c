@@ -2864,14 +2864,16 @@ static pco_instr *lower_smp(trans_ctx *tctx,
    bool is_dyn = is_dynidx_tex_state || is_dynidx_smp_state;
    assert(!is_dyn || (nir_tex_state->intrinsic != nir_intrinsic_load_preamble));
 
-   pco_instr *smp =
-      pco_instr_create(tctx->func, !smp_flags.wrt, is_dyn ? 10u : 6u);
+   const bool wrt = intr->intrinsic == nir_intrinsic_smp_write_pco;
+   pco_instr *smp = pco_instr_create(tctx->func, !wrt, is_dyn ? 10u : 6u);
 
-   smp->op = smp_flags.wrt ? (is_dyn ? PCO_OP_SMP_WRT_DYNIDX : PCO_OP_SMP_WRT)
-                           : (is_dyn ? PCO_OP_SMP_DYNIDX : PCO_OP_SMP);
+   smp->op = wrt ? (is_dyn ? PCO_OP_SMP_WRT_DYNIDX : PCO_OP_SMP_WRT)
+                 : (is_dyn ? PCO_OP_SMP_DYNIDX : PCO_OP_SMP);
 
-   if (!smp_flags.wrt)
+   if (!wrt) {
       smp->dest[0] = *dest;
+      pco_instr_set_dref(smp, smp_flags.dref);
+   }
 
    smp->src[0] = pco_ref_drc(PCO_DRC_0);
    smp->src[1] = tex_state;
@@ -2900,7 +2902,7 @@ static pco_instr *lower_smp(trans_ctx *tctx,
    pco_instr_set_array(smp, smp_flags.array);
    pco_instr_set_integer(smp, smp_flags.integer);
 
-   if (smp_flags.wrt)
+   if (wrt)
       pco_instr_set_mcu_cache_mode_st(smp, get_st_cache_mode(intr, tctx));
    else
       pco_instr_set_mcu_cache_mode_ld(smp, get_ld_cache_mode(intr));

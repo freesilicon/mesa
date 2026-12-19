@@ -553,6 +553,7 @@ struct pco_volcanic_smp {
    bool pplod;        /* W2[12]: true for per-pixel LOD appended after (u, v) */
    bool wrt;          /* W1[3]: true for image write (smp.wrt) */
    bool array;        /* W2[1]: true for arrayed texture lookup */
+   bool dref;         /* W2[7]: compare depth before filtering */
    bool soo;          /* W2[15]: true for sample offset (texelFetchOffset / tg4Offset) */
    bool sno;          /* W2[28]: true for MSAA sample index appended to coord */
    struct pco_volcanic_reg img_base; /* SH (4..512 aligned conceptually) */

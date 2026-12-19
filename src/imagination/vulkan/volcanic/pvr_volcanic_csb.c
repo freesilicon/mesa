@@ -1042,7 +1042,8 @@ void pvr_volcanic_emit_coeff_pds(
 
    const unsigned gouraud = VOLCANIC_PDSINST_DOUTI_SHADEMODEL_GOURUAD;
    if (info->emit_z)
-      qws[num_qws++] = pvr_volcanic_pack_douti_qw(dest_cf++, 1, 1, false, gouraud);
+      qws[num_qws++] = pvr_volcanic_pack_douti_qw(dest_cf++, 1, 1, false, gouraud) |
+                       (info->bias_z ? BITFIELD_BIT(27) : 0U);
    if (info->emit_w)
       qws[num_qws++] = pvr_volcanic_pack_douti_qw(dest_cf++, 0, 1, false, gouraud);
 
@@ -2393,12 +2394,14 @@ uint32_t pvr_volcanic_pack_pixel_output_ctrl(const struct pvr_device_info *dev_i
    return word;
 }
 
-uint32_t pvr_volcanic_pack_cr_isp_xtp_pipe_enable(uint32_t pipe_width_mode)
+uint32_t pvr_volcanic_pack_cr_isp_xtp_pipe_enable(uint32_t pipe_width_mode,
+                                                  bool dbias_is_int)
 {
    uint32_t word = 0U;
 
    pvr_csb_pack (&word, CR_ISP_XTP_PIPE_ENABLE, reg) {
       reg.pipe_width_mode = pipe_width_mode;
+      reg.dbias_is_int = dbias_is_int;
    }
 
    return word;

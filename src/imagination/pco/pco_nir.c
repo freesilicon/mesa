@@ -2718,7 +2718,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          !writes_depth && !nir->info.writes_memory &&
          data->fs.z_replicate == ~0u;
       const bool no_isp_feedback =
-         is_volcanic && !internal &&
+         is_volcanic && !internal && !data->fs.depth_clamp.count &&
          !writes_sample_mask &&
          (!nir->info.fs.uses_discard || color_only_discard) &&
          !data->fs.uses.alpha_to_coverage && !writes_depth &&

@@ -1973,6 +1973,7 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
    vbit_set(w, 2, 15, in->soo ? 1U : 0U);
    vbit_set(w, 2, 28, in->sno ? 1U : 0U);
    vbit_set(w, 2, 1, in->array ? 1U : 0U);
+   vbit_set(w, 2, 7, in->dref ? 1U : 0U);
    vbits_put(w, smp_img_bits, 10, im);
    vbits_put(w, smp_smp_bits, 10, sm);
    vbits_put(w, smp_dst_bits, 8, ds);
@@ -2019,6 +2020,7 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
    out->soo = vbit_get(w, 2, 15) != 0;
    out->sno = vbit_get(w, 2, 28) != 0;
    out->array = vbit_get(w, 2, 1) != 0;
+   out->dref = vbit_get(w, 2, 7) != 0;
    out->lod_mode = (uint8_t)((w[0] >> 24) & 3U);
    out->lod_high = vbit_get(w, 0, 24) != 0;
 
@@ -11040,6 +11042,7 @@ imadd64_unfolded:
          .pplod = pplod,
          .wrt = false,
          .array = pco_instr_get_array(instr),
+         .dref = pco_instr_get_dref(instr),
          .soo = pco_instr_get_soo(instr),
          .sno = pco_instr_get_sno(instr),
          .img_base = img,

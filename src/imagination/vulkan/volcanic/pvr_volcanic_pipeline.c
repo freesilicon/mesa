@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          9U
+#define PVR_VOLCANIC_CACHE_VERSION          10U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -325,6 +325,12 @@ pvr_volcanic_pipeline_robust_buffer_access(const struct pvr_device *device,
              VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
 }
 
+static bool pvr_volcanic_needs_depth_clamp(const struct pvr_volcanic_pipeline *pipeline)
+{
+   return pipeline->graphics.depth_clamp_enable ||
+          BITSET_TEST(pipeline->graphics.dynamic_states, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE);
+}
+
 static bool
 pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
                                     const struct pvr_volcanic_pipeline *pipeline,
@@ -405,7 +411,8 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
             (fs_data->fs.uses.alpha_to_one ? 2U : 0U) |
             (color_only_discard ? 4U : 0U) |
             (pipeline->graphics.sample_shading_enable ? 8U : 0U) |
-            (fs_data->fs.blend_opts.logicop_enable ? 16U : 0U),
+            (fs_data->fs.blend_opts.logicop_enable ? 16U : 0U) |
+            (pvr_volcanic_needs_depth_clamp(pipeline) ? 32U : 0U),
          (uint32_t)fs_data->fs.blend_opts.logicop_func,
          pipeline->graphics.color_attachment_count,
       };
@@ -1182,6 +1189,27 @@ static uint32_t generic_varying_mask(nir_shader *nir, nir_variable_mode mode)
    return mask;
 }
 
+static void lower_fragment(struct pvr_volcanic_pipeline *pipeline,
+                           pco_ctx *ctx, nir_shader *vs, nir_shader *fs,
+                           pco_data *data)
+{
+   /* With Z clipping off, the ISP interpolates clamped vertex depths.
+    * Use unclamped Z and depth feedback instead. Share the viewport upload
+    * with FragCoord.xy. Leave early tests and shader-selected viewports
+    * to the clipper: they can't use a single late depth range.
+    */
+   if (pvr_volcanic_needs_depth_clamp(pipeline) && !fs->info.fs.early_fragment_tests &&
+       !(vs && (vs->info.outputs_written & VARYING_BIT_VIEWPORT))) {
+      const unsigned start = MAX2(data->common.preamble.count, data->common.shareds);
+      const unsigned count = PVR_VOLCANIC_FS_VIEWPORT_XYZ_DWORDS;
+      pipeline->graphics.fs_fragcoord_vp_start = start;
+      pipeline->graphics.fs_fragcoord_vp_count = count;
+      data->fs.depth_clamp = (pco_range){ .start = start + 4, .count = 2 };
+      data->common.shareds = data->common.preamble.count = start + count;
+   }
+   pco_lower_nir(ctx, fs, data);
+}
+
 static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
                                   nir_shader *vs, nir_shader *fs, pco_data *fs_data)
 {
@@ -1203,9 +1231,13 @@ static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
    out->data.location = in->data.location = state.location;
    out->data.interpolation = in->data.interpolation = INTERP_MODE_SMOOTH;
 
-   fs_data->common.shareds = fs_data->common.preamble.count = state.vp_start + 4;
-   pipeline->graphics.fs_fragcoord_vp_start = state.vp_start;
-   pipeline->graphics.fs_fragcoord_vp_count = 4;
+   if (fs_data->fs.depth_clamp.count) {
+      state.vp_start = pipeline->graphics.fs_fragcoord_vp_start;
+   } else {
+      fs_data->common.shareds = fs_data->common.preamble.count = state.vp_start + 4;
+      pipeline->graphics.fs_fragcoord_vp_start = state.vp_start;
+      pipeline->graphics.fs_fragcoord_vp_count = 4;
+   }
    nir_shader_intrinsics_pass(vs, export_clip_xy, nir_metadata_control_flow, &state);
    nir_shader_intrinsics_pass(fs, lower_fragcoord_xy, nir_metadata_control_flow, &state);
    return VK_SUCCESS;
@@ -3742,6 +3774,7 @@ static VkResult pvr_volcanic_upload_coeff_pds(
       .flat_vertex = pipeline->graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
       .emit_z = pipeline->graphics.fs_uses_z,
       .emit_w = pipeline->graphics.fs_uses_w,
+      .bias_z = pvr_volcanic_bias_feedback_z(pipeline),
    };
    if (!info.smooth && !info.flat && !info.npc && !info.emit_z && !info.emit_w)
       return VK_SUCCESS;
@@ -6523,7 +6556,7 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pco_rev_link_nir(ctx, vs_nir, fs_nir);
    }
    if (fs_nir)
-      pco_lower_nir(ctx, fs_nir, &fs_data);
+      lower_fragment(pipeline, ctx, vs_nir, fs_nir, &fs_data);
 
    VkResult result = VK_SUCCESS;
    if (vs_nir) {
@@ -7558,7 +7591,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          goto fail;
 
       if (fs_nir)
-         pco_lower_nir(ctx, fs_nir, &fs_data);
+         lower_fragment(pipeline, ctx, vs_nir, fs_nir, &fs_data);
 
       if (result == VK_SUCCESS && vs_nir) {
          const bool allow_psiz =

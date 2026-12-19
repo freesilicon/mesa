@@ -369,6 +369,7 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          VK_COMPARE_OP_NEVER;
 
    pvr_csb_pack (&sampler->descriptor.words[0], TEXSTATE_SAMPLER_WORD0, word) {
+      word.cmp_mode = sampler->descriptor.meta[PCO_SAMPLER_META_COMPARE_OP];
       word.magfilter = pvr_volcanic_sampler_filter(pCreateInfo->magFilter);
       word.minfilter = pvr_volcanic_sampler_filter(pCreateInfo->minFilter);
       word.mipfilter =

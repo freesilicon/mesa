@@ -69,6 +69,11 @@ and 16-byte indirect Pixel Shader Descriptor Table definitions.
     <value name="PUNCH_THROUGH" value="2" />
     <value name="DEPTH_FEEDBACK" value="5" />
   </enum>
+  <enum name="CLIP_MODE">
+    <value name="NO_FRONT_OR_REAR" value="0" />
+    <value name="FRONT_REAR" value="1" />
+    <value name="FRONT_REAR_DEPTH" value="2" />
+  </enum>
   <!-- [V-HW:hw_csb_render_compute] enum REGION_CLIP_MODE -->
   <enum name="REGION_CLIP_MODE">
     <value name="INSIDE" value="0" />
@@ -230,7 +235,7 @@ and 16-byte indirect Pixel Shader Descriptor Table definitions.
     <field name="winding_ccw" start="16" end="16" type="bool" />
     <field name="gs_output_topology" start="13" end="14" type="GS_OUTPUT_TOPOLOGY" />
     <field name="pres_prim_id_mode" start="12" end="12" type="bool" />
-    <field name="clip_mode" start="10" end="10" type="bool" />
+    <field name="clip_mode" start="10" end="11" type="CLIP_MODE" />
     <field name="drawclippededges" start="9" end="9" type="bool" />
     <field name="flatshade_vtx" start="7" end="8" type="FLATSHADE" />
     <field name="wclampen" start="5" end="5" type="bool" />

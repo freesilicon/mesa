@@ -1332,6 +1332,7 @@ static uint32_t pvr_volcanic_frag_flags(
 
 struct pvr_volcanic_cmd_3d_common {
    uint64_t multisample_ctl;
+   uint32_t isp_xtp_pipe_enable;
    uint32_t msaa_mode;
    uint32_t isp_ctl;
    uint32_t isp_rgn_stride;
@@ -1350,6 +1351,9 @@ static struct pvr_volcanic_cmd_3d_common pvr_volcanic_compute_cmd_3d_common(
       .msaa_mode = parsed->isp_aa
                       ? (parsed->isp_aa & 0x3U)
                       : MIN2(util_logbase2(MAX2(meta->samples, 1U)), 3U),
+      /* Keep bit 0 clear. Only 8DW width and integer bias vary. */
+      .isp_xtp_pipe_enable = PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK |
+         (parsed->isp_xtp_pipe_enable & (BITFIELD_BIT(1) | BITFIELD_BIT(11))),
       .isp_ctl = parsed->isp_ctl,
       .flags = pvr_volcanic_frag_flags(state),
    };
@@ -1390,9 +1394,7 @@ static void pvr_volcanic_fill_cmd_3d_70(
    dst->isp_bgobjdepth = parsed->isp_bgobjdepth;
    dst->isp_bgobjvals = parsed->isp_bgobjvals;
    dst->isp_msaa_mode = c.msaa_mode;
-   /* BIT(0) must remain clear on Volcanic 3D ISP_CTL base; preserve 8DW (BIT(1)). */
-   dst->isp_xtp_pipe_enable =
-      PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK | (parsed->isp_xtp_pipe_enable & 2U);
+   dst->isp_xtp_pipe_enable = c.isp_xtp_pipe_enable;
    dst->isp_ctl = c.isp_ctl;
    dst->event_pixel_pds_data = parsed->event_pixel_pds_data;
    dst->render_target_index = parsed->view_idx;
@@ -1450,9 +1452,8 @@ static void pvr_volcanic_fill_cmd_3d_71(
    dst->isp_bgobjvals = parsed->isp_bgobjvals;
    dst->isp_msaa_mode[0] = c.msaa_mode;
    dst->isp_msaa_mode[1] = c.msaa_mode;
-   const uint32_t xtp_width = parsed->isp_xtp_pipe_enable & 2U;
-   dst->isp_xtp_pipe_enable[0] = PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK | xtp_width;
-   dst->isp_xtp_pipe_enable[1] = PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK | xtp_width;
+   dst->isp_xtp_pipe_enable[0] = c.isp_xtp_pipe_enable;
+   dst->isp_xtp_pipe_enable[1] = c.isp_xtp_pipe_enable;
    dst->isp_ctl[0] = c.isp_ctl;
    dst->isp_ctl[1] = c.isp_ctl;
    dst->event_pixel_pds_data = parsed->event_pixel_pds_data;

@@ -163,8 +163,8 @@ component streams whose QWORD0[63:56] carries an 8-bit DCE opcode.
   </struct>
   <!-- [V-HW:hw_csb_render_compute] struct DEPTH_BIAS1 -->
   <struct name="DEPTH_BIAS1" length="2">
-    <field name="clamp" start="32" end="63" type="float" />
-    <field name="slope_factor" start="0" end="31" type="float" />
+    <field name="slope_factor" start="32" end="63" type="float" />
+    <field name="clamp" start="0" end="31" type="float" />
   </struct>
   <!-- [V-HW:hw_csb_render_compute] struct SAMPLE_MASK -->
   <struct name="SAMPLE_MASK" length="2">

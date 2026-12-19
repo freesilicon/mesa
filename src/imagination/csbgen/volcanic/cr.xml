@@ -271,6 +271,7 @@ Clean-room Volcanic Control Register (CR) definitions with verified provenance:
   </struct>
   <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct ISP_XTP_PIPE_ENABLE -->
   <struct name="ISP_XTP_PIPE_ENABLE" length="1">
+    <field name="dbias_is_int" start="11" end="11" type="bool" />
     <field name="pipe_width_mode" start="0" end="1" type="ISP_XTP_PIPE_WIDTH" />
   </struct>
   <!-- [UPSTREAM-DRM] [V-HW:hw_csb_render_compute] struct ISP_AA -->

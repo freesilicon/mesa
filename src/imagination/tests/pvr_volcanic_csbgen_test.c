@@ -1028,7 +1028,10 @@ int main(void)
    assert(pvr_volcanic_restart_index(VOLCANIC_DCE_INDEX_TYPE_UINT16) == UINT16_MAX);
    assert(pvr_volcanic_restart_index(VOLCANIC_DCE_INDEX_TYPE_UINT32) == UINT32_MAX);
    uint64_t db_qws[2] = { 0 };
+   pvr_volcanic_pack_dce_depth_bias(0, -2.0f, 0, db_qws);
+   test_check(db_qws[1] == UINT64_C(0xc000000000000000), "negative slope in high word");
    pvr_volcanic_pack_dce_depth_bias(1.5f, 2.25f, 0.5f, db_qws);
+   test_check(db_qws[1] == UINT64_C(0x401000003f000000), "slope above clamp");
    struct VOLCANIC_DCE_DEPTH_BIAS0 db0 =
       pvr_csb_unpack(&db_qws[0], DCE_DEPTH_BIAS0);
    struct VOLCANIC_DCE_DEPTH_BIAS1 db1 =
@@ -1344,7 +1347,10 @@ int main(void)
           isp_ctl_u.upass_and_mode_ctl == 0x7540U);
 
    uint32_t xtp = pvr_volcanic_pack_cr_isp_xtp_pipe_enable(
-      VOLCANIC_CR_ISP_XTP_PIPE_WIDTH_8DW);
+      VOLCANIC_CR_ISP_XTP_PIPE_WIDTH_8DW, false);
+   test_check(pvr_volcanic_pack_cr_isp_xtp_pipe_enable(
+                 VOLCANIC_CR_ISP_XTP_PIPE_WIDTH_8DW, true) == (xtp | BITFIELD_BIT(11)),
+              "integer depth bias preserves pipe width");
    struct VOLCANIC_CR_ISP_XTP_PIPE_ENABLE xtp_u =
       pvr_csb_unpack(&xtp, CR_ISP_XTP_PIPE_ENABLE);
    assert(xtp_u.pipe_width_mode == VOLCANIC_CR_ISP_XTP_PIPE_WIDTH_8DW);
@@ -1889,6 +1895,32 @@ int main(void)
    assert(pvr_volcanic_passtype(true, false, false, true) == VOLCANIC_TA_PASSTYPE_TRANSLUCENT);
    assert(pvr_volcanic_passtype(true, false, true, true) == VOLCANIC_TA_PASSTYPE_PUNCH_THROUGH);
    assert(pvr_volcanic_passtype(true, true, true, true) == VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK);
+
+   /* Clamp after interpolation: send unclamped Z to the shader and use
+    * its depth for the ISP test. Don't clip away the outside portions.
+    */
+   {
+      struct pvr_volcanic_ppp_single_vp_info clamp = ppp_info;
+      clamp.clip_mode = VOLCANIC_TA_CLIP_MODE_NO_FRONT_OR_REAR;
+      clamp.unclamped_z_pres = true;
+      clamp.passtype = pvr_volcanic_passtype(true, true, false, false);
+      uint32_t words[23];
+      test_check(pvr_volcanic_pack_ppp_single_viewport_state(
+                    &clamp, words, ARRAY_SIZE(words)) == ARRAY_SIZE(words) &&
+                    ((words[2] >> 25) & 7) == VOLCANIC_TA_PASSTYPE_DEPTH_FEEDBACK &&
+                    (words[15] & BITFIELD_BIT(21)) && !(words[19] & (3U << 10)),
+                 "depth clamp uses unclipped Z and ISP depth feedback");
+      clamp.clip_mode = VOLCANIC_TA_CLIP_MODE_FRONT_REAR_DEPTH;
+      clamp.unclamped_z_pres = false;
+      clamp.passtype = pvr_volcanic_passtype(false, false, false, false);
+      pvr_volcanic_pack_ppp_single_viewport_state(&clamp, words, ARRAY_SIZE(words));
+      test_check(((words[19] >> 10) & 3) == 2 && !(words[15] & BITFIELD_BIT(21)),
+                 "clamp without a fragment shader generates clamped primitives");
+      struct pvr_volcanic_compute_pds_prog prog;
+      const struct pvr_volcanic_coeff_pds_info coeff = { .emit_z = true, .bias_z = true };
+      pvr_volcanic_emit_coeff_pds(&coeff, &prog);
+      test_check(prog.data[0] == 0x0b000202, "depth bias applied to feedback Z");
+   }
 
    /* Packet 54 §2.3: PASSTYPE_TRANSLUCENT + disable_tri_merge via _ex. */
    {

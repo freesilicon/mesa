@@ -6716,6 +6716,26 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
       ralloc_free(b.shader);
    }
 
+   /* Even an empty fragment shader needs interpolated Z for depth clamp. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_depth_clamp");
+      b.shader->info.internal = false;
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 1;
+      data.fs.depth_clamp = (pco_range){ .start = 4, .count = 2 };
+      data.common.preamble.count = data.common.shareds = 6;
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      test_check(data.fs.uses.z && data.fs.uses.depth_feedback &&
+                    !data.fs.uses.no_isp_feedback,
+                 "depth clamp keeps fragment Z and ISP feedback");
+      ralloc_free(b.shader);
+   }
+
    /* 2. 4x MSAA fragment shader with discard/demote must keep ISP feedback
     *    through production preprocess -> lower ordering (no manual gather).
     */
@@ -10362,10 +10382,23 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
       ralloc_free(b.shader);
    }
 
-   /* 4. Shadow sampler2DShadow (PCO_OP_ALPHATST runtime compare_op). */
-   {
+   /* A shadow lookup must compare before filtering. Gathers still compare
+    * individual raw taps, not a filtered result.
+    */
+   const struct {
+      nir_texop op;
+      bool array;
+      unsigned lodm;
+   } shadows[] = {
+      { nir_texop_tex, false, 3 },
+      { nir_texop_txl, true, 1 },
+      { nir_texop_txd, true, 2 },
+      { nir_texop_tg4, false, 1 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(shadows); i++) {
+      const bool gather = shadows[i].op == nir_texop_tg4;
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "volcanic_shadow_alphatst");
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "volcanic_shadow");
       b.shader->info.internal = false;
       nir_variable *in_uvz = nir_variable_create(b.shader, nir_var_shader_in,
                                                  glsl_vec_type(3), "uvz");
@@ -10375,34 +10408,52 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
       out_c->data.location = FRAG_RESULT_DATA0;
 
       nir_def *uvz = nir_load_var(&b, in_uvz);
-      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
-      tex->op = nir_texop_tex;
+      const unsigned extra = shadows[i].op == nir_texop_txd ? 2 :
+                             shadows[i].op == nir_texop_txl ? 1 : 0;
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2 + extra);
+      tex->op = shadows[i].op;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       tex->is_shadow = true;
       tex->is_new_style_shadow = true;
       tex->dest_type = nir_type_float32;
-      tex->coord_components = 2;
+      tex->is_array = shadows[i].array;
+      tex->coord_components = tex->is_array ? 3 : 2;
       tex->texture_index = pco_pack_desc(0U, 0U);
       tex->sampler_index = pco_pack_desc(0U, 0U);
-      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_channels(&b, uvz, 0x3));
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        tex->is_array ? uvz : nir_channels(&b, uvz, 3));
       tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator, nir_channel(&b, uvz, 2));
-      nir_def_init(&tex->instr, &tex->def, 1, 32);
+      if (tex->op == nir_texop_txl)
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, uvz, 0));
+      if (tex->op == nir_texop_txd) {
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ddx, nir_channels(&b, uvz, 3));
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_ddy, nir_channels(&b, uvz, 6));
+      }
+      nir_def_init(&tex->instr, &tex->def, gather ? 4 : 1, 32);
       nir_builder_instr_insert(&b, &tex->instr);
-      nir_def *s = &tex->def;
-      nir_store_var(&b, out_c, nir_vec4(&b, s, s, s, nir_imm_float(&b, 1.0f)), 0xf);
+      nir_store_var(&b, out_c, gather ? &tex->def : nir_replicate(&b, &tex->def, 4), 0xf);
 
       pco_shader *sh = compile_volcanic_tex_test_fs(ctx, &b, mem_ctx, 1U, false, true);
       const uint32_t *words = pco_shader_binary_data(sh);
       const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
       bool saw_fcomp = false;
+      unsigned samples = 0;
       for (unsigned w = 0, len; w < count; w += len) {
          len = pco_volcanic_packet_len(words + w, count - w);
+         struct pco_volcanic_smp smp;
+         if (pco_volcanic_decode_smp(words + w, len, &smp, NULL)) {
+            samples++;
+            test_check(smp.dref == !gather && !!(words[w + 2] & BITFIELD_BIT(7)) == !gather &&
+                          smp.array == shadows[i].array && smp.lodm == shadows[i].lodm &&
+                          smp.sb_mode == (gather ? 4 : 3),
+                       "shadow SMP depth comparison, layer and LOD mode");
+         }
          struct pco_volcanic_fop fop;
          if (pco_volcanic_decode_fop(words + w, len, &fop, NULL) &&
              fop.op == PCO_VOLCANIC_FOP_FCOMP)
             saw_fcomp = true;
       }
-      test_check(saw_fcomp, "shadow alphatst emits FOP.FCOMP");
+      test_check(samples == 1 && saw_fcomp == gather, "only shadow gathers use FCOMP");
       ralloc_free(b.shader);
    }
 

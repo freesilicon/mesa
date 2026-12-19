@@ -6606,6 +6606,12 @@ pvr_volcanic_sub_cmd_isp_mode_ctl(const struct pvr_volcanic_sub_cmd *sub_cmd)
    return process_empty_tiles ? 0x7540U : 0x7500U;
 }
 
+static bool pvr_volcanic_d24_bias(VkFormat format)
+{
+   return format == VK_FORMAT_D24_UNORM_S8_UINT ||
+          format == VK_FORMAT_X8_D24_UNORM_PACK32;
+}
+
 static void pvr_volcanic_setup_render_pass_pbe_isp(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -6677,7 +6683,8 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    const uint32_t active_regs = MAX2(mrt.tile_buffer_regs, sub_cmd->pout_dwords);
    sub_cmd->isp_xtp_pipe_enable = pvr_volcanic_pack_cr_isp_xtp_pipe_enable(
       active_regs > 4U ? VOLCANIC_CR_ISP_XTP_PIPE_WIDTH_8DW
-                       : VOLCANIC_CR_ISP_XTP_PIPE_WIDTH_4DW);
+                       : VOLCANIC_CR_ISP_XTP_PIPE_WIDTH_4DW,
+      pvr_volcanic_d24_bias(sub_cmd->ds_format));
 
    struct pvr_volcanic_eot_rt eot_rts[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS] = { 0 };
    uint32_t eot_rt_count = 0U;
@@ -7537,10 +7544,13 @@ static bool pvr_volcanic_build_stage_sh_pds(
    if (fragment && pipe->graphics.fs_fragcoord_vp_count) {
       float half_w = viewport->width * 0.5f;
       float half_h = viewport->height * 0.5f;
-      const float values[] = { viewport->x + half_w, viewport->y + half_h, half_w, half_h };
+      const float values[] = { viewport->x + half_w, viewport->y + half_h, half_w, half_h,
+                               MIN2(viewport->minDepth, viewport->maxDepth),
+                               MAX2(viewport->minDepth, viewport->maxDepth) };
       unsigned start = pipe->graphics.fs_fragcoord_vp_start;
-      assert(start + ARRAY_SIZE(values) <= total_sh_dw);
-      memcpy(sh_buf + start, values, sizeof(values));
+      unsigned count = pipe->graphics.fs_fragcoord_vp_count;
+      assert(count <= ARRAY_SIZE(values) && start + count <= total_sh_dw);
+      memcpy(sh_buf + start, values, count * sizeof(float));
    }
    if (fragment && pipe->graphics.fs_blend_consts_count) {
       const float *values = pipe->graphics.dynamic_blend_constants
@@ -8137,15 +8147,26 @@ static void pvr_volcanic_emit_dce_draw_common(
       pvr_volcanic_is_polygon_topology(topology) ? PCO_FRONT_FACE_OP_NOP
                                                  : PCO_FRONT_FACE_OP_TRUE;
 
+   const bool depth_clamp_enable =
+      (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) &&
+       BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE))
+         ? dyn->rs.depth_clamp_enable
+         : (pipe ? pipe->graphics.depth_clamp_enable : false);
+
    /* FS shared-register descriptor upload (DOUTD -> SH) via shared helper. */
    if (pipe && pipe->graphics.fs_usc_shareds > 0U) {
       struct pvr_volcanic_compute_pds_prog tex_pds = { 0 };
       pvr_dev_addr_t code_off;
       pvr_dev_addr_t data_off;
       uint32_t data_dw;
+      VkViewport fs_vp = vp;
+      if (!depth_clamp_enable) {
+         fs_vp.minDepth = 0.0f;
+         fs_vp.maxDepth = 1.0f;
+      }
       if (!pvr_volcanic_build_stage_sh_pds(cmd_buffer,
                                            pipe,
-                                           &vp,
+                                           &fs_vp,
                                            front_face_op,
                                            pipe->graphics.fs_desc_set_used,
                                            pipe->graphics.fs_desc_set_in_memory,
@@ -8236,24 +8257,30 @@ static void pvr_volcanic_emit_dce_draw_common(
        BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE))
          ? dyn->rs.rasterizer_discard_enable
          : (pipe ? pipe->graphics.rasterizer_discard : false);
-   const bool depth_bias_enable =
+   const bool depth_bias_active =
       (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE) &&
        BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE))
          ? dyn->rs.depth_bias.enable
          : (pipe ? pipe->graphics.depth_bias_enable : false);
-   const bool depth_clamp_enable =
-      (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) &&
-       BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE))
-         ? dyn->rs.depth_clamp_enable
-         : (pipe ? pipe->graphics.depth_clamp_enable : false);
+   /* DOUTI.depthbias needs a valid bias even when the dynamic state is off. */
+   const bool depth_bias_enable =
+      depth_bias_active || (pipe && pvr_volcanic_bias_feedback_z(pipe));
    const enum vk_mesa_depth_clip_enable depth_clip_mode =
       (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) &&
        BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE))
          ? dyn->rs.depth_clip_enable
          : (pipe ? pipe->graphics.depth_clip_enable : VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP);
-   const bool clip_mode =
-      (depth_clip_mode == VK_MESA_DEPTH_CLIP_ENABLE_TRUE) ||
+   const bool depth_clip_enable =
+      depth_clip_mode == VK_MESA_DEPTH_CLIP_ENABLE_TRUE ||
       (depth_clip_mode == VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP && !depth_clamp_enable);
+   /* Without late depth feedback, let the clipper generate the clamped
+    * portions of primitives instead of interpolating clamped vertices.
+    */
+   enum VOLCANIC_TA_CLIP_MODE clip_mode = VOLCANIC_TA_CLIP_MODE_NO_FRONT_OR_REAR;
+   if (depth_clip_enable)
+      clip_mode = VOLCANIC_TA_CLIP_MODE_FRONT_REAR;
+   else if (depth_clamp_enable && !(pipe && pipe->graphics.fs_uses_depth_feedback))
+      clip_mode = VOLCANIC_TA_CLIP_MODE_FRONT_REAR_DEPTH;
    const bool primitive_restart =
       (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) &&
        BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE))
@@ -9245,13 +9272,16 @@ static void pvr_volcanic_emit_dce_draw_common(
 
    const uint32_t cur_sample_mask = pipe ? pipe->graphics.sample_mask : 0xffffU;
    float db_const = 0.0f, db_slope = 0.0f, db_clamp = 0.0f;
-   if (depth_bias_enable) {
+   if (depth_bias_active) {
       const bool dyn_db_factors =
          pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS) &&
          BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS);
       db_const = dyn_db_factors
                     ? dyn->rs.depth_bias.constant_factor
                     : (pipe ? pipe->graphics.depth_bias_constant_factor : 0.0f);
+      /* Integer bias uses an absolute increment, independent of Z exponent. */
+      if (pvr_volcanic_d24_bias(sub_cmd->ds_format))
+         db_const *= 0x1p-23f;
       db_slope = dyn_db_factors
                     ? dyn->rs.depth_bias.slope_factor
                     : (pipe ? pipe->graphics.depth_bias_slope_factor : 0.0f);
@@ -12684,7 +12714,7 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
       .rhw_pres = true,
       .winding_ccw = true,
       .pres_prim_id_mode = false,
-      .clip_mode = true,
+      .clip_mode = VOLCANIC_TA_CLIP_MODE_FRONT_REAR,
       .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_1,
       .cullmode = VOLCANIC_TA_CULLMODE_NO_CULLING,
    };

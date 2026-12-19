@@ -530,7 +530,8 @@ bool pco_nir_lower_sample_mask_out(nir_shader *shader)
 static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
 {
    nir_shader *shader = b->shader;
-   if ((shader->info.writes_memory || state->fs->z_replicate != ~0u) &&
+   const pco_range clamp = state->fs->depth_clamp;
+   if ((shader->info.writes_memory || state->fs->z_replicate != ~0u || clamp.count) &&
        !state->depth_feedback_src) {
       nir_variable *var_pos = nir_get_variable_with_location(shader,
                                                              nir_var_shader_in,
@@ -572,6 +573,11 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
    if (shader->info.fs.early_fragment_tests) {
       state->depth_feedback_src = NULL;
       discard_cond = NULL;
+   } else if (clamp.count) {
+      /* Clamp the interpolated plane, not the vertices defining it. */
+      nir_def *lo = nir_load_preamble(b, 1, 32, .base = clamp.start);
+      nir_def *hi = nir_load_preamble(b, 1, 32, .base = clamp.start + 1);
+      state->depth_feedback_src = nir_fclamp(b, state->depth_feedback_src, lo, hi);
    } else if (state->depth_feedback_src) {
       /* Clamp depth to [0..1] */
       state->depth_feedback_src = nir_fsat(b, state->depth_feedback_src);
