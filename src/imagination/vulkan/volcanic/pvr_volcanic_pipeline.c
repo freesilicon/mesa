@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          11U
+#define PVR_VOLCANIC_CACHE_VERSION          12U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -126,6 +126,8 @@ struct pvr_volcanic_gfx_cache_header {
 
    pco_gfx_ubo_sh vs_ubo_sh;
    pco_gfx_ubo_sh fs_ubo_sh;
+   pco_range vs_view_index;
+   pco_range fs_view_index;
 
    /* Vertex stage metadata */
    bool has_xfb;
@@ -1397,6 +1399,7 @@ static void pvr_volcanic_setup_vertex_data(
    data->common.shareds = MAX2(data->common.shareds, data->common.preamble.count);
    pvr_volcanic_setup_descriptors(data, nir->info.stage, layout);
    pvr_volcanic_alloc_shader_constants(data, nir->info.stage);
+   pipeline->graphics.vs_view_index = pvr_volcanic_alloc_view_index(data, nir);
 }
 
 static bool pvr_volcanic_pipeline_has_depth_stencil(
@@ -1663,7 +1666,7 @@ static bool pvr_volcanic_nir_uses_fs_meta(const nir_shader *nir)
 
 static void pvr_volcanic_setup_fragment_data(
    const struct pvr_device_info *dev_info,
-   const struct pvr_volcanic_pipeline *pipeline,
+   struct pvr_volcanic_pipeline *pipeline,
    pco_data *data,
    const pco_data *vs,
    nir_shader *nir,
@@ -1774,6 +1777,7 @@ static void pvr_volcanic_setup_fragment_data(
 
    pvr_volcanic_setup_descriptors(data, nir->info.stage, layout);
    pvr_volcanic_alloc_shader_constants(data, nir->info.stage);
+   pipeline->graphics.fs_view_index = pvr_volcanic_alloc_view_index(data, nir);
 }
 
 static uint32_t pvr_volcanic_count_nir_instrs(const nir_shader *nir)
@@ -4369,6 +4373,7 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.vs_usc_vtxouts = src->graphics.vs_usc_vtxouts;
          dst->graphics.vs_usc_shareds = src->graphics.vs_usc_shareds;
          dst->graphics.vs_ubo_sh = src->graphics.vs_ubo_sh;
+         dst->graphics.vs_view_index = src->graphics.vs_view_index;
          dst->graphics.vs_entry_offset = src->graphics.vs_entry_offset;
          dst->graphics.vertex_pds_info = src->graphics.vertex_pds_info;
          memcpy(dst->graphics.vs_desc_set_used, src->graphics.vs_desc_set_used,
@@ -4482,6 +4487,7 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.fs_usc_coeffs = src->graphics.fs_usc_coeffs;
          dst->graphics.fs_usc_shareds = src->graphics.fs_usc_shareds;
          dst->graphics.fs_ubo_sh = src->graphics.fs_ubo_sh;
+         dst->graphics.fs_view_index = src->graphics.fs_view_index;
          dst->graphics.fs_entry_offset = src->graphics.fs_entry_offset;
          dst->graphics.fs_uses_w = src->graphics.fs_uses_w;
          dst->graphics.fs_uses_z = src->graphics.fs_uses_z;
@@ -4587,6 +4593,7 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    uint32_t binary_size;
    uint32_t vs_nir_instr_count;
    pco_gfx_ubo_sh vs_ubo_sh;
+   pco_range vs_view_index;
    bool has_xfb;
    uint8_t xfb_buffers_written;
    uint32_t xfb_strides[PVR_XFB_MAX_BUFFERS];
@@ -4634,6 +4641,7 @@ struct pvr_volcanic_gpl_fs_cache_hdr {
    uint32_t binary_size;
    uint32_t fs_nir_instr_count;
    pco_gfx_ubo_sh fs_ubo_sh;
+   pco_range fs_view_index;
    uint32_t fs_fragcoord_vp_start;
    uint32_t fs_fragcoord_vp_count;
    uint32_t fs_blend_consts_start;
@@ -4786,6 +4794,7 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                   pipeline->graphics.vs_usc_vtxouts = hdr->vs_usc_vtxouts;
                   pipeline->graphics.vs_usc_shareds = hdr->vs_usc_shareds;
                   pipeline->graphics.vs_ubo_sh = hdr->vs_ubo_sh;
+                  pipeline->graphics.vs_view_index = hdr->vs_view_index;
                   pipeline->graphics.vs_entry_offset = hdr->vs_entry_offset;
                   pipeline->graphics.vertex_pds_info = hdr->vertex_pds_info;
                   memcpy(pipeline->graphics.vs_desc_set_used, hdr->vs_desc_set_used,
@@ -5077,6 +5086,7 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
          hdr->vs_usc_vtxouts = pipeline->graphics.vs_usc_vtxouts;
          hdr->vs_usc_shareds = pipeline->graphics.vs_usc_shareds;
          hdr->vs_ubo_sh = pipeline->graphics.vs_ubo_sh;
+         hdr->vs_view_index = pipeline->graphics.vs_view_index;
          hdr->vs_entry_offset = pipeline->graphics.vs_entry_offset;
          hdr->vertex_pds_info = pipeline->graphics.vertex_pds_info;
          memcpy(hdr->vs_desc_set_used, pipeline->graphics.vs_desc_set_used,
@@ -5196,6 +5206,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                   pipeline->graphics.fs_usc_coeffs = hdr->fs_usc_coeffs;
                   pipeline->graphics.fs_usc_shareds = hdr->fs_usc_shareds;
                   pipeline->graphics.fs_ubo_sh = hdr->fs_ubo_sh;
+                  pipeline->graphics.fs_view_index = hdr->fs_view_index;
                   pipeline->graphics.fs_entry_offset = hdr->fs_entry_offset;
                   pipeline->graphics.fs_uses_w = hdr->fs_uses_w;
                   pipeline->graphics.fs_uses_z = hdr->fs_uses_z;
@@ -5467,6 +5478,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
 
    pvr_volcanic_setup_descriptors(&fs_data, fs_nir->info.stage, stage_layout);
    pvr_volcanic_alloc_shader_constants(&fs_data, fs_nir->info.stage);
+   pipeline->graphics.fs_view_index = pvr_volcanic_alloc_view_index(&fs_data, fs_nir);
 
    if (pvr_volcanic_nir_uses_intrinsic(fs_nir, nir_intrinsic_load_packed_sample_location_pco) &&
        fs_data.fs.sample_locations.count == 0U) {
@@ -5580,6 +5592,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
          hdr->fs_usc_coeffs = pipeline->graphics.fs_usc_coeffs;
          hdr->fs_usc_shareds = pipeline->graphics.fs_usc_shareds;
          hdr->fs_ubo_sh = pipeline->graphics.fs_ubo_sh;
+         hdr->fs_view_index = pipeline->graphics.fs_view_index;
          hdr->fs_entry_offset = pipeline->graphics.fs_entry_offset;
          hdr->fs_uses_w = pipeline->graphics.fs_uses_w;
          hdr->fs_uses_z = pipeline->graphics.fs_uses_z;
@@ -7345,6 +7358,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.vs_usc_vtxouts = hdr->vs_usc_vtxouts;
                      pipeline->graphics.vs_usc_shareds = hdr->vs_usc_shareds;
                      pipeline->graphics.vs_ubo_sh = hdr->vs_ubo_sh;
+                     pipeline->graphics.vs_view_index = hdr->vs_view_index;
                      pipeline->graphics.vs_entry_offset = hdr->vs_entry_offset;
                      memcpy(pipeline->graphics.vs_desc_set_used, hdr->vs_desc_set_used,
                             sizeof(hdr->vs_desc_set_used));
@@ -7404,6 +7418,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.fs_usc_coeffs = hdr->fs_usc_coeffs;
                      pipeline->graphics.fs_usc_shareds = hdr->fs_usc_shareds;
                      pipeline->graphics.fs_ubo_sh = hdr->fs_ubo_sh;
+                     pipeline->graphics.fs_view_index = hdr->fs_view_index;
                      pipeline->graphics.fs_entry_offset = hdr->fs_entry_offset;
                      pipeline->graphics.fs_uses_w = hdr->fs_uses_w;
                      pipeline->graphics.fs_uses_z = hdr->fs_uses_z;
@@ -7815,6 +7830,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                hdr->vs_usc_vtxouts = pipeline->graphics.vs_usc_vtxouts;
                hdr->vs_usc_shareds = pipeline->graphics.vs_usc_shareds;
                hdr->vs_ubo_sh = pipeline->graphics.vs_ubo_sh;
+               hdr->vs_view_index = pipeline->graphics.vs_view_index;
                hdr->vs_entry_offset = pipeline->graphics.vs_entry_offset;
                hdr->vertex_pds_info = pipeline->graphics.vertex_pds_info;
                hdr->vertex_pds_info.usc_exec_offset = PVR_DEV_ADDR(0U);
@@ -7859,6 +7875,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                hdr->fs_usc_coeffs = pipeline->graphics.fs_usc_coeffs;
                hdr->fs_usc_shareds = pipeline->graphics.fs_usc_shareds;
                hdr->fs_ubo_sh = pipeline->graphics.fs_ubo_sh;
+               hdr->fs_view_index = pipeline->graphics.fs_view_index;
                hdr->fs_entry_offset = pipeline->graphics.fs_entry_offset;
                hdr->fs_uses_w = pipeline->graphics.fs_uses_w;
                hdr->fs_uses_z = pipeline->graphics.fs_uses_z;

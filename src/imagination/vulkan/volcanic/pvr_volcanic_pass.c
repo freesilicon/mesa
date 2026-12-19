@@ -687,7 +687,8 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
       for (uint32_t s = 1U; s < pass->subpass_count; s++) {
          struct pvr_volcanic_subpass *sp = &pass->subpasses[s];
          const struct pvr_volcanic_subpass *prev = &pass->subpasses[s - 1U];
-         if (sp->input_attachment_count > 0U ||
+         if (sp->view_mask != prev->view_mask ||
+             sp->input_attachment_count > 0U ||
              sp->color_attachment_count != prev->color_attachment_count ||
              sp->depth_stencil_attachment != prev->depth_stencil_attachment)
             continue;
