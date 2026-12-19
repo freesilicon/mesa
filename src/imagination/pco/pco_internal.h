@@ -1829,6 +1829,7 @@ bool pco_nir_link_multiview(nir_shader *producer,
 bool pco_nir_lower_algebraic(nir_shader *shader);
 bool pco_nir_lower_algebraic_late(nir_shader *shader);
 bool pco_nir_opt_volcanic_address_ivs(nir_shader *nir);
+bool pco_nir_opt_volcanic_int(nir_shader *shader);
 bool pco_nir_opt_volcanic_packed(nir_shader *shader);
 bool pco_nir_opt_volcanic_shared_offsets(nir_shader *shader);
 bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);

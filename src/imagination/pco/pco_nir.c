@@ -2902,6 +2902,12 @@ remat_load_const(nir_builder *b, nir_instr *instr, void *cb_data)
          return false;
    }
 
+   nir_foreach_use (src, &nconst->def) {
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type == nir_instr_type_alu && nir_instr_as_alu(use)->op == nir_op_usub_sat)
+         return false;
+   }
+
    nir_foreach_use_safe (src, &nconst->def) {
       nir_instr *use_instr = nir_src_use_instr(src);
       b->cursor = nir_before_instr(use_instr);
@@ -5847,6 +5853,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
       NIR_PASS(_, nir, nir_opt_algebraic_late);
       NIR_PASS(_, nir, pco_nir_lower_algebraic_late);
+      if (volcanic_compute)
+         NIR_PASS(_, nir, pco_nir_opt_volcanic_int);
       if (schedule_buffers)
          NIR_PASS(_, nir, pco_nir_opt_volcanic_packed);
       NIR_PASS(_, nir, nir_opt_constant_folding);

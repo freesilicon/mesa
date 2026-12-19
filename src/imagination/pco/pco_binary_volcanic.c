@@ -5365,7 +5365,7 @@ static bool vemit_stage_cs_cf(struct vemit_ctx *vc,
    return true;
 }
 
-static bool vemit_int_add(struct vemit_ctx *vc,
+static bool vemit_int_add_mod(struct vemit_ctx *vc,
                           enum pco_volcanic_cc cc,
                           enum pco_volcanic_int_fmt fmt,
                           struct pco_volcanic_reg dst,
@@ -5374,7 +5374,8 @@ static bool vemit_int_add(struct vemit_ctx *vc,
                           bool a_abs,
                           struct pco_volcanic_reg b,
                           bool b_neg,
-                          bool b_abs)
+                          bool b_abs,
+                          bool sat)
 {
    bool a_is_sh_or_sc = (a.bank == PCO_VOLCANIC_BANK_SH ||
                          (dst.bank == PCO_VOLCANIC_BANK_TEMP &&
@@ -5465,7 +5466,26 @@ static bool vemit_int_add(struct vemit_ctx *vc,
       .src1_neg = b_neg,
       .src1_abs = b_abs,
    };
+   add.sat = sat;
+   if (sat && a_abs)
+      add.src0_fmt = PCO_VOLCANIC_INT_FMT_S32;
+   if (sat && b_abs)
+      add.src1_fmt = PCO_VOLCANIC_INT_FMT_S32;
    return vemit_int(vc, add);
+}
+
+static bool vemit_int_add(struct vemit_ctx *vc,
+                          enum pco_volcanic_cc cc,
+                          enum pco_volcanic_int_fmt fmt,
+                          struct pco_volcanic_reg dst,
+                          struct pco_volcanic_reg a,
+                          bool a_neg,
+                          bool a_abs,
+                          struct pco_volcanic_reg b,
+                          bool b_neg,
+                          bool b_abs)
+{
+   return vemit_int_add_mod(vc, cc, fmt, dst, a, a_neg, a_abs, b, b_neg, b_abs, false);
 }
 
 /* Emit Volcanic ISA_INT 32-bit IMUL (alu_op=1: dst = src0 * src2) or
@@ -5543,6 +5563,17 @@ static bool vemit_int_mul_or_mad_ext(struct vemit_ctx *vc,
    if (is_mad &&
        !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &c))
       return false;
+
+   /* A staged multiplicand already occupies an INTERNAL. Put it on src2
+    * instead of staging a second operand to avoid a TEMP port conflict.
+    */
+   if (vc->shader->stage == MESA_SHADER_COMPUTE && is_mad &&
+       a.bank == PCO_VOLCANIC_BANK_INTERNAL && b.bank == PCO_VOLCANIC_BANK_TEMP &&
+       c.bank == PCO_VOLCANIC_BANK_TEMP && b_u8_elem < 0) {
+      SWAP(a, b);
+      SWAP(a_neg, b_neg);
+      SWAP(a_abs, b_abs);
+   }
 
    /* Volcanic DXT-48-1536 ISA_INT TEMP read-port constraint: pairing s2=TEMP
     * with s0=TEMP or s1=TEMP conflicts on silicon (USC_INT_TEMP_WITH_SRC2_TEMP).
@@ -8457,6 +8488,12 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
           !vmap_ref(vc, instr->src[1], &s1) ||
           !vmap_ref(vc, instr->src[2], &s2))
          return false;
+      if (instr->src[0].neg && vc->shader->stage == MESA_SHADER_COMPUTE) {
+         if (!vemit_int_add_mod(vc, cc, PCO_VOLCANIC_INT_FMT_U32, d0,
+                                s0, true, instr->src[0].abs, s1, false, false, true))
+            return false;
+         break;
+      }
       struct pco_volcanic_reg t[8];
       if (!vemit_get_mul64_temps(vc, t) ||
           !vemit_copy_u32_to_temp(vc, cc, t[0], s0, false, false) ||
