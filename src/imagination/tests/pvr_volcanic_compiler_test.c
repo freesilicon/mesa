@@ -14008,13 +14008,8 @@ int main(void)
             .count = MAX2(data.common.shareds, 10U),
          };
          data.common.shareds = MAX2(data.common.shareds, 10U);
-         if (nir->scratch_size) {
-            data.common.scratch_info = (pco_range){
-               .start = data.common.shareds,
-               .count = 2U,
-            };
-            data.common.shareds += 2U;
-         }
+         /* Check NIR directly: init_compute_pco_data resets common.scratch. */
+         test_check(nir->scratch_size == 0, "tess_gen uses no per-instance scratch");
 
          pco_shader *sh = pco_trans_nir(volcanic_ctx, nir, &data, mem_ctx);
          test_check(sh != NULL, "tess_gen trans_nir");
@@ -14022,6 +14017,8 @@ int main(void)
          pco_encode_ir(volcanic_ctx, sh);
          test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
                     "tess_gen encode OK");
+         test_check(!pco_shader_data(sh)->common.spilled_temps,
+                    "tess_gen uses no per-instance spills");
          unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
          validate_volcanic_binary_stream(pco_shader_binary_data(sh), dw,
                                          NULL, NULL, NULL, NULL, NULL);

@@ -274,7 +274,12 @@ static inline void
 emit_idx(uint2 ibo_base, uint idx_off, uint vtx_base, int index)
 {
    uint2 addr = nir_uadd64_32(ibo_base.x, ibo_base.y, idx_off * 4u);
-   nir_dma_st_pco(false, addr, vtx_base + (uint)index);
+   /* A uint3 literal is padded to uint4 in memory. The resulting pointer
+    * casts prevent SSA promotion and cost 16 scratch bytes per inlined store
+    * per hardware instance. Keep the payload in SSA and store one index.
+    */
+   uint4 payload = (uint4)(addr, vtx_base + (uint)index, 0u);
+   nir_dma_st_pco__1(payload.xyz, false);
 }
 
 static inline void
