@@ -1036,9 +1036,15 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
       nir_def *pdst = nir_channel(b, dst, c);
 
       if (interpolate & BITFIELD_BIT(c)) {
-         /* Single lanes use a half difference and a wide multiply-add. */
-         nir_def *delta = round_to_fp16(b, nir_fsub(b, psrc, pdst));
-         channels[c] = nir_ffma(b, delta, nir_channel(b, src, 3), pdst);
+         /* Single lanes interpolate with a half difference. Keep out-of-range
+          * differences wide and bypass cancellation at the opaque endpoint.
+          */
+         nir_def *alpha = nir_channel(b, src, 3);
+         nir_def *delta = nir_fsub(b, psrc, pdst);
+         nir_def *fits = nir_fle_imm(b, nir_fabs(b, delta), 65504.0f);
+         delta = nir_bcsel(b, fits, round_to_fp16(b, delta), delta);
+         nir_def *color = nir_ffma(b, delta, alpha, pdst);
+         channels[c] = nir_bcsel(b, nir_feq(b, alpha, one), psrc, color);
          continue;
       }
 
