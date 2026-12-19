@@ -1038,13 +1038,14 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
       nir_def *pdst = nir_channel(b, dst, c);
 
       if (interpolate & BITFIELD_BIT(c)) {
-         /* Don't round a difference larger than the source: it can
-          * overflow or erase the source contribution during cancellation.
-          * At the opaque endpoint no subtraction is needed at all.
+         /* Only round within the interpolation range, and only when the
+          * difference is no larger than the source. Otherwise extrapolation
+          * or cancellation can amplify the rounding error or overflow.
           */
          nir_def *alpha = nir_channel(b, src, 3);
          nir_def *delta = nir_fsub(b, psrc, pdst);
          nir_def *safe = nir_fge(b, nir_fabs(b, psrc), nir_fabs(b, delta));
+         safe = nir_iand(b, safe, nir_feq(b, alpha, nir_fsat(b, alpha)));
          delta = nir_bcsel(b, safe, round_to_fp16(b, delta), delta);
          nir_def *color = nir_ffma(b, delta, alpha, pdst);
          channels[c] = nir_bcsel(b, nir_feq(b, alpha, one), psrc, color);
