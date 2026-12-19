@@ -11346,6 +11346,17 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
       ralloc_free(sh);
    }
 
+   /* After skipping invalid formats, split uniquely identifies the two
+    * unscaled conversions used by formatless stores.
+    */
+   for (unsigned fmt = 0; fmt < PIPE_FORMAT_COUNT; fmt++) {
+      bool scale, roundzero, split;
+      enum pco_pck_format pack =
+         pco_pipe_to_pck_format(fmt, &scale, &roundzero, &split);
+      if (pack != ~0U && !scale)
+         assert(pack == (split ? PCO_PCK_FORMAT_F16F16 : PCO_PCK_FORMAT_F111110));
+   }
+
    /* 3. Typed compute & fragment imageStore across packed/int formats +
     *    formatless dynamic imageStore + compute imageLoad+imageStore.
     */
@@ -11489,6 +11500,7 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
          validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
 
          unsigned pck_hits = 0U, tap_hits = 0U, st_hits = 0U;
+         unsigned half_pairs = 0, packed_float = 0;
          for (unsigned i = 0U, len; i < count; i += len) {
             len = pco_volcanic_packet_len(words + i, count - i);
             struct pco_volcanic_mov m;
@@ -11501,10 +11513,14 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
                pck_hits++;
             } else if (cases[ci].fmt == PIPE_FORMAT_NONE &&
                        pco_volcanic_decode_mov(words + i, len, &m, NULL) &&
-                       m.cc == PCO_VOLCANIC_CC_P0 &&
                        m.idx_addr.bank == PCO_VOLCANIC_BANK_IMM &&
                        m.idx_addr.index != 0U) {
-               pck_hits++;
+               pck_hits += m.cc == PCO_VOLCANIC_CC_P0;
+               if (m.cc == PCO_VOLCANIC_CC_EXEC_MASK &&
+                   m.idx_mod.bank == PCO_VOLCANIC_BANK_IMM) {
+                  half_pairs += m.idx_addr.index == 14U && m.idx_mod.index == 2U;
+                  packed_float += m.idx_addr.index == 12U && m.idx_mod.index == 3U;
+               }
             } else if (pco_volcanic_decode_tap(words + i, len, &t, NULL) &&
                        t.oob_pred_en && t.dim_flags == 2U) {
                tap_hits++;
@@ -11516,6 +11532,10 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
                         d.burst_bytes.index == cases[ci].expected_bytes)) {
                st_hits++;
             }
+         }
+         if (cases[ci].fmt == PIPE_FORMAT_NONE) {
+            assert(half_pairs == 2 && packed_float == 1);
+            assert(tap_hits == 5 && st_hits == 5);
          }
          if (cases[ci].expected_pck_cnt > 0U) {
             test_check(pck_hits >= cases[ci].expected_pck_cnt,

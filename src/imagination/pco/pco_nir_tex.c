@@ -990,6 +990,10 @@ static nir_def *volcanic_lower_formatless_pck(nir_builder *b,
    }
    nir_push_else(b, NULL);
    {
+      /* With invalid formats excluded, pco_setup_pck_info() only leaves
+       * scale clear for F16F16 (split) and F111110 (unsplit). Pass those
+       * formats directly rather than dispatching every pack on the tag.
+       */
       nir_def *split_res = NULL;
       nir_push_if(b, pck_split);
       {
@@ -1001,7 +1005,9 @@ static nir_def *volcanic_lower_formatless_pck(nir_builder *b,
          }
          nir_push_else(b, NULL);
          {
-            s_false = volcanic_pck_prog_split(b, write_data, pck_format, false);
+            s_false = volcanic_pck_prog_split(b, write_data,
+                                              nir_imm_int(b, PCO_PCK_FORMAT_F16F16),
+                                              false);
          }
          nir_pop_if(b, NULL);
          split_res = nir_if_phi(b, s_true, s_false);
@@ -1016,7 +1022,9 @@ static nir_def *volcanic_lower_formatless_pck(nir_builder *b,
          }
          nir_push_else(b, NULL);
          {
-            u_false = nir_pck_prog_pco(b, write_data, pck_format, .scale = false);
+            u_false = nir_pck_prog_pco(b, write_data,
+                                       nir_imm_int(b, PCO_PCK_FORMAT_F111110),
+                                       .scale = false);
          }
          nir_pop_if(b, NULL);
          res_packed = nir_if_phi(b, u_true, u_false);
