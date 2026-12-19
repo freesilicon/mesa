@@ -628,8 +628,8 @@ static bool image_surface(const struct transfer_map *map,
    return image_surface_plane(map, sub, plane, image->memlayout, plane_idx, fmt, s);
 }
 
-/* Same ordering as usclib_twiddle3d when 3D (4x4 slices inside a 4x4x4 cube),
- * or Volcanic 2D Morton interleaving (x0, y0, x1, y1, ...) for 2D.
+/* Volcanic interleaves X before Y both inside each 4x4 slice of a
+ * 4x4x4 cube and between cubes, as it does for 2D Morton addresses.
  */
 static uint64_t twiddled_block(const struct transfer_surface *s,
                                uint32_t x,
@@ -650,7 +650,7 @@ static uint64_t twiddled_block(const struct transfer_surface *s,
       return index;
    }
 
-   uint64_t index = (y & 1) | ((x & 1) << 1) | ((y & 2) << 1) | ((x & 2) << 2) |
+   uint64_t index = (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2) |
                     ((z & 3) << 4);
    unsigned shift = 6;
    for (uint64_t bit = 4;
@@ -658,10 +658,10 @@ static uint64_t twiddled_block(const struct transfer_surface *s,
                    s->twiddled_extent.height,
                    s->twiddled_extent.depth);
         bit <<= 1) {
-      if (bit < s->twiddled_extent.height)
-         index |= (uint64_t)!!(y & bit) << shift++;
       if (bit < s->twiddled_extent.width)
          index |= (uint64_t)!!(x & bit) << shift++;
+      if (bit < s->twiddled_extent.height)
+         index |= (uint64_t)!!(y & bit) << shift++;
       if (bit < s->twiddled_extent.depth)
          index |= (uint64_t)!!(z & bit) << shift++;
    }

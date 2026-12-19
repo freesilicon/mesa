@@ -1572,6 +1572,14 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                                lod);
          }
 
+         /* The helper interleaves Y before X. Volcanic uses X first,
+          * including the cube indices, so transpose the extents too.
+          */
+         if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+            const unsigned yxz[] = { 1, 0, 2 };
+            coords = nir_swizzle(b, coords, yxz, 3);
+            size_comps = nir_swizzle(b, size_comps, yxz, 3);
+         }
          twiddled_offset = usclib_twiddle3d(b, coords, size_comps);
          data->common.uses.usclib = true;
 
