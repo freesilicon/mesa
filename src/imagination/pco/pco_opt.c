@@ -366,6 +366,40 @@ static bool pco_const_pool_track_imm(struct pco_const_pool_tracker *pool,
    return true;
 }
 
+/* UBO promotion runs before MOVI folding. Leave room for distinct ALU
+ * literals in addition to the encoder's implicit-operand headroom.
+ */
+unsigned pco_volcanic_alu_const_reserve(nir_shader *nir)
+{
+   struct pco_const_pool_tracker pool = {
+      .active = true,
+      .cap = PCO_VOLCANIC_MAX_CONST_POOL - PCO_VOLCANIC_CONST_POOL_HEADROOM,
+   };
+
+   nir_foreach_block (block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_load_const)
+            continue;
+
+         nir_load_const_instr *load = nir_instr_as_load_const(instr);
+         if (load->def.bit_size != 32 || load->def.num_components != 1)
+            continue;
+
+         nir_foreach_use (src, &load->def) {
+            if (nir_src_use_instr(src)->type != nir_instr_type_alu)
+               continue;
+
+            pco_const_pool_track_imm(&pool, load->value[0].u32, true);
+            if (pool.count == pool.cap)
+               return pool.count;
+            break;
+         }
+      }
+   }
+
+   return pool.count;
+}
+
 static void pco_const_pool_tracker_init(struct pco_const_pool_tracker *pool,
                                         pco_shader *shader)
 {
