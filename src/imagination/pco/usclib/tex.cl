@@ -150,19 +150,34 @@ usclib_twiddle2d(uint2 coords, uint2 size)
 }
 
 uint32_t
-usclib_volcanic_twiddle2d(uint2 coords, uint2 size)
+usclib_volcanic_image_offset2d(uint2 coords, uint2 size, uint4 tex_state)
 {
+   uint32_t word0[] = { tex_state.x, tex_state.y };
+   uint32_t word1[] = { tex_state.z, tex_state.w };
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD0 image;
+   struct VOLCANIC_TEXSTATE_STRIDE_IMAGE_WORD1 linear;
+   VOLCANIC_TEXSTATE_IMAGE_WORD0_unpack(word0, &image);
+   VOLCANIC_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(word1, &linear);
+
+   if (image.textype == VOLCANIC_TEXSTATE_TEXTYPE_STRIDE)
+      return coords.y * (linear.stride + 1u) + coords.x;
+
    size.x = util_next_power_of_two(size.x);
    size.y = util_next_power_of_two(size.y);
 
    uint common_bits = nir_ufind_msb(MIN2(size.x, size.y));
    uint32_t remaining = ((coords.x >> common_bits) | (coords.y >> common_bits));
 
-   uint32_t common_mask = (1u << common_bits) - 1u;
-   /* Volcanic TPU TWIDDLED_2D interleaves x0, y0, x1, y1, ... */
-   uint32_t common = nir_interleave(coords.x & common_mask, coords.y & common_mask);
-
-   return nir_bitfield_insert(common, remaining, common_bits * 2u, 32u - common_bits);
+   /* Volcanic has no Rogue SHUFFLE encoding. Spread the low bits of each
+    * coordinate into even positions, then merge in TPU order (X first).
+    * At most 14 bits per axis are needed for a 16384-wide image.
+    */
+   uint2 bits = coords & ((1u << common_bits) - 1u);
+   bits = (bits | (bits << 8)) & 0x00ff00ffu;
+   bits = (bits | (bits << 4)) & 0x0f0f0f0fu;
+   bits = (bits | (bits << 2)) & 0x33333333u;
+   bits = (bits | (bits << 1)) & 0x55555555u;
+   return bits.x | (bits.y << 1) | (remaining << (2u * common_bits));
 }
 
 /* TODO: this can probably be optimized with nir_interleave. */

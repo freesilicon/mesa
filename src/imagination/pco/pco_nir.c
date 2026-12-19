@@ -690,6 +690,7 @@ static inline bool intr_op_is_atomic(nir_intrinsic_op op)
 {
    switch (op) {
    case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:
    case nir_intrinsic_global_atomic_pco:
@@ -2082,19 +2083,39 @@ static bool volcanic_cs_has_supported_atomics(nir_shader *nir,
    return has_atomics;
 }
 
+static unsigned volcanic_shmem_budget(const pco_ctx *ctx, unsigned cdm_csf)
+{
+   /* KERNEL8 counts 16-dword units. A 4 KiB tile plus WorkGroupID
+    * requests 65 units on DXT, where this dispatch was rejected. Keep
+    * CSF5 within 64 units. CSF4 accepts the extra unit.
+    */
+   const uint64_t regs = ctx->dev_runtime_info->cdm_max_local_mem_size_regs;
+   const unsigned units = MIN2(regs / 16U, cdm_csf >= 5U ? 64U : 256U);
+
+   /* Reserve the aligned prefix before the final system values are known:
+    * WorkGroupID on CSF5, plus the possible slot broadcast on CSF4.
+    */
+   const unsigned coeffs =
+      cdm_csf < 5U ? PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG + 1U : 3U;
+   const unsigned prefix = ALIGN_POT(coeffs * 4U, 16U);
+   if (!units)
+      return 0;
+
+   const int64_t requested =
+      debug_get_num_option("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES", 4096);
+   return CLAMP(requested, INT64_C(0), (int64_t)units * 64 - prefix);
+}
+
 static bool volcanic_spill_shmem(nir_shader *nir,
                                  unsigned subgroup_scratch_bytes,
-                                 unsigned max_instances)
+                                 unsigned max_instances,
+                                 unsigned max_bytes)
 {
    /* Subgroup scratch (128-wide ballot/shuffle) uses 8-dword global DMA
     * bursts and expects cached global_shmem.
     */
    if (subgroup_scratch_bytes > 0U)
       return true;
-
-   const int64_t max_bytes =
-      CLAMP(debug_get_num_option("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES", 4096),
-            INT64_C(0), INT64_C(16384));
 
    bool has_atomics = false;
    bool all_supported = true;
@@ -2108,7 +2129,7 @@ static bool volcanic_spill_shmem(nir_shader *nir,
       required_bytes = ALIGN_POT(required_bytes, 16U) +
                        PCO_VOLCANIC_CS_ATOMIC_SCRATCH_BYTES;
 
-   return required_bytes > (unsigned)max_bytes;
+   return required_bytes > max_bytes;
 }
 
 static void
@@ -2186,18 +2207,13 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
                                       pco_data *data,
                                       unsigned subgroup_scratch_bytes,
                                       unsigned max_instances,
+                                      unsigned max_bytes,
                                       unsigned shmem_usc_slots,
                                       unsigned shmem_max_inst,
                                       bool shmem_multislot_slot_cs)
 {
-   if (nir->info.stage != MESA_SHADER_COMPUTE || PCO_DEBUG(GLOBAL_SHMEM) ||
-       data->cs.global_shmem || subgroup_scratch_bytes > 0U)
-      return false;
-
-   const int64_t max_bytes =
-      CLAMP(debug_get_num_option("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES", 4096),
-            INT64_C(0), INT64_C(16384));
-   if (max_bytes <= 0)
+   if (PCO_DEBUG(GLOBAL_SHMEM) || data->cs.global_shmem ||
+       subgroup_scratch_bytes > 0U || !max_bytes)
       return false;
 
    struct set *atomic_vars = _mesa_pointer_set_create(NULL);
@@ -2286,13 +2302,13 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
        */
       const unsigned total_with_cs_atomics =
          ALIGN_POT(total_bytes, 16U) + PCO_VOLCANIC_CS_ATOMIC_SCRATCH_BYTES;
-      if (all_supported && total_with_cs_atomics <= (unsigned)max_bytes) {
+      if (all_supported && total_with_cs_atomics <= max_bytes) {
          _mesa_set_destroy(atomic_vars, NULL);
          return false;
       }
 
       if (atomic_bytes > 0U && local_bytes > 0U &&
-          local_bytes <= (unsigned)max_bytes) {
+          local_bytes <= max_bytes) {
          pco_nir_lower_shared_derefs_to_global(nir, data, atomic_vars,
                                                atomic_bytes, shmem_usc_slots,
                                                shmem_max_inst,
@@ -2488,10 +2504,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       (is_volcanic && cdm_csf >= 5U) ? UINT32_MAX : max_instances;
    const bool shmem_multislot_slot_cs = is_volcanic && cdm_csf < 5U;
 
-   if (is_volcanic) {
+   unsigned shmem_budget = 0;
+   if (is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE) {
+      shmem_budget = volcanic_shmem_budget(ctx, cdm_csf);
       volcanic_partition_atomic_shared_vars(nir, data, subgroup_scratch_bytes,
-                                            max_instances, shmem_usc_slots,
-                                            shmem_max_inst,
+                                            max_instances, shmem_budget,
+                                            shmem_usc_slots, shmem_max_inst,
                                             shmem_multislot_slot_cs);
    }
 
@@ -2515,10 +2533,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (!data->cs.local_shmem && nir->info.stage == MESA_SHADER_COMPUTE &&
        nir->info.shared_size) {
-      data->cs.global_shmem |= PCO_DEBUG(GLOBAL_SHMEM) ||
-                              (is_volcanic ? volcanic_spill_shmem(nir, subgroup_scratch_bytes,
-                                                                  max_instances)
-                                           : should_spill_shmem(ctx, nir->info.shared_size));
+      data->cs.global_shmem |=
+         PCO_DEBUG(GLOBAL_SHMEM) ||
+         (is_volcanic ? volcanic_spill_shmem(nir, subgroup_scratch_bytes,
+                                             max_instances, shmem_budget)
+                      : should_spill_shmem(ctx, nir->info.shared_size));
       if (is_volcanic && !data->cs.global_shmem)
          data->cs.local_shmem = true;
    }

@@ -1520,9 +1520,10 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                               is_image,
                                               lod);
             twiddled_offset =
-               usclib_volcanic_twiddle2d(b,
-                                         nir_channels(b, coords, 0b11),
-                                         nir_channels(b, size_comps, 0b11));
+               usclib_volcanic_image_offset2d(b,
+                                              nir_channels(b, coords, 0b11),
+                                              nir_channels(b, size_comps, 0b11),
+                                              tex_state);
          } else {
             size_comps = usclib_tex_state_size(b,
                                                tex_state,
