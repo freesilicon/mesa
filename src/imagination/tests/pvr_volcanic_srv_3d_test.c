@@ -1162,8 +1162,8 @@ static void run_submit_scenario(uint32_t ddk_major,
       .isp_bgobjdepth = 0x3f800000U,
       .isp_bgobjvals = 0x000000ffU,
       .isp_aa = 0U,
-      /* Set BIT(0)=1 in KMD stream to verify translator clears BIT(0) for FWIF. */
-      .isp_xtp_pipe_enable = 0x00000001U,
+      /* Drop bit 0, but propagate integer depth bias on every pipe. */
+      .isp_xtp_pipe_enable = 0x00000801U,
       .isp_ctl = 0x00000010U,
       .event_pixel_pds_info = 0x00000004U,
       .view_idx = 0U,
@@ -1288,7 +1288,7 @@ static void run_submit_scenario(uint32_t ddk_major,
    if (expected_cmd_3d_size == sizeof(struct pvr_volcanic_fwif_cmd_3d_70)) {
       const struct pvr_volcanic_fwif_cmd_3d_70 *c3d = &g_spy.last_kick_cmd_frag.v70;
       assert(c3d->cmd_shared.frame_num == 7U);
-      assert(c3d->isp_xtp_pipe_enable == PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK);
+      assert(c3d->isp_xtp_pipe_enable == (PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK | 0x800U));
       assert((c3d->isp_xtp_pipe_enable & 1U) == 0U);
       assert(c3d->isp_ctl == 0x10U);
       assert(c3d->pm_region_slot_base == 0x10500000ULL);
@@ -1319,8 +1319,8 @@ static void run_submit_scenario(uint32_t ddk_major,
    } else {
       const struct pvr_volcanic_fwif_cmd_3d_71 *c3d = &g_spy.last_kick_cmd_frag.v71;
       assert(c3d->cmd_shared.frame_num == 7U);
-      assert(c3d->isp_xtp_pipe_enable[0] == PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK);
-      assert(c3d->isp_xtp_pipe_enable[1] == PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK);
+      assert(c3d->isp_xtp_pipe_enable[0] == (PVR_VOLCANIC_3D_ISP_CTL_BASE_MASK | 0x800U));
+      assert(c3d->isp_xtp_pipe_enable[1] == c3d->isp_xtp_pipe_enable[0]);
       assert(c3d->isp_ctl[0] == 0x10U);
       assert(c3d->isp_ctl[1] == 0x10U);
       assert(c3d->pm_region_slot_base == 0x10500000ULL);

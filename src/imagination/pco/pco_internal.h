@@ -1799,7 +1799,7 @@ typedef union PACKED _pco_smp_flags {
       bool sno : 1;
       bool array : 1;
       bool integer : 1;
-      bool wrt : 1;
+      bool dref : 1;
       unsigned wrt_subdw_bytes : 2;
    };
 

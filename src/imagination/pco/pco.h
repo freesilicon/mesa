@@ -137,6 +137,7 @@ typedef struct _pco_smp_params {
    bool nncoords;
    nir_def *coords;
    nir_def *array_index;
+   nir_def *dref;
 
    nir_def *proj;
 

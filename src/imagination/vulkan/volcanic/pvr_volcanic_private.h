@@ -430,6 +430,21 @@ struct pvr_volcanic_pipeline {
    };
 };
 
+/* The first four viewport words reconstruct FragCoord.xy. Clamped shaders
+ * also consume the ordered depth bounds. DOUTI must apply any raster bias
+ * to the interpolated Z before the shader clamps it.
+ */
+#define PVR_VOLCANIC_FS_VIEWPORT_XYZ_DWORDS 6U
+
+static inline bool
+pvr_volcanic_bias_feedback_z(const struct pvr_volcanic_pipeline *pipe)
+{
+   return pipe->graphics.fs_fragcoord_vp_count == PVR_VOLCANIC_FS_VIEWPORT_XYZ_DWORDS &&
+          pipe->graphics.fs_uses_z && pipe->graphics.fs_uses_depth_feedback &&
+          (pipe->graphics.depth_bias_enable ||
+           BITSET_TEST(pipe->graphics.dynamic_states, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE));
+}
+
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_pipeline,
                                base,
                                VkPipeline,

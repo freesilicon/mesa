@@ -124,6 +124,7 @@ typedef struct _pco_fs_data {
    unsigned num_tile_buffers;
 
    pco_range meta;
+   pco_range depth_clamp; /* Ordered viewport depth bounds, if needed. */
 
    gl_frag_result z_replicate;
 

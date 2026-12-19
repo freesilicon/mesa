@@ -115,6 +115,7 @@ struct pvr_volcanic_coeff_pds_info {
    uint32_t flat_vertex;
    bool emit_z;
    bool emit_w;
+   bool bias_z;
 };
 
 struct pvr_volcanic_coeff_map_entry {
@@ -292,7 +293,7 @@ struct pvr_volcanic_ppp_single_vp_info {
    uint32_t f32_npc;
    bool winding_ccw;
    bool pres_prim_id_mode;
-   bool clip_mode;
+   uint32_t clip_mode;
    uint32_t flatshade_vtx;
    uint32_t cullmode;
    /* Default false (zero-init). Drops TA_STATE_STREAM_OUT1/2. */
@@ -346,7 +347,7 @@ struct pvr_volcanic_ppp_state_info {
    uint32_t f32_npc;
    bool winding_ccw;
    bool pres_prim_id_mode;
-   bool clip_mode;
+   uint32_t clip_mode;
    uint32_t flatshade_vtx;
    uint32_t cullmode;
    bool omit_stream_out_program;
@@ -754,7 +755,8 @@ uint32_t pvr_volcanic_pack_cr_isp_ctl(uint16_t tiles_in_flight_pipe_ctl,
 
 uint32_t pvr_volcanic_pack_pixel_output_ctrl(const struct pvr_device_info *dev_info,
                                              unsigned output_dwords);
-uint32_t pvr_volcanic_pack_cr_isp_xtp_pipe_enable(uint32_t pipe_width_mode);
+uint32_t pvr_volcanic_pack_cr_isp_xtp_pipe_enable(uint32_t pipe_width_mode,
+                                                  bool dbias_is_int);
 
 uint32_t pvr_volcanic_pack_cr_isp_aa(uint32_t mode);
 
