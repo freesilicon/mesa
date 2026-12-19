@@ -4236,6 +4236,65 @@ static void test_volcanic_cs_common_store_shmem(pco_ctx *ctx)
       ralloc_free(b.shader);
    }
 
+   /* Only isolated, unobserved reductions can share a striped input.
+    * Exercise the exact CSF5 limit with the extra 256 dwords included.
+    */
+   enum { REDUCE, LIVE, INDIRECT, VOLATILE_OP, NO_END, OTHER_INPUT, OVER_BUDGET };
+   for (unsigned mode = REDUCE; mode <= OVER_BUDGET; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "shared_reduction");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 16;
+      b.shader->info.workgroup_size[2] = 1;
+      const unsigned bytes = mode == OVER_BUDGET ? 3060 : 3056;
+      nir_variable *tile = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_uint_type(), bytes / 4, 0), "tile");
+      nir_variable *bins = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_uint_type(), 4, 0), "bins");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_def *index = mode == INDIRECT ? nir_iand_imm(&b, id, 3)
+                                        : nir_imm_int(&b, 0);
+      nir_def *other = mode == OTHER_INPUT ? nir_iadd_imm(&b, id, 7) : id;
+      nir_store_array_var(&b, tile, id, id, 1);
+      nir_push_if(&b, nir_ult_imm(&b, id, 4));
+      nir_store_array_var(&b, bins, id, nir_imm_int(&b, 0), 1);
+      nir_pop_if(&b, NULL);
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared);
+      nir_deref_instr *base = nir_build_deref_var(&b, bins);
+      nir_deref_instr *a = nir_build_deref_array(&b, base, index);
+      nir_def *old = nir_deref_atomic(
+         &b, 32, &a->def, id, .atomic_op = nir_atomic_op_umax,
+         .access = mode == VOLATILE_OP ? ACCESS_VOLATILE : 0);
+      nir_deref_instr *c = nir_build_deref_array_imm(&b, base, 1);
+      nir_deref_atomic(&b, 32, &c->def, other, .atomic_op = nir_atomic_op_iadd);
+      if (mode != NO_END)
+         nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                     nir_var_mem_shared);
+      nir_def *peer = nir_ixor(&b, id, nir_imm_int(&b, 1));
+      nir_def *result = nir_load_array_var(&b, tile, peer);
+      if (mode != NO_END)
+         result = nir_iadd(&b, result, nir_load_deref(&b, a));
+      if (mode == LIVE)
+         result = nir_iadd(&b, result, old);
+      nir_def *addr = nir_vec2(&b, nir_ishl_imm(&b, id, 2), nir_imm_int(&b, 1));
+      nir_store_global_2x32(&b, result, addr, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      assert(data.cs.local_shmem && data.cs.global_shmem_size == 16);
+      assert(b.shader->info.shared_size == bytes + (mode == REDUCE ? 1024 : 0));
+      struct volcanic_cs_shmem_scan scan = scan_volcanic_cs_shmem_binary(
+         pco_shader_binary_data(shader), pco_shader_binary_size(shader) / 4);
+      assert(scan.dma_atom == 2 && scan.ctrl_mutex == 0);
+      assert(scan.wgbarrier == (mode == NO_END ? 1 : 2));
+      assert(scan.cs_ldmov == (mode == REDUCE ? 4 : 1));
+      ralloc_free(b.shader);
+   }
+
    /* A hybrid tile must respect the same prefix budget as a plain tile. */
    for (unsigned bytes = 4096; bytes <= 5120; bytes += 1024) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
