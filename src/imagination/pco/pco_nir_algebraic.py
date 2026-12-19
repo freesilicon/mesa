@@ -115,6 +115,14 @@ opt_volcanic_packed.append((
    ('bitfield_select', a, b, 'c'),
 ))
 
+# Select the unsigned difference once, rather than selecting each result
+# of a multiply-add with the same conditional factor.
+opt_volcanic_int = [(
+   ('bcsel@32', ('ult', a, b),
+    ('imad(is_used_once)', 'c', ('iadd', b, ('ineg', a)), 'd'), 'd'),
+   ('imad', 'c', ('usub_sat', b, a), 'd'),
+)]
+
 # Share the workgroup and lane bases across accesses with different constant
 # displacements. Run after imad formation to retain the common base.
 opt_volcanic_shared_offsets = [
@@ -172,6 +180,7 @@ def run():
     import nir_algebraic  # pylint: disable=import-error
     print('#include "pco_internal.h"')
     print(nir_algebraic.AlgebraicPass('pco_nir_lower_algebraic', lower_algebraic, params=params).render())
+    print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_int', opt_volcanic_int).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_packed', opt_volcanic_packed).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_shared_offsets', opt_volcanic_shared_offsets).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_lower_algebraic_late', lower_algebraic_late, params=params).render())

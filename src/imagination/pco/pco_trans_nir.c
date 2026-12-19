@@ -5120,7 +5120,17 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
 
    case nir_op_iadd:
       dest = direct_scalar_add_regs(tctx, alu, dest, src);
-      instr = pco_iadd32(&tctx->b, dest, src[0], src[1], pco_ref_null());
+      if (volcanic && tctx->stage == MESA_SHADER_COMPUTE &&
+          alu->def.bit_size == 32 && alu->def.num_components == 1) {
+         for (unsigned i = 0; i < 2; i++) {
+            nir_def *def = alu->src[i].src.ssa;
+            if (def->num_components == 1 && nir_def_is_alu(def) &&
+                nir_def_as_alu(def)->op == nir_op_ineg)
+               src[i] = pco_ref_neg(pco_ref_nir_alu_src_t(nir_def_as_alu(def), 0, tctx));
+         }
+      }
+      instr = pco_iadd32(&tctx->b, dest, src[0], src[1], pco_ref_null(),
+                         .s = src[0].neg || src[1].neg);
       break;
 
    case nir_op_uadd_with_carry_out:
@@ -5149,6 +5159,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_usub_sat:
+      if (volcanic && tctx->stage == MESA_SHADER_COMPUTE) {
+         nir_def *def = alu->src[1].src.ssa;
+         if (def->num_components == 1 && nir_def_is_alu(def) &&
+             nir_def_as_alu(def)->op == nir_op_iabs)
+            src[1] = pco_ref_abs(pco_ref_nir_alu_src_t(nir_def_as_alu(def), 0, tctx));
+      }
       instr =
          pco_uadd_sat(&tctx->b, dest, pco_ref_neg(src[1]), src[0], pco_zero);
       break;

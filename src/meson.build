@@ -97,6 +97,17 @@ if with_gallium_freedreno or with_freedreno_vk or with_tools.contains('freedreno
 endif
 if with_imagination_vk or with_tools.contains('imagination') or get_option('html-docs').allowed()
   subdir('imagination')
+  if with_tests and with_imagination_vk
+    test('volcanic_int', executable(
+      'volcanic_int_test', 'compiler/nir/tests/volcanic_int_test.c',
+      pco_common_h, pco_ops_h,
+      include_directories : [
+        inc_imagination, inc_powervr_compiler, inc_include, inc_compiler, inc_src,
+      ],
+      dependencies : [dep_csbgen, idep_nir],
+      link_with : libpowervr_compiler,
+    ), suite : ['imagination', 'compiler'])
+  endif
 endif
 if with_any_intel
   subdir('intel')
