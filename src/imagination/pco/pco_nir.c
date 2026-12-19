@@ -2503,6 +2503,36 @@ static bool volcanic_lower_coverage(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* R11G11B10 lives in signed half lanes until PBE emit. A negative value
+ * left on tile by an earlier draw must not cancel a later contribution.
+ * Apply the unsigned lower bound to the blend destination only, before
+ * PFO adds any loads for disabled writes or discarded fragments.
+ */
+static bool volcanic_lower_ufloat_blend_dst(nir_builder *b,
+                                            nir_intrinsic_instr *intr,
+                                            void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_output || intr->def.num_components != 4)
+      return false;
+
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (!sem.fb_fetch_output || sem.location < FRAG_RESULT_DATA0)
+      return false;
+
+   const nir_lower_blend_options *opts = data;
+   const unsigned rt = sem.location - FRAG_RESULT_DATA0;
+   if (rt >= ARRAY_SIZE(opts->rt) || !opts->rt[rt].colormask ||
+       opts->rt[rt].format != PIPE_FORMAT_R11G11B10_FLOAT)
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *dst = &intr->def;
+   nir_def *clamped = nir_fmax_imm(b, dst, 0.0);
+   nir_def *color = nir_color_mask(b, clamped, dst, opts->rt[rt].colormask);
+   nir_def_rewrite_uses_after(dst, color);
+   return true;
+}
+
 static void volcanic_blend_precision(nir_lower_blend_options *opts)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(opts->rt); ++i) {
@@ -2943,6 +2973,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             volcanic_blend_precision(&data->fs.blend_opts);
 
          NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+         if (is_volcanic && nir->info.fs.uses_fbfetch_output)
+            NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                     volcanic_lower_ufloat_blend_dst, nir_metadata_control_flow,
+                     &data->fs.blend_opts);
       }
 
       nir_opt_peephole_select_options peep_opts = {

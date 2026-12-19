@@ -6427,6 +6427,12 @@ static void test_volcanic_half_blend(pco_ctx *ctx)
       { PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_BLEND_MAX, 0.8125f, { 0x39ed, 0x39ed } },
       { PIPE_FORMAT_R8G8B8A8_SRGB, PIPE_BLEND_ADD, 0.8125f, { 0x39ed, 0x39ee } },
       { PIPE_FORMAT_B8G8R8A8_SRGB, PIPE_BLEND_ADD, 0.8125f, { 0x39ed, 0x39ee } },
+      /* A previous draw can leave signed half values on tile. Only an
+       * unsigned destination must discard the negative contribution.
+       */
+      { PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_BLEND_ADD, -0.8125f, { 0xb9c5, 0xb9c5 } },
+      { PIPE_FORMAT_R11G11B10_FLOAT, PIPE_BLEND_ADD, -0.8125f, { 0x211f, 0x211f } },
+      { PIPE_FORMAT_R11G11B10_FLOAT, PIPE_BLEND_ADD, 0.8125f, { 0x39ee, 0x39ee } },
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
