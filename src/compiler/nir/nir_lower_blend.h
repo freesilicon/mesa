@@ -49,7 +49,8 @@ typedef struct {
    unsigned colormask:4;
 
    /* For FP32 I/O with a half-float destination. Round source colors and
-    * constants to FP16, and optionally round factors and products per lane.
+    * constants to FP16. fp16_products marks paired lanes for rounding
+    * factors and products; scalar source-over uses a half difference.
     */
    unsigned fp16_inputs:1;
    unsigned fp16_products:4;
