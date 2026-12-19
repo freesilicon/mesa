@@ -668,6 +668,9 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
                sp_desc->pColorAttachments
                   ? sp_desc->pColorAttachments[c].attachment
                   : VK_ATTACHMENT_UNUSED;
+            sp->resolve_attachments[c] = sp_desc->pResolveAttachments
+                                            ? sp_desc->pResolveAttachments[c].attachment
+                                            : VK_ATTACHMENT_UNUSED;
          }
          sp->depth_stencil_attachment =
             sp_desc->pDepthStencilAttachment
@@ -690,7 +693,9 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
             continue;
          bool same_colors = true;
          for (uint32_t c = 0U; c < sp->color_attachment_count; c++) {
-            if (sp->color_attachments[c] != prev->color_attachments[c]) {
+            if (sp->color_attachments[c] != prev->color_attachments[c] ||
+                prev->resolve_attachments[c] != VK_ATTACHMENT_UNUSED ||
+                sp->resolve_attachments[c] != VK_ATTACHMENT_UNUSED) {
                same_colors = false;
                break;
             }

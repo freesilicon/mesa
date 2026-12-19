@@ -15,7 +15,7 @@
 
 struct pvr_volcanic_cdm_kernel_info {
    bool use_ext_block_type;
-   bool indirect_present;
+   pvr_dev_addr_t indirect_addr;
    bool event_object_present;
    bool pds_seq_dep;
    uint32_t wg_mode;
@@ -427,9 +427,16 @@ struct pvr_volcanic_kmd_frag_stream_info {
 };
 
 /* CDM */
+static inline unsigned
+pvr_volcanic_cdm_kernel_dwords(const struct pvr_volcanic_cdm_kernel_info *info)
+{
+   /* KERNEL6/7 replace the three inline group counts. */
+   return info->indirect_addr.addr ? 7 : 8;
+}
+
 void pvr_volcanic_pack_cdm_kernel(
    const struct pvr_volcanic_cdm_kernel_info *info,
-   uint32_t dwords_out[static 8]);
+   uint32_t *dwords_out);
 
 void pvr_volcanic_pack_cdm_stream_link(pvr_dev_addr_t target_addr,
                                        uint32_t dwords_out[static 2]);

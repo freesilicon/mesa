@@ -16,7 +16,7 @@
 
 void pvr_volcanic_pack_cdm_kernel(
    const struct pvr_volcanic_cdm_kernel_info *info,
-   uint32_t dwords_out[static 8])
+   uint32_t *dwords_out)
 {
    assert(info->max_instances > 0U &&
           info->max_instances <= VOLCANIC_MAX_INSTANCES_PER_TASK);
@@ -25,7 +25,7 @@ void pvr_volcanic_pack_cdm_kernel(
       k0.block_type = info->use_ext_block_type
                          ? VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT
                          : VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL;
-      k0.indirect_present = info->indirect_present;
+      k0.indirect_present = info->indirect_addr.addr != 0;
       k0.event_object_present = info->event_object_present;
       k0.pds_seq_dep = info->pds_seq_dep;
       k0.wg_mode = info->wg_mode;
@@ -45,19 +45,27 @@ void pvr_volcanic_pack_cdm_kernel(
       k2.code_addr = info->pds_code_addr;
    }
 
-   pvr_csb_pack (&dwords_out[3], CDMCTRL_KERNEL3, k3) {
-      k3.workgroup_x = info->workgroup_x;
+   if (info->indirect_addr.addr) {
+      pvr_csb_pack (&dwords_out[3], CDMCTRL_KERNEL6, k6) {
+         k6.indirect_addrmsb = info->indirect_addr;
+      }
+      pvr_csb_pack (&dwords_out[4], CDMCTRL_KERNEL7, k7) {
+         k7.indirect_addrlsb = info->indirect_addr;
+      }
+   } else {
+      pvr_csb_pack (&dwords_out[3], CDMCTRL_KERNEL3, k3) {
+         k3.workgroup_x = info->workgroup_x;
+      }
+      pvr_csb_pack (&dwords_out[4], CDMCTRL_KERNEL4, k4) {
+         k4.workgroup_y = info->workgroup_y;
+      }
+      pvr_csb_pack (&dwords_out[5], CDMCTRL_KERNEL5, k5) {
+         k5.workgroup_z = info->workgroup_z;
+      }
    }
 
-   pvr_csb_pack (&dwords_out[4], CDMCTRL_KERNEL4, k4) {
-      k4.workgroup_y = info->workgroup_y;
-   }
-
-   pvr_csb_pack (&dwords_out[5], CDMCTRL_KERNEL5, k5) {
-      k5.workgroup_z = info->workgroup_z;
-   }
-
-   pvr_csb_pack (&dwords_out[6], CDMCTRL_KERNEL8, k8) {
+   const unsigned end = pvr_volcanic_cdm_kernel_dwords(info);
+   pvr_csb_pack (&dwords_out[end - 2], CDMCTRL_KERNEL8, k8) {
       /* Volcanic CDMCTRL_KERNEL8.max_instances encodes 0 = max (128),
        * 1..127 = 1..127 instances per task.
        */
@@ -68,7 +76,7 @@ void pvr_volcanic_pack_cdm_kernel(
       k8.usc_common_size = info->usc_common_size;
    }
 
-   pvr_csb_pack (&dwords_out[7], CDMCTRL_KERNEL9, k9) {
+   pvr_csb_pack (&dwords_out[end - 1], CDMCTRL_KERNEL9, k9) {
       k9.workgroup_size_x = info->workgroup_size_x - 1U;
       k9.workgroup_size_y = info->workgroup_size_y - 1U;
       k9.workgroup_size_z = info->workgroup_size_z - 1U;
@@ -119,7 +127,6 @@ void pvr_volcanic_pack_cdm_usc_flush_kernel(pvr_dev_addr_t pds_data_offset,
     */
    const struct pvr_volcanic_cdm_kernel_info info = {
       .use_ext_block_type = false,
-      .indirect_present = false,
       .event_object_present = false,
       .pds_seq_dep = false,
       .wg_mode = 0U,
@@ -172,7 +179,6 @@ void pvr_volcanic_pack_cdm_fence_kernel_dep(pvr_dev_addr_t pds_data_offset,
     */
    const struct pvr_volcanic_cdm_kernel_info info = {
       .use_ext_block_type = use_ext_block_type,
-      .indirect_present = false,
       .event_object_present = false,
       .pds_seq_dep = pds_seq_dep,
       .wg_mode = 0U,
@@ -224,7 +230,6 @@ void pvr_volcanic_pack_cdm_terminate_kernel(pvr_dev_addr_t pds_data_offset,
     */
    const struct pvr_volcanic_cdm_kernel_info info = {
       .use_ext_block_type = true,
-      .indirect_present = false,
       .event_object_present = true,
       .pds_seq_dep = true,
       .wg_mode = 0U,

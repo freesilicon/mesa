@@ -4388,6 +4388,7 @@ static void check_load_tile_clip_cases(
    LOAD_DEV(vkCmdSetScissor);
    LOAD_DEV(vkCmdDraw);
    LOAD_DEV(vkCmdClearAttachments);
+   LOAD_DEV(vkCmdResolveImage);
 
    struct pvr_device *pvr_dev = pvr_device_from_handle(device);
    const char *ltc_env = getenv("PVR_VOLCANIC_LOAD_TILE_CLIP");
@@ -4428,7 +4429,7 @@ static void check_load_tile_clip_cases(
    create_test_img_view(p_vkGetDeviceProcAddr, device, 256U, 256U, 1U,
                         VK_SAMPLE_COUNT_4_BIT, VK_FORMAT_R8G8B8A8_UNORM,
                         VK_IMAGE_TILING_OPTIMAL,
-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                         VK_IMAGE_ASPECT_COLOR_BIT, mem_type_idx,
                         &m_img, &m_mem, &m_view);
    create_test_img_view(p_vkGetDeviceProcAddr, device, 256U, 256U, 2U,
@@ -4440,7 +4441,7 @@ static void check_load_tile_clip_cases(
    create_test_img_view(p_vkGetDeviceProcAddr, device, 256U, 256U, 1U,
                         VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R8G8B8A8_UNORM,
                         VK_IMAGE_TILING_OPTIMAL,
-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                         VK_IMAGE_ASPECT_COLOR_BIT, mem_type_idx,
                         &r_img, &r_mem, &r_view);
 
@@ -4491,10 +4492,15 @@ static void check_load_tile_clip_cases(
 
    VkAttachmentDescription msaa_att = load_ds_atts[0];
    msaa_att.samples = VK_SAMPLE_COUNT_4_BIT;
+   msaa_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   const VkAttachmentReference resolve_ref = { 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+   VkSubpassDescription sp_msaa = sp_c;
+   sp_msaa.pResolveAttachments = &resolve_ref;
    assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-      .attachmentCount = 1U, .pAttachments = &msaa_att,
-      .subpassCount = 1U, .pSubpasses = &sp_c,
+      .attachmentCount = 2U,
+      .pAttachments = (VkAttachmentDescription[]){ msaa_att, load_ds_atts[0] },
+      .subpassCount = 1U, .pSubpasses = &sp_msaa,
    }, NULL, &rp_msaa) == VK_SUCCESS);
 
    assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
@@ -4518,7 +4524,8 @@ static void check_load_tile_clip_cases(
    }, NULL, &fb_clr) == VK_SUCCESS);
    assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
       .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-      .renderPass = rp_msaa, .attachmentCount = 1U, .pAttachments = &m_view,
+      .renderPass = rp_msaa, .attachmentCount = 2U,
+      .pAttachments = (VkImageView[]){ m_view, r_view },
       .width = 256U, .height = 256U, .layers = 1U,
    }, NULL, &fb_msaa) == VK_SUCCESS);
    assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
@@ -4679,8 +4686,13 @@ static void check_load_tile_clip_cases(
    p_vkCmdSetScissor(cb, 0U, 1U, &sc40);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    p_vkCmdEndRenderPass(cb);
-   sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
-   assert(sub->disable_pixel_merging);
+   const struct pvr_volcanic_sub_cmd *resolved = list_last_entry(
+      &drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   assert(drv_cb->status == VK_SUCCESS);
+   assert(resolved->samples == 1 && resolved->draw_count == 1);
+   sub = list_entry(resolved->link.prev, struct pvr_volcanic_sub_cmd, link);
+   assert(sub->samples == 4 && sub->has_resolve_attachment);
+   assert(sub->color_store_mask == 1 && sub->disable_pixel_merging);
    inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
    assert(tl == 0U && tr == 7U && tb == 7U);
 
@@ -4702,7 +4714,7 @@ static void check_load_tile_clip_cases(
 
    const VkRenderingAttachmentInfo dyn_res_att = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = c_view,
+      .imageView = m_view,
       .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
       .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
       .resolveImageView = r_view,
@@ -4716,7 +4728,7 @@ static void check_load_tile_clip_cases(
       .layerCount = 1U,
       .colorAttachmentCount = 1U, .pColorAttachments = &dyn_res_att,
    });
-   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_c);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_ms4);
    p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
    p_vkCmdSetScissor(cb, 0U, 1U, &sc40);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
@@ -4726,6 +4738,21 @@ static void check_load_tile_clip_cases(
    assert(tl == 0U && tr == 7U && tb == 7U);
    unpack_last_ppp_region_clip(sub, &rl, &rr, &rt_y, &rb);
    assert(rl == 0U && rr == 7U && rt_y == 0U && rb == 7U);
+
+   assert(sub->samples == 1 && sub->draw_count == 1);
+   assert(!drv_cb->resolve_mask && !drv_cb->in_render_pass);
+   const VkImageResolve partial = {
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .srcOffset = { 13, 9, 0 }, .dstOffset = { 5, 7, 0 },
+      .extent = { 64, 32, 1 },
+   };
+   p_vkCmdResolveImage(cb, m_img, VK_IMAGE_LAYOUT_GENERAL,
+                       r_img, VK_IMAGE_LAYOUT_GENERAL, 1, &partial);
+   resolved = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   assert(resolved != sub && resolved->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+   assert(resolved->samples == 1 && resolved->draw_count == 1);
+   assert(resolved->color_load_mask == 1 && resolved->color_store_mask == 1);
 
    /* Case D: CmdClearAttachments single-layer clips vs layerCount=2 falls back. */
    const VkClearAttachment ca = {
@@ -7269,6 +7296,28 @@ static int run_shim_test_cache(enum fence_mode mode,
                           0, NULL, 0, NULL);
    res = p_vkEndCommandBuffer(tail_cmd);
    assert(res == VK_SUCCESS);
+
+   /* An indirect grid cannot be prefetched in the producer's CDM job. */
+   LOAD_DEV(vkCmdDispatchIndirect);
+   VkCommandBuffer grid;
+   assert(p_vkAllocateCommandBuffers(device, &cb_alloc, &grid) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(grid, &begin_info) == VK_SUCCESS);
+   p_vkCmdBindPipeline(grid, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+   p_vkCmdBindDescriptorSets(grid, VK_PIPELINE_BIND_POINT_COMPUTE, playout,
+                             0, 1, &dset, 0, NULL);
+   p_vkCmdDispatch(grid, 1, 1, 1);
+   VkMemoryBarrier args = barrier;
+   args.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+   p_vkCmdPipelineBarrier(grid, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &args,
+                          0, NULL, 0, NULL);
+   p_vkCmdDispatchIndirect(grid, buf, 36);
+   assert(p_vkEndCommandBuffer(grid) == VK_SUCCESS);
+   struct pvr_volcanic_cmd_buffer *recorded = pvr_volcanic_cmd_buffer_from_handle(grid);
+   assert(list_length(&recorded->sub_cmds) == 2);
+   list_for_each_entry(struct pvr_volcanic_sub_cmd, job, &recorded->sub_cmds, link) {
+      assert(job->type == PVR_SUB_CMD_TYPE_COMPUTE && job->dispatch_count == 1);
+   }
 
    /* Check both implicit and explicit ordering between shared loads. */
    VkCommandBuffer pairs[3];
