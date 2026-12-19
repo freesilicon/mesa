@@ -40,18 +40,18 @@ TEST_F(nir_lower_blend_test, shared_alpha)
    /* Identical values, but only the second shader reuses G as alpha.
     * Substitute the inputs after lowering so the distinction survives.
     */
-   nir_def *values = nir_imm_vec4(b, 0.053f, 0.1f, 0.25f, 0.1f);
+   nir_def *values = nir_imm_vec4(b, 0.236f, 0.1f, 0.25f, 0.1f);
    nir_def *input = nir_load_frag_coord(b);
    const unsigned swizzle[] = {0, 1, 2, 1};
    nir_def *shared = nir_swizzle(b, input, swizzle, 4);
-   nir_def *dst = nir_imm_vec4(b, 0.8125f, 0.8125f, 0.8125f, 1.0f);
+   nir_def *dst = nir_imm_vec4(b, 0.10198974609375f, 0, 0, 1);
    auto pair = blend(input, dst);
    auto lone = blend(shared, dst);
    nir_def_rewrite_uses(input, values);
    ASSERT_TRUE(nir_opt_constant_folding(b->shader));
 
-   EXPECT_EQ(red(pair), 0x39e4);
-   EXPECT_EQ(red(lone), 0x39e5);
+   EXPECT_EQ(red(pair), 0x2f62);
+   EXPECT_EQ(red(lone), 0x2f63);
 }
 
 TEST_F(nir_lower_blend_test, unpaired_range)
@@ -62,7 +62,10 @@ TEST_F(nir_lower_blend_test, unpaired_range)
                        nir_imm_vec4(b, 1, 0, 0, 0));
    auto hdr = blend(nir_imm_vec4(b, 40000, 0, 0, 0.5f),
                     nir_imm_vec4(b, -40000, 0, 0, 0));
+   auto cancel = blend(nir_imm_vec4(b, -16, 0, 0, 2047.0f / 2048),
+                       nir_imm_vec4(b, 32768, 0, 0, 0));
    ASSERT_TRUE(nir_opt_constant_folding(b->shader));
    EXPECT_EQ(red(opaque), _mesa_float_to_half(0x1p-13f));
    EXPECT_EQ(red(hdr), 0);
+   EXPECT_EQ(red(cancel), _mesa_float_to_half(0.0078125f));
 }
