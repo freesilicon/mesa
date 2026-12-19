@@ -2217,16 +2217,15 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
                                       pco_ref dest,
                                       pco_ref desc_elem_src,
                                       pco_ref offset_src,
-                                      pco_ref data_src)
+                                      pco_ref data_src,
+                                      pco_ref swap_src)
 {
    const pco_common_data *common = &tctx->shader->data.common;
-
-   enum pco_atom_op atom_op = to_atom_op(nir_intrinsic_atomic_op(intr));
-   /* Should have been lowered. */
-   assert(atom_op != PCO_ATOM_OP_CMPXCHG);
-
-   unsigned chans = pco_ref_get_chans(dest);
-   unsigned bits = pco_ref_get_bits(dest);
+   const enum pco_atom_op atom_op = to_atom_op(nir_intrinsic_atomic_op(intr));
+   const bool swap = atom_op == PCO_ATOM_OP_CMPXCHG;
+   assert(pco_ref_get_chans(dest) == 1);
+   if (pco_ref_get_bits(dest) != 32)
+      UNREACHABLE("Unsupported buffer atomic width");
 
    bool is_dynidx = !nir_src_is_const(intr->src[0]);
    uint32_t packed_desc;
@@ -2250,47 +2249,27 @@ static pco_instr *trans_atomic_buffer(trans_ctx *tctx,
 
    unsigned set, binding;
    pco_unpack_desc(packed_desc, &set, &binding);
+
+   /* DMA.ATOM32 expects [address, swap, compare], in contrast to NIR. */
+   pco_ref comps[4] = { [2] = swap ? swap_src : data_src, [3] = data_src };
    if (is_in_memory_binding(common, set, binding, false)) {
-      pco_ref addr_data_comps[3] = { [2] = data_src };
       trans_in_memory_buffer_addr(tctx, set, binding, is_dynidx, elem,
-                                  dynidx_elem, offset_src, addr_data_comps);
-      pco_ref addr_data = pco_ref_new_ssa_addr_data(tctx->func, chans);
-      pco_vec(&tctx->b, addr_data, ARRAY_SIZE(addr_data_comps), addr_data_comps);
-      assert(bits == 32);
-      return pco_atomic(&tctx->b,
-                        dest,
-                        pco_ref_drc(PCO_DRC_0),
-                        addr_data,
-                        .atom_op = atom_op);
+                                  dynidx_elem, offset_src, comps);
+   } else {
+      unsigned stride;
+      unsigned sh_index = fetch_resource_base_reg_packed(
+         common, packed_desc, elem, &stride, NULL, NULL, NULL);
+      trans_buffer_addr(tctx, packed_desc, sh_index, stride, dynidx_elem,
+                        offset_src, comps);
    }
 
-   unsigned stride;
-   unsigned sh_index =
-      fetch_resource_base_reg_packed(common, packed_desc, elem, &stride, NULL, NULL, NULL);
-
-   pco_ref addr_data_comps[3] = { [2] = data_src };
-   trans_buffer_addr(tctx, packed_desc, sh_index, stride, dynidx_elem, offset_src,
-                     addr_data_comps);
-
-   pco_ref addr_data = pco_ref_new_ssa_addr_data(tctx->func, chans);
-   pco_vec(&tctx->b,
-           addr_data,
-           ARRAY_SIZE(addr_data_comps),
-           addr_data_comps);
-
-   switch (bits) {
-   case 32:
-      return pco_atomic(&tctx->b,
-                        dest,
-                        pco_ref_drc(PCO_DRC_0),
-                        addr_data,
-                        .atom_op = atom_op);
-
-   default:
-      break;
-   }
-
-   UNREACHABLE("");
+   pco_ref addr_data = pco_ref_new_ssa_addr_data(tctx->func, swap ? 2 : 1);
+   pco_vec(&tctx->b, addr_data, swap ? 4 : 3, comps);
+   return pco_atomic(&tctx->b,
+                     dest,
+                     pco_ref_drc(PCO_DRC_0),
+                     addr_data,
+                     .atom_op = atom_op);
 }
 
 static pco_instr *trans_global_atomic_buffer(trans_ctx *tctx,
@@ -3527,7 +3506,8 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_ssbo_atomic:
-      instr = trans_atomic_buffer(tctx, intr, dest, src[0], src[1], src[2]);
+   case nir_intrinsic_ssbo_atomic_swap:
+      instr = trans_atomic_buffer(tctx, intr, dest, src[0], src[1], src[2], src[3]);
       break;
 
    case nir_intrinsic_global_atomic_pco:

@@ -1978,6 +1978,11 @@ int main(void)
                  "zero local mem and zero coeffs gives usc_common_size=0");
       test_check(pvr_volcanic_compute_usc_common_size(0U, true) == 1U,
                  "zero local mem with active coeffs gives usc_common_size=1");
+      test_check(pvr_volcanic_compute_usc_common_size(16 + 2048, true) == 33 &&
+                 pvr_volcanic_compute_usc_common_size(16 + 4080, true) == 64 &&
+                 pvr_volcanic_compute_usc_common_size(16 + 4084, true) == 65 &&
+                 pvr_volcanic_compute_usc_common_size(16 + 4096, true) == 65,
+                 "round WorkGroupID prefix and tile together in 64-byte units");
       for (unsigned i = 0; i < ARRAY_SIZE(csf4_cases); ++i) {
          const uint32_t usc_coeffs = csf4_cases[i].global_shmem && csf4_cases[i].wg_x > 128U ? 4U : 0U;
          struct pvr_volcanic_cdm_kernel_info cinfo = {
