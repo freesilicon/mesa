@@ -66,9 +66,12 @@ TEST_F(nir_lower_blend_test, unpaired_range)
                        nir_imm_vec4(b, 32768, 0, 0, 0));
    auto extrapolate = blend(nir_imm_vec4(b, 4096, 0, 0, -1),
                             nir_imm_vec4(b, 2047, 0, 0, 0));
+   auto wide = blend(nir_imm_vec4(b, 98304, 0, 0, 0.5f),
+                     nir_imm_vec4(b, 0, 0, 0, 0));
    ASSERT_TRUE(nir_opt_constant_folding(b->shader));
    EXPECT_EQ(red(opaque), _mesa_float_to_half(0x1p-13f));
    EXPECT_EQ(red(hdr), 0);
    EXPECT_EQ(red(cancel), _mesa_float_to_half(0.0078125f));
    EXPECT_EQ(red(extrapolate), _mesa_float_to_half(-2.0f));
+   EXPECT_EQ(red(wide), _mesa_float_to_half(49152.0f));
 }

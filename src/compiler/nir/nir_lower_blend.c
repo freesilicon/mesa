@@ -988,14 +988,24 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
    unsigned paired = fp16_inputs ? rt->fp16_products : 0;
    unsigned shared = 0;
    unsigned interpolate = 0;
+   unsigned single = 0;
    if (fp16_inputs && rt->rgb.func == PIPE_BLEND_ADD &&
        rt->rgb.src_factor == PIPE_BLENDFACTOR_SRC_ALPHA &&
        rt->rgb.dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA) {
-      if (!(paired & 0xc))
-         shared = shared_blend_products(src, rt->colormask, &paired);
-      /* Keep the wide factored equation for a scalar tail of a pair. */
-      if (!paired)
-         interpolate = 0x7 & ~shared;
+      unsigned mask = rt->colormask;
+      if (nir_blend_factored(rt->alpha.func) &&
+          rt->alpha.src_factor == PIPE_BLENDFACTOR_ZERO &&
+          rt->alpha.dst_factor == PIPE_BLENDFACTOR_ZERO)
+         mask &= 0x7;
+
+      if (util_bitcount(mask) == 1) {
+         single = mask & 0x7;
+      } else if (!(paired & 0xc)) {
+         shared = shared_blend_products(src, mask, &paired);
+         /* Keep the wide factored equation for a scalar tail of a pair. */
+         if (!paired)
+            interpolate = mask & 0x7 & ~shared;
+      }
    }
 
    /* The input colours need to be clamped to the format. Contrary to the
@@ -1008,6 +1018,7 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
    if (src1)
       src1 = nir_fsat_to_format(b, src1, rt->format);
 
+   nir_def *unrounded_src = src;
    if (fp16_inputs) {
       src = round_to_fp16(b, src);
       src1 = round_to_fp16(b, src1);
@@ -1037,12 +1048,25 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
       nir_def *psrc = nir_channel(b, src, c);
       nir_def *pdst = nir_channel(b, dst, c);
 
+      if (single & BITFIELD_BIT(c)) {
+         /* A single color term folds the source multiply into a wide
+          * accumulator. Don't overflow before applying its weight.
+          */
+         nir_def *alpha = nir_channel(b, src, 3);
+         nir_def *raw = nir_channel(b, unrounded_src, c);
+         nir_def *fits = nir_fle_imm(b, nir_fabs(b, raw), 65504.0f);
+         psrc = nir_bcsel(b, fits, psrc, raw);
+         pdst = round_to_fp16(b, nir_fmul(b, pdst, nir_fsub(b, one, alpha)));
+         channels[c] = nir_ffma(b, psrc, alpha, pdst);
+         continue;
+      }
+
       if (interpolate & BITFIELD_BIT(c)) {
+         nir_def *alpha = nir_channel(b, src, 3);
          /* Only round within the interpolation range, and only when the
           * difference is no larger than the source. Otherwise extrapolation
           * or cancellation can amplify the rounding error or overflow.
           */
-         nir_def *alpha = nir_channel(b, src, 3);
          nir_def *delta = nir_fsub(b, psrc, pdst);
          nir_def *safe = nir_fge(b, nir_fabs(b, psrc), nir_fabs(b, delta));
          safe = nir_iand(b, safe, nir_feq(b, alpha, nir_fsat(b, alpha)));
