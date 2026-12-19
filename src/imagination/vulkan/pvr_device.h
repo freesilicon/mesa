@@ -153,7 +153,18 @@ struct pvr_device {
       bool elide_noop_zls;
       bool fbcdc_enable;
       uint64_t last_timestamp_ns;
-      struct vk_pipeline_cache *mem_cache;
+      /* The implicit cache holds weak references. Keep recent binaries alive
+       * within both a payload budget and a bound on keys and metadata.
+       */
+#define PVR_VOLCANIC_PIPELINE_CACHE_BYTES (8U * 1024U * 1024U)
+      struct pvr_volcanic_pipeline_cache {
+         struct vk_pipeline_cache *cache;
+         simple_mtx_t mtx;
+         struct vk_raw_data_cache_object *entries[2048];
+         uint32_t first;
+         uint32_t count;
+         size_t bytes;
+      } mem_cache;
       struct pvr_volcanic_fbcdc_table *fbcdc_table;
       struct pvr_pds_upload sh_dma_pds_code;
       struct pvr_pds_upload fs_nop_pds;
@@ -291,6 +302,7 @@ struct pvr_device {
 
    struct vk_sync *presignaled_sync;
 
+#define PVR_VOLCANIC_RT_CACHE_REUSE_LIMIT 32U
 #define PVR_VOLCANIC_RT_CACHE_MAX 128U
 
    struct {

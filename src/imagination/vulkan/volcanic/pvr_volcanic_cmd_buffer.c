@@ -169,9 +169,15 @@ VkResult pvr_volcanic_rt_cache_get(struct pvr_device *device,
       }
    }
    bool can_insert = device->volcanic_rt_cache.count < PVR_VOLCANIC_RT_CACHE_MAX;
-   if (!can_insert && !p_atomic_read(&device->volcanic_unquiesced_loss) &&
+   /* Each dataset pins at least 1 MiB of local free-list backing. Reuse
+    * cache-only slots early, but allow a larger live or in-flight set.
+    */
+   if (device->volcanic_rt_cache.count >= PVR_VOLCANIC_RT_CACHE_REUSE_LIMIT &&
+       !p_atomic_read(&device->volcanic_unquiesced_loss) &&
        !device->ws->compute_teardown_unquiesced) {
       for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++) {
+         if (can_insert && p_atomic_read(&cache[i].rt_dataset->ref_count) != 1)
+            continue;
          if (pvr_volcanic_rt_dataset_is_idle(cache[i].rt_dataset)) {
             evicted = cache[i].rt_dataset;
             if (i + 1U < device->volcanic_rt_cache.count) {
