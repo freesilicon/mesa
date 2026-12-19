@@ -3957,6 +3957,8 @@ struct volcanic_cs_shmem_scan {
    unsigned cs_stmov;
    unsigned cs_ldmov;
    unsigned wgbarrier;
+   unsigned ap_barrier;
+   unsigned dma_idf;
    unsigned dma_atom;
    unsigned dma_cmpxchg;
    unsigned ctrl_mutex;
@@ -3990,9 +3992,19 @@ scan_volcanic_cs_shmem_binary(const uint32_t *words, unsigned dword_count)
             scan.ctrl_mutex++;
          break;
       }
+      case PCO_VOLCANIC_FAM_AP: {
+         struct pco_volcanic_ap ap;
+         assert(pco_volcanic_decode_ap(words + off, len, &ap, NULL));
+         if (ap.op == 3 && ap.barrier_mode == 2 && ap.reinit &&
+             ap.lm_off == PCO_VOLCANIC_CSF4_BARRIER_CS_REG)
+            scan.ap_barrier++;
+         break;
+      }
       case PCO_VOLCANIC_FAM_DMA: {
          struct pco_volcanic_dma dma;
          assert(pco_volcanic_decode_dma(words + off, len, &dma, NULL));
+         if (dma.op == PCO_VOLCANIC_DMA_IDF)
+            scan.dma_idf++;
          if (dma.op == PCO_VOLCANIC_DMA_ATOM32 || dma.op == PCO_VOLCANIC_DMA_ATOM64)
             scan.dma_atom++;
          if (dma.op == PCO_VOLCANIC_DMA_ATOM32 && dma.atomop == PCO_VOLCANIC_ATOM_CMPXCHG)
@@ -4061,6 +4073,82 @@ static void test_volcanic_descriptor_atomics(pco_ctx *ctx)
       words, pco_shader_binary_size(shader) / sizeof(*words));
    assert(scan.dma_atom == 2 && scan.dma_cmpxchg == 1 && !scan.ctrl_mutex);
    ralloc_free(b.shader);
+}
+
+static void test_volcanic_two_slot_reductions(pco_ctx *ctx)
+{
+   /* The tile, two scalars and one scratch dword per lane exactly fill
+    * the CSF4 budget. One extra dword still fits with global scalars.
+    */
+   enum { EXCHANGE, PAIR, SAME_ADDRESS, MIXED, LIVE_RETURN, OVER_BUDGET };
+   for (unsigned mode = EXCHANGE; mode <= OVER_BUDGET; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "two_slot_reduction");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 16;
+      b.shader->info.workgroup_size[2] = 1;
+      const unsigned words = mode == OVER_BUDGET ? 767 : 766;
+      nir_variable *tile = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_uint_type(), words, 0), "tile");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_store_array_var(&b, tile, id, id, 1);
+      nir_def *old = NULL;
+      nir_deref_instr *lo = NULL, *hi = NULL;
+      if (mode != EXCHANGE) {
+         nir_variable *bins = nir_variable_create(
+            b.shader, nir_var_mem_shared,
+            glsl_array_type(glsl_uint_type(), 2, 0), "bins");
+         nir_push_if(&b, nir_ult_imm(&b, id, 2));
+         nir_store_array_var(&b, bins, id, nir_imm_int(&b, 7), 1);
+         nir_pop_if(&b, NULL);
+         nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                     nir_var_mem_shared);
+         nir_deref_instr *base = nir_build_deref_var(&b, bins);
+         lo = nir_build_deref_array_imm(&b, base, 0);
+         hi = nir_build_deref_array_imm(&b, base, mode == SAME_ADDRESS ? 0 : 1);
+         old = nir_deref_atomic(&b, 32, &lo->def, id, .atomic_op = nir_atomic_op_umin);
+         nir_deref_atomic(&b, 32, &hi->def, id, .atomic_op = nir_atomic_op_umax);
+      }
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared);
+      nir_def *peer = nir_ixor(&b, id, nir_imm_int(&b, 128));
+      nir_def *result = nir_load_array_var(&b, tile, peer);
+      if (mode != EXCHANGE) {
+         result = nir_iadd(&b, result, nir_load_deref(&b, lo));
+         result = nir_iadd(&b, result, nir_load_deref(&b, hi));
+      }
+      if (mode == LIVE_RETURN)
+         result = nir_iadd(&b, result, old);
+      if (mode == MIXED) {
+         nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                     nir_var_mem_shared);
+         nir_def *ticket = nir_deref_atomic(&b, 32, &lo->def, nir_imm_int(&b, 1),
+                                             .atomic_op = nir_atomic_op_iadd);
+         result = nir_iadd(&b, result, ticket);
+      }
+      nir_def *addr = nir_vec2(&b, nir_ishl_imm(&b, id, 2), nir_imm_int(&b, 1));
+      nir_store_global_2x32(&b, result, addr, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      struct volcanic_cs_shmem_scan scan = scan_volcanic_cs_shmem_binary(
+         pco_shader_binary_data(shader), pco_shader_binary_size(shader) / 4);
+      assert(data.cs.local_shmem && scan.cs_ldmov && scan.cs_stmov);
+      if (mode == EXCHANGE || mode == PAIR || mode == SAME_ADDRESS) {
+         assert(!data.cs.global_shmem && !data.cs.multislot_slot_cs);
+         assert(!scan.dma_atom && !scan.dma_idf);
+         assert(scan.ap_barrier == (mode == EXCHANGE ? 1 : 3));
+         assert(b.shader->info.shared_size == (mode == EXCHANGE ? words * 4 : 4096));
+      } else {
+         assert(data.cs.global_shmem && data.cs.multislot_slot_cs);
+         assert(scan.dma_atom == (mode == MIXED ? 3 : 2));
+         assert(scan.dma_idf && scan.ap_barrier >= 4);
+         assert(b.shader->info.shared_size == words * 4 + (mode == LIVE_RETURN ? 0 : 1024));
+      }
+      ralloc_free(b.shader);
+   }
 }
 
 static void test_volcanic_cs_common_store_shmem(pco_ctx *ctx)
@@ -7735,6 +7823,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
 
    pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, rt_info, NULL);
    test_check(csf4_ctx != NULL, "csf4_ctx != NULL");
+   test_volcanic_two_slot_reductions(csf4_ctx);
 
    void *mem_ctx = ralloc_context(NULL);
 
