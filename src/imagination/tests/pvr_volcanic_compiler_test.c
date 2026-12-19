@@ -6292,13 +6292,19 @@ static void test_volcanic_half_blend(pco_ctx *ctx)
     */
    const struct {
       enum pipe_format format;
+      enum pipe_blend_func alpha;
       float dst;
       uint16_t expected[2]; /* First half of each packed word. */
    } cases[] = {
-      { PIPE_FORMAT_R16G16B16A16_FLOAT, 0.0f, { 0x211e, 0x211e } },
-      { PIPE_FORMAT_R16G16B16A16_FLOAT, 0.8125f, { 0x39ed, 0x39ee } },
-      { PIPE_FORMAT_R8G8B8A8_SRGB, 0.8125f, { 0x39ed, 0x39ee } },
-      { PIPE_FORMAT_B8G8R8A8_SRGB, 0.8125f, { 0x39ed, 0x39ee } },
+      { PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_BLEND_ADD, 0.0f, { 0x211e, 0x211e } },
+      { PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_BLEND_ADD, 0.8125f, { 0x39ed, 0x39ee } },
+      { PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_BLEND_SUBTRACT, 0.8125f, { 0x39ed, 0x39ee } },
+      { PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_BLEND_REVERSE_SUBTRACT, 0.8125f, { 0x39ed, 0x39ee } },
+      /* MIN and MAX ignore the zero factors, so B remains paired. */
+      { PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_BLEND_MIN, 0.8125f, { 0x39ed, 0x39ed } },
+      { PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_BLEND_MAX, 0.8125f, { 0x39ed, 0x39ed } },
+      { PIPE_FORMAT_R8G8B8A8_SRGB, PIPE_BLEND_ADD, 0.8125f, { 0x39ed, 0x39ee } },
+      { PIPE_FORMAT_B8G8R8A8_SRGB, PIPE_BLEND_ADD, 0.8125f, { 0x39ed, 0x39ee } },
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
@@ -6318,7 +6324,7 @@ static void test_volcanic_half_blend(pco_ctx *ctx)
          .colormask = 0xf,
          .rgb = { PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA,
                   PIPE_BLENDFACTOR_INV_SRC_ALPHA },
-         .alpha = { PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_ZERO },
+         .alpha = { cases[i].alpha, PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_ZERO },
       };
       pco_preprocess_nir(ctx, b.shader, &data);
       data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0, .count = 2 };

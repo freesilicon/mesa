@@ -2330,7 +2330,7 @@ static void volcanic_blend_precision(nir_lower_blend_options *opts)
        * in FP32. A constant zero alpha equation leaves B unpaired too.
        */
       unsigned mask = rt->colormask;
-      if (rt->alpha.func == PIPE_BLEND_ADD &&
+      if (rt->alpha.func != PIPE_BLEND_MIN && rt->alpha.func != PIPE_BLEND_MAX &&
           rt->alpha.src_factor == PIPE_BLENDFACTOR_ZERO &&
           rt->alpha.dst_factor == PIPE_BLENDFACTOR_ZERO)
          mask &= ~BITFIELD_BIT(3);
