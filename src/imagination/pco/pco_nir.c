@@ -2202,6 +2202,138 @@ volcanic_zero_initialize_shared_memory_variable(nir_shader *shader,
    return nir_progress(true, impl, nir_metadata_none);
 }
 
+/* Multi-slot shared barriers have already been split into a memory fence
+ * followed by the hardware rendezvous. Require both halves on each side.
+ */
+static bool volcanic_reduction_barrier(nir_instr *instr)
+{
+   if (!instr || instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *fence = nir_instr_as_intrinsic(instr);
+   nir_instr *next = nir_instr_next(instr);
+   if (fence->intrinsic != nir_intrinsic_barrier ||
+       !(nir_intrinsic_memory_modes(fence) & nir_var_mem_shared) ||
+       nir_intrinsic_memory_scope(fence) != SCOPE_WORKGROUP ||
+       nir_intrinsic_memory_semantics(fence) != NIR_MEMORY_ACQ_REL ||
+       !next || next->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *mutex = nir_instr_as_intrinsic(next);
+   return mutex->intrinsic == nir_intrinsic_mutex_pco &&
+          nir_intrinsic_mutex_id_pco(mutex) == PCO_MUTEX_ID_BARRIER &&
+          nir_intrinsic_mutex_op_pco(mutex) == PCO_MUTEX_OP_RELEASE_WAKEUP;
+}
+
+static bool volcanic_reduction_atomic(nir_intrinsic_instr *intr)
+{
+   if (intr->intrinsic != nir_intrinsic_deref_atomic ||
+       intr->def.bit_size != 32 || !nir_def_is_unused(&intr->def) ||
+       nir_intrinsic_access(intr))
+      return false;
+
+   nir_deref_instr *addr = nir_src_as_deref(intr->src[0]);
+   if (!addr || !nir_deref_mode_is(addr, nir_var_mem_shared) ||
+       nir_deref_instr_has_indirect(addr))
+      return false;
+
+   nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   return op == nir_atomic_op_iadd || op == nir_atomic_op_umin ||
+          op == nir_atomic_op_umax || op == nir_atomic_op_imin ||
+          op == nir_atomic_op_imax;
+}
+
+/* Combine contended updates in Common Store before issuing DMA atomics.
+ * With no intervening observers, processing all lanes of one instruction
+ * before the next is a legal serialization. Only combine integer reductions
+ * at fixed addresses, with no live return value or volatile accesses.
+ */
+static bool volcanic_combine_shared_atomics(nir_shader *nir, unsigned lanes)
+{
+   /* Four lanes amortize the atomic without a long chain of local loads. */
+   enum { width = 4 };
+   if (lanes % width)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (start, block) {
+         if (!volcanic_reduction_barrier(start))
+            continue;
+
+         nir_instr *first = nir_instr_next(nir_instr_next(start));
+         nir_instr *end = first;
+         nir_def *value = NULL;
+         for (; end; end = nir_instr_next(end)) {
+            if (end->type == nir_instr_type_deref ||
+                end->type == nir_instr_type_load_const)
+               continue;
+            if (end->type != nir_instr_type_intrinsic)
+               break;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(end);
+            if (!volcanic_reduction_atomic(intr))
+               break;
+            if (!nir_src_is_const(intr->src[1])) {
+               if (value && value != intr->src[1].ssa)
+                  break;
+               value = intr->src[1].ssa;
+            }
+         }
+         if (!value || nir_def_is_deref(value) ||
+             !volcanic_reduction_barrier(end))
+            continue;
+
+         /* Only derefs and constants can occur between the first barrier
+          * and the updates, so the common input dominates the barrier.
+          */
+         nir_builder b = nir_builder_at(nir_before_instr(start));
+         const struct glsl_type *type = glsl_array_type(glsl_uint_type(), lanes, 0);
+         nir_variable *scratch = nir_variable_create(nir, nir_var_mem_shared,
+                                                     type, "atomic_inputs");
+         nir_def *id = nir_load_local_invocation_index(&b);
+         nir_store_array_var(&b, scratch, id, value, 1);
+
+         /* Each leader keeps its own input and reads one word from each
+          * other stripe. Adjacent leaders access consecutive words.
+          */
+         b.cursor = nir_before_instr(end);
+         const unsigned stride = lanes / width;
+         nir_def *leader = nir_ult_imm(&b, id, stride);
+         nir_push_if(&b, leader);
+         nir_def *inputs[width] = { value };
+         for (unsigned j = 1; j < width; j++) {
+            nir_def *index = nir_iadd_imm(&b, id, j * stride);
+            inputs[j] = nir_load_array_var(&b, scratch, index);
+         }
+
+         /* Leave derefs and constants in the predecessor: they can have
+          * uses after the region. Move only the updates under the branch.
+          */
+         for (nir_instr *i = first, *next; i != nir_def_instr(leader); i = next) {
+            next = nir_instr_next(i);
+            if (i->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(i);
+            nir_op op = nir_atomic_op_to_alu(nir_intrinsic_atomic_op(intr));
+            nir_def *partial = intr->src[1].ssa;
+            if (partial == value) {
+               for (unsigned j = 1; j < width; j++)
+                  partial = nir_build_alu2(&b, op, partial, inputs[j]);
+            } else if (op == nir_op_iadd) {
+               /* Min/max of a constant is unchanged. */
+               partial = nir_imul_imm(&b, partial, width);
+            }
+            nir_src_rewrite(&intr->src[1], partial);
+            nir_instr_remove(i);
+            nir_builder_instr_insert(&b, i);
+         }
+         nir_pop_if(&b, NULL);
+         return nir_progress(true, impl, nir_metadata_none);
+      }
+   }
+   return false;
+}
+
 static bool
 volcanic_partition_atomic_shared_vars(nir_shader *nir,
                                       pco_data *data,
@@ -2306,6 +2438,18 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
          _mesa_set_destroy(atomic_vars, NULL);
          return false;
       }
+
+      /* Only append scratch when all local storage is accounted for by
+       * the variables above. An explicit layout can also alias variables.
+       */
+      const unsigned lanes = nir->info.workgroup_size[0] *
+                             nir->info.workgroup_size[1] *
+                             nir->info.workgroup_size[2];
+      const unsigned with_inputs = ALIGN_POT(local_bytes, 4U) + lanes * 4U;
+      if (!nir->info.workgroup_size_variable && lanes > max_instances &&
+          !nir->info.shared_size && !nir->info.shared_memory_explicit_layout &&
+          with_inputs <= max_bytes && volcanic_combine_shared_atomics(nir, lanes))
+         local_bytes = with_inputs;
 
       if (atomic_bytes > 0U && local_bytes > 0U &&
           local_bytes <= max_bytes) {
