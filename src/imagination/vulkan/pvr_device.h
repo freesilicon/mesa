@@ -67,6 +67,12 @@ struct pvr_compute_query_shader {
    struct pvr_pds_upload pds_sec_code;
 };
 
+struct pvr_volcanic_xfer_pipeline {
+   VkFormat fmt;
+   VkSampleCountFlagBits samples;
+   VkPipeline pipe;
+};
+
 enum pvr_volcanic_transfer_prog_kind {
    PVR_VOLCANIC_XFER_PROG_COPY_1D_1B = 0,
    PVR_VOLCANIC_XFER_PROG_COPY_1D_4B,
@@ -180,24 +186,15 @@ struct pvr_device {
       VkSampler blit_samplers[2];
       VkShaderModule blit_vs;
       VkShaderModule blit_fs;
-      struct {
-         VkFormat fmt;
-         VkPipeline pipe;
-      } blit_pipes[32];
+      struct pvr_volcanic_xfer_pipeline blit_pipes[64];
       uint32_t blit_pipe_count;
       VkPipelineLayout fbcdc_b2i_pl;
       VkShaderModule fbcdc_b2i_fs;
-      struct {
-         VkFormat fmt;
-         VkPipeline pipe;
-      } fbcdc_b2i_pipes[16];
+      struct pvr_volcanic_xfer_pipeline fbcdc_b2i_pipes[16];
       uint32_t fbcdc_b2i_pipe_count;
       VkPipelineLayout fbcdc_i2i_pl;
       VkShaderModule fbcdc_i2i_fs;
-      struct {
-         VkFormat fmt;
-         VkPipeline pipe;
-      } fbcdc_i2i_pipes[16];
+      struct pvr_volcanic_xfer_pipeline fbcdc_i2i_pipes[16];
       uint32_t fbcdc_i2i_pipe_count;
       VkPipelineLayout twiddle_copy_pl;
       VkShaderModule twiddle_copy_cs;

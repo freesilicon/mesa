@@ -2892,6 +2892,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    uint32_t groupCountZ,
    bool use_gfx_sets,
    uint64_t gs_params_va,
+   pvr_dev_addr_t indirect_addr,
    bool *emitted_shared_load)
 {
    struct pvr_device *device = cmd_buffer->device;
@@ -3143,13 +3144,26 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    if (!need_ubo_spans && !need_const_pool)
       base_sh_dwords = sh_dwords;
-   for (uint32_t off = 0U; off < base_sh_dwords; off += doutd_chunk_limit) {
-      const uint32_t chunk_dw = MIN2(doutd_chunk_limit, base_sh_dwords - off);
-      if (!pvr_volcanic_append_doutd_burst(
-             cmd_buffer, bursts, ARRAY_SIZE(bursts), &chunk_idx, off, chunk_dw,
-             PVR_DEV_ADDR_OFFSET(sh_addr, off * sizeof(uint32_t)))) {
-         return cmd_buffer->status;
+   /* NumWorkgroups must see the same execution-time values as CDM. Split
+    * the upload around those registers instead of issuing overlapping DMAs.
+    */
+   const uint32_t indirect_start = (indirect_addr.addr && need_num_wgs)
+                                      ? pipeline->compute.num_workgroups_range.start
+                                      : base_sh_dwords;
+   assert(indirect_start <= base_sh_dwords);
+   for (uint32_t off = 0; off < base_sh_dwords;) {
+      const uint32_t end = off < indirect_start ? indirect_start : base_sh_dwords;
+      uint32_t chunk_dw = MIN2(doutd_chunk_limit, end - off);
+      pvr_dev_addr_t addr = PVR_DEV_ADDR_OFFSET(sh_addr, off * sizeof(uint32_t));
+      if (off == indirect_start) {
+         assert(off + 3 <= base_sh_dwords);
+         chunk_dw = 3;
+         addr = indirect_addr;
       }
+      if (!pvr_volcanic_append_doutd_burst(cmd_buffer, bursts, ARRAY_SIZE(bursts),
+                                            &chunk_idx, off, chunk_dw, addr))
+         return cmd_buffer->status;
+      off += chunk_dw;
    }
 
    for (uint32_t i = 0U; i < pipeline->compute.ubo_sh_span_count; i++) {
@@ -3333,7 +3347,6 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    struct pvr_volcanic_cdm_kernel_info sh_info = {
       .use_ext_block_type = false,
-      .indirect_present = false,
       .pds_seq_dep = pds_seq_dep,
       .usc_unified_size = 0U,
       .pds_temp_size = 0U,
@@ -3402,7 +3415,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    return cmd_buffer->status;
 }
 
-static void pvr_volcanic_emit_compute_dispatch(
+static void pvr_volcanic_emit_dispatch(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
    const struct pvr_volcanic_pipeline *pipeline,
@@ -3410,7 +3423,8 @@ static void pvr_volcanic_emit_compute_dispatch(
    uint32_t groupCountY,
    uint32_t groupCountZ,
    bool use_gfx_sets,
-   uint64_t gs_params_va)
+   uint64_t gs_params_va,
+   pvr_dev_addr_t indirect_addr)
 {
    const struct pvr_device_info *dev_info =
       &cmd_buffer->device->pdevice->dev_info;
@@ -3443,6 +3457,7 @@ static void pvr_volcanic_emit_compute_dispatch(
                                                 groupCountZ,
                                                 use_gfx_sets,
                                                 gs_params_va,
+                                                indirect_addr,
                                                 &emitted_shared_load) != VK_SUCCESS) {
          return;
       }
@@ -3502,7 +3517,7 @@ static void pvr_volcanic_emit_compute_dispatch(
                    pipeline->compute.usc_coeffs > 0U));
    struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = false,
-      .indirect_present = false,
+      .indirect_addr = indirect_addr,
       .pds_seq_dep = wait_on_load && cdm_csf >= 5U,
       .wg_mode = wg_mode,
       .usc_unified_size = (unified_dwords + 1U) >> 1,
@@ -3541,7 +3556,8 @@ static void pvr_volcanic_emit_compute_dispatch(
    };
 
    pvr_csb_set_relocation_mark(&sub_cmd->control_stream);
-   dwords = pvr_arch_csb_alloc_dwords(&sub_cmd->control_stream, 8U);
+   dwords = pvr_arch_csb_alloc_dwords(&sub_cmd->control_stream,
+                                       pvr_volcanic_cdm_kernel_dwords(&kinfo));
    if (dwords) {
       pvr_volcanic_pack_cdm_kernel(&kinfo, dwords);
       if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
@@ -3557,6 +3573,17 @@ static void pvr_volcanic_emit_compute_dispatch(
       cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);
    }
    pvr_csb_clear_relocation_mark(&sub_cmd->control_stream);
+}
+
+static void pvr_volcanic_emit_compute_dispatch(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   const struct pvr_volcanic_pipeline *pipeline,
+   uint32_t x, uint32_t y, uint32_t z,
+   bool use_gfx_sets, uint64_t gs_params_va)
+{
+   pvr_volcanic_emit_dispatch(cmd_buffer, sub_cmd, pipeline, x, y, z,
+                              use_gfx_sets, gs_params_va, PVR_DEV_ADDR(0));
 }
 
 void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
@@ -3605,7 +3632,6 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
             &cmd_buffer->device->pds_compute_fence_program;
          const struct pvr_volcanic_cdm_kernel_info fw_term = {
             .use_ext_block_type = true,
-            .indirect_present = false,
             .event_object_present = true,
             .pds_seq_dep = false,
             .wg_mode = 0U,
@@ -3650,11 +3676,22 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
                                        VkBuffer buffer,
                                        VkDeviceSize offset)
 {
-   (void)commandBuffer;
-   (void)buffer;
-   (void)offset;
-   pvr_finishme(
-      "Volcanic CmdDispatchIndirect pending CDM KERNEL6/7 indirect plumbing");
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(pvr_buffer, args, buffer);
+
+   /* CDM can fetch arguments before a USC/PDS fence takes effect. Make a
+    * producer barrier a job boundary before fetching the indirect grid.
+    */
+   if (cmd->current_sub_cmd && cmd->current_sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+       cmd->current_sub_cmd->uses_barrier &&
+       pvr_volcanic_cmd_buffer_end_sub_cmd(cmd) != VK_SUCCESS)
+      return;
+
+   struct pvr_volcanic_sub_cmd *sub =
+      pvr_volcanic_cmd_buffer_start_sub_cmd(cmd, PVR_SUB_CMD_TYPE_COMPUTE);
+   if (sub)
+      pvr_volcanic_emit_dispatch(cmd, sub, cmd->compute_pipeline, 1, 1, 1,
+                                 false, 0, PVR_DEV_ADDR_OFFSET(args->dev_addr, offset));
 }
 
 static unsigned pvr_volcanic_build_wgid_tid_prefix(uint32_t *out,
@@ -4326,7 +4363,6 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch(
 
    struct pvr_volcanic_cdm_kernel_info sh_info = {
       .use_ext_block_type = false,
-      .indirect_present = false,
       .pds_seq_dep = false,
       .usc_unified_size = 0U,
       .pds_temp_size = 0U,
@@ -4358,7 +4394,6 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch(
    /* 2. Emit primary kernel kick referencing the device-cached USC + PDS. */
    const struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = false,
-      .indirect_present = false,
       .pds_seq_dep = false,
       .wg_mode = 1U,
       .usc_unified_size = 2U, /* vtxins >= 4 for 3-dw WorkGroupID DOUTW */
@@ -9630,6 +9665,7 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
    if (pass->geom_wait_frag)
       sub->geom_wait_frag = true;
    sub->clear_value_count = sp->color_attachment_count;
+   cmd->resolve_mask = 0;
    /* Find first subpass after the merged chain starting at cmd->subpass_idx. */
    uint32_t next_unmerged = cmd->subpass_idx + 1U;
    while (next_unmerged < pass->subpass_count &&
@@ -9666,7 +9702,15 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
          if (has_later_color_subpass)
             break;
       }
-      if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE || has_later_color_subpass) {
+      const unsigned resolve = sp->resolve_attachments[i];
+      if (resolve != VK_ATTACHMENT_UNUSED) {
+         sub->has_resolve_attachment = true;
+         cmd->resolve_mask |= BITFIELD_BIT(i);
+         cmd->resolve_views[i] = cmd->attachments[resolve].view;
+         cmd->attachments[resolve].used = true;
+      }
+      if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE || has_later_color_subpass ||
+          resolve != VK_ATTACHMENT_UNUSED) {
          sub->color_store_mask |= BITFIELD_BIT(i);
          pvr_volcanic_sub_cmd_mark_external_write(sub, state->view);
       }
@@ -9773,6 +9817,48 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    begin_subpass(cmd);
 }
 
+static void end_render_with_resolves(struct pvr_volcanic_cmd_buffer *cmd)
+{
+   if (pvr_volcanic_cmd_buffer_end_sub_cmd(cmd) != VK_SUCCESS ||
+       cmd->status != VK_SUCCESS || !cmd->resolve_mask)
+      return;
+
+   /* Each internal draw starts a new render and replaces color_views. Keep
+    * the original sources and consume the mask before recording those draws.
+    */
+   const struct pvr_image_view *sources[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   memcpy(sources, cmd->color_views, sizeof(sources));
+   const VkRect2D area = cmd->render_sub_cmd->render_area;
+   const uint32_t layer_count = cmd->render_sub_cmd->layers;
+   const uint32_t views = cmd->in_dynamic_rendering
+                             ? cmd->dyn_view_mask
+                             : cmd->render_pass->subpasses[cmd->subpass_idx].view_mask;
+   const uint32_t mask = cmd->resolve_mask;
+   cmd->resolve_mask = 0;
+   u_foreach_bit(i, mask) {
+      const struct pvr_image_view *src = sources[i];
+      const struct pvr_image_view *dst = cmd->resolve_views[i];
+      u_foreach_bit(layer, views ? views : 1U) {
+         const uint32_t layers = views ? 1 : layer_count;
+         const VkImageResolve2 region = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, src->vk.base_mip_level,
+                                src->vk.base_array_layer + layer, layers },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, dst->vk.base_mip_level,
+                                dst->vk.base_array_layer + layer, layers },
+            .srcOffset = { area.offset.x, area.offset.y, 0 },
+            .dstOffset = { area.offset.x, area.offset.y, 0 },
+            .extent = { area.extent.width, area.extent.height, 1 },
+         };
+         pvr_volcanic_resolve_color(cmd, vk_image_to_handle(src->vk.image),
+                                    vk_image_to_handle(dst->vk.image),
+                                    src->vk.format, &region);
+         if (cmd->status != VK_SUCCESS)
+            return;
+      }
+   }
+}
+
 void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
                                    const VkSubpassBeginInfo *pSubpassBeginInfo,
                                    const VkSubpassEndInfo *pSubpassEndInfo)
@@ -9789,8 +9875,10 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
       cmd->subpass_idx = next_idx;
       return;
    }
-   if (pvr_volcanic_cmd_buffer_end_sub_cmd(cmd) != VK_SUCCESS)
+   end_render_with_resolves(cmd);
+   if (cmd->status != VK_SUCCESS)
       return;
+   cmd->in_render_pass = true;
    ++cmd->subpass_idx;
    begin_subpass(cmd);
 }
@@ -9801,7 +9889,7 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
 
    (void)pSubpassEndInfo;
-   pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
+   end_render_with_resolves(cmd_buffer);
    if (cmd_buffer->render_pass && cmd_buffer->render_pass->external_geom_wait_frag)
       cmd_buffer->geom_wait_frag_pending = true;
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->attachments);
@@ -9821,6 +9909,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    cmd_buffer->in_render_pass = true;
    cmd_buffer->in_dynamic_rendering = true;
    cmd_buffer->dyn_view_mask = pRenderingInfo->viewMask;
+   cmd_buffer->resolve_mask = 0;
    cmd_buffer->dyn_color_store_mask = 0U;
    cmd_buffer->dyn_depth_store = false;
    cmd_buffer->dyn_stencil_store = false;
@@ -9856,16 +9945,19 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
             VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
             color_formats[i] = iv->vk.format;
          }
-         if (att->resolveMode != VK_RESOLVE_MODE_NONE ||
-             att->resolveImageView != VK_NULL_HANDLE) {
+         const bool resolve = att->imageView && att->resolveMode != VK_RESOLVE_MODE_NONE &&
+                              !(pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT);
+         if (resolve) {
             sub_cmd->has_resolve_attachment = true;
+            cmd_buffer->resolve_mask |= BITFIELD_BIT(i);
+            cmd_buffer->resolve_views[i] = pvr_image_view_from_handle(att->resolveImageView);
          }
          sub_cmd->clear_values[i] = att->clearValue;
          if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
             sub_cmd->color_clear_mask |= (1U << i);
          else if (att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
             sub_cmd->color_load_mask |= (1U << i);
-         if (att->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+         if (att->storeOp == VK_ATTACHMENT_STORE_OP_STORE || resolve) {
             sub_cmd->color_store_mask |= (1U << i);
             if (att->imageView != VK_NULL_HANDLE) {
                VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
@@ -9999,7 +10091,7 @@ void PVR_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
 
-   pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
+   end_render_with_resolves(cmd_buffer);
    cmd_buffer->in_render_pass = false;
    cmd_buffer->in_dynamic_rendering = false;
    cmd_buffer->dyn_color_store_mask = 0U;

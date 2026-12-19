@@ -2313,6 +2313,36 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
    return partitioned;
 }
 
+/* Distribute four thresholds per sample across a 2x2 quad with dither
+ * ranks [0, 2; 3, 1]. Each nibble below is the mask for one more covered
+ * sample, in order 0, 1 at 2x and 0, 3, 1, 2 at 4x.
+ */
+static bool volcanic_lower_coverage(nir_builder *b, nir_intrinsic_instr *intr,
+                                    void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_alpha_to_coverage)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *xy = nir_f2u32(b, nir_load_tile_coord_pco(b, 2));
+   nir_def *x = nir_iand_imm(b, nir_channel(b, xy, 0), 1);
+   nir_def *y = nir_iand_imm(b, nir_channel(b, xy, 1), 1);
+   nir_def *rank = nir_ixor(b, nir_ishl_imm(b, x, 1), nir_imul_imm(b, y, 3));
+   nir_def *a = nir_fsat(b, nir_f2f32(b, intr->src[0].ssa));
+   /* Round alpha to eight bits before rounding to a coverage step. */
+   const unsigned samples = ((const pco_fs_data *)data)->rasterization_samples;
+   const unsigned step = 256 / (samples * 4);
+   nir_def *unorm = nir_f2u32(b, nir_fadd_imm(b, nir_fmul_imm(b, a, 255), 0.5f));
+   nir_def *steps = nir_ushr_imm(b, nir_iadd_imm(b, unorm, step / 2),
+                                 util_logbase2(step));
+   nir_def *bias = nir_ixor(b, rank, nir_imm_int(b, 3));
+   nir_def *shift = nir_iand_imm(b, nir_iadd(b, steps, bias), ~3u);
+   nir_def *masks = nir_imm_int(b, samples == 4 ? 0xfb910 : 0x310);
+   nir_def *mask = nir_ushr(b, masks, shift);
+   nir_def_replace(&intr->def, nir_u2u16(b, nir_iand_imm(b, mask, 0xf)));
+   return true;
+}
+
 static void volcanic_blend_precision(nir_lower_blend_options *opts)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(opts->rt); ++i) {
@@ -2729,8 +2759,19 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
       if (!data->fs.gpl_defer_epilogue) {
          if (!internal && !no_isp_feedback &&
-             (!is_volcanic || data->fs.uses.alpha_to_coverage))
+             (!is_volcanic || data->fs.uses.alpha_to_coverage)) {
             NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
+            /* The sample check discards individual invocations. At pixel
+             * rate it would apply the sample-zero decision to every sample.
+             */
+            if (is_volcanic && data->fs.rasterization_samples > 1) {
+               data->fs.uses.sample_shading = true;
+               if (data->fs.rasterization_samples <= 4)
+                  NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                           volcanic_lower_coverage, nir_metadata_control_flow,
+                           &data->fs);
+            }
+         }
 
          if (!internal && (!no_isp_feedback || data->fs.uses.alpha_to_one))
             NIR_PASS(_, nir, pco_nir_lower_alpha_to_one);

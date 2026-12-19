@@ -32,14 +32,6 @@ void PVR_PER_ARCH(GetRenderingAreaGranularity)(
    pvr_finishme("Volcanic GetRenderingAreaGranularity unimplemented");
 }
 
-void PVR_PER_ARCH(CmdResolveImage2)(VkCommandBuffer commandBuffer,
-                                    const VkResolveImageInfo2 *pResolveImageInfo)
-{
-   (void)commandBuffer;
-   (void)pResolveImageInfo;
-   pvr_finishme("Volcanic CmdResolveImage2 unimplemented");
-}
-
 void PVR_PER_ARCH(CmdSetDepthBounds)(VkCommandBuffer commandBuffer,
                                      float minDepthBounds,
                                      float maxDepthBounds)

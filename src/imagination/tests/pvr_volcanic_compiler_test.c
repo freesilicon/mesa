@@ -6804,6 +6804,43 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
       ralloc_free(b.shader);
    }
 
+   /* The generated alpha mask must be tested at sample rate even without
+    * sample-qualified inputs or an explicit sample ID in the source.
+    */
+   for (unsigned samples = 2; samples <= 4; samples *= 2) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx), "msaa_coverage");
+      b.shader->info.internal = false;
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "color");
+      out->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&b, out, nir_imm_vec4(&b, 1, 0, 0, 0.375f), 0xf);
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = samples;
+      data.fs.uses.alpha_to_coverage = true;
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .count = 1 };
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].colormask = 0xf;
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      test_check(data.fs.uses.sample_shading && !data.fs.uses.no_isp_feedback,
+                 "alpha coverage must not discard the whole pixel");
+      bool pixel = false, sample = false;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            pixel |= op == nir_intrinsic_load_tile_coord_pco;
+            sample |= op == nir_intrinsic_load_sample_id;
+         }
+      }
+      test_check(pixel && sample, "dithered per-sample alpha coverage");
+      ralloc_free(b.shader);
+   }
+
    ralloc_free(mem_ctx);
 }
 

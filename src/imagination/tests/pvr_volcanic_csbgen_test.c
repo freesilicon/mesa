@@ -48,7 +48,6 @@ int main(void)
    /* 1. Volcanic CDM compute kernel packing (ext block type, 8b unified, common size). */
    const struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = true,
-      .indirect_present = false,
       .event_object_present = true,
       .pds_seq_dep = true,
       .wg_mode = 2U,
@@ -100,6 +99,20 @@ int main(void)
    assert(k9.workgroup_size_x == 127U);
    assert(k9.workgroup_size_y == 3U);
    assert(k9.workgroup_size_z == 0U);
+   assert(!k0.indirect_present && pvr_volcanic_cdm_kernel_dwords(&kinfo) == 8);
+
+   /* An indirect grid replaces three counts with a split 48-bit address.
+    * KERNEL8/9 must move with it without touching the following packet.
+    */
+   struct pvr_volcanic_cdm_kernel_info indirect = kinfo;
+   indirect.indirect_addr = PVR_DEV_ADDR(UINT64_C(0x1234abcdef04));
+   uint32_t grid[8] = { [7] = 0xdeadbeef };
+   assert(pvr_volcanic_cdm_kernel_dwords(&indirect) == 7);
+   pvr_volcanic_pack_cdm_kernel(&indirect, grid);
+   assert(grid[0] == (cdm_dwords[0] | BITFIELD_BIT(29)));
+   assert(grid[3] == 0x1234 && grid[4] == 0xabcdef04);
+   assert(grid[5] == cdm_dwords[6] && grid[6] == cdm_dwords[7]);
+   assert(grid[7] == 0xdeadbeef);
 
    /* 1b. Shared-load kernel uses USC_TARGET_ALL and max_instances=1 encoded as 1. */
    struct pvr_volcanic_cdm_kernel_info sh_info = kinfo;
@@ -129,7 +142,6 @@ int main(void)
    /* 1c. 128-invocation WG compute dispatch sets KERNEL0.wg_mode=1 (BIT(20)). */
    const struct pvr_volcanic_cdm_kernel_info wg128_info = {
       .use_ext_block_type = false,
-      .indirect_present = false,
       .event_object_present = false,
       .pds_seq_dep = false,
       .wg_mode = 1U,

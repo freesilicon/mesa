@@ -468,6 +468,7 @@ struct pvr_volcanic_subpass {
    uint32_t view_mask;
    uint32_t color_attachment_count;
    uint32_t color_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint32_t resolve_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t depth_stencil_attachment;
    uint32_t input_attachment_count;
    bool merges_with_prev;
@@ -1114,6 +1115,8 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_attachment_state *attachments;
    const struct pvr_volcanic_sub_cmd *render_sub_cmd;
    const struct pvr_image_view *color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   const struct pvr_image_view *resolve_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint32_t resolve_mask;
    const struct pvr_image_view *ds_view;
 
    const struct pvr_descriptor_set *compute_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
@@ -1260,11 +1263,15 @@ bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                    VkImage imageHandle,
                                    const VkClearDepthStencilValue *pDepthStencil,
                                    const VkImageSubresourceRange *range);
+void pvr_volcanic_resolve_color(struct pvr_volcanic_cmd_buffer *cmd,
+                                 VkImage src, VkImage dst, VkFormat format,
+                                 const VkImageResolve2 *region);
 bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                   VkImage srcImage,
                                   VkImage dstImage,
                                   const VkImageBlit2 *region,
-                                  VkFilter filter);
+                                  VkFilter filter,
+                                  VkFormat resolve_format);
 bool pvr_volcanic_try_gpu_twiddle_b2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_buffer *buf,

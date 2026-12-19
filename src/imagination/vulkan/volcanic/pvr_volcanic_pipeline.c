@@ -1857,7 +1857,12 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
    const unsigned base_bursts = DIV_ROUND_UP(MAX2(data->common.shareds, 8U), 64U);
    const unsigned const_pool_bursts =
       DIV_ROUND_UP(PCO_VOLCANIC_MAX_CONST_POOL, 64U);
-   const unsigned reserved_bursts = base_bursts + const_pool_bursts + 1U;
+   /* An indirect dispatch can split one base burst into a prefix, the
+    * argument buffer's NumWorkgroups and a suffix.
+    */
+   const unsigned grid_bursts =
+      !gfx && data->common.sys_vals[SYSTEM_VALUE_NUM_WORKGROUPS].count ? 2 : 0;
+   const unsigned reserved_bursts = base_bursts + grid_bursts + const_pool_bursts + 1U;
    if (reserved_bursts + 2U > PVR_VOLCANIC_MAX_DOUTD_BURSTS)
       return;
    /* Graphics copies the base and zero-filled gaps as contiguous runs. */
@@ -6398,8 +6403,8 @@ static VkResult pvr_volcanic_gpl_finish_fast_link_fs(
                                ? pipeline->graphics.fout_rasterization_samples
                                : 1U;
    const bool sample_rate =
-      (pipeline->graphics.fs_sample_rate || pipeline->graphics.sample_shading_enable) &&
-      samples > 1U;
+      (pipeline->graphics.fs_sample_rate || pipeline->graphics.sample_shading_enable ||
+       pipeline->graphics.alpha_to_coverage) && samples > 1U;
    pipeline->graphics.fs_sample_rate = sample_rate;
    res = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate, samples);
    if (res != VK_SUCCESS)

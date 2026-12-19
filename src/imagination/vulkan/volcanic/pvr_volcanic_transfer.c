@@ -17,6 +17,7 @@
 #include <string.h>
 #include <vulkan/vulkan.h>
 
+#include "compiler/nir/nir_builder.h"
 #include "hwdef/volcanic_hw_defs.h"
 #include "pvr_buffer.h"
 #include "pvr_descriptor_set.h"
@@ -42,6 +43,7 @@
 #include "vk_format.h"
 #include "vk_graphics_state.h"
 #include "vk_log.h"
+#include "vk_shader_module.h"
 
 /* ------------------------------------------------------------------ */
 /* Record helpers                                                      */
@@ -280,7 +282,8 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
                                        pBlitImageInfo->srcImage,
                                        pBlitImageInfo->dstImage,
                                        &pBlitImageInfo->pRegions[i],
-                                       pBlitImageInfo->filter))
+                                       pBlitImageInfo->filter,
+                                       VK_FORMAT_UNDEFINED))
          continue;
       struct pvr_volcanic_transfer_op *op =
          pvr_volcanic_transfer_op_begin(cmd_buffer);
@@ -292,6 +295,35 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
       op->blit_region = pBlitImageInfo->pRegions[i];
       op->blit_filter = pBlitImageInfo->filter;
    }
+}
+
+void pvr_volcanic_resolve_color(struct pvr_volcanic_cmd_buffer *cmd,
+                                 VkImage src, VkImage dst, VkFormat format,
+                                 const VkImageResolve2 *r)
+{
+   const VkImageBlit2 blit = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+      .srcSubresource = r->srcSubresource,
+      .dstSubresource = r->dstSubresource,
+      .srcOffsets = { r->srcOffset, { r->srcOffset.x + r->extent.width,
+                                     r->srcOffset.y + r->extent.height, 1 } },
+      .dstOffsets = { r->dstOffset, { r->dstOffset.x + r->extent.width,
+                                     r->dstOffset.y + r->extent.height, 1 } },
+   };
+   if (!pvr_volcanic_try_gpu_blit_2d(cmd, src, dst, &blit, VK_FILTER_NEAREST, format) &&
+       cmd->status == VK_SUCCESS)
+      cmd->status = vk_error(cmd->device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+
+void PVR_PER_ARCH(CmdResolveImage2)(VkCommandBuffer commandBuffer,
+                                    const VkResolveImageInfo2 *info)
+{
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(pvr_image, src, info->srcImage);
+
+   for (unsigned i = 0; i < info->regionCount && cmd->status == VK_SUCCESS; i++)
+      pvr_volcanic_resolve_color(cmd, info->srcImage, info->dstImage,
+                                 src->vk.format, &info->pRegions[i]);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1642,27 +1674,62 @@ static bool pvr_volcanic_ensure_gpu_blit_locked(struct pvr_device *device)
    return true;
 }
 
+/* The blit VS interpolates source texel coordinates for resolves. Integer
+ * attachments select sample zero; floating-point and normalized formats
+ * average in linear space before the destination format conversion.
+ */
+static nir_shader *build_resolve_fs(VkFormat format, unsigned samples)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                                  "pvr_color_resolve");
+   const enum glsl_base_type base = vk_format_is_uint(format) ? GLSL_TYPE_UINT
+                                    : vk_format_is_sint(format) ? GLSL_TYPE_INT
+                                                                : GLSL_TYPE_FLOAT;
+   nir_variable *uv = nir_variable_create(b.shader, nir_var_shader_in,
+                                          glsl_vec2_type(), "src");
+   uv->data.location = VARYING_SLOT_VAR0;
+   uv->data.interpolation = INTERP_MODE_SMOOTH;
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_MS, false, false, base), "image");
+   tex->data.binding = 0;
+   tex->data.descriptor_set = 0;
+   nir_deref_instr *t = nir_build_deref_var(&b, tex);
+   nir_def *coord = nir_f2i32(&b, nir_load_var(&b, uv));
+   nir_def *color = nir_txf_ms(&b, coord, nir_imm_int(&b, 0), .texture_deref = t);
+   if (base == GLSL_TYPE_FLOAT) {
+      for (unsigned i = 1; i < samples; i++) {
+         nir_def *v = nir_txf_ms(&b, coord, nir_imm_int(&b, i), .texture_deref = t);
+         color = nir_fadd(&b, color, v);
+      }
+      color = nir_fmul_imm(&b, color, 1.0f / samples);
+   }
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vector_type(base, 4), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, color, 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
 static VkPipeline pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
    struct pvr_device *device,
    VkFormat dst_fmt,
    VkShaderModule fs_module,
    VkPipelineLayout layout,
-   void *cache_ptr,
+   struct pvr_volcanic_xfer_pipeline *cache,
    uint32_t *cache_count,
-   uint32_t cache_cap)
+   uint32_t cache_cap,
+   VkSampleCountFlagBits samples)
 {
-   struct {
-      VkFormat fmt;
-      VkPipeline pipe;
-   } *cache = cache_ptr;
-
    for (uint32_t i = 0U; i < *cache_count; i++) {
-      if (cache[i].fmt == dst_fmt)
+      if (cache[i].fmt == dst_fmt && cache[i].samples == samples)
          return cache[i].pipe;
    }
    if (*cache_count >= cache_cap)
       return VK_NULL_HANDLE;
 
+   nir_shader *resolve = samples > 1 ? build_resolve_fs(dst_fmt, samples) : NULL;
    const VkPipelineShaderStageCreateInfo stages[2] = {
       {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -1673,7 +1740,7 @@ static VkPipeline pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
       {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
          .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = fs_module,
+         .module = resolve ? vk_shader_module_handle_from_nir(resolve) : fs_module,
          .pName = "main",
       },
    };
@@ -1744,9 +1811,11 @@ static VkPipeline pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
    VkPipeline pipe = VK_NULL_HANDLE;
    VkResult res = PVR_PER_ARCH(CreateGraphicsPipelines)(
       pvr_device_to_handle(device), VK_NULL_HANDLE, 1U, &pci, NULL, &pipe);
+   ralloc_free(resolve);
    if (res == VK_SUCCESS && pipe != VK_NULL_HANDLE) {
       uint32_t idx = (*cache_count)++;
       cache[idx].fmt = dst_fmt;
+      cache[idx].samples = samples;
       cache[idx].pipe = pipe;
       return pipe;
    }
@@ -1754,7 +1823,8 @@ static VkPipeline pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
 }
 
 static VkPipeline pvr_volcanic_get_gpu_blit_pipeline(struct pvr_device *device,
-                                                     VkFormat dst_fmt)
+                                                     VkFormat dst_fmt,
+                                                     VkSampleCountFlagBits samples)
 {
    simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
    VkPipeline pipe = VK_NULL_HANDLE;
@@ -1762,7 +1832,7 @@ static VkPipeline pvr_volcanic_get_gpu_blit_pipeline(struct pvr_device *device,
       pipe = pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
          device, dst_fmt, device->volcanic.blit_fs, device->volcanic.blit_pl,
          device->volcanic.blit_pipes, &device->volcanic.blit_pipe_count,
-         ARRAY_SIZE(device->volcanic.blit_pipes));
+         ARRAY_SIZE(device->volcanic.blit_pipes), samples);
    }
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return pipe;
@@ -1930,25 +2000,26 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                   VkImage srcImage,
                                   VkImage dstImage,
                                   const VkImageBlit2 *r,
-                                  VkFilter filter)
+                                  VkFilter filter,
+                                  VkFormat resolve_format)
 {
    VK_FROM_HANDLE(pvr_image, src, srcImage);
    VK_FROM_HANDLE(pvr_image, dst, dstImage);
    struct pvr_device *device = cmd_buffer->device;
+   const bool resolve = resolve_format != VK_FORMAT_UNDEFINED;
 
    if (!src || !dst || !src->vma || !src->vma->bo || !dst->vma || !dst->vma->bo ||
        src->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
        dst->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
        src->vk.image_type != VK_IMAGE_TYPE_2D ||
        dst->vk.image_type != VK_IMAGE_TYPE_2D ||
-       src->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       (src->vk.samples > VK_SAMPLE_COUNT_1_BIT) != resolve ||
        dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        r->srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
        r->dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
        vk_format_is_depth_or_stencil(src->vk.format) ||
        vk_format_is_depth_or_stencil(dst->vk.format) ||
-       vk_format_is_int(src->vk.format) ||
-       vk_format_is_int(dst->vk.format) ||
+       (!resolve && (vk_format_is_int(src->vk.format) || vk_format_is_int(dst->vk.format))) ||
        vk_format_is_block_compressed(dst->vk.format) ||
        dst->has_bptc_shadow ||
        (filter != VK_FILTER_NEAREST && filter != VK_FILTER_LINEAR) ||
@@ -2002,7 +2073,9 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    if (sc_x1 <= sc_x0 || sc_y1 <= sc_y0)
       return true;
 
-   VkPipeline pipe = pvr_volcanic_get_gpu_blit_pipeline(device, dst->vk.format);
+   const VkFormat src_fmt = resolve ? resolve_format : src->vk.format;
+   const VkFormat dst_fmt = resolve ? resolve_format : dst->vk.format;
+   VkPipeline pipe = pvr_volcanic_get_gpu_blit_pipeline(device, dst_fmt, src->vk.samples);
    if (pipe == VK_NULL_HANDLE)
       return false;
 
@@ -2021,10 +2094,10 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          2.0f * (float)(dy1 - dy0) / (float)dst_ext.height,
       },
       .src_uv = {
-         (float)sx0 / (float)src_ext.width,
-         (float)sy0 / (float)src_ext.height,
-         (float)(sx1 - sx0) / (float)src_ext.width,
-         (float)(sy1 - sy0) / (float)src_ext.height,
+         resolve ? sx0 : (float)sx0 / src_ext.width,
+         resolve ? sy0 : (float)sy0 / src_ext.height,
+         resolve ? sx1 - sx0 : (float)(sx1 - sx0) / src_ext.width,
+         resolve ? sy1 - sy0 : (float)(sy1 - sy0) / src_ext.height,
       },
    };
 
@@ -2051,13 +2124,14 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    };
    VkSampler smp =
       device->volcanic.blit_samplers[filter == VK_FILTER_LINEAR ? 1U : 0U];
+   cmd_buffer->draw.framebuffer = NULL;
 
    for (uint32_t l = 0U; l < layers; l++) {
       const VkImageViewCreateInfo src_ivci = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
          .image = srcImage,
          .viewType = VK_IMAGE_VIEW_TYPE_2D,
-         .format = src->vk.format,
+         .format = src_fmt,
          .subresourceRange = {
             .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
             .baseMipLevel = r->srcSubresource.mipLevel,
@@ -2070,7 +2144,7 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
          .image = dstImage,
          .viewType = VK_IMAGE_VIEW_TYPE_2D,
-         .format = dst->vk.format,
+         .format = dst_fmt,
          .subresourceRange = {
             .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
             .baseMipLevel = r->dstSubresource.mipLevel,
@@ -2681,7 +2755,7 @@ static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
       device, dst_fmt, device->volcanic.fbcdc_b2i_fs,
       device->volcanic.fbcdc_b2i_pl, device->volcanic.fbcdc_b2i_pipes,
       &device->volcanic.fbcdc_b2i_pipe_count,
-      ARRAY_SIZE(device->volcanic.fbcdc_b2i_pipes));
+      ARRAY_SIZE(device->volcanic.fbcdc_b2i_pipes), VK_SAMPLE_COUNT_1_BIT);
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return pipe;
 }
@@ -2733,7 +2807,7 @@ static VkPipeline pvr_volcanic_get_fbcdc_i2i_pipeline(struct pvr_device *device,
       device, dst_fmt, device->volcanic.fbcdc_i2i_fs,
       device->volcanic.fbcdc_i2i_pl, device->volcanic.fbcdc_i2i_pipes,
       &device->volcanic.fbcdc_i2i_pipe_count,
-      ARRAY_SIZE(device->volcanic.fbcdc_i2i_pipes));
+      ARRAY_SIZE(device->volcanic.fbcdc_i2i_pipes), VK_SAMPLE_COUNT_1_BIT);
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return pipe;
 }
