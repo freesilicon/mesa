@@ -109,6 +109,7 @@ unsigned pco_shader_binary_size(pco_shader *shader);
 const void *pco_shader_binary_data(pco_shader *shader);
 enum pco_encode_status pco_shader_encode_status(const pco_shader *shader);
 
+unsigned pco_volcanic_alu_const_reserve(nir_shader *nir);
 bool pco_volcanic_elide_array_tao(void);
 
 void pco_validate_shader(pco_shader *shader, const char *when);

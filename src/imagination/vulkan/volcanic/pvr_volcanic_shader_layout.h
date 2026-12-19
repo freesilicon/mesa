@@ -23,6 +23,29 @@ pvr_volcanic_ubo_dma_dwords(const pco_ubo_sh_span *span, uint64_t base, uint32_t
    return MIN2(span->dword_count, (size - start) / 4U);
 }
 
+/* Each compute span needs one DMA. Only the span straddling the end of
+ * a descriptor also needs a zero tail. Charge another split for overlaps,
+ * since adjacent 64-dword bursts can cover the same source dword.
+ */
+static inline unsigned
+pvr_volcanic_ubo_span_bursts(const pco_ubo_sh_span *spans, unsigned count,
+                             const pco_ubo_sh_span *next)
+{
+   bool seen = false;
+   for (unsigned i = 0; i < count; i++) {
+      const pco_ubo_sh_span *sp = &spans[i];
+      if (sp->set != next->set || sp->binding != next->binding)
+         continue;
+
+      seen = true;
+      if (sp->ubo_dword_offset < next->ubo_dword_offset + next->dword_count &&
+          next->ubo_dword_offset < sp->ubo_dword_offset + sp->dword_count)
+         return 2;
+   }
+
+   return seen ? 1 : 2;
+}
+
 static inline pco_range
 pvr_volcanic_alloc_static_sampler(pco_data *data)
 {

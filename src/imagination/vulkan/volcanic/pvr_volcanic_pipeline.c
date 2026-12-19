@@ -1846,13 +1846,12 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
    if (!layout)
       return;
 
-   const unsigned max_ubo_sh_end = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+   unsigned max_ubo_sh_end = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
    if (data->common.shareds >= max_ubo_sh_end)
       return;
 
-   /* Worst-case runtime DOUTD bursts: base SH chunks + up to 2 bursts per
-    * promoted UBO span (in-range UBO DMA + zero-filled tail) + worst-case
-    * const_pool chunks (+1 slack if spill/gs_params crosses a 64-dword step).
+   /* Reserve base SH and worst-case constant pool chunks before selecting
+    * UBO spans (+1 slack if spill/gs_params crosses a 64-dword step).
     */
    const unsigned base_bursts = DIV_ROUND_UP(MAX2(data->common.shareds, 8U), 64U);
    const unsigned const_pool_bursts =
@@ -1867,8 +1866,8 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
       return;
    /* Graphics copies the base and zero-filled gaps as contiguous runs. */
    const unsigned max_spans = gfx ? ARRAY_SIZE(gfx->spans) :
-      MIN2(PCO_VOLCANIC_MAX_UBO_SH_SPANS,
-           (PVR_VOLCANIC_MAX_DOUTD_BURSTS - reserved_bursts) / 2U);
+                                    ARRAY_SIZE(data->cs.ubo_sh_spans);
+   unsigned bursts_left = PVR_VOLCANIC_MAX_DOUTD_BURSTS - reserved_bursts;
 
    struct pvr_ubo_sh_cand cands[512];
    unsigned cand_count = 0U;
@@ -1936,6 +1935,9 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
    if (cand_count == 0U)
       return;
 
+   if (!gfx)
+      max_ubo_sh_end -= pco_volcanic_alu_const_reserve(nir);
+
    qsort(cands, cand_count, sizeof(cands[0]), cmp_ubo_sh_cand_pos);
 
    /* Merge nearby accesses on the same UBO binding into <= 64-dword bursts. */
@@ -1962,7 +1964,7 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
       if (data->common.shareds + dw > max_ubo_sh_end)
          continue;
       const pco_descriptor_set_data *ds = &data->common.desc_sets[cands[i].set];
-      spans[(*count)++] = (pco_ubo_sh_span){
+      const pco_ubo_sh_span span = {
          .desc_sh = ds->bindings[cands[i].binding].range.start,
          .set = cands[i].set,
          .binding = cands[i].binding,
@@ -1970,6 +1972,13 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
          .dword_count = (uint16_t)dw,
          .sh_start = (uint16_t)data->common.shareds,
       };
+      if (!gfx) {
+         const unsigned bursts = pvr_volcanic_ubo_span_bursts(spans, *count, &span);
+         if (bursts > bursts_left)
+            continue;
+         bursts_left -= bursts;
+      }
+      spans[(*count)++] = span;
       data->common.shareds += dw;
    }
 }

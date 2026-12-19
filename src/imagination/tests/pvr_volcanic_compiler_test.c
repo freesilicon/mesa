@@ -13436,6 +13436,47 @@ static void test_volcanic_multi_dest_no_alias(pco_ctx *ctx)
    }
 }
 
+static void test_compute_ubo_budget(pco_ctx *ctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "ubo_budget");
+   nir_def *x = nir_load_local_invocation_index(&b);
+   x = nir_iadd_imm(&b, x, 1); /* Hardware constant. */
+   nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 1020),
+                .align_mul = 4, .range = 4);
+   assert(pco_volcanic_alu_const_reserve(b.shader) == 0);
+   x = nir_iadd_imm(&b, x, 12345);
+   x = nir_imul_imm(&b, x, 12345);
+   assert(pco_volcanic_alu_const_reserve(b.shader) == 1);
+   for (unsigned i = 0; i < PCO_VOLCANIC_MAX_CONST_POOL; i++)
+      x = nir_iadd_imm(&b, x, 20000 + i);
+   assert(pco_volcanic_alu_const_reserve(b.shader) ==
+          PCO_VOLCANIC_MAX_CONST_POOL - PCO_VOLCANIC_CONST_POOL_HEADROOM);
+   ralloc_free(b.shader);
+
+   const pco_ubo_sh_span spans[] = {
+      { .ubo_dword_offset = 8, .dword_count = 4 },
+      { .ubo_dword_offset = 4, .dword_count = 4 },
+      { .binding = 1, .ubo_dword_offset = 4, .dword_count = 4 },
+      { .set = 1, .ubo_dword_offset = 4, .dword_count = 4 },
+      { .ubo_dword_offset = 6, .dword_count = 4 },
+   };
+   unsigned budget = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(spans); i++)
+      budget += pvr_volcanic_ubo_span_bursts(spans, i, &spans[i]);
+   assert(budget == 9);
+
+   /* Two overlapping spans may both need a zero-filled tail. */
+   for (unsigned size = 0; size <= 48; size++) {
+      unsigned bursts = 0;
+      for (unsigned i = 0; i < ARRAY_SIZE(spans); i++) {
+         unsigned valid = pvr_volcanic_ubo_dma_dwords(&spans[i], 0x1000, size);
+         bursts += (valid > 0) + (valid < spans[i].dword_count);
+      }
+      assert(bursts <= budget);
+   }
+}
+
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
 int main(void)
@@ -13465,6 +13506,7 @@ int main(void)
                         pco_usclib_0_nir,
                         sizeof(pco_usclib_0_nir));
 
+   test_compute_ubo_budget(volcanic_ctx);
    test_volcanic_robust_ubo(volcanic_ctx);
    test_volcanic_signed_dot8(volcanic_ctx);
    test_volcanic_128wide_ballot(volcanic_ctx);
