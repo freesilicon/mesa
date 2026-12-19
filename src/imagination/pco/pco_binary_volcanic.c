@@ -3896,9 +3896,11 @@ static bool vemit_try_rename_w0_to_w1(struct vemit_ctx *vc)
 static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
 {
    const bool batch = vemit_can_batch_load(vc, &d);
-   if (batch && vc->optimize_waits && !d.fence_wait) {
-      /* The last W0 producer already closed any preceding D0 batch.
-       * DMA now waits on W1 inline before issuing on counter zero.
+   const bool atomic_d0 = d.op == PCO_VOLCANIC_DMA_ATOM32 && d.sf == 1U;
+   if ((batch || atomic_d0) && vc->optimize_waits && !d.fence_wait) {
+      /* Let D0 wait on the producer chain via W1 instead of a W0 CTRL.NOP.
+       * This only changes the incoming dependency: ATOM32 still self-waits
+       * on D0 and never participates in load batching.
        */
       vemit_try_rename_w0_to_w1(vc);
    }
