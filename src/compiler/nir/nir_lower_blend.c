@@ -176,13 +176,24 @@ channel_uses_dest(nir_lower_blend_channel chan)
 }
 
 static nir_def *
+round_to_fp16(nir_builder *b, nir_def *value)
+{
+   /* Keep the conversion pair through algebraic optimization. */
+   const unsigned saved = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_exact;
+   nir_def *rounded = nir_f2f32(b, nir_f2f16_rtne(b, value));
+   b->fp_math_ctrl = saved;
+   return rounded;
+}
+
+static nir_def *
 nir_blend_factor(
    nir_builder *b,
    nir_def *raw_scalar,
    nir_def *src, nir_def *src1, nir_def *dst, nir_def *bconst,
    unsigned chan,
    enum pipe_blendfactor factor,
-   enum pipe_format format)
+   bool fp16)
 {
    nir_def *f =
       nir_blend_factor_value(b, src, src1, dst, bconst, chan,
@@ -191,7 +202,15 @@ nir_blend_factor(
    if (util_blendfactor_is_inverted(factor))
       f = nir_fadd_imm(b, nir_fneg(b, f), 1.0);
 
-   return nir_fmul(b, raw_scalar, f);
+   if (!fp16 || factor == PIPE_BLENDFACTOR_ONE || factor == PIPE_BLENDFACTOR_ZERO)
+      return nir_fmul(b, raw_scalar, f);
+
+   /* Direct factors are already representable in half precision. */
+   if (util_blendfactor_is_inverted(factor) ||
+       factor == PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE)
+      f = round_to_fp16(b, f);
+
+   return round_to_fp16(b, nir_fmul(b, raw_scalar, f));
 }
 
 /* Given a colormask, "blend" with the destination */
@@ -903,6 +922,34 @@ nir_blend_advanced(
    return nir_f2fN(b, result, bit_size);
 }
 
+/* Volcanic can reuse a source product across repeated RGB components.
+ * Such lanes don't form independent pairs. Sharing a lane with alpha
+ * also breaks the pair, but doesn't produce a reusable RGB product.
+ * Inspect SSA identity before clamping or rounding the source vector.
+ */
+static unsigned
+shared_blend_products(nir_def *src, unsigned mask, unsigned *paired)
+{
+   unsigned shared = 0;
+   u_foreach_bit(i, mask & 0x7) {
+      nir_scalar s = nir_scalar_resolved(src, i);
+      if (nir_scalar_is_const(s))
+         continue;
+
+      /* Alpha is read even when its write is masked. */
+      u_foreach_bit(j, (mask | 0x8) & ~BITFIELD_MASK(i + 1)) {
+         if (!nir_scalar_equal(s, nir_scalar_resolved(src, j)))
+            continue;
+
+         if (i < 2)
+            *paired &= ~0x3;
+         if (j < 3)
+            shared |= BITFIELD_BIT(i) | BITFIELD_BIT(j);
+      }
+   }
+   return shared;
+}
+
 /* Given a blend state, the source color, and the destination color,
  * return the blended color
  */
@@ -937,6 +984,30 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
       src1 = nir_f2f16(b, src1);
    }
 
+   const bool fp16_inputs = src->bit_size == 32 && rt->fp16_inputs;
+   unsigned paired = fp16_inputs ? rt->fp16_products : 0;
+   unsigned shared = 0;
+   unsigned interpolate = 0;
+   unsigned single = 0;
+   if (fp16_inputs && rt->rgb.func == PIPE_BLEND_ADD &&
+       rt->rgb.src_factor == PIPE_BLENDFACTOR_SRC_ALPHA &&
+       rt->rgb.dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA) {
+      unsigned mask = rt->colormask;
+      if (nir_blend_factored(rt->alpha.func) &&
+          rt->alpha.src_factor == PIPE_BLENDFACTOR_ZERO &&
+          rt->alpha.dst_factor == PIPE_BLENDFACTOR_ZERO)
+         mask &= 0x7;
+
+      if (util_bitcount(mask) == 1) {
+         single = mask & 0x7;
+      } else if (!(paired & 0xc)) {
+         shared = shared_blend_products(src, mask, &paired);
+         /* Keep the wide factored equation for a scalar tail of a pair. */
+         if (!paired)
+            interpolate = mask & 0x7 & ~shared;
+      }
+   }
+
    /* The input colours need to be clamped to the format. Contrary to the
     * OpenGL/Vulkan specs, it really is the inputs that get clamped and not the
     * intermediate blend factors. This matches the CTS and hardware behaviour.
@@ -946,6 +1017,13 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
 
    if (src1)
       src1 = nir_fsat_to_format(b, src1, rt->format);
+
+   nir_def *unrounded_src = src;
+   if (fp16_inputs) {
+      src = round_to_fp16(b, src);
+      src1 = round_to_fp16(b, src1);
+      bconst = round_to_fp16(b, bconst);
+   }
 
    /* DST_ALPHA reads back 1.0 if there is no alpha channel */
    const struct util_format_description *desc =
@@ -970,16 +1048,43 @@ nir_color_blend(nir_builder *b, nir_def *src, nir_def *src1, nir_def *dst,
       nir_def *psrc = nir_channel(b, src, c);
       nir_def *pdst = nir_channel(b, dst, c);
 
-      if (nir_blend_factored(chan.func)) {
-         psrc = nir_blend_factor(
-            b, psrc,
-            src, src1, dst, bconst, c,
-            chan.src_factor, rt->format);
+      if (single & BITFIELD_BIT(c)) {
+         /* A single color term folds the source multiply into a wide
+          * accumulator. Don't overflow before applying its weight.
+          */
+         nir_def *alpha = nir_channel(b, src, 3);
+         nir_def *raw = nir_channel(b, unrounded_src, c);
+         nir_def *fits = nir_fle_imm(b, nir_fabs(b, raw), 65504.0f);
+         psrc = nir_bcsel(b, fits, psrc, raw);
+         pdst = round_to_fp16(b, nir_fmul(b, pdst, nir_fsub(b, one, alpha)));
+         channels[c] = nir_ffma(b, psrc, alpha, pdst);
+         continue;
+      }
 
-         pdst = nir_blend_factor(
-            b, pdst,
-            src, src1, dst, bconst, c,
-            chan.dst_factor, rt->format);
+      if (interpolate & BITFIELD_BIT(c)) {
+         nir_def *alpha = nir_channel(b, src, 3);
+         /* Only round within the interpolation range, and only when the
+          * difference is no larger than the source. Otherwise extrapolation
+          * or cancellation can amplify the rounding error or overflow.
+          */
+         nir_def *delta = nir_fsub(b, psrc, pdst);
+         nir_def *safe = nir_fge(b, nir_fabs(b, psrc), nir_fabs(b, delta));
+         safe = nir_iand(b, safe, nir_feq(b, alpha, nir_fsat(b, alpha)));
+         delta = nir_bcsel(b, safe, round_to_fp16(b, delta), delta);
+         nir_def *color = nir_ffma(b, delta, alpha, pdst);
+         channels[c] = nir_bcsel(b, nir_feq(b, alpha, one), psrc, color);
+         continue;
+      }
+
+      if (nir_blend_factored(chan.func)) {
+         /* A second source factor folds into the wide accumulator. */
+         bool round_src = ((paired | shared) & BITFIELD_BIT(c)) &&
+                          chan.src_factor != PIPE_BLENDFACTOR_SRC1_COLOR &&
+                          chan.src_factor != PIPE_BLENDFACTOR_SRC1_ALPHA;
+         psrc = nir_blend_factor(b, psrc, src, src1, dst, bconst, c,
+                                 chan.src_factor, round_src);
+         pdst = nir_blend_factor(b, pdst, src, src1, dst, bconst, c,
+                                 chan.dst_factor, paired & BITFIELD_BIT(c));
       }
 
       channels[c] = nir_blend_func(b, chan.func, psrc, pdst);
