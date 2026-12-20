@@ -7267,6 +7267,40 @@ static void test_volcanic_quad_derivatives(pco_ctx *volcanic_ctx)
    ralloc_free(mem_ctx);
 }
 
+static void test_volcanic_sample_positions(pco_ctx *ctx)
+{
+   /* Standard sample locations in sixteenths, indexed by count + ID. */
+   static const unsigned positions[][2] = {
+      { 0, 0 }, { 8, 8 }, { 12, 12 }, { 4, 4 },
+      { 6, 2 }, { 14, 6 }, { 2, 10 }, { 10, 14 },
+      { 9, 5 }, { 7, 11 }, { 13, 9 }, { 5, 3 },
+      { 3, 13 }, { 1, 7 }, { 11, 15 }, { 15, 1 },
+   };
+
+   for (unsigned count = 1; count <= 8; count *= 2) {
+      for (unsigned id = 0; id < count; id++) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "sample_position");
+         pco_fs_data fs = { .rasterization_samples = count };
+         nir_def *pos = nir_load_sample_pos_from_id(&b, 32, nir_imm_int(&b, id));
+         nir_intrinsic_instr *store = nir_store_output(
+            &b, pos, nir_imm_int(&b, 0), .write_mask = 3,
+            .src_type = nir_type_float32,
+            .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+         pco_nir_lower_interpolation(b.shader, &fs);
+         while (nir_opt_constant_folding(b.shader) || nir_opt_copy_prop(b.shader))
+            ;
+         test_check(fs.uses.sample_locations && nir_src_is_const(store->src[0]),
+                    "fixed sample positions need no shared table");
+         const nir_const_value *xy = nir_src_as_const_value(store->src[0]);
+         for (unsigned c = 0; c < 2; c++)
+            test_check(xy[c].f32 == positions[count + id][c] / 16.0f,
+                       "standard sample coordinate");
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -14404,6 +14438,7 @@ int main(void)
    test_volcanic_half_blend(volcanic_ctx);
    test_volcanic_3d_blend_and_bit_fixes(volcanic_ctx);
    test_volcanic_quad_derivatives(volcanic_ctx);
+   test_volcanic_sample_positions(volcanic_ctx);
    test_volcanic_msaa_no_isp_feedback(volcanic_ctx);
    test_volcanic_color_only_discard(volcanic_ctx);
    test_volcanic_int_minmax_and_tiled_bounds(volcanic_ctx);
