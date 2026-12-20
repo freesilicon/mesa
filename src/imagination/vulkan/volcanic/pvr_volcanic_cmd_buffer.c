@@ -49,6 +49,7 @@
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 #include "vk_log.h"
+#include "vk_synchronization.h"
 
 bool
 pvr_volcanic_rt_dataset_is_idle(struct pvr_rt_dataset *rt_dataset)
@@ -2436,10 +2437,25 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    const enum pvr_volcanic_cdm_fence_mode mode = device->volcanic.cdm_fence_mode;
    struct pvr_volcanic_sub_cmd *sub_cmd = cmd_buffer->current_sub_cmd;
 
-   /* Storage descriptors can change after recording. Track explicit CDM
-    * releases by the barrier resource rather than snapshotting descriptors.
-    */
    if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE && pDependencyInfo) {
+      /* Remember the dependency until CmdCopyImage, even if another
+       * dispatch consumes the in-stream fence first.
+       */
+      if (sub_cmd->dispatch_count && !sub_cmd->copy_to_copy_barrier &&
+          PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
+                                cdm_control_stream_format, 5U) == 5U) {
+         const VkPipelineStageFlags2 src =
+            vk_collect_dependency_info_src_stages(pDependencyInfo);
+         const VkPipelineStageFlags2 dst =
+            vk_collect_dependency_info_dst_stages(pDependencyInfo);
+         sub_cmd->copy_to_copy_barrier =
+            (vk_expand_src_stage_flags2(src) & VK_PIPELINE_STAGE_2_COPY_BIT) &&
+            (vk_expand_dst_stage_flags2(dst) & VK_PIPELINE_STAGE_2_COPY_BIT);
+      }
+
+      /* Storage descriptors can change after recording. Track explicit CDM
+       * releases by the barrier resource rather than snapshotting descriptors.
+       */
       const VkAccessFlags2 writes = VK_ACCESS_2_SHADER_WRITE_BIT |
                                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
                                     VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -5402,6 +5418,16 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_image, src_img, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(pvr_image, dst_img, pCopyImageInfo->dstImage);
    struct pvr_device *device = cmd_buffer->device;
+
+   /* On CSF5 a CDM fence can leave a subregion copy mixed with stale
+    * upload data. Start a fresh kick for the dependent image copy, not
+    * for every transfer barrier or for each region in the command.
+    */
+   const struct pvr_volcanic_sub_cmd *sub = cmd_buffer->current_sub_cmd;
+   if (sub && sub->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+       sub->copy_to_copy_barrier &&
+       pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS)
+      return;
 
    const bool gpu_base_ok =
       pvr_volcanic_gpu_transfer_enabled(device) && src_img && dst_img &&

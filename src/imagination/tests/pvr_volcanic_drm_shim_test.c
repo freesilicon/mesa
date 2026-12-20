@@ -3415,6 +3415,58 @@ static void check_async_gpu_transfer_and_pipelining(
           clr_px[2] == 3.25f && clr_px[3] == 4.0f);
    p_vkUnmapMemory(device, buf_mem);
 
+   /* A copy dependency on CSF5 must separate an earlier CDM upload from
+    * CmdCopyImage, without splitting independent copies in the new kick.
+    */
+   for (unsigned global = 0; global < 2; global++) {
+      VkCommandBuffer cb;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+      p_vkCmdCopyBufferToImage(cb, buf, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                               1, &b2i_3d);
+      struct pvr_volcanic_sub_cmd *upload = cmd->current_sub_cmd;
+      assert(upload && upload->type == PVR_SUB_CMD_TYPE_COMPUTE);
+      if (global) {
+         const VkMemoryBarrier barrier = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+         };
+         p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                                1, &barrier, 0, NULL, 0, NULL);
+      } else {
+         const VkImageMemoryBarrier barrier = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = img_a.image,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2 },
+         };
+         p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                0, NULL, 0, NULL, 1, &barrier);
+      }
+      assert(cmd->current_sub_cmd == upload);
+      VkImageCopy copy = i2i;
+      copy.srcSubresource.layerCount = copy.dstSubresource.layerCount = 1;
+      p_vkCmdCopyImage(cb, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                       img_b.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+      struct pvr_volcanic_sub_cmd *next = cmd->current_sub_cmd;
+      assert(next && next->type == PVR_SUB_CMD_TYPE_COMPUTE && next != upload);
+      copy.srcSubresource.baseArrayLayer = copy.dstSubresource.baseArrayLayer = 1;
+      p_vkCmdCopyImage(cb, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                       img_b.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+      assert(cmd->current_sub_cmd == next);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
+   }
+
    /* Simulate the winsys flags of an AHB import and a dma-buf export.
     * Reading the import must not force completion. Writing either must,
     * even when a later internal copy shares the CDM kick.
