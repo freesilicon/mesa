@@ -3662,9 +3662,11 @@ static void check_async_gpu_transfer_and_pipelining(
    p_vkUnmapMemory(device, buf_mem);
 
    /* A copy dependency on CSF5 must separate an earlier CDM upload from
-    * CmdCopyImage, without splitting independent copies in the new kick.
+    * a copy or overwrite, without splitting independent copies in the new kick.
     */
-   for (unsigned global = 0; global < 2; global++) {
+   for (unsigned test = 0; test < 4; test++) {
+      const bool global = test & 1;
+      const bool overwrite = test & 2;
       VkCommandBuffer cb;
       assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
       assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);
@@ -3677,7 +3679,8 @@ static void check_async_gpu_transfer_and_pipelining(
          const VkMemoryBarrier barrier = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+            .dstAccessMask = overwrite ? VK_ACCESS_MEMORY_WRITE_BIT
+                                       : VK_ACCESS_MEMORY_READ_BIT,
          };
          p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
@@ -3686,7 +3689,8 @@ static void check_async_gpu_transfer_and_pipelining(
          const VkImageMemoryBarrier barrier = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .dstAccessMask = overwrite ? VK_ACCESS_TRANSFER_WRITE_BIT
+                                       : VK_ACCESS_TRANSFER_READ_BIT,
             .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
             .newLayout = VK_IMAGE_LAYOUT_GENERAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -3699,16 +3703,34 @@ static void check_async_gpu_transfer_and_pipelining(
                                 0, NULL, 0, NULL, 1, &barrier);
       }
       assert(cmd->current_sub_cmd == upload);
-      VkImageCopy copy = i2i;
-      copy.srcSubresource.layerCount = copy.dstSubresource.layerCount = 1;
-      p_vkCmdCopyImage(cb, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
-                       img_b.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-      struct pvr_volcanic_sub_cmd *next = cmd->current_sub_cmd;
-      assert(next && next->type == PVR_SUB_CMD_TYPE_COMPUTE && next != upload);
-      copy.srcSubresource.baseArrayLayer = copy.dstSubresource.baseArrayLayer = 1;
-      p_vkCmdCopyImage(cb, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
-                       img_b.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-      assert(cmd->current_sub_cmd == next);
+      struct pvr_volcanic_sub_cmd *next = NULL;
+      for (unsigned layer = 0; layer < 2; layer++) {
+         if (overwrite) {
+            VkBufferImageCopy regions[] = { b2i_3d, b2i_3d };
+            for (unsigned i = 0; i < ARRAY_SIZE(regions); i++) {
+               regions[i].imageSubresource.baseArrayLayer = layer;
+               regions[i].imageSubresource.layerCount = 1;
+               regions[i].imageOffset.x += i * 3;
+               regions[i].imageExtent.width = 3;
+            }
+            p_vkCmdCopyBufferToImage(cb, buf, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                                     ARRAY_SIZE(regions), regions);
+         } else {
+            VkImageCopy copy = i2i;
+            copy.srcSubresource.layerCount = copy.dstSubresource.layerCount = 1;
+            copy.srcSubresource.baseArrayLayer = copy.dstSubresource.baseArrayLayer = layer;
+            p_vkCmdCopyImage(cb, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                             img_b.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+         }
+         if (!layer) {
+            next = cmd->current_sub_cmd;
+            assert(next && next->type == PVR_SUB_CMD_TYPE_COMPUTE && next != upload);
+            if (overwrite)
+               assert(next->dispatch_count == 2);
+         } else {
+            assert(cmd->current_sub_cmd == next);
+         }
+      }
       assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
       p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
    }
