@@ -435,7 +435,7 @@ O_ST_TILED = hw_op('st.tiled', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_ST], 0, 6)
 
 O_IDF = hw_op('idf', OM_ALU_RPT1 + [OM_WORKGROUP_LOCAL], 0, 2)
 
-O_ATOMIC = hw_op('atomic', [OM_OLCHK, OM_EXEC_CND, OM_END, OM_ATOM_OP], 1, 2)
+O_ATOMIC = hw_op('atomic', [OM_OLCHK, OM_EXEC_CND, OM_END, OM_ATOM_OP, OM_MCU_CACHE_MODE_LD], 1, 2)
 
 O_SMP = hw_op('smp', OM_ALU_RPT1 + [OM_DIM, OM_PROJ, OM_FCNORM, OM_NNCOORDS,
                                     OM_LOD_MODE, OM_PPLOD, OM_TAO, OM_SOO,

@@ -4072,6 +4072,23 @@ static void test_volcanic_descriptor_atomics(pco_ctx *ctx)
    struct volcanic_cs_shmem_scan scan = scan_volcanic_cs_shmem_binary(
       words, pco_shader_binary_size(shader) / sizeof(*words));
    assert(scan.dma_atom == 2 && scan.dma_cmpxchg == 1 && !scan.ctrl_mutex);
+
+   /* Only the image add needs to bypass the cache for TPU visibility.
+    * The SSBO compare-exchange in the same shader stays cached on CSF5.
+    */
+   unsigned size = pco_shader_binary_size(shader) / sizeof(*words);
+   for (unsigned off = 0, len; off < size; off += len) {
+      len = pco_volcanic_packet_len(words + off, size - off);
+      assert(len && len <= size - off);
+      if (pco_volcanic_classify_w0(words[off]) != PCO_VOLCANIC_FAM_DMA)
+         continue;
+      struct pco_volcanic_dma dma;
+      assert(pco_volcanic_decode_dma(words + off, len, &dma, NULL));
+      if (dma.op == PCO_VOLCANIC_DMA_ATOM32) {
+         assert(dma.cache_coherent);
+         assert(dma.cache_bypass == (dma.atomop != PCO_VOLCANIC_ATOM_CMPXCHG));
+      }
+   }
    ralloc_free(b.shader);
 }
 
@@ -4168,17 +4185,81 @@ static void test_volcanic_cs_common_store_shmem(pco_ctx *ctx)
    assert(!previous || saved);
    assert(unsetenv(option) == 0);
 
-   /* The CSF5 WorkGroupID prefix leaves 4080 bytes in 64 CDM units. */
-   const unsigned sizes[] = { 2048, 4080, 4084, 4096 };
-   for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
-      const bool local = sizes[i] <= 4080;
+   /* At eight slots, neither widening uniforms to 16 dwords nor batching
+    * five vec4 reads leaves room for the live shared-memory address.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "cs_barrier_ubo");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 32;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 4096;
+      nir_def *desc = nir_imm_ivec2(&b, pco_pack_desc(0, 0), 0);
+      nir_def *sum = nir_imm_ivec4(&b, 0, 0, 0, 0);
+      for (unsigned i = 0; i < 8; ++i) {
+         nir_def *v = nir_load_ubo(&b, 4, 32, desc, nir_imm_int(&b, 16 * i),
+                                   .align_mul = 16, .range_base = 16 * i, .range = 16);
+         sum = nir_iadd(&b, sum, v);
+      }
+      nir_def *off = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 2);
+      nir_def *total = nir_channel(&b, sum, 0);
+      for (unsigned i = 1; i < 4; ++i)
+         total = nir_iadd(&b, total, nir_channel(&b, sum, i));
+      nir_store_shared(&b, total, off, .write_mask = 1, .align_mul = 4);
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL, nir_var_mem_shared);
+      nir_def *peer = nir_ixor(&b, off, nir_imm_int(&b, 4));
+      nir_def *v = nir_load_shared(&b, 1, 32, peer, .align_mul = 4);
+      nir_store_global_2x32(&b, v, nir_vec2(&b, off, nir_imm_int(&b, 1)),
+                            .write_mask = 1, .align_mul = 4);
+
+      pco_binding_data binding = { .used = true, .stride = 16, .buffer_offset_is_zero = true };
+      pco_data data = { 0 };
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = 1;
+      data.common.desc_sets[0].bindings = &binding;
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+      assert(data.cs.global_shmem && !data.cs.local_shmem && data.common.uses.barriers);
+      init_compute_pco_data(&data, b.shader);
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = 1;
+      data.common.desc_sets[0].bindings = &binding;
+      binding.range = (pco_range){ .start = 12, .count = 4, .stride = 4 };
+      data.common.shareds = 16;
+      data.cs.workgroup_size[0] = data.cs.workgroup_size[1] = 32;
+      data.cs.workgroup_size[2] = 1;
+      pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+      assert(shader);
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      assert(!pco_shader_data(shader)->common.spilled_temps);
+      ralloc_free(b.shader);
+   }
+
+   /* CSF5 must use global backing even below the allocation limit. Keep
+    * testing the 16-byte prefix and local encoding under explicit opt-in.
+    */
+   const struct {
+      unsigned bytes, lanes;
+      bool opt_in;
+   } cases[] = {
+      { 512, 64, false }, { 2048, 128, false }, { 4080, 128, false },
+      { 2048, 128, true }, { 4080, 128, true },
+      { 4084, 128, true }, { 4096, 128, true },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      assert((cases[i].opt_in ? setenv(option, "4096", 1) : unsetenv(option)) == 0);
+      const bool local = cases[i].opt_in && cases[i].bytes <= 4080;
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      pco_ctx_nir_options(ctx),
                                                      "volcanic_cs_shmem_4k_wgid");
       b.shader->info.internal = false;
-      b.shader->info.workgroup_size[0] = 128;
+      b.shader->info.workgroup_size[0] = cases[i].lanes;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
-      b.shader->info.shared_size = sizes[i];
+      b.shader->info.shared_size = cases[i].bytes;
 
       nir_def *lid = nir_load_local_invocation_index(&b);
       nir_def *wgid = nir_channel(&b, nir_load_workgroup_id(&b), 0);
@@ -4209,6 +4290,9 @@ static void test_volcanic_cs_common_store_shmem(pco_ctx *ctx)
       assert(scan.dma_atom == 0U && scan.ctrl_mutex == 0U);
       ralloc_free(b.shader);
    }
+
+   /* Exercise the remaining local encoding tests with the diagnostic budget. */
+   assert(setenv(option, "4096", 1) == 0);
 
    /* 2. Shared size > 4096 B automatically falls back to global_shmem. */
    {
@@ -4283,15 +4367,17 @@ static void test_volcanic_cs_common_store_shmem(pco_ctx *ctx)
       ralloc_free(b.shader);
    }
 
-   /* 4. Multi-slot (wg=256) hybrid partition: 2048 B array in CS + 16 B atomics in global_shmem. */
-   {
+   /* 4. Multi-slot tile plus counters: default to a single backing store;
+    * only the diagnostic path may partition out the 16-byte atomic array.
+    */
+   for (unsigned hybrid = 0; hybrid <= 1; ++hybrid) {
+      assert((hybrid ? setenv(option, "4096", 1) : unsetenv(option)) == 0);
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      pco_ctx_nir_options(ctx),
                                                      "volcanic_cs_multislot_hybrid_atomics");
       b.shader->info.internal = false;
-      b.shader->info.workgroup_size[0] = 256;
-      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
-      b.shader->info.shared_size = 2064;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 16;
+      b.shader->info.workgroup_size[2] = 1;
 
       nir_variable *arr = nir_variable_create(b.shader, nir_var_mem_shared,
                                               glsl_array_type(glsl_uint_type(), 512, 0),
@@ -4322,13 +4408,14 @@ static void test_volcanic_cs_common_store_shmem(pco_ctx *ctx)
       pco_data data = { 0 };
       pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
       assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
-      assert(data.cs.local_shmem && data.cs.global_shmem);
-      assert(data.cs.global_shmem_size == 16U);
+      assert(data.cs.local_shmem == hybrid && data.cs.global_shmem);
+      assert(data.cs.global_shmem_size == (hybrid ? 16U : 0U));
 
       const uint32_t *words = pco_shader_binary_data(shader);
       struct volcanic_cs_shmem_scan scan =
          scan_volcanic_cs_shmem_binary(words, pco_shader_binary_size(shader) / sizeof(*words));
-      assert(scan.cs_stmov > 0U && scan.cs_ldmov > 0U);
+      assert((scan.cs_stmov > 0U) == hybrid && (scan.cs_ldmov > 0U) == hybrid);
+      assert(scan.wgbarrier == 1U);
       assert(scan.dma_atom > 0U && scan.ctrl_mutex == 0U);
       ralloc_free(b.shader);
    }

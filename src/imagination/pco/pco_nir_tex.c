@@ -1470,6 +1470,14 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    if (intr->intrinsic == nir_intrinsic_image_deref_atomic ||
        intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
       nir_atomic_op atomic_op = nir_intrinsic_atomic_op(intr);
+      enum gl_access_qualifier access = nir_intrinsic_access(intr);
+      /* On DXT a cached DMA atomic can return the right old value while
+       * subsequent TPU reads still see the pre-atomic texel. Request bypass
+       * here, before lowering loses the distinction from buffer atomics.
+       */
+      if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+          PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U) == 5U)
+         access |= ACCESS_NON_TEMPORAL;
 
       assert(util_format_is_plain(format));
 
@@ -1664,7 +1672,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
             b,
             intr->num_components,
             addr_data,
-            .access = nir_intrinsic_access(intr),
+            .access = access,
             .atomic_op = atomic_op);
          nir_def_rewrite_uses(&intr->def, atomic_swap);
          nir_instr_remove(&intr->instr);
@@ -1683,7 +1691,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          nir_global_atomic_pco(b,
                                intr->num_components,
                                addr_data,
-                               .access = nir_intrinsic_access(intr),
+                               .access = access,
                                .atomic_op = atomic_op);
       nir_def_rewrite_uses(&intr->def, atomic);
       nir_instr_remove(&intr->instr);
