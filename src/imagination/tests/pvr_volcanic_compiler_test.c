@@ -955,6 +955,58 @@ static nir_def *volcanic_test_half(nir_builder *b, nir_def *value, unsigned term
    return nir_f2f32(b, nir_u2u16(b, word));
 }
 
+static void test_volcanic_shared_lane_loop(pco_ctx *ctx)
+{
+   static const struct {
+      unsigned limit, step;
+      bool batch;
+   } cases[] = {
+      { 1024, 64, true },
+      { 768, 64, true },
+      { 1023, 64, false }, /* Last lane has one fewer iteration. */
+      { 960, 64, false },  /* No partial batch. */
+      { 1024, 32, false }, /* Initial index can exceed the stride. */
+      { 512, 64, false },  /* Leave short loops alone. */
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "shared_lane_loop");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      nir_variable *tile = nir_variable_create(b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_uint_type(), 1024, 0), "tile");
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
+      nir_store_var(&b, iv, nir_load_local_invocation_index(&b), 1);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *k = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge_imm(&b, k, cases[i].limit));
+      nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, tile), k),
+                      nir_imul_imm(&b, k, 31), 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, k, cases[i].step), 1);
+      nir_pop_loop(&b, loop);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(ctx, b.shader, &data);
+      nir_validate_shader(b.shader, "after shared lane loop batching");
+      unsigned stores = 0, batches = 0;
+      nir_foreach_block (block, b.impl) {
+         loop = nir_block_get_following_loop(block);
+         if (loop && loop->control == nir_loop_control_dont_unroll)
+            batches++;
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_deref)
+               stores++;
+         }
+      }
+      assert(batches == cases[i].batch);
+      assert(!cases[i].batch || stores == 4);
+      ralloc_free(b.shader);
+   }
+}
+
 static void test_volcanic_halfword_ssbo_burst(pco_ctx *ctx)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -14295,6 +14347,7 @@ int main(void)
    test_fsqrt(volcanic_ctx, rogue_ctx);
    test_volcanic_barriers(volcanic_ctx, rogue_ctx);
    test_volcanic_shared_io_to_global(volcanic_ctx, rogue_ctx);
+   test_volcanic_shared_lane_loop(volcanic_ctx);
    test_volcanic_halfword_ssbo_burst(volcanic_ctx);
    test_volcanic_select_group(volcanic_ctx, false, false);
    test_volcanic_select_group(volcanic_ctx, true, false);

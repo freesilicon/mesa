@@ -1298,6 +1298,126 @@ static bool volcanic_unroll_indirect_func_temp_loops(nir_shader *nir)
    return marked ? nir_opt_loop_unroll(nir) : false;
 }
 
+/* For i = local_index; i < N; i += group_size, all lanes take exactly
+ * N / group_size trips if N is a whole number of groups. Batch four
+ * iterations at a time to amortize the loop test without full expansion.
+ */
+static bool volcanic_batch_lane_loop(nir_block *pre, nir_loop *loop, unsigned step)
+{
+   if (!step || loop->control != nir_loop_control_none ||
+       nir_loop_has_continue_construct(loop) || !nir_loop_has_back_edge(loop))
+      return false;
+
+   nir_block *header = nir_loop_first_block(loop);
+   nir_block *body = nir_loop_last_block(loop);
+   nir_if *nif = nir_block_get_following_if(header);
+   if (!nif || nir_cf_node_next(&nif->cf_node) != &body->cf_node ||
+       !nir_block_ends_in_break(nir_if_first_then_block(nif)) ||
+       nir_if_first_else_block(nif) != nir_if_last_else_block(nif) ||
+       !exec_list_is_empty(&nir_if_first_else_block(nif)->instr_list) ||
+       nir_block_ends_in_jump(body) || nir_block_num_preds(header) != 2 ||
+       !nir_def_is_alu(nif->condition.ssa))
+      return false;
+
+   nir_alu_instr *cmp = nir_def_as_alu(nif->condition.ssa);
+   if (cmp->op != nir_op_uge || !nir_src_is_const(cmp->src[1].src))
+      return false;
+   nir_def *iv = cmp->src[0].src.ssa;
+   if (!nir_def_is_phi(iv) || nir_def_instr(iv)->block != header ||
+       iv->bit_size != 32 || iv->num_components != 1)
+      return false;
+
+   /* Only intercept longer loops within the usual full-unroll budget.
+    * At most 16 single-slot strides plus the lane fits easily in u32.
+    */
+   const unsigned limit = nir_alu_src_as_uint(cmp->src[1]);
+   if (limit % (4 * step) || limit / step <= 8 || limit / step > 16)
+      return false;
+
+   nir_phi_instr *phi = nir_def_as_phi(iv);
+   nir_def *lane = nir_phi_get_src_from_block(phi, pre)->src.ssa;
+   if (!nir_def_is_intrinsic(lane) ||
+       nir_def_as_intrinsic(lane)->intrinsic != nir_intrinsic_load_local_invocation_index)
+      return false;
+   nir_phi_src *back = nir_phi_get_src_from_block(phi, body);
+   nir_def *update = back->src.ssa;
+   if (nir_def_instr(update)->block != body || !nir_def_is_alu(update) ||
+       nir_def_as_alu(update)->op != nir_op_iadd)
+      return false;
+   nir_alu_instr *add = nir_def_as_alu(update);
+   unsigned c = add->src[0].src.ssa == iv ? 1 : 0;
+   if (add->src[1 - c].src.ssa != iv || !nir_src_is_const(add->src[c].src) ||
+       nir_alu_src_as_uint(add->src[c]) != step)
+      return false;
+
+   /* No other carried values, side effects or varying inputs from the
+    * header. Keep the cloned body small and straight-line, without barriers.
+    */
+   nir_foreach_instr (instr, header) {
+      if (instr != &phi->instr && instr->type != nir_instr_type_load_const &&
+          !(instr->type == nir_instr_type_alu &&
+            nir_def_only_used_by_if(nir_instr_def(instr))))
+         return false;
+   }
+   unsigned count = 0;
+   bool shared = false;
+   nir_foreach_instr (instr, body) {
+      if (++count > 24)
+         return false;
+      if (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_deref ||
+          instr->type == nir_instr_type_load_const)
+         continue;
+      if (instr->type != nir_instr_type_intrinsic)
+         return false;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_vulkan_resource_index ||
+          intr->intrinsic == nir_intrinsic_load_vulkan_descriptor)
+         continue;
+      if (intr->intrinsic != nir_intrinsic_load_deref &&
+          intr->intrinsic != nir_intrinsic_store_deref)
+         return false;
+      shared |= nir_deref_mode_is(nir_src_as_deref(intr->src[0]), nir_var_mem_shared);
+   }
+   if (!shared)
+      return false;
+
+   nir_builder b = nir_builder_at(nir_after_block(body));
+   nir_instr *last = nir_block_last_instr(body);
+   struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
+   nir_def *next = update;
+   for (unsigned i = 1; i < 4; i++) {
+      _mesa_hash_table_insert(map, iv, next);
+      nir_foreach_instr (instr, body) {
+         nir_instr *copy = nir_instr_clone_deep(b.shader, instr, map);
+         nir_builder_instr_insert(&b, copy);
+         if (instr == nir_def_instr(update))
+            next = nir_instr_def(copy);
+         if (instr == last)
+            break;
+      }
+   }
+   _mesa_hash_table_destroy(map, NULL);
+   nir_src_rewrite(&back->src, next);
+   loop->control = nir_loop_control_dont_unroll;
+   return true;
+}
+
+static bool volcanic_batch_lane_loops(nir_shader *nir)
+{
+   const unsigned step = nir_static_workgroup_size(nir);
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      bool changed = false;
+      nir_foreach_block (pre, impl) {
+         nir_loop *loop = nir_block_get_following_loop(pre);
+         if (loop)
+            changed |= volcanic_batch_lane_loop(pre, loop, step);
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
 /* All slots of a barrier workgroup have to be resident together. Above
  * four slots on DXT, a single 16-dword UBO vector can consume the entire
  * TEMP budget, before accounting for accumulators and shared addresses.
@@ -1493,6 +1613,10 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(pre_progress, nir, nir_opt_constant_folding);
          NIR_PASS(pre_progress, nir, nir_opt_algebraic);
          NIR_PASS(pre_progress, nir, nir_opt_loop);
+         if (!nir->info.workgroup_size_variable &&
+             PVR_GET_FEATURE_VALUE(ctx->dev_info, cdm_control_stream_format, 0U) == 5U &&
+             nir_static_workgroup_size(nir) <= subgroup_size)
+            NIR_PASS(pre_progress, nir, volcanic_batch_lane_loops);
          if (!avoid_unroll)
             NIR_PASS(pre_progress, nir, nir_opt_loop_unroll);
          else
