@@ -230,7 +230,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       .fbc_mode = use_fbcdc ? image->fbcdc.tile_shape
                             : VOLCANIC_TEXSTATE_FBC_MODE_NONE,
       .mipmaps_present = image->vk.mip_levels > 1U,
-      .srgb_or_aux_flag = vk_format_is_srgb(tex_vk_format),
+      .srgb = vk_format_is_srgb(tex_vk_format),
       .has_swizzle = true,
       .texaddr = PVR_DEV_ADDR_OFFSET(base_addr,
                                      iview->vk.base_array_layer *

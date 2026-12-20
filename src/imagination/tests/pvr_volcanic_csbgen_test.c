@@ -654,7 +654,7 @@ int main(void)
       .smpcnt = VOLCANIC_TEXSTATE_SMPCNT_4X,
       .fmt_flags = 2U,
       .mipmaps_present = false,
-      .srgb_or_aux_flag = true,
+      .srgb = true,
       .texaddr = PVR_DEV_ADDR(UINT64_C(0x8000040003)), /* raw byte VA (unaligned!) */
    };
    uint64_t tex_words[4] = { 0 };
@@ -675,7 +675,8 @@ int main(void)
    assert(w0.textype == VOLCANIC_TEXSTATE_TEXTYPE_2D);
    assert(w1.alpha_msb);
    assert(w1.texaddr.addr == UINT64_C(0x8000040003));
-   assert(w1.srgb_or_aux_flag);
+   assert(!w1.srgb_or_aux_flag);
+   assert(w2.twocomp_gamma == VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_R);
    assert(w2.num_mip_levels == 0U); /* levels - 1 (Packet 47 §5) */
    assert(w2.smpcnt == VOLCANIC_TEXSTATE_SMPCNT_4X);
    assert(((tex_words[2] >> 6) & 3U) == 2U); /* 4x MSAA */
@@ -748,9 +749,14 @@ int main(void)
          uint32_t hw_fmt;
          bool srgb;
       } bcn_cases[] = {
+         { VK_FORMAT_BC1_RGB_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC1, false },
+         { VK_FORMAT_BC1_RGB_SRGB_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC1, true },
          { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC1, false },
+         { VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC1, true },
          { VK_FORMAT_BC2_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC2, false },
+         { VK_FORMAT_BC2_SRGB_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC2, true },
          { VK_FORMAT_BC3_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC3, false },
+         { VK_FORMAT_BC3_SRGB_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC3, true },
          { VK_FORMAT_BC4_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC4, false },
          { VK_FORMAT_BC5_UNORM_BLOCK, VOLCANIC_TEXSTATE_FORMAT_UBC5, false },
          { VK_FORMAT_BC6H_UFLOAT_BLOCK, VOLCANIC_TEXSTATE_FORMAT_F16F16F16F16, false },
@@ -759,19 +765,20 @@ int main(void)
          { VK_FORMAT_BC7_SRGB_BLOCK, VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8, true },
       };
       static const struct {
-         uint32_t width, height, mips, base_mip, view_mips;
+         uint32_t width, height, mips, base_mip, view_mips, layers;
       } mip_shapes[] = {
-         { 64U, 64U, 2U, 0U, 2U },
-         { 64U, 64U, 4U, 1U, 3U },
-         { 24U, 12U, 4U, 0U, 4U },
-         { 10U,  6U, 3U, 1U, 2U },
+         { 64U, 64U, 2U, 0U, 2U, 1U },
+         { 64U, 64U, 4U, 1U, 3U, 1U },
+         { 24U, 12U, 4U, 0U, 4U, 1U },
+         { 10U,  6U, 3U, 1U, 2U, 1U },
+         { 13U,  9U, 4U, 0U, 4U, 3U },
       };
       for (uint32_t fi = 0U; fi < ARRAY_SIZE(bcn_cases); fi++) {
          for (uint32_t si = 0U; si < ARRAY_SIZE(mip_shapes); si++) {
             const struct pvr_volcanic_tex_image_info binfo = {
                .width = mip_shapes[si].width,
                .height = mip_shapes[si].height,
-               .depth = 1U,
+               .depth = mip_shapes[si].layers,
                .stride = util_next_power_of_two(mip_shapes[si].width),
                .texformat = bcn_cases[fi].hw_fmt,
                .textype = VOLCANIC_TEXSTATE_TEXTYPE_2D,
@@ -779,7 +786,7 @@ int main(void)
                .baselevel = mip_shapes[si].base_mip,
                .smpcnt = VOLCANIC_TEXSTATE_SMPCNT_1X,
                .mipmaps_present = mip_shapes[si].mips > 1U,
-               .srgb_or_aux_flag = bcn_cases[fi].srgb,
+               .srgb = bcn_cases[fi].srgb,
                .texaddr = PVR_DEV_ADDR(UINT64_C(0x123456000)),
             };
             uint64_t bw[4] = { 0 };
@@ -794,7 +801,11 @@ int main(void)
             assert(bw0.height == mip_shapes[si].height - 1U);
             assert(bw0.texformat == bcn_cases[fi].hw_fmt);
             assert(bw1.mipmaps_present);
-            assert(bw1.srgb_or_aux_flag == bcn_cases[fi].srgb);
+            assert(bw1.depth == binfo.depth - 1U);
+            assert(!bw1.srgb_or_aux_flag);
+            assert(bw2.twocomp_gamma == (bcn_cases[fi].srgb
+                                            ? VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_R
+                                            : VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF));
             assert(bw2.num_mip_levels == mip_shapes[si].view_mips - 1U);
             assert(bw2.baselevel == mip_shapes[si].base_mip);
          }

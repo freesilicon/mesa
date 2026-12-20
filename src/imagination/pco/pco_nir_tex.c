@@ -557,6 +557,17 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                    dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC,
                                    data);
 
+   /* Volcanic lowers texelFetch to a non-normalized sample. Even with
+    * a combined descriptor, OpImageFetch must ignore the bound sampler's
+    * filtering and LOD clamps. Keep the image element, not the sampler.
+    */
+   if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms)) {
+      data->common.uses.point_sampler = true;
+      smp_desc_set = smp_binding = PCO_POINT_SAMPLER;
+      smp_elem = nir_imm_int(b, 0);
+   }
+
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
                              ROGUE_NUM_TEXSTATE_DWORDS,
