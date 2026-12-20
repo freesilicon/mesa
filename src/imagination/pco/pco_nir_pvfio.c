@@ -78,6 +78,7 @@ static enum pipe_format
 to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
 {
    switch (format) {
+   case PIPE_FORMAT_R5G6B5_UNORM:
    case PIPE_FORMAT_B5G6R5_UNORM:
       return PIPE_FORMAT_R8G8B8_UNORM;
 
@@ -92,6 +93,7 @@ to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
          *input = nir_fsat(b, *input);
       FALLTHROUGH;
 
+   case PIPE_FORMAT_B10G10R10A2_UNORM:
    case PIPE_FORMAT_R10G10B10A2_UNORM:
       return PIPE_FORMAT_R16G16B16A16_FLOAT;
 

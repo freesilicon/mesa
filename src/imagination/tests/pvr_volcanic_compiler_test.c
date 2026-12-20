@@ -6878,6 +6878,7 @@ static void test_volcanic_half_blend(pco_ctx *ctx)
        */
       { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.125f, { 0, 0 } },
       { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.375f, { 0x3001, 0x3001 } },
+      { PIPE_FORMAT_B10G10R10A2_UNORM, PIPE_BLEND_ADD, 0.375f, { 0x3001, 0x3001 } },
       /* Both ties round up to even: 512/1023 and 2/3. */
       { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.5f, { 0x3557, 0x3557 } },
       { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.625f, { 0x36aa, 0x36aa } },
@@ -6905,7 +6906,8 @@ static void test_volcanic_half_blend(pco_ctx *ctx)
                   PIPE_BLENDFACTOR_INV_SRC_ALPHA },
          .alpha = { cases[i].alpha, PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_ZERO },
       };
-      if (cases[i].format == PIPE_FORMAT_R10G10B10A2_UNORM) {
+      if (cases[i].format == PIPE_FORMAT_R10G10B10A2_UNORM ||
+          cases[i].format == PIPE_FORMAT_B10G10R10A2_UNORM) {
          data.fs.blend_opts.rt[0].colormask = 0x7;
          data.fs.blend_opts.rt[0].rgb = (nir_lower_blend_channel){
             PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_DST_ALPHA,
@@ -11305,11 +11307,15 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
       nir_texop op;
       bool array;
       unsigned lodm;
+      bool cube;
    } shadows[] = {
-      { nir_texop_tex, false, 3 },
-      { nir_texop_txl, true, 1 },
-      { nir_texop_txd, true, 2 },
-      { nir_texop_tg4, false, 1 },
+      { nir_texop_tex, false, 3, false },
+      { nir_texop_txl, true, 1, false },
+      { nir_texop_txd, true, 2, false },
+      { nir_texop_tg4, false, 1, false },
+      { nir_texop_tex, false, 3, true },
+      { nir_texop_txl, true, 1, true },
+      { nir_texop_tg4, false, 1, true },
    };
    for (unsigned i = 0; i < ARRAY_SIZE(shadows); i++) {
       const bool gather = shadows[i].op == nir_texop_tg4;
@@ -11317,7 +11323,7 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
          MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "volcanic_shadow");
       b.shader->info.internal = false;
       nir_variable *in_uvz = nir_variable_create(b.shader, nir_var_shader_in,
-                                                 glsl_vec_type(3), "uvz");
+                                                 glsl_vec4_type(), "uvz");
       in_uvz->data.location = VARYING_SLOT_VAR0;
       nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
                                                 glsl_vec4_type(), "color");
@@ -11328,16 +11334,16 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
                              shadows[i].op == nir_texop_txl ? 1 : 0;
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2 + extra);
       tex->op = shadows[i].op;
-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->sampler_dim = shadows[i].cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D;
       tex->is_shadow = true;
       tex->is_new_style_shadow = true;
       tex->dest_type = nir_type_float32;
       tex->is_array = shadows[i].array;
-      tex->coord_components = tex->is_array ? 3 : 2;
+      tex->coord_components = (shadows[i].cube ? 3 : 2) + tex->is_array;
       tex->texture_index = pco_pack_desc(0U, 0U);
       tex->sampler_index = pco_pack_desc(0U, 0U);
-      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
-                                        tex->is_array ? uvz : nir_channels(&b, uvz, 3));
+      nir_def *coords = nir_trim_vector(&b, uvz, tex->coord_components);
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coords);
       tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator, nir_channel(&b, uvz, 2));
       if (tex->op == nir_texop_txl)
          tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, uvz, 0));
@@ -11360,6 +11366,7 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
          if (pco_volcanic_decode_smp(words + w, len, &smp, NULL)) {
             samples++;
             test_check(smp.dref == !gather && !!(words[w + 2] & BITFIELD_BIT(7)) == !gather &&
+                          smp.dmn == (shadows[i].cube ? 2 : 1) &&
                           smp.array == shadows[i].array && smp.lodm == shadows[i].lodm &&
                           smp.sb_mode == (gather ? 4 : 3),
                        "shadow SMP depth comparison, layer and LOD mode");

@@ -6252,7 +6252,7 @@ pvr_volcanic_build_bgnd_load_usc(unsigned bytes,
 
    const unsigned outputs = DIV_ROUND_UP(accum_bytes, 4U);
 
-   /* A U32-vector view yields one accumulator word per sample channel.
+   /* A raw unsigned view yields one accumulator word per sample channel.
     * Normalized and F16-accumulated views sample RGBA floats for USC packing.
     */
    len = pco_volcanic_encode_smp(&(struct pco_volcanic_smp){
@@ -6376,9 +6376,14 @@ pvr_volcanic_bgnd_load_prepare_image(const struct pvr_image_view *iview,
       pvr_rogue_get_pbe_accum_format(iview->vk.format);
    const unsigned accum_bytes =
       pvr_get_pbe_accum_format_size_in_bytes(iview->vk.format);
+   /* A normalized fetch and signed repack maps INT_MIN to -INT_MAX.
+    * Fetch sub-dword SINT texels as one unsigned lane instead: R8G8_SINT
+    * already has both bytes in the order needed by the accumulator.
+    */
+   const bool narrow_sint = bytes <= 2U && vk_format_is_sint(iview->vk.format);
    const bool raw =
       bytes == accum_bytes &&
-      (bytes == 4U || bytes == 8U || bytes == 12U || bytes == 16U) &&
+      (narrow_sint || bytes == 4U || bytes == 8U || bytes == 12U || bytes == 16U) &&
       accum_fmt != PVR_PBE_ACCUM_FORMAT_U8 &&
       accum_fmt != PVR_PBE_ACCUM_FORMAT_S8;
    if (raw || bytes == 6U) {
@@ -6388,12 +6393,14 @@ pvr_volcanic_bgnd_load_prepare_image(const struct pvr_image_view *iview,
       pvr_cmd_struct(TEXSTATE_IMAGE_WORD0) image =
          pvr_csb_unpack(img_words, TEXSTATE_IMAGE_WORD0);
       switch (bytes) {
+      case 1: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U8; break;
+      case 2: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U16; break;
       case 4: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U32; break;
       case 6: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U16U16U16; break;
       case 8: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U32U32; break;
       case 12: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U32U32U32; break;
       case 16: image.texformat = VOLCANIC_TEXSTATE_FORMAT_U32U32U32U32; break;
-      default: UNREACHABLE("unsupported wide render target");
+      default: UNREACHABLE("unsupported raw render target");
       }
       image.swiz0 = VOLCANIC_TEXSTATE_SWIZ_SRCCHAN_0;
       image.swiz1 = VOLCANIC_TEXSTATE_SWIZ_SRCCHAN_1;
@@ -6798,7 +6805,8 @@ static void pvr_volcanic_pack_clear_color(
     * first, just as for a store followed by a load. In particular, a
     * clear alpha of 0.875 must supply DST_ALPHA = 3/3, not 0.875.
     */
-   if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+   if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+       format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) {
       for (unsigned c = 0; c < 4; c++) {
          const unsigned bits = c == 3 ? 2 : 10;
          const unsigned code = _mesa_float_to_unorm(value.float32[c], bits);
