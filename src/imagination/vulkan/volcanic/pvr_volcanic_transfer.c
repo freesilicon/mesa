@@ -854,7 +854,13 @@ static bool bptc_decode_shadow_region(const struct transfer_map *map,
                                                 z,
                                                 block_origin.y + by,
                                                 block_origin.x + bx);
-               bptc_decode_block(src_fmt, blk, bw, bh, &dst, layer, z, tx, ty);
+               /* The unpackers repeatedly read individual bit fields. Fetch
+                * the whole BC6H/BC7 block once from the potentially uncached
+                * mapping and decode from local memory instead.
+                */
+               uint8_t block[16];
+               memcpy(block, blk, sizeof(block));
+               bptc_decode_block(src_fmt, block, bw, bh, &dst, layer, z, tx, ty);
             }
          }
       }
