@@ -13,6 +13,7 @@
 #include "hwdef/volcanic_hw_defs.h"
 #include "pvr_csb.h"
 #include "pvr_formats.h"
+#include "pvr_volcanic_csb.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include "vk_format.h"
@@ -188,6 +189,27 @@ bool pvr_volcanic_fbcdc_tile_dims(uint32_t tile_shape,
    if (tslices_out)
       *tslices_out = tslices;
    return true;
+}
+
+void pvr_volcanic_fbcdc_adjust_pbe_clip(
+   const struct pvr_volcanic_fbcdc_image *fbcdc,
+   VkExtent3D extent,
+   bool load,
+   struct pvr_volcanic_pbe_info *pbe)
+{
+   if (!fbcdc->bound || !fbcdc->packed_8x8 || !load || pbe->emptytile)
+      return;
+
+   /* Clipping a packed 2x2 group of 8x8 blocks can corrupt the other
+    * blocks in the group. LOAD has populated the border from the image
+    * and draws are scissored to renderArea, so widen only the PBE store.
+    * The upper clip coordinates are inclusive.
+    */
+   const uint32_t mask = 16U - 1U;
+   pbe->minclip_x &= ~mask;
+   pbe->minclip_y &= ~mask;
+   pbe->maxclip_x = MIN2(pbe->maxclip_x | mask, extent.width - 1U);
+   pbe->maxclip_y = MIN2(pbe->maxclip_y | mask, extent.height - 1U);
 }
 
 uint32_t pvr_volcanic_fbcdc_calc_header_size(uint64_t data_bytes)
