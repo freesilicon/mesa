@@ -10260,7 +10260,11 @@ imadd64_unfolded:
           */
          .sf = (uint8_t)(1U + (drc & 1U)),
          .fence_set = (uint8_t)(1U << (drc & 1U)),
-         .cache_bypass = cdm_csf < 5U ||
+         /* On CSF5, coherent alone still loses updates when workgroups
+          * contend on one word. Bypass for both SSBO and global atomics,
+          * including operations whose return value is unused.
+          */
+         .cache_bypass = cdm_csf <= 5U ||
                          pco_instr_get_mcu_cache_mode_ld(instr) == PCO_MCU_CACHE_MODE_LD_BYPASS,
          .cache_coherent = true,
          .data = data,

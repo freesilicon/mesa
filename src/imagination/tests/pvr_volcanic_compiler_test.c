@@ -2245,7 +2245,8 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
          if (d.op == PCO_VOLCANIC_DMA_ATOM32 || d.op == PCO_VOLCANIC_DMA_ATOM64) {
             if (saw_dma_atom_out)
                *saw_dma_atom_out = true;
-            assert(!d.cache_bypass && d.cache_coherent);
+            assert(d.cache_bypass == (d.op == PCO_VOLCANIC_DMA_ATOM32));
+            assert(d.cache_coherent);
             assert(d.stride_src.bank == PCO_VOLCANIC_BANK_NONE);
          }
          if (d.op == PCO_VOLCANIC_DMA_IDF) {
@@ -4094,7 +4095,13 @@ static void test_volcanic_descriptor_atomics(pco_ctx *ctx)
       .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
    nir_def *desc = nir_load_vulkan_descriptor(
       &b, 2, 32, index, .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-   nir_ssbo_atomic_swap(&b, 32, desc, nir_ishl_imm(&b, lid, 2), old, lid,
+   /* Every workgroup updates the same counter, without a coherent qualifier
+    * or a consumer of the old value. Keep it separate from the CAS array.
+    */
+   nir_ssbo_atomic(&b, 32, desc, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                   .atomic_op = nir_atomic_op_iadd);
+   nir_def *offset = nir_ishl_imm(&b, nir_iadd_imm(&b, lid, 1), 2);
+   nir_ssbo_atomic_swap(&b, 32, desc, offset, old, lid,
                         .atomic_op = nir_atomic_op_cmpxchg, .access = ACCESS_COHERENT);
 
    pco_binding_data bindings[] = {
@@ -4123,11 +4130,9 @@ static void test_volcanic_descriptor_atomics(pco_ctx *ctx)
    const uint32_t *words = pco_shader_binary_data(shader);
    struct volcanic_cs_shmem_scan scan = scan_volcanic_cs_shmem_binary(
       words, pco_shader_binary_size(shader) / sizeof(*words));
-   assert(scan.dma_atom == 2 && scan.dma_cmpxchg == 1 && !scan.ctrl_mutex);
+   assert(scan.dma_atom == 3 && scan.dma_cmpxchg == 1 && !scan.ctrl_mutex);
 
-   /* Only the image add needs to bypass the cache for TPU visibility.
-    * The SSBO compare-exchange in the same shader stays cached on CSF5.
-    */
+   /* The image add and both SSBO operations need coherent bypass on CSF5. */
    unsigned size = pco_shader_binary_size(shader) / sizeof(*words);
    for (unsigned off = 0, len; off < size; off += len) {
       len = pco_volcanic_packet_len(words + off, size - off);
@@ -4136,10 +4141,8 @@ static void test_volcanic_descriptor_atomics(pco_ctx *ctx)
          continue;
       struct pco_volcanic_dma dma;
       assert(pco_volcanic_decode_dma(words + off, len, &dma, NULL));
-      if (dma.op == PCO_VOLCANIC_DMA_ATOM32) {
-         assert(dma.cache_coherent);
-         assert(dma.cache_bypass == (dma.atomop != PCO_VOLCANIC_ATOM_CMPXCHG));
-      }
+      if (dma.op == PCO_VOLCANIC_DMA_ATOM32)
+         assert(dma.cache_bypass && dma.cache_coherent);
    }
    ralloc_free(b.shader);
 }
@@ -14500,9 +14503,7 @@ int main(void)
       ralloc_free(mem_ctx);
    }
 
-   /* CSF4 coherency: global 32-bit atomics must set cache_bypass + cache_coherent
-    * on CSF4 (< 5) while preserving !cache_bypass on CSF5 (DXT).
-    */
+   /* CSF4 global atomics also require coherent bypass. */
    {
       struct pvr_device_info csf4_info = volcanic_info;
       csf4_info.features.has_cdm_control_stream_format = true;
@@ -14636,6 +14637,8 @@ int main(void)
          struct pco_volcanic_dma dma;
          if (pco_volcanic_decode_dma(words + i, len, &dma, NULL) &&
              dma.op == PCO_VOLCANIC_DMA_ATOM32) {
+            test_check(dma.cache_bypass && dma.cache_coherent,
+                       "CSF5 global DMA_ATOM32 requires coherent bypass");
             if (dma.atomop == PCO_VOLCANIC_ATOM_SUB) {
                test_check(dma.burst_bytes.index == 4U, "SUB burst_bytes=4");
                saw_sub = true;
