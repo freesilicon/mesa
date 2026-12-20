@@ -10137,6 +10137,13 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
 
+   /* Each segment is a separate render job. Spill live attachments across
+    * the break, applying the application's load only on the first segment
+    * and its store and resolve only on the last.
+    */
+   const bool resume = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
+   const bool suspend = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
+
    cmd_buffer->in_render_pass = true;
    cmd_buffer->in_dynamic_rendering = true;
    cmd_buffer->dyn_view_mask = pRenderingInfo->viewMask;
@@ -10170,28 +10177,25 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       for (uint32_t i = 0; i < ccount; i++) {
          const VkRenderingAttachmentInfo *att =
             &pRenderingInfo->pColorAttachments[i];
-         if (att->imageView != VK_NULL_HANDLE) {
-            VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
-            color_formats[i] = iv->vk.format;
-         }
-         const bool resolve = att->imageView && att->resolveMode != VK_RESOLVE_MODE_NONE &&
-                              !(pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT);
+         if (att->imageView == VK_NULL_HANDLE)
+            continue;
+
+         VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
+         color_formats[i] = iv->vk.format;
+         const bool resolve = !suspend && att->resolveMode != VK_RESOLVE_MODE_NONE;
          if (resolve) {
             sub_cmd->has_resolve_attachment = true;
             cmd_buffer->resolve_mask |= BITFIELD_BIT(i);
             cmd_buffer->resolve_views[i] = pvr_image_view_from_handle(att->resolveImageView);
          }
          sub_cmd->clear_values[i] = att->clearValue;
-         if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
-            sub_cmd->color_clear_mask |= (1U << i);
-         else if (att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+         if (resume || att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
             sub_cmd->color_load_mask |= (1U << i);
-         if (att->storeOp == VK_ATTACHMENT_STORE_OP_STORE || resolve) {
+         else if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+            sub_cmd->color_clear_mask |= (1U << i);
+         if (suspend || att->storeOp == VK_ATTACHMENT_STORE_OP_STORE || resolve) {
             sub_cmd->color_store_mask |= (1U << i);
-            if (att->imageView != VK_NULL_HANDLE) {
-               VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
-               pvr_volcanic_sub_cmd_mark_external_write(sub_cmd, iv);
-            }
+            pvr_volcanic_sub_cmd_mark_external_write(sub_cmd, iv);
          }
       }
       cmd_buffer->dyn_color_store_mask = sub_cmd->color_store_mask;
@@ -10207,54 +10211,44 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
           pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(pvr_image_view, iv,
                         pRenderingInfo->pDepthAttachment->imageView);
-         if (pRenderingInfo->pDepthAttachment->resolveMode != VK_RESOLVE_MODE_NONE ||
-             pRenderingInfo->pDepthAttachment->resolveImageView != VK_NULL_HANDLE) {
+         const VkRenderingAttachmentInfo *depth = pRenderingInfo->pDepthAttachment;
+         if (!suspend && (depth->resolveMode != VK_RESOLVE_MODE_NONE ||
+                          depth->resolveImageView != VK_NULL_HANDLE)) {
             sub_cmd->has_resolve_attachment = true;
          }
          ds_iview = iv;
          sub_cmd->has_depth_buffer = true;
-         if (pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         sub_cmd->depth_load = resume || depth->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+         sub_cmd->depth_store = suspend || depth->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+         if (!resume && depth->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
             sub_cmd->depth_clear = true;
-            sub_cmd->ds_clear_value.depth =
-               pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth;
-         } else if (pRenderingInfo->pDepthAttachment->loadOp ==
-                    VK_ATTACHMENT_LOAD_OP_LOAD) {
-            sub_cmd->depth_load = true;
-         }
-         if (pRenderingInfo->pDepthAttachment->storeOp ==
-             VK_ATTACHMENT_STORE_OP_STORE) {
-            sub_cmd->depth_store = true;
+            sub_cmd->ds_clear_value.depth = depth->clearValue.depthStencil.depth;
          }
          sub_cmd->depth_dont_care =
-            pRenderingInfo->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
-            pRenderingInfo->pDepthAttachment->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            !resume && !suspend && depth->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+            depth->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE;
       }
       if (pRenderingInfo->pStencilAttachment &&
           pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(pvr_image_view, iv,
                         pRenderingInfo->pStencilAttachment->imageView);
-         if (pRenderingInfo->pStencilAttachment->resolveMode != VK_RESOLVE_MODE_NONE ||
-             pRenderingInfo->pStencilAttachment->resolveImageView != VK_NULL_HANDLE) {
+         const VkRenderingAttachmentInfo *stencil = pRenderingInfo->pStencilAttachment;
+         if (!suspend && (stencil->resolveMode != VK_RESOLVE_MODE_NONE ||
+                          stencil->resolveImageView != VK_NULL_HANDLE)) {
             sub_cmd->has_resolve_attachment = true;
          }
          if (!ds_iview)
             ds_iview = iv;
          sub_cmd->has_stencil_buffer = true;
-         if (pRenderingInfo->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         sub_cmd->stencil_load = resume || stencil->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+         sub_cmd->stencil_store = suspend || stencil->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+         if (!resume && stencil->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
             sub_cmd->stencil_clear = true;
-            sub_cmd->ds_clear_value.stencil =
-               pRenderingInfo->pStencilAttachment->clearValue.depthStencil.stencil;
-         } else if (pRenderingInfo->pStencilAttachment->loadOp ==
-                    VK_ATTACHMENT_LOAD_OP_LOAD) {
-            sub_cmd->stencil_load = true;
-         }
-         if (pRenderingInfo->pStencilAttachment->storeOp ==
-             VK_ATTACHMENT_STORE_OP_STORE) {
-            sub_cmd->stencil_store = true;
+            sub_cmd->ds_clear_value.stencil = stencil->clearValue.depthStencil.stencil;
          }
          sub_cmd->stencil_dont_care =
-            pRenderingInfo->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
-            pRenderingInfo->pStencilAttachment->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            !resume && !suspend && stencil->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+            stencil->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE;
       }
       if (ds_iview)
          sub_cmd->ds_format = ds_iview->vk.format;

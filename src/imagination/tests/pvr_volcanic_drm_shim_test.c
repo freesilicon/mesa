@@ -6023,6 +6023,38 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       };
 
+      /* Neither CLEAR nor a final DONT_CARE may discard the contents
+       * crossing a suspend/resume boundary, including a middle segment.
+       */
+      {
+         VkRenderingAttachmentInfo color = col_att, ds = st_att;
+         color.storeOp = ds.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         ds.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+         VkRenderingInfo split = ri;
+         split.pColorAttachments = &color;
+         split.pDepthAttachment = split.pStencilAttachment = &ds;
+         VkCommandBuffer cb;
+         assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+         for (unsigned i = 0; i < 3; i++) {
+            const bool resume = i != 0, suspend = i != 2;
+            split.flags = (resume ? VK_RENDERING_RESUMING_BIT : 0) |
+                          (suspend ? VK_RENDERING_SUSPENDING_BIT : 0);
+            p_vkCmdBeginRendering(cb, &split);
+            const struct pvr_volcanic_sub_cmd *sub =
+               pvr_volcanic_cmd_buffer_from_handle(cb)->current_sub_cmd;
+            assert(sub && sub->color_load_mask == resume);
+            assert(sub->color_clear_mask == !resume);
+            assert(sub->color_store_mask == suspend);
+            assert(sub->depth_clear == !resume && sub->stencil_clear == !resume);
+            assert(sub->depth_load == resume && sub->stencil_load == resume);
+            assert(sub->depth_store == suspend && sub->stencil_store == suspend);
+            p_vkCmdEndRendering(cb);
+         }
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
+      }
+
       /* Disabling fragment shader output alone does not prevent ISP writes.
        * Toggle discard without rebinding a pipeline that writes both aspects.
        */
