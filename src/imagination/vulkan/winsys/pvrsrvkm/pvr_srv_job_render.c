@@ -1653,8 +1653,6 @@ VkResult pvr_volcanic_srv_winsys_render_submit(
    uint32_t frag_to_geom_fence_value = 0U;
    uint32_t frag_sync_update_count = 0U;
    uint32_t frag_sync_update_value = 0U;
-   int in_geom_fd = -1;
-   int in_frag_fd = -1;
    int fence_geom = -1;
    int fence_frag = -1;
    VkResult result;
@@ -1696,31 +1694,8 @@ VkResult pvr_volcanic_srv_winsys_render_submit(
       frag_cmd_size = cmd_3d_size;
    }
 
-   if (submit_info->geometry.wait) {
-      struct pvr_srv_sync *srv_wait_sync =
-         to_srv_sync(submit_info->geometry.wait);
-
-      result = pvr_srv_sync_dup_fd(srv_wait_sync, &in_geom_fd);
-      if (result != VK_SUCCESS)
-         return result;
-   }
-
-   if (submit_info->fragment.wait) {
-      if (submit_info->fragment.wait == submit_info->geometry.wait &&
-          in_geom_fd >= 0) {
-         in_frag_fd = in_geom_fd;
-      } else {
-         struct pvr_srv_sync *srv_wait_sync =
-            to_srv_sync(submit_info->fragment.wait);
-
-         result = pvr_srv_sync_dup_fd(srv_wait_sync, &in_frag_fd);
-         if (result != VK_SUCCESS) {
-            if (in_geom_fd >= 0)
-               close(in_geom_fd);
-            return result;
-         }
-      }
-   }
+   const int in_geom_fd = pvr_srv_borrow_queue_wait_fd(submit_info->geometry.wait);
+   const int in_frag_fd = pvr_srv_borrow_queue_wait_fd(submit_info->fragment.wait);
 
    current_sync_value = sync_prim->value;
 
@@ -1804,7 +1779,7 @@ VkResult pvr_volcanic_srv_winsys_render_submit(
    } while (result == VK_NOT_READY);
 
    if (result != VK_SUCCESS)
-      goto end_close_in_fds;
+      return result;
 
    sync_prim->value = current_sync_value;
 
@@ -1819,13 +1794,6 @@ VkResult pvr_volcanic_srv_winsys_render_submit(
    } else if (fence_frag >= 0) {
       close(fence_frag);
    }
-
-end_close_in_fds:
-   if (in_geom_fd >= 0)
-      close(in_geom_fd);
-
-   if (in_frag_fd >= 0 && in_frag_fd != in_geom_fd)
-      close(in_frag_fd);
 
    return result;
 }
