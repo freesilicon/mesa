@@ -116,6 +116,135 @@ static void test_ubo(pco_ctx *ctx, unsigned offset, bool variable,
    ralloc_free(b.shader);
 }
 
+static unsigned count_ifs(const nir_shader *nir)
+{
+   unsigned ifs = 0;
+   nir_foreach_function_impl (impl, nir) {
+      foreach_list_typed (nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_if)
+            ifs++;
+      }
+   }
+   return ifs;
+}
+
+static bool shader_has_op(const nir_shader *nir, nir_op op)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == op)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static nir_deref_instr *make_img_deref(nir_builder *b, unsigned binding,
+                                       enum glsl_sampler_dim dim, bool is_image)
+{
+   const struct glsl_type *type =
+      is_image ? glsl_image_type(dim, false, GLSL_TYPE_UINT)
+               : glsl_sampler_type(dim, false, false, GLSL_TYPE_UINT);
+   nir_variable *var = nir_variable_create(b->shader, nir_var_uniform, type, "img");
+   var->data.descriptor_set = 0;
+   var->data.binding = binding;
+   if (is_image)
+      var->data.image.format = PIPE_FORMAT_R32_UINT;
+   return nir_build_deref_var(b, var);
+}
+
+static void test_volcanic_texel_and_null_guards(pco_ctx *ctx, bool buffer)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx),
+      buffer ? "robust_texel_buffer" : "null_image");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   enum glsl_sampler_dim dim = buffer ? GLSL_SAMPLER_DIM_BUF : GLSL_SAMPLER_DIM_2D;
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *coord = buffer ? lid : nir_vec2(&b, nir_iand_imm(&b, lid, 3),
+                                            nir_ushr_imm(&b, lid, 2));
+   nir_def *coord4 = nir_pad_vector_imm_int(&b, coord, 0, 4);
+
+   nir_deref_instr *samp = make_img_deref(&b, 0, dim, false);
+   nir_deref_instr *img = make_img_deref(&b, 1, dim, true);
+
+   nir_tex_instr *txf = nir_tex_instr_create(b.shader, 2 + !buffer);
+   txf->op = nir_texop_txf;
+   txf->sampler_dim = dim;
+   txf->dest_type = nir_type_uint32;
+   txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &samp->def);
+   txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   if (!buffer)
+      txf->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+   nir_def_init(&txf->instr, &txf->def, 4, 32);
+   nir_builder_instr_insert(&b, &txf->instr);
+
+   nir_def *ld = nir_image_deref_load(&b, 4, 32, &img->def, coord4,
+                                      nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                      .image_dim = dim,
+                                      .format = PIPE_FORMAT_R32_UINT,
+                                      .dest_type = nir_type_uint32);
+   nir_def *sum = nir_iadd(&b, &txf->def, ld);
+   nir_image_deref_store(&b, &img->def, coord4, nir_imm_int(&b, 0), sum,
+                         nir_imm_int(&b, 0),
+                         .image_dim = dim,
+                         .format = PIPE_FORMAT_R32_UINT,
+                         .src_type = nir_type_uint32);
+   nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, lid, 4), nir_imm_int(&b, 0));
+   nir_store_global_2x32(&b, sum, out, .write_mask = 0xf, .align_mul = 16);
+
+   pco_binding_data bindings[2] = {
+      { .range = { .count = 1, .stride = 1 } },
+      { .range = { .count = 1, .stride = 1 } },
+   };
+   pco_data data = {
+      .common = {
+         .robust_buffer_access = true,
+         .null_descriptor = true,
+      },
+   };
+   data.common.desc_sets[0] = (pco_descriptor_set_data){
+      .binding_count = 2,
+      .bindings = bindings,
+      .used = true,
+      .in_memory = true,
+      .range = { .count = 2 },
+   };
+
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+
+   /* txf, imageLoad, and imageStore must each be guarded. */
+   assert(count_ifs(b.shader) >= 3);
+   if (buffer) {
+      /* nir_opt_algebraic folds !uge(coord, count) into ult(coord, count). */
+      assert(shader_has_op(b.shader, nir_op_ult) ||
+             shader_has_op(b.shader, nir_op_uge));
+      /* Clamping (umin) must not replace the OOB zero/drop guard. */
+      assert(!shader_has_op(b.shader, nir_op_umin));
+   } else {
+      assert(shader_has_op(b.shader, nir_op_ior));
+      assert(shader_has_op(b.shader, nir_op_ieq) ||
+             shader_has_op(b.shader, nir_op_ine));
+   }
+
+   pco_postprocess_nir(ctx, b.shader, &data);
+   data.cs.workgroup_size[0] = 64;
+   data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+   pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   assert(sh);
+   pco_process_ir(ctx, sh);
+   pco_encode_ir(ctx, sh);
+   assert(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK);
+   ralloc_free(b.shader);
+}
+
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx)
@@ -126,4 +255,6 @@ void test_volcanic_robust_ubo(pco_ctx *ctx)
    test_ubo(ctx, 0, true, 4, 4);
    test_ubo(ctx, UINT32_MAX - 3, false, 4, 4);
    test_ubo(ctx, 1020, false, 4, 4);
+   test_volcanic_texel_and_null_guards(ctx, true);
+   test_volcanic_texel_and_null_guards(ctx, false);
 }

@@ -81,13 +81,90 @@ static nir_def *get_is_null(nir_builder *b,
    return NULL;
 }
 
+/* Run after non-uniform and Vulkan lowering so the check and the access
+ * use the same descriptor array element. Guard the original operation,
+ * including atomics, before buffer coordinates become a padded 2D lookup.
+ */
+static nir_def *volcanic_invalid_access(nir_builder *b,
+                                        nir_instr *instr,
+                                        pco_nir_lower_null_descriptor_options options)
+{
+   unsigned set, binding;
+   nir_def *elem, *coord = NULL;
+   bool buffer;
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      elem = nir_get_tex_src(tex, nir_tex_src_backend1);
+      if (!elem)
+         return NULL;
+
+      pco_unpack_desc(tex->texture_index, &set, &binding);
+      buffer = tex->sampler_dim == GLSL_SAMPLER_DIM_BUF;
+      if (buffer)
+         coord = nir_get_tex_src(tex, nir_tex_src_coord);
+   } else if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_image_deref_load:
+      case nir_intrinsic_image_deref_store:
+      case nir_intrinsic_image_deref_atomic:
+      case nir_intrinsic_image_deref_atomic_swap:
+         coord = intr->src[1].ssa;
+         break;
+      case nir_intrinsic_image_deref_size:
+         break;
+      default:
+         return NULL;
+      }
+
+      buffer = nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF;
+      nir_def *index = intr->src[0].ssa;
+      set = nir_scalar_as_uint(nir_scalar_resolved(index, 0));
+      binding = nir_scalar_as_uint(nir_scalar_resolved(index, 1));
+      elem = nir_channel(b, index, 2);
+   } else {
+      return NULL;
+   }
+
+   if (buffer) {
+      /* A null view has zero elements. Size queries already return this
+       * count directly. Unsigned comparison also rejects negative indices.
+       */
+      if (!coord)
+         return NULL;
+      nir_def *meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
+                                            .desc_set = set, .binding = binding);
+      nir_def *count = nir_channel(b, meta, PCO_IMAGE_META_BUFFER_ELEMS);
+      if (options & pco_nir_lower_volcanic_robust_texel_buffers)
+         return nir_uge(b, nir_channel(b, coord, 0), count);
+      return nir_ieq_imm(b, count, 0);
+   }
+
+   if (!(options & pco_nir_lower_volcanic_null_images))
+      return NULL;
+
+   /* Test IMAGE_WORD1 (contains the address), not the heap index or
+    * packing metadata, which can be nonzero even for a null image.
+    */
+   nir_def *state = nir_load_tex_state_pco(b, 4, elem,
+                                           .desc_set = set, .binding = binding);
+   return nir_ieq_imm(b, nir_ior(b, nir_channel(b, state, 2),
+                                 nir_channel(b, state, 3)), 0);
+}
+
 static bool lower(nir_builder *b, nir_instr *instr, void *data)
 {
    pco_nir_lower_null_descriptor_options *options = data;
    b->cursor = nir_before_instr(instr);
 
-   nir_def *def;
-   nir_def *is_null = get_is_null(b, instr, &def, *options);
+   nir_def *def, *is_null;
+   if (*options & (pco_nir_lower_volcanic_null_images |
+                   pco_nir_lower_volcanic_robust_texel_buffers)) {
+      is_null = volcanic_invalid_access(b, instr, *options);
+      def = nir_instr_def(instr);
+   } else {
+      is_null = get_is_null(b, instr, &def, *options);
+   }
 
    if (!is_null)
       return false;

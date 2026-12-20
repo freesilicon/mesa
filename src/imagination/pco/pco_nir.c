@@ -3463,7 +3463,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                shmem_multislot_slot_cs);
    }
 
-   if (data->common.null_descriptor) {
+   if (!is_volcanic && data->common.null_descriptor) {
       NIR_PASS(_,
                nir,
                pco_nir_lower_null_descriptors,
@@ -3484,6 +3484,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
    if (is_volcanic) {
+      pco_nir_lower_null_descriptor_options guards = 0;
+      if (data->common.null_descriptor)
+         guards |= pco_nir_lower_volcanic_null_images;
+      if (data->common.robust_buffer_access)
+         guards |= pco_nir_lower_volcanic_robust_texel_buffers;
+      if (guards)
+         NIR_PASS(_, nir, pco_nir_lower_null_descriptors, guards);
+
       /* Fold the zero byte displacement from load_vulkan_descriptor before
        * distinguishing constant and indexed inline loads.
        */
