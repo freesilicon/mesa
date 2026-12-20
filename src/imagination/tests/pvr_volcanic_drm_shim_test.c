@@ -5540,6 +5540,76 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
       p_vkDestroyRenderPass(device, rp_dc_store, NULL);
    }
 
+   /* Compressed D24S8 needs whole ZLS blocks but a pixel-exact clear.
+    * Model the binding for command recording only; never submit it.
+    */
+   {
+      struct pvr_image *image = pvr_image_from_handle(ds_img.image);
+      const struct pvr_volcanic_fbcdc_image saved = image->fbcdc;
+      image->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+      image->fbcdc.encoded_addr = PVR_DEV_ADDR(UINT64_C(0x800010000000));
+      const VkRect2D partial = { { 13, 7 }, { 84, 66 } };
+      const VkRect2D aligned = { { 8, 0 }, { 96, 80 } };
+      const struct {
+         bool compressed, aligned, depth, stencil;
+      } cases[] = {
+         { true, false, true, false },
+         { true, false, false, true },
+         { true, false, true, true },
+         { true, true, true, true },
+         { false, false, true, true },
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+         const bool fallback = cases[i].compressed && !cases[i].aligned;
+         image->fbcdc.bound = cases[i].compressed;
+         const VkRenderingAttachmentInfo depth = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ds_view,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = cases[i].depth ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                     : VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue.depthStencil = { 0.75f, 191 },
+         };
+         VkRenderingAttachmentInfo stencil = depth;
+         stencil.loadOp = cases[i].stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                           : VK_ATTACHMENT_LOAD_OP_LOAD;
+         const VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = cases[i].aligned ? aligned : partial,
+            .layerCount = 1,
+            .pDepthAttachment = &depth,
+            .pStencilAttachment = &stencil,
+         };
+         VkCommandBuffer cb;
+         assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         }) == VK_SUCCESS);
+         p_vkCmdBeginRendering(cb, &info);
+         p_vkCmdEndRendering(cb);
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         const struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+         const struct pvr_volcanic_sub_cmd *sub =
+            list_first_entry(&cmd->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+         assert(sub->draw_count == (fallback ? 1U : 0U));
+         assert(sub->depth_clear == !fallback && sub->stencil_clear == !fallback);
+         assert(sub->any_draw_writes_depth == (fallback && cases[i].depth));
+         assert(sub->any_draw_writes_stencil == (fallback && cases[i].stencil));
+         assert_zls_sub_cmd(sub, &(struct zls_elision_expect){
+            fallback, true, fallback, true, true, true,
+         });
+         const struct VOLCANIC_CR_ZLS_WORD1 bounds =
+            pvr_csb_unpack(&sub->zls_words[1], CR_ZLS_WORD1);
+         const VkRect2D expected = fallback ? aligned : info.renderArea;
+         assert(bounds.min_x == expected.offset.x && bounds.min_y == expected.offset.y);
+         assert(bounds.max_x_m1 + 1 == expected.offset.x + expected.extent.width);
+         assert(bounds.max_y_m1 + 1 == expected.offset.y + expected.extent.height);
+         p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
+      }
+      image->fbcdc = saved;
+   }
+
    p_vkDestroyPipeline(device, pipe_color_only, NULL);
    p_vkDestroyPipeline(device, pipe_z_read, NULL);
    p_vkDestroyPipeline(device, pipe_z_write, NULL);
