@@ -26,6 +26,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_queue.h"
 #include "pvr_rt_dataset.h"
+#include "pvr_sampler.h"
 #include "pvr_winsys.h"
 #include "pco/pco_volcanic_isa.h"
 #include "volcanic/pvr_volcanic_private.h"
@@ -6301,6 +6302,34 @@ static int run_shim_test_cache(enum fence_mode mode,
    };
    res = p_vkCreateSampler(device, &smp_ci, NULL, &sampler);
    assert(res == VK_SUCCESS);
+
+   /* DADJUST is biased fixed point, not a two's complement field. */
+   static const struct {
+      float bias;
+      uint32_t encoded;
+   } bias_cases[] = {
+      { -16.0f, 0U },
+      { -1.25f, 4095U - 320U },
+      { 0.0f, 4095U },
+      { 0.5f, 4095U + 128U },
+      { 16.0f, 8191U },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(bias_cases); i++) {
+      VkSamplerCreateInfo ci = smp_ci;
+      ci.mipLodBias = bias_cases[i].bias;
+      ci.maxLod = VK_LOD_CLAMP_NONE;
+      VkSampler biased;
+      assert(p_vkCreateSampler(device, &ci, NULL, &biased) == VK_SUCCESS);
+      const struct pvr_sampler_descriptor *desc =
+         &pvr_sampler_from_handle(biased)->descriptor;
+      const struct VOLCANIC_TEXSTATE_SAMPLER_WORD0 word =
+         pvr_csb_unpack(&desc->words[0], TEXSTATE_SAMPLER_WORD0);
+      const struct VOLCANIC_TEXSTATE_SAMPLER_WORD0 gather =
+         pvr_csb_unpack(&desc->gather_words[0], TEXSTATE_SAMPLER_WORD0);
+      assert(word.dadjust == bias_cases[i].encoded);
+      assert(gather.dadjust == word.dadjust);
+      p_vkDestroySampler(device, biased, NULL);
+   }
 
    /* Descriptors & pipeline layout. */
    const VkDescriptorSetLayoutBinding dsl_binding = {
