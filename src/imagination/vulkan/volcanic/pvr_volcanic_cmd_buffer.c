@@ -1340,7 +1340,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    uint32_t width,
    uint32_t height);
 
-static void pvr_volcanic_setup_sub_cmd_zls(
+static VkImageAspectFlags pvr_volcanic_setup_sub_cmd_zls(
    struct pvr_volcanic_sub_cmd *sub_cmd,
    const struct pvr_image_view *ds_view);
 
@@ -2472,10 +2472,25 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    const enum pvr_volcanic_cdm_fence_mode mode = device->volcanic.cdm_fence_mode;
    struct pvr_volcanic_sub_cmd *sub_cmd = cmd_buffer->current_sub_cmd;
 
-   /* Storage descriptors can change after recording. Track explicit CDM
-    * releases by the barrier resource rather than snapshotting descriptors.
-    */
    if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE && pDependencyInfo) {
+      /* Remember the dependency until CmdCopyImage, even if another
+       * dispatch consumes the in-stream fence first.
+       */
+      if (sub_cmd->dispatch_count && !sub_cmd->copy_to_copy_barrier &&
+          PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
+                                cdm_control_stream_format, 5U) == 5U) {
+         const VkPipelineStageFlags2 src =
+            vk_collect_dependency_info_src_stages(pDependencyInfo);
+         const VkPipelineStageFlags2 dst =
+            vk_collect_dependency_info_dst_stages(pDependencyInfo);
+         sub_cmd->copy_to_copy_barrier =
+            (vk_expand_src_stage_flags2(src) & VK_PIPELINE_STAGE_2_COPY_BIT) &&
+            (vk_expand_dst_stage_flags2(dst) & VK_PIPELINE_STAGE_2_COPY_BIT);
+      }
+
+      /* Storage descriptors can change after recording. Track explicit CDM
+       * releases by the barrier resource rather than snapshotting descriptors.
+       */
       const VkAccessFlags2 writes = VK_ACCESS_2_SHADER_WRITE_BIT |
                                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
                                     VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -5441,6 +5456,16 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_image, src_img, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(pvr_image, dst_img, pCopyImageInfo->dstImage);
    struct pvr_device *device = cmd_buffer->device;
+
+   /* On CSF5 a CDM fence can leave a subregion copy mixed with stale
+    * upload data. Start a fresh kick for the dependent image copy, not
+    * for every transfer barrier or for each region in the command.
+    */
+   const struct pvr_volcanic_sub_cmd *sub = cmd_buffer->current_sub_cmd;
+   if (sub && sub->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+       sub->copy_to_copy_barrier &&
+       pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS)
+      return;
 
    const bool gpu_base_ok =
       pvr_volcanic_gpu_transfer_enabled(device) && src_img && dst_img &&
@@ -9565,7 +9590,8 @@ pvr_volcanic_ds_zls_format(VkFormat format, uint32_t *zformat_out)
    }
 }
 
-static void
+/* Return the load-op aspects that need a scissored clear at render start. */
+static VkImageAspectFlags
 pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
                                const struct pvr_image_view *ds_view)
 {
@@ -9583,16 +9609,47 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    sub_cmd->sls_stride = 0U;
 
    if (!ds_view)
-      return;
+      return 0;
 
    const struct pvr_image *ds_img = pvr_image_view_get_image(ds_view);
    if (!ds_img || !ds_img->dev_addr.addr)
-      return;
+      return 0;
 
    const VkFormat ds_fmt = ds_view->vk.format;
    uint32_t zformat = 0U;
    if (!pvr_volcanic_ds_zls_format(ds_fmt, &zformat))
-      return;
+      return 0;
+
+   const VkExtent3D extent = ds_view->vk.extent;
+   const VkRect2D area = sub_cmd->render_area;
+   int64_t x0 = MAX2(area.offset.x, 0);
+   int64_t y0 = MAX2(area.offset.y, 0);
+   int64_t x1 = MIN2(extent.width, (int64_t)area.offset.x + area.extent.width);
+   int64_t y1 = MIN2(extent.height, (int64_t)area.offset.y + area.extent.height);
+   if (x1 <= x0 || y1 <= y0)
+      return 0;
+
+   /* Compressed D24S8 ZLS operates on whole 8x8 blocks. Load the
+    * intersecting blocks, including both packed aspects, so stores preserve
+    * pixels outside the render area. Only the clear draw uses the exact rect.
+    */
+   VkImageAspectFlags clear = 0;
+   if (ds_fmt == VK_FORMAT_D24_UNORM_S8_UINT && ds_img->fbcdc.bound &&
+       ds_img->fbcdc.tile_shape == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8 &&
+       ((x0 | y0 | x1 | y1) & 7U)) {
+      x0 &= ~7;
+      y0 &= ~7;
+      x1 = MIN2(ALIGN_POT(x1, 8), extent.width);
+      y1 = MIN2(ALIGN_POT(y1, 8), extent.height);
+      if (sub_cmd->depth_clear)
+         clear |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (sub_cmd->stencil_clear)
+         clear |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      sub_cmd->depth_clear = sub_cmd->stencil_clear = false;
+      sub_cmd->depth_dont_care = sub_cmd->stencil_dont_care = false;
+      sub_cmd->depth_load = sub_cmd->has_depth_buffer;
+      sub_cmd->stencil_load = sub_cmd->has_stencil_buffer;
+   }
 
    const bool packed_ds =
       vk_format_has_depth(ds_fmt) && vk_format_has_stencil(ds_fmt);
@@ -9618,18 +9675,7 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    }
 
    if (!(zloaden || zstoreen || sloaden || sstoreen))
-      return;
-
-   const VkExtent3D extent = ds_view->vk.extent;
-   const VkRect2D area = sub_cmd->render_area;
-   const int64_t x0 = MAX2(area.offset.x, 0);
-   const int64_t y0 = MAX2(area.offset.y, 0);
-   const int64_t x1 =
-      MIN2((int64_t)extent.width, (int64_t)area.offset.x + area.extent.width);
-   const int64_t y1 =
-      MIN2((int64_t)extent.height, (int64_t)area.offset.y + area.extent.height);
-   if (x1 <= x0 || y1 <= y0)
-      return;
+      return clear;
 
    const VkImageSubresource ds_res = {
       .aspectMask = ds_view->vk.aspects,
@@ -9691,7 +9737,12 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
       sub_cmd->isp_stencil_load_store_base = ds_addr;
       sub_cmd->sls_stride = (uint32_t)ds_layout.arrayPitch;
    }
+   return clear;
 }
+
+static void clear_partial_ds(struct pvr_volcanic_cmd_buffer *cmd,
+                             struct pvr_volcanic_sub_cmd *sub,
+                             VkImageAspectFlags aspects);
 
 static void
 pvr_volcanic_finalize_sub_cmd_zls(const struct pvr_device *device,
@@ -9891,11 +9942,13 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
    if (sub->depth_store || sub->stencil_store)
       pvr_volcanic_sub_cmd_mark_external_write(sub, ds_view);
    cmd->ds_view = ds_view;
-   pvr_volcanic_setup_sub_cmd_zls(sub, ds_view);
+   const VkImageAspectFlags clear = pvr_volcanic_setup_sub_cmd_zls(sub, ds_view);
    if (fb->rt_dataset)
       p_atomic_inc(&fb->rt_dataset->ref_count);
    pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, fb->rt_dataset, color_views,
                                           fb->width, fb->height);
+   if (clear)
+      clear_partial_ds(cmd, sub, clear);
 }
 
 static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
@@ -10157,7 +10210,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       cmd_buffer->dyn_depth_store = sub_cmd->depth_store;
       cmd_buffer->dyn_stencil_store = sub_cmd->stencil_store;
       cmd_buffer->ds_view = ds_iview;
-      pvr_volcanic_setup_sub_cmd_zls(sub_cmd, ds_iview);
+      const VkImageAspectFlags clear =
+         pvr_volcanic_setup_sub_cmd_zls(sub_cmd, ds_iview);
 
       const struct pvr_image_view *color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS] = { NULL };
       const struct pvr_image_view *first_color_iview = NULL;
@@ -10207,6 +10261,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                              color_views,
                                              w,
                                              h);
+      if (clear)
+         clear_partial_ds(cmd_buffer, sub_cmd, clear);
    }
 }
 
@@ -13057,6 +13113,18 @@ static void clear_view(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       sub_cmd->ppp_state_count++;
       sub_cmd->draw_count++;
    }
+}
+
+static void clear_partial_ds(struct pvr_volcanic_cmd_buffer *cmd,
+                             struct pvr_volcanic_sub_cmd *sub,
+                             VkImageAspectFlags aspects)
+{
+   const VkClearAttachment attachment = {
+      .aspectMask = aspects,
+      .clearValue.depthStencil = sub->ds_clear_value,
+   };
+   const VkClearRect rect = { .rect = sub->render_area, .layerCount = 1 };
+   clear_view(cmd, sub, 1, &attachment, 1, &rect);
 }
 
 void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,

@@ -3431,6 +3431,58 @@ static void check_async_gpu_transfer_and_pipelining(
           clr_px[2] == 3.25f && clr_px[3] == 4.0f);
    p_vkUnmapMemory(device, buf_mem);
 
+   /* A copy dependency on CSF5 must separate an earlier CDM upload from
+    * CmdCopyImage, without splitting independent copies in the new kick.
+    */
+   for (unsigned global = 0; global < 2; global++) {
+      VkCommandBuffer cb;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+      p_vkCmdCopyBufferToImage(cb, buf, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                               1, &b2i_3d);
+      struct pvr_volcanic_sub_cmd *upload = cmd->current_sub_cmd;
+      assert(upload && upload->type == PVR_SUB_CMD_TYPE_COMPUTE);
+      if (global) {
+         const VkMemoryBarrier barrier = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+         };
+         p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                                1, &barrier, 0, NULL, 0, NULL);
+      } else {
+         const VkImageMemoryBarrier barrier = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = img_a.image,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2 },
+         };
+         p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                0, NULL, 0, NULL, 1, &barrier);
+      }
+      assert(cmd->current_sub_cmd == upload);
+      VkImageCopy copy = i2i;
+      copy.srcSubresource.layerCount = copy.dstSubresource.layerCount = 1;
+      p_vkCmdCopyImage(cb, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                       img_b.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+      struct pvr_volcanic_sub_cmd *next = cmd->current_sub_cmd;
+      assert(next && next->type == PVR_SUB_CMD_TYPE_COMPUTE && next != upload);
+      copy.srcSubresource.baseArrayLayer = copy.dstSubresource.baseArrayLayer = 1;
+      p_vkCmdCopyImage(cb, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                       img_b.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+      assert(cmd->current_sub_cmd == next);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
+   }
+
    /* Simulate the winsys flags of an AHB import and a dma-buf export.
     * Reading the import must not force completion. Writing either must,
     * even when a later internal copy shares the CDM kick.
@@ -5770,6 +5822,76 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
 
       p_vkDestroyFramebuffer(device, fb_dc_store, NULL);
       p_vkDestroyRenderPass(device, rp_dc_store, NULL);
+   }
+
+   /* Compressed D24S8 needs whole ZLS blocks but a pixel-exact clear.
+    * Model the binding for command recording only; never submit it.
+    */
+   {
+      struct pvr_image *image = pvr_image_from_handle(ds_img.image);
+      const struct pvr_volcanic_fbcdc_image saved = image->fbcdc;
+      image->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+      image->fbcdc.encoded_addr = PVR_DEV_ADDR(UINT64_C(0x800010000000));
+      const VkRect2D partial = { { 13, 7 }, { 84, 66 } };
+      const VkRect2D aligned = { { 8, 0 }, { 96, 80 } };
+      const struct {
+         bool compressed, aligned, depth, stencil;
+      } cases[] = {
+         { true, false, true, false },
+         { true, false, false, true },
+         { true, false, true, true },
+         { true, true, true, true },
+         { false, false, true, true },
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+         const bool fallback = cases[i].compressed && !cases[i].aligned;
+         image->fbcdc.bound = cases[i].compressed;
+         const VkRenderingAttachmentInfo depth = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ds_view,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = cases[i].depth ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                     : VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue.depthStencil = { 0.75f, 191 },
+         };
+         VkRenderingAttachmentInfo stencil = depth;
+         stencil.loadOp = cases[i].stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                           : VK_ATTACHMENT_LOAD_OP_LOAD;
+         const VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = cases[i].aligned ? aligned : partial,
+            .layerCount = 1,
+            .pDepthAttachment = &depth,
+            .pStencilAttachment = &stencil,
+         };
+         VkCommandBuffer cb;
+         assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         }) == VK_SUCCESS);
+         p_vkCmdBeginRendering(cb, &info);
+         p_vkCmdEndRendering(cb);
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         const struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+         const struct pvr_volcanic_sub_cmd *sub =
+            list_first_entry(&cmd->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+         assert(sub->draw_count == (fallback ? 1U : 0U));
+         assert(sub->depth_clear == !fallback && sub->stencil_clear == !fallback);
+         assert(sub->any_draw_writes_depth == (fallback && cases[i].depth));
+         assert(sub->any_draw_writes_stencil == (fallback && cases[i].stencil));
+         assert_zls_sub_cmd(sub, &(struct zls_elision_expect){
+            fallback, true, fallback, true, true, true,
+         });
+         const struct VOLCANIC_CR_ZLS_WORD1 bounds =
+            pvr_csb_unpack(&sub->zls_words[1], CR_ZLS_WORD1);
+         const VkRect2D expected = fallback ? aligned : info.renderArea;
+         assert(bounds.min_x == expected.offset.x && bounds.min_y == expected.offset.y);
+         assert(bounds.max_x_m1 + 1 == expected.offset.x + expected.extent.width);
+         assert(bounds.max_y_m1 + 1 == expected.offset.y + expected.extent.height);
+         p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
+      }
+      image->fbcdc = saved;
    }
 
    p_vkDestroyPipeline(device, pipe_color_only, NULL);
