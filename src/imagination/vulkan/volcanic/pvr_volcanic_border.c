@@ -227,7 +227,7 @@ static void pvr_volcanic_border_pack_single(
 }
 
 /* The enhanced TPU reads A for scalar formats, AR for pairs and RGA for
- * packed RGB. Keep alternate encodings at fixed offsets from each logical
+ * triples. Keep alternate encodings at fixed offsets from each logical
  * slot so a formatless sampler can be shared by differently sized views.
  */
 enum border_bank {
@@ -250,6 +250,19 @@ static_assert(BORDER_BANK_COUNT == PCO_VOLCANIC_SAMPLER_BANK_COUNT,
 unsigned pvr_volcanic_border_bank(VkFormat format)
 {
    switch (format) {
+   case VK_FORMAT_R8_UINT:
+   case VK_FORMAT_R8_SINT:
+   case VK_FORMAT_R8G8_UINT:
+   case VK_FORMAT_R8G8_SINT:
+   case VK_FORMAT_R16_UINT:
+   case VK_FORMAT_R16_SINT:
+   case VK_FORMAT_R16G16_UINT:
+   case VK_FORMAT_R16G16_SINT:
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32_SINT:
+   case VK_FORMAT_S8_UINT:
    case VK_FORMAT_R8_UNORM:
    case VK_FORMAT_R8_SNORM:
    case VK_FORMAT_R8G8_UNORM:
@@ -268,6 +281,11 @@ unsigned pvr_volcanic_border_bank(VkFormat format)
    case VK_FORMAT_D24_UNORM_S8_UINT:
    case VK_FORMAT_D32_SFLOAT_S8_UINT:
       return BORDER_AR;
+   case VK_FORMAT_R8G8B8_UINT:
+   case VK_FORMAT_R16G16B16_UINT:
+   case VK_FORMAT_R16G16B16_SINT:
+   case VK_FORMAT_R32G32B32_UINT:
+   case VK_FORMAT_R32G32B32_SINT:
    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
    case VK_FORMAT_B5G6R5_UNORM_PACK16:
@@ -290,11 +308,14 @@ uint32_t pvr_volcanic_border_index(const struct pvr_sampler *sampler,
       return index;
 
    /* For formats without alpha the image swizzle supplies one. */
-   if (index == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK)
-      return bank == BORDER_BGRA ? index : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+   if (bank == BORDER_AR || bank == BORDER_RGA) {
+      if (index == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK)
+         return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+      if (index == VK_BORDER_COLOR_INT_OPAQUE_BLACK)
+         return VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+   }
 
    if (index < PVR_VOLCANIC_BORDER_BUILTIN_COUNT ||
-       sampler->vk.border_color != VK_BORDER_COLOR_FLOAT_CUSTOM_EXT ||
        sampler->vk.format != VK_FORMAT_UNDEFINED)
       return index;
 
@@ -328,7 +349,7 @@ static void pvr_volcanic_border_fill_entry(
       entries[BORDER_BGRA].ui[2] = color->ui[0];
 
       /* Typed samplers also work without a combined descriptor. */
-      if (!is_int && vk_format != VK_FORMAT_UNDEFINED)
+      if (vk_format != VK_FORMAT_UNDEFINED)
          entries[BORDER_RGBA] = entries[pvr_volcanic_border_bank(vk_format)];
 
       for (unsigned i = 0; i < BORDER_BANK_COUNT; i++) {

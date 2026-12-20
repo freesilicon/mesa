@@ -284,12 +284,17 @@ pvr_volcanic_hash_pipeline_layout(struct mesa_blake3 *ctx,
       for (uint32_t b = 0U; b < set_layout->binding_count; b++) {
          const struct pvr_descriptor_set_layout_binding *lb =
             &set_layout->bindings[b];
-         uint32_t lb_meta[5] = {
+         /* Shaders also embed texture heap slots. The descriptor buffer
+          * stride alone does not distinguish banked sampler layouts.
+          */
+         uint32_t lb_meta[] = {
             (uint32_t)lb->type,
             lb->offset,
             lb->stride,
             lb->descriptor_count,
             lb->dynamic_buffer_idx,
+            lb->tex_state_offset,
+            lb->tex_state_stride,
          };
          _mesa_blake3_update(ctx, lb_meta, sizeof(lb_meta));
       }

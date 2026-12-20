@@ -200,6 +200,8 @@ struct pvr_volcanic_sampler_states {
    uint64_t normal[PCO_VOLCANIC_SAMPLER_BANK_COUNT][2];
    uint64_t gather[PCO_VOLCANIC_SAMPLER_BANK_COUNT][2];
 };
+static_assert(sizeof(struct pvr_volcanic_sampler_states) == 128,
+              "Volcanic samplers require four normal and four gather slots.");
 
 struct pvr_sampler_descriptor {
    uint64_t words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];

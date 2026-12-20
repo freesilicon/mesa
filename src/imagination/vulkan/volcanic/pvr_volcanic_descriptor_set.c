@@ -165,7 +165,8 @@ static void pvr_volcanic_write_sampler(
    /* Select the encoding for this pair, not for the shared sampler. */
    if (format != VK_FORMAT_UNDEFINED && sampler &&
        (sampler->border_color_table_index == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK ||
-        sampler->vk.border_color == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT)) {
+        sampler->border_color_table_index == VK_BORDER_COLOR_INT_OPAQUE_BLACK ||
+        vk_border_color_is_custom(sampler->vk.border_color))) {
       const uint32_t index =
          pvr_volcanic_border_index(sampler, pvr_volcanic_border_bank(format));
       if (index != sampler->border_color_table_index) {
