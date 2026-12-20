@@ -210,6 +210,11 @@ enum pco_image_meta {
    PCO_IMAGE_META_PCK_INFO,
 
    PCO_IMAGE_META_COUNT,
+
+   /* Volcanic storage images use the high dword of IMAGE_WORD2 in the
+    * shader-visible copy. Texel buffers use that slot for their size.
+    */
+   PCO_VOLCANIC_IMAGE_META_LAYER_SIZE = PCO_IMAGE_META_BUFFER_ELEMS,
 };
 
 /** PCO sampler descriptor metadata. */

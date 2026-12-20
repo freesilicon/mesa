@@ -3039,6 +3039,44 @@ static bool volcanic_lower_blend_dst(nir_builder *b,
    return true;
 }
 
+/* nir_lower_helper_writes handles global addresses but not the split
+ * addresses used for physical storage buffers. Guard these before packing
+ * the address and operands into PCO atomics, including after demote.
+ */
+static bool volcanic_guard_global_write(nir_builder *b,
+                                        nir_intrinsic_instr *intr,
+                                        UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_global_2x32:
+   case nir_intrinsic_global_atomic_2x32:
+   case nir_intrinsic_global_atomic_swap_2x32:
+      break;
+   default:
+      return false;
+   }
+
+   if (nir_intrinsic_access(intr) & ACCESS_INCLUDE_HELPERS)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_push_if(b, nir_inot(b, nir_is_helper_invocation(b, 1)));
+   nir_instr *write = nir_instr_clone(b->shader, &intr->instr);
+   nir_builder_instr_insert(b, write);
+   nir_pop_if(b, NULL);
+
+   nir_def *result = nir_instr_def(write);
+   if (result && !nir_def_is_unused(&intr->def)) {
+      /* Helper invocations have an undefined atomic return value. */
+      nir_def *undef = nir_undef(b, result->num_components, result->bit_size);
+      nir_def_replace(&intr->def, nir_if_phi(b, result, undef));
+   } else {
+      nir_instr_remove(&intr->instr);
+   }
+
+   return true;
+}
+
 static void volcanic_blend_precision(nir_lower_blend_options *opts)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(opts->rt); ++i) {
@@ -3410,8 +3448,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, nir_opt_constant_folding);
 
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && !internal)
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !internal) {
       NIR_PASS(_, nir, nir_lower_helper_writes, true);
+      if (is_volcanic)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                  volcanic_guard_global_write, nir_metadata_none, NULL);
+   }
 
    /* Internal shaders will be using invalid32 types at this stage. */
    if (!internal)

@@ -2954,7 +2954,17 @@ static bool pvr_volcanic_upload_static_desc(
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
       uint32_t img_idx = 0U;
-      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, src, 32U, 0U,
+      const void *tex_src = src;
+      struct pvr_image_descriptor storage;
+      if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+         /* The shader copy carries the byte pitch in IMAGE_WORD2.hi.
+          * Storage images have no CSC coefficients in the TPU copy.
+          */
+         memcpy(&storage, src, sizeof(storage));
+         storage.meta[PCO_VOLCANIC_IMAGE_META_LAYER_SIZE] = 0;
+         tex_src = &storage;
+      }
+      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, tex_src, 32U, 0U,
                                                 &img_idx))
          return false;
       if (words_fit && dst_dw + 8U <= total_sh_dw) {

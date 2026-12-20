@@ -9835,13 +9835,14 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
       VkImage img;
       VkDeviceMemory mem;
       VkImageView view;
-   } imgs[4] = {
+   } imgs[5] = {
       { 0U, VK_FORMAT_R16G16B16A16_SFLOAT, 1U,
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_VIEW_TYPE_2D },
       { 0U, VK_FORMAT_R32_UINT, 1U, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_VIEW_TYPE_2D },
       { 0U, VK_FORMAT_R16G16B16A16_SFLOAT, 2U, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY },
       { VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_FORMAT_R16G16B16A16_SFLOAT, 6U,
         VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY },
+      { 0U, VK_FORMAT_R32_UINT, 3U, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY },
    };
    for (unsigned i = 0U; i < ARRAY_SIZE(imgs); i++) {
       const VkImageCreateInfo ici = {
@@ -10133,7 +10134,7 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
             v = imgs[3].view;
          dii[i] = (VkDescriptorImageInfo){ .imageView = v, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
       }
-      dii[10] = (VkDescriptorImageInfo){ .imageView = imgs[0].view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+      dii[10] = (VkDescriptorImageInfo){ .imageView = imgs[4].view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
 
       VkWriteDescriptorSet writes[16];
       for (uint32_t i = 0U; i < 16U; i++) {
@@ -10152,6 +10153,24 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
             writes[i].pImageInfo = &dii[i - 4U];
       }
       p_vkUpdateDescriptorSets(device, ARRAY_SIZE(writes), writes, 0U, NULL);
+
+      /* Array atomics need the layer pitch in the shader copy only. */
+      const struct pvr_descriptor_set *set = pvr_descriptor_set_from_handle(ds);
+      const struct pvr_descriptor_set_layout_binding *storage = &set->layout->bindings[14];
+      const struct pvr_image_descriptor *desc =
+         (const void *)((const uint8_t *)set->mapping + storage->offset);
+      const struct pvr_image *image = pvr_image_from_handle(imgs[4].img);
+      assert(image->planes[0].layer_size > 0);
+      assert(desc->meta[PCO_VOLCANIC_IMAGE_META_LAYER_SIZE] == image->planes[0].layer_size);
+      assert(set->tex_state_mapping && storage->tex_state_offset != ~0U);
+      const struct pvr_image_descriptor *tex =
+         (const void *)((const uint8_t *)set->tex_state_mapping + storage->tex_state_offset);
+      assert(tex->meta[PCO_VOLCANIC_IMAGE_META_LAYER_SIZE] == 0);
+
+      /* Restore the 2D binding used by the dispatch. */
+      dii[10].imageView = imgs[0].view;
+      p_vkUpdateDescriptorSets(device, 1, &writes[14], 0, NULL);
+      assert(desc->meta[PCO_VOLCANIC_IMAGE_META_LAYER_SIZE] == 0);
 
       uint32_t pc_data[32] = { 0 };
       assert(p_vkBeginCommandBuffer(cmd, &cbbi) == VK_SUCCESS);

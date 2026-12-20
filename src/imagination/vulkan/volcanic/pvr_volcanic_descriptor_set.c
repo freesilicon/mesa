@@ -262,6 +262,16 @@ static void pvr_volcanic_write_image(
       } else if (binding->stride >= sizeof(iview->image_state[0])) {
          memcpy(dst, &iview->image_state[state_type],
                 sizeof(iview->image_state[0]));
+         if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+             iview->vk.layer_count > 1) {
+            /* DMA atomics need the physical pitch including mip tails and
+             * layer padding. Keep the separate TPU descriptor pristine.
+             */
+            const struct pvr_image *image = pvr_image_view_get_image(iview);
+            struct pvr_image_descriptor *desc = (void *)dst;
+            desc->meta[PCO_VOLCANIC_IMAGE_META_LAYER_SIZE] =
+               image->planes[0].layer_size;
+         }
       }
    }
 
