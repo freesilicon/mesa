@@ -511,8 +511,6 @@ static void pvr_volcanic_init_descriptors_for_stages(
          continue;
 
       desc_set_data->in_memory = set_layout->in_memory;
-      desc_set_data->is_push =
-         (set_layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) != 0;
       desc_set_data->binding_count = set_layout->binding_count;
       desc_set_data->bindings =
          rzalloc_array_size(mem_ctx,

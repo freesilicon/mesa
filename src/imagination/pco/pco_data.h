@@ -256,7 +256,6 @@ typedef struct _pco_descriptor_set_data {
 
    bool used; /** Whether the descriptor set is used by the shader. */
    bool in_memory; /** True when descriptors live in GPU memory + tex_state_bo. */
-   bool is_push; /** True for VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR. */
    bool dynamic_access; /** True when any binding in the set is dynamically indexed. */
 } pco_descriptor_set_data;
 
