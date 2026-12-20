@@ -4605,6 +4605,30 @@ static void check_load_tile_clip_cases(
    clip_gp.pMultisampleState = &ms4_ci;
    assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &clip_gp, NULL, &pipe_ms4) == VK_SUCCESS);
 
+   /* CSF5: the primary fragment DOUTU allocates TEMP per pixel. Only a
+    * sample-rate shader needs a separate set for each of the four samples.
+    */
+   VkPipelineMultisampleStateCreateInfo full_rate = ms4_ci;
+   full_rate.sampleShadingEnable = VK_TRUE;
+   full_rate.minSampleShading = 1.0f;
+   clip_gp.pMultisampleState = &full_rate;
+   VkPipeline pipe_full;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &clip_gp, NULL, &pipe_full) == VK_SUCCESS);
+   for (unsigned i = 0; i < 2; i++) {
+      const struct pvr_volcanic_pipeline *pipe =
+         pvr_volcanic_pipeline_from_handle(i ? pipe_full : pipe_ms4);
+      uint64_t src0;
+      memcpy(&src0, pipe->graphics.fs_pds_blob, sizeof(src0));
+      const struct VOLCANIC_PDSINST_DOUT_FIELDS_DOUTU_SRC0 doutu =
+         pvr_csb_unpack(&src0, PDSINST_DOUT_FIELDS_DOUTU_SRC0);
+      const unsigned temps = pipe->graphics.fs_usc_temps;
+      assert(temps > 0 && temps <= 63);
+      assert(doutu.sample_rate == (i ? VOLCANIC_PDSINST_DOUTU_SAMPLE_RATE_FULL
+                                     : VOLCANIC_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE));
+      assert(doutu.temps == DIV_ROUND_UP(temps * (i ? 4 : 1), 2));
+   }
+   p_vkDestroyPipeline(device, pipe_full, NULL);
+
    VkCommandBuffer cb = VK_NULL_HANDLE;
    assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
    struct pvr_volcanic_cmd_buffer *drv_cb = pvr_volcanic_cmd_buffer_from_handle(cb);
@@ -5885,6 +5909,7 @@ static int run_shim_test_cache(enum fence_mode mode,
       },
       .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
          .multiDrawIndirect = VK_TRUE, .drawIndirectFirstInstance = VK_TRUE,
+         .sampleRateShading = VK_TRUE,
       },
       .enabledExtensionCount = ARRAY_SIZE(enabled_extensions), .ppEnabledExtensionNames = enabled_extensions,
       .queueCreateInfoCount = 1,

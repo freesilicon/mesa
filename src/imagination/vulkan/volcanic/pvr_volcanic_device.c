@@ -188,7 +188,7 @@ pvr_volcanic_init_compute_usc_drain_program(struct pvr_device *device)
          device->heaps.usc_heap->base_addr.addr);
       const uint64_t doutu_src0 =
          pvr_volcanic_pack_pds_doutu_src0_for_dev(
-            &device->pdevice->dev_info, usc_exec, 0U, false, false, false);
+            &device->pdevice->dev_info, usc_exec, 0U, false, false);
 
       const uint32_t pds_data[4] = {
          (uint32_t)(doutu_src0 & 0xffffffffU),
@@ -308,7 +308,7 @@ pvr_volcanic_init_compute_usc_drain_program(struct pvr_device *device)
       device->heaps.usc_heap->base_addr.addr);
    const uint64_t doutu_src0 =
       pvr_volcanic_pack_pds_doutu_src0_for_dev(
-         &device->pdevice->dev_info, usc_exec, 0U, false, false, false);
+         &device->pdevice->dev_info, usc_exec, 0U, false, false);
 
    uint64_t doutd_src0 = 0U;
    uint32_t doutd_src1 = 0U;

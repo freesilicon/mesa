@@ -2680,7 +2680,6 @@ static VkResult pvr_volcanic_upload_compute_pds_ex(
             coeff_usc_exec_offset,
             2U,
             false,
-            false,
             false);
       }
    }
@@ -2708,7 +2707,6 @@ static VkResult pvr_volcanic_upload_compute_pds_ex(
       usc_exec_offset,
       pipeline->compute.usc_temps,
       main_doutu_mode,
-      false,
       false);
 
    pvr_volcanic_emit_compute_pds(&pds_info, &pds_prog);
@@ -3717,13 +3715,12 @@ static VkResult pvr_volcanic_upload_fragment_pds(
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    const uint32_t cdm_csf =
       PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U);
-   const uint32_t clamped_samples = MAX2(samples, 1U);
    uint32_t pds_temps = pipeline->graphics.fs_usc_temps;
-   /* On CSF4 with DOUTU_SAMPLE_RATE_FULL, hardware divides the DOUTU_SRC0
-    * temp allocation across per-pixel samples, so pass per-pixel total temps.
+   /* CSF4 and CSF5 encode sample rate differently, but both allocate TEMP
+    * per pixel. Scale the per-invocation count before packing register pairs.
     */
-   if (cdm_csf < 5U && sample_rate && clamped_samples > 1U)
-      pds_temps = MIN2(pds_temps * clamped_samples, 254U);
+   if (cdm_csf <= 5U && sample_rate && samples > 1U)
+      pds_temps = MIN2(pds_temps * samples, 254U);
 
    pvr_volcanic_emit_fragment_pds(dev_info,
                                   usc_exec_offset,

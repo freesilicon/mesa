@@ -477,16 +477,14 @@ void pvr_volcanic_pack_cdm_terminate_kernel(pvr_dev_addr_t pds_data_offset,
 uint64_t pvr_volcanic_pack_pds_doutu_src0(pvr_dev_addr_t usc_exec_offset,
                                           uint32_t usc_temps,
                                           bool mode,
-                                          bool sample_rate,
-                                          bool instance_rate);
+                                          bool sample_rate);
 
 uint64_t pvr_volcanic_pack_pds_doutu_src0_for_dev(
    const struct pvr_device_info *dev_info,
    pvr_dev_addr_t usc_exec_offset,
    uint32_t usc_temps,
    bool mode,
-   bool sample_rate,
-   bool instance_rate);
+   bool sample_rate);
 
 void pvr_volcanic_pack_pds_doutd_dma(uint32_t dest_offset_dwords,
                                      uint32_t bsize_dwords,

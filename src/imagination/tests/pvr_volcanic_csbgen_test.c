@@ -251,9 +251,9 @@ int main(void)
 
    /* 2b. Volcanic PDS DOUTU & DOUTD exact bit-layout round-trip (volcanic/pds.xml). */
    uint64_t doutu = pvr_volcanic_pack_pds_doutu_src0(
-      PVR_DEV_ADDR(UINT64_C(0x12340)), 7U, true, false, true);
-   /* exe_addr >> 2 at [29:0] (NOT Rogue [31:2]!), mode[30]=1, sample_rate[31]=0,
-    * instance_rate[32]=1, temps = DIV_ROUND_UP(7, 2) = 4 at [39:33].
+      PVR_DEV_ADDR(UINT64_C(0x12340)), 7U, true, true);
+   /* exe_addr >> 2 at [29:0] (NOT Rogue [31:2]!), mode[30]=1,
+    * sample_rate[32:31]=FULL, temps = DIV_ROUND_UP(7, 2) = 4 at [39:33].
     */
    assert((doutu & 0x3fffffffULL) == (UINT64_C(0x12340) >> 2));
    assert(((doutu >> 30) & 1ULL) == 1ULL);
@@ -263,7 +263,7 @@ int main(void)
    struct VOLCANIC_PDSINST_DOUT_FIELDS_DOUTU_SRC0 doutu_u =
       pvr_csb_unpack(&doutu, PDSINST_DOUT_FIELDS_DOUTU_SRC0);
    assert(doutu_u.exe_addr.addr == UINT64_C(0x12340));
-   assert(doutu_u.mode && !doutu_u.sample_rate && doutu_u.instance_rate);
+   assert(doutu_u.mode && doutu_u.sample_rate == VOLCANIC_PDSINST_DOUTU_SAMPLE_RATE_FULL);
    assert(doutu_u.temps == 4U);
 
    uint64_t doutd_src0 = 0U;
@@ -303,7 +303,7 @@ int main(void)
     *     DOUTW end=0 local->data[6]=0x80000001, DOUTU cc=1 end=0 (0xf8001002) main_usc, HALT.
     */
    const uint64_t doutu_nobarrier = pvr_volcanic_pack_pds_doutu_src0(
-      PVR_DEV_ADDR(UINT64_C(0x1080)), 6U, false, false, false);
+      PVR_DEV_ADDR(UINT64_C(0x1080)), 6U, false, false);
    assert((doutu_nobarrier & 0x3fffffffULL) == (UINT64_C(0x1080) >> 2));
    assert(((doutu_nobarrier >> 30) & 1ULL) == 0ULL); /* mode=false for non-barrier compute */
    assert(((doutu_nobarrier >> 33) & 0x7fULL) == 3ULL); /* temps=6 -> temps_2reg=3 */
@@ -336,7 +336,7 @@ int main(void)
    assert(cpds_ship.code[4] == 0xd2800000U); /* HALT */
 
    const uint64_t coeff_doutu = pvr_volcanic_pack_pds_doutu_src0(
-      PVR_DEV_ADDR(UINT64_C(0x40)), 2U, false, false, false);
+      PVR_DEV_ADDR(UINT64_C(0x40)), 2U, false, false);
    assert((coeff_doutu & 0x3fffffffULL) == (UINT64_C(0x40) >> 2));
    assert(((coeff_doutu >> 30) & 1ULL) == 0ULL); /* mode=false */
    assert(((coeff_doutu >> 33) & 0x7fULL) == 1ULL); /* temps=2 -> temps_2reg=1 */
@@ -375,7 +375,7 @@ int main(void)
    {
       struct pvr_volcanic_compute_pds_info cpds_zero = cpds_info;
       cpds_zero.coeff_doutu_src0 = pvr_volcanic_pack_pds_doutu_src0(
-         PVR_DEV_ADDR(UINT64_C(0)), 0U, false, false, false);
+         PVR_DEV_ADDR(UINT64_C(0)), 0U, false, false);
       assert(cpds_zero.coeff_doutu_src0 == 0ULL);
       struct pvr_volcanic_compute_pds_prog zprog = { 0 };
       pvr_volcanic_emit_compute_pds(&cpds_zero, &zprog);

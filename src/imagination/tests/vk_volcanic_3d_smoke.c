@@ -1847,6 +1847,15 @@ static int probe_msaa4x(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
       .pAttachments = &res_att,
       .subpassCount = 1U,
       .pSubpasses = &res_sub,
+      .dependencyCount = 1U,
+      .pDependencies = &(VkSubpassDependency){
+         .srcSubpass = 0U,
+         .dstSubpass = VK_SUBPASS_EXTERNAL,
+         .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_HOST_BIT,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+      },
    };
    VkRenderPass rp_res = VK_NULL_HANDLE;
    CHECK_VK(p_vkCreateRenderPass(device, &rp_res_ci, NULL, &rp_res));
@@ -2044,8 +2053,21 @@ static int probe_msaa4x(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice 
       const uint8_t *px = base + expect[q].y * lay.rowPitch + expect[q].x * 4U;
       printf("msaa4x sample[%u] (%u,%u)=[%02x,%02x,%02x,%02x]\n",
              q, expect[q].x, expect[q].y, px[0], px[1], px[2], px[3]);
-      if (memcmp(px, expect[q].rgba, 4) != 0)
-         ok = false;
+   }
+   /* The fetch shader selects one sample per quadrant. Check every tile,
+    * not just the four representative pixels printed above.
+    */
+   for (uint32_t y = 0; y < h && ok; y++) {
+      for (uint32_t x = 0; x < w; x++) {
+         const unsigned q = (x >= w / 2) + 2 * (y >= h / 2);
+         const uint8_t *px = base + y * lay.rowPitch + x * 4U;
+         if (memcmp(px, expect[q].rgba, 4) != 0) {
+            if (verify)
+               fprintf(stderr, "FAIL: sample %u mismatch at (%u,%u)\n", q, x, y);
+            ok = false;
+            break;
+         }
+      }
    }
    p_vkUnmapMemory(device, mems[2]);
 
@@ -2288,6 +2310,9 @@ int main(int argc, char **argv)
    const VkDeviceCreateInfo dev_ci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &pep_feat,
+      .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
+         .sampleRateShading = run_msaa4x,
+      },
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue_ci,
       .enabledExtensionCount = run_xfb || run_load ? 2 : 1,

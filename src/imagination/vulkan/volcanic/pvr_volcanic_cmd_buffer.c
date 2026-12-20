@@ -4279,13 +4279,13 @@ VkResult pvr_volcanic_init_transfer_programs(struct pvr_device *device)
          pvr_dev_addr_t coeff_exec = PVR_DEV_ADDR(
             coeff->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
          pds_info.coeff_doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
-            dev_info, coeff_exec, 2U, false, false, false);
+            dev_info, coeff_exec, 2U, false, false);
       }
 
       pvr_dev_addr_t usc_exec = PVR_DEV_ADDR(
          prog->usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
       pds_info.doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
-         dev_info, usc_exec, specs[i].usc_temps, false, false, false);
+         dev_info, usc_exec, specs[i].usc_temps, false, false);
 
       struct pvr_volcanic_compute_pds_prog pds_prog = { 0 };
       pvr_volcanic_emit_compute_pds(&pds_info, &pds_prog);
