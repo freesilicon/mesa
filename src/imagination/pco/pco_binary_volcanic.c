@@ -2714,6 +2714,7 @@ struct vwf_range {
 struct vwf_access {
    struct vwf_range src[8];
    struct vwf_range dst[3];
+   bool async_smp;
 };
 
 struct vwf_tail {
@@ -3126,6 +3127,20 @@ static bool vemit_drain_uvsw_d0(struct vemit_ctx *vc)
    return vemit_append_words(vc, words, len);
 }
 
+static void vemit_wf_issue_wait(struct vemit_ctx *vc,
+                                const struct vwf_access *access, uint8_t wait)
+{
+   /* An inline W1 wait orders the SMP after its coordinate producer, but
+    * does not stop a younger ALU packet from overwriting a producer input.
+    * Carry the run's reads into D0 after checking the old D0 batch and
+    * before retiring W1. W0 conflicts use a separate CTRL wait instead.
+    */
+   if (access->async_smp && (wait & 2U))
+      BITSET_OR(vc->uvsw_d0_reads, vc->uvsw_d0_reads, vc->wf[1].reads);
+
+   vemit_clear_wait(vc, wait);
+}
+
 static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
                             const struct vwf_access *access, bool produces,
                             bool alu, bool store, uint8_t desched,
@@ -3177,7 +3192,7 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
        */
       if (*prod == 1 || (*wait & 1))
          vc->ld_batch_count = 0;
-      vemit_clear_wait(vc, *wait);
+      vemit_wf_issue_wait(vc, access, *wait);
       if (*prod) {
          unsigned index = *prod >> 1;
          assert(!vc->active_wf && !vc->wf[index].count);
@@ -3227,7 +3242,7 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
          if (*prod == 1U)
             vc->ld_batch_count = 0;
       }
-      vemit_clear_wait(vc, *wait);
+      vemit_wf_issue_wait(vc, access, *wait);
       if (*prod) {
          vc->wf_current = *prod >> 1U;
          struct vwf_fence *fence = &vc->wf[vc->wf_current];
@@ -4196,6 +4211,7 @@ static bool vemit_smp(struct vemit_ctx *vc, struct pco_volcanic_smp s,
       .src = { { s.coord, MAX2(coord_chans, 1U) }, { s.img_base, img_count },
                { s.smp_base, smp_count }, VWF_REG(s.lod) },
       .dst = { { s.wrt ? pco_vreg_none() : s.dst, total_dst_chans } },
+      .async_smp = true,
    };
    if (vc->uvsw_d0_pending &&
        (vc->d0_has_uvsw || vc->d0_inflight_count >= 6U ||
