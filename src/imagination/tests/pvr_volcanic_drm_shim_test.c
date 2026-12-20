@@ -5155,7 +5155,8 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
       (VkExtent3D){ 256, 256, 1 }, 1, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
    struct transfer_test_image ds_img = make_test_image(
       p_vkGetDeviceProcAddr, device, VK_FORMAT_D24_UNORM_S8_UINT,
-      (VkExtent3D){ 256, 256, 1 }, 1, 1, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+      (VkExtent3D){ 256, 256, 1 }, 1, 1,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
 
    VkImageView col_view = VK_NULL_HANDLE, ds_view = VK_NULL_HANDLE;
    const VkImageViewCreateInfo col_iv_ci = {
@@ -5432,6 +5433,64 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
 
       p_vkDestroyPipeline(device, dyn_pipe_color, NULL);
       p_vkDestroyPipeline(device, dyn_pipe_st_write, NULL);
+   }
+
+   /* A local read must see a load-op clear even before the first draw and
+    * even when the application discards both aspects at the end of rendering.
+    */
+   {
+      LOAD_DEV(vkCmdPipelineBarrier2);
+      const VkMemoryBarrier2 barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &barrier,
+      };
+      const VkCommandBufferBeginInfo bi = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+      for (unsigned i = 0; i < 2; i++) {
+         const bool clear_depth = i == 0;
+         const VkRenderingAttachmentInfo depth = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ds_view,
+            .imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+            .loadOp = clear_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         };
+         VkRenderingAttachmentInfo stencil = depth;
+         stencil.loadOp = clear_depth ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+         const VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { { 0, 0 }, { 256, 256 } },
+            .layerCount = 1,
+            .pDepthAttachment = &depth,
+            .pStencilAttachment = &stencil,
+         };
+         VkCommandBuffer cb;
+         assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+         p_vkCmdBeginRendering(cb, &ri);
+         const struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+         const struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+         assert(sub && !sub->depth_store && !sub->stencil_store);
+         p_vkCmdPipelineBarrier2(cb, &dep);
+         assert(!cmd->current_sub_cmd);
+         const struct zls_elision_expect exp =
+            { !clear_depth, true, clear_depth, true, true, true };
+         assert_zls_sub_cmd(sub, &exp);
+         p_vkCmdEndRendering(cb);
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
+      }
    }
 
    /* 8. CmdClearAttachments depth/stencil-only clears mark DS writes and keep ZLS store. */
