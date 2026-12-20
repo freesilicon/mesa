@@ -2320,8 +2320,10 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    assert(p_vkMapMemory(device, memory, 0, 4096, 0, &buf_map) == VK_SUCCESS);
    uint8_t *b = buf_map;
    memset(b, 0, 1024);
-   memcpy(b + 0, bc7_blocks, 64);
-   memcpy(b + 64, bc7_m5_blk, 16);
+   /* Leave a block of padding between rows, but read back tightly packed. */
+   memcpy(b, bc7_blocks, 32);
+   memcpy(b + 48, &bc7_blocks[2], 32);
+   memcpy(b + 80, bc7_m5_blk, 16);
    memcpy(b + 128, bc6h_ufloat_blk, 16);
    p_vkUnmapMemory(device, memory);
 
@@ -2340,11 +2342,12 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
    const VkBufferImageCopy up_mip0 = {
       .bufferOffset = 0,
+      .bufferRowLength = 12,
       .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       .imageExtent = { 6, 6, 1 },
    };
    const VkBufferImageCopy up_mip1 = {
-      .bufferOffset = 64,
+      .bufferOffset = 80,
       .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1 },
       .imageExtent = { 3, 3, 1 },
    };
