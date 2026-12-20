@@ -574,6 +574,9 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
 
    assert(submit_info->fw_stream_len >= 36U);
 
+   /* CR_TPU_BORDER_COLOUR_TABLE_CDM is already packed in dwords.
+    * Unlike the raw YUV address, pass it through on every command layout.
+    */
    memcpy(&border_color_table, stream + off, sizeof(uint64_t));
    off += sizeof(uint64_t);
    memcpy(&cdm_ctrl_stream_base, stream + off, sizeof(uint64_t));
@@ -630,7 +633,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
 
       if (srv_ws->ddk26_release_cdm_v2) {
          csf4_cmd_v2.frame_num = submit_info->frame_num;
-         csf4_cmd_v2.regs.tpu_border_colour_table = border_color_table >> 2;
+         csf4_cmd_v2.regs.tpu_border_colour_table = border_color_table;
          csf4_cmd_v2.regs.tpu_yuv_csc_coeff = yuv_csc_va >> 2;
          csf4_cmd_v2.regs.cdm_cb_queue = umq_slot->va;
          csf4_cmd_v2.regs.reserved_20 = 0ULL;
@@ -648,7 +651,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
          cmd_sz = sizeof(csf4_cmd_v2);
       } else {
          csf4_cmd.frame_num = submit_info->frame_num;
-         csf4_cmd.regs.tpu_border_colour_table = border_color_table >> 2;
+         csf4_cmd.regs.tpu_border_colour_table = border_color_table;
          csf4_cmd.regs.tpu_yuv_csc_coeff = yuv_csc_va >> 2;
          csf4_cmd.regs.cdm_cb_queue = umq_slot->va;
          csf4_cmd.regs.cdm_cb_base = cdm_ctrl_stream_base;
