@@ -2410,6 +2410,12 @@ sys_val_to_reg_class(const pco_ctx *ctx,
       return PCO_REG_CLASS_SHARED;
 
    case MESA_SHADER_VERTEX:
+      /* Volcanic emits one render per view, so both stages read a draw
+       * constant. Rogue receives the index from the vertex PDS program.
+       */
+      if (sys_val == SYSTEM_VALUE_VIEW_INDEX && ctx && ctx->dev_info &&
+          ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+         return PCO_REG_CLASS_SHARED;
       return PCO_REG_CLASS_VTXIN;
 
    case MESA_SHADER_COMPUTE:

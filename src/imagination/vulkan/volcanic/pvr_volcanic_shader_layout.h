@@ -5,6 +5,7 @@
 #ifndef PVR_VOLCANIC_SHADER_LAYOUT_H
 #define PVR_VOLCANIC_SHADER_LAYOUT_H
 
+#include "compiler/nir/nir.h"
 #include "hwdef/rogue_hw_defs.h"
 #include "pco/pco_data.h"
 #include "util/bitscan.h"
@@ -84,6 +85,17 @@ pvr_volcanic_alloc_shader_constants(pco_data *data, mesa_shader_stage stage)
       data->common.point_sampler = pvr_volcanic_alloc_static_sampler(data);
    if (data->common.uses.ia_sampler)
       data->common.ia_sampler = pvr_volcanic_alloc_static_sampler(data);
+}
+
+static inline pco_range
+pvr_volcanic_alloc_view_index(pco_data *data, const nir_shader *nir)
+{
+   pco_range *range = &data->common.sys_vals[SYSTEM_VALUE_VIEW_INDEX];
+   if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_VIEW_INDEX)) {
+      *range = (pco_range){ .start = data->common.shareds, .count = 1 };
+      data->common.shareds++;
+   }
+   return *range;
 }
 
 #endif
