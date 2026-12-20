@@ -6650,6 +6650,63 @@ static void test_volcanic_shader_constants(pco_ctx *ctx)
    ralloc_free(b.shader);
 }
 
+static void test_volcanic_view_index(pco_ctx *ctx)
+{
+   const mesa_shader_stage stages[] = { MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT };
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
+      const bool vs = stages[i] == MESA_SHADER_VERTEX;
+      nir_builder b = nir_builder_init_simple_shader(
+         stages[i], pco_ctx_nir_options(ctx), "view_index");
+      b.shader->info.internal = false;
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "out");
+      out->data.location = vs ? VARYING_SLOT_POS : FRAG_RESULT_DATA0;
+      nir_def *v = nir_u2f32(&b, nir_load_view_index(&b));
+      nir_store_var(&b, out, nir_vec4(&b, v, v, v, nir_imm_float(&b, 1)), 0xf);
+
+      pco_data data = { 0 };
+      if (!vs) {
+         data.fs.z_replicate = ~0u;
+         data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+         data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+         data.fs.blend_opts.rt[0].colormask = 0xf;
+         data.fs.blend_opts.rt[0].rgb.src_factor = PIPE_BLENDFACTOR_ONE;
+         data.fs.blend_opts.rt[0].alpha = data.fs.blend_opts.rt[0].rgb;
+      }
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+      if (vs) {
+         data.vs.varyings[VARYING_SLOT_POS].count = 4;
+         data.vs.vtxouts = 4;
+      } else {
+         data.fs.outputs[FRAG_RESULT_DATA0].count = 1;
+         data.fs.meta.count = 1;
+      }
+      data.common.shareds = 7;
+      const pco_range range = pvr_volcanic_alloc_view_index(&data, b.shader);
+      assert(range.start == 7 && range.count == 1 && data.common.shareds == 8);
+      pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+      assert(shader);
+      bool read = false;
+      pco_foreach_func_in_shader (func, shader) {
+         pco_foreach_instr_in_func (instr, func) {
+            for (unsigned j = 0; j < instr->num_srcs; j++) {
+               const pco_ref src = instr->src[j];
+               read |= pco_ref_is_hwreg(src) &&
+                       pco_ref_get_reg_class(src) == PCO_REG_CLASS_SHARED &&
+                       src.val == range.start;
+            }
+         }
+      }
+      assert(read);
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      ralloc_free(b.shader);
+   }
+}
+
 static void test_volcanic_half_blend(pco_ctx *ctx)
 {
    /* Exercise both a complete RG pair and a lone B (zero alpha equation).
@@ -13894,6 +13951,7 @@ int main(void)
    test_volcanic_graphics_constant_moves(volcanic_ctx, MESA_SHADER_VERTEX);
    test_volcanic_graphics_constant_moves(volcanic_ctx, MESA_SHADER_FRAGMENT);
    test_volcanic_shader_constants(volcanic_ctx);
+   test_volcanic_view_index(volcanic_ctx);
    test_volcanic_half_blend(volcanic_ctx);
    test_volcanic_3d_blend_and_bit_fixes(volcanic_ctx);
    test_volcanic_quad_derivatives(volcanic_ctx);

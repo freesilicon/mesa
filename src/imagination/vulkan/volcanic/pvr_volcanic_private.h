@@ -259,6 +259,8 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_blend_consts_start;
          uint32_t fs_blend_consts_count;
          uint8_t fs_blend_consts_needed;
+         pco_range vs_view_index;
+         pco_range fs_view_index;
          pco_range vs_point_sampler;
          pco_range fs_point_sampler;
          pco_range fs_ia_sampler;
@@ -800,6 +802,8 @@ struct pvr_volcanic_sub_cmd {
    VkRect2D render_area;
    VkSampleCountFlagBits samples;
    uint32_t layers;
+   uint32_t view_index;
+   struct pvr_volcanic_sub_cmd *next_view;
    bool has_resolve_attachment;
    bool has_active_draw_bbox;
    bool load_tile_clip_uncertain;
@@ -945,7 +949,7 @@ struct pvr_volcanic_draw_state {
 struct pvr_volcanic_attachment_state {
    const struct pvr_image_view *view;
    VkClearValue clear;
-   bool used;
+   uint32_t used_views;
 };
 
 #define PVR_VOLCANIC_TEX_STATE_CACHE_SIZE 64U

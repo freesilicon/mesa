@@ -1113,14 +1113,18 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       { VK_FORMAT_R32G32B32A32_SINT, 4, VOLCANIC_PBESTATE_PACKMODE_S32S32S32S32 },
       { VK_FORMAT_R32G32B32A32_SFLOAT, 4, VOLCANIC_PBESTATE_PACKMODE_F32F32F32F32 },
    };
-   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+   /* Repeat the split clear/load with sparse views 0 and 2 of layers 1..3. */
+   for (unsigned n = 0; n <= ARRAY_SIZE(cases); ++n) {
+      const bool multiview = n == ARRAY_SIZE(cases);
+      const unsigned i = multiview ? 0 : n;
       const bool split = cases[i].format == VK_FORMAT_R32_UINT;
       struct transfer_test_image img = make_test_image(p_vkGetDeviceProcAddr, device, cases[i].format,
-                                                       (VkExtent3D){32, 32, 1}, 1, 1,
+                                                       (VkExtent3D){32, 32, 1}, 1, multiview ? 4 : 1,
                                                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
       VkImageViewCreateInfo iv = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-         .image = img.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = cases[i].format,
-         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+         .image = img.image, .format = cases[i].format,
+         .viewType = multiview ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, multiview ? 1 : 0, multiview ? 3 : 1 } };
       VkImageView view;
       assert(p_vkCreateImageView(device, &iv, NULL, &view) == VK_SUCCESS);
       VkAttachmentDescription att = { .format = cases[i].format, .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -1130,7 +1134,12 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       VkAttachmentReference color = { 0, VK_IMAGE_LAYOUT_GENERAL };
       VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
          .colorAttachmentCount = 1, .pColorAttachments = &color };
+      const uint32_t mask = 0x5;
+      const VkRenderPassMultiviewCreateInfo mv = {
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO,
+         .subpassCount = 1, .pViewMasks = &mask };
       VkRenderPassCreateInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+         .pNext = multiview ? &mv : NULL,
          .attachmentCount = 1, .pAttachments = &att, .subpassCount = 1, .pSubpasses = &subpass };
       VkRenderPass pass;
       assert(p_vkCreateRenderPass(device, &rp, NULL, &pass) == VK_SUCCESS);
@@ -1154,6 +1163,14 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
          p_vkCmdSetEvent2KHR(cmd, event, &wait);
       }
       p_vkCmdBeginRenderPass(cmd, &render, VK_SUBPASS_CONTENTS_INLINE);
+      if (multiview) {
+         const struct pvr_volcanic_sub_cmd *first =
+            pvr_volcanic_cmd_buffer_from_handle(cmd)->current_sub_cmd;
+         assert(first && first->view_index == 0 && first->color_clear_mask == 1);
+         const struct pvr_volcanic_sub_cmd *last = first->next_view;
+         assert(last && last->view_index == 2 && last->color_clear_mask == 1);
+         assert(!last->next_view && !last->color_load_mask);
+      }
       if (split) {
          p_vkCmdWaitEvents2KHR(cmd, 1, &event, &wait);
          VkClearAttachment clear = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1164,6 +1181,16 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       struct pvr_volcanic_cmd_buffer *driver_cmd = pvr_volcanic_cmd_buffer_from_handle(cmd);
       const struct pvr_volcanic_sub_cmd *job = driver_cmd->current_sub_cmd;
       assert(job && job->type == PVR_SUB_CMD_TYPE_GRAPHICS && job->color_load_mask == 1);
+      if (multiview) {
+         const struct pvr_image *image = pvr_image_from_handle(img.image);
+         const uint64_t pitch = image->planes[0].layer_size;
+         assert(job->view_index == 0 && job->draw_count == 1);
+         assert(job->pbe_state_words[0][0] == (uint32_t)(image->dev_addr.addr + pitch));
+         job = job->next_view;
+         assert(job && job->view_index == 2 && !job->next_view);
+         assert(job->draw_count == 1 && job->color_load_mask == 1 && job->color_store_mask == 1);
+         assert(job->pbe_state_words[0][0] == (uint32_t)(image->dev_addr.addr + 3 * pitch));
+      }
       unsigned outputs = cases[i].outputs;
       struct VOLCANIC_CR_USC_PIXEL_OUTPUT_CTRL pout_ctrl =
          pvr_csb_unpack(&job->usc_pixel_output_ctrl, CR_USC_PIXEL_OUTPUT_CTRL);
@@ -1194,6 +1221,10 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
             (const uint64_t *)((const uint8_t *)sbo->bo->bo->map + sbo->offset + rel);
          struct VOLCANIC_TEXSTATE_IMAGE_WORD0 image = pvr_csb_unpack(&words[4], TEXSTATE_IMAGE_WORD0);
          assert(image.texformat == texformat[outputs - 1]);
+         if (multiview) {
+            struct VOLCANIC_TEXSTATE_IMAGE_WORD1 addr = pvr_csb_unpack(&words[5], TEXSTATE_IMAGE_WORD1);
+            assert((uint32_t)addr.texaddr.addr == job->pbe_state_words[0][0]);
+         }
          ++descriptors;
       }
       assert(descriptors == 1);
@@ -5848,7 +5879,10 @@ static int run_shim_test_cache(enum fence_mode mode,
    };
    const VkDeviceCreateInfo dev_ci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .pNext = &inline_feature,
+      .pNext = &(VkPhysicalDeviceMultiviewFeatures){
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+         .pNext = (void *)&inline_feature, .multiview = VK_TRUE,
+      },
       .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
          .multiDrawIndirect = VK_TRUE, .drawIndirectFirstInstance = VK_TRUE,
       },
