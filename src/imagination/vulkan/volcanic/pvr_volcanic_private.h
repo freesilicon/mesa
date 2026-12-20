@@ -463,6 +463,7 @@ struct pvr_volcanic_render_pass_attachment {
    VkAttachmentStoreOp stencil_store_op;
    VkImageLayout initial_layout;
    VkImageLayout final_layout;
+   uint32_t last_subpass;
    bool is_depth_stencil;
 };
 
@@ -762,12 +763,14 @@ struct pvr_volcanic_sub_cmd {
    uint32_t draw_count;
    uint32_t num_shared_regs;
    bool uses_barrier;
+   bool copy_to_copy_barrier;
    bool uses_global_shmem;
    bool simultaneous_use;
    size_t global_shmem_size;
    struct util_dynarray shmem_patches;
    bool last_was_fence;
    bool barrier_pending;
+   bool has_compute_dispatch;
    bool copied_to_storage_image;
    bool cdm_terminated;
    struct util_dynarray transfer_ops;

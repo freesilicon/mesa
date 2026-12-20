@@ -380,7 +380,14 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
          pvr_volcanic_sampler_addr_mode(pCreateInfo->addressModeV);
       word.addrmode_w =
          pvr_volcanic_sampler_addr_mode(pCreateInfo->addressModeW);
-      word.dadjust = VOLCANIC_TEXSTATE_DADJUST_ZERO_UINT;
+      /* The advertised -16 bias is one fixed-point step below the
+       * representable range. Saturate before packing the unsigned field.
+       */
+      const int32_t bias = util_signed_fixed(
+         pCreateInfo->mipLodBias, VOLCANIC_TEXSTATE_DADJUST_FRACTIONAL_BITS);
+      word.dadjust = CLAMP((int32_t)VOLCANIC_TEXSTATE_DADJUST_ZERO_UINT + bias,
+                           (int32_t)VOLCANIC_TEXSTATE_DADJUST_MIN_UINT,
+                           (int32_t)VOLCANIC_TEXSTATE_DADJUST_MAX_UINT);
       const float lod_clamp_max =
          (float)((1U << (VOLCANIC_TEXSTATE_CLAMP_INTEGER_BITS +
                          VOLCANIC_TEXSTATE_CLAMP_FRACTIONAL_BITS)) - 1U) /
