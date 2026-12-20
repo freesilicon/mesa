@@ -340,6 +340,8 @@ struct pvr_volcanic_pipeline {
          VkPrimitiveTopology gs_output_topology;
          uint32_t gs_invocations;
          uint32_t gs_out_dwords;
+         /* Stream-zero record offset plus one, or zero without ViewportIndex. */
+         uint32_t gs_viewport_dw_plus_one;
          uint32_t gs_out_verts_per_prim;
          uint32_t gs_max_prims_per_inv;
          uint32_t vs_gs_out_va_start;
@@ -945,6 +947,7 @@ struct pvr_volcanic_draw_state {
    uint32_t push_const_gen;
    uint32_t dyn_offset_gen;
    uint64_t gs_out_vbo_va;
+   uint32_t gs_viewport;
    uint64_t tess_patch_buf_va; /* Second VA for the fused TES vertex shader. */
    bool is_tess_ibo;
    void *tess_ibo_map;
@@ -1453,6 +1456,32 @@ struct pvr_gs_slot_table {
    uint32_t total_dwords;
 };
 
+/* The compute pass expands strips to lists. Use the first vertex of
+ * each complete primitive and return the exclusive end of this run.
+ */
+static inline uint32_t
+pvr_volcanic_gs_viewport_run(const struct pvr_volcanic_pipeline *pipe,
+                             const uint32_t *map, uint32_t first,
+                             uint32_t count, uint32_t *viewport)
+{
+   const uint32_t slot = pipe->graphics.gs_viewport_dw_plus_one;
+   const uint32_t stride = pipe->graphics.gs_out_dwords;
+   const uint32_t vertices = pipe->graphics.gs_out_verts_per_prim;
+   assert(first < count && vertices && (count - first) % vertices == 0);
+   if (!slot) {
+      *viewport = 0;
+      return count;
+   }
+
+   assert(map && slot <= stride);
+   const uint32_t *indices = map + (slot - 1);
+   *viewport = indices[first * stride];
+   uint32_t end = first + vertices;
+   while (end < count && indices[end * stride] == *viewport)
+      end += vertices;
+   return end;
+}
+
 struct pvr_volcanic_gs_vbo_desc {
    uint64_t addr;
    uint32_t stride;
@@ -1642,6 +1671,7 @@ void pvr_gs_init_stream_vars(nir_builder *b,
                              uint32_t draw_cmd_stream_count_off,
                              struct pvr_gs_body_rewrite_ctx *gctx);
 nir_shader *pvr_gs_build_post_gs_vs(pco_ctx *ctx,
+                                    struct pvr_volcanic_pipeline *pipeline,
                                     const struct pvr_gs_slot_table *gs_out,
                                     const nir_shader *gs_nir,
                                     void *mem_ctx,

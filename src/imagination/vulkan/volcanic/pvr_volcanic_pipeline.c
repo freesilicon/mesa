@@ -894,7 +894,7 @@ static void pvr_volcanic_init_vertex_data(
    }
 }
 
-static void pvr_volcanic_strip_unused_psiz(nir_shader *nir)
+static void pvr_volcanic_strip_output(nir_shader *nir, gl_varying_slot slot)
 {
    bool removed = false;
    nir_foreach_function_impl (impl, nir) {
@@ -906,13 +906,12 @@ static void pvr_volcanic_strip_unused_psiz(nir_shader *nir)
             if (intr->intrinsic == nir_intrinsic_store_deref) {
                nir_variable *var = nir_intrinsic_get_var(intr, 0);
                if (var && var->data.mode == nir_var_shader_out &&
-                   var->data.location == VARYING_SLOT_PSIZ) {
+                   var->data.location == slot) {
                   nir_instr_remove(instr);
                   removed = true;
                }
             } else if (intr->intrinsic == nir_intrinsic_store_output) {
-               if (nir_intrinsic_io_semantics(intr).location ==
-                   VARYING_SLOT_PSIZ) {
+               if (nir_intrinsic_io_semantics(intr).location == slot) {
                   nir_instr_remove(instr);
                   removed = true;
                }
@@ -922,14 +921,14 @@ static void pvr_volcanic_strip_unused_psiz(nir_shader *nir)
    }
 
    nir_foreach_shader_out_variable_safe (var, nir) {
-      if (var->data.location == VARYING_SLOT_PSIZ) {
+      if (var->data.location == slot) {
          exec_node_remove(&var->node);
          removed = true;
       }
    }
 
    if (removed) {
-      nir->info.outputs_written &= ~BITFIELD64_BIT(VARYING_SLOT_PSIZ);
+      nir->info.outputs_written &= ~BITFIELD64_BIT(slot);
       nir_opt_dce(nir);
    }
 }
@@ -1256,6 +1255,12 @@ static void pvr_volcanic_setup_vertex_data(
    nir_shader *fs,
    bool allow_psiz)
 {
+   /* Replay selects the viewport before rasterization. Keep the original
+    * store through XFB lowering, but don't ask the TA to select it again.
+    */
+   if (pipeline->graphics.gs_viewport_dw_plus_one)
+      pvr_volcanic_strip_output(nir, VARYING_SLOT_VIEWPORT);
+
    static const gl_system_value vs_vtxin_sys_vals[] = {
       SYSTEM_VALUE_VERTEX_ID_ZERO_BASE,
       SYSTEM_VALUE_VERTEX_ID,
@@ -4051,6 +4056,32 @@ static void pvr_volcanic_gpl_capture_vi(struct pvr_device *device,
    }
 }
 
+static void pvr_volcanic_capture_viewports(
+   struct pvr_volcanic_pipeline *pipeline,
+   const VkPipelineViewportStateCreateInfo *vp,
+   const BITSET_WORD *dynamic)
+{
+   /* Ordinary dynamic state supplies only the arrays. Only WITH_COUNT
+    * moves the corresponding count out of the pipeline as well.
+    */
+   const uint32_t views = vp && !BITSET_TEST(dynamic, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT)
+                             ? MIN2(vp->viewportCount, PVR_VOLCANIC_MAX_VIEWPORTS) : 0;
+   const uint32_t scissors = vp && !BITSET_TEST(dynamic, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT)
+                                ? MIN2(vp->scissorCount, PVR_VOLCANIC_MAX_VIEWPORTS) : 0;
+   pipeline->graphics.static_viewport_count = views;
+   pipeline->graphics.static_scissor_count = scissors;
+   pipeline->graphics.has_static_viewport =
+      views && !BITSET_TEST(dynamic, MESA_VK_DYNAMIC_VP_VIEWPORTS) && vp->pViewports;
+   pipeline->graphics.has_static_scissor =
+      scissors && !BITSET_TEST(dynamic, MESA_VK_DYNAMIC_VP_SCISSORS) && vp->pScissors;
+   if (pipeline->graphics.has_static_viewport)
+      memcpy(pipeline->graphics.static_viewports, vp->pViewports,
+             views * sizeof(VkViewport));
+   if (pipeline->graphics.has_static_scissor)
+      memcpy(pipeline->graphics.static_scissors, vp->pScissors,
+             scissors * sizeof(VkRect2D));
+}
+
 static void pvr_volcanic_gpl_capture_pre_rast_state(
    struct pvr_device *device,
    struct pvr_volcanic_pipeline *pipeline,
@@ -4086,25 +4117,15 @@ static void pvr_volcanic_gpl_capture_pre_rast_state(
       pipeline->graphics.depth_clip_enable = VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP;
    }
 
-   bool dynamic_viewport = false, dynamic_scissor = false;
    BITSET_ZERO(pipeline->graphics.pre_rast_dynamic_states);
    if (info->pDynamicState && info->pDynamicState->pDynamicStates) {
       vk_get_dynamic_graphics_states(pipeline->graphics.pre_rast_dynamic_states,
                                      info->pDynamicState,
                                      &device->vk);
-      for (unsigned j = 0U; j < info->pDynamicState->dynamicStateCount; j++) {
-         VkDynamicState state = info->pDynamicState->pDynamicStates[j];
-         dynamic_viewport |= state == VK_DYNAMIC_STATE_VIEWPORT ||
-                             state == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT;
-         dynamic_scissor |= state == VK_DYNAMIC_STATE_SCISSOR ||
-                            state == VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT;
-      }
    }
 
-   pipeline->graphics.has_static_viewport = false;
-   pipeline->graphics.static_viewport_count = 0U;
-   pipeline->graphics.has_static_scissor = false;
-   pipeline->graphics.static_scissor_count = 0U;
+   pvr_volcanic_capture_viewports(pipeline, info->pViewportState,
+                                  pipeline->graphics.pre_rast_dynamic_states);
    if (info->pTessellationState) {
       pipeline->graphics.tess_patch_cp_static =
          (uint8_t)CLAMP(info->pTessellationState->patchControlPoints, 1U, 32U);
@@ -4115,28 +4136,6 @@ static void pvr_volcanic_gpl_capture_pre_rast_state(
       pipeline->graphics.tess_domain_origin_static =
          (uint8_t)(do_info ? do_info->domainOrigin
                            : VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT);
-   }
-   if (info->pViewportState) {
-      if (!dynamic_viewport && info->pViewportState->viewportCount > 0U &&
-          info->pViewportState->pViewports) {
-         const uint32_t vp_count =
-            MIN2(info->pViewportState->viewportCount, PVR_VOLCANIC_MAX_VIEWPORTS);
-         pipeline->graphics.has_static_viewport = true;
-         pipeline->graphics.static_viewport_count = vp_count;
-         memcpy(pipeline->graphics.static_viewports,
-                info->pViewportState->pViewports,
-                vp_count * sizeof(VkViewport));
-      }
-      if (!dynamic_scissor && info->pViewportState->scissorCount > 0U &&
-          info->pViewportState->pScissors) {
-         const uint32_t sc_count =
-            MIN2(info->pViewportState->scissorCount, PVR_VOLCANIC_MAX_VIEWPORTS);
-         pipeline->graphics.has_static_scissor = true;
-         pipeline->graphics.static_scissor_count = sc_count;
-         memcpy(pipeline->graphics.static_scissors,
-                info->pViewportState->pScissors,
-                sc_count * sizeof(VkRect2D));
-      }
    }
 }
 
@@ -6621,7 +6620,7 @@ static VkResult pvr_volcanic_gpl_link_lto(
                                  nir_metadata_control_flow, NULL);
       pco_postprocess_nir(ctx, vs_nir, &vs_data);
       if (!allow_psiz)
-         pvr_volcanic_strip_unused_psiz(vs_nir);
+         pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);
       pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, vs_layout, pipeline, fs_nir, allow_psiz);
       if (!fs_nir) {
          const unsigned pos_count = vs_data.vs.varyings[VARYING_SLOT_POS].count;
@@ -7165,42 +7164,17 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       }
       pipeline->graphics.primitive_restart =
          info->pInputAssemblyState && info->pInputAssemblyState->primitiveRestartEnable;
-      bool dynamic_viewport = false, dynamic_scissor = false;
       if (info->pDynamicState && info->pDynamicState->pDynamicStates) {
          vk_get_dynamic_graphics_states(pipeline->graphics.dynamic_states,
                                         info->pDynamicState,
                                         &device->vk);
          for (unsigned j = 0; j < info->pDynamicState->dynamicStateCount; j++) {
             VkDynamicState state = info->pDynamicState->pDynamicStates[j];
-            dynamic_viewport |= state == VK_DYNAMIC_STATE_VIEWPORT ||
-                                state == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT;
-            dynamic_scissor |= state == VK_DYNAMIC_STATE_SCISSOR ||
-                               state == VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT;
             pipeline->graphics.dynamic_stride |= state == VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
          }
       }
-      if (info->pViewportState) {
-         if (!dynamic_viewport && info->pViewportState->viewportCount > 0U &&
-             info->pViewportState->pViewports) {
-            const uint32_t vp_count =
-               MIN2(info->pViewportState->viewportCount, PVR_VOLCANIC_MAX_VIEWPORTS);
-            pipeline->graphics.has_static_viewport = true;
-            pipeline->graphics.static_viewport_count = vp_count;
-            memcpy(pipeline->graphics.static_viewports,
-                   info->pViewportState->pViewports,
-                   vp_count * sizeof(VkViewport));
-         }
-         if (!dynamic_scissor && info->pViewportState->scissorCount > 0U &&
-             info->pViewportState->pScissors) {
-            const uint32_t sc_count =
-               MIN2(info->pViewportState->scissorCount, PVR_VOLCANIC_MAX_VIEWPORTS);
-            pipeline->graphics.has_static_scissor = true;
-            pipeline->graphics.static_scissor_count = sc_count;
-            memcpy(pipeline->graphics.static_scissors,
-                   info->pViewportState->pScissors,
-                   sc_count * sizeof(VkRect2D));
-         }
-      }
+      pvr_volcanic_capture_viewports(pipeline, info->pViewportState,
+                                     pipeline->graphics.dynamic_states);
 
       /* G4-B Slice 0: pure Vulkan API state capture; no hardware
        * encoding reads these yet. */
@@ -7645,7 +7619,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                     nir_metadata_control_flow, NULL);
          pco_postprocess_nir(ctx, vs_nir, &vs_data);
          if (!allow_psiz)
-            pvr_volcanic_strip_unused_psiz(vs_nir);
+            pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);
          pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, pipeline->layout,
                                         pipeline, fs_nir, allow_psiz);
          if (capture_ir) {

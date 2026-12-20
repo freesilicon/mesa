@@ -1047,6 +1047,7 @@ pvr_gs_fetch_vertex_index(nir_builder *b,
 
 nir_shader *
 pvr_gs_build_post_gs_vs(pco_ctx *ctx,
+                        struct pvr_volcanic_pipeline *pipeline,
                         const struct pvr_gs_slot_table *gs_out,
                         const nir_shader *gs_nir,
                         void *mem_ctx,
@@ -1066,6 +1067,10 @@ pvr_gs_build_post_gs_vs(pco_ctx *ctx,
 
    for (uint32_t i = 0U; i < gs_out->count; i++) {
       const struct pvr_gs_slot_info *slot = &gs_out->slots[i];
+      if (gs_nir->info.stage == MESA_SHADER_GEOMETRY &&
+          slot->location == VARYING_SLOT_VIEWPORT)
+         pipeline->graphics.gs_viewport_dw_plus_one = slot->offset_dw + 1;
+
       nir_variable *ovar = nir_variable_create(
          b.shader, nir_var_shader_out,
          glsl_vector_type(slot->base_type, slot->comps), NULL);
@@ -1411,7 +1416,8 @@ pvr_volcanic_build_gs_shaders(struct pvr_device *device,
    const uint32_t vs_out_va_sh_start =
       has_stream0_xfb ? PVR_VOLCANIC_XFB_SH_COUNT : 0U;
    nir_shader *post_vs =
-      pvr_gs_build_post_gs_vs(ctx, &gs_out, gs_nir, mem_ctx, vs_out_va_sh_start);
+      pvr_gs_build_post_gs_vs(ctx, pipeline, &gs_out, gs_nir, mem_ctx,
+                              vs_out_va_sh_start);
    if (has_stream0_xfb)
       pvr_gs_copy_stream0_xfb_info(post_vs, gs_nir);
 

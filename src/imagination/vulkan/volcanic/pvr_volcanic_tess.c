@@ -1930,7 +1930,8 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
       final_nir->xfb_info->output_count > 0U;
    const uint32_t out_va_sh_start = has_xfb ? PVR_VOLCANIC_XFB_SH_COUNT : 0U;
    if (!post_vs)
-      post_vs = pvr_gs_build_post_gs_vs(ctx, final_out_tbl, final_nir, mem_ctx, out_va_sh_start);
+      post_vs = pvr_gs_build_post_gs_vs(ctx, pipeline, final_out_tbl, final_nir,
+                                        mem_ctx, out_va_sh_start);
    if (has_xfb)
       pvr_gs_copy_stream0_xfb_info(post_vs, final_nir);
 
