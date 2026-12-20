@@ -7508,11 +7508,13 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
       ralloc_free(b.shader);
    }
 
-   /* 4. 4x MSAA fragment shader writing gl_SampleMask must keep ISP feedback. */
-   {
+   /* A mask export without alpha-to-coverage or sample-qualified inputs
+    * still needs an independent discard decision for each MSAA sample.
+    */
+   for (unsigned samples = 1; samples <= 4; samples *= 2) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                      pco_ctx_nir_options(volcanic_ctx),
-                                                     "volcanic_msaa4_smask_fs");
+                                                     "volcanic_smask_fs");
       b.shader->info.internal = false;
       nir_variable *out_sm = nir_variable_create(b.shader, nir_var_shader_out,
                                                  glsl_uint_type(), "smask");
@@ -7521,12 +7523,13 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
 
       pco_data data = { 0 };
       data.fs.z_replicate = ~0u;
-      data.fs.rasterization_samples = 4U;
+      data.fs.rasterization_samples = samples;
 
       pco_preprocess_nir(volcanic_ctx, b.shader, &data);
       pco_lower_nir(volcanic_ctx, b.shader, &data);
-      if (data.fs.uses.no_isp_feedback)
-         abort();
+      test_check(!data.fs.uses.no_isp_feedback &&
+                    data.fs.uses.sample_shading == (samples > 1),
+                 "sample mask must not discard the whole multisample pixel");
 
       ralloc_free(b.shader);
    }

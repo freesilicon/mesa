@@ -3482,6 +3482,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
           BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) != 0;
       const bool writes_depth =
          (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) != 0;
+      /* The mask store becomes a discard indexed by SampleId. At pixel
+       * rate that would apply one bit to the entire fragment.
+       */
+      if (is_volcanic && writes_sample_mask && data->fs.rasterization_samples > 1)
+         data->fs.uses.sample_shading = true;
+
       const bool reads_coverage_or_helper =
          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN) ||
          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_HELPER_INVOCATION) ||

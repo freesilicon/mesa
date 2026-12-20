@@ -477,6 +477,8 @@ struct pvr_volcanic_subpass {
    uint32_t color_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t resolve_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t depth_stencil_attachment;
+   uint32_t ds_resolve_attachment;
+   VkImageAspectFlags ds_resolve_aspects;
    uint32_t input_attachment_count;
    bool merges_with_prev;
 };

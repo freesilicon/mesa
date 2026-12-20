@@ -5715,6 +5715,14 @@ static uint32_t pvr_volcanic_dce_topology(VkPrimitiveTopology topology)
       return VOLCANIC_DCE_PRIM_TOPOLOGY_TRIANGLE_STRIP;
    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
       return VOLCANIC_DCE_PRIM_TOPOLOGY_TRIANGLE_FAN;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+      return VOLCANIC_DCE_PRIM_TOPOLOGY_LINE_LIST_WITH_ADJACENCY;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+      return VOLCANIC_DCE_PRIM_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+      return VOLCANIC_DCE_PRIM_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+      return VOLCANIC_DCE_PRIM_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
    case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST:
       return VOLCANIC_DCE_PRIM_TOPOLOGY_PATCH_LIST;
    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
@@ -10076,13 +10084,33 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
          sub->depth_load = sub->has_depth_buffer;
          sub->stencil_load = sub->has_stencil_buffer;
       }
+      /* The resolve draws read the multisample ZLS stores, even when
+       * the application discards the source at the end of the pass.
+       */
+      const bool resolve_depth = sp->ds_resolve_aspects & VK_IMAGE_ASPECT_DEPTH_BIT;
+      const bool resolve_stencil = sp->ds_resolve_aspects & VK_IMAGE_ASPECT_STENCIL_BIT;
+      if (sp->ds_resolve_aspects) {
+         struct pvr_volcanic_attachment_state *dst =
+            &cmd->attachments[sp->ds_resolve_attachment];
+         dst->used_views |= view;
+         sub->has_resolve_attachment = true;
+         if (resolve_depth) {
+            cmd->resolve_mask |= BITFIELD_BIT(PVR_VOLCANIC_RESOLVE_DEPTH);
+            cmd->resolve_views[PVR_VOLCANIC_RESOLVE_DEPTH] = dst->view;
+         }
+         if (resolve_stencil) {
+            cmd->resolve_mask |= BITFIELD_BIT(PVR_VOLCANIC_RESOLVE_STENCIL);
+            cmd->resolve_views[PVR_VOLCANIC_RESOLVE_STENCIL] = dst->view;
+         }
+      }
       sub->depth_store =
          sub->has_depth_buffer &&
-         (ds->store_op == VK_ATTACHMENT_STORE_OP_STORE || has_later_ds_subpass);
+         (ds->store_op == VK_ATTACHMENT_STORE_OP_STORE || has_later_ds_subpass ||
+          resolve_depth);
       sub->stencil_store =
          sub->has_stencil_buffer &&
          (ds->stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE ||
-          has_later_ds_subpass);
+          has_later_ds_subpass || resolve_stencil);
       sub->depth_dont_care =
          sub->has_depth_buffer && !sub->depth_load && !sub->depth_clear &&
          !sub->depth_store && ds->load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
