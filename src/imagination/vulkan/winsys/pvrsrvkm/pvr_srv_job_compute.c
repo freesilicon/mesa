@@ -344,7 +344,14 @@ pvr_srv_umq_slot_release_idle(struct pvr_srv_winsys *srv_ws,
       slot->sync_fd = -1;
    }
 
-   if (srv_ctx->umq_idle_count < 4U) {
+   /* Mixed render/compute submissions can retire a burst of slots at
+    * the next frame boundary. Keep up to 64 KiB of idle pages per context
+    * (at least the original four) instead of rebuilding their PMRs and
+    * mappings on each burst. Only completed or unused slots reach here.
+    */
+   const uint64_t page_size = MAX2(srv_ws->base.page_size, 4096U);
+   const unsigned idle_limit = MAX2(4U, (64U * 1024U) / page_size);
+   if (srv_ctx->umq_idle_count < idle_limit) {
       list_addtail(&slot->link, &srv_ctx->umq_idle_slots);
       srv_ctx->umq_idle_count++;
    } else {
