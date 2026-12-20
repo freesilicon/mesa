@@ -1127,6 +1127,7 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
 struct shared_deref_global_ctx {
    struct shared_io_global_ctx global;
    const struct set *vars;
+   bool guarded;
    glsl_type_size_align_func size_align;
 };
 
@@ -1141,6 +1142,10 @@ static bool lower_shared_deref_to_global(nir_builder *b,
       if (!(modes & nir_var_mem_shared))
          return false;
 
+      /* The guarded phase already has a separate global fence. */
+      if (ctx->guarded && modes == nir_var_mem_shared &&
+          volcanic_reduction_barrier(&intr->instr))
+         return false;
       nir_intrinsic_set_memory_modes(intr, modes | nir_var_mem_global);
       return true;
    }
@@ -1250,8 +1255,14 @@ bool pco_nir_lower_shared_derefs_to_global(nir_shader *shader,
                                            bool reserve_tickets,
                                            glsl_type_size_align_func size_align)
 {
-   if (reserve_tickets)
-      NIR_PASS(_, shader, pco_nir_reserve_ticket_loop);
+   bool guarded = false;
+   if (reserve_tickets) {
+      NIR_PASS(guarded, shader, pco_nir_guard_empty_tickets, atomic_vars);
+      if (guarded)
+         data->cs.guarded_tickets = true;
+      else
+         NIR_PASS(_, shader, pco_nir_reserve_ticket_loop);
+   }
 
    struct shared_deref_global_ctx ctx = {
       .global = {
@@ -1262,6 +1273,7 @@ bool pco_nir_lower_shared_derefs_to_global(nir_shader *shader,
          .lowered_multislot = false,
       },
       .vars = atomic_vars,
+      .guarded = guarded,
       .size_align = size_align,
    };
 

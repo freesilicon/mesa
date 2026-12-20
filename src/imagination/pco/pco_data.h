@@ -194,6 +194,7 @@ typedef struct _pco_cs_data {
    bool global_shmem;
    bool local_shmem;
    bool multislot_slot_cs;
+   bool guarded_tickets;
    uint32_t global_shmem_size;
 
    unsigned usc_base_shareds;
