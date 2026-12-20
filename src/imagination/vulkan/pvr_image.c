@@ -52,6 +52,22 @@
 #include "pvr_android.h"
 #endif
 
+static bool pvr_volcanic_needs_twiddled_depth(const struct pvr_image *image)
+{
+   if (image->vk.mip_levels == 1 ||
+       !(image->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
+                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) ||
+       !vk_format_is_depth_or_stencil(image->vk.format))
+      return false;
+
+   /* Linear ZLS requires an eight-pixel pitch at every level. The TPU
+    * instead halves the base pitch down to one pixel, so the two disagree
+    * on both row starts and subsequent mip offsets in a narrow tail.
+    */
+   const uint32_t width = util_next_power_of_two(image->vk.extent.width);
+   return u_minify(width, image->vk.mip_levels - 1) < 8U;
+}
+
 static void pvr_image_init_memlayout(struct pvr_device *device,
                                      struct pvr_image *image)
 {
@@ -67,6 +83,7 @@ static void pvr_image_init_memlayout(struct pvr_device *device,
       else if (device->pdevice->dev_info.ident.arch ==
                PVR_DEVICE_ARCH_VOLCANIC &&
                !vk_format_is_block_compressed(image->vk.format) &&
+               !pvr_volcanic_needs_twiddled_depth(image) &&
                !(image->vk.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
                !(image->vk.array_layers > 1U &&
                  (image->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
