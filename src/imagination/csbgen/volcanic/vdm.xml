@@ -63,7 +63,8 @@ component streams whose QWORD0[63:56] carries an 8-bit DCE opcode.
   <enum name="INDEX_TYPE">
     <value name="UINT16" value="0" />
     <value name="UINT32" value="1" />
-    <value name="UINT8" value="2" />
+    <!-- DCE takes the VkIndexType value here. A value of 2 fetches 32-bit indices. -->
+    <value name="UINT8" value="1000265000" />
   </enum>
   <!-- [V-HW:hw_csb_render_compute] struct HANDLE_ENTRY -->
   <struct name="HANDLE_ENTRY" length="2">

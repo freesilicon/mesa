@@ -1130,6 +1130,9 @@ int main(void)
    pvr_volcanic_dce_indexed_arg_desc(idx_desc);
    assert(idx_desc[0] == 0U && idx_desc[1] == UINT64_C(0x2000000000000004));
 
+   assert((uint32_t)VOLCANIC_DCE_INDEX_TYPE_UINT8 == VK_INDEX_TYPE_UINT8);
+   assert((uint32_t)VOLCANIC_DCE_INDEX_TYPE_UINT16 == VK_INDEX_TYPE_UINT16);
+   assert((uint32_t)VOLCANIC_DCE_INDEX_TYPE_UINT32 == VK_INDEX_TYPE_UINT32);
    assert(pvr_volcanic_restart_index(VOLCANIC_DCE_INDEX_TYPE_UINT8) == UINT8_MAX);
    assert(pvr_volcanic_restart_index(VOLCANIC_DCE_INDEX_TYPE_UINT16) == UINT16_MAX);
    assert(pvr_volcanic_restart_index(VOLCANIC_DCE_INDEX_TYPE_UINT32) == UINT32_MAX);
