@@ -1517,6 +1517,9 @@ void pvr_volcanic_render_target_dataset_destroy(
 void pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
    struct pvr_rt_dataset *rt_dataset);
 
+unsigned pvr_volcanic_border_bank(VkFormat format);
+uint32_t pvr_volcanic_border_index(const struct pvr_sampler *sampler,
+                                   unsigned bank);
 VkResult pvr_volcanic_border_color_table_init(struct pvr_device *device);
 void pvr_volcanic_border_color_table_finish(struct pvr_device *device);
 VkResult pvr_volcanic_border_color_table_get_or_create_entry(

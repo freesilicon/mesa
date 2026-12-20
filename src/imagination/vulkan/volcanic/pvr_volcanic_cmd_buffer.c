@@ -2934,6 +2934,13 @@ static bool pvr_volcanic_upload_static_desc(
       memcpy(&chain, shader_src, sizeof(chain));
       chain.words[1] -= chain.meta[PVR_VOLCANIC_STORAGE_MIP_OFFSET];
       chain.meta[PVR_VOLCANIC_STORAGE_MIP_OFFSET] = 0;
+      /* WORD2.hi carries the byte pitch only in the shader copy. */
+      chain.meta[PCO_VOLCANIC_IMAGE_META_LAYER_SIZE] = 0;
+      src = (const uint8_t *)&chain;
+   } else if (binding->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+      /* WORD3.lo carries the border bank only in the shader copy. */
+      memcpy(&chain, shader_src, sizeof(chain));
+      chain.meta[PCO_VOLCANIC_IMAGE_META_BORDER_BANK] = 0;
       src = (const uint8_t *)&chain;
    }
 
@@ -2998,22 +3005,13 @@ static bool pvr_volcanic_upload_static_desc(
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
       uint32_t img_idx = 0U;
-      const void *tex_src = src;
-      struct pvr_image_descriptor storage;
-      if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-         /* The shader copy carries the byte pitch in IMAGE_WORD2.hi.
-          * Storage images have no CSC coefficients in the TPU copy.
-          */
-         memcpy(&storage, src, sizeof(storage));
-         storage.meta[PCO_VOLCANIC_IMAGE_META_LAYER_SIZE] = 0;
-         tex_src = &storage;
-      }
-      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, tex_src, 32U, 0U,
+      const bool sampled = binding->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, src, 32U, 0U,
                                                 &img_idx))
          return false;
       if (words_fit && dst_dw + 8U <= total_sh_dw) {
          sh_buf[dst_dw + 0U] = img_idx;
-         memcpy(sh_buf + dst_dw + 1U, shader_src, 24U);
+         memcpy(sh_buf + dst_dw + 1U, shader_src, sampled ? 28U : 24U);
          if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
              set->storage_pck_info) {
             const uint32_t slot =
@@ -3029,10 +3027,15 @@ static bool pvr_volcanic_upload_static_desc(
    }
 
    case VK_DESCRIPTOR_TYPE_SAMPLER: {
-      uint32_t smp_idx = 0U;
-      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, src, 16U, 0U,
-                                                &smp_idx))
+      /* Ordinary sets already own their banked heap slots. Push sets need
+       * the same immutable snapshot as an indexed access.
+       */
+      struct pvr_descriptor_set *push = set == cmd_buffer->push_set_gfx.set
+         ? cmd_buffer->push_set_gfx.set : cmd_buffer->push_set_compute.set;
+      if (set == push && !pvr_volcanic_upload_push_set(cmd_buffer, push))
          return false;
+      const uint32_t smp_idx = set->tex_state_base_idx +
+         (binding->tex_state_offset + elem * binding->tex_state_stride) / 16U;
       if (words_fit && dst_dw + 4U <= total_sh_dw) {
          sh_buf[dst_dw + 0U] = smp_idx;
          memcpy(sh_buf + dst_dw + 1U, src, 8U);
@@ -3041,10 +3044,8 @@ static bool pvr_volcanic_upload_static_desc(
                    src + ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * sizeof(uint64_t),
                    PCO_SAMPLER_META_COUNT * sizeof(uint32_t));
          }
-         if (!pvr_volcanic_upload_gather_sampler(cmd_buffer, src,
-                                                 dst_dw + 8U < total_sh_dw,
-                                                 &sh_buf[dst_dw + 8U]))
-            return false;
+         if (dst_dw + 8U < total_sh_dw)
+            sh_buf[dst_dw + 8U] = smp_idx + PCO_VOLCANIC_SAMPLER_BANK_COUNT;
       }
       break;
    }

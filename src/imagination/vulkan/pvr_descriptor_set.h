@@ -39,7 +39,7 @@ struct pvr_descriptor_set_layout_binding {
 
    /* Volcanic persistent texture_state_heap layout for in-memory sets. */
    uint32_t tex_state_offset; /** Byte offset inside tex_state_bo (~0U if none). */
-   uint32_t tex_state_stride; /** Byte stride inside tex_state_bo (16/32/64 or 0). */
+   uint32_t tex_state_stride; /** Byte stride inside tex_state_bo (0 if unused). */
 };
 
 struct pvr_descriptor_set_layout {
