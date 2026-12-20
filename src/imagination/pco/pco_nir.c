@@ -2042,7 +2042,8 @@ static bool volcanic_cs_atomic_op_supported(nir_intrinsic_instr *intr)
 static bool volcanic_cs_has_supported_atomics(nir_shader *nir,
                                               unsigned max_instances,
                                               bool *has_atomics_out,
-                                              bool *all_supported_out)
+                                              bool *all_supported_out,
+                                              bool *buffer_atomics_out)
 {
    const unsigned wg_size = nir->info.workgroup_size[0] *
                             nir->info.workgroup_size[1] *
@@ -2051,6 +2052,7 @@ static bool volcanic_cs_has_supported_atomics(nir_shader *nir,
                             wg_size > 0U && wg_size <= max_instances;
    bool has_atomics = false;
    bool all_supported = single_slot;
+   bool buffer_atomics = false;
 
    nir_foreach_function_impl (impl, nir) {
       nir_foreach_block (block, impl) {
@@ -2067,8 +2069,21 @@ static bool volcanic_cs_has_supported_atomics(nir_shader *nir,
                nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
                is_shared_atomic = d && nir_deref_mode_is(d, nir_var_mem_shared);
             }
-            if (!is_shared_atomic)
+            if (!is_shared_atomic) {
+               switch (intr->intrinsic) {
+               case nir_intrinsic_ssbo_atomic:
+               case nir_intrinsic_ssbo_atomic_swap:
+               case nir_intrinsic_global_atomic:
+               case nir_intrinsic_global_atomic_swap:
+               case nir_intrinsic_global_atomic_2x32:
+               case nir_intrinsic_global_atomic_swap_2x32:
+                  buffer_atomics = true;
+                  break;
+               default:
+                  break;
+               }
                continue;
+            }
             has_atomics = true;
             if (!volcanic_cs_atomic_op_supported(intr))
                all_supported = false;
@@ -2080,6 +2095,8 @@ static bool volcanic_cs_has_supported_atomics(nir_shader *nir,
       *has_atomics_out = has_atomics;
    if (all_supported_out)
       *all_supported_out = all_supported;
+   if (buffer_atomics_out)
+      *buffer_atomics_out = buffer_atomics;
    return has_atomics;
 }
 
@@ -2120,13 +2137,16 @@ static bool volcanic_spill_shmem(nir_shader *nir,
 
    bool has_atomics = false;
    bool all_supported = true;
+   bool buffer_atomics = false;
    volcanic_cs_has_supported_atomics(nir, max_instances,
-                                     &has_atomics, &all_supported);
+                                     &has_atomics, &all_supported, &buffer_atomics);
    /* The single-slot restriction is for atomic emulation, not ordinary
     * local loads and stores. Two-slot CSF4 already uses those in hybrid
-    * tiles, with an AP rendezvous between phases.
+    * tiles, with an AP rendezvous between phases. Keep the old placement
+    * for buffer atomics: moving an exchange tile to Common Store slowed
+    * a contended SSBO min/max by 9% without removing any DMA atomics.
     */
-   if (!all_supported && (has_atomics || !two_slot_csf4))
+   if (!all_supported && (has_atomics || !two_slot_csf4 || buffer_atomics))
       return true;
 
    unsigned required_bytes = nir->info.shared_size;
@@ -2488,7 +2508,7 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
    bool partitioned = false;
    if (can_partition && atomic_vars->entries > 0U) {
       bool all_supported = true;
-      volcanic_cs_has_supported_atomics(nir, max_instances, NULL, &all_supported);
+      volcanic_cs_has_supported_atomics(nir, max_instances, NULL, &all_supported, NULL);
 
       unsigned atomic_bytes = 0U, local_bytes = 0U, total_bytes = 0U;
       nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared) {

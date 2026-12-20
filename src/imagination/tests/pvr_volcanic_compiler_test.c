@@ -4080,7 +4080,7 @@ static void test_volcanic_two_slot_reductions(pco_ctx *ctx)
    /* The tile, two scalars and one scratch dword per lane exactly fill
     * the CSF4 budget. One extra dword still fits with global scalars.
     */
-   enum { EXCHANGE, PAIR, SAME_ADDRESS, MIXED, LIVE_RETURN, OVER_BUDGET };
+   enum { EXCHANGE, BUFFER_ATOMIC, PAIR, SAME_ADDRESS, MIXED, LIVE_RETURN, OVER_BUDGET };
    for (unsigned mode = EXCHANGE; mode <= OVER_BUDGET; mode++) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "two_slot_reduction");
@@ -4095,7 +4095,7 @@ static void test_volcanic_two_slot_reductions(pco_ctx *ctx)
       nir_store_array_var(&b, tile, id, id, 1);
       nir_def *old = NULL;
       nir_deref_instr *lo = NULL, *hi = NULL;
-      if (mode != EXCHANGE) {
+      if (mode >= PAIR) {
          nir_variable *bins = nir_variable_create(
             b.shader, nir_var_mem_shared,
             glsl_array_type(glsl_uint_type(), 2, 0), "bins");
@@ -4114,7 +4114,11 @@ static void test_volcanic_two_slot_reductions(pco_ctx *ctx)
                   nir_var_mem_shared);
       nir_def *peer = nir_ixor(&b, id, nir_imm_int(&b, 128));
       nir_def *result = nir_load_array_var(&b, tile, peer);
-      if (mode != EXCHANGE) {
+      if (mode == BUFFER_ATOMIC) {
+         nir_def *target = nir_vec2(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 2));
+         nir_global_atomic_2x32(&b, 32, target, result, .atomic_op = nir_atomic_op_umin);
+      }
+      if (mode >= PAIR) {
          result = nir_iadd(&b, result, nir_load_deref(&b, lo));
          result = nir_iadd(&b, result, nir_load_deref(&b, hi));
       }
@@ -4135,6 +4139,11 @@ static void test_volcanic_two_slot_reductions(pco_ctx *ctx)
       assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
       struct volcanic_cs_shmem_scan scan = scan_volcanic_cs_shmem_binary(
          pco_shader_binary_data(shader), pco_shader_binary_size(shader) / 4);
+      if (mode == BUFFER_ATOMIC) {
+         assert(data.cs.global_shmem && !data.cs.local_shmem && scan.dma_atom == 1);
+         ralloc_free(b.shader);
+         continue;
+      }
       assert(data.cs.local_shmem && scan.cs_ldmov && scan.cs_stmov);
       if (mode == EXCHANGE || mode == PAIR || mode == SAME_ADDRESS) {
          assert(!data.cs.global_shmem && !data.cs.multislot_slot_cs);
