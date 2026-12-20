@@ -6821,6 +6821,17 @@ static void test_volcanic_half_blend(pco_ctx *ctx)
       { PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_BLEND_ADD, -0.8125f, { 0xb9c5, 0xb9c5 } },
       { PIPE_FORMAT_R11G11B10_FLOAT, PIPE_BLEND_ADD, -0.8125f, { 0x211f, 0x211f } },
       { PIPE_FORMAT_R11G11B10_FLOAT, PIPE_BLEND_ADD, 0.8125f, { 0x39ee, 0x39ee } },
+      /* RGB = DstColor * DstAlpha with alpha writes disabled. Round the
+       * two operands separately, e.g. (384/1023) * (1/3) for 0.375.
+       */
+      { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.125f, { 0, 0 } },
+      { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.375f, { 0x3001, 0x3001 } },
+      /* Both ties round up to even: 512/1023 and 2/3. */
+      { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.5f, { 0x3557, 0x3557 } },
+      { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.625f, { 0x36aa, 0x36aa } },
+      { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.875f, { 0x3b00, 0x3b00 } },
+      { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, -0.5f, { 0, 0 } },
+      { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 1.25f, { 0x3c00, 0x3c00 } },
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
@@ -6842,6 +6853,12 @@ static void test_volcanic_half_blend(pco_ctx *ctx)
                   PIPE_BLENDFACTOR_INV_SRC_ALPHA },
          .alpha = { cases[i].alpha, PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_ZERO },
       };
+      if (cases[i].format == PIPE_FORMAT_R10G10B10A2_UNORM) {
+         data.fs.blend_opts.rt[0].colormask = 0x7;
+         data.fs.blend_opts.rt[0].rgb = (nir_lower_blend_channel){
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_DST_ALPHA,
+         };
+      }
       pco_preprocess_nir(ctx, b.shader, &data);
       data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0, .count = 2 };
       pco_lower_nir(ctx, b.shader, &data);

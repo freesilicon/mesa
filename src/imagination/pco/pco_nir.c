@@ -2831,14 +2831,13 @@ static bool volcanic_lower_coverage(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
-/* R11G11B10 lives in signed half lanes until PBE emit. A negative value
- * left on tile by an earlier draw must not cancel a later contribution.
- * Apply the unsigned lower bound to the blend destination only, before
- * PFO adds any loads for disabled writes or discarded fragments.
+/* These attachments live in signed half lanes until PBE emit. Restore the
+ * destination domain for blending before PFO adds any loads for disabled
+ * writes or discarded fragments.
  */
-static bool volcanic_lower_ufloat_blend_dst(nir_builder *b,
-                                            nir_intrinsic_instr *intr,
-                                            void *data)
+static bool volcanic_lower_blend_dst(nir_builder *b,
+                                     nir_intrinsic_instr *intr,
+                                     void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_output || intr->def.num_components != 4)
       return false;
@@ -2849,12 +2848,27 @@ static bool volcanic_lower_ufloat_blend_dst(nir_builder *b,
 
    const nir_lower_blend_options *opts = data;
    const unsigned rt = sem.location - FRAG_RESULT_DATA0;
-   if (rt >= ARRAY_SIZE(opts->rt) || !opts->rt[rt].colormask ||
-       opts->rt[rt].format != PIPE_FORMAT_R11G11B10_FLOAT)
+   if (rt >= ARRAY_SIZE(opts->rt) || !opts->rt[rt].colormask)
       return false;
 
    b->cursor = nir_after_instr(&intr->instr);
    nir_def *dst = &intr->def;
+   if (opts->rt[rt].format == PIPE_FORMAT_R10G10B10A2_UNORM) {
+      /* A previous draw can leave an out-of-range result or fractional
+       * destination alpha on tile. Reconstruct the attachment codes before
+       * applying factors, including DST_ALPHA for RGB-only writes.
+       */
+      nir_def *scale = nir_imm_vec4(b, 1023.0f, 1023.0f, 1023.0f, 3.0f);
+      nir_def *codes = nir_f2i32_rtne(b, nir_fmul(b, nir_fsat(b, dst), scale));
+      nir_def *color = nir_fdiv(b, nir_i2f32(b, codes), scale);
+      nir_def_rewrite_uses_after(dst, color);
+      return true;
+   }
+
+   if (opts->rt[rt].format != PIPE_FORMAT_R11G11B10_FLOAT)
+      return false;
+
+   /* A negative value must not cancel a later contribution. */
    nir_def *clamped = nir_fmax_imm(b, dst, 0.0);
    nir_def *color = nir_color_mask(b, clamped, dst, opts->rt[rt].colormask);
    nir_def_rewrite_uses_after(dst, color);
@@ -3308,7 +3322,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
          if (is_volcanic && nir->info.fs.uses_fbfetch_output)
             NIR_PASS(_, nir, nir_shader_intrinsics_pass,
-                     volcanic_lower_ufloat_blend_dst, nir_metadata_control_flow,
+                     volcanic_lower_blend_dst, nir_metadata_control_flow,
                      &data->fs.blend_opts);
       }
 
