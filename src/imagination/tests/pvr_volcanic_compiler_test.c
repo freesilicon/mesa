@@ -11528,6 +11528,57 @@ compile_volcanic_tex_test_fs(pco_ctx *ctx,
    return sh;
 }
 
+static void test_volcanic_cube_gradients(pco_ctx *ctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "cube_face_gradients");
+   b.shader->info.internal = false;
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+   tex->op = nir_texop_txd;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 3;
+   tex->texture_index = tex->sampler_index = pco_pack_desc(0, 0);
+
+   /* On -X the face axes are Z and -Y. Include radial components in
+    * both derivatives; they must cancel, leaving positive zeroes.
+    */
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                     nir_imm_vec3(&b, -2.0f, 0.5f, 1.0f));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_ddx,
+                                     nir_imm_vec3(&b, -1.0f, 0.25f, 1.5f));
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ddy,
+                                     nir_imm_vec3(&b, 1.0f, -0.75f, -0.5f));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   pco_data data = { 0 };
+   test_check(pco_nir_lower_tex(b.shader, &data, ctx), "lower cube sample");
+   while (nir_opt_constant_folding(b.shader) || nir_opt_copy_prop(b.shader))
+      continue;
+
+   const float expected[] = { -2.0f, 0.5f, 1.0f, 0.25f, 0, 0, 0.125f, 0, 0 };
+   unsigned samples = 0;
+   nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *smp = nir_instr_as_intrinsic(instr);
+         if (smp->intrinsic != nir_intrinsic_smp_pco)
+            continue;
+         samples++;
+         for (unsigned i = 0; i < ARRAY_SIZE(expected); i++) {
+            nir_scalar value = nir_scalar_resolved(smp->src[0].ssa, i);
+            test_check(nir_scalar_is_const(value) &&
+                          nir_scalar_as_uint(value) == fui(expected[i]),
+                       "cube direction and interleaved face gradients");
+         }
+      }
+   }
+   test_check(samples == 1, "one cube sample");
+   ralloc_free(b.shader);
+}
+
 static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -11710,7 +11761,6 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
       };
       unsigned comps[3] = { 2U, 3U, 3U };
       uint8_t expect_dmn[3] = { 1U, 2U, 2U };
-      uint8_t expect_lodm[3] = { 2U, 2U, 1U }; /* Cube txd lowered to Cube txl. */
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "volcanic_txd_grad");
       b.shader->info.internal = false;
@@ -11752,10 +11802,10 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
          len = pco_volcanic_packet_len(words + w, count - w);
          struct pco_volcanic_smp dec;
          if (pco_volcanic_decode_smp(words + w, len, &dec, NULL) &&
-             dec.dmn == expect_dmn[i] && dec.lodm == expect_lodm[i])
+             dec.dmn == expect_dmn[i] && dec.lodm == 2U)
             saw_grad = true;
       }
-      test_check(saw_grad, "textureGrad ISA_SMP lodm=2 emitted");
+      test_check(saw_grad, "textureGrad ISA_SMP LOD mode");
       ralloc_free(b.shader);
    }
 
@@ -15029,6 +15079,7 @@ int main(void)
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);
    test_volcanic_array_tao_elision(volcanic_ctx);
+   test_volcanic_cube_gradients(volcanic_ctx);
    test_volcanic_dxvk_smp_alphatst_cov(volcanic_ctx);
    test_volcanic_wide_subgroups(volcanic_ctx);
    test_volcanic_wave3c_subgroup_and_add64(volcanic_ctx);
@@ -15120,6 +15171,8 @@ int main(void)
       pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, &runtime_info, NULL);
       test_check(csf4_ctx != NULL, "pco_ctx_create csf4");
       test_volcanic_atomic_wait(csf4_ctx);
+      test_volcanic_cube_gradients(csf4_ctx);
+      test_volcanic_dxvk_smp_alphatst_cov(csf4_ctx);
 
       void *mem_ctx = ralloc_context(NULL);
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
