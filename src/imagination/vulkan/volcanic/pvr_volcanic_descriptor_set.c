@@ -142,12 +142,18 @@ static void pvr_volcanic_write_buffer_desc(
    }
 }
 
+/* Keep the original view format for copies to immutable samplers. The
+ * packed image alone cannot distinguish BGRA from a swizzled RGBA view.
+ * This metadata is not part of the sampler words sent to the TPU.
+ */
+#define COMBINED_VIEW_FORMAT PCO_SAMPLER_META_RSVD0
+
 static void pvr_volcanic_write_sampler(
    struct pvr_descriptor_set *set,
    const struct pvr_descriptor_set_layout_binding *binding,
    uint32_t elem,
    const struct pvr_sampler *sampler,
-   const void *image_state)
+   VkFormat format)
 {
    uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
    uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);
@@ -156,20 +162,14 @@ static void pvr_volcanic_write_sampler(
    const struct pvr_sampler_descriptor *desc = sampler ? &sampler->descriptor : NULL;
    struct pvr_sampler_descriptor adjusted;
 
-   /* The TPU uses the alpha lane for F10F11F11 border blue. Both blacks
-    * have identical RGB, and the image swizzle supplies the missing alpha.
-    * Select transparent black for this pair, not for the shared sampler.
-    */
-   if (image_state && sampler &&
-       sampler->border_color_table_index == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK) {
-      uint64_t word;
-      memcpy(&word, image_state, sizeof(word));
-      const struct VOLCANIC_TEXSTATE_IMAGE_WORD0 image =
-         pvr_csb_unpack(&word, TEXSTATE_IMAGE_WORD0);
-      if (image.texformat == VOLCANIC_TEXSTATE_FORMAT_F10F11F11) {
+   /* Select the encoding for this pair, not for the shared sampler. */
+   if (format != VK_FORMAT_UNDEFINED && sampler &&
+       (sampler->border_color_table_index == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK ||
+        sampler->vk.border_color == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT)) {
+      const uint32_t index = pvr_volcanic_combined_border_index(sampler, format);
+      if (index != sampler->border_color_table_index) {
          adjusted = *desc;
-         adjusted.words[1] = pvr_volcanic_pack_tex_sampler_word1(
-            VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+         adjusted.words[1] = pvr_volcanic_pack_tex_sampler_word1(index);
          adjusted.gather_words[1] = adjusted.words[1];
          desc = &adjusted;
       }
@@ -180,6 +180,11 @@ static void pvr_volcanic_write_sampler(
          memcpy(dst + offset, desc, sizeof(*desc));
       else
          memset(dst + offset, 0, sizeof(*desc));
+
+      if (binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+         struct pvr_combined_image_sampler_descriptor *combined = (void *)dst;
+         combined->sampler.meta[COMBINED_VIEW_FORMAT] = format;
+      }
    }
 
    if (tex_dst && binding->tex_state_stride >= offset + sizeof(desc->words)) {
@@ -365,9 +370,8 @@ static void pvr_volcanic_write_combined(
 
    if (binding->immutable_samplers)
       sampler = binding->immutable_samplers[elem];
-   pvr_volcanic_write_sampler(
-      set, binding, elem, sampler,
-      iview ? &iview->image_state[PVR_TEXTURE_STATE_SAMPLE] : NULL);
+   pvr_volcanic_write_sampler(set, binding, elem, sampler,
+                              iview ? iview->vk.format : VK_FORMAT_UNDEFINED);
 }
 
 void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
@@ -392,7 +396,7 @@ void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
                                     binding,
                                     i,
                                     binding->immutable_samplers[i],
-                                    NULL);
+                                    VK_FORMAT_UNDEFINED);
          pvr_volcanic_publish_desc(set, binding, i, 1);
       }
    }
@@ -492,7 +496,7 @@ void pvr_volcanic_write_descriptor_set(struct pvr_device *device,
          if (binding->immutable_samplers)
             break;
          VK_FROM_HANDLE(pvr_sampler, sampler, write->pImageInfo[j].sampler);
-         pvr_volcanic_write_sampler(set, binding, elem, sampler, NULL);
+         pvr_volcanic_write_sampler(set, binding, elem, sampler, VK_FORMAT_UNDEFINED);
          break;
       }
 
@@ -586,8 +590,12 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
             }
             if (db->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
                 db->immutable_samplers) {
+               const struct pvr_combined_image_sampler_descriptor *combined =
+                  (const void *)pvr_volcanic_desc_dst(src, sb, si);
+               const VkFormat format = combined && sb->stride >= sizeof(*combined)
+                  ? combined->sampler.meta[COMBINED_VIEW_FORMAT] : VK_FORMAT_UNDEFINED;
                pvr_volcanic_write_sampler(dst, db, di, db->immutable_samplers[di],
-                                          pvr_volcanic_desc_dst(dst, db, di));
+                                          format);
             }
             if (db->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
                uint32_t pck_info = PVR_PCK_FORMAT_INVALID;
@@ -669,7 +677,7 @@ void pvr_volcanic_update_descriptor_set_with_template(
             const VkDescriptorImageInfo *info =
                (const VkDescriptorImageInfo *)elem_data;
             VK_FROM_HANDLE(pvr_sampler, sampler, info->sampler);
-            pvr_volcanic_write_sampler(set, binding, elem, sampler, NULL);
+            pvr_volcanic_write_sampler(set, binding, elem, sampler, VK_FORMAT_UNDEFINED);
             break;
          }
 

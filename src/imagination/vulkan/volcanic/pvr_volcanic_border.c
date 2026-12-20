@@ -226,6 +226,79 @@ static void pvr_volcanic_border_pack_single(
    }
 }
 
+/* The enhanced TPU reads A for scalar formats, AR for pairs and RGA for
+ * packed RGB. Keep alternate encodings at fixed offsets from each logical
+ * slot so a formatless sampler can be shared by differently sized views.
+ */
+enum border_bank {
+   BORDER_RGBA,
+   BORDER_AR,
+   BORDER_RGA,
+   BORDER_BGRA,
+   BORDER_BANK_COUNT,
+};
+
+/* The hardware index is 12 bits. The allocation bitmap and the advertised
+ * sampler limit count logical slots, not their physical encodings.
+ */
+static_assert(BORDER_BANK_COUNT * VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES <= 4096U,
+              "border color index overflow");
+
+static enum border_bank border_bank_for_format(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R8_SNORM:
+   case VK_FORMAT_R8G8_UNORM:
+   case VK_FORMAT_R8G8_SNORM:
+   case VK_FORMAT_R16_UNORM:
+   case VK_FORMAT_R16_SNORM:
+   case VK_FORMAT_R16G16_UNORM:
+   case VK_FORMAT_R16G16_SNORM:
+   case VK_FORMAT_R16_SFLOAT:
+   case VK_FORMAT_R16G16_SFLOAT:
+   case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_D16_UNORM:
+   case VK_FORMAT_D32_SFLOAT:
+   case VK_FORMAT_X8_D24_UNORM_PACK32:
+   case VK_FORMAT_D24_UNORM_S8_UINT:
+   case VK_FORMAT_D32_SFLOAT_S8_UINT:
+      return BORDER_AR;
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+   case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+   case VK_FORMAT_B5G6R5_UNORM_PACK16:
+      return BORDER_RGA;
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      return BORDER_BGRA;
+   default:
+      return BORDER_RGBA;
+   }
+}
+
+uint32_t pvr_volcanic_combined_border_index(const struct pvr_sampler *sampler,
+                                            VkFormat format)
+{
+   const uint32_t index = sampler->border_color_table_index;
+   const enum border_bank bank = border_bank_for_format(format);
+   const struct pvr_device *device = vk_to_pvr_device(sampler->vk.base.device);
+   if (bank == BORDER_RGBA ||
+       !PVR_HAS_FEATURE(&device->pdevice->dev_info, tpu_border_colour_enhanced))
+      return index;
+
+   /* For formats without alpha the image swizzle supplies one. */
+   if (index == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK)
+      return bank == BORDER_BGRA ? index : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+
+   if (index < PVR_VOLCANIC_BORDER_BUILTIN_COUNT ||
+       sampler->vk.border_color != VK_BORDER_COLOR_FLOAT_CUSTOM_EXT ||
+       sampler->vk.format != VK_FORMAT_UNDEFINED)
+      return index;
+
+   return index + bank * VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES;
+}
+
 static void pvr_volcanic_border_fill_entry(
    struct pvr_volcanic_border_color_table *table,
    uint32_t index,
@@ -239,15 +312,27 @@ static void pvr_volcanic_border_fill_entry(
     */
    if (PVR_HAS_FEATURE(dev_info, tpu_border_colour_enhanced)) {
       struct pvr_volcanic_border_value *values = table->table->bo->map;
-      union pipe_color_union entry = *color;
+      union pipe_color_union entries[BORDER_BANK_COUNT] = {
+         [BORDER_RGBA] = *color,
+         [BORDER_AR] = *color,
+         [BORDER_RGA] = *color,
+         [BORDER_BGRA] = *color,
+      };
+      entries[BORDER_AR].ui[3] = color->ui[0];
+      entries[BORDER_AR].ui[0] = color->ui[1];
+      entries[BORDER_RGA].ui[3] = color->ui[2];
 
-      /* F10F11F11 takes its blue border component from the alpha lane.
-       * The format has no alpha, so duplicate blue for typed custom colors.
-       */
-      if (vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
-         entry.f[3] = entry.f[2];
+      entries[BORDER_BGRA].ui[0] = color->ui[2];
+      entries[BORDER_BGRA].ui[2] = color->ui[0];
 
-      memcpy(values[index].value, &entry, sizeof(values[index].value));
+      /* Typed samplers also work without a combined descriptor. */
+      if (!is_int && vk_format != VK_FORMAT_UNDEFINED)
+         entries[BORDER_RGBA] = entries[border_bank_for_format(vk_format)];
+
+      for (unsigned i = 0; i < BORDER_BANK_COUNT; i++) {
+         const unsigned slot = index + i * VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES;
+         memcpy(values[slot].value, &entries[i], sizeof(values[slot].value));
+      }
       return;
    }
 
@@ -287,7 +372,7 @@ VkResult pvr_volcanic_border_color_table_init(struct pvr_device *device)
    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
    const size_t entry_stride =
       PVR_HAS_FEATURE(dev_info, tpu_border_colour_enhanced)
-         ? sizeof(struct pvr_volcanic_border_value)
+         ? BORDER_BANK_COUNT * sizeof(struct pvr_volcanic_border_value)
          : sizeof(struct pvr_volcanic_border_entry);
    const uint32_t table_size =
       entry_stride * VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES;

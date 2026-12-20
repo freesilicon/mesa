@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
+#include "hwdef/volcanic_hw_defs.h"
 #include "pvr_volcanic_draw_shader.h"
 #include "pvr_volcanic_xfb_shader.h"
 #include "pvr_volcanic_indexed_push_spv.h"
@@ -1296,8 +1297,11 @@ static void check_combined_cache(
 
 static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
                                    VkDevice device,
+                                   VkImageView rg,
                                    VkImageView rgb,
-                                   VkImageView rgba)
+                                   VkImageView bgra,
+                                   VkImageView rgba,
+                                   bool custom)
 {
    LOAD_DEV(vkCreateSampler);
    LOAD_DEV(vkDestroySampler);
@@ -1308,10 +1312,17 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    LOAD_DEV(vkAllocateDescriptorSets);
    LOAD_DEV(vkUpdateDescriptorSets);
 
+   const VkSamplerCustomBorderColorCreateInfoEXT color = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+      .customBorderColor.float32 = { 0.125f, 0.25f, 0.5f, 0.75f },
+      .format = VK_FORMAT_UNDEFINED,
+   };
    const VkSamplerCreateInfo ci = {
       .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .pNext = custom ? &color : NULL,
       .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
-      .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+      .borderColor = custom ? VK_BORDER_COLOR_FLOAT_CUSTOM_EXT
+                            : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
    };
    VkSampler sampler;
    assert(p_vkCreateSampler(device, &ci, NULL, &sampler) == VK_SUCCESS);
@@ -1345,9 +1356,12 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    /* Change the view without changing the sampler. The immutable destination
     * must reselect its own border on copy, including the switch back to RGBA.
     */
-   for (unsigned i = 0; i < 2; i++) {
+   const VkImageView views[] = { rg, rgb, bgra, rgba };
+   const unsigned banks[] = { 1, 2, 3, 0 };
+   const unsigned base = pvr_sampler_from_handle(sampler)->border_color_table_index;
+   for (unsigned i = 0; i < ARRAY_SIZE(views); i++) {
       const VkDescriptorImageInfo image = {
-         sampler, i ? rgba : rgb, VK_IMAGE_LAYOUT_GENERAL,
+         sampler, views[i], VK_IMAGE_LAYOUT_GENERAL,
       };
       const VkWriteDescriptorSet write = {
          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
@@ -1359,8 +1373,10 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
       };
       p_vkUpdateDescriptorSets(device, 1, &write, 1, &copy);
       assert(!memcmp(drv->mapping, descriptor_pool_bytes(drv), drv->size));
-      const unsigned expected = i ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
-                                  : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+      const unsigned expected = custom
+         ? base + banks[i] * VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES
+         : (i < 2 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+                  : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
       for (unsigned b = 0; b < 2; b++) {
          const struct pvr_descriptor_set_layout_binding *binding =
             &drv->layout->bindings[b];
@@ -1875,7 +1891,24 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
          .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1 } };
       assert(p_vkCreateImageView(device, &ds_iv, NULL, &views[4]) == VK_SUCCESS);
 
-      check_combined_borders(p_vkGetDeviceProcAddr, device, views[2], views[0]);
+      struct transfer_test_image rg = make_test_image(
+         p_vkGetDeviceProcAddr, device, VK_FORMAT_R16G16_SFLOAT,
+         (VkExtent3D){32, 32, 1}, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT);
+      const VkImageViewCreateInfo rg_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = rg.image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R16G16_SFLOAT,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+      };
+      VkImageView rg_view;
+      assert(p_vkCreateImageView(device, &rg_info, NULL, &rg_view) == VK_SUCCESS);
+      for (unsigned custom = 0; custom < 2; custom++)
+         check_combined_borders(p_vkGetDeviceProcAddr, device, rg_view,
+                                views[2], views[3], views[0], custom);
+      p_vkDestroyImageView(device, rg_view, NULL);
+      p_vkUnmapMemory(device, rg.memory);
+      p_vkDestroyImage(device, rg.image, NULL);
+      p_vkFreeMemory(device, rg.memory, NULL);
 
       VkAttachmentDescription atts[5] = { 0 };
       VkAttachmentReference colors[4];
@@ -7137,6 +7170,7 @@ static int run_shim_test_cache(enum fence_mode mode,
       .pQueuePriorities = &queue_prio,
    };
    const char *enabled_extensions[] = { VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME,
+                                       VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
                                        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
                                        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
                                        VK_KHR_MAINTENANCE_6_EXTENSION_NAME,
@@ -7149,8 +7183,14 @@ static int run_shim_test_cache(enum fence_mode mode,
                                        VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
                                        VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME,
                                        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME };
+   const VkPhysicalDeviceCustomBorderColorFeaturesEXT border_feature = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+      .customBorderColors = VK_TRUE,
+      .customBorderColorWithoutFormat = VK_TRUE,
+   };
    const VkPhysicalDeviceDynamicRenderingFeatures dyn_rendering_feature = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+      .pNext = (void *)&border_feature,
       .dynamicRendering = VK_TRUE,
    };
    const VkPhysicalDeviceBufferDeviceAddressFeatures bda_feature = {
