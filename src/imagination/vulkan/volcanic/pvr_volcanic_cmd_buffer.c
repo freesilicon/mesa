@@ -5879,21 +5879,21 @@ pvr_volcanic_usc_append(uint32_t *out,
  * consuming a result. Keep sl0..2 for EMITPIX and use only the four temps
  * already allocated for layered and tile-buffer stores.
  */
-static bool eot_layer_wait(uint32_t *out, uint32_t *n)
+static bool emit_layer_wait(uint32_t *out, uint32_t cap, uint32_t *n)
 {
    uint32_t w[4];
    const unsigned len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
       .op = PCO_VOLCANIC_CTRL_NOP, .fence_wait = 1U,
    }, w);
-   return pvr_volcanic_usc_append(out, PVR_VOLCANIC_EOT_USC_MAX_DW, n, w, len);
+   return pvr_volcanic_usc_append(out, cap, n, w, len);
 }
 
-static bool eot_layer_op(uint32_t *out, uint32_t *n,
-                         enum pco_volcanic_int_res_fmt op,
-                         struct pco_volcanic_reg dst,
-                         struct pco_volcanic_reg a,
-                         struct pco_volcanic_reg b,
-                         struct pco_volcanic_reg c)
+static bool emit_layer_op(uint32_t *out, uint32_t cap, uint32_t *n,
+                          enum pco_volcanic_int_res_fmt op,
+                          struct pco_volcanic_reg dst,
+                          struct pco_volcanic_reg a,
+                          struct pco_volcanic_reg b,
+                          struct pco_volcanic_reg c)
 {
    uint32_t w[4];
    const unsigned len = pco_volcanic_encode_int(&(struct pco_volcanic_int){
@@ -5914,18 +5914,18 @@ static bool eot_layer_op(uint32_t *out, uint32_t *n,
       .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
       .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
    }, w);
-   return pvr_volcanic_usc_append(out, PVR_VOLCANIC_EOT_USC_MAX_DW, n, w, len) &&
-          eot_layer_wait(out, n);
+   return pvr_volcanic_usc_append(out, cap, n, w, len) &&
+          emit_layer_wait(out, cap, n);
 }
 
-static bool eot_layer_imm(uint32_t *out, uint32_t *n, uint32_t value)
+static bool emit_layer_imm(uint32_t *out, uint32_t cap, uint32_t *n, uint32_t value)
 {
    uint32_t w[4];
    const unsigned len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
       .op = PCO_VOLCANIC_CTRL_LIMM, .bcc = 1U, .dst = 3U,
       .imm = value, .min_words = 2U,
    }, w);
-   return len == 2U && pvr_volcanic_usc_append(out, PVR_VOLCANIC_EOT_USC_MAX_DW, n, w, len);
+   return len == 2U && pvr_volcanic_usc_append(out, cap, n, w, len);
 }
 
 static bool eot_layer_shr16(uint32_t *out, uint32_t *n, struct pco_volcanic_reg r)
@@ -5943,7 +5943,7 @@ static bool eot_layer_shr16(uint32_t *out, uint32_t *n, struct pco_volcanic_reg 
       .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
    }, w);
    return pvr_volcanic_usc_append(out, PVR_VOLCANIC_EOT_USC_MAX_DW, n, w, len) &&
-          eot_layer_wait(out, n);
+          emit_layer_wait(out, PVR_VOLCANIC_EOT_USC_MAX_DW, n);
 }
 
 struct pvr_volcanic_eot_rt {
@@ -6186,7 +6186,8 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(
          const struct pco_volcanic_reg imm = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 3);
          const struct pco_volcanic_reg off = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0);
          const struct pco_volcanic_reg carry = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1);
-         if (!eot_layer_op(out, &n, PCO_VOLCANIC_INT_ALU_MUL, off, layer, zero, imm))
+         const uint32_t cap = PVR_VOLCANIC_EOT_USC_MAX_DW;
+         if (!emit_layer_op(out, cap, &n, PCO_VOLCANIC_INT_ALU_MUL, off, layer, zero, imm))
             return 0U;
 
          /* Split the low stride at bit 16 when the product can overflow.
@@ -6194,18 +6195,18 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(
           * the 256 framebuffer layers supported by the driver.
           */
          if (stride_lo > UINT32_MAX / 255U) {
-            if (!eot_layer_imm(out, &n, stride_lo & 0xffffU) ||
-                !eot_layer_op(out, &n, PCO_VOLCANIC_INT_ALU_MUL, carry, layer, zero, imm) ||
+            if (!emit_layer_imm(out, cap, &n, stride_lo & 0xffffU) ||
+                !emit_layer_op(out, cap, &n, PCO_VOLCANIC_INT_ALU_MUL, carry, layer, zero, imm) ||
                 !eot_layer_shr16(out, &n, carry) ||
-                !eot_layer_imm(out, &n, stride_lo >> 16) ||
-                !eot_layer_op(out, &n, PCO_VOLCANIC_INT_ALU_MAD, carry, layer, carry, imm) ||
+                !emit_layer_imm(out, cap, &n, stride_lo >> 16) ||
+                !emit_layer_op(out, cap, &n, PCO_VOLCANIC_INT_ALU_MAD, carry, layer, carry, imm) ||
                 !eot_layer_shr16(out, &n, carry) ||
-                !eot_layer_op(out, &n, PCO_VOLCANIC_INT_ALU_ADD, hi, hi, carry, zero))
+                !emit_layer_op(out, cap, &n, PCO_VOLCANIC_INT_ALU_ADD, hi, hi, carry, zero))
                return 0U;
          }
          if (stride_hi &&
-             (!eot_layer_imm(out, &n, stride_hi) ||
-              !eot_layer_op(out, &n, PCO_VOLCANIC_INT_ALU_MAD, hi, layer, hi, imm)))
+             (!emit_layer_imm(out, cap, &n, stride_hi) ||
+              !emit_layer_op(out, cap, &n, PCO_VOLCANIC_INT_ALU_MAD, hi, layer, hi, imm)))
             return 0U;
 
          /* Native IADD takes low, offset and explicit high in src0..2.
@@ -6233,7 +6234,7 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(
          if (!pvr_volcanic_usc_append(out, PVR_VOLCANIC_EOT_USC_MAX_DW, &n, w, len))
             return 0U;
 
-         if (!eot_layer_imm(out, &n, flags_hi))
+         if (!emit_layer_imm(out, cap, &n, flags_hi))
             return 0U;
 
          /* Re-merge upper PBESTATE_STATE_WORD1 flags into sl1: sl1 += sl3, fw=W1, sf=W0. */
@@ -6533,14 +6534,14 @@ pvr_volcanic_bgnd_load_prepare_image(const struct pvr_image_view *iview,
                                      unsigned *out_accum_bytes,
                                      bool *out_raw)
 {
+   const struct pvr_image *img = pvr_image_view_get_image(iview);
    memcpy(img_words, iview->image_state[0].words, 16U);
    memcpy(img_words + 2U, iview->image_state[0].meta, 16U);
-   if (view_index) {
+   if (view_index && img->memlayout != PVR_MEMLAYOUT_3DTWIDDLED) {
       /* The unshifted address occupies WORD1[44:0] in both stride and
        * twiddled descriptors. Preserve the layout-specific upper fields;
        * the image view already includes baseArrayLayer.
        */
-      const struct pvr_image *img = pvr_image_view_get_image(iview);
       const uint64_t offset = (uint64_t)view_index * img->planes[0].layer_size;
       assert((img_words[1] & BITFIELD64_MASK(45)) + offset <= BITFIELD64_MASK(45));
       img_words[1] += offset;
@@ -6599,6 +6600,8 @@ struct pvr_volcanic_bgnd_mrt_rt {
    uint8_t load_pck_idx_addr;
    uint8_t load_channels;
    bool load_raw;
+   bool volume;
+   uint32_t zslice;
    uint8_t clear_word_count;
    uint32_t clear_words[PVR_CLEAR_COLOR_ARRAY_SIZE];
 };
@@ -6866,13 +6869,42 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
             coord_packed = true;
          }
 
+         if (rt->volume) {
+            /* The unnormalized nearest fetch needs a third coordinate in
+             * r2. Unlike PBE, SMP doesn't add the render target ID for us.
+             */
+            const struct pco_volcanic_reg z = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2);
+            const struct pco_volcanic_reg layer =
+               pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_RENDER_TGT_ID);
+            if (!emit_layer_imm(out, out_cap, &n, rt->zslice) ||
+                !emit_layer_op(out, out_cap, &n, PCO_VOLCANIC_INT_ALU_ADD, z, layer,
+                               pco_vreg(PCO_VOLCANIC_BANK_SLOT, 3),
+                               pco_vreg(PCO_VOLCANIC_BANK_SC, 0)))
+               return 0U;
+            len = pco_volcanic_encode_mov(&(struct pco_volcanic_mov){
+               .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
+               .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+               .sf = 1U,
+               .fence_set = 1U,
+               .dst = z,
+               .src = z,
+               .bst_len = pco_vreg_none(),
+               .conv_fmt = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0),
+               .idx_addr = pco_vreg(PCO_VOLCANIC_BANK_IMM, 84), /* U32 to F32 */
+               .idx_mod = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1),
+            }, w);
+            if (!pvr_volcanic_usc_append(out, out_cap, &n, w, len) ||
+                !pvr_volcanic_usc_append(out, out_cap, &n, d0_nop, 2U))
+               return 0U;
+         }
+
          const uint8_t smp_dst = smp_bank ? 12U : 4U;
          len = pco_volcanic_encode_smp(&(struct pco_volcanic_smp){
             .cc = PCO_VOLCANIC_CC_EXEC_MASK,
             .sf = PCO_VOLCANIC_SF_1,
             .fence_wait = 1U,
             .fence_set = 0U,
-            .dmn = 1U,
+            .dmn = rt->volume ? 2U : 1U,
             .lodm = 1U,
             .chan = rt->load_raw ? rt->load_outputs - 1U : 3U,
             .sb_mode = 3U,
@@ -7106,10 +7138,12 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       if (iview && (sub_cmd->color_store_mask & BITFIELD_BIT(i))) {
          const struct pvr_image *img = pvr_image_view_get_image(iview);
          const VkFormat format = iview->vk.format;
+         const bool volume = img->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
+         const uint32_t layer = iview->vk.base_array_layer + sub_cmd->view_index;
          const VkImageSubresource resource = {
             .aspectMask = iview->vk.aspects,
             .mipLevel = iview->vk.base_mip_level,
-            .arrayLayer = iview->vk.base_array_layer + sub_cmd->view_index,
+            .arrayLayer = volume ? 0U : layer,
          };
          VkSubresourceLayout layout;
          pvr_get_image_subresource_layout(img, &resource, &layout);
@@ -7127,8 +7161,6 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
          pbe_info.surface_addr =
             img->fbcdc.bound ? img->fbcdc.encoded_addr
                              : PVR_DEV_ADDR_OFFSET(img->dev_addr, layout.offset);
-         if (sub_cmd->layers > 1U)
-            layer_stride = layout.arrayPitch;
          pbe_info.packmode = pvr_arch_get_pbe_packmode(format);
          pbe_info.mrt_index = i;
          pbe_info.source_pos =
@@ -7153,9 +7185,22 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
             (img->fbcdc.bound && img->memlayout != PVR_MEMLAYOUT_LINEAR)
                ? img->planes[0].physical_extent.height
                : extent.height);
-         pbe_info.memlayout = img->memlayout == PVR_MEMLAYOUT_LINEAR
-                                 ? VOLCANIC_PBESTATE_MEMLAYOUT_STRIDE
-                                 : VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D;
+         if (volume) {
+            /* Each mip is a grid of 4x4x4 cubes. PBE adds the render target
+             * ID to zslice; arrayPitch would skip the entire mip chain.
+             */
+            pbe_info.memlayout = VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_3D;
+            pbe_info.size_x_log2 = MAX2(pbe_info.size_x_log2, 2U);
+            pbe_info.size_y_log2 = MAX2(pbe_info.size_y_log2, 2U);
+            pbe_info.size_z_log2 = util_logbase2_ceil(MAX2(extent.depth, 4U));
+            pbe_info.zslice = layer;
+         } else {
+            if (sub_cmd->layers > 1U)
+               layer_stride = layout.arrayPitch;
+            pbe_info.memlayout = img->memlayout == PVR_MEMLAYOUT_LINEAR
+                                    ? VOLCANIC_PBESTATE_MEMLAYOUT_STRIDE
+                                    : VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_2D;
+         }
          pbe_info.fbc_mode = img->fbcdc.bound ? img->fbcdc.tile_shape
                                               : VOLCANIC_PBESTATE_FBC_MODE_NONE;
          /* The format swizzle selects storage channels for RGBA reads.
@@ -7342,9 +7387,11 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       }
    }
 
-   /* Packet 54 §3: LOAD_OP_LOAD BGND texture-load path (single-RT0 fastpath). */
+   /* The single-RT0 fast path only emits a 2D fetch. */
    if (active_clear_mask == 0U && active_load_mask == 1U &&
-       cmd_buffer->color_views[0]) {
+       cmd_buffer->color_views[0] &&
+       pvr_image_view_get_image(cmd_buffer->color_views[0])->memlayout !=
+          PVR_MEMLAYOUT_3DTWIDDLED) {
       if (!device->heaps.texture_state_heap) {
          cmd_buffer->status = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
@@ -7496,6 +7543,9 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
             rt->load_pck_idx_addr = (uint8_t)pck_idx_addr;
             rt->load_channels = (uint8_t)channels;
             rt->load_raw = raw;
+            rt->volume = pvr_image_view_get_image(iview)->memlayout ==
+                         PVR_MEMLAYOUT_3DTWIDDLED;
+            rt->zslice = iview->vk.base_array_layer + sub_cmd->view_index;
             if (rt->in_tile_buffer)
                tb_used_mask |= BITFIELD_BIT(rt->tile_buffer_idx);
             load_count++;

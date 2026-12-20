@@ -910,6 +910,21 @@ int main(void)
    assert(prw1.maxclip_x == 1079U && prw1.maxclip_y == 2423U);
    assert(prw2.linestride == 2047U);
 
+   /* 32x16x8 volume, slice 6. Check the layout encoding independently of
+    * the generated unpacker, including the adjacent size and slice fields.
+    */
+   const struct pvr_volcanic_pbe_info volume = {
+      .memlayout = VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_3D,
+      .size_x_log2 = 5,
+      .size_y_log2 = 4,
+      .size_z_log2 = 3,
+      .zslice = 6,
+   };
+   pvr_volcanic_pack_pbe_reg_words(&volume, pbe_rw);
+   assert(pbe_rw[0] == (UINT64_C(6) << 39 | UINT64_C(3) << 34 |
+                        UINT64_C(4) << 29 | UINT64_C(5) << 24 |
+                        UINT64_C(2) << 22 | UINT64_C(0x1a2100)));
+
    /* 4b. Golden 64x64 linear R8G8B8A8_UNORM PBE REG_WORD0..2 check:
     *     RW0 = bit8(memlayout_en=1) | swiz(0,1,2,3) = 0x00000000001A2100
     *     RW1 = (0<<48)|(63<<32)|(0<<16)|63          = 0x0000003F0000003F
