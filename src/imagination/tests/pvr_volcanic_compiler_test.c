@@ -7429,6 +7429,58 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
    ralloc_free(mem_ctx);
 }
 
+static void test_volcanic_fragment_global_writes(pco_ctx *ctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "fragment_global_writes");
+   b.shader->info.internal = false;
+   nir_def *one = nir_imm_int(&b, 1);
+   nir_def *addr = nir_vec2(&b, nir_imm_int(&b, 0), one);
+   nir_def *old = nir_global_atomic_2x32(&b, 32, addr, one,
+                                          .atomic_op = nir_atomic_op_iadd);
+   nir_def *prior = nir_global_atomic_swap_2x32(&b, 32, addr, old, one,
+                                                 .atomic_op = nir_atomic_op_cmpxchg);
+   nir_store_global_2x32(&b, prior, addr, .write_mask = 1, .align_mul = 4);
+   nir_global_atomic_2x32(&b, 32, addr, one, .atomic_op = nir_atomic_op_ior);
+   nir_global_atomic_2x32(&b, 32, addr, one, .atomic_op = nir_atomic_op_ixor,
+                          .access = ACCESS_INCLUDE_HELPERS);
+
+   pco_data data = { 0 };
+   data.fs.z_replicate = ~0u;
+   data.fs.rasterization_samples = 1;
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   nir_validate_shader(b.shader, "after fragment global write lowering");
+
+   /* No source-level branches: only the explicit opt-out should be
+    * unconditional. Exercise both returning and unused atomics.
+    */
+   unsigned guarded = 0, unconditional = 0;
+   nir_foreach_block (block, b.impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_global_atomic_pco &&
+             intr->intrinsic != nir_intrinsic_global_atomic_swap_pco &&
+             intr->intrinsic != nir_intrinsic_store_global_2x32)
+            continue;
+
+         bool conditional = block->cf_node.parent->type == nir_cf_node_if;
+         if (nir_intrinsic_access(intr) & ACCESS_INCLUDE_HELPERS) {
+            test_check(!conditional, "explicit helper access stays unguarded");
+            unconditional++;
+         } else {
+            test_check(conditional, "fragment global write excludes helpers");
+            guarded++;
+         }
+      }
+   }
+   test_check(guarded == 4 && unconditional == 1, "all global writes retained");
+   ralloc_free(b.shader);
+}
+
 static void test_volcanic_color_only_discard(pco_ctx *volcanic_ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -14405,6 +14457,7 @@ int main(void)
    test_volcanic_3d_blend_and_bit_fixes(volcanic_ctx);
    test_volcanic_quad_derivatives(volcanic_ctx);
    test_volcanic_msaa_no_isp_feedback(volcanic_ctx);
+   test_volcanic_fragment_global_writes(volcanic_ctx);
    test_volcanic_color_only_discard(volcanic_ctx);
    test_volcanic_int_minmax_and_tiled_bounds(volcanic_ctx);
    test_volcanic_csf4_global_shmem_slot_sr(volcanic_ctx, &runtime_info);
