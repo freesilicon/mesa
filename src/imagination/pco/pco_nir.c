@@ -2925,6 +2925,30 @@ out:
    return partitioned;
 }
 
+struct volcanic_coverage_state {
+   unsigned samples;
+   bool csf5;
+};
+
+static bool volcanic_uniform_alpha(nir_def *alpha)
+{
+   /* nir_lower_alpha_to_coverage selects between the original alpha and
+    * 1.0 using draw metadata. Trace just the alpha lane, not the RGB inputs.
+    */
+   nir_scalar s = nir_scalar_resolved(alpha, 0);
+   if (nir_scalar_is_alu(s) && nir_scalar_as_alu(s)->op == nir_op_bcsel)
+      s = nir_scalar_chase_alu_src(s, 1);
+
+   if (nir_scalar_is_const(s))
+      return true;
+   if (!nir_scalar_is_intrinsic(s))
+      return false;
+
+   nir_intrinsic_instr *load = nir_scalar_as_intrinsic(s);
+   return load->intrinsic == nir_intrinsic_load_push_constant &&
+          nir_src_is_const(load->src[0]);
+}
+
 /* Distribute four thresholds per sample across a 2x2 quad with dither
  * ranks [0, 2; 3, 1]. Each nibble below is the mask for one more covered
  * sample, in order 0, 1 at 2x and 0, 3, 1, 2 at 4x.
@@ -2936,13 +2960,23 @@ static bool volcanic_lower_coverage(nir_builder *b, nir_intrinsic_instr *intr,
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *xy = nir_f2u32(b, nir_load_tile_coord_pco(b, 2));
-   nir_def *x = nir_iand_imm(b, nir_channel(b, xy, 0), 1);
-   nir_def *y = nir_iand_imm(b, nir_channel(b, xy, 1), 1);
-   nir_def *rank = nir_ixor(b, nir_ishl_imm(b, x, 1), nir_imul_imm(b, y, 3));
+   const struct volcanic_coverage_state *state = data;
+   nir_def *rank;
+   /* CSF5 uses the first threshold of each group for a constant or
+    * directly pushed alpha, even if the other color lanes vary. For
+    * example, the first covered sample at 4x starts at code 8, not 32.
+    */
+   if (state->csf5 && volcanic_uniform_alpha(intr->src[0].ssa)) {
+      rank = nir_imm_int(b, 0);
+   } else {
+      nir_def *xy = nir_f2u32(b, nir_load_tile_coord_pco(b, 2));
+      nir_def *x = nir_iand_imm(b, nir_channel(b, xy, 0), 1);
+      nir_def *y = nir_iand_imm(b, nir_channel(b, xy, 1), 1);
+      rank = nir_ixor(b, nir_ishl_imm(b, x, 1), nir_imul_imm(b, y, 3));
+   }
    nir_def *a = nir_fsat(b, nir_f2f32(b, intr->src[0].ssa));
    /* Round alpha to eight bits before rounding to a coverage step. */
-   const unsigned samples = ((const pco_fs_data *)data)->rasterization_samples;
+   const unsigned samples = state->samples;
    const unsigned step = 256 / (samples * 4);
    nir_def *unorm = nir_f2u32(b, nir_fadd_imm(b, nir_fmul_imm(b, a, 255), 0.5f));
    nir_def *steps = nir_ushr_imm(b, nir_iadd_imm(b, unorm, step / 2),
@@ -3429,12 +3463,18 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             /* The sample check discards individual invocations. At pixel
              * rate it would apply the sample-zero decision to every sample.
              */
-            if (is_volcanic && data->fs.rasterization_samples > 1) {
-               data->fs.uses.sample_shading = true;
-               if (data->fs.rasterization_samples <= 4)
+            if (is_volcanic) {
+               struct volcanic_coverage_state state = {
+                  .samples = data->fs.rasterization_samples,
+                  .csf5 = cdm_csf == 5,
+               };
+               if (state.samples > 1)
+                  data->fs.uses.sample_shading = true;
+               if ((state.samples == 1 && state.csf5) ||
+                   state.samples == 2 || state.samples == 4)
                   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                            volcanic_lower_coverage, nir_metadata_control_flow,
-                           &data->fs);
+                           &state);
             }
          }
 

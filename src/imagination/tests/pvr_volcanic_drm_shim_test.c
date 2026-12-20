@@ -3419,6 +3419,9 @@ static void check_opaque_blend_hsr_cases(
    }
 }
 
+static const uint32_t *uploaded_words(struct pvr_volcanic_cmd_buffer *cmd,
+                                      pvr_dev_addr_t addr, unsigned count);
+
 static void check_async_gpu_transfer_and_pipelining(
    PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    VkDevice device,
@@ -3902,9 +3905,9 @@ static void check_async_gpu_transfer_and_pipelining(
                           &gpu_clr, 1, &clr_rng);
    const VkImageBlit gpu_blit = {
       .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-      .srcOffsets = { { 0, 0, 0 }, { 4, 4, 1 } },
+      .srcOffsets = { { 4, 0, 0 }, { 0, 4, 1 } },
       .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-      .dstOffsets = { { 0, 0, 0 }, { 4, 4, 1 } },
+      .dstOffsets = { { 1, 2, 0 }, { 7, 8, 1 } },
    };
    struct pvr_image *blit_pvr = pvr_image_from_handle(gpu_blit_img.image);
    blit_pvr->vma->bo->is_imported = true;
@@ -3917,6 +3920,15 @@ static void check_async_gpu_transfer_and_pipelining(
       struct pvr_volcanic_sub_cmd, link);
    assert(blit_sub->type == PVR_SUB_CMD_TYPE_GRAPHICS);
    assert(blit_sub->writes_external_bo);
+   /* One triangle for the scaled, reflected blit. DRAW2 precedes the
+    * terminating PPP update.
+    */
+   assert(blit_sub->draw_count == 1);
+   const uint64_t *end_qw = (const uint64_t *)blit_sub->control_stream.next;
+   assert(end_qw - (const uint64_t *)blit_sub->control_stream.start >= 2);
+   const struct VOLCANIC_DCE_DRAW2 blit_draw = pvr_csb_unpack(end_qw - 2, DCE_DRAW2);
+   assert(uploaded_words(pvr_volcanic_cmd_buffer_from_handle(gpu_xfer_cb),
+                         blit_draw.draw_data_addr, 4)[0] == 3);
    const VkBufferImageCopy bc1_copy = {
       .bufferOffset = 0,
       .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
@@ -6078,6 +6090,38 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
       const VkCommandBufferBeginInfo bi = {
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       };
+
+      /* Neither CLEAR nor a final DONT_CARE may discard the contents
+       * crossing a suspend/resume boundary, including a middle segment.
+       */
+      {
+         VkRenderingAttachmentInfo color = col_att, ds = st_att;
+         color.storeOp = ds.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         ds.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+         VkRenderingInfo split = ri;
+         split.pColorAttachments = &color;
+         split.pDepthAttachment = split.pStencilAttachment = &ds;
+         VkCommandBuffer cb;
+         assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+         for (unsigned i = 0; i < 3; i++) {
+            const bool resume = i != 0, suspend = i != 2;
+            split.flags = (resume ? VK_RENDERING_RESUMING_BIT : 0) |
+                          (suspend ? VK_RENDERING_SUSPENDING_BIT : 0);
+            p_vkCmdBeginRendering(cb, &split);
+            const struct pvr_volcanic_sub_cmd *sub =
+               pvr_volcanic_cmd_buffer_from_handle(cb)->current_sub_cmd;
+            assert(sub && sub->color_load_mask == resume);
+            assert(sub->color_clear_mask == !resume);
+            assert(sub->color_store_mask == suspend);
+            assert(sub->depth_clear == !resume && sub->stencil_clear == !resume);
+            assert(sub->depth_load == resume && sub->stencil_load == resume);
+            assert(sub->depth_store == suspend && sub->stencil_store == suspend);
+            p_vkCmdEndRendering(cb);
+         }
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
+      }
 
       /* Disabling fragment shader output alone does not prevent ISP writes.
        * Toggle discard without rebinding a pipeline that writes both aspects.
