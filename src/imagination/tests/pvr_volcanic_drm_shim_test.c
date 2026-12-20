@@ -3199,7 +3199,8 @@ static void check_async_gpu_transfer_and_pipelining(
                       (VkExtent3D){ 16, 8, 1 }, 1, 2, xfer_usage);
    struct transfer_test_image img_b =
       make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_R8G8B8A8_UNORM,
-                      (VkExtent3D){ 16, 8, 1 }, 1, 2, xfer_usage);
+                      (VkExtent3D){ 16, 8, 1 }, 1, 2,
+                      xfer_usage | VK_IMAGE_USAGE_STORAGE_BIT);
 
    VkCommandBuffer gpu_cb = VK_NULL_HANDLE;
    assert(p_vkAllocateCommandBuffers(device, cb_alloc, &gpu_cb) == VK_SUCCESS);
@@ -3472,6 +3473,57 @@ static void check_async_gpu_transfer_and_pipelining(
                           0, NULL, 1, &release, 0, NULL);
    buffer_bo->is_exported = false;
    assert(ext->current_sub_cmd->writes_external_bo);
+   assert(p_vkEndCommandBuffer(ext_cb) == VK_SUCCESS);
+   /* CSF5: a storage image upload must finish before a compute shader can
+    * read and overwrite it. A transfer-only dependency stays in the kick.
+    */
+   assert(p_vkResetCommandBuffer(ext_cb, 0) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(ext_cb, &begin) == VK_SUCCESS);
+   p_vkCmdCopyBufferToImage(ext_cb, buf, img_b.image, VK_IMAGE_LAYOUT_GENERAL,
+                            1, &b2i_1d);
+   struct pvr_volcanic_sub_cmd *upload = ext->current_sub_cmd;
+   assert(upload && upload->type == PVR_SUB_CMD_TYPE_COMPUTE);
+   VkImageMemoryBarrier storage = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = img_b.image,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2 },
+   };
+   p_vkCmdPipelineBarrier(ext_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                          0, NULL, 0, NULL, 1, &storage);
+   assert(ext->current_sub_cmd == upload);
+   storage.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+   p_vkCmdPipelineBarrier(ext_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                          0, NULL, 0, NULL, 1, &storage);
+   assert(!ext->current_sub_cmd);
+
+   /* Global dependencies must also work. A new kick must not inherit the
+    * storage destination from the preceding one.
+    */
+   const VkMemoryBarrier memory = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+   };
+   p_vkCmdCopyBufferToImage(ext_cb, buf, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                            1, &b2i_1d);
+   p_vkCmdPipelineBarrier(ext_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                          1, &memory, 0, NULL, 0, NULL);
+   assert(ext->current_sub_cmd);
+   p_vkCmdCopyImage(ext_cb, img_a.image, VK_IMAGE_LAYOUT_GENERAL,
+                    img_b.image, VK_IMAGE_LAYOUT_GENERAL, 1, &i2i);
+   p_vkCmdPipelineBarrier(ext_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                          1, &memory, 0, NULL, 0, NULL);
+   assert(!ext->current_sub_cmd);
    assert(p_vkEndCommandBuffer(ext_cb) == VK_SUCCESS);
    p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &ext_cb);
 
