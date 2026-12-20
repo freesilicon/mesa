@@ -49,6 +49,7 @@
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 #include "vk_log.h"
+#include "vk_synchronization.h"
 
 bool
 pvr_volcanic_rt_dataset_is_idle(struct pvr_rt_dataset *rt_dataset)
@@ -1353,6 +1354,15 @@ static void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
       sub->writes_external_bo = true;
 }
 
+static void mark_image_copy_dst(struct pvr_volcanic_sub_cmd *sub,
+                                const struct pvr_image *image)
+{
+   pvr_volcanic_mark_bo_write(sub, image->vma);
+   if (sub && sub->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+       (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT))
+      sub->copied_to_storage_image = true;
+}
+
 static void pvr_volcanic_sub_cmd_mark_external_write(
    struct pvr_volcanic_sub_cmd *sub,
    const struct pvr_image_view *view)
@@ -2427,6 +2437,26 @@ static void pvr_volcanic_split_render(struct pvr_volcanic_cmd_buffer *cmd)
    pvr_volcanic_cmd_buffer_end_sub_cmd(cmd);
 }
 
+/* On CSF5, the in-stream CDM fence can leave a storage image with a mix
+ * of uploaded and shader-written texels after an imageLoad/imageStore pair.
+ * End the copy kick at the dependency. Include global barriers and aggregate
+ * stage masks: the consuming descriptors need not be known at record time.
+ */
+static bool storage_copy_needs_split(const struct pvr_device *device,
+                                     const struct pvr_volcanic_sub_cmd *sub,
+                                     const VkDependencyInfo *info)
+{
+   if (!sub->copied_to_storage_image || !info ||
+       PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
+                             cdm_control_stream_format, 5U) != 5U)
+      return false;
+
+   const VkPipelineStageFlags2 src = vk_collect_dependency_info_src_stages(info);
+   const VkPipelineStageFlags2 dst = vk_collect_dependency_info_dst_stages(info);
+   return (vk_expand_src_stage_flags2(src) & VK_PIPELINE_STAGE_2_COPY_BIT) &&
+          (vk_expand_dst_stage_flags2(dst) & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+}
+
 void PVR_PER_ARCH(CmdPipelineBarrier2)(
    VkCommandBuffer commandBuffer,
    const VkDependencyInfo *pDependencyInfo)
@@ -2507,8 +2537,9 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
           * DRAM before subsequent draws sample the attachment via subpassLoad. */
          pvr_volcanic_split_render(cmd_buffer);
       } else if (device->volcanic.split_barrier_subcmd ||
-          (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
-           device->volcanic.split_compute_barrier_subcmd)) {
+                 (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+                  (device->volcanic.split_compute_barrier_subcmd ||
+                   storage_copy_needs_split(device, sub_cmd, pDependencyInfo)))) {
          pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
       } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
                  (mode >= PVR_VOLCANIC_CDM_FENCE_TIER2A ||
@@ -4279,13 +4310,13 @@ VkResult pvr_volcanic_init_transfer_programs(struct pvr_device *device)
          pvr_dev_addr_t coeff_exec = PVR_DEV_ADDR(
             coeff->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
          pds_info.coeff_doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
-            dev_info, coeff_exec, 2U, false, false, false);
+            dev_info, coeff_exec, 2U, false, false);
       }
 
       pvr_dev_addr_t usc_exec = PVR_DEV_ADDR(
          prog->usc_bo->dev_addr.addr - device->heaps.usc_heap->base_addr.addr);
       pds_info.doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
-         dev_info, usc_exec, specs[i].usc_temps, false, false, false);
+         dev_info, usc_exec, specs[i].usc_temps, false, false);
 
       struct pvr_volcanic_compute_pds_prog pds_prog = { 0 };
       pvr_volcanic_emit_compute_pds(&pds_info, &pds_prog);
@@ -5344,8 +5375,10 @@ static void pvr_volcanic_cmd_copy_buffer_image(
          /* Linear and twiddle copies use CDM. GPU render paths already
           * track the attachment store; CPU fallbacks complete inline.
           */
-         pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd,
-                                    to_image ? img->vma : buf->vma);
+         if (to_image)
+            mark_image_copy_dst(cmd_buffer->current_sub_cmd, img);
+         else
+            pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, buf->vma);
       } else {
          if (to_image) {
             pvr_volcanic_record_copy_buffer_to_image_region(cmd_buffer,
@@ -5492,7 +5525,7 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
       }
 
       if (handled) {
-         pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst_img->vma);
+         mark_image_copy_dst(cmd_buffer->current_sub_cmd, dst_img);
       } else {
          pvr_volcanic_record_copy_image_region(cmd_buffer,
                                                pCopyImageInfo->srcImage,

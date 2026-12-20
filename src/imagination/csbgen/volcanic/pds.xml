@@ -56,8 +56,7 @@ SPDX-License-Identifier: MIT
     <field name="temps" start="33" end="39" type="uint">
       <define name="UNIT_SIZE" value="2" />
     </field>
-    <field name="instance_rate" start="32" end="32" type="bool" />
-    <field name="sample_rate" start="31" end="31" type="bool" />
+    <field name="sample_rate" start="31" end="32" type="DOUTU_SAMPLE_RATE" />
     <field name="mode" start="30" end="30" type="bool" />
     <field name="exe_addr" start="0" end="29" shift="2" type="address" />
   </struct>

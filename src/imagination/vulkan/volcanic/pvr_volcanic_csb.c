@@ -255,11 +255,19 @@ void pvr_volcanic_pack_cdm_terminate_kernel(pvr_dev_addr_t pds_data_offset,
    pvr_volcanic_pack_cdm_kernel(&info, dwords_out);
 }
 
+/* The rate is one two-bit field on both packet layouts. SELECTIVE does
+ * not provide per-sample depth feedback for a sample-shaded fragment.
+ */
+static enum VOLCANIC_PDSINST_DOUTU_SAMPLE_RATE doutu_rate(bool sample_rate)
+{
+   return sample_rate ? VOLCANIC_PDSINST_DOUTU_SAMPLE_RATE_FULL
+                      : VOLCANIC_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE;
+}
+
 uint64_t pvr_volcanic_pack_pds_doutu_src0(pvr_dev_addr_t usc_exec_offset,
                                           uint32_t usc_temps,
                                           bool mode,
-                                          bool sample_rate,
-                                          bool instance_rate)
+                                          bool sample_rate)
 {
    const uint32_t temps_2reg = (usc_temps + 1U) >> 1;
    uint64_t word = 0U;
@@ -269,8 +277,7 @@ uint64_t pvr_volcanic_pack_pds_doutu_src0(pvr_dev_addr_t usc_exec_offset,
 
    pvr_csb_pack (&word, PDSINST_DOUT_FIELDS_DOUTU_SRC0, doutu) {
       doutu.temps = temps_2reg;
-      doutu.instance_rate = instance_rate;
-      doutu.sample_rate = sample_rate;
+      doutu.sample_rate = doutu_rate(sample_rate);
       doutu.mode = mode;
       doutu.exe_addr = PVR_DEV_ADDR(usc_exec_offset.addr & UINT64_C(0xffffffff));
    }
@@ -283,8 +290,7 @@ uint64_t pvr_volcanic_pack_pds_doutu_src0_for_dev(
    pvr_dev_addr_t usc_exec_offset,
    uint32_t usc_temps,
    bool mode,
-   bool sample_rate,
-   bool instance_rate)
+   bool sample_rate)
 {
    const uint32_t cdm_csf =
       dev_info ? PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U)
@@ -293,18 +299,15 @@ uint64_t pvr_volcanic_pack_pds_doutu_src0_for_dev(
       const uint32_t temps_2reg = (usc_temps + 1U) >> 1;
       assert((usc_exec_offset.addr & 3U) == 0U);
       assert(temps_2reg <= 0x7fU);
-      /* CSF4 DOUTU_SRC0.sample_rate[34:33] uses DOUTU_SAMPLE_RATE_FULL (2)
-       * for per-sample execution; SELECTIVE (1) does not vary sr16 per sample.
-       */
+      /* CSF4 places the rate at [34:33] rather than [32:31]. */
       return (usc_exec_offset.addr & UINT64_C(0xfffffffc)) |
              ((uint64_t)(mode ? 1U : 0U) << 32) |
-             ((uint64_t)(sample_rate ? 2U : 0U) << 33) |
-             ((uint64_t)(instance_rate ? 1U : 0U) << 34) |
+             ((uint64_t)doutu_rate(sample_rate) << 33) |
              ((uint64_t)temps_2reg << 35);
    }
 
    return pvr_volcanic_pack_pds_doutu_src0(
-      usc_exec_offset, usc_temps, mode, sample_rate, instance_rate);
+      usc_exec_offset, usc_temps, mode, sample_rate);
 }
 
 /* Noipa: GCC analyzes the visible definition when pack is inlined/called
@@ -687,7 +690,7 @@ void pvr_volcanic_emit_fragment_pds(
     *   data[3] = 0 (16-byte chunk pad)
     */
    const uint64_t doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
-      dev_info, usc_exec_offset, usc_temps, false /* mode=0 */, sample_rate, false);
+      dev_info, usc_exec_offset, usc_temps, false /* mode=0 */, sample_rate);
 
    prog_out->code[0] = pvr_volcanic_pack_pds_inst_doutu(false, true, 0U, 2U);
    prog_out->code_size_dw = 1U;
@@ -727,7 +730,7 @@ void pvr_volcanic_emit_vertex_pds(
     *   data[3..]  (const32[3..]): optional DOUTW SRC1 words for VertexID / InstanceID
     */
    const uint64_t doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
-      dev_info, info->usc_exec_offset, info->usc_temps, false /* mode=0 */, false, false);
+      dev_info, info->usc_exec_offset, info->usc_temps, false /* mode=0 */, false);
 
    if (info->has_vertex_id && !info->has_instance_id) {
       /* Silicon-proven shipping 2-dw VS-PDS:
@@ -836,7 +839,7 @@ void pvr_volcanic_emit_vertex_pds_vbo(
    memset(prog_out, 0, sizeof(*prog_out));
 
    const uint64_t doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
-      dev_info, info->usc_exec_offset, info->usc_temps, false, false, false);
+      dev_info, info->usc_exec_offset, info->usc_temps, false, false);
    const uint32_t doutu_lo = (uint32_t)(doutu_src0 & 0xffffffffU);
    const uint32_t doutu_hi = (uint32_t)(doutu_src0 >> 32);
    const uint32_t lo = (uint32_t)(info->buffer_addr.addr & 0xffffffffU);
@@ -949,7 +952,7 @@ void pvr_volcanic_emit_vertex_pds_vbo_multi(
    memset(prog_out, 0, sizeof(*prog_out));
 
    const uint64_t doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
-      dev_info, info->usc_exec_offset, info->usc_temps, false, false, false);
+      dev_info, info->usc_exec_offset, info->usc_temps, false, false);
    const uint32_t doutu_lo = (uint32_t)(doutu_src0 & 0xffffffffU);
    const uint32_t doutu_hi = (uint32_t)(doutu_src0 >> 32);
 
