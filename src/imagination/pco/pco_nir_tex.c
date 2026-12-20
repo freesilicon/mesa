@@ -712,9 +712,6 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       params.lod_ddx = tex_srcs[nir_tex_src_ddx];
       params.lod_ddy = tex_srcs[nir_tex_src_ddy];
 
-      if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
-         project_cube_gradients(b, tex_srcs[nir_tex_src_coord], &params);
-
       if (is_2d_view_of_3d) {
          params.lod_ddx = nir_pad_vector(b, params.lod_ddx, 3);
          params.lod_ddx =
@@ -759,6 +756,12 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       params.coords = use_int_coords ? int_coords : float_coords;
       BITSET_CLEAR(tex_src_set, nir_tex_src_coord);
    }
+
+   /* Only the direction contributes to the footprint. Use the coordinates
+    * after process_coords() has split off any array layer.
+    */
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && params.lod_ddx)
+      project_cube_gradients(b, params.coords, &params);
 
    nir_def *proj = NULL;
    if (BITSET_TEST(tex_src_set, nir_tex_src_projector)) {
