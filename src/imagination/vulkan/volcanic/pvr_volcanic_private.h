@@ -873,7 +873,6 @@ struct pvr_volcanic_sub_cmd {
    pvr_dev_addr_t bgnd_tex_state_addr;
    uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
    uint32_t last_ppp_count;
-   pvr_dev_addr_t last_ppp_addr;
    bool last_ppp_valid;
    uint64_t last_ps_entry[2];
    uint64_t last_ps_entry_va;

@@ -8821,6 +8821,7 @@ static void pvr_volcanic_emit_dce_draw_common(
    const VkRect2D area = sub_cmd->render_area;
    uint64_t sc_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
    uint64_t vp_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
+   float viewports[PVR_VOLCANIC_MAX_VIEWPORTS][6];
    bool has_draw_bbox = false;
    uint16_t draw_min_x = 0U, draw_min_y = 0U, draw_max_x = 0U, draw_max_y = 0U;
    for (uint32_t v = 0U; v < effective_vp_count; v++) {
@@ -8837,14 +8838,10 @@ static void pvr_volcanic_emit_dce_draw_common(
       const float vp_x1_f = MAX2(cur_vp.x, cur_vp.x + cur_vp.width);
       const float vp_y0_f = MIN2(cur_vp.y, cur_vp.y + cur_vp.height);
       const float vp_y1_f = MAX2(cur_vp.y, cur_vp.y + cur_vp.height);
-      const int64_t vp_x0_i =
-         (int64_t)vp_x0_f - ((float)(int64_t)vp_x0_f > vp_x0_f ? 1 : 0);
-      const int64_t vp_x1_ceil =
-         (int64_t)vp_x1_f + ((float)(int64_t)vp_x1_f < vp_x1_f ? 1 : 0);
-      const int64_t vp_y0_i =
-         (int64_t)vp_y0_f - ((float)(int64_t)vp_y0_f > vp_y0_f ? 1 : 0);
-      const int64_t vp_y1_ceil =
-         (int64_t)vp_y1_f + ((float)(int64_t)vp_y1_f < vp_y1_f ? 1 : 0);
+      const int64_t vp_x0_i = (int64_t)floorf(vp_x0_f);
+      const int64_t vp_x1_ceil = (int64_t)ceilf(vp_x1_f);
+      const int64_t vp_y0_i = (int64_t)floorf(vp_y0_f);
+      const int64_t vp_y1_ceil = (int64_t)ceilf(vp_y1_f);
       const int64_t fb_lim_x = (int64_t)fb_w;
       const int64_t fb_lim_y = (int64_t)fb_h;
       const uint16_t vp_min_x = (uint16_t)CLAMP(vp_x0_i, 0, fb_lim_x);
@@ -8855,6 +8852,17 @@ static void pvr_volcanic_emit_dce_draw_common(
          MAX2((int64_t)vp_min_y, vp_y1_ceil), (int64_t)vp_min_y, fb_lim_y);
       vp_rects[v] = pvr_volcanic_pack_dce_scissor_rect(vp_min_x, vp_max_x,
                                                        vp_min_y, vp_max_y);
+
+      /* Build the transform while the viewport is live. Collapse culled
+       * polygons outside the guard band, without changing the clip rects.
+       */
+      float *a = viewports[v];
+      a[0] = cull_all_tris ? -2.0f : cur_vp.x + cur_vp.width * 0.5f;
+      a[1] = cull_all_tris ? 0.0f : cur_vp.width * 0.5f;
+      a[2] = cull_all_tris ? -2.0f : cur_vp.y + cur_vp.height * 0.5f;
+      a[3] = cull_all_tris ? 0.0f : cur_vp.height * 0.5f;
+      a[4] = cull_all_tris ? -2.0f : cur_vp.minDepth;
+      a[5] = cull_all_tris ? 0.0f : cur_vp.maxDepth - cur_vp.minDepth;
 
       uint16_t eff_min_x = sc_inactive ? 0U : sc_min_x;
       uint16_t eff_max_x = sc_inactive ? (uint16_t)fb_w : sc_max_x;
@@ -8910,9 +8918,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       .depth_cmp_mode = depth_cmp_mode,
       .point_line_width = point_line_width,
       .stencil_ref = st_front.reference,
-      .stencil_front = pvr_volcanic_pack_stencil_info(&st_front),
       .stencil_back_ref = st_back.reference,
-      .stencil_back = pvr_volcanic_pack_stencil_info(&st_back),
       .pds_data_addr = fs_tex_pds_data_off,
       .shader_table_index = shader_table_index,
       .coeff_prog_present = (fs_usc_coeffs > 0U && fs_coeff_off.addr != 0U),
@@ -8923,6 +8929,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       .region_clip_top = rc_top,
       .region_clip_bottom = rc_bottom,
       .viewport_count = effective_vp_count,
+      .viewports = viewports,
       .wclamp = 0x29e12e13U,
       .vtxsize = vs_vtxouts,
       .f32_linear = pipe ? pipe->graphics.vs_f32_linear : 0U,
@@ -8943,27 +8950,11 @@ static void pvr_volcanic_emit_dce_draw_common(
       .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_1,
       .cullmode = pvr_volcanic_ta_cullmode(cull_mode),
    };
-   for (uint32_t v = 0U; v < effective_vp_count; v++) {
-      if (cull_all_tris) {
-         /* Collapse polygons outside the viewport guard-band so
-          * VK_CULL_MODE_FRONT_AND_BACK drops all triangles while leaving
-          * points and lines unaffected.
-          */
-         ppp_info.viewports[v][0] = -2.0f;
-         ppp_info.viewports[v][1] = 0.0f;
-         ppp_info.viewports[v][2] = -2.0f;
-         ppp_info.viewports[v][3] = 0.0f;
-         ppp_info.viewports[v][4] = -2.0f;
-         ppp_info.viewports[v][5] = 0.0f;
-         continue;
-      }
-      const VkViewport *cur_vp = &vps[v];
-      ppp_info.viewports[v][0] = cur_vp->x + cur_vp->width * 0.5f;
-      ppp_info.viewports[v][1] = cur_vp->width * 0.5f;
-      ppp_info.viewports[v][2] = cur_vp->y + cur_vp->height * 0.5f;
-      ppp_info.viewports[v][3] = cur_vp->height * 0.5f;
-      ppp_info.viewports[v][4] = cur_vp->minDepth;
-      ppp_info.viewports[v][5] = cur_vp->maxDepth - cur_vp->minDepth;
+   /* ISPA still carries the reference when the ISPB words are absent. */
+   if (stencil_enable || bisect_fs_ppp_23dw) {
+      ppp_info.stencil_front = pvr_volcanic_pack_stencil_info(&st_front);
+      if (two_sided)
+         ppp_info.stencil_back = pvr_volcanic_pack_stencil_info(&st_back);
    }
    /* Pixel merging is a whole-job setting, distinct from triangle merging.
     * DEPTH_FEEDBACK (including that synthesized for late-tested stores)
@@ -8974,7 +8965,7 @@ static void pvr_volcanic_emit_dce_draw_common(
        (pipe && (pipe->graphics.fs_sample_rate ||
                  pipe->graphics.alpha_to_coverage)))
       sub_cmd->disable_pixel_merging = true;
-   uint32_t ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS] = { 0 };
+   uint32_t ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
    uint32_t ppp_count =
       pvr_volcanic_pack_ppp_state(&ppp_info, ppp_words, ARRAY_SIZE(ppp_words));
    if (bisect_fs_ppp_23dw) {
@@ -8994,58 +8985,28 @@ static void pvr_volcanic_emit_dce_draw_common(
       memcpy(ppp_words, forced_words, sizeof(forced_words));
       ppp_count = forced_count;
    }
-   bool emit_ppp = true;
-   uint32_t emit_ppp_count = ppp_count;
+
+   uint32_t delta_words[3];
+   uint32_t emit_ppp_count = pvr_volcanic_ppp_update(
+      ppp_words, ppp_count, sub_cmd->last_ppp_words,
+      sub_cmd->last_ppp_valid ? sub_cmd->last_ppp_count : 0U, delta_words);
+   const bool emit_ppp = emit_ppp_count != 0U;
    pvr_dev_addr_t ppp_addr = PVR_DEV_ADDR_INVALID;
-   if (sub_cmd->last_ppp_valid &&
-       sub_cmd->last_ppp_count == ppp_count &&
-       memcmp(sub_cmd->last_ppp_words, ppp_words, ppp_count * sizeof(uint32_t)) == 0) {
-      ppp_addr = sub_cmd->last_ppp_addr;
-      emit_ppp = false;
-   } else {
-      const bool has_pds_data = ppp_info.pds_data_addr.addr != 0U;
-      const uint32_t pds_idx =
-         3U + (ppp_info.stencil_test_enable ? 1U : 0U) +
-         (ppp_info.two_sided ? (ppp_info.stencil_test_enable ? 2U : 1U) : 0U);
-      const uint32_t pds_end = pds_idx + (has_pds_data ? 2U : 1U);
-      bool delta_ok =
-         !bisect_fs_ppp_23dw &&
-         sub_cmd->last_ppp_valid &&
-         sub_cmd->last_ppp_count == ppp_count &&
-         pds_end <= ppp_count &&
-         ppp_words[0] == sub_cmd->last_ppp_words[0] &&
-         memcmp(&sub_cmd->last_ppp_words[1], &ppp_words[1],
-                (pds_idx - 1U) * sizeof(uint32_t)) == 0 &&
-         (pds_end == ppp_count ||
-          memcmp(&sub_cmd->last_ppp_words[pds_end], &ppp_words[pds_end],
-                 (ppp_count - pds_end) * sizeof(uint32_t)) == 0);
-      if (delta_ok) {
-         uint32_t delta_words[3] = { 0 };
-         uint32_t dc = 0U;
-         pvr_csb_pack (&delta_words[dc++], TA_STATE_HEADER, dhdr) {
-            dhdr.pres_pds_data_addr = has_pds_data;
-            dhdr.pres_pds_shader_table_fsr = true;
-         }
-         for (uint32_t k = pds_idx; k < pds_end; k++)
-            delta_words[dc++] = ppp_words[k];
-         if (!pvr_volcanic_cmd_upload(cmd_buffer,
-                                      PVR_DW_TO_BYTES(dc),
-                                      16U,
-                                      delta_words,
-                                      &ppp_addr))
-            return;
-         emit_ppp_count = dc;
-      } else {
-         if (!pvr_volcanic_cmd_upload(cmd_buffer,
-                                      PVR_DW_TO_BYTES(ppp_count),
-                                      16U,
-                                      ppp_words,
-                                      &ppp_addr))
-            return;
-      }
+   if (emit_ppp) {
+      if (bisect_fs_ppp_23dw)
+         emit_ppp_count = ppp_count;
+      const uint32_t *update =
+         emit_ppp_count == ppp_count ? ppp_words : delta_words;
+      if (!pvr_volcanic_cmd_upload(cmd_buffer,
+                                   PVR_DW_TO_BYTES(emit_ppp_count),
+                                   16U,
+                                   update,
+                                   &ppp_addr))
+         return;
+
+      /* Remember the full image even when only the PDS words were uploaded. */
       memcpy(sub_cmd->last_ppp_words, ppp_words, ppp_count * sizeof(uint32_t));
       sub_cmd->last_ppp_count = ppp_count;
-      sub_cmd->last_ppp_addr = ppp_addr;
       sub_cmd->last_ppp_valid = true;
    }
 
@@ -9663,6 +9624,7 @@ static void pvr_volcanic_emit_dce_draw_common(
                     : (pipe ? pipe->graphics.depth_bias_clamp : 0.0f);
    }
 
+   const size_t rect_bytes = effective_vp_count * sizeof(uint64_t);
    bool emit_scissor = !bisect_ppp_only && !bisect_true_no_scissor;
    if (emit_scissor && sub_cmd->last_dce_sc_valid &&
        sub_cmd->last_sc_vp_count == effective_vp_count &&
@@ -9672,8 +9634,11 @@ static void pvr_volcanic_emit_dce_draw_common(
         (sub_cmd->last_db_const == db_const &&
          sub_cmd->last_db_slope == db_slope &&
          sub_cmd->last_db_clamp == db_clamp)) &&
-       memcmp(sub_cmd->last_sc_rects, sc_rects, effective_vp_count * sizeof(uint64_t)) == 0 &&
-       memcmp(sub_cmd->last_vp_rects, vp_rects, effective_vp_count * sizeof(uint64_t)) == 0) {
+       (effective_vp_count == 1U
+           ? sub_cmd->last_sc_rects[0] == sc_rects[0] &&
+             sub_cmd->last_vp_rects[0] == vp_rects[0]
+           : memcmp(sub_cmd->last_sc_rects, sc_rects, rect_bytes) == 0 &&
+             memcmp(sub_cmd->last_vp_rects, vp_rects, rect_bytes) == 0)) {
       emit_scissor = false;
    }
 
@@ -9715,8 +9680,8 @@ static void pvr_volcanic_emit_dce_draw_common(
          }
          sub_cmd->last_dce_sc_valid = true;
          sub_cmd->last_sc_vp_count = effective_vp_count;
-         memcpy(sub_cmd->last_sc_rects, sc_rects, effective_vp_count * sizeof(uint64_t));
-         memcpy(sub_cmd->last_vp_rects, vp_rects, effective_vp_count * sizeof(uint64_t));
+         memcpy(sub_cmd->last_sc_rects, sc_rects, rect_bytes);
+         memcpy(sub_cmd->last_vp_rects, vp_rects, rect_bytes);
          sub_cmd->last_sample_mask = cur_sample_mask;
          sub_cmd->last_db_enable = depth_bias_enable;
          sub_cmd->last_db_const = db_const;
@@ -13272,7 +13237,7 @@ static void clear_view(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       .region_clip_top = rc_top,
       .region_clip_bottom = rc_bottom,
       .viewport_count = 1U,
-      .viewports = {
+      .viewports = (const float[][6]){
          {
             (float)fb_w * 0.5f,
             (float)fb_w * 0.5f,

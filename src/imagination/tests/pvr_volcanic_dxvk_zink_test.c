@@ -45,7 +45,9 @@ test_volcanic_dxvk_limits_and_ppp(void)
    check_true(VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES == 128U,
               "VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES must equal 128");
 
+   float viewports[PVR_VOLCANIC_MAX_VIEWPORTS][6];
    struct pvr_volcanic_ppp_state_info info = {
+      .viewports = viewports,
       .fsr_width_log2 = VOLCANIC_TA_FSR_SIZE_4PX,
       .fsr_height_log2 = VOLCANIC_TA_FSR_SIZE_4PX,
       .region_clip_right = 15U,
@@ -75,12 +77,12 @@ test_volcanic_dxvk_limits_and_ppp(void)
       },
    };
    for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_VIEWPORTS; i++) {
-      info.viewports[i][0] = 64.0f * (float)(i & 3U) + 32.0f;
-      info.viewports[i][1] = 32.0f;
-      info.viewports[i][2] = 64.0f * (float)(i >> 2U) + 32.0f;
-      info.viewports[i][3] = 32.0f;
-      info.viewports[i][4] = 0.0f;
-      info.viewports[i][5] = 1.0f;
+      viewports[i][0] = 64.0f * (float)(i & 3U) + 32.0f;
+      viewports[i][1] = 32.0f;
+      viewports[i][2] = 64.0f * (float)(i >> 2U) + 32.0f;
+      viewports[i][3] = 32.0f;
+      viewports[i][4] = 0.0f;
+      viewports[i][5] = 1.0f;
    }
 
    uint32_t words[PVR_VOLCANIC_MAX_PPP_DWORDS] = { 0 };
@@ -111,7 +113,9 @@ test_volcanic_dxvk_limits_and_ppp(void)
 static void
 test_volcanic_two_sided_stencil_ppp(void)
 {
+   float viewports[PVR_VOLCANIC_MAX_VIEWPORTS][6] = { 0 };
    struct pvr_volcanic_ppp_state_info info = {
+      .viewports = viewports,
       .fsr_width_log2 = VOLCANIC_TA_FSR_SIZE_4PX,
       .fsr_height_log2 = VOLCANIC_TA_FSR_SIZE_4PX,
       .region_clip_right = 15U,
@@ -143,11 +147,11 @@ test_volcanic_two_sided_stencil_ppp(void)
       .cullmode = VOLCANIC_TA_CULLMODE_NO_CULLING,
    };
    for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_VIEWPORTS; i++) {
-      info.viewports[i][0] = 32.0f;
-      info.viewports[i][1] = 32.0f;
-      info.viewports[i][2] = 32.0f;
-      info.viewports[i][3] = 32.0f;
-      info.viewports[i][5] = 1.0f;
+      viewports[i][0] = 32.0f;
+      viewports[i][1] = 32.0f;
+      viewports[i][2] = 32.0f;
+      viewports[i][3] = 32.0f;
+      viewports[i][5] = 1.0f;
    }
 
    uint32_t words[PVR_VOLCANIC_MAX_PPP_DWORDS] = { 0 };
@@ -186,6 +190,70 @@ test_volcanic_two_sided_stencil_ppp(void)
    hdr = pvr_csb_unpack(&words[0], TA_STATE_HEADER);
    check_true(hdr.pres_ispctl_ba && !hdr.pres_ispctl_fb && !hdr.pres_ispctl_bb,
               "two_sided without stencil omits fb/bb words");
+}
+
+static void
+test_volcanic_ppp_updates(void)
+{
+   const float viewports[PVR_VOLCANIC_MAX_VIEWPORTS][6] = {
+      { 1, 2, 3, -4, -0.0f, -1 },
+      [PVR_VOLCANIC_MAX_VIEWPORTS - 1] = { 8, 9, 10, 11, 12, 13 },
+   };
+   uint32_t words[PVR_VOLCANIC_MAX_PPP_DWORDS], delta[3] = { 0 };
+
+   for (unsigned shape = 0; shape < 32; shape++) {
+      const struct pvr_volcanic_ppp_state_info info = {
+         .viewports = viewports,
+         .viewport_count = (shape & 1) ? PVR_VOLCANIC_MAX_VIEWPORTS : 1,
+         .stencil_test_enable = shape & 2,
+         .two_sided = shape & 4,
+         .omit_stream_out_program = shape & 8,
+         .pds_data_addr = PVR_DEV_ADDR((shape & 16) ? 0x1000U : 0U),
+         .shader_table_index = 7,
+         .vtxsize = 4,
+      };
+      const uint32_t n =
+         pvr_volcanic_pack_ppp_state(&info, words, ARRAY_SIZE(words));
+      const unsigned pds =
+         2 + (1 + info.stencil_test_enable) * (1 + info.two_sided);
+      const unsigned len = info.pds_data_addr.addr ? 2 : 1;
+
+      for (unsigned v = 0; v < info.viewport_count; v++) {
+         const float *a = viewports[v];
+         const struct VOLCANIC_TA_STATE_VIEWPORT vp = {
+            .a0 = a[0], .a1 = a[1], .a2 = a[2],
+            .a3 = a[3], .a4 = a[4], .a5 = a[5],
+         };
+         uint32_t expected[VOLCANIC_TA_STATE_VIEWPORT_length];
+         VOLCANIC_TA_STATE_VIEWPORT_pack(expected, &vp);
+         const unsigned offset = pds + len + 2 + v * ARRAY_SIZE(expected);
+         check_true(!memcmp(words + offset, expected, sizeof(expected)),
+                    "viewport words must match the generated packer");
+      }
+
+      uint32_t prev[PVR_VOLCANIC_MAX_PPP_DWORDS];
+      memcpy(prev, words, n * sizeof(*prev));
+      check_true(pvr_volcanic_ppp_update(words, n, NULL, 0, delta) == n,
+                 "invalidated state requires a full PPP");
+      check_true(pvr_volcanic_ppp_update(words, n, prev, n, delta) == 0,
+                 "identical PPP must not be re-emitted");
+
+      for (unsigned i = 0; i < n; i++) {
+         prev[i] ^= 1U;
+         const uint32_t update = pvr_volcanic_ppp_update(words, n, prev, n, delta);
+         if (i >= pds && i < pds + len) {
+            const struct VOLCANIC_TA_STATE_HEADER hdr =
+               pvr_csb_unpack(delta, TA_STATE_HEADER);
+            check_true(update == 1 + len && hdr.pres_pds_shader_table_fsr &&
+                          hdr.pres_pds_data_addr == (len == 2) &&
+                          !memcmp(delta + 1, words + pds, len * sizeof(*words)),
+                       "PDS change must emit the entire PDS section");
+         } else {
+            check_true(update == n, "non-PDS change requires a full PPP");
+         }
+         prev[i] ^= 1U;
+      }
+   }
 }
 
 static void
@@ -311,6 +379,7 @@ main(void)
 {
    test_volcanic_dxvk_limits_and_ppp();
    test_volcanic_two_sided_stencil_ppp();
+   test_volcanic_ppp_updates();
    test_volcanic_dxvk_formats();
    test_volcanic_zls_stride_and_bgnd_pck();
    printf("PASS: pvr_volcanic_dxvk_zink (16-VP two-sided PPP/stencil, BC1-7/4444/vertex formats, ZLS 8px stride, bgnd F16 PCK, 1024-thread limits)\n");

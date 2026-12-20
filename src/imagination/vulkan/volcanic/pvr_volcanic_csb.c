@@ -1773,18 +1773,14 @@ uint32_t pvr_volcanic_pack_ppp_state(
       rc1.bottom = info->region_clip_bottom;
    }
 
-   for (uint32_t v = 0U; v < vp_count; v++) {
-      struct VOLCANIC_TA_STATE_VIEWPORT vp = {
-         .a0 = info->viewports[v][0],
-         .a1 = info->viewports[v][1],
-         .a2 = info->viewports[v][2],
-         .a3 = info->viewports[v][3],
-         .a4 = info->viewports[v][4],
-         .a5 = info->viewports[v][5],
-      };
-      VOLCANIC_TA_STATE_VIEWPORT_pack(&dwords_out[idx], &vp);
-      idx += VOLCANIC_TA_STATE_VIEWPORT_length;
-   }
+   /* TA_STATE_VIEWPORT is six consecutive, unmodified float words. */
+   STATIC_ASSERT(sizeof(info->viewports[0]) ==
+                 VOLCANIC_TA_STATE_VIEWPORT_length * sizeof(*dwords_out));
+   if (vp_count == 1U)
+      memcpy(&dwords_out[idx], info->viewports, sizeof(info->viewports[0]));
+   else
+      memcpy(&dwords_out[idx], info->viewports, vp_count * sizeof(info->viewports[0]));
+   idx += vp_count * VOLCANIC_TA_STATE_VIEWPORT_length;
 
    pvr_csb_pack (&dwords_out[idx++], TA_WCLAMP, wclamp) {
       wclamp.val = info->wclamp ? info->wclamp : 0x29e12e13U;
@@ -1842,6 +1838,50 @@ uint32_t pvr_volcanic_pack_ppp_state(
    return idx;
 }
 
+uint32_t pvr_volcanic_ppp_update(const uint32_t *words,
+                                 uint32_t count,
+                                 const uint32_t *prev,
+                                 uint32_t prev_count,
+                                 uint32_t delta[3])
+{
+   if (prev_count != count || words[0] != prev[0])
+      return count;
+
+   /* Compare the packed image once, excluding the one or two words that
+    * can change independently. Equal lengths alone don't imply equal layouts.
+    */
+   const struct VOLCANIC_TA_STATE_HEADER hdr =
+      pvr_csb_unpack(words, TA_STATE_HEADER);
+   const uint32_t pds = 3U + hdr.pres_ispctl_fb + hdr.pres_ispctl_ba +
+                        hdr.pres_ispctl_bb;
+   const uint32_t end = pds + 1U + hdr.pres_pds_data_addr;
+   assert(end <= count);
+
+   /* Single viewport with stream out: two clip words, six viewport words,
+    * WCLAMP, output selects, three varyings, control and three stream words.
+    */
+   if (pds == 3U && count - end == 17U) {
+      if (words[1] != prev[1] || words[2] != prev[2] ||
+          memcmp(words + end, prev + end, 17U * sizeof(*words)))
+         return count;
+   } else if (memcmp(words + 1, prev + 1, (pds - 1U) * sizeof(*words)) ||
+              memcmp(words + end, prev + end, (count - end) * sizeof(*words))) {
+      return count;
+   }
+
+   if (words[pds] == prev[pds] && words[end - 1U] == prev[end - 1U])
+      return 0U;
+
+   pvr_csb_pack (&delta[0], TA_STATE_HEADER, dhdr) {
+      dhdr.pres_pds_data_addr = hdr.pres_pds_data_addr;
+      dhdr.pres_pds_shader_table_fsr = true;
+   }
+   delta[1] = words[pds];
+   if (hdr.pres_pds_data_addr)
+      delta[2] = words[pds + 1U];
+   return 1U + end - pds;
+}
+
 uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
    const struct pvr_volcanic_ppp_single_vp_info *info,
    uint32_t *dwords_out,
@@ -1879,6 +1919,7 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
       .region_clip_top = info->region_clip_top,
       .region_clip_bottom = info->region_clip_bottom,
       .viewport_count = 1U,
+      .viewports = &info->viewport_a,
       .wclamp = info->wclamp,
       .vtxsize = info->vtxsize,
       .psprite_size_pres = info->psprite_size_pres,
@@ -1895,7 +1936,6 @@ uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
       .omit_stream_out_program = info->omit_stream_out_program,
       .stream0_ta_output_zero = info->stream0_ta_output_zero,
    };
-   memcpy(full.viewports[0], info->viewport_a, sizeof(info->viewport_a));
    return pvr_volcanic_pack_ppp_state(&full, dwords_out, dword_capacity);
 }
 
