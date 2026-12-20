@@ -250,6 +250,57 @@ static void test_indexed_push_constants(pco_ctx *ctx)
    }
 }
 
+static void test_indexed_inline_ubo(pco_ctx *ctx, unsigned chans)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "indexed_inline_ubo");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 2;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   /* Two std140 elements in one inline block, not a UBO array. */
+   nir_def *idx = nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+                                            .binding = 1,
+                                            .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+   nir_def *desc = nir_load_vulkan_descriptor(&b, 2, 32, idx,
+                                              .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *value = nir_load_ubo(&b, chans, 32, desc, nir_imul_imm(&b, lane, 16),
+                                 .align_mul = 16, .range = 32);
+   nir_def *addr = nir_vec2(&b, nir_imul_imm(&b, lane, 4 * chans), nir_imm_int(&b, 1));
+   nir_store_global_2x32(&b, value, addr,
+                         .write_mask = BITFIELD_MASK(chans), .align_mul = 4);
+
+   pco_binding_data bindings[2] = {
+      [1] = { .is_inline_ubo = true, .inline_ubo_size = 32, .offset = 16, .stride = 1 },
+   };
+   pco_data data = { 0 };
+   pco_descriptor_set_data *set = &data.common.desc_sets[0];
+   set->bindings = bindings;
+   set->binding_count = ARRAY_SIZE(bindings);
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   pco_postprocess_nir(ctx, b.shader, &data);
+   nir_validate_shader(b.shader, "after indexed inline UBO lowering");
+
+   data.cs.workgroup_size[0] = 2;
+   data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+   data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count = 1;
+   data.common.vtxins = 1;
+   test_check(data.common.uses.indexed_inline_ubo && !set->in_memory,
+              "indexed inline UBO stays in shared registers");
+   bindings[1].range = (pco_range){ .start = 4, .count = 8 };
+   data.common.shareds = 12;
+   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   test_check(shader != NULL, "translate indexed inline UBO");
+   pco_process_ir(ctx, shader);
+   pco_encode_ir(ctx, shader);
+   test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+              "encode indexed inline UBO");
+   ralloc_free(b.shader);
+}
+
 static void test_fsqrt(pco_ctx *volcanic_ctx, pco_ctx *rogue_ctx)
 {
    enum { ROGUE, EXACT, ABS_SRC, NEG_SRC, NEG_RESULT, SAT_RESULT };
@@ -15019,6 +15070,8 @@ int main(void)
    test_forward_lane_loads(volcanic_ctx);
    test_shared_reductions(volcanic_ctx);
    test_indexed_push_constants(volcanic_ctx);
+   for (unsigned chans = 1; chans <= 4; ++chans)
+      test_indexed_inline_ubo(volcanic_ctx, chans);
    test_fsqrt(volcanic_ctx, rogue_ctx);
    test_volcanic_barriers(volcanic_ctx, rogue_ctx);
    test_volcanic_shared_io_to_global(volcanic_ctx, rogue_ctx);

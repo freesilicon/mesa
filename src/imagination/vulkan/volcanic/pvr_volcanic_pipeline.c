@@ -541,6 +541,8 @@ static void pvr_volcanic_init_descriptors_for_stages(
             !(lb->flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
          desc_set_data->bindings[b].is_inline_ubo =
             lb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+         if (lb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+            desc_set_data->bindings[b].inline_ubo_size = lb->descriptor_count;
          desc_set_data->bindings[b].offset = lb->offset;
          desc_set_data->bindings[b].stride = lb->stride;
          desc_set_data->bindings[b].tex_slot_offset =
@@ -718,9 +720,19 @@ static void pvr_volcanic_setup_compute_data(const struct pvr_device_info *dev_in
       }
    }
 
+   /* The local-ID-only primary PDS path can stall on CSF4 with indexed
+    * inline loads. Keep the WorkGroupID task and its Common Store allocation
+    * for these dispatches even when the shader only reads the local index.
+    */
+   const uint32_t cdm_csf =
+      dev_info ? PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U)
+               : 5U;
+   const bool keep_wgid = cdm_csf == 4U && data->common.uses.indexed_inline_ubo &&
+                          data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count;
    for (unsigned i = 0; i < ARRAY_SIZE(coeff_sys_vals); i++) {
       gl_system_value sv = coeff_sys_vals[i];
-      if (BITSET_TEST(nir->info.system_values_read, sv)) {
+      if (BITSET_TEST(nir->info.system_values_read, sv) ||
+          (sv == SYSTEM_VALUE_WORKGROUP_ID && keep_wgid)) {
          nir_intrinsic_op op = nir_intrinsic_from_system_value(sv);
          unsigned dwords = nir_intrinsic_infos[op].dest_components;
          if (dwords > 1U && (data->common.coeffs & 1U))
@@ -777,9 +789,6 @@ static void pvr_volcanic_setup_compute_data(const struct pvr_device_info *dev_in
       data->common.shareds = MAX2(data->common.shareds, 8U);
    }
 
-   const uint32_t cdm_csf =
-      dev_info ? PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U)
-               : 5U;
    if (cdm_csf < 5U && data->common.uses.barriers)
       data->common.coeffs = MAX2(data->common.coeffs,
                                  PCO_VOLCANIC_CSF4_BARRIER_CS_REG + 1U);
