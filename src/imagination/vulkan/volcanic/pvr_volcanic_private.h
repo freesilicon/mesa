@@ -1850,6 +1850,53 @@ VkResult pvr_volcanic_build_tess_shaders(
    nir_shader **post_tess_vs_out,
    pco_data *post_tess_vs_data_out);
 
+struct pvr_volcanic_clear_targets {
+   const VkClearColorValue *colors[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint32_t color_mask;
+   bool opaque;
+};
+
+static inline struct pvr_volcanic_clear_targets
+pvr_volcanic_select_clear_targets(const VkFormat *formats,
+                                  unsigned count,
+                                  const VkClearAttachment *attachments)
+{
+   struct pvr_volcanic_clear_targets targets = { 0 };
+   uint32_t bound = 0;
+
+   /* Both render paths have already mapped views into subpass color slots. */
+   for (unsigned i = 0; i < ARRAY_SIZE(targets.colors); i++) {
+      if (formats[i] != VK_FORMAT_UNDEFINED)
+         bound |= BITFIELD_BIT(i);
+   }
+   for (unsigned a = 0; a < count; a++) {
+      if (!(attachments[a].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT))
+         continue;
+      const unsigned i = attachments[a].colorAttachment;
+      if (i < ARRAY_SIZE(targets.colors) && (bound & BITFIELD_BIT(i))) {
+         targets.colors[i] = &attachments[a].clearValue.color;
+         targets.color_mask |= BITFIELD_BIT(i);
+      }
+   }
+
+   /* An opaque tag can discard earlier shading for *all* outputs. */
+   targets.opaque = bound && targets.color_mask == bound;
+   return targets;
+}
+
+static inline struct pvr_volcanic_dce_non_indexed_draw_data
+pvr_volcanic_clear_draw(const VkClearRect *rect)
+{
+   /* One triangle per view-relative layer. Multiview already has a separate
+    * render per view and uses baseArrayLayer = 0, layerCount = 1.
+    */
+   return (struct pvr_volcanic_dce_non_indexed_draw_data){
+      .first_vertex = 3 * rect->baseArrayLayer,
+      .vertex_count = 3 * rect->layerCount,
+      .instance_count = 1,
+   };
+}
+
 struct pvr_volcanic_mrt_rt {
    bool in_tile_buffer;
    uint8_t pout_or_tb;
@@ -1863,6 +1910,19 @@ struct pvr_volcanic_mrt_layout {
    uint32_t tile_buffer_regs;
    uint32_t num_tile_buffers;
 };
+
+static inline uint32_t
+pvr_volcanic_clear_preserve_pouts(const struct pvr_volcanic_mrt_layout *mrt,
+                                  uint32_t color_mask)
+{
+   uint32_t preserve = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(mrt->rts); i++) {
+      const struct pvr_volcanic_mrt_rt *rt = &mrt->rts[i];
+      if (!(color_mask & BITFIELD_BIT(i)) && !rt->in_tile_buffer && rt->dwords)
+         preserve |= BITFIELD_MASK(rt->dwords) << rt->pout_or_tb;
+   }
+   return preserve;
+}
 
 static inline int
 pvr_volcanic_mrt_alloc_slot(uint32_t *mask,
