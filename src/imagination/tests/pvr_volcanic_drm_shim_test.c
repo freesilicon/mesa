@@ -1264,6 +1264,36 @@ make_test_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    return img;
 }
 
+static void check_combined_cache(
+   const struct pvr_combined_image_sampler_descriptor *desc)
+{
+   struct pvr_volcanic_combined_cache cache = { 0 };
+   struct pvr_volcanic_combined_cache_entry *entry, *slot;
+   assert(!pvr_volcanic_combined_cache_lookup(&cache, 1, desc, &entry));
+   *entry = (struct pvr_volcanic_combined_cache_entry){
+      .desc = *desc, .valid_gen = 1, .image_idx = 32, .gather_idx = 8,
+   };
+
+   /* An identical descriptor at a different address can reuse both indices,
+    * but a new recording must not reference the old texture heap uploads.
+    */
+   struct pvr_combined_image_sampler_descriptor copy = *desc;
+   assert(pvr_volcanic_combined_cache_lookup(&cache, 1, &copy, &slot));
+   assert(slot->image_idx == 32 && slot->gather_idx == 8);
+   assert(!pvr_volcanic_combined_cache_lookup(&cache, 2, &copy, &slot));
+
+   /* Same placement and normal sampler, different gather state. */
+   copy.sampler.gather_words[1] ^= 1;
+   assert(!pvr_volcanic_combined_cache_lookup(&cache, 1, &copy, &slot));
+   assert(slot == entry);
+   copy = *desc;
+   copy.sampler.meta[PCO_SAMPLER_META_COMPARE_OP] ^= 1;
+   assert(!pvr_volcanic_combined_cache_lookup(&cache, 1, &copy, &slot));
+   copy = *desc;
+   copy.image.words[0] ^= 1;
+   assert(!pvr_volcanic_combined_cache_lookup(&cache, 1, &copy, &slot));
+}
+
 static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
                                    VkDevice device,
                                    VkImageView rgb,
@@ -1340,6 +1370,7 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
             pvr_csb_unpack(&desc->sampler.words[1], TEXSTATE_SAMPLER_WORD1);
          assert(word.bordercolor_index == expected);
          assert(desc->sampler.gather_words[1] == desc->sampler.words[1]);
+         check_combined_cache(desc);
          assert(drv->tex_state_mapping && binding->tex_state_offset != ~0U);
          const uint8_t *tex = (const uint8_t *)drv->tex_state_mapping +
                               binding->tex_state_offset;
