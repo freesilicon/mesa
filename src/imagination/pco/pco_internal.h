@@ -1866,6 +1866,7 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
 struct set;
 bool volcanic_reduction_barrier(nir_instr *instr);
 bool pco_nir_reserve_ticket_loop(nir_shader *nir);
+bool pco_nir_guard_empty_tickets(nir_shader *nir, const struct set *vars);
 bool pco_nir_lower_shared_derefs_to_global(nir_shader *shader,
                                            pco_data *data,
                                            const struct set *atomic_vars,

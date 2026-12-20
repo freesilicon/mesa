@@ -3733,6 +3733,14 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_barrier:
+      /* A hybrid partition tags backing fences with mem_global. A
+       * shared-only fence orders Common Store, just as in a local tile.
+       * The following AP remains the hardware rendezvous.
+       */
+      if (tctx->stage == MESA_SHADER_COMPUTE && tctx->shader->data.cs.guarded_tickets &&
+          nir_intrinsic_memory_modes(intr) == nir_var_mem_shared &&
+          volcanic_reduction_barrier(&intr->instr))
+         return NULL;
       if (!tctx->shader->data.cs.global_shmem || !tctx->shader->data.cs.shmem.count) {
          nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
          if (tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&

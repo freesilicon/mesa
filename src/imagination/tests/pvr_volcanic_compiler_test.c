@@ -8088,6 +8088,78 @@ static void test_volcanic_loop_pressure(pco_ctx *ctx)
 /* Counted ticket loops can reserve before diverging. Check the actual
  * atomic's placement as well as the encoded fence and scratch contract.
  */
+static void test_volcanic_empty_tickets(pco_ctx *ctx)
+{
+   enum { EMPTY_OK, DIVERGENT, SIGNED_TEST, EXTRA_STORE, EARLY_ADD, ZERO_INIT };
+   for (unsigned mode = EMPTY_OK; mode <= ZERO_INIT; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "empty_tickets");
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.zero_initialize_shared_memory = mode == ZERO_INIT;
+      nir_variable *counter = nir_variable_create(
+         b.shader, nir_var_mem_shared, glsl_uint_type(), "tickets");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_push_if(&b, nir_ieq_imm(&b, id, 0));
+      nir_store_var(&b, counter, nir_imm_int(&b, -7), 1);
+      nir_pop_if(&b, NULL);
+      nir_barrier(&b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared);
+      nir_mutex_pco(&b, .mutex_id_pco = PCO_MUTEX_ID_BARRIER,
+                    .mutex_op_pco = PCO_MUTEX_OP_RELEASE_WAKEUP);
+      nir_deref_instr *addr = nir_build_deref_var(&b, counter);
+      if (mode == EARLY_ADD)
+         nir_deref_atomic(&b, 32, &addr->def, id, .atomic_op = nir_atomic_op_iadd);
+      nir_def *offset = mode == DIVERGENT ? nir_ishl_imm(&b, id, 2) : nir_imm_int(&b, 0);
+      nir_def *limit = nir_load_ubo(&b, 1, 32, nir_imm_ivec2(&b, 0, 0), offset,
+                                    .align_mul = 4, .range = 1024);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_break_if(&b, mode == SIGNED_TEST ? nir_ige(&b, id, limit) : nir_uge(&b, id, limit));
+      nir_deref_atomic(&b, 32, &addr->def, nir_imm_int(&b, 1),
+                       .atomic_op = nir_atomic_op_iadd);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, loop);
+      nir_barrier(&b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared);
+      nir_mutex_pco(&b, .mutex_id_pco = PCO_MUTEX_ID_BARRIER,
+                    .mutex_op_pco = PCO_MUTEX_OP_RELEASE_WAKEUP);
+      if (mode == EXTRA_STORE)
+         nir_store_var(&b, counter, nir_imm_int(&b, 0), 1);
+      nir_def *result = nir_load_var(&b, counter);
+      nir_store_global_2x32(&b, result, nir_imm_ivec2(&b, 0x10000, 0),
+                            .write_mask = 1, .align_mul = 4);
+      struct set *vars = _mesa_pointer_set_create(NULL);
+      _mesa_set_add(vars, counter);
+      bool guarded = pco_nir_guard_empty_tickets(b.shader, vars);
+      _mesa_set_destroy(vars, NULL);
+      test_check(guarded == (mode == EMPTY_OK), "only a uniform empty ticket phase is guarded");
+      nir_validate_shader(b.shader, "after empty ticket guard");
+      unsigned global = 0, local = 0, initial = 0;
+      nir_foreach_block (block, b.impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_phi) {
+               nir_foreach_phi_src (src, nir_instr_as_phi(instr))
+                  initial += nir_src_is_const(src->src) && nir_src_as_int(src->src) == -7;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *u = nir_instr_as_intrinsic(instr);
+            if (u->intrinsic != nir_intrinsic_barrier)
+               continue;
+            if (nir_intrinsic_memory_modes(u) & nir_var_mem_global) {
+               assert(block->cf_node.parent->type == nir_cf_node_if);
+               global++;
+            } else {
+               assert(volcanic_reduction_barrier(instr));
+               local++;
+            }
+         }
+      }
+      assert(local == 2 && global == (guarded ? 2 : 0) && initial == guarded);
+      ralloc_free(b.shader);
+   }
+}
+
 static void test_volcanic_loop_reservation(pco_ctx *ctx)
 {
    enum { PREFIX, FULL, WIDE, STEP, VARYING, SECOND, NO_ROOM };
@@ -8187,6 +8259,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, rt_info, NULL);
    test_check(csf4_ctx != NULL, "csf4_ctx != NULL");
    test_volcanic_loop_components(csf4_ctx);
+   test_volcanic_empty_tickets(csf4_ctx);
    test_volcanic_loop_reservation(csf4_ctx);
    test_volcanic_loop_pressure(csf4_ctx);
    test_volcanic_two_slot_reductions(csf4_ctx);
