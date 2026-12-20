@@ -94,6 +94,15 @@ struct pvr_volcanic_transfer_ctx {
    struct pvr_winsys_transfer_ctx *ws_ctx;
 };
 
+/* Single per-vertex DDMAD followed by DOUTU, with no system values. */
+struct pvr_volcanic_vertex_span {
+   uint32_t binding;
+   uint32_t offset;
+   uint32_t bytes; /* Zero if the layout needs the general builder. */
+   uint32_t data[8];
+   uint32_t code[2];
+};
+
 struct pvr_volcanic_pipeline {
    struct vk_object_base base;
    enum pvr_pipeline_type type;
@@ -240,7 +249,7 @@ struct pvr_volcanic_pipeline {
          } vertex_bindings[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
 
          uint32_t vertex_attrib_count;
-         struct {
+         struct pvr_volcanic_vertex_attrib {
             uint32_t location;
             uint32_t binding;
             uint32_t offset;
@@ -272,6 +281,7 @@ struct pvr_volcanic_pipeline {
          pco_gfx_ubo_sh vs_ubo_sh;
          uint32_t vs_entry_offset;
          struct pvr_volcanic_vertex_pds_info vertex_pds_info;
+         struct pvr_volcanic_vertex_span vertex_span;
 
          uint32_t fs_usc_temps;
          uint32_t fs_usc_coeffs;
@@ -902,6 +912,38 @@ struct pvr_volcanic_vertex_binding_state {
    uint32_t stride;
    bool valid;
 };
+
+static inline bool
+pvr_volcanic_patch_vertex_span(const struct pvr_volcanic_vertex_span *span,
+                               const struct pvr_volcanic_vertex_binding_state *bindings,
+                               uint32_t mask,
+                               int64_t vertex,
+                               struct pvr_volcanic_compute_pds_prog *prog)
+{
+   if (!span->bytes || !(mask & BITFIELD_BIT(span->binding)) ||
+       vertex < 0 || vertex > UINT32_MAX)
+      return false;
+
+   const struct pvr_volcanic_vertex_binding_state *vb = &bindings[span->binding];
+   /* For one DDMAD, data[1] is the stride and data[2:3] the address.
+    * Two 32-bit factors plus a 32-bit offset fit in uint64_t. If even
+    * part of the span is outside the binding, resolve each input as usual.
+    */
+   const uint64_t offset = (uint64_t)vertex * span->data[1] + span->offset;
+   if (!vb->valid || !vb->dev_addr.addr || offset > vb->size ||
+       span->bytes > vb->size - offset)
+      return false;
+
+   const uint64_t addr = vb->dev_addr.addr + offset;
+   memcpy(prog->data, span->data, sizeof(span->data));
+   memcpy(prog->code, span->code, sizeof(span->code));
+   prog->data[2] = (uint32_t)addr;
+   prog->data[3] = addr >> 32;
+   prog->data_size_dw = ARRAY_SIZE(span->data);
+   prog->code_size_dw = ARRAY_SIZE(span->code);
+   prog->temps_used = 2;
+   return true;
+}
 
 struct pvr_volcanic_deferred_rt {
    struct list_head link;

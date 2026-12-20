@@ -9126,6 +9126,16 @@ static void pvr_volcanic_emit_dce_draw_common(
          vs_pds_temp_size = vc->temp_size;
          vs_usc_unified_size = DIV_ROUND_UP(vs_vtxins, 2U);
       } else {
+      struct pvr_volcanic_compute_pds_prog vbo_prog;
+      uint32_t vbo_data_offset = 0U;
+      uint32_t vbo_code_offset = 0U;
+      if (pvr_volcanic_patch_vertex_span(&pipe->graphics.vertex_span,
+                                         cmd_buffer->draw.vertex_bindings,
+                                         cmd_buffer->draw.vertex_bindings_mask,
+                                         vtx_offset,
+                                         &vbo_prog))
+         goto upload_vbo;
+
       /* Gather attributes with a bound, valid vertex buffer. */
       struct pvr_volcanic_vbo_attr {
          uint32_t vi_start;
@@ -9221,7 +9231,6 @@ static void pvr_volcanic_emit_dce_draw_common(
          i = j;
       }
 
-      struct pvr_volcanic_compute_pds_prog vbo_prog = { 0 };
       struct pvr_volcanic_vertex_pds_info pds_info = pipe->graphics.vertex_pds_info;
       pds_info.instance_id = instance;
       pds_info.draw_id = draw_id;
@@ -9233,8 +9242,7 @@ static void pvr_volcanic_emit_dce_draw_common(
          (uint32_t)vtx_offset,
          first_instance,
          &vbo_prog);
-      uint32_t vbo_data_offset = 0U;
-      uint32_t vbo_code_offset = 0U;
+upload_vbo:
       if (!pvr_volcanic_cmd_upload_pds(cmd_buffer,
                                        vbo_prog.data,
                                        vbo_prog.data_size_dw,

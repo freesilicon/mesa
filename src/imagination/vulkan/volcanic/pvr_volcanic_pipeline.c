@@ -3608,6 +3608,77 @@ fail:
    return batch_result;
 }
 
+/* Prepare only layouts that reduce to one static, per-vertex DMA. Do this
+ * after VI assignment and USC relocation, including cache hits and GPL links.
+ */
+static void
+pvr_volcanic_prepare_vertex_span(const struct pvr_device_info *dev_info,
+                                 struct pvr_volcanic_pipeline *pipeline)
+{
+   struct pvr_volcanic_vertex_span *span = &pipeline->graphics.vertex_span;
+   const struct pvr_volcanic_vertex_pds_info *info = &pipeline->graphics.vertex_pds_info;
+   span->bytes = 0;
+   if (pipeline->graphics.dynamic_stride || info->has_vertex_id ||
+       info->has_instance_id || info->has_base_vertex || info->has_base_instance ||
+       info->has_draw_id)
+      return;
+
+   const struct pvr_volcanic_vertex_attrib *attrs = pipeline->graphics.vertex_attribs;
+   uint32_t order[8], count = 0;
+   for (unsigned i = 0; i < pipeline->graphics.vertex_attrib_count; i++) {
+      if (!attrs[i].vi_dwords)
+         continue;
+      if (count == ARRAY_SIZE(order))
+         return;
+      unsigned j = count++;
+      while (j && attrs[order[j - 1]].vi_start > attrs[i].vi_start) {
+         order[j] = order[j - 1];
+         j--;
+      }
+      order[j] = i;
+   }
+   if (!count)
+      return;
+
+   const unsigned first = order[0];
+   const uint32_t binding = attrs[first].binding;
+   if (binding >= PVR_VOLCANIC_MAX_VERTEX_BINDINGS)
+      return;
+   uint32_t words = 0;
+   for (unsigned i = 0; i < count; i++) {
+      const unsigned a = order[i];
+      if (attrs[a].binding != binding || attrs[a].vi_dwords > 8 - words ||
+          attrs[a].vi_start != attrs[first].vi_start + words ||
+          attrs[a].offset != (uint64_t)attrs[first].offset + 4 * words)
+         return;
+      words += attrs[a].vi_dwords;
+   }
+
+   for (unsigned i = 0; i < pipeline->graphics.vertex_binding_count; i++) {
+      if (pipeline->graphics.vertex_bindings[i].binding != binding)
+         continue;
+      if (pipeline->graphics.vertex_bindings[i].input_rate != VK_VERTEX_INPUT_RATE_VERTEX)
+         return;
+
+      const struct pvr_volcanic_vertex_vbo_dma dma = {
+         .stride = pipeline->graphics.vertex_bindings[i].stride,
+         .copy_dwords = words,
+         .dst_vi_offset = attrs[first].vi_start,
+      };
+      struct pvr_volcanic_compute_pds_prog prog;
+      pvr_volcanic_emit_vertex_pds_vbo_multi(dev_info, &dma, 1, info, 0, 0, &prog);
+      if (prog.data_size_dw != ARRAY_SIZE(span->data) ||
+          prog.code_size_dw != ARRAY_SIZE(span->code))
+         return;
+      span->binding = binding;
+      span->offset = attrs[first].offset;
+      span->bytes = 4 * words;
+      memcpy(span->data, prog.data, sizeof(span->data));
+      memcpy(span->code, prog.code, sizeof(span->code));
+      return;
+   }
+}
+
 static VkResult pvr_volcanic_upload_vertex_pds_from_info(
    struct pvr_device *device,
    struct pvr_volcanic_pipeline *pipeline,
@@ -3634,6 +3705,7 @@ static VkResult pvr_volcanic_upload_vertex_pds_from_info(
    pds_info.usc_exec_offset = usc_exec_offset;
    pds_info.usc_temps = pipeline->graphics.vs_usc_temps;
    pipeline->graphics.vertex_pds_info = pds_info;
+   pvr_volcanic_prepare_vertex_span(&device->pdevice->dev_info, pipeline);
 
    pvr_volcanic_emit_vertex_pds(&device->pdevice->dev_info, &pds_info, &pds_prog);
 
