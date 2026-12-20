@@ -783,7 +783,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          comparator = nir_fdiv(b, comparator, proj);
 
       if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC && tex->is_shadow &&
-          tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->op != nir_texop_tg4)
+          (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+           tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) &&
+          tex->op != nir_texop_tg4)
          params.dref = comparator;
 
       BITSET_CLEAR(tex_src_set, nir_tex_src_comparator);
