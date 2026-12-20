@@ -17,6 +17,7 @@ struct pvr_device;
 struct pvr_device_memory;
 struct pvr_image;
 struct pvr_volcanic_fbcdc_table;
+struct pvr_volcanic_pbe_info;
 
 struct pvr_volcanic_fbcdc_image {
    bool requested;
@@ -59,6 +60,11 @@ bool pvr_volcanic_fbcdc_tile_dims(uint32_t tile_shape,
                                   uint32_t *tw_out,
                                   uint32_t *th_out,
                                   uint32_t *tslices_out);
+void pvr_volcanic_fbcdc_adjust_pbe_clip(
+   const struct pvr_volcanic_fbcdc_image *fbcdc,
+   VkExtent3D extent,
+   bool load,
+   struct pvr_volcanic_pbe_info *pbe);
 uint32_t pvr_volcanic_fbcdc_calc_header_size(uint64_t data_bytes);
 void pvr_volcanic_fbcdc_build_desc(
    const struct pvr_volcanic_fbcdc_desc_info *info,

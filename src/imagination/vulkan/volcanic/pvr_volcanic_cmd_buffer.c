@@ -7180,6 +7180,11 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
          pbe_info.emptytile = x1 <= x0 || y1 <= y0;
          pbe_info.maxclip_x = MAX2(x1 - 1, 0);
          pbe_info.maxclip_y = MAX2(y1 - 1, 0);
+         pvr_volcanic_fbcdc_adjust_pbe_clip(
+            &img->fbcdc,
+            extent,
+            sub_cmd->color_load_mask & BITFIELD_BIT(i),
+            &pbe_info);
          pbe_info.surface_addr =
             img->fbcdc.bound ? img->fbcdc.encoded_addr
                              : PVR_DEV_ADDR_OFFSET(img->dev_addr, layout.offset);

@@ -62,9 +62,57 @@ static void check_ufloat_readback_nan(void)
    assert(channel == ARRAY_SIZE(expected));
 }
 
+static void check_packed_load_clip(void)
+{
+   const VkExtent3D extent = { 32, 16, 1 };
+   struct pvr_volcanic_fbcdc_image fbcdc = {
+      .bound = true,
+      .packed_8x8 = true,
+   };
+   struct pvr_volcanic_pbe_info pbe = {
+      .minclip_x = 2,
+      .maxclip_x = 29,
+      .minclip_y = 1,
+      .maxclip_y = 14,
+   };
+
+   /* CLEAR/DONT_CARE have no saved pixels outside the render area. */
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&fbcdc, extent, false, &pbe);
+   assert(pbe.minclip_x == 2 && pbe.maxclip_x == 29);
+   assert(pbe.minclip_y == 1 && pbe.maxclip_y == 14);
+
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&fbcdc, extent, true, &pbe);
+   assert(pbe.minclip_x == 0 && pbe.maxclip_x == 31);
+   assert(pbe.minclip_y == 0 && pbe.maxclip_y == 15);
+
+   /* Keep aligned edges and clamp the last group to the logical view. */
+   pbe.minclip_x = 19;
+   pbe.maxclip_x = 20;
+   const VkExtent3D npot = { 24, 32, 1 };
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&fbcdc, npot, true, &pbe);
+   assert(pbe.minclip_x == 16 && pbe.maxclip_x == 23);
+   assert(pbe.minclip_y == 0 && pbe.maxclip_y == 15);
+
+   pbe.minclip_y = 8;
+   pbe.emptytile = true;
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&fbcdc, extent, true, &pbe);
+   assert(pbe.emptytile && pbe.minclip_y == 8 && pbe.maxclip_x == 23);
+
+   pbe.emptytile = false;
+   fbcdc.bound = false;
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&fbcdc, extent, true, &pbe);
+   assert(pbe.minclip_y == 8 && pbe.maxclip_x == 23);
+
+   fbcdc.bound = true;
+   fbcdc.packed_8x8 = false;
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&fbcdc, extent, true, &pbe);
+   assert(pbe.minclip_y == 8 && pbe.maxclip_x == 23);
+}
+
 int main(void)
 {
    check_ufloat_readback_nan();
+   check_packed_load_clip();
 
    /* 1. encoded_vaddr construction (default 2048 slots & large 32 slots). */
    assert(pvr_volcanic_fbcdc_encode_vaddr(0U, false) ==
