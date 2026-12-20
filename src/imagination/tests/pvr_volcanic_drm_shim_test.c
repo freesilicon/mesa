@@ -5307,6 +5307,55 @@ static void check_load_tile_clip_cases(
       assert(prw1_u.minclip_y == 10U && prw1_u.maxclip_y == 69U);
    }
 
+   /* With no geometry shader, DCE must skip the adjacent vertices rather
+    * than consuming them as vertices of a triangle list.
+    */
+   static const struct {
+      VkPrimitiveTopology topology;
+      uint32_t packet;
+   } adjacent[] = {
+      { VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY,
+        VOLCANIC_DCE_PRIM_TOPOLOGY_LINE_LIST_WITH_ADJACENCY },
+      { VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY,
+        VOLCANIC_DCE_PRIM_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY },
+      { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
+        VOLCANIC_DCE_PRIM_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY },
+      { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY,
+        VOLCANIC_DCE_PRIM_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(adjacent); ++i) {
+      VkPipelineInputAssemblyStateCreateInfo ia = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = adjacent[i].topology,
+      };
+      VkGraphicsPipelineCreateInfo gp = clip_gp;
+      gp.pInputAssemblyState = &ia;
+      gp.pMultisampleState = &ms1_ci;
+      gp.renderPass = rp_clr;
+      VkPipeline pipe;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gp, NULL, &pipe) == VK_SUCCESS);
+      assert(p_vkResetCommandBuffer(cb, 0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_clr, .framebuffer = fb_clr,
+         .renderArea.extent = { 256, 256 }, .clearValueCount = 1, .pClearValues = clr_vals,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      p_vkCmdSetViewport(cb, 0, 1, &vp256);
+      p_vkCmdSetScissor(cb, 0, 1, &sc40);
+      p_vkCmdDraw(cb, 12, 1, 0, 0);
+      p_vkCmdEndRenderPass(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      /* Three draw words followed by the PPP terminator. */
+      const uint64_t *end = sub->control_stream.next;
+      assert(end - (const uint64_t *)sub->control_stream.start >= 4);
+      const struct VOLCANIC_DCE_DRAW0 draw = pvr_csb_unpack(end - 4, DCE_DRAW0);
+      assert(draw.primitive_topology == adjacent[i].packet);
+      p_vkDestroyPipeline(device, pipe, NULL);
+   }
+
    /* Case C: Fallback gates (LOAD_OP_CLEAR, MSAA 4x, layered=2, dynamic resolve). */
    assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
    assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
