@@ -116,7 +116,7 @@ static uint32_t pvr_descriptor_tex_state_stride(VkDescriptorType type)
 {
    switch (type) {
    case VK_DESCRIPTOR_TYPE_SAMPLER:
-      return 16U;
+      return sizeof(struct pvr_volcanic_sampler_states);
 
    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
       /* Keep 2-slot (32B) alignment for every image_state in Volcanic arrays. */

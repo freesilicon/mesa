@@ -1122,11 +1122,12 @@ static void trans_in_memory_buffer_addr(trans_ctx *tctx,
 }
 
 static pco_ref trans_in_memory_tex_slot(trans_ctx *tctx,
-                                        unsigned desc_set,
-                                        unsigned binding,
-                                        nir_src elem_src,
+                                        nir_intrinsic_instr *state,
                                         bool is_smp)
 {
+   const unsigned desc_set = nir_intrinsic_desc_set(state);
+   const unsigned binding = nir_intrinsic_binding(state);
+   const nir_src elem_src = state->src[0];
    const pco_common_data *common = &tctx->shader->data.common;
    const pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
    const pco_binding_data *bdata = &desc_set_data->bindings[binding];
@@ -1136,6 +1137,8 @@ static pco_ref trans_in_memory_tex_slot(trans_ctx *tctx,
    uint32_t slot_off = bdata->tex_slot_offset;
    if (is_smp && bdata->is_img_smp)
       slot_off += 2U;
+   if (bdata->is_separate_sampler && nir_intrinsic_flags(state))
+      slot_off += PCO_VOLCANIC_SAMPLER_BANK_COUNT;
 
    pco_ref base_idx_reg =
       pco_ref_hwreg(desc_set_data->range.start + 2U, PCO_REG_CLASS_SHARED);
@@ -2713,6 +2716,40 @@ static pco_instr *lower_load_tex_smp_state_meta(trans_ctx *tctx,
    return pco_mov(&tctx->b, dest, state_words, .rpt = chans);
 }
 
+/* A sampler may be paired with several image formats in one shader. The
+ * sampler heap slot is in units of 16 bytes, so the view's bank is already
+ * the right offset. Keep this local to the SMP, not the shared descriptor.
+ */
+static pco_ref volcanic_sampler_slot(trans_ctx *tctx,
+                                     nir_intrinsic_instr *image,
+                                     pco_ref tex_state,
+                                     pco_ref smp_state)
+{
+   const unsigned set = nir_intrinsic_desc_set(image);
+   const unsigned binding = nir_intrinsic_binding(image);
+   const unsigned word = ROGUE_NUM_TEXSTATE_DWORDS +
+                         PCO_VOLCANIC_IMAGE_META_BORDER_BANK;
+   pco_ref bank;
+   if (is_in_memory_binding(&tctx->shader->data.common, set, binding, true)) {
+      const nir_src elem = image->src[0];
+      const bool dynamic = !nir_src_is_const(elem);
+      bank = pco_ref_new_ssa32(tctx->func);
+      trans_load_in_memory_dwords(tctx, set, binding, dynamic,
+                                  dynamic ? 0 : nir_src_as_uint(elem),
+                                  dynamic ? pco_ref_nir_src_t(&elem, tctx)
+                                          : pco_ref_null(),
+                                  word * sizeof(uint32_t), bank, 1,
+                                  PCO_MCU_CACHE_MODE_LD_NORMAL);
+   } else {
+      /* Shared descriptors start with the heap index. */
+      bank = pco_ref_offset(pco_ref_chans(tex_state, 1), word + 1);
+   }
+
+   pco_ref slot = pco_ref_new_ssa32(tctx->func);
+   pco_iadd32(&tctx->b, slot, pco_ref_chans(smp_state, 1), bank, pco_ref_null());
+   return slot;
+}
+
 static pco_instr *lower_smp(trans_ctx *tctx,
                             nir_intrinsic_instr *intr,
                             pco_ref *dest,
@@ -2829,11 +2866,7 @@ static pco_instr *lower_smp(trans_ctx *tctx,
          unsigned binding = nir_intrinsic_binding(states[s]);
          if (is_in_memory_binding(common, set, binding, true)) {
             *dyn_flags[s] = false;
-            *state_refs[s] = trans_in_memory_tex_slot(tctx,
-                                                      set,
-                                                      binding,
-                                                      states[s]->src[0],
-                                                      is_smp);
+            *state_refs[s] = trans_in_memory_tex_slot(tctx, states[s], is_smp);
          } else {
             *dyn_flags[s] = !nir_src_is_const(states[s]->src[0]);
             *state_refs[s] = lookup_load_tex_smp_state(tctx,
@@ -2845,6 +2878,16 @@ static pco_instr *lower_smp(trans_ctx *tctx,
                                                        stride_refs[s]);
          }
       }
+
+      const unsigned set = nir_intrinsic_desc_set(nir_smp_state);
+      const unsigned binding = nir_intrinsic_binding(nir_smp_state);
+      if (set < ARRAY_SIZE(common->desc_sets) &&
+          common->desc_sets[set].bindings[binding].is_separate_sampler &&
+          !is_dynidx_tex_state && !is_dynidx_smp_state &&
+          !desc_set_binding_is_comb_img_smp(nir_intrinsic_desc_set(nir_tex_state),
+                                            nir_intrinsic_binding(nir_tex_state),
+                                            common))
+         smp_state = volcanic_sampler_slot(tctx, nir_tex_state, tex_state, smp_state);
    }
 
    pco_ref shared_lod = pco_ref_null();

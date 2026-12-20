@@ -166,7 +166,8 @@ static void pvr_volcanic_write_sampler(
    if (format != VK_FORMAT_UNDEFINED && sampler &&
        (sampler->border_color_table_index == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK ||
         sampler->vk.border_color == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT)) {
-      const uint32_t index = pvr_volcanic_combined_border_index(sampler, format);
+      const uint32_t index =
+         pvr_volcanic_border_index(sampler, pvr_volcanic_border_bank(format));
       if (index != sampler->border_color_table_index) {
          adjusted = *desc;
          adjusted.words[1] = pvr_volcanic_pack_tex_sampler_word1(index);
@@ -187,7 +188,24 @@ static void pvr_volcanic_write_sampler(
       }
    }
 
-   if (tex_dst && binding->tex_state_stride >= offset + sizeof(desc->words)) {
+   if (tex_dst && binding->type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+      /* The view isn't known until the sample instruction. Keep both runs
+       * contiguous so every pairing only needs a slot offset, even across
+       * descriptor sets. Typed and format-independent entries repeat.
+       */
+      struct pvr_volcanic_sampler_states states = { 0 };
+      assert(binding->tex_state_stride == sizeof(states));
+      if (desc) {
+         for (unsigned i = 0; i < ARRAY_SIZE(states.normal); i++) {
+            const uint32_t index = pvr_volcanic_border_index(sampler, i);
+            states.normal[i][0] = desc->words[0];
+            states.gather[i][0] = desc->gather_words[0];
+            states.normal[i][1] = pvr_volcanic_pack_tex_sampler_word1(index);
+            states.gather[i][1] = states.normal[i][1];
+         }
+      }
+      memcpy(tex_dst, &states, sizeof(states));
+   } else if (tex_dst && binding->tex_state_stride >= offset + sizeof(desc->words)) {
       if (desc)
          memcpy(tex_dst + offset, desc->words, sizeof(desc->words));
       else
@@ -267,6 +285,12 @@ static void pvr_volcanic_write_image(
       } else if (binding->stride >= sizeof(iview->image_state[0])) {
          memcpy(dst, &iview->image_state[state_type],
                 sizeof(iview->image_state[0]));
+         if (binding->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+            /* Shader copy only. The TPU still gets the original WORD3. */
+            struct pvr_image_descriptor *desc = (void *)dst;
+            desc->meta[PCO_VOLCANIC_IMAGE_META_BORDER_BANK] =
+               pvr_volcanic_border_bank(iview->vk.format);
+         }
          if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
              iview->vk.layer_count > 1) {
             /* DMA atomics need the physical pitch including mip tails and

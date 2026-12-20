@@ -244,7 +244,10 @@ enum border_bank {
 static_assert(BORDER_BANK_COUNT * VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES <= 4096U,
               "border color index overflow");
 
-static enum border_bank border_bank_for_format(VkFormat format)
+static_assert(BORDER_BANK_COUNT == PCO_VOLCANIC_SAMPLER_BANK_COUNT,
+              "one sampler state per border bank");
+
+unsigned pvr_volcanic_border_bank(VkFormat format)
 {
    switch (format) {
    case VK_FORMAT_R8_UNORM:
@@ -277,11 +280,10 @@ static enum border_bank border_bank_for_format(VkFormat format)
    }
 }
 
-uint32_t pvr_volcanic_combined_border_index(const struct pvr_sampler *sampler,
-                                            VkFormat format)
+uint32_t pvr_volcanic_border_index(const struct pvr_sampler *sampler,
+                                   unsigned bank)
 {
    const uint32_t index = sampler->border_color_table_index;
-   const enum border_bank bank = border_bank_for_format(format);
    const struct pvr_device *device = vk_to_pvr_device(sampler->vk.base.device);
    if (bank == BORDER_RGBA ||
        !PVR_HAS_FEATURE(&device->pdevice->dev_info, tpu_border_colour_enhanced))
@@ -327,7 +329,7 @@ static void pvr_volcanic_border_fill_entry(
 
       /* Typed samplers also work without a combined descriptor. */
       if (!is_int && vk_format != VK_FORMAT_UNDEFINED)
-         entries[BORDER_RGBA] = entries[border_bank_for_format(vk_format)];
+         entries[BORDER_RGBA] = entries[pvr_volcanic_border_bank(vk_format)];
 
       for (unsigned i = 0; i < BORDER_BANK_COUNT; i++) {
          const unsigned slot = index + i * VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES;

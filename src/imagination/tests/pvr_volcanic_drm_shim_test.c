@@ -1295,13 +1295,13 @@ static void check_combined_cache(
    assert(!pvr_volcanic_combined_cache_lookup(&cache, 1, &copy, &slot));
 }
 
-static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
-                                   VkDevice device,
-                                   VkImageView rg,
-                                   VkImageView rgb,
-                                   VkImageView bgra,
-                                   VkImageView rgba,
-                                   bool custom)
+static void check_sampler_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                  VkDevice device,
+                                  VkImageView rg,
+                                  VkImageView rgb,
+                                  VkImageView bgra,
+                                  VkImageView rgba,
+                                  bool custom)
 {
    LOAD_DEV(vkCreateSampler);
    LOAD_DEV(vkDestroySampler);
@@ -1330,6 +1330,8 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    const VkDescriptorSetLayoutBinding bindings[] = {
       { 0, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
       { 1, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, &sampler },
+      { 2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &sampler },
+      { 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
    };
    const VkDescriptorSetLayoutCreateInfo layout_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -1337,10 +1339,13 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    };
    VkDescriptorSetLayout layout;
    assert(p_vkCreateDescriptorSetLayout(device, &layout_info, NULL, &layout) == VK_SUCCESS);
-   const VkDescriptorPoolSize size = { type, 2 };
+   const VkDescriptorPoolSize sizes[] = {
+      { type, 2 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 },
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 },
+   };
    const VkDescriptorPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-      .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size,
+      .maxSets = 1, .poolSizeCount = ARRAY_SIZE(sizes), .pPoolSizes = sizes,
    };
    VkDescriptorPool pool;
    assert(p_vkCreateDescriptorPool(device, &pool_info, NULL, &pool) == VK_SUCCESS);
@@ -1371,12 +1376,30 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
          .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
          .srcSet = set, .dstSet = set, .dstBinding = 1, .descriptorCount = 1,
       };
-      p_vkUpdateDescriptorSets(device, 1, &write, 1, &copy);
+      VkWriteDescriptorSet writes[] = { write, write };
+      writes[1].dstBinding = 3;
+      writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      p_vkUpdateDescriptorSets(device, ARRAY_SIZE(writes), writes, 1, &copy);
       assert(!memcmp(drv->mapping, descriptor_pool_bytes(drv), drv->size));
       const unsigned expected = custom
          ? base + banks[i] * VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES
          : (i < 2 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
                   : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
+      /* The same immutable sampler must expose every encoding at once.
+       * Only the shader copy of the sampled image carries the selector.
+       */
+      const uint8_t *heap = drv->tex_state_mapping;
+      const struct pvr_volcanic_sampler_states *states =
+         (const void *)(heap + drv->layout->bindings[2].tex_state_offset);
+      const struct pvr_descriptor_set_layout_binding *img = &drv->layout->bindings[3];
+      const struct pvr_image_descriptor *view =
+         (const void *)((const uint8_t *)drv->mapping + img->offset);
+      const unsigned bank = view->meta[PCO_VOLCANIC_IMAGE_META_BORDER_BANK];
+      assert(bank == banks[i]);
+      const struct VOLCANIC_TEXSTATE_SAMPLER_WORD1 separate =
+         pvr_csb_unpack(&states->normal[bank][1], TEXSTATE_SAMPLER_WORD1);
+      assert(separate.bordercolor_index == expected);
+      assert(states->gather[bank][1] == states->normal[bank][1]);
       for (unsigned b = 0; b < 2; b++) {
          const struct pvr_descriptor_set_layout_binding *binding =
             &drv->layout->bindings[b];
@@ -1387,6 +1410,7 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
          assert(word.bordercolor_index == expected);
          assert(desc->sampler.gather_words[1] == desc->sampler.words[1]);
          check_combined_cache(desc);
+         assert(!memcmp(heap + img->tex_state_offset, &desc->image, sizeof(*view)));
          assert(drv->tex_state_mapping && binding->tex_state_offset != ~0U);
          const uint8_t *tex = (const uint8_t *)drv->tex_state_mapping +
                               binding->tex_state_offset;
@@ -1903,8 +1927,8 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       VkImageView rg_view;
       assert(p_vkCreateImageView(device, &rg_info, NULL, &rg_view) == VK_SUCCESS);
       for (unsigned custom = 0; custom < 2; custom++)
-         check_combined_borders(p_vkGetDeviceProcAddr, device, rg_view,
-                                views[2], views[3], views[0], custom);
+         check_sampler_borders(p_vkGetDeviceProcAddr, device, rg_view,
+                               views[2], views[3], views[0], custom);
       p_vkDestroyImageView(device, rg_view, NULL);
       p_vkUnmapMemory(device, rg.memory);
       p_vkDestroyImage(device, rg.image, NULL);

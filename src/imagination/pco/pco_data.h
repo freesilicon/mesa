@@ -215,7 +215,15 @@ enum pco_image_meta {
     * shader-visible copy. Texel buffers use that slot for their size.
     */
    PCO_VOLCANIC_IMAGE_META_LAYER_SIZE = PCO_IMAGE_META_BUFFER_ELEMS,
+
+   /* Separate sampled image: WORD3.lo in memory, after the heap index
+    * and WORD0..2 in shared registers.
+    */
+   PCO_VOLCANIC_IMAGE_META_BORDER_BANK = PCO_IMAGE_META_Z_SLICE,
 };
+
+/* Separate Volcanic samplers have normal and gather runs of heap slots. */
+#define PCO_VOLCANIC_SAMPLER_BANK_COUNT 4U
 
 /** PCO sampler descriptor metadata. */
 enum pco_sampler_meta {
@@ -234,6 +242,7 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is a combined image sampler. */
    bool is_img_smp;
+   bool is_separate_sampler;
 
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;

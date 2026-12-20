@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          13U
+#define PVR_VOLCANIC_CACHE_VERSION          14U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -522,6 +522,8 @@ static void pvr_volcanic_init_descriptors_for_stages(
             &set_layout->bindings[b];
          desc_set_data->bindings[b].is_img_smp =
             lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+         desc_set_data->bindings[b].is_separate_sampler =
+            lb->type == VK_DESCRIPTOR_TYPE_SAMPLER;
          desc_set_data->bindings[b].buffer_offset_is_zero =
             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
