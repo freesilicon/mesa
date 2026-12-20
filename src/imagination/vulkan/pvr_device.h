@@ -69,6 +69,7 @@ struct pvr_compute_query_shader {
 
 struct pvr_volcanic_xfer_pipeline {
    VkFormat fmt;
+   VkImageAspectFlags aspect;
    VkSampleCountFlagBits samples;
    VkPipeline pipe;
 };

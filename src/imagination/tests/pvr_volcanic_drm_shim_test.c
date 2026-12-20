@@ -5368,6 +5368,64 @@ static void check_load_tile_clip_cases(
    assert(resolved->samples == 1 && resolved->draw_count == 1);
    assert(resolved->color_load_mask == 1 && resolved->color_store_mask == 1);
 
+   /* A suspended render must store both source aspects even for DONT_CARE.
+    * Only the final instance may resolve, and NONE must not select a sibling.
+    */
+   VkImage zs_img[2];
+   VkImageView zs_view[2];
+   VkDeviceMemory zs_mem[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      create_test_img_view(p_vkGetDeviceProcAddr, device, 32, 32, 1,
+                           i ? VK_SAMPLE_COUNT_1_BIT : VK_SAMPLE_COUNT_4_BIT,
+                           VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_TILING_OPTIMAL,
+                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                           VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                           mem_type_idx, &zs_img[i], &zs_mem[i], &zs_view[i]);
+   }
+   const VkRenderingAttachmentInfo zs_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = zs_view[0],
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+      .resolveImageView = zs_view[1],
+      .resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+   };
+   VkRenderingAttachmentInfo unused = zs_att;
+   unused.resolveMode = VK_RESOLVE_MODE_NONE;
+   for (unsigned s = 0; s < 2; ++s) {
+      VkRenderingInfo ri = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_SUSPENDING_BIT,
+         .renderArea = { { 3, 4 }, { 16, 12 } },
+         .layerCount = 1,
+         .pDepthAttachment = s ? &unused : &zs_att,
+         .pStencilAttachment = s ? &zs_att : &unused,
+      };
+      p_vkCmdBeginRendering(cb, &ri);
+      sub = drv_cb->current_sub_cmd;
+      assert(!drv_cb->resolve_mask && !sub->has_resolve_attachment);
+      assert(sub->depth_store && sub->stencil_store);
+      p_vkCmdEndRendering(cb);
+      ri.flags = VK_RENDERING_RESUMING_BIT;
+      p_vkCmdBeginRendering(cb, &ri);
+      sub = drv_cb->current_sub_cmd;
+      assert(sub->depth_load && sub->stencil_load);
+      assert(!sub->depth_clear && !sub->stencil_clear);
+      assert(sub->depth_store == !s && sub->stencil_store == !!s);
+      assert(sub->zls_ds_addr.addr == pvr_image_from_handle(zs_img[0])->dev_addr.addr);
+      p_vkCmdEndRendering(cb);
+      assert(!drv_cb->resolve_mask && drv_cb->status == VK_SUCCESS);
+      resolved = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(resolved->samples == 1 && resolved->draw_count);
+      assert(resolved->zls_ds_addr.addr == pvr_image_from_handle(zs_img[1])->dev_addr.addr);
+      assert(resolved->any_draw_writes_depth == !s);
+      assert(resolved->any_draw_writes_stencil == !!s);
+      assert(memcmp(&resolved->render_area, &ri.renderArea, sizeof(ri.renderArea)) == 0);
+   }
+
    /* Case D: CmdClearAttachments single-layer clips vs layerCount=2 falls back. */
    const VkClearAttachment ca = {
       .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -5457,6 +5515,11 @@ static void check_load_tile_clip_cases(
    p_vkDestroyImageView(device, l_view, NULL);
    p_vkDestroyImageView(device, m_view, NULL);
    p_vkDestroyImageView(device, u_view, NULL);
+   for (unsigned i = 0; i < 2; ++i) {
+      p_vkDestroyImageView(device, zs_view[i], NULL);
+      p_vkDestroyImage(device, zs_img[i], NULL);
+      p_vkFreeMemory(device, zs_mem[i], NULL);
+   }
    p_vkDestroyImageView(device, d_view, NULL);
    p_vkDestroyImageView(device, c_view, NULL);
    p_vkDestroyImage(device, r_img, NULL);
