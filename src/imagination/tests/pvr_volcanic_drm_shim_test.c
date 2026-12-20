@@ -9137,7 +9137,102 @@ static int run_shim_test_cache(enum fence_mode mode,
    res = p_vkEndCommandBuffer(cmd);
    assert(res == VK_SUCCESS);
 
-   /* Exercise a trailing barrier with no following dispatch. */
+   /* CSF5 compute image visibility. Check the recorded job boundary for
+    * both image and global dependencies through both barrier entrypoints.
+    */
+   {
+      LOAD_DEV(vkCmdPipelineBarrier2);
+      LOAD_DEV(vkFreeCommandBuffers);
+      const VkPipelineStageFlags cs = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      const VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+      const VkAccessFlags write = VK_ACCESS_SHADER_WRITE_BIT;
+      const VkAccessFlags read = VK_ACCESS_SHADER_READ_BIT;
+      const struct {
+         VkPipelineStageFlags src, dst;
+         VkAccessFlags2 src_access, dst_access;
+         bool split;
+      } cases[] = {
+         { cs, cs, write, read | write, true },
+         { all, all, write, read, true },
+         { all, all, VK_ACCESS_MEMORY_WRITE_BIT,
+           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, true },
+         { cs, cs, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+           VK_ACCESS_2_SHADER_STORAGE_READ_BIT, true },
+         { cs, cs, write, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true },
+         { cs, cs, read, read, false },
+         { cs, cs, write, write, false },
+         { cs, cs, 0, 0, false },
+         { VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, cs, write, read, false },
+         { cs, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, write, read, false },
+      };
+      const struct transfer_test_image target = make_test_image(
+         p_vkGetDeviceProcAddr, device, VK_FORMAT_R32_UINT,
+         (VkExtent3D){ 8, 8, 1 }, 1, 1,
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+      VkCommandBuffer probe;
+      assert(p_vkAllocateCommandBuffers(device, &cb_alloc, &probe) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(probe, &begin_info) == VK_SUCCESS);
+      p_vkCmdBindPipeline(probe, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+      p_vkCmdBindDescriptorSets(probe, VK_PIPELINE_BIND_POINT_COMPUTE, playout,
+                                0, 1, &dset, 0, NULL);
+      const struct pvr_volcanic_cmd_buffer *rec =
+         pvr_volcanic_cmd_buffer_from_handle(probe);
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+         const VkMemoryBarrier2 m = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = cases[i].src, .dstStageMask = cases[i].dst,
+            .srcAccessMask = cases[i].src_access, .dstAccessMask = cases[i].dst_access,
+         };
+         const VkImageMemoryBarrier2 im = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = m.srcStageMask, .dstStageMask = m.dstStageMask,
+            .srcAccessMask = m.srcAccessMask, .dstAccessMask = m.dstAccessMask,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = target.image,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+         };
+         for (unsigned image = 0; image < 2; image++) {
+            const VkDependencyInfo dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = !image, .pMemoryBarriers = &m,
+               .imageMemoryBarrierCount = image, .pImageMemoryBarriers = &im,
+            };
+            p_vkCmdDispatch(probe, 1, 1, 1);
+            assert(rec->current_sub_cmd);
+            p_vkCmdPipelineBarrier2(probe, &dep);
+            assert((rec->current_sub_cmd == NULL) == cases[i].split);
+
+            if ((m.srcAccessMask | m.dstAccessMask) > UINT32_MAX)
+               continue;
+            const VkMemoryBarrier legacy = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+               .srcAccessMask = m.srcAccessMask, .dstAccessMask = m.dstAccessMask,
+            };
+            const VkImageMemoryBarrier legacy_im = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+               .srcAccessMask = m.srcAccessMask, .dstAccessMask = m.dstAccessMask,
+               .oldLayout = im.oldLayout, .newLayout = im.newLayout,
+               .srcQueueFamilyIndex = im.srcQueueFamilyIndex,
+               .dstQueueFamilyIndex = im.dstQueueFamilyIndex,
+               .image = im.image, .subresourceRange = im.subresourceRange,
+            };
+            p_vkCmdDispatch(probe, 1, 1, 1);
+            assert(rec->current_sub_cmd);
+            p_vkCmdPipelineBarrier(probe, cases[i].src, cases[i].dst, 0,
+                                   !image, &legacy, 0, NULL, image, &legacy_im);
+            assert((rec->current_sub_cmd == NULL) == cases[i].split);
+         }
+      }
+      assert(p_vkEndCommandBuffer(probe) == VK_SUCCESS);
+      p_vkFreeCommandBuffers(device, cpool, 1, &probe);
+      p_vkUnmapMemory(device, target.memory);
+      p_vkDestroyImage(device, target.image, NULL);
+      p_vkFreeMemory(device, target.memory, NULL);
+   }
+
+   /* Use a write-only destination for the in-stream fence packet tests. */
    VkCommandBuffer tail_cmd = VK_NULL_HANDLE;
    res = p_vkAllocateCommandBuffers(device, &cb_alloc, &tail_cmd);
    assert(res == VK_SUCCESS);
@@ -9150,7 +9245,7 @@ static int run_shim_test_cache(enum fence_mode mode,
    const VkMemoryBarrier barrier = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
    };
    p_vkCmdPipelineBarrier(tail_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier,
