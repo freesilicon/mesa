@@ -19,6 +19,7 @@
 #include <vulkan/vulkan.h>
 
 #include "pvr_volcanic_xfb_shader.h"
+#include "pvr_volcanic_indexed_push_spv.h"
 #include "vk_volcanic_compute_tiled_spv.h"
 #include "pvr_buffer.h"
 #include "pvr_descriptor_set.h"
@@ -164,11 +165,10 @@ static const uint32_t frag_spv[88] = {
  * layout(location = 0) out vec4 o;
  * void main() { o = texture(tex[pc.i & 1], vec2(0.5)); }
  *
- * Dynamically uniform indexing into a descriptor array lowers to
- * PCO_OP_SMP_DYNIDX, which the Volcanic encoder rejects. This valid shader
- * exercises rejection after VS upload and fragment IR translation.
+ * Dynamically uniform indexing must use a memory-backed snapshot even
+ * when the combined image sampler array belongs to a push layout.
  */
-static const uint32_t unsupported_frag_spv[] = {
+static const uint32_t indexed_push_frag_spv[] = {
    0x07230203u, 0x00010500u, 0x0008000bu, 0x00000022u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
    0x0008000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00000010u, 0x00000014u,
@@ -6681,6 +6681,8 @@ static int run_shim_test_cache(enum fence_mode mode,
       .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
          .multiDrawIndirect = VK_TRUE, .drawIndirectFirstInstance = VK_TRUE,
          .sampleRateShading = VK_TRUE,
+         .shaderStorageBufferArrayDynamicIndexing = VK_TRUE,
+         .shaderSampledImageArrayDynamicIndexing = VK_TRUE,
       },
       .enabledExtensionCount = ARRAY_SIZE(enabled_extensions), .ppEnabledExtensionNames = enabled_extensions,
       .queueCreateInfoCount = 1,
@@ -7195,18 +7197,16 @@ static int run_shim_test_cache(enum fence_mode mode,
       }
       p_vkDestroyPipelineCache(device, pcache, NULL);
 
-      /* Push descriptor set + template + partially-bound layout smoke. */
-      const VkDescriptorSetLayoutBinding pbind = {
-         .binding = 0,
-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-         .descriptorCount = 1,
-         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      /* Both arrays are indexed by workgroup ID. */
+      const VkDescriptorSetLayoutBinding pbind[] = {
+         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_COMPUTE_BIT },
+         { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_COMPUTE_BIT },
       };
       const VkDescriptorSetLayoutCreateInfo pdsl_ci = {
          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
          .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
-         .bindingCount = 1,
-         .pBindings = &pbind,
+         .bindingCount = ARRAY_SIZE(pbind),
+         .pBindings = pbind,
       };
       VkDescriptorSetLayout pdsl = VK_NULL_HANDLE;
       assert(p_vkCreateDescriptorSetLayout(device, &pdsl_ci, NULL, &pdsl) == VK_SUCCESS);
@@ -7219,12 +7219,11 @@ static int run_shim_test_cache(enum fence_mode mode,
       assert(p_vkCreatePipelineLayout(device, &ppl_ci, NULL, &pplayout) == VK_SUCCESS);
 
       const VkDescriptorUpdateTemplateEntry pt_entry = {
-         .dstBinding = 0,
-         .dstArrayElement = 0,
+         .dstBinding = 1,
+         .dstArrayElement = 1,
          .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-         .offset = 0,
-         .stride = sizeof(VkDescriptorBufferInfo),
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .stride = sizeof(VkDescriptorImageInfo),
       };
       const VkDescriptorUpdateTemplateCreateInfo pt_ci = {
          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
@@ -7291,13 +7290,77 @@ static int run_shim_test_cache(enum fence_mode mode,
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       };
       assert(p_vkBeginCommandBuffer(pcb, &pcb_bi) == VK_SUCCESS);
-      p_vkCmdBindPipeline(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
-      VkWriteDescriptorSet push_w = wds;
-      push_w.dstSet = VK_NULL_HANDLE;
-      p_vkCmdPushDescriptorSetKHR(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, pplayout, 0, 1, &push_w);
-      p_vkCmdDispatch(pcb, 1, 1, 1);
-      p_vkCmdPushDescriptorSetWithTemplateKHR(pcb, ptmpl, pplayout, 0, &dbi);
-      p_vkCmdDispatch(pcb, 1, 1, 1);
+      VkShaderModuleCreateInfo push_sm = comp_sm_ci;
+      push_sm.pCode = indexed_push_spv;
+      push_sm.codeSize = sizeof(indexed_push_spv);
+      VkComputePipelineCreateInfo push_ci = cp_ci;
+      push_ci.layout = pplayout;
+      assert(p_vkCreateShaderModule(device, &push_sm, NULL, &push_ci.stage.module) == VK_SUCCESS);
+      VkPipeline push_pipe;
+      assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &push_ci, NULL,
+                                         &push_pipe) == VK_SUCCESS);
+      p_vkDestroyShaderModule(device, push_ci.stage.module, NULL);
+      p_vkCmdBindPipeline(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, push_pipe);
+
+      VkImageViewCreateInfo other_ci = iv_ci;
+      other_ci.subresourceRange.baseArrayLayer = 1;
+      VkImageView other_view;
+      assert(p_vkCreateImageView(device, &other_ci, NULL, &other_view) == VK_SUCCESS);
+      VkDescriptorImageInfo images[] = {
+         { sampler, img_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+         { sampler, img_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+      };
+      const VkDescriptorBufferInfo buffers[] = { { buf, 0, 16 }, { buf, 256, 16 } };
+      VkWriteDescriptorSet writes[] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+           .descriptorType = pbind[0].descriptorType, .descriptorCount = 2,
+           .pBufferInfo = buffers },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1,
+           .descriptorType = pbind[1].descriptorType, .descriptorCount = 2,
+           .pImageInfo = images },
+      };
+      p_vkCmdPushDescriptorSetKHR(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, pplayout,
+                                   0, ARRAY_SIZE(writes), writes);
+      struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(pcb);
+      const struct pvr_descriptor_set *push = cmd->push_set_compute.set;
+      assert(push && !push->dev_addr.addr && push->size && push->tex_state_size);
+      p_vkCmdDispatch(pcb, 2, 1, 1);
+      const pvr_dev_addr_t first = push->dev_addr;
+      const uint32_t *descs = uploaded_words(cmd, first, push->size / 4);
+      assert(!memcmp(descs, push->mapping, push->size));
+      const pvr_dev_addr_t heap = cmd->device->heaps.texture_state_heap->base_addr;
+      const uint32_t base = push->tex_state_base_idx;
+      const uint32_t *tex = uploaded_words(cmd, PVR_DEV_ADDR_OFFSET(heap, 16ULL * base),
+                                           push->tex_state_size / 4);
+      assert(!memcmp(tex, push->tex_state_mapping, push->tex_state_size));
+
+      /* A partial template push must replace the texture snapshot without
+       * modifying the first dispatch's state or dropping the SSBOs.
+       */
+      uint32_t gen = push->update_gen;
+      images[1].imageView = other_view;
+      p_vkCmdPushDescriptorSetWithTemplateKHR(pcb, ptmpl, pplayout, 0, &images[1]);
+      assert(push->update_gen != gen && !push->dev_addr.addr);
+      p_vkCmdDispatch(pcb, 2, 1, 1);
+      assert(push->dev_addr.addr && push->dev_addr.addr != first.addr);
+      assert(push->tex_state_base_idx != base);
+      const pvr_dev_addr_t next = PVR_DEV_ADDR_OFFSET(heap, 16ULL * push->tex_state_base_idx);
+      assert(!memcmp(uploaded_words(cmd, next, push->tex_state_size / 4),
+                     push->tex_state_mapping, push->tex_state_size));
+      assert(memcmp(tex, push->tex_state_mapping, push->tex_state_size));
+      assert(!memcmp(descs, push->mapping, sizeof(struct pvr_buffer_descriptor) * 2));
+
+      gen = push->update_gen;
+      const VkDescriptorBufferInfo replacement = { buf, 512, 16 };
+      writes[0].pBufferInfo = &replacement;
+      writes[0].dstArrayElement = 1;
+      writes[0].descriptorCount = 1;
+      p_vkCmdPushDescriptorSetKHR(pcb, VK_PIPELINE_BIND_POINT_COMPUTE, pplayout, 0, 1, writes);
+      assert(push->update_gen != gen && !push->dev_addr.addr);
+      p_vkCmdDispatch(pcb, 2, 1, 1);
+      assert(!memcmp(uploaded_words(cmd, push->dev_addr, push->size / 4),
+                     push->mapping, push->size));
+      assert(memcmp(descs, push->mapping, sizeof(struct pvr_buffer_descriptor) * 2));
 
       /* Vulkan 1.4: maintenance6 BindBufferMemory2/BindImageMemory2 VkBindMemoryStatus,
        * null CmdBindIndexBuffer2, and dynamic_rendering_local_read commands. */
@@ -7401,6 +7464,8 @@ static int run_shim_test_cache(enum fence_mode mode,
 
       p_vkDestroyCommandPool(device, pcp, NULL);
       p_vkDestroyDescriptorSetLayout(device, pb_dsl, NULL);
+      p_vkDestroyImageView(device, other_view, NULL);
+      p_vkDestroyPipeline(device, push_pipe, NULL);
       p_vkDestroyDescriptorUpdateTemplate(device, ptmpl, NULL);
       p_vkDestroyPipelineLayout(device, pplayout, NULL);
       p_vkDestroyDescriptorSetLayout(device, pdsl, NULL);
@@ -7731,17 +7796,30 @@ static int run_shim_test_cache(enum fence_mode mode,
       VkPipelineLayout volume_layout;
       assert(p_vkCreatePipelineLayout(device, &layout_ci, NULL, &volume_layout) == VK_SUCCESS);
       VkShaderModuleCreateInfo module_ci = frag_sm_ci;
-      module_ci.codeSize = sizeof(unsupported_frag_spv);
-      module_ci.pCode = unsupported_frag_spv;
+      module_ci.codeSize = sizeof(indexed_push_frag_spv);
+      module_ci.pCode = indexed_push_frag_spv;
       VkPipelineShaderStageCreateInfo stages[] = { gfx_stages[0], gfx_stages[1] };
       assert(p_vkCreateShaderModule(device, &module_ci, NULL, &stages[1].module) == VK_SUCCESS);
       VkGraphicsPipelineCreateInfo batch[] = { gp_ci, gp_ci };
       batch[0].pStages = stages;
       batch[0].layout = volume_layout;
-      VkPipeline results[] = { gfx_pipe, VK_NULL_HANDLE };
+      VkPipeline results[2];
+      if (cache_out_fd >= 0) {
+         /* With disk caching disabled the indexed pipeline is cold. Keep
+          * checking that a failed first entry doesn't suppress the second.
+          */
+         batch[0].flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+         results[0] = gfx_pipe;
+         res = p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 2, batch, NULL, results);
+         assert(res == VK_PIPELINE_COMPILE_REQUIRED);
+         assert(results[0] == VK_NULL_HANDLE && results[1] != VK_NULL_HANDLE);
+         p_vkDestroyPipeline(device, results[1], NULL);
+         batch[0].flags = 0;
+      }
       res = p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 2, batch, NULL, results);
-      assert(res == VK_ERROR_INITIALIZATION_FAILED);
-      assert(results[0] == VK_NULL_HANDLE && results[1] != VK_NULL_HANDLE);
+      assert(res == VK_SUCCESS && results[0] && results[1]);
+      assert(pvr_volcanic_pipeline_from_handle(results[0])->graphics.fs_desc_set_in_memory[0]);
+      p_vkDestroyPipeline(device, results[0], NULL);
       p_vkDestroyPipeline(device, results[1], NULL);
       p_vkDestroyShaderModule(device, stages[1].module, NULL);
       p_vkDestroyPipelineLayout(device, volume_layout, NULL);

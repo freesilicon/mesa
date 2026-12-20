@@ -2132,10 +2132,14 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
    const bool reinit =
       push_set->set->layout != set_layout || desc_sets[set_idx] != push_set->set;
    if (reinit) {
-      if (set_layout->size > push_set->storage_cap) {
+      /* Keep both CPU shadows so regular writes and templates populate the
+       * same texture slots as a pool-backed descriptor set.
+       */
+      const size_t size = (size_t)set_layout->size + set_layout->tex_state_size;
+      if (size > push_set->storage_cap) {
          uint8_t *new_storage = vk_realloc(&cmd_buffer->vk.pool->alloc,
                                            push_set->storage,
-                                           set_layout->size,
+                                           size,
                                            8U,
                                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
          if (!new_storage) {
@@ -2144,11 +2148,11 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
             return NULL;
          }
          push_set->storage = new_storage;
-         push_set->storage_cap = set_layout->size;
+         push_set->storage_cap = size;
       }
 
-      if (set_layout->size > 0U)
-         memset(push_set->storage, 0, set_layout->size);
+      if (size > 0U)
+         memset(push_set->storage, 0, size);
 
       if (push_set->set->layout != set_layout) {
          vk_descriptor_set_layout_ref(&set_layout->vk);
@@ -2160,17 +2164,54 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
       }
       push_set->set->size = set_layout->size;
       push_set->set->mapping = set_layout->size > 0U ? push_set->storage : NULL;
+      push_set->set->tex_state_size = set_layout->tex_state_size;
+      push_set->set->tex_state_mapping =
+         set_layout->tex_state_size ? push_set->storage + set_layout->size : NULL;
       for (uint32_t i = 0U; i < push_set->set->storage_pck_info_count; i++)
          push_set->set->storage_pck_info[i] = PVR_PCK_FORMAT_INVALID;
-      push_set->set->update_gen++;
       PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(set_layout,
                                                             push_set->set);
    }
 
+   /* Both direct and template pushes invalidate the uploaded snapshot and
+    * any cached stage template that references it, even on a partial push.
+    */
+   push_set->set->update_gen++;
+   push_set->set->dev_addr = PVR_DEV_ADDR_INVALID;
+   push_set->set->tex_state_base_idx = 0U;
    desc_sets[set_idx] = push_set->set;
    push_set->bound = true;
    push_set->bound_set = set_idx;
    return push_set->set;
+}
+
+/* Indexed accesses need a GPU address, not a copy in shared registers.
+ * Snapshot lazily on first use after each push. Earlier draws and dispatches
+ * keep their own immutable bytes in the command buffer upload arenas.
+ */
+static bool pvr_volcanic_upload_push_set(struct pvr_volcanic_cmd_buffer *cmd,
+                                         struct pvr_descriptor_set *set)
+{
+   if (set->dev_addr.addr)
+      return true;
+
+   if (set->tex_state_size) {
+      struct pvr_winsys_heap *heap = cmd->device->heaps.texture_state_heap;
+      pvr_dev_addr_t addr;
+      /* Texture state indices count 16-byte slots, including the base. */
+      assert(set->tex_state_size % 16U == 0U);
+      const uint32_t extra_slots = set->tex_state_size / 16U - 1U;
+      if (!pvr_volcanic_cmd_upload_in_heap(cmd, heap, set->tex_state_size, 128U,
+                                           set->tex_state_mapping, &addr) ||
+          !pvr_volcanic_tex_state_index(cmd, heap, addr, extra_slots,
+                                        &set->tex_state_base_idx))
+         return false;
+   }
+
+   return !set->size ||
+          pvr_volcanic_cmd_upload_in_heap(cmd, cmd->device->heaps.general_heap,
+                                         set->size, 64U, set->mapping,
+                                         &set->dev_addr) != NULL;
 }
 
 void PVR_PER_ARCH(CmdPushDescriptorSet2KHR)(
@@ -3188,6 +3229,10 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       const pco_range range = pipeline->compute.desc_set_ranges[s];
       if ((pipeline->compute.desc_set_in_memory_mask & BITFIELD_BIT(s)) &&
           range.count >= 3U && range.start + range.count <= sh_dwords) {
+         struct pvr_descriptor_set *push = use_gfx_sets
+            ? cmd_buffer->push_set_gfx.set : cmd_buffer->push_set_compute.set;
+         if (set == push && !pvr_volcanic_upload_push_set(cmd_buffer, push))
+            return cmd_buffer->status;
          pvr_volcanic_clear_shared_gap(sh_img, &initialized, range.start, range.count);
          const uint64_t set_va = set->dev_addr.addr;
          sh_img[range.start + 0U] = (uint32_t)(set_va & 0xffffffffULL);
@@ -7648,7 +7693,8 @@ static bool pvr_volcanic_build_stage_sh_pds(
             const struct pvr_descriptor_set *set = cmd_buffer->draw.gfx_desc_sets[s];
             const bool in_mem = desc_set_in_memory && desc_set_in_memory[s];
             const bool check_gen =
-               set && (!in_mem || (set->layout && set->layout->dynamic_buffer_count > 0U));
+               set && (!in_mem || set == cmd_buffer->push_set_gfx.set ||
+                       (set->layout && set->layout->dynamic_buffer_count > 0U));
             if (cand->sets[s] != set ||
                 (check_gen && cand->set_gens[s] != set->update_gen)) {
                sets_match = false;
@@ -7884,6 +7930,9 @@ static bool pvr_volcanic_build_stage_sh_pds(
       const bool in_mem = desc_set_in_memory && desc_set_in_memory[s];
       if (in_mem && desc_set_sh_count[s] >= 3U &&
           sh_base + desc_set_sh_count[s] <= total_sh_dw) {
+         if (set && set == cmd_buffer->push_set_gfx.set &&
+             !pvr_volcanic_upload_push_set(cmd_buffer, cmd_buffer->push_set_gfx.set))
+            return false;
          const uint64_t set_va =
             (set && set->dev_addr.addr) ? set->dev_addr.addr : zero_va;
          sh_buf[sh_base + 0U] = (uint32_t)(set_va & 0xffffffffULL);

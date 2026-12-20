@@ -3342,7 +3342,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (is_volcanic) {
       for (unsigned s = 0; s < ARRAY_SIZE(data->common.desc_sets); ++s) {
          pco_descriptor_set_data *set_data = &data->common.desc_sets[s];
-         if (set_data->dynamic_access && !set_data->is_push)
+         if (set_data->dynamic_access)
             set_data->in_memory = true;
       }
    }

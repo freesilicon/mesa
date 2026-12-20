@@ -42,7 +42,7 @@ mark_resource_access(pco_common_data *common,
    set_resource_used(common, desc_set, binding);
    pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
    const pco_binding_data *binding_data = &desc_set_data->bindings[binding];
-   if (!desc_set_data->is_push && binding_data->offset != ~0U && elem &&
+   if (binding_data->offset != ~0U && elem &&
        !nir_scalar_is_const(nir_scalar_resolved(elem, 0))) {
       desc_set_data->dynamic_access = true;
    }
