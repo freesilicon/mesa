@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          13U
+#define PVR_VOLCANIC_CACHE_VERSION          14U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -4443,7 +4443,8 @@ static VkResult pvr_volcanic_gpl_merge_library(
                 sizeof(dst->graphics.xfb_strides));
          dst->graphics.vs_xfb_range = src->graphics.vs_xfb_range;
          dst->graphics.gs_xfb_streams_written = src->graphics.gs_xfb_streams_written;
-         dst->graphics.gs_xfb_buffers_written = src->graphics.gs_xfb_buffers_written;
+         memcpy(dst->graphics.gs_xfb_buffers, src->graphics.gs_xfb_buffers,
+                sizeof(dst->graphics.gs_xfb_buffers));
          memcpy(dst->graphics.gs_xfb_strides, src->graphics.gs_xfb_strides,
                 sizeof(dst->graphics.gs_xfb_strides));
          memcpy(dst->graphics.gs_xfb_stream_dwords, src->graphics.gs_xfb_stream_dwords,
