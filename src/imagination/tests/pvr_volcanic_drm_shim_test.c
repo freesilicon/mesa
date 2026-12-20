@@ -1378,6 +1378,24 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       p_vkFreeMemory(device, img1.memory, NULL);
    }
 
+   /* Linear ZLS needs eight pixels per row, but a strided texture
+    * continues halving the pitch in the mip tail.
+    */
+   for (unsigned levels = 1; levels <= 5; levels++) {
+      struct transfer_test_image depth = make_test_image(
+         p_vkGetDeviceProcAddr, device, VK_FORMAT_D32_SFLOAT,
+         (VkExtent3D){ 31, 17, 1 }, levels, 1,
+         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+      const struct pvr_image *image = pvr_image_from_handle(depth.image);
+      assert(image->memlayout == (levels > 3 ? PVR_MEMLAYOUT_TWIDDLED
+                                             : PVR_MEMLAYOUT_LINEAR));
+      assert(image->planes[0].mip_levels[levels - 1].pitch ==
+             (32U >> (levels - 1)) * sizeof(float));
+      p_vkUnmapMemory(device, depth.memory);
+      p_vkDestroyImage(device, depth.image, NULL);
+      p_vkFreeMemory(device, depth.memory, NULL);
+   }
+
    /* Verify BC1/BC3 TILING_OPTIMAL images use TWIDDLED on Volcanic. */
    {
       const VkFormat bcn_fmts[2] = {
