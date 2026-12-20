@@ -7392,14 +7392,29 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
    /* The generated alpha mask must be tested at sample rate even without
     * sample-qualified inputs or an explicit sample ID in the source.
     */
-   for (unsigned samples = 2; samples <= 4; samples *= 2) {
+   enum { CONSTANT, PUSH, VARYING };
+   static const struct {
+      unsigned samples, source;
+   } cases[] = {
+      { 1, CONSTANT }, { 1, PUSH }, { 1, VARYING },
+      { 2, CONSTANT }, { 2, PUSH }, { 2, VARYING },
+      { 4, CONSTANT }, { 4, PUSH }, { 4, VARYING },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const unsigned samples = cases[i].samples;
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx), "msaa_coverage");
       b.shader->info.internal = false;
       nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
                                               glsl_vec4_type(), "color");
       out->data.location = FRAG_RESULT_DATA0;
-      nir_store_var(&b, out, nir_imm_vec4(&b, 1, 0, 0, 0.375f), 0xf);
+      nir_def *alpha = nir_imm_float(&b, 0.375f);
+      if (cases[i].source == PUSH)
+         alpha = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      else if (cases[i].source == VARYING)
+         alpha = nir_b2f32(&b, nir_load_front_face(&b, 1));
+      nir_store_var(&b, out, nir_vec4(&b, nir_imm_float(&b, 1), nir_imm_float(&b, 0),
+                                       nir_imm_float(&b, 0), alpha), 0xf);
       pco_data data = { 0 };
       data.fs.z_replicate = ~0u;
       data.fs.rasterization_samples = samples;
@@ -7410,8 +7425,9 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
       data.fs.blend_opts.rt[0].colormask = 0xf;
       pco_preprocess_nir(volcanic_ctx, b.shader, &data);
       pco_lower_nir(volcanic_ctx, b.shader, &data);
-      test_check(data.fs.uses.sample_shading && !data.fs.uses.no_isp_feedback,
-                 "alpha coverage must not discard the whole pixel");
+      test_check(data.fs.uses.sample_shading == (samples > 1) &&
+                    !data.fs.uses.no_isp_feedback,
+                 "alpha coverage must not discard the whole multisample pixel");
       bool pixel = false, sample = false;
       nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
          nir_foreach_instr(instr, block) {
@@ -7422,7 +7438,9 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
             sample |= op == nir_intrinsic_load_sample_id;
          }
       }
-      test_check(pixel && sample, "dithered per-sample alpha coverage");
+      test_check(pixel == (cases[i].source == VARYING),
+                 "only varying alpha uses the pixel dither rank");
+      test_check(samples == 1 || sample, "per-sample alpha coverage");
       ralloc_free(b.shader);
    }
 
