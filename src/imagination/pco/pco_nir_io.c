@@ -42,6 +42,37 @@ static inline bool is_in_memory_desc_set(unsigned desc_set,
           common->desc_sets[desc_set].in_memory;
 }
 
+/* Volcanic has no indexed SH move. Select per lane among direct loads,
+ * retaining only offsets consistent with the array stride. The incoming
+ * offset is in bytes; the replacement SH loads take dword offsets.
+ */
+static void lower_indexed_inline_ubo(nir_builder *b,
+                                     nir_intrinsic_instr *intr,
+                                     unsigned size)
+{
+   nir_def *offset = intr->src[1].ssa;
+   unsigned first, step = 16;
+   while (step > 4 &&
+          !nir_mod_analysis(nir_get_scalar(offset, 0), nir_type_uint, step, &first))
+      step /= 2;
+   if (step == 4)
+      first = 0;
+
+   /* Compare byte offsets exactly. Never truncate a misaligned residue or
+    * read a vector that would extend past the end of the block.
+    */
+   const unsigned chans = intr->def.num_components;
+   nir_def *result = nir_imm_zero(b, chans, 32);
+   for (unsigned i = first; i % 4 == 0 && i + 4 * chans <= size; i += step) {
+      nir_def *value = nir_load_ubo(b, chans, 32, intr->src[0].ssa,
+                                    nir_imm_int(b, i / 4),
+                                    .access = nir_intrinsic_access(intr),
+                                    .align_mul = 4, .range = 4 * chans);
+      result = nir_bcsel(b, nir_ieq_imm(b, offset, i), value, result);
+   }
+   nir_def_replace(&intr->def, result);
+}
+
 struct lower_io_ctx {
    pco_common_data *common;
    bool local_shmem;
@@ -101,6 +132,13 @@ lower_io(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
           is_in_memory_desc_set(desc_set, ctx->common))
          return false;
 
+      const unsigned size =
+         ctx->common->desc_sets[desc_set].bindings[binding].inline_ubo_size;
+      if (size && !nir_src_is_const(intr->src[1])) {
+         ctx->common->uses.indexed_inline_ubo = true;
+         lower_indexed_inline_ubo(b, intr, size);
+         return true;
+      }
       break;
    }
 

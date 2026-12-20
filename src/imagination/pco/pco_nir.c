@@ -3492,6 +3492,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
    if (is_volcanic) {
+      /* Fold the zero byte displacement from load_vulkan_descriptor before
+       * distinguishing constant and indexed inline loads.
+       */
+      NIR_PASS(_, nir, nir_opt_constant_folding);
       for (unsigned s = 0; s < ARRAY_SIZE(data->common.desc_sets); ++s) {
          pco_descriptor_set_data *set_data = &data->common.desc_sets[s];
          if (set_data->dynamic_access)
