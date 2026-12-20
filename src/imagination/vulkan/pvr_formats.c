@@ -490,6 +490,11 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
 
    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
       flags |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+      FALLTHROUGH;
+   case VK_FORMAT_R16_SNORM:
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      if (pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+         flags |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT;
       break;
 
    default:
