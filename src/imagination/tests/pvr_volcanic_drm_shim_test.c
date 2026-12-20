@@ -4817,9 +4817,47 @@ static void check_load_tile_clip_cases(
    sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
    inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
    assert(tl == 0U && tr == 3U && tb == 2U);
+
+   /* A blend reads the clear registers before PBE conversion. Check all
+    * four alpha codes, including 0.8333 just below 5/6: rounding to half
+    * before UNORM conversion would move it above that boundary.
+    */
+   VkImage packed_img;
+   VkImageView packed_view;
+   VkDeviceMemory packed_mem;
+   create_test_img_view(p_vkGetDeviceProcAddr, device, 32U, 32U, 1U,
+                        VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                        VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                        VK_IMAGE_ASPECT_COLOR_BIT, mem_type_idx,
+                        &packed_img, &packed_mem, &packed_view);
+   static const float alpha[] = { 0.125f, 0.375f, 0.8333f, 0.875f };
+   static const uint32_t ba[] = { 0x000038ff, 0x355538ff, 0x395538ff, 0x3c0038ff };
+   for (unsigned i = 0; i < ARRAY_SIZE(alpha); i++) {
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = packed_view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue.color.float32 = { 0.125f, 0.375f, 0.625f, alpha[i] },
+      };
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea.extent = { 32, 32 }, .layerCount = 1,
+         .colorAttachmentCount = 1, .pColorAttachments = &att,
+      });
+      /* half(128/1023, 384/1023, 639/1023, i/3) */
+      sub = drv_cb->current_sub_cmd;
+      assert(sub && sub->usc_clear_register[0] == 0x36023001);
+      assert(sub->usc_clear_register[1] == ba[i]);
+      p_vkCmdEndRendering(cb);
+   }
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
    p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1U, &cb);
+   p_vkDestroyImageView(device, packed_view, NULL);
+   p_vkDestroyImage(device, packed_img, NULL);
+   p_vkFreeMemory(device, packed_mem, NULL);
    p_vkDestroyPipeline(device, pipe_ms4, NULL);
    p_vkDestroyPipeline(device, pipe_c, NULL);
    p_vkDestroyPipeline(device, pipe_ds, NULL);

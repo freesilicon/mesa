@@ -39,6 +39,7 @@
 #include "pvr_volcanic_shader_layout.h"
 #include "pvr_volcanic_tess_grid.h"
 #include "util/bitscan.h"
+#include "util/format/format_utils.h"
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/simple_mtx.h"
@@ -6668,12 +6669,33 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
    return n;
 }
 
+static void pvr_volcanic_pack_clear_color(
+   VkFormat format,
+   VkClearColorValue value,
+   uint32_t packed[static PVR_CLEAR_COLOR_ARRAY_SIZE])
+{
+   /* The first blend reads the linear half-float tile, not the PBE's
+    * packed result. Convert the clear to the attachment's UNORM codes
+    * first, just as for a store followed by a load. In particular, a
+    * clear alpha of 0.875 must supply DST_ALPHA = 3/3, not 0.875.
+    */
+   if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+      for (unsigned c = 0; c < 4; c++) {
+         const unsigned bits = c == 3 ? 2 : 10;
+         const unsigned code = _mesa_float_to_unorm(value.float32[c], bits);
+         value.float32[c] = _mesa_unorm_to_float(code, bits);
+      }
+   }
+
+   pvr_get_hw_clear_color(format, value, packed);
+}
+
 static uint32_t pvr_volcanic_build_bgnd_clear_usc(VkFormat format,
                                                   VkClearColorValue value,
                                                   uint32_t out[static 32])
 {
    uint32_t packed[PVR_CLEAR_COLOR_ARRAY_SIZE];
-   pvr_get_hw_clear_color(format, value, packed);
+   pvr_volcanic_pack_clear_color(format, value, packed);
    const unsigned count =
       DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(format), 4U);
    return pco_volcanic_build_bgnd_clear_usc(packed, count, out);
@@ -6967,8 +6989,9 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
          max_clear_pout = MAX2(max_clear_pout,
                                clear_rts[clear_count].pout_offset +
                                clear_rts[clear_count].word_count);
-         pvr_get_hw_clear_color(fmt, sub_cmd->clear_values[i].color,
-                                clear_rts[clear_count].packed_words);
+         pvr_volcanic_pack_clear_color(fmt,
+                                       sub_cmd->clear_values[i].color,
+                                       clear_rts[clear_count].packed_words);
          clear_count++;
       }
 
@@ -7171,9 +7194,9 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
             rt->pout_offset = rt_loc->in_tile_buffer ? rt_loc->offset_dw : rt_loc->pout_or_tb;
             rt->clear_word_count =
                (uint8_t)DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(iview->vk.format), 4U);
-            pvr_get_hw_clear_color(iview->vk.format,
-                                   sub_cmd->clear_values[i].color,
-                                   rt->clear_words);
+            pvr_volcanic_pack_clear_color(iview->vk.format,
+                                          sub_cmd->clear_values[i].color,
+                                          rt->clear_words);
             if (rt->in_tile_buffer)
                tb_used_mask |= BITFIELD_BIT(rt->tile_buffer_idx);
          } else if (active_load_mask & BITFIELD_BIT(i)) {
