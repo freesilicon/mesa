@@ -8056,6 +8056,107 @@ static void test_volcanic_color_only_discard(pco_ctx *volcanic_ctx)
    ralloc_free(mem_ctx);
 }
 
+static void test_volcanic_gpl_alpha(pco_ctx *ctx)
+{
+   const nir_lower_blend_channel replace = {
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_ZERO,
+   };
+
+   for (unsigned samples = 1; samples <= 4; samples *= 2) {
+      for (unsigned flags = 0; flags < 4; flags++) {
+         const bool coverage = flags & 1;
+         const bool one = flags & 2;
+         /* Like the fast linker, keep the shader internal and read the
+          * unblended source color from the four reserved ABI temps.
+          */
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "gpl_alpha");
+         nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
+                                                glsl_vec4_type(), "src");
+         in->data.location = VARYING_SLOT_VAR0;
+         nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                                 glsl_vec4_type(), "color");
+         out->data.location = FRAG_RESULT_DATA0;
+         nir_def *color = nir_load_input(
+            &b, 4, 32, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+            .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+         nir_store_output(&b, color, nir_imm_int(&b, 0), .write_mask = 0xf,
+                          .src_type = nir_type_float32,
+                          .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+         pco_data data = { 0 };
+         data.fs.gpl_epilogue = true;
+         data.fs.z_replicate = ~0u;
+         data.fs.rasterization_samples = samples;
+         data.fs.uses.alpha_to_coverage = coverage;
+         data.fs.uses.alpha_to_one = one;
+         data.volcanic.reserved_temps = 4;
+         data.fs.varyings[VARYING_SLOT_VAR0].count = 4;
+         data.fs.outputs[FRAG_RESULT_DATA0].count = 1;
+         data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+         data.fs.blend_opts.rt[0] = (nir_lower_blend_rt){
+            .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .rgb = replace, .alpha = replace, .colormask = 0xf,
+         };
+         data.fs.meta.count = data.common.shareds = coverage || one;
+         pco_preprocess_nir(ctx, b.shader, &data);
+         pco_lower_nir(ctx, b.shader, &data);
+         pco_postprocess_nir(ctx, b.shader, &data);
+         test_check(shader_has_intrinsic(b.shader, nir_intrinsic_load_fs_meta_pco) ==
+                       (coverage || one), "GPL alpha controls read fs.meta");
+         test_check(data.fs.uses.sample_shading == (coverage && samples > 1),
+                    "GPL multisample coverage checks individual samples");
+         test_check(data.fs.uses.discard == coverage, "GPL coverage requests punch-through");
+         pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+         test_check(shader != NULL, "GPL epilogue translation");
+         pco_process_ir(ctx, shader);
+         pco_encode_ir(ctx, shader);
+         test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                    "GPL epilogue encoding");
+         const uint32_t *words = pco_shader_binary_data(shader);
+         const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+         unsigned feedback = 0;
+         for (unsigned i = 0, len; i < count; i += len) {
+            len = pco_volcanic_packet_len(words + i, count - i);
+            test_check(len && i + len <= count, "GPL epilogue packet length");
+            struct pco_volcanic_emi emi;
+            if (pco_volcanic_decode_emi(words + i, len, &emi, NULL) &&
+                emi.op == PCO_VOLCANIC_EMI_ISP_FEEDBACK_ATST)
+               feedback++;
+         }
+         test_check(feedback == coverage, "GPL coverage emits exactly one alpha test");
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* A reusable body with discard has to combine both tests before
+    * handing the raw color to the epilogue, without fixing the link rate.
+    */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "gpl_discard");
+   b.shader->info.internal = false;
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_variable *src = nir_variable_create(b.shader, nir_var_shader_in,
+                                           glsl_vec4_type(), "src");
+   src->data.location = VARYING_SLOT_VAR0;
+   nir_discard_if(&b, nir_load_front_face(&b, 1));
+   nir_store_var(&b, out, nir_load_var(&b, src), 0xf);
+   pco_data data = { 0 };
+   data.fs.z_replicate = ~0u;
+   data.fs.rasterization_samples = 4;
+   data.fs.gpl_defer_epilogue = true;
+   data.fs.outputs[FRAG_RESULT_DATA0].count = 4;
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   test_check(data.fs.uses.discard && !data.fs.uses.sample_shading &&
+                 shader_has_intrinsic(b.shader, nir_intrinsic_load_tile_coord_pco),
+              "GPL body tests dynamic coverage at the linked rate");
+   ralloc_free(b.shader);
+}
+
 static void test_volcanic_int_minmax_and_tiled_bounds(pco_ctx *volcanic_ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -14778,6 +14879,7 @@ int main(void)
    test_volcanic_msaa_no_isp_feedback(volcanic_ctx);
    test_volcanic_fragment_global_writes(volcanic_ctx);
    test_volcanic_color_only_discard(volcanic_ctx);
+   test_volcanic_gpl_alpha(volcanic_ctx);
    test_volcanic_int_minmax_and_tiled_bounds(volcanic_ctx);
    test_volcanic_csf4_global_shmem_slot_sr(volcanic_ctx, &runtime_info);
    test_volcanic_register_spill(volcanic_ctx);

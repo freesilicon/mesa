@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          12U
+#define PVR_VOLCANIC_CACHE_VERSION          13U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -6032,17 +6032,20 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
                                   PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
    const bool uses_blend_consts =
       pvr_volcanic_blend_opts_uses_consts(&pipeline->graphics.fout_blend_opts, rt_count);
-   const bool need_a2c = pipeline->graphics.alpha_to_coverage;
-   const uint32_t fs_meta_sh_start =
-      need_a2c ? (pipeline->graphics.fs_meta_count
-                     ? pipeline->graphics.fs_meta_start
-                     : pipeline->graphics.fs_usc_shareds)
-               : 0U;
-   const uint32_t sh_after_meta =
-      need_a2c ? MAX2(pipeline->graphics.fs_usc_shareds, fs_meta_sh_start + 1U)
-               : pipeline->graphics.fs_usc_shareds;
-   const uint32_t blend_const_sh_base =
-      uses_blend_consts ? ALIGN_POT(sh_after_meta, 4U) : 0U;
+   /* A body with its own ISP feedback already tests coverage. Never
+    * append a second feedback instruction to the same fragment shader.
+    */
+   const bool need_a2c = pipeline->graphics.alpha_to_coverage &&
+                         !pipeline->graphics.fs_uses_discard &&
+                         !pipeline->graphics.fs_uses_depth_feedback;
+   const bool need_meta = need_a2c || pipeline->graphics.alpha_to_one;
+   if (need_meta && !pipeline->graphics.fs_meta_count) {
+      pipeline->graphics.fs_meta_start = pipeline->graphics.fs_usc_shareds++;
+      pipeline->graphics.fs_meta_count = 1U;
+   }
+   const uint32_t fs_meta_sh_start = need_meta ? pipeline->graphics.fs_meta_start : 0U;
+   const uint32_t shareds = pipeline->graphics.fs_usc_shareds;
+   const uint32_t blend_const_sh_base = uses_blend_consts ? ALIGN_POT(shareds, 4U) : 0U;
 
    blake3_hash key;
    {
@@ -6051,7 +6054,7 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
       uint32_t magic = PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC;
       uint32_t version = PVR_VOLCANIC_CACHE_VERSION;
       uint64_t bvnc = pvr_get_packed_bvnc(&device->pdevice->dev_info);
-      uint32_t kmeta[9] = {
+      uint32_t kmeta[] = {
          pipeline->graphics.fs_gpl_output_mask,
          pipeline->graphics.fs_gpl_dual_src ? 1U : 0U,
          pipeline->graphics.fs_gpl_dual_src_comps,
@@ -6064,6 +6067,7 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
          pipeline->graphics.fout_rasterization_samples,
          blend_const_sh_base,
          fs_meta_sh_start,
+         shareds,
       };
       _mesa_blake3_update(&bctx, &magic, sizeof(magic));
       _mesa_blake3_update(&bctx, &version, sizeof(version));
@@ -6147,20 +6151,15 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
          },
       },
       .common = {
-         .shareds = uses_blend_consts ? blend_const_sh_base : sh_after_meta,
+         .shareds = uses_blend_consts ? blend_const_sh_base : shareds,
       },
       .volcanic = {
          .reserved_temps = pipeline->graphics.fs_gpl_abi_temps,
          .olchk_pre_emitted = pipeline->graphics.fs_gpl_olchk_emitted,
       },
    };
-   if (need_a2c) {
-      epilog_data.fs.meta = (pco_range){
-         .start = fs_meta_sh_start,
-         .count = 1U,
-      };
-      epilog_data.common.shareds = MAX2(epilog_data.common.shareds, fs_meta_sh_start + 1U);
-   }
+   if (need_meta)
+      epilog_data.fs.meta = (pco_range){ .start = fs_meta_sh_start, .count = 1U };
    uint32_t mapped_loc_mask = 0U;
    for (uint32_t a = 0U; a < rt_count; a++) {
       const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
@@ -6475,11 +6474,7 @@ static VkResult pvr_volcanic_gpl_finish_fast_link_fs(
       if (res != VK_SUCCESS)
          return res;
 
-      if (pipeline->graphics.alpha_to_coverage && !pipeline->graphics.fs_meta_count) {
-         pipeline->graphics.fs_meta_start = pipeline->graphics.fs_usc_shareds;
-         pipeline->graphics.fs_meta_count = 1U;
-         pipeline->graphics.fs_usc_shareds += 1U;
-      }
+      pipeline->graphics.fs_uses_discard |= pipeline->graphics.alpha_to_coverage;
 
       const uint32_t linked_sz = pipeline->graphics.fs_binary_size + epilog_size;
       uint8_t *linked_bin = vk_alloc2(&device->vk.alloc, allocator, linked_sz, 8,
