@@ -2821,21 +2821,19 @@ pvr_volcanic_write_static_sampler(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return true;
 }
 
-/* The sampler consumes a heap index. Buffer-size queries consume the
- * element count directly from the metadata in shared registers.
- */
 static bool upload_texel_buffer(struct pvr_volcanic_cmd_buffer *cmd,
                                 const struct pvr_image_descriptor *desc,
                                 uint32_t *shared)
 {
-   memcpy(shared, desc, sizeof(*desc));
-   if (!desc->words[0] && !desc->words[1])
-      return true;
-
    /* A single-level STRIDE image has zero WORD2 and WORD3. */
    const uint64_t words[4] = { desc->words[0], desc->words[1] };
-   return pvr_volcanic_upload_tex_state_cached(cmd, words, sizeof(words), 0U,
-                                               &shared[0]);
+   uint32_t index = 0;
+   if ((words[0] || words[1]) &&
+       !pvr_volcanic_upload_tex_state_cached(cmd, words, sizeof(words), 0U, &index))
+      return false;
+
+   pvr_volcanic_pack_texel_buffer_shared(shared, desc, index);
+   return true;
 }
 
 static bool pvr_volcanic_upload_gather_sampler(

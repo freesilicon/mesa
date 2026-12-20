@@ -838,6 +838,16 @@ static void check_descriptor_templates(PFN_vkGetDeviceProcAddr p_vkGetDeviceProc
       assert(w0.textype == VOLCANIC_TEXSTATE_TEXTYPE_STRIDE && w0.width == (i ? 8191 : 63));
       assert(w0.height == (i ? 2 : 0) && w1.stride == 8191);
       assert(view->image_state.meta[PCO_IMAGE_META_BUFFER_ELEMS] == (i ? 16500 : 64));
+
+      /* Shared bindings reserve the first dword for sampling. An atomic
+       * reads WORD1 from dwords 3:4, including the buffer view offset.
+       */
+      uint32_t shared[8];
+      pvr_volcanic_pack_texel_buffer_shared(shared, &view->image_state, 17);
+      assert(shared[0] == 17);
+      assert(!memcmp(shared + 1, view->image_state.words, sizeof(view->image_state.words)));
+      assert(shared[5] == (i ? 16500 : 64));
+      assert(shared[7] == view->image_state.meta[PCO_IMAGE_META_PCK_INFO]);
       assert(!memcmp(storage + driver_set->layout->bindings[i].offset,
                      &view->image_state, sizeof(view->image_state)));
    }

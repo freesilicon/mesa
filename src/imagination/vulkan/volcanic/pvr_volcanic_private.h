@@ -1420,6 +1420,23 @@ void pvr_volcanic_border_color_table_release_entry(struct pvr_device *device,
                                                    uint32_t index);
 pvr_dev_addr_t pvr_volcanic_border_color_table_addr(const struct pvr_device *device);
 
+/* PCO samples through a heap index at +0 but reads the STRIDE words at
+ * +1 for buffer atomics. The last address dword replaces the unused layer
+ * size. Keep the element count and pack info at their normal meta offsets.
+ */
+static inline void pvr_volcanic_pack_texel_buffer_shared(
+   uint32_t *shared,
+   const struct pvr_image_descriptor *desc,
+   uint32_t index)
+{
+   static_assert(PCO_IMAGE_META_LAYER_SIZE == 0, "Expected layer size first");
+   shared[0] = index;
+   memcpy(shared + 1, desc->words, sizeof(desc->words));
+   memcpy(shared + ROGUE_NUM_TEXSTATE_DWORDS + 1,
+          desc->meta + 1,
+          sizeof(desc->meta) - sizeof(uint32_t));
+}
+
 struct vk_descriptor_update_template;
 
 void pvr_volcanic_write_descriptor_set(struct pvr_device *device,
