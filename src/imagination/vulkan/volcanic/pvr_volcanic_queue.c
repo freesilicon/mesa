@@ -1765,22 +1765,9 @@ pvr_volcanic_queue_check_wait_interrupt(struct pvr_queue *queue)
 }
 
 static VkResult
-pvr_volcanic_wait_sync_fd_complete(struct pvr_queue *queue, int sync_fd)
+pvr_volcanic_wait_pending_sync_fd(struct pvr_queue *queue, int sync_fd)
 {
    struct pvr_device *device = queue->device;
-
-   if (sync_fd < 0)
-      return VK_SUCCESS;
-
-   const int fast_ret = pvr_sync_fd_poll_ready(sync_fd);
-   if (fast_ret > 0)
-      return VK_SUCCESS;
-   if (fast_ret < 0) {
-      pvr_volcanic_mark_unquiesced_loss(device);
-      return vk_device_set_lost(&device->vk,
-                                "render-target slot fence error");
-   }
-
    const uint64_t overall_deadline = pvr_volcanic_get_max_abs_timeout_ns();
    for (;;) {
       VkResult interrupt_res = pvr_volcanic_queue_check_wait_interrupt(queue);
@@ -1821,6 +1808,39 @@ pvr_volcanic_wait_sync_fd_complete(struct pvr_queue *queue, int sync_fd)
                                    errno);
       }
    }
+}
+
+static VkResult
+pvr_volcanic_wait_sync_fd_complete(struct pvr_queue *queue, int sync_fd)
+{
+   struct pvr_device *device = queue->device;
+
+   if (sync_fd < 0)
+      return VK_SUCCESS;
+
+   const int fast_ret = pvr_sync_fd_poll_ready(sync_fd);
+   if (fast_ret > 0)
+      return VK_SUCCESS;
+   if (fast_ret < 0) {
+      pvr_volcanic_mark_unquiesced_loss(device);
+      return vk_device_set_lost(&device->vk,
+                                "render-target slot fence error");
+   }
+
+   return pvr_volcanic_wait_pending_sync_fd(queue, sync_fd);
+}
+
+static uint32_t
+pvr_volcanic_rt_slot_claim_locked(struct pvr_rt_dataset *rt_dataset)
+{
+   const uint32_t idx = rt_dataset->rt_data_idx;
+
+   assert(!rt_dataset->rt_datas[idx].slot_busy);
+   assert(rt_dataset->rt_datas[idx].inflight_sync_fd < 0);
+   rt_dataset->rt_datas[idx].slot_busy = true;
+   rt_dataset->rt_datas[idx].slot_gen++;
+   rt_dataset->rt_data_idx = (idx + 1U) % ARRAY_SIZE(rt_dataset->rt_datas);
+   return idx;
 }
 
 static VkResult
@@ -1881,8 +1901,9 @@ pvr_volcanic_rt_slot_acquire(struct pvr_queue *queue,
             if (wait_fd < 0)
                return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+            /* The duplicate refers to the fence we just polled. */
             VkResult wait_res =
-               pvr_volcanic_wait_sync_fd_complete(queue, wait_fd);
+               pvr_volcanic_wait_pending_sync_fd(queue, wait_fd);
             close(wait_fd);
             if (wait_res != VK_SUCCESS)
                return wait_res;
@@ -1897,12 +1918,8 @@ pvr_volcanic_rt_slot_acquire(struct pvr_queue *queue,
          }
       }
 
-      rt_dataset->rt_datas[idx].slot_busy = true;
-      rt_dataset->rt_datas[idx].slot_gen++;
-      rt_dataset->rt_data_idx =
-         (idx + 1U) % ARRAY_SIZE(rt_dataset->rt_datas);
+      *slot_idx_out = pvr_volcanic_rt_slot_claim_locked(rt_dataset);
       mtx_unlock(&rt_dataset->volcanic_slot_mtx);
-      *slot_idx_out = idx;
       return VK_SUCCESS;
    }
 }
@@ -1931,7 +1948,7 @@ pvr_volcanic_rt_slot_try_acquire(struct pvr_queue *queue,
       return interrupt_res;
    }
 
-   const uint32_t idx = rt_dataset->rt_data_idx % num_slots;
+   const uint32_t idx = rt_dataset->rt_data_idx;
    bool next_busy = rt_dataset->rt_datas[idx].slot_busy;
    if (!next_busy && rt_dataset->rt_datas[idx].inflight_sync_fd >= 0) {
       const int poll_ret =
@@ -1952,11 +1969,8 @@ pvr_volcanic_rt_slot_try_acquire(struct pvr_queue *queue,
    }
 
    if (!next_busy) {
-      rt_dataset->rt_datas[idx].slot_busy = true;
-      rt_dataset->rt_datas[idx].slot_gen++;
-      rt_dataset->rt_data_idx = (idx + 1U) % num_slots;
+      *slot_idx_out = pvr_volcanic_rt_slot_claim_locked(rt_dataset);
       mtx_unlock(&rt_dataset->volcanic_slot_mtx);
-      *slot_idx_out = idx;
       *acquired_out = true;
       return VK_SUCCESS;
    }
@@ -1993,6 +2007,113 @@ pvr_volcanic_rt_slot_try_acquire(struct pvr_queue *queue,
 
    mtx_unlock(&rt_dataset->volcanic_slot_mtx);
    return VK_SUCCESS;
+}
+
+/* The cache lock serializes scans and keeps the datasets in cache order.
+ * Hold their slot locks across the nonblocking poll: a concurrent primary
+ * acquisition could otherwise close and reuse a descriptor. Never wait for
+ * a fence with these locks held.
+ */
+static VkResult
+pvr_volcanic_rt_try_overflow_locked(struct pvr_queue *queue,
+                                    uint32_t *candidates,
+                                    uint32_t count,
+                                    uint32_t *slot_idx_out,
+                                    uint32_t *hit_idx_out)
+{
+   struct pvr_device *device = queue->device;
+   struct pvr_volcanic_rt_cache_entry *cache = device->volcanic_rt_cache.entries;
+   struct pollfd fds[PVR_VOLCANIC_RT_CACHE_MAX];
+   uint32_t locked = 0;
+   uint32_t first = UINT32_MAX;
+   bool fence_error = false;
+
+   *hit_idx_out = UINT32_MAX;
+
+   for (uint32_t i = 0; i < count; i++) {
+      const uint32_t entry = candidates[i];
+      struct pvr_rt_dataset *rt = cache[entry].rt_dataset;
+
+      mtx_lock(&rt->volcanic_slot_mtx);
+      const uint32_t idx = rt->rt_data_idx;
+      if (rt->rt_datas[idx].slot_busy) {
+         mtx_unlock(&rt->volcanic_slot_mtx);
+         continue;
+      }
+
+      /* Compact in place, stopping at the first unfenced slot. */
+      const uint32_t n = locked++;
+      candidates[n] = entry;
+      fds[n] = (struct pollfd){
+         .fd = rt->rt_datas[idx].inflight_sync_fd,
+         .events = POLLIN,
+      };
+      if (fds[n].fd < 0) {
+         first = n;
+         break;
+      }
+   }
+
+   VkResult res = pvr_volcanic_queue_check_wait_interrupt(queue);
+   if (res != VK_SUCCESS)
+      goto out;
+
+   const uint32_t pending = MIN2(first, locked);
+   int ret = pending ? poll(fds, pending, 0) : 0;
+   /* As in pvr_sync_fd_poll_ready(), transient errors mean not ready. */
+   if (ret < 0 && errno != EINTR && errno != EAGAIN) {
+      fence_error = true;
+      goto out;
+   }
+
+   /* Retire every reported fence, but only claim the first available slot. */
+   for (uint32_t i = 0; ret > 0 && i < pending; i++) {
+      if (!fds[i].revents)
+         continue;
+
+      struct pvr_rt_dataset *rt = cache[candidates[i]].rt_dataset;
+      fence_error = (fds[i].revents & (POLLERR | POLLNVAL)) ||
+                    pvr_sync_fd_check_status(fds[i].fd) < 0;
+      close(fds[i].fd);
+      rt->rt_datas[rt->rt_data_idx].inflight_sync_fd = -1;
+      if (fence_error)
+         goto out;
+      first = MIN2(first, i);
+      ret--;
+   }
+
+   if (first != UINT32_MAX) {
+      *hit_idx_out = candidates[first];
+      *slot_idx_out =
+         pvr_volcanic_rt_slot_claim_locked(cache[*hit_idx_out].rt_dataset);
+   }
+
+out:
+   for (uint32_t i = 0; i < locked; i++)
+      mtx_unlock(&cache[candidates[i]].rt_dataset->volcanic_slot_mtx);
+   if (fence_error) {
+      pvr_volcanic_mark_unquiesced_loss(device);
+      return vk_device_set_lost(&device->vk, "render-target slot fence error");
+   }
+   return res;
+}
+
+/* Only probe unrelated fences if a cache miss actually needs eviction. */
+static uint32_t
+pvr_volcanic_rt_find_victim_locked(struct pvr_device *device,
+                                   const struct pvr_rt_dataset *primary)
+{
+   const struct pvr_volcanic_rt_cache_entry *cache =
+      device->volcanic_rt_cache.entries;
+
+   for (uint32_t i = 0; i < device->volcanic_rt_cache.count; i++) {
+      if (cache[i].width == primary->width && cache[i].height == primary->height &&
+          cache[i].samples == primary->samples && cache[i].layers == primary->layers)
+         continue;
+      if (pvr_volcanic_rt_dataset_is_idle(cache[i].rt_dataset))
+         return i;
+   }
+   return UINT32_MAX;
 }
 
 static VkResult
@@ -2035,48 +2156,39 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
    struct pvr_volcanic_rt_cache_entry *cache =
       &device->volcanic_rt_cache.entries[0];
 
+   uint32_t candidates[PVR_VOLCANIC_RT_CACHE_MAX];
    uint32_t overflow_count = 0U;
-   bool can_evict_idle = false;
    simple_mtx_lock(&device->volcanic_rt_cache.mtx);
    for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++) {
-      const bool matches =
-         cache[i].width == width && cache[i].height == height &&
-         cache[i].samples == samples && cache[i].layers == layers;
-      if (matches) {
-         if (cache[i].rt_dataset == primary_rt)
-            continue;
-         overflow_count++;
-         res = pvr_volcanic_rt_slot_try_acquire(queue,
-                                                cache[i].rt_dataset,
-                                                slot_idx_out,
-                                                &acquired,
-                                                NULL);
-         if (res != VK_SUCCESS) {
-            simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
-            return res;
-         }
-         if (acquired) {
-            struct pvr_volcanic_rt_cache_entry hit = cache[i];
-            p_atomic_inc(&hit.rt_dataset->ref_count);
-            pvr_volcanic_rt_cache_promote_mru_locked(device, i);
-            *active_rt_out = hit.rt_dataset;
-            *borrowed_ref_out = true;
-            simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
-            return VK_SUCCESS;
-         }
-      } else if (!can_evict_idle &&
-                 device->volcanic_rt_cache.count >= PVR_VOLCANIC_RT_CACHE_MAX &&
-                 pvr_volcanic_rt_dataset_is_idle(cache[i].rt_dataset)) {
-         can_evict_idle = true;
-      }
+      if (cache[i].width == width && cache[i].height == height &&
+          cache[i].samples == samples && cache[i].layers == layers &&
+          cache[i].rt_dataset != primary_rt)
+         candidates[overflow_count++] = i;
    }
+
+   uint32_t hit;
+   res = pvr_volcanic_rt_try_overflow_locked(
+      queue, candidates, overflow_count, slot_idx_out, &hit);
+   if (res != VK_SUCCESS) {
+      simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
+      return res;
+   }
+   if (hit != UINT32_MAX) {
+      p_atomic_inc(&cache[hit].rt_dataset->ref_count);
+      *active_rt_out = cache[hit].rt_dataset;
+      pvr_volcanic_rt_cache_promote_mru_locked(device, hit);
+      *borrowed_ref_out = true;
+      simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
+      return VK_SUCCESS;
+   }
+
    const bool can_grow =
       width > 0U && height > 0U && samples > 0U && layers > 0U &&
       overflow_count < PVR_VOLCANIC_RT_OVERFLOW_MAX_PER_KEY &&
       !p_atomic_read(&device->volcanic_unquiesced_loss) &&
       !device->ws->compute_teardown_unquiesced &&
       (device->volcanic_rt_cache.count < PVR_VOLCANIC_RT_CACHE_MAX ||
-       can_evict_idle);
+       pvr_volcanic_rt_find_victim_locked(device, primary_rt) != UINT32_MAX);
    simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
 
    if (can_grow) {
@@ -2104,22 +2216,17 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
              !p_atomic_read(&device->volcanic_unquiesced_loss) &&
              !device->ws->compute_teardown_unquiesced) {
             if (device->volcanic_rt_cache.count >= PVR_VOLCANIC_RT_CACHE_MAX) {
-               for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++) {
-                  const bool matches =
-                     cache[i].width == width && cache[i].height == height &&
-                     cache[i].samples == samples && cache[i].layers == layers;
-                  if (!matches &&
-                      pvr_volcanic_rt_dataset_is_idle(cache[i].rt_dataset)) {
-                     evicted = cache[i].rt_dataset;
-                     if (i + 1U < device->volcanic_rt_cache.count) {
-                        memmove(&cache[i],
-                                &cache[i + 1U],
-                                (device->volcanic_rt_cache.count - 1U - i) *
-                                   sizeof(cache[0]));
-                     }
-                     device->volcanic_rt_cache.count--;
-                     break;
+               const uint32_t i =
+                  pvr_volcanic_rt_find_victim_locked(device, primary_rt);
+               if (i != UINT32_MAX) {
+                  evicted = cache[i].rt_dataset;
+                  if (i + 1U < device->volcanic_rt_cache.count) {
+                     memmove(&cache[i],
+                             &cache[i + 1U],
+                             (device->volcanic_rt_cache.count - 1U - i) *
+                                sizeof(cache[0]));
                   }
+                  device->volcanic_rt_cache.count--;
                }
             }
             if (device->volcanic_rt_cache.count < PVR_VOLCANIC_RT_CACHE_MAX) {
