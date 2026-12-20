@@ -1781,6 +1781,7 @@ static void test_66_and_d7_api_boundaries(
       bool use_vtx_idx;
       bool expect_ok;
    } gfx_cases[] = {
+      { 2U, 1U, false, true },    /* Reversed declarations, one eight-word DMA. */
       { 15U, 12U, false, true },  /* 15 attrs, 48 varying comps (>131 CF) */
       { 17U, 16U, false, true },  /* 17 attrs (68 vtxins), 64 varying comps */
       { 31U, 24U, false, true },  /* 124 vtxins (below), 96 varying comps */
@@ -1798,17 +1799,18 @@ static void test_66_and_d7_api_boundaries(
 
       VkVertexInputBindingDescription binds[16];
       VkVertexInputAttributeDescription attrs[32];
-      const uint32_t n_binds = MIN2(gfx_cases[gi].attrs, 16U);
+      const bool packed = gfx_cases[gi].attrs == 2;
+      const uint32_t n_binds = packed ? 1 : MIN2(gfx_cases[gi].attrs, 16U);
       for (uint32_t b = 0U; b < n_binds; ++b) {
          binds[b] = (VkVertexInputBindingDescription){
             .binding = b, .stride = 32U, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
          };
       }
       for (uint32_t a = 0U; a < gfx_cases[gi].attrs; ++a) {
-         attrs[a] = (VkVertexInputAttributeDescription){
+         attrs[packed ? 1 - a : a] = (VkVertexInputAttributeDescription){
             .location = a, .binding = a % n_binds,
             .format = VK_FORMAT_R32G32B32A32_SFLOAT,
-            .offset = (a >= 16U) ? 16U : 0U,
+            .offset = packed ? a * 16 : (a >= 16U) ? 16U : 0U,
          };
       }
 
@@ -1870,6 +1872,32 @@ static void test_66_and_d7_api_boundaries(
          struct pvr_volcanic_pipeline *drv_gp = pvr_volcanic_pipeline_from_handle(gp);
          assert(drv_gp->graphics.vertex_attrib_count == gfx_cases[gi].attrs);
          assert(drv_gp->graphics.vs_usc_vtxins == gfx_cases[gi].attrs * 4U);
+
+         const struct pvr_volcanic_vertex_span *span = &drv_gp->graphics.vertex_span;
+         if (packed) {
+            assert(span->bytes == 32 && span->binding == 0 && span->offset == 0);
+            struct pvr_volcanic_vertex_binding_state vb = {
+               .valid = true, .dev_addr = PVR_DEV_ADDR(0xffffffe0ULL), .size = 64,
+            };
+            struct pvr_volcanic_compute_pds_prog prog;
+            assert(pvr_volcanic_patch_vertex_span(span, &vb, 1, 1, &prog));
+            assert(prog.data_size_dw == 8 && prog.code_size_dw == 2);
+            assert(prog.data[1] == 32 && prog.data[2] == 0 && prog.data[3] == 1);
+            assert(prog.data[4] == 0x80000008U);
+            assert(!pvr_volcanic_patch_vertex_span(span, &vb, 0, 0, &prog));
+            assert(!pvr_volcanic_patch_vertex_span(span, &vb, 1, -1, &prog));
+            assert(!pvr_volcanic_patch_vertex_span(span, &vb, 1, UINT32_MAX, &prog));
+            vb.size = 63;
+            assert(!pvr_volcanic_patch_vertex_span(span, &vb, 1, 1, &prog));
+            assert(pvr_volcanic_patch_vertex_span(span, &vb, 1, 0, &prog));
+            assert(prog.data[2] == 0xffffffe0U && prog.data[3] == 0);
+            p_vkDestroyPipeline(device, gp, NULL);
+            p_vkDestroyShaderModule(device, fsm, NULL);
+            p_vkDestroyShaderModule(device, vsm, NULL);
+            continue;
+         } else {
+            assert(!span->bytes);
+         }
 
          VkBuffer vbos[16];
          VkDeviceSize offs[16] = { 0 };
