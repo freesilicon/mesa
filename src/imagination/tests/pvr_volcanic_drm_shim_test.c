@@ -5361,8 +5361,32 @@ static void check_load_tile_clip_cases(
       .srcOffset = { 13, 9, 0 }, .dstOffset = { 5, 7, 0 },
       .extent = { 64, 32, 1 },
    };
+   const struct pvr_volcanic_upload_chunk before = drv_cb->shared_regs_upload;
+   const uint32_t app_gen = drv_cb->draw.push_const_gen;
    p_vkCmdResolveImage(cb, m_img, VK_IMAGE_LAYOUT_GENERAL,
                        r_img, VK_IMAGE_LAYOUT_GENERAL, 1, &partial);
+   assert(drv_cb->draw.push_const_gen == app_gen);
+
+   /* The full resolve above uses the same VS. Its cached constants must
+    * not replace the new destination transform and source texel range.
+    */
+   const float rect[] = {
+      5.0f / 128 - 1, 7.0f / 128 - 1, 64.0f / 128, 32.0f / 128,
+      13.0f, 9.0f, 64.0f, 32.0f,
+   };
+   const struct pvr_volcanic_upload_chunk after = drv_cb->shared_regs_upload;
+   assert(after.bo);
+   const uint32_t *words = uploaded_words(drv_cb, after.bo->dev_addr,
+                                          after.next_offset / 4);
+   bool found_rect = false;
+   for (unsigned i = before.bo == after.bo ? before.next_offset / 4 : 0;
+        i + ARRAY_SIZE(rect) <= after.next_offset / 4; i++) {
+      if (memcmp(&words[i], rect, sizeof(rect)) == 0) {
+         found_rect = true;
+         break;
+      }
+   }
+   assert(found_rect);
    resolved = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
    assert(resolved != sub && resolved->type == PVR_SUB_CMD_TYPE_GRAPHICS);
    assert(resolved->samples == 1 && resolved->draw_count == 1);

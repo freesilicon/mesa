@@ -1226,7 +1226,8 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
           sizeof(cmd_buffer->draw.vertex_bindings));
    cmd_buffer->draw.vertex_bindings_mask = 0U;
    cmd_buffer->draw.push_constants_size = 0U;
-   cmd_buffer->draw.push_const_gen++;
+   cmd_buffer->draw.push_const_gen = 0U;
+   cmd_buffer->push_const_gen_next = 0U;
    cmd_buffer->draw.dyn_offset_gen++;
    if (release_resources) {
       if (cmd_buffer->scratch_bo) {
@@ -2250,7 +2251,7 @@ void PVR_PER_ARCH(CmdPushConstants2KHR)(
       cmd_buffer->draw.push_constants_size =
          MAX2(cmd_buffer->draw.push_constants_size,
               pPushConstantsInfo->offset + pPushConstantsInfo->size);
-      cmd_buffer->draw.push_const_gen++;
+      cmd_buffer->draw.push_const_gen = ++cmd_buffer->push_const_gen_next;
    }
 }
 

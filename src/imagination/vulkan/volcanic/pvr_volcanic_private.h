@@ -1167,6 +1167,10 @@ struct pvr_volcanic_cmd_buffer {
    /* Lazily allocated per-command-buffer draw-path caches (zero stack footprint). */
    uint32_t cache_gen;
    uint32_t desc_tmpl_gen_next;
+   /* Meta draws restore draw.push_const_gen with the application bytes,
+    * but their cached uploads survive. Never restore the allocator with it.
+    */
+   uint32_t push_const_gen_next;
    struct pvr_volcanic_cmd_draw_caches *caches;
    struct pvr_queue *expand_queue;
    bool expand_accepted;
