@@ -6776,6 +6776,67 @@ static void test_volcanic_unpack_access(pco_ctx *ctx)
    }
 }
 
+/* An inline SMP wait orders the sample, not a younger ALU write to an
+ * input of the coordinate calculation. Exercise a read in the middle of
+ * an FOP run whose signal is moved to the final packet.
+ */
+static void test_volcanic_smp_coordinate_lifetime(pco_ctx *ctx)
+{
+   for (unsigned reuse = 0; reuse < 2; reuse++) {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "smp_coordinate_lifetime");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 16;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *block = pco_block_create(func);
+      block->cf_node.parent = &func->cf_node;
+      list_addtail(&block->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+      pco_ref r[16];
+      for (unsigned i = 0; i < ARRAY_SIZE(r); i++)
+         r[i] = pco_ref_hwreg(i, PCO_REG_CLASS_TEMP);
+
+      pco_fmad(&b, r[4], r[0], r[1], r[2]);
+      pco_fmad(&b, r[5], r[0], r[3], r[2]);
+      pco_fmad(&b, r[6], r[14], r[15], r[7]);
+      pco_ref drc = pco_ref_drc(PCO_DRC_0);
+      pco_smp(&b, pco_ref_hwreg_vec(8, PCO_REG_CLASS_TEMP, 4), drc,
+              pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4),
+              pco_ref_hwreg_vec(4, PCO_REG_CLASS_TEMP, 3),
+              pco_ref_hwreg_vec(8, PCO_REG_CLASS_SHARED, 4),
+              pco_ref_null(), pco_ref_imm8(4), .dim = PCO_DIM_2D,
+              .fcnorm = true, .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+      pco_wdf(&b, drc);
+      pco_movi32(&b, reuse ? r[3] : r[12], pco_ref_imm32(0x3e123456));
+      pco_fadd(&b, r[13], r[8], r[14]);
+      pco_nop(&b, .end = true);
+      assert(pco_encode_volcanic_shader(ctx, shader));
+
+      struct volcanic_test_stream stream = {
+         .words = shader->binary.data, .count = shader->binary.size / sizeof(uint32_t),
+      };
+      expect_volcanic_fop(&stream, 4, PCO_VOLCANIC_FOP_FMT_F32, 0, PCO_VOLCANIC_SF_0);
+      expect_volcanic_fop(&stream, 5, PCO_VOLCANIC_FOP_FMT_F32, 1, PCO_VOLCANIC_SF_NONE);
+      expect_volcanic_fop(&stream, 6, PCO_VOLCANIC_FOP_FMT_F32, 0, PCO_VOLCANIC_SF_ALT);
+      struct pco_volcanic_smp smp;
+      EXPECT_PACKET(&stream, smp, smp);
+      assert(smp.fence_wait == 2 && smp.sf == PCO_VOLCANIC_SF_1);
+      expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_LIMM, 0);
+      struct pco_volcanic_int copy;
+      struct pco_volcanic_ctrl drain;
+      if (!reuse)
+         EXPECT_PACKET(&stream, int, copy);
+      EXPECT_PACKET(&stream, ctrl, drain);
+      assert(drain.op == PCO_VOLCANIC_CTRL_NOP && drain.fence_set == 1);
+      if (reuse)
+         EXPECT_PACKET(&stream, int, copy);
+      assert(copy.dst0.bank == PCO_VOLCANIC_BANK_TEMP && copy.dst0.index == (reuse ? 3 : 12));
+      ralloc_free(nir.shader);
+   }
+}
+
 #undef EXPECT_PACKET
 
 static void test_volcanic_shader_constants(pco_ctx *ctx)
@@ -14669,6 +14730,7 @@ int main(void)
    test_volcanic_flat_local(volcanic_ctx);
    test_volcanic_descriptor_atomics(volcanic_ctx);
    test_volcanic_atomic_wait(volcanic_ctx);
+   test_volcanic_smp_coordinate_lifetime(volcanic_ctx);
    test_volcanic_cs_common_store_shmem(volcanic_ctx);
    test_volcanic_single_fence_tail(volcanic_ctx);
    test_volcanic_unpack_access(volcanic_ctx);
