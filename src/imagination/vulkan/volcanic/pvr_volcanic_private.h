@@ -1049,7 +1049,15 @@ struct pvr_volcanic_push_set {
 #define PVR_VOLCANIC_RECORDED_PIPE_CACHE_SIZE 512U
 #define PVR_VOLCANIC_RECORDED_PIPE_CACHE_BUCKETS (PVR_VOLCANIC_RECORDED_PIPE_CACHE_SIZE / 2U)
 
+struct pvr_volcanic_vs_push_upload {
+   uint32_t valid_gen;
+   uint32_t push_dw, total_dw;
+   uint32_t words[PVR_MAX_PUSH_CONSTANTS_SIZE / sizeof(uint32_t)];
+   uint32_t code_offset, data_offset;
+};
+
 struct pvr_volcanic_cmd_draw_caches {
+   struct pvr_volcanic_vs_push_upload vs_push;
    struct {
       struct pvr_bo *bo;
       uint32_t valid_gen;

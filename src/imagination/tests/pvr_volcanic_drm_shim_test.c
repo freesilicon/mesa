@@ -22,6 +22,7 @@
 #include "pvr_volcanic_xfb_shader.h"
 #include "pvr_volcanic_indexed_push_spv.h"
 #include "vk_volcanic_compute_tiled_spv.h"
+#include "pvr_volcanic_push_shader.h"
 #include "pvr_buffer.h"
 #include "pvr_descriptor_set.h"
 #include "pvr_image.h"
@@ -8471,6 +8472,74 @@ static int run_shim_test_cache(enum fence_mode mode,
       } else {
          check_hotpath_cleanups_cases(p_vkGetDeviceProcAddr, device,
                                       comp_pipe, playout, dset);
+
+         LOAD_DEV(vkCmdDraw);
+         LOAD_DEV(vkCmdPushConstants);
+         LOAD_DEV(vkResetCommandPool);
+         const VkPushConstantRange pc = { VK_SHADER_STAGE_VERTEX_BIT, 0, 16 };
+         const VkPipelineLayoutCreateInfo layout_ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &pc,
+         };
+         VkPipelineLayout layout;
+         assert(p_vkCreatePipelineLayout(device, &layout_ci, NULL, &layout) == VK_SUCCESS);
+         VkPipelineShaderStageCreateInfo stages[] = { gfx_stages[0], gfx_stages[1] };
+         VkShaderModuleCreateInfo vs = vert_sm_ci;
+         vs.codeSize = sizeof(push_vert_spv);
+         vs.pCode = push_vert_spv;
+         assert(p_vkCreateShaderModule(device, &vs, NULL, &stages[0].module) == VK_SUCCESS);
+         VkGraphicsPipelineCreateInfo info = gp_ci;
+         info.pStages = stages;
+         info.layout = layout;
+         VkPipeline pipe;
+         assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info,
+                                            NULL, &pipe) == VK_SUCCESS);
+
+         VkCommandBuffer cb;
+         assert(p_vkAllocateCommandBuffers(device, &cb_alloc, &cb) == VK_SUCCESS);
+         struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+         const VkCommandBufferBeginInfo begin = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         };
+         for (unsigned pass = 0; pass < 2; pass++) {
+            assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+            p_vkCmdBeginRenderPass(cb, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+            p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            /* Re-pushing identical bytes changes the generation but must
+             * reuse the secondary packet. A partial change needs fresh data.
+             */
+            float pos[] = { 0, 0, 0, 1 };
+            uint64_t packet[3];
+            for (unsigned i = 0; i < 3; i++) {
+               pos[1] = i == 2 ? 0.5f : 0.0f;
+               if (!i)
+                  p_vkCmdPushConstants(cb, layout, pc.stageFlags, 0, sizeof(pos), pos);
+               else
+                  p_vkCmdPushConstants(cb, layout, pc.stageFlags, 4, 4, &pos[1]);
+               p_vkCmdDraw(cb, 3, 1, 0, 0);
+               const struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+               assert(sub->last_vs_sh_valid);
+               if (!i) {
+                  memcpy(packet, sub->last_vs_sh_qws, sizeof(packet));
+               } else {
+                  bool same = memcmp(packet, sub->last_vs_sh_qws, sizeof(packet)) == 0;
+                  assert(same == (i == 1));
+               }
+               const struct pvr_volcanic_vs_push_upload *push = &cmd->caches->vs_push;
+               assert(push->valid_gen == cmd->cache_gen && push->push_dw == 4);
+               assert(memcmp(push->words, pos, sizeof(pos)) == 0);
+               for (unsigned j = push->push_dw; j < push->total_dw; j++)
+                  assert(push->words[j] == 0);
+            }
+            p_vkCmdEndRenderPass(cb);
+            assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+            assert(p_vkResetCommandPool(device, cpool, 0) == VK_SUCCESS);
+            assert(!cmd->caches || cmd->caches->vs_push.valid_gen != cmd->cache_gen);
+         }
+         p_vkDestroyPipeline(device, pipe, NULL);
+         p_vkDestroyShaderModule(device, stages[0].module, NULL);
+         p_vkDestroyPipelineLayout(device, layout, NULL);
       }
       p_vkDestroyCommandPool(device, cpool, NULL);
       p_vkDestroyPipeline(device, gfx_pipe, NULL);
