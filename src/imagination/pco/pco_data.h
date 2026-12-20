@@ -366,6 +366,7 @@ typedef struct _pco_data {
       unsigned tile_fmad_waits;
       bool uses_s8888_unpck;
       bool remat_pooled_constants;
+      bool loop_pressure;
       unsigned batched_xyz_loads;
       bool shared_loads_coalesced;
       unsigned hoist_imad_products; /**< Mask of repeated products to hoist per loop. */
