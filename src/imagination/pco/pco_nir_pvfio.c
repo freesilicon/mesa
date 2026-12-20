@@ -1288,21 +1288,28 @@ static bool lower_front_face(nir_builder *b, nir_intrinsic_instr *intr)
    return true;
 }
 
-static bool lower_sample_mask_in(nir_builder *b, nir_intrinsic_instr *intr)
+static bool lower_sample_mask_in(nir_builder *b,
+                                 nir_intrinsic_instr *intr,
+                                 bool use_input_coverage)
 {
    nir_def *mask =
       nir_ubitfield_extract_imm(b,
                                 nir_load_fs_meta_pco(b),
                                 PVR_FS_META_SAMPLE_MASK_OFFSET,
                                 PVR_FS_META_SAMPLE_MASK_LENGTH);
-   mask = nir_iand(b, mask, nir_load_savmsk_vm_pco(b));
+   /* Leave the pixel's input coverage for SAVMSK.ICM. VM is limited to
+    * the current invocation, which may serve just one sample.
+    */
+   nir_def *coverage = use_input_coverage ? nir_load_sample_mask_in(b)
+                                          : nir_load_savmsk_vm_pco(b);
+   mask = nir_iand(b, mask, coverage);
    nir_def_rewrite_uses(&intr->def, mask);
    nir_instr_remove(&intr->instr);
    return true;
 }
 
 static bool
-lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
+lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 {
    b->cursor = nir_before_instr(&intr->instr);
 
@@ -1311,7 +1318,7 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
       return lower_front_face(b, intr);
 
    case nir_intrinsic_load_sample_mask_in:
-      return lower_sample_mask_in(b, intr);
+      return lower_sample_mask_in(b, intr, *(const bool *)cb_data);
 
    /* Drop these, already handled by nir_lower_is_helper_invocation. */
    case nir_intrinsic_demote:
@@ -1326,14 +1333,14 @@ lower_fs_intr(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *cb_data)
    return false;
 }
 
-bool pco_nir_lower_fs_intrinsics(nir_shader *shader)
+bool pco_nir_lower_fs_intrinsics(nir_shader *shader, bool use_input_coverage)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
    return nir_shader_intrinsics_pass(shader,
                                      lower_fs_intr,
                                      nir_metadata_control_flow,
-                                     NULL);
+                                     &use_input_coverage);
 }
 
 static bool

@@ -1470,6 +1470,12 @@ static bool pvr_volcanic_blend_channel_is_opaque(VkBlendOp op,
    }
 }
 
+static bool
+pvr_volcanic_sample_shading_enabled(const VkPipelineMultisampleStateCreateInfo *ms)
+{
+   return ms && ms->sampleShadingEnable && ms->minSampleShading > 0.0f;
+}
+
 static void pvr_volcanic_init_fragment_data(
    const struct pvr_device *device,
    pco_data *data,
@@ -1493,9 +1499,8 @@ static void pvr_volcanic_init_fragment_data(
    pipeline->graphics.alpha_to_coverage = data->fs.uses.alpha_to_coverage;
    pipeline->graphics.alpha_to_one = data->fs.uses.alpha_to_one;
    pipeline->graphics.sample_shading_enable =
-      (info && info->pMultisampleState &&
-       info->pMultisampleState->sampleShadingEnable == VK_TRUE &&
-       info->pMultisampleState->minSampleShading > 0.0f);
+      info && pvr_volcanic_sample_shading_enabled(info->pMultisampleState);
+   data->fs.uses.sample_shading = pipeline->graphics.sample_shading_enable;
 
    uint32_t rt_count = pipeline->graphics.color_attachment_count;
    rt_count = MIN2(rt_count, PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
@@ -5155,6 +5160,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    pco_ctx *ctx = device->pdevice->pco_ctx;
    const bool stage_robust =
       pvr_volcanic_pipeline_robust_buffer_access(device, info->pNext, fs_stage->pNext);
+   const bool sample_shading =
+      pvr_volcanic_sample_shading_enabled(info->pMultisampleState);
    const uint16_t samples =
       (info->pMultisampleState && info->pMultisampleState->rasterizationSamples)
          ? (uint16_t)info->pMultisampleState->rasterizationSamples
@@ -5169,9 +5176,10 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
       uint32_t magic = PVR_VOLCANIC_GPL_FS_CACHE_MAGIC;
       uint32_t version = PVR_VOLCANIC_CACHE_VERSION;
       uint64_t bvnc = pvr_get_packed_bvnc(&device->pdevice->dev_info);
-      uint32_t meta[3] = {
+      uint32_t meta[4] = {
          stage_robust ? 1U : 0U,
          samples,
+         sample_shading,
          pco_volcanic_elide_array_tao() ? 1U : 0U,
       };
       blake3_hash sh;
@@ -5320,6 +5328,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
       .fs = {
          .z_replicate = ~0u,
          .rasterization_samples = samples,
+         .uses.sample_shading = sample_shading,
          .gpl_defer_epilogue = true,
       },
    };
@@ -6518,6 +6527,7 @@ static VkResult pvr_volcanic_gpl_link_lto(
                                      : 1U,
          .blend_opts = pipeline->graphics.fout_blend_opts,
          .uses = {
+            .sample_shading = pipeline->graphics.sample_shading_enable,
             .alpha_to_coverage = pipeline->graphics.alpha_to_coverage,
             .alpha_to_one = pipeline->graphics.alpha_to_one,
          },

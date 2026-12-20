@@ -3830,11 +3830,14 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       break;
    }
 
+   case nir_intrinsic_load_sample_mask_in:
    case nir_intrinsic_load_savmsk_vm_pco:
       instr = pco_savmsk(&tctx->b,
                          dest,
                          pco_ref_null(),
-                         .savmsk_mode = PCO_SAVMSK_MODE_VM);
+                         .savmsk_mode = intr->intrinsic == nir_intrinsic_load_sample_mask_in
+                                           ? PCO_SAVMSK_MODE_ICM
+                                           : PCO_SAVMSK_MODE_VM);
       break;
 
    case nir_intrinsic_decl_reg:
