@@ -1693,10 +1693,15 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                glsl_get_word_size_align_bytes);
    }
 
+   /* Volcanic cannot encode Rogue's indexed shared-register moves. Split
+    * push constant array accesses while the derefs still carry their bounds
+    * and strides, before explicit I/O turns the index into a byte offset.
+    */
    NIR_PASS(_,
             nir,
             nir_lower_indirect_derefs_to_if_else_trees,
-            nir_var_function_temp | (is_volcanic ? nir_var_shader_temp : 0),
+            nir_var_function_temp |
+               (is_volcanic ? nir_var_shader_temp | nir_var_mem_push_const : 0),
             UINT32_MAX);
    if (is_volcanic)
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
