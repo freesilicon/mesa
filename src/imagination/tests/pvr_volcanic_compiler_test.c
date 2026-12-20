@@ -8109,7 +8109,19 @@ static void test_volcanic_loop_reservation(pco_ctx *ctx)
       nir_pop_if(&b, NULL);
       nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
                   nir_var_mem_shared);
-      nir_def *limit = nir_iand_imm(&b, id, mode == WIDE ? 127 : 63);
+      /* Keep independent inputs live over the loop. This is the regime
+       * where a per-site vote is too expensive, so exercise preheader
+       * reservation even when a light-loop combiner runs first.
+       */
+      nir_def *x = nir_u2f32(&b, id);
+      nir_def *values[40];
+      nir_def *sum = nir_imm_float(&b, 0);
+      for (unsigned j = 0; j < ARRAY_SIZE(values); j++) {
+         values[j] = nir_fadd_imm(&b, x, (float)(j + 1));
+         sum = nir_fadd(&b, sum, values[j]);
+      }
+      nir_def *seed = nir_iadd(&b, id, nir_f2u32(&b, sum));
+      nir_def *limit = nir_iand_imm(&b, seed, mode == WIDE ? 127 : 63);
       nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
       nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
       nir_loop *loop = nir_push_loop(&b);
@@ -8132,8 +8144,11 @@ static void test_volcanic_loop_reservation(pco_ctx *ctx)
                   nir_var_mem_shared);
       nir_def *other = nir_ixor(&b, id, nir_imm_int(&b, 128));
       nir_def *peer = nir_load_array_var(&b, tile, other);
+      nir_def *result = nir_u2f32(&b, peer);
+      for (unsigned j = ARRAY_SIZE(values); j > 0; j--)
+         result = nir_fadd(&b, result, values[j - 1]);
       nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, id, 2), nir_imm_int(&b, 1));
-      nir_store_global_2x32(&b, peer, out, .write_mask = 1, .align_mul = 4);
+      nir_store_global_2x32(&b, result, out, .write_mask = 1, .align_mul = 4);
 
       pco_data data = { 0 };
       pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
