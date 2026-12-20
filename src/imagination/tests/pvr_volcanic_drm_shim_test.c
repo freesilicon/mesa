@@ -729,12 +729,44 @@ check_dxvk_device_and_xfb_streams(
    }, NULL, &route_stages[1].module) == VK_SUCCESS);
    VkGraphicsPipelineCreateInfo route_ci = pci;
    route_ci.pStages = route_stages;
+   route_ci.pViewportState = &(VkPipelineViewportStateCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 2, .scissorCount = 2,
+   };
+   route_ci.pDynamicState = &(VkPipelineDynamicStateCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 2,
+      .pDynamicStates = (VkDynamicState[]){ VK_DYNAMIC_STATE_VIEWPORT,
+                                            VK_DYNAMIC_STATE_SCISSOR },
+   };
    VkPipeline route;
    assert(dxvk_vkCreateGraphicsPipelines(dxvk_dev, VK_NULL_HANDLE, 1, &route_ci,
                                          NULL, &route) == VK_SUCCESS);
    const struct pvr_volcanic_pipeline *p = pvr_volcanic_pipeline_from_handle(route);
-   assert(p->graphics.vs_has_viewport && p->graphics.vs_has_layer);
-   assert(p->graphics.gs_out_dwords == 6 && p->graphics.vs_usc_vtxouts == 6);
+   /* The GS record is Position, Layer, ViewportIndex. The replay VS must
+    * leave the original index in memory and export Layer as the last word.
+    */
+   assert(p->graphics.gs_viewport_dw_plus_one == 6);
+   assert(!p->graphics.vs_has_viewport && p->graphics.vs_has_layer);
+   assert(p->graphics.gs_out_dwords == 6 && p->graphics.vs_usc_vtxouts == 5);
+
+   assert(!p->graphics.has_static_viewport && p->graphics.static_viewport_count == 2);
+   assert(!p->graphics.has_static_scissor && p->graphics.static_scissor_count == 2);
+
+   /* The shim doesn't execute the GS. Supply its completed point records.
+    * Changing just Layer must not end the run, and a later return to the
+    * first viewport must not move before an intervening primitive.
+    */
+   const uint32_t records[] = {
+      0, 0, 0, 0, 2, 1,
+      0, 0, 0, 0, 0, 1,
+      0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 2, 1,
+   };
+   uint32_t target;
+   assert(pvr_volcanic_gs_viewport_run(p, records, 0, 4, &target) == 2 && target == 1);
+   assert(pvr_volcanic_gs_viewport_run(p, records, 2, 4, &target) == 3 && target == 0);
+   assert(pvr_volcanic_gs_viewport_run(p, records, 3, 4, &target) == 4 && target == 1);
 
    /* Check the post-GS vertex shader, not only the pipeline metadata. */
    const uint32_t *code = (const uint32_t *)p->graphics.vs_binary_copy;
@@ -750,12 +782,12 @@ check_dxvk_device_and_xfb_streams(
       assert(pco_volcanic_decode_emi(code + i, len, &e, NULL));
       if (e.op == PCO_VOLCANIC_EMI_UVSW_WRITE ||
           e.op == PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK) {
-         assert(e.src0.bank == PCO_VOLCANIC_BANK_IMM && e.src0.index < 6);
+         assert(e.src0.bank == PCO_VOLCANIC_BANK_IMM && e.src0.index < 5);
          assert(!(written & BITFIELD_BIT(e.src0.index)));
          written |= BITFIELD_BIT(e.src0.index);
       }
    }
-   assert(written == 0x3f);
+   assert(written == 0x1f);
    dxvk_vkDestroyPipeline(dxvk_dev, route, NULL);
    dxvk_vkDestroyShaderModule(dxvk_dev, route_stages[1].module, NULL);
    dxvk_vkDestroyRenderPass(dxvk_dev, dxvk_rp, NULL);
