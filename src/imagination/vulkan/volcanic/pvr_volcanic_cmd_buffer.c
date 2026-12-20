@@ -1246,6 +1246,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
        cmd_buffer->cache_gen == UINT32_MAX) {
       struct pvr_volcanic_cmd_draw_caches *caches = cmd_buffer->caches;
       if (caches) {
+         caches->vs_push.valid_gen = 0U;
          memset(caches->tex_state_cache, 0, sizeof(caches->tex_state_cache));
          for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
             caches->fs_sh_cache[i].valid_gen = 0U;
@@ -7625,6 +7626,44 @@ static bool pvr_volcanic_build_stage_sh_pds(
    const bool use_template = !view.count && !scratch_size && !spill_size &&
                              !xfb_active &&
                              (fragment || !pipe->graphics.vs_gs_out_va_count);
+
+   /* A vertex stage with only push constants needs neither a descriptor
+    * template nor a probe of the SH cache on every new push generation.
+    * The reserved but unused spill registers and any padding must still
+    * be loaded as zeros. With no UBO spans this is exactly one DOUTD.
+    */
+   static const bool no_sets[PVR_MAX_DESCRIPTOR_SETS];
+   struct pvr_volcanic_vs_push_upload *push = &caches->vs_push;
+   if (!fragment && use_template && !pipe->graphics.vs_point_sampler.count &&
+       !meta_count && !ubo_sh->count && !push_const_start && push_const_count &&
+       push_const_count <= total_sh_dw && total_sh_dw <= ARRAY_SIZE(push->words) &&
+       memcmp(desc_set_used, no_sets, sizeof(no_sets)) == 0) {
+      const size_t bytes = PVR_DW_TO_BYTES(push_const_count);
+      const size_t total = PVR_DW_TO_BYTES(total_sh_dw);
+      if (push->valid_gen != cmd_buffer->cache_gen ||
+          push->push_dw != push_const_count || push->total_dw != total_sh_dw ||
+          memcmp(push->words, cmd_buffer->draw.push_constants, bytes) != 0) {
+         push->valid_gen = 0U;
+         memcpy(push->words, cmd_buffer->draw.push_constants, bytes);
+         memset(push->words + push_const_count, 0, total - bytes);
+         pvr_dev_addr_t addr;
+         if (!pvr_volcanic_cmd_upload(cmd_buffer, total, 16U, push->words, &addr) ||
+             !pvr_volcanic_upload_sh_dma_pds(cmd_buffer, addr, total_sh_dw,
+                                             push->words, ubo_sh, prog_out,
+                                             &push->code_offset, &push->data_offset))
+            return false;
+         push->push_dw = push_const_count;
+         push->total_dw = total_sh_dw;
+         push->valid_gen = cmd_buffer->cache_gen;
+      }
+      prog_out->code_size_dw = 1U;
+      prog_out->data_size_dw = 4U;
+      *code_off_out = PVR_DEV_ADDR(push->code_offset);
+      *data_off_out = PVR_DEV_ADDR(push->data_offset);
+      *data_dw_out = prog_out->data_size_dw;
+      return true;
+   }
+
    if (use_template) {
       for (uint32_t w = 0U; w < PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS; w++) {
          struct pvr_volcanic_stage_desc_template *cand =
