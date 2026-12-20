@@ -660,6 +660,67 @@ static void test_reg_63_transitive_slot_ctrl_fence(pco_ctx *ctx)
    }
 }
 
+static void test_clear_attachments(void)
+{
+   const VkFormat formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS] = {
+      [0] = VK_FORMAT_R8G8B8A8_UNORM,
+      [2] = VK_FORMAT_R16G16B16A16_SFLOAT,
+      [3] = VK_FORMAT_R32_UINT,
+      [7] = VK_FORMAT_R32_SINT,
+   };
+   const VkClearAttachment clears[] = {
+      { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 2,
+        .clearValue.color.float32 = { 0.25f, -1.0f, 0.5f, 1.0f } },
+      { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 1 },
+      { .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .colorAttachment = UINT32_MAX },
+      { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 7,
+        .clearValue.color.int32 = { -17 } },
+      { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 3,
+        .clearValue.color.uint32 = { 0x87654321 } },
+      { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0 },
+   };
+   struct pvr_volcanic_mrt_layout mrt;
+   pvr_volcanic_alloc_mrt_layout(NULL, formats, ARRAY_SIZE(formats), &mrt);
+   struct pvr_volcanic_clear_targets targets =
+      pvr_volcanic_select_clear_targets(formats, 4, clears);
+   test_check(!targets.opaque &&
+              targets.color_mask == (BITFIELD_BIT(2) | BITFIELD_BIT(7)) &&
+              targets.colors[2]->float32[1] == -1.0f && targets.colors[7]->int32[0] == -17,
+              "partial clear ignores unused and depth slots, retains typed values");
+   test_check(mrt.rts[7].in_tile_buffer &&
+              pvr_volcanic_clear_preserve_pouts(&mrt, targets.color_mask) == 0x3,
+              "preserve RT0 and RT3, not the selected aligned pair or spill");
+   targets = pvr_volcanic_select_clear_targets(formats, 1, &clears[4]);
+   test_check(targets.colors[3]->uint32[0] == 0x87654321 &&
+              pvr_volcanic_clear_preserve_pouts(&mrt, targets.color_mask) == 0xd,
+              "RT3-only clear preserves both words of RT2");
+   targets = pvr_volcanic_select_clear_targets(formats, 1, &clears[5]);
+   test_check(!targets.opaque &&
+              pvr_volcanic_clear_preserve_pouts(&mrt, targets.color_mask) == 0xe,
+              "RT0-only clear preserves all other on-chip outputs");
+   targets = pvr_volcanic_select_clear_targets(formats, ARRAY_SIZE(clears), clears);
+   test_check(targets.opaque &&
+              !pvr_volcanic_clear_preserve_pouts(&mrt, targets.color_mask),
+              "full clear requires no pixel feedback");
+
+   const VkClearRect rects[] = {
+      { .baseArrayLayer = 1, .layerCount = 2 },
+      { .baseArrayLayer = 2, .layerCount = 1 },
+      { .baseArrayLayer = 0, .layerCount = 1 },
+      { .baseArrayLayer = 0, .layerCount = 4 },
+   };
+   const unsigned expected[] = { 0x6, 0x4, 0x1, 0xf };
+   for (unsigned r = 0; r < ARRAY_SIZE(rects); r++) {
+      const struct pvr_volcanic_dce_non_indexed_draw_data draw =
+         pvr_volcanic_clear_draw(&rects[r]);
+      unsigned mask = 0;
+      for (unsigned v = 0; v < draw.vertex_count; v += 3)
+         mask |= BITFIELD_BIT((draw.first_vertex + v) / 3);
+      test_check(draw.instance_count == 1 && mask == expected[r],
+                 "each clear rect selects its own view-relative triangles");
+   }
+}
+
 static void test_reg_65_mrt_layout_pbe_and_spill(pco_ctx *ctx)
 {
    /* Verify PBESTATE_STATE_WORD1.source_pos vs WORD2.mrt_index encoding (#65). */
@@ -1220,6 +1281,8 @@ int main(void)
    printf("PASS: reg_62 FBCDC + BGND MRT clear USC\n");
    test_reg_63_transitive_slot_ctrl_fence(ctx);
    printf("PASS: reg_63 transitive slot_ctrl_fence\n");
+   test_clear_attachments();
+   printf("PASS: clear attachment selection, preservation and layer ranges\n");
    test_reg_65_mrt_layout_pbe_and_spill(ctx);
    printf("PASS: reg_65 MRT layout + PBESTATE + 8-RT spill\n");
    test_reg_66_and_d7_limit_boundaries(ctx);
