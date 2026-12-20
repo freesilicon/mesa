@@ -204,6 +204,7 @@ struct pvr_device {
       VkSampler fbcdc_i2b_sampler;
       VkShaderModule fbcdc_i2b_cs;
       VkPipeline fbcdc_i2b_pipe;
+      VkPipeline fbcdc_rgba8_i2b_pipe;
       simple_mtx_t internal_compute_mtx;
       struct pvr_volcanic_compute_ctx *internal_compute_ctx;
 #define PVR_VOLCANIC_USC_PROG_CACHE_SIZE 128U
