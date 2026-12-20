@@ -2115,6 +2115,16 @@ int main(void)
       struct VOLCANIC_TA_STATE_PPP_CTRL ctrl = pvr_csb_unpack(&mv_words[36], TA_STATE_PPP_CTRL);
       test_check(!ctrl.clip_mode && ctrl.cullmode == VOLCANIC_TA_CULLMODE_CULL_CW,
                  "PPP_CTRL disables clip_mode for depthClamp");
+
+      /* Don't rely on an XML pack/unpack round trip for the export ABI. */
+      for (unsigned bit = 18; bit <= 20; bit++) {
+         mv.psprite_size_pres = bit == 18;
+         mv.vpt_tgt_pres = bit == 19;
+         mv.render_tgt_pres = bit == 20;
+         test_check(pvr_volcanic_pack_ppp_state(&mv, mv_words, ARRAY_SIZE(mv_words)) == mv_len &&
+                    (mv_words[32] & (7U << 18)) == (1U << bit),
+                    "TA_OUTPUT_SEL point size, viewport and layer bits are independent");
+      }
    }
 
    /* Volcanic format table checks for BC1..BC7, 4444, 10_10_10_2, R11G11B10_FLOAT. */
