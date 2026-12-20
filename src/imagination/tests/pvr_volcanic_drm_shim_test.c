@@ -1771,6 +1771,14 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
    }
 }
 
+static struct VOLCANIC_TEXSTATE_IMAGE_WORD2
+unpack_image_word2(const struct pvr_image_view *view)
+{
+   uint64_t word;
+   memcpy(&word, view->image_state[0].meta, sizeof(word));
+   return pvr_csb_unpack(&word, TEXSTATE_IMAGE_WORD2);
+}
+
 static void
 check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
                            VkDevice device,
@@ -1883,7 +1891,11 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    assert(uw0.textype == VOLCANIC_TEXSTATE_TEXTYPE_2D);
    assert(uw0.texformat == VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8);
    assert(sw0.texformat == VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8);
-   assert(!uw1.srgb_or_aux_flag && sw1.srgb_or_aux_flag);
+   assert(!uw1.srgb_or_aux_flag && !sw1.srgb_or_aux_flag);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD2 uw2 = unpack_image_word2(pvr_uv);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD2 sw2 = unpack_image_word2(pvr_sv);
+   assert(uw2.twocomp_gamma == VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF);
+   assert(sw2.twocomp_gamma == VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_R);
    assert((sw1.texaddr.addr | ((uint64_t)sw1.texaddr_top << 47)) == expected_addr);
 
    /* BC6H image shadow check. */
@@ -2211,7 +2223,7 @@ check_bcn_multi_mip_layouts(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
             struct VOLCANIC_TEXSTATE_IMAGE_WORD1 w1 =
                pvr_csb_unpack(&pvr_iv->image_state[0].words[1], TEXSTATE_IMAGE_WORD1);
             struct VOLCANIC_TEXSTATE_IMAGE_WORD2 w2 =
-               pvr_csb_unpack(&pvr_iv->image_state[0].words[2], TEXSTATE_IMAGE_WORD2);
+               unpack_image_word2(pvr_iv);
 
             const struct pvr_image_plane *exp_plane =
                bcn_fmts[fi].bptc ? &pvr_img->bptc_shadow_plane
@@ -2224,7 +2236,10 @@ check_bcn_multi_mip_layouts(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
             assert(w0.texformat == bcn_fmts[fi].hw_fmt);
             assert(w0.textype == VOLCANIC_TEXSTATE_TEXTYPE_2D);
             assert(w1.mipmaps_present);
-            assert(w1.srgb_or_aux_flag == bcn_fmts[fi].srgb);
+            assert(!w1.srgb_or_aux_flag);
+            assert(w2.twocomp_gamma == (bcn_fmts[fi].srgb
+                                           ? VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_R
+                                           : VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF));
             assert(got_addr == exp_addr);
             assert(w2.baselevel == view_cases[vi].base_mip);
             assert(w2.num_mip_levels == view_cases[vi].level_count - 1U);

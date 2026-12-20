@@ -1199,7 +1199,10 @@ void pvr_volcanic_pack_tex_image_words(
       w1.alpha_msb = true;
       w1.mipmaps_present = info->mipmaps_present;
       w1.depth = info->depth > 0U ? info->depth - 1U : 0U;
-      w1.srgb_or_aux_flag = info->srgb_or_aux_flag;
+      /* WORD1 bit 47 changes layer/face addressing on mipmapped images.
+       * Select sRGB conversion in WORD2 only, as for strided textures.
+       */
+      w1.srgb_or_aux_flag = false;
       w1.texaddr_top = (uint32_t)((info->texaddr.addr >> 47) & 1U);
       w1.texaddr = PVR_DEV_ADDR(info->texaddr.addr & ((UINT64_C(1) << 45) - 1U));
    }
@@ -1209,9 +1212,8 @@ void pvr_volcanic_pack_tex_image_words(
          pvr_volcanic_num_mip_levels_field(info->num_mip_levels);
       w2.fmt_flags = info->fmt_flags;
       w2.smpcnt = info->smpcnt;
-      w2.twocomp_gamma = info->srgb_or_aux_flag
-                            ? VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_R
-                            : VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF;
+      w2.twocomp_gamma = info->srgb ? VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_R
+                                   : VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF;
       w2.baselevel = info->baselevel;
    }
 
@@ -1250,9 +1252,8 @@ void pvr_volcanic_pack_tex_stride_image_words(
          pvr_volcanic_num_mip_levels_field(info->num_mip_levels);
       w2.fmt_flags = info->fmt_flags;
       w2.smpcnt = info->smpcnt;
-      w2.twocomp_gamma = info->srgb_or_aux_flag
-                            ? VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_R
-                            : VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF;
+      w2.twocomp_gamma = info->srgb ? VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_R
+                                   : VOLCANIC_TEXSTATE_TWOCOMP_GAMMA_OFF;
       w2.baselevel = info->baselevel;
    }
 

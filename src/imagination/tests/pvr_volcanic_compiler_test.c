@@ -10606,15 +10606,11 @@ compile_volcanic_tex_test_fs(pco_ctx *ctx,
    pco_lower_nir(ctx, b->shader, &data);
    pco_postprocess_nir(ctx, b->shader, &data);
 
-   unsigned next_sh = 16U;
-   if (data.common.uses.point_sampler) {
-      data.common.point_sampler = (pco_range){ .start = next_sh, .count = 4U };
-      next_sh += 4U;
-   }
-   if (data.common.uses.ia_sampler) {
-      data.common.ia_sampler = (pco_range){ .start = next_sh, .count = 4U };
-      next_sh += 4U;
-   }
+   if (data.common.uses.point_sampler)
+      data.common.point_sampler = pvr_volcanic_alloc_static_sampler(&data);
+   if (data.common.uses.ia_sampler)
+      data.common.ia_sampler = pvr_volcanic_alloc_static_sampler(&data);
+   unsigned next_sh = data.common.shareds;
    if (has_sampler_meta) {
       data.fs.meta = (pco_range){ .start = next_sh, .count = 1U };
       next_sh += 1U;
@@ -10672,7 +10668,7 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
       }
    }
 
-   /* 2. 1D, 3D, 2D-Array, Cube texture() & 1D/3D texelFetch(). */
+   /* 2. Combined image samplers: texture() and unfiltered texelFetch(). */
    static const struct {
       enum glsl_sampler_dim dim;
       bool is_array;
@@ -10685,6 +10681,7 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
       { GLSL_SAMPLER_DIM_3D, false, false, 3U, 2U },
       { GLSL_SAMPLER_DIM_3D, false, true, 3U, 2U },
       { GLSL_SAMPLER_DIM_2D, true, false, 3U, 1U },
+      { GLSL_SAMPLER_DIM_2D, true, true, 3U, 1U },
       { GLSL_SAMPLER_DIM_CUBE, false, false, 3U, 2U },
    };
    for (unsigned i = 0U; i < ARRAY_SIZE(smp_cases); ++i) {
@@ -10728,8 +10725,17 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
          struct pco_volcanic_smp dec;
          if (pco_volcanic_decode_smp(words + w, len, &dec, NULL) &&
              dec.dmn == smp_cases[i].expected_dmn &&
-             dec.array == smp_cases[i].is_array)
+             dec.array == smp_cases[i].is_array) {
+            const pco_range point = sh->data.common.point_sampler;
+            test_check(sh->data.common.uses.point_sampler == smp_cases[i].is_txf,
+                       "only fetches require the static point sampler");
+            if (smp_cases[i].is_txf) {
+               test_check(dec.smp_base.bank == PCO_VOLCANIC_BANK_SH &&
+                             dec.smp_base.index == point.start + point.count,
+                          "texelFetch uses the point sampler heap index");
+            }
             saw_dim = true;
+         }
       }
       test_check(saw_dim, "expected 1D/2D/3D ISA_SMP dmn emitted");
       ralloc_free(b.shader);
