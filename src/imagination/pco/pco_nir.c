@@ -3572,10 +3572,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
       if (!data->fs.gpl_epilogue)
          NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
+      /* Volcanic already applies raster coverage and the draw sample mask.
+       * ISP feedback alone doesn't imply sample-rate execution: inserting
+       * a SampleId test here can reject a whole pixel missing sample zero.
+       */
       if (!internal && !no_isp_feedback &&
-          (!is_volcanic || writes_sample_mask ||
-           data->fs.rasterization_samples > 1U ||
-           data->fs.uses.alpha_to_coverage))
+          (!is_volcanic || writes_sample_mask || data->fs.uses.alpha_to_coverage))
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
