@@ -129,6 +129,7 @@ static const uint32_t volcanic_comp_fma32_spv[257] = {
 
 #include "vk_volcanic_compute_spill_spv.h"
 #include "vk_volcanic_compute_tiled_spv.h"
+#include "vk_volcanic_compute_tickets_spv.h"
 
 static const uint32_t volcanic_comp_cs_shmem_4k_spv[452] = {
    0x07230203u, 0x00010500u, 0x0008000bu, 0x0000004au, 0x00000000u, 0x00020011u,
@@ -316,6 +317,7 @@ enum smoke_kernel_kind {
    SMOKE_KERNEL_FMA32,
    SMOKE_KERNEL_SPILL,
    SMOKE_KERNEL_TILED,
+   SMOKE_KERNEL_TICKETS,
    SMOKE_KERNEL_UBO_PARTIAL_SPANS,
    SMOKE_KERNEL_CS_SHMEM_4K,
    SMOKE_KERNEL_GLOBAL_SHMEM_6K,
@@ -427,7 +429,7 @@ int main(int argc, char **argv)
             workgroups = 1U;
       } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
          printf("Usage: %s [--icd <libvulkan_powervr_mesa.so>] "
-                "[--shader all|iadd|fma|spill|tiled|ubo_spans|cs_shmem_4k|global_shmem_6k] "
+                "[--shader all|iadd|fma|spill|tiled|tickets|ubo_spans|cs_shmem_4k|global_shmem_6k] "
                 "[--workgroups N] [--require-binary] [--verify-output]\n",
                 argv[0]);
          return 0;
@@ -615,6 +617,7 @@ int main(int argc, char **argv)
    LOAD_DEV(vkCmdBindPipeline);
    LOAD_DEV(vkCmdBindDescriptorSets);
    LOAD_DEV(vkCmdDispatch);
+   LOAD_DEV(vkCmdPipelineBarrier);
    LOAD_DEV(vkCreateFence);
    LOAD_DEV(vkDestroyFence);
    LOAD_DEV(vkResetFences);
@@ -900,6 +903,12 @@ int main(int argc, char **argv)
          .kind = SMOKE_KERNEL_TILED,
       },
       {
+         .name = "tickets",
+         .spv = volcanic_comp_tickets_spv,
+         .spv_bytes = sizeof(volcanic_comp_tickets_spv),
+         .kind = SMOKE_KERNEL_TICKETS,
+      },
+      {
          .name = "ubo_partial_spans",
          .spv = volcanic_comp_ubo_partial_spans_spv,
          .spv_bytes = sizeof(volcanic_comp_ubo_partial_spans_spv),
@@ -929,6 +938,7 @@ int main(int argc, char **argv)
            (strcmp(shader_sel, "fma") == 0 && kernels[k].kind != SMOKE_KERNEL_FMA32) ||
            (strcmp(shader_sel, "spill") == 0 && kernels[k].kind != SMOKE_KERNEL_SPILL) ||
            (strcmp(shader_sel, "tiled") == 0 && kernels[k].kind != SMOKE_KERNEL_TILED) ||
+           (strcmp(shader_sel, "tickets") == 0 && kernels[k].kind != SMOKE_KERNEL_TICKETS) ||
            (strcmp(shader_sel, "ubo_spans") == 0 &&
             kernels[k].kind != SMOKE_KERNEL_UBO_PARTIAL_SPANS) ||
            (strcmp(shader_sel, "cs_shmem_4k") == 0 &&
@@ -1100,6 +1110,18 @@ int main(int argc, char **argv)
                                 0,
                                 NULL);
       p_vkCmdDispatch(cmd, workgroups, 1U, 1U);
+      if (kernels[k].kind == SMOKE_KERNEL_TICKETS) {
+         /* Each dispatch accumulates into the same output words. */
+         const VkMemoryBarrier barrier = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+         };
+         p_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                0, 1, &barrier, 0, NULL, 0, NULL);
+         p_vkCmdDispatch(cmd, workgroups, 1U, 1U);
+      }
       CHECK_VK(p_vkEndCommandBuffer(cmd));
 
       CHECK_VK(p_vkResetFences(device, 1, &fence));
@@ -1111,9 +1133,8 @@ int main(int argc, char **argv)
       CHECK_VK(p_vkQueueSubmit(queue, 1, &submit_info, fence));
       CHECK_VK(p_vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
       CHECK_VK(p_vkQueueWaitIdle(queue));
-      printf("vkQueueSubmit(%s, CDM wg=%ux1x1, local=128x1x1): VK_SUCCESS\n",
-             kernels[k].name,
-             workgroups);
+      printf("vkQueueSubmit(%s, CDM wg=%ux1x1): VK_SUCCESS\n",
+             kernels[k].name, workgroups);
 
       CHECK_VK(p_vkMapMemory(device, buf_mem, 0, buf_size, 0, &mapped));
       if (kernels[k].kind == SMOKE_KERNEL_FMA32) {
@@ -1184,7 +1205,8 @@ int main(int argc, char **argv)
 
          if (verify_output) {
             uint32_t check_elems = elem_count;
-            if (kernels[k].kind == SMOKE_KERNEL_TILED)
+            if (kernels[k].kind == SMOKE_KERNEL_TILED ||
+                kernels[k].kind == SMOKE_KERNEL_TICKETS)
                check_elems = workgroups * 256U;
             else if (kernels[k].kind == SMOKE_KERNEL_UBO_PARTIAL_SPANS)
                check_elems = workgroups * 16U;
@@ -1195,6 +1217,8 @@ int main(int argc, char **argv)
                   expected = compute_spill_expected(i);
                else if (kernels[k].kind == SMOKE_KERNEL_TILED)
                   expected = compute_tiled_expected(i);
+               else if (kernels[k].kind == SMOKE_KERNEL_TICKETS)
+                  expected = 0xdeadbeefU + 2U * (((i & 255U) ^ 128U) + 1U);
                else if (kernels[k].kind == SMOKE_KERNEL_UBO_PARTIAL_SPANS)
                   expected = 0x80000000U + i;
                else if (kernels[k].kind == SMOKE_KERNEL_CS_SHMEM_4K)
