@@ -473,6 +473,9 @@ pvr_volcanic_hash_compute_pipeline(struct pvr_device *device,
    _mesa_blake3_update(&ctx, &version, sizeof(version));
    _mesa_blake3_update(&ctx, &bvnc, sizeof(bvnc));
    _mesa_blake3_update(&ctx, &cs_flags, sizeof(cs_flags));
+   /* A diagnostic local-memory opt-in must not seed default dispatches. */
+   const uint32_t shmem_budget = pco_volcanic_shmem_budget(device->pdevice->pco_ctx);
+   _mesa_blake3_update(&ctx, &shmem_budget, sizeof(shmem_budget));
    _mesa_blake3_update(&ctx, &device->volcanic.min_vtxins,
                        sizeof(device->volcanic.min_vtxins));
 

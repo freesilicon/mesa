@@ -1298,6 +1298,16 @@ static bool volcanic_unroll_indirect_func_temp_loops(nir_shader *nir)
    return marked ? nir_opt_loop_unroll(nir) : false;
 }
 
+/* All slots of a barrier workgroup have to be resident together. Above
+ * four slots on DXT, a single 16-dword UBO vector can consume the entire
+ * TEMP budget, before accounting for accumulators and shared addresses.
+ */
+static bool volcanic_tight_ubo_budget(const pco_ctx *ctx, const nir_shader *nir)
+{
+   return PVR_GET_FEATURE_VALUE(ctx->dev_info, cdm_control_stream_format, 5U) == 5U &&
+          nir_static_workgroup_size(nir) > 4U * pco_ctx_subgroup_size(ctx);
+}
+
 static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
 {
    const bool avoid_unroll =
@@ -1368,6 +1378,9 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
                         ? vectorize_short_loads : should_vectorize_mem_cb,
          .cb_data = &data->common,
       };
+
+      if (avoid_unroll && volcanic_tight_ubo_budget(ctx, nir))
+         vectorize_opts.modes &= ~nir_var_mem_ubo;
 
       if (data->common.robust_buffer_access)
          vectorize_opts.robust_modes = nir_var_mem_ubo | nir_var_mem_ssbo;
@@ -2083,8 +2096,11 @@ static bool volcanic_cs_has_supported_atomics(nir_shader *nir,
    return has_atomics;
 }
 
-static unsigned volcanic_shmem_budget(const pco_ctx *ctx, unsigned cdm_csf)
+unsigned pco_volcanic_shmem_budget(const pco_ctx *ctx)
 {
+   const unsigned cdm_csf =
+      PVR_GET_FEATURE_VALUE(ctx->dev_info, cdm_control_stream_format, 5U);
+
    /* KERNEL8 counts 16-dword units. A 4 KiB tile plus WorkGroupID
     * requests 65 units on DXT, where this dispatch was rejected. Keep
     * CSF5 within 64 units. CSF4 accepts the extra unit.
@@ -2101,8 +2117,14 @@ static unsigned volcanic_shmem_budget(const pco_ctx *ctx, unsigned cdm_csf)
    if (!units)
       return 0;
 
+   /* On DXT (CSF5), even a 512-byte flat-local tile can stall the USC.
+    * The same dispatch and WGBARRIER complete without the local MOVs.
+    * Default to per-workgroup global backing before partitioning so hybrid
+    * shaders cannot retain a local tile. Keep the opt-in for diagnostics.
+    */
    const int64_t requested =
-      debug_get_num_option("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES", 4096);
+      debug_get_num_option("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES",
+                           cdm_csf == 5U ? 0 : 4096);
    return CLAMP(requested, INT64_C(0), (int64_t)units * 64 - prefix);
 }
 
@@ -2680,7 +2702,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    unsigned shmem_budget = 0;
    if (is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE) {
-      shmem_budget = volcanic_shmem_budget(ctx, cdm_csf);
+      shmem_budget = pco_volcanic_shmem_budget(ctx);
       volcanic_partition_atomic_shared_vars(nir, data, subgroup_scratch_bytes,
                                             max_instances, shmem_budget,
                                             shmem_usc_slots, shmem_max_inst,
@@ -6240,6 +6262,11 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (!schedule_buffers &&
           debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
          NIR_PASS(_, nir, group_volcanic_dma_loads, 5, true, false, false);
+      /* Five batched vec4 UBO loads can exceed the same budget. Keep
+       * unrelated DMA batches, but move uniforms back to first use.
+       */
+      if (!schedule_buffers && volcanic_tight_ubo_budget(ctx, nir))
+         NIR_PASS(_, nir, nir_opt_move, nir_move_load_ubo);
       unsigned wg_size = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
                          nir->info.workgroup_size[2];
       if (hoist_shmem_base && !data->volcanic.stream_shared_loads &&
