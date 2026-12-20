@@ -8798,11 +8798,12 @@ static int run_shim_test_cache(enum fence_mode mode,
    if (test_gpu_transfer || test_zls_elision || test_hotpath_cleanups) {
       if (test_gpu_transfer) {
          LOAD_DEV(vkCmdPipelineBarrier2);
-         /* A buffer release and an aggregate global release must both
-          * separate a compute write from GPU readback. A shader-only
-          * dependency on the first range must not split an unrelated copy.
+         /* Buffer, global and image releases must separate compute writes
+          * from GPU readback. Shader and host dependencies must not split
+          * an unrelated copy.
           */
-         for (unsigned i = 0; i < 3; i++) {
+         enum { BUFFER_RELEASE, GLOBAL_RELEASE, IMAGE_RELEASE, UNRELATED };
+         for (unsigned i = 0; i <= UNRELATED; i++) {
             VkCommandBuffer readback;
             const VkCommandBufferBeginInfo begin = {
                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -8817,10 +8818,10 @@ static int run_shim_test_cache(enum fence_mode mode,
                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-               .dstStageMask = i == 2 ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                                      : VK_PIPELINE_STAGE_2_COPY_BIT,
-               .dstAccessMask = i == 2 ? VK_ACCESS_2_SHADER_READ_BIT
-                                       : VK_ACCESS_2_TRANSFER_READ_BIT,
+               .dstStageMask = i == UNRELATED ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                                              : VK_PIPELINE_STAGE_2_COPY_BIT,
+               .dstAccessMask = i == UNRELATED ? VK_ACCESS_2_SHADER_READ_BIT
+                                               : VK_ACCESS_2_TRANSFER_READ_BIT,
                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                .buffer = buf,
@@ -8833,23 +8834,48 @@ static int run_shim_test_cache(enum fence_mode mode,
                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
             };
+            const VkImageMemoryBarrier2 image = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+               .dstStageMask = i == UNRELATED ? VK_PIPELINE_STAGE_2_HOST_BIT
+                                              : VK_PIPELINE_STAGE_2_COPY_BIT,
+               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+               .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = linear_img,
+               .subresourceRange = iv_ci.subresourceRange,
+            };
             const VkDependencyInfo dep = {
                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-               .memoryBarrierCount = i == 1,
+               .memoryBarrierCount = i == GLOBAL_RELEASE,
                .pMemoryBarriers = &global,
-               .bufferMemoryBarrierCount = i != 1,
+               .bufferMemoryBarrierCount = i == BUFFER_RELEASE || i == UNRELATED,
                .pBufferMemoryBarriers = &buffer,
+               .imageMemoryBarrierCount = i == IMAGE_RELEASE || i == UNRELATED,
+               .pImageMemoryBarriers = &image,
             };
             p_vkCmdPipelineBarrier2(readback, &dep);
-            const VkBufferCopy copy = { i == 2 ? 2048 : 0, 4096, 512 };
-            p_vkCmdCopyBuffer(readback, buf, buf, 1, &copy);
+            if (i == IMAGE_RELEASE) {
+               const VkBufferImageCopy copy = {
+                  .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                  .imageExtent = { 8, 8, 1 },
+               };
+               p_vkCmdCopyImageToBuffer(readback, linear_img, VK_IMAGE_LAYOUT_GENERAL,
+                                        buf, 1, &copy);
+            } else {
+               const VkBufferCopy copy = { i == UNRELATED ? 2048 : 0, 4096, 512 };
+               p_vkCmdCopyBuffer(readback, buf, buf, 1, &copy);
+            }
             assert(p_vkEndCommandBuffer(readback) == VK_SUCCESS);
             const struct pvr_volcanic_cmd_buffer *rec =
                pvr_volcanic_cmd_buffer_from_handle(readback);
-            assert(list_length(&rec->sub_cmds) == (i == 2 ? 1 : 2));
+            assert(list_length(&rec->sub_cmds) == (i == UNRELATED ? 1 : 2));
             list_for_each_entry(struct pvr_volcanic_sub_cmd, job, &rec->sub_cmds, link) {
                assert(job->type == PVR_SUB_CMD_TYPE_COMPUTE);
-               assert(job->dispatch_count == (i == 2 ? 2 : 1));
+               assert(job->dispatch_count == (i == UNRELATED ? 2 : 1));
             }
          }
          check_async_gpu_transfer_and_pipelining(p_vkGetDeviceProcAddr,

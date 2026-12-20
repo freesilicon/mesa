@@ -2527,13 +2527,13 @@ static bool compute_to_copy(VkPipelineStageFlags2 src_stages,
           (vk_expand_dst_stage_flags2(dst_stages) & VK_PIPELINE_STAGE_2_COPY_BIT);
 }
 
-/* On CSF5 the in-stream fence can leave a CDM buffer copy reading stale
- * data from a preceding compute dispatch. Finish that job on a buffer or
- * global release. Transfer kernels alone do not need this workaround.
+/* On CSF5 the in-stream fence can leave a CDM copy reading stale buffer
+ * data or texels from a preceding compute dispatch. Finish that job at
+ * the release. Transfer kernels alone do not need this workaround.
  */
-static bool buffer_readback_needs_split(const struct pvr_device *device,
-                                        const struct pvr_volcanic_sub_cmd *sub,
-                                        const VkDependencyInfo *info)
+static bool compute_readback_needs_split(const struct pvr_device *device,
+                                         const struct pvr_volcanic_sub_cmd *sub,
+                                         const VkDependencyInfo *info)
 {
    if (!sub->has_compute_dispatch || !info ||
        PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
@@ -2542,6 +2542,12 @@ static bool buffer_readback_needs_split(const struct pvr_device *device,
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; i++) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (compute_to_copy(b->srcStageMask, b->srcAccessMask,
+                          b->dstStageMask, b->dstAccessMask))
+         return true;
+   }
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
       if (compute_to_copy(b->srcStageMask, b->srcAccessMask,
                           b->dstStageMask, b->dstAccessMask))
          return true;
@@ -2652,7 +2658,7 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
       } else if (device->volcanic.split_barrier_subcmd ||
                  (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
                   (device->volcanic.split_compute_barrier_subcmd ||
-                   buffer_readback_needs_split(device, sub_cmd, pDependencyInfo) ||
+                   compute_readback_needs_split(device, sub_cmd, pDependencyInfo) ||
                    storage_copy_needs_split(device, sub_cmd, pDependencyInfo)))) {
          pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
       } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
