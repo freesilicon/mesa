@@ -1738,6 +1738,48 @@ static void test_volcanic_address_iv(pco_ctx *ctx, unsigned shift, unsigned scal
    ralloc_free(b.shader);
 }
 
+static void test_volcanic_wgid_conversion(pco_ctx *ctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "volcanic_wgid_conversion");
+   b.shader->info.workgroup_size[0] = 256;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *x = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+   nir_def *offset = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 2);
+   nir_def *addr = nir_vec2(&b, offset, nir_imm_int(&b, 1));
+   nir_store_global_2x32(&b, nir_u2f32(&b, x), addr,
+                         .write_mask = 1, .align_mul = 4);
+
+   pco_data data = { 0 };
+   pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+   assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+   const uint32_t *words = pco_shader_binary_data(shader);
+   unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+   unsigned raw = UINT_MAX;
+   bool converted = false;
+   for (unsigned i = 0, len; i < count; i += len) {
+      len = pco_volcanic_packet_len(words + i, count - i);
+      assert(len && i + len <= count);
+      struct pco_volcanic_dma dma;
+      if (pco_volcanic_decode_dma(words + i, len, &dma, NULL) &&
+          dma.op == PCO_VOLCANIC_DMA_LD &&
+          dma.addr_base.bank == PCO_VOLCANIC_BANK_SH && dma.addr_base.index == 4)
+         raw = dma.dst.index;
+
+      struct pco_volcanic_mov mov;
+      if (pco_volcanic_decode_mov(words + i, len, &mov, NULL) &&
+          mov.mov_mode == PCO_VOLCANIC_MOV_NORMAL &&
+          mov.src.bank == PCO_VOLCANIC_BANK_TEMP && mov.src.index == raw &&
+          mov.idx_addr.bank == PCO_VOLCANIC_BANK_IMM &&
+          (mov.idx_addr.index == 84 || mov.idx_addr.index == 85))
+         converted = true;
+   }
+   assert(converted);
+   ralloc_free(b.shader);
+}
+
 static void test_volcanic_wgid_and_shared_burst(pco_ctx *ctx, bool coherent)
 {
    assert(unsetenv("PVR_VOLCANIC_SPILL_UNCACHED") == 0);
@@ -14944,6 +14986,7 @@ int main(void)
    test_volcanic_address_iv(volcanic_ctx, 10, 34);
    test_volcanic_address_iv(volcanic_ctx, 10, 32);
    test_volcanic_address_iv(volcanic_ctx, 3, 34);
+   test_volcanic_wgid_conversion(volcanic_ctx);
    test_volcanic_wgid_and_shared_burst(volcanic_ctx, false);
    test_volcanic_wgid_and_shared_burst(volcanic_ctx, true);
    test_volcanic_half_to_float(volcanic_ctx);

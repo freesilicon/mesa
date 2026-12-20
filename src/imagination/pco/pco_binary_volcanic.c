@@ -5093,7 +5093,24 @@ static bool vemit_mov_convert_ex(struct vemit_ctx *vc,
           * ((2 >> 0) & 1) == 0 -> ZERO Error 395; active_wf ends at 0 so the
           * consumer INT.IMUL emits fw=0.
           */
-         return vemit_wgid_spill(vc, dst, src.index, 1);
+         if (!conv_fmt_imm)
+            return vemit_wgid_spill(vc, dst, src.index, 1);
+
+         /* The spill load only supplies one raw WorkGroupID component.
+          * Feed it to the normal conversion below. Reuse a TEMP destination
+          * only if the load and the conversion write the same lanes.
+          */
+         if (src_count > 1)
+            return false;
+
+         struct pco_volcanic_reg raw = dst;
+         if (cc != PCO_VOLCANIC_CC_EXEC_MASK || dst.bank != PCO_VOLCANIC_BANK_TEMP) {
+            if (!vemit_alloc_scratch_temp(vc, &raw))
+               return false;
+         }
+         if (!vemit_wgid_spill(vc, raw, src.index, 1))
+            return false;
+         src = raw;
       }
       if (wmode == PCO_VOLCANIC_WGID_LDMOV_FLAT) {
          /* Materialize flat-local address (0x00010000 | byte_off) into a
