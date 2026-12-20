@@ -3170,6 +3170,15 @@ static void volcanic_blend_precision(nir_lower_blend_options *opts)
    }
 }
 
+/* Keep the existing scalar LOD path for cube lookups with a layer or
+ * comparison reference. Only plain CSF4 cubes use face gradients.
+ */
+static bool lower_csf4_txd(const nir_tex_instr *tex, const void *data)
+{
+   return tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
+          (tex->is_array || tex->is_shadow);
+}
+
 /**
  * \brief Lowers a NIR shader.
  *
@@ -3533,7 +3542,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir,
             nir_lower_tex,
             &(nir_lower_tex_options){
-               .lower_txd_cube_map = true,
+               .lower_txd_cube_map = !is_volcanic || cdm_csf != 4U,
+               .lower_txd_cb = lower_csf4_txd,
                .lower_tg4_offsets = true,
             });
    NIR_PASS(_, nir, pco_nir_lower_tex, data, ctx);

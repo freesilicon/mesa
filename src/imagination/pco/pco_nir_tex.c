@@ -477,6 +477,65 @@ static nir_def *lower_tex_shadow(nir_builder *b,
    return nir_vec(b, result_comps, data->num_components);
 }
 
+/* CSF4 samples a cube with the original direction but consumes gradients
+ * in normalized face coordinates. Replacing them with a scalar LOD loses
+ * the orientation and minor axis needed for anisotropic filtering.
+ */
+static void project_cube_gradients(nir_builder *b,
+                                   nir_def *coord,
+                                   pco_smp_params *params)
+{
+   /* Select the major axis once for both derivatives, preferring Z then Y
+    * on ties. Move it to the last component and order the other two as S,T.
+    */
+   nir_def *a = nir_fabs(b, coord);
+   nir_def *x = nir_channel(b, a, 0);
+   nir_def *y = nir_channel(b, a, 1);
+   nir_def *z = nir_channel(b, a, 2);
+   nir_def *use_z = nir_fge(b, z, nir_fmax(b, x, y));
+   nir_def *use_y = nir_fge(b, y, x);
+   unsigned xzy[] = { 0, 2, 1 };
+   unsigned zyx[] = { 2, 1, 0 };
+   nir_def *q[] = { coord, params->lod_ddx, params->lod_ddy };
+   for (unsigned i = 0; i < ARRAY_SIZE(q); i++) {
+      nir_def *xy = nir_bcsel(b, use_y,
+                             nir_swizzle(b, q[i], xzy, 3),
+                             nir_swizzle(b, q[i], zyx, 3));
+      q[i] = nir_bcsel(b, use_z, q[i], xy);
+   }
+
+   /* Vulkan cube map face selection: (+/-X) -> (-/+Z,-Y),
+    * (+/-Y) -> (X,+/-Z), (+/-Z) -> (+/-X,-Y).
+    */
+   nir_def *major = nir_channel(b, q[0], 2);
+   nir_def *one = nir_imm_float(b, 1.0f);
+   nir_def *neg = nir_imm_float(b, -1.0f);
+   nir_def *sign = nir_bcsel(b, nir_flt_imm(b, major, 0.0f), neg, one);
+   nir_def *sx = nir_bcsel(b, use_y, one, nir_fneg(b, sign));
+   nir_def *sy = nir_bcsel(b, use_y, sign, neg);
+   nir_def *orientation = nir_bcsel(b, use_z, nir_vec2(b, sign, neg),
+                                   nir_vec2(b, sx, sy));
+
+   /* Differentiate 0.5 * (1 + orientation * st / abs(major)). The
+    * quotient correction uses the signed major, even on negative faces.
+    */
+   nir_def *inv = nir_frcp(b, major);
+   nir_def *ratio = nir_fmul(b, nir_trim_vector(b, q[0], 2), inv);
+   nir_def *half_inv = nir_fmul_imm(b, nir_fabs(b, inv), 0.5f);
+   nir_def *scale = nir_fmul(b, orientation, half_inv);
+   for (unsigned i = 1; i < ARRAY_SIZE(q); i++) {
+      nir_def *correction = nir_fmul(b, ratio, nir_channel(b, q[i], 2));
+      nir_def *d = nir_fsub(b, nir_trim_vector(b, q[i], 2), correction);
+      nir_def *grad = nir_fmul(b, scale, d);
+      /* A negative zero from a face flip can shift an anisotropic tap. */
+      nir_def *zero = nir_imm_vec2(b, 0.0f, 0.0f);
+      grad = nir_bcsel(b, nir_feq(b, grad, zero), zero, grad);
+      q[i] = nir_pad_vector_imm_int(b, grad, 0, 3);
+   }
+   params->lod_ddx = q[1];
+   params->lod_ddy = q[2];
+}
+
 /**
  * \brief Lowers a texture instruction.
  *
@@ -652,6 +711,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
       params.lod_ddx = tex_srcs[nir_tex_src_ddx];
       params.lod_ddy = tex_srcs[nir_tex_src_ddy];
+
+      if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+         project_cube_gradients(b, tex_srcs[nir_tex_src_coord], &params);
 
       if (is_2d_view_of_3d) {
          params.lod_ddx = nir_pad_vector(b, params.lod_ddx, 3);
