@@ -2252,7 +2252,7 @@ volcanic_zero_initialize_shared_memory_variable(nir_shader *shader,
 /* Multi-slot shared barriers have already been split into a memory fence
  * followed by the hardware rendezvous. Require both halves on each side.
  */
-static bool volcanic_reduction_barrier(nir_instr *instr)
+bool volcanic_reduction_barrier(nir_instr *instr)
 {
    if (!instr || instr->type != nir_instr_type_intrinsic)
       return false;
@@ -2339,13 +2339,8 @@ static enum volcanic_reduction
 volcanic_combine_shared_atomics(nir_shader *nir, unsigned lanes,
                                 bool two_slot_csf4, unsigned local_atomics)
 {
-   /* On two full CSF4 slots, reduce 16 stripes to 16 leaders. Even when
-    * other atomics require global backing, the leaders issue a quarter
-    * as many DMA atomics as with the usual four stripes.
-    */
    enum { max_width = 16 };
-   const unsigned width = two_slot_csf4 ? max_width : 4;
-   if (lanes % width)
+   if (lanes % (two_slot_csf4 ? max_width : 4))
       return VOLCANIC_REDUCTION_NONE;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -2396,16 +2391,22 @@ volcanic_combine_shared_atomics(nir_shader *nir, unsigned lanes,
           */
          const bool local = count == local_atomics && count <= ARRAY_SIZE(updates);
 
-         /* Each leader keeps its own input and reads one word from each
-          * other stripe. Adjacent leaders access consecutive words.
+         /* For hybrid groups, read contiguous runs that can be combined
+          * into vec4 Common Store loads. Eight inputs halve the live row
+          * and double the number of leaders vs sixteen stripes. Local
+          * reductions must keep disjoint columns: their leaders overwrite
+          * the inputs with partials before the next rendezvous.
           */
+         const bool rows = two_slot_csf4 && !local;
+         const unsigned width = rows ? 8 : two_slot_csf4 ? max_width : 4;
          b.cursor = nir_before_instr(end);
          const unsigned stride = lanes / width;
          nir_def *leader = nir_ult_imm(&b, id, stride);
          nir_push_if(&b, leader);
          nir_def *inputs[max_width] = { value };
-         for (unsigned j = 1; j < width; j++) {
-            nir_def *index = nir_iadd_imm(&b, id, j * stride);
+         nir_def *base = rows ? nir_imul_imm(&b, id, width) : id;
+         for (unsigned j = rows ? 0 : 1; j < width; j++) {
+            nir_def *index = nir_iadd_imm(&b, base, rows ? j : j * stride);
             inputs[j] = nir_load_array_var(&b, scratch, index);
          }
 
@@ -2421,6 +2422,7 @@ volcanic_combine_shared_atomics(nir_shader *nir, unsigned lanes,
             nir_op op = nir_atomic_op_to_alu(nir_intrinsic_atomic_op(intr));
             nir_def *partial = intr->src[1].ssa;
             if (partial == value) {
+               partial = inputs[0];
                for (unsigned j = 1; j < width; j++)
                   partial = nir_build_alu2(&b, op, partial, inputs[j]);
             } else if (op == nir_op_iadd) {
@@ -2583,12 +2585,15 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
             local_bytes = with_inputs;
       }
 
+      const bool reserve = two_slot_csf4 && !nir->info.shared_size &&
+                           !nir->info.shared_memory_explicit_layout &&
+                           ALIGN_POT(local_bytes, 4U) + lanes <= max_bytes;
       if (atomic_bytes > 0U && local_bytes > 0U &&
           local_bytes <= max_bytes) {
          pco_nir_lower_shared_derefs_to_global(nir, data, atomic_vars,
                                                atomic_bytes, shmem_usc_slots,
                                                shmem_max_inst,
-                                               shmem_multislot_slot_cs,
+                                               shmem_multislot_slot_cs, reserve,
                                                shared_var_info);
          nir_foreach_variable_with_modes_safe(var, nir, nir_var_mem_shared) {
             if (_mesa_set_search(atomic_vars, var))

@@ -1864,6 +1864,8 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
                                        unsigned max_instances,
                                        bool multislot_slot_broadcast);
 struct set;
+bool volcanic_reduction_barrier(nir_instr *instr);
+bool pco_nir_reserve_ticket_loop(nir_shader *nir);
 bool pco_nir_lower_shared_derefs_to_global(nir_shader *shader,
                                            pco_data *data,
                                            const struct set *atomic_vars,
@@ -1871,6 +1873,7 @@ bool pco_nir_lower_shared_derefs_to_global(nir_shader *shader,
                                            unsigned usc_slots,
                                            unsigned max_instances,
                                            bool multislot_slot_broadcast,
+                                           bool reserve_tickets,
                                            glsl_type_size_align_func size_align);
 #define PCO_VOLCANIC_FLAT_LOCAL_TAG 0x10000U
 bool pco_nir_lower_subgroups(nir_shader *shader,

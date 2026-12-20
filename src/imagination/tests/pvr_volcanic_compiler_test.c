@@ -8085,6 +8085,81 @@ static void test_volcanic_loop_pressure(pco_ctx *ctx)
    }
 }
 
+/* Counted ticket loops can reserve before diverging. Check the actual
+ * atomic's placement as well as the encoded fence and scratch contract.
+ */
+static void test_volcanic_loop_reservation(pco_ctx *ctx)
+{
+   enum { PREFIX, FULL, WIDE, STEP, VARYING, SECOND, NO_ROOM };
+   for (unsigned mode = PREFIX; mode <= NO_ROOM; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "loop_reservation");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 16;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_variable *counter = nir_variable_create(
+         b.shader, nir_var_mem_shared, glsl_uint_type(), "counter");
+      nir_variable *tile = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_uint_type(), mode == NO_ROOM ? 961 : 960, 0), "tile");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_store_array_var(&b, tile, id, id, 1);
+      nir_push_if(&b, nir_ieq_imm(&b, id, 0));
+      nir_store_var(&b, counter, nir_imm_int(&b, -7), 1);
+      nir_pop_if(&b, NULL);
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared);
+      nir_def *limit = nir_iand_imm(&b, id, mode == WIDE ? 127 : 63);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, i, limit));
+      if (mode != FULL)
+         nir_push_if(&b, mode == VARYING ? nir_ult_imm(&b, i, 7) : nir_ult_imm(&b, id, 193));
+      nir_deref_instr *addr = nir_build_deref_var(&b, counter);
+      nir_def *old = nir_deref_atomic(&b, 32, &addr->def,
+                                      nir_imm_int(&b, mode == STEP ? 2 : 1),
+                                      .atomic_op = nir_atomic_op_iadd);
+      nir_store_array_var(&b, tile, id, old, 1);
+      if (mode == SECOND)
+         nir_deref_atomic(&b, 32, &addr->def, id, .atomic_op = nir_atomic_op_ixor);
+      if (mode != FULL)
+         nir_pop_if(&b, NULL);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      nir_pop_loop(&b, loop);
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared);
+      nir_def *other = nir_ixor(&b, id, nir_imm_int(&b, 128));
+      nir_def *peer = nir_load_array_var(&b, tile, other);
+      nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, id, 2), nir_imm_int(&b, 1));
+      nir_store_global_2x32(&b, peer, out, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      assert(data.cs.global_shmem && data.cs.local_shmem);
+      assert(!pco_shader_data(shader)->common.spilled_temps);
+      unsigned inside = 0;
+      nir_foreach_block (block, b.impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_global_atomic_pco)
+               continue;
+            for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent)
+               inside += n->type == nir_cf_node_loop;
+         }
+      }
+      test_check((inside == 0) == (mode == PREFIX || mode == FULL),
+                 "only bounded, isolated, unit tickets leave the loop");
+      struct volcanic_cs_shmem_scan scan = scan_volcanic_cs_shmem_binary(
+         pco_shader_binary_data(shader), pco_shader_binary_size(shader) / 4);
+      assert(scan.dma_atom == (mode == SECOND ? 2 : 1));
+      assert(scan.dma_idf && scan.ap_barrier == 4);
+      ralloc_free(b.shader);
+   }
+}
+
 static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
                                                     const struct pvr_device_runtime_info *rt_info)
 {
@@ -8097,6 +8172,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, rt_info, NULL);
    test_check(csf4_ctx != NULL, "csf4_ctx != NULL");
    test_volcanic_loop_components(csf4_ctx);
+   test_volcanic_loop_reservation(csf4_ctx);
    test_volcanic_loop_pressure(csf4_ctx);
    test_volcanic_two_slot_reductions(csf4_ctx);
 

@@ -1247,8 +1247,12 @@ bool pco_nir_lower_shared_derefs_to_global(nir_shader *shader,
                                            unsigned usc_slots,
                                            unsigned max_instances,
                                            bool multislot_slot_broadcast,
+                                           bool reserve_tickets,
                                            glsl_type_size_align_func size_align)
 {
+   if (reserve_tickets)
+      NIR_PASS(_, shader, pco_nir_reserve_ticket_loop);
+
    struct shared_deref_global_ctx ctx = {
       .global = {
          .usc_slots = usc_slots,

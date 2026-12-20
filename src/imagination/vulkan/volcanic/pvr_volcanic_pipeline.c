@@ -1878,6 +1878,7 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
 
    struct pvr_ubo_sh_cand cands[512];
    unsigned cand_count = 0U;
+   unsigned requested_dw = 0U;
 
    nir_foreach_function_impl (impl, nir) {
       nir_foreach_block (block, impl) {
@@ -1924,6 +1925,7 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
 
             if (cand_count >= ARRAY_SIZE(cands))
                break;
+            requested_dw += intr->def.num_components;
             cands[cand_count++] = (struct pvr_ubo_sh_cand){
                .set = (uint16_t)set,
                .binding = (uint16_t)binding,
@@ -1947,14 +1949,22 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
 
    qsort(cands, cand_count, sizeof(cands[0]), cmp_ubo_sh_cand_pos);
 
-   /* Merge nearby accesses on the same UBO binding into <= 64-dword bursts. */
+   /* On register-heavy hybrid loops the same SH budget also feeds the
+    * constant pool. Don't spend a whole vec4 of it on a gap: bridge only
+    * single-word holes (e.g. padded vec3s) and let the existing burst and
+    * density checks select the runs. Other stages keep their old layout.
+    */
+   const bool tight = !gfx && data->cs.global_shmem && data->cs.local_shmem &&
+                      data->volcanic.loop_pressure &&
+                      data->common.shareds + requested_dw > max_ubo_sh_end;
+   const unsigned gap = tight ? 1U : 4U;
    unsigned merged = 0U;
    for (unsigned i = 0U; i < cand_count; i++) {
       struct pvr_ubo_sh_cand c = cands[i];
       if (merged > 0U &&
           cands[merged - 1U].set == c.set &&
           cands[merged - 1U].binding == c.binding &&
-          c.start_dw <= cands[merged - 1U].end_dw + 4U &&
+          c.start_dw <= cands[merged - 1U].end_dw + gap &&
           MAX2(cands[merged - 1U].end_dw, c.end_dw) -
                 cands[merged - 1U].start_dw <= 64U) {
          cands[merged - 1U].end_dw = MAX2(cands[merged - 1U].end_dw, c.end_dw);
