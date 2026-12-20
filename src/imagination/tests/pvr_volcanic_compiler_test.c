@@ -15765,6 +15765,54 @@ int main(void)
       ralloc_free(b.shader);
    }
 
+   /* A pending read of sl0 forces the first IMAD literal to skip a slot.
+    * The second literal must not overwrite the still-unconsumed first one.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                       pco_ctx_nir_options(volcanic_ctx),
+                                                       "volcanic_fs_imad_literals");
+      pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 2;
+      pco_builder b = volcanic_test_entrypoint(shader);
+      const pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      const pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      const uint32_t mul = 0x130f2187U, add = 0x83514325U;
+      pco_mbyp(&b, r0, pco_ref_imm32(0x12345678U));
+      pco_imadd32(&b, r1, r0, pco_ref_imm32(mul), pco_ref_imm32(add),
+                  pco_ref_null(), .s = true);
+      pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), r1, .end = true);
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                 "fragment IMAD literals encode");
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      uint32_t slots[4] = { 0 };
+      bool saw_mad = false;
+      for (unsigned pos = 0, len; pos < count; pos += len) {
+         len = pco_volcanic_packet_len(words + pos, count - pos);
+         test_check(len && pos + len <= count, "IMAD literals packet length");
+         struct pco_volcanic_ctrl ctrl;
+         struct pco_volcanic_int alu;
+         if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL) &&
+             ctrl.op == PCO_VOLCANIC_CTRL_LIMM) {
+            test_check(ctrl.dst < ARRAY_SIZE(slots), "literal slot in range");
+            slots[ctrl.dst] = ctrl.imm;
+         } else if (pco_volcanic_decode_int(words + pos, len, &alu, NULL) &&
+                    alu.res_fmt == PCO_VOLCANIC_INT_ALU_MAD) {
+            test_check(alu.src1.bank == PCO_VOLCANIC_BANK_SLOT &&
+                       alu.src2.bank == PCO_VOLCANIC_BANK_SLOT &&
+                       alu.src1.index < ARRAY_SIZE(slots) &&
+                       alu.src2.index < ARRAY_SIZE(slots) &&
+                       slots[alu.src1.index] == add && slots[alu.src2.index] == mul,
+                       "IMAD retains distinct addend and multiplier literals");
+            saw_mad = true;
+         }
+      }
+      test_check(saw_mad, "IMAD consumes both literals");
+      ralloc_free(nir.shader);
+   }
+
    /* Regression: CTRL.LIMM must preserve transitive Wait-Fence dependencies across
     * non-CTRL consumers of SLOT registers and rotate sl0..sl3 when live.
     */

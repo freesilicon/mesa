@@ -275,6 +275,24 @@ static void pvr_volcanic_write_image(
       }
    }
 
+   /* DMA atomics use WORD1 directly, unlike the TPU which applies
+    * BASELEVEL to the start of the chain. Rebase only the shader copy.
+    * The address occupies the low bits of WORD1 and the entire allocation
+    * lies in one device heap. Save the delta for static TPU uploads.
+    */
+   if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && iview && dst &&
+       binding->stride >= sizeof(struct pvr_image_descriptor) &&
+       iview->vk.base_mip_level &&
+       (iview->vk.format == VK_FORMAT_R32_UINT ||
+        iview->vk.format == VK_FORMAT_R32_SINT)) {
+      const struct pvr_image *image = pvr_image_view_get_image(iview);
+      const uint32_t offset =
+         image->planes[0].mip_levels[iview->vk.base_mip_level].offset;
+      struct pvr_image_descriptor *desc = (void *)dst;
+      desc->words[1] += offset;
+      desc->meta[PVR_VOLCANIC_STORAGE_MIP_OFFSET] = offset;
+   }
+
    pvr_volcanic_set_storage_pck_info(device, set, binding, elem, pck_info);
 
    uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);

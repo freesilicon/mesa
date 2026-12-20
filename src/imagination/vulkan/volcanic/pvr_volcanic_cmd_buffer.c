@@ -2911,7 +2911,18 @@ static bool pvr_volcanic_upload_static_desc(
 
    const uint32_t dst_dw = sh_base + (uint32_t)(src_off / sizeof(uint32_t));
    const bool words_fit = !check_words_fit || dst_dw < total_sh_dw;
-   const uint8_t *src = (const uint8_t *)set->mapping + src_off;
+   const uint8_t *shader_src = (const uint8_t *)set->mapping + src_off;
+   const uint8_t *src = shader_src;
+   struct pvr_image_descriptor chain;
+   if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+      /* Static (including push) sets upload TPU state from the shader
+       * mapping. Undo the DMA mip bias there, not in shared registers.
+       */
+      memcpy(&chain, shader_src, sizeof(chain));
+      chain.words[1] -= chain.meta[PVR_VOLCANIC_STORAGE_MIP_OFFSET];
+      chain.meta[PVR_VOLCANIC_STORAGE_MIP_OFFSET] = 0;
+      src = (const uint8_t *)&chain;
+   }
 
    switch (binding->type) {
    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
@@ -2969,7 +2980,7 @@ static bool pvr_volcanic_upload_static_desc(
          return false;
       if (words_fit && dst_dw + 8U <= total_sh_dw) {
          sh_buf[dst_dw + 0U] = img_idx;
-         memcpy(sh_buf + dst_dw + 1U, src, 24U);
+         memcpy(sh_buf + dst_dw + 1U, shader_src, 24U);
          if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
              set->storage_pck_info) {
             const uint32_t slot =

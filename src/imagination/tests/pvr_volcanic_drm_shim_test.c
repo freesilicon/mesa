@@ -9696,6 +9696,70 @@ static uint64_t get_compute_usc_shareds(PFN_vkGetDeviceProcAddr p_vkGetDevicePro
    return shareds;
 }
 
+static void check_storage_mip_address(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                      VkDevice device,
+                                      VkDescriptorSet set,
+                                      uint32_t binding)
+{
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkUpdateDescriptorSets);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkUnmapMemory);
+   LOAD_DEV(vkFreeMemory);
+
+   const struct pvr_descriptor_set *drv = pvr_descriptor_set_from_handle(set);
+   const struct pvr_descriptor_set_layout_binding *b = &drv->layout->bindings[binding];
+   const struct pvr_image_descriptor *shader =
+      (const void *)((const uint8_t *)drv->mapping + b->offset);
+   assert(drv->tex_state_mapping && b->tex_state_offset != ~0U);
+   const struct pvr_image_descriptor *tpu =
+      (const void *)((const uint8_t *)drv->tex_state_mapping + b->tex_state_offset);
+
+   for (unsigned volume = 0; volume < 2; volume++) {
+      const VkFormat format = volume ? VK_FORMAT_R32_SINT : VK_FORMAT_R32_UINT;
+      struct transfer_test_image img = make_test_image(
+         p_vkGetDeviceProcAddr, device, format,
+         (VkExtent3D){ 32, 16, volume ? 16 : 1 }, 6, volume ? 1 : 4,
+         VK_IMAGE_USAGE_STORAGE_BIT);
+      const struct pvr_image *image = pvr_image_from_handle(img.image);
+      const unsigned layer = volume ? 0 : 1;
+      /* Rebind mip zero last to catch stale biases. */
+      for (unsigned i = 1; i <= 4; i++) {
+         const unsigned mip = i % 4;
+         const VkImageViewCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = img.image,
+            .viewType = volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+            .format = format,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, layer, volume ? 1 : 2 },
+         };
+         VkDescriptorImageInfo info = { .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+         assert(p_vkCreateImageView(device, &ci, NULL, &info.imageView) == VK_SUCCESS);
+         const VkWriteDescriptorSet write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set, .dstBinding = binding, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &info,
+         };
+         p_vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+         const uint32_t offset = image->planes[0].mip_levels[mip].offset;
+         assert((offset != 0) == (mip != 0));
+         assert(shader->words[1] == tpu->words[1] + offset);
+         assert(shader->meta[PVR_VOLCANIC_STORAGE_MIP_OFFSET] == offset);
+         assert(tpu->meta[PVR_VOLCANIC_STORAGE_MIP_OFFSET] == 0);
+         uint64_t word;
+         memcpy(&word, tpu->meta, sizeof(word));
+         const struct VOLCANIC_TEXSTATE_IMAGE_WORD2 state =
+            pvr_csb_unpack(&word, TEXSTATE_IMAGE_WORD2);
+         assert(state.baselevel == mip);
+         p_vkDestroyImageView(device, info.imageView, NULL);
+      }
+      p_vkUnmapMemory(device, img.memory);
+      p_vkDestroyImage(device, img.image, NULL);
+      p_vkFreeMemory(device, img.memory, NULL);
+   }
+}
+
 static int run_cs_shareds_over_128_and_512(const char *bvnc)
 {
    assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
@@ -10121,6 +10185,7 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
       VkDescriptorSet ds = VK_NULL_HANDLE;
       assert(p_vkAllocateDescriptorSets(device, &ds_ai, &ds) == VK_SUCCESS);
 
+      check_storage_mip_address(p_vkGetDeviceProcAddr, device, ds, 14U);
       const VkDescriptorBufferInfo dbi = { buf, 0U, 256U };
       const VkDescriptorImageInfo dsmp = { .sampler = sampler };
       VkDescriptorImageInfo dii[11];

@@ -2759,6 +2759,7 @@ struct vemit_ctx {
    BITSET_DECLARE(smp_d0_writes, VWF_REG_COUNT);
    uint8_t drc_wait_fence_mask; /* retained for DRC tracking */
    uint8_t next_scratch_slot;  /* sl0..sl3 for LIMM / uniform staging (DXT-48-1536 has 4 SLOT regs) */
+   uint8_t scratch_slot_mask; /* Slots claimed by the current PCO instruction. */
    uint8_t next_scratch_int;   /* i0..i1 for per-lane scratch */
    uint8_t next_scratch_temp;  /* Cycle through four 32-bit scratch TEMPs. */
    unsigned ra_temps;
@@ -4331,11 +4332,25 @@ static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc)
    unsigned count = vc->func_uses_setl ? 3U : 4U;
    uint8_t base = vc->next_scratch_slot++;
    if (vc->shader->stage != MESA_SHADER_COMPUTE) {
+      /* A LIMM does not acquire a read fence until its consumer issues.
+       * Reserve each operand while mapping the others, even if that means
+       * waiting on a previous instruction instead of taking a free slot.
+       */
+      if (vc->scratch_slot_mask == BITFIELD_MASK(count))
+         vc->scratch_slot_mask = 0;
+
+      unsigned pick = count;
       for (unsigned i = 0U; i < count; ++i) {
-         uint8_t s = (base + i) % count;
-         if (vc->slot_ctrl_fence[s] == 0U)
-            return pco_vreg(PCO_VOLCANIC_BANK_SLOT, s);
+         unsigned s = (base + i) % count;
+         if (vc->scratch_slot_mask & BITFIELD_BIT(s))
+            continue;
+         if (pick == count || !vc->slot_ctrl_fence[s])
+            pick = s;
+         if (!vc->slot_ctrl_fence[s])
+            break;
       }
+      vc->scratch_slot_mask |= BITFIELD_BIT(pick);
+      return pco_vreg(PCO_VOLCANIC_BANK_SLOT, pick);
    }
    return pco_vreg(PCO_VOLCANIC_BANK_SLOT, base % count);
 }
@@ -7457,6 +7472,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
    vc->even_temp_scratch = UINT16_MAX;
    vc->mul64_temp_scratch = UINT16_MAX;
    vc->next_scratch_slot = 0;
+   vc->scratch_slot_mask = 0;
    vc->next_scratch_int = 0;
    vc->next_scratch_temp = 0;
 
