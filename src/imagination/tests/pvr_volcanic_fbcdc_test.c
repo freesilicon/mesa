@@ -109,10 +109,42 @@ static void check_packed_load_clip(void)
    assert(pbe.minclip_y == 8 && pbe.maxclip_x == 23);
 }
 
+static void check_packed_clear_clip(void)
+{
+   const VkExtent3D extent = { 32, 16, 1 };
+   struct pvr_volcanic_fbcdc_image fbcdc = {
+      .bound = true,
+      .packed_8x8 = true,
+   };
+   const VkRect2D odd = { { 2, 1 }, { 28, 14 } };
+   const VkRect2D block = { { 8, 0 }, { 16, 16 } };
+   const VkRect2D group = { { 16, 0 }, { 16, 16 } };
+   const VkRect2D full = { { 0, 0 }, { 32, 16 } };
+   const VkRect2D empty = { { 1, 1 }, { 0, 4 } };
+
+   assert(pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, odd));
+   assert(pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, block));
+   assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, group));
+   assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, full));
+   assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, empty));
+
+   /* A trailing partial group ends at the view, not its padded size. */
+   const VkExtent3D npot = { 24, 32, 1 };
+   const VkRect2D edge = { { 16, 0 }, { 8, 16 } };
+   assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, npot, edge));
+
+   fbcdc.bound = false;
+   assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, odd));
+   fbcdc.bound = true;
+   fbcdc.packed_8x8 = false;
+   assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, odd));
+}
+
 int main(void)
 {
    check_ufloat_readback_nan();
    check_packed_load_clip();
+   check_packed_clear_clip();
 
    /* 1. encoded_vaddr construction (default 2048 slots & large 32 slots). */
    assert(pvr_volcanic_fbcdc_encode_vaddr(0U, false) ==

@@ -60,6 +60,10 @@ bool pvr_volcanic_fbcdc_tile_dims(uint32_t tile_shape,
                                   uint32_t *tw_out,
                                   uint32_t *th_out,
                                   uint32_t *tslices_out);
+bool pvr_volcanic_fbcdc_needs_clear_draw(
+   const struct pvr_volcanic_fbcdc_image *fbcdc,
+   VkExtent3D extent,
+   VkRect2D area);
 void pvr_volcanic_fbcdc_adjust_pbe_clip(
    const struct pvr_volcanic_fbcdc_image *fbcdc,
    VkExtent3D extent,

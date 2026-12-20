@@ -191,6 +191,26 @@ bool pvr_volcanic_fbcdc_tile_dims(uint32_t tile_shape,
    return true;
 }
 
+/* Packed stores must not split a 2x2 group of 8x8 blocks. */
+#define PACKED_GROUP_MASK (16U - 1U)
+
+bool pvr_volcanic_fbcdc_needs_clear_draw(
+   const struct pvr_volcanic_fbcdc_image *fbcdc,
+   VkExtent3D extent,
+   VkRect2D area)
+{
+   if (!fbcdc->bound || !fbcdc->packed_8x8 || !area.extent.width ||
+       !area.extent.height)
+      return false;
+
+   /* A clear at the view edge has no border to preserve on that side. */
+   const uint32_t x1 = area.offset.x + area.extent.width;
+   const uint32_t y1 = area.offset.y + area.extent.height;
+   return ((area.offset.x | area.offset.y) & PACKED_GROUP_MASK) ||
+          (x1 < extent.width && (x1 & PACKED_GROUP_MASK)) ||
+          (y1 < extent.height && (y1 & PACKED_GROUP_MASK));
+}
+
 void pvr_volcanic_fbcdc_adjust_pbe_clip(
    const struct pvr_volcanic_fbcdc_image *fbcdc,
    VkExtent3D extent,
@@ -205,7 +225,7 @@ void pvr_volcanic_fbcdc_adjust_pbe_clip(
     * and draws are scissored to renderArea, so widen only the PBE store.
     * The upper clip coordinates are inclusive.
     */
-   const uint32_t mask = 16U - 1U;
+   const uint32_t mask = PACKED_GROUP_MASK;
    pbe->minclip_x &= ~mask;
    pbe->minclip_y &= ~mask;
    pbe->maxclip_x = MIN2(pbe->maxclip_x | mask, extent.width - 1U);

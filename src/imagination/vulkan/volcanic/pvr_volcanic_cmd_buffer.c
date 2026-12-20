@@ -10040,9 +10040,29 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    return clear;
 }
 
-static void clear_partial_ds(struct pvr_volcanic_cmd_buffer *cmd,
-                             struct pvr_volcanic_sub_cmd *sub,
-                             VkImageAspectFlags aspects);
+static VkImageAspectFlags
+setup_partial_color_clear(struct pvr_volcanic_sub_cmd *sub,
+                          const struct pvr_image_view *view)
+{
+   /* clear_view supports RT0 only. Switch BGND to LOAD before setting up
+    * the PBE and issue the clear draw just once, not on a PBE rebuild.
+    */
+   if (!view || !(sub->color_clear_mask & BITFIELD_BIT(0)))
+      return 0;
+
+   const struct pvr_image *img = pvr_image_view_get_image(view);
+   if (!pvr_volcanic_fbcdc_needs_clear_draw(&img->fbcdc, view->vk.extent,
+                                             sub->render_area))
+      return 0;
+
+   sub->color_clear_mask &= ~BITFIELD_BIT(0);
+   sub->color_load_mask |= BITFIELD_BIT(0);
+   return VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+static void clear_partial_attachments(struct pvr_volcanic_cmd_buffer *cmd,
+                                      struct pvr_volcanic_sub_cmd *sub,
+                                      VkImageAspectFlags aspects);
 
 static void
 pvr_volcanic_finalize_sub_cmd_zls(const struct pvr_device *device,
@@ -10257,7 +10277,8 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
    if (sub->depth_store || sub->stencil_store)
       pvr_volcanic_sub_cmd_mark_external_write(sub, ds_view);
    cmd->ds_view = ds_view;
-   const VkImageAspectFlags clear = pvr_volcanic_setup_sub_cmd_zls(sub, ds_view);
+   VkImageAspectFlags clear = pvr_volcanic_setup_sub_cmd_zls(sub, ds_view);
+   clear |= setup_partial_color_clear(sub, color_views[0]);
    struct pvr_rt_dataset *rt = fb->rt_dataset;
    if (rt && rt->samples == sub->samples) {
       p_atomic_inc(&rt->ref_count);
@@ -10274,7 +10295,7 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
    pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, rt, color_views,
                                           fb->width, fb->height);
    if (clear)
-      clear_partial_ds(cmd, sub, clear);
+      clear_partial_attachments(cmd, sub, clear);
    activate_clear_layers(cmd, sub);
 }
 
@@ -10571,8 +10592,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       cmd_buffer->dyn_depth_store = sub_cmd->depth_store;
       cmd_buffer->dyn_stencil_store = sub_cmd->stencil_store;
       cmd_buffer->ds_view = ds_iview;
-      const VkImageAspectFlags clear =
-         pvr_volcanic_setup_sub_cmd_zls(sub_cmd, ds_iview);
+      VkImageAspectFlags clear = pvr_volcanic_setup_sub_cmd_zls(sub_cmd, ds_iview);
 
       const struct pvr_image_view *color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS] = { NULL };
       const struct pvr_image_view *first_color_iview = NULL;
@@ -10586,6 +10606,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                first_color_iview = iv;
          }
       }
+      clear |= setup_partial_color_clear(sub_cmd, color_views[0]);
       uint32_t w = pRenderingInfo->renderArea.extent.width;
       uint32_t h = pRenderingInfo->renderArea.extent.height;
       if (first_color_iview) {
@@ -10623,7 +10644,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                              w,
                                              h);
       if (clear)
-         clear_partial_ds(cmd_buffer, sub_cmd, clear);
+         clear_partial_attachments(cmd_buffer, sub_cmd, clear);
       activate_clear_layers(cmd_buffer, sub_cmd);
    }
 }
@@ -13207,16 +13228,28 @@ static void clear_view(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    }
 }
 
-static void clear_partial_ds(struct pvr_volcanic_cmd_buffer *cmd,
-                             struct pvr_volcanic_sub_cmd *sub,
-                             VkImageAspectFlags aspects)
+static void clear_partial_attachments(struct pvr_volcanic_cmd_buffer *cmd,
+                                      struct pvr_volcanic_sub_cmd *sub,
+                                      VkImageAspectFlags aspects)
 {
-   const VkClearAttachment attachment = {
-      .aspectMask = aspects,
-      .clearValue.depthStencil = sub->ds_clear_value,
-   };
+   VkClearAttachment attachments[2];
+   unsigned count = 0;
+   if (aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
+      attachments[count++] = (VkClearAttachment){
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .colorAttachment = 0,
+         .clearValue = sub->clear_values[0],
+      };
+      aspects &= ~VK_IMAGE_ASPECT_COLOR_BIT;
+   }
+   if (aspects) {
+      attachments[count++] = (VkClearAttachment){
+         .aspectMask = aspects,
+         .clearValue.depthStencil = sub->ds_clear_value,
+      };
+   }
    const VkClearRect rect = { .rect = sub->render_area, .layerCount = 1 };
-   clear_view(cmd, sub, 1, &attachment, 1, &rect, false);
+   clear_view(cmd, sub, count, attachments, 1, &rect, false);
 }
 
 /* Processing empty tiles does not activate untouched array layers. Bin a
