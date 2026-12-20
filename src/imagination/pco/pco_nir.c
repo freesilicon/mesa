@@ -2469,11 +2469,19 @@ volcanic_fold_ticket(nir_function_impl *impl, nir_intrinsic_instr *ticket)
    nir_alu_instr *test = nir_src_as_alu(take->condition);
    nir_alu_instr *zero = nir_src_as_alu(init->condition);
    uint64_t count, lane;
-   if (!test || test->op != nir_op_ult || !zero || zero->op != nir_op_ieq ||
-       !nir_alu_src_comp_get_uint(test->src[1], 0, &count) || !count || count > 256 ||
+   if (!test || !zero || zero->op != nir_op_ieq ||
        !nir_alu_src_comp_get_uint(zero->src[1], 0, &lane) || lane ||
        zero->src[0].src.ssa != test->src[0].src.ssa)
       return false;
+
+   /* The one-lane prefix canonicalizes to the initializer's predicate. */
+   if (test == zero) {
+      count = 1;
+   } else if (test->op != nir_op_ult ||
+              !nir_alu_src_comp_get_uint(test->src[1], 0, &count) ||
+              !count || count > 256) {
+      return false;
+   }
    nir_intrinsic_instr *id = nir_src_as_intrinsic(test->src[0].src);
    if (!id || id->intrinsic != nir_intrinsic_load_local_invocation_index)
       return false;
@@ -2535,10 +2543,12 @@ volcanic_combine_tickets(nir_shader *nir, struct util_dynarray *tickets)
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    /* Avoid growing already register-heavy loops. Counting SSA definitions
     * is a pressure heuristic, not an estimate of physical occupancy.
+    * Small ticket loops benefited at 16 live-ins; by 43, the extra
+    * instructions and scratch no longer paid for the saved reservations.
     */
    nir_metadata_require(impl, nir_metadata_live_defs);
    nir_foreach_block (block, impl) {
-      if (u_sparse_bitset_count(&block->live_in) > 64)
+      if (u_sparse_bitset_count(&block->live_in) > 32)
          return;
    }
 

@@ -4162,7 +4162,7 @@ static void test_volcanic_two_slot_reductions(pco_ctx *ctx)
 
 static void test_volcanic_two_slot_tickets(pco_ctx *ctx)
 {
-   enum { PREFIX, MIXED, OBSERVED, HOLES, EXACT_FIT, OVER, VOLATILE_ADD, STEP_TWO };
+   enum { PREFIX, ONE, MIXED, OBSERVED, HOLES, EXACT_FIT, OVER, VOLATILE_ADD, STEP_TWO };
    for (unsigned mode = PREFIX; mode <= STEP_TWO; mode++) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "two_slot_tickets");
@@ -4200,7 +4200,7 @@ static void test_volcanic_two_slot_tickets(pco_ctx *ctx)
       }
       bool holes = mode == HOLES || mode == EXACT_FIT || mode == OVER;
       nir_def *active = holes ? nir_ine_imm(&b, nir_iand_imm(&b, id, 3), 1)
-                              : nir_ult_imm(&b, id, 129);
+                              : nir_ult_imm(&b, id, mode == ONE ? 1 : 129);
       nir_push_if(&b, active);
       nir_def *ticket = nir_deref_atomic(
          &b, 32, &nir_build_deref_var(&b, counter)->def,
@@ -4227,7 +4227,7 @@ static void test_volcanic_two_slot_tickets(pco_ctx *ctx)
       struct volcanic_cs_shmem_scan scan = scan_volcanic_cs_shmem_binary(
          pco_shader_binary_data(shader), pco_shader_binary_size(shader) / 4);
       assert(data.cs.local_shmem && scan.cs_ldmov && scan.cs_stmov);
-      if (mode == PREFIX || mode == MIXED) {
+      if (mode == PREFIX || mode == ONE || mode == MIXED) {
          assert(!data.cs.global_shmem && !scan.dma_atom && !scan.dma_idf);
          assert(scan.ap_barrier == (lo ? 4 : 2));
       } else {
