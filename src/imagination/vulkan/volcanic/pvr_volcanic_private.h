@@ -1164,6 +1164,13 @@ struct pvr_volcanic_cmd_draw_caches {
 
 #define PVR_VOLCANIC_MAX_DOUTD_BURSTS 32U
 
+struct pvr_volcanic_eot_cache {
+   uint32_t state_words[3];
+   uint32_t usc_words[11]; /* Three LIMMs, WOP, EMITPIX and END. */
+   uint32_t usc_dwords; /* Zero invalidates the PDS offset. */
+   uint32_t pds_data_offset;
+};
+
 struct pvr_volcanic_cmd_buffer {
    struct vk_command_buffer vk;
    struct pvr_device *device;
@@ -1196,6 +1203,7 @@ struct pvr_volcanic_cmd_buffer {
    /* Immutable shared-load PDS code for up to 32 DOUTD packets. */
    uint32_t shared_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
    uint32_t gfx_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
+   struct pvr_volcanic_eot_cache last_eot;
    struct pvr_volcanic_dce_indexed_draw_data last_indexed_draw;
    pvr_dev_addr_t last_indexed_draw_addr;
    const struct pvr_volcanic_pipeline *last_recorded_gfx_pipeline;

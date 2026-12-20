@@ -1194,6 +1194,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    memset(cmd_buffer->gfx_load_code_offsets,
           0,
           sizeof(cmd_buffer->gfx_load_code_offsets));
+   cmd_buffer->last_eot.usc_dwords = 0U;
    cmd_buffer->last_indexed_draw_addr = PVR_DEV_ADDR_INVALID;
    cmd_buffer->last_recorded_gfx_pipeline = NULL;
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->attachments);
@@ -6350,6 +6351,63 @@ static uint32_t pvr_volcanic_build_eot_usc_path_a(
    return n;
 }
 
+static bool pvr_volcanic_setup_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                   struct pvr_volcanic_sub_cmd *sub_cmd,
+                                   const struct pvr_volcanic_eot_rt *rts,
+                                   uint32_t rt_count,
+                                   uint32_t tile_buffer_regs)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   struct pvr_volcanic_eot_cache *cache = &cmd_buffer->last_eot;
+
+   /* For a single on-chip emit without layer arithmetic, only the three
+    * PBE immediates vary. There are no temps and the PDS data just points
+    * at the USC program. Both uploads live until command buffer reset.
+    */
+   const bool cacheable = rt_count == 1U && !rts[0].in_tile_buffer &&
+                          !rts[0].layer_stride && device->volcanic.cache_env_opts &&
+                          !device->volcanic.g4a2_bisect;
+   if (cacheable && cache->usc_dwords &&
+       memcmp(cache->state_words, rts[0].state_words, sizeof(cache->state_words)) == 0) {
+      sub_cmd->eot_usc_dwords = cache->usc_dwords;
+      memcpy(sub_cmd->eot_usc_words, cache->usc_words, PVR_DW_TO_BYTES(cache->usc_dwords));
+      sub_cmd->eot_pds_data_offset = cache->pds_data_offset;
+      return true;
+   }
+
+   uint32_t temps = 0U;
+   sub_cmd->eot_usc_dwords = pvr_volcanic_build_eot_usc_path_a(
+      device, rts, rt_count, tile_buffer_regs, sub_cmd->samples, &temps,
+      sub_cmd->eot_usc_words);
+   if (!sub_cmd->eot_usc_dwords) {
+      cmd_buffer->status = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+
+   pvr_dev_addr_t usc_addr;
+   if (!pvr_volcanic_cmd_get_cached_usc(cmd_buffer, sub_cmd->eot_usc_words,
+                                        sub_cmd->eot_usc_dwords, &usc_addr))
+      return false;
+
+   const pvr_dev_addr_t exec_off =
+      PVR_DEV_ADDR(usc_addr.addr - device->heaps.usc_heap->base_addr.addr);
+   struct pvr_volcanic_compute_pds_prog pds = { 0 };
+   pvr_volcanic_emit_eot_pds(&device->pdevice->dev_info, exec_off, temps, &pds);
+   if (!pvr_volcanic_cmd_upload_pds(cmd_buffer, pds.data, pds.data_size_dw,
+                                     NULL, 0U, &sub_cmd->eot_pds_data_offset, NULL))
+      return false;
+
+   if (cacheable && sub_cmd->eot_usc_dwords <= ARRAY_SIZE(cache->usc_words)) {
+      memcpy(cache->state_words, rts[0].state_words, sizeof(cache->state_words));
+      memcpy(cache->usc_words, sub_cmd->eot_usc_words,
+             PVR_DW_TO_BYTES(sub_cmd->eot_usc_dwords));
+      cache->pds_data_offset = sub_cmd->eot_pds_data_offset;
+      cache->usc_dwords = sub_cmd->eot_usc_dwords;
+   }
+
+   return true;
+}
+
 static uint32_t
 pvr_volcanic_build_bgnd_load_usc(unsigned bytes,
                                  enum pvr_pbe_accum_format accum_fmt,
@@ -7163,40 +7221,9 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       memcpy(eot_rts, ordered, ord_count * sizeof(ordered[0]));
    }
 
-   /* Upload per-pass EOT Path A USC (inline CTRL.LIMM sl0..sl2 + CTRL.WOP +
-    * ISA_PSB_WR EMITPIX[.FREEP] + CTRL.END fw=1, or fw=0 when
-    * PVR_VOLCANIC_G4A2_BISECT=eot_end_fw0) and 3-dw DOUTU-only EOT
-    * PDS data paired with static DRM_PVR_STATIC_DATA_AREA_EOT (0xF4001002).
-    */
-   uint32_t eot_temps = 0U;
-   sub_cmd->eot_usc_dwords = pvr_volcanic_build_eot_usc_path_a(
-      cmd_buffer->device, eot_rts, eot_rt_count, mrt.tile_buffer_regs,
-      sub_cmd->samples, &eot_temps, sub_cmd->eot_usc_words);
-   if (sub_cmd->eot_usc_dwords == 0U) {
-      cmd_buffer->status = vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!pvr_volcanic_setup_eot(cmd_buffer, sub_cmd, eot_rts, eot_rt_count,
+                               mrt.tile_buffer_regs))
       return;
-   }
-   pvr_dev_addr_t eot_usc_addr = PVR_DEV_ADDR_INVALID;
-   if (pvr_volcanic_cmd_get_cached_usc(cmd_buffer,
-                                       sub_cmd->eot_usc_words,
-                                       sub_cmd->eot_usc_dwords,
-                                       &eot_usc_addr)) {
-      const pvr_dev_addr_t eot_exec_off = PVR_DEV_ADDR(
-         eot_usc_addr.addr - device->heaps.usc_heap->base_addr.addr);
-      struct pvr_volcanic_compute_pds_prog eot_pds = { 0 };
-      pvr_volcanic_emit_eot_pds(&device->pdevice->dev_info,
-                                eot_exec_off,
-                                eot_temps,
-                                &eot_pds);
-
-      pvr_volcanic_cmd_upload_pds(cmd_buffer,
-                                  eot_pds.data,
-                                  eot_pds.data_size_dw,
-                                  NULL,
-                                  0U,
-                                  &sub_cmd->eot_pds_data_offset,
-                                  NULL);
-   }
 
    /* Upload BGND Clear/Load USC + combined 36B PDS blob. */
    memset(sub_cmd->pds_bgnd, 0, sizeof(sub_cmd->pds_bgnd));
