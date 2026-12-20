@@ -797,6 +797,84 @@ check_dxvk_device_and_xfb_streams(
    dxvk_vkDestroyDevice(dxvk_dev, NULL);
 }
 
+static const void *descriptor_pool_bytes(const struct pvr_descriptor_set *set)
+{
+   const struct pvr_descriptor_pool *pool = set->pool;
+   const uint64_t off = set->dev_addr.addr - pool->pvr_bo->dev_addr.addr;
+
+   return (const uint8_t *)pool->mapping + off;
+}
+
+/* A small set may be uploaded to shared registers in one pipeline and
+ * dynamically indexed from device memory in another. Exercise both views,
+ * including copies between a small set and a memory-only layout.
+ */
+static void check_descriptor_backing(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                     VkDevice device, VkBuffer buffer)
+{
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkCreateDescriptorPool);
+   LOAD_DEV(vkAllocateDescriptorSets);
+   LOAD_DEV(vkUpdateDescriptorSets);
+   LOAD_DEV(vkDestroyDescriptorPool);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+
+   const VkDescriptorType type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+   const VkDescriptorPoolSize sizes[] = {
+      { type, 66 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1 },
+   };
+   const VkDescriptorPoolCreateInfo pool_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 2, .poolSizeCount = ARRAY_SIZE(sizes), .pPoolSizes = sizes,
+   };
+   VkDescriptorPool pool;
+   assert(p_vkCreateDescriptorPool(device, &pool_info, NULL, &pool) == VK_SUCCESS);
+   VkDescriptorSetLayout layouts[2];
+   for (unsigned i = 0; i < 2; i++) {
+      const VkDescriptorSetLayoutBinding bindings[] = {
+         { 0, type, i ? 64 : 2, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      };
+      const VkDescriptorSetLayoutCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = i ? 1 : 2, .pBindings = bindings,
+      };
+      assert(p_vkCreateDescriptorSetLayout(device, &info, NULL, &layouts[i]) == VK_SUCCESS);
+   }
+   const VkDescriptorSetAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool, .descriptorSetCount = 2, .pSetLayouts = layouts,
+   };
+   VkDescriptorSet sets[2];
+   assert(p_vkAllocateDescriptorSets(device, &alloc, sets) == VK_SUCCESS);
+   const struct pvr_descriptor_set *small = pvr_descriptor_set_from_handle(sets[0]);
+   const struct pvr_descriptor_set *large = pvr_descriptor_set_from_handle(sets[1]);
+   assert(!small->layout->in_memory && small->mapping != descriptor_pool_bytes(small));
+   assert(large->layout->in_memory && large->mapping == descriptor_pool_bytes(large));
+   const VkDescriptorBufferInfo info[] = { { buffer, 0, 64 }, { buffer, 256, 128 } };
+   const VkWriteDescriptorSet writes[] = {
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[0],
+        .descriptorCount = 1, .descriptorType = type, .pBufferInfo = &info[0] },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[0],
+        .dstBinding = 1, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, .pBufferInfo = &info[1] },
+   };
+   const VkCopyDescriptorSet copies[] = {
+      { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = sets[0],
+        .dstSet = sets[1], .dstArrayElement = 31, .descriptorCount = 1 },
+      { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = sets[1],
+        .srcArrayElement = 31, .dstSet = sets[0], .dstArrayElement = 1, .descriptorCount = 1 },
+   };
+   p_vkUpdateDescriptorSets(device, ARRAY_SIZE(writes), writes, ARRAY_SIZE(copies), copies);
+   const struct pvr_buffer_descriptor *desc = small->mapping;
+   assert(desc[0].size == 64 && !memcmp(desc, desc + 1, sizeof(*desc)));
+   assert(small->dynamic_buffers[0].size == 128);
+   assert(!memcmp(desc, descriptor_pool_bytes(small), small->size));
+   p_vkDestroyDescriptorPool(device, pool, NULL);
+   for (unsigned i = 0; i < 2; i++)
+      p_vkDestroyDescriptorSetLayout(device, layouts[i], NULL);
+}
+
 static void check_descriptor_templates(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
                                        VkDevice device, VkBuffer buffer)
 {
@@ -864,6 +942,11 @@ static void check_descriptor_templates(PFN_vkGetDeviceProcAddr p_vkGetDeviceProc
    uint8_t *storage = driver_set->mapping;
    memset(storage, 0x55, driver_set->size);
    p_vkUpdateDescriptorSetWithTemplate(device, set, templ, &data);
+   const uint8_t *pool_bytes = descriptor_pool_bytes(driver_set);
+   const unsigned inline_off = driver_set->layout->bindings[2].offset;
+   assert(!memcmp(storage, pool_bytes, inline_off));
+   assert(!memcmp(pool_bytes + inline_off + 4, data.bytes, sizeof(data.bytes)));
+   assert(pool_bytes[inline_off] == 0 && pool_bytes[inline_off + 8] == 0);
    for (unsigned i = 0; i < 2; i++) {
       struct pvr_buffer_view *view = (void *)(uintptr_t)data.views[i];
       struct VOLCANIC_TEXSTATE_IMAGE_WORD0 w0 = pvr_csb_unpack(&view->image_state.words[0], TEXSTATE_IMAGE_WORD0);
@@ -1226,6 +1309,7 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    VkDescriptorSet set;
    assert(p_vkAllocateDescriptorSets(device, &alloc, &set) == VK_SUCCESS);
    const struct pvr_descriptor_set *drv = pvr_descriptor_set_from_handle(set);
+   assert(!memcmp(drv->mapping, descriptor_pool_bytes(drv), drv->size));
 
    /* Change the view without changing the sampler. The immutable destination
     * must reselect its own border on copy, including the switch back to RGBA.
@@ -1243,6 +1327,7 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
          .srcSet = set, .dstSet = set, .dstBinding = 1, .descriptorCount = 1,
       };
       p_vkUpdateDescriptorSets(device, 1, &write, 1, &copy);
+      assert(!memcmp(drv->mapping, descriptor_pool_bytes(drv), drv->size));
       const unsigned expected = i ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
                                   : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
       for (unsigned b = 0; b < 2; b++) {
@@ -7129,6 +7214,7 @@ static int run_shim_test_cache(enum fence_mode mode,
    res = p_vkCreatePipelineLayout(device, &pl_ci, NULL, &playout);
    assert(res == VK_SUCCESS);
 
+   check_descriptor_backing(p_vkGetDeviceProcAddr, device, buf);
    check_descriptor_templates(p_vkGetDeviceProcAddr, device, buf);
 
    /* Compute shader module + compute pipeline (128-wide local_size_x). */

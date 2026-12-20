@@ -92,7 +92,8 @@ struct pvr_descriptor_set {
 
    unsigned size; /** Descriptor set size. */
    pvr_dev_addr_t dev_addr; /** Descriptor set device address. */
-   void *mapping; /** Descriptor set CPU mapping. */
+   void *mapping; /** Descriptor bytes used by the CPU. */
+   void *pool_mapping; /** GPU backing when mapping is a separate host copy. */
    uint32_t update_gen; /** Monotonic generation bumped on descriptor writes. */
 
    /* Volcanic persistent texture_state_heap slice for bindless/UAB sets. */

@@ -453,18 +453,24 @@ pvr_descriptor_set_create(struct pvr_device *device,
                           struct pvr_descriptor_set **const descriptor_set_out)
 {
    struct pvr_descriptor_set *set;
-   unsigned set_alloc_size;
+   const enum pvr_device_arch arch = device->pdevice->dev_info.ident.arch;
+   const size_t set_alloc_size =
+      sizeof(*set) + layout->dynamic_buffer_count * sizeof(*set->dynamic_buffers);
+
+   /* Volcanic reads small static descriptors repeatedly while assembling
+    * shared registers. Keep those bytes in ordinary host memory rather than
+    * reading the pool BO on every cache miss. In-memory layouts (including
+    * variable counts and update-after-bind) keep just the pool mapping.
+    */
+   const size_t host_size =
+      arch == PVR_DEVICE_ARCH_VOLCANIC && !layout->in_memory ? layout->size : 0;
    VkResult result;
 
    *descriptor_set_out = NULL;
 
-   set_alloc_size = sizeof(*set);
-   set_alloc_size +=
-      layout->dynamic_buffer_count * sizeof(*set->dynamic_buffers);
-
    set = vk_object_zalloc(&device->vk,
                           &pool->alloc,
-                          set_alloc_size,
+                          set_alloc_size + host_size,
                           VK_OBJECT_TYPE_DESCRIPTOR_SET);
    if (!set)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -491,9 +497,13 @@ pvr_descriptor_set_create(struct pvr_device *device,
       /* Zero descriptor storage so partially-bound sets never expose stale
        * descriptors from previously freed pool slots. */
       memset(set->mapping, 0, set->size);
+      if (host_size) {
+         assert(host_size == set->size);
+         set->pool_mapping = set->mapping;
+         set->mapping = (uint8_t *)set + set_alloc_size;
+      }
    }
 
-   const enum pvr_device_arch arch = device->pdevice->dev_info.ident.arch;
    if (arch == PVR_DEVICE_ARCH_VOLCANIC &&
        !(layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) &&
        set->tex_state_size > 0U && device->heaps.texture_state_heap) {
