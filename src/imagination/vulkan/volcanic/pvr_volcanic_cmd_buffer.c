@@ -2551,8 +2551,8 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    struct pvr_volcanic_sub_cmd *sub_cmd = cmd_buffer->current_sub_cmd;
 
    if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE && pDependencyInfo) {
-      /* Remember the dependency until CmdCopyImage, even if another
-       * dispatch consumes the in-stream fence first.
+      /* Remember the dependency until the next copy into an image, even
+       * if another dispatch consumes the in-stream fence first.
        */
       if (sub_cmd->dispatch_count && !sub_cmd->copy_to_copy_barrier &&
           PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
@@ -5313,6 +5313,20 @@ void PVR_PER_ARCH(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
    pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst_buf->vma);
 }
 
+/* On CSF5 an in-stream CDM fence can leave a subregion copy mixed with
+ * stale upload data, including when a second upload overwrites the first.
+ * Split at the dependent command, not at each barrier or for each region.
+ */
+static VkResult begin_image_copy(struct pvr_volcanic_cmd_buffer *cmd_buffer)
+{
+   const struct pvr_volcanic_sub_cmd *sub = cmd_buffer->current_sub_cmd;
+
+   if (sub && sub->type == PVR_SUB_CMD_TYPE_COMPUTE && sub->copy_to_copy_barrier)
+      return pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
+
+   return VK_SUCCESS;
+}
+
 static void pvr_volcanic_cmd_copy_buffer_image(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    VkBuffer bufferHandle,
@@ -5322,6 +5336,9 @@ static void pvr_volcanic_cmd_copy_buffer_image(
    bool to_image)
 {
    if (regionCount == 0U || !pRegions)
+      return;
+
+   if (to_image && begin_image_copy(cmd_buffer) != VK_SUCCESS)
       return;
 
    VK_FROM_HANDLE(pvr_buffer, buf, bufferHandle);
@@ -5539,14 +5556,7 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_image, dst_img, pCopyImageInfo->dstImage);
    struct pvr_device *device = cmd_buffer->device;
 
-   /* On CSF5 a CDM fence can leave a subregion copy mixed with stale
-    * upload data. Start a fresh kick for the dependent image copy, not
-    * for every transfer barrier or for each region in the command.
-    */
-   const struct pvr_volcanic_sub_cmd *sub = cmd_buffer->current_sub_cmd;
-   if (sub && sub->type == PVR_SUB_CMD_TYPE_COMPUTE &&
-       sub->copy_to_copy_barrier &&
-       pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS)
+   if (begin_image_copy(cmd_buffer) != VK_SUCCESS)
       return;
 
    const bool gpu_base_ok =
