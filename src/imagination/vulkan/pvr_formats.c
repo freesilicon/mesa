@@ -918,6 +918,13 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
     *    present and VkExternalImageFormatProperties will be ignored.
     */
    if (external_info && external_info->handleType != 0) {
+      /* External writes cannot update a private decoded sampling plane. */
+      if (pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+          pvr_vk_format_is_bptc(pImageFormatInfo->format)) {
+         pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){ 0 };
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      }
+
       switch (external_info->handleType) {
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:

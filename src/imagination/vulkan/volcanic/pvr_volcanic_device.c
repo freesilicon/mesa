@@ -1202,6 +1202,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->volcanic_rt_cache.mtx, mtx_plain);
    device->volcanic_rt_cache.count = 0U;
    list_inithead(&device->render_states);
+   list_inithead(&device->volcanic.bptc_aliases);
 
    result = pvr_volcanic_queues_create(device, pCreateInfo);
    if (result != VK_SUCCESS)

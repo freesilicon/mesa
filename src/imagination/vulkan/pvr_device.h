@@ -173,6 +173,7 @@ struct pvr_device {
          size_t bytes;
       } mem_cache;
       struct pvr_volcanic_fbcdc_table *fbcdc_table;
+      struct list_head bptc_aliases; /* Protected by rs_mtx. */
       struct pvr_pds_upload sh_dma_pds_code;
       struct pvr_pds_upload fs_nop_pds;
       uint32_t fs_nop_pds_blob[9];

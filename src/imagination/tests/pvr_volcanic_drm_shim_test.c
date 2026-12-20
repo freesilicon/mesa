@@ -2178,6 +2178,18 @@ unpack_image_word2(const struct pvr_image_view *view)
    return pvr_csb_unpack(&word, TEXSTATE_IMAGE_WORD2);
 }
 
+static VkResult
+fail_shadow_alloc(struct pvr_winsys *ws,
+                  uint64_t size,
+                  uint64_t alignment,
+                  enum pvr_winsys_bo_type type,
+                  uint32_t flags,
+                  struct pvr_winsys_bo **bo_out)
+{
+   assert(flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS);
+   return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
 static void
 check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
                            VkDevice device,
@@ -2225,7 +2237,7 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
 
    const VkImageCreateInfo ci = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-      .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+      .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_ALIAS_BIT,
       .imageType = VK_IMAGE_TYPE_2D,
       .format = VK_FORMAT_BC7_UNORM_BLOCK,
       .extent = { 6, 6, 1 },
@@ -2244,8 +2256,8 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    const struct pvr_image *pvr_src = pvr_image_from_handle(src_img);
    const struct pvr_image *pvr_dst = pvr_image_from_handle(dst_img);
    assert(pvr_src->has_bptc_shadow && pvr_dst->has_bptc_shadow);
-   assert(pvr_src->total_size >=
-          pvr_src->bptc_shadow_plane.offset + pvr_src->bptc_shadow_plane.size);
+   assert(!pvr_src->bptc_shadow_bo && !pvr_dst->bptc_shadow_bo);
+   assert(pvr_src->total_size == pvr_src->planes[0].size);
 
    VkMemoryRequirements ireq = { 0 };
    p_vkGetImageMemoryRequirements(device, src_img, &ireq);
@@ -2258,8 +2270,30 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    };
    assert(p_vkAllocateMemory(device, &mai, NULL, &src_mem) == VK_SUCCESS);
    assert(p_vkAllocateMemory(device, &mai, NULL, &dst_mem) == VK_SUCCESS);
+   VkImage alias;
+   assert(p_vkCreateImage(device, &ci, NULL, &alias) == VK_SUCCESS);
+   p_vkDestroyImage(device, alias, NULL);
+
+   /* A failed private allocation must unwind the application binding. */
+   assert(p_vkCreateImage(device, &ci, NULL, &alias) == VK_SUCCESS);
+   struct pvr_winsys *ws = pvr_device_from_handle(device)->ws;
+   const struct pvr_winsys_ops *ops = ws->ops;
+   struct pvr_winsys_ops wrapped = *ops;
+   wrapped.buffer_create = fail_shadow_alloc;
+   ws->ops = &wrapped;
+   assert(p_vkBindImageMemory(device, alias, src_mem, 0) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   ws->ops = ops;
+   assert(!pvr_image_from_handle(alias)->vma);
+   assert(!pvr_image_from_handle(alias)->bptc_shadow_bo);
+   p_vkDestroyImage(device, alias, NULL);
+
    assert(p_vkBindImageMemory(device, src_img, src_mem, 0) == VK_SUCCESS);
    assert(p_vkBindImageMemory(device, dst_img, dst_mem, 0) == VK_SUCCESS);
+   assert(pvr_dst->bptc_shadow_bo->bo != pvr_dst->vma->bo);
+   assert(pvr_src->bptc_shadow_bo != pvr_dst->bptc_shadow_bo);
+   assert(p_vkCreateImage(device, &ci, NULL, &alias) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, alias, src_mem, 0) == VK_SUCCESS);
+   assert(pvr_image_from_handle(alias)->bptc_shadow_bo == pvr_src->bptc_shadow_bo);
 
    /* Verify views preserve UNORM vs SRGB while sampling the shadow plane. */
    VkImageView unorm_view = VK_NULL_HANDLE, srgb_view = VK_NULL_HANDLE;
@@ -2283,8 +2317,7 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
       pvr_csb_unpack(&pvr_sv->image_state[0].words[0], TEXSTATE_IMAGE_WORD0);
    struct VOLCANIC_TEXSTATE_IMAGE_WORD1 sw1 =
       pvr_csb_unpack(&pvr_sv->image_state[0].words[1], TEXSTATE_IMAGE_WORD1);
-   uint64_t expected_addr =
-      pvr_dst->dev_addr.addr + pvr_dst->bptc_shadow_plane.offset;
+   uint64_t expected_addr = pvr_dst->bptc_shadow_bo->vma->dev_addr.addr;
    uint64_t got_addr = uw1.texaddr.addr | ((uint64_t)uw1.texaddr_top << 47);
    assert(got_addr == expected_addr);
    assert(uw0.textype == VOLCANIC_TEXSTATE_TEXTYPE_2D);
@@ -2389,10 +2422,9 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    p_vkUnmapMemory(device, memory);
 
    /* Verify shadow decoded RGBA8 in src/dst mip 0 & src mip 1. */
-   void *img_map = NULL;
-   assert(p_vkMapMemory(device, dst_mem, 0, ireq.size, 0, &img_map) == VK_SUCCESS);
    const struct pvr_image_plane *sh = &pvr_dst->bptc_shadow_plane;
-   const uint8_t *mip0_px = (const uint8_t *)img_map + sh->offset + sh->mip_levels[0].offset;
+   const uint8_t *mip0_px = (const uint8_t *)pvr_dst->bptc_shadow_bo->bo->map +
+                            sh->mip_levels[0].offset;
 #define TW2D_IDX(x, y) \
    (((x) & 1U) | (((y) & 1U) << 1) | (((x) & 2U) << 1) | (((y) & 2U) << 2) | \
     (((x) & 4U) << 2) | (((y) & 4U) << 3))
@@ -2400,23 +2432,18 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    assert(memcmp(mip0_px + TW2D_IDX(5, 0) * 4U, ((const uint8_t[]){ 0x02, 0xff, 0x42, 0xff }), 4) == 0);
    assert(memcmp(mip0_px + TW2D_IDX(0, 5) * 4U, ((const uint8_t[]){ 0xfe, 0x80, 0x00, 0xff }), 4) == 0);
    assert(memcmp(mip0_px + TW2D_IDX(5, 5) * 4U, ((const uint8_t[]){ 0x82, 0x41, 0xc3, 0x82 }), 4) == 0);
-   p_vkUnmapMemory(device, dst_mem);
 
-   assert(p_vkMapMemory(device, src_mem, 0, ireq.size, 0, &img_map) == VK_SUCCESS);
    const struct pvr_image_plane *src_sh = &pvr_src->bptc_shadow_plane;
-   const uint8_t *mip1_px = (const uint8_t *)img_map + src_sh->offset + src_sh->mip_levels[1].offset;
+   const uint8_t *mip1_px = (const uint8_t *)pvr_src->bptc_shadow_bo->bo->map +
+                            src_sh->mip_levels[1].offset;
    assert(memcmp(mip1_px + TW2D_IDX(1, 1) * 4U,
                  ((const uint8_t[]){ 0x81, 0x40, 0xc1, 0x80 }), 4) == 0);
 #undef TW2D_IDX
-   p_vkUnmapMemory(device, src_mem);
 
-   assert(p_vkMapMemory(device, bc6_mem, 0, bc6_req.size, 0, &img_map) == VK_SUCCESS);
    const struct pvr_image *pvr_bc6 = pvr_image_from_handle(bc6_img);
-   const uint16_t *bc6_px =
-      (const uint16_t *)((const uint8_t *)img_map + pvr_bc6->bptc_shadow_plane.offset);
+   const uint16_t *bc6_px = pvr_bc6->bptc_shadow_bo->bo->map;
    assert(bc6_px[3] == 0x3c00U); /* alpha == 1.0h */
    assert(bc6_px[0] > 0x3800U && bc6_px[1] > 0x3400U && bc6_px[2] > 0x3800U);
-   p_vkUnmapMemory(device, bc6_mem);
 
    p_vkFreeCommandBuffers(device, pool, 1, &cmd);
    p_vkDestroyImageView(device, srgb_view, NULL);
@@ -2425,6 +2452,8 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    p_vkFreeMemory(device, bc6_mem, NULL);
    p_vkDestroyImage(device, dst_img, NULL);
    p_vkDestroyImage(device, src_img, NULL);
+   assert(pvr_image_from_handle(alias)->bptc_shadow_bo->ref_count == 1);
+   p_vkDestroyImage(device, alias, NULL);
    p_vkFreeMemory(device, dst_mem, NULL);
    p_vkFreeMemory(device, src_mem, NULL);
    printf("Verified Volcanic BPTC (BC7 multi-mode/NPOT/mipmap/SRGB-view + BC6H) shadow decode\n");
@@ -2576,14 +2605,14 @@ check_bcn_multi_mip_layouts(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
                sh_w = MAX2(sh_w >> 1, 1U);
                sh_h = MAX2(sh_h >> 1, 1U);
             }
-            assert(pvr_img->total_size >=
-                   pvr_img->bptc_shadow_plane.offset +
-                      pvr_img->bptc_shadow_plane.size);
+            assert(pvr_img->planes[0].offset == 0);
+            assert(pvr_img->bptc_shadow_plane.offset == 0);
+            assert(pvr_img->total_size == pvr_img->planes[0].size);
          }
 
          VkMemoryRequirements req = { 0 };
          p_vkGetImageMemoryRequirements(device, img, &req);
-         assert(req.size >= pvr_img->total_size);
+         assert(req.size == align64(pvr_img->planes[0].size, req.alignment));
          VkDeviceMemory mem = VK_NULL_HANDLE;
          const VkMemoryAllocateInfo mai = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -2624,10 +2653,9 @@ check_bcn_multi_mip_layouts(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
             struct VOLCANIC_TEXSTATE_IMAGE_WORD2 w2 =
                unpack_image_word2(pvr_iv);
 
-            const struct pvr_image_plane *exp_plane =
-               bcn_fmts[fi].bptc ? &pvr_img->bptc_shadow_plane
-                                 : &pvr_img->planes[0];
-            const uint64_t exp_addr = pvr_img->dev_addr.addr + exp_plane->offset;
+            const uint64_t exp_addr = bcn_fmts[fi].bptc
+               ? pvr_img->bptc_shadow_bo->vma->dev_addr.addr
+               : pvr_img->dev_addr.addr + pvr_img->planes[0].offset;
             const uint64_t got_addr =
                w1.texaddr.addr | ((uint64_t)w1.texaddr_top << 47);
 
@@ -2741,8 +2769,7 @@ check_bcn_multi_mip_layouts(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
       assert(p_vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS);
       assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
 
-      void *imap = NULL;
-      assert(p_vkMapMemory(device, mem, 0, req.size, 0, &imap) == VK_SUCCESS);
+      const uint8_t *imap = pvr_bc7_4->bptc_shadow_bo->bo->map;
       const struct pvr_image_plane *sh = &pvr_bc7_4->bptc_shadow_plane;
       for (uint32_t m = 0U; m < 4U; m++) {
          const uint32_t dim = 64U >> m;
@@ -2753,7 +2780,6 @@ check_bcn_multi_mip_layouts(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
          assert(memcmp(mpx + idx0 * 4U, mip_bc7_rgba[m], 4U) == 0);
          assert(memcmp(mpx + idx1 * 4U, mip_bc7_rgba[m], 4U) == 0);
       }
-      p_vkUnmapMemory(device, mem);
       p_vkFreeCommandBuffers(device, pool, 1, &cmd);
       p_vkDestroyImage(device, bc7_4, NULL);
       p_vkFreeMemory(device, mem, NULL);
