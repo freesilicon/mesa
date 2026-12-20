@@ -1073,6 +1073,92 @@ make_test_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    return img;
 }
 
+static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                   VkDevice device,
+                                   VkImageView rgb,
+                                   VkImageView rgba)
+{
+   LOAD_DEV(vkCreateSampler);
+   LOAD_DEV(vkDestroySampler);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreateDescriptorPool);
+   LOAD_DEV(vkDestroyDescriptorPool);
+   LOAD_DEV(vkAllocateDescriptorSets);
+   LOAD_DEV(vkUpdateDescriptorSets);
+
+   const VkSamplerCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+   };
+   VkSampler sampler;
+   assert(p_vkCreateSampler(device, &ci, NULL, &sampler) == VK_SUCCESS);
+   const VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+   const VkDescriptorSetLayoutBinding bindings[] = {
+      { 0, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 1, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, &sampler },
+   };
+   const VkDescriptorSetLayoutCreateInfo layout_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(bindings), .pBindings = bindings,
+   };
+   VkDescriptorSetLayout layout;
+   assert(p_vkCreateDescriptorSetLayout(device, &layout_info, NULL, &layout) == VK_SUCCESS);
+   const VkDescriptorPoolSize size = { type, 2 };
+   const VkDescriptorPoolCreateInfo pool_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size,
+   };
+   VkDescriptorPool pool;
+   assert(p_vkCreateDescriptorPool(device, &pool_info, NULL, &pool) == VK_SUCCESS);
+   const VkDescriptorSetAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &layout,
+   };
+   VkDescriptorSet set;
+   assert(p_vkAllocateDescriptorSets(device, &alloc, &set) == VK_SUCCESS);
+   const struct pvr_descriptor_set *drv = pvr_descriptor_set_from_handle(set);
+
+   /* Change the view without changing the sampler. The immutable destination
+    * must reselect its own border on copy, including the switch back to RGBA.
+    */
+   for (unsigned i = 0; i < 2; i++) {
+      const VkDescriptorImageInfo image = {
+         sampler, i ? rgba : rgb, VK_IMAGE_LAYOUT_GENERAL,
+      };
+      const VkWriteDescriptorSet write = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
+         .descriptorType = type, .descriptorCount = 1, .pImageInfo = &image,
+      };
+      const VkCopyDescriptorSet copy = {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = set, .dstSet = set, .dstBinding = 1, .descriptorCount = 1,
+      };
+      p_vkUpdateDescriptorSets(device, 1, &write, 1, &copy);
+      const unsigned expected = i ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+                                  : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+      for (unsigned b = 0; b < 2; b++) {
+         const struct pvr_descriptor_set_layout_binding *binding =
+            &drv->layout->bindings[b];
+         const struct pvr_combined_image_sampler_descriptor *desc =
+            (const void *)((const uint8_t *)drv->mapping + binding->offset);
+         const struct VOLCANIC_TEXSTATE_SAMPLER_WORD1 word =
+            pvr_csb_unpack(&desc->sampler.words[1], TEXSTATE_SAMPLER_WORD1);
+         assert(word.bordercolor_index == expected);
+         assert(desc->sampler.gather_words[1] == desc->sampler.words[1]);
+         assert(drv->tex_state_mapping && binding->tex_state_offset != ~0U);
+         const uint8_t *tex = (const uint8_t *)drv->tex_state_mapping +
+                              binding->tex_state_offset;
+         assert(memcmp(tex + sizeof(desc->image), desc->sampler.words,
+                       sizeof(desc->sampler.words)) == 0);
+      }
+   }
+   p_vkDestroyDescriptorPool(device, pool, NULL);
+   p_vkDestroyDescriptorSetLayout(device, layout, NULL);
+   p_vkDestroySampler(device, sampler, NULL);
+}
+
 /* Inspect the recorded load shader on the shim, which does not execute USC. */
 static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDevice device,
                             const VkCommandBufferAllocateInfo *allocate)
@@ -1539,7 +1625,8 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       for (unsigned a = 0; a < 4; ++a) {
          rts[a] = make_test_image(p_vkGetDeviceProcAddr, device, fmts[a],
                                   (VkExtent3D){32, 32, 1}, 1, 1,
-                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | input);
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | input |
+                                  VK_IMAGE_USAGE_SAMPLED_BIT);
          VkImageViewCreateInfo iv = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image = rts[a].image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmts[a],
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
@@ -1554,6 +1641,8 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
          .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
          .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1 } };
       assert(p_vkCreateImageView(device, &ds_iv, NULL, &views[4]) == VK_SUCCESS);
+
+      check_combined_borders(p_vkGetDeviceProcAddr, device, views[2], views[0]);
 
       VkAttachmentDescription atts[5] = { 0 };
       VkAttachmentReference colors[4];

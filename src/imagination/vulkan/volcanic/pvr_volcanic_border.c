@@ -239,9 +239,15 @@ static void pvr_volcanic_border_fill_entry(
     */
    if (PVR_HAS_FEATURE(dev_info, tpu_border_colour_enhanced)) {
       struct pvr_volcanic_border_value *values = table->table->bo->map;
-      memcpy(values[index].value,
-             is_int ? (const void *)color->ui : (const void *)color->f,
-             sizeof(values[index].value));
+      union pipe_color_union entry = *color;
+
+      /* F10F11F11 takes its blue border component from the alpha lane.
+       * The format has no alpha, so duplicate blue for typed custom colors.
+       */
+      if (vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
+         entry.f[3] = entry.f[2];
+
+      memcpy(values[index].value, &entry, sizeof(values[index].value));
       return;
    }
 
