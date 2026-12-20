@@ -2513,27 +2513,38 @@ static bool storage_copy_needs_split(const struct pvr_device *device,
           (vk_expand_dst_stage_flags2(dst) & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 }
 
-static bool compute_to_copy(VkPipelineStageFlags2 src_stages,
-                            VkAccessFlags2 src_access,
-                            VkPipelineStageFlags2 dst_stages,
-                            VkAccessFlags2 dst_access)
+static bool compute_write_needs_split(VkPipelineStageFlags2 src_stages,
+                                      VkAccessFlags2 src_access,
+                                      VkPipelineStageFlags2 dst_stages,
+                                      VkAccessFlags2 dst_access,
+                                      VkPipelineStageFlags2 consumers)
 {
-   return (src_access & (VK_ACCESS_2_SHADER_WRITE_BIT |
-                         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                         VK_ACCESS_2_MEMORY_WRITE_BIT)) &&
-          (dst_access & (VK_ACCESS_2_TRANSFER_READ_BIT |
-                         VK_ACCESS_2_MEMORY_READ_BIT)) &&
-          (vk_expand_src_stage_flags2(src_stages) & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) &&
-          (vk_expand_dst_stage_flags2(dst_stages) & VK_PIPELINE_STAGE_2_COPY_BIT);
+   if (!(src_access & (VK_ACCESS_2_SHADER_WRITE_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                       VK_ACCESS_2_MEMORY_WRITE_BIT)) ||
+       !(vk_expand_src_stage_flags2(src_stages) & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT))
+      return false;
+
+   const VkPipelineStageFlags2 reads = vk_expand_dst_stage_flags2(dst_stages) & consumers;
+   if ((reads & VK_PIPELINE_STAGE_2_COPY_BIT) &&
+       (dst_access & (VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT)))
+      return true;
+
+   return (reads & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) &&
+          (dst_access & (VK_ACCESS_2_SHADER_READ_BIT |
+                         VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                         VK_ACCESS_2_MEMORY_READ_BIT));
 }
 
-/* On CSF5 the in-stream fence can leave a CDM copy reading stale buffer
- * data or texels from a preceding compute dispatch. Finish that job at
- * the release. Transfer kernels alone do not need this workaround.
+/* On CSF5 the in-stream fence can leave buffer copies reading stale data
+ * or later dispatches loading or sampling stale texels. Keep buffer-only
+ * shader dependencies in-stream. A global barrier can cover either case;
+ * match both scopes on the same barrier, not across the dependency info.
  */
-static bool compute_readback_needs_split(const struct pvr_device *device,
-                                         const struct pvr_volcanic_sub_cmd *sub,
-                                         const VkDependencyInfo *info)
+static bool compute_release_needs_split(const struct pvr_device *device,
+                                        const struct pvr_volcanic_sub_cmd *sub,
+                                        const VkDependencyInfo *info)
 {
    if (!sub->has_compute_dispatch || !info ||
        PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
@@ -2542,20 +2553,25 @@ static bool compute_readback_needs_split(const struct pvr_device *device,
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; i++) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-      if (compute_to_copy(b->srcStageMask, b->srcAccessMask,
-                          b->dstStageMask, b->dstAccessMask))
+      if (compute_write_needs_split(b->srcStageMask, b->srcAccessMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    VK_PIPELINE_STAGE_2_COPY_BIT))
          return true;
    }
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      if (compute_to_copy(b->srcStageMask, b->srcAccessMask,
-                          b->dstStageMask, b->dstAccessMask))
+      if (compute_write_needs_split(b->srcStageMask, b->srcAccessMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    VK_PIPELINE_STAGE_2_COPY_BIT |
+                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT))
          return true;
    }
    for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      if (compute_to_copy(b->srcStageMask, b->srcAccessMask,
-                          b->dstStageMask, b->dstAccessMask))
+      if (compute_write_needs_split(b->srcStageMask, b->srcAccessMask,
+                                    b->dstStageMask, b->dstAccessMask,
+                                    VK_PIPELINE_STAGE_2_COPY_BIT |
+                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT))
          return true;
    }
    return false;
@@ -2658,7 +2674,7 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
       } else if (device->volcanic.split_barrier_subcmd ||
                  (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
                   (device->volcanic.split_compute_barrier_subcmd ||
-                   compute_readback_needs_split(device, sub_cmd, pDependencyInfo) ||
+                   compute_release_needs_split(device, sub_cmd, pDependencyInfo) ||
                    storage_copy_needs_split(device, sub_cmd, pDependencyInfo)))) {
          pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
       } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
