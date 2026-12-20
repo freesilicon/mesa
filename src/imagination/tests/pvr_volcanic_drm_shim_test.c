@@ -5342,6 +5342,20 @@ static void check_load_tile_clip_cases(
       .layerCount = 1U,
       .colorAttachmentCount = 1U, .pColorAttachments = &dyn_res_att,
    });
+   /* The shim does not rasterize. Inspect the clear's sample mask before
+    * any regular draw can emit a mask of its own.
+    */
+   p_vkCmdClearAttachments(cb, 1, &(VkClearAttachment){
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .clearValue = clr_vals[0],
+   }, 1, &(VkClearRect){ .rect = sc40, .layerCount = 1 });
+   const struct util_dynarray *clear_cs =
+      &drv_cb->current_sub_cmd->control_stream.deferred_cs_mem;
+   assert(clear_cs->size >= 5 * sizeof(uint64_t));
+   const uint64_t *clear_words = clear_cs->data;
+   const struct VOLCANIC_DCE_SAMPLE_MASK mask =
+      pvr_csb_unpack(&clear_words[4], DCE_SAMPLE_MASK);
+   assert(mask.sample_mask == 0xfU);
    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_ms4);
    p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
    p_vkCmdSetScissor(cb, 0U, 1U, &sc40);

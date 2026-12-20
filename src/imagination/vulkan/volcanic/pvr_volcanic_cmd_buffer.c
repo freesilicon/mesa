@@ -13214,7 +13214,8 @@ static void clear_view(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          1U, VOLCANIC_DCE_SCISSOR_TABLE_VIEWPORT_CLIP);
       dst[q++] = pvr_volcanic_pack_dce_scissor_rect(
          sc_min_x, sc_max_x, sc_min_y, sc_max_y);
-      dst[q++] = pvr_volcanic_pack_dce_sample_mask(0x1U);
+      /* Attachment clears cover all samples, independent of draw state. */
+      dst[q++] = pvr_volcanic_pack_dce_sample_mask(BITFIELD_MASK(sub_cmd->samples));
       dst[q++] = pvr_volcanic_pack_dce_scissor_dbias_emit(1U, true, true);
       dst[q++] = pvr_volcanic_pack_dce_ppp_state_update(ppp_addr, ppp_count);
       memcpy(&dst[q], vs_qws, sizeof(vs_qws));
