@@ -5,6 +5,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -564,16 +565,6 @@ void pvr_srv_set_sync_payload(struct pvr_srv_sync *srv_sync, int payload)
       close(srv_sync->fd);
    srv_sync->fd = payload;
    srv_sync->signaled = (payload < 0);
-}
-
-VkResult pvr_srv_sync_dup_fd(struct pvr_srv_sync *srv_sync, int *fd_out)
-{
-   if (srv_sync->fd < 0) {
-      *fd_out = -1;
-      return VK_SUCCESS;
-   }
-   *fd_out = dup(srv_sync->fd);
-   return (*fd_out >= 0) ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
 /* DCE BO/VMA stubs */
@@ -1245,7 +1236,10 @@ static void run_submit_scenario(uint32_t ddk_major,
    assert(g_spy.last_kick_cmd_pr_size == expected_cmd_3d_size);
    assert(g_spy.last_kick_cmd_frag_size == expected_cmd_3d_size);
    assert(g_spy.last_kick_frag_ptr_nonnull);
-   assert(g_spy.last_kick_check_geom_fd >= 0 && g_spy.last_kick_check_frag_fd >= 0);
+   assert(g_spy.last_kick_check_geom_fd == wait_geom.fd);
+   assert(g_spy.last_kick_check_frag_fd == wait_frag.fd);
+   assert(fcntl(wait_geom.fd, F_GETFD) >= 0);
+   assert(fcntl(wait_frag.fd, F_GETFD) >= 0);
    assert(sig_geom.fd >= 0 && sig_frag.fd >= 0);
 
    /* Verify sync_prim protocol (initial 0 -> geom fence 0, geom update 1, pr fence 1, frag update 2). */
@@ -1357,11 +1351,13 @@ static void run_submit_scenario(uint32_t ddk_major,
    assert(g_spy.last_kick_cmd_geom.first_and_last_kick == 0U);
    assert(g_spy.last_kick_cmd_geom.pr_fence_value == 2U);
 
-   /* Retry timeout returns VK_ERROR_DEVICE_LOST. */
+   /* A retry timeout must leave the queue's wait payload intact. */
+   si.geometry.wait = &wait_geom.base;
    g_spy.kick_retry_remaining = 4U;
    g_spy.retry_deadline_ns = 0ULL;
    assert(pvr_volcanic_srv_winsys_render_submit(ctx, &si, &srv_ws.dev_info, NULL, NULL) ==
           VK_ERROR_DEVICE_LOST);
+   assert(fcntl(wait_geom.fd, F_GETFD) >= 0);
    g_spy.kick_retry_remaining = 0U;
    g_spy.retry_deadline_ns = UINT64_MAX;
 
@@ -1862,7 +1858,7 @@ static void test_tiles_in_flight_and_pixel_merge(void)
    pvr_srv_sync_finish(NULL, &sig_frag.base);
 
    /* When signal_sync_geom is omitted and geom+frag share one wait sync,
-    * render_submit reuses a single duped check fd and omits the geom timeline.
+    * both stages borrow the same check fd and omit the geom timeline.
     */
    struct pvr_srv_sync wait_shared = { .base.type = &sync_type, .fd = make_dummy_fd() };
    si.rt_data_idx = 0U;
@@ -1872,8 +1868,9 @@ static void test_tiles_in_flight_and_pixel_merge(void)
                                                 NULL, &sig_frag.base) == VK_SUCCESS);
    assert(g_spy.last_kick_update_timeline_geom == -1);
    assert(g_spy.last_kick_update_timeline_frag >= 0);
-   assert(g_spy.last_kick_check_geom_fd >= 0);
-   assert(g_spy.last_kick_check_frag_fd == g_spy.last_kick_check_geom_fd);
+   assert(g_spy.last_kick_check_geom_fd == wait_shared.fd);
+   assert(g_spy.last_kick_check_frag_fd == wait_shared.fd);
+   assert(fcntl(wait_shared.fd, F_GETFD) >= 0);
    assert(sig_frag.fd >= 0);
    pvr_srv_sync_finish(NULL, &wait_shared.base);
    pvr_srv_sync_finish(NULL, &sig_frag.base);

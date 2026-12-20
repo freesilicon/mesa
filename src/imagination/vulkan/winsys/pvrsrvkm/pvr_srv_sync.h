@@ -64,4 +64,15 @@ static inline struct pvr_srv_sync *to_srv_sync(struct vk_sync *sync)
    return container_of(sync, struct pvr_srv_sync, base);
 }
 
+/* Volcanic render and compute kicks only wait on private queue syncs.
+ * Application waits are merged into a private payload by the null job first.
+ * The queue cannot reset or recycle that payload until submit returns, and
+ * the bridge only borrows check fences, including on retry. Do not use this
+ * for shared syncs or for fences retained beyond the submit call.
+ */
+static inline int pvr_srv_borrow_queue_wait_fd(struct vk_sync *wait)
+{
+   return wait ? to_srv_sync(wait)->fd : -1;
+}
+
 #endif /* PVR_SRV_SYNC_H */

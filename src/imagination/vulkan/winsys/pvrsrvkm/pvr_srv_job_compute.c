@@ -561,7 +561,6 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
    uint32_t off = 8U; /* Skip 64-bit KMD_STREAM_HDR. */
    const uint8_t *cmd_ptr;
    uint32_t cmd_sz;
-   int in_fd = -1;
    int fence = -1;
    VkResult result;
 
@@ -683,18 +682,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
 
    pvr_cpu_to_device_barrier();
 
-   if (submit_info->wait) {
-      struct pvr_srv_sync *srv_wait_sync = to_srv_sync(submit_info->wait);
-      result = pvr_srv_sync_dup_fd(srv_wait_sync, &in_fd);
-      if (result != VK_SUCCESS) {
-         if (umq_slot)
-            pvr_srv_umq_slot_release_idle((struct pvr_srv_winsys *)srv_ws,
-                                          srv_ctx,
-                                          umq_slot);
-         return result;
-      }
-   }
-
+   const int in_fd = pvr_srv_borrow_queue_wait_fd(submit_info->wait);
    const uint64_t retry_deadline = pvr_srv_kick_retry_deadline_ns();
    do {
       result = pvr_srv_rgx_kick_cdm(srv_ws->base.render_fd,
@@ -717,9 +705,6 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
          sched_yield();
       }
    } while (result == VK_NOT_READY);
-
-   if (in_fd >= 0)
-      close(in_fd);
 
    if (result != VK_SUCCESS) {
       if (umq_slot)
