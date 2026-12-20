@@ -35,6 +35,27 @@ pvr_volcanic_desc_dst(struct pvr_descriptor_set *set,
    return (uint8_t *)set->mapping + binding->offset + elem * binding->stride;
 }
 
+/* Dynamic indexing can make PCO fetch even a small set by device address.
+ * Publish the final bytes of each touched element before the update barrier,
+ * without overwriting unrelated descriptors or copying dynamic offsets.
+ */
+static inline void
+pvr_volcanic_publish_desc(struct pvr_descriptor_set *set,
+                          const struct pvr_descriptor_set_layout_binding *binding,
+                          uint32_t elem,
+                          uint32_t count)
+{
+   if (!set->pool_mapping || binding->offset == ~0U)
+      return;
+
+   const size_t off = binding->offset + (size_t)elem * binding->stride;
+   const size_t size = (size_t)count * binding->stride;
+   assert(off + size <= set->size);
+   memcpy((uint8_t *)set->pool_mapping + off,
+          (const uint8_t *)set->mapping + off,
+          size);
+}
+
 static uint8_t *
 pvr_volcanic_tex_state_dst(
    struct pvr_descriptor_set *set,
@@ -344,6 +365,7 @@ void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
                                     i,
                                     binding->immutable_samplers[i],
                                     NULL);
+         pvr_volcanic_publish_desc(set, binding, i, 1);
       }
    }
 }
@@ -378,8 +400,10 @@ static void pvr_volcanic_write_inline_block(
       const uint32_t count =
          MIN2(size, pvr_volcanic_binding_elem_count(set, binding) - element);
       uint8_t *dst = pvr_volcanic_desc_dst(set, binding, element);
-      if (dst)
+      if (dst) {
          memcpy(dst, data, count);
+         pvr_volcanic_publish_desc(set, binding, element, count);
+      }
       data += count;
       size -= count;
       element += count;
@@ -465,6 +489,7 @@ void pvr_volcanic_write_descriptor_set(struct pvr_device *device,
       default:
          break;
       }
+      pvr_volcanic_publish_desc(set, binding, elem, 1);
    }
 }
 
@@ -546,6 +571,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                }
                pvr_volcanic_set_storage_pck_info(device, dst, db, di, pck_info);
             }
+            pvr_volcanic_publish_desc(dst, db, di, 1);
          }
       }
    }
@@ -641,6 +667,7 @@ void pvr_volcanic_update_descriptor_set_with_template(
          default:
             break;
          }
+         pvr_volcanic_publish_desc(set, binding, elem, 1);
       }
    }
 
