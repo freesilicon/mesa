@@ -5581,6 +5581,51 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       };
 
+      /* Disabling fragment shader output alone does not prevent ISP writes.
+       * Toggle discard without rebinding a pipeline that writes both aspects.
+       */
+      LOAD_DEV(vkCmdSetRasterizerDiscardEnable);
+      const VkDynamicState discard = VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE;
+      const VkPipelineDynamicStateCreateInfo dyn = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .dynamicStateCount = 1,
+         .pDynamicStates = &discard,
+      };
+      VkPipelineRenderingCreateInfo both = dyn_info;
+      both.depthAttachmentFormat = both.stencilAttachmentFormat;
+      VkPipelineDepthStencilStateCreateInfo writes = ds_st_write;
+      writes.depthTestEnable = VK_TRUE;
+      writes.depthWriteEnable = VK_TRUE;
+      writes.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+      dyn_gp.pNext = &both;
+      dyn_gp.pDynamicState = &dyn;
+      dyn_gp.pDepthStencilState = &writes;
+      VkPipeline toggle;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &dyn_gp,
+                                         NULL, &toggle) == VK_SUCCESS);
+      VkRenderingInfo with_depth = ri;
+      with_depth.pDepthAttachment = &st_att;
+      VkCommandBuffer cb;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &with_depth);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, toggle);
+      for (unsigned i = 0; i < 2; ++i) {
+         p_vkCmdSetRasterizerDiscardEnable(cb, i == 0);
+         p_vkCmdDraw(cb, 3, 1, 0, 0);
+         const struct pvr_volcanic_sub_cmd *sub =
+            pvr_volcanic_cmd_buffer_from_handle(cb)->current_sub_cmd;
+         const struct VOLCANIC_TA_STATE_ISPA isp =
+            pvr_csb_unpack(&sub->last_ppp_words[2], TA_STATE_ISPA);
+         assert(isp.dwritedisable == (i == 0));
+         assert(sub->any_draw_writes_depth == (i == 1));
+         assert(sub->any_draw_writes_stencil == (i == 1));
+      }
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
+      p_vkDestroyPipeline(device, toggle, NULL);
+
       VkCommandBuffer cb_no_write = VK_NULL_HANDLE;
       assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb_no_write) == VK_SUCCESS);
       assert(p_vkBeginCommandBuffer(cb_no_write, &bi) == VK_SUCCESS);

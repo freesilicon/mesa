@@ -8480,8 +8480,12 @@ static void pvr_volcanic_emit_dce_draw_common(
          ? dyn->ia.primitive_restart_enable
          : (pipe ? pipe->graphics.primitive_restart : false);
 
+   /* Suppressing tag writes skips shading, but the ISP can still update
+    * depth and stencil for discarded primitives.
+    */
+   const bool enable_ds = has_ds_attachment && !rasterizer_discard;
    const bool depth_test_enable =
-      has_ds_attachment &&
+      enable_ds &&
       ((pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) &&
         BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE))
           ? dyn->ds.depth.test_enable
@@ -8501,7 +8505,7 @@ static void pvr_volcanic_emit_dce_draw_common(
          : VK_COMPARE_OP_ALWAYS;
 
    const bool stencil_enable =
-      has_ds_attachment &&
+      enable_ds &&
       ((pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE) &&
         BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE))
           ? dyn->ds.stencil.test_enable
@@ -8548,7 +8552,7 @@ static void pvr_volcanic_emit_dce_draw_common(
    const bool draw_reads_depth =
       (depth_test_enable && depth_cmp_vk != VK_COMPARE_OP_ALWAYS &&
        depth_cmp_vk != VK_COMPARE_OP_NEVER) ||
-      (pipe && pipe->graphics.fs_uses_depth_feedback);
+      (!rasterizer_discard && pipe && pipe->graphics.fs_uses_depth_feedback);
    const bool draw_writes_depth = depth_write_flag;
    const bool draw_reads_stencil =
       stencil_enable &&
