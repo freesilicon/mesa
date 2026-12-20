@@ -4160,6 +4160,86 @@ static void test_volcanic_two_slot_reductions(pco_ctx *ctx)
    }
 }
 
+static void test_volcanic_two_slot_tickets(pco_ctx *ctx)
+{
+   enum { PREFIX, MIXED, OBSERVED, HOLES, EXACT_FIT, OVER, VOLATILE_ADD, STEP_TWO };
+   for (unsigned mode = PREFIX; mode <= STEP_TWO; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "two_slot_tickets");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      unsigned words = mode == EXACT_FIT ? 960 : mode == OVER ? 961 : 256;
+      nir_variable *tile = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_uint_type(), words, 0), "tile");
+      nir_variable *counter = nir_variable_create(
+         b.shader, nir_var_mem_shared, glsl_uint_type(), "counter");
+      nir_variable *lo = mode == MIXED ? nir_variable_create(
+         b.shader, nir_var_mem_shared, glsl_uint_type(), "lo") : NULL;
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_store_array_var(&b, tile, id, nir_imm_int(&b, 0), 1);
+      nir_push_if(&b, nir_ieq_imm(&b, id, 0));
+      nir_store_var(&b, counter, nir_imm_int(&b, -32), 1);
+      if (lo)
+         nir_store_var(&b, lo, nir_imm_int(&b, -1), 1);
+      nir_pop_if(&b, NULL);
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared);
+      if (lo) {
+         nir_deref_atomic(&b, 32, &nir_build_deref_var(&b, lo)->def, id,
+                          .atomic_op = nir_atomic_op_umin);
+         nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                     nir_var_mem_shared);
+      }
+      nir_def *observed = NULL;
+      if (mode == OBSERVED) {
+         observed = nir_load_var(&b, counter);
+         nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                     nir_var_mem_shared);
+      }
+      bool holes = mode == HOLES || mode == EXACT_FIT || mode == OVER;
+      nir_def *active = holes ? nir_ine_imm(&b, nir_iand_imm(&b, id, 3), 1)
+                              : nir_ult_imm(&b, id, 129);
+      nir_push_if(&b, active);
+      nir_def *ticket = nir_deref_atomic(
+         &b, 32, &nir_build_deref_var(&b, counter)->def,
+         nir_imm_int(&b, mode == STEP_TWO ? 2 : 1), .atomic_op = nir_atomic_op_iadd,
+         .access = mode == VOLATILE_ADD ? ACCESS_VOLATILE : 0);
+      nir_store_array_var(&b, tile, id, ticket, 1);
+      nir_pop_if(&b, NULL);
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared);
+      nir_def *peer = nir_ixor(&b, id, nir_imm_int(&b, 128));
+      nir_def *result = nir_iadd(&b, nir_load_array_var(&b, tile, peer),
+                                 nir_load_var(&b, counter));
+      if (lo)
+         result = nir_iadd(&b, result, nir_load_var(&b, lo));
+      if (observed)
+         result = nir_iadd(&b, result, observed);
+      nir_def *addr = nir_vec2(&b, nir_ishl_imm(&b, id, 2), nir_imm_int(&b, 1));
+      nir_store_global_2x32(&b, result, addr, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      assert(!pco_shader_data(shader)->common.spilled_temps);
+      struct volcanic_cs_shmem_scan scan = scan_volcanic_cs_shmem_binary(
+         pco_shader_binary_data(shader), pco_shader_binary_size(shader) / 4);
+      assert(data.cs.local_shmem && scan.cs_ldmov && scan.cs_stmov);
+      if (mode == PREFIX || mode == MIXED) {
+         assert(!data.cs.global_shmem && !scan.dma_atom && !scan.dma_idf);
+         assert(scan.ap_barrier == (lo ? 4 : 2));
+      } else {
+         bool combined = mode == OBSERVED || mode == HOLES || mode == EXACT_FIT;
+         assert(data.cs.multislot_slot_cs && data.cs.global_shmem);
+         assert(scan.dma_atom == 1 && scan.dma_idf && scan.ap_barrier >= 4);
+         assert(b.shader->info.shared_size == words * 4 + (combined ? 256 : 0));
+      }
+      ralloc_free(b.shader);
+   }
+}
+
 static void test_volcanic_cs_common_store_shmem(pco_ctx *ctx)
 {
    const char *option = "PVR_VOLCANIC_CS_SHMEM_MAX_BYTES";
@@ -7833,6 +7913,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, rt_info, NULL);
    test_check(csf4_ctx != NULL, "csf4_ctx != NULL");
    test_volcanic_two_slot_reductions(csf4_ctx);
+   test_volcanic_two_slot_tickets(csf4_ctx);
 
    void *mem_ctx = ralloc_context(NULL);
 

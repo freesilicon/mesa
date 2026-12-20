@@ -2250,11 +2250,10 @@ static bool volcanic_reduction_barrier(nir_instr *instr)
           nir_intrinsic_mutex_op_pco(mutex) == PCO_MUTEX_OP_RELEASE_WAKEUP;
 }
 
-static bool volcanic_reduction_atomic(nir_intrinsic_instr *intr)
+static bool volcanic_fixed_shared_atomic(nir_intrinsic_instr *intr)
 {
    if (intr->intrinsic != nir_intrinsic_deref_atomic ||
-       intr->def.bit_size != 32 || !nir_def_is_unused(&intr->def) ||
-       nir_intrinsic_access(intr))
+       intr->def.bit_size != 32 || nir_intrinsic_access(intr))
       return false;
 
    nir_deref_instr *addr = nir_src_as_deref(intr->src[0]);
@@ -2263,7 +2262,12 @@ static bool volcanic_reduction_atomic(nir_intrinsic_instr *intr)
       return false;
 
    nir_variable *var = nir_deref_instr_get_variable(addr);
-   if (!var || var->data.access & (ACCESS_VOLATILE | ACCESS_COHERENT))
+   return var && !(var->data.access & (ACCESS_VOLATILE | ACCESS_COHERENT));
+}
+
+static bool volcanic_reduction_atomic(nir_intrinsic_instr *intr)
+{
+   if (!volcanic_fixed_shared_atomic(intr) || !nir_def_is_unused(&intr->def))
       return false;
 
    nir_atomic_op op = nir_intrinsic_atomic_op(intr);
@@ -2429,6 +2433,160 @@ volcanic_combine_shared_atomics(nir_shader *nir, unsigned lanes,
    return VOLCANIC_REDUCTION_NONE;
 }
 
+static bool volcanic_ticket(nir_intrinsic_instr *intr)
+{
+   return volcanic_fixed_shared_atomic(intr) && !nir_def_is_unused(&intr->def) &&
+          nir_intrinsic_atomic_op(intr) == nir_atomic_op_iadd &&
+          nir_src_is_const(intr->src[1]) && nir_src_as_uint(intr->src[1]) == 1;
+}
+
+/* If lane zero initializes a shared scalar, then a fixed prefix takes
+ * one ticket each, the exclusive scan is just LocalInvocationIndex. Fold
+ * the entire reservation into the initialization. The original barriers
+ * still publish the counter and the consumers' writes, respectively.
+ */
+static bool
+volcanic_fold_ticket(nir_function_impl *impl, nir_intrinsic_instr *ticket)
+{
+   nir_deref_instr *addr = nir_src_as_deref(ticket->src[0]);
+   nir_block *block = ticket->instr.block;
+   if (addr->deref_type != nir_deref_type_var ||
+       block->cf_node.parent->type != nir_cf_node_if)
+      return false;
+
+   nir_if *take = nir_cf_node_as_if(block->cf_node.parent);
+   nir_block *before = nir_cf_node_as_block(nir_cf_node_prev(&take->cf_node));
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&take->cf_node));
+   nir_cf_node *prev = nir_cf_node_prev(&before->cf_node);
+   if (!prev || prev->type != nir_cf_node_if || nir_if_first_then_block(take) != block)
+      return false;
+   nir_if *init = nir_cf_node_as_if(prev);
+   for (nir_cf_node *n = prev->parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return false;
+   }
+
+   nir_alu_instr *test = nir_src_as_alu(take->condition);
+   nir_alu_instr *zero = nir_src_as_alu(init->condition);
+   uint64_t count, lane;
+   if (!test || test->op != nir_op_ult || !zero || zero->op != nir_op_ieq ||
+       !nir_alu_src_comp_get_uint(test->src[1], 0, &count) || !count || count > 256 ||
+       !nir_alu_src_comp_get_uint(zero->src[1], 0, &lane) || lane ||
+       zero->src[0].src.ssa != test->src[0].src.ssa)
+      return false;
+   nir_intrinsic_instr *id = nir_src_as_intrinsic(test->src[0].src);
+   if (!id || id->intrinsic != nir_intrinsic_load_local_invocation_index)
+      return false;
+
+   /* Require sibling ifs around a workgroup rendezvous, outside loops.
+    * Check every pointer use, not just the deref feeding the add. Accept
+    * reads only via derefs formed after the closing rendezvous.
+    */
+   bool opened = false, closed = false;
+   nir_intrinsic_instr *store = NULL;
+   nir_foreach_block (b, impl) {
+      nir_foreach_instr (instr, b) {
+         if (b == before && volcanic_reduction_barrier(instr))
+            opened = true;
+         if (b == after && volcanic_reduction_barrier(instr))
+            closed = true;
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *d = nir_instr_as_deref(instr);
+         if (d->deref_type != nir_deref_type_var || d->var != addr->var)
+            continue;
+         nir_foreach_use_including_if (src, &d->def) {
+            if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_intrinsic)
+               return false;
+            nir_intrinsic_instr *use = nir_instr_as_intrinsic(nir_src_use_instr(src));
+            if (use == ticket)
+               continue;
+            if (use->intrinsic == nir_intrinsic_load_deref &&
+                closed && !nir_intrinsic_access(use))
+               continue;
+            if (use->intrinsic != nir_intrinsic_store_deref || store ||
+                use->instr.block != nir_if_first_then_block(init) ||
+                nir_intrinsic_access(use) || !nir_src_is_const(use->src[1]))
+               return false;
+            store = use;
+         }
+      }
+   }
+   if (!store || !opened || !closed)
+      return false;
+
+   uint32_t base = nir_src_as_uint(store->src[1]);
+   nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
+   nir_src_rewrite(&store->src[1], nir_imm_int(&b, base + (uint32_t)count));
+   b.cursor = nir_before_instr(&ticket->instr);
+   nir_def_replace(&ticket->def, nir_iadd_imm(&b, &id->def, base));
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+/* Each group of four consecutive local indices is entirely within one
+ * lockstep 128-lane slot. As in cs_shared_atomic_emit_add1, use byte
+ * stores to vote and word loads to broadcast. No workgroup rendezvous is
+ * legal inside divergent control flow. The *counter* remains a coherent
+ * DMA atomic, so other groups and the other slot can run independently.
+ */
+static void
+volcanic_combine_tickets(nir_shader *nir, struct util_dynarray *tickets)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   /* Avoid growing already register-heavy loops. Counting SSA definitions
+    * is a pressure heuristic, not an estimate of physical occupancy.
+    */
+   nir_metadata_require(impl, nir_metadata_live_defs);
+   nir_foreach_block (block, impl) {
+      if (u_sparse_bitset_count(&block->live_in) > 64)
+         return;
+   }
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *id = nir_load_local_invocation_index(&b);
+   nir_variable *scratch = nir_variable_create(
+      nir, nir_var_mem_shared, glsl_array_type(glsl_uint_type(), 64, 0),
+      "ticket_flags");
+   nir_deref_instr *base = nir_build_deref_var(&b, scratch);
+   nir_deref_instr *bytes = nir_build_deref_cast(&b, &base->def, nir_var_mem_shared,
+                                                  glsl_uint8_t_type(), 1);
+   nir_deref_instr *flag = nir_build_deref_ptr_as_array(&b, bytes, id);
+   nir_deref_instr *word = nir_build_deref_array(&b, base, nir_ushr_imm(&b, id, 2));
+   nir_store_deref_with_access(&b, flag, nir_imm_intN_t(&b, 0, 8), 1, ACCESS_VOLATILE);
+
+   util_dynarray_foreach (tickets, nir_intrinsic_instr *, p) {
+      nir_intrinsic_instr *intr = *p;
+      b.cursor = nir_before_instr(&intr->instr);
+      nir_store_deref_with_access(&b, flag, nir_imm_intN_t(&b, 1, 8), 1, ACCESS_VOLATILE);
+      nir_def *mask = nir_load_deref_with_access(&b, word, ACCESS_VOLATILE);
+      /* Prefix sums of four 0/1 bytes cannot carry into the next byte.
+       * The high byte counts active lanes, and our own byte includes us.
+       */
+      nir_def *scan = nir_imul_imm(&b, mask, 0x01010101U);
+      nir_def *shift = nir_imul_imm(&b, nir_iand_imm(&b, id, 3), 8);
+      nir_def *prefix = nir_iand_imm(&b, nir_ushr(&b, scan, shift), 255);
+      nir_def *rank = nir_iadd_imm(&b, prefix, -1);
+      nir_def *first = nir_ieq_imm(&b, rank, 0);
+      nir_push_if(&b, first);
+      nir_def *old = nir_deref_atomic(&b, 32, intr->src[0].ssa,
+                                      nir_ushr_imm(&b, scan, 24),
+                                      .atomic_op = nir_atomic_op_iadd);
+      nir_store_deref_with_access(&b, word, old, 1, ACCESS_VOLATILE);
+      nir_pop_if(&b, NULL);
+
+      /* Restore the entire word after reading the base, including the
+       * inactive bytes. The next site or loop iteration may change masks.
+       * base + rank and the atomic add both wrap modulo 2^32.
+       */
+      nir_def *start = nir_load_deref_with_access(&b, word, ACCESS_VOLATILE);
+      nir_push_if(&b, first);
+      nir_store_deref_with_access(&b, word, nir_imm_int(&b, 0), 1, ACCESS_VOLATILE);
+      nir_pop_if(&b, NULL);
+      nir_def_replace(&intr->def, nir_iadd(&b, start, rank));
+   }
+   nir_progress(true, impl, nir_metadata_none);
+}
+
 static bool
 volcanic_partition_atomic_shared_vars(nir_shader *nir,
                                       pco_data *data,
@@ -2444,11 +2602,16 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
        subgroup_scratch_bytes > 0U || !max_bytes)
       return false;
 
+   bool allow_tickets = two_slot_csf4 && !nir->info.shared_size &&
+                        !nir->info.shared_memory_explicit_layout;
+   struct util_dynarray tickets = UTIL_DYNARRAY_INIT;
    unsigned num_atomics = 0;
    struct set *atomic_vars = _mesa_pointer_set_create(NULL);
    bool can_partition = true;
 
    nir_foreach_function_impl(impl, nir) {
+      if (!impl->function->is_entrypoint)
+         allow_tickets = false;
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_deref) {
@@ -2484,6 +2647,8 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
                nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
                if (d && nir_deref_mode_is(d, nir_var_mem_shared)) {
                   num_atomics++;
+                  if (allow_tickets && volcanic_ticket(intr))
+                     util_dynarray_append(&tickets, intr);
                   nir_variable *var = nir_deref_instr_get_variable(d);
                   if (!var)
                      can_partition = false;
@@ -2510,6 +2675,19 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
       bool all_supported = true;
       volcanic_cs_has_supported_atomics(nir, max_instances, NULL, &all_supported, NULL);
 
+      /* Resolve an isolated prefix before deciding which variables to
+       * spill. A separate reduction can now finish in Common Store.
+       */
+      if (allow_tickets && util_dynarray_num_elements(&tickets, nir_intrinsic_instr *) == 1) {
+         nir_intrinsic_instr *ticket = util_dynarray_top(&tickets, nir_intrinsic_instr *);
+         nir_deref_instr *addr = nir_src_as_deref(ticket->src[0]);
+         if (volcanic_fold_ticket(nir_shader_get_entrypoint(nir), ticket)) {
+            _mesa_set_remove_key(atomic_vars, addr->var);
+            util_dynarray_clear(&tickets);
+            num_atomics--;
+         }
+      }
+
       unsigned atomic_bytes = 0U, local_bytes = 0U, total_bytes = 0U;
       nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared) {
          unsigned sz = 0U, align = 4U;
@@ -2533,8 +2711,7 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
       const unsigned total_with_cs_atomics =
          ALIGN_POT(total_bytes, 16U) + PCO_VOLCANIC_CS_ATOMIC_SCRATCH_BYTES;
       if (all_supported && total_with_cs_atomics <= max_bytes) {
-         _mesa_set_destroy(atomic_vars, NULL);
-         return false;
+         goto out;
       }
 
       /* Only append scratch when all local storage is accounted for by
@@ -2553,16 +2730,18 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
          const bool fits = ALIGN_POT(total_bytes, 4U) + lanes * 4U <= max_bytes;
          enum volcanic_reduction reduction = volcanic_combine_shared_atomics(
             nir, lanes, two_slot_csf4, two_slot_csf4 && fits ? num_atomics : 0);
-         if (reduction == VOLCANIC_REDUCTION_LOCAL) {
-            _mesa_set_destroy(atomic_vars, NULL);
-            return false;
-         }
+         if (reduction == VOLCANIC_REDUCTION_LOCAL)
+            goto out;
          if (reduction == VOLCANIC_REDUCTION_HYBRID)
             local_bytes = with_inputs;
       }
 
       if (atomic_bytes > 0U && local_bytes > 0U &&
           local_bytes <= max_bytes) {
+         if (allow_tickets && tickets.size &&
+             ALIGN_POT(local_bytes, 4U) + lanes <= max_bytes)
+            volcanic_combine_tickets(nir, &tickets);
+
          pco_nir_lower_shared_derefs_to_global(nir, data, atomic_vars,
                                                atomic_bytes, shmem_usc_slots,
                                                shmem_max_inst,
@@ -2579,6 +2758,8 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
       }
    }
 
+out:
+   util_dynarray_fini(&tickets);
    _mesa_set_destroy(atomic_vars, NULL);
    return partitioned;
 }

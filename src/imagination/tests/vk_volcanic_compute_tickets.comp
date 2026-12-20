@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: MIT
+#version 450
+
+layout(local_size_x = 256) in;
+layout(binding = 0) buffer Output { uint data[]; } result;
+shared uint count;
+shared uint slots[256];
+
+void main()
+{
+   uint i = gl_LocalInvocationIndex;
+   uint base = 0xffffff80u;
+   slots[i] = 0u;
+   if (i == 0u)
+      count = base;
+   barrier();
+
+   // Each four-lane group takes 0, 1, 1, 2 tickets in a rotating order.
+   // The second iteration must not see votes from the first one.
+   uint lane = (i + gl_WorkGroupID.x) & 3u;
+   uint trips = (lane & 1u) + (lane >> 1u);
+   for (uint j = 0u; j < trips; ++j) {
+      uint t = atomicAdd(count, 1u) - base;
+      if (t < 256u)
+         slots[t] = t + 1u;
+   }
+   barrier();
+
+   // Check every slot, not just the total. Duplicates, gaps and failed
+   // wraparound leave at least one zero. Read across the slot boundary.
+   result.data[gl_GlobalInvocationID.x] += count == base + 256u ? slots[i ^ 128u] : 0u;
+}
