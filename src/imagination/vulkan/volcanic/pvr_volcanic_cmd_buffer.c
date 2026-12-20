@@ -9852,17 +9852,6 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
          sub->clear_values[i] = state->clear;
       }
       state->used_views |= view;
-      bool has_later_color_subpass = false;
-      for (uint32_t s = next_unmerged; s < pass->subpass_count; ++s) {
-         for (uint32_t c = 0U; c < pass->subpasses[s].color_attachment_count; ++c) {
-            if (pass->subpasses[s].color_attachments[c] == index) {
-               has_later_color_subpass = true;
-               break;
-            }
-         }
-         if (has_later_color_subpass)
-            break;
-      }
       const unsigned resolve = sp->resolve_attachments[i];
       if (resolve != VK_ATTACHMENT_UNUSED) {
          sub->has_resolve_attachment = true;
@@ -9870,7 +9859,8 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
          cmd->resolve_views[i] = cmd->attachments[resolve].view;
          cmd->attachments[resolve].used_views |= view;
       }
-      if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE || has_later_color_subpass ||
+      if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+          att->last_subpass >= next_unmerged ||
           resolve != VK_ATTACHMENT_UNUSED) {
          sub->color_store_mask |= BITFIELD_BIT(i);
          pvr_volcanic_sub_cmd_mark_external_write(sub, state->view);
@@ -9893,13 +9883,7 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
       sub->ds_format = ds_fmt;
       sub->has_depth_buffer = vk_format_has_depth(ds_fmt);
       sub->has_stencil_buffer = vk_format_has_stencil(ds_fmt);
-      bool has_later_ds_subpass = false;
-      for (uint32_t s = next_unmerged; s < pass->subpass_count; ++s) {
-         if (pass->subpasses[s].depth_stencil_attachment == index) {
-            has_later_ds_subpass = true;
-            break;
-         }
-      }
+      const bool has_later_ds_subpass = ds->last_subpass >= next_unmerged;
       if (!(cmd->attachments[index].used_views & view)) {
          sub->depth_clear =
             sub->has_depth_buffer && ds->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;

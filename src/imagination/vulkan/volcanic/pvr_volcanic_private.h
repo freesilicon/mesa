@@ -463,6 +463,7 @@ struct pvr_volcanic_render_pass_attachment {
    VkAttachmentStoreOp stencil_store_op;
    VkImageLayout initial_layout;
    VkImageLayout final_layout;
+   uint32_t last_subpass;
    bool is_depth_stencil;
 };
 

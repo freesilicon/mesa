@@ -668,6 +668,8 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
                sp_desc->pColorAttachments
                   ? sp_desc->pColorAttachments[c].attachment
                   : VK_ATTACHMENT_UNUSED;
+            if (sp->color_attachments[c] != VK_ATTACHMENT_UNUSED)
+               pass->attachments[sp->color_attachments[c]].last_subpass = s;
             sp->resolve_attachments[c] = sp_desc->pResolveAttachments
                                             ? sp_desc->pResolveAttachments[c].attachment
                                             : VK_ATTACHMENT_UNUSED;
@@ -676,7 +678,18 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
             sp_desc->pDepthStencilAttachment
                ? sp_desc->pDepthStencilAttachment->attachment
                : VK_ATTACHMENT_UNUSED;
+         if (sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED)
+            pass->attachments[sp->depth_stencil_attachment].last_subpass = s;
+
+         /* Input reads use texture memory in a separate hardware render.
+          * Keep their producers live even with a DONT_CARE final store.
+          */
          sp->input_attachment_count = sp_desc->inputAttachmentCount;
+         for (uint32_t i = 0; i < sp->input_attachment_count; i++) {
+            const uint32_t index = sp_desc->pInputAttachments[i].attachment;
+            if (index != VK_ATTACHMENT_UNUSED)
+               pass->attachments[index].last_subpass = s;
+         }
          sp->merges_with_prev = false;
       }
 

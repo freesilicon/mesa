@@ -1535,10 +1535,11 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       const uint32_t expected_pos[4] = { 0U, 2U, 4U, 6U };
       struct transfer_test_image rts[4];
       VkImageView views[5];
+      const VkImageUsageFlags input = VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
       for (unsigned a = 0; a < 4; ++a) {
          rts[a] = make_test_image(p_vkGetDeviceProcAddr, device, fmts[a],
                                   (VkExtent3D){32, 32, 1}, 1, 1,
-                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | input);
          VkImageViewCreateInfo iv = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image = rts[a].image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmts[a],
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
@@ -1547,7 +1548,7 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       struct transfer_test_image ds = make_test_image(p_vkGetDeviceProcAddr, device,
                                                       VK_FORMAT_D32_SFLOAT_S8_UINT,
                                                       (VkExtent3D){32, 32, 1}, 1, 1,
-                                                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+                                                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | input);
       VkImageViewCreateInfo ds_iv = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
          .image = ds.image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
          .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
@@ -1610,6 +1611,63 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
          assert(w1.source_pos == expected_pos[a] && w2.mrt_index == a);
       }
 
+      p_vkCmdEndRenderPass(cmd);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      p_vkFreeCommandBuffers(device, allocate->commandPool, 1, &cmd);
+      p_vkDestroyFramebuffer(device, fb, NULL);
+      p_vkDestroyRenderPass(device, pass, NULL);
+      /* DONT_CARE applies after the last input read, not at each split.
+       * Only color 0 and depth/stencil feed the second subpass; color 2
+       * feeds the third. Neither color 1 nor the final output needs a store.
+       */
+      LOAD_DEV(vkCmdNextSubpass);
+      for (unsigned a = 0; a < 5; ++a)
+         atts[a].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      atts[4].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      const VkAttachmentReference inputs[] = {
+         colors[0], { VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED }, ds_ref,
+      };
+      const VkSubpassDescription chain[] = {
+         { .colorAttachmentCount = 2, .pColorAttachments = colors,
+           .pDepthStencilAttachment = &ds_ref },
+         { .colorAttachmentCount = 1, .pColorAttachments = &colors[2],
+           .inputAttachmentCount = ARRAY_SIZE(inputs), .pInputAttachments = inputs },
+         { .colorAttachmentCount = 1, .pColorAttachments = &colors[3],
+           .inputAttachmentCount = 1, .pInputAttachments = &colors[2] },
+      };
+      VkSubpassDependency deps[2];
+      for (unsigned i = 0; i < 2; ++i) {
+         deps[i] = (VkSubpassDependency){
+            .srcSubpass = i, .dstSubpass = i + 1,
+            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+            .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+         };
+      }
+      rp.subpassCount = ARRAY_SIZE(chain);
+      rp.pSubpasses = chain;
+      rp.dependencyCount = ARRAY_SIZE(deps);
+      rp.pDependencies = deps;
+      assert(p_vkCreateRenderPass(device, &rp, NULL, &pass) == VK_SUCCESS);
+      fb_info.renderPass = pass;
+      assert(p_vkCreateFramebuffer(device, &fb_info, NULL, &fb) == VK_SUCCESS);
+      render.renderPass = pass;
+      render.framebuffer = fb;
+      assert(p_vkAllocateCommandBuffers(device, allocate, &cmd) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cmd, &render, VK_SUBPASS_CONTENTS_INLINE);
+      driver_cmd = pvr_volcanic_cmd_buffer_from_handle(cmd);
+      job = driver_cmd->current_sub_cmd;
+      assert(job->color_store_mask == 1U && job->depth_store && job->stencil_store);
+      p_vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
+      assert(driver_cmd->current_sub_cmd->color_store_mask == 1U);
+      p_vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
+      assert(driver_cmd->current_sub_cmd->color_store_mask == 0U);
       p_vkCmdEndRenderPass(cmd);
       assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
       p_vkFreeCommandBuffers(device, allocate->commandPool, 1, &cmd);
