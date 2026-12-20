@@ -4060,6 +4060,23 @@ static void test_volcanic_descriptor_atomics(pco_ctx *ctx)
    struct volcanic_cs_shmem_scan scan = scan_volcanic_cs_shmem_binary(
       words, pco_shader_binary_size(shader) / sizeof(*words));
    assert(scan.dma_atom == 2 && scan.dma_cmpxchg == 1 && !scan.ctrl_mutex);
+
+   /* Only the image add needs to bypass the cache for TPU visibility.
+    * The SSBO compare-exchange in the same shader stays cached on CSF5.
+    */
+   unsigned size = pco_shader_binary_size(shader) / sizeof(*words);
+   for (unsigned off = 0, len; off < size; off += len) {
+      len = pco_volcanic_packet_len(words + off, size - off);
+      assert(len && len <= size - off);
+      if (pco_volcanic_classify_w0(words[off]) != PCO_VOLCANIC_FAM_DMA)
+         continue;
+      struct pco_volcanic_dma dma;
+      assert(pco_volcanic_decode_dma(words + off, len, &dma, NULL));
+      if (dma.op == PCO_VOLCANIC_DMA_ATOM32) {
+         assert(dma.cache_coherent);
+         assert(dma.cache_bypass == (dma.atomop != PCO_VOLCANIC_ATOM_CMPXCHG));
+      }
+   }
    ralloc_free(b.shader);
 }
 

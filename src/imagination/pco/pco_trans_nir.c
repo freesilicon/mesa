@@ -2309,7 +2309,10 @@ static pco_instr *trans_global_atomic_buffer(trans_ctx *tctx,
                         dest,
                         pco_ref_drc(PCO_DRC_0),
                         addr_data,
-                        .atom_op = atom_op);
+                        .atom_op = atom_op,
+                        .mcu_cache_mode_ld = (nir_intrinsic_access(intr) & ACCESS_NON_TEMPORAL)
+                                                ? PCO_MCU_CACHE_MODE_LD_BYPASS
+                                                : PCO_MCU_CACHE_MODE_LD_NORMAL);
 
    default:
       break;

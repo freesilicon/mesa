@@ -10260,7 +10260,8 @@ imadd64_unfolded:
           */
          .sf = (uint8_t)(1U + (drc & 1U)),
          .fence_set = (uint8_t)(1U << (drc & 1U)),
-         .cache_bypass = cdm_csf < 5U,
+         .cache_bypass = cdm_csf < 5U ||
+                         pco_instr_get_mcu_cache_mode_ld(instr) == PCO_MCU_CACHE_MODE_LD_BYPASS,
          .cache_coherent = true,
          .data = data,
          .index = pco_vreg_none(),
