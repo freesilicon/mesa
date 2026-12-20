@@ -984,9 +984,9 @@ static void bptc_decode_regions(const struct bptc_region *regions, unsigned coun
     * serial, and let the caller drain the same work even if creation fails.
     * All workers must finish before the transfer mappings can be released.
     */
-   thrd_t threads[7];
+   thrd_t threads[5];
    unsigned started = 0;
-   if (blocks >= 16 * 1024) {
+   if (blocks >= 512 * 1024) {
       const unsigned cpus = util_get_cpu_caps()->nr_cpus;
       while (started < ARRAY_SIZE(threads) && started + 1 < cpus &&
              started + 1 < job.rows) {
