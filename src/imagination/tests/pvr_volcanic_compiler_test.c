@@ -208,6 +208,118 @@ static pco_shader *compile_compute_end_to_end(pco_ctx *ctx,
    return shader;
 }
 
+static void test_volcanic_int64_shifts(pco_ctx *ctx)
+{
+   enum { PUSH, SSBO, UBO };
+   static const struct {
+      enum { SHR, SHL, ROL, PACK, PACK_SPLIT } op;
+      unsigned shift;
+      unsigned word_mask;
+   } cases[] = {
+      { SHR, 32, 2 }, { SHR, 53, 2 }, { SHR, 63, 2 },
+      { SHL, 11, 3 }, { SHL, 32, 1 }, { SHL, 53, 1 },
+      { ROL, 11, 3 }, { PACK, 0, 3 }, { PACK_SPLIT, 0, 3 },
+   };
+
+   for (unsigned src = PUSH; src <= UBO; ++src) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                        pco_ctx_nir_options(ctx),
+                                                        "int64_shift_%u_%u", src, i);
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] =
+            b.shader->info.workgroup_size[2] = 1;
+         nir_def *zero = nir_imm_int(&b, 0);
+         nir_def *idx = nir_vulkan_resource_index(&b, 2, 32, zero,
+                                                  .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+         nir_def *out = nir_load_vulkan_descriptor(&b, 2, 32, idx,
+                                                    .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+         nir_def *x;
+         if (src == PUSH) {
+            x = nir_load_push_constant(&b, 1, 64, zero, .range = 8);
+         } else if (src == SSBO) {
+            x = nir_load_ssbo(&b, 1, 64, out, nir_imm_int(&b, 8), .align_mul = 8);
+         } else {
+            nir_def *uidx = nir_vulkan_resource_index(&b, 2, 32, zero, .binding = 1,
+                                                       .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            nir_def *in = nir_load_vulkan_descriptor(&b, 2, 32, uidx,
+                                                      .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            x = nir_load_ubo(&b, 1, 64, in, zero, .align_mul = 8, .range = 8);
+         }
+
+         const unsigned shift = cases[i].shift;
+         nir_def *v = NULL;
+         switch (cases[i].op) {
+         case SHR:
+            v = nir_ushr_imm(&b, x, shift);
+            break;
+         case SHL:
+            v = nir_ishl_imm(&b, x, shift);
+            break;
+         case ROL:
+            v = nir_ior(&b, nir_ishl_imm(&b, x, shift), nir_ushr_imm(&b, x, 64 - shift));
+            break;
+         case PACK:
+            v = nir_pack_64_2x32(&b, nir_vec2(&b, nir_unpack_64_2x32_split_y(&b, x),
+                                               nir_unpack_64_2x32_split_x(&b, x)));
+            break;
+         case PACK_SPLIT: {
+            nir_def *pair = nir_unpack_64_2x32(&b, x);
+            v = nir_pack_64_2x32_split(&b, nir_channel(&b, pair, 1), nir_channel(&b, pair, 0));
+            break;
+         }
+         }
+         nir_store_ssbo(&b, v, out, zero, .write_mask = 1, .align_mul = 8);
+
+         pco_binding_data bindings[2] = { 0 };
+         pco_data data = { .common.robust_buffer_access = true };
+         data.common.desc_sets[0].bindings = bindings;
+         data.common.desc_sets[0].binding_count = ARRAY_SIZE(bindings);
+         pco_preprocess_nir(ctx, b.shader, &data);
+         pco_lower_nir(ctx, b.shader, &data);
+         pco_postprocess_nir(ctx, b.shader, &data);
+         nir_validate_shader(b.shader, "after int64 shift lowering");
+
+         unsigned words = 0;
+         nir_foreach_block (block, b.impl) {
+            nir_foreach_instr (instr, block) {
+               nir_def *def = nir_instr_def(instr);
+               test_check(!def || def->bit_size <= 32, "no 64-bit values reach PCO");
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               unsigned offset;
+               if (intr->intrinsic == nir_intrinsic_load_push_constant) {
+                  offset = nir_src_as_uint(intr->src[0]);
+               } else if (intr->intrinsic == nir_intrinsic_load_ssbo ||
+                          intr->intrinsic == nir_intrinsic_load_ubo) {
+                  offset = (nir_src_as_uint(intr->src[1]) - (src == SSBO ? 8 : 0)) / 4;
+               } else {
+                  continue;
+               }
+               test_check(offset < 2, "load starts within the 64-bit value");
+               words |= BITFIELD_MASK(intr->num_components) << offset;
+            }
+         }
+         test_check(words == cases[i].word_mask, "load the expected 32-bit words");
+         test_check(shader_has_intrinsic(b.shader, nir_intrinsic_store_ssbo), "SSBO result");
+
+         data.cs.workgroup_size[0] = data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+         bindings[0].range = (pco_range){ .count = 4, .stride = 4 };
+         bindings[1].range = (pco_range){ .start = 4, .count = 4, .stride = 4 };
+         data.common.desc_sets[0].range = (pco_range){ .count = 8 };
+         data.common.push_consts.range = (pco_range){ .start = 8, .count = 2 };
+         data.common.shareds = 10;
+         pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+         pco_process_ir(ctx, shader);
+         pco_encode_ir(ctx, shader);
+         test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                    "encode int64 shifts and word swaps");
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 static void test_indexed_push_constants(pco_ctx *ctx)
 {
    const unsigned sizes[] = { 4, 16, 32 };
@@ -15069,6 +15181,7 @@ int main(void)
    test_volcanic_128wide_vote_and_reductions(volcanic_ctx);
    test_forward_lane_loads(volcanic_ctx);
    test_shared_reductions(volcanic_ctx);
+   test_volcanic_int64_shifts(volcanic_ctx);
    test_indexed_push_constants(volcanic_ctx);
    for (unsigned chans = 1; chans <= 4; ++chans)
       test_indexed_inline_ubo(volcanic_ctx, chans);

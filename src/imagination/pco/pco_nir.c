@@ -163,13 +163,6 @@ void pco_setup_nir_options(
    }
 }
 
-/* Keep contiguous Volcanic shared accesses together for burst lowering. */
-static bool volcanic_scalarize_shared_io(const nir_intrinsic_instr *intr,
-                                         UNUSED const void *data)
-{
-   return intr->intrinsic == nir_intrinsic_load_push_constant;
-}
-
 static nir_mem_access_size_align
 volcanic_mem_access_size_align(nir_intrinsic_op intrin,
                                uint8_t bytes,
@@ -3311,12 +3304,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_lower_explicit_io,
             nir_var_mem_push_const | nir_var_mem_shared,
             nir_address_format_32bit_offset);
-   NIR_PASS(_,
-            nir,
-            nir_lower_io_to_scalar,
-            nir_var_mem_push_const | nir_var_mem_shared,
-            is_volcanic ? volcanic_scalarize_shared_io : NULL,
-            NULL);
+   /* Keep Volcanic shared accesses together for burst lowering. */
+   if (!is_volcanic)
+      NIR_PASS(_, nir, nir_lower_io_to_scalar,
+               nir_var_mem_push_const | nir_var_mem_shared, NULL, NULL);
 
    if (!data->cs.local_shmem && nir->info.stage == MESA_SHADER_COMPUTE &&
        nir->info.shared_size) {
@@ -3429,6 +3420,16 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                   .may_lower_unaligned_stores_to_atomics = true,
                   .cb_data = &local_shmem,
                });
+      /* Splitting a 64-bit push load creates a vec2. Scalarize it while
+       * offsets are still in bytes: after pco_nir_lower_io, shrinking to
+       * the high word would add four dwords instead of one.
+       */
+      NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_push_const, NULL, NULL);
+
+      /* Robust loads merge the value and zero through a phi. Split that
+       * phi too so algebraic can cancel the 64-bit packs and unpacks.
+       */
+      NIR_PASS(_, nir, nir_lower_64bit_phis);
       NIR_PASS(_, nir, pco_nir_lower_global_2x32_access);
       pco_nir_lower_volcanic_sub32(nir);
       NIR_PASS(_, nir, pco_nir_lower_volcanic_sdot_4x8);
