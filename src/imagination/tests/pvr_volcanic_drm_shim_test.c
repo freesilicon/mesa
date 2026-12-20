@@ -3537,7 +3537,7 @@ static void check_async_gpu_transfer_and_pipelining(
                          VK_IMAGE_USAGE_SAMPLED_BIT);
    struct transfer_test_image gpu_blit_img =
       make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_R8G8B8A8_UNORM,
-                      (VkExtent3D){ 4, 4, 1 }, 1, 1,
+                      (VkExtent3D){ 64, 16, 1 }, 1, 1,
                       xfer_usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
    struct transfer_test_image bc1_img =
       make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
@@ -3602,6 +3602,50 @@ static void check_async_gpu_transfer_and_pipelining(
                     gpu_blit_img.image, VK_IMAGE_LAYOUT_GENERAL, 1, &fbcdc_i2i);
    p_vkCmdCopyImageToBuffer(gpu_xfer_cb, gpu_blit_img.image, VK_IMAGE_LAYOUT_GENERAL,
                             buf, 1, &fbcdc_copy);
+
+   /* Partial groups, misaligned destinations and misaligned rows must
+    * keep using the generic shader. Source coordinates need not align.
+    */
+   const struct pvr_device *dev = pvr_device_from_handle(device);
+   assert(dev->volcanic.fbcdc_i2b_pipe);
+   const VkBufferImageCopy full_groups = {
+      .bufferOffset = 16,
+      .bufferRowLength = 36,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageOffset = { 1, 2, 0 },
+      .imageExtent = { 32, 8, 1 },
+   };
+   VkBufferImageCopy unaligned = full_groups;
+   unaligned.bufferOffset = 4;
+   p_vkCmdCopyImageToBuffer(gpu_xfer_cb, gpu_blit_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                            buf, 1, &unaligned);
+   unaligned = full_groups;
+   unaligned.bufferRowLength = 33;
+   p_vkCmdCopyImageToBuffer(gpu_xfer_cb, gpu_blit_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                            buf, 1, &unaligned);
+   assert(!dev->volcanic.fbcdc_rgba8_i2b_pipe);
+   p_vkCmdCopyImageToBuffer(gpu_xfer_cb, gpu_blit_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                            buf, 1, &full_groups);
+   const struct pvr_volcanic_pipeline *wide =
+      pvr_volcanic_pipeline_from_handle(dev->volcanic.fbcdc_rgba8_i2b_pipe);
+   assert(wide && wide->binary_encoded && !wide->compute.spill_size);
+   const uint32_t *words = (const uint32_t *)wide->compute.binary_copy;
+   const unsigned count = wide->compute.binary_size / sizeof(*words);
+   unsigned stores = 0;
+   for (unsigned pos = 0, len; pos < count; pos += len) {
+      len = pco_volcanic_packet_len(words + pos, count - pos);
+      assert(len && len <= count - pos);
+      if (pco_volcanic_classify_w0(words[pos]) != PCO_VOLCANIC_FAM_DMA)
+         continue;
+      struct pco_volcanic_dma dma;
+      assert(pco_volcanic_decode_dma(words + pos, len, &dma, NULL));
+      if (dma.op == PCO_VOLCANIC_DMA_ST) {
+         assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM);
+         assert(dma.burst_bytes.index == 16);
+         stores++;
+      }
+   }
+   assert(stores == 1);
    clr_pvr->fbcdc.bound = clr_was_fbcdc;
    blit_pvr->fbcdc.bound = blit_was_fbcdc;
    assert(p_vkEndCommandBuffer(gpu_xfer_cb) == VK_SUCCESS);
