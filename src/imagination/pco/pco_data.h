@@ -215,6 +215,12 @@ enum pco_image_meta {
     * shader-visible copy. Texel buffers use that slot for their size.
     */
    PCO_VOLCANIC_IMAGE_META_LAYER_SIZE = PCO_IMAGE_META_BUFFER_ELEMS,
+
+   /* Separate sampled images use WORD3.lo in memory and the last free
+    * dword after the heap index and IMAGE_WORD0..2 in shared registers.
+    */
+   PCO_VOLCANIC_IMAGE_META_BORDER_BANK = PCO_IMAGE_META_Z_SLICE,
+   PCO_VOLCANIC_IMAGE_SH_BORDER_BANK = 7,
 };
 
 /** PCO sampler descriptor metadata. */
@@ -225,6 +231,9 @@ enum pco_sampler_meta {
    PCO_SAMPLER_META_RSVD2,
 
    PCO_SAMPLER_META_COUNT,
+
+   PCO_VOLCANIC_SAMPLER_META_BORDER_AR = PCO_SAMPLER_META_RSVD1,
+   PCO_VOLCANIC_SAMPLER_META_BORDER_RGA = PCO_SAMPLER_META_RSVD2,
 };
 
 /** PCO descriptor binding data. */

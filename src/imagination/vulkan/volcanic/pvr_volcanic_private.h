@@ -1505,8 +1505,34 @@ void pvr_volcanic_render_target_dataset_destroy(
 void pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
    struct pvr_rt_dataset *rt_dataset);
 
-uint32_t pvr_volcanic_combined_border_index(const struct pvr_sampler *sampler,
-                                            VkFormat format);
+enum pvr_volcanic_border_bank {
+   BORDER_RGBA,
+   BORDER_AR,
+   BORDER_RGA,
+   BORDER_BGRA,
+   BORDER_BANK_COUNT,
+};
+
+enum pvr_volcanic_border_bank pvr_volcanic_border_bank(VkFormat format);
+uint32_t pvr_volcanic_border_index(const struct pvr_sampler *sampler,
+                                   enum pvr_volcanic_border_bank bank);
+
+/* Keep the same slot order in persistent and command-buffer uploads. */
+static inline struct pvr_volcanic_sampler_states
+pvr_volcanic_sampler_states(const struct pvr_sampler_descriptor *desc, bool gather)
+{
+   const uint64_t word0 = gather ? desc->gather_words[0] : desc->words[0];
+   const uint32_t ar = desc->meta[PCO_VOLCANIC_SAMPLER_META_BORDER_AR];
+   const uint32_t rga = desc->meta[PCO_VOLCANIC_SAMPLER_META_BORDER_RGA];
+   return (struct pvr_volcanic_sampler_states){
+      .words = {
+         [BORDER_RGBA] = { word0, desc->words[1] },
+         [BORDER_AR] = { word0, pvr_volcanic_pack_tex_sampler_word1(ar) },
+         [BORDER_RGA] = { word0, pvr_volcanic_pack_tex_sampler_word1(rga) },
+      },
+   };
+}
+
 VkResult pvr_volcanic_border_color_table_init(struct pvr_device *device);
 void pvr_volcanic_border_color_table_finish(struct pvr_device *device);
 VkResult pvr_volcanic_border_color_table_get_or_create_entry(

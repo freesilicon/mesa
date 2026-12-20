@@ -1295,13 +1295,11 @@ static void check_combined_cache(
    assert(!pvr_volcanic_combined_cache_lookup(&cache, 1, &copy, &slot));
 }
 
-static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
-                                   VkDevice device,
-                                   VkImageView rg,
-                                   VkImageView rgb,
-                                   VkImageView bgra,
-                                   VkImageView rgba,
-                                   bool custom)
+static void check_sampler_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                  VkDevice device,
+                                  const VkImageView views[4],
+                                  bool integer,
+                                  bool custom)
 {
    LOAD_DEV(vkCreateSampler);
    LOAD_DEV(vkDestroySampler);
@@ -1312,17 +1310,23 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    LOAD_DEV(vkAllocateDescriptorSets);
    LOAD_DEV(vkUpdateDescriptorSets);
 
-   const VkSamplerCustomBorderColorCreateInfoEXT color = {
+   VkSamplerCustomBorderColorCreateInfoEXT color = {
       .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
       .customBorderColor.float32 = { 0.125f, 0.25f, 0.5f, 0.75f },
       .format = VK_FORMAT_UNDEFINED,
    };
+   if (integer)
+      color.customBorderColor = (VkClearColorValue){ .uint32 = { 19, 5, 9, 17 } };
+   const VkBorderColor black = integer ? VK_BORDER_COLOR_INT_OPAQUE_BLACK
+                                       : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+   const VkBorderColor transparent = integer ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK
+                                             : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
    const VkSamplerCreateInfo ci = {
       .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
       .pNext = custom ? &color : NULL,
       .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
-      .borderColor = custom ? VK_BORDER_COLOR_FLOAT_CUSTOM_EXT
-                            : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+      .borderColor = !custom ? black : integer ? VK_BORDER_COLOR_INT_CUSTOM_EXT
+                                               : VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
    };
    VkSampler sampler;
    assert(p_vkCreateSampler(device, &ci, NULL, &sampler) == VK_SUCCESS);
@@ -1330,6 +1334,8 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    const VkDescriptorSetLayoutBinding bindings[] = {
       { 0, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
       { 1, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, &sampler },
+      { 2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, &sampler },
+      { 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
    };
    const VkDescriptorSetLayoutCreateInfo layout_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -1337,10 +1343,13 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    };
    VkDescriptorSetLayout layout;
    assert(p_vkCreateDescriptorSetLayout(device, &layout_info, NULL, &layout) == VK_SUCCESS);
-   const VkDescriptorPoolSize size = { type, 2 };
+   const VkDescriptorPoolSize sizes[] = {
+      { type, 2 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 },
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 },
+   };
    const VkDescriptorPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-      .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size,
+      .maxSets = 1, .poolSizeCount = ARRAY_SIZE(sizes), .pPoolSizes = sizes,
    };
    VkDescriptorPool pool;
    assert(p_vkCreateDescriptorPool(device, &pool_info, NULL, &pool) == VK_SUCCESS);
@@ -1356,10 +1365,9 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
    /* Change the view without changing the sampler. The immutable destination
     * must reselect its own border on copy, including the switch back to RGBA.
     */
-   const VkImageView views[] = { rg, rgb, bgra, rgba };
-   const unsigned banks[] = { 1, 2, 3, 0 };
+   const unsigned banks[] = { 1, 2, integer ? 1 : 3, 0 };
    const unsigned base = pvr_sampler_from_handle(sampler)->border_color_table_index;
-   for (unsigned i = 0; i < ARRAY_SIZE(views); i++) {
+   for (unsigned i = 0; i < ARRAY_SIZE(banks); i++) {
       const VkDescriptorImageInfo image = {
          sampler, views[i], VK_IMAGE_LAYOUT_GENERAL,
       };
@@ -1371,12 +1379,27 @@ static void check_combined_borders(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr
          .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
          .srcSet = set, .dstSet = set, .dstBinding = 1, .descriptorCount = 1,
       };
-      p_vkUpdateDescriptorSets(device, 1, &write, 1, &copy);
+      VkWriteDescriptorSet writes[] = { write, write };
+      writes[1].dstBinding = 3;
+      writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      p_vkUpdateDescriptorSets(device, ARRAY_SIZE(writes), writes, 1, &copy);
       assert(!memcmp(drv->mapping, descriptor_pool_bytes(drv), drv->size));
       const unsigned expected = custom
          ? base + banks[i] * VOLCANIC_BORDER_COLOR_TABLE_NR_ENTRIES
-         : (i < 2 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
-                  : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
+         : (banks[i] == 1 || banks[i] == 2 ? transparent : black);
+      if (integer) {
+         const struct pvr_descriptor_set_layout_binding *s = &drv->layout->bindings[2];
+         const struct pvr_descriptor_set_layout_binding *t = &drv->layout->bindings[3];
+         const struct pvr_image_descriptor *img =
+            (const void *)((const uint8_t *)drv->mapping + t->offset);
+         const struct pvr_volcanic_sampler_states *states =
+            (const void *)((const uint8_t *)drv->tex_state_mapping + s->tex_state_offset);
+         assert(s->tex_state_stride == sizeof(*states));
+         assert(img->meta[PCO_VOLCANIC_IMAGE_META_BORDER_BANK] == banks[i]);
+         const struct VOLCANIC_TEXSTATE_SAMPLER_WORD1 word =
+            pvr_csb_unpack(&states->words[banks[i]][1], TEXSTATE_SAMPLER_WORD1);
+         assert(word.bordercolor_index == expected);
+      }
       for (unsigned b = 0; b < 2; b++) {
          const struct pvr_descriptor_set_layout_binding *binding =
             &drv->layout->bindings[b];
@@ -1855,6 +1878,36 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       p_vkFreeMemory(device, rt1.memory, NULL);
    }
 
+   {
+      const VkFormat formats[] = { VK_FORMAT_R8G8_SINT, VK_FORMAT_R16G16B16_UINT,
+                                   VK_FORMAT_S8_UINT, VK_FORMAT_R8G8B8A8_UINT };
+      struct transfer_test_image images[ARRAY_SIZE(formats)];
+      VkImageView views[ARRAY_SIZE(formats)];
+      for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
+         images[i] = make_test_image(p_vkGetDeviceProcAddr, device, formats[i],
+                                     (VkExtent3D){ 1, 1, 1 }, 1, 1,
+                                     VK_IMAGE_USAGE_SAMPLED_BIT);
+         const VkImageViewCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = images[i].image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = formats[i], .subresourceRange = {
+               formats[i] == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT
+                                               : VK_IMAGE_ASPECT_COLOR_BIT,
+               0, 1, 0, 1,
+            },
+         };
+         assert(p_vkCreateImageView(device, &info, NULL, &views[i]) == VK_SUCCESS);
+      }
+      for (unsigned custom = 0; custom < 2; custom++)
+         check_sampler_borders(p_vkGetDeviceProcAddr, device, views, true, custom);
+      for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
+         p_vkDestroyImageView(device, views[i], NULL);
+         p_vkUnmapMemory(device, images[i].memory);
+         p_vkDestroyImage(device, images[i].image, NULL);
+         p_vkFreeMemory(device, images[i].memory, NULL);
+      }
+   }
+
    /* Verify >4 dw 4-RT MRT + D32S8 (T5_scene3d_srgb pattern:
     * RGBA8 + RGBA16F + B10G11R11F + BGRA8_SRGB + D32_SFLOAT_S8_UINT) sets
     * 8DW output ctrl, partition_mask, ISP_XTP_PIPE_ENABLE 8DW, and per-RT
@@ -1902,9 +1955,9 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       };
       VkImageView rg_view;
       assert(p_vkCreateImageView(device, &rg_info, NULL, &rg_view) == VK_SUCCESS);
+      const VkImageView float_views[] = { rg_view, views[2], views[3], views[0] };
       for (unsigned custom = 0; custom < 2; custom++)
-         check_combined_borders(p_vkGetDeviceProcAddr, device, rg_view,
-                                views[2], views[3], views[0], custom);
+         check_sampler_borders(p_vkGetDeviceProcAddr, device, float_views, false, custom);
       p_vkDestroyImageView(device, rg_view, NULL);
       p_vkUnmapMemory(device, rg.memory);
       p_vkDestroyImage(device, rg.image, NULL);

@@ -196,6 +196,12 @@ struct pvr_buffer_descriptor {
 static_assert(sizeof(struct pvr_buffer_descriptor) == 4 * sizeof(uint32_t),
               "pvr_buffer_descriptor size is invalid.");
 
+/* Contiguous TPU slots for a separate Volcanic sampler. */
+#define PVR_VOLCANIC_INT_BORDER_BANKS 3U
+struct pvr_volcanic_sampler_states {
+   uint64_t words[PVR_VOLCANIC_INT_BORDER_BANKS][ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
+};
+
 struct pvr_sampler_descriptor {
    uint64_t words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
    uint32_t meta[PCO_SAMPLER_META_COUNT];

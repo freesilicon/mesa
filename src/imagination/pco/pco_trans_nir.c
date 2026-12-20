@@ -2713,6 +2713,45 @@ static pco_instr *lower_load_tex_smp_state_meta(trans_ctx *tctx,
    return pco_mov(&tctx->b, dest, state_words, .rpt = chans);
 }
 
+/* Volcanic SMP consumes heap indices. For separate integer samples the
+ * image selects one of three adjacent sampler slots at the point of use.
+ * Materialize dynamic shared indices here, before adding the selector.
+ */
+static pco_ref volcanic_smp_index(trans_ctx *tctx, pco_ref state,
+                                  pco_ref elem, pco_ref stride)
+{
+   state = pco_ref_chans(state, 1);
+   if (pco_ref_is_null(elem))
+      return state;
+
+   pco_ref index = pco_ref_new_ssa32(tctx->func);
+   pco_dynidx(&tctx->b, index, pco_ref_null(), state, pco_ref_null(),
+              elem, stride, .rpt = 1);
+   return index;
+}
+
+static pco_ref volcanic_border_bank(trans_ctx *tctx, nir_intrinsic_instr *tex,
+                                    pco_ref state, pco_ref elem, pco_ref stride)
+{
+   unsigned set = nir_intrinsic_desc_set(tex);
+   unsigned binding = nir_intrinsic_binding(tex);
+   if (!is_in_memory_binding(&tctx->shader->data.common, set, binding, true)) {
+      return volcanic_smp_index(tctx,
+                                pco_ref_offset(state, PCO_VOLCANIC_IMAGE_SH_BORDER_BANK),
+                                elem, stride);
+   }
+
+   const bool dyn = !nir_src_is_const(tex->src[0]);
+   const unsigned word = ROGUE_NUM_TEXSTATE_DWORDS + PCO_VOLCANIC_IMAGE_META_BORDER_BANK;
+   pco_ref bank = pco_ref_new_ssa32(tctx->func);
+   trans_load_in_memory_dwords(tctx, set, binding, dyn,
+                               dyn ? 0 : nir_src_as_uint(tex->src[0]),
+                               dyn ? pco_ref_nir_src_t(&tex->src[0], tctx) : pco_ref_null(),
+                               word * sizeof(uint32_t), bank, 1,
+                               PCO_MCU_CACHE_MODE_LD_NORMAL);
+   return bank;
+}
+
 static pco_instr *lower_smp(trans_ctx *tctx,
                             nir_intrinsic_instr *intr,
                             pco_ref *dest,
@@ -2844,6 +2883,23 @@ static pco_instr *lower_smp(trans_ctx *tctx,
                                                        elem_refs[s],
                                                        stride_refs[s]);
          }
+      }
+
+      const unsigned set = nir_intrinsic_desc_set(nir_smp_state);
+      const unsigned binding = nir_intrinsic_binding(nir_smp_state);
+      if (!smp_flags.fcnorm && tctx->pco_ctx->dev_info &&
+          tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+          set < ARRAY_SIZE(common->desc_sets) &&
+          !desc_set_binding_is_comb_img_smp(set, binding, common) &&
+          !desc_set_binding_is_comb_img_smp(nir_intrinsic_desc_set(nir_tex_state),
+                                           nir_intrinsic_binding(nir_tex_state), common)) {
+         pco_ref bank = volcanic_border_bank(tctx, nir_tex_state, tex_state,
+                                             tex_state_elem, tex_state_stride);
+         tex_state = volcanic_smp_index(tctx, tex_state, tex_state_elem, tex_state_stride);
+         pco_ref base = volcanic_smp_index(tctx, smp_state, smp_state_elem, smp_state_stride);
+         smp_state = pco_ref_new_ssa32(tctx->func);
+         pco_iadd32(&tctx->b, smp_state, base, bank, pco_ref_null());
+         is_dynidx_tex_state = is_dynidx_smp_state = false;
       }
    }
 

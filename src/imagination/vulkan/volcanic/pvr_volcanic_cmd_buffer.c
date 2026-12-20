@@ -2996,6 +2996,13 @@ static bool pvr_volcanic_upload_static_desc(
          memcpy(&storage, src, sizeof(storage));
          storage.meta[PCO_VOLCANIC_IMAGE_META_LAYER_SIZE] = 0;
          tex_src = &storage;
+      } else if (binding->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+         memcpy(&storage, src, sizeof(storage));
+         if (words_fit && dst_dw + 8U <= total_sh_dw)
+            sh_buf[dst_dw + PCO_VOLCANIC_IMAGE_SH_BORDER_BANK] =
+               storage.meta[PCO_VOLCANIC_IMAGE_META_BORDER_BANK];
+         storage.meta[PCO_VOLCANIC_IMAGE_META_BORDER_BANK] = 0;
+         tex_src = &storage;
       }
       if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, tex_src, 32U, 0U,
                                                 &img_idx))
@@ -3018,9 +3025,12 @@ static bool pvr_volcanic_upload_static_desc(
    }
 
    case VK_DESCRIPTOR_TYPE_SAMPLER: {
+      const struct pvr_sampler_descriptor *desc = (const void *)src;
+      struct pvr_volcanic_sampler_states states =
+         pvr_volcanic_sampler_states(desc, false);
       uint32_t smp_idx = 0U;
-      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, src, 16U, 0U,
-                                                &smp_idx))
+      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, &states, sizeof(states),
+                                                ARRAY_SIZE(states.words) - 1U, &smp_idx))
          return false;
       if (words_fit && dst_dw + 4U <= total_sh_dw) {
          sh_buf[dst_dw + 0U] = smp_idx;
@@ -3030,10 +3040,13 @@ static bool pvr_volcanic_upload_static_desc(
                    src + ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * sizeof(uint64_t),
                    PCO_SAMPLER_META_COUNT * sizeof(uint32_t));
          }
-         if (!pvr_volcanic_upload_gather_sampler(cmd_buffer, src,
-                                                 dst_dw + 8U < total_sh_dw,
-                                                 &sh_buf[dst_dw + 8U]))
-            return false;
+         if (dst_dw + 8U < total_sh_dw) {
+            states = pvr_volcanic_sampler_states(desc, true);
+            if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, &states, sizeof(states),
+                                                      ARRAY_SIZE(states.words) - 1U,
+                                                      &sh_buf[dst_dw + 8U]))
+               return false;
+         }
       }
       break;
    }

@@ -162,11 +162,22 @@ static void pvr_volcanic_write_sampler(
    const struct pvr_sampler_descriptor *desc = sampler ? &sampler->descriptor : NULL;
    struct pvr_sampler_descriptor adjusted;
 
-   /* Select the encoding for this pair, not for the shared sampler. */
-   if (format != VK_FORMAT_UNDEFINED && sampler &&
-       (sampler->border_color_table_index == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK ||
-        sampler->vk.border_color == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT)) {
-      const uint32_t index = pvr_volcanic_combined_border_index(sampler, format);
+   /* A separate sampler can be paired with different views in one shader.
+    * Save both alternate indices for regular and gather state uploads.
+    */
+   if (binding->type == VK_DESCRIPTOR_TYPE_SAMPLER && sampler) {
+      adjusted = *desc;
+      adjusted.meta[PCO_VOLCANIC_SAMPLER_META_BORDER_AR] =
+         pvr_volcanic_border_index(sampler, BORDER_AR);
+      adjusted.meta[PCO_VOLCANIC_SAMPLER_META_BORDER_RGA] =
+         pvr_volcanic_border_index(sampler, BORDER_RGA);
+      desc = &adjusted;
+   } else if (format != VK_FORMAT_UNDEFINED && sampler &&
+              (sampler->border_color_table_index == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK ||
+               sampler->border_color_table_index == VK_BORDER_COLOR_INT_OPAQUE_BLACK ||
+               vk_border_color_is_custom(sampler->vk.border_color))) {
+      const uint32_t index = pvr_volcanic_border_index(
+         sampler, pvr_volcanic_border_bank(format));
       if (index != sampler->border_color_table_index) {
          adjusted = *desc;
          adjusted.words[1] = pvr_volcanic_pack_tex_sampler_word1(index);
@@ -187,7 +198,13 @@ static void pvr_volcanic_write_sampler(
       }
    }
 
-   if (tex_dst && binding->tex_state_stride >= offset + sizeof(desc->words)) {
+   if (tex_dst && binding->type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+      struct pvr_volcanic_sampler_states states = { 0 };
+      if (desc)
+         states = pvr_volcanic_sampler_states(desc, false);
+      assert(binding->tex_state_stride == sizeof(states));
+      memcpy(tex_dst, &states, sizeof(states));
+   } else if (tex_dst && binding->tex_state_stride >= offset + sizeof(desc->words)) {
       if (desc)
          memcpy(tex_dst + offset, desc->words, sizeof(desc->words));
       else
@@ -267,8 +284,16 @@ static void pvr_volcanic_write_image(
       } else if (binding->stride >= sizeof(iview->image_state[0])) {
          memcpy(dst, &iview->image_state[state_type],
                 sizeof(iview->image_state[0]));
-         if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
-             iview->vk.layer_count > 1) {
+         if (binding->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+            /* Only the shader copy carries the selector. Keep WORD3.hi
+             * intact: it includes the compression mode.
+             */
+            struct pvr_image_descriptor *desc = (void *)dst;
+            const unsigned bank = pvr_volcanic_border_bank(iview->vk.format);
+            desc->meta[PCO_VOLCANIC_IMAGE_META_BORDER_BANK] =
+               bank < PVR_VOLCANIC_INT_BORDER_BANKS ? bank : BORDER_RGBA;
+         } else if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                    iview->vk.layer_count > 1) {
             /* DMA atomics need the physical pitch including mip tails and
              * layer padding. Keep the separate TPU descriptor pristine.
              */
