@@ -13010,6 +13010,68 @@ static bool shader_has_loop(const nir_shader *nir)
    return false;
 }
 
+static void test_volcanic_fragment_ubo_loop(pco_ctx *ctx)
+{
+   enum { INDEXED, DONT_UNROLL, LARGE_BODY, LONG_LOOP, INVARIANT };
+   for (unsigned mode = INDEXED; mode <= INVARIANT; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "fragment_ubo_loop");
+      b.shader->info.internal = false;
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                               glsl_float_type(), "out");
+      out->data.location = FRAG_RESULT_DATA0;
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, 2, 32, nir_imm_int(&b, 0), .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 3, 32, idx, .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_deref_instr *array = nir_build_deref_cast(
+         &b, desc, nir_var_mem_ubo, glsl_array_type(glsl_float_type(), 16, 16), 0);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "index");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_float(&b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      if (mode == DONT_UNROLL)
+         loop->control = nir_loop_control_dont_unroll;
+      nir_def *i = nir_load_var(&b, iv);
+      nir_def *index = mode == INVARIANT ? nir_imm_int(&b, 0) : i;
+      nir_def *x = nir_load_deref(&b, nir_build_deref_array(&b, array, index));
+      nir_def *sum = nir_load_var(&b, acc);
+      /* Keep the loop above the generic unroll cost threshold. */
+      for (unsigned j = 0; j < (mode == LARGE_BODY ? 128 : 64); j++)
+         sum = nir_ffma(&b, sum, x, x);
+      nir_store_var(&b, acc, sum, 1);
+      nir_def *next = nir_iadd_imm(&b, i, 1);
+      nir_store_var(&b, iv, next, 1);
+      nir_push_if(&b, nir_uge_imm(&b, next, mode == LONG_LOOP ? 16 : 8));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, loop);
+      nir_store_var(&b, out, nir_load_var(&b, acc), 1);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(ctx, b.shader, &data);
+      test_check(shader_has_loop(b.shader) == (mode != INDEXED),
+                 "fragment UBO expansion respects loop controls and size limits");
+      unsigned seen = 0;
+      nir_foreach_block (block, b.impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (deref->deref_type == nir_deref_type_array &&
+                nir_deref_mode_is(deref, nir_var_mem_ubo) &&
+                nir_src_is_const(deref->arr.index))
+               seen |= BITFIELD_BIT(nir_src_as_uint(deref->arr.index));
+         }
+      }
+      const unsigned expected = mode == INDEXED ? 0xff : mode == INVARIANT;
+      test_check(seen == expected, "constant UBO subscripts");
+      ralloc_free(b.shader);
+   }
+}
+
 static pco_shader *compile_volcanic_cs_lowered(pco_ctx *ctx,
                                                nir_shader *nir,
                                                pco_data *data,
@@ -14909,6 +14971,7 @@ int main(void)
    test_volcanic_register_spill_multi_src_and_vec(volcanic_ctx);
    test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(volcanic_ctx);
    test_volcanic_isp_feedback_and_large_shareds(volcanic_ctx);
+   test_volcanic_fragment_ubo_loop(volcanic_ctx);
    test_volcanic_graphics_codegen_perf(volcanic_ctx);
    test_volcanic_async_smp_pipelining(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
