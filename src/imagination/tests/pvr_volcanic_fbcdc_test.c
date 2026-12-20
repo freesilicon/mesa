@@ -11,15 +11,61 @@
 #undef NDEBUG
 #include <assert.h>
 
+#include "compiler/spirv/spirv.h"
 #include "hwdef/volcanic_hw_defs.h"
 #include "pvr_csb.h"
 #include "pvr_device_info.h"
 #include "pvr_formats.h"
+#include "volcanic/pvr_volcanic_blit_spv.h"
 #include "volcanic/pvr_volcanic_csb.h"
 #include "volcanic/pvr_volcanic_fbcdc.h"
 
+/* Check the actual readback shader, not just the transfer mode. Each
+ * unsigned float packer branches on isnan and feeds a constant to a phi
+ * from the true block. Follow those edges without assuming specific IDs.
+ */
+static void check_ufloat_readback_nan(void)
+{
+   const uint32_t *code = pvr_volcanic_fbcdc_i2b_cs_spv;
+   const uint32_t count = ARRAY_SIZE(pvr_volcanic_fbcdc_i2b_cs_spv);
+   const uint32_t expected[] = { 0x7e0, 0x7e0, 0x3f0 };
+   uint32_t nan_condition = 0, nan_block = 0, channel = 0;
+
+   for (uint32_t i = 5; i < count; i += code[i] >> SpvWordCountShift) {
+      const uint32_t *op = &code[i];
+      const uint32_t words = op[0] >> SpvWordCountShift;
+      assert(words && words <= count - i);
+      switch (op[0] & SpvOpCodeMask) {
+      case SpvOpIsNan:
+         nan_condition = op[2];
+         break;
+      case SpvOpBranchConditional:
+         if (op[1] == nan_condition)
+            nan_block = op[2];
+         break;
+      case SpvOpPhi:
+         for (uint32_t j = 3; j + 1 < words; j += 2) {
+            if (op[j + 1] != nan_block)
+               continue;
+
+            assert(channel < ARRAY_SIZE(expected));
+            uint32_t k = 5;
+            while (k < i && !((code[k] & SpvOpCodeMask) == SpvOpConstant &&
+                              code[k + 2] == op[j]))
+               k += code[k] >> SpvWordCountShift;
+            assert(k < i && code[k + 3] == expected[channel]);
+            channel++;
+         }
+         break;
+      }
+   }
+   assert(channel == ARRAY_SIZE(expected));
+}
+
 int main(void)
 {
+   check_ufloat_readback_nan();
+
    /* 1. encoded_vaddr construction (default 2048 slots & large 32 slots). */
    assert(pvr_volcanic_fbcdc_encode_vaddr(0U, false) ==
           UINT64_C(0x800000000000));
