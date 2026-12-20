@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          19U
+#define PVR_VOLCANIC_CACHE_VERSION          20U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -720,15 +720,17 @@ static void pvr_volcanic_setup_compute_data(const struct pvr_device_info *dev_in
       }
    }
 
-   /* The local-ID-only primary PDS path can stall on CSF4 with indexed
-    * inline loads. Keep the WorkGroupID task and its Common Store allocation
-    * for these dispatches even when the shader only reads the local index.
+   /* The local-ID-only primary PDS path stalls the CSF4 CDM before launching
+    * USC work (no IF1/coeff-update task and usc_common_size == 0). Keep the
+    * WorkGroupID task and its Common Store allocation for CSF4 dispatches that
+    * read the local index.
     */
    const uint32_t cdm_csf =
       dev_info ? PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U)
                : 5U;
-   const bool keep_wgid = cdm_csf == 4U && data->common.uses.indexed_inline_ubo &&
-                          data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count;
+   const bool keep_wgid =
+      cdm_csf == 4U &&
+      data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count > 0U;
    for (unsigned i = 0; i < ARRAY_SIZE(coeff_sys_vals); i++) {
       gl_system_value sv = coeff_sys_vals[i];
       if (BITSET_TEST(nir->info.system_values_read, sv) ||
