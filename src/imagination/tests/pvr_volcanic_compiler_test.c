@@ -7321,30 +7321,50 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
       ralloc_free(b.shader);
    }
 
-   /* 2. 4x MSAA fragment shader with discard/demote must keep ISP feedback
-    *    through production preprocess -> lower ordering (no manual gather).
+   /* A disabled dynamic alpha test produces no demotions. It must not
+    * re-test incoming coverage when lowering its demote mask.
     */
    {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx), "dynamic_alpha");
+      b.shader->info.internal = false;
+      nir_store_output(&b, nir_imm_vec4(&b, 1, 0, 1, 0.5), nir_imm_int(&b, 0),
+                       .src_type = nir_type_float32,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+      pco_nir_lower_alpha_to_coverage(b.shader);
+      test_check(shader_has_intrinsic(b.shader, nir_intrinsic_load_sample_id) &&
+                    !shader_has_intrinsic(b.shader, nir_intrinsic_load_sample_mask_in),
+                 "alpha demotion must only test the generated mask");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Conditional discard needs ISP feedback, not a sample-zero test.
+    * Exercise both the reusable body and the final linked shader.
+    */
+   for (unsigned deferred = 0; deferred < 2; deferred++) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                      pco_ctx_nir_options(volcanic_ctx),
                                                      "volcanic_msaa4_discard_fs");
       b.shader->info.internal = false;
-      nir_demote(&b);
+      nir_discard_if(&b, nir_load_front_face(&b, 1));
 
       pco_data data = { 0 };
+      data.fs.gpl_defer_epilogue = deferred;
       data.fs.z_replicate = ~0u;
       data.fs.rasterization_samples = 4U;
 
       pco_preprocess_nir(volcanic_ctx, b.shader, &data);
       pco_lower_nir(volcanic_ctx, b.shader, &data);
-      if (data.fs.uses.no_isp_feedback)
-         abort();
+      test_check(data.fs.uses.discard && !data.fs.uses.sample_shading &&
+                    shader_has_intrinsic(b.shader, nir_intrinsic_isp_feedback_pco) &&
+                    !shader_has_intrinsic(b.shader, nir_intrinsic_load_sample_id),
+                 "pixel-rate discard must preserve nonzero samples");
 
       ralloc_free(b.shader);
    }
 
-   /* 3. 4x MSAA fragment shader writing gl_FragDepth must keep ISP feedback. */
-   {
+   /* 3. The same holds for depth feedback without an explicit discard. */
+   for (unsigned deferred = 0; deferred < 2; deferred++) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                      pco_ctx_nir_options(volcanic_ctx),
                                                      "volcanic_msaa4_depth_fs");
@@ -7355,13 +7375,16 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
       nir_store_var(&b, out_z, nir_imm_float(&b, 0.5f), 0x1);
 
       pco_data data = { 0 };
+      data.fs.gpl_defer_epilogue = deferred;
       data.fs.z_replicate = ~0u;
       data.fs.rasterization_samples = 4U;
 
       pco_preprocess_nir(volcanic_ctx, b.shader, &data);
       pco_lower_nir(volcanic_ctx, b.shader, &data);
-      if (data.fs.uses.no_isp_feedback)
-         abort();
+      test_check(data.fs.uses.depth_feedback && !data.fs.uses.sample_shading &&
+                    shader_has_intrinsic(b.shader, nir_intrinsic_isp_feedback_pco) &&
+                    !shader_has_intrinsic(b.shader, nir_intrinsic_load_sample_id),
+                 "pixel-rate depth export must preserve nonzero samples");
 
       ralloc_free(b.shader);
    }

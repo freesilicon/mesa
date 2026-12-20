@@ -765,8 +765,13 @@ static bool lower_demote_samples(nir_builder *b,
 
    b->cursor = nir_before_instr(&intr->instr);
 
-   nir_def *to_keep = nir_u2u32(b, nir_inot(b, intr->src[0].ssa));
-   insert_sample_check(b, to_keep);
+   /* Demote only the requested samples. In particular, a dynamically
+    * disabled alpha test produces an empty demote mask and must be a
+    * no-op even when a pixel-rate invocation doesn't cover sample zero.
+    */
+   nir_def *demote = nir_u2u32(b, intr->src[0].ssa);
+   nir_def *bit = nir_ishl(b, nir_imm_int(b, 1), nir_load_sample_id(b));
+   nir_discard_if(b, nir_ine_imm(b, nir_iand(b, demote, bit), 0));
    nir_instr_remove(&intr->instr);
 
    return true;

@@ -3400,6 +3400,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
           BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) != 0;
       const bool writes_depth =
          (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) != 0;
+      /* The mask store becomes a discard indexed by SampleId. At pixel
+       * rate that would apply one bit to the entire fragment.
+       */
+      if (is_volcanic && writes_sample_mask && data->fs.rasterization_samples > 1)
+         data->fs.uses.sample_shading = true;
+
       const bool reads_coverage_or_helper =
          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN) ||
          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_HELPER_INVOCATION) ||
@@ -3457,10 +3463,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_opt_peephole_select, &peep_opts);
       if (!data->fs.gpl_epilogue)
          NIR_PASS(_, nir, pco_nir_lower_interpolation, &data->fs);
+      /* Volcanic already applies raster coverage and the draw sample mask.
+       * ISP feedback alone doesn't imply sample-rate execution: inserting
+       * a SampleId test here can reject a whole pixel missing sample zero.
+       */
       if (!internal && !no_isp_feedback &&
-          (!is_volcanic || writes_sample_mask ||
-           data->fs.rasterization_samples > 1U ||
-           data->fs.uses.alpha_to_coverage))
+          (!is_volcanic || writes_sample_mask || data->fs.uses.alpha_to_coverage))
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
