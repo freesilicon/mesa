@@ -1642,15 +1642,18 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                : usclib_tex_state_array_max(b, tex_state);
          array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
 
+         /* Request IMAGE_WORD2 as a pair so shared-register descriptors
+          * account for the leading heap index, unlike in-memory sets.
+          */
+         const bool volcanic = dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
          nir_def *tex_meta = nir_load_tex_meta_pco(b,
-                                                   PCO_IMAGE_META_COUNT,
+                                                   volcanic ? 2U : PCO_IMAGE_META_COUNT,
                                                    elem,
                                                    .desc_set = desc_set,
                                                    .binding = binding);
-
-         nir_def *array_stride =
-            nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
-
+         unsigned layer_size = volcanic ? PCO_VOLCANIC_IMAGE_META_LAYER_SIZE
+                                        : PCO_IMAGE_META_LAYER_SIZE;
+         nir_def *array_stride = nir_channel(b, tex_meta, layer_size);
          nir_def *array_offset = nir_imul(b, array_index, array_stride);
          twiddled_offset = nir_iadd(b, twiddled_offset, array_offset);
       }
