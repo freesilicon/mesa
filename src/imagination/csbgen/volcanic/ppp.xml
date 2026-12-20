@@ -31,11 +31,11 @@ and 16-byte indirect Pixel Shader Descriptor Table definitions.
     <value name="CULL_CW" value="1" />
     <value name="CULL_CCW" value="2" />
   </enum>
-  <!-- [V-HW:hw_csb_render_compute] enum FLATSHADE -->
+  <!-- [UPSTREAM-ROGUE] enum FLATSHADE -->
   <enum name="FLATSHADE">
-    <value name="VTX_VERTEX_0" value="0" />
-    <value name="VTX_VERTEX_1" value="1" />
-    <value name="VTX_VERTEX_2" value="2" />
+    <value name="VTX_VERTEX_0" value="1" />
+    <value name="VTX_VERTEX_1" value="2" />
+    <value name="VTX_VERTEX_2" value="3" />
   </enum>
   <!-- [UPSTREAM-ROGUE] enum GS_OUTPUT_TOPOLOGY -->
   <enum name="GS_OUTPUT_TOPOLOGY">

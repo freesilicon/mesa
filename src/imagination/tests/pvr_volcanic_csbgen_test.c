@@ -30,6 +30,57 @@ static void test_check(bool cond, const char *expr)
    }
 }
 
+static void test_provoking_vertex(struct pvr_volcanic_dce_shader_info vs,
+                                  struct pvr_volcanic_ppp_single_vp_info ppp)
+{
+   const VkPrimitiveTopology topologies[] = {
+      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
+      VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+      VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(topologies); i++) {
+      const bool fan = topologies[i] == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+      for (unsigned last = 0; last < 2; last++) {
+         const uint32_t vertex = pvr_volcanic_flat_vertex(topologies[i], last);
+         const uint32_t expected = last ? VOLCANIC_DCE_FLATSHADE_CTRL_LAST :
+                                   fan ? VOLCANIC_DCE_FLATSHADE_CTRL_FIRST :
+                                         VOLCANIC_DCE_FLATSHADE_CTRL_DEFAULT;
+         uint64_t shader[3];
+         vs.flatshade_ctrl = vertex;
+         pvr_volcanic_pack_dce_shader_state(&vs, shader);
+         assert(((shader[0] >> 37) & 3) == expected);
+
+         uint32_t words[23];
+         ppp.flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_0 + vertex;
+         assert(pvr_volcanic_pack_ppp_single_viewport_state(
+                   &ppp, words, ARRAY_SIZE(words)) > 18);
+         assert(((words[18] >> 7) & 3) == (last ? 3 : fan ? 2 : 1));
+
+         const struct pvr_volcanic_coeff_pds_info info = {
+            .smooth = 1, .flat = 1, .flat_vertex = vertex,
+         };
+         const struct pvr_volcanic_coeff_pds_mapped_info mapped = {
+            .flat_vertex = vertex,
+            .entry_count = 2,
+            .entries = {
+               { .src_slot = 1, .count = 1, .persp = true },
+               { .src_slot = 2, .dest_cf_set = 1, .count = 1, .flat = true },
+            },
+         };
+         struct pvr_volcanic_compute_pds_prog a, b;
+         pvr_volcanic_emit_coeff_pds(&info, &a);
+         pvr_volcanic_emit_coeff_pds_mapped(&mapped, &b);
+         assert(a.data_size_dw == 4 && b.data_size_dw == 4);
+         assert(memcmp(a.data, b.data, 4 * sizeof(uint32_t)) == 0);
+         assert(((a.data[0] >> 24) & 3) == VOLCANIC_PDSINST_DOUTI_SHADEMODEL_GOURUAD);
+         assert(((a.data[2] >> 24) & 3) == expected);
+      }
+   }
+}
+
 int main(void)
 {
    assert(pvr_volcanic_instance_attribute_index(5, 7, 0) == 5);
@@ -1236,7 +1287,7 @@ int main(void)
    ppp_notex_info.vtxsize = 4U;
    ppp_notex_info.psprite_size_pres = false;
    ppp_notex_info.pres_prim_id_mode = false;
-   ppp_notex_info.flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_1;
+   ppp_notex_info.flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_0;
    uint32_t ppp_notex_words[23] = { 0 };
    uint32_t ppp_notex_len = pvr_volcanic_pack_ppp_single_viewport_state(
       &ppp_notex_info, ppp_notex_words, ARRAY_SIZE(ppp_notex_words));
@@ -1244,7 +1295,8 @@ int main(void)
    assert(ppp_notex_words[0] == 0x00ff0d07U); /* pres_pds_data_addr == 0 */
    assert(ppp_notex_words[2] == 0x002e0f00U); /* pointlinewidth = 15 (1.0*16-1) */
    assert(ppp_notex_words[14] == 0x04010000U); /* vtxsize=4, rhw=1, psprite=0 */
-   assert(ppp_notex_words[18] == 0x000106a0U); /* pres_prim_id=0, flatshade_vtx=VTX1 */
+   assert(ppp_notex_words[18] == 0x000106a0U); /* pres_prim_id=0, flatshade_vtx=VTX0 */
+   test_provoking_vertex(dsh_vs, ppp_notex_info);
 
    /* Stencil disabled: pres_ispctl_fb=0, ISPB omitted -> 21 dw, 0x00ff0d03. */
    struct pvr_volcanic_ppp_single_vp_info ppp_nostencil_info = ppp_notex_info;
@@ -2095,7 +2147,7 @@ int main(void)
          .f32_linear = 2U,
          .winding_ccw = true,
          .clip_mode = false,
-         .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_1,
+         .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_0,
          .cullmode = VOLCANIC_TA_CULLMODE_CULL_CW,
       };
       for (uint32_t v = 0U; v < 4U; v++) {
