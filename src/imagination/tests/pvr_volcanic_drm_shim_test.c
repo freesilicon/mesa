@@ -11725,8 +11725,293 @@ static void check_depth_only_nofs_and_d24s8_swizzle(void)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static int run_csf4_local_id_keeps_wgid(void)
+{
+   static const uint32_t local_id_only_spv[] = {
+      0x07230203, 0x00010500, 0x0008000b, 0x0000001d, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+      0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+      0x0007000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00000013, 0x00060010,
+      0x00000004, 0x00000011, 0x00000008, 0x00000001, 0x00000001, 0x00030003, 0x00000002, 0x000001cc,
+      0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00030005, 0x00000008, 0x00000069, 0x00080005,
+      0x0000000b, 0x4c5f6c67, 0x6c61636f, 0x6f766e49, 0x69746163, 0x44496e6f, 0x00000000, 0x00030005,
+      0x00000011, 0x0074754f, 0x00040006, 0x00000011, 0x00000000, 0x00000076, 0x00030005, 0x00000013,
+      0x00000000, 0x00040047, 0x0000000b, 0x0000000b, 0x0000001b, 0x00040047, 0x00000010, 0x00000006,
+      0x00000004, 0x00030047, 0x00000011, 0x00000002, 0x00050048, 0x00000011, 0x00000000, 0x00000023,
+      0x00000000, 0x00040047, 0x00000013, 0x00000021, 0x00000000, 0x00040047, 0x00000013, 0x00000022,
+      0x00000000, 0x00040047, 0x0000001c, 0x0000000b, 0x00000019, 0x00020013, 0x00000002, 0x00030021,
+      0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x00040020, 0x00000007,
+      0x00000007, 0x00000006, 0x00040017, 0x00000009, 0x00000006, 0x00000003, 0x00040020, 0x0000000a,
+      0x00000001, 0x00000009, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000001, 0x0004002b, 0x00000006,
+      0x0000000c, 0x00000000, 0x00040020, 0x0000000d, 0x00000001, 0x00000006, 0x0003001d, 0x00000010,
+      0x00000006, 0x0003001e, 0x00000011, 0x00000010, 0x00040020, 0x00000012, 0x0000000c, 0x00000011,
+      0x0004003b, 0x00000012, 0x00000013, 0x0000000c, 0x00040015, 0x00000014, 0x00000020, 0x00000001,
+      0x0004002b, 0x00000014, 0x00000015, 0x00000000, 0x00040020, 0x00000018, 0x0000000c, 0x00000006,
+      0x0004002b, 0x00000006, 0x0000001a, 0x00000008, 0x0004002b, 0x00000006, 0x0000001b, 0x00000001,
+      0x0006002c, 0x00000009, 0x0000001c, 0x0000001a, 0x0000001b, 0x0000001b, 0x00050036, 0x00000002,
+      0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000007, 0x00000008,
+      0x00000007, 0x00050041, 0x0000000d, 0x0000000e, 0x0000000b, 0x0000000c, 0x0004003d, 0x00000006,
+      0x0000000f, 0x0000000e, 0x0003003e, 0x00000008, 0x0000000f, 0x0004003d, 0x00000006, 0x00000016,
+      0x00000008, 0x0004003d, 0x00000006, 0x00000017, 0x00000008, 0x00060041, 0x00000018, 0x00000019,
+      0x00000013, 0x00000015, 0x00000016, 0x0003003e, 0x00000019, 0x00000017, 0x000100fd, 0x00010038,
+   };
+
+   assert(setenv("PVR_DEBUG", "cs", 1) == 0);
+   assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
+
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   const VkApplicationInfo app_info = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "csf4_local_id_wgid",
+      .apiVersion = VK_API_VERSION_1_2,
+   };
+   const VkInstanceCreateInfo inst_ci = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app_info,
+   };
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&inst_ci, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, &pdev) == VK_SUCCESS);
+
+   const float qprio = 1.0f;
+   const VkDeviceQueueCreateInfo qci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0U,
+      .queueCount = 1U,
+      .pQueuePriorities = &qprio,
+   };
+   const VkDeviceCreateInfo dci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &qci,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &dci, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkGetDeviceQueue);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreateComputePipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkCreateDescriptorPool);
+   LOAD_DEV(vkDestroyDescriptorPool);
+   LOAD_DEV(vkAllocateDescriptorSets);
+   LOAD_DEV(vkUpdateDescriptorSets);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdBindDescriptorSets);
+   LOAD_DEV(vkCmdDispatch);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+
+   const VkDescriptorSetLayoutBinding bind = {
+      .binding = 0U,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .descriptorCount = 1U,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo dsl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1U,
+      .pBindings = &bind,
+   };
+   VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+   assert(p_vkCreateDescriptorSetLayout(device, &dsl_ci, NULL, &dsl) == VK_SUCCESS);
+   const VkPipelineLayoutCreateInfo pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1U,
+      .pSetLayouts = &dsl,
+   };
+   VkPipelineLayout pl = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &pl_ci, NULL, &pl) == VK_SUCCESS);
+   const VkShaderModuleCreateInfo sm_ci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(local_id_only_spv),
+      .pCode = local_id_only_spv,
+   };
+   VkShaderModule sm = VK_NULL_HANDLE;
+   assert(p_vkCreateShaderModule(device, &sm_ci, NULL, &sm) == VK_SUCCESS);
+   const VkComputePipelineCreateInfo pipe_ci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = sm,
+         .pName = "main",
+      },
+      .layout = pl,
+   };
+   VkPipeline pipe = VK_NULL_HANDLE;
+   assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1U, &pipe_ci, NULL, &pipe) == VK_SUCCESS);
+
+   const VkBufferCreateInfo buf_ci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 64U,
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   VkBuffer buf = VK_NULL_HANDLE;
+   assert(p_vkCreateBuffer(device, &buf_ci, NULL, &buf) == VK_SUCCESS);
+   VkMemoryRequirements req;
+   p_vkGetBufferMemoryRequirements(device, buf, &req);
+   const VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size,
+      .memoryTypeIndex = 0U,
+   };
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &mai, NULL, &mem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, buf, mem, 0U) == VK_SUCCESS);
+
+   const VkDescriptorPoolSize pool_sz = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U };
+   const VkDescriptorPoolCreateInfo dp_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 1U,
+      .poolSizeCount = 1U,
+      .pPoolSizes = &pool_sz,
+   };
+   VkDescriptorPool dp = VK_NULL_HANDLE;
+   assert(p_vkCreateDescriptorPool(device, &dp_ci, NULL, &dp) == VK_SUCCESS);
+   const VkDescriptorSetAllocateInfo dsai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = dp,
+      .descriptorSetCount = 1U,
+      .pSetLayouts = &dsl,
+   };
+   VkDescriptorSet ds = VK_NULL_HANDLE;
+   assert(p_vkAllocateDescriptorSets(device, &dsai, &ds) == VK_SUCCESS);
+   const VkDescriptorBufferInfo dbi = { .buffer = buf, .offset = 0U, .range = 64U };
+   const VkWriteDescriptorSet wds = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = ds,
+      .dstBinding = 0U,
+      .descriptorCount = 1U,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .pBufferInfo = &dbi,
+   };
+   p_vkUpdateDescriptorSets(device, 1U, &wds, 0U, NULL);
+
+   const VkCommandPoolCreateInfo cp_ci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .queueFamilyIndex = 0U,
+   };
+   VkCommandPool cp = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &cp_ci, NULL, &cp) == VK_SUCCESS);
+   const VkCommandBufferAllocateInfo cbai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cp,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   };
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &cbai, &cmd) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+   assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+   p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+   p_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0U, 1U, &ds, 0U, NULL);
+   p_vkCmdDispatch(cmd, 1U, 1U, 1U);
+   assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+   VkQueue queue = VK_NULL_HANDLE;
+   p_vkGetDeviceQueue(device, 0U, 0U, &queue);
+   const VkSubmitInfo si = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cmd,
+   };
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   p_vkDestroyCommandPool(device, cp, NULL);
+   p_vkDestroyDescriptorPool(device, dp, NULL);
+   p_vkFreeMemory(device, mem, NULL);
+   p_vkDestroyBuffer(device, buf, NULL);
+   p_vkDestroyPipeline(device, pipe, NULL);
+   p_vkDestroyShaderModule(device, sm, NULL);
+   p_vkDestroyPipelineLayout(device, pl, NULL);
+   p_vkDestroyDescriptorSetLayout(device, dsl, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   return 0;
+}
+
+static void check_csf4_local_id_keeps_wgid(const char *bvnc, bool expect_wgid)
+{
+   int pipefd[2];
+   assert(pipe(pipefd) == 0);
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      close(pipefd[0]);
+      assert(dup2(pipefd[1], STDERR_FILENO) >= 0);
+      close(pipefd[1]);
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
+      assert(setenv("PVR_TEST_CSF4_LOCAL_ID_CHILD", "1", 1) == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   close(pipefd[1]);
+   char buf[65536];
+   size_t total = 0U;
+   while (total < sizeof(buf) - 1U) {
+      ssize_t n = read(pipefd[0], buf + total, sizeof(buf) - 1U - total);
+      if (n <= 0)
+         break;
+      total += (size_t)n;
+   }
+   buf[total] = '\0';
+   close(pipefd[0]);
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+   if (expect_wgid) {
+      assert(strstr(buf, "coeffs=3") != NULL);
+      assert(strstr(buf, "pds_code: dcb40002 f4001b01 f0002301 f8001002 d2800000") != NULL);
+      assert(strstr(buf, "00001001 00700000") != NULL);
+   } else {
+      assert(strstr(buf, "coeffs=0") != NULL);
+      assert(strstr(buf, "pds_code: f0001b01 f8001002 d2800000") != NULL);
+      assert(strstr(buf, "00001000 00700000") != NULL);
+   }
+   printf("PASS: %s local-ID-only compute PDS (%s)\n",
+          bvnc, expect_wgid ? "keeps IF1/WGID" : "3-dw local-ID-only");
+}
+
 int main(void)
 {
+   if (getenv("PVR_TEST_CSF4_LOCAL_ID_CHILD"))
+      return run_csf4_local_id_keeps_wgid();
+
    const char *env = getenv("PVR_VOLCANIC_CDM_FENCE_MODE");
    const char *keep = getenv("PVR_VOLCANIC_KEEP_PDS_FENCE");
    if (env || keep) {
@@ -11763,5 +12048,7 @@ int main(void)
    check_cs_shareds_over_128_and_512("70.3.2448.1042");
    check_cs_shareds_over_128_and_512("71.2.2448.1212");
    check_depth_only_nofs_and_d24s8_swizzle();
+   check_csf4_local_id_keeps_wgid("70.3.2448.1042", true);
+   check_csf4_local_id_keeps_wgid("71.2.2448.1212", false);
    return 0;
 }
