@@ -7200,7 +7200,7 @@ static int run_shim_test_cache(enum fence_mode mode,
          assert(feat12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE);
          assert(feat12.shaderStorageBufferArrayNonUniformIndexing == VK_TRUE);
          assert(feat12.shaderUniformTexelBufferArrayNonUniformIndexing == VK_TRUE);
-         assert(feat12.shaderStorageImageArrayNonUniformIndexing == VK_FALSE);
+         assert(feat12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE);
          assert(feat12.shaderStorageTexelBufferArrayNonUniformIndexing == VK_FALSE);
          assert(feat12.shaderInputAttachmentArrayNonUniformIndexing == VK_FALSE);
          assert(feat12.descriptorBindingUniformBufferUpdateAfterBind == VK_TRUE);
@@ -7321,6 +7321,7 @@ static int run_shim_test_cache(enum fence_mode mode,
       .pNext = (void *)&maint6_feature,
       .shaderUniformBufferArrayNonUniformIndexing = VK_TRUE,
       .shaderSampledImageArrayNonUniformIndexing = VK_TRUE,
+      .shaderStorageImageArrayNonUniformIndexing = VK_TRUE,
       .shaderStorageBufferArrayNonUniformIndexing = VK_TRUE,
       .shaderUniformTexelBufferArrayNonUniformIndexing = VK_TRUE,
       .descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE,
