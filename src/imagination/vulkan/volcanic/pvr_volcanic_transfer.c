@@ -443,8 +443,8 @@ static void transfer_op_buffer_range(const struct pvr_volcanic_transfer_op *op,
          *size_out =
             buffer_image_copy_span(&op->buffer_image_region, image, &span) ? span : 0U;
       }
-      /* Image maps span the entire allocation (including other mip levels and
-       * BPTC shadow planes), so destination images must preserve existing bytes.
+      /* Image maps span all mip levels and layers, so destination images
+       * must preserve existing bytes outside the copy.
        */
       *preserve_out =
          is_src || to_image ||
@@ -890,6 +890,15 @@ static bool bptc_decode_shadow_region(const struct transfer_map *map,
 
    const VkFormat src_fmt = image->vk.format;
    const VkFormat shadow_fmt = pvr_volcanic_bptc_shadow_format(src_fmt);
+   /* Only the blocks may be staged. The private BO stays CPU mapped;
+    * transfer_unmap orders these stores before subsequent GPU work on both
+    * the direct and staging paths.
+    */
+   const struct transfer_map shadow = {
+      .image = map->image,
+      .data = image->bptc_shadow_bo->bo->map,
+      .size = image->bptc_shadow_plane.size,
+   };
    struct bptc_decode job = {
       .upload = upload,
       .format = src_fmt,
@@ -897,7 +906,7 @@ static bool bptc_decode_shadow_region(const struct transfer_map *map,
       .extent = block_extent,
    };
    if (!image_surface(map, sub, &job.compressed) ||
-       !image_surface_plane(map,
+       !image_surface_plane(&shadow,
                             sub,
                             &image->bptc_shadow_plane,
                             image->bptc_shadow_memlayout,

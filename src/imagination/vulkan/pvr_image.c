@@ -40,6 +40,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
 #include "util/macros.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "vk_format.h"
 #include "vk_image.h"
@@ -351,9 +352,8 @@ void pvr_image_setup_mip_levels(struct pvr_image *image)
                                    shadow_format,
                                    image->bptc_shadow_plane.physical_extent,
                                    false);
-      offset = align64(total_size, image->alignment);
-      image->bptc_shadow_plane.offset = offset;
-      total_size = offset + image->bptc_shadow_plane.size;
+      /* The decoded plane starts at the base of its own allocation. */
+      image->bptc_shadow_plane.offset = 0;
    }
 
    image->total_size = total_size;
@@ -627,6 +627,9 @@ VkResult pvr_image_init(struct pvr_device *device,
    image->has_bptc_shadow =
       device->pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
       pvr_vk_format_is_bptc(image->vk.format);
+   if (image->has_bptc_shadow && image->vk.external_handle_types)
+      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
    image->bptc_shadow_memlayout =
       image->vk.image_type == VK_IMAGE_TYPE_3D ? PVR_MEMLAYOUT_3DTWIDDLED
                                                : PVR_MEMLAYOUT_TWIDDLED;
@@ -659,9 +662,96 @@ VkResult pvr_image_init(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+static VkResult pvr_alloc_bptc_shadow(struct pvr_device *device,
+                                      struct pvr_image *image)
+{
+   /* CPU writes the decoded texels, so bypass the non-coherent GPU cache. */
+   VkResult result = pvr_bo_alloc(device,
+                                  device->heaps.general_heap,
+                                  image->bptc_shadow_plane.size,
+                                  image->alignment,
+                                  PVR_BO_ALLOC_FLAG_CPU_MAPPED |
+                                     PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
+                                  &image->bptc_shadow_bo);
+   if (result == VK_SUCCESS)
+      list_inithead(&image->bptc_shadow_bo->link);
+   return result;
+}
+
+/* Matching aliases must see each other's uploads. Compare the blocks' backing
+ * store, not the per-image virtual address. The caller holds rs_mtx.
+ */
+static struct pvr_bo *pvr_find_bptc_alias(struct pvr_device *device,
+                                          const struct pvr_image *image)
+{
+   list_for_each_entry (struct pvr_image, other,
+                        &device->volcanic.bptc_aliases, bptc_alias_link) {
+      if (other->vma->bo == image->vma->bo &&
+          other->vma->bo_offset == image->vma->bo_offset &&
+          other->memlayout == image->memlayout &&
+          other->vk.image_type == image->vk.image_type &&
+          vk_format_srgb_to_linear(other->vk.format) ==
+             vk_format_srgb_to_linear(image->vk.format) &&
+          other->vk.extent.width == image->vk.extent.width &&
+          other->vk.extent.height == image->vk.extent.height &&
+          other->vk.extent.depth == image->vk.extent.depth &&
+          other->vk.mip_levels == image->vk.mip_levels &&
+          other->vk.array_layers == image->vk.array_layers)
+         return other->bptc_shadow_bo;
+   }
+   return NULL;
+}
+
+static VkResult pvr_bind_bptc_shadow(struct pvr_device *device,
+                                     struct pvr_image *image)
+{
+   if (!(image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
+      return pvr_alloc_bptc_shadow(device, image);
+
+   struct pvr_bo *unused = NULL;
+   simple_mtx_lock(&device->rs_mtx);
+   struct pvr_bo *alias = pvr_find_bptc_alias(device, image);
+   if (!alias) {
+      /* Allocate outside the lock, then recheck for a concurrent bind. */
+      simple_mtx_unlock(&device->rs_mtx);
+      VkResult result = pvr_alloc_bptc_shadow(device, image);
+      if (result != VK_SUCCESS)
+         return result;
+      simple_mtx_lock(&device->rs_mtx);
+      alias = pvr_find_bptc_alias(device, image);
+   }
+   if (alias) {
+      unused = image->bptc_shadow_bo;
+      p_atomic_inc(&alias->ref_count);
+      image->bptc_shadow_bo = alias;
+   }
+   list_add(&image->bptc_alias_link, &device->volcanic.bptc_aliases);
+   simple_mtx_unlock(&device->rs_mtx);
+   pvr_bo_free(device, unused);
+   return VK_SUCCESS;
+}
+
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
 {
    pvr_volcanic_fbcdc_unbind_image(device, image);
+
+   struct pvr_bo *shadow = image->bptc_shadow_bo;
+   if (shadow) {
+      const bool defer = p_atomic_read(&device->volcanic_unquiesced_loss) ||
+                         vk_device_is_lost_no_report(&device->vk);
+      if (defer || (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT)) {
+         simple_mtx_lock(&device->rs_mtx);
+         if (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT)
+            list_del(&image->bptc_alias_link);
+         /* Like the app VMA, keep a possibly in-flight BO until teardown. */
+         if (defer && list_is_empty(&shadow->link)) {
+            p_atomic_inc(&shadow->ref_count);
+            list_addtail(&shadow->link, &device->volcanic_deferred_bos);
+         }
+         simple_mtx_unlock(&device->rs_mtx);
+      }
+      pvr_bo_free(device, shadow);
+   }
 
    if (image->vma)
       pvr_unbind_memory(device, image->vma);
@@ -750,8 +840,12 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
                                   image->alignment,
                                   &image->vma,
                                   &image->dev_addr);
-         if (result == VK_SUCCESS && image->fbcdc.requested) {
-            result = pvr_volcanic_fbcdc_bind_image(device, image, mem, offset);
+         if (result == VK_SUCCESS) {
+            if (image->has_bptc_shadow)
+               result = pvr_bind_bptc_shadow(device, image);
+            else if (image->fbcdc.requested)
+               result = pvr_volcanic_fbcdc_bind_image(device, image, mem, offset);
+
             if (result != VK_SUCCESS) {
                pvr_unbind_memory(device, image->vma);
                image->vma = NULL;

@@ -211,9 +211,13 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       tex_depth = MAX2(iview->vk.layer_count / 6U, 1U);
 
    const bool use_fbcdc = !use_bptc_shadow && image->fbcdc.bound;
-   const pvr_dev_addr_t base_addr =
-      use_fbcdc ? image->fbcdc.encoded_addr
-                : PVR_DEV_ADDR_OFFSET(image->dev_addr, plane->offset);
+   pvr_dev_addr_t base_addr;
+   if (use_bptc_shadow)
+      base_addr = image->bptc_shadow_bo->vma->dev_addr;
+   else if (use_fbcdc)
+      base_addr = image->fbcdc.encoded_addr;
+   else
+      base_addr = PVR_DEV_ADDR_OFFSET(image->dev_addr, plane->offset);
 
    struct pvr_volcanic_tex_image_info tex_info = {
       .width = MAX2(image->vk.extent.width, 1U),

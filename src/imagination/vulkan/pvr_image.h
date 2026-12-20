@@ -16,6 +16,7 @@
 
 #include <stdint.h>
 
+#include "util/list.h"
 #include "vk_image.h"
 
 #include "pvr_common.h"
@@ -74,11 +75,14 @@ struct pvr_image {
    /* Volcanic decodes BPTC (BC6H/BC7) blocks into a twiddled shadow plane so
     * hardware without TPU BPTC (and linear/edge-case blocks) samples exact
     * uncompressed texels (and preserves sRGB via IMAGE_WORD1) while planes[0]
-    * keeps raw blocks for buffer/image copies.
+    * keeps raw blocks for buffer/image copies. Only the blocks are part of
+    * total_size. The shadow BO is acquired at bind, shared by matching aliases.
     */
    bool has_bptc_shadow;
    enum pvr_memlayout bptc_shadow_memlayout;
    struct pvr_image_plane bptc_shadow_plane;
+   struct pvr_bo *bptc_shadow_bo;
+   struct list_head bptc_alias_link;
 
    struct pvr_volcanic_fbcdc_image fbcdc;
 };
