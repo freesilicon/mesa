@@ -1626,20 +1626,45 @@ lower_sample_pos(nir_builder *b, nir_intrinsic_instr *intr, pco_fs_data *fs)
 {
    b->cursor = nir_before_instr(&intr->instr);
 
-   nir_def *msaa_samples = nir_bit_count(
-      b,
-      nir_u2u32(b, nir_alpha_to_coverage(b, nir_imm_float(b, 1.0f))));
+   fs->uses.sample_locations = true;
+   if (fs->rasterization_samples == 1) {
+      nir_def_replace(&intr->def, nir_imm_vec2(b, 0.5f, 0.5f));
+      nir_instr_free(&intr->instr);
+      return true;
+   }
 
    nir_def *sample_id = intr->intrinsic == nir_intrinsic_load_sample_pos
                            ? nir_load_sample_id(b)
                            : intr->src[0].ssa;
+   nir_def *packed_sample_location;
 
-   nir_def *dword_index =
-      nir_ishr_imm(b, nir_iadd(b, msaa_samples, sample_id), 2);
-
-   nir_def *packed_sample_location =
-      nir_load_packed_sample_location_pco(b, dword_index);
-   fs->uses.sample_locations = true;
+   /* Volcanic specializes the fragment shader for a fixed sample count.
+    * Inline the standard positions (low nibble X, high nibble Y, in
+    * sixteenths of a pixel) instead of indexing a shared table.
+    */
+   switch (fs->rasterization_samples) {
+   case 2:
+      packed_sample_location = nir_imm_int(b, 0x44cc);
+      break;
+   case 4:
+      packed_sample_location = nir_imm_int(b, 0xeaa26e26);
+      break;
+   case 8:
+      packed_sample_location = nir_bcsel(b,
+                                         nir_ult_imm(b, sample_id, 4),
+                                         nir_imm_int(b, 0x359db759),
+                                         nir_imm_int(b, 0x1ffb71d3));
+      break;
+   default: {
+      /* Rogue leaves the sample count dynamic (zero). */
+      nir_def *msaa_samples = nir_bit_count(
+         b, nir_u2u32(b, nir_alpha_to_coverage(b, nir_imm_float(b, 1.0f))));
+      nir_def *dword_index =
+         nir_ishr_imm(b, nir_iadd(b, msaa_samples, sample_id), 2);
+      packed_sample_location = nir_load_packed_sample_location_pco(b, dword_index);
+      break;
+   }
+   }
 
    nir_def *byte_index = nir_iand_imm(b, sample_id, 0b11);
 
@@ -1653,10 +1678,11 @@ lower_sample_pos(nir_builder *b, nir_intrinsic_instr *intr, pco_fs_data *fs)
 
    sample_location = nir_u2f32(b, sample_location);
    sample_location = nir_fdiv_imm(b, sample_location, 16.0f);
-   sample_location = nir_bcsel(b,
-                               fs_is_single_sampled(b),
-                               nir_imm_vec2(b, 0.5f, 0.5f),
-                               sample_location);
+   if (!fs->rasterization_samples)
+      sample_location = nir_bcsel(b,
+                                  fs_is_single_sampled(b),
+                                  nir_imm_vec2(b, 0.5f, 0.5f),
+                                  sample_location);
 
    nir_def_replace(&intr->def, sample_location);
    nir_instr_free(&intr->instr);
