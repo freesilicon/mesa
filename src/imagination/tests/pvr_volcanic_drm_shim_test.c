@@ -2376,6 +2376,26 @@ fail_shadow_alloc(struct pvr_winsys *ws,
    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
+static struct {
+   const struct pvr_winsys_ops *ops;
+   struct pvr_winsys_bo *bo;
+   unsigned maps, unmaps;
+} bptc_views;
+
+static VkResult count_bptc_map(struct pvr_winsys_bo *bo, void *addr)
+{
+   if (bo == bptc_views.bo)
+      bptc_views.maps++;
+   return bptc_views.ops->buffer_map(bo, addr);
+}
+
+static VkResult count_bptc_unmap(struct pvr_winsys_bo *bo, bool reserve)
+{
+   if (bo == bptc_views.bo)
+      bptc_views.unmaps++;
+   return bptc_views.ops->buffer_unmap(bo, reserve);
+}
+
 static void
 check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
                            VkDevice device,
@@ -2570,10 +2590,10 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
       .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1 },
       .imageExtent = { 3, 3, 1 },
    };
+   /* The second region lowers the start of the shared buffer range. */
+   const VkBufferImageCopy mips[] = { up_mip1, up_mip0 };
    p_vkCmdCopyBufferToImage(cmd, buf, src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            1, &up_mip0);
-   p_vkCmdCopyBufferToImage(cmd, buf, src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            1, &up_mip1);
+                            ARRAY_SIZE(mips), mips);
    const VkImageCopy cpy = {
       .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
@@ -2588,6 +2608,23 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    };
    p_vkCmdCopyImageToBuffer(cmd, dst_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             buf, 1, &dn_mip0);
+   /* Update both blocks on row zero, then overwrite just the right edge.
+    * The two uploads may share a map, but must not decode concurrently.
+    */
+   VkBufferImageCopy patch = up_mip0;
+   patch.bufferOffset = 48;
+   patch.imageExtent.height = 4;
+   p_vkCmdCopyBufferToImage(cmd, buf, src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1, &patch);
+   patch.bufferOffset = 0;
+   patch.imageOffset.x = 4;
+   patch.imageExtent.width = 2;
+   p_vkCmdCopyBufferToImage(cmd, buf, src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1, &patch);
+   VkBufferImageCopy patched = dn_mip0;
+   patched.bufferOffset = 640;
+   p_vkCmdCopyImageToBuffer(cmd, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            buf, 1, &patched);
    const VkBufferImageCopy up_bc6 = {
       .bufferOffset = 128,
       .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
@@ -2602,12 +2639,25 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
       .commandBufferCount = 1,
       .pCommandBuffers = &cmd,
    };
+   bptc_views.ops = ops;
+   bptc_views.bo = pvr_src->vma->bo;
+   bptc_views.maps = bptc_views.unmaps = 0;
+   wrapped = *ops;
+   wrapped.buffer_map = count_bptc_map;
+   wrapped.buffer_unmap = count_bptc_unmap;
+   ws->ops = &wrapped;
    assert(p_vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   ws->ops = ops;
+   /* One view each for the mip chain, image copy, patches and readback. */
+   assert(bptc_views.maps == 4 && bptc_views.unmaps == 4);
 
    /* Raw compressed BC7 blocks round-tripped identically. */
    assert(p_vkMapMemory(device, memory, 0, 4096, 0, &buf_map) == VK_SUCCESS);
    assert(memcmp((const uint8_t *)buf_map + 512, bc7_blocks, 64) == 0);
+   assert(memcmp((const uint8_t *)buf_map + 640, bc7_blocks[2], 16) == 0);
+   assert(memcmp((const uint8_t *)buf_map + 656, bc7_blocks[0], 16) == 0);
+   assert(memcmp((const uint8_t *)buf_map + 672, &bc7_blocks[2], 32) == 0);
    p_vkUnmapMemory(device, memory);
 
    /* Verify shadow decoded RGBA8 in src/dst mip 0 & src mip 1. */
@@ -2623,6 +2673,10 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    assert(memcmp(mip0_px + TW2D_IDX(5, 5) * 4U, ((const uint8_t[]){ 0x82, 0x41, 0xc3, 0x82 }), 4) == 0);
 
    const struct pvr_image_plane *src_sh = &pvr_src->bptc_shadow_plane;
+   const uint8_t *patched_px = (const uint8_t *)pvr_src->bptc_shadow_bo->bo->map +
+                               src_sh->mip_levels[0].offset;
+   assert(memcmp(patched_px, mip0_px + TW2D_IDX(0, 4) * 4U, 4) == 0);
+   assert(memcmp(patched_px + TW2D_IDX(4, 0) * 4U, mip0_px, 4) == 0);
    const uint8_t *mip1_px = (const uint8_t *)pvr_src->bptc_shadow_bo->bo->map +
                             src_sh->mip_levels[1].offset;
    assert(memcmp(mip1_px + TW2D_IDX(1, 1) * 4U,
