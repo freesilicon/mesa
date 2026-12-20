@@ -1103,6 +1103,9 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
       { VK_FORMAT_R32_UINT, 1, VOLCANIC_PBESTATE_PACKMODE_U32 },
       { VK_FORMAT_R32_SINT, 1, VOLCANIC_PBESTATE_PACKMODE_S32 },
       { VK_FORMAT_R32_SFLOAT, 1, VOLCANIC_PBESTATE_PACKMODE_F32 },
+      { VK_FORMAT_R8_SINT, 1, VOLCANIC_PBESTATE_PACKMODE_S8 },
+      { VK_FORMAT_R8G8_SINT, 1, VOLCANIC_PBESTATE_PACKMODE_S8S8 },
+      { VK_FORMAT_R16_SINT, 1, VOLCANIC_PBESTATE_PACKMODE_S16 },
       { VK_FORMAT_R16G16_UINT, 1, VOLCANIC_PBESTATE_PACKMODE_U16U16 },
       { VK_FORMAT_R16G16_SFLOAT, 1, VOLCANIC_PBESTATE_PACKMODE_F16F16 },
       { VK_FORMAT_R8G8B8A8_UINT, 1, VOLCANIC_PBESTATE_PACKMODE_U8U8U8U8 },
@@ -1220,7 +1223,13 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
          const uint64_t *words =
             (const uint64_t *)((const uint8_t *)sbo->bo->bo->map + sbo->offset + rel);
          struct VOLCANIC_TEXSTATE_IMAGE_WORD0 image = pvr_csb_unpack(&words[4], TEXSTATE_IMAGE_WORD0);
-         assert(image.texformat == texformat[outputs - 1]);
+         /* Narrow SINT loads must keep the sign bit without SNORM conversion. */
+         if (cases[i].format == VK_FORMAT_R8_SINT)
+            assert(image.texformat == VOLCANIC_TEXSTATE_FORMAT_U8);
+         else if (cases[i].format == VK_FORMAT_R8G8_SINT || cases[i].format == VK_FORMAT_R16_SINT)
+            assert(image.texformat == VOLCANIC_TEXSTATE_FORMAT_U16);
+         else
+            assert(image.texformat == texformat[outputs - 1]);
          if (multiview) {
             struct VOLCANIC_TEXSTATE_IMAGE_WORD1 addr = pvr_csb_unpack(&words[5], TEXSTATE_IMAGE_WORD1);
             assert((uint32_t)addr.texaddr.addr == job->pbe_state_words[0][0]);
