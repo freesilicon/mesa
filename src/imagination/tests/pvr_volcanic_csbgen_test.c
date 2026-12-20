@@ -2046,7 +2046,9 @@ int main(void)
     * viewport_index/layer OUTPUT_SEL, and clip/cull planes.
     */
    {
+      float viewports[4][6];
       struct pvr_volcanic_ppp_state_info mv = {
+         .viewports = viewports,
          .dce_scissor_active = true,
          .sc_enable = true,
          .db_enable = true,
@@ -2080,12 +2082,12 @@ int main(void)
          .cullmode = VOLCANIC_TA_CULLMODE_CULL_CW,
       };
       for (uint32_t v = 0U; v < 4U; v++) {
-         mv.viewports[v][0] = 64.0f + (float)v * 32.0f;
-         mv.viewports[v][1] = 64.0f;
-         mv.viewports[v][2] = 64.0f;
-         mv.viewports[v][3] = 64.0f;
-         mv.viewports[v][4] = 0.0f;
-         mv.viewports[v][5] = 1.0f;
+         viewports[v][0] = 64.0f + (float)v * 32.0f;
+         viewports[v][1] = 64.0f;
+         viewports[v][2] = 64.0f;
+         viewports[v][3] = 64.0f;
+         viewports[v][4] = 0.0f;
+         viewports[v][5] = 1.0f;
       }
       uint32_t mv_words[PVR_VOLCANIC_MAX_PPP_DWORDS] = { 0 };
       const uint32_t mv_len =
