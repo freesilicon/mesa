@@ -1298,6 +1298,67 @@ static bool volcanic_unroll_indirect_func_temp_loops(nir_shader *nir)
    return marked ? nir_opt_loop_unroll(nir) : false;
 }
 
+/* A constant UBO offset lets the graphics pipeline stage the load in SH.
+ * Look for a direct induction-variable subscript before lowering derefs.
+ */
+static bool volcanic_loop_indexes_ubo(nir_loop *loop)
+{
+   nir_foreach_block_in_cf_node (block, &loop->cf_node) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+
+         nir_deref_instr *deref = nir_instr_as_deref(instr);
+         if (deref->deref_type != nir_deref_type_array ||
+             !nir_deref_mode_is(deref, nir_var_mem_ubo))
+            continue;
+
+         const struct hash_entry *entry = _mesa_hash_table_search(
+            loop->info->induction_vars, deref->arr.index.ssa);
+         if (!entry)
+            continue;
+
+         const nir_loop_induction_variable *iv = entry->data;
+         if (nir_src_is_const(*iv->init_src) &&
+             nir_src_is_const(iv->update_src->src))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* After ordinary unrolling, allow one extra bounded expansion for fragment
+ * UBO reads. Keep the estimated cost below twice the normal 16 * 26
+ * budget. Count the final iteration too: a bottom-tested loop executes
+ * its body once more than it takes the back edge.
+ */
+static bool volcanic_unroll_fragment_ubo_loop(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_metadata_require(impl, nir_metadata_loop_analysis,
+                        nir->options->force_indirect_unrolling,
+                        (int)nir->options->force_indirect_unrolling_sampler);
+
+   nir_foreach_block (block, impl) {
+      nir_loop *loop = nir_block_get_following_loop(block);
+      if (!loop || block->cf_node.parent->type != nir_cf_node_function ||
+          loop->control != nir_loop_control_none)
+         continue;
+
+      const nir_loop_info *info = loop->info;
+      if (!info || info->complex_loop || !info->exact_trip_count_known ||
+          !info->flattens_all_control_flow || info->max_trip_count >= 8 ||
+          info->instr_cost > 768 / (info->max_trip_count + 1) ||
+          volcanic_cf_list_has_loop(&loop->body) ||
+          !volcanic_loop_indexes_ubo(loop))
+         continue;
+
+      loop->control = nir_loop_control_unroll;
+      return nir_opt_loop_unroll(nir);
+   }
+   return false;
+}
+
 /* For i = local_index; i < N; i += group_size, all lanes take exactly
  * N / group_size trips if N is a whole number of groups. Batch four
  * iterations at a time to amortize the loop test without full expansion.
@@ -1674,6 +1735,10 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_var_function_temp | nir_var_shader_temp);
 
    pco_nir_opt(ctx, nir, data, true);
+
+   if (is_volcanic && !internal && nir->info.stage == MESA_SHADER_FRAGMENT &&
+       volcanic_unroll_fragment_ubo_loop(nir))
+      pco_nir_opt(ctx, nir, data, true);
 
    NIR_PASS(_,
             nir,
