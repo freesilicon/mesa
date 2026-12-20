@@ -10892,6 +10892,34 @@ static void test_volcanic_tail_fence_block_boundary(pco_ctx *ctx)
    }
 }
 
+/* Consume each tap immediately, before computing the next coordinate.
+ * In the dependent case, feed the comparison back into that coordinate.
+ */
+static nir_def *build_volcanic_taps(nir_builder *b, nir_def *uv, bool dependent)
+{
+   nir_def *sum = nir_imm_float(b, 0.0f);
+   for (unsigned i = 0; i < 5; i++) {
+      nir_def *coord = nir_fadd_imm(b, uv, (i + 1) / 256.0f);
+      if (dependent && i)
+         coord = nir_fadd(b, coord, nir_replicate(b, sum, 2));
+
+      nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->texture_index = tex->sampler_index = pco_pack_desc(0, 0);
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(b, &tex->instr);
+
+      nir_def *red = nir_channel(b, &tex->def, 0);
+      sum = nir_fadd(b, sum, nir_b2f32(b, nir_flt_imm(b, red, 0.5f)));
+   }
+   return nir_replicate(b, nir_fmul_imm(b, sum, 0.2f), 4);
+}
+
 static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -10901,8 +10929,9 @@ static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
       .dst_factor = PIPE_BLENDFACTOR_ZERO,
    };
 
-   for (unsigned mode = 0U; mode < 2U; mode++) {
-      const bool dependent = (mode == 1U);
+   for (unsigned mode = 0; mode < 4; mode++) {
+      const bool dependent = mode & 1;
+      const bool taps = mode & 2;
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT,
          pco_ctx_nir_options(ctx),
@@ -10917,12 +10946,16 @@ static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
       out_c->data.location = FRAG_RESULT_DATA0;
 
       nir_def *uv = nir_load_var(&b, in_uv);
-      nir_def *c0 = build_volcanic_perf_tex2d(&b, 0, 0, uv, NULL);
-      nir_def *uv2 = dependent
-                        ? nir_fadd(&b, uv, nir_trim_vector(&b, c0, 2))
-                        : nir_fadd_imm(&b, uv, 0.25);
-      nir_def *c1 = build_volcanic_perf_tex2d(&b, 0, 1, uv2, NULL);
-      nir_store_var(&b, out_c, nir_fadd(&b, c0, c1), 0xf);
+      if (taps) {
+         nir_store_var(&b, out_c, build_volcanic_taps(&b, uv, dependent), 0xf);
+      } else {
+         nir_def *c0 = build_volcanic_perf_tex2d(&b, 0, 0, uv, NULL);
+         nir_def *uv2 = dependent
+                           ? nir_fadd(&b, uv, nir_trim_vector(&b, c0, 2))
+                           : nir_fadd_imm(&b, uv, 0.25);
+         nir_def *c1 = build_volcanic_perf_tex2d(&b, 0, 1, uv2, NULL);
+         nir_store_var(&b, out_c, nir_fadd(&b, c0, c1), 0xf);
+      }
 
       pco_data data = { 0 };
       data.fs.z_replicate = ~0u;
@@ -10967,12 +11000,28 @@ static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
 
       const uint32_t *words = pco_shader_binary_data(shader);
       const unsigned nwords = pco_shader_binary_size(shader) / sizeof(uint32_t);
-      unsigned d0_drains = 0U;
-      for (unsigned i = 0U; i + 1U < nwords; i++) {
-         if (words[i] == 0x0000029cU && words[i + 1U] == 0x80040000U)
+      unsigned d0_drains = 0, samples = 0;
+      for (unsigned i = 0, len; i < nwords; i += len) {
+         len = pco_volcanic_packet_len(words + i, nwords - i);
+         test_check(len && len <= nwords - i, "async_smp packet length");
+         struct pco_volcanic_smp smp;
+         struct pco_volcanic_ctrl ctrl;
+         if (pco_volcanic_decode_smp(words + i, len, &smp, NULL)) {
+            test_check(smp.sf == PCO_VOLCANIC_SF_1 && !smp.fence_set,
+                       "async_smp issues on D0 without a self-wait");
+            samples++;
+         } else if (pco_volcanic_decode_ctrl(words + i, len, &ctrl, NULL) &&
+                    ctrl.op == PCO_VOLCANIC_CTRL_NOP && (ctrl.fence_set & 1)) {
             d0_drains++;
+         }
       }
-      if (!dependent) {
+      test_check(samples == (taps ? 5 : 2), "async_smp preserves all reads");
+      if (taps) {
+         /* RA can reuse an earlier coordinate, requiring an extra WAR drain. */
+         test_check(dependent ? d0_drains == 5 : d0_drains > 0 && d0_drains <= 2,
+                    "async_smp tap drains");
+         test_check(!shader->data.common.spilled_temps, "async_smp no spills");
+      } else if (!dependent) {
          test_check(d0_drains == 1U,
                     "independent 2x SMP must coalesce into 1 D0 drain CTRL.NOP");
       } else {

@@ -497,6 +497,111 @@ static bool schedule_volcanic_packed_folds(pco_shader *shader)
    return progress;
 }
 
+/* Only cross pure SSA arithmetic and ordinary, direct 2D texture reads.
+ * In particular, exclude implicit derivatives, writes, barriers, control
+ * flow, predicates and references to mutable registers.
+ */
+static bool in_sample_window(const pco_instr *instr)
+{
+   switch (instr->op) {
+   case PCO_OP_SMP:
+      if (pco_instr_get_lod_mode(instr) != PCO_LOD_MODE_REPLACE ||
+          pco_instr_get_dim(instr) != PCO_DIM_2D ||
+          !pco_instr_get_fcnorm(instr) || pco_instr_get_dref(instr) ||
+          pco_instr_get_array(instr) || pco_instr_get_integer(instr) ||
+          pco_instr_get_sb_mode(instr) != PCO_SB_MODE_NONE ||
+          !pco_ref_is_hwreg(instr->src[1]) || !pco_ref_is_hwreg(instr->src[3]))
+         return false;
+      break;
+   case PCO_OP_COMP:
+   case PCO_OP_VEC:
+   case PCO_OP_MOVI32:
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_SCMP:
+      break;
+   default:
+      return false;
+   }
+
+   if (instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]) ||
+       !pco_instr_has_default_exec(instr) ||
+       (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
+       (pco_instr_has_end(instr) && pco_instr_get_end(instr)) ||
+       (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
+       (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) > 1))
+      return false;
+
+   pco_foreach_instr_src (src, instr) {
+      if (pco_ref_is_ssa(*src) || pco_ref_is_imm(*src) ||
+          pco_ref_is_null(*src) || pco_ref_is_drc(*src))
+         continue;
+      if (!pco_ref_is_hwreg(*src) ||
+          (pco_ref_get_reg_class(*src) != PCO_REG_CLASS_SHARED &&
+           pco_ref_get_reg_class(*src) != PCO_REG_CLASS_VOLCANIC_CONST))
+         return false;
+   }
+   return true;
+}
+
+/* The first use of a sample drains all outstanding D0 reads. Sink the
+ * transitive SSA users past independent samples, preserving both sample and
+ * consumer order. Stop at a dependent sample or any non-SSA/side effect.
+ * The encoder still handles physical register hazards after allocation.
+ */
+static bool schedule_volcanic_samples(pco_block *block)
+{
+   bool progress = false;
+   pco_instr *first = pco_first_instr(block);
+   while (first && first->parent_block == block) {
+      if (first->op != PCO_OP_SMP || !in_sample_window(first)) {
+         first = pco_next_instr(first);
+         continue;
+      }
+
+      /* Bound both lookahead and register pressure. Five RGBA results
+       * keep at most 20 sample channels live, below the six-read D0 cap.
+       */
+      pco_instr *pending[48] = { first };
+      unsigned count = 1, samples = 1, end = 1;
+      pco_instr *next = pco_next_instr(first);
+      for (unsigned i = 1; i < ARRAY_SIZE(pending); i++, next = pco_next_instr(next)) {
+         if (!next || next->parent_block != block || !in_sample_window(next))
+            break;
+
+         bool dependent = false;
+         pco_foreach_instr_src_ssa (src, next) {
+            for (unsigned j = 0; j < count; j++)
+               dependent |= src->val == pending[j]->dest[0].val;
+         }
+         if (next->op == PCO_OP_SMP) {
+            if (dependent)
+               break;
+            pending[count++] = next;
+            end = count;
+            if (++samples == 5)
+               break;
+         } else if (dependent) {
+            pending[count++] = next;
+         }
+      }
+
+      /* Leave any dependents found after the last sample in place. */
+      pco_instr *last = pending[end - 1];
+      first = pco_next_instr(last);
+      for (unsigned i = 1; i < end; i++) {
+         if (pending[i]->op == PCO_OP_SMP)
+            continue;
+         list_del(&pending[i]->link);
+         list_add(&pending[i]->link, &last->link);
+         last = pending[i];
+         progress = true;
+      }
+   }
+   return progress;
+}
+
 static bool is_volcanic_graphics_fop(const pco_instr *instr,
                                      const pco_block *block)
 {
@@ -813,6 +918,13 @@ static bool schedule_volcanic_selects(pco_func *func)
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
+   if (shader->stage == MESA_SHADER_FRAGMENT &&
+       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      pco_foreach_func_in_shader (func, shader) {
+         pco_foreach_block_in_func (block, func)
+            progress |= schedule_volcanic_samples(block);
+      }
+   }
    if (shader->stage != MESA_SHADER_COMPUTE &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        pco_volcanic_wf_tail_enabled())
