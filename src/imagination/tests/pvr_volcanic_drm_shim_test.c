@@ -695,7 +695,28 @@ check_dxvk_device_and_xfb_streams(
                                          &gs_xfb_pipe) == VK_SUCCESS &&
           gs_xfb_pipe != VK_NULL_HANDLE);
 
+   const struct pvr_volcanic_pipeline *xfb_pipe =
+      pvr_volcanic_pipeline_from_handle(gs_xfb_pipe);
+   assert(xfb_pipe->graphics.gs_xfb_streams_written == 3);
+   assert(xfb_pipe->graphics.gs_xfb_buffers[0] == 1);
+   assert(xfb_pipe->graphics.gs_xfb_buffers[1] == 2);
+   assert(!xfb_pipe->graphics.has_xfb); /* No second capture in the replay VS. */
    dxvk_vkDestroyPipeline(dxvk_dev, gs_xfb_pipe, NULL);
+
+   /* The streams have different holes and lengths. The second live
+    * prefix overlaps its destination; its payload is not a sort key.
+    */
+   const struct pvr_volcanic_gs_counts counts[] = {
+      { { 2, 4 } }, { { 4, 0 } }, { { 0, 2 } }, { { 1, 1 } },
+   };
+   uint32_t points[] = { 7, 5, 0, 0, 3, 9, 8, 2, 0, 0, 0, 0, 4, 0, 0, 0 };
+   uint32_t lines[] = { 1, 2, 3, 4, 0, 0, 0, 0, 7, 6, 0, 0, 1, 0, 0, 0 };
+   const uint32_t expected_points[] = { 7, 5, 3, 9, 8, 2, 4 };
+   const uint32_t expected_lines[] = { 1, 2, 3, 4, 7, 6 };
+   assert(pvr_volcanic_compact_gs_stream(points, 4, 0, counts, 4, 4, 1) == 7);
+   assert(pvr_volcanic_compact_gs_stream(lines, 4, 1, counts, 4, 4, 2) == 6);
+   assert(!memcmp(points, expected_points, sizeof(expected_points)));
+   assert(!memcmp(lines, expected_lines, sizeof(expected_lines)));
 
    /* points -> points, max_vertices=1: gl_Position=vec4(1);
     * gl_ViewportIndex=1; gl_Layer=2; EmitVertex();

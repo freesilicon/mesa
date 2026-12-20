@@ -206,7 +206,7 @@ struct pvr_volcanic_pipeline {
          uint32_t xfb_strides[PVR_XFB_MAX_BUFFERS];
          pco_range vs_xfb_range;
          uint8_t gs_xfb_streams_written;
-         uint8_t gs_xfb_buffers_written;
+         uint8_t gs_xfb_buffers[PVR_VOLCANIC_XFB_MAX_STREAMS];
          uint32_t gs_xfb_strides[PVR_XFB_MAX_BUFFERS];
          uint32_t gs_xfb_stream_dwords[PVR_VOLCANIC_XFB_MAX_STREAMS];
          uint32_t gs_xfb_output_count;
@@ -355,7 +355,7 @@ struct pvr_volcanic_pipeline {
          /* Stream-zero record offset plus one, or zero without ViewportIndex. */
          uint32_t gs_viewport_dw_plus_one;
          uint32_t gs_out_verts_per_prim;
-         uint32_t gs_max_prims_per_inv;
+         uint32_t gs_slot_capacity;
          uint32_t vs_gs_out_va_start;
          uint32_t vs_gs_out_va_count;
          struct pvr_volcanic_pipeline *gs_cs_pipeline;
@@ -1597,13 +1597,43 @@ struct pvr_volcanic_gs_vbo_desc {
    uint32_t size;
 };
 
+struct pvr_volcanic_gs_counts {
+   uint32_t vertices[PVR_VOLCANIC_XFB_MAX_STREAMS];
+};
+
+/* The compute job owns disjoint slots in logical invocation order. Once
+ * it completes the dense prefix never extends into an unread slot.
+ */
+static inline uint32_t
+pvr_volcanic_compact_gs_stream(void *map, uint32_t stride, uint32_t stream,
+                               const struct pvr_volcanic_gs_counts *counts,
+                               uint32_t slots, uint32_t capacity, uint32_t width)
+{
+   uint8_t *data = map;
+   uint32_t end = 0;
+   for (uint32_t i = 0; i < slots; i++) {
+      uint32_t n = MIN2(counts[i].vertices[stream], capacity);
+      n -= n % width;
+      const uint32_t start = i * capacity;
+      if (n && start != end)
+         memmove(data + (size_t)end * stride, data + (size_t)start * stride,
+                 (size_t)n * stride);
+      end += n;
+   }
+   return end;
+}
+
 struct pvr_volcanic_gs_params {
-   uint64_t out_vbo_va;
-   uint64_t draw_cmd_va;
+   uint64_t stream_va[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   uint64_t counts_va;
    uint64_t index_buf_va;
-   uint32_t max_out_verts;
-   uint32_t prim_count;
-   uint32_t instance_count;
+   uint64_t tes_vbo_va;
+   uint64_t tess_coord_va;
+   uint32_t slot_count;
+   uint32_t first_prim;
+   uint32_t instance_offset;
+   uint32_t prim_count; /* Input primitives (patches after tessellation) per instance. */
+   uint32_t first_patch;
    uint32_t first_vertex_or_index;
    int32_t vertex_offset;
    uint32_t first_instance;
@@ -1612,10 +1642,6 @@ struct pvr_volcanic_gs_params {
    uint32_t prim_restart;
    uint32_t index_count;
    uint32_t draw_id;
-   uint32_t pad;
-   uint64_t stream_vbo_va[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U];
-   uint32_t stream_max_verts[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U];
-   uint32_t pad2;
    struct pvr_volcanic_gs_vbo_desc vbos[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
 };
 
@@ -1636,12 +1662,7 @@ struct pvr_volcanic_tess_draw_cmd {
    uint32_t cpu_chunk_mode;
    uint32_t chunk_patch_start;
    uint32_t chunk_patch_end;
-   uint32_t gs_vtx_count;
-   uint32_t gs_overflow;
-   uint32_t gs_prim_start;
-   uint32_t gs_prim_end;
-   uint32_t gs_stream_vtx_count[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U];
-   uint32_t pad[3];
+   uint32_t pad[10];
 };
 
 /* Layout of bytes 0..35 MUST match TESS_PARAM_* in pvr_volcanic_tess_gen.cl. */
@@ -1654,6 +1675,7 @@ struct pvr_volcanic_tess_params {
 
    uint32_t patch_count;
    uint32_t prims_per_instance;
+   uint32_t first_patch;
    uint32_t patch_cp;
    uint32_t first_vertex_or_index;
    int32_t vertex_offset;
@@ -1664,18 +1686,12 @@ struct pvr_volcanic_tess_params {
    uint32_t draw_id;
    uint32_t chunk_vtx_limit;
    uint32_t chunk_idx_limit;
-   uint32_t gs_vtx_limit;
    uint32_t tes_threads;
-   uint32_t gs_threads;
 
    uint64_t index_buf_va;
    uint64_t vs_scratch_va;
    uint64_t patch_buf_va;
    uint64_t tes_vbo_va;
-   uint64_t gs_vbo_va;
-   uint64_t gs_stream_vbo_va[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U];
-   uint32_t gs_stream_max_verts[PVR_VOLCANIC_XFB_MAX_STREAMS - 1U];
-   uint32_t gs_stream_pad;
    struct pvr_volcanic_gs_vbo_desc vbos[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
 };
 
@@ -1696,13 +1712,9 @@ struct pvr_gs_vs_rewrite_ctx {
 
 struct pvr_gs_body_rewrite_ctx {
    const struct pvr_gs_slot_table *vs_to_gs;
-   const struct pvr_gs_slot_table *gs_out;
    const struct pvr_gs_slot_table *stream_out[PVR_VOLCANIC_XFB_MAX_STREAMS];
    nir_variable *vs_out_var;
-   nir_variable *cur_out_var;
-   nir_variable *prev0_var;
-   nir_variable *prev1_var;
-   nir_variable *strip_len_var;
+   nir_variable *stream_count[PVR_VOLCANIC_XFB_MAX_STREAMS];
    nir_variable *stream_cur_var[PVR_VOLCANIC_XFB_MAX_STREAMS];
    nir_variable *stream_prev0_var[PVR_VOLCANIC_XFB_MAX_STREAMS];
    nir_variable *stream_prev1_var[PVR_VOLCANIC_XFB_MAX_STREAMS];
@@ -1710,13 +1722,8 @@ struct pvr_gs_body_rewrite_ctx {
    nir_variable *emitted_verts_var;
    nir_def *prim_id;
    nir_def *invocation_id;
-   nir_def *out_vbo_va;
-   nir_def *draw_cmd_va;
-   nir_def *overflow_va;
-   nir_def *max_out_verts;
+   nir_def *slot_base;
    nir_def *stream_vbo_va[PVR_VOLCANIC_XFB_MAX_STREAMS];
-   nir_def *stream_count_va[PVR_VOLCANIC_XFB_MAX_STREAMS];
-   nir_def *stream_max_verts[PVR_VOLCANIC_XFB_MAX_STREAMS];
    enum mesa_prim output_prim;
    uint32_t max_vertices;
 };
@@ -1753,9 +1760,10 @@ nir_def *pvr_gs_load_va_preamble(nir_builder *b, uint32_t sh_start);
 bool pvr_gs_rewrite_vs_intrinsics(nir_builder *b,
                                   nir_intrinsic_instr *intr,
                                   void *data);
-bool pvr_gs_rewrite_gs_intrinsics(nir_builder *b,
-                                  nir_intrinsic_instr *intr,
-                                  void *data);
+bool pvr_gs_lower_body(nir_function_impl *impl, nir_variable *inputs,
+                       const struct pvr_gs_slot_table *vs_to_gs,
+                       const struct pvr_gs_slot_table *gs_out,
+                       struct pvr_volcanic_pipeline *pipeline);
 nir_def *pvr_gs_fetch_vertex_index(nir_builder *b,
                                    nir_def *raw_idx,
                                    nir_def *first_v,
@@ -1765,20 +1773,7 @@ nir_def *pvr_gs_fetch_vertex_index(nir_builder *b,
                                    nir_def *prim_restart,
                                    nir_def *index_count,
                                    nir_variable *valid_var);
-bool pvr_gs_setup_stream_xfb(const nir_shader *gs_nir,
-                              struct pvr_volcanic_pipeline *pipeline,
-                              struct pvr_gs_slot_table stream_tables[PVR_VOLCANIC_XFB_MAX_STREAMS]);
 void pvr_gs_copy_stream0_xfb_info(nir_shader *dst, const nir_shader *src);
-void pvr_gs_init_stream_vars(nir_builder *b,
-                             nir_function_impl *impl,
-                             const struct pvr_gs_slot_table *gs_out,
-                             struct pvr_gs_slot_table stream_tables[PVR_VOLCANIC_XFB_MAX_STREAMS],
-                             nir_def *params_va,
-                             uint32_t params_vbo_va_off,
-                             uint32_t params_max_verts_off,
-                             nir_def *draw_cmd_va,
-                             uint32_t draw_cmd_stream_count_off,
-                             struct pvr_gs_body_rewrite_ctx *gctx);
 nir_shader *pvr_gs_build_post_gs_vs(pco_ctx *ctx,
                                     struct pvr_volcanic_pipeline *pipeline,
                                     const struct pvr_gs_slot_table *gs_out,
