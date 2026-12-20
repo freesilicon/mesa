@@ -681,6 +681,23 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          if (sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED)
             pass->attachments[sp->depth_stencil_attachment].last_subpass = s;
 
+         const VkSubpassDescriptionDepthStencilResolve *resolve =
+            vk_find_struct_const(sp_desc->pNext, SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE);
+         if (resolve && resolve->pDepthStencilResolveAttachment &&
+             resolve->pDepthStencilResolveAttachment->attachment != VK_ATTACHMENT_UNUSED &&
+             sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
+            const VkFormat format = pass->attachments[sp->depth_stencil_attachment].format;
+            sp->ds_resolve_attachment = resolve->pDepthStencilResolveAttachment->attachment;
+            if (vk_format_has_depth(format) &&
+                resolve->depthResolveMode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT)
+               sp->ds_resolve_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (vk_format_has_stencil(format) &&
+                resolve->stencilResolveMode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT)
+               sp->ds_resolve_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            if (sp->ds_resolve_aspects)
+               pass->attachments[sp->ds_resolve_attachment].last_subpass = s;
+         }
+
          /* Input reads use texture memory in a separate hardware render.
           * Keep their producers live even with a DONT_CARE final store.
           */
@@ -700,7 +717,9 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
       for (uint32_t s = 1U; s < pass->subpass_count; s++) {
          struct pvr_volcanic_subpass *sp = &pass->subpasses[s];
          const struct pvr_volcanic_subpass *prev = &pass->subpasses[s - 1U];
-         if (sp->view_mask != prev->view_mask ||
+         /* A resolve must see precisely the samples at this subpass boundary. */
+         if (sp->ds_resolve_aspects || prev->ds_resolve_aspects ||
+             sp->view_mask != prev->view_mask ||
              sp->input_attachment_count > 0U ||
              sp->color_attachment_count != prev->color_attachment_count ||
              sp->depth_stencil_attachment != prev->depth_stencil_attachment)

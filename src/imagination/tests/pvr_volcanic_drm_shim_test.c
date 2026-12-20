@@ -4894,6 +4894,95 @@ static void check_layer_address(const struct pvr_volcanic_sub_cmd *sub,
    assert(emitted);
 }
 
+static void check_subpass_ds_resolve(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                      VkDevice device, VkCommandBuffer cb,
+                                      const VkImageView views[2])
+{
+   LOAD_DEV(vkCreateRenderPass2);
+   LOAD_DEV(vkCreateFramebuffer);
+   LOAD_DEV(vkCmdBeginRenderPass);
+   LOAD_DEV(vkCmdNextSubpass);
+   LOAD_DEV(vkCmdEndRenderPass);
+   LOAD_DEV(vkDestroyFramebuffer);
+   LOAD_DEV(vkDestroyRenderPass);
+
+   const VkImageLayout layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+   VkAttachmentDescription2 atts[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      atts[i] = (VkAttachmentDescription2){
+         .sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+         .format = VK_FORMAT_D24_UNORM_S8_UINT,
+         .samples = i ? VK_SAMPLE_COUNT_1_BIT : VK_SAMPLE_COUNT_4_BIT,
+         .loadOp = i ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = i ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .initialLayout = layout,
+         .finalLayout = layout,
+      };
+      atts[i].stencilLoadOp = atts[i].loadOp;
+      atts[i].stencilStoreOp = atts[i].storeOp;
+   }
+   const VkAttachmentReference2 src = {
+      .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, .layout = layout,
+   };
+   VkAttachmentReference2 dst = src;
+   dst.attachment = 1;
+   VkSubpassDescriptionDepthStencilResolve resolve = {
+      .sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE,
+      .pDepthStencilResolveAttachment = &dst,
+   };
+   VkSubpassDescription2 subpasses[2] = {
+      { .sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2, .pDepthStencilAttachment = &src },
+      { .sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2, .pDepthStencilAttachment = &src,
+        .pNext = &resolve },
+   };
+   const VkSubpassDependency2 dep = {
+      .sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, .dstSubpass = 1,
+      .srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+      .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+      .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+   };
+   struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+   for (unsigned mask = 1; mask <= 3; ++mask) {
+      resolve.depthResolveMode = mask & 1 ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE;
+      resolve.stencilResolveMode = mask & 2 ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_NONE;
+      VkRenderPass pass;
+      assert(p_vkCreateRenderPass2(device, &(VkRenderPassCreateInfo2){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+         .attachmentCount = 2, .pAttachments = atts,
+         .subpassCount = 2, .pSubpasses = subpasses,
+         .dependencyCount = 1, .pDependencies = &dep,
+      }, NULL, &pass) == VK_SUCCESS);
+      assert(!pvr_volcanic_render_pass_from_handle(pass)->subpasses[1].merges_with_prev);
+      VkFramebuffer fb;
+      assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass,
+         .attachmentCount = 2, .pAttachments = views, .width = 32, .height = 32, .layers = 1,
+      }, NULL, &fb) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = pass, .framebuffer = fb, .renderArea.extent = { 32, 32 },
+         .clearValueCount = 1, .pClearValues = &(VkClearValue){ .depthStencil = { 0.5f, 37 } },
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      assert(!cmd->resolve_mask);
+      p_vkCmdNextSubpass(cb, VK_SUBPASS_CONTENTS_INLINE);
+      const struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+      assert(sub && sub->samples == 4 && sub->has_resolve_attachment);
+      assert(sub->depth_store == !!(mask & 1) && sub->stencil_store == !!(mask & 2));
+      assert(cmd->resolve_mask == (mask << PVR_VOLCANIC_RESOLVE_DEPTH));
+      assert(cmd->attachments[1].used_views == 1);
+      p_vkCmdEndRenderPass(cb);
+      assert(!cmd->resolve_mask && cmd->status == VK_SUCCESS);
+      const struct pvr_volcanic_sub_cmd *last =
+         list_last_entry(&cmd->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(last->samples == 1 && last->draw_count);
+      assert(last->any_draw_writes_stencil == !!(mask & 2));
+      p_vkDestroyFramebuffer(device, fb, NULL);
+      p_vkDestroyRenderPass(device, pass, NULL);
+   }
+}
+
 static void check_load_tile_clip_cases(
    PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    VkDevice device,
@@ -5458,6 +5547,8 @@ static void check_load_tile_clip_cases(
    sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
    inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
    assert(tl == 0U && tr == 3U && tb == 2U);
+
+   check_subpass_ds_resolve(p_vkGetDeviceProcAddr, device, cb, zs_view);
 
    /* A blend reads the clear registers before PBE conversion. Check all
     * four alpha codes, including 0.8333 just below 5/6: rounding to half
