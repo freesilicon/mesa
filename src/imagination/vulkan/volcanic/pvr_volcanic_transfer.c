@@ -2087,21 +2087,33 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       sc_x0 == 0 && sc_y0 == 0 &&
       sc_x1 == (int32_t)dst_ext.width && sc_y1 == (int32_t)dst_ext.height;
 
-   struct {
+   /* The two halves of a strip can round the same interpolated coordinate
+    * to opposite sides of a texel boundary. For scaled blits, cover the
+    * scissor with one triangle. Double the viewport (not the clip-space
+    * positions, which could cause clipping and retriangulation) and UV spans.
+    */
+   const uint32_t width = dx1 - dx0, height = dy1 - dy0;
+   const uint32_t *limit = device->pdevice->vk.properties.maxViewportDimensions;
+   const bool scaled = width != (uint32_t)abs(sx1 - sx0) ||
+                       height != (uint32_t)abs(sy1 - sy0);
+   const bool triangle = !resolve && scaled &&
+                         width <= limit[0] / 2 && height <= limit[1] / 2;
+   const float span = triangle ? 2.0f : 1.0f;
+   const struct {
       float dst_ndc[4];
       float src_uv[4];
    } pc = {
       .dst_ndc = {
-         2.0f * (float)dx0 / (float)dst_ext.width - 1.0f,
-         2.0f * (float)dy0 / (float)dst_ext.height - 1.0f,
-         2.0f * (float)(dx1 - dx0) / (float)dst_ext.width,
-         2.0f * (float)(dy1 - dy0) / (float)dst_ext.height,
+         triangle ? -1.0f : 2.0f * dx0 / dst_ext.width - 1.0f,
+         triangle ? -1.0f : 2.0f * dy0 / dst_ext.height - 1.0f,
+         triangle ? 2.0f : 2.0f * width / dst_ext.width,
+         triangle ? 2.0f : 2.0f * height / dst_ext.height,
       },
       .src_uv = {
          resolve ? sx0 : (float)sx0 / src_ext.width,
          resolve ? sy0 : (float)sy0 / src_ext.height,
-         resolve ? sx1 - sx0 : (float)(sx1 - sx0) / src_ext.width,
-         resolve ? sy1 - sy0 : (float)(sy1 - sy0) / src_ext.height,
+         resolve ? sx1 - sx0 : span * (sx1 - sx0) / src_ext.width,
+         resolve ? sy1 - sy0 : span * (sy1 - sy0) / src_ext.height,
       },
    };
 
@@ -2115,10 +2127,10 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    VK_FROM_HANDLE(pvr_descriptor_set_layout, dsl, device->volcanic.blit_dsl);
 
    const VkViewport vp = {
-      .x = 0.0f,
-      .y = 0.0f,
-      .width = (float)dst_ext.width,
-      .height = (float)dst_ext.height,
+      .x = triangle ? dx0 : 0,
+      .y = triangle ? dy0 : 0,
+      .width = triangle ? 2 * width : dst_ext.width,
+      .height = triangle ? 2 * height : dst_ext.height,
       .minDepth = 0.0f,
       .maxDepth = 1.0f,
    };
@@ -2222,7 +2234,7 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       };
       PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
       cmd_buffer->draw.gfx_desc_sets[0] = &tmp_set;
-      PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+      PVR_PER_ARCH(CmdDraw)(cb_h, triangle ? 3U : 4U, 1U, 0U, 0U);
       PVR_PER_ARCH(CmdEndRendering)(cb_h);
 
       PVR_PER_ARCH(DestroyImageView)(dev_h, src_iv, NULL);
