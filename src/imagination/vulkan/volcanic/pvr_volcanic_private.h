@@ -768,6 +768,7 @@ struct pvr_volcanic_sub_cmd {
    struct util_dynarray shmem_patches;
    bool last_was_fence;
    bool barrier_pending;
+   bool has_compute_dispatch;
    bool copied_to_storage_image;
    bool cdm_terminated;
    struct util_dynarray transfer_ops;

@@ -7296,6 +7296,61 @@ static int run_shim_test_cache(enum fence_mode mode,
 
    if (test_gpu_transfer || test_zls_elision || test_hotpath_cleanups) {
       if (test_gpu_transfer) {
+         LOAD_DEV(vkCmdPipelineBarrier2);
+         /* A buffer release and an aggregate global release must both
+          * separate a compute write from GPU readback. A shader-only
+          * dependency on the first range must not split an unrelated copy.
+          */
+         for (unsigned i = 0; i < 3; i++) {
+            VkCommandBuffer readback;
+            const VkCommandBufferBeginInfo begin = {
+               .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            };
+            assert(p_vkAllocateCommandBuffers(device, &cb_alloc, &readback) == VK_SUCCESS);
+            assert(p_vkBeginCommandBuffer(readback, &begin) == VK_SUCCESS);
+            p_vkCmdBindPipeline(readback, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+            p_vkCmdBindDescriptorSets(readback, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      playout, 0, 1, &dset, 0, NULL);
+            p_vkCmdDispatch(readback, 1, 1, 1);
+            const VkBufferMemoryBarrier2 buffer = {
+               .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+               .dstStageMask = i == 2 ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                                      : VK_PIPELINE_STAGE_2_COPY_BIT,
+               .dstAccessMask = i == 2 ? VK_ACCESS_2_SHADER_READ_BIT
+                                       : VK_ACCESS_2_TRANSFER_READ_BIT,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .buffer = buf,
+               .size = 512,
+            };
+            const VkMemoryBarrier2 global = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+            };
+            const VkDependencyInfo dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = i == 1,
+               .pMemoryBarriers = &global,
+               .bufferMemoryBarrierCount = i != 1,
+               .pBufferMemoryBarriers = &buffer,
+            };
+            p_vkCmdPipelineBarrier2(readback, &dep);
+            const VkBufferCopy copy = { i == 2 ? 2048 : 0, 4096, 512 };
+            p_vkCmdCopyBuffer(readback, buf, buf, 1, &copy);
+            assert(p_vkEndCommandBuffer(readback) == VK_SUCCESS);
+            const struct pvr_volcanic_cmd_buffer *rec =
+               pvr_volcanic_cmd_buffer_from_handle(readback);
+            assert(list_length(&rec->sub_cmds) == (i == 2 ? 1 : 2));
+            list_for_each_entry(struct pvr_volcanic_sub_cmd, job, &rec->sub_cmds, link) {
+               assert(job->type == PVR_SUB_CMD_TYPE_COMPUTE);
+               assert(job->dispatch_count == (i == 2 ? 2 : 1));
+            }
+         }
          check_async_gpu_transfer_and_pipelining(p_vkGetDeviceProcAddr,
                                                  device,
                                                  queue,
