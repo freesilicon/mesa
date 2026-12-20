@@ -206,6 +206,11 @@ static_assert(sizeof(struct pvr_sampler_descriptor) ==
                     PCO_SAMPLER_META_COUNT * sizeof(uint32_t),
               "pvr_sampler_descriptor size is invalid.");
 
+/* Volcanic single-plane storage images have no third plane address.
+ * Use WORD3.lo in the shader mapping for the DMA base mip byte offset.
+ */
+#define PVR_VOLCANIC_STORAGE_MIP_OFFSET PCO_IMAGE_META_Z_SLICE
+
 struct pvr_image_descriptor {
    uint64_t words[ROGUE_NUM_TEXSTATE_IMAGE_WORDS];
    uint32_t meta[PCO_IMAGE_META_COUNT];

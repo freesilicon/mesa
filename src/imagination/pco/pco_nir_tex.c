@@ -1536,12 +1536,15 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                                        elem,
                                                        .desc_set = desc_set,
                                                        .binding = binding);
+            /* The size helper discounts the array component before
+             * minifying. Both width and height determine the twiddle.
+             */
             size_comps =
                usclib_volcanic_tex_state_size(b,
                                               nir_channels(b, tex_state, 0x3),
                                               nir_channels(b, tex_state, 0xc),
                                               tex_word2,
-                                              num_comps,
+                                              nir_imm_int(b, is_array ? 3 : 2),
                                               dim,
                                               _is_array,
                                               is_image,
