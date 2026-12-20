@@ -4965,7 +4965,8 @@ static void check_load_tile_clip_cases(
    create_test_img_view(p_vkGetDeviceProcAddr, device, 256U, 256U, 1U,
                         VK_SAMPLE_COUNT_4_BIT, VK_FORMAT_R8G8B8A8_UNORM,
                         VK_IMAGE_TILING_OPTIMAL,
-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                           VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
                         VK_IMAGE_ASPECT_COLOR_BIT, mem_type_idx,
                         &m_img, &m_mem, &m_view);
    create_test_img_view(p_vkGetDeviceProcAddr, device, 256U, 256U, 2U,
@@ -5039,6 +5040,32 @@ static void check_load_tile_clip_cases(
       .subpassCount = 1U, .pSubpasses = &sp_msaa,
    }, NULL, &rp_msaa) == VK_SUCCESS);
 
+   VkRenderPass rp_chain = VK_NULL_HANDLE;
+   const VkAttachmentReference ms_input = { 0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+   const VkSubpassDescription after_resolve = {
+      .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+      .inputAttachmentCount = 1, .pInputAttachments = &ms_input,
+      .colorAttachmentCount = 1, .pColorAttachments = &resolve_ref,
+   };
+   const VkSubpassDependency resolve_dep = {
+      .srcSubpass = 0, .dstSubpass = 1,
+      .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+   };
+   assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = 2U,
+      .pAttachments = (VkAttachmentDescription[]){ msaa_att, load_ds_atts[0] },
+      .subpassCount = 2U,
+      .pSubpasses = (VkSubpassDescription[]){ sp_msaa, after_resolve },
+      .dependencyCount = 1, .pDependencies = &resolve_dep,
+   }, NULL, &rp_chain) == VK_SUCCESS);
+
    assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
       .attachmentCount = 1U, .pAttachments = &load_ds_atts[0],
@@ -5064,6 +5091,13 @@ static void check_load_tile_clip_cases(
       .pAttachments = (VkImageView[]){ m_view, r_view },
       .width = 256U, .height = 256U, .layers = 1U,
    }, NULL, &fb_msaa) == VK_SUCCESS);
+   VkFramebuffer fb_chain = VK_NULL_HANDLE;
+   assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+      .renderPass = rp_chain, .attachmentCount = 2U,
+      .pAttachments = (VkImageView[]){ m_view, r_view },
+      .width = 256U, .height = 256U, .layers = 1U,
+   }, NULL, &fb_chain) == VK_SUCCESS);
    assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
       .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
       .renderPass = rp_load_c, .attachmentCount = 1U, .pAttachments = &l_view,
@@ -5256,6 +5290,21 @@ static void check_load_tile_clip_cases(
    inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
    assert(tl == 0U && tr == 7U && tb == 7U);
 
+   /* A multisample input must not change the single-sample render target. */
+   LOAD_DEV(vkCmdNextSubpass);
+   p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = rp_chain, .framebuffer = fb_chain,
+      .renderArea = { { 0, 0 }, { 256, 256 } },
+   }, VK_SUBPASS_CONTENTS_INLINE);
+   assert(drv_cb->current_sub_cmd->samples == VK_SAMPLE_COUNT_4_BIT);
+   assert(drv_cb->current_sub_cmd->rt_dataset->samples == VK_SAMPLE_COUNT_4_BIT);
+   p_vkCmdNextSubpass(cb, VK_SUBPASS_CONTENTS_INLINE);
+   assert(drv_cb->status == VK_SUCCESS);
+   assert(drv_cb->current_sub_cmd->samples == VK_SAMPLE_COUNT_1_BIT);
+   assert(drv_cb->current_sub_cmd->rt_dataset->samples == VK_SAMPLE_COUNT_1_BIT);
+   p_vkCmdEndRenderPass(cb);
+
    p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
       .renderPass = rp_load_c, .framebuffer = fb_layer,
@@ -5446,10 +5495,12 @@ static void check_load_tile_clip_cases(
    p_vkDestroyPipeline(device, pipe_ds, NULL);
    p_vkDestroyFramebuffer(device, fb_unalign, NULL);
    p_vkDestroyFramebuffer(device, fb_layer, NULL);
+   p_vkDestroyFramebuffer(device, fb_chain, NULL);
    p_vkDestroyFramebuffer(device, fb_msaa, NULL);
    p_vkDestroyFramebuffer(device, fb_clr, NULL);
    p_vkDestroyFramebuffer(device, fb_load_ds, NULL);
    p_vkDestroyRenderPass(device, rp_load_c, NULL);
+   p_vkDestroyRenderPass(device, rp_chain, NULL);
    p_vkDestroyRenderPass(device, rp_msaa, NULL);
    p_vkDestroyRenderPass(device, rp_clr, NULL);
    p_vkDestroyRenderPass(device, rp_load_ds, NULL);
