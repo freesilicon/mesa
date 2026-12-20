@@ -7563,10 +7563,13 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
    enum { CONSTANT, PUSH, VARYING };
    static const struct {
       unsigned samples, source;
+      bool deferred;
    } cases[] = {
-      { 1, CONSTANT }, { 1, PUSH }, { 1, VARYING },
-      { 2, CONSTANT }, { 2, PUSH }, { 2, VARYING },
-      { 4, CONSTANT }, { 4, PUSH }, { 4, VARYING },
+      { 1, CONSTANT, false }, { 1, PUSH, false }, { 1, VARYING, false },
+      { 2, CONSTANT, false }, { 2, PUSH, false }, { 2, VARYING, false },
+      { 4, CONSTANT, false }, { 4, PUSH, false }, { 4, VARYING, false },
+      { 1, CONSTANT, true }, { 1, PUSH, true },
+      { 2, PUSH, true }, { 4, PUSH, true },
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
       const unsigned samples = cases[i].samples;
@@ -7576,6 +7579,10 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
       nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
                                               glsl_vec4_type(), "color");
       out->data.location = FRAG_RESULT_DATA0;
+      /* Force the GPL body to fold coverage into its own feedback. */
+      const bool deferred = cases[i].deferred;
+      if (deferred)
+         nir_discard_if(&b, nir_load_front_face(&b, 1));
       nir_def *alpha = nir_imm_float(&b, 0.375f);
       if (cases[i].source == PUSH)
          alpha = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
@@ -7586,16 +7593,17 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
       pco_data data = { 0 };
       data.fs.z_replicate = ~0u;
       data.fs.rasterization_samples = samples;
-      data.fs.uses.alpha_to_coverage = true;
-      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .count = 1 };
+      data.fs.gpl_defer_epilogue = deferred;
+      data.fs.uses.alpha_to_coverage = !deferred;
+      data.fs.outputs[FRAG_RESULT_DATA0].count = deferred ? 4 : 1;
       data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
       data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
       data.fs.blend_opts.rt[0].colormask = 0xf;
       pco_preprocess_nir(volcanic_ctx, b.shader, &data);
       pco_lower_nir(volcanic_ctx, b.shader, &data);
-      test_check(data.fs.uses.sample_shading == (samples > 1) &&
+      test_check(data.fs.uses.sample_shading == (!deferred && samples > 1) &&
                     !data.fs.uses.no_isp_feedback,
-                 "alpha coverage must not discard the whole multisample pixel");
+                 "deferred coverage leaves sample shading to the linker");
       bool pixel = false, sample = false;
       nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
          nir_foreach_instr(instr, block) {
@@ -7606,8 +7614,8 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
             sample |= op == nir_intrinsic_load_sample_id;
          }
       }
-      test_check(pixel == (cases[i].source == VARYING),
-                 "only varying alpha uses the pixel dither rank");
+      test_check(pixel == (deferred || cases[i].source == VARYING),
+                 "GPL feedback must use the epilogue's pixel dither rank");
       test_check(samples == 1 || sample, "per-sample alpha coverage");
       ralloc_free(b.shader);
    }

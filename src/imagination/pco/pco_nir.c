@@ -2997,7 +2997,7 @@ out:
 
 struct volcanic_coverage_state {
    unsigned samples;
-   bool csf5;
+   bool allow_uniform_rank;
 };
 
 static bool volcanic_uniform_alpha(nir_def *alpha)
@@ -3036,7 +3036,7 @@ static bool volcanic_lower_coverage(nir_builder *b, nir_intrinsic_instr *intr,
     * directly pushed alpha, even if the other color lanes vary. For
     * example, the first covered sample at 4x starts at code 8, not 32.
     */
-   if (state->csf5 && volcanic_uniform_alpha(intr->src[0].ssa)) {
+   if (state->allow_uniform_rank && volcanic_uniform_alpha(intr->src[0].ssa)) {
       rank = nir_imm_int(b, 0);
    } else {
       nir_def *xy = nir_f2u32(b, nir_load_tile_coord_pco(b, 2));
@@ -3598,13 +3598,18 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
              * rate it would apply the sample-zero decision to every sample.
              */
             if (is_volcanic) {
+               const bool csf5 = cdm_csf == 5;
+               /* The fast-link epilogue sees alpha through an ABI temp.
+                * Folding coverage into body feedback must use the same
+                * pixel rank even when the body can prove alpha uniform.
+                */
                struct volcanic_coverage_state state = {
                   .samples = data->fs.rasterization_samples,
-                  .csf5 = cdm_csf == 5,
+                  .allow_uniform_rank = csf5 && !body_feedback,
                };
                if (state.samples > 1)
                   data->fs.uses.sample_shading = true;
-               if ((state.samples == 1 && state.csf5) ||
+               if ((state.samples == 1 && csf5) ||
                    state.samples == 2 || state.samples == 4)
                   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                            volcanic_lower_coverage, nir_metadata_control_flow,
