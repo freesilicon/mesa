@@ -7876,21 +7876,44 @@ static void test_volcanic_color_only_discard(pco_ctx *volcanic_ctx)
       ralloc_free(b.shader);
    }
 
-   /* 6. SAVMSK.VM (sample mask in -> sr48) must encode cleanly on Volcanic. */
-   {
+   /* 6. A coverage discard can require sample-rate execution without
+    * changing a pixel shader's SampleMask input to per-sample coverage.
+    */
+   static const struct {
+      unsigned samples;
+      bool pipeline_rate, shader_rate, alpha_to_coverage, export_mask;
+      unsigned expected_sr;
+   } masks[] = {
+      { 1, false, false, false, false, PCO_VOLCANIC_SR_VALID_MASK },
+      { 2, false, false, false, false, PCO_VOLCANIC_SR_INPUT_COV_MASK },
+      { 4, false, false, true,  false, PCO_VOLCANIC_SR_INPUT_COV_MASK },
+      { 4, false, false, false, true,  PCO_VOLCANIC_SR_INPUT_COV_MASK },
+      { 4, true,  false, true,  false, PCO_VOLCANIC_SR_VALID_MASK },
+      { 2, false, true,  false, true,  PCO_VOLCANIC_SR_VALID_MASK },
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(masks); c++) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                      pco_ctx_nir_options(volcanic_ctx),
-                                                     "volcanic_savmsk_vm_fs");
+                                                     "volcanic_sample_mask_in_fs");
       b.shader->info.internal = false;
+      b.shader->info.fs.uses_sample_shading = masks[c].shader_rate;
       nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
                                                 glsl_vec4_type(), "color");
       out_c->data.location = FRAG_RESULT_DATA0;
       nir_def *sm = nir_u2f32(&b, nir_load_sample_mask_in(&b));
       nir_store_var(&b, out_c, nir_vec4(&b, sm, sm, sm, sm), 0xf);
+      if (masks[c].export_mask) {
+         nir_variable *out_sm = nir_variable_create(b.shader, nir_var_shader_out,
+                                                    glsl_uint_type(), "mask");
+         out_sm->data.location = FRAG_RESULT_SAMPLE_MASK;
+         nir_store_var(&b, out_sm, nir_imm_int(&b, 5), 1);
+      }
 
       pco_data data = { 0 };
       data.fs.z_replicate = ~0u;
-      data.fs.rasterization_samples = 1U;
+      data.fs.rasterization_samples = masks[c].samples;
+      data.fs.uses.sample_shading = masks[c].pipeline_rate;
+      data.fs.uses.alpha_to_coverage = masks[c].alpha_to_coverage;
       data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
       data.fs.blend_opts.scalar_blend_const = true;
       data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
@@ -7916,24 +7939,24 @@ static void test_volcanic_color_only_discard(pco_ctx *volcanic_ctx)
 
       const uint32_t *words = pco_shader_binary_data(shader);
       const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
-      bool saw_valid_mask_sr = false;
+      bool saw_expected_mask = false;
       for (unsigned i = 0, len; i < count; i += len) {
          len = pco_volcanic_packet_len(words + i, count - i);
-         test_check(len && i + len <= count, "savmsk_vm valid packet len");
+         test_check(len && i + len <= count, "sample mask valid packet len");
          struct pco_volcanic_mov m;
          if (pco_volcanic_decode_mov(words + i, len, &m, NULL) &&
              m.src.bank == PCO_VOLCANIC_BANK_SR &&
-             m.src.index == PCO_VOLCANIC_SR_VALID_MASK) {
-            saw_valid_mask_sr = true;
+             m.src.index == masks[c].expected_sr) {
+            saw_expected_mask = true;
          }
          struct pco_volcanic_int iv;
          if (pco_volcanic_decode_int(words + i, len, &iv, NULL) &&
              iv.src0.bank == PCO_VOLCANIC_BANK_SR &&
-             iv.src0.index == PCO_VOLCANIC_SR_VALID_MASK) {
-            saw_valid_mask_sr = true;
+             iv.src0.index == masks[c].expected_sr) {
+            saw_expected_mask = true;
          }
       }
-      test_check(saw_valid_mask_sr, "savmsk_vm reads sr48 VALID_MASK");
+      test_check(saw_expected_mask, "SampleMask input follows application shading rate");
 
       ralloc_free(b.shader);
    }

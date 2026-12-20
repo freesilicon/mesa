@@ -3477,6 +3477,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       const bool is_volcanic =
          ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+      /* Snapshot the application rate before coverage lowering can force
+       * sample-rate execution for its own discard checks. Those still test
+       * SampleId, but must not narrow a pixel shader's SampleMask input.
+       */
+      const bool use_input_coverage =
+         is_volcanic && !internal && data->fs.rasterization_samples > 1 &&
+         !data->fs.uses.sample_shading && !nir->info.fs.uses_sample_shading &&
+         BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
       const bool writes_sample_mask =
          (nir->info.outputs_written &
           BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)) != 0;
@@ -3558,7 +3566,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, pco_nir_lower_sample_mask_out);
       NIR_PASS(_, nir, pco_nir_pfo, &data->fs);
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
-      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics);
+      NIR_PASS(_, nir, pco_nir_lower_fs_intrinsics, use_input_coverage);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
       /* If needed, duplicate the point size for xfb prior to it being clamped.
        */
