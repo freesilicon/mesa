@@ -918,7 +918,8 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    /* TODO: Move this check and others to outside the pass to align with
     * rest of the codebase.
     */
-   if (!shader->info.internal && !fs->uses.no_isp_feedback)
+   if ((!shader->info.internal && !fs->uses.no_isp_feedback) ||
+       (fs->gpl_epilogue && fs->uses.alpha_to_coverage))
       progress |= lower_isp_fb(&b, &state);
 
    progress |= sink_outputs(shader, &state);

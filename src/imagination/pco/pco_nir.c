@@ -3421,9 +3421,17 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       data->fs.uses.color_only_discard =
          no_isp_feedback && color_only_discard && nir->info.fs.uses_discard;
 
-      if (!data->fs.gpl_defer_epilogue) {
-         if (!internal && !no_isp_feedback &&
-             (!is_volcanic || data->fs.uses.alpha_to_coverage)) {
+      /* A fast-link epilogue is internal, but owns the application's
+       * alpha operations. If the body already needs ISP feedback, fold
+       * coverage into that test instead: the enable comes from fs.meta
+       * at draw time and the linker selects the execution rate.
+       */
+      const bool lower_alpha = !internal || data->fs.gpl_epilogue;
+      if (lower_alpha && !no_isp_feedback) {
+         const bool body_feedback = data->fs.gpl_defer_epilogue &&
+                                    !nir->info.fs.early_fragment_tests;
+         if (!is_volcanic || data->fs.uses.alpha_to_coverage || body_feedback) {
+            const bool sample_shading = data->fs.uses.sample_shading;
             NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
             /* The sample check discards individual invocations. At pixel
              * rate it would apply the sample-zero decision to every sample.
@@ -3435,9 +3443,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                            volcanic_lower_coverage, nir_metadata_control_flow,
                            &data->fs);
             }
+            if (body_feedback)
+               data->fs.uses.sample_shading = sample_shading;
          }
+      }
 
-         if (!internal && (!no_isp_feedback || data->fs.uses.alpha_to_one))
+      if (!data->fs.gpl_defer_epilogue) {
+         if ((!internal && !no_isp_feedback) ||
+             (lower_alpha && data->fs.uses.alpha_to_one))
             NIR_PASS(_, nir, pco_nir_lower_alpha_to_one);
 
          if (is_volcanic)
