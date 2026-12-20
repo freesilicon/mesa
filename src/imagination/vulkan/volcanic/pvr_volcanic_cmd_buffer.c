@@ -8682,16 +8682,21 @@ static void pvr_volcanic_emit_dce_draw_common(
    }
    const uint32_t fs_usc_coeffs =
       pipe ? pipe->graphics.fs_usc_coeffs : 0U;
+   const uint32_t flat_vertex =
+      pvr_volcanic_flat_vertex(topology, pipe && pipe->graphics.provoking_last);
+   const struct pvr_pds_upload *coeff = pipe ? &pipe->graphics.fs_coeff_pds : NULL;
+   if (pipe && topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
+       pipe->graphics.fs_coeff_pds_fan.pvr_bo)
+      coeff = &pipe->graphics.fs_coeff_pds_fan;
    const pvr_dev_addr_t fs_coeff_off =
-      (has_fs_pds && pipe->graphics.fs_coeff_pds.pvr_bo)
-         ? PVR_DEV_ADDR(pipe->graphics.fs_coeff_pds.data_offset)
+      (has_fs_pds && coeff->pvr_bo)
+         ? PVR_DEV_ADDR(coeff->data_offset)
          : PVR_DEV_ADDR(0U);
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
       if (fs_tex_pds_data_off.addr == 0U)
          fprintf(stderr,
                  "[pvr-volcanic] fs_tex_desc: none (fs_tex_pds=0)\n");
-      if (pipe && pipe->graphics.fs_coeff_pds.pvr_bo) {
-         const struct pvr_pds_upload *coeff = &pipe->graphics.fs_coeff_pds;
+      if (coeff && coeff->pvr_bo) {
          const uint32_t *data = pvr_bo_suballoc_get_map_addr(coeff->pvr_bo);
          const uint32_t *code = data + (coeff->code_offset - coeff->data_offset) / 4;
          fprintf(stderr, "[pvr-volcanic] fs_coeff_pds: (data %udw code %udw) data:",
@@ -8878,7 +8883,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       fs_tex_pds_code_off,
       fs_coeff_off,
       fs_tex_pds_data_dw,
-      pipe ? pipe->graphics.fs_coeff_pds_data_size_dw : 0U,
+      coeff ? coeff->data_size : 0U,
       fs_usc_bytes,
       fs_usc_coeffs,
       disable_tri_merge,
@@ -9072,7 +9077,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       .winding_ccw = (front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE),
       .pres_prim_id_mode = (bisect_ppp_prim_id || bisect_ppp_mode_words),
       .clip_mode = clip_mode,
-      .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_1,
+      .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_0 + flat_vertex,
       .cullmode = pvr_volcanic_ta_cullmode(cull_mode),
    };
    /* ISPA still carries the reference when the ISPB words are absent. */
@@ -9239,8 +9244,7 @@ static void pvr_volcanic_emit_dce_draw_common(
                                                  : NULL);
          pvr_volcanic_cmd_record_compute_bo(
             cmd_buffer,
-            pipe->graphics.fs_coeff_pds.pvr_bo ? pipe->graphics.fs_coeff_pds.pvr_bo->bo
-                                               : NULL);
+            coeff->pvr_bo ? coeff->pvr_bo->bo : NULL);
          pvr_volcanic_cmd_record_compute_bo(
             cmd_buffer,
             pipe->graphics.fs_tex_pds.pvr_bo ? pipe->graphics.fs_tex_pds.pvr_bo->bo
@@ -9643,10 +9647,7 @@ upload_vbo:
       .stage = VOLCANIC_DCE_SHADER_STAGE_VERTEX,
       .present = true,
       .max_instances = 64U,
-      .flatshade_ctrl =
-         (pipe && pipe->graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN)
-            ? VOLCANIC_DCE_FLATSHADE_CTRL_FIRST
-            : VOLCANIC_DCE_FLATSHADE_CTRL_DEFAULT,
+      .flatshade_ctrl = flat_vertex,
       .vertex_output_stride = 1U,
       .output_size = vs_vtxouts,
       .input_size = vs_vtxins,
@@ -13097,7 +13098,7 @@ static void clear_view(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       .winding_ccw = true,
       .pres_prim_id_mode = false,
       .clip_mode = VOLCANIC_TA_CLIP_MODE_FRONT_REAR,
-      .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_1,
+      .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_0,
       .cullmode = VOLCANIC_TA_CULLMODE_NO_CULLING,
    };
    uint32_t ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS] = { 0 };

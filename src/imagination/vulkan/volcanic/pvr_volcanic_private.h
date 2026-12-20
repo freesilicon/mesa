@@ -177,6 +177,7 @@ struct pvr_volcanic_pipeline {
          bool sample_shading_enable;
          bool fs_sample_rate;
          VkPrimitiveTopology topology;
+         bool provoking_last;
          VkPolygonMode polygon_mode;
          VkCullModeFlags cull_mode;
          VkFrontFace front_face;
@@ -236,11 +237,9 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_pds_data_size_dw;
          uint32_t fs_pds_temps;
 
-         /* G4-B: zero-initialized in Slice 0; populated by Slice 1/2
-          * uploads. */
          struct pvr_pds_upload fs_coeff_pds;
+         struct pvr_pds_upload fs_coeff_pds_fan;
          struct pvr_pds_upload fs_tex_pds;
-         uint32_t fs_coeff_pds_data_size_dw;
 
          uint32_t vertex_binding_count;
          struct {

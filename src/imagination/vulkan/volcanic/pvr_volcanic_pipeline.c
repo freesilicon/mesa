@@ -1194,16 +1194,21 @@ static bool export_clip_xy(nir_builder *b, nir_intrinsic_instr *intr, void *data
    return true;
 }
 
+static uint32_t generic_varying_slots(const nir_variable *var)
+{
+   const unsigned slot = var->data.location - VARYING_SLOT_VAR0;
+   if (slot >= MAX_VARYING)
+      return 0;
+
+   const unsigned count = glsl_count_attribute_slots(var->type, false);
+   return BITFIELD_RANGE(slot, MIN2(count, MAX_VARYING - slot));
+}
+
 static uint32_t generic_varying_mask(nir_shader *nir, nir_variable_mode mode)
 {
    uint32_t mask = 0;
-   nir_foreach_variable_with_modes (var, nir, mode) {
-      int slot = var->data.location - VARYING_SLOT_VAR0;
-      if (slot < 0 || slot >= MAX_VARYING)
-         continue;
-      unsigned count = glsl_count_attribute_slots(var->type, false);
-      mask |= BITFIELD_RANGE(slot, MIN2(count, MAX_VARYING - slot));
-   }
+   nir_foreach_variable_with_modes (var, nir, mode)
+      mask |= generic_varying_slots(var);
    return mask;
 }
 
@@ -3890,39 +3895,79 @@ static VkResult pvr_volcanic_upload_fragment_pds(
    return VK_SUCCESS;
 }
 
+static VkResult pvr_volcanic_upload_coeff_programs(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline *pipeline,
+   struct pvr_volcanic_coeff_pds_info *info,
+   struct pvr_volcanic_coeff_pds_mapped_info *mapped)
+{
+   assert((info != NULL) != (mapped != NULL));
+   bool flat = info && info->flat;
+   if (mapped) {
+      for (unsigned i = 0; i < mapped->entry_count; i++)
+         flat |= mapped->entries[i].flat;
+   }
+
+   /* DOUTI embeds the vertex. Only FIRST with dynamic triangle topology
+    * can need two programs; keep both immutable for concurrent draws.
+    */
+   const VkPrimitiveTopology topology = pipeline->graphics.topology;
+   const bool last = pipeline->graphics.provoking_last;
+   const bool dynamic_fan =
+      flat && !last &&
+      BITSET_TEST(pipeline->graphics.dynamic_states,
+                  MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) &&
+      (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+       topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+       topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN);
+
+   for (unsigned i = 0; i < (dynamic_fan ? 2 : 1); i++) {
+      const uint32_t vertex =
+         dynamic_fan ? i : pvr_volcanic_flat_vertex(topology, last);
+      struct pvr_volcanic_compute_pds_prog prog;
+      if (mapped) {
+         mapped->flat_vertex = vertex;
+         pvr_volcanic_emit_coeff_pds_mapped(mapped, &prog);
+      } else {
+         info->flat_vertex = vertex;
+         pvr_volcanic_emit_coeff_pds(info, &prog);
+      }
+
+      /* Type-4 blob: PSTBL points at the data preceding the code. */
+      struct pvr_pds_upload *upload = i ? &pipeline->graphics.fs_coeff_pds_fan
+                                        : &pipeline->graphics.fs_coeff_pds;
+      VkResult result = pvr_gpu_upload_pds(device,
+                                           prog.data,
+                                           prog.data_size_dw,
+                                           16U,
+                                           prog.code,
+                                           prog.code_size_dw,
+                                           16U,
+                                           16U,
+                                           upload);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_volcanic_upload_coeff_pds(
    struct pvr_device *device,
    struct pvr_volcanic_pipeline *pipeline)
 {
    if (!pipeline->graphics.fs_usc_coeffs)
       return VK_SUCCESS;
-   const struct pvr_volcanic_coeff_pds_info info = {
+   struct pvr_volcanic_coeff_pds_info info = {
       .smooth = pipeline->graphics.vs_f32_linear,
       .flat = pipeline->graphics.vs_f32_flat,
       .npc = pipeline->graphics.vs_f32_npc,
-      .flat_vertex = pipeline->graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
       .emit_z = pipeline->graphics.fs_uses_z,
       .emit_w = pipeline->graphics.fs_uses_w,
       .bias_z = pvr_volcanic_bias_feedback_z(pipeline),
    };
    if (!info.smooth && !info.flat && !info.npc && !info.emit_z && !info.emit_w)
       return VK_SUCCESS;
-   struct pvr_volcanic_compute_pds_prog prog = { 0 };
-   pvr_volcanic_emit_coeff_pds(&info, &prog);
-
-   /* Type-4 blob: pvr_gpu_upload_pds places data before code in one BO,
-    * so data_offset points at the QW payload expected by PSTBL.
-    */
-   pipeline->graphics.fs_coeff_pds_data_size_dw = prog.data_size_dw;
-   return pvr_gpu_upload_pds(device,
-                             prog.data,
-                             prog.data_size_dw,
-                             16U,
-                             prog.code,
-                             prog.code_size_dw,
-                             16U,
-                             16U,
-                             &pipeline->graphics.fs_coeff_pds);
+   return pvr_volcanic_upload_coeff_programs(device, pipeline, &info, NULL);
 }
 
 static VkResult pvr_volcanic_upload_graphics_shader(
@@ -4178,6 +4223,14 @@ static void pvr_volcanic_capture_viewports(
              scissors * sizeof(VkRect2D));
 }
 
+static bool pvr_volcanic_provoking_last(const VkPipelineRasterizationStateCreateInfo *rs)
+{
+   const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT *pv =
+      vk_find_struct_const(rs->pNext,
+                           PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT);
+   return pv && pv->provokingVertexMode == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+}
+
 static void pvr_volcanic_gpl_capture_pre_rast_state(
    struct pvr_device *device,
    struct pvr_volcanic_pipeline *pipeline,
@@ -4189,6 +4242,7 @@ static void pvr_volcanic_gpl_capture_pre_rast_state(
          vk_find_struct_const(rs->pNext,
                               PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT);
       pipeline->graphics.rasterizer_discard = rs->rasterizerDiscardEnable == VK_TRUE;
+      pipeline->graphics.provoking_last = pvr_volcanic_provoking_last(rs);
       pipeline->graphics.polygon_mode = rs->polygonMode;
       pipeline->graphics.cull_mode = rs->cullMode;
       pipeline->graphics.front_face = rs->frontFace;
@@ -4422,6 +4476,7 @@ static VkResult pvr_volcanic_gpl_merge_library(
 
    if (lf & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) {
       dst->graphics.rasterizer_discard = src->graphics.rasterizer_discard;
+      dst->graphics.provoking_last = src->graphics.provoking_last;
       dst->graphics.polygon_mode = src->graphics.polygon_mode;
       dst->graphics.cull_mode = src->graphics.cull_mode;
       dst->graphics.front_face = src->graphics.front_face;
@@ -4823,6 +4878,27 @@ struct pvr_volcanic_gpl_epilog_cache_hdr {
    bool uses_fbfetch;
 };
 
+/* nir_unlower_io_to_vars loses VS interpolation qualifiers. Without a
+ * linked FS to restore them, the TA clipper interpolates flat exports
+ * before DOUTI can select the provoking vertex. GPL requires matching
+ * decorations when independent interpolation is not supported.
+ */
+static void pvr_volcanic_gpl_lower_vs(pco_ctx *ctx, nir_shader *vs, pco_data *data)
+{
+   uint32_t flat_outputs = 0;
+   nir_foreach_shader_out_variable (var, vs) {
+      if (var->data.interpolation == INTERP_MODE_FLAT)
+         flat_outputs |= generic_varying_slots(var);
+   }
+
+   pco_lower_nir(ctx, vs, data);
+
+   nir_foreach_shader_out_variable (var, vs) {
+      if (flat_outputs & generic_varying_slots(var))
+         var->data.interpolation = INTERP_MODE_FLAT;
+   }
+}
+
 static VkResult pvr_volcanic_gpl_compile_vs_lib(
    struct pvr_device *device,
    struct vk_pipeline_cache *cache,
@@ -5017,7 +5093,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
    }
 
    pipeline->graphics.vs_nir_instr_count = pvr_volcanic_count_nir_instrs(vs_nir);
-   pco_lower_nir(ctx, vs_nir, &vs_data);
+
+   pvr_volcanic_gpl_lower_vs(ctx, vs_nir, &vs_data);
 
    /* Export clip_xy unconditionally in standalone GPL VS so any linked FS that
     * reads gl_FragCoord.xy works with zero recompilation via PDS DOUTI.
@@ -6375,7 +6452,6 @@ static VkResult pvr_volcanic_gpl_upload_coeff_pds(
    struct pvr_volcanic_coeff_pds_mapped_info info = {
       .emit_z = pipeline->graphics.fs_uses_z,
       .emit_w = pipeline->graphics.fs_uses_w,
-      .flat_vertex = pipeline->graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
    };
    const uint32_t vs_base = 1U + (info.emit_z ? 1U : 0U);
 
@@ -6413,18 +6489,7 @@ static VkResult pvr_volcanic_gpl_upload_coeff_pds(
    if (!info.emit_z && !info.emit_w && info.entry_count == 0U)
       return VK_SUCCESS;
 
-   struct pvr_volcanic_compute_pds_prog prog = { 0 };
-   pvr_volcanic_emit_coeff_pds_mapped(&info, &prog);
-   pipeline->graphics.fs_coeff_pds_data_size_dw = prog.data_size_dw;
-   return pvr_gpu_upload_pds(device,
-                             prog.data,
-                             prog.data_size_dw,
-                             16U,
-                             prog.code,
-                             prog.code_size_dw,
-                             16U,
-                             16U,
-                             &pipeline->graphics.fs_coeff_pds);
+   return pvr_volcanic_upload_coeff_programs(device, pipeline, NULL, &info);
 }
 
 static VkResult pvr_volcanic_gpl_serialize_stage_nir(
@@ -6696,7 +6761,10 @@ static VkResult pvr_volcanic_gpl_link_lto(
       const bool allow_psiz =
          (pipeline->graphics.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
       unsigned clip_xy_loc = ~0U;
-      pco_lower_nir(ctx, vs_nir, &vs_data);
+      if (fs_nir)
+         pco_lower_nir(ctx, vs_nir, &vs_data);
+      else
+         pvr_volcanic_gpl_lower_vs(ctx, vs_nir, &vs_data);
       if (fs_nir) {
          result = link_fragcoord_xy(pipeline, vs_nir, fs_nir, &fs_data);
          if (result != VK_SUCCESS)
@@ -7204,6 +7272,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             vk_find_struct_const(rs->pNext,
                                  PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT);
          pipeline->graphics.rasterizer_discard = rs->rasterizerDiscardEnable == VK_TRUE;
+         pipeline->graphics.provoking_last = pvr_volcanic_provoking_last(rs);
          pipeline->graphics.polygon_mode = rs->polygonMode;
          pipeline->graphics.cull_mode = rs->cullMode;
          pipeline->graphics.front_face = rs->frontFace;
@@ -8068,6 +8137,8 @@ void PVR_PER_ARCH(DestroyPipeline)(VkDevice _device,
       pvr_bo_suballoc_free(pipeline->graphics.fs_pds_primary.pvr_bo);
       if (pipeline->graphics.fs_coeff_pds.pvr_bo)
          pvr_bo_suballoc_free(pipeline->graphics.fs_coeff_pds.pvr_bo);
+      if (pipeline->graphics.fs_coeff_pds_fan.pvr_bo)
+         pvr_bo_suballoc_free(pipeline->graphics.fs_coeff_pds_fan.pvr_bo);
       if (pipeline->graphics.fs_tex_pds.pvr_bo)
          pvr_bo_suballoc_free(pipeline->graphics.fs_tex_pds.pvr_bo);
       pvr_bo_suballoc_free(pipeline->graphics.vs_shader_bo);
