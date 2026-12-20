@@ -965,6 +965,36 @@ struct pvr_volcanic_tex_state_cache_entry {
    uint32_t base_idx;
 };
 
+struct pvr_volcanic_combined_cache_entry {
+   struct pvr_combined_image_sampler_descriptor desc;
+   uint32_t valid_gen;
+   uint32_t image_idx;
+   uint32_t gather_idx;
+};
+
+#define PVR_VOLCANIC_COMBINED_CACHE_BITS 8U
+
+struct pvr_volcanic_combined_cache {
+   struct pvr_volcanic_combined_cache_entry
+      entries[1U << PVR_VOLCANIC_COMBINED_CACHE_BITS];
+};
+
+/* Return the replacement slot on a miss. The image address and sampler
+ * select a slot, but only the complete descriptor identifies both uploads.
+ */
+static inline bool pvr_volcanic_combined_cache_lookup(
+   struct pvr_volcanic_combined_cache *cache,
+   uint32_t gen,
+   const struct pvr_combined_image_sampler_descriptor *desc,
+   struct pvr_volcanic_combined_cache_entry **slot)
+{
+   const uint64_t key = desc->image.words[1] ^ desc->sampler.words[0];
+   const uint64_t h = key * UINT64_C(0x9e3779b97f4a7c15);
+   *slot = &cache->entries[h >> (64U - PVR_VOLCANIC_COMBINED_CACHE_BITS)];
+   return gen && (*slot)->valid_gen == gen &&
+          memcmp(&(*slot)->desc, desc, sizeof(*desc)) == 0;
+}
+
 struct pvr_volcanic_stage_sh_cache {
    const pco_gfx_ubo_sh *ubo_sh;
    uint32_t valid_gen;
@@ -1056,6 +1086,7 @@ struct pvr_volcanic_cmd_draw_caches {
    uint32_t recorded_pipe_cache_next;
    struct pvr_volcanic_tex_state_cache_entry
       tex_state_cache[PVR_VOLCANIC_TEX_STATE_CACHE_SIZE];
+   struct pvr_volcanic_combined_cache combined_cache;
    struct pvr_volcanic_stage_sh_cache
       fs_sh_cache[PVR_VOLCANIC_STAGE_SH_CACHE_SIZE];
    struct pvr_volcanic_stage_sh_cache
