@@ -3166,6 +3166,69 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
 
    struct pvr_volcanic_cmd_buffer *drv = pvr_volcanic_cmd_buffer_from_handle(cmd);
    struct pvr_volcanic_pipeline *gp_drv = pvr_volcanic_pipeline_from_handle(gp);
+   /* Feed the quad TES into a GS that writes its patch ID plus one.
+    * The replay VS must export one flat scalar in addition to position.
+    * Modules below: glslangValidator -V -g0 -Os, GLSL 450.
+    */
+   {
+      /* layout(triangles) in; layout(points, max_vertices=1) out;
+       * out gl_PerVertex { vec4 gl_Position; };
+       * void main() { gl_Position=vec4(1); gl_PrimitiveID=gl_PrimitiveIDIn+1;
+       *               EmitVertex(); }
+       */
+      static const uint32_t geom[] = {
+         119734787, 65536, 524299, 24, 0, 131089, 2, 393227, 1, 1280527431,
+         1685353262, 808793134, 0, 196622, 0, 1, 524303, 3, 4, 1852399981, 0, 10,
+         18, 20, 196624, 4, 22, 262160, 4, 0, 1, 196624, 4, 27, 262160, 4, 26, 1,
+         196679, 8, 2, 327752, 8, 0, 11, 0, 262215, 18, 11, 7, 262215, 20, 11, 7,
+         131091, 2, 196641, 3, 2, 196630, 6, 32, 262167, 7, 6, 4, 196638, 8, 7,
+         262176, 9, 3, 8, 262203, 9, 10, 3, 262165, 11, 32, 1, 262187, 11, 12, 0,
+         262187, 6, 13, 1065353216, 458796, 7, 14, 13, 13, 13, 13, 262176, 15, 3,
+         7, 262176, 17, 3, 11, 262203, 17, 18, 3, 262176, 19, 1, 11, 262203, 19,
+         20, 1, 262187, 11, 22, 1, 327734, 2, 4, 0, 3, 131320, 5, 327745, 15, 16,
+         10, 12, 196670, 16, 14, 262205, 11, 21, 20, 327808, 11, 23, 21, 22,
+         196670, 18, 23, 65754, 65789, 65592,
+      };
+      /* layout(location=0) out vec4 color;
+       * void main() { color=vec4(gl_PrimitiveID); }
+       */
+      static const uint32_t frag[] = {
+         119734787, 65536, 524299, 16, 0, 131089, 1, 131089, 2, 393227, 1,
+         1280527431, 1685353262, 808793134, 0, 196622, 0, 1, 458767, 4, 4,
+         1852399981, 0, 9, 12, 196624, 4, 7, 262215, 9, 30, 0, 262215, 12, 11, 7,
+         196679, 12, 14, 131091, 2, 196641, 3, 2, 196630, 6, 32, 262167, 7, 6, 4,
+         262176, 8, 3, 7, 262203, 8, 9, 3, 262165, 10, 32, 1, 262176, 11, 1, 10,
+         262203, 11, 12, 1, 327734, 2, 4, 0, 3, 131320, 5, 262205, 10, 13, 12,
+         262255, 6, 14, 13, 458832, 7, 15, 14, 14, 14, 14, 196670, 9, 15, 65789,
+         65592,
+      };
+      VkPipelineShaderStageCreateInfo stages[] = {
+         gstages[0], gstages[1], gstages[2], gstages[3], gstages[3],
+      };
+      stages[3].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+      assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(geom), .pCode = geom,
+      }, NULL, &stages[3].module) == VK_SUCCESS);
+      assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(frag), .pCode = frag,
+      }, NULL, &stages[4].module) == VK_SUCCESS);
+      VkGraphicsPipelineCreateInfo info = gp_info;
+      info.stageCount = ARRAY_SIZE(stages);
+      info.pStages = stages;
+      VkPipeline combined;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info,
+                                        NULL, &combined) == VK_SUCCESS);
+      const struct pvr_volcanic_pipeline *p = pvr_volcanic_pipeline_from_handle(combined);
+      assert(p->graphics.tess_has_gs);
+      assert(p->graphics.gs_out_dwords == 5);
+      assert(p->graphics.vs_f32_flat == 1);
+      p_vkDestroyPipeline(device, combined, NULL);
+      p_vkDestroyShaderModule(device, stages[4].module, NULL);
+      p_vkDestroyShaderModule(device, stages[3].module, NULL);
+   }
+
    const uint32_t tess_draws = 16U;
    const VkClearValue cv = { .color.float32 = { 0.0f, 0.0f, 0.0f, 1.0f } };
 

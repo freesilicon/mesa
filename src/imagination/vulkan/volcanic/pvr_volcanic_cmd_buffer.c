@@ -10025,6 +10025,10 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
    const uint32_t view = BITFIELD_BIT(sub->view_index);
 
    sub->render_area = cmd->render_area;
+   /* Keep the framebuffer default for outputless subpasses. Otherwise
+    * take the sample count from the active color or depth/stencil outputs,
+    * never from input attachments or another subpass.
+    */
    sub->samples = fb->samples;
    sub->layers = MAX2(fb->layers, 1U);
    if (pass->geom_wait_frag)
@@ -10048,6 +10052,7 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
       }
       struct pvr_volcanic_attachment_state *state = &cmd->attachments[index];
       const struct pvr_volcanic_render_pass_attachment *att = &pass->attachments[index];
+      sub->samples = att->samples;
       color_formats[i] = state->view ? state->view->vk.format : att->format;
       if ((state->used_views & view) || att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
          sub->color_load_mask |= BITFIELD_BIT(i);
@@ -10082,6 +10087,7 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
    if (sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
       unsigned index = sp->depth_stencil_attachment;
       const struct pvr_volcanic_render_pass_attachment *ds = &pass->attachments[index];
+      sub->samples = ds->samples;
       ds_view = cmd->attachments[index].view;
       const VkFormat ds_fmt = ds_view ? ds_view->vk.format : ds->format;
       sub->ds_format = ds_fmt;
@@ -10123,9 +10129,20 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
       pvr_volcanic_sub_cmd_mark_external_write(sub, ds_view);
    cmd->ds_view = ds_view;
    const VkImageAspectFlags clear = pvr_volcanic_setup_sub_cmd_zls(sub, ds_view);
-   if (fb->rt_dataset)
-      p_atomic_inc(&fb->rt_dataset->ref_count);
-   pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, fb->rt_dataset, color_views,
+   struct pvr_rt_dataset *rt = fb->rt_dataset;
+   if (rt && rt->samples == sub->samples) {
+      p_atomic_inc(&rt->ref_count);
+   } else {
+      VkResult result = pvr_volcanic_rt_cache_get(cmd->device, fb->width,
+                                                 fb->height, sub->samples,
+                                                 sub->layers, &rt);
+      if (result != VK_SUCCESS) {
+         cmd->status = result;
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+   }
+   pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, rt, color_views,
                                           fb->width, fb->height);
    if (clear)
       clear_partial_ds(cmd, sub, clear);

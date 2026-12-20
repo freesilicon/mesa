@@ -1510,6 +1510,7 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
    nir_variable *gs_placeholder =
       nir_variable_create(gs_nir, nir_var_shader_temp, gs_in_arr_t, "tes_gs_in");
 
+   bool reads_primitive_id = false;
    nir_function_impl *gs_impl = nir_shader_get_entrypoint(gs_nir);
    nir_function *gs_fn = gs_impl->function;
    gs_fn->is_entrypoint = false;
@@ -1574,6 +1575,7 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
       struct util_dynarray gs_intrs = UTIL_DYNARRAY_INIT;
       pvr_gs_collect_intrinsics(gs_impl, &gs_intrs);
       util_dynarray_foreach (&gs_intrs, nir_intrinsic_instr *, intr_ptr) {
+         reads_primitive_id |= (*intr_ptr)->intrinsic == nir_intrinsic_load_primitive_id;
          pvr_gs_rewrite_gs_intrinsics(&gb, *intr_ptr, &gctx);
       }
       util_dynarray_fini(&gs_intrs);
@@ -1601,6 +1603,13 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
       pvr_gs_load_u64(&b, params_va, (uint32_t)offsetof(struct pvr_volcanic_tess_params, tess_ibo_va));
    nir_def *tes_vbo_va =
       pvr_gs_load_u64(&b, params_va, (uint32_t)offsetof(struct pvr_volcanic_tess_params, tes_vbo_va));
+   nir_def *coord_va = NULL, *patches_per_instance = NULL;
+   if (reads_primitive_id) {
+      coord_va = pvr_gs_load_u64(
+         &b, params_va, offsetof(struct pvr_volcanic_tess_params, tess_coord_va));
+      patches_per_instance = pvr_gs_load_u32(
+         &b, params_va, offsetof(struct pvr_volcanic_tess_params, prims_per_instance));
+   }
    nir_def *gs_vbo_va =
       pvr_gs_load_u64(&b, params_va, (uint32_t)offsetof(struct pvr_volcanic_tess_params, gs_vbo_va));
    nir_def *gs_vtx_limit =
@@ -1651,6 +1660,7 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
          nir_def *inv_id = invocations > 1U ? nir_umod_imm(&b, work, invocations) : nir_imm_int(&b, 0U);
          nir_def *pi = invocations > 1U ? nir_udiv_imm(&b, work, invocations) : work;
          nir_def *prim_id = nir_iadd(&b, p_start, pi);
+         nir_def *patch_id = nir_imm_int(&b, 0);
 
          nir_deref_instr *arr_d = nir_build_deref_var(&b, cs_in_var);
          for (uint32_t k = 0U; k < k_verts; k++) {
@@ -1661,6 +1671,17 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
                     pvr_gs_addr_add(&b, tess_ibo_va,
                                     nir_ishl_imm(&b, nir_iadd_imm(&b, nir_imul_imm(&b, prim_id, k_verts), k), 2U)),
                     .access = ACCESS_COHERENT, .align_mul = 4);
+            /* After TES, PrimitiveId identifies the patch, not the
+             * generated primitive. All its vertices share the same patch
+             * index in the tessellator's (u, v, patch, pad) records.
+             */
+            if (k == 0 && reads_primitive_id) {
+               nir_def *addr = pvr_gs_addr_add(&b, coord_va, nir_ishl_imm(&b, vid, 4));
+               nir_def *patch = nir_load_global_2x32(
+                  &b, 1, 32, pvr_gs_addr_add_imm(&b, addr, 8U),
+                  .access = ACCESS_COHERENT, .align_mul = 4);
+               patch_id = nir_umod(&b, patch, patches_per_instance);
+            }
             nir_def *vtx_addr = pvr_gs_addr_add(
                &b, tes_vbo_va, nir_imul_imm(&b, vid, tes_out->total_dwords * 4U));
             for (uint32_t d = 0U; d < tes_out->total_dwords; d++) {
@@ -1675,7 +1696,7 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
          }
 
          nir_def *gs_args[7] = {
-            prim_id, inv_id, gs_vbo_va, gs_vtx_count_va, gs_overflow_va, gs_vtx_limit, params_va,
+            patch_id, inv_id, gs_vbo_va, gs_vtx_count_va, gs_overflow_va, gs_vtx_limit, params_va,
          };
          nir_inline_function_impl(&b, gs_impl, gs_args, gs_remap);
 
@@ -1820,7 +1841,8 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
       pvr_gs_collect_slots_from_shader_outputs(gs_nir, &gs_out, false);
       if (fs_nir) {
          nir_foreach_shader_in_variable (var, fs_nir) {
-            if (var->data.location >= VARYING_SLOT_VAR0 ||
+            if (var->data.location == VARYING_SLOT_PRIMITIVE_ID ||
+                var->data.location >= VARYING_SLOT_VAR0 ||
                 var->data.location == VARYING_SLOT_COL0 ||
                 var->data.location == VARYING_SLOT_COL1) {
                const struct glsl_type *ft = var->type;
