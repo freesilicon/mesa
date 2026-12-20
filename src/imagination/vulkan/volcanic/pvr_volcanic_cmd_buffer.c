@@ -314,6 +314,16 @@ void *PVR_PER_ARCH(csb_alloc_dwords)(struct pvr_csb *csb, uint32_t num_dwords)
       return NULL;
 
    if (csb->stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
+      /* Start with room for a few dozen draws instead of reallocating and
+       * copying the stream after the first few packets. This is only a hint:
+       * on failure grow_bytes still tries the actual request below.
+       */
+      const unsigned initial_size = 2048U;
+      if (unlikely(!csb->deferred_cs_mem.capacity) && required_space < initial_size) {
+         UNUSED void *reserved =
+            util_dynarray_ensure_cap(&csb->deferred_cs_mem, initial_size);
+      }
+
       p = util_dynarray_grow_bytes(&csb->deferred_cs_mem, 1, required_space);
       if (!p)
          csb->status = vk_error(csb->device, VK_ERROR_OUT_OF_HOST_MEMORY);
