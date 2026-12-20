@@ -6450,6 +6450,18 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       }
    }
 
+   /* Hybrid CSF4 kernels bypass the global-only batch scheduler. Split
+    * long-lived inputs before phi lowering obscures SSA lifetimes.
+    */
+   data->volcanic.loop_pressure = false;
+   if (volcanic_compute && data->cs.global_shmem && data->cs.local_shmem &&
+       PVR_GET_FEATURE_VALUE(ctx->dev_info, cdm_control_stream_format, 5U) == 4U) {
+      bool scheduled = false;
+      NIR_PASS(scheduled, nir, pco_nir_reduce_loop_pressure, data);
+      if (scheduled)
+         NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_move_vec_src_uses_to_dest, true);

@@ -176,9 +176,51 @@ typedef struct _pco_use {
    pco_ref *ref;
 } pco_use;
 
+/* COMP normally aliases the vector producer. A single component used on
+ * the other side of a loop then pins every channel across the back edge.
+ * Give those components their own scalar live ranges before coalescing.
+ */
+static bool split_loop_components(pco_func *func)
+{
+   unsigned *last = calloc(func->next_ssa, sizeof(*last));
+   if (!last)
+      return false;
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_ssa (src, instr)
+         last[src->val] = instr->index;
+   }
+
+   bool progress = false;
+   pco_foreach_instr_in_func_safe (instr, func) {
+      if (instr->op != PCO_OP_COMP || !pco_ref_is_ssa(instr->dest[0]) ||
+          pco_ref_get_chans(instr->dest[0]) != 1 ||
+          !pco_instr_has_default_exec(instr))
+         continue;
+
+      pco_ref dest = instr->dest[0];
+      pco_foreach_loop_in_func (loop, func) {
+         pco_block *prologue =
+            pco_cf_node_as_block(pco_cf_node_head(&loop->prologue));
+         unsigned start = pco_first_instr(prologue)->index;
+         if (instr->index >= start || last[dest.val] < start)
+            continue;
+
+         pco_builder b = pco_builder_create(func, pco_cursor_after_instr(instr));
+         instr->dest[0] = pco_ref_new_ssa_clone(func, dest);
+         pco_mbyp(&b, dest, instr->dest[0]);
+         progress = true;
+         break;
+      }
+   }
+   free(last);
+   return progress;
+}
+
 static bool preproc_vecs(pco_func *func)
 {
-   bool progress = false;
+   const bool pressure = func->parent_shader->data.volcanic.loop_pressure;
+   bool progress = pressure && split_loop_components(func);
    unsigned num_ssas = func->next_ssa;
 
    void *mem_ctx = ralloc_context(NULL);
@@ -280,8 +322,11 @@ static bool preproc_vecs(pco_func *func)
 
    ralloc_free(mem_ctx);
 
-   if (needs_reindex)
-      pco_index(func->parent_shader, false);
+   /* Inserted copies have creation-order indices, not program order. Only
+    * the vector rewrites require renumbering the SSA values as well.
+    */
+   if (needs_reindex || (pressure && progress))
+      pco_index(func->parent_shader, !needs_reindex);
 
    return progress;
 }
@@ -1634,6 +1679,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       pco_foreach_instr_in_func_rev (instr, func) {
          if (instr->op != PCO_OP_VEC)
             continue;
+
+         /* A padded vector would reserve its non-SSA channels from the
+          * first producer onwards. Assemble wide tuples at their use instead.
+          */
+         if (func->parent_shader->data.volcanic.loop_pressure &&
+             pco_ref_get_chans(instr->dest[0]) >= 4) {
+            bool padded = false;
+            pco_foreach_instr_src (src, instr)
+               padded |= !pco_ref_is_ssa(*src);
+            if (padded)
+               continue;
+         }
 
          /* Can't override vec ssa sources if they're referenced more than once. */
          if (vec_has_repeated_ssas(instr))

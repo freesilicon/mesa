@@ -7965,6 +7965,126 @@ static bool shader_has_zero_shmem_store_before_barrier(const nir_shader *nir)
    return false;
 }
 
+/* Only one channel of each vec4 reaches the loop. Without the split,
+ * coalescing COMP with its load holds all 32 channels until the back edge.
+ */
+static void test_volcanic_loop_components(pco_ctx *ctx)
+{
+   pco_builder b = volcanic_schedule_test_builder(ctx, "loop_components");
+   pco_shader *shader = b.func->parent_shader;
+   shader->data.volcanic.loop_pressure = true;
+   pco_ref base = pco_ref_hwreg_vec(12, PCO_REG_CLASS_SHARED, 2);
+   pco_ref drc = pco_ref_drc(PCO_DRC_0);
+   pco_ref values[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {
+      pco_ref vec = pco_ref_chans(pco_ref_new_ssa32(b.func), 4);
+      pco_ld_buffer(&b, vec, drc, pco_ref_imm8(4), base, pco_ref_imm32(i * 16));
+      pco_wdf(&b, drc);
+      values[i] = pco_ref_new_ssa32(b.func);
+      pco_comp(&b, values[i], vec, pco_ref_imm8(i % 4));
+   }
+
+   pco_loop *loop = pco_loop_create(b.func);
+   loop->cf_node.parent = &b.func->cf_node;
+   list_addtail(&loop->cf_node.link, &b.func->body);
+   struct list_head *lists[] = { &loop->prologue, &loop->body, &loop->epilogue };
+   const enum pco_cf_node_flag flags[] = {
+      PCO_CF_NODE_FLAG_PROLOGUE, PCO_CF_NODE_FLAG_BODY, PCO_CF_NODE_FLAG_EPILOGUE,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(lists); i++) {
+      pco_block *block = pco_block_create(b.func);
+      block->cf_node.parent = &loop->cf_node;
+      block->cf_node.flag = flags[i];
+      list_addtail(&block->cf_node.link, lists[i]);
+      b.cursor = pco_cursor_after_block(block);
+      if (flags[i] != PCO_CF_NODE_FLAG_BODY) {
+         pco_nop(&b);
+         continue;
+      }
+      for (unsigned j = 0; j < ARRAY_SIZE(values); j++)
+         pco_st32_buffer(&b, values[j], drc, pco_ref_imm8(1), base,
+                         pco_ref_imm32(128 + j * 4));
+   }
+   pco_block *exit = pco_block_create(b.func);
+   exit->cf_node.parent = &b.func->cf_node;
+   list_addtail(&exit->cf_node.link, &b.func->body);
+   b.cursor = pco_cursor_after_block(exit);
+   pco_nop(&b);
+   pco_ra(shader);
+   assert(shader->data.common.temps >= ARRAY_SIZE(values));
+   assert(shader->data.common.temps <= ARRAY_SIZE(values) + 4);
+   assert(!shader->data.common.spilled_temps);
+   ralloc_free(shader->nir);
+}
+
+/* Two sums in opposite orders use the same lane-dependent inputs on
+ * either side of a variable-trip loop. The returning atomic must stay in
+ * the loop and the tile and rendezvous must survive pressure reduction.
+ */
+static void test_volcanic_loop_pressure(pco_ctx *ctx)
+{
+   for (unsigned n = 4; n <= 64; n *= 16) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "loop_pressure");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 16;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_variable *tile = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_uint_type(), 256, 0), "tile");
+      nir_variable *count = nir_variable_create(
+         b.shader, nir_var_mem_shared, glsl_uint_type(), "count");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_store_array_var(&b, tile, id, id, 1);
+      nir_push_if(&b, nir_ieq_imm(&b, id, 0));
+      nir_store_var(&b, count, nir_imm_int(&b, 0), 1);
+      nir_pop_if(&b, NULL);
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared);
+
+      nir_def *x = nir_u2f32(&b, id);
+      nir_def *values[64];
+      nir_def *sum = nir_imm_float(&b, 0);
+      for (unsigned i = 0; i < n; i++) {
+         values[i] = nir_fadd_imm(&b, x, (float)(i + 1));
+         sum = nir_fadd(&b, sum, values[i]);
+      }
+      nir_def *trips = nir_iand_imm(&b, nir_iadd(&b, id, nir_f2u32(&b, sum)), 3);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, i, trips));
+      nir_def *old = nir_deref_atomic(&b, 32, &nir_build_deref_var(&b, count)->def,
+                                      nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+      nir_store_array_var(&b, tile, id, old, 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      nir_pop_loop(&b, loop);
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared);
+      nir_def *other = nir_ixor(&b, id, nir_imm_int(&b, 128));
+      nir_def *peer = nir_load_array_var(&b, tile, other);
+      nir_def *result = nir_u2f32(&b, peer);
+      for (unsigned j = n; j > 0; j--)
+         result = nir_fadd(&b, result, values[j - 1]);
+      nir_def *addr = nir_vec2(&b, nir_ishl_imm(&b, id, 2), nir_imm_int(&b, 1));
+      nir_store_global_2x32(&b, result, addr, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      assert(data.cs.global_shmem && data.cs.local_shmem);
+      assert(data.volcanic.loop_pressure == (n == 64));
+      assert(pco_shader_data(shader)->common.temps <= 32);
+      assert(!pco_shader_data(shader)->common.spilled_temps);
+      struct volcanic_cs_shmem_scan scan = scan_volcanic_cs_shmem_binary(
+         pco_shader_binary_data(shader), pco_shader_binary_size(shader) / 4);
+      assert(scan.dma_atom == 1 && scan.dma_idf && scan.ap_barrier >= 2);
+      assert(scan.cs_ldmov && scan.cs_stmov);
+      ralloc_free(b.shader);
+   }
+}
+
 static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
                                                     const struct pvr_device_runtime_info *rt_info)
 {
@@ -7976,6 +8096,8 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
 
    pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, rt_info, NULL);
    test_check(csf4_ctx != NULL, "csf4_ctx != NULL");
+   test_volcanic_loop_components(csf4_ctx);
+   test_volcanic_loop_pressure(csf4_ctx);
    test_volcanic_two_slot_reductions(csf4_ctx);
 
    void *mem_ctx = ralloc_context(NULL);
