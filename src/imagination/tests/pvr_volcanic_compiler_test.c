@@ -208,6 +208,48 @@ static pco_shader *compile_compute_end_to_end(pco_ctx *ctx,
    return shader;
 }
 
+static void test_indexed_push_constants(pco_ctx *ctx)
+{
+   const unsigned sizes[] = { 4, 16, 32 };
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+      const unsigned count = sizes[i];
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "indexed_push_constants");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = count;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      nir_variable *pc = nir_variable_create(b.shader, nir_var_mem_push_const,
+                                             glsl_array_type(glsl_uint_type(), count, 4),
+                                             "values");
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_deref_instr *element = nir_build_deref_array(&b, nir_build_deref_var(&b, pc), lane);
+      nir_def *addr = nir_vec2(&b, nir_imul_imm(&b, lane, 4), nir_imm_int(&b, 1));
+      nir_store_global_2x32(&b, nir_load_deref(&b, element), addr,
+                            .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+      nir_validate_shader(b.shader, "after indexed push constant lowering");
+      test_check(data.common.push_consts.used == count,
+                 "bounded push loads cover the declared dwords");
+      init_compute_pco_data(&data, b.shader);
+      data.cs.workgroup_size[0] = count;
+      data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+      data.common.push_consts.range = (pco_range){ .start = 4, .count = count };
+      data.common.shareds = 4 + count;
+      pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+      test_check(shader != NULL, "translate indexed push constants");
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "encode indexed push constants");
+      ralloc_free(b.shader);
+   }
+}
+
 static void test_fsqrt(pco_ctx *volcanic_ctx, pco_ctx *rogue_ctx)
 {
    enum { ROGUE, EXACT, ABS_SRC, NEG_SRC, NEG_RESULT, SAT_RESULT };
@@ -14409,6 +14451,7 @@ int main(void)
    test_volcanic_128wide_vote_and_reductions(volcanic_ctx);
    test_forward_lane_loads(volcanic_ctx);
    test_shared_reductions(volcanic_ctx);
+   test_indexed_push_constants(volcanic_ctx);
    test_fsqrt(volcanic_ctx, rogue_ctx);
    test_volcanic_barriers(volcanic_ctx, rogue_ctx);
    test_volcanic_shared_io_to_global(volcanic_ctx, rogue_ctx);

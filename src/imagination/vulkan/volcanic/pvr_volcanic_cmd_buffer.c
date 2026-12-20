@@ -10090,11 +10090,13 @@ static void end_render_with_resolves(struct pvr_volcanic_cmd_buffer *cmd)
        cmd->status != VK_SUCCESS || !cmd->resolve_mask)
       return;
 
-   /* Each internal draw starts a new render and replaces color_views. Keep
-    * the original sources and consume the mask before recording those draws.
+   /* Internal draws replace color_views and ds_view. Snapshot the sources
+    * and consume the mask before recording any of those draws.
     */
-   const struct pvr_image_view *sources[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
-   memcpy(sources, cmd->color_views, sizeof(sources));
+   const struct pvr_image_view *sources[ARRAY_SIZE(cmd->resolve_views)];
+   memcpy(sources, cmd->color_views, sizeof(cmd->color_views));
+   sources[PVR_VOLCANIC_RESOLVE_DEPTH] = cmd->ds_view;
+   sources[PVR_VOLCANIC_RESOLVE_STENCIL] = cmd->ds_view;
    const VkRect2D area = cmd->render_sub_cmd->render_area;
    const uint32_t layer_count = cmd->render_sub_cmd->layers;
    const uint32_t views = cmd->in_dynamic_rendering
@@ -10105,19 +10107,23 @@ static void end_render_with_resolves(struct pvr_volcanic_cmd_buffer *cmd)
    u_foreach_bit(i, mask) {
       const struct pvr_image_view *src = sources[i];
       const struct pvr_image_view *dst = cmd->resolve_views[i];
+      const VkImageAspectFlags aspect =
+         i == PVR_VOLCANIC_RESOLVE_DEPTH ? VK_IMAGE_ASPECT_DEPTH_BIT :
+         i == PVR_VOLCANIC_RESOLVE_STENCIL ? VK_IMAGE_ASPECT_STENCIL_BIT :
+                                             VK_IMAGE_ASPECT_COLOR_BIT;
       u_foreach_bit(layer, views ? views : 1U) {
          const uint32_t layers = views ? 1 : layer_count;
          const VkImageResolve2 region = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
-            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, src->vk.base_mip_level,
+            .srcSubresource = { aspect, src->vk.base_mip_level,
                                 src->vk.base_array_layer + layer, layers },
-            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, dst->vk.base_mip_level,
+            .dstSubresource = { aspect, dst->vk.base_mip_level,
                                 dst->vk.base_array_layer + layer, layers },
             .srcOffset = { area.offset.x, area.offset.y, 0 },
             .dstOffset = { area.offset.x, area.offset.y, 0 },
             .extent = { area.extent.width, area.extent.height, 1 },
          };
-         pvr_volcanic_resolve_color(cmd, vk_image_to_handle(src->vk.image),
+         pvr_volcanic_resolve_image(cmd, vk_image_to_handle(src->vk.image),
                                     vk_image_to_handle(dst->vk.image),
                                     src->vk.format, &region);
          if (cmd->status != VK_SUCCESS)
@@ -10166,6 +10172,21 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
    cmd_buffer->render_pass = NULL;
    cmd_buffer->ds_view = NULL;
    cmd_buffer->draw.framebuffer = NULL;
+}
+
+/* ZLS has one load/store base per aspect. Keep the multisample image
+ * there and resolve from it after the render, even for a discard store.
+ */
+static bool record_ds_resolve(struct pvr_volcanic_cmd_buffer *cmd,
+                              const VkRenderingAttachmentInfo *att,
+                              unsigned slot)
+{
+   if (att->resolveMode != VK_RESOLVE_MODE_SAMPLE_ZERO_BIT || !att->resolveImageView)
+      return false;
+
+   cmd->resolve_mask |= BITFIELD_BIT(slot);
+   cmd->resolve_views[slot] = pvr_image_view_from_handle(att->resolveImageView);
+   return true;
 }
 
 void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
@@ -10286,8 +10307,23 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
             !resume && !suspend && stencil->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
             stencil->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE;
       }
-      if (ds_iview)
+      if (ds_iview) {
          sub_cmd->ds_format = ds_iview->vk.format;
+         if (!suspend && sub_cmd->has_depth_buffer &&
+             record_ds_resolve(cmd_buffer, pRenderingInfo->pDepthAttachment,
+                               PVR_VOLCANIC_RESOLVE_DEPTH)) {
+            sub_cmd->depth_store = true;
+            sub_cmd->depth_dont_care = false;
+         }
+         if (!suspend && sub_cmd->has_stencil_buffer &&
+             record_ds_resolve(cmd_buffer, pRenderingInfo->pStencilAttachment,
+                               PVR_VOLCANIC_RESOLVE_STENCIL)) {
+            sub_cmd->stencil_store = true;
+            sub_cmd->stencil_dont_care = false;
+         }
+         /* A view supplied with mode NONE is not a resolve. */
+         sub_cmd->has_resolve_attachment = cmd_buffer->resolve_mask != 0;
+      }
       if (sub_cmd->depth_store || sub_cmd->stencil_store)
          pvr_volcanic_sub_cmd_mark_external_write(sub_cmd, ds_iview);
       cmd_buffer->dyn_depth_store = sub_cmd->depth_store;
