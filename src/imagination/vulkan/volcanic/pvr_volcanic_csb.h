@@ -80,6 +80,23 @@ static inline uint64_t pvr_volcanic_instance_attribute_index(
    return (uint64_t)first_instance + (divisor ? instance / divisor : 0);
 }
 
+/* Only reject a fetch if its entire span starts beyond the binding.
+ * A negative base vertex can be brought back in range by an index.
+ */
+static inline bool pvr_volcanic_vertex_base_oob(uint64_t size,
+                                                uint32_t offset,
+                                                int64_t index,
+                                                uint32_t stride)
+{
+   if (!size || !stride)
+      return offset >= size;
+   if (index < 0)
+      return false;
+
+   /* Compare before multiplying so even a large instance index cannot wrap. */
+   return offset >= size || (uint64_t)index > (size - 1 - offset) / stride;
+}
+
 struct pvr_volcanic_vertex_pds_info {
    uint32_t instance_id; /* Raw ID for a draw split into single instances. */
    uint32_t draw_id;

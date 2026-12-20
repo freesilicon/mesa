@@ -1011,6 +1011,7 @@ struct pvr_volcanic_vbo_pds_cache {
    const struct pvr_volcanic_pipeline *pipe;
    uint32_t bindings_mask;
    uint64_t binding_addrs[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   VkDeviceSize binding_sizes[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
    uint32_t binding_strides[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
    int64_t vtx_offset;
    uint32_t first_instance;

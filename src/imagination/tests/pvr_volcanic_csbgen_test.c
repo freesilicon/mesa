@@ -36,6 +36,23 @@ int main(void)
    assert(pvr_volcanic_instance_attribute_index(5, 7, 1) == 12);
    assert(pvr_volcanic_instance_attribute_index(5, 7, 3) == 7);
 
+   /* Four instance attributes, then the same address rebound with a
+    * larger range. Adjacent attributes can straddle the binding end.
+    */
+   assert(!pvr_volcanic_vertex_base_oob(16, 0, 3, 4));
+   assert(pvr_volcanic_vertex_base_oob(16, 0, 4, 4));
+   assert(!pvr_volcanic_vertex_base_oob(32, 0, 4, 4));
+   assert(pvr_volcanic_vertex_base_oob(16, 4, 3, 4));
+   assert(!pvr_volcanic_vertex_base_oob(16, 0, -1, 4));
+   assert(!pvr_volcanic_vertex_base_oob(16, 0, UINT32_MAX, 0));
+   assert(pvr_volcanic_vertex_base_oob(16, 0, 1u << 30, 4));
+   assert(pvr_volcanic_vertex_base_oob(0, 0, 0, 4));
+   assert(pvr_volcanic_vertex_base_oob(0, 0, -1, 4));
+   assert(pvr_volcanic_vertex_base_oob(16, 16, -1, 0));
+   assert(!pvr_volcanic_vertex_base_oob(16, 3, 3, 4));
+   assert(pvr_volcanic_vertex_base_oob(16, 0, INT64_C(1) << 62, 4));
+   assert(pvr_volcanic_vertex_base_oob(16, 4, INT64_MAX, 4));
+
    const struct pvr_format_table formats = pvr_arch_get_format_table();
    assert(formats.formats[PIPE_FORMAT_R8_UNORM].pbe_packmode == VOLCANIC_PBESTATE_PACKMODE_U8);
    assert(formats.formats[PIPE_FORMAT_R8_SINT].pbe_packmode == VOLCANIC_PBESTATE_PACKMODE_S8);
