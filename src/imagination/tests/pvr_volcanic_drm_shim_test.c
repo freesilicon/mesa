@@ -1256,6 +1256,8 @@ make_test_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    struct transfer_test_image img;
    VkImageCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = extent.depth > 1 && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+                  ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0,
       .imageType = extent.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
       .format = format,
       .extent = extent,
@@ -1459,6 +1461,8 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
    LOAD_DEV(vkBeginCommandBuffer);
    LOAD_DEV(vkCmdBeginRenderPass);
    LOAD_DEV(vkCmdEndRenderPass);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
    LOAD_DEV(vkCreateEvent);
    LOAD_DEV(vkDestroyEvent);
    LOAD_DEV(vkCmdSetEvent2KHR);
@@ -1640,6 +1644,76 @@ static void check_load_jobs(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr, VkDev
          p_vkDestroyEvent(device, event, NULL);
       p_vkDestroyFramebuffer(device, fb, NULL);
       p_vkDestroyRenderPass(device, pass, NULL);
+      p_vkDestroyImageView(device, view, NULL);
+      p_vkUnmapMemory(device, img.memory);
+      p_vkDestroyImage(device, img.image, NULL);
+      p_vkFreeMemory(device, img.memory, NULL);
+   }
+
+   /* Mip 1 is 16x8x4. Layered rendering and sparse multiview both start
+    * at slice 1; neither should advance the PBE base by an array pitch.
+    */
+   {
+      const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+      struct transfer_test_image img = make_test_image(
+         p_vkGetDeviceProcAddr, device, fmt, (VkExtent3D){32, 16, 8}, 2, 1,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+      const struct pvr_image *image = pvr_image_from_handle(img.image);
+      assert(!image->fbcdc.bound);
+      const VkImageViewCreateInfo iv = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = img.image, .format = fmt, .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 1, 3 },
+      };
+      VkImageView view;
+      assert(p_vkCreateImageView(device, &iv, NULL, &view) == VK_SUCCESS);
+      const VkRenderingAttachmentInfo color = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      for (unsigned mv = 0; mv < 2; mv++) {
+         const VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { {2, 1}, {12, 6} },
+            .layerCount = mv ? 1 : 3, .viewMask = mv ? 0x5 : 0,
+            .colorAttachmentCount = 1, .pColorAttachments = &color,
+         };
+         VkCommandBuffer cmd;
+         assert(p_vkAllocateCommandBuffers(device, allocate, &cmd) == VK_SUCCESS);
+         const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+         assert(p_vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+         p_vkCmdBeginRendering(cmd, &info);
+         const struct pvr_volcanic_sub_cmd *job =
+            pvr_volcanic_cmd_buffer_from_handle(cmd)->current_sub_cmd;
+         for (unsigned i = 0; i <= mv; i++, job = job->next_view) {
+            assert(job && job->view_index == 2 * i && job->layers == info.layerCount);
+            assert(job->pbe_state_words[0][0] ==
+                   (uint32_t)(image->dev_addr.addr + image->planes[0].mip_levels[1].offset));
+            const struct VOLCANIC_PBESTATE_REG_WORD0 reg =
+               pvr_csb_unpack(&job->pbe_reg_words[0][0], PBESTATE_REG_WORD0);
+            assert(reg.memlayout == VOLCANIC_PBESTATE_MEMLAYOUT_TWIDDLED_3D);
+            assert(reg.size_x == 4 && reg.size_y == 3 && reg.size_z == 2);
+            assert(reg.zslice == 1 + 2 * i);
+            unsigned samples = 0;
+            for (unsigned pos = 0, len; pos < job->bgnd_usc_dwords; pos += len) {
+               const uint32_t *w = job->bgnd_usc_words + pos;
+               len = pco_volcanic_packet_len(w, job->bgnd_usc_dwords - pos);
+               assert(len && pos + len <= job->bgnd_usc_dwords);
+               if (pco_volcanic_classify_w0(*w) == PCO_VOLCANIC_FAM_SMP) {
+                  struct pco_volcanic_smp smp;
+                  assert(pco_volcanic_decode_smp(w, len, &smp, NULL));
+                  assert(smp.dmn == 2 && !smp.array);
+                  samples++;
+               }
+            }
+            assert(samples == 1);
+         }
+         assert(!job);
+         p_vkCmdEndRendering(cmd);
+         assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+         p_vkFreeCommandBuffers(device, allocate->commandPool, 1, &cmd);
+      }
       p_vkDestroyImageView(device, view, NULL);
       p_vkUnmapMemory(device, img.memory);
       p_vkDestroyImage(device, img.image, NULL);
@@ -2302,6 +2376,26 @@ fail_shadow_alloc(struct pvr_winsys *ws,
    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
+static struct {
+   const struct pvr_winsys_ops *ops;
+   struct pvr_winsys_bo *bo;
+   unsigned maps, unmaps;
+} bptc_views;
+
+static VkResult count_bptc_map(struct pvr_winsys_bo *bo, void *addr)
+{
+   if (bo == bptc_views.bo)
+      bptc_views.maps++;
+   return bptc_views.ops->buffer_map(bo, addr);
+}
+
+static VkResult count_bptc_unmap(struct pvr_winsys_bo *bo, bool reserve)
+{
+   if (bo == bptc_views.bo)
+      bptc_views.unmaps++;
+   return bptc_views.ops->buffer_unmap(bo, reserve);
+}
+
 static void
 check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
                            VkDevice device,
@@ -2496,10 +2590,10 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
       .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1 },
       .imageExtent = { 3, 3, 1 },
    };
+   /* The second region lowers the start of the shared buffer range. */
+   const VkBufferImageCopy mips[] = { up_mip1, up_mip0 };
    p_vkCmdCopyBufferToImage(cmd, buf, src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            1, &up_mip0);
-   p_vkCmdCopyBufferToImage(cmd, buf, src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            1, &up_mip1);
+                            ARRAY_SIZE(mips), mips);
    const VkImageCopy cpy = {
       .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
@@ -2514,6 +2608,23 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    };
    p_vkCmdCopyImageToBuffer(cmd, dst_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             buf, 1, &dn_mip0);
+   /* Update both blocks on row zero, then overwrite just the right edge.
+    * The two uploads may share a map, but must not decode concurrently.
+    */
+   VkBufferImageCopy patch = up_mip0;
+   patch.bufferOffset = 48;
+   patch.imageExtent.height = 4;
+   p_vkCmdCopyBufferToImage(cmd, buf, src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1, &patch);
+   patch.bufferOffset = 0;
+   patch.imageOffset.x = 4;
+   patch.imageExtent.width = 2;
+   p_vkCmdCopyBufferToImage(cmd, buf, src_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1, &patch);
+   VkBufferImageCopy patched = dn_mip0;
+   patched.bufferOffset = 640;
+   p_vkCmdCopyImageToBuffer(cmd, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            buf, 1, &patched);
    const VkBufferImageCopy up_bc6 = {
       .bufferOffset = 128,
       .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
@@ -2528,12 +2639,25 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
       .commandBufferCount = 1,
       .pCommandBuffers = &cmd,
    };
+   bptc_views.ops = ops;
+   bptc_views.bo = pvr_src->vma->bo;
+   bptc_views.maps = bptc_views.unmaps = 0;
+   wrapped = *ops;
+   wrapped.buffer_map = count_bptc_map;
+   wrapped.buffer_unmap = count_bptc_unmap;
+   ws->ops = &wrapped;
    assert(p_vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   ws->ops = ops;
+   /* One view each for the mip chain, image copy, patches and readback. */
+   assert(bptc_views.maps == 4 && bptc_views.unmaps == 4);
 
    /* Raw compressed BC7 blocks round-tripped identically. */
    assert(p_vkMapMemory(device, memory, 0, 4096, 0, &buf_map) == VK_SUCCESS);
    assert(memcmp((const uint8_t *)buf_map + 512, bc7_blocks, 64) == 0);
+   assert(memcmp((const uint8_t *)buf_map + 640, bc7_blocks[2], 16) == 0);
+   assert(memcmp((const uint8_t *)buf_map + 656, bc7_blocks[0], 16) == 0);
+   assert(memcmp((const uint8_t *)buf_map + 672, &bc7_blocks[2], 32) == 0);
    p_vkUnmapMemory(device, memory);
 
    /* Verify shadow decoded RGBA8 in src/dst mip 0 & src mip 1. */
@@ -2549,6 +2673,10 @@ check_bptc_shadow_transfer(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    assert(memcmp(mip0_px + TW2D_IDX(5, 5) * 4U, ((const uint8_t[]){ 0x82, 0x41, 0xc3, 0x82 }), 4) == 0);
 
    const struct pvr_image_plane *src_sh = &pvr_src->bptc_shadow_plane;
+   const uint8_t *patched_px = (const uint8_t *)pvr_src->bptc_shadow_bo->bo->map +
+                               src_sh->mip_levels[0].offset;
+   assert(memcmp(patched_px, mip0_px + TW2D_IDX(0, 4) * 4U, 4) == 0);
+   assert(memcmp(patched_px + TW2D_IDX(4, 0) * 4U, mip0_px, 4) == 0);
    const uint8_t *mip1_px = (const uint8_t *)pvr_src->bptc_shadow_bo->bo->map +
                             src_sh->mip_levels[1].offset;
    assert(memcmp(mip1_px + TW2D_IDX(1, 1) * 4U,
@@ -7200,7 +7328,7 @@ static int run_shim_test_cache(enum fence_mode mode,
          assert(feat12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE);
          assert(feat12.shaderStorageBufferArrayNonUniformIndexing == VK_TRUE);
          assert(feat12.shaderUniformTexelBufferArrayNonUniformIndexing == VK_TRUE);
-         assert(feat12.shaderStorageImageArrayNonUniformIndexing == VK_FALSE);
+         assert(feat12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE);
          assert(feat12.shaderStorageTexelBufferArrayNonUniformIndexing == VK_FALSE);
          assert(feat12.shaderInputAttachmentArrayNonUniformIndexing == VK_FALSE);
          assert(feat12.descriptorBindingUniformBufferUpdateAfterBind == VK_TRUE);
@@ -7321,6 +7449,7 @@ static int run_shim_test_cache(enum fence_mode mode,
       .pNext = (void *)&maint6_feature,
       .shaderUniformBufferArrayNonUniformIndexing = VK_TRUE,
       .shaderSampledImageArrayNonUniformIndexing = VK_TRUE,
+      .shaderStorageImageArrayNonUniformIndexing = VK_TRUE,
       .shaderStorageBufferArrayNonUniformIndexing = VK_TRUE,
       .shaderUniformTexelBufferArrayNonUniformIndexing = VK_TRUE,
       .descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE,
@@ -8798,11 +8927,12 @@ static int run_shim_test_cache(enum fence_mode mode,
    if (test_gpu_transfer || test_zls_elision || test_hotpath_cleanups) {
       if (test_gpu_transfer) {
          LOAD_DEV(vkCmdPipelineBarrier2);
-         /* A buffer release and an aggregate global release must both
-          * separate a compute write from GPU readback. A shader-only
-          * dependency on the first range must not split an unrelated copy.
+         /* Buffer, global and image releases must separate compute writes
+          * from GPU readback. Shader and host dependencies must not split
+          * an unrelated copy.
           */
-         for (unsigned i = 0; i < 3; i++) {
+         enum { BUFFER_RELEASE, GLOBAL_RELEASE, IMAGE_RELEASE, UNRELATED };
+         for (unsigned i = 0; i <= UNRELATED; i++) {
             VkCommandBuffer readback;
             const VkCommandBufferBeginInfo begin = {
                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -8817,10 +8947,10 @@ static int run_shim_test_cache(enum fence_mode mode,
                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-               .dstStageMask = i == 2 ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                                      : VK_PIPELINE_STAGE_2_COPY_BIT,
-               .dstAccessMask = i == 2 ? VK_ACCESS_2_SHADER_READ_BIT
-                                       : VK_ACCESS_2_TRANSFER_READ_BIT,
+               .dstStageMask = i == UNRELATED ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                                              : VK_PIPELINE_STAGE_2_COPY_BIT,
+               .dstAccessMask = i == UNRELATED ? VK_ACCESS_2_SHADER_READ_BIT
+                                               : VK_ACCESS_2_TRANSFER_READ_BIT,
                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                .buffer = buf,
@@ -8833,23 +8963,48 @@ static int run_shim_test_cache(enum fence_mode mode,
                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
             };
+            const VkImageMemoryBarrier2 image = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+               .dstStageMask = i == UNRELATED ? VK_PIPELINE_STAGE_2_HOST_BIT
+                                              : VK_PIPELINE_STAGE_2_COPY_BIT,
+               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+               .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = linear_img,
+               .subresourceRange = iv_ci.subresourceRange,
+            };
             const VkDependencyInfo dep = {
                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-               .memoryBarrierCount = i == 1,
+               .memoryBarrierCount = i == GLOBAL_RELEASE,
                .pMemoryBarriers = &global,
-               .bufferMemoryBarrierCount = i != 1,
+               .bufferMemoryBarrierCount = i == BUFFER_RELEASE || i == UNRELATED,
                .pBufferMemoryBarriers = &buffer,
+               .imageMemoryBarrierCount = i == IMAGE_RELEASE || i == UNRELATED,
+               .pImageMemoryBarriers = &image,
             };
             p_vkCmdPipelineBarrier2(readback, &dep);
-            const VkBufferCopy copy = { i == 2 ? 2048 : 0, 4096, 512 };
-            p_vkCmdCopyBuffer(readback, buf, buf, 1, &copy);
+            if (i == IMAGE_RELEASE) {
+               const VkBufferImageCopy copy = {
+                  .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                  .imageExtent = { 8, 8, 1 },
+               };
+               p_vkCmdCopyImageToBuffer(readback, linear_img, VK_IMAGE_LAYOUT_GENERAL,
+                                        buf, 1, &copy);
+            } else {
+               const VkBufferCopy copy = { i == UNRELATED ? 2048 : 0, 4096, 512 };
+               p_vkCmdCopyBuffer(readback, buf, buf, 1, &copy);
+            }
             assert(p_vkEndCommandBuffer(readback) == VK_SUCCESS);
             const struct pvr_volcanic_cmd_buffer *rec =
                pvr_volcanic_cmd_buffer_from_handle(readback);
-            assert(list_length(&rec->sub_cmds) == (i == 2 ? 1 : 2));
+            assert(list_length(&rec->sub_cmds) == (i == UNRELATED ? 1 : 2));
             list_for_each_entry(struct pvr_volcanic_sub_cmd, job, &rec->sub_cmds, link) {
                assert(job->type == PVR_SUB_CMD_TYPE_COMPUTE);
-               assert(job->dispatch_count == (i == 2 ? 2 : 1));
+               assert(job->dispatch_count == (i == UNRELATED ? 2 : 1));
             }
          }
          check_async_gpu_transfer_and_pipelining(p_vkGetDeviceProcAddr,
@@ -9137,7 +9292,102 @@ static int run_shim_test_cache(enum fence_mode mode,
    res = p_vkEndCommandBuffer(cmd);
    assert(res == VK_SUCCESS);
 
-   /* Exercise a trailing barrier with no following dispatch. */
+   /* CSF5 compute image visibility. Check the recorded job boundary for
+    * both image and global dependencies through both barrier entrypoints.
+    */
+   {
+      LOAD_DEV(vkCmdPipelineBarrier2);
+      LOAD_DEV(vkFreeCommandBuffers);
+      const VkPipelineStageFlags cs = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      const VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+      const VkAccessFlags write = VK_ACCESS_SHADER_WRITE_BIT;
+      const VkAccessFlags read = VK_ACCESS_SHADER_READ_BIT;
+      const struct {
+         VkPipelineStageFlags src, dst;
+         VkAccessFlags2 src_access, dst_access;
+         bool split;
+      } cases[] = {
+         { cs, cs, write, read | write, true },
+         { all, all, write, read, true },
+         { all, all, VK_ACCESS_MEMORY_WRITE_BIT,
+           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, true },
+         { cs, cs, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+           VK_ACCESS_2_SHADER_STORAGE_READ_BIT, true },
+         { cs, cs, write, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true },
+         { cs, cs, read, read, false },
+         { cs, cs, write, write, false },
+         { cs, cs, 0, 0, false },
+         { VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, cs, write, read, false },
+         { cs, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, write, read, false },
+      };
+      const struct transfer_test_image target = make_test_image(
+         p_vkGetDeviceProcAddr, device, VK_FORMAT_R32_UINT,
+         (VkExtent3D){ 8, 8, 1 }, 1, 1,
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+      VkCommandBuffer probe;
+      assert(p_vkAllocateCommandBuffers(device, &cb_alloc, &probe) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(probe, &begin_info) == VK_SUCCESS);
+      p_vkCmdBindPipeline(probe, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+      p_vkCmdBindDescriptorSets(probe, VK_PIPELINE_BIND_POINT_COMPUTE, playout,
+                                0, 1, &dset, 0, NULL);
+      const struct pvr_volcanic_cmd_buffer *rec =
+         pvr_volcanic_cmd_buffer_from_handle(probe);
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+         const VkMemoryBarrier2 m = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = cases[i].src, .dstStageMask = cases[i].dst,
+            .srcAccessMask = cases[i].src_access, .dstAccessMask = cases[i].dst_access,
+         };
+         const VkImageMemoryBarrier2 im = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = m.srcStageMask, .dstStageMask = m.dstStageMask,
+            .srcAccessMask = m.srcAccessMask, .dstAccessMask = m.dstAccessMask,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = target.image,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+         };
+         for (unsigned image = 0; image < 2; image++) {
+            const VkDependencyInfo dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = !image, .pMemoryBarriers = &m,
+               .imageMemoryBarrierCount = image, .pImageMemoryBarriers = &im,
+            };
+            p_vkCmdDispatch(probe, 1, 1, 1);
+            assert(rec->current_sub_cmd);
+            p_vkCmdPipelineBarrier2(probe, &dep);
+            assert((rec->current_sub_cmd == NULL) == cases[i].split);
+
+            if ((m.srcAccessMask | m.dstAccessMask) > UINT32_MAX)
+               continue;
+            const VkMemoryBarrier legacy = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+               .srcAccessMask = m.srcAccessMask, .dstAccessMask = m.dstAccessMask,
+            };
+            const VkImageMemoryBarrier legacy_im = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+               .srcAccessMask = m.srcAccessMask, .dstAccessMask = m.dstAccessMask,
+               .oldLayout = im.oldLayout, .newLayout = im.newLayout,
+               .srcQueueFamilyIndex = im.srcQueueFamilyIndex,
+               .dstQueueFamilyIndex = im.dstQueueFamilyIndex,
+               .image = im.image, .subresourceRange = im.subresourceRange,
+            };
+            p_vkCmdDispatch(probe, 1, 1, 1);
+            assert(rec->current_sub_cmd);
+            p_vkCmdPipelineBarrier(probe, cases[i].src, cases[i].dst, 0,
+                                   !image, &legacy, 0, NULL, image, &legacy_im);
+            assert((rec->current_sub_cmd == NULL) == cases[i].split);
+         }
+      }
+      assert(p_vkEndCommandBuffer(probe) == VK_SUCCESS);
+      p_vkFreeCommandBuffers(device, cpool, 1, &probe);
+      p_vkUnmapMemory(device, target.memory);
+      p_vkDestroyImage(device, target.image, NULL);
+      p_vkFreeMemory(device, target.memory, NULL);
+   }
+
+   /* Use a write-only destination for the in-stream fence packet tests. */
    VkCommandBuffer tail_cmd = VK_NULL_HANDLE;
    res = p_vkAllocateCommandBuffers(device, &cb_alloc, &tail_cmd);
    assert(res == VK_SUCCESS);
@@ -9150,7 +9400,7 @@ static int run_shim_test_cache(enum fence_mode mode,
    const VkMemoryBarrier barrier = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
    };
    p_vkCmdPipelineBarrier(tail_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier,

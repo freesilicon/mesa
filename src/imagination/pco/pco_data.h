@@ -253,6 +253,9 @@ typedef struct _pco_binding_data {
    /** A single UBO eligible for a direct DOUTD preload. */
    bool ubo_sh_eligible;
 
+   /** Volcanic inline block size in bytes, before SH allocation. */
+   uint32_t inline_ubo_size;
+
    /** Volcanic in-memory descriptor byte/slot offsets (~0U if none/dynamic). */
    uint32_t offset;
    uint32_t stride;
@@ -323,6 +326,7 @@ typedef struct _pco_common_data {
    struct {
       bool atomics; /** Whether the shader uses atomics. */
       bool barriers; /** Whether the shader uses barriers. */
+      bool indexed_inline_ubo; /** Uses lane-selected inline SH loads. */
       bool side_effects; /** Whether the shader has side effects. */
       bool empty; /** Whether the shader is empty. */
       bool point_sampler; /** Whether the shader uses a point sampler. */

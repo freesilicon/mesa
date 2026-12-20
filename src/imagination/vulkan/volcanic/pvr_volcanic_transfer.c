@@ -11,6 +11,9 @@
  * layouts. Optimal 3D images use twiddled block addresses.
  */
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -31,6 +34,7 @@
 #include "pvr_query.h"
 #include "pvr_volcanic_blit_spv.h"
 #include "pvr_volcanic_private.h"
+#include "util/bitset.h"
 #include "util/format/u_format_bptc.h"
 #include "util/half_float.h"
 #include "util/list.h"
@@ -457,6 +461,39 @@ static void transfer_op_buffer_range(const struct pvr_volcanic_transfer_op *op,
    }
 }
 
+/* A staged buffer view needs the entire union, including gaps and padding.
+ * Don't widen an invalid range into a valid view or stage an aliased source
+ * across writes. In either case leave the original per-op checks in charge.
+ */
+static bool upload_run_range(const struct pvr_volcanic_transfer_op *ops,
+                             unsigned count,
+                             VkDeviceSize *offset,
+                             VkDeviceSize *size)
+{
+   VK_FROM_HANDLE(pvr_buffer, src, ops->src_buffer);
+   VK_FROM_HANDLE(pvr_image, dst, ops->dst_image);
+   if (!src || !dst || !src->vma || !dst->vma || !src->vma->bo ||
+       !dst->vma->bo || src->vma->bo == dst->vma->bo ||
+       src->vma->bo_offset > src->vma->bo->size)
+      return false;
+
+   const uint64_t avail =
+      MIN2(src->vk.size, src->vma->bo->size - src->vma->bo_offset);
+   uint64_t first = UINT64_MAX, end = 0;
+   for (unsigned i = 0; i < count; i++) {
+      const VkBufferImageCopy2 *r = &ops[i].buffer_image_region;
+      uint64_t span;
+      if (!buffer_image_copy_span(r, dst, &span) ||
+          !range_fits(r->bufferOffset, span, avail))
+         return false;
+      first = MIN2(first, r->bufferOffset);
+      end = MAX2(end, r->bufferOffset + span);
+   }
+   *offset = first;
+   *size = end - first;
+   return true;
+}
+
 static VkResult transfer_map(struct pvr_device *device,
                              struct pvr_queue *queue,
                              VkBuffer buffer_handle,
@@ -757,13 +794,14 @@ static inline void bptc_store_block(const struct transfer_surface *dst,
                                     uint32_t layer, uint32_t z,
                                     uint32_t tx, uint32_t ty,
                                     uint32_t bw, uint32_t bh,
-                                    const uint8_t *rgba, unsigned cpp)
+                                    const uint8_t *rgba, unsigned cpp,
+                                    uint8_t *tile)
 {
    /* In both twiddled layouts a complete, block-aligned 4x4 slice is
     * contiguous. Its four 2x2 quads are in X-first Morton order.
     */
    if (dst->twiddled && bw == 4 && bh == 4) {
-      uint8_t *out = surface_ptr(dst, layer, z, ty, tx);
+      uint8_t *out = tile ? tile : surface_ptr(dst, layer, z, ty, tx);
       for (unsigned y = 0; y < 4; y += 2) {
          for (unsigned x = 0; x < 4; x += 2) {
             memcpy(out, rgba + (y * 4 + x) * cpp, 2 * cpp);
@@ -782,6 +820,25 @@ static inline void bptc_store_block(const struct transfer_surface *dst,
    }
 }
 
+static inline void bptc_pack_half(uint16_t *dst, const float *src)
+{
+#if defined(__aarch64__) && defined(__ARM_NEON)
+   /* BC6H expands half values to float. Only use the hardware conversion
+    * when it round-trips every bit, including signed zeros and NaN payloads.
+    */
+   const float32x4_t rgba = vld1q_f32(src);
+   const float16x4_t half = vcvt_f16_f32(rgba);
+   const float32x4_t check = vcvt_f32_f16(half);
+   if (vminvq_u32(vceqq_u32(vreinterpretq_u32_f32(check),
+                            vreinterpretq_u32_f32(rgba)))) {
+      vst1_u16(dst, vreinterpret_u16_f16(half));
+      return;
+   }
+#endif
+   for (unsigned c = 0; c < 4; c++)
+      dst[c] = _mesa_float_to_half(src[c]);
+}
+
 static void bptc_decode_block(VkFormat fmt,
                               const uint8_t *blk,
                               uint32_t bw,
@@ -790,7 +847,8 @@ static void bptc_decode_block(VkFormat fmt,
                               uint32_t layer,
                               uint32_t z,
                               uint32_t tx,
-                              uint32_t ty)
+                              uint32_t ty,
+                              uint8_t *tile)
 {
    if (fmt == VK_FORMAT_BC7_UNORM_BLOCK || fmt == VK_FORMAT_BC7_SRGB_BLOCK) {
       uint8_t rgba8[4U * 4U * 4U];
@@ -799,7 +857,7 @@ static void bptc_decode_block(VkFormat fmt,
       else
          util_format_bptc_rgba_unorm_unpack_rgba_8unorm(rgba8, 16U, blk, 16U, bw, bh);
 
-      bptc_store_block(dst, layer, z, tx, ty, bw, bh, rgba8, 4);
+      bptc_store_block(dst, layer, z, tx, ty, bw, bh, rgba8, 4, tile);
       return;
    }
 
@@ -813,33 +871,45 @@ static void bptc_decode_block(VkFormat fmt,
    for (uint32_t dy = 0; dy < bh; dy++) {
       for (uint32_t dx = 0; dx < bw; dx++) {
          const uint32_t px = dy * 4U + dx;
-         for (uint32_t c = 0; c < 4U; c++)
-            rgba16[px * 4U + c] = _mesa_float_to_half(rgbaf[px * 4U + c]);
+         bptc_pack_half(&rgba16[px * 4U], &rgbaf[px * 4U]);
       }
    }
-   bptc_store_block(dst, layer, z, tx, ty, bw, bh, (const uint8_t *)rgba16, 8);
+   bptc_store_block(dst, layer, z, tx, ty, bw, bh,
+                    (const uint8_t *)rgba16, 8, tile);
 }
 
-struct bptc_decode {
-   struct transfer_surface compressed, shadow;
-   const struct transfer_surface *upload;
+struct bptc_region {
+   struct transfer_surface compressed, shadow, upload;
    VkFormat format;
    VkOffset3D origin;
    VkExtent3D extent;
+   uint64_t rows;
+};
+
+struct bptc_decode {
+   const struct bptc_region *regions;
    uint64_t rows, next_row;
 };
 
 static int bptc_decode_rows(void *data)
 {
-   struct bptc_decode *job = data;
-   const VkExtent3D extent = job->extent;
-   const VkOffset3D origin = job->origin;
+   struct bptc_decode *batch = data;
+   const struct bptc_region *job = batch->regions;
+   uint64_t first = 0;
 
    for (;;) {
-      const uint64_t row = p_atomic_fetch_add(&job->next_row, 1);
-      if (row >= job->rows)
+      const uint64_t index = p_atomic_fetch_add(&batch->next_row, 1);
+      if (index >= batch->rows)
          return 0;
 
+      /* Each worker claims increasing indices, so its cursor only advances. */
+      while (index - first >= job->rows) {
+         first += job->rows;
+         job++;
+      }
+      const uint64_t row = index - first;
+      const VkExtent3D extent = job->extent;
+      const VkOffset3D origin = job->origin;
       const uint64_t slice = row / extent.height;
       const uint32_t layer = slice / extent.depth;
       const uint32_t bz = slice % extent.depth;
@@ -848,6 +918,23 @@ static int bptc_decode_rows(void *data)
       const uint32_t ty = (origin.y + by) * 4;
       const uint32_t bh = MIN2(4U, job->shadow.extent.height - ty);
 
+      /* In matching 2D layouts each compressed block and its 4x4 shadow
+       * tile have the same Morton index. Compute the row once and increment
+       * just the interleaved X bits, even for rectangular mips.
+       */
+      const struct transfer_surface *s = &job->compressed;
+      const struct transfer_surface *d = &job->shadow;
+      const bool paired =
+         s->twiddled && !s->twiddled_3d && d->twiddled && !d->twiddled_3d &&
+         d->twiddled_extent.width == 4 * s->twiddled_extent.width &&
+         d->twiddled_extent.height == 4 * s->twiddled_extent.height;
+      uint64_t xmask = 0, xbits = 0, ybits = 0;
+      if (paired) {
+         xmask = twiddled_block(s, s->twiddled_extent.width - 1, 0, 0);
+         xbits = twiddled_block(s, origin.x, 0, 0);
+         ybits = twiddled_block(s, 0, origin.y + by, 0);
+      }
+
       /* Stage adjacent upload blocks together. Use the same bytes for the
        * compressed plane and the unpacker, without reading back the stores.
        * Image copies have already populated the compressed plane.
@@ -855,25 +942,62 @@ static int bptc_decode_rows(void *data)
       uint8_t blocks[32][16];
       for (uint32_t x = 0; x < extent.width; x += ARRAY_SIZE(blocks)) {
          const uint32_t count = MIN2(ARRAY_SIZE(blocks), extent.width - x);
-         if (job->upload) {
-            memcpy(blocks, surface_ptr(job->upload, layer, bz, by, x),
+         if (job->upload.base) {
+            memcpy(blocks, surface_ptr(&job->upload, layer, bz, by, x),
                    count * sizeof(blocks[0]));
          }
          for (uint32_t i = 0; i < count; i++) {
             const uint32_t bx = origin.x + x + i;
             const uint32_t tx = bx * 4;
             const uint32_t bw = MIN2(4U, job->shadow.extent.width - tx);
-            uint8_t *block =
-               surface_ptr(&job->compressed, layer, z, origin.y + by, bx);
-            if (job->upload)
+            uint8_t *block, *tile = NULL;
+            if (paired) {
+               const uint64_t offset = (xbits | ybits) * 16;
+               block = s->base + layer * s->layer_pitch + offset;
+               tile = d->base + layer * d->layer_pitch + offset * d->bytes;
+               /* Subtracting the mask carries across the missing Y bits. */
+               xbits = (xbits - xmask) & xmask;
+            } else {
+               block = surface_ptr(s, layer, z, origin.y + by, bx);
+            }
+            if (job->upload.base)
                memcpy(block, blocks[i], sizeof(blocks[i]));
             else
                memcpy(blocks[i], block, sizeof(blocks[i]));
             bptc_decode_block(job->format, blocks[i], bw, bh, &job->shadow,
-                              layer, z, tx, ty);
+                              layer, z, tx, ty, tile);
          }
       }
    }
+}
+
+static void bptc_decode_regions(const struct bptc_region *regions, unsigned count)
+{
+   struct bptc_decode job = { .regions = regions };
+   uint64_t blocks = 0;
+   for (unsigned i = 0; i < count; i++) {
+      job.rows += regions[i].rows;
+      blocks += regions[i].rows * regions[i].extent.width;
+   }
+
+   /* Each block row owns disjoint bytes in both planes. Keep small copies
+    * serial, and let the caller drain the same work even if creation fails.
+    * All workers must finish before the transfer mappings can be released.
+    */
+   thrd_t threads[5];
+   unsigned started = 0;
+   if (blocks >= 512 * 1024) {
+      const unsigned cpus = util_get_cpu_caps()->nr_cpus;
+      while (started < ARRAY_SIZE(threads) && started + 1 < cpus &&
+             started + 1 < job.rows) {
+         if (thrd_create(&threads[started], bptc_decode_rows, &job) != thrd_success)
+            break;
+         started++;
+      }
+   }
+   bptc_decode_rows(&job);
+   for (unsigned i = 0; i < started; i++)
+      thrd_join(threads[i], NULL);
 }
 
 static bool bptc_decode_shadow_region(const struct transfer_map *map,
@@ -881,7 +1005,8 @@ static bool bptc_decode_shadow_region(const struct transfer_map *map,
                                       const VkImageSubresourceLayers *sub,
                                       uint32_t layer_count,
                                       VkOffset3D block_origin,
-                                      VkExtent3D block_extent)
+                                      VkExtent3D block_extent,
+                                      struct bptc_region *deferred)
 {
    const struct pvr_image *image = map->image;
    if (!image || !image->has_bptc_shadow || !layer_count ||
@@ -899,8 +1024,7 @@ static bool bptc_decode_shadow_region(const struct transfer_map *map,
       .data = image->bptc_shadow_bo->bo->map,
       .size = image->bptc_shadow_plane.size,
    };
-   struct bptc_decode job = {
-      .upload = upload,
+   struct bptc_region job = {
       .format = src_fmt,
       .origin = block_origin,
       .extent = block_extent,
@@ -918,25 +1042,12 @@ static bool bptc_decode_shadow_region(const struct transfer_map *map,
    job.rows = (uint64_t)MIN2(layer_count, job.compressed.layers) *
               block_extent.depth * block_extent.height;
 
-   /* Each block row owns disjoint bytes in both planes. Keep small copies
-    * serial, and let the caller drain the same work even if creation fails.
-    * All workers must finish before the transfer mappings can be released.
-    */
-   thrd_t threads[3];
-   unsigned started = 0;
-   const uint64_t blocks = job.rows * block_extent.width;
-   if (blocks >= 512 * 1024) {
-      const unsigned cpus = util_get_cpu_caps()->nr_cpus;
-      while (started < ARRAY_SIZE(threads) && started + 1 < cpus &&
-             started + 1 < job.rows) {
-         if (thrd_create(&threads[started], bptc_decode_rows, &job) != thrd_success)
-            break;
-         started++;
-      }
-   }
-   bptc_decode_rows(&job);
-   for (unsigned i = 0; i < started; i++)
-      thrd_join(threads[i], NULL);
+   if (upload)
+      job.upload = *upload;
+   if (deferred)
+      *deferred = job;
+   else
+      bptc_decode_regions(&job, 1);
    return true;
 }
 
@@ -994,7 +1105,8 @@ static VkResult exec_image_copy(const VkImageCopy2 *r,
                                   doff,
                                   (VkExtent3D){ extent.width,
                                                 extent.height,
-                                                dst_3d ? slices : 1U }))
+                                                dst_3d ? slices : 1U },
+                                  NULL))
       return VK_ERROR_UNKNOWN;
    return VK_SUCCESS;
 }
@@ -1003,7 +1115,8 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
                                        const struct transfer_map *buffer,
                                        const struct transfer_map *image,
                                        bool to_image,
-                                       bool *modified_out)
+                                       bool *modified_out,
+                                       struct bptc_region *deferred)
 {
    struct transfer_surface img;
    if (!image_surface(image, &r->imageSubresource, &img))
@@ -1057,7 +1170,7 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
       if (modified_out)
          *modified_out = true;
       return bptc_decode_shadow_region(image, &buf, &r->imageSubresource,
-                                       img.layers, origin, extent)
+                                       img.layers, origin, extent, deferred)
                 ? VK_SUCCESS
                 : VK_ERROR_UNKNOWN;
    }
@@ -1075,6 +1188,54 @@ static VkResult exec_buffer_image_copy(const VkBufferImageCopy2 *r,
       }
    }
    return VK_SUCCESS;
+}
+
+/* Prepare without writing either plane. On overlap, allocation failure or
+ * invalid geometry, replay in order to retain the first error and all writes
+ * preceding it. In particular, different rectangles may share a subresource.
+ */
+static bool try_bptc_upload_run(struct pvr_device *device,
+                                const struct pvr_volcanic_transfer_op *ops,
+                                unsigned count,
+                                const struct transfer_map *src,
+                                const struct transfer_map *dst)
+{
+   const struct vk_image *image = &dst->image->vk;
+   const unsigned subresources = image->mip_levels * image->array_layers;
+   if (count > subresources)
+      return false;
+
+   VK_MULTIALLOC(ma);
+   struct bptc_region *regions;
+   BITSET_WORD *seen;
+   vk_multialloc_add(&ma, &regions, struct bptc_region, count);
+   vk_multialloc_add(&ma, &seen, BITSET_WORD, BITSET_WORDS(subresources));
+   if (!vk_multialloc_zalloc(&ma, &device->vk.alloc,
+                             VK_SYSTEM_ALLOCATION_SCOPE_COMMAND))
+      return false;
+
+   bool ready = true;
+   for (unsigned i = 0; i < count; i++) {
+      const VkBufferImageCopy2 *r = &ops[i].buffer_image_region;
+      if (exec_buffer_image_copy(r, src, dst, true, NULL, &regions[i]) !=
+          VK_SUCCESS) {
+         ready = false;
+         break;
+      }
+      const VkImageSubresourceLayers *sub = &r->imageSubresource;
+      const unsigned first =
+         sub->mipLevel * image->array_layers + sub->baseArrayLayer;
+      const unsigned layers = regions[i].compressed.layers;
+      if (BITSET_TEST_COUNT(seen, first, layers)) {
+         ready = false;
+         break;
+      }
+      BITSET_SET_COUNT(seen, first, layers);
+   }
+   if (ready)
+      bptc_decode_regions(regions, count);
+   vk_free(&device->vk.alloc, regions);
+   return ready;
 }
 
 static VkResult fill_image_range(const struct transfer_map *dst,
@@ -1411,9 +1572,11 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
    case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE:
       return exec_image_copy(&op->image_region, src, dst, modified_out);
    case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE:
-      return exec_buffer_image_copy(&op->buffer_image_region, src, dst, true, modified_out);
+      return exec_buffer_image_copy(&op->buffer_image_region, src, dst, true,
+                                    modified_out, NULL);
    case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER:
-      return exec_buffer_image_copy(&op->buffer_image_region, dst, src, false, modified_out);
+      return exec_buffer_image_copy(&op->buffer_image_region, dst, src, false,
+                                    modified_out, NULL);
    case PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE:
       return exec_clear(op, dst, modified_out);
    case PVR_VOLCANIC_TRANSFER_OP_CLEAR_DEPTH_STENCIL_IMAGE:
@@ -1454,13 +1617,31 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
                                       struct pvr_volcanic_sub_cmd *sub_cmd,
                                       bool *modified_out)
 {
-   util_dynarray_foreach (&sub_cmd->transfer_ops,
-                          struct pvr_volcanic_transfer_op,
-                          op) {
+   const struct pvr_volcanic_transfer_op *ops = sub_cmd->transfer_ops.data;
+   const unsigned total =
+      util_dynarray_num_elements(&sub_cmd->transfer_ops,
+                                 struct pvr_volcanic_transfer_op);
+   unsigned run_end = 0;
+   for (unsigned i = 0; i < total;) {
+      const struct pvr_volcanic_transfer_op *op = &ops[i];
+      unsigned count = 1;
       struct transfer_map src = { 0 }, dst = { 0 };
       VkDeviceSize src_off = 0U, src_size = 0U, dst_off = 0U, dst_size = 0U;
       bool src_preserve = true, dst_preserve = true;
-      transfer_op_buffer_range(op, true, &src_off, &src_size, &src_preserve);
+      /* Don't rescan suffixes of a run rejected by upload_run_range(). */
+      if (i >= run_end &&
+          op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE) {
+         run_end = i + 1;
+         while (run_end < total && ops[run_end].kind == op->kind &&
+                ops[run_end].src_buffer == op->src_buffer &&
+                ops[run_end].dst_image == op->dst_image)
+            run_end++;
+         if (run_end - i > 1 &&
+             upload_run_range(op, run_end - i, &src_off, &src_size))
+            count = run_end - i;
+      }
+      if (count == 1)
+         transfer_op_buffer_range(op, true, &src_off, &src_size, &src_preserve);
       transfer_op_buffer_range(op, false, &dst_off, &dst_size, &dst_preserve);
 
       VkResult result = transfer_map(device,
@@ -1483,8 +1664,15 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
                             true,
                             dst_preserve,
                             &dst);
-      if (result == VK_SUCCESS)
-         result = execute_op(op, &src, &dst, modified_out);
+      if (result == VK_SUCCESS && count > 1 && dst.image->has_bptc_shadow &&
+          try_bptc_upload_run(device, op, count, &src, &dst)) {
+         if (modified_out)
+            *modified_out = true;
+      } else {
+         for (unsigned j = 0; j < count && result == VK_SUCCESS; j++)
+            result = execute_op(&op[j], &src, &dst, modified_out);
+      }
+      i += count;
 
       VkResult dst_result = transfer_unmap(device, queue, &dst, modified_out);
       VkResult src_result = transfer_unmap(device, queue, &src, NULL);

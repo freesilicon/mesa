@@ -6758,8 +6758,8 @@ main(int argc, char **argv)
               "shaderStorageBufferArrayNonUniformIndexing");
    CHECK_TRUE(vk12.shaderUniformTexelBufferArrayNonUniformIndexing == VK_TRUE,
               "shaderUniformTexelBufferArrayNonUniformIndexing");
-   CHECK_TRUE(vk12.shaderStorageImageArrayNonUniformIndexing == VK_FALSE,
-              "honest shaderStorageImageArrayNonUniformIndexing==false");
+   CHECK_TRUE(vk12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE,
+              "shaderStorageImageArrayNonUniformIndexing");
    CHECK_TRUE(vk12.descriptorBindingUniformBufferUpdateAfterBind == VK_TRUE,
               "descriptorBindingUniformBufferUpdateAfterBind");
    CHECK_TRUE(vk12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE,
@@ -6926,6 +6926,7 @@ main(int argc, char **argv)
       .pNext = &en_iub,
       .shaderUniformBufferArrayNonUniformIndexing = VK_TRUE,
       .shaderSampledImageArrayNonUniformIndexing = VK_TRUE,
+      .shaderStorageImageArrayNonUniformIndexing = VK_TRUE,
       .shaderStorageBufferArrayNonUniformIndexing = VK_TRUE,
       .shaderUniformTexelBufferArrayNonUniformIndexing = VK_TRUE,
       .descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE,

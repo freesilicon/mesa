@@ -9,6 +9,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <vulkan/vulkan_core.h>
 
 #include "pvr_device_info.h"
 #include "pvr_types.h"
@@ -124,6 +125,18 @@ struct pvr_volcanic_vertex_vbo_info {
    pvr_dev_addr_t usc_exec_offset;
    uint32_t usc_temps;
 };
+
+/* DCE and DOUTI use zero-based vertices; the TA clipper uses one-based
+ * vertices. Vulkan FIRST skips the fan center.
+ */
+static inline uint32_t pvr_volcanic_flat_vertex(VkPrimitiveTopology topology,
+                                                 bool provoking_last)
+{
+   if (provoking_last)
+      return 2;
+
+   return topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ? 1 : 0;
+}
 
 struct pvr_volcanic_coeff_pds_info {
    uint32_t smooth;

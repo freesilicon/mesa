@@ -62,6 +62,7 @@ SPDX-License-Identifier: MIT
   <enum name="MEMLAYOUT">
     <value name="STRIDE" value="0" />
     <value name="TWIDDLED_2D" value="1" />
+    <value name="TWIDDLED_3D" value="2" />
     <value name="PAGETILED" value="3" />
   </enum>
   <!-- [UPSTREAM-ROGUE] [V-HW:hw_pvr_formats] [V-HW:hw_csb_render_compute] enum SWIZ -->

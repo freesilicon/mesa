@@ -250,6 +250,57 @@ static void test_indexed_push_constants(pco_ctx *ctx)
    }
 }
 
+static void test_indexed_inline_ubo(pco_ctx *ctx, unsigned chans)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "indexed_inline_ubo");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 2;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   /* Two std140 elements in one inline block, not a UBO array. */
+   nir_def *idx = nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+                                            .binding = 1,
+                                            .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+   nir_def *desc = nir_load_vulkan_descriptor(&b, 2, 32, idx,
+                                              .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *value = nir_load_ubo(&b, chans, 32, desc, nir_imul_imm(&b, lane, 16),
+                                 .align_mul = 16, .range = 32);
+   nir_def *addr = nir_vec2(&b, nir_imul_imm(&b, lane, 4 * chans), nir_imm_int(&b, 1));
+   nir_store_global_2x32(&b, value, addr,
+                         .write_mask = BITFIELD_MASK(chans), .align_mul = 4);
+
+   pco_binding_data bindings[2] = {
+      [1] = { .is_inline_ubo = true, .inline_ubo_size = 32, .offset = 16, .stride = 1 },
+   };
+   pco_data data = { 0 };
+   pco_descriptor_set_data *set = &data.common.desc_sets[0];
+   set->bindings = bindings;
+   set->binding_count = ARRAY_SIZE(bindings);
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   pco_postprocess_nir(ctx, b.shader, &data);
+   nir_validate_shader(b.shader, "after indexed inline UBO lowering");
+
+   data.cs.workgroup_size[0] = 2;
+   data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+   data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count = 1;
+   data.common.vtxins = 1;
+   test_check(data.common.uses.indexed_inline_ubo && !set->in_memory,
+              "indexed inline UBO stays in shared registers");
+   bindings[1].range = (pco_range){ .start = 4, .count = 8 };
+   data.common.shareds = 12;
+   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   test_check(shader != NULL, "translate indexed inline UBO");
+   pco_process_ir(ctx, shader);
+   pco_encode_ir(ctx, shader);
+   test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+              "encode indexed inline UBO");
+   ralloc_free(b.shader);
+}
+
 static void test_fsqrt(pco_ctx *volcanic_ctx, pco_ctx *rogue_ctx)
 {
    enum { ROGUE, EXACT, ABS_SRC, NEG_SRC, NEG_RESULT, SAT_RESULT };
@@ -11755,26 +11806,33 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
    }
 
    /* 3. textureGrad() (PCO_LOD_MODE_GRADIENTS -> ISA_SMP lodm=2) for 2D/3D/Cube. */
-   for (unsigned i = 0U; i < 3U; ++i) {
-      enum glsl_sampler_dim dims[3] = {
-         GLSL_SAMPLER_DIM_2D, GLSL_SAMPLER_DIM_3D, GLSL_SAMPLER_DIM_CUBE,
-      };
-      unsigned comps[3] = { 2U, 3U, 3U };
-      uint8_t expect_dmn[3] = { 1U, 2U, 2U };
+   const struct {
+      enum glsl_sampler_dim dim;
+      unsigned comps;
+      bool array;
+   } gradients[] = {
+      { GLSL_SAMPLER_DIM_2D, 2, false },
+      { GLSL_SAMPLER_DIM_3D, 3, false },
+      { GLSL_SAMPLER_DIM_CUBE, 3, false },
+      { GLSL_SAMPLER_DIM_CUBE, 3, true },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(gradients); ++i) {
+      const unsigned comps = gradients[i].comps;
+      const unsigned coords = comps + gradients[i].array;
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "volcanic_txd_grad");
       b.shader->info.internal = false;
       nir_variable *in_c = nir_variable_create(
          b.shader, nir_var_shader_in,
-         glsl_vector_type(GLSL_TYPE_FLOAT, comps[i]), "uv");
+         glsl_vector_type(GLSL_TYPE_FLOAT, coords), "uv");
       in_c->data.location = VARYING_SLOT_VAR0;
       nir_variable *in_ddx = nir_variable_create(
          b.shader, nir_var_shader_in,
-         glsl_vector_type(GLSL_TYPE_FLOAT, comps[i]), "ddx");
+         glsl_vector_type(GLSL_TYPE_FLOAT, comps), "ddx");
       in_ddx->data.location = VARYING_SLOT_VAR1;
       nir_variable *in_ddy = nir_variable_create(
          b.shader, nir_var_shader_in,
-         glsl_vector_type(GLSL_TYPE_FLOAT, comps[i]), "ddy");
+         glsl_vector_type(GLSL_TYPE_FLOAT, comps), "ddy");
       in_ddy->data.location = VARYING_SLOT_VAR2;
       nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
                                                 glsl_vec4_type(), "color");
@@ -11782,9 +11840,10 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
 
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
       tex->op = nir_texop_txd;
-      tex->sampler_dim = dims[i];
+      tex->sampler_dim = gradients[i].dim;
+      tex->is_array = gradients[i].array;
       tex->dest_type = nir_type_float32;
-      tex->coord_components = comps[i];
+      tex->coord_components = coords;
       tex->texture_index = pco_pack_desc(0U, 0U);
       tex->sampler_index = pco_pack_desc(0U, 0U);
       tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_load_var(&b, in_c));
@@ -11802,7 +11861,8 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
          len = pco_volcanic_packet_len(words + w, count - w);
          struct pco_volcanic_smp dec;
          if (pco_volcanic_decode_smp(words + w, len, &dec, NULL) &&
-             dec.dmn == expect_dmn[i] && dec.lodm == 2U)
+             dec.dmn == comps - 1 && dec.array == gradients[i].array &&
+             !dec.dref && dec.lodm == 2U)
             saw_grad = true;
       }
       test_check(saw_grad, "textureGrad ISA_SMP LOD mode");
@@ -11824,6 +11884,8 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
       { nir_texop_tg4, false, 1, false },
       { nir_texop_tex, false, 3, true },
       { nir_texop_txl, true, 1, true },
+      { nir_texop_txd, false, 2, true },
+      { nir_texop_txd, true, 2, true },
       { nir_texop_tg4, false, 1, true },
    };
    for (unsigned i = 0; i < ARRAY_SIZE(shadows); i++) {
@@ -11857,8 +11919,9 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
       if (tex->op == nir_texop_txl)
          tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_channel(&b, uvz, 0));
       if (tex->op == nir_texop_txd) {
-         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ddx, nir_channels(&b, uvz, 3));
-         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_ddy, nir_channels(&b, uvz, 6));
+         const unsigned mask = shadows[i].cube ? 0x7 : 0x3;
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ddx, nir_channels(&b, uvz, mask));
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_ddy, nir_channels(&b, uvz, mask << 1));
       }
       nir_def_init(&tex->instr, &tex->def, gather ? 4 : 1, 32);
       nir_builder_instr_insert(&b, &tex->instr);
@@ -11867,7 +11930,7 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
       pco_shader *sh = compile_volcanic_tex_test_fs(ctx, &b, mem_ctx, 1U, false, true);
       const uint32_t *words = pco_shader_binary_data(sh);
       const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
-      bool saw_fcomp = false;
+      bool post_sample_fcomp = false;
       unsigned samples = 0;
       for (unsigned w = 0, len; w < count; w += len) {
          len = pco_volcanic_packet_len(words + w, count - w);
@@ -11881,11 +11944,13 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
                        "shadow SMP depth comparison, layer and LOD mode");
          }
          struct pco_volcanic_fop fop;
-         if (pco_volcanic_decode_fop(words + w, len, &fop, NULL) &&
+         /* Cube gradient projection also compares axes before the sample. */
+         if (samples && pco_volcanic_decode_fop(words + w, len, &fop, NULL) &&
              fop.op == PCO_VOLCANIC_FOP_FCOMP)
-            saw_fcomp = true;
+            post_sample_fcomp = true;
       }
-      test_check(samples == 1 && saw_fcomp == gather, "only shadow gathers use FCOMP");
+      test_check(samples == 1 && post_sample_fcomp == gather,
+                 "only shadow gathers compare after sampling");
       ralloc_free(b.shader);
    }
 
@@ -15005,6 +15070,8 @@ int main(void)
    test_forward_lane_loads(volcanic_ctx);
    test_shared_reductions(volcanic_ctx);
    test_indexed_push_constants(volcanic_ctx);
+   for (unsigned chans = 1; chans <= 4; ++chans)
+      test_indexed_inline_ubo(volcanic_ctx, chans);
    test_fsqrt(volcanic_ctx, rogue_ctx);
    test_volcanic_barriers(volcanic_ctx, rogue_ctx);
    test_volcanic_shared_io_to_global(volcanic_ctx, rogue_ctx);
