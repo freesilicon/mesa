@@ -200,14 +200,18 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       use_bptc_shadow ? &image->bptc_shadow_plane : &image->planes[0];
    const enum pvr_memlayout plane_memlayout =
       use_bptc_shadow ? image->bptc_shadow_memlayout : image->memlayout;
-   uint32_t textype =
-      pvr_volcanic_textype_from_view(iview->vk.view_type, plane_memlayout);
+   /* Attachment views of a volume address slices with a Z coordinate, not
+    * an array pitch. Keep the full volume descriptor for background loads.
+    */
+   const VkImageViewType type = plane_memlayout == PVR_MEMLAYOUT_3DTWIDDLED
+                                   ? VK_IMAGE_VIEW_TYPE_3D : iview->vk.view_type;
+   const uint32_t textype = pvr_volcanic_textype_from_view(type, plane_memlayout);
+   const uint32_t layer = type == VK_IMAGE_VIEW_TYPE_3D ? 0U : iview->vk.base_array_layer;
 
    uint32_t tex_depth = MAX2(image->vk.extent.depth, 1U);
-   if (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ||
-       iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
+   if (type == VK_IMAGE_VIEW_TYPE_1D_ARRAY || type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
       tex_depth = MAX2(iview->vk.layer_count, 1U);
-   else if (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+   else if (type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
       tex_depth = MAX2(iview->vk.layer_count / 6U, 1U);
 
    const bool use_fbcdc = !use_bptc_shadow && image->fbcdc.bound;
@@ -236,9 +240,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       .mipmaps_present = image->vk.mip_levels > 1U,
       .srgb = vk_format_is_srgb(tex_vk_format),
       .has_swizzle = true,
-      .texaddr = PVR_DEV_ADDR_OFFSET(base_addr,
-                                     iview->vk.base_array_layer *
-                                        plane->layer_size),
+      .texaddr = PVR_DEV_ADDR_OFFSET(base_addr, layer * plane->layer_size),
    };
    pvr_volcanic_compose_tex_swizzle(iview->vk.view_format,
                                     &iview->vk.swizzle,
