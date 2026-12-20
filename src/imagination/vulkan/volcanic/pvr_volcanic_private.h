@@ -489,6 +489,7 @@ struct pvr_volcanic_subpass {
    uint32_t depth_stencil_attachment;
    uint32_t ds_resolve_attachment;
    VkImageAspectFlags ds_resolve_aspects;
+   VkResolveModeFlagBits depth_mode, stencil_mode;
    uint32_t input_attachment_count;
    bool merges_with_prev;
 };
@@ -1216,6 +1217,7 @@ struct pvr_volcanic_cmd_buffer {
    const struct pvr_image_view *color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    const struct pvr_image_view *resolve_views[PVR_VOLCANIC_RESOLVE_STENCIL + 1U];
    uint32_t resolve_mask;
+   VkResolveModeFlagBits resolve_modes[PVR_VOLCANIC_RESOLVE_STENCIL + 1U];
    const struct pvr_image_view *ds_view;
 
    const struct pvr_descriptor_set *compute_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
@@ -1368,13 +1370,15 @@ bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                    const VkImageSubresourceRange *range);
 void pvr_volcanic_resolve_image(struct pvr_volcanic_cmd_buffer *cmd,
                                  VkImage src, VkImage dst, VkFormat format,
-                                 const VkImageResolve2 *region);
+                                 const VkImageResolve2 *region,
+                                 VkResolveModeFlagBits mode);
 bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                   VkImage srcImage,
                                   VkImage dstImage,
                                   const VkImageBlit2 *region,
                                   VkFilter filter,
-                                  VkFormat resolve_format);
+                                  VkFormat resolve_format,
+                                  VkResolveModeFlagBits mode);
 bool pvr_volcanic_try_gpu_twiddle_b2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_buffer *buf,

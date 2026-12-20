@@ -1173,10 +1173,10 @@ static bool pvr_physical_device_get_properties(
       .drmRenderMinor = (int64_t) minor(pdevice->render_devid),
 
       /* Vulkan 1.2 / VK_KHR_depth_stencil_resolve */
-      .supportedDepthResolveModes =
-         VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-      .supportedStencilResolveModes =
-         VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+      .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
+         (is_volcanic ? VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT : 0),
+      .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
+         (is_volcanic ? VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT : 0),
       .independentResolveNone = true,
       .independentResolve = true,
 

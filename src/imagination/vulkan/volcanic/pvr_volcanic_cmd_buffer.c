@@ -10105,10 +10105,12 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
          if (resolve_depth) {
             cmd->resolve_mask |= BITFIELD_BIT(PVR_VOLCANIC_RESOLVE_DEPTH);
             cmd->resolve_views[PVR_VOLCANIC_RESOLVE_DEPTH] = dst->view;
+            cmd->resolve_modes[PVR_VOLCANIC_RESOLVE_DEPTH] = sp->depth_mode;
          }
          if (resolve_stencil) {
             cmd->resolve_mask |= BITFIELD_BIT(PVR_VOLCANIC_RESOLVE_STENCIL);
             cmd->resolve_views[PVR_VOLCANIC_RESOLVE_STENCIL] = dst->view;
+            cmd->resolve_modes[PVR_VOLCANIC_RESOLVE_STENCIL] = sp->stencil_mode;
          }
       }
       sub->depth_store =
@@ -10221,6 +10223,9 @@ static void end_render_with_resolves(struct pvr_volcanic_cmd_buffer *cmd)
          i == PVR_VOLCANIC_RESOLVE_DEPTH ? VK_IMAGE_ASPECT_DEPTH_BIT :
          i == PVR_VOLCANIC_RESOLVE_STENCIL ? VK_IMAGE_ASPECT_STENCIL_BIT :
                                              VK_IMAGE_ASPECT_COLOR_BIT;
+      const VkResolveModeFlagBits mode = aspect == VK_IMAGE_ASPECT_COLOR_BIT
+                                            ? VK_RESOLVE_MODE_NONE
+                                            : cmd->resolve_modes[i];
       u_foreach_bit(layer, views ? views : 1U) {
          const uint32_t layers = views ? 1 : layer_count;
          const VkImageResolve2 region = {
@@ -10235,7 +10240,7 @@ static void end_render_with_resolves(struct pvr_volcanic_cmd_buffer *cmd)
          };
          pvr_volcanic_resolve_image(cmd, vk_image_to_handle(src->vk.image),
                                     vk_image_to_handle(dst->vk.image),
-                                    src->vk.format, &region);
+                                    src->vk.format, &region, mode);
          if (cmd->status != VK_SUCCESS)
             return;
       }
@@ -10291,8 +10296,9 @@ static bool record_ds_resolve(struct pvr_volcanic_cmd_buffer *cmd,
                               const VkRenderingAttachmentInfo *att,
                               unsigned slot)
 {
-   if (att->resolveMode != VK_RESOLVE_MODE_SAMPLE_ZERO_BIT || !att->resolveImageView)
+   if (att->resolveMode == VK_RESOLVE_MODE_NONE || !att->resolveImageView)
       return false;
+   cmd->resolve_modes[slot] = att->resolveMode;
 
    cmd->resolve_mask |= BITFIELD_BIT(slot);
    cmd->resolve_views[slot] = pvr_image_view_from_handle(att->resolveImageView);
