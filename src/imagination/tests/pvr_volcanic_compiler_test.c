@@ -6878,6 +6878,7 @@ static void test_volcanic_half_blend(pco_ctx *ctx)
        */
       { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.125f, { 0, 0 } },
       { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.375f, { 0x3001, 0x3001 } },
+      { PIPE_FORMAT_B10G10R10A2_UNORM, PIPE_BLEND_ADD, 0.375f, { 0x3001, 0x3001 } },
       /* Both ties round up to even: 512/1023 and 2/3. */
       { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.5f, { 0x3557, 0x3557 } },
       { PIPE_FORMAT_R10G10B10A2_UNORM, PIPE_BLEND_ADD, 0.625f, { 0x36aa, 0x36aa } },
@@ -6905,7 +6906,8 @@ static void test_volcanic_half_blend(pco_ctx *ctx)
                   PIPE_BLENDFACTOR_INV_SRC_ALPHA },
          .alpha = { cases[i].alpha, PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_ZERO },
       };
-      if (cases[i].format == PIPE_FORMAT_R10G10B10A2_UNORM) {
+      if (cases[i].format == PIPE_FORMAT_R10G10B10A2_UNORM ||
+          cases[i].format == PIPE_FORMAT_B10G10R10A2_UNORM) {
          data.fs.blend_opts.rt[0].colormask = 0x7;
          data.fs.blend_opts.rt[0].rgb = (nir_lower_blend_channel){
             PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_DST_ALPHA,

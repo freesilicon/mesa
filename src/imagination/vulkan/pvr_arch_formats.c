@@ -195,6 +195,10 @@ struct pvr_pbe_format {
 };
 
 static const struct pvr_pbe_format pvr_pbe_format_table[] = {
+   /* Volcanic shares the accumulator lookup, not the Rogue pack modes. */
+   FORMAT(R5G6B5_UNORM, INVALID, U8),
+   FORMAT(B10G10R10A2_UNORM, INVALID, F16),
+
    FORMAT(A4R4G4B4_UNORM, A4R4G4B4, U8),
    FORMAT(B5G6R5_UNORM, R5G6B5, U8),
    FORMAT(B5G5R5A1_UNORM, A1R5G5B5, U8),

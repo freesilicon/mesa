@@ -6712,7 +6712,8 @@ static void pvr_volcanic_pack_clear_color(
     * first, just as for a store followed by a load. In particular, a
     * clear alpha of 0.875 must supply DST_ALPHA = 3/3, not 0.875.
     */
-   if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+   if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+       format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) {
       for (unsigned c = 0; c < 4; c++) {
          const unsigned bits = c == 3 ? 2 : 10;
          const unsigned code = _mesa_float_to_unorm(value.float32[c], bits);

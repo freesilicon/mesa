@@ -4957,42 +4957,58 @@ static void check_load_tile_clip_cases(
     * four alpha codes, including 0.8333 just below 5/6: rounding to half
     * before UNORM conversion would move it above that boundary.
     */
-   VkImage packed_img;
-   VkImageView packed_view;
-   VkDeviceMemory packed_mem;
-   create_test_img_view(p_vkGetDeviceProcAddr, device, 32U, 32U, 1U,
-                        VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-                        VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                        VK_IMAGE_ASPECT_COLOR_BIT, mem_type_idx,
-                        &packed_img, &packed_mem, &packed_view);
+   static const VkFormat packed_formats[] = {
+      VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+      VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+      VK_FORMAT_B5G6R5_UNORM_PACK16,
+   };
+   VkImage packed_img[ARRAY_SIZE(packed_formats)];
+   VkImageView packed_view[ARRAY_SIZE(packed_formats)];
+   VkDeviceMemory packed_mem[ARRAY_SIZE(packed_formats)];
    static const float alpha[] = { 0.125f, 0.375f, 0.8333f, 0.875f };
    static const uint32_t ba[] = { 0x000038ff, 0x355538ff, 0x395538ff, 0x3c0038ff };
-   for (unsigned i = 0; i < ARRAY_SIZE(alpha); i++) {
-      const VkRenderingAttachmentInfo att = {
-         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-         .imageView = packed_view,
-         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-         .clearValue.color.float32 = { 0.125f, 0.375f, 0.625f, alpha[i] },
-      };
-      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
-         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-         .renderArea.extent = { 32, 32 }, .layerCount = 1,
-         .colorAttachmentCount = 1, .pColorAttachments = &att,
-      });
-      /* half(128/1023, 384/1023, 639/1023, i/3) */
-      sub = drv_cb->current_sub_cmd;
-      assert(sub && sub->usc_clear_register[0] == 0x36023001);
-      assert(sub->usc_clear_register[1] == ba[i]);
-      p_vkCmdEndRendering(cb);
+   for (unsigned i = 0; i < ARRAY_SIZE(packed_formats); i++) {
+      const bool rgb565 = packed_formats[i] == VK_FORMAT_B5G6R5_UNORM_PACK16;
+      create_test_img_view(p_vkGetDeviceProcAddr, device, 32U, 32U, 1U,
+                           VK_SAMPLE_COUNT_1_BIT, packed_formats[i],
+                           VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, mem_type_idx,
+                           &packed_img[i], &packed_mem[i], &packed_view[i]);
+      for (unsigned j = 0; j < (rgb565 ? 1 : ARRAY_SIZE(alpha)); j++) {
+         const VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = packed_view[i],
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue.color.float32 = { 0.125f, 0.375f, 0.625f, alpha[j] },
+         };
+         p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea.extent = { 32, 32 }, .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &att,
+         });
+         /* Accumulate in logical RGB order; the PBE swizzles at store. */
+         sub = drv_cb->current_sub_cmd;
+         assert(sub);
+         if (rgb565) {
+            assert((sub->usc_clear_register[0] & 0xffffff) == 0x9f6020);
+         } else {
+            /* half(128/1023, 384/1023, 639/1023, j/3) */
+            assert(sub->usc_clear_register[0] == 0x36023001);
+            assert(sub->usc_clear_register[1] == ba[j]);
+         }
+         p_vkCmdEndRendering(cb);
+      }
    }
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
    p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1U, &cb);
-   p_vkDestroyImageView(device, packed_view, NULL);
-   p_vkDestroyImage(device, packed_img, NULL);
-   p_vkFreeMemory(device, packed_mem, NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(packed_formats); i++) {
+      p_vkDestroyImageView(device, packed_view[i], NULL);
+      p_vkDestroyImage(device, packed_img[i], NULL);
+      p_vkFreeMemory(device, packed_mem[i], NULL);
+   }
    p_vkDestroyPipeline(device, pipe_ms4, NULL);
    p_vkDestroyPipeline(device, pipe_c, NULL);
    p_vkDestroyPipeline(device, pipe_ds, NULL);
@@ -7683,6 +7699,22 @@ static int run_shim_test_cache(enum fence_mode mode,
 
    if (mode == LEGACY && !test_wgid) {
       LOAD_INST(vkGetPhysicalDeviceFormatProperties);
+      static const VkFormat packed[] = {
+         VK_FORMAT_B5G6R5_UNORM_PACK16,
+         VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+      };
+      const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                                            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+                                            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+      for (unsigned i = 0; i < ARRAY_SIZE(packed); ++i) {
+         VkFormatProperties properties;
+         p_vkGetPhysicalDeviceFormatProperties(pdev, packed[i], &properties);
+         assert((properties.optimalTilingFeatures & required) == required);
+         assert(!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT));
+      }
       for (VkFormat fmt = VK_FORMAT_BC1_RGB_UNORM_BLOCK; fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; ++fmt) {
          VkFormatProperties properties;
          p_vkGetPhysicalDeviceFormatProperties(pdev, fmt, &properties);

@@ -2977,7 +2977,8 @@ static bool volcanic_lower_blend_dst(nir_builder *b,
 
    b->cursor = nir_after_instr(&intr->instr);
    nir_def *dst = &intr->def;
-   if (opts->rt[rt].format == PIPE_FORMAT_R10G10B10A2_UNORM) {
+   if (opts->rt[rt].format == PIPE_FORMAT_R10G10B10A2_UNORM ||
+       opts->rt[rt].format == PIPE_FORMAT_B10G10R10A2_UNORM) {
       /* A previous draw can leave an out-of-range result or fractional
        * destination alpha on tile. Reconstruct the attachment codes before
        * applying factors, including DST_ALPHA for RGB-only writes.
