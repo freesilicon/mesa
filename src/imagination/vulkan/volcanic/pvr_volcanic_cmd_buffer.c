@@ -2293,7 +2293,7 @@ void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
       cmd_buffer->draw.vertex_bindings[slot].dev_addr =
          PVR_DEV_ADDR_OFFSET(buffer->dev_addr, offset);
       cmd_buffer->draw.vertex_bindings[slot].size =
-         pSizes ? pSizes[i] : VK_WHOLE_SIZE;
+         vk_buffer_range(&buffer->vk, offset, pSizes ? pSizes[i] : VK_WHOLE_SIZE);
       if (pStrides)
          cmd_buffer->draw.vertex_bindings[slot].stride = pStrides[i];
       cmd_buffer->draw.vertex_bindings[slot].valid = true;
@@ -9071,6 +9071,7 @@ static void pvr_volcanic_emit_dce_draw_common(
          while (m) {
             uint32_t b = u_bit_scan(&m);
             if (cand->binding_addrs[b] != cmd_buffer->draw.vertex_bindings[b].dev_addr.addr ||
+                cand->binding_sizes[b] != cmd_buffer->draw.vertex_bindings[b].size ||
                 (pipe->graphics.dynamic_stride &&
                  cand->binding_strides[b] != cmd_buffer->draw.vertex_bindings[b].stride)) {
                match = false;
@@ -9098,6 +9099,7 @@ static void pvr_volcanic_emit_dce_draw_common(
          uint32_t offset;
          uint32_t stride;
          bool instanced;
+         bool zero_fill;
          uint64_t base;
       };
       struct pvr_volcanic_vbo_attr attrs[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
@@ -9134,12 +9136,23 @@ static void pvr_volcanic_emit_dce_draw_common(
          attrs[n_attrs].offset = pipe->graphics.vertex_attribs[a].offset;
          attrs[n_attrs].stride = is_inst && divisor != 1 ? 0 : stride;
          attrs[n_attrs].instanced = is_inst;
-         const uint64_t index = is_inst
-            ? pvr_volcanic_instance_attribute_index(first_instance, instance, divisor)
-            : (uint64_t)(int64_t)vtx_offset;
-         attrs[n_attrs].base =
-            cmd_buffer->draw.vertex_bindings[b].dev_addr.addr +
-            pipe->graphics.vertex_attribs[a].offset + index * stride;
+         const int64_t index = is_inst
+            ? (int64_t)pvr_volcanic_instance_attribute_index(first_instance, instance, divisor)
+            : vtx_offset;
+         const struct pvr_volcanic_vertex_binding_state *binding =
+            &cmd_buffer->draw.vertex_bindings[b];
+         const uint32_t offset = attrs[n_attrs].offset;
+         attrs[n_attrs].zero_fill =
+            pvr_volcanic_vertex_base_oob(binding->size, offset, index, stride);
+         if (attrs[n_attrs].zero_fill) {
+            /* No dynamic vertex or instance index can bring this fetch
+             * back in bounds. Keep the DMA on the device's zero page.
+             */
+            attrs[n_attrs].base = device->null_state.zero_bo->vma->dev_addr.addr;
+            attrs[n_attrs].stride = 0;
+         } else {
+            attrs[n_attrs].base = binding->dev_addr.addr + offset + (uint64_t)index * stride;
+         }
          n_attrs++;
       }
       /* Sort by vi_start (insertion sort, tiny N). */
@@ -9160,7 +9173,8 @@ static void pvr_volcanic_emit_dce_draw_common(
          uint32_t run_dwords = attrs[i].vi_dwords;
          uint32_t j = i + 1U;
          while (j < n_attrs) {
-            if (attrs[j].binding != attrs[i].binding)
+            if (attrs[j].binding != attrs[i].binding ||
+                attrs[j].zero_fill != attrs[i].zero_fill)
                break;
             /* contiguous: byte offset continues exactly, vi continues. */
             const uint32_t prev_end_byte =
@@ -9241,6 +9255,7 @@ static void pvr_volcanic_emit_dce_draw_common(
          while (m) {
             uint32_t b = u_bit_scan(&m);
             vc->binding_addrs[b] = cmd_buffer->draw.vertex_bindings[b].dev_addr.addr;
+            vc->binding_sizes[b] = cmd_buffer->draw.vertex_bindings[b].size;
             vc->binding_strides[b] = cmd_buffer->draw.vertex_bindings[b].stride;
          }
          vc->vtx_offset = vtx_offset;

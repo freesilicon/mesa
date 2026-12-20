@@ -8557,6 +8557,18 @@ static int run_shim_test_cache(enum fence_mode mode,
          assert(!!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) == etc2);
          assert(!(properties.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT));
       }
+      const VkFormat texel_formats[] = {
+         VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+         VK_FORMAT_R16_SNORM,
+         VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(texel_formats); ++i) {
+         VkFormatProperties properties;
+         p_vkGetPhysicalDeviceFormatProperties(pdev, texel_formats[i], &properties);
+         assert(properties.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT);
+         assert(properties.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT);
+         assert(!(properties.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT));
+      }
       check_load_jobs(p_vkGetDeviceProcAddr, device, &cb_alloc);
       check_transfer_regions(p_vkGetDeviceProcAddr, device, queue, cpool, buf, buf_mem);
       check_bptc_shadow_transfer(p_vkGetDeviceProcAddr, device, queue, cpool, buf, buf_mem);
