@@ -516,6 +516,7 @@ check_dxvk_device_and_xfb_streams(
    };
    const VkPhysicalDeviceFeatures enabled_core = {
       .geometryShader = VK_TRUE,
+      .multiViewport = VK_TRUE,
       .multiDrawIndirect = VK_TRUE,
       .drawIndirectFirstInstance = VK_TRUE,
    };
@@ -692,6 +693,69 @@ check_dxvk_device_and_xfb_streams(
           gs_xfb_pipe != VK_NULL_HANDLE);
 
    dxvk_vkDestroyPipeline(dxvk_dev, gs_xfb_pipe, NULL);
+
+   /* points -> points, max_vertices=1: gl_Position=vec4(1);
+    * gl_ViewportIndex=1; gl_Layer=2; EmitVertex();
+    */
+   static const uint32_t route_spv[] = {
+      0x07230203, 0x00010000, 0x0008000b, 0x00000016, 0x00000000, 0x00020011, 0x00000002,
+      0x00020011, 0x00000039, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+      0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0008000f, 0x00000003, 0x00000004,
+      0x6e69616d, 0x00000000, 0x0000000a, 0x00000012, 0x00000014, 0x00030010, 0x00000004,
+      0x00000013, 0x00040010, 0x00000004, 0x00000000, 0x00000001, 0x00030010, 0x00000004,
+      0x0000001b, 0x00040010, 0x00000004, 0x0000001a, 0x00000001, 0x00030047, 0x00000008,
+      0x00000002, 0x00050048, 0x00000008, 0x00000000, 0x0000000b, 0x00000000, 0x00040047,
+      0x00000012, 0x0000000b, 0x0000000a, 0x00040047, 0x00000014, 0x0000000b, 0x00000009,
+      0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006,
+      0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x0003001e, 0x00000008,
+      0x00000007, 0x00040020, 0x00000009, 0x00000003, 0x00000008, 0x0004003b, 0x00000009,
+      0x0000000a, 0x00000003, 0x00040015, 0x0000000b, 0x00000020, 0x00000001, 0x0004002b,
+      0x0000000b, 0x0000000c, 0x00000000, 0x0004002b, 0x00000006, 0x0000000d, 0x3f800000,
+      0x0007002c, 0x00000007, 0x0000000e, 0x0000000d, 0x0000000d, 0x0000000d, 0x0000000d,
+      0x00040020, 0x0000000f, 0x00000003, 0x00000007, 0x00040020, 0x00000011, 0x00000003,
+      0x0000000b, 0x0004003b, 0x00000011, 0x00000012, 0x00000003, 0x0004002b, 0x0000000b,
+      0x00000013, 0x00000001, 0x0004003b, 0x00000011, 0x00000014, 0x00000003, 0x0004002b,
+      0x0000000b, 0x00000015, 0x00000002, 0x00050036, 0x00000002, 0x00000004, 0x00000000,
+      0x00000003, 0x000200f8, 0x00000005, 0x00050041, 0x0000000f, 0x00000010, 0x0000000a,
+      0x0000000c, 0x0003003e, 0x00000010, 0x0000000e, 0x0003003e, 0x00000012, 0x00000013,
+      0x0003003e, 0x00000014, 0x00000015, 0x000100da, 0x000100fd, 0x00010038,
+   };
+   VkPipelineShaderStageCreateInfo route_stages[] = { stages[0], stages[1] };
+   assert(dxvk_vkCreateShaderModule(dxvk_dev, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(route_spv), .pCode = route_spv,
+   }, NULL, &route_stages[1].module) == VK_SUCCESS);
+   VkGraphicsPipelineCreateInfo route_ci = pci;
+   route_ci.pStages = route_stages;
+   VkPipeline route;
+   assert(dxvk_vkCreateGraphicsPipelines(dxvk_dev, VK_NULL_HANDLE, 1, &route_ci,
+                                         NULL, &route) == VK_SUCCESS);
+   const struct pvr_volcanic_pipeline *p = pvr_volcanic_pipeline_from_handle(route);
+   assert(p->graphics.vs_has_viewport && p->graphics.vs_has_layer);
+   assert(p->graphics.gs_out_dwords == 6 && p->graphics.vs_usc_vtxouts == 6);
+
+   /* Check the post-GS vertex shader, not only the pipeline metadata. */
+   const uint32_t *code = (const uint32_t *)p->graphics.vs_binary_copy;
+   const unsigned count = p->graphics.vs_binary_size / sizeof(*code);
+   unsigned written = 0;
+   for (unsigned i = 0, len; i < count; i += len) {
+      len = pco_volcanic_packet_len(code + i, count - i);
+      assert(len && len <= count - i);
+      if (pco_volcanic_classify_w0(code[i]) != PCO_VOLCANIC_FAM_EMI)
+         continue;
+
+      struct pco_volcanic_emi e;
+      assert(pco_volcanic_decode_emi(code + i, len, &e, NULL));
+      if (e.op == PCO_VOLCANIC_EMI_UVSW_WRITE ||
+          e.op == PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK) {
+         assert(e.src0.bank == PCO_VOLCANIC_BANK_IMM && e.src0.index < 6);
+         assert(!(written & BITFIELD_BIT(e.src0.index)));
+         written |= BITFIELD_BIT(e.src0.index);
+      }
+   }
+   assert(written == 0x3f);
+   dxvk_vkDestroyPipeline(dxvk_dev, route, NULL);
+   dxvk_vkDestroyShaderModule(dxvk_dev, route_stages[1].module, NULL);
    dxvk_vkDestroyRenderPass(dxvk_dev, dxvk_rp, NULL);
    dxvk_vkDestroyPipelineLayout(dxvk_dev, dxvk_pl, NULL);
    dxvk_vkDestroyShaderModule(dxvk_dev, gs, NULL);
@@ -4371,6 +4435,22 @@ static void check_async_gpu_transfer_and_pipelining(
    printf("Verified async GPU transfer (7 cached progs, CPU fallbacks, pixel merging, geom decoupling)\n");
 }
 
+static const uint32_t *uploaded_words(struct pvr_volcanic_cmd_buffer *cmd,
+                                      pvr_dev_addr_t addr, unsigned count)
+{
+   list_for_each_entry (struct pvr_suballoc_bo, sbo, &cmd->suballoc_bo_list, link) {
+      if (addr.addr >= sbo->dev_addr.addr &&
+          addr.addr + sizeof(uint32_t) * count <= sbo->dev_addr.addr + sbo->size) {
+         const uintptr_t off = addr.addr - sbo->dev_addr.addr;
+         assert(sbo->bo && sbo->bo->bo && sbo->bo->bo->map);
+         return (const uint32_t *)((const uint8_t *)sbo->bo->bo->map +
+                                   sbo->offset + off);
+      }
+   }
+   assert(false);
+   return NULL;
+}
+
 static void inspect_ppp_terminate_words(struct pvr_volcanic_cmd_buffer *drv_cb,
                                         const struct pvr_volcanic_sub_cmd *sub_cmd,
                                         uint32_t *left_out,
@@ -4388,19 +4468,7 @@ static void inspect_ppp_terminate_words(struct pvr_volcanic_cmd_buffer *drv_cb,
       pvr_csb_unpack(&qws[qw_count - 1U], DCE_PPP_STATE_UPDATE);
    assert(upd.word_count == 3U && upd.addr.addr != 0ULL);
 
-   const uint32_t *term_words = NULL;
-   list_for_each_entry (struct pvr_suballoc_bo, sbo, &drv_cb->suballoc_bo_list, link) {
-      if (upd.addr.addr >= sbo->dev_addr.addr &&
-          upd.addr.addr + sizeof(uint32_t) * 3U <= sbo->dev_addr.addr + sbo->size) {
-         const uintptr_t off = (uintptr_t)(upd.addr.addr - sbo->dev_addr.addr);
-         assert(sbo->bo && sbo->bo->bo && sbo->bo->bo->map);
-         term_words =
-            (const uint32_t *)((const uint8_t *)sbo->bo->bo->map +
-                               sbo->offset + off);
-         break;
-      }
-   }
-   assert(term_words != NULL);
+   const uint32_t *term_words = uploaded_words(drv_cb, upd.addr, upd.word_count);
    const struct VOLCANIC_TA_STATE_HEADER hdr =
       pvr_csb_unpack(&term_words[0], TA_STATE_HEADER);
    const struct VOLCANIC_TA_STATE_TERMINATE0 term0 =
@@ -4498,6 +4566,114 @@ static void create_test_img_view(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
       },
    };
    assert(p_vkCreateImageView(device, &ivci, NULL, view_out) == VK_SUCCESS);
+}
+
+/* Interpret just the address instructions from a single layered store. */
+static void check_layer_address(const struct pvr_volcanic_sub_cmd *sub,
+                                uint64_t base, uint64_t stride, unsigned layer)
+{
+   uint32_t slots[4] = { 0 }, temps[4] = { 0 };
+   bool added = false, emitted = false;
+   for (unsigned pos = 0, len; pos < sub->eot_usc_dwords; pos += len) {
+      const uint32_t *w = sub->eot_usc_words + pos;
+      len = pco_volcanic_packet_len(w, sub->eot_usc_dwords - pos);
+      assert(len && len <= sub->eot_usc_dwords - pos);
+      switch (pco_volcanic_classify_w0(w[0])) {
+      case PCO_VOLCANIC_FAM_CTRL: {
+         struct pco_volcanic_ctrl c;
+         assert(pco_volcanic_decode_ctrl(w, len, &c, NULL));
+         if (c.op == PCO_VOLCANIC_CTRL_LIMM) {
+            assert(c.dst < 4);
+            slots[c.dst] = c.imm;
+         }
+         break;
+      }
+      case PCO_VOLCANIC_FAM_INT: {
+         struct pco_volcanic_int i;
+         assert(pco_volcanic_decode_int(w, len, &i, NULL));
+         const struct pco_volcanic_reg src[] = { i.src0, i.src1, i.src2 };
+         uint32_t v[3];
+         for (unsigned j = 0; j < 3; j++) {
+            const unsigned k = src[j].index;
+            switch (src[j].bank) {
+            case PCO_VOLCANIC_BANK_SLOT:
+               assert(k < ARRAY_SIZE(slots));
+               v[j] = slots[k];
+               break;
+            case PCO_VOLCANIC_BANK_TEMP:
+               assert(k < ARRAY_SIZE(temps));
+               v[j] = temps[k];
+               break;
+            case PCO_VOLCANIC_BANK_SC:
+               assert(k == 0);
+               v[j] = 0;
+               break;
+            case PCO_VOLCANIC_BANK_SR:
+               assert(k == PCO_VOLCANIC_SR_RENDER_TGT_ID);
+               v[j] = layer;
+               break;
+            default: assert(false);
+            }
+         }
+         assert(i.dest_mask && i.dst0.index < 4);
+         assert(i.dst0.bank == PCO_VOLCANIC_BANK_SLOT || i.dst0.bank == PCO_VOLCANIC_BANK_TEMP);
+         uint32_t *dst = (i.dst0.bank == PCO_VOLCANIC_BANK_SLOT ? slots : temps) + i.dst0.index;
+         if (i.dst_fmt == PCO_VOLCANIC_INT_FMT_U64) {
+            assert(!added && i.res_fmt == PCO_VOLCANIC_INT_ALU_ADD);
+            assert(i.src0_fmt == PCO_VOLCANIC_INT_FMT_U64 &&
+                   i.src1_fmt == PCO_VOLCANIC_INT_FMT_U32 &&
+                   i.src2_fmt == PCO_VOLCANIC_INT_FMT_U8);
+            assert(i.src0.bank == PCO_VOLCANIC_BANK_SLOT && i.src0.index == 0);
+            assert(i.src1.bank == PCO_VOLCANIC_BANK_TEMP && i.src1.index == 0);
+            assert(i.src2.bank == PCO_VOLCANIC_BANK_SLOT && i.src2.index == 1);
+            assert(v[0] == (uint32_t)base && v[1] == (uint32_t)(layer * stride));
+            assert(v[2] == (base >> 32) + ((layer * stride) >> 32));
+            const uint64_t result = ((uint64_t)v[2] << 32 | v[0]) + v[1];
+            assert(i.dst0.bank == PCO_VOLCANIC_BANK_SLOT && i.dst0.index == 0);
+            dst[0] = result;
+            dst[1] = result >> 32;
+            added = true;
+         } else {
+            assert(i.dst_fmt == PCO_VOLCANIC_INT_FMT_U32);
+            switch (i.res_fmt) {
+            case PCO_VOLCANIC_INT_ALU_ADD:
+               *dst = v[0] + v[1];
+               break;
+            case PCO_VOLCANIC_INT_ALU_MUL:
+               *dst = v[0] * v[2];
+               break;
+            case PCO_VOLCANIC_INT_ALU_MAD:
+               *dst = v[0] * v[2] + v[1];
+               break;
+            default: assert(false);
+            }
+         }
+         break;
+      }
+      case PCO_VOLCANIC_FAM_BIT_LUT16: {
+         struct pco_volcanic_bit b;
+         assert(pco_volcanic_decode_bit(w, len, &b, NULL));
+         assert(b.sh_c == 2 && b.lut == 0xaaaa && b.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                b.src0.index == 39 && b.src1.bank == PCO_VOLCANIC_BANK_TEMP &&
+                b.dst0.bank == PCO_VOLCANIC_BANK_TEMP && b.src1.index < 4 && b.dst0.index < 4);
+         temps[b.dst0.index] = temps[b.src1.index] >> 16;
+         break;
+      }
+      case PCO_VOLCANIC_FAM_PSB_WR: {
+         struct pco_volcanic_psb_wr wr;
+         assert(pco_volcanic_decode_psb_wr(w, len, &wr, NULL));
+         assert(added && !emitted && wr.src0.bank == PCO_VOLCANIC_BANK_SLOT && !wr.src0.index);
+         const uint64_t addr = base + layer * stride;
+         assert(slots[0] == (uint32_t)addr);
+         assert(slots[1] == ((sub->pbe_state_words[0][1] & ~0x1fffU) | (addr >> 32)));
+         assert(slots[2] == sub->pbe_state_words[0][2]);
+         emitted = true;
+         break;
+      }
+      default: assert(false);
+      }
+   }
+   assert(emitted);
 }
 
 static void check_load_tile_clip_cases(
@@ -4877,6 +5053,60 @@ static void check_load_tile_clip_cases(
    assert(tl == 0U && tr == 7U && tb == 7U);
    unpack_last_ppp_region_clip(sub, &rl, &rr, &rt_y, &rb);
    assert(rl == 0U && rr == 7U && rt_y == 0U && rb == 7U);
+
+   struct pvr_image *layered = pvr_image_from_handle(l_img);
+   assert(sub->layers == 2);
+   for (unsigned l = 0; l < 2; l++)
+      check_layer_address(sub, layered->dev_addr.addr, layered->planes[0].layer_size, l);
+
+   /* Empty layers still need a primitive so their background clear runs. */
+   p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = rp_clr, .framebuffer = fb_layer,
+      .renderArea = { { 0, 0 }, { 256, 256 } },
+      .clearValueCount = 1U, .pClearValues = clr_vals,
+   }, VK_SUBPASS_CONTENTS_INLINE);
+   sub = drv_cb->current_sub_cmd;
+   p_vkCmdEndRenderPass(cb);
+   assert(sub->layers == 2 && sub->draw_count == 1);
+   const uint64_t *qws = (const uint64_t *)sub->control_stream.start;
+   assert((const uint64_t *)sub->control_stream.next - qws >= 13);
+   const struct VOLCANIC_DCE_PPP_STATE_UPDATE upd =
+      pvr_csb_unpack(&qws[6], DCE_PPP_STATE_UPDATE);
+   const struct VOLCANIC_DCE_SHADER_STATE0 vs = pvr_csb_unpack(&qws[7], DCE_SHADER_STATE0);
+   const struct VOLCANIC_DCE_DRAW2 draw = pvr_csb_unpack(&qws[12], DCE_DRAW2);
+   assert(vs.output_size == 5 && vs.input_size_m1 == 4);
+   assert(upd.word_count >= 8);
+   const uint32_t *ppp = uploaded_words(drv_cb, upd.addr, upd.word_count);
+   const struct VOLCANIC_TA_OUTPUT_SEL sel =
+      pvr_csb_unpack(&ppp[upd.word_count - 8], TA_OUTPUT_SEL);
+   assert(sel.vtxsize == 5 && sel.render_tgt_pres && !sel.vpt_tgt_pres);
+   assert(uploaded_words(drv_cb, draw.draw_data_addr, 4)[0] == 6);
+
+   /* Record only: exercise base carry, low product overflow and stride
+    * above 4 GiB without allocating or submitting a multi-GiB image.
+    */
+   const uint64_t strides[] = {
+      0x8000, 0x1000000, 0x1020000, 0xfffff000,
+      UINT64_C(0x100000000), UINT64_C(0x18000f000),
+   };
+   const uint64_t addr = UINT64_C(0x12afffff000);
+   const uint64_t saved_addr = layered->dev_addr.addr;
+   const uint64_t saved_pitch = layered->planes[0].layer_size;
+   for (unsigned i = 0; i < ARRAY_SIZE(strides); i++) {
+      layered->dev_addr.addr = addr;
+      layered->planes[0].layer_size = strides[i];
+      p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_load_c, .framebuffer = fb_layer,
+         .renderArea = { { 0, 0 }, { 256, 256 } },
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      for (unsigned l = 0; l < 256; l++)
+         check_layer_address(drv_cb->current_sub_cmd, addr, strides[i], l);
+      p_vkCmdEndRenderPass(cb);
+   }
+   layered->dev_addr.addr = saved_addr;
+   layered->planes[0].layer_size = saved_pitch;
 
    const VkRenderingAttachmentInfo dyn_res_att = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
