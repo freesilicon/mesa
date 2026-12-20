@@ -1332,7 +1332,10 @@ static void pvr_volcanic_setup_vertex_data(
       INTERP_MODE_SMOOTH, INTERP_MODE_FLAT, INTERP_MODE_NOPERSPECTIVE,
    };
    for (unsigned group = 0; group < ARRAY_SIZE(modes); group++) {
-      for (unsigned loc = VARYING_SLOT_VAR0; loc < VARYING_SLOT_MAX; loc++) {
+      /* The replay VS exports the GS-written PrimitiveId as a flat varying. */
+      for (unsigned loc = VARYING_SLOT_PRIMITIVE_ID; loc < VARYING_SLOT_MAX; loc++) {
+         if (loc != VARYING_SLOT_PRIMITIVE_ID && loc < VARYING_SLOT_VAR0)
+            continue;
          nir_variable *out =
             nir_find_variable_with_location(nir, nir_var_shader_out, loc);
          if (!out)
@@ -1735,7 +1738,9 @@ static void pvr_volcanic_setup_fragment_data(
    const unsigned first_varying = data->common.coeffs;
    const unsigned pos_count = vs->vs.varyings[VARYING_SLOT_POS].count;
    const unsigned exports = vs->vs.f32_smooth + vs->vs.f32_flat + vs->vs.f32_npc;
-   for (unsigned loc = VARYING_SLOT_VAR0; loc < VARYING_SLOT_MAX; loc++) {
+   for (unsigned loc = VARYING_SLOT_PRIMITIVE_ID; loc < VARYING_SLOT_MAX; loc++) {
+      if (loc != VARYING_SLOT_PRIMITIVE_ID && loc < VARYING_SLOT_VAR0)
+         continue;
       nir_variable *var =
          nir_find_variable_with_location(nir, nir_var_shader_in, loc);
       if (!var)
