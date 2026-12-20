@@ -1611,6 +1611,12 @@ static void pvr_volcanic_try_clip_load_tiles(
    *term_bottom_out = t_bottom;
 }
 
+static bool graphics_has_draws_or_clears(const struct pvr_volcanic_sub_cmd *sub)
+{
+   return sub->draw_count || sub->indirect_draws.size || sub->color_clear_mask ||
+          sub->depth_clear || sub->stencil_clear;
+}
+
 static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                struct pvr_volcanic_sub_cmd *sub_cmd)
 {
@@ -1618,8 +1624,7 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 
    /* A graphics pass with no kick can't consume a pending geometry wait. */
    if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS && sub_cmd->geom_wait_frag &&
-       !sub_cmd->draw_count && !sub_cmd->indirect_draws.size &&
-       !sub_cmd->color_clear_mask && !sub_cmd->depth_clear && !sub_cmd->stencil_clear)
+       !graphics_has_draws_or_clears(sub_cmd))
       cmd_buffer->geom_wait_frag_pending = true;
 
    if (sub_cmd->gs_pre_compute_sub_cmd &&
@@ -2532,10 +2537,10 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
          sub->uses_barrier = true;
       if (cmd_buffer->in_dynamic_rendering &&
           sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
-          (sub_cmd->draw_count > 0U || sub_cmd->indirect_draws.size > 0U ||
-           sub_cmd->color_clear_mask != 0U)) {
-         /* VK_KHR_dynamic_rendering_local_read: flush on-chip tile writes to
-          * DRAM before subsequent draws sample the attachment via subpassLoad. */
+          graphics_has_draws_or_clears(sub_cmd)) {
+         /* A load-op clear is a write even before the first draw. Preserve it
+          * for subpassLoad regardless of the final attachment store op.
+          */
          pvr_volcanic_split_render(cmd_buffer);
       } else if (device->volcanic.split_barrier_subcmd ||
                  (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
