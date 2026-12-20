@@ -9169,8 +9169,11 @@ static void pvr_volcanic_emit_dce_draw_common(
          bisect_vs_full_no_doutw)) {
       struct pvr_volcanic_cmd_draw_caches *vbo_caches =
          pvr_volcanic_cmd_ensure_caches(cmd_buffer);
-      const uint32_t vc_bucket =
-         pvr_volcanic_ptr_hash(pipe) & (PVR_VOLCANIC_VBO_PDS_CACHE_BUCKETS - 1U);
+      /* Spread a pipeline's draws across buckets so a repeated sequence of
+       * base instances doesn't evict itself from a single two-way set.
+       */
+      const uint32_t vc_bucket = (pvr_volcanic_ptr_hash(pipe) ^ first_instance) &
+                                 (PVR_VOLCANIC_VBO_PDS_CACHE_BUCKETS - 1U);
       struct pvr_volcanic_vbo_pds_cache *vc = NULL;
       bool vbo_hit = false;
       for (uint32_t w = 0U; vbo_caches && w < 2U; w++) {
