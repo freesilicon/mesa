@@ -968,10 +968,6 @@ struct pvr_volcanic_tex_state_cache_entry {
 struct pvr_volcanic_stage_sh_cache {
    const pco_gfx_ubo_sh *ubo_sh;
    uint32_t valid_gen;
-   bool has_tmpl_gens;
-   uint32_t tmpl_gen;
-   uint32_t push_gen;
-   uint32_t dyn_gen;
    uint32_t total_dw;
    uint64_t hash;
    uint32_t *words;
@@ -990,7 +986,11 @@ struct pvr_volcanic_dyn_sh_patch {
 
 struct pvr_volcanic_stage_desc_template {
    uint32_t valid_gen;
-   uint32_t gen;
+   uint32_t push_gen;
+   uint32_t dyn_gen;
+   uint32_t code_offset;
+   uint32_t data_offset;
+   uint32_t data_dw;
    const struct pvr_volcanic_pipeline *pipe;
    const struct pvr_descriptor_set *sets[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t set_gens[PVR_MAX_DESCRIPTOR_SETS];
@@ -1106,6 +1106,9 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_upload_chunk vdm_dce_upload;
    /* Immutable shared-load PDS code for up to 32 DOUTD packets. */
    uint32_t shared_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
+   uint32_t gfx_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
+   struct pvr_volcanic_dce_indexed_draw_data last_indexed_draw;
+   pvr_dev_addr_t last_indexed_draw_addr;
    const struct pvr_volcanic_pipeline *last_recorded_gfx_pipeline;
 
    struct pvr_volcanic_sub_cmd *current_sub_cmd;

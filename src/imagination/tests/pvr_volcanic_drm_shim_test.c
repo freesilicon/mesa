@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
+#include "pvr_volcanic_draw_shader.h"
 #include "pvr_volcanic_xfb_shader.h"
 #include "vk_volcanic_compute_tiled_spv.h"
 #include "pvr_buffer.h"
@@ -6777,6 +6778,7 @@ static int run_shim_test_cache(enum fence_mode mode,
       .size = 256 + 16500 * 4,
       .usage = VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |
                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
                VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -7913,6 +7915,115 @@ static int run_shim_test_cache(enum fence_mode mode,
       p_vkDestroyInstance(instance, NULL);
       dlclose(vk_lib);
       return 0;
+   }
+
+   if (test_hotpath_cleanups) {
+      LOAD_DEV(vkCmdPushConstants);
+      LOAD_DEV(vkResetCommandPool);
+      const VkDescriptorSetLayoutBinding binding = {
+         0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL
+      };
+      const VkDescriptorSetLayoutCreateInfo set_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &binding,
+      };
+      VkDescriptorSetLayout set_layout;
+      assert(p_vkCreateDescriptorSetLayout(device, &set_ci, NULL, &set_layout) == VK_SUCCESS);
+      const VkDescriptorPoolSize size = { binding.descriptorType, 1 };
+      const VkDescriptorPoolCreateInfo pool_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1,
+         .poolSizeCount = 1,
+         .pPoolSizes = &size,
+      };
+      VkDescriptorPool pool;
+      assert(p_vkCreateDescriptorPool(device, &pool_ci, NULL, &pool) == VK_SUCCESS);
+      const VkDescriptorSetAllocateInfo alloc = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = pool,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &set_layout,
+      };
+      VkDescriptorSet set;
+      assert(p_vkAllocateDescriptorSets(device, &alloc, &set) == VK_SUCCESS);
+      const VkDescriptorBufferInfo ubo = { buf, 0, 16 };
+      const VkWriteDescriptorSet write = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set,
+         .descriptorCount = 1,
+         .descriptorType = binding.descriptorType,
+         .pBufferInfo = &ubo,
+      };
+      p_vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+      const VkPushConstantRange pc = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float) };
+      const VkPipelineLayoutCreateInfo layout_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &set_layout,
+         .pushConstantRangeCount = 1,
+         .pPushConstantRanges = &pc,
+      };
+      VkPipelineLayout layout;
+      assert(p_vkCreatePipelineLayout(device, &layout_ci, NULL, &layout) == VK_SUCCESS);
+      VkPipelineShaderStageCreateInfo stages[] = { gfx_stages[0], gfx_stages[1] };
+      VkShaderModuleCreateInfo fs = frag_sm_ci;
+      fs.codeSize = sizeof(draw_frag_spv);
+      fs.pCode = draw_frag_spv;
+      assert(p_vkCreateShaderModule(device, &fs, NULL, &stages[1].module) == VK_SUCCESS);
+      VkGraphicsPipelineCreateInfo info = gp_ci;
+      info.pStages = stages;
+      info.layout = layout;
+      VkPipeline pipe;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, NULL,
+                                         &pipe) == VK_SUCCESS);
+      assert(pvr_volcanic_pipeline_from_handle(pipe)->graphics.fs_ubo_sh.count);
+
+      VkCommandBuffer cb;
+      assert(p_vkAllocateCommandBuffers(device, &cb_alloc, &cb) == VK_SUCCESS);
+      const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+      struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+      assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      p_vkCmdBindIndexBuffer(cb, buf, 3840, VK_INDEX_TYPE_UINT16);
+
+      /* Same burst shape, different dynamic offset or push data, then
+       * restore both values with new generations and vary firstIndex.
+       */
+      const uint32_t offsets[] = { 0, 256, 256, 0, 0 };
+      const float scales[] = { 1, 1, 2, 1, 1 };
+      uint32_t data[5], table[5];
+      uint64_t records[5];
+      for (unsigned i = 0; i < ARRAY_SIZE(offsets); i++) {
+         p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                   0, 1, &set, 1, &offsets[i]);
+         p_vkCmdPushConstants(cb, layout, pc.stageFlags, 0, pc.size, &scales[i]);
+         p_vkCmdDrawIndexed(cb, 3, 1, i == 4, 0, 0);
+         const struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+         assert(sub->last_ppp_valid);
+         const struct VOLCANIC_TA_STATE_HEADER hdr =
+            pvr_csb_unpack(sub->last_ppp_words, TA_STATE_HEADER);
+         assert(hdr.pres_pds_data_addr && !hdr.pres_ispctl_fb && !hdr.pres_ispctl_ba);
+         data[i] = sub->last_ppp_words[3];
+         table[i] = sub->last_ppp_words[4];
+         records[i] = cmd->last_indexed_draw_addr.addr;
+         assert(table[i] == table[0]);
+         assert(records[i] && (records[i] == records[0]) == (i != 4));
+      }
+      assert(data[0] != data[1] && data[1] != data[2] && data[0] != data[2]);
+      assert(data[3] == data[0] && data[4] == data[0]);
+      p_vkCmdEndRenderPass(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(p_vkResetCommandPool(device, cpool, 0) == VK_SUCCESS);
+      assert(cmd->last_indexed_draw_addr.addr == PVR_DEV_ADDR_INVALID.addr);
+      for (unsigned i = 0; i < ARRAY_SIZE(cmd->gfx_load_code_offsets); i++)
+         assert(!cmd->gfx_load_code_offsets[i]);
+      p_vkDestroyPipeline(device, pipe, NULL);
+      p_vkDestroyShaderModule(device, stages[1].module, NULL);
+      p_vkDestroyPipelineLayout(device, layout, NULL);
+      p_vkDestroyDescriptorPool(device, pool, NULL);
+      p_vkDestroyDescriptorSetLayout(device, set_layout, NULL);
    }
 
    if (test_gpu_transfer || test_zls_elision || test_hotpath_cleanups) {
