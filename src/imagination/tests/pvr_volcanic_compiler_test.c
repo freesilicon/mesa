@@ -13712,6 +13712,82 @@ static void test_volcanic_wide_vec_spill(pco_ctx *ctx)
 }
 
 static void
+test_volcanic_wide_subgroups(pco_ctx *ctx)
+{
+   static const struct {
+      nir_op op;
+      unsigned size;
+      unsigned cluster;
+      bool divergent;
+   } cases[] = {
+      { nir_op_iadd, 128, 0, false },
+      { nir_op_imul, 193, 0, true },
+      { nir_op_imin, 128, 0, true },
+      { nir_op_imax, 193, 0, true },
+      { nir_op_umin, 193, 0, false },
+      { nir_op_umax, 193, 0, false },
+      { nir_op_iand, 193, 0, false },
+      { nir_op_ior, 193, 0, false },
+      { nir_op_ixor, 193, 0, false },
+      { nir_op_iadd, 193, 8, true },
+      { nir_op_imin, 193, 32, false },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "wide_subgroup");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = cases[i].size;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.api_subgroup_size = 128;
+
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *lo = nir_iadd_imm(&b, lane, -123);
+      nir_def *hi = nir_iadd_imm(&b, lane, -64);
+      nir_def *v = nir_pack_64_2x32_split(&b, lo, hi);
+      nir_if *active = NULL;
+      if (cases[i].divergent)
+         active = nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, lane, 3), 0));
+
+      /* Keep both components live to exercise the vector dispatch as well. */
+      if (cases[i].op == nir_op_ixor)
+         v = nir_vec2(&b, v, nir_pack_64_2x32_split(&b, hi, lo));
+      nir_def *out = nir_reduce(&b, v, .reduction_op = cases[i].op,
+                                .cluster_size = cases[i].cluster);
+      nir_def *results[3] = { out };
+      if (out->num_components == 2) {
+         results[0] = nir_channel(&b, out, 0);
+         results[1] = nir_channel(&b, out, 1);
+      } else if (cases[i].op == nir_op_iadd) {
+         results[1] = nir_inclusive_scan(&b, v, .reduction_op = nir_op_iadd);
+         results[2] = nir_exclusive_scan(&b, v, .reduction_op = nir_op_iadd);
+      }
+      for (unsigned j = 0; j < ARRAY_SIZE(results) && results[j]; j++) {
+         nir_def *off = nir_iadd_imm(&b, nir_imul_imm(&b, lid, 24), j * 8);
+         nir_store_global_2x32(&b, nir_unpack_64_2x32(&b, results[j]),
+                               nir_vec2(&b, off, nir_imm_int(&b, 1)),
+                               .write_mask = 3, .align_mul = 8);
+      }
+      if (active)
+         nir_pop_if(&b, active);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, mem_ctx);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "64-bit integer subgroup operation encodes");
+      validate_volcanic_binary_stream(pco_shader_binary_data(shader),
+                                     pco_shader_binary_size(shader) / sizeof(uint32_t),
+                                     NULL, NULL, NULL, NULL, NULL);
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+}
+
+static void
 test_volcanic_wave3c_subgroup_and_add64(pco_ctx *volcanic_ctx)
 {
    /* 1. Multi-slot (wg=256) extended f16/u16 reductions + f16vec4 & coalesced shuffles:
@@ -14419,6 +14495,7 @@ int main(void)
    test_volcanic_psb_wr_validator(volcanic_ctx);
    test_volcanic_array_tao_elision(volcanic_ctx);
    test_volcanic_dxvk_smp_alphatst_cov(volcanic_ctx);
+   test_volcanic_wide_subgroups(volcanic_ctx);
    test_volcanic_wave3c_subgroup_and_add64(volcanic_ctx);
 
    /* Intra-block vreg dead-gap liveness: 128 loop-carried accumulators updated

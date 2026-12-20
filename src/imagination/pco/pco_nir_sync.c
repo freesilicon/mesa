@@ -534,6 +534,7 @@ struct subgroup_state {
    nir_variable *per_subgroup_var;
    nir_variable *per_subgroup_ballot_var;
    nir_variable *per_invoc_var;
+   nir_variable *per_invoc_pair_var;
    nir_variable *per_subgroup_vec4_var;
    nir_variable *per_invoc_vec4_var;
    nir_variable *per_subgroup_vec8_var;
@@ -716,7 +717,12 @@ volcanic_init_invoc_var(nir_builder *b,
    nir_variable *idx_var =
       nir_local_variable_create(b->impl, glsl_uint_type(), "sg_init_i");
    nir_store_var(b, idx_var, nir_imm_int(b, 0), 1);
-   nir_def *splat4 = nir_replicate(b, init_val_u32, 4);
+   /* Each store fills four scalar slots or two pairs of low/high words. */
+   assert(init_val_u32->num_components == 1 || init_val_u32->num_components == 2);
+   const unsigned slots = 4 / init_val_u32->num_components;
+   nir_def *splat4 =
+      slots == 4 ? nir_replicate(b, init_val_u32, 4)
+                 : nir_swizzle(b, init_val_u32, (unsigned[]){ 0, 1, 0, 1 }, 4);
 
    nir_loop *init_loop = nir_push_loop(b);
    init_loop->control = nir_loop_control_dont_unroll;
@@ -728,7 +734,7 @@ volcanic_init_invoc_var(nir_builder *b,
       {
          nir_def *iter_base = nir_iadd(b, subgroup_base, off);
          for (unsigned u = 0; u < 4U; ++u) {
-            nir_def *idx = u ? nir_iadd_imm(b, iter_base, u * 4U) : iter_base;
+            nir_def *idx = u ? nir_iadd_imm(b, iter_base, u * slots) : iter_base;
             nir_deref_instr *elem = nir_build_deref_array(b, base_deref, idx);
             nir_deref_instr *vec4_deref =
                nir_build_deref_cast(b,
@@ -741,7 +747,7 @@ volcanic_init_invoc_var(nir_builder *b,
       }
       nir_pop_if(b, nif);
 
-      nir_store_var(b, idx_var, nir_iadd_imm(b, off, 16U), 1);
+      nir_store_var(b, idx_var, nir_iadd_imm(b, off, 4 * slots), 1);
    }
    nir_pop_loop(b, init_loop);
 
@@ -1707,6 +1713,79 @@ def_only_used_on_lane0(const nir_shader *shader,
    return true;
 }
 
+static bool
+is_int64_reduction(const nir_intrinsic_instr *intr)
+{
+   return intr->src[0].ssa->bit_size == 64 &&
+          !reduction_op_is_float(nir_intrinsic_reduction_op(intr));
+}
+
+/* A 64-bit integer is one reduction operand, not two independent reductions.
+ * Keep the shared slots and loop phi as word pairs, and let nir_lower_int64
+ * handle carries, cross products and signed comparisons on the packed ALU op.
+ */
+static nir_def *
+volcanic_reduce_int64(nir_builder *b,
+                      nir_intrinsic_instr *intr,
+                      nir_def *value,
+                      unsigned cluster_size,
+                      struct subgroup_state *state)
+{
+   const glsl_type *pair = glsl_vector_type(GLSL_TYPE_UINT, 2);
+   if (!state->per_invoc_pair_var) {
+      unsigned count = ALIGN_POT(subgroup_num_invocations(b->shader, state),
+                                 state->subgroup_size);
+      state->per_invoc_pair_var =
+         nir_variable_create(b->shader, nir_var_mem_shared,
+                             glsl_array_type(pair, count, 0), "per_invoc_pair");
+   }
+
+   nir_op op = nir_intrinsic_reduction_op(intr);
+   nir_def *identity = nir_unpack_64_2x32(b, reduction_op_init_val(op, b, 64));
+   nir_def *lane = subgroup_invocation_id(b, state);
+   nir_def *base = nir_imul_imm(b, subgroup_id_val(b, state), state->subgroup_size);
+   nir_variable *var = state->per_invoc_pair_var;
+   /* Uniformity also requires a whole number of subgroups. Seed holes in
+    * divergent and partial subgroups before publishing the active pairs.
+    */
+   if (!block_is_subgroup_uniform(b->shader, intr->instr.block, state)) {
+      nir_def *elected = nir_ieq(b, lane, nir_first_invocation(b));
+      volcanic_init_invoc_var(b, var, base, identity, elected, state);
+   }
+
+   nir_deref_instr *array = nir_build_deref_var(b, var);
+   nir_deref_instr *dst = nir_build_deref_array(b, array, nir_iadd(b, base, lane));
+   nir_store_deref(b, dst, nir_unpack_64_2x32(b, value), 3);
+   volcanic_subgroup_barrier(b);
+
+   nir_def *start = nir_iadd(b, base, nir_iand_imm(b, lane, ~(cluster_size - 1)));
+   nir_def *count = nir_imm_int(b, cluster_size);
+   if (intr->intrinsic == nir_intrinsic_inclusive_scan)
+      count = nir_iadd_imm(b, lane, 1);
+   else if (intr->intrinsic == nir_intrinsic_exclusive_scan)
+      count = lane;
+
+   nir_variable *idx = nir_local_variable_create(b->impl, glsl_uint_type(), "idx");
+   nir_variable *acc = nir_local_variable_create(b->impl, pair, "acc");
+   nir_store_var(b, idx, nir_imm_int(b, 0), 1);
+   nir_store_var(b, acc, identity, 3);
+   nir_loop *loop = nir_push_loop(b);
+   loop->control = nir_loop_control_dont_unroll;
+   {
+      nir_def *i = nir_load_var(b, idx);
+      nir_break_if(b, nir_uge(b, i, count));
+      nir_deref_instr *src = nir_build_deref_array(b, array, nir_iadd(b, start, i));
+      nir_def *lhs = nir_pack_64_2x32(b, nir_load_var(b, acc));
+      nir_def *rhs = nir_pack_64_2x32(b, nir_load_deref(b, src));
+      nir_def *result = do_reduction_op(b, op, lhs, rhs);
+      nir_store_var(b, acc, nir_unpack_64_2x32(b, result), 3);
+      nir_store_var(b, idx, nir_iadd_imm(b, i, 1), 1);
+   }
+   nir_pop_loop(b, loop);
+   volcanic_subgroup_barrier(b);
+   return nir_pack_64_2x32(b, nir_load_var(b, acc));
+}
+
 static nir_def *
 lower_reduction_volcanic_scalar(nir_builder *b,
                                 nir_intrinsic_instr *intr,
@@ -1724,6 +1803,9 @@ lower_reduction_volcanic_scalar(nir_builder *b,
 
    if (intr->intrinsic == nir_intrinsic_reduce && cluster_size == 1U)
       return value;
+
+   if (is_int64_reduction(intr))
+      return volcanic_reduce_int64(b, intr, value, cluster_size, state);
 
    nir_def *init_val = NULL;
    nir_def *stored_val =
@@ -2002,7 +2084,7 @@ lower_reduction(nir_builder *b,
       if (!read_mask)
          read_mask = (nir_component_mask_t)BITFIELD_MASK(value->num_components);
 
-      if (intr->intrinsic == nir_intrinsic_reduce &&
+      if (intr->intrinsic == nir_intrinsic_reduce && !is_int64_reduction(intr) &&
           (cs == 0U || cs >= state->subgroup_size)) {
          unsigned live = util_bitcount(read_mask);
          if (live == 1U) {
