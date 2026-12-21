@@ -241,12 +241,23 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
 
    if (ia) {
       unsigned ia_idx = var->data.index;
-      bool onchip = data->fs.ia_formats[ia_idx] != PIPE_FORMAT_NONE;
+      nir_scalar elem_scalar = nir_scalar_resolved(elem, 0);
+      bool onchip = false;
+      if (ia_idx != (unsigned)NIR_VARIABLE_NO_INDEX &&
+          nir_scalar_is_const(elem_scalar)) {
+         uint64_t elem_idx = nir_scalar_as_uint(elem_scalar);
+         if (elem_idx < ARRAY_SIZE(data->fs.ia_formats) &&
+             ia_idx < ARRAY_SIZE(data->fs.ia_formats) - elem_idx) {
+            ia_idx += (unsigned)elem_idx;
+            onchip = data->fs.ia_formats[ia_idx] != PIPE_FORMAT_NONE;
 
-      bool is_stencil = data->fs.ia_has_stencil & BITFIELD_BIT(ia_idx);
-      is_stencil &= glsl_get_sampler_result_type(glsl_without_array_or_matrix(
-                       var->type)) != GLSL_TYPE_FLOAT;
-      onchip &= !is_stencil;
+            bool is_stencil = data->fs.ia_has_stencil & BITFIELD_BIT(ia_idx);
+            is_stencil &= glsl_get_sampler_result_type(
+                             glsl_without_array_or_matrix(var->type)) !=
+                          GLSL_TYPE_FLOAT;
+            onchip &= !is_stencil;
+         }
+      }
 
       if (onchip) {
          nir_def *index = nir_vec4(b,

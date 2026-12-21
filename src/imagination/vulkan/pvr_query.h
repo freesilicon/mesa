@@ -84,12 +84,25 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_query_pool,
                                VkQueryPool,
                                VK_OBJECT_TYPE_QUERY_POOL)
 
+VkResult pvr_query_get_results(struct pvr_device *device,
+                               struct pvr_query_pool *pool,
+                               uint32_t query_idx,
+                               bool wait,
+                               uint64_t values_out[2],
+                               uint32_t *value_count_out,
+                               bool *available_out);
+
 VkResult pvr_query_get_single_result(struct pvr_device *device,
                                      struct pvr_query_pool *pool,
                                      uint32_t query_idx,
                                      bool wait,
                                      uint64_t *value_out,
                                      bool *available_out);
+
+void pvr_query_pool_write_xfb_result(struct pvr_query_pool *pool,
+                                     uint32_t query_idx,
+                                     uint64_t prims_written,
+                                     uint64_t prims_needed);
 
 void pvr_query_pool_defer_volcanic_ts(struct pvr_device *device,
                                       struct pvr_query_pool *pool,
