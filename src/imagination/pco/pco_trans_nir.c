@@ -627,12 +627,14 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
    }
 
    case INTERP_MODE_FLAT: {
-      pco_ref coeff_c =
-         pco_ref_hwreg(coeffs_index + ROGUE_USC_COEFFICIENT_SET_C,
-                       PCO_REG_CLASS_COEFF);
-
+      /* Volcanic DOUTI.PRIMITIVEID writes A, not the flat varying's C. */
+      const unsigned coeff = location == VARYING_SLOT_PRIMITIVE_ID &&
+                             fs_data->uses.generated_prim_id
+                                ? ROGUE_USC_COEFFICIENT_SET_A
+                                : ROGUE_USC_COEFFICIENT_SET_C;
       assert(chans == 1);
-      return pco_mov(&tctx->b, dest, coeff_c);
+      return pco_mov(&tctx->b, dest,
+                     pco_ref_hwreg(coeffs_index + coeff, PCO_REG_CLASS_COEFF));
    }
 
    case INTERP_MODE_NOPERSPECTIVE:

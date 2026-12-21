@@ -1038,6 +1038,12 @@ void pvr_volcanic_emit_vertex_pds_vbo_multi(
    prog_out->temps_used = 2U;
 }
 
+static uint64_t pvr_volcanic_pack_prim_id_douti(uint32_t dest_cf)
+{
+   /* PrimitiveId bypasses the TSP vertex offsets. */
+   return pvr_volcanic_pack_douti_qw(dest_cf, 0, 1, false, 0) | BITFIELD_BIT(26);
+}
+
 void pvr_volcanic_emit_coeff_pds(
    const struct pvr_volcanic_coeff_pds_info *info,
    struct pvr_volcanic_compute_pds_prog *prog_out)
@@ -1054,6 +1060,9 @@ void pvr_volcanic_emit_coeff_pds(
                        (info->bias_z ? BITFIELD_BIT(27) : 0U);
    if (info->emit_w)
       qws[num_qws++] = pvr_volcanic_pack_douti_qw(dest_cf++, 0, 1, false, gouraud);
+
+   if (info->emit_prim_id)
+      qws[num_qws++] = pvr_volcanic_pack_prim_id_douti(dest_cf++);
 
    unsigned src = 1 + info->emit_z; /* PPP always includes RHW. */
    const unsigned spans[] = { info->smooth, info->flat, info->npc };
@@ -1096,6 +1105,9 @@ void pvr_volcanic_emit_coeff_pds_mapped(
       qws[num_qws++] = pvr_volcanic_pack_douti_qw(dest_cf++, 1U, 1U, false, gouraud);
    if (info->emit_w)
       qws[num_qws++] = pvr_volcanic_pack_douti_qw(dest_cf++, 0U, 1U, false, gouraud);
+
+   if (info->emit_prim_id)
+      qws[num_qws++] = pvr_volcanic_pack_prim_id_douti(dest_cf);
 
    for (uint32_t i = 0U; i < info->entry_count; i++) {
       const struct pvr_volcanic_coeff_map_entry *e = &info->entries[i];
@@ -1513,7 +1525,7 @@ uint32_t pvr_volcanic_pack_dce_draw(
       d0.patch_count_m1 = info->patch_count_m1;
       d0.tess_enable = info->tess_enable;
       d0.gs_enable = info->gs_enable;
-      d0.aux_geom_flag = info->aux_geom_flag;
+      d0.generate_prim_id = info->generate_prim_id;
       d0.degen_cull_enable = info->degen_cull_enable;
       d0.indirect_count_present = info->indirect_count_present;
       d0.multi_draw_present = info->multi_draw_present;
