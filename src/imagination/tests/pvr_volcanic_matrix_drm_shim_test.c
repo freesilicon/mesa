@@ -3823,14 +3823,15 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
    assert(shmem_pool_count >= 1U);
    assert(pvr_dev->compute_shmem_idle_count <= 16U);
 
-   /* Steady-state quiescent check: run 2 identical allocate->tess+compute->free
-    * cycles; cycle 0 warms suballocators/pools, cycle 1 must have zero delta.
+   /* Steady-state quiescent check: run allocate->tess+compute->free cycles.
+    * Cycles 0-1 warm suballocators and the 2-slab suballoc_pds cache ping-pong;
+    * cycle 2 must have zero delta across BOs, maps, FDs, and VMA heaps.
     */
    p_vkFreeCommandBuffers(device, pool, 1U, &cmd);
    cmd = VK_NULL_HANDLE;
    struct quiescent_snapshot base = { 0 };
-   for (unsigned cycle = 0U; cycle < 2U; ++cycle) {
-      if (cycle == 1U)
+   for (unsigned cycle = 0U; cycle < 3U; ++cycle) {
+      if (cycle == 2U)
          base = take_snapshot(pvr_dev);
       assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
