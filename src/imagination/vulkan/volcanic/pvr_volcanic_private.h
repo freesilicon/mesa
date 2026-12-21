@@ -1457,8 +1457,12 @@ struct pvr_volcanic_bo_cpu_view {
    uint64_t dev_addr;
    uint64_t size;
    void *data;
+   bool read;
    bool write;
 };
+
+void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
+                                const struct pvr_winsys_vma *vma);
 
 VkResult pvr_volcanic_bo_cpu_view_map(struct pvr_device *device,
                                       struct pvr_queue *queue_opt,

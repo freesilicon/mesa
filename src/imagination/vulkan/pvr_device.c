@@ -235,6 +235,7 @@ VkResult pvr_AllocateMemory(VkDevice _device,
                             VkDeviceMemory *pMem)
 {
    const VkImportMemoryFdInfoKHR *fd_info = NULL;
+   const VkExportMemoryAllocateInfo *export_info = NULL;
    VK_FROM_HANDLE(pvr_device, device, _device);
    enum pvr_winsys_bo_type type = PVR_WINSYS_BO_TYPE_GPU;
    struct pvr_device_memory *mem;
@@ -309,6 +310,7 @@ VkResult pvr_AllocateMemory(VkDevice _device,
          break;
 #endif
       case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
+         export_info = ext;
          break;
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
          /* We don't have particular optimizations associated with memory
@@ -366,6 +368,11 @@ VkResult pvr_AllocateMemory(VkDevice _device,
       if ((mem_type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
           (device->ws->is_volcanic && device->volcanic.cpu_transfer))
          ws_flags |= PVR_WINSYS_BO_FLAG_CPU_ACCESS;
+      /* Exportable allocations bypass the GPU SLC so external consumers never
+       * observe stale cache lines even on DEVICE_LOCAL-only memory types.
+       */
+      if (export_info && export_info->handleTypes != 0U)
+         ws_flags |= PVR_WINSYS_BO_FLAG_GPU_UNCACHED;
 
       result = device->ws->ops->buffer_create(device->ws,
                                               pAllocateInfo->allocationSize,
@@ -610,7 +617,7 @@ pvr_sync_mapped_memory_ranges(VkDevice _device,
 
    for (uint32_t i = 0; i < memoryRangeCount; i++) {
       VK_FROM_HANDLE(pvr_device_memory, mem, pMemoryRanges[i].memory);
-      if (!mem || !mem->bo || !mem->bo->is_imported)
+      if (!mem || !mem->bo || !(mem->bo->is_imported || mem->bo->is_exported))
          continue;
       VkResult res = device->ws->ops->buffer_cpu_sync(mem->bo,
                                                       false,

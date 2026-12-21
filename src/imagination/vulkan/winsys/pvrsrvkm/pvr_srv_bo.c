@@ -186,8 +186,12 @@ VkResult pvr_srv_winsys_buffer_create(struct pvr_winsys *ws,
                                       struct pvr_winsys_bo **const bo_out)
 {
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ws);
+   const uint32_t eff_ws_flags =
+      type == PVR_WINSYS_BO_TYPE_DISPLAY
+         ? (ws_flags | PVR_WINSYS_BO_FLAG_GPU_UNCACHED)
+         : ws_flags;
    const uint64_t srv_flags =
-      pvr_srv_get_alloc_flags(srv_ws->abi->is_ddk25_plus, ws_flags);
+      pvr_srv_get_alloc_flags(srv_ws->abi->is_ddk25_plus, eff_ws_flags);
    struct pvr_srv_winsys_bo *srv_bo;
    VkResult result;
 

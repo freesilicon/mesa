@@ -1358,8 +1358,8 @@ static void pvr_volcanic_pack_clear_color(
    VkClearColorValue value,
    uint32_t packed[static PVR_CLEAR_COLOR_ARRAY_SIZE]);
 
-static void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
-                                       const struct pvr_winsys_vma *vma)
+void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
+                                const struct pvr_winsys_vma *vma)
 {
    if (sub && vma && vma->bo && (vma->bo->is_imported || vma->bo->is_exported))
       sub->writes_external_bo = true;
@@ -4971,9 +4971,11 @@ VkResult pvr_volcanic_bo_cpu_view_map(struct pvr_device *device,
                                       bool preserve_existing,
                                       struct pvr_volcanic_bo_cpu_view *view)
 {
+   const bool read = !write || preserve_existing;
    *view = (struct pvr_volcanic_bo_cpu_view){
       .dev_addr = dev_addr,
       .size = size,
+      .read = read,
       .write = write,
    };
 
@@ -4987,7 +4989,7 @@ VkResult pvr_volcanic_bo_cpu_view_map(struct pvr_device *device,
          return result;
 
       if (ops->buffer_cpu_sync) {
-         result = ops->buffer_cpu_sync(bo, true, !write, write);
+         result = ops->buffer_cpu_sync(bo, true, read, write);
          if (result != VK_SUCCESS) {
             ops->buffer_unmap(bo, false);
             return result;
@@ -5036,14 +5038,14 @@ VkResult pvr_volcanic_bo_cpu_view_unmap(struct pvr_device *device,
 {
    if (view->bo) {
       const struct pvr_winsys_ops *ops = view->bo->ws->ops;
-      VkResult sync = VK_SUCCESS;
-      if (ops->buffer_cpu_sync)
-         sync = ops->buffer_cpu_sync(view->bo, false, !view->write, view->write);
-      VkResult result = ops->buffer_unmap(view->bo, false);
 #if defined(__aarch64__)
       if (view->write)
          __asm__ volatile("dsb ish" ::: "memory");
 #endif
+      VkResult sync = VK_SUCCESS;
+      if (ops->buffer_cpu_sync)
+         sync = ops->buffer_cpu_sync(view->bo, false, view->read, view->write);
+      VkResult result = ops->buffer_unmap(view->bo, false);
       view->bo = NULL;
       view->data = NULL;
       return sync != VK_SUCCESS ? sync : result;
