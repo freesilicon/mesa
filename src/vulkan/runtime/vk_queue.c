@@ -672,6 +672,112 @@ vk_queue_submit_final(struct vk_queue *queue,
    return VK_SUCCESS;
 }
 
+static VkResult
+vk_queue_submit_check_waits_pending(struct vk_queue *queue,
+                                    const struct vk_queue_submit *submit)
+{
+   for (uint32_t i = 0; i < submit->wait_count; i++) {
+      /* In emulated timeline mode, only emulated timelines are allowed */
+      if (!vk_sync_type_is_vk_sync_timeline(submit->waits[i].sync->type)) {
+         assert(!(submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE));
+         continue;
+      }
+
+      VkResult result = vk_sync_wait(queue->base.device,
+                                     submit->waits[i].sync,
+                                     submit->waits[i].wait_value,
+                                     VK_SYNC_WAIT_PENDING, 0);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return VK_SUCCESS;
+}
+
+static bool
+vk_queue_submit_can_bypass(struct vk_queue *queue,
+                           const struct vk_queue_submit *candidate,
+                           VkResult *err_out)
+{
+   bool advances_blocked = false;
+   *err_out = VK_SUCCESS;
+
+   list_for_each_entry(struct vk_queue_submit, prev,
+                       &queue->submit.submits, link) {
+      if (prev == candidate)
+         break;
+
+      /* Do not reorder a binary wait ahead of an earlier submit's signal. */
+      for (uint32_t i = 0; i < candidate->wait_count; i++) {
+         const struct vk_sync *wait_sync = candidate->waits[i].sync;
+         if (wait_sync->flags & VK_SYNC_IS_TIMELINE)
+            continue;
+
+         for (uint32_t j = 0; j < prev->signal_count; j++) {
+            if (prev->signals[j].sync == wait_sync)
+               return false;
+         }
+      }
+
+      /* Keep timeline signal values strictly increasing per semaphore. */
+      for (uint32_t i = 0; i < candidate->signal_count; i++) {
+         const struct vk_sync_signal *cs = &candidate->signals[i];
+         if (!vk_sync_type_is_vk_sync_timeline(cs->sync->type))
+            continue;
+
+         for (uint32_t j = 0; j < prev->signal_count; j++) {
+            const struct vk_sync_signal *ps = &prev->signals[j];
+            if (ps->sync == cs->sync && cs->signal_value >= ps->signal_value)
+               return false;
+         }
+      }
+
+      if (advances_blocked)
+         continue;
+
+      /* Only bypass earlier submits if candidate strictly advances an
+       * unsatisfied timeline wait on an earlier submit.
+       */
+      for (uint32_t i = 0; i < candidate->signal_count; i++) {
+         const struct vk_sync_signal *cs = &candidate->signals[i];
+         if (!vk_sync_type_is_vk_sync_timeline(cs->sync->type))
+            continue;
+
+         bool matches_blocked_wait = false;
+         for (uint32_t j = 0; j < prev->wait_count; j++) {
+            const struct vk_sync_wait *pw = &prev->waits[j];
+            if (pw->sync != cs->sync)
+               continue;
+
+            VkResult wait_res = vk_sync_wait(queue->base.device,
+                                             pw->sync, pw->wait_value,
+                                             VK_SYNC_WAIT_PENDING, 0);
+            if (wait_res == VK_TIMEOUT) {
+               matches_blocked_wait = true;
+               break;
+            } else if (wait_res != VK_SUCCESS) {
+               *err_out = wait_res;
+               return false;
+            }
+         }
+         if (!matches_blocked_wait)
+            continue;
+
+         VkResult sig_res = vk_sync_wait(queue->base.device,
+                                         cs->sync, cs->signal_value,
+                                         VK_SYNC_WAIT_PENDING, 0);
+         if (sig_res == VK_TIMEOUT) {
+            advances_blocked = true;
+         } else if (sig_res != VK_SUCCESS) {
+            *err_out = sig_res;
+            return false;
+         }
+      }
+   }
+
+   return advances_blocked;
+}
+
 VkResult
 vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out)
 {
@@ -683,29 +789,45 @@ vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out)
 
    uint32_t submit_count = 0;
    while (!list_is_empty(&queue->submit.submits)) {
-      struct vk_queue_submit *submit =
+      struct vk_queue_submit *submit = NULL;
+      struct vk_queue_submit *head =
          list_first_entry(&queue->submit.submits,
                           struct vk_queue_submit, link);
 
-      for (uint32_t i = 0; i < submit->wait_count; i++) {
-         /* In emulated timeline mode, only emulated timelines are allowed */
-         if (!vk_sync_type_is_vk_sync_timeline(submit->waits[i].sync->type)) {
-            assert(!(submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE));
-            continue;
-         }
+      result = vk_queue_submit_check_waits_pending(queue, head);
+      if (result == VK_SUCCESS) {
+         submit = head;
+      } else if (result == VK_TIMEOUT) {
+         result = VK_SUCCESS;
+         list_for_each_entry(struct vk_queue_submit, candidate,
+                             &queue->submit.submits, link) {
+            if (candidate == head)
+               continue;
 
-         result = vk_sync_wait(queue->base.device,
-                               submit->waits[i].sync,
-                               submit->waits[i].wait_value,
-                               VK_SYNC_WAIT_PENDING, 0);
-         if (result == VK_TIMEOUT) {
-            /* This one's not ready yet */
-            result = VK_SUCCESS;
-            goto done;
-         } else if (result != VK_SUCCESS) {
-            result = vk_queue_set_lost(queue, "Wait for time points failed");
-            goto done;
+            VkResult check_res =
+               vk_queue_submit_check_waits_pending(queue, candidate);
+            if (check_res == VK_TIMEOUT)
+               continue;
+            if (check_res != VK_SUCCESS) {
+               result = vk_queue_set_lost(queue, "Wait for time points failed");
+               goto done;
+            }
+
+            VkResult bypass_err = VK_SUCCESS;
+            if (vk_queue_submit_can_bypass(queue, candidate, &bypass_err)) {
+               submit = candidate;
+               break;
+            }
+            if (bypass_err != VK_SUCCESS) {
+               result = vk_queue_set_lost(queue, "Wait for time points failed");
+               goto done;
+            }
          }
+         if (submit == NULL)
+            goto done;
+      } else {
+         result = vk_queue_set_lost(queue, "Wait for time points failed");
+         goto done;
       }
 
       result = vk_queue_submit_final(queue, submit);
