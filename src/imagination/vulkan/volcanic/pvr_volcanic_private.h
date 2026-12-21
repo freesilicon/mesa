@@ -1113,8 +1113,37 @@ struct pvr_volcanic_sub_cmd {
    float last_db_clamp;
    bool last_vs_sh_valid;
    uint64_t last_vs_sh_qws[3];
+   const struct pvr_volcanic_pipeline *last_vs_sh_pipe;
+   uint64_t last_vs_sh_code;
+   uint64_t last_vs_sh_data;
+   uint32_t last_vs_sh_data_dw;
    bool last_vs_qws_valid;
    uint64_t last_vs_qws[3];
+   const struct pvr_volcanic_pipeline *last_vs_pipe;
+   uint32_t last_vs_vtxins;
+   uint32_t last_vs_vtxouts;
+   uint32_t last_vs_flat_vertex;
+   uint32_t last_vs_pds_data_size;
+   uint32_t last_vs_pds_temp_size;
+   uint64_t last_vs_pds_code_addr;
+   uint64_t last_vs_pds_data_addr;
+   bool last_ppp_cache_valid;
+   bool last_ppp_has_ds;
+   bool last_ppp_has_fs_pds;
+   uint8_t last_ppp_pds_idx;
+   uint32_t last_ppp_delta_hdr;
+   const struct pvr_volcanic_pipeline *last_ppp_pipe;
+   const struct pvr_query_pool *last_ppp_occ_pool;
+   uint32_t last_ppp_occ_query;
+   uint32_t last_ppp_fb_w;
+   uint32_t last_ppp_fb_h;
+   uint32_t last_ppp_gs_viewport;
+   uint64_t last_ppp_fs_pds_blob_off;
+   uint64_t last_ppp_fs_tex_pds_code;
+   uint64_t last_ppp_fs_tex_pds_data;
+   uint32_t last_ppp_fs_tex_pds_dw;
+   uint64_t last_ppp_fs_coeff_off;
+   uint32_t last_ppp_fs_usc_bytes;
 
    /* The kick writes an imported/exported BO (attachment or CDM destination). */
    bool writes_external_bo;
@@ -1571,9 +1600,17 @@ struct pvr_volcanic_cmd_buffer {
     */
    uint32_t push_const_gen_next;
    struct pvr_volcanic_cmd_draw_caches *caches;
+   uint32_t reset_dirty_flags;
    struct pvr_queue *expand_queue;
    bool expand_accepted;
 };
+
+#define PVR_VOLCANIC_RESET_SHARED_LOAD_OFFSETS BITFIELD_BIT(0)
+#define PVR_VOLCANIC_RESET_GFX_LOAD_OFFSETS    BITFIELD_BIT(1)
+#define PVR_VOLCANIC_RESET_VERTEX_BINDINGS    BITFIELD_BIT(2)
+#define PVR_VOLCANIC_RESET_XFB_QUERY           BITFIELD_BIT(3)
+#define PVR_VOLCANIC_RESET_TESS_GRID           BITFIELD_BIT(4)
+#define PVR_VOLCANIC_RESET_COLOR_VIEWS         BITFIELD_BIT(5)
 
 VK_DEFINE_HANDLE_CASTS(pvr_volcanic_cmd_buffer,
                        vk.base,
