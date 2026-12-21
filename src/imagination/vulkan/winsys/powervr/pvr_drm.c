@@ -745,6 +745,7 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .bo_free_unquiesced_host = pvr_drm_winsys_bo_free_unquiesced_host,
    .buffer_get_fd = pvr_drm_winsys_buffer_get_fd,
    .buffer_cpu_sync = pvr_drm_winsys_buffer_cpu_sync,
+   .buffer_import_sync_file = pvr_drm_winsys_buffer_import_sync_file,
    .buffer_map = pvr_drm_winsys_buffer_map,
    .buffer_unmap = pvr_drm_winsys_buffer_unmap,
    .heap_alloc = pvr_drm_winsys_heap_alloc,

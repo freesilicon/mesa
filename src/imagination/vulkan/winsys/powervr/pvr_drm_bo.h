@@ -76,6 +76,9 @@ VkResult pvr_drm_winsys_buffer_cpu_sync(struct pvr_winsys_bo *bo,
                                         bool start,
                                         bool read,
                                         bool write);
+bool pvr_drm_winsys_buffer_import_sync_file(struct pvr_winsys_bo *bo,
+                                            int sync_fd,
+                                            bool write);
 VkResult pvr_drm_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr);
 VkResult pvr_drm_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve);
 

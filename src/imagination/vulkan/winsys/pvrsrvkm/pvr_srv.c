@@ -1071,6 +1071,7 @@ PER_ARCH_FUNCS(volcanic);
       .bo_free_unquiesced_host = pvr_srv_winsys_bo_free_unquiesced_host,      \
       .buffer_get_fd = pvr_srv_winsys_buffer_get_fd,                          \
       .buffer_cpu_sync = pvr_srv_winsys_buffer_cpu_sync,                      \
+      .buffer_import_sync_file = pvr_srv_winsys_buffer_import_sync_file,      \
       .buffer_map = pvr_srv_winsys_buffer_map,                                \
       .buffer_unmap = pvr_srv_winsys_buffer_unmap,                            \
       .heap_alloc = pvr_srv_winsys_heap_alloc,                                \
