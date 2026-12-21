@@ -1450,6 +1450,8 @@ shader_has_global_shmem(const pco_shader *shader)
       return shader->data.cs.global_shmem && shader->data.cs.shmem.count > 0U;
    if (shader->stage == MESA_SHADER_FRAGMENT)
       return shader->data.fs.global_shmem && shader->data.fs.shmem.count > 0U;
+   if (shader->stage == MESA_SHADER_VERTEX)
+      return shader->data.vs.global_shmem && shader->data.vs.shmem.count > 0U;
    return false;
 }
 
@@ -1458,6 +1460,8 @@ shader_global_shmem_range(const pco_shader *shader)
 {
    if (shader->stage == MESA_SHADER_COMPUTE)
       return shader->data.cs.shmem;
+   if (shader->stage == MESA_SHADER_VERTEX)
+      return shader->data.vs.shmem;
    assert(shader->stage == MESA_SHADER_FRAGMENT);
    return shader->data.fs.shmem;
 }

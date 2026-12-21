@@ -1072,7 +1072,7 @@ static bool lower_shared_io_to_global(nir_builder *b,
    switch (intr->intrinsic) {
    case nir_intrinsic_load_shared: {
       enum gl_access_qualifier access =
-         (b->shader->info.stage == MESA_SHADER_FRAGMENT) ? ACCESS_COHERENT : 0;
+         (b->shader->info.stage != MESA_SHADER_COMPUTE) ? ACCESS_COHERENT : 0;
       nir_def *repl =
          nir_load_global_2x32(b,
                               intr->def.num_components,
@@ -1151,6 +1151,9 @@ bool pco_nir_lower_shared_io_to_global(nir_shader *shader,
       .shared_bytes = (data && shader->info.stage == MESA_SHADER_FRAGMENT &&
                        data->fs.global_shmem_size)
                          ? data->fs.global_shmem_size
+                         : (data && shader->info.stage == MESA_SHADER_VERTEX &&
+                            data->vs.global_shmem_size)
+                         ? data->vs.global_shmem_size
                          : (data && shader->info.stage == MESA_SHADER_COMPUTE &&
                             data->cs.global_shmem_size)
                          ? data->cs.global_shmem_size

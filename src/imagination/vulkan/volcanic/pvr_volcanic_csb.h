@@ -825,12 +825,14 @@ pvr_volcanic_compute_wg_mode(uint32_t cdm_csf,
 {
    /* Volcanic CDM requires KERNEL0.wg_mode=1 (BIT(20)) for 128-invocation
     * workgroups, multi-slot workgroups that are exact multiples of 128, and
-    * any workgroup using barriers (even when wg_invocations < 128). On CSF4
-    * global_shmem shaders, keep wg_mode=1 so short workgroups (< 128) occupy
-    * one slot each instead of sharing a USC slot ID (SR[11]).
+    * any workgroup using barriers (even when wg_invocations < 128). Keep
+    * wg_mode=1 for short (< 128) global_shmem workgroups on CSF4 and CSF5+ so
+    * each workgroup gets its own USC slot/local_addr_inst and SR[INST_NUM]
+    * stays workgroup-local for subgroup scratch and SETL/SAVL election.
     */
    return ((wg_invocations >= 128U && (wg_invocations % 128U) == 0U) ||
            uses_barriers ||
+           (global_shmem && wg_invocations < 128U) ||
            (cdm_csf < 5U && shared_size > 0U))
              ? 1U
              : 0U;

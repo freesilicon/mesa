@@ -90,6 +90,11 @@ typedef struct _pco_vs_data {
    unsigned vtxouts; /** How many vertex outputs are written to. */
 
    bool gpl_prolog; /** Emit stores to VTXIN registers instead of UVSW. */
+
+   /* Per-slot global subgroup scratch BO (only when VS uses cross-lane ops). */
+   pco_range shmem;
+   bool global_shmem;
+   uint32_t global_shmem_size;
 } pco_vs_data;
 
 enum pco_front_face_op {

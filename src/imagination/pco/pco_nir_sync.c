@@ -275,7 +275,8 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                       info->workgroup_size[2];
 
    const bool single_slot =
-      (info->stage == MESA_SHADER_FRAGMENT) ||
+      (info->stage == MESA_SHADER_FRAGMENT ||
+       info->stage == MESA_SHADER_VERTEX) ||
       (wg_size <= ctx->max_instances &&
        (!ctx->is_volcanic || (wg_size && !info->workgroup_size_variable)));
    if (single_slot || exec_scope == SCOPE_NONE ||
@@ -288,7 +289,8 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        */
       if (ctx->is_volcanic &&
           (info->stage == MESA_SHADER_COMPUTE ||
-           info->stage == MESA_SHADER_FRAGMENT) &&
+           info->stage == MESA_SHADER_FRAGMENT ||
+           info->stage == MESA_SHADER_VERTEX) &&
           (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared) &&
           (single_slot || !volcanic_atomic_barrier_is_redundant(intr)))
          return false;
@@ -4542,11 +4544,17 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
       break;
 
    case nir_intrinsic_load_subgroup_invocation:
-      new_def = (state->is_volcanic &&
-                 state->subgroup_size < state->hw_subgroup_size)
-                   ? nir_iand_imm(b, nir_load_instance_num_pco(b),
-                                  state->subgroup_size - 1U)
-                   : nir_load_instance_num_pco(b);
+      if (state->is_volcanic && info->stage == MESA_SHADER_COMPUTE &&
+          !info->workgroup_size_variable &&
+          subgroup_num_invocations(b->shader, state) < state->hw_subgroup_size) {
+         new_def = subgroup_invocation_id(b, state);
+      } else {
+         new_def = (state->is_volcanic &&
+                    state->subgroup_size < state->hw_subgroup_size)
+                      ? nir_iand_imm(b, nir_load_instance_num_pco(b),
+                                     state->subgroup_size - 1U)
+                      : nir_load_instance_num_pco(b);
+      }
       break;
 
    case nir_intrinsic_first_invocation:
