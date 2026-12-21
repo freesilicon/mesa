@@ -11109,7 +11109,7 @@ upload_vbo:
       assert(q == total_qws);
 
       sub_cmd->draw_count++;
-      if (pipe && pipe->graphics.fs_writes_memory)
+      if (pipe && (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory))
          sub_cmd->has_mem_write = true;
    } else {
       cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);
@@ -13272,6 +13272,7 @@ pvr_volcanic_try_hw_non_indexed_indirect(struct pvr_volcanic_cmd_buffer *cmd,
        cmd->xfb.active || !pipe || pipe->graphics.is_tess ||
        pipe->graphics.has_gs || pipe->graphics.has_xfb ||
        pipe->graphics.split_instances ||
+       pipe->graphics.has_zero_divisor_instance ||
        pipe->graphics.vertex_pds_info.has_base_vertex ||
        pipe->graphics.vertex_pds_info.has_base_instance ||
        pipe->graphics.vertex_pds_info.has_draw_id)
@@ -13283,26 +13284,35 @@ pvr_volcanic_try_hw_non_indexed_indirect(struct pvr_volcanic_cmd_buffer *cmd,
 
    const uint32_t eff_stride =
       count > 1U ? stride : sizeof(VkDrawIndirectCommand);
-   if (count > 1U &&
-       ((eff_stride & 3U) != 0U || (eff_stride >> 2) >= (1U << 30)))
+   if (eff_stride < sizeof(VkDrawIndirectCommand) ||
+       (eff_stride & 3U) != 0U ||
+       (count > 1U && (eff_stride >> 2) >= (1U << 30)))
+      return false;
+
+   const uint64_t src_span =
+      (uint64_t)(count - 1U) * eff_stride +
+      sizeof(VkDrawIndirectCommand);
+   if (src_span > buf->vk.size - offset)
       return false;
 
    pvr_dev_addr_t count_addr = PVR_DEV_ADDR(0U);
    if (has_count_buffer) {
       if (!cnt_buf || !cnt_buf->vma || !cnt_buf->vma->bo ||
-          (cnt_offset & 3ULL) != 0ULL || cnt_offset > cnt_buf->vk.size)
+          (cnt_offset & 3ULL) != 0ULL || cnt_offset > cnt_buf->vk.size ||
+          sizeof(uint32_t) > cnt_buf->vk.size - cnt_offset)
          return false;
       count_addr = PVR_DEV_ADDR_OFFSET(cnt_buf->vma->dev_addr, cnt_offset);
    }
 
-   /* Preserve strict draw order if this pass already holds deferred draws or
-    * transform-feedback writes.
+   /* Preserve strict draw order and avoid reading an indirect buffer that may
+    * have been produced by a barrier or shader write inside this render pass.
     */
    if (cmd->current_sub_cmd &&
        cmd->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
       for (const struct pvr_volcanic_sub_cmd *s = cmd->current_sub_cmd; s;
            s = s->next_view) {
-         if (s->indirect_draws.size || s->has_xfb_writes)
+         if (s->indirect_draws.size || s->has_xfb_writes ||
+             s->uses_barrier || s->has_storage_image_write || s->has_mem_write)
             return false;
       }
    }
@@ -13311,7 +13321,8 @@ pvr_volcanic_try_hw_non_indexed_indirect(struct pvr_volcanic_cmd_buffer *cmd,
    if (!first_sub)
       return true;
    for (const struct pvr_volcanic_sub_cmd *s = first_sub; s; s = s->next_view) {
-      if (s->indirect_draws.size || s->has_xfb_writes)
+      if (s->indirect_draws.size || s->has_xfb_writes ||
+          s->uses_barrier || s->has_storage_image_write || s->has_mem_write)
          return false;
    }
 
@@ -13350,6 +13361,7 @@ pvr_volcanic_try_hw_indexed_indirect(struct pvr_volcanic_cmd_buffer *cmd,
        cmd->xfb.active || !pipe || pipe->graphics.is_tess ||
        pipe->graphics.has_gs || pipe->graphics.has_xfb ||
        pipe->graphics.split_instances ||
+       pipe->graphics.has_zero_divisor_instance ||
        pipe->graphics.vertex_pds_info.has_base_vertex ||
        pipe->graphics.vertex_pds_info.has_base_instance ||
        pipe->graphics.vertex_pds_info.has_draw_id ||

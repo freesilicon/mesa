@@ -206,6 +206,7 @@ struct pvr_volcanic_pipeline {
          bool dynamic_stride;
          BITSET_DECLARE(dynamic_states, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
          bool split_instances;
+         bool has_zero_divisor_instance;
          bool has_xfb;
          uint8_t xfb_buffers_written;
          uint32_t xfb_strides[PVR_XFB_MAX_BUFFERS];
@@ -301,6 +302,7 @@ struct pvr_volcanic_pipeline {
          bool fs_uses_depth_feedback;
          bool fs_uses_discard;
          bool fs_writes_memory;
+         bool vs_writes_memory;
          uint8_t fs_color_write_mask;
 
          /* Per-set FS shared-register descriptor ranges (from

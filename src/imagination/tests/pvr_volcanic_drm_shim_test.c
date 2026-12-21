@@ -68,7 +68,7 @@ test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
          uint32_t w0 = 0U, w1 = 0U;
          memcpy(&w0, blob + off, sizeof(w0));
          memcpy(&w1, blob + off + 4U, sizeof(w1));
-         if (w0 == magic && w1 == 31U) {
+         if (w0 == magic && w1 == 32U) {
             out_entries[n++] = (struct test_cache_entry){
                .data_size_off = data_sz_off,
                .data_off = off,
@@ -19274,6 +19274,116 @@ static int run_hw_non_indexed_indirect_child(void)
    p_vkCmdEndRendering(cb);
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
+   /* divisor == 0 on instance binding keeps direct draws unsplit but forces
+    * HW non-indexed indirect to fall back. */
+   const VkVertexInputBindingDivisorDescription div0_desc = {
+      .binding = 1U,
+      .divisor = 0U,
+   };
+   const VkPipelineVertexInputDivisorStateCreateInfo div0_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO,
+      .vertexBindingDivisorCount = 1U,
+      .pVertexBindingDivisors = &div0_desc,
+   };
+   VkPipelineVertexInputStateCreateInfo vi_div0 = vi_vbo;
+   vi_div0.pNext = &div0_info;
+   VkPipeline pipe_div0 = VK_NULL_HANDLE;
+   stages[0].module = vs_vi_mod;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &prci,
+      .stageCount = 2U, .pStages = stages, .pVertexInputState = &vi_div0,
+      .pInputAssemblyState = &ia_tri, .pViewportState = &vp_st,
+      .pRasterizationState = &rs_st, .pMultisampleState = &ms_st,
+      .pColorBlendState = &cb_st, .pDynamicState = &dy_st, .layout = layout,
+   }, NULL, &pipe_div0) == VK_SUCCESS);
+   const struct pvr_volcanic_pipeline *dp_div0 = pvr_volcanic_pipeline_from_handle(pipe_div0);
+   assert(dp_div0->graphics.has_zero_divisor_instance &&
+          !dp_div0->graphics.split_instances);
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_div0);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+   p_vkCmdBindVertexBuffers(cb, 0U, 2U, vbs, voffs);
+   p_vkCmdDrawIndirect(cb, buf, 16U, 1U, 0U);
+   assert(drv->current_sub_cmd && drv->current_sub_cmd->indirect_draws.size > 0U);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   p_vkDestroyPipeline(device, pipe_div0, NULL);
+
+   /* Non-indexed HW indirect guards: short stride, OOB src_span, OOB cnt_buf,
+    * uses_barrier, has_storage_image_write, has_mem_write, vs_writes_memory. */
+   const struct {
+      VkDeviceSize off;
+      VkDeviceSize cnt_off;
+      uint32_t cnt;
+      uint32_t stride;
+      bool has_cnt;
+   } ni_oob_cases[] = {
+      { 0U, 0U, 2U, 12U, false },      /* short stride */
+      { 1000U, 0U, 2U, 16U, false },   /* OOB src_span */
+      { 16U, 1024U, 1U, 0U, true },    /* OOB cnt_buf */
+   };
+   for (size_t i = 0U; i < ARRAY_SIZE(ni_oob_cases); i++) {
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &ri);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+      if (ni_oob_cases[i].has_cnt) {
+         p_vkCmdDrawIndirectCount(cb, buf, ni_oob_cases[i].off,
+                                  buf, ni_oob_cases[i].cnt_off,
+                                  ni_oob_cases[i].cnt, ni_oob_cases[i].stride);
+      } else {
+         p_vkCmdDrawIndirect(cb, buf, ni_oob_cases[i].off,
+                             ni_oob_cases[i].cnt, ni_oob_cases[i].stride);
+      }
+      assert(drv->current_sub_cmd && drv->current_sub_cmd->indirect_draws.size > 0U);
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   }
+
+   for (int g = 0; g < 3; g++) {
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &ri);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+      sub = drv->current_sub_cmd;
+      assert(sub);
+      if (g == 0)
+         sub->uses_barrier = true;
+      else if (g == 1)
+         sub->has_storage_image_write = true;
+      else
+         sub->has_mem_write = true;
+      p_vkCmdDrawIndirect(cb, buf, 16U, 1U, 0U);
+      assert(sub->indirect_draws.size > 0U);
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   }
+
+   /* VS memory write sets sub_cmd->has_mem_write and blocks subsequent HW indirect. */
+   struct pvr_volcanic_pipeline *dp_mut = pvr_volcanic_pipeline_from_handle(pipe);
+   dp_mut->graphics.vs_writes_memory = true;
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   sub = drv->current_sub_cmd;
+   assert(sub && sub->has_mem_write);
+   p_vkCmdDrawIndirect(cb, buf, 16U, 1U, 0U);
+   assert(sub->indirect_draws.size > 0U);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   dp_mut->graphics.vs_writes_memory = false;
+
    p_vkDestroyPipeline(device, pipe_bi, NULL);
    p_vkDestroyPipeline(device, pipe_bv, NULL);
    p_vkDestroyPipeline(device, pipe_vi, NULL);
@@ -19755,6 +19865,22 @@ static int run_hw_indexed_indirect_child(void)
    p_vkCmdDrawIndexedIndirect(cb, buf, 256U, 1U, 20U);
    assert(sub->indirect_draws.size == one_op);
    drv_pipe->graphics.vertex_pds_info.has_base_vertex = false;
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   /* divisor == 0 on instance binding forces HW indexed indirect fallback. */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+   p_vkCmdBindIndexBuffer(cb, buf, 0U, VK_INDEX_TYPE_UINT32);
+   drv_pipe->graphics.has_zero_divisor_instance = true;
+   sub = drv->current_sub_cmd;
+   p_vkCmdDrawIndexedIndirect(cb, buf, 256U, 1U, 20U);
+   assert(sub->indirect_draws.size == one_op);
+   drv_pipe->graphics.has_zero_divisor_instance = false;
    p_vkCmdEndRendering(cb);
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
