@@ -497,29 +497,96 @@ static bool schedule_volcanic_packed_folds(pco_shader *shader)
    return progress;
 }
 
-/* Only cross pure SSA arithmetic and ordinary, direct 2D texture reads.
- * In particular, exclude implicit derivatives, writes, barriers, control
- * flow, predicates and references to mutable registers.
+/* Only cross side-effect-free SSA ops, immutable input/constant reads,
+ * read-only normal-cached loads, and direct or SSA-descriptor texture reads
+ * within a single basic block under the default execution mask. In particular,
+ * exclude writes, atomics, barriers, control flow, discards, predicates, and
+ * references to mutable registers so implicit-derivative quad semantics hold.
  */
 static bool in_sample_window(const pco_instr *instr)
 {
    switch (instr->op) {
-   case PCO_OP_SMP:
-      if (pco_instr_get_lod_mode(instr) != PCO_LOD_MODE_REPLACE ||
-          pco_instr_get_dim(instr) != PCO_DIM_2D ||
-          !pco_instr_get_fcnorm(instr) || pco_instr_get_dref(instr) ||
-          pco_instr_get_array(instr) || pco_instr_get_integer(instr) ||
-          pco_instr_get_sb_mode(instr) != PCO_SB_MODE_NONE ||
-          !pco_ref_is_hwreg(instr->src[1]) || !pco_ref_is_hwreg(instr->src[3]))
+   case PCO_OP_SMP: {
+      const enum pco_lod_mode lod_mode = pco_instr_get_lod_mode(instr);
+      const enum pco_dim dim = pco_instr_get_dim(instr);
+      if ((lod_mode != PCO_LOD_MODE_NORMAL &&
+           lod_mode != PCO_LOD_MODE_BIAS &&
+           lod_mode != PCO_LOD_MODE_REPLACE &&
+           lod_mode != PCO_LOD_MODE_GRADIENTS) ||
+          (dim != PCO_DIM_1D && dim != PCO_DIM_2D && dim != PCO_DIM_3D) ||
+          (lod_mode == PCO_LOD_MODE_REPLACE && pco_instr_get_integer(instr)) ||
+          pco_instr_get_sb_mode(instr) != PCO_SB_MODE_NONE)
+         return false;
+      /* Direct SH descriptors are checked as immutable hwregs below; SSA
+       * (e.g. separate/bindless) descriptors are checked for dependency on
+       * pending samples in schedule_volcanic_samples().
+       */
+      if ((!pco_ref_is_hwreg(instr->src[1]) && !pco_ref_is_ssa(instr->src[1])) ||
+          (!pco_ref_is_hwreg(instr->src[3]) && !pco_ref_is_ssa(instr->src[3])))
+         return false;
+      break;
+   }
+   case PCO_OP_LD:
+   case PCO_OP_LD_BUFFER:
+      if (pco_instr_get_mcu_cache_mode_ld(instr) != PCO_MCU_CACHE_MODE_LD_NORMAL)
          return false;
       break;
    case PCO_OP_COMP:
    case PCO_OP_VEC:
+   case PCO_OP_MOV:
    case PCO_OP_MOVI32:
+   case PCO_OP_MBYP:
+   case PCO_OP_FNEG:
+   case PCO_OP_FABS:
+   case PCO_OP_FFLR:
+   case PCO_OP_FCEIL:
+   case PCO_OP_FSIGN:
+   case PCO_OP_ISIGN:
    case PCO_OP_FADD:
    case PCO_OP_FMUL:
    case PCO_OP_FMAD:
+   case PCO_OP_FRCP:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FSQRT:
+   case PCO_OP_FLOG:
+   case PCO_OP_FLOGCN:
+   case PCO_OP_FEXP:
+   case PCO_OP_FSIN:
+   case PCO_OP_FCOS:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_IMADD32:
    case PCO_OP_SCMP:
+   case PCO_OP_BCMP:
+   case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
+   case PCO_OP_PCK:
+   case PCO_OP_UNPCK:
+   case PCO_OP_PACK_HALF:
+   case PCO_OP_MERGE_HALVES:
+   case PCO_OP_FADD_HALF:
+   case PCO_OP_PACKED_FADD:
+   case PCO_OP_PACKED_FMUL:
+   case PCO_OP_PACKED_FMAD:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_SHIFT:
+   case PCO_OP_CBS:
+   case PCO_OP_FTB:
+   case PCO_OP_REV:
+   case PCO_OP_COPYSIGN:
+   case PCO_OP_IBFE:
+   case PCO_OP_UBFE:
+   case PCO_OP_BFI:
+   case PCO_OP_FDSX:
+   case PCO_OP_FDSXF:
+   case PCO_OP_FDSY:
+   case PCO_OP_FDSYF:
+   case PCO_OP_QUAD_SWAP_X:
+   case PCO_OP_QUAD_SWAP_Y:
+   case PCO_OP_FITR:
+   case PCO_OP_FITRP:
       break;
    default:
       return false;
@@ -537,10 +604,18 @@ static bool in_sample_window(const pco_instr *instr)
       if (pco_ref_is_ssa(*src) || pco_ref_is_imm(*src) ||
           pco_ref_is_null(*src) || pco_ref_is_drc(*src))
          continue;
-      if (!pco_ref_is_hwreg(*src) ||
-          (pco_ref_get_reg_class(*src) != PCO_REG_CLASS_SHARED &&
-           pco_ref_get_reg_class(*src) != PCO_REG_CLASS_VOLCANIC_CONST))
+      if (!pco_ref_is_hwreg(*src))
          return false;
+      switch (pco_ref_get_reg_class(*src)) {
+      case PCO_REG_CLASS_SHARED:
+      case PCO_REG_CLASS_CONST:
+      case PCO_REG_CLASS_VOLCANIC_CONST:
+      case PCO_REG_CLASS_COEFF:
+      case PCO_REG_CLASS_VTXIN:
+         continue;
+      default:
+         return false;
+      }
    }
    return true;
 }
@@ -560,8 +635,9 @@ static bool schedule_volcanic_samples(pco_block *block)
          continue;
       }
 
-      /* Bound both lookahead and register pressure. Five RGBA results
-       * keep at most 20 sample channels live, below the six-read D0 cap.
+      /* Bound both lookahead and register pressure. Cap batches at 3 samples
+       * (at most 12 RGBA channels live) to stay below the ~20-temp occupancy
+       * cliff on Volcanic C-Series while still hiding D0 fetch latency.
        */
       pco_instr *pending[48] = { first };
       unsigned count = 1, samples = 1, end = 1;
@@ -580,7 +656,7 @@ static bool schedule_volcanic_samples(pco_block *block)
                break;
             pending[count++] = next;
             end = count;
-            if (++samples == 5)
+            if (++samples == 3)
                break;
          } else if (dependent) {
             pending[count++] = next;

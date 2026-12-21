@@ -11752,8 +11752,8 @@ static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
       }
       test_check(samples == (taps ? 5 : 2), "async_smp preserves all reads");
       if (taps) {
-         /* RA can reuse an earlier coordinate, requiring an extra WAR drain. */
-         test_check(dependent ? d0_drains == 5 : d0_drains > 0 && d0_drains <= 2,
+         /* Cap=3 batches 5 taps into 3+2; RA may reuse an earlier coordinate. */
+         test_check(dependent ? d0_drains == 5 : d0_drains > 0 && d0_drains <= 3,
                     "async_smp tap drains");
          test_check(!shader->data.common.spilled_temps, "async_smp no spills");
       } else if (!dependent) {
@@ -11763,6 +11763,379 @@ static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
          test_check(d0_drains >= 2U,
                     "dependent 2x SMP must drain D0 before reading tex0 into tex1 UV");
       }
+   }
+
+   ralloc_free(mem_ctx);
+}
+
+static nir_def *build_pbr_tex(nir_builder *b, nir_texop op,
+                              enum glsl_sampler_dim dim, bool is_array,
+                              bool is_shadow, unsigned desc_idx,
+                              nir_def *coord, nir_def *bias_or_lod,
+                              nir_def *ddx, nir_def *ddy, nir_def *dref)
+{
+   unsigned num_srcs = 1;
+   if (bias_or_lod)
+      num_srcs++;
+   if (ddx && ddy)
+      num_srcs += 2;
+   if (dref)
+      num_srcs++;
+
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, num_srcs);
+   tex->op = op;
+   tex->sampler_dim = dim;
+   tex->is_array = is_array;
+   tex->is_shadow = is_shadow;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = coord->num_components;
+   tex->texture_index = tex->sampler_index = pco_pack_desc(0, desc_idx);
+
+   unsigned s = 0;
+   tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   if (bias_or_lod) {
+      tex->src[s++] = nir_tex_src_for_ssa(
+         op == nir_texop_txb ? nir_tex_src_bias : nir_tex_src_lod, bias_or_lod);
+   }
+   if (ddx && ddy) {
+      tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_ddx, ddx);
+      tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_ddy, ddy);
+   }
+   if (dref)
+      tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_comparator, dref);
+
+   nir_def_init(&tex->instr, &tex->def, is_shadow ? 1 : 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
+static void count_volcanic_smp_drains(pco_shader *shader,
+                                      unsigned *samples_out,
+                                      unsigned *d0_drains_out,
+                                      bool *saw_emi_between_smp_out,
+                                      unsigned *drains_before_second_smp_out)
+{
+   const uint32_t *words = pco_shader_binary_data(shader);
+   const unsigned nwords = pco_shader_binary_size(shader) / sizeof(uint32_t);
+   unsigned d0_drains = 0, samples = 0, drains_before_second = 0;
+   bool saw_emi_between = false;
+
+   for (unsigned i = 0, len; i < nwords; i += len) {
+      len = pco_volcanic_packet_len(words + i, nwords - i);
+      test_check(len && len <= nwords - i, "pbr_smp packet length");
+      struct pco_volcanic_smp smp;
+      struct pco_volcanic_ctrl ctrl;
+      enum pco_volcanic_family fam = PCO_VOLCANIC_FAM_CTRL;
+      uint32_t unpacked[4];
+      pco_volcanic_unpack_words(words + i, len, &fam, unpacked, NULL);
+
+      if (pco_volcanic_decode_smp(words + i, len, &smp, NULL)) {
+         test_check(smp.sf == PCO_VOLCANIC_SF_1 && !smp.fence_set,
+                    "pbr_smp issues on D0 without a self-wait");
+         if (samples == 1)
+            drains_before_second = d0_drains;
+         samples++;
+      } else if (pco_volcanic_decode_ctrl(words + i, len, &ctrl, NULL) &&
+                 ctrl.op == PCO_VOLCANIC_CTRL_NOP && (ctrl.fence_set & 1)) {
+         d0_drains++;
+      } else if (fam == PCO_VOLCANIC_FAM_EMI && samples == 1) {
+         saw_emi_between = true;
+      }
+   }
+
+   *samples_out = samples;
+   *d0_drains_out = d0_drains;
+   if (saw_emi_between_smp_out)
+      *saw_emi_between_smp_out = saw_emi_between;
+   if (drains_before_second_smp_out)
+      *drains_before_second_smp_out = drains_before_second;
+}
+
+static void test_volcanic_pbr_smp_schedule(pco_ctx *ctx)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   const nir_lower_blend_channel replace = {
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_ZERO,
+   };
+
+   /* mode 0: 8 independent PBR taps (NORMAL, BIAS, GRADIENTS, array, dref,
+    *         3D/cube) with interleaved ALU/UNPCK/BIT/LOGICAL/SHIFT/FRCP/FRSQ.
+    * mode 1: dependent NORMAL-LOD chain (B UV depends on A).
+    * mode 2: NORMAL-LOD A -> discard_if(A.x < 0.5) -> NORMAL-LOD B.
+    * mode 3: 5 independent NORMAL-LOD taps with separate image+sampler
+    *         descriptors (SSA descriptor regs).
+    */
+   for (unsigned mode = 0; mode < 4; mode++) {
+      const bool separate = (mode == 3);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "volcanic_pbr_smp_fs");
+      b.shader->info.internal = false;
+
+      nir_variable *in_uv = nir_variable_create(b.shader, nir_var_shader_in,
+                                                glsl_vec2_type(), "uv");
+      in_uv->data.location = VARYING_SLOT_VAR0;
+      in_uv->data.interpolation = INTERP_MODE_SMOOTH;
+      nir_variable *in_vec = nir_variable_create(b.shader, nir_var_shader_in,
+                                                 glsl_vec_type(3), "dir");
+      in_vec->data.location = VARYING_SLOT_VAR1;
+      in_vec->data.interpolation = INTERP_MODE_SMOOTH;
+      nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "color");
+      out_c->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *uv = nir_load_var(&b, in_uv);
+      nir_def *dir = nir_load_var(&b, in_vec);
+      nir_def *out = NULL;
+      unsigned expected_samples = 0;
+
+      if (mode == 0) {
+         expected_samples = 8;
+         nir_def *acc = nir_imm_float(&b, 0.0f);
+
+         /* Tap 0: 2D NORMAL albedo + reciprocal math */
+         nir_def *t0 = build_pbr_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                     false, false, 0, uv, NULL, NULL, NULL, NULL);
+         nir_def *l0 = nir_frcp(&b, nir_fadd_imm(&b, nir_channel(&b, t0, 0), 1.0f));
+         acc = nir_fadd(&b, acc, l0);
+
+         /* Tap 1: 2D NORMAL normal map + rsq math */
+         nir_def *uv1 = nir_fadd_imm(&b, uv, 0.11f);
+         nir_def *t1 = build_pbr_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                     false, false, 1, uv1, NULL, NULL, NULL, NULL);
+         nir_def *l1 = nir_frsq(&b, nir_fadd_imm(&b, nir_channel(&b, t1, 1), 1.0f));
+         acc = nir_fadd(&b, acc, l1);
+
+         /* Tap 2: 2D NORMAL roughness/metalness + unpack/bit/logical/shift */
+         nir_def *uv2 = nir_fadd_imm(&b, uv, 0.22f);
+         nir_def *t2 = build_pbr_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                     false, false, 2, uv2, NULL, NULL, NULL, NULL);
+         nir_def *u2 = nir_channel(&b, nir_unpack_half_2x16(&b, nir_f2u32(&b, nir_channel(&b, t2, 0))), 0);
+         nir_def *b2 = nir_u2f32(&b, nir_iand_imm(&b, nir_ishl_imm(&b, nir_f2u32(&b, u2), 1), 0xff));
+         acc = nir_fadd(&b, acc, b2);
+
+         /* Tap 3: 2D BIAS AO */
+         nir_def *uv3 = nir_fadd_imm(&b, uv, 0.33f);
+         nir_def *t3 = build_pbr_tex(&b, nir_texop_txb, GLSL_SAMPLER_DIM_2D,
+                                     false, false, 3, uv3, nir_imm_float(&b, 0.5f),
+                                     NULL, NULL, NULL);
+         acc = nir_fadd(&b, acc, nir_channel(&b, t3, 0));
+
+         /* Tap 4: 2D GRADIENTS detail */
+         nir_def *uv4 = nir_fadd_imm(&b, uv, 0.44f);
+         nir_def *ddx = nir_imm_vec2(&b, 0.01f, 0.0f);
+         nir_def *ddy = nir_imm_vec2(&b, 0.0f, 0.01f);
+         nir_def *t4 = build_pbr_tex(&b, nir_texop_txd, GLSL_SAMPLER_DIM_2D,
+                                     false, false, 4, uv4, NULL, ddx, ddy, NULL);
+         acc = nir_fadd(&b, acc, nir_b2f32(&b, nir_flt_imm(&b, nir_channel(&b, t4, 0), 0.5f)));
+
+         /* Tap 5: 2D array texture (NORMAL) */
+         nir_def *uv5 = nir_vec3(&b, nir_channel(&b, uv, 0), nir_channel(&b, uv, 1),
+                                 nir_imm_float(&b, 1.0f));
+         nir_def *t5 = build_pbr_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                     true, false, 5, uv5, NULL, NULL, NULL, NULL);
+         acc = nir_fadd(&b, acc, nir_channel(&b, t5, 2));
+
+         /* Tap 6: 2D shadow map dref (NORMAL) */
+         nir_def *uv6 = nir_fadd_imm(&b, uv, 0.55f);
+         nir_def *t6 = build_pbr_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                     false, true, 6, uv6, NULL, NULL, NULL,
+                                     nir_imm_float(&b, 0.5f));
+         acc = nir_fadd(&b, acc, t6);
+
+         /* Tap 7: 3D texture (NORMAL) */
+         nir_def *t7 = build_pbr_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_3D,
+                                     false, false, 7, dir, NULL, NULL, NULL, NULL);
+         acc = nir_fadd(&b, acc, nir_channel(&b, t7, 0));
+
+         out = nir_replicate(&b, acc, 4);
+      } else if (mode == 1) {
+         expected_samples = 2;
+         nir_def *t0 = build_pbr_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                     false, false, 0, uv, NULL, NULL, NULL, NULL);
+         nir_def *uv1 = nir_fadd(&b, uv, nir_trim_vector(&b, t0, 2));
+         nir_def *t1 = build_pbr_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                     false, false, 1, uv1, NULL, NULL, NULL, NULL);
+         out = nir_fadd(&b, t0, t1);
+      } else if (mode == 2) {
+         expected_samples = 2;
+         nir_def *t0 = build_pbr_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                     false, false, 0, uv, NULL, NULL, NULL, NULL);
+         nir_discard_if(&b, nir_flt_imm(&b, nir_channel(&b, t0, 0), 0.5f));
+         nir_def *uv1 = nir_fadd_imm(&b, uv, 0.25f);
+         nir_def *t1 = build_pbr_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                     false, false, 1, uv1, NULL, NULL, NULL, NULL);
+         out = nir_fadd(&b, t0, t1);
+      } else {
+         expected_samples = 5;
+         nir_def *acc = nir_imm_float(&b, 0.0f);
+         for (unsigned i = 0; i < 5; i++) {
+            nir_def *coord = nir_fadd_imm(&b, uv, (i + 1) / 256.0f);
+            nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+            tex->op = nir_texop_tex;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->texture_index = pco_pack_desc(0, i);
+            tex->sampler_index = pco_pack_desc(0, 8);
+            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            acc = nir_fadd(&b, acc, nir_channel(&b, &tex->def, 0));
+         }
+         out = nir_replicate(&b, acc, 4);
+      }
+
+      nir_store_var(&b, out_c, out, 0xf);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 1U;
+      data.fs.uses.no_isp_feedback = (mode != 2);
+      data.fs.uses.w = true;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.scalar_blend_const = true;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].rgb = replace;
+      data.fs.blend_opts.rt[0].alpha = replace;
+      data.fs.blend_opts.rt[0].colormask = 0xfU;
+
+      pco_binding_data binds[9];
+      memset(binds, 0, sizeof(binds));
+      for (unsigned i = 0; i < 8; i++) {
+         binds[i].used = true;
+         binds[i].is_img_smp = !separate;
+         if (!separate) {
+            binds[i].range = (pco_range){ .start = i * 12U, .count = 12U, .stride = 12U };
+         } else {
+            binds[i].range = (pco_range){ .start = i * 4U, .count = 4U, .stride = 4U };
+         }
+      }
+      binds[8].used = separate;
+      binds[8].range = (pco_range){ .start = 32U, .count = 4U, .stride = 4U };
+
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = separate ? 9 : 8;
+      data.common.desc_sets[0].bindings = binds;
+
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+      data.fs.varyings[VARYING_SLOT_POS] = (pco_range){ .start = 0U, .count = 3U };
+      data.fs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 3U, .count = 6U };
+      data.fs.varyings[VARYING_SLOT_VAR1] = (pco_range){ .start = 9U, .count = 9U };
+      data.common.coeffs = 18U;
+      data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = separate ? 36U : 96U };
+      data.common.shareds = separate ? 36U : 96U;
+
+      pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, mem_ctx);
+      test_check(shader != NULL, "pbr_smp trans_nir");
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "pbr_smp encode ok");
+
+      unsigned samples = 0, d0_drains = 0, drains_before_second = 0;
+      bool saw_emi_between = false;
+      count_volcanic_smp_drains(shader, &samples, &d0_drains,
+                                &saw_emi_between, &drains_before_second);
+
+      fprintf(stderr,
+              "pbr_smp[mode=%u]: samples=%u d0_drains=%u drains_before_2nd=%u emi_between=%u ctrl_nops=%u spilled=%u temps=%u\n",
+              mode, samples, d0_drains, drains_before_second,
+              saw_emi_between ? 1U : 0U, shader->data.volcanic.ctrl_nops,
+              shader->data.common.spilled_temps, shader->data.common.temps);
+
+      test_check(samples == expected_samples, "pbr_smp preserves all reads");
+      test_check(!shader->data.common.spilled_temps, "pbr_smp no spills");
+
+      if (mode == 0) {
+         /* Cap=3 batches 8 independent PBR taps (NORMAL/BIAS/GRAD/array/dref/3D)
+          * while keeping temps <= 20 to avoid the occupancy cliff (base 7/13/16
+          * -> cap3 5/12/19).
+          */
+         test_check(d0_drains > 0 && d0_drains <= 5 &&
+                       shader->data.volcanic.ctrl_nops <= 12 &&
+                       shader->data.common.temps <= 20,
+                    "pbr_smp batches independent PBR taps within temp budget");
+      } else if (mode == 1) {
+         test_check(d0_drains >= 2 && drains_before_second >= 1,
+                    "pbr_smp dependent chain drains D0 before dependent SMP");
+      } else if (mode == 2) {
+         /* pco_nir uses discard_is_demote so NIR defers ISP feedback past
+          * pure reads; assert clean compilation and verify the direct PCO IR
+          * ALPHAF boundary below.
+          */
+         test_check(d0_drains > 0 && d0_drains <= 2,
+                    "pbr_smp deferred discard compiles cleanly");
+      } else {
+         /* Cap=3 batches 5 SSA separate-descriptor taps (base 4/7/10 -> cap3
+          * 2/3/14).
+          */
+         test_check(d0_drains > 0 && d0_drains <= 2 &&
+                       shader->data.volcanic.ctrl_nops <= 3 &&
+                       shader->data.common.temps <= 20,
+                    "pbr_smp batches SSA separate-descriptor taps within temp budget");
+      }
+   }
+
+   /* Direct PCO IR boundary check: consumer of NORMAL-LOD SMP0 must NOT sink
+    * past an ALPHAF (ISP discard feedback) boundary into SMP1's window.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "volcanic_pbr_alphaf_guard");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *block = pco_block_create(func);
+      block->cf_node.parent = &func->cf_node;
+      list_addtail(&block->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+      pco_ref sh_img = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4);
+      pco_ref sh_smp = pco_ref_hwreg_vec(4, PCO_REG_CLASS_SHARED, 4);
+      pco_ref cf_uv = pco_ref_hwreg_vec(0, PCO_REG_CLASS_COEFF, 2);
+      pco_ref s0 = pco_ref_new_ssa(func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(func, 32, 4);
+      pco_ref use0 = pco_ref_new_ssa32(func);
+
+      pco_smp(&b, s0, pco_ref_drc(PCO_DRC_0), sh_img, cf_uv, sh_smp,
+              pco_ref_null(), pco_ref_imm8(4),
+              .dim = PCO_DIM_2D, .fcnorm = true,
+              .lod_mode = PCO_LOD_MODE_NORMAL, .sb_mode = PCO_SB_MODE_NONE);
+      pco_fadd(&b, use0, pco_ref_chans(s0, 1), pco_fone);
+      pco_alphaf(&b, pco_ref_null(), pco_ref_drc(PCO_DRC_0),
+                 pco_zero, pco_zero, pco_7);
+      pco_smp(&b, s1, pco_ref_drc(PCO_DRC_0), sh_img, cf_uv, sh_smp,
+              pco_ref_null(), pco_ref_imm8(4),
+              .dim = PCO_DIM_2D, .fcnorm = true,
+              .lod_mode = PCO_LOD_MODE_NORMAL, .sb_mode = PCO_SB_MODE_NONE);
+
+      pco_instr *smp0 = pco_first_instr(block);
+      pco_instr *fadd0 = pco_next_instr(smp0);
+      pco_instr *alphaf = pco_next_instr(fadd0);
+      pco_instr *smp1 = pco_next_instr(alphaf);
+      test_check(smp0->op == PCO_OP_SMP && fadd0->op == PCO_OP_FADD &&
+                 alphaf->op == PCO_OP_ALPHAF && smp1->op == PCO_OP_SMP,
+                 "pbr_smp alphaf guard IR setup");
+
+      pco_schedule(shader);
+      /* Verify exact order preserved: SMP0 -> FADD -> WDF -> ALPHAF -> SMP1 */
+      pco_instr *it = pco_first_instr(block);
+      int pos_smp0 = -1, pos_fadd = -1, pos_alphaf = -1, pos_smp1 = -1;
+      for (int idx = 0; it && it->parent_block == block;
+           it = pco_next_instr(it), idx++) {
+         if (it == smp0) pos_smp0 = idx;
+         if (it == fadd0) pos_fadd = idx;
+         if (it == alphaf) pos_alphaf = idx;
+         if (it == smp1) pos_smp1 = idx;
+      }
+      test_check(pos_smp0 >= 0 && pos_smp0 < pos_fadd &&
+                 pos_fadd < pos_alphaf && pos_alphaf < pos_smp1,
+                 "pbr_smp ALPHAF boundary prevents sinking consumer or crossing SMP");
+      ralloc_free(nir.shader);
    }
 
    ralloc_free(mem_ctx);
@@ -15669,6 +16042,7 @@ int main(void)
    test_volcanic_fragment_ubo_loop(volcanic_ctx);
    test_volcanic_graphics_codegen_perf(volcanic_ctx);
    test_volcanic_async_smp_pipelining(volcanic_ctx);
+   test_volcanic_pbr_smp_schedule(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);
