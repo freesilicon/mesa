@@ -459,11 +459,7 @@ static VkResult pvr_volcanic_terminate_compute(struct pvr_csb *csb,
    if (dwords) {
       uint32_t *p = dwords;
       if (emit_usc_drain) {
-         pvr_volcanic_pack_cdm_usc_drain_kernel(
-            PVR_DEV_ADDR(usc_drain->data_offset),
-            PVR_DEV_ADDR(usc_drain->code_offset),
-            DIV_ROUND_UP(usc_drain->data_size, 4U),
-            p);
+         pvr_volcanic_pack_usc_drain(csb->device, p);
          p += 8U;
       }
       if (!already_fenced) {
@@ -3531,7 +3527,9 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    switch (mode) {
    case PVR_VOLCANIC_CDM_FENCE_LEGACY:
       if (prior_dispatch && !sub_cmd->barrier_pending &&
-          device->nop_program.consts) {
+          device->nop_program.consts &&
+          PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
+                                cdm_control_stream_format, 5U) < 5U) {
          /* CSF4 without an intervening VkMemoryBarrier: no MCU cache flush is
           * required between independent dispatches; stall the shared-register
           * reload on prior USC waves directly via SD_TYPE_USC.
