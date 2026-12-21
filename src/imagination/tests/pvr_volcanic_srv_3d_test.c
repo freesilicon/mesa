@@ -1883,6 +1883,117 @@ static void test_tiles_in_flight_and_pixel_merge(void)
    finish_mock_ws(&srv_ws);
 }
 
+static void test_translate_frag_pr_fast_path(void)
+{
+   struct pvr_winsys_rt_dataset_create_info rt_ci = {
+      .width = 640U,
+      .height = 528U,
+      .samples = 1U,
+      .layers = 1U,
+      .rgn_header_size = 256U,
+      .tpc_stride = 256U,
+      .tpc_dev_addr = PVR_DEV_ADDR(0x10200000ULL),
+      .vheap_table_dev_addr = PVR_DEV_ADDR(0x10300000ULL),
+      .rtc_dev_addr = PVR_DEV_ADDR(0x10400000ULL),
+      .rt_datas = {
+         { .rgn_header_dev_addr = PVR_DEV_ADDR(0x10500000ULL) },
+         { .rgn_header_dev_addr = PVR_DEV_ADDR(0x10600000ULL) },
+      },
+   };
+   const uint32_t bvncs[2][4] = {
+      { 70U, 3U, 2448U, 1042U },
+      { 71U, 2U, 2448U, 1212U },
+   };
+   const uint32_t expected_sz[2] = {
+      sizeof(struct pvr_volcanic_fwif_cmd_3d_70),
+      sizeof(struct pvr_volcanic_fwif_cmd_3d_71),
+   };
+
+   for (unsigned i = 0U; i < 2U; i++) {
+      struct pvr_device_info dev;
+      assert(pvr_device_info_init(
+                &dev, PVR_BVNC_PACK(bvncs[i][0], bvncs[i][1],
+                                    bvncs[i][2], bvncs[i][3])) == 0);
+      struct pvr_volcanic_rt_meta meta;
+      pvr_volcanic_srv_init_rt_meta(&rt_ci, &dev, &meta);
+
+      struct pvr_volcanic_kmd_geom_stream_info ginfo = {
+         .vdm_ctrl_stream_base = (2ULL << 48) | 0x11000000ULL,
+         .border_color_table_addr = PVR_DEV_ADDR(0x11100000ULL),
+         .ppp_ctrl = 0x202U,
+         .te_psg = 0x20001U,
+      };
+      struct pvr_volcanic_kmd_frag_stream_info finfo_a = {
+         .border_color_table_addr = PVR_DEV_ADDR(0x11100000ULL),
+         .isp_bgobjdepth = 0x3f800000U,
+         .isp_ctl = pvr_volcanic_pack_cr_isp_ctl(
+            pvr_volcanic_calc_tiles_in_flight(340U, 4U, 1U), 0x7540U),
+         .event_pixel_pds_info = (1U << 9) | 1U,
+      };
+      struct pvr_volcanic_kmd_frag_stream_info finfo_b = finfo_a;
+      finfo_b.isp_bgobjdepth = 0x3f000000U;
+
+      struct pvr_winsys_render_submit_info si = {
+         .rt_data_idx = 0U,
+         .frame_num = 7U,
+         .has_fragment_job = true,
+         .geometry.flags = { .is_first_geometry = true, .is_last_geometry = true },
+      };
+      si.geometry.fw_stream_len = pvr_volcanic_pack_kmd_geom_stream(
+         &dev, &ginfo, si.geometry.fw_stream, sizeof(si.geometry.fw_stream));
+      si.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
+         &dev, &finfo_a, si.fragment.fw_stream, sizeof(si.fragment.fw_stream));
+      si.fragment_pr = si.fragment;
+
+      struct pvr_volcanic_fwif_cmd_ta ta_out;
+      union pvr_volcanic_fwif_cmd_3d pr_out, frag_out;
+      uint32_t sz_out = 0U;
+
+      /* Case 1: identical stream and flags -> byte-identical cmd_3d_pr/cmd_3d. */
+      assert(pvr_volcanic_srv_translate_render_cmds(&dev, &meta, &si, 0ULL,
+                                                    0U, 0U, &ta_out, &pr_out,
+                                                    &frag_out, &sz_out) ==
+             VK_SUCCESS);
+      assert(sz_out == expected_sz[i]);
+      assert(memcmp(&pr_out, &frag_out, sz_out) == 0);
+
+      /* Case 2: identical stream, distinct flags -> flags diverge properly. */
+      si.fragment.flags.get_vis_results = true;
+      si.fragment_pr.flags.get_vis_results = false;
+      assert(pvr_volcanic_srv_translate_render_cmds(&dev, &meta, &si, 0ULL,
+                                                    0U, 0U, &ta_out, &pr_out,
+                                                    &frag_out, &sz_out) ==
+             VK_SUCCESS);
+      if (dev.ident.b == 70U) {
+         assert((pr_out.v70.flags & PVR_VOLCANIC_3DFLAG_GETVISRESULTS) == 0U);
+         assert((frag_out.v70.flags & PVR_VOLCANIC_3DFLAG_GETVISRESULTS) != 0U);
+         assert(pr_out.v70.isp_bgobjdepth == 0x3f800000U);
+         assert(frag_out.v70.isp_bgobjdepth == 0x3f800000U);
+      } else {
+         assert((pr_out.v71.flags & PVR_VOLCANIC_3DFLAG_GETVISRESULTS) == 0U);
+         assert((frag_out.v71.flags & PVR_VOLCANIC_3DFLAG_GETVISRESULTS) != 0U);
+         assert(pr_out.v71.isp_bgobjdepth == 0x3f800000U);
+         assert(frag_out.v71.isp_bgobjdepth == 0x3f800000U);
+      }
+
+      /* Case 3: distinct stream bytes -> fallback parses and fills separately. */
+      si.fragment.flags.get_vis_results = false;
+      si.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
+         &dev, &finfo_b, si.fragment.fw_stream, sizeof(si.fragment.fw_stream));
+      assert(pvr_volcanic_srv_translate_render_cmds(&dev, &meta, &si, 0ULL,
+                                                    0U, 0U, &ta_out, &pr_out,
+                                                    &frag_out, &sz_out) ==
+             VK_SUCCESS);
+      if (dev.ident.b == 70U) {
+         assert(pr_out.v70.isp_bgobjdepth == 0x3f800000U);
+         assert(frag_out.v70.isp_bgobjdepth == 0x3f000000U);
+      } else {
+         assert(pr_out.v71.isp_bgobjdepth == 0x3f800000U);
+         assert(frag_out.v71.isp_bgobjdepth == 0x3f000000U);
+      }
+   }
+}
+
 int main(void)
 {
    test_abi_lookup_and_fail_closed();
@@ -1904,6 +2015,7 @@ int main(void)
                        sizeof(struct pvr_volcanic_fwif_cmd_3d_71),
                        2U);
    test_unquiesced_and_negative_paths();
+   test_translate_frag_pr_fast_path();
 
    printf("pvr_volcanic_srv_3d_test: PASS\n");
    return 0;

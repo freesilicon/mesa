@@ -432,6 +432,7 @@ VkResult pvr_volcanic_border_color_table_init(struct pvr_device *device)
 
    pvr_bo_cpu_unmap(device, table->table);
    device->volcanic_border_table = table;
+   device->volcanic_border_table_addr = table->table->vma->dev_addr;
    return VK_SUCCESS;
 }
 
@@ -445,6 +446,7 @@ void pvr_volcanic_border_color_table_finish(struct pvr_device *device)
    simple_mtx_destroy(&table->mtx);
    vk_free(&device->vk.alloc, table);
    device->volcanic_border_table = NULL;
+   device->volcanic_border_table_addr = PVR_DEV_ADDR_INVALID;
 }
 
 VkResult pvr_volcanic_border_color_table_get_or_create_entry(
@@ -510,13 +512,4 @@ void pvr_volcanic_border_color_table_release_entry(struct pvr_device *device,
    simple_mtx_lock(&table->mtx);
    BITSET_SET(table->unused_entries, index);
    simple_mtx_unlock(&table->mtx);
-}
-
-pvr_dev_addr_t pvr_volcanic_border_color_table_addr(const struct pvr_device *device)
-{
-   if (device->volcanic_border_table && device->volcanic_border_table->table)
-      return device->volcanic_border_table->table->vma->dev_addr;
-   if (device->null_state.zero_bo)
-      return device->null_state.zero_bo->vma->dev_addr;
-   return PVR_DEV_ADDR_INVALID;
 }

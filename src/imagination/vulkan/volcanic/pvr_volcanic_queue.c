@@ -2862,7 +2862,7 @@ static inline void pvr_volcanic_batch_append_bo(struct pvr_bo **dst,
          slot = (slot + 1U) & PVR_VOLCANIC_BATCH_SEEN_MASK;
       }
    } else {
-      const uint32_t start = idx > 16U ? idx - 16U : 0U;
+      const uint32_t start = (!seen && idx <= 32U) ? 0U : (idx > 16U ? idx - 16U : 0U);
       for (uint32_t k = idx; k > start; k--) {
          if (dst[k - 1U] == bo)
             return;
@@ -2993,7 +2993,12 @@ static VkResult pvr_volcanic_alloc_cmd_bo_batch(
    if (!batch)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   struct pvr_bo *seen[PVR_VOLCANIC_BATCH_SEEN_CAP] = { NULL };
+   struct pvr_bo *seen_storage[PVR_VOLCANIC_BATCH_SEEN_CAP];
+   struct pvr_bo **seen = NULL;
+   if (bo_count > 32U) {
+      memset(seen_storage, 0, sizeof(seen_storage));
+      seen = seen_storage;
+   }
    uint32_t seen_count = 0U;
    uint32_t idx = 0U;
    pvr_volcanic_append_cmd_bos(cmd_buffer, batch->bos, &idx, seen, &seen_count);
@@ -3035,7 +3040,12 @@ static VkResult pvr_volcanic_alloc_indirect_work_bo_batch(
    if (!batch)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   struct pvr_bo *seen[PVR_VOLCANIC_BATCH_SEEN_CAP] = { NULL };
+   struct pvr_bo *seen_storage[PVR_VOLCANIC_BATCH_SEEN_CAP];
+   struct pvr_bo **seen = NULL;
+   if (bo_count > 32U) {
+      memset(seen_storage, 0, sizeof(seen_storage));
+      seen = seen_storage;
+   }
    uint32_t seen_count = 0U;
    uint32_t idx = 0U;
    if (bo_count > 0U)
@@ -3062,6 +3072,18 @@ static VkResult pvr_volcanic_alloc_submit_bo_batch(
 {
    *batch_out = NULL;
 
+   uint8_t cb_flags_stack[32];
+   uint8_t *cb_flags = cb_flags_stack;
+   if (submit->command_buffer_count > ARRAY_SIZE(cb_flags_stack)) {
+      cb_flags = vk_alloc(&device->vk.alloc,
+                          submit->command_buffer_count * sizeof(*cb_flags),
+                          1U,
+                          VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      if (!cb_flags)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   VkResult result = VK_SUCCESS;
    size_t total_bos = 0U;
    size_t total_rt_datasets = 0U;
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
@@ -3073,24 +3095,29 @@ static VkResult pvr_volcanic_alloc_submit_bo_batch(
       const size_t cb_bos =
          pvr_volcanic_count_cmd_bos(cmd_buffer, &has_gpu_work);
       const size_t cb_rt = pvr_volcanic_count_cmd_rt_datasets(cmd_buffer);
-      if (!has_gpu_work || (cb_bos == 0U && cb_rt == 0U))
+      if (!has_gpu_work || (cb_bos == 0U && cb_rt == 0U)) {
+         cb_flags[i] = 0U;
          continue;
+      }
       if (cb_bos > UINT32_MAX - total_bos ||
           cb_rt > UINT32_MAX - total_rt_datasets) {
-         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto out;
       }
+      cb_flags[i] = 1U | (cb_rt > 0U ? 2U : 0U);
       total_bos += cb_bos;
       total_rt_datasets += cb_rt;
    }
 
    if (total_bos == 0U && total_rt_datasets == 0U)
-      return VK_SUCCESS;
+      goto out;
 
    if (total_bos > SIZE_MAX - total_rt_datasets ||
        (total_bos + total_rt_datasets) >
           (SIZE_MAX - sizeof(struct pvr_volcanic_deferred_bo_batch)) /
              sizeof(void *)) {
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto out;
    }
 
    struct pvr_volcanic_deferred_bo_batch *batch =
@@ -3098,10 +3125,17 @@ static VkResult pvr_volcanic_alloc_submit_bo_batch(
                sizeof(*batch) + (total_bos + total_rt_datasets) * sizeof(void *),
                8U,
                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!batch)
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!batch) {
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto out;
+   }
 
-   struct pvr_bo *seen[PVR_VOLCANIC_BATCH_SEEN_CAP] = { NULL };
+   struct pvr_bo *seen_storage[PVR_VOLCANIC_BATCH_SEEN_CAP];
+   struct pvr_bo **seen = NULL;
+   if (total_bos > 32U) {
+      memset(seen_storage, 0, sizeof(seen_storage));
+      seen = seen_storage;
+   }
    uint32_t seen_count = 0U;
    uint32_t idx = 0U;
    uint32_t rt_idx = 0U;
@@ -3110,18 +3144,14 @@ static VkResult pvr_volcanic_alloc_submit_bo_batch(
          ? (struct pvr_rt_dataset **)&batch->bos[total_bos]
          : NULL;
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
+      if (!(cb_flags[i] & 1U))
+         continue;
       struct pvr_volcanic_cmd_buffer *cmd_buffer =
          container_of(submit->command_buffers[i],
                       struct pvr_volcanic_cmd_buffer,
                       vk);
-      bool has_gpu_work = false;
-      const size_t cb_bos =
-         pvr_volcanic_count_cmd_bos(cmd_buffer, &has_gpu_work);
-      const size_t cb_rt = pvr_volcanic_count_cmd_rt_datasets(cmd_buffer);
-      if (!has_gpu_work || (cb_bos == 0U && cb_rt == 0U))
-         continue;
       pvr_volcanic_append_cmd_bos(cmd_buffer, batch->bos, &idx, seen, &seen_count);
-      if (rt_dst && cb_rt > 0U)
+      if (rt_dst && (cb_flags[i] & 2U))
          pvr_volcanic_append_cmd_rt_datasets(cmd_buffer, rt_dst, &rt_idx);
    }
    batch->sync_fd = -1;
@@ -3130,7 +3160,11 @@ static VkResult pvr_volcanic_alloc_submit_bo_batch(
    batch->rt_datasets = rt_dst;
    list_inithead(&batch->suballoc_bos);
    *batch_out = batch;
-   return VK_SUCCESS;
+
+out:
+   if (cb_flags != cb_flags_stack)
+      vk_free(&device->vk.alloc, cb_flags);
+   return result;
 }
 
 static void pvr_volcanic_free_cmd_bo_batch(

@@ -45,7 +45,7 @@ struct pvr_queue {
    struct vk_sync *volcanic_wait_sync;
    struct vk_sync *volcanic_geom_wait_sync;
    bool volcanic_wait_sync_is_frag_only;
-#define PVR_VOLCANIC_QUEUE_SYNC_POOL_MAX 4U
+#define PVR_VOLCANIC_QUEUE_SYNC_POOL_MAX 16U
    struct vk_sync *volcanic_sync_pool[PVR_VOLCANIC_QUEUE_SYNC_POOL_MAX];
    uint32_t volcanic_sync_pool_count;
    struct list_head volcanic_inflight_bo_batches;
