@@ -60,7 +60,13 @@ struct pvr_rt_dataset {
    /* Volcanic per-slot in-flight 3D synchronization. */
    mtx_t volcanic_slot_mtx;
    struct u_cnd_monotonic volcanic_slot_cnd;
+   uint32_t volcanic_slot_waiters; /* Guarded by volcanic_slot_mtx. */
    bool volcanic_slot_sync_init;
+   /* Packed atomic hint for rt_datas[rt_data_idx] used by lock-free overflow
+    * scanning; authoritative state stays protected by volcanic_slot_mtx.
+    * Bits [1:0]: state, [6:2]: queue_idx (0..30), [63:7]: inflight_seq.
+    */
+   uint64_t volcanic_next_hint;
 
    struct {
       pvr_dev_addr_t mta_dev_addr;
@@ -73,6 +79,41 @@ struct pvr_rt_dataset {
       uint64_t slot_gen;
    } rt_datas[ROGUE_NUM_RTDATAS];
 };
+
+#define PVR_RT_NEXT_HINT_FREE    0ULL
+#define PVR_RT_NEXT_HINT_BUSY    1ULL
+#define PVR_RT_NEXT_HINT_SEQ     2ULL
+#define PVR_RT_NEXT_HINT_FD      3ULL
+#define PVR_RT_NEXT_HINT_MAX_SEQ ((UINT64_C(1) << 57) - 1ULL)
+
+static inline uint64_t
+pvr_volcanic_rt_pack_hint(uint64_t state, uint32_t queue_idx, uint64_t seq)
+{
+   return (state & 3ULL) | ((uint64_t)(queue_idx & 0x1fU) << 2) | (seq << 7);
+}
+
+static inline void
+pvr_volcanic_rt_update_next_hint_locked(struct pvr_rt_dataset *rt_dataset)
+{
+   const uint32_t idx = rt_dataset->rt_data_idx;
+   uint64_t hint;
+
+   if (rt_dataset->rt_datas[idx].slot_busy) {
+      hint = PVR_RT_NEXT_HINT_BUSY;
+   } else if (rt_dataset->rt_datas[idx].inflight_sync_fd >= 0) {
+      hint = PVR_RT_NEXT_HINT_FD;
+   } else if (rt_dataset->rt_datas[idx].inflight_seq > 0ULL) {
+      const uint32_t q = rt_dataset->rt_datas[idx].inflight_queue_idx;
+      const uint64_t s = rt_dataset->rt_datas[idx].inflight_seq;
+      if (q < 31U && s <= PVR_RT_NEXT_HINT_MAX_SEQ)
+         hint = pvr_volcanic_rt_pack_hint(PVR_RT_NEXT_HINT_SEQ, q, s);
+      else
+         hint = PVR_RT_NEXT_HINT_FD;
+   } else {
+      hint = PVR_RT_NEXT_HINT_FREE;
+   }
+   __atomic_store_n(&rt_dataset->volcanic_next_hint, hint, __ATOMIC_RELAXED);
+}
 
 void pvr_rt_datas_fini(struct pvr_rt_dataset *rt_dataset);
 void pvr_rt_mlist_data_fini(struct pvr_rt_dataset *rt_dataset);

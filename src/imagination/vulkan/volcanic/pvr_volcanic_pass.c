@@ -242,6 +242,10 @@ static void pvr_volcanic_rt_dataset_fini_slot_sync(
       }
       rt_dataset->rt_datas[i].slot_busy = false;
    }
+   assert(rt_dataset->volcanic_slot_waiters == 0U);
+   __atomic_store_n(&rt_dataset->volcanic_next_hint,
+                    PVR_RT_NEXT_HINT_FREE,
+                    __ATOMIC_RELAXED);
    u_cnd_monotonic_destroy(&rt_dataset->volcanic_slot_cnd);
    mtx_destroy(&rt_dataset->volcanic_slot_mtx);
    rt_dataset->volcanic_slot_sync_init = false;
