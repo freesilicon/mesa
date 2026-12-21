@@ -205,13 +205,79 @@ idep_pvr_volcanic_tess_gen_spv = declare_dependency(
   include_directories : include_directories('.'),
 )
 
+if not prog_glslang.found()
+  error('glslangValidator is required to build Imagination Vulkan volcanic blit shaders.')
+endif
+prog_spirv_opt = find_program('spirv-opt', native : true, required : true)
+
+_pvr_volcanic_blit_shaders = [
+  ['pvr_volcanic_blit_vs_spv', 'volcanic/pvr_volcanic_blit.vert', false],
+  ['pvr_volcanic_blit_fs_spv', 'volcanic/pvr_volcanic_blit.frag', false],
+  ['pvr_volcanic_twiddle_copy_cs_spv', 'volcanic/pvr_volcanic_twiddle_copy.comp', false],
+  ['pvr_volcanic_fbcdc_i2b_cs_spv', 'volcanic/pvr_volcanic_fbcdc_i2b.comp', true],
+  ['pvr_volcanic_fbcdc_i2i_fs_spv', 'volcanic/pvr_volcanic_fbcdc_i2i.frag', false],
+]
+
+_pvr_volcanic_blit_spv_inputs = []
+_pvr_volcanic_blit_spv_args = []
+_pvr_volcanic_blit_idx = 0
+foreach s : _pvr_volcanic_blit_shaders
+  _name = s[0]
+  _src = s[1]
+  _opt = s[2]
+  _raw_out = _opt ? _name + '.raw.spv' : _name + '.spv'
+  _raw = custom_target(
+    _raw_out,
+    input : files(_src),
+    output : _raw_out,
+    command : [
+      prog_glslang, '-V', '--target-env', 'vulkan1.2',
+      glslang_quiet, glslang_depfile,
+      '-o', '@OUTPUT@', '@INPUT@',
+    ],
+    depfile : _raw_out + '.d',
+  )
+  if _opt
+    _spv = custom_target(
+      _name + '.spv',
+      input : _raw,
+      output : _name + '.spv',
+      command : [prog_spirv_opt, '-O', '@INPUT@', '-o', '@OUTPUT@'],
+    )
+  else
+    _spv = _raw
+  endif
+  _pvr_volcanic_blit_spv_inputs += _spv
+  _pvr_volcanic_blit_spv_args += ['--shader', _name, '@INPUT@0@@'.format(_pvr_volcanic_blit_idx)]
+  _pvr_volcanic_blit_idx += 1
+endforeach
+
+pvr_volcanic_blit_spv_h = custom_target(
+  'pvr_volcanic_blit_spv.h',
+  input : _pvr_volcanic_blit_spv_inputs,
+  output : 'pvr_volcanic_blit_spv.h',
+  command : [prog_python, files('volcanic/pvr_volcanic_spv_gen.py'), '@OUTPUT@'] + _pvr_volcanic_blit_spv_args,
+  depend_files : files('volcanic/pvr_volcanic_spv_gen.py'),
+)
+
+idep_pvr_volcanic_blit_spv = declare_dependency(
+  sources : [pvr_volcanic_blit_spv_h],
+  include_directories : include_directories('.'),
+)
+
 powervr_per_arch_libs = []
 
 foreach arch : ['rogue', 'volcanic']
   if arch == 'rogue'
     per_arch_files = common_per_arch_files + rogue_files
   elif arch == 'volcanic'
-    per_arch_files = [pvr_entrypoints[0], pvr_drirc[1], sha1_h, pvr_volcanic_tess_gen_spv_h] + volcanic_files
+    per_arch_files = [
+      pvr_entrypoints[0],
+      pvr_drirc[1],
+      sha1_h,
+      pvr_volcanic_tess_gen_spv_h,
+      pvr_volcanic_blit_spv_h,
+    ] + volcanic_files
   endif
 
   powervr_per_arch_libs += static_library(

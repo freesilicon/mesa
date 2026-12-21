@@ -64,6 +64,13 @@ test(
   suite : ['imagination', 'csbgen'],
 )
 
+pvr_volcanic_fbcdc_test_deps = [dep_csbgen, idep_mesautil, idep_vulkan_runtime_headers, idep_vulkan_util]
+pvr_volcanic_fbcdc_test_c_args = [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC']
+if with_imagination_vk
+  pvr_volcanic_fbcdc_test_deps += [idep_pvr_volcanic_blit_spv]
+  pvr_volcanic_fbcdc_test_c_args += ['-DHAVE_PVR_VK_BLIT_SPV=1']
+endif
+
 pvr_volcanic_fbcdc_test = executable(
   'pvr_volcanic_fbcdc_test',
   [
@@ -80,8 +87,8 @@ pvr_volcanic_fbcdc_test = executable(
     inc_src,
   ],
   link_with : [libpowervr_common],
-  dependencies : [dep_csbgen, idep_mesautil, idep_vulkan_runtime_headers, idep_vulkan_util],
-  c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
+  dependencies : pvr_volcanic_fbcdc_test_deps,
+  c_args : pvr_volcanic_fbcdc_test_c_args,
 )
 
 test(

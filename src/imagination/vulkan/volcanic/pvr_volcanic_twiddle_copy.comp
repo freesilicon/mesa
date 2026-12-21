@@ -1,0 +1,134 @@
+/*
+ * Copyright © 2026 Freesilicon Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Compute shader for linear <-> 2D Morton-twiddled image/buffer copies using
+ * physical storage buffer addresses (32-bit, 64-bit, or 128-bit elements).
+ *
+ * Push constant flags:
+ *   bit 0: source is 2D Morton-twiddled (otherwise linear)
+ *   bit 1: destination is 2D Morton-twiddled (otherwise linear)
+ */
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent readonly buffer Src128 {
+   uvec4 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent writeonly buffer Dst128 {
+   uvec4 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) coherent readonly buffer Src64 {
+   uvec2 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) coherent writeonly buffer Dst64 {
+   uvec2 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent readonly buffer Src32 {
+   uint v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent writeonly buffer Dst32 {
+   uint v;
+};
+
+layout(push_constant) uniform PC {
+   uvec2 src_va;
+   uvec2 dst_va;
+   uint src_row_pitch;
+   uint dst_row_pitch;
+   uint src_layer_pitch;
+   uint dst_layer_pitch;
+   uint width;
+   uint height;
+   uint layers;
+   uint src_x0;
+   uint src_y0;
+   uint dst_x0;
+   uint dst_y0;
+   uint src_tw_w;
+   uint src_tw_h;
+   uint dst_tw_w;
+   uint dst_tw_h;
+   uint elem_bytes;
+   uint flags;
+} pc;
+
+uint twiddle_2d(uint x, uint y, uint tw_w, uint tw_h)
+{
+   uint idx = 0u;
+   uint sh = 0u;
+   uint max_d = max(tw_w, tw_h);
+
+   for (uint b = 1u; b < max_d; b <<= 1u) {
+      if (b < tw_w) {
+         if ((x & b) != 0u)
+            idx |= 1u << sh;
+         sh++;
+      }
+      if (b < tw_h) {
+         if ((y & b) != 0u)
+            idx |= 1u << sh;
+         sh++;
+      }
+   }
+
+   return idx;
+}
+
+uvec2 add_mul(uvec2 base, uint a, uint b)
+{
+   uint hi;
+   uint lo;
+   umulExtended(a, b, hi, lo);
+
+   uint c;
+   uint rlo = uaddCarry(base.x, lo, c);
+   return uvec2(rlo, base.y + hi + c);
+}
+
+void main()
+{
+   uint x = gl_GlobalInvocationID.x;
+   uint y = gl_GlobalInvocationID.y;
+   uint l = gl_GlobalInvocationID.z;
+
+   if (x >= pc.width || y >= pc.height || l >= pc.layers)
+      return;
+
+   uint sx = pc.src_x0 + x;
+   uint sy = pc.src_y0 + y;
+   uint dx = pc.dst_x0 + x;
+   uint dy = pc.dst_y0 + y;
+
+   uvec2 sa = add_mul(pc.src_va, l, pc.src_layer_pitch);
+   if ((pc.flags & 1u) != 0u) {
+      sa = add_mul(sa, twiddle_2d(sx, sy, pc.src_tw_w, pc.src_tw_h), pc.elem_bytes);
+   } else {
+      sa = add_mul(sa, sy, pc.src_row_pitch);
+      sa = add_mul(sa, sx, pc.elem_bytes);
+   }
+
+   uvec2 da = add_mul(pc.dst_va, l, pc.dst_layer_pitch);
+   if ((pc.flags & 2u) != 0u) {
+      da = add_mul(da, twiddle_2d(dx, dy, pc.dst_tw_w, pc.dst_tw_h), pc.elem_bytes);
+   } else {
+      da = add_mul(da, dy, pc.dst_row_pitch);
+      da = add_mul(da, dx, pc.elem_bytes);
+   }
+
+   if (pc.elem_bytes == 16u) {
+      Dst128(da).v = Src128(sa).v;
+   } else if (pc.elem_bytes == 8u) {
+      Dst64(da).v = Src64(sa).v;
+   } else {
+      Dst32(da).v = Src32(sa).v;
+   }
+}
