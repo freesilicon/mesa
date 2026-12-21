@@ -730,7 +730,8 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
             (color_only_discard ? 4U : 0U) |
             (pipeline->graphics.sample_shading_enable ? 8U : 0U) |
             (fs_data->fs.blend_opts.logicop_enable ? 16U : 0U) |
-            (pvr_volcanic_needs_depth_clamp(pipeline) ? 32U : 0U),
+            (pvr_volcanic_needs_depth_clamp(pipeline) ? 32U : 0U) |
+            (fs_data->fs.meta_present.color_write_enable ? 64U : 0U),
          (uint32_t)fs_data->fs.blend_opts.logicop_func,
          pipeline->graphics.color_attachment_count,
       };
@@ -1875,12 +1876,33 @@ static void pvr_volcanic_init_fragment_data(
        (pipeline->graphics.color_attachment_locations[0] == 0U &&
         pvr_volcanic_is_single_dword_unorm_rt(pipeline->graphics.color_formats[0])));
 
+   pipeline->graphics.dynamic_color_write_enable = false;
+   pipeline->graphics.color_write_enables = 0xffU;
    if (info && info->pDynamicState && info->pDynamicState->pDynamicStates) {
       for (unsigned i = 0; i < info->pDynamicState->dynamicStateCount; i++) {
-         if (info->pDynamicState->pDynamicStates[i] == VK_DYNAMIC_STATE_BLEND_CONSTANTS)
+         const VkDynamicState ds = info->pDynamicState->pDynamicStates[i];
+         if (ds == VK_DYNAMIC_STATE_BLEND_CONSTANTS)
             pipeline->graphics.dynamic_blend_constants = true;
+         else if (ds == VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT)
+            pipeline->graphics.dynamic_color_write_enable = true;
       }
    }
+   if (info && info->pColorBlendState) {
+      const VkPipelineColorWriteCreateInfoEXT *cw_info =
+         vk_find_struct_const(info->pColorBlendState->pNext,
+                              PIPELINE_COLOR_WRITE_CREATE_INFO_EXT);
+      if (cw_info && cw_info->pColorWriteEnables) {
+         const uint32_t count = MIN3(cw_info->attachmentCount, rt_count,
+                                     PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+         for (uint32_t a = 0U; a < count; a++) {
+            if (!cw_info->pColorWriteEnables[a])
+               pipeline->graphics.color_write_enables &= ~BITFIELD_BIT(a);
+         }
+      }
+   }
+   data->fs.meta_present.color_write_enable =
+      pipeline->graphics.dynamic_color_write_enable ||
+      pipeline->graphics.color_write_enables != 0xffU;
 
    data->fs.blend_opts.scalar_blend_const = true;
    data->fs.blend_opts.logicop_enable = false;
@@ -5007,6 +5029,8 @@ static VkResult pvr_volcanic_gpl_merge_library(
       memcpy(dst->graphics.blend_constants, src->graphics.blend_constants,
              sizeof(dst->graphics.blend_constants));
       dst->graphics.dynamic_blend_constants = src->graphics.dynamic_blend_constants;
+      dst->graphics.dynamic_color_write_enable = src->graphics.dynamic_color_write_enable;
+      dst->graphics.color_write_enables = src->graphics.color_write_enables;
       dst->graphics.fout_rasterization_samples = src->graphics.fout_rasterization_samples;
       dst->graphics.fout_has_depth_stencil = src->graphics.fout_has_depth_stencil;
       dst->graphics.fout_single_sampled_pass = src->graphics.fout_single_sampled_pass;
@@ -6441,7 +6465,13 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
    const bool need_a2c = pipeline->graphics.alpha_to_coverage &&
                          !pipeline->graphics.fs_uses_discard &&
                          !pipeline->graphics.fs_uses_depth_feedback;
-   const bool need_meta = need_a2c || pipeline->graphics.alpha_to_one;
+   const bool has_fout =
+      (pipeline->graphics.lib_flags &
+       VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0;
+   const bool need_cwe = has_fout &&
+                         (pipeline->graphics.dynamic_color_write_enable ||
+                          pipeline->graphics.color_write_enables != 0xffU);
+   const bool need_meta = need_a2c || pipeline->graphics.alpha_to_one || need_cwe;
    if (need_meta && !pipeline->graphics.fs_meta_count) {
       pipeline->graphics.fs_meta_start = pipeline->graphics.fs_usc_shareds++;
       pipeline->graphics.fs_meta_count = 1U;
@@ -6465,7 +6495,8 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
          (pipeline->graphics.fs_gpl_olchk_emitted ? 1U : 0U) |
             (pipeline->graphics.alpha_to_one ? 2U : 0U) |
             (need_a2c ? 4U : 0U) |
-            (pipeline->graphics.fout_blend_opts.logicop_enable ? 8U : 0U),
+            (pipeline->graphics.fout_blend_opts.logicop_enable ? 8U : 0U) |
+            (need_cwe ? 16U : 0U),
          (uint32_t)pipeline->graphics.fout_blend_opts.logicop_func,
          pipeline->graphics.fout_rasterization_samples,
          blend_const_sh_base,
@@ -6547,6 +6578,9 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
                                      : 1U,
          .blend_opts = pipeline->graphics.fout_blend_opts,
          .gpl_epilogue = true,
+         .meta_present = {
+            .color_write_enable = need_cwe,
+         },
          .uses = {
             .alpha_to_coverage = need_a2c,
             .alpha_to_one = pipeline->graphics.alpha_to_one,
@@ -6983,6 +7017,12 @@ static VkResult pvr_volcanic_gpl_link_lto(
    pco_data vs_data = {
       .common = { .robust_buffer_access = pipeline->graphics.lto_vs_robust },
    };
+   const bool has_fout =
+      (pipeline->graphics.lib_flags &
+       VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0;
+   const bool need_cwe = has_fout &&
+                         (pipeline->graphics.dynamic_color_write_enable ||
+                          pipeline->graphics.color_write_enables != 0xffU);
    pco_data fs_data = {
       .common = { .robust_buffer_access = pipeline->graphics.lto_fs_robust },
       .fs = {
@@ -6991,6 +7031,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
                                      ? pipeline->graphics.fout_rasterization_samples
                                      : 1U,
          .blend_opts = pipeline->graphics.fout_blend_opts,
+         .meta_present = {
+            .color_write_enable = need_cwe,
+         },
          .uses = {
             .sample_shading = pipeline->graphics.sample_shading_enable,
             .alpha_to_coverage = pipeline->graphics.alpha_to_coverage,
