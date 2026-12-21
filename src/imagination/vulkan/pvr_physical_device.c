@@ -445,7 +445,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustBufferAccess2 = is_volcanic,
-      .robustImageAccess2 = false,
+      .robustImageAccess2 = is_volcanic,
       .nullDescriptor = true,
 
       /* Vulkan 1.2 / VK_KHR_uniform_buffer_standard_layout */
