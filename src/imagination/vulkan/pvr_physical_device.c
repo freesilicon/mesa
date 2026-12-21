@@ -238,6 +238,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
+      .EXT_mutable_descriptor_type = is_volcanic,
       .EXT_non_seamless_cube_map = true,
       .EXT_physical_device_drm = true,
       .EXT_pipeline_creation_cache_control = is_volcanic,
@@ -515,6 +516,9 @@ static void pvr_physical_device_get_supported_features(
       .memoryMapPlaced = true,
       .memoryMapRangePlaced = false,
       .memoryUnmapReserve = true,
+
+      /* VK_EXT_mutable_descriptor_type */
+      .mutableDescriptorType = is_volcanic,
 
       /* VK_EXT_non_seamless_cube_map */
       .nonSeamlessCubeMap = true,

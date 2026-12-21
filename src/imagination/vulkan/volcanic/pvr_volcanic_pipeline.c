@@ -358,6 +358,7 @@ pvr_volcanic_hash_pipeline_layout(struct mesa_blake3 *ctx,
             lb->dynamic_buffer_idx,
             lb->tex_state_offset,
             lb->tex_state_stride,
+            lb->mutable_types_mask,
          };
          _mesa_blake3_update(ctx, lb_meta, sizeof(lb_meta));
       }
@@ -830,13 +831,22 @@ static void pvr_volcanic_init_descriptors_for_stages(
       for (unsigned b = 0; b < set_layout->binding_count; ++b) {
          const struct pvr_descriptor_set_layout_binding *lb =
             &set_layout->bindings[b];
+         const bool is_mutable = lb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+         desc_set_data->bindings[b].is_mutable = is_mutable;
          desc_set_data->bindings[b].is_img_smp =
-            lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+            (is_mutable &&
+             (lb->mutable_types_mask &
+              BITFIELD_BIT((uint32_t)VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)));
          desc_set_data->bindings[b].is_separate_sampler =
-            lb->type == VK_DESCRIPTOR_TYPE_SAMPLER;
+            lb->type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+            (is_mutable &&
+             (lb->mutable_types_mask &
+              BITFIELD_BIT((uint32_t)VK_DESCRIPTOR_TYPE_SAMPLER)));
          desc_set_data->bindings[b].buffer_offset_is_zero =
             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-            lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+            is_mutable;
          desc_set_data->bindings[b].ubo_sh_eligible =
             !set_layout->in_memory &&
             (lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||

@@ -154,13 +154,19 @@ static bool lower_tex_deref_to_binding(nir_builder *b,
    if (deref_src->src_type == nir_tex_src_texture_deref) {
       tex->texture_index = desc_set_binding;
       deref_src->src_type = nir_tex_src_backend1;
+      /* Pass along the access flags via the backend flags while preserving
+       * sampler-kind tags set for mutable descriptor disambiguation.
+       */
+      tex->backend_flags =
+         (tex->backend_flags & PCO_TEX_BACKEND_FLAG_MASK) | var->data.access;
    } else {
       tex->sampler_index = desc_set_binding;
       deref_src->src_type = nir_tex_src_backend2;
+      if (glsl_type_is_bare_sampler(glsl_without_array(var->type)))
+         tex->backend_flags |= PCO_TEX_BACKEND_FLAG_BARE_SAMPLER;
+      else
+         tex->backend_flags |= PCO_TEX_BACKEND_FLAG_COMBINED;
    }
-
-   /* Pass along the access flags via the backend flags */
-   tex->backend_flags = var->data.access;
 
    nir_src_rewrite(&deref_src->src, elem);
    return true;
