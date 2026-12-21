@@ -7760,8 +7760,14 @@ static int run_shim_test_cache(enum fence_mode mode,
          assert(props12.maxPerStageDescriptorUpdateAfterBindUniformBuffers == 65536U);
          assert(props12.maxPerStageDescriptorUpdateAfterBindStorageBuffers == 65536U);
          assert(props12.maxPerStageDescriptorUpdateAfterBindSampledImages == 65536U);
+         assert(props12.maxPerStageDescriptorUpdateAfterBindStorageImages == 65536U);
          assert(props12.maxDescriptorSetUpdateAfterBindSamplers == 65536U);
+         assert(props12.maxDescriptorSetUpdateAfterBindStorageImages == 65536U);
          assert(props12.maxPerStageUpdateAfterBindResources == 65536U);
+         assert(props2.properties.limits.maxPerStageDescriptorStorageImages >= 16U);
+         assert(props2.properties.limits.maxDescriptorSetStorageImages >= 48U);
+         assert(props2.properties.limits.maxPerStageResources >= 128U);
+         assert(props2.properties.limits.maxFragmentCombinedOutputResources >= 36U);
          assert(xfb_props.transformFeedbackDraw &&
                 xfb_props.maxTransformFeedbackBuffers == 4U &&
                 xfb_props.maxTransformFeedbackStreams == 4U);
@@ -7822,8 +7828,8 @@ static int run_shim_test_cache(enum fence_mode mode,
          assert(feat12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE);
          assert(feat12.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE);
          assert(feat12.descriptorBindingUniformTexelBufferUpdateAfterBind == VK_TRUE);
-         assert(feat12.descriptorBindingStorageImageUpdateAfterBind == VK_FALSE);
-         assert(feat12.descriptorBindingStorageTexelBufferUpdateAfterBind == VK_FALSE);
+         assert(feat12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE);
+         assert(feat12.descriptorBindingStorageTexelBufferUpdateAfterBind == VK_TRUE);
          assert(feat12.descriptorBindingPartiallyBound == VK_TRUE);
          assert(feat12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE);
          assert(feat12.descriptorBindingVariableDescriptorCount == VK_TRUE);
@@ -7943,8 +7949,10 @@ static int run_shim_test_cache(enum fence_mode mode,
       .shaderUniformTexelBufferArrayNonUniformIndexing = VK_TRUE,
       .descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE,
       .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
+      .descriptorBindingStorageImageUpdateAfterBind = VK_TRUE,
       .descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE,
       .descriptorBindingUniformTexelBufferUpdateAfterBind = VK_TRUE,
+      .descriptorBindingStorageTexelBufferUpdateAfterBind = VK_TRUE,
       .descriptorBindingPartiallyBound = VK_TRUE,
       .descriptorBindingUpdateUnusedWhilePending = VK_TRUE,
       .descriptorBindingVariableDescriptorCount = VK_TRUE,
@@ -8893,6 +8901,257 @@ static int run_shim_test_cache(enum fence_mode mode,
       p_vkDestroyDescriptorPool(device, vdc_pool, NULL);
       p_vkDestroyPipelineLayout(device, vdc_pl, NULL);
       p_vkDestroyDescriptorSetLayout(device, vdc_dsl, NULL);
+
+      /* Storage image and storage texel buffer UAB + partially-bound +
+       * variable descriptor count + 16/17 storage image layout checks. */
+      {
+         LOAD_DEV(vkCreateBufferView);
+         LOAD_DEV(vkDestroyBufferView);
+         struct transfer_test_image si_img = make_test_image(
+            p_vkGetDeviceProcAddr, device, VK_FORMAT_R32_UINT,
+            (VkExtent3D){ 8, 8, 1 }, 1, 1, VK_IMAGE_USAGE_STORAGE_BIT);
+         const VkImageViewCreateInfo si_iv_ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = si_img.image,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R32_UINT,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+         };
+         VkImageView si_iv = VK_NULL_HANDLE;
+         assert(p_vkCreateImageView(device, &si_iv_ci, NULL, &si_iv) == VK_SUCCESS);
+
+         const VkBufferViewCreateInfo stb_bv_ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = buf,
+            .format = VK_FORMAT_R32_UINT,
+            .offset = 256,
+            .range = 16500 * 4,
+         };
+         VkBufferView stb_bv = VK_NULL_HANDLE;
+         assert(p_vkCreateBufferView(device, &stb_bv_ci, NULL, &stb_bv) == VK_SUCCESS);
+
+         for (unsigned kind = 0; kind < 2; kind++) {
+            const VkDescriptorType dtype =
+               kind ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+                    : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            const VkDescriptorBindingFlags suab_bflags[2] = {
+               VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                  VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                  VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+               VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                  VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                  VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+                  VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
+            };
+            const VkDescriptorSetLayoutBindingFlagsCreateInfo suab_fci = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+               .bindingCount = 2,
+               .pBindingFlags = suab_bflags,
+            };
+            const VkDescriptorSetLayoutBinding suab_binds[2] = {
+               { .binding = 0, .descriptorType = dtype,
+                 .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
+               { .binding = 1, .descriptorType = dtype,
+                 .descriptorCount = 1024, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
+            };
+            const VkDescriptorSetLayoutCreateInfo suab_dsl_ci = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+               .pNext = &suab_fci,
+               .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+               .bindingCount = 2,
+               .pBindings = suab_binds,
+            };
+            VkDescriptorSetVariableDescriptorCountLayoutSupport suab_vsup = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT,
+            };
+            VkDescriptorSetLayoutSupport suab_lsup = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+               .pNext = &suab_vsup,
+            };
+            p_vkGetDescriptorSetLayoutSupport(device, &suab_dsl_ci, &suab_lsup);
+            assert(suab_lsup.supported == VK_TRUE);
+            assert(suab_vsup.maxVariableDescriptorCount == 65536U);
+
+            VkDescriptorSetLayout suab_dsl = VK_NULL_HANDLE;
+            assert(p_vkCreateDescriptorSetLayout(device, &suab_dsl_ci, NULL, &suab_dsl) == VK_SUCCESS);
+
+            const VkPipelineLayoutCreateInfo suab_pl_ci = {
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+               .setLayoutCount = 1,
+               .pSetLayouts = &suab_dsl,
+            };
+            VkPipelineLayout suab_pl = VK_NULL_HANDLE;
+            assert(p_vkCreatePipelineLayout(device, &suab_pl_ci, NULL, &suab_pl) == VK_SUCCESS);
+
+            const VkDescriptorPoolSize suab_ps = { .type = dtype, .descriptorCount = 128 };
+            const VkDescriptorPoolCreateInfo suab_dp_ci = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+               .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+               .maxSets = 1,
+               .poolSizeCount = 1,
+               .pPoolSizes = &suab_ps,
+            };
+            VkDescriptorPool suab_dp = VK_NULL_HANDLE;
+            assert(p_vkCreateDescriptorPool(device, &suab_dp_ci, NULL, &suab_dp) == VK_SUCCESS);
+
+            const uint32_t suab_vcount = 16U;
+            const VkDescriptorSetVariableDescriptorCountAllocateInfo suab_vai = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,
+               .descriptorSetCount = 1,
+               .pDescriptorCounts = &suab_vcount,
+            };
+            const VkDescriptorSetAllocateInfo suab_ai = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+               .pNext = &suab_vai,
+               .descriptorPool = suab_dp,
+               .descriptorSetCount = 1,
+               .pSetLayouts = &suab_dsl,
+            };
+            VkDescriptorSet suab_set = VK_NULL_HANDLE;
+            assert(p_vkAllocateDescriptorSets(device, &suab_ai, &suab_set) == VK_SUCCESS);
+
+            struct pvr_descriptor_set *dset = (void *)(uintptr_t)suab_set;
+            assert(dset->layout->in_memory);
+            assert(dset->variable_descriptor_count == suab_vcount);
+            assert(dset->size == (1U + suab_vcount) * sizeof(struct pvr_image_descriptor));
+            assert(dset->tex_state_size == (1U + suab_vcount) * 32U);
+
+            VkCommandBuffer suab_cb = VK_NULL_HANDLE;
+            assert(p_vkCreateCommandPool(device, &pcp_ci, NULL, &pcp) == VK_SUCCESS);
+            const VkCommandBufferAllocateInfo suab_cb_ai = {
+               .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+               .commandPool = pcp,
+               .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+               .commandBufferCount = 1,
+            };
+            assert(p_vkAllocateCommandBuffers(device, &suab_cb_ai, &suab_cb) == VK_SUCCESS);
+            assert(p_vkBeginCommandBuffer(suab_cb, &pcb_bi) == VK_SUCCESS);
+            p_vkCmdBindPipeline(suab_cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+            p_vkCmdBindDescriptorSets(suab_cb, VK_PIPELINE_BIND_POINT_COMPUTE, suab_pl, 0, 1, &suab_set, 0, NULL);
+            p_vkCmdDispatch(suab_cb, 1, 1, 1);
+
+            /* Update binding 1 elem 5 after bind+dispatch; leave others zero. */
+            const VkDescriptorImageInfo suab_ii = {
+               .imageView = si_iv,
+               .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            };
+            const VkWriteDescriptorSet suab_wds = {
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = suab_set,
+               .dstBinding = 1,
+               .dstArrayElement = 5,
+               .descriptorCount = 1,
+               .descriptorType = dtype,
+               .pImageInfo = kind ? NULL : &suab_ii,
+               .pTexelBufferView = kind ? &stb_bv : NULL,
+            };
+            p_vkUpdateDescriptorSets(device, 1, &suab_wds, 0, NULL);
+            assert(p_vkEndCommandBuffer(suab_cb) == VK_SUCCESS);
+
+            const struct pvr_descriptor_set_layout_binding *b1 = &dset->layout->bindings[1];
+            const uint8_t *slot5 = (const uint8_t *)dset->mapping + b1->offset + 5 * b1->stride;
+            const uint8_t *slot4 = (const uint8_t *)dset->mapping + b1->offset + 4 * b1->stride;
+            uint8_t zero[sizeof(struct pvr_image_descriptor)] = { 0 };
+            assert(!memcmp(slot4, zero, sizeof(zero)));
+            assert(memcmp(slot5, zero, sizeof(zero)) != 0);
+            const struct pvr_image_descriptor *desc5 = (const void *)slot5;
+            if (kind) {
+               assert(desc5->meta[PCO_IMAGE_META_BUFFER_ELEMS] == 16500U);
+            } else {
+               assert(dset->storage_pck_info == NULL);
+               const struct pvr_image_view *piv = (const void *)(uintptr_t)si_iv;
+               assert(piv->vk.format == VK_FORMAT_R32_UINT);
+               assert(desc5->meta[PCO_IMAGE_META_PCK_INFO] ==
+                      pco_setup_pck_info(PIPE_FORMAT_R32_UINT));
+
+               /* Verify copying an in-memory STORAGE_IMAGE into a static set
+                * preserves meta[PCO_IMAGE_META_PCK_INFO] in storage_pck_info. */
+               const VkDescriptorSetLayoutBinding st_bind = {
+                  .binding = 0,
+                  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                  .descriptorCount = 1,
+                  .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+               };
+               const VkDescriptorSetLayoutCreateInfo st_dsl_ci = {
+                  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                  .bindingCount = 1,
+                  .pBindings = &st_bind,
+               };
+               VkDescriptorSetLayout st_dsl = VK_NULL_HANDLE;
+               assert(p_vkCreateDescriptorSetLayout(device, &st_dsl_ci, NULL, &st_dsl) == VK_SUCCESS);
+               const VkDescriptorPoolSize st_ps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1 };
+               const VkDescriptorPoolCreateInfo st_dp_ci = {
+                  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                  .maxSets = 1,
+                  .poolSizeCount = 1,
+                  .pPoolSizes = &st_ps,
+               };
+               VkDescriptorPool st_dp = VK_NULL_HANDLE;
+               assert(p_vkCreateDescriptorPool(device, &st_dp_ci, NULL, &st_dp) == VK_SUCCESS);
+               const VkDescriptorSetAllocateInfo st_ai = {
+                  .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                  .descriptorPool = st_dp,
+                  .descriptorSetCount = 1,
+                  .pSetLayouts = &st_dsl,
+               };
+               VkDescriptorSet st_set = VK_NULL_HANDLE;
+               assert(p_vkAllocateDescriptorSets(device, &st_ai, &st_set) == VK_SUCCESS);
+               struct pvr_descriptor_set *st_dset = (void *)(uintptr_t)st_set;
+               assert(!st_dset->layout->in_memory);
+               const VkCopyDescriptorSet cds = {
+                  .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+                  .srcSet = suab_set,
+                  .srcBinding = 1,
+                  .srcArrayElement = 5,
+                  .dstSet = st_set,
+                  .dstBinding = 0,
+                  .dstArrayElement = 0,
+                  .descriptorCount = 1,
+               };
+               p_vkUpdateDescriptorSets(device, 0, NULL, 1, &cds);
+               assert(st_dset->storage_pck_info != NULL);
+               assert(st_dset->storage_pck_info[0] == desc5->meta[PCO_IMAGE_META_PCK_INFO]);
+               p_vkDestroyDescriptorPool(device, st_dp, NULL);
+               p_vkDestroyDescriptorSetLayout(device, st_dsl, NULL);
+            }
+            const uint8_t *tex5 = (const uint8_t *)dset->tex_state_mapping + b1->tex_state_offset + 5 * b1->tex_state_stride;
+            const uint8_t *tex4 = (const uint8_t *)dset->tex_state_mapping + b1->tex_state_offset + 4 * b1->tex_state_stride;
+            assert(!memcmp(tex4, zero, 32U));
+            assert(memcmp(tex5, zero, 16U) != 0);
+
+            p_vkDestroyCommandPool(device, pcp, NULL);
+            p_vkDestroyDescriptorPool(device, suab_dp, NULL);
+            p_vkDestroyPipelineLayout(device, suab_pl, NULL);
+            p_vkDestroyDescriptorSetLayout(device, suab_dsl, NULL);
+         }
+
+         /* Verify 16 storage images fit in static SH (512 B) while 17 spill
+          * cleanly to in-memory layout (544 B > 512 B). */
+         for (unsigned count = 16U; count <= 17U; count++) {
+            const VkDescriptorSetLayoutBinding b = {
+               .binding = 0,
+               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+               .descriptorCount = count,
+               .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            };
+            const VkDescriptorSetLayoutCreateInfo ci = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+               .bindingCount = 1,
+               .pBindings = &b,
+            };
+            VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+            assert(p_vkCreateDescriptorSetLayout(device, &ci, NULL, &dsl) == VK_SUCCESS);
+            const struct pvr_descriptor_set_layout *l = (const void *)(uintptr_t)dsl;
+            assert(l->size == count * sizeof(struct pvr_image_descriptor));
+            assert(l->in_memory == (count > 16U));
+            p_vkDestroyDescriptorSetLayout(device, dsl, NULL);
+         }
+
+         p_vkDestroyBufferView(device, stb_bv, NULL);
+         p_vkDestroyImageView(device, si_iv, NULL);
+         p_vkUnmapMemory(device, si_img.memory);
+         p_vkDestroyImage(device, si_img.image, NULL);
+      }
    }
 
    if (test_wgid) {
