@@ -20,11 +20,32 @@ enum pvr_diag_op_type {
    PVR_DIAG_OP_BPTC_TRANSCODE = 4,
 };
 
+enum pvr_diag_wait_reason {
+   PVR_DIAG_WAIT_APP = 0,
+   PVR_DIAG_WAIT_TRANSFER = 1,
+   PVR_DIAG_WAIT_QUERY = 2,
+   PVR_DIAG_WAIT_INDIRECT = 3,
+   PVR_DIAG_WAIT_TESS = 4,
+   PVR_DIAG_WAIT_EXT = 5,
+   PVR_DIAG_WAIT_INTERNAL = 6,
+   PVR_DIAG_WAIT_REASON_COUNT = 7,
+};
+
+enum pvr_diag_sub_cmd_type {
+   PVR_DIAG_SUB_GFX = 0,
+   PVR_DIAG_SUB_COMP = 1,
+   PVR_DIAG_SUB_XFER = 2,
+   PVR_DIAG_SUB_QUERY = 3,
+   PVR_DIAG_SUB_INDIRECT = 4,
+   PVR_DIAG_SUB_COUNT = 5,
+};
+
 struct pvr_diag_op_token {
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
    uint64_t start_ns;
    int32_t slot;
    uint8_t type;
+   uint8_t wait_reason;
    uint8_t active;
 #else
    uint8_t unused;
@@ -44,10 +65,51 @@ pvr_volcanic_diag_telemetry_op_begin(enum pvr_diag_op_type type);
 void
 pvr_volcanic_diag_telemetry_op_end(struct pvr_diag_op_token token);
 
+uint8_t
+pvr_volcanic_diag_telemetry_wait_push(enum pvr_diag_wait_reason reason);
+void
+pvr_volcanic_diag_telemetry_wait_pop(uint8_t prev_reason);
+void
+pvr_volcanic_diag_telemetry_sub_cmd(enum pvr_diag_sub_cmd_type type);
+
 void pvr_volcanic_diag_telemetry_present(void);
 uint64_t pvr_volcanic_diag_telemetry_alloc_add(uint64_t bytes,
                                                uint64_t *epoch_out);
 void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch);
+
+struct pvr_diag_wait_guard {
+   uint8_t prev_reason;
+   uint8_t active;
+};
+
+static inline void
+pvr_diag_wait_guard_cleanup(struct pvr_diag_wait_guard *guard)
+{
+   if (guard->active)
+      pvr_volcanic_diag_telemetry_wait_pop(guard->prev_reason);
+}
+
+#define PVR_DIAG_CONCAT_INNER(_a, _b) _a##_b
+#define PVR_DIAG_CONCAT(_a, _b) PVR_DIAG_CONCAT_INNER(_a, _b)
+
+/* Scoped wait-reason guard; must be placed inside a block scope. */
+#define PVR_DIAG_WAIT_SCOPE(_reason) \
+   struct pvr_diag_wait_guard \
+      PVR_DIAG_CONCAT(_pvr_diag_wait_guard_, __COUNTER__) \
+         __attribute__((cleanup(pvr_diag_wait_guard_cleanup), unused)) = \
+            pvr_volcanic_diag_telemetry_is_enabled() \
+               ? (struct pvr_diag_wait_guard){ \
+                    .prev_reason = \
+                       pvr_volcanic_diag_telemetry_wait_push(_reason), \
+                    .active = 1U, \
+                 } \
+               : (struct pvr_diag_wait_guard){ 0 }
+
+#define PVR_DIAG_SUB_ADD(_type) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_sub_cmd(_type); \
+   } while (0)
 
 #define PVR_DIAG_ACQUIRE() pvr_volcanic_diag_telemetry_acquire()
 #define PVR_DIAG_RELEASE() pvr_volcanic_diag_telemetry_release()
@@ -99,6 +161,8 @@ void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch);
 #define PVR_DIAG_PRESENT() ((void)0)
 #define PVR_DIAG_ALLOC_ADD(_bo, _bytes) ((void)(_bo), (void)(_bytes))
 #define PVR_DIAG_ALLOC_SUB(_bo) ((void)(_bo))
+#define PVR_DIAG_WAIT_SCOPE(_reason) ((void)(_reason))
+#define PVR_DIAG_SUB_ADD(_type) ((void)(_type))
 
 #endif /* PVR_VOLCANIC_DIAG_TELEMETRY */
 

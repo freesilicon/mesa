@@ -1548,6 +1548,7 @@ VkResult pvr_volcanic_run_internal_compute(
       VkResult res = pvr_volcanic_submit_compute_sub_cmd(device, queue_opt, sub_cmd);
       if (res != VK_SUCCESS)
          return res;
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INTERNAL);
       return pvr_volcanic_wait_queue_sync_complete(queue_opt);
    }
 
@@ -1574,6 +1575,7 @@ VkResult pvr_volcanic_run_internal_compute(
       &signal_sync);
    if (signal_sync) {
       if (res == VK_SUCCESS) {
+         PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INTERNAL);
          res = vk_sync_wait(&device->vk,
                             signal_sync,
                             0U,
@@ -1819,16 +1821,25 @@ pvr_volcanic_wait_sync_fd_complete(struct pvr_queue *queue, int sync_fd)
    if (sync_fd < 0)
       return VK_SUCCESS;
 
+   PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_EXT);
+   struct pvr_diag_op_token diag_tok =
+      PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+   VkResult res = VK_SUCCESS;
+
    const int fast_ret = pvr_sync_fd_poll_ready(sync_fd);
    if (fast_ret > 0)
-      return VK_SUCCESS;
+      goto out;
    if (fast_ret < 0) {
       pvr_volcanic_mark_unquiesced_loss(device);
-      return vk_device_set_lost(&device->vk,
-                                "render-target slot fence error");
+      res = vk_device_set_lost(&device->vk,
+                               "render-target slot fence error");
+      goto out;
    }
 
-   return pvr_volcanic_wait_pending_sync_fd(queue, sync_fd);
+   res = pvr_volcanic_wait_pending_sync_fd(queue, sync_fd);
+out:
+   PVR_DIAG_OP_END(diag_tok);
+   return res;
 }
 
 static uint32_t
@@ -3285,6 +3296,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
 {
    struct pvr_device *device = queue->device;
    if (wait_for_args) {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
       VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
       if (result != VK_SUCCESS)
          return result;
@@ -3413,12 +3425,14 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                if (deferred_ok) {
                   waited = true;
                } else {
+                  PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
                   result = pvr_volcanic_wait_queue_sync_complete(queue);
                   if (result == VK_SUCCESS)
                      waited = true;
                }
             } else if (replay && !kicked) {
                /* No graphics fence to own the replay allocations. */
+               PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
                VkResult wait = pvr_volcanic_wait_queue_sync_complete(queue);
                waited = wait == VK_SUCCESS;
                if (!waited)
@@ -3488,6 +3502,7 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
     * vk_sync_wait handles DRM syncobjs that implement only wait_many.
     */
    if (queue->volcanic_wait_sync) {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_TRANSFER);
       VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
       if (result != VK_SUCCESS)
          return result;
@@ -3514,6 +3529,7 @@ static VkResult pvr_volcanic_wait_prior_gpu_for_query(struct pvr_device *device,
                                                       struct pvr_queue *queue)
 {
    if (queue->volcanic_wait_sync) {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_QUERY);
       VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
       if (result != VK_SUCCESS)
          return result;
@@ -3829,6 +3845,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                 * after a prior chunked overflow replay.
                 */
                if (queue->volcanic_wait_sync) {
+                  PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_TESS);
                   result = pvr_volcanic_wait_queue_sync_complete(queue);
                   if (result != VK_SUCCESS)
                      goto out;
@@ -3850,6 +3867,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                if (non_empty) {
                   any_work_accepted = true;
                   any_gpu_kick_submitted = true;
+                  PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_COMP);
                   /* CDM copies need the same external completion guarantee as
                    * PBE stores. Defer draining across split segments and wait
                    * once before transfer, signal semaphores/fences, or return.
@@ -3886,6 +3904,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                           &any_work_accepted);
             if (result != VK_SUCCESS)
                goto out;
+            PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_XFER);
             ext_wait_pending = false;
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_QUERY) {
             result = pvr_volcanic_execute_query_ops(device,
@@ -3896,6 +3915,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                     &any_work_accepted);
             if (result != VK_SUCCESS)
                goto out;
+            PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_QUERY);
          } else if (sub_cmd->indirect_draws.size ||
                     sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
             if (sub_cmd->pre_timestamp_ops.size) {
@@ -3919,6 +3939,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                      &any_work_accepted);
                if (result != VK_SUCCESS)
                   goto out;
+               PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_INDIRECT);
             } else if (sub_cmd->draw_count > 0U ||
                        sub_cmd->color_clear_mask != 0U ||
                        sub_cmd->depth_clear || sub_cmd->stencil_clear) {
@@ -3932,6 +3953,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                if (kicked) {
                   any_work_accepted = true;
                   any_gpu_kick_submitted = true;
+                  PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_GFX);
                }
                if (result != VK_SUCCESS) {
                   if (result == VK_ERROR_DEVICE_LOST) {
@@ -3969,6 +3991,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    }
 
    if (ext_wait_pending && queue->volcanic_wait_sync) {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_EXT);
       result = pvr_volcanic_wait_queue_sync_complete(queue);
       if (result != VK_SUCCESS)
          goto out;

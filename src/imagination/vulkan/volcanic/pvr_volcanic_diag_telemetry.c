@@ -9,7 +9,7 @@
  *   1. Android system property "debug.freepvr.telemetry" == "1" (primary)
  *   2. Environment variable "FREEPVR_DIAG_TELEMETRY" == "1" (fallback)
  *
- * Emits compact (<= 1 KB) schema v1 single-line JSON at ~1 Hz over Android
+ * Emits compact (<= 1.5 KB) schema v1 single-line JSON at ~1 Hz over Android
  * liblog under the "FreePVRStats" tag. Holds no driver locks and makes no
  * Vulkan calls from the reporter thread.
  */
@@ -43,7 +43,7 @@
 #define PVR_DIAG_SLOT_RESERVED  0xffU
 #define PVR_DIAG_INTERVAL_NS    1000000000ULL
 #define PVR_DIAG_SLOW_OP_MS     100ULL
-#define PVR_DIAG_LINE_MAX       1024
+#define PVR_DIAG_LINE_MAX       1536
 
 struct pvr_diag_inflight_slot {
    _Atomic uint8_t state;
@@ -78,11 +78,16 @@ struct pvr_diag_state {
    _Atomic uint64_t slow_op_count;
    _Atomic uint64_t max_op_ms;
 
+   _Atomic uint64_t wait_reason_count[PVR_DIAG_WAIT_REASON_COUNT];
+   _Atomic uint64_t wait_reason_ns[PVR_DIAG_WAIT_REASON_COUNT];
+   _Atomic uint64_t sub_cmd_count[PVR_DIAG_SUB_COUNT];
+
    struct pvr_diag_inflight_slot inflight[PVR_DIAG_MAX_INFLIGHT];
 };
 
 static once_flag g_diag_once = ONCE_FLAG_INIT;
 static struct pvr_diag_state g_diag;
+static _Thread_local uint8_t g_diag_wait_reason = PVR_DIAG_WAIT_APP;
 
 static void pvr_diag_init_once(void)
 {
@@ -177,6 +182,17 @@ static void pvr_diag_reset_counters(void)
    atomic_store_explicit(&g_diag.slow_op_count, 0U, memory_order_relaxed);
    atomic_store_explicit(&g_diag.max_op_ms, 0U, memory_order_relaxed);
 
+   for (int i = 0; i < PVR_DIAG_WAIT_REASON_COUNT; i++) {
+      atomic_store_explicit(&g_diag.wait_reason_count[i], 0U,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.wait_reason_ns[i], 0U,
+                            memory_order_relaxed);
+   }
+   for (int i = 0; i < PVR_DIAG_SUB_COUNT; i++) {
+      atomic_store_explicit(&g_diag.sub_cmd_count[i], 0U,
+                            memory_order_relaxed);
+   }
+
    for (int i = 0; i < PVR_DIAG_MAX_INFLIGHT; i++) {
       atomic_store_explicit(&g_diag.inflight[i].start_ns, 0U,
                             memory_order_relaxed);
@@ -186,13 +202,12 @@ static void pvr_diag_reset_counters(void)
    g_diag.seq = 0U;
 }
 
-static void pvr_diag_emit_sample(void)
+static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
 {
-   const uint64_t now_ns = pvr_diag_mono_ns();
    const uint64_t epoch = atomic_load_explicit(&g_diag.epoch,
                                                memory_order_acquire);
-   if (epoch == 0U)
-      return;
+   if (epoch == 0U || line_size == 0U)
+      return 0;
 
    const uint64_t seq = ++g_diag.seq;
    const uint64_t compile_count =
@@ -217,6 +232,21 @@ static void pvr_diag_emit_sample(void)
       atomic_load_explicit(&g_diag.slow_op_count, memory_order_relaxed);
    const uint64_t max_op_ms =
       atomic_load_explicit(&g_diag.max_op_ms, memory_order_relaxed);
+
+   uint64_t wait_cnt[PVR_DIAG_WAIT_REASON_COUNT];
+   uint64_t wait_ms[PVR_DIAG_WAIT_REASON_COUNT];
+   for (int i = 0; i < PVR_DIAG_WAIT_REASON_COUNT; i++) {
+      wait_cnt[i] = atomic_load_explicit(&g_diag.wait_reason_count[i],
+                                         memory_order_relaxed);
+      wait_ms[i] = atomic_load_explicit(&g_diag.wait_reason_ns[i],
+                                        memory_order_relaxed) / 1000000ULL;
+   }
+
+   uint64_t sub_cnt[PVR_DIAG_SUB_COUNT];
+   for (int i = 0; i < PVR_DIAG_SUB_COUNT; i++) {
+      sub_cnt[i] = atomic_load_explicit(&g_diag.sub_cmd_count[i],
+                                        memory_order_relaxed);
+   }
 
    uint32_t inflight_count = 0U;
    uint8_t oldest_type = PVR_DIAG_OP_NONE;
@@ -252,9 +282,8 @@ static void pvr_diag_emit_sample(void)
       strcpy(oldest_json, "null");
    }
 
-   char line[PVR_DIAG_LINE_MAX];
    int n = snprintf(
-      line, sizeof(line),
+      line, line_size,
       "{\"v\":%d,\"seq\":%" PRIu64 ",\"pid\":%d,"
       "\"counter_epoch\":\"%016" PRIx64 "\","
       "\"reporter_scope\":\"process\",\"device_id\":null,"
@@ -266,7 +295,15 @@ static void pvr_diag_emit_sample(void)
       "\"bptc_transcode_count\":%" PRIu64 ",\"bptc_transcode_ns\":%" PRIu64 ","
       "\"inflight_count\":%" PRIu32 ",\"oldest_op_type\":%s,"
       "\"oldest_op_age_ms\":%" PRIu64 ","
-      "\"slow_op_count\":%" PRIu64 ",\"max_op_ms\":%" PRIu64 "}",
+      "\"slow_op_count\":%" PRIu64 ",\"max_op_ms\":%" PRIu64 ","
+      "\"wait_cnt\":{\"app\":%" PRIu64 ",\"xfer\":%" PRIu64 ",\"qry\":%" PRIu64
+      ",\"ind\":%" PRIu64 ",\"tess\":%" PRIu64 ",\"ext\":%" PRIu64
+      ",\"int\":%" PRIu64 "},"
+      "\"wait_ms\":{\"app\":%" PRIu64 ",\"xfer\":%" PRIu64 ",\"qry\":%" PRIu64
+      ",\"ind\":%" PRIu64 ",\"tess\":%" PRIu64 ",\"ext\":%" PRIu64
+      ",\"int\":%" PRIu64 "},"
+      "\"sub_cnt\":{\"gfx\":%" PRIu64 ",\"comp\":%" PRIu64 ",\"xfer\":%" PRIu64
+      ",\"qry\":%" PRIu64 ",\"ind\":%" PRIu64 "}}",
       PVR_DIAG_SCHEMA_VERSION, seq, (int)getpid(), epoch, now_ns,
       compile_count, compile_ns,
       fence_wait_count, fence_wait_ns,
@@ -275,9 +312,29 @@ static void pvr_diag_emit_sample(void)
       bptc_transcode_count, bptc_transcode_ns,
       inflight_count, oldest_json,
       oldest_op_age_ms,
-      slow_op_count, max_op_ms);
+      slow_op_count, max_op_ms,
+      wait_cnt[PVR_DIAG_WAIT_APP], wait_cnt[PVR_DIAG_WAIT_TRANSFER],
+      wait_cnt[PVR_DIAG_WAIT_QUERY], wait_cnt[PVR_DIAG_WAIT_INDIRECT],
+      wait_cnt[PVR_DIAG_WAIT_TESS], wait_cnt[PVR_DIAG_WAIT_EXT],
+      wait_cnt[PVR_DIAG_WAIT_INTERNAL],
+      wait_ms[PVR_DIAG_WAIT_APP], wait_ms[PVR_DIAG_WAIT_TRANSFER],
+      wait_ms[PVR_DIAG_WAIT_QUERY], wait_ms[PVR_DIAG_WAIT_INDIRECT],
+      wait_ms[PVR_DIAG_WAIT_TESS], wait_ms[PVR_DIAG_WAIT_EXT],
+      wait_ms[PVR_DIAG_WAIT_INTERNAL],
+      sub_cnt[PVR_DIAG_SUB_GFX], sub_cnt[PVR_DIAG_SUB_COMP],
+      sub_cnt[PVR_DIAG_SUB_XFER], sub_cnt[PVR_DIAG_SUB_QUERY],
+      sub_cnt[PVR_DIAG_SUB_INDIRECT]);
 
-   if (n <= 0 || n >= (int)sizeof(line))
+   if (n <= 0 || n >= (int)line_size)
+      return 0;
+   return n;
+}
+
+static void pvr_diag_emit_sample(void)
+{
+   char line[PVR_DIAG_LINE_MAX];
+   int n = pvr_diag_format_sample(line, sizeof(line), pvr_diag_mono_ns());
+   if (n <= 0)
       return;
 
 #ifdef __ANDROID__
@@ -390,10 +447,16 @@ struct pvr_diag_op_token
 pvr_volcanic_diag_telemetry_op_begin(enum pvr_diag_op_type type)
 {
    const uint64_t now_ns = pvr_diag_mono_ns();
+   uint8_t wait_reason = PVR_DIAG_WAIT_APP;
+   if (type == PVR_DIAG_OP_FENCE_WAIT &&
+       g_diag_wait_reason < PVR_DIAG_WAIT_REASON_COUNT) {
+      wait_reason = g_diag_wait_reason;
+   }
    struct pvr_diag_op_token tok = {
       .start_ns = now_ns,
       .slot = -1,
       .type = (uint8_t)type,
+      .wait_reason = wait_reason,
       .active = 1U,
    };
 
@@ -446,6 +509,12 @@ pvr_volcanic_diag_telemetry_op_end(struct pvr_diag_op_token token)
                                 memory_order_relaxed);
       atomic_fetch_add_explicit(&g_diag.fence_wait_ns, dur_ns,
                                 memory_order_relaxed);
+      if (token.wait_reason < PVR_DIAG_WAIT_REASON_COUNT) {
+         atomic_fetch_add_explicit(&g_diag.wait_reason_count[token.wait_reason],
+                                   1U, memory_order_relaxed);
+         atomic_fetch_add_explicit(&g_diag.wait_reason_ns[token.wait_reason],
+                                   dur_ns, memory_order_relaxed);
+      }
       break;
    case PVR_DIAG_OP_SUBMIT:
       atomic_fetch_add_explicit(&g_diag.submit_count, 1U,
@@ -464,6 +533,35 @@ pvr_volcanic_diag_telemetry_op_end(struct pvr_diag_op_token token)
    pvr_diag_atomic_max_u64(&g_diag.max_op_ms, dur_ms);
    if (dur_ms >= PVR_DIAG_SLOW_OP_MS) {
       atomic_fetch_add_explicit(&g_diag.slow_op_count, 1U,
+                                memory_order_relaxed);
+   }
+}
+
+uint8_t
+pvr_volcanic_diag_telemetry_wait_push(enum pvr_diag_wait_reason reason)
+{
+   const uint8_t prev = g_diag_wait_reason;
+   g_diag_wait_reason =
+      ((uint32_t)reason < PVR_DIAG_WAIT_REASON_COUNT)
+         ? (uint8_t)reason
+         : (uint8_t)PVR_DIAG_WAIT_APP;
+   return prev;
+}
+
+void
+pvr_volcanic_diag_telemetry_wait_pop(uint8_t prev_reason)
+{
+   g_diag_wait_reason =
+      (prev_reason < PVR_DIAG_WAIT_REASON_COUNT)
+         ? prev_reason
+         : (uint8_t)PVR_DIAG_WAIT_APP;
+}
+
+void
+pvr_volcanic_diag_telemetry_sub_cmd(enum pvr_diag_sub_cmd_type type)
+{
+   if ((uint32_t)type < PVR_DIAG_SUB_COUNT) {
+      atomic_fetch_add_explicit(&g_diag.sub_cmd_count[type], 1U,
                                 memory_order_relaxed);
    }
 }

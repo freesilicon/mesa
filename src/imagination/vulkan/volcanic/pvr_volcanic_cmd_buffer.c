@@ -35,6 +35,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
 #include "pvr_volcanic_csb.h"
+#include "pvr_volcanic_diag_telemetry.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_volcanic_shader_layout.h"
 #include "pvr_volcanic_tess_grid.h"
@@ -12803,6 +12804,7 @@ pvr_volcanic_run_work_compute_sub(struct pvr_volcanic_cmd_buffer *work,
       res = pvr_volcanic_submit_compute_sub_cmd(work->device, work->expand_queue, comp_sub);
       if (res == VK_SUCCESS && non_empty) {
          work->expand_accepted = true;
+         PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
          res = pvr_volcanic_wait_queue_sync_complete(work->expand_queue);
       }
    }
