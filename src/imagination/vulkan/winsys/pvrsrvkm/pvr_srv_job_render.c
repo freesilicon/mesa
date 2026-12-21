@@ -1531,7 +1531,15 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
       return vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
    }
 
-   if (submit_info->has_fragment_job) {
+   const bool frag_stream_eq_pr =
+      submit_info->has_fragment_job &&
+      submit_info->fragment.fw_stream_len ==
+         submit_info->fragment_pr.fw_stream_len &&
+      memcmp(submit_info->fragment.fw_stream,
+             submit_info->fragment_pr.fw_stream,
+             submit_info->fragment_pr.fw_stream_len) == 0;
+
+   if (submit_info->has_fragment_job && !frag_stream_eq_pr) {
       if (!pvr_volcanic_parse_kmd_frag_stream(dev_info,
                                               submit_info->fragment.fw_stream,
                                               submit_info->fragment.fw_stream_len,
@@ -1587,6 +1595,11 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
    geom_cmd_out->pr_fence_ufo_fw_addr = pr_fence_ufo_fw_addr;
    geom_cmd_out->pr_fence_value = pr_fence_value;
 
+   const bool frag_cmd_eq_pr =
+      frag_stream_eq_pr &&
+      pvr_volcanic_frag_flags(&submit_info->fragment) ==
+         pvr_volcanic_frag_flags(&submit_info->fragment_pr);
+
    if (dev_info->ident.b == 70U) {
       pvr_volcanic_fill_cmd_3d_70(meta,
                                   &pr,
@@ -1596,13 +1609,17 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
                                   yuv_csc_va,
                                   &pr_cmd_out->v70);
       if (submit_info->has_fragment_job) {
-         pvr_volcanic_fill_cmd_3d_70(meta,
-                                     &frag,
-                                     &submit_info->fragment,
-                                     rt_idx,
-                                     submit_info->frame_num,
-                                     yuv_csc_va,
-                                     &frag_cmd_out->v70);
+         if (frag_cmd_eq_pr) {
+            memcpy(&frag_cmd_out->v70, &pr_cmd_out->v70, sizeof(pr_cmd_out->v70));
+         } else {
+            pvr_volcanic_fill_cmd_3d_70(meta,
+                                        &frag,
+                                        &submit_info->fragment,
+                                        rt_idx,
+                                        submit_info->frame_num,
+                                        yuv_csc_va,
+                                        &frag_cmd_out->v70);
+         }
       }
       *cmd_3d_size_out = sizeof(struct pvr_volcanic_fwif_cmd_3d_70);
    } else {
@@ -1614,13 +1631,17 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
                                   yuv_csc_va,
                                   &pr_cmd_out->v71);
       if (submit_info->has_fragment_job) {
-         pvr_volcanic_fill_cmd_3d_71(meta,
-                                     &frag,
-                                     &submit_info->fragment,
-                                     rt_idx,
-                                     submit_info->frame_num,
-                                     yuv_csc_va,
-                                     &frag_cmd_out->v71);
+         if (frag_cmd_eq_pr) {
+            memcpy(&frag_cmd_out->v71, &pr_cmd_out->v71, sizeof(pr_cmd_out->v71));
+         } else {
+            pvr_volcanic_fill_cmd_3d_71(meta,
+                                        &frag,
+                                        &submit_info->fragment,
+                                        rt_idx,
+                                        submit_info->frame_num,
+                                        yuv_csc_va,
+                                        &frag_cmd_out->v71);
+         }
       }
       *cmd_3d_size_out = sizeof(struct pvr_volcanic_fwif_cmd_3d_71);
    }

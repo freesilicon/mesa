@@ -246,6 +246,36 @@ struct pvr_device {
          pvr_dev_addr_t dev_addr;
       } usc_prog_cache[PVR_VOLCANIC_USC_PROG_CACHE_SIZE];
       uint32_t usc_prog_cache_next;
+#define PVR_VOLCANIC_BGND_LOAD_CACHE_SIZE 32U
+      simple_mtx_t bgnd_load_cache_mtx;
+      struct pvr_volcanic_bgnd_load_cache_entry {
+         bool valid;
+         uint32_t bytes;
+         uint32_t accum_fmt;
+         uint32_t accum_bytes;
+         bool raw;
+         struct pvr_suballoc_bo *bo;
+         pvr_dev_addr_t dev_addr;
+         uint32_t usc_dwords;
+         uint32_t usc_words[32];
+         uint32_t pds_blob[9];
+      } bgnd_load_cache[PVR_VOLCANIC_BGND_LOAD_CACHE_SIZE];
+      uint32_t bgnd_load_cache_count;
+#define PVR_VOLCANIC_BGND_MRT_CACHE_SIZE 32U
+#define PVR_VOLCANIC_BGND_MRT_KEY_WORDS (4U + 3U * 8U)
+      simple_mtx_t bgnd_mrt_cache_mtx;
+      struct pvr_volcanic_bgnd_mrt_cache_entry {
+         bool valid;
+         uint64_t hash;
+         uint32_t key_len;
+         uint32_t key_words[PVR_VOLCANIC_BGND_MRT_KEY_WORDS];
+         struct pvr_suballoc_bo *bo;
+         pvr_dev_addr_t dev_addr;
+         uint32_t usc_dwords;
+         uint32_t *usc_words;
+         uint32_t pds_blob[9];
+      } bgnd_mrt_cache[PVR_VOLCANIC_BGND_MRT_CACHE_SIZE];
+      uint32_t bgnd_mrt_cache_count;
    } volcanic;
 
    /* Compute shaders for queries. */
@@ -351,6 +381,7 @@ struct pvr_device {
 
    struct pvr_border_color_table *border_color_table;
    struct pvr_volcanic_border_color_table *volcanic_border_table;
+   pvr_dev_addr_t volcanic_border_table_addr;
 
    /* Render target state for geometry-only kicks outside a render pass. */
    struct {
