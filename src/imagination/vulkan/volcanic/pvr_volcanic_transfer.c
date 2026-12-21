@@ -776,6 +776,62 @@ static void copy_slice(const struct transfer_surface *src,
                        uint32_t dl,
                        VkExtent3D extent)
 {
+   if (!extent.width || !extent.height)
+      return;
+
+   /* Reading a single aspect (e.g. D32_SFLOAT_S8_UINT depth or stencil) out of
+    * a linear packed surface via CPU_UNCACHED_WC staging memory is drastically
+    * slower per pixel than one sequential row memcpy() into cached memory.
+    */
+   if (!src->twiddled && !dst->twiddled && src->copy_bytes != src->bytes) {
+      size_t row_bytes = 0;
+      uint8_t stack_buf[4096];
+      uint8_t *row_buf = NULL;
+      uint8_t *heap_buf = NULL;
+
+      if (!__builtin_mul_overflow((size_t)extent.width,
+                                  (size_t)src->bytes,
+                                  &row_bytes)) {
+         if (row_bytes <= sizeof(stack_buf))
+            row_buf = stack_buf;
+         else
+            heap_buf = row_buf = malloc(row_bytes);
+      }
+
+      if (row_buf) {
+         const unsigned sbytes = src->bytes;
+         const unsigned dbytes = dst->bytes;
+         const unsigned copy_bytes = src->copy_bytes;
+         const unsigned comp_off = src->component_offset;
+
+         for (uint32_t y = 0; y < extent.height; y++) {
+            const uint8_t *srow =
+               surface_ptr(src, sl, so.z, so.y + y, so.x) - comp_off;
+            uint8_t *drow = surface_ptr(dst, dl, doff.z, doff.y + y, doff.x);
+            memcpy(row_buf, srow, row_bytes);
+
+            if (copy_bytes == 4 && dbytes == 4) {
+               for (uint32_t x = 0; x < extent.width; x++) {
+                  memcpy(drow + (size_t)x * 4,
+                         row_buf + (size_t)x * sbytes + comp_off,
+                         4);
+               }
+            } else if (copy_bytes == 1 && dbytes == 1) {
+               for (uint32_t x = 0; x < extent.width; x++)
+                  drow[x] = row_buf[(size_t)x * sbytes + comp_off];
+            } else {
+               for (uint32_t x = 0; x < extent.width; x++) {
+                  memcpy(drow + (size_t)x * dbytes,
+                         row_buf + (size_t)x * sbytes + comp_off,
+                         copy_bytes);
+               }
+            }
+         }
+         free(heap_buf);
+         return;
+      }
+   }
+
    const uint32_t step = src->twiddled || dst->twiddled ||
                                src->copy_bytes != src->bytes ||
                                dst->copy_bytes != dst->bytes
