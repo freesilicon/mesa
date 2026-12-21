@@ -164,73 +164,14 @@ static VkResult pvr_volcanic_init_compute_fence_pds(struct pvr_device *device)
 static VkResult
 pvr_volcanic_init_compute_usc_drain_program(struct pvr_device *device)
 {
-   const uint32_t cdm_csf =
-      PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
-                            cdm_control_stream_format,
-                            5U);
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    VkResult result;
 
-   if (cdm_csf >= 5U) {
-      static const uint32_t nop_usc[1] = { 0x8000031cU }; /* CTRL.NOP.END */
-
-      result = pvr_gpu_upload_usc(device,
-                                  nop_usc,
-                                  sizeof(nop_usc),
-                                  cache_line_size,
-                                  &device->nop_program.usc);
-      if (result != VK_SUCCESS)
-         return result;
-
-      const pvr_dev_addr_t usc_exec = PVR_DEV_ADDR(
-         device->nop_program.usc->dev_addr.addr -
-         device->heaps.usc_heap->base_addr.addr);
-      const uint64_t doutu_src0 =
-         pvr_volcanic_pack_pds_doutu_src0_for_dev(
-            &device->pdevice->dev_info, usc_exec, 0U, false, false);
-
-      const uint32_t pds_data[4] = {
-         (uint32_t)(doutu_src0 & 0xffffffffU),
-         (uint32_t)(doutu_src0 >> 32),
-         0U,
-         0U,
-      };
-      const uint32_t pds_code[2] = {
-         pvr_volcanic_pack_pds_inst_doutu(false, true, 0U, 2U),
-         pvr_volcanic_pack_pds_inst_halt(false),
-      };
-
-      result = pvr_gpu_upload_pds(device,
-                                  pds_data,
-                                  ARRAY_SIZE(pds_data),
-                                  16U,
-                                  pds_code,
-                                  ARRAY_SIZE(pds_code),
-                                  16U,
-                                  16U,
-                                  &device->nop_program.pds);
-      if (result != VK_SUCCESS)
-         return result;
-
-      if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
-         fprintf(stderr,
-                 "[pvr-volcanic] compute USC drain NOP: usc_exec=0x%" PRIx64
-                 " pds_data_off=0x%" PRIx32 "(%udw) pds_code_off=0x%" PRIx32
-                 "(%udw)\n",
-                 usc_exec.addr,
-                 device->nop_program.pds.data_offset,
-                 device->nop_program.pds.data_size,
-                 device->nop_program.pds.code_offset,
-                 device->nop_program.pds.code_size);
-      }
-
-      return VK_SUCCESS;
-   }
-
-   /* CSF4 (< 5): intra-stream compute barriers need an MCU memory barrier and
-    * data-fence flush across both VA apertures (SH[4..5]=0, SH[6..7]=BIT(47))
-    * so prior stores are coherent in SLC before subsequent dispatches read.
+   /* Emit an intra-stream MCU memory barrier and data-fence flush across both
+    * VA apertures (SH[4..5]=0, SH[6..7]=BIT(47)) so prior stores (including
+    * cached/bypass DMA transfer writes) are coherent in SLC before subsequent
+    * dispatches read or overwrite them.
     */
    static const uint32_t flush_consts[8] = {
       1U, 0U, 0U, 0U, 0U, 0U, 0U, 0x8000U,

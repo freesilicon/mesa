@@ -1308,9 +1308,11 @@ static void check_kernel(struct packet_cursor *packets, enum kernel kernel,
    assert(((words[1] >> 2) & 3u) == sd);
    assert(!!(words[1] & 2u) == (kernel == SHARED_LOAD || kernel == USC_DRAIN ||
                                 kernel == TERMINATE));
-   /* Distinguish a USC-waiting shared load from the NOP USC drain. */
-   if (kernel == SHARED_LOAD || kernel == USC_DRAIN)
-      assert(!!(words[6] & 0x7ffu) == (kernel == SHARED_LOAD));
+   /* Distinguish a USC-waiting shared load from the MCU-flush USC drain. */
+   if (kernel == USC_DRAIN)
+      assert((words[6] & 0x7ffu) == 1u);
+   else if (kernel == SHARED_LOAD)
+      assert((words[6] & 0x7ffu) != 0u);
 }
 
 static void check_full_fence(struct packet_cursor *packets)
@@ -4204,6 +4206,9 @@ static void check_async_gpu_transfer_and_pipelining(
                 strstr(line, pat_3d_1) != NULL;
    }
    fclose(cdm_log);
+   /* Verify CSF5 uses the MCU memory-flush USC drain program (not NOP). */
+   assert(pvr_dev->nop_program.consts != NULL);
+   assert(pvr_dev->nop_program.usc != NULL);
    assert(saw_cdm && saw_1d_16 && saw_1d_4 && saw_1d_1 && saw_fill && saw_3d);
 
    /* 3. Automatic per-region CPU fallback under default GPU mode:
