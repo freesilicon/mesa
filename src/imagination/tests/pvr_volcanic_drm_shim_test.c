@@ -4847,6 +4847,60 @@ static void check_async_gpu_transfer_and_pipelining(
    }
    p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &pm_edge_cb);
 
+   /* Opaque early-tested FS with external memory writes must emit TRANSLUCENT
+    * and disable_tri_merge while keeping pixel merging enabled.
+    */
+   {
+      struct pvr_volcanic_pipeline *drv_gfx_pipe =
+         pvr_volcanic_pipeline_from_handle(gfx_pipe);
+      const bool saved_wm = drv_gfx_pipe->graphics.fs_writes_memory;
+      const bool saved_df = drv_gfx_pipe->graphics.fs_uses_depth_feedback;
+      const bool saved_di = drv_gfx_pipe->graphics.fs_uses_discard;
+      const bool saved_tr = drv_gfx_pipe->graphics.is_translucent;
+      VkCommandBuffer wm_cb = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &wm_cb) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(wm_cb, &begin) == VK_SUCCESS);
+      drv_gfx_pipe->graphics.fs_uses_depth_feedback = false;
+      drv_gfx_pipe->graphics.fs_uses_discard = false;
+      drv_gfx_pipe->graphics.is_translucent = false;
+      drv_gfx_pipe->graphics.fs_writes_memory = true;
+      p_vkCmdBeginRenderPass(wm_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(wm_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
+      p_vkCmdDraw(wm_cb, 3, 1, 0, 0);
+      p_vkCmdEndRenderPass(wm_cb);
+      drv_gfx_pipe->graphics.fs_writes_memory = false;
+      p_vkCmdBeginRenderPass(wm_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(wm_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
+      p_vkCmdDraw(wm_cb, 3, 1, 0, 0);
+      p_vkCmdEndRenderPass(wm_cb);
+      drv_gfx_pipe->graphics.fs_writes_memory = saved_wm;
+      drv_gfx_pipe->graphics.fs_uses_depth_feedback = saved_df;
+      drv_gfx_pipe->graphics.fs_uses_discard = saved_di;
+      drv_gfx_pipe->graphics.is_translucent = saved_tr;
+      assert(p_vkEndCommandBuffer(wm_cb) == VK_SUCCESS);
+
+      struct pvr_volcanic_cmd_buffer *drv_wm_cb =
+         pvr_volcanic_cmd_buffer_from_handle(wm_cb);
+      struct pvr_volcanic_sub_cmd *wsubs[2] = { 0 };
+      unsigned widx = 0U;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_wm_cb->sub_cmds, link) {
+         assert(widx < ARRAY_SIZE(wsubs) && sc->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+         wsubs[widx++] = sc;
+      }
+      assert(widx == 2U);
+      assert(!wsubs[0]->disable_pixel_merging);
+      struct VOLCANIC_TA_STATE_ISPA ispa_wm =
+         pvr_csb_unpack(&wsubs[0]->last_ppp_words[2], TA_STATE_ISPA);
+      struct VOLCANIC_TA_PIXEL_SHADER_TABLE_ENTRY1 e1_wm =
+         pvr_csb_unpack(&wsubs[0]->last_ps_entry[1], TA_PIXEL_SHADER_TABLE_ENTRY1);
+      assert(ispa_wm.passtype == VOLCANIC_TA_PASSTYPE_TRANSLUCENT);
+      assert(e1_wm.disable_tri_merge);
+      struct VOLCANIC_TA_STATE_ISPA ispa_op =
+         pvr_csb_unpack(&wsubs[1]->last_ppp_words[2], TA_STATE_ISPA);
+      assert(ispa_op.passtype == VOLCANIC_TA_PASSTYPE_OPAQUE);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &wm_cb);
+   }
+
    /* External subpass dependency targeting VERTEX_INPUT marks pass->geom_wait_frag. */
    const VkAttachmentDescription dep_att = {
       .format = VK_FORMAT_R8G8B8A8_UNORM,
