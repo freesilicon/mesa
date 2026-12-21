@@ -22254,8 +22254,72 @@ run_tess_prefix_order_child(const char *bvnc)
    }
    assert(ovf_indirect_size > 0U);
 
+   /* An earlier fallback tess draw in the same render pass must not poison
+    * subsequent small tess draws out of zero-readback HW indirect.
+    * Sequence: ovf -> small -> small -> ovf -> small.
+    */
+   VkCommandBuffer cb_mix = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb_mix) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb_mix, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRenderPass(cb_mix, &(VkRenderPassBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = rp, .framebuffer = fb,
+      .renderArea = { { 0, 0 }, { 64U, 24U } },
+      .clearValueCount = 1U, .pClearValues = &clear,
+   }, VK_SUBPASS_CONTENTS_INLINE);
+   p_vkCmdBindPipeline(cb_mix, VK_PIPELINE_BIND_POINT_GRAPHICS, p_a);
+   p_vkCmdPushConstants(cb_mix, pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
+   p_vkCmdBindVertexBuffers(cb_mix, 0U, 1U, &vb, &vb_off);
+   p_vkCmdDraw(cb_mix, 6U, 40U, 0U, 0U); /* 80 patches -> indirect_draws[0] */
+   p_vkCmdDraw(cb_mix, 6U, 1U, 0U, 0U);  /* 2 patches  -> hw_indirect */
+   p_vkCmdDraw(cb_mix, 6U, 1U, 0U, 0U);  /* 2 patches  -> hw_indirect */
+   p_vkCmdDraw(cb_mix, 6U, 40U, 0U, 0U); /* 80 patches -> indirect_draws[1] */
+   p_vkCmdDraw(cb_mix, 6U, 1U, 0U, 0U);  /* 2 patches  -> hw_indirect */
+   p_vkCmdEndRenderPass(cb_mix);
+   assert(p_vkEndCommandBuffer(cb_mix) == VK_SUCCESS);
+
+   struct pvr_volcanic_cmd_buffer *drv_mix = pvr_volcanic_cmd_buffer_from_handle(cb_mix);
+   unsigned mix_gfx = 0U, mix_resets = 0U;
+   size_t mix_ind_bytes = 0U;
+   uint32_t mix_stream_size = 0U;
+   bool mix_wf = false;
+   const struct pvr_volcanic_tess_reset *mix_r = NULL;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_mix->sub_cmds, link) {
+      if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE && sc->tess_resets.size) {
+         mix_r = sc->tess_resets.data;
+         mix_resets += sc->tess_resets.size / sizeof(*mix_r);
+      } else if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+         mix_gfx += sc->draw_count;
+         mix_ind_bytes += sc->indirect_draws.size;
+         mix_stream_size = sc->control_stream.deferred_cs_mem.size;
+         mix_wf |= sc->geom_wait_frag;
+      }
+   }
+   /* 2 overflowing draws in indirect_draws, 3 small draws on HW indirect */
+   assert(mix_ind_bytes > 0U && mix_gfx == 3U && mix_resets == 5U && mix_wf);
+   assert(mix_stream_size > 0U);
+   const struct pvr_volcanic_tess_draw_cmd *dc1 = mix_r[1].draw_cmd_map;
+   const struct pvr_volcanic_tess_draw_cmd *dc2 = mix_r[2].draw_cmd_map;
+   const struct pvr_volcanic_tess_draw_cmd *dc4 = mix_r[4].draw_cmd_map;
+   assert(dc1 != dc2 && dc2 != dc4);
+   assert(dc1->hw_draw.idx.index_buffer_va != dc2->hw_draw.idx.index_buffer_va);
+   assert(dc2->hw_draw.idx.index_buffer_va != dc4->hw_draw.idx.index_buffer_va);
+
    VkQueue queue = VK_NULL_HANDLE;
    p_vkGetDeviceQueue(device, 0U, 0U, &queue);
+   const VkSubmitInfo mix_si = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cb_mix,
+   };
+   assert(p_vkQueueSubmit(queue, 1U, &mix_si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
    struct pvr_queue *pvr_q = pvr_queue_from_handle(queue);
    const VkSubmitInfo tess_si = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
