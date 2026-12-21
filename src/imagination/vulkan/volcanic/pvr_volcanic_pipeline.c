@@ -2969,21 +2969,6 @@ static VkResult pvr_volcanic_lower_xfb(nir_shader *nir, pco_data *data,
    return VK_SUCCESS;
 }
 
-/* The draw packet uses zero bases. DDMAD applies the byte bias, while
- * shaders that read VertexIndex add the signed base to the raw index.
- */
-static bool pvr_volcanic_lower_vertex_index(nir_builder *b,
-                                            nir_intrinsic_instr *intr,
-                                            UNUSED void *data)
-{
-   if (intr->intrinsic != nir_intrinsic_load_vertex_id)
-      return false;
-   b->cursor = nir_after_instr(&intr->instr);
-   nir_def *index = nir_iadd(b, &intr->def, nir_load_base_vertex(b));
-   nir_def_rewrite_uses_after(&intr->def, index);
-   return true;
-}
-
 /* POS loads are scalar after pco_lower_nir, including those generated for
  * input attachments. Link the private varying here so application linkage
  * and dead-component elimination have already finished.
@@ -7003,8 +6988,6 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       nir_shader_intrinsics_pass(vs_nir, export_clip_xy, nir_metadata_control_flow, &fc_state);
    }
 
-   nir_shader_intrinsics_pass(vs_nir, pvr_volcanic_lower_vertex_index,
-                              nir_metadata_control_flow, NULL);
    pco_postprocess_nir(ctx, vs_nir, &vs_data);
 
    const bool allow_psiz =
@@ -8756,8 +8739,6 @@ static VkResult pvr_volcanic_gpl_link_lto(
             nir_shader_intrinsics_pass(vs_nir, export_clip_xy, nir_metadata_control_flow, &fc_state);
          }
       }
-      nir_shader_intrinsics_pass(vs_nir, pvr_volcanic_lower_vertex_index,
-                                 nir_metadata_control_flow, NULL);
       pco_postprocess_nir(ctx, vs_nir, &vs_data);
       if (!allow_psiz)
          pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);
@@ -9959,8 +9940,6 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             if (result != VK_SUCCESS)
                goto fail;
          }
-         nir_shader_intrinsics_pass(vs_nir, pvr_volcanic_lower_vertex_index,
-                                    nir_metadata_control_flow, NULL);
          pco_postprocess_nir(ctx, vs_nir, &vs_data);
          if (!allow_psiz)
             pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);

@@ -269,7 +269,7 @@ pvr_tess_rewrite_tcs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
       nir_def_replace(&intr->def, ctx->patch_cp);
       return true;
    case nir_intrinsic_load_instance_id:
-      nir_def_replace(&intr->def, ctx->inst_id);
+      nir_def_replace(&intr->def, nir_iadd(b, ctx->first_inst, ctx->inst_id));
       return true;
    case nir_intrinsic_load_base_instance:
       nir_def_replace(&intr->def, ctx->first_inst);
@@ -500,7 +500,7 @@ pvr_tess_rewrite_tes_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
       nir_def_replace(&intr->def, ctx->prim_id);
       return true;
    case nir_intrinsic_load_instance_id:
-      nir_def_replace(&intr->def, ctx->inst_id);
+      nir_def_replace(&intr->def, nir_iadd(b, ctx->first_inst, ctx->inst_id));
       return true;
    case nir_intrinsic_load_base_instance:
       nir_def_replace(&intr->def, ctx->first_inst);

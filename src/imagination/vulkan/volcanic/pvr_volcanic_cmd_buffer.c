@@ -10112,10 +10112,10 @@ static void pvr_volcanic_emit_dce_draw_common(
    struct pvr_volcanic_dce_indexed_draw_data elements;
    int64_t vtx_offset;
    uint32_t first_instance;
-   /* DCE supplies raw indices to PDS for direct draws where the driver
-    * applies vertex/instance bases in the vertex fetch addresses and shader
-    * system values below. For non-indexed hardware indirect draws, DCE reads
-    * VkDrawIndirectCommand directly and applies firstVertex/firstInstance.
+   /* Hardware VDM DCE_DRAW natively adds firstVertex/vertexOffset into
+    * TEMP[0] and firstInstance into TEMP[1] before PDS DDMAD and VS run.
+    * Keep vtx_offset/first_instance for explicit gl_BaseVertex/gl_BaseInstance,
+    * divisor != 1 instanced attributes, split draws, and OOB zero-fill checks.
     */
    if (hw_indirect) {
       vtx_offset = 0;
@@ -10125,8 +10125,6 @@ static void pvr_volcanic_emit_dce_draw_common(
       elements = *(const struct pvr_volcanic_dce_indexed_draw_data *)draw_data;
       vtx_offset = elements.vertex_offset;
       first_instance = elements.first_instance;
-      elements.vertex_offset = 0;
-      elements.first_instance = 0;
       if (bisect_draw_zero_verts)
          elements.index_count = 0;
       upload_draw_data = &elements;
@@ -10134,8 +10132,6 @@ static void pvr_volcanic_emit_dce_draw_common(
       direct = *(const struct pvr_volcanic_dce_non_indexed_draw_data *)draw_data;
       vtx_offset = direct.first_vertex;
       first_instance = direct.first_instance;
-      direct.first_vertex = 0;
-      direct.first_instance = 0;
       if (bisect_draw_zero_verts)
          direct.vertex_count = 0;
       upload_draw_data = &direct;
@@ -10245,10 +10241,65 @@ static void pvr_volcanic_emit_dce_draw_common(
          bisect_vs_full_no_doutw)) {
       struct pvr_volcanic_cmd_draw_caches *vbo_caches =
          pvr_volcanic_cmd_ensure_caches(cmd_buffer);
+      /* Only key the PDS cache on vtx_offset/first_instance when the PDS
+       * program actually depends on them (explicit base sysvals, split
+       * instance_id, divisor != 1, or OOB zero-fill).
+       */
+      int64_t key_vtx_offset =
+         pipe->graphics.vertex_pds_info.has_base_vertex ? vtx_offset : 0;
+      uint32_t key_first_instance =
+         (pipe->graphics.vertex_pds_info.has_base_instance ||
+          (instance && pipe->graphics.vertex_pds_info.has_instance_id))
+            ? first_instance
+            : 0U;
+      if (!pipe->graphics.has_gs && !pipe->graphics.is_tess &&
+          pipe->graphics.vertex_attrib_count &&
+          (key_vtx_offset != vtx_offset || key_first_instance != first_instance)) {
+         for (uint32_t a = 0U; a < pipe->graphics.vertex_attrib_count; a++) {
+            if (!pipe->graphics.vertex_attribs[a].vi_dwords)
+               continue;
+            const uint32_t b = pipe->graphics.vertex_attribs[a].binding;
+            if (b >= PVR_VOLCANIC_MAX_VERTEX_BINDINGS ||
+                !(cmd_buffer->draw.vertex_bindings_mask & (1U << b)))
+               continue;
+            const struct pvr_volcanic_vertex_binding_state *binding =
+               &cmd_buffer->draw.vertex_bindings[b];
+            if (!binding->valid || !binding->dev_addr.addr)
+               continue;
+            uint32_t stride = binding->stride;
+            bool is_inst = false;
+            uint32_t divisor = 1U;
+            for (uint32_t p = 0U; p < pipe->graphics.vertex_binding_count; p++) {
+               if (pipe->graphics.vertex_bindings[p].binding == b) {
+                  if (!pipe->graphics.dynamic_stride)
+                     stride = pipe->graphics.vertex_bindings[p].stride;
+                  divisor = pipe->graphics.vertex_bindings[p].divisor;
+                  is_inst = pipe->graphics.vertex_bindings[p].input_rate ==
+                            VK_VERTEX_INPUT_RATE_INSTANCE;
+                  break;
+               }
+            }
+            const uint32_t attr_off = pipe->graphics.vertex_attribs[a].offset;
+            if (is_inst) {
+               const int64_t oob_idx =
+                  (int64_t)pvr_volcanic_instance_attribute_index(first_instance,
+                                                                 instance,
+                                                                 divisor);
+               if (divisor != 1U ||
+                   pvr_volcanic_vertex_base_oob(binding->size, attr_off,
+                                                oob_idx, stride))
+                  key_first_instance = first_instance;
+            } else if (vtx_offset > 0 &&
+                       pvr_volcanic_vertex_base_oob(binding->size, attr_off,
+                                                    vtx_offset, stride)) {
+               key_vtx_offset = vtx_offset;
+            }
+         }
+      }
       /* Spread a pipeline's draws across buckets so a repeated sequence of
        * base instances doesn't evict itself from a single two-way set.
        */
-      const uint32_t vc_bucket = (pvr_volcanic_ptr_hash(pipe) ^ first_instance) &
+      const uint32_t vc_bucket = (pvr_volcanic_ptr_hash(pipe) ^ key_first_instance) &
                                  (PVR_VOLCANIC_VBO_PDS_CACHE_BUCKETS - 1U);
       struct pvr_volcanic_vbo_pds_cache *vc = NULL;
       bool vbo_hit = false;
@@ -10258,8 +10309,8 @@ static void pvr_volcanic_emit_dce_draw_common(
          if (cand->valid_gen != cmd_buffer->cache_gen ||
              cand->pipe != pipe ||
              cand->bindings_mask != cmd_buffer->draw.vertex_bindings_mask ||
-             cand->vtx_offset != vtx_offset ||
-             cand->first_instance != first_instance ||
+             cand->vtx_offset != key_vtx_offset ||
+             cand->first_instance != key_first_instance ||
              cand->instance != instance ||
              (pipe->graphics.vertex_pds_info.has_draw_id && cand->draw_id != draw_id))
             continue;
@@ -10291,10 +10342,21 @@ static void pvr_volcanic_emit_dce_draw_common(
       struct pvr_volcanic_compute_pds_prog vbo_prog;
       uint32_t vbo_data_offset = 0U;
       uint32_t vbo_code_offset = 0U;
-      if (pvr_volcanic_patch_vertex_span(&pipe->graphics.vertex_span,
+      const bool span_in_bounds =
+         pipe->graphics.vertex_span.bytes &&
+         (vtx_offset < 0 ||
+          ((cmd_buffer->draw.vertex_bindings_mask &
+            BITFIELD_BIT(pipe->graphics.vertex_span.binding)) &&
+           !pvr_volcanic_vertex_base_oob(
+              cmd_buffer->draw.vertex_bindings[pipe->graphics.vertex_span.binding].size,
+              pipe->graphics.vertex_span.offset,
+              vtx_offset,
+              pipe->graphics.vertex_span.data[1])));
+      if (span_in_bounds &&
+          pvr_volcanic_patch_vertex_span(&pipe->graphics.vertex_span,
                                          cmd_buffer->draw.vertex_bindings,
                                          cmd_buffer->draw.vertex_bindings_mask,
-                                         vtx_offset,
+                                         0,
                                          &vbo_prog))
          goto upload_vbo;
 
@@ -10343,14 +10405,19 @@ static void pvr_volcanic_emit_dce_draw_common(
          attrs[n_attrs].offset = pipe->graphics.vertex_attribs[a].offset;
          attrs[n_attrs].stride = is_inst && divisor != 1 ? 0 : stride;
          attrs[n_attrs].instanced = is_inst;
-         const int64_t index = is_inst
+         const int64_t oob_index = is_inst
             ? (int64_t)pvr_volcanic_instance_attribute_index(first_instance, instance, divisor)
             : vtx_offset;
+         const int64_t ddmad_index = is_inst
+            ? (divisor != 1
+                  ? oob_index
+                  : (int64_t)instance)
+            : 0;
          const struct pvr_volcanic_vertex_binding_state *binding =
             &cmd_buffer->draw.vertex_bindings[b];
          const uint32_t offset = attrs[n_attrs].offset;
          attrs[n_attrs].zero_fill =
-            pvr_volcanic_vertex_base_oob(binding->size, offset, index, stride);
+            pvr_volcanic_vertex_base_oob(binding->size, offset, oob_index, stride);
          if (attrs[n_attrs].zero_fill) {
             /* No dynamic vertex or instance index can bring this fetch
              * back in bounds. Keep the DMA on the device's zero page.
@@ -10358,7 +10425,7 @@ static void pvr_volcanic_emit_dce_draw_common(
             attrs[n_attrs].base = device->null_state.zero_bo->vma->dev_addr.addr;
             attrs[n_attrs].stride = 0;
          } else {
-            attrs[n_attrs].base = binding->dev_addr.addr + offset + (uint64_t)index * stride;
+            attrs[n_attrs].base = binding->dev_addr.addr + offset + (uint64_t)ddmad_index * stride;
          }
          n_attrs++;
       }
@@ -10407,7 +10474,7 @@ static void pvr_volcanic_emit_dce_draw_common(
       }
 
       struct pvr_volcanic_vertex_pds_info pds_info = pipe->graphics.vertex_pds_info;
-      pds_info.instance_id = instance;
+      pds_info.instance_id = instance ? first_instance + instance : 0U;
       pds_info.draw_id = draw_id;
       pvr_volcanic_emit_vertex_pds_vbo_multi(
          &device->pdevice->dev_info,
@@ -10463,8 +10530,8 @@ upload_vbo:
             vc->binding_sizes[b] = cmd_buffer->draw.vertex_bindings[b].size;
             vc->binding_strides[b] = cmd_buffer->draw.vertex_bindings[b].stride;
          }
-         vc->vtx_offset = vtx_offset;
-         vc->first_instance = first_instance;
+         vc->vtx_offset = key_vtx_offset;
+         vc->first_instance = key_first_instance;
          vc->instance = instance;
          vc->draw_id = draw_id;
          vc->code_addr = vs_pds_code_addr;

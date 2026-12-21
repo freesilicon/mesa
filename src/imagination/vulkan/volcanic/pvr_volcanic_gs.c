@@ -499,7 +499,7 @@ pvr_gs_rewrite_vs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *da
       nir_def_replace(&intr->def, ctx->base_v);
       return true;
    case nir_intrinsic_load_instance_id:
-      nir_def_replace(&intr->def, ctx->inst_idx);
+      nir_def_replace(&intr->def, nir_iadd(b, ctx->first_inst, ctx->inst_idx));
       return true;
    case nir_intrinsic_load_base_instance:
       nir_def_replace(&intr->def, ctx->first_inst);
