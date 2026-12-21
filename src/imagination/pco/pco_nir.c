@@ -1637,11 +1637,22 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (is_volcanic)
       pco_nir_lower_volcanic_sub32(nir);
 
-   const unsigned subgroup_size = pco_ctx_subgroup_size(ctx);
+   const unsigned hw_subgroup_size = pco_ctx_subgroup_size(ctx);
+   const unsigned subgroup_size =
+      (is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.api_subgroup_size &&
+       util_is_power_of_two_nonzero(nir->info.api_subgroup_size) &&
+       nir->info.api_subgroup_size >= ROGUE_MAX_INSTANCES_PER_TASK &&
+       nir->info.api_subgroup_size <= hw_subgroup_size)
+         ? nir->info.api_subgroup_size
+         : hw_subgroup_size;
    const unsigned ballot_components = DIV_ROUND_UP(subgroup_size, 32U);
+   assert(util_is_power_of_two_nonzero(hw_subgroup_size) &&
+          hw_subgroup_size >= ROGUE_MAX_INSTANCES_PER_TASK &&
+          hw_subgroup_size <= VOLCANIC_MAX_INSTANCES_PER_TASK);
    assert(util_is_power_of_two_nonzero(subgroup_size) &&
           subgroup_size >= ROGUE_MAX_INSTANCES_PER_TASK &&
-          subgroup_size <= VOLCANIC_MAX_INSTANCES_PER_TASK);
+          subgroup_size <= hw_subgroup_size);
    assert(ballot_components >= 1U && ballot_components <= 4U);
 
    if (is_volcanic && !internal && nir->info.stage == MESA_SHADER_COMPUTE) {
@@ -1669,7 +1680,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(pre_progress, nir, nir_opt_loop);
          if (!nir->info.workgroup_size_variable &&
              PVR_GET_FEATURE_VALUE(ctx->dev_info, cdm_control_stream_format, 0U) == 5U &&
-             nir_static_workgroup_size(nir) <= subgroup_size)
+             nir_static_workgroup_size(nir) <= hw_subgroup_size)
             NIR_PASS(pre_progress, nir, volcanic_batch_lane_loops);
          if (!avoid_unroll)
             NIR_PASS(pre_progress, nir, nir_opt_loop_unroll);
@@ -1690,13 +1701,14 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             (nir->info.stage == MESA_SHADER_COMPUTE) || !is_volcanic,
          .lower_subgroup_masks = true,
          .lower_relative_shuffle = true,
+         .lower_quad = is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE,
          .lower_quad_vote = true,
          .lower_elect = true,
          .lower_rotate_to_shuffle = true,
          .lower_rotate_clustered_to_shuffle = true,
          .lower_inverse_ballot = true,
          /* nir_lower_subgroups asserts ballot_components == 1 for boolean
-          * reduce/shuffle; on 128-wide Volcanic (uvec4 ballot), pco_nir_lower_subgroups
+          * reduce/shuffle; on 64/128-wide Volcanic, pco_nir_lower_subgroups
           * lowers boolean reduce/scan/shuffle/read_invocation directly.
           */
          .lower_boolean_reduce = ballot_components == 1U,
@@ -1706,7 +1718,8 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (is_volcanic)
       NIR_PASS(_, nir, nir_opt_cse);
 
-   NIR_PASS(_, nir, pco_nir_lower_subgroups, subgroup_size, is_volcanic);
+   NIR_PASS(_, nir, pco_nir_lower_subgroups, subgroup_size, hw_subgroup_size,
+            is_volcanic);
 
    NIR_PASS(_,
             nir,

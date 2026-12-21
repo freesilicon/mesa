@@ -55,7 +55,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          28U
+#define PVR_VOLCANIC_CACHE_VERSION          29U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -217,6 +217,7 @@ struct pvr_volcanic_cs_cache_header {
    uint32_t version;
    uint32_t binary_size;
    uint32_t workgroup_size[3];
+   uint32_t subgroup_size;
    uint32_t shared_size;
    uint32_t nir_instr_count;
    uint32_t usc_temps;
@@ -424,6 +425,7 @@ pvr_volcanic_fill_cs_cache_header(struct pvr_volcanic_cs_cache_header *hdr,
    hdr->binary_size = pipeline->compute.binary_size;
    memcpy(hdr->workgroup_size, pipeline->compute.workgroup_size,
           sizeof(hdr->workgroup_size));
+   hdr->subgroup_size = pipeline->compute.subgroup_size;
    hdr->shared_size = pipeline->compute.shared_size;
    hdr->nir_instr_count = pipeline->compute.nir_instr_count;
    hdr->usc_temps = pipeline->compute.usc_temps;
@@ -495,7 +497,9 @@ pvr_volcanic_restore_cs_pipeline(struct pvr_device *device,
 
    memcpy(pipeline->compute.workgroup_size, hdr->workgroup_size,
           sizeof(hdr->workgroup_size));
-   pipeline->compute.subgroup_size = pipeline->target_info.subgroup_size;
+   pipeline->compute.subgroup_size =
+      hdr->subgroup_size ? hdr->subgroup_size
+                         : pipeline->target_info.subgroup_size;
    pipeline->compute.max_instances =
       volcanic_get_max_instances_per_task(dev_info);
    pipeline->compute.shared_size = hdr->shared_size;
@@ -3589,7 +3593,9 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          MAX2(nir->info.workgroup_size[1], 1U);
       pipeline->compute.workgroup_size[2] =
          MAX2(nir->info.workgroup_size[2], 1U);
-      pipeline->compute.subgroup_size = pipeline->target_info.subgroup_size;
+      pipeline->compute.subgroup_size =
+         nir->info.api_subgroup_size ? nir->info.api_subgroup_size
+                                     : pipeline->target_info.subgroup_size;
       pipeline->compute.max_instances =
          volcanic_get_max_instances_per_task(dev_info);
       pipeline->compute.shared_size = nir->info.shared_size;
@@ -8847,7 +8853,7 @@ VkResult PVR_PER_ARCH(GetPipelineExecutablePropertiesKHR)(
          props->stages = VK_SHADER_STAGE_COMPUTE_BIT;
          VK_COPY_STR(props->name, "compute");
          VK_COPY_STR(props->description, "Volcanic Vulkan Compute Shader");
-         props->subgroupSize = device->pdevice->vk.properties.subgroupSize;
+         props->subgroupSize = pipeline->compute.subgroup_size;
       }
    } else if (pipeline->type == PVR_PIPELINE_TYPE_GRAPHICS) {
       if (pipeline->graphics.stage_mask & VK_SHADER_STAGE_VERTEX_BIT) {

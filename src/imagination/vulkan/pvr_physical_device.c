@@ -923,6 +923,7 @@ static bool pvr_physical_device_get_properties(
          VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
          VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
          VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
+         (is_volcanic ? VK_SUBGROUP_FEATURE_QUAD_BIT : 0) |
          VK_SUBGROUP_FEATURE_ROTATE_BIT |
          VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT,
       .subgroupQuadOperationsInAllStages = false,
@@ -1111,9 +1112,11 @@ static bool pvr_physical_device_get_properties(
       .integerDotProductAccumulatingSaturating64BitMixedSignednessAccelerated = false,
 
       /* Vulkan 1.3 / VK_EXT_subgroup_size_control */
-      .minSubgroupSize = subgroup_size,
+      .minSubgroupSize = is_volcanic ? 32U : subgroup_size,
       .maxSubgroupSize = subgroup_size,
-      .maxComputeWorkgroupSubgroups = max_compute_wg_invocations / subgroup_size,
+      .maxComputeWorkgroupSubgroups =
+         is_volcanic ? max_compute_wg_invocations / 32U
+                     : max_compute_wg_invocations / subgroup_size,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* Vulkan 1.2 / VK_KHR_timeline_semaphore */
