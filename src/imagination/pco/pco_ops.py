@@ -588,3 +588,7 @@ O_FCOS = pseudo_op('fcos', OM_ALU, 1, 1)
 
 # Volcanic unsigned packed byte dot product with a wrapping 32-bit accumulator.
 O_UDOT8 = pseudo_op('udot8', [OM_EXEC_CND, OM_END], 1, 3)
+
+# Volcanic native ISA_FOP quad-swap operations (op 5/6).
+O_QUAD_SWAP_X = pseudo_op('quad_swap_x', OM_ALU, 1, 1)
+O_QUAD_SWAP_Y = pseudo_op('quad_swap_y', OM_ALU, 1, 1)

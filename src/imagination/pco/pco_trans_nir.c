@@ -1443,20 +1443,36 @@ static pco_instr *trans_store_common_store(trans_ctx *tctx,
                          .rpt = chans);
 }
 
+static inline bool
+shader_has_global_shmem(const pco_shader *shader)
+{
+   if (shader->stage == MESA_SHADER_COMPUTE)
+      return shader->data.cs.global_shmem && shader->data.cs.shmem.count > 0U;
+   if (shader->stage == MESA_SHADER_FRAGMENT)
+      return shader->data.fs.global_shmem && shader->data.fs.shmem.count > 0U;
+   return false;
+}
+
+static inline pco_range
+shader_global_shmem_range(const pco_shader *shader)
+{
+   if (shader->stage == MESA_SHADER_COMPUTE)
+      return shader->data.cs.shmem;
+   assert(shader->stage == MESA_SHADER_FRAGMENT);
+   return shader->data.fs.shmem;
+}
+
 static pco_instr *trans_load_shared_base_ptr(trans_ctx *tctx, pco_ref dest)
 {
-   assert(tctx->stage == MESA_SHADER_COMPUTE);
-   assert(tctx->shader->data.cs.shmem.count > 0);
-   assert(tctx->shader->data.cs.global_shmem);
+   assert(shader_has_global_shmem(tctx->shader));
 
    unsigned chans = pco_ref_get_chans(dest);
    assert(chans == 2);
    assert(pco_ref_get_bits(dest) == 32);
 
+   pco_range shmem = shader_global_shmem_range(tctx->shader);
    pco_ref shmem_base_addr =
-      pco_ref_hwreg_vec(tctx->shader->data.cs.shmem.start,
-                        PCO_REG_CLASS_SHARED,
-                        chans);
+      pco_ref_hwreg_vec(shmem.start, PCO_REG_CLASS_SHARED, chans);
 
    return pco_mov(&tctx->b, dest, shmem_base_addr, .rpt = chans);
 }
@@ -3836,7 +3852,7 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
           nir_intrinsic_memory_modes(intr) == nir_var_mem_shared &&
           volcanic_reduction_barrier(&intr->instr))
          return NULL;
-      if (!tctx->shader->data.cs.global_shmem || !tctx->shader->data.cs.shmem.count) {
+      if (!shader_has_global_shmem(tctx->shader)) {
          nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
          if (tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
              (modes & nir_var_mem_shared) &&
@@ -3845,10 +3861,11 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
          }
          return NULL;
       }
+      pco_range shmem = shader_global_shmem_range(tctx->shader);
       return pco_idf(&tctx->b, pco_ref_drc(PCO_DRC_0),
-                     pco_ref_hwreg_vec(tctx->shader->data.cs.shmem.start,
-                                       PCO_REG_CLASS_SHARED, 2),
+                     pco_ref_hwreg_vec(shmem.start, PCO_REG_CLASS_SHARED, 2),
                      .workgroup_local =
+                        (tctx->stage == MESA_SHADER_COMPUTE) &&
                         (single_slot_workgroup(tctx) ||
                          (nir_intrinsic_memory_scope(intr) <= SCOPE_SUBGROUP &&
                           nir_intrinsic_execution_scope(intr) <= SCOPE_SUBGROUP)) &&
@@ -4006,6 +4023,14 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       instr = pco_savl(&tctx->b, dest);
       break;
    }
+
+   case nir_intrinsic_quad_swap_horizontal:
+      instr = pco_quad_swap_x(&tctx->b, dest, src[0]);
+      break;
+
+   case nir_intrinsic_quad_swap_vertical:
+      instr = pco_quad_swap_y(&tctx->b, dest, src[0]);
+      break;
 
    case nir_intrinsic_vote_any:
    case nir_intrinsic_vote_all:

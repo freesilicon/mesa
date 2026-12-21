@@ -1244,6 +1244,11 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
          cmd_buffer->spill_bo = NULL;
          cmd_buffer->spill_bo_size = 0U;
       }
+      if (cmd_buffer->fs_sg_shmem_bo) {
+         pvr_bo_free(cmd_buffer->device, cmd_buffer->fs_sg_shmem_bo);
+         cmd_buffer->fs_sg_shmem_bo = NULL;
+         cmd_buffer->fs_sg_shmem_bo_size = 0U;
+      }
    }
    memset(&cmd_buffer->tess_grid, 0, sizeof(cmd_buffer->tess_grid));
    memset(cmd_buffer->tess_grid_vbos, 0, sizeof(cmd_buffer->tess_grid_vbos));
@@ -2914,6 +2919,49 @@ static void pvr_volcanic_clear_shared_gap(uint32_t *image,
    if (*initialized < start)
       memset(image + *initialized, 0, (start - *initialized) * sizeof(*image));
    *initialized = MAX2(*initialized, start + count);
+}
+
+static bool
+pvr_volcanic_write_slot_bo(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                           struct pvr_bo **bo,
+                           size_t *bo_size,
+                           uint32_t *sh_buf,
+                           unsigned total_sh_dw,
+                           unsigned shmem_bytes,
+                           pco_range range)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   if (range.count >= 2U && shmem_bytes > 0U &&
+       range.start + 2U <= total_sh_dw) {
+      const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+      const uint32_t num_clusters =
+         MAX2(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U), 6U);
+      const uint32_t stride = pco_global_shmem_stride(shmem_bytes);
+      const size_t req_bytes =
+         ALIGN_POT((size_t)num_clusters * 128ULL * stride, 4096ULL);
+      if (!*bo || *bo_size < req_bytes) {
+         struct pvr_bo *sbo = NULL;
+         VkResult sres = pvr_bo_alloc(device,
+                                      device->heaps.general_heap,
+                                      req_bytes,
+                                      4096U,
+                                      0U,
+                                      &sbo);
+         if (sres != VK_SUCCESS || !sbo) {
+            cmd_buffer->status = sres != VK_SUCCESS ? sres
+                                                    : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            return false;
+         }
+         if (*bo)
+            list_addtail(&(*bo)->link, &cmd_buffer->bo_list);
+         *bo = sbo;
+         *bo_size = req_bytes;
+      }
+      const uint64_t sva = (*bo)->vma->dev_addr.addr;
+      sh_buf[range.start + 0U] = (uint32_t)(sva & 0xffffffffULL);
+      sh_buf[range.start + 1U] = (uint32_t)(sva >> 32);
+   }
+   return true;
 }
 
 static bool
@@ -8039,8 +8087,14 @@ static bool pvr_volcanic_build_stage_sh_pds(
    /* Descriptor generations do not distinguish views. Use the full SH
     * image cache when the stage reads ViewIndex.
     */
+   const uint32_t sg_shmem_size =
+      fragment ? pipe->graphics.fs_sg_shmem_size : 0U;
+   const uint32_t sg_shmem_start =
+      fragment ? pipe->graphics.fs_sg_shmem_start : 0U;
+   const uint32_t sg_shmem_count =
+      fragment ? pipe->graphics.fs_sg_shmem_count : 0U;
    const bool use_template = !view.count && !scratch_size && !spill_size &&
-                             !xfb_active &&
+                             !sg_shmem_size && !xfb_active &&
                              (fragment || !pipe->graphics.vs_gs_out_va_count);
 
    /* A vertex stage with only push constants needs neither a descriptor
@@ -8247,7 +8301,12 @@ static bool pvr_volcanic_build_stage_sh_pds(
                                        &cmd_buffer->spill_bo,
                                        &cmd_buffer->spill_bo_size,
                                        sh_buf, total_sh_dw, spill_size,
-                                       (pco_range){ .start = spill_start, .count = spill_count }))
+                                       (pco_range){ .start = spill_start, .count = spill_count }) ||
+       !pvr_volcanic_write_slot_bo(cmd_buffer,
+                                   &cmd_buffer->fs_sg_shmem_bo,
+                                   &cmd_buffer->fs_sg_shmem_bo_size,
+                                   sh_buf, total_sh_dw, sg_shmem_size,
+                                   (pco_range){ .start = sg_shmem_start, .count = sg_shmem_count }))
       return false;
 
    for (uint32_t s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
