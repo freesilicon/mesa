@@ -507,17 +507,74 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
    pvr_bo_destroy_now(device, pvr_bo);
 }
 
+static void
+pvr_bo_suballocator_remove_cached_locked(struct pvr_suballocator *allocator,
+                                         uint32_t idx,
+                                         struct pvr_bo *bo)
+{
+   const uint64_t bo_size = bo->bo ? bo->bo->size : 0ULL;
+   const uint32_t last = --allocator->bo_cached_count;
+   if (allocator->max_cached_total_bytes && idx < last) {
+      memmove(&allocator->bo_cached[idx],
+              &allocator->bo_cached[idx + 1U],
+              (last - idx) * sizeof(allocator->bo_cached[0]));
+   } else if (idx < last) {
+      allocator->bo_cached[idx] = allocator->bo_cached[last];
+   }
+   allocator->bo_cached[last] = NULL;
+   if (allocator->bo_cached_bytes >= bo_size)
+      allocator->bo_cached_bytes -= bo_size;
+   else
+      allocator->bo_cached_bytes = 0ULL;
+}
+
+static void
+pvr_bo_suballocator_evict_one_locked(struct pvr_suballocator *allocator,
+                                     uint32_t idx)
+{
+   struct pvr_bo *evict = allocator->bo_cached[idx];
+   pvr_bo_suballocator_remove_cached_locked(allocator, idx, evict);
+   evict->cache_allocator = NULL;
+   pvr_bo_free(allocator->device, evict);
+}
+
+static void
+pvr_bo_suballocator_trim_cached_locked(struct pvr_suballocator *allocator)
+{
+   for (uint32_t i = 0U; i < allocator->bo_cached_count; i++) {
+      if (allocator->bo_cached[i])
+         allocator->bo_cached[i]->cache_allocator = NULL;
+      pvr_bo_free(allocator->device, allocator->bo_cached[i]);
+      allocator->bo_cached[i] = NULL;
+   }
+   allocator->bo_cached_count = 0U;
+   allocator->bo_cached_bytes = 0ULL;
+}
+
 static bool pvr_bo_suballocator_try_cache_locked(struct pvr_suballocator *allocator,
                                                  struct pvr_bo *pvr_bo)
 {
    const uint64_t max_cached_size =
-      MAX2((uint64_t)allocator->default_size, 256U * 1024U);
+      allocator->max_cached_bo_size
+         ? allocator->max_cached_bo_size
+         : MAX2((uint64_t)allocator->default_size, 256U * 1024U);
    if (allocator->bo_cached_count >= PVR_SUBALLOC_CACHE_SIZE || !pvr_bo->bo ||
        pvr_bo->bo->size > max_cached_size)
       return false;
 
+   if (allocator->max_cached_total_bytes) {
+      if (pvr_bo->bo->size > allocator->max_cached_total_bytes)
+         return false;
+      while (allocator->bo_cached_count > 0U &&
+             allocator->bo_cached_bytes + pvr_bo->bo->size >
+                allocator->max_cached_total_bytes) {
+         pvr_bo_suballocator_evict_one_locked(allocator, 0U);
+      }
+   }
+
    p_atomic_set(&pvr_bo->ref_count, 1U);
    allocator->bo_cached[allocator->bo_cached_count++] = pvr_bo;
+   allocator->bo_cached_bytes += pvr_bo->bo->size;
    return true;
 }
 
@@ -543,13 +600,37 @@ static struct pvr_bo *pvr_bo_suballocator_pop_cached_locked(
    uint64_t size,
    uint64_t align)
 {
+   if (allocator->max_cached_bo_size) {
+      const uint64_t max_fit =
+         (size <= UINT64_MAX / 2U) ? (size * 2U) : UINT64_MAX;
+      bool found = false;
+      uint32_t best_idx = 0U;
+      uint64_t best_size = UINT64_MAX;
+      for (uint32_t i = allocator->bo_cached_count; i > 0U; i--) {
+         struct pvr_bo *candidate = allocator->bo_cached[i - 1U];
+         if (!candidate->bo)
+            continue;
+         const uint64_t cand_size = candidate->bo->size;
+         if (cand_size >= size && cand_size <= max_fit &&
+             (candidate->vma->dev_addr.addr & (align - 1U)) == 0U &&
+             (!found || cand_size < best_size)) {
+            found = true;
+            best_idx = i - 1U;
+            best_size = cand_size;
+         }
+      }
+      if (!found)
+         return NULL;
+      struct pvr_bo *best = allocator->bo_cached[best_idx];
+      pvr_bo_suballocator_remove_cached_locked(allocator, best_idx, best);
+      return best;
+   }
+
    for (uint32_t i = allocator->bo_cached_count; i > 0U; i--) {
       struct pvr_bo *candidate = allocator->bo_cached[i - 1U];
       if (size <= candidate->bo->size &&
           (candidate->vma->dev_addr.addr & (align - 1U)) == 0U) {
-         allocator->bo_cached[i - 1U] =
-            allocator->bo_cached[--allocator->bo_cached_count];
-         allocator->bo_cached[allocator->bo_cached_count] = NULL;
+         pvr_bo_suballocator_remove_cached_locked(allocator, i - 1U, candidate);
          return candidate;
       }
    }
@@ -580,12 +661,7 @@ VkResult pvr_bo_alloc_cached(struct pvr_suballocator *allocator,
                                   &bo);
    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
       simple_mtx_lock(&allocator->mtx);
-      for (uint32_t i = 0U; i < allocator->bo_cached_count; i++) {
-         allocator->bo_cached[i]->cache_allocator = NULL;
-         pvr_bo_free(allocator->device, allocator->bo_cached[i]);
-         allocator->bo_cached[i] = NULL;
-      }
-      allocator->bo_cached_count = 0U;
+      pvr_bo_suballocator_trim_cached_locked(allocator);
       simple_mtx_unlock(&allocator->mtx);
 
       result = pvr_bo_alloc(allocator->device,
@@ -698,6 +774,7 @@ void pvr_bo_suballocator_fini(struct pvr_suballocator *allocator)
       allocator->bo_cached[i] = NULL;
    }
    allocator->bo_cached_count = 0U;
+   allocator->bo_cached_bytes = 0ULL;
 
    simple_mtx_destroy(&allocator->mtx);
 }
@@ -715,6 +792,7 @@ void pvr_bo_suballocator_fini_unquiesced_host(struct pvr_suballocator *allocator
       allocator->bo_cached[i] = NULL;
    }
    allocator->bo_cached_count = 0U;
+   allocator->bo_cached_bytes = 0ULL;
 
    simple_mtx_destroy(&allocator->mtx);
 }
@@ -828,12 +906,7 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
                             &allocator->bo);
       if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
           allocator->bo_cached_count > 0U) {
-         for (uint32_t i = 0U; i < allocator->bo_cached_count; i++) {
-            allocator->bo_cached[i]->cache_allocator = NULL;
-            pvr_bo_free(allocator->device, allocator->bo_cached[i]);
-            allocator->bo_cached[i] = NULL;
-         }
-         allocator->bo_cached_count = 0U;
+         pvr_bo_suballocator_trim_cached_locked(allocator);
          result = pvr_bo_alloc(allocator->device,
                                allocator->heap,
                                alloc_size64,

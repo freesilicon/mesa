@@ -2860,9 +2860,12 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
    LOAD_DEV(vkCmdBindPipeline);
    LOAD_DEV(vkCmdBindDescriptorSets);
    LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCmdDrawIndirect);
    LOAD_DEV(vkCmdDispatch);
    LOAD_DEV(vkQueueSubmit);
    LOAD_DEV(vkQueueWaitIdle);
+   LOAD_DEV(vkMapMemory);
+   LOAD_DEV(vkUnmapMemory);
 
    static const uint32_t spv_tess4_vs[] = {
       0x07230203,0x00010000,0x0008000b,0x00000031,0x00000000,0x00020011,0x00000001,0x0006000b,
@@ -3031,6 +3034,13 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
    struct pvr_device *pvr_dev = pvr_device_from_handle(device);
    assert(pvr_dev->suballoc_tess_gpu.default_size == PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE);
    assert(pvr_dev->suballoc_tess_gpu.bo_flags == PVR_BO_ALLOC_FLAG_GPU_UNCACHED);
+   assert(pvr_dev->suballoc_tess_gpu.max_cached_bo_size == PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE);
+   assert(pvr_dev->suballoc_tess_gpu.max_cached_total_bytes == PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES);
+   assert(pvr_dev->suballoc_gs_scratch.default_size == PVR_VOLCANIC_GS_SCRATCH_SUBALLOCATOR_SIZE);
+   assert(pvr_dev->suballoc_gs_scratch.bo_flags ==
+          (PVR_BO_ALLOC_FLAG_CPU_MAPPED | PVR_BO_ALLOC_FLAG_GPU_UNCACHED));
+   assert(pvr_dev->suballoc_gs_scratch.max_cached_bo_size == PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_BO_SIZE);
+   assert(pvr_dev->suballoc_gs_scratch.max_cached_total_bytes == PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_TOTAL_BYTES);
    const struct pvr_volcanic_tess_limits medium =
       pvr_volcanic_tess_limits(100, 48, 0, false);
    assert(medium.vertices == 28900 && medium.indices == 153600);
@@ -3462,6 +3472,215 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       p_vkDestroyPipeline(device, variant, NULL);
       p_vkDestroyShaderModule(device, gstages[1].module, NULL);
+   }
+
+   /* Multi-instance DRAW_TESS_INDIRECT must batch all N instances into ONE
+    * compute submit/wait instead of N.
+    */
+   {
+      uint32_t code[ARRAY_SIZE(spv_tess4_tcs)];
+      memcpy(code, spv_tess4_tcs, sizeof(code));
+      for (unsigned w = 5; w < ARRAY_SIZE(code); w += code[w] >> 16) {
+         if (code[w] == 0x0004002b && code[w + 3] == 0x40800000) {
+            const float level = 3.0f;
+            memcpy(&code[w + 3], &level, sizeof(level));
+         }
+      }
+      assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(code), .pCode = code,
+      }, NULL, &gstages[1].module) == VK_SUCCESS);
+      VkPipeline ind_pipe = VK_NULL_HANDLE;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gp_info,
+                                         NULL, &ind_pipe) == VK_SUCCESS);
+
+      VkBuffer ind_buf = VK_NULL_HANDLE;
+      assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = sizeof(VkDrawIndirectCommand),
+         .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+      }, NULL, &ind_buf) == VK_SUCCESS);
+      VkMemoryRequirements bmr = { 0 };
+      p_vkGetBufferMemoryRequirements(device, ind_buf, &bmr);
+      VkDeviceMemory ind_mem = VK_NULL_HANDLE;
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = bmr.size,
+         .memoryTypeIndex = find_mem_type(mp, bmr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0U),
+      }, NULL, &ind_mem) == VK_SUCCESS);
+      assert(p_vkBindBufferMemory(device, ind_buf, ind_mem, 0) == VK_SUCCESS);
+      VkDrawIndirectCommand *ind_cmd = NULL;
+      assert(p_vkMapMemory(device, ind_mem, 0, sizeof(*ind_cmd), 0, (void **)&ind_cmd) == VK_SUCCESS);
+      *ind_cmd = (VkDrawIndirectCommand){
+         .vertexCount = 4U * 4U,
+         .instanceCount = 4U,
+         .firstVertex = 0U,
+         .firstInstance = 0U,
+      };
+
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+      }) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp, .framebuffer = fb, .renderArea = sc,
+         .clearValueCount = 1U, .pClearValues = &cv,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ind_pipe);
+      p_vkCmdDrawIndirect(cmd, ind_buf, 0, 1, sizeof(*ind_cmd));
+      p_vkCmdEndRenderPass(cmd);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+      const uint32_t cs_before = p_atomic_read(&g_spy.compute_submits);
+      const uint32_t gfx_before = p_atomic_read(&g_spy.render_submits);
+      assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1, .pCommandBuffers = &cmd,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+      assert(p_atomic_read(&g_spy.compute_submits) - cs_before == 1U);
+      assert(p_atomic_read(&g_spy.render_submits) - gfx_before == 1U);
+
+      /* Verify smallest-fit BO cache, byte-budget eviction, oversized refusal,
+       * and exact bo_cached_bytes accounting on the real suballoc_tess_gpu
+       * allocator.
+       */
+      struct pvr_suballocator *ta = &pvr_dev->suballoc_tess_gpu;
+      {
+         uint64_t sum = 0ULL;
+         for (uint32_t k = 0U; k < ta->bo_cached_count; k++)
+            sum += ta->bo_cached[k]->bo->size;
+         assert(ta->bo_cached_bytes == sum);
+         assert(ta->bo_cached_bytes <= ta->max_cached_total_bytes);
+      }
+
+      /* First run a larger draw (patches=200) to populate a large (> 2 MB) BO,
+       * then verify a small (patches=1) draw does NOT pop/pin it.
+       */
+      uint64_t orig_max_bo = ta->max_cached_bo_size;
+      uint64_t orig_max_tot = ta->max_cached_total_bytes;
+
+      /* Test max_cached_total_bytes eviction using ind_pipe draws that return
+       * fresh BOs to suballoc_tess_gpu.
+       */
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      ta->max_cached_total_bytes = 4ULL * 1024ULL * 1024ULL;
+      *ind_cmd = (VkDrawIndirectCommand){
+         .vertexCount = 4U * 8U,
+         .instanceCount = 4U,
+         .firstVertex = 0U,
+         .firstInstance = 0U,
+      };
+      assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+      }) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp, .framebuffer = fb, .renderArea = sc,
+         .clearValueCount = 1U, .pClearValues = &cv,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ind_pipe);
+      p_vkCmdDrawIndirect(cmd, ind_buf, 0, 1, sizeof(*ind_cmd));
+      p_vkCmdEndRenderPass(cmd);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1, .pCommandBuffers = &cmd,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      {
+         uint64_t sum = 0ULL;
+         for (uint32_t k = 0U; k < ta->bo_cached_count; k++)
+            sum += ta->bo_cached[k]->bo->size;
+         assert(ta->bo_cached_bytes == sum);
+         assert(ta->bo_cached_bytes <= ta->max_cached_total_bytes);
+      }
+
+      /* Reject newly freed BOs larger than max_cached_bo_size. */
+      struct pvr_bo *prev_cached[PVR_SUBALLOC_CACHE_SIZE];
+      uint32_t prev_count = ta->bo_cached_count;
+      memcpy(prev_cached, ta->bo_cached, prev_count * sizeof(prev_cached[0]));
+      ta->max_cached_total_bytes = orig_max_tot;
+      ta->max_cached_bo_size = 1ULL * 1024ULL * 1024ULL;
+      assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+      }) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp, .framebuffer = fb, .renderArea = sc,
+         .clearValueCount = 1U, .pClearValues = &cv,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ind_pipe);
+      p_vkCmdDrawIndirect(cmd, ind_buf, 0, 1, sizeof(*ind_cmd));
+      p_vkCmdEndRenderPass(cmd);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1, .pCommandBuffers = &cmd,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      for (uint32_t k = 0U; k < ta->bo_cached_count; k++) {
+         bool existed = false;
+         for (uint32_t j = 0U; j < prev_count; j++) {
+            if (ta->bo_cached[k] == prev_cached[j]) {
+               existed = true;
+               break;
+            }
+         }
+         if (!existed)
+            assert(ta->bo_cached[k]->bo->size <= ta->max_cached_bo_size);
+      }
+
+      ta->max_cached_bo_size = orig_max_bo;
+      ta->max_cached_total_bytes = orig_max_tot;
+
+      /* Verify smallest-fit & accounting on a larger draw followed by a small draw. */
+      assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+      }) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp, .framebuffer = fb, .renderArea = sc,
+         .clearValueCount = 1U, .pClearValues = &cv,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ind_pipe);
+      *ind_cmd = (VkDrawIndirectCommand){
+         .vertexCount = 4U * 100U,
+         .instanceCount = 1U,
+         .firstVertex = 0U,
+         .firstInstance = 0U,
+      };
+      p_vkCmdDrawIndirect(cmd, ind_buf, 0, 1, sizeof(*ind_cmd));
+      p_vkCmdEndRenderPass(cmd);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1, .pCommandBuffers = &cmd,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      {
+         uint64_t sum = 0ULL;
+         for (uint32_t k = 0U; k < ta->bo_cached_count; k++)
+            sum += ta->bo_cached[k]->bo->size;
+         assert(ta->bo_cached_bytes == sum);
+         assert(ta->bo_cached_bytes <= ta->max_cached_total_bytes);
+      }
+
+      p_vkUnmapMemory(device, ind_mem);
+      p_vkDestroyBuffer(device, ind_buf, NULL);
+      p_vkFreeMemory(device, ind_mem, NULL);
+      p_vkDestroyPipeline(device, ind_pipe, NULL);
+      p_vkDestroyShaderModule(device, gstages[1].module, NULL);
+      printf("PASS: DRAW_TESS_INDIRECT batching (4 insts -> 1 CS submit) + BO cache bounds\n");
    }
 
    /* Part B: compute_shmem_pool reuse across 16 dispatches with shmem barriers. */

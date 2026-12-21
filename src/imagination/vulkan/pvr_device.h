@@ -251,6 +251,7 @@ struct pvr_device {
    struct pvr_suballocator suballoc_general;
    struct pvr_suballocator suballoc_general_uncached;
    struct pvr_suballocator suballoc_tess_gpu;
+   struct pvr_suballocator suballoc_gs_scratch;
    struct pvr_suballocator suballoc_pds;
    struct pvr_suballocator suballoc_pds_indirect;
    struct pvr_suballocator suballoc_texture_state;

@@ -772,6 +772,11 @@ struct pvr_volcanic_shmem_patch {
 };
 
 #define PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE (2U * 1024U * 1024U)
+#define PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE (16ULL * 1024ULL * 1024ULL)
+#define PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES (64ULL * 1024ULL * 1024ULL)
+#define PVR_VOLCANIC_GS_SCRATCH_SUBALLOCATOR_SIZE (4U * 1024U * 1024U)
+#define PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_BO_SIZE (64ULL * 1024ULL * 1024ULL)
+#define PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_TOTAL_BYTES (96ULL * 1024ULL * 1024ULL)
 #define PVR_VOLCANIC_TESS_GRID_BIT BITFIELD_BIT(4)
 #define PVR_VOLCANIC_TESS_COUNT_ONLY_BIT BITFIELD_BIT(5)
 #define PVR_VOLCANIC_TESS_KICK_TRIANGLES (2U * 1024U * 1024U)
@@ -1242,6 +1247,7 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_upload_chunk pds_indirect_upload;
    struct pvr_volcanic_upload_chunk general_uncached_upload;
    struct pvr_volcanic_upload_chunk tess_gpu_upload;
+   struct pvr_volcanic_upload_chunk gs_scratch_upload;
    struct pvr_volcanic_upload_chunk tex_state_upload;
    struct pvr_volcanic_upload_chunk vdm_dce_upload;
    /* Immutable shared-load PDS code for up to 32 DOUTD packets. */
