@@ -1095,12 +1095,9 @@ struct pvr_volcanic_sub_cmd {
    bool needs_bgnd_color_clear;
    uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
-   uint32_t eot_usc_words[PVR_VOLCANIC_EOT_USC_MAX_DW];
    uint32_t eot_usc_dwords;
-   uint32_t bgnd_usc_words[PVR_VOLCANIC_BGND_USC_MAX_DW];
    uint32_t bgnd_usc_dwords;
    pvr_dev_addr_t bgnd_tex_state_addr;
-   uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
    uint32_t last_ppp_count;
    bool last_ppp_valid;
    uint64_t last_ps_entry[2];
@@ -1109,8 +1106,6 @@ struct pvr_volcanic_sub_cmd {
    uint32_t scissor_emit_count;
    bool last_dce_sc_valid;
    uint32_t last_sc_vp_count;
-   uint64_t last_sc_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
-   uint64_t last_vp_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
    uint32_t last_sample_mask;
    bool last_db_enable;
    float last_db_const;
@@ -1132,6 +1127,15 @@ struct pvr_volcanic_sub_cmd {
 
    /* Pre-pass compute sub-command for compute-lowered GS draws in this pass. */
    struct pvr_volcanic_sub_cmd *gs_pre_compute_sub_cmd;
+
+   /* Cold scratch arrays kept at the end so alloc_sub_cmd() only zeroes the
+    * prefix below. Every array here is guarded by its length or valid flag.
+    */
+   uint32_t eot_usc_words[PVR_VOLCANIC_EOT_USC_MAX_DW];
+   uint32_t bgnd_usc_words[PVR_VOLCANIC_BGND_USC_MAX_DW];
+   uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
+   uint64_t last_sc_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
+   uint64_t last_vp_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
 };
 
 struct pvr_volcanic_vertex_binding_state {
@@ -1456,6 +1460,7 @@ struct pvr_volcanic_cmd_buffer {
    struct list_head suballoc_bo_list;
    struct list_head free_csb_bos;
    struct util_dynarray compute_pipeline_bos;
+   struct util_dynarray deferred_cs_scratch;
    struct pvr_volcanic_upload_chunk shared_regs_upload;
    struct pvr_volcanic_upload_chunk shared_pds_upload;
    struct pvr_volcanic_upload_chunk usc_upload;

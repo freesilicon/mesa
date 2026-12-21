@@ -815,7 +815,9 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device,
          unquiesced);
       device->volcanic.bgnd_load_cache[i].valid = false;
    }
-   device->volcanic.bgnd_load_cache_count = 0U;
+   __atomic_store_n(&device->volcanic.bgnd_load_cache_count,
+                    0U,
+                    __ATOMIC_RELEASE);
    for (unsigned i = 0U; i < ARRAY_SIZE(device->volcanic.bgnd_mrt_cache); i++) {
       pvr_volcanic_release_suballoc_bo(
          device,
