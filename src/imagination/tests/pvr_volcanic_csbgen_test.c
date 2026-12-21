@@ -806,6 +806,34 @@ int main(void)
    assert(w3.yuv_chroma_flags == 3U);
    assert(w3.plane3_addr_low.addr == UINT64_C(0x8000080001));
 
+   /* Multi-planar YCbCr packing: CSC index + plane2 in WORD2, plane3 + flags in WORD3. */
+   const struct pvr_volcanic_tex_image_info yinfo = {
+      .width = 16U,
+      .height = 16U,
+      .depth = 1U,
+      .stride = 16U,
+      .texformat = VOLCANIC_TEXSTATE_FORMAT_YUV420_3PLANE,
+      .textype = VOLCANIC_TEXSTATE_TEXTYPE_STRIDE,
+      .num_mip_levels = 1U,
+      .texaddr = PVR_DEV_ADDR(UINT64_C(0x100000)),
+      .csc_coeff_index = 4U,
+      .yuv_chroma_flags = 1U,
+      .plane2_addr = PVR_DEV_ADDR(UINT64_C(0x100100)),
+      .plane3_addr = PVR_DEV_ADDR(UINT64_C(0x100140)),
+   };
+   uint64_t ywords[4] = { 0 };
+   pvr_volcanic_pack_tex_stride_image_words(&yinfo, ywords);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD2 yw2 =
+      pvr_csb_unpack(&ywords[2], TEXSTATE_IMAGE_WORD2);
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD3 yw3 =
+      pvr_csb_unpack(&ywords[3], TEXSTATE_IMAGE_WORD3);
+   assert(yw2.csc_coeff_index == 4U);
+   assert(yw2.plane2_addr_low.addr == UINT64_C(0x100100));
+   assert(yw2.plane2_addr_top == 0U);
+   assert(yw3.yuv_chroma_flags == 1U);
+   assert(yw3.plane3_addr_low.addr == UINT64_C(0x100140));
+   assert(yw3.plane3_addr_top == 0U);
+
    uint64_t smp_word0 = pvr_volcanic_pack_tex_sampler_point_clamp(true);
    struct VOLCANIC_TEXSTATE_SAMPLER_WORD0 smp0 =
       pvr_csb_unpack(&smp_word0, TEXSTATE_SAMPLER_WORD0);

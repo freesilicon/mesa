@@ -195,6 +195,8 @@ SPDX-License-Identifier: MIT
   <!-- [UPSTREAM-ROGUE] [V-HW:hw_pvr_formats] [V-HW:hw_csb_render_compute] struct IMAGE_WORD2 -->
   <struct name="IMAGE_WORD2" length="2">
     <field name="csc_coeff_index" start="60" end="63" type="uint" />
+    <field name="plane2_addr_top" start="59" end="59" type="uint" />
+    <field name="plane2_addr_low" start="14" end="58" shift="0" type="address" />
     <field name="num_mip_levels" start="10" end="13" type="uint" />
     <field name="fmt_flags" start="8" end="9" type="uint" />
     <field name="smpcnt" start="6" end="7" type="SMPCNT" />

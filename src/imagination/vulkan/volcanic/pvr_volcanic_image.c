@@ -21,11 +21,51 @@
 #include "pvr_sampler.h"
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_private.h"
+#include "pvr_ycbcr.h"
 #include "util/format/u_format.h"
 #include "util/u_math.h"
 #include "vk_format.h"
 #include "vk_log.h"
 #include "vk_object.h"
+#include "vk_ycbcr_conversion.h"
+
+static unsigned int
+pvr_volcanic_ycbcr_csc_index(const struct vk_ycbcr_conversion *conversion)
+{
+#define MAPPING(vk, slot_full, slot_narrow)     \
+   [VK_SAMPLER_YCBCR_MODEL_CONVERSION_##vk] = { \
+      PVR_YCBCR_SLOT_##slot_full,               \
+      PVR_YCBCR_SLOT_##slot_narrow              \
+   }
+
+   static const unsigned int mapping[][2] = {
+      MAPPING(RGB_IDENTITY, RGB_IDENTITY, RGB_IDENTITY),
+      MAPPING(YCBCR_IDENTITY, YCBCR_IDENTITY_FULL, YCBCR_IDENTITY),
+      MAPPING(YCBCR_709, YCBCR_709_FULL, YCBCR_709),
+      MAPPING(YCBCR_601, YCBCR_601_FULL, YCBCR_601),
+      MAPPING(YCBCR_2020, YCBCR_2020_FULL, YCBCR_2020),
+   };
+   return mapping[conversion->state.ycbcr_model][conversion->state.ycbcr_range];
+
+#undef MAPPING
+}
+
+static uint32_t pvr_volcanic_chroma_swap_format(uint32_t format)
+{
+   switch (format) {
+   case VOLCANIC_TEXSTATE_FORMAT_YUV420_2PLANE:
+      return VOLCANIC_TEXSTATE_FORMAT_YVU420_2PLANE;
+   case VOLCANIC_TEXSTATE_FORMAT_YUV420_3PLANE:
+      return VOLCANIC_TEXSTATE_FORMAT_YVU420_3PLANE;
+   case VOLCANIC_TEXSTATE_FORMAT_YVU420_2PLANE:
+      return VOLCANIC_TEXSTATE_FORMAT_YUV420_2PLANE;
+   case VOLCANIC_TEXSTATE_FORMAT_YVU420_3PLANE:
+      return VOLCANIC_TEXSTATE_FORMAT_YUV420_3PLANE;
+   default:
+      UNREACHABLE("Unsupported YCbCr format");
+      return VOLCANIC_TEXSTATE_FORMAT_INVALID;
+   }
+}
 
 static uint32_t pvr_volcanic_sampler_filter(VkFilter filter)
 {
@@ -196,8 +236,17 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       use_bptc_shadow
          ? pvr_arch_get_tex_format(tex_vk_format)
          : pvr_arch_get_tex_format_aspect(tex_vk_format, iview->vk.aspects);
-   const struct pvr_image_plane *plane =
-      use_bptc_shadow ? &image->bptc_shadow_plane : &image->planes[0];
+   const struct vk_format_ycbcr_info *ycbcr_image =
+      vk_format_get_ycbcr_info(image->vk.format);
+   const struct vk_format_ycbcr_info *ycbcr_iview =
+      vk_format_get_ycbcr_info(iview->vk.format);
+   const struct pvr_image_plane *plane;
+   if (use_bptc_shadow)
+      plane = &image->bptc_shadow_plane;
+   else if (ycbcr_image && !ycbcr_iview)
+      plane = pvr_plane_from_aspect_const(image, iview->vk.aspects);
+   else
+      plane = &image->planes[0];
    const enum pvr_memlayout plane_memlayout =
       use_bptc_shadow ? image->bptc_shadow_memlayout : image->memlayout;
    /* Attachment views of a volume address slices with a Z coordinate, not
@@ -242,8 +291,45 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       .has_swizzle = true,
       .texaddr = PVR_DEV_ADDR_OFFSET(base_addr, layer * plane->layer_size),
    };
+   const VkComponentMapping *swizzle_mapping = &iview->vk.swizzle;
+   VkComponentMapping ycbcr_mapping;
+   if (ycbcr_iview) {
+      const VkSamplerYcbcrConversionInfo *pConversion =
+         vk_find_struct_const(pCreateInfo->pNext,
+                              SAMPLER_YCBCR_CONVERSION_INFO);
+      VK_FROM_HANDLE(vk_ycbcr_conversion, conversion,
+                     pConversion ? pConversion->conversion : VK_NULL_HANDLE);
+      assert(conversion);
+
+      /* UV swizzle is handled by chroma swap instead. */
+      ycbcr_mapping = (VkComponentMapping){
+         .r = VK_COMPONENT_SWIZZLE_R,
+         .g = VK_COMPONENT_SWIZZLE_G,
+         .b = VK_COMPONENT_SWIZZLE_B,
+         .a = (conversion->state.mapping[3] == VK_COMPONENT_SWIZZLE_ZERO)
+                 ? VK_COMPONENT_SWIZZLE_ZERO
+                 : VK_COMPONENT_SWIZZLE_ONE,
+      };
+      swizzle_mapping = &ycbcr_mapping;
+
+      if (conversion->state.mapping[0] == VK_COMPONENT_SWIZZLE_B)
+         tex_info.texformat = pvr_volcanic_chroma_swap_format(tex_info.texformat);
+
+      tex_info.csc_coeff_index = pvr_volcanic_ycbcr_csc_index(conversion);
+      if (image->plane_count >= 2U) {
+         tex_info.plane2_addr = PVR_DEV_ADDR_OFFSET(
+            image->dev_addr,
+            image->planes[1].offset + layer * image->planes[1].layer_size);
+      }
+      if (image->plane_count >= 3U) {
+         tex_info.plane3_addr = PVR_DEV_ADDR_OFFSET(
+            image->dev_addr,
+            image->planes[2].offset + layer * image->planes[2].layer_size);
+      }
+   }
+
    pvr_volcanic_compose_tex_swizzle(iview->vk.view_format,
-                                    &iview->vk.swizzle,
+                                    swizzle_mapping,
                                     tex_info.swiz);
 
    pvr_volcanic_pack_tex_words(plane_memlayout, &tex_info, words);
