@@ -299,6 +299,7 @@ struct pvr_volcanic_pipeline {
          bool fs_uses_depth_feedback;
          bool fs_uses_discard;
          bool fs_writes_memory;
+         uint8_t fs_color_write_mask;
 
          /* Per-set FS shared-register descriptor ranges (from
           * fs_data.common.desc_sets[s], copied at FS upload). The draw-time
@@ -881,6 +882,8 @@ struct pvr_volcanic_sub_cmd {
    uint64_t pbe_reg_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
    uint64_t pds_bgnd[3];
    uint32_t usc_clear_register[8];
+   bool hw_color_clear_active;
+   bool needs_bgnd_color_clear;
    uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
    uint32_t eot_usc_words[PVR_VOLCANIC_EOT_USC_MAX_DW];
