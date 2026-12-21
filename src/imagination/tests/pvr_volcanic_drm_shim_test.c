@@ -22882,6 +22882,72 @@ static int run_cmdbuf_rec_hotpaths_child(void)
    assert(cb->deferred_cs_scratch.capacity == 0U);
    assert(cb->deferred_cs_scratch.size == 0U);
 
+   /* Verify bgnd_load_pds_cache hits return bit-exact state, avoid aliasing
+    * across formats/views/images, and invalidate cleanly across CB resets;
+    * also verify unused PBE slots stay empty-tile zeroed.
+    */
+   uint64_t first_pds_bgnd[4][3] = { 0 };
+   uint32_t first_pds_blob[4][9] = { 0 };
+   uint64_t first_tex_addr[4] = { 0 };
+   for (unsigned pass = 0U; pass < 2U; pass++) {
+      assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      for (unsigned rep = 0U; rep < 2U; rep++) {
+         for (unsigned f = 0U; f < 4U; f++) {
+            p_vkCmdBeginRendering(cmd, &(VkRenderingInfo){
+               .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+               .renderArea = { { 0, 0 }, { 64U, 64U } },
+               .layerCount = 1U,
+               .colorAttachmentCount = 1U,
+               .pColorAttachments = &(VkRenderingAttachmentInfo){
+                  .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                  .imageView = views[f],
+                  .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                  .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+               },
+            });
+            struct pvr_volcanic_sub_cmd *ls = cb->current_sub_cmd;
+            assert(ls != NULL);
+            if (pass == 0U && rep == 0U) {
+               memcpy(first_pds_bgnd[f], ls->pds_bgnd, sizeof(ls->pds_bgnd));
+               memcpy(first_pds_blob[f], ls->bgnd_pds_blob, sizeof(ls->bgnd_pds_blob));
+               first_tex_addr[f] = ls->bgnd_tex_state_addr.addr;
+               assert(first_tex_addr[f] != 0ULL);
+            } else if (pass == 0U && rep == 1U) {
+               /* Exact same-CB cache hit preserves all state words and VA. */
+               assert(memcmp(first_pds_bgnd[f], ls->pds_bgnd, sizeof(ls->pds_bgnd)) == 0);
+               assert(memcmp(first_pds_blob[f], ls->bgnd_pds_blob, sizeof(ls->bgnd_pds_blob)) == 0);
+               assert(ls->bgnd_tex_state_addr.addr == first_tex_addr[f]);
+            }
+            /* Unused MRT slots must carry exact empty-tile state and zero regs. */
+            uint32_t expected_empty_w1 = 0U;
+            pvr_csb_pack (&expected_empty_w1, PBESTATE_STATE_WORD1, w1) {
+               w1.emptytile = true;
+            }
+            for (unsigned s = 1U; s < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; s++) {
+               assert(ls->pbe_state_words[s][0] == 0U);
+               assert(ls->pbe_state_words[s][1] == expected_empty_w1);
+               assert(ls->pbe_state_words[s][2] == 0U);
+               assert(ls->pbe_reg_words[s][0] == 0ULL);
+               assert(ls->pbe_reg_words[s][1] == 0ULL);
+               assert(ls->pbe_reg_words[s][2] == 0ULL);
+            }
+            p_vkCmdEndRendering(cmd);
+         }
+      }
+      if (pass == 0U) {
+         /* Distinct targets must never alias each other's tex_state_addr. */
+         for (unsigned i = 0U; i < 4U; i++) {
+            for (unsigned j = i + 1U; j < 4U; j++)
+               assert(first_tex_addr[i] != first_tex_addr[j]);
+         }
+      }
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      assert(p_vkResetCommandBuffer(cmd, 0U) == VK_SUCCESS);
+   }
+
    p_vkDestroyImageView(device, mv_view, NULL);
    p_vkDestroyImage(device, mv_img, NULL);
    p_vkFreeMemory(device, mv_mem, NULL);
