@@ -65,8 +65,13 @@ struct pvr_rt_dataset {
    /* Packed atomic hint for rt_datas[rt_data_idx] used by lock-free overflow
     * scanning; authoritative state stays protected by volcanic_slot_mtx.
     * Bits [1:0]: state, [6:2]: queue_idx (0..30), [63:7]: inflight_seq.
+    * When assigned a contiguous slot in device->volcanic_rt_cache.hints[],
+    * volcanic_hint_ptr points there; otherwise it falls back to
+    * &volcanic_next_hint.
     */
    uint64_t volcanic_next_hint;
+   uint64_t *volcanic_hint_ptr;
+   uint8_t volcanic_hint_idx;
 
    struct {
       pvr_dev_addr_t mta_dev_addr;
@@ -92,7 +97,14 @@ pvr_volcanic_rt_pack_hint(uint64_t state, uint32_t queue_idx, uint64_t seq)
    return (state & 3ULL) | ((uint64_t)(queue_idx & 0x1fU) << 2) | (seq << 7);
 }
 
-static inline void
+static inline uint64_t *
+pvr_volcanic_rt_hint_ptr(struct pvr_rt_dataset *rt_dataset)
+{
+   return rt_dataset->volcanic_hint_ptr ? rt_dataset->volcanic_hint_ptr
+                                        : &rt_dataset->volcanic_next_hint;
+}
+
+static inline uint64_t
 pvr_volcanic_rt_update_next_hint_locked(struct pvr_rt_dataset *rt_dataset)
 {
    const uint32_t idx = rt_dataset->rt_data_idx;
@@ -112,7 +124,10 @@ pvr_volcanic_rt_update_next_hint_locked(struct pvr_rt_dataset *rt_dataset)
    } else {
       hint = PVR_RT_NEXT_HINT_FREE;
    }
-   __atomic_store_n(&rt_dataset->volcanic_next_hint, hint, __ATOMIC_RELAXED);
+   __atomic_store_n(pvr_volcanic_rt_hint_ptr(rt_dataset),
+                    hint,
+                    __ATOMIC_RELAXED);
+   return hint;
 }
 
 void pvr_rt_datas_fini(struct pvr_rt_dataset *rt_dataset);

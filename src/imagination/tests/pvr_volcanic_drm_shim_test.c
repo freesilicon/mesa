@@ -22333,9 +22333,15 @@ run_rt_slot_seq_tracking_child(void)
       mtx_unlock(&primary_or->volcanic_slot_mtx);
 
       struct pvr_rt_dataset *overflow_or = NULL;
+      uint32_t overflow_cache_idx = UINT32_MAX;
       for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
          struct pvr_rt_dataset *rt =
             pvr_dev->volcanic_rt_cache.entries[i].rt_dataset;
+         assert(rt->volcanic_hint_idx < PVR_VOLCANIC_RT_CACHE_MAX);
+         assert(pvr_dev->volcanic_rt_cache.hint_owners[rt->volcanic_hint_idx] ==
+                rt);
+         assert(rt->volcanic_hint_ptr ==
+                &pvr_dev->volcanic_rt_cache.hints[rt->volcanic_hint_idx]);
          if (rt == primary_or)
             continue;
          mtx_lock(&rt->volcanic_slot_mtx);
@@ -22344,11 +22350,17 @@ run_rt_slot_seq_tracking_child(void)
                rt->rt_datas[s].inflight_queue_idx = UINT32_MAX;
                rt->rt_datas[s].inflight_seq = 0ULL;
             }
-            /* Deliberately stale BUSY hint while slot is actually free. */
-            __atomic_store_n(&rt->volcanic_next_hint,
+            /* Deliberately stale BUSY hint while slot is actually free, and
+             * deliberately corrupt cache entry hint_idx to test owner check
+             * self-healing on the next overflow scan.
+             */
+            __atomic_store_n(pvr_volcanic_rt_hint_ptr(rt),
                              PVR_RT_NEXT_HINT_BUSY,
                              __ATOMIC_RELEASE);
+            pvr_dev->volcanic_rt_cache.entries[i].hint_idx =
+               primary_or->volcanic_hint_idx;
             overflow_or = rt;
+            overflow_cache_idx = i;
          } else {
             for (uint32_t s = 0U; s < ARRAY_SIZE(rt->rt_datas); s++) {
                rt->rt_datas[s].inflight_queue_idx = 0U;
@@ -22359,6 +22371,7 @@ run_rt_slot_seq_tracking_child(void)
          mtx_unlock(&rt->volcanic_slot_mtx);
       }
       assert(overflow_or != NULL);
+      assert(overflow_cache_idx != UINT32_MAX);
 
       assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
       assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
@@ -22371,11 +22384,99 @@ run_rt_slot_seq_tracking_child(void)
          .pCommandBuffers = &cb,
       }, VK_NULL_HANDLE) == VK_SUCCESS);
       assert(pvr_dev->volcanic_rt_cache.count == count_before);
-      /* Hint must be refreshed to the real post-release state (not stale BUSY). */
-      assert((__atomic_load_n(&overflow_or->volcanic_next_hint,
-                              __ATOMIC_ACQUIRE) & 3ULL) !=
+      /* Stale entry hint_idx must have been repaired by hint_owners check. */
+      bool found_overflow_repaired = false;
+      for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
+         if (pvr_dev->volcanic_rt_cache.entries[i].rt_dataset == overflow_or) {
+            assert(pvr_dev->volcanic_rt_cache.entries[i].hint_idx ==
+                   overflow_or->volcanic_hint_idx);
+            found_overflow_repaired = true;
+         }
+      }
+      assert(found_overflow_repaired);
+      /* Contiguous hint must be refreshed to post-release state (not BUSY). */
+      assert((__atomic_load_n(
+                 &pvr_dev->volcanic_rt_cache.hints[overflow_or->volcanic_hint_idx],
+                 __ATOMIC_ACQUIRE) & 3ULL) !=
              PVR_RT_NEXT_HINT_BUSY);
       assert(overflow_or->volcanic_slot_waiters == 0U);
+
+      /* Eviction/replacement hint slot lifecycle check via real cache eviction
+       * at PVR_VOLCANIC_RT_CACHE_REUSE_LIMIT (32): distinct attachmentless
+       * sizes fill the cache, reset drops ref_count to 1, and a new size
+       * evicts an idle entry (freeing its hint slot) and inserts a fresh one.
+       */
+      VkCommandBuffer evict_cb = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = cp,
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1U,
+      }, &evict_cb) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(evict_cb, &bi) == VK_SUCCESS);
+      for (uint32_t k = 0U; k < PVR_VOLCANIC_RT_CACHE_REUSE_LIMIT + 2U; k++) {
+         const VkRenderingInfo ev_ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { { 0, 0 }, { 16U + k * 8U, 24U } },
+            .layerCount = 1U,
+         };
+         p_vkCmdBeginRendering(evict_cb, &ev_ri);
+         p_vkCmdEndRendering(evict_cb);
+      }
+      assert(p_vkEndCommandBuffer(evict_cb) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *drv_ev_cb =
+         pvr_volcanic_cmd_buffer_from_handle(evict_cb);
+      struct pvr_volcanic_sub_cmd *ev_sub =
+         list_first_entry(&drv_ev_cb->sub_cmds,
+                          struct pvr_volcanic_sub_cmd,
+                          link);
+      assert(ev_sub->rt_dataset != NULL);
+      const uint32_t evict_w = ev_sub->rt_dataset->width;
+      const uint32_t evict_h_px = ev_sub->rt_dataset->height;
+      const uint8_t evict_slot = ev_sub->rt_dataset->volcanic_hint_idx;
+      assert(evict_slot < PVR_VOLCANIC_RT_CACHE_MAX);
+      assert(pvr_dev->volcanic_rt_cache.hint_owners[evict_slot] ==
+             ev_sub->rt_dataset);
+      assert(ev_sub->rt_dataset->volcanic_hint_ptr ==
+             &pvr_dev->volcanic_rt_cache.hints[evict_slot]);
+      assert((__atomic_load_n(
+                 &pvr_dev->volcanic_rt_cache.hint_used_mask[evict_slot / 64U],
+                 __ATOMIC_ACQUIRE) & (1ULL << (evict_slot % 64U))) != 0ULL);
+
+      assert(p_vkResetCommandBuffer(evict_cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(evict_cb, &bi) == VK_SUCCESS);
+      const VkRenderingInfo repl_ri = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { 512U, 24U } },
+         .layerCount = 1U,
+      };
+      p_vkCmdBeginRendering(evict_cb, &repl_ri);
+      p_vkCmdEndRendering(evict_cb);
+      assert(p_vkEndCommandBuffer(evict_cb) == VK_SUCCESS);
+
+      bool found_evicted_size = false;
+      bool found_repl_size = false;
+      for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
+         struct pvr_volcanic_rt_cache_entry *e =
+            &pvr_dev->volcanic_rt_cache.entries[i];
+         struct pvr_rt_dataset *rt = e->rt_dataset;
+         assert(rt->volcanic_hint_idx < PVR_VOLCANIC_RT_CACHE_MAX);
+         assert(pvr_dev->volcanic_rt_cache.hint_owners[rt->volcanic_hint_idx] ==
+                rt);
+         assert(rt->volcanic_hint_ptr ==
+                &pvr_dev->volcanic_rt_cache.hints[rt->volcanic_hint_idx]);
+         if (e->width == evict_w && e->height == evict_h_px)
+            found_evicted_size = true;
+         if (e->width == 512U && e->height == 24U) {
+            found_repl_size = true;
+            assert(__atomic_load_n(
+                      &pvr_dev->volcanic_rt_cache.hints[rt->volcanic_hint_idx],
+                      __ATOMIC_ACQUIRE) == PVR_RT_NEXT_HINT_FREE);
+         }
+      }
+      assert(!found_evicted_size);
+      assert(found_repl_size);
+      assert(p_vkResetCommandBuffer(evict_cb, 0U) == VK_SUCCESS);
 
       /* (b) Active waiter wake + zero-waiter return on volcanic_slot_cnd. */
       g_rt_seq_spy.force_timeout = false;
@@ -22415,12 +22516,12 @@ run_rt_slot_seq_tracking_child(void)
        */
       mtx_lock(&primary_or->volcanic_slot_mtx);
       assert(primary_or->rt_datas[0].slot_busy);
-      assert((__atomic_load_n(&primary_or->volcanic_next_hint,
+      assert((__atomic_load_n(pvr_volcanic_rt_hint_ptr(primary_or),
                               __ATOMIC_ACQUIRE) & 3ULL) ==
              PVR_RT_NEXT_HINT_FREE);
       primary_or->rt_data_idx = 0U;
       pvr_volcanic_rt_update_next_hint_locked(primary_or);
-      assert((__atomic_load_n(&primary_or->volcanic_next_hint,
+      assert((__atomic_load_n(pvr_volcanic_rt_hint_ptr(primary_or),
                               __ATOMIC_ACQUIRE) & 3ULL) ==
              PVR_RT_NEXT_HINT_BUSY);
       mtx_unlock(&primary_or->volcanic_slot_mtx);
