@@ -76,6 +76,9 @@ struct pvr_suballocator {
    uint32_t default_size;
    /* Allocation flags passed to pvr_bo_alloc() (always includes CPU_MAPPED) */
    uint64_t bo_flags;
+   /* Optional overrides for large variable-size BO pooling (0 = legacy cap). */
+   uint64_t max_cached_bo_size;
+   uint64_t max_cached_total_bytes;
 
    /* Mutex to protect access to all of the members below this point */
    simple_mtx_t mtx;
@@ -85,6 +88,7 @@ struct pvr_suballocator {
    /* Previously freed buffers that can be reused without kernel BO churn */
    struct pvr_bo *bo_cached[PVR_SUBALLOC_CACHE_SIZE];
    uint32_t bo_cached_count;
+   uint64_t bo_cached_bytes;
    /* Track from where to start the next sub-allocation */
    uint32_t next_offset;
 };

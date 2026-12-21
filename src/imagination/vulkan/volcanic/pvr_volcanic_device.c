@@ -828,6 +828,7 @@ static void pvr_volcanic_finish_suballocators(struct pvr_device *device,
       &device->suballoc_pds,
       &device->suballoc_general_uncached,
       &device->suballoc_tess_gpu,
+      &device->suballoc_gs_scratch,
       &device->suballoc_general,
    };
 
@@ -1041,6 +1042,20 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                   device,
                                   PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE,
                                   PVR_BO_ALLOC_FLAG_GPU_UNCACHED);
+   device->suballoc_tess_gpu.max_cached_bo_size =
+      PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE;
+   device->suballoc_tess_gpu.max_cached_total_bytes =
+      PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES;
+   pvr_bo_suballocator_init_flags(&device->suballoc_gs_scratch,
+                                  device->heaps.general_heap,
+                                  device,
+                                  PVR_VOLCANIC_GS_SCRATCH_SUBALLOCATOR_SIZE,
+                                  PVR_BO_ALLOC_FLAG_CPU_MAPPED |
+                                     PVR_BO_ALLOC_FLAG_GPU_UNCACHED);
+   device->suballoc_gs_scratch.max_cached_bo_size =
+      PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_BO_SIZE;
+   device->suballoc_gs_scratch.max_cached_total_bytes =
+      PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_TOTAL_BYTES;
    pvr_bo_suballocator_init(&device->suballoc_pds,
                             device->heaps.pds_heap,
                             device,
