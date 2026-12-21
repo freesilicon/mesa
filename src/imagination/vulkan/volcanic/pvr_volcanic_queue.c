@@ -3639,18 +3639,52 @@ static VkResult pvr_volcanic_execute_query_ops(
       }
       case PVR_VOLCANIC_QUERY_OP_END_OCCLUSION: {
          VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
-         /* The fragment fence covers all ISP writes in this render. Wait
-          * once, then publish availability to both host and copy queries.
+         if (!pool || !pool->availability_buffer ||
+             op->first_query >= pool->query_count || op->query_count == 0U)
+            continue;
+         const uint32_t count =
+            MIN2(op->query_count, pool->query_count - op->first_query);
+         /* The fragment fence covers all ISP writes in this render. Defer
+          * availability behind its sync_file so submission does not stall.
           */
-         if (!waited_for_visibility) {
-            VkResult result = pvr_volcanic_wait_prior_gpu_for_query(device, queue);
-            if (result != VK_SUCCESS)
-               return result;
-            waited_for_visibility = true;
+         if (!waited_for_visibility && queue->volcanic_wait_sync) {
+            int sync_fd = -1;
+            VkResult exp_res = vk_sync_export_sync_file(
+               &device->vk, queue->volcanic_wait_sync, &sync_fd);
+            if (exp_res != VK_SUCCESS) {
+               VkResult wait_res =
+                  pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+               if (wait_res != VK_SUCCESS)
+                  return wait_res;
+               waited_for_visibility = true;
+            } else if (sync_fd >= 0) {
+               const int poll_ret = pvr_sync_fd_poll_ready(sync_fd);
+               if (poll_ret == 0) {
+                  if (pvr_query_pool_defer_volcanic_occlusion(
+                         device, pool, op->first_query, count, sync_fd)) {
+                     break;
+                  }
+                  close(sync_fd);
+                  VkResult wait_res =
+                     pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+                  if (wait_res != VK_SUCCESS)
+                     return wait_res;
+                  waited_for_visibility = true;
+               } else {
+                  close(sync_fd);
+                  if (poll_ret < 0) {
+                     pvr_volcanic_mark_unquiesced_loss(device);
+                     return vk_device_set_lost(&device->vk,
+                                               "query occlusion fence error");
+                  }
+               }
+            }
          }
+         pvr_query_pool_clear_volcanic_ts(pool, op->first_query, count);
          uint32_t *available =
             pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
-         for (uint32_t i = 0; i < op->query_count; i++)
+         __sync_synchronize();
+         for (uint32_t i = 0; i < count; i++)
             p_atomic_set(&available[op->first_query + i], 1U);
          break;
       }
@@ -3702,10 +3736,28 @@ static VkResult pvr_volcanic_execute_query_ops(
          break;
       }
       case PVR_VOLCANIC_QUERY_OP_RESET_POOL: {
-         VkResult wait_res =
-            pvr_volcanic_wait_prior_gpu_for_query(device, queue);
-         if (wait_res != VK_SUCCESS)
-            return wait_res;
+         VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
+         if (pool && pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+            uint32_t pending = p_atomic_read(&pool->volcanic_gpu_copy_pending);
+            if (pending != 0U) {
+               VkResult wait_res =
+                  pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+               if (wait_res != VK_SUCCESS)
+                  return wait_res;
+               p_atomic_cmpxchg(&pool->volcanic_gpu_copy_pending, pending, 0U);
+            }
+         } else {
+            VkResult wait_res =
+               pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+            if (wait_res != VK_SUCCESS)
+               return wait_res;
+            if (pool && pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
+               VkResult pend_res = pvr_query_pool_wait_volcanic_pending(
+                  device, pool, op->first_query, op->query_count);
+               if (pend_res != VK_SUCCESS)
+                  return pend_res;
+            }
+         }
          pvr_ResetQueryPool(pvr_device_to_handle(device),
                             op->query_pool,
                             op->first_query,
@@ -3733,6 +3785,8 @@ static VkResult pvr_volcanic_execute_query_ops(
             if (res != VK_SUCCESS)
                return res;
          }
+         if (op->gpu_copy_pending)
+            p_atomic_inc(&pool->volcanic_gpu_copy_pending);
          if (accepted_out)
             *accepted_out = true;
          break;

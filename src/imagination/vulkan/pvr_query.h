@@ -43,6 +43,7 @@ struct pvr_query_pool {
    bool volcanic_ts_mtx_init;
    int *volcanic_pending_fds;
    uint64_t *volcanic_pending_ts;
+   uint32_t volcanic_gpu_copy_pending;
 };
 
 struct pvr_query_info {
@@ -110,6 +111,12 @@ void pvr_query_pool_defer_volcanic_ts(struct pvr_device *device,
                                       int sync_fd,
                                       uint64_t ts_ns);
 
+bool pvr_query_pool_defer_volcanic_occlusion(struct pvr_device *device,
+                                             struct pvr_query_pool *pool,
+                                             uint32_t first_query,
+                                             uint32_t query_count,
+                                             int sync_fd);
+
 void pvr_query_pool_clear_volcanic_ts(struct pvr_query_pool *pool,
                                       uint32_t first_query,
                                       uint32_t query_count);
@@ -118,6 +125,11 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
                                             struct pvr_query_pool *pool,
                                             uint32_t query_idx,
                                             bool wait);
+
+VkResult pvr_query_pool_wait_volcanic_pending(struct pvr_device *device,
+                                              struct pvr_query_pool *pool,
+                                              uint32_t first_query,
+                                              uint32_t query_count);
 
 void pvr_write_query_to_buffer(uint8_t *buffer,
                                VkQueryResultFlags flags,

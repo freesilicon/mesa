@@ -720,6 +720,7 @@ struct pvr_volcanic_query_op {
    VkDeviceSize stride;
    VkQueryResultFlags flags;
    uint64_t timestamp_ns;
+   bool gpu_copy_pending;
 };
 
 struct pvr_volcanic_xfb_query_slot {

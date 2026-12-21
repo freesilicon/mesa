@@ -47,6 +47,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_xfb.h"
 #include "util/macros.h"
+#include "util/os_file.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "vk_log.h"
@@ -247,6 +248,7 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
    pool->volcanic_ts_mtx_init = true;
    pool->volcanic_pending_fds = NULL;
    pool->volcanic_pending_ts = NULL;
+   pool->volcanic_gpu_copy_pending = 0U;
 
    *pQueryPool = pvr_query_pool_to_handle(pool);
 
@@ -296,6 +298,33 @@ void pvr_DestroyQueryPool(VkDevice _device,
 #define NSEC_PER_SEC UINT64_C(1000000000)
 #define PVR_WAIT_TIMEOUT UINT64_C(5)
 
+static bool pvr_query_pool_ensure_pending_fds_locked(struct pvr_device *device,
+                                                     struct pvr_query_pool *pool,
+                                                     bool need_ts)
+{
+   if (!pool->volcanic_pending_fds) {
+      int *fds = vk_alloc(&device->vk.alloc,
+                          pool->query_count * sizeof(int),
+                          8U,
+                          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!fds)
+         return false;
+      for (uint32_t i = 0U; i < pool->query_count; i++)
+         fds[i] = -1;
+      pool->volcanic_pending_fds = fds;
+   }
+   if (need_ts && !pool->volcanic_pending_ts) {
+      uint64_t *ts = vk_zalloc(&device->vk.alloc,
+                               pool->query_count * sizeof(uint64_t),
+                               8U,
+                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!ts)
+         return false;
+      pool->volcanic_pending_ts = ts;
+   }
+   return true;
+}
+
 void pvr_query_pool_defer_volcanic_ts(struct pvr_device *device,
                                       struct pvr_query_pool *pool,
                                       uint32_t query_idx,
@@ -309,27 +338,11 @@ void pvr_query_pool_defer_volcanic_ts(struct pvr_device *device,
    }
 
    mtx_lock(&pool->volcanic_ts_mtx);
-   if (!pool->volcanic_pending_fds) {
-      int *fds = vk_alloc(&device->vk.alloc,
-                          pool->query_count * sizeof(int),
-                          8U,
-                          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      uint64_t *ts = vk_zalloc(&device->vk.alloc,
-                               pool->query_count * sizeof(uint64_t),
-                               8U,
-                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (!fds || !ts) {
-         vk_free(&device->vk.alloc, fds);
-         vk_free(&device->vk.alloc, ts);
-         mtx_unlock(&pool->volcanic_ts_mtx);
-         if (sync_fd >= 0)
-            close(sync_fd);
-         return;
-      }
-      for (uint32_t i = 0U; i < pool->query_count; i++)
-         fds[i] = -1;
-      pool->volcanic_pending_fds = fds;
-      pool->volcanic_pending_ts = ts;
+   if (!pvr_query_pool_ensure_pending_fds_locked(device, pool, true)) {
+      mtx_unlock(&pool->volcanic_ts_mtx);
+      if (sync_fd >= 0)
+         close(sync_fd);
+      return;
    }
 
    if (pool->volcanic_pending_fds[query_idx] >= 0)
@@ -337,6 +350,64 @@ void pvr_query_pool_defer_volcanic_ts(struct pvr_device *device,
    pool->volcanic_pending_fds[query_idx] = sync_fd;
    pool->volcanic_pending_ts[query_idx] = ts_ns;
    mtx_unlock(&pool->volcanic_ts_mtx);
+}
+
+/* Takes ownership of sync_fd only when returning true. */
+bool pvr_query_pool_defer_volcanic_occlusion(struct pvr_device *device,
+                                             struct pvr_query_pool *pool,
+                                             uint32_t first_query,
+                                             uint32_t query_count,
+                                             int sync_fd)
+{
+   if (!pool || !pool->volcanic_ts_mtx_init || sync_fd < 0 ||
+       first_query >= pool->query_count || query_count == 0U ||
+       query_count > pool->query_count - first_query)
+      return false;
+
+   int stack_fds[8];
+   int *new_fds = stack_fds;
+   if (query_count > ARRAY_SIZE(stack_fds)) {
+      new_fds = vk_alloc(&device->vk.alloc,
+                         query_count * sizeof(int),
+                         8U,
+                         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!new_fds)
+         return false;
+   }
+
+   mtx_lock(&pool->volcanic_ts_mtx);
+   if (!pvr_query_pool_ensure_pending_fds_locked(device, pool, false)) {
+      mtx_unlock(&pool->volcanic_ts_mtx);
+      if (new_fds != stack_fds)
+         vk_free(&device->vk.alloc, new_fds);
+      return false;
+   }
+
+   for (uint32_t i = 0U; i < query_count - 1U; i++) {
+      int dup_fd = os_dupfd_cloexec(sync_fd);
+      if (dup_fd < 0) {
+         for (uint32_t j = 0U; j < i; j++)
+            close(new_fds[j]);
+         mtx_unlock(&pool->volcanic_ts_mtx);
+         if (new_fds != stack_fds)
+            vk_free(&device->vk.alloc, new_fds);
+         return false;
+      }
+      new_fds[i] = dup_fd;
+   }
+   new_fds[query_count - 1U] = sync_fd;
+
+   for (uint32_t i = 0U; i < query_count; i++) {
+      const uint32_t q = first_query + i;
+      if (pool->volcanic_pending_fds[q] >= 0)
+         close(pool->volcanic_pending_fds[q]);
+      pool->volcanic_pending_fds[q] = new_fds[i];
+   }
+   mtx_unlock(&pool->volcanic_ts_mtx);
+
+   if (new_fds != stack_fds)
+      vk_free(&device->vk.alloc, new_fds);
+   return true;
 }
 
 void pvr_query_pool_clear_volcanic_ts(struct pvr_query_pool *pool,
@@ -347,14 +418,16 @@ void pvr_query_pool_clear_volcanic_ts(struct pvr_query_pool *pool,
        first_query >= pool->query_count)
       return;
 
-   const uint32_t end = MIN2(pool->query_count, first_query + query_count);
+   const uint32_t count = MIN2(query_count, pool->query_count - first_query);
    mtx_lock(&pool->volcanic_ts_mtx);
-   for (uint32_t q = first_query; q < end; q++) {
+   for (uint32_t i = 0U; i < count; i++) {
+      const uint32_t q = first_query + i;
       if (pool->volcanic_pending_fds[q] >= 0) {
          close(pool->volcanic_pending_fds[q]);
          pool->volcanic_pending_fds[q] = -1;
       }
-      pool->volcanic_pending_ts[q] = 0ULL;
+      if (pool->volcanic_pending_ts)
+         pool->volcanic_pending_ts[q] = 0ULL;
    }
    mtx_unlock(&pool->volcanic_ts_mtx);
 }
@@ -375,7 +448,8 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
       return VK_SUCCESS;
    }
 
-   const uint64_t ts_ns = pool->volcanic_pending_ts[query_idx];
+   const uint64_t ts_ns =
+      pool->volcanic_pending_ts ? pool->volcanic_pending_ts[query_idx] : 0ULL;
    bool ready = false;
    const uint64_t abs_timeout =
       wait ? os_time_get_absolute_timeout(PVR_WAIT_TIMEOUT * NSEC_PER_SEC) : 0ULL;
@@ -413,19 +487,46 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
    }
 
    if (ready) {
-      if (pool->result_buffer && pool->availability_buffer) {
-         volatile uint64_t *ts_out =
-            pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+      if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+         if (pool->result_buffer && pool->availability_buffer &&
+             pool->volcanic_pending_ts) {
+            volatile uint64_t *ts_out =
+               pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+            volatile uint32_t *avail_out =
+               pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+            ts_out[query_idx] = ts_ns;
+            __sync_synchronize();
+            p_atomic_set(&avail_out[query_idx], 1U);
+         }
+      } else if (pool->availability_buffer) {
          volatile uint32_t *avail_out =
             pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
-         ts_out[query_idx] = ts_ns;
          __sync_synchronize();
-         avail_out[query_idx] = 1U;
+         p_atomic_set(&avail_out[query_idx], 1U);
       }
       close(fd);
       pool->volcanic_pending_fds[query_idx] = -1;
    }
    mtx_unlock(&pool->volcanic_ts_mtx);
+   return VK_SUCCESS;
+}
+
+VkResult pvr_query_pool_wait_volcanic_pending(struct pvr_device *device,
+                                              struct pvr_query_pool *pool,
+                                              uint32_t first_query,
+                                              uint32_t query_count)
+{
+   if (!pool || !pool->volcanic_ts_mtx_init || !pool->volcanic_pending_fds ||
+       first_query >= pool->query_count)
+      return VK_SUCCESS;
+
+   const uint32_t count = MIN2(query_count, pool->query_count - first_query);
+   for (uint32_t i = 0U; i < count; i++) {
+      VkResult res = pvr_query_pool_resolve_volcanic_ts(
+         device, pool, first_query + i, true);
+      if (res != VK_SUCCESS)
+         return res;
+   }
    return VK_SUCCESS;
 }
 
