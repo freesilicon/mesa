@@ -1337,8 +1337,8 @@ struct pvr_volcanic_stage_desc_template {
    VkViewport viewport;
    float blend_consts[4];
    uint32_t dyn_patch_count;
-   struct pvr_volcanic_dyn_sh_patch
-      dyn_patches[PVR_MAX_DESCRIPTOR_SETS * PVR_MAX_DYNAMIC_BUFFERS];
+   uint32_t dyn_patches_cap;
+   struct pvr_volcanic_dyn_sh_patch *dyn_patches;
    uint32_t *words;
    uint32_t words_cap;
 };
@@ -1397,6 +1397,7 @@ struct pvr_volcanic_bgnd_load_pds_cache_entry {
 
 struct pvr_volcanic_vs_push_upload {
    uint32_t valid_gen;
+   uint32_t push_gen;
    uint32_t push_dw, total_dw;
    uint32_t words[PVR_MAX_PUSH_CONSTANTS_SIZE / sizeof(uint32_t)];
    uint32_t code_offset, data_offset;
@@ -1404,6 +1405,7 @@ struct pvr_volcanic_vs_push_upload {
 
 struct pvr_volcanic_cmd_draw_caches {
    struct pvr_volcanic_vs_push_upload vs_push;
+   struct pvr_volcanic_vs_push_upload fs_push;
    struct {
       struct pvr_bo *bo;
       uint32_t valid_gen;
@@ -2322,6 +2324,24 @@ pvr_volcanic_mrt_alloc_slot(uint32_t *mask,
    return -1;
 }
 
+static inline uint32_t
+pvr_volcanic_get_pbe_accum_dwords_fast(VkFormat fmt)
+{
+   enum { PVR_VOLCANIC_ACCUM_DW_LUT_SIZE = 192U };
+   static uint8_t lut[PVR_VOLCANIC_ACCUM_DW_LUT_SIZE];
+   const uint32_t idx = (uint32_t)fmt;
+   if (likely(idx < PVR_VOLCANIC_ACCUM_DW_LUT_SIZE)) {
+      const uint8_t cached = __atomic_load_n(&lut[idx], __ATOMIC_RELAXED);
+      if (likely(cached != 0U))
+         return cached;
+   }
+   const uint32_t dw =
+      DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(fmt), 4U);
+   if (idx < PVR_VOLCANIC_ACCUM_DW_LUT_SIZE && dw > 0U && dw <= 255U)
+      __atomic_store_n(&lut[idx], (uint8_t)dw, __ATOMIC_RELAXED);
+   return dw;
+}
+
 static inline void
 pvr_volcanic_alloc_mrt_layout(const struct pvr_device_info *dev_info,
                               const VkFormat *formats,
@@ -2340,8 +2360,7 @@ pvr_volcanic_alloc_mrt_layout(const struct pvr_device_info *dev_info,
       const VkFormat fmt = formats[a];
       if (fmt == VK_FORMAT_UNDEFINED)
          continue;
-      const uint32_t fmt_dwords =
-         DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(fmt), 4U);
+      const uint32_t fmt_dwords = pvr_volcanic_get_pbe_accum_dwords_fast(fmt);
       const uint32_t dwords = CLAMP(fmt_dwords, 1U, max_out_regs);
 
       int pos = pvr_volcanic_mrt_alloc_slot(&onchip_mask, max_out_regs, dwords);

@@ -827,7 +827,9 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device,
       device->volcanic.bgnd_mrt_cache[i].usc_words = NULL;
       device->volcanic.bgnd_mrt_cache[i].valid = false;
    }
-   device->volcanic.bgnd_mrt_cache_count = 0U;
+   __atomic_store_n(&device->volcanic.bgnd_mrt_cache_count,
+                    0U,
+                    __ATOMIC_RELEASE);
    pvr_volcanic_eot_usc_cache_fini(device, unquiesced);
 }
 
