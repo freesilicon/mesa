@@ -35,6 +35,133 @@
 #include "pco/pco_volcanic_isa.h"
 #include "volcanic/pvr_volcanic_private.h"
 
+struct test_cache_entry {
+   size_t data_size_off;
+   size_t data_off;
+   uint32_t data_size;
+};
+
+static size_t
+test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
+                          struct test_cache_entry *out_entries, size_t max_entries)
+{
+   size_t n = 0U;
+   if (blob_sz < 36U)
+      return 0U;
+   uint32_t count = 0U;
+   memcpy(&count, blob + 32U, sizeof(count));
+   size_t off = 36U;
+   for (uint32_t i = 0U; i < count && off + 12U <= blob_sz && n < max_entries; i++) {
+      uint32_t key_sz = 0U, data_sz = 0U;
+      const size_t data_sz_off = off + 8U;
+      memcpy(&key_sz, blob + off + 4U, sizeof(key_sz));
+      memcpy(&data_sz, blob + data_sz_off, sizeof(data_sz));
+      off += 12U;
+      if (key_sz > blob_sz - off)
+         break;
+      off += key_sz;
+      off = ALIGN_POT(off, 8U);
+      if (data_sz > blob_sz - off)
+         break;
+      if (data_sz >= 8U) {
+         uint32_t w0 = 0U, w1 = 0U;
+         memcpy(&w0, blob + off, sizeof(w0));
+         memcpy(&w1, blob + off + 4U, sizeof(w1));
+         if (w0 == magic && w1 == 29U) {
+            out_entries[n++] = (struct test_cache_entry){
+               .data_size_off = data_sz_off,
+               .data_off = off,
+               .data_size = data_sz,
+            };
+         }
+      }
+      off += data_sz;
+   }
+   return n;
+}
+
+static bool
+test_cache_find_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
+                      struct test_cache_entry *out_entry)
+{
+   return test_cache_find_all_magic(blob, blob_sz, magic, out_entry, 1U) == 1U;
+}
+
+static void
+test_cache_poison_other_pvg(uint8_t *mut, const struct test_cache_entry *entries,
+                            size_t n_entries, size_t keep_idx)
+{
+   const uint32_t bad_ver = 0U;
+   for (size_t i = 0U; i < n_entries; i++) {
+      if (i != keep_idx)
+         memcpy(mut + entries[i].data_off + 4U, &bad_ver, 4U);
+   }
+}
+
+static bool
+test_cache_find_aux_magic(const uint8_t *blob, size_t blob_sz,
+                          size_t start_off, size_t *out_off)
+{
+   const uint32_t aux_magic = 0x50564741U;
+   for (size_t off = start_off; off + 8U <= blob_sz; off++) {
+      uint32_t w0 = 0U;
+      memcpy(&w0, blob + off, sizeof(w0));
+      if (w0 == aux_magic) {
+         *out_off = off;
+         return true;
+      }
+   }
+   return false;
+}
+
+static void
+test_cache_expect_cs_miss(VkDevice device,
+                          PFN_vkCreatePipelineCache p_create_cache,
+                          PFN_vkDestroyPipelineCache p_destroy_cache,
+                          PFN_vkCreateComputePipelines p_create_cs,
+                          const VkComputePipelineCreateInfo *cp_ci,
+                          const uint8_t *mutated, size_t mutated_sz)
+{
+   const VkPipelineCacheCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      .initialDataSize = mutated_sz,
+      .pInitialData = mutated,
+   };
+   VkPipelineCache bad_cache = VK_NULL_HANDLE;
+   assert(p_create_cache(device, &ci, NULL, &bad_cache) == VK_SUCCESS);
+   VkComputePipelineCreateInfo miss_ci = *cp_ci;
+   miss_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+   VkPipeline miss_pipe = VK_NULL_HANDLE;
+   assert(p_create_cs(device, bad_cache, 1, &miss_ci, NULL, &miss_pipe) ==
+          VK_PIPELINE_COMPILE_REQUIRED);
+   assert(miss_pipe == VK_NULL_HANDLE);
+   p_destroy_cache(device, bad_cache, NULL);
+}
+
+static void
+test_cache_expect_gfx_miss(VkDevice device,
+                           PFN_vkCreatePipelineCache p_create_cache,
+                           PFN_vkDestroyPipelineCache p_destroy_cache,
+                           PFN_vkCreateGraphicsPipelines p_create_gfx,
+                           const VkGraphicsPipelineCreateInfo *gp_ci,
+                           const uint8_t *mutated, size_t mutated_sz)
+{
+   const VkPipelineCacheCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      .initialDataSize = mutated_sz,
+      .pInitialData = mutated,
+   };
+   VkPipelineCache bad_cache = VK_NULL_HANDLE;
+   assert(p_create_cache(device, &ci, NULL, &bad_cache) == VK_SUCCESS);
+   VkGraphicsPipelineCreateInfo miss_ci = *gp_ci;
+   miss_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+   VkPipeline miss_pipe = VK_NULL_HANDLE;
+   assert(p_create_gfx(device, bad_cache, 1, &miss_ci, NULL, &miss_pipe) ==
+          VK_PIPELINE_COMPILE_REQUIRED);
+   assert(miss_pipe == VK_NULL_HANDLE);
+   p_destroy_cache(device, bad_cache, NULL);
+}
+
 /*
  * spirv-val verified GLSL 450 compute shader:
  *   layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -760,6 +887,78 @@ check_dxvk_device_and_xfb_streams(
       };
       assert(dxvk_vkCreatePipelineCache(dxvk_dev, &warm_cache_ci, NULL,
                                         &warm_cache) == VK_SUCCESS);
+
+      /* Verify compact VS+GS aux header and reject corrupt/truncated/oversized blobs. */
+      {
+         struct test_cache_entry pvg_entries[4] = { { 0 } };
+         const size_t n_pvg =
+            test_cache_find_all_magic(cache_blob, cache_sz, 0x50564731U, pvg_entries, 4U);
+         assert(n_pvg >= 1U);
+         const struct test_cache_entry pvg_e = pvg_entries[0];
+         const size_t pvg_off = pvg_e.data_off;
+         size_t pvga_off = 0U;
+         assert(test_cache_find_aux_magic(cache_blob, cache_sz, pvg_off + 32U, &pvga_off));
+         uint32_t vs_sz = 0U, fs_sz = 0U, aux_sz = 0U;
+         memcpy(&vs_sz, (const uint8_t *)cache_blob + pvg_off + 20U, 4U);
+         memcpy(&fs_sz, (const uint8_t *)cache_blob + pvg_off + 24U, 4U);
+         memcpy(&aux_sz, (const uint8_t *)cache_blob + pvg_off + 28U, 4U);
+         const size_t gfx_hdr_sz = (pvga_off - pvg_off) - vs_sz - fs_sz;
+         assert(gfx_hdr_sz < 300U); /* old fixed header was 1144 B */
+         assert(aux_sz > 0U && pvg_off + gfx_hdr_sz + vs_sz + fs_sz + aux_sz <= cache_sz);
+         uint32_t aux_total = 0U;
+         memcpy(&aux_total, (const uint8_t *)cache_blob + pvga_off + 4U, 4U);
+         assert(aux_total == aux_sz);
+         uint32_t gs_xfb_cnt = 0U;
+         memcpy(&gs_xfb_cnt, (const uint8_t *)cache_blob + pvga_off + 72U, 4U);
+         assert(gs_xfb_cnt <= PVR_XFB_MAX_TOTAL_VARYINGS);
+         printf("CACHE_SIZE vs_gs_xfb: total=%zu B entry=%u B gfx_hdr=%zu B aux=%u B (aliases=%zu)\n",
+                cache_sz, pvg_e.data_size, gfx_hdr_sz, aux_sz, n_pvg);
+
+         uint8_t *mut = malloc(cache_sz);
+         assert(mut != NULL);
+
+         /* Bad aux_size mismatch */
+         memcpy(mut, cache_blob, cache_sz);
+         test_cache_poison_other_pvg(mut, pvg_entries, n_pvg, 0U);
+         uint32_t bad_aux = aux_sz - 1U;
+         memcpy(mut + pvg_off + 28U, &bad_aux, 4U);
+         test_cache_expect_gfx_miss(dxvk_dev, dxvk_vkCreatePipelineCache,
+                                    dxvk_vkDestroyPipelineCache,
+                                    dxvk_vkCreateGraphicsPipelines,
+                                    &pci, mut, cache_sz);
+
+         /* Oversized gs_xfb_output_count > PVR_XFB_MAX_TOTAL_VARYINGS */
+         memcpy(mut, cache_blob, cache_sz);
+         test_cache_poison_other_pvg(mut, pvg_entries, n_pvg, 0U);
+         uint32_t bad_xfb_cnt = PVR_XFB_MAX_TOTAL_VARYINGS + 1U;
+         memcpy(mut + pvga_off + 72U, &bad_xfb_cnt, 4U);
+         test_cache_expect_gfx_miss(dxvk_dev, dxvk_vkCreatePipelineCache,
+                                    dxvk_vkDestroyPipelineCache,
+                                    dxvk_vkCreateGraphicsPipelines,
+                                    &pci, mut, cache_sz);
+
+         /* Sub-pipe blob size overflow / mismatch */
+         memcpy(mut, cache_blob, cache_sz);
+         test_cache_poison_other_pvg(mut, pvg_entries, n_pvg, 0U);
+         uint32_t bad_sub = 0xfffffff0U;
+         memcpy(mut + pvga_off + 16U + 3U * 4U, &bad_sub, 4U);
+         test_cache_expect_gfx_miss(dxvk_dev, dxvk_vkCreatePipelineCache,
+                                    dxvk_vkDestroyPipelineCache,
+                                    dxvk_vkCreateGraphicsPipelines,
+                                    &pci, mut, cache_sz);
+
+         /* Truncated in PVGA variable payload */
+         memcpy(mut, cache_blob, cache_sz);
+         test_cache_poison_other_pvg(mut, pvg_entries, n_pvg, 0U);
+         const uint32_t trunc_entry = (uint32_t)(pvga_off - pvg_off + 20U);
+         memcpy(mut + pvg_e.data_size_off, &trunc_entry, 4U);
+         test_cache_expect_gfx_miss(dxvk_dev, dxvk_vkCreatePipelineCache,
+                                    dxvk_vkDestroyPipelineCache,
+                                    dxvk_vkCreateGraphicsPipelines,
+                                    &pci, mut, pvg_off + trunc_entry);
+
+         free(mut);
+      }
       free(cache_blob);
 
       pipe_fb = (VkPipelineCreationFeedback){ 0 };
@@ -9980,6 +10179,101 @@ static int run_shim_test_cache(enum fence_mode mode,
       };
       VkPipelineCache warm_cache = VK_NULL_HANDLE;
       assert(p_vkCreatePipelineCache(device, &warm_ci, NULL, &warm_cache) == VK_SUCCESS);
+
+      /* Verify compact GFX+CS entry sizes and reject corrupted/truncated blobs. */
+      {
+         struct test_cache_entry pvg_entries[4] = { { 0 } };
+         const size_t n_pvg =
+            test_cache_find_all_magic(blob, blob_sz, 0x50564731U, pvg_entries, 4U);
+         assert(n_pvg >= 1U);
+         const struct test_cache_entry pvg_e = pvg_entries[0];
+         const size_t pvg_off = pvg_e.data_off;
+         struct test_cache_entry pvc_e = { 0 };
+         assert(test_cache_find_magic(blob, blob_sz, 0x50564331U, &pvc_e));
+         const size_t pvc_off = pvc_e.data_off;
+         uint32_t vs_sz = 0U, fs_sz = 0U, aux_sz = 0U, cs_bin_sz = 0U;
+         memcpy(&vs_sz, (const uint8_t *)blob + pvg_off + 20U, 4U);
+         memcpy(&fs_sz, (const uint8_t *)blob + pvg_off + 24U, 4U);
+         memcpy(&aux_sz, (const uint8_t *)blob + pvg_off + 28U, 4U);
+         memcpy(&cs_bin_sz, (const uint8_t *)blob + pvc_off + 8U, 4U);
+         assert(aux_sz == 0U);
+         const size_t gfx_hdr_sz = pvg_e.data_size - vs_sz - fs_sz;
+         const size_t cs_hdr_sz = pvc_e.data_size - cs_bin_sz;
+         printf("CACHE_SIZE gfx_plus_cs: total=%zu B gfx_hdr=%zu B (vs=%u fs=%u aliases=%zu) cs_hdr=%zu B (bin=%u)\n",
+                blob_sz, gfx_hdr_sz, vs_sz, fs_sz, n_pvg, cs_hdr_sz, cs_bin_sz);
+         assert(gfx_hdr_sz < 260U); /* old fixed header was 1144 B */
+         assert(cs_hdr_sz < 260U);  /* old fixed header was 1588 B */
+
+         uint8_t *mut = malloc(blob_sz);
+         assert(mut != NULL);
+
+         /* Truncated GFX variable header */
+         memcpy(mut, blob, blob_sz);
+         test_cache_poison_other_pvg(mut, pvg_entries, n_pvg, 0U);
+         const uint32_t bad_gfx_len = 48U;
+         memcpy(mut + pvg_e.data_size_off, &bad_gfx_len, 4U);
+         test_cache_expect_gfx_miss(device, p_vkCreatePipelineCache,
+                                    p_vkDestroyPipelineCache,
+                                    p_vkCreateGraphicsPipelines,
+                                    &gp_ci, mut, pvg_off + bad_gfx_len);
+
+         /* Unexpected non-zero aux_size on non-aux GFX pipeline */
+         memcpy(mut, blob, blob_sz);
+         test_cache_poison_other_pvg(mut, pvg_entries, n_pvg, 0U);
+         uint32_t bad_aux = 1U;
+         memcpy(mut + pvg_off + 28U, &bad_aux, 4U);
+         test_cache_expect_gfx_miss(device, p_vkCreatePipelineCache,
+                                    p_vkDestroyPipelineCache,
+                                    p_vkCreateGraphicsPipelines,
+                                    &gp_ci, mut, blob_sz);
+
+         /* CS oversized ubo_sh_span_count > PCO_VOLCANIC_MAX_UBO_SH_SPANS */
+         memcpy(mut, blob, blob_sz);
+         uint32_t bad_spans = PCO_VOLCANIC_MAX_UBO_SH_SPANS + 1U;
+         memcpy(mut + pvc_off + 80U, &bad_spans, 4U);
+         test_cache_expect_cs_miss(device, p_vkCreatePipelineCache,
+                                   p_vkDestroyPipelineCache,
+                                   p_vkCreateComputePipelines,
+                                   &cp_ci, mut, blob_sz);
+
+         /* CS oversized const_pool_count > PCO_VOLCANIC_MAX_CONST_POOL */
+         memcpy(mut, blob, blob_sz);
+         uint32_t bad_cp = PCO_VOLCANIC_MAX_CONST_POOL + 1U;
+         memcpy(mut + pvc_off + 84U, &bad_cp, 4U);
+         test_cache_expect_cs_miss(device, p_vkCreatePipelineCache,
+                                   p_vkDestroyPipelineCache,
+                                   p_vkCreateComputePipelines,
+                                   &cp_ci, mut, blob_sz);
+
+         /* CS binary_size overflow */
+         memcpy(mut, blob, blob_sz);
+         uint32_t bad_bin = 0xffffffffU;
+         memcpy(mut + pvc_off + 8U, &bad_bin, 4U);
+         test_cache_expect_cs_miss(device, p_vkCreatePipelineCache,
+                                   p_vkDestroyPipelineCache,
+                                   p_vkCreateComputePipelines,
+                                   &cp_ci, mut, blob_sz);
+
+         /* CS invalid desc_set_used_mask */
+         memcpy(mut, blob, blob_sz);
+         uint32_t bad_desc = 0x10U;
+         memcpy(mut + pvc_off + 60U, &bad_desc, 4U);
+         test_cache_expect_cs_miss(device, p_vkCreatePipelineCache,
+                                   p_vkDestroyPipelineCache,
+                                   p_vkCreateComputePipelines,
+                                   &cp_ci, mut, blob_sz);
+
+         /* CS truncated variable payload */
+         memcpy(mut, blob, blob_sz);
+         const uint32_t bad_cs_len = cs_hdr_sz > 8U ? (uint32_t)(cs_hdr_sz - 4U) : 40U;
+         memcpy(mut + pvc_e.data_size_off, &bad_cs_len, 4U);
+         test_cache_expect_cs_miss(device, p_vkCreatePipelineCache,
+                                   p_vkDestroyPipelineCache,
+                                   p_vkCreateComputePipelines,
+                                   &cp_ci, mut, pvc_off + bad_cs_len);
+
+         free(mut);
+      }
       free(blob);
 
       VkGraphicsPipelineCreateInfo warm_gp = gp_ci;
@@ -11917,6 +12211,81 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
          const pco_ubo_sh_span *sp = &p->compute.ubo_sh_spans[i];
          assert(sp->binding > 1 && sp->dword_count == 4);
          assert(sp->sh_start + sp->dword_count <= 512 - PCO_VOLCANIC_CONST_POOL_HEADROOM);
+      }
+
+      /* Round-trip populated ubo_sh_spans + const_pool through VkPipelineCache. */
+      {
+         PFN_vkCreatePipelineCache p_vkCreatePipelineCache =
+            (PFN_vkCreatePipelineCache)p_vkGetDeviceProcAddr(device, "vkCreatePipelineCache");
+         PFN_vkGetPipelineCacheData p_vkGetPipelineCacheData =
+            (PFN_vkGetPipelineCacheData)p_vkGetDeviceProcAddr(device, "vkGetPipelineCacheData");
+         PFN_vkDestroyPipelineCache p_vkDestroyPipelineCache =
+            (PFN_vkDestroyPipelineCache)p_vkGetDeviceProcAddr(device, "vkDestroyPipelineCache");
+         assert(p_vkCreatePipelineCache && p_vkGetPipelineCacheData && p_vkDestroyPipelineCache);
+         const VkPipelineCacheCreateInfo cc_ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+         };
+         VkPipelineCache cold_c = VK_NULL_HANDLE, warm_c = VK_NULL_HANDLE;
+         assert(p_vkCreatePipelineCache(device, &cc_ci, NULL, &cold_c) == VK_SUCCESS);
+         VkPipeline cp_cold = VK_NULL_HANDLE, cp_warm = VK_NULL_HANDLE;
+         assert(p_vkCreateComputePipelines(device, cold_c, 1, &ci, NULL, &cp_cold) == VK_SUCCESS);
+         const struct pvr_volcanic_pipeline *pc = pvr_volcanic_pipeline_from_handle(cp_cold);
+
+         size_t csz = 0U;
+         assert(p_vkGetPipelineCacheData(device, cold_c, &csz, NULL) == VK_SUCCESS);
+         uint8_t *cblob = malloc(csz);
+         assert(cblob != NULL);
+         assert(p_vkGetPipelineCacheData(device, cold_c, &csz, cblob) == VK_SUCCESS);
+         p_vkDestroyPipelineCache(device, cold_c, NULL);
+
+         struct test_cache_entry pvc_e = { 0 };
+         assert(test_cache_find_magic(cblob, csz, 0x50564331U, &pvc_e));
+         const size_t pvc_off = pvc_e.data_off;
+         uint32_t cs_bin_sz = 0U;
+         memcpy(&cs_bin_sz, cblob + pvc_off + 8U, 4U);
+         const size_t cs_hdr_sz = pvc_e.data_size - cs_bin_sz;
+         assert(cs_hdr_sz < 1588U);
+         printf("CACHE_SIZE cs_populated: total=%zu B cs_hdr=%zu B (bin=%u spans=%u cpool=%u)\n",
+                csz, cs_hdr_sz, cs_bin_sz, pc->compute.ubo_sh_span_count,
+                pc->compute.const_pool_count);
+
+         const VkPipelineCacheCreateInfo wc_ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            .initialDataSize = csz,
+            .pInitialData = cblob,
+         };
+         assert(p_vkCreatePipelineCache(device, &wc_ci, NULL, &warm_c) == VK_SUCCESS);
+         VkComputePipelineCreateInfo warm_ci = ci;
+         warm_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+         assert(p_vkCreateComputePipelines(device, warm_c, 1, &warm_ci, NULL, &cp_warm) == VK_SUCCESS);
+         const struct pvr_volcanic_pipeline *pw = pvr_volcanic_pipeline_from_handle(cp_warm);
+         assert(pw->compute.ubo_sh_span_count == pc->compute.ubo_sh_span_count);
+         assert(memcmp(pw->compute.ubo_sh_spans, pc->compute.ubo_sh_spans,
+                       pc->compute.ubo_sh_span_count * sizeof(pco_ubo_sh_span)) == 0);
+         assert(pw->compute.const_pool_count == pc->compute.const_pool_count);
+         assert(pw->compute.const_pool_sh_start == pc->compute.const_pool_sh_start);
+         assert(memcmp(pw->compute.const_pool, pc->compute.const_pool,
+                       pc->compute.const_pool_count * sizeof(uint32_t)) == 0);
+         assert(pw->compute.usc_base_shareds == pc->compute.usc_base_shareds);
+         assert(pw->compute.usc_shareds == pc->compute.usc_shareds);
+         p_vkDestroyPipeline(device, cp_warm, NULL);
+         p_vkDestroyPipeline(device, cp_cold, NULL);
+         p_vkDestroyPipelineCache(device, warm_c, NULL);
+
+         /* Truncated inside variable ubo_sh_spans/const_pool payload must miss. */
+         if (pc->compute.ubo_sh_span_count > 0U || pc->compute.const_pool_count > 0U) {
+            uint8_t *mut = malloc(csz);
+            assert(mut != NULL);
+            memcpy(mut, cblob, csz);
+            const uint32_t trunc_sz = (uint32_t)(cs_hdr_sz - 4U);
+            memcpy(mut + pvc_e.data_size_off, &trunc_sz, 4U);
+            test_cache_expect_cs_miss(device, p_vkCreatePipelineCache,
+                                      p_vkDestroyPipelineCache,
+                                      p_vkCreateComputePipelines,
+                                      &ci, mut, pvc_off + trunc_sz);
+            free(mut);
+         }
+         free(cblob);
       }
 
       const VkDescriptorPoolSize sizes[] = {
