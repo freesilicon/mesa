@@ -26,6 +26,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "c11/threads.h"
 #include "pvr_winsys.h"
@@ -43,6 +44,8 @@ struct pvr_srv_sync {
 
    /* Cached version of completion. */
    bool signaled;
+
+   uint32_t waiters;
 
    int fd;
 };

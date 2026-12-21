@@ -21688,6 +21688,7 @@ static struct {
    bool spy_sync_type_init;
    uint32_t frag_export_calls;
    uint32_t wait_calls;
+   uint32_t zero_wait_calls;
    bool force_timeout;
    bool force_device_lost;
    bool force_export_fail;
@@ -21722,6 +21723,8 @@ spy_rt_seq_wait(struct vk_device *device,
                 uint64_t abs_timeout_ns)
 {
    g_rt_seq_spy.wait_calls++;
+   if (abs_timeout_ns == 0U)
+      g_rt_seq_spy.zero_wait_calls++;
    if (g_rt_seq_spy.force_device_lost)
       return VK_ERROR_DEVICE_LOST;
    if (g_rt_seq_spy.force_timeout)
@@ -21738,6 +21741,8 @@ spy_rt_seq_wait_many(struct vk_device *device,
                      uint64_t abs_timeout_ns)
 {
    g_rt_seq_spy.wait_calls++;
+   if (abs_timeout_ns == 0U)
+      g_rt_seq_spy.zero_wait_calls++;
    if (g_rt_seq_spy.force_device_lost)
       return VK_ERROR_DEVICE_LOST;
    if (g_rt_seq_spy.force_timeout)
@@ -21840,6 +21845,8 @@ run_rt_slot_seq_tracking_child(void)
    const char *subtest = getenv("PVR_TEST_RT_SLOT_SEQ_CHILD");
    const bool test_fence_err = subtest && strcmp(subtest, "fence_err") == 0;
    const bool test_xqueue_fail = subtest && strcmp(subtest, "xqueue_fail") == 0;
+   const bool test_busy_suppress =
+      subtest && strcmp(subtest, "busy_suppress") == 0;
 
    assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
    assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
@@ -22081,6 +22088,171 @@ run_rt_slot_seq_tracking_child(void)
       return 0;
    }
 
+   if (test_busy_suppress) {
+      /* Fill primary + all 19 overflow RT datasets so steady-state try_acquire
+       * runs with can_grow == false. Then leave 6 overflow slots free and
+       * verify consecutive kicks sharing the same busy checkpoint suppress
+       * redundant zero-timeout polls.
+       */
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      for (unsigned p = 0U; p < 40U; p++) {
+         p_vkCmdBeginRendering(cb, &ri);
+         p_vkCmdEndRendering(cb);
+      }
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *drv_cb_bs =
+         pvr_volcanic_cmd_buffer_from_handle(cb);
+      struct pvr_volcanic_sub_cmd *sub_bs =
+         list_first_entry(&drv_cb_bs->sub_cmds,
+                          struct pvr_volcanic_sub_cmd,
+                          link);
+      struct pvr_rt_dataset *primary_bs = sub_bs->rt_dataset;
+      assert(primary_bs != NULL);
+
+      g_rt_seq_spy.track_frag_syncs = true;
+      g_rt_seq_spy.force_timeout = true;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(pvr_dev->volcanic_rt_cache.count >= 20U);
+      assert(pvr_q0->volcanic_submit_seq == 40ULL);
+      assert(pvr_q0->volcanic_completed_seq == 0ULL);
+
+      /* Mark the last 3 overflow datasets idle while keeping primary and
+       * earlier overflow datasets pinned to busy seq=1 (all covered by ckpt 8).
+       */
+      uint32_t cleared = 0U;
+      for (uint32_t i = pvr_dev->volcanic_rt_cache.count; i > 0U; i--) {
+         struct pvr_rt_dataset *rt =
+            pvr_dev->volcanic_rt_cache.entries[i - 1U].rt_dataset;
+         if (rt == primary_bs)
+            continue;
+         mtx_lock(&rt->volcanic_slot_mtx);
+         if (cleared < 3U) {
+            for (uint32_t s = 0U; s < ARRAY_SIZE(rt->rt_datas); s++) {
+               rt->rt_datas[s].inflight_queue_idx = UINT32_MAX;
+               rt->rt_datas[s].inflight_seq = 0ULL;
+            }
+            cleared++;
+         } else {
+            for (uint32_t s = 0U; s < ARRAY_SIZE(rt->rt_datas); s++) {
+               rt->rt_datas[s].inflight_queue_idx = 0U;
+               rt->rt_datas[s].inflight_seq = 1ULL;
+            }
+         }
+         mtx_unlock(&rt->volcanic_slot_mtx);
+      }
+      assert(cleared == 3U);
+
+      /* Pin primary slots to seq=1 (same covering checkpoint as earlier). */
+      mtx_lock(&primary_bs->volcanic_slot_mtx);
+      for (uint32_t s = 0U; s < ARRAY_SIZE(primary_bs->rt_datas); s++) {
+         primary_bs->rt_datas[s].inflight_queue_idx = 0U;
+         primary_bs->rt_datas[s].inflight_seq = 1ULL;
+      }
+      mtx_unlock(&primary_bs->volcanic_slot_mtx);
+
+      /* Record a 6-pass CB: primary is busy on all 6 passes; the 3 free
+       * overflow datasets supply 6 slots without entering rt_slot_acquire.
+       */
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      for (unsigned p = 0U; p < 6U; p++) {
+         p_vkCmdBeginRendering(cb, &ri);
+         p_vkCmdEndRendering(cb);
+      }
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+      g_rt_seq_spy.zero_wait_calls = 0U;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      /* Warm cache from the 40-pass submit or at most 1 fresh poll suppresses
+       * redundant zero-timeout polls across all 6 consecutive kicks.
+       */
+      assert(g_rt_seq_spy.zero_wait_calls <= 1U);
+
+      /* Also verify distinct checkpoints (seq=1,9,17,25,33 across ckpts
+       * 8,16,24,32,40) do NOT thrash the cache across consecutive passes.
+       */
+      const uint64_t dist_seqs[] = { 1ULL, 9ULL, 17ULL, 25ULL, 33ULL };
+      uint32_t dist_idx = 0U;
+      cleared = 0U;
+      for (uint32_t i = pvr_dev->volcanic_rt_cache.count; i > 0U; i--) {
+         struct pvr_rt_dataset *rt =
+            pvr_dev->volcanic_rt_cache.entries[i - 1U].rt_dataset;
+         if (rt == primary_bs)
+            continue;
+         mtx_lock(&rt->volcanic_slot_mtx);
+         if (cleared < 3U) {
+            for (uint32_t s = 0U; s < ARRAY_SIZE(rt->rt_datas); s++) {
+               rt->rt_datas[s].inflight_queue_idx = UINT32_MAX;
+               rt->rt_datas[s].inflight_seq = 0ULL;
+            }
+            cleared++;
+         } else {
+            const uint64_t sseq = dist_seqs[dist_idx % ARRAY_SIZE(dist_seqs)];
+            dist_idx++;
+            for (uint32_t s = 0U; s < ARRAY_SIZE(rt->rt_datas); s++) {
+               rt->rt_datas[s].inflight_queue_idx = 0U;
+               rt->rt_datas[s].inflight_seq = sseq;
+            }
+         }
+         mtx_unlock(&rt->volcanic_slot_mtx);
+      }
+      g_rt_seq_spy.zero_wait_calls = 0U;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      /* At most 5 fresh polls (one per distinct checkpoint), never 6*5=30. */
+      assert(g_rt_seq_spy.zero_wait_calls <= ARRAY_SIZE(dist_seqs));
+
+      /* With all primary+overflow slots busy while the busy cache is warm,
+       * rt_slot_acquire() still polls uncached and surfaces fence errors.
+       */
+      for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
+         struct pvr_rt_dataset *rt =
+            pvr_dev->volcanic_rt_cache.entries[i].rt_dataset;
+         mtx_lock(&rt->volcanic_slot_mtx);
+         for (uint32_t s = 0U; s < ARRAY_SIZE(rt->rt_datas); s++) {
+            rt->rt_datas[s].inflight_queue_idx = 0U;
+            rt->rt_datas[s].inflight_seq = 1ULL;
+         }
+         mtx_unlock(&rt->volcanic_slot_mtx);
+      }
+      g_rt_seq_spy.force_timeout = false;
+      g_rt_seq_spy.force_device_lost = true;
+      g_rt_seq_spy.zero_wait_calls = 0U;
+      VkResult err_res = p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE);
+      assert(err_res == VK_ERROR_DEVICE_LOST);
+      assert(g_rt_seq_spy.zero_wait_calls >= 1U);
+      assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) != 0);
+
+      rt_seq_clear_inflight_batches(pvr_q0);
+      close(g_rt_seq_spy.pending_pipe[0]);
+      close(g_rt_seq_spy.pending_pipe[1]);
+      pvr_dev->ws->ops = orig_ops;
+      p_vkDestroyCommandPool(device, cp, NULL);
+      p_vkDestroyImageView(device, view, NULL);
+      p_vkDestroyImage(device, img, NULL);
+      p_vkFreeMemory(device, mem, NULL);
+      p_vkDestroyDevice(device, NULL);
+      p_vkDestroyInstance(instance, NULL);
+      dlclose(vk_lib);
+      printf("PASS: busy checkpoint re-poll suppression and uncached fail-closed polls\n");
+      return 0;
+   }
+
    /* 1. Primary + overflow RT slot reuse without per-kick export_sync_file. */
    assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
    for (unsigned p = 0U; p < 6U; p++) {
@@ -22244,7 +22416,7 @@ run_rt_slot_seq_tracking_child(void)
 
 static void check_rt_slot_seq_tracking(void)
 {
-   const char *modes[] = { "main", "fence_err", "xqueue_fail" };
+   const char *modes[] = { "main", "fence_err", "xqueue_fail", "busy_suppress" };
    for (unsigned i = 0U; i < ARRAY_SIZE(modes); i++) {
       pid_t child = fork();
       assert(child >= 0);
