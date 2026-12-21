@@ -1210,6 +1210,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
     * doesn't support.
     */
    srv_ws->base.features.supports_threaded_submit = false;
+   srv_ws->base.features.volcanic_direct_kmd_info = true;
 
    result = pvr_srv_memctx_init(srv_ws);
    if (result != VK_SUCCESS)

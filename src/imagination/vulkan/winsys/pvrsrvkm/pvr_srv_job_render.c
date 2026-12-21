@@ -48,6 +48,7 @@
 #include "pvr_srv_sync_prim.h"
 #include "pvr_types.h"
 #include "pvr_winsys.h"
+#include "volcanic/pvr_volcanic_csb.h"
 
 #include "util/bitscan.h"
 #include "util/compiler.h"
@@ -1340,9 +1341,103 @@ struct pvr_volcanic_cmd_3d_common {
    uint32_t flags;
 };
 
+struct pvr_volcanic_frag_view {
+   uint64_t isp_scissor_base;
+   uint64_t isp_dbias_base;
+   uint64_t isp_oclqry_base;
+   uint64_t isp_zlsctl;
+   const uint64_t *zls_words;
+   uint64_t isp_zload_store_base;
+   uint64_t isp_stencil_load_store_base;
+   const uint64_t (*pbe_word)[3];
+   uint64_t tpu_border_colour_table;
+   const uint64_t *pds_bgnd;
+   const uint64_t *pds_pr_bgnd;
+   const uint32_t *usc_clear_register;
+   uint32_t usc_pixel_output_ctrl;
+   uint32_t isp_bgobjdepth;
+   uint32_t isp_bgobjvals;
+   uint32_t isp_aa;
+   uint32_t isp_xtp_pipe_enable;
+   uint32_t isp_ctl;
+   uint32_t view_idx;
+   uint32_t event_pixel_pds_data;
+   uint32_t isp_oclqry_stride;
+   uint32_t zls_stride;
+   uint32_t sls_stride;
+};
+
+static struct pvr_volcanic_frag_view pvr_volcanic_frag_view_from_parsed(
+   const struct pvr_volcanic_parsed_frag *parsed)
+{
+   return (struct pvr_volcanic_frag_view){
+      .isp_scissor_base = parsed->isp_scissor_base,
+      .isp_dbias_base = parsed->isp_dbias_base,
+      .isp_oclqry_base = parsed->isp_oclqry_base,
+      .isp_zlsctl = parsed->isp_zlsctl,
+      .zls_words = parsed->zls_words,
+      .isp_zload_store_base = parsed->isp_zload_store_base,
+      .isp_stencil_load_store_base = parsed->isp_stencil_load_store_base,
+      .pbe_word = parsed->pbe_word,
+      .tpu_border_colour_table = parsed->tpu_border_colour_table,
+      .pds_bgnd = parsed->pds_bgnd,
+      .pds_pr_bgnd = parsed->pds_pr_bgnd,
+      .usc_clear_register = parsed->usc_clear_register,
+      .usc_pixel_output_ctrl = parsed->usc_pixel_output_ctrl,
+      .isp_bgobjdepth = parsed->isp_bgobjdepth,
+      .isp_bgobjvals = parsed->isp_bgobjvals,
+      .isp_aa = parsed->isp_aa,
+      .isp_xtp_pipe_enable = parsed->isp_xtp_pipe_enable,
+      .isp_ctl = parsed->isp_ctl,
+      .view_idx = parsed->view_idx,
+      .event_pixel_pds_data = parsed->event_pixel_pds_data,
+      .isp_oclqry_stride = parsed->isp_oclqry_stride,
+      .zls_stride = parsed->zls_stride,
+      .sls_stride = parsed->sls_stride,
+   };
+}
+
+static struct pvr_volcanic_frag_view pvr_volcanic_frag_view_from_info(
+   const struct pvr_device_info *dev_info,
+   const struct pvr_volcanic_kmd_frag_stream_info *info)
+{
+   /* Match volcanic csbgen KMD stream packing field widths and shifts. */
+   assert(info->view_idx <= 0xffU);
+   return (struct pvr_volcanic_frag_view){
+      .isp_scissor_base = info->isp_scissor_base.addr & UINT64_C(0xfffffffffc),
+      .isp_dbias_base = info->isp_dbias_base.addr & UINT64_C(0xfffffffffc),
+      .isp_oclqry_base = info->isp_oclqry_base.addr & UINT64_C(0xfffffffff0),
+      .isp_zlsctl = info->isp_zlsctl,
+      .zls_words = info->zls_words,
+      .isp_zload_store_base =
+         info->isp_zload_store_base.addr & UINT64_C(0xfffffffffff0),
+      .isp_stencil_load_store_base =
+         info->isp_stencil_load_store_base.addr & UINT64_C(0xfffffffffff0),
+      .pbe_word = info->pbe_word,
+      .tpu_border_colour_table =
+         (info->border_color_table_addr.addr >> 2U) & UINT64_C(0x3fffffffff),
+      .pds_bgnd = info->pds_bgnd,
+      .pds_pr_bgnd = info->pds_pr_bgnd,
+      .usc_clear_register = info->usc_clear_register,
+      .usc_pixel_output_ctrl = info->usc_pixel_output_ctrl,
+      .isp_bgobjdepth = info->isp_bgobjdepth,
+      .isp_bgobjvals = info->isp_bgobjvals,
+      .isp_aa = info->isp_aa,
+      .isp_xtp_pipe_enable = PVR_HAS_FEATURE(dev_info, s7_top_infrastructure)
+                                ? info->isp_xtp_pipe_enable
+                                : 0U,
+      .isp_ctl = info->isp_ctl,
+      .view_idx = info->view_idx,
+      .event_pixel_pds_data = info->event_pixel_pds_data,
+      .isp_oclqry_stride = 0U,
+      .zls_stride = info->zls_stride,
+      .sls_stride = info->sls_stride,
+   };
+}
+
 static struct pvr_volcanic_cmd_3d_common pvr_volcanic_compute_cmd_3d_common(
    const struct pvr_volcanic_rt_meta *meta,
-   const struct pvr_volcanic_parsed_frag *parsed,
+   const struct pvr_volcanic_frag_view *parsed,
    const struct pvr_winsys_fragment_state *state,
    uint64_t yuv_csc_va)
 {
@@ -1374,7 +1469,7 @@ static struct pvr_volcanic_cmd_3d_common pvr_volcanic_compute_cmd_3d_common(
 
 static void pvr_volcanic_fill_cmd_3d_70(
    const struct pvr_volcanic_rt_meta *meta,
-   const struct pvr_volcanic_parsed_frag *parsed,
+   const struct pvr_volcanic_frag_view *parsed,
    const struct pvr_winsys_fragment_state *state,
    uint32_t rt_data_idx,
    uint32_t frame_num,
@@ -1417,7 +1512,7 @@ static void pvr_volcanic_fill_cmd_3d_70(
    dst->isp_sload_base = parsed->isp_stencil_load_store_base;
    dst->isp_sstore_base = parsed->isp_stencil_load_store_base;
    dst->zls_ext[0] = 0ULL;
-   memcpy(&dst->zls_ext[1], parsed->zls_words, sizeof(parsed->zls_words));
+   memcpy(&dst->zls_ext[1], parsed->zls_words, sizeof(uint64_t) * 3U);
    memcpy(dst->pbe_word, parsed->pbe_word, sizeof(dst->pbe_word));
    dst->tpu_border_colour_table = parsed->tpu_border_colour_table;
    dst->tpu_yuv_csc = c.tpu_yuv_csc;
@@ -1431,7 +1526,7 @@ static void pvr_volcanic_fill_cmd_3d_70(
 
 static void pvr_volcanic_fill_cmd_3d_71(
    const struct pvr_volcanic_rt_meta *meta,
-   const struct pvr_volcanic_parsed_frag *parsed,
+   const struct pvr_volcanic_frag_view *parsed,
    const struct pvr_winsys_fragment_state *state,
    uint32_t rt_data_idx,
    uint32_t frame_num,
@@ -1479,7 +1574,7 @@ static void pvr_volcanic_fill_cmd_3d_71(
    dst->zls_v2[3] = parsed->isp_stencil_load_store_base;
    dst->zls_v2[4] = parsed->isp_stencil_load_store_base;
    dst->zls_ext[0] = 0ULL;
-   memcpy(&dst->zls_ext[1], parsed->zls_words, sizeof(parsed->zls_words));
+   memcpy(&dst->zls_ext[1], parsed->zls_words, sizeof(uint64_t) * 3U);
    memcpy(dst->pbe_word, parsed->pbe_word, sizeof(dst->pbe_word));
    dst->tpu_border_colour_table = parsed->tpu_border_colour_table;
    dst->tpu_yuv_csc = c.tpu_yuv_csc;
@@ -1504,8 +1599,10 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
    uint32_t *cmd_3d_size_out)
 {
    struct pvr_volcanic_parsed_geom geom;
-   struct pvr_volcanic_parsed_frag pr;
-   struct pvr_volcanic_parsed_frag frag;
+   struct pvr_volcanic_parsed_frag pr_parsed;
+   struct pvr_volcanic_parsed_frag frag_parsed;
+   struct pvr_volcanic_frag_view pr_view;
+   struct pvr_volcanic_frag_view frag_view;
    const uint32_t rt_idx = submit_info->rt_data_idx;
    const uint64_t multisample_ctl =
       meta->multisample_ctl ? meta->multisample_ctl : 0x88ULL;
@@ -1517,37 +1614,70 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
    if (dev_info->ident.b != 70U && dev_info->ident.b != 71U)
       return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
 
-   if (!pvr_volcanic_parse_kmd_geom_stream(dev_info,
-                                           submit_info->geometry.fw_stream,
-                                           submit_info->geometry.fw_stream_len,
-                                           &geom)) {
+   if (submit_info->geometry.volcanic_info) {
+      const struct pvr_volcanic_kmd_geom_stream_info *ginfo =
+         submit_info->geometry.volcanic_info;
+      geom.vdm_ctrl_stream_base = ginfo->vdm_ctrl_stream_base;
+      geom.tpu_border_colour_table =
+         (ginfo->border_color_table_addr.addr >> 2U) & UINT64_C(0x3fffffffff);
+      assert(ginfo->view_idx <= 0xffU);
+      geom.view_idx = ginfo->view_idx;
+   } else if (!pvr_volcanic_parse_kmd_geom_stream(
+                 dev_info,
+                 submit_info->geometry.fw_stream,
+                 submit_info->geometry.fw_stream_len,
+                 &geom)) {
       return vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
    }
 
-   if (!pvr_volcanic_parse_kmd_frag_stream(dev_info,
-                                           submit_info->fragment_pr.fw_stream,
-                                           submit_info->fragment_pr.fw_stream_len,
-                                           &pr)) {
-      return vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
-   }
+   const bool pr_direct = submit_info->fragment_pr.volcanic_info != NULL;
+   const bool frag_direct = submit_info->fragment.volcanic_info != NULL;
 
-   const bool frag_stream_eq_pr =
-      submit_info->has_fragment_job &&
-      submit_info->fragment.fw_stream_len ==
-         submit_info->fragment_pr.fw_stream_len &&
-      memcmp(submit_info->fragment.fw_stream,
+   if (pr_direct) {
+      pr_view = pvr_volcanic_frag_view_from_info(
+         dev_info, submit_info->fragment_pr.volcanic_info);
+   } else {
+      if (!pvr_volcanic_parse_kmd_frag_stream(
+             dev_info,
              submit_info->fragment_pr.fw_stream,
-             submit_info->fragment_pr.fw_stream_len) == 0;
-
-   if (submit_info->has_fragment_job && !frag_stream_eq_pr) {
-      if (!pvr_volcanic_parse_kmd_frag_stream(dev_info,
-                                              submit_info->fragment.fw_stream,
-                                              submit_info->fragment.fw_stream_len,
-                                              &frag)) {
+             submit_info->fragment_pr.fw_stream_len,
+             &pr_parsed)) {
          return vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
       }
+      pr_view = pvr_volcanic_frag_view_from_parsed(&pr_parsed);
+   }
+
+   bool frag_stream_eq_pr = false;
+   if (submit_info->has_fragment_job) {
+      if (pr_direct && frag_direct) {
+         frag_stream_eq_pr = (submit_info->fragment.volcanic_info ==
+                              submit_info->fragment_pr.volcanic_info);
+      } else if (!pr_direct && !frag_direct) {
+         frag_stream_eq_pr =
+            submit_info->fragment.fw_stream_len ==
+               submit_info->fragment_pr.fw_stream_len &&
+            memcmp(submit_info->fragment.fw_stream,
+                   submit_info->fragment_pr.fw_stream,
+                   submit_info->fragment_pr.fw_stream_len) == 0;
+      }
+   }
+
+   if (submit_info->has_fragment_job && !frag_stream_eq_pr) {
+      if (frag_direct) {
+         frag_view = pvr_volcanic_frag_view_from_info(
+            dev_info, submit_info->fragment.volcanic_info);
+      } else {
+         if (!pvr_volcanic_parse_kmd_frag_stream(
+                dev_info,
+                submit_info->fragment.fw_stream,
+                submit_info->fragment.fw_stream_len,
+                &frag_parsed)) {
+            return vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
+         }
+         frag_view = pvr_volcanic_frag_view_from_parsed(&frag_parsed);
+      }
    } else {
-      frag = pr;
+      frag_view = pr_view;
    }
 
    memset(geom_cmd_out, 0, sizeof(*geom_cmd_out));
@@ -1571,8 +1701,8 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
    else if (geom.tpu_border_colour_table)
       geom_cmd_out->tpu_yuv_csc = geom.tpu_border_colour_table + (0x80ULL >> 2);
    /* Propagate fragment scissor & depth-bias table bases to geometry PPP. */
-   geom_cmd_out->ppp_scissor_base = frag.isp_scissor_base;
-   geom_cmd_out->ppp_dbias_base = frag.isp_dbias_base;
+   geom_cmd_out->ppp_scissor_base = frag_view.isp_scissor_base;
+   geom_cmd_out->ppp_dbias_base = frag_view.isp_dbias_base;
    geom_cmd_out->ppp_multisample_ctl = multisample_ctl;
    geom_cmd_out->dce_ctrl = 1U;
    geom_cmd_out->ta_ctrl_flags = PVR_VOLCANIC_CMDTA_CTRL_FLAGS_DEFAULT;
@@ -1602,7 +1732,7 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
 
    if (dev_info->ident.b == 70U) {
       pvr_volcanic_fill_cmd_3d_70(meta,
-                                  &pr,
+                                  &pr_view,
                                   &submit_info->fragment_pr,
                                   rt_idx,
                                   submit_info->frame_num,
@@ -1613,7 +1743,7 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
             memcpy(&frag_cmd_out->v70, &pr_cmd_out->v70, sizeof(pr_cmd_out->v70));
          } else {
             pvr_volcanic_fill_cmd_3d_70(meta,
-                                        &frag,
+                                        &frag_view,
                                         &submit_info->fragment,
                                         rt_idx,
                                         submit_info->frame_num,
@@ -1624,7 +1754,7 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
       *cmd_3d_size_out = sizeof(struct pvr_volcanic_fwif_cmd_3d_70);
    } else {
       pvr_volcanic_fill_cmd_3d_71(meta,
-                                  &pr,
+                                  &pr_view,
                                   &submit_info->fragment_pr,
                                   rt_idx,
                                   submit_info->frame_num,
@@ -1635,7 +1765,7 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
             memcpy(&frag_cmd_out->v71, &pr_cmd_out->v71, sizeof(pr_cmd_out->v71));
          } else {
             pvr_volcanic_fill_cmd_3d_71(meta,
-                                        &frag,
+                                        &frag_view,
                                         &submit_info->fragment,
                                         rt_idx,
                                         submit_info->frame_num,

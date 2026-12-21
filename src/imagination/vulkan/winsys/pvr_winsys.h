@@ -51,6 +51,8 @@
 
 struct pvr_device_info;
 struct pvr_device_runtime_info;
+struct pvr_volcanic_kmd_frag_stream_info;
+struct pvr_volcanic_kmd_geom_stream_info;
 struct vk_device;
 
 struct pvr_winsys_heaps {
@@ -382,6 +384,12 @@ struct pvr_winsys_render_submit_info {
          bool use_single_core : 1;
       } flags;
 
+      /* Optional direct Volcanic KMD stream info bypass (pvrsrvkm fast path).
+       * When non-NULL, winsys reads structured fields directly without packing
+       * or parsing fw_stream.
+       */
+      const struct pvr_volcanic_kmd_geom_stream_info *volcanic_info;
+
       struct vk_sync *wait;
    } geometry;
 
@@ -401,6 +409,8 @@ struct pvr_winsys_render_submit_info {
          bool has_spm_scratch_buffer : 1;
          bool disable_pixel_merging : 1;
       } flags;
+
+      const struct pvr_volcanic_kmd_frag_stream_info *volcanic_info;
 
       struct vk_sync *wait;
    } fragment, fragment_pr;
@@ -532,6 +542,7 @@ struct pvr_winsys {
 
    struct {
       bool supports_threaded_submit : 1;
+      bool volcanic_direct_kmd_info : 1;
    } features;
 
    bool is_volcanic;
