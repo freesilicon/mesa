@@ -1861,6 +1861,14 @@ void pvr_volcanic_finish_gpu_xfer(struct pvr_device *device, bool unquiesced)
       device->volcanic.twiddle_copy_pl = VK_NULL_HANDLE;
    }
 
+   pvr_volcanic_destroy_internal_pipeline(
+      device, device->volcanic.d32s8_copy_pipe, unquiesced);
+   device->volcanic.d32s8_copy_pipe = VK_NULL_HANDLE;
+   if (device->volcanic.d32s8_copy_pl != VK_NULL_HANDLE) {
+      vk_common_DestroyPipelineLayout(dev_h, device->volcanic.d32s8_copy_pl, NULL);
+      device->volcanic.d32s8_copy_pl = VK_NULL_HANDLE;
+   }
+
    device->volcanic.gpu_xfer_comp_ready = false;
 
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
@@ -3032,6 +3040,506 @@ bool pvr_volcanic_try_gpu_twiddle_i2i(
       sizeof(pc),
       DIV_ROUND_UP(w, 8U),
       DIV_ROUND_UP(h, 8U),
+      layers);
+   return true;
+}
+
+#define PVR_D32S8_COPY_FLAG_TO_IMAGE   (1U << 0)
+#define PVR_D32S8_COPY_FLAG_STENCIL    (1U << 1)
+#define PVR_D32S8_COPY_FLAG_TWIDDLED   (1U << 2)
+#define PVR_D32S8_COPY_FLAG_BUF_ALIGN4 (1U << 3)
+
+struct d32s8_copy_constants {
+   uint32_t buf_va[2];
+   uint32_t img_va[2];
+   uint32_t buf_row_pitch;
+   uint32_t buf_layer_pitch;
+   uint32_t img_row_pitch;
+   uint32_t img_layer_pitch;
+   uint32_t width;
+   uint32_t height;
+   uint32_t layers;
+   uint32_t img_x0;
+   uint32_t img_y0;
+   uint32_t img_tw_w;
+   uint32_t img_tw_h;
+   uint32_t flags;
+};
+
+static nir_def *d32s8_pc(nir_builder *b, unsigned offset, unsigned components)
+{
+   return nir_load_push_constant(b, components, 32, nir_imm_int(b, offset),
+                                 .range = sizeof(struct d32s8_copy_constants));
+}
+
+static nir_def *d32s8_morton_spread_16(nir_builder *b, nir_def *v)
+{
+   v = nir_iand_imm(b, v, 0xffffU);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 8)), 0x00ff00ffU);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 4)), 0x0f0f0f0fU);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 2)), 0x33333333U);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 1)), 0x55555555U);
+   return v;
+}
+
+static nir_def *d32s8_img_pixel_addr(nir_builder *b,
+                                     nir_def *img_layer_va,
+                                     nir_def *img_row_pitch,
+                                     nir_def *tw_w,
+                                     nir_def *tw_h,
+                                     nir_def *twiddled,
+                                     nir_def *x,
+                                     nir_def *y)
+{
+   nir_def *lin_off = nir_iadd(b, nir_imul(b, y, img_row_pitch),
+                               nir_ishl_imm(b, x, 3));
+   nir_def *min_dim = nir_umin(b, tw_w, tw_h);
+   nir_def *min_bits = nir_find_lsb(b, min_dim);
+   nir_def *sq_mask = nir_iadd_imm(b, min_dim, -1);
+   nir_def *low = nir_ior(b,
+                          d32s8_morton_spread_16(b, nir_iand(b, x, sq_mask)),
+                          nir_ishl_imm(b, d32s8_morton_spread_16(b, nir_iand(b, y, sq_mask)), 1));
+   nir_def *hi = nir_ior(b, nir_ushr(b, x, min_bits), nir_ushr(b, y, min_bits));
+   nir_def *tw_idx = nir_ior(b, low, nir_ishl(b, hi, nir_ishl_imm(b, min_bits, 1)));
+   nir_def *tw_off = nir_ishl_imm(b, tw_idx, 3);
+   nir_def *off = nir_bcsel(b, twiddled, tw_off, lin_off);
+   return nir_build_addr_iadd(b, img_layer_va, nir_address_format_2x32bit_global,
+                              nir_var_mem_global, off);
+}
+
+static nir_shader *build_d32s8_copy_cs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "pvr_d32s8_copy");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *buf_va = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, buf_va), 2);
+   nir_def *img_va = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, img_va), 2);
+   nir_def *buf_row_pitch = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, buf_row_pitch), 1);
+   nir_def *buf_layer_pitch = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, buf_layer_pitch), 1);
+   nir_def *img_row_pitch = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, img_row_pitch), 1);
+   nir_def *img_layer_pitch = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, img_layer_pitch), 1);
+   nir_def *width = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, width), 1);
+   nir_def *height = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, height), 1);
+   nir_def *layers = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, layers), 1);
+   nir_def *img_x0 = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, img_x0), 1);
+   nir_def *img_y0 = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, img_y0), 1);
+   nir_def *tw_w = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, img_tw_w), 1);
+   nir_def *tw_h = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, img_tw_h), 1);
+   nir_def *flags = d32s8_pc(&b, offsetof(struct d32s8_copy_constants, flags), 1);
+
+   nir_def *to_image = nir_i2b(&b, nir_iand_imm(&b, flags, PVR_D32S8_COPY_FLAG_TO_IMAGE));
+   nir_def *stencil = nir_i2b(&b, nir_iand_imm(&b, flags, PVR_D32S8_COPY_FLAG_STENCIL));
+   nir_def *twiddled = nir_i2b(&b, nir_iand_imm(&b, flags, PVR_D32S8_COPY_FLAG_TWIDDLED));
+   nir_def *buf_align4 = nir_i2b(&b, nir_iand_imm(&b, flags, PVR_D32S8_COPY_FLAG_BUF_ALIGN4));
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *lx = nir_channel(&b, gid, 0);
+   nir_def *ly = nir_channel(&b, gid, 1);
+   nir_def *lz = nir_channel(&b, gid, 2);
+
+   nir_push_if(&b, nir_iand(&b, nir_ult(&b, ly, height), nir_ult(&b, lz, layers)));
+   {
+      nir_def *buf_layer_va = nir_build_addr_iadd(&b, buf_va,
+                                                  nir_address_format_2x32bit_global,
+                                                  nir_var_mem_global,
+                                                  nir_imul(&b, lz, buf_layer_pitch));
+      nir_def *img_layer_va = nir_build_addr_iadd(&b, img_va,
+                                                  nir_address_format_2x32bit_global,
+                                                  nir_var_mem_global,
+                                                  nir_imul(&b, lz, img_layer_pitch));
+      nir_def *buf_row_va = nir_build_addr_iadd(&b, buf_layer_va,
+                                                nir_address_format_2x32bit_global,
+                                                nir_var_mem_global,
+                                                nir_imul(&b, ly, buf_row_pitch));
+      nir_def *iy = nir_iadd(&b, img_y0, ly);
+
+      nir_push_if(&b, to_image);
+      {
+         nir_push_if(&b, nir_ult(&b, lx, width));
+         {
+            nir_def *iaddr = d32s8_img_pixel_addr(&b, img_layer_va, img_row_pitch,
+                                                  tw_w, tw_h, twiddled,
+                                                  nir_iadd(&b, img_x0, lx), iy);
+            nir_push_if(&b, stencil);
+            {
+               nir_def *baddr = nir_build_addr_iadd(&b, buf_row_va,
+                                                    nir_address_format_2x32bit_global,
+                                                    nir_var_mem_global, lx);
+               nir_def *s = nir_u2u32(&b, nir_load_global_2x32(&b, 1, 8, baddr,
+                                                               .align_mul = 1));
+               nir_def *iaddr4 = nir_build_addr_iadd(&b, iaddr,
+                                                     nir_address_format_2x32bit_global,
+                                                     nir_var_mem_global,
+                                                     nir_imm_int(&b, 4));
+               nir_def *old = nir_load_global_2x32(&b, 1, 32, iaddr4, .align_mul = 4);
+               nir_def *merged = nir_ior(&b, nir_iand_imm(&b, old, 0xffffff00U), s);
+               nir_store_global_2x32(&b, merged, iaddr4,
+                                     .write_mask = 1, .align_mul = 4);
+            }
+            nir_push_else(&b, NULL);
+            {
+               nir_def *baddr = nir_build_addr_iadd(&b, buf_row_va,
+                                                    nir_address_format_2x32bit_global,
+                                                    nir_var_mem_global,
+                                                    nir_ishl_imm(&b, lx, 2));
+               nir_def *d = nir_load_global_2x32(&b, 1, 32, baddr, .align_mul = 4);
+               nir_store_global_2x32(&b, d, iaddr,
+                                     .write_mask = 1, .align_mul = 4);
+            }
+            nir_pop_if(&b, NULL);
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_push_if(&b, stencil);
+         {
+            nir_push_if(&b, buf_align4);
+            {
+               nir_def *x0 = nir_ishl_imm(&b, lx, 2);
+               nir_push_if(&b, nir_ult(&b, nir_iadd_imm(&b, x0, 3), width));
+               {
+                  nir_def *packed = nir_imm_int(&b, 0);
+                  for (unsigned k = 0U; k < 4U; k++) {
+                     nir_def *ix = nir_iadd(&b, img_x0, nir_iadd_imm(&b, x0, k));
+                     nir_def *iaddr = d32s8_img_pixel_addr(&b, img_layer_va, img_row_pitch,
+                                                           tw_w, tw_h, twiddled, ix, iy);
+                     nir_def *iaddr4 = nir_build_addr_iadd(&b, iaddr,
+                                                           nir_address_format_2x32bit_global,
+                                                           nir_var_mem_global,
+                                                           nir_imm_int(&b, 4));
+                     nir_def *s = nir_iand_imm(&b,
+                                               nir_load_global_2x32(&b, 1, 32, iaddr4,
+                                                                    .align_mul = 4),
+                                               0xffU);
+                     if (k > 0U)
+                        s = nir_ishl_imm(&b, s, k * 8U);
+                     packed = nir_ior(&b, packed, s);
+                  }
+                  nir_def *baddr = nir_build_addr_iadd(&b, buf_row_va,
+                                                       nir_address_format_2x32bit_global,
+                                                       nir_var_mem_global, x0);
+                  nir_store_global_2x32(&b, packed, baddr,
+                                        .write_mask = 1, .align_mul = 4);
+               }
+               nir_push_else(&b, NULL);
+               {
+                  for (unsigned k = 0U; k < 3U; k++) {
+                     nir_def *xk = nir_iadd_imm(&b, x0, k);
+                     nir_push_if(&b, nir_ult(&b, xk, width));
+                     {
+                        nir_def *ix = nir_iadd(&b, img_x0, xk);
+                        nir_def *iaddr = d32s8_img_pixel_addr(&b, img_layer_va, img_row_pitch,
+                                                              tw_w, tw_h, twiddled, ix, iy);
+                        nir_def *iaddr4 = nir_build_addr_iadd(&b, iaddr,
+                                                              nir_address_format_2x32bit_global,
+                                                              nir_var_mem_global,
+                                                              nir_imm_int(&b, 4));
+                        nir_def *s = nir_u2u8(&b, nir_load_global_2x32(&b, 1, 32, iaddr4,
+                                                                       .align_mul = 4));
+                        nir_def *baddr = nir_build_addr_iadd(&b, buf_row_va,
+                                                             nir_address_format_2x32bit_global,
+                                                             nir_var_mem_global, xk);
+                        nir_store_global_2x32(&b, s, baddr,
+                                              .write_mask = 1, .align_mul = 1);
+                     }
+                     nir_pop_if(&b, NULL);
+                  }
+               }
+               nir_pop_if(&b, NULL);
+            }
+            nir_push_else(&b, NULL);
+            {
+               nir_push_if(&b, nir_ult(&b, lx, width));
+               {
+                  nir_def *iaddr = d32s8_img_pixel_addr(&b, img_layer_va, img_row_pitch,
+                                                        tw_w, tw_h, twiddled,
+                                                        nir_iadd(&b, img_x0, lx), iy);
+                  nir_def *iaddr4 = nir_build_addr_iadd(&b, iaddr,
+                                                        nir_address_format_2x32bit_global,
+                                                        nir_var_mem_global,
+                                                        nir_imm_int(&b, 4));
+                  nir_def *s = nir_u2u8(&b, nir_load_global_2x32(&b, 1, 32, iaddr4,
+                                                                 .align_mul = 4));
+                  nir_def *baddr = nir_build_addr_iadd(&b, buf_row_va,
+                                                       nir_address_format_2x32bit_global,
+                                                       nir_var_mem_global, lx);
+                  nir_store_global_2x32(&b, s, baddr,
+                                        .write_mask = 1, .align_mul = 1);
+               }
+               nir_pop_if(&b, NULL);
+            }
+            nir_pop_if(&b, NULL);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_push_if(&b, nir_ult(&b, lx, width));
+            {
+               nir_def *iaddr = d32s8_img_pixel_addr(&b, img_layer_va, img_row_pitch,
+                                                     tw_w, tw_h, twiddled,
+                                                     nir_iadd(&b, img_x0, lx), iy);
+               nir_def *d = nir_load_global_2x32(&b, 1, 32, iaddr, .align_mul = 4);
+               nir_def *baddr = nir_build_addr_iadd(&b, buf_row_va,
+                                                    nir_address_format_2x32bit_global,
+                                                    nir_var_mem_global,
+                                                    nir_ishl_imm(&b, lx, 2));
+               nir_store_global_2x32(&b, d, baddr,
+                                     .write_mask = 1, .align_mul = 4);
+            }
+            nir_pop_if(&b, NULL);
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static bool pvr_volcanic_ensure_d32s8_copy(struct pvr_device *device)
+{
+   simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
+   if (device->volcanic.d32s8_copy_pipe != VK_NULL_HANDLE) {
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return true;
+   }
+
+   VkDevice dev_h = pvr_device_to_handle(device);
+   const VkPushConstantRange pc_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .offset = 0U,
+      .size = sizeof(struct d32s8_copy_constants),
+   };
+   const VkPipelineLayoutCreateInfo pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1U,
+      .pPushConstantRanges = &pc_range,
+   };
+   if (device->volcanic.d32s8_copy_pl == VK_NULL_HANDLE &&
+       vk_common_CreatePipelineLayout(
+          dev_h, &pl_ci, NULL, &device->volcanic.d32s8_copy_pl) != VK_SUCCESS) {
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return false;
+   }
+
+   const VkPipelineShaderStageNirCreateInfoMESA stage = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = build_d32s8_copy_cs(),
+   };
+   const VkComputePipelineCreateInfo cpci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &stage,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = device->volcanic.d32s8_copy_pl,
+   };
+   VkResult res = PVR_PER_ARCH(CreateComputePipelines)(
+      dev_h, VK_NULL_HANDLE, 1U, &cpci, NULL, &device->volcanic.d32s8_copy_pipe);
+   ralloc_free(stage.nir);
+   simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+   return res == VK_SUCCESS;
+}
+
+bool pvr_volcanic_try_gpu_d32s8_b2i(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_buffer *buf,
+   struct pvr_image *img,
+   const VkBufferImageCopy2 *r,
+   bool to_image)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   if (!buf || !img || !r || !buf->vma || !buf->vma->bo ||
+       !img->vma || !img->vma->bo ||
+       buf->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
+       img->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
+       buf->vma->bo_offset > buf->vma->bo->size ||
+       img->vma->bo_offset > img->vma->bo->size ||
+       img->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT ||
+       img->vk.image_type != VK_IMAGE_TYPE_2D ||
+       img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       img->fbcdc.bound || (to_image && img->has_bptc_shadow) ||
+       (img->memlayout != PVR_MEMLAYOUT_LINEAR &&
+        img->memlayout != PVR_MEMLAYOUT_TWIDDLED) ||
+       r->imageExtent.depth != 1U || r->imageOffset.z != 0 ||
+       r->imageOffset.x < 0 || r->imageOffset.y < 0)
+      return false;
+
+   const VkImageAspectFlags aspect = r->imageSubresource.aspectMask;
+   if (aspect != VK_IMAGE_ASPECT_DEPTH_BIT &&
+       aspect != VK_IMAGE_ASPECT_STENCIL_BIT)
+      return false;
+   const bool is_stencil = aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+
+   const struct pvr_image_plane *plane = pvr_plane_from_aspect_const(img, aspect);
+   const unsigned plane_idx = (unsigned)(plane - img->planes);
+   const VkFormat fmt = vk_format_get_plane_format(img->vk.format, plane_idx);
+   if (fmt != VK_FORMAT_D32_SFLOAT_S8_UINT ||
+       vk_format_get_blockwidth(fmt) != 1U ||
+       vk_format_get_blockheight(fmt) != 1U ||
+       vk_format_get_blocksize(fmt) != 8U ||
+       r->imageSubresource.mipLevel >= img->vk.mip_levels ||
+       r->imageSubresource.mipLevel >= ARRAY_SIZE(plane->mip_levels))
+      return false;
+
+   const uint32_t layers =
+      bounded_count(r->imageSubresource.baseArrayLayer,
+                    r->imageSubresource.layerCount,
+                    img->vk.array_layers);
+   if (layers == 0U || layers > 65535U)
+      return false;
+
+   const VkExtent3D mip_ext =
+      vk_image_mip_level_extent(&img->vk, r->imageSubresource.mipLevel);
+   const uint32_t ox = (uint32_t)r->imageOffset.x;
+   const uint32_t oy = (uint32_t)r->imageOffset.y;
+   const uint32_t w = r->imageExtent.width;
+   const uint32_t h = r->imageExtent.height;
+   if (w == 0U || h == 0U ||
+       ox > mip_ext.width || w > mip_ext.width - ox ||
+       oy > mip_ext.height || h > mip_ext.height - oy)
+      return false;
+
+   VkSubresourceLayout layout = { 0 };
+   pvr_get_plane_subresource_layout(plane, r->imageSubresource.mipLevel,
+                                    r->imageSubresource.baseArrayLayer, &layout);
+   const uint64_t img_size =
+      MIN2(img->vma->bo->size - img->vma->bo_offset, img->total_size);
+   if (layout.offset > img_size || layout.size > img_size - layout.offset ||
+       !layout.arrayPitch || layout.size > layout.arrayPitch ||
+       layers - 1U > (img_size - layout.offset - layout.size) / layout.arrayPitch ||
+       layout.rowPitch > UINT32_MAX || layout.arrayPitch > UINT32_MAX)
+      return false;
+
+   const bool tw = img->memlayout == PVR_MEMLAYOUT_TWIDDLED;
+   uint32_t tw_w = 1U;
+   uint32_t tw_h = 1U;
+   if (tw) {
+      if (mip_ext.width > 32768U || mip_ext.height > 32768U)
+         return false;
+      tw_w = MAX2(util_next_power_of_two(mip_ext.width), 1U);
+      tw_h = MAX2(util_next_power_of_two(mip_ext.height), 1U);
+      if (tw_w > 32768U || tw_h > 32768U ||
+          (uint64_t)tw_w * tw_h > layout.size / 8ULL ||
+          (uint64_t)tw_w * tw_h > UINT32_MAX / 8ULL)
+         return false;
+   } else {
+      if (!layout.rowPitch || (uint64_t)mip_ext.width * 8ULL > layout.rowPitch ||
+          (uint64_t)mip_ext.height > layout.size / layout.rowPitch)
+         return false;
+   }
+
+   const uint64_t img_va = img->dev_addr.addr + layout.offset;
+   if ((img_va & 3ULL) != 0ULL || (layout.arrayPitch & 3ULL) != 0ULL ||
+       (!tw && (layout.rowPitch & 3ULL) != 0ULL) ||
+       (uint64_t)(layers - 1U) * layout.arrayPitch > UINT32_MAX)
+      return false;
+
+   const uint32_t aspect_bytes = is_stencil ? 1U : 4U;
+   const uint32_t bw_len = r->bufferRowLength ? r->bufferRowLength : w;
+   const uint32_t bh_len = r->bufferImageHeight ? r->bufferImageHeight : h;
+   if (bw_len < w || bh_len < h)
+      return false;
+
+   uint64_t buf_row_pitch = 0U;
+   uint64_t buf_layer_pitch = 0U;
+   if (__builtin_mul_overflow((uint64_t)bw_len, (uint64_t)aspect_bytes,
+                              &buf_row_pitch) ||
+       __builtin_mul_overflow(buf_row_pitch, (uint64_t)bh_len,
+                              &buf_layer_pitch) ||
+       buf_row_pitch > UINT32_MAX || buf_layer_pitch > UINT32_MAX ||
+       (uint64_t)(layers - 1U) * buf_layer_pitch > UINT32_MAX)
+      return false;
+
+   const uint64_t buf_size =
+      MIN2(buf->vma->bo->size - buf->vma->bo_offset, buf->vk.size);
+   const uint64_t last_layer =
+      (uint64_t)(h - 1U) * buf_row_pitch + (uint64_t)w * aspect_bytes;
+   if (r->bufferOffset > buf_size || last_layer > buf_size - r->bufferOffset ||
+       (layers > 1U &&
+        layers - 1U >
+           (buf_size - r->bufferOffset - last_layer) / buf_layer_pitch))
+      return false;
+
+   const uint64_t buf_va = buf->dev_addr.addr + r->bufferOffset;
+   if (!is_stencil && ((buf_va | buf_row_pitch | buf_layer_pitch) & 3ULL) != 0ULL)
+      return false;
+
+   const uint64_t buf_bo_start = buf->vma->bo_offset + r->bufferOffset;
+   const uint64_t buf_span =
+      (uint64_t)(layers - 1U) * buf_layer_pitch + last_layer;
+   const uint64_t img_span =
+      (uint64_t)(layers - 1U) * layout.arrayPitch + layout.size;
+
+   uint64_t chk_buf_start = buf_bo_start;
+   uint64_t chk_buf_span = buf_span;
+   if (is_stencil) {
+      if (buf_span > UINT64_MAX - buf_bo_start)
+         return false;
+      const uint64_t buf_bo_end = buf_bo_start + buf_span;
+      if (buf_bo_end > UINT64_MAX - 3ULL)
+         return false;
+      const uint64_t aligned_start = buf_bo_start & ~3ULL;
+      const uint64_t aligned_end = (buf_bo_end + 3ULL) & ~3ULL;
+      if (aligned_end > buf->vma->bo->size)
+         return false;
+      chk_buf_start = aligned_start;
+      chk_buf_span = aligned_end - aligned_start;
+   }
+
+   if (buf->vma->bo == img->vma->bo &&
+       pvr_volcanic_xfer_ranges_overlap(chk_buf_start, chk_buf_span,
+                                        img->vma->bo_offset + layout.offset,
+                                        img_span))
+      return false;
+
+   const bool buf_align4 =
+      is_stencil && !to_image &&
+      ((buf_va | buf_row_pitch | buf_layer_pitch) & 3ULL) == 0ULL;
+   const uint32_t lanes_x = buf_align4 ? DIV_ROUND_UP(w, 4U) : w;
+   const uint32_t gx = DIV_ROUND_UP(lanes_x, 8U);
+   const uint32_t gy = DIV_ROUND_UP(h, 8U);
+   if (gx == 0U || gy == 0U || gx > 65535U || gy > 65535U)
+      return false;
+
+   if (!pvr_volcanic_ensure_d32s8_copy(device))
+      return false;
+
+   const struct d32s8_copy_constants pc = {
+      .buf_va = { (uint32_t)buf_va, (uint32_t)(buf_va >> 32) },
+      .img_va = { (uint32_t)img_va, (uint32_t)(img_va >> 32) },
+      .buf_row_pitch = (uint32_t)buf_row_pitch,
+      .buf_layer_pitch = (uint32_t)buf_layer_pitch,
+      .img_row_pitch = (uint32_t)layout.rowPitch,
+      .img_layer_pitch = (uint32_t)layout.arrayPitch,
+      .width = w,
+      .height = h,
+      .layers = layers,
+      .img_x0 = ox,
+      .img_y0 = oy,
+      .img_tw_w = tw_w,
+      .img_tw_h = tw_h,
+      .flags = (to_image ? PVR_D32S8_COPY_FLAG_TO_IMAGE : 0U) |
+               (is_stencil ? PVR_D32S8_COPY_FLAG_STENCIL : 0U) |
+               (tw ? PVR_D32S8_COPY_FLAG_TWIDDLED : 0U) |
+               (buf_align4 ? PVR_D32S8_COPY_FLAG_BUF_ALIGN4 : 0U),
+   };
+
+   pvr_volcanic_dispatch_internal_compute(
+      cmd_buffer,
+      device->volcanic.d32s8_copy_pipe,
+      device->volcanic.d32s8_copy_pl,
+      &pc,
+      sizeof(pc),
+      gx,
+      gy,
       layers);
    return true;
 }
