@@ -17,6 +17,7 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_xfb_info.h"
 #include "compiler/spirv/nir_spirv.h"
 #ifdef HAVE_PVR_VK_TESS_GEN_SPV
 #include "pvr_volcanic_tess_gen_spv.h"
@@ -18353,6 +18354,321 @@ int main(void)
                        "cached_xyz OOB TEMP addr_off (>=256) fails closed without hanging");
          }
          ralloc_free(nir.shader);
+      }
+   }
+
+   /* Regression: pco_nir_link_clip_cull_vars() and pco_nir_link_multiview()
+    * must allocate generic varying slots from a free-slot bitmask accounting
+    * for glsl_count_attribute_slots(), both producer outputs and consumer
+    * inputs, and fail cleanly instead of overflowing VARYING_SLOT_MAX or
+    * overlapping multi-slot arrays.
+    */
+   {
+      /* Case 1: ClipDistance[4] with VAR31 occupied and VAR0..VAR3 free. */
+      {
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_clip_var31_high");
+         nir_builder fs = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+            "fs_clip_var31_high");
+         nir_variable *v31_out = nir_variable_create(
+            vs.shader, nir_var_shader_out, glsl_vec4_type(), "v31");
+         v31_out->data.location = VARYING_SLOT_VAR31;
+         nir_store_var(&vs, v31_out, nir_imm_vec4(&vs, 1, 2, 3, 4), 0xf);
+         nir_variable *clip_out = nir_variable_create(
+            vs.shader, nir_var_shader_out,
+            glsl_array_type(glsl_float_type(), 4, 0), "clip_out");
+         clip_out->data.location = VARYING_SLOT_CLIP_DIST0;
+         clip_out->data.compact = true;
+         for (unsigned i = 0; i < 4; i++) {
+            nir_deref_instr *d = nir_build_deref_array_imm(
+               &vs, nir_build_deref_var(&vs, clip_out), i);
+            nir_store_deref(&vs, d, nir_imm_float(&vs, (float)i), 0x1);
+         }
+         vs.shader->info.clip_distance_array_size = 4;
+
+         nir_variable *v31_in = nir_variable_create(
+            fs.shader, nir_var_shader_in, glsl_vec4_type(), "v31_in");
+         v31_in->data.location = VARYING_SLOT_VAR31;
+         nir_variable *clip_in = nir_variable_create(
+            fs.shader, nir_var_shader_in,
+            glsl_array_type(glsl_float_type(), 4, 0), "clip_in");
+         clip_in->data.location = VARYING_SLOT_CLIP_DIST0;
+         clip_in->data.compact = true;
+         nir_def *sum = nir_load_var(&fs, v31_in);
+         for (unsigned i = 0; i < 4; i++) {
+            nir_deref_instr *d = nir_build_deref_array_imm(
+               &fs, nir_build_deref_var(&fs, clip_in), i);
+            sum = nir_fadd(&fs, sum, nir_load_deref(&fs, d));
+         }
+         nir_variable *col = nir_variable_create(
+            fs.shader, nir_var_shader_out, glsl_vec4_type(), "col");
+         col->data.location = FRAG_RESULT_COLOR;
+         nir_store_var(&fs, col, sum, 0xf);
+         fs.shader->info.clip_distance_array_size = 4;
+
+         bool linked = pco_nir_link_clip_cull_vars(vs.shader, fs.shader);
+         test_check(linked, "clip_cull links when VAR31 occupied and VAR0..VAR3 free");
+         bool found_clone = false;
+         nir_foreach_shader_out_variable (var, vs.shader) {
+            test_check(var->data.location < VARYING_SLOT_MAX,
+                       "clip_cull producer output location < VARYING_SLOT_MAX");
+            if (var->data.location >= VARYING_SLOT_VAR0 && var != v31_out) {
+               test_check(var->data.location == VARYING_SLOT_VAR0,
+                          "clip_cull picks lowest free contiguous range (VAR0..VAR3)");
+               found_clone = true;
+            }
+         }
+         test_check(found_clone, "clip_cull created clone output var");
+         nir_foreach_shader_in_variable (var, fs.shader) {
+            test_check(var->data.location < VARYING_SLOT_MAX,
+                       "clip_cull consumer input location < VARYING_SLOT_MAX");
+         }
+         nir_validate_shader(vs.shader, "clip_var31_high vs");
+         nir_validate_shader(fs.shader, "clip_var31_high fs");
+         /* End-to-end link must also stay clean through IO lowering/opt. */
+         pco_data vs_data = { 0 }, fs_data = { 0 };
+         pco_link_nir(volcanic_ctx, vs.shader, fs.shader, &vs_data, &fs_data);
+         nir_validate_shader(vs.shader, "clip_var31_high linked vs");
+         nir_validate_shader(fs.shader, "clip_var31_high linked fs");
+         ralloc_free(vs.shader);
+         ralloc_free(fs.shader);
+      }
+
+      /* Case 2: Multi-slot array vec4[4] at VAR0 + ClipDistance[2] must not overlap VAR1..VAR3. */
+      {
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_clip_multislot_arr");
+         nir_builder fs = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+            "fs_clip_multislot_arr");
+         nir_variable *arr_out = nir_variable_create(
+            vs.shader, nir_var_shader_out,
+            glsl_array_type(glsl_vec4_type(), 4, 0), "arr");
+         arr_out->data.location = VARYING_SLOT_VAR0;
+         nir_variable *clip_out = nir_variable_create(
+            vs.shader, nir_var_shader_out,
+            glsl_array_type(glsl_float_type(), 2, 0), "clip_out");
+         clip_out->data.location = VARYING_SLOT_CLIP_DIST0;
+         clip_out->data.compact = true;
+         for (unsigned i = 0; i < 2; i++) {
+            nir_deref_instr *d = nir_build_deref_array_imm(
+               &vs, nir_build_deref_var(&vs, clip_out), i);
+            nir_store_deref(&vs, d, nir_imm_float(&vs, 1.0f), 0x1);
+         }
+         vs.shader->info.clip_distance_array_size = 2;
+
+         nir_variable *clip_in = nir_variable_create(
+            fs.shader, nir_var_shader_in,
+            glsl_array_type(glsl_float_type(), 2, 0), "clip_in");
+         clip_in->data.location = VARYING_SLOT_CLIP_DIST0;
+         clip_in->data.compact = true;
+         fs.shader->info.clip_distance_array_size = 2;
+
+         bool linked = pco_nir_link_clip_cull_vars(vs.shader, fs.shader);
+         test_check(linked, "clip_cull links alongside vec4[4] array at VAR0");
+         nir_foreach_shader_out_variable (var, vs.shader) {
+            if (var->data.location >= VARYING_SLOT_VAR0 && var != arr_out) {
+               test_check(var->data.location >= VARYING_SLOT_VAR0 + 4 &&
+                             var->data.location + 2 <= VARYING_SLOT_MAX,
+                          "clip_cull clone does not overlap vec4[4] at VAR0..VAR3");
+            }
+         }
+         ralloc_free(vs.shader);
+         ralloc_free(fs.shader);
+      }
+
+      /* Case 3: Consumer-only varying at VAR0 + producer-free VAR0 must pick VAR1. */
+      {
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_clip_consumer_busy");
+         nir_builder fs = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+            "fs_clip_consumer_busy");
+         nir_variable *clip_out = nir_variable_create(
+            vs.shader, nir_var_shader_out,
+            glsl_array_type(glsl_float_type(), 1, 0), "clip_out");
+         clip_out->data.location = VARYING_SLOT_CLIP_DIST0;
+         clip_out->data.compact = true;
+         nir_store_deref(&vs, nir_build_deref_array_imm(
+            &vs, nir_build_deref_var(&vs, clip_out), 0), nir_imm_float(&vs, 1.0f), 0x1);
+         vs.shader->info.clip_distance_array_size = 1;
+
+         nir_variable *fs_v0 = nir_variable_create(
+            fs.shader, nir_var_shader_in, glsl_vec4_type(), "fs_v0");
+         fs_v0->data.location = VARYING_SLOT_VAR0;
+         nir_variable *clip_in = nir_variable_create(
+            fs.shader, nir_var_shader_in,
+            glsl_array_type(glsl_float_type(), 1, 0), "clip_in");
+         clip_in->data.location = VARYING_SLOT_CLIP_DIST0;
+         clip_in->data.compact = true;
+         fs.shader->info.clip_distance_array_size = 1;
+
+         bool linked = pco_nir_link_clip_cull_vars(vs.shader, fs.shader);
+         test_check(linked, "clip_cull links when consumer occupies VAR0");
+         nir_foreach_shader_out_variable (var, vs.shader) {
+            if (var->data.location >= VARYING_SLOT_VAR0) {
+               test_check(var->data.location == VARYING_SLOT_VAR0 + 1,
+                          "clip_cull respects consumer-occupied VAR0 and picks VAR1");
+            }
+         }
+         ralloc_free(vs.shader);
+         ralloc_free(fs.shader);
+      }
+
+      /* Case 4: Contiguous gap too small (only VAR31 free for ClipDistance[2])
+       * and all 32 slots VAR0..VAR31 full must return false without emitting
+       * any variable >= VARYING_SLOT_MAX.
+       */
+      for (unsigned fill = 31U; fill <= 32U; ++fill) {
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_clip_full");
+         nir_builder fs = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+            "fs_clip_full");
+         for (unsigned i = 0; i < fill; i++) {
+            nir_variable *v = nir_variable_create(
+               vs.shader, nir_var_shader_out, glsl_vec4_type(), "v");
+            v->data.location = VARYING_SLOT_VAR0 + i;
+         }
+         nir_variable *clip_out = nir_variable_create(
+            vs.shader, nir_var_shader_out,
+            glsl_array_type(glsl_float_type(), 2, 0), "clip_out");
+         clip_out->data.location = VARYING_SLOT_CLIP_DIST0;
+         clip_out->data.compact = true;
+         vs.shader->info.clip_distance_array_size = 2;
+
+         nir_variable *clip_in = nir_variable_create(
+            fs.shader, nir_var_shader_in,
+            glsl_array_type(glsl_float_type(), 2, 0), "clip_in");
+         clip_in->data.location = VARYING_SLOT_CLIP_DIST0;
+         clip_in->data.compact = true;
+         fs.shader->info.clip_distance_array_size = 2;
+
+         bool linked = pco_nir_link_clip_cull_vars(vs.shader, fs.shader);
+         test_check(!linked,
+                    "clip_cull fails cleanly when fewer than needed contiguous slots are free");
+         nir_foreach_shader_out_variable (var, vs.shader) {
+            test_check(var->data.location < VARYING_SLOT_MAX,
+                       "clip_cull full case emits no output >= VARYING_SLOT_MAX");
+         }
+         nir_foreach_shader_in_variable (var, fs.shader) {
+            test_check(var->data.location < VARYING_SLOT_MAX,
+                       "clip_cull full case emits no input >= VARYING_SLOT_MAX");
+         }
+         ralloc_free(vs.shader);
+         ralloc_free(fs.shader);
+      }
+
+      /* Case 5: XFB (consumer == NULL) with VAR31 occupied + ClipDistance[2]. */
+      {
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_clip_xfb_var31");
+         nir_variable *v31 = nir_variable_create(
+            vs.shader, nir_var_shader_out, glsl_vec4_type(), "v31");
+         v31->data.location = VARYING_SLOT_VAR31;
+         nir_variable *clip_out = nir_variable_create(
+            vs.shader, nir_var_shader_out,
+            glsl_array_type(glsl_float_type(), 2, 0), "clip_out");
+         clip_out->data.location = VARYING_SLOT_CLIP_DIST0;
+         clip_out->data.compact = true;
+         vs.shader->info.clip_distance_array_size = 2;
+
+         nir_xfb_info *xfb = rzalloc_size(vs.shader, nir_xfb_info_size(1));
+         xfb->output_count = 1;
+         xfb->outputs[0] = (nir_xfb_output_info){
+            .location = VARYING_SLOT_CLIP_DIST0,
+            .component_mask = 0x3,
+         };
+         vs.shader->xfb_info = xfb;
+
+         bool linked = pco_nir_link_clip_cull_vars(vs.shader, NULL);
+         test_check(linked, "clip_cull XFB links when VAR31 occupied");
+         test_check(vs.shader->xfb_info->output_count == 2,
+                    "clip_cull XFB expands two components");
+         for (unsigned u = 0; u < vs.shader->xfb_info->output_count; u++) {
+            test_check(vs.shader->xfb_info->outputs[u].location ==
+                          VARYING_SLOT_VAR0 + u,
+                       "clip_cull XFB outputs land in VAR0..VAR1");
+         }
+         ralloc_free(vs.shader);
+      }
+
+      /* Case 6: pco_nir_link_multiview() with VAR31 occupied, vec4[4] at VAR0,
+       * consumer-occupied VAR4, and all 32 slots full.
+       */
+      {
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_mv_var31");
+         nir_builder fs = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+            "fs_mv_var31");
+         nir_variable *v31 = nir_variable_create(
+            vs.shader, nir_var_shader_out, glsl_vec4_type(), "v31");
+         v31->data.location = VARYING_SLOT_VAR31;
+         nir_variable *out_c = nir_variable_create(
+            fs.shader, nir_var_shader_out, glsl_uint_type(), "out_c");
+         out_c->data.location = FRAG_RESULT_COLOR;
+         nir_store_var(&fs, out_c, nir_load_view_index(&fs), 0x1);
+         pco_data fs_data = { .common.multiview = true };
+         test_check(pco_nir_link_multiview(vs.shader, fs.shader, &fs_data),
+                    "multiview links when VAR31 occupied and VAR0 free");
+         test_check(fs_data.fs.view_index_slot == VARYING_SLOT_VAR0,
+                    "multiview picks free VAR0 instead of overflowing past VAR31");
+         ralloc_free(vs.shader);
+         ralloc_free(fs.shader);
+      }
+      {
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_mv_multislot");
+         nir_builder fs = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+            "fs_mv_multislot");
+         nir_variable *arr = nir_variable_create(
+            vs.shader, nir_var_shader_out,
+            glsl_array_type(glsl_vec4_type(), 4, 0), "arr");
+         arr->data.location = VARYING_SLOT_VAR0;
+         nir_variable *fs_v4 = nir_variable_create(
+            fs.shader, nir_var_shader_in, glsl_vec4_type(), "fs_v4");
+         fs_v4->data.location = VARYING_SLOT_VAR0 + 4;
+         pco_data fs_data = { .common.multiview = true };
+         test_check(pco_nir_link_multiview(vs.shader, fs.shader, &fs_data),
+                    "multiview links with vec4[4] at VAR0 and consumer VAR4");
+         test_check(fs_data.fs.view_index_slot == VARYING_SLOT_VAR0 + 5,
+                    "multiview skips producer vec4[4] and consumer VAR4");
+         ralloc_free(vs.shader);
+         ralloc_free(fs.shader);
+      }
+      {
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_mv_full");
+         nir_builder fs = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+            "fs_mv_full");
+         for (unsigned i = 0; i < MAX_VARYING; i++) {
+            nir_variable *v = nir_variable_create(
+               vs.shader, nir_var_shader_out, glsl_vec4_type(), "v");
+            v->data.location = VARYING_SLOT_VAR0 + i;
+         }
+         pco_data fs_data = { .common.multiview = true };
+         test_check(!pco_nir_link_multiview(vs.shader, fs.shader, &fs_data),
+                    "multiview fails cleanly when all 32 generic varying slots are occupied");
+         test_check(fs_data.fs.view_index_slot < VARYING_SLOT_MAX,
+                    "multiview leaves view_index_slot < VARYING_SLOT_MAX");
+         nir_foreach_shader_out_variable (var, vs.shader) {
+            test_check(var->data.location < VARYING_SLOT_MAX,
+                       "multiview full case emits no output >= VARYING_SLOT_MAX");
+         }
+         ralloc_free(vs.shader);
+         ralloc_free(fs.shader);
       }
    }
 

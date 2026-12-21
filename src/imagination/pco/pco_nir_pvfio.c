@@ -1475,6 +1475,65 @@ swap_clip_cull_load(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    return true;
 }
 
+static uint64_t
+used_generic_varying_mask(const nir_shader *shader, nir_variable_mode mode)
+{
+   STATIC_ASSERT(MAX_VARYING <= 64);
+
+   if (!shader)
+      return 0;
+
+   uint64_t mask = 0;
+   nir_foreach_variable_with_modes (var, shader, mode) {
+      if (var->data.location < VARYING_SLOT_VAR0 ||
+          var->data.location >= VARYING_SLOT_MAX) {
+         continue;
+      }
+
+      unsigned slot = var->data.location - VARYING_SLOT_VAR0;
+      unsigned count = nir_variable_count_slots(var, var->type);
+      if (!count)
+         continue;
+
+      unsigned clamped = MIN2(count, MAX_VARYING - slot);
+      mask |= BITFIELD64_RANGE(slot, clamped);
+   }
+
+   return mask;
+}
+
+static bool
+alloc_free_varying_slots(const nir_shader *producer,
+                         const nir_shader *consumer,
+                         unsigned num_slots,
+                         gl_varying_slot *out_slot)
+{
+   if (!num_slots || num_slots > MAX_VARYING)
+      return false;
+
+   uint64_t used_mask =
+      used_generic_varying_mask(producer, nir_var_shader_out) |
+      used_generic_varying_mask(consumer, nir_var_shader_in);
+
+   if (producer && producer->xfb_info) {
+      for (unsigned u = 0; u < producer->xfb_info->output_count; ++u) {
+         gl_varying_slot loc = producer->xfb_info->outputs[u].location;
+         if (loc >= VARYING_SLOT_VAR0 && loc < VARYING_SLOT_MAX)
+            used_mask |= BITFIELD64_BIT(loc - VARYING_SLOT_VAR0);
+      }
+   }
+
+   for (unsigned slot = 0; slot + num_slots <= MAX_VARYING; ++slot) {
+      uint64_t need = BITFIELD64_RANGE(slot, num_slots);
+      if (!(used_mask & need)) {
+         *out_slot = VARYING_SLOT_VAR0 + slot;
+         return true;
+      }
+   }
+
+   return false;
+}
+
 bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer)
 {
    if (producer->info.stage != MESA_SHADER_VERTEX ||
@@ -1498,12 +1557,29 @@ bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer)
    const glsl_type *clone_var_type =
       glsl_array_type(glsl_float_type(), clip_cull_comps, 0);
 
-   /* Find unused varying slot to use and create the variables. */
-   gl_varying_slot clone_slot = VARYING_SLOT_VAR0;
-   nir_foreach_shader_out_variable (var, producer) {
-      clone_slot = MAX2(clone_slot, var->data.location + 1);
+   /* Find contiguous unused generic varying slots and create the variables. */
+   unsigned num_slots = glsl_count_attribute_slots(clone_var_type, false);
+   if (!consumer && producer->xfb_info) {
+      nir_xfb_info *xfb_info = producer->xfb_info;
+      for (unsigned u = 0; u < xfb_info->output_count; ++u) {
+         gl_varying_slot location = xfb_info->outputs[u].location;
+         if (location != VARYING_SLOT_CLIP_DIST0 &&
+             location != VARYING_SLOT_CLIP_DIST1) {
+            continue;
+         }
+
+         unsigned last_comp = util_last_bit(xfb_info->outputs[u].component_mask);
+         if (!last_comp)
+            continue;
+
+         unsigned offset = (location - VARYING_SLOT_CLIP_DIST0) * 4;
+         num_slots = MAX2(num_slots, offset + last_comp);
+      }
    }
-   assert(clone_slot < VARYING_SLOT_MAX);
+
+   gl_varying_slot clone_slot;
+   if (!alloc_free_varying_slots(producer, consumer, num_slots, &clone_slot))
+      return false;
 
    nir_variable *clone_var =
       nir_variable_create(producer, nir_var_shader_out, clone_var_type, NULL);
@@ -1794,12 +1870,10 @@ bool pco_nir_link_multiview(nir_shader *producer,
       return false;
    }
 
-   /* Find unused varying slot for the view index. */
-   gl_varying_slot view_index_slot = VARYING_SLOT_VAR0;
-   nir_foreach_shader_out_variable (var, producer) {
-      view_index_slot = MAX2(view_index_slot, var->data.location + 1);
-   }
-   assert(view_index_slot < VARYING_SLOT_MAX);
+   /* Find unused generic varying slot for the view index. */
+   gl_varying_slot view_index_slot;
+   if (!alloc_free_varying_slots(producer, consumer, 1, &view_index_slot))
+      return false;
    consumer_data->fs.view_index_slot = view_index_slot;
 
    /* Create output variable in the producer. */
