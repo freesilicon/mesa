@@ -54,7 +54,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          27U
+#define PVR_VOLCANIC_CACHE_VERSION          28U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -187,6 +187,7 @@ struct pvr_volcanic_gfx_cache_header {
    bool fs_uses_depth_feedback;
    bool fs_uses_discard;
    bool fs_writes_memory;
+   uint8_t fs_color_write_mask;
    bool fs_sample_rate;
    bool fs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
    bool fs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
@@ -2144,6 +2145,46 @@ static void pvr_volcanic_setup_fragment_data(
    pvr_volcanic_setup_descriptors(data, nir->info.stage, layout);
    pvr_volcanic_alloc_shader_constants(data, nir->info.stage);
    pipeline->graphics.fs_view_index = pvr_volcanic_alloc_view_index(data, nir);
+}
+
+static uint8_t pvr_volcanic_fs_color_output_mask(const nir_shader *nir)
+{
+   uint8_t mask = 0U;
+   if (!nir)
+      return 0U;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_output)
+               continue;
+            const unsigned loc = nir_intrinsic_io_semantics(intr).location;
+            if (loc >= FRAG_RESULT_DATA0 &&
+                loc < FRAG_RESULT_DATA0 + PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+               mask |= BITFIELD_BIT(loc - FRAG_RESULT_DATA0);
+         }
+      }
+   }
+   return mask;
+}
+
+static uint8_t pvr_volcanic_map_color_write_mask(
+   const struct pvr_volcanic_pipeline *pipeline,
+   uint8_t loc_mask)
+{
+   const uint32_t rt_count = MIN2(pipeline->graphics.color_attachment_count,
+                                  PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+   uint8_t att_mask = 0U;
+   for (uint32_t a = 0U; a < rt_count; a++) {
+      const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
+      if (loc_idx < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS &&
+          (loc_mask & BITFIELD_BIT(loc_idx)))
+         att_mask |= BITFIELD_BIT(a);
+   }
+   return att_mask;
 }
 
 static uint32_t pvr_volcanic_count_nir_instrs(const nir_shader *nir)
@@ -5102,6 +5143,7 @@ struct pvr_volcanic_gpl_epilog_cache_hdr {
    uint32_t tile_buffers_count;
    uint8_t blend_consts_needed;
    bool uses_fbfetch;
+   uint8_t fs_color_write_mask;
 };
 
 /* nir_unlower_io_to_vars loses VS interpolation qualifiers. Without a
@@ -6653,6 +6695,9 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
    meta_out->tile_buffers_count = sdata->fs.tile_buffers.count;
    meta_out->blend_consts_needed = sdata->fs.blend_consts_needed;
    meta_out->uses_fbfetch = sdata->fs.uses.fbfetch;
+   meta_out->fs_color_write_mask =
+      pvr_volcanic_map_color_write_mask(
+         pipeline, pvr_volcanic_fs_color_output_mask(b.shader));
 
    if (cache) {
       const size_t total_size = sizeof(*meta_out) + bin_size;
@@ -6806,6 +6851,7 @@ static VkResult pvr_volcanic_gpl_finish_fast_link_fs(
          pipeline->graphics.fs_tile_buffers_count = ep_meta.tile_buffers_count;
       }
       pipeline->graphics.fs_blend_consts_needed = ep_meta.blend_consts_needed;
+      pipeline->graphics.fs_color_write_mask = ep_meta.fs_color_write_mask;
       pipeline->graphics.is_translucent |= ep_meta.uses_fbfetch;
    }
 
@@ -7112,6 +7158,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.fs_uses_discard =
          !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.discard;
       pipeline->graphics.fs_writes_memory = fs_nir->info.writes_memory;
+      pipeline->graphics.fs_color_write_mask =
+         pvr_volcanic_map_color_write_mask(
+            pipeline, pvr_volcanic_fs_color_output_mask(fs_nir));
       pipeline->graphics.is_translucent |= sdata->fs.uses.fbfetch;
       for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
          pipeline->graphics.fs_desc_set_used[s] = sdata->common.desc_sets[s].used;
@@ -7858,6 +7907,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.fs_uses_depth_feedback = hdr->fs_uses_depth_feedback;
                      pipeline->graphics.fs_uses_discard = hdr->fs_uses_discard;
                      pipeline->graphics.fs_writes_memory = hdr->fs_writes_memory;
+                     pipeline->graphics.fs_color_write_mask = hdr->fs_color_write_mask;
                      pipeline->graphics.fs_sample_rate = hdr->fs_sample_rate;
                      memcpy(pipeline->graphics.fs_desc_set_used, hdr->fs_desc_set_used,
                             sizeof(hdr->fs_desc_set_used));
@@ -8258,6 +8308,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_uses_discard =
             !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.discard;
          pipeline->graphics.fs_writes_memory = fs_nir->info.writes_memory;
+         pipeline->graphics.fs_color_write_mask =
+            pvr_volcanic_map_color_write_mask(
+               pipeline, pvr_volcanic_fs_color_output_mask(fs_nir));
          fs_uses_fbfetch = sdata->fs.uses.fbfetch;
          pipeline->graphics.is_translucent |= fs_uses_fbfetch;
          /* Record per-set FS shared-register descriptor ranges and the
@@ -8478,6 +8531,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                hdr->fs_uses_depth_feedback = pipeline->graphics.fs_uses_depth_feedback;
                hdr->fs_uses_discard = pipeline->graphics.fs_uses_discard;
                hdr->fs_writes_memory = pipeline->graphics.fs_writes_memory;
+               hdr->fs_color_write_mask = pipeline->graphics.fs_color_write_mask;
                hdr->fs_sample_rate = pipeline->graphics.fs_sample_rate;
                memcpy(hdr->fs_desc_set_used, pipeline->graphics.fs_desc_set_used,
                       sizeof(hdr->fs_desc_set_used));
