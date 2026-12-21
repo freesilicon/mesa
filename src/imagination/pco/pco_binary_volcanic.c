@@ -3479,7 +3479,7 @@ static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
    };
    const struct vbit_pos *tail_bits = vc->wf_tail_enabled && !f.fence_set &&
       f.dst0.bank == PCO_VOLCANIC_BANK_TEMP && f.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
-      f.op != PCO_VOLCANIC_FOP_FCOMP && f.dst0_fmt >= PCO_VOLCANIC_FOP_FMT_F32
+      f.op != PCO_VOLCANIC_FOP_FCOMP
       ? fop_sf_bits : NULL;
    uint8_t prod_wf;
    if (!vemit_wf_issue(vc, f.cc, &access, prod, true, false, 0, tail_bits,
@@ -10574,7 +10574,8 @@ imadd64_unfolded:
        * Leave pending store drains and the legacy sequences explicit.
        */
       if ((cop == PCO_VOLCANIC_COND_CNDEND || cop == PCO_VOLCANIC_COND_CNDEF) &&
-          vc->active_wf && (!vc->optimize_waits || vc->wf_stores)) {
+          vc->active_wf &&
+          (!vc->optimize_waits || vc->wf_stores || vc->wf0_from_mov_d0)) {
          if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
                 .op = PCO_VOLCANIC_CTRL_NOP,
              }))
@@ -11511,10 +11512,9 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
    /* The dot-tree opt-out selects the Round 16 instruction schedule. */
    const uint32_t dev_id = ctx->dev_info->ident.device_id;
    vc.optimize_waits = vc.wf_tail_enabled &&
-                       shader->stage == MESA_SHADER_COMPUTE &&
                        (dev_id == 0x71244812 || dev_id == 0x70244810) &&
                        pco_volcanic_dot_tree_width() != 0;
-   vc.mov_wf = compute && debug_get_bool_option("PVR_VOLCANIC_MOV_WF", true);
+   vc.mov_wf = debug_get_bool_option("PVR_VOLCANIC_MOV_WF", true);
    shader->data.volcanic.uses_wait_scoreboard = vc.wf_batch_limit != 0;
    util_dynarray_init(&vc.dwords, mem_ctx);
    util_dynarray_init(&vc.br_patches, mem_ctx);
