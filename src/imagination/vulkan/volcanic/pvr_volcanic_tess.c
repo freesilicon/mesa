@@ -649,12 +649,56 @@ pvr_tess_lower_temp_vars(nir_shader *nir)
             nir_var_function_temp | nir_var_shader_temp, NULL);
 }
 
+static bool
+pvr_tess_cf_has_loop(const struct exec_list *cf_list)
+{
+   foreach_list_typed (nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_loop:
+         return true;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (pvr_tess_cf_has_loop(&nif->then_list) ||
+             pvr_tess_cf_has_loop(&nif->else_list))
+            return true;
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static void
+pvr_tess_mark_outer_loops_dont_unroll(struct exec_list *cf_list)
+{
+   foreach_list_typed (nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (pvr_tess_cf_has_loop(&loop->body))
+            loop->control = nir_loop_control_dont_unroll;
+         pvr_tess_mark_outer_loops_dont_unroll(&loop->body);
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         pvr_tess_mark_outer_loops_dont_unroll(&nif->then_list);
+         pvr_tess_mark_outer_loops_dont_unroll(&nif->else_list);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
 static VkResult
 pvr_tess_build_gen_pipeline(struct pvr_device *device,
-                            struct pvr_volcanic_pipeline *pipeline,
                             uint32_t tess_domain,
-                            const VkAllocationCallbacks *allocator,
-                            void *mem_ctx)
+                            void *mem_ctx,
+                            struct pvr_volcanic_pipeline **pipeline_out)
 {
    static const char *const ep_names[3] = {
       "tess_tri_gen",
@@ -688,10 +732,15 @@ pvr_tess_build_gen_pipeline(struct pvr_device *device,
    nir->info.workgroup_size[1] = 1U;
    nir->info.workgroup_size[2] = 1U;
 
+   /* Keep only the OpEntryPoint wrapper, not the exported helper body sharing
+    * the same OpName.
+    */
    bool found_ep = false;
    nir_foreach_function (fn, nir) {
-      fn->is_entrypoint = fn->name && strcmp(fn->name, ep) == 0;
-      if (fn->is_entrypoint)
+      const bool match = !found_ep && fn->is_entrypoint && !fn->is_exported &&
+                         fn->name && strcmp(fn->name, ep) == 0;
+      fn->is_entrypoint = match;
+      if (match)
          found_ep = true;
    }
    if (!found_ep)
@@ -707,6 +756,7 @@ pvr_tess_build_gen_pipeline(struct pvr_device *device,
    NIR_PASS(_, nir, nir_lower_returns);
    NIR_PASS(_, nir, nir_inline_functions);
    nir_remove_non_entrypoints(nir);
+   pvr_tess_mark_outer_loops_dont_unroll(&nir_shader_get_entrypoint(nir)->body);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
@@ -747,10 +797,42 @@ pvr_tess_build_gen_pipeline(struct pvr_device *device,
          .shareds = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
       },
    };
+   /* Compile with layout=NULL and allocator=NULL so the device-owned pipeline
+    * outlives any individual graphics pipeline or caller allocator.
+    */
    return pvr_volcanic_compile_compute_nir_ex(
-      device, pipeline->layout, 0U, nir, cs_data,
-      PVR_VOLCANIC_GS_PARAMS_SH_START, 2U, allocator, mem_ctx,
-      &pipeline->graphics.tess_gen_pipeline);
+      device, NULL, 0U, nir, cs_data,
+      PVR_VOLCANIC_GS_PARAMS_SH_START, 2U, NULL, mem_ctx,
+      pipeline_out);
+}
+
+VkResult
+pvr_volcanic_get_tess_gen_pipeline(struct pvr_device *device,
+                                   uint32_t tess_domain,
+                                   struct pvr_volcanic_pipeline **pipeline_out)
+{
+   const uint32_t domain = MIN2(tess_domain, 2U);
+   *pipeline_out = NULL;
+
+   simple_mtx_lock(&device->volcanic.tess_gen_mtx);
+   struct pvr_volcanic_pipeline *gen = device->volcanic.tess_gen_pipeline[domain];
+   VkResult res = VK_SUCCESS;
+   if (!gen) {
+      void *local_ctx = ralloc_context(NULL);
+      if (!local_ctx) {
+         res = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      } else {
+         res = pvr_tess_build_gen_pipeline(device, domain, local_ctx, &gen);
+         ralloc_free(local_ctx);
+         if (res == VK_SUCCESS)
+            device->volcanic.tess_gen_pipeline[domain] = gen;
+      }
+   }
+   simple_mtx_unlock(&device->volcanic.tess_gen_mtx);
+
+   if (res == VK_SUCCESS)
+      *pipeline_out = gen;
+   return res;
 }
 
 static VkResult
@@ -1832,7 +1914,8 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
    if (res != VK_SUCCESS)
       return res;
 
-   res = pvr_tess_build_gen_pipeline(device, pipeline, tess_domain, allocator, mem_ctx);
+   res = pvr_volcanic_get_tess_gen_pipeline(
+      device, tess_domain, &pipeline->graphics.tess_gen_pipeline);
    if (res != VK_SUCCESS)
       return res;
 

@@ -55,7 +55,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          30U
+#define PVR_VOLCANIC_CACHE_VERSION          31U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -320,7 +320,10 @@ pvr_volcanic_hash_pipeline_layout(struct mesa_blake3 *ctx,
       return;
 
    const bool null_descriptor = layout->base.device->enabled_features.nullDescriptor;
+   const bool robust_image_access2 =
+      layout->base.device->enabled_features.robustImageAccess2;
    _mesa_blake3_update(ctx, &null_descriptor, sizeof(null_descriptor));
+   _mesa_blake3_update(ctx, &robust_image_access2, sizeof(robust_image_access2));
    _mesa_blake3_update(ctx, &layout->set_count, sizeof(layout->set_count));
    _mesa_blake3_update(ctx, &layout->push_range_count,
                        sizeof(layout->push_range_count));
@@ -2323,6 +2326,8 @@ static void pvr_volcanic_init_descriptors_for_stages(
       return;
 
    data->common.null_descriptor = layout->base.device->enabled_features.nullDescriptor;
+   data->common.robust_image_access2 =
+      layout->base.device->enabled_features.robustImageAccess2;
    for (unsigned s = 0; s < layout->set_count; ++s) {
       if (!layout->set_layouts[s])
          continue;
@@ -9376,8 +9381,21 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                   aux_valid = pvr_volcanic_deserialize_gfx_aux_header(
                      aux_bin, hdr->aux_size, &aux_hdr, &aux_sub_off);
                   if (aux_valid) {
+                     if (aux_hdr.is_tess && aux_hdr.tess_domain > 2U) {
+                        aux_valid = false;
+                     }
                      size_t off = aux_sub_off;
-                     for (uint32_t p = 0U; p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT; p++) {
+                     for (uint32_t p = 0U;
+                          aux_valid && p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT;
+                          p++) {
+                        if (p == PVR_VOLCANIC_GFX_AUX_TESS_GEN) {
+                           if ((aux_hdr.sub_pipe_mask & BITFIELD_BIT(p)) ||
+                               aux_hdr.sub_pipe_blob_size[p] != 0U) {
+                              aux_valid = false;
+                              break;
+                           }
+                           continue;
+                        }
                         if (!(aux_hdr.sub_pipe_mask & BITFIELD_BIT(p))) {
                            if (aux_hdr.sub_pipe_blob_size[p] != 0U) {
                               aux_valid = false;
@@ -9614,7 +9632,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
 
                      struct pvr_volcanic_pipeline **sub_dsts[PVR_VOLCANIC_GFX_AUX_PIPE_COUNT] = {
                         &pipeline->graphics.tcs_cs_pipeline,
-                        &pipeline->graphics.tess_gen_pipeline,
+                        NULL, /* tess_gen_pipeline is device-shared. */
                         &pipeline->graphics.tes_cs_pipeline,
                         &pipeline->graphics.gs_cs_pipeline,
                      };
@@ -9624,6 +9642,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                           p++) {
                         if (!(aux_hdr.sub_pipe_mask & BITFIELD_BIT(p)))
                            continue;
+                        assert(sub_dsts[p] != NULL);
                         struct pvr_volcanic_cs_cache_header cs_hdr;
                         const uint8_t *cs_bin = NULL;
                         const bool ok = pvr_volcanic_deserialize_cs_cache_entry(
@@ -9654,6 +9673,11 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                         }
                         *sub_dsts[p] = sub_pipe;
                         off += aux_hdr.sub_pipe_blob_size[p];
+                     }
+                     if (result == VK_SUCCESS && aux_hdr.is_tess) {
+                        result = pvr_volcanic_get_tess_gen_pipeline(
+                           device, aux_hdr.tess_domain,
+                           &pipeline->graphics.tess_gen_pipeline);
                      }
                   }
 
@@ -9974,7 +9998,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          const uint32_t fs_sz = pipeline->graphics.fs_binary_size;
          const struct pvr_volcanic_pipeline *sub_pipes[PVR_VOLCANIC_GFX_AUX_PIPE_COUNT] = {
             pipeline->graphics.tcs_cs_pipeline,
-            pipeline->graphics.tess_gen_pipeline,
+            NULL, /* tess_gen_pipeline is shared per device, not stored per PVGA. */
             pipeline->graphics.tes_cs_pipeline,
             pipeline->graphics.gs_cs_pipeline,
          };
@@ -10313,12 +10337,7 @@ void PVR_PER_ARCH(DestroyPipeline)(VkDevice _device,
             pvr_volcanic_pipeline_to_handle(pipeline->graphics.tcs_cs_pipeline),
             pAllocator);
       }
-      if (pipeline->graphics.tess_gen_pipeline) {
-         PVR_PER_ARCH(DestroyPipeline)(
-            _device,
-            pvr_volcanic_pipeline_to_handle(pipeline->graphics.tess_gen_pipeline),
-            pAllocator);
-      }
+      /* tess_gen_pipeline is borrowed from device->volcanic.tess_gen_pipeline[]. */
       if (pipeline->graphics.tes_cs_pipeline) {
          PVR_PER_ARCH(DestroyPipeline)(
             _device,

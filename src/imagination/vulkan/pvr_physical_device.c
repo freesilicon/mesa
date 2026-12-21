@@ -364,7 +364,7 @@ static void pvr_physical_device_get_supported_features(
       .shaderStorageImageArrayNonUniformIndexing = is_volcanic,
       .shaderInputAttachmentArrayNonUniformIndexing = is_volcanic,
       .shaderUniformTexelBufferArrayNonUniformIndexing = is_volcanic,
-      .shaderStorageTexelBufferArrayNonUniformIndexing = false,
+      .shaderStorageTexelBufferArrayNonUniformIndexing = is_volcanic,
       .descriptorBindingUniformBufferUpdateAfterBind = is_volcanic,
       .descriptorBindingSampledImageUpdateAfterBind = is_volcanic,
       .descriptorBindingStorageImageUpdateAfterBind = is_volcanic,
@@ -445,7 +445,7 @@ static void pvr_physical_device_get_supported_features(
 
       /* Vulkan 1.1 / VK_KHR_robustness2 */
       .robustBufferAccess2 = is_volcanic,
-      .robustImageAccess2 = false,
+      .robustImageAccess2 = is_volcanic,
       .nullDescriptor = true,
 
       /* Vulkan 1.2 / VK_KHR_uniform_buffer_standard_layout */

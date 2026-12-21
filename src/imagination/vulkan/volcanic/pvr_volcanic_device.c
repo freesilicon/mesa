@@ -1132,6 +1132,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->tile_buffer_state.mtx, mtx_plain);
    simple_mtx_init(&device->rs_mtx, mtx_plain);
    simple_mtx_init(&device->volcanic.internal_compute_mtx, mtx_plain);
+   simple_mtx_init(&device->volcanic.tess_gen_mtx, mtx_plain);
    simple_mtx_init(&device->volcanic.usc_prog_cache_mtx, mtx_plain);
    device->volcanic.internal_compute_ctx = NULL;
    simple_mtx_init(&device->compute_shmem_pool_mtx, mtx_plain);
@@ -1178,6 +1179,16 @@ err_free_list_destroy:
       pvr_volcanic_compute_ctx_destroy(device->volcanic.internal_compute_ctx);
       device->volcanic.internal_compute_ctx = NULL;
    }
+   for (uint32_t d = 0U; d < ARRAY_SIZE(device->volcanic.tess_gen_pipeline); d++) {
+      if (device->volcanic.tess_gen_pipeline[d]) {
+         PVR_PER_ARCH(DestroyPipeline)(
+            pvr_device_to_handle(device),
+            pvr_volcanic_pipeline_to_handle(device->volcanic.tess_gen_pipeline[d]),
+            NULL);
+         device->volcanic.tess_gen_pipeline[d] = NULL;
+      }
+   }
+   simple_mtx_destroy(&device->volcanic.tess_gen_mtx);
    simple_mtx_destroy(&device->volcanic.internal_compute_mtx);
    simple_mtx_destroy(&device->volcanic.usc_prog_cache_mtx);
    pvr_volcanic_drain_deferred_bos(device, unquiesced);
@@ -1213,6 +1224,16 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
       vk_device_is_lost_no_report(&device->vk);
 
    pvr_volcanic_queues_destroy(device);
+   for (uint32_t d = 0U; d < ARRAY_SIZE(device->volcanic.tess_gen_pipeline); d++) {
+      if (device->volcanic.tess_gen_pipeline[d]) {
+         PVR_PER_ARCH(DestroyPipeline)(
+            pvr_device_to_handle(device),
+            pvr_volcanic_pipeline_to_handle(device->volcanic.tess_gen_pipeline[d]),
+            NULL);
+         device->volcanic.tess_gen_pipeline[d] = NULL;
+      }
+   }
+   simple_mtx_destroy(&device->volcanic.tess_gen_mtx);
    if (device->volcanic.internal_compute_ctx) {
       pvr_volcanic_compute_ctx_destroy(device->volcanic.internal_compute_ctx);
       device->volcanic.internal_compute_ctx = NULL;
