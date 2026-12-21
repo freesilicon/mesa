@@ -3489,6 +3489,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          guards |= pco_nir_lower_volcanic_null_images;
       if (data->common.robust_buffer_access)
          guards |= pco_nir_lower_volcanic_robust_texel_buffers;
+      if (data->common.robust_image_access2)
+         guards |= pco_nir_lower_volcanic_robust_images;
       if (guards)
          NIR_PASS(_, nir, pco_nir_lower_null_descriptors, guards);
 

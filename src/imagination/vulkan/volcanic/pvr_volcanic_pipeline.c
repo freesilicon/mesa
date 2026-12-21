@@ -319,7 +319,10 @@ pvr_volcanic_hash_pipeline_layout(struct mesa_blake3 *ctx,
       return;
 
    const bool null_descriptor = layout->base.device->enabled_features.nullDescriptor;
+   const bool robust_image_access2 =
+      layout->base.device->enabled_features.robustImageAccess2;
    _mesa_blake3_update(ctx, &null_descriptor, sizeof(null_descriptor));
+   _mesa_blake3_update(ctx, &robust_image_access2, sizeof(robust_image_access2));
    _mesa_blake3_update(ctx, &layout->set_count, sizeof(layout->set_count));
    _mesa_blake3_update(ctx, &layout->push_range_count,
                        sizeof(layout->push_range_count));
@@ -2285,6 +2288,8 @@ static void pvr_volcanic_init_descriptors_for_stages(
       return;
 
    data->common.null_descriptor = layout->base.device->enabled_features.nullDescriptor;
+   data->common.robust_image_access2 =
+      layout->base.device->enabled_features.robustImageAccess2;
    for (unsigned s = 0; s < layout->set_count; ++s) {
       if (!layout->set_layouts[s])
          continue;

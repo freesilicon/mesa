@@ -624,7 +624,9 @@ check_dxvk_device_and_xfb_streams(
    p_vkGetPhysicalDeviceFeatures2(pdev, &q_f2);
    assert(q_f2.features.geometryShader == VK_TRUE);
    assert(q_xfb.transformFeedback == VK_TRUE && q_xfb.geometryStreams == VK_TRUE);
-   assert(q_rob2.robustBufferAccess2 == VK_TRUE && q_rob2.nullDescriptor == VK_TRUE);
+   assert(q_rob2.robustBufferAccess2 == VK_TRUE &&
+          q_rob2.robustImageAccess2 == VK_TRUE &&
+          q_rob2.nullDescriptor == VK_TRUE);
    assert(q_nsc.nonSeamlessCubeMap == VK_TRUE);
    assert(q_dce.depthClipEnable == VK_TRUE);
    assert(q_eds3.extendedDynamicState3DepthClipEnable == VK_TRUE);

@@ -1909,6 +1909,7 @@ typedef enum {
    /* Volcanic checks the resolved descriptor after Vulkan lowering. */
    pco_nir_lower_volcanic_null_images = (1 << 4),
    pco_nir_lower_volcanic_robust_texel_buffers = (1 << 5),
+   pco_nir_lower_volcanic_robust_images = (1 << 6),
 } pco_nir_lower_null_descriptor_options;
 
 bool pco_nir_lower_null_descriptors(
