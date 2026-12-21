@@ -339,7 +339,7 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.1 */
       .storageBuffer16BitAccess = is_volcanic,
       .uniformAndStorageBuffer16BitAccess = is_volcanic,
-      .storagePushConstant16 = false,
+      .storagePushConstant16 = is_volcanic,
       .storageInputOutput16 = false,
       .variablePointers = false,
       .protectedMemory = false,
@@ -350,7 +350,7 @@ static void pvr_physical_device_get_supported_features(
       .drawIndirectCount = is_volcanic,
       .storageBuffer8BitAccess = is_volcanic,
       .uniformAndStorageBuffer8BitAccess = is_volcanic,
-      .storagePushConstant8 = false,
+      .storagePushConstant8 = is_volcanic,
       .shaderBufferInt64Atomics = false,
       .shaderSharedInt64Atomics = false,
       .shaderFloat16 = is_volcanic,
@@ -753,8 +753,9 @@ static bool pvr_physical_device_get_properties(
       .maxImageDimension3D = pvr_get_texture_extent_max_z(dev_info),
       .maxImageDimensionCube = max_render_size,
       .maxImageArrayLayers = rogue_get_render_size_max_z(dev_info),
-      .maxTexelBufferElements = 64U * 1024U,
-      .maxUniformBufferRange = 16U * 1024U,
+      .maxTexelBufferElements =
+         is_volcanic ? (128U * 1024U * 1024U) : (64U * 1024U),
+      .maxUniformBufferRange = is_volcanic ? (64U * 1024U) : (16U * 1024U),
       .maxStorageBufferRange =
          dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
             ? (uint32_t)MIN2(max_memory_alloc_size, 0x80000000ULL)

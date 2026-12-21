@@ -12144,15 +12144,13 @@ static void test_volcanic_psb_wr_validator(pco_ctx *ctx)
    psb.src0 = pco_vreg(PCO_VOLCANIC_BANK_VI, 0U);
    test_check(pco_volcanic_encode_psb_wr(&psb, w) > 0U,
               "encode wr_mode=1 VI(0)");
-   psb.src0 = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U);
-   test_check(pco_volcanic_encode_psb_wr(&psb, w) > 0U,
-              "encode wr_mode=1 SH(0)");
 
-   /* Direct POUTWRITE (wr_mode=1) forbids SLOT and SC source banks. */
+   /* Direct POUTWRITE (wr_mode=1) forbids SLOT, SC, and SH source banks. */
    const struct pco_volcanic_reg bad_srcs[] = {
       pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0U),
       pco_vreg(PCO_VOLCANIC_BANK_SLOT, 3U),
       pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+      pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
    };
    for (unsigned i = 0; i < ARRAY_SIZE(bad_srcs); ++i) {
       struct pco_volcanic_psb_wr bad = psb;
