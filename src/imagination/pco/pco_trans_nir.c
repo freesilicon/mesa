@@ -4661,10 +4661,27 @@ trans_conv(trans_ctx *tctx, nir_op op, pco_ref dest, pco_ref src)
    case nir_op_i2i8:
    case nir_op_i2i16:
    case nir_op_u2u8:
-   case nir_op_u2u16:
+   case nir_op_u2u16: {
+      unsigned dest_bits = pco_ref_get_bits(dest);
+      unsigned src_bits = pco_ref_get_bits(src);
       dest = pco_ref_bits(dest, 32);
       src = pco_ref_bits(src, 32);
+      if (src_bits < dest_bits) {
+         if (op == nir_op_i2i8 || op == nir_op_i2i16)
+            return trans_sign_extend(tctx, dest, src, src_bits);
+         uint32_t mask = (1U << src_bits) - 1U;
+         pco_ref mask_ssa = pco_ref_new_ssa32(tctx->func);
+         pco_movi32(&tctx->b, mask_ssa, pco_ref_imm32(mask));
+         return pco_logical(&tctx->b,
+                            dest,
+                            pco_ref_null(),
+                            src,
+                            pco_ref_null(),
+                            mask_ssa,
+                            .logiop = PCO_LOGIOP_AND);
+      }
       return pco_mov(&tctx->b, dest, src);
+   }
 
    case nir_op_i2i32: {
       unsigned src_bits = pco_ref_get_bits(src);

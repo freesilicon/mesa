@@ -17567,6 +17567,122 @@ int main(void)
       ralloc_free(mem_ctx);
    }
 
+   /* Verify sub-32-bit widening conversions (u2u16/i2i16 from 8-bit) zero- or
+    * sign-extend the source instead of leaking upper bits into packed stores
+    * such as i8vec2/u8vec2 SSBO writes and in-place RMW updates.
+    */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder cb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "volcanic_cs_i8vec2_pack_ext");
+      cb.shader->info.internal = false;
+      cb.shader->info.workgroup_size[0] = 64U;
+      cb.shader->info.workgroup_size[1] = 1U;
+      cb.shader->info.workgroup_size[2] = 1U;
+
+      nir_def *gid = nir_channel(&cb, nir_load_global_invocation_id(&cb, 32), 0);
+      nir_def *x = nir_i2i8(&cb, nir_iadd_imm(&cb, gid, -32));
+      nir_def *y = nir_i2i8(&cb, nir_isub_imm(&cb, 31, gid));
+      nir_def *idx = nir_imm_int(&cb, 0);
+      nir_def *buf = nir_vec2(&cb, idx, idx);
+      nir_def *off = nir_ishl_imm(&cb, gid, 1);
+
+      /* Direct i8vec2 SSBO store (lowers via pack_bits -> u2u16(i8)). */
+      nir_store_ssbo(&cb, nir_vec2(&cb, x, y), buf, off,
+                     .write_mask = 0x3,
+                     .align_mul = 2,
+                     .align_offset = 0);
+
+      /* Explicit i2i16(int8) widened to u32 and stored to check sign-extension. */
+      nir_def *sx = nir_u2u32(&cb, nir_i2i16(&cb, x));
+      nir_store_ssbo(&cb, sx, buf, nir_iadd_imm(&cb, nir_ishl_imm(&cb, gid, 2), 256),
+                     .write_mask = 0x1,
+                     .align_mul = 4,
+                     .align_offset = 0);
+
+      /* In-place i8vec2 RMW (load + add + pack/store). */
+      nir_def *rmw_off = nir_iadd_imm(&cb, off, 512);
+      nir_def *old_v = nir_load_ssbo(&cb, 2, 8, buf, rmw_off,
+                                     .align_mul = 2,
+                                     .align_offset = 0);
+      nir_def *new_v = nir_iadd(&cb, old_v,
+                                nir_vec2(&cb, nir_imm_intN_t(&cb, 10, 8),
+                                         nir_imm_intN_t(&cb, 20, 8)));
+      nir_store_ssbo(&cb, new_v, buf, rmw_off,
+                     .write_mask = 0x3,
+                     .align_mul = 2,
+                     .align_offset = 0);
+
+      pco_binding_data bind0 = {
+         .buffer_offset_is_zero = true,
+         .used = true,
+      };
+      pco_data cdata = { 0 };
+      cdata.common.desc_sets[0].used = true;
+      cdata.common.desc_sets[0].binding_count = 1U;
+      cdata.common.desc_sets[0].bindings = &bind0;
+      pco_preprocess_nir(volcanic_ctx, cb.shader, &cdata);
+      pco_lower_nir(volcanic_ctx, cb.shader, &cdata);
+      pco_postprocess_nir(volcanic_ctx, cb.shader, &cdata);
+
+      pco_data lowered = cdata;
+      init_compute_pco_data(&cdata, cb.shader);
+      cdata.volcanic = lowered.volcanic;
+      cdata.common.desc_sets[0].used = true;
+      cdata.common.desc_sets[0].binding_count = 1U;
+      cdata.common.desc_sets[0].bindings = &bind0;
+      cdata.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 4U };
+      cdata.common.desc_sets[0].bindings[0].range =
+         (pco_range){ .start = 0U, .count = 4U };
+      cdata.cs.workgroup_size[0] = 64U;
+      cdata.cs.workgroup_size[1] = 1U;
+      cdata.cs.workgroup_size[2] = 1U;
+      pvr_volcanic_alloc_shader_constants(&cdata, MESA_SHADER_COMPUTE);
+
+      pco_shader *csh = pco_trans_nir(volcanic_ctx, cb.shader, &cdata, mem_ctx);
+      test_check(csh != NULL, "volcanic_cs_i8vec2_pack_ext trans_nir");
+
+      bool saw_mask_ff = false;
+      bool saw_asr_24 = false;
+      pco_foreach_func_in_shader (func, csh) {
+         pco_foreach_block_in_func (block, func) {
+            pco_foreach_instr_in_block (instr, block) {
+               if (instr->op == PCO_OP_MOVI32 &&
+                   pco_ref_get_imm(instr->src[0]) == 0xffU) {
+                  saw_mask_ff = true;
+               } else if (instr->op == PCO_OP_SHIFT &&
+                          pco_instr_get_shiftop(instr) == PCO_SHIFTOP_ASR_TWB) {
+                  pco_foreach_instr_in_block_rev (prev, block) {
+                     if (prev->op == PCO_OP_MOVI32 &&
+                         prev->dest[0].val == instr->src[1].val &&
+                         pco_ref_get_imm(prev->src[0]) == 24U) {
+                        saw_asr_24 = true;
+                        break;
+                     }
+                  }
+               }
+            }
+         }
+      }
+      test_check(saw_mask_ff,
+                 "volcanic_cs_i8vec2_pack_ext zero-extends 8-bit lanes with 0xff");
+      test_check(saw_asr_24,
+                 "volcanic_cs_i8vec2_pack_ext sign-extends i2i16(int8) with ASR 24");
+
+      pco_process_ir(volcanic_ctx, csh);
+      pco_encode_ir(volcanic_ctx, csh);
+      test_check(pco_shader_encode_status(csh) == PCO_ENCODE_STATUS_OK &&
+                 pco_shader_binary_size(csh) > 0U,
+                 "volcanic_cs_i8vec2_pack_ext encode OK");
+      validate_volcanic_binary_stream(pco_shader_binary_data(csh),
+                                      pco_shader_binary_size(csh) / sizeof(uint32_t),
+                                      NULL, NULL, NULL, NULL, NULL);
+
+      ralloc_free(cb.shader);
+      ralloc_free(mem_ctx);
+   }
+
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 
