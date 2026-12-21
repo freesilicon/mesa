@@ -63,7 +63,9 @@ main(void)
    pvr_diag_reset_counters();
    {
       PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_TRANSFER);
+      PVR_DIAG_SUPPRESS_FENCE_WAIT_SCOPE();
       CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+      CHECK(g_diag_suppress_fence_wait_depth == 0U);
       struct pvr_diag_op_token tok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
       CHECK(tok.active == 0U);
       PVR_DIAG_OP_END(tok);
@@ -230,6 +232,45 @@ main(void)
       CHECK(atomic_load_explicit(&g_diag.sub_cmd_count[i],
                                  memory_order_relaxed) == 0U);
    }
+
+   /* Multi-slice polling wait emits one logical sample with full elapsed ms,
+    * max_op_ms, and slow_op_count, while direct waits outside stay metered. */
+   {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
+      struct pvr_diag_op_token outer = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+      CHECK(outer.active == 1U);
+      for (int s = 0; s < 3; s++) {
+         PVR_DIAG_SUPPRESS_FENCE_WAIT_SCOPE();
+         CHECK(g_diag_suppress_fence_wait_depth == 1U);
+         struct pvr_diag_op_token inner = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+         CHECK(inner.active == 0U);
+         {
+            PVR_DIAG_SUPPRESS_FENCE_WAIT_SCOPE();
+            CHECK(g_diag_suppress_fence_wait_depth == 2U);
+            struct pvr_diag_op_token nested = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+            CHECK(nested.active == 0U);
+         }
+         CHECK(g_diag_suppress_fence_wait_depth == 1U);
+         PVR_DIAG_OP_END(inner);
+      }
+      CHECK(g_diag_suppress_fence_wait_depth == 0U);
+      outer.start_ns -= 110ULL * 1000000ULL;
+      PVR_DIAG_OP_END(outer);
+   }
+   CHECK(atomic_load_explicit(&g_diag.fence_wait_count,
+                              memory_order_relaxed) == 1U);
+   CHECK(atomic_load_explicit(&g_diag.wait_reason_count[PVR_DIAG_WAIT_INDIRECT],
+                              memory_order_relaxed) == 1U);
+   CHECK(atomic_load_explicit(&g_diag.max_op_ms,
+                              memory_order_relaxed) >= 110U);
+   CHECK(atomic_load_explicit(&g_diag.slow_op_count,
+                              memory_order_relaxed) == 1U);
+   /* Direct wait after scope exit is metered normally. */
+   record_wait_with_ms(2ULL);
+   CHECK(atomic_load_explicit(&g_diag.fence_wait_count,
+                              memory_order_relaxed) == 2U);
+   CHECK(atomic_load_explicit(&g_diag.wait_reason_count[PVR_DIAG_WAIT_APP],
+                              memory_order_relaxed) == 1U);
 
    atomic_store_explicit(&g_diag.enabled, false, memory_order_release);
    atomic_store_explicit(&g_diag.epoch, 0U, memory_order_release);

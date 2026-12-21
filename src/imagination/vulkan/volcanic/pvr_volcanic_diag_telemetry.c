@@ -88,6 +88,7 @@ struct pvr_diag_state {
 static once_flag g_diag_once = ONCE_FLAG_INIT;
 static struct pvr_diag_state g_diag;
 static _Thread_local uint8_t g_diag_wait_reason = PVR_DIAG_WAIT_APP;
+static _Thread_local uint32_t g_diag_suppress_fence_wait_depth = 0U;
 
 static void pvr_diag_init_once(void)
 {
@@ -446,6 +447,9 @@ bool pvr_volcanic_diag_telemetry_is_enabled(void)
 struct pvr_diag_op_token
 pvr_volcanic_diag_telemetry_op_begin(enum pvr_diag_op_type type)
 {
+   if (type == PVR_DIAG_OP_FENCE_WAIT && g_diag_suppress_fence_wait_depth > 0U)
+      return (struct pvr_diag_op_token){ 0 };
+
    const uint64_t now_ns = pvr_diag_mono_ns();
    uint8_t wait_reason = PVR_DIAG_WAIT_APP;
    if (type == PVR_DIAG_OP_FENCE_WAIT &&
@@ -555,6 +559,19 @@ pvr_volcanic_diag_telemetry_wait_pop(uint8_t prev_reason)
       (prev_reason < PVR_DIAG_WAIT_REASON_COUNT)
          ? prev_reason
          : (uint8_t)PVR_DIAG_WAIT_APP;
+}
+
+void
+pvr_volcanic_diag_telemetry_fence_wait_suppress_push(void)
+{
+   g_diag_suppress_fence_wait_depth++;
+}
+
+void
+pvr_volcanic_diag_telemetry_fence_wait_suppress_pop(void)
+{
+   if (g_diag_suppress_fence_wait_depth > 0U)
+      g_diag_suppress_fence_wait_depth--;
 }
 
 void

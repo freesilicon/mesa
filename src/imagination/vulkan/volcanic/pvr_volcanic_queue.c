@@ -3265,29 +3265,43 @@ pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
    if (!queue->volcanic_wait_sync)
       return VK_SUCCESS;
 
+   struct pvr_diag_op_token diag_tok =
+      PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+   VkResult res = VK_SUCCESS;
    const uint64_t overall_deadline = pvr_volcanic_get_max_abs_timeout_ns();
    for (;;) {
       VkResult interrupt_res = pvr_volcanic_queue_check_wait_interrupt(queue);
-      if (interrupt_res != VK_SUCCESS)
-         return interrupt_res;
+      if (interrupt_res != VK_SUCCESS) {
+         res = interrupt_res;
+         break;
+      }
 
       const uint64_t poll_deadline =
          (uint64_t)os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL);
       const uint64_t step_deadline = MIN2(poll_deadline, overall_deadline);
-      VkResult result = vk_sync_wait(&device->vk,
-                                     queue->volcanic_wait_sync,
-                                     0,
-                                     VK_SYNC_WAIT_COMPLETE,
-                                     step_deadline);
-      if (result != VK_TIMEOUT)
-         return result;
+      VkResult result;
+      {
+         PVR_DIAG_SUPPRESS_FENCE_WAIT_SCOPE();
+         result = vk_sync_wait(&device->vk,
+                               queue->volcanic_wait_sync,
+                               0,
+                               VK_SYNC_WAIT_COMPLETE,
+                               step_deadline);
+      }
+      if (result != VK_TIMEOUT) {
+         res = result;
+         break;
+      }
 
       if (overall_deadline != UINT64_MAX &&
           (step_deadline == overall_deadline ||
            (uint64_t)os_time_get_nano() >= overall_deadline)) {
-         return vk_device_set_lost(&device->vk, "Maximum timeout exceeded!");
+         res = vk_device_set_lost(&device->vk, "Maximum timeout exceeded!");
+         break;
       }
    }
+   PVR_DIAG_OP_END(diag_tok);
+   return res;
 }
 
 #define PVR_VOLCANIC_MAX_WRITTEN_IMPORTED_BOS 64U

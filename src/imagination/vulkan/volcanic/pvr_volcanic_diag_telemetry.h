@@ -70,6 +70,10 @@ pvr_volcanic_diag_telemetry_wait_push(enum pvr_diag_wait_reason reason);
 void
 pvr_volcanic_diag_telemetry_wait_pop(uint8_t prev_reason);
 void
+pvr_volcanic_diag_telemetry_fence_wait_suppress_push(void);
+void
+pvr_volcanic_diag_telemetry_fence_wait_suppress_pop(void);
+void
 pvr_volcanic_diag_telemetry_sub_cmd(enum pvr_diag_sub_cmd_type type);
 
 void pvr_volcanic_diag_telemetry_present(void);
@@ -89,8 +93,31 @@ pvr_diag_wait_guard_cleanup(struct pvr_diag_wait_guard *guard)
       pvr_volcanic_diag_telemetry_wait_pop(guard->prev_reason);
 }
 
+struct pvr_diag_fence_wait_suppress_guard {
+   uint8_t active;
+};
+
+static inline void
+pvr_diag_fence_wait_suppress_guard_cleanup(
+   struct pvr_diag_fence_wait_suppress_guard *guard)
+{
+   if (guard->active)
+      pvr_volcanic_diag_telemetry_fence_wait_suppress_pop();
+}
+
 #define PVR_DIAG_CONCAT_INNER(_a, _b) _a##_b
 #define PVR_DIAG_CONCAT(_a, _b) PVR_DIAG_CONCAT_INNER(_a, _b)
+
+/* Suppress nested PVR_DIAG_OP_FENCE_WAIT samples within a polling loop so one
+ * logical wait emits one telemetry sample with the full elapsed duration. */
+#define PVR_DIAG_SUPPRESS_FENCE_WAIT_SCOPE() \
+   struct pvr_diag_fence_wait_suppress_guard \
+      PVR_DIAG_CONCAT(_pvr_diag_fw_suppress_guard_, __COUNTER__) \
+         __attribute__((cleanup(pvr_diag_fence_wait_suppress_guard_cleanup), unused)) = \
+            pvr_volcanic_diag_telemetry_is_enabled() \
+               ? (pvr_volcanic_diag_telemetry_fence_wait_suppress_push(), \
+                  (struct pvr_diag_fence_wait_suppress_guard){ .active = 1U }) \
+               : (struct pvr_diag_fence_wait_suppress_guard){ 0 }
 
 /* Scoped wait-reason guard; must be placed inside a block scope. */
 #define PVR_DIAG_WAIT_SCOPE(_reason) \
@@ -162,6 +189,7 @@ pvr_diag_wait_guard_cleanup(struct pvr_diag_wait_guard *guard)
 #define PVR_DIAG_ALLOC_ADD(_bo, _bytes) ((void)(_bo), (void)(_bytes))
 #define PVR_DIAG_ALLOC_SUB(_bo) ((void)(_bo))
 #define PVR_DIAG_WAIT_SCOPE(_reason) ((void)(_reason))
+#define PVR_DIAG_SUPPRESS_FENCE_WAIT_SCOPE() ((void)0)
 #define PVR_DIAG_SUB_ADD(_type) ((void)(_type))
 
 #endif /* PVR_VOLCANIC_DIAG_TELEMETRY */
