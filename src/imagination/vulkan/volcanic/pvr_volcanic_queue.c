@@ -3676,12 +3676,17 @@ pvr_volcanic_sub_cmd_can_elide_frag_signal(
              !render_ctx->ws_ctx->export_timeline_frag)
             return false;
 
+         /* Use a 2x checkpoint stride window for cross-submit elision so
+          * pre-recorded multi-submit bursts do not emit mid-burst frag
+          * sync_file exports in lockstep with volcanic_rt_ckpt promotion
+          * (which saturates the 8-entry checkpoint ring and stalls backend).
+          */
          const uint64_t next_seq =
             __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED) + 1ULL;
          const uint64_t wait_sync_seq =
             __atomic_load_n(&queue->volcanic_wait_sync_seq, __ATOMIC_ACQUIRE);
          return next_seq > wait_sync_seq &&
-                (next_seq - wait_sync_seq) < PVR_VOLCANIC_RT_CKPT_STRIDE;
+                (next_seq - wait_sync_seq) < (2U * PVR_VOLCANIC_RT_CKPT_STRIDE);
       }
    }
 
@@ -3694,7 +3699,8 @@ pvr_volcanic_sub_cmd_can_elide_frag_signal(
        next->post_timestamp_ops.size != 0U ||
        next->query_ops.size != 0U ||
        next->gs_pre_compute_sub_cmd != NULL ||
-       pvr_volcanic_sub_cmd_needs_cpu_arg_wait(next))
+       (next->indirect_draws.size != 0U &&
+        pvr_volcanic_sub_cmd_needs_cpu_arg_wait(next)))
       return false;
 
    /* Ensure driver_queue_submit() will actually kick `next`. */
@@ -5862,6 +5868,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
           * query, or an expansion with its own producers, ends the run.
           */
          const bool needs_cpu_arg_wait =
+            sub_cmd->indirect_draws.size != 0U &&
             pvr_volcanic_sub_cmd_needs_cpu_arg_wait(sub_cmd);
          const bool plain_indirect = sub_cmd->indirect_draws.size &&
             !sub_cmd->serial_indirect && !sub_cmd->uses_barrier &&
