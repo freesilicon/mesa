@@ -274,8 +274,10 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    unsigned wg_size = info->workgroup_size[0] * info->workgroup_size[1] *
                       info->workgroup_size[2];
 
-   const bool single_slot = wg_size <= ctx->max_instances &&
-                            (!ctx->is_volcanic || (wg_size && !info->workgroup_size_variable));
+   const bool single_slot =
+      (info->stage == MESA_SHADER_FRAGMENT) ||
+      (wg_size <= ctx->max_instances &&
+       (!ctx->is_volcanic || (wg_size && !info->workgroup_size_variable)));
    if (single_slot || exec_scope == SCOPE_NONE ||
        exec_scope == SCOPE_SUBGROUP) {
       /* A single slot executes in lockstep, but its spilled shared stores
@@ -284,7 +286,9 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
        * except for redundant SPIR-V acquire/release wrappers around coherent
        * global_shmem atomics on multi-slot Volcanic workgroups.
        */
-      if (ctx->is_volcanic && info->stage == MESA_SHADER_COMPUTE &&
+      if (ctx->is_volcanic &&
+          (info->stage == MESA_SHADER_COMPUTE ||
+           info->stage == MESA_SHADER_FRAGMENT) &&
           (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared) &&
           (single_slot || !volcanic_atomic_barrier_is_redundant(intr)))
          return false;
@@ -547,6 +551,9 @@ subgroup_num_invocations(const nir_shader *shader,
                          const struct subgroup_state *state)
 {
    const struct shader_info *info = &shader->info;
+   if (info->stage != MESA_SHADER_COMPUTE)
+      return state->is_volcanic ? state->hw_subgroup_size : state->subgroup_size;
+
    unsigned num_invocations =
       info->workgroup_size[0] *
       info->workgroup_size[1] *
@@ -559,6 +566,9 @@ static inline nir_def *
 volcanic_task_base(nir_builder *b, const struct subgroup_state *state)
 {
    const struct shader_info *info = &b->shader->info;
+   if (info->stage != MESA_SHADER_COMPUTE)
+      return nir_imm_int(b, 0);
+
    if (!info->workgroup_size_variable &&
        subgroup_num_invocations(b->shader, state) <= state->hw_subgroup_size)
       return nir_imm_int(b, 0);
@@ -571,7 +581,25 @@ volcanic_task_base(nir_builder *b, const struct subgroup_state *state)
 static inline nir_def *
 volcanic_is_task_elected(nir_builder *b)
 {
-   return nir_ieq(b, nir_load_instance_num_pco(b), nir_first_invocation(b));
+   nir_def *inv = nir_load_instance_num_pco(b);
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+      /* On Volcanic DXT-48-1536, fragment helper/demoted invocations stay in
+       * EXEC_MASK for ALU/SETL yet have DMA.ST suppressed by hardware. Elect
+       * the lowest non-helper active lane so scratch init/reduction stores
+       * always commit.
+       */
+      nir_def *not_helper = nir_inot(b, nir_is_helper_invocation(b, 1));
+      nir_variable *res =
+         nir_local_variable_create(b->impl, glsl_bool_type(), "fs_is_elected");
+      nir_store_var(b, res, nir_imm_false(b), 1);
+      nir_if *nif = nir_push_if(b, not_helper);
+      {
+         nir_store_var(b, res, nir_ieq(b, inv, nir_first_invocation(b)), 1);
+      }
+      nir_pop_if(b, nif);
+      return nir_load_var(b, res);
+   }
+   return nir_ieq(b, inv, nir_first_invocation(b));
 }
 
 static nir_variable *
@@ -696,6 +724,13 @@ static inline nir_def *
 subgroup_id_val(nir_builder *b, const struct subgroup_state *state)
 {
    const struct shader_info *info = &b->shader->info;
+   if (info->stage != MESA_SHADER_COMPUTE) {
+      if (state->is_volcanic && state->subgroup_size < state->hw_subgroup_size)
+         return nir_udiv_imm(b, nir_load_instance_num_pco(b),
+                             state->subgroup_size);
+      return nir_imm_int(b, 0);
+   }
+
    if (state->is_volcanic && !info->workgroup_size_variable &&
        subgroup_num_invocations(b->shader, state) <= state->subgroup_size)
       return nir_imm_int(b, 0);
@@ -718,7 +753,10 @@ subgroup_invocation_id(nir_builder *b, const struct subgroup_state *state)
                           state->subgroup_size - 1U);
    }
 
-   return nir_load_instance_num_pco(b);
+   nir_def *inst = nir_load_instance_num_pco(b);
+   if (state->is_volcanic && state->subgroup_size < state->hw_subgroup_size)
+      return nir_iand_imm(b, inst, state->subgroup_size - 1U);
+   return inst;
 }
 
 static inline void
@@ -971,11 +1009,6 @@ lower_read_invocation(nir_builder *b,
                       nir_intrinsic_instr *intr,
                       struct subgroup_state *state)
 {
-   nir_def *subgroup_id =
-      nir_udiv_imm(b,
-                   nir_load_local_invocation_index(b),
-                   state->subgroup_size);
-
    nir_def *value = intr->src[0].ssa;
    nir_def *invoc = intr->src[1].ssa;
    unsigned bit_size = value->bit_size;
@@ -1010,6 +1043,11 @@ lower_read_invocation(nir_builder *b,
          out_words[w] = num_words == 1U ? loaded : nir_channel(b, loaded, w);
       return unpack_u32_words_to_val(b, out_words, value->num_components, bit_size);
    }
+
+   nir_def *subgroup_id =
+      nir_udiv_imm(b,
+                   nir_load_local_invocation_index(b),
+                   state->subgroup_size);
 
    nir_variable *var = subgroup_var(b->shader, state, false);
    nir_deref_instr *deref = nir_build_deref_var(b, var);
@@ -1062,8 +1100,9 @@ lower_ballot_volcanic_val(nir_builder *b,
    nir_def *subgroup_id = subgroup_id_val(b, state);
    nir_def *invoc = subgroup_invocation_id(b, state);
    nir_def *is_elected =
-      sub_sg ? volcanic_is_task_elected(b)
-             : nir_ieq(b, invoc, nir_first_invocation(b));
+      (sub_sg || b->shader->info.stage == MESA_SHADER_FRAGMENT)
+         ? volcanic_is_task_elected(b)
+         : nir_ieq(b, invoc, nir_first_invocation(b));
 
    nir_variable *inv_var = subgroup_var(b->shader, state, true);
    nir_deref_instr *inv_base = nir_build_deref_var(b, inv_var);
@@ -1080,7 +1119,9 @@ lower_ballot_volcanic_val(nir_builder *b,
                                  is_elected);
 
    nir_def *lane_idx =
-      sub_sg ? nir_load_local_invocation_index(b)
+      sub_sg ? (b->shader->info.stage == MESA_SHADER_COMPUTE
+                   ? nir_load_local_invocation_index(b)
+                   : nir_load_instance_num_pco(b))
              : nir_iadd(b, init_base, invoc);
    nir_def *bit_mask =
       nir_ishl(b, nir_b2i32(b, cond), nir_iand_imm(b, invoc, 31));
@@ -1157,12 +1198,21 @@ lower_first_invocation_volcanic(nir_builder *b, struct subgroup_state *state)
    nir_def *mask = lower_ballot_volcanic_val(b, nir_imm_true(b), state);
    if (state->ballot_components == 1U)
       return nir_find_lsb(b, mask);
-   assert(state->ballot_components == 2U);
-   nir_def *lo = nir_channel(b, mask, 0);
-   nir_def *hi = nir_channel(b, mask, 1);
-   return nir_bcsel(b, nir_ine_imm(b, lo, 0),
-                    nir_find_lsb(b, lo),
-                    nir_iadd_imm(b, nir_find_lsb(b, hi), 32U));
+   if (state->ballot_components == 2U) {
+      nir_def *lo = nir_channel(b, mask, 0);
+      nir_def *hi = nir_channel(b, mask, 1);
+      return nir_bcsel(b, nir_ine_imm(b, lo, 0),
+                       nir_find_lsb(b, lo),
+                       nir_iadd_imm(b, nir_find_lsb(b, hi), 32U));
+   }
+   assert(state->ballot_components == 4U);
+   nir_def *res = nir_imm_int(b, -1);
+   for (int c = 3; c >= 0; --c) {
+      nir_def *w = nir_channel(b, mask, (unsigned)c);
+      nir_def *idx = nir_iadd_imm(b, nir_find_lsb(b, w), (unsigned)c * 32U);
+      res = nir_bcsel(b, nir_ine_imm(b, w, 0), idx, res);
+   }
+   return res;
 }
 
 static nir_def *
@@ -1931,8 +1981,9 @@ lower_reduction_volcanic_scalar(nir_builder *b,
 
    nir_def *is_elected =
       skip_init ? NULL
-                : (sub_sg ? volcanic_is_task_elected(b)
-                          : nir_ieq(b, invocation_id, nir_first_invocation(b)));
+                : ((sub_sg || b->shader->info.stage == MESA_SHADER_FRAGMENT)
+                      ? volcanic_is_task_elected(b)
+                      : nir_ieq(b, invocation_id, nir_first_invocation(b)));
    if (!skip_init)
       volcanic_init_invoc_var_range(b, var, init_base, init_count, init_val,
                                     is_elected);
@@ -4413,6 +4464,59 @@ volcanic_lower_butterfly_shuffles(nir_shader *shader,
    return progress;
 }
 
+static nir_def *
+quad_swap_x_words(nir_builder *b, nir_def *val)
+{
+   nir_def *words[8] = { NULL };
+   unsigned num_words = 0U;
+   pack_val_to_u32_words(b, val, words, &num_words);
+   assert(num_words <= ARRAY_SIZE(words));
+   for (unsigned w = 0; w < num_words; ++w)
+      words[w] = nir_quad_swap_horizontal(b, words[w]);
+   return unpack_u32_words_to_val(b, words, val->num_components, val->bit_size);
+}
+
+static nir_def *
+quad_swap_y_words(nir_builder *b, nir_def *val)
+{
+   nir_def *words[8] = { NULL };
+   unsigned num_words = 0U;
+   pack_val_to_u32_words(b, val, words, &num_words);
+   assert(num_words <= ARRAY_SIZE(words));
+   for (unsigned w = 0; w < num_words; ++w)
+      words[w] = nir_quad_swap_vertical(b, words[w]);
+   return unpack_u32_words_to_val(b, words, val->num_components, val->bit_size);
+}
+
+static nir_def *
+lower_quad_broadcast_volcanic_fs(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   nir_def *val = intr->src[0].ssa;
+   nir_def *idx = intr->src[1].ssa;
+   nir_def *lane = nir_iand_imm(b, nir_load_instance_num_pco(b), 3U);
+
+   if (nir_src_is_const(intr->src[1])) {
+      unsigned target = (unsigned)(nir_src_as_uint(intr->src[1]) & 3U);
+      nir_def *sx = quad_swap_x_words(b, val);
+      nir_def *sy = quad_swap_y_words(b, val);
+      nir_def *sxy = quad_swap_y_words(b, sx);
+      nir_def *sel_x = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, lane, 1U), target & 1U),
+                                 val, sx);
+      nir_def *sel_y = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, lane, 1U), target & 1U),
+                                 sy, sxy);
+      return nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, lane, 2U), target & 2U),
+                       sel_x, sel_y);
+   }
+
+   nir_def *diff = nir_ixor(b, lane, nir_iand_imm(b, idx, 3U));
+   nir_def *sx = quad_swap_x_words(b, val);
+   nir_def *sy = quad_swap_y_words(b, val);
+   nir_def *sxy = quad_swap_y_words(b, sx);
+   nir_def *sel_lo = nir_bcsel(b, nir_i2b(b, nir_iand_imm(b, diff, 1U)), sx, val);
+   nir_def *sel_hi = nir_bcsel(b, nir_i2b(b, nir_iand_imm(b, diff, 1U)), sxy, sy);
+   return nir_bcsel(b, nir_i2b(b, nir_iand_imm(b, diff, 2U)), sel_hi, sel_lo);
+}
+
 static bool lower_subgroup_intrinsic(nir_builder *b,
                                      nir_intrinsic_instr *intr,
                                      void *cb_data)
@@ -4446,7 +4550,9 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
       break;
 
    case nir_intrinsic_first_invocation:
-      if (!state->is_volcanic || state->subgroup_size == state->hw_subgroup_size)
+      if (!state->is_volcanic ||
+          (state->subgroup_size == state->hw_subgroup_size &&
+           info->stage != MESA_SHADER_FRAGMENT))
          return false;
       new_def = lower_first_invocation_volcanic(b, state);
       break;
@@ -4472,6 +4578,32 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
 
    case nir_intrinsic_shuffle:
       new_def = lower_shuffle(b, intr, state);
+      break;
+
+   case nir_intrinsic_quad_swap_horizontal:
+      if (!state->is_volcanic || info->stage != MESA_SHADER_FRAGMENT ||
+          (intr->def.num_components == 1U && intr->def.bit_size == 32U))
+         return false;
+      new_def = quad_swap_x_words(b, intr->src[0].ssa);
+      break;
+
+   case nir_intrinsic_quad_swap_vertical:
+      if (!state->is_volcanic || info->stage != MESA_SHADER_FRAGMENT ||
+          (intr->def.num_components == 1U && intr->def.bit_size == 32U))
+         return false;
+      new_def = quad_swap_y_words(b, intr->src[0].ssa);
+      break;
+
+   case nir_intrinsic_quad_swap_diagonal:
+      if (!state->is_volcanic || info->stage != MESA_SHADER_FRAGMENT)
+         return false;
+      new_def = quad_swap_y_words(b, quad_swap_x_words(b, intr->src[0].ssa));
+      break;
+
+   case nir_intrinsic_quad_broadcast:
+      if (!state->is_volcanic || info->stage != MESA_SHADER_FRAGMENT)
+         return false;
+      new_def = lower_quad_broadcast_volcanic_fs(b, intr);
       break;
 
    default:
@@ -4512,7 +4644,7 @@ bool pco_nir_lower_subgroups(nir_shader *shader,
       .is_volcanic = is_volcanic,
    };
    bool progress = false;
-   if (is_volcanic) {
+   if (is_volcanic && shader->info.stage == MESA_SHADER_COMPUTE) {
       nir_divergence_analysis(shader);
       bool bfly = volcanic_lower_butterfly_shuffles(shader, &state);
       bool hoist = volcanic_hoist_uniform_reduces(shader, &state);

@@ -2435,6 +2435,32 @@ pvr_volcanic_setup_dynamic_descriptors(pco_data *data,
    }
 }
 
+static bool
+pvr_volcanic_fs_stage_has_custom_sg(const VkPipelineShaderStageCreateInfo *fs_stage)
+{
+   if (!fs_stage)
+      return false;
+   const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *rss =
+      vk_find_struct_const(fs_stage->pNext,
+                           PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO);
+   return (rss && rss->requiredSubgroupSize != 0U) ||
+          (fs_stage->flags &
+           (VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT |
+            VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT));
+}
+
+static void pvr_volcanic_setup_fs_sg_shmem(pco_data *data)
+{
+   if (data->fs.global_shmem && data->fs.global_shmem_size > 0U) {
+      data->common.shareds = ALIGN_POT(data->common.shareds, 2U);
+      data->fs.shmem = (pco_range){
+         .start = data->common.shareds,
+         .count = 2U,
+      };
+      data->common.shareds += 2U;
+   }
+}
+
 static void pvr_volcanic_setup_scratch(pco_data *data)
 {
    if (data->common.scratch) {
@@ -3693,6 +3719,7 @@ static void pvr_volcanic_setup_fragment_data(
    }
 
    pvr_volcanic_setup_descriptors(data, nir->info.stage, layout);
+   pvr_volcanic_setup_fs_sg_shmem(data);
    pvr_volcanic_alloc_shader_constants(data, nir->info.stage);
    pipeline->graphics.fs_view_index = pvr_volcanic_alloc_view_index(data, nir);
 }
@@ -6510,6 +6537,10 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.fs_spill_size = src->graphics.fs_spill_size;
          dst->graphics.fs_spill_start = src->graphics.fs_spill_start;
          dst->graphics.fs_spill_count = src->graphics.fs_spill_count;
+         dst->graphics.fs_subgroup_size = src->graphics.fs_subgroup_size;
+         dst->graphics.fs_sg_shmem_size = src->graphics.fs_sg_shmem_size;
+         dst->graphics.fs_sg_shmem_start = src->graphics.fs_sg_shmem_start;
+         dst->graphics.fs_sg_shmem_count = src->graphics.fs_sg_shmem_count;
          dst->graphics.fs_gpl_decoupled = src->graphics.fs_gpl_decoupled;
          dst->graphics.fs_gpl_has_outputs = src->graphics.fs_gpl_has_outputs;
          dst->graphics.fs_gpl_olchk_emitted = src->graphics.fs_gpl_olchk_emitted;
@@ -7184,7 +7215,9 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
 
    blake3_hash cache_key;
    const bool can_cache =
-      cache != NULL && !retain_lto && !capture_ir && pvr_volcanic_stage_can_hash(fs_stage);
+      cache != NULL && !retain_lto && !capture_ir &&
+      !pvr_volcanic_fs_stage_has_custom_sg(fs_stage) &&
+      pvr_volcanic_stage_can_hash(fs_stage);
    if (can_cache) {
       struct mesa_blake3 bctx;
       _mesa_blake3_init(&bctx);
@@ -7276,6 +7309,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                   pipeline->graphics.fs_spill_size = hdr->fs_spill_size;
                   pipeline->graphics.fs_spill_start = hdr->fs_spill_start;
                   pipeline->graphics.fs_spill_count = hdr->fs_spill_count;
+                  pipeline->graphics.fs_subgroup_size =
+                     pipeline->target_info.subgroup_size;
                   pipeline->graphics.fs_gpl_decoupled = hdr->fs_gpl_decoupled;
                   pipeline->graphics.fs_gpl_has_outputs = hdr->fs_gpl_has_outputs;
                   pipeline->graphics.fs_gpl_olchk_emitted = hdr->fs_gpl_olchk_emitted;
@@ -7519,6 +7554,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    }
 
    pvr_volcanic_setup_descriptors(&fs_data, fs_nir->info.stage, stage_layout);
+   pvr_volcanic_setup_fs_sg_shmem(&fs_data);
    pvr_volcanic_alloc_shader_constants(&fs_data, fs_nir->info.stage);
    pipeline->graphics.fs_view_index = pvr_volcanic_alloc_view_index(&fs_data, fs_nir);
 
@@ -7608,6 +7644,12 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    pipeline->graphics.fs_spill_size = sdata->common.spilled_temps * sizeof(uint32_t);
    pipeline->graphics.fs_spill_start = sdata->common.spill_info.start;
    pipeline->graphics.fs_spill_count = sdata->common.spill_info.count;
+   pipeline->graphics.fs_subgroup_size =
+      fs_nir->info.api_subgroup_size ? fs_nir->info.api_subgroup_size
+                                     : pipeline->target_info.subgroup_size;
+   pipeline->graphics.fs_sg_shmem_size = sdata->fs.global_shmem_size;
+   pipeline->graphics.fs_sg_shmem_start = sdata->fs.shmem.start;
+   pipeline->graphics.fs_sg_shmem_count = sdata->fs.shmem.count;
    pipeline->graphics.fs_sample_rate = sdata->fs.uses.sample_shading;
 
    pipeline->graphics.fs_gpl_decoupled = true;
@@ -7621,7 +7663,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    pipeline->graphics.fs_gpl_dual_src_comps = dual_src_comps;
    pipeline->graphics.fs_gpl_dual_src_type = dual_src_type;
 
-   if (can_cache && !needs_prim_id) {
+   if (can_cache && !needs_prim_id && !pipeline->graphics.fs_sg_shmem_count) {
       const size_t total_size = sizeof(struct pvr_volcanic_gpl_fs_cache_hdr) + bin_size;
       uint8_t *blob_buf = ralloc_size(mem_ctx, total_size);
       if (blob_buf) {
@@ -8810,6 +8852,12 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.fs_spill_size = sdata->common.spilled_temps * sizeof(uint32_t);
       pipeline->graphics.fs_spill_start = sdata->common.spill_info.start;
       pipeline->graphics.fs_spill_count = sdata->common.spill_info.count;
+      pipeline->graphics.fs_subgroup_size =
+         fs_nir->info.api_subgroup_size ? fs_nir->info.api_subgroup_size
+                                        : pipeline->target_info.subgroup_size;
+      pipeline->graphics.fs_sg_shmem_size = sdata->fs.global_shmem_size;
+      pipeline->graphics.fs_sg_shmem_start = sdata->fs.shmem.start;
+      pipeline->graphics.fs_sg_shmem_count = sdata->fs.shmem.count;
       const bool sample_rate =
          (sdata->fs.uses.sample_shading || pipeline->graphics.sample_shading_enable) &&
          sdata->fs.rasterization_samples > 1U;
@@ -9348,6 +9396,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       blake3_hash cache_key;
       const bool has_cache_key =
          cache != NULL && !capture_ir && !has_unsupported_stages &&
+         !pvr_volcanic_fs_stage_has_custom_sg(fs_stage_info) &&
          (vs_stage_info || fs_stage_info) &&
          (!has_aux_stages ||
           (device->volcanic.cdm_bisect == PVR_VOLCANIC_CDM_BISECT_FULL &&
@@ -9359,7 +9408,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                              init_color_only_discard,
                                              cache_key);
 
-      if (has_cache_key) {
+      if (has_cache_key && !pipeline->graphics.fs_sg_shmem_count) {
          bool cache_hit = false;
          struct vk_pipeline_cache_object *obj =
             pvr_volcanic_lookup_binary(device, cache, cache_key, &cache_hit);
@@ -9540,6 +9589,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.fs_spill_size = hdr->fs_spill_size;
                      pipeline->graphics.fs_spill_start = hdr->fs_spill_start;
                      pipeline->graphics.fs_spill_count = hdr->fs_spill_count;
+                     pipeline->graphics.fs_subgroup_size =
+                        pipeline->target_info.subgroup_size;
 
                      pipeline->graphics.fs_binary_copy = vk_alloc2(
                         &device->vk.alloc, pAllocator, hdr->fs_binary_size, 8,
@@ -9960,6 +10011,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_spill_size = sdata->common.spilled_temps * sizeof(uint32_t);
          pipeline->graphics.fs_spill_start = sdata->common.spill_info.start;
          pipeline->graphics.fs_spill_count = sdata->common.spill_info.count;
+         pipeline->graphics.fs_subgroup_size =
+            fs_nir->info.api_subgroup_size ? fs_nir->info.api_subgroup_size
+                                           : pipeline->target_info.subgroup_size;
+         pipeline->graphics.fs_sg_shmem_size = sdata->fs.global_shmem_size;
+         pipeline->graphics.fs_sg_shmem_start = sdata->fs.shmem.start;
+         pipeline->graphics.fs_sg_shmem_count = sdata->fs.shmem.count;
          const bool sample_rate =
             (sdata->fs.uses.sample_shading ||
              pipeline->graphics.sample_shading_enable) &&
@@ -9974,7 +10031,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       if (result != VK_SUCCESS)
          goto fail;
 
-      if (has_cache_key) {
+      if (has_cache_key && !pipeline->graphics.fs_sg_shmem_count) {
          const uint32_t vs_sz = pipeline->graphics.vs_binary_size;
          const uint32_t fs_sz = pipeline->graphics.fs_binary_size;
          const struct pvr_volcanic_pipeline *sub_pipes[PVR_VOLCANIC_GFX_AUX_PIPE_COUNT] = {
@@ -10447,7 +10504,10 @@ VkResult PVR_PER_ARCH(GetPipelineExecutablePropertiesKHR)(
             props->stages = VK_SHADER_STAGE_FRAGMENT_BIT;
             VK_COPY_STR(props->name, "fragment");
             VK_COPY_STR(props->description, "Volcanic Vulkan Fragment Shader");
-            props->subgroupSize = device->pdevice->vk.properties.subgroupSize;
+            props->subgroupSize =
+               pipeline->graphics.fs_subgroup_size
+                  ? pipeline->graphics.fs_subgroup_size
+                  : device->pdevice->vk.properties.subgroupSize;
          }
       }
    }
