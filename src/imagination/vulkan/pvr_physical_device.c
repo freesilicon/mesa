@@ -759,7 +759,7 @@ static bool pvr_physical_device_get_properties(
          dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
             ? (uint32_t)MIN2(max_memory_alloc_size, 0x80000000ULL)
             : 128U * 1024U * 1024U,
-      .maxPushConstantsSize = 128U,
+      .maxPushConstantsSize = PVR_MAX_PUSH_CONSTANTS_SIZE,
       .maxMemoryAllocationCount = is_volcanic ? UINT32_MAX : 4096U,
       .maxSamplerAllocationCount = 4000U,
       .bufferImageGranularity = 1U,
@@ -774,9 +774,11 @@ static bool pvr_physical_device_get_properties(
       .maxPerStageResources = 57,
       .maxDescriptorSetSamplers = 3U * 16U,
       .maxDescriptorSetUniformBuffers = 3U * 12U,
-      .maxDescriptorSetUniformBuffersDynamic = 8U,
+      .maxDescriptorSetUniformBuffersDynamic =
+         PVR_MAX_DESCRIPTOR_SET_UNIFORM_DYNAMIC_BUFFERS,
       .maxDescriptorSetStorageBuffers = 3U * 4U,
-      .maxDescriptorSetStorageBuffersDynamic = 4U,
+      .maxDescriptorSetStorageBuffersDynamic =
+         PVR_MAX_DESCRIPTOR_SET_STORAGE_DYNAMIC_BUFFERS,
       .maxDescriptorSetSampledImages = 3U * 16U,
       .maxDescriptorSetStorageImages = 3U * 4U,
       .maxDescriptorSetInputAttachments = 4U,

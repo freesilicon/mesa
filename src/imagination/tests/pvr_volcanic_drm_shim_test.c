@@ -7916,6 +7916,9 @@ static int run_shim_test_cache(enum fence_mode mode,
       VkPhysicalDeviceProperties pd_props = { 0 };
       p_vkGetPhysicalDeviceProperties(pdev, &pd_props);
       assert(pd_props.limits.maxMemoryAllocationCount == UINT32_MAX);
+      assert(pd_props.limits.maxPushConstantsSize == 256U);
+      assert(pd_props.limits.maxDescriptorSetUniformBuffersDynamic == 16U);
+      assert(pd_props.limits.maxDescriptorSetStorageBuffersDynamic == 8U);
 
       VkPhysicalDeviceMemoryProperties mp = { 0 };
       p_vkGetPhysicalDeviceMemoryProperties(pdev, &mp);
@@ -9899,6 +9902,7 @@ static int run_shim_test_cache(enum fence_mode mode,
          VK_FORMAT_B10G11R11_UFLOAT_PACK32,
          VK_FORMAT_R16_SNORM,
          VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+         VK_FORMAT_R16G16_SFLOAT,
       };
       for (unsigned i = 0; i < ARRAY_SIZE(texel_formats); ++i) {
          VkFormatProperties properties;
