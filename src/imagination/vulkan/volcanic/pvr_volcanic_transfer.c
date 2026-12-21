@@ -82,6 +82,22 @@ pvr_volcanic_transfer_op_begin(struct pvr_volcanic_cmd_buffer *cmd_buffer)
 /* Command entrypoints                                                 */
 /* ------------------------------------------------------------------ */
 
+static void transfer_mark_dst_image_external(struct pvr_volcanic_sub_cmd *sub,
+                                             VkImage image_handle)
+{
+   VK_FROM_HANDLE(pvr_image, dst, image_handle);
+   if (dst)
+      pvr_volcanic_mark_bo_write(sub, dst->vma);
+}
+
+static void transfer_mark_dst_buffer_external(struct pvr_volcanic_sub_cmd *sub,
+                                              VkBuffer buffer_handle)
+{
+   VK_FROM_HANDLE(pvr_buffer, dst, buffer_handle);
+   if (dst)
+      pvr_volcanic_mark_bo_write(sub, dst->vma);
+}
+
 void pvr_volcanic_record_copy_buffer_region(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    VkBuffer srcBuffer,
@@ -98,6 +114,7 @@ void pvr_volcanic_record_copy_buffer_region(
    op->src_buffer = srcBuffer;
    op->dst_buffer = dstBuffer;
    op->buffer_region = *region;
+   transfer_mark_dst_buffer_external(cmd_buffer->current_sub_cmd, dstBuffer);
 }
 
 void pvr_volcanic_record_copy_buffer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -129,6 +146,7 @@ void pvr_volcanic_record_copy_image_region(
    op->src_image = srcImage;
    op->dst_image = dstImage;
    op->image_region = *region;
+   transfer_mark_dst_image_external(cmd_buffer->current_sub_cmd, dstImage);
 }
 
 void pvr_volcanic_record_copy_buffer_to_image_region(
@@ -147,6 +165,7 @@ void pvr_volcanic_record_copy_buffer_to_image_region(
    op->src_buffer = srcBuffer;
    op->dst_image = dstImage;
    op->buffer_image_region = *region;
+   transfer_mark_dst_image_external(cmd_buffer->current_sub_cmd, dstImage);
 }
 
 void pvr_volcanic_record_copy_image_to_buffer_region(
@@ -165,6 +184,7 @@ void pvr_volcanic_record_copy_image_to_buffer_region(
    op->src_image = srcImage;
    op->dst_buffer = dstBuffer;
    op->buffer_image_region = *region;
+   transfer_mark_dst_buffer_external(cmd_buffer->current_sub_cmd, dstBuffer);
 }
 
 void PVR_PER_ARCH(CmdClearColorImage)(VkCommandBuffer commandBuffer,
@@ -194,6 +214,7 @@ void PVR_PER_ARCH(CmdClearColorImage)(VkCommandBuffer commandBuffer,
       op->dst_image = image;
       op->clear_color = *pClearColor;
       op->clear_range = pRanges[i];
+      transfer_mark_dst_image_external(cmd_buffer->current_sub_cmd, image);
    }
 }
 
@@ -225,6 +246,7 @@ void PVR_PER_ARCH(CmdClearDepthStencilImage)(
       op->dst_image = image;
       op->clear_ds = *pDepthStencil;
       op->clear_range = pRanges[i];
+      transfer_mark_dst_image_external(cmd_buffer->current_sub_cmd, image);
    }
 }
 
@@ -249,6 +271,7 @@ void pvr_volcanic_record_fill_buffer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    op->fill_offset = dstOffset;
    op->fill_size = size;
    op->fill_data = data;
+   pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst->vma);
 }
 
 void pvr_volcanic_record_update_buffer(
@@ -274,6 +297,7 @@ void pvr_volcanic_record_update_buffer(
       return;
    }
    memcpy(op->update_data, pData, dataSize);
+   transfer_mark_dst_buffer_external(cmd_buffer->current_sub_cmd, dstBuffer);
 }
 
 void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
@@ -303,6 +327,8 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
       op->dst_image = pBlitImageInfo->dstImage;
       op->blit_region = pBlitImageInfo->pRegions[i];
       op->blit_filter = pBlitImageInfo->filter;
+      transfer_mark_dst_image_external(cmd_buffer->current_sub_cmd,
+                                       pBlitImageInfo->dstImage);
    }
 }
 

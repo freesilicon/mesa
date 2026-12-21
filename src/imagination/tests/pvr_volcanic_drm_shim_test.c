@@ -16152,6 +16152,300 @@ static void check_xfb_queries(void)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static struct {
+   uint32_t last_ws_flags;
+   unsigned create_calls;
+   unsigned sync_calls;
+   bool last_sync_start;
+   bool last_sync_read;
+   bool last_sync_write;
+   bool saw_start_rw;
+   bool saw_end_rw;
+   VkResult (*orig_create)(struct pvr_winsys *ws,
+                           uint64_t size,
+                           uint64_t alignment,
+                           enum pvr_winsys_bo_type type,
+                           uint32_t ws_flags,
+                           struct pvr_winsys_bo **const bo_out);
+   VkResult (*orig_cpu_sync)(struct pvr_winsys_bo *bo,
+                             bool start,
+                             bool read,
+                             bool write);
+} g_export_coherency_spy;
+
+static VkResult spy_export_buffer_create(struct pvr_winsys *ws,
+                                         uint64_t size,
+                                         uint64_t alignment,
+                                         enum pvr_winsys_bo_type type,
+                                         uint32_t ws_flags,
+                                         struct pvr_winsys_bo **const bo_out)
+{
+   g_export_coherency_spy.create_calls++;
+   g_export_coherency_spy.last_ws_flags = ws_flags;
+   return g_export_coherency_spy.orig_create(ws, size, alignment, type, ws_flags, bo_out);
+}
+
+static VkResult spy_export_buffer_cpu_sync(struct pvr_winsys_bo *bo,
+                                           bool start,
+                                           bool read,
+                                           bool write)
+{
+   g_export_coherency_spy.sync_calls++;
+   g_export_coherency_spy.last_sync_start = start;
+   g_export_coherency_spy.last_sync_read = read;
+   g_export_coherency_spy.last_sync_write = write;
+   if (start && read && write)
+      g_export_coherency_spy.saw_start_rw = true;
+   if (!start && read && write)
+      g_export_coherency_spy.saw_end_rw = true;
+   return VK_SUCCESS;
+}
+
+static int run_export_cache_coherency(void)
+{
+   assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   const VkApplicationInfo app_info = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "export_cache_coherency",
+      .apiVersion = VK_API_VERSION_1_3,
+   };
+   const VkInstanceCreateInfo inst_ci = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app_info,
+   };
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&inst_ci, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, &pdev) == VK_SUCCESS);
+
+   const float qprio = 1.0f;
+   const VkDeviceQueueCreateInfo qci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0U,
+      .queueCount = 1U,
+      .pQueuePriorities = &qprio,
+   };
+   const VkDeviceCreateInfo dci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &qci,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &dci, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkFlushMappedMemoryRanges);
+   LOAD_DEV(vkInvalidateMappedMemoryRanges);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBlitImage);
+   LOAD_DEV(vkGetDeviceQueue);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   struct pvr_winsys_ops spy_ops = *pvr_dev->ws->ops;
+   const struct pvr_winsys_ops *orig_ops = pvr_dev->ws->ops;
+   memset(&g_export_coherency_spy, 0, sizeof(g_export_coherency_spy));
+   g_export_coherency_spy.orig_create = orig_ops->buffer_create;
+   g_export_coherency_spy.orig_cpu_sync = orig_ops->buffer_cpu_sync;
+   spy_ops.buffer_create = spy_export_buffer_create;
+   spy_ops.buffer_cpu_sync = spy_export_buffer_cpu_sync;
+   pvr_dev->ws->ops = &spy_ops;
+
+   /* 1. DEVICE_LOCAL-only allocation: non-export stays cached; export sets GPU_UNCACHED. */
+   VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = 4096U,
+      .memoryTypeIndex = 0U,
+   };
+   VkDeviceMemory dl_mem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &mai, NULL, &dl_mem) == VK_SUCCESS);
+   assert(g_export_coherency_spy.create_calls == 1U);
+   assert((g_export_coherency_spy.last_ws_flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED) == 0U);
+   p_vkFreeMemory(device, dl_mem, NULL);
+
+   VkExportMemoryAllocateInfo ema = {
+      .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   mai.pNext = &ema;
+   VkDeviceMemory exp_mem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &mai, NULL, &exp_mem) == VK_SUCCESS);
+   assert(g_export_coherency_spy.create_calls == 2U);
+   assert((g_export_coherency_spy.last_ws_flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED) != 0U);
+
+   /* 2. Flush/InvalidateMappedMemoryRanges must sync exported BOs, not only imported ones. */
+   struct pvr_device_memory *pvr_exp_mem = pvr_device_memory_from_handle(exp_mem);
+   pvr_exp_mem->bo->is_exported = true;
+   pvr_exp_mem->bo->is_imported = false;
+   VkMappedMemoryRange rng = {
+      .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+      .memory = exp_mem,
+      .offset = 0U,
+      .size = VK_WHOLE_SIZE,
+   };
+   g_export_coherency_spy.sync_calls = 0U;
+   assert(p_vkFlushMappedMemoryRanges(device, 1U, &rng) == VK_SUCCESS);
+   assert(g_export_coherency_spy.sync_calls == 2U);
+   assert(g_export_coherency_spy.last_sync_start && g_export_coherency_spy.last_sync_write);
+   g_export_coherency_spy.sync_calls = 0U;
+   assert(p_vkInvalidateMappedMemoryRanges(device, 1U, &rng) == VK_SUCCESS);
+   assert(g_export_coherency_spy.sync_calls == 2U);
+   assert(g_export_coherency_spy.last_sync_start && g_export_coherency_spy.last_sync_read);
+   p_vkFreeMemory(device, exp_mem, NULL);
+
+   /* 3. CmdBlitImage CPU fallback (3D src -> 2D linear BGRA8 exported dst) marks
+    * writes_external_bo and triggers READ|WRITE buffer_cpu_sync on HOST_VISIBLE dst
+    * (preserving existing bytes outside the blit region).
+    */
+   VkImageCreateInfo src_ici = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_3D,
+      .format = VK_FORMAT_B8G8R8A8_UNORM,
+      .extent = { 16U, 16U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+   };
+   VkImageCreateInfo dst_ici = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_B8G8R8A8_UNORM,
+      .extent = { 16U, 16U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_LINEAR,
+      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   };
+   VkImage src_img = VK_NULL_HANDLE, dst_img = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &src_ici, NULL, &src_img) == VK_SUCCESS);
+   assert(p_vkCreateImage(device, &dst_ici, NULL, &dst_img) == VK_SUCCESS);
+   VkMemoryRequirements src_mr, dst_mr;
+   p_vkGetImageMemoryRequirements(device, src_img, &src_mr);
+   p_vkGetImageMemoryRequirements(device, dst_img, &dst_mr);
+   VkMemoryAllocateInfo smai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = src_mr.size,
+      .memoryTypeIndex = 1U,
+   };
+   VkMemoryAllocateInfo dmai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &ema,
+      .allocationSize = dst_mr.size,
+      .memoryTypeIndex = 1U,
+   };
+   VkDeviceMemory smem = VK_NULL_HANDLE, dmem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &smai, NULL, &smem) == VK_SUCCESS);
+   assert(p_vkAllocateMemory(device, &dmai, NULL, &dmem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, src_img, smem, 0U) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, dst_img, dmem, 0U) == VK_SUCCESS);
+   struct pvr_winsys_bo *dst_bo = pvr_device_memory_from_handle(dmem)->bo;
+   dst_bo->is_exported = true;
+
+   VkCommandPool cp = VK_NULL_HANDLE;
+   VkCommandPoolCreateInfo cpci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .queueFamilyIndex = 0U,
+   };
+   assert(p_vkCreateCommandPool(device, &cpci, NULL, &cp) == VK_SUCCESS);
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   VkCommandBufferAllocateInfo cbai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cp,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   };
+   assert(p_vkAllocateCommandBuffers(device, &cbai, &cb) == VK_SUCCESS);
+   VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   VkImageBlit blit = {
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .srcOffsets = { { 0, 0, 0 }, { 8, 8, 1 } },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .dstOffsets = { { 0, 0, 0 }, { 8, 8, 1 } },
+   };
+   p_vkCmdBlitImage(cb, src_img, VK_IMAGE_LAYOUT_GENERAL,
+                    dst_img, VK_IMAGE_LAYOUT_GENERAL, 1U, &blit, VK_FILTER_NEAREST);
+   struct pvr_volcanic_sub_cmd *sub = pvr_volcanic_cmd_buffer_from_handle(cb)->current_sub_cmd;
+   assert(sub != NULL);
+   assert(sub->type == PVR_SUB_CMD_TYPE_TRANSFER);
+   assert(sub->writes_external_bo);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   VkQueue queue = VK_NULL_HANDLE;
+   p_vkGetDeviceQueue(device, 0U, 0U, &queue);
+   VkSubmitInfo si = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cb,
+   };
+   g_export_coherency_spy.sync_calls = 0U;
+   g_export_coherency_spy.saw_start_rw = false;
+   g_export_coherency_spy.saw_end_rw = false;
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   assert(g_export_coherency_spy.sync_calls >= 2U);
+   assert(g_export_coherency_spy.saw_start_rw);
+   assert(g_export_coherency_spy.saw_end_rw);
+
+   pvr_dev->ws->ops = orig_ops;
+   p_vkDestroyCommandPool(device, cp, NULL);
+   p_vkDestroyImage(device, dst_img, NULL);
+   p_vkDestroyImage(device, src_img, NULL);
+   p_vkFreeMemory(device, dmem, NULL);
+   p_vkFreeMemory(device, smem, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   printf("PASS: export cache coherency (GPU_UNCACHED export, flush/inval, RMW cpu_sync, blit writes_external_bo)\n");
+   return 0;
+}
+
+static void check_export_cache_coherency(void)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", "70.3.2448.1042", 1) == 0);
+      assert(setenv("PVR_TEST_EXPORT_COHERENCY_CHILD", "1", 1) == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
 
 static void
 check_fs_subgroups_and_ssc(void)
@@ -16582,6 +16876,8 @@ check_fs_subgroups_and_ssc(void)
 
 int main(void)
 {
+   if (getenv("PVR_TEST_EXPORT_COHERENCY_CHILD"))
+      return run_export_cache_coherency();
    if (getenv("PVR_TEST_XFB_QUERIES_CHILD"))
       return run_xfb_queries_test();
    if (getenv("PVR_TEST_CS_QUAD_SSC_CHILD"))
@@ -16630,6 +16926,7 @@ int main(void)
    check_tess_gen_dedup_and_sharing("70.3.2448.1042");
    check_cs_quad_and_ssc();
    check_xfb_queries();
+   check_export_cache_coherency();
    check_fs_subgroups_and_ssc();
    return 0;
 }
