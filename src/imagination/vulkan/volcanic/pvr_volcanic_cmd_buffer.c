@@ -1378,8 +1378,14 @@ static void pvr_volcanic_pack_clear_color(
 void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
                                 const struct pvr_winsys_vma *vma)
 {
-   if (sub && vma && vma->bo && (vma->bo->is_imported || vma->bo->is_exported))
-      sub->writes_external_bo = true;
+   if (sub && vma && vma->bo) {
+      if (vma->bo->is_imported) {
+         sub->writes_external_bo = true;
+         sub->writes_imported_bo = true;
+      } else if (vma->bo->is_exported) {
+         sub->writes_external_bo = true;
+      }
+   }
 }
 
 static void
@@ -11684,6 +11690,7 @@ static void resume_render_view(struct pvr_volcanic_cmd_buffer *cmd,
       sub->sls_stride = prev->sls_stride;
    }
    sub->writes_external_bo = prev->writes_external_bo;
+   sub->writes_imported_bo = prev->writes_imported_bo;
    if (prev->rt_dataset)
       p_atomic_inc(&prev->rt_dataset->ref_count);
    pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, prev->rt_dataset,
