@@ -695,6 +695,8 @@ enum pvr_volcanic_query_op_kind {
    PVR_VOLCANIC_QUERY_OP_WRITE_TIMESTAMP = 0,
    PVR_VOLCANIC_QUERY_OP_FLUSH_TIMESTAMPS,
    PVR_VOLCANIC_QUERY_OP_END_OCCLUSION,
+   PVR_VOLCANIC_QUERY_OP_BEGIN_XFB,
+   PVR_VOLCANIC_QUERY_OP_END_XFB,
    PVR_VOLCANIC_QUERY_OP_RESET_POOL,
    PVR_VOLCANIC_QUERY_OP_COPY_RESULTS,
 };
@@ -705,11 +707,24 @@ struct pvr_volcanic_query_op {
    VkQueryPool query_pool;
    uint32_t first_query;
    uint32_t query_count;
+   uint32_t query_stream;
    VkBuffer dst_buffer;
    VkDeviceSize dst_offset;
    VkDeviceSize stride;
    VkQueryResultFlags flags;
    uint64_t timestamp_ns;
+};
+
+struct pvr_volcanic_xfb_query_slot {
+   struct pvr_query_pool *pool;
+   uint32_t query;
+   uint64_t prims_written;
+   uint64_t prims_needed;
+};
+
+struct pvr_volcanic_xfb_query_state {
+   struct pvr_volcanic_xfb_query_slot streams[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   uint32_t active_mask;
 };
 
 struct pvr_volcanic_transfer_op {
@@ -1198,7 +1213,9 @@ struct pvr_volcanic_cmd_buffer {
       bool active;
       uint32_t shared[PVR_VOLCANIC_XFB_SH_COUNT];
    } xfb;
+   struct pvr_volcanic_xfb_query_state xfb_query;
    struct util_dynarray xfb_counter_writes;
+   struct util_dynarray xfb_query_writes;
 
    struct list_head sub_cmds;
    struct list_head free_sub_cmds;
@@ -1856,6 +1873,11 @@ VkResult pvr_volcanic_build_gs_shaders(
    void *mem_ctx,
    nir_shader **post_gs_vs_out,
    pco_data *post_gs_vs_data_out);
+
+VkResult pvr_volcanic_get_tess_gen_pipeline(
+   struct pvr_device *device,
+   uint32_t tess_domain,
+   struct pvr_volcanic_pipeline **pipeline_out);
 
 VkResult pvr_volcanic_build_tess_shaders(
    struct pvr_device *device,

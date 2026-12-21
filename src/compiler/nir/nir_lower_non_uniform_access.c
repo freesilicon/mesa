@@ -432,6 +432,9 @@ nir_lower_non_uniform_access_impl(nir_function_impl *impl,
             case nir_intrinsic_bindless_image_samples_identical:
             case nir_intrinsic_bindless_image_fragment_mask_load_amd:
             case nir_intrinsic_image_deref_load:
+            case nir_intrinsic_image_deref_input_attachment_load:
+            case nir_intrinsic_image_deref_depth_input_attachment_load:
+            case nir_intrinsic_image_deref_stencil_input_attachment_load:
             case nir_intrinsic_image_deref_sparse_load:
             case nir_intrinsic_image_deref_store:
             case nir_intrinsic_image_deref_atomic:

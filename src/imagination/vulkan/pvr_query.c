@@ -100,8 +100,13 @@ static VkResult pvr_occlusion_query_pool_setup(struct pvr_device *device,
 static VkResult pvr_xfb_query_pool_setup(struct pvr_device *device,
                                          struct pvr_query_pool *pool)
 {
+   /* Store full 64-bit {written, needed} pairs on Volcanic; 16B matches
+    * PVR_XFB_QUERY_RESULT_ALIGN.
+    */
    const uint32_t counter_size =
-      pvr_xfb_get_counter_bytes(&device->pdevice->dev_info);
+      device->pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+         ? sizeof(uint64_t)
+         : pvr_xfb_get_counter_bytes(&device->pdevice->dev_info);
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    const uint32_t elem_size =
@@ -507,21 +512,44 @@ pvr_occlusion_query_pool_get_result(struct pvr_device *device,
 }
 
 static void
-pvr_xfb_query_pool_get_result(struct pvr_device *device,
-                              const struct pvr_query_pool *pool,
-                              uint32_t query_idx,
-                              uint64_t *result_out)
+pvr_xfb_query_pool_get_results(struct pvr_device *device,
+                               const struct pvr_query_pool *pool,
+                               uint32_t query_idx,
+                               uint64_t results_out[2])
 {
-   const volatile uint32_t *counter_data =
-      pvr_bo_suballoc_get_map_addr(pool->result_buffer);
-   uint32_t offset =
-      query_idx * pool->result_elem_stride / sizeof(*counter_data);
-   uint64_t result = 0;
+   const uint8_t *base =
+      (const uint8_t *)pvr_bo_suballoc_get_map_addr(pool->result_buffer) +
+      (size_t)query_idx * pool->result_elem_stride;
 
-   for (uint32_t i = 0; i < pool->query_report_count; i++)
-      result += counter_data[offset + i];
+   if (device->pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      const volatile uint64_t *counter_data = (const volatile uint64_t *)base;
+      results_out[0] = counter_data[0];
+      results_out[1] = counter_data[1];
+   } else {
+      const volatile uint32_t *counter_data = (const volatile uint32_t *)base;
+      for (uint32_t i = 0; i < pool->query_report_count; i++)
+         results_out[i] = counter_data[i];
+   }
+}
 
-   *result_out = result;
+void pvr_query_pool_write_xfb_result(struct pvr_query_pool *pool,
+                                     uint32_t query_idx,
+                                     uint64_t prims_written,
+                                     uint64_t prims_needed)
+{
+   if (!pool || query_idx >= pool->query_count ||
+       !pool->result_buffer || !pool->availability_buffer)
+      return;
+
+   uint8_t *base = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+   volatile uint64_t *dst =
+      (volatile uint64_t *)(base + (size_t)query_idx * pool->result_elem_stride);
+   dst[0] = prims_written;
+   dst[1] = prims_needed;
+   __sync_synchronize();
+   volatile uint32_t *available =
+      pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+   p_atomic_set(&available[query_idx], 1U);
 }
 
 static void
@@ -534,12 +562,13 @@ pvr_timestamp_query_pool_get_result(const struct pvr_query_pool *pool,
    *result_out = ts_data[query_idx];
 }
 
-VkResult pvr_query_get_single_result(struct pvr_device *device,
-                                     struct pvr_query_pool *pool,
-                                     uint32_t query_idx,
-                                     bool wait,
-                                     uint64_t *value_out,
-                                     bool *available_out)
+VkResult pvr_query_get_results(struct pvr_device *device,
+                               struct pvr_query_pool *pool,
+                               uint32_t query_idx,
+                               bool wait,
+                               uint64_t values_out[2],
+                               uint32_t *value_count_out,
+                               bool *available_out)
 {
    VkResult ts_res =
       pvr_query_pool_resolve_volcanic_ts(device, pool, query_idx, wait);
@@ -555,17 +584,23 @@ VkResult pvr_query_get_single_result(struct pvr_device *device,
       is_available = true;
    }
 
+   values_out[0] = 0ULL;
+   values_out[1] = 0ULL;
+
    switch (pool->query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
-      pvr_occlusion_query_pool_get_result(device, pool, query_idx, value_out);
+      pvr_occlusion_query_pool_get_result(device, pool, query_idx, &values_out[0]);
+      *value_count_out = 1U;
       break;
 
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
-      pvr_xfb_query_pool_get_result(device, pool, query_idx, value_out);
+      pvr_xfb_query_pool_get_results(device, pool, query_idx, values_out);
+      *value_count_out = pool->query_report_count;
       break;
 
    case VK_QUERY_TYPE_TIMESTAMP:
-      pvr_timestamp_query_pool_get_result(pool, query_idx, value_out);
+      pvr_timestamp_query_pool_get_result(pool, query_idx, &values_out[0]);
+      *value_count_out = 1U;
       break;
 
    default:
@@ -574,6 +609,27 @@ VkResult pvr_query_get_single_result(struct pvr_device *device,
 
    *available_out = is_available;
    return VK_SUCCESS;
+}
+
+VkResult pvr_query_get_single_result(struct pvr_device *device,
+                                     struct pvr_query_pool *pool,
+                                     uint32_t query_idx,
+                                     bool wait,
+                                     uint64_t *value_out,
+                                     bool *available_out)
+{
+   uint64_t values[2] = { 0ULL, 0ULL };
+   uint32_t count = 0U;
+   VkResult result = pvr_query_get_results(device,
+                                           pool,
+                                           query_idx,
+                                           wait,
+                                           values,
+                                           &count,
+                                           available_out);
+   if (result == VK_SUCCESS)
+      *value_out = values[0];
+   return result;
 }
 
 VkResult pvr_GetQueryPoolResults(VkDevice _device,
@@ -620,25 +676,29 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t query_idx = firstQuery + i;
       bool is_available = false;
-      uint64_t count = 0;
+      uint64_t values[2] = { 0ULL, 0ULL };
+      uint32_t value_count = 0U;
 
-      VkResult qres = pvr_query_get_single_result(
+      VkResult qres = pvr_query_get_results(
          device,
          pool,
          query_idx,
          (flags & VK_QUERY_RESULT_WAIT_BIT) != 0,
-         &count,
+         values,
+         &value_count,
          &is_available);
       if (qres != VK_SUCCESS)
          return qres;
 
-      if (is_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT))
-         pvr_write_query_to_buffer(data, flags, 0, count);
-      else
+      if (is_available || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+         for (uint32_t r = 0; r < value_count; r++)
+            pvr_write_query_to_buffer(data, flags, r, values[r]);
+      } else {
          result = VK_NOT_READY;
+      }
 
       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-         pvr_write_query_to_buffer(data, flags, 1, is_available);
+         pvr_write_query_to_buffer(data, flags, value_count, is_available);
 
       data += stride;
    }
@@ -681,5 +741,10 @@ void pvr_ResetQueryPool(VkDevice _device,
       for (uint32_t i = 0; i < device->pdevice->dev_runtime_info.core_count; i++)
          memset(results + pool->result_stride * i, 0,
                 queryCount * pool->result_elem_stride);
+   } else if (pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+      uint8_t *results = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+      memset(results + (size_t)firstQuery * pool->result_elem_stride,
+             0,
+             (size_t)queryCount * pool->result_elem_stride);
    }
 }
