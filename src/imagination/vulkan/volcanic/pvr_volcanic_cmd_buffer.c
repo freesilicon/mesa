@@ -1370,8 +1370,8 @@ static void pvr_volcanic_pack_clear_color(
    VkClearColorValue value,
    uint32_t packed[static PVR_CLEAR_COLOR_ARRAY_SIZE]);
 
-static void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
-                                       const struct pvr_winsys_vma *vma)
+void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
+                                const struct pvr_winsys_vma *vma)
 {
    if (sub && vma && vma->bo && (vma->bo->is_imported || vma->bo->is_exported))
       sub->writes_external_bo = true;
@@ -5026,9 +5026,11 @@ VkResult pvr_volcanic_bo_cpu_view_map(struct pvr_device *device,
                                       bool preserve_existing,
                                       struct pvr_volcanic_bo_cpu_view *view)
 {
+   const bool read = !write || preserve_existing;
    *view = (struct pvr_volcanic_bo_cpu_view){
       .dev_addr = dev_addr,
       .size = size,
+      .read = read,
       .write = write,
    };
 
@@ -5042,7 +5044,7 @@ VkResult pvr_volcanic_bo_cpu_view_map(struct pvr_device *device,
          return result;
 
       if (ops->buffer_cpu_sync) {
-         result = ops->buffer_cpu_sync(bo, true, !write, write);
+         result = ops->buffer_cpu_sync(bo, true, read, write);
          if (result != VK_SUCCESS) {
             ops->buffer_unmap(bo, false);
             return result;
@@ -5091,14 +5093,14 @@ VkResult pvr_volcanic_bo_cpu_view_unmap(struct pvr_device *device,
 {
    if (view->bo) {
       const struct pvr_winsys_ops *ops = view->bo->ws->ops;
-      VkResult sync = VK_SUCCESS;
-      if (ops->buffer_cpu_sync)
-         sync = ops->buffer_cpu_sync(view->bo, false, !view->write, view->write);
-      VkResult result = ops->buffer_unmap(view->bo, false);
 #if defined(__aarch64__)
       if (view->write)
          __asm__ volatile("dsb ish" ::: "memory");
 #endif
+      VkResult sync = VK_SUCCESS;
+      if (ops->buffer_cpu_sync)
+         sync = ops->buffer_cpu_sync(view->bo, false, view->read, view->write);
+      VkResult result = ops->buffer_unmap(view->bo, false);
       view->bo = NULL;
       view->data = NULL;
       return sync != VK_SUCCESS ? sync : result;
@@ -11849,6 +11851,20 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
    pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
 
    if (!grid) {
+      struct pvr_volcanic_pipeline *prefix_pipe = NULL;
+      res = pvr_volcanic_get_tess_prefix_pipeline(cmd->device, &prefix_pipe);
+      if (res != VK_SUCCESS)
+         return res;
+
+      /* Pass 1.5: Deterministic submission-order prefix sum over patch_desc. */
+      pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                         prefix_pipe,
+                                         1U, 1U, 1U,
+                                         false, params_addr.addr);
+      if (cmd->status != VK_SUCCESS)
+         return cmd->status;
+      pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
+
       /* Pass 2: Fixed-function tessellation generator. */
       pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
                                          pipe->graphics.tess_gen_pipeline,

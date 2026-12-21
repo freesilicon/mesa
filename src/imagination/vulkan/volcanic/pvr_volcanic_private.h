@@ -1491,8 +1491,12 @@ struct pvr_volcanic_bo_cpu_view {
    uint64_t dev_addr;
    uint64_t size;
    void *data;
+   bool read;
    bool write;
 };
+
+void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
+                                const struct pvr_winsys_vma *vma);
 
 VkResult pvr_volcanic_bo_cpu_view_map(struct pvr_device *device,
                                       struct pvr_queue *queue_opt,
@@ -1886,6 +1890,9 @@ VkResult pvr_volcanic_build_gs_shaders(
 VkResult pvr_volcanic_get_tess_gen_pipeline(
    struct pvr_device *device,
    uint32_t tess_domain,
+   struct pvr_volcanic_pipeline **pipeline_out);
+VkResult pvr_volcanic_get_tess_prefix_pipeline(
+   struct pvr_device *device,
    struct pvr_volcanic_pipeline **pipeline_out);
 
 VkResult pvr_volcanic_build_tess_shaders(

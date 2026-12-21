@@ -3453,7 +3453,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
          }
       }
       assert(jobs == (levels[i] == 32 ? 10 : levels[i] == 16 ? 2 : 1));
-      assert(dispatches == draws * (count_only ? 1 : 2));
+      assert(dispatches == draws * (count_only ? 1 : levels[i] == 3 ? 3 : 2));
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       p_vkDestroyPipeline(device, variant, NULL);
       p_vkDestroyShaderModule(device, gstages[1].module, NULL);
