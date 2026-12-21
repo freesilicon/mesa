@@ -2315,6 +2315,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
    struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool defer_ext_wait,
+   bool *ext_wait_pending_out,
    bool *kicked_out)
 {
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
@@ -2644,15 +2646,21 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
    /* Wait only when this graphics sub-command writes an imported or exported
     * dma-buf/AHB so cross-process readers see completed pixels without
-    * serializing internal passes.
+    * serializing internal passes. When defer_ext_wait is set, coalesce all
+    * segment waits within one queue submit into a single final drain while
+    * keeping slot_fd attached for rt_slot_release ring-slot reuse safety.
     */
    VkResult ext_wait_res = VK_SUCCESS;
    if (sub_cmd->writes_external_bo && exp_res == VK_SUCCESS && slot_fd >= 0) {
-      ext_wait_res = pvr_volcanic_wait_sync_fd_complete(queue, slot_fd);
-      close(slot_fd);
-      slot_fd = -1;
-      if (ext_wait_res == VK_SUCCESS)
-         (void)vk_sync_signal(&device->vk, signal_sync_frag, 0);
+      if (defer_ext_wait && ext_wait_pending_out) {
+         *ext_wait_pending_out = true;
+      } else {
+         ext_wait_res = pvr_volcanic_wait_sync_fd_complete(queue, slot_fd);
+         close(slot_fd);
+         slot_fd = -1;
+         if (ext_wait_res == VK_SUCCESS)
+            (void)vk_sync_signal(&device->vk, signal_sync_frag, 0);
+      }
    }
 
    pvr_volcanic_rt_slot_release(rt_dataset,
@@ -3346,7 +3354,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
          if (result == VK_SUCCESS) {
             bool kicked = false;
             result =
-               pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub, &kicked);
+               pvr_volcanic_submit_graphics_sub_cmd(device, queue, sub, false, NULL, &kicked);
             if (kicked) {
                submitted = true;
                *accepted_out = true;
@@ -3787,6 +3795,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
       any_work_accepted = true;
    }
 
+   bool ext_wait_pending = false;
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
       struct pvr_volcanic_cmd_buffer *cmd_buffer =
          container_of(submit->command_buffers[i],
@@ -3823,6 +3832,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   result = pvr_volcanic_wait_queue_sync_complete(queue);
                   if (result != VK_SUCCESS)
                      goto out;
+                  ext_wait_pending = false;
                }
                util_dynarray_foreach (&sub_cmd->tess_resets,
                                       struct pvr_volcanic_tess_reset,
@@ -3841,13 +3851,11 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   any_work_accepted = true;
                   any_gpu_kick_submitted = true;
                   /* CDM copies need the same external completion guarantee as
-                   * PBE stores. Account for the accepted kick before waiting.
+                   * PBE stores. Defer draining across split segments and wait
+                   * once before transfer, signal semaphores/fences, or return.
                    */
-                  if (sub_cmd->writes_external_bo) {
-                     result = pvr_volcanic_wait_queue_sync_complete(queue);
-                     if (result != VK_SUCCESS)
-                        goto out;
-                  }
+                  if (sub_cmd->writes_external_bo)
+                     ext_wait_pending = true;
                }
             } else {
                if (non_empty && result == VK_ERROR_DEVICE_LOST) {
@@ -3878,6 +3886,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                           &any_work_accepted);
             if (result != VK_SUCCESS)
                goto out;
+            ext_wait_pending = false;
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_QUERY) {
             result = pvr_volcanic_execute_query_ops(device,
                                                     queue,
@@ -3917,6 +3926,8 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                result = pvr_volcanic_submit_graphics_sub_cmd(device,
                                                              queue,
                                                              sub_cmd,
+                                                             true,
+                                                             &ext_wait_pending,
                                                              &kicked);
                if (kicked) {
                   any_work_accepted = true;
@@ -3955,6 +3966,13 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
       }
       if (cmd_buffer->geom_wait_frag_pending)
          pvr_volcanic_clear_geom_wait_sync(device, queue);
+   }
+
+   if (ext_wait_pending && queue->volcanic_wait_sync) {
+      result = pvr_volcanic_wait_queue_sync_complete(queue);
+      if (result != VK_SUCCESS)
+         goto out;
+      ext_wait_pending = false;
    }
 
    if (any_gpu_kick_submitted && submit_batch) {

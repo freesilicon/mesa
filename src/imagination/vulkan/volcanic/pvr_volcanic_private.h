@@ -822,6 +822,11 @@ struct pvr_volcanic_sub_cmd {
    bool barrier_pending;
    bool has_compute_dispatch;
    bool copied_to_storage_image;
+   bool has_storage_image_write;
+   bool written_images_overflow;
+   uint8_t written_image_count;
+   uint64_t written_image_addrs[8];
+   uint64_t written_image_ends[8];
    bool cdm_terminated;
    struct util_dynarray transfer_ops;
    struct util_dynarray indirect_draws;

@@ -1377,13 +1377,69 @@ void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
       sub->writes_external_bo = true;
 }
 
+static void
+pvr_volcanic_sub_cmd_note_written_image(struct pvr_volcanic_sub_cmd *sub,
+                                        uint64_t start,
+                                        uint64_t end)
+{
+   if (!sub || sub->type != PVR_SUB_CMD_TYPE_COMPUTE)
+      return;
+   sub->has_storage_image_write = true;
+   if (sub->written_images_overflow || !start) {
+      sub->written_images_overflow = true;
+      return;
+   }
+   if (end <= start)
+      end = start + 1U;
+   for (uint8_t i = 0U; i < sub->written_image_count; i++) {
+      if (sub->written_image_addrs[i] == start) {
+         if (end > sub->written_image_ends[i])
+            sub->written_image_ends[i] = end;
+         return;
+      }
+   }
+   if (sub->written_image_count < ARRAY_SIZE(sub->written_image_addrs)) {
+      const uint8_t idx = sub->written_image_count++;
+      sub->written_image_addrs[idx] = start;
+      sub->written_image_ends[idx] = end;
+   } else {
+      sub->written_images_overflow = true;
+   }
+}
+
+static bool
+pvr_volcanic_sub_cmd_may_write_image(const struct pvr_volcanic_sub_cmd *sub,
+                                     const struct pvr_image *img)
+{
+   if (!sub->has_storage_image_write)
+      return false;
+   if (sub->written_images_overflow || !img || !img->dev_addr.addr)
+      return true;
+   const uint64_t b0 =
+      img->dev_addr.addr & (((UINT64_C(1) << 45) - 1U) | (UINT64_C(1) << 47));
+   const uint64_t b1 = b0 + (img->total_size ? img->total_size : 1U);
+   for (uint8_t i = 0U; i < sub->written_image_count; i++) {
+      const uint64_t a0 = sub->written_image_addrs[i];
+      const uint64_t a1 = sub->written_image_ends[i];
+      if (a0 < b1 && b0 < a1)
+         return true;
+   }
+   return false;
+}
+
 static void mark_image_copy_dst(struct pvr_volcanic_sub_cmd *sub,
                                 const struct pvr_image *image)
 {
    pvr_volcanic_mark_bo_write(sub, image->vma);
    if (sub && sub->type == PVR_SUB_CMD_TYPE_COMPUTE &&
-       (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT))
+       (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
       sub->copied_to_storage_image = true;
+      const uint64_t base =
+         image->dev_addr.addr &
+         (((UINT64_C(1) << 45) - 1U) | (UINT64_C(1) << 47));
+      pvr_volcanic_sub_cmd_note_written_image(
+         sub, base, base + (image->total_size ? image->total_size : 1U));
+   }
 }
 
 static void pvr_volcanic_sub_cmd_mark_external_write(
@@ -2891,18 +2947,27 @@ static bool compute_release_needs_split(const struct pvr_device *device,
    }
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      VK_FROM_HANDLE(pvr_image, image, b->image);
+      const VkPipelineStageFlags2 consumers =
+         VK_PIPELINE_STAGE_2_COPY_BIT |
+         (pvr_volcanic_sub_cmd_may_write_image(sub, image)
+             ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+             : 0ULL);
       if (compute_write_needs_split(b->srcStageMask, b->srcAccessMask,
                                     b->dstStageMask, b->dstAccessMask,
-                                    VK_PIPELINE_STAGE_2_COPY_BIT |
-                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT))
+                                    consumers))
          return true;
    }
    for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      const VkPipelineStageFlags2 consumers =
+         VK_PIPELINE_STAGE_2_COPY_BIT |
+         (sub->has_storage_image_write
+             ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+             : 0ULL);
       if (compute_write_needs_split(b->srcStageMask, b->srcAccessMask,
                                     b->dstStageMask, b->dstAccessMask,
-                                    VK_PIPELINE_STAGE_2_COPY_BIT |
-                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT))
+                                    consumers))
          return true;
    }
    return false;
@@ -3686,6 +3751,18 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
          sh_img[range.start + 2U] = set->tex_state_base_idx;
          if (range.count > 3U)
             sh_img[range.start + 3U] = 0U;
+         /* In-memory, UAB, and mutable descriptors can change after recording.
+          * Mark storage image writes fail-closed for CSF5 release splitting.
+          */
+         for (unsigned b = 0; b < set->layout->binding_count; ++b) {
+            const VkDescriptorType dtype = set->layout->bindings[b].type;
+            if (dtype == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                dtype == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+               sub_cmd->has_storage_image_write = true;
+               sub_cmd->written_images_overflow = true;
+               break;
+            }
+         }
       } else if (set->mapping && range.count && range.start + range.count <= sh_dwords) {
          pvr_volcanic_clear_shared_gap(sh_img, &initialized, range.start, range.count);
          memcpy(&sh_img[range.start],
@@ -3695,9 +3772,37 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
           * hardware tex/sampler state to the texture state heap and expose
           * storage-image pack metadata in shared registers.
           */
+         const bool dynamic_desc_set =
+            set->layout->has_update_after_bind ||
+            set->layout->has_mutable_descriptor;
          for (unsigned b = 0; b < set->layout->binding_count; ++b) {
             const struct pvr_descriptor_set_layout_binding *binding = &set->layout->bindings[b];
+            if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+               if (dynamic_desc_set || binding->offset == ~0U) {
+                  sub_cmd->has_storage_image_write = true;
+                  sub_cmd->written_images_overflow = true;
+               }
+            }
             for (unsigned e = 0; e < binding->descriptor_count; ++e) {
+               if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                   !dynamic_desc_set && binding->offset != ~0U) {
+                  const size_t src_off = binding->offset + (size_t)e * binding->stride;
+                  if (src_off + sizeof(struct pvr_image_descriptor) <=
+                      range.count * sizeof(uint32_t)) {
+                     struct pvr_image_descriptor desc;
+                     memcpy(&desc, (const uint8_t *)set->mapping + src_off,
+                            sizeof(desc));
+                     desc.words[1] -= desc.meta[PVR_VOLCANIC_STORAGE_MIP_OFFSET];
+                     const struct VOLCANIC_TEXSTATE_IMAGE_WORD1 w1 =
+                        pvr_csb_unpack(&desc.words[1], TEXSTATE_IMAGE_WORD1);
+                     const uint64_t addr =
+                        w1.texaddr.addr | ((uint64_t)w1.texaddr_top << 47);
+                     if (addr)
+                        pvr_volcanic_sub_cmd_note_written_image(sub_cmd, addr,
+                                                                addr + 1U);
+                  }
+               }
                if (!pvr_volcanic_upload_static_desc(cmd_buffer,
                                                     set,
                                                     binding,
@@ -3907,11 +4012,12 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    case PVR_VOLCANIC_CDM_FENCE_LEGACY:
       if (prior_dispatch && !sub_cmd->barrier_pending &&
           device->nop_program.consts &&
-          PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
-                                cdm_control_stream_format, 5U) < 5U) {
-         /* CSF4 without an intervening VkMemoryBarrier: no MCU cache flush is
-          * required between independent dispatches; stall the shared-register
-          * reload on prior USC waves directly via SD_TYPE_USC.
+          !sub_cmd->copy_to_copy_barrier &&
+          !(need_global_shmem && prior_global_shmem)) {
+         /* Without an intervening VkMemoryBarrier (or pending copy/global
+          * shmem dependency), stall the shared-register reload on prior USC
+          * waves directly via SD_TYPE_USC instead of emitting a standalone
+          * drain + PDS fence.
           */
          sd_type = VOLCANIC_CDMCTRL_SD_TYPE_USC;
          break;
