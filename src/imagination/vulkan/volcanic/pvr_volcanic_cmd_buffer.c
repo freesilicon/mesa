@@ -13140,7 +13140,6 @@ pvr_volcanic_record_tess_draw(struct pvr_volcanic_cmd_buffer *cmd,
                   offsetof(struct pvr_volcanic_tess_draw_cmd, hw_draw)),
                .draw_count = 1U,
             };
-            gfx_sub->geom_wait_frag = true;
             pvr_volcanic_emit_dce_draw_common(
                cmd, gfx_sub, !point_mode, NULL, 0U, 0U, 0U, &hw_ind);
             cmd->draw = saved;
@@ -13605,7 +13604,6 @@ pvr_volcanic_try_hw_indexed_indirect(struct pvr_volcanic_cmd_buffer *cmd,
       .has_count_buffer = has_count_buffer,
    };
    for (struct pvr_volcanic_sub_cmd *sub = first_sub; sub; sub = sub->next_view) {
-      sub->geom_wait_frag = true;
       pvr_volcanic_emit_dce_draw_common(cmd, sub, true, NULL, 0U, 0U, 0U, &hw_ind);
       if (cmd->status != VK_SUCCESS)
          break;

@@ -2384,11 +2384,30 @@ pvr_volcanic_encode_bgobjdepth(uint64_t isp_zlsctl, float depth)
    }
 }
 
+static bool
+pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(
+   const struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   if (sub_cmd->has_xfb_writes || sub_cmd->link.next == &cmd_buffer->sub_cmds)
+      return false;
+
+   const struct pvr_volcanic_sub_cmd *next =
+      list_entry(sub_cmd->link.next, struct pvr_volcanic_sub_cmd, link);
+   return next->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+          next->is_gs_pre_compute &&
+          !next->geom_wait_frag &&
+          !next->writes_external_bo &&
+          !next->writes_imported_bo &&
+          !pvr_csb_is_empty(&next->control_stream);
+}
+
 static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_device *device,
    struct pvr_queue *queue,
    struct pvr_volcanic_sub_cmd *sub_cmd,
    bool defer_ext_wait,
+   bool request_geom_sync,
    bool *ext_wait_pending_out,
    bool *imp_wait_pending_out,
    bool *kicked_out)
@@ -2408,6 +2427,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    }
 
    const bool need_geom_sync =
+      request_geom_sync ||
       !device->volcanic.elide_unused_geom_sync ||
       device->pdevice->ws->syncobj_type.import_opaque_fd != NULL;
    if (need_geom_sync) {
@@ -3506,6 +3526,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                                           queue,
                                                           sub,
                                                           true,
+                                                          false,
                                                           ext_wait_pending_out,
                                                           imp_wait_pending_out,
                                                           &kicked);
@@ -4164,10 +4185,14 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                        sub_cmd->color_clear_mask != 0U ||
                        sub_cmd->depth_clear || sub_cmd->stencil_clear) {
                bool kicked = false;
+               const bool request_geom_sync =
+                  pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(cmd_buffer,
+                                                                     sub_cmd);
                result = pvr_volcanic_submit_graphics_sub_cmd(device,
                                                              queue,
                                                              sub_cmd,
                                                              true,
+                                                             request_geom_sync,
                                                              &ext_wait_pending,
                                                              &imp_wait_pending,
                                                              &kicked);
