@@ -1113,6 +1113,28 @@ static void pvr_volcanic_push_set_reset(
    }
 }
 
+#define PVR_VOLCANIC_DEFERRED_CS_SCRATCH_CAP (64U * 1024U)
+
+static inline void
+pvr_volcanic_recycle_deferred_cs_mem(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                     struct util_dynarray *words)
+{
+   if (!words->data || !words->capacity) {
+      *words = UTIL_DYNARRAY_INIT;
+      return;
+   }
+   if (words->capacity <= PVR_VOLCANIC_DEFERRED_CS_SCRATCH_CAP &&
+       (!cmd_buffer->deferred_cs_scratch.data ||
+        words->capacity > cmd_buffer->deferred_cs_scratch.capacity)) {
+      util_dynarray_fini(&cmd_buffer->deferred_cs_scratch);
+      cmd_buffer->deferred_cs_scratch = *words;
+      cmd_buffer->deferred_cs_scratch.size = 0U;
+      *words = UTIL_DYNARRAY_INIT;
+      return;
+   }
+   util_dynarray_fini(words);
+}
+
 static void pvr_volcanic_cmd_buffer_reset_state_ex(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    bool release_resources)
@@ -1121,8 +1143,14 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
                              sub_cmd,
                              &cmd_buffer->sub_cmds,
                              link) {
-      if (sub_cmd->control_stream.stream_type != PVR_CMD_STREAM_TYPE_INVALID)
+      if (sub_cmd->control_stream.stream_type != PVR_CMD_STREAM_TYPE_INVALID) {
+         if (!release_resources &&
+             sub_cmd->control_stream.stream_type ==
+                PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED)
+            pvr_volcanic_recycle_deferred_cs_mem(
+               cmd_buffer, &sub_cmd->control_stream.deferred_cs_mem);
          pvr_csb_finish(&sub_cmd->control_stream);
+      }
       util_dynarray_foreach(&sub_cmd->transfer_ops, struct pvr_volcanic_transfer_op, op) {
          if (op->kind == PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER)
             vk_free(&cmd_buffer->vk.pool->alloc, op->update_data);
@@ -1147,6 +1175,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    }
 
    if (release_resources) {
+      util_dynarray_fini(&cmd_buffer->deferred_cs_scratch);
       list_for_each_entry_safe (struct pvr_volcanic_sub_cmd,
                                 sub_cmd,
                                 &cmd_buffer->free_sub_cmds,
@@ -1189,6 +1218,11 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       for (unsigned k = 0U; k < ARRAY_SIZE(upload_chunks); k++)
          *upload_chunks[k] = (struct pvr_volcanic_upload_chunk){ 0 };
    } else {
+      if (cmd_buffer->deferred_cs_scratch.capacity >
+          PVR_VOLCANIC_DEFERRED_CS_SCRATCH_CAP)
+         util_dynarray_fini(&cmd_buffer->deferred_cs_scratch);
+      else
+         cmd_buffer->deferred_cs_scratch.size = 0U;
       uint32_t recycled_count = 0U;
       list_for_each_entry_safe (struct pvr_bo, pvr_bo,
                                 &cmd_buffer->free_csb_bos, link) {
@@ -2050,7 +2084,7 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       const uint32_t qword_count = words->size / sizeof(uint64_t);
       sub_cmd->control_stream.start = stream_map;
       sub_cmd->control_stream.next = (uint8_t *)stream_map + words->size;
-      util_dynarray_fini(words);
+      pvr_volcanic_recycle_deferred_cs_mem(cmd_buffer, words);
       /* Each draw commits a viewport scissor and depth-bias/sample mask.
        * Clear-only passes do not bind these tables, so skip the uncached
        * allocation when draw_count == 0.
@@ -2059,6 +2093,7 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          const uint32_t sc_entries = MAX2(sub_cmd->scissor_emit_count, 1U);
          const size_t size =
             ALIGN_POT(MAX2((size_t)256, (size_t)sc_entries * 16), 128);
+         const size_t live_bytes = (size_t)sc_entries * 16U;
          pvr_dev_addr_t tables_addr = PVR_DEV_ADDR_INVALID;
          void *tables_map = pvr_volcanic_alloc_upload_aligned(
             cmd_buffer,
@@ -2069,7 +2104,12 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
             &tables_addr);
          if (!tables_map)
             return cmd_buffer->status;
-         memset(tables_map, 0, 2 * size);
+         if (live_bytes < size) {
+            memset(tables_map, 0, live_bytes);
+            memset((uint8_t *)tables_map + size, 0, live_bytes);
+         } else {
+            memset(tables_map, 0, 2 * size);
+         }
          sub_cmd->scissor_base = tables_addr;
          sub_cmd->dbias_base = PVR_DEV_ADDR_OFFSET(sub_cmd->scissor_base, size);
       } else {
@@ -2142,22 +2182,26 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
 {
    struct pvr_volcanic_sub_cmd *sub_cmd;
 
+   const size_t zero_bytes =
+      offsetof(struct pvr_volcanic_sub_cmd, eot_usc_words);
+
    if (!list_is_empty(&cmd_buffer->free_sub_cmds)) {
       sub_cmd = list_first_entry(&cmd_buffer->free_sub_cmds,
                                  struct pvr_volcanic_sub_cmd,
                                  link);
       list_del(&sub_cmd->link);
-      memset(sub_cmd, 0, sizeof(*sub_cmd));
+      memset(sub_cmd, 0, zero_bytes);
    } else {
-      sub_cmd = vk_zalloc(&cmd_buffer->vk.pool->alloc,
-                          sizeof(*sub_cmd),
-                          8,
-                          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      sub_cmd = vk_alloc(&cmd_buffer->vk.pool->alloc,
+                         sizeof(*sub_cmd),
+                         8,
+                         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!sub_cmd) {
          cmd_buffer->status =
             vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_HOST_MEMORY);
          return NULL;
       }
+      memset(sub_cmd, 0, zero_bytes);
    }
 
    sub_cmd->type = type;
@@ -2185,6 +2229,12 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
       pvr_csb_init(cmd_buffer->device,
                    PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED,
                    &sub_cmd->control_stream);
+      if (cmd_buffer->deferred_cs_scratch.data) {
+         sub_cmd->control_stream.deferred_cs_mem =
+            cmd_buffer->deferred_cs_scratch;
+         sub_cmd->control_stream.deferred_cs_mem.size = 0U;
+         cmd_buffer->deferred_cs_scratch = UTIL_DYNARRAY_INIT;
+      }
    }
 
    list_addtail(&sub_cmd->link, &cmd_buffer->sub_cmds);
@@ -2274,6 +2324,7 @@ VkResult PVR_PER_ARCH(AllocateCommandBuffers)(
       list_inithead(&cmd_buffer->suballoc_bo_list);
       list_inithead(&cmd_buffer->free_csb_bos);
       cmd_buffer->compute_pipeline_bos = UTIL_DYNARRAY_INIT;
+      cmd_buffer->deferred_cs_scratch = UTIL_DYNARRAY_INIT;
       pvr_volcanic_cmd_buffer_reset_state(cmd_buffer);
 
       pCommandBuffers[i] = pvr_volcanic_cmd_buffer_to_handle(cmd_buffer);
@@ -8537,8 +8588,10 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_winsys_heap *usc_heap = device->heaps.usc_heap;
 
    if (usc_heap) {
-      simple_mtx_lock(&device->volcanic.bgnd_load_cache_mtx);
-      const uint32_t count = device->volcanic.bgnd_load_cache_count;
+      const uint32_t count =
+         MIN2(__atomic_load_n(&device->volcanic.bgnd_load_cache_count,
+                              __ATOMIC_ACQUIRE),
+              PVR_VOLCANIC_BGND_LOAD_CACHE_SIZE);
       for (uint32_t i = 0U; i < count; i++) {
          const struct pvr_volcanic_bgnd_load_cache_entry *e =
             &device->volcanic.bgnd_load_cache[i];
@@ -8549,11 +8602,9 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
             memcpy(usc_words_out, e->usc_words,
                    e->usc_dwords * sizeof(uint32_t));
             memcpy(pds_blob_out, e->pds_blob, sizeof(e->pds_blob));
-            simple_mtx_unlock(&device->volcanic.bgnd_load_cache_mtx);
             return true;
          }
       }
-      simple_mtx_unlock(&device->volcanic.bgnd_load_cache_mtx);
    }
 
    const uint32_t dwords = pvr_volcanic_build_bgnd_load_usc(
@@ -8577,7 +8628,9 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                          bo->dev_addr, 6U, blob);
 
          simple_mtx_lock(&device->volcanic.bgnd_load_cache_mtx);
-         const uint32_t count = device->volcanic.bgnd_load_cache_count;
+         const uint32_t count =
+            __atomic_load_n(&device->volcanic.bgnd_load_cache_count,
+                            __ATOMIC_RELAXED);
          for (uint32_t i = 0U; i < count; i++) {
             const struct pvr_volcanic_bgnd_load_cache_entry *e =
                &device->volcanic.bgnd_load_cache[i];
@@ -8593,7 +8646,6 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          if (count < PVR_VOLCANIC_BGND_LOAD_CACHE_SIZE) {
             struct pvr_volcanic_bgnd_load_cache_entry *e =
                &device->volcanic.bgnd_load_cache[count];
-            e->valid = true;
             e->bytes = bytes;
             e->accum_fmt = (uint32_t)accum_fmt;
             e->accum_bytes = accum_bytes;
@@ -8603,7 +8655,10 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
             e->usc_dwords = dwords;
             memcpy(e->usc_words, usc_words_out, code_bytes);
             memcpy(e->pds_blob, blob, sizeof(blob));
-            device->volcanic.bgnd_load_cache_count = count + 1U;
+            e->valid = true;
+            __atomic_store_n(&device->volcanic.bgnd_load_cache_count,
+                             count + 1U,
+                             __ATOMIC_RELEASE);
             memcpy(pds_blob_out, blob, sizeof(blob));
             simple_mtx_unlock(&device->volcanic.bgnd_load_cache_mtx);
             return true;

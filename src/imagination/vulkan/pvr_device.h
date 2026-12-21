@@ -260,6 +260,7 @@ struct pvr_device {
          uint32_t usc_words[32];
          uint32_t pds_blob[9];
       } bgnd_load_cache[PVR_VOLCANIC_BGND_LOAD_CACHE_SIZE];
+      /* Append-only until device destroy; acquire/release published count. */
       uint32_t bgnd_load_cache_count;
 #define PVR_VOLCANIC_BGND_MRT_CACHE_SIZE 32U
 #define PVR_VOLCANIC_BGND_MRT_KEY_WORDS (4U + 3U * 8U)
