@@ -13,6 +13,8 @@
 
 #include "pvr_types.h"
 
+#define PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP 20U
+
 struct pvr_device;
 struct pvr_device_memory;
 struct pvr_image;

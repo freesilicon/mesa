@@ -1868,6 +1868,9 @@ void pvr_volcanic_finish_gpu_xfer(struct pvr_device *device, bool unquiesced)
    pvr_volcanic_destroy_internal_pipeline(
       device, device->volcanic.fbcdc_bgra8_i2b_pipe, unquiesced);
    device->volcanic.fbcdc_bgra8_i2b_pipe = VK_NULL_HANDLE;
+   pvr_volcanic_destroy_internal_pipeline(
+      device, device->volcanic.fbcdc_stencil_i2b_pipe, unquiesced);
+   device->volcanic.fbcdc_stencil_i2b_pipe = VK_NULL_HANDLE;
    if (device->volcanic.fbcdc_i2b_cs != VK_NULL_HANDLE) {
       vk_common_DestroyShaderModule(dev_h, device->volcanic.fbcdc_i2b_cs, NULL);
       device->volcanic.fbcdc_i2b_cs = VK_NULL_HANDLE;
@@ -2200,10 +2203,11 @@ static VkPipeline pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
       VK_DYNAMIC_STATE_VIEWPORT,
       VK_DYNAMIC_STATE_SCISSOR,
       VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+      VK_DYNAMIC_STATE_STENCIL_REFERENCE,
    };
    const VkPipelineDynamicStateCreateInfo dyn = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-      .dynamicStateCount = stencil ? 3U : 2U,
+      .dynamicStateCount = stencil ? 4U : 2U,
       .pDynamicStates = dyn_states,
    };
    const VkPipelineRasterizationStateCreateInfo rs = {
@@ -2741,6 +2745,7 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
       if (stencil) {
          cmd_buffer->draw.gfx_desc_sets[0] = &tmp_set;
+         vk_common_CmdSetStencilReference(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0xffU);
          for (uint32_t bit = 1; bit <= 0x80; bit <<= 1) {
             vk_common_CmdSetStencilWriteMask(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, bit);
             const VkPushConstantsInfoKHR bit_pc = {
@@ -4343,13 +4348,42 @@ static inline bool pvr_volcanic_fbcdc_is_depth_fmt(VkFormat fmt)
 {
    return fmt == VK_FORMAT_D32_SFLOAT ||
           fmt == VK_FORMAT_D16_UNORM ||
-          fmt == VK_FORMAT_X8_D24_UNORM_PACK32;
+          fmt == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+          fmt == VK_FORMAT_D24_UNORM_S8_UINT;
 }
 
-static inline bool pvr_volcanic_fbcdc_copy_mode(VkFormat fmt,
-                                                uint32_t *mode_out,
-                                                uint32_t *bpp_out)
+static inline bool pvr_volcanic_fbcdc_is_stencil_fmt(VkFormat fmt)
 {
+   return fmt == VK_FORMAT_D24_UNORM_S8_UINT ||
+          fmt == VK_FORMAT_S8_UINT;
+}
+
+static inline VkImageAspectFlags
+pvr_volcanic_fbcdc_valid_aspects(VkFormat fmt)
+{
+   if (fmt == VK_FORMAT_D24_UNORM_S8_UINT)
+      return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   if (fmt == VK_FORMAT_S8_UINT)
+      return VK_IMAGE_ASPECT_STENCIL_BIT;
+   if (pvr_volcanic_fbcdc_is_depth_fmt(fmt))
+      return VK_IMAGE_ASPECT_DEPTH_BIT;
+   return VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+static inline bool pvr_volcanic_fbcdc_copy_mode_for_aspect(VkFormat fmt,
+                                                           VkImageAspectFlags aspect,
+                                                           uint32_t *mode_out,
+                                                           uint32_t *bpp_out)
+{
+   if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
+      if (!pvr_volcanic_fbcdc_is_stencil_fmt(fmt))
+         return false;
+      if (mode_out)
+         *mode_out = 15U;
+      if (bpp_out)
+         *bpp_out = 1U;
+      return true;
+   }
    return pvr_volcanic_fbcdc_gpu_transfer_info(fmt, mode_out, bpp_out);
 }
 
@@ -4759,15 +4793,59 @@ static nir_shader *build_fbcdc_extra_b2i_fs(void)
    return b.shader;
 }
 
+static nir_shader *build_fbcdc_stencil_i2b_cs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "pvr_fbcdc_stencil_i2b");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_UINT),
+      "image");
+   tex->data.binding = 0;
+   tex->data.descriptor_set = 0;
+   nir_deref_instr *src = nir_build_deref_var(&b, tex);
+   nir_def *dst = i2b_load(&b, offsetof(struct fbcdc_i2b_constants, dst_va), 2);
+   nir_def *pitch =
+      i2b_load(&b, offsetof(struct fbcdc_i2b_constants, dst_row_pitch), 1);
+   nir_def *width =
+      i2b_load(&b, offsetof(struct fbcdc_i2b_constants, width), 1);
+   nir_def *height =
+      i2b_load(&b, offsetof(struct fbcdc_i2b_constants, height), 1);
+   nir_def *origin =
+      i2b_load(&b, offsetof(struct fbcdc_i2b_constants, src_x0), 2);
+   nir_def *xy = nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2);
+   nir_def *x = nir_channel(&b, xy, 0);
+   nir_def *y = nir_channel(&b, xy, 1);
+
+   nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, width), nir_ult(&b, y, height)));
+   nir_def *coord = nir_iadd(&b, origin, xy);
+   nir_def *val = nir_channel(
+      &b, nir_txf(&b, coord, .texture_deref = src, .lod = nir_imm_int(&b, 0)), 0);
+   nir_def *off = nir_iadd(&b, nir_imul(&b, y, pitch), x);
+   nir_def *addr = nir_build_addr_iadd(&b, dst, nir_address_format_2x32bit_global,
+                                       nir_var_mem_global, off);
+   nir_store_global_2x32(&b, nir_u2u8(&b, val), addr,
+                         .write_mask = 0x1, .align_mul = 1);
+   nir_pop_if(&b, NULL);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
 static bool pvr_volcanic_ensure_fbcdc_i2b(struct pvr_device *device,
                                           bool wide,
                                           bool extra,
-                                          bool bgra)
+                                          bool bgra,
+                                          bool stencil)
 {
-   VkPipeline *pipe = extra ? &device->volcanic.fbcdc_extra_i2b_pipe
-                      : (wide ? (bgra ? &device->volcanic.fbcdc_bgra8_i2b_pipe
-                                      : &device->volcanic.fbcdc_rgba8_i2b_pipe)
-                              : &device->volcanic.fbcdc_i2b_pipe);
+   VkPipeline *pipe = stencil ? &device->volcanic.fbcdc_stencil_i2b_pipe
+                      : (extra ? &device->volcanic.fbcdc_extra_i2b_pipe
+                               : (wide ? (bgra ? &device->volcanic.fbcdc_bgra8_i2b_pipe
+                                               : &device->volcanic.fbcdc_rgba8_i2b_pipe)
+                                       : &device->volcanic.fbcdc_i2b_pipe));
    simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
    if (*pipe != VK_NULL_HANDLE) {
       simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
@@ -4834,7 +4912,7 @@ static bool pvr_volcanic_ensure_fbcdc_i2b(struct pvr_device *device,
       .codeSize = sizeof(pvr_volcanic_fbcdc_i2b_cs_spv),
       .pCode = pvr_volcanic_fbcdc_i2b_cs_spv,
    };
-   if (!wide && !extra && !device->volcanic.fbcdc_i2b_cs &&
+   if (!wide && !extra && !stencil && !device->volcanic.fbcdc_i2b_cs &&
        vk_common_CreateShaderModule(
           dev_h, &smci, NULL, &device->volcanic.fbcdc_i2b_cs) != VK_SUCCESS) {
       simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
@@ -4843,16 +4921,17 @@ static bool pvr_volcanic_ensure_fbcdc_i2b(struct pvr_device *device,
 
    const VkPipelineShaderStageNirCreateInfoMESA stage = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
-      .nir = extra ? build_fbcdc_extra_i2b_cs()
-                   : (wide ? build_rgba8_i2b_cs(bgra) : NULL),
+      .nir = stencil ? build_fbcdc_stencil_i2b_cs()
+             : (extra ? build_fbcdc_extra_i2b_cs()
+                      : (wide ? build_rgba8_i2b_cs(bgra) : NULL)),
    };
    const VkComputePipelineCreateInfo cpci = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
       .stage = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .pNext = (wide || extra) ? &stage : NULL,
+         .pNext = (wide || extra || stencil) ? &stage : NULL,
          .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-         .module = (wide || extra) ? VK_NULL_HANDLE : device->volcanic.fbcdc_i2b_cs,
+         .module = (wide || extra || stencil) ? VK_NULL_HANDLE : device->volcanic.fbcdc_i2b_cs,
          .pName = "main",
       },
       .layout = device->volcanic.fbcdc_i2b_pl,
@@ -4896,7 +4975,8 @@ static nir_shader *build_fbcdc_depth_b2i_fs(VkFormat fmt)
                                           nir_var_mem_global, off);
       nir_def *u2 = load_u16_le(&b, addr);
       d_val = nir_channel(&b, nir_unpack_unorm_2x16(&b, u2), 0);
-   } else if (fmt == VK_FORMAT_X8_D24_UNORM_PACK32) {
+   } else if (fmt == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+              fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
       nir_def *aligned4 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1U), 0U);
       nir_def *off = nir_iadd(&b, nir_imul(&b, y, pitch), nir_ishl_imm(&b, x, 2));
       nir_def *addr = nir_build_addr_iadd(&b, src_va, nir_address_format_2x32bit_global,
@@ -4920,6 +5000,48 @@ static nir_shader *build_fbcdc_depth_b2i_fs(VkFormat fmt)
                                            glsl_float_type(), "depth");
    out->data.location = FRAG_RESULT_DEPTH;
    nir_store_var(&b, out, nir_load_var(&b, out_var), 1);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static nir_shader *build_fbcdc_stencil_b2i_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                                  "pvr_fbcdc_stencil_b2i");
+   /* Discard/demote needs the normal fragment ISP feedback lowering. */
+   b.shader->info.internal = false;
+   nir_def *src_va = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, 32), .range = 68);
+   nir_def *pitch = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 40), .range = 68);
+   nir_def *dst_x0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 44), .range = 68);
+   nir_def *dst_y0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 48), .range = 68);
+   nir_def *bit = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 52), .range = 68);
+   nir_def *width = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 60), .range = 68);
+   nir_def *height = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 64), .range = 68);
+
+   nir_def *frag = nir_f2u32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+   nir_def *fx = nir_channel(&b, frag, 0);
+   nir_def *fy = nir_channel(&b, frag, 1);
+   nir_def *x = nir_isub(&b, fx, dst_x0);
+   nir_def *y = nir_isub(&b, fy, dst_y0);
+
+   nir_def *in_x = nir_iand(&b, nir_uge(&b, fx, dst_x0), nir_ult(&b, x, width));
+   nir_def *in_y = nir_iand(&b, nir_uge(&b, fy, dst_y0), nir_ult(&b, y, height));
+   nir_variable *keep = nir_local_variable_create(b.impl, glsl_bool_type(), "keep");
+   nir_store_var(&b, keep, nir_imm_false(&b), 1);
+
+   nir_push_if(&b, nir_iand(&b, in_x, in_y));
+   nir_push_if(&b, nir_ieq_imm(&b, bit, 0U));
+   nir_store_var(&b, keep, nir_imm_true(&b), 1);
+   nir_push_else(&b, NULL);
+   nir_def *off = nir_iadd(&b, nir_imul(&b, y, pitch), x);
+   nir_def *addr = nir_build_addr_iadd(&b, src_va, nir_address_format_2x32bit_global,
+                                       nir_var_mem_global, off);
+   nir_def *s = nir_u2u32(&b, nir_load_global_2x32(&b, 1, 8, addr, .align_mul = 1));
+   nir_store_var(&b, keep, nir_ine_imm(&b, nir_iand(&b, s, bit), 0U), 1);
+   nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
+
+   nir_demote_if(&b, nir_inot(&b, nir_load_var(&b, keep)));
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
@@ -4948,10 +5070,42 @@ static nir_shader *build_fbcdc_d32_i2i_fs(void)
    return b.shader;
 }
 
+static nir_shader *build_fbcdc_stencil_i2i_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                                  "pvr_fbcdc_stencil_i2i");
+   /* Discard/demote needs the normal fragment ISP feedback lowering. */
+   b.shader->info.internal = false;
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_UINT),
+      "srcTex");
+   tex->data.binding = 0;
+   tex->data.descriptor_set = 0;
+   nir_def *off = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, 32), .range = 44);
+   nir_def *bit = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 40), .range = 44);
+   nir_def *frag = nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+   nir_def *coord = nir_iadd(&b, frag, off);
+
+   nir_variable *keep = nir_local_variable_create(b.impl, glsl_bool_type(), "keep");
+   nir_push_if(&b, nir_ieq_imm(&b, bit, 0U));
+   nir_store_var(&b, keep, nir_imm_true(&b), 1);
+   nir_push_else(&b, NULL);
+   nir_def *c = nir_txf(&b, coord, .texture_deref = nir_build_deref_var(&b, tex),
+                        .lod = nir_imm_int(&b, 0));
+   nir_store_var(&b, keep,
+                 nir_ine_imm(&b, nir_iand(&b, nir_channel(&b, c, 0), bit), 0U), 1);
+   nir_pop_if(&b, NULL);
+
+   nir_demote_if(&b, nir_inot(&b, nir_load_var(&b, keep)));
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
 static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
                                                           VkFormat dst_fmt,
                                                           bool extra,
-                                                          bool depth)
+                                                          VkImageAspectFlags aspect)
 {
    VkDevice dev_h = pvr_device_to_handle(device);
    simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
@@ -4978,9 +5132,12 @@ static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
       }
    }
 
-   nir_shader *fs_nir = depth ? build_fbcdc_depth_b2i_fs(dst_fmt)
-                              : (extra ? build_fbcdc_extra_b2i_fs()
-                                       : build_fbcdc_b2i_fs());
+   const bool depth = aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
+   const bool stencil = aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+   nir_shader *fs_nir = stencil ? build_fbcdc_stencil_b2i_fs()
+                        : (depth ? build_fbcdc_depth_b2i_fs(dst_fmt)
+                                 : (extra ? build_fbcdc_extra_b2i_fs()
+                                          : build_fbcdc_b2i_fs()));
    struct vk_shader_module mod = vk_shader_module_from_nir(fs_nir);
    VkPipeline pipe = pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
       device, dst_fmt, vk_shader_module_to_handle(&mod),
@@ -4992,7 +5149,7 @@ static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
       extra ? ARRAY_SIZE(device->volcanic.fbcdc_extra_b2i_pipes)
             : ARRAY_SIZE(device->volcanic.fbcdc_b2i_pipes),
       VK_SAMPLE_COUNT_1_BIT,
-      depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+      aspect,
       VK_RESOLVE_MODE_NONE);
    ralloc_free(fs_nir);
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
@@ -5001,7 +5158,7 @@ static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
 
 static VkPipeline pvr_volcanic_get_fbcdc_i2i_pipeline(struct pvr_device *device,
                                                           VkFormat dst_fmt,
-                                                          bool depth)
+                                                          VkImageAspectFlags aspect)
 {
    VkDevice dev_h = pvr_device_to_handle(device);
    simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
@@ -5030,13 +5187,15 @@ static VkPipeline pvr_volcanic_get_fbcdc_i2i_pipeline(struct pvr_device *device,
       }
    }
 
-   nir_shader *d32_nir = NULL;
-   struct vk_shader_module d32_mod;
+   const bool depth = aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
+   const bool stencil = aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+   nir_shader *ds_nir = NULL;
+   struct vk_shader_module ds_mod;
    VkShaderModule fs_mod = VK_NULL_HANDLE;
-   if (depth) {
-      d32_nir = build_fbcdc_d32_i2i_fs();
-      d32_mod = vk_shader_module_from_nir(d32_nir);
-      fs_mod = vk_shader_module_to_handle(&d32_mod);
+   if (stencil || depth) {
+      ds_nir = stencil ? build_fbcdc_stencil_i2i_fs() : build_fbcdc_d32_i2i_fs();
+      ds_mod = vk_shader_module_from_nir(ds_nir);
+      fs_mod = vk_shader_module_to_handle(&ds_mod);
    } else {
       if (device->volcanic.fbcdc_i2i_fs == VK_NULL_HANDLE) {
          const VkShaderModuleCreateInfo fs_ci = {
@@ -5058,9 +5217,9 @@ static VkPipeline pvr_volcanic_get_fbcdc_i2i_pipeline(struct pvr_device *device,
       device->volcanic.fbcdc_i2i_pl, device->volcanic.fbcdc_i2i_pipes,
       &device->volcanic.fbcdc_i2i_pipe_count,
       ARRAY_SIZE(device->volcanic.fbcdc_i2i_pipes), VK_SAMPLE_COUNT_1_BIT,
-      depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+      aspect,
       VK_RESOLVE_MODE_NONE);
-   ralloc_free(d32_nir);
+   ralloc_free(ds_nir);
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return pipe;
 }
@@ -5073,23 +5232,24 @@ static bool pvr_volcanic_fbcdc_validate_buf_copy(
    uint32_t *bpp_out,
    uint64_t *buf_row_pitch_out)
 {
-   const VkImageAspectFlags expected_aspect =
-      pvr_volcanic_fbcdc_is_depth_fmt(img->vk.format) ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                                      : VK_IMAGE_ASPECT_COLOR_BIT;
    if (!buf || !img || !buf->vma || !buf->vma->bo || !img->vma || !img->vma->bo ||
        buf->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
        img->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
        buf->vma->bo_offset > buf->vma->bo->size ||
        img->vk.image_type != VK_IMAGE_TYPE_2D ||
        img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
-       r->imageSubresource.aspectMask != expected_aspect ||
        r->imageSubresource.mipLevel >= img->vk.mip_levels ||
        r->imageExtent.depth != 1U || r->imageOffset.z != 0 ||
        r->imageOffset.x < 0 || r->imageOffset.y < 0)
       return false;
 
+   const VkImageAspectFlags aspect = r->imageSubresource.aspectMask;
+   const VkImageAspectFlags valid_aspects = pvr_volcanic_fbcdc_valid_aspects(img->vk.format);
+   if (!util_is_power_of_two_nonzero(aspect) || (aspect & ~valid_aspects) != 0U)
+      return false;
+
    uint32_t mode = 0U, bpp = 0U;
-   if (!pvr_volcanic_fbcdc_copy_mode(img->vk.format, &mode, &bpp))
+   if (!pvr_volcanic_fbcdc_copy_mode_for_aspect(img->vk.format, aspect, &mode, &bpp))
       return false;
 
    const uint32_t layers = bounded_count(
@@ -5148,7 +5308,8 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
 
    const uint64_t dst_va = buf->dev_addr.addr + r->bufferOffset;
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
-   const bool extra = mode >= 7U;
+   const bool stencil = mode == 15U;
+   const bool extra = mode >= 7U && !stencil;
    /* Only full groups: no bounds checks in the wide shader. All four
     * texels must fit a single aligned store, with a 32-bit byte offset.
     */
@@ -5158,10 +5319,13 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
       r->imageExtent.width % 32U == 0U && r->imageExtent.height % 8U == 0U &&
       buf_row_pitch * r->imageExtent.height <= UINT32_MAX &&
       PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 0U) == 5U &&
-      pvr_volcanic_ensure_fbcdc_i2b(device, true, false, bgra);
-   if (extra && !pvr_volcanic_ensure_fbcdc_i2b(device, false, true, false))
+      pvr_volcanic_ensure_fbcdc_i2b(device, true, false, bgra, false);
+   if (stencil && !pvr_volcanic_ensure_fbcdc_i2b(device, false, false, false, true))
       return false;
-   if (!extra && !wide && !pvr_volcanic_ensure_fbcdc_i2b(device, false, false, false))
+   if (extra && !pvr_volcanic_ensure_fbcdc_i2b(device, false, true, false, false))
+      return false;
+   if (!stencil && !extra && !wide &&
+       !pvr_volcanic_ensure_fbcdc_i2b(device, false, false, false, false))
       return false;
 
    VkDevice dev_h = pvr_device_to_handle(device);
@@ -5218,10 +5382,11 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
    cmd_buffer->compute_desc_sets[0] = &tmp_set;
    pvr_volcanic_dispatch_internal_compute(
       cmd_buffer,
-      extra ? device->volcanic.fbcdc_extra_i2b_pipe
-            : (wide ? (bgra ? device->volcanic.fbcdc_bgra8_i2b_pipe
-                            : device->volcanic.fbcdc_rgba8_i2b_pipe)
-                    : device->volcanic.fbcdc_i2b_pipe),
+      stencil ? device->volcanic.fbcdc_stencil_i2b_pipe
+              : (extra ? device->volcanic.fbcdc_extra_i2b_pipe
+                       : (wide ? (bgra ? device->volcanic.fbcdc_bgra8_i2b_pipe
+                                       : device->volcanic.fbcdc_rgba8_i2b_pipe)
+                               : device->volcanic.fbcdc_i2b_pipe)),
       device->volcanic.fbcdc_i2b_pl,
       &pc,
       sizeof(pc),
@@ -5245,10 +5410,13 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
    if (!pvr_volcanic_fbcdc_validate_buf_copy(buf, img, r, &mode, &bpp, &buf_row_pitch))
       return false;
 
-   const bool is_depth = pvr_volcanic_fbcdc_is_depth_fmt(img->vk.format);
+   const VkImageAspectFlags aspect = r->imageSubresource.aspectMask;
+   const bool is_depth = aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
+   const bool is_stencil = aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+   const bool is_ds = is_depth || is_stencil;
    const VkFormat view_fmt = pvr_volcanic_fbcdc_linear_view_format(img->vk.format);
    VkPipeline pipe =
-      pvr_volcanic_get_fbcdc_b2i_pipeline(device, view_fmt, mode >= 7U, is_depth);
+      pvr_volcanic_get_fbcdc_b2i_pipeline(device, view_fmt, mode >= 7U, aspect);
    if (pipe == VK_NULL_HANDLE)
       return false;
 
@@ -5263,7 +5431,7 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
       w == (int32_t)dst_ext.width && h == (int32_t)dst_ext.height;
 
    const uint64_t src_va = buf->dev_addr.addr + r->bufferOffset;
-   const struct {
+   struct {
       float dst_ndc[4];
       float src_uv[4];
       uint64_t src_va;
@@ -5298,7 +5466,7 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
       .viewType = VK_IMAGE_VIEW_TYPE_2D,
       .format = view_fmt,
       .subresourceRange = {
-         .aspectMask = r->imageSubresource.aspectMask,
+         .aspectMask = aspect,
          .baseMipLevel = r->imageSubresource.mipLevel,
          .levelCount = 1U,
          .baseArrayLayer = r->imageSubresource.baseArrayLayer,
@@ -5310,9 +5478,8 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
       return false;
 
    const struct pvr_volcanic_draw_state saved_draw = cmd_buffer->draw;
-   const struct vk_viewport_state saved_vp = cmd_buffer->vk.dynamic_graphics_state.vp;
-   uint8_t saved_dirty[sizeof(cmd_buffer->vk.dynamic_graphics_state.dirty)];
-   memcpy(saved_dirty, cmd_buffer->vk.dynamic_graphics_state.dirty, sizeof(saved_dirty));
+   const struct vk_dynamic_graphics_state saved_dyn =
+      cmd_buffer->vk.dynamic_graphics_state;
 
    VkCommandBuffer cb_h = pvr_volcanic_cmd_buffer_to_handle(cmd_buffer);
    const VkViewport vp = {
@@ -5330,41 +5497,75 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
    const VkRenderingAttachmentInfo att = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView = dst_iv,
-      .imageLayout = is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                              : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-      .loadOp = full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
-                           : VK_ATTACHMENT_LOAD_OP_LOAD,
+      .imageLayout = is_ds ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                           : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = (is_stencil && full_cover) ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                : (full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                              : VK_ATTACHMENT_LOAD_OP_LOAD),
       .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
    };
    const VkRenderingInfo ri = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .renderArea = { { 0, 0 }, { dst_ext.width, dst_ext.height } },
       .layerCount = 1U,
-      .colorAttachmentCount = is_depth ? 0U : 1U,
-      .pColorAttachments = is_depth ? NULL : &att,
+      .colorAttachmentCount = is_ds ? 0U : 1U,
+      .pColorAttachments = is_ds ? NULL : &att,
       .pDepthAttachment = is_depth ? &att : NULL,
+      .pStencilAttachment = is_stencil ? &att : NULL,
    };
 
    PVR_PER_ARCH(CmdBeginRendering)(cb_h, &ri);
    PVR_PER_ARCH(CmdBindPipeline)(cb_h, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
    vk_common_CmdSetViewport(cb_h, 0U, 1U, &vp);
    vk_common_CmdSetScissor(cb_h, 0U, 1U, &scissor);
-   const VkPushConstantsInfoKHR pci = {
-      .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
-      .layout = device->volcanic.fbcdc_b2i_pl,
-      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-      .offset = 0U,
-      .size = sizeof(pc),
-      .pValues = &pc,
-   };
-   PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
-   PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+   if (is_stencil) {
+      if (!full_cover) {
+         pc.mode = 0U;
+         vk_common_CmdSetStencilReference(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0U);
+         vk_common_CmdSetStencilWriteMask(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0xffU);
+         const VkPushConstantsInfoKHR clear_pci = {
+            .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+            .layout = device->volcanic.fbcdc_b2i_pl,
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            .offset = 0U,
+            .size = sizeof(pc),
+            .pValues = &pc,
+         };
+         PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &clear_pci);
+         PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+      }
+      vk_common_CmdSetStencilReference(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0xffU);
+      for (uint32_t bit = 1U; bit <= 0x80U; bit <<= 1) {
+         pc.mode = bit;
+         vk_common_CmdSetStencilWriteMask(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, bit);
+         const VkPushConstantsInfoKHR pci = {
+            .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+            .layout = device->volcanic.fbcdc_b2i_pl,
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            .offset = 0U,
+            .size = sizeof(pc),
+            .pValues = &pc,
+         };
+         PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
+         PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+      }
+   } else {
+      const VkPushConstantsInfoKHR pci = {
+         .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+         .layout = device->volcanic.fbcdc_b2i_pl,
+         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+         .offset = 0U,
+         .size = sizeof(pc),
+         .pValues = &pc,
+      };
+      PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
+      PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+   }
    PVR_PER_ARCH(CmdEndRendering)(cb_h);
 
    PVR_PER_ARCH(DestroyImageView)(dev_h, dst_iv, NULL);
    cmd_buffer->draw = saved_draw;
-   cmd_buffer->vk.dynamic_graphics_state.vp = saved_vp;
-   memcpy(cmd_buffer->vk.dynamic_graphics_state.dirty, saved_dirty, sizeof(saved_dirty));
+   cmd_buffer->vk.dynamic_graphics_state = saved_dyn;
    return true;
 }
 
@@ -5389,22 +5590,47 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
        r->dstSubresource.mipLevel >= dst_img->vk.mip_levels)
       return false;
 
-   const bool src_is_depth = pvr_volcanic_fbcdc_is_depth_fmt(src_img->vk.format);
-   const bool dst_is_depth = pvr_volcanic_fbcdc_is_depth_fmt(dst_img->vk.format);
-   const bool is_depth = src_is_depth && dst_is_depth;
-   const VkImageAspectFlags expected_aspect =
-      is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-   if (r->srcSubresource.aspectMask != expected_aspect ||
-       r->dstSubresource.aspectMask != expected_aspect)
+   const bool src_is_ds = pvr_volcanic_fbcdc_is_depth_fmt(src_img->vk.format) ||
+                          pvr_volcanic_fbcdc_is_stencil_fmt(src_img->vk.format);
+   const bool dst_is_ds = pvr_volcanic_fbcdc_is_depth_fmt(dst_img->vk.format) ||
+                          pvr_volcanic_fbcdc_is_stencil_fmt(dst_img->vk.format);
+   const VkImageAspectFlags src_aspect = r->srcSubresource.aspectMask;
+   const VkImageAspectFlags dst_aspect = r->dstSubresource.aspectMask;
+   if (src_aspect != dst_aspect ||
+       ((src_is_ds || dst_is_ds) && src_img->vk.format != dst_img->vk.format))
       return false;
 
-   uint32_t src_mode = 0U, src_bpp = 0U, dst_mode = 0U, dst_bpp = 0U;
-   if (!pvr_volcanic_fbcdc_copy_mode(src_img->vk.format, &src_mode, &src_bpp) ||
-       !pvr_volcanic_fbcdc_copy_mode(dst_img->vk.format, &dst_mode, &dst_bpp) ||
-       src_bpp != dst_bpp ||
-       ((src_is_depth || dst_is_depth) && src_img->vk.format != dst_img->vk.format) ||
-       !(src_mode == dst_mode || (src_mode <= 1U && dst_mode <= 1U)))
+   const VkImageAspectFlags valid_aspects =
+      pvr_volcanic_fbcdc_valid_aspects(src_img->vk.format);
+   if (src_aspect == 0U || (src_aspect & ~valid_aspects) != 0U)
       return false;
+
+   const bool combined_ds =
+      src_aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+   if (!combined_ds && !util_is_power_of_two_nonzero(src_aspect))
+      return false;
+
+   const bool is_depth = src_aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
+   const bool is_stencil = src_aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
+   const bool is_ds = is_depth || is_stencil || combined_ds;
+
+   uint32_t src_mode = 0U, src_bpp = 0U, dst_mode = 0U, dst_bpp = 0U;
+   if (combined_ds) {
+      if (!pvr_volcanic_fbcdc_copy_mode_for_aspect(src_img->vk.format,
+                                                   VK_IMAGE_ASPECT_DEPTH_BIT,
+                                                   &src_mode, &src_bpp) ||
+          !pvr_volcanic_fbcdc_copy_mode_for_aspect(dst_img->vk.format,
+                                                   VK_IMAGE_ASPECT_DEPTH_BIT,
+                                                   &dst_mode, &dst_bpp))
+         return false;
+   } else if (!pvr_volcanic_fbcdc_copy_mode_for_aspect(src_img->vk.format,
+                                                       src_aspect, &src_mode, &src_bpp) ||
+              !pvr_volcanic_fbcdc_copy_mode_for_aspect(dst_img->vk.format,
+                                                       dst_aspect, &dst_mode, &dst_bpp) ||
+              src_bpp != dst_bpp ||
+              !(src_mode == dst_mode || (src_mode <= 1U && dst_mode <= 1U))) {
+      return false;
+   }
 
    const uint32_t src_layers = bounded_count(
       r->srcSubresource.baseArrayLayer, r->srcSubresource.layerCount,
@@ -5436,8 +5662,25 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
    struct pvr_device *device = cmd_buffer->device;
    const VkFormat src_view_fmt = pvr_volcanic_fbcdc_linear_view_format(src_img->vk.format);
    const VkFormat dst_view_fmt = pvr_volcanic_fbcdc_linear_view_format(dst_img->vk.format);
+
+   if (combined_ds) {
+      if (pvr_volcanic_get_fbcdc_i2i_pipeline(device, dst_view_fmt,
+                                              VK_IMAGE_ASPECT_DEPTH_BIT) == VK_NULL_HANDLE ||
+          pvr_volcanic_get_fbcdc_i2i_pipeline(device, dst_view_fmt,
+                                              VK_IMAGE_ASPECT_STENCIL_BIT) == VK_NULL_HANDLE)
+         return false;
+      VkImageCopy2 sub = *r;
+      sub.srcSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+      sub.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (!pvr_volcanic_try_gpu_fbcdc_i2i(cmd_buffer, src_img, dst_img, &sub))
+         return false;
+      sub.srcSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+      sub.dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+      return pvr_volcanic_try_gpu_fbcdc_i2i(cmd_buffer, src_img, dst_img, &sub);
+   }
+
    VkPipeline pipe =
-      pvr_volcanic_get_fbcdc_i2i_pipeline(device, dst_view_fmt, is_depth);
+      pvr_volcanic_get_fbcdc_i2i_pipeline(device, dst_view_fmt, src_aspect);
    if (pipe == VK_NULL_HANDLE)
       return false;
 
@@ -5447,7 +5690,7 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
       dx0 == 0 && dy0 == 0 &&
       w == dst_ext.width && h == dst_ext.height;
 
-   const struct {
+   struct {
       float dst_ndc[4];
       float src_uv[4];
       int32_t off_x;
@@ -5466,9 +5709,8 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
    };
 
    const struct pvr_volcanic_draw_state saved_draw = cmd_buffer->draw;
-   const struct vk_viewport_state saved_vp = cmd_buffer->vk.dynamic_graphics_state.vp;
-   uint8_t saved_dirty[sizeof(cmd_buffer->vk.dynamic_graphics_state.dirty)];
-   memcpy(saved_dirty, cmd_buffer->vk.dynamic_graphics_state.dirty, sizeof(saved_dirty));
+   const struct vk_dynamic_graphics_state saved_dyn =
+      cmd_buffer->vk.dynamic_graphics_state;
 
    VkDevice dev_h = pvr_device_to_handle(device);
    VkCommandBuffer cb_h = pvr_volcanic_cmd_buffer_to_handle(cmd_buffer);
@@ -5495,7 +5737,7 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
          .viewType = VK_IMAGE_VIEW_TYPE_2D,
          .format = src_view_fmt,
          .subresourceRange = {
-            .aspectMask = expected_aspect,
+            .aspectMask = src_aspect,
             .baseMipLevel = r->srcSubresource.mipLevel,
             .levelCount = 1U,
             .baseArrayLayer = r->srcSubresource.baseArrayLayer + l,
@@ -5508,7 +5750,7 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
          .viewType = VK_IMAGE_VIEW_TYPE_2D,
          .format = dst_view_fmt,
          .subresourceRange = {
-            .aspectMask = expected_aspect,
+            .aspectMask = dst_aspect,
             .baseMipLevel = r->dstSubresource.mipLevel,
             .levelCount = 1U,
             .baseArrayLayer = r->dstSubresource.baseArrayLayer + l,
@@ -5523,8 +5765,7 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
          if (dst_iv != VK_NULL_HANDLE)
             PVR_PER_ARCH(DestroyImageView)(dev_h, dst_iv, NULL);
          cmd_buffer->draw = saved_draw;
-         cmd_buffer->vk.dynamic_graphics_state.vp = saved_vp;
-         memcpy(cmd_buffer->vk.dynamic_graphics_state.dirty, saved_dirty, sizeof(saved_dirty));
+         cmd_buffer->vk.dynamic_graphics_state = saved_dyn;
          return false;
       }
 
@@ -5551,36 +5792,71 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
       const VkRenderingAttachmentInfo att = {
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
          .imageView = dst_iv,
-         .imageLayout = is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                                 : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-         .loadOp = full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
-                              : VK_ATTACHMENT_LOAD_OP_LOAD,
+         .imageLayout = is_ds ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                              : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = (is_stencil && full_cover) ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                   : (full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                                 : VK_ATTACHMENT_LOAD_OP_LOAD),
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
       };
       const VkRenderingInfo ri = {
          .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
          .renderArea = { { 0, 0 }, { dst_ext.width, dst_ext.height } },
          .layerCount = 1U,
-         .colorAttachmentCount = is_depth ? 0U : 1U,
-         .pColorAttachments = is_depth ? NULL : &att,
+         .colorAttachmentCount = is_ds ? 0U : 1U,
+         .pColorAttachments = is_ds ? NULL : &att,
          .pDepthAttachment = is_depth ? &att : NULL,
+         .pStencilAttachment = is_stencil ? &att : NULL,
       };
 
       PVR_PER_ARCH(CmdBeginRendering)(cb_h, &ri);
       PVR_PER_ARCH(CmdBindPipeline)(cb_h, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
       vk_common_CmdSetViewport(cb_h, 0U, 1U, &vp);
       vk_common_CmdSetScissor(cb_h, 0U, 1U, &scissor);
-      const VkPushConstantsInfoKHR pci = {
-         .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
-         .layout = device->volcanic.fbcdc_i2i_pl,
-         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-         .offset = 0U,
-         .size = sizeof(pc),
-         .pValues = &pc,
-      };
-      PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
       cmd_buffer->draw.gfx_desc_sets[0] = &tmp_set;
-      PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+      if (is_stencil) {
+         if (!full_cover) {
+            pc.swiz_mode = 0U;
+            vk_common_CmdSetStencilReference(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0U);
+            vk_common_CmdSetStencilWriteMask(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0xffU);
+            const VkPushConstantsInfoKHR clear_pci = {
+               .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+               .layout = device->volcanic.fbcdc_i2i_pl,
+               .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+               .offset = 0U,
+               .size = sizeof(pc),
+               .pValues = &pc,
+            };
+            PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &clear_pci);
+            PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+         }
+         vk_common_CmdSetStencilReference(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0xffU);
+         for (uint32_t bit = 1U; bit <= 0x80U; bit <<= 1) {
+            pc.swiz_mode = bit;
+            vk_common_CmdSetStencilWriteMask(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, bit);
+            const VkPushConstantsInfoKHR pci = {
+               .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+               .layout = device->volcanic.fbcdc_i2i_pl,
+               .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+               .offset = 0U,
+               .size = sizeof(pc),
+               .pValues = &pc,
+            };
+            PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
+            PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+         }
+      } else {
+         const VkPushConstantsInfoKHR pci = {
+            .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+            .layout = device->volcanic.fbcdc_i2i_pl,
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            .offset = 0U,
+            .size = sizeof(pc),
+            .pValues = &pc,
+         };
+         PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
+         PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+      }
       PVR_PER_ARCH(CmdEndRendering)(cb_h);
 
       PVR_PER_ARCH(DestroyImageView)(dev_h, src_iv, NULL);
@@ -5588,7 +5864,6 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
    }
 
    cmd_buffer->draw = saved_draw;
-   cmd_buffer->vk.dynamic_graphics_state.vp = saved_vp;
-   memcpy(cmd_buffer->vk.dynamic_graphics_state.dirty, saved_dirty, sizeof(saved_dirty));
+   cmd_buffer->vk.dynamic_graphics_state = saved_dyn;
    return true;
 }

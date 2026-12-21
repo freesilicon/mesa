@@ -239,7 +239,9 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    const bool allow_gpu_xfer =
       (!is_ds || image->vk.format == VK_FORMAT_D32_SFLOAT ||
        image->vk.format == VK_FORMAT_D16_UNORM ||
-       image->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32) &&
+       image->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+       image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+       image->vk.format == VK_FORMAT_S8_UINT) &&
       !device->volcanic.cpu_transfer &&
       pvr_volcanic_fbcdc_supports_gpu_transfer(image->vk.format);
 
