@@ -18376,6 +18376,10 @@ static struct {
    bool spy_sync_type_init;
    const struct vk_sync_type *orig_sync_type;
    struct vk_sync_type spy_sync_type;
+   VkResult (*orig_null_job_submit)(struct pvr_winsys *ws,
+                                    struct vk_sync_wait *waits,
+                                    uint32_t wait_count,
+                                    struct vk_sync_signal *signal_sync);
    VkResult (*orig_render_submit)(
       const struct pvr_winsys_render_ctx *ctx,
       const struct pvr_winsys_render_submit_info *submit_info,
@@ -18387,10 +18391,6 @@ static struct {
       const struct pvr_winsys_compute_submit_info *submit_info,
       const struct pvr_device_info *dev_info,
       struct vk_sync *signal_sync);
-   VkResult (*orig_null_job_submit)(struct pvr_winsys *ws,
-                                    struct vk_sync_wait *waits,
-                                    uint32_t wait_count,
-                                    struct vk_sync_signal *signal_sync);
 } g_exp_drain_spy;
 
 static void
@@ -21687,6 +21687,7 @@ static struct {
    struct vk_sync_type spy_sync_type;
    bool spy_sync_type_init;
    uint32_t frag_export_calls;
+   uint32_t export_timeline_frag_calls;
    uint32_t wait_calls;
    uint32_t zero_wait_calls;
    bool force_timeout;
@@ -21708,6 +21709,10 @@ static struct {
    bool hold_next_render_submit;
    bool render_submit_held;
    bool release_held_render_submit;
+   VkResult (*orig_null_job_submit)(struct pvr_winsys *ws,
+                                    struct vk_sync_wait *waits,
+                                    uint32_t wait_count,
+                                    struct vk_sync_signal *signal_sync);
    VkResult (*orig_render_submit)(
       const struct pvr_winsys_render_ctx *ctx,
       const struct pvr_winsys_render_submit_info *submit_info,
@@ -21715,6 +21720,22 @@ static struct {
       struct vk_sync *signal_sync_geom,
       struct vk_sync *signal_sync_frag);
 } g_rt_seq_spy;
+
+static VkResult
+spy_rt_seq_export_timeline_frag(const struct pvr_winsys_render_ctx *ctx,
+                                struct vk_sync *signal_sync_frag)
+{
+   g_rt_seq_spy.export_timeline_frag_calls++;
+   if (signal_sync_frag && g_rt_seq_spy.orig_null_job_submit) {
+      struct vk_sync_signal sig = {
+         .sync = signal_sync_frag,
+         .stage_mask = ~(VkPipelineStageFlags2)0,
+         .signal_value = 0ULL,
+      };
+      return g_rt_seq_spy.orig_null_job_submit(ctx->ws, NULL, 0U, &sig);
+   }
+   return VK_SUCCESS;
+}
 
 static bool
 rt_seq_is_tracked_frag_sync(struct vk_sync *sync)
@@ -21987,6 +22008,7 @@ run_rt_slot_seq_tracking_child(void)
    assert(pthread_mutex_init(&g_rt_seq_spy.hold_mtx, NULL) == 0);
    assert(pthread_cond_init(&g_rt_seq_spy.hold_cnd, NULL) == 0);
    assert(pipe(g_rt_seq_spy.pending_pipe) == 0);
+   g_rt_seq_spy.orig_null_job_submit = orig_ops->null_job_submit;
    g_rt_seq_spy.orig_render_submit = orig_ops->render_submit;
    spy_ops.render_submit = spy_rt_seq_render_submit;
    pvr_dev->ws->ops = &spy_ops;
@@ -22532,6 +22554,108 @@ run_rt_slot_seq_tracking_child(void)
       }
       g_rt_seq_spy.track_frag_syncs = false;
       assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) == 0);
+
+      /* 6. True cross-submit signal_sync_frag == NULL elision via
+       *    pvr_winsys_render_ctx->export_timeline_frag:
+       *    - Distinct-size unfenced pure-graphics vkQueueSubmit() calls elide
+       *      signal_sync_frag right across submit boundaries.
+       *    - vkQueueWaitIdle() and 0-CB fenced submits invoke
+       *      export_timeline_frag exactly once when wait_sync_seq < submit_seq,
+       *      and skip it when already fenced.
+       */
+      {
+         struct pvr_volcanic_render_ctx *rctx =
+            (struct pvr_volcanic_render_ctx *)pvr_q0->gfx_ctx;
+         VkResult (*orig_export_tl)(const struct pvr_winsys_render_ctx *,
+                                    struct vk_sync *) =
+            rctx->ws_ctx->export_timeline_frag;
+         rctx->ws_ctx->export_timeline_frag = spy_rt_seq_export_timeline_frag;
+
+         rt_seq_clear_inflight_batches(pvr_q0);
+         assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
+
+         for (uint32_t i = 0U; i < 8U; i++) {
+            assert(p_vkResetCommandBuffer(xcb[i], 0U) == VK_SUCCESS);
+            assert(p_vkBeginCommandBuffer(xcb[i], &bi) == VK_SUCCESS);
+            const VkRenderingAttachmentInfo att_x = {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = views[i],
+               .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            };
+            const VkRenderingInfo ri_x = {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+               .renderArea = { { 0, 0 }, { 16U + i * 4U, 16U } },
+               .layerCount = 1U,
+               .colorAttachmentCount = 1U,
+               .pColorAttachments = &att_x,
+            };
+            p_vkCmdBeginRendering(xcb[i], &ri_x);
+            p_vkCmdEndRendering(xcb[i]);
+            assert(p_vkEndCommandBuffer(xcb[i]) == VK_SUCCESS);
+         }
+
+         g_rt_seq_spy.record_render_submit = true;
+         g_rt_seq_spy.render_submit_count = 0U;
+         g_rt_seq_spy.render_submit_frag_sig_null = 0U;
+         g_rt_seq_spy.render_submit_frag_sig_null_mask = 0U;
+         g_rt_seq_spy.track_frag_syncs = true;
+         g_rt_seq_spy.frag_export_calls = 0U;
+         g_rt_seq_spy.export_timeline_frag_calls = 0U;
+         g_rt_seq_spy.force_timeout = true;
+         pvr_q0->volcanic_wait_sync_is_frag_only = true;
+         for (uint32_t i = 0U; i < 7U; i++) {
+            assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U,
+               .pCommandBuffers = &xcb[i],
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+         }
+         assert(g_rt_seq_spy.render_submit_count == 7U);
+         assert(g_rt_seq_spy.render_submit_frag_sig_null == 7U);
+         assert(g_rt_seq_spy.frag_export_calls == 0U);
+         assert(g_rt_seq_spy.export_timeline_frag_calls == 0U);
+         assert(pvr_q0->volcanic_wait_sync_seq < pvr_q0->volcanic_submit_seq);
+         assert(pvr_dev->vk.check_status(&pvr_dev->vk) == VK_SUCCESS);
+
+         g_rt_seq_spy.force_timeout = false;
+         assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
+         assert(g_rt_seq_spy.export_timeline_frag_calls == 1U);
+         assert(pvr_q0->volcanic_completed_seq >= pvr_q0->volcanic_submit_seq);
+
+         /* Second QueueWaitIdle when already fenced must not flush again. */
+         assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
+         assert(g_rt_seq_spy.export_timeline_frag_calls == 1U);
+
+         /* Unfenced gfx submit followed by 0-CB fenced submit flushes once. */
+         g_rt_seq_spy.render_submit_count = 0U;
+         g_rt_seq_spy.render_submit_frag_sig_null = 0U;
+         g_rt_seq_spy.force_timeout = true;
+         assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U,
+            .pCommandBuffers = &xcb[7],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_rt_seq_spy.render_submit_count == 1U);
+         assert(g_rt_seq_spy.render_submit_frag_sig_null == 1U);
+         assert(pvr_q0->volcanic_wait_sync_seq < pvr_q0->volcanic_submit_seq);
+
+         g_rt_seq_spy.force_timeout = false;
+         VkFence fl_fence = VK_NULL_HANDLE;
+         assert(p_vkCreateFence(device, &(VkFenceCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+         }, NULL, &fl_fence) == VK_SUCCESS);
+         assert(p_vkQueueSubmit(q0, 0U, NULL, fl_fence) == VK_SUCCESS);
+         assert(g_rt_seq_spy.export_timeline_frag_calls == 2U);
+         assert(p_vkWaitForFences(device, 1U, &fl_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+         p_vkDestroyFence(device, fl_fence, NULL);
+
+         g_rt_seq_spy.track_frag_syncs = false;
+         g_rt_seq_spy.record_render_submit = false;
+         rctx->ws_ctx->export_timeline_frag = orig_export_tl;
+         assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) == 0);
+      }
 
       g_rt_seq_spy.record_render_submit = false;
       pvr_dev->ws->features.volcanic_direct_kmd_info = orig_direct_kmd;
