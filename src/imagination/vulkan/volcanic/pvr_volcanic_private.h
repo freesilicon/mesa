@@ -1082,6 +1082,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t sls_stride;
    bool disable_pixel_merging;
    bool geom_wait_frag;
+   bool is_gs_pre_compute;
    uint32_t clear_value_count;
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t isp_ctl;

@@ -3272,6 +3272,52 @@ count_bcn_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
    return g_orig_bcn_compute_submit(ctx, submit_info, dev_info, signal_sync);
 }
 
+struct gs_pre_wait_spy {
+   const struct pvr_winsys_ops *orig_ops;
+   struct pvr_winsys_ops spy_ops;
+   uint32_t compute_calls;
+   struct vk_sync *last_compute_wait;
+   struct vk_sync *last_compute_signal;
+   uint32_t null_calls;
+   uint32_t last_null_wait_count;
+   struct vk_sync *last_null_waits[2];
+   struct vk_sync *last_null_signal;
+   bool fail_next_null;
+};
+static struct gs_pre_wait_spy g_gs_pre_wait_spy;
+
+static VkResult
+spy_gs_pre_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
+                          const struct pvr_winsys_compute_submit_info *submit_info,
+                          const struct pvr_device_info *dev_info,
+                          struct vk_sync *signal_sync)
+{
+   g_gs_pre_wait_spy.compute_calls++;
+   g_gs_pre_wait_spy.last_compute_wait = submit_info->wait;
+   g_gs_pre_wait_spy.last_compute_signal = signal_sync;
+   return g_gs_pre_wait_spy.orig_ops->compute_submit(
+      ctx, submit_info, dev_info, signal_sync);
+}
+
+static VkResult
+spy_gs_pre_null_job_submit(struct pvr_winsys *ws,
+                           struct vk_sync_wait *waits,
+                           uint32_t wait_count,
+                           struct vk_sync_signal *signal_sync)
+{
+   g_gs_pre_wait_spy.null_calls++;
+   g_gs_pre_wait_spy.last_null_wait_count = wait_count;
+   for (uint32_t i = 0U; i < 2U; i++)
+      g_gs_pre_wait_spy.last_null_waits[i] = (i < wait_count) ? waits[i].sync : NULL;
+   g_gs_pre_wait_spy.last_null_signal = signal_sync ? signal_sync->sync : NULL;
+   if (g_gs_pre_wait_spy.fail_next_null) {
+      g_gs_pre_wait_spy.fail_next_null = false;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   return g_gs_pre_wait_spy.orig_ops->null_job_submit(
+      ws, waits, wait_count, signal_sync);
+}
+
 static uint32_t
 twiddle_2d_index(uint32_t x, uint32_t y, uint32_t tw_w, uint32_t tw_h)
 {
@@ -6559,6 +6605,145 @@ static void check_async_gpu_transfer_and_pipelining(
    assert(p_vkQueueSubmit(queue, 1, &plain_gfx, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(pvr_q->volcanic_geom_wait_sync != NULL);
    assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   /* Safe gs_pre_compute_sub_cmd Pass 1 overlap with prior GFX fragment:
+    * - Independent gs_pre_compute waits on volcanic_geom_wait_sync, merges
+    *   (prior_frag, cdm) into volcanic_wait_sync, and preserves geom_wait_sync.
+    * - Hazard-flagged gs_pre_compute (geom_wait_frag=true) waits on frag and
+    *   clears geom_wait_sync.
+    * - Regular compute (is_gs_pre_compute=false) waits on frag and clears
+    *   geom_wait_sync.
+    * - Merge failure drains prior frag and clears geom_wait_sync fail-closed.
+    * - Mid-RP barrier targeting TESS_CONTROL_SHADER marks attached gs_sub.
+    */
+   {
+      struct pvr_volcanic_sub_cmd *comp_sub =
+         list_first_entry(&drv_gpu_cb->sub_cmds,
+                          struct pvr_volcanic_sub_cmd,
+                          link);
+      assert(comp_sub->type == PVR_SUB_CMD_TYPE_COMPUTE);
+      const bool saved_is_gs = comp_sub->is_gs_pre_compute;
+      const bool saved_gwf = comp_sub->geom_wait_frag;
+      const bool saved_ext = comp_sub->writes_external_bo;
+      const bool saved_imp = comp_sub->writes_imported_bo;
+
+      memset(&g_gs_pre_wait_spy, 0, sizeof(g_gs_pre_wait_spy));
+      g_gs_pre_wait_spy.orig_ops = pvr_q->device->ws->ops;
+      g_gs_pre_wait_spy.spy_ops = *pvr_q->device->ws->ops;
+      g_gs_pre_wait_spy.spy_ops.compute_submit = spy_gs_pre_compute_submit;
+      g_gs_pre_wait_spy.spy_ops.null_job_submit = spy_gs_pre_null_job_submit;
+      pvr_q->device->ws->ops = &g_gs_pre_wait_spy.spy_ops;
+
+      /* Case 1: independent gs_pre_compute overlaps prior frag. */
+      assert(p_vkQueueSubmit(queue, 1, &plain_gfx, VK_NULL_HANDLE) == VK_SUCCESS);
+      struct vk_sync *old_geom = pvr_q->volcanic_geom_wait_sync;
+      struct vk_sync *old_frag = pvr_q->volcanic_wait_sync;
+      assert(old_geom != NULL && old_frag != NULL && old_geom != old_frag);
+      assert(pvr_q->volcanic_wait_sync_is_frag_only);
+      comp_sub->is_gs_pre_compute = true;
+      comp_sub->geom_wait_frag = false;
+      comp_sub->writes_external_bo = false;
+      comp_sub->writes_imported_bo = false;
+      g_gs_pre_wait_spy.compute_calls = 0U;
+      g_gs_pre_wait_spy.null_calls = 0U;
+      assert(p_vkQueueSubmit(queue, 1, &gpu_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_gs_pre_wait_spy.compute_calls == 1U);
+      assert(g_gs_pre_wait_spy.last_compute_wait == old_geom);
+      assert(g_gs_pre_wait_spy.null_calls == 1U);
+      assert(g_gs_pre_wait_spy.last_null_wait_count == 2U);
+      assert(g_gs_pre_wait_spy.last_null_waits[0] == old_frag);
+      assert(g_gs_pre_wait_spy.last_null_waits[1] == g_gs_pre_wait_spy.last_compute_signal);
+      assert(pvr_q->volcanic_geom_wait_sync == g_gs_pre_wait_spy.last_compute_signal);
+      assert(pvr_q->volcanic_wait_sync == g_gs_pre_wait_spy.last_null_signal);
+      assert(pvr_q->volcanic_wait_sync != old_frag &&
+             pvr_q->volcanic_wait_sync != g_gs_pre_wait_spy.last_compute_signal);
+      assert(pvr_q->volcanic_wait_sync_is_frag_only);
+
+      /* Case 2: hazard-flagged gs_pre_compute waits on prior frag. */
+      assert(p_vkQueueSubmit(queue, 1, &plain_gfx, VK_NULL_HANDLE) == VK_SUCCESS);
+      old_frag = pvr_q->volcanic_wait_sync;
+      assert(pvr_q->volcanic_geom_wait_sync != NULL);
+      comp_sub->is_gs_pre_compute = true;
+      comp_sub->geom_wait_frag = true;
+      g_gs_pre_wait_spy.compute_calls = 0U;
+      g_gs_pre_wait_spy.null_calls = 0U;
+      assert(p_vkQueueSubmit(queue, 1, &gpu_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_gs_pre_wait_spy.compute_calls == 1U);
+      assert(g_gs_pre_wait_spy.last_compute_wait == old_frag);
+      assert(g_gs_pre_wait_spy.null_calls == 0U);
+      assert(pvr_q->volcanic_geom_wait_sync == NULL);
+      assert(!pvr_q->volcanic_wait_sync_is_frag_only);
+
+      /* Case 3: regular compute waits on prior frag. */
+      assert(p_vkQueueSubmit(queue, 1, &plain_gfx, VK_NULL_HANDLE) == VK_SUCCESS);
+      old_frag = pvr_q->volcanic_wait_sync;
+      assert(pvr_q->volcanic_geom_wait_sync != NULL);
+      comp_sub->is_gs_pre_compute = false;
+      comp_sub->geom_wait_frag = false;
+      g_gs_pre_wait_spy.compute_calls = 0U;
+      g_gs_pre_wait_spy.null_calls = 0U;
+      assert(p_vkQueueSubmit(queue, 1, &gpu_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_gs_pre_wait_spy.compute_calls == 1U);
+      assert(g_gs_pre_wait_spy.last_compute_wait == old_frag);
+      assert(g_gs_pre_wait_spy.null_calls == 0U);
+      assert(pvr_q->volcanic_geom_wait_sync == NULL);
+      assert(!pvr_q->volcanic_wait_sync_is_frag_only);
+
+      /* Case 4: merge failure drains prior frag fail-closed. */
+      assert(p_vkQueueSubmit(queue, 1, &plain_gfx, VK_NULL_HANDLE) == VK_SUCCESS);
+      old_geom = pvr_q->volcanic_geom_wait_sync;
+      assert(old_geom != NULL && pvr_q->volcanic_wait_sync_is_frag_only);
+      comp_sub->is_gs_pre_compute = true;
+      comp_sub->geom_wait_frag = false;
+      g_gs_pre_wait_spy.compute_calls = 0U;
+      g_gs_pre_wait_spy.null_calls = 0U;
+      g_gs_pre_wait_spy.fail_next_null = true;
+      assert(p_vkQueueSubmit(queue, 1, &gpu_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_gs_pre_wait_spy.compute_calls == 1U);
+      assert(g_gs_pre_wait_spy.last_compute_wait == old_geom);
+      assert(g_gs_pre_wait_spy.null_calls == 1U);
+      assert(pvr_q->volcanic_geom_wait_sync == NULL);
+      assert(!pvr_q->volcanic_wait_sync_is_frag_only);
+      assert(pvr_q->volcanic_wait_sync == g_gs_pre_wait_spy.last_compute_signal);
+
+      pvr_q->device->ws->ops = g_gs_pre_wait_spy.orig_ops;
+      comp_sub->is_gs_pre_compute = saved_is_gs;
+      comp_sub->geom_wait_frag = saved_gwf;
+      comp_sub->writes_external_bo = saved_ext;
+      comp_sub->writes_imported_bo = saved_imp;
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+      /* Case 5: mid-RP frag->tess barrier marks attached gs_pre_compute_sub_cmd. */
+      LOAD_DEV(vkCmdPipelineBarrier2);
+      VkCommandBuffer mid_cb = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &mid_cb) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(mid_cb, &begin) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(mid_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      struct pvr_volcanic_cmd_buffer *drv_mid =
+         pvr_volcanic_cmd_buffer_from_handle(mid_cb);
+      struct pvr_volcanic_sub_cmd *mid_gfx = drv_mid->current_sub_cmd;
+      struct pvr_volcanic_sub_cmd fake_gs = { .type = PVR_SUB_CMD_TYPE_COMPUTE, .is_gs_pre_compute = true };
+      mid_gfx->gs_pre_compute_sub_cmd = &fake_gs;
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      p_vkCmdPipelineBarrier2(mid_cb, &dep);
+      assert(fake_gs.geom_wait_frag);
+      assert(mid_gfx->geom_wait_frag);
+      mid_gfx->gs_pre_compute_sub_cmd = NULL;
+      p_vkCmdEndRenderPass(mid_cb);
+      assert(p_vkEndCommandBuffer(mid_cb) == VK_SUCCESS);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &mid_cb);
+   }
 
    /* Lazy HWRTData overflow pool: when both primary RT slots are busy, submit
     * acquires a matching overflow dataset from volcanic_rt_cache without blocking.
