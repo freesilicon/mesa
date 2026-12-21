@@ -46,6 +46,7 @@
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_xfb.h"
+#include "volcanic/pvr_volcanic_diag_telemetry.h"
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "util/os_time.h"
@@ -451,38 +452,54 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
    const uint64_t ts_ns =
       pool->volcanic_pending_ts ? pool->volcanic_pending_ts[query_idx] : 0ULL;
    bool ready = false;
-   const uint64_t abs_timeout =
-      wait ? os_time_get_absolute_timeout(PVR_WAIT_TIMEOUT * NSEC_PER_SEC) : 0ULL;
-   for (;;) {
-      int timeout_ms = 0;
-      if (wait) {
+   struct pollfd pfd = { .fd = fd, .events = POLLIN };
+   int ret;
+   do {
+      ret = poll(&pfd, 1, 0);
+   } while (ret < 0 && errno == EINTR);
+   if (ret < 0) {
+      mtx_unlock(&pool->volcanic_ts_mtx);
+      return vk_error(device, VK_ERROR_DEVICE_LOST);
+   }
+   if (ret > 0) {
+      if (pfd.revents & (POLLERR | POLLNVAL)) {
+         close(fd);
+         pool->volcanic_pending_fds[query_idx] = -1;
+         mtx_unlock(&pool->volcanic_ts_mtx);
+         return vk_error(device, VK_ERROR_DEVICE_LOST);
+      }
+      ready = (pfd.revents & POLLIN) != 0;
+   }
+   if (!ready && wait) {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_QUERY);
+      const uint64_t abs_timeout =
+         os_time_get_absolute_timeout(PVR_WAIT_TIMEOUT * NSEC_PER_SEC);
+      for (;;) {
          const uint64_t now = (uint64_t)os_time_get_nano();
          if (now >= abs_timeout) {
             mtx_unlock(&pool->volcanic_ts_mtx);
             return vk_error(device, VK_ERROR_DEVICE_LOST);
          }
-         timeout_ms = (int)MIN2((abs_timeout - now) / 1000000ULL + 1ULL, 1000ULL);
-      }
-      struct pollfd pfd = { .fd = fd, .events = POLLIN };
-      int ret = poll(&pfd, 1, timeout_ms);
-      if (ret < 0) {
-         if (errno == EINTR)
-            continue;
-         mtx_unlock(&pool->volcanic_ts_mtx);
-         return vk_error(device, VK_ERROR_DEVICE_LOST);
-      }
-      if (ret > 0) {
-         if (pfd.revents & (POLLERR | POLLNVAL)) {
-            close(fd);
-            pool->volcanic_pending_fds[query_idx] = -1;
+         const int timeout_ms =
+            (int)MIN2((abs_timeout - now) / 1000000ULL + 1ULL, 1000ULL);
+         ret = poll(&pfd, 1, timeout_ms);
+         if (ret < 0) {
+            if (errno == EINTR)
+               continue;
             mtx_unlock(&pool->volcanic_ts_mtx);
             return vk_error(device, VK_ERROR_DEVICE_LOST);
          }
-         ready = (pfd.revents & POLLIN) != 0;
-         if (ready || !wait)
-            break;
-      } else if (!wait) {
-         break;
+         if (ret > 0) {
+            if (pfd.revents & (POLLERR | POLLNVAL)) {
+               close(fd);
+               pool->volcanic_pending_fds[query_idx] = -1;
+               mtx_unlock(&pool->volcanic_ts_mtx);
+               return vk_error(device, VK_ERROR_DEVICE_LOST);
+            }
+            ready = (pfd.revents & POLLIN) != 0;
+            if (ready)
+               break;
+         }
       }
    }
 
