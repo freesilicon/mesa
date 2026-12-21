@@ -449,6 +449,24 @@ VkResult pvr_srv_winsys_buffer_cpu_sync(struct pvr_winsys_bo *bo,
    return result;
 }
 
+bool pvr_srv_winsys_buffer_import_sync_file(struct pvr_winsys_bo *bo,
+                                            int sync_fd,
+                                            bool write)
+{
+   if (!bo || sync_fd < 0)
+      return false;
+
+   struct pvr_srv_winsys_bo *srv_bo = to_pvr_srv_winsys_bo(bo);
+   if (srv_bo->is_display_buffer || srv_bo->dmabuf_fd < 0)
+      return false;
+
+   simple_mtx_lock(&bo->map_mtx);
+   const bool ok =
+      pvr_dmabuf_import_sync_file(srv_bo->dmabuf_fd, sync_fd, write);
+   simple_mtx_unlock(&bo->map_mtx);
+   return ok;
+}
+
 VkResult pvr_srv_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
 {
    struct pvr_srv_winsys_bo *srv_bo = to_pvr_srv_winsys_bo(bo);
