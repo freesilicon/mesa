@@ -503,7 +503,13 @@ static void test_reg_62_fbcdc_and_bgnd_clear_usc(void)
       { VK_FORMAT_R32_SFLOAT, true, 5U, 4U },
       { VK_FORMAT_R32G32B32A32_SFLOAT, true, 6U, 16U },
       { VK_FORMAT_D32_SFLOAT_S8_UINT, false, 0U, 0U },
-      { VK_FORMAT_R8G8_UNORM, false, 0U, 0U },
+      { VK_FORMAT_R8_UNORM, true, 7U, 1U },
+      { VK_FORMAT_R8G8_UNORM, true, 8U, 2U },
+      { VK_FORMAT_R16_UNORM, true, 9U, 2U },
+      { VK_FORMAT_R16_SFLOAT, true, 10U, 2U },
+      { VK_FORMAT_R16G16_SFLOAT, true, 11U, 4U },
+      { VK_FORMAT_R32G32_SFLOAT, true, 12U, 8U },
+      { VK_FORMAT_R16G16_UNORM, true, 13U, 4U },
    };
    for (unsigned i = 0U; i < ARRAY_SIZE(fbcdc_cases); ++i) {
       uint32_t m = 0U, bpp = 0U;

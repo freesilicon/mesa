@@ -28,6 +28,7 @@
 #include "vk_alloc.h"
 #include "vk_format.h"
 #include "vk_log.h"
+#include "vk_util.h"
 
 #define PVR_VOLCANIC_FBCDC_MAX_PAGES 8U
 
@@ -182,14 +183,46 @@ static uint8_t pvr_volcanic_fbcdc_msaa_code(VkSampleCountFlagBits samples)
    }
 }
 
+static bool
+pvr_volcanic_fbcdc_mutable_formats_compatible(const VkImageCreateInfo *pCreateInfo,
+                                              uint8_t base_pixfmt,
+                                              uint8_t base_swizzle)
+{
+   if (!pCreateInfo)
+      return false;
+
+   const VkImageFormatListCreateInfo *format_list =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   if (!format_list || format_list->viewFormatCount == 0U ||
+       !format_list->pViewFormats)
+      return false;
+
+   for (uint32_t i = 0U; i < format_list->viewFormatCount; i++) {
+      uint8_t v_pixfmt = 0U, v_swizzle = 0U;
+      if (!pvr_volcanic_fbcdc_format_info(format_list->pViewFormats[i],
+                                          &v_pixfmt, &v_swizzle) ||
+          v_pixfmt != base_pixfmt || v_swizzle != base_swizzle)
+         return false;
+   }
+
+   return true;
+}
+
 bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
-                                             struct pvr_image *image)
+                                             struct pvr_image *image,
+                                             const VkImageCreateInfo *pCreateInfo)
 {
    memset(&image->fbcdc, 0, sizeof(image->fbcdc));
 
    if (!pvr_volcanic_fbcdc_is_enabled(device))
       return false;
 
+   /* Keep mip_levels != 1, array_layers != 1, and MSAA gated:
+    * - pvr_volcanic_fbcdc_image stores a single descriptor slot/encoded_addr,
+    *   while array/mip paths require per-subresource descriptors and unaligned
+    *   mip tails (< 8x8) cannot satisfy DIRECT_8X8 block alignment.
+    * - MSAA resolve/PBE packing is not wired for compressed MSAA targets.
+    */
    if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        image->vk.image_type != VK_IMAGE_TYPE_2D ||
        image->vk.mip_levels != 1U ||
@@ -213,12 +246,13 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    VkImageUsageFlags disallowed_usage =
       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
    if (!allow_gpu_xfer) {
+      /* Keep D/S + TRANSFER gated until GPU FBCDC D/S copy shaders exist. */
       disallowed_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    }
    const VkImageCreateFlags disallowed_flags =
       VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
-      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_ALIAS_BIT |
+      VK_IMAGE_CREATE_ALIAS_BIT |
       VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
 
    if (!(image->vk.usage & required_usage) ||
@@ -228,6 +262,12 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
 
    uint8_t pixfmt = 0U, swizzle = 0U;
    if (!pvr_volcanic_fbcdc_format_info(image->vk.format, &pixfmt, &swizzle))
+      return false;
+
+   if ((image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+       !pvr_volcanic_fbcdc_mutable_formats_compatible(pCreateInfo,
+                                                      pixfmt,
+                                                      swizzle))
       return false;
 
    /* Volcanic twiddled DIRECT_8X8 drops partial trailing FBCDC tile blocks when

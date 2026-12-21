@@ -90,7 +90,8 @@ void pvr_volcanic_fbcdc_table_finish(struct pvr_device *device,
                                      bool unquiesced);
 
 bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
-                                             struct pvr_image *image);
+                                             struct pvr_image *image,
+                                             const VkImageCreateInfo *pCreateInfo);
 bool pvr_volcanic_fbcdc_setup_external_image(const struct pvr_device *device,
                                              struct pvr_image *image,
                                              uint64_t drm_modifier,

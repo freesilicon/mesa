@@ -195,6 +195,8 @@ struct pvr_device {
       VkShaderModule fbcdc_b2i_fs;
       struct pvr_volcanic_xfer_pipeline fbcdc_b2i_pipes[16];
       uint32_t fbcdc_b2i_pipe_count;
+      struct pvr_volcanic_xfer_pipeline fbcdc_extra_b2i_pipes[16];
+      uint32_t fbcdc_extra_b2i_pipe_count;
       VkPipelineLayout fbcdc_i2i_pl;
       VkShaderModule fbcdc_i2i_fs;
       struct pvr_volcanic_xfer_pipeline fbcdc_i2i_pipes[16];
@@ -210,6 +212,7 @@ struct pvr_device {
       VkShaderModule fbcdc_i2b_cs;
       VkPipeline fbcdc_i2b_pipe;
       VkPipeline fbcdc_rgba8_i2b_pipe;
+      VkPipeline fbcdc_extra_i2b_pipe;
       simple_mtx_t internal_compute_mtx;
       struct pvr_volcanic_compute_ctx *internal_compute_ctx;
       /* Device-shared fixed-function tessellator generator compute pipelines

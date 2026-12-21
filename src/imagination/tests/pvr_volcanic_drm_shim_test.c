@@ -18170,6 +18170,192 @@ static void check_all_stage_subgroups_and_ssc(void)
    fprintf(stderr, "PASS: All-stage subgroups and SSC (0x3f, quadAll=1, 32/64/128)\n");
 }
 
+static bool create_fbcdc_test_image(PFN_vkCreateImage p_vkCreateImage,
+                                    PFN_vkDestroyImage p_vkDestroyImage,
+                                    VkDevice device,
+                                    VkFormat fmt,
+                                    VkImageUsageFlags usage,
+                                    VkImageCreateFlags flags,
+                                    uint32_t mips,
+                                    uint32_t layers,
+                                    VkSampleCountFlagBits samples,
+                                    const VkFormat *view_fmts,
+                                    uint32_t view_fmt_count,
+                                    bool pass_empty_list)
+{
+   VkImageFormatListCreateInfo fmt_list = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+      .viewFormatCount = view_fmt_count,
+      .pViewFormats = view_fmts,
+   };
+   const void *pnext = (view_fmt_count > 0U || pass_empty_list) ? &fmt_list : NULL;
+   const VkImageCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .pNext = pnext,
+      .flags = flags,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = fmt,
+      .extent = { 64U, 64U, 1U },
+      .mipLevels = mips,
+      .arrayLayers = layers,
+      .samples = samples,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = usage,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   VkImage img = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &ci, NULL, &img) == VK_SUCCESS);
+   const struct pvr_image *pvr_img = pvr_image_from_handle(img);
+   const bool requested = pvr_img->fbcdc.requested;
+   p_vkDestroyImage(device, img, NULL);
+   return requested;
+}
+
+static void check_fbcdc_coverage_expansion(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance);
+
+   const VkApplicationInfo app_info = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "fbcdc_expand_test",
+      .apiVersion = VK_API_VERSION_1_4,
+   };
+   const VkInstanceCreateInfo inst_ci = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app_info,
+   };
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&inst_ci, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkGetPhysicalDeviceProperties);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 4U;
+   VkPhysicalDevice pdevs[4] = { 0 };
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, pdevs) == VK_SUCCESS);
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   for (uint32_t i = 0U; i < pd_count; i++) {
+      VkPhysicalDeviceProperties props = { 0 };
+      p_vkGetPhysicalDeviceProperties(pdevs[i], &props);
+      if (strstr(props.deviceName, "DXT-48-1536") != NULL) {
+         pdev = pdevs[i];
+         break;
+      }
+   }
+   assert(pdev != VK_NULL_HANDLE);
+
+   const float prio = 1.0f;
+   const VkDeviceQueueCreateInfo qci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0U,
+      .queueCount = 1U,
+      .pQueuePriorities = &prio,
+   };
+   const VkDeviceCreateInfo dci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &qci,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &dci, NULL, &device) == VK_SUCCESS);
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   const bool fbcdc_on = pvr_dev->volcanic.fbcdc_enable &&
+                         pvr_dev->volcanic.fbcdc_table != NULL;
+   if (fbcdc_on) {
+      const VkImageUsageFlags rt_samp =
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      const VkImageUsageFlags rt_xfer =
+         rt_samp | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+      /* 2-channel & 1-channel formats with and without TRANSFER_SRC/DST. */
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8_UNORM, rt_xfer, 0, 1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R16G16_SFLOAT, rt_xfer, 0, 1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R16G16_UNORM, rt_xfer, 0, 1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R32G32_SFLOAT, rt_xfer, 0, 1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8_UNORM, rt_xfer, 0, 1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R16_UNORM, rt_xfer, 0, 1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R16_SFLOAT, rt_xfer, 0, 1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8_UINT, rt_samp, 0, 1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+
+      /* MUTABLE_FORMAT_BIT: compatible format lists allowed. */
+      const VkFormat rgba_srgb[] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB };
+      const VkFormat bgra_srgb[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB };
+      const VkFormat rgba_uint[] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UINT };
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8B8A8_UNORM, rt_xfer, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         1, 1, VK_SAMPLE_COUNT_1_BIT, rgba_srgb, ARRAY_SIZE(rgba_srgb), false));
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_B8G8R8A8_UNORM, rt_xfer, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         1, 1, VK_SAMPLE_COUNT_1_BIT, bgra_srgb, ARRAY_SIZE(bgra_srgb), false));
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8B8A8_UNORM, rt_samp, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         1, 1, VK_SAMPLE_COUNT_1_BIT, rgba_uint, ARRAY_SIZE(rgba_uint), false));
+
+      /* MUTABLE_FORMAT_BIT: missing/empty/incompatible format lists rejected. */
+      const VkFormat bad_r32u[] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_UINT };
+      const VkFormat bad_snorm[] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SNORM };
+      const VkFormat bad_swiz[] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM };
+      assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8B8A8_UNORM, rt_samp, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+      assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8B8A8_UNORM, rt_samp, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, true));
+      assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8B8A8_UNORM, rt_samp, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         1, 1, VK_SAMPLE_COUNT_1_BIT, bad_r32u, ARRAY_SIZE(bad_r32u), false));
+      assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8B8A8_UNORM, rt_samp, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         1, 1, VK_SAMPLE_COUNT_1_BIT, bad_snorm, ARRAY_SIZE(bad_snorm), false));
+      assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8B8A8_UNORM, rt_samp, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         1, 1, VK_SAMPLE_COUNT_1_BIT, bad_swiz, ARRAY_SIZE(bad_swiz), false));
+
+      /* Still-gated cases stay uncompressed. */
+      assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8B8A8_UNORM, rt_samp, 0, 2, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+      assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8B8A8_UNORM, rt_samp, 0, 1, 2, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+      assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8B8A8_UNORM, rt_samp, 0, 1, 1, VK_SAMPLE_COUNT_4_BIT, NULL, 0, false));
+      assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_R8G8B8A8_UNORM, rt_samp | VK_IMAGE_USAGE_STORAGE_BIT, 0, 1, 1,
+         VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+      assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_D24_UNORM_S8_UINT,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+         0, 1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+   } else {
+      fprintf(stderr, "NOTE: FBCDC disabled on drm_shim device; skipping request checks\n");
+   }
+
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   fprintf(stderr, "PASS: FBCDC coverage expansion (fbcdc_on=%d)\n", fbcdc_on);
+}
+
 int main(void)
 {
    if (getenv("PVR_TEST_EXPORT_COHERENCY_CHILD"))
@@ -18227,5 +18413,6 @@ int main(void)
    check_export_cache_coherency();
    check_fs_subgroups_and_ssc();
    check_all_stage_subgroups_and_ssc();
+   check_fbcdc_coverage_expansion();
    return 0;
 }
