@@ -2611,6 +2611,219 @@ static void pvr_volcanic_split_render(struct pvr_volcanic_cmd_buffer *cmd)
    pvr_volcanic_cmd_buffer_end_sub_cmd(cmd);
 }
 
+static bool
+barrier_src_includes_frag(VkPipelineStageFlags2 src_stages)
+{
+   if (src_stages == VK_PIPELINE_STAGE_2_NONE ||
+       src_stages == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
+      return false;
+
+   const VkPipelineStageFlags2 expanded = vk_expand_src_stage_flags2(src_stages);
+   return (expanded & (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)) != 0ULL;
+}
+
+static bool
+images_alias(const struct pvr_image *a, const struct pvr_image *b)
+{
+   if (a == b)
+      return true;
+   if (!a || !b || !a->vma || a->vma != b->vma)
+      return false;
+   const uint64_t a0 = a->dev_addr.addr;
+   const uint64_t a1 = a0 + a->total_size;
+   const uint64_t b0 = b->dev_addr.addr;
+   const uint64_t b1 = b0 + b->total_size;
+   return a0 < b1 && b0 < a1;
+}
+
+static bool
+view_overlaps_image_barrier(const struct pvr_image_view *view,
+                            const struct pvr_image *img,
+                            const VkImageSubresourceRange *range)
+{
+   if (!view || !img)
+      return false;
+   const struct pvr_image *att = pvr_image_view_get_image(view);
+   if (!att)
+      return false;
+   if (att != img)
+      return images_alias(att, img);
+   if (!(range->aspectMask & view->vk.aspects))
+      return false;
+   const uint64_t v_mip0 = view->vk.base_mip_level;
+   const uint64_t v_mip1 = v_mip0 + view->vk.level_count;
+   const uint64_t r_mip0 = range->baseMipLevel;
+   const uint64_t r_mip1 = range->levelCount == VK_REMAINING_MIP_LEVELS
+                              ? UINT64_MAX
+                              : (r_mip0 + range->levelCount);
+   if (v_mip0 >= r_mip1 || r_mip0 >= v_mip1)
+      return false;
+   const uint64_t v_lay0 = view->vk.base_array_layer;
+   const uint64_t v_lay1 = v_lay0 + view->vk.layer_count;
+   const uint64_t r_lay0 = range->baseArrayLayer;
+   const uint64_t r_lay1 = range->layerCount == VK_REMAINING_ARRAY_LAYERS
+                              ? UINT64_MAX
+                              : (r_lay0 + range->layerCount);
+   return v_lay0 < r_lay1 && r_lay0 < v_lay1;
+}
+
+static bool
+cmd_image_barrier_hits_active_attachment(
+   const struct pvr_volcanic_cmd_buffer *cmd,
+   const VkImageMemoryBarrier2 *b)
+{
+   VK_FROM_HANDLE(pvr_image, img, b->image);
+   if (!img)
+      return false;
+   for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
+      if (view_overlaps_image_barrier(cmd->color_views[i], img,
+                                      &b->subresourceRange))
+         return true;
+   }
+   return view_overlaps_image_barrier(cmd->ds_view, img, &b->subresourceRange);
+}
+
+#define PVR_VOLCANIC_ATT_SRC_STAGES \
+   (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+
+#define PVR_VOLCANIC_GFX_SHADER_SRC_STAGES \
+   (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | \
+    VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT | \
+    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT | \
+    VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT | \
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | \
+    VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT)
+
+#define PVR_VOLCANIC_ATT_WRITE_ACCESS \
+   (VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | \
+    VK_ACCESS_2_MEMORY_WRITE_BIT)
+
+#define PVR_VOLCANIC_SHADER_WRITE_ACCESS \
+   (VK_ACCESS_2_SHADER_WRITE_BIT | \
+    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | \
+    VK_ACCESS_2_MEMORY_WRITE_BIT | \
+    VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | \
+    VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT)
+
+#define PVR_VOLCANIC_NON_ATT_READ_ACCESS \
+   (VK_ACCESS_2_SHADER_READ_BIT | \
+    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | \
+    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | \
+    VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | \
+    VK_ACCESS_2_TRANSFER_READ_BIT | \
+    VK_ACCESS_2_UNIFORM_READ_BIT | \
+    VK_ACCESS_2_INDEX_READ_BIT | \
+    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | \
+    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | \
+    VK_ACCESS_2_MEMORY_READ_BIT)
+
+#define PVR_VOLCANIC_STORAGE_OR_MEMORY_WRITE_ACCESS \
+   (VK_ACCESS_2_SHADER_WRITE_BIT | \
+    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | \
+    VK_ACCESS_2_MEMORY_WRITE_BIT)
+
+static bool
+stage_access_needs_render_split(VkPipelineStageFlags2 src_stages,
+                                VkAccessFlags2 src_access,
+                                VkPipelineStageFlags2 dst_stages,
+                                VkAccessFlags2 dst_access,
+                                bool is_memory_barrier)
+{
+   if (src_stages == VK_PIPELINE_STAGE_2_NONE ||
+       src_stages == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT ||
+       dst_stages == VK_PIPELINE_STAGE_2_NONE ||
+       dst_stages == VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT ||
+       src_access == VK_ACCESS_2_NONE ||
+       dst_access == VK_ACCESS_2_NONE)
+      return false;
+
+   const VkPipelineStageFlags2 src_exp = vk_expand_src_stage_flags2(src_stages);
+   const VkAccessFlags2 non_att_dst =
+      dst_access & (PVR_VOLCANIC_NON_ATT_READ_ACCESS |
+                    PVR_VOLCANIC_STORAGE_OR_MEMORY_WRITE_ACCESS);
+   if (!non_att_dst)
+      return false;
+
+   if (is_memory_barrier &&
+       (src_exp & PVR_VOLCANIC_ATT_SRC_STAGES) &&
+       (src_access & PVR_VOLCANIC_ATT_WRITE_ACCESS))
+      return true;
+
+   if (!(src_exp & PVR_VOLCANIC_GFX_SHADER_SRC_STAGES) ||
+       !(src_access & PVR_VOLCANIC_SHADER_WRITE_ACCESS))
+      return false;
+
+   /* TA completes pre-rasterization shader work before 3D begins. */
+   if (!(src_exp & (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                    VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT)) &&
+       pvr_volcanic_stages_are_frag_only(dst_stages))
+      return false;
+
+   const VkPipelineStageFlags2 dst_exp = vk_expand_dst_stage_flags2(dst_stages);
+   const VkPipelineStageFlags2 external_only =
+      VK_PIPELINE_STAGE_2_HOST_BIT |
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+      VK_PIPELINE_STAGE_2_COPY_BIT |
+      VK_PIPELINE_STAGE_2_BLIT_BIT |
+      VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+      VK_PIPELINE_STAGE_2_CLEAR_BIT;
+   return (dst_exp & ~external_only) != 0ULL;
+}
+
+static bool
+dynamic_barrier_needs_split(const struct pvr_volcanic_cmd_buffer *cmd,
+                            const VkDependencyInfo *info)
+{
+   if (!info)
+      return false;
+
+   for (uint32_t i = 0U; i < info->memoryBarrierCount; i++) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (stage_access_needs_render_split(b->srcStageMask, b->srcAccessMask,
+                                          b->dstStageMask, b->dstAccessMask,
+                                          true))
+         return true;
+   }
+
+   for (uint32_t i = 0U; i < info->bufferMemoryBarrierCount; i++) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (stage_access_needs_render_split(b->srcStageMask, b->srcAccessMask,
+                                          b->dstStageMask, b->dstAccessMask,
+                                          false))
+         return true;
+   }
+
+   for (uint32_t i = 0U; i < info->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      if (cmd_image_barrier_hits_active_attachment(cmd, b)) {
+         if (b->oldLayout != b->newLayout)
+            return true;
+         if (b->srcStageMask != VK_PIPELINE_STAGE_2_NONE &&
+             b->srcStageMask != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT &&
+             b->dstStageMask != VK_PIPELINE_STAGE_2_NONE &&
+             b->dstStageMask != VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT &&
+             (b->srcAccessMask & (PVR_VOLCANIC_ATT_WRITE_ACCESS |
+                                  PVR_VOLCANIC_SHADER_WRITE_ACCESS)) &&
+             (b->dstAccessMask & (PVR_VOLCANIC_NON_ATT_READ_ACCESS |
+                                  PVR_VOLCANIC_STORAGE_OR_MEMORY_WRITE_ACCESS)))
+            return true;
+         continue;
+      }
+      if (stage_access_needs_render_split(b->srcStageMask, b->srcAccessMask,
+                                          b->dstStageMask, b->dstAccessMask,
+                                          false))
+         return true;
+   }
+
+   return false;
+}
+
 /* On CSF5, the in-stream CDM fence can leave a storage image with a mix
  * of uploaded and shader-written texels after an imageLoad/imageStore pair.
  * End the copy kick at the dependency. Include global barriers and aggregate
@@ -2751,22 +2964,22 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    } else {
       for (uint32_t i = 0U; i < pDependencyInfo->memoryBarrierCount && !geom_needs_frag; i++) {
          const VkMemoryBarrier2 *b = &pDependencyInfo->pMemoryBarriers[i];
-         if (b->srcStageMask != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT &&
-             b->srcStageMask != VK_PIPELINE_STAGE_2_NONE &&
+         if (barrier_src_includes_frag(b->srcStageMask) &&
+             b->dstStageMask != VK_PIPELINE_STAGE_2_NONE &&
              !pvr_volcanic_stages_are_frag_only(b->dstStageMask))
             geom_needs_frag = true;
       }
       for (uint32_t i = 0U; i < pDependencyInfo->bufferMemoryBarrierCount && !geom_needs_frag; i++) {
          const VkBufferMemoryBarrier2 *b = &pDependencyInfo->pBufferMemoryBarriers[i];
-         if (b->srcStageMask != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT &&
-             b->srcStageMask != VK_PIPELINE_STAGE_2_NONE &&
+         if (barrier_src_includes_frag(b->srcStageMask) &&
+             b->dstStageMask != VK_PIPELINE_STAGE_2_NONE &&
              !pvr_volcanic_stages_are_frag_only(b->dstStageMask))
             geom_needs_frag = true;
       }
       for (uint32_t i = 0U; i < pDependencyInfo->imageMemoryBarrierCount && !geom_needs_frag; i++) {
          const VkImageMemoryBarrier2 *b = &pDependencyInfo->pImageMemoryBarriers[i];
-         if (b->srcStageMask != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT &&
-             b->srcStageMask != VK_PIPELINE_STAGE_2_NONE &&
+         if (barrier_src_includes_frag(b->srcStageMask) &&
+             b->dstStageMask != VK_PIPELINE_STAGE_2_NONE &&
              !pvr_volcanic_stages_are_frag_only(b->dstStageMask))
             geom_needs_frag = true;
       }
@@ -2785,10 +2998,11 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
       if (cmd_buffer->in_dynamic_rendering &&
           sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
           graphics_has_draws_or_clears(sub_cmd)) {
-         /* A load-op clear is a write even before the first draw. Preserve it
-          * for subpassLoad regardless of the final attachment store op.
+         /* A load-op clear is a write even before the first draw. Only split
+          * when the barrier can observe an active attachment or shader write.
           */
-         pvr_volcanic_split_render(cmd_buffer);
+         if (dynamic_barrier_needs_split(cmd_buffer, pDependencyInfo))
+            pvr_volcanic_split_render(cmd_buffer);
       } else if (device->volcanic.split_barrier_subcmd ||
                  (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
                   (device->volcanic.split_compute_barrier_subcmd ||
