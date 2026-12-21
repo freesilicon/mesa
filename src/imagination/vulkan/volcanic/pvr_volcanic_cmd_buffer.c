@@ -9957,6 +9957,23 @@ pvr_volcanic_ds_zls_format(VkFormat format, uint32_t *zformat_out)
    }
 }
 
+static void
+pvr_volcanic_set_zls_bases(struct pvr_volcanic_sub_cmd *sub_cmd,
+                           bool depth,
+                           bool stencil)
+{
+   /* Packed stencil loads use the Z base even when ZLOADEN is clear.
+    * Keep the address and array stride without enabling depth traffic.
+    */
+   const bool needs_z_base = depth || (stencil && sub_cmd->zls_packed_ds);
+   sub_cmd->isp_zload_store_base =
+      needs_z_base ? sub_cmd->zls_ds_addr : PVR_DEV_ADDR_INVALID;
+   sub_cmd->zls_stride = needs_z_base ? sub_cmd->zls_array_pitch : 0U;
+   sub_cmd->isp_stencil_load_store_base =
+      stencil ? sub_cmd->zls_ds_addr : PVR_DEV_ADDR_INVALID;
+   sub_cmd->sls_stride = stencil ? sub_cmd->zls_array_pitch : 0U;
+}
+
 /* Return the load-op aspects that need a scissored clear at render start. */
 static VkImageAspectFlags
 pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -9970,10 +9987,7 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    sub_cmd->zls_array_pitch = 0U;
    sub_cmd->isp_zlsctl = 0ULL;
    memset(sub_cmd->zls_words, 0, sizeof(sub_cmd->zls_words));
-   sub_cmd->isp_zload_store_base = PVR_DEV_ADDR_INVALID;
-   sub_cmd->isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID;
-   sub_cmd->zls_stride = 0U;
-   sub_cmd->sls_stride = 0U;
+   pvr_volcanic_set_zls_bases(sub_cmd, false, false);
 
    if (!ds_view)
       return 0;
@@ -10096,14 +10110,7 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    sub_cmd->zls_packed_ds = packed_ds;
    sub_cmd->zls_ds_addr = ds_addr;
    sub_cmd->zls_array_pitch = (uint32_t)ds_layout.arrayPitch;
-   if (zloaden || zstoreen) {
-      sub_cmd->isp_zload_store_base = ds_addr;
-      sub_cmd->zls_stride = (uint32_t)ds_layout.arrayPitch;
-   }
-   if (sloaden || sstoreen) {
-      sub_cmd->isp_stencil_load_store_base = ds_addr;
-      sub_cmd->sls_stride = (uint32_t)ds_layout.arrayPitch;
-   }
+   pvr_volcanic_set_zls_bases(sub_cmd, zloaden || zstoreen, sloaden || sstoreen);
    return clear;
 }
 
@@ -10168,13 +10175,10 @@ pvr_volcanic_finalize_sub_cmd_zls(const struct pvr_device *device,
          sloaden = true;
    }
 
+   pvr_volcanic_set_zls_bases(sub_cmd, zloaden || zstoreen, sloaden || sstoreen);
    if (!(zloaden || zstoreen || sloaden || sstoreen)) {
       sub_cmd->isp_zlsctl = 0ULL;
       memset(sub_cmd->zls_words, 0, sizeof(sub_cmd->zls_words));
-      sub_cmd->isp_zload_store_base = PVR_DEV_ADDR_INVALID;
-      sub_cmd->isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID;
-      sub_cmd->zls_stride = 0U;
-      sub_cmd->sls_stride = 0U;
       return;
    }
 
@@ -10189,22 +10193,6 @@ pvr_volcanic_finalize_sub_cmd_zls(const struct pvr_device *device,
       packed = zlsctl;
    }
    sub_cmd->isp_zlsctl = (uint64_t)zlsctl_val;
-
-   if (zloaden || zstoreen) {
-      sub_cmd->isp_zload_store_base = sub_cmd->zls_ds_addr;
-      sub_cmd->zls_stride = sub_cmd->zls_array_pitch;
-   } else {
-      sub_cmd->isp_zload_store_base = PVR_DEV_ADDR_INVALID;
-      sub_cmd->zls_stride = 0U;
-   }
-
-   if (sloaden || sstoreen) {
-      sub_cmd->isp_stencil_load_store_base = sub_cmd->zls_ds_addr;
-      sub_cmd->sls_stride = sub_cmd->zls_array_pitch;
-   } else {
-      sub_cmd->isp_stencil_load_store_base = PVR_DEV_ADDR_INVALID;
-      sub_cmd->sls_stride = 0U;
-   }
 }
 
 static void activate_clear_layers(struct pvr_volcanic_cmd_buffer *cmd,

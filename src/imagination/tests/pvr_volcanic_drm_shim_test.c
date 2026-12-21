@@ -6404,8 +6404,12 @@ static void assert_zls_sub_cmd(const struct pvr_volcanic_sub_cmd *sub,
    assert(zc.zstoreen == exp->zstore);
    assert(zc.sloaden == exp->sload);
    assert(zc.sstoreen == exp->sstore);
-   assert((sub->isp_zload_store_base.addr != PVR_DEV_ADDR_INVALID.addr) ==
-          (exp->zload || exp->zstore));
+   assert(sub->zls_ds_addr.addr != PVR_DEV_ADDR_INVALID.addr);
+   const bool z_base = exp->zload || exp->zstore ||
+                       (sub->zls_packed_ds && exp->sload);
+   assert(sub->isp_zload_store_base.addr ==
+          (z_base ? sub->zls_ds_addr.addr : PVR_DEV_ADDR_INVALID.addr));
+   assert(sub->zls_stride == (z_base ? sub->zls_array_pitch : 0U));
    assert((sub->isp_stencil_load_store_base.addr != PVR_DEV_ADDR_INVALID.addr) ==
           (exp->sload || exp->sstore));
 }
@@ -6699,6 +6703,32 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
                      VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
                      VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
                      pipe_z_read, true, &exp_z_read);
+
+   /* A packed stencil read needs the Z base, not a depth load. Exercise
+    * both an initially absent load and one elided after the draw.
+    */
+   for (unsigned i = 0; i < 2; i++) {
+      const VkAttachmentLoadOp depth_load =
+         i ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      VkPipelineDepthStencilStateCreateInfo ds = ds_noop;
+      ds.depthTestEnable = i != 0;
+      ds.front.compareOp = ds.back.compareOp = VK_COMPARE_OP_EQUAL;
+      ds_gp.pDepthStencilState = &ds;
+      VkPipeline pipe;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ds_gp,
+                                         NULL, &pipe) == VK_SUCCESS);
+      const struct zls_elision_expect exp = {
+         .zload = i && !elision_on,
+         .sload = true,
+         .has_depth = !elision_on,
+         .has_stencil = true,
+      };
+      check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                        depth_load, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                        pipe, true, &exp);
+      p_vkDestroyPipeline(device, pipe, NULL);
+   }
 
    /* 4. CLEAR + STORE with 0 draws: packed D24S8 preserves store of both aspects, no load. */
    const struct zls_elision_expect exp_clear_store =
