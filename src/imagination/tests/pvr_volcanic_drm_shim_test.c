@@ -67,7 +67,7 @@ test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
          uint32_t w0 = 0U, w1 = 0U;
          memcpy(&w0, blob + off, sizeof(w0));
          memcpy(&w1, blob + off + 4U, sizeof(w1));
-         if (w0 == magic && w1 == 29U) {
+         if (w0 == magic && w1 == 30U) {
             out_entries[n++] = (struct test_cache_entry){
                .data_size_off = data_sz_off,
                .data_off = off,
@@ -8611,9 +8611,11 @@ static int run_shim_test_cache(enum fence_mode mode,
                 xfb_props.maxTransformFeedbackBuffers == 4U &&
                 xfb_props.maxTransformFeedbackStreams == 4U);
          assert(sg.subgroupSize == 128U);
-         assert(sg_ctrl.minSubgroupSize == 128U);
+         assert((sg.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT) != 0U);
+         assert(sg_ctrl.minSubgroupSize == 32U);
          assert(sg_ctrl.maxSubgroupSize == 128U);
-         assert(sg_ctrl.maxComputeWorkgroupSubgroups == 8U);
+         assert(sg_ctrl.maxComputeWorkgroupSubgroups == 32U);
+         assert(sg_ctrl.requiredSubgroupSizeStages == VK_SHADER_STAGE_COMPUTE_BIT);
          assert(props2.properties.limits.maxComputeWorkGroupInvocations ==
                 1024U);
          assert(props2.properties.limits.maxComputeSharedMemorySize ==
@@ -14382,8 +14384,338 @@ static void check_csf4_local_id_keeps_wgid(const char *bvnc, bool expect_wgid)
           bvnc, expect_wgid ? "keeps IF1/WGID" : "3-dw local-ID-only");
 }
 
+static int run_cs_quad_and_ssc(void)
+{
+   static const uint32_t cs_sg_quad_ssc_spv[669] = {
+      0x07230203u, 0x00010600u, 0x0008000bu, 0x00000062u, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
+      0x0000003du, 0x00020011u, 0x0000003fu, 0x00020011u, 0x00000040u, 0x00020011u, 0x00000044u, 0x0006000bu,
+      0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+      0x000b000fu, 0x00000005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000bu, 0x00000011u, 0x00000038u,
+      0x0000003cu, 0x0000003eu, 0x00000041u, 0x00060010u, 0x00000004u, 0x00000011u, 0x00000080u, 0x00000001u,
+      0x00000001u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x000a0004u, 0x4b5f4c47u, 0x735f5248u, 0x65646168u,
+      0x75735f72u, 0x6f726762u, 0x615f7075u, 0x68746972u, 0x6974656du, 0x00000063u, 0x00090004u, 0x4b5f4c47u,
+      0x735f5248u, 0x65646168u, 0x75735f72u, 0x6f726762u, 0x625f7075u, 0x6f6c6c61u, 0x00000074u, 0x00090004u,
+      0x4b5f4c47u, 0x735f5248u, 0x65646168u, 0x75735f72u, 0x6f726762u, 0x625f7075u, 0x63697361u, 0x00000000u,
+      0x00080004u, 0x4b5f4c47u, 0x735f5248u, 0x65646168u, 0x75735f72u, 0x6f726762u, 0x715f7075u, 0x00646175u,
+      0x00080004u, 0x4b5f4c47u, 0x735f5248u, 0x65646168u, 0x75735f72u, 0x6f726762u, 0x765f7075u, 0x0065746fu,
+      0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000008u, 0x00000069u, 0x00080005u,
+      0x0000000bu, 0x475f6c67u, 0x61626f6cu, 0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00030005u,
+      0x00000010u, 0x0000006cu, 0x00080005u, 0x00000011u, 0x535f6c67u, 0x72676275u, 0x4970756fu, 0x636f766eu,
+      0x6f697461u, 0x0044496eu, 0x00030005u, 0x00000015u, 0x00000062u, 0x00030005u, 0x0000001au, 0x00000065u,
+      0x00030005u, 0x0000001eu, 0x00006662u, 0x00030005u, 0x00000022u, 0x00006173u, 0x00030005u, 0x00000028u,
+      0x00006871u, 0x00030005u, 0x0000002bu, 0x00007671u, 0x00030005u, 0x0000002eu, 0x00006471u, 0x00030005u,
+      0x00000032u, 0x00006271u, 0x00030005u, 0x00000036u, 0x0074754fu, 0x00040006u, 0x00000036u, 0x00000000u,
+      0x00000076u, 0x00030005u, 0x00000038u, 0x0000006fu, 0x00060005u, 0x0000003cu, 0x535f6c67u, 0x72676275u,
+      0x5370756fu, 0x00657a69u, 0x00060005u, 0x0000003eu, 0x4e5f6c67u, 0x75536d75u, 0x6f726762u, 0x00737075u,
+      0x00060005u, 0x00000041u, 0x535f6c67u, 0x72676275u, 0x4970756fu, 0x00000044u, 0x00040047u, 0x0000000bu,
+      0x0000000bu, 0x0000001cu, 0x00030047u, 0x00000011u, 0x00000000u, 0x00040047u, 0x00000011u, 0x0000000bu,
+      0x00000029u, 0x00030047u, 0x00000012u, 0x00000000u, 0x00040047u, 0x00000035u, 0x00000006u, 0x00000004u,
+      0x00030047u, 0x00000036u, 0x00000002u, 0x00050048u, 0x00000036u, 0x00000000u, 0x00000023u, 0x00000000u,
+      0x00040047u, 0x00000038u, 0x00000021u, 0x00000000u, 0x00040047u, 0x00000038u, 0x00000022u, 0x00000000u,
+      0x00030047u, 0x0000003cu, 0x00000000u, 0x00040047u, 0x0000003cu, 0x0000000bu, 0x00000024u, 0x00030047u,
+      0x0000003du, 0x00000000u, 0x00040047u, 0x0000003eu, 0x0000000bu, 0x00000026u, 0x00040047u, 0x00000041u,
+      0x0000000bu, 0x00000028u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00040015u,
+      0x00000006u, 0x00000020u, 0x00000000u, 0x00040020u, 0x00000007u, 0x00000007u, 0x00000006u, 0x00040017u,
+      0x00000009u, 0x00000006u, 0x00000003u, 0x00040020u, 0x0000000au, 0x00000001u, 0x00000009u, 0x0004003bu,
+      0x0000000au, 0x0000000bu, 0x00000001u, 0x0004002bu, 0x00000006u, 0x0000000cu, 0x00000000u, 0x00040020u,
+      0x0000000du, 0x00000001u, 0x00000006u, 0x0004003bu, 0x0000000du, 0x00000011u, 0x00000001u, 0x00040017u,
+      0x00000013u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000014u, 0x00000007u, 0x00000013u, 0x00020014u,
+      0x00000016u, 0x00030029u, 0x00000016u, 0x00000017u, 0x0004002bu, 0x00000006u, 0x00000018u, 0x00000003u,
+      0x0004002bu, 0x00000006u, 0x0000001cu, 0x00000001u, 0x0004002bu, 0x00000006u, 0x00000030u, 0x00000002u,
+      0x0003001du, 0x00000035u, 0x00000006u, 0x0003001eu, 0x00000036u, 0x00000035u, 0x00040020u, 0x00000037u,
+      0x0000000cu, 0x00000036u, 0x0004003bu, 0x00000037u, 0x00000038u, 0x0000000cu, 0x00040015u, 0x00000039u,
+      0x00000020u, 0x00000001u, 0x0004002bu, 0x00000039u, 0x0000003au, 0x00000000u, 0x0004003bu, 0x0000000du,
+      0x0000003cu, 0x00000001u, 0x0004003bu, 0x0000000du, 0x0000003eu, 0x00000001u, 0x0004003bu, 0x0000000du,
+      0x00000041u, 0x00000001u, 0x00040020u, 0x0000005eu, 0x0000000cu, 0x00000006u, 0x0004002bu, 0x00000006u,
+      0x00000060u, 0x00000080u, 0x0006002cu, 0x00000009u, 0x00000061u, 0x00000060u, 0x0000001cu, 0x0000001cu,
+      0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu,
+      0x00000007u, 0x00000008u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000010u, 0x00000007u, 0x0004003bu,
+      0x00000014u, 0x00000015u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x0000001au, 0x00000007u, 0x0004003bu,
+      0x00000007u, 0x0000001eu, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000022u, 0x00000007u, 0x0004003bu,
+      0x00000007u, 0x00000028u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x0000002bu, 0x00000007u, 0x0004003bu,
+      0x00000007u, 0x0000002eu, 0x00000007u, 0x0004003bu, 0x00000007u, 0x00000032u, 0x00000007u, 0x00050041u,
+      0x0000000du, 0x0000000eu, 0x0000000bu, 0x0000000cu, 0x0004003du, 0x00000006u, 0x0000000fu, 0x0000000eu,
+      0x0003003eu, 0x00000008u, 0x0000000fu, 0x0004003du, 0x00000006u, 0x00000012u, 0x00000011u, 0x0003003eu,
+      0x00000010u, 0x00000012u, 0x00050153u, 0x00000013u, 0x00000019u, 0x00000018u, 0x00000017u, 0x0003003eu,
+      0x00000015u, 0x00000019u, 0x0004014du, 0x00000016u, 0x0000001bu, 0x00000018u, 0x000600a9u, 0x00000006u,
+      0x0000001du, 0x0000001bu, 0x0000001cu, 0x0000000cu, 0x0003003eu, 0x0000001au, 0x0000001du, 0x0004003du,
+      0x00000006u, 0x0000001fu, 0x00000010u, 0x00050080u, 0x00000006u, 0x00000020u, 0x0000001fu, 0x0000001cu,
+      0x00050152u, 0x00000006u, 0x00000021u, 0x00000018u, 0x00000020u, 0x0003003eu, 0x0000001eu, 0x00000021u,
+      0x0004003du, 0x00000006u, 0x00000023u, 0x00000010u, 0x00050080u, 0x00000006u, 0x00000024u, 0x00000023u,
+      0x0000001cu, 0x0006015du, 0x00000006u, 0x00000025u, 0x00000018u, 0x00000000u, 0x00000024u, 0x0006015du,
+      0x00000006u, 0x00000026u, 0x00000018u, 0x00000000u, 0x0000001cu, 0x00050080u, 0x00000006u, 0x00000027u,
+      0x00000025u, 0x00000026u, 0x0003003eu, 0x00000022u, 0x00000027u, 0x0004003du, 0x00000006u, 0x00000029u,
+      0x00000010u, 0x0006016eu, 0x00000006u, 0x0000002au, 0x00000018u, 0x00000029u, 0x0000000cu, 0x0003003eu,
+      0x00000028u, 0x0000002au, 0x0004003du, 0x00000006u, 0x0000002cu, 0x00000010u, 0x0006016eu, 0x00000006u,
+      0x0000002du, 0x00000018u, 0x0000002cu, 0x0000001cu, 0x0003003eu, 0x0000002bu, 0x0000002du, 0x0004003du,
+      0x00000006u, 0x0000002fu, 0x00000010u, 0x0006016eu, 0x00000006u, 0x00000031u, 0x00000018u, 0x0000002fu,
+      0x00000030u, 0x0003003eu, 0x0000002eu, 0x00000031u, 0x0004003du, 0x00000006u, 0x00000033u, 0x00000010u,
+      0x0006016du, 0x00000006u, 0x00000034u, 0x00000018u, 0x00000033u, 0x0000000cu, 0x0003003eu, 0x00000032u,
+      0x00000034u, 0x0004003du, 0x00000006u, 0x0000003bu, 0x00000008u, 0x0004003du, 0x00000006u, 0x0000003du,
+      0x0000003cu, 0x0004003du, 0x00000006u, 0x0000003fu, 0x0000003eu, 0x000500c6u, 0x00000006u, 0x00000040u,
+      0x0000003du, 0x0000003fu, 0x0004003du, 0x00000006u, 0x00000042u, 0x00000041u, 0x000500c6u, 0x00000006u,
+      0x00000043u, 0x00000040u, 0x00000042u, 0x00050041u, 0x00000007u, 0x00000044u, 0x00000015u, 0x0000000cu,
+      0x0004003du, 0x00000006u, 0x00000045u, 0x00000044u, 0x000500c6u, 0x00000006u, 0x00000046u, 0x00000043u,
+      0x00000045u, 0x00050041u, 0x00000007u, 0x00000047u, 0x00000015u, 0x0000001cu, 0x0004003du, 0x00000006u,
+      0x00000048u, 0x00000047u, 0x000500c6u, 0x00000006u, 0x00000049u, 0x00000046u, 0x00000048u, 0x00050041u,
+      0x00000007u, 0x0000004au, 0x00000015u, 0x00000030u, 0x0004003du, 0x00000006u, 0x0000004bu, 0x0000004au,
+      0x000500c6u, 0x00000006u, 0x0000004cu, 0x00000049u, 0x0000004bu, 0x00050041u, 0x00000007u, 0x0000004du,
+      0x00000015u, 0x00000018u, 0x0004003du, 0x00000006u, 0x0000004eu, 0x0000004du, 0x000500c6u, 0x00000006u,
+      0x0000004fu, 0x0000004cu, 0x0000004eu, 0x0004003du, 0x00000006u, 0x00000050u, 0x0000001au, 0x000500c6u,
+      0x00000006u, 0x00000051u, 0x0000004fu, 0x00000050u, 0x0004003du, 0x00000006u, 0x00000052u, 0x0000001eu,
+      0x000500c6u, 0x00000006u, 0x00000053u, 0x00000051u, 0x00000052u, 0x0004003du, 0x00000006u, 0x00000054u,
+      0x00000022u, 0x000500c6u, 0x00000006u, 0x00000055u, 0x00000053u, 0x00000054u, 0x0004003du, 0x00000006u,
+      0x00000056u, 0x00000028u, 0x000500c6u, 0x00000006u, 0x00000057u, 0x00000055u, 0x00000056u, 0x0004003du,
+      0x00000006u, 0x00000058u, 0x0000002bu, 0x000500c6u, 0x00000006u, 0x00000059u, 0x00000057u, 0x00000058u,
+      0x0004003du, 0x00000006u, 0x0000005au, 0x0000002eu, 0x000500c6u, 0x00000006u, 0x0000005bu, 0x00000059u,
+      0x0000005au, 0x0004003du, 0x00000006u, 0x0000005cu, 0x00000032u, 0x000500c6u, 0x00000006u, 0x0000005du,
+      0x0000005bu, 0x0000005cu, 0x00060041u, 0x0000005eu, 0x0000005fu, 0x00000038u, 0x0000003au, 0x0000003bu,
+      0x0003003eu, 0x0000005fu, 0x0000005du, 0x000100fdu, 0x00010038u,
+   };
+
+   assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   const VkApplicationInfo app_info = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "cs_quad_ssc",
+      .apiVersion = VK_API_VERSION_1_3,
+   };
+   const VkInstanceCreateInfo inst_ci = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app_info,
+   };
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&inst_ci, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkGetPhysicalDeviceProperties2);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, &pdev) == VK_SUCCESS);
+
+   VkPhysicalDeviceSubgroupProperties sg_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+   };
+   VkPhysicalDeviceSubgroupSizeControlProperties ssc_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+      .pNext = &sg_props,
+   };
+   VkPhysicalDeviceProperties2 props2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+      .pNext = &ssc_props,
+   };
+   p_vkGetPhysicalDeviceProperties2(pdev, &props2);
+   assert(sg_props.subgroupSize == 128U);
+   assert((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT) != 0U);
+   assert(ssc_props.minSubgroupSize == 32U);
+   assert(ssc_props.maxSubgroupSize == 128U);
+   assert(ssc_props.maxComputeWorkgroupSubgroups == 32U);
+   assert(ssc_props.requiredSubgroupSizeStages == VK_SHADER_STAGE_COMPUTE_BIT);
+
+   VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pep_feat = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
+      .pipelineExecutableInfo = VK_TRUE,
+   };
+   VkPhysicalDeviceVulkan13Features feat13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &pep_feat,
+      .subgroupSizeControl = VK_TRUE,
+      .computeFullSubgroups = VK_TRUE,
+   };
+   const char *dev_exts[] = { VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME };
+   const float qprio = 1.0f;
+   const VkDeviceQueueCreateInfo qci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0U,
+      .queueCount = 1U,
+      .pQueuePriorities = &qprio,
+   };
+   const VkDeviceCreateInfo dci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &feat13,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &qci,
+      .enabledExtensionCount = 1U,
+      .ppEnabledExtensionNames = dev_exts,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &dci, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreatePipelineCache);
+   LOAD_DEV(vkDestroyPipelineCache);
+   LOAD_DEV(vkCreateComputePipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkGetPipelineExecutablePropertiesKHR);
+
+   const VkDescriptorSetLayoutBinding bind = {
+      .binding = 0U,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .descriptorCount = 1U,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo dsl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1U,
+      .pBindings = &bind,
+   };
+   VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+   assert(p_vkCreateDescriptorSetLayout(device, &dsl_ci, NULL, &dsl) == VK_SUCCESS);
+   const VkPipelineLayoutCreateInfo pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1U,
+      .pSetLayouts = &dsl,
+   };
+   VkPipelineLayout pl = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &pl_ci, NULL, &pl) == VK_SUCCESS);
+   const VkShaderModuleCreateInfo sm_ci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(cs_sg_quad_ssc_spv),
+      .pCode = cs_sg_quad_ssc_spv,
+   };
+   VkShaderModule sm = VK_NULL_HANDLE;
+   assert(p_vkCreateShaderModule(device, &sm_ci, NULL, &sm) == VK_SUCCESS);
+   const VkPipelineCacheCreateInfo pc_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+   };
+   VkPipelineCache pc = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineCache(device, &pc_ci, NULL, &pc) == VK_SUCCESS);
+
+   const struct {
+      uint32_t req;
+      VkPipelineShaderStageCreateFlags stage_flags;
+      uint32_t expected;
+      bool check_cache_hit;
+   } cases[] = {
+      { 0U, 0U, 128U, false },
+      { 0U, VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT, 128U, false },
+      { 32U, 0U, 32U, true },
+      { 64U, 0U, 64U, true },
+      { 128U, 0U, 128U, true },
+      { 32U, VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT, 32U, false },
+      { 64U, VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT, 64U, false },
+      { 128U, VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT, 128U, false },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+         .requiredSubgroupSize = cases[i].req,
+      };
+      VkComputePipelineCreateInfo cp_ci = {
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .pNext = cases[i].req ? &rss : NULL,
+            .flags = cases[i].stage_flags,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = sm,
+            .pName = "main",
+         },
+         .layout = pl,
+      };
+      VkPipeline pipe = VK_NULL_HANDLE;
+      assert(p_vkCreateComputePipelines(device, pc, 1U, &cp_ci, NULL, &pipe) == VK_SUCCESS);
+
+      VkPipelineInfoKHR pinfo = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR,
+         .pipeline = pipe,
+      };
+      uint32_t exec_count = 1U;
+      VkPipelineExecutablePropertiesKHR eprops = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR,
+      };
+      assert(p_vkGetPipelineExecutablePropertiesKHR(device, &pinfo, &exec_count, &eprops) == VK_SUCCESS);
+      assert(exec_count == 1U);
+      assert(eprops.subgroupSize == cases[i].expected);
+      p_vkDestroyPipeline(device, pipe, NULL);
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      if (!cases[i].check_cache_hit)
+         continue;
+      VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+         .requiredSubgroupSize = cases[i].req,
+      };
+      VkComputePipelineCreateInfo cp_ci = {
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+         .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .pNext = &rss,
+            .flags = cases[i].stage_flags,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = sm,
+            .pName = "main",
+         },
+         .layout = pl,
+      };
+      VkPipeline pipe = VK_NULL_HANDLE;
+      assert(p_vkCreateComputePipelines(device, pc, 1U, &cp_ci, NULL, &pipe) == VK_SUCCESS);
+
+      VkPipelineInfoKHR pinfo = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR,
+         .pipeline = pipe,
+      };
+      uint32_t exec_count = 1U;
+      VkPipelineExecutablePropertiesKHR eprops = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR,
+      };
+      assert(p_vkGetPipelineExecutablePropertiesKHR(device, &pinfo, &exec_count, &eprops) == VK_SUCCESS);
+      assert(exec_count == 1U);
+      assert(eprops.subgroupSize == cases[i].expected);
+      p_vkDestroyPipeline(device, pipe, NULL);
+   }
+
+   p_vkDestroyPipelineCache(device, pc, NULL);
+   p_vkDestroyShaderModule(device, sm, NULL);
+   p_vkDestroyPipelineLayout(device, pl, NULL);
+   p_vkDestroyDescriptorSetLayout(device, dsl, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   printf("PASS: CS QUAD_BIT + VK_EXT_subgroup_size_control (32/64/128) + cache key differentiation\n");
+   return 0;
+}
+
+static void check_cs_quad_and_ssc(void)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
+      assert(setenv("PVR_TEST_CS_QUAD_SSC_CHILD", "1", 1) == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
+   if (getenv("PVR_TEST_CS_QUAD_SSC_CHILD"))
+      return run_cs_quad_and_ssc();
    if (getenv("PVR_TEST_CSF4_LOCAL_ID_CHILD"))
       return run_csf4_local_id_keeps_wgid();
 
@@ -14425,5 +14757,6 @@ int main(void)
    check_depth_only_nofs_and_d24s8_swizzle();
    check_csf4_local_id_keeps_wgid("70.3.2448.1042", true);
    check_csf4_local_id_keeps_wgid("71.2.2448.1212", false);
+   check_cs_quad_and_ssc();
    return 0;
 }

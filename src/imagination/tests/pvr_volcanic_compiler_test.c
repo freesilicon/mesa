@@ -13917,7 +13917,7 @@ test_volcanic_butterfly_leading_barrier_and_vec_alu(pco_ctx *volcanic_ctx)
       nir_store_global_2x32(&b, red, addr, .write_mask = 1, .align_mul = 8);
 
       pco_data data = { 0 };
-      pco_nir_lower_subgroups(b.shader, 128U, true);
+      pco_nir_lower_subgroups(b.shader, 128U, 128U, true);
       pco_preprocess_nir(volcanic_ctx, b.shader, &data);
       pco_lower_nir(volcanic_ctx, b.shader, &data);
       pco_postprocess_nir(volcanic_ctx, b.shader, &data);
@@ -13970,7 +13970,7 @@ test_volcanic_butterfly_leading_barrier_and_vec_alu(pco_ctx *volcanic_ctx)
          .lower_subgroup_masks = true,
       });
       nir_opt_constant_folding(b.shader);
-      bool lowered = pco_nir_lower_subgroups(b.shader, 128U, true);
+      bool lowered = pco_nir_lower_subgroups(b.shader, 128U, 128U, true);
       test_check(lowered, "bfly_pack16_wg512_stride lowered subgroups");
       nir_validate_shader(b.shader, "bfly_pack16_wg512_stride");
 
@@ -15074,7 +15074,7 @@ test_volcanic_wave3c_subgroup_and_add64(pco_ctx *volcanic_ctx)
       nir_store_global_2x32(&b, res, addr, .write_mask = 1, .align_mul = 4);
 
       pco_data data = { .cs.workgroup_size = { 128U, 1U, 1U } };
-      pco_nir_lower_subgroups(b.shader, 128U, true);
+      pco_nir_lower_subgroups(b.shader, 128U, 128U, true);
       unsigned wg_barriers = 0U;
       nir_foreach_block(blk, b.impl) {
          nir_foreach_instr(instr, blk) {
@@ -15117,7 +15117,7 @@ test_volcanic_wave3c_subgroup_and_add64(pco_ctx *volcanic_ctx)
                                nir_imm_int(&b, 0));
       nir_store_global_2x32(&b, out, addr, .write_mask = 1, .align_mul = 4);
 
-      pco_nir_lower_subgroups(b.shader, 128U, true);
+      pco_nir_lower_subgroups(b.shader, 128U, 128U, true);
       unsigned sg_barriers = 0U;
       bool has_sg_vec4 = false;
       nir_foreach_variable_with_modes(var, b.shader, nir_var_mem_shared) {
