@@ -362,7 +362,7 @@ static void pvr_physical_device_get_supported_features(
       .shaderSampledImageArrayNonUniformIndexing = is_volcanic,
       .shaderStorageBufferArrayNonUniformIndexing = is_volcanic,
       .shaderStorageImageArrayNonUniformIndexing = is_volcanic,
-      .shaderInputAttachmentArrayNonUniformIndexing = false,
+      .shaderInputAttachmentArrayNonUniformIndexing = is_volcanic,
       .shaderUniformTexelBufferArrayNonUniformIndexing = is_volcanic,
       .shaderStorageTexelBufferArrayNonUniformIndexing = is_volcanic,
       .descriptorBindingUniformBufferUpdateAfterBind = is_volcanic,
