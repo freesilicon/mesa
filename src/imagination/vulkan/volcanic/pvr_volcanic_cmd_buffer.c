@@ -5551,6 +5551,9 @@ static void pvr_volcanic_cmd_copy_buffer_image(
          handled = to_image
                       ? pvr_volcanic_try_gpu_fbcdc_b2i(cmd_buffer, buf, img, r)
                       : pvr_volcanic_try_gpu_fbcdc_i2b(cmd_buffer, buf, img, r);
+      } else if (gpu_base_ok &&
+                 img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+         handled = pvr_volcanic_try_gpu_d32s8_b2i(cmd_buffer, buf, img, r, to_image);
       } else if (gpu_base_ok && img->memlayout == PVR_MEMLAYOUT_TWIDDLED) {
          handled = pvr_volcanic_try_gpu_twiddle_b2i(cmd_buffer, buf, img, r, to_image);
       }
