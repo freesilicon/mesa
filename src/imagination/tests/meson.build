@@ -20,6 +20,25 @@ test(
   suite : ['imagination'],
 )
 
+pvr_volcanic_diag_telemetry_test = executable(
+  'pvr_volcanic_diag_telemetry_test',
+  files('pvr_volcanic_diag_telemetry_test.c'),
+  include_directories : [
+    include_directories('../vulkan/volcanic'),
+    inc_imagination,
+    inc_include,
+    inc_src,
+  ],
+  dependencies : [idep_mesautil],
+  c_args : [imagination_c_args, no_override_init_args, '-DPVR_VOLCANIC_DIAG_TELEMETRY'],
+)
+
+test(
+  'pvr_volcanic_diag_telemetry',
+  pvr_volcanic_diag_telemetry_test,
+  suite : ['imagination'],
+)
+
 pvr_volcanic_csbgen_test = executable(
   'pvr_volcanic_csbgen_test',
   [

@@ -1,0 +1,239 @@
+/*
+ * Copyright © 2026 FreeSilicon.org
+ * SPDX-License-Identifier: MIT
+ *
+ * Host unit tests for FreePVRStats diagnostic telemetry wait-reason
+ * attribution, nested scope restoration, sub-cmd counters, counter reset,
+ * and backward-compatible schema v1 JSON formatting.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../vulkan/volcanic/pvr_volcanic_diag_telemetry.c"
+
+#define CHECK(cond) \
+   do { \
+      if (!(cond)) { \
+         fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+         abort(); \
+      } \
+   } while (0)
+
+static void
+record_wait_with_ms(uint64_t ms)
+{
+   struct pvr_diag_op_token tok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+   CHECK(tok.active == 1U);
+   tok.start_ns -= ms * 1000000ULL;
+   PVR_DIAG_OP_END(tok);
+}
+
+static void
+helper_early_return_tess(void)
+{
+   PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_TESS);
+   record_wait_with_ms(4ULL);
+   return;
+}
+
+static int
+worker_tls_isolation(void *arg)
+{
+   (void)arg;
+   CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+   {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INTERNAL);
+      CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_INTERNAL);
+      record_wait_with_ms(7ULL);
+   }
+   CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+   return 0;
+}
+
+int
+main(void)
+{
+   call_once(&g_diag_once, pvr_diag_init_once);
+
+   /* Disabled path: macros must be no-ops and leave TLS/counters untouched. */
+   atomic_store_explicit(&g_diag.enabled, false, memory_order_release);
+   atomic_store_explicit(&g_diag.epoch, 0U, memory_order_release);
+   pvr_diag_reset_counters();
+   {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_TRANSFER);
+      CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+      struct pvr_diag_op_token tok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+      CHECK(tok.active == 0U);
+      PVR_DIAG_OP_END(tok);
+      PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_GFX);
+   }
+   CHECK(atomic_load_explicit(&g_diag.fence_wait_count, memory_order_relaxed) == 0U);
+   CHECK(atomic_load_explicit(&g_diag.sub_cmd_count[PVR_DIAG_SUB_GFX],
+                              memory_order_relaxed) == 0U);
+
+   /* Enabled path: attribution, nesting, early return, and TLS isolation. */
+   const uint64_t epoch = 0x123456789abcdef0ULL;
+   pvr_diag_reset_counters();
+   atomic_store_explicit(&g_diag.epoch, epoch, memory_order_release);
+   atomic_store_explicit(&g_diag.enabled, true, memory_order_release);
+
+   /* Default TLS reason is APP. */
+   record_wait_with_ms(1ULL);
+
+   {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_TRANSFER);
+      record_wait_with_ms(2ULL);
+   }
+   CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+
+   /* Nested scope + early return inside inner scope. */
+   {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_QUERY);
+      helper_early_return_tess();
+      CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_QUERY);
+      record_wait_with_ms(3ULL);
+   }
+   CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+
+   /* Nested INDIRECT -> EXT -> restored INDIRECT -> restored APP. */
+   {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
+      record_wait_with_ms(5ULL);
+      {
+         PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_EXT);
+         record_wait_with_ms(6ULL);
+      }
+      CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_INDIRECT);
+      record_wait_with_ms(8ULL);
+   }
+   CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+
+   /* Out-of-bounds reason clamps to APP and restores cleanly. */
+   {
+      PVR_DIAG_WAIT_SCOPE((enum pvr_diag_wait_reason)99);
+      CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+      record_wait_with_ms(0ULL);
+   }
+   CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+
+   /* Snapshot reason at op_begin survives scope exit before op_end. */
+   struct pvr_diag_op_token escaping_tok = { 0 };
+   {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_TRANSFER);
+      escaping_tok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+      escaping_tok.start_ns -= 9ULL * 1000000ULL;
+   }
+   CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+   PVR_DIAG_OP_END(escaping_tok);
+
+   /* Worker thread TLS isolation check. */
+   {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_QUERY);
+      thrd_t thr;
+      CHECK(thrd_create(&thr, worker_tls_isolation, NULL) == thrd_success);
+      int thr_rc = -1;
+      CHECK(thrd_join(thr, &thr_rc) == thrd_success);
+      CHECK(thr_rc == 0);
+      CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_QUERY);
+   }
+   CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+
+   /* Sub-cmd counters. */
+   for (int i = 0; i < 1; i++)
+      PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_GFX);
+   for (int i = 0; i < 2; i++)
+      PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_COMP);
+   for (int i = 0; i < 3; i++)
+      PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_XFER);
+   for (int i = 0; i < 4; i++)
+      PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_QUERY);
+   for (int i = 0; i < 5; i++)
+      PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_INDIRECT);
+
+   /* Verify fence_wait_count == sum(wait_reason_count). */
+   uint64_t wait_sum = 0U;
+   for (int i = 0; i < PVR_DIAG_WAIT_REASON_COUNT; i++) {
+      wait_sum += atomic_load_explicit(&g_diag.wait_reason_count[i],
+                                       memory_order_relaxed);
+   }
+   CHECK(wait_sum == 10U);
+   CHECK(atomic_load_explicit(&g_diag.fence_wait_count,
+                              memory_order_relaxed) == wait_sum);
+
+   /* Verify formatted JSON includes all v1 fields + additive wait/sub fields. */
+   char line[PVR_DIAG_LINE_MAX];
+   int n = pvr_diag_format_sample(line, sizeof(line), 123456789ULL);
+   CHECK(n > 0 && n < (int)sizeof(line));
+
+   char expected_prefix[256];
+   snprintf(expected_prefix, sizeof(expected_prefix),
+            "{\"v\":1,\"seq\":1,\"pid\":%d,"
+            "\"counter_epoch\":\"123456789abcdef0\","
+            "\"reporter_scope\":\"process\",\"device_id\":null,"
+            "\"mono_ns\":123456789,"
+            "\"compile_count\":0,\"compile_ns\":0,"
+            "\"fence_wait_count\":10,\"fence_wait_ns\":",
+            (int)getpid());
+   CHECK(strncmp(line, expected_prefix, strlen(expected_prefix)) == 0);
+
+   CHECK(strstr(line, "\"submit_count\":0,\"present_count\":0,"
+                      "\"alloc_requested_bytes\":0,"
+                      "\"bptc_transcode_count\":0,\"bptc_transcode_ns\":0,"
+                      "\"inflight_count\":0,\"oldest_op_type\":null,"
+                      "\"oldest_op_age_ms\":0,"
+                      "\"slow_op_count\":0,\"max_op_ms\":") != NULL);
+   CHECK(strstr(line, "\"wait_cnt\":{\"app\":2,\"xfer\":2,\"qry\":1,"
+                      "\"ind\":2,\"tess\":1,\"ext\":1,\"int\":1}") != NULL);
+   CHECK(strstr(line, "\"sub_cnt\":{\"gfx\":1,\"comp\":2,\"xfer\":3,"
+                      "\"qry\":4,\"ind\":5}") != NULL);
+   CHECK(strstr(line, "\"wait_ms\":{\"app\":1,\"xfer\":11,\"qry\":3,"
+                      "\"ind\":13,\"tess\":4,\"ext\":6,\"int\":7}") != NULL);
+
+   /* Worst-case UINT64_MAX formatting must fit comfortably in PVR_DIAG_LINE_MAX. */
+   atomic_store_explicit(&g_diag.compile_count, UINT64_MAX, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_ns, UINT64_MAX, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.fence_wait_count, UINT64_MAX, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.fence_wait_ns, UINT64_MAX, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.submit_count, UINT64_MAX, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.present_count, UINT64_MAX, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.alloc_requested_bytes, UINT64_MAX, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.bptc_transcode_count, UINT64_MAX, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.bptc_transcode_ns, UINT64_MAX, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.slow_op_count, UINT64_MAX, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.max_op_ms, UINT64_MAX, memory_order_relaxed);
+   for (int i = 0; i < PVR_DIAG_WAIT_REASON_COUNT; i++) {
+      atomic_store_explicit(&g_diag.wait_reason_count[i], UINT64_MAX,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.wait_reason_ns[i], UINT64_MAX,
+                            memory_order_relaxed);
+   }
+   for (int i = 0; i < PVR_DIAG_SUB_COUNT; i++) {
+      atomic_store_explicit(&g_diag.sub_cmd_count[i], UINT64_MAX,
+                            memory_order_relaxed);
+   }
+   g_diag.seq = UINT64_MAX - 1U;
+   n = pvr_diag_format_sample(line, sizeof(line), UINT64_MAX);
+   CHECK(n > 0 && n < PVR_DIAG_LINE_MAX);
+   printf("worst_case_json_len=%d max=%d\n", n, PVR_DIAG_LINE_MAX);
+
+   /* Reset clears wait-reason and sub-cmd counters too. */
+   pvr_diag_reset_counters();
+   for (int i = 0; i < PVR_DIAG_WAIT_REASON_COUNT; i++) {
+      CHECK(atomic_load_explicit(&g_diag.wait_reason_count[i],
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.wait_reason_ns[i],
+                                 memory_order_relaxed) == 0U);
+   }
+   for (int i = 0; i < PVR_DIAG_SUB_COUNT; i++) {
+      CHECK(atomic_load_explicit(&g_diag.sub_cmd_count[i],
+                                 memory_order_relaxed) == 0U);
+   }
+
+   atomic_store_explicit(&g_diag.enabled, false, memory_order_release);
+   atomic_store_explicit(&g_diag.epoch, 0U, memory_order_release);
+
+   printf("pvr_volcanic_diag_telemetry_test: PASS\n");
+   return 0;
+}
