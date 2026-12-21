@@ -1310,6 +1310,195 @@ static void pvr_volcanic_queue_release_sync(struct pvr_device *device,
    vk_sync_destroy(&device->vk, sync);
 }
 
+static void pvr_volcanic_queue_advance_completed_seq(struct pvr_queue *queue,
+                                                     uint64_t seq)
+{
+   uint64_t cur = __atomic_load_n(&queue->volcanic_completed_seq,
+                                  __ATOMIC_ACQUIRE);
+   while (seq > cur) {
+      if (__atomic_compare_exchange_n(&queue->volcanic_completed_seq,
+                                      &cur,
+                                      seq,
+                                      true,
+                                      __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE)) {
+         break;
+      }
+   }
+}
+
+static struct vk_sync *
+pvr_volcanic_queue_find_covering_sync_locked(struct pvr_queue *owner,
+                                             uint64_t seq,
+                                             uint64_t *sync_seq_out)
+{
+   for (uint32_t i = 0U; i < owner->volcanic_rt_ckpt_count; i++) {
+      const uint32_t slot =
+         (owner->volcanic_rt_ckpt_head + i) % PVR_VOLCANIC_RT_CKPT_MAX;
+      if (owner->volcanic_rt_ckpt[slot].sync &&
+          owner->volcanic_rt_ckpt[slot].seq >= seq) {
+         *sync_seq_out = owner->volcanic_rt_ckpt[slot].seq;
+         return owner->volcanic_rt_ckpt[slot].sync;
+      }
+   }
+   if (owner->volcanic_wait_sync && owner->volcanic_wait_sync_seq >= seq) {
+      *sync_seq_out = owner->volcanic_wait_sync_seq;
+      return owner->volcanic_wait_sync;
+   }
+   *sync_seq_out = 0ULL;
+   return NULL;
+}
+
+static struct vk_sync *
+pvr_volcanic_queue_set_wait_sync_ckpt(struct pvr_device *device,
+                                      struct pvr_queue *queue,
+                                      struct vk_sync *new_sync,
+                                      uint64_t new_seq,
+                                      bool allow_ckpt)
+{
+   struct vk_sync *retired[PVR_VOLCANIC_RT_CKPT_MAX];
+   uint32_t retired_count = 0U;
+   const uint64_t completed =
+      __atomic_load_n(&queue->volcanic_completed_seq, __ATOMIC_ACQUIRE);
+
+   simple_mtx_lock(&queue->volcanic_wait_sync_mtx);
+   while (queue->volcanic_rt_ckpt_count > 0U) {
+      const uint32_t head = queue->volcanic_rt_ckpt_head;
+      if (queue->volcanic_rt_ckpt[head].seq > completed)
+         break;
+      retired[retired_count++] = queue->volcanic_rt_ckpt[head].sync;
+      queue->volcanic_rt_ckpt[head].sync = NULL;
+      queue->volcanic_rt_ckpt[head].seq = 0ULL;
+      queue->volcanic_rt_ckpt_head =
+         (head + 1U) % PVR_VOLCANIC_RT_CKPT_MAX;
+      queue->volcanic_rt_ckpt_count--;
+   }
+
+   struct vk_sync *old_sync = queue->volcanic_wait_sync;
+   const uint64_t old_seq = queue->volcanic_wait_sync_seq;
+   if (allow_ckpt && old_sync && old_seq > completed &&
+       old_seq >= queue->volcanic_rt_ckpt_last_seq +
+                     PVR_VOLCANIC_RT_CKPT_STRIDE &&
+       queue->volcanic_rt_ckpt_count < PVR_VOLCANIC_RT_CKPT_MAX) {
+      const uint32_t tail =
+         (queue->volcanic_rt_ckpt_head + queue->volcanic_rt_ckpt_count) %
+         PVR_VOLCANIC_RT_CKPT_MAX;
+      queue->volcanic_rt_ckpt[tail].sync = old_sync;
+      queue->volcanic_rt_ckpt[tail].seq = old_seq;
+      queue->volcanic_rt_ckpt_count++;
+      queue->volcanic_rt_ckpt_last_seq = old_seq;
+      old_sync = NULL;
+   }
+   queue->volcanic_wait_sync = new_sync;
+   queue->volcanic_wait_sync_seq = new_sync ? new_seq : 0ULL;
+   simple_mtx_unlock(&queue->volcanic_wait_sync_mtx);
+
+   for (uint32_t i = 0U; i < retired_count; i++)
+      pvr_volcanic_queue_release_sync(device, queue, retired[i]);
+   return old_sync;
+}
+
+static struct vk_sync *
+pvr_volcanic_queue_set_wait_sync(struct pvr_queue *queue,
+                                 struct vk_sync *new_sync,
+                                 uint64_t new_seq)
+{
+   return pvr_volcanic_queue_set_wait_sync_ckpt(queue->device,
+                                                queue,
+                                                new_sync,
+                                                new_seq,
+                                                false);
+}
+
+int pvr_volcanic_queue_seq_poll_ready(struct pvr_device *device,
+                                      uint32_t queue_idx,
+                                      uint64_t seq)
+{
+   if (seq == 0ULL)
+      return 1;
+   if (!device || !device->queues || queue_idx >= device->queue_count)
+      return (device && p_atomic_read(&device->volcanic_unquiesced_loss)) ? -1 : 1;
+
+   struct pvr_queue *owner = &device->queues[queue_idx];
+   if (__atomic_load_n(&owner->volcanic_completed_seq, __ATOMIC_ACQUIRE) >= seq)
+      return 1;
+
+   simple_mtx_lock(&owner->volcanic_wait_sync_mtx);
+   if (__atomic_load_n(&owner->volcanic_completed_seq, __ATOMIC_ACQUIRE) >= seq) {
+      simple_mtx_unlock(&owner->volcanic_wait_sync_mtx);
+      return 1;
+   }
+   uint64_t sync_seq = 0ULL;
+   struct vk_sync *poll_sync =
+      pvr_volcanic_queue_find_covering_sync_locked(owner, seq, &sync_seq);
+   if (!poll_sync) {
+      simple_mtx_unlock(&owner->volcanic_wait_sync_mtx);
+      /* Fail closed if the covering wait sync is missing or older than seq. */
+      return p_atomic_read(&device->volcanic_unquiesced_loss) ? -1 : 0;
+   }
+
+   /* Zero-timeout wait polls srv_sync->fd directly without dup()/close(). */
+   VkResult res =
+      vk_sync_wait(&device->vk, poll_sync, 0, VK_SYNC_WAIT_COMPLETE, 0);
+   simple_mtx_unlock(&owner->volcanic_wait_sync_mtx);
+   if (res == VK_SUCCESS) {
+      pvr_volcanic_queue_advance_completed_seq(owner, sync_seq);
+      return 1;
+   }
+   if (res == VK_TIMEOUT)
+      return 0;
+   return -1;
+}
+
+void pvr_volcanic_queue_wait_seq_timeout(struct pvr_device *device,
+                                         uint32_t queue_idx,
+                                         uint64_t seq,
+                                         uint64_t timeout_ms)
+{
+   if (seq == 0ULL || !device || !device->queues ||
+       queue_idx >= device->queue_count)
+      return;
+
+   struct pvr_queue *owner = &device->queues[queue_idx];
+   if (__atomic_load_n(&owner->volcanic_completed_seq, __ATOMIC_ACQUIRE) >= seq)
+      return;
+
+   int wait_fd = -1;
+   uint64_t sync_seq = 0ULL;
+   simple_mtx_lock(&owner->volcanic_wait_sync_mtx);
+   if (__atomic_load_n(&owner->volcanic_completed_seq, __ATOMIC_ACQUIRE) >= seq) {
+      simple_mtx_unlock(&owner->volcanic_wait_sync_mtx);
+      return;
+   }
+   struct vk_sync *cover_sync =
+      pvr_volcanic_queue_find_covering_sync_locked(owner, seq, &sync_seq);
+   VkResult exp_res = VK_ERROR_DEVICE_LOST;
+   if (cover_sync)
+      exp_res = vk_sync_export_sync_file(&device->vk, cover_sync, &wait_fd);
+   simple_mtx_unlock(&owner->volcanic_wait_sync_mtx);
+
+   if (exp_res != VK_SUCCESS)
+      return;
+   if (wait_fd < 0) {
+      pvr_volcanic_queue_advance_completed_seq(owner, sync_seq);
+      return;
+   }
+
+   struct pollfd pfd = {
+      .fd = wait_fd,
+      .events = POLLIN,
+   };
+   int ret;
+   do {
+      ret = poll(&pfd, 1, (int)MIN2(timeout_ms, (uint64_t)INT_MAX));
+   } while (ret < 0 && errno == EINTR);
+   if (ret > 0 && !(pfd.revents & (POLLERR | POLLNVAL)) &&
+       pvr_sync_fd_check_status(wait_fd) == 0) {
+      pvr_volcanic_queue_advance_completed_seq(owner, sync_seq);
+   }
+   close(wait_fd);
+}
+
 static void pvr_volcanic_clear_geom_wait_sync(struct pvr_device *device,
                                               struct pvr_queue *queue)
 {
@@ -1570,28 +1759,38 @@ VkResult pvr_volcanic_submit_compute_sub_cmd(
             mres = device->ws->ops->null_job_submit(device->ws, waits, 2U, &sig);
          }
          if (mres == VK_SUCCESS) {
+            const uint64_t cur_seq =
+               __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED);
             pvr_volcanic_clear_geom_wait_sync(device, queue);
             queue->volcanic_geom_wait_sync = signal_sync;
-            pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_wait_sync);
-            queue->volcanic_wait_sync = merged_wait;
+            struct vk_sync *old_wait =
+               pvr_volcanic_queue_set_wait_sync(queue, merged_wait, cur_seq);
+            if (old_wait)
+               pvr_volcanic_queue_release_sync(device, queue, old_wait);
             queue->volcanic_wait_sync_is_frag_only = true;
          } else {
             /* Fail-closed: drain prior frag before dropping it from wait_sync. */
             if (merged_wait)
                pvr_volcanic_queue_release_sync(device, queue, merged_wait);
             VkResult wres = pvr_volcanic_wait_queue_sync_complete(queue);
+            const uint64_t cur_seq =
+               __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED);
             pvr_volcanic_clear_geom_wait_sync(device, queue);
-            if (queue->volcanic_wait_sync)
-               pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_wait_sync);
-            queue->volcanic_wait_sync = signal_sync;
+            struct vk_sync *old_wait =
+               pvr_volcanic_queue_set_wait_sync(queue, signal_sync, cur_seq);
+            if (old_wait)
+               pvr_volcanic_queue_release_sync(device, queue, old_wait);
             if (result == VK_SUCCESS && wres != VK_SUCCESS)
                result = wres;
          }
       } else {
+         const uint64_t cur_seq =
+            __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED);
          pvr_volcanic_clear_geom_wait_sync(device, queue);
-         if (queue->volcanic_wait_sync)
-            pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_wait_sync);
-         queue->volcanic_wait_sync = signal_sync;
+         struct vk_sync *old_wait =
+            pvr_volcanic_queue_set_wait_sync(queue, signal_sync, cur_seq);
+         if (old_wait)
+            pvr_volcanic_queue_release_sync(device, queue, old_wait);
       }
    }
 
@@ -1713,9 +1912,12 @@ static VkResult pvr_volcanic_process_queue_waits(
       pvr_volcanic_clear_geom_wait_sync(device, queue);
    else
       queue->volcanic_wait_sync_is_frag_only = false;
-   if (queue->volcanic_wait_sync)
-      pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_wait_sync);
-   queue->volcanic_wait_sync = merged_wait;
+   const uint64_t cur_seq =
+      __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED);
+   struct vk_sync *old_wait =
+      pvr_volcanic_queue_set_wait_sync(queue, merged_wait, cur_seq);
+   if (old_wait)
+      pvr_volcanic_queue_release_sync(device, queue, old_wait);
 
    return VK_SUCCESS;
 }
@@ -1904,6 +2106,121 @@ out:
    return res;
 }
 
+static VkResult
+pvr_volcanic_wait_queue_seq(struct pvr_queue *waiter,
+                            uint32_t owner_idx,
+                            uint64_t target_seq)
+{
+   struct pvr_device *device = waiter->device;
+
+   if (target_seq == 0ULL)
+      return VK_SUCCESS;
+   if (!device->queues || owner_idx >= device->queue_count) {
+      pvr_volcanic_mark_unquiesced_loss(device);
+      return vk_device_set_lost(&device->vk,
+                                "render-target slot owner queue unavailable");
+   }
+
+   struct pvr_queue *owner = &device->queues[owner_idx];
+   if (__atomic_load_n(&owner->volcanic_completed_seq, __ATOMIC_ACQUIRE) >=
+       target_seq) {
+      return VK_SUCCESS;
+   }
+
+   /* Same-queue wait: caller already serializes submissions on owner. Wait on
+    * the oldest covering checkpoint sync instead of draining the whole queue.
+    */
+   if (owner == waiter) {
+      simple_mtx_lock(&owner->volcanic_wait_sync_mtx);
+      uint64_t cover_seq = 0ULL;
+      struct vk_sync *cover_sync =
+         pvr_volcanic_queue_find_covering_sync_locked(owner,
+                                                      target_seq,
+                                                      &cover_seq);
+      simple_mtx_unlock(&owner->volcanic_wait_sync_mtx);
+      if (!cover_sync) {
+         pvr_volcanic_mark_unquiesced_loss(device);
+         return vk_device_set_lost(&device->vk,
+                                   "render-target slot sync sequence incomplete");
+      }
+
+      struct pvr_diag_op_token diag_tok =
+         PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+      VkResult res = VK_SUCCESS;
+      const uint64_t overall_deadline = pvr_volcanic_get_max_abs_timeout_ns();
+      for (;;) {
+         VkResult interrupt_res = pvr_volcanic_queue_check_wait_interrupt(owner);
+         if (interrupt_res != VK_SUCCESS) {
+            res = interrupt_res;
+            break;
+         }
+         const uint64_t poll_deadline =
+            (uint64_t)os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL);
+         const uint64_t step_deadline = MIN2(poll_deadline, overall_deadline);
+         VkResult result;
+         {
+            PVR_DIAG_SUPPRESS_FENCE_WAIT_SCOPE();
+            result = vk_sync_wait(&device->vk,
+                                  cover_sync,
+                                  0,
+                                  VK_SYNC_WAIT_COMPLETE,
+                                  step_deadline);
+         }
+         if (result != VK_TIMEOUT) {
+            res = result;
+            break;
+         }
+         if (overall_deadline != UINT64_MAX &&
+             (step_deadline == overall_deadline ||
+              (uint64_t)os_time_get_nano() >= overall_deadline)) {
+            res = vk_device_set_lost(&device->vk, "Maximum timeout exceeded!");
+            break;
+         }
+      }
+      PVR_DIAG_OP_END(diag_tok);
+      if (res == VK_SUCCESS)
+         pvr_volcanic_queue_advance_completed_seq(owner, cover_seq);
+      return res;
+   }
+
+   /* Cross-queue wait: snapshot a duped sync_file fd under owner's leaf lock
+    * and block outside all locks.
+    */
+   int wait_fd = -1;
+   uint64_t sync_seq = 0ULL;
+   simple_mtx_lock(&owner->volcanic_wait_sync_mtx);
+   if (__atomic_load_n(&owner->volcanic_completed_seq, __ATOMIC_ACQUIRE) >=
+       target_seq) {
+      simple_mtx_unlock(&owner->volcanic_wait_sync_mtx);
+      return VK_SUCCESS;
+   }
+   struct vk_sync *wait_sync =
+      pvr_volcanic_queue_find_covering_sync_locked(owner,
+                                                   target_seq,
+                                                   &sync_seq);
+   VkResult exp_res = VK_ERROR_DEVICE_LOST;
+   if (wait_sync)
+      exp_res = vk_sync_export_sync_file(&device->vk, wait_sync, &wait_fd);
+   simple_mtx_unlock(&owner->volcanic_wait_sync_mtx);
+
+   if (exp_res != VK_SUCCESS) {
+      pvr_volcanic_mark_unquiesced_loss(device);
+      return vk_device_set_lost(&device->vk,
+                                "cross-queue render-target sync export failed (%d)",
+                                exp_res);
+   }
+   if (wait_fd < 0) {
+      pvr_volcanic_queue_advance_completed_seq(owner, sync_seq);
+      return VK_SUCCESS;
+   }
+
+   VkResult wait_res = pvr_volcanic_wait_pending_sync_fd(waiter, wait_fd);
+   close(wait_fd);
+   if (wait_res == VK_SUCCESS)
+      pvr_volcanic_queue_advance_completed_seq(owner, sync_seq);
+   return wait_res;
+}
+
 static uint32_t
 pvr_volcanic_rt_slot_claim_locked(struct pvr_rt_dataset *rt_dataset)
 {
@@ -1911,6 +2228,7 @@ pvr_volcanic_rt_slot_claim_locked(struct pvr_rt_dataset *rt_dataset)
 
    assert(!rt_dataset->rt_datas[idx].slot_busy);
    assert(rt_dataset->rt_datas[idx].inflight_sync_fd < 0);
+   assert(rt_dataset->rt_datas[idx].inflight_seq == 0ULL);
    rt_dataset->rt_datas[idx].slot_busy = true;
    rt_dataset->rt_datas[idx].slot_gen++;
    rt_dataset->rt_data_idx = (idx + 1U) % ARRAY_SIZE(rt_dataset->rt_datas);
@@ -1990,6 +2308,39 @@ pvr_volcanic_rt_slot_acquire(struct pvr_queue *queue,
             }
             continue;
          }
+      } else if (rt_dataset->rt_datas[idx].inflight_seq > 0ULL) {
+         const uint32_t owner_idx = rt_dataset->rt_datas[idx].inflight_queue_idx;
+         const uint64_t owner_seq = rt_dataset->rt_datas[idx].inflight_seq;
+         const int poll_ret =
+            pvr_volcanic_queue_seq_poll_ready(device, owner_idx, owner_seq);
+         if (poll_ret > 0) {
+            rt_dataset->rt_datas[idx].inflight_queue_idx = UINT32_MAX;
+            rt_dataset->rt_datas[idx].inflight_seq = 0ULL;
+         } else if (poll_ret < 0) {
+            rt_dataset->rt_datas[idx].inflight_queue_idx = UINT32_MAX;
+            rt_dataset->rt_datas[idx].inflight_seq = 0ULL;
+            mtx_unlock(&rt_dataset->volcanic_slot_mtx);
+            pvr_volcanic_mark_unquiesced_loss(device);
+            return vk_device_set_lost(&device->vk,
+                                      "render-target slot fence error");
+         } else {
+            const uint64_t wait_gen = rt_dataset->rt_datas[idx].slot_gen;
+            mtx_unlock(&rt_dataset->volcanic_slot_mtx);
+
+            VkResult wait_res =
+               pvr_volcanic_wait_queue_seq(queue, owner_idx, owner_seq);
+            if (wait_res != VK_SUCCESS)
+               return wait_res;
+
+            mtx_lock(&rt_dataset->volcanic_slot_mtx);
+            if (rt_dataset->rt_datas[idx].slot_gen == wait_gen &&
+                rt_dataset->rt_datas[idx].inflight_queue_idx == owner_idx &&
+                rt_dataset->rt_datas[idx].inflight_seq == owner_seq) {
+               rt_dataset->rt_datas[idx].inflight_queue_idx = UINT32_MAX;
+               rt_dataset->rt_datas[idx].inflight_seq = 0ULL;
+            }
+            continue;
+         }
       }
 
       *slot_idx_out = pvr_volcanic_rt_slot_claim_locked(rt_dataset);
@@ -2005,10 +2356,13 @@ pvr_volcanic_rt_slot_try_acquire(struct pvr_queue *queue,
                                  struct pvr_rt_dataset *rt_dataset,
                                  uint32_t *slot_idx_out,
                                  bool *acquired_out,
-                                 bool *all_busy_out)
+                                 bool *all_busy_out,
+                                 uint32_t *polled_busy_mask_inout)
 {
    struct pvr_device *device = queue->device;
    const uint32_t num_slots = ARRAY_SIZE(rt_dataset->rt_datas);
+   uint32_t local_busy_mask =
+      polled_busy_mask_inout ? *polled_busy_mask_inout : 0U;
 
    *acquired_out = false;
    if (all_busy_out)
@@ -2040,11 +2394,42 @@ pvr_volcanic_rt_slot_try_acquire(struct pvr_queue *queue,
       } else {
          next_busy = true;
       }
+   } else if (!next_busy && rt_dataset->rt_datas[idx].inflight_seq > 0ULL) {
+      const uint32_t owner_idx = rt_dataset->rt_datas[idx].inflight_queue_idx;
+      const uint64_t owner_seq = rt_dataset->rt_datas[idx].inflight_seq;
+      const bool already_busy =
+         (owner_idx < 32U && (local_busy_mask & (1U << owner_idx)) != 0U &&
+          (!device->queues || owner_idx >= device->queue_count ||
+           __atomic_load_n(&device->queues[owner_idx].volcanic_completed_seq,
+                           __ATOMIC_ACQUIRE) < owner_seq));
+      if (already_busy) {
+         next_busy = true;
+      } else {
+         const int poll_ret =
+            pvr_volcanic_queue_seq_poll_ready(device, owner_idx, owner_seq);
+         if (poll_ret > 0) {
+            rt_dataset->rt_datas[idx].inflight_queue_idx = UINT32_MAX;
+            rt_dataset->rt_datas[idx].inflight_seq = 0ULL;
+         } else if (poll_ret < 0) {
+            rt_dataset->rt_datas[idx].inflight_queue_idx = UINT32_MAX;
+            rt_dataset->rt_datas[idx].inflight_seq = 0ULL;
+            mtx_unlock(&rt_dataset->volcanic_slot_mtx);
+            pvr_volcanic_mark_unquiesced_loss(device);
+            return vk_device_set_lost(&device->vk,
+                                      "render-target slot fence error");
+         } else {
+            if (owner_idx < 32U)
+               local_busy_mask |= (1U << owner_idx);
+            next_busy = true;
+         }
+      }
    }
 
    if (!next_busy) {
       *slot_idx_out = pvr_volcanic_rt_slot_claim_locked(rt_dataset);
       mtx_unlock(&rt_dataset->volcanic_slot_mtx);
+      if (polled_busy_mask_inout)
+         *polled_busy_mask_inout = local_busy_mask;
       *acquired_out = true;
       return VK_SUCCESS;
    }
@@ -2072,6 +2457,36 @@ pvr_volcanic_rt_slot_try_acquire(struct pvr_queue *queue,
                                          "render-target slot fence error");
             }
             continue;
+         } else if (rt_dataset->rt_datas[other].inflight_seq > 0ULL) {
+            const uint32_t owner_idx =
+               rt_dataset->rt_datas[other].inflight_queue_idx;
+            const uint64_t owner_seq = rt_dataset->rt_datas[other].inflight_seq;
+            if (owner_idx < 32U &&
+                (local_busy_mask & (1U << owner_idx)) != 0U &&
+                (!device->queues || owner_idx >= device->queue_count ||
+                 __atomic_load_n(
+                    &device->queues[owner_idx].volcanic_completed_seq,
+                    __ATOMIC_ACQUIRE) < owner_seq)) {
+               continue;
+            }
+            const int poll_ret =
+               pvr_volcanic_queue_seq_poll_ready(device, owner_idx, owner_seq);
+            if (poll_ret > 0) {
+               rt_dataset->rt_datas[other].inflight_queue_idx = UINT32_MAX;
+               rt_dataset->rt_datas[other].inflight_seq = 0ULL;
+               all_busy = false;
+               break;
+            } else if (poll_ret < 0) {
+               rt_dataset->rt_datas[other].inflight_queue_idx = UINT32_MAX;
+               rt_dataset->rt_datas[other].inflight_seq = 0ULL;
+               mtx_unlock(&rt_dataset->volcanic_slot_mtx);
+               pvr_volcanic_mark_unquiesced_loss(device);
+               return vk_device_set_lost(&device->vk,
+                                         "render-target slot fence error");
+            }
+            if (owner_idx < 32U)
+               local_busy_mask |= (1U << owner_idx);
+            continue;
          }
          all_busy = false;
          break;
@@ -2080,6 +2495,8 @@ pvr_volcanic_rt_slot_try_acquire(struct pvr_queue *queue,
    }
 
    mtx_unlock(&rt_dataset->volcanic_slot_mtx);
+   if (polled_busy_mask_inout)
+      *polled_busy_mask_inout = local_busy_mask;
    return VK_SUCCESS;
 }
 
@@ -2092,6 +2509,7 @@ static VkResult
 pvr_volcanic_rt_try_overflow_locked(struct pvr_queue *queue,
                                     uint32_t *candidates,
                                     uint32_t count,
+                                    uint32_t polled_busy_mask,
                                     uint32_t *slot_idx_out,
                                     uint32_t *hit_idx_out)
 {
@@ -2113,6 +2531,37 @@ pvr_volcanic_rt_try_overflow_locked(struct pvr_queue *queue,
       if (rt->rt_datas[idx].slot_busy) {
          mtx_unlock(&rt->volcanic_slot_mtx);
          continue;
+      }
+
+      if (rt->rt_datas[idx].inflight_sync_fd < 0 &&
+          rt->rt_datas[idx].inflight_seq > 0ULL) {
+         const uint32_t owner_idx = rt->rt_datas[idx].inflight_queue_idx;
+         const uint64_t owner_seq = rt->rt_datas[idx].inflight_seq;
+         if (owner_idx < 32U &&
+             (polled_busy_mask & (1U << owner_idx)) != 0U &&
+             (!device->queues || owner_idx >= device->queue_count ||
+              __atomic_load_n(&device->queues[owner_idx].volcanic_completed_seq,
+                              __ATOMIC_ACQUIRE) < owner_seq)) {
+            mtx_unlock(&rt->volcanic_slot_mtx);
+            continue;
+         }
+         const int poll_ret =
+            pvr_volcanic_queue_seq_poll_ready(device, owner_idx, owner_seq);
+         if (poll_ret > 0) {
+            rt->rt_datas[idx].inflight_queue_idx = UINT32_MAX;
+            rt->rt_datas[idx].inflight_seq = 0ULL;
+         } else if (poll_ret < 0) {
+            rt->rt_datas[idx].inflight_queue_idx = UINT32_MAX;
+            rt->rt_datas[idx].inflight_seq = 0ULL;
+            mtx_unlock(&rt->volcanic_slot_mtx);
+            fence_error = true;
+            goto out;
+         } else {
+            if (owner_idx < 32U)
+               polled_busy_mask |= (1U << owner_idx);
+            mtx_unlock(&rt->volcanic_slot_mtx);
+            continue;
+         }
       }
 
       /* Compact in place, stopping at the first unfenced slot. */
@@ -2200,13 +2649,14 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
    struct pvr_device *device = queue->device;
    bool acquired = false;
    bool all_busy = false;
+   uint32_t polled_busy_mask = 0U;
 
    *active_rt_out = primary_rt;
    *borrowed_ref_out = false;
 
    /* Fast path: next primary HWRTData slot is free. */
    VkResult res = pvr_volcanic_rt_slot_try_acquire(
-      queue, primary_rt, slot_idx_out, &acquired, &all_busy);
+      queue, primary_rt, slot_idx_out, &acquired, &all_busy, &polled_busy_mask);
    if (res != VK_SUCCESS || acquired)
       return res;
 
@@ -2242,7 +2692,7 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
 
    uint32_t hit;
    res = pvr_volcanic_rt_try_overflow_locked(
-      queue, candidates, overflow_count, slot_idx_out, &hit);
+      queue, candidates, overflow_count, polled_busy_mask, slot_idx_out, &hit);
    if (res != VK_SUCCESS) {
       simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
       return res;
@@ -2316,6 +2766,7 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
                                                       new_rt,
                                                       slot_idx_out,
                                                       &acquired,
+                                                      NULL,
                                                       NULL);
             }
          }
@@ -2344,9 +2795,11 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
 }
 
 static void
-pvr_volcanic_rt_slot_release(struct pvr_rt_dataset *rt_dataset,
-                             uint32_t slot_idx,
-                             int new_sync_fd)
+pvr_volcanic_rt_slot_release_seq(struct pvr_rt_dataset *rt_dataset,
+                                 uint32_t slot_idx,
+                                 uint32_t queue_idx,
+                                 uint64_t seq,
+                                 int new_sync_fd)
 {
    assert(rt_dataset->volcanic_slot_sync_init);
    assert(slot_idx < ARRAY_SIZE(rt_dataset->rt_datas));
@@ -2355,9 +2808,28 @@ pvr_volcanic_rt_slot_release(struct pvr_rt_dataset *rt_dataset,
    if (rt_dataset->rt_datas[slot_idx].inflight_sync_fd >= 0)
       close(rt_dataset->rt_datas[slot_idx].inflight_sync_fd);
    rt_dataset->rt_datas[slot_idx].inflight_sync_fd = new_sync_fd;
+   if (new_sync_fd >= 0) {
+      rt_dataset->rt_datas[slot_idx].inflight_queue_idx = UINT32_MAX;
+      rt_dataset->rt_datas[slot_idx].inflight_seq = 0ULL;
+   } else {
+      rt_dataset->rt_datas[slot_idx].inflight_queue_idx = queue_idx;
+      rt_dataset->rt_datas[slot_idx].inflight_seq = seq;
+   }
    rt_dataset->rt_datas[slot_idx].slot_busy = false;
    u_cnd_monotonic_broadcast(&rt_dataset->volcanic_slot_cnd);
    mtx_unlock(&rt_dataset->volcanic_slot_mtx);
+}
+
+static void
+pvr_volcanic_rt_slot_release(struct pvr_rt_dataset *rt_dataset,
+                             uint32_t slot_idx,
+                             int new_sync_fd)
+{
+   pvr_volcanic_rt_slot_release_seq(rt_dataset,
+                                    slot_idx,
+                                    UINT32_MAX,
+                                    0ULL,
+                                    new_sync_fd);
 }
 
 static uint32_t
@@ -2708,42 +3180,57 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    if (kicked_out)
       *kicked_out = true;
 
-   int slot_fd = -1;
-   VkResult exp_res =
-      vk_sync_export_sync_file(&device->vk, signal_sync_frag, &slot_fd);
-   if (exp_res != VK_SUCCESS) {
-      pvr_volcanic_mark_unquiesced_loss(device);
-      (void)vk_device_set_lost(&device->vk,
-                               "render-target slot sync export failed (%d)",
-                               exp_res);
-   }
+   const uint32_t queue_idx = queue->vk.index_in_family;
+   const uint64_t next_seq =
+      __atomic_add_fetch(&queue->volcanic_submit_seq, 1ULL, __ATOMIC_RELAXED);
 
-   /* Wait only when this graphics sub-command writes an imported or exported
-    * dma-buf/AHB so cross-process readers see completed pixels without
-    * serializing internal passes. When defer_ext_wait is set, coalesce all
-    * segment waits within one queue submit into a single final drain while
-    * keeping slot_fd attached for rt_slot_release ring-slot reuse safety.
+   /* Only export a per-kick sync_file fd when writing an imported/exported
+    * dma-buf/AHB. Internal single-queue passes track HWRTData slot completion
+    * via monotonic queue sequence numbers without per-kick dup/poll/ioctl/close.
     */
+   int slot_fd = -1;
+   VkResult exp_res = VK_SUCCESS;
    VkResult ext_wait_res = VK_SUCCESS;
-   if (sub_cmd->writes_external_bo && exp_res == VK_SUCCESS && slot_fd >= 0) {
-      if (defer_ext_wait && ext_wait_pending_out &&
-          (!sub_cmd->writes_imported_bo || imp_wait_pending_out)) {
-         *ext_wait_pending_out = true;
-         if (sub_cmd->writes_imported_bo)
-            *imp_wait_pending_out = true;
+   bool slot_done = false;
+   if (sub_cmd->writes_external_bo) {
+      exp_res =
+         vk_sync_export_sync_file(&device->vk, signal_sync_frag, &slot_fd);
+      if (exp_res != VK_SUCCESS) {
+         pvr_volcanic_mark_unquiesced_loss(device);
+         (void)vk_device_set_lost(&device->vk,
+                                  "render-target slot sync export failed (%d)",
+                                  exp_res);
+      } else if (slot_fd >= 0) {
+         /* Wait only when this graphics sub-command writes an imported or
+          * exported dma-buf/AHB so cross-process readers see completed pixels
+          * without serializing internal passes. When defer_ext_wait is set,
+          * coalesce all segment waits within one queue submit into a single
+          * final drain while keeping slot_fd attached for ring-slot safety.
+          */
+         if (defer_ext_wait && ext_wait_pending_out &&
+             (!sub_cmd->writes_imported_bo || imp_wait_pending_out)) {
+            *ext_wait_pending_out = true;
+            if (sub_cmd->writes_imported_bo)
+               *imp_wait_pending_out = true;
+         } else {
+            ext_wait_res = pvr_volcanic_wait_sync_fd_complete(queue, slot_fd);
+            close(slot_fd);
+            slot_fd = -1;
+            if (ext_wait_res == VK_SUCCESS) {
+               (void)vk_sync_signal(&device->vk, signal_sync_frag, 0);
+               slot_done = true;
+            }
+         }
       } else {
-         ext_wait_res = pvr_volcanic_wait_sync_fd_complete(queue, slot_fd);
-         close(slot_fd);
-         slot_fd = -1;
-         if (ext_wait_res == VK_SUCCESS)
-            (void)vk_sync_signal(&device->vk, signal_sync_frag, 0);
+         /* Already-signaled sync_file (-1): GPU work is complete. */
+         slot_done = true;
       }
    }
 
-   pvr_volcanic_rt_slot_release(rt_dataset,
-                                rt_idx,
-                                exp_res == VK_SUCCESS ? slot_fd : -1);
-
+   /* Publish the new cumulative wait sync before releasing the RT slot so any
+    * cross-queue acquirer or dataset teardown observing inflight_seq sees a
+    * matching volcanic_wait_sync_seq.
+    */
    pvr_volcanic_clear_geom_wait_sync(device, queue);
    if (signal_sync_geom) {
       if (exp_res == VK_SUCCESS && ext_wait_res == VK_SUCCESS &&
@@ -2753,12 +3240,40 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          pvr_volcanic_queue_release_sync(device, queue, signal_sync_geom);
       }
    }
-   if (queue->volcanic_wait_sync)
-      pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_wait_sync);
-   queue->volcanic_wait_sync = signal_sync_frag;
+   struct vk_sync *old_wait_sync =
+      pvr_volcanic_queue_set_wait_sync_ckpt(device,
+                                            queue,
+                                            signal_sync_frag,
+                                            next_seq,
+                                            exp_res == VK_SUCCESS &&
+                                               ext_wait_res == VK_SUCCESS &&
+                                               !slot_done);
+   if (old_wait_sync)
+      pvr_volcanic_queue_release_sync(device, queue, old_wait_sync);
    queue->volcanic_wait_sync_is_frag_only =
       (exp_res == VK_SUCCESS && ext_wait_res == VK_SUCCESS &&
        !sub_cmd->has_xfb_writes);
+   if (slot_done)
+      pvr_volcanic_queue_advance_completed_seq(queue, next_seq);
+
+   if (slot_done) {
+      pvr_volcanic_rt_slot_release(rt_dataset, rt_idx, -1);
+   } else if (exp_res == VK_SUCCESS && slot_fd >= 0) {
+      pvr_volcanic_rt_slot_release_seq(rt_dataset,
+                                       rt_idx,
+                                       queue_idx,
+                                       next_seq,
+                                       slot_fd);
+   } else {
+      /* Fail closed: track via queue sequence even on export/wait failure so
+       * the slot is never marked idle while the kick may still be in flight.
+       */
+      pvr_volcanic_rt_slot_release_seq(rt_dataset,
+                                       rt_idx,
+                                       queue_idx,
+                                       next_seq,
+                                       -1);
+   }
 
    if (exp_res != VK_SUCCESS) {
       if (borrowed_rt_ref)
@@ -3324,7 +3839,11 @@ pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
 {
    struct pvr_device *device = queue->device;
 
-   if (!queue->volcanic_wait_sync)
+   simple_mtx_lock(&queue->volcanic_wait_sync_mtx);
+   struct vk_sync *wait_sync = queue->volcanic_wait_sync;
+   const uint64_t wait_seq = queue->volcanic_wait_sync_seq;
+   simple_mtx_unlock(&queue->volcanic_wait_sync_mtx);
+   if (!wait_sync)
       return VK_SUCCESS;
 
    struct pvr_diag_op_token diag_tok =
@@ -3345,7 +3864,7 @@ pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
       {
          PVR_DIAG_SUPPRESS_FENCE_WAIT_SCOPE();
          result = vk_sync_wait(&device->vk,
-                               queue->volcanic_wait_sync,
+                               wait_sync,
                                0,
                                VK_SYNC_WAIT_COMPLETE,
                                step_deadline);
@@ -3362,6 +3881,8 @@ pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
          break;
       }
    }
+   if (res == VK_SUCCESS)
+      pvr_volcanic_queue_advance_completed_seq(queue, wait_seq);
    PVR_DIAG_OP_END(diag_tok);
    return res;
 }
@@ -4233,6 +4754,8 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
       if (exp_res == VK_SUCCESS) {
          if (sync_fd < 0) {
             /* Already signaled: GPU work is complete. */
+            pvr_volcanic_queue_advance_completed_seq(
+               queue, queue->volcanic_wait_sync_seq);
             ext_wait_pending = false;
             imp_wait_pending = false;
          } else {
@@ -4275,6 +4798,8 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
          submit_batch->sync_fd = batch_fd;
       } else if (exp_res == VK_SUCCESS) {
          /* Already-signaled sync_file (-1): GPU kick is already complete. */
+         pvr_volcanic_queue_advance_completed_seq(
+            queue, queue->volcanic_wait_sync_seq);
          pvr_volcanic_free_cmd_bo_batch(device, submit_batch);
          submit_batch = NULL;
       } else {
@@ -4437,10 +4962,12 @@ static VkResult pvr_volcanic_queue_init(
    list_inithead(&queue->volcanic_inflight_bo_batches);
    simple_mtx_init(&queue->volcanic_inflight_mtx, mtx_plain);
    simple_mtx_init(&queue->volcanic_submit_mtx, mtx_plain);
+   simple_mtx_init(&queue->volcanic_wait_sync_mtx, mtx_plain);
 
    result =
       vk_queue_init(&queue->vk, &device->vk, pCreateInfo, index_in_family);
    if (result != VK_SUCCESS) {
+      simple_mtx_destroy(&queue->volcanic_wait_sync_mtx);
       simple_mtx_destroy(&queue->volcanic_inflight_mtx);
       simple_mtx_destroy(&queue->volcanic_submit_mtx);
       return result;
@@ -4478,6 +5005,7 @@ err_transfer_ctx_destroy:
    pvr_volcanic_transfer_ctx_destroy(transfer_ctx);
 err_vk_queue_finish:
    vk_queue_finish(&queue->vk);
+   simple_mtx_destroy(&queue->volcanic_wait_sync_mtx);
    simple_mtx_destroy(&queue->volcanic_inflight_mtx);
    simple_mtx_destroy(&queue->volcanic_submit_mtx);
    return result;
@@ -4500,17 +5028,53 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
       queue->volcanic_geom_wait_sync = NULL;
    }
 
-   if (queue->volcanic_wait_sync) {
+   simple_mtx_lock(&queue->volcanic_wait_sync_mtx);
+   struct vk_sync *wait_sync = queue->volcanic_wait_sync;
+   const uint64_t wait_seq = queue->volcanic_wait_sync_seq;
+   queue->volcanic_wait_sync = NULL;
+   queue->volcanic_wait_sync_seq = 0ULL;
+   struct vk_sync *ckpt_syncs[PVR_VOLCANIC_RT_CKPT_MAX];
+   uint64_t ckpt_seqs[PVR_VOLCANIC_RT_CKPT_MAX];
+   const uint32_t ckpt_count = queue->volcanic_rt_ckpt_count;
+   for (uint32_t i = 0U; i < ckpt_count; i++) {
+      const uint32_t slot =
+         (queue->volcanic_rt_ckpt_head + i) % PVR_VOLCANIC_RT_CKPT_MAX;
+      ckpt_syncs[i] = queue->volcanic_rt_ckpt[slot].sync;
+      ckpt_seqs[i] = queue->volcanic_rt_ckpt[slot].seq;
+      queue->volcanic_rt_ckpt[slot].sync = NULL;
+      queue->volcanic_rt_ckpt[slot].seq = 0ULL;
+   }
+   queue->volcanic_rt_ckpt_head = 0U;
+   queue->volcanic_rt_ckpt_count = 0U;
+   queue->volcanic_rt_ckpt_last_seq = 0ULL;
+   simple_mtx_unlock(&queue->volcanic_wait_sync_mtx);
+   for (uint32_t i = 0U; i < ckpt_count; i++) {
+      if (!ckpt_syncs[i])
+         continue;
       if (vk_sync_wait(&device->vk,
-                       queue->volcanic_wait_sync,
+                       ckpt_syncs[i],
                        0,
                        VK_SYNC_WAIT_COMPLETE,
-                       0) != VK_SUCCESS) {
+                       0) == VK_SUCCESS) {
+         pvr_volcanic_queue_advance_completed_seq(queue, ckpt_seqs[i]);
+      } else {
          pvr_volcanic_mark_unquiesced_loss(device);
          device->ws->compute_teardown_unquiesced = true;
       }
-      vk_sync_destroy(&device->vk, queue->volcanic_wait_sync);
-      queue->volcanic_wait_sync = NULL;
+      vk_sync_destroy(&device->vk, ckpt_syncs[i]);
+   }
+   if (wait_sync) {
+      if (vk_sync_wait(&device->vk,
+                       wait_sync,
+                       0,
+                       VK_SYNC_WAIT_COMPLETE,
+                       0) == VK_SUCCESS) {
+         pvr_volcanic_queue_advance_completed_seq(queue, wait_seq);
+      } else {
+         pvr_volcanic_mark_unquiesced_loss(device);
+         device->ws->compute_teardown_unquiesced = true;
+      }
+      vk_sync_destroy(&device->vk, wait_sync);
    }
 
    for (uint32_t i = 0U; i < queue->volcanic_sync_pool_count; i++) {
@@ -4560,6 +5124,7 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
       (struct pvr_volcanic_compute_ctx *)queue->compute_ctx);
    pvr_volcanic_transfer_ctx_destroy(
       (struct pvr_volcanic_transfer_ctx *)queue->transfer_ctx);
+   simple_mtx_destroy(&queue->volcanic_wait_sync_mtx);
    simple_mtx_destroy(&queue->volcanic_inflight_mtx);
    simple_mtx_destroy(&queue->volcanic_submit_mtx);
 }
@@ -4685,7 +5250,11 @@ VkResult PVR_PER_ARCH(WaitForFences)(VkDevice _device,
 VkResult PVR_PER_ARCH(QueueWaitIdle)(VkQueue _queue)
 {
    VK_FROM_HANDLE(pvr_queue, queue, _queue);
+   const uint64_t target_seq =
+      __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_ACQUIRE);
    VkResult result = vk_common_QueueWaitIdle(_queue);
+   if (result == VK_SUCCESS)
+      pvr_volcanic_queue_advance_completed_seq(queue, target_seq);
    if (result == VK_SUCCESS && PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
       pvr_volcanic_dump_compute_spill_bo(queue->device);
    if (result == VK_SUCCESS && pvr_volcanic_dump_rgn_enabled(queue->device)) {

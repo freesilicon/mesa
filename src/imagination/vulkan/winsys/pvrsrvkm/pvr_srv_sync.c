@@ -151,6 +151,9 @@ static inline int pvr_get_relative_time_ms(uint64_t abs_timeout_ns)
    uint64_t cur_time_ms;
    uint64_t abs_timeout_ms;
 
+   if (abs_timeout_ns == 0U)
+      return 0;
+
    if (abs_timeout_ns >= INT64_MAX) {
       /* This is treated as an infinite wait */
       return -1;
@@ -359,7 +362,7 @@ static VkResult pvr_srv_sync_wait_many(struct vk_device *device,
       if (!have_unsignaled)
          break;
 
-      if (os_time_get_nano() >= abs_timeout_ns) {
+      if (abs_timeout_ns == 0U || os_time_get_nano() >= abs_timeout_ns) {
          ret = VK_TIMEOUT;
          goto out;
       }

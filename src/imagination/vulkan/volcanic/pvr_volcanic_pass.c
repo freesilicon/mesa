@@ -229,6 +229,16 @@ static void pvr_volcanic_rt_dataset_fini_slot_sync(
          }
          close(fd);
          rt_dataset->rt_datas[i].inflight_sync_fd = -1;
+      } else if (rt_dataset->rt_datas[i].inflight_seq > 0ULL) {
+         if (can_wait) {
+            pvr_volcanic_queue_wait_seq_timeout(
+               device,
+               rt_dataset->rt_datas[i].inflight_queue_idx,
+               rt_dataset->rt_datas[i].inflight_seq,
+               5000ULL);
+         }
+         rt_dataset->rt_datas[i].inflight_queue_idx = UINT32_MAX;
+         rt_dataset->rt_datas[i].inflight_seq = 0ULL;
       }
       rt_dataset->rt_datas[i].slot_busy = false;
    }
@@ -328,8 +338,11 @@ VkResult pvr_volcanic_render_target_dataset_create(
    rt->samples = MAX2(samples, 1U);
    rt->layers = layers;
    rt->global_free_list = device->global_free_list;
-   for (uint32_t i = 0U; i < ARRAY_SIZE(rt->rt_datas); i++)
+   for (uint32_t i = 0U; i < ARRAY_SIZE(rt->rt_datas); i++) {
       rt->rt_datas[i].inflight_sync_fd = -1;
+      rt->rt_datas[i].inflight_queue_idx = UINT32_MAX;
+      rt->rt_datas[i].inflight_seq = 0ULL;
+   }
    if (mtx_init(&rt->volcanic_slot_mtx, mtx_plain) != thrd_success) {
       vk_free(&device->vk.alloc, rt);
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);

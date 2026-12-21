@@ -45,6 +45,19 @@ struct pvr_queue {
    struct vk_sync *volcanic_wait_sync;
    struct vk_sync *volcanic_geom_wait_sync;
    bool volcanic_wait_sync_is_frag_only;
+   simple_mtx_t volcanic_wait_sync_mtx;
+   uint64_t volcanic_submit_seq;
+   uint64_t volcanic_wait_sync_seq;
+   uint64_t volcanic_completed_seq;
+#define PVR_VOLCANIC_RT_CKPT_MAX 8U
+#define PVR_VOLCANIC_RT_CKPT_STRIDE 8U
+   struct {
+      struct vk_sync *sync;
+      uint64_t seq;
+   } volcanic_rt_ckpt[PVR_VOLCANIC_RT_CKPT_MAX];
+   uint32_t volcanic_rt_ckpt_head;
+   uint32_t volcanic_rt_ckpt_count;
+   uint64_t volcanic_rt_ckpt_last_seq;
 #define PVR_VOLCANIC_QUEUE_SYNC_POOL_MAX 4U
    struct vk_sync *volcanic_sync_pool[PVR_VOLCANIC_QUEUE_SYNC_POOL_MAX];
    uint32_t volcanic_sync_pool_count;
