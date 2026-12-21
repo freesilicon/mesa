@@ -3455,7 +3455,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
             assert(r[0].draw_cmd_map && r[1].draw_cmd_map);
             assert(r[0].draw_cmd_map != r[1].draw_cmd_map);
             assert(r[0].patch_count == patches && r[1].patch_count == patches);
-            assert(!sub->indirect_draws.size && sub->geom_wait_frag);
+            assert(!sub->indirect_draws.size && !sub->geom_wait_frag);
          } else if (levels[i] == 33) {
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
             assert(pre->tess_resets.size == 2 * sizeof(*r));

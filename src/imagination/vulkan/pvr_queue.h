@@ -58,7 +58,7 @@ struct pvr_queue {
    uint32_t volcanic_rt_ckpt_head;
    uint32_t volcanic_rt_ckpt_count;
    uint64_t volcanic_rt_ckpt_last_seq;
-#define PVR_VOLCANIC_QUEUE_SYNC_POOL_MAX 4U
+#define PVR_VOLCANIC_QUEUE_SYNC_POOL_MAX 16U
    struct vk_sync *volcanic_sync_pool[PVR_VOLCANIC_QUEUE_SYNC_POOL_MAX];
    uint32_t volcanic_sync_pool_count;
    struct list_head volcanic_inflight_bo_batches;

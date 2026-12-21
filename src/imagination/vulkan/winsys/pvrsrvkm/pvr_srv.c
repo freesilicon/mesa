@@ -58,24 +58,29 @@
 #include "vk_sync_timeline.h"
 
 static once_flag pvr_srv_max_timeout_once = ONCE_FLAG_INIT;
-static uint64_t pvr_srv_max_timeout_ms = 0;
+static uint64_t pvr_srv_max_timeout_ns = 0;
 
 static void pvr_srv_init_max_timeout_ms(void)
 {
    int64_t val = debug_get_num_option("MESA_VK_MAX_TIMEOUT", 0);
-   pvr_srv_max_timeout_ms = val > 0 ? (uint64_t)val : 0;
+   uint64_t ns = UINT64_MAX;
+   if (val > 0 && (uint64_t)val <= UINT64_MAX / 1000000ULL)
+      ns = (uint64_t)val * 1000000ULL;
+   p_atomic_set(&pvr_srv_max_timeout_ns, ns);
 }
 
 uint64_t pvr_srv_kick_retry_deadline_ns(void)
 {
-   call_once(&pvr_srv_max_timeout_once, pvr_srv_init_max_timeout_ms);
+   uint64_t timeout_ns = p_atomic_read(&pvr_srv_max_timeout_ns);
+   if (unlikely(timeout_ns == 0)) {
+      call_once(&pvr_srv_max_timeout_once, pvr_srv_init_max_timeout_ms);
+      timeout_ns = p_atomic_read(&pvr_srv_max_timeout_ns);
+   }
 
-   if (pvr_srv_max_timeout_ms == 0 ||
-       pvr_srv_max_timeout_ms > UINT64_MAX / 1000000ULL)
+   if (likely(timeout_ns == UINT64_MAX))
       return UINT64_MAX;
 
-   return (uint64_t)os_time_get_absolute_timeout(
-      pvr_srv_max_timeout_ms * 1000000ULL);
+   return (uint64_t)os_time_get_absolute_timeout(timeout_ns);
 }
 
 /* carveout_size can be 0 when no carveout is needed. carveout_address must

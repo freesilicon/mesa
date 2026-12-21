@@ -1734,7 +1734,10 @@ VkResult pvr_srv_rgx_kick_cdm(int fd,
 {
    char fence_name_buf[PVR_SRV_SYNC_NAME_LENGTH];
 
-   pvr_srv_copy_sync_name(fence_name_buf, update_fence_name);
+   if (update_timeline >= 0)
+      pvr_srv_copy_sync_name(fence_name_buf, update_fence_name);
+   else
+      fence_name_buf[0] = '\0';
 
    struct {
       uint64_t deadline_in_us;
@@ -2517,8 +2520,14 @@ VkResult pvr_srv_rgx_kick_render2_ddk25(
    char geom_fence_name_buf[PVR_SRV_SYNC_NAME_LENGTH];
    char frag_fence_name_buf[PVR_SRV_SYNC_NAME_LENGTH];
 
-   pvr_srv_copy_sync_name(geom_fence_name_buf, update_fence_name);
-   pvr_srv_copy_sync_name(frag_fence_name_buf, update_fence_name_frag);
+   if (update_timeline >= 0)
+      pvr_srv_copy_sync_name(geom_fence_name_buf, update_fence_name);
+   else
+      geom_fence_name_buf[0] = '\0';
+   if (update_timeline_frag >= 0)
+      pvr_srv_copy_sync_name(frag_fence_name_buf, update_fence_name_frag);
+   else
+      frag_fence_name_buf[0] = '\0';
 
    struct pvr_srv_rgx_kick_ta3d2_ddk25_cmd cmd = {
       .deadline = deadline,

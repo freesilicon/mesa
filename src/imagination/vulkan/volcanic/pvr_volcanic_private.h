@@ -1782,7 +1782,15 @@ VkResult pvr_volcanic_border_color_table_get_or_create_entry(
    uint32_t *index_out);
 void pvr_volcanic_border_color_table_release_entry(struct pvr_device *device,
                                                    uint32_t index);
-pvr_dev_addr_t pvr_volcanic_border_color_table_addr(const struct pvr_device *device);
+static inline pvr_dev_addr_t
+pvr_volcanic_border_color_table_addr(const struct pvr_device *device)
+{
+   if (likely(device->volcanic_border_table_addr.addr))
+      return device->volcanic_border_table_addr;
+   if (device->null_state.zero_bo)
+      return device->null_state.zero_bo->vma->dev_addr;
+   return PVR_DEV_ADDR_INVALID;
+}
 
 /* PCO samples through a heap index at +0 but reads the STRIDE words at
  * +1 for buffer atomics. The last address dword replaces the unused layer
