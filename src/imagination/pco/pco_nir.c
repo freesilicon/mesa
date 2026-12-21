@@ -129,10 +129,6 @@ void pco_setup_nir_options(
        */
       out_nir_options->max_samples =
          PVR_GET_FEATURE_VALUE(dev_info, max_multisample, 4U);
-      /* Volcanic draw packets use zero instance bases. The vertex PDS
-       * supplies the relative instance ID and BaseInstance separately.
-       */
-      out_nir_options->instance_id_includes_base_index = false;
       out_nir_options->has_udot_4x8 = true;
       out_nir_options->has_sdot_4x8 = true;
       out_nir_options->lower_bitfield_extract = true;
