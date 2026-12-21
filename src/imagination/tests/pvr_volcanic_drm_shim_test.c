@@ -17203,6 +17203,284 @@ static int run_ext_wait_and_csf5_cdm_child(void)
    return 0;
 }
 
+static int run_gpu_bptc_decode_child(void)
+{
+   assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
+   assert(unsetenv("PVR_VOLCANIC_CPU_TRANSFER") == 0);
+
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkGetPhysicalDeviceMemoryProperties);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) == VK_SUCCESS);
+   VkPhysicalDeviceMemoryProperties mem_props;
+   p_vkGetPhysicalDeviceMemoryProperties(pdev, &mem_props);
+
+   float prio = 1.0f;
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &prio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkCmdCopyBufferToImage);
+
+   VkCommandPool pool = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0U,
+   }, NULL, &pool) == VK_SUCCESS);
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cmd) == VK_SUCCESS);
+
+   VkBuffer buf = VK_NULL_HANDLE;
+   assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 64 * 64,
+      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   }, NULL, &buf) == VK_SUCCESS);
+   VkMemoryRequirements bmr;
+   p_vkGetBufferMemoryRequirements(device, buf, &bmr);
+   uint32_t bmt = UINT32_MAX;
+   for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+      if ((bmr.memoryTypeBits & (1U << i)) &&
+          (mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+         bmt = i;
+         break;
+      }
+   }
+   assert(bmt != UINT32_MAX);
+   VkDeviceMemory bmem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = bmr.size,
+      .memoryTypeIndex = bmt,
+   }, NULL, &bmem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, buf, bmem, 0) == VK_SUCCESS);
+
+   const VkFormat fmts[4] = {
+      VK_FORMAT_BC7_UNORM_BLOCK,
+      VK_FORMAT_BC7_SRGB_BLOCK,
+      VK_FORMAT_BC6H_UFLOAT_BLOCK,
+      VK_FORMAT_BC6H_SFLOAT_BLOCK,
+   };
+   VkImage imgs[4] = { 0 };
+   VkDeviceMemory imems[4] = { 0 };
+   for (int i = 0; i < 4; i++) {
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = fmts[i],
+         .extent = { 64, 64, 1 },
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      }, NULL, &imgs[i]) == VK_SUCCESS);
+      VkMemoryRequirements mr;
+      p_vkGetImageMemoryRequirements(device, imgs[i], &mr);
+      uint32_t mt = UINT32_MAX;
+      for (uint32_t j = 0; j < mem_props.memoryTypeCount; j++) {
+         if ((mr.memoryTypeBits & (1U << j)) &&
+             (mem_props.memoryTypes[j].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            mt = j;
+            break;
+         }
+      }
+      assert(mt != UINT32_MAX);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = mr.size,
+         .memoryTypeIndex = mt,
+      }, NULL, &imems[i]) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, imgs[i], imems[i], 0) == VK_SUCCESS);
+   }
+
+   struct pvr_device *dev = pvr_device_from_handle(device);
+   assert(!dev->volcanic.bptc_bc7_pipe && !dev->volcanic.bptc_bc6h_pipe);
+
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+   const VkBufferImageCopy full = {
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageExtent = { 64, 64, 1 },
+   };
+   for (int i = 0; i < 4; i++)
+      p_vkCmdCopyBufferToImage(cmd, buf, imgs[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &full);
+   assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+   const struct pvr_volcanic_pipeline *bc7_p =
+      pvr_volcanic_pipeline_from_handle(dev->volcanic.bptc_bc7_pipe);
+   const struct pvr_volcanic_pipeline *bc6h_p =
+      pvr_volcanic_pipeline_from_handle(dev->volcanic.bptc_bc6h_pipe);
+   assert(bc7_p && bc7_p->binary_encoded && !bc7_p->compute.spill_size);
+   assert(bc6h_p && bc6h_p->binary_encoded && !bc6h_p->compute.spill_size);
+
+   struct pvr_volcanic_cmd_buffer *drv_cb =
+      pvr_volcanic_cmd_buffer_from_handle(cmd);
+   unsigned comp_dispatches = 0;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
+      assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+      comp_dispatches += sc->dispatch_count;
+   }
+   assert(comp_dispatches == 4);
+
+   /* Fail-closed checks: TRANSFER_SRC, 3D, tiny (<64 blocks), partial extent. */
+   VkImage fb_src = VK_NULL_HANDLE, fb_3d = VK_NULL_HANDLE, fb_tiny = VK_NULL_HANDLE;
+   VkDeviceMemory fm_src = VK_NULL_HANDLE, fm_3d = VK_NULL_HANDLE, fm_tiny = VK_NULL_HANDLE;
+   struct { VkImage *im; VkDeviceMemory *m; VkImageType t; VkExtent3D e; VkImageUsageFlags u; } fbs[3] = {
+      { &fb_src, &fm_src, VK_IMAGE_TYPE_2D, { 64, 64, 1 },
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT },
+      { &fb_3d, &fm_3d, VK_IMAGE_TYPE_3D, { 32, 32, 4 },
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT },
+      { &fb_tiny, &fm_tiny, VK_IMAGE_TYPE_2D, { 16, 16, 1 },
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT },
+   };
+   for (int i = 0; i < 3; i++) {
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = fbs[i].t,
+         .format = VK_FORMAT_BC7_UNORM_BLOCK,
+         .extent = fbs[i].e,
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = fbs[i].u,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      }, NULL, fbs[i].im) == VK_SUCCESS);
+      VkMemoryRequirements mr;
+      p_vkGetImageMemoryRequirements(device, *fbs[i].im, &mr);
+      uint32_t mt = UINT32_MAX;
+      for (uint32_t j = 0; j < mem_props.memoryTypeCount; j++) {
+         if ((mr.memoryTypeBits & (1U << j)) &&
+             (mem_props.memoryTypes[j].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            mt = j;
+            break;
+         }
+      }
+      assert(mt != UINT32_MAX);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = mr.size,
+         .memoryTypeIndex = mt,
+      }, NULL, fbs[i].m) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, *fbs[i].im, *fbs[i].m, 0) == VK_SUCCESS);
+   }
+
+   const VkBufferImageCopy r_3d = {
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageExtent = { 32, 32, 4 },
+   };
+   const VkBufferImageCopy r_tiny = {
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageExtent = { 16, 16, 1 },
+   };
+   const VkBufferImageCopy r_partial = {
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageExtent = { 62, 62, 1 },
+   };
+   const VkBufferImageCopy fb_regions[4] = { full, r_3d, r_tiny, r_partial };
+   VkImage fb_targets[4] = { fb_src, fb_3d, fb_tiny, imgs[0] };
+   for (int i = 0; i < 4; i++) {
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBufferToImage(cmd, buf, fb_targets[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &fb_regions[i]);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      unsigned xfer_cnt = 0;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
+         assert(sc->type == PVR_SUB_CMD_TYPE_TRANSFER);
+         xfer_cnt++;
+      }
+      assert(xfer_cnt == 1);
+   }
+
+   for (int i = 0; i < 3; i++) {
+      p_vkDestroyImage(device, *fbs[i].im, NULL);
+      p_vkFreeMemory(device, *fbs[i].m, NULL);
+   }
+   for (int i = 0; i < 4; i++) {
+      p_vkDestroyImage(device, imgs[i], NULL);
+      p_vkFreeMemory(device, imems[i], NULL);
+   }
+   p_vkDestroyBuffer(device, buf, NULL);
+   p_vkFreeMemory(device, bmem, NULL);
+   p_vkDestroyCommandPool(device, pool, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   printf("PASS: GPU BPTC decode (BC7/BC6H binary_encoded, spill=0, 4 COMPUTE dispatches, 4 fail-closed TRANSFER fallbacks)\n");
+   return 0;
+}
+
+static void check_gpu_bptc_decode(void)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0)
+      _exit(run_gpu_bptc_decode_child());
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void check_ext_wait_and_csf5_cdm(void)
 {
    pid_t child = fork();
@@ -20048,6 +20326,7 @@ int main(void)
    check_fbcdc_coverage_expansion();
    check_fbcdc_b2i_helper_guard();
    check_ext_wait_and_csf5_cdm();
+   check_gpu_bptc_decode();
    check_export_cache_coherency();
    check_fs_subgroups_and_ssc();
    check_all_stage_subgroups_and_ssc();

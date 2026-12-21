@@ -1115,8 +1115,13 @@ static void test_61_bcn_multimip_separate_submits(
          }, VK_NULL_HANDLE) == VK_SUCCESS);
          assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
          const uint32_t after_cs = p_atomic_read(&g_spy.compute_submits);
-         /* 1 GPU readback preserve + 1 GPU writeback per mip upload. */
-         assert(after_cs - before_cs == 2U);
+         const bool gpu_bptc =
+            mw >= 4U && mh >= 4U && (mw & 3U) == 0U && (mh & 3U) == 0U &&
+            (mw / 4U) * (mh / 4U) >= 64U;
+         /* Full >=64-block mips decode directly on GPU (1 compute submit);
+          * smaller/partial mips take the CPU bounce path (1 readback + 1 writeback).
+          */
+         assert(after_cs - before_cs == (gpu_bptc ? 1U : 2U));
 
          p_vkFreeCommandBuffers(device, pool, 1U, &cmd);
       }

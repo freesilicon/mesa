@@ -1,0 +1,306 @@
+/*
+ * Copyright © 2026 Freesilicon Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Clean-room GPU compute decoder for BC7 (UNORM/SRGB) blocks into 2D
+ * Morton-twiddled RGBA8 shadow tiles (X-first quad order).
+ * Pure integer GLSL 450, zero subgroup ops, physical storage buffer VAs.
+ */
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer SrcUvec4 {
+   uvec4 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer DstTile4 {
+   uvec4 q[4];
+};
+
+layout(push_constant) uniform PC {
+   uvec2 src_va;
+   uvec2 dst_va;
+   uint src_row_pitch;
+   uint src_layer_pitch;
+   uint dst_layer_pitch;
+   uint blocks_w;
+   uint blocks_h;
+   uint dst_bx0;
+   uint dst_by0;
+   uint tw_bw;
+   uint tw_bh;
+   uint flags;
+} pc;
+
+const uint kPart2[64] = uint[64](
+   0x50505050u, 0x40404040u, 0x54545454u, 0x54505040u,
+   0x50404000u, 0x55545450u, 0x55545040u, 0x54504000u,
+   0x50400000u, 0x55555450u, 0x55544000u, 0x54400000u,
+   0x55555440u, 0x55550000u, 0x55555500u, 0x55000000u,
+   0x55150100u, 0x00004054u, 0x15010000u, 0x00405054u,
+   0x00004050u, 0x15050100u, 0x05010000u, 0x40505054u,
+   0x00404050u, 0x05010100u, 0x14141414u, 0x05141450u,
+   0x01155440u, 0x00555500u, 0x15014054u, 0x05414150u,
+   0x44444444u, 0x55005500u, 0x11441144u, 0x05055050u,
+   0x05500550u, 0x11114444u, 0x41144114u, 0x44111144u,
+   0x15055054u, 0x01055040u, 0x05041050u, 0x05455150u,
+   0x14414114u, 0x50050550u, 0x41411414u, 0x00141400u,
+   0x00041504u, 0x00105410u, 0x10541000u, 0x04150400u,
+   0x50410514u, 0x41051450u, 0x05415014u, 0x14054150u,
+   0x41050514u, 0x41505014u, 0x40011554u, 0x54150140u,
+   0x50505500u, 0x00555050u, 0x15151010u, 0x54540404u
+);
+
+const uint kPart3[64] = uint[64](
+   0xaa685050u, 0x6a5a5040u, 0x5a5a4200u, 0x5450a0a8u,
+   0xa5a50000u, 0xa0a05050u, 0x5555a0a0u, 0x5a5a5050u,
+   0xaa550000u, 0xaa555500u, 0xaaaa5500u, 0x90909090u,
+   0x94949494u, 0xa4a4a4a4u, 0xa9a59450u, 0x2a0a4250u,
+   0xa5945040u, 0x0a425054u, 0xa5a5a500u, 0x55a0a0a0u,
+   0xa8a85454u, 0x6a6a4040u, 0xa4a45000u, 0x1a1a0500u,
+   0x0050a4a4u, 0xaaa59090u, 0x14696914u, 0x69691400u,
+   0xa08585a0u, 0xaa821414u, 0x50a4a450u, 0x6a5a0200u,
+   0xa9a58000u, 0x5090a0a8u, 0xa8a09050u, 0x24242424u,
+   0x00aa5500u, 0x24924924u, 0x24499224u, 0x50a50a50u,
+   0x500aa550u, 0xaaaa4444u, 0x66660000u, 0xa5a0a5a0u,
+   0x50a050a0u, 0x69286928u, 0x44aaaa44u, 0x66666600u,
+   0xaa444444u, 0x54a854a8u, 0x95809580u, 0x96969600u,
+   0xa85454a8u, 0x80959580u, 0xaa141414u, 0x96960000u,
+   0xaaaa1414u, 0xa05050a0u, 0xa0a5a5a0u, 0x96000000u,
+   0x40804080u, 0xa9a8a9a8u, 0xaaaaaa44u, 0x2a4a5254u
+);
+
+uvec2 va_add(uvec2 base, uint off) {
+   uint lo = base.x + off;
+   return uvec2(lo, base.y + ((lo < base.x) ? 1u : 0u));
+}
+
+uint get_anchor2(uint p) {
+   const uint t[8] = uint[8](
+      0xffffffffu, 0xffffffffu, 0xf882282fu, 0x22882282u,
+      0xff8286ffu, 0x6ff22282u, 0x22ff8626u, 0xf22fffffu
+   );
+   return (t[p >> 3u] >> ((p & 7u) * 4u)) & 0xfu;
+}
+
+uint get_anchor3_s1(uint p) {
+   const uint t[8] = uint[8](
+      0xff38ff33u, 0x33566688u, 0xa633f833u, 0xff586885u,
+      0xf8a653f8u, 0xffff5f3fu, 0xa58555f3u, 0x33cfd8a5u
+   );
+   return (t[p >> 3u] >> ((p & 7u) * 4u)) & 0xfu;
+}
+
+uint get_anchor3_s2(uint p) {
+   const uint t[8] = uint[8](
+      0x83ff388fu, 0x8fffffffu, 0x8f8f3f8fu, 0x8affa6f3u,
+      0xa98aaf3fu, 0x8663f8f6u, 0xffffff3fu, 0x8ff3ffffu
+   );
+   return (t[p >> 3u] >> ((p & 7u) * 4u)) & 0xfu;
+}
+
+uint extract_bits(uvec4 blk, uint offset, uint n_bits) {
+   if (n_bits == 0u) return 0u;
+   uint w = offset >> 5u;
+   uint b = offset & 31u;
+   uint lo = (w == 0u) ? blk.x : ((w == 1u) ? blk.y : ((w == 2u) ? blk.z : blk.w));
+   uint res = lo >> b;
+   if (b + n_bits > 32u) {
+      uint hi = (w == 0u) ? blk.y : ((w == 1u) ? blk.z : ((w == 2u) ? blk.w : 0u));
+      res |= hi << (32u - b);
+   }
+   return res & ((1u << n_bits) - 1u);
+}
+
+uint extract_u8(uvec4 blk, uint offset, uint n_bits) {
+   uint w = offset >> 5u;
+   uint b = offset & 31u;
+   uint lo = (w < 2u) ? ((w == 0u) ? blk.x : blk.y) : ((w == 2u) ? blk.z : blk.w);
+   uint hi = (w < 2u) ? ((w == 0u) ? blk.y : blk.z) : ((w == 2u) ? blk.w : 0u);
+   uint sh = (b == 0u) ? lo : ((lo >> b) | (hi << (32u - b)));
+   return sh & ((1u << n_bits) - 1u);
+}
+
+uint expand_comp(uint val, uint n_bits) {
+   return ((val << (8u - n_bits)) | (val >> (2u * n_bits - 8u))) & 0xffu;
+}
+
+uint weight_lookup(uint idx, uint idx_bits) {
+   if (idx_bits == 2u)
+      return (0x402b1500u >> (idx * 8u)) & 0xffu;
+   if (idx_bits == 3u)
+      return (idx < 4u) ? ((0x1b120900u >> (idx * 8u)) & 0xffu)
+                        : ((0x40372e25u >> ((idx - 4u) * 8u)) & 0xffu);
+   return (idx < 8u)
+      ? ((idx < 4u) ? ((0x0d090400u >> (idx * 8u)) & 0xffu)
+                    : ((0x1e1a1511u >> ((idx - 4u) * 8u)) & 0xffu))
+      : ((idx < 12u) ? ((0x2f2b2622u >> ((idx - 8u) * 8u)) & 0xffu)
+                     : ((0x403c3733u >> ((idx - 12u) * 8u)) & 0xffu));
+}
+
+uint interp_rgba(uint a, uint b, uint w_rgb, uint w_a, uint rot) {
+   uint iw_rgb = 64u - w_rgb;
+   uint iw_a = 64u - w_a;
+   uint r = (iw_rgb * (a & 0xffu) + w_rgb * (b & 0xffu) + 32u) >> 6u;
+   uint g = (iw_rgb * ((a >> 8u) & 0xffu) + w_rgb * ((b >> 8u) & 0xffu) + 32u) >> 6u;
+   uint bl = (iw_rgb * ((a >> 16u) & 0xffu) + w_rgb * ((b >> 16u) & 0xffu) + 32u) >> 6u;
+   uint al = (iw_a * ((a >> 24u) & 0xffu) + w_a * ((b >> 24u) & 0xffu) + 32u) >> 6u;
+   if (rot != 0u) {
+      if (rot == 1u) { uint t = r; r = al; al = t; }
+      else if (rot == 2u) { uint t = g; g = al; al = t; }
+      else { uint t = bl; bl = al; al = t; }
+   }
+   return r | (g << 8u) | (bl << 16u) | (al << 24u);
+}
+
+uint morton_spread16(uint v) {
+   v &= 0xffffu;
+   v = (v | (v << 8u)) & 0x00ff00ffu;
+   v = (v | (v << 4u)) & 0x0f0f0f0fu;
+   v = (v | (v << 2u)) & 0x33333333u;
+   v = (v | (v << 1u)) & 0x55555555u;
+   return v;
+}
+
+uint morton2d_idx(uint x, uint y, uint tw_w, uint tw_h) {
+   uint min_dim = min(tw_w, tw_h);
+   uint min_bits = uint(findLSB(min_dim));
+   uint sq_mask = min_dim - 1u;
+   uint low = morton_spread16(x & sq_mask) | (morton_spread16(y & sq_mask) << 1u);
+   uint hi = (x >> min_bits) | (y >> min_bits);
+   return low | (hi << (min_bits << 1u));
+}
+
+void main() {
+   uint bx = gl_GlobalInvocationID.x;
+   uint by = gl_GlobalInvocationID.y;
+   uint layer = gl_GlobalInvocationID.z;
+   if (bx >= pc.blocks_w || by >= pc.blocks_h)
+      return;
+
+   uint src_off = layer * pc.src_layer_pitch + by * pc.src_row_pitch + bx * 16u;
+   uvec4 blk = SrcUvec4(va_add(pc.src_va, src_off)).v;
+
+   uint tile_idx = morton2d_idx(pc.dst_bx0 + bx, pc.dst_by0 + by, pc.tw_bw, pc.tw_bh);
+   DstTile4 dst = DstTile4(va_add(pc.dst_va, layer * pc.dst_layer_pitch + tile_idx * 64u));
+
+   uint b0 = blk.x & 0xffu;
+   if (b0 == 0u) {
+      dst.q[0] = uvec4(0u);
+      dst.q[1] = uvec4(0u);
+      dst.q[2] = uvec4(0u);
+      dst.q[3] = uvec4(0u);
+      return;
+   }
+
+   uint mode = uint(findLSB(b0));
+   uint bit_off = mode + 1u;
+
+   const uint kModeDesc[8] = uint[8](
+      2u | (4u << 2) | (4u << 6) | (0u << 10) | (1u << 14) | (3u << 16),
+      1u | (6u << 2) | (6u << 6) | (0u << 10) | (1u << 15) | (3u << 16),
+      2u | (6u << 2) | (5u << 6) | (0u << 10) |              (2u << 16),
+      1u | (6u << 2) | (7u << 6) | (0u << 10) | (1u << 14) | (2u << 16),
+      0u | (0u << 2) | (5u << 6) | (6u << 10) |              (2u << 16) | (3u << 20),
+      0u | (0u << 2) | (7u << 6) | (8u << 10) |              (2u << 16) | (2u << 20),
+      0u | (0u << 2) | (7u << 6) | (7u << 10) | (1u << 14) | (4u << 16),
+      1u | (6u << 2) | (5u << 6) | (5u << 10) | (1u << 14) | (2u << 16)
+   );
+   uint md = kModeDesc[mode];
+   uint n_subsets = (md & 3u) + 1u;
+   uint part_bits = (md >> 2u) & 0xfu;
+   uint color_bits = (md >> 6u) & 0xfu;
+   uint alpha_bits = (md >> 10u) & 0xfu;
+   uint ep_pbits = (md >> 14u) & 1u;
+   uint sh_pbits = (md >> 15u) & 1u;
+   uint idx_bits = (md >> 16u) & 0xfu;
+   uint sec_idx_bits = (md >> 20u) & 0xfu;
+
+   uint part_num = extract_bits(blk, bit_off, part_bits);
+   bit_off += part_bits;
+
+   uint subsets = 0u, a1 = 16u, a2 = 16u;
+   if (n_subsets == 2u) {
+      subsets = kPart2[part_num];
+      a1 = get_anchor2(part_num);
+   } else if (n_subsets == 3u) {
+      subsets = kPart3[part_num];
+      a1 = get_anchor3_s1(part_num);
+      a2 = get_anchor3_s2(part_num);
+   }
+
+   uint rot = 0u, idx_sel = 0u;
+   if (mode == 4u || mode == 5u) {
+      rot = extract_u8(blk, bit_off, 2u);
+      bit_off += 2u;
+   }
+   if (mode == 4u) {
+      idx_sel = extract_u8(blk, bit_off, 1u);
+      bit_off += 1u;
+   }
+
+   uint ep_num = n_subsets * 2u;
+   uint cb = color_bits + (ep_pbits | sh_pbits);
+   uint ab = alpha_bits + (ep_pbits | sh_pbits);
+   uint base_r = bit_off;
+   uint base_g = base_r + ep_num * color_bits;
+   uint base_b = base_g + ep_num * color_bits;
+   uint base_a = base_b + ep_num * color_bits;
+   uint base_p = base_a + ep_num * alpha_bits;
+   uint p_count = ep_pbits * ep_num + sh_pbits * n_subsets;
+   uint idx_base = base_p + p_count;
+   uint sec_base = idx_base + 16u * idx_bits - n_subsets;
+
+   uint ep[6];
+   for (uint e = 0u; e < 6u; e++) {
+      if (e >= ep_num) {
+         ep[e] = 0u;
+      } else {
+         uint r = extract_u8(blk, base_r + e * color_bits, color_bits);
+         uint g = extract_u8(blk, base_g + e * color_bits, color_bits);
+         uint bl = extract_u8(blk, base_b + e * color_bits, color_bits);
+         uint al = (alpha_bits > 0u) ? extract_u8(blk, base_a + e * alpha_bits, alpha_bits) : 255u;
+         if ((ep_pbits | sh_pbits) != 0u) {
+            uint pidx = (ep_pbits != 0u) ? e : (e >> 1u);
+            uint pb = extract_u8(blk, base_p + pidx, 1u);
+            r = (r << 1u) | pb;
+            g = (g << 1u) | pb;
+            bl = (bl << 1u) | pb;
+            if (alpha_bits > 0u) al = (al << 1u) | pb;
+         }
+         ep[e] = expand_comp(r, cb) | (expand_comp(g, cb) << 8u) |
+                 (expand_comp(bl, cb) << 16u) |
+                 ((alpha_bits > 0u ? expand_comp(al, ab) : 255u) << 24u);
+      }
+   }
+
+   uint rgb_ib = (idx_sel != 0u) ? sec_idx_bits : idx_bits;
+   uint alp_ib = (sec_idx_bits != 0u && idx_sel == 0u) ? sec_idx_bits : idx_bits;
+
+   for (uint i = 0u; i < 4u; i++) {
+      uvec4 out_v;
+      for (uint k = 0u; k < 4u; k++) {
+         uint tx = ((i & 1u) << 1u) | (k & 1u);
+         uint ty = (i & 2u) | (k >> 1u);
+         uint t = ty * 4u + tx;
+         uint anc_before = (t == 0u) ? 0u : (1u + (t > a1 ? 1u : 0u) + (t > a2 ? 1u : 0u));
+         bool is_anc = (t == 0u) || (t == a1) || (t == a2);
+         uint i0 = extract_u8(blk, idx_base + idx_bits * t - anc_before, is_anc ? (idx_bits - 1u) : idx_bits);
+         uint i1 = (sec_idx_bits != 0u)
+            ? extract_u8(blk, sec_base + sec_idx_bits * t - anc_before, is_anc ? (sec_idx_bits - 1u) : sec_idx_bits)
+            : 0u;
+         uint w_rgb = weight_lookup((idx_sel != 0u) ? i1 : i0, rgb_ib);
+         uint w_alp = (sec_idx_bits != 0u) ? weight_lookup((idx_sel == 0u) ? i1 : i0, alp_ib) : w_rgb;
+         uint sub = (subsets >> (t * 2u)) & 3u;
+         uint px = interp_rgba(ep[sub * 2u], ep[sub * 2u + 1u], w_rgb, w_alp, rot);
+         if (k == 0u) out_v.x = px;
+         else if (k == 1u) out_v.y = px;
+         else if (k == 2u) out_v.z = px;
+         else out_v.w = px;
+      }
+      dst.q[i] = out_v;
+   }
+}
