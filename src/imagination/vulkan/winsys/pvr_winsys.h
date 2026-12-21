@@ -435,6 +435,9 @@ struct pvr_winsys_ops {
                                bool start,
                                bool read,
                                bool write);
+   bool (*buffer_import_sync_file)(struct pvr_winsys_bo *bo,
+                                   int sync_fd,
+                                   bool write);
    VkResult (*buffer_map)(struct pvr_winsys_bo *bo, void *addr);
    VkResult (*buffer_unmap)(struct pvr_winsys_bo *bo, bool reserve);
 

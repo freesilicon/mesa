@@ -1122,6 +1122,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       util_dynarray_fini(&sub_cmd->pre_timestamp_ops);
       util_dynarray_fini(&sub_cmd->post_timestamp_ops);
       util_dynarray_fini(&sub_cmd->tess_resets);
+      util_dynarray_fini(&sub_cmd->written_imported_bos);
       if (sub_cmd->wait_events)
          vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->wait_events);
       if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
@@ -1401,6 +1402,53 @@ static void pvr_volcanic_pack_clear_color(
    VkClearColorValue value,
    uint32_t packed[static PVR_CLEAR_COLOR_ARRAY_SIZE]);
 
+#define PVR_VOLCANIC_MAX_WRITTEN_IMPORTED_BOS 64U
+
+static void
+pvr_volcanic_record_written_imported_bo(struct pvr_volcanic_sub_cmd *sub,
+                                        struct pvr_winsys_bo *bo)
+{
+   if (sub->imp_sync_fallback || !bo)
+      return;
+
+   util_dynarray_foreach(&sub->written_imported_bos,
+                         struct pvr_winsys_bo *,
+                         entry) {
+      if (*entry == bo)
+         return;
+   }
+
+   if (util_dynarray_num_elements(&sub->written_imported_bos,
+                                  struct pvr_winsys_bo *) >=
+       PVR_VOLCANIC_MAX_WRITTEN_IMPORTED_BOS) {
+      sub->imp_sync_fallback = true;
+      return;
+   }
+
+   struct pvr_winsys_bo **slot =
+      util_dynarray_grow(&sub->written_imported_bos, struct pvr_winsys_bo *, 1);
+   if (!slot) {
+      sub->imp_sync_fallback = true;
+      return;
+   }
+   *slot = bo;
+}
+
+static void
+pvr_volcanic_copy_written_imported_bos(struct pvr_volcanic_sub_cmd *dst,
+                                       const struct pvr_volcanic_sub_cmd *src)
+{
+   if (src->imp_sync_fallback) {
+      dst->imp_sync_fallback = true;
+      return;
+   }
+   util_dynarray_foreach(&src->written_imported_bos,
+                         struct pvr_winsys_bo *,
+                         entry) {
+      pvr_volcanic_record_written_imported_bo(dst, *entry);
+   }
+}
+
 void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
                                 const struct pvr_winsys_vma *vma)
 {
@@ -1408,6 +1456,7 @@ void pvr_volcanic_mark_bo_write(struct pvr_volcanic_sub_cmd *sub,
       if (vma->bo->is_imported) {
          sub->writes_external_bo = true;
          sub->writes_imported_bo = true;
+         pvr_volcanic_record_written_imported_bo(sub, vma->bo);
       } else if (vma->bo->is_exported) {
          sub->writes_external_bo = true;
       }
@@ -2117,6 +2166,7 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
    sub_cmd->pre_timestamp_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->post_timestamp_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->tess_resets = UTIL_DYNARRAY_INIT;
+   sub_cmd->written_imported_bos = UTIL_DYNARRAY_INIT;
    if (type == PVR_SUB_CMD_TYPE_COMPUTE) {
       pvr_csb_init(cmd_buffer->device,
                    PVR_CMD_STREAM_TYPE_COMPUTE,
@@ -12268,6 +12318,7 @@ static void resume_render_view(struct pvr_volcanic_cmd_buffer *cmd,
    }
    sub->writes_external_bo = prev->writes_external_bo;
    sub->writes_imported_bo = prev->writes_imported_bo;
+   pvr_volcanic_copy_written_imported_bos(sub, prev);
    if (prev->rt_dataset)
       p_atomic_inc(&prev->rt_dataset->ref_count);
    pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, prev->rt_dataset,
@@ -13626,6 +13677,7 @@ pvr_volcanic_run_work_compute_sub(struct pvr_volcanic_cmd_buffer *work,
    pvr_csb_finish(&comp_sub->control_stream);
    util_dynarray_fini(&comp_sub->shmem_patches);
    util_dynarray_fini(&comp_sub->tess_resets);
+   util_dynarray_fini(&comp_sub->written_imported_bos);
    return res;
 }
 
@@ -13642,6 +13694,7 @@ pvr_volcanic_init_work_compute_sub(struct pvr_volcanic_cmd_buffer *work,
       .pre_timestamp_ops = UTIL_DYNARRAY_INIT,
       .post_timestamp_ops = UTIL_DYNARRAY_INIT,
       .tess_resets = UTIL_DYNARRAY_INIT,
+      .written_imported_bos = UTIL_DYNARRAY_INIT,
    };
    pvr_csb_init(work->device, PVR_CMD_STREAM_TYPE_COMPUTE, &comp_sub->control_stream);
 }
@@ -14598,6 +14651,9 @@ VkResult pvr_volcanic_expand_indirect_draws(
    sub->query_ops = UTIL_DYNARRAY_INIT;
    sub->pre_timestamp_ops = UTIL_DYNARRAY_INIT;
    sub->post_timestamp_ops = UTIL_DYNARRAY_INIT;
+   sub->imp_sync_fallback = false;
+   sub->written_imported_bos = UTIL_DYNARRAY_INIT;
+   pvr_volcanic_copy_written_imported_bos(sub, source);
    sub->gs_pre_compute_sub_cmd = NULL;
    if (sub->rt_dataset)
       p_atomic_inc(&sub->rt_dataset->ref_count);

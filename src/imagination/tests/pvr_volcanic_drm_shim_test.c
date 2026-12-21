@@ -18164,6 +18164,7 @@ static struct {
    uint32_t null_job_wait_count;
    struct vk_sync *null_job_waited_sync;
    bool return_fake_slot_fd;
+   int force_export_countdown;
    int sync_pipe[2];
    bool spy_sync_type_init;
    const struct vk_sync_type *orig_sync_type;
@@ -18238,6 +18239,12 @@ spy_exp_export_sync_file(struct vk_device *device,
 {
    if (g_exp_drain_spy.return_fake_slot_fd) {
       g_exp_drain_spy.return_fake_slot_fd = false;
+      *sync_file = dup(g_exp_drain_spy.sync_pipe[0]);
+      assert(*sync_file >= 0);
+      return VK_SUCCESS;
+   }
+   if (g_exp_drain_spy.force_export_countdown > 0) {
+      g_exp_drain_spy.force_export_countdown--;
       *sync_file = dup(g_exp_drain_spy.sync_pipe[0]);
       assert(*sync_file >= 0);
       return VK_SUCCESS;
@@ -18588,11 +18595,13 @@ static int run_explicit_export_drain_child(void)
       assert(p_vkResetFences(device, 1U, &fence) == VK_SUCCESS);
       g_exp_drain_spy.wait_calls = 0U;
       g_exp_drain_spy.null_job_calls = 0U;
+      g_exp_drain_spy.force_export_countdown = 1;
       assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
          .commandBufferCount = 1U,
          .pCommandBuffers = &cb,
       }, fence) == VK_SUCCESS);
+      g_exp_drain_spy.force_export_countdown = 0;
       assert(g_exp_drain_spy.wait_calls >= 1U);
       assert(g_exp_drain_spy.null_job_calls == 1U);
       exp_drain_restore_sync(pvr_q->volcanic_wait_sync);
@@ -19773,6 +19782,437 @@ static void check_hw_indexed_indirect_draw(void)
    if (child == 0) {
       assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
       assert(setenv("PVR_TEST_HW_IDX_INDIRECT_CHILD", "1", 1) == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static struct {
+   uint32_t import_calls;
+   struct pvr_winsys_bo *last_bo;
+   int last_sync_fd;
+   bool last_write;
+   bool return_ok;
+   int export_fd_countdown;
+} g_imp_sync_spy;
+
+static VkResult
+spy_imp_export_sync_file(struct vk_device *device,
+                         struct vk_sync *sync,
+                         int *sync_file)
+{
+   (void)device;
+   (void)sync;
+   if (g_imp_sync_spy.export_fd_countdown > 0) {
+      g_imp_sync_spy.export_fd_countdown--;
+      *sync_file = dup(g_exp_drain_spy.sync_pipe[0]);
+      assert(*sync_file >= 0);
+      return VK_SUCCESS;
+   }
+   *sync_file = -1;
+   return VK_SUCCESS;
+}
+
+static void
+imp_sync_wrap_sync(struct vk_sync *sync)
+{
+   if (!sync)
+      return;
+   if (!g_exp_drain_spy.spy_sync_type_init) {
+      g_exp_drain_spy.orig_sync_type = sync->type;
+      g_exp_drain_spy.spy_sync_type = *sync->type;
+      if (g_exp_drain_spy.spy_sync_type.wait)
+         g_exp_drain_spy.spy_sync_type.wait = spy_exp_sync_wait;
+      if (g_exp_drain_spy.spy_sync_type.wait_many)
+         g_exp_drain_spy.spy_sync_type.wait_many = spy_exp_sync_wait_many;
+      if (g_exp_drain_spy.spy_sync_type.export_sync_file)
+         g_exp_drain_spy.spy_sync_type.export_sync_file = spy_imp_export_sync_file;
+      g_exp_drain_spy.spy_sync_type_init = true;
+   }
+   if (sync->type == g_exp_drain_spy.orig_sync_type)
+      sync->type = &g_exp_drain_spy.spy_sync_type;
+}
+
+static VkResult
+spy_imp_render_submit(const struct pvr_winsys_render_ctx *ctx,
+                      const struct pvr_winsys_render_submit_info *submit_info,
+                      const struct pvr_device_info *dev_info,
+                      struct vk_sync *signal_sync_geom,
+                      struct vk_sync *signal_sync_frag)
+{
+   exp_drain_restore_sync(submit_info->geometry.wait);
+   exp_drain_restore_sync(submit_info->fragment.wait);
+   exp_drain_restore_sync(submit_info->fragment_pr.wait);
+   VkResult res = g_exp_drain_spy.orig_render_submit(
+      ctx, submit_info, dev_info, signal_sync_geom, signal_sync_frag);
+   if (res == VK_SUCCESS)
+      imp_sync_wrap_sync(signal_sync_frag);
+   return res;
+}
+
+static VkResult
+spy_imp_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
+                       const struct pvr_winsys_compute_submit_info *submit_info,
+                       const struct pvr_device_info *dev_info,
+                       struct vk_sync *signal_sync)
+{
+   exp_drain_restore_sync(submit_info->wait);
+   VkResult res = g_exp_drain_spy.orig_compute_submit(
+      ctx, submit_info, dev_info, signal_sync);
+   if (res == VK_SUCCESS)
+      imp_sync_wrap_sync(signal_sync);
+   return res;
+}
+
+static bool
+spy_buffer_import_sync_file(struct pvr_winsys_bo *bo, int sync_fd, bool write)
+{
+   g_imp_sync_spy.import_calls++;
+   g_imp_sync_spy.last_bo = bo;
+   g_imp_sync_spy.last_sync_fd = sync_fd;
+   g_imp_sync_spy.last_write = write;
+   return g_imp_sync_spy.return_ok;
+}
+
+static int run_imported_bo_sync_file_child(void)
+{
+   assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
+   assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .pApplicationName = "imported_bo_sync_file",
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, &pdev) == VK_SUCCESS);
+
+   float qprio = 1.0f;
+   VkPhysicalDeviceVulkan13Features feat13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &feat13,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &qprio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkGetDeviceQueue);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdCopyImage);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+   LOAD_DEV(vkCreateFence);
+   LOAD_DEV(vkDestroyFence);
+   LOAD_DEV(vkResetFences);
+   LOAD_DEV(vkCreateSemaphore);
+   LOAD_DEV(vkDestroySemaphore);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+
+   VkQueue queue = VK_NULL_HANDLE;
+   p_vkGetDeviceQueue(device, 0U, 0U, &queue);
+   struct pvr_queue *pvr_q = pvr_queue_from_handle(queue);
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+
+   struct pvr_winsys_ops spy_ops = *pvr_dev->ws->ops;
+   const struct pvr_winsys_ops *orig_ops = pvr_dev->ws->ops;
+   memset(&g_exp_drain_spy, 0, sizeof(g_exp_drain_spy));
+   memset(&g_imp_sync_spy, 0, sizeof(g_imp_sync_spy));
+   assert(pipe(g_exp_drain_spy.sync_pipe) == 0);
+   uint8_t ready_byte = 1U;
+   assert(write(g_exp_drain_spy.sync_pipe[1], &ready_byte, 1) == 1);
+   g_exp_drain_spy.orig_render_submit = orig_ops->render_submit;
+   g_exp_drain_spy.orig_compute_submit = orig_ops->compute_submit;
+   g_exp_drain_spy.orig_null_job_submit = orig_ops->null_job_submit;
+   spy_ops.render_submit = spy_imp_render_submit;
+   spy_ops.compute_submit = spy_imp_compute_submit;
+   spy_ops.null_job_submit = spy_exp_null_job_submit;
+   spy_ops.buffer_import_sync_file = spy_buffer_import_sync_file;
+   pvr_dev->ws->ops = &spy_ops;
+
+   VkImageCreateInfo ici = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 64U, 64U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   VkImage src_img = VK_NULL_HANDLE, dst_img = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &ici, NULL, &src_img) == VK_SUCCESS);
+   assert(p_vkCreateImage(device, &ici, NULL, &dst_img) == VK_SUCCESS);
+   VkMemoryRequirements mr;
+   p_vkGetImageMemoryRequirements(device, src_img, &mr);
+   VkDeviceMemory smem = VK_NULL_HANDLE, dmem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = 0U,
+   }, NULL, &smem) == VK_SUCCESS);
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = 0U,
+   }, NULL, &dmem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, src_img, smem, 0U) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, dst_img, dmem, 0U) == VK_SUCCESS);
+
+   VkImageView dst_view = VK_NULL_HANDLE;
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = dst_img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+   }, NULL, &dst_view) == VK_SUCCESS);
+
+   VkCommandPool cp = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0U,
+   }, NULL, &cp) == VK_SUCCESS);
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cp,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+   VkFence fence = VK_NULL_HANDLE;
+   assert(p_vkCreateFence(device, &(VkFenceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+   }, NULL, &fence) == VK_SUCCESS);
+   VkSemaphore sem = VK_NULL_HANDLE;
+   assert(p_vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+   }, NULL, &sem) == VK_SUCCESS);
+
+   struct pvr_winsys_bo *dst_bo = pvr_image_from_handle(dst_img)->vma->bo;
+   struct pvr_volcanic_cmd_buffer *drv_cb = pvr_volcanic_cmd_buffer_from_handle(cb);
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   const VkImageCopy icopy = {
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .extent = { 64U, 64U, 1U },
+   };
+   const VkRenderingAttachmentInfo catt = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = dst_view,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingInfo ri = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64U, 64U } },
+      .layerCount = 1U,
+      .colorAttachmentCount = 1U,
+      .pColorAttachments = &catt,
+   };
+
+   dst_bo->is_exported = false;
+   dst_bo->is_imported = true;
+
+   for (int mode = 0; mode < 2; mode++) {
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      if (mode == 0) {
+         p_vkCmdCopyImage(cb, src_img, VK_IMAGE_LAYOUT_GENERAL,
+                          dst_img, VK_IMAGE_LAYOUT_GENERAL, 1U, &icopy);
+      } else {
+         p_vkCmdBeginRendering(cb, &ri);
+         p_vkCmdEndRendering(cb);
+      }
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      struct pvr_volcanic_sub_cmd *sub =
+         list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(sub->writes_imported_bo && !sub->imp_sync_fallback);
+      assert(util_dynarray_num_elements(&sub->written_imported_bos,
+                                        struct pvr_winsys_bo *) == 1U);
+
+      /* (a) Imported BO + VkFence + import success: attaches sync_file & skips drain. */
+      assert(p_vkResetFences(device, 1U, &fence) == VK_SUCCESS);
+      g_exp_drain_spy.wait_calls = 0U;
+      g_exp_drain_spy.null_job_calls = 0U;
+      memset(&g_imp_sync_spy, 0, sizeof(g_imp_sync_spy));
+      g_imp_sync_spy.return_ok = true;
+      g_imp_sync_spy.export_fd_countdown = (mode == 1) ? 2 : 1;
+      assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, fence) == VK_SUCCESS);
+      assert(g_imp_sync_spy.import_calls == 1U);
+      assert(g_imp_sync_spy.last_bo == dst_bo);
+      assert(g_imp_sync_spy.last_sync_fd >= 0);
+      assert(g_imp_sync_spy.last_write);
+      assert(g_exp_drain_spy.wait_calls == 0U);
+      assert(g_exp_drain_spy.null_job_calls == 1U);
+      exp_drain_restore_sync(pvr_q->volcanic_wait_sync);
+      exp_drain_clear_rt_fds(sub);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+      /* (b) Imported BO + VkSemaphore + import success: attaches sync_file & skips drain. */
+      g_exp_drain_spy.wait_calls = 0U;
+      g_exp_drain_spy.null_job_calls = 0U;
+      memset(&g_imp_sync_spy, 0, sizeof(g_imp_sync_spy));
+      g_imp_sync_spy.return_ok = true;
+      g_imp_sync_spy.export_fd_countdown = (mode == 1) ? 2 : 1;
+      assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+         .signalSemaphoreCount = 1U,
+         .pSignalSemaphores = &sem,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_imp_sync_spy.import_calls == 1U);
+      assert(g_imp_sync_spy.last_bo == dst_bo);
+      assert(g_imp_sync_spy.last_write);
+      assert(g_exp_drain_spy.wait_calls == 0U);
+      assert(g_exp_drain_spy.null_job_calls == 1U);
+      exp_drain_restore_sync(pvr_q->volcanic_wait_sync);
+      exp_drain_clear_rt_fds(sub);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+      /* (c) Imported BO + signal_count == 0: MUST still drain synchronously. */
+      g_exp_drain_spy.wait_calls = 0U;
+      g_exp_drain_spy.null_job_calls = 0U;
+      memset(&g_imp_sync_spy, 0, sizeof(g_imp_sync_spy));
+      g_imp_sync_spy.return_ok = true;
+      g_imp_sync_spy.export_fd_countdown = (mode == 1) ? 1 : 0;
+      assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_imp_sync_spy.import_calls == 0U);
+      assert(g_exp_drain_spy.wait_calls >= 1U);
+      exp_drain_restore_sync(pvr_q->volcanic_wait_sync);
+      exp_drain_clear_rt_fds(sub);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+      /* (d) Imported BO + VkFence + import failure (e.g. ENOTTY): MUST fail closed & drain. */
+      assert(p_vkResetFences(device, 1U, &fence) == VK_SUCCESS);
+      g_exp_drain_spy.wait_calls = 0U;
+      g_exp_drain_spy.null_job_calls = 0U;
+      memset(&g_imp_sync_spy, 0, sizeof(g_imp_sync_spy));
+      g_imp_sync_spy.return_ok = false;
+      g_imp_sync_spy.export_fd_countdown = (mode == 1) ? 2 : 1;
+      assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, fence) == VK_SUCCESS);
+      assert(g_imp_sync_spy.import_calls == 1U);
+      assert(g_exp_drain_spy.wait_calls >= 1U);
+      assert(g_exp_drain_spy.null_job_calls == 1U);
+      exp_drain_restore_sync(pvr_q->volcanic_wait_sync);
+      exp_drain_clear_rt_fds(sub);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+      /* (e) Imported BO + VkFence + imp_sync_fallback: MUST fail closed & drain. */
+      assert(p_vkResetFences(device, 1U, &fence) == VK_SUCCESS);
+      sub->imp_sync_fallback = true;
+      g_exp_drain_spy.wait_calls = 0U;
+      g_exp_drain_spy.null_job_calls = 0U;
+      memset(&g_imp_sync_spy, 0, sizeof(g_imp_sync_spy));
+      g_imp_sync_spy.return_ok = true;
+      g_imp_sync_spy.export_fd_countdown = (mode == 1) ? 1 : 0;
+      assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, fence) == VK_SUCCESS);
+      assert(g_imp_sync_spy.import_calls == 0U);
+      assert(g_exp_drain_spy.wait_calls >= 1U);
+      assert(g_exp_drain_spy.null_job_calls == 1U);
+      sub->imp_sync_fallback = false;
+      exp_drain_restore_sync(pvr_q->volcanic_wait_sync);
+      exp_drain_clear_rt_fds(sub);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   }
+
+   dst_bo->is_imported = false;
+   pvr_dev->ws->ops = orig_ops;
+   close(g_exp_drain_spy.sync_pipe[0]);
+   close(g_exp_drain_spy.sync_pipe[1]);
+
+   p_vkDestroySemaphore(device, sem, NULL);
+   p_vkDestroyFence(device, fence, NULL);
+   p_vkDestroyCommandPool(device, cp, NULL);
+   p_vkDestroyImageView(device, dst_view, NULL);
+   p_vkDestroyImage(device, dst_img, NULL);
+   p_vkDestroyImage(device, src_img, NULL);
+   p_vkFreeMemory(device, dmem, NULL);
+   p_vkFreeMemory(device, smem, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   printf("PASS: imported BO import_sync_file skips ext drain (fence+sem, CDM+GFX), unsignaled/error/fallback drain\n");
+   return 0;
+}
+
+static void check_imported_bo_sync_file_skips_ext_drain(void)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
+      assert(setenv("PVR_TEST_IMPORTED_SYNC_FILE_CHILD", "1", 1) == 0);
       execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
       _exit(127);
    }
@@ -23403,6 +23843,8 @@ int main(void)
       return run_hw_non_indexed_indirect_child();
    if (getenv("PVR_TEST_EXPLICIT_EXPORT_DRAIN_CHILD"))
       return run_explicit_export_drain_child();
+   if (getenv("PVR_TEST_IMPORTED_SYNC_FILE_CHILD"))
+      return run_imported_bo_sync_file_child();
    if (getenv("PVR_TEST_EXPORT_COHERENCY_CHILD"))
       return run_export_cache_coherency();
    if (getenv("PVR_TEST_XFB_QUERIES_CHILD"))
@@ -23466,6 +23908,7 @@ int main(void)
    check_hw_non_indexed_indirect_draw();
    check_hw_indexed_indirect_draw();
    check_gs_subcmd_batching();
+   check_imported_bo_sync_file_skips_ext_drain();
    check_export_cache_coherency();
    check_fs_subgroups_and_ssc();
    check_all_stage_subgroups_and_ssc();

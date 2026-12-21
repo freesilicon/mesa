@@ -146,6 +146,33 @@ pvr_munmap(void *const addr, const size_t len, bool reserve)
    return VK_SUCCESS;
 }
 
+#ifndef DMA_BUF_IOCTL_IMPORT_SYNC_FILE
+struct dma_buf_import_sync_file {
+   uint32_t flags;
+   int32_t fd;
+};
+#define DMA_BUF_IOCTL_IMPORT_SYNC_FILE \
+   _IOW(DMA_BUF_BASE, 3, struct dma_buf_import_sync_file)
+#endif
+
+static inline bool
+pvr_dmabuf_import_sync_file(int dmabuf_fd, int sync_fd, bool write)
+{
+   if (dmabuf_fd < 0 || sync_fd < 0)
+      return false;
+
+   struct dma_buf_import_sync_file import_sync = {
+      .flags = write ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ,
+      .fd = sync_fd,
+   };
+   int ret;
+   do {
+      ret = ioctl(dmabuf_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import_sync);
+   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+
+   return ret == 0;
+}
+
 static inline VkResult
 pvr_dmabuf_cpu_sync(int fd, bool start, bool read, bool write)
 {

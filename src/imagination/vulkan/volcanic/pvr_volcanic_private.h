@@ -956,6 +956,10 @@ struct pvr_volcanic_sub_cmd {
    bool writes_external_bo;
    /* The kick writes an imported BO (implicit-sync AHB/dma-buf). */
    bool writes_imported_bo;
+   /* Set if written_imported_bos overflowed or failed to allocate. */
+   bool imp_sync_fallback;
+   /* Deduplicated list of imported BOs written by this sub-command. */
+   struct util_dynarray written_imported_bos;
 
    /* Pre-pass compute sub-command for compute-lowered GS draws in this pass. */
    struct pvr_volcanic_sub_cmd *gs_pre_compute_sub_cmd;
