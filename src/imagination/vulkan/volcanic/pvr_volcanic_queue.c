@@ -4246,6 +4246,44 @@ pvr_volcanic_collect_cmd_bos(struct pvr_volcanic_bo_batch_builder *b,
    return true;
 }
 
+#define PVR_VOLCANIC_BATCH_SYNC_SEQ (-2)
+
+static inline bool
+pvr_volcanic_batch_is_seq(const struct pvr_volcanic_deferred_bo_batch *batch)
+{
+   return batch->sync_fd == PVR_VOLCANIC_BATCH_SYNC_SEQ;
+}
+
+static inline uint64_t *
+pvr_volcanic_batch_seq_ptr(struct pvr_volcanic_deferred_bo_batch *batch)
+{
+   const size_t ptr_count =
+      (size_t)batch->count + (size_t)batch->rt_dataset_count;
+   const size_t tail_off =
+      ALIGN_POT(sizeof(*batch) + ptr_count * sizeof(void *), 8U);
+   return (uint64_t *)((uint8_t *)batch + tail_off);
+}
+
+static inline uint64_t
+pvr_volcanic_batch_get_seq(const struct pvr_volcanic_deferred_bo_batch *batch)
+{
+   const size_t ptr_count =
+      (size_t)batch->count + (size_t)batch->rt_dataset_count;
+   const size_t tail_off =
+      ALIGN_POT(sizeof(*batch) + ptr_count * sizeof(void *), 8U);
+   return *(const uint64_t *)((const uint8_t *)batch + tail_off);
+}
+
+static inline void
+pvr_volcanic_batch_set_seq(struct pvr_volcanic_deferred_bo_batch *batch,
+                           uint64_t seq)
+{
+   assert(seq > 0ULL);
+   assert(batch->sync_fd == -1);
+   *pvr_volcanic_batch_seq_ptr(batch) = seq;
+   batch->sync_fd = PVR_VOLCANIC_BATCH_SYNC_SEQ;
+}
+
 static VkResult
 pvr_volcanic_bo_batch_builder_commit(
    struct pvr_volcanic_bo_batch_builder *b,
@@ -4259,13 +4297,18 @@ pvr_volcanic_bo_batch_builder_commit(
 
    if (bo_count > SIZE_MAX - rt_count ||
        (bo_count + rt_count) >
-          (SIZE_MAX - sizeof(struct pvr_volcanic_deferred_bo_batch)) /
+          (SIZE_MAX - sizeof(struct pvr_volcanic_deferred_bo_batch) - 7U -
+           sizeof(uint64_t)) /
              sizeof(void *))
       return vk_error(b->device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   const size_t tail_off = ALIGN_POT(
+      sizeof(struct pvr_volcanic_deferred_bo_batch) +
+         (bo_count + rt_count) * sizeof(void *),
+      8U);
    struct pvr_volcanic_deferred_bo_batch *batch =
       vk_alloc(&b->device->vk.alloc,
-               sizeof(*batch) + (bo_count + rt_count) * sizeof(void *),
+               tail_off + sizeof(uint64_t),
                8U,
                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!batch)
@@ -4278,6 +4321,7 @@ pvr_volcanic_bo_batch_builder_commit(
    batch->sync_fd = -1;
    batch->count = (uint32_t)bo_count;
    batch->rt_dataset_count = (uint32_t)rt_count;
+   *(uint64_t *)((uint8_t *)batch + tail_off) = 0ULL;
    if (rt_count > 0U) {
       batch->rt_datasets = (struct pvr_rt_dataset **)&batch->bos[bo_count];
       for (size_t i = 0U; i < rt_count; i++) {
@@ -4400,8 +4444,8 @@ static void pvr_volcanic_retain_cmd_bo_batch(
    pvr_volcanic_mark_unquiesced_loss(device);
    if (batch->sync_fd >= 0) {
       close(batch->sync_fd);
-      batch->sync_fd = -1;
    }
+   batch->sync_fd = -1;
    simple_mtx_lock(&device->rs_mtx);
    list_addtail(&batch->link, &device->volcanic_deferred_bo_batches);
    simple_mtx_unlock(&device->rs_mtx);
@@ -4414,6 +4458,7 @@ struct pvr_volcanic_retire_busy_entry {
    struct pvr_queue *queue;
    struct pvr_volcanic_deferred_bo_batch *head_batch;
    int head_fd;
+   uint64_t head_seq;
    uint64_t lifecycle_gen;
    uint64_t retire_gen;
    uint64_t observed_completed_seq;
@@ -4443,6 +4488,9 @@ pvr_volcanic_retire_busy_lookup(struct pvr_queue *queue,
    const uint64_t rgen =
       __atomic_load_n(&pvr_volcanic_retire_gen, __ATOMIC_ACQUIRE);
 
+   const uint64_t head_seq =
+      pvr_volcanic_batch_is_seq(head) ? pvr_volcanic_batch_get_seq(head) : 0ULL;
+
    for (uint32_t i = 0U; i < PVR_VOLCANIC_RETIRE_BUSY_CACHE_SLOTS; i++) {
       struct pvr_volcanic_retire_busy_entry *e =
          &pvr_volcanic_retire_busy_cache[i];
@@ -4450,6 +4498,7 @@ pvr_volcanic_retire_busy_lookup(struct pvr_queue *queue,
          continue;
       if (e->lifecycle_gen != lgen || e->retire_gen != rgen ||
           e->head_batch != head || e->head_fd != head->sync_fd ||
+          e->head_seq != head_seq ||
           e->observed_completed_seq != completed_seq || e->skips_left == 0U) {
          e->queue = NULL;
          return false;
@@ -4485,6 +4534,8 @@ pvr_volcanic_retire_busy_record(struct pvr_queue *queue,
    slot->queue = queue;
    slot->head_batch = head;
    slot->head_fd = head->sync_fd;
+   slot->head_seq =
+      pvr_volcanic_batch_is_seq(head) ? pvr_volcanic_batch_get_seq(head) : 0ULL;
    slot->lifecycle_gen = lgen;
    slot->retire_gen = rgen;
    slot->observed_completed_seq = completed_seq;
@@ -4516,10 +4567,14 @@ static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
       list_first_entry(&queue->volcanic_inflight_bo_batches,
                        struct pvr_volcanic_deferred_bo_batch,
                        link);
-   if (!fail_closed && head->sync_fd >= 0) {
+   const bool head_is_seq = pvr_volcanic_batch_is_seq(head);
+   const uint64_t head_seq =
+      head_is_seq ? pvr_volcanic_batch_get_seq(head) : 0ULL;
+   if (!fail_closed && (head->sync_fd >= 0 || head_is_seq)) {
       const uint64_t cur_completed =
          __atomic_load_n(&queue->volcanic_completed_seq, __ATOMIC_ACQUIRE);
-      if (pvr_volcanic_retire_busy_lookup(queue, head, cur_completed)) {
+      if (!(head_is_seq && cur_completed >= head_seq) &&
+          pvr_volcanic_retire_busy_lookup(queue, head, cur_completed)) {
          simple_mtx_unlock(&queue->volcanic_inflight_mtx);
          return VK_SUCCESS;
       }
@@ -4529,6 +4584,32 @@ static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
                              batch,
                              &queue->volcanic_inflight_bo_batches,
                              link) {
+      if (pvr_volcanic_batch_is_seq(batch)) {
+         const uint64_t bseq = pvr_volcanic_batch_get_seq(batch);
+         const int poll_ret =
+            (__atomic_load_n(&queue->volcanic_completed_seq, __ATOMIC_ACQUIRE) >=
+             bseq)
+               ? 1
+               : pvr_volcanic_queue_seq_poll_ready_impl(
+                    device, queue->vk.index_in_family, bseq, false, 0ULL, NULL);
+         if (poll_ret == 0) {
+            busy_head = batch;
+            break;
+         }
+
+         list_del(&batch->link);
+         batch->sync_fd = -1;
+         retired_any = true;
+         if (poll_ret < 0) {
+            list_addtail(&batch->link, &lost_batches);
+            lost = true;
+            break;
+         }
+
+         list_addtail(&batch->link, &completed);
+         continue;
+      }
+
       if (batch->sync_fd < 0) {
          list_del(&batch->link);
          list_addtail(&batch->link, &lost_batches);
@@ -4632,7 +4713,22 @@ VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device)
                               batch,
                               &queue->volcanic_inflight_bo_batches,
                               link) {
-            if (batch->sync_fd >= 0) {
+            if (pvr_volcanic_batch_is_seq(batch)) {
+               const uint64_t bseq = pvr_volcanic_batch_get_seq(batch);
+               if (__atomic_load_n(&queue->volcanic_completed_seq,
+                                   __ATOMIC_ACQUIRE) < bseq) {
+                  int poll_ret = pvr_volcanic_queue_seq_poll_ready_impl(
+                     device, queue->vk.index_in_family, bseq, false, 0ULL, NULL);
+                  if (poll_ret == 0)
+                     break;
+                  if (poll_ret < 0) {
+                     simple_mtx_unlock(&queue->volcanic_inflight_mtx);
+                     pvr_volcanic_mark_unquiesced_loss(device);
+                     return vk_device_set_lost(vk_device,
+                                               "inflight command batch fence error");
+                  }
+               }
+            } else if (batch->sync_fd >= 0) {
                int poll_ret = pvr_sync_fd_poll_ready(batch->sync_fd);
                if (poll_ret == 0)
                   break;
@@ -5355,6 +5451,10 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    struct pvr_volcanic_deferred_bo_batch *submit_batch = NULL;
    bool any_work_accepted = false;
    bool any_gpu_kick_submitted = false;
+   bool any_compute_kicked = false;
+   bool any_indirect_kicked = false;
+   bool last_kick_was_gfx = false;
+   uint64_t last_gfx_seq = 0ULL;
    bool has_detached_wait_payload = false;
    for (uint32_t i = 0U; i < submit->wait_count; i++) {
       if (submit->_wait_temps[i] != NULL) {
@@ -5427,6 +5527,8 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                if (non_empty) {
                   any_work_accepted = true;
                   any_gpu_kick_submitted = true;
+                  any_compute_kicked = true;
+                  last_kick_was_gfx = false;
                   PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_COMP);
                   /* CDM copies need the same external completion guarantee as
                    * PBE stores. Defer draining across split segments and wait
@@ -5479,6 +5581,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             if (result != VK_SUCCESS)
                goto out;
             PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_XFER);
+            last_kick_was_gfx = false;
             ext_wait_pending = false;
             imp_wait_pending = false;
             pvr_volcanic_imp_sync_reset(&imp_sync);
@@ -5518,6 +5621,8 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                      &any_work_accepted);
                if (result != VK_SUCCESS)
                   goto out;
+               any_indirect_kicked = true;
+               last_kick_was_gfx = false;
                PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_INDIRECT);
             } else if (sub_cmd->draw_count > 0U ||
                        sub_cmd->color_clear_mask != 0U ||
@@ -5545,6 +5650,10 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                if (kicked) {
                   any_work_accepted = true;
                   any_gpu_kick_submitted = true;
+                  last_kick_was_gfx = true;
+                  last_gfx_seq =
+                     __atomic_load_n(&queue->volcanic_submit_seq,
+                                     __ATOMIC_RELAXED);
                   PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_GFX);
                }
                if (result == VK_SUCCESS && imp_wait_pending &&
@@ -5637,28 +5746,51 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    }
 
    if (any_gpu_kick_submitted && submit_batch) {
-      int batch_fd = -1;
-      VkResult exp_res = VK_ERROR_DEVICE_LOST;
-      if (queue->volcanic_wait_sync) {
-         exp_res = vk_sync_export_sync_file(&device->vk,
-                                            queue->volcanic_wait_sync,
-                                            &batch_fd);
-      }
-      if (exp_res == VK_SUCCESS && batch_fd >= 0) {
-         submit_batch->sync_fd = batch_fd;
-      } else if (exp_res == VK_SUCCESS) {
-         /* Already-signaled sync_file (-1): GPU kick is already complete. */
-         pvr_volcanic_queue_advance_completed_seq(
-            queue, queue->volcanic_wait_sync_seq);
-         pvr_volcanic_free_cmd_bo_batch(device, submit_batch);
-         submit_batch = NULL;
+      /* For pure-graphics submits whose trailing kick published a fresh
+       * monotonic volcanic_wait_sync_seq, retire submit_batch via the queue's
+       * checkpoint sequence instead of calling vk_sync_export_sync_file()
+       * (__fcntl dup) + ppoll + close on every vkQueueSubmit().
+       */
+      const bool can_use_seq =
+         !any_compute_kicked && !any_indirect_kicked && last_kick_was_gfx &&
+         !ext_wait_pending && !imp_wait_pending &&
+         last_gfx_seq > 0ULL &&
+         queue->volcanic_wait_sync != NULL &&
+         __atomic_load_n(&queue->volcanic_wait_sync_seq, __ATOMIC_ACQUIRE) ==
+            last_gfx_seq &&
+         !p_atomic_read(&device->volcanic_unquiesced_loss);
+      if (can_use_seq) {
+         if (__atomic_load_n(&queue->volcanic_completed_seq,
+                             __ATOMIC_ACQUIRE) >= last_gfx_seq) {
+            pvr_volcanic_free_cmd_bo_batch(device, submit_batch);
+            submit_batch = NULL;
+         } else {
+            pvr_volcanic_batch_set_seq(submit_batch, last_gfx_seq);
+         }
       } else {
-         pvr_volcanic_retain_cmd_bo_batch(device, submit_batch);
-         submit_batch = NULL;
-         result = vk_device_set_lost(&device->vk,
-                                     "GPU kick batch sync export failed (%d)",
-                                     exp_res);
-         goto out;
+         int batch_fd = -1;
+         VkResult exp_res = VK_ERROR_DEVICE_LOST;
+         if (queue->volcanic_wait_sync) {
+            exp_res = vk_sync_export_sync_file(&device->vk,
+                                               queue->volcanic_wait_sync,
+                                               &batch_fd);
+         }
+         if (exp_res == VK_SUCCESS && batch_fd >= 0) {
+            submit_batch->sync_fd = batch_fd;
+         } else if (exp_res == VK_SUCCESS) {
+            /* Already-signaled sync_file (-1): GPU kick is already complete. */
+            pvr_volcanic_queue_advance_completed_seq(
+               queue, queue->volcanic_wait_sync_seq);
+            pvr_volcanic_free_cmd_bo_batch(device, submit_batch);
+            submit_batch = NULL;
+         } else {
+            pvr_volcanic_retain_cmd_bo_batch(device, submit_batch);
+            submit_batch = NULL;
+            result = vk_device_set_lost(&device->vk,
+                                        "GPU kick batch sync export failed (%d)",
+                                        exp_res);
+            goto out;
+         }
       }
    }
 
@@ -5939,11 +6071,17 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
    queue->volcanic_sync_pool_count = 0U;
 
    simple_mtx_lock(&queue->volcanic_inflight_mtx);
+   const uint64_t finish_completed_seq =
+      __atomic_load_n(&queue->volcanic_completed_seq, __ATOMIC_ACQUIRE);
    list_for_each_entry (struct pvr_volcanic_deferred_bo_batch,
                         batch,
                         &queue->volcanic_inflight_bo_batches,
                         link) {
-      if (batch->sync_fd < 0 || pvr_sync_fd_poll_ready(batch->sync_fd) <= 0) {
+      const bool ready =
+         pvr_volcanic_batch_is_seq(batch)
+            ? (finish_completed_seq >= pvr_volcanic_batch_get_seq(batch))
+            : (batch->sync_fd >= 0 && pvr_sync_fd_poll_ready(batch->sync_fd) > 0);
+      if (!ready) {
          pvr_volcanic_mark_unquiesced_loss(device);
          device->ws->compute_teardown_unquiesced = true;
          break;
@@ -5961,10 +6099,9 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
                              &remaining_batches,
                              link) {
       list_del(&batch->link);
-      if (batch->sync_fd >= 0) {
+      if (batch->sync_fd >= 0)
          close(batch->sync_fd);
-         batch->sync_fd = -1;
-      }
+      batch->sync_fd = -1;
       if (device->ws->compute_teardown_unquiesced) {
          simple_mtx_lock(&device->rs_mtx);
          list_addtail(&batch->link, &device->volcanic_deferred_bo_batches);
