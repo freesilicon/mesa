@@ -15350,8 +15350,8 @@ run_tess_gen_dedup_child(const char *bvnc, int write_fd,
       VkShaderModule tcs;
       VkShaderModule tes;
    } domains[3] = {
-      { "tri",  0U, 3U, 40000U, tcs_tri,  tes_tri  },
-      { "quad", 1U, 4U, 70000U, tcs_quad, tes_quad },
+      { "tri",  0U, 3U, 30000U, tcs_tri,  tes_tri  },
+      { "quad", 1U, 4U, 32000U, tcs_quad, tes_quad },
       { "iso",  2U, 3U, 16000U, tcs_tri,  tes_iso  },
    };
 
