@@ -210,6 +210,11 @@ struct pvr_device {
       VkPipeline fbcdc_rgba8_i2b_pipe;
       simple_mtx_t internal_compute_mtx;
       struct pvr_volcanic_compute_ctx *internal_compute_ctx;
+      /* Device-shared fixed-function tessellator generator compute pipelines
+       * indexed by tess_domain (0 = tri, 1 = quad, 2 = iso).
+       */
+      simple_mtx_t tess_gen_mtx;
+      struct pvr_volcanic_pipeline *tess_gen_pipeline[3];
 #define PVR_VOLCANIC_USC_PROG_CACHE_SIZE 128U
 #define PVR_VOLCANIC_USC_PROG_CACHE_MAX_DW 160U
       simple_mtx_t usc_prog_cache_mtx;
