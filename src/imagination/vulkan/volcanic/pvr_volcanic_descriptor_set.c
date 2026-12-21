@@ -232,6 +232,20 @@ static void pvr_volcanic_set_storage_pck_info(
        binding->offset == ~0U || !device)
       return;
 
+   /* In-memory sets keep hardware TEXSTATE in set->mapping and expose
+    * formatless pack metadata through meta[PCO_IMAGE_META_PCK_INFO].
+    * Write it directly so large bindless arrays never allocate a shadow copy.
+    */
+   uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
+   if (dst && binding->stride >= sizeof(struct pvr_image_descriptor)) {
+      struct pvr_image_descriptor *img_desc =
+         (struct pvr_image_descriptor *)dst;
+      img_desc->meta[PCO_IMAGE_META_PCK_INFO] = pck_info;
+   }
+
+   if (set->layout && set->layout->in_memory)
+      return;
+
    const uint32_t slot = pvr_volcanic_storage_slot(binding, elem);
    if (slot >= set->storage_pck_info_count) {
       const uint32_t new_count = MAX2(slot + 1U, 16U);
@@ -248,16 +262,6 @@ static void pvr_volcanic_set_storage_pck_info(
       set->storage_pck_info_count = new_count;
    }
    set->storage_pck_info[slot] = pck_info;
-
-   /* In-memory sets keep hardware TEXSTATE in set->mapping and expose
-    * formatless pack metadata through meta[PCO_IMAGE_META_PCK_INFO].
-    */
-   uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
-   if (dst && binding->stride >= sizeof(struct pvr_image_descriptor)) {
-      struct pvr_image_descriptor *img_desc =
-         (struct pvr_image_descriptor *)dst;
-      img_desc->meta[PCO_IMAGE_META_PCK_INFO] = pck_info;
-   }
 }
 
 static void pvr_volcanic_write_image(
@@ -624,11 +628,18 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
             }
             if (db->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
                uint32_t pck_info = PVR_PCK_FORMAT_INVALID;
-               if (sb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
-                   src->storage_pck_info) {
-                  const uint32_t src_slot = pvr_volcanic_storage_slot(sb, si);
-                  if (src_slot < src->storage_pck_info_count)
-                     pck_info = src->storage_pck_info[src_slot];
+               if (sb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+                  if (src->layout->in_memory && src->mapping &&
+                      sb->offset != ~0U &&
+                      sb->stride >= sizeof(struct pvr_image_descriptor)) {
+                     const struct pvr_image_descriptor *src_img =
+                        (const void *)pvr_volcanic_desc_dst(src, sb, si);
+                     pck_info = src_img->meta[PCO_IMAGE_META_PCK_INFO];
+                  } else if (src->storage_pck_info) {
+                     const uint32_t src_slot = pvr_volcanic_storage_slot(sb, si);
+                     if (src_slot < src->storage_pck_info_count)
+                        pck_info = src->storage_pck_info[src_slot];
+                  }
                }
                pvr_volcanic_set_storage_pck_info(device, dst, db, di, pck_info);
             }
