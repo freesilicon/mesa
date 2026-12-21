@@ -489,6 +489,101 @@ main(void)
       PVR_DIAG_OP_END(ftok);
    }
 
+   /* Regression: realistic large 64-bit counters + compile_stall link pair
+    * exceed Android liblog's 1023-byte __android_log_print truncation limit
+    * and must stay intact inside PVR_DIAG_LINE_MAX (emitted via
+    * __android_log_write on Android). */
+   pvr_diag_reset_counters();
+   {
+      atomic_store_explicit(&g_diag.compile_count, 123456789ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.compile_ns, 987654321012ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.fence_wait_count, 234567890ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.fence_wait_ns, 876543210987ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.submit_count, 345678901ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.present_count, 456789012ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.alloc_requested_bytes, 123456789012ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.bptc_transcode_count, 567890123ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.bptc_transcode_ns, 765432109876ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.slow_op_count, 678901234ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.max_op_ms, 789012345ULL,
+                            memory_order_relaxed);
+      for (int i = 0; i < PVR_DIAG_WAIT_REASON_COUNT; i++) {
+         atomic_store_explicit(&g_diag.wait_reason_count[i],
+                               1000000000ULL + (uint64_t)i,
+                               memory_order_relaxed);
+         atomic_store_explicit(&g_diag.wait_reason_ns[i],
+                               123456789012345ULL + (uint64_t)i,
+                               memory_order_relaxed);
+      }
+      for (int i = 0; i < PVR_DIAG_SUB_COUNT; i++) {
+         atomic_store_explicit(&g_diag.sub_cmd_count[i],
+                               2000000000ULL + (uint64_t)i,
+                               memory_order_relaxed);
+      }
+      for (int i = 0; i < PVR_DIAG_IND_REASON_COUNT; i++) {
+         atomic_store_explicit(&g_diag.ind_rsn_count[i],
+                               3000000000ULL + (uint64_t)i,
+                               memory_order_relaxed);
+      }
+      atomic_store_explicit(&g_diag.max_tess_ovf_patches, 4000000000ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.max_tess_ovf_lvl, 5000000000ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.max_tess_ovf_tot_v, 6000000000ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.max_tess_ovf_tot_i, 7000000000ULL,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.tess_ovf_reg_draws, 8000000000ULL,
+                            memory_order_relaxed);
+      g_diag.seq = 123456789ULL;
+
+      _Atomic uint32_t *phase_ptr = NULL;
+      _Atomic uint32_t *iter_ptr = NULL;
+      PVR_DIAG_COMPILE_DIAG_PTRS(&phase_ptr, &iter_ptr);
+      CHECK(phase_ptr != NULL && iter_ptr != NULL);
+
+      struct pvr_diag_op_token ctok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_COMPILE);
+      CHECK(ctok.active == 1U && ctok.slot >= 0);
+      PVR_DIAG_COMPILE_BEGIN(PVR_DIAG_STAGE_FRAG, 0x00db9af7U, 3320U);
+      PVR_DIAG_COMPILE_AUX(0x1122aabbU, 987U);
+      PVR_DIAG_COMPILE_PHASE(5U /* nir_link */);
+      atomic_store_explicit(iter_ptr, 42U, memory_order_relaxed);
+      PVR_DIAG_COMPILE_SUBSTEP(12U);
+
+      const uint64_t start_ns =
+         atomic_load_explicit(&g_diag.inflight[ctok.slot].start_ns,
+                              memory_order_relaxed);
+      n = pvr_diag_format_sample(line, sizeof(line),
+                                 start_ns + 2500ULL * 1000000ULL);
+      CHECK(n > 1024 && n < PVR_DIAG_LINE_MAX);
+      CHECK(strcmp(line + n - 2, "}}") == 0);
+      CHECK(strstr(line, "\"stage\":\"frag\"") != NULL);
+      CHECK(strstr(line, "\"phase\":\"nir_link\"") != NULL);
+      CHECK(strstr(line, "\"sub\":") != NULL);
+      CHECK(strstr(line, "\"iter\":") != NULL);
+      CHECK(strstr(line, "\"vs_hash\":") != NULL);
+      CHECK(strstr(line, "\"vs_words\":") != NULL);
+      CHECK(strstr(line,
+                   "\"compile_stall\":{\"stage\":\"frag\","
+                   "\"phase\":\"nir_link\",\"hash\":\"00db9af7\","
+                   "\"spv_words\":3320,\"iter\":42,\"sub\":12,"
+                   "\"vs_hash\":\"1122aabb\",\"vs_words\":987}}") != NULL);
+      printf("over_1024_compile_stall_len=%d\n", n);
+
+      PVR_DIAG_COMPILE_END();
+      PVR_DIAG_OP_END(ctok);
+   }
+
    /* Disabled path leaves compile_stall untouched and returns NULL ptrs. */
    atomic_store_explicit(&g_diag.enabled, false, memory_order_release);
    atomic_store_explicit(&g_diag.epoch, 0U, memory_order_release);
