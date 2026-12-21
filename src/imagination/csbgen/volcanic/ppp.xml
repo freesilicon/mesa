@@ -162,7 +162,7 @@ and 16-byte indirect Pixel Shader Descriptor Table definitions.
   <!-- [V-HW:hw_csb_render_compute] struct PIXEL_SHADER_TABLE_ENTRY0 -->
   <struct name="PIXEL_SHADER_TABLE_ENTRY0" length="2">
     <field name="pds_tex_unicode_base" start="28" end="55" shift="4" type="address" />
-    <field name="pds_shader_base" start="0" end="31" shift="4" type="address" />
+    <field name="pds_shader_base" start="0" end="27" shift="4" type="address" />
   </struct>
   <!-- [V-HW:hw_csb_render_compute] struct PIXEL_SHADER_TABLE_ENTRY1 -->
   <struct name="PIXEL_SHADER_TABLE_ENTRY1" length="2">

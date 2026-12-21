@@ -844,6 +844,7 @@ struct pvr_volcanic_sub_cmd {
    uint64_t tess_triangles;
    uint32_t tess_grid_vbos;
    bool has_xfb_writes;
+   bool has_mem_write;
    bool serial_indirect;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
