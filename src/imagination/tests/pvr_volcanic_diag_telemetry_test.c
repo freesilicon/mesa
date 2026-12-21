@@ -351,21 +351,33 @@ main(void)
 
    /* compile_stall: omitted when oldest op is not compile or age < 2000 ms,
     * emitted with exact fields when oldest op is compile and age >= 2000 ms,
-    * and cleared cleanly on compile_end / reset.
+    * emits sub and optional vs_hash/vs_words when paired, resets sub on phase
+    * transitions while preserving aux across phase transitions, and clears
+    * cleanly on compile_end / reset.
     */
    pvr_diag_reset_counters();
    {
       _Atomic uint32_t *phase_ptr = NULL;
       _Atomic uint32_t *iter_ptr = NULL;
+      _Atomic uint32_t *substep_ptr = NULL;
       PVR_DIAG_COMPILE_DIAG_PTRS(&phase_ptr, &iter_ptr);
+      PVR_DIAG_COMPILE_SUBSTEP_PTR(&substep_ptr);
       CHECK(phase_ptr == &g_diag.compile_phase);
       CHECK(iter_ptr == &g_diag.compile_iter);
+      CHECK(substep_ptr == &g_diag.compile_substep);
 
       struct pvr_diag_op_token ctok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_COMPILE);
       CHECK(ctok.active == 1U && ctok.slot >= 0);
       PVR_DIAG_COMPILE_BEGIN(PVR_DIAG_STAGE_COMP, 0xdeadbeefU, 1234U);
+      CHECK(atomic_load_explicit(&g_diag.compile_substep,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_aux_hash,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_aux_words,
+                                 memory_order_relaxed) == 0U);
       atomic_store_explicit(phase_ptr, 13U /* pco_ra */, memory_order_relaxed);
       atomic_store_explicit(iter_ptr, 42U, memory_order_relaxed);
+      atomic_store_explicit(substep_ptr, 7U, memory_order_relaxed);
 
       const uint64_t start_ns =
          atomic_load_explicit(&g_diag.inflight[ctok.slot].start_ns,
@@ -379,17 +391,66 @@ main(void)
       CHECK(strstr(line, "\"oldest_op_age_ms\":1999") != NULL);
       CHECK(strstr(line, "compile_stall") == NULL);
 
-      /* Age 2000 ms (>= 2000 ms): compile_stall MUST emit exact fields. */
+      /* Age 2000 ms (>= 2000 ms): emits sub, omits vs_hash/vs_words when zero. */
       n = pvr_diag_format_sample(line, sizeof(line),
                                  start_ns + 2000ULL * 1000000ULL);
       CHECK(n > 0 && n < PVR_DIAG_LINE_MAX);
       CHECK(strstr(line,
                    "\"compile_stall\":{\"stage\":\"comp\","
                    "\"phase\":\"pco_ra\",\"hash\":\"deadbeef\","
-                   "\"spv_words\":1234,\"iter\":42}}") != NULL);
+                   "\"spv_words\":1234,\"iter\":42,\"sub\":7}}") != NULL);
+      CHECK(strstr(line, "vs_hash") == NULL);
+      CHECK(strstr(line, "vs_words") == NULL);
 
+      /* Link pair: set FS primary + VS aux; phase change resets sub but keeps aux. */
+      PVR_DIAG_COMPILE_STAGE(PVR_DIAG_STAGE_FRAG, 0xd8fd084dU, 3320U);
+      PVR_DIAG_COMPILE_AUX(0x1122aabbU, 987U);
+      PVR_DIAG_COMPILE_PHASE(5U /* nir_link */);
+      CHECK(atomic_load_explicit(&g_diag.compile_substep,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_iter,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_aux_hash,
+                                 memory_order_relaxed) == 0x1122aabbU);
+      CHECK(atomic_load_explicit(&g_diag.compile_aux_words,
+                                 memory_order_relaxed) == 987U);
+      PVR_DIAG_COMPILE_SUBSTEP(12U);
+      n = pvr_diag_format_sample(line, sizeof(line),
+                                 start_ns + 2500ULL * 1000000ULL);
+      CHECK(n > 0 && n < PVR_DIAG_LINE_MAX);
+      CHECK(strstr(line,
+                   "\"compile_stall\":{\"stage\":\"frag\","
+                   "\"phase\":\"nir_link\",\"hash\":\"d8fd084d\","
+                   "\"spv_words\":3320,\"iter\":0,\"sub\":12,"
+                   "\"vs_hash\":\"1122aabb\",\"vs_words\":987}}") != NULL);
+
+      /* Only aux_words non-zero (hash==0) still emits pair. */
+      PVR_DIAG_COMPILE_AUX(0U, 456U);
+      n = pvr_diag_format_sample(line, sizeof(line),
+                                 start_ns + 2600ULL * 1000000ULL);
+      CHECK(n > 0 && n < PVR_DIAG_LINE_MAX);
+      CHECK(strstr(line, "\"vs_hash\":\"00000000\",\"vs_words\":456}}") != NULL);
+
+      /* Clearing aux omits vs_hash/vs_words again. */
+      PVR_DIAG_COMPILE_AUX(0U, 0U);
+      n = pvr_diag_format_sample(line, sizeof(line),
+                                 start_ns + 2700ULL * 1000000ULL);
+      CHECK(n > 0 && n < PVR_DIAG_LINE_MAX);
+      CHECK(strstr(line, "vs_hash") == NULL);
+
+      /* compile_begin resets sub and aux to zero. */
+      PVR_DIAG_COMPILE_AUX(0xaabbccddU, 123U);
+      PVR_DIAG_COMPILE_SUBSTEP(19U);
       /* Overlapping second compile end must NOT clear first active compile. */
       PVR_DIAG_COMPILE_BEGIN(PVR_DIAG_STAGE_FRAG, 0x11223344U, 55U);
+      CHECK(atomic_load_explicit(&g_diag.compile_substep,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_aux_hash,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_aux_words,
+                                 memory_order_relaxed) == 0U);
+      PVR_DIAG_COMPILE_AUX(0x55667788U, 321U);
+      PVR_DIAG_COMPILE_SUBSTEP(23U);
       PVR_DIAG_COMPILE_END();
       CHECK(atomic_load_explicit(&g_diag.compile_depth,
                                  memory_order_relaxed) == 1U);
@@ -408,6 +469,12 @@ main(void)
       CHECK(atomic_load_explicit(&g_diag.compile_spv_words,
                                  memory_order_relaxed) == 0U);
       CHECK(atomic_load_explicit(&g_diag.compile_iter,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_substep,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_aux_hash,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_aux_words,
                                  memory_order_relaxed) == 0U);
 
       /* Non-compile op with age >= 2000 ms MUST NOT emit compile_stall. */
@@ -428,14 +495,25 @@ main(void)
    {
       _Atomic uint32_t *phase_ptr = (void *)1;
       _Atomic uint32_t *iter_ptr = (void *)1;
+      _Atomic uint32_t *substep_ptr = (void *)1;
       PVR_DIAG_COMPILE_DIAG_PTRS(&phase_ptr, &iter_ptr);
-      CHECK(phase_ptr == NULL && iter_ptr == NULL);
+      PVR_DIAG_COMPILE_SUBSTEP_PTR(&substep_ptr);
+      CHECK(phase_ptr == NULL && iter_ptr == NULL && substep_ptr == NULL);
       PVR_DIAG_COMPILE_BEGIN(PVR_DIAG_STAGE_VERT, 0xabcdef01U, 77U);
+      PVR_DIAG_COMPILE_STAGE(PVR_DIAG_STAGE_FRAG, 0x22334455U, 88U);
+      PVR_DIAG_COMPILE_AUX(0x99887766U, 99U);
       PVR_DIAG_COMPILE_PHASE(3U);
+      PVR_DIAG_COMPILE_SUBSTEP(14U);
       PVR_DIAG_COMPILE_END();
       CHECK(atomic_load_explicit(&g_diag.compile_stage,
                                  memory_order_relaxed) == 0U);
       CHECK(atomic_load_explicit(&g_diag.compile_hash,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_substep,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_aux_hash,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_aux_words,
                                  memory_order_relaxed) == 0U);
    }
 

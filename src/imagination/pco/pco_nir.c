@@ -1496,47 +1496,72 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
          break;
       }
 
+      pco_diag_set_substep(1U);
       NIR_PASS(progress, nir, nir_shrink_vec_array_vars, nir_var_function_temp);
+      pco_diag_set_substep(2U);
       NIR_PASS(progress, nir, nir_opt_deref);
 
       bool progress_opt_memcpy = false;
+      pco_diag_set_substep(3U);
       NIR_PASS(progress_opt_memcpy, nir, nir_opt_memcpy);
       progress |= progress_opt_memcpy;
 
-      if (progress_opt_memcpy)
+      if (progress_opt_memcpy) {
+         pco_diag_set_substep(4U);
          NIR_PASS(progress, nir, nir_split_var_copies);
+      }
 
+      pco_diag_set_substep(5U);
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
 
-      if (!nir->info.var_copies_lowered)
+      if (!nir->info.var_copies_lowered) {
+         pco_diag_set_substep(6U);
          NIR_PASS(progress, nir, nir_opt_find_array_copies);
+      }
+      pco_diag_set_substep(7U);
       NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
+      pco_diag_set_substep(8U);
       NIR_PASS(progress, nir, nir_opt_dead_write_vars);
 
+      pco_diag_set_substep(9U);
       NIR_PASS(progress, nir, nir_opt_copy_prop);
+      pco_diag_set_substep(10U);
       NIR_PASS(progress, nir, nir_opt_remove_phis);
+      pco_diag_set_substep(11U);
       NIR_PASS(progress, nir, nir_opt_dce);
+      pco_diag_set_substep(12U);
       NIR_PASS(progress, nir, nir_opt_dead_cf);
+      pco_diag_set_substep(13U);
       NIR_PASS(progress, nir, nir_opt_cse);
+      pco_diag_set_substep(14U);
       NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
       nir_opt_peephole_select_options peep_opts = {
          .limit = 64,
          .expensive_alu_ok = true,
       };
+      pco_diag_set_substep(15U);
       NIR_PASS(progress, nir, nir_opt_peephole_select, &peep_opts);
 
+      pco_diag_set_substep(16U);
       NIR_PASS(progress, nir, nir_lower_int64);
 
+      pco_diag_set_substep(17U);
       NIR_PASS(progress, nir, nir_opt_phi_precision);
+      pco_diag_set_substep(18U);
       NIR_PASS(progress, nir, nir_lower_alu);
+      pco_diag_set_substep(19U);
       NIR_PASS(progress, nir, pco_nir_lower_alu);
+      pco_diag_set_substep(20U);
       NIR_PASS(progress, nir, nir_lower_pack);
 
       if (algebraic) {
+         pco_diag_set_substep(21U);
          NIR_PASS(progress, nir, nir_opt_algebraic);
+         pco_diag_set_substep(22U);
          NIR_PASS(progress, nir, pco_nir_lower_algebraic);
       }
 
+      pco_diag_set_substep(23U);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
 
       nir_load_store_vectorize_options vectorize_opts = {
@@ -1558,20 +1583,30 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       if (data->common.robust_buffer_access)
          vectorize_opts.robust_modes = nir_var_mem_ubo | nir_var_mem_ssbo;
 
+      pco_diag_set_substep(24U);
       NIR_PASS(progress, nir, nir_opt_load_store_vectorize, &vectorize_opts);
 
+      pco_diag_set_substep(25U);
       NIR_PASS(progress, nir, nir_opt_shrink_stores, false);
+      pco_diag_set_substep(26U);
       NIR_PASS(progress, nir, nir_opt_shrink_vectors, true);
 
+      pco_diag_set_substep(27U);
       NIR_PASS(progress, nir, nir_opt_loop);
+      pco_diag_set_substep(28U);
       NIR_PASS(progress, nir, nir_lower_alu_to_scalar, NULL, NULL);
+      pco_diag_set_substep(29U);
       NIR_PASS(progress, nir, nir_opt_undef);
       if (!avoid_unroll) {
+         pco_diag_set_substep(30U);
          NIR_PASS(progress, nir, nir_opt_loop_unroll);
          if (ctx->dev_info &&
-             ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+             ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+            pco_diag_set_substep(31U);
             NIR_PASS(progress, nir, volcanic_unroll_indirect_func_temp_loops);
+         }
       } else {
+         pco_diag_set_substep(32U);
          NIR_PASS(progress, nir, volcanic_unroll_small_indirect_temp_loops);
       }
    } while (progress);
@@ -1866,51 +1901,75 @@ void pco_link_nir(pco_ctx *ctx,
                   pco_data *consumer_data)
 {
    pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_LINK);
+   pco_diag_set_substep(1U);
    pco_nir_link_multiview(producer, consumer, consumer_data);
+   pco_diag_set_substep(2U);
    pco_nir_link_clip_cull_vars(producer, consumer);
 
+   pco_diag_set_substep(3U);
    nir_lower_io_array_vars_to_elements(producer, consumer);
    nir_validate_shader(producer, "after nir_lower_io_array_vars_to_elements");
    nir_validate_shader(consumer, "after nir_lower_io_array_vars_to_elements");
 
+   pco_diag_set_substep(4U);
    NIR_PASS(_, producer, nir_lower_io_vars_to_scalar, nir_var_shader_out);
+   pco_diag_set_substep(5U);
    NIR_PASS(_, consumer, nir_lower_io_vars_to_scalar, nir_var_shader_in);
 
+   pco_diag_set_substep(6U);
    pco_nir_opt(ctx, producer, producer_data, true);
+   pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_LINK);
+   pco_diag_set_substep(7U);
    pco_nir_opt(ctx, consumer, consumer_data, true);
 
-   if (nir_link_opt_varyings(producer, consumer))
+   pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_LINK);
+   pco_diag_set_substep(8U);
+   if (nir_link_opt_varyings(producer, consumer)) {
+      pco_diag_set_substep(9U);
       pco_nir_opt(ctx, consumer, consumer_data, true);
+      pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_LINK);
+   }
 
    nir_remove_dead_variables_options rdv = {
       .can_remove_var = can_remove_var,
    };
 
+   pco_diag_set_substep(10U);
    NIR_PASS(_, producer, nir_remove_dead_variables, nir_var_shader_out, &rdv);
    NIR_PASS(_, consumer, nir_remove_dead_variables, nir_var_shader_in, &rdv);
 
+   pco_diag_set_substep(11U);
    bool progress = nir_remove_unused_varyings(producer, consumer);
+   pco_diag_set_substep(12U);
    nir_compact_varyings(producer, consumer, true);
 
    if (progress) {
+      pco_diag_set_substep(13U);
       NIR_PASS(_, producer, nir_lower_global_vars_to_local);
       NIR_PASS(_, consumer, nir_lower_global_vars_to_local);
 
+      pco_diag_set_substep(14U);
       NIR_PASS(_,
                producer,
                nir_lower_indirect_derefs_to_if_else_trees,
                nir_var_shader_in | nir_var_shader_out,
                UINT32_MAX);
+      pco_diag_set_substep(15U);
       NIR_PASS(_,
                consumer,
                nir_lower_indirect_derefs_to_if_else_trees,
                nir_var_shader_in | nir_var_shader_out,
                UINT32_MAX);
 
+      pco_diag_set_substep(16U);
       pco_nir_opt(ctx, producer, producer_data, true);
+      pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_LINK);
+      pco_diag_set_substep(17U);
       pco_nir_opt(ctx, consumer, consumer_data, true);
+      pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_LINK);
    }
 
+   pco_diag_set_substep(18U);
    NIR_PASS(_, producer, nir_opt_vectorize_io_vars, nir_var_shader_out);
    NIR_PASS(_, producer, nir_opt_combine_stores, nir_var_shader_out);
    NIR_PASS(_, consumer, nir_opt_vectorize_io_vars, nir_var_shader_in);

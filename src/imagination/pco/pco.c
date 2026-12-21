@@ -31,12 +31,19 @@
 
 _Atomic(_Atomic uint32_t *) g_pco_diag_phase_ptr = NULL;
 _Atomic(_Atomic uint32_t *) g_pco_diag_iter_ptr = NULL;
+_Atomic(_Atomic uint32_t *) g_pco_diag_substep_ptr = NULL;
 
 void pco_set_compile_diag_ptrs(_Atomic uint32_t *phase_ptr,
                                _Atomic uint32_t *iter_ptr)
 {
    atomic_store_explicit(&g_pco_diag_phase_ptr, phase_ptr, memory_order_relaxed);
    atomic_store_explicit(&g_pco_diag_iter_ptr, iter_ptr, memory_order_relaxed);
+}
+
+void pco_set_compile_diag_substep_ptr(_Atomic uint32_t *substep_ptr)
+{
+   atomic_store_explicit(&g_pco_diag_substep_ptr, substep_ptr,
+                         memory_order_relaxed);
 }
 
 /**
