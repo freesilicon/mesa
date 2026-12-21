@@ -2354,6 +2354,19 @@ pvr_volcanic_wait_queue_seq(struct pvr_queue *waiter,
    return wait_res;
 }
 
+static inline void
+pvr_volcanic_rt_note_free_cursor(struct pvr_rt_dataset *rt_dataset,
+                                 uint64_t next_hint)
+{
+   if (rt_dataset->device &&
+       rt_dataset->volcanic_hint_idx < PVR_VOLCANIC_RT_CACHE_MAX &&
+       (next_hint & 3ULL) == PVR_RT_NEXT_HINT_FREE) {
+      __atomic_store_n(&rt_dataset->device->volcanic_rt_cache.hint_mru_cursor,
+                       rt_dataset->volcanic_hint_idx,
+                       __ATOMIC_RELAXED);
+   }
+}
+
 static uint32_t
 pvr_volcanic_rt_slot_claim_locked(struct pvr_rt_dataset *rt_dataset)
 {
@@ -2687,6 +2700,7 @@ pvr_volcanic_rt_try_overflow_locked(struct pvr_queue *queue,
 {
    struct pvr_device *device = queue->device;
    struct pvr_volcanic_rt_cache_entry *cache = device->volcanic_rt_cache.entries;
+   uint64_t *const hints = device->volcanic_rt_cache.hints;
    struct pvr_queue *const queues = device->queues;
    const uint32_t queue_count = device->queue_count;
    struct pollfd fds[PVR_VOLCANIC_RT_CACHE_MAX];
@@ -2701,12 +2715,17 @@ pvr_volcanic_rt_try_overflow_locked(struct pvr_queue *queue,
    *hit_idx_out = UINT32_MAX;
 
    for (uint32_t i = 0; i < count; i++) {
-      const uint32_t entry = candidates[i];
-      struct pvr_rt_dataset *rt = cache[entry].rt_dataset;
+      const uint32_t packed = candidates[i];
+      const uint32_t entry = packed >> 8;
+      const uint32_t h = packed & 0xffU;
 
       if (allow_hints) {
          const uint64_t hint =
-            __atomic_load_n(&rt->volcanic_next_hint, __ATOMIC_RELAXED);
+            (h < PVR_VOLCANIC_RT_CACHE_MAX)
+               ? __atomic_load_n(&hints[h], __ATOMIC_RELAXED)
+               : __atomic_load_n(
+                    pvr_volcanic_rt_hint_ptr(cache[entry].rt_dataset),
+                    __ATOMIC_RELAXED);
          const uint64_t hstate = hint & 3ULL;
          if (hstate == PVR_RT_NEXT_HINT_BUSY) {
             if (skipped_hint_out)
@@ -2743,6 +2762,7 @@ pvr_volcanic_rt_try_overflow_locked(struct pvr_queue *queue,
          }
       }
 
+      struct pvr_rt_dataset *rt = cache[entry].rt_dataset;
       mtx_lock(&rt->volcanic_slot_mtx);
       const uint32_t idx = rt->rt_data_idx;
       if (rt->rt_datas[idx].slot_busy) {
@@ -2826,9 +2846,11 @@ pvr_volcanic_rt_try_overflow_locked(struct pvr_queue *queue,
                     pvr_sync_fd_check_status(fds[i].fd) < 0;
       close(fds[i].fd);
       rt->rt_datas[rt->rt_data_idx].inflight_sync_fd = -1;
-      pvr_volcanic_rt_update_next_hint_locked(rt);
+      const uint64_t retired_hint = pvr_volcanic_rt_update_next_hint_locked(rt);
       if (fence_error)
          goto out;
+      if (i > first)
+         pvr_volcanic_rt_note_free_cursor(rt, retired_hint);
       first = MIN2(first, i);
       ret--;
    }
@@ -2922,12 +2944,33 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
 
    uint32_t candidates[PVR_VOLCANIC_RT_CACHE_MAX];
    uint32_t overflow_count = 0U;
+   uint32_t mru_pos = 0U;
+   const uint32_t mru_hint =
+      __atomic_load_n(&device->volcanic_rt_cache.hint_mru_cursor,
+                      __ATOMIC_RELAXED);
+   struct pvr_rt_dataset *const *hint_owners =
+      device->volcanic_rt_cache.hint_owners;
    simple_mtx_lock(&device->volcanic_rt_cache.mtx);
    for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++) {
+      struct pvr_rt_dataset *rt = cache[i].rt_dataset;
       if (cache[i].width == width && cache[i].height == height &&
           cache[i].samples == samples && cache[i].layers == layers &&
-          cache[i].rt_dataset != primary_rt)
-         candidates[overflow_count++] = i;
+          rt != primary_rt) {
+         uint8_t h = cache[i].hint_idx;
+         if (unlikely(h >= PVR_VOLCANIC_RT_CACHE_MAX ||
+                      __atomic_load_n(&hint_owners[h], __ATOMIC_RELAXED) != rt)) {
+            h = rt->volcanic_hint_idx;
+            cache[i].hint_idx = h;
+         }
+         if (h == mru_hint)
+            mru_pos = overflow_count;
+         candidates[overflow_count++] = (i << 8) | (uint32_t)h;
+      }
+   }
+   if (mru_pos > 0U) {
+      const uint32_t tmp = candidates[0];
+      candidates[0] = candidates[mru_pos];
+      candidates[mru_pos] = tmp;
    }
 
    uint32_t hit;
@@ -2988,10 +3031,18 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
       overflow_count = 0U;
       simple_mtx_lock(&device->volcanic_rt_cache.mtx);
       for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++) {
+         struct pvr_rt_dataset *rt = cache[i].rt_dataset;
          if (cache[i].width == width && cache[i].height == height &&
              cache[i].samples == samples && cache[i].layers == layers &&
-             cache[i].rt_dataset != primary_rt)
-            candidates[overflow_count++] = i;
+             rt != primary_rt) {
+            uint8_t h = cache[i].hint_idx;
+            if (unlikely(h >= PVR_VOLCANIC_RT_CACHE_MAX ||
+                         __atomic_load_n(&hint_owners[h], __ATOMIC_RELAXED) != rt)) {
+               h = rt->volcanic_hint_idx;
+               cache[i].hint_idx = h;
+            }
+            candidates[overflow_count++] = (i << 8) | (uint32_t)h;
+         }
       }
       res = pvr_volcanic_rt_try_overflow_locked(queue,
                                                 candidates,
@@ -3071,6 +3122,7 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
                cache[idx].height = height;
                cache[idx].samples = samples;
                cache[idx].layers = layers;
+               cache[idx].hint_idx = new_rt->volcanic_hint_idx;
                inserted = true;
                res = pvr_volcanic_rt_slot_try_acquire(queue,
                                                       new_rt,
@@ -3129,8 +3181,11 @@ pvr_volcanic_rt_slot_release_seq(struct pvr_rt_dataset *rt_dataset,
       rt_dataset->rt_datas[slot_idx].inflight_seq = seq;
    }
    rt_dataset->rt_datas[slot_idx].slot_busy = false;
-   if (slot_idx == rt_dataset->rt_data_idx)
-      pvr_volcanic_rt_update_next_hint_locked(rt_dataset);
+   if (slot_idx == rt_dataset->rt_data_idx) {
+      const uint64_t next_hint =
+         pvr_volcanic_rt_update_next_hint_locked(rt_dataset);
+      pvr_volcanic_rt_note_free_cursor(rt_dataset, next_hint);
+   }
    if (rt_dataset->volcanic_slot_waiters > 0U)
       u_cnd_monotonic_broadcast(&rt_dataset->volcanic_slot_cnd);
    mtx_unlock(&rt_dataset->volcanic_slot_mtx);

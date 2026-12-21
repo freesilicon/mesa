@@ -202,6 +202,67 @@ static void pvr_volcanic_samples_xy(uint32_t samples,
    }
 }
 
+static void
+pvr_volcanic_rt_hint_slot_alloc(struct pvr_device *device,
+                                struct pvr_rt_dataset *rt)
+{
+   rt->volcanic_hint_idx = PVR_VOLCANIC_RT_HINT_IDX_NONE;
+   rt->volcanic_hint_ptr = &rt->volcanic_next_hint;
+
+   for (uint32_t w = 0U;
+        w < ARRAY_SIZE(device->volcanic_rt_cache.hint_used_mask);
+        w++) {
+      uint64_t *maskp = &device->volcanic_rt_cache.hint_used_mask[w];
+      uint64_t mask = __atomic_load_n(maskp, __ATOMIC_RELAXED);
+      while (mask != ~0ULL) {
+         uint64_t avail = ~mask;
+         const uint32_t bit = (uint32_t)u_bit_scan64(&avail);
+         const uint64_t want = mask | (1ULL << bit);
+         if (__atomic_compare_exchange_n(maskp,
+                                         &mask,
+                                         want,
+                                         false,
+                                         __ATOMIC_ACQUIRE,
+                                         __ATOMIC_RELAXED)) {
+            const uint32_t h = w * 64U + bit;
+            __atomic_store_n(&device->volcanic_rt_cache.hints[h],
+                             PVR_RT_NEXT_HINT_FREE,
+                             __ATOMIC_RELAXED);
+            __atomic_store_n(&device->volcanic_rt_cache.hint_owners[h],
+                             rt,
+                             __ATOMIC_RELEASE);
+            rt->volcanic_hint_idx = (uint8_t)h;
+            rt->volcanic_hint_ptr = &device->volcanic_rt_cache.hints[h];
+            return;
+         }
+      }
+   }
+}
+
+static void
+pvr_volcanic_rt_hint_slot_free(struct pvr_device *device,
+                               struct pvr_rt_dataset *rt)
+{
+   __atomic_store_n(pvr_volcanic_rt_hint_ptr(rt),
+                    PVR_RT_NEXT_HINT_FREE,
+                    __ATOMIC_RELAXED);
+
+   const uint32_t h = rt->volcanic_hint_idx;
+   rt->volcanic_hint_idx = PVR_VOLCANIC_RT_HINT_IDX_NONE;
+   rt->volcanic_hint_ptr = &rt->volcanic_next_hint;
+
+   if (device && h < PVR_VOLCANIC_RT_CACHE_MAX) {
+      const uint32_t w = h / 64U;
+      const uint32_t bit = h % 64U;
+      __atomic_store_n(&device->volcanic_rt_cache.hint_owners[h],
+                       NULL,
+                       __ATOMIC_RELEASE);
+      __atomic_fetch_and(&device->volcanic_rt_cache.hint_used_mask[w],
+                         ~(1ULL << bit),
+                         __ATOMIC_RELEASE);
+   }
+}
+
 static void pvr_volcanic_rt_dataset_fini_slot_sync(
    struct pvr_rt_dataset *rt_dataset,
    bool wait_inflight)
@@ -243,9 +304,7 @@ static void pvr_volcanic_rt_dataset_fini_slot_sync(
       rt_dataset->rt_datas[i].slot_busy = false;
    }
    assert(rt_dataset->volcanic_slot_waiters == 0U);
-   __atomic_store_n(&rt_dataset->volcanic_next_hint,
-                    PVR_RT_NEXT_HINT_FREE,
-                    __ATOMIC_RELAXED);
+   pvr_volcanic_rt_hint_slot_free(device, rt_dataset);
    u_cnd_monotonic_destroy(&rt_dataset->volcanic_slot_cnd);
    mtx_destroy(&rt_dataset->volcanic_slot_mtx);
    rt_dataset->volcanic_slot_sync_init = false;
@@ -357,6 +416,7 @@ VkResult pvr_volcanic_render_target_dataset_create(
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    rt->volcanic_slot_sync_init = true;
+   pvr_volcanic_rt_hint_slot_alloc(device, rt);
 
    const uint32_t local_fl_size =
       MAX2(runtime_info->min_free_list_size, 1024U * 1024U);

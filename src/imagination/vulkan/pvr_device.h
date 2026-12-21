@@ -361,6 +361,7 @@ struct pvr_device {
 
 #define PVR_VOLCANIC_RT_CACHE_REUSE_LIMIT 32U
 #define PVR_VOLCANIC_RT_CACHE_MAX 128U
+#define PVR_VOLCANIC_RT_HINT_IDX_NONE UINT8_MAX
 
    struct {
       simple_mtx_t mtx;
@@ -370,9 +371,24 @@ struct pvr_device {
          uint32_t height;
          uint32_t samples;
          uint32_t layers;
+         uint8_t hint_idx;
       } entries[PVR_VOLCANIC_RT_CACHE_MAX];
       struct pvr_rt_dataset *last_dump;
       uint32_t count;
+      /* Contiguous relaxed-atomic hint array indexed by rt->volcanic_hint_idx
+       * so overflow scanning avoids chasing heap struct pvr_rt_dataset
+       * pointers. Packed format matches PVR_RT_NEXT_HINT_* in pvr_rt_dataset.h.
+       * Authoritative claims, fd polls, and errors stay under volcanic_slot_mtx.
+       */
+      uint64_t hints[PVR_VOLCANIC_RT_CACHE_MAX];
+      /* Owner pointer per hint slot to validate entry hint indices across
+       * cache insertions and evictions without dereferencing rt_dataset.
+       */
+      struct pvr_rt_dataset *hint_owners[PVR_VOLCANIC_RT_CACHE_MAX];
+      /* Atomic bitmask of allocated hint slots (1 = in use). */
+      uint64_t hint_used_mask[PVR_VOLCANIC_RT_CACHE_MAX / 64U];
+      /* Relaxed advisory MRU/last-free hint index for overflow scan start. */
+      uint32_t hint_mru_cursor;
    } volcanic_rt_cache;
 
    struct {
