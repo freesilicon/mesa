@@ -17023,10 +17023,18 @@ static int run_ext_wait_and_csf5_cdm_child(void)
    p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp_static);
    p_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_static,
                              0U, 1U, &ds_static, 0U, NULL);
-   /* Static imgA write + disjoint imgB barrier stays in-stream. */
+   /* Static imgA write records full VA range; disjoint imgB barrier stays in-stream. */
    p_vkCmdDispatch(cmd, 1U, 1U, 1U);
+   const struct pvr_image *pvr_imgA = pvr_image_from_handle(imgA);
+   const uint64_t expected_a0 =
+      pvr_imgA->dev_addr.addr & (((UINT64_C(1) << 45) - 1U) | (UINT64_C(1) << 47));
    assert(rec->current_sub_cmd && rec->current_sub_cmd->has_storage_image_write &&
           !rec->current_sub_cmd->written_images_overflow);
+   assert(rec->current_sub_cmd->written_image_count == 1U);
+   assert(rec->current_sub_cmd->written_image_addrs[0] == expected_a0);
+   assert(rec->current_sub_cmd->written_image_ends[0] ==
+          expected_a0 + pvr_imgA->total_size);
+   assert(pvr_imgA->total_size > 1U);
    p_vkCmdPipelineBarrier2(cmd, &(VkDependencyInfo){
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
       .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &bar_disjoint,
@@ -17048,6 +17056,50 @@ static int run_ext_wait_and_csf5_cdm_child(void)
       .memoryBarrierCount = 1U, .pMemoryBarriers = &bar_global,
    });
    assert(rec->current_sub_cmd == NULL);
+
+   /* Fail-closed: missing set->mapping on a static storage-image set. */
+   struct pvr_descriptor_set *ds_static_drv =
+      pvr_descriptor_set_from_handle(ds_static);
+   void *saved_mapping = ds_static_drv->mapping;
+   ds_static_drv->mapping = NULL;
+   p_vkCmdDispatch(cmd, 1U, 1U, 1U);
+   assert(rec->current_sub_cmd && rec->current_sub_cmd->has_storage_image_write &&
+          rec->current_sub_cmd->written_images_overflow);
+   p_vkCmdPipelineBarrier2(cmd, &(VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &bar_disjoint,
+   });
+   assert(rec->current_sub_cmd == NULL);
+   ds_static_drv->mapping = saved_mapping;
+
+   /* Fail-closed: missing size metadata on a static storage-image slot. */
+   assert(ds_static_drv->storage_image_sizes &&
+          ds_static_drv->storage_image_size_count > 0U);
+   const uint64_t saved_img_size = ds_static_drv->storage_image_sizes[0];
+   ds_static_drv->storage_image_sizes[0] = 0U;
+   p_vkCmdDispatch(cmd, 1U, 1U, 1U);
+   assert(rec->current_sub_cmd && rec->current_sub_cmd->has_storage_image_write &&
+          rec->current_sub_cmd->written_images_overflow);
+   p_vkCmdPipelineBarrier2(cmd, &(VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &bar_disjoint,
+   });
+   assert(rec->current_sub_cmd == NULL);
+   ds_static_drv->storage_image_sizes[0] = saved_img_size;
+
+   /* Fail-closed: zero image address in static storage-image descriptor. */
+   struct pvr_image_descriptor saved_desc;
+   memcpy(&saved_desc, ds_static_drv->mapping, sizeof(saved_desc));
+   memset(ds_static_drv->mapping, 0, sizeof(saved_desc));
+   p_vkCmdDispatch(cmd, 1U, 1U, 1U);
+   assert(rec->current_sub_cmd && rec->current_sub_cmd->has_storage_image_write &&
+          rec->current_sub_cmd->written_images_overflow);
+   p_vkCmdPipelineBarrier2(cmd, &(VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &bar_disjoint,
+   });
+   assert(rec->current_sub_cmd == NULL);
+   memcpy(ds_static_drv->mapping, &saved_desc, sizeof(saved_desc));
 
    /* UAB/in_memory storage-image set + disjoint imgB barrier splits fail-closed. */
    p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp_uab);
@@ -20247,6 +20299,119 @@ static void check_dynamic_render_smart_barrier_split(void)
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
    assert(count_gfx_sub_cmds(drv) == 1U);
    assert(list_first_entry(&drv->sub_cmds, struct pvr_volcanic_sub_cmd, link)->color_store_mask == 1U);
+
+   /* 4. Aliased images sharing a BO (distinct VMAs): overlap splits, disjoint stays unsplit. */
+   VkImage alias_a = VK_NULL_HANDLE, alias_b = VK_NULL_HANDLE, disjoint_c = VK_NULL_HANDLE;
+   VkImageCreateInfo alias_ici = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 64U, 64U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = color_usage,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   assert(p_vkCreateImage(device, &alias_ici, NULL, &alias_a) == VK_SUCCESS);
+   assert(p_vkCreateImage(device, &alias_ici, NULL, &alias_b) == VK_SUCCESS);
+   assert(p_vkCreateImage(device, &alias_ici, NULL, &disjoint_c) == VK_SUCCESS);
+   VkMemoryRequirements alias_req;
+   p_vkGetImageMemoryRequirements(device, alias_a, &alias_req);
+   uint32_t alias_mtype = 0U;
+   while (!(alias_req.memoryTypeBits & (1U << alias_mtype)))
+      alias_mtype++;
+   const VkDeviceSize disjoint_off =
+      ALIGN_POT(alias_req.size, alias_req.alignment);
+   VkDeviceMemory alias_mem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = disjoint_off + alias_req.size,
+      .memoryTypeIndex = alias_mtype,
+   }, NULL, &alias_mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, alias_a, alias_mem, 0U) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, alias_b, alias_mem, 0U) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, disjoint_c, alias_mem, disjoint_off) == VK_SUCCESS);
+   const struct pvr_image *p_alias_a = pvr_image_from_handle(alias_a);
+   const struct pvr_image *p_alias_b = pvr_image_from_handle(alias_b);
+   const struct pvr_image *p_disjoint_c = pvr_image_from_handle(disjoint_c);
+   assert(p_alias_a->vma != p_alias_b->vma);
+   assert(p_alias_a->vma->bo == p_alias_b->vma->bo);
+   assert(p_alias_a->vma->bo == p_disjoint_c->vma->bo);
+   VkImageView alias_view_a = VK_NULL_HANDLE;
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = alias_a,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+   }, NULL, &alias_view_a) == VK_SUCCESS);
+   const VkRenderingAttachmentInfo alias_color_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = alias_view_a,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingInfo alias_ri = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64U, 64U } },
+      .layerCount = 1U,
+      .colorAttachmentCount = 1U,
+      .pColorAttachments = &alias_color_att,
+   };
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &alias_ri);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   /* Disjoint offset on same BO stays unsplit. */
+   p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1U,
+      .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .image = disjoint_c,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      },
+   });
+   assert(drv->current_sub_cmd != NULL);
+   /* Overlapping offset on same BO (distinct VMA) MUST split. */
+   p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1U,
+      .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .image = alias_b,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      },
+   });
+   assert(drv->current_sub_cmd == NULL);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(count_gfx_sub_cmds(drv) == 2U);
+   p_vkDestroyImageView(device, alias_view_a, NULL);
+   p_vkDestroyImage(device, disjoint_c, NULL);
+   p_vkDestroyImage(device, alias_b, NULL);
+   p_vkDestroyImage(device, alias_a, NULL);
+   p_vkFreeMemory(device, alias_mem, NULL);
 
    p_vkDestroyCommandPool(device, pool, NULL);
    p_vkDestroyPipeline(device, pipe, NULL);

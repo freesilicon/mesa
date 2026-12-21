@@ -805,6 +805,7 @@ MESON_SETUP_ARGS=(
    -Dgallium-drivers=
    -Dvulkan-drivers=imagination
    -Dimagination-srv=true
+   -Dfreepvr-diag-telemetry=true
    -Dshader-cache=enabled
    -Dxmlconfig=disabled
    -Dexpat=disabled

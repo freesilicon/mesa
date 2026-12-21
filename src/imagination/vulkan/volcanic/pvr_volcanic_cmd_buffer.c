@@ -1060,6 +1060,10 @@ static void pvr_volcanic_push_set_reset(
          vk_free(&cmd_buffer->device->vk.alloc, push_set->set->storage_pck_info);
          push_set->set->storage_pck_info = NULL;
          push_set->set->storage_pck_info_count = 0U;
+         vk_free(&cmd_buffer->device->vk.alloc,
+                 push_set->set->storage_image_sizes);
+         push_set->set->storage_image_sizes = NULL;
+         push_set->set->storage_image_size_count = 0U;
          vk_free(&cmd_buffer->vk.pool->alloc, push_set->set);
          push_set->set = NULL;
       }
@@ -2352,6 +2356,8 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
          set_layout->tex_state_size ? push_set->storage + set_layout->size : NULL;
       for (uint32_t i = 0U; i < push_set->set->storage_pck_info_count; i++)
          push_set->set->storage_pck_info[i] = PVR_PCK_FORMAT_INVALID;
+      for (uint32_t i = 0U; i < push_set->set->storage_image_size_count; i++)
+         push_set->set->storage_image_sizes[i] = 0U;
       PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(set_layout,
                                                             push_set->set);
    }
@@ -2686,11 +2692,16 @@ images_alias(const struct pvr_image *a, const struct pvr_image *b)
 {
    if (a == b)
       return true;
-   if (!a || !b || !a->vma || a->vma != b->vma)
+   if (!a || !b || !a->vma || !b->vma || !a->vma->bo || !b->vma->bo ||
+       a->vma->bo != b->vma->bo)
       return false;
-   const uint64_t a0 = a->dev_addr.addr;
+   const uint64_t a0 = a->vma->bo_offset;
+   const uint64_t b0 = b->vma->bo_offset;
+   if (!a->total_size || !b->total_size)
+      return false;
+   if (a->total_size > UINT64_MAX - a0 || b->total_size > UINT64_MAX - b0)
+      return true;
    const uint64_t a1 = a0 + a->total_size;
-   const uint64_t b0 = b->dev_addr.addr;
    const uint64_t b1 = b0 + b->total_size;
    return a0 < b1 && b0 < a1;
 }
@@ -3738,8 +3749,11 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    u_foreach_bit(s, bound_sets) {
       const struct pvr_descriptor_set *set = desc_sets[s];
       const pco_range range = pipeline->compute.desc_set_ranges[s];
+      const bool range_fits = range.count > 0U && range.start <= sh_dwords &&
+                              range.count <= sh_dwords - range.start;
       if ((pipeline->compute.desc_set_in_memory_mask & BITFIELD_BIT(s)) &&
-          range.count >= 3U && range.start + range.count <= sh_dwords) {
+          range.count >= 3U && range.start <= sh_dwords &&
+          range.count <= sh_dwords - range.start) {
          struct pvr_descriptor_set *push = use_gfx_sets
             ? cmd_buffer->push_set_gfx.set : cmd_buffer->push_set_compute.set;
          if (set == push && !pvr_volcanic_upload_push_set(cmd_buffer, push))
@@ -3763,7 +3777,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                break;
             }
          }
-      } else if (set->mapping && range.count && range.start + range.count <= sh_dwords) {
+      } else if (set->mapping && range_fits) {
          pvr_volcanic_clear_shared_gap(sh_img, &initialized, range.start, range.count);
          memcpy(&sh_img[range.start],
                 set->mapping,
@@ -3787,9 +3801,14 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
             for (unsigned e = 0; e < binding->descriptor_count; ++e) {
                if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
                    !dynamic_desc_set && binding->offset != ~0U) {
-                  const size_t src_off = binding->offset + (size_t)e * binding->stride;
-                  if (src_off + sizeof(struct pvr_image_descriptor) <=
-                      range.count * sizeof(uint32_t)) {
+                  const size_t range_bytes =
+                     (size_t)range.count * sizeof(uint32_t);
+                  const size_t elem_off = (size_t)e * binding->stride;
+                  if (binding->offset <= range_bytes &&
+                      elem_off <= range_bytes - binding->offset &&
+                      sizeof(struct pvr_image_descriptor) <=
+                         range_bytes - binding->offset - elem_off) {
+                     const size_t src_off = binding->offset + elem_off;
                      struct pvr_image_descriptor desc;
                      memcpy(&desc, (const uint8_t *)set->mapping + src_off,
                             sizeof(desc));
@@ -3798,9 +3817,25 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                         pvr_csb_unpack(&desc.words[1], TEXSTATE_IMAGE_WORD1);
                      const uint64_t addr =
                         w1.texaddr.addr | ((uint64_t)w1.texaddr_top << 47);
-                     if (addr)
+                     const uint32_t slot =
+                        (binding->offset /
+                         (uint32_t)sizeof(struct pvr_image_descriptor)) +
+                        e;
+                     const uint64_t img_size =
+                        (set->storage_image_sizes &&
+                         slot < set->storage_image_size_count)
+                           ? set->storage_image_sizes[slot]
+                           : 0U;
+                     if (addr && img_size && img_size <= UINT64_MAX - addr) {
                         pvr_volcanic_sub_cmd_note_written_image(sub_cmd, addr,
-                                                                addr + 1U);
+                                                                addr + img_size);
+                     } else {
+                        sub_cmd->has_storage_image_write = true;
+                        sub_cmd->written_images_overflow = true;
+                     }
+                  } else {
+                     sub_cmd->has_storage_image_write = true;
+                     sub_cmd->written_images_overflow = true;
                   }
                }
                if (!pvr_volcanic_upload_static_desc(cmd_buffer,
@@ -3813,6 +3848,16 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                                                     sh_img,
                                                     false))
                   return cmd_buffer->status;
+            }
+         }
+      } else {
+         for (unsigned b = 0; b < set->layout->binding_count; ++b) {
+            const VkDescriptorType dtype = set->layout->bindings[b].type;
+            if (dtype == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                dtype == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+               sub_cmd->has_storage_image_write = true;
+               sub_cmd->written_images_overflow = true;
+               break;
             }
          }
       }

@@ -282,6 +282,7 @@ static void pvr_volcanic_set_storage_pck_info(
    const struct pvr_descriptor_set_layout_binding *binding,
    uint32_t elem,
    uint32_t pck_info,
+   uint64_t image_size,
    VkDescriptorType desc_type)
 {
    if (desc_type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
@@ -318,6 +319,22 @@ static void pvr_volcanic_set_storage_pck_info(
       set->storage_pck_info_count = new_count;
    }
    set->storage_pck_info[slot] = pck_info;
+
+   if (slot >= set->storage_image_size_count) {
+      const uint32_t new_count = MAX2(slot + 1U, 16U);
+      uint64_t *new_sizes = vk_realloc(&device->vk.alloc,
+                                       set->storage_image_sizes,
+                                       new_count * sizeof(uint64_t),
+                                       8U,
+                                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!new_sizes)
+         return;
+      for (uint32_t i = set->storage_image_size_count; i < new_count; i++)
+         new_sizes[i] = 0U;
+      set->storage_image_sizes = new_sizes;
+      set->storage_image_size_count = new_count;
+   }
+   set->storage_image_sizes[slot] = image_size;
 }
 
 static void pvr_volcanic_write_image(
@@ -387,8 +404,12 @@ static void pvr_volcanic_write_image(
       desc->meta[PVR_VOLCANIC_STORAGE_MIP_OFFSET] = offset;
    }
 
+   const uint64_t image_size =
+      (desc_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && iview)
+         ? pvr_image_view_get_image(iview)->total_size
+         : 0U;
    pvr_volcanic_set_storage_pck_info(device, set, binding, elem, pck_info,
-                                     desc_type);
+                                     image_size, desc_type);
 
    uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);
    if (tex_dst && binding->tex_state_stride >= sizeof(iview->image_state[0])) {
@@ -757,6 +778,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
             }
             if (dst_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
                uint32_t pck_info = PVR_PCK_FORMAT_INVALID;
+               uint64_t image_size = 0U;
                if (src_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
                   if (src->layout->in_memory && src_ptr &&
                       sb->stride >= sizeof(struct pvr_image_descriptor)) {
@@ -767,10 +789,13 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                      const uint32_t src_slot = pvr_volcanic_storage_slot(sb, si);
                      if (src_slot < src->storage_pck_info_count)
                         pck_info = src->storage_pck_info[src_slot];
+                     if (src->storage_image_sizes &&
+                         src_slot < src->storage_image_size_count)
+                        image_size = src->storage_image_sizes[src_slot];
                   }
                }
                pvr_volcanic_set_storage_pck_info(device, dst, db, di, pck_info,
-                                                 dst_type);
+                                                 image_size, dst_type);
             }
             if (dst_mutable)
                pvr_volcanic_set_mutable_type(dst, db, di, src_type);
