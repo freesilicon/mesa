@@ -346,6 +346,10 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_spill_size;
          uint32_t fs_spill_start;
          uint32_t fs_spill_count;
+         uint32_t fs_subgroup_size;
+         uint32_t fs_sg_shmem_size;
+         uint32_t fs_sg_shmem_start;
+         uint32_t fs_sg_shmem_count;
          uint32_t vs_spill_size;
          uint32_t vs_spill_start;
          uint32_t vs_spill_count;
@@ -1267,6 +1271,10 @@ struct pvr_volcanic_cmd_buffer {
    /* Cached per-command-buffer GPU spill BO for shaders with spilled_temps > 0. */
    struct pvr_bo *spill_bo;
    size_t spill_bo_size;
+
+   /* Cached per-command-buffer per-slot BO for FS subgroup cross-lane scratch. */
+   struct pvr_bo *fs_sg_shmem_bo;
+   size_t fs_sg_shmem_bo_size;
 
    /* Large grid outputs can be recycled only after the consuming graphics
     * job. A following CDM kick waits on that job's fragment fence.

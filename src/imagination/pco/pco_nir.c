@@ -1638,8 +1638,11 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       pco_nir_lower_volcanic_sub32(nir);
 
    const unsigned hw_subgroup_size = pco_ctx_subgroup_size(ctx);
+   const bool volcanic_sg_stage =
+      is_volcanic && (nir->info.stage == MESA_SHADER_COMPUTE ||
+                      nir->info.stage == MESA_SHADER_FRAGMENT);
    const unsigned subgroup_size =
-      (is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE &&
+      (volcanic_sg_stage &&
        nir->info.api_subgroup_size &&
        util_is_power_of_two_nonzero(nir->info.api_subgroup_size) &&
        nir->info.api_subgroup_size >= ROGUE_MAX_INSTANCES_PER_TASK &&
@@ -1698,7 +1701,9 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          .lower_vote_ieq = true,
          .lower_vote_bool_eq = true,
          .lower_read_first_invocation =
-            (nir->info.stage == MESA_SHADER_COMPUTE) || !is_volcanic,
+            (nir->info.stage == MESA_SHADER_COMPUTE ||
+             nir->info.stage == MESA_SHADER_FRAGMENT) ||
+            !is_volcanic,
          .lower_subgroup_masks = true,
          .lower_relative_shuffle = true,
          .lower_quad = is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE,
@@ -1714,6 +1719,18 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          .lower_boolean_reduce = ballot_components == 1U,
          .lower_boolean_shuffle = ballot_components == 1U,
       });
+
+   /* Volcanic has no PCO_OP_VOTE emitter; lower vote_any/vote_all (including
+    * those emitted by lower_vote_eq above) to ballot in fragment shaders.
+    */
+   if (is_volcanic && nir->info.stage == MESA_SHADER_FRAGMENT) {
+      NIR_PASS(_, nir, nir_lower_subgroups, &(nir_lower_subgroups_options){
+            .subgroup_size = subgroup_size,
+            .ballot_bit_size = 32,
+            .ballot_components = ballot_components,
+            .lower_vote = true,
+         });
+   }
 
    if (is_volcanic)
       NIR_PASS(_, nir, nir_opt_cse);
@@ -3211,7 +3228,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    /* Explicit shared loads/stores have no derefs for opt_barrier_modes
     * to inspect. Their single-slot memory barriers must survive lowering.
     */
-   if (!is_volcanic || nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.shared_size)
+   if (!is_volcanic ||
+       (nir->info.stage != MESA_SHADER_COMPUTE &&
+        nir->info.stage != MESA_SHADER_FRAGMENT) ||
+       !nir->info.shared_size)
       NIR_PASS(_, nir, nir_opt_barrier_modes);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
    NIR_PASS(_, nir, pco_nir_lower_barriers, data, max_instances, is_volcanic);
@@ -3265,7 +3285,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_opt_move, move_options);
 
    unsigned subgroup_scratch_bytes = 0U;
-   if (is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE) {
+   if (is_volcanic && (nir->info.stage == MESA_SHADER_COMPUTE ||
+                       nir->info.stage == MESA_SHADER_FRAGMENT)) {
       nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared) {
          if (var->name &&
              (!strcmp(var->name, "per_invoc_var") ||
@@ -3322,6 +3343,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_lower_io_to_scalar,
                nir_var_mem_push_const | nir_var_mem_shared, NULL, NULL);
 
+   if (is_volcanic && nir->info.stage == MESA_SHADER_FRAGMENT &&
+       nir->info.shared_size) {
+      data->fs.global_shmem = true;
+      data->fs.global_shmem_size = nir->info.shared_size;
+   }
    if (!data->cs.local_shmem && nir->info.stage == MESA_SHADER_COMPUTE &&
        nir->info.shared_size) {
       data->cs.global_shmem |=
@@ -3458,22 +3484,24 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                &data->common);
    }
 
-   if (nir->info.stage == MESA_SHADER_COMPUTE && data->cs.global_shmem &&
-       !data->cs.local_shmem) {
+   if ((nir->info.stage == MESA_SHADER_COMPUTE && data->cs.global_shmem &&
+        !data->cs.local_shmem) ||
+       (nir->info.stage == MESA_SHADER_FRAGMENT && data->fs.global_shmem)) {
       /* On Volcanic CSF5+, SR[9]*128 + SR[56] (cluster * 128 + local_addr_inst)
        * uniquely identifies each resident workgroup across all clusters and
        * multi-slot workgroups. On CSF4, SR[56] reads 0, so single-slot
        * workgroups use SR[9]*128 + SR[11] (cluster * 128 + hardware USC slot)
        * and multi-slot workgroups (> max_instances) broadcast Wave 0's SR[11]
        * through Common Store cs[3] across prologue/epilogue barriers.
+       * Fragment shaders are always single-slot tasks and use SR[9]*128+SR[11].
        */
       NIR_PASS(_,
                nir,
                pco_nir_lower_shared_io_to_global,
                data,
                shmem_usc_slots,
-               shmem_max_inst,
-               shmem_multislot_slot_cs);
+               nir->info.stage == MESA_SHADER_FRAGMENT ? UINT32_MAX : shmem_max_inst,
+               nir->info.stage == MESA_SHADER_FRAGMENT ? false : shmem_multislot_slot_cs);
    }
 
    if (!is_volcanic && data->common.null_descriptor) {
