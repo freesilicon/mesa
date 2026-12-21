@@ -202,6 +202,8 @@ struct pvr_device {
       VkPipelineLayout twiddle_copy_pl;
       VkShaderModule twiddle_copy_cs;
       VkPipeline twiddle_copy_pipe;
+      VkPipelineLayout d32s8_copy_pl;
+      VkPipeline d32s8_copy_pipe;
       VkDescriptorSetLayout fbcdc_i2b_dsl;
       VkPipelineLayout fbcdc_i2b_pl;
       VkSampler fbcdc_i2b_sampler;

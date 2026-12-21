@@ -55,7 +55,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          29U
+#define PVR_VOLCANIC_CACHE_VERSION          30U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -415,6 +415,1512 @@ pvr_volcanic_compute_cache_flags(bool cs_robust)
           ((pco_volcanic_dot_tree_width() & 0xfU) << 8);
 }
 
+static inline bool
+pvr_cache_add_size(size_t *total, size_t add)
+{
+   if (add > SIZE_MAX - *total)
+      return false;
+   *total += add;
+   return true;
+}
+
+static inline bool
+pvr_cache_add_array_size(size_t *total, size_t count, size_t max_count,
+                         size_t elem_size)
+{
+   if (count > max_count)
+      return false;
+   if (elem_size != 0U && count > (SIZE_MAX - *total) / elem_size)
+      return false;
+   *total += count * elem_size;
+   return true;
+}
+
+static inline bool
+pvr_cache_range_nonzero(pco_range r)
+{
+   return r.start != 0U || r.count != 0U || r.stride != 0U;
+}
+
+struct pvr_cache_reader {
+   const uint8_t *data;
+   size_t size;
+   size_t off;
+};
+
+static inline bool
+pvr_cache_read_bytes(struct pvr_cache_reader *r, void *dst, size_t len)
+{
+   if (len > r->size - r->off)
+      return false;
+   if (len > 0U)
+      memcpy(dst, r->data + r->off, len);
+   r->off += len;
+   return true;
+}
+
+static inline bool
+pvr_cache_read_array(struct pvr_cache_reader *r, void *dst,
+                     size_t count, size_t max_count, size_t elem_size)
+{
+   if (count > max_count)
+      return false;
+   const size_t rem = r->size - r->off;
+   if (elem_size != 0U && count > rem / elem_size)
+      return false;
+   const size_t bytes = count * elem_size;
+   if (bytes > 0U)
+      memcpy(dst, r->data + r->off, bytes);
+   r->off += bytes;
+   return true;
+}
+
+static inline void
+pvr_cache_write_bytes(uint8_t *dst, size_t *off, const void *src, size_t len)
+{
+   if (len > 0U)
+      memcpy(dst + *off, src, len);
+   *off += len;
+}
+
+/* Compact wire header for CS cache entries (PVC1). Variable-length active
+ * descriptor ranges, optional pco_range fields, ubo_sh_spans, and const_pool
+ * follow immediately in order. */
+#define PVR_VOLCANIC_CS_CACHE_FLAG_HAS_WGID       (1U << 0)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_GLOBAL_SHMEM   (1U << 1)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_LOCAL_SHMEM    (1U << 2)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_USES_BARRIERS  (1U << 3)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_HAS_LOCAL_ID   (1U << 4)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT       5U
+#define PVR_VOLCANIC_CS_CACHE_FLAG_SG_MASK        (0x3U << PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_SG_32          (1U << PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_SG_64          (2U << PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_SG_128         (3U << PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_MASK           0x7fU
+
+#define PVR_VOLCANIC_CS_CACHE_RANGE_SCRATCH       (1U << 0)
+#define PVR_VOLCANIC_CS_CACHE_RANGE_SPILL         (1U << 1)
+#define PVR_VOLCANIC_CS_CACHE_RANGE_POINT_SAMPLER (1U << 2)
+#define PVR_VOLCANIC_CS_CACHE_RANGE_PUSH_CONSTS   (1U << 3)
+#define PVR_VOLCANIC_CS_CACHE_RANGE_NUM_WG        (1U << 4)
+#define PVR_VOLCANIC_CS_CACHE_RANGE_MASK          0x1fU
+
+#define PVR_VOLCANIC_CS_DESC_MASK_ALL ((1U << PVR_MAX_DESCRIPTOR_SETS) - 1U)
+
+struct pvr_volcanic_cs_cache_wire_header {
+   uint32_t magic;
+   uint32_t version;
+   uint32_t binary_size;
+   uint32_t workgroup_size[3];
+   uint32_t shared_size;
+   uint32_t nir_instr_count;
+   uint32_t usc_temps;
+   uint32_t usc_vtxins;
+   uint32_t usc_coeffs;
+   uint32_t usc_shareds;
+   uint32_t entry_offset;
+   uint32_t global_shmem_sh_start;
+   uint32_t global_shmem_size;
+   uint32_t desc_set_used_mask;
+   uint32_t desc_set_in_memory_mask;
+   uint32_t scratch_size;
+   uint32_t spill_size;
+   uint32_t usc_base_shareds;
+   uint32_t ubo_sh_span_count;
+   uint32_t const_pool_count;
+   uint32_t const_pool_sh_start;
+   uint32_t local_id_reg;
+   uint32_t workgroup_id_reg;
+   uint32_t gs_params_sh_start;
+   uint32_t gs_params_sh_count;
+   uint8_t flags;
+   uint8_t wgid_comps;
+   uint8_t range_mask;
+   uint8_t desc_set_masks; /* low 4: static range, high 4: dynamic range */
+};
+
+#define PVR_VOLCANIC_GFX_VALID_STAGE_MASK              \
+   (VK_SHADER_STAGE_VERTEX_BIT |                       \
+    VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |         \
+    VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |      \
+    VK_SHADER_STAGE_GEOMETRY_BIT |                     \
+    VK_SHADER_STAGE_FRAGMENT_BIT)
+
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_XFB               (1U << 0)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_PSIZ              (1U << 1)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_VIEWPORT          (1U << 2)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_LAYER             (1U << 3)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_VERTEX_ID         (1U << 4)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_INSTANCE_ID       (1U << 5)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_BASE_VERTEX       (1U << 6)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_BASE_INSTANCE     (1U << 7)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_DRAW_ID           (1U << 8)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_SCRATCH           (1U << 9)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_SPILL             (1U << 10)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_PUSH_CONST        (1U << 11)
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_F32_MASKS         (1U << 12)
+#define PVR_VOLCANIC_GFX_VS_FLAG_MASK                  0x1fffU
+
+#define PVR_VOLCANIC_GFX_VS_RANGE_VIEW_INDEX           (1U << 0)
+#define PVR_VOLCANIC_GFX_VS_RANGE_XFB                  (1U << 1)
+#define PVR_VOLCANIC_GFX_VS_RANGE_POINT_SAMPLER        (1U << 2)
+#define PVR_VOLCANIC_GFX_VS_RANGE_MASK                 0x07U
+
+#define PVR_VOLCANIC_GFX_FS_FLAG_GEN_PRIM_ID           (1U << 0)
+#define PVR_VOLCANIC_GFX_FS_FLAG_USES_FBFETCH          (1U << 1)
+#define PVR_VOLCANIC_GFX_FS_FLAG_USES_W                (1U << 2)
+#define PVR_VOLCANIC_GFX_FS_FLAG_USES_Z                (1U << 3)
+#define PVR_VOLCANIC_GFX_FS_FLAG_USES_DEPTH_FB         (1U << 4)
+#define PVR_VOLCANIC_GFX_FS_FLAG_USES_DISCARD          (1U << 5)
+#define PVR_VOLCANIC_GFX_FS_FLAG_WRITES_MEM            (1U << 6)
+#define PVR_VOLCANIC_GFX_FS_FLAG_SAMPLE_RATE           (1U << 7)
+#define PVR_VOLCANIC_GFX_FS_FLAG_HAS_FRAGCOORD_VP      (1U << 8)
+#define PVR_VOLCANIC_GFX_FS_FLAG_HAS_BLEND_CONSTS      (1U << 9)
+#define PVR_VOLCANIC_GFX_FS_FLAG_HAS_PUSH_CONST        (1U << 10)
+#define PVR_VOLCANIC_GFX_FS_FLAG_HAS_META              (1U << 11)
+#define PVR_VOLCANIC_GFX_FS_FLAG_HAS_TILE_BUFS         (1U << 12)
+#define PVR_VOLCANIC_GFX_FS_FLAG_HAS_FRONT_FACE        (1U << 13)
+#define PVR_VOLCANIC_GFX_FS_FLAG_HAS_SCRATCH           (1U << 14)
+#define PVR_VOLCANIC_GFX_FS_FLAG_HAS_SPILL             (1U << 15)
+#define PVR_VOLCANIC_GFX_FS_FLAG_MASK                  0xffffU
+
+#define PVR_VOLCANIC_GFX_FS_RANGE_VIEW_INDEX           (1U << 0)
+#define PVR_VOLCANIC_GFX_FS_RANGE_POINT_SAMPLER        (1U << 1)
+#define PVR_VOLCANIC_GFX_FS_RANGE_IA_SAMPLER           (1U << 2)
+#define PVR_VOLCANIC_GFX_FS_RANGE_MASK                 0x07U
+
+struct pvr_volcanic_gfx_cache_wire_header {
+   uint32_t magic;
+   uint32_t version;
+   uint32_t stage_mask;
+   uint32_t vs_nir_instr_count;
+   uint32_t fs_nir_instr_count;
+   uint32_t vs_binary_size;
+   uint32_t fs_binary_size;
+   uint32_t aux_size;
+};
+
+struct pvr_volcanic_gfx_vs_wire_header {
+   uint32_t flags;
+   uint32_t vs_attrib_vi_mask;
+   uint32_t vs_output_clip_planes;
+   uint32_t vs_usc_temps;
+   uint32_t vs_usc_vtxins;
+   uint32_t vs_usc_vtxouts;
+   uint32_t vs_usc_shareds;
+   uint32_t vs_entry_offset;
+   uint32_t vpds_instance_id;
+   uint32_t vpds_draw_id;
+   uint32_t vpds_usc_temps;
+   uint16_t vs_clip_cull_planes;
+   uint8_t xfb_buffers_written;
+   uint8_t vs_range_mask;
+   uint8_t vs_desc_used_mask;
+   uint8_t vs_desc_in_memory_mask;
+   uint8_t vs_desc_dyn_mask;
+   uint8_t vs_ubo_sh_count;
+};
+
+struct pvr_volcanic_gfx_fs_wire_header {
+   uint32_t flags;
+   uint32_t fs_usc_temps;
+   uint32_t fs_usc_coeffs;
+   uint32_t fs_usc_shareds;
+   uint32_t fs_entry_offset;
+   uint8_t fs_blend_consts_needed;
+   uint8_t fs_color_write_mask;
+   uint8_t fs_range_mask;
+   uint8_t fs_desc_used_mask;
+   uint8_t fs_desc_in_memory_mask;
+   uint8_t fs_desc_dyn_mask;
+   uint8_t fs_ubo_sh_count;
+   uint8_t pad;
+};
+
+#define PVR_VOLCANIC_GFX_AUX_FLAG_HAS_GS               (1U << 0)
+#define PVR_VOLCANIC_GFX_AUX_FLAG_HAS_GS_XFB           (1U << 1)
+#define PVR_VOLCANIC_GFX_AUX_FLAG_IS_TESS              (1U << 2)
+#define PVR_VOLCANIC_GFX_AUX_FLAG_TESS_CCW             (1U << 3)
+#define PVR_VOLCANIC_GFX_AUX_FLAG_TESS_POINT_MODE      (1U << 4)
+#define PVR_VOLCANIC_GFX_AUX_FLAG_TESS_HAS_GS          (1U << 5)
+#define PVR_VOLCANIC_GFX_AUX_FLAG_TESS_EVAL_VS         (1U << 6)
+#define PVR_VOLCANIC_GFX_AUX_FLAG_TESS_USE_GLOBAL_VS   (1U << 7)
+#define PVR_VOLCANIC_GFX_AUX_FLAG_MASK                 0xffU
+
+struct pvr_volcanic_gfx_aux_cache_wire_header {
+   uint32_t magic;
+   uint32_t total_size;
+   uint32_t topology;
+   uint32_t sub_pipe_mask;
+   uint32_t sub_pipe_blob_size[PVR_VOLCANIC_GFX_AUX_PIPE_COUNT];
+   uint32_t gs_out_dwords;
+   uint32_t vs_gs_out_va_start;
+   uint32_t vs_gs_out_va_count;
+   uint8_t flags;
+   uint8_t pad[3];
+};
+
+struct pvr_volcanic_gfx_aux_gs_wire {
+   uint32_t gs_input_topology;
+   uint32_t gs_output_topology;
+   uint32_t gs_invocations;
+   uint32_t gs_viewport_dw_plus_one;
+   uint32_t gs_out_verts_per_prim;
+   uint32_t gs_slot_capacity;
+   uint32_t gs_xfb_output_count;
+};
+
+struct pvr_volcanic_gfx_aux_tess_wire {
+   uint8_t tess_domain;
+   uint8_t tess_spacing;
+   uint8_t tess_grid_level;
+   uint8_t tess_tcs_out_cp;
+   uint8_t tess_patch_cp_static;
+   uint8_t tess_domain_origin_static;
+   uint8_t pad[2];
+   uint32_t tess_vs_out_dwords;
+   uint32_t tess_vtx_out_dwords;
+   uint32_t tess_patch_out_dwords;
+   uint32_t tess_patch_stride_dw;
+   uint32_t tess_tes_out_dwords;
+   uint32_t tess_patch_buf_total_dw;
+};
+
+static bool
+pvr_volcanic_cs_cache_header_size(const struct pvr_volcanic_cs_cache_header *hdr,
+                                  size_t *out_size)
+{
+   size_t sz = sizeof(struct pvr_volcanic_cs_cache_wire_header);
+
+   if (hdr->ubo_sh_span_count > PCO_VOLCANIC_MAX_UBO_SH_SPANS ||
+       hdr->const_pool_count > PCO_VOLCANIC_MAX_CONST_POOL)
+      return false;
+   if ((hdr->desc_set_used_mask & ~PVR_VOLCANIC_CS_DESC_MASK_ALL) != 0U ||
+       (hdr->desc_set_in_memory_mask & ~hdr->desc_set_used_mask) != 0U)
+      return false;
+
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      if (!(hdr->desc_set_used_mask & BITFIELD_BIT(s)))
+         continue;
+      if (pvr_cache_range_nonzero(hdr->desc_set_ranges[s]) &&
+          !pvr_cache_add_size(&sz, sizeof(pco_range)))
+         return false;
+      if (pvr_cache_range_nonzero(hdr->dynamic_desc_set_ranges[s]) &&
+          !pvr_cache_add_size(&sz, sizeof(pco_range)))
+         return false;
+   }
+
+   if (pvr_cache_range_nonzero(hdr->scratch_info) &&
+       !pvr_cache_add_size(&sz, sizeof(pco_range)))
+      return false;
+   if (pvr_cache_range_nonzero(hdr->spill_info) &&
+       !pvr_cache_add_size(&sz, sizeof(pco_range)))
+      return false;
+   if (pvr_cache_range_nonzero(hdr->point_sampler) &&
+       !pvr_cache_add_size(&sz, sizeof(pco_range)))
+      return false;
+   if (pvr_cache_range_nonzero(hdr->push_consts_range) &&
+       !pvr_cache_add_size(&sz, sizeof(pco_range)))
+      return false;
+   if (pvr_cache_range_nonzero(hdr->num_workgroups_range) &&
+       !pvr_cache_add_size(&sz, sizeof(pco_range)))
+      return false;
+
+   if (!pvr_cache_add_array_size(&sz, hdr->ubo_sh_span_count,
+                                 PCO_VOLCANIC_MAX_UBO_SH_SPANS,
+                                 sizeof(pco_ubo_sh_span)))
+      return false;
+   if (!pvr_cache_add_array_size(&sz, hdr->const_pool_count,
+                                 PCO_VOLCANIC_MAX_CONST_POOL,
+                                 sizeof(uint32_t)))
+      return false;
+
+   *out_size = sz;
+   return true;
+}
+
+static size_t
+pvr_volcanic_serialize_cs_cache_header(uint8_t *dst,
+                                       const struct pvr_volcanic_cs_cache_header *hdr)
+{
+   struct pvr_volcanic_cs_cache_wire_header wire = {
+      .magic = hdr->magic,
+      .version = hdr->version,
+      .binary_size = hdr->binary_size,
+      .workgroup_size = {
+         hdr->workgroup_size[0],
+         hdr->workgroup_size[1],
+         hdr->workgroup_size[2],
+      },
+      .shared_size = hdr->shared_size,
+      .nir_instr_count = hdr->nir_instr_count,
+      .usc_temps = hdr->usc_temps,
+      .usc_vtxins = hdr->usc_vtxins,
+      .usc_coeffs = hdr->usc_coeffs,
+      .usc_shareds = hdr->usc_shareds,
+      .entry_offset = hdr->entry_offset,
+      .global_shmem_sh_start = hdr->global_shmem_sh_start,
+      .global_shmem_size = hdr->global_shmem_size,
+      .desc_set_used_mask = hdr->desc_set_used_mask,
+      .desc_set_in_memory_mask = hdr->desc_set_in_memory_mask,
+      .scratch_size = hdr->scratch_size,
+      .spill_size = hdr->spill_size,
+      .usc_base_shareds = hdr->usc_base_shareds,
+      .ubo_sh_span_count = hdr->ubo_sh_span_count,
+      .const_pool_count = hdr->const_pool_count,
+      .const_pool_sh_start = hdr->const_pool_sh_start,
+      .local_id_reg = hdr->local_id_reg,
+      .workgroup_id_reg = hdr->workgroup_id_reg,
+      .gs_params_sh_start = hdr->gs_params_sh_start,
+      .gs_params_sh_count = hdr->gs_params_sh_count,
+      .wgid_comps = hdr->wgid_comps,
+   };
+
+   if (hdr->has_workgroup_id)
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_HAS_WGID;
+   if (hdr->global_shmem)
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_GLOBAL_SHMEM;
+   if (hdr->local_shmem)
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_LOCAL_SHMEM;
+   if (hdr->uses_barriers)
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_USES_BARRIERS;
+   if (hdr->has_local_id)
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_HAS_LOCAL_ID;
+   switch (hdr->subgroup_size) {
+   case 32U:
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_SG_32;
+      break;
+   case 64U:
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_SG_64;
+      break;
+   case 128U:
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_SG_128;
+      break;
+   default:
+      assert(hdr->subgroup_size == 0U);
+      break;
+   }
+
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      if (!(hdr->desc_set_used_mask & BITFIELD_BIT(s)))
+         continue;
+      if (pvr_cache_range_nonzero(hdr->desc_set_ranges[s]))
+         wire.desc_set_masks |= (uint8_t)BITFIELD_BIT(s);
+      if (pvr_cache_range_nonzero(hdr->dynamic_desc_set_ranges[s]))
+         wire.desc_set_masks |= (uint8_t)BITFIELD_BIT(s + 4U);
+   }
+
+   if (pvr_cache_range_nonzero(hdr->scratch_info))
+      wire.range_mask |= PVR_VOLCANIC_CS_CACHE_RANGE_SCRATCH;
+   if (pvr_cache_range_nonzero(hdr->spill_info))
+      wire.range_mask |= PVR_VOLCANIC_CS_CACHE_RANGE_SPILL;
+   if (pvr_cache_range_nonzero(hdr->point_sampler))
+      wire.range_mask |= PVR_VOLCANIC_CS_CACHE_RANGE_POINT_SAMPLER;
+   if (pvr_cache_range_nonzero(hdr->push_consts_range))
+      wire.range_mask |= PVR_VOLCANIC_CS_CACHE_RANGE_PUSH_CONSTS;
+   if (pvr_cache_range_nonzero(hdr->num_workgroups_range))
+      wire.range_mask |= PVR_VOLCANIC_CS_CACHE_RANGE_NUM_WG;
+
+   size_t off = 0U;
+   pvr_cache_write_bytes(dst, &off, &wire, sizeof(wire));
+
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      if (wire.desc_set_masks & BITFIELD_BIT(s))
+         pvr_cache_write_bytes(dst, &off, &hdr->desc_set_ranges[s],
+                               sizeof(pco_range));
+      if (wire.desc_set_masks & BITFIELD_BIT(s + 4U))
+         pvr_cache_write_bytes(dst, &off, &hdr->dynamic_desc_set_ranges[s],
+                               sizeof(pco_range));
+   }
+
+   if (wire.range_mask & PVR_VOLCANIC_CS_CACHE_RANGE_SCRATCH)
+      pvr_cache_write_bytes(dst, &off, &hdr->scratch_info, sizeof(pco_range));
+   if (wire.range_mask & PVR_VOLCANIC_CS_CACHE_RANGE_SPILL)
+      pvr_cache_write_bytes(dst, &off, &hdr->spill_info, sizeof(pco_range));
+   if (wire.range_mask & PVR_VOLCANIC_CS_CACHE_RANGE_POINT_SAMPLER)
+      pvr_cache_write_bytes(dst, &off, &hdr->point_sampler, sizeof(pco_range));
+   if (wire.range_mask & PVR_VOLCANIC_CS_CACHE_RANGE_PUSH_CONSTS)
+      pvr_cache_write_bytes(dst, &off, &hdr->push_consts_range, sizeof(pco_range));
+   if (wire.range_mask & PVR_VOLCANIC_CS_CACHE_RANGE_NUM_WG)
+      pvr_cache_write_bytes(dst, &off, &hdr->num_workgroups_range, sizeof(pco_range));
+
+   if (hdr->ubo_sh_span_count > 0U) {
+      pvr_cache_write_bytes(dst, &off, hdr->ubo_sh_spans,
+                            hdr->ubo_sh_span_count * sizeof(pco_ubo_sh_span));
+   }
+   if (hdr->const_pool_count > 0U) {
+      pvr_cache_write_bytes(dst, &off, hdr->const_pool,
+                            hdr->const_pool_count * sizeof(uint32_t));
+   }
+   return off;
+}
+
+static bool
+pvr_volcanic_deserialize_cs_cache_entry(const uint8_t *data,
+                                        size_t size,
+                                        struct pvr_volcanic_cs_cache_header *hdr,
+                                        const uint8_t **bin_out)
+{
+   struct pvr_cache_reader r = { .data = data, .size = size, .off = 0U };
+   struct pvr_volcanic_cs_cache_wire_header wire;
+
+   if (!pvr_cache_read_bytes(&r, &wire, sizeof(wire)))
+      return false;
+   if (wire.magic != PVR_VOLCANIC_CS_CACHE_MAGIC ||
+       wire.version != PVR_VOLCANIC_CACHE_VERSION ||
+       wire.binary_size == 0U)
+      return false;
+   if ((wire.flags & ~PVR_VOLCANIC_CS_CACHE_FLAG_MASK) != 0U ||
+       (wire.range_mask & ~PVR_VOLCANIC_CS_CACHE_RANGE_MASK) != 0U)
+      return false;
+   if ((wire.desc_set_used_mask & ~PVR_VOLCANIC_CS_DESC_MASK_ALL) != 0U ||
+       (wire.desc_set_in_memory_mask & ~wire.desc_set_used_mask) != 0U)
+      return false;
+   const uint32_t static_mask = wire.desc_set_masks & 0x0fU;
+   const uint32_t dyn_mask = (wire.desc_set_masks >> 4) & 0x0fU;
+   if ((static_mask & ~wire.desc_set_used_mask) != 0U ||
+       (dyn_mask & ~wire.desc_set_used_mask) != 0U)
+      return false;
+   if (wire.ubo_sh_span_count > PCO_VOLCANIC_MAX_UBO_SH_SPANS ||
+       wire.const_pool_count > PCO_VOLCANIC_MAX_CONST_POOL)
+      return false;
+
+   memset(hdr, 0, sizeof(*hdr));
+   hdr->magic = wire.magic;
+   hdr->version = wire.version;
+   hdr->binary_size = wire.binary_size;
+   memcpy(hdr->workgroup_size, wire.workgroup_size, sizeof(hdr->workgroup_size));
+   hdr->shared_size = wire.shared_size;
+   hdr->nir_instr_count = wire.nir_instr_count;
+   hdr->usc_temps = wire.usc_temps;
+   hdr->usc_vtxins = wire.usc_vtxins;
+   hdr->usc_coeffs = wire.usc_coeffs;
+   hdr->usc_shareds = wire.usc_shareds;
+   hdr->entry_offset = wire.entry_offset;
+   hdr->has_workgroup_id = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_HAS_WGID) != 0U;
+   hdr->global_shmem = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_GLOBAL_SHMEM) != 0U;
+   hdr->local_shmem = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_LOCAL_SHMEM) != 0U;
+   hdr->uses_barriers = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_USES_BARRIERS) != 0U;
+   hdr->has_local_id = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_HAS_LOCAL_ID) != 0U;
+   switch (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_SG_MASK) {
+   case PVR_VOLCANIC_CS_CACHE_FLAG_SG_32:
+      hdr->subgroup_size = 32U;
+      break;
+   case PVR_VOLCANIC_CS_CACHE_FLAG_SG_64:
+      hdr->subgroup_size = 64U;
+      break;
+   case PVR_VOLCANIC_CS_CACHE_FLAG_SG_128:
+      hdr->subgroup_size = 128U;
+      break;
+   default:
+      hdr->subgroup_size = 0U;
+      break;
+   }
+   hdr->global_shmem_sh_start = wire.global_shmem_sh_start;
+   hdr->global_shmem_size = wire.global_shmem_size;
+   hdr->desc_set_used_mask = wire.desc_set_used_mask;
+   hdr->desc_set_in_memory_mask = wire.desc_set_in_memory_mask;
+   hdr->scratch_size = wire.scratch_size;
+   hdr->spill_size = wire.spill_size;
+   hdr->usc_base_shareds = wire.usc_base_shareds;
+   hdr->ubo_sh_span_count = wire.ubo_sh_span_count;
+   hdr->const_pool_count = wire.const_pool_count;
+   hdr->const_pool_sh_start = wire.const_pool_sh_start;
+   hdr->local_id_reg = wire.local_id_reg;
+   hdr->workgroup_id_reg = wire.workgroup_id_reg;
+   hdr->wgid_comps = wire.wgid_comps;
+   hdr->gs_params_sh_start = wire.gs_params_sh_start;
+   hdr->gs_params_sh_count = wire.gs_params_sh_count;
+
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      if ((static_mask & BITFIELD_BIT(s)) &&
+          !pvr_cache_read_bytes(&r, &hdr->desc_set_ranges[s], sizeof(pco_range)))
+         return false;
+      if ((dyn_mask & BITFIELD_BIT(s)) &&
+          !pvr_cache_read_bytes(&r, &hdr->dynamic_desc_set_ranges[s], sizeof(pco_range)))
+         return false;
+   }
+
+   if ((wire.range_mask & PVR_VOLCANIC_CS_CACHE_RANGE_SCRATCH) &&
+       !pvr_cache_read_bytes(&r, &hdr->scratch_info, sizeof(pco_range)))
+      return false;
+   if ((wire.range_mask & PVR_VOLCANIC_CS_CACHE_RANGE_SPILL) &&
+       !pvr_cache_read_bytes(&r, &hdr->spill_info, sizeof(pco_range)))
+      return false;
+   if ((wire.range_mask & PVR_VOLCANIC_CS_CACHE_RANGE_POINT_SAMPLER) &&
+       !pvr_cache_read_bytes(&r, &hdr->point_sampler, sizeof(pco_range)))
+      return false;
+   if ((wire.range_mask & PVR_VOLCANIC_CS_CACHE_RANGE_PUSH_CONSTS) &&
+       !pvr_cache_read_bytes(&r, &hdr->push_consts_range, sizeof(pco_range)))
+      return false;
+   if ((wire.range_mask & PVR_VOLCANIC_CS_CACHE_RANGE_NUM_WG) &&
+       !pvr_cache_read_bytes(&r, &hdr->num_workgroups_range, sizeof(pco_range)))
+      return false;
+
+   if (!pvr_cache_read_array(&r, hdr->ubo_sh_spans, hdr->ubo_sh_span_count,
+                             PCO_VOLCANIC_MAX_UBO_SH_SPANS,
+                             sizeof(pco_ubo_sh_span)))
+      return false;
+   if (!pvr_cache_read_array(&r, hdr->const_pool, hdr->const_pool_count,
+                             PCO_VOLCANIC_MAX_CONST_POOL,
+                             sizeof(uint32_t)))
+      return false;
+
+   if (r.size - r.off != wire.binary_size)
+      return false;
+   *bin_out = r.data + r.off;
+   return true;
+}
+
+static bool
+pvr_volcanic_gfx_cache_header_size(const struct pvr_volcanic_gfx_cache_header *hdr,
+                                   size_t *out_size)
+{
+   size_t sz = sizeof(struct pvr_volcanic_gfx_cache_wire_header);
+
+   if ((hdr->stage_mask & ~PVR_VOLCANIC_GFX_VALID_STAGE_MASK) != 0U)
+      return false;
+
+   if (hdr->stage_mask & VK_SHADER_STAGE_VERTEX_BIT) {
+      if (hdr->vs_ubo_sh.count > ARRAY_SIZE(hdr->vs_ubo_sh.spans))
+         return false;
+      if (!pvr_cache_add_size(&sz, sizeof(struct pvr_volcanic_gfx_vs_wire_header)))
+         return false;
+      if (hdr->has_xfb &&
+          !pvr_cache_add_size(&sz, sizeof(hdr->xfb_strides)))
+         return false;
+      for (uint32_t loc = 0U; loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS; loc++) {
+         if ((hdr->vs_attrib_vi_start[loc] != 0U ||
+              hdr->vs_attrib_vi_dwords[loc] != 0U) &&
+             !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+            return false;
+      }
+      if (hdr->vertex_pds_info.has_vertex_id && !pvr_cache_add_size(&sz, sizeof(uint32_t)))
+         return false;
+      if (hdr->vertex_pds_info.has_instance_id && !pvr_cache_add_size(&sz, sizeof(uint32_t)))
+         return false;
+      if (hdr->vertex_pds_info.has_base_vertex && !pvr_cache_add_size(&sz, sizeof(uint32_t)))
+         return false;
+      if (hdr->vertex_pds_info.has_base_instance && !pvr_cache_add_size(&sz, sizeof(uint32_t)))
+         return false;
+      if (hdr->vertex_pds_info.has_draw_id && !pvr_cache_add_size(&sz, sizeof(uint32_t)))
+         return false;
+      for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+         if (hdr->vs_desc_set_used[s] &&
+             !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+            return false;
+         if (hdr->vs_desc_set_used[s] &&
+             (hdr->vs_desc_set_dyn_sh_start[s] != 0U ||
+              hdr->vs_desc_set_dyn_sh_count[s] != 0U) &&
+             !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+            return false;
+      }
+      if ((hdr->vs_push_const_start != 0U || hdr->vs_push_const_count != 0U) &&
+          !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+         return false;
+      if ((hdr->vs_scratch_size != 0U || hdr->vs_scratch_start != 0U ||
+           hdr->vs_scratch_count != 0U) &&
+          !pvr_cache_add_size(&sz, 3U * sizeof(uint32_t)))
+         return false;
+      if ((hdr->vs_spill_size != 0U || hdr->vs_spill_start != 0U ||
+           hdr->vs_spill_count != 0U) &&
+          !pvr_cache_add_size(&sz, 3U * sizeof(uint32_t)))
+         return false;
+      if ((hdr->vs_f32_linear != 0U || hdr->vs_f32_npc != 0U ||
+           hdr->vs_f32_flat != 0U) &&
+          !pvr_cache_add_size(&sz, 3U * sizeof(uint32_t)))
+         return false;
+      if (pvr_cache_range_nonzero(hdr->vs_view_index) &&
+          !pvr_cache_add_size(&sz, sizeof(pco_range)))
+         return false;
+      if (pvr_cache_range_nonzero(hdr->vs_xfb_range) &&
+          !pvr_cache_add_size(&sz, sizeof(pco_range)))
+         return false;
+      if (pvr_cache_range_nonzero(hdr->vs_point_sampler) &&
+          !pvr_cache_add_size(&sz, sizeof(pco_range)))
+         return false;
+      if (!pvr_cache_add_array_size(&sz, hdr->vs_ubo_sh.count,
+                                    ARRAY_SIZE(hdr->vs_ubo_sh.spans),
+                                    sizeof(pco_ubo_sh_span)))
+         return false;
+   }
+
+   if (hdr->stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) {
+      if (hdr->fs_ubo_sh.count > ARRAY_SIZE(hdr->fs_ubo_sh.spans))
+         return false;
+      if (!pvr_cache_add_size(&sz, sizeof(struct pvr_volcanic_gfx_fs_wire_header)))
+         return false;
+      for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+         if (hdr->fs_desc_set_used[s] &&
+             !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+            return false;
+         if (hdr->fs_desc_set_used[s] &&
+             (hdr->fs_desc_set_dyn_sh_start[s] != 0U ||
+              hdr->fs_desc_set_dyn_sh_count[s] != 0U) &&
+             !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+            return false;
+      }
+      if ((hdr->fs_fragcoord_vp_start != 0U || hdr->fs_fragcoord_vp_count != 0U) &&
+          !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+         return false;
+      if ((hdr->fs_blend_consts_start != 0U || hdr->fs_blend_consts_count != 0U) &&
+          !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+         return false;
+      if ((hdr->fs_push_const_start != 0U || hdr->fs_push_const_count != 0U) &&
+          !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+         return false;
+      if ((hdr->fs_meta_start != 0U || hdr->fs_meta_count != 0U) &&
+          !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+         return false;
+      if ((hdr->fs_tile_buffers_start != 0U || hdr->fs_tile_buffers_count != 0U) &&
+          !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+         return false;
+      if ((hdr->fs_front_face_op_start != 0U || hdr->fs_front_face_op_count != 0U) &&
+          !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+         return false;
+      if ((hdr->fs_scratch_size != 0U || hdr->fs_scratch_start != 0U ||
+           hdr->fs_scratch_count != 0U) &&
+          !pvr_cache_add_size(&sz, 3U * sizeof(uint32_t)))
+         return false;
+      if ((hdr->fs_spill_size != 0U || hdr->fs_spill_start != 0U ||
+           hdr->fs_spill_count != 0U) &&
+          !pvr_cache_add_size(&sz, 3U * sizeof(uint32_t)))
+         return false;
+      if (pvr_cache_range_nonzero(hdr->fs_view_index) &&
+          !pvr_cache_add_size(&sz, sizeof(pco_range)))
+         return false;
+      if (pvr_cache_range_nonzero(hdr->fs_point_sampler) &&
+          !pvr_cache_add_size(&sz, sizeof(pco_range)))
+         return false;
+      if (pvr_cache_range_nonzero(hdr->fs_ia_sampler) &&
+          !pvr_cache_add_size(&sz, sizeof(pco_range)))
+         return false;
+      if (!pvr_cache_add_array_size(&sz, hdr->fs_ubo_sh.count,
+                                    ARRAY_SIZE(hdr->fs_ubo_sh.spans),
+                                    sizeof(pco_ubo_sh_span)))
+         return false;
+   }
+
+   *out_size = sz;
+   return true;
+}
+
+static size_t
+pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
+                                        const struct pvr_volcanic_gfx_cache_header *hdr)
+{
+   const struct pvr_volcanic_gfx_cache_wire_header wire = {
+      .magic = hdr->magic,
+      .version = hdr->version,
+      .stage_mask = hdr->stage_mask,
+      .vs_nir_instr_count = hdr->vs_nir_instr_count,
+      .fs_nir_instr_count = hdr->fs_nir_instr_count,
+      .vs_binary_size = hdr->vs_binary_size,
+      .fs_binary_size = hdr->fs_binary_size,
+      .aux_size = hdr->aux_size,
+   };
+   size_t off = 0U;
+   pvr_cache_write_bytes(dst, &off, &wire, sizeof(wire));
+
+   if (hdr->stage_mask & VK_SHADER_STAGE_VERTEX_BIT) {
+      struct pvr_volcanic_gfx_vs_wire_header vw = {
+         .vs_output_clip_planes = hdr->vs_output_clip_planes,
+         .vs_usc_temps = hdr->vs_usc_temps,
+         .vs_usc_vtxins = hdr->vs_usc_vtxins,
+         .vs_usc_vtxouts = hdr->vs_usc_vtxouts,
+         .vs_usc_shareds = hdr->vs_usc_shareds,
+         .vs_entry_offset = hdr->vs_entry_offset,
+         .vpds_instance_id = hdr->vertex_pds_info.instance_id,
+         .vpds_draw_id = hdr->vertex_pds_info.draw_id,
+         .vpds_usc_temps = hdr->vertex_pds_info.usc_temps,
+         .vs_clip_cull_planes = hdr->vs_clip_cull_planes,
+         .xfb_buffers_written = hdr->xfb_buffers_written,
+         .vs_ubo_sh_count = (uint8_t)hdr->vs_ubo_sh.count,
+      };
+      if (hdr->has_xfb)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_XFB;
+      if (hdr->vs_has_psiz)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_PSIZ;
+      if (hdr->vs_has_viewport)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_VIEWPORT;
+      if (hdr->vs_has_layer)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_LAYER;
+      if (hdr->vertex_pds_info.has_vertex_id)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_VERTEX_ID;
+      if (hdr->vertex_pds_info.has_instance_id)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_INSTANCE_ID;
+      if (hdr->vertex_pds_info.has_base_vertex)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_BASE_VERTEX;
+      if (hdr->vertex_pds_info.has_base_instance)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_BASE_INSTANCE;
+      if (hdr->vertex_pds_info.has_draw_id)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_DRAW_ID;
+      if (hdr->vs_scratch_size || hdr->vs_scratch_start || hdr->vs_scratch_count)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_SCRATCH;
+      if (hdr->vs_spill_size || hdr->vs_spill_start || hdr->vs_spill_count)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_SPILL;
+      if (hdr->vs_push_const_start || hdr->vs_push_const_count)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_PUSH_CONST;
+      if (hdr->vs_f32_linear || hdr->vs_f32_npc || hdr->vs_f32_flat)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_F32_MASKS;
+
+      for (uint32_t loc = 0U; loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS; loc++) {
+         if (hdr->vs_attrib_vi_start[loc] || hdr->vs_attrib_vi_dwords[loc])
+            vw.vs_attrib_vi_mask |= BITFIELD_BIT(loc);
+      }
+      for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+         if (!hdr->vs_desc_set_used[s])
+            continue;
+         vw.vs_desc_used_mask |= (uint8_t)BITFIELD_BIT(s);
+         if (hdr->vs_desc_set_in_memory[s])
+            vw.vs_desc_in_memory_mask |= (uint8_t)BITFIELD_BIT(s);
+         if (hdr->vs_desc_set_dyn_sh_start[s] || hdr->vs_desc_set_dyn_sh_count[s])
+            vw.vs_desc_dyn_mask |= (uint8_t)BITFIELD_BIT(s);
+      }
+      if (pvr_cache_range_nonzero(hdr->vs_view_index))
+         vw.vs_range_mask |= PVR_VOLCANIC_GFX_VS_RANGE_VIEW_INDEX;
+      if (pvr_cache_range_nonzero(hdr->vs_xfb_range))
+         vw.vs_range_mask |= PVR_VOLCANIC_GFX_VS_RANGE_XFB;
+      if (pvr_cache_range_nonzero(hdr->vs_point_sampler))
+         vw.vs_range_mask |= PVR_VOLCANIC_GFX_VS_RANGE_POINT_SAMPLER;
+
+      pvr_cache_write_bytes(dst, &off, &vw, sizeof(vw));
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_XFB)
+         pvr_cache_write_bytes(dst, &off, hdr->xfb_strides, sizeof(hdr->xfb_strides));
+      for (uint32_t loc = 0U; loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS; loc++) {
+         if (vw.vs_attrib_vi_mask & BITFIELD_BIT(loc)) {
+            uint32_t pair[2] = {
+               hdr->vs_attrib_vi_start[loc],
+               hdr->vs_attrib_vi_dwords[loc],
+            };
+            pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+         }
+      }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_VERTEX_ID)
+         pvr_cache_write_bytes(dst, &off, &hdr->vertex_pds_info.vertex_id_reg, sizeof(uint32_t));
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_INSTANCE_ID)
+         pvr_cache_write_bytes(dst, &off, &hdr->vertex_pds_info.instance_id_reg, sizeof(uint32_t));
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_BASE_VERTEX)
+         pvr_cache_write_bytes(dst, &off, &hdr->vertex_pds_info.base_vertex_reg, sizeof(uint32_t));
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_BASE_INSTANCE)
+         pvr_cache_write_bytes(dst, &off, &hdr->vertex_pds_info.base_instance_reg, sizeof(uint32_t));
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_DRAW_ID)
+         pvr_cache_write_bytes(dst, &off, &hdr->vertex_pds_info.draw_id_reg, sizeof(uint32_t));
+      for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+         if (vw.vs_desc_used_mask & BITFIELD_BIT(s)) {
+            uint32_t pair[2] = {
+               hdr->vs_desc_set_sh_start[s],
+               hdr->vs_desc_set_sh_count[s],
+            };
+            pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+         }
+         if (vw.vs_desc_dyn_mask & BITFIELD_BIT(s)) {
+            uint32_t pair[2] = {
+               hdr->vs_desc_set_dyn_sh_start[s],
+               hdr->vs_desc_set_dyn_sh_count[s],
+            };
+            pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+         }
+      }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_PUSH_CONST) {
+         uint32_t pair[2] = { hdr->vs_push_const_start, hdr->vs_push_const_count };
+         pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+      }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_SCRATCH) {
+         uint32_t tri[3] = {
+            hdr->vs_scratch_size, hdr->vs_scratch_start, hdr->vs_scratch_count,
+         };
+         pvr_cache_write_bytes(dst, &off, tri, sizeof(tri));
+      }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_SPILL) {
+         uint32_t tri[3] = {
+            hdr->vs_spill_size, hdr->vs_spill_start, hdr->vs_spill_count,
+         };
+         pvr_cache_write_bytes(dst, &off, tri, sizeof(tri));
+      }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_F32_MASKS) {
+         uint32_t tri[3] = {
+            hdr->vs_f32_linear, hdr->vs_f32_npc, hdr->vs_f32_flat,
+         };
+         pvr_cache_write_bytes(dst, &off, tri, sizeof(tri));
+      }
+      if (vw.vs_range_mask & PVR_VOLCANIC_GFX_VS_RANGE_VIEW_INDEX)
+         pvr_cache_write_bytes(dst, &off, &hdr->vs_view_index, sizeof(pco_range));
+      if (vw.vs_range_mask & PVR_VOLCANIC_GFX_VS_RANGE_XFB)
+         pvr_cache_write_bytes(dst, &off, &hdr->vs_xfb_range, sizeof(pco_range));
+      if (vw.vs_range_mask & PVR_VOLCANIC_GFX_VS_RANGE_POINT_SAMPLER)
+         pvr_cache_write_bytes(dst, &off, &hdr->vs_point_sampler, sizeof(pco_range));
+      if (hdr->vs_ubo_sh.count > 0U) {
+         pvr_cache_write_bytes(dst, &off, hdr->vs_ubo_sh.spans,
+                               hdr->vs_ubo_sh.count * sizeof(pco_ubo_sh_span));
+      }
+   }
+
+   if (hdr->stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) {
+      struct pvr_volcanic_gfx_fs_wire_header fw = {
+         .fs_usc_temps = hdr->fs_usc_temps,
+         .fs_usc_coeffs = hdr->fs_usc_coeffs,
+         .fs_usc_shareds = hdr->fs_usc_shareds,
+         .fs_entry_offset = hdr->fs_entry_offset,
+         .fs_blend_consts_needed = hdr->fs_blend_consts_needed,
+         .fs_color_write_mask = hdr->fs_color_write_mask,
+         .fs_ubo_sh_count = (uint8_t)hdr->fs_ubo_sh.count,
+      };
+      if (hdr->generate_prim_id)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_GEN_PRIM_ID;
+      if (hdr->fs_uses_fbfetch)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_USES_FBFETCH;
+      if (hdr->fs_uses_w)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_USES_W;
+      if (hdr->fs_uses_z)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_USES_Z;
+      if (hdr->fs_uses_depth_feedback)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_USES_DEPTH_FB;
+      if (hdr->fs_uses_discard)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_USES_DISCARD;
+      if (hdr->fs_writes_memory)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_WRITES_MEM;
+      if (hdr->fs_sample_rate)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_SAMPLE_RATE;
+      if (hdr->fs_fragcoord_vp_start || hdr->fs_fragcoord_vp_count)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_FRAGCOORD_VP;
+      if (hdr->fs_blend_consts_start || hdr->fs_blend_consts_count)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_BLEND_CONSTS;
+      if (hdr->fs_push_const_start || hdr->fs_push_const_count)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_PUSH_CONST;
+      if (hdr->fs_meta_start || hdr->fs_meta_count)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_META;
+      if (hdr->fs_tile_buffers_start || hdr->fs_tile_buffers_count)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_TILE_BUFS;
+      if (hdr->fs_front_face_op_start || hdr->fs_front_face_op_count)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_FRONT_FACE;
+      if (hdr->fs_scratch_size || hdr->fs_scratch_start || hdr->fs_scratch_count)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_SCRATCH;
+      if (hdr->fs_spill_size || hdr->fs_spill_start || hdr->fs_spill_count)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_SPILL;
+
+      for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+         if (!hdr->fs_desc_set_used[s])
+            continue;
+         fw.fs_desc_used_mask |= (uint8_t)BITFIELD_BIT(s);
+         if (hdr->fs_desc_set_in_memory[s])
+            fw.fs_desc_in_memory_mask |= (uint8_t)BITFIELD_BIT(s);
+         if (hdr->fs_desc_set_dyn_sh_start[s] || hdr->fs_desc_set_dyn_sh_count[s])
+            fw.fs_desc_dyn_mask |= (uint8_t)BITFIELD_BIT(s);
+      }
+      if (pvr_cache_range_nonzero(hdr->fs_view_index))
+         fw.fs_range_mask |= PVR_VOLCANIC_GFX_FS_RANGE_VIEW_INDEX;
+      if (pvr_cache_range_nonzero(hdr->fs_point_sampler))
+         fw.fs_range_mask |= PVR_VOLCANIC_GFX_FS_RANGE_POINT_SAMPLER;
+      if (pvr_cache_range_nonzero(hdr->fs_ia_sampler))
+         fw.fs_range_mask |= PVR_VOLCANIC_GFX_FS_RANGE_IA_SAMPLER;
+
+      pvr_cache_write_bytes(dst, &off, &fw, sizeof(fw));
+      for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+         if (fw.fs_desc_used_mask & BITFIELD_BIT(s)) {
+            uint32_t pair[2] = {
+               hdr->fs_desc_set_sh_start[s],
+               hdr->fs_desc_set_sh_count[s],
+            };
+            pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+         }
+         if (fw.fs_desc_dyn_mask & BITFIELD_BIT(s)) {
+            uint32_t pair[2] = {
+               hdr->fs_desc_set_dyn_sh_start[s],
+               hdr->fs_desc_set_dyn_sh_count[s],
+            };
+            pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+         }
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_FRAGCOORD_VP) {
+         uint32_t pair[2] = { hdr->fs_fragcoord_vp_start, hdr->fs_fragcoord_vp_count };
+         pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_BLEND_CONSTS) {
+         uint32_t pair[2] = { hdr->fs_blend_consts_start, hdr->fs_blend_consts_count };
+         pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_PUSH_CONST) {
+         uint32_t pair[2] = { hdr->fs_push_const_start, hdr->fs_push_const_count };
+         pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_META) {
+         uint32_t pair[2] = { hdr->fs_meta_start, hdr->fs_meta_count };
+         pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_TILE_BUFS) {
+         uint32_t pair[2] = { hdr->fs_tile_buffers_start, hdr->fs_tile_buffers_count };
+         pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_FRONT_FACE) {
+         uint32_t pair[2] = { hdr->fs_front_face_op_start, hdr->fs_front_face_op_count };
+         pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_SCRATCH) {
+         uint32_t tri[3] = {
+            hdr->fs_scratch_size, hdr->fs_scratch_start, hdr->fs_scratch_count,
+         };
+         pvr_cache_write_bytes(dst, &off, tri, sizeof(tri));
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_SPILL) {
+         uint32_t tri[3] = {
+            hdr->fs_spill_size, hdr->fs_spill_start, hdr->fs_spill_count,
+         };
+         pvr_cache_write_bytes(dst, &off, tri, sizeof(tri));
+      }
+      if (fw.fs_range_mask & PVR_VOLCANIC_GFX_FS_RANGE_VIEW_INDEX)
+         pvr_cache_write_bytes(dst, &off, &hdr->fs_view_index, sizeof(pco_range));
+      if (fw.fs_range_mask & PVR_VOLCANIC_GFX_FS_RANGE_POINT_SAMPLER)
+         pvr_cache_write_bytes(dst, &off, &hdr->fs_point_sampler, sizeof(pco_range));
+      if (fw.fs_range_mask & PVR_VOLCANIC_GFX_FS_RANGE_IA_SAMPLER)
+         pvr_cache_write_bytes(dst, &off, &hdr->fs_ia_sampler, sizeof(pco_range));
+      if (hdr->fs_ubo_sh.count > 0U) {
+         pvr_cache_write_bytes(dst, &off, hdr->fs_ubo_sh.spans,
+                               hdr->fs_ubo_sh.count * sizeof(pco_ubo_sh_span));
+      }
+   }
+
+   return off;
+}
+
+static bool
+pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
+                                         size_t size,
+                                         bool has_aux_stages,
+                                         struct pvr_volcanic_gfx_cache_header *hdr,
+                                         const uint8_t **vs_bin_out,
+                                         const uint8_t **fs_bin_out,
+                                         const uint8_t **aux_bin_out)
+{
+   struct pvr_cache_reader r = { .data = data, .size = size, .off = 0U };
+   struct pvr_volcanic_gfx_cache_wire_header wire;
+
+   if (!pvr_cache_read_bytes(&r, &wire, sizeof(wire)))
+      return false;
+   if (wire.magic != PVR_VOLCANIC_GFX_CACHE_MAGIC ||
+       wire.version != PVR_VOLCANIC_CACHE_VERSION ||
+       (wire.stage_mask & ~PVR_VOLCANIC_GFX_VALID_STAGE_MASK) != 0U)
+      return false;
+
+   memset(hdr, 0, sizeof(*hdr));
+   hdr->magic = wire.magic;
+   hdr->version = wire.version;
+   hdr->stage_mask = wire.stage_mask;
+   hdr->vs_nir_instr_count = wire.vs_nir_instr_count;
+   hdr->fs_nir_instr_count = wire.fs_nir_instr_count;
+   hdr->vs_binary_size = wire.vs_binary_size;
+   hdr->fs_binary_size = wire.fs_binary_size;
+   hdr->aux_size = wire.aux_size;
+
+   if (hdr->stage_mask & VK_SHADER_STAGE_VERTEX_BIT) {
+      struct pvr_volcanic_gfx_vs_wire_header vw;
+      if (!pvr_cache_read_bytes(&r, &vw, sizeof(vw)))
+         return false;
+      if ((vw.flags & ~PVR_VOLCANIC_GFX_VS_FLAG_MASK) != 0U ||
+          (vw.vs_range_mask & ~PVR_VOLCANIC_GFX_VS_RANGE_MASK) != 0U ||
+          (vw.vs_desc_used_mask & ~PVR_VOLCANIC_CS_DESC_MASK_ALL) != 0U ||
+          (vw.vs_desc_in_memory_mask & ~vw.vs_desc_used_mask) != 0U ||
+          (vw.vs_desc_dyn_mask & ~vw.vs_desc_used_mask) != 0U ||
+          vw.vs_ubo_sh_count > ARRAY_SIZE(hdr->vs_ubo_sh.spans))
+         return false;
+
+      hdr->has_xfb = (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_XFB) != 0U;
+      hdr->xfb_buffers_written = vw.xfb_buffers_written;
+      hdr->vs_has_psiz = (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_PSIZ) != 0U;
+      hdr->vs_has_viewport = (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_VIEWPORT) != 0U;
+      hdr->vs_has_layer = (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_LAYER) != 0U;
+      hdr->vs_clip_cull_planes = vw.vs_clip_cull_planes;
+      hdr->vs_output_clip_planes = vw.vs_output_clip_planes;
+      hdr->vs_usc_temps = vw.vs_usc_temps;
+      hdr->vs_usc_vtxins = vw.vs_usc_vtxins;
+      hdr->vs_usc_vtxouts = vw.vs_usc_vtxouts;
+      hdr->vs_usc_shareds = vw.vs_usc_shareds;
+      hdr->vs_entry_offset = vw.vs_entry_offset;
+      hdr->vertex_pds_info.instance_id = vw.vpds_instance_id;
+      hdr->vertex_pds_info.draw_id = vw.vpds_draw_id;
+      hdr->vertex_pds_info.usc_temps = vw.vpds_usc_temps;
+      hdr->vertex_pds_info.has_vertex_id =
+         (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_VERTEX_ID) != 0U;
+      hdr->vertex_pds_info.has_instance_id =
+         (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_INSTANCE_ID) != 0U;
+      hdr->vertex_pds_info.has_base_vertex =
+         (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_BASE_VERTEX) != 0U;
+      hdr->vertex_pds_info.has_base_instance =
+         (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_BASE_INSTANCE) != 0U;
+      hdr->vertex_pds_info.has_draw_id =
+         (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_DRAW_ID) != 0U;
+      hdr->vs_ubo_sh.count = vw.vs_ubo_sh_count;
+
+      if (hdr->has_xfb &&
+          !pvr_cache_read_bytes(&r, hdr->xfb_strides, sizeof(hdr->xfb_strides)))
+         return false;
+      for (uint32_t loc = 0U; loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS; loc++) {
+         if (vw.vs_attrib_vi_mask & BITFIELD_BIT(loc)) {
+            uint32_t pair[2];
+            if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+               return false;
+            hdr->vs_attrib_vi_start[loc] = pair[0];
+            hdr->vs_attrib_vi_dwords[loc] = pair[1];
+         }
+      }
+      if (hdr->vertex_pds_info.has_vertex_id &&
+          !pvr_cache_read_bytes(&r, &hdr->vertex_pds_info.vertex_id_reg, sizeof(uint32_t)))
+         return false;
+      if (hdr->vertex_pds_info.has_instance_id &&
+          !pvr_cache_read_bytes(&r, &hdr->vertex_pds_info.instance_id_reg, sizeof(uint32_t)))
+         return false;
+      if (hdr->vertex_pds_info.has_base_vertex &&
+          !pvr_cache_read_bytes(&r, &hdr->vertex_pds_info.base_vertex_reg, sizeof(uint32_t)))
+         return false;
+      if (hdr->vertex_pds_info.has_base_instance &&
+          !pvr_cache_read_bytes(&r, &hdr->vertex_pds_info.base_instance_reg, sizeof(uint32_t)))
+         return false;
+      if (hdr->vertex_pds_info.has_draw_id &&
+          !pvr_cache_read_bytes(&r, &hdr->vertex_pds_info.draw_id_reg, sizeof(uint32_t)))
+         return false;
+      for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+         if (vw.vs_desc_used_mask & BITFIELD_BIT(s)) {
+            uint32_t pair[2];
+            if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+               return false;
+            hdr->vs_desc_set_used[s] = true;
+            hdr->vs_desc_set_in_memory[s] =
+               (vw.vs_desc_in_memory_mask & BITFIELD_BIT(s)) != 0U;
+            hdr->vs_desc_set_sh_start[s] = pair[0];
+            hdr->vs_desc_set_sh_count[s] = pair[1];
+         }
+         if (vw.vs_desc_dyn_mask & BITFIELD_BIT(s)) {
+            uint32_t pair[2];
+            if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+               return false;
+            hdr->vs_desc_set_dyn_sh_start[s] = pair[0];
+            hdr->vs_desc_set_dyn_sh_count[s] = pair[1];
+         }
+      }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_PUSH_CONST) {
+         uint32_t pair[2];
+         if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+            return false;
+         hdr->vs_push_const_start = pair[0];
+         hdr->vs_push_const_count = pair[1];
+      }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_SCRATCH) {
+         uint32_t tri[3];
+         if (!pvr_cache_read_bytes(&r, tri, sizeof(tri)))
+            return false;
+         hdr->vs_scratch_size = tri[0];
+         hdr->vs_scratch_start = tri[1];
+         hdr->vs_scratch_count = tri[2];
+      }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_SPILL) {
+         uint32_t tri[3];
+         if (!pvr_cache_read_bytes(&r, tri, sizeof(tri)))
+            return false;
+         hdr->vs_spill_size = tri[0];
+         hdr->vs_spill_start = tri[1];
+         hdr->vs_spill_count = tri[2];
+      }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_F32_MASKS) {
+         uint32_t tri[3];
+         if (!pvr_cache_read_bytes(&r, tri, sizeof(tri)))
+            return false;
+         hdr->vs_f32_linear = tri[0];
+         hdr->vs_f32_npc = tri[1];
+         hdr->vs_f32_flat = tri[2];
+      }
+      if ((vw.vs_range_mask & PVR_VOLCANIC_GFX_VS_RANGE_VIEW_INDEX) &&
+          !pvr_cache_read_bytes(&r, &hdr->vs_view_index, sizeof(pco_range)))
+         return false;
+      if ((vw.vs_range_mask & PVR_VOLCANIC_GFX_VS_RANGE_XFB) &&
+          !pvr_cache_read_bytes(&r, &hdr->vs_xfb_range, sizeof(pco_range)))
+         return false;
+      if ((vw.vs_range_mask & PVR_VOLCANIC_GFX_VS_RANGE_POINT_SAMPLER) &&
+          !pvr_cache_read_bytes(&r, &hdr->vs_point_sampler, sizeof(pco_range)))
+         return false;
+      if (!pvr_cache_read_array(&r, hdr->vs_ubo_sh.spans, hdr->vs_ubo_sh.count,
+                                ARRAY_SIZE(hdr->vs_ubo_sh.spans),
+                                sizeof(pco_ubo_sh_span)))
+         return false;
+   } else if (hdr->vs_binary_size != 0U) {
+      return false;
+   }
+
+   if (hdr->stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) {
+      struct pvr_volcanic_gfx_fs_wire_header fw;
+      if (!pvr_cache_read_bytes(&r, &fw, sizeof(fw)))
+         return false;
+      if (fw.pad != 0U ||
+          (fw.flags & ~PVR_VOLCANIC_GFX_FS_FLAG_MASK) != 0U ||
+          (fw.fs_range_mask & ~PVR_VOLCANIC_GFX_FS_RANGE_MASK) != 0U ||
+          (fw.fs_desc_used_mask & ~PVR_VOLCANIC_CS_DESC_MASK_ALL) != 0U ||
+          (fw.fs_desc_in_memory_mask & ~fw.fs_desc_used_mask) != 0U ||
+          (fw.fs_desc_dyn_mask & ~fw.fs_desc_used_mask) != 0U ||
+          fw.fs_ubo_sh_count > ARRAY_SIZE(hdr->fs_ubo_sh.spans))
+         return false;
+
+      hdr->generate_prim_id = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_GEN_PRIM_ID) != 0U;
+      hdr->fs_uses_fbfetch = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_USES_FBFETCH) != 0U;
+      hdr->fs_uses_w = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_USES_W) != 0U;
+      hdr->fs_uses_z = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_USES_Z) != 0U;
+      hdr->fs_uses_depth_feedback = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_USES_DEPTH_FB) != 0U;
+      hdr->fs_uses_discard = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_USES_DISCARD) != 0U;
+      hdr->fs_writes_memory = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_WRITES_MEM) != 0U;
+      hdr->fs_sample_rate = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_SAMPLE_RATE) != 0U;
+      hdr->fs_usc_temps = fw.fs_usc_temps;
+      hdr->fs_usc_coeffs = fw.fs_usc_coeffs;
+      hdr->fs_usc_shareds = fw.fs_usc_shareds;
+      hdr->fs_entry_offset = fw.fs_entry_offset;
+      hdr->fs_blend_consts_needed = fw.fs_blend_consts_needed;
+      hdr->fs_color_write_mask = fw.fs_color_write_mask;
+      hdr->fs_ubo_sh.count = fw.fs_ubo_sh_count;
+
+      for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+         if (fw.fs_desc_used_mask & BITFIELD_BIT(s)) {
+            uint32_t pair[2];
+            if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+               return false;
+            hdr->fs_desc_set_used[s] = true;
+            hdr->fs_desc_set_in_memory[s] =
+               (fw.fs_desc_in_memory_mask & BITFIELD_BIT(s)) != 0U;
+            hdr->fs_desc_set_sh_start[s] = pair[0];
+            hdr->fs_desc_set_sh_count[s] = pair[1];
+         }
+         if (fw.fs_desc_dyn_mask & BITFIELD_BIT(s)) {
+            uint32_t pair[2];
+            if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+               return false;
+            hdr->fs_desc_set_dyn_sh_start[s] = pair[0];
+            hdr->fs_desc_set_dyn_sh_count[s] = pair[1];
+         }
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_FRAGCOORD_VP) {
+         uint32_t pair[2];
+         if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+            return false;
+         hdr->fs_fragcoord_vp_start = pair[0];
+         hdr->fs_fragcoord_vp_count = pair[1];
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_BLEND_CONSTS) {
+         uint32_t pair[2];
+         if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+            return false;
+         hdr->fs_blend_consts_start = pair[0];
+         hdr->fs_blend_consts_count = pair[1];
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_PUSH_CONST) {
+         uint32_t pair[2];
+         if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+            return false;
+         hdr->fs_push_const_start = pair[0];
+         hdr->fs_push_const_count = pair[1];
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_META) {
+         uint32_t pair[2];
+         if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+            return false;
+         hdr->fs_meta_start = pair[0];
+         hdr->fs_meta_count = pair[1];
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_TILE_BUFS) {
+         uint32_t pair[2];
+         if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+            return false;
+         hdr->fs_tile_buffers_start = pair[0];
+         hdr->fs_tile_buffers_count = pair[1];
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_FRONT_FACE) {
+         uint32_t pair[2];
+         if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+            return false;
+         hdr->fs_front_face_op_start = pair[0];
+         hdr->fs_front_face_op_count = pair[1];
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_SCRATCH) {
+         uint32_t tri[3];
+         if (!pvr_cache_read_bytes(&r, tri, sizeof(tri)))
+            return false;
+         hdr->fs_scratch_size = tri[0];
+         hdr->fs_scratch_start = tri[1];
+         hdr->fs_scratch_count = tri[2];
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_SPILL) {
+         uint32_t tri[3];
+         if (!pvr_cache_read_bytes(&r, tri, sizeof(tri)))
+            return false;
+         hdr->fs_spill_size = tri[0];
+         hdr->fs_spill_start = tri[1];
+         hdr->fs_spill_count = tri[2];
+      }
+      if ((fw.fs_range_mask & PVR_VOLCANIC_GFX_FS_RANGE_VIEW_INDEX) &&
+          !pvr_cache_read_bytes(&r, &hdr->fs_view_index, sizeof(pco_range)))
+         return false;
+      if ((fw.fs_range_mask & PVR_VOLCANIC_GFX_FS_RANGE_POINT_SAMPLER) &&
+          !pvr_cache_read_bytes(&r, &hdr->fs_point_sampler, sizeof(pco_range)))
+         return false;
+      if ((fw.fs_range_mask & PVR_VOLCANIC_GFX_FS_RANGE_IA_SAMPLER) &&
+          !pvr_cache_read_bytes(&r, &hdr->fs_ia_sampler, sizeof(pco_range)))
+         return false;
+      if (!pvr_cache_read_array(&r, hdr->fs_ubo_sh.spans, hdr->fs_ubo_sh.count,
+                                ARRAY_SIZE(hdr->fs_ubo_sh.spans),
+                                sizeof(pco_ubo_sh_span)))
+         return false;
+   } else if (hdr->fs_binary_size != 0U) {
+      return false;
+   }
+
+   const size_t rem = r.size - r.off;
+   if (hdr->vs_binary_size > rem ||
+       hdr->fs_binary_size > rem - hdr->vs_binary_size ||
+       hdr->aux_size != rem - hdr->vs_binary_size - hdr->fs_binary_size)
+      return false;
+   if (has_aux_stages ? (hdr->aux_size == 0U) : (hdr->aux_size != 0U))
+      return false;
+
+   *vs_bin_out = r.data + r.off;
+   *fs_bin_out = *vs_bin_out + hdr->vs_binary_size;
+   *aux_bin_out = *fs_bin_out + hdr->fs_binary_size;
+   return true;
+}
+
+static bool
+pvr_volcanic_aux_has_gs_xfb(const struct pvr_volcanic_gfx_aux_cache_header *aux_hdr)
+{
+   if (aux_hdr->gs_xfb_streams_written != 0U || aux_hdr->gs_xfb_output_count != 0U)
+      return true;
+   for (unsigned i = 0U; i < ARRAY_SIZE(aux_hdr->gs_xfb_buffers); i++) {
+      if (aux_hdr->gs_xfb_buffers[i] != 0U)
+         return true;
+   }
+   for (unsigned i = 0U; i < ARRAY_SIZE(aux_hdr->gs_xfb_strides); i++) {
+      if (aux_hdr->gs_xfb_strides[i] != 0U)
+         return true;
+   }
+   for (unsigned i = 0U; i < ARRAY_SIZE(aux_hdr->gs_xfb_stream_dwords); i++) {
+      if (aux_hdr->gs_xfb_stream_dwords[i] != 0U)
+         return true;
+   }
+   return false;
+}
+
+static bool
+pvr_volcanic_gfx_aux_header_size(const struct pvr_volcanic_gfx_aux_cache_header *aux_hdr,
+                                 size_t *out_size)
+{
+   size_t sz = sizeof(struct pvr_volcanic_gfx_aux_cache_wire_header);
+
+   const bool has_gs_fields = aux_hdr->has_gs || aux_hdr->tess_has_gs;
+   if (has_gs_fields) {
+      if (!pvr_cache_add_size(&sz, sizeof(struct pvr_volcanic_gfx_aux_gs_wire)))
+         return false;
+      if (pvr_volcanic_aux_has_gs_xfb(aux_hdr)) {
+         if (!pvr_cache_add_size(&sz, sizeof(aux_hdr->gs_xfb_streams_written) +
+                                      sizeof(aux_hdr->gs_xfb_buffers) +
+                                      sizeof(aux_hdr->gs_xfb_strides) +
+                                      sizeof(aux_hdr->gs_xfb_stream_dwords)))
+            return false;
+      }
+      if (!pvr_cache_add_array_size(&sz, aux_hdr->gs_xfb_output_count,
+                                    PVR_XFB_MAX_TOTAL_VARYINGS,
+                                    sizeof(struct pvr_volcanic_gs_xfb_output)))
+         return false;
+   }
+   if (aux_hdr->is_tess &&
+       !pvr_cache_add_size(&sz, sizeof(struct pvr_volcanic_gfx_aux_tess_wire)))
+      return false;
+
+   *out_size = sz;
+   return true;
+}
+
+static size_t
+pvr_volcanic_serialize_gfx_aux_header(uint8_t *dst,
+                                      const struct pvr_volcanic_gfx_aux_cache_header *aux_hdr)
+{
+   const bool has_gs_fields = aux_hdr->has_gs || aux_hdr->tess_has_gs;
+   const bool has_gs_xfb = has_gs_fields && pvr_volcanic_aux_has_gs_xfb(aux_hdr);
+   struct pvr_volcanic_gfx_aux_cache_wire_header wire = {
+      .magic = aux_hdr->magic,
+      .total_size = aux_hdr->total_size,
+      .topology = (uint32_t)aux_hdr->topology,
+      .sub_pipe_mask = aux_hdr->sub_pipe_mask,
+      .gs_out_dwords = aux_hdr->gs_out_dwords,
+      .vs_gs_out_va_start = aux_hdr->vs_gs_out_va_start,
+      .vs_gs_out_va_count = aux_hdr->vs_gs_out_va_count,
+   };
+   memcpy(wire.sub_pipe_blob_size, aux_hdr->sub_pipe_blob_size,
+          sizeof(wire.sub_pipe_blob_size));
+   if (aux_hdr->has_gs)
+      wire.flags |= PVR_VOLCANIC_GFX_AUX_FLAG_HAS_GS;
+   if (has_gs_xfb)
+      wire.flags |= PVR_VOLCANIC_GFX_AUX_FLAG_HAS_GS_XFB;
+   if (aux_hdr->is_tess)
+      wire.flags |= PVR_VOLCANIC_GFX_AUX_FLAG_IS_TESS;
+   if (aux_hdr->tess_ccw)
+      wire.flags |= PVR_VOLCANIC_GFX_AUX_FLAG_TESS_CCW;
+   if (aux_hdr->tess_point_mode)
+      wire.flags |= PVR_VOLCANIC_GFX_AUX_FLAG_TESS_POINT_MODE;
+   if (aux_hdr->tess_has_gs)
+      wire.flags |= PVR_VOLCANIC_GFX_AUX_FLAG_TESS_HAS_GS;
+   if (aux_hdr->tess_eval_vs)
+      wire.flags |= PVR_VOLCANIC_GFX_AUX_FLAG_TESS_EVAL_VS;
+   if (aux_hdr->tess_use_global_vs)
+      wire.flags |= PVR_VOLCANIC_GFX_AUX_FLAG_TESS_USE_GLOBAL_VS;
+
+   size_t off = 0U;
+   pvr_cache_write_bytes(dst, &off, &wire, sizeof(wire));
+
+   if (has_gs_fields) {
+      const struct pvr_volcanic_gfx_aux_gs_wire gw = {
+         .gs_input_topology = (uint32_t)aux_hdr->gs_input_topology,
+         .gs_output_topology = (uint32_t)aux_hdr->gs_output_topology,
+         .gs_invocations = aux_hdr->gs_invocations,
+         .gs_viewport_dw_plus_one = aux_hdr->gs_viewport_dw_plus_one,
+         .gs_out_verts_per_prim = aux_hdr->gs_out_verts_per_prim,
+         .gs_slot_capacity = aux_hdr->gs_slot_capacity,
+         .gs_xfb_output_count = aux_hdr->gs_xfb_output_count,
+      };
+      pvr_cache_write_bytes(dst, &off, &gw, sizeof(gw));
+      if (has_gs_xfb) {
+         pvr_cache_write_bytes(dst, &off, &aux_hdr->gs_xfb_streams_written,
+                               sizeof(aux_hdr->gs_xfb_streams_written));
+         pvr_cache_write_bytes(dst, &off, aux_hdr->gs_xfb_buffers,
+                               sizeof(aux_hdr->gs_xfb_buffers));
+         pvr_cache_write_bytes(dst, &off, aux_hdr->gs_xfb_strides,
+                               sizeof(aux_hdr->gs_xfb_strides));
+         pvr_cache_write_bytes(dst, &off, aux_hdr->gs_xfb_stream_dwords,
+                               sizeof(aux_hdr->gs_xfb_stream_dwords));
+      }
+      if (aux_hdr->gs_xfb_output_count > 0U) {
+         pvr_cache_write_bytes(dst, &off, aux_hdr->gs_xfb_outputs,
+                               aux_hdr->gs_xfb_output_count *
+                                  sizeof(struct pvr_volcanic_gs_xfb_output));
+      }
+   }
+
+   if (aux_hdr->is_tess) {
+      const struct pvr_volcanic_gfx_aux_tess_wire tw = {
+         .tess_domain = aux_hdr->tess_domain,
+         .tess_spacing = aux_hdr->tess_spacing,
+         .tess_grid_level = aux_hdr->tess_grid_level,
+         .tess_tcs_out_cp = aux_hdr->tess_tcs_out_cp,
+         .tess_patch_cp_static = aux_hdr->tess_patch_cp_static,
+         .tess_domain_origin_static = aux_hdr->tess_domain_origin_static,
+         .tess_vs_out_dwords = aux_hdr->tess_vs_out_dwords,
+         .tess_vtx_out_dwords = aux_hdr->tess_vtx_out_dwords,
+         .tess_patch_out_dwords = aux_hdr->tess_patch_out_dwords,
+         .tess_patch_stride_dw = aux_hdr->tess_patch_stride_dw,
+         .tess_tes_out_dwords = aux_hdr->tess_tes_out_dwords,
+         .tess_patch_buf_total_dw = aux_hdr->tess_patch_buf_total_dw,
+      };
+      pvr_cache_write_bytes(dst, &off, &tw, sizeof(tw));
+   }
+
+   return off;
+}
+
+static bool
+pvr_volcanic_deserialize_gfx_aux_header(const uint8_t *data,
+                                        size_t aux_size,
+                                        struct pvr_volcanic_gfx_aux_cache_header *aux_hdr,
+                                        size_t *sub_off_out)
+{
+   struct pvr_cache_reader r = { .data = data, .size = aux_size, .off = 0U };
+   struct pvr_volcanic_gfx_aux_cache_wire_header wire;
+
+   if (!pvr_cache_read_bytes(&r, &wire, sizeof(wire)))
+      return false;
+   if (wire.magic != PVR_VOLCANIC_GFX_AUX_CACHE_MAGIC ||
+       wire.total_size != aux_size ||
+       wire.pad[0] != 0U || wire.pad[1] != 0U || wire.pad[2] != 0U ||
+       (wire.flags & ~PVR_VOLCANIC_GFX_AUX_FLAG_MASK) != 0U ||
+       (wire.sub_pipe_mask &
+        ~((1U << PVR_VOLCANIC_GFX_AUX_PIPE_COUNT) - 1U)) != 0U)
+      return false;
+
+   memset(aux_hdr, 0, sizeof(*aux_hdr));
+   aux_hdr->magic = wire.magic;
+   aux_hdr->total_size = wire.total_size;
+   aux_hdr->topology = (VkPrimitiveTopology)wire.topology;
+   aux_hdr->has_gs = (wire.flags & PVR_VOLCANIC_GFX_AUX_FLAG_HAS_GS) != 0U;
+   aux_hdr->is_tess = (wire.flags & PVR_VOLCANIC_GFX_AUX_FLAG_IS_TESS) != 0U;
+   aux_hdr->tess_ccw = (wire.flags & PVR_VOLCANIC_GFX_AUX_FLAG_TESS_CCW) != 0U;
+   aux_hdr->tess_point_mode =
+      (wire.flags & PVR_VOLCANIC_GFX_AUX_FLAG_TESS_POINT_MODE) != 0U;
+   aux_hdr->tess_has_gs =
+      (wire.flags & PVR_VOLCANIC_GFX_AUX_FLAG_TESS_HAS_GS) != 0U;
+   aux_hdr->tess_eval_vs =
+      (wire.flags & PVR_VOLCANIC_GFX_AUX_FLAG_TESS_EVAL_VS) != 0U;
+   aux_hdr->tess_use_global_vs =
+      (wire.flags & PVR_VOLCANIC_GFX_AUX_FLAG_TESS_USE_GLOBAL_VS) != 0U;
+   aux_hdr->sub_pipe_mask = wire.sub_pipe_mask;
+   memcpy(aux_hdr->sub_pipe_blob_size, wire.sub_pipe_blob_size,
+          sizeof(aux_hdr->sub_pipe_blob_size));
+   aux_hdr->gs_out_dwords = wire.gs_out_dwords;
+   aux_hdr->vs_gs_out_va_start = wire.vs_gs_out_va_start;
+   aux_hdr->vs_gs_out_va_count = wire.vs_gs_out_va_count;
+
+   const bool has_gs_fields = aux_hdr->has_gs || aux_hdr->tess_has_gs;
+   const bool has_gs_xfb =
+      (wire.flags & PVR_VOLCANIC_GFX_AUX_FLAG_HAS_GS_XFB) != 0U;
+   if (has_gs_xfb && !has_gs_fields)
+      return false;
+
+   if (has_gs_fields) {
+      struct pvr_volcanic_gfx_aux_gs_wire gw;
+      if (!pvr_cache_read_bytes(&r, &gw, sizeof(gw)))
+         return false;
+      if (gw.gs_xfb_output_count > PVR_XFB_MAX_TOTAL_VARYINGS)
+         return false;
+      aux_hdr->gs_input_topology = (VkPrimitiveTopology)gw.gs_input_topology;
+      aux_hdr->gs_output_topology = (VkPrimitiveTopology)gw.gs_output_topology;
+      aux_hdr->gs_invocations = gw.gs_invocations;
+      aux_hdr->gs_viewport_dw_plus_one = gw.gs_viewport_dw_plus_one;
+      aux_hdr->gs_out_verts_per_prim = gw.gs_out_verts_per_prim;
+      aux_hdr->gs_slot_capacity = gw.gs_slot_capacity;
+      aux_hdr->gs_xfb_output_count = gw.gs_xfb_output_count;
+
+      if (has_gs_xfb) {
+         if (!pvr_cache_read_bytes(&r, &aux_hdr->gs_xfb_streams_written,
+                                   sizeof(aux_hdr->gs_xfb_streams_written)) ||
+             !pvr_cache_read_bytes(&r, aux_hdr->gs_xfb_buffers,
+                                   sizeof(aux_hdr->gs_xfb_buffers)) ||
+             !pvr_cache_read_bytes(&r, aux_hdr->gs_xfb_strides,
+                                   sizeof(aux_hdr->gs_xfb_strides)) ||
+             !pvr_cache_read_bytes(&r, aux_hdr->gs_xfb_stream_dwords,
+                                   sizeof(aux_hdr->gs_xfb_stream_dwords)))
+            return false;
+      }
+      if (!pvr_cache_read_array(&r, aux_hdr->gs_xfb_outputs,
+                                aux_hdr->gs_xfb_output_count,
+                                PVR_XFB_MAX_TOTAL_VARYINGS,
+                                sizeof(struct pvr_volcanic_gs_xfb_output)))
+         return false;
+   }
+
+   if (aux_hdr->is_tess) {
+      struct pvr_volcanic_gfx_aux_tess_wire tw;
+      if (!pvr_cache_read_bytes(&r, &tw, sizeof(tw)))
+         return false;
+      if (tw.pad[0] != 0U || tw.pad[1] != 0U)
+         return false;
+      aux_hdr->tess_domain = tw.tess_domain;
+      aux_hdr->tess_spacing = tw.tess_spacing;
+      aux_hdr->tess_grid_level = tw.tess_grid_level;
+      aux_hdr->tess_tcs_out_cp = tw.tess_tcs_out_cp;
+      aux_hdr->tess_patch_cp_static = tw.tess_patch_cp_static;
+      aux_hdr->tess_domain_origin_static = tw.tess_domain_origin_static;
+      aux_hdr->tess_vs_out_dwords = tw.tess_vs_out_dwords;
+      aux_hdr->tess_vtx_out_dwords = tw.tess_vtx_out_dwords;
+      aux_hdr->tess_patch_out_dwords = tw.tess_patch_out_dwords;
+      aux_hdr->tess_patch_stride_dw = tw.tess_patch_stride_dw;
+      aux_hdr->tess_tes_out_dwords = tw.tess_tes_out_dwords;
+      aux_hdr->tess_patch_buf_total_dw = tw.tess_patch_buf_total_dw;
+   }
+
+   *sub_off_out = r.off;
+   return true;
+}
+
 static void
 pvr_volcanic_fill_cs_cache_header(struct pvr_volcanic_cs_cache_header *hdr,
                                   const struct pvr_volcanic_pipeline *pipeline)
@@ -530,14 +2036,16 @@ pvr_volcanic_restore_cs_pipeline(struct pvr_device *device,
    pipeline->compute.push_consts_range = hdr->push_consts_range;
    pipeline->compute.num_workgroups_range = hdr->num_workgroups_range;
    pipeline->compute.usc_base_shareds = hdr->usc_base_shareds;
-   pipeline->compute.ubo_sh_span_count =
-      MIN2(hdr->ubo_sh_span_count, PCO_VOLCANIC_MAX_UBO_SH_SPANS);
+   if (hdr->ubo_sh_span_count > PCO_VOLCANIC_MAX_UBO_SH_SPANS ||
+       hdr->const_pool_count > PCO_VOLCANIC_MAX_CONST_POOL)
+      return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+
+   pipeline->compute.ubo_sh_span_count = hdr->ubo_sh_span_count;
    if (pipeline->compute.ubo_sh_span_count > 0U) {
       memcpy(pipeline->compute.ubo_sh_spans, hdr->ubo_sh_spans,
              pipeline->compute.ubo_sh_span_count * sizeof(pco_ubo_sh_span));
    }
-   pipeline->compute.const_pool_count =
-      MIN2(hdr->const_pool_count, PCO_VOLCANIC_MAX_CONST_POOL);
+   pipeline->compute.const_pool_count = hdr->const_pool_count;
    pipeline->compute.const_pool_sh_start = hdr->const_pool_sh_start;
    if (pipeline->compute.const_pool_count > 0U) {
       memcpy(pipeline->compute.const_pool, hdr->const_pool,
@@ -3521,24 +5029,20 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          if (obj) {
             struct vk_raw_data_cache_object *raw =
                container_of(obj, struct vk_raw_data_cache_object, base);
-            if (raw->data_size >= sizeof(struct pvr_volcanic_cs_cache_header)) {
-               const struct pvr_volcanic_cs_cache_header *hdr = raw->data;
-               if (hdr->magic == PVR_VOLCANIC_CS_CACHE_MAGIC &&
-                   hdr->version == PVR_VOLCANIC_CACHE_VERSION &&
-                   hdr->binary_size > 0U &&
-                   sizeof(*hdr) + hdr->binary_size == raw->data_size) {
-                  const uint8_t *bin_data = (const uint8_t *)(hdr + 1);
-                  result = pvr_volcanic_restore_cs_pipeline(
-                     device, pipeline, hdr, bin_data, pAllocator);
-                  vk_pipeline_cache_object_unref(&device->vk, obj);
-                  if (result != VK_SUCCESS)
-                     goto fail;
-                  pvr_volcanic_write_pipeline_feedback(
-                     info->pNext, 1U, pipeline_start_ns, NULL,
-                     has_app_cache && cache_hit, true);
-                  pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
-                  continue;
-               }
+            struct pvr_volcanic_cs_cache_header hdr;
+            const uint8_t *bin_data = NULL;
+            if (pvr_volcanic_deserialize_cs_cache_entry(raw->data, raw->data_size,
+                                                        &hdr, &bin_data)) {
+               result = pvr_volcanic_restore_cs_pipeline(
+                  device, pipeline, &hdr, bin_data, pAllocator);
+               vk_pipeline_cache_object_unref(&device->vk, obj);
+               if (result != VK_SUCCESS)
+                  goto fail;
+               pvr_volcanic_write_pipeline_feedback(
+                  info->pNext, 1U, pipeline_start_ns, NULL,
+                  has_app_cache && cache_hit, true);
+               pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
+               continue;
             }
             vk_pipeline_cache_object_unref(&device->vk, obj);
          }
@@ -3889,16 +5393,23 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          pipeline->binary_encoded = true;
 
          if (has_cache_key) {
-            const size_t total_size =
-               sizeof(struct pvr_volcanic_cs_cache_header) + bin_size;
-            uint8_t *blob_buf = ralloc_size(mem_ctx, total_size);
-            if (blob_buf) {
-               struct pvr_volcanic_cs_cache_header *hdr =
-                  (struct pvr_volcanic_cs_cache_header *)blob_buf;
-               pvr_volcanic_fill_cs_cache_header(hdr, pipeline);
-               memcpy(blob_buf + sizeof(*hdr), bin_data, bin_size);
-               pvr_volcanic_cache_binary(device, cache, cache_key,
-                                         blob_buf, total_size);
+            struct pvr_volcanic_cs_cache_header hdr;
+            pvr_volcanic_fill_cs_cache_header(&hdr, pipeline);
+            size_t hdr_size = 0U;
+            size_t total_size = 0U;
+            if (pvr_volcanic_cs_cache_header_size(&hdr, &hdr_size)) {
+               total_size = hdr_size;
+               if (pvr_cache_add_size(&total_size, bin_size)) {
+                  uint8_t *blob_buf = ralloc_size(mem_ctx, total_size);
+                  if (blob_buf) {
+                     const size_t written =
+                        pvr_volcanic_serialize_cs_cache_header(blob_buf, &hdr);
+                     assert(written == hdr_size);
+                     memcpy(blob_buf + written, bin_data, bin_size);
+                     pvr_volcanic_cache_binary(device, cache, cache_key,
+                                               blob_buf, total_size);
+                  }
+               }
             }
          }
          if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
@@ -7840,65 +9351,49 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          if (obj) {
             struct vk_raw_data_cache_object *raw =
                container_of(obj, struct vk_raw_data_cache_object, base);
-            if (raw->data_size >= sizeof(struct pvr_volcanic_gfx_cache_header)) {
-               const struct pvr_volcanic_gfx_cache_header *hdr = raw->data;
-               const size_t base_sz = sizeof(*hdr);
-               const size_t rem_after_hdr = raw->data_size - base_sz;
-               const bool sizes_ok =
-                  hdr->vs_binary_size <= rem_after_hdr &&
-                  hdr->fs_binary_size <= rem_after_hdr - hdr->vs_binary_size &&
-                  hdr->aux_size == rem_after_hdr - hdr->vs_binary_size - hdr->fs_binary_size &&
-                  (has_aux_stages
-                      ? hdr->aux_size >= sizeof(struct pvr_volcanic_gfx_aux_cache_header)
-                      : hdr->aux_size == 0U);
-               if (hdr->magic == PVR_VOLCANIC_GFX_CACHE_MAGIC &&
-                   hdr->version == PVR_VOLCANIC_CACHE_VERSION &&
-                   sizes_ok) {
-                  const uint8_t *vs_bin = (const uint8_t *)(hdr + 1);
-                  const uint8_t *fs_bin = vs_bin + hdr->vs_binary_size;
-                  const uint8_t *aux_bin = fs_bin + hdr->fs_binary_size;
-                  struct pvr_volcanic_gfx_aux_cache_header aux_hdr;
-                  bool aux_valid = !has_aux_stages;
-                  if (has_aux_stages) {
-                     memcpy(&aux_hdr, aux_bin, sizeof(aux_hdr));
-                     aux_valid =
-                        aux_hdr.magic == PVR_VOLCANIC_GFX_AUX_CACHE_MAGIC &&
-                        aux_hdr.total_size == hdr->aux_size &&
-                        aux_hdr.gs_xfb_output_count <= PVR_XFB_MAX_TOTAL_VARYINGS &&
-                        (aux_hdr.sub_pipe_mask &
-                         ~((1U << PVR_VOLCANIC_GFX_AUX_PIPE_COUNT) - 1U)) == 0U;
-                     if (aux_valid) {
-                        size_t off = sizeof(aux_hdr);
-                        for (uint32_t p = 0U; p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT; p++) {
-                           if (!(aux_hdr.sub_pipe_mask & BITFIELD_BIT(p))) {
-                              if (aux_hdr.sub_pipe_blob_size[p] != 0U) {
-                                 aux_valid = false;
-                                 break;
-                              }
-                              continue;
-                           }
-                           const uint32_t p_sz = aux_hdr.sub_pipe_blob_size[p];
-                           if (p_sz < sizeof(struct pvr_volcanic_cs_cache_header) ||
-                               p_sz > hdr->aux_size - off) {
-                              aux_valid = false;
-                              break;
-                           }
-                           struct pvr_volcanic_cs_cache_header cs_hdr;
-                           memcpy(&cs_hdr, aux_bin + off, sizeof(cs_hdr));
-                           if (cs_hdr.magic != PVR_VOLCANIC_CS_CACHE_MAGIC ||
-                               cs_hdr.version != PVR_VOLCANIC_CACHE_VERSION ||
-                               cs_hdr.binary_size == 0U ||
-                               cs_hdr.binary_size != p_sz - sizeof(cs_hdr)) {
-                              aux_valid = false;
-                              break;
-                           }
-                           off += p_sz;
-                        }
-                        if (off != hdr->aux_size)
-                           aux_valid = false;
-                     }
-                  }
+            struct pvr_volcanic_gfx_cache_header hdr_val;
+            const uint8_t *vs_bin = NULL;
+            const uint8_t *fs_bin = NULL;
+            const uint8_t *aux_bin = NULL;
+            if (pvr_volcanic_deserialize_gfx_cache_entry(raw->data, raw->data_size,
+                                                         has_aux_stages, &hdr_val,
+                                                         &vs_bin, &fs_bin, &aux_bin)) {
+               const struct pvr_volcanic_gfx_cache_header *hdr = &hdr_val;
+               struct pvr_volcanic_gfx_aux_cache_header aux_hdr;
+               size_t aux_sub_off = 0U;
+               bool aux_valid = !has_aux_stages;
+               if (has_aux_stages) {
+                  aux_valid = pvr_volcanic_deserialize_gfx_aux_header(
+                     aux_bin, hdr->aux_size, &aux_hdr, &aux_sub_off);
                   if (aux_valid) {
+                     size_t off = aux_sub_off;
+                     for (uint32_t p = 0U; p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT; p++) {
+                        if (!(aux_hdr.sub_pipe_mask & BITFIELD_BIT(p))) {
+                           if (aux_hdr.sub_pipe_blob_size[p] != 0U) {
+                              aux_valid = false;
+                              break;
+                           }
+                           continue;
+                        }
+                        const uint32_t p_sz = aux_hdr.sub_pipe_blob_size[p];
+                        if (p_sz == 0U || p_sz > hdr->aux_size - off) {
+                           aux_valid = false;
+                           break;
+                        }
+                        struct pvr_volcanic_cs_cache_header cs_hdr;
+                        const uint8_t *cs_bin = NULL;
+                        if (!pvr_volcanic_deserialize_cs_cache_entry(
+                               aux_bin + off, p_sz, &cs_hdr, &cs_bin)) {
+                           aux_valid = false;
+                           break;
+                        }
+                        off += p_sz;
+                     }
+                     if (off != hdr->aux_size)
+                        aux_valid = false;
+                  }
+               }
+               if (aux_valid) {
                   const uint32_t slc_align = pvr_get_slc_cache_line_size(dev_info);
 
                   pipeline->graphics.stage_mask = hdr->stage_mask;
@@ -8113,14 +9608,21 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                         &pipeline->graphics.tes_cs_pipeline,
                         &pipeline->graphics.gs_cs_pipeline,
                      };
-                     size_t off = sizeof(aux_hdr);
+                     size_t off = aux_sub_off;
                      for (uint32_t p = 0U;
                           result == VK_SUCCESS && p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT;
                           p++) {
                         if (!(aux_hdr.sub_pipe_mask & BITFIELD_BIT(p)))
                            continue;
                         struct pvr_volcanic_cs_cache_header cs_hdr;
-                        memcpy(&cs_hdr, aux_bin + off, sizeof(cs_hdr));
+                        const uint8_t *cs_bin = NULL;
+                        const bool ok = pvr_volcanic_deserialize_cs_cache_entry(
+                           aux_bin + off, aux_hdr.sub_pipe_blob_size[p],
+                           &cs_hdr, &cs_bin);
+                        if (!ok) {
+                           result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+                           break;
+                        }
                         struct pvr_volcanic_pipeline *sub_pipe = vk_object_zalloc(
                            &device->vk, pAllocator, sizeof(*sub_pipe),
                            VK_OBJECT_TYPE_PIPELINE);
@@ -8133,8 +9635,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                            sub_pipe->layout = vk_pipeline_layout_ref(pipeline->layout);
                         pco_get_target_info(dev_info, &sub_pipe->target_info);
                         result = pvr_volcanic_restore_cs_pipeline(
-                           device, sub_pipe, &cs_hdr,
-                           aux_bin + off + sizeof(cs_hdr), pAllocator);
+                           device, sub_pipe, &cs_hdr, cs_bin, pAllocator);
                         if (result != VK_SUCCESS) {
                            PVR_PER_ARCH(DestroyPipeline)(
                               _device, pvr_volcanic_pipeline_to_handle(sub_pipe),
@@ -8156,7 +9657,6 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      has_app_cache && cache_hit, true);
                   pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
                   continue;
-                  }
                }
             }
             vk_pipeline_cache_object_unref(&device->vk, obj);
@@ -8468,8 +9968,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             pipeline->graphics.tes_cs_pipeline,
             pipeline->graphics.gs_cs_pipeline,
          };
-         uint32_t aux_sz = 0U;
+         size_t aux_sz = 0U;
          struct pvr_volcanic_gfx_aux_cache_header aux_hdr = { 0 };
+         struct pvr_volcanic_cs_cache_header sub_hdrs[PVR_VOLCANIC_GFX_AUX_PIPE_COUNT];
          if (has_aux_stages) {
             aux_hdr.magic = PVR_VOLCANIC_GFX_AUX_CACHE_MAGIC;
             aux_hdr.topology = pipeline->graphics.topology;
@@ -8492,8 +9993,11 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                    pipeline->graphics.gs_xfb_stream_dwords,
                    sizeof(aux_hdr.gs_xfb_stream_dwords));
             aux_hdr.gs_xfb_output_count = pipeline->graphics.gs_xfb_output_count;
-            memcpy(aux_hdr.gs_xfb_outputs, pipeline->graphics.gs_xfb_outputs,
-                   sizeof(aux_hdr.gs_xfb_outputs));
+            if (aux_hdr.gs_xfb_output_count <= PVR_XFB_MAX_TOTAL_VARYINGS) {
+               memcpy(aux_hdr.gs_xfb_outputs, pipeline->graphics.gs_xfb_outputs,
+                      aux_hdr.gs_xfb_output_count *
+                         sizeof(struct pvr_volcanic_gs_xfb_output));
+            }
             aux_hdr.is_tess = pipeline->graphics.is_tess;
             aux_hdr.tess_ccw = pipeline->graphics.tess_ccw;
             aux_hdr.tess_point_mode = pipeline->graphics.tess_point_mode;
@@ -8513,8 +10017,13 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             aux_hdr.tess_patch_stride_dw = pipeline->graphics.tess_patch_stride_dw;
             aux_hdr.tess_tes_out_dwords = pipeline->graphics.tess_tes_out_dwords;
             aux_hdr.tess_patch_buf_total_dw = pipeline->graphics.tess_patch_buf_total_dw;
-            aux_sz = (uint32_t)sizeof(aux_hdr);
-            for (uint32_t p = 0U; p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT; p++) {
+            if (!pvr_volcanic_gfx_aux_header_size(&aux_hdr, &aux_sz) ||
+                aux_sz > UINT32_MAX) {
+               aux_sz = 0U;
+            }
+            for (uint32_t p = 0U;
+                 aux_sz > 0U && p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT;
+                 p++) {
                if (!sub_pipes[p])
                   continue;
                if (!sub_pipes[p]->compute.binary_copy ||
@@ -8522,161 +10031,178 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                   aux_sz = 0U;
                   break;
                }
-               const uint32_t p_sz =
-                  (uint32_t)sizeof(struct pvr_volcanic_cs_cache_header) +
-                  sub_pipes[p]->compute.binary_size;
-               aux_hdr.sub_pipe_mask |= BITFIELD_BIT(p);
-               aux_hdr.sub_pipe_blob_size[p] = p_sz;
-               aux_sz += p_sz;
-            }
-            aux_hdr.total_size = aux_sz;
-         }
-         const bool can_serialize_aux = !has_aux_stages || aux_sz > 0U;
-         const size_t total_size =
-            sizeof(struct pvr_volcanic_gfx_cache_header) + vs_sz + fs_sz + aux_sz;
-         uint8_t *blob_buf = can_serialize_aux ? ralloc_size(mem_ctx, total_size) : NULL;
-         if (blob_buf) {
-            struct pvr_volcanic_gfx_cache_header *hdr =
-               (struct pvr_volcanic_gfx_cache_header *)blob_buf;
-            memset(hdr, 0, sizeof(*hdr));
-            hdr->magic = PVR_VOLCANIC_GFX_CACHE_MAGIC;
-            hdr->version = PVR_VOLCANIC_CACHE_VERSION;
-            hdr->stage_mask = pipeline->graphics.stage_mask;
-            hdr->vs_nir_instr_count = pipeline->graphics.vs_nir_instr_count;
-            hdr->fs_nir_instr_count = pipeline->graphics.fs_nir_instr_count;
-            hdr->vs_binary_size = vs_sz;
-            hdr->fs_binary_size = fs_sz;
-            hdr->aux_size = aux_sz;
-
-            if (vs_nir) {
-               hdr->has_xfb = pipeline->graphics.has_xfb;
-               hdr->xfb_buffers_written = pipeline->graphics.xfb_buffers_written;
-               memcpy(hdr->xfb_strides, pipeline->graphics.xfb_strides,
-                      sizeof(hdr->xfb_strides));
-               hdr->vs_xfb_range = pipeline->graphics.vs_xfb_range;
-               for (uint32_t loc = 0U; loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS; loc++) {
-                  hdr->vs_attrib_vi_start[loc] =
-                     vs_data.vs.attribs[VERT_ATTRIB_GENERIC0 + loc].start;
-                  hdr->vs_attrib_vi_dwords[loc] =
-                     vs_data.vs.attribs[VERT_ATTRIB_GENERIC0 + loc].count;
+               pvr_volcanic_fill_cs_cache_header(&sub_hdrs[p], sub_pipes[p]);
+               size_t cs_hdr_sz = 0U;
+               if (!pvr_volcanic_cs_cache_header_size(&sub_hdrs[p], &cs_hdr_sz) ||
+                   !pvr_cache_add_size(&cs_hdr_sz, sub_pipes[p]->compute.binary_size) ||
+                   cs_hdr_sz > UINT32_MAX ||
+                   !pvr_cache_add_size(&aux_sz, cs_hdr_sz) ||
+                   aux_sz > UINT32_MAX) {
+                  aux_sz = 0U;
+                  break;
                }
-               hdr->vs_has_psiz = pipeline->graphics.vs_has_psiz;
-               hdr->vs_has_viewport = pipeline->graphics.vs_has_viewport;
-               hdr->vs_has_layer = pipeline->graphics.vs_has_layer;
-               hdr->vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
-               hdr->vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
-               hdr->vs_point_sampler = pipeline->graphics.vs_point_sampler;
-               hdr->vs_usc_temps = pipeline->graphics.vs_usc_temps;
-               hdr->vs_usc_vtxins = pipeline->graphics.vs_usc_vtxins;
-               hdr->vs_usc_vtxouts = pipeline->graphics.vs_usc_vtxouts;
-               hdr->vs_usc_shareds = pipeline->graphics.vs_usc_shareds;
-               hdr->vs_ubo_sh = pipeline->graphics.vs_ubo_sh;
-               hdr->vs_view_index = pipeline->graphics.vs_view_index;
-               hdr->vs_entry_offset = pipeline->graphics.vs_entry_offset;
-               hdr->vertex_pds_info = pipeline->graphics.vertex_pds_info;
-               hdr->vertex_pds_info.usc_exec_offset = PVR_DEV_ADDR(0U);
-               memcpy(hdr->vs_desc_set_used, pipeline->graphics.vs_desc_set_used,
-                      sizeof(hdr->vs_desc_set_used));
-               memcpy(hdr->vs_desc_set_in_memory,
-                      pipeline->graphics.vs_desc_set_in_memory,
-                      sizeof(hdr->vs_desc_set_in_memory));
-               memcpy(hdr->vs_desc_set_sh_start, pipeline->graphics.vs_desc_set_sh_start,
-                      sizeof(hdr->vs_desc_set_sh_start));
-               memcpy(hdr->vs_desc_set_sh_count, pipeline->graphics.vs_desc_set_sh_count,
-                      sizeof(hdr->vs_desc_set_sh_count));
-               memcpy(hdr->vs_desc_set_dyn_sh_start,
-                      pipeline->graphics.vs_desc_set_dyn_sh_start,
-                      sizeof(hdr->vs_desc_set_dyn_sh_start));
-               memcpy(hdr->vs_desc_set_dyn_sh_count,
-                      pipeline->graphics.vs_desc_set_dyn_sh_count,
-                      sizeof(hdr->vs_desc_set_dyn_sh_count));
-               hdr->vs_push_const_start = pipeline->graphics.vs_push_const_start;
-               hdr->vs_push_const_count = pipeline->graphics.vs_push_const_count;
-               hdr->vs_scratch_size = pipeline->graphics.vs_scratch_size;
-               hdr->vs_scratch_start = pipeline->graphics.vs_scratch_start;
-               hdr->vs_scratch_count = pipeline->graphics.vs_scratch_count;
-               hdr->vs_spill_size = pipeline->graphics.vs_spill_size;
-               hdr->vs_spill_start = pipeline->graphics.vs_spill_start;
-               hdr->vs_spill_count = pipeline->graphics.vs_spill_count;
-               hdr->vs_f32_linear = pipeline->graphics.vs_f32_linear;
-               hdr->vs_f32_npc = pipeline->graphics.vs_f32_npc;
-               hdr->vs_f32_flat = pipeline->graphics.vs_f32_flat;
+               aux_hdr.sub_pipe_mask |= BITFIELD_BIT(p);
+               aux_hdr.sub_pipe_blob_size[p] = (uint32_t)cs_hdr_sz;
             }
+            aux_hdr.total_size = (uint32_t)aux_sz;
+         }
+         struct pvr_volcanic_gfx_cache_header gfx_hdr;
+         memset(&gfx_hdr, 0, sizeof(gfx_hdr));
+         gfx_hdr.magic = PVR_VOLCANIC_GFX_CACHE_MAGIC;
+         gfx_hdr.version = PVR_VOLCANIC_CACHE_VERSION;
+         gfx_hdr.stage_mask = pipeline->graphics.stage_mask;
+         gfx_hdr.vs_nir_instr_count = pipeline->graphics.vs_nir_instr_count;
+         gfx_hdr.fs_nir_instr_count = pipeline->graphics.fs_nir_instr_count;
+         gfx_hdr.vs_binary_size = vs_sz;
+         gfx_hdr.fs_binary_size = fs_sz;
+         gfx_hdr.aux_size = (uint32_t)aux_sz;
 
-            if (fs_nir) {
-               hdr->fs_uses_fbfetch = fs_uses_fbfetch;
-               hdr->fs_fragcoord_vp_start = pipeline->graphics.fs_fragcoord_vp_start;
-               hdr->fs_fragcoord_vp_count = pipeline->graphics.fs_fragcoord_vp_count;
-               hdr->fs_blend_consts_start = pipeline->graphics.fs_blend_consts_start;
-               hdr->fs_blend_consts_count = pipeline->graphics.fs_blend_consts_count;
-               hdr->fs_blend_consts_needed = pipeline->graphics.fs_blend_consts_needed;
-               hdr->fs_point_sampler = pipeline->graphics.fs_point_sampler;
-               hdr->fs_ia_sampler = pipeline->graphics.fs_ia_sampler;
-               hdr->fs_usc_temps = pipeline->graphics.fs_usc_temps;
-               hdr->fs_usc_coeffs = pipeline->graphics.fs_usc_coeffs;
-               hdr->fs_usc_shareds = pipeline->graphics.fs_usc_shareds;
-               hdr->fs_ubo_sh = pipeline->graphics.fs_ubo_sh;
-               hdr->fs_view_index = pipeline->graphics.fs_view_index;
-               hdr->fs_entry_offset = pipeline->graphics.fs_entry_offset;
-               hdr->fs_uses_w = pipeline->graphics.fs_uses_w;
-               hdr->fs_uses_z = pipeline->graphics.fs_uses_z;
-               hdr->generate_prim_id = pipeline->graphics.generate_prim_id;
-               hdr->fs_uses_depth_feedback = pipeline->graphics.fs_uses_depth_feedback;
-               hdr->fs_uses_discard = pipeline->graphics.fs_uses_discard;
-               hdr->fs_writes_memory = pipeline->graphics.fs_writes_memory;
-               hdr->fs_color_write_mask = pipeline->graphics.fs_color_write_mask;
-               hdr->fs_sample_rate = pipeline->graphics.fs_sample_rate;
-               memcpy(hdr->fs_desc_set_used, pipeline->graphics.fs_desc_set_used,
-                      sizeof(hdr->fs_desc_set_used));
-               memcpy(hdr->fs_desc_set_in_memory,
-                      pipeline->graphics.fs_desc_set_in_memory,
-                      sizeof(hdr->fs_desc_set_in_memory));
-               memcpy(hdr->fs_desc_set_sh_start, pipeline->graphics.fs_desc_set_sh_start,
-                      sizeof(hdr->fs_desc_set_sh_start));
-               memcpy(hdr->fs_desc_set_sh_count, pipeline->graphics.fs_desc_set_sh_count,
-                      sizeof(hdr->fs_desc_set_sh_count));
-               memcpy(hdr->fs_desc_set_dyn_sh_start,
-                      pipeline->graphics.fs_desc_set_dyn_sh_start,
-                      sizeof(hdr->fs_desc_set_dyn_sh_start));
-               memcpy(hdr->fs_desc_set_dyn_sh_count,
-                      pipeline->graphics.fs_desc_set_dyn_sh_count,
-                      sizeof(hdr->fs_desc_set_dyn_sh_count));
-               hdr->fs_push_const_start = pipeline->graphics.fs_push_const_start;
-               hdr->fs_push_const_count = pipeline->graphics.fs_push_const_count;
-               hdr->fs_meta_start = pipeline->graphics.fs_meta_start;
-               hdr->fs_meta_count = pipeline->graphics.fs_meta_count;
-               hdr->fs_tile_buffers_start = pipeline->graphics.fs_tile_buffers_start;
-               hdr->fs_tile_buffers_count = pipeline->graphics.fs_tile_buffers_count;
-               hdr->fs_front_face_op_start = pipeline->graphics.fs_front_face_op_start;
-               hdr->fs_front_face_op_count = pipeline->graphics.fs_front_face_op_count;
-               hdr->fs_scratch_size = pipeline->graphics.fs_scratch_size;
-               hdr->fs_scratch_start = pipeline->graphics.fs_scratch_start;
-               hdr->fs_scratch_count = pipeline->graphics.fs_scratch_count;
-               hdr->fs_spill_size = pipeline->graphics.fs_spill_size;
-               hdr->fs_spill_start = pipeline->graphics.fs_spill_start;
-               hdr->fs_spill_count = pipeline->graphics.fs_spill_count;
+         if (vs_nir) {
+            gfx_hdr.has_xfb = pipeline->graphics.has_xfb;
+            gfx_hdr.xfb_buffers_written = pipeline->graphics.xfb_buffers_written;
+            memcpy(gfx_hdr.xfb_strides, pipeline->graphics.xfb_strides,
+                   sizeof(gfx_hdr.xfb_strides));
+            gfx_hdr.vs_xfb_range = pipeline->graphics.vs_xfb_range;
+            for (uint32_t loc = 0U; loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS; loc++) {
+               gfx_hdr.vs_attrib_vi_start[loc] =
+                  vs_data.vs.attribs[VERT_ATTRIB_GENERIC0 + loc].start;
+               gfx_hdr.vs_attrib_vi_dwords[loc] =
+                  vs_data.vs.attribs[VERT_ATTRIB_GENERIC0 + loc].count;
             }
+            gfx_hdr.vs_has_psiz = pipeline->graphics.vs_has_psiz;
+            gfx_hdr.vs_has_viewport = pipeline->graphics.vs_has_viewport;
+            gfx_hdr.vs_has_layer = pipeline->graphics.vs_has_layer;
+            gfx_hdr.vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
+            gfx_hdr.vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
+            gfx_hdr.vs_point_sampler = pipeline->graphics.vs_point_sampler;
+            gfx_hdr.vs_usc_temps = pipeline->graphics.vs_usc_temps;
+            gfx_hdr.vs_usc_vtxins = pipeline->graphics.vs_usc_vtxins;
+            gfx_hdr.vs_usc_vtxouts = pipeline->graphics.vs_usc_vtxouts;
+            gfx_hdr.vs_usc_shareds = pipeline->graphics.vs_usc_shareds;
+            gfx_hdr.vs_ubo_sh = pipeline->graphics.vs_ubo_sh;
+            gfx_hdr.vs_view_index = pipeline->graphics.vs_view_index;
+            gfx_hdr.vs_entry_offset = pipeline->graphics.vs_entry_offset;
+            gfx_hdr.vertex_pds_info = pipeline->graphics.vertex_pds_info;
+            gfx_hdr.vertex_pds_info.usc_exec_offset = PVR_DEV_ADDR(0U);
+            memcpy(gfx_hdr.vs_desc_set_used, pipeline->graphics.vs_desc_set_used,
+                   sizeof(gfx_hdr.vs_desc_set_used));
+            memcpy(gfx_hdr.vs_desc_set_in_memory,
+                   pipeline->graphics.vs_desc_set_in_memory,
+                   sizeof(gfx_hdr.vs_desc_set_in_memory));
+            memcpy(gfx_hdr.vs_desc_set_sh_start, pipeline->graphics.vs_desc_set_sh_start,
+                   sizeof(gfx_hdr.vs_desc_set_sh_start));
+            memcpy(gfx_hdr.vs_desc_set_sh_count, pipeline->graphics.vs_desc_set_sh_count,
+                   sizeof(gfx_hdr.vs_desc_set_sh_count));
+            memcpy(gfx_hdr.vs_desc_set_dyn_sh_start,
+                   pipeline->graphics.vs_desc_set_dyn_sh_start,
+                   sizeof(gfx_hdr.vs_desc_set_dyn_sh_start));
+            memcpy(gfx_hdr.vs_desc_set_dyn_sh_count,
+                   pipeline->graphics.vs_desc_set_dyn_sh_count,
+                   sizeof(gfx_hdr.vs_desc_set_dyn_sh_count));
+            gfx_hdr.vs_push_const_start = pipeline->graphics.vs_push_const_start;
+            gfx_hdr.vs_push_const_count = pipeline->graphics.vs_push_const_count;
+            gfx_hdr.vs_scratch_size = pipeline->graphics.vs_scratch_size;
+            gfx_hdr.vs_scratch_start = pipeline->graphics.vs_scratch_start;
+            gfx_hdr.vs_scratch_count = pipeline->graphics.vs_scratch_count;
+            gfx_hdr.vs_spill_size = pipeline->graphics.vs_spill_size;
+            gfx_hdr.vs_spill_start = pipeline->graphics.vs_spill_start;
+            gfx_hdr.vs_spill_count = pipeline->graphics.vs_spill_count;
+            gfx_hdr.vs_f32_linear = pipeline->graphics.vs_f32_linear;
+            gfx_hdr.vs_f32_npc = pipeline->graphics.vs_f32_npc;
+            gfx_hdr.vs_f32_flat = pipeline->graphics.vs_f32_flat;
+         }
 
-            uint8_t *dst = blob_buf + sizeof(*hdr);
+         if (fs_nir) {
+            gfx_hdr.fs_uses_fbfetch = fs_uses_fbfetch;
+            gfx_hdr.fs_fragcoord_vp_start = pipeline->graphics.fs_fragcoord_vp_start;
+            gfx_hdr.fs_fragcoord_vp_count = pipeline->graphics.fs_fragcoord_vp_count;
+            gfx_hdr.fs_blend_consts_start = pipeline->graphics.fs_blend_consts_start;
+            gfx_hdr.fs_blend_consts_count = pipeline->graphics.fs_blend_consts_count;
+            gfx_hdr.fs_blend_consts_needed = pipeline->graphics.fs_blend_consts_needed;
+            gfx_hdr.fs_point_sampler = pipeline->graphics.fs_point_sampler;
+            gfx_hdr.fs_ia_sampler = pipeline->graphics.fs_ia_sampler;
+            gfx_hdr.fs_usc_temps = pipeline->graphics.fs_usc_temps;
+            gfx_hdr.fs_usc_coeffs = pipeline->graphics.fs_usc_coeffs;
+            gfx_hdr.fs_usc_shareds = pipeline->graphics.fs_usc_shareds;
+            gfx_hdr.fs_ubo_sh = pipeline->graphics.fs_ubo_sh;
+            gfx_hdr.fs_view_index = pipeline->graphics.fs_view_index;
+            gfx_hdr.fs_entry_offset = pipeline->graphics.fs_entry_offset;
+            gfx_hdr.fs_uses_w = pipeline->graphics.fs_uses_w;
+            gfx_hdr.fs_uses_z = pipeline->graphics.fs_uses_z;
+            gfx_hdr.generate_prim_id = pipeline->graphics.generate_prim_id;
+            gfx_hdr.fs_uses_depth_feedback = pipeline->graphics.fs_uses_depth_feedback;
+            gfx_hdr.fs_uses_discard = pipeline->graphics.fs_uses_discard;
+            gfx_hdr.fs_writes_memory = pipeline->graphics.fs_writes_memory;
+            gfx_hdr.fs_color_write_mask = pipeline->graphics.fs_color_write_mask;
+            gfx_hdr.fs_sample_rate = pipeline->graphics.fs_sample_rate;
+            memcpy(gfx_hdr.fs_desc_set_used, pipeline->graphics.fs_desc_set_used,
+                   sizeof(gfx_hdr.fs_desc_set_used));
+            memcpy(gfx_hdr.fs_desc_set_in_memory,
+                   pipeline->graphics.fs_desc_set_in_memory,
+                   sizeof(gfx_hdr.fs_desc_set_in_memory));
+            memcpy(gfx_hdr.fs_desc_set_sh_start, pipeline->graphics.fs_desc_set_sh_start,
+                   sizeof(gfx_hdr.fs_desc_set_sh_start));
+            memcpy(gfx_hdr.fs_desc_set_sh_count, pipeline->graphics.fs_desc_set_sh_count,
+                   sizeof(gfx_hdr.fs_desc_set_sh_count));
+            memcpy(gfx_hdr.fs_desc_set_dyn_sh_start,
+                   pipeline->graphics.fs_desc_set_dyn_sh_start,
+                   sizeof(gfx_hdr.fs_desc_set_dyn_sh_start));
+            memcpy(gfx_hdr.fs_desc_set_dyn_sh_count,
+                   pipeline->graphics.fs_desc_set_dyn_sh_count,
+                   sizeof(gfx_hdr.fs_desc_set_dyn_sh_count));
+            gfx_hdr.fs_push_const_start = pipeline->graphics.fs_push_const_start;
+            gfx_hdr.fs_push_const_count = pipeline->graphics.fs_push_const_count;
+            gfx_hdr.fs_meta_start = pipeline->graphics.fs_meta_start;
+            gfx_hdr.fs_meta_count = pipeline->graphics.fs_meta_count;
+            gfx_hdr.fs_tile_buffers_start = pipeline->graphics.fs_tile_buffers_start;
+            gfx_hdr.fs_tile_buffers_count = pipeline->graphics.fs_tile_buffers_count;
+            gfx_hdr.fs_front_face_op_start = pipeline->graphics.fs_front_face_op_start;
+            gfx_hdr.fs_front_face_op_count = pipeline->graphics.fs_front_face_op_count;
+            gfx_hdr.fs_scratch_size = pipeline->graphics.fs_scratch_size;
+            gfx_hdr.fs_scratch_start = pipeline->graphics.fs_scratch_start;
+            gfx_hdr.fs_scratch_count = pipeline->graphics.fs_scratch_count;
+            gfx_hdr.fs_spill_size = pipeline->graphics.fs_spill_size;
+            gfx_hdr.fs_spill_start = pipeline->graphics.fs_spill_start;
+            gfx_hdr.fs_spill_count = pipeline->graphics.fs_spill_count;
+         }
+
+         size_t gfx_hdr_sz = 0U;
+         size_t total_size = 0U;
+         const bool can_serialize_aux = !has_aux_stages || aux_sz > 0U;
+         const bool sizes_valid =
+            can_serialize_aux &&
+            pvr_volcanic_gfx_cache_header_size(&gfx_hdr, &gfx_hdr_sz) &&
+            (total_size = gfx_hdr_sz, true) &&
+            pvr_cache_add_size(&total_size, vs_sz) &&
+            pvr_cache_add_size(&total_size, fs_sz) &&
+            pvr_cache_add_size(&total_size, aux_sz);
+         uint8_t *blob_buf = sizes_valid ? ralloc_size(mem_ctx, total_size) : NULL;
+         if (blob_buf) {
+            const size_t hdr_written =
+               pvr_volcanic_serialize_gfx_cache_header(blob_buf, &gfx_hdr);
+            assert(hdr_written == gfx_hdr_sz);
+            uint8_t *dst = blob_buf + hdr_written;
             if (vs_sz && pipeline->graphics.vs_binary_copy)
                memcpy(dst, pipeline->graphics.vs_binary_copy, vs_sz);
             if (fs_sz && pipeline->graphics.fs_binary_copy)
                memcpy(dst + vs_sz, pipeline->graphics.fs_binary_copy, fs_sz);
             if (has_aux_stages) {
                uint8_t *aux_dst = dst + vs_sz + fs_sz;
-               memcpy(aux_dst, &aux_hdr, sizeof(aux_hdr));
-               size_t off = sizeof(aux_hdr);
+               size_t off = pvr_volcanic_serialize_gfx_aux_header(aux_dst, &aux_hdr);
                for (uint32_t p = 0U; p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT; p++) {
                   if (!(aux_hdr.sub_pipe_mask & BITFIELD_BIT(p)))
                      continue;
-                  struct pvr_volcanic_cs_cache_header cs_hdr;
-                  pvr_volcanic_fill_cs_cache_header(&cs_hdr, sub_pipes[p]);
-                  memcpy(aux_dst + off, &cs_hdr, sizeof(cs_hdr));
-                  memcpy(aux_dst + off + sizeof(cs_hdr),
+                  const size_t cs_written =
+                     pvr_volcanic_serialize_cs_cache_header(aux_dst + off,
+                                                            &sub_hdrs[p]);
+                  memcpy(aux_dst + off + cs_written,
                          sub_pipes[p]->compute.binary_copy,
                          sub_pipes[p]->compute.binary_size);
+                  assert(cs_written + sub_pipes[p]->compute.binary_size ==
+                         aux_hdr.sub_pipe_blob_size[p]);
                   off += aux_hdr.sub_pipe_blob_size[p];
                }
+               assert(off == aux_sz);
             }
 
             pvr_volcanic_cache_binary(device, cache, cache_key,
