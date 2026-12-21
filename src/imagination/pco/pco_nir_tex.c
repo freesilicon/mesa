@@ -627,13 +627,20 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       smp_elem = nir_imm_int(b, 0);
    }
 
+   unsigned smp_flags =
+      tex->op == nir_texop_tg4 ? PCO_SMP_STATE_FLAG_GATHER : 0U;
+   if (tex->backend_flags & PCO_TEX_BACKEND_FLAG_BARE_SAMPLER)
+      smp_flags |= PCO_SMP_STATE_FLAG_BARE_SAMPLER;
+   if (tex->backend_flags & PCO_TEX_BACKEND_FLAG_COMBINED)
+      smp_flags |= PCO_SMP_STATE_FLAG_COMBINED;
+
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
                              ROGUE_NUM_TEXSTATE_DWORDS,
                              smp_elem,
                              .desc_set = smp_desc_set,
                              .binding = smp_binding,
-                             .flags = tex->op == nir_texop_tg4);
+                             .flags = smp_flags);
 
    params.tex_state = tex_state;
    params.smp_state = smp_state;
@@ -894,7 +901,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       UNREACHABLE("");
    }
 
-   nir_intrinsic_set_access(smp, (enum gl_access_qualifier)tex->backend_flags);
+   nir_intrinsic_set_access(smp,
+                            (enum gl_access_qualifier)(tex->backend_flags &
+                                                       ~PCO_TEX_BACKEND_FLAG_MASK));
 
    if (tex->is_shadow && !params.dref) {
       nir_def *compare_op =

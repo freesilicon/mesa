@@ -40,6 +40,10 @@ struct pvr_descriptor_set_layout_binding {
    /* Volcanic persistent texture_state_heap layout for in-memory sets. */
    uint32_t tex_state_offset; /** Byte offset inside tex_state_bo (~0U if none). */
    uint32_t tex_state_stride; /** Byte stride inside tex_state_bo (0 if unused). */
+
+   /* VK_EXT_mutable_descriptor_type metadata. */
+   uint32_t mutable_types_mask; /** Bitmask of allowed VkDescriptorType (0..10). */
+   uint32_t mutable_slot_offset; /** Base index in pvr_descriptor_set::mutable_types. */
 };
 
 struct pvr_descriptor_set_layout {
@@ -62,10 +66,13 @@ struct pvr_descriptor_set_layout {
    /* Volcanic descriptor indexing metadata. */
    bool has_update_after_bind;
    bool has_variable_descriptor_count;
+   bool has_mutable_descriptor;
    bool in_memory;
    uint32_t variable_binding;
    uint32_t tex_state_size;
    uint32_t fixed_tex_state_size;
+   uint32_t mutable_slot_count;
+   uint32_t fixed_mutable_slot_count;
 };
 
 struct pvr_descriptor_pool {
@@ -107,6 +114,10 @@ struct pvr_descriptor_set {
    uint32_t *storage_pck_info;
    uint32_t storage_pck_info_count;
 
+   /* Active VkDescriptorType + 1 (0 = unset) per mutable descriptor slot. */
+   uint8_t *mutable_types;
+   uint32_t mutable_slot_count;
+
    struct pvr_buffer_descriptor dynamic_buffers[];
 };
 
@@ -138,6 +149,9 @@ vk_to_pvr_descriptor_set_layout(struct vk_descriptor_set_layout *layout)
 {
    return container_of(layout, struct pvr_descriptor_set_layout, vk);
 }
+
+unsigned pvr_descriptor_size(VkDescriptorType type);
+uint32_t pvr_descriptor_tex_state_stride(VkDescriptorType type);
 
 #ifdef PVR_PER_ARCH
 

@@ -80,7 +80,7 @@ binding_has_combined_image_samplers(const VkDescriptorSetLayoutBinding *binding)
    return binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 }
 
-static unsigned pvr_descriptor_size(VkDescriptorType type)
+unsigned pvr_descriptor_size(VkDescriptorType type)
 {
    switch (type) {
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
@@ -112,7 +112,7 @@ static unsigned pvr_descriptor_size(VkDescriptorType type)
    }
 }
 
-static uint32_t pvr_descriptor_tex_state_stride(VkDescriptorType type)
+uint32_t pvr_descriptor_tex_state_stride(VkDescriptorType type)
 {
    switch (type) {
    case VK_DESCRIPTOR_TYPE_SAMPLER:
@@ -132,6 +132,72 @@ static uint32_t pvr_descriptor_tex_state_stride(VkDescriptorType type)
    default:
       return 0U;
    }
+}
+
+static bool pvr_mutable_type_supported(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      return true;
+
+   default:
+      return false;
+   }
+}
+
+static const VkDescriptorType pvr_all_mutable_types[] = {
+   VK_DESCRIPTOR_TYPE_SAMPLER,
+   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+   VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+   VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+   VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+   VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+   VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+   VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+};
+
+static bool pvr_mutable_descriptor_info(
+   const VkMutableDescriptorTypeListEXT *list,
+   uint32_t *stride_out,
+   uint32_t *tex_state_stride_out,
+   uint32_t *mask_out)
+{
+   const VkDescriptorType *types =
+      (list && list->descriptorTypeCount > 0U) ? list->pDescriptorTypes
+                                               : pvr_all_mutable_types;
+   const uint32_t count =
+      (list && list->descriptorTypeCount > 0U) ? list->descriptorTypeCount
+                                               : ARRAY_SIZE(pvr_all_mutable_types);
+   uint32_t stride = 0U;
+   uint32_t tex_state_stride = 0U;
+   uint32_t mask = 0U;
+
+   for (uint32_t i = 0; i < count; i++) {
+      const VkDescriptorType t = types[i];
+      if (!pvr_mutable_type_supported(t))
+         return false;
+      stride = MAX2(stride, pvr_descriptor_size(t));
+      tex_state_stride = MAX2(tex_state_stride,
+                              pvr_descriptor_tex_state_stride(t));
+      mask |= BITFIELD_BIT((uint32_t)t);
+   }
+
+   if (stride_out)
+      *stride_out = stride;
+   if (tex_state_stride_out)
+      *tex_state_stride_out = tex_state_stride;
+   if (mask_out)
+      *mask_out = mask;
+   return true;
 }
 
 VkResult pvr_CreateDescriptorSetLayout(
@@ -213,10 +279,30 @@ VkResult pvr_CreateDescriptorSetLayout(
       struct pvr_descriptor_set_layout_binding *layout_binding =
          &layout_bindings[binding->binding];
 
-      layout_binding->stride = pvr_descriptor_size(binding->descriptorType);
-      layout_binding->tex_state_stride =
-         is_volcanic ? pvr_descriptor_tex_state_stride(binding->descriptorType)
-                     : 0U;
+      if (binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+         if (!is_volcanic) {
+            result = vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+            goto err_free_bindings;
+         }
+         uint32_t stride = 0U, tex_state_stride = 0U, mask = 0U;
+         if (!pvr_mutable_descriptor_info(&sorted->mutable_type_lists[b],
+                                          &stride,
+                                          &tex_state_stride,
+                                          &mask)) {
+            result = vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+            goto err_free_bindings;
+         }
+         layout_binding->stride = stride;
+         layout_binding->tex_state_stride = tex_state_stride;
+         layout_binding->mutable_types_mask = mask;
+         layout_binding->mutable_slot_offset = layout->mutable_slot_count;
+         layout->has_mutable_descriptor = true;
+      } else {
+         layout_binding->stride = pvr_descriptor_size(binding->descriptorType);
+         layout_binding->tex_state_stride =
+            is_volcanic ? pvr_descriptor_tex_state_stride(binding->descriptorType)
+                        : 0U;
+      }
 
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
          layout_binding->offset = ~0;
@@ -236,11 +322,14 @@ VkResult pvr_CreateDescriptorSetLayout(
             layout->has_variable_descriptor_count = true;
             layout->variable_binding = binding->binding;
             layout->fixed_tex_state_size = layout->tex_state_size;
+            layout->fixed_mutable_slot_count = layout->mutable_slot_count;
          }
 
          layout->size += binding->descriptorCount * layout_binding->stride;
          layout->tex_state_size +=
             binding->descriptorCount * layout_binding->tex_state_stride;
+         if (binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+            layout->mutable_slot_count += binding->descriptorCount;
       }
 
       if (bflags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)
@@ -273,7 +362,7 @@ VkResult pvr_CreateDescriptorSetLayout(
       is_volcanic &&
       !(layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) &&
       (layout->has_update_after_bind || layout->has_variable_descriptor_count ||
-       layout->size > 512U);
+       layout->has_mutable_descriptor || layout->size > 512U);
 
    assert(dynamic_buffer_count == dynamic_buffer_idx);
 
@@ -303,10 +392,10 @@ VkResult pvr_CreateDescriptorPool(VkDevice _device,
 
    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
 
-   pool = vk_object_alloc(&device->vk,
-                          pAllocator,
-                          sizeof(*pool),
-                          VK_OBJECT_TYPE_DESCRIPTOR_POOL);
+   pool = vk_object_zalloc(&device->vk,
+                           pAllocator,
+                           sizeof(*pool),
+                           VK_OBJECT_TYPE_DESCRIPTOR_POOL);
    if (!pool)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -316,6 +405,14 @@ VkResult pvr_CreateDescriptorPool(VkDevice _device,
       pool->alloc = device->vk.alloc;
 
    pool->flags = pCreateInfo->flags;
+
+   const VkMutableDescriptorTypeCreateInfoEXT *mutable_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
+   const bool is_volcanic =
+      device->pdevice->dev_info.ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   const bool host_only =
+      (pool->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT) != 0;
 
    list_inithead(&pool->desc_sets);
 
@@ -328,6 +425,30 @@ VkResult pvr_CreateDescriptorPool(VkDevice _device,
          if (vk_descriptor_type_is_dynamic(type))
             continue;
 
+         if (type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+            if (!is_volcanic) {
+               result = vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+               goto err_free_pool;
+            }
+            uint32_t stride = PVR_MAX_DESCRIPTOR_SIZE;
+            if (mutable_info &&
+                i < mutable_info->mutableDescriptorTypeListCount &&
+                mutable_info->pMutableDescriptorTypeLists[i].descriptorTypeCount > 0U) {
+               if (!pvr_mutable_descriptor_info(
+                      &mutable_info->pMutableDescriptorTypeLists[i],
+                      &stride,
+                      NULL,
+                      NULL)) {
+                  result = vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+                  goto err_free_pool;
+               }
+            } else {
+               pvr_mutable_descriptor_info(NULL, &stride, NULL, NULL);
+            }
+            bo_size += (uint64_t)descriptor_count * stride;
+            continue;
+         }
+
          bo_size += (uint64_t)descriptor_count * pvr_descriptor_size(type);
       }
    }
@@ -335,19 +456,31 @@ VkResult pvr_CreateDescriptorPool(VkDevice _device,
    if (bo_size == 0U)
       bo_size = cache_line_size;
 
-   result = pvr_bo_suballoc(&device->suballoc_general,
-                            (uint32_t)MIN2(bo_size, (uint64_t)UINT32_MAX),
-                            cache_line_size,
-                            false,
-                            &pool->pvr_bo);
+   if (host_only) {
+      pool->mapping = vk_alloc(&device->vk.alloc,
+                               (size_t)MIN2(bo_size, (uint64_t)SIZE_MAX),
+                               16U,
+                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!pool->mapping) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto err_free_pool;
+      }
+      util_vma_heap_init(&pool->heap, 0x10000ULL, bo_size);
+   } else {
+      result = pvr_bo_suballoc(&device->suballoc_general,
+                               (uint32_t)MIN2(bo_size, (uint64_t)UINT32_MAX),
+                               cache_line_size,
+                               false,
+                               &pool->pvr_bo);
 
-   if (result != VK_SUCCESS)
-      goto err_free_pool;
+      if (result != VK_SUCCESS)
+         goto err_free_pool;
 
-   pool->mapping = pvr_bo_suballoc_get_map_addr(pool->pvr_bo);
-   assert(pool->mapping);
+      pool->mapping = pvr_bo_suballoc_get_map_addr(pool->pvr_bo);
+      assert(pool->mapping);
 
-   util_vma_heap_init(&pool->heap, pool->pvr_bo->dev_addr.addr, bo_size);
+      util_vma_heap_init(&pool->heap, pool->pvr_bo->dev_addr.addr, bo_size);
+   }
 
    *pDescriptorPool = pvr_descriptor_pool_to_handle(pool);
 
@@ -368,8 +501,8 @@ static VkResult pvr_pool_alloc(struct pvr_descriptor_pool *pool,
    if (!_dev_addr)
       return VK_ERROR_OUT_OF_POOL_MEMORY;
 
-   *mapping =
-      (uint8_t *)pool->mapping + (_dev_addr - pool->pvr_bo->dev_addr.addr);
+   const uint64_t base_addr = pool->pvr_bo ? pool->pvr_bo->dev_addr.addr : 0x10000ULL;
+   *mapping = (uint8_t *)pool->mapping + (_dev_addr - base_addr);
 
    *dev_addr = PVR_DEV_ADDR(_dev_addr);
 
@@ -390,8 +523,11 @@ static void pvr_free_descriptor_set(struct pvr_device *device,
    list_del(&set->link);
    vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
    vk_free(&device->vk.alloc, set->storage_pck_info);
+   vk_free(&device->vk.alloc, set->mutable_types);
    if (set->tex_state_bo)
       pvr_bo_suballoc_free(set->tex_state_bo);
+   else
+      vk_free(&device->vk.alloc, set->tex_state_mapping);
    if (set->size > 0)
       pvr_pool_free(pool, &set->dev_addr, set->size);
    vk_object_free(&device->vk, &pool->alloc, set);
@@ -415,7 +551,10 @@ void pvr_DestroyDescriptorPool(VkDevice _device,
    }
 
    util_vma_heap_finish(&pool->heap);
-   pvr_bo_suballoc_free(pool->pvr_bo);
+   if (pool->pvr_bo)
+      pvr_bo_suballoc_free(pool->pvr_bo);
+   else
+      vk_free(&device->vk.alloc, pool->mapping);
 
    vk_object_free(&device->vk, pAllocator, pool);
 }
@@ -462,8 +601,13 @@ pvr_descriptor_set_create(struct pvr_device *device,
     * reading the pool BO on every cache miss. In-memory layouts (including
     * variable counts and update-after-bind) keep just the pool mapping.
     */
+   const bool host_only =
+      ((pool->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT) != 0) ||
+      ((layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_HOST_ONLY_POOL_BIT_EXT) != 0);
    const size_t host_size =
-      arch == PVR_DEVICE_ARCH_VOLCANIC && !layout->in_memory ? layout->size : 0;
+      arch == PVR_DEVICE_ARCH_VOLCANIC && !layout->in_memory && !host_only
+         ? layout->size
+         : 0;
    VkResult result;
 
    *descriptor_set_out = NULL;
@@ -484,9 +628,14 @@ pvr_descriptor_set_create(struct pvr_device *device,
       set->tex_state_size =
          vb->tex_state_stride ? (vb->tex_state_offset + count * vb->tex_state_stride)
                               : layout->fixed_tex_state_size;
+      set->mutable_slot_count =
+         (vb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+            ? (vb->mutable_slot_offset + count)
+            : layout->fixed_mutable_slot_count;
    } else {
       set->size = layout->size;
       set->tex_state_size = layout->tex_state_size;
+      set->mutable_slot_count = layout->mutable_slot_count;
    }
 
    if (set->size > 0) {
@@ -506,19 +655,43 @@ pvr_descriptor_set_create(struct pvr_device *device,
 
    if (arch == PVR_DEVICE_ARCH_VOLCANIC &&
        !(layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) &&
-       set->tex_state_size > 0U && device->heaps.texture_state_heap) {
-      result = pvr_bo_suballoc(&device->suballoc_texture_state,
-                               MAX2(set->tex_state_size, 64U),
-                               128U,
-                               true,
-                               &set->tex_state_bo);
-      if (result != VK_SUCCESS)
-         goto err_free_pool_mem;
+       set->tex_state_size > 0U &&
+       (host_only || device->heaps.texture_state_heap)) {
+      if (host_only) {
+         set->tex_state_mapping = vk_zalloc(&device->vk.alloc,
+                                            MAX2(set->tex_state_size, 64U),
+                                            16U,
+                                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (!set->tex_state_mapping) {
+            result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+            goto err_free_pool_mem;
+         }
+         set->tex_state_base_idx = 0U;
+      } else {
+         result = pvr_bo_suballoc(&device->suballoc_texture_state,
+                                  MAX2(set->tex_state_size, 64U),
+                                  128U,
+                                  true,
+                                  &set->tex_state_bo);
+         if (result != VK_SUCCESS)
+            goto err_free_pool_mem;
 
-      set->tex_state_mapping = pvr_bo_suballoc_get_map_addr(set->tex_state_bo);
-      set->tex_state_base_idx =
-         (uint32_t)((set->tex_state_bo->dev_addr.addr -
-                     device->heaps.texture_state_heap->base_addr.addr) >> 4);
+         set->tex_state_mapping = pvr_bo_suballoc_get_map_addr(set->tex_state_bo);
+         set->tex_state_base_idx =
+            (uint32_t)((set->tex_state_bo->dev_addr.addr -
+                        device->heaps.texture_state_heap->base_addr.addr) >> 4);
+      }
+   }
+
+   if (set->mutable_slot_count > 0U) {
+      set->mutable_types = vk_zalloc(&device->vk.alloc,
+                                     set->mutable_slot_count,
+                                     1U,
+                                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!set->mutable_types) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto err_free_tex_state;
+      }
    }
 
    vk_descriptor_set_layout_ref(&layout->vk);
@@ -533,6 +706,12 @@ pvr_descriptor_set_create(struct pvr_device *device,
    *descriptor_set_out = set;
 
    return VK_SUCCESS;
+
+err_free_tex_state:
+   if (set->tex_state_bo)
+      pvr_bo_suballoc_free(set->tex_state_bo);
+   else
+      vk_free(&device->vk.alloc, set->tex_state_mapping);
 
 err_free_pool_mem:
    if (set->size > 0)
@@ -626,8 +805,13 @@ void pvr_GetDescriptorSetLayoutSupport(
    const VkDescriptorSetLayoutBindingFlagsCreateInfo *flags_info =
       vk_find_struct_const(pCreateInfo->pNext,
                            DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
+   const VkMutableDescriptorTypeCreateInfoEXT *mutable_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
    const bool is_push =
       (pCreateInfo->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) != 0;
+   const bool is_host_only =
+      (pCreateInfo->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_HOST_ONLY_POOL_BIT_EXT) != 0;
    bool has_uab =
       is_volcanic &&
       (pCreateInfo->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0;
@@ -655,6 +839,18 @@ void pvr_GetDescriptorSetLayoutSupport(
          max_binding = binding->binding;
          max_binding_flags = bflags;
       }
+      if (binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+         if (!is_volcanic || is_push || !mutable_info ||
+             i >= mutable_info->mutableDescriptorTypeListCount) {
+            supported = false;
+         } else if (!pvr_mutable_descriptor_info(
+                       &mutable_info->pMutableDescriptorTypeLists[i],
+                       NULL,
+                       NULL,
+                       NULL)) {
+            supported = false;
+         }
+      }
       if (binding->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
          if (binding->descriptorCount > 256U && !(is_volcanic && has_uab))
             supported = false;
@@ -666,7 +862,9 @@ void pvr_GetDescriptorSetLayoutSupport(
       }
    }
 
-   if (is_push && (has_uab || has_var))
+   if (is_push && (has_uab || has_var || is_host_only))
+      supported = false;
+   if (is_host_only && !is_volcanic)
       supported = false;
 
    const uint32_t max_descriptors =
