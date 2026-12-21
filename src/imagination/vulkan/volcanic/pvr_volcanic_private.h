@@ -1882,6 +1882,9 @@ VkResult pvr_volcanic_get_tess_gen_pipeline(
    struct pvr_device *device,
    uint32_t tess_domain,
    struct pvr_volcanic_pipeline **pipeline_out);
+VkResult pvr_volcanic_get_tess_prefix_pipeline(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline **pipeline_out);
 
 VkResult pvr_volcanic_build_tess_shaders(
    struct pvr_device *device,

@@ -11844,6 +11844,20 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
    pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
 
    if (!grid) {
+      struct pvr_volcanic_pipeline *prefix_pipe = NULL;
+      res = pvr_volcanic_get_tess_prefix_pipeline(cmd->device, &prefix_pipe);
+      if (res != VK_SUCCESS)
+         return res;
+
+      /* Pass 1.5: Deterministic submission-order prefix sum over patch_desc. */
+      pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                         prefix_pipe,
+                                         1U, 1U, 1U,
+                                         false, params_addr.addr);
+      if (cmd->status != VK_SUCCESS)
+         return cmd->status;
+      pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
+
       /* Pass 2: Fixed-function tessellation generator. */
       pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
                                          pipe->graphics.tess_gen_pipeline,
