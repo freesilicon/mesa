@@ -206,6 +206,11 @@ struct pvr_device {
       VkPipeline twiddle_copy_pipe;
       VkPipelineLayout twiddle_subdword_pl;
       VkPipeline twiddle_subdword_pipe;
+      VkPipelineLayout bptc_decode_pl;
+      VkShaderModule bptc_bc7_cs;
+      VkPipeline bptc_bc7_pipe;
+      VkShaderModule bptc_bc6h_cs;
+      VkPipeline bptc_bc6h_pipe;
       VkPipelineLayout d32s8_copy_pl;
       VkPipeline d32s8_copy_pipe;
       VkDescriptorSetLayout fbcdc_i2b_dsl;

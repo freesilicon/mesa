@@ -33,6 +33,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
 #include "pvr_volcanic_blit_spv.h"
+#include "pvr_volcanic_bptc_spv.h"
 #include "pvr_volcanic_diag_telemetry.h"
 #include "pvr_volcanic_private.h"
 #include "util/bitset.h"
@@ -1906,6 +1907,24 @@ void pvr_volcanic_finish_gpu_xfer(struct pvr_device *device, bool unquiesced)
       vk_common_DestroyPipelineLayout(dev_h, device->volcanic.twiddle_subdword_pl, NULL);
       device->volcanic.twiddle_subdword_pl = VK_NULL_HANDLE;
    }
+   pvr_volcanic_destroy_internal_pipeline(
+      device, device->volcanic.bptc_bc7_pipe, unquiesced);
+   device->volcanic.bptc_bc7_pipe = VK_NULL_HANDLE;
+   if (device->volcanic.bptc_bc7_cs != VK_NULL_HANDLE) {
+      vk_common_DestroyShaderModule(dev_h, device->volcanic.bptc_bc7_cs, NULL);
+      device->volcanic.bptc_bc7_cs = VK_NULL_HANDLE;
+   }
+   pvr_volcanic_destroy_internal_pipeline(
+      device, device->volcanic.bptc_bc6h_pipe, unquiesced);
+   device->volcanic.bptc_bc6h_pipe = VK_NULL_HANDLE;
+   if (device->volcanic.bptc_bc6h_cs != VK_NULL_HANDLE) {
+      vk_common_DestroyShaderModule(dev_h, device->volcanic.bptc_bc6h_cs, NULL);
+      device->volcanic.bptc_bc6h_cs = VK_NULL_HANDLE;
+   }
+   if (device->volcanic.bptc_decode_pl != VK_NULL_HANDLE) {
+      vk_common_DestroyPipelineLayout(dev_h, device->volcanic.bptc_decode_pl, NULL);
+      device->volcanic.bptc_decode_pl = VK_NULL_HANDLE;
+   }
 
    pvr_volcanic_destroy_internal_pipeline(
       device, device->volcanic.d32s8_copy_pipe, unquiesced);
@@ -3262,6 +3281,244 @@ static bool pvr_volcanic_dispatch_subdword_twiddle_copy(
       cmd_buffer,
       device->volcanic.twiddle_subdword_pipe,
       device->volcanic.twiddle_subdword_pl,
+      &pc,
+      sizeof(pc),
+      gx,
+      gy,
+      layers);
+   return true;
+}
+
+struct pvr_volcanic_bptc_decode_constants {
+   uint32_t src_va[2];
+   uint32_t dst_va[2];
+   uint32_t src_row_pitch;
+   uint32_t src_layer_pitch;
+   uint32_t dst_layer_pitch;
+   uint32_t blocks_w;
+   uint32_t blocks_h;
+   uint32_t dst_bx0;
+   uint32_t dst_by0;
+   uint32_t tw_bw;
+   uint32_t tw_bh;
+   uint32_t flags;
+};
+
+static bool pvr_volcanic_ensure_bptc_decode(struct pvr_device *device,
+                                            bool is_bc6h)
+{
+   VkPipeline *pipe = is_bc6h ? &device->volcanic.bptc_bc6h_pipe
+                              : &device->volcanic.bptc_bc7_pipe;
+   VkShaderModule *sm = is_bc6h ? &device->volcanic.bptc_bc6h_cs
+                                : &device->volcanic.bptc_bc7_cs;
+   simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
+   if (*pipe != VK_NULL_HANDLE) {
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return true;
+   }
+
+   VkDevice dev_h = pvr_device_to_handle(device);
+   const VkPushConstantRange pc_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .offset = 0U,
+      .size = sizeof(struct pvr_volcanic_bptc_decode_constants),
+   };
+   const VkPipelineLayoutCreateInfo pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1U,
+      .pPushConstantRanges = &pc_range,
+   };
+   if (device->volcanic.bptc_decode_pl == VK_NULL_HANDLE &&
+       vk_common_CreatePipelineLayout(
+          dev_h, &pl_ci, NULL, &device->volcanic.bptc_decode_pl) != VK_SUCCESS) {
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return false;
+   }
+
+   const uint32_t *spv = is_bc6h ? pvr_volcanic_bptc_bc6h_cs_spv
+                                 : pvr_volcanic_bptc_bc7_cs_spv;
+   const size_t spv_bytes = is_bc6h ? sizeof(pvr_volcanic_bptc_bc6h_cs_spv)
+                                    : sizeof(pvr_volcanic_bptc_bc7_cs_spv);
+   const VkShaderModuleCreateInfo smci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = spv_bytes,
+      .pCode = spv,
+   };
+   if (*sm == VK_NULL_HANDLE &&
+       vk_common_CreateShaderModule(dev_h, &smci, NULL, sm) != VK_SUCCESS) {
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return false;
+   }
+
+   const VkComputePipelineCreateInfo cpci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = *sm,
+         .pName = "main",
+      },
+      .layout = device->volcanic.bptc_decode_pl,
+   };
+   VkResult res = PVR_PER_ARCH(CreateComputePipelines)(
+      dev_h, VK_NULL_HANDLE, 1U, &cpci, NULL, pipe);
+   simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+   return res == VK_SUCCESS;
+}
+
+bool pvr_volcanic_try_gpu_bptc_b2i(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_buffer *buf,
+   struct pvr_image *img,
+   const VkBufferImageCopy2 *r)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   if (device->volcanic.cpu_transfer ||
+       device->pdevice->dev_info.ident.arch != PVR_DEVICE_ARCH_VOLCANIC ||
+       !buf || !img || !buf->vma || !buf->vma->bo ||
+       !img->has_bptc_shadow || !img->bptc_shadow_bo ||
+       !img->bptc_shadow_bo->vma || !img->bptc_shadow_bo->vma->bo ||
+       buf->vma->bo_offset > buf->vma->bo->size ||
+       buf->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
+       img->bptc_shadow_bo->vma->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
+       img->bptc_shadow_memlayout != PVR_MEMLAYOUT_TWIDDLED ||
+       img->vk.image_type != VK_IMAGE_TYPE_2D ||
+       img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       (img->vk.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0U ||
+       (img->vk.create_flags &
+        (VK_IMAGE_CREATE_ALIAS_BIT |
+         VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) != 0U ||
+       r->imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       r->imageOffset.z != 0 || r->imageExtent.depth != 1U)
+      return false;
+
+   const VkFormat fmt = img->vk.format;
+   bool is_bc6h = false;
+   bool is_signed = false;
+   if (fmt == VK_FORMAT_BC7_UNORM_BLOCK || fmt == VK_FORMAT_BC7_SRGB_BLOCK) {
+      is_bc6h = false;
+   } else if (fmt == VK_FORMAT_BC6H_UFLOAT_BLOCK) {
+      is_bc6h = true;
+      is_signed = false;
+   } else if (fmt == VK_FORMAT_BC6H_SFLOAT_BLOCK) {
+      is_bc6h = true;
+      is_signed = true;
+   } else {
+      return false;
+   }
+
+   const VkImageSubresourceLayers *sub = &r->imageSubresource;
+   if (sub->mipLevel >= img->vk.mip_levels ||
+       sub->mipLevel >= ARRAY_SIZE(img->bptc_shadow_plane.mip_levels))
+      return false;
+
+   const uint32_t layers =
+      bounded_count(sub->baseArrayLayer, sub->layerCount, img->vk.array_layers);
+   if (layers == 0U || layers > 65535U)
+      return false;
+
+   /* Require block-aligned, full 4x4 block regions; fail closed otherwise. */
+   if (r->imageOffset.x < 0 || r->imageOffset.y < 0 ||
+       (r->imageOffset.x & 3) != 0 || (r->imageOffset.y & 3) != 0 ||
+       r->imageExtent.width < 4U || r->imageExtent.height < 4U ||
+       (r->imageExtent.width & 3U) != 0U || (r->imageExtent.height & 3U) != 0U ||
+       (r->bufferRowLength != 0U && (r->bufferRowLength & 3U) != 0U) ||
+       (r->bufferImageHeight != 0U && (r->bufferImageHeight & 3U) != 0U))
+      return false;
+
+   const VkExtent3D mip_ext = vk_image_mip_level_extent(&img->vk, sub->mipLevel);
+   const uint32_t ox = (uint32_t)r->imageOffset.x / 4U;
+   const uint32_t oy = (uint32_t)r->imageOffset.y / 4U;
+   const uint32_t bw = r->imageExtent.width / 4U;
+   const uint32_t bh = r->imageExtent.height / 4U;
+   if (bw == 0U || bh == 0U ||
+       (uint64_t)bw * bh < 64ULL ||
+       (uint64_t)ox + bw > mip_ext.width / 4U ||
+       (uint64_t)oy + bh > mip_ext.height / 4U)
+      return false;
+
+   const uint32_t row_blks =
+      r->bufferRowLength ? (r->bufferRowLength / 4U) : bw;
+   const uint32_t img_h_blks =
+      r->bufferImageHeight ? (r->bufferImageHeight / 4U) : bh;
+   if (row_blks < bw || img_h_blks < bh)
+      return false;
+
+   const uint64_t src_row_pitch = (uint64_t)row_blks * 16ULL;
+   const uint64_t src_layer_pitch = src_row_pitch * img_h_blks;
+   const uint64_t last_layer =
+      (uint64_t)(bh - 1U) * src_row_pitch + (uint64_t)bw * 16ULL;
+   const uint64_t buf_size =
+      MIN2(buf->vma->bo->size - buf->vma->bo_offset, buf->vk.size);
+   if (src_row_pitch > UINT32_MAX || src_layer_pitch > UINT32_MAX ||
+       r->bufferOffset > buf_size || last_layer > buf_size - r->bufferOffset ||
+       (layers > 1U &&
+        (!src_layer_pitch ||
+         layers - 1U > (buf_size - r->bufferOffset - last_layer) / src_layer_pitch ||
+         (uint64_t)(layers - 1U) * src_layer_pitch + last_layer > UINT32_MAX)) ||
+       (layers == 1U && last_layer > UINT32_MAX))
+      return false;
+
+   VkSubresourceLayout layout = { 0 };
+   pvr_get_plane_subresource_layout(&img->bptc_shadow_plane,
+                                    sub->mipLevel,
+                                    sub->baseArrayLayer,
+                                    &layout);
+   const uint64_t shadow_size = img->bptc_shadow_plane.size;
+   const uint32_t tw_w = MAX2(util_next_power_of_two(mip_ext.width), 1U);
+   const uint32_t tw_h = MAX2(util_next_power_of_two(mip_ext.height), 1U);
+   if (tw_w < 4U || tw_h < 4U || (tw_w & 3U) != 0U || (tw_h & 3U) != 0U)
+      return false;
+
+   const uint32_t tw_bw = tw_w / 4U;
+   const uint32_t tw_bh = tw_h / 4U;
+   const uint64_t tile_bytes = is_bc6h ? 128ULL : 64ULL;
+   if (tw_bw > 32768U || tw_bh > 32768U ||
+       (uint64_t)tw_bw * tw_bh > layout.size / tile_bytes ||
+       (uint64_t)tw_bw * tw_bh > UINT32_MAX / tile_bytes ||
+       layout.offset > shadow_size ||
+       layout.size > shadow_size - layout.offset ||
+       (layers > 1U &&
+        (!layout.arrayPitch || layout.size > layout.arrayPitch ||
+         (layout.arrayPitch & 15ULL) != 0ULL ||
+         layers - 1U > (shadow_size - layout.offset - layout.size) / layout.arrayPitch ||
+         (uint64_t)(layers - 1U) * layout.arrayPitch +
+            (uint64_t)tw_bw * tw_bh * tile_bytes > UINT32_MAX)))
+      return false;
+
+   const uint64_t src_va = buf->dev_addr.addr + r->bufferOffset;
+   const uint64_t dst_va = img->bptc_shadow_bo->vma->dev_addr.addr + layout.offset;
+   if (((src_va | dst_va) & 15ULL) != 0ULL ||
+       buf->vma->bo == img->bptc_shadow_bo->bo)
+      return false;
+
+   const uint32_t gx = DIV_ROUND_UP(bw, 8U);
+   const uint32_t gy = DIV_ROUND_UP(bh, 8U);
+   if (gx == 0U || gy == 0U || gx > 65535U || gy > 65535U)
+      return false;
+
+   if (!pvr_volcanic_ensure_bptc_decode(device, is_bc6h))
+      return false;
+
+   const struct pvr_volcanic_bptc_decode_constants pc = {
+      .src_va = { (uint32_t)src_va, (uint32_t)(src_va >> 32) },
+      .dst_va = { (uint32_t)dst_va, (uint32_t)(dst_va >> 32) },
+      .src_row_pitch = (uint32_t)src_row_pitch,
+      .src_layer_pitch = layers > 1U ? (uint32_t)src_layer_pitch : 0U,
+      .dst_layer_pitch = layers > 1U ? (uint32_t)layout.arrayPitch : 0U,
+      .blocks_w = bw,
+      .blocks_h = bh,
+      .dst_bx0 = ox,
+      .dst_by0 = oy,
+      .tw_bw = tw_bw,
+      .tw_bh = tw_bh,
+      .flags = is_signed ? 1U : 0U,
+   };
+
+   pvr_volcanic_dispatch_internal_compute(
+      cmd_buffer,
+      is_bc6h ? device->volcanic.bptc_bc6h_pipe : device->volcanic.bptc_bc7_pipe,
+      device->volcanic.bptc_decode_pl,
       &pc,
       sizeof(pc),
       gx,

@@ -1,0 +1,577 @@
+/*
+ * Copyright © 2026 Freesilicon Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Clean-room GPU compute decoder for BC6H (UFLOAT/SFLOAT) blocks into 2D
+ * Morton-twiddled RGBA16F shadow tiles (X-first quad order).
+ * Pure integer GLSL 450, zero subgroup ops, physical storage buffer VAs.
+ */
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer SrcUvec4 {
+   uvec4 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer DstTile8 {
+   uvec4 p[8];
+};
+
+layout(push_constant) uniform PC {
+   uvec2 src_va;
+   uvec2 dst_va;
+   uint src_row_pitch;
+   uint src_layer_pitch;
+   uint dst_layer_pitch;
+   uint blocks_w;
+   uint blocks_h;
+   uint dst_bx0;
+   uint dst_by0;
+   uint tw_bw;
+   uint tw_bh;
+   uint flags; /* bit 0: is_signed (SFLOAT) */
+} pc;
+
+const uint kPart2[64] = uint[64](
+   0x50505050u, 0x40404040u, 0x54545454u, 0x54505040u,
+   0x50404000u, 0x55545450u, 0x55545040u, 0x54504000u,
+   0x50400000u, 0x55555450u, 0x55544000u, 0x54400000u,
+   0x55555440u, 0x55550000u, 0x55555500u, 0x55000000u,
+   0x55150100u, 0x00004054u, 0x15010000u, 0x00405054u,
+   0x00004050u, 0x15050100u, 0x05010000u, 0x40505054u,
+   0x00404050u, 0x05010100u, 0x14141414u, 0x05141450u,
+   0x01155440u, 0x00555500u, 0x15014054u, 0x05414150u,
+   0x44444444u, 0x55005500u, 0x11441144u, 0x05055050u,
+   0x05500550u, 0x11114444u, 0x41144114u, 0x44111144u,
+   0x15055054u, 0x01055040u, 0x05041050u, 0x05455150u,
+   0x14414114u, 0x50050550u, 0x41411414u, 0x00141400u,
+   0x00041504u, 0x00105410u, 0x10541000u, 0x04150400u,
+   0x50410514u, 0x41051450u, 0x05415014u, 0x14054150u,
+   0x41050514u, 0x41505014u, 0x40011554u, 0x54150140u,
+   0x50505500u, 0x00555050u, 0x15151010u, 0x54540404u
+);
+
+uvec2 va_add(uvec2 base, uint off) {
+   uint lo = base.x + off;
+   return uvec2(lo, base.y + ((lo < base.x) ? 1u : 0u));
+}
+
+uint get_anchor2(uint p) {
+   const uint t[8] = uint[8](
+      0xffffffffu, 0xffffffffu, 0xf882282fu, 0x22882282u,
+      0xff8286ffu, 0x6ff22282u, 0x22ff8626u, 0xf22fffffu
+   );
+   return (t[p >> 3u] >> ((p & 7u) * 4u)) & 0xfu;
+}
+
+uint extract_bits(uvec4 blk, uint offset, uint n_bits) {
+   if (n_bits == 0u) return 0u;
+   uint w = offset >> 5u;
+   uint b = offset & 31u;
+   uint lo = (w == 0u) ? blk.x : ((w == 1u) ? blk.y : ((w == 2u) ? blk.z : blk.w));
+   uint res = lo >> b;
+   if (b + n_bits > 32u) {
+      uint hi = (w == 0u) ? blk.y : ((w == 1u) ? blk.z : ((w == 2u) ? blk.w : 0u));
+      res |= hi << (32u - b);
+   }
+   return res & ((1u << n_bits) - 1u);
+}
+
+int sign_extend(uint v, uint bits) {
+   uint shift = 32u - bits;
+   return (int(v) << int(shift)) >> int(shift);
+}
+
+uint rev2(uint v) {
+   return ((v & 1u) << 1u) | ((v >> 1u) & 1u);
+}
+
+uint rev6(uint v) {
+   return ((v & 0x01u) << 5u) | ((v & 0x02u) << 3u) | ((v & 0x04u) << 1u) |
+          ((v & 0x08u) >> 1u) | ((v & 0x10u) >> 3u) | ((v & 0x20u) >> 5u);
+}
+
+int unsigned_unquantize(uint value, uint n_bits) {
+   if (n_bits >= 15u) return int(value);
+   if (value == 0u) return 0;
+   if (value == ((1u << n_bits) - 1u)) return 0xffff;
+   return int(((value << 15u) + 0x4000u) >> (n_bits - 1u));
+}
+
+int signed_unquantize(int value, uint n_bits) {
+   if (n_bits >= 16u) return value;
+   if (value == 0) return 0;
+   bool neg = value < 0;
+   if (neg) value = -value;
+   if (value >= ((1 << int(n_bits - 1u)) - 1))
+      value = 0x7fff;
+   else
+      value = ((value << 15) + 0x4000) >> int(n_bits - 1u);
+   return neg ? -value : value;
+}
+
+uint finish_unsigned_unquantize(int value) {
+   return uint((value * 31) >> 6);
+}
+
+uint finish_signed_unquantize(int value) {
+   if (value < 0)
+      return uint((-value * 31) >> 5) | 0x8000u;
+   return uint((value * 31) >> 5);
+}
+
+int weight_lookup(uint idx, uint idx_bits) {
+   if (idx_bits == 3u) {
+      return int((idx < 4u)
+         ? ((0x1b120900u >> (idx * 8u)) & 0xffu)
+         : ((0x40372e25u >> ((idx - 4u) * 8u)) & 0xffu));
+   }
+   if (idx < 4u)  return int((0x0d090400u >> (idx * 8u)) & 0xffu);
+   if (idx < 8u)  return int((0x1e1a1511u >> ((idx - 4u) * 8u)) & 0xffu);
+   if (idx < 12u) return int((0x2f2b2622u >> ((idx - 8u) * 8u)) & 0xffu);
+   return int((0x403c3733u >> ((idx - 12u) * 8u)) & 0xffu);
+}
+
+uint morton_spread16(uint v) {
+   v &= 0xffffu;
+   v = (v | (v << 8u)) & 0x00ff00ffu;
+   v = (v | (v << 4u)) & 0x0f0f0f0fu;
+   v = (v | (v << 2u)) & 0x33333333u;
+   v = (v | (v << 1u)) & 0x55555555u;
+   return v;
+}
+
+uint morton2d_idx(uint x, uint y, uint tw_w, uint tw_h) {
+   uint min_dim = min(tw_w, tw_h);
+   uint min_bits = uint(findLSB(min_dim));
+   uint sq_mask = min_dim - 1u;
+   uint low = morton_spread16(x & sq_mask) | (morton_spread16(y & sq_mask) << 1u);
+   uint hi = (x >> min_bits) | (y >> min_bits);
+   return low | (hi << (min_bits << 1u));
+}
+
+uvec2 pack_rgb16f(int r, int g, int b, bool is_signed) {
+   uint hr = is_signed ? finish_signed_unquantize(r) : finish_unsigned_unquantize(r);
+   uint hg = is_signed ? finish_signed_unquantize(g) : finish_unsigned_unquantize(g);
+   uint hb = is_signed ? finish_signed_unquantize(b) : finish_unsigned_unquantize(b);
+   return uvec2(hr | (hg << 16u), hb | 0x3c000000u);
+}
+
+void main() {
+   uint bx = gl_GlobalInvocationID.x;
+   uint by = gl_GlobalInvocationID.y;
+   uint layer = gl_GlobalInvocationID.z;
+   if (bx >= pc.blocks_w || by >= pc.blocks_h)
+      return;
+
+   uint src_off = layer * pc.src_layer_pitch + by * pc.src_row_pitch + bx * 16u;
+   uvec4 blk = SrcUvec4(va_add(pc.src_va, src_off)).v;
+
+   uint tile_idx = morton2d_idx(pc.dst_bx0 + bx, pc.dst_by0 + by, pc.tw_bw, pc.tw_bh);
+   DstTile8 dst = DstTile8(va_add(pc.dst_va, layer * pc.dst_layer_pitch + tile_idx * 128u));
+   bool is_signed = (pc.flags & 1u) != 0u;
+
+   uint b0 = blk.x & 0xffu;
+   uint mode_num;
+   uint bit_off;
+   if ((b0 & 0x2u) != 0u) {
+      mode_num = (((b0 >> 1u) & 0xeu) | (b0 & 1u)) + 2u;
+      bit_off = 5u;
+   } else {
+      mode_num = b0 & 3u;
+      bit_off = 2u;
+   }
+
+   if (mode_num == 11u || mode_num == 13u || mode_num == 15u || mode_num == 17u) {
+      uvec4 z = uvec4(0u, 0x3c000000u, 0u, 0x3c000000u);
+      for (uint i = 0u; i < 8u; i++)
+         dst.p[i] = z;
+      return;
+   }
+
+   uint e0r=0u,e0g=0u,e0b=0u, e1r=0u,e1g=0u,e1b=0u;
+   uint e2r=0u,e2g=0u,e2b=0u, e3r=0u,e3g=0u,e3b=0u;
+   bool transformed = true;
+   bool has_part = false;
+   uint ep_bits = 10u;
+   uint idx_bits = 3u;
+   uint dr = 0u, dg = 0u, db = 0u;
+
+   switch (mode_num) {
+   case 0u:
+      has_part = true; ep_bits = 10u; idx_bits = 3u; dr = 5u; dg = 5u; db = 5u;
+      e2g |= extract_bits(blk, 2u, 1u) << 4u;
+      e2b |= extract_bits(blk, 3u, 1u) << 4u;
+      e3b |= extract_bits(blk, 4u, 1u) << 4u;
+      e0r  = extract_bits(blk, 5u, 10u);
+      e0g  = extract_bits(blk, 15u, 10u);
+      e0b  = extract_bits(blk, 25u, 10u);
+      e1r  = extract_bits(blk, 35u, 5u);
+      e3g |= extract_bits(blk, 40u, 1u) << 4u;
+      e2g |= extract_bits(blk, 41u, 4u);
+      e1g  = extract_bits(blk, 45u, 5u);
+      e3b |= extract_bits(blk, 50u, 1u);
+      e3g |= extract_bits(blk, 51u, 4u);
+      e1b  = extract_bits(blk, 55u, 5u);
+      e3b |= extract_bits(blk, 60u, 1u) << 1u;
+      e2b |= extract_bits(blk, 61u, 4u);
+      e2r  = extract_bits(blk, 65u, 5u);
+      e3b |= extract_bits(blk, 70u, 1u) << 2u;
+      e3r  = extract_bits(blk, 71u, 5u);
+      e3b |= extract_bits(blk, 76u, 1u) << 3u;
+      bit_off = 77u;
+      break;
+   case 1u:
+      has_part = true; ep_bits = 7u; idx_bits = 3u; dr = 6u; dg = 6u; db = 6u;
+      e2g |= extract_bits(blk, 2u, 1u) << 5u;
+      e3g |= extract_bits(blk, 3u, 1u) << 4u;
+      e3g |= extract_bits(blk, 4u, 1u) << 5u;
+      e0r  = extract_bits(blk, 5u, 7u);
+      e3b |= extract_bits(blk, 12u, 1u);
+      e3b |= extract_bits(blk, 13u, 1u) << 1u;
+      e2b |= extract_bits(blk, 14u, 1u) << 4u;
+      e0g  = extract_bits(blk, 15u, 7u);
+      e2b |= extract_bits(blk, 22u, 1u) << 5u;
+      e3b |= extract_bits(blk, 23u, 1u) << 2u;
+      e2g |= extract_bits(blk, 24u, 1u) << 4u;
+      e0b  = extract_bits(blk, 25u, 7u);
+      e3b |= extract_bits(blk, 32u, 1u) << 3u;
+      e3b |= extract_bits(blk, 33u, 1u) << 5u;
+      e3b |= extract_bits(blk, 34u, 1u) << 4u;
+      e1r  = extract_bits(blk, 35u, 6u);
+      e2g |= extract_bits(blk, 41u, 4u);
+      e1g  = extract_bits(blk, 45u, 6u);
+      e3g |= extract_bits(blk, 51u, 4u);
+      e1b  = extract_bits(blk, 55u, 6u);
+      e2b |= extract_bits(blk, 61u, 4u);
+      e2r  = extract_bits(blk, 65u, 6u);
+      e3r  = extract_bits(blk, 71u, 6u);
+      bit_off = 77u;
+      break;
+   case 2u:
+      has_part = true; ep_bits = 11u; idx_bits = 3u; dr = 5u; dg = 4u; db = 4u;
+      e0r  = extract_bits(blk, 5u, 10u);
+      e0g  = extract_bits(blk, 15u, 10u);
+      e0b  = extract_bits(blk, 25u, 10u);
+      e1r  = extract_bits(blk, 35u, 5u);
+      e0r |= extract_bits(blk, 40u, 1u) << 10u;
+      e2g |= extract_bits(blk, 41u, 4u);
+      e1g  = extract_bits(blk, 45u, 4u);
+      e0g |= extract_bits(blk, 49u, 1u) << 10u;
+      e3b |= extract_bits(blk, 50u, 1u);
+      e3g |= extract_bits(blk, 51u, 4u);
+      e1b  = extract_bits(blk, 55u, 4u);
+      e0b |= extract_bits(blk, 59u, 1u) << 10u;
+      e3b |= extract_bits(blk, 60u, 1u) << 1u;
+      e2b |= extract_bits(blk, 61u, 4u);
+      e2r  = extract_bits(blk, 65u, 5u);
+      e3b |= extract_bits(blk, 70u, 1u) << 2u;
+      e3r  = extract_bits(blk, 71u, 5u);
+      e3b |= extract_bits(blk, 76u, 1u) << 3u;
+      bit_off = 77u;
+      break;
+   case 3u:
+      transformed = false; has_part = false; ep_bits = 10u; idx_bits = 4u;
+      e0r = extract_bits(blk, 5u, 10u);
+      e0g = extract_bits(blk, 15u, 10u);
+      e0b = extract_bits(blk, 25u, 10u);
+      e1r = extract_bits(blk, 35u, 10u);
+      e1g = extract_bits(blk, 45u, 10u);
+      e1b = extract_bits(blk, 55u, 10u);
+      bit_off = 65u;
+      break;
+   case 4u:
+      has_part = true; ep_bits = 11u; idx_bits = 3u; dr = 4u; dg = 5u; db = 4u;
+      e0r  = extract_bits(blk, 5u, 10u);
+      e0g  = extract_bits(blk, 15u, 10u);
+      e0b  = extract_bits(blk, 25u, 10u);
+      e1r  = extract_bits(blk, 35u, 4u);
+      e0r |= extract_bits(blk, 39u, 1u) << 10u;
+      e3g |= extract_bits(blk, 40u, 1u) << 4u;
+      e2g |= extract_bits(blk, 41u, 4u);
+      e1g  = extract_bits(blk, 45u, 5u);
+      e0g |= extract_bits(blk, 50u, 1u) << 10u;
+      e3g |= extract_bits(blk, 51u, 4u);
+      e1b  = extract_bits(blk, 55u, 4u);
+      e0b |= extract_bits(blk, 59u, 1u) << 10u;
+      e3b |= extract_bits(blk, 60u, 1u) << 1u;
+      e2b |= extract_bits(blk, 61u, 4u);
+      e2r  = extract_bits(blk, 65u, 4u);
+      e3b |= extract_bits(blk, 69u, 1u);
+      e3b |= extract_bits(blk, 70u, 1u) << 2u;
+      e3r  = extract_bits(blk, 71u, 4u);
+      e2g |= extract_bits(blk, 75u, 1u) << 4u;
+      e3b |= extract_bits(blk, 76u, 1u) << 3u;
+      bit_off = 77u;
+      break;
+   case 5u:
+      has_part = false; ep_bits = 11u; idx_bits = 4u; dr = 9u; dg = 9u; db = 9u;
+      e0r  = extract_bits(blk, 5u, 10u);
+      e0g  = extract_bits(blk, 15u, 10u);
+      e0b  = extract_bits(blk, 25u, 10u);
+      e1r  = extract_bits(blk, 35u, 9u);
+      e0r |= extract_bits(blk, 44u, 1u) << 10u;
+      e1g  = extract_bits(blk, 45u, 9u);
+      e0g |= extract_bits(blk, 54u, 1u) << 10u;
+      e1b  = extract_bits(blk, 55u, 9u);
+      e0b |= extract_bits(blk, 64u, 1u) << 10u;
+      bit_off = 65u;
+      break;
+   case 6u:
+      has_part = true; ep_bits = 11u; idx_bits = 3u; dr = 4u; dg = 4u; db = 5u;
+      e0r  = extract_bits(blk, 5u, 10u);
+      e0g  = extract_bits(blk, 15u, 10u);
+      e0b  = extract_bits(blk, 25u, 10u);
+      e1r  = extract_bits(blk, 35u, 4u);
+      e0r |= extract_bits(blk, 39u, 1u) << 10u;
+      e2b |= extract_bits(blk, 40u, 1u) << 4u;
+      e2g |= extract_bits(blk, 41u, 4u);
+      e1g  = extract_bits(blk, 45u, 4u);
+      e0g |= extract_bits(blk, 49u, 1u) << 10u;
+      e3b |= extract_bits(blk, 50u, 1u);
+      e3g |= extract_bits(blk, 51u, 4u);
+      e1b  = extract_bits(blk, 55u, 5u);
+      e0b |= extract_bits(blk, 60u, 1u) << 10u;
+      e2b |= extract_bits(blk, 61u, 4u);
+      e2r  = extract_bits(blk, 65u, 4u);
+      e3b |= extract_bits(blk, 69u, 1u) << 1u;
+      e3b |= extract_bits(blk, 70u, 1u) << 2u;
+      e3r  = extract_bits(blk, 71u, 4u);
+      e3b |= extract_bits(blk, 75u, 1u) << 4u;
+      e3b |= extract_bits(blk, 76u, 1u) << 3u;
+      bit_off = 77u;
+      break;
+   case 7u:
+      has_part = false; ep_bits = 12u; idx_bits = 4u; dr = 8u; dg = 8u; db = 8u;
+      e0r  = extract_bits(blk, 5u, 10u);
+      e0g  = extract_bits(blk, 15u, 10u);
+      e0b  = extract_bits(blk, 25u, 10u);
+      e1r  = extract_bits(blk, 35u, 8u);
+      e0r |= rev2(extract_bits(blk, 43u, 2u)) << 10u;
+      e1g  = extract_bits(blk, 45u, 8u);
+      e0g |= rev2(extract_bits(blk, 53u, 2u)) << 10u;
+      e1b  = extract_bits(blk, 55u, 8u);
+      e0b |= rev2(extract_bits(blk, 63u, 2u)) << 10u;
+      bit_off = 65u;
+      break;
+   case 8u:
+      has_part = true; ep_bits = 9u; idx_bits = 3u; dr = 5u; dg = 5u; db = 5u;
+      e0r  = extract_bits(blk, 5u, 9u);
+      e2b |= extract_bits(blk, 14u, 1u) << 4u;
+      e0g  = extract_bits(blk, 15u, 9u);
+      e2g |= extract_bits(blk, 24u, 1u) << 4u;
+      e0b  = extract_bits(blk, 25u, 9u);
+      e3b |= extract_bits(blk, 34u, 1u) << 4u;
+      e1r  = extract_bits(blk, 35u, 5u);
+      e3g |= extract_bits(blk, 40u, 1u) << 4u;
+      e2g |= extract_bits(blk, 41u, 4u);
+      e1g  = extract_bits(blk, 45u, 5u);
+      e3b |= extract_bits(blk, 50u, 1u);
+      e3g |= extract_bits(blk, 51u, 4u);
+      e1b  = extract_bits(blk, 55u, 5u);
+      e3b |= extract_bits(blk, 60u, 1u) << 1u;
+      e2b |= extract_bits(blk, 61u, 4u);
+      e2r  = extract_bits(blk, 65u, 5u);
+      e3b |= extract_bits(blk, 70u, 1u) << 2u;
+      e3r  = extract_bits(blk, 71u, 5u);
+      e3b |= extract_bits(blk, 76u, 1u) << 3u;
+      bit_off = 77u;
+      break;
+   case 9u:
+      has_part = false; ep_bits = 16u; idx_bits = 4u; dr = 4u; dg = 4u; db = 4u;
+      e0r  = extract_bits(blk, 5u, 10u);
+      e0g  = extract_bits(blk, 15u, 10u);
+      e0b  = extract_bits(blk, 25u, 10u);
+      e1r  = extract_bits(blk, 35u, 4u);
+      e0r |= rev6(extract_bits(blk, 39u, 6u)) << 10u;
+      e1g  = extract_bits(blk, 45u, 4u);
+      e0g |= rev6(extract_bits(blk, 49u, 6u)) << 10u;
+      e1b  = extract_bits(blk, 55u, 4u);
+      e0b |= rev6(extract_bits(blk, 59u, 6u)) << 10u;
+      bit_off = 65u;
+      break;
+   case 10u:
+      has_part = true; ep_bits = 8u; idx_bits = 3u; dr = 6u; dg = 5u; db = 5u;
+      e0r  = extract_bits(blk, 5u, 8u);
+      e3g |= extract_bits(blk, 13u, 1u) << 4u;
+      e2b |= extract_bits(blk, 14u, 1u) << 4u;
+      e0g  = extract_bits(blk, 15u, 8u);
+      e3b |= extract_bits(blk, 23u, 1u) << 2u;
+      e2g |= extract_bits(blk, 24u, 1u) << 4u;
+      e0b  = extract_bits(blk, 25u, 8u);
+      e3b |= extract_bits(blk, 33u, 1u) << 3u;
+      e3b |= extract_bits(blk, 34u, 1u) << 4u;
+      e1r  = extract_bits(blk, 35u, 6u);
+      e2g |= extract_bits(blk, 41u, 4u);
+      e1g  = extract_bits(blk, 45u, 5u);
+      e3b |= extract_bits(blk, 50u, 1u);
+      e3g |= extract_bits(blk, 51u, 4u);
+      e1b  = extract_bits(blk, 55u, 5u);
+      e3b |= extract_bits(blk, 60u, 1u) << 1u;
+      e2b |= extract_bits(blk, 61u, 4u);
+      e2r  = extract_bits(blk, 65u, 6u);
+      e3r  = extract_bits(blk, 71u, 6u);
+      bit_off = 77u;
+      break;
+   case 12u:
+      has_part = true; ep_bits = 8u; idx_bits = 3u; dr = 5u; dg = 6u; db = 5u;
+      e0r  = extract_bits(blk, 5u, 8u);
+      e3b |= extract_bits(blk, 13u, 1u);
+      e2b |= extract_bits(blk, 14u, 1u) << 4u;
+      e0g  = extract_bits(blk, 15u, 8u);
+      e2g |= extract_bits(blk, 23u, 1u) << 5u;
+      e2g |= extract_bits(blk, 24u, 1u) << 4u;
+      e0b  = extract_bits(blk, 25u, 8u);
+      e3g |= extract_bits(blk, 33u, 1u) << 5u;
+      e3b |= extract_bits(blk, 34u, 1u) << 4u;
+      e1r  = extract_bits(blk, 35u, 5u);
+      e3g |= extract_bits(blk, 40u, 1u) << 4u;
+      e2g |= extract_bits(blk, 41u, 4u);
+      e1g  = extract_bits(blk, 45u, 6u);
+      e3g |= extract_bits(blk, 51u, 4u);
+      e1b  = extract_bits(blk, 55u, 5u);
+      e3b |= extract_bits(blk, 60u, 1u) << 1u;
+      e2b |= extract_bits(blk, 61u, 4u);
+      e2r  = extract_bits(blk, 65u, 5u);
+      e3b |= extract_bits(blk, 70u, 1u) << 2u;
+      e3r  = extract_bits(blk, 71u, 5u);
+      e3b |= extract_bits(blk, 76u, 1u) << 3u;
+      bit_off = 77u;
+      break;
+   case 14u:
+      has_part = true; ep_bits = 8u; idx_bits = 3u; dr = 5u; dg = 5u; db = 6u;
+      e0r  = extract_bits(blk, 5u, 8u);
+      e3b |= extract_bits(blk, 13u, 1u) << 1u;
+      e2b |= extract_bits(blk, 14u, 1u) << 4u;
+      e0g  = extract_bits(blk, 15u, 8u);
+      e2b |= extract_bits(blk, 23u, 1u) << 5u;
+      e2g |= extract_bits(blk, 24u, 1u) << 4u;
+      e0b  = extract_bits(blk, 25u, 8u);
+      e3b |= extract_bits(blk, 33u, 1u) << 5u;
+      e3b |= extract_bits(blk, 34u, 1u) << 4u;
+      e1r  = extract_bits(blk, 35u, 5u);
+      e3g |= extract_bits(blk, 40u, 1u) << 4u;
+      e2g |= extract_bits(blk, 41u, 4u);
+      e1g  = extract_bits(blk, 45u, 5u);
+      e3b |= extract_bits(blk, 50u, 1u);
+      e3g |= extract_bits(blk, 51u, 4u);
+      e1b  = extract_bits(blk, 55u, 6u);
+      e2b |= extract_bits(blk, 61u, 4u);
+      e2r  = extract_bits(blk, 65u, 5u);
+      e3b |= extract_bits(blk, 70u, 1u) << 2u;
+      e3r  = extract_bits(blk, 71u, 5u);
+      e3b |= extract_bits(blk, 76u, 1u) << 3u;
+      bit_off = 77u;
+      break;
+   default:
+      transformed = false; has_part = true; ep_bits = 6u; idx_bits = 3u;
+      e0r  = extract_bits(blk, 5u, 6u);
+      e3g |= extract_bits(blk, 11u, 1u) << 4u;
+      e3b |= extract_bits(blk, 12u, 1u);
+      e3b |= extract_bits(blk, 13u, 1u) << 1u;
+      e2b |= extract_bits(blk, 14u, 1u) << 4u;
+      e0g  = extract_bits(blk, 15u, 6u);
+      e2g |= extract_bits(blk, 21u, 1u) << 5u;
+      e2b |= extract_bits(blk, 22u, 1u) << 5u;
+      e3b |= extract_bits(blk, 23u, 1u) << 2u;
+      e2g |= extract_bits(blk, 24u, 1u) << 4u;
+      e0b  = extract_bits(blk, 25u, 6u);
+      e3g |= extract_bits(blk, 31u, 1u) << 5u;
+      e3b |= extract_bits(blk, 32u, 1u) << 3u;
+      e3b |= extract_bits(blk, 33u, 1u) << 5u;
+      e3b |= extract_bits(blk, 34u, 1u) << 4u;
+      e1r  = extract_bits(blk, 35u, 6u);
+      e2g |= extract_bits(blk, 41u, 4u);
+      e1g  = extract_bits(blk, 45u, 6u);
+      e3g |= extract_bits(blk, 51u, 4u);
+      e1b  = extract_bits(blk, 55u, 6u);
+      e2b |= extract_bits(blk, 61u, 4u);
+      e2r  = extract_bits(blk, 65u, 6u);
+      e3r  = extract_bits(blk, 71u, 6u);
+      bit_off = 77u;
+      break;
+   }
+
+   uint mask = (1u << ep_bits) - 1u;
+   if (transformed) {
+      e1r = (e0r + uint(sign_extend(e1r, dr))) & mask;
+      e1g = (e0g + uint(sign_extend(e1g, dg))) & mask;
+      e1b = (e0b + uint(sign_extend(e1b, db))) & mask;
+      if (has_part) {
+         e2r = (e0r + uint(sign_extend(e2r, dr))) & mask;
+         e2g = (e0g + uint(sign_extend(e2g, dg))) & mask;
+         e2b = (e0b + uint(sign_extend(e2b, db))) & mask;
+         e3r = (e0r + uint(sign_extend(e3r, dr))) & mask;
+         e3g = (e0g + uint(sign_extend(e3g, dg))) & mask;
+         e3b = (e0b + uint(sign_extend(e3b, db))) & mask;
+      }
+   }
+
+   int q0r,q0g,q0b, q1r,q1g,q1b, q2r,q2g,q2b, q3r,q3g,q3b;
+   if (is_signed) {
+      q0r = signed_unquantize(sign_extend(e0r, ep_bits), ep_bits);
+      q0g = signed_unquantize(sign_extend(e0g, ep_bits), ep_bits);
+      q0b = signed_unquantize(sign_extend(e0b, ep_bits), ep_bits);
+      q1r = signed_unquantize(sign_extend(e1r, ep_bits), ep_bits);
+      q1g = signed_unquantize(sign_extend(e1g, ep_bits), ep_bits);
+      q1b = signed_unquantize(sign_extend(e1b, ep_bits), ep_bits);
+      q2r = signed_unquantize(sign_extend(e2r, ep_bits), ep_bits);
+      q2g = signed_unquantize(sign_extend(e2g, ep_bits), ep_bits);
+      q2b = signed_unquantize(sign_extend(e2b, ep_bits), ep_bits);
+      q3r = signed_unquantize(sign_extend(e3r, ep_bits), ep_bits);
+      q3g = signed_unquantize(sign_extend(e3g, ep_bits), ep_bits);
+      q3b = signed_unquantize(sign_extend(e3b, ep_bits), ep_bits);
+   } else {
+      q0r = unsigned_unquantize(e0r, ep_bits);
+      q0g = unsigned_unquantize(e0g, ep_bits);
+      q0b = unsigned_unquantize(e0b, ep_bits);
+      q1r = unsigned_unquantize(e1r, ep_bits);
+      q1g = unsigned_unquantize(e1g, ep_bits);
+      q1b = unsigned_unquantize(e1b, ep_bits);
+      q2r = unsigned_unquantize(e2r, ep_bits);
+      q2g = unsigned_unquantize(e2g, ep_bits);
+      q2b = unsigned_unquantize(e2b, ep_bits);
+      q3r = unsigned_unquantize(e3r, ep_bits);
+      q3g = unsigned_unquantize(e3g, ep_bits);
+      q3b = unsigned_unquantize(e3b, ep_bits);
+   }
+
+   uint subsets = 0u;
+   uint a1 = 16u;
+   if (has_part) {
+      uint part_num = extract_bits(blk, bit_off, 5u);
+      bit_off += 5u;
+      subsets = kPart2[part_num];
+      a1 = get_anchor2(part_num);
+   }
+
+   for (uint p = 0u; p < 8u; p++) {
+      uvec2 px[2];
+      for (uint k = 0u; k < 2u; k++) {
+         uint t = p * 2u + k;
+         uint anc_before = (t == 0u) ? 0u : (1u + (t > a1 ? 1u : 0u));
+         bool is_anc = (t == 0u) || (t == a1);
+         uint off = bit_off + idx_bits * t - anc_before;
+         uint idx = extract_bits(blk, off, is_anc ? (idx_bits - 1u) : idx_bits);
+         int w = weight_lookup(idx, idx_bits);
+         int iw = 64 - w;
+         uint sub = (subsets >> (t * 2u)) & 3u;
+         int ar = (sub == 0u) ? q0r : q2r;
+         int ag = (sub == 0u) ? q0g : q2g;
+         int ab = (sub == 0u) ? q0b : q2b;
+         int br = (sub == 0u) ? q1r : q3r;
+         int bg = (sub == 0u) ? q1g : q3g;
+         int bb = (sub == 0u) ? q1b : q3b;
+         int vr = (iw * ar + w * br + 32) >> 6;
+         int vg = (iw * ag + w * bg + 32) >> 6;
+         int vb = (iw * ab + w * bb + 32) >> 6;
+         px[k] = pack_rgb16f(vr, vg, vb, is_signed);
+      }
+      uint tw_map = (p == 1u) ? 2u : ((p == 2u) ? 1u :
+                    ((p == 5u) ? 6u : ((p == 6u) ? 5u : p)));
+      dst.p[tw_map] = uvec4(px[0], px[1]);
+   }
+}
