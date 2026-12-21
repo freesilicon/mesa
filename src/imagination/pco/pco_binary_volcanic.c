@@ -2187,14 +2187,17 @@ bool pco_volcanic_psb_wr_is_valid(const struct pco_volcanic_psb_wr *in)
    if (in->is_64bit && (in->pout & 1U) != 0U)
       return false;
 
-   /* Direct POUTWRITE (wr_mode=1) forbids SLOT and SC source banks on Volcanic
-    * silicon; stage constants or uniforms through a temporary register first.
+   /* Direct POUTWRITE (wr_mode=1) forbids SLOT, SC, and SH source banks on
+    * Volcanic silicon; stage constants or uniforms through a temporary
+    * register first.
     */
    if (in->wr_mode == 1U &&
        (in->src0.bank == PCO_VOLCANIC_BANK_SLOT ||
         in->src0.bank == PCO_VOLCANIC_BANK_SC ||
+        in->src0.bank == PCO_VOLCANIC_BANK_SH ||
         in->src1.bank == PCO_VOLCANIC_BANK_SLOT ||
-        in->src1.bank == PCO_VOLCANIC_BANK_SC))
+        in->src1.bank == PCO_VOLCANIC_BANK_SC ||
+        in->src1.bank == PCO_VOLCANIC_BANK_SH))
       return false;
 
    return true;
@@ -5721,7 +5724,8 @@ static bool vemit_reg_copy(struct vemit_ctx *vc,
    /* Pixel output write -> ISA_PSB_WR direct POUTWRITE. */
    if (dst.bank == PCO_VOLCANIC_BANK_POUT) {
       if (neg || abs || flr || src.bank == PCO_VOLCANIC_BANK_SLOT ||
-          src.bank == PCO_VOLCANIC_BANK_SC) {
+          src.bank == PCO_VOLCANIC_BANK_SC ||
+          src.bank == PCO_VOLCANIC_BANK_SH) {
          struct pco_volcanic_reg tmp;
          if (!vemit_alloc_scratch_temp(vc, &tmp) ||
              !vemit_reg_copy(vc, cc, tmp, src, neg, abs, flr))
