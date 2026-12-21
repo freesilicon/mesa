@@ -8946,11 +8946,16 @@ static void pvr_volcanic_emit_dce_draw_common(
 
    const enum VOLCANIC_TA_OBJTYPE objtype =
       pvr_volcanic_ta_objtype(topology, polygon_mode);
+   /* Early-tested shaders with external memory writes clear depth_feedback and
+    * discard, so mark them translucent to keep overlapping draws from being
+    * dropped by opaque HSR while keeping pixel merging intact.
+    */
    const enum VOLCANIC_TA_PASSTYPE passtype =
       pvr_volcanic_passtype(has_fs_pds && !rasterizer_discard,
                             pipe && pipe->graphics.fs_uses_depth_feedback,
                             pipe && pipe->graphics.fs_uses_discard,
-                            pipe && pipe->graphics.is_translucent);
+                            pipe && (pipe->graphics.is_translucent ||
+                                     pipe->graphics.fs_writes_memory));
 
    const bool depth_write_disable = !depth_write_flag;
    const uint32_t depth_cmp_mode = (uint32_t)depth_cmp_vk;
