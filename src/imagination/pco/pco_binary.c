@@ -111,6 +111,7 @@ static unsigned pco_encode_igrp(struct util_dynarray *buf, pco_igrp *igrp)
  */
 void pco_encode_ir(pco_ctx *ctx, pco_shader *shader)
 {
+   pco_diag_set_phase(PCO_COMPILE_PHASE_ENCODE);
    util_dynarray_init(&shader->binary, shader);
 
    if (shader->encode_status != PCO_ENCODE_STATUS_NOT_ENCODED)

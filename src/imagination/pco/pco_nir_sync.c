@@ -3322,6 +3322,7 @@ volcanic_hoist_uniform_reduces(nir_shader *shader,
       bool again = true;
 
       while (again) {
+         pco_diag_inc_iter();
          again = false;
          nir_metadata_require(impl, nir_metadata_dominance);
 

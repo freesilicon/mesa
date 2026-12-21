@@ -17,6 +17,32 @@
 #include "pvr_device_info.h"
 #include "util/u_math.h"
 
+#include <stdatomic.h>
+
+/** Compiler phases exposed for opt-in stall diagnostics (FreePVRStats). */
+enum pco_compile_phase {
+   PCO_COMPILE_PHASE_NONE = 0,
+   PCO_COMPILE_PHASE_SPIRV_TO_NIR,
+   PCO_COMPILE_PHASE_NIR_PREPROCESS,
+   PCO_COMPILE_PHASE_NIR_OPT,
+   PCO_COMPILE_PHASE_NIR_LOWER,
+   PCO_COMPILE_PHASE_NIR_LINK,
+   PCO_COMPILE_PHASE_NIR_POSTPROCESS,
+   PCO_COMPILE_PHASE_TRANS_NIR,
+   PCO_COMPILE_PHASE_OPT,
+   PCO_COMPILE_PHASE_DCE,
+   PCO_COMPILE_PHASE_BOOL,
+   PCO_COMPILE_PHASE_CF,
+   PCO_COMPILE_PHASE_SCHED,
+   PCO_COMPILE_PHASE_RA,
+   PCO_COMPILE_PHASE_LEGALIZE,
+   PCO_COMPILE_PHASE_ENCODE,
+   PCO_COMPILE_PHASE_COUNT,
+};
+
+void pco_set_compile_diag_ptrs(_Atomic uint32_t *phase_ptr,
+                               _Atomic uint32_t *iter_ptr);
+
 /* Defines. */
 #define PCO_REG_UNUSED (~0U)
 #define PCO_GLOBAL_SHMEM_STRIDE_ALIGN 16U

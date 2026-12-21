@@ -3797,6 +3797,8 @@ static bool vemit_rename_wf_chain(struct vemit_ctx *vc, bool rewrite)
    for (unsigned pos = vc->wf_chain_start; pos < end;) {
       uint32_t *packet = &words[pos];
       unsigned len = pco_volcanic_packet_len(packet, end - pos);
+      if (!len)
+         return false;
       enum pco_volcanic_family family = pco_volcanic_classify_w0(*packet);
       const struct vbit_pos *sf, *fw;
       unsigned w0, w1, sf_count = 2;
@@ -10045,7 +10047,13 @@ imadd64_unfolded:
          addr_off.bank == PCO_VOLCANIC_BANK_TEMP && !bypass && vc->cached_ld;
       if (cached_xyz && vc->wf_tail_enabled) {
          if (!vwf_hazard(&vc->wf[1], (struct vwf_range)VWF_REG(addr_off), false)) {
+            unsigned tries = 0U;
             do {
+               if (tries++ >= 4U) {
+                  mesa_loge("pco-volcanic: cached_xyz failed to reach active_wf=2 (tail mode, addr_off=%u.%u)",
+                            addr_off.bank, addr_off.index);
+                  return false;
+               }
                if (!vemit_bit_mov(vc, cc, addr_off, addr_off))
                   return false;
             } while (vc->active_wf != 2U);
@@ -10062,7 +10070,13 @@ imadd64_unfolded:
           * an existing W1 producer in place or republish the exact offset
           * through the normal W0/W1 dependency chain.
           */
+         unsigned tries = 0U;
          while (vc->active_wf != 2U) {
+            if (tries++ >= 4U) {
+               mesa_loge("pco-volcanic: cached_xyz failed to reach active_wf=2 (legacy mode, addr_off=%u.%u)",
+                         addr_off.bank, addr_off.index);
+               return false;
+            }
             if (!vemit_bit_mov(vc, cc, addr_off, addr_off))
                return false;
          }
@@ -11084,9 +11098,15 @@ imadd64_unfolded:
           * so divergent/nonuniform waterfall iterations execute uniformly.
           */
          struct pco_volcanic_reg smpb_slot = vemit_alloc_slot(vc);
+         unsigned slot_tries = 0U;
          while (lod_reg.bank == PCO_VOLCANIC_BANK_SLOT &&
-                smpb_slot.index == lod_reg.index)
+                smpb_slot.index == lod_reg.index) {
+            if (slot_tries++ >= 8U) {
+               mesa_loge("pco-volcanic: SMP failed to allocate non-aliasing SLOT register");
+               return false;
+            }
             smpb_slot = vemit_alloc_slot(vc);
+         }
          if (!vemit_bit_mov(vc, cc, smpb_slot, smpb)) {
             mesa_loge("pco-volcanic: SMP failed to stage indirect sampler into SLOT");
             return false;

@@ -342,6 +342,7 @@ fold_volcanic_upper16_zero_roundtrips(nir_shader *nir)
 
       bool changed;
       do {
+         pco_diag_inc_iter();
          changed = false;
          nir_foreach_block (block, impl) {
             nir_foreach_instr (instr, block) {
@@ -1484,8 +1485,10 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data);
    bool progress;
 
+   pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_OPT);
    unsigned count = 0;
    do {
+      pco_diag_inc_iter();
       progress = false;
 
       if (count++ > 1000) {
@@ -1591,6 +1594,7 @@ static bool check_mem_writes(nir_builder *b,
  */
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
+   pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_PREPROCESS);
    bool internal = nir->info.internal;
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
@@ -1661,6 +1665,7 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       bool pre_progress;
       unsigned pre_iters = 0U;
       do {
+         pco_diag_inc_iter();
          pre_progress = false;
          NIR_PASS(pre_progress, nir, nir_opt_deref);
          NIR_PASS(pre_progress, nir, nir_lower_vars_to_ssa);
@@ -1860,6 +1865,7 @@ void pco_link_nir(pco_ctx *ctx,
                   pco_data *producer_data,
                   pco_data *consumer_data)
 {
+   pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_LINK);
    pco_nir_link_multiview(producer, consumer, consumer_data);
    pco_nir_link_clip_cull_vars(producer, consumer);
 
@@ -3205,6 +3211,7 @@ static void volcanic_blend_precision(nir_lower_blend_options *opts)
  */
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
+   pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_LOWER);
    bool internal = nir->info.internal;
 
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->xfb_info)
@@ -6798,6 +6805,7 @@ sink_volcanic_phi_edge_f2f16(nir_shader *nir)
 
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
+   pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_POSTPROCESS);
    bool internal = nir->info.internal;
    const bool volcanic_compute = ctx->dev_info &&
       ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
