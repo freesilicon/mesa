@@ -213,9 +213,7 @@ static void pvr_physical_device_get_supported_extensions(
 #endif
       .EXT_4444_formats = is_volcanic,
       .EXT_border_color_swizzle = true,
-      /* Volcanic does not yet consume dynamic color write enable via fs_meta,
-       * so keep EXT_color_write_enable out of the Volcanic surface. */
-      .EXT_color_write_enable = !is_volcanic,
+      .EXT_color_write_enable = true,
       .EXT_custom_border_color = true,
       .EXT_debug_marker = true,
       .EXT_depth_clamp_zero_one = true,
@@ -453,7 +451,7 @@ static void pvr_physical_device_get_supported_features(
       .uniformBufferStandardLayout = true,
 
       /* VK_EXT_color_write_enable */
-      .colorWriteEnable = !is_volcanic,
+      .colorWriteEnable = true,
 
       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state */
       .extendedDynamicState = true,

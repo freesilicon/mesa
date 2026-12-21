@@ -268,6 +268,8 @@ struct pvr_volcanic_pipeline {
          bool is_translucent;
          float blend_constants[4];
          bool dynamic_blend_constants;
+         bool dynamic_color_write_enable;
+         uint8_t color_write_enables;
          uint32_t fs_fragcoord_vp_start;
          uint32_t fs_fragcoord_vp_count;
          uint32_t fs_blend_consts_start;
@@ -1082,6 +1084,7 @@ struct pvr_volcanic_stage_desc_template {
    uint32_t set_gens[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t total_dw;
    uint32_t front_face_op;
+   uint32_t fs_meta;
    bool xfb_active;
    VkViewport viewport;
    float blend_consts[4];

@@ -7919,6 +7919,49 @@ static bool pvr_volcanic_ensure_cache_words(const VkAllocationCallbacks *alloc,
    return true;
 }
 
+static uint32_t pvr_volcanic_get_color_write_enables(
+   const struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_volcanic_pipeline *pipe)
+{
+   if (!pipe)
+      return 0xffU;
+   const uint32_t raw_cwe = pipe->graphics.dynamic_color_write_enable
+      ? cmd_buffer->vk.dynamic_graphics_state.cb.color_write_enables
+      : pipe->graphics.color_write_enables;
+   if (raw_cwe == 0xffU)
+      return 0xffU;
+   uint32_t cwe_mask = 0U;
+   const uint32_t rt_count = MIN2(pipe->graphics.color_attachment_count,
+                                  PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+   for (uint32_t a = 0U; a < rt_count; a++) {
+      const uint8_t loc_idx = pipe->graphics.color_attachment_locations[a];
+      if (loc_idx < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS &&
+          (raw_cwe & BITFIELD_BIT(a)))
+         cwe_mask |= BITFIELD_BIT(loc_idx);
+   }
+   return cwe_mask;
+}
+
+static uint32_t pvr_volcanic_build_fs_meta(
+   const struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_volcanic_pipeline *pipe)
+{
+   uint32_t fs_meta = 0U;
+   const uint32_t smask =
+      (pipe ? pipe->graphics.sample_mask : 0xffffU) &
+      ((1U << PVR_FS_META_SAMPLE_MASK_LENGTH) - 1U);
+   if (pipe && pipe->graphics.alpha_to_one)
+      fs_meta |= BITFIELD_BIT(PVR_FS_META_ALPHA_TO_ONE_OFFSET);
+   fs_meta |= (pvr_volcanic_get_color_write_enables(cmd_buffer, pipe) & 0xffU)
+              << PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET;
+   fs_meta |= smask << PVR_FS_META_SAMPLE_MASK_OFFSET;
+   if (pipe && pipe->graphics.alpha_to_coverage)
+      fs_meta |= BITFIELD_BIT(PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET);
+   if (pipe && pipe->graphics.fs_sample_rate)
+      fs_meta |= BITFIELD_BIT(PVR_FS_META_SAMPLE_SHADING);
+   return fs_meta;
+}
+
 static bool pvr_volcanic_build_stage_sh_pds(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    uint32_t view_index,
@@ -7977,6 +8020,10 @@ static bool pvr_volcanic_build_stage_sh_pds(
                ? cmd_buffer->vk.dynamic_graphics_state.cb.blend_constants
                : pipe->graphics.blend_constants)
          : NULL;
+   const uint32_t fs_meta =
+      (fragment && meta_count > 0U && meta_start < total_sh_dw)
+         ? pvr_volcanic_build_fs_meta(cmd_buffer, pipe)
+         : 0U;
 
    const uint32_t tmpl_bucket =
       pvr_volcanic_ptr_hash(pipe) & (PVR_VOLCANIC_STAGE_TMPL_CACHE_BUCKETS - 1U);
@@ -8037,6 +8084,8 @@ static bool pvr_volcanic_build_stage_sh_pds(
              cand->xfb_active ||
              (fragment && pipe->graphics.fs_front_face_op_count &&
               cand->front_face_op != front_face_op) ||
+             (fragment && meta_count > 0U &&
+              cand->fs_meta != fs_meta) ||
              (fragment && pipe->graphics.fs_fragcoord_vp_count &&
               memcmp(&cand->viewport, viewport, sizeof(VkViewport)) != 0) ||
              (blend_vals &&
@@ -8153,21 +8202,8 @@ static bool pvr_volcanic_build_stage_sh_pds(
    if (fragment && !pvr_volcanic_write_static_sampler(cmd_buffer, sh_buf, total_sh_dw,
                                                       pipe->graphics.fs_ia_sampler, true))
       return false;
-   if (meta_count > 0U && meta_start < total_sh_dw) {
-      uint32_t fs_meta = 0U;
-      const uint32_t smask =
-         (pipe ? pipe->graphics.sample_mask : 0xffffU) &
-         ((1U << PVR_FS_META_SAMPLE_MASK_LENGTH) - 1U);
-      if (pipe && pipe->graphics.alpha_to_one)
-         fs_meta |= BITFIELD_BIT(PVR_FS_META_ALPHA_TO_ONE_OFFSET);
-      fs_meta |= 0xffU << PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET;
-      fs_meta |= smask << PVR_FS_META_SAMPLE_MASK_OFFSET;
-      if (pipe && pipe->graphics.alpha_to_coverage)
-         fs_meta |= BITFIELD_BIT(PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET);
-      if (pipe && pipe->graphics.fs_sample_rate)
-         fs_meta |= BITFIELD_BIT(PVR_FS_META_SAMPLE_SHADING);
+   if (meta_count > 0U && meta_start < total_sh_dw)
       sh_buf[meta_start] = fs_meta;
-   }
    if (fragment && pipe->graphics.fs_front_face_op_count > 0U &&
        pipe->graphics.fs_front_face_op_start < total_sh_dw) {
       sh_buf[pipe->graphics.fs_front_face_op_start] = front_face_op;
@@ -8352,6 +8388,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
       tmpl->pipe = pipe;
       tmpl->total_dw = total_sh_dw;
       tmpl->front_face_op = front_face_op;
+      tmpl->fs_meta = fs_meta;
       tmpl->xfb_active = false;
       if (fragment && pipe->graphics.fs_fragcoord_vp_count)
          tmpl->viewport = *viewport;
