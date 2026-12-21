@@ -1849,6 +1849,11 @@ VkResult pvr_volcanic_build_gs_shaders(
    nir_shader **post_gs_vs_out,
    pco_data *post_gs_vs_data_out);
 
+VkResult pvr_volcanic_get_tess_gen_pipeline(
+   struct pvr_device *device,
+   uint32_t tess_domain,
+   struct pvr_volcanic_pipeline **pipeline_out);
+
 VkResult pvr_volcanic_build_tess_shaders(
    struct pvr_device *device,
    struct pvr_volcanic_pipeline *pipeline,
