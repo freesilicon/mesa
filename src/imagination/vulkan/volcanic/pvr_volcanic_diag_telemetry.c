@@ -95,6 +95,9 @@ struct pvr_diag_state {
    _Atomic uint32_t compile_hash;
    _Atomic uint32_t compile_spv_words;
    _Atomic uint32_t compile_iter;
+   _Atomic uint32_t compile_substep;
+   _Atomic uint32_t compile_aux_hash;
+   _Atomic uint32_t compile_aux_words;
 
    struct pvr_diag_inflight_slot inflight[PVR_DIAG_MAX_INFLIGHT];
 };
@@ -273,6 +276,9 @@ static void pvr_diag_reset_counters(void)
    atomic_store_explicit(&g_diag.compile_hash, 0U, memory_order_relaxed);
    atomic_store_explicit(&g_diag.compile_spv_words, 0U, memory_order_relaxed);
    atomic_store_explicit(&g_diag.compile_iter, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_substep, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_aux_hash, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_aux_words, 0U, memory_order_relaxed);
 
    for (int i = 0; i < PVR_DIAG_MAX_INFLIGHT; i++) {
       atomic_store_explicit(&g_diag.inflight[i].start_ns, 0U,
@@ -382,7 +388,7 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
    const bool emit_compile_stall =
       inflight_count > 0U && oldest_type == PVR_DIAG_OP_COMPILE &&
       oldest_op_age_ms >= PVR_DIAG_COMPILE_STALL_MS;
-   char compile_stall_json[160];
+   char compile_stall_json[256];
    if (emit_compile_stall) {
       const uint32_t c_stage =
          atomic_load_explicit(&g_diag.compile_stage, memory_order_relaxed);
@@ -394,12 +400,26 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
          atomic_load_explicit(&g_diag.compile_spv_words, memory_order_relaxed);
       const uint32_t c_iter =
          atomic_load_explicit(&g_diag.compile_iter, memory_order_relaxed);
+      const uint32_t c_sub =
+         atomic_load_explicit(&g_diag.compile_substep, memory_order_relaxed);
+      const uint32_t c_aux_hash =
+         atomic_load_explicit(&g_diag.compile_aux_hash, memory_order_relaxed);
+      const uint32_t c_aux_words =
+         atomic_load_explicit(&g_diag.compile_aux_words, memory_order_relaxed);
+      char aux_json[64];
+      if (c_aux_hash != 0U || c_aux_words != 0U) {
+         snprintf(aux_json, sizeof(aux_json),
+                  ",\"vs_hash\":\"%08x\",\"vs_words\":%u",
+                  c_aux_hash, c_aux_words);
+      } else {
+         aux_json[0] = '\0';
+      }
       snprintf(compile_stall_json, sizeof(compile_stall_json),
                ",\"compile_stall\":{\"stage\":\"%s\",\"phase\":\"%s\","
-               "\"hash\":\"%08x\",\"spv_words\":%u,\"iter\":%u}",
+               "\"hash\":\"%08x\",\"spv_words\":%u,\"iter\":%u,\"sub\":%u%s}",
                pvr_diag_compile_stage_name(c_stage),
                pvr_diag_compile_phase_name(c_phase),
-               c_hash, c_words, c_iter);
+               c_hash, c_words, c_iter, c_sub, aux_json);
    } else {
       compile_stall_json[0] = '\0';
    }
@@ -772,12 +792,41 @@ void pvr_volcanic_diag_telemetry_compile_begin(enum pvr_diag_compile_stage stage
    atomic_store_explicit(&g_diag.compile_spv_words, spv_words,
                          memory_order_relaxed);
    atomic_store_explicit(&g_diag.compile_iter, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_substep, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_aux_hash, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_aux_words, 0U, memory_order_relaxed);
 }
 
 void pvr_volcanic_diag_telemetry_compile_phase(uint32_t phase)
 {
    atomic_store_explicit(&g_diag.compile_phase, phase, memory_order_relaxed);
    atomic_store_explicit(&g_diag.compile_iter, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_substep, 0U, memory_order_relaxed);
+}
+
+void pvr_volcanic_diag_telemetry_compile_substep(uint32_t substep)
+{
+   atomic_store_explicit(&g_diag.compile_substep, substep, memory_order_relaxed);
+}
+
+void pvr_volcanic_diag_telemetry_compile_stage(enum pvr_diag_compile_stage stage,
+                                               uint32_t spv_hash,
+                                               uint32_t spv_words)
+{
+   atomic_store_explicit(&g_diag.compile_stage, (uint32_t)stage,
+                         memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_hash, spv_hash, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_spv_words, spv_words,
+                         memory_order_relaxed);
+}
+
+void pvr_volcanic_diag_telemetry_compile_aux(uint32_t aux_hash,
+                                             uint32_t aux_words)
+{
+   atomic_store_explicit(&g_diag.compile_aux_hash, aux_hash,
+                         memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_aux_words, aux_words,
+                         memory_order_relaxed);
 }
 
 void pvr_volcanic_diag_telemetry_compile_end(void)
@@ -792,6 +841,9 @@ void pvr_volcanic_diag_telemetry_compile_end(void)
       atomic_store_explicit(&g_diag.compile_hash, 0U, memory_order_relaxed);
       atomic_store_explicit(&g_diag.compile_spv_words, 0U, memory_order_relaxed);
       atomic_store_explicit(&g_diag.compile_iter, 0U, memory_order_relaxed);
+      atomic_store_explicit(&g_diag.compile_substep, 0U, memory_order_relaxed);
+      atomic_store_explicit(&g_diag.compile_aux_hash, 0U, memory_order_relaxed);
+      atomic_store_explicit(&g_diag.compile_aux_words, 0U, memory_order_relaxed);
    }
 }
 
@@ -802,6 +854,12 @@ void pvr_volcanic_diag_telemetry_compile_diag_ptrs(_Atomic uint32_t **phase_out,
       *phase_out = &g_diag.compile_phase;
    if (iter_out)
       *iter_out = &g_diag.compile_iter;
+}
+
+void pvr_volcanic_diag_telemetry_compile_substep_ptr(_Atomic uint32_t **substep_out)
+{
+   if (substep_out)
+      *substep_out = &g_diag.compile_substep;
 }
 
 uint64_t pvr_volcanic_diag_telemetry_alloc_add(uint64_t bytes,

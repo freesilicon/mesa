@@ -4583,16 +4583,10 @@ pvr_volcanic_diag_stage_from_vk(VkShaderStageFlagBits stage)
 }
 
 static void
-pvr_volcanic_diag_compile_begin_stage(const VkPipelineShaderStageCreateInfo *stage_info)
+pvr_volcanic_diag_stage_hash_words(const VkPipelineShaderStageCreateInfo *stage_info,
+                                   uint32_t *hash_out,
+                                   uint32_t *words_out)
 {
-   if (!PVR_DIAG_ENABLED())
-      return;
-
-   _Atomic uint32_t *phase_ptr = NULL;
-   _Atomic uint32_t *iter_ptr = NULL;
-   PVR_DIAG_COMPILE_DIAG_PTRS(&phase_ptr, &iter_ptr);
-   pco_set_compile_diag_ptrs(phase_ptr, iter_ptr);
-
    uint32_t hash = 0U;
    uint32_t words = 0U;
    if (stage_info) {
@@ -4621,10 +4615,51 @@ pvr_volcanic_diag_compile_begin_stage(const VkPipelineShaderStageCreateInfo *sta
          words = (uint32_t)(size / 4U);
       }
    }
+   *hash_out = hash;
+   *words_out = words;
+}
+
+static void
+pvr_volcanic_diag_compile_begin_stage(const VkPipelineShaderStageCreateInfo *stage_info)
+{
+   if (!PVR_DIAG_ENABLED())
+      return;
+
+   _Atomic uint32_t *phase_ptr = NULL;
+   _Atomic uint32_t *iter_ptr = NULL;
+   _Atomic uint32_t *substep_ptr = NULL;
+   PVR_DIAG_COMPILE_DIAG_PTRS(&phase_ptr, &iter_ptr);
+   PVR_DIAG_COMPILE_SUBSTEP_PTR(&substep_ptr);
+   pco_set_compile_diag_ptrs(phase_ptr, iter_ptr);
+   pco_set_compile_diag_substep_ptr(substep_ptr);
+
+   uint32_t hash = 0U;
+   uint32_t words = 0U;
+   pvr_volcanic_diag_stage_hash_words(stage_info, &hash, &words);
 
    PVR_DIAG_COMPILE_BEGIN(stage_info ? pvr_volcanic_diag_stage_from_vk(stage_info->stage)
                                      : PVR_DIAG_STAGE_NONE,
                           hash, words);
+}
+
+static void
+pvr_volcanic_diag_compile_set_link_pair(
+   const VkPipelineShaderStageCreateInfo *vs_stage_info,
+   const VkPipelineShaderStageCreateInfo *fs_stage_info)
+{
+   if (!PVR_DIAG_ENABLED())
+      return;
+
+   uint32_t vs_hash = 0U;
+   uint32_t vs_words = 0U;
+   uint32_t fs_hash = 0U;
+   uint32_t fs_words = 0U;
+   pvr_volcanic_diag_stage_hash_words(vs_stage_info, &vs_hash, &vs_words);
+   pvr_volcanic_diag_stage_hash_words(fs_stage_info, &fs_hash, &fs_words);
+
+   /* Preserve consumer FS as primary stage/hash/words, pair producer VS in aux. */
+   PVR_DIAG_COMPILE_STAGE(PVR_DIAG_STAGE_FRAG, fs_hash, fs_words);
+   PVR_DIAG_COMPILE_AUX(vs_hash, vs_words);
 }
 
 static void
@@ -8832,10 +8867,15 @@ static VkResult pvr_volcanic_gpl_link_lto(
    }
    if (vs_nir && fs_nir) {
       pco_link_nir(ctx, vs_nir, fs_nir, &vs_data, &fs_data);
+      PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
+      PVR_DIAG_COMPILE_SUBSTEP(19U);
       pco_rev_link_nir(ctx, vs_nir, fs_nir);
    }
-   if (fs_nir)
+   if (fs_nir) {
+      PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
+      PVR_DIAG_COMPILE_SUBSTEP(20U);
       lower_fragment(pipeline, ctx, vs_nir, fs_nir, &fs_data);
+   }
 
    VkResult result = VK_SUCCESS;
    if (vs_nir) {
@@ -8847,6 +8887,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
       else
          pvr_volcanic_gpl_lower_vs(ctx, vs_nir, &vs_data);
       if (fs_nir) {
+         PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
+         PVR_DIAG_COMPILE_SUBSTEP(21U);
          result = link_fragcoord_xy(pipeline, vs_nir, fs_nir, &fs_data);
          if (result != VK_SUCCESS)
             return result;
@@ -8865,6 +8907,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pco_postprocess_nir(ctx, vs_nir, &vs_data);
       if (!allow_psiz)
          pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);
+      PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
+      PVR_DIAG_COMPILE_SUBSTEP(22U);
       pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, vs_layout, pipeline, fs_nir, allow_psiz);
       if (!fs_nir) {
          const unsigned pos_count = vs_data.vs.varyings[VARYING_SLOT_POS].count;
@@ -8947,8 +8991,11 @@ static VkResult pvr_volcanic_gpl_link_lto(
 
    if (fs_nir) {
       pco_postprocess_nir(ctx, fs_nir, &fs_data);
+      PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
+      PVR_DIAG_COMPILE_SUBSTEP(23U);
       pvr_volcanic_setup_fragment_data(&device->pdevice->dev_info,
                                        pipeline, &fs_data, &vs_data, fs_nir, fs_layout);
+      PVR_DIAG_COMPILE_AUX(0U, 0U);
       pvr_volcanic_setup_ubo_sh_spans(&fs_data, fs_nir, fs_layout,
                                       &pipeline->graphics.fs_ubo_sh);
       pco_shader *fs_shader = pco_trans_nir(ctx, fs_nir, &fs_data, mem_ctx);
@@ -10063,21 +10110,29 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       }
 
       if (result == VK_SUCCESS && vs_nir && fs_nir) {
+         pvr_volcanic_diag_compile_set_link_pair(vs_stage_info, fs_stage_info);
          pco_link_nir(ctx, vs_nir, fs_nir, &vs_data, &fs_data);
+         PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
+         PVR_DIAG_COMPILE_SUBSTEP(19U);
          pco_rev_link_nir(ctx, vs_nir, fs_nir);
       }
 
       if (result != VK_SUCCESS)
          goto fail;
 
-      if (fs_nir)
+      if (fs_nir) {
+         PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
+         PVR_DIAG_COMPILE_SUBSTEP(20U);
          lower_fragment(pipeline, ctx, vs_nir, fs_nir, &fs_data);
+      }
 
       if (result == VK_SUCCESS && vs_nir) {
          const bool allow_psiz =
             (pipeline->graphics.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
          pco_lower_nir(ctx, vs_nir, &vs_data);
          if (fs_nir) {
+            PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
+            PVR_DIAG_COMPILE_SUBSTEP(21U);
             result = link_fragcoord_xy(pipeline, vs_nir, fs_nir, &fs_data);
             if (result != VK_SUCCESS)
                goto fail;
@@ -10085,6 +10140,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pco_postprocess_nir(ctx, vs_nir, &vs_data);
          if (!allow_psiz)
             pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);
+         PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
+         PVR_DIAG_COMPILE_SUBSTEP(22U);
          pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, pipeline->layout,
                                         pipeline, fs_nir, allow_psiz);
          if (capture_ir) {
@@ -10153,9 +10210,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
 
       if (result == VK_SUCCESS && fs_nir) {
          pco_postprocess_nir(ctx, fs_nir, &fs_data);
+         PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
+         PVR_DIAG_COMPILE_SUBSTEP(23U);
          pvr_volcanic_setup_fragment_data(&device->pdevice->dev_info,
                                           pipeline, &fs_data, &vs_data, fs_nir,
                                           pipeline->layout);
+         PVR_DIAG_COMPILE_AUX(0U, 0U);
          if (pvr_volcanic_nir_uses_intrinsic(fs_nir, nir_intrinsic_load_packed_sample_location_pco) &&
              fs_data.fs.sample_locations.count == 0U) {
             mesa_loge("pvr/volcanic: gl_SamplePosition requires sample-location shared table (unsupported)");

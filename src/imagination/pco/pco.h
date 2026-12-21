@@ -42,6 +42,7 @@ enum pco_compile_phase {
 
 void pco_set_compile_diag_ptrs(_Atomic uint32_t *phase_ptr,
                                _Atomic uint32_t *iter_ptr);
+void pco_set_compile_diag_substep_ptr(_Atomic uint32_t *substep_ptr);
 
 /* Defines. */
 #define PCO_REG_UNUSED (~0U)

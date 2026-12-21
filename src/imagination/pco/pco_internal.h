@@ -35,6 +35,7 @@
 
 extern _Atomic(_Atomic uint32_t *) g_pco_diag_phase_ptr;
 extern _Atomic(_Atomic uint32_t *) g_pco_diag_iter_ptr;
+extern _Atomic(_Atomic uint32_t *) g_pco_diag_substep_ptr;
 
 static inline void pco_diag_set_phase(enum pco_compile_phase phase)
 {
@@ -46,7 +47,19 @@ static inline void pco_diag_set_phase(enum pco_compile_phase phase)
          atomic_load_explicit(&g_pco_diag_iter_ptr, memory_order_relaxed);
       if (iter_ptr)
          atomic_store_explicit(iter_ptr, 0U, memory_order_relaxed);
+      _Atomic uint32_t *substep_ptr =
+         atomic_load_explicit(&g_pco_diag_substep_ptr, memory_order_relaxed);
+      if (substep_ptr)
+         atomic_store_explicit(substep_ptr, 0U, memory_order_relaxed);
    }
+}
+
+static inline void pco_diag_set_substep(uint32_t sub)
+{
+   _Atomic uint32_t *substep_ptr =
+      atomic_load_explicit(&g_pco_diag_substep_ptr, memory_order_relaxed);
+   if (unlikely(substep_ptr))
+      atomic_store_explicit(substep_ptr, sub, memory_order_relaxed);
 }
 
 static inline void pco_diag_inc_iter(void)
