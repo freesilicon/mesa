@@ -172,6 +172,24 @@ test(
   suite : ['imagination'],
 )
 
+pvr_volcanic_timeline_wbs_test = executable(
+  'pvr_volcanic_timeline_wbs_test',
+  files('pvr_volcanic_timeline_wbs_test.c'),
+  include_directories : [
+    inc_imagination,
+    inc_include,
+    inc_src,
+  ],
+  dependencies : [idep_mesautil, idep_vulkan_runtime],
+  c_args : [imagination_c_args, no_override_init_args],
+)
+
+test(
+  'pvr_volcanic_timeline_wbs',
+  pvr_volcanic_timeline_wbs_test,
+  suite : ['imagination'],
+)
+
 pvr_volcanic_dxvk_zink_test = executable(
   'pvr_volcanic_dxvk_zink_test',
   [
