@@ -14,10 +14,13 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "pvr_volcanic_tess_gen_spv.h"
+#include "util/half_float.h"
 #include "util/hash_table.h"
+#include "util/rounding.h"
 #include "util/set.h"
 #include "vk_format.h"
 
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
@@ -148,12 +151,327 @@ static uint32_t pvr_tess_grid_level(nir_shader *tcs)
    return mask == 0x3f ? level : 0;
 }
 
-/* Sound conservative upper bound on a scalar tessellation factor value.
- * Returns true if `s` is proven to evaluate to NaN, <= 0, or a finite value
- * <= *bound_out (always in [0.0f, 64.0f]). Never underestimates.
+/* Sound conservative interval [lo, hi] with !isnan(lo) && !isnan(hi) && lo <= hi.
+ * Intermediate endpoints may be -INFINITY / +INFINITY for half-bounded values
+ * (e.g. fmax(unknown, 0.0) -> [0.0, +inf], fmin(unknown, 8.0) -> [-inf, 8.0]);
+ * the top-level bound only accepts strictly finite intervals.
+ * A `true` return guarantees the scalar cannot evaluate to NaN.
+ */
+struct pvr_tess_interval {
+   double lo;
+   double hi;
+};
+
+static bool
+pvr_tess_f16_exact(double v)
+{
+   if (!isfinite(v) || fabs(v) > 65504.0)
+      return false;
+   const float f = (float)v;
+   if ((double)f != v)
+      return false;
+   const uint16_t h = _mesa_float_to_half(f);
+   return (double)_mesa_half_to_float(h) == v;
+}
+
+static double
+pvr_tess_round_down_f(double v, unsigned bit_size)
+{
+   if (v == -INFINITY)
+      return -INFINITY;
+   if (!isfinite(v))
+      return NAN;
+   if (bit_size == 16U) {
+      if (fabs(v) > 65504.0)
+         return NAN;
+      /* Enclose FTZ and all IEEE-754 rounding modes for FP16 subnormals. */
+      if (v > 0.0 && v < 6.103515625e-5)
+         return 0.0;
+      if (v < 0.0 && v > -6.103515625e-5)
+         return -6.103515625e-5;
+      if (pvr_tess_f16_exact(v))
+         return v;
+      int exp = 0;
+      frexp(fabs(v), &exp);
+      const double r = nextafter(v - ldexp(1.0, exp - 11), -INFINITY);
+      return (r < -65504.0) ? NAN : r;
+   }
+   /* FP32: enclose FTZ for positive subnormals and subnormal rounding. */
+   if (v > 0.0 && v < (double)FLT_MIN)
+      return 0.0;
+   if (v < 0.0 && v > -(double)FLT_MIN)
+      return -(double)FLT_MIN;
+   float f = (float)v;
+   if (!isfinite(f))
+      return NAN;
+   if ((double)f > v)
+      f = nextafterf(f, -INFINITY);
+   return isfinite(f) ? (double)f : NAN;
+}
+
+static double
+pvr_tess_round_up_f(double v, unsigned bit_size)
+{
+   if (v == +INFINITY)
+      return +INFINITY;
+   if (!isfinite(v))
+      return NAN;
+   if (bit_size == 16U) {
+      if (fabs(v) > 65504.0)
+         return NAN;
+      /* Enclose FTZ and all IEEE-754 rounding modes for FP16 subnormals. */
+      if (v < 0.0 && v > -6.103515625e-5)
+         return 0.0;
+      if (v > 0.0 && v < 6.103515625e-5)
+         return 6.103515625e-5;
+      if (pvr_tess_f16_exact(v))
+         return v;
+      int exp = 0;
+      frexp(fabs(v), &exp);
+      const double r = nextafter(v + ldexp(1.0, exp - 11), +INFINITY);
+      return (r > 65504.0) ? NAN : r;
+   }
+   /* FP32: enclose FTZ for negative subnormals and subnormal rounding. */
+   if (v < 0.0 && v > -(double)FLT_MIN)
+      return 0.0;
+   if (v > 0.0 && v < (double)FLT_MIN)
+      return (double)FLT_MIN;
+   float f = (float)v;
+   if (!isfinite(f))
+      return NAN;
+   if ((double)f < v)
+      f = nextafterf(f, +INFINITY);
+   return isfinite(f) ? (double)f : NAN;
+}
+
+static bool
+pvr_tess_iv_finalize(double lo, double hi, unsigned bit_size,
+                     struct pvr_tess_interval *out)
+{
+   lo = pvr_tess_round_down_f(lo, bit_size);
+   hi = pvr_tess_round_up_f(hi, bit_size);
+   if (isnan(lo) || isnan(hi) || lo > hi)
+      return false;
+   if (!isfinite(lo) && !isfinite(hi))
+      return false;
+   out->lo = lo;
+   out->hi = hi;
+   return true;
+}
+
+static bool
+pvr_tess_iv_exact_add(double a, double b, double *lo_out, double *hi_out)
+{
+   if (fabs(a) > DBL_MAX * 0.25 || fabs(b) > DBL_MAX * 0.25)
+      return false;
+   const double s = a + b;
+   if (!isfinite(s))
+      return false;
+   const double v = s - a;
+   const double e = (a - (s - v)) + (b - v);
+   if (!isfinite(v) || !isfinite(e))
+      return false;
+   if (e < 0.0) {
+      *lo_out = nextafter(s, -INFINITY);
+      *hi_out = s;
+   } else if (e > 0.0) {
+      *lo_out = s;
+      *hi_out = nextafter(s, +INFINITY);
+   } else {
+      *lo_out = s;
+      *hi_out = s;
+   }
+   return isfinite(*lo_out) && isfinite(*hi_out);
+}
+
+static bool
+pvr_tess_iv_exact_mul(double a, double b, double *lo_out, double *hi_out)
+{
+   const double p = a * b;
+   if (!isfinite(p))
+      return false;
+   const double e = fma(a, b, -p);
+   if (!isfinite(e))
+      return false;
+   if (p == 0.0 && a != 0.0 && b != 0.0) {
+      const bool pos = (a > 0.0) == (b > 0.0);
+      *lo_out = pos ? 0.0 : -DBL_TRUE_MIN;
+      *hi_out = pos ? DBL_TRUE_MIN : 0.0;
+      return true;
+   }
+   if (e < 0.0) {
+      *lo_out = nextafter(p, -INFINITY);
+      *hi_out = p;
+   } else if (e > 0.0) {
+      *lo_out = p;
+      *hi_out = nextafter(p, +INFINITY);
+   } else {
+      *lo_out = p;
+      *hi_out = p;
+   }
+   return isfinite(*lo_out) && isfinite(*hi_out);
+}
+
+static bool
+pvr_tess_iv_fma_point(double a, double b, double c, unsigned bit_size,
+                      double *lo_out, double *hi_out)
+{
+   const double fused = fma(a, b, c);
+   if (!isfinite(fused))
+      return false;
+   double plo = 0.0, phi = 0.0;
+   if (!pvr_tess_iv_exact_mul(a, b, &plo, &phi))
+      return false;
+   /* Enclose both fused fma(a, b, c) and unfused fl(fl(a * b) + c). */
+   const double r_plo = pvr_tess_round_down_f(plo, bit_size);
+   const double r_phi = pvr_tess_round_up_f(phi, bit_size);
+   if (isnan(r_plo) || isnan(r_phi))
+      return false;
+   double alo = 0.0, ahi = 0.0, blo = 0.0, bhi = 0.0;
+   if (!pvr_tess_iv_exact_add(MIN2(plo, r_plo), c, &alo, &ahi) ||
+       !pvr_tess_iv_exact_add(MAX2(phi, r_phi), c, &blo, &bhi))
+      return false;
+   double lo = MIN2(alo, blo);
+   double hi = MAX2(ahi, bhi);
+   if (fused < lo)
+      lo = fused;
+   if (fused > hi)
+      hi = fused;
+   *lo_out = lo;
+   *hi_out = hi;
+   return isfinite(lo) && isfinite(hi);
+}
+
+static bool
+pvr_tess_iv_add(struct pvr_tess_interval a, struct pvr_tess_interval b,
+                unsigned bit_size, struct pvr_tess_interval *out)
+{
+   if ((a.lo == -INFINITY && b.hi == +INFINITY) ||
+       (a.hi == +INFINITY && b.lo == -INFINITY))
+      return false;
+
+   double lo = -INFINITY, hi = +INFINITY;
+   if (a.lo != -INFINITY && b.lo != -INFINITY) {
+      double dummy = 0.0;
+      if (!pvr_tess_iv_exact_add(a.lo, b.lo, &lo, &dummy))
+         return false;
+   }
+   if (a.hi != +INFINITY && b.hi != +INFINITY) {
+      double dummy = 0.0;
+      if (!pvr_tess_iv_exact_add(a.hi, b.hi, &dummy, &hi))
+         return false;
+   }
+   return pvr_tess_iv_finalize(lo, hi, bit_size, out);
+}
+
+static bool
+pvr_tess_iv_mul(struct pvr_tess_interval a, struct pvr_tess_interval b,
+                unsigned bit_size, struct pvr_tess_interval *out)
+{
+   const bool a_inf = !isfinite(a.lo) || !isfinite(a.hi);
+   const bool b_inf = !isfinite(b.lo) || !isfinite(b.hi);
+   /* Reject 0 * +/-Inf (NaN). */
+   if ((a_inf && b.lo <= 0.0 && b.hi >= 0.0) ||
+       (b_inf && a.lo <= 0.0 && a.hi >= 0.0))
+      return false;
+
+   const double as[2] = { a.lo, a.hi };
+   const double bs[2] = { b.lo, b.hi };
+   double lo = +INFINITY, hi = -INFINITY;
+   for (unsigned i = 0U; i < 2U; i++) {
+      for (unsigned j = 0U; j < 2U; j++) {
+         double plo = 0.0, phi = 0.0;
+         if (!isfinite(as[i]) || !isfinite(bs[j])) {
+            const bool neg = (as[i] < 0.0) != (bs[j] < 0.0);
+            plo = phi = neg ? -INFINITY : +INFINITY;
+         } else if (!pvr_tess_iv_exact_mul(as[i], bs[j], &plo, &phi)) {
+            return false;
+         }
+         lo = MIN2(lo, plo);
+         hi = MAX2(hi, phi);
+      }
+   }
+   return pvr_tess_iv_finalize(lo, hi, bit_size, out);
+}
+
+static bool
+pvr_tess_iv_fma(struct pvr_tess_interval a, struct pvr_tess_interval b,
+                struct pvr_tess_interval c, unsigned bit_size,
+                struct pvr_tess_interval *out)
+{
+   if (!isfinite(a.lo) || !isfinite(a.hi) ||
+       !isfinite(b.lo) || !isfinite(b.hi) ||
+       !isfinite(c.lo) || !isfinite(c.hi)) {
+      struct pvr_tess_interval ab;
+      return pvr_tess_iv_mul(a, b, bit_size, &ab) &&
+             pvr_tess_iv_add(ab, c, bit_size, out);
+   }
+
+   const double as[2] = { a.lo, a.hi };
+   const double bs[2] = { b.lo, b.hi };
+   const double cs[2] = { c.lo, c.hi };
+   double lo = +INFINITY, hi = -INFINITY;
+   for (unsigned i = 0U; i < 2U; i++) {
+      for (unsigned j = 0U; j < 2U; j++) {
+         for (unsigned k = 0U; k < 2U; k++) {
+            double plo = 0.0, phi = 0.0;
+            if (!pvr_tess_iv_fma_point(as[i], bs[j], cs[k], bit_size,
+                                       &plo, &phi))
+               return false;
+            lo = MIN2(lo, plo);
+            hi = MAX2(hi, phi);
+         }
+      }
+   }
+   return pvr_tess_iv_finalize(lo, hi, bit_size, out);
+}
+
+static bool
+pvr_tess_iv_flrp(struct pvr_tess_interval a, struct pvr_tess_interval b,
+                 struct pvr_tess_interval t, unsigned bit_size,
+                 struct pvr_tess_interval *out)
+{
+   if (!isfinite(a.lo) || !isfinite(a.hi) ||
+       !isfinite(b.lo) || !isfinite(b.hi) ||
+       !isfinite(t.lo) || !isfinite(t.hi))
+      return false;
+
+   /* Evaluate a + t * (b - a) over the 8 vertices of the multilinear box,
+    * enclosing both exact flrp and rounded fma/add+mul decompositions.
+    */
+   const double as[2] = { a.lo, a.hi };
+   const double bs[2] = { b.lo, b.hi };
+   const double ts[2] = { t.lo, t.hi };
+   double lo = +INFINITY, hi = -INFINITY;
+   for (unsigned i = 0U; i < 2U; i++) {
+      for (unsigned j = 0U; j < 2U; j++) {
+         double dlo = 0.0, dhi = 0.0;
+         if (!pvr_tess_iv_exact_add(bs[j], -as[i], &dlo, &dhi))
+            return false;
+         dlo = pvr_tess_round_down_f(dlo, bit_size);
+         dhi = pvr_tess_round_up_f(dhi, bit_size);
+         if (!isfinite(dlo) || !isfinite(dhi))
+            return false;
+         for (unsigned k = 0U; k < 2U; k++) {
+            double p0l = 0.0, p0h = 0.0, p1l = 0.0, p1h = 0.0;
+            if (!pvr_tess_iv_fma_point(ts[k], dlo, as[i], bit_size, &p0l, &p0h) ||
+                !pvr_tess_iv_fma_point(ts[k], dhi, as[i], bit_size, &p1l, &p1h))
+               return false;
+            lo = MIN2(lo, MIN2(p0l, p1l));
+            hi = MAX2(hi, MAX2(p0h, p1h));
+         }
+      }
+   }
+   return pvr_tess_iv_finalize(lo, hi, bit_size, out);
+}
+
+/* Sound conservative interval bound on a scalar tessellation factor value.
+ * Returns true if `s` is guaranteed non-NaN and contained in *iv_out.
+ * Never underestimates.
  */
 static bool
-pvr_tess_scalar_upper_bound(nir_scalar s, unsigned depth, float *bound_out)
+pvr_tess_scalar_interval(nir_scalar s, unsigned depth,
+                         struct pvr_tess_interval *iv_out)
 {
    if (depth > 16U || !s.def)
       return false;
@@ -161,76 +479,185 @@ pvr_tess_scalar_upper_bound(nir_scalar s, unsigned depth, float *bound_out)
    s = nir_scalar_chase_movs(s);
    if (!s.def || (s.def->bit_size != 32U && s.def->bit_size != 16U))
       return false;
+   const unsigned bs = s.def->bit_size;
 
    if (nir_scalar_is_const(s)) {
-      const float f = (float)nir_scalar_as_float(s);
-      if (isnan(f)) {
-         /* NaN culls outer edges and clamps inner factors to lower bound. */
-         *bound_out = 1.0f;
-         return true;
-      }
-      if (!isfinite(f)) {
-         if (f < 0.0f) {
-            *bound_out = 1.0f;
-            return true;
-         }
+      const double v = nir_scalar_as_float(s);
+      if (!isfinite(v))
          return false;
-      }
-      if (f > 64.0f)
-         return false;
-      *bound_out = MAX2(f, 0.0f);
+      iv_out->lo = v;
+      iv_out->hi = v;
       return true;
    }
 
    if (nir_scalar_is_alu(s)) {
-      switch (nir_scalar_alu_op(s)) {
-      case nir_op_fsat:
-         *bound_out = 1.0f;
-         return true;
-      case nir_op_f2f32:
-         return pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 0),
-                                            depth + 1U, bound_out);
-      case nir_op_f2f16: {
-         float b = 64.0f;
-         if (!pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 0),
-                                          depth + 1U, &b))
-            return false;
-         /* Round up to an integer (exact in FP16 for 0..64) so rounding
-          * cannot exceed the reported upper bound.
-          */
-         *bound_out = ceilf(b);
+      const nir_op op = nir_scalar_alu_op(s);
+      switch (op) {
+      case nir_op_fsat: {
+         struct pvr_tess_interval x;
+         if (pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 0),
+                                      depth + 1U, &x)) {
+            iv_out->lo = CLAMP(x.lo, 0.0, 1.0);
+            iv_out->hi = CLAMP(x.hi, 0.0, 1.0);
+            return true;
+         }
+         /* util_min_num(util_max_num(x, 0), 1) maps NaN/±Inf into [0, 1]. */
+         iv_out->lo = 0.0;
+         iv_out->hi = 1.0;
          return true;
       }
+      case nir_op_f2f32:
+         return pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 0),
+                                         depth + 1U, iv_out);
+      case nir_op_f2f16: {
+         struct pvr_tess_interval x;
+         if (!pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 0),
+                                       depth + 1U, &x))
+            return false;
+         return pvr_tess_iv_finalize(x.lo, x.hi, 16U, iv_out);
+      }
+      case nir_op_fabs: {
+         struct pvr_tess_interval x;
+         if (!pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 0),
+                                       depth + 1U, &x))
+            return false;
+         if (x.lo >= 0.0) {
+            *iv_out = x;
+         } else if (x.hi <= 0.0) {
+            iv_out->lo = -x.hi;
+            iv_out->hi = -x.lo;
+         } else {
+            iv_out->lo = 0.0;
+            iv_out->hi = MAX2(-x.lo, x.hi);
+         }
+         return true;
+      }
+      case nir_op_fneg: {
+         struct pvr_tess_interval x;
+         if (!pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 0),
+                                       depth + 1U, &x))
+            return false;
+         iv_out->lo = -x.hi;
+         iv_out->hi = -x.lo;
+         return true;
+      }
+      case nir_op_ffloor:
+      case nir_op_fceil:
+      case nir_op_ftrunc:
+      case nir_op_fround_even: {
+         struct pvr_tess_interval x;
+         if (!pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 0),
+                                       depth + 1U, &x))
+            return false;
+         double lo = x.lo, hi = x.hi;
+         if (op == nir_op_ffloor) {
+            if (isfinite(lo)) lo = floor(lo);
+            if (isfinite(hi)) hi = floor(hi);
+         } else if (op == nir_op_fceil) {
+            if (isfinite(lo)) lo = ceil(lo);
+            if (isfinite(hi)) hi = ceil(hi);
+         } else if (op == nir_op_ftrunc) {
+            if (isfinite(lo)) lo = trunc(lo);
+            if (isfinite(hi)) hi = trunc(hi);
+         } else {
+            if (isfinite(lo)) lo = _mesa_roundeven(lo);
+            if (isfinite(hi)) hi = _mesa_roundeven(hi);
+         }
+         return pvr_tess_iv_finalize(lo, hi, bs, iv_out);
+      }
+      case nir_op_fadd:
+      case nir_op_fsub: {
+         struct pvr_tess_interval a, b;
+         if (!pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 0),
+                                       depth + 1U, &a) ||
+             !pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 1),
+                                       depth + 1U, &b))
+            return false;
+         if (op == nir_op_fsub) {
+            const double tmp = b.lo;
+            b.lo = -b.hi;
+            b.hi = -tmp;
+         }
+         return pvr_tess_iv_add(a, b, bs, iv_out);
+      }
+      case nir_op_fmul: {
+         struct pvr_tess_interval a, b;
+         if (!pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 0),
+                                       depth + 1U, &a) ||
+             !pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 1),
+                                       depth + 1U, &b))
+            return false;
+         return pvr_tess_iv_mul(a, b, bs, iv_out);
+      }
+      case nir_op_ffma:
+      case nir_op_ffma_weak: {
+         struct pvr_tess_interval a, b, c;
+         if (!pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 0),
+                                       depth + 1U, &a) ||
+             !pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 1),
+                                       depth + 1U, &b) ||
+             !pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 2),
+                                       depth + 1U, &c))
+            return false;
+         return pvr_tess_iv_fma(a, b, c, bs, iv_out);
+      }
+      case nir_op_flrp: {
+         struct pvr_tess_interval a, b, t;
+         if (!pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 0),
+                                       depth + 1U, &a) ||
+             !pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 1),
+                                       depth + 1U, &b) ||
+             !pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 2),
+                                       depth + 1U, &t))
+            return false;
+         return pvr_tess_iv_flrp(a, b, t, bs, iv_out);
+      }
       case nir_op_fmin: {
-         float b0 = 64.0f, b1 = 64.0f;
-         const bool ok0 = pvr_tess_scalar_upper_bound(
-            nir_scalar_chase_alu_src(s, 0), depth + 1U, &b0);
-         const bool ok1 = pvr_tess_scalar_upper_bound(
-            nir_scalar_chase_alu_src(s, 1), depth + 1U, &b1);
+         struct pvr_tess_interval a, b;
+         const bool ok0 = pvr_tess_scalar_interval(
+            nir_scalar_chase_alu_src(s, 0), depth + 1U, &a);
+         const bool ok1 = pvr_tess_scalar_interval(
+            nir_scalar_chase_alu_src(s, 1), depth + 1U, &b);
          if (!ok0 && !ok1)
             return false;
-         *bound_out = (ok0 && ok1) ? MIN2(b0, b1) : (ok0 ? b0 : b1);
+         if (ok0 && ok1) {
+            iv_out->lo = MIN2(a.lo, b.lo);
+            iv_out->hi = MIN2(a.hi, b.hi);
+         } else {
+            const struct pvr_tess_interval known = ok0 ? a : b;
+            iv_out->lo = -INFINITY;
+            iv_out->hi = known.hi;
+         }
          return true;
       }
       case nir_op_fmax: {
-         float b0 = 64.0f, b1 = 64.0f;
-         if (!pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 0),
-                                          depth + 1U, &b0) ||
-             !pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 1),
-                                          depth + 1U, &b1))
+         struct pvr_tess_interval a, b;
+         const bool ok0 = pvr_tess_scalar_interval(
+            nir_scalar_chase_alu_src(s, 0), depth + 1U, &a);
+         const bool ok1 = pvr_tess_scalar_interval(
+            nir_scalar_chase_alu_src(s, 1), depth + 1U, &b);
+         if (!ok0 && !ok1)
             return false;
-         *bound_out = MAX2(b0, b1);
+         if (ok0 && ok1) {
+            iv_out->lo = MAX2(a.lo, b.lo);
+            iv_out->hi = MAX2(a.hi, b.hi);
+         } else {
+            const struct pvr_tess_interval known = ok0 ? a : b;
+            iv_out->lo = known.lo;
+            iv_out->hi = +INFINITY;
+         }
          return true;
       }
       case nir_op_bcsel:
       case nir_op_b32csel: {
-         float b1 = 64.0f, b2 = 64.0f;
-         if (!pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 1),
-                                          depth + 1U, &b1) ||
-             !pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 2),
-                                          depth + 1U, &b2))
+         struct pvr_tess_interval a, b;
+         if (!pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 1),
+                                       depth + 1U, &a) ||
+             !pvr_tess_scalar_interval(nir_scalar_chase_alu_src(s, 2),
+                                       depth + 1U, &b))
             return false;
-         *bound_out = MAX2(b1, b2);
+         iv_out->lo = MIN2(a.lo, b.lo);
+         iv_out->hi = MAX2(a.hi, b.hi);
          return true;
       }
       default:
@@ -240,23 +667,40 @@ pvr_tess_scalar_upper_bound(nir_scalar s, unsigned depth, float *bound_out)
 
    if (nir_def_instr(s.def)->type == nir_instr_type_phi) {
       nir_phi_instr *phi = nir_def_as_phi(s.def);
-      float best = 0.0f;
+      double lo = +INFINITY, hi = -INFINITY;
       bool any = false;
       nir_foreach_phi_src (src, phi) {
-         float bs = 64.0f;
-         if (!pvr_tess_scalar_upper_bound(nir_get_scalar(src->src.ssa, s.comp),
-                                          depth + 1U, &bs))
+         struct pvr_tess_interval arm;
+         if (!pvr_tess_scalar_interval(nir_get_scalar(src->src.ssa, s.comp),
+                                       depth + 1U, &arm) ||
+             !isfinite(arm.lo) || !isfinite(arm.hi))
             return false;
-         best = any ? MAX2(best, bs) : bs;
+         lo = any ? MIN2(lo, arm.lo) : arm.lo;
+         hi = any ? MAX2(hi, arm.hi) : arm.hi;
          any = true;
       }
-      if (!any)
+      if (!any || lo > hi)
          return false;
-      *bound_out = best;
+      iv_out->lo = lo;
+      iv_out->hi = hi;
       return true;
    }
 
    return false;
+}
+
+static bool
+pvr_tess_scalar_upper_bound(nir_scalar s, unsigned depth, float *bound_out)
+{
+   struct pvr_tess_interval iv;
+   if (!pvr_tess_scalar_interval(s, depth, &iv))
+      return false;
+   if (!isfinite(iv.lo) || !isfinite(iv.hi) || iv.hi > 64.0)
+      return false;
+   *bound_out = (float)MAX2(iv.hi, 0.0);
+   if ((double)*bound_out < MAX2(iv.hi, 0.0))
+      *bound_out = nextafterf(*bound_out, +INFINITY);
+   return isfinite(*bound_out) && *bound_out <= 64.0f;
 }
 
 static uint8_t
