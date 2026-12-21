@@ -12676,7 +12676,7 @@ pvr_volcanic_tess_can_hw_indirect(const struct pvr_volcanic_cmd_buffer *cmd,
    if (cmd->status != VK_SUCCESS || !gfx_sub || !pipe || cmd->xfb.active ||
        pipe->graphics.tess_has_gs ||
        (tess_flags & (PVR_VOLCANIC_TESS_GRID_BIT | PVR_VOLCANIC_TESS_COUNT_ONLY_BIT)) ||
-       gfx_sub->indirect_draws.size || gfx_sub->has_xfb_writes ||
+       gfx_sub->has_xfb_writes ||
        patch_count == 0ULL || patch_count > UINT32_MAX) {
       pvr_volcanic_diag_set_ind_reason(rsn_out, PVR_DIAG_IND_TESS_OTHER);
       return false;
