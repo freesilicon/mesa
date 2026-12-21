@@ -72,6 +72,7 @@ main(void)
       PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_GFX);
       PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_GS);
       PVR_DIAG_IND_TESS_OVF_ADD(128ULL, 64ULL);
+      PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(4096ULL, 24576ULL, 2ULL);
    }
    CHECK(atomic_load_explicit(&g_diag.fence_wait_count, memory_order_relaxed) == 0U);
    CHECK(atomic_load_explicit(&g_diag.sub_cmd_count[PVR_DIAG_SUB_GFX],
@@ -83,6 +84,12 @@ main(void)
    CHECK(atomic_load_explicit(&g_diag.max_tess_ovf_patches,
                               memory_order_relaxed) == 0U);
    CHECK(atomic_load_explicit(&g_diag.max_tess_ovf_lvl,
+                              memory_order_relaxed) == 0U);
+   CHECK(atomic_load_explicit(&g_diag.max_tess_ovf_tot_v,
+                              memory_order_relaxed) == 0U);
+   CHECK(atomic_load_explicit(&g_diag.max_tess_ovf_tot_i,
+                              memory_order_relaxed) == 0U);
+   CHECK(atomic_load_explicit(&g_diag.tess_ovf_reg_draws,
                               memory_order_relaxed) == 0U);
 
    /* Enabled path: attribution, nesting, early return, and TLS isolation. */
@@ -167,6 +174,9 @@ main(void)
    /* Indirect fallback reason counters + tess overflow high-water marks. */
    PVR_DIAG_IND_TESS_OVF_ADD(80ULL, 12ULL);
    PVR_DIAG_IND_TESS_OVF_ADD(32ULL, 64ULL);
+   PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(1024ULL, 3072ULL, 1ULL);
+   PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(512ULL, 6144ULL, 0ULL);
+   PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(2048ULL, 1536ULL, 2ULL);
    PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_TESS_OTHER);
    PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_GS);
    PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_GS);
@@ -225,6 +235,8 @@ main(void)
                       "\"gs\":2,\"xfb\":1,\"base\":1,\"barrier\":1,"
                       "\"order\":1,\"other\":1,"
                       "\"max_tess_ovf_patches\":80,\"max_tess_ovf_lvl\":64,"
+                      "\"max_tess_ovf_tot_v\":2048,\"max_tess_ovf_tot_i\":6144,"
+                      "\"tess_ovf_reg_draws\":3,"
                       "\"w_args\":1,\"w_comp_gs\":2,\"w_comp_tess\":3,"
                       "\"w_tail\":1,\"w_err\":1}}") != NULL);
    CHECK(strstr(line, "\"wait_ms\":{\"app\":1,\"xfer\":11,\"qry\":3,"
@@ -260,6 +272,12 @@ main(void)
                          memory_order_relaxed);
    atomic_store_explicit(&g_diag.max_tess_ovf_lvl, UINT64_MAX,
                          memory_order_relaxed);
+   atomic_store_explicit(&g_diag.max_tess_ovf_tot_v, UINT64_MAX,
+                         memory_order_relaxed);
+   atomic_store_explicit(&g_diag.max_tess_ovf_tot_i, UINT64_MAX,
+                         memory_order_relaxed);
+   atomic_store_explicit(&g_diag.tess_ovf_reg_draws, UINT64_MAX,
+                         memory_order_relaxed);
    g_diag.seq = UINT64_MAX - 1U;
    n = pvr_diag_format_sample(line, sizeof(line), UINT64_MAX);
    CHECK(n > 0 && n < PVR_DIAG_LINE_MAX);
@@ -284,6 +302,12 @@ main(void)
    CHECK(atomic_load_explicit(&g_diag.max_tess_ovf_patches,
                               memory_order_relaxed) == 0U);
    CHECK(atomic_load_explicit(&g_diag.max_tess_ovf_lvl,
+                              memory_order_relaxed) == 0U);
+   CHECK(atomic_load_explicit(&g_diag.max_tess_ovf_tot_v,
+                              memory_order_relaxed) == 0U);
+   CHECK(atomic_load_explicit(&g_diag.max_tess_ovf_tot_i,
+                              memory_order_relaxed) == 0U);
+   CHECK(atomic_load_explicit(&g_diag.tess_ovf_reg_draws,
                               memory_order_relaxed) == 0U);
 
    /* Multi-slice polling wait emits one logical sample with full elapsed ms,

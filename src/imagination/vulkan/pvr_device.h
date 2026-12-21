@@ -236,10 +236,12 @@ struct pvr_device {
       struct pvr_volcanic_pipeline *tess_prefix_pipeline;
       /* Device-shared direct-GS GPU compaction pipelines guarded by
        * tess_gen_mtx: exclusive prefix sum over slot counts + dense 32-bit
-       * index buffer fill.
+       * index buffer fill, plus a single-dispatch fused variant for
+       * slot_count <= 64.
        */
       struct pvr_volcanic_pipeline *gs_prefix_pipeline;
       struct pvr_volcanic_pipeline *gs_idx_fill_pipeline;
+      struct pvr_volcanic_pipeline *gs_compact_fused_pipeline;
 #define PVR_VOLCANIC_USC_PROG_CACHE_SIZE 128U
 #define PVR_VOLCANIC_USC_PROG_CACHE_MAX_DW 160U
       simple_mtx_t usc_prog_cache_mtx;

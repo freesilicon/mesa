@@ -3388,12 +3388,13 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
 
    /* Level three now proves tess_max_level=3 and takes zero-readback HW
     * indirect even at 100 patches. Level thirty-three (non-power-of-two,
-    * exceeding 2 MiB at 100 patches) exercises the fused VS with both general
-    * generation (simultaneous use + overflow replay) and count-only recording.
-    * Sixteen and thirty-two keep the static grid, including across store/load
-    * job boundaries.
+    * ~4.5 MiB at 100 patches) now also fits under the 16 MiB multi-patch
+    * hw_indirect gate; at 200 patches it exceeds the index cap and exercises
+    * the fused VS with both general generation (simultaneous use + overflow
+    * replay) and count-only recording. Sixteen and thirty-two keep the static
+    * grid, including across store/load job boundaries.
     */
-   const unsigned levels[] = { 3, 33, 16, 32, 33 };
+   const unsigned levels[] = { 3, 33, 33, 16, 32, 33 };
    for (unsigned i = 0; i < ARRAY_SIZE(levels); i++) {
       uint32_t code[ARRAY_SIZE(spv_tess4_tcs)];
       memcpy(code, spv_tess4_tcs, sizeof(code));
@@ -3420,12 +3421,13 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
       assert(v->graphics.vs_gs_out_va_count == (eval_vs ? 4 : 2));
       assert(!!v->graphics.tes_cs_pipeline == !eval_vs);
       const unsigned draws = eval_vs ? 2 : 50;
-      const unsigned patches = levels[i] == 32 ? 200 : 100;
-      const bool count_only = levels[i] == 33 && i != 1;
+      const bool ovf_33 = (i == 2 || i == 5);
+      const unsigned patches = (levels[i] == 32 || ovf_33) ? 200 : 100;
+      const bool count_only = (i == 5);
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-         .flags = i <= 1 ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT : 0,
+         .flags = i <= 2 ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT : 0,
       }) == VK_SUCCESS);
       p_vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
          .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -3449,14 +3451,14 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
             assert(sub->color_load_mask == 1 && !sub->color_clear_mask);
          if (count_only) {
             assert(!pre->tess_resets.size && sub->indirect_draws.size);
-         } else if (levels[i] == 3) {
+         } else if (levels[i] == 3 || i == 1) {
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
             assert(pre->tess_resets.size == 2 * sizeof(*r));
             assert(r[0].draw_cmd_map && r[1].draw_cmd_map);
             assert(r[0].draw_cmd_map != r[1].draw_cmd_map);
             assert(r[0].patch_count == patches && r[1].patch_count == patches);
             assert(!sub->indirect_draws.size && !sub->geom_wait_frag);
-         } else if (levels[i] == 33) {
+         } else if (i == 2) {
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
             assert(pre->tess_resets.size == 2 * sizeof(*r));
             assert(r[0].draw_cmd_map && r[1].draw_cmd_map);

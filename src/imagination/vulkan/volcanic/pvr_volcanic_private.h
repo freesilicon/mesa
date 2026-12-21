@@ -2223,6 +2223,10 @@ VkResult pvr_volcanic_get_gs_compact_pipelines(
    struct pvr_volcanic_pipeline **prefix_out,
    struct pvr_volcanic_pipeline **idx_fill_out);
 
+VkResult pvr_volcanic_get_gs_compact_fused_pipeline(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline **pipeline_out);
+
 VkResult pvr_volcanic_get_tess_gen_pipeline(
    struct pvr_device *device,
    uint32_t tess_domain,
