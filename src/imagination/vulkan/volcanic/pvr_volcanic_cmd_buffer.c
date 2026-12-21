@@ -13699,13 +13699,165 @@ pvr_volcanic_init_work_compute_sub(struct pvr_volcanic_cmd_buffer *work,
    pvr_csb_init(work->device, PVR_CMD_STREAM_TYPE_COMPUTE, &comp_sub->control_stream);
 }
 
+#define PVR_VOLCANIC_GS_BATCH_SCRATCH_BUDGET \
+   PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_TOTAL_BYTES
+
+struct pvr_volcanic_gs_batch_entry {
+   const struct pvr_volcanic_indirect_draw *draw;
+   void *counts;
+   void *maps[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   uint64_t stream_va[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   uint32_t strides[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   uint32_t slot_count;
+   uint32_t capacity;
+   uint32_t width;
+   bool discard;
+};
+
+struct pvr_volcanic_gs_batch {
+   struct pvr_volcanic_sub_cmd *sub;
+   struct pvr_volcanic_sub_cmd comp;
+   struct util_dynarray entries;
+   uint64_t scratch_bytes;
+   bool comp_initialized;
+   bool prev_may_alias_mem;
+};
+
+static void
+pvr_volcanic_restore_draw_state(struct pvr_volcanic_cmd_buffer *work,
+                                const struct pvr_volcanic_indirect_draw *draw)
+{
+   work->xfb.active = draw->xfb_active;
+   work->draw = draw->state;
+   work->vk.dynamic_graphics_state = draw->dynamic;
+   memcpy(work->xfb.buffers, draw->bindings, sizeof(draw->bindings));
+}
+
+static bool
+pvr_volcanic_gs_may_alias_mem(const struct pvr_volcanic_cmd_buffer *work,
+                              const struct pvr_volcanic_pipeline *pipe)
+{
+   const struct pvr_volcanic_pipeline *cs = pipe->graphics.gs_cs_pipeline;
+   if (!cs)
+      return true;
+   if (cs->compute.push_consts_range.count > 0U ||
+       cs->compute.desc_set_in_memory_mask != 0U)
+      return true;
+   u_foreach_bit (s, cs->compute.desc_set_used_mask) {
+      if (s >= PVR_MAX_DESCRIPTOR_SETS)
+         continue;
+      const struct pvr_descriptor_set *set = work->draw.gfx_desc_sets[s];
+      if (!set || !set->layout)
+         continue;
+      if (set->layout->has_update_after_bind ||
+          set->layout->has_mutable_descriptor)
+         return true;
+      for (unsigned b = 0; b < set->layout->binding_count; b++) {
+         switch (set->layout->bindings[b].type) {
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+            return true;
+         default:
+            break;
+         }
+      }
+   }
+   return false;
+}
+
+static void
+pvr_volcanic_gs_batch_discard(struct pvr_volcanic_gs_batch *batch)
+{
+   if (batch->comp_initialized) {
+      pvr_csb_finish(&batch->comp.control_stream);
+      util_dynarray_fini(&batch->comp.shmem_patches);
+      util_dynarray_fini(&batch->comp.tess_resets);
+      batch->comp_initialized = false;
+   }
+   util_dynarray_fini(&batch->entries);
+   batch->scratch_bytes = 0U;
+   batch->prev_may_alias_mem = false;
+}
+
+static VkResult
+pvr_volcanic_gs_batch_flush(struct pvr_volcanic_cmd_buffer *work,
+                            struct pvr_volcanic_gs_batch *batch)
+{
+   const unsigned count =
+      util_dynarray_num_elements(&batch->entries,
+                                 struct pvr_volcanic_gs_batch_entry);
+   if (!count) {
+      pvr_volcanic_gs_batch_discard(batch);
+      return work->status;
+   }
+
+   if (work->status != VK_SUCCESS || !batch->comp_initialized) {
+      VkResult err = work->status;
+      pvr_volcanic_gs_batch_discard(batch);
+      return err;
+   }
+
+   /* Pass 1: submit and wait once for all batched GS CDM dispatches. */
+   VkResult res = pvr_volcanic_run_work_compute_sub(work, &batch->comp);
+   batch->comp_initialized = false;
+   if (res != VK_SUCCESS) {
+      util_dynarray_fini(&batch->entries);
+      batch->scratch_bytes = 0U;
+      batch->prev_may_alias_mem = false;
+      return res;
+   }
+
+   /* Pass 2: compact, scatter XFB, and draw in exact original order. */
+   util_dynarray_foreach(&batch->entries, struct pvr_volcanic_gs_batch_entry, entry) {
+      pvr_volcanic_restore_draw_state(work, entry->draw);
+      const struct pvr_volcanic_pipeline *pipe = work->draw.gfx_pipeline;
+
+      uint32_t vertices[PVR_VOLCANIC_XFB_MAX_STREAMS] = { 0 };
+      for (unsigned s = 0; s < ARRAY_SIZE(entry->strides); s++) {
+         if (entry->maps[s]) {
+            vertices[s] = pvr_volcanic_compact_gs_stream(
+               entry->maps[s], entry->strides[s], s, entry->counts,
+               entry->slot_count, entry->capacity, entry->width);
+         }
+      }
+
+      res = pvr_volcanic_scatter_gs_stream_xfb(work, pipe, vertices, entry->maps);
+      if (res != VK_SUCCESS)
+         break;
+
+      if (!entry->discard && vertices[0]) {
+         if (batch->sub->vis_test_base.addr)
+            batch->sub->last_ppp_valid = false;
+         work->draw.is_tess_ibo = false;
+         work->draw.tess_ibo_map = NULL;
+         pvr_volcanic_draw_gs_output(work, entry->stream_va[0],
+                                     entry->maps[0], vertices[0]);
+         if (work->status != VK_SUCCESS) {
+            res = work->status;
+            break;
+         }
+      }
+   }
+
+   util_dynarray_fini(&batch->entries);
+   batch->scratch_bytes = 0U;
+   batch->prev_may_alias_mem = false;
+   return res;
+}
+
 /* A slot holds the worst-case expanded strip of one invocation. Limit
  * the entire scratch allocation, including counts and additional streams,
  * and split before dispatch: retrying a GS can repeat shader side effects.
  */
 static VkResult
 pvr_volcanic_run_gs(struct pvr_volcanic_cmd_buffer *work,
-                    struct pvr_volcanic_gs_params *params, uint64_t primitives)
+                    struct pvr_volcanic_gs_params *params,
+                    uint64_t primitives,
+                    struct pvr_volcanic_gs_batch *batch,
+                    const struct pvr_volcanic_indirect_draw *draw)
 {
    if (!primitives)
       return VK_SUCCESS;
@@ -13732,6 +13884,34 @@ pvr_volcanic_run_gs(struct pvr_volcanic_cmd_buffer *work,
    if (!limit)
       return vk_error(work->device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
+   bool use_batch = batch && draw && !pipe->graphics.tess_has_gs;
+   uint64_t entry_bytes = 0U;
+   if (use_batch) {
+      if (primitives > limit) {
+         use_batch = false;
+      } else {
+         const uint64_t slots64 = primitives * invocations;
+         entry_bytes = ALIGN_POT(
+            MAX2(slots64 * sizeof(struct pvr_volcanic_gs_counts), 64ULL), 64ULL);
+         for (unsigned s = 0; s < ARRAY_SIZE(strides); s++) {
+            if (!strides[s])
+               continue;
+            entry_bytes +=
+               ALIGN_POT(MAX2(slots64 * capacity * strides[s], 64ULL), 64ULL);
+         }
+         if (entry_bytes > PVR_VOLCANIC_GS_BATCH_SCRATCH_BUDGET)
+            use_batch = false;
+      }
+      if (batch->entries.size > 0U &&
+          (!use_batch ||
+           batch->scratch_bytes > PVR_VOLCANIC_GS_BATCH_SCRATCH_BUDGET - entry_bytes)) {
+         VkResult flush_res = pvr_volcanic_gs_batch_flush(work, batch);
+         if (flush_res != VK_SUCCESS)
+            return flush_res;
+         pvr_volcanic_restore_draw_state(work, draw);
+      }
+   }
+
    const uint32_t slots = limit * invocations;
    void *counts;
    VkResult res = pvr_volcanic_alloc_gs_scratch(
@@ -13747,6 +13927,51 @@ pvr_volcanic_run_gs(struct pvr_volcanic_cmd_buffer *work,
          work, (uint64_t)slots * capacity * strides[s], &params->stream_va[s], &maps[s]);
       if (res != VK_SUCCESS)
          return res;
+   }
+
+   if (use_batch) {
+      params->first_prim = 0U;
+      params->instance_offset = 0U;
+      params->slot_count = slots;
+      /* Invalid indexed primitives never enter the GS body. */
+      memset(counts, 0, params->slot_count * sizeof(struct pvr_volcanic_gs_counts));
+      pvr_dev_addr_t addr;
+      if (!pvr_volcanic_cmd_upload(work, sizeof(*params), 64, params, &addr))
+         return work->status;
+      if (!batch->comp_initialized) {
+         pvr_volcanic_init_work_compute_sub(work, &batch->comp);
+         batch->comp_initialized = true;
+      }
+      const bool cur_may_alias = pvr_volcanic_gs_may_alias_mem(work, pipe);
+      if (batch->comp.dispatch_count > 0U &&
+          (batch->sub->uses_barrier || batch->prev_may_alias_mem || cur_may_alias)) {
+         pvr_volcanic_emit_cdm_fence(work, &batch->comp);
+      }
+      pvr_volcanic_emit_compute_dispatch(
+         work, &batch->comp, pipe->graphics.gs_cs_pipeline,
+         DIV_ROUND_UP(params->slot_count, PVR_VOLCANIC_GS_WORKGROUP_SIZE),
+         1, 1, true, addr.addr);
+      if (work->status != VK_SUCCESS)
+         return work->status;
+
+      struct pvr_volcanic_gs_batch_entry *entry =
+         util_dynarray_grow(&batch->entries, struct pvr_volcanic_gs_batch_entry, 1);
+      if (!entry)
+         return vk_error(work->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      *entry = (struct pvr_volcanic_gs_batch_entry){
+         .draw = draw,
+         .counts = counts,
+         .slot_count = slots,
+         .capacity = capacity,
+         .width = width,
+         .discard = discard,
+      };
+      memcpy(entry->maps, maps, sizeof(maps));
+      memcpy(entry->stream_va, params->stream_va, sizeof(params->stream_va));
+      memcpy(entry->strides, strides, sizeof(strides));
+      batch->scratch_bytes += entry_bytes;
+      batch->prev_may_alias_mem = cur_may_alias;
+      return VK_SUCCESS;
    }
 
    for (uint64_t first = 0; first < primitives;) {
@@ -13821,7 +14046,9 @@ static void
 pvr_volcanic_expand_graphics_draw(struct pvr_volcanic_cmd_buffer *cmd,
                                    bool indexed, uint32_t count, uint32_t instances,
                                    uint32_t first, int32_t vertex_offset,
-                                   uint32_t first_instance, uint32_t draw_id)
+                                   uint32_t first_instance, uint32_t draw_id,
+                                   struct pvr_volcanic_gs_batch *gs_batch,
+                                   const struct pvr_volcanic_indirect_draw *draw)
 {
    const struct pvr_volcanic_pipeline *pipe = cmd->draw.gfx_pipeline;
    if (!pipe || !pipe->graphics.has_gs) {
@@ -13890,7 +14117,8 @@ pvr_volcanic_expand_graphics_draw(struct pvr_volcanic_cmd_buffer *cmd,
       params.vbos[b].stride = stride;
       params.vbos[b].size = (uint32_t)MIN2(cmd->draw.vertex_bindings[b].size, UINT32_MAX);
    }
-   cmd->status = pvr_volcanic_run_gs(cmd, &params, (uint64_t)prim_count * instances);
+   cmd->status = pvr_volcanic_run_gs(cmd, &params, (uint64_t)prim_count * instances,
+                                     gs_batch, draw);
 }
 
 /* The template is immutable and contains no shader data. Its fourth
@@ -14147,7 +14375,7 @@ pvr_volcanic_expand_tess_draw(
             .prim_count = params_map->prims_per_instance,
             .first_patch = params_map->first_patch,
          };
-         res = pvr_volcanic_run_gs(work, &gs, chunk_prims);
+         res = pvr_volcanic_run_gs(work, &gs, chunk_prims, NULL, NULL);
          if (res != VK_SUCCESS)
             return res;
       } else {
@@ -14159,12 +14387,22 @@ pvr_volcanic_expand_tess_draw(
 }
 
 static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
-                                         const struct pvr_volcanic_indirect_draw *draw)
+                                         const struct pvr_volcanic_indirect_draw *draw,
+                                         struct pvr_volcanic_gs_batch *gs_batch)
 {
-   work->xfb.active = draw->xfb_active;
-   work->draw = draw->state;
-   work->vk.dynamic_graphics_state = draw->dynamic;
-   memcpy(work->xfb.buffers, draw->bindings, sizeof(draw->bindings));
+   const struct pvr_volcanic_pipeline *pipe = draw->state.gfx_pipeline;
+   const bool is_gs_draw =
+      (draw->op == PVR_VOLCANIC_DRAW_DIRECT ||
+       draw->op == PVR_VOLCANIC_DRAW_INDIRECT) &&
+      pipe && pipe->graphics.has_gs;
+   if (gs_batch && (!is_gs_draw ||
+                    (draw->op == PVR_VOLCANIC_DRAW_INDIRECT &&
+                     draw->has_count_buffer))) {
+      VkResult flush_res = pvr_volcanic_gs_batch_flush(work, gs_batch);
+      if (flush_res != VK_SUCCESS)
+         return flush_res;
+   }
+   pvr_volcanic_restore_draw_state(work, draw);
    switch (draw->op) {
    case PVR_VOLCANIC_XFB_BEGIN:
    case PVR_VOLCANIC_XFB_END:
@@ -14207,13 +14445,14 @@ static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
       uint32_t vertices = draw->stride && bytes > draw->counter_offset
                              ? (bytes - draw->counter_offset) / draw->stride : 0;
       pvr_volcanic_expand_graphics_draw(work, false, vertices, draw->instance_count,
-                                        0, 0, draw->first_instance, 0);
+                                        0, 0, draw->first_instance, 0, NULL, NULL);
       return work->status;
    }
    case PVR_VOLCANIC_DRAW_DIRECT:
       pvr_volcanic_expand_graphics_draw(work, draw->indexed, draw->count,
                                         draw->instance_count, draw->first,
-                                        draw->vertex_offset, draw->first_instance, 0);
+                                        draw->vertex_offset, draw->first_instance, 0,
+                                        gs_batch, draw);
       return work->status;
    case PVR_VOLCANIC_DRAW_TESS:
       return pvr_volcanic_expand_tess_draw(
@@ -14247,7 +14486,6 @@ static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
       (uint64_t)(draw_count - 1) * draw->stride + size, false, &draw_view, &data);
    if (result != VK_SUCCESS)
       return result;
-   const struct pvr_volcanic_pipeline *pipe = draw->state.gfx_pipeline;
    for (uint32_t i = 0; i < draw_count && work->status == VK_SUCCESS; ++i) {
       work->draw = draw->state;
       const void *args = (const uint8_t *)data + (VkDeviceSize)i * draw->stride;
@@ -14352,12 +14590,14 @@ static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
          VkDrawIndexedIndirectCommand cmd;
          memcpy(&cmd, args, sizeof(cmd));
          pvr_volcanic_expand_graphics_draw(work, true, cmd.indexCount, cmd.instanceCount,
-                                           cmd.firstIndex, cmd.vertexOffset, cmd.firstInstance, i);
+                                           cmd.firstIndex, cmd.vertexOffset, cmd.firstInstance, i,
+                                           gs_batch, draw);
       } else {
          VkDrawIndirectCommand cmd;
          memcpy(&cmd, args, sizeof(cmd));
          pvr_volcanic_expand_graphics_draw(work, false, cmd.vertexCount, cmd.instanceCount,
-                                           cmd.firstVertex, 0, cmd.firstInstance, i);
+                                           cmd.firstVertex, 0, cmd.firstInstance, i,
+                                           gs_batch, draw);
       }
    }
    result = unmap_draw_buffer(work, &draw_view);
@@ -14423,26 +14663,40 @@ VkResult pvr_volcanic_expand_indirect_draws(
     */
    work->render_sub_cmd = sub;
    invalidate_draw_packets(sub);
+   struct pvr_volcanic_gs_batch gs_batch = {
+      .sub = sub,
+      .entries = UTIL_DYNARRAY_INIT,
+   };
    uint32_t cursor = 0;
    const struct util_dynarray *packets = &source->control_stream.deferred_cs_mem;
+   VkResult result = VK_SUCCESS;
    util_dynarray_foreach(&source->indirect_draws, struct pvr_volcanic_indirect_draw, draw) {
-      if (cursor != draw->stream_offset)
+      if (cursor != draw->stream_offset) {
+         result = pvr_volcanic_gs_batch_flush(work, &gs_batch);
+         if (result != VK_SUCCESS)
+            goto out;
          invalidate_draw_packets(sub);
-      VkResult result = pvr_volcanic_copy_draw_packets(&sub->control_stream, packets,
-                                                       cursor, draw->stream_offset);
+      }
+      result = pvr_volcanic_copy_draw_packets(&sub->control_stream, packets,
+                                              cursor, draw->stream_offset);
       if (result != VK_SUCCESS)
-         return result;
+         goto out;
       if (sub->vis_test_base.addr)
          sub->last_ppp_valid = false;
-      result = pvr_volcanic_expand_draw(work, draw);
+      result = pvr_volcanic_expand_draw(work, draw, &gs_batch);
       if (result != VK_SUCCESS)
-         return result;
+         goto out;
       cursor = draw->stream_offset;
    }
-   VkResult result = pvr_volcanic_copy_draw_packets(&sub->control_stream, packets,
-                                                    cursor, packets->size);
+   result = pvr_volcanic_gs_batch_flush(work, &gs_batch);
+   if (result != VK_SUCCESS)
+      goto out;
+   result = pvr_volcanic_copy_draw_packets(&sub->control_stream, packets,
+                                           cursor, packets->size);
    if (result == VK_SUCCESS)
       result = pvr_volcanic_cmd_buffer_end_sub_cmd(work);
+out:
+   pvr_volcanic_gs_batch_discard(&gs_batch);
    return result != VK_SUCCESS ? result : work->status;
 }
 
