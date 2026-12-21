@@ -22432,6 +22432,107 @@ run_rt_slot_seq_tracking_child(void)
       img_bo->is_exported = false;
       assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) == 0);
 
+      /* 5. Cross-submit sequence-tracked submit_batch export elision:
+       *    8 consecutive unfenced pure-graphics vkQueueSubmit() calls must
+       *    perform zero vk_sync_export_sync_file() calls for submit_batch,
+       *    keep batches retained while busy, and retire them all once the
+       *    covering checkpoint/queue sync completes.
+       */
+      g_rt_seq_spy.record_render_submit = false;
+      g_rt_seq_spy.track_frag_syncs = true;
+      g_rt_seq_spy.frag_export_calls = 0U;
+      g_rt_seq_spy.force_timeout = true;
+      g_rt_seq_spy.last_frag_sync_count = 0U;
+      rt_seq_clear_inflight_batches(pvr_q0);
+      assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
+
+      /* Record 8 distinct pure-graphics CBs so each submit creates a non-empty
+       * submit_batch (distinct RT datasets / image views).
+       */
+      for (uint32_t i = 0U; i < 8U; i++) {
+         assert(p_vkResetCommandBuffer(xcb[i], 0U) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(xcb[i], &bi) == VK_SUCCESS);
+         VkRenderingAttachmentInfo xca = att;
+         xca.imageView = views[i];
+         VkRenderingInfo xri = ri;
+         xri.pColorAttachments = &xca;
+         p_vkCmdBeginRendering(xcb[i], &xri);
+         p_vkCmdEndRendering(xcb[i]);
+         assert(p_vkEndCommandBuffer(xcb[i]) == VK_SUCCESS);
+      }
+
+      /* Reset completed_seq check baseline by submitting 8 unfenced submits. */
+      for (uint32_t i = 0U; i < 8U; i++) {
+         assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U,
+            .pCommandBuffers = &xcb[i],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+      }
+      assert(g_rt_seq_spy.frag_export_calls == 0U);
+      {
+         uint32_t seq_batch_count = 0U;
+         simple_mtx_lock(&pvr_q0->volcanic_inflight_mtx);
+         list_for_each_entry (struct pvr_volcanic_deferred_bo_batch,
+                              b,
+                              &pvr_q0->volcanic_inflight_bo_batches,
+                              link) {
+            assert(b->sync_fd == -2);
+            seq_batch_count++;
+         }
+         simple_mtx_unlock(&pvr_q0->volcanic_inflight_mtx);
+         assert(seq_batch_count == 8U);
+      }
+      assert(pvr_dev->vk.check_status &&
+             pvr_dev->vk.check_status(&pvr_dev->vk) == VK_SUCCESS);
+      assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) == 0);
+
+      /* Release busy gate: vkQueueWaitIdle advances completed_seq, and the next
+       * submit retires all 8 seq-tracked batches in one sweep with zero exports.
+       */
+      g_rt_seq_spy.force_timeout = false;
+      assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
+      assert(pvr_q0->volcanic_completed_seq >= pvr_q0->volcanic_submit_seq);
+      assert(pvr_dev->vk.check_status(&pvr_dev->vk) == VK_SUCCESS);
+
+      /* Fenced boundary submit also retires prior completed seq-batches cleanly. */
+      LOAD_DEV(vkCreateFence);
+      LOAD_DEV(vkWaitForFences);
+      LOAD_DEV(vkDestroyFence);
+      VkFence sb_fence = VK_NULL_HANDLE;
+      assert(p_vkCreateFence(device, &(VkFenceCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+      }, NULL, &sb_fence) == VK_SUCCESS);
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &xcb[0],
+      }, sb_fence) == VK_SUCCESS);
+      assert(p_vkWaitForFences(device, 1U, &sb_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+      p_vkDestroyFence(device, sb_fence, NULL);
+      assert(g_rt_seq_spy.frag_export_calls == 0U);
+      assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &xcb[1],
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
+      {
+         uint32_t leftover = 0U;
+         simple_mtx_lock(&pvr_q0->volcanic_inflight_mtx);
+         list_for_each_entry (struct pvr_volcanic_deferred_bo_batch,
+                              b,
+                              &pvr_q0->volcanic_inflight_bo_batches,
+                              link) {
+            leftover++;
+         }
+         simple_mtx_unlock(&pvr_q0->volcanic_inflight_mtx);
+         assert(leftover <= 1U);
+      }
+      g_rt_seq_spy.track_frag_syncs = false;
+      assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) == 0);
+
       g_rt_seq_spy.record_render_submit = false;
       pvr_dev->ws->features.volcanic_direct_kmd_info = orig_direct_kmd;
       rt_seq_clear_inflight_batches(pvr_q0);
@@ -22451,7 +22552,7 @@ run_rt_slot_seq_tracking_child(void)
       p_vkDestroyDevice(device, NULL);
       p_vkDestroyInstance(instance, NULL);
       dlclose(vk_lib);
-      printf("PASS: elide_frag_sync (7/8 intra-CB + 8/10 cross-CB elision, slot-wrap forced sync, unfenced busy skip, submit-end fence, geom_wait_frag_pending + external boundaries)\n");
+      printf("PASS: elide_frag_sync (7/8 intra-CB + 8/10 cross-CB elision, slot-wrap forced sync, unfenced busy skip, submit-end fence, geom_wait_frag_pending + external boundaries, 8/8 seq-tracked submit_batch export elision)\n");
       return 0;
    }
 
@@ -22997,6 +23098,13 @@ run_rt_slot_seq_tracking_child(void)
          list_first_entry(&pvr_q0->volcanic_inflight_bo_batches,
                           struct pvr_volcanic_deferred_bo_batch,
                           link);
+      /* Force fd-backed tracking on head_batch so this subtest continues to
+       * verify SYNC_IOC_FILE_INFO polling suppression and invalidation.
+       */
+      if (head_batch->sync_fd == -2) {
+         head_batch->sync_fd = dup(g_rt_seq_spy.pending_pipe[0]);
+         assert(head_batch->sync_fd >= 0);
+      }
       simple_mtx_unlock(&pvr_q0->volcanic_inflight_mtx);
 
       /* Second submit polls head_batch (pending) and primes busy-head cache. */
@@ -23024,7 +23132,9 @@ run_rt_slot_seq_tracking_child(void)
                               link) == head_batch);
       simple_mtx_unlock(&pvr_q0->volcanic_inflight_mtx);
 
-      /* Clean idle-drain check on q1 with real non-timeout sync export. */
+      /* Clean sequence-tracked submit check on q1: no export_sync_file call,
+       * batch retires cleanly once q1 completes.
+       */
       g_rt_seq_spy.force_timeout = false;
       g_rt_seq_spy.force_export_signaled = true;
       assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
@@ -23033,8 +23143,12 @@ run_rt_slot_seq_tracking_child(void)
          .pCommandBuffers = &cb,
       }, VK_NULL_HANDLE) == VK_SUCCESS);
       simple_mtx_lock(&pvr_q1->volcanic_inflight_mtx);
-      assert(list_is_empty(&pvr_q1->volcanic_inflight_bo_batches));
+      assert(!list_is_empty(&pvr_q1->volcanic_inflight_bo_batches));
+      assert(list_first_entry(&pvr_q1->volcanic_inflight_bo_batches,
+                              struct pvr_volcanic_deferred_bo_batch,
+                              link)->sync_fd == -2);
       simple_mtx_unlock(&pvr_q1->volcanic_inflight_mtx);
+      rt_seq_clear_inflight_batches(pvr_q1);
 
       /* Advancing completed_seq invalidates q0's busy-head cache immediately:
        * the uncached poll runs on head_batch, detects the non-sync_file error,
@@ -23096,10 +23210,10 @@ run_rt_slot_seq_tracking_child(void)
       .commandBufferCount = 1U,
       .pCommandBuffers = &cb,
    }, VK_NULL_HANDLE) == VK_SUCCESS);
-   /* 6 internal passes: 0 per-kick rt_slot exports; only 1 submit_batch export
-    * for the final queue->volcanic_wait_sync.
+   /* 6 internal passes: 0 per-kick rt_slot exports and 0 submit_batch exports
+    * (submit_batch retires via queue checkpoint sequence).
     */
-   assert(g_rt_seq_spy.frag_export_calls == 1U);
+   assert(g_rt_seq_spy.frag_export_calls == 0U);
    assert(pvr_q0->volcanic_submit_seq == 6ULL);
    assert(pvr_q0->volcanic_completed_seq == 0ULL);
    for (uint32_t s = 0U; s < ARRAY_SIZE(primary_rt->rt_datas); s++) {
@@ -23154,7 +23268,7 @@ run_rt_slot_seq_tracking_child(void)
    assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
    pvr_q1->volcanic_completed_seq = 0ULL;
 
-   /* Reuse primary + overflow slots on q0 again with only 1 submit_batch export. */
+   /* Reuse primary + overflow slots on q0 again with 0 submit_batch exports. */
    g_rt_seq_spy.frag_export_calls = 0U;
    g_rt_seq_spy.last_frag_sync_count = 0U;
    assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
@@ -23162,7 +23276,7 @@ run_rt_slot_seq_tracking_child(void)
       .commandBufferCount = 1U,
       .pCommandBuffers = &cb,
    }, VK_NULL_HANDLE) == VK_SUCCESS);
-   assert(g_rt_seq_spy.frag_export_calls == 1U);
+   assert(g_rt_seq_spy.frag_export_calls == 0U);
    assert(pvr_q0->volcanic_submit_seq == 12ULL);
    assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
    assert(pvr_q0->volcanic_completed_seq == 12ULL);
