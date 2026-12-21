@@ -777,6 +777,7 @@ struct pvr_volcanic_shmem_patch {
 #define PVR_VOLCANIC_GS_SCRATCH_SUBALLOCATOR_SIZE (4U * 1024U * 1024U)
 #define PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_BO_SIZE (32ULL * 1024ULL * 1024ULL)
 #define PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_TOTAL_BYTES (32ULL * 1024ULL * 1024ULL)
+#define PVR_VOLCANIC_TESS_POINT_MODE_BIT BITFIELD_BIT(2)
 #define PVR_VOLCANIC_TESS_GRID_BIT BITFIELD_BIT(4)
 #define PVR_VOLCANIC_TESS_COUNT_ONLY_BIT BITFIELD_BIT(5)
 #define PVR_VOLCANIC_TESS_KICK_TRIANGLES (2U * 1024U * 1024U)
@@ -785,6 +786,31 @@ struct pvr_volcanic_tess_limits {
    uint32_t vertices;
    uint32_t indices;
 };
+
+/* Exact worst-case per-patch output counts across all Vulkan tessellation
+ * spacings (equal, fractional_odd, fractional_even) and factors in [1, 64].
+ */
+static inline void
+pvr_volcanic_tess_max_per_patch(uint32_t domain,
+                                bool point_mode,
+                                uint32_t *max_vtx_out,
+                                uint32_t *max_idx_out)
+{
+   uint32_t max_vtx;
+   uint32_t max_idx;
+   if (domain == 0U) {
+      max_vtx = 3169U;
+      max_idx = 18432U;
+   } else if (domain == 1U) {
+      max_vtx = 4225U;
+      max_idx = 24576U;
+   } else {
+      max_vtx = 4160U;
+      max_idx = 8192U;
+   }
+   *max_vtx_out = max_vtx;
+   *max_idx_out = point_mode ? 0U : max_idx;
+}
 
 static inline struct pvr_volcanic_tess_limits
 pvr_volcanic_tess_limits(uint32_t patches, uint32_t stride, uint32_t level,
@@ -1755,7 +1781,10 @@ struct pvr_volcanic_tess_draw_cmd {
    uint32_t cpu_chunk_mode;
    uint32_t chunk_patch_start;
    uint32_t chunk_patch_end;
-   uint32_t pad[10];
+   union {
+      struct pvr_volcanic_dce_non_indexed_draw_data ni;
+      struct pvr_volcanic_dce_indexed_draw_data idx;
+   } hw_draw;
 };
 
 /* Layout of bytes 0..35 MUST match TESS_PARAM_* in pvr_volcanic_tess_gen.cl. */
