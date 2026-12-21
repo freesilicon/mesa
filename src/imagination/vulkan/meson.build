@@ -166,6 +166,11 @@ volcanic_files = files(
   'volcanic/pvr_volcanic_transfer.c',
 )
 
+if get_option('freepvr-diag-telemetry')
+  volcanic_files += files('volcanic/pvr_volcanic_diag_telemetry.c')
+  pvr_flags += '-DPVR_VOLCANIC_DIAG_TELEMETRY'
+endif
+
 pvr_volcanic_tess_gen_spv = custom_target(
   'pvr_volcanic_tess_gen.spv',
   input : files('volcanic/pvr_volcanic_tess_gen.cl'),

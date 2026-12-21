@@ -1,0 +1,105 @@
+/*
+ * Copyright © 2026 FreeSilicon.org
+ * SPDX-License-Identifier: MIT
+ *
+ * Opt-in, compile-time-gated diagnostic telemetry emitter for the PowerVR
+ * Volcanic Vulkan ICD. When PVR_VOLCANIC_DIAG_TELEMETRY is not defined, all
+ * macros compile to zero-cost no-ops with no symbols, strings, or threads.
+ */
+
+#ifndef PVR_VOLCANIC_DIAG_TELEMETRY_H
+#define PVR_VOLCANIC_DIAG_TELEMETRY_H
+
+#include <stdint.h>
+
+enum pvr_diag_op_type {
+   PVR_DIAG_OP_NONE = 0,
+   PVR_DIAG_OP_COMPILE = 1,
+   PVR_DIAG_OP_FENCE_WAIT = 2,
+   PVR_DIAG_OP_SUBMIT = 3,
+   PVR_DIAG_OP_BPTC_TRANSCODE = 4,
+};
+
+struct pvr_diag_op_token {
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+   uint64_t start_ns;
+   int32_t slot;
+   uint8_t type;
+   uint8_t active;
+#else
+   uint8_t unused;
+#endif
+};
+
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+
+#include <stdbool.h>
+
+void pvr_volcanic_diag_telemetry_acquire(void);
+void pvr_volcanic_diag_telemetry_release(void);
+bool pvr_volcanic_diag_telemetry_is_enabled(void);
+
+struct pvr_diag_op_token
+pvr_volcanic_diag_telemetry_op_begin(enum pvr_diag_op_type type);
+void
+pvr_volcanic_diag_telemetry_op_end(struct pvr_diag_op_token token);
+
+void pvr_volcanic_diag_telemetry_present(void);
+uint64_t pvr_volcanic_diag_telemetry_alloc_add(uint64_t bytes,
+                                               uint64_t *epoch_out);
+void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch);
+
+#define PVR_DIAG_ACQUIRE() pvr_volcanic_diag_telemetry_acquire()
+#define PVR_DIAG_RELEASE() pvr_volcanic_diag_telemetry_release()
+
+#define PVR_DIAG_OP_BEGIN(_type) \
+   (pvr_volcanic_diag_telemetry_is_enabled() \
+       ? pvr_volcanic_diag_telemetry_op_begin(_type) \
+       : (struct pvr_diag_op_token){ 0 })
+
+#define PVR_DIAG_OP_END(_tok) \
+   do { \
+      if ((_tok).active) \
+         pvr_volcanic_diag_telemetry_op_end(_tok); \
+   } while (0)
+
+#define PVR_DIAG_PRESENT() \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_present(); \
+   } while (0)
+
+#define PVR_DIAG_ALLOC_ADD(_bo, _bytes) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) { \
+         (_bo)->diag_requested_size = \
+            pvr_volcanic_diag_telemetry_alloc_add((_bytes), \
+                                                  &(_bo)->diag_epoch); \
+      } else { \
+         (_bo)->diag_requested_size = 0U; \
+         (_bo)->diag_epoch = 0U; \
+      } \
+   } while (0)
+
+#define PVR_DIAG_ALLOC_SUB(_bo) \
+   do { \
+      if ((_bo)->diag_requested_size != 0U && \
+          pvr_volcanic_diag_telemetry_is_enabled()) { \
+         pvr_volcanic_diag_telemetry_alloc_sub((_bo)->diag_requested_size, \
+                                               (_bo)->diag_epoch); \
+      } \
+   } while (0)
+
+#else /* !PVR_VOLCANIC_DIAG_TELEMETRY */
+
+#define PVR_DIAG_ACQUIRE() ((void)0)
+#define PVR_DIAG_RELEASE() ((void)0)
+#define PVR_DIAG_OP_BEGIN(_type) ((struct pvr_diag_op_token){ 0 })
+#define PVR_DIAG_OP_END(_tok) ((void)(_tok))
+#define PVR_DIAG_PRESENT() ((void)0)
+#define PVR_DIAG_ALLOC_ADD(_bo, _bytes) ((void)(_bo), (void)(_bytes))
+#define PVR_DIAG_ALLOC_SUB(_bo) ((void)(_bo))
+
+#endif /* PVR_VOLCANIC_DIAG_TELEMETRY */
+
+#endif /* PVR_VOLCANIC_DIAG_TELEMETRY_H */

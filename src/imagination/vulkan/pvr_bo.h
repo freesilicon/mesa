@@ -59,6 +59,10 @@ struct pvr_bo {
    struct pvr_suballocator *cache_allocator;
    bool cpu_mapped;
    uint32_t ref_count;
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+   uint64_t diag_requested_size;
+   uint64_t diag_epoch;
+#endif
 };
 
 #define PVR_SUBALLOC_CACHE_SIZE 64U

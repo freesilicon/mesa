@@ -35,6 +35,7 @@
 #include "pvr_srv.h"
 #include "pvr_srv_job_common.h"
 #include "pvr_srv_sync.h"
+#include "volcanic/pvr_volcanic_diag_telemetry.h"
 #include "util/libsync.h"
 #include "util/macros.h"
 #include "util/os_file.h"
@@ -332,6 +333,11 @@ static VkResult pvr_srv_sync_wait_many(struct vk_device *device,
                                        uint64_t abs_timeout_ns)
 {
    bool wait_any = !!(wait_flags & VK_SYNC_WAIT_ANY);
+   VkResult ret = VK_SUCCESS;
+   struct pvr_diag_op_token diag_tok =
+      (abs_timeout_ns != 0U)
+         ? PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT)
+         : (struct pvr_diag_op_token){ 0 };
 
    while (true) {
       bool have_unsignaled = false;
@@ -342,17 +348,21 @@ static VkResult pvr_srv_sync_wait_many(struct vk_device *device,
                                     waits[i].sync,
                                     wait_any ? 0 : abs_timeout_ns);
 
-         if (result != VK_TIMEOUT && (wait_any || result != VK_SUCCESS))
-            return result;
-         else if (result == VK_TIMEOUT)
+         if (result != VK_TIMEOUT && (wait_any || result != VK_SUCCESS)) {
+            ret = result;
+            goto out;
+         } else if (result == VK_TIMEOUT) {
             have_unsignaled = true;
+         }
       }
 
       if (!have_unsignaled)
          break;
 
-      if (os_time_get_nano() >= abs_timeout_ns)
-         return VK_TIMEOUT;
+      if (os_time_get_nano() >= abs_timeout_ns) {
+         ret = VK_TIMEOUT;
+         goto out;
+      }
 
       /* TODO: Use pvrsrvkm global events to stop busy waiting and for a bonus
        * catch device loss.
@@ -360,7 +370,9 @@ static VkResult pvr_srv_sync_wait_many(struct vk_device *device,
       sched_yield();
    }
 
-   return VK_SUCCESS;
+out:
+   PVR_DIAG_OP_END(diag_tok);
+   return ret;
 }
 
 static VkResult pvr_srv_sync_move(struct vk_device *device,

@@ -245,6 +245,14 @@ option(
                 'vulkan driver',
 )
 
+option(
+  'freepvr-diag-telemetry',
+  type : 'boolean',
+  value : false,
+  description : 'Enable compile-time-gated diagnostic telemetry reporter ' +
+                'for the PowerVR Volcanic Vulkan driver',
+)
+
 option('imagination-uscgen-devices',
   type : 'array',
   value : [],

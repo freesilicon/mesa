@@ -1,0 +1,509 @@
+/*
+ * Copyright © 2026 FreeSilicon.org
+ * SPDX-License-Identifier: MIT
+ *
+ * Independent, process-wide, reference-counted diagnostic telemetry reporter
+ * for the PowerVR Volcanic Vulkan ICD.
+ *
+ * Opt-in (off by default even when compiled in):
+ *   1. Android system property "debug.freepvr.telemetry" == "1" (primary)
+ *   2. Environment variable "FREEPVR_DIAG_TELEMETRY" == "1" (fallback)
+ *
+ * Emits compact (<= 1 KB) schema v1 single-line JSON at ~1 Hz over Android
+ * liblog under the "FreePVRStats" tag. Holds no driver locks and makes no
+ * Vulkan calls from the reporter thread.
+ */
+
+#include "pvr_volcanic_diag_telemetry.h"
+
+#include <inttypes.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "c11/threads.h"
+#include "util/cnd_monotonic.h"
+#include "util/macros.h"
+#include "util/timespec.h"
+#include "util/u_thread.h"
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#include <sys/system_properties.h>
+#endif
+
+#define PVR_DIAG_LOG_TAG        "FreePVRStats"
+#define PVR_DIAG_SCHEMA_VERSION 1
+#define PVR_DIAG_MAX_INFLIGHT   64
+#define PVR_DIAG_SLOT_RESERVED  0xffU
+#define PVR_DIAG_INTERVAL_NS    1000000000ULL
+#define PVR_DIAG_SLOW_OP_MS     100ULL
+#define PVR_DIAG_LINE_MAX       1024
+
+struct pvr_diag_inflight_slot {
+   _Atomic uint8_t state;
+   _Atomic uint64_t start_ns;
+};
+
+struct pvr_diag_state {
+   mtx_t lifecycle_mtx;
+   uint32_t ref_count;
+
+   mtx_t sleep_mtx;
+   struct u_cnd_monotonic sleep_cnd;
+   bool stop;
+   bool thread_running;
+   thrd_t thread;
+
+   _Atomic bool enabled;
+   _Atomic uint64_t epoch;
+   uint64_t epoch_salt;
+   uint64_t seq;
+
+   _Atomic uint64_t compile_count;
+   _Atomic uint64_t compile_ns;
+   _Atomic uint64_t fence_wait_count;
+   _Atomic uint64_t fence_wait_ns;
+   _Atomic uint64_t submit_count;
+   _Atomic uint64_t present_count;
+   _Atomic uint64_t alloc_requested_bytes;
+   _Atomic uint64_t bptc_transcode_count;
+   _Atomic uint64_t bptc_transcode_ns;
+
+   _Atomic uint64_t slow_op_count;
+   _Atomic uint64_t max_op_ms;
+
+   struct pvr_diag_inflight_slot inflight[PVR_DIAG_MAX_INFLIGHT];
+};
+
+static once_flag g_diag_once = ONCE_FLAG_INIT;
+static struct pvr_diag_state g_diag;
+
+static void pvr_diag_init_once(void)
+{
+   mtx_init(&g_diag.lifecycle_mtx, mtx_plain);
+   mtx_init(&g_diag.sleep_mtx, mtx_plain);
+   u_cnd_monotonic_init(&g_diag.sleep_cnd);
+}
+
+static inline uint64_t pvr_diag_mono_ns(void)
+{
+   struct timespec ts = { 0 };
+   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+      return 0U;
+   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t pvr_diag_splitmix64(uint64_t x)
+{
+   x += 0x9e3779b97f4a7c15ULL;
+   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+   x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+   return x ^ (x >> 31);
+}
+
+static uint64_t pvr_diag_generate_epoch(uint64_t salt)
+{
+   struct timespec rt = { 0 };
+   clock_gettime(CLOCK_REALTIME, &rt);
+   uint64_t rt_ns = (uint64_t)rt.tv_sec * 1000000000ULL + (uint64_t)rt.tv_nsec;
+   uint64_t mono_ns = pvr_diag_mono_ns();
+   uint64_t pid = (uint64_t)(uint32_t)getpid();
+   uint64_t mixed = pvr_diag_splitmix64(mono_ns ^ (pid << 32));
+   mixed = pvr_diag_splitmix64(mixed ^ rt_ns);
+   mixed = pvr_diag_splitmix64(mixed ^ salt);
+   return mixed != 0U ? mixed : 1U;
+}
+
+static bool pvr_diag_read_opt_in(void)
+{
+#ifdef __ANDROID__
+   char prop[PROP_VALUE_MAX] = { 0 };
+   if (__system_property_get("debug.freepvr.telemetry", prop) > 0 &&
+       strcmp(prop, "1") == 0) {
+      return true;
+   }
+#endif
+   const char *env = getenv("FREEPVR_DIAG_TELEMETRY");
+   if (env && strcmp(env, "1") == 0)
+      return true;
+   return false;
+}
+
+static void pvr_diag_atomic_max_u64(_Atomic uint64_t *dst, uint64_t val)
+{
+   uint64_t cur = atomic_load_explicit(dst, memory_order_relaxed);
+   while (val > cur) {
+      if (atomic_compare_exchange_weak_explicit(dst, &cur, val,
+                                                memory_order_relaxed,
+                                                memory_order_relaxed)) {
+         break;
+      }
+   }
+}
+
+static const char *pvr_diag_op_name(uint8_t type)
+{
+   switch (type) {
+   case PVR_DIAG_OP_COMPILE:
+      return "compile";
+   case PVR_DIAG_OP_FENCE_WAIT:
+      return "fence_wait";
+   case PVR_DIAG_OP_SUBMIT:
+      return "submit";
+   case PVR_DIAG_OP_BPTC_TRANSCODE:
+      return "bptc_transcode";
+   default:
+      return NULL;
+   }
+}
+
+static void pvr_diag_reset_counters(void)
+{
+   atomic_store_explicit(&g_diag.compile_count, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_ns, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.fence_wait_count, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.fence_wait_ns, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.submit_count, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.present_count, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.alloc_requested_bytes, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.bptc_transcode_count, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.bptc_transcode_ns, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.slow_op_count, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.max_op_ms, 0U, memory_order_relaxed);
+
+   for (int i = 0; i < PVR_DIAG_MAX_INFLIGHT; i++) {
+      atomic_store_explicit(&g_diag.inflight[i].start_ns, 0U,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.inflight[i].state, PVR_DIAG_OP_NONE,
+                            memory_order_release);
+   }
+   g_diag.seq = 0U;
+}
+
+static void pvr_diag_emit_sample(void)
+{
+   const uint64_t now_ns = pvr_diag_mono_ns();
+   const uint64_t epoch = atomic_load_explicit(&g_diag.epoch,
+                                               memory_order_acquire);
+   if (epoch == 0U)
+      return;
+
+   const uint64_t seq = ++g_diag.seq;
+   const uint64_t compile_count =
+      atomic_load_explicit(&g_diag.compile_count, memory_order_relaxed);
+   const uint64_t compile_ns =
+      atomic_load_explicit(&g_diag.compile_ns, memory_order_relaxed);
+   const uint64_t fence_wait_count =
+      atomic_load_explicit(&g_diag.fence_wait_count, memory_order_relaxed);
+   const uint64_t fence_wait_ns =
+      atomic_load_explicit(&g_diag.fence_wait_ns, memory_order_relaxed);
+   const uint64_t submit_count =
+      atomic_load_explicit(&g_diag.submit_count, memory_order_relaxed);
+   const uint64_t present_count =
+      atomic_load_explicit(&g_diag.present_count, memory_order_relaxed);
+   const uint64_t alloc_requested_bytes =
+      atomic_load_explicit(&g_diag.alloc_requested_bytes, memory_order_relaxed);
+   const uint64_t bptc_transcode_count =
+      atomic_load_explicit(&g_diag.bptc_transcode_count, memory_order_relaxed);
+   const uint64_t bptc_transcode_ns =
+      atomic_load_explicit(&g_diag.bptc_transcode_ns, memory_order_relaxed);
+   const uint64_t slow_op_count =
+      atomic_load_explicit(&g_diag.slow_op_count, memory_order_relaxed);
+   const uint64_t max_op_ms =
+      atomic_load_explicit(&g_diag.max_op_ms, memory_order_relaxed);
+
+   uint32_t inflight_count = 0U;
+   uint8_t oldest_type = PVR_DIAG_OP_NONE;
+   uint64_t oldest_start_ns = UINT64_MAX;
+
+   for (int i = 0; i < PVR_DIAG_MAX_INFLIGHT; i++) {
+      const uint8_t st =
+         atomic_load_explicit(&g_diag.inflight[i].state, memory_order_acquire);
+      if (st == PVR_DIAG_OP_NONE || st == PVR_DIAG_SLOT_RESERVED)
+         continue;
+      const uint64_t start_ns =
+         atomic_load_explicit(&g_diag.inflight[i].start_ns,
+                              memory_order_relaxed);
+      inflight_count++;
+      if (start_ns != 0U && start_ns < oldest_start_ns) {
+         oldest_start_ns = start_ns;
+         oldest_type = st;
+      }
+   }
+
+   uint64_t oldest_op_age_ms = 0U;
+   if (inflight_count > 0U && oldest_start_ns != UINT64_MAX &&
+       now_ns > oldest_start_ns) {
+      oldest_op_age_ms = (now_ns - oldest_start_ns) / 1000000ULL;
+   }
+
+   const char *oldest_name =
+      inflight_count > 0U ? pvr_diag_op_name(oldest_type) : NULL;
+   char oldest_json[32];
+   if (oldest_name) {
+      snprintf(oldest_json, sizeof(oldest_json), "\"%s\"", oldest_name);
+   } else {
+      strcpy(oldest_json, "null");
+   }
+
+   char line[PVR_DIAG_LINE_MAX];
+   int n = snprintf(
+      line, sizeof(line),
+      "{\"v\":%d,\"seq\":%" PRIu64 ",\"pid\":%d,"
+      "\"counter_epoch\":\"%016" PRIx64 "\","
+      "\"reporter_scope\":\"process\",\"device_id\":null,"
+      "\"mono_ns\":%" PRIu64 ","
+      "\"compile_count\":%" PRIu64 ",\"compile_ns\":%" PRIu64 ","
+      "\"fence_wait_count\":%" PRIu64 ",\"fence_wait_ns\":%" PRIu64 ","
+      "\"submit_count\":%" PRIu64 ",\"present_count\":%" PRIu64 ","
+      "\"alloc_requested_bytes\":%" PRIu64 ","
+      "\"bptc_transcode_count\":%" PRIu64 ",\"bptc_transcode_ns\":%" PRIu64 ","
+      "\"inflight_count\":%" PRIu32 ",\"oldest_op_type\":%s,"
+      "\"oldest_op_age_ms\":%" PRIu64 ","
+      "\"slow_op_count\":%" PRIu64 ",\"max_op_ms\":%" PRIu64 "}",
+      PVR_DIAG_SCHEMA_VERSION, seq, (int)getpid(), epoch, now_ns,
+      compile_count, compile_ns,
+      fence_wait_count, fence_wait_ns,
+      submit_count, present_count,
+      alloc_requested_bytes,
+      bptc_transcode_count, bptc_transcode_ns,
+      inflight_count, oldest_json,
+      oldest_op_age_ms,
+      slow_op_count, max_op_ms);
+
+   if (n <= 0 || n >= (int)sizeof(line))
+      return;
+
+#ifdef __ANDROID__
+   __android_log_print(ANDROID_LOG_INFO, PVR_DIAG_LOG_TAG, "%s", line);
+#endif
+}
+
+static int pvr_diag_reporter_main(void *arg)
+{
+   (void)arg;
+   u_thread_setname("freepvr-stats");
+
+   uint64_t next_ns = pvr_diag_mono_ns() + PVR_DIAG_INTERVAL_NS;
+
+   for (;;) {
+      struct timespec deadline;
+      timespec_from_nsec(&deadline, next_ns);
+
+      mtx_lock(&g_diag.sleep_mtx);
+      while (!g_diag.stop) {
+         int ret = u_cnd_monotonic_timedwait(&g_diag.sleep_cnd,
+                                             &g_diag.sleep_mtx,
+                                             &deadline);
+         if (ret == thrd_timedout)
+            break;
+      }
+      const bool should_stop = g_diag.stop;
+      mtx_unlock(&g_diag.sleep_mtx);
+
+      if (should_stop)
+         break;
+
+      pvr_diag_emit_sample();
+
+      const uint64_t now_ns = pvr_diag_mono_ns();
+      next_ns += PVR_DIAG_INTERVAL_NS;
+      if (next_ns <= now_ns)
+         next_ns = now_ns + PVR_DIAG_INTERVAL_NS;
+   }
+
+   return 0;
+}
+
+void pvr_volcanic_diag_telemetry_acquire(void)
+{
+   call_once(&g_diag_once, pvr_diag_init_once);
+
+   mtx_lock(&g_diag.lifecycle_mtx);
+   const uint32_t prev = g_diag.ref_count++;
+   if (prev == 0U) {
+      if (pvr_diag_read_opt_in()) {
+         pvr_diag_reset_counters();
+         g_diag.epoch_salt++;
+         const uint64_t epoch = pvr_diag_generate_epoch(g_diag.epoch_salt);
+         atomic_store_explicit(&g_diag.epoch, epoch, memory_order_release);
+
+         mtx_lock(&g_diag.sleep_mtx);
+         g_diag.stop = false;
+         mtx_unlock(&g_diag.sleep_mtx);
+
+         if (thrd_create(&g_diag.thread, pvr_diag_reporter_main, NULL) ==
+             thrd_success) {
+            g_diag.thread_running = true;
+            atomic_store_explicit(&g_diag.enabled, true, memory_order_release);
+         } else {
+            g_diag.thread_running = false;
+            atomic_store_explicit(&g_diag.epoch, 0U, memory_order_release);
+            atomic_store_explicit(&g_diag.enabled, false, memory_order_release);
+         }
+      } else {
+         atomic_store_explicit(&g_diag.epoch, 0U, memory_order_release);
+         atomic_store_explicit(&g_diag.enabled, false, memory_order_release);
+      }
+   }
+   mtx_unlock(&g_diag.lifecycle_mtx);
+}
+
+void pvr_volcanic_diag_telemetry_release(void)
+{
+   call_once(&g_diag_once, pvr_diag_init_once);
+
+   mtx_lock(&g_diag.lifecycle_mtx);
+   if (g_diag.ref_count == 0U) {
+      mtx_unlock(&g_diag.lifecycle_mtx);
+      return;
+   }
+   g_diag.ref_count--;
+   if (g_diag.ref_count == 0U) {
+      atomic_store_explicit(&g_diag.enabled, false, memory_order_release);
+      if (g_diag.thread_running) {
+         mtx_lock(&g_diag.sleep_mtx);
+         g_diag.stop = true;
+         u_cnd_monotonic_signal(&g_diag.sleep_cnd);
+         mtx_unlock(&g_diag.sleep_mtx);
+
+         thrd_join(g_diag.thread, NULL);
+         g_diag.thread_running = false;
+      }
+      atomic_store_explicit(&g_diag.epoch, 0U, memory_order_release);
+   }
+   mtx_unlock(&g_diag.lifecycle_mtx);
+}
+
+bool pvr_volcanic_diag_telemetry_is_enabled(void)
+{
+   return atomic_load_explicit(&g_diag.enabled, memory_order_relaxed);
+}
+
+struct pvr_diag_op_token
+pvr_volcanic_diag_telemetry_op_begin(enum pvr_diag_op_type type)
+{
+   const uint64_t now_ns = pvr_diag_mono_ns();
+   struct pvr_diag_op_token tok = {
+      .start_ns = now_ns,
+      .slot = -1,
+      .type = (uint8_t)type,
+      .active = 1U,
+   };
+
+   for (int i = 0; i < PVR_DIAG_MAX_INFLIGHT; i++) {
+      uint8_t expected = PVR_DIAG_OP_NONE;
+      if (atomic_compare_exchange_weak_explicit(&g_diag.inflight[i].state,
+                                                &expected,
+                                                PVR_DIAG_SLOT_RESERVED,
+                                                memory_order_acquire,
+                                                memory_order_relaxed)) {
+         atomic_store_explicit(&g_diag.inflight[i].start_ns, now_ns,
+                               memory_order_relaxed);
+         atomic_store_explicit(&g_diag.inflight[i].state, (uint8_t)type,
+                               memory_order_release);
+         tok.slot = i;
+         break;
+      }
+   }
+
+   return tok;
+}
+
+void
+pvr_volcanic_diag_telemetry_op_end(struct pvr_diag_op_token token)
+{
+   if (!token.active)
+      return;
+
+   if (token.slot >= 0 && token.slot < PVR_DIAG_MAX_INFLIGHT) {
+      atomic_store_explicit(&g_diag.inflight[token.slot].start_ns, 0U,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_diag.inflight[token.slot].state,
+                            PVR_DIAG_OP_NONE, memory_order_release);
+   }
+
+   const uint64_t now_ns = pvr_diag_mono_ns();
+   const uint64_t dur_ns =
+      (now_ns > token.start_ns) ? (now_ns - token.start_ns) : 0U;
+   const uint64_t dur_ms = dur_ns / 1000000ULL;
+
+   switch (token.type) {
+   case PVR_DIAG_OP_COMPILE:
+      atomic_fetch_add_explicit(&g_diag.compile_count, 1U,
+                                memory_order_relaxed);
+      atomic_fetch_add_explicit(&g_diag.compile_ns, dur_ns,
+                                memory_order_relaxed);
+      break;
+   case PVR_DIAG_OP_FENCE_WAIT:
+      atomic_fetch_add_explicit(&g_diag.fence_wait_count, 1U,
+                                memory_order_relaxed);
+      atomic_fetch_add_explicit(&g_diag.fence_wait_ns, dur_ns,
+                                memory_order_relaxed);
+      break;
+   case PVR_DIAG_OP_SUBMIT:
+      atomic_fetch_add_explicit(&g_diag.submit_count, 1U,
+                                memory_order_relaxed);
+      break;
+   case PVR_DIAG_OP_BPTC_TRANSCODE:
+      atomic_fetch_add_explicit(&g_diag.bptc_transcode_count, 1U,
+                                memory_order_relaxed);
+      atomic_fetch_add_explicit(&g_diag.bptc_transcode_ns, dur_ns,
+                                memory_order_relaxed);
+      break;
+   default:
+      break;
+   }
+
+   pvr_diag_atomic_max_u64(&g_diag.max_op_ms, dur_ms);
+   if (dur_ms >= PVR_DIAG_SLOW_OP_MS) {
+      atomic_fetch_add_explicit(&g_diag.slow_op_count, 1U,
+                                memory_order_relaxed);
+   }
+}
+
+void pvr_volcanic_diag_telemetry_present(void)
+{
+   atomic_fetch_add_explicit(&g_diag.present_count, 1U, memory_order_relaxed);
+}
+
+uint64_t pvr_volcanic_diag_telemetry_alloc_add(uint64_t bytes,
+                                               uint64_t *epoch_out)
+{
+   const uint64_t epoch = atomic_load_explicit(&g_diag.epoch,
+                                               memory_order_acquire);
+   if (bytes == 0U || epoch == 0U) {
+      *epoch_out = 0U;
+      return 0U;
+   }
+   atomic_fetch_add_explicit(&g_diag.alloc_requested_bytes, bytes,
+                             memory_order_relaxed);
+   *epoch_out = epoch;
+   return bytes;
+}
+
+void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch)
+{
+   if (bytes == 0U || epoch == 0U)
+      return;
+   if (atomic_load_explicit(&g_diag.epoch, memory_order_acquire) != epoch)
+      return;
+
+   uint64_t cur =
+      atomic_load_explicit(&g_diag.alloc_requested_bytes, memory_order_relaxed);
+   for (;;) {
+      uint64_t next = (cur > bytes) ? (cur - bytes) : 0U;
+      if (atomic_compare_exchange_weak_explicit(&g_diag.alloc_requested_bytes,
+                                                &cur, next,
+                                                memory_order_relaxed,
+                                                memory_order_relaxed)) {
+         break;
+      }
+   }
+}

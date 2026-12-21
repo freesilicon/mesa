@@ -37,6 +37,7 @@
 #include "pvr_instance.h"
 #include "pvr_physical_device.h"
 #include "pvr_queue.h"
+#include "volcanic/pvr_volcanic_diag_telemetry.h"
 
 #include "util/u_atomic.h"
 #include "vk_object.h"
@@ -105,6 +106,7 @@ VkResult pvr_QueuePresentKHR(VkQueue _queue,
       return result;
 
    p_atomic_inc(&queue->device->global_queue_present_count);
+   PVR_DIAG_PRESENT();
 
    return VK_SUCCESS;
 }
