@@ -21811,7 +21811,7 @@ run_tess_prefix_order_child(const char *bvnc)
     */
    const uint32_t *pfx_words = (const uint32_t *)pfx->compute.binary_copy;
    const uint32_t pfx_dwords = pfx->compute.binary_size / 4U;
-   unsigned coherent_st_8 = 0U, coherent_st_16 = 0U;
+   unsigned coherent_st_4 = 0U, coherent_st_8 = 0U, coherent_st_16 = 0U;
    for (uint32_t pos = 0U; pos < pfx_dwords; ) {
       uint32_t len = pco_volcanic_packet_len(pfx_words + pos, pfx_dwords - pos);
       assert(len > 0U && pos + len <= pfx_dwords);
@@ -21820,7 +21820,10 @@ run_tess_prefix_order_child(const char *bvnc)
          if (pco_volcanic_decode_dma(pfx_words + pos, len, &dma, NULL) &&
              dma.op == PCO_VOLCANIC_DMA_ST && dma.cache_coherent) {
             if (dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
-                dma.burst_bytes.index == 8U)
+                dma.burst_bytes.index == 4U)
+               coherent_st_4++;
+            else if (dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                     dma.burst_bytes.index == 8U)
                coherent_st_8++;
             else if (dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
                      dma.burst_bytes.index == 16U)
@@ -21831,20 +21834,65 @@ run_tess_prefix_order_child(const char *bvnc)
    }
    assert(coherent_st_16 >= 1U);
    assert(coherent_st_8 >= 2U);
+   assert(coherent_st_4 >= 1U);
 
    /* Resubmitting a non-grid tessellation CB must NOT drain queue->volcanic_wait_sync
     * or overwrite draw_cmd_map->chunk_patch_start/end on the CPU before Pass 1.5.
+    * Guaranteed non-overflowing draws must also bypass indirect_draws completely
+    * via HW DCE_DRAW indirect pointing at draw_cmd_map->hw_draw.
     */
    struct pvr_volcanic_tess_draw_cmd *dc0 = NULL;
    unsigned tess_reset_count = 0U;
+   unsigned hw_gfx_draws = 0U;
+   size_t hw_indirect_size = 0U;
+   bool hw_geom_wait_frag = false;
    list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
       if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE && sc->tess_resets.size) {
          const struct pvr_volcanic_tess_reset *r = sc->tess_resets.data;
          dc0 = r[0].draw_cmd_map;
          tess_reset_count += sc->tess_resets.size / sizeof(*r);
+      } else if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+         hw_gfx_draws += sc->draw_count;
+         hw_indirect_size += sc->indirect_draws.size;
+         hw_geom_wait_frag |= sc->geom_wait_frag;
       }
    }
    assert(tess_reset_count == 2U && dc0 != NULL);
+   assert(hw_gfx_draws == 2U && hw_indirect_size == 0U && hw_geom_wait_frag);
+   assert(dc0->hw_draw.idx.index_buffer_va != 0ULL);
+   assert(dc0->hw_draw.idx.index_buffer_size >= 2U * 8192U * 4U);
+   assert(dc0->hw_draw.idx.index_type == VOLCANIC_DCE_INDEX_TYPE_UINT32);
+   assert(dc0->hw_draw.idx.instance_count == 1U);
+
+   /* Overflow-capable draw (80 patches) must stay on indirect_draws fallback. */
+   VkCommandBuffer cb_ovf = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb_ovf) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb_ovf, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRenderPass(cb_ovf, &(VkRenderPassBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = rp, .framebuffer = fb,
+      .renderArea = { { 0, 0 }, { 64U, 24U } },
+      .clearValueCount = 1U, .pClearValues = &clear,
+   }, VK_SUBPASS_CONTENTS_INLINE);
+   p_vkCmdBindPipeline(cb_ovf, VK_PIPELINE_BIND_POINT_GRAPHICS, p_a);
+   p_vkCmdPushConstants(cb_ovf, pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
+   p_vkCmdBindVertexBuffers(cb_ovf, 0U, 1U, &vb, &vb_off);
+   p_vkCmdDraw(cb_ovf, 6U, 40U, 0U, 0U);
+   p_vkCmdEndRenderPass(cb_ovf);
+   assert(p_vkEndCommandBuffer(cb_ovf) == VK_SUCCESS);
+   struct pvr_volcanic_cmd_buffer *drv_ovf = pvr_volcanic_cmd_buffer_from_handle(cb_ovf);
+   size_t ovf_indirect_size = 0U;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_ovf->sub_cmds, link) {
+      if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+         ovf_indirect_size += sc->indirect_draws.size;
+   }
+   assert(ovf_indirect_size > 0U);
 
    VkQueue queue = VK_NULL_HANDLE;
    p_vkGetDeviceQueue(device, 0U, 0U, &queue);
@@ -21887,11 +21935,13 @@ run_tess_prefix_order_child(const char *bvnc)
    assert(g_tess_reset_spy.patch_end_at_submit == 0xfeedfaceU);
 
    printf("TESS_PREFIX[%s]: binary=%u wg=%u nir=%u temps=%u shareds=%u dispatches=%u "
-          "coh_st8=%u coh_st16=%u wait_at_resubmit=%u\n",
+          "coh_st4=%u coh_st8=%u coh_st16=%u hw_gfx=%u hw_ind=%zu ovf_ind=%zu wait_at_resubmit=%u\n",
           bvnc, pfx->compute.binary_size, pfx->compute.workgroup_size[0],
           pfx->compute.nir_instr_count, pfx->compute.usc_temps,
           pfx->compute.usc_shareds, prepass_dispatches,
-          coherent_st_8, coherent_st_16, g_tess_reset_spy.wait_calls_at_submit);
+          coherent_st_4, coherent_st_8, coherent_st_16,
+          hw_gfx_draws, hw_indirect_size, ovf_indirect_size,
+          g_tess_reset_spy.wait_calls_at_submit);
 
    p_vkDestroyPipeline(device, p_a, NULL);
    assert(pvr_dev->volcanic.tess_prefix_pipeline == pfx);

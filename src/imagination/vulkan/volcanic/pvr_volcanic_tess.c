@@ -41,7 +41,11 @@ static_assert(offsetof(struct pvr_volcanic_tess_patch_desc, vtx_base) == 0U &&
 static_assert(offsetof(struct pvr_volcanic_tess_draw_cmd, vtx_count) == 0U &&
                  offsetof(struct pvr_volcanic_tess_draw_cmd, idx_count) == 4U &&
                  offsetof(struct pvr_volcanic_tess_draw_cmd, overflow) == 8U &&
-                 offsetof(struct pvr_volcanic_tess_draw_cmd, cpu_chunk_mode) == 12U,
+                 offsetof(struct pvr_volcanic_tess_draw_cmd, cpu_chunk_mode) == 12U &&
+                 offsetof(struct pvr_volcanic_tess_draw_cmd, hw_draw) == 24U &&
+                 offsetof(struct pvr_volcanic_tess_draw_cmd, hw_draw.ni.vertex_count) == 24U &&
+                 offsetof(struct pvr_volcanic_tess_draw_cmd, hw_draw.idx.index_count) == 40U &&
+                 sizeof(struct pvr_volcanic_tess_draw_cmd) == 64U,
               "pvr_volcanic_tess_draw_cmd header layout mismatch");
 
 #define PVR_TESS_MAX_SHARED_BYTES 12288U
@@ -1085,6 +1089,24 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
          (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd, chunk_patch_start));
       nir_store_global_2x32(&b, cmd_range, cmd_range_va,
                             .write_mask = 0x3, .access = ACCESS_COHERENT, .align_mul = 8);
+      /* Publish the final vertex/index count directly into the embedded DCE
+       * indirect draw record so guaranteed non-overflowing draws skip CPU
+       * readback and queue drains completely. Zero the count if overflowed.
+       */
+      nir_def *tess_flags =
+         pvr_gs_load_u32(&b, params_va,
+                         (uint32_t)offsetof(struct pvr_volcanic_tess_params, tess_flags));
+      nir_def *is_point =
+         nir_ine_imm(&b, nir_iand_imm(&b, tess_flags, PVR_VOLCANIC_TESS_POINT_MODE_BIT), 0U);
+      nir_def *hw_cnt = nir_bcsel(&b, is_ovf, zero, nir_bcsel(&b, is_point, tot_v, tot_i));
+      nir_def *hw_off = nir_bcsel(
+         &b, is_point,
+         nir_imm_int(&b, (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd,
+                                            hw_draw.ni.vertex_count)),
+         nir_imm_int(&b, (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd,
+                                            hw_draw.idx.index_count)));
+      nir_store_global_2x32(&b, hw_cnt, pvr_gs_addr_add(&b, draw_cmd_va, hw_off),
+                            .write_mask = 0x1, .access = ACCESS_COHERENT, .align_mul = 4);
    }
    nir_pop_if(&b, NULL);
 
