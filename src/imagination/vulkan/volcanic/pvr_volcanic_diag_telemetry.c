@@ -81,6 +81,9 @@ struct pvr_diag_state {
    _Atomic uint64_t wait_reason_count[PVR_DIAG_WAIT_REASON_COUNT];
    _Atomic uint64_t wait_reason_ns[PVR_DIAG_WAIT_REASON_COUNT];
    _Atomic uint64_t sub_cmd_count[PVR_DIAG_SUB_COUNT];
+   _Atomic uint64_t ind_rsn_count[PVR_DIAG_IND_REASON_COUNT];
+   _Atomic uint64_t max_tess_ovf_patches;
+   _Atomic uint64_t max_tess_ovf_lvl;
 
    struct pvr_diag_inflight_slot inflight[PVR_DIAG_MAX_INFLIGHT];
 };
@@ -193,6 +196,14 @@ static void pvr_diag_reset_counters(void)
       atomic_store_explicit(&g_diag.sub_cmd_count[i], 0U,
                             memory_order_relaxed);
    }
+   for (int i = 0; i < PVR_DIAG_IND_REASON_COUNT; i++) {
+      atomic_store_explicit(&g_diag.ind_rsn_count[i], 0U,
+                            memory_order_relaxed);
+   }
+   atomic_store_explicit(&g_diag.max_tess_ovf_patches, 0U,
+                         memory_order_relaxed);
+   atomic_store_explicit(&g_diag.max_tess_ovf_lvl, 0U,
+                         memory_order_relaxed);
 
    for (int i = 0; i < PVR_DIAG_MAX_INFLIGHT; i++) {
       atomic_store_explicit(&g_diag.inflight[i].start_ns, 0U,
@@ -249,6 +260,16 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
                                         memory_order_relaxed);
    }
 
+   uint64_t ind_rsn[PVR_DIAG_IND_REASON_COUNT];
+   for (int i = 0; i < PVR_DIAG_IND_REASON_COUNT; i++) {
+      ind_rsn[i] = atomic_load_explicit(&g_diag.ind_rsn_count[i],
+                                        memory_order_relaxed);
+   }
+   const uint64_t max_tess_ovf_patches =
+      atomic_load_explicit(&g_diag.max_tess_ovf_patches, memory_order_relaxed);
+   const uint64_t max_tess_ovf_lvl =
+      atomic_load_explicit(&g_diag.max_tess_ovf_lvl, memory_order_relaxed);
+
    uint32_t inflight_count = 0U;
    uint8_t oldest_type = PVR_DIAG_OP_NONE;
    uint64_t oldest_start_ns = UINT64_MAX;
@@ -304,7 +325,11 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       ",\"ind\":%" PRIu64 ",\"tess\":%" PRIu64 ",\"ext\":%" PRIu64
       ",\"int\":%" PRIu64 "},"
       "\"sub_cnt\":{\"gfx\":%" PRIu64 ",\"comp\":%" PRIu64 ",\"xfer\":%" PRIu64
-      ",\"qry\":%" PRIu64 ",\"ind\":%" PRIu64 "}}",
+      ",\"qry\":%" PRIu64 ",\"ind\":%" PRIu64 "},"
+      "\"ind_rsn\":{\"tess_ovf\":%" PRIu64 ",\"tess_other\":%" PRIu64
+      ",\"gs\":%" PRIu64 ",\"xfb\":%" PRIu64 ",\"base\":%" PRIu64
+      ",\"barrier\":%" PRIu64 ",\"order\":%" PRIu64 ",\"other\":%" PRIu64
+      ",\"max_tess_ovf_patches\":%" PRIu64 ",\"max_tess_ovf_lvl\":%" PRIu64 "}}",
       PVR_DIAG_SCHEMA_VERSION, seq, (int)getpid(), epoch, now_ns,
       compile_count, compile_ns,
       fence_wait_count, fence_wait_ns,
@@ -324,7 +349,12 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       wait_ms[PVR_DIAG_WAIT_INTERNAL],
       sub_cnt[PVR_DIAG_SUB_GFX], sub_cnt[PVR_DIAG_SUB_COMP],
       sub_cnt[PVR_DIAG_SUB_XFER], sub_cnt[PVR_DIAG_SUB_QUERY],
-      sub_cnt[PVR_DIAG_SUB_INDIRECT]);
+      sub_cnt[PVR_DIAG_SUB_INDIRECT],
+      ind_rsn[PVR_DIAG_IND_TESS_OVF], ind_rsn[PVR_DIAG_IND_TESS_OTHER],
+      ind_rsn[PVR_DIAG_IND_GS], ind_rsn[PVR_DIAG_IND_XFB],
+      ind_rsn[PVR_DIAG_IND_BASE], ind_rsn[PVR_DIAG_IND_BARRIER],
+      ind_rsn[PVR_DIAG_IND_ORDER], ind_rsn[PVR_DIAG_IND_OTHER],
+      max_tess_ovf_patches, max_tess_ovf_lvl);
 
    if (n <= 0 || n >= (int)line_size)
       return 0;
@@ -581,6 +611,24 @@ pvr_volcanic_diag_telemetry_sub_cmd(enum pvr_diag_sub_cmd_type type)
       atomic_fetch_add_explicit(&g_diag.sub_cmd_count[type], 1U,
                                 memory_order_relaxed);
    }
+}
+
+void
+pvr_volcanic_diag_telemetry_ind_reason(enum pvr_diag_ind_reason reason)
+{
+   if ((uint32_t)reason < PVR_DIAG_IND_REASON_COUNT) {
+      atomic_fetch_add_explicit(&g_diag.ind_rsn_count[reason], 1U,
+                                memory_order_relaxed);
+   }
+}
+
+void
+pvr_volcanic_diag_telemetry_tess_ovf(uint64_t patches, uint64_t max_level)
+{
+   atomic_fetch_add_explicit(&g_diag.ind_rsn_count[PVR_DIAG_IND_TESS_OVF], 1U,
+                             memory_order_relaxed);
+   pvr_diag_atomic_max_u64(&g_diag.max_tess_ovf_patches, patches);
+   pvr_diag_atomic_max_u64(&g_diag.max_tess_ovf_lvl, max_level);
 }
 
 void pvr_volcanic_diag_telemetry_present(void)
