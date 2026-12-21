@@ -3144,11 +3144,18 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
       }
    }
    if (geom_needs_frag) {
-      if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
-          sub_cmd->draw_count == 0U)
-         sub_cmd->geom_wait_frag = true;
-      else
+      if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+         for (struct pvr_volcanic_sub_cmd *sub = sub_cmd; sub; sub = sub->next_view) {
+            if (sub->gs_pre_compute_sub_cmd)
+               sub->gs_pre_compute_sub_cmd->geom_wait_frag = true;
+         }
+         if (sub_cmd->draw_count == 0U)
+            sub_cmd->geom_wait_frag = true;
+         else
+            cmd_buffer->geom_wait_frag_pending = true;
+      } else {
          cmd_buffer->geom_wait_frag_pending = true;
+      }
    }
 
    if (sub_cmd) {
@@ -12455,6 +12462,9 @@ pvr_volcanic_ensure_gs_pre_compute_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd,
       return NULL;
    }
    gs_sub->type = PVR_SUB_CMD_TYPE_COMPUTE;
+   gs_sub->is_gs_pre_compute = true;
+   gs_sub->geom_wait_frag =
+      gfx_sub->geom_wait_frag || cmd->geom_wait_frag_pending;
    gs_sub->simultaneous_use =
       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0U;
    gs_sub->transfer_ops = UTIL_DYNARRAY_INIT;

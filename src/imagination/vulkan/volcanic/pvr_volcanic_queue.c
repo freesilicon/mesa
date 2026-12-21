@@ -1516,21 +1516,83 @@ VkResult pvr_volcanic_submit_compute_sub_cmd(
    struct pvr_queue *queue,
    struct pvr_volcanic_sub_cmd *sub_cmd)
 {
+   /* When no prior barrier, subpass dependency, event, or semaphore orders
+    * fragment output into this pre-compute pass (tess Pass 1..3 / indirect
+    * pack), wait on the prior GFX geometry sync so CDM overlaps the prior
+    * fragment job. Merge (prior_frag, cdm) into volcanic_wait_sync so later
+    * fragment jobs, transfers, and external waits keep both dependencies.
+    */
+   const bool overlap_frag =
+      sub_cmd->is_gs_pre_compute &&
+      !sub_cmd->geom_wait_frag &&
+      !sub_cmd->writes_external_bo &&
+      !sub_cmd->writes_imported_bo &&
+      queue->volcanic_geom_wait_sync != NULL &&
+      queue->volcanic_wait_sync_is_frag_only &&
+      queue->volcanic_wait_sync != NULL &&
+      device->ws->ops->null_job_submit != NULL;
+   struct vk_sync *wait_sync =
+      overlap_frag ? queue->volcanic_geom_wait_sync
+                   : queue->volcanic_wait_sync;
    struct vk_sync *signal_sync = NULL;
    VkResult result = pvr_volcanic_submit_compute_on_ctx(
       device,
       queue,
       (struct pvr_volcanic_compute_ctx *)queue->compute_ctx,
       queue->vk.index_in_family,
-      queue->volcanic_wait_sync,
+      wait_sync,
       sub_cmd,
       &signal_sync);
 
    if (signal_sync) {
-      pvr_volcanic_clear_geom_wait_sync(device, queue);
-      if (queue->volcanic_wait_sync)
-         pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_wait_sync);
-      queue->volcanic_wait_sync = signal_sync;
+      if (overlap_frag) {
+         struct vk_sync *merged_wait = NULL;
+         VkResult mres =
+            pvr_volcanic_queue_alloc_sync(device, queue, &merged_wait);
+         if (mres == VK_SUCCESS) {
+            struct vk_sync_wait waits[2] = {
+               {
+                  .sync = queue->volcanic_wait_sync,
+                  .stage_mask = ~(VkPipelineStageFlags2)0,
+                  .wait_value = 0,
+               },
+               {
+                  .sync = signal_sync,
+                  .stage_mask = ~(VkPipelineStageFlags2)0,
+                  .wait_value = 0,
+               },
+            };
+            struct vk_sync_signal sig = {
+               .sync = merged_wait,
+               .stage_mask = ~(VkPipelineStageFlags2)0,
+               .signal_value = 0,
+            };
+            mres = device->ws->ops->null_job_submit(device->ws, waits, 2U, &sig);
+         }
+         if (mres == VK_SUCCESS) {
+            pvr_volcanic_clear_geom_wait_sync(device, queue);
+            queue->volcanic_geom_wait_sync = signal_sync;
+            pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_wait_sync);
+            queue->volcanic_wait_sync = merged_wait;
+            queue->volcanic_wait_sync_is_frag_only = true;
+         } else {
+            /* Fail-closed: drain prior frag before dropping it from wait_sync. */
+            if (merged_wait)
+               pvr_volcanic_queue_release_sync(device, queue, merged_wait);
+            VkResult wres = pvr_volcanic_wait_queue_sync_complete(queue);
+            pvr_volcanic_clear_geom_wait_sync(device, queue);
+            if (queue->volcanic_wait_sync)
+               pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_wait_sync);
+            queue->volcanic_wait_sync = signal_sync;
+            if (result == VK_SUCCESS && wres != VK_SUCCESS)
+               result = wres;
+         }
+      } else {
+         pvr_volcanic_clear_geom_wait_sync(device, queue);
+         if (queue->volcanic_wait_sync)
+            pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_wait_sync);
+         queue->volcanic_wait_sync = signal_sync;
+      }
    }
 
    return result;
