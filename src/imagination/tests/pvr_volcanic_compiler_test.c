@@ -6846,6 +6846,262 @@ static void test_volcanic_wait_scoreboard(pco_ctx *ctx)
    }
 }
 
+static void test_volcanic_gfx_wait_and_f16_tail(pco_ctx *ctx)
+{
+   const char *mode = getenv("PVR_VOLCANIC_WF_MODE");
+   const char *mov_wf_env = getenv("PVR_VOLCANIC_MOV_WF");
+   char *saved_mode = mode ? strdup(mode) : NULL;
+   char *saved_mov = mov_wf_env ? strdup(mov_wf_env) : NULL;
+   assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
+
+   /* 1. Graphics mov_wf on int_to_float conversions (S32=66, S8888=70, U32=84)
+    * avoids D0 desched-fence and allows W0->W1 rename before DMA.LD.
+    */
+   for (unsigned s = 0; s < 2; s++) {
+      mesa_shader_stage stage = s ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
+      unsigned nops[2] = { 0 };
+      unsigned bytes[2] = { 0 };
+      for (unsigned off = 0; off < 2; off++) {
+         assert(setenv("PVR_VOLCANIC_MOV_WF", off ? "0" : "1", 1) == 0);
+         nir_builder nir = nir_builder_init_simple_shader(stage,
+                                                          pco_ctx_nir_options(ctx),
+                                                          "volcanic_gfx_mov_wf");
+         pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+         util_dynarray_init(&shader->binary, shader);
+         shader->data.common.temps = 24;
+         pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+         pco_block *block = pco_block_create(func);
+         block->cf_node.parent = &func->cf_node;
+         list_addtail(&block->cf_node.link, &func->body);
+         pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+         pco_ref r[24];
+         for (unsigned i = 0; i < ARRAY_SIZE(r); i++)
+            r[i] = pco_ref_hwreg(i, PCO_REG_CLASS_TEMP);
+         pco_ref base = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 2);
+         pco_ref drc = pco_ref_drc(PCO_DRC_0);
+
+         pco_unpck(&b, r[4], r[0], .pck_fmt = PCO_PCK_FMT_S32);
+         pco_unpck(&b, r[5], r[1], .pck_fmt = PCO_PCK_FMT_U32);
+         pco_unpck(&b, pco_ref_chans(r[8], 4), r[2],
+                   .pck_fmt = PCO_PCK_FMT_S8888, .rpt = 4);
+         pco_ld_buffer(&b, r[12], drc, pco_ref_imm8(1), base, r[8]);
+         pco_nop(&b, .end = true);
+
+         assert(pco_encode_volcanic_shader(ctx, shader));
+         nops[off] = shader->data.volcanic.ctrl_nops;
+         bytes[off] = shader->binary.size;
+
+         if (!off) {
+            struct volcanic_test_stream stream = {
+               .words = shader->binary.data,
+               .count = shader->binary.size / sizeof(uint32_t),
+            };
+            struct pco_volcanic_mov mov;
+            EXPECT_PACKET(&stream, mov, mov);
+            assert(mov.sf == 4 && mov.fence_set == 0 && mov.fence_wait == 0 &&
+                   mov.idx_addr.index == 66);
+            EXPECT_PACKET(&stream, mov, mov);
+            assert(mov.sf == 5 && mov.fence_set == 0 && mov.fence_wait == 1 &&
+                   mov.idx_addr.index == 84);
+            EXPECT_PACKET(&stream, mov, mov);
+            assert(mov.sf == 4 && mov.fence_set == 0 && mov.fence_wait == 2 &&
+                   mov.idx_addr.index == 70);
+            struct pco_volcanic_dma dma;
+            EXPECT_PACKET(&stream, dma, dma);
+            assert(dma.op == PCO_VOLCANIC_DMA_LD && dma.sf == 2 &&
+                   dma.fence_set == 2 && dma.fence_wait == 1);
+            expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 0);
+            assert(!stream.count);
+         }
+         ralloc_free(nir.shader);
+      }
+      assert(nops[0] <= nops[1]);
+      assert(bytes[0] <= bytes[1]);
+   }
+   assert(unsetenv("PVR_VOLCANIC_MOV_WF") == 0);
+
+   /* 2a. Graphics optimize_waits: FS atomic D0 renames W0->W1 inline. */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_gfx_atom_opt");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 8;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *block = pco_block_create(func);
+      block->cf_node.parent = &func->cf_node;
+      list_addtail(&block->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+      pco_ref data = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref dst = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_ref drc = pco_ref_drc(PCO_DRC_0);
+
+      pco_iadd32(&b, data, data, pco_ref_imm32(1), pco_ref_null());
+      pco_atomic(&b, dst, drc, pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 3),
+                 .atom_op = PCO_ATOM_OP_ADD);
+      pco_nop(&b, .end = true);
+
+      assert(pco_encode_volcanic_shader(ctx, shader));
+      assert(shader->data.volcanic.ctrl_nops == 0);
+      struct volcanic_test_stream stream = {
+         .words = shader->binary.data,
+         .count = shader->binary.size / sizeof(uint32_t),
+      };
+      struct pco_volcanic_int alu;
+      EXPECT_PACKET(&stream, int, alu);
+      assert(alu.sf == PCO_VOLCANIC_SF_ALT && alu.fence_wait == 0);
+      struct pco_volcanic_dma dma;
+      EXPECT_PACKET(&stream, dma, dma);
+      assert(dma.op == PCO_VOLCANIC_DMA_ATOM32 && dma.sf == 1 &&
+             dma.fence_set == 1 && dma.fence_wait == 2);
+      expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 0);
+      assert(!stream.count);
+      ralloc_free(nir.shader);
+   }
+
+   /* 2b. Graphics optimize_waits: CNDEND consumes W0 inline when clean,
+    * keeps explicit CTRL.NOP after a DMA store or non-int_to_float D0 pack.
+    */
+   for (unsigned mode_i = 0; mode_i < 3; mode_i++) {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_gfx_cndend_opt");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 12;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *block = pco_block_create(func);
+      block->cf_node.parent = &func->cf_node;
+      list_addtail(&block->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+      pco_ref emc = pco_ref_hwreg(11, PCO_REG_CLASS_TEMP);
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref base = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 2);
+
+      if (mode_i == 0) {
+         pco_fadd(&b, r2, r0, r1);
+      } else if (mode_i == 1) {
+         pco_st32_buffer(&b, r0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1), base, r1);
+      } else {
+         pco_pck(&b, r2, pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 4),
+                 .pck_fmt = PCO_PCK_FMT_U8888);
+      }
+      pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), emc, emc, pco_ref_imm8(1),
+                 .exec_cnd = PCO_EXEC_CND_EX_ZX);
+      pco_nop(&b, .end = true);
+
+      assert(pco_encode_volcanic_shader(ctx, shader));
+      /* INITEMC at function entry emits 1 CTRL.NOP; clean FADD->CNDEND adds 0,
+       * while DMA_ST->CNDEND and D0 PCK->CNDEND each keep their explicit NOP.
+       */
+      if (mode_i == 0) {
+         assert(shader->data.volcanic.ctrl_nops == 1);
+         struct volcanic_test_stream stream = {
+            .words = shader->binary.data,
+            .count = shader->binary.size / sizeof(uint32_t),
+         };
+         struct pco_volcanic_cond cond;
+         EXPECT_PACKET(&stream, cond, cond); /* INITEMC */
+         expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
+         expect_volcanic_fop(&stream, 2, PCO_VOLCANIC_FOP_FMT_F32, 0,
+                             PCO_VOLCANIC_SF_0);
+         EXPECT_PACKET(&stream, cond, cond); /* CNDEND waits inline on W0 */
+         assert(cond.op == PCO_VOLCANIC_COND_CNDEND &&
+                cond.fence_wait == 1 && cond.sf == 5);
+         expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 2);
+         assert(!stream.count);
+      } else {
+         /* Non-clean predecessor must emit an explicit CTRL.NOP before CNDEND
+          * (mode 1: write-through DMA_ST+IDF or wf_stores; mode 2: D0 PCK).
+          */
+         assert(shader->data.volcanic.ctrl_nops >= 2);
+         struct volcanic_test_stream stream = {
+            .words = shader->binary.data,
+            .count = shader->binary.size / sizeof(uint32_t),
+         };
+         struct pco_volcanic_cond cond;
+         EXPECT_PACKET(&stream, cond, cond); /* INITEMC */
+         expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
+         if (mode_i == 1) {
+            struct pco_volcanic_dma dma;
+            EXPECT_PACKET(&stream, dma, dma); /* DMA_ST */
+            assert(dma.op == PCO_VOLCANIC_DMA_ST);
+            expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
+            EXPECT_PACKET(&stream, dma, dma); /* DMA_IDF */
+            assert(dma.op == PCO_VOLCANIC_DMA_IDF);
+            expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
+         } else {
+            struct pco_volcanic_mov mov;
+            EXPECT_PACKET(&stream, mov, mov); /* D0 PCK U8888 */
+            assert(mov.sf == 1 && mov.fence_set == 1);
+            expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
+         }
+         EXPECT_PACKET(&stream, cond, cond); /* CNDEND */
+         assert(cond.op == PCO_VOLCANIC_COND_CNDEND && cond.fence_wait == 0);
+         expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 1);
+         assert(!stream.count);
+      }
+      ralloc_free(nir.shader);
+   }
+
+   /* 3. F16 tail_bits coalescing: disjoint F16_LO/F16_HI packs share one
+    * wait-fence (fop_waits == 0, sf=NONE on earlier packet).
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_f16_tail");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 16;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *block = pco_block_create(func);
+      block->cf_node.parent = &func->cf_node;
+      list_addtail(&block->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+      pco_ref r[16];
+      for (unsigned i = 0; i < ARRAY_SIZE(r); i++)
+         r[i] = pco_ref_hwreg(i, PCO_REG_CLASS_TEMP);
+
+      pco_pack_half(&b, r[0], r[4], r[5]);
+      pco_pack_half(&b, r[1], r[6], r[7]);
+      pco_nop(&b, .end = true);
+
+      assert(pco_encode_volcanic_shader(ctx, shader));
+      /* Disjoint F16_HI(r0) -> F16_LO(r1) coalesce onto one fence (fop_waits=2
+       * instead of 3 when F16 tail_bits was disabled).
+       */
+      assert(shader->data.volcanic.fop_waits == 2);
+      struct volcanic_test_stream stream = {
+         .words = shader->binary.data,
+         .count = shader->binary.size / sizeof(uint32_t),
+      };
+      expect_volcanic_fop(&stream, 0, PCO_VOLCANIC_FOP_FMT_F16_LO, 0,
+                          PCO_VOLCANIC_SF_0);
+      expect_volcanic_fop(&stream, 0, PCO_VOLCANIC_FOP_FMT_F16_HI, 1,
+                          PCO_VOLCANIC_SF_NONE);
+      expect_volcanic_fop(&stream, 1, PCO_VOLCANIC_FOP_FMT_F16_LO, 0,
+                          PCO_VOLCANIC_SF_ALT);
+      expect_volcanic_fop(&stream, 1, PCO_VOLCANIC_FOP_FMT_F16_HI, 2,
+                          PCO_VOLCANIC_SF_0);
+      expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 1);
+      assert(!stream.count);
+      ralloc_free(nir.shader);
+   }
+
+   if (saved_mode) {
+      assert(setenv("PVR_VOLCANIC_WF_MODE", saved_mode, 1) == 0);
+      free(saved_mode);
+   }
+   if (saved_mov) {
+      assert(setenv("PVR_VOLCANIC_MOV_WF", saved_mov, 1) == 0);
+      free(saved_mov);
+   }
+}
+
 static void test_volcanic_single_fence_tail(pco_ctx *ctx)
 {
    const char *mode = getenv("PVR_VOLCANIC_WF_MODE");
@@ -15383,6 +15639,7 @@ int main(void)
    test_volcanic_smp_coordinate_lifetime(volcanic_ctx);
    test_volcanic_cs_common_store_shmem(volcanic_ctx);
    test_volcanic_single_fence_tail(volcanic_ctx);
+   test_volcanic_gfx_wait_and_f16_tail(volcanic_ctx);
    test_volcanic_unpack_access(volcanic_ctx);
    test_volcanic_wait_scoreboard(volcanic_ctx);
    compile_and_check_minimal_shaders(rogue_ctx, true);
