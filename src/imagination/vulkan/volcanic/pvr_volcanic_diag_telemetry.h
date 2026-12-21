@@ -40,6 +40,18 @@ enum pvr_diag_sub_cmd_type {
    PVR_DIAG_SUB_COUNT = 5,
 };
 
+enum pvr_diag_ind_reason {
+   PVR_DIAG_IND_TESS_OVF = 0,
+   PVR_DIAG_IND_TESS_OTHER = 1,
+   PVR_DIAG_IND_GS = 2,
+   PVR_DIAG_IND_XFB = 3,
+   PVR_DIAG_IND_BASE = 4,
+   PVR_DIAG_IND_BARRIER = 5,
+   PVR_DIAG_IND_ORDER = 6,
+   PVR_DIAG_IND_OTHER = 7,
+   PVR_DIAG_IND_REASON_COUNT = 8,
+};
+
 struct pvr_diag_op_token {
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
    uint64_t start_ns;
@@ -75,6 +87,10 @@ void
 pvr_volcanic_diag_telemetry_fence_wait_suppress_pop(void);
 void
 pvr_volcanic_diag_telemetry_sub_cmd(enum pvr_diag_sub_cmd_type type);
+void
+pvr_volcanic_diag_telemetry_ind_reason(enum pvr_diag_ind_reason reason);
+void
+pvr_volcanic_diag_telemetry_tess_ovf(uint64_t patches, uint64_t max_level);
 
 void pvr_volcanic_diag_telemetry_present(void);
 uint64_t pvr_volcanic_diag_telemetry_alloc_add(uint64_t bytes,
@@ -132,10 +148,24 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
                  } \
                : (struct pvr_diag_wait_guard){ 0 }
 
+#define PVR_DIAG_ENABLED() pvr_volcanic_diag_telemetry_is_enabled()
+
 #define PVR_DIAG_SUB_ADD(_type) \
    do { \
       if (pvr_volcanic_diag_telemetry_is_enabled()) \
          pvr_volcanic_diag_telemetry_sub_cmd(_type); \
+   } while (0)
+
+#define PVR_DIAG_IND_RSN_ADD(_reason) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_ind_reason(_reason); \
+   } while (0)
+
+#define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_tess_ovf((_patches), (_lvl)); \
    } while (0)
 
 #define PVR_DIAG_ACQUIRE() pvr_volcanic_diag_telemetry_acquire()
@@ -190,7 +220,11 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
 #define PVR_DIAG_ALLOC_SUB(_bo) ((void)(_bo))
 #define PVR_DIAG_WAIT_SCOPE(_reason) ((void)(_reason))
 #define PVR_DIAG_SUPPRESS_FENCE_WAIT_SCOPE() ((void)0)
+#define PVR_DIAG_ENABLED() (false)
 #define PVR_DIAG_SUB_ADD(_type) ((void)(_type))
+#define PVR_DIAG_IND_RSN_ADD(_reason) ((void)(_reason))
+#define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
+   ((void)(_patches), (void)(_lvl))
 
 #endif /* PVR_VOLCANIC_DIAG_TELEMETRY */
 
