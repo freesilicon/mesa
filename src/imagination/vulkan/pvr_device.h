@@ -33,6 +33,7 @@
 #include "pvr_spm.h"
 #include "pvr_usc.h"
 #include "pvr_winsys.h"
+#include "volcanic/pvr_volcanic_fbcdc.h"
 
 typedef struct _pco_ctx pco_ctx;
 typedef struct _pdsc_program pdsc_program;
@@ -203,7 +204,8 @@ struct pvr_device {
       uint32_t fbcdc_extra_b2i_pipe_count;
       VkPipelineLayout fbcdc_i2i_pl;
       VkShaderModule fbcdc_i2i_fs;
-      struct pvr_volcanic_xfer_pipeline fbcdc_i2i_pipes[16];
+      struct pvr_volcanic_xfer_pipeline
+         fbcdc_i2i_pipes[PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP];
       uint32_t fbcdc_i2i_pipe_count;
       VkPipelineLayout twiddle_copy_pl;
       VkShaderModule twiddle_copy_cs;
@@ -225,6 +227,7 @@ struct pvr_device {
       VkPipeline fbcdc_rgba8_i2b_pipe;
       VkPipeline fbcdc_extra_i2b_pipe;
       VkPipeline fbcdc_bgra8_i2b_pipe;
+      VkPipeline fbcdc_stencil_i2b_pipe;
       simple_mtx_t internal_compute_mtx;
       struct pvr_volcanic_compute_ctx *internal_compute_ctx;
       /* Device-shared fixed-function tessellator generator compute pipelines
