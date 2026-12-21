@@ -371,6 +371,7 @@ bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
       bpp = 4U;
       break;
    case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_D32_SFLOAT:
       mode = 5U;
       bpp = 4U;
       break;

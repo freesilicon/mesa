@@ -27894,6 +27894,13 @@ static void check_fbcdc_coverage_expansion(void)
          VK_FORMAT_R8G8B8A8_UNORM, rt_samp, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
          1, 1, VK_SAMPLE_COUNT_1_BIT, bad_swiz, ARRAY_SIZE(bad_swiz), false));
 
+      /* D32_SFLOAT with TRANSFER_SRC|DST is now FBCDC-eligible. */
+      assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+         VK_FORMAT_D32_SFLOAT,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         0, 1, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+
       /* Still-gated cases stay uncompressed. */
       assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
          VK_FORMAT_R8G8B8A8_UNORM, rt_samp, 0, 2, 1, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
