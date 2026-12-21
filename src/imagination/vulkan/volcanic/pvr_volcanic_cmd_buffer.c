@@ -14287,6 +14287,7 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
                 (uint64_t)firstQuery * sizeof(uint64_t),
              dst_buf->dev_addr.addr + dstOffset,
              copy_bytes) == VK_SUCCESS) {
+         flush_op->gpu_copy_pending = true;
          pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst_buf->vma);
          return;
       }
