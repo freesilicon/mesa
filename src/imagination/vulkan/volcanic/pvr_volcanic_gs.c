@@ -287,26 +287,52 @@ pvr_gs_collect_gs_out_slots(const nir_shader *gs_nir,
       if (var->data.stream != 0U)
          continue;
       const gl_varying_slot loc = var->data.location;
-      if (loc == VARYING_SLOT_POS || glsl_type_is_struct_or_ifc(var->type))
+      const struct glsl_type *leaf = glsl_without_array(var->type);
+      if (loc == VARYING_SLOT_POS || glsl_type_is_struct_or_ifc(leaf))
          continue;
-      const uint8_t comps = (uint8_t)CLAMP(
-         var->data.location_frac + glsl_get_components(var->type), 1U, 4U);
-      enum glsl_base_type btype = glsl_get_base_type(var->type);
+      enum glsl_base_type btype = glsl_get_base_type(leaf);
       if (btype != GLSL_TYPE_INT && btype != GLSL_TYPE_UINT)
          btype = GLSL_TYPE_FLOAT;
-      enum glsl_interp_mode interp = var->data.interpolation;
-      if (fs_nir) {
-         nir_variable *fin =
-            nir_find_variable_with_location(fs_nir, nir_var_shader_in, loc);
-         if (fin && fin->data.interpolation != INTERP_MODE_NONE)
-            interp = fin->data.interpolation;
+      const unsigned num_slots = glsl_count_attribute_slots(var->type, false);
+      if (var->data.compact && glsl_type_is_array(var->type)) {
+         /* Compact arrays (e.g. merged gl_ClipDistance/gl_CullDistance) pack
+          * scalar elements consecutively from (location, location_frac),
+          * matching nir_lower_io().
+          */
+         const unsigned start = var->data.location_frac;
+         const unsigned count = glsl_get_length(var->type);
+         for (unsigned off = 0U; off < count; ) {
+            const unsigned abs_c = start + off;
+            const gl_varying_slot sloc = loc + abs_c / 4U;
+            const unsigned comp_start = abs_c % 4U;
+            const unsigned chunk = MIN2(count - off, 4U - comp_start);
+            const uint8_t comps = (uint8_t)CLAMP(comp_start + chunk, 1U, 4U);
+            pvr_gs_add_slot(tbl, sloc, comps, btype, INTERP_MODE_SMOOTH);
+            off += chunk;
+         }
+         continue;
       }
-      if (loc == VARYING_SLOT_PRIMITIVE_ID ||
-          btype == GLSL_TYPE_INT || btype == GLSL_TYPE_UINT)
-         interp = INTERP_MODE_FLAT;
-      else if (interp == INTERP_MODE_NONE)
-         interp = INTERP_MODE_SMOOTH;
-      pvr_gs_add_slot(tbl, loc, comps, btype, interp);
+      const uint8_t comps = num_slots > 1U
+         ? 4U
+         : (uint8_t)CLAMP(
+              var->data.location_frac + MAX2(glsl_get_components(leaf), 1U),
+              1U, 4U);
+      for (unsigned s = 0U; s < MAX2(num_slots, 1U); s++) {
+         const gl_varying_slot sloc = loc + s;
+         enum glsl_interp_mode interp = var->data.interpolation;
+         if (fs_nir) {
+            nir_variable *fin =
+               nir_find_variable_with_location(fs_nir, nir_var_shader_in, sloc);
+            if (fin && fin->data.interpolation != INTERP_MODE_NONE)
+               interp = fin->data.interpolation;
+         }
+         if (sloc == VARYING_SLOT_PRIMITIVE_ID ||
+             btype == GLSL_TYPE_INT || btype == GLSL_TYPE_UINT)
+            interp = INTERP_MODE_FLAT;
+         else if (interp == INTERP_MODE_NONE)
+            interp = INTERP_MODE_SMOOTH;
+         pvr_gs_add_slot(tbl, sloc, comps, btype, interp);
+      }
    }
    if (gs_nir->xfb_info) {
       const nir_xfb_info *xfb = gs_nir->xfb_info;
