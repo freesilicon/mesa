@@ -13025,6 +13025,165 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
       ralloc_free(mem_ctx);
    }
 
+   /* 4b. Multi-use image3D coords across two imageStore sites: preproc_vecs()
+    *     inserts mbyp copies before each vec; verify pco_ra() reindexes them
+    *     so pck.prog destinations are not clobbered before payload assembly.
+    */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+         "volcanic_img3d_multi_store_ra");
+      b.shader->info.internal = false;
+      b.shader->info.writes_memory = true;
+      b.shader->info.workgroup_size[0] = 4U;
+      b.shader->info.workgroup_size[1] = 4U;
+      b.shader->info.workgroup_size[2] = 2U;
+
+      const struct glsl_type *img_type =
+         glsl_image_type(GLSL_SAMPLER_DIM_3D, false, GLSL_TYPE_FLOAT);
+      nir_variable *img_var =
+         nir_variable_create(b.shader, nir_var_image, img_type, "vol");
+      img_var->data.descriptor_set = 0U;
+      img_var->data.binding = 0U;
+      img_var->data.image.format = PIPE_FORMAT_R16G16B16A16_FLOAT;
+
+      nir_deref_instr *deref = nir_build_deref_var(&b, img_var);
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *px = nir_channel(&b, gid, 0);
+      nir_def *py = nir_channel(&b, gid, 1);
+      nir_def *pz = nir_channel(&b, gid, 2);
+      nir_def *coord = nir_vec4(&b, px, py, pz, nir_imm_int(&b, 0));
+      nir_def *mode = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+
+      nir_push_if(&b, nir_ieq_imm(&b, mode, 0));
+      {
+         nir_def *val = nir_vec4(&b,
+                                 nir_fmul_imm(&b, nir_i2f32(&b, px), 0.0625f),
+                                 nir_fmul_imm(&b, nir_i2f32(&b, py), 0.125f),
+                                 nir_fmul_imm(&b, nir_i2f32(&b, pz), 1.0f / 24.0f),
+                                 nir_imm_float(&b, 1.0f));
+         nir_image_deref_store(&b, &deref->def, coord, nir_imm_int(&b, 0),
+                               val, nir_imm_int(&b, 0),
+                               .image_dim = GLSL_SAMPLER_DIM_3D,
+                               .src_type = nir_type_float32);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *cur = nir_image_deref_load(&b, 4, 32, &deref->def, coord,
+                                             nir_imm_int(&b, 0),
+                                             nir_imm_int(&b, 0),
+                                             .image_dim = GLSL_SAMPLER_DIM_3D,
+                                             .dest_type = nir_type_float32);
+         nir_def *next = nir_fadd(&b,
+                                  nir_fmul_imm(&b, cur, 0.5f),
+                                  nir_imm_vec4(&b, 0.125f, 0.0f, 0.0f, 0.0f));
+         nir_image_deref_store(&b, &deref->def, coord, nir_imm_int(&b, 0),
+                               next, nir_imm_int(&b, 0),
+                               .image_dim = GLSL_SAMPLER_DIM_3D,
+                               .src_type = nir_type_float32);
+      }
+      nir_pop_if(&b, NULL);
+
+      pco_binding_data bind0 = {
+         .used = true,
+         .stride = 32U,
+         .tex_slot_offset = ~0U,
+      };
+      pco_data data = { 0 };
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = 1U;
+      data.common.desc_sets[0].bindings = &bind0;
+
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX] =
+         (pco_range){ .start = 0U, .count = 1U };
+      data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID] =
+         (pco_range){ .start = 0U, .count = 3U };
+      data.common.vtxins = 1U;
+      data.common.coeffs = 3U;
+      data.common.push_consts.range = (pco_range){ .start = 8U, .count = 1U };
+      data.common.push_consts.used = 1U;
+      data.cs.workgroup_size[0] = 4U;
+      data.cs.workgroup_size[1] = 4U;
+      data.cs.workgroup_size[2] = 2U;
+      data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 8U };
+      data.common.desc_sets[0].bindings[0].range =
+         (pco_range){ .start = 0U, .count = 8U, .stride = 8U };
+      data.common.shareds = 9U;
+      pvr_volcanic_alloc_shader_constants(&data, MESA_SHADER_COMPUTE);
+
+      pco_shader *sh = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+      test_check(sh != NULL, "img3d multi-store trans_nir");
+      pco_process_ir(volcanic_ctx, sh);
+
+      /* Verify no pck.prog dest reg is overwritten before smp.wrt consumes it. */
+      pco_func *entry = pco_entrypoint(sh);
+      unsigned pck_seen = 0U;
+      pco_foreach_block_in_func (blk, entry) {
+         int pck_regs[4] = { -1, -1, -1, -1 };
+         unsigned pck_cnt = 0U;
+         bool clobbered[4] = { false, false, false, false };
+         bool consumed[4] = { false, false, false, false };
+         pco_foreach_instr_in_block (instr, blk) {
+            if (instr->op == PCO_OP_SMP_WRT &&
+                pco_ref_is_temp(instr->src[2])) {
+               unsigned base = pco_ref_get_temp(instr->src[2]);
+               unsigned chans = pco_ref_get_chans(instr->src[2]);
+               for (unsigned i = 0U; i < pck_cnt; i++) {
+                  test_check(consumed[i] ||
+                                (!clobbered[i] &&
+                                 (unsigned)pck_regs[i] >= base &&
+                                 (unsigned)pck_regs[i] < base + chans),
+                             "pck.prog dest reg clobbered or lost before smp.wrt");
+               }
+               test_check(chans >= 5U && base < 240U,
+                          "img3d rgba16f smp.wrt payload shape");
+               pck_cnt = 0U;
+            } else if (instr->op == PCO_OP_PCK_PROG &&
+                       pco_ref_is_temp(instr->dest[0])) {
+               test_check(pck_cnt < ARRAY_SIZE(pck_regs), "pck_regs capacity");
+               pck_regs[pck_cnt] = (int)pco_ref_get_temp(instr->dest[0]);
+               clobbered[pck_cnt] = false;
+               consumed[pck_cnt] = false;
+               pck_cnt++;
+               pck_seen++;
+            } else if (instr->op == PCO_OP_MBYP &&
+                       pco_ref_is_temp(instr->dest[0])) {
+               int dreg = (int)pco_ref_get_temp(instr->dest[0]);
+               int sreg = pco_ref_is_temp(instr->src[0])
+                             ? (int)pco_ref_get_temp(instr->src[0])
+                             : -1;
+               /* Reading a clobbered pck.prog reg into the payload is the bug. */
+               for (unsigned i = 0U; i < pck_cnt; i++) {
+                  if (sreg == pck_regs[i]) {
+                     test_check(!clobbered[i],
+                                "mbyp reads clobbered pck.prog dest reg");
+                     consumed[i] = true;
+                  }
+               }
+               for (unsigned i = 0U; i < pck_cnt; i++) {
+                  if (dreg == pck_regs[i] && dreg != sreg)
+                     clobbered[i] = true;
+               }
+            }
+         }
+      }
+      test_check(pck_seen == 4U, "img3d multi-store saw all 4 pck.prog ops");
+
+      pco_encode_ir(volcanic_ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "img3d multi-store encode OK");
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
+      validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+
    /* 5. Non-2D PCO_OP_SMP_WRT across 1D, 1D-Array, 2D, 2D-Array, 3D, Cube, Cube-Array. */
    {
       static const struct {
