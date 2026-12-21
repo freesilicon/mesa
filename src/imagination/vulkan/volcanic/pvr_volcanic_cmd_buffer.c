@@ -694,6 +694,29 @@ pvr_volcanic_alloc_tess_uncached(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
+static VkResult
+pvr_volcanic_alloc_gs_scratch(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                              uint64_t size,
+                              uint64_t *va_out,
+                              void **map_out)
+{
+   void *map = NULL;
+   const pvr_dev_addr_t addr = pvr_volcanic_alloc_arena_aligned(
+      cmd_buffer,
+      &cmd_buffer->gs_scratch_upload,
+      &cmd_buffer->device->suballoc_gs_scratch,
+      PVR_VOLCANIC_GS_SCRATCH_SUBALLOCATOR_SIZE,
+      (size_t)MAX2(size, 64ULL),
+      64U,
+      &map);
+   if (cmd_buffer->status != VK_SUCCESS)
+      return cmd_buffer->status;
+   *va_out = addr.addr;
+   if (map_out)
+      *map_out = map;
+   return VK_SUCCESS;
+}
+
 static bool
 pvr_volcanic_tex_state_index(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                              const struct pvr_winsys_heap *heap,
@@ -1132,6 +1155,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       &cmd_buffer->pds_indirect_upload,
       &cmd_buffer->general_uncached_upload,
       &cmd_buffer->tess_gpu_upload,
+      &cmd_buffer->gs_scratch_upload,
       &cmd_buffer->tex_state_upload,
       &cmd_buffer->vdm_dce_upload,
    };
@@ -1166,7 +1190,9 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
          const uint32_t keep_cap =
             (upload_chunks[k] == &cmd_buffer->tess_gpu_upload)
                ? PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE
-               : 65536U;
+               : (upload_chunks[k] == &cmd_buffer->gs_scratch_upload)
+                    ? PVR_VOLCANIC_GS_SCRATCH_SUBALLOCATOR_SIZE
+                    : 65536U;
          if (upload_chunks[k]->bo && upload_chunks[k]->bo->size > keep_cap)
             upload_chunks[k]->bo = NULL;
          upload_chunks[k]->next_offset = 0U;
@@ -12873,7 +12899,7 @@ pvr_volcanic_run_gs(struct pvr_volcanic_cmd_buffer *work,
 
    const uint32_t slots = limit * invocations;
    void *counts;
-   VkResult res = pvr_volcanic_alloc_tess_uncached(
+   VkResult res = pvr_volcanic_alloc_gs_scratch(
       work, (uint64_t)slots * sizeof(struct pvr_volcanic_gs_counts),
       &params->counts_va, &counts);
    if (res != VK_SUCCESS)
@@ -12882,7 +12908,7 @@ pvr_volcanic_run_gs(struct pvr_volcanic_cmd_buffer *work,
    for (unsigned s = 0; s < ARRAY_SIZE(strides); s++) {
       if (!strides[s])
          continue;
-      res = pvr_volcanic_alloc_tess_uncached(
+      res = pvr_volcanic_alloc_gs_scratch(
          work, (uint64_t)slots * capacity * strides[s], &params->stream_va[s], &maps[s]);
       if (res != VK_SUCCESS)
          return res;
@@ -12941,7 +12967,7 @@ pvr_volcanic_run_gs(struct pvr_volcanic_cmd_buffer *work,
          void *map = maps[0];
          if (first < primitives) {
             size_t size = (size_t)vertices[0] * strides[0];
-            res = pvr_volcanic_alloc_tess_uncached(work, size, &va, &map);
+            res = pvr_volcanic_alloc_gs_scratch(work, size, &va, &map);
             if (res != VK_SUCCESS)
                return res;
             memcpy(map, maps[0], size);
@@ -13416,40 +13442,75 @@ static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
          const uint32_t prims_per_inst = cnt / patch_cp;
          if (prims_per_inst == 0U || insts == 0U)
             continue;
-         for (uint32_t inst_i = 0U; inst_i < insts && work->status == VK_SUCCESS; inst_i++) {
-            const struct pvr_volcanic_tess_params *params_map = NULL;
-            struct pvr_volcanic_tess_draw_cmd *draw_cmd_map = NULL;
-            struct pvr_volcanic_tess_patch_desc *patch_desc_map = NULL;
-            void *ibo_map = NULL;
-            uint64_t ibo_va = 0ULL;
-            uint64_t tes_vbo_va = 0ULL;
-            uint32_t patch_count = 0U;
-            uint32_t c_vtx_lim = 0U;
-            uint32_t c_idx_lim = 0U;
-            struct pvr_volcanic_sub_cmd comp_sub;
-            pvr_volcanic_init_work_compute_sub(work, &comp_sub);
-            VkResult t_res = pvr_volcanic_encode_tess_prepass(
-               work, &comp_sub, pipe, draw->indexed, prims_per_inst * patch_cp, 1U,
-               first, vtx_off, first_inst + inst_i, i, patch_cp, 0U, tess_flags,
-               &params_map, &draw_cmd_map, &patch_desc_map, &ibo_map, &ibo_va,
-               &tes_vbo_va,
-               &patch_count, &c_vtx_lim, &c_idx_lim);
-            if (t_res == VK_SUCCESS)
-               t_res = pvr_volcanic_run_work_compute_sub(work, &comp_sub);
-            else {
-               pvr_csb_finish(&comp_sub.control_stream);
-               util_dynarray_fini(&comp_sub.shmem_patches);
-               util_dynarray_fini(&comp_sub.tess_resets);
-            }
-            if (t_res != VK_SUCCESS) {
-               work->status = t_res;
+         struct pvr_volcanic_tess_indirect_inst {
+            const struct pvr_volcanic_tess_params *params_map;
+            struct pvr_volcanic_tess_draw_cmd *draw_cmd_map;
+            struct pvr_volcanic_tess_patch_desc *patch_desc_map;
+            void *ibo_map;
+            uint64_t ibo_va;
+            uint64_t tes_vbo_va;
+            uint32_t patch_count;
+            uint32_t c_vtx_lim;
+            uint32_t c_idx_lim;
+         };
+         struct pvr_volcanic_tess_indirect_inst stack_prepasses[8];
+         struct pvr_volcanic_tess_indirect_inst *prepasses = stack_prepasses;
+         if (insts > ARRAY_SIZE(stack_prepasses)) {
+            size_t alloc_bytes = 0U;
+            if (__builtin_mul_overflow((size_t)insts, sizeof(*prepasses), &alloc_bytes)) {
+               work->status = vk_error(work->device, VK_ERROR_OUT_OF_HOST_MEMORY);
                break;
             }
-            work->status = pvr_volcanic_expand_tess_draw(
-               work, pipe, params_map, draw_cmd_map, patch_desc_map,
-               ibo_map, ibo_va, tes_vbo_va,
-               patch_count, c_vtx_lim, c_idx_lim);
+            prepasses = vk_alloc(&work->device->vk.alloc,
+                                 alloc_bytes,
+                                 8U,
+                                 VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+            if (!prepasses) {
+               work->status = vk_error(work->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+               break;
+            }
          }
+         struct pvr_volcanic_sub_cmd comp_sub;
+         pvr_volcanic_init_work_compute_sub(work, &comp_sub);
+         VkResult t_res = VK_SUCCESS;
+         uint32_t encoded = 0U;
+         for (uint32_t inst_i = 0U; inst_i < insts && work->status == VK_SUCCESS; inst_i++) {
+            struct pvr_volcanic_tess_indirect_inst *out = &prepasses[inst_i];
+            *out = (struct pvr_volcanic_tess_indirect_inst){ 0 };
+            /* encode_tess_prepass emits a CDM fence whenever comp_sub is non-empty
+             * and allocates distinct draw_cmd_map / patch_desc_map / scratch per call.
+             */
+            t_res = pvr_volcanic_encode_tess_prepass(
+               work, &comp_sub, pipe, draw->indexed, prims_per_inst * patch_cp, 1U,
+               first, vtx_off, first_inst + inst_i, i, patch_cp, 0U, tess_flags,
+               &out->params_map, &out->draw_cmd_map, &out->patch_desc_map,
+               &out->ibo_map, &out->ibo_va, &out->tes_vbo_va,
+               &out->patch_count, &out->c_vtx_lim, &out->c_idx_lim);
+            if (t_res != VK_SUCCESS)
+               break;
+            encoded++;
+         }
+         if (t_res == VK_SUCCESS && encoded > 0U && work->status == VK_SUCCESS) {
+            t_res = pvr_volcanic_run_work_compute_sub(work, &comp_sub);
+         } else {
+            pvr_csb_finish(&comp_sub.control_stream);
+            util_dynarray_fini(&comp_sub.shmem_patches);
+            util_dynarray_fini(&comp_sub.tess_resets);
+         }
+         if (t_res != VK_SUCCESS) {
+            work->status = t_res;
+         } else {
+            for (uint32_t inst_i = 0U; inst_i < encoded && work->status == VK_SUCCESS; inst_i++) {
+               const struct pvr_volcanic_tess_indirect_inst *in = &prepasses[inst_i];
+               work->draw = draw->state;
+               work->status = pvr_volcanic_expand_tess_draw(
+                  work, pipe, in->params_map, in->draw_cmd_map, in->patch_desc_map,
+                  in->ibo_map, in->ibo_va, in->tes_vbo_va,
+                  in->patch_count, in->c_vtx_lim, in->c_idx_lim);
+            }
+         }
+         if (prepasses != stack_prepasses)
+            vk_free(&work->device->vk.alloc, prepasses);
          continue;
       }
       if (draw->indexed) {

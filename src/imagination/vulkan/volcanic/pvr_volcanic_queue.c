@@ -3387,7 +3387,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                *accepted_out = true;
                submitted_sub = sub;
             }
-            if (result == VK_SUCCESS && kicked) {
+            if (result == VK_SUCCESS && (kicked || replay)) {
                bool deferred_ok = false;
                if (work.xfb_counter_writes.size == 0U &&
                    work.xfb_query_writes.size == 0U &&
@@ -3451,7 +3451,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                   }
                }
             } else if (replay && !kicked) {
-               /* No graphics fence to own the replay allocations. */
+               /* Graphics submit failed after replay compute was accepted. */
                PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
                VkResult wait = pvr_volcanic_wait_queue_sync_complete(queue);
                waited = wait == VK_SUCCESS;
