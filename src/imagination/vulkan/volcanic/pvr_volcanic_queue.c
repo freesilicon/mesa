@@ -2888,7 +2888,12 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    struct pvr_volcanic_render_ctx *render_ctx =
       (struct pvr_volcanic_render_ctx *)queue->gfx_ctx;
    struct pvr_rt_dataset *rt_dataset = sub_cmd->rt_dataset;
-   struct pvr_winsys_render_submit_info submit_info = { 0 };
+   struct pvr_winsys_render_submit_info submit_info;
+   const bool use_direct_kmd =
+      device->ws->features.volcanic_direct_kmd_info &&
+      !PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM);
+   if (!use_direct_kmd)
+      memset(&submit_info, 0, sizeof(submit_info));
    struct vk_sync *signal_sync_geom = NULL;
    struct vk_sync *signal_sync_frag = NULL;
    VkResult result;
@@ -3038,29 +3043,47 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    submit_info.geometry.wait =
       wait_frag_in_geom ? queue->volcanic_wait_sync
                         : queue->volcanic_geom_wait_sync;
-   submit_info.geometry.flags.is_first_geometry = true;
-   submit_info.geometry.flags.is_last_geometry = true;
-   submit_info.geometry.fw_stream_len = pvr_volcanic_pack_kmd_geom_stream(
-      dev_info,
-      &geom_info,
-      submit_info.geometry.fw_stream,
-      sizeof(submit_info.geometry.fw_stream));
+   submit_info.geometry.flags = (struct pvr_winsys_geometry_state_flags){
+      .is_first_geometry = true,
+      .is_last_geometry = true,
+   };
 
    submit_info.fragment.wait = queue->volcanic_wait_sync;
-   submit_info.fragment.flags.get_vis_results = sub_cmd->vis_test_base.addr != 0;
-   submit_info.fragment.flags.has_depth_buffer = sub_cmd->zls_has_depth;
-   submit_info.fragment.flags.has_stencil_buffer = sub_cmd->zls_has_stencil;
-   /* Also cover multisampled jobs without draws (e.g. clear-only passes). */
-   submit_info.fragment.flags.disable_pixel_merging =
-      sub_cmd->disable_pixel_merging ||
-      sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT;
-   submit_info.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
-      dev_info,
-      &frag_info,
-      submit_info.fragment.fw_stream,
-      sizeof(submit_info.fragment.fw_stream));
-   submit_info.fragment_pr = submit_info.fragment;
-   submit_info.fragment_pr.wait = NULL;
+   submit_info.fragment.flags = (struct pvr_winsys_fragment_state_flags){
+      .get_vis_results = sub_cmd->vis_test_base.addr != 0,
+      .has_depth_buffer = sub_cmd->zls_has_depth,
+      .has_stencil_buffer = sub_cmd->zls_has_stencil,
+      /* Also cover multisampled jobs without draws (e.g. clear-only passes). */
+      .disable_pixel_merging =
+         sub_cmd->disable_pixel_merging ||
+         sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT,
+   };
+
+   if (use_direct_kmd) {
+      submit_info.geometry.fw_stream_len = 0U;
+      submit_info.geometry.volcanic_info = &geom_info;
+      submit_info.fragment.fw_stream_len = 0U;
+      submit_info.fragment.volcanic_info = &frag_info;
+      submit_info.fragment_pr.fw_stream_len = 0U;
+      submit_info.fragment_pr.flags = submit_info.fragment.flags;
+      submit_info.fragment_pr.wait = NULL;
+      submit_info.fragment_pr.volcanic_info = &frag_info;
+   } else {
+      submit_info.geometry.volcanic_info = NULL;
+      submit_info.geometry.fw_stream_len = pvr_volcanic_pack_kmd_geom_stream(
+         dev_info,
+         &geom_info,
+         submit_info.geometry.fw_stream,
+         sizeof(submit_info.geometry.fw_stream));
+      submit_info.fragment.volcanic_info = NULL;
+      submit_info.fragment.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
+         dev_info,
+         &frag_info,
+         submit_info.fragment.fw_stream,
+         sizeof(submit_info.fragment.fw_stream));
+      submit_info.fragment_pr = submit_info.fragment;
+      submit_info.fragment_pr.wait = NULL;
+   }
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
       const uint64_t *rdesc =
