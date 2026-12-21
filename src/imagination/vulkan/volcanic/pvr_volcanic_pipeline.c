@@ -296,6 +296,7 @@ struct pvr_volcanic_gfx_aux_cache_header {
    uint8_t tess_domain;
    uint8_t tess_spacing;
    uint8_t tess_grid_level;
+   uint8_t tess_max_level;
    uint8_t tess_tcs_out_cp;
    uint8_t tess_patch_cp_static;
    uint8_t tess_domain_origin_static;
@@ -678,10 +679,11 @@ struct pvr_volcanic_gfx_aux_tess_wire {
    uint8_t tess_domain;
    uint8_t tess_spacing;
    uint8_t tess_grid_level;
+   uint8_t tess_max_level;
    uint8_t tess_tcs_out_cp;
    uint8_t tess_patch_cp_static;
    uint8_t tess_domain_origin_static;
-   uint8_t pad[2];
+   uint8_t pad;
    uint32_t tess_vs_out_dwords;
    uint32_t tess_vtx_out_dwords;
    uint32_t tess_patch_out_dwords;
@@ -1806,6 +1808,7 @@ pvr_volcanic_serialize_gfx_aux_header(uint8_t *dst,
          .tess_domain = aux_hdr->tess_domain,
          .tess_spacing = aux_hdr->tess_spacing,
          .tess_grid_level = aux_hdr->tess_grid_level,
+         .tess_max_level = aux_hdr->tess_max_level,
          .tess_tcs_out_cp = aux_hdr->tess_tcs_out_cp,
          .tess_patch_cp_static = aux_hdr->tess_patch_cp_static,
          .tess_domain_origin_static = aux_hdr->tess_domain_origin_static,
@@ -1905,11 +1908,12 @@ pvr_volcanic_deserialize_gfx_aux_header(const uint8_t *data,
       struct pvr_volcanic_gfx_aux_tess_wire tw;
       if (!pvr_cache_read_bytes(&r, &tw, sizeof(tw)))
          return false;
-      if (tw.pad[0] != 0U || tw.pad[1] != 0U)
+      if (tw.tess_max_level > 64U || tw.pad != 0U)
          return false;
       aux_hdr->tess_domain = tw.tess_domain;
       aux_hdr->tess_spacing = tw.tess_spacing;
       aux_hdr->tess_grid_level = tw.tess_grid_level;
+      aux_hdr->tess_max_level = tw.tess_max_level ? tw.tess_max_level : 64U;
       aux_hdr->tess_tcs_out_cp = tw.tess_tcs_out_cp;
       aux_hdr->tess_patch_cp_static = tw.tess_patch_cp_static;
       aux_hdr->tess_domain_origin_static = tw.tess_domain_origin_static;
@@ -9709,6 +9713,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.tess_domain = aux_hdr.tess_domain;
                      pipeline->graphics.tess_spacing = aux_hdr.tess_spacing;
                      pipeline->graphics.tess_grid_level = aux_hdr.tess_grid_level;
+                     pipeline->graphics.tess_max_level =
+                        aux_hdr.tess_max_level ? aux_hdr.tess_max_level : 64U;
                      pipeline->graphics.tess_tcs_out_cp = aux_hdr.tess_tcs_out_cp;
                      pipeline->graphics.tess_patch_cp_static =
                         aux_hdr.tess_patch_cp_static;
@@ -10160,6 +10166,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             aux_hdr.tess_domain = pipeline->graphics.tess_domain;
             aux_hdr.tess_spacing = pipeline->graphics.tess_spacing;
             aux_hdr.tess_grid_level = pipeline->graphics.tess_grid_level;
+            aux_hdr.tess_max_level = pipeline->graphics.tess_max_level;
             aux_hdr.tess_tcs_out_cp = pipeline->graphics.tess_tcs_out_cp;
             aux_hdr.tess_patch_cp_static = pipeline->graphics.tess_patch_cp_static;
             aux_hdr.tess_domain_origin_static =

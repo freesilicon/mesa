@@ -18,6 +18,7 @@
 #include "util/set.h"
 #include "vk_format.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -145,6 +146,167 @@ static uint32_t pvr_tess_grid_level(nir_shader *tcs)
       }
    }
    return mask == 0x3f ? level : 0;
+}
+
+/* Sound conservative upper bound on a scalar tessellation factor value.
+ * Returns true if `s` is proven to evaluate to NaN, <= 0, or a finite value
+ * <= *bound_out (always in [0.0f, 64.0f]). Never underestimates.
+ */
+static bool
+pvr_tess_scalar_upper_bound(nir_scalar s, unsigned depth, float *bound_out)
+{
+   if (depth > 16U || !s.def)
+      return false;
+
+   s = nir_scalar_chase_movs(s);
+   if (!s.def || (s.def->bit_size != 32U && s.def->bit_size != 16U))
+      return false;
+
+   if (nir_scalar_is_const(s)) {
+      const float f = (float)nir_scalar_as_float(s);
+      if (isnan(f)) {
+         /* NaN culls outer edges and clamps inner factors to lower bound. */
+         *bound_out = 1.0f;
+         return true;
+      }
+      if (!isfinite(f)) {
+         if (f < 0.0f) {
+            *bound_out = 1.0f;
+            return true;
+         }
+         return false;
+      }
+      if (f > 64.0f)
+         return false;
+      *bound_out = MAX2(f, 0.0f);
+      return true;
+   }
+
+   if (nir_scalar_is_alu(s)) {
+      switch (nir_scalar_alu_op(s)) {
+      case nir_op_fsat:
+         *bound_out = 1.0f;
+         return true;
+      case nir_op_f2f32:
+         return pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 0),
+                                            depth + 1U, bound_out);
+      case nir_op_f2f16: {
+         float b = 64.0f;
+         if (!pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 0),
+                                          depth + 1U, &b))
+            return false;
+         /* Round up to an integer (exact in FP16 for 0..64) so rounding
+          * cannot exceed the reported upper bound.
+          */
+         *bound_out = ceilf(b);
+         return true;
+      }
+      case nir_op_fmin: {
+         float b0 = 64.0f, b1 = 64.0f;
+         const bool ok0 = pvr_tess_scalar_upper_bound(
+            nir_scalar_chase_alu_src(s, 0), depth + 1U, &b0);
+         const bool ok1 = pvr_tess_scalar_upper_bound(
+            nir_scalar_chase_alu_src(s, 1), depth + 1U, &b1);
+         if (!ok0 && !ok1)
+            return false;
+         *bound_out = (ok0 && ok1) ? MIN2(b0, b1) : (ok0 ? b0 : b1);
+         return true;
+      }
+      case nir_op_fmax: {
+         float b0 = 64.0f, b1 = 64.0f;
+         if (!pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 0),
+                                          depth + 1U, &b0) ||
+             !pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 1),
+                                          depth + 1U, &b1))
+            return false;
+         *bound_out = MAX2(b0, b1);
+         return true;
+      }
+      case nir_op_bcsel:
+      case nir_op_b32csel: {
+         float b1 = 64.0f, b2 = 64.0f;
+         if (!pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 1),
+                                          depth + 1U, &b1) ||
+             !pvr_tess_scalar_upper_bound(nir_scalar_chase_alu_src(s, 2),
+                                          depth + 1U, &b2))
+            return false;
+         *bound_out = MAX2(b1, b2);
+         return true;
+      }
+      default:
+         return false;
+      }
+   }
+
+   if (nir_def_instr(s.def)->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_def_as_phi(s.def);
+      float best = 0.0f;
+      bool any = false;
+      nir_foreach_phi_src (src, phi) {
+         float bs = 64.0f;
+         if (!pvr_tess_scalar_upper_bound(nir_get_scalar(src->src.ssa, s.comp),
+                                          depth + 1U, &bs))
+            return false;
+         best = any ? MAX2(best, bs) : bs;
+         any = true;
+      }
+      if (!any)
+         return false;
+      *bound_out = best;
+      return true;
+   }
+
+   return false;
+}
+
+static uint8_t
+pvr_tess_max_level(nir_shader *tcs, uint32_t tess_domain)
+{
+   const unsigned outer_used =
+      (tess_domain == 0U) ? 3U : (tess_domain == 1U ? 4U : 2U);
+   const unsigned inner_used =
+      (tess_domain == 0U) ? 1U : (tess_domain == 1U ? 2U : 0U);
+   float max_f = 0.0f;
+   nir_function_impl *impl = nir_shader_get_entrypoint(tcs);
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+         const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+         const unsigned loc = sem.location;
+         const bool is_outer = (loc == VARYING_SLOT_TESS_LEVEL_OUTER);
+         const bool is_inner = (loc == VARYING_SLOT_TESS_LEVEL_INNER);
+         if (!is_outer && !is_inner) {
+            const unsigned end_loc = loc + MAX2(sem.num_slots, 1U);
+            if ((loc < VARYING_SLOT_TESS_LEVEL_OUTER &&
+                 end_loc > VARYING_SLOT_TESS_LEVEL_OUTER) ||
+                (loc < VARYING_SLOT_TESS_LEVEL_INNER &&
+                 end_loc > VARYING_SLOT_TESS_LEVEL_INNER))
+               return 64U;
+            continue;
+         }
+         nir_src *offset = nir_get_io_offset_src(intr);
+         if (!nir_src_is_const(*offset) || nir_src_as_uint(*offset) != 0U)
+            return 64U;
+         const unsigned used = is_outer ? outer_used : inner_used;
+         const unsigned base_comp = nir_intrinsic_component(intr);
+         u_foreach_bit (c, nir_intrinsic_write_mask(intr)) {
+            if (base_comp + c >= used)
+               continue;
+            float b = 64.0f;
+            if (!pvr_tess_scalar_upper_bound(
+                   nir_get_scalar(intr->src[0].ssa, c), 0U, &b))
+               return 64U;
+            max_f = MAX2(max_f, b);
+         }
+      }
+   }
+   if (!(max_f >= 0.0f && max_f <= 64.0f))
+      return 64U;
+   return (uint8_t)CLAMP((uint32_t)ceilf(max_f), 1U, 64U);
 }
 
 static nir_def *pvr_tess_is_grid(nir_builder *b, nir_def *params)
@@ -2055,10 +2217,11 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
 
    /* Preprocess TES (IO lowering + tess_coord Z) and TCS/GS IO. */
    pvr_tess_preprocess_stage_io(tcs_nir, false);
-   if (tess_domain == 1 && !tess_spacing && !point_mode && !gs_nir) {
-      NIR_PASS(_, tcs_nir, nir_opt_constant_folding);
+   NIR_PASS(_, tcs_nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, tcs_nir, nir_opt_constant_folding);
+   if (tess_domain == 1 && !tess_spacing && !point_mode && !gs_nir)
       pipeline->graphics.tess_grid_level = pvr_tess_grid_level(tcs_nir);
-   }
+   pipeline->graphics.tess_max_level = pvr_tess_max_level(tcs_nir, tess_domain);
    pvr_tess_preprocess_stage_io(tes_nir, true);
    NIR_PASS(_, tes_nir, nir_lower_tess_coord_z, tess_domain == 0U);
    if (gs_nir)

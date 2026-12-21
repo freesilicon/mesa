@@ -388,6 +388,7 @@ struct pvr_volcanic_pipeline {
          uint8_t tess_domain;  /* 0 = triangles, 1 = quads, 2 = isolines */
          uint8_t tess_spacing; /* 0 = equal, 1 = frac_odd, 2 = frac_even */
          uint8_t tess_grid_level; /* Proven uniform, equal-spaced quad grid, or 0. */
+         uint8_t tess_max_level;  /* Proven upper bound in [1, 64], or 0/64 = unbounded. */
          uint8_t tess_tcs_out_cp;
          uint8_t tess_patch_cp_static;
          uint8_t tess_domain_origin_static;
@@ -810,6 +811,145 @@ pvr_volcanic_tess_max_per_patch(uint32_t domain,
    }
    *max_vtx_out = max_vtx;
    *max_idx_out = point_mode ? 0U : max_idx;
+}
+
+static inline void
+pvr_volcanic_tess_tri_counts(uint32_t n012,
+                             uint32_t nin,
+                             bool in_odd,
+                             uint32_t *vtx_out,
+                             uint32_t *idx_out)
+{
+   const int32_t n_in = (int32_t)nin;
+   const int32_t interior_rings = (n_in >> 1) - 1;
+   const int32_t even = in_odd ? 0 : 1;
+   const int32_t outer_sum = (int32_t)(n012 * 3U);
+   const int32_t num_pts =
+      outer_sum - 3 + 3 * (interior_rings * (interior_rings + even)) + even;
+   const int32_t num_rings = (n_in + 1) >> 1;
+   const int32_t rings18 = num_rings * 18;
+   const int32_t num_idx =
+      ((rings18 - 27) * n_in) + (3 * outer_sum) -
+      (rings18 * (num_rings - 1)) + (in_odd ? 3 : 0);
+   *vtx_out = (uint32_t)MAX2(num_pts, 0);
+   *idx_out = (uint32_t)MAX2(num_idx, 0);
+}
+
+static inline void
+pvr_volcanic_tess_quad_counts(uint32_t n_outer,
+                              uint32_t niu,
+                              uint32_t niv,
+                              bool in_odd_u,
+                              bool in_odd_v,
+                              uint32_t *vtx_out,
+                              uint32_t *idx_out)
+{
+   const int32_t outer_pts = (int32_t)(n_outer * 4U);
+   const int32_t n_iu = (int32_t)niu;
+   const int32_t n_iv = (int32_t)niv;
+   const int32_t num_pts = outer_pts - 4 + (n_iu - 2) * (n_iv - 2);
+   const int32_t rows_u = (n_iu + 1) >> 1;
+   const int32_t rows_v = (n_iv + 1) >> 1;
+   const int32_t num_rings = MIN2(rows_u, rows_v);
+   const int32_t inner_pts = n_iu + n_iv;
+   int32_t num_idx = (outer_pts * 3) + (12 * num_rings * inner_pts) -
+                     (inner_pts * 18) - (24 * num_rings * (num_rings - 1));
+   const bool u_major = n_iu > n_iv;
+   const int32_t maj_n = u_major ? n_iu : n_iv;
+   const int32_t min_n = u_major ? n_iv : n_iu;
+   const bool maj_odd = u_major ? in_odd_u : in_odd_v;
+   const bool min_odd = u_major ? in_odd_v : in_odd_u;
+   if (min_odd) {
+      num_idx += 12 * ((maj_n >> 1) - (min_n >> 1));
+      num_idx += maj_odd ? 6 : 12;
+   }
+   *vtx_out = (uint32_t)MAX2(num_pts, 0);
+   *idx_out = (uint32_t)MAX2(num_idx, 0);
+}
+
+/* Sound upper bound on per-patch vertex/index output counts when every active
+ * outer and inner tessellation factor is proven to be NaN, <= 0, or <= max_level.
+ */
+static inline void
+pvr_volcanic_tess_max_per_patch_level(uint32_t domain,
+                                      uint32_t spacing,
+                                      bool point_mode,
+                                      uint32_t max_level,
+                                      uint32_t *max_vtx_out,
+                                      uint32_t *max_idx_out)
+{
+   if (spacing > 2U) {
+      pvr_volcanic_tess_max_per_patch(domain, point_mode, max_vtx_out, max_idx_out);
+      return;
+   }
+   if (max_level == 0U || max_level > 64U)
+      max_level = 64U;
+
+   uint32_t max_n;
+   if (spacing == 0U) {
+      max_n = max_level + 1U;
+   } else if (spacing == 1U) {
+      const uint32_t ul = MIN2(max_level, 63U);
+      max_n = ((ul >> 1) + 1U) * 2U;
+   } else {
+      const uint32_t ul = MAX2(max_level, 2U);
+      max_n = (((ul + 1U) >> 1) * 2U) + 1U;
+   }
+
+   if (domain == 2U) {
+      *max_vtx_out = max_level * max_n;
+      *max_idx_out = point_mode ? 0U : (max_level * (max_n - 1U) * 2U);
+      return;
+   }
+
+   uint32_t c_n[2];
+   bool c_odd[2];
+   uint32_t n_cands = 0U;
+   if (spacing == 0U) {
+      const uint32_t even_k = (max_level & 1U) == 0U ? max_level : (max_level - 1U);
+      c_n[n_cands] = MAX2(3U, even_k + 1U);
+      c_odd[n_cands] = false;
+      n_cands++;
+      if (max_level >= 3U) {
+         const uint32_t odd_k = (max_level & 1U) == 1U ? max_level : (max_level - 1U);
+         c_n[n_cands] = MAX2(4U, odd_k + 1U);
+         c_odd[n_cands] = true;
+         n_cands++;
+      }
+   } else if (spacing == 1U) {
+      c_n[0] = MAX2(4U, max_n);
+      c_odd[0] = true;
+      n_cands = 1U;
+   } else {
+      c_n[0] = MAX2(3U, max_n);
+      c_odd[0] = false;
+      n_cands = 1U;
+   }
+
+   if (domain == 0U) {
+      uint32_t best_v = 3U, best_i = 3U;
+      for (uint32_t a = 0U; a < n_cands; a++) {
+         uint32_t v = 0U, idx = 0U;
+         pvr_volcanic_tess_tri_counts(max_n, c_n[a], c_odd[a], &v, &idx);
+         best_v = MAX2(best_v, v);
+         best_i = MAX2(best_i, idx);
+      }
+      *max_vtx_out = best_v;
+      *max_idx_out = point_mode ? 0U : best_i;
+   } else {
+      uint32_t best_v = 4U, best_i = 6U;
+      for (uint32_t a = 0U; a < n_cands; a++) {
+         for (uint32_t b = 0U; b < n_cands; b++) {
+            uint32_t v = 0U, idx = 0U;
+            pvr_volcanic_tess_quad_counts(max_n, c_n[a], c_n[b],
+                                          c_odd[a], c_odd[b], &v, &idx);
+            best_v = MAX2(best_v, v);
+            best_i = MAX2(best_i, idx);
+         }
+      }
+      *max_vtx_out = best_v;
+      *max_idx_out = point_mode ? 0U : best_i;
+   }
 }
 
 static inline struct pvr_volcanic_tess_limits
