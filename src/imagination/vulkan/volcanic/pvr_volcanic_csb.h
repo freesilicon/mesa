@@ -145,6 +145,7 @@ struct pvr_volcanic_coeff_pds_info {
    uint32_t flat_vertex;
    bool emit_z;
    bool emit_w;
+   bool emit_prim_id;
    bool bias_z;
 };
 
@@ -159,6 +160,7 @@ struct pvr_volcanic_coeff_map_entry {
 struct pvr_volcanic_coeff_pds_mapped_info {
    bool emit_z;
    bool emit_w;
+   bool emit_prim_id;
    uint32_t flat_vertex;
    uint32_t entry_count;
    struct pvr_volcanic_coeff_map_entry entries[32];
@@ -246,7 +248,7 @@ struct pvr_volcanic_dce_draw_info {
    uint32_t patch_count_m1;
    bool tess_enable;
    bool gs_enable;
-   bool aux_geom_flag;
+   bool generate_prim_id;
    bool degen_cull_enable;
    bool indirect_count_present;
    bool multi_draw_present;

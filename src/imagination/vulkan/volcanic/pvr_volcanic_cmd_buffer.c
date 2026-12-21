@@ -8762,6 +8762,10 @@ static void pvr_volcanic_emit_dce_draw_common(
    }
    const uint32_t fs_usc_coeffs =
       pipe ? pipe->graphics.fs_usc_coeffs : 0U;
+   /* DRAW0 generates a per-primitive word that PPP must consume. This is
+    * distinct from enabling a shader-stage PrimitiveId input.
+    */
+   const bool generate_prim_id = pipe && pipe->graphics.generate_prim_id;
    const uint32_t flat_vertex =
       pvr_volcanic_flat_vertex(topology, pipe && pipe->graphics.provoking_last);
    const struct pvr_pds_upload *coeff = pipe ? &pipe->graphics.fs_coeff_pds : NULL;
@@ -9147,7 +9151,8 @@ static void pvr_volcanic_emit_dce_draw_common(
       .clip_cull_planes = pipe ? pipe->graphics.vs_clip_cull_planes : 0U,
       .output_clip_planes = pipe ? pipe->graphics.vs_output_clip_planes : 0U,
       .winding_ccw = (front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE),
-      .pres_prim_id_mode = (bisect_ppp_prim_id || bisect_ppp_mode_words),
+      .pres_prim_id_mode = generate_prim_id || bisect_ppp_prim_id ||
+                           bisect_ppp_mode_words,
       .clip_mode = clip_mode,
       .flatshade_vtx = VOLCANIC_TA_FLATSHADE_VTX_VERTEX_0 + flat_vertex,
       .cullmode = pvr_volcanic_ta_cullmode(cull_mode),
@@ -9799,6 +9804,7 @@ upload_vbo:
       .cut_index = use_cut_index
                       ? pvr_volcanic_restart_index(cmd_buffer->draw.index_type) : 0,
       .primitive_topology = pvr_volcanic_dce_topology(topology),
+      .generate_prim_id = generate_prim_id,
       .degen_cull_enable = true,
       .arg_desc_count = arg_desc_count,
       .arg_desc_addr = arg_desc_addr,

@@ -1773,6 +1773,20 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
                }
             }
          }
+         /* Replay primitives are not patches. Export the same per-instance
+          * patch ID that a TES load would see, including the chunk offset.
+          * Like an explicit load, this selects the full TES evaluation path.
+          */
+         if (nir_find_variable_with_location(fs_nir, nir_var_shader_in,
+                                             VARYING_SLOT_PRIMITIVE_ID)) {
+            pvr_gs_add_slot(&tes_out, VARYING_SLOT_PRIMITIVE_ID, 1,
+                            GLSL_TYPE_UINT, INTERP_MODE_FLAT);
+            nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(tes_nir)));
+            nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
+                             .src_type = nir_type_uint32,
+                             .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+                             .io_semantics.num_slots = 1);
+         }
          pvr_gs_finalize_slot_table(&tes_out);
       }
    }

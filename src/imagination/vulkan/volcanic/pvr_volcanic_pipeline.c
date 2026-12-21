@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          21U
+#define PVR_VOLCANIC_CACHE_VERSION          23U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -167,6 +167,7 @@ struct pvr_volcanic_gfx_cache_header {
    uint32_t vs_f32_flat;
 
    /* Fragment stage metadata */
+   bool generate_prim_id;
    bool fs_uses_fbfetch;
    uint32_t fs_fragcoord_vp_start;
    uint32_t fs_fragcoord_vp_count;
@@ -1358,7 +1359,7 @@ static void pvr_volcanic_setup_vertex_data(
       INTERP_MODE_SMOOTH, INTERP_MODE_FLAT, INTERP_MODE_NOPERSPECTIVE,
    };
    for (unsigned group = 0; group < ARRAY_SIZE(modes); group++) {
-      /* The replay VS exports the GS-written PrimitiveId as a flat varying. */
+      /* The replay VS exports the patch or GS PrimitiveId as a flat varying. */
       for (unsigned loc = VARYING_SLOT_PRIMITIVE_ID; loc < VARYING_SLOT_MAX; loc++) {
          if (loc != VARYING_SLOT_PRIMITIVE_ID && loc < VARYING_SLOT_VAR0)
             continue;
@@ -1701,6 +1702,38 @@ static bool pvr_volcanic_nir_uses_fs_meta(const nir_shader *nir)
    return pvr_volcanic_nir_uses_intrinsic(nir, nir_intrinsic_load_fs_meta_pco);
 }
 
+/* Both coefficient programs issue Z/W and generated PrimitiveId before
+ * vertex exports. Unlike a replay export the ID consumes no TSP vertex slot.
+ */
+static void pvr_volcanic_setup_builtin_coeffs(struct pvr_volcanic_pipeline *pipeline,
+                                              pco_data *data,
+                                              const pco_data *vs,
+                                              nir_shader *fs)
+{
+   const unsigned zw_count = data->fs.uses.z + data->fs.uses.w;
+   if (zw_count) {
+      data->fs.varyings[VARYING_SLOT_POS] = (pco_range){
+         .start = data->common.coeffs,
+         .count = zw_count * 3U,
+      };
+      data->common.coeffs += zw_count * 3U;
+   }
+
+   const bool generated =
+      (!vs || !vs->vs.varyings[VARYING_SLOT_PRIMITIVE_ID].count) &&
+      nir_find_variable_with_location(fs, nir_var_shader_in,
+                                      VARYING_SLOT_PRIMITIVE_ID);
+   pipeline->graphics.generate_prim_id = generated;
+   data->fs.uses.generated_prim_id = generated;
+   if (generated) {
+      data->fs.varyings[VARYING_SLOT_PRIMITIVE_ID] = (pco_range){
+         .start = data->common.coeffs,
+         .count = 3,
+      };
+      data->common.coeffs += 3;
+   }
+}
+
 static void pvr_volcanic_setup_fragment_data(
    const struct pvr_device_info *dev_info,
    struct pvr_volcanic_pipeline *pipeline,
@@ -1753,15 +1786,7 @@ static void pvr_volcanic_setup_fragment_data(
       }
    }
 
-   /* Allocate coefficient sets (3 dwords per scalar varying) for FS inputs. */
-   const unsigned zw_count = !!data->fs.uses.z + !!data->fs.uses.w;
-   if (zw_count > 0U) {
-      data->fs.varyings[VARYING_SLOT_POS] = (pco_range){
-         .start = data->common.coeffs,
-         .count = zw_count * 3U,
-      };
-      data->common.coeffs += zw_count * 3U;
-   }
+   pvr_volcanic_setup_builtin_coeffs(pipeline, data, vs, nir);
 
    /* Coefficients follow the VS export spans. An output with unused trailing
     * components still occupies its full width in the TSP vertex.
@@ -1770,7 +1795,8 @@ static void pvr_volcanic_setup_fragment_data(
    const unsigned pos_count = vs->vs.varyings[VARYING_SLOT_POS].count;
    const unsigned exports = vs->vs.f32_smooth + vs->vs.f32_flat + vs->vs.f32_npc;
    for (unsigned loc = VARYING_SLOT_PRIMITIVE_ID; loc < VARYING_SLOT_MAX; loc++) {
-      if (loc != VARYING_SLOT_PRIMITIVE_ID && loc < VARYING_SLOT_VAR0)
+      if (loc < VARYING_SLOT_VAR0 &&
+          (loc != VARYING_SLOT_PRIMITIVE_ID || data->fs.uses.generated_prim_id))
          continue;
       nir_variable *var =
          nir_find_variable_with_location(nir, nir_var_shader_in, loc);
@@ -3965,9 +3991,11 @@ static VkResult pvr_volcanic_upload_coeff_pds(
       .npc = pipeline->graphics.vs_f32_npc,
       .emit_z = pipeline->graphics.fs_uses_z,
       .emit_w = pipeline->graphics.fs_uses_w,
+      .emit_prim_id = pipeline->graphics.generate_prim_id,
       .bias_z = pvr_volcanic_bias_feedback_z(pipeline),
    };
-   if (!info.smooth && !info.flat && !info.npc && !info.emit_z && !info.emit_w)
+   if (!info.smooth && !info.flat && !info.npc && !info.emit_z &&
+       !info.emit_w && !info.emit_prim_id)
       return VK_SUCCESS;
    return pvr_volcanic_upload_coeff_programs(device, pipeline, &info, NULL);
 }
@@ -4654,6 +4682,7 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.fs_entry_offset = src->graphics.fs_entry_offset;
          dst->graphics.fs_uses_w = src->graphics.fs_uses_w;
          dst->graphics.fs_uses_z = src->graphics.fs_uses_z;
+         dst->graphics.generate_prim_id = src->graphics.generate_prim_id;
          dst->graphics.fs_uses_depth_feedback = src->graphics.fs_uses_depth_feedback;
          dst->graphics.fs_uses_discard = src->graphics.fs_uses_discard;
          dst->graphics.fs_writes_memory = src->graphics.fs_writes_memory;
@@ -5474,7 +5503,15 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    if (res != VK_SUCCESS || !fs_nir)
       return res != VK_SUCCESS ? res : vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
 
-   if (retain_lto) {
+   /* Fast-link against an ordinary VS uses generated PrimitiveId. TES/GS
+    * links already rebuild the pre-raster stages; retain FS NIR too so the
+    * replay varying can replace the generated coefficient in that case.
+    */
+   const bool needs_prim_id =
+      nir_find_variable_with_location(fs_nir, nir_var_system_value,
+                                      SYSTEM_VALUE_PRIMITIVE_ID) ||
+      pvr_volcanic_nir_uses_intrinsic(fs_nir, nir_intrinsic_load_primitive_id);
+   if (retain_lto || needs_prim_id) {
       struct blob b;
       blob_init(&b);
       nir_serialize(&b, fs_nir, false);
@@ -5600,17 +5637,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
 
    pco_postprocess_nir(ctx, fs_nir, &fs_data);
 
-   /* Allocate independent FS coefficients (linked to VS at link time via PDS
-    * DOUTI). Keep z/w first to match the hardware DOUTI layout.
-    */
-   const unsigned zw_count = !!fs_data.fs.uses.z + !!fs_data.fs.uses.w;
-   if (zw_count > 0U) {
-      fs_data.fs.varyings[VARYING_SLOT_POS] = (pco_range){
-         .start = fs_data.common.coeffs,
-         .count = zw_count * 3U,
-      };
-      fs_data.common.coeffs += zw_count * 3U;
-   }
+   /* Allocate independent FS coefficients, linked to the VS via PDS DOUTI. */
+   pvr_volcanic_setup_builtin_coeffs(pipeline, &fs_data, NULL, fs_nir);
 
    pipeline->graphics.fs_gpl_input_count = 0U;
    pipeline->graphics.fs_gpl_uses_clip_xy = false;
@@ -5759,7 +5787,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    pipeline->graphics.fs_gpl_dual_src_comps = dual_src_comps;
    pipeline->graphics.fs_gpl_dual_src_type = dual_src_type;
 
-   if (can_cache) {
+   if (can_cache && !needs_prim_id) {
       const size_t total_size = sizeof(struct pvr_volcanic_gpl_fs_cache_hdr) + bin_size;
       uint8_t *blob_buf = ralloc_size(mem_ctx, total_size);
       if (blob_buf) {
@@ -6454,6 +6482,7 @@ static VkResult pvr_volcanic_gpl_upload_coeff_pds(
    struct pvr_volcanic_coeff_pds_mapped_info info = {
       .emit_z = pipeline->graphics.fs_uses_z,
       .emit_w = pipeline->graphics.fs_uses_w,
+      .emit_prim_id = pipeline->graphics.generate_prim_id,
    };
    const uint32_t vs_base = 1U + (info.emit_z ? 1U : 0U);
 
@@ -6488,7 +6517,7 @@ static VkResult pvr_volcanic_gpl_upload_coeff_pds(
       };
    }
 
-   if (!info.emit_z && !info.emit_w && info.entry_count == 0U)
+   if (!info.emit_z && !info.emit_w && !info.emit_prim_id && info.entry_count == 0U)
       return VK_SUCCESS;
 
    return pvr_volcanic_upload_coeff_programs(device, pipeline, NULL, &info);
@@ -7574,6 +7603,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.fs_entry_offset = hdr->fs_entry_offset;
                      pipeline->graphics.fs_uses_w = hdr->fs_uses_w;
                      pipeline->graphics.fs_uses_z = hdr->fs_uses_z;
+                     pipeline->graphics.generate_prim_id = hdr->generate_prim_id;
                      pipeline->graphics.fs_uses_depth_feedback = hdr->fs_uses_depth_feedback;
                      pipeline->graphics.fs_uses_discard = hdr->fs_uses_discard;
                      pipeline->graphics.fs_writes_memory = hdr->fs_writes_memory;
@@ -8031,6 +8061,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                hdr->fs_entry_offset = pipeline->graphics.fs_entry_offset;
                hdr->fs_uses_w = pipeline->graphics.fs_uses_w;
                hdr->fs_uses_z = pipeline->graphics.fs_uses_z;
+               hdr->generate_prim_id = pipeline->graphics.generate_prim_id;
                hdr->fs_uses_depth_feedback = pipeline->graphics.fs_uses_depth_feedback;
                hdr->fs_uses_discard = pipeline->graphics.fs_uses_discard;
                hdr->fs_writes_memory = pipeline->graphics.fs_writes_memory;

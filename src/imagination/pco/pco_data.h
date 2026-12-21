@@ -145,6 +145,7 @@ typedef struct _pco_fs_data {
       bool w; /** Whether the shader uses pos.w. */
       bool z; /** Whether the shader uses pos.z */
       bool pntc; /** Whether the shader uses point coord. */
+      bool generated_prim_id; /** PrimitiveId from DOUTI, not a flat export. */
       bool phase_change; /** Whether the shader does a phase change. */
       bool fbfetch; /** Whether the shader fetches from the framebuffer. */
       bool depth_feedback;

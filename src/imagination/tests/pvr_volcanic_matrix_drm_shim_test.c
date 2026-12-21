@@ -3252,9 +3252,42 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
       assert(p->graphics.tess_has_gs);
       assert(p->graphics.gs_out_dwords == 5);
       assert(p->graphics.vs_f32_flat == 1);
+      assert(!p->graphics.generate_prim_id);
       p_vkDestroyPipeline(device, combined, NULL);
-      p_vkDestroyShaderModule(device, stages[4].module, NULL);
       p_vkDestroyShaderModule(device, stages[3].module, NULL);
+
+      /* Without a GS the replay VS must still export the patch ID. */
+      stages[3] = stages[4];
+      info.stageCount = 4;
+      VkPipeline tess;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info,
+                                        NULL, &tess) == VK_SUCCESS);
+      p = pvr_volcanic_pipeline_from_handle(tess);
+      assert(!p->graphics.tess_has_gs && !p->graphics.generate_prim_id);
+      assert(p->graphics.vs_f32_flat == 1);
+      p_vkDestroyPipeline(device, tess, NULL);
+
+      /* A plain VS has no such export. Check the ID-only coefficient
+       * program on both initial compilation and pipeline cache reuse.
+       */
+      stages[1] = stages[4];
+      info.stageCount = 2;
+      info.pTessellationState = NULL;
+      info.pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      };
+      for (unsigned i = 0; i < 2; i++) {
+         VkPipeline plain;
+         assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info,
+                                           NULL, &plain) == VK_SUCCESS);
+         p = pvr_volcanic_pipeline_from_handle(plain);
+         assert(p->graphics.generate_prim_id && !p->graphics.vs_f32_flat);
+         assert(p->graphics.fs_usc_coeffs == 3);
+         assert(p->graphics.fs_coeff_pds.pvr_bo);
+         p_vkDestroyPipeline(device, plain, NULL);
+      }
+      p_vkDestroyShaderModule(device, stages[4].module, NULL);
    }
 
    const uint32_t tess_draws = 16U;

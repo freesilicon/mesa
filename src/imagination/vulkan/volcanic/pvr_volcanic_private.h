@@ -291,6 +291,7 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_entry_offset;
          bool fs_uses_w;
          bool fs_uses_z;
+         bool generate_prim_id;
          bool fs_uses_depth_feedback;
          bool fs_uses_discard;
          bool fs_writes_memory;

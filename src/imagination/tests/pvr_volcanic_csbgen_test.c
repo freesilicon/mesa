@@ -81,8 +81,38 @@ static void test_provoking_vertex(struct pvr_volcanic_dce_shader_info vs,
    }
 }
 
+static void test_generated_primitive_id(void)
+{
+   struct pvr_volcanic_dce_draw_info draw = { .generate_prim_id = true };
+   uint64_t words[5];
+   pvr_volcanic_pack_dce_draw(&draw, words);
+   assert(words[0] & BITFIELD64_BIT(8));
+
+   /* Z, W, generated ID, flat. ID consumes a coefficient set but no
+    * vertex slot, so the first export is still at source slot 2.
+    */
+   const struct pvr_volcanic_coeff_pds_info info = {
+      .emit_z = true, .emit_w = true, .emit_prim_id = true, .flat = 1,
+   };
+   const struct pvr_volcanic_coeff_pds_mapped_info mapped = {
+      .emit_z = true, .emit_w = true, .emit_prim_id = true,
+      .entry_count = 1,
+      .entries = {
+         { .src_slot = 2, .dest_cf_set = 3, .count = 1, .flat = true },
+      },
+   };
+   struct pvr_volcanic_compute_pds_prog a, b;
+   pvr_volcanic_emit_coeff_pds(&info, &a);
+   pvr_volcanic_emit_coeff_pds_mapped(&mapped, &b);
+   assert(a.data_size_dw == 8 && b.data_size_dw == 8);
+   assert(memcmp(a.data, b.data, 8 * sizeof(uint32_t)) == 0);
+   assert(a.data[4] == BITFIELD_BIT(26) && a.data[5] == (2U << 22));
+   assert(a.data[6] == 0x0404 && a.data[7] == (BITFIELD_BIT(31) | (3U << 22)));
+}
+
 int main(void)
 {
+   test_generated_primitive_id();
    assert(pvr_volcanic_instance_attribute_index(5, 7, 0) == 5);
    assert(pvr_volcanic_instance_attribute_index(5, 7, 1) == 12);
    assert(pvr_volcanic_instance_attribute_index(5, 7, 3) == 7);
