@@ -1325,6 +1325,13 @@ err_free_list_destroy:
          NULL);
       device->volcanic.gs_idx_fill_pipeline = NULL;
    }
+   if (device->volcanic.gs_compact_fused_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(device->volcanic.gs_compact_fused_pipeline),
+         NULL);
+      device->volcanic.gs_compact_fused_pipeline = NULL;
+   }
    simple_mtx_destroy(&device->volcanic.tess_gen_mtx);
    simple_mtx_destroy(&device->volcanic.internal_compute_mtx);
    simple_mtx_destroy(&device->volcanic.usc_prog_cache_mtx);
@@ -1392,6 +1399,13 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
          pvr_volcanic_pipeline_to_handle(device->volcanic.gs_idx_fill_pipeline),
          NULL);
       device->volcanic.gs_idx_fill_pipeline = NULL;
+   }
+   if (device->volcanic.gs_compact_fused_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(device->volcanic.gs_compact_fused_pipeline),
+         NULL);
+      device->volcanic.gs_compact_fused_pipeline = NULL;
    }
    simple_mtx_destroy(&device->volcanic.tess_gen_mtx);
    if (device->volcanic.internal_compute_ctx) {

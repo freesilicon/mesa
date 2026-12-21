@@ -26670,7 +26670,8 @@ run_tess_prefix_order_child(const char *bvnc)
       p_vkCmdBindPipeline(cb_iv, VK_PIPELINE_BIND_POINT_GRAPHICS, p_iv);
       p_vkCmdPushConstants(cb_iv, pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
       p_vkCmdBindVertexBuffers(cb_iv, 0U, 1U, &vb, &vb_off);
-      p_vkCmdDraw(cb_iv, 6U, 16U, 0U, 0U); /* 32 patches */
+      const uint32_t inst = iv_cases[ii].hw_ind ? 16U : 40U;
+      p_vkCmdDraw(cb_iv, 6U, inst, 0U, 0U); /* 32 patches (hw_ind) / 80 patches (fallback) */
       p_vkCmdEndRenderPass(cb_iv);
       assert(p_vkEndCommandBuffer(cb_iv) == VK_SUCCESS);
 
@@ -30231,11 +30232,11 @@ run_direct_gs_hw_indirect_child(void)
    const uint32_t base_draws = drv_cb->current_sub_cmd->draw_count;
 
    p_vkCmdDraw(cb, 2U, 1U, 0U, 0U);
-   struct pvr_volcanic_pipeline *pfx = pvr_dev->volcanic.gs_prefix_pipeline;
-   struct pvr_volcanic_pipeline *fill = pvr_dev->volcanic.gs_idx_fill_pipeline;
-   assert(pfx != NULL && fill != NULL);
-   assert(pfx->compute.binary_size > 0U && pfx->compute.binary_copy != NULL);
-   assert(fill->compute.binary_size > 0U && fill->compute.binary_copy != NULL);
+   struct pvr_volcanic_pipeline *fused = pvr_dev->volcanic.gs_compact_fused_pipeline;
+   assert(fused != NULL);
+   assert(pvr_dev->volcanic.gs_prefix_pipeline == NULL);
+   assert(pvr_dev->volcanic.gs_idx_fill_pipeline == NULL);
+   assert(fused->compute.binary_size > 0U && fused->compute.binary_copy != NULL);
    assert(drv_cb->current_sub_cmd->gs_pre_compute_sub_cmd != NULL);
    struct pvr_volcanic_sub_cmd *gs_sub_1 =
       drv_cb->current_sub_cmd->gs_pre_compute_sub_cmd;
@@ -30245,7 +30246,114 @@ run_direct_gs_hw_indirect_child(void)
    assert(drv_cb->current_sub_cmd->draw_count == base_draws + 1U);
    assert(!drv_cb->draw.is_tess_ibo);
 
-   /* Verify Pass 1.5 emits coherent 4B/8B/16B DMA stores (offsets + 40B draw cmd). */
+   /* Verify fused compaction emits coherent 4B/8B/16B DMA stores (ibo + 40B draw cmd). */
+   const uint32_t *fused_words = (const uint32_t *)fused->compute.binary_copy;
+   const uint32_t fused_dw = fused->compute.binary_size / 4U;
+   unsigned fst_4 = 0U, fst_8 = 0U, fst_16 = 0U;
+   for (uint32_t pos = 0U; pos < fused_dw; ) {
+      uint32_t len = pco_volcanic_packet_len(fused_words + pos, fused_dw - pos);
+      assert(len > 0U && pos + len <= fused_dw);
+      if (pco_volcanic_classify_w0(fused_words[pos]) == PCO_VOLCANIC_FAM_DMA) {
+         struct pco_volcanic_dma dma;
+         if (pco_volcanic_decode_dma(fused_words + pos, len, &dma, NULL) &&
+             dma.op == PCO_VOLCANIC_DMA_ST && dma.cache_coherent &&
+             dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM) {
+            if (dma.burst_bytes.index == 4U)
+               fst_4++;
+            else if (dma.burst_bytes.index == 8U)
+               fst_8++;
+            else if (dma.burst_bytes.index == 16U)
+               fst_16++;
+         }
+      }
+      pos += len;
+   }
+   assert(fst_4 >= 1U && fst_8 >= 1U && fst_16 >= 2U);
+
+   /* Second draw reuses cached gs_compact_fused and batches into 1 dispatch. */
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(pvr_dev->volcanic.gs_compact_fused_pipeline == fused);
+   assert(pvr_dev->volcanic.gs_prefix_pipeline == NULL);
+   assert(pvr_dev->volcanic.gs_idx_fill_pipeline == NULL);
+   assert(gs_sub_1->dispatch_count == 2U);
+   assert(drv_cb->current_sub_cmd->indirect_draws.size == 0U);
+   assert(drv_cb->current_sub_cmd->draw_count == base_draws + 2U);
+
+   p_vkCmdEndRendering(cb);
+   assert(gs_sub_1->gs_compact_ops.size == 0U);
+   assert(gs_sub_1->dispatch_count == 3U);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   /* 2. Resubmit same CB twice cleanly (no CPU memset needed). */
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   /* 3. gl_ViewportIndex falls back cleanly to CPU path. */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vp_pipe);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+   p_vkCmdDraw(cb, 1U, 1U, 0U, 0U);
+   assert(drv_cb->current_sub_cmd->gs_pre_compute_sub_cmd == NULL);
+   assert(drv_cb->current_sub_cmd->indirect_draws.size > 0U);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   /* 4. Indexed primitive restart + OOB index zeroing uses fused GPU-indirect path. */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, tri_pr_pipe);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+   p_vkCmdBindIndexBuffer(cb, ibo, 0U, VK_INDEX_TYPE_UINT16);
+   p_vkCmdDrawIndexed(cb, 6U, 1U, 0U, 0, 0U);
+   struct pvr_volcanic_sub_cmd *gs_sub_pr =
+      drv_cb->current_sub_cmd->gs_pre_compute_sub_cmd;
+   assert(gs_sub_pr != NULL);
+   assert(gs_sub_pr->dispatch_count == 1U);
+   assert(drv_cb->current_sub_cmd->indirect_draws.size == 0U);
+   assert(!drv_cb->draw.is_tess_ibo);
+   p_vkCmdEndRendering(cb);
+   assert(gs_sub_pr->gs_compact_ops.size == 0U);
+   assert(gs_sub_pr->dispatch_count == 2U);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   /* 5. Simultaneous-use CB falls back cleanly to CPU path. */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layer_pipe);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+   p_vkCmdDraw(cb, 1U, 1U, 0U, 0U);
+   assert(drv_cb->current_sub_cmd->gs_pre_compute_sub_cmd == NULL);
+   assert(drv_cb->current_sub_cmd->indirect_draws.size > 0U);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   /* 6. slot_count > 64 uses existing gs_prefix + gs_idx_fill path. */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layer_pipe);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+   p_vkCmdDraw(cb, 65U, 1U, 0U, 0U);
+   struct pvr_volcanic_pipeline *pfx = pvr_dev->volcanic.gs_prefix_pipeline;
+   struct pvr_volcanic_pipeline *fill = pvr_dev->volcanic.gs_idx_fill_pipeline;
+   assert(pfx != NULL && fill != NULL);
+   assert(pfx->compute.binary_size > 0U && pfx->compute.binary_copy != NULL);
+   assert(fill->compute.binary_size > 0U && fill->compute.binary_copy != NULL);
    const uint32_t *pfx_words = (const uint32_t *)pfx->compute.binary_copy;
    const uint32_t pfx_dw = pfx->compute.binary_size / 4U;
    unsigned st_4 = 0U, st_8 = 0U, st_16 = 0U;
@@ -30268,76 +30376,32 @@ run_direct_gs_hw_indirect_child(void)
       pos += len;
    }
    assert(st_4 >= 1U && st_8 >= 1U && st_16 >= 2U);
-
-   /* Second draw reuses cached gs_prefix + gs_idx_fill and appends to gs_sub. */
-   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
-   assert(pvr_dev->volcanic.gs_prefix_pipeline == pfx);
-   assert(pvr_dev->volcanic.gs_idx_fill_pipeline == fill);
-   assert(gs_sub_1->dispatch_count == 2U);
-   assert(drv_cb->current_sub_cmd->indirect_draws.size == 0U);
-   assert(drv_cb->current_sub_cmd->draw_count == base_draws + 2U);
-
-   p_vkCmdEndRendering(cb);
-   assert(gs_sub_1->gs_compact_ops.size == 0U);
-   assert(gs_sub_1->dispatch_count == 6U);
-   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
-
-   /* 2. Resubmit same CB twice cleanly (no CPU memset needed). */
-   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
-   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
-   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
-   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
-
-   /* 3. gl_ViewportIndex falls back cleanly to CPU path. */
-   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
-   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
-   p_vkCmdBeginRendering(cb, &ri);
-   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vp_pipe);
-   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
-   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
-   p_vkCmdDraw(cb, 1U, 1U, 0U, 0U);
-   assert(drv_cb->current_sub_cmd->gs_pre_compute_sub_cmd == NULL);
-   assert(drv_cb->current_sub_cmd->indirect_draws.size > 0U);
-   p_vkCmdEndRendering(cb);
-   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
-
-   /* 4. Indexed primitive restart + OOB index zeroing uses GPU-indirect path. */
-   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
-   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
-   p_vkCmdBeginRendering(cb, &ri);
-   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, tri_pr_pipe);
-   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
-   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
-   p_vkCmdBindIndexBuffer(cb, ibo, 0U, VK_INDEX_TYPE_UINT16);
-   p_vkCmdDrawIndexed(cb, 6U, 1U, 0U, 0, 0U);
-   struct pvr_volcanic_sub_cmd *gs_sub_pr =
+   struct pvr_volcanic_sub_cmd *gs_sub_lg =
       drv_cb->current_sub_cmd->gs_pre_compute_sub_cmd;
-   assert(gs_sub_pr != NULL);
-   assert(gs_sub_pr->dispatch_count == 1U);
-   assert(drv_cb->current_sub_cmd->indirect_draws.size == 0U);
-   assert(!drv_cb->draw.is_tess_ibo);
+   assert(gs_sub_lg != NULL && gs_sub_lg->dispatch_count == 1U);
    p_vkCmdEndRendering(cb);
-   assert(gs_sub_pr->gs_compact_ops.size == 0U);
-   assert(gs_sub_pr->dispatch_count == 3U);
+   assert(gs_sub_lg->gs_compact_ops.size == 0U);
+   assert(gs_sub_lg->dispatch_count == 3U);
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
-   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
-   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
 
-   /* 5. Simultaneous-use CB falls back cleanly to CPU path. */
+   /* 7. Mixed pass (slot_count <= 64 and > 64) runs both cleanly. */
    assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
-   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-      .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
-   }) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
    p_vkCmdBeginRendering(cb, &ri);
    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layer_pipe);
    p_vkCmdSetViewport(cb, 0U, 1U, &vp);
    p_vkCmdSetScissor(cb, 0U, 1U, &sc);
-   p_vkCmdDraw(cb, 1U, 1U, 0U, 0U);
-   assert(drv_cb->current_sub_cmd->gs_pre_compute_sub_cmd == NULL);
-   assert(drv_cb->current_sub_cmd->indirect_draws.size > 0U);
+   p_vkCmdDraw(cb, 2U, 1U, 0U, 0U);
+   p_vkCmdDraw(cb, 65U, 1U, 0U, 0U);
+   struct pvr_volcanic_sub_cmd *gs_sub_mix =
+      drv_cb->current_sub_cmd->gs_pre_compute_sub_cmd;
+   assert(gs_sub_mix != NULL && gs_sub_mix->dispatch_count == 2U);
    p_vkCmdEndRendering(cb);
+   assert(gs_sub_mix->gs_compact_ops.size == 0U);
+   assert(gs_sub_mix->dispatch_count == 5U);
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
 
    p_vkDestroyCommandPool(device, cp, NULL);
    p_vkDestroyPipeline(device, tri_pr_pipe, NULL);

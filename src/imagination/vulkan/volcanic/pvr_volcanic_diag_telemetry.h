@@ -107,6 +107,10 @@ void
 pvr_volcanic_diag_telemetry_ind_reason(enum pvr_diag_ind_reason reason);
 void
 pvr_volcanic_diag_telemetry_tess_ovf(uint64_t patches, uint64_t max_level);
+void
+pvr_volcanic_diag_telemetry_tess_ovf_expand(uint64_t tot_v,
+                                            uint64_t tot_i,
+                                            uint64_t reg_draws);
 
 void pvr_volcanic_diag_telemetry_present(void);
 void pvr_volcanic_diag_telemetry_compile_begin(enum pvr_diag_compile_stage stage,
@@ -189,6 +193,13 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
    do { \
       if (pvr_volcanic_diag_telemetry_is_enabled()) \
          pvr_volcanic_diag_telemetry_tess_ovf((_patches), (_lvl)); \
+   } while (0)
+
+#define PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(_tot_v, _tot_i, _reg_draws) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_tess_ovf_expand((_tot_v), (_tot_i), \
+                                                     (_reg_draws)); \
    } while (0)
 
 #define PVR_DIAG_ACQUIRE() pvr_volcanic_diag_telemetry_acquire()
@@ -285,6 +296,8 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
 #define PVR_DIAG_IND_RSN_ADD(_reason) ((void)(_reason))
 #define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
    ((void)(_patches), (void)(_lvl))
+#define PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(_tot_v, _tot_i, _reg_draws) \
+   ((void)(_tot_v), (void)(_tot_i), (void)(_reg_draws))
 
 #endif /* PVR_VOLCANIC_DIAG_TELEMETRY */
 
