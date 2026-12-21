@@ -388,6 +388,7 @@ bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
       bpp = 2U;
       break;
    case VK_FORMAT_R16_UNORM:
+   case VK_FORMAT_D16_UNORM:
       mode = 9U;
       bpp = 2U;
       break;
@@ -405,6 +406,10 @@ bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
       break;
    case VK_FORMAT_R16G16_UNORM:
       mode = 13U;
+      bpp = 4U;
+      break;
+   case VK_FORMAT_X8_D24_UNORM_PACK32:
+      mode = 14U;
       bpp = 4U;
       break;
    default:

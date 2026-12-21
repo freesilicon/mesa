@@ -16627,6 +16627,48 @@ pvr_volcanic_sub_cmd_needs_cpu_arg_wait(
    return false;
 }
 
+bool
+pvr_volcanic_sub_cmd_only_needs_tess_cdm_draws(
+   const struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   if (!sub_cmd || sub_cmd->indirect_draws.size == 0U)
+      return false;
+
+   bool has_tess_wait = false;
+   util_dynarray_foreach (&sub_cmd->indirect_draws,
+                          const struct pvr_volcanic_indirect_draw,
+                          draw) {
+      switch (draw->op) {
+      case PVR_VOLCANIC_DRAW_INDIRECT:
+      case PVR_VOLCANIC_DRAW_TESS_INDIRECT:
+      case PVR_VOLCANIC_DRAW_BYTE_COUNT:
+         return false;
+      case PVR_VOLCANIC_XFB_BEGIN:
+      case PVR_VOLCANIC_XFB_END:
+         for (uint32_t i = 0U; i < PVR_XFB_MAX_BUFFERS; i++) {
+            if (draw->counters[i].buffer != NULL)
+               return false;
+         }
+         break;
+      case PVR_VOLCANIC_DRAW_DIRECT:
+         if (draw->xfb_active)
+            return false;
+         break;
+      case PVR_VOLCANIC_DRAW_TESS:
+         if (draw->xfb_active)
+            return false;
+         if (draw->tess_draw_cmd_map)
+            has_tess_wait = true;
+         break;
+      case PVR_VOLCANIC_XFB_QUERY_BEGIN:
+      case PVR_VOLCANIC_XFB_QUERY_END:
+         break;
+      }
+   }
+
+   return has_tess_wait;
+}
+
 VkResult pvr_volcanic_expand_indirect_draws(
    struct pvr_volcanic_cmd_buffer *work,
    const struct pvr_volcanic_cmd_buffer *recorded,

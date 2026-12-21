@@ -499,7 +499,7 @@ static void pvr_diag_emit_sample(void)
       return;
 
 #ifdef __ANDROID__
-   __android_log_print(ANDROID_LOG_INFO, PVR_DIAG_LOG_TAG, "%s", line);
+   __android_log_write(ANDROID_LOG_INFO, PVR_DIAG_LOG_TAG, line);
 #endif
 }
 
