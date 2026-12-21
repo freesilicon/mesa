@@ -27067,8 +27067,8 @@ run_tess_prefix_order_child(const char *bvnc)
          mix_wf |= sc->geom_wait_frag;
       }
    }
-   /* 2 overflowing draws in indirect_draws, 3 small draws on HW indirect */
-   assert(mix_ind_bytes > 0U && mix_gfx == 3U && mix_resets == 5U && !mix_wf);
+   /* 2 overflowing draws in indirect_draws (speculative hw_ind), 3 small draws on HW indirect */
+   assert(mix_ind_bytes > 0U && mix_gfx == 5U && mix_resets == 5U && !mix_wf);
    assert(mix_stream_size > 0U);
    const struct pvr_volcanic_tess_draw_cmd *dc1 = mix_r[1].draw_cmd_map;
    const struct pvr_volcanic_tess_draw_cmd *dc2 = mix_r[2].draw_cmd_map;
@@ -27372,8 +27372,8 @@ run_tess_prefix_order_child(const char *bvnc)
          .commandBufferCount = 1U, .pCommandBuffers = &cb_ind,
       };
 
-      /* Case A: heavy gfx -> independent tess_ovf waits ONLY on Pass 1 CDM
-       * fence, preserves prior frag sync, and overlaps Pass 2 CDM with frag.
+      /* Case A1: independent speculative tess_ovf (overflow=0) submits CDM +
+       * speculative hw_ind TA/FRAG with ZERO w_args wait and zero replay.
        */
       memset(&g_tess_ovf_cdm_spy, 0, sizeof(g_tess_ovf_cdm_spy));
       g_tess_ovf_cdm_spy.orig_ops = pvr_dev->ws->ops;
@@ -27386,6 +27386,61 @@ run_tess_prefix_order_child(const char *bvnc)
       assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
       struct vk_sync *g0_geom = pvr_q->volcanic_geom_wait_sync;
       struct vk_sync *g0_frag = pvr_q->volcanic_wait_sync;
+      assert(g0_geom != NULL && g0_frag != NULL && g0_geom != g0_frag);
+      assert(pvr_q->volcanic_wait_sync_is_frag_only);
+
+      ovf_dc->overflow = 0U;
+      g_tess_ovf_cdm_spy.track_new_syncs = true;
+      tess_ovf_cdm_spy_track_sync(g0_geom);
+      tess_ovf_cdm_spy_track_sync(g0_frag);
+      assert(p_vkQueueSubmit(queue, 1U, &ovf_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      tess_ovf_cdm_spy_untrack_all();
+      assert(g_tess_ovf_cdm_spy.wait_calls == 0U);
+      assert(g_tess_ovf_cdm_spy.compute_calls == 1U);
+      assert(g_tess_ovf_cdm_spy.compute_waits[0] == g0_geom);
+      assert(g_tess_ovf_cdm_spy.render_calls == 2U);
+      assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+      assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+      assert(g_tess_ovf_cdm_spy.compute_calls == 1U);
+      assert(g_tess_ovf_cdm_spy.render_calls == 2U);
+
+      /* Case A2: independent speculative tess_ovf (overflow=1) submits with
+       * ZERO w_args wait and replays on QueueWaitIdle (zero silent drop).
+       */
+      g_tess_ovf_cdm_spy.compute_calls = 0U;
+      g_tess_ovf_cdm_spy.null_calls = 0U;
+      g_tess_ovf_cdm_spy.render_calls = 0U;
+      g_tess_ovf_cdm_spy.wait_calls = 0U;
+      ovf_dc->overflow = 1U;
+      ovf_pdescs[0] = (struct pvr_volcanic_tess_patch_desc){
+         .vtx_count = 4U, .idx_count = 6U,
+      };
+      assert(p_vkQueueSubmit(queue, 1U, &ovf_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_tess_ovf_cdm_spy.wait_calls == 0U);
+      assert(g_tess_ovf_cdm_spy.compute_calls == 1U);
+      assert(g_tess_ovf_cdm_spy.render_calls == 1U);
+      assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+      assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+      assert(g_tess_ovf_cdm_spy.compute_calls == 2U);
+      assert(g_tess_ovf_cdm_spy.render_calls == 2U);
+      ovf_dc->overflow = 0U;
+      memset(&ovf_pdescs[0], 0, sizeof(ovf_pdescs[0]));
+
+      /* Case A: non-speculative (simultaneous_use) heavy gfx -> independent
+       * tess_ovf waits ONLY on Pass 1 CDM fence, preserves prior frag sync,
+       * and overlaps Pass 2 CDM with frag.
+       */
+      const bool saved_ovf_sim = ovf_gfx->simultaneous_use;
+      ovf_gfx->simultaneous_use = true;
+      g_tess_ovf_cdm_spy.compute_calls = 0U;
+      g_tess_ovf_cdm_spy.null_calls = 0U;
+      g_tess_ovf_cdm_spy.render_calls = 0U;
+      g_tess_ovf_cdm_spy.wait_calls = 0U;
+      assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      g0_geom = pvr_q->volcanic_geom_wait_sync;
+      g0_frag = pvr_q->volcanic_wait_sync;
       assert(g0_geom != NULL && g0_frag != NULL && g0_geom != g0_frag);
       assert(pvr_q->volcanic_wait_sync_is_frag_only);
 
@@ -27422,7 +27477,7 @@ run_tess_prefix_order_child(const char *bvnc)
       assert(g_tess_ovf_cdm_spy.render_frag_waits[1] == g_tess_ovf_cdm_spy.null_signals[1]);
       assert(pvr_q->volcanic_wait_sync_is_frag_only);
 
-      /* Case B: fragment-barriered tess_ovf drains volcanic_wait_sync. */
+      /* Case B: fragment-barriered non-speculative tess_ovf drains volcanic_wait_sync. */
       const bool saved_ovf_gwf = ovf_gfx->geom_wait_frag;
       const bool saved_ovf_gs_gwf = ovf_gfx->gs_pre_compute_sub_cmd->geom_wait_frag;
       assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
@@ -27440,6 +27495,7 @@ run_tess_prefix_order_child(const char *bvnc)
       tess_ovf_cdm_spy_untrack_all();
       ovf_gfx->geom_wait_frag = saved_ovf_gwf;
       ovf_gfx->gs_pre_compute_sub_cmd->geom_wait_frag = saved_ovf_gs_gwf;
+      ovf_gfx->simultaneous_use = saved_ovf_sim;
       assert(g_tess_ovf_cdm_spy.compute_calls == 1U);
       assert(g_tess_ovf_cdm_spy.compute_waits[0] == g0_frag);
       assert(g_tess_ovf_cdm_spy.null_calls == 0U);
