@@ -252,6 +252,8 @@ struct pvr_winsys_render_ctx_create_info {
 
 struct pvr_winsys_render_ctx {
    struct pvr_winsys *ws;
+   VkResult (*export_timeline_frag)(const struct pvr_winsys_render_ctx *ctx,
+                                    struct vk_sync *signal_sync_frag);
 };
 
 struct pvr_winsys_compute_ctx_create_info {

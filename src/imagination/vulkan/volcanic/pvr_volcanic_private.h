@@ -89,6 +89,13 @@ struct pvr_volcanic_render_ctx {
    struct pvr_pds_upload csw_resume_pds[2];
    struct pvr_suballoc_bo *csw_noop_usc_bo;
    struct pvr_pds_upload csw_noop_pds;
+   /* Lazy 16x16 zero-write render flush barrier for cross-submit frag sync. */
+   struct pvr_rt_dataset *frag_flush_rt;
+   struct pvr_bo *frag_flush_stream_bo;
+   struct pvr_bo *frag_flush_meta_bo;
+   struct pvr_bo *frag_flush_eot_pds_bo;
+   uint64_t frag_flush_rdesc_va;
+   uint32_t frag_flush_eot_pds_data_off;
 };
 
 struct pvr_volcanic_transfer_ctx {
@@ -1812,6 +1819,8 @@ VkResult pvr_volcanic_bo_cpu_view_unmap(struct pvr_device *device,
                                         struct pvr_volcanic_bo_cpu_view *view,
                                         bool *accepted_out);
 
+bool pvr_volcanic_sub_cmd_needs_cpu_arg_wait(
+   const struct pvr_volcanic_sub_cmd *sub_cmd);
 VkResult pvr_volcanic_expand_indirect_draws(
    struct pvr_volcanic_cmd_buffer *work,
    const struct pvr_volcanic_cmd_buffer *recorded,
