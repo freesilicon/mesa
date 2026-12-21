@@ -1217,7 +1217,9 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    pvr_volcanic_push_set_reset(cmd_buffer, &cmd_buffer->push_set_gfx, release_resources);
    pvr_volcanic_push_set_reset(cmd_buffer, &cmd_buffer->push_set_compute, release_resources);
    memset(&cmd_buffer->xfb, 0, sizeof(cmd_buffer->xfb));
+   memset(&cmd_buffer->xfb_query, 0, sizeof(cmd_buffer->xfb_query));
    util_dynarray_fini(&cmd_buffer->xfb_counter_writes);
+   util_dynarray_fini(&cmd_buffer->xfb_query_writes);
    util_dynarray_fini(&cmd_buffer->compute_pipeline_bos);
    cmd_buffer->draw.index_buffer = NULL;
    cmd_buffer->draw.index_buffer_va = PVR_DEV_ADDR_INVALID;
@@ -10900,7 +10902,8 @@ static uint32_t xfb_capacity(const struct pvr_volcanic_cmd_buffer *cmd)
  */
 static VkResult prepare_xfb_map(struct pvr_volcanic_cmd_buffer *cmd,
                                 bool indexed, unsigned width, uint32_t first,
-                                uint32_t count, uint32_t *vertices)
+                                uint32_t count, uint32_t *vertices,
+                                uint32_t *needed_prims_out)
 {
    const struct pvr_volcanic_pipeline *pipe = cmd->draw.gfx_pipeline;
    VkPrimitiveTopology topology =
@@ -10915,9 +10918,17 @@ static VkResult prepare_xfb_map(struct pvr_volcanic_cmd_buffer *cmd,
    bool strip = topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
                 topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
    bool fan = topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+   const bool need_restart_count =
+      needed_prims_out &&
+      (cmd->xfb_query.active_mask & BITFIELD_BIT(0)) &&
+      indexed && pipe->graphics.primitive_restart && !tess_ibo;
    memset(cmd->xfb.shared, 0, sizeof(cmd->xfb.shared));
    *vertices = 0;
-   if (!capacity || count < n)
+   if (needed_prims_out) {
+      *needed_prims_out = count < n ? 0 :
+         ((strip || fan) ? (count - n + 1) : (count / n));
+   }
+   if (count < n || (!capacity && !need_restart_count))
       return VK_SUCCESS;
    if (!indexed && !strip && !fan) {
       *vertices = MIN2(count - count % n, capacity);
@@ -10946,22 +10957,28 @@ static VkResult prepare_xfb_map(struct pvr_volcanic_cmd_buffer *cmd,
    VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
    if (limit > UINT32_MAX / 16)
       goto done;
-   uint32_t buckets = util_next_power_of_two(MAX2(limit, 2u));
-   struct pvr_bo *table;
-   result = pvr_bo_alloc(cmd->device, cmd->device->heaps.general_heap,
-                         (buckets + 2 * (size_t)limit) * sizeof(uint32_t), 16,
-                         PVR_BO_ALLOC_FLAG_CPU_MAPPED | PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
-                         &table);
-   if (result != VK_SUCCESS)
-      goto done;
-   list_addtail(&table->link, &cmd->bo_list);
-   uint32_t *heads = table->bo->map;
-   memset(heads, 0, buckets * sizeof(*heads));
-   uint32_t *nodes = heads + buckets;
+   uint32_t buckets = 0;
+   struct pvr_bo *table = NULL;
+   uint32_t *heads = NULL;
+   uint32_t *nodes = NULL;
+   if (limit > 0) {
+      buckets = util_next_power_of_two(MAX2(limit, 2u));
+      result = pvr_bo_alloc(cmd->device, cmd->device->heaps.general_heap,
+                            (buckets + 2 * (size_t)limit) * sizeof(uint32_t), 16,
+                            PVR_BO_ALLOC_FLAG_CPU_MAPPED | PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
+                            &table);
+      if (result != VK_SUCCESS)
+         goto done;
+      list_addtail(&table->link, &cmd->bo_list);
+      heads = table->bo->map;
+      memset(heads, 0, buckets * sizeof(*heads));
+      nodes = heads + buckets;
+   }
    uint32_t sequence[3], used = 0;
+   uint32_t needed_prims = 0;
    bool odd = false;
    const uint32_t restart = width == 4 ? UINT32_MAX : width == 2 ? UINT16_MAX : UINT8_MAX;
-   for (uint32_t i = 0; i < count && limit - *vertices >= n; ++i) {
+   for (uint32_t i = 0; i < count && (limit - *vertices >= n || need_restart_count); ++i) {
       uint32_t key = i;
       if (indexed) {
          key = 0;
@@ -10975,12 +10992,15 @@ static VkResult prepare_xfb_map(struct pvr_volcanic_cmd_buffer *cmd,
       sequence[used++] = key;
       if (used != n)
          continue;
-      for (unsigned j = 0; j < n; ++j) {
-         uint32_t v = sequence[odd && j < 2 ? 1 - j : j];
-         uint32_t bucket = v & (buckets - 1);
-         nodes[2 * *vertices] = v;
-         nodes[2 * *vertices + 1] = heads[bucket];
-         heads[bucket] = ++*vertices;
+      needed_prims++;
+      if (limit - *vertices >= n) {
+         for (unsigned j = 0; j < n; ++j) {
+            uint32_t v = sequence[odd && j < 2 ? 1 - j : j];
+            uint32_t bucket = v & (buckets - 1);
+            nodes[2 * *vertices] = v;
+            nodes[2 * *vertices + 1] = heads[bucket];
+            heads[bucket] = ++*vertices;
+         }
       }
       if (strip) {
          memmove(sequence, sequence + 1, (n - 1) * sizeof(*sequence));
@@ -10994,13 +11014,17 @@ static VkResult prepare_xfb_map(struct pvr_volcanic_cmd_buffer *cmd,
          used = 0;
       }
    }
+   if (need_restart_count && needed_prims_out)
+      *needed_prims_out = needed_prims;
    /* Finish CPU access before publishing the table to vertex DMA. The
     * command buffer owns its GPU mapping until the draw completes.
     */
-   pvr_bo_cpu_unmap(cmd->device, table);
-   cmd->xfb.shared[PVR_VOLCANIC_XFB_MAP_SH] = (uint32_t)table->vma->dev_addr.addr;
-   cmd->xfb.shared[PVR_VOLCANIC_XFB_MAP_SH + 1] = table->vma->dev_addr.addr >> 32;
-   cmd->xfb.shared[PVR_VOLCANIC_XFB_MAP_SH + 2] = buckets - 1;
+   if (table) {
+      pvr_bo_cpu_unmap(cmd->device, table);
+      cmd->xfb.shared[PVR_VOLCANIC_XFB_MAP_SH] = (uint32_t)table->vma->dev_addr.addr;
+      cmd->xfb.shared[PVR_VOLCANIC_XFB_MAP_SH + 1] = table->vma->dev_addr.addr >> 32;
+      cmd->xfb.shared[PVR_VOLCANIC_XFB_MAP_SH + 2] = buckets - 1;
+   }
    result = VK_SUCCESS;
 done:
    if (indexed && !tess_ibo) {
@@ -11011,7 +11035,7 @@ done:
    return result;
 }
 
-static void prepare_xfb_instance(struct pvr_volcanic_cmd_buffer *cmd, uint32_t vertices)
+static uint32_t prepare_xfb_instance(struct pvr_volcanic_cmd_buffer *cmd, uint32_t vertices)
 {
    const struct pvr_volcanic_pipeline *pipe = cmd->draw.gfx_pipeline;
    VkPrimitiveTopology topology =
@@ -11032,6 +11056,7 @@ static void prepare_xfb_instance(struct pvr_volcanic_cmd_buffer *cmd, uint32_t v
       cmd->xfb.offsets[b] += vertices * pipe->graphics.xfb_strides[b];
       desc[2] = vertices;
    }
+   return vertices;
 }
 
 static void pvr_volcanic_draw(struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -11076,14 +11101,27 @@ static void pvr_volcanic_draw(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       .first_instance = first_instance,
    };
    uint32_t vertices = 0;
+   uint32_t needed_prims = 0;
    if (capture) {
-      cmd_buffer->status = prepare_xfb_map(cmd_buffer, indexed, width, first, count, &vertices);
+      cmd_buffer->status = prepare_xfb_map(cmd_buffer, indexed, width, first, count,
+                                           &vertices, &needed_prims);
       if (cmd_buffer->status != VK_SUCCESS)
          return;
    }
    for (uint32_t i = 0; i < (split ? instance_count : 1) && cmd_buffer->status == VK_SUCCESS; ++i) {
-      if (capture)
-         prepare_xfb_instance(cmd_buffer, vertices);
+      if (capture) {
+         uint32_t inst_vertices = prepare_xfb_instance(cmd_buffer, vertices);
+         if (cmd_buffer->xfb_query.active_mask & BITFIELD_BIT(0)) {
+            const struct pvr_volcanic_pipeline *pipe = cmd_buffer->draw.gfx_pipeline;
+            VkPrimitiveTopology topology =
+               (pipe->graphics.has_gs && !pipe->graphics.is_tess)
+                  ? pipe->graphics.gs_output_topology
+                  : pipe->graphics.topology;
+            unsigned n = xfb_primitive_size(topology);
+            cmd_buffer->xfb_query.streams[0].prims_written += inst_vertices / n;
+            cmd_buffer->xfb_query.streams[0].prims_needed += needed_prims;
+         }
+      }
       for (struct pvr_volcanic_sub_cmd *sub = cmd_buffer->current_sub_cmd; sub;
            sub = sub->next_view) {
          pvr_volcanic_emit_dce_draw_common(cmd_buffer, sub, indexed,
@@ -11104,6 +11142,8 @@ enum pvr_volcanic_draw_op {
    PVR_VOLCANIC_DRAW_TESS_INDIRECT,
    PVR_VOLCANIC_XFB_BEGIN,
    PVR_VOLCANIC_XFB_END,
+   PVR_VOLCANIC_XFB_QUERY_BEGIN,
+   PVR_VOLCANIC_XFB_QUERY_END,
 };
 
 struct pvr_volcanic_counter_ref {
@@ -11116,12 +11156,22 @@ struct pvr_volcanic_counter_write {
    uint32_t value;
 };
 
+struct pvr_volcanic_xfb_query_write {
+   struct pvr_query_pool *pool;
+   uint32_t query;
+   uint64_t prims_written;
+   uint64_t prims_needed;
+};
+
 struct pvr_volcanic_indirect_draw {
    enum pvr_volcanic_draw_op op;
    struct pvr_volcanic_draw_state state;
    struct vk_dynamic_graphics_state dynamic;
    struct pvr_volcanic_xfb_binding bindings[PVR_XFB_MAX_BUFFERS];
    struct pvr_volcanic_counter_ref counters[PVR_XFB_MAX_BUFFERS];
+   struct pvr_query_pool *query_pool;
+   uint32_t query_index;
+   uint32_t query_stream;
    struct pvr_buffer *buffer;
    struct pvr_buffer *count_buffer;
    VkDeviceSize offset;
@@ -11370,7 +11420,8 @@ pvr_volcanic_scatter_gs_stream_xfb(
 
       /* A primitive is captured only if all buffers of the stream fit. */
       uint32_t buffers = pipe->graphics.gs_xfb_buffers[s];
-      uint32_t emit_vtx = stream_counts[s];
+      uint32_t needed_vtx = stream_counts[s];
+      uint32_t emit_vtx = needed_vtx;
       u_foreach_bit (b, buffers) {
          const struct pvr_volcanic_xfb_binding *binding = &work->xfb.buffers[b];
          const uint32_t stride = pipe->graphics.gs_xfb_strides[b];
@@ -11383,6 +11434,10 @@ pvr_volcanic_scatter_gs_stream_xfb(
          emit_vtx = MIN2(emit_vtx, remaining / stride);
       }
       emit_vtx -= emit_vtx % align;
+      if (work->xfb_query.active_mask & BITFIELD_BIT(s)) {
+         work->xfb_query.streams[s].prims_written += buffers ? (emit_vtx / align) : 0U;
+         work->xfb_query.streams[s].prims_needed += needed_vtx / align;
+      }
       if (!emit_vtx)
          continue;
 
@@ -12199,6 +12254,14 @@ VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work,
       if (result != VK_SUCCESS)
          return result;
    }
+   util_dynarray_foreach(&work->xfb_query_writes, struct pvr_volcanic_xfb_query_write, write) {
+      pvr_query_pool_write_xfb_result(write->pool,
+                                      write->query,
+                                      write->prims_written,
+                                      write->prims_needed);
+      if (modified_out)
+         *modified_out = true;
+   }
    return VK_SUCCESS;
 }
 
@@ -12786,6 +12849,35 @@ static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
    case PVR_VOLCANIC_XFB_BEGIN:
    case PVR_VOLCANIC_XFB_END:
       return expand_xfb_counters(work, draw);
+   case PVR_VOLCANIC_XFB_QUERY_BEGIN:
+      if (draw->query_stream < PVR_VOLCANIC_XFB_MAX_STREAMS && draw->query_pool) {
+         work->xfb_query.streams[draw->query_stream] = (struct pvr_volcanic_xfb_query_slot){
+            .pool = draw->query_pool,
+            .query = draw->query_index,
+         };
+         work->xfb_query.active_mask |= BITFIELD_BIT(draw->query_stream);
+      }
+      return VK_SUCCESS;
+   case PVR_VOLCANIC_XFB_QUERY_END:
+      if (draw->query_stream < PVR_VOLCANIC_XFB_MAX_STREAMS &&
+          (work->xfb_query.active_mask & BITFIELD_BIT(draw->query_stream))) {
+         const struct pvr_volcanic_xfb_query_slot *slot =
+            &work->xfb_query.streams[draw->query_stream];
+         struct pvr_volcanic_xfb_query_write *write =
+            util_dynarray_grow(&work->xfb_query_writes,
+                               struct pvr_volcanic_xfb_query_write, 1);
+         if (!write)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         *write = (struct pvr_volcanic_xfb_query_write){
+            .pool = slot->pool,
+            .query = slot->query,
+            .prims_written = slot->prims_written,
+            .prims_needed = slot->prims_needed,
+         };
+         work->xfb_query.active_mask &= ~BITFIELD_BIT(draw->query_stream);
+         work->xfb_query.streams[draw->query_stream].pool = NULL;
+      }
+      return VK_SUCCESS;
    case PVR_VOLCANIC_DRAW_BYTE_COUNT: {
       uint32_t bytes;
       VkResult result = read_xfb_counter(work,
@@ -13514,8 +13606,50 @@ void PVR_PER_ARCH(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
 
    if (cmd->status != VK_SUCCESS)
       return;
-   if (!pool || pool->query_type != VK_QUERY_TYPE_OCCLUSION || index ||
-       query >= pool->query_count || cmd->draw.occlusion_pool) {
+   if (!pool || query >= pool->query_count) {
+      cmd->status = vk_error(cmd->device, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   if (pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+      if (index >= PVR_VOLCANIC_XFB_MAX_STREAMS ||
+          (cmd->xfb_query.active_mask & BITFIELD_BIT(index))) {
+         cmd->status = vk_error(cmd->device, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      cmd->xfb_query.streams[index] = (struct pvr_volcanic_xfb_query_slot){
+         .pool = pool,
+         .query = query,
+      };
+      cmd->xfb_query.active_mask |= BITFIELD_BIT(index);
+      if (cmd->in_render_pass) {
+         struct pvr_volcanic_indirect_draw *draw =
+            record_draw_op(cmd, PVR_VOLCANIC_XFB_QUERY_BEGIN);
+         if (!draw)
+            return;
+         draw->query_pool = pool;
+         draw->query_index = query;
+         draw->query_stream = index;
+      } else {
+         struct pvr_volcanic_sub_cmd *sub =
+            pvr_volcanic_cmd_buffer_start_sub_cmd(cmd, PVR_SUB_CMD_TYPE_QUERY);
+         if (!sub)
+            return;
+         struct pvr_volcanic_query_op *op =
+            pvr_volcanic_append_query_op(cmd, &sub->query_ops);
+         if (!op)
+            return;
+         op->kind = PVR_VOLCANIC_QUERY_OP_BEGIN_XFB;
+         op->query_pool = queryPool;
+         op->first_query = query;
+         op->query_count = 1U;
+         op->query_stream = index;
+      }
+      return;
+   }
+
+   if (pool->query_type != VK_QUERY_TYPE_OCCLUSION || index ||
+       cmd->draw.occlusion_pool) {
       cmd->status = vk_error(cmd->device, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
@@ -13545,7 +13679,48 @@ void PVR_PER_ARCH(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
 
    if (cmd->status != VK_SUCCESS)
       return;
-   if (!pool || cmd->draw.occlusion_pool != pool ||
+   if (!pool) {
+      cmd->status = vk_error(cmd->device, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   if (pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+      if (index >= PVR_VOLCANIC_XFB_MAX_STREAMS ||
+          !(cmd->xfb_query.active_mask & BITFIELD_BIT(index)) ||
+          cmd->xfb_query.streams[index].pool != pool ||
+          cmd->xfb_query.streams[index].query != query) {
+         cmd->status = vk_error(cmd->device, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      cmd->xfb_query.active_mask &= ~BITFIELD_BIT(index);
+      cmd->xfb_query.streams[index].pool = NULL;
+      if (cmd->in_render_pass) {
+         struct pvr_volcanic_indirect_draw *draw =
+            record_draw_op(cmd, PVR_VOLCANIC_XFB_QUERY_END);
+         if (!draw)
+            return;
+         draw->query_pool = pool;
+         draw->query_index = query;
+         draw->query_stream = index;
+      } else {
+         struct pvr_volcanic_sub_cmd *sub =
+            pvr_volcanic_cmd_buffer_start_sub_cmd(cmd, PVR_SUB_CMD_TYPE_QUERY);
+         if (!sub)
+            return;
+         struct pvr_volcanic_query_op *op =
+            pvr_volcanic_append_query_op(cmd, &sub->query_ops);
+         if (!op)
+            return;
+         op->kind = PVR_VOLCANIC_QUERY_OP_END_XFB;
+         op->query_pool = queryPool;
+         op->first_query = query;
+         op->query_count = 1U;
+         op->query_stream = index;
+      }
+      return;
+   }
+
+   if (cmd->draw.occlusion_pool != pool ||
        cmd->draw.occlusion_query != query || index) {
       cmd->status = vk_error(cmd->device, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
@@ -13593,28 +13768,7 @@ void PVR_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
        queryCount > pool->query_count - firstQuery)
       return;
 
-   /* Reset ISP counters and availability together in submission order,
-    * including the CPU transfer path and all per-core result ranges.
-    */
-   struct pvr_device *device = cmd_buffer->device;
-   if (!cmd_buffer->in_render_pass &&
-       pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT &&
-       pvr_volcanic_gpu_transfer_enabled(device) &&
-       device->ws->ops->fbsc_invalidate != NULL &&
-       pool->availability_buffer && pool->result_buffer) {
-      if (pvr_volcanic_emit_gpu_fill_buffer(
-             cmd_buffer,
-             pool->availability_buffer->dev_addr.addr + (uint64_t)firstQuery * 4ULL,
-             (uint64_t)queryCount * 4ULL,
-             0U) == VK_SUCCESS &&
-          pvr_volcanic_emit_gpu_fill_buffer(
-             cmd_buffer,
-             pool->result_buffer->dev_addr.addr + (uint64_t)firstQuery * 8ULL,
-             (uint64_t)queryCount * 8ULL,
-             0U) == VK_SUCCESS)
-         return;
-   }
-
+   /* Reset counters and availability together in submission order. */
    struct pvr_volcanic_sub_cmd *sub_cmd =
       pvr_volcanic_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_QUERY);
    if (!sub_cmd)
