@@ -521,6 +521,7 @@ static struct {
    uint32_t compute_submits;
    uint32_t render_submits;
    const struct util_dynarray *inject_tess_overflow;
+   bool inject_tess_overflow_resubmit;
    uint32_t last_isp_bgobjdepth;
    uint64_t last_isp_zlsctl;
    uint64_t last_oclqry_base;
@@ -649,15 +650,23 @@ static VkResult spy_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
                                    struct vk_sync *signal_sync)
 {
    p_atomic_inc(&g_spy.compute_submits);
-   /* The shim executes no shaders. Emulate pass 1 returning maximum-size
-    * quads, and check that resubmission cleared the previous overflow.
+   /* The shim executes no shaders. On fresh submit, verify record-time header
+    * init; on resubmit, verify the CPU left the prior header untouched for GPU
+    * Pass 1.5 to reset, then emulate Pass 1/1.5 producing maximum-size quads.
     */
    if (g_spy.inject_tess_overflow) {
       util_dynarray_foreach (g_spy.inject_tess_overflow,
                              struct pvr_volcanic_tess_reset, reset) {
          struct pvr_volcanic_tess_draw_cmd *dc = reset->draw_cmd_map;
          struct pvr_volcanic_tess_patch_desc *desc = (void *)(dc + 1);
-         assert(!dc->overflow && !dc->cpu_chunk_mode && !dc->vtx_count);
+         if (!g_spy.inject_tess_overflow_resubmit) {
+            assert(!dc->overflow && !dc->cpu_chunk_mode && !dc->vtx_count);
+            assert(dc->chunk_patch_start == 0U &&
+                   dc->chunk_patch_end == reset->patch_count);
+         } else {
+            assert(dc->overflow && !dc->cpu_chunk_mode &&
+                   dc->vtx_count == reset->patch_count * 4225U);
+         }
          dc->overflow = 1;
          dc->vtx_count = reset->patch_count * 4225;
          dc->idx_count = reset->patch_count * 24576;
@@ -667,6 +676,7 @@ static VkResult spy_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
          }
       }
       g_spy.inject_tess_overflow = NULL;
+      g_spy.inject_tess_overflow_resubmit = false;
    }
    return g_spy.orig_ops.compute_submit(ctx, submit_info, dev_info, signal_sync);
 }
@@ -3434,6 +3444,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
             for (unsigned repeat = 0; repeat < 2; repeat++) {
                const unsigned cs = g_spy.compute_submits, gfx = g_spy.render_submits;
                g_spy.inject_tess_overflow = &pre->tess_resets;
+               g_spy.inject_tess_overflow_resubmit = (repeat > 0U);
                assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
                   .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                   .commandBufferCount = 1, .pCommandBuffers = &cmd,
