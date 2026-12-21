@@ -1123,6 +1123,28 @@ static void trans_in_memory_buffer_addr(trans_ctx *tctx,
    }
 }
 
+static bool pco_smp_is_img_smp(const pco_binding_data *bdata, unsigned flags)
+{
+   if (bdata->is_img_smp && bdata->is_separate_sampler) {
+      if (flags & PCO_SMP_STATE_FLAG_COMBINED)
+         return true;
+      if (flags & PCO_SMP_STATE_FLAG_BARE_SAMPLER)
+         return false;
+   }
+   return bdata->is_img_smp;
+}
+
+static bool pco_smp_is_separate(const pco_binding_data *bdata, unsigned flags)
+{
+   if (bdata->is_img_smp && bdata->is_separate_sampler) {
+      if (flags & PCO_SMP_STATE_FLAG_BARE_SAMPLER)
+         return true;
+      if (flags & PCO_SMP_STATE_FLAG_COMBINED)
+         return false;
+   }
+   return bdata->is_separate_sampler;
+}
+
 static pco_ref trans_in_memory_tex_slot(trans_ctx *tctx,
                                         nir_intrinsic_instr *state,
                                         bool is_smp)
@@ -1136,10 +1158,12 @@ static pco_ref trans_in_memory_tex_slot(trans_ctx *tctx,
    assert(desc_set_data->in_memory && desc_set_data->range.count >= 3U);
    assert(bdata->tex_slot_offset != ~0U && bdata->tex_slot_stride);
 
+   const unsigned flags = nir_intrinsic_flags(state);
    uint32_t slot_off = bdata->tex_slot_offset;
-   if (is_smp && bdata->is_img_smp)
+   if (is_smp && pco_smp_is_img_smp(bdata, flags))
       slot_off += 2U;
-   if (bdata->is_separate_sampler && nir_intrinsic_flags(state))
+   if (is_smp && pco_smp_is_separate(bdata, flags) &&
+       (flags & PCO_SMP_STATE_FLAG_GATHER))
       slot_off += PCO_VOLCANIC_SAMPLER_BANK_COUNT;
 
    pco_ref base_idx_reg =
@@ -2620,7 +2644,7 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
       }
 
       /* Gather sampler words come after standard sampler state and metadata. */
-      if (smp && nir_intrinsic_flags(intr)) {
+      if (smp && (nir_intrinsic_flags(intr) & PCO_SMP_STATE_FLAG_GATHER)) {
          state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
          state_words = pco_ref_offset(state_words, PCO_SAMPLER_META_COUNT);
       }
@@ -2655,18 +2679,19 @@ static pco_instr *lower_load_tex_smp_state_meta(trans_ctx *tctx,
       pco_ref dynidx_elem =
          is_dynidx ? pco_ref_nir_src_t(&intr->src[0], tctx) : pco_ref_null();
 
+      const unsigned intr_flags = nir_intrinsic_flags(intr);
       uint32_t word_off = start_comp;
       if (meta) {
          assert(start_comp + chans <=
                 (smp ? PCO_SAMPLER_META_COUNT : PCO_IMAGE_META_COUNT));
          word_off += ROGUE_NUM_TEXSTATE_DWORDS;
-         if (smp && bdata->is_img_smp)
+         if (smp && pco_smp_is_img_smp(bdata, intr_flags))
             word_off += PCO_IMAGE_META_COUNT + ROGUE_NUM_TEXSTATE_DWORDS;
       } else {
          assert(start_comp + chans <= ROGUE_NUM_TEXSTATE_DWORDS);
-         if (smp && bdata->is_img_smp)
+         if (smp && pco_smp_is_img_smp(bdata, intr_flags))
             word_off += ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT;
-         if (smp && nir_intrinsic_flags(intr))
+         if (smp && (intr_flags & PCO_SMP_STATE_FLAG_GATHER))
             word_off += ROGUE_NUM_TEXSTATE_DWORDS + PCO_SAMPLER_META_COUNT;
       }
 
@@ -2894,11 +2919,14 @@ static pco_instr *lower_smp(trans_ctx *tctx,
 
       const unsigned set = nir_intrinsic_desc_set(nir_smp_state);
       const unsigned binding = nir_intrinsic_binding(nir_smp_state);
+      const unsigned smp_flags = nir_intrinsic_flags(nir_smp_state);
       if (set < ARRAY_SIZE(common->desc_sets) &&
-          common->desc_sets[set].bindings[binding].is_separate_sampler &&
-          !desc_set_binding_is_comb_img_smp(nir_intrinsic_desc_set(nir_tex_state),
-                                            nir_intrinsic_binding(nir_tex_state),
-                                            common)) {
+          pco_smp_is_separate(&common->desc_sets[set].bindings[binding],
+                              smp_flags) &&
+          ((smp_flags & PCO_SMP_STATE_FLAG_BARE_SAMPLER) ||
+           !desc_set_binding_is_comb_img_smp(nir_intrinsic_desc_set(nir_tex_state),
+                                             nir_intrinsic_binding(nir_tex_state),
+                                             common))) {
          /* The bank is a 16-byte slot offset from the normal or gather base. */
          pco_ref bank = volcanic_border_bank(tctx, nir_tex_state, tex_state,
                                              tex_state_elem, tex_state_stride);
@@ -3203,7 +3231,9 @@ static pco_instr *trans_is_null_desc(trans_ctx *tctx,
       const pco_binding_data *bdata =
          &common->desc_sets[desc_set].bindings[binding];
       unsigned num_dwords =
-         bdata->is_img_smp ? ROGUE_NUM_TEXSTATE_DWORDS : (bdata->stride / 4U);
+         (bdata->is_img_smp || bdata->is_mutable)
+            ? ROGUE_NUM_TEXSTATE_DWORDS
+            : (bdata->stride / 4U);
       pco_ref desc_words = pco_ref_new_ssa(tctx->func, 32, num_dwords);
       trans_load_in_memory_dwords(tctx,
                                   desc_set,
