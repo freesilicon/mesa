@@ -53,7 +53,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          21U
+#define PVR_VOLCANIC_CACHE_VERSION          22U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -257,6 +257,8 @@ pvr_volcanic_hash_pipeline_layout(struct mesa_blake3 *ctx,
    if (!layout)
       return;
 
+   const bool null_descriptor = layout->base.device->enabled_features.nullDescriptor;
+   _mesa_blake3_update(ctx, &null_descriptor, sizeof(null_descriptor));
    _mesa_blake3_update(ctx, &layout->set_count, sizeof(layout->set_count));
    _mesa_blake3_update(ctx, &layout->push_range_count,
                        sizeof(layout->push_range_count));
@@ -505,6 +507,7 @@ static void pvr_volcanic_init_descriptors_for_stages(
    if (!layout)
       return;
 
+   data->common.null_descriptor = layout->base.device->enabled_features.nullDescriptor;
    for (unsigned s = 0; s < layout->set_count; ++s) {
       if (!layout->set_layouts[s])
          continue;

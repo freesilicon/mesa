@@ -650,8 +650,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       params.sampler_dim = tex->sampler_dim;
       nir_def *index = tex_srcs[nir_tex_src_coord];
-      if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
-         /* The rectangular descriptor includes padding in the last row. */
+      if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+          !data->common.robust_buffer_access) {
+         /* Only unguarded accesses need clamping away from row padding. */
          nir_def *elements = nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
          nir_def *last = nir_bcsel(b, nir_ieq_imm(b, elements, 0),
                                    nir_imm_int(b, 0),
@@ -1535,7 +1536,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
    const bool volcanic_buffer = image_dim == GLSL_SAMPLER_DIM_BUF &&
                                 dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
-   if (volcanic_buffer) {
+   if (volcanic_buffer && !data->common.robust_buffer_access) {
       nir_def *meta = nir_load_tex_meta_pco(b, PCO_IMAGE_META_COUNT, elem,
                                             .desc_set = desc_set, .binding = binding);
       nir_def *elements = nir_channel(b, meta, PCO_IMAGE_META_BUFFER_ELEMS);
