@@ -21697,6 +21697,11 @@ static struct {
    bool track_frag_syncs;
    struct vk_sync *last_frag_syncs[64];
    uint32_t last_frag_sync_count;
+   pthread_mutex_t hold_mtx;
+   pthread_cond_t hold_cnd;
+   bool hold_next_render_submit;
+   bool render_submit_held;
+   bool release_held_render_submit;
    VkResult (*orig_render_submit)(
       const struct pvr_winsys_render_ctx *ctx,
       const struct pvr_winsys_render_submit_info *submit_info,
@@ -21835,8 +21840,36 @@ spy_rt_seq_render_submit(
             signal_sync_frag;
       }
    }
+   pthread_mutex_lock(&g_rt_seq_spy.hold_mtx);
+   if (g_rt_seq_spy.hold_next_render_submit) {
+      g_rt_seq_spy.hold_next_render_submit = false;
+      g_rt_seq_spy.render_submit_held = true;
+      pthread_cond_broadcast(&g_rt_seq_spy.hold_cnd);
+      while (!g_rt_seq_spy.release_held_render_submit)
+         pthread_cond_wait(&g_rt_seq_spy.hold_cnd, &g_rt_seq_spy.hold_mtx);
+   }
+   pthread_mutex_unlock(&g_rt_seq_spy.hold_mtx);
    return g_rt_seq_spy.orig_render_submit(
       ctx, submit_info, dev_info, signal_sync_geom, signal_sync_frag);
+}
+
+struct rt_seq_submit_thread_args {
+   PFN_vkQueueSubmit p_vkQueueSubmit;
+   VkQueue queue;
+   VkCommandBuffer cb;
+   VkResult res;
+};
+
+static void *
+rt_seq_submit_thread_fn(void *arg)
+{
+   struct rt_seq_submit_thread_args *a = arg;
+   a->res = a->p_vkQueueSubmit(a->queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &a->cb,
+   }, VK_NULL_HANDLE);
+   return NULL;
 }
 
 static int
@@ -21847,6 +21880,8 @@ run_rt_slot_seq_tracking_child(void)
    const bool test_xqueue_fail = subtest && strcmp(subtest, "xqueue_fail") == 0;
    const bool test_busy_suppress =
       subtest && strcmp(subtest, "busy_suppress") == 0;
+   const bool test_overflow_retire =
+      subtest && strcmp(subtest, "overflow_retire") == 0;
 
    assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
    assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
@@ -21927,6 +21962,8 @@ run_rt_slot_seq_tracking_child(void)
    struct pvr_winsys_ops spy_ops = *pvr_dev->ws->ops;
    const struct pvr_winsys_ops *orig_ops = pvr_dev->ws->ops;
    memset(&g_rt_seq_spy, 0, sizeof(g_rt_seq_spy));
+   assert(pthread_mutex_init(&g_rt_seq_spy.hold_mtx, NULL) == 0);
+   assert(pthread_cond_init(&g_rt_seq_spy.hold_cnd, NULL) == 0);
    assert(pipe(g_rt_seq_spy.pending_pipe) == 0);
    g_rt_seq_spy.orig_render_submit = orig_ops->render_submit;
    spy_ops.render_submit = spy_rt_seq_render_submit;
@@ -22142,6 +22179,7 @@ run_rt_slot_seq_tracking_child(void)
                rt->rt_datas[s].inflight_seq = 1ULL;
             }
          }
+         pvr_volcanic_rt_update_next_hint_locked(rt);
          mtx_unlock(&rt->volcanic_slot_mtx);
       }
       assert(cleared == 3U);
@@ -22152,6 +22190,7 @@ run_rt_slot_seq_tracking_child(void)
          primary_bs->rt_datas[s].inflight_queue_idx = 0U;
          primary_bs->rt_datas[s].inflight_seq = 1ULL;
       }
+      pvr_volcanic_rt_update_next_hint_locked(primary_bs);
       mtx_unlock(&primary_bs->volcanic_slot_mtx);
 
       /* Record a 6-pass CB: primary is busy on all 6 passes; the 3 free
@@ -22202,6 +22241,7 @@ run_rt_slot_seq_tracking_child(void)
                rt->rt_datas[s].inflight_seq = sseq;
             }
          }
+         pvr_volcanic_rt_update_next_hint_locked(rt);
          mtx_unlock(&rt->volcanic_slot_mtx);
       }
       g_rt_seq_spy.zero_wait_calls = 0U;
@@ -22224,6 +22264,7 @@ run_rt_slot_seq_tracking_child(void)
             rt->rt_datas[s].inflight_queue_idx = 0U;
             rt->rt_datas[s].inflight_seq = 1ULL;
          }
+         pvr_volcanic_rt_update_next_hint_locked(rt);
          mtx_unlock(&rt->volcanic_slot_mtx);
       }
       g_rt_seq_spy.force_timeout = false;
@@ -22250,6 +22291,264 @@ run_rt_slot_seq_tracking_child(void)
       p_vkDestroyInstance(instance, NULL);
       dlclose(vk_lib);
       printf("PASS: busy checkpoint re-poll suppression and uncached fail-closed polls\n");
+      return 0;
+   }
+
+   if (test_overflow_retire) {
+      /* (a) Overflow hint reuse + stale-hint recheck prevents spurious growth. */
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      for (unsigned p = 0U; p < 4U; p++) {
+         p_vkCmdBeginRendering(cb, &ri);
+         p_vkCmdEndRendering(cb);
+      }
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *drv_cb_or =
+         pvr_volcanic_cmd_buffer_from_handle(cb);
+      struct pvr_volcanic_sub_cmd *sub_or =
+         list_first_entry(&drv_cb_or->sub_cmds,
+                          struct pvr_volcanic_sub_cmd,
+                          link);
+      struct pvr_rt_dataset *primary_or = sub_or->rt_dataset;
+      assert(primary_or != NULL);
+
+      g_rt_seq_spy.track_frag_syncs = true;
+      g_rt_seq_spy.force_timeout = true;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      const uint32_t count_before = pvr_dev->volcanic_rt_cache.count;
+      assert(count_before >= 2U && count_before < 20U);
+
+      /* Pin primary busy; leave one overflow dataset free but give it a stale
+       * BUSY hint so can_grow must re-verify under lock and reuse it.
+       */
+      mtx_lock(&primary_or->volcanic_slot_mtx);
+      for (uint32_t s = 0U; s < ARRAY_SIZE(primary_or->rt_datas); s++) {
+         primary_or->rt_datas[s].inflight_queue_idx = 0U;
+         primary_or->rt_datas[s].inflight_seq = 1ULL;
+      }
+      pvr_volcanic_rt_update_next_hint_locked(primary_or);
+      mtx_unlock(&primary_or->volcanic_slot_mtx);
+
+      struct pvr_rt_dataset *overflow_or = NULL;
+      for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
+         struct pvr_rt_dataset *rt =
+            pvr_dev->volcanic_rt_cache.entries[i].rt_dataset;
+         if (rt == primary_or)
+            continue;
+         mtx_lock(&rt->volcanic_slot_mtx);
+         if (!overflow_or) {
+            for (uint32_t s = 0U; s < ARRAY_SIZE(rt->rt_datas); s++) {
+               rt->rt_datas[s].inflight_queue_idx = UINT32_MAX;
+               rt->rt_datas[s].inflight_seq = 0ULL;
+            }
+            /* Deliberately stale BUSY hint while slot is actually free. */
+            __atomic_store_n(&rt->volcanic_next_hint,
+                             PVR_RT_NEXT_HINT_BUSY,
+                             __ATOMIC_RELEASE);
+            overflow_or = rt;
+         } else {
+            for (uint32_t s = 0U; s < ARRAY_SIZE(rt->rt_datas); s++) {
+               rt->rt_datas[s].inflight_queue_idx = 0U;
+               rt->rt_datas[s].inflight_seq = 1ULL;
+            }
+            pvr_volcanic_rt_update_next_hint_locked(rt);
+         }
+         mtx_unlock(&rt->volcanic_slot_mtx);
+      }
+      assert(overflow_or != NULL);
+
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &ri);
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(pvr_dev->volcanic_rt_cache.count == count_before);
+      /* Hint must be refreshed to the real post-release state (not stale BUSY). */
+      assert((__atomic_load_n(&overflow_or->volcanic_next_hint,
+                              __ATOMIC_ACQUIRE) & 3ULL) !=
+             PVR_RT_NEXT_HINT_BUSY);
+      assert(overflow_or->volcanic_slot_waiters == 0U);
+
+      /* (b) Active waiter wake + zero-waiter return on volcanic_slot_cnd. */
+      g_rt_seq_spy.force_timeout = false;
+      g_rt_seq_spy.force_export_signaled = true;
+      mtx_lock(&primary_or->volcanic_slot_mtx);
+      for (uint32_t s = 0U; s < ARRAY_SIZE(primary_or->rt_datas); s++) {
+         primary_or->rt_datas[s].inflight_queue_idx = UINT32_MAX;
+         primary_or->rt_datas[s].inflight_seq = 0ULL;
+         primary_or->rt_datas[s].slot_busy = false;
+      }
+      primary_or->rt_data_idx = 0U;
+      pvr_volcanic_rt_update_next_hint_locked(primary_or);
+      mtx_unlock(&primary_or->volcanic_slot_mtx);
+
+      pthread_mutex_lock(&g_rt_seq_spy.hold_mtx);
+      g_rt_seq_spy.hold_next_render_submit = true;
+      g_rt_seq_spy.render_submit_held = false;
+      g_rt_seq_spy.release_held_render_submit = false;
+      pthread_mutex_unlock(&g_rt_seq_spy.hold_mtx);
+
+      struct rt_seq_submit_thread_args q0_args = {
+         .p_vkQueueSubmit = p_vkQueueSubmit,
+         .queue = q0,
+         .cb = cb,
+         .res = VK_ERROR_UNKNOWN,
+      };
+      pthread_t q0_thr;
+      assert(pthread_create(&q0_thr, NULL, rt_seq_submit_thread_fn, &q0_args) == 0);
+
+      pthread_mutex_lock(&g_rt_seq_spy.hold_mtx);
+      while (!g_rt_seq_spy.render_submit_held)
+         pthread_cond_wait(&g_rt_seq_spy.hold_cnd, &g_rt_seq_spy.hold_mtx);
+      pthread_mutex_unlock(&g_rt_seq_spy.hold_mtx);
+
+      /* Point q1 at q0's actively held slot 0 while slot 1 stays free so q1
+       * enters blocking rt_slot_acquire() and waits on volcanic_slot_cnd.
+       */
+      mtx_lock(&primary_or->volcanic_slot_mtx);
+      assert(primary_or->rt_datas[0].slot_busy);
+      assert((__atomic_load_n(&primary_or->volcanic_next_hint,
+                              __ATOMIC_ACQUIRE) & 3ULL) ==
+             PVR_RT_NEXT_HINT_FREE);
+      primary_or->rt_data_idx = 0U;
+      pvr_volcanic_rt_update_next_hint_locked(primary_or);
+      assert((__atomic_load_n(&primary_or->volcanic_next_hint,
+                              __ATOMIC_ACQUIRE) & 3ULL) ==
+             PVR_RT_NEXT_HINT_BUSY);
+      mtx_unlock(&primary_or->volcanic_slot_mtx);
+
+      struct rt_seq_submit_thread_args q1_args = {
+         .p_vkQueueSubmit = p_vkQueueSubmit,
+         .queue = q1,
+         .cb = cb,
+         .res = VK_ERROR_UNKNOWN,
+      };
+      pthread_t q1_thr;
+      assert(pthread_create(&q1_thr, NULL, rt_seq_submit_thread_fn, &q1_args) == 0);
+
+      bool saw_waiter = false;
+      for (unsigned tries = 0U; tries < 200U; tries++) {
+         mtx_lock(&primary_or->volcanic_slot_mtx);
+         if (primary_or->volcanic_slot_waiters == 1U)
+            saw_waiter = true;
+         mtx_unlock(&primary_or->volcanic_slot_mtx);
+         if (saw_waiter)
+            break;
+         usleep(1000);
+      }
+      assert(saw_waiter);
+
+      pthread_mutex_lock(&g_rt_seq_spy.hold_mtx);
+      g_rt_seq_spy.release_held_render_submit = true;
+      pthread_cond_broadcast(&g_rt_seq_spy.hold_cnd);
+      pthread_mutex_unlock(&g_rt_seq_spy.hold_mtx);
+
+      assert(pthread_join(q0_thr, NULL) == 0);
+      assert(pthread_join(q1_thr, NULL) == 0);
+      assert(q0_args.res == VK_SUCCESS);
+      assert(q1_args.res == VK_SUCCESS);
+      assert(primary_or->volcanic_slot_waiters == 0U);
+
+      /* (c) retire_queue_bo_batches busy-head suppression, MAX_SKIPS /
+       * completed_seq invalidation, and fail-closed fence error.
+       */
+      rt_seq_clear_inflight_batches(pvr_q0);
+      rt_seq_clear_inflight_batches(pvr_q1);
+      g_rt_seq_spy.force_timeout = true;
+      g_rt_seq_spy.force_export_signaled = false;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      simple_mtx_lock(&pvr_q0->volcanic_inflight_mtx);
+      assert(!list_is_empty(&pvr_q0->volcanic_inflight_bo_batches));
+      struct pvr_volcanic_deferred_bo_batch *head_batch =
+         list_first_entry(&pvr_q0->volcanic_inflight_bo_batches,
+                          struct pvr_volcanic_deferred_bo_batch,
+                          link);
+      simple_mtx_unlock(&pvr_q0->volcanic_inflight_mtx);
+
+      /* Second submit polls head_batch (pending) and primes busy-head cache. */
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+
+      /* Make the pipe readable while keeping completed_seq unchanged: the next
+       * submit must suppress polling head_batch (a real poll would fail
+       * SYNC_IOC_FILE_INFO on the pipe fd and return VK_ERROR_DEVICE_LOST).
+       */
+      const char sig_byte = 1;
+      assert(write(g_rt_seq_spy.pending_pipe[1], &sig_byte, 1) == 1);
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      simple_mtx_lock(&pvr_q0->volcanic_inflight_mtx);
+      assert(!list_is_empty(&pvr_q0->volcanic_inflight_bo_batches));
+      assert(list_first_entry(&pvr_q0->volcanic_inflight_bo_batches,
+                              struct pvr_volcanic_deferred_bo_batch,
+                              link) == head_batch);
+      simple_mtx_unlock(&pvr_q0->volcanic_inflight_mtx);
+
+      /* Clean idle-drain check on q1 with real non-timeout sync export. */
+      g_rt_seq_spy.force_timeout = false;
+      g_rt_seq_spy.force_export_signaled = true;
+      assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      simple_mtx_lock(&pvr_q1->volcanic_inflight_mtx);
+      assert(list_is_empty(&pvr_q1->volcanic_inflight_bo_batches));
+      simple_mtx_unlock(&pvr_q1->volcanic_inflight_mtx);
+
+      /* Advancing completed_seq invalidates q0's busy-head cache immediately:
+       * the uncached poll runs on head_batch, detects the non-sync_file error,
+       * removes head_batch to deferred_bo_batches, and fails closed.
+       */
+      g_rt_seq_spy.force_timeout = true;
+      g_rt_seq_spy.force_export_signaled = false;
+      pvr_q0->volcanic_completed_seq++;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_ERROR_DEVICE_LOST);
+      assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) != 0);
+      simple_mtx_lock(&pvr_q0->volcanic_inflight_mtx);
+      assert(list_is_empty(&pvr_q0->volcanic_inflight_bo_batches) ||
+             list_first_entry(&pvr_q0->volcanic_inflight_bo_batches,
+                              struct pvr_volcanic_deferred_bo_batch,
+                              link) != head_batch);
+      simple_mtx_unlock(&pvr_q0->volcanic_inflight_mtx);
+
+      rt_seq_clear_inflight_batches(pvr_q0);
+      rt_seq_clear_inflight_batches(pvr_q1);
+      pthread_cond_destroy(&g_rt_seq_spy.hold_cnd);
+      pthread_mutex_destroy(&g_rt_seq_spy.hold_mtx);
+      close(g_rt_seq_spy.pending_pipe[0]);
+      close(g_rt_seq_spy.pending_pipe[1]);
+      pvr_dev->ws->ops = orig_ops;
+      p_vkDestroyCommandPool(device, cp, NULL);
+      p_vkDestroyImageView(device, view, NULL);
+      p_vkDestroyImage(device, img, NULL);
+      p_vkFreeMemory(device, mem, NULL);
+      p_vkDestroyDevice(device, NULL);
+      p_vkDestroyInstance(instance, NULL);
+      dlclose(vk_lib);
+      printf("PASS: overflow hint reuse, slot cnd waiter wake, and retire busy-head suppression\n");
       return 0;
    }
 
@@ -22416,7 +22715,7 @@ run_rt_slot_seq_tracking_child(void)
 
 static void check_rt_slot_seq_tracking(void)
 {
-   const char *modes[] = { "main", "fence_err", "xqueue_fail", "busy_suppress" };
+   const char *modes[] = { "main", "fence_err", "xqueue_fail", "busy_suppress", "overflow_retire" };
    for (unsigned i = 0U; i < ARRAY_SIZE(modes); i++) {
       pid_t child = fork();
       assert(child >= 0);
