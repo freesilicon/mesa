@@ -948,6 +948,8 @@ struct pvr_volcanic_sub_cmd {
 
    /* The kick writes an imported/exported BO (attachment or CDM destination). */
    bool writes_external_bo;
+   /* The kick writes an imported BO (implicit-sync AHB/dma-buf). */
+   bool writes_imported_bo;
 
    /* Pre-pass compute sub-command for compute-lowered GS draws in this pass. */
    struct pvr_volcanic_sub_cmd *gs_pre_compute_sub_cmd;
