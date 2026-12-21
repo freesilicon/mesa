@@ -7547,7 +7547,9 @@ static int run_shim_test_cache(enum fence_mode mode,
          p_vkGetPhysicalDeviceFeatures2(pdev, &feat2);
          assert(xfb_caps.transformFeedback && xfb_caps.geometryStreams);
          assert(feat11.storageBuffer16BitAccess == VK_TRUE);
+         assert(feat11.storagePushConstant16 == VK_TRUE);
          assert(feat12.storageBuffer8BitAccess == VK_TRUE);
+         assert(feat12.storagePushConstant8 == VK_TRUE);
          assert(feat12.shaderFloat16 == VK_TRUE);
          assert(feat12.shaderInt8 == VK_TRUE);
          assert(feat12.descriptorIndexing == VK_TRUE);
@@ -7581,6 +7583,8 @@ static int run_shim_test_cache(enum fence_mode mode,
          assert(feat14.indexTypeUint8 == VK_TRUE);
          assert(feat14.hostImageCopy == VK_FALSE);
          assert(feat14.pipelineProtectedAccess == VK_FALSE);
+         assert(props2.properties.limits.maxTexelBufferElements >= 128U * 1024U * 1024U);
+         assert(props2.properties.limits.maxUniformBufferRange >= 64U * 1024U);
          assert(props2.properties.limits.maxVertexInputAttributeOffset >= 65535U);
          assert(props2.properties.limits.maxVertexInputBindingStride >= 0x80000000U);
          assert(props2.properties.limits.maxVertexOutputComponents >= 128U);
