@@ -16,10 +16,13 @@
 #include "pvr_csb.h"
 #include "pvr_device_info.h"
 #include "pvr_formats.h"
-#include "volcanic/pvr_volcanic_blit_spv.h"
+#ifdef HAVE_PVR_VK_BLIT_SPV
+#include "pvr_volcanic_blit_spv.h"
+#endif
 #include "volcanic/pvr_volcanic_csb.h"
 #include "volcanic/pvr_volcanic_fbcdc.h"
 
+#ifdef HAVE_PVR_VK_BLIT_SPV
 /* Check the actual readback shader, not just the transfer mode. Each
  * unsigned float packer branches on isnan and feeds a constant to a phi
  * from the true block. Follow those edges without assuming specific IDs.
@@ -61,6 +64,7 @@ static void check_ufloat_readback_nan(void)
    }
    assert(channel == ARRAY_SIZE(expected));
 }
+#endif
 
 static void check_packed_load_clip(void)
 {
@@ -142,7 +146,9 @@ static void check_packed_clear_clip(void)
 
 int main(void)
 {
+#ifdef HAVE_PVR_VK_BLIT_SPV
    check_ufloat_readback_nan();
+#endif
    check_packed_load_clip();
    check_packed_clear_clip();
 

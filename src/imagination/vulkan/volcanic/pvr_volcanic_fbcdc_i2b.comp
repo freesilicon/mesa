@@ -1,0 +1,126 @@
+/*
+ * Copyright © 2026 Freesilicon Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Compute shader for GPU FBCDC image-to-buffer readback via texelFetch into a
+ * physical storage buffer address.
+ *
+ * Modes:
+ *   0: RGBA8 UNORM/SRGB (1 dword)
+ *   1: BGRA8 UNORM/SRGB (1 dword)
+ *   2: RGBA16F          (2 dwords)
+ *   3: B10G11R11 UFLOAT (1 dword; NaN maps to canonical quiet NaN 0x7e0/0x3f0)
+ *   4: A2B10G10R10      (1 dword)
+ *   5: R32              (1 dword, bitcast)
+ *   else (6): RGBA32    (4 dwords, bitcast)
+ *
+ * Flags:
+ *   bit 0: destination address is 4-byte aligned (32-bit stores; else byte stores)
+ */
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer DstU32 {
+   uint data[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 1) writeonly buffer DstU8 {
+   uint8_t data[];
+};
+
+layout(push_constant) uniform PC {
+   uint64_t dst_va;
+   uint dst_row_pitch;
+   uint width;
+   uint height;
+   uint src_x0;
+   uint src_y0;
+   uint mode;
+   uint flags;
+} pc;
+
+uint pack_ufloat11(float v)
+{
+   if (isnan(v))
+      return 0x7e0u;
+   if (v <= 0.0)
+      return 0u;
+   uint h = packHalf2x16(vec2(v, 0.0)) & 0xffffu;
+   return min(h >> 4, 0x7ffu);
+}
+
+uint pack_ufloat10(float v)
+{
+   if (isnan(v))
+      return 0x3f0u;
+   if (v <= 0.0)
+      return 0u;
+   uint h = packHalf2x16(vec2(v, 0.0)) & 0xffffu;
+   return min(h >> 5, 0x3ffu);
+}
+
+void main()
+{
+   uint x = gl_GlobalInvocationID.x;
+   uint y = gl_GlobalInvocationID.y;
+   if (x >= pc.width || y >= pc.height)
+      return;
+
+   vec4 c = texelFetch(srcTex, ivec2(int(pc.src_x0 + x), int(pc.src_y0 + y)), 0);
+   uvec4 out_w = uvec4(0u);
+   uint nwords;
+
+   if (pc.mode <= 1u) {
+      uvec4 q = uvec4(floor(clamp(c, 0.0, 1.0) * 255.0 + 0.5));
+      if (pc.mode == 1u)
+         q = q.bgra;
+      out_w.x = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+      nwords = 1u;
+   } else if (pc.mode == 2u) {
+      out_w.x = packHalf2x16(c.xy);
+      out_w.y = packHalf2x16(c.zw);
+      nwords = 2u;
+   } else if (pc.mode == 3u) {
+      out_w.x = pack_ufloat11(c.r) |
+                (pack_ufloat11(c.g) << 11) |
+                (pack_ufloat10(c.b) << 22);
+      nwords = 1u;
+   } else if (pc.mode == 4u) {
+      uvec4 q = uvec4(floor(clamp(c, 0.0, 1.0) * vec4(1023.0, 1023.0, 1023.0, 3.0) + 0.5));
+      out_w.x = q.x | (q.y << 10) | (q.z << 20) | (q.w << 30);
+      nwords = 1u;
+   } else if (pc.mode == 5u) {
+      out_w.x = floatBitsToUint(c.r);
+      nwords = 1u;
+   } else {
+      out_w = floatBitsToUint(c);
+      nwords = 4u;
+   }
+
+   uint64_t addr = pc.dst_va +
+                   uint64_t(y) * uint64_t(pc.dst_row_pitch) +
+                   uint64_t(x) * uint64_t(nwords * 4u);
+
+   for (uint i = 0u; i < nwords; i++) {
+      uint64_t waddr = addr + uint64_t(i) * 4ul;
+      uint w = out_w[i];
+      if ((pc.flags & 1u) != 0u) {
+         DstU32(waddr).data[0] = w;
+      } else {
+         DstU8 dst = DstU8(waddr);
+         dst.data[0] = uint8_t(w & 0xffu);
+         dst.data[1] = uint8_t((w >> 8) & 0xffu);
+         dst.data[2] = uint8_t((w >> 16) & 0xffu);
+         dst.data[3] = uint8_t((w >> 24) & 0xffu);
+      }
+   }
+}
