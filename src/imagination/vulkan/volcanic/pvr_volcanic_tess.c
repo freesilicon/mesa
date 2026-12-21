@@ -1069,9 +1069,22 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
                                 nir_ior(&b,
                                         nir_ult(&b, chunk_vtx_limit, tot_v),
                                         nir_ult(&b, chunk_idx_limit, tot_i)));
+      static_assert(offsetof(struct pvr_volcanic_tess_draw_cmd, chunk_patch_end) ==
+                       offsetof(struct pvr_volcanic_tess_draw_cmd, chunk_patch_start) + 4U,
+                    "chunk_patch_start/end must be contiguous");
       nir_def *cmd4 = nir_vec4(&b, tot_v, tot_i, nir_b2i32(&b, is_ovf), zero);
       nir_store_global_2x32(&b, cmd4, draw_cmd_va,
                             .write_mask = 0xf, .access = ACCESS_COHERENT, .align_mul = 16);
+      /* Reset chunk patch range [0, patch_count) on the GPU ahead of Pass 2 so
+       * resubmitting a recorded CB (including after a prior !batch overflow
+       * replay mutated bytes 16..23) never needs a host queue drain or memcpy.
+       */
+      nir_def *cmd_range = nir_vec2(&b, zero, patch_count);
+      nir_def *cmd_range_va = pvr_gs_addr_add_imm(
+         &b, draw_cmd_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd, chunk_patch_start));
+      nir_store_global_2x32(&b, cmd_range, cmd_range_va,
+                            .write_mask = 0x3, .access = ACCESS_COHERENT, .align_mul = 8);
    }
    nir_pop_if(&b, NULL);
 

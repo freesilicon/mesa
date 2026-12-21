@@ -18851,6 +18851,52 @@ check_fs_subgroups_and_ssc(void)
    fprintf(stderr, "PASS: FS subgroups and SSC (32/64/128)\n");
 }
 
+static struct {
+   struct vk_sync *target_sync;
+   const struct vk_sync_type *orig_type;
+   struct vk_sync_type spy_type;
+   uint32_t wait_calls;
+   uint32_t wait_calls_at_submit;
+   uint32_t compute_submits;
+   struct pvr_volcanic_tess_draw_cmd *dc0;
+   uint32_t patch_start_at_submit;
+   uint32_t patch_end_at_submit;
+   const struct pvr_winsys_ops *orig_ops;
+   struct pvr_winsys_ops spy_ops;
+} g_tess_reset_spy;
+
+static VkResult
+spy_tess_reset_sync_wait(struct vk_device *device,
+                         struct vk_sync *sync,
+                         uint64_t wait_value,
+                         enum vk_sync_wait_flags wait_flags,
+                         uint64_t abs_timeout_ns)
+{
+   g_tess_reset_spy.wait_calls++;
+   return g_tess_reset_spy.orig_type->wait(device, sync, wait_value, wait_flags,
+                                           abs_timeout_ns);
+}
+
+static VkResult
+spy_tess_reset_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
+                              const struct pvr_winsys_compute_submit_info *submit_info,
+                              const struct pvr_device_info *dev_info,
+                              struct vk_sync *signal_sync)
+{
+   if (g_tess_reset_spy.compute_submits == 0U) {
+      g_tess_reset_spy.wait_calls_at_submit = g_tess_reset_spy.wait_calls;
+      g_tess_reset_spy.patch_start_at_submit =
+         g_tess_reset_spy.dc0->chunk_patch_start;
+      g_tess_reset_spy.patch_end_at_submit =
+         g_tess_reset_spy.dc0->chunk_patch_end;
+      if (g_tess_reset_spy.target_sync)
+         g_tess_reset_spy.target_sync->type = g_tess_reset_spy.orig_type;
+   }
+   g_tess_reset_spy.compute_submits++;
+   return g_tess_reset_spy.orig_ops->compute_submit(ctx, submit_info, dev_info,
+                                                    signal_sync);
+}
+
 static int
 run_tess_prefix_order_child(const char *bvnc)
 {
@@ -18948,6 +18994,9 @@ run_tess_prefix_order_child(const char *bvnc)
    LOAD_DEV(vkCmdPushConstants);
    LOAD_DEV(vkCmdBindVertexBuffers);
    LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkGetDeviceQueue);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
 
    static const uint32_t spv_vs[] = {
       0x07230203,0x00010000,0x0008000b,0x0000001f,0x00000000,0x00020011,0x00000001,0x0006000b,
@@ -19320,6 +19369,7 @@ run_tess_prefix_order_child(const char *bvnc)
    const float lvl = 3.375f;
    assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
    }) == VK_SUCCESS);
    p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -19352,10 +19402,92 @@ run_tess_prefix_order_child(const char *bvnc)
    /* 4 dispatches per non-grid draw: Pass 1, Pass 1.5 (prefix sum), Pass 2 (gen), Pass 3 (TES). */
    assert(prepass_dispatches == 8U);
 
-   printf("TESS_PREFIX[%s]: binary=%u wg=%u nir=%u temps=%u shareds=%u dispatches=%u\n",
+   /* Verify Pass 1.5 emits coherent DMA stores for both header words [0..15]
+    * (16 B) and chunk_patch_start/end [16..23] (8 B), plus per-patch [0..7] (8 B).
+    */
+   const uint32_t *pfx_words = (const uint32_t *)pfx->compute.binary_copy;
+   const uint32_t pfx_dwords = pfx->compute.binary_size / 4U;
+   unsigned coherent_st_8 = 0U, coherent_st_16 = 0U;
+   for (uint32_t pos = 0U; pos < pfx_dwords; ) {
+      uint32_t len = pco_volcanic_packet_len(pfx_words + pos, pfx_dwords - pos);
+      assert(len > 0U && pos + len <= pfx_dwords);
+      if (pco_volcanic_classify_w0(pfx_words[pos]) == PCO_VOLCANIC_FAM_DMA) {
+         struct pco_volcanic_dma dma;
+         if (pco_volcanic_decode_dma(pfx_words + pos, len, &dma, NULL) &&
+             dma.op == PCO_VOLCANIC_DMA_ST && dma.cache_coherent) {
+            if (dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                dma.burst_bytes.index == 8U)
+               coherent_st_8++;
+            else if (dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                     dma.burst_bytes.index == 16U)
+               coherent_st_16++;
+         }
+      }
+      pos += len;
+   }
+   assert(coherent_st_16 >= 1U);
+   assert(coherent_st_8 >= 2U);
+
+   /* Resubmitting a non-grid tessellation CB must NOT drain queue->volcanic_wait_sync
+    * or overwrite draw_cmd_map->chunk_patch_start/end on the CPU before Pass 1.5.
+    */
+   struct pvr_volcanic_tess_draw_cmd *dc0 = NULL;
+   unsigned tess_reset_count = 0U;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
+      if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE && sc->tess_resets.size) {
+         const struct pvr_volcanic_tess_reset *r = sc->tess_resets.data;
+         dc0 = r[0].draw_cmd_map;
+         tess_reset_count += sc->tess_resets.size / sizeof(*r);
+      }
+   }
+   assert(tess_reset_count == 2U && dc0 != NULL);
+
+   VkQueue queue = VK_NULL_HANDLE;
+   p_vkGetDeviceQueue(device, 0U, 0U, &queue);
+   struct pvr_queue *pvr_q = pvr_queue_from_handle(queue);
+   const VkSubmitInfo tess_si = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cb,
+   };
+   assert(p_vkQueueSubmit(queue, 1U, &tess_si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(pvr_q->volcanic_wait_sync != NULL);
+
+   g_tess_reset_spy.target_sync = pvr_q->volcanic_wait_sync;
+   g_tess_reset_spy.orig_type = pvr_q->volcanic_wait_sync->type;
+   g_tess_reset_spy.spy_type = *g_tess_reset_spy.orig_type;
+   g_tess_reset_spy.spy_type.wait = spy_tess_reset_sync_wait;
+   g_tess_reset_spy.wait_calls = 0U;
+   g_tess_reset_spy.wait_calls_at_submit = UINT32_MAX;
+   g_tess_reset_spy.compute_submits = 0U;
+   g_tess_reset_spy.dc0 = dc0;
+   g_tess_reset_spy.patch_start_at_submit = 0U;
+   g_tess_reset_spy.patch_end_at_submit = 0U;
+   g_tess_reset_spy.orig_ops = pvr_dev->ws->ops;
+   g_tess_reset_spy.spy_ops = *pvr_dev->ws->ops;
+   g_tess_reset_spy.spy_ops.compute_submit = spy_tess_reset_compute_submit;
+
+   dc0->chunk_patch_start = 0xdeadbeefU;
+   dc0->chunk_patch_end = 0xfeedfaceU;
+   pvr_q->volcanic_wait_sync->type = &g_tess_reset_spy.spy_type;
+   pvr_dev->ws->ops = &g_tess_reset_spy.spy_ops;
+   assert(p_vkQueueSubmit(queue, 1U, &tess_si, VK_NULL_HANDLE) == VK_SUCCESS);
+   pvr_dev->ws->ops = g_tess_reset_spy.orig_ops;
+   if (g_tess_reset_spy.target_sync)
+      g_tess_reset_spy.target_sync->type = g_tess_reset_spy.orig_type;
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   assert(g_tess_reset_spy.compute_submits >= 1U);
+   assert(g_tess_reset_spy.wait_calls_at_submit == 0U);
+   assert(g_tess_reset_spy.patch_start_at_submit == 0xdeadbeefU);
+   assert(g_tess_reset_spy.patch_end_at_submit == 0xfeedfaceU);
+
+   printf("TESS_PREFIX[%s]: binary=%u wg=%u nir=%u temps=%u shareds=%u dispatches=%u "
+          "coh_st8=%u coh_st16=%u wait_at_resubmit=%u\n",
           bvnc, pfx->compute.binary_size, pfx->compute.workgroup_size[0],
           pfx->compute.nir_instr_count, pfx->compute.usc_temps,
-          pfx->compute.usc_shareds, prepass_dispatches);
+          pfx->compute.usc_shareds, prepass_dispatches,
+          coherent_st_8, coherent_st_16, g_tess_reset_spy.wait_calls_at_submit);
 
    p_vkDestroyPipeline(device, p_a, NULL);
    assert(pvr_dev->volcanic.tess_prefix_pipeline == pfx);
