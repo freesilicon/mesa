@@ -1156,6 +1156,8 @@ struct pvr_volcanic_sub_cmd {
 
    /* Pre-pass compute sub-command for compute-lowered GS draws in this pass. */
    struct pvr_volcanic_sub_cmd *gs_pre_compute_sub_cmd;
+   struct util_dynarray gs_compact_ops;
+   bool gs_prev_may_alias_mem;
 
    /* Cold scratch arrays kept at the end so alloc_sub_cmd() only zeroes the
     * prefix below. Every array here is guarded by its length or valid flag.
@@ -1983,6 +1985,19 @@ struct pvr_volcanic_gs_counts {
    uint32_t vertices[PVR_VOLCANIC_XFB_MAX_STREAMS];
 };
 
+struct pvr_volcanic_gs_compact_params {
+   uint64_t counts_va;
+   uint64_t offsets_va;
+   uint64_t ibo_va;
+   uint64_t draw_cmd_va;
+   uint32_t slot_count;
+   uint32_t capacity;
+   uint32_t width;
+   uint32_t ibo_cap_verts;
+   uint32_t ibo_size_bytes;
+   uint32_t pad[3];
+};
+
 /* The compute job owns disjoint slots in logical invocation order. Once
  * it completes the dense prefix never extends into an unread slot.
  */
@@ -2202,6 +2217,11 @@ VkResult pvr_volcanic_build_gs_shaders(
    void *mem_ctx,
    nir_shader **post_gs_vs_out,
    pco_data *post_gs_vs_data_out);
+
+VkResult pvr_volcanic_get_gs_compact_pipelines(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline **prefix_out,
+   struct pvr_volcanic_pipeline **idx_fill_out);
 
 VkResult pvr_volcanic_get_tess_gen_pipeline(
    struct pvr_device *device,
