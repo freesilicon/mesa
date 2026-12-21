@@ -175,6 +175,14 @@ main(void)
    PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_BARRIER);
    PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_ORDER);
    PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_OTHER);
+   PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_ARGS);
+   PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_COMP_GS);
+   PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_COMP_GS);
+   PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_COMP_TESS);
+   PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_COMP_TESS);
+   PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_COMP_TESS);
+   PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_TAIL);
+   PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_ERR);
    PVR_DIAG_IND_RSN_ADD((enum pvr_diag_ind_reason)99);
 
    /* Verify fence_wait_count == sum(wait_reason_count). */
@@ -216,7 +224,9 @@ main(void)
    CHECK(strstr(line, "\"ind_rsn\":{\"tess_ovf\":2,\"tess_other\":1,"
                       "\"gs\":2,\"xfb\":1,\"base\":1,\"barrier\":1,"
                       "\"order\":1,\"other\":1,"
-                      "\"max_tess_ovf_patches\":80,\"max_tess_ovf_lvl\":64}}") != NULL);
+                      "\"max_tess_ovf_patches\":80,\"max_tess_ovf_lvl\":64,"
+                      "\"w_args\":1,\"w_comp_gs\":2,\"w_comp_tess\":3,"
+                      "\"w_tail\":1,\"w_err\":1}}") != NULL);
    CHECK(strstr(line, "\"wait_ms\":{\"app\":1,\"xfer\":11,\"qry\":3,"
                       "\"ind\":13,\"tess\":4,\"ext\":6,\"int\":7}") != NULL);
 

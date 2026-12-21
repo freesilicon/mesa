@@ -49,7 +49,12 @@ enum pvr_diag_ind_reason {
    PVR_DIAG_IND_BARRIER = 5,
    PVR_DIAG_IND_ORDER = 6,
    PVR_DIAG_IND_OTHER = 7,
-   PVR_DIAG_IND_REASON_COUNT = 8,
+   PVR_DIAG_IND_W_ARGS = 8,
+   PVR_DIAG_IND_W_COMP_GS = 9,
+   PVR_DIAG_IND_W_COMP_TESS = 10,
+   PVR_DIAG_IND_W_TAIL = 11,
+   PVR_DIAG_IND_W_ERR = 12,
+   PVR_DIAG_IND_REASON_COUNT = 13,
 };
 
 struct pvr_diag_op_token {
