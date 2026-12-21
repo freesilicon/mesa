@@ -1223,6 +1223,10 @@ void pvr_volcanic_pack_tex_image_words(
    }
 
    pvr_csb_pack (&words_out[2], TEXSTATE_IMAGE_WORD2, w2) {
+      w2.csc_coeff_index = info->csc_coeff_index;
+      w2.plane2_addr_top = (uint32_t)((info->plane2_addr.addr >> 47) & 1U);
+      w2.plane2_addr_low =
+         PVR_DEV_ADDR(info->plane2_addr.addr & ((UINT64_C(1) << 45) - 1U));
       w2.num_mip_levels =
          pvr_volcanic_num_mip_levels_field(info->num_mip_levels);
       w2.fmt_flags = info->fmt_flags;
@@ -1233,7 +1237,7 @@ void pvr_volcanic_pack_tex_image_words(
    }
 
    words_out[3] = pvr_volcanic_pack_tex_image_word3(
-      info->fbc_mode, false, 0U, PVR_DEV_ADDR(0U));
+      info->fbc_mode, false, info->yuv_chroma_flags, info->plane3_addr);
 }
 
 void pvr_volcanic_pack_tex_stride_image_words(
@@ -1263,6 +1267,10 @@ void pvr_volcanic_pack_tex_stride_image_words(
    }
 
    pvr_csb_pack (&words_out[2], TEXSTATE_IMAGE_WORD2, w2) {
+      w2.csc_coeff_index = info->csc_coeff_index;
+      w2.plane2_addr_top = (uint32_t)((info->plane2_addr.addr >> 47) & 1U);
+      w2.plane2_addr_low =
+         PVR_DEV_ADDR(info->plane2_addr.addr & ((UINT64_C(1) << 45) - 1U));
       w2.num_mip_levels =
          pvr_volcanic_num_mip_levels_field(info->num_mip_levels);
       w2.fmt_flags = info->fmt_flags;
@@ -1273,7 +1281,7 @@ void pvr_volcanic_pack_tex_stride_image_words(
    }
 
    words_out[3] = pvr_volcanic_pack_tex_image_word3(
-      info->fbc_mode, false, 0U, PVR_DEV_ADDR(0U));
+      info->fbc_mode, false, info->yuv_chroma_flags, info->plane3_addr);
 }
 
 uint64_t pvr_volcanic_pack_tex_image_word3(uint32_t fbc_mode,

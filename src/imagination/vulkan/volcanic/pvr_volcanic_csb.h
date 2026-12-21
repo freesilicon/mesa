@@ -183,6 +183,10 @@ struct pvr_volcanic_tex_image_info {
    bool has_swizzle;
    uint8_t swiz[4];
    pvr_dev_addr_t texaddr;
+   uint32_t csc_coeff_index;
+   uint32_t yuv_chroma_flags;
+   pvr_dev_addr_t plane2_addr;
+   pvr_dev_addr_t plane3_addr;
 };
 
 struct pvr_volcanic_pbe_info {
