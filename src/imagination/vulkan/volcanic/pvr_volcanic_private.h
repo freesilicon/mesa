@@ -1387,6 +1387,45 @@ struct pvr_volcanic_cmd_draw_caches {
 
 #define PVR_VOLCANIC_MAX_DOUTD_BURSTS 32U
 
+#define PVR_VOLCANIC_EOT_USC_CACHE_SIZE 64U
+#define PVR_VOLCANIC_EOT_PDS_SLOT_BYTES 16U
+/* Key layout: header (4 words: rt_count, tile_buffer_regs, samples, flags) +
+ * per-RT (9 words: state_words[0..2], layer_stride lo/hi, packed
+ * in_tile_buffer/tile_buffer_idx/dwords, pout_offset, tile_buffer_addr lo/hi).
+ */
+#define PVR_VOLCANIC_EOT_USC_KEY_WORDS \
+   (4U + 9U * PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+#define PVR_VOLCANIC_EOT_USC_INLINE_DW 16U
+
+struct pvr_volcanic_eot_usc_cache_entry {
+   bool valid;
+   uint64_t hash;
+   uint32_t key_len;
+   uint32_t key_words[PVR_VOLCANIC_EOT_USC_KEY_WORDS];
+   struct pvr_suballoc_bo *usc_bo;
+   pvr_dev_addr_t usc_dev_addr;
+   uint32_t pds_data_offset;
+   uint32_t usc_dwords;
+   uint32_t usc_words_inline[PVR_VOLCANIC_EOT_USC_INLINE_DW];
+   uint32_t *usc_words_heap;
+};
+
+struct pvr_volcanic_eot_usc_cache {
+   struct pvr_volcanic_eot_usc_cache *next;
+   const struct pvr_device *device;
+   simple_mtx_t mtx;
+   struct pvr_bo *pds_slab;
+   struct pvr_volcanic_eot_usc_cache_entry
+      entries[PVR_VOLCANIC_EOT_USC_CACHE_SIZE];
+   uint32_t count;
+};
+
+void pvr_volcanic_eot_usc_cache_init(struct pvr_device *device);
+struct pvr_volcanic_eot_usc_cache *
+pvr_volcanic_eot_usc_cache_get(const struct pvr_device *device);
+void pvr_volcanic_eot_usc_cache_fini(struct pvr_device *device,
+                                     bool unquiesced);
+
 struct pvr_volcanic_eot_cache {
    uint32_t state_words[3];
    uint32_t usc_words[11]; /* Three LIMMs, WOP, EMITPIX and END. */
@@ -1430,6 +1469,7 @@ struct pvr_volcanic_cmd_buffer {
    uint32_t shared_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
    uint32_t gfx_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
    struct pvr_volcanic_eot_cache last_eot;
+   struct pvr_volcanic_eot_usc_cache *eot_cache;
    struct pvr_volcanic_dce_indexed_draw_data last_indexed_draw;
    pvr_dev_addr_t last_indexed_draw_addr;
    const struct pvr_volcanic_pipeline *last_recorded_gfx_pipeline;

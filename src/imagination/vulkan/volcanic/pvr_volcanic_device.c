@@ -699,6 +699,81 @@ pvr_volcanic_release_suballoc_bo(struct pvr_device *device,
    *sbo = NULL;
 }
 
+static simple_mtx_t g_eot_usc_cache_list_mtx = SIMPLE_MTX_INITIALIZER;
+static struct pvr_volcanic_eot_usc_cache *g_eot_usc_cache_list;
+
+void pvr_volcanic_eot_usc_cache_init(struct pvr_device *device)
+{
+   struct pvr_volcanic_eot_usc_cache *cache =
+      vk_zalloc(&device->vk.alloc, sizeof(*cache), 8U,
+                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!cache)
+      return;
+
+   cache->device = device;
+   simple_mtx_init(&cache->mtx, mtx_plain);
+
+   simple_mtx_lock(&g_eot_usc_cache_list_mtx);
+   cache->next = g_eot_usc_cache_list;
+   g_eot_usc_cache_list = cache;
+   simple_mtx_unlock(&g_eot_usc_cache_list_mtx);
+}
+
+struct pvr_volcanic_eot_usc_cache *
+pvr_volcanic_eot_usc_cache_get(const struct pvr_device *device)
+{
+   if (!device)
+      return NULL;
+
+   struct pvr_volcanic_eot_usc_cache *found = NULL;
+   simple_mtx_lock(&g_eot_usc_cache_list_mtx);
+   for (struct pvr_volcanic_eot_usc_cache *c = g_eot_usc_cache_list;
+        c; c = c->next) {
+      if (c->device == device) {
+         found = c;
+         break;
+      }
+   }
+   simple_mtx_unlock(&g_eot_usc_cache_list_mtx);
+   return found;
+}
+
+void pvr_volcanic_eot_usc_cache_fini(struct pvr_device *device,
+                                     bool unquiesced)
+{
+   if (!device)
+      return;
+
+   struct pvr_volcanic_eot_usc_cache *cache = NULL;
+   simple_mtx_lock(&g_eot_usc_cache_list_mtx);
+   struct pvr_volcanic_eot_usc_cache **link = &g_eot_usc_cache_list;
+   while (*link) {
+      if ((*link)->device == device) {
+         cache = *link;
+         *link = cache->next;
+         cache->next = NULL;
+         break;
+      }
+      link = &(*link)->next;
+   }
+   simple_mtx_unlock(&g_eot_usc_cache_list_mtx);
+
+   if (!cache)
+      return;
+
+   for (unsigned i = 0U; i < ARRAY_SIZE(cache->entries); i++) {
+      struct pvr_volcanic_eot_usc_cache_entry *e = &cache->entries[i];
+      pvr_volcanic_release_suballoc_bo(device, &e->usc_bo, unquiesced);
+      vk_free(&device->vk.alloc, e->usc_words_heap);
+      e->usc_words_heap = NULL;
+      e->valid = false;
+   }
+   pvr_volcanic_release_bo(device, &cache->pds_slab, unquiesced);
+   cache->count = 0U;
+   simple_mtx_destroy(&cache->mtx);
+   vk_free(&device->vk.alloc, cache);
+}
+
 static void pvr_volcanic_finish_null_pages(struct pvr_device *device,
                                            bool unquiesced)
 {
@@ -751,6 +826,7 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device,
       device->volcanic.bgnd_mrt_cache[i].valid = false;
    }
    device->volcanic.bgnd_mrt_cache_count = 0U;
+   pvr_volcanic_eot_usc_cache_fini(device, unquiesced);
 }
 
 static void pvr_volcanic_drain_deferred_bos(struct pvr_device *device,
@@ -1169,6 +1245,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->volcanic.usc_prog_cache_mtx, mtx_plain);
    simple_mtx_init(&device->volcanic.bgnd_load_cache_mtx, mtx_plain);
    simple_mtx_init(&device->volcanic.bgnd_mrt_cache_mtx, mtx_plain);
+   pvr_volcanic_eot_usc_cache_init(device);
    device->volcanic.internal_compute_ctx = NULL;
    simple_mtx_init(&device->compute_shmem_pool_mtx, mtx_plain);
    list_inithead(&device->compute_shmem_idle_slots);
