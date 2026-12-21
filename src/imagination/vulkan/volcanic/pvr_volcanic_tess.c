@@ -1462,9 +1462,17 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
 {
    pco_ctx *ctx = device->pdevice->pco_ctx;
    const uint32_t wg = PVR_VOLCANIC_TESS_WORKGROUP_SIZE;
-   const uint32_t v_sh_base = 0U;
-   const uint32_t i_sh_base = wg;
-   const uint32_t w_sh_base = wg * 2U;
+   const uint32_t items = 8U;
+   const uint32_t chunk_patches = wg * items;
+   /* Double-buffered (ping-pong) Hillis-Steele arrays: each scan step needs
+    * 1 barrier instead of 2, and consecutive chunks alternate buffers so no
+    * trailing loop barrier is required.
+    *   buf0: v[0..wg), i[wg..2*wg)
+    *   buf1: v[2*wg..3*wg), i[3*wg..4*wg)
+    *   wrap: w[4*wg..5*wg)
+    */
+   const uint32_t buf_stride = wg * 2U;
+   const uint32_t w_sh_base = wg * 4U;
 
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   pco_ctx_nir_options(ctx),
@@ -1477,7 +1485,7 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
    b.shader->info.shared_size = 0U;
 
    const struct glsl_type *sh_arr_t =
-      glsl_array_type(glsl_uint_type(), wg * 3U, 4U);
+      glsl_array_type(glsl_uint_type(), wg * 5U, 4U);
    nir_variable *sh_var =
       nir_variable_create(b.shader, nir_var_mem_shared, sh_arr_t, "tess_pfx_sh");
 
@@ -1502,13 +1510,17 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
    nir_variable *cur_v_var = nir_local_variable_create(b.impl, glsl_uint_type(), "cur_v");
    nir_variable *cur_i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "cur_i");
    nir_variable *wrap_var = nir_local_variable_create(b.impl, glsl_uint_type(), "wrap");
+   nir_variable *buf_var = nir_local_variable_create(b.impl, glsl_uint_type(), "buf");
    nir_store_var(&b, base_var, zero, 1);
    nir_store_var(&b, cur_v_var, zero, 1);
    nir_store_var(&b, cur_i_var, zero, 1);
    nir_store_var(&b, wrap_var, zero, 1);
+   nir_store_var(&b, buf_var, zero, 1);
 
    /* Deterministic submission-order exclusive prefix sum in uniform chunks of
-    * 64 patches. All workgroup barriers execute in uniform control flow.
+    * (wg * items) patches. Keeping wg=64 stays single-slot on 128-lane
+    * Volcanic hardware (zero CTRL.WGBARRIER); all barriers execute in uniform
+    * control flow.
     */
    nir_push_loop(&b);
    {
@@ -1517,45 +1529,84 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
       nir_jump(&b, nir_jump_break);
       nir_pop_if(&b, NULL);
 
-      nir_def *p = nir_iadd(&b, base, lid);
-      nir_def *in_range = nir_ult(&b, p, patch_count);
-      nir_def *pdesc_addr = pvr_gs_addr_add(
+      nir_def *p_base = nir_iadd(&b, base, nir_imul_imm(&b, lid, items));
+      nir_def *pdesc_base = pvr_gs_addr_add(
          &b, patch_desc_va,
-         nir_imul_imm(&b, p, (uint32_t)sizeof(struct pvr_volcanic_tess_patch_desc)));
+         nir_imul_imm(&b, p_base, (uint32_t)sizeof(struct pvr_volcanic_tess_patch_desc)));
 
-      nir_variable *num_pts_var = nir_local_variable_create(b.impl, glsl_uint_type(), "npts");
-      nir_variable *num_idx_var = nir_local_variable_create(b.impl, glsl_uint_type(), "nidx");
-      nir_store_var(&b, num_pts_var, zero, 1);
-      nir_store_var(&b, num_idx_var, zero, 1);
+      nir_variable *pv_vars[8] = { NULL };
+      nir_variable *pi_vars[8] = { NULL };
+      nir_def *lane_v = zero;
+      nir_def *lane_i = zero;
 
-      nir_push_if(&b, in_range);
-      {
-         nir_def *counts2 = nir_load_global_2x32(
-            &b, 2, 32,
-            pvr_gs_addr_add_imm(&b, pdesc_addr,
-                                (uint32_t)offsetof(struct pvr_volcanic_tess_patch_desc, vtx_count)),
-            .access = ACCESS_COHERENT, .align_mul = 8);
-         nir_def *npts = nir_channel(&b, counts2, 0);
-         nir_def *nidx = nir_channel(&b, counts2, 1);
-         nir_store_var(&b, num_pts_var, npts, 1);
-         nir_store_var(&b, num_idx_var, nir_bcsel(&b, nir_ugt_imm(&b, npts, 0U), nidx, zero), 1);
+      /* Load consecutive patches per lane and compute saturating lane totals. */
+      for (uint32_t j = 0U; j < items; j++) {
+         pv_vars[j] = nir_local_variable_create(b.impl, glsl_uint_type(), "npts");
+         pi_vars[j] = nir_local_variable_create(b.impl, glsl_uint_type(), "nidx");
+         nir_store_var(&b, pv_vars[j], zero, 1);
+         nir_store_var(&b, pi_vars[j], zero, 1);
+
+         nir_def *p = nir_iadd_imm(&b, p_base, j);
+         nir_def *pdesc_addr = pvr_gs_addr_add_imm(
+            &b, pdesc_base,
+            j * (uint32_t)sizeof(struct pvr_volcanic_tess_patch_desc));
+         nir_push_if(&b, nir_ult(&b, p, patch_count));
+         {
+            nir_def *counts2 = nir_load_global_2x32(
+               &b, 2, 32,
+               pvr_gs_addr_add_imm(&b, pdesc_addr,
+                                   (uint32_t)offsetof(struct pvr_volcanic_tess_patch_desc, vtx_count)),
+               .access = ACCESS_COHERENT, .align_mul = 8);
+            nir_def *npts = nir_channel(&b, counts2, 0);
+            nir_def *nidx = nir_channel(&b, counts2, 1);
+            nir_store_var(&b, pv_vars[j], npts, 1);
+            nir_store_var(&b, pi_vars[j], nir_bcsel(&b, nir_ugt_imm(&b, npts, 0U), nidx, zero), 1);
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_def *pj_v = nir_load_var(&b, pv_vars[j]);
+         nir_def *pj_i = nir_load_var(&b, pi_vars[j]);
+         if (j == 0U) {
+            lane_v = pj_v;
+            lane_i = pj_i;
+         } else {
+            nir_def *sv = nir_iadd(&b, lane_v, pj_v);
+            nir_def *wv = nir_ult(&b, sv, lane_v);
+            nir_def *si = nir_iadd(&b, lane_i, pj_i);
+            nir_def *wi = nir_ult(&b, si, lane_i);
+            nir_store_var(&b, wrap_var,
+                          nir_ior(&b, nir_load_var(&b, wrap_var),
+                                  nir_b2i32(&b, nir_ior(&b, wv, wi))),
+                          1);
+            lane_v = nir_bcsel(&b, wv, umax, sv);
+            lane_i = nir_bcsel(&b, wi, umax, si);
+         }
       }
-      nir_pop_if(&b, NULL);
 
-      nir_def *pv = nir_load_var(&b, num_pts_var);
-      nir_def *pi = nir_load_var(&b, num_idx_var);
-      pvr_tess_store_dw(&b, sh_var, NULL, nir_iadd_imm(&b, lid, v_sh_base), pv);
-      pvr_tess_store_dw(&b, sh_var, NULL, nir_iadd_imm(&b, lid, i_sh_base), pi);
+      nir_def *buf = nir_load_var(&b, buf_var);
+      nir_def *init_off = nir_bcsel(&b, nir_ine_imm(&b, buf, 0U),
+                                    nir_imm_int(&b, buf_stride), zero);
+      nir_def *alt_off = nir_bcsel(&b, nir_ine_imm(&b, buf, 0U),
+                                   zero, nir_imm_int(&b, buf_stride));
+
+      pvr_tess_store_dw(&b, sh_var, NULL, nir_iadd(&b, init_off, lid), lane_v);
+      pvr_tess_store_dw(&b, sh_var, NULL, nir_iadd(&b, nir_iadd_imm(&b, init_off, wg), lid), lane_i);
       nir_barrier(&b,
                   .execution_scope = SCOPE_WORKGROUP,
                   .memory_scope = SCOPE_WORKGROUP,
                   .memory_semantics = NIR_MEMORY_ACQ_REL,
                   .memory_modes = nir_var_mem_shared);
 
-      /* Saturating Hillis-Steele inclusive scan across the 64-lane chunk. */
-      for (uint32_t step = 1U; step < wg; step <<= 1U) {
-         nir_def *cv = pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd_imm(&b, lid, v_sh_base));
-         nir_def *ci = pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd_imm(&b, lid, i_sh_base));
+      /* Ping-pong saturating Hillis-Steele inclusive scan across the 64 lanes. */
+      uint32_t s = 0U;
+      for (uint32_t step = 1U; step < wg; step <<= 1U, s++) {
+         nir_def *src_v_base = (s & 1U) ? alt_off : init_off;
+         nir_def *dst_v_base = (s & 1U) ? init_off : alt_off;
+         nir_def *src_i_base = nir_iadd_imm(&b, src_v_base, wg);
+         nir_def *dst_i_base = nir_iadd_imm(&b, dst_v_base, wg);
+
+         nir_def *cv = pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd(&b, src_v_base, lid));
+         nir_def *ci = pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd(&b, src_i_base, lid));
          nir_variable *av_var = nir_local_variable_create(b.impl, glsl_uint_type(), "av");
          nir_variable *ai_var = nir_local_variable_create(b.impl, glsl_uint_type(), "ai");
          nir_store_var(&b, av_var, zero, 1);
@@ -1565,16 +1616,11 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
          {
             nir_def *src = nir_iadd_imm(&b, lid, 0U - step);
             nir_store_var(&b, av_var,
-                          pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd_imm(&b, src, v_sh_base)), 1);
+                          pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd(&b, src_v_base, src)), 1);
             nir_store_var(&b, ai_var,
-                          pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd_imm(&b, src, i_sh_base)), 1);
+                          pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd(&b, src_i_base, src)), 1);
          }
          nir_pop_if(&b, NULL);
-         nir_barrier(&b,
-                     .execution_scope = SCOPE_WORKGROUP,
-                     .memory_scope = SCOPE_WORKGROUP,
-                     .memory_semantics = NIR_MEMORY_ACQ_REL,
-                     .memory_modes = nir_var_mem_shared);
 
          nir_def *av = nir_load_var(&b, av_var);
          nir_def *ai = nir_load_var(&b, ai_var);
@@ -1586,9 +1632,9 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
                        nir_ior(&b, nir_load_var(&b, wrap_var),
                                nir_b2i32(&b, nir_ior(&b, wv, wi))),
                        1);
-         pvr_tess_store_dw(&b, sh_var, NULL, nir_iadd_imm(&b, lid, v_sh_base),
+         pvr_tess_store_dw(&b, sh_var, NULL, nir_iadd(&b, dst_v_base, lid),
                            nir_bcsel(&b, wv, umax, sv));
-         pvr_tess_store_dw(&b, sh_var, NULL, nir_iadd_imm(&b, lid, i_sh_base),
+         pvr_tess_store_dw(&b, sh_var, NULL, nir_iadd(&b, dst_i_base, lid),
                            nir_bcsel(&b, wi, umax, si));
          nir_barrier(&b,
                      .execution_scope = SCOPE_WORKGROUP,
@@ -1597,10 +1643,11 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
                      .memory_modes = nir_var_mem_shared);
       }
 
+      /* log2(64) == 6 steps (even), so the final scan resides in init_off. */
+      nir_def *fin_v_base = init_off;
+      nir_def *fin_i_base = nir_iadd_imm(&b, init_off, wg);
       nir_def *cur_v = nir_load_var(&b, cur_v_var);
       nir_def *cur_i = nir_load_var(&b, cur_i_var);
-      nir_def *has_pts = nir_ugt_imm(&b, pv, 0U);
-      nir_def *has_idx = nir_iand(&b, has_pts, nir_ugt_imm(&b, pi, 0U));
 
       nir_variable *ex_v_var = nir_local_variable_create(b.impl, glsl_uint_type(), "exv");
       nir_variable *ex_i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "exi");
@@ -1610,33 +1657,60 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
       {
          nir_def *prev = nir_iadd_imm(&b, lid, 0U - 1U);
          nir_store_var(&b, ex_v_var,
-                       pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd_imm(&b, prev, v_sh_base)), 1);
+                       pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd(&b, fin_v_base, prev)), 1);
          nir_store_var(&b, ex_i_var,
-                       pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd_imm(&b, prev, i_sh_base)), 1);
+                       pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd(&b, fin_i_base, prev)), 1);
       }
       nir_pop_if(&b, NULL);
 
-      nir_push_if(&b, in_range);
-      {
-         nir_def *ex_v = nir_load_var(&b, ex_v_var);
-         nir_def *ex_i = nir_load_var(&b, ex_i_var);
-         nir_def *vb_sum = nir_iadd(&b, cur_v, ex_v);
-         nir_def *ib_sum = nir_iadd(&b, cur_i, ex_i);
-         nir_def *w_vb = nir_iand(&b, has_pts, nir_ult(&b, vb_sum, cur_v));
-         nir_def *w_ib = nir_iand(&b, has_idx, nir_ult(&b, ib_sum, cur_i));
-         nir_store_var(&b, wrap_var,
-                       nir_ior(&b, nir_load_var(&b, wrap_var),
-                               nir_b2i32(&b, nir_ior(&b, w_vb, w_ib))),
-                       1);
-         nir_def *vb_out = nir_bcsel(&b, has_pts, vb_sum, zero);
-         nir_def *ib_out = nir_bcsel(&b, has_idx, ib_sum, zero);
-         nir_store_global_2x32(&b, nir_vec2(&b, vb_out, ib_out), pdesc_addr,
-                               .write_mask = 0x3, .access = ACCESS_COHERENT, .align_mul = 8);
-      }
-      nir_pop_if(&b, NULL);
+      nir_def *ex_v = nir_load_var(&b, ex_v_var);
+      nir_def *ex_i = nir_load_var(&b, ex_i_var);
+      nir_def *off_v = nir_iadd(&b, cur_v, ex_v);
+      nir_def *w_off_v = nir_ult(&b, off_v, cur_v);
+      off_v = nir_bcsel(&b, w_off_v, umax, off_v);
+      nir_def *off_i = nir_iadd(&b, cur_i, ex_i);
+      nir_def *w_off_i = nir_ult(&b, off_i, cur_i);
+      off_i = nir_bcsel(&b, w_off_i, umax, off_i);
 
-      nir_def *cv_tot = pvr_tess_load_dw(&b, sh_var, NULL, nir_imm_int(&b, v_sh_base + wg - 1U));
-      nir_def *ci_tot = pvr_tess_load_dw(&b, sh_var, NULL, nir_imm_int(&b, i_sh_base + wg - 1U));
+      for (uint32_t j = 0U; j < items; j++) {
+         nir_def *p = nir_iadd_imm(&b, p_base, j);
+         nir_def *pv = nir_load_var(&b, pv_vars[j]);
+         nir_def *pi = nir_load_var(&b, pi_vars[j]);
+         nir_def *has_pts = nir_ugt_imm(&b, pv, 0U);
+         nir_def *has_idx = nir_iand(&b, has_pts, nir_ugt_imm(&b, pi, 0U));
+         nir_def *pdesc_addr = pvr_gs_addr_add_imm(
+            &b, pdesc_base,
+            j * (uint32_t)sizeof(struct pvr_volcanic_tess_patch_desc));
+
+         nir_push_if(&b, nir_ult(&b, p, patch_count));
+         {
+            nir_def *w_vb = nir_iand(&b, has_pts, w_off_v);
+            nir_def *w_ib = nir_iand(&b, has_idx, w_off_i);
+            nir_store_var(&b, wrap_var,
+                          nir_ior(&b, nir_load_var(&b, wrap_var),
+                                  nir_b2i32(&b, nir_ior(&b, w_vb, w_ib))),
+                          1);
+            nir_def *vb_out = nir_bcsel(&b, has_pts, off_v, zero);
+            nir_def *ib_out = nir_bcsel(&b, has_idx, off_i, zero);
+            nir_store_global_2x32(&b, nir_vec2(&b, vb_out, ib_out), pdesc_addr,
+                                  .write_mask = 0x3, .access = ACCESS_COHERENT, .align_mul = 8);
+         }
+         nir_pop_if(&b, NULL);
+
+         if (j + 1U < items) {
+            nir_def *nv_j = nir_iadd(&b, off_v, pv);
+            nir_def *wv_j = nir_ult(&b, nv_j, off_v);
+            w_off_v = nir_ior(&b, w_off_v, wv_j);
+            off_v = nir_bcsel(&b, wv_j, umax, nv_j);
+            nir_def *ni_j = nir_iadd(&b, off_i, pi);
+            nir_def *wi_j = nir_ult(&b, ni_j, off_i);
+            w_off_i = nir_ior(&b, w_off_i, wi_j);
+            off_i = nir_bcsel(&b, wi_j, umax, ni_j);
+         }
+      }
+
+      nir_def *cv_tot = pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd_imm(&b, fin_v_base, wg - 1U));
+      nir_def *ci_tot = pvr_tess_load_dw(&b, sh_var, NULL, nir_iadd_imm(&b, fin_i_base, wg - 1U));
       nir_def *nv = nir_iadd(&b, cur_v, cv_tot);
       nir_def *wnv = nir_ult(&b, nv, cur_v);
       nir_def *ni = nir_iadd(&b, cur_i, ci_tot);
@@ -1647,13 +1721,8 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
                     1);
       nir_store_var(&b, cur_v_var, nir_bcsel(&b, wnv, umax, nv), 1);
       nir_store_var(&b, cur_i_var, nir_bcsel(&b, wni, umax, ni), 1);
-      nir_store_var(&b, base_var, nir_iadd_imm(&b, base, wg), 1);
-
-      nir_barrier(&b,
-                  .execution_scope = SCOPE_WORKGROUP,
-                  .memory_scope = SCOPE_WORKGROUP,
-                  .memory_semantics = NIR_MEMORY_ACQ_REL,
-                  .memory_modes = nir_var_mem_shared);
+      nir_store_var(&b, base_var, nir_iadd_imm(&b, base, chunk_patches), 1);
+      nir_store_var(&b, buf_var, nir_ixor(&b, buf, nir_imm_int(&b, 1U)), 1);
    }
    nir_pop_loop(&b, NULL);
 
