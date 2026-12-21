@@ -13890,7 +13890,8 @@ pvr_volcanic_emit_tess_chunk_draw(
 
 static VkResult
 pvr_volcanic_run_work_compute_sub(struct pvr_volcanic_cmd_buffer *work,
-                                  struct pvr_volcanic_sub_cmd *comp_sub)
+                                  struct pvr_volcanic_sub_cmd *comp_sub,
+                                  enum pvr_diag_ind_reason wait_rsn)
 {
    VkResult res = work->status;
    if (res == VK_SUCCESS)
@@ -13901,6 +13902,7 @@ pvr_volcanic_run_work_compute_sub(struct pvr_volcanic_cmd_buffer *work,
       if (res == VK_SUCCESS && non_empty) {
          work->expand_accepted = true;
          PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
+         PVR_DIAG_IND_RSN_ADD(wait_rsn);
          res = pvr_volcanic_wait_queue_sync_complete(work->expand_queue);
       }
    }
@@ -14031,7 +14033,8 @@ pvr_volcanic_gs_batch_flush(struct pvr_volcanic_cmd_buffer *work,
    }
 
    /* Pass 1: submit and wait once for all batched GS CDM dispatches. */
-   VkResult res = pvr_volcanic_run_work_compute_sub(work, &batch->comp);
+   VkResult res = pvr_volcanic_run_work_compute_sub(work, &batch->comp,
+                                                    PVR_DIAG_IND_W_COMP_GS);
    batch->comp_initialized = false;
    if (res != VK_SUCCESS) {
       util_dynarray_fini(&batch->entries);
@@ -14230,7 +14233,8 @@ pvr_volcanic_run_gs(struct pvr_volcanic_cmd_buffer *work,
          work, &comp, pipe->graphics.gs_cs_pipeline,
          DIV_ROUND_UP(params->slot_count, PVR_VOLCANIC_GS_WORKGROUP_SIZE),
          1, 1, true, addr.addr);
-      res = pvr_volcanic_run_work_compute_sub(work, &comp);
+      res = pvr_volcanic_run_work_compute_sub(work, &comp,
+                                              PVR_DIAG_IND_W_COMP_GS);
       if (res != VK_SUCCESS)
          return res;
 
@@ -14573,8 +14577,6 @@ pvr_volcanic_expand_tess_draw(
          comp = pvr_volcanic_ensure_gs_pre_compute_sub_cmd(work, work->current_sub_cmd);
          if (!comp)
             return work->status;
-         if (!pvr_csb_is_empty(&comp->control_stream))
-            pvr_volcanic_emit_cdm_fence(work, comp);
       } else {
          pvr_volcanic_init_work_compute_sub(work, comp);
       }
@@ -14593,7 +14595,9 @@ pvr_volcanic_expand_tess_draw(
                                             tes_group_x, 1U, 1U,
                                             true, c_params_addr.addr);
       }
-      res = batch ? work->status : pvr_volcanic_run_work_compute_sub(work, comp);
+      res = batch ? work->status
+                  : pvr_volcanic_run_work_compute_sub(work, comp,
+                                                      PVR_DIAG_IND_W_COMP_TESS);
       if (res != VK_SUCCESS)
          return res;
 
@@ -14794,7 +14798,8 @@ static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
             encoded++;
          }
          if (t_res == VK_SUCCESS && encoded > 0U && work->status == VK_SUCCESS) {
-            t_res = pvr_volcanic_run_work_compute_sub(work, &comp_sub);
+            t_res = pvr_volcanic_run_work_compute_sub(work, &comp_sub,
+                                                      PVR_DIAG_IND_W_COMP_TESS);
          } else {
             pvr_csb_finish(&comp_sub.control_stream);
             util_dynarray_fini(&comp_sub.shmem_patches);

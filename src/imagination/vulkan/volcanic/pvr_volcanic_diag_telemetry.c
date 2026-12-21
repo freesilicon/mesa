@@ -9,7 +9,7 @@
  *   1. Android system property "debug.freepvr.telemetry" == "1" (primary)
  *   2. Environment variable "FREEPVR_DIAG_TELEMETRY" == "1" (fallback)
  *
- * Emits compact (<= 1.5 KB) schema v1 single-line JSON at ~1 Hz over Android
+ * Emits compact (<= 2 KB) schema v1 single-line JSON at ~1 Hz over Android
  * liblog under the "FreePVRStats" tag. Holds no driver locks and makes no
  * Vulkan calls from the reporter thread.
  */
@@ -43,7 +43,7 @@
 #define PVR_DIAG_SLOT_RESERVED  0xffU
 #define PVR_DIAG_INTERVAL_NS    1000000000ULL
 #define PVR_DIAG_SLOW_OP_MS     100ULL
-#define PVR_DIAG_LINE_MAX       1536
+#define PVR_DIAG_LINE_MAX       2048
 
 struct pvr_diag_inflight_slot {
    _Atomic uint8_t state;
@@ -329,7 +329,10 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       "\"ind_rsn\":{\"tess_ovf\":%" PRIu64 ",\"tess_other\":%" PRIu64
       ",\"gs\":%" PRIu64 ",\"xfb\":%" PRIu64 ",\"base\":%" PRIu64
       ",\"barrier\":%" PRIu64 ",\"order\":%" PRIu64 ",\"other\":%" PRIu64
-      ",\"max_tess_ovf_patches\":%" PRIu64 ",\"max_tess_ovf_lvl\":%" PRIu64 "}}",
+      ",\"max_tess_ovf_patches\":%" PRIu64 ",\"max_tess_ovf_lvl\":%" PRIu64
+      ",\"w_args\":%" PRIu64 ",\"w_comp_gs\":%" PRIu64
+      ",\"w_comp_tess\":%" PRIu64 ",\"w_tail\":%" PRIu64
+      ",\"w_err\":%" PRIu64 "}}",
       PVR_DIAG_SCHEMA_VERSION, seq, (int)getpid(), epoch, now_ns,
       compile_count, compile_ns,
       fence_wait_count, fence_wait_ns,
@@ -354,7 +357,10 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       ind_rsn[PVR_DIAG_IND_GS], ind_rsn[PVR_DIAG_IND_XFB],
       ind_rsn[PVR_DIAG_IND_BASE], ind_rsn[PVR_DIAG_IND_BARRIER],
       ind_rsn[PVR_DIAG_IND_ORDER], ind_rsn[PVR_DIAG_IND_OTHER],
-      max_tess_ovf_patches, max_tess_ovf_lvl);
+      max_tess_ovf_patches, max_tess_ovf_lvl,
+      ind_rsn[PVR_DIAG_IND_W_ARGS], ind_rsn[PVR_DIAG_IND_W_COMP_GS],
+      ind_rsn[PVR_DIAG_IND_W_COMP_TESS], ind_rsn[PVR_DIAG_IND_W_TAIL],
+      ind_rsn[PVR_DIAG_IND_W_ERR]);
 
    if (n <= 0 || n >= (int)line_size)
       return 0;

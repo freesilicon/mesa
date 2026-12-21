@@ -3364,6 +3364,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
    struct pvr_device *device = queue->device;
    if (wait_for_args) {
       PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
+      if (queue->volcanic_wait_sync)
+         PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_ARGS);
       VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
       if (result != VK_SUCCESS)
          return result;
@@ -3508,6 +3510,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                   waited = true;
                } else {
                   PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
+                  if (queue->volcanic_wait_sync)
+                     PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_TAIL);
                   result = pvr_volcanic_wait_queue_sync_complete(queue);
                   if (result == VK_SUCCESS) {
                      if (ext_wait_pending_out)
@@ -3522,6 +3526,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
             } else if (replay && !kicked) {
                /* Graphics submit failed after replay compute was accepted. */
                PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
+               if (queue->volcanic_wait_sync)
+                  PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_ERR);
                VkResult wait = pvr_volcanic_wait_queue_sync_complete(queue);
                waited = wait == VK_SUCCESS;
                if (waited) {
