@@ -76,6 +76,18 @@ pvr_volcanic_rt_dataset_is_idle(struct pvr_rt_dataset *rt_dataset)
             idle = false;
             break;
          }
+      } else if (rt_dataset->rt_datas[i].inflight_seq > 0ULL) {
+         const int poll_ret = pvr_volcanic_queue_seq_poll_ready(
+            rt_dataset->device,
+            rt_dataset->rt_datas[i].inflight_queue_idx,
+            rt_dataset->rt_datas[i].inflight_seq);
+         if (poll_ret > 0) {
+            rt_dataset->rt_datas[i].inflight_queue_idx = UINT32_MAX;
+            rt_dataset->rt_datas[i].inflight_seq = 0ULL;
+         } else {
+            idle = false;
+            break;
+         }
       }
    }
    mtx_unlock(&rt_dataset->volcanic_slot_mtx);

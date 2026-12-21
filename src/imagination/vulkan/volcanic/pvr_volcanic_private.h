@@ -1714,6 +1714,13 @@ VkResult pvr_volcanic_submit_compute_sub_cmd(
    struct pvr_queue *queue,
    struct pvr_volcanic_sub_cmd *sub_cmd);
 VkResult pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue);
+int pvr_volcanic_queue_seq_poll_ready(struct pvr_device *device,
+                                      uint32_t queue_idx,
+                                      uint64_t seq);
+void pvr_volcanic_queue_wait_seq_timeout(struct pvr_device *device,
+                                         uint32_t queue_idx,
+                                         uint64_t seq,
+                                         uint64_t timeout_ms);
 VkResult pvr_volcanic_write_xfb_counters(struct pvr_volcanic_cmd_buffer *work,
                                          bool *modified_out);
 void pvr_volcanic_cmd_buffer_reset_state(struct pvr_volcanic_cmd_buffer *cmd_buffer);

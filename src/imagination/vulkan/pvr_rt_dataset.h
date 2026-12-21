@@ -67,6 +67,8 @@ struct pvr_rt_dataset {
       pvr_dev_addr_t mlist_dev_addr;
       pvr_dev_addr_t rgn_headers_dev_addr;
       int inflight_sync_fd;
+      uint32_t inflight_queue_idx;
+      uint64_t inflight_seq;
       bool slot_busy;
       uint64_t slot_gen;
    } rt_datas[ROGUE_NUM_RTDATAS];
