@@ -2719,15 +2719,19 @@ void pvr_volcanic_emit_cdm_fence(
 }
 
 /* A visibility-base change, like a local read barrier, can split a render
- * before its final store. Preserve even attachments with DONT_CARE stores.
+ * before its final store. Preserve written attachments even when their final
+ * storeOp is DONT_CARE, without forcing stores or external-write marks on
+ * untouched DONT_CARE attachments.
  */
 static void store_render_view(struct pvr_volcanic_cmd_buffer *cmd,
                               struct pvr_volcanic_sub_cmd *sub)
 {
    bool pbe_dirty = false;
+   const bool has_draws = sub->draw_count != 0U || sub->indirect_draws.size != 0U;
 
    for (uint32_t i = 0; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
-      if (cmd->color_views[i] && !(sub->color_store_mask & BITFIELD_BIT(i))) {
+      if (cmd->color_views[i] && !(sub->color_store_mask & BITFIELD_BIT(i)) &&
+          (has_draws || (sub->color_clear_mask & BITFIELD_BIT(i)))) {
          sub->color_store_mask |= BITFIELD_BIT(i);
          pvr_volcanic_sub_cmd_mark_external_write(sub, cmd->color_views[i]);
          pbe_dirty = true;
@@ -2738,10 +2742,22 @@ static void store_render_view(struct pvr_volcanic_cmd_buffer *cmd,
                                              cmd->color_views, sub->fb_width,
                                              sub->fb_height);
    }
-   if (cmd->ds_view && ((sub->has_depth_buffer && !sub->depth_store) ||
-                        (sub->has_stencil_buffer && !sub->stencil_store))) {
-      sub->depth_store = sub->has_depth_buffer;
-      sub->stencil_store = sub->has_stencil_buffer;
+   const bool maybe_indirect = sub->indirect_draws.size != 0U;
+   const bool need_depth_store =
+      sub->has_depth_buffer && !sub->depth_store &&
+      (sub->depth_clear || sub->any_draw_writes_depth || maybe_indirect);
+   const bool need_stencil_store =
+      sub->has_stencil_buffer && !sub->stencil_store &&
+      (sub->stencil_clear || sub->any_draw_writes_stencil || maybe_indirect);
+   if (cmd->ds_view && (need_depth_store || need_stencil_store)) {
+      if (need_depth_store) {
+         sub->depth_store = true;
+         sub->depth_dont_care = false;
+      }
+      if (need_stencil_store) {
+         sub->stencil_store = true;
+         sub->stencil_dont_care = false;
+      }
       pvr_volcanic_sub_cmd_mark_external_write(sub, cmd->ds_view);
       pvr_volcanic_setup_sub_cmd_zls(sub, cmd->ds_view);
    }
@@ -2821,19 +2837,60 @@ view_overlaps_image_barrier(const struct pvr_image_view *view,
 }
 
 static bool
-cmd_image_barrier_hits_active_attachment(
-   const struct pvr_volcanic_cmd_buffer *cmd,
-   const VkImageMemoryBarrier2 *b)
+ds_layout_is_read_only(VkImageLayout layout, VkImageAspectFlags aspects)
 {
-   VK_FROM_HANDLE(pvr_image, img, b->image);
-   if (!img)
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+      return true;
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+      return !(aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
+   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+      return !(aspects & VK_IMAGE_ASPECT_DEPTH_BIT);
+   default:
       return false;
-   for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
-      if (view_overlaps_image_barrier(cmd->color_views[i], img,
-                                      &b->subresourceRange))
+   }
+}
+
+static bool
+ds_layout_is_compatible(VkImageLayout layout, VkImageAspectFlags aspects)
+{
+   if (ds_layout_is_read_only(layout, aspects))
+      return true;
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_GENERAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+ds_barrier_aspects_written(const struct pvr_volcanic_cmd_buffer *cmd,
+                           VkImageAspectFlags aspects)
+{
+   const bool check_depth = (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0U;
+   const bool check_stencil = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0U;
+
+   for (const struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd; sub;
+        sub = sub->next_view) {
+      if (sub->indirect_draws.size != 0U)
+         return true;
+      if (check_depth && (sub->depth_clear || sub->any_draw_writes_depth))
+         return true;
+      if (check_stencil && (sub->stencil_clear || sub->any_draw_writes_stencil))
          return true;
    }
-   return view_overlaps_image_barrier(cmd->ds_view, img, &b->subresourceRange);
+   return false;
 }
 
 #define PVR_VOLCANIC_ATT_SRC_STAGES \
@@ -2951,9 +3008,40 @@ dynamic_barrier_needs_split(const struct pvr_volcanic_cmd_buffer *cmd,
 
    for (uint32_t i = 0U; i < info->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      if (cmd_image_barrier_hits_active_attachment(cmd, b)) {
-         if (b->oldLayout != b->newLayout)
+      VK_FROM_HANDLE(pvr_image, img, b->image);
+      bool hits_color = false;
+      bool hits_ds = false;
+      bool ds_exact = false;
+      if (img) {
+         for (uint32_t c = 0U; c < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; c++) {
+            if (view_overlaps_image_barrier(cmd->color_views[c], img,
+                                            &b->subresourceRange)) {
+               hits_color = true;
+               break;
+            }
+         }
+         if (view_overlaps_image_barrier(cmd->ds_view, img,
+                                         &b->subresourceRange)) {
+            hits_ds = true;
+            ds_exact = pvr_image_view_get_image(cmd->ds_view) == img;
+         }
+      }
+      if (hits_color || hits_ds) {
+         const VkImageAspectFlags ds_aspects =
+            hits_ds ? (b->subresourceRange.aspectMask & cmd->ds_view->vk.aspects)
+                    : 0U;
+         const bool ds_only_unwritten =
+            !hits_color && hits_ds && ds_exact &&
+            !ds_barrier_aspects_written(cmd, ds_aspects) &&
+            !(b->srcAccessMask & PVR_VOLCANIC_SHADER_WRITE_ACCESS) &&
+            !(b->dstAccessMask & PVR_VOLCANIC_STORAGE_OR_MEMORY_WRITE_ACCESS);
+         if (b->oldLayout != b->newLayout) {
+            if (ds_only_unwritten &&
+                ds_layout_is_compatible(b->oldLayout, ds_aspects) &&
+                ds_layout_is_read_only(b->newLayout, ds_aspects))
+               continue;
             return true;
+         }
          if (b->srcStageMask != VK_PIPELINE_STAGE_2_NONE &&
              b->srcStageMask != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT &&
              b->dstStageMask != VK_PIPELINE_STAGE_2_NONE &&
@@ -2961,8 +3049,11 @@ dynamic_barrier_needs_split(const struct pvr_volcanic_cmd_buffer *cmd,
              (b->srcAccessMask & (PVR_VOLCANIC_ATT_WRITE_ACCESS |
                                   PVR_VOLCANIC_SHADER_WRITE_ACCESS)) &&
              (b->dstAccessMask & (PVR_VOLCANIC_NON_ATT_READ_ACCESS |
-                                  PVR_VOLCANIC_STORAGE_OR_MEMORY_WRITE_ACCESS)))
+                                  PVR_VOLCANIC_STORAGE_OR_MEMORY_WRITE_ACCESS))) {
+            if (ds_only_unwritten)
+               continue;
             return true;
+         }
          continue;
       }
       if (stage_access_needs_render_split(b->srcStageMask, b->srcAccessMask,
@@ -12291,7 +12382,8 @@ static void resume_render_view(struct pvr_volcanic_cmd_buffer *cmd,
    sub->usc_pixel_output_ctrl = prev->usc_pixel_output_ctrl;
    sub->color_load_mask = 0U;
    for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
-      if (cmd->color_views[i])
+      if (cmd->color_views[i] &&
+          ((prev->color_load_mask | prev->color_store_mask) & BITFIELD_BIT(i)))
          sub->color_load_mask |= BITFIELD_BIT(i);
    }
    sub->color_store_mask =
@@ -12303,10 +12395,12 @@ static void resume_render_view(struct pvr_volcanic_cmd_buffer *cmd,
       prev->depth_load || (prev->has_depth_buffer && prev->depth_store);
    sub->depth_store =
       cmd->in_dynamic_rendering ? cmd->dyn_depth_store : prev->depth_store;
+   sub->depth_dont_care = prev->depth_dont_care && !sub->depth_load;
    sub->stencil_load =
       prev->stencil_load || (prev->has_stencil_buffer && prev->stencil_store);
    sub->stencil_store =
       cmd->in_dynamic_rendering ? cmd->dyn_stencil_store : prev->stencil_store;
+   sub->stencil_dont_care = prev->stencil_dont_care && !sub->stencil_load;
    if (cmd->ds_view) {
       pvr_volcanic_setup_sub_cmd_zls(sub, cmd->ds_view);
    } else {
