@@ -22257,6 +22257,181 @@ run_rt_slot_seq_tracking_child(void)
       assert(g_rt_seq_spy.render_submit_frag_sig_null == 0U);
       img_bo->is_exported = false;
 
+      /* 4. Cross-CB interior elision across 10 separate command buffers in one
+       * vkQueueSubmit, plus cross-CB slot-wrap, geom_wait_frag_pending, and
+       * external-write boundaries.
+       */
+      VkCommandBuffer xcb[10];
+      assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = cp,
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 10U,
+      }, xcb) == VK_SUCCESS);
+      for (uint32_t i = 0U; i < 10U; i++) {
+         assert(p_vkBeginCommandBuffer(xcb[i], &bi) == VK_SUCCESS);
+         const VkRenderingAttachmentInfo att_x = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = views[i],
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo ri_x = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { { 0, 0 }, { 16U + i * 4U, 16U } },
+            .layerCount = 1U,
+            .colorAttachmentCount = 1U,
+            .pColorAttachments = &att_x,
+         };
+         p_vkCmdBeginRendering(xcb[i], &ri_x);
+         p_vkCmdEndRendering(xcb[i]);
+         assert(p_vkEndCommandBuffer(xcb[i]) == VK_SUCCESS);
+      }
+
+      /* 4a. Distinct-RT 10-CB batch starting with wait_sync_seq == submit_seq:
+       * kicks 0..6 elide signal, kick 7 hits checkpoint stride 8, kick 8 elides,
+       * and kick 9 is the final submit kick (forced fence).
+       */
+      g_rt_seq_spy.force_timeout = true;
+      pvr_q0->volcanic_wait_sync_is_frag_only = true;
+      assert(pvr_q0->volcanic_wait_sync_seq == pvr_q0->volcanic_submit_seq);
+      g_rt_seq_spy.render_submit_count = 0U;
+      g_rt_seq_spy.render_submit_frag_wait_null = 0U;
+      g_rt_seq_spy.render_submit_frag_sig_null = 0U;
+      g_rt_seq_spy.render_submit_frag_wait_null_mask = 0U;
+      g_rt_seq_spy.render_submit_frag_sig_null_mask = 0U;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 10U,
+         .pCommandBuffers = xcb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_rt_seq_spy.render_submit_count == 10U);
+      assert(g_rt_seq_spy.render_submit_frag_wait_null_mask == 0x3ffU);
+      assert(g_rt_seq_spy.render_submit_frag_sig_null == 8U);
+      assert(g_rt_seq_spy.render_submit_frag_sig_null_mask == 0x17fU);
+      assert(pvr_q0->volcanic_wait_sync != NULL);
+      assert(pvr_q0->volcanic_wait_sync_seq == pvr_q0->volcanic_submit_seq);
+      assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) == 0);
+
+      /* 4b. Cross-CB slot-wrap forced sync on shared ds0. */
+      VkCommandBuffer xwrap[2] = { xcb[0], xcb[1] };
+      assert(p_vkResetCommandBuffer(xwrap[1], 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(xwrap[1], &bi) == VK_SUCCESS);
+      const VkRenderingAttachmentInfo att_xw = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = views[0],
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo ri_xw = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { 16U, 16U } },
+         .layerCount = 1U,
+         .colorAttachmentCount = 1U,
+         .pColorAttachments = &att_xw,
+      };
+      p_vkCmdBeginRendering(xwrap[1], &ri_xw);
+      p_vkCmdEndRendering(xwrap[1]);
+      assert(p_vkEndCommandBuffer(xwrap[1]) == VK_SUCCESS);
+      const uint64_t xwrap_base_seq = pvr_q0->volcanic_wait_sync_seq;
+      mtx_lock(&ds0->volcanic_slot_mtx);
+      ds0->rt_data_idx = 1U;
+      ds0->rt_datas[0].slot_busy = false;
+      ds0->rt_datas[0].inflight_sync_fd = -1;
+      ds0->rt_datas[0].inflight_queue_idx = 0U;
+      ds0->rt_datas[0].inflight_seq = xwrap_base_seq + 1ULL;
+      ds0->rt_datas[1].slot_busy = false;
+      ds0->rt_datas[1].inflight_sync_fd = -1;
+      ds0->rt_datas[1].inflight_queue_idx = UINT32_MAX;
+      ds0->rt_datas[1].inflight_seq = 0ULL;
+      mtx_unlock(&ds0->volcanic_slot_mtx);
+      g_rt_seq_spy.render_submit_count = 0U;
+      g_rt_seq_spy.render_submit_frag_wait_null = 0U;
+      g_rt_seq_spy.render_submit_frag_sig_null = 0U;
+      g_rt_seq_spy.render_submit_frag_wait_null_mask = 0U;
+      g_rt_seq_spy.render_submit_frag_sig_null_mask = 0U;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 2U,
+         .pCommandBuffers = xwrap,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_rt_seq_spy.render_submit_count == 2U);
+      assert(g_rt_seq_spy.render_submit_frag_sig_null == 0U);
+      assert(pvr_q0->volcanic_wait_sync_seq == pvr_q0->volcanic_submit_seq);
+
+      /* 4c. Cross-CB pending geom_wait_frag_pending forces fence on CB 0. */
+      VkCommandBuffer xbar[2] = { xcb[2], xcb[3] };
+      struct pvr_volcanic_cmd_buffer *xbar0_pvr =
+         pvr_volcanic_cmd_buffer_from_handle(xbar[0]);
+      xbar0_pvr->geom_wait_frag_pending = true;
+      g_rt_seq_spy.render_submit_count = 0U;
+      g_rt_seq_spy.render_submit_frag_wait_null = 0U;
+      g_rt_seq_spy.render_submit_frag_sig_null = 0U;
+      g_rt_seq_spy.render_submit_frag_wait_null_mask = 0U;
+      g_rt_seq_spy.render_submit_frag_sig_null_mask = 0U;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 2U,
+         .pCommandBuffers = xbar,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      xbar0_pvr->geom_wait_frag_pending = false;
+      assert(g_rt_seq_spy.render_submit_count == 2U);
+      assert(g_rt_seq_spy.render_submit_frag_sig_null == 0U);
+
+      /* 4d. Cross-CB empty CB with geom_wait_frag_pending forces fence on CB 0. */
+      VkCommandBuffer xempty = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = cp,
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1U,
+      }, &xempty) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(xempty, &bi) == VK_SUCCESS);
+      assert(p_vkEndCommandBuffer(xempty) == VK_SUCCESS);
+      pvr_volcanic_cmd_buffer_from_handle(xempty)->geom_wait_frag_pending = true;
+      VkCommandBuffer xgap[3] = { xcb[4], xempty, xcb[5] };
+      g_rt_seq_spy.render_submit_count = 0U;
+      g_rt_seq_spy.render_submit_frag_wait_null = 0U;
+      g_rt_seq_spy.render_submit_frag_sig_null = 0U;
+      g_rt_seq_spy.render_submit_frag_wait_null_mask = 0U;
+      g_rt_seq_spy.render_submit_frag_sig_null_mask = 0U;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 3U,
+         .pCommandBuffers = xgap,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      pvr_volcanic_cmd_buffer_from_handle(xempty)->geom_wait_frag_pending = false;
+      assert(g_rt_seq_spy.render_submit_count == 2U);
+      assert(g_rt_seq_spy.render_submit_frag_sig_null == 0U);
+
+      /* 4e. Cross-CB external-write boundary forces wait and signal on both CBs. */
+      g_rt_seq_spy.force_timeout = false;
+      img_bo->is_exported = true;
+      for (uint32_t i = 0U; i < 2U; i++) {
+         assert(p_vkResetCommandBuffer(xwrap[i], 0U) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(xwrap[i], &bi) == VK_SUCCESS);
+         p_vkCmdBeginRendering(xwrap[i], &ri);
+         p_vkCmdEndRendering(xwrap[i]);
+         assert(p_vkEndCommandBuffer(xwrap[i]) == VK_SUCCESS);
+      }
+      g_rt_seq_spy.render_submit_count = 0U;
+      g_rt_seq_spy.render_submit_frag_wait_null = 0U;
+      g_rt_seq_spy.render_submit_frag_sig_null = 0U;
+      g_rt_seq_spy.render_submit_frag_wait_null_mask = 0U;
+      g_rt_seq_spy.render_submit_frag_sig_null_mask = 0U;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 2U,
+         .pCommandBuffers = xwrap,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_rt_seq_spy.render_submit_count == 2U);
+      assert(g_rt_seq_spy.render_submit_frag_wait_null == 0U);
+      assert(g_rt_seq_spy.render_submit_frag_sig_null == 0U);
+      img_bo->is_exported = false;
+      assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) == 0);
+
       g_rt_seq_spy.record_render_submit = false;
       pvr_dev->ws->features.volcanic_direct_kmd_info = orig_direct_kmd;
       rt_seq_clear_inflight_batches(pvr_q0);
@@ -22276,7 +22451,7 @@ run_rt_slot_seq_tracking_child(void)
       p_vkDestroyDevice(device, NULL);
       p_vkDestroyInstance(instance, NULL);
       dlclose(vk_lib);
-      printf("PASS: elide_frag_sync (7/8 interior elision, slot-wrap forced sync, unfenced busy skip, submit-end fence, external boundary)\n");
+      printf("PASS: elide_frag_sync (7/8 intra-CB + 8/10 cross-CB elision, slot-wrap forced sync, unfenced busy skip, submit-end fence, geom_wait_frag_pending + external boundaries)\n");
       return 0;
    }
 
