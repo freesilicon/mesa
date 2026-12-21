@@ -11496,8 +11496,8 @@ static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
       }
       test_check(samples == (taps ? 5 : 2), "async_smp preserves all reads");
       if (taps) {
-         /* RA can reuse an earlier coordinate, requiring an extra WAR drain. */
-         test_check(dependent ? d0_drains == 5 : d0_drains > 0 && d0_drains <= 2,
+         /* Cap=3 batches 5 taps into 3+2; RA may reuse an earlier coordinate. */
+         test_check(dependent ? d0_drains == 5 : d0_drains > 0 && d0_drains <= 3,
                     "async_smp tap drains");
          test_check(!shader->data.common.spilled_temps, "async_smp no spills");
       } else if (!dependent) {
@@ -11796,11 +11796,14 @@ static void test_volcanic_pbr_smp_schedule(pco_ctx *ctx)
       test_check(!shader->data.common.spilled_temps, "pbr_smp no spills");
 
       if (mode == 0) {
-         /* 8 independent PBR taps (NORMAL/BIAS/GRAD/array/dref/3D) batch
-          * into at most 5+3 -> drastically fewer than 8 per-tap drains.
+         /* Cap=3 batches 8 independent PBR taps (NORMAL/BIAS/GRAD/array/dref/3D)
+          * while keeping temps <= 20 to avoid the occupancy cliff (base 7/13/16
+          * -> cap3 5/12/19).
           */
-         test_check(d0_drains > 0 && d0_drains <= 4,
-                    "pbr_smp batches independent PBR taps");
+         test_check(d0_drains > 0 && d0_drains <= 5 &&
+                       shader->data.volcanic.ctrl_nops <= 12 &&
+                       shader->data.common.temps <= 20,
+                    "pbr_smp batches independent PBR taps within temp budget");
       } else if (mode == 1) {
          test_check(d0_drains >= 2 && drains_before_second >= 1,
                     "pbr_smp dependent chain drains D0 before dependent SMP");
@@ -11812,8 +11815,13 @@ static void test_volcanic_pbr_smp_schedule(pco_ctx *ctx)
          test_check(d0_drains > 0 && d0_drains <= 2,
                     "pbr_smp deferred discard compiles cleanly");
       } else {
-         test_check(d0_drains > 0 && d0_drains <= 3,
-                    "pbr_smp batches SSA separate-descriptor taps");
+         /* Cap=3 batches 5 SSA separate-descriptor taps (base 4/7/10 -> cap3
+          * 2/3/14).
+          */
+         test_check(d0_drains > 0 && d0_drains <= 2 &&
+                       shader->data.volcanic.ctrl_nops <= 3 &&
+                       shader->data.common.temps <= 20,
+                    "pbr_smp batches SSA separate-descriptor taps within temp budget");
       }
    }
 

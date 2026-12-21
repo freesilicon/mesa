@@ -635,8 +635,9 @@ static bool schedule_volcanic_samples(pco_block *block)
          continue;
       }
 
-      /* Bound both lookahead and register pressure. Five RGBA results
-       * keep at most 20 sample channels live, below the six-read D0 cap.
+      /* Bound both lookahead and register pressure. Cap batches at 3 samples
+       * (at most 12 RGBA channels live) to stay below the ~20-temp occupancy
+       * cliff on Volcanic C-Series while still hiding D0 fetch latency.
        */
       pco_instr *pending[48] = { first };
       unsigned count = 1, samples = 1, end = 1;
@@ -655,7 +656,7 @@ static bool schedule_volcanic_samples(pco_block *block)
                break;
             pending[count++] = next;
             end = count;
-            if (++samples == 5)
+            if (++samples == 3)
                break;
          } else if (dependent) {
             pending[count++] = next;
