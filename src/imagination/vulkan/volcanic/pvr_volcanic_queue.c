@@ -2730,7 +2730,7 @@ static size_t pvr_volcanic_count_cmd_bos(
     * the transient expansion command buffer is reset immediately after kick.
     */
    bo_count += !!cmd_buffer->scratch_bo + !!cmd_buffer->spill_bo +
-               !!cmd_buffer->fs_sg_shmem_bo;
+               !!cmd_buffer->fs_sg_shmem_bo + !!cmd_buffer->vs_sg_shmem_bo;
    bo_count += list_length(&cmd_buffer->bo_list);
    list_for_each_entry (struct pvr_suballoc_bo,
                         sbo,
@@ -2814,6 +2814,7 @@ static void pvr_volcanic_append_cmd_bos(
    pvr_volcanic_batch_append_bo(dst, idx_io, seen, seen_count_io, cmd_buffer->scratch_bo);
    pvr_volcanic_batch_append_bo(dst, idx_io, seen, seen_count_io, cmd_buffer->spill_bo);
    pvr_volcanic_batch_append_bo(dst, idx_io, seen, seen_count_io, cmd_buffer->fs_sg_shmem_bo);
+   pvr_volcanic_batch_append_bo(dst, idx_io, seen, seen_count_io, cmd_buffer->vs_sg_shmem_bo);
    list_for_each_entry (struct pvr_bo, bo, &cmd_buffer->bo_list, link) {
       pvr_volcanic_batch_append_bo(dst, idx_io, seen, seen_count_io, bo);
    }

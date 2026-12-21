@@ -1249,6 +1249,11 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
          cmd_buffer->fs_sg_shmem_bo = NULL;
          cmd_buffer->fs_sg_shmem_bo_size = 0U;
       }
+      if (cmd_buffer->vs_sg_shmem_bo) {
+         pvr_bo_free(cmd_buffer->device, cmd_buffer->vs_sg_shmem_bo);
+         cmd_buffer->vs_sg_shmem_bo = NULL;
+         cmd_buffer->vs_sg_shmem_bo_size = 0U;
+      }
    }
    memset(&cmd_buffer->tess_grid, 0, sizeof(cmd_buffer->tess_grid));
    memset(cmd_buffer->tess_grid_vbos, 0, sizeof(cmd_buffer->tess_grid_vbos));
@@ -8088,11 +8093,11 @@ static bool pvr_volcanic_build_stage_sh_pds(
     * image cache when the stage reads ViewIndex.
     */
    const uint32_t sg_shmem_size =
-      fragment ? pipe->graphics.fs_sg_shmem_size : 0U;
+      fragment ? pipe->graphics.fs_sg_shmem_size : pipe->graphics.vs_sg_shmem_size;
    const uint32_t sg_shmem_start =
-      fragment ? pipe->graphics.fs_sg_shmem_start : 0U;
+      fragment ? pipe->graphics.fs_sg_shmem_start : pipe->graphics.vs_sg_shmem_start;
    const uint32_t sg_shmem_count =
-      fragment ? pipe->graphics.fs_sg_shmem_count : 0U;
+      fragment ? pipe->graphics.fs_sg_shmem_count : pipe->graphics.vs_sg_shmem_count;
    const bool use_template = !view.count && !scratch_size && !spill_size &&
                              !sg_shmem_size && !xfb_active &&
                              (fragment || !pipe->graphics.vs_gs_out_va_count);
@@ -8303,8 +8308,10 @@ static bool pvr_volcanic_build_stage_sh_pds(
                                        sh_buf, total_sh_dw, spill_size,
                                        (pco_range){ .start = spill_start, .count = spill_count }) ||
        !pvr_volcanic_write_slot_bo(cmd_buffer,
-                                   &cmd_buffer->fs_sg_shmem_bo,
-                                   &cmd_buffer->fs_sg_shmem_bo_size,
+                                   fragment ? &cmd_buffer->fs_sg_shmem_bo
+                                            : &cmd_buffer->vs_sg_shmem_bo,
+                                   fragment ? &cmd_buffer->fs_sg_shmem_bo_size
+                                            : &cmd_buffer->vs_sg_shmem_bo_size,
                                    sh_buf, total_sh_dw, sg_shmem_size,
                                    (pco_range){ .start = sg_shmem_start, .count = sg_shmem_count }))
       return false;

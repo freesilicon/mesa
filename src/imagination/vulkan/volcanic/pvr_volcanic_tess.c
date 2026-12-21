@@ -1262,6 +1262,7 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
                                                   "pvr_volcanic_tess_p1");
    ralloc_steal(mem_ctx, b.shader);
    b.shader->info.internal = false;
+   b.shader->info.api_subgroup_size = tcs_nir->info.api_subgroup_size;
    b.shader->info.workgroup_size[0] = tcs_out_cp;
    b.shader->info.workgroup_size[1] = 1U;
    b.shader->info.workgroup_size[2] = 1U;
@@ -1658,6 +1659,7 @@ pvr_tess_build_pass3(struct pvr_device *device,
                                                   "pvr_volcanic_tess_p3_tes");
    ralloc_steal(mem_ctx, b.shader);
    b.shader->info.internal = false;
+   b.shader->info.api_subgroup_size = tes_nir->info.api_subgroup_size;
    b.shader->info.workgroup_size[0] = PVR_VOLCANIC_TESS_WORKGROUP_SIZE;
    b.shader->info.workgroup_size[1] = 1U;
    b.shader->info.workgroup_size[2] = 1U;
@@ -1836,6 +1838,7 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
                                                   "pvr_volcanic_tess_p4_gs");
    ralloc_steal(mem_ctx, b.shader);
    b.shader->info.internal = false;
+   b.shader->info.api_subgroup_size = gs_nir->info.api_subgroup_size;
    b.shader->info.workgroup_size[0] = PVR_VOLCANIC_TESS_WORKGROUP_SIZE;
    b.shader->info.workgroup_size[1] = 1U;
    b.shader->info.workgroup_size[2] = 1U;

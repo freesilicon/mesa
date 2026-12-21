@@ -1186,10 +1186,12 @@ pvr_volcanic_build_gs_shaders(struct pvr_device *device,
                                                   pco_ctx_nir_options(ctx),
                                                   "pvr_volcanic_gs_cs");
    ralloc_steal(mem_ctx, b.shader);
+   b.shader->info.internal = false;
    b.shader->info.workgroup_size[0] = PVR_VOLCANIC_GS_WORKGROUP_SIZE;
    b.shader->info.workgroup_size[1] = 1U;
    b.shader->info.workgroup_size[2] = 1U;
    b.shader->info.workgroup_size_variable = false;
+   b.shader->info.api_subgroup_size = gs_nir->info.api_subgroup_size;
 
    /* Declare shared array holding VS outputs for all K vertices of this prim. */
    const uint32_t vs_arr_len = MAX2(k_verts * vs_to_gs.total_dwords, 4U);

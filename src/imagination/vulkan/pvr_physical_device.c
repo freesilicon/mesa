@@ -919,8 +919,8 @@ static bool pvr_physical_device_get_properties(
       /* Vulkan 1.1 */
       .subgroupSize = subgroup_size,
       .subgroupSupportedStages =
-         VK_SHADER_STAGE_COMPUTE_BIT |
-         (is_volcanic ? VK_SHADER_STAGE_FRAGMENT_BIT : 0),
+         is_volcanic ? (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT)
+                     : VK_SHADER_STAGE_COMPUTE_BIT,
       .subgroupSupportedOperations =
          VK_SUBGROUP_FEATURE_BASIC_BIT |
          VK_SUBGROUP_FEATURE_VOTE_BIT |
@@ -932,7 +932,7 @@ static bool pvr_physical_device_get_properties(
          (is_volcanic ? VK_SUBGROUP_FEATURE_QUAD_BIT : 0) |
          VK_SUBGROUP_FEATURE_ROTATE_BIT |
          VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT,
-      .subgroupQuadOperationsInAllStages = false,
+      .subgroupQuadOperationsInAllStages = is_volcanic,
       .protectedNoFault = false,
 
       /* Vulkan 1.2 */
@@ -1124,8 +1124,8 @@ static bool pvr_physical_device_get_properties(
          is_volcanic ? max_compute_wg_invocations / 32U
                      : max_compute_wg_invocations / subgroup_size,
       .requiredSubgroupSizeStages =
-         VK_SHADER_STAGE_COMPUTE_BIT |
-         (is_volcanic ? VK_SHADER_STAGE_FRAGMENT_BIT : 0),
+         is_volcanic ? (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT)
+                     : VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* Vulkan 1.2 / VK_KHR_timeline_semaphore */
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
