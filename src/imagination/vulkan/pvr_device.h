@@ -202,6 +202,8 @@ struct pvr_device {
       VkPipelineLayout twiddle_copy_pl;
       VkShaderModule twiddle_copy_cs;
       VkPipeline twiddle_copy_pipe;
+      VkPipelineLayout twiddle_subdword_pl;
+      VkPipeline twiddle_subdword_pipe;
       VkPipelineLayout d32s8_copy_pl;
       VkPipeline d32s8_copy_pipe;
       VkDescriptorSetLayout fbcdc_i2b_dsl;
@@ -210,6 +212,7 @@ struct pvr_device {
       VkShaderModule fbcdc_i2b_cs;
       VkPipeline fbcdc_i2b_pipe;
       VkPipeline fbcdc_rgba8_i2b_pipe;
+      VkPipeline fbcdc_bgra8_i2b_pipe;
       simple_mtx_t internal_compute_mtx;
       struct pvr_volcanic_compute_ctx *internal_compute_ctx;
       /* Device-shared fixed-function tessellator generator compute pipelines
