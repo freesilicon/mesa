@@ -269,6 +269,40 @@ test(
 )
 
 if with_imagination_vk
+  pvr_srv_sync_test = executable(
+    'pvr_srv_sync_test',
+    [
+      files('pvr_srv_sync_test.c'),
+      files('../vulkan/winsys/pvrsrvkm/pvr_srv_sync.c'),
+    ],
+    include_directories : [
+      include_directories('../vulkan'),
+      include_directories('../vulkan/winsys'),
+      include_directories('../vulkan/winsys/pvrsrvkm'),
+      pvr_includes,
+      inc_compiler,
+      inc_imagination,
+      inc_include,
+      inc_src,
+    ],
+    dependencies : [
+      dep_csbgen,
+      dep_libdrm,
+      dep_thread,
+      idep_mesautil,
+      idep_vulkan_runtime,
+      idep_vulkan_wsi_headers,
+    ],
+    c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
+    link_args : ['-Wl,--gc-sections,--wrap=pthread_cond_broadcast'],
+  )
+
+  test(
+    'pvr_srv_sync',
+    pvr_srv_sync_test,
+    suite : ['imagination'],
+  )
+
   pvr_volcanic_regression_corpus_test = executable(
     'pvr_volcanic_regression_corpus_test',
     [

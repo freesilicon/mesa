@@ -62,6 +62,7 @@ static VkResult pvr_srv_sync_init(struct vk_device *device,
    }
 
    srv_sync->signaled = initial_value ? true : false;
+   srv_sync->waiters = 0U;
    srv_sync->fd = -1;
 
    return VK_SUCCESS;
@@ -71,6 +72,7 @@ void pvr_srv_sync_finish(struct vk_device *device, struct vk_sync *sync)
 {
    struct pvr_srv_sync *srv_sync = to_srv_sync(sync);
 
+   assert(srv_sync->waiters == 0U);
    if (srv_sync->fd != -1)
       close(srv_sync->fd);
    u_cnd_monotonic_destroy(&srv_sync->cond);
@@ -87,7 +89,7 @@ static void pvr_set_sync_state(struct pvr_srv_sync *srv_sync, bool signaled)
    }
 
    srv_sync->signaled = signaled;
-   if (signaled)
+   if (signaled && srv_sync->waiters > 0U)
       u_cnd_monotonic_broadcast(&srv_sync->cond);
    mtx_unlock(&srv_sync->mtx);
 }
@@ -100,7 +102,8 @@ void pvr_srv_set_sync_payload(struct pvr_srv_sync *srv_sync, int payload)
 
    srv_sync->fd = payload;
    srv_sync->signaled = (payload == -1);
-   u_cnd_monotonic_broadcast(&srv_sync->cond);
+   if (srv_sync->waiters > 0U)
+      u_cnd_monotonic_broadcast(&srv_sync->cond);
    mtx_unlock(&srv_sync->mtx);
 }
 
@@ -224,7 +227,9 @@ static VkResult pvr_srv_sync_wait_pending_locked(struct vk_device *device,
 
       struct timespec ts;
       timespec_from_nsec(&ts, step_deadline);
+      srv_sync->waiters++;
       int ret = u_cnd_monotonic_timedwait(&srv_sync->cond, &srv_sync->mtx, &ts);
+      srv_sync->waiters--;
       if (ret == thrd_timedout) {
          if (abs_timeout_ns < (uint64_t)INT64_MAX)
             break;
@@ -401,7 +406,7 @@ static VkResult pvr_srv_sync_move(struct vk_device *device,
          close(srv_dst_sync->fd);
       srv_dst_sync->fd = moved_fd;
       srv_dst_sync->signaled = moved_signaled;
-      if (moved_signaled || moved_fd >= 0)
+      if ((moved_signaled || moved_fd >= 0) && srv_dst_sync->waiters > 0U)
          u_cnd_monotonic_broadcast(&srv_dst_sync->cond);
       mtx_unlock(&srv_dst_sync->mtx);
       return VK_SUCCESS;
