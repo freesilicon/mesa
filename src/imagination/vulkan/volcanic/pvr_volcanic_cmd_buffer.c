@@ -9016,6 +9016,14 @@ pvr_volcanic_rasterizer_discard(const struct pvr_volcanic_cmd_buffer *cmd)
    return pipe && pipe->graphics.rasterizer_discard;
 }
 
+struct pvr_volcanic_hw_indirect_info {
+   pvr_dev_addr_t draw_data_addr;
+   pvr_dev_addr_t count_addr;
+   uint32_t draw_count;
+   uint32_t stride_bytes;
+   bool has_count_buffer;
+};
+
 static void pvr_volcanic_emit_dce_draw_common(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -9023,7 +9031,8 @@ static void pvr_volcanic_emit_dce_draw_common(
    const void *draw_data,
    size_t draw_data_size,
    uint32_t instance,
-   uint32_t draw_id)
+   uint32_t draw_id,
+   const struct pvr_volcanic_hw_indirect_info *hw_indirect)
 {
    const struct pvr_volcanic_pipeline *pipe = cmd_buffer->draw.gfx_pipeline;
    struct pvr_device *device = cmd_buffer->device;
@@ -9818,10 +9827,16 @@ static void pvr_volcanic_emit_dce_draw_common(
    struct pvr_volcanic_dce_indexed_draw_data elements;
    int64_t vtx_offset;
    uint32_t first_instance;
-   /* DCE supplies raw indices to PDS. Apply the bases once, in the vertex
-    * fetch addresses and shader system values below.
+   /* DCE supplies raw indices to PDS for direct draws where the driver
+    * applies vertex/instance bases in the vertex fetch addresses and shader
+    * system values below. For non-indexed hardware indirect draws, DCE reads
+    * VkDrawIndirectCommand directly and applies firstVertex/firstInstance.
     */
-   if (indexed) {
+   if (hw_indirect) {
+      vtx_offset = 0;
+      first_instance = 0;
+      upload_draw_data = NULL;
+   } else if (indexed) {
       elements = *(const struct pvr_volcanic_dce_indexed_draw_data *)draw_data;
       vtx_offset = elements.vertex_offset;
       first_instance = elements.first_instance;
@@ -9848,9 +9863,11 @@ static void pvr_volcanic_emit_dce_draw_common(
    const size_t indexed_size =
       offsetof(struct pvr_volcanic_dce_indexed_draw_data, first_instance) +
       sizeof(elements.first_instance);
-   if (indexed &&
-       cmd_buffer->last_indexed_draw_addr.addr != PVR_DEV_ADDR_INVALID.addr &&
-       memcmp(&cmd_buffer->last_indexed_draw, &elements, indexed_size) == 0) {
+   if (hw_indirect) {
+      draw_data_addr = hw_indirect->draw_data_addr;
+   } else if (indexed &&
+              cmd_buffer->last_indexed_draw_addr.addr != PVR_DEV_ADDR_INVALID.addr &&
+              memcmp(&cmd_buffer->last_indexed_draw, &elements, indexed_size) == 0) {
       draw_data_addr = cmd_buffer->last_indexed_draw_addr;
    } else {
       if (!pvr_volcanic_cmd_upload(cmd_buffer, draw_data_size, 16U,
@@ -10375,6 +10392,9 @@ upload_vbo:
    const bool use_cut_index =
       indexed && primitive_restart && !cmd_buffer->draw.is_tess_ibo;
    uint64_t draw_qws[5] = { 0 };
+   const bool hw_multi =
+      hw_indirect && (hw_indirect->draw_count > 1U || hw_indirect->has_count_buffer);
+   const bool hw_count = hw_indirect && hw_indirect->has_count_buffer;
    const struct pvr_volcanic_dce_draw_info dinfo = {
       .cut_index_enable = use_cut_index,
       .cut_index = use_cut_index
@@ -10382,10 +10402,15 @@ upload_vbo:
       .primitive_topology = pvr_volcanic_dce_topology(topology),
       .generate_prim_id = generate_prim_id,
       .degen_cull_enable = true,
+      .indirect_count_present = hw_count,
+      .multi_draw_present = hw_multi,
       .arg_desc_count = arg_desc_count,
       .arg_desc_addr = arg_desc_addr,
       .split_count = 0xfcU,
       .draw_data_addr = draw_data_addr,
+      .indirect_count_addr = hw_count ? hw_indirect->count_addr : PVR_DEV_ADDR(0U),
+      .draw_stride_bytes = hw_multi ? hw_indirect->stride_bytes : 0U,
+      .max_draw_count = hw_multi ? hw_indirect->draw_count : 0U,
    };
    const uint32_t draw_qw_count = pvr_volcanic_pack_dce_draw(&dinfo, draw_qws);
 
@@ -11596,7 +11621,7 @@ static void pvr_volcanic_draw(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          pvr_volcanic_emit_dce_draw_common(cmd_buffer, sub, indexed,
                                            indexed ? (const void *)&elements : &direct,
                                            indexed ? sizeof(elements) : sizeof(direct),
-                                           i, draw_id);
+                                           i, draw_id, NULL);
          if (cmd_buffer->status != VK_SUCCESS)
             return;
       }
@@ -12555,6 +12580,80 @@ static bool try_append_indirect(struct pvr_volcanic_cmd_buffer *cmd,
    return true;
 }
 
+static bool
+pvr_volcanic_try_hw_non_indexed_indirect(struct pvr_volcanic_cmd_buffer *cmd,
+                                         struct pvr_buffer *buf,
+                                         VkDeviceSize offset,
+                                         struct pvr_buffer *cnt_buf,
+                                         VkDeviceSize cnt_offset,
+                                         uint32_t count,
+                                         uint32_t stride,
+                                         bool has_count_buffer,
+                                         bool indexed)
+{
+   const struct pvr_volcanic_pipeline *pipe = cmd->draw.gfx_pipeline;
+   if (cmd->status != VK_SUCCESS || !cmd->in_render_pass || indexed || !count ||
+       cmd->xfb.active || !pipe || pipe->graphics.is_tess ||
+       pipe->graphics.has_gs || pipe->graphics.has_xfb ||
+       pipe->graphics.split_instances ||
+       pipe->graphics.vertex_pds_info.has_base_vertex ||
+       pipe->graphics.vertex_pds_info.has_base_instance ||
+       pipe->graphics.vertex_pds_info.has_draw_id)
+      return false;
+
+   if (!buf || !buf->vma || !buf->vma->bo || (offset & 3ULL) != 0ULL ||
+       offset > buf->vk.size)
+      return false;
+
+   const uint32_t eff_stride =
+      count > 1U ? stride : sizeof(VkDrawIndirectCommand);
+   if (count > 1U &&
+       ((eff_stride & 3U) != 0U || (eff_stride >> 2) >= (1U << 30)))
+      return false;
+
+   pvr_dev_addr_t count_addr = PVR_DEV_ADDR(0U);
+   if (has_count_buffer) {
+      if (!cnt_buf || !cnt_buf->vma || !cnt_buf->vma->bo ||
+          (cnt_offset & 3ULL) != 0ULL || cnt_offset > cnt_buf->vk.size)
+         return false;
+      count_addr = PVR_DEV_ADDR_OFFSET(cnt_buf->vma->dev_addr, cnt_offset);
+   }
+
+   /* Preserve strict draw order if this pass already holds deferred draws or
+    * transform-feedback writes.
+    */
+   if (cmd->current_sub_cmd &&
+       cmd->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+      for (const struct pvr_volcanic_sub_cmd *s = cmd->current_sub_cmd; s;
+           s = s->next_view) {
+         if (s->indirect_draws.size || s->has_xfb_writes)
+            return false;
+      }
+   }
+
+   struct pvr_volcanic_sub_cmd *first_sub = ensure_graphics_sub_cmd(cmd);
+   if (!first_sub)
+      return true;
+   for (const struct pvr_volcanic_sub_cmd *s = first_sub; s; s = s->next_view) {
+      if (s->indirect_draws.size || s->has_xfb_writes)
+         return false;
+   }
+
+   const struct pvr_volcanic_hw_indirect_info hw_ind = {
+      .draw_data_addr = PVR_DEV_ADDR_OFFSET(buf->vma->dev_addr, offset),
+      .count_addr = count_addr,
+      .draw_count = count,
+      .stride_bytes = eff_stride,
+      .has_count_buffer = has_count_buffer,
+   };
+   for (struct pvr_volcanic_sub_cmd *sub = first_sub; sub; sub = sub->next_view) {
+      pvr_volcanic_emit_dce_draw_common(cmd, sub, false, NULL, 0U, 0U, 0U, &hw_ind);
+      if (cmd->status != VK_SUCCESS)
+         break;
+   }
+   return true;
+}
+
 static void pvr_volcanic_record_indirect(VkCommandBuffer commandBuffer,
                                          VkBuffer buffer, VkDeviceSize offset,
                                          VkBuffer countBuffer, VkDeviceSize countOffset,
@@ -12563,6 +12662,11 @@ static void pvr_volcanic_record_indirect(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd, commandBuffer);
    if (!count)
+      return;
+   if (pvr_volcanic_try_hw_non_indexed_indirect(
+          cmd, pvr_buffer_from_handle(buffer), offset,
+          pvr_buffer_from_handle(countBuffer), countOffset,
+          count, stride, has_count_buffer, indexed))
       return;
    if (count == 1 && !has_count_buffer &&
        try_append_indirect(cmd, pvr_buffer_from_handle(buffer), offset, indexed))
