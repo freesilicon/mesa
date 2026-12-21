@@ -2278,6 +2278,31 @@ static VkPipeline pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
    return VK_NULL_HANDLE;
 }
 
+static nir_shader *build_d32_blit_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                                  "pvr_d32_blit");
+   b.shader->info.internal = false;
+   nir_variable *uv = nir_variable_create(b.shader, nir_var_shader_in,
+                                          glsl_vec2_type(), "vUv");
+   uv->data.location = VARYING_SLOT_VAR0;
+   uv->data.interpolation = INTERP_MODE_SMOOTH;
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "texSrc");
+   tex->data.binding = 0;
+   tex->data.descriptor_set = 0;
+   nir_def *c = nir_tex(&b, nir_load_var(&b, uv),
+                        .texture_deref = nir_build_deref_var(&b, tex));
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_float_type(), "depth");
+   out->data.location = FRAG_RESULT_DEPTH;
+   nir_store_var(&b, out, nir_channel(&b, c, 0), 1);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
 static VkPipeline pvr_volcanic_get_gpu_blit_pipeline(struct pvr_device *device,
                                                      VkFormat dst_fmt,
                                                      VkSampleCountFlagBits samples,
@@ -2287,10 +2312,20 @@ static VkPipeline pvr_volcanic_get_gpu_blit_pipeline(struct pvr_device *device,
    simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
    VkPipeline pipe = VK_NULL_HANDLE;
    if (pvr_volcanic_ensure_gpu_blit_locked(device)) {
+      nir_shader *d32_nir = NULL;
+      struct vk_shader_module d32_mod;
+      VkShaderModule fs_mod = device->volcanic.blit_fs;
+      if (samples == VK_SAMPLE_COUNT_1_BIT &&
+          aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+         d32_nir = build_d32_blit_fs();
+         d32_mod = vk_shader_module_from_nir(d32_nir);
+         fs_mod = vk_shader_module_to_handle(&d32_mod);
+      }
       pipe = pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
-         device, dst_fmt, device->volcanic.blit_fs, device->volcanic.blit_pl,
+         device, dst_fmt, fs_mod, device->volcanic.blit_pl,
          device->volcanic.blit_pipes, &device->volcanic.blit_pipe_count,
          ARRAY_SIZE(device->volcanic.blit_pipes), samples, aspect, mode);
+      ralloc_free(d32_nir);
    }
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return pipe;
@@ -2471,6 +2506,9 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    const bool stencil = aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
    const bool ds = depth || stencil;
 
+   const bool d32f_blit = !resolve && depth &&
+                          src->vk.format == VK_FORMAT_D32_SFLOAT &&
+                          dst->vk.format == VK_FORMAT_D32_SFLOAT;
    if (!src || !dst || !src->vma || !src->vma->bo || !dst->vma || !dst->vma->bo ||
        src->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
        dst->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
@@ -2479,7 +2517,7 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
        (src->vk.samples > VK_SAMPLE_COUNT_1_BIT) != resolve ||
        dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        r->dstSubresource.aspectMask != aspect ||
-       (ds ? !resolve : aspect != VK_IMAGE_ASPECT_COLOR_BIT) ||
+       (ds ? (!resolve && !d32f_blit) : aspect != VK_IMAGE_ASPECT_COLOR_BIT) ||
        !(src->vk.aspects & dst->vk.aspects & aspect) ||
        (!resolve && (vk_format_is_int(src->vk.format) || vk_format_is_int(dst->vk.format))) ||
        vk_format_is_block_compressed(dst->vk.format) ||
@@ -4812,9 +4850,74 @@ static bool pvr_volcanic_ensure_fbcdc_i2b(struct pvr_device *device,
    return res == VK_SUCCESS;
 }
 
+static nir_shader *build_fbcdc_d32_b2i_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                                  "pvr_fbcdc_d32_b2i");
+   b.shader->info.internal = false;
+   nir_def *src_va = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, 32), .range = 68);
+   nir_def *pitch = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 40), .range = 68);
+   nir_def *dst_x0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 44), .range = 68);
+   nir_def *dst_y0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 48), .range = 68);
+   nir_def *flags = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 56), .range = 68);
+   nir_def *width = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 60), .range = 68);
+   nir_def *height = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 64), .range = 68);
+
+   nir_def *frag = nir_f2u32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+   nir_def *fx = nir_channel(&b, frag, 0);
+   nir_def *fy = nir_channel(&b, frag, 1);
+   nir_def *x = nir_isub(&b, fx, dst_x0);
+   nir_def *y = nir_isub(&b, fy, dst_y0);
+
+   nir_variable *out_var = nir_local_variable_create(b.impl, glsl_float_type(), "d");
+   nir_store_var(&b, out_var, nir_imm_float(&b, 0.0f), 1);
+
+   nir_def *in_x = nir_iand(&b, nir_uge(&b, fx, dst_x0), nir_ult(&b, x, width));
+   nir_def *in_y = nir_iand(&b, nir_uge(&b, fy, dst_y0), nir_ult(&b, y, height));
+   nir_push_if(&b, nir_iand(&b, in_x, in_y));
+   nir_def *aligned4 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1U), 0U);
+   nir_def *off = nir_iadd(&b, nir_imul(&b, y, pitch), nir_ishl_imm(&b, x, 2));
+   nir_def *addr = nir_build_addr_iadd(&b, src_va, nir_address_format_2x32bit_global,
+                                       nir_var_mem_global, off);
+   nir_store_var(&b, out_var, load_u32_le(&b, addr, aligned4), 1);
+   nir_pop_if(&b, NULL);
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_float_type(), "depth");
+   out->data.location = FRAG_RESULT_DEPTH;
+   nir_store_var(&b, out, nir_load_var(&b, out_var), 1);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static nir_shader *build_fbcdc_d32_i2i_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                                  "pvr_fbcdc_d32_i2i");
+   b.shader->info.internal = false;
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "srcTex");
+   tex->data.binding = 0;
+   tex->data.descriptor_set = 0;
+   nir_def *off = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, 32), .range = 44);
+   nir_def *frag = nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+   nir_def *coord = nir_iadd(&b, frag, off);
+   nir_def *c = nir_txf(&b, coord, .texture_deref = nir_build_deref_var(&b, tex),
+                        .lod = nir_imm_int(&b, 0));
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_float_type(), "depth");
+   out->data.location = FRAG_RESULT_DEPTH;
+   nir_store_var(&b, out, nir_channel(&b, c, 0), 1);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
 static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
                                                           VkFormat dst_fmt,
-                                                          bool extra)
+                                                          bool extra,
+                                                          bool depth)
 {
    VkDevice dev_h = pvr_device_to_handle(device);
    simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
@@ -4841,7 +4944,9 @@ static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
       }
    }
 
-   nir_shader *fs_nir = extra ? build_fbcdc_extra_b2i_fs() : build_fbcdc_b2i_fs();
+   nir_shader *fs_nir = depth ? build_fbcdc_d32_b2i_fs()
+                              : (extra ? build_fbcdc_extra_b2i_fs()
+                                       : build_fbcdc_b2i_fs());
    struct vk_shader_module mod = vk_shader_module_from_nir(fs_nir);
    VkPipeline pipe = pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
       device, dst_fmt, vk_shader_module_to_handle(&mod),
@@ -4852,14 +4957,17 @@ static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
             : &device->volcanic.fbcdc_b2i_pipe_count,
       extra ? ARRAY_SIZE(device->volcanic.fbcdc_extra_b2i_pipes)
             : ARRAY_SIZE(device->volcanic.fbcdc_b2i_pipes),
-      VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_ASPECT_COLOR_BIT, VK_RESOLVE_MODE_NONE);
+      VK_SAMPLE_COUNT_1_BIT,
+      depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_RESOLVE_MODE_NONE);
    ralloc_free(fs_nir);
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return pipe;
 }
 
 static VkPipeline pvr_volcanic_get_fbcdc_i2i_pipeline(struct pvr_device *device,
-                                                          VkFormat dst_fmt)
+                                                          VkFormat dst_fmt,
+                                                          bool depth)
 {
    VkDevice dev_h = pvr_device_to_handle(device);
    simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
@@ -4888,25 +4996,37 @@ static VkPipeline pvr_volcanic_get_fbcdc_i2i_pipeline(struct pvr_device *device,
       }
    }
 
-   if (device->volcanic.fbcdc_i2i_fs == VK_NULL_HANDLE) {
-      const VkShaderModuleCreateInfo fs_ci = {
-         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-         .codeSize = sizeof(pvr_volcanic_fbcdc_i2i_fs_spv),
-         .pCode = pvr_volcanic_fbcdc_i2i_fs_spv,
-      };
-      if (vk_common_CreateShaderModule(
-             dev_h, &fs_ci, NULL, &device->volcanic.fbcdc_i2i_fs) != VK_SUCCESS) {
-         simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
-         return VK_NULL_HANDLE;
+   nir_shader *d32_nir = NULL;
+   struct vk_shader_module d32_mod;
+   VkShaderModule fs_mod = VK_NULL_HANDLE;
+   if (depth) {
+      d32_nir = build_fbcdc_d32_i2i_fs();
+      d32_mod = vk_shader_module_from_nir(d32_nir);
+      fs_mod = vk_shader_module_to_handle(&d32_mod);
+   } else {
+      if (device->volcanic.fbcdc_i2i_fs == VK_NULL_HANDLE) {
+         const VkShaderModuleCreateInfo fs_ci = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sizeof(pvr_volcanic_fbcdc_i2i_fs_spv),
+            .pCode = pvr_volcanic_fbcdc_i2i_fs_spv,
+         };
+         if (vk_common_CreateShaderModule(
+                dev_h, &fs_ci, NULL, &device->volcanic.fbcdc_i2i_fs) != VK_SUCCESS) {
+            simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+            return VK_NULL_HANDLE;
+         }
       }
+      fs_mod = device->volcanic.fbcdc_i2i_fs;
    }
 
    VkPipeline pipe = pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
-      device, dst_fmt, device->volcanic.fbcdc_i2i_fs,
+      device, dst_fmt, fs_mod,
       device->volcanic.fbcdc_i2i_pl, device->volcanic.fbcdc_i2i_pipes,
       &device->volcanic.fbcdc_i2i_pipe_count,
       ARRAY_SIZE(device->volcanic.fbcdc_i2i_pipes), VK_SAMPLE_COUNT_1_BIT,
-      VK_IMAGE_ASPECT_COLOR_BIT, VK_RESOLVE_MODE_NONE);
+      depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_RESOLVE_MODE_NONE);
+   ralloc_free(d32_nir);
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return pipe;
 }
@@ -4919,13 +5039,16 @@ static bool pvr_volcanic_fbcdc_validate_buf_copy(
    uint32_t *bpp_out,
    uint64_t *buf_row_pitch_out)
 {
+   const VkImageAspectFlags expected_aspect =
+      img->vk.format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                             : VK_IMAGE_ASPECT_COLOR_BIT;
    if (!buf || !img || !buf->vma || !buf->vma->bo || !img->vma || !img->vma->bo ||
        buf->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
        img->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
        buf->vma->bo_offset > buf->vma->bo->size ||
        img->vk.image_type != VK_IMAGE_TYPE_2D ||
        img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
-       r->imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       r->imageSubresource.aspectMask != expected_aspect ||
        r->imageSubresource.mipLevel >= img->vk.mip_levels ||
        r->imageExtent.depth != 1U || r->imageOffset.z != 0 ||
        r->imageOffset.x < 0 || r->imageOffset.y < 0)
@@ -5014,7 +5137,7 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
       .viewType = VK_IMAGE_VIEW_TYPE_2D,
       .format = pvr_volcanic_fbcdc_linear_view_format(img->vk.format),
       .subresourceRange = {
-         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .aspectMask = r->imageSubresource.aspectMask,
          .baseMipLevel = r->imageSubresource.mipLevel,
          .levelCount = 1U,
          .baseArrayLayer = r->imageSubresource.baseArrayLayer,
@@ -5088,8 +5211,10 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
    if (!pvr_volcanic_fbcdc_validate_buf_copy(buf, img, r, &mode, &bpp, &buf_row_pitch))
       return false;
 
+   const bool is_depth = img->vk.format == VK_FORMAT_D32_SFLOAT;
    const VkFormat view_fmt = pvr_volcanic_fbcdc_linear_view_format(img->vk.format);
-   VkPipeline pipe = pvr_volcanic_get_fbcdc_b2i_pipeline(device, view_fmt, mode >= 7U);
+   VkPipeline pipe =
+      pvr_volcanic_get_fbcdc_b2i_pipeline(device, view_fmt, mode >= 7U, is_depth);
    if (pipe == VK_NULL_HANDLE)
       return false;
 
@@ -5139,7 +5264,7 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
       .viewType = VK_IMAGE_VIEW_TYPE_2D,
       .format = view_fmt,
       .subresourceRange = {
-         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .aspectMask = r->imageSubresource.aspectMask,
          .baseMipLevel = r->imageSubresource.mipLevel,
          .levelCount = 1U,
          .baseArrayLayer = r->imageSubresource.baseArrayLayer,
@@ -5171,7 +5296,8 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
    const VkRenderingAttachmentInfo att = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView = dst_iv,
-      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .imageLayout = is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                              : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
       .loadOp = full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
                            : VK_ATTACHMENT_LOAD_OP_LOAD,
       .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -5180,8 +5306,9 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .renderArea = { { 0, 0 }, { dst_ext.width, dst_ext.height } },
       .layerCount = 1U,
-      .colorAttachmentCount = 1U,
-      .pColorAttachments = &att,
+      .colorAttachmentCount = is_depth ? 0U : 1U,
+      .pColorAttachments = is_depth ? NULL : &att,
+      .pDepthAttachment = is_depth ? &att : NULL,
    };
 
    PVR_PER_ARCH(CmdBeginRendering)(cb_h, &ri);
@@ -5213,6 +5340,10 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
    struct pvr_image *dst_img,
    const VkImageCopy2 *r)
 {
+   const bool is_depth = src_img->vk.format == VK_FORMAT_D32_SFLOAT &&
+                         dst_img->vk.format == VK_FORMAT_D32_SFLOAT;
+   const VkImageAspectFlags expected_aspect =
+      is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
    if (!src_img || !dst_img || !src_img->vma || !src_img->vma->bo ||
        !dst_img->vma || !dst_img->vma->bo ||
        src_img->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
@@ -5221,8 +5352,8 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
        dst_img->vk.image_type != VK_IMAGE_TYPE_2D ||
        src_img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        dst_img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
-       r->srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
-       r->dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       r->srcSubresource.aspectMask != expected_aspect ||
+       r->dstSubresource.aspectMask != expected_aspect ||
        r->extent.depth != 1U || r->srcOffset.z != 0 || r->dstOffset.z != 0 ||
        r->srcOffset.x < 0 || r->srcOffset.y < 0 ||
        r->dstOffset.x < 0 || r->dstOffset.y < 0 ||
@@ -5234,6 +5365,8 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
    if (!pvr_volcanic_fbcdc_copy_mode(src_img->vk.format, &src_mode, &src_bpp) ||
        !pvr_volcanic_fbcdc_copy_mode(dst_img->vk.format, &dst_mode, &dst_bpp) ||
        src_bpp != dst_bpp ||
+       ((src_img->vk.format == VK_FORMAT_D32_SFLOAT) !=
+        (dst_img->vk.format == VK_FORMAT_D32_SFLOAT)) ||
        !(src_mode == dst_mode || (src_mode <= 1U && dst_mode <= 1U)))
       return false;
 
@@ -5267,7 +5400,8 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
    struct pvr_device *device = cmd_buffer->device;
    const VkFormat src_view_fmt = pvr_volcanic_fbcdc_linear_view_format(src_img->vk.format);
    const VkFormat dst_view_fmt = pvr_volcanic_fbcdc_linear_view_format(dst_img->vk.format);
-   VkPipeline pipe = pvr_volcanic_get_fbcdc_i2i_pipeline(device, dst_view_fmt);
+   VkPipeline pipe =
+      pvr_volcanic_get_fbcdc_i2i_pipeline(device, dst_view_fmt, is_depth);
    if (pipe == VK_NULL_HANDLE)
       return false;
 
@@ -5325,7 +5459,7 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
          .viewType = VK_IMAGE_VIEW_TYPE_2D,
          .format = src_view_fmt,
          .subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .aspectMask = expected_aspect,
             .baseMipLevel = r->srcSubresource.mipLevel,
             .levelCount = 1U,
             .baseArrayLayer = r->srcSubresource.baseArrayLayer + l,
@@ -5338,7 +5472,7 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
          .viewType = VK_IMAGE_VIEW_TYPE_2D,
          .format = dst_view_fmt,
          .subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .aspectMask = expected_aspect,
             .baseMipLevel = r->dstSubresource.mipLevel,
             .levelCount = 1U,
             .baseArrayLayer = r->dstSubresource.baseArrayLayer + l,
@@ -5381,7 +5515,8 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
       const VkRenderingAttachmentInfo att = {
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
          .imageView = dst_iv,
-         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .imageLayout = is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                 : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
          .loadOp = full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
                               : VK_ATTACHMENT_LOAD_OP_LOAD,
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -5390,8 +5525,9 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
          .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
          .renderArea = { { 0, 0 }, { dst_ext.width, dst_ext.height } },
          .layerCount = 1U,
-         .colorAttachmentCount = 1U,
-         .pColorAttachments = &att,
+         .colorAttachmentCount = is_depth ? 0U : 1U,
+         .pColorAttachments = is_depth ? NULL : &att,
+         .pDepthAttachment = is_depth ? &att : NULL,
       };
 
       PVR_PER_ARCH(CmdBeginRendering)(cb_h, &ri);

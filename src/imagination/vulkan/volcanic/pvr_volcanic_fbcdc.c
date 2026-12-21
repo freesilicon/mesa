@@ -237,7 +237,8 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
 
    const bool is_ds = vk_format_is_depth_or_stencil(image->vk.format);
    const bool allow_gpu_xfer =
-      !is_ds && !device->volcanic.cpu_transfer &&
+      (!is_ds || image->vk.format == VK_FORMAT_D32_SFLOAT) &&
+      !device->volcanic.cpu_transfer &&
       pvr_volcanic_fbcdc_supports_gpu_transfer(image->vk.format);
 
    const VkImageUsageFlags required_usage =
@@ -246,7 +247,7 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    VkImageUsageFlags disallowed_usage =
       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
    if (!allow_gpu_xfer) {
-      /* Keep D/S + TRANSFER gated until GPU FBCDC D/S copy shaders exist. */
+      /* Keep other D/S + TRANSFER gated until GPU FBCDC D/S copy shaders exist. */
       disallowed_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    }
