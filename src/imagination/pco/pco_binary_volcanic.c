@@ -4647,6 +4647,7 @@ static enum pco_volcanic_cc vmap_exec_cnd(enum pco_exec_cnd cnd)
 }
 
 static bool vmap_sr(const struct pvr_device_info *dev_info,
+                    mesa_shader_stage stage,
                     unsigned pco_sr,
                     uint16_t *volcanic_sr_out)
 {
@@ -4660,10 +4661,10 @@ static bool vmap_sr(const struct pvr_device_info *dev_info,
                   : 5U;
       /* On CSF5+, SR[56] (LOCAL_ADDR_INST_NUM, 0..127) is the hardware
        * per-workgroup local-memory block ID shared identically across all
-       * waves in a workgroup. On CSF4, SR[56] reads 0, so single-slot
+       * waves in a compute workgroup. Fragment tasks and CSF4 single-slot
        * workgroups use hardware USC slot ID SR[11] (0..63).
        */
-      *volcanic_sr_out = cdm_csf < 5U
+      *volcanic_sr_out = (stage != MESA_SHADER_COMPUTE || cdm_csf < 5U)
                             ? PCO_VOLCANIC_SR_SLOT_NUM
                             : PCO_VOLCANIC_SR_LOCAL_ADDR_INST_NUM;
       return true;
@@ -4961,7 +4962,9 @@ static bool vmap_ref(struct vemit_ctx *vc, pco_ref ref, struct pco_volcanic_reg 
 
    case PCO_REG_CLASS_SPEC: {
       uint16_t vsr = 0;
-      if (!vmap_sr(vc->pco_ctx ? vc->pco_ctx->dev_info : NULL, ref.val, &vsr))
+      if (!vmap_sr(vc->pco_ctx ? vc->pco_ctx->dev_info : NULL,
+                   vc->shader ? vc->shader->stage : MESA_SHADER_COMPUTE,
+                   ref.val, &vsr))
          return false;
       *out = pco_vreg(PCO_VOLCANIC_BANK_SR, vsr);
       return true;
@@ -8122,6 +8125,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
       break;
    }
 
+   case PCO_OP_QUAD_SWAP_X:
+   case PCO_OP_QUAD_SWAP_Y:
    case PCO_OP_FDSX:
    case PCO_OP_FDSXF:
    case PCO_OP_FDSY:
@@ -8158,6 +8163,8 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
        * fine SPIR-V/GLSL derivative requirements.
        */
       const enum pco_volcanic_fop_op fop =
+         instr->op == PCO_OP_QUAD_SWAP_X ? PCO_VOLCANIC_FOP_QUAD_SWAP_X :
+         instr->op == PCO_OP_QUAD_SWAP_Y ? PCO_VOLCANIC_FOP_QUAD_SWAP_Y :
          (instr->op == PCO_OP_FDSX || instr->op == PCO_OP_FDSXF)
             ? PCO_VOLCANIC_FOP_FDSX_FINE
             : PCO_VOLCANIC_FOP_FDSY_FINE;

@@ -166,6 +166,11 @@ typedef struct _pco_fs_data {
    bool gpl_defer_epilogue; /** Write raw color outputs to reserved TEMP ABI regs. */
    bool gpl_epilogue; /** Read raw color inputs from reserved TEMP ABI regs. */
    pco_range gpl_dual_src_output; /** Reserved TEMP range for dual-source RT0 index=1. */
+
+   /* Per-slot global subgroup scratch BO (only when FS uses cross-lane ops). */
+   pco_range shmem;
+   bool global_shmem;
+   uint32_t global_shmem_size;
 } pco_fs_data;
 
 #define PCO_VOLCANIC_MAX_UBO_SH_SPANS 24U
