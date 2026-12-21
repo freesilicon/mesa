@@ -3269,6 +3269,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                              struct pvr_volcanic_sub_cmd *source,
                                              bool wait_for_args,
                                              uint32_t xfb_offsets[PVR_XFB_MAX_BUFFERS],
+                                             struct pvr_volcanic_xfb_query_state *xfb_query,
                                              bool *accepted_out)
 {
    struct pvr_device *device = queue->device;
@@ -3286,6 +3287,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
 
    struct pvr_volcanic_cmd_buffer work = { 0 };
    memcpy(work.xfb.offsets, xfb_offsets, sizeof(work.xfb.offsets));
+   if (xfb_query)
+      work.xfb_query = *xfb_query;
    work.expand_queue = queue;
    work.expand_accepted = false;
    /* The large host-side draw caches are scratch, not part of the recorded
@@ -3349,6 +3352,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
             if (result == VK_SUCCESS && kicked) {
                bool deferred_ok = false;
                if (work.xfb_counter_writes.size == 0U &&
+                   work.xfb_query_writes.size == 0U &&
                    queue->volcanic_wait_sync) {
                   int batch_fd = -1;
                   if (vk_sync_export_sync_file(&device->vk,
@@ -3417,6 +3421,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
    if (result == VK_SUCCESS)
       result = pvr_volcanic_write_xfb_counters(&work, accepted_out);
    memcpy(xfb_offsets, work.xfb.offsets, sizeof(work.xfb.offsets));
+   if (xfb_query)
+      *xfb_query = work.xfb_query;
    if (submitted && !waited) {
       /* GPU may still be reading expanded streams/tables, direct-draw state
        * referenced from recorded, or the render-target dataset; retain all
@@ -3516,10 +3522,11 @@ static VkResult pvr_volcanic_copy_query_results_to_buffer(
    if (!pool || !dst || !dst->vma || !dst->vma->bo)
       return VK_ERROR_MEMORY_MAP_FAILED;
 
+   const uint32_t value_count = MAX2(1U, pool->query_report_count);
    const VkDeviceSize elem_size =
       ((op->flags & VK_QUERY_RESULT_64_BIT) ? sizeof(uint64_t)
                                            : sizeof(uint32_t)) *
-      ((op->flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 2U : 1U);
+      (value_count + ((op->flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ? 1U : 0U));
    const VkDeviceSize copy_span =
       op->query_count > 1U ? (op->query_count - 1U) * op->stride + elem_size
                            : elem_size;
@@ -3547,22 +3554,26 @@ static VkResult pvr_volcanic_copy_query_results_to_buffer(
    uint8_t *out = (uint8_t *)view.data;
    for (uint32_t i = 0U; i < op->query_count; i++) {
       const uint32_t query_idx = op->first_query + i;
-      uint64_t value = 0ULL;
+      uint64_t values[2] = { 0ULL, 0ULL };
+      uint32_t got_count = 0U;
       bool available = false;
-      result = pvr_query_get_single_result(
+      result = pvr_query_get_results(
          device,
          pool,
          query_idx,
          (op->flags & VK_QUERY_RESULT_WAIT_BIT) != 0U,
-         &value,
+         values,
+         &got_count,
          &available);
       if (result != VK_SUCCESS)
          break;
 
-      if (available || (op->flags & VK_QUERY_RESULT_PARTIAL_BIT))
-         pvr_write_query_to_buffer(out, op->flags, 0U, value);
+      if (available || (op->flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+         for (uint32_t r = 0U; r < got_count; r++)
+            pvr_write_query_to_buffer(out, op->flags, r, values[r]);
+      }
       if (op->flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-         pvr_write_query_to_buffer(out, op->flags, 1U, available ? 1ULL : 0ULL);
+         pvr_write_query_to_buffer(out, op->flags, got_count, available ? 1ULL : 0ULL);
 
       out += op->stride;
    }
@@ -3577,11 +3588,44 @@ static VkResult pvr_volcanic_execute_query_ops(
    struct pvr_queue *queue,
    const struct util_dynarray *ops_arr,
    bool wait_top_of_pipe,
+   struct pvr_volcanic_xfb_query_state *xfb_query,
    bool *accepted_out)
 {
    bool waited_for_visibility = false;
    util_dynarray_foreach (ops_arr, struct pvr_volcanic_query_op, op) {
       switch (op->kind) {
+      case PVR_VOLCANIC_QUERY_OP_BEGIN_XFB: {
+         VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
+         if (xfb_query && pool && op->query_stream < PVR_VOLCANIC_XFB_MAX_STREAMS &&
+             op->first_query < pool->query_count) {
+            xfb_query->streams[op->query_stream] = (struct pvr_volcanic_xfb_query_slot){
+               .pool = pool,
+               .query = op->first_query,
+            };
+            xfb_query->active_mask |= BITFIELD_BIT(op->query_stream);
+         }
+         break;
+      }
+      case PVR_VOLCANIC_QUERY_OP_END_XFB: {
+         VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
+         if (xfb_query && pool && op->query_stream < PVR_VOLCANIC_XFB_MAX_STREAMS &&
+             (xfb_query->active_mask & BITFIELD_BIT(op->query_stream))) {
+            VkResult result = pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+            if (result != VK_SUCCESS)
+               return result;
+            const struct pvr_volcanic_xfb_query_slot *slot =
+               &xfb_query->streams[op->query_stream];
+            pvr_query_pool_write_xfb_result(slot->pool,
+                                            slot->query,
+                                            slot->prims_written,
+                                            slot->prims_needed);
+            xfb_query->active_mask &= ~BITFIELD_BIT(op->query_stream);
+            xfb_query->streams[op->query_stream].pool = NULL;
+            if (accepted_out)
+               *accepted_out = true;
+         }
+         break;
+      }
       case PVR_VOLCANIC_QUERY_OP_END_OCCLUSION: {
          VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
          /* The fragment fence covers all ISP writes in this render. Wait
@@ -3747,6 +3791,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                       vk);
 
       uint32_t xfb_offsets[PVR_XFB_MAX_BUFFERS] = { 0 };
+      struct pvr_volcanic_xfb_query_state xfb_query = { 0 };
       bool previous_plain_indirect = false;
       list_for_each_entry (struct pvr_volcanic_sub_cmd,
                            sub_cmd,
@@ -3835,6 +3880,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                     queue,
                                                     &sub_cmd->query_ops,
                                                     false,
+                                                    &xfb_query,
                                                     &any_work_accepted);
             if (result != VK_SUCCESS)
                goto out;
@@ -3846,6 +3892,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   queue,
                   &sub_cmd->pre_timestamp_ops,
                   false,
+                  NULL,
                   &any_work_accepted);
                if (result != VK_SUCCESS)
                   goto out;
@@ -3856,6 +3903,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                      sub_cmd,
                                                      wait_for_args,
                                                      xfb_offsets,
+                                                     &xfb_query,
                                                      &any_work_accepted);
                if (result != VK_SUCCESS)
                   goto out;
@@ -3884,6 +3932,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                        queue,
                                                        &sub_cmd->query_ops,
                                                        true,
+                                                       &xfb_query,
                                                        &any_work_accepted);
                if (result != VK_SUCCESS)
                   goto out;
@@ -3894,6 +3943,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   queue,
                   &sub_cmd->post_timestamp_ops,
                   true,
+                  NULL,
                   &any_work_accepted);
                if (result != VK_SUCCESS)
                   goto out;

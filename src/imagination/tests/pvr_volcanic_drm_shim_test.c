@@ -34,6 +34,7 @@
 #include "pvr_winsys.h"
 #include "pco/pco_volcanic_isa.h"
 #include "volcanic/pvr_volcanic_private.h"
+#include "pvr_query.h"
 
 struct test_cache_entry {
    size_t data_size_off;
@@ -15589,8 +15590,279 @@ static void check_cs_quad_and_ssc(void)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static int run_xfb_queries_test(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance);
+
+   const VkApplicationInfo app_info = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .apiVersion = VK_API_VERSION_1_3,
+   };
+   const VkInstanceCreateInfo inst_ci = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app_info,
+   };
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&inst_ci, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkGetPhysicalDeviceProperties2);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t dev_count = 0;
+   assert(p_vkEnumeratePhysicalDevices(instance, &dev_count, NULL) == VK_SUCCESS);
+   assert(dev_count > 0);
+   VkPhysicalDevice pdevs[8];
+   assert(p_vkEnumeratePhysicalDevices(instance, &dev_count, pdevs) == VK_SUCCESS);
+   VkPhysicalDevice pdev = pdevs[0];
+
+   VkPhysicalDeviceTransformFeedbackPropertiesEXT xfb_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT,
+   };
+   VkPhysicalDeviceProperties2 props2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+      .pNext = &xfb_props,
+   };
+   p_vkGetPhysicalDeviceProperties2(pdev, &props2);
+   assert(xfb_props.transformFeedbackQueries == VK_TRUE);
+   assert(xfb_props.maxTransformFeedbackStreams == 4U);
+
+   const float queue_prio = 1.0f;
+   const VkDeviceQueueCreateInfo queue_ci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0,
+      .queueCount = 1,
+      .pQueuePriorities = &queue_prio,
+   };
+   const char *enabled_extensions[] = {
+      VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,
+   };
+   const VkPhysicalDeviceTransformFeedbackFeaturesEXT xfb_features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
+      .transformFeedback = VK_TRUE,
+      .geometryStreams = VK_TRUE,
+   };
+   const VkDeviceCreateInfo dev_ci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &xfb_features,
+      .queueCreateInfoCount = 1,
+      .pQueueCreateInfos = &queue_ci,
+      .enabledExtensionCount = ARRAY_SIZE(enabled_extensions),
+      .ppEnabledExtensionNames = enabled_extensions,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &dev_ci, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkGetDeviceQueue);
+   LOAD_DEV(vkCreateQueryPool);
+   LOAD_DEV(vkDestroyQueryPool);
+   LOAD_DEV(vkResetQueryPool);
+   LOAD_DEV(vkGetQueryPoolResults);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkMapMemory);
+   LOAD_DEV(vkUnmapMemory);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdResetQueryPool);
+   LOAD_DEV(vkCmdBeginQueryIndexedEXT);
+   LOAD_DEV(vkCmdEndQueryIndexedEXT);
+   LOAD_DEV(vkCmdCopyQueryPoolResults);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+
+   VkQueue queue = VK_NULL_HANDLE;
+   p_vkGetDeviceQueue(device, 0, 0, &queue);
+
+   VkQueryPool qp = VK_NULL_HANDLE;
+   const VkQueryPoolCreateInfo qp_ci = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT,
+      .queryCount = 4U,
+   };
+   assert(p_vkCreateQueryPool(device, &qp_ci, NULL, &qp) == VK_SUCCESS);
+   struct pvr_query_pool *pool = pvr_query_pool_from_handle(qp);
+   assert(pool->query_report_count == 2U);
+   assert(pool->result_elem_stride == 16U);
+
+   /* Reset and verify unavailable semantics. */
+   p_vkResetQueryPool(device, qp, 0U, 4U);
+   uint64_t r64[3] = { 0xdeadULL, 0xbeefULL, 0xcafeULL };
+   assert(p_vkGetQueryPoolResults(device, qp, 0U, 1U, sizeof(r64), r64,
+                                  sizeof(r64),
+                                  VK_QUERY_RESULT_64_BIT |
+                                     VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ==
+          VK_NOT_READY);
+   assert(r64[0] == 0xdeadULL && r64[1] == 0xbeefULL && r64[2] == 0ULL);
+
+   /* PARTIAL_BIT on unavailable query returns VK_SUCCESS and zeroes. */
+   assert(p_vkGetQueryPoolResults(device, qp, 0U, 1U, sizeof(r64), r64,
+                                  sizeof(r64),
+                                  VK_QUERY_RESULT_64_BIT |
+                                     VK_QUERY_RESULT_PARTIAL_BIT |
+                                     VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ==
+          VK_SUCCESS);
+   assert(r64[0] == 0ULL && r64[1] == 0ULL && r64[2] == 0ULL);
+
+   /* Direct 64-bit result check: two separate values (NOT summed!), 32/64 + avail. */
+   const uint64_t expected_written = 0x100000002ULL;
+   const uint64_t expected_needed = 0x200000005ULL;
+   uint64_t *res_map = (uint64_t *)((uint8_t *)pool->result_buffer->bo->bo->map +
+                                    pool->result_buffer->offset +
+                                    2U * pool->result_elem_stride);
+   uint32_t *avail_map = (uint32_t *)((uint8_t *)pool->availability_buffer->bo->bo->map +
+                                      pool->availability_buffer->offset);
+   res_map[0] = expected_written;
+   res_map[1] = expected_needed;
+   avail_map[2] = 1U;
+
+   assert(p_vkGetQueryPoolResults(device, qp, 2U, 1U, sizeof(r64), r64,
+                                  sizeof(r64),
+                                  VK_QUERY_RESULT_64_BIT |
+                                     VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ==
+          VK_SUCCESS);
+   assert(r64[0] == expected_written);
+   assert(r64[1] == expected_needed);
+   assert(r64[2] == 1ULL);
+
+   uint32_t r32[3] = { 0U, 0U, 0U };
+   assert(p_vkGetQueryPoolResults(device, qp, 2U, 1U, sizeof(r32), r32,
+                                  sizeof(r32),
+                                  VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) ==
+          VK_SUCCESS);
+   assert(r32[0] == (uint32_t)expected_written);
+   assert(r32[1] == (uint32_t)expected_needed);
+   assert(r32[2] == 1U);
+
+   /* Reset clears BOTH availability and result buffer. */
+   p_vkResetQueryPool(device, qp, 2U, 1U);
+   assert(avail_map[2] == 0U && res_map[0] == 0ULL && res_map[1] == 0ULL);
+
+   /* Empty queries on stream 0 and stream 3 + CmdCopyQueryPoolResults. */
+   VkBuffer dst = VK_NULL_HANDLE;
+   const VkBufferCreateInfo bci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 256U,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+   };
+   assert(p_vkCreateBuffer(device, &bci, NULL, &dst) == VK_SUCCESS);
+   VkMemoryRequirements mreq = { 0 };
+   p_vkGetBufferMemoryRequirements(device, dst, &mreq);
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   const VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mreq.size,
+      .memoryTypeIndex = find_host_visible_mem_type(device, mreq.memoryTypeBits),
+   };
+   assert(p_vkAllocateMemory(device, &mai, NULL, &mem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, dst, mem, 0U) == VK_SUCCESS);
+
+   uint8_t *dst_map = NULL;
+   assert(p_vkMapMemory(device, mem, 0U, 256U, 0U, (void **)&dst_map) == VK_SUCCESS);
+   memset(dst_map, 0xaa, 256U);
+
+   VkCommandPool cp = VK_NULL_HANDLE;
+   const VkCommandPoolCreateInfo cp_ci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .queueFamilyIndex = 0,
+   };
+   assert(p_vkCreateCommandPool(device, &cp_ci, NULL, &cp) == VK_SUCCESS);
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   const VkCommandBufferAllocateInfo cb_ai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cp,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   assert(p_vkAllocateCommandBuffers(device, &cb_ai, &cb) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo cb_bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(p_vkBeginCommandBuffer(cb, &cb_bi) == VK_SUCCESS);
+   p_vkCmdResetQueryPool(cb, qp, 0U, 4U);
+   p_vkCmdBeginQueryIndexedEXT(cb, qp, 0U, 0U, 0U);
+   p_vkCmdBeginQueryIndexedEXT(cb, qp, 1U, 0U, 3U);
+   p_vkCmdEndQueryIndexedEXT(cb, qp, 0U, 0U);
+   p_vkCmdEndQueryIndexedEXT(cb, qp, 1U, 3U);
+   p_vkCmdCopyQueryPoolResults(cb, qp, 0U, 2U, dst, 0U, 24U,
+                               VK_QUERY_RESULT_64_BIT |
+                                  VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+                                  VK_QUERY_RESULT_WAIT_BIT);
+   p_vkCmdCopyQueryPoolResults(cb, qp, 0U, 2U, dst, 64U, 12U,
+                               VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+                                  VK_QUERY_RESULT_WAIT_BIT);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   const VkSubmitInfo si = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &cb,
+   };
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   const uint64_t *c64 = (const uint64_t *)dst_map;
+   assert(c64[0] == 0ULL && c64[1] == 0ULL && c64[2] == 1ULL);
+   assert(c64[3] == 0ULL && c64[4] == 0ULL && c64[5] == 1ULL);
+   const uint32_t *c32 = (const uint32_t *)(dst_map + 64U);
+   assert(c32[0] == 0U && c32[1] == 0U && c32[2] == 1U);
+   assert(c32[3] == 0U && c32[4] == 0U && c32[5] == 1U);
+
+   /* Out-of-range stream index must fail command buffer recording. */
+   VkCommandBuffer bad_cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &cb_ai, &bad_cb) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(bad_cb, &cb_bi) == VK_SUCCESS);
+   p_vkCmdBeginQueryIndexedEXT(bad_cb, qp, 0U, 0U, 4U);
+   assert(p_vkEndCommandBuffer(bad_cb) == VK_ERROR_FEATURE_NOT_PRESENT);
+
+   p_vkUnmapMemory(device, mem);
+   p_vkDestroyCommandPool(device, cp, NULL);
+   p_vkFreeMemory(device, mem, NULL);
+   p_vkDestroyBuffer(device, dst, NULL);
+   p_vkDestroyQueryPool(device, qp, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   printf("PASS: VK_EXT_transform_feedback transformFeedbackQueries (64/32/avail/partial/reset/copy/streams)\n");
+   return 0;
+}
+
+static void check_xfb_queries(void)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
+      assert(setenv("PVR_TEST_XFB_QUERIES_CHILD", "1", 1) == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
+   if (getenv("PVR_TEST_XFB_QUERIES_CHILD"))
+      return run_xfb_queries_test();
    if (getenv("PVR_TEST_CS_QUAD_SSC_CHILD"))
       return run_cs_quad_and_ssc();
    if (getenv("PVR_TEST_CSF4_LOCAL_ID_CHILD"))
@@ -15636,5 +15908,6 @@ int main(void)
    check_csf4_local_id_keeps_wgid("71.2.2448.1212", false);
    check_tess_gen_dedup_and_sharing("70.3.2448.1042");
    check_cs_quad_and_ssc();
+   check_xfb_queries();
    return 0;
 }
