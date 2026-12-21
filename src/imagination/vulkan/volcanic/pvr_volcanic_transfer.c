@@ -1805,6 +1805,13 @@ void pvr_volcanic_finish_gpu_xfer(struct pvr_device *device, bool unquiesced)
    }
    device->volcanic.fbcdc_b2i_pipe_count = 0U;
 
+   for (uint32_t i = 0U; i < device->volcanic.fbcdc_extra_b2i_pipe_count; i++) {
+      pvr_volcanic_destroy_internal_pipeline(
+         device, device->volcanic.fbcdc_extra_b2i_pipes[i].pipe, unquiesced);
+      device->volcanic.fbcdc_extra_b2i_pipes[i].pipe = VK_NULL_HANDLE;
+   }
+   device->volcanic.fbcdc_extra_b2i_pipe_count = 0U;
+
    for (uint32_t i = 0U; i < device->volcanic.fbcdc_i2i_pipe_count; i++) {
       pvr_volcanic_destroy_internal_pipeline(
          device, device->volcanic.fbcdc_i2i_pipes[i].pipe, unquiesced);
@@ -1858,6 +1865,9 @@ void pvr_volcanic_finish_gpu_xfer(struct pvr_device *device, bool unquiesced)
    pvr_volcanic_destroy_internal_pipeline(
       device, device->volcanic.fbcdc_rgba8_i2b_pipe, unquiesced);
    device->volcanic.fbcdc_rgba8_i2b_pipe = VK_NULL_HANDLE;
+   pvr_volcanic_destroy_internal_pipeline(
+      device, device->volcanic.fbcdc_extra_i2b_pipe, unquiesced);
+   device->volcanic.fbcdc_extra_i2b_pipe = VK_NULL_HANDLE;
    pvr_volcanic_destroy_internal_pipeline(
       device, device->volcanic.fbcdc_bgra8_i2b_pipe, unquiesced);
    device->volcanic.fbcdc_bgra8_i2b_pipe = VK_NULL_HANDLE;
@@ -4106,13 +4116,247 @@ static nir_shader *build_rgba8_i2b_cs(bool bgra)
    return b.shader;
 }
 
+static void store_u16_le(nir_builder *b, nir_def *addr, nir_def *val)
+{
+   nir_store_global_2x32(b, nir_u2u8(b, val), addr,
+                         .write_mask = 0x1, .align_mul = 1);
+   nir_def *addr1 = nir_build_addr_iadd(b, addr, nir_address_format_2x32bit_global,
+                                        nir_var_mem_global, nir_imm_int(b, 1));
+   nir_store_global_2x32(b, nir_u2u8(b, nir_ushr_imm(b, val, 8)), addr1,
+                         .write_mask = 0x1, .align_mul = 1);
+}
+
+static void store_u32_le(nir_builder *b, nir_def *addr, nir_def *val,
+                         nir_def *aligned4)
+{
+   nir_push_if(b, aligned4);
+   nir_store_global_2x32(b, val, addr, .write_mask = 0x1, .align_mul = 4);
+   nir_push_else(b, NULL);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *ai = i ? nir_build_addr_iadd(b, addr, nir_address_format_2x32bit_global,
+                                            nir_var_mem_global, nir_imm_int(b, i))
+                      : addr;
+      nir_store_global_2x32(b, nir_u2u8(b, nir_ushr_imm(b, val, i * 8)), ai,
+                            .write_mask = 0x1, .align_mul = 1);
+   }
+   nir_pop_if(b, NULL);
+}
+
+static nir_def *load_u16_le(nir_builder *b, nir_def *addr)
+{
+   nir_def *b0 = nir_u2u32(b, nir_load_global_2x32(b, 1, 8, addr, .align_mul = 1));
+   nir_def *addr1 = nir_build_addr_iadd(b, addr, nir_address_format_2x32bit_global,
+                                        nir_var_mem_global, nir_imm_int(b, 1));
+   nir_def *b1 = nir_u2u32(b, nir_load_global_2x32(b, 1, 8, addr1, .align_mul = 1));
+   return nir_ior(b, b0, nir_ishl_imm(b, b1, 8));
+}
+
+static nir_def *load_u32_le(nir_builder *b, nir_def *addr, nir_def *aligned4)
+{
+   nir_variable *res = nir_local_variable_create(b->impl, glsl_uint_type(), "u32");
+   nir_push_if(b, aligned4);
+   nir_store_var(b, res, nir_load_global_2x32(b, 1, 32, addr, .align_mul = 4), 1);
+   nir_push_else(b, NULL);
+   nir_def *val = nir_imm_int(b, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *ai = i ? nir_build_addr_iadd(b, addr, nir_address_format_2x32bit_global,
+                                            nir_var_mem_global, nir_imm_int(b, i))
+                      : addr;
+      nir_def *bi = nir_u2u32(b, nir_load_global_2x32(b, 1, 8, ai, .align_mul = 1));
+      val = nir_ior(b, val, nir_ishl_imm(b, bi, i * 8));
+   }
+   nir_store_var(b, res, val, 1);
+   nir_pop_if(b, NULL);
+   return nir_load_var(b, res);
+}
+
+static nir_shader *build_fbcdc_extra_i2b_cs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "pvr_fbcdc_extra_i2b");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "image");
+   nir_deref_instr *src = nir_build_deref_var(&b, tex);
+   nir_def *dst = i2b_load(&b, offsetof(struct fbcdc_i2b_constants, dst_va), 2);
+   nir_def *pitch =
+      i2b_load(&b, offsetof(struct fbcdc_i2b_constants, dst_row_pitch), 1);
+   nir_def *width =
+      i2b_load(&b, offsetof(struct fbcdc_i2b_constants, width), 1);
+   nir_def *height =
+      i2b_load(&b, offsetof(struct fbcdc_i2b_constants, height), 1);
+   nir_def *origin =
+      i2b_load(&b, offsetof(struct fbcdc_i2b_constants, src_x0), 2);
+   nir_def *mode =
+      i2b_load(&b, offsetof(struct fbcdc_i2b_constants, mode), 1);
+   nir_def *flags =
+      i2b_load(&b, offsetof(struct fbcdc_i2b_constants, flags), 1);
+   nir_def *xy = nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2);
+   nir_def *x = nir_channel(&b, xy, 0);
+   nir_def *y = nir_channel(&b, xy, 1);
+
+   nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, width), nir_ult(&b, y, height)));
+   nir_def *coord = nir_iadd(&b, origin, xy);
+   nir_def *color = nir_txf(&b, coord, .texture_deref = src,
+                            .lod = nir_imm_int(&b, 0));
+   nir_def *aligned4 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1U), 0U);
+   nir_def *row_off = nir_imul(&b, y, pitch);
+   nir_def *rg_xy = nir_trim_vector(&b, color, 2);
+
+   /* 7: R8_UNORM (1B) */
+   nir_push_if(&b, nir_ieq_imm(&b, mode, 7U));
+   nir_def *a7 = nir_build_addr_iadd(&b, dst, nir_address_format_2x32bit_global,
+                                     nir_var_mem_global, nir_iadd(&b, row_off, x));
+   nir_store_global_2x32(&b, nir_u2u8(&b, nir_pack_unorm_4x8(&b, color)), a7,
+                         .write_mask = 0x1, .align_mul = 1);
+   nir_push_else(&b, NULL);
+   /* 8: R8G8_UNORM (2B), 9: R16_UNORM (2B), 10: R16_SFLOAT (2B) */
+   nir_push_if(&b, nir_ule_imm(&b, mode, 10U));
+   nir_def *a2 = nir_build_addr_iadd(&b, dst, nir_address_format_2x32bit_global,
+                                     nir_var_mem_global,
+                                     nir_iadd(&b, row_off, nir_ishl_imm(&b, x, 1)));
+   nir_def *p2 = nir_bcsel(&b, nir_ieq_imm(&b, mode, 8U),
+                           nir_pack_unorm_4x8(&b, color),
+                           nir_bcsel(&b, nir_ieq_imm(&b, mode, 9U),
+                                     nir_pack_unorm_2x16(&b, rg_xy),
+                                     nir_pack_half_2x16(&b, rg_xy)));
+   store_u16_le(&b, a2, p2);
+   nir_push_else(&b, NULL);
+   /* 11: R16G16_SFLOAT (4B), 13: R16G16_UNORM (4B) */
+   nir_push_if(&b, nir_ior(&b, nir_ieq_imm(&b, mode, 11U),
+                           nir_ieq_imm(&b, mode, 13U)));
+   nir_def *a4 = nir_build_addr_iadd(&b, dst, nir_address_format_2x32bit_global,
+                                     nir_var_mem_global,
+                                     nir_iadd(&b, row_off, nir_ishl_imm(&b, x, 2)));
+   nir_def *p4 = nir_bcsel(&b, nir_ieq_imm(&b, mode, 11U),
+                           nir_pack_half_2x16(&b, rg_xy),
+                           nir_pack_unorm_2x16(&b, rg_xy));
+   store_u32_le(&b, a4, p4, aligned4);
+   nir_push_else(&b, NULL);
+   /* 12: R32G32_SFLOAT (8B) */
+   nir_def *a8 = nir_build_addr_iadd(&b, dst, nir_address_format_2x32bit_global,
+                                     nir_var_mem_global,
+                                     nir_iadd(&b, row_off, nir_ishl_imm(&b, x, 3)));
+   store_u32_le(&b, a8, nir_channel(&b, color, 0), aligned4);
+   nir_def *a8_hi = nir_build_addr_iadd(&b, a8, nir_address_format_2x32bit_global,
+                                        nir_var_mem_global, nir_imm_int(&b, 4));
+   store_u32_le(&b, a8_hi, nir_channel(&b, color, 1), aligned4);
+   nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static nir_shader *build_fbcdc_extra_b2i_fs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                                  "pvr_fbcdc_extra_b2i");
+   nir_def *src_va = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, 32), .range = 68);
+   nir_def *pitch = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 40), .range = 68);
+   nir_def *dst_x0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 44), .range = 68);
+   nir_def *dst_y0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 48), .range = 68);
+   nir_def *mode = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 52), .range = 68);
+   nir_def *flags = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 56), .range = 68);
+   nir_def *width = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 60), .range = 68);
+   nir_def *height = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 64), .range = 68);
+
+   nir_def *frag = nir_f2u32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+   nir_def *fx = nir_channel(&b, frag, 0);
+   nir_def *fy = nir_channel(&b, frag, 1);
+   nir_def *x = nir_isub(&b, fx, dst_x0);
+   nir_def *y = nir_isub(&b, fy, dst_y0);
+
+   nir_variable *out_var = nir_local_variable_create(b.impl, glsl_vec4_type(), "rgba");
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+   nir_def *one = nir_imm_float(&b, 1.0f);
+   nir_store_var(&b, out_var, nir_vec4(&b, zero, zero, zero, one), 0xf);
+
+   /* Guard 2x2 helper invocations outside the scissored sub-rect so odd
+    * dst_x0/dst_y0 or right/bottom edges cannot underflow/overflow src_va.
+    */
+   nir_def *in_x = nir_iand(&b, nir_uge(&b, fx, dst_x0), nir_ult(&b, x, width));
+   nir_def *in_y = nir_iand(&b, nir_uge(&b, fy, dst_y0), nir_ult(&b, y, height));
+   nir_push_if(&b, nir_iand(&b, in_x, in_y));
+
+   nir_def *row_off = nir_imul(&b, y, pitch);
+   nir_def *aligned4 = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1U), 0U);
+
+   /* 7: R8_UNORM (1B) */
+   nir_push_if(&b, nir_ieq_imm(&b, mode, 7U));
+   nir_def *a7 = nir_build_addr_iadd(&b, src_va, nir_address_format_2x32bit_global,
+                                     nir_var_mem_global, nir_iadd(&b, row_off, x));
+   nir_def *b0 = nir_u2u32(&b, nir_load_global_2x32(&b, 1, 8, a7, .align_mul = 1));
+   nir_store_var(&b, out_var, nir_unpack_unorm_4x8(&b, b0), 0xf);
+   nir_push_else(&b, NULL);
+   /* 8: R8G8_UNORM (2B), 9: R16_UNORM (2B), 10: R16_SFLOAT (2B) */
+   nir_push_if(&b, nir_ule_imm(&b, mode, 10U));
+   nir_def *a2 = nir_build_addr_iadd(&b, src_va, nir_address_format_2x32bit_global,
+                                     nir_var_mem_global,
+                                     nir_iadd(&b, row_off, nir_ishl_imm(&b, x, 1)));
+   nir_def *u2 = load_u16_le(&b, a2);
+   nir_def *c8 = nir_unpack_unorm_4x8(&b, u2);
+   nir_def *u9 = nir_unpack_unorm_2x16(&b, u2);
+   nir_def *u10 = nir_unpack_half_2x16(&b, u2);
+   nir_def *c9 = nir_vec4(&b, nir_channel(&b, u9, 0), zero, zero, one);
+   nir_def *c10 = nir_vec4(&b, nir_channel(&b, u10, 0), zero, zero, one);
+   nir_store_var(&b, out_var,
+                 nir_bcsel(&b, nir_ieq_imm(&b, mode, 8U), c8,
+                           nir_bcsel(&b, nir_ieq_imm(&b, mode, 9U), c9, c10)),
+                 0xf);
+   nir_push_else(&b, NULL);
+   /* 11: R16G16_SFLOAT (4B), 13: R16G16_UNORM (4B) */
+   nir_push_if(&b, nir_ior(&b, nir_ieq_imm(&b, mode, 11U),
+                           nir_ieq_imm(&b, mode, 13U)));
+   nir_def *a4 = nir_build_addr_iadd(&b, src_va, nir_address_format_2x32bit_global,
+                                     nir_var_mem_global,
+                                     nir_iadd(&b, row_off, nir_ishl_imm(&b, x, 2)));
+   nir_def *u4 = load_u32_le(&b, a4, aligned4);
+   nir_def *rg = nir_bcsel(&b, nir_ieq_imm(&b, mode, 11U),
+                           nir_unpack_half_2x16(&b, u4),
+                           nir_unpack_unorm_2x16(&b, u4));
+   nir_store_var(&b, out_var,
+                 nir_vec4(&b, nir_channel(&b, rg, 0), nir_channel(&b, rg, 1),
+                          zero, one),
+                 0xf);
+   nir_push_else(&b, NULL);
+   /* 12: R32G32_SFLOAT (8B) */
+   nir_def *a8 = nir_build_addr_iadd(&b, src_va, nir_address_format_2x32bit_global,
+                                     nir_var_mem_global,
+                                     nir_iadd(&b, row_off, nir_ishl_imm(&b, x, 3)));
+   nir_def *lo = load_u32_le(&b, a8, aligned4);
+   nir_def *a8_hi = nir_build_addr_iadd(&b, a8, nir_address_format_2x32bit_global,
+                                        nir_var_mem_global, nir_imm_int(&b, 4));
+   nir_def *hi = load_u32_le(&b, a8_hi, aligned4);
+   nir_store_var(&b, out_var, nir_vec4(&b, lo, hi, zero, one), 0xf);
+   nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "outColor");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, nir_load_var(&b, out_var), 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
 static bool pvr_volcanic_ensure_fbcdc_i2b(struct pvr_device *device,
                                           bool wide,
+                                          bool extra,
                                           bool bgra)
 {
-   VkPipeline *pipe = wide ? (bgra ? &device->volcanic.fbcdc_bgra8_i2b_pipe
-                                   : &device->volcanic.fbcdc_rgba8_i2b_pipe)
-                           : &device->volcanic.fbcdc_i2b_pipe;
+   VkPipeline *pipe = extra ? &device->volcanic.fbcdc_extra_i2b_pipe
+                      : (wide ? (bgra ? &device->volcanic.fbcdc_bgra8_i2b_pipe
+                                      : &device->volcanic.fbcdc_rgba8_i2b_pipe)
+                              : &device->volcanic.fbcdc_i2b_pipe);
    simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
    if (*pipe != VK_NULL_HANDLE) {
       simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
@@ -4179,7 +4423,7 @@ static bool pvr_volcanic_ensure_fbcdc_i2b(struct pvr_device *device,
       .codeSize = sizeof(pvr_volcanic_fbcdc_i2b_cs_spv),
       .pCode = pvr_volcanic_fbcdc_i2b_cs_spv,
    };
-   if (!wide && !device->volcanic.fbcdc_i2b_cs &&
+   if (!wide && !extra && !device->volcanic.fbcdc_i2b_cs &&
        vk_common_CreateShaderModule(
           dev_h, &smci, NULL, &device->volcanic.fbcdc_i2b_cs) != VK_SUCCESS) {
       simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
@@ -4188,15 +4432,16 @@ static bool pvr_volcanic_ensure_fbcdc_i2b(struct pvr_device *device,
 
    const VkPipelineShaderStageNirCreateInfoMESA stage = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
-      .nir = wide ? build_rgba8_i2b_cs(bgra) : NULL,
+      .nir = extra ? build_fbcdc_extra_i2b_cs()
+                   : (wide ? build_rgba8_i2b_cs(bgra) : NULL),
    };
    const VkComputePipelineCreateInfo cpci = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
       .stage = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .pNext = wide ? &stage : NULL,
+         .pNext = (wide || extra) ? &stage : NULL,
          .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-         .module = wide ? VK_NULL_HANDLE : device->volcanic.fbcdc_i2b_cs,
+         .module = (wide || extra) ? VK_NULL_HANDLE : device->volcanic.fbcdc_i2b_cs,
          .pName = "main",
       },
       .layout = device->volcanic.fbcdc_i2b_pl,
@@ -4209,7 +4454,8 @@ static bool pvr_volcanic_ensure_fbcdc_i2b(struct pvr_device *device,
 }
 
 static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
-                                                          VkFormat dst_fmt)
+                                                          VkFormat dst_fmt,
+                                                          bool extra)
 {
    VkDevice dev_h = pvr_device_to_handle(device);
    simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
@@ -4222,7 +4468,7 @@ static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
       const VkPushConstantRange pc_range = {
          .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
          .offset = 0U,
-         .size = 60U,
+         .size = 68U,
       };
       const VkPipelineLayoutCreateInfo pl_ci = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -4236,7 +4482,7 @@ static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
       }
    }
 
-   if (device->volcanic.fbcdc_b2i_fs == VK_NULL_HANDLE) {
+   if (!extra && device->volcanic.fbcdc_b2i_fs == VK_NULL_HANDLE) {
       const VkShaderModuleCreateInfo fs_ci = {
          .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
          .codeSize = sizeof(pvr_volcanic_fbcdc_b2i_fs_spv),
@@ -4249,12 +4495,25 @@ static VkPipeline pvr_volcanic_get_fbcdc_b2i_pipeline(struct pvr_device *device,
       }
    }
 
-   VkPipeline pipe = pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
-      device, dst_fmt, device->volcanic.fbcdc_b2i_fs,
-      device->volcanic.fbcdc_b2i_pl, device->volcanic.fbcdc_b2i_pipes,
-      &device->volcanic.fbcdc_b2i_pipe_count,
-      ARRAY_SIZE(device->volcanic.fbcdc_b2i_pipes), VK_SAMPLE_COUNT_1_BIT,
-      VK_IMAGE_ASPECT_COLOR_BIT, VK_RESOLVE_MODE_NONE);
+   VkPipeline pipe = VK_NULL_HANDLE;
+   if (extra) {
+      nir_shader *fs_nir = build_fbcdc_extra_b2i_fs();
+      struct vk_shader_module mod = vk_shader_module_from_nir(fs_nir);
+      pipe = pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
+         device, dst_fmt, vk_shader_module_to_handle(&mod),
+         device->volcanic.fbcdc_b2i_pl, device->volcanic.fbcdc_extra_b2i_pipes,
+         &device->volcanic.fbcdc_extra_b2i_pipe_count,
+         ARRAY_SIZE(device->volcanic.fbcdc_extra_b2i_pipes), VK_SAMPLE_COUNT_1_BIT,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_RESOLVE_MODE_NONE);
+      ralloc_free(fs_nir);
+   } else {
+      pipe = pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
+         device, dst_fmt, device->volcanic.fbcdc_b2i_fs,
+         device->volcanic.fbcdc_b2i_pl, device->volcanic.fbcdc_b2i_pipes,
+         &device->volcanic.fbcdc_b2i_pipe_count,
+         ARRAY_SIZE(device->volcanic.fbcdc_b2i_pipes), VK_SAMPLE_COUNT_1_BIT,
+         VK_IMAGE_ASPECT_COLOR_BIT, VK_RESOLVE_MODE_NONE);
+   }
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return pipe;
 }
@@ -4392,6 +4651,7 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
 
    const uint64_t dst_va = buf->dev_addr.addr + r->bufferOffset;
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   const bool extra = mode >= 7U;
    /* Only full groups: no bounds checks in the wide shader. All four
     * texels must fit a single aligned store, with a 32-bit byte offset.
     */
@@ -4401,8 +4661,10 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
       r->imageExtent.width % 32U == 0U && r->imageExtent.height % 8U == 0U &&
       buf_row_pitch * r->imageExtent.height <= UINT32_MAX &&
       PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 0U) == 5U &&
-      pvr_volcanic_ensure_fbcdc_i2b(device, true, bgra);
-   if (!wide && !pvr_volcanic_ensure_fbcdc_i2b(device, false, false))
+      pvr_volcanic_ensure_fbcdc_i2b(device, true, false, bgra);
+   if (extra && !pvr_volcanic_ensure_fbcdc_i2b(device, false, true, false))
+      return false;
+   if (!extra && !wide && !pvr_volcanic_ensure_fbcdc_i2b(device, false, false, false))
       return false;
 
    VkDevice dev_h = pvr_device_to_handle(device);
@@ -4459,9 +4721,10 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
    cmd_buffer->compute_desc_sets[0] = &tmp_set;
    pvr_volcanic_dispatch_internal_compute(
       cmd_buffer,
-      wide ? (bgra ? device->volcanic.fbcdc_bgra8_i2b_pipe
-                   : device->volcanic.fbcdc_rgba8_i2b_pipe)
-           : device->volcanic.fbcdc_i2b_pipe,
+      extra ? device->volcanic.fbcdc_extra_i2b_pipe
+            : (wide ? (bgra ? device->volcanic.fbcdc_bgra8_i2b_pipe
+                            : device->volcanic.fbcdc_rgba8_i2b_pipe)
+                    : device->volcanic.fbcdc_i2b_pipe),
       device->volcanic.fbcdc_i2b_pl,
       &pc,
       sizeof(pc),
@@ -4486,7 +4749,7 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
       return false;
 
    const VkFormat view_fmt = pvr_volcanic_fbcdc_linear_view_format(img->vk.format);
-   VkPipeline pipe = pvr_volcanic_get_fbcdc_b2i_pipeline(device, view_fmt);
+   VkPipeline pipe = pvr_volcanic_get_fbcdc_b2i_pipeline(device, view_fmt, mode >= 7U);
    if (pipe == VK_NULL_HANDLE)
       return false;
 
@@ -4510,6 +4773,8 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
       uint32_t dst_y0;
       uint32_t mode;
       uint32_t flags;
+      uint32_t width;
+      uint32_t height;
    } pc = {
       .dst_ndc = {
          2.0f * (float)dx0 / (float)dst_ext.width - 1.0f,
@@ -4523,6 +4788,8 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
       .dst_y0 = (uint32_t)dy0,
       .mode = mode,
       .flags = ((src_va & 3ULL) == 0ULL && (buf_row_pitch & 3ULL) == 0ULL) ? 1U : 0U,
+      .width = (uint32_t)w,
+      .height = (uint32_t)h,
    };
 
    VkDevice dev_h = pvr_device_to_handle(device);

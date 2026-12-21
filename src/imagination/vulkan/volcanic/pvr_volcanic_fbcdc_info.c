@@ -70,7 +70,8 @@ int pvr_volcanic_fbcdc_swizzle_from_vk(VkFormat vk_format)
       return desc->swizzle[0] == PIPE_SWIZZLE_X ? 0 : -1;
 
    if (desc->nr_channels == 2)
-      return -1;
+      return (desc->swizzle[0] == PIPE_SWIZZLE_X &&
+              desc->swizzle[1] == PIPE_SWIZZLE_Y) ? 0 : -1;
 
    uint8_t lane[4] = { 0xffU, 0xffU, 0xffU, 0xffU };
    for (unsigned c = 0; c < 4U; c++) {
@@ -376,6 +377,34 @@ bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
    case VK_FORMAT_R32G32B32A32_SFLOAT:
       mode = 6U;
       bpp = 16U;
+      break;
+   case VK_FORMAT_R8_UNORM:
+      mode = 7U;
+      bpp = 1U;
+      break;
+   case VK_FORMAT_R8G8_UNORM:
+      mode = 8U;
+      bpp = 2U;
+      break;
+   case VK_FORMAT_R16_UNORM:
+      mode = 9U;
+      bpp = 2U;
+      break;
+   case VK_FORMAT_R16_SFLOAT:
+      mode = 10U;
+      bpp = 2U;
+      break;
+   case VK_FORMAT_R16G16_SFLOAT:
+      mode = 11U;
+      bpp = 4U;
+      break;
+   case VK_FORMAT_R32G32_SFLOAT:
+      mode = 12U;
+      bpp = 8U;
+      break;
+   case VK_FORMAT_R16G16_UNORM:
+      mode = 13U;
+      bpp = 4U;
       break;
    default:
       return false;

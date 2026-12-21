@@ -239,7 +239,20 @@ int main(void)
    assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_S8_UINT, &pixfmt, &swiz) &&
           pixfmt == 0x00U && swiz == 0x0U);
    assert(!pvr_volcanic_fbcdc_format_info(VK_FORMAT_D32_SFLOAT_S8_UINT, &pixfmt, &swiz));
-   assert(!pvr_volcanic_fbcdc_format_info(VK_FORMAT_R8G8_UNORM, &pixfmt, &swiz));
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R8G8_UNORM, &pixfmt, &swiz) &&
+          pixfmt == 0x07U && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R8G8_SNORM, &pixfmt, &swiz) &&
+          pixfmt == 0x08U && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R8G8_UINT, &pixfmt, &swiz) &&
+          pixfmt == 0x07U && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R8G8_SINT, &pixfmt, &swiz) &&
+          pixfmt == 0x08U && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R16G16_UNORM, &pixfmt, &swiz) &&
+          pixfmt == 0x0fU && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R16G16_SFLOAT, &pixfmt, &swiz) &&
+          pixfmt == 0x11U && swiz == 0x0U);
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_R32G32_SFLOAT, &pixfmt, &swiz) &&
+          pixfmt == 0x22U && swiz == 0x0U);
 
    /* 5. Exact 16-byte FBSC descriptor word packing against hardware spec. */
    uint32_t desc[4] = { 0 };
@@ -463,7 +476,20 @@ int main(void)
    assert(pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_B10G11R11_UFLOAT_PACK32));
    assert(pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_B8G8R8A8_SRGB));
    assert(!pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_D32_SFLOAT_S8_UINT));
-   assert(!pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_R8G8_UNORM));
+   assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R8_UNORM, &xfer_mode, &xfer_bpp) &&
+          xfer_mode == 7U && xfer_bpp == 1U);
+   assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R8G8_UNORM, &xfer_mode, &xfer_bpp) &&
+          xfer_mode == 8U && xfer_bpp == 2U);
+   assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R16_UNORM, &xfer_mode, &xfer_bpp) &&
+          xfer_mode == 9U && xfer_bpp == 2U);
+   assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R16_SFLOAT, &xfer_mode, &xfer_bpp) &&
+          xfer_mode == 10U && xfer_bpp == 2U);
+   assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R16G16_SFLOAT, &xfer_mode, &xfer_bpp) &&
+          xfer_mode == 11U && xfer_bpp == 4U);
+   assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R32G32_SFLOAT, &xfer_mode, &xfer_bpp) &&
+          xfer_mode == 12U && xfer_bpp == 8U);
+   assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R16G16_UNORM, &xfer_mode, &xfer_bpp) &&
+          xfer_mode == 13U && xfer_bpp == 4U);
    assert(pvr_volcanic_fbcdc_calc_header_size(UINT64_C(2048) * 1024U * 4U) == 0x8000U);
 
    /* 9. Twiddled 64bpp DIRECT_8X8 tile block alignment (8x8 pixels = 8x4 x 2). */

@@ -70,6 +70,7 @@ static bool pvr_volcanic_needs_twiddled_depth(const struct pvr_image *image)
 }
 
 static void pvr_image_init_memlayout(struct pvr_device *device,
+                                     const VkImageCreateInfo *pCreateInfo,
                                      struct pvr_image *image)
 {
    switch (image->vk.tiling) {
@@ -79,7 +80,7 @@ static void pvr_image_init_memlayout(struct pvr_device *device,
       if (image->vk.wsi_legacy_scanout ||
           vk_format_get_ycbcr_info(image->vk.format))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
-      else if (pvr_volcanic_fbcdc_setup_internal_image(device, image))
+      else if (pvr_volcanic_fbcdc_setup_internal_image(device, image, pCreateInfo))
          image->memlayout = PVR_MEMLAYOUT_TWIDDLED;
       else if (device->pdevice->dev_info.ident.arch ==
                PVR_DEVICE_ARCH_VOLCANIC &&
@@ -643,7 +644,7 @@ VkResult pvr_image_init(struct pvr_device *device,
          return res;
    }
 
-   pvr_image_init_memlayout(device, image);
+   pvr_image_init_memlayout(device, pCreateInfo, image);
    pvr_image_init_physical_extent(image, pCreateInfo, stride_align);
    if (image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
        image->vk.drm_format_mod != DRM_FORMAT_MOD_LINEAR &&
