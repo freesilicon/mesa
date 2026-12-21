@@ -529,6 +529,7 @@ bool pco_nir_lower_atomics(nir_shader *shader,
 
 struct subgroup_state {
    unsigned subgroup_size;
+   unsigned hw_subgroup_size;
    unsigned ballot_components;
    bool is_volcanic;
    nir_variable *per_subgroup_var;
@@ -554,11 +555,34 @@ subgroup_num_invocations(const nir_shader *shader,
    return num_invocations ? num_invocations : state->subgroup_size;
 }
 
+static inline nir_def *
+volcanic_task_base(nir_builder *b, const struct subgroup_state *state)
+{
+   const struct shader_info *info = &b->shader->info;
+   if (!info->workgroup_size_variable &&
+       subgroup_num_invocations(b->shader, state) <= state->hw_subgroup_size)
+      return nir_imm_int(b, 0);
+
+   return nir_iand_imm(b,
+                       nir_load_local_invocation_index(b),
+                       ~(state->hw_subgroup_size - 1U));
+}
+
+static inline nir_def *
+volcanic_is_task_elected(nir_builder *b)
+{
+   return nir_ieq(b, nir_load_instance_num_pco(b), nir_first_invocation(b));
+}
+
 static nir_variable *
 subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
 {
    unsigned num_invocations = subgroup_num_invocations(shader, state);
-   unsigned num_subgroups = DIV_ROUND_UP(num_invocations, state->subgroup_size);
+   unsigned align = state->is_volcanic ? state->hw_subgroup_size
+                                       : state->subgroup_size;
+   unsigned num_invocations_aligned = ALIGN_POT(num_invocations, align);
+   unsigned num_subgroups =
+      DIV_ROUND_UP(num_invocations_aligned, state->subgroup_size);
 
    if (!per_invoc) {
       /* Allocate a 32-bit var for each subgroup. */
@@ -576,12 +600,9 @@ subgroup_var(nir_shader *shader, struct subgroup_state *state, bool per_invoc)
    }
 
    /* Allocate a 32-bit var for each subgroup invocation
-    * aligned to the subgroup size.
+    * aligned to the hardware task size (Volcanic) or subgroup size.
     */
    if (!state->per_invoc_var) {
-      unsigned num_invocations_aligned =
-         ALIGN_POT(num_invocations, state->subgroup_size);
-
       const glsl_type *var_type =
          glsl_array_type(glsl_uint_type(), num_invocations_aligned, 0);
 
@@ -602,11 +623,16 @@ subgroup_ballot_var(nir_shader *shader, struct subgroup_state *state)
 
    if (!state->per_subgroup_ballot_var) {
       unsigned num_invocations = subgroup_num_invocations(shader, state);
+      unsigned align = state->is_volcanic ? state->hw_subgroup_size
+                                          : state->subgroup_size;
+      unsigned num_invocations_aligned = ALIGN_POT(num_invocations, align);
       unsigned num_subgroups =
-         DIV_ROUND_UP(num_invocations, state->subgroup_size);
+         DIV_ROUND_UP(num_invocations_aligned, state->subgroup_size);
       const glsl_type *var_type =
          state->is_volcanic
-            ? glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 4), num_subgroups, 0)
+            ? glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT,
+                                               state->ballot_components),
+                              num_subgroups, 0)
             : glsl_array_type(glsl_uint_type(),
                               num_subgroups * state->ballot_components,
                               0);
@@ -706,12 +732,12 @@ volcanic_subgroup_barrier(nir_builder *b)
 }
 
 static void
-volcanic_init_invoc_var(nir_builder *b,
-                        nir_variable *var,
-                        nir_def *subgroup_base,
-                        nir_def *init_val_u32,
-                        nir_def *is_elected,
-                        const struct subgroup_state *state)
+volcanic_init_invoc_var_range(nir_builder *b,
+                              nir_variable *var,
+                              nir_def *base,
+                              unsigned count,
+                              nir_def *init_val_u32,
+                              nir_def *is_elected)
 {
    nir_deref_instr *base_deref = nir_build_deref_var(b, var);
    nir_variable *idx_var =
@@ -728,11 +754,11 @@ volcanic_init_invoc_var(nir_builder *b,
    init_loop->control = nir_loop_control_dont_unroll;
    {
       nir_def *off = nir_load_var(b, idx_var);
-      nir_break_if(b, nir_uge_imm(b, off, state->subgroup_size));
+      nir_break_if(b, nir_uge_imm(b, off, count));
 
       nir_if *nif = nir_push_if(b, is_elected);
       {
-         nir_def *iter_base = nir_iadd(b, subgroup_base, off);
+         nir_def *iter_base = nir_iadd(b, base, off);
          for (unsigned u = 0; u < 4U; ++u) {
             nir_def *idx = u ? nir_iadd_imm(b, iter_base, u * slots) : iter_base;
             nir_deref_instr *elem = nir_build_deref_array(b, base_deref, idx);
@@ -752,6 +778,18 @@ volcanic_init_invoc_var(nir_builder *b,
    nir_pop_loop(b, init_loop);
 
    volcanic_subgroup_barrier(b);
+}
+
+static void
+volcanic_init_invoc_var(nir_builder *b,
+                        nir_variable *var,
+                        nir_def *subgroup_base,
+                        nir_def *init_val_u32,
+                        nir_def *is_elected,
+                        const struct subgroup_state *state)
+{
+   volcanic_init_invoc_var_range(b, var, subgroup_base, state->subgroup_size,
+                                 init_val_u32, is_elected);
 }
 
 static nir_def *
@@ -1016,39 +1054,48 @@ combine_tree(nir_builder *b, nir_op op, nir_def **vals, unsigned count)
 }
 
 static nir_def *
-lower_ballot_volcanic(nir_builder *b,
-                      nir_intrinsic_instr *intr,
-                      struct subgroup_state *state)
+lower_ballot_volcanic_val(nir_builder *b,
+                          nir_def *cond,
+                          struct subgroup_state *state)
 {
+   const bool sub_sg = state->subgroup_size < state->hw_subgroup_size;
    nir_def *subgroup_id = subgroup_id_val(b, state);
    nir_def *invoc = subgroup_invocation_id(b, state);
-   nir_def *is_elected = nir_ieq(b, invoc, nir_first_invocation(b));
+   nir_def *is_elected =
+      sub_sg ? volcanic_is_task_elected(b)
+             : nir_ieq(b, invoc, nir_first_invocation(b));
 
    nir_variable *inv_var = subgroup_var(b->shader, state, true);
    nir_deref_instr *inv_base = nir_build_deref_var(b, inv_var);
-   nir_def *subgroup_base = nir_imul_imm(b, subgroup_id, state->subgroup_size);
+   nir_def *init_base =
+      sub_sg ? volcanic_task_base(b, state)
+             : nir_imul_imm(b, subgroup_id, state->subgroup_size);
+   unsigned init_count = sub_sg ? state->hw_subgroup_size : state->subgroup_size;
 
-   volcanic_init_invoc_var(b,
-                           inv_var,
-                           subgroup_base,
-                           nir_imm_int(b, 0),
-                           is_elected,
-                           state);
+   volcanic_init_invoc_var_range(b,
+                                 inv_var,
+                                 init_base,
+                                 init_count,
+                                 nir_imm_int(b, 0),
+                                 is_elected);
 
+   nir_def *lane_idx =
+      sub_sg ? nir_load_local_invocation_index(b)
+             : nir_iadd(b, init_base, invoc);
    nir_def *bit_mask =
-      nir_ishl(b, nir_b2i32(b, intr->src[0].ssa), nir_iand_imm(b, invoc, 31));
-   nir_deref_instr *lane_deref =
-      nir_build_deref_array(b, inv_base, nir_iadd(b, subgroup_base, invoc));
+      nir_ishl(b, nir_b2i32(b, cond), nir_iand_imm(b, invoc, 31));
+   nir_deref_instr *lane_deref = nir_build_deref_array(b, inv_base, lane_idx);
    nir_store_deref(b, lane_deref, bit_mask, 1);
 
    volcanic_subgroup_barrier(b);
 
    nir_variable *ballot_var = subgroup_ballot_var(b->shader, state);
+   nir_deref_instr *ballot_base = nir_build_deref_var(b, ballot_var);
    nir_deref_instr *ballot_elem =
-      nir_build_deref_array(b, nir_build_deref_var(b, ballot_var), subgroup_id);
+      nir_build_deref_array(b, ballot_base, subgroup_id);
 
    /* Reduce 128 lanes across 4 32-lane words in MCU-L1 using 4x LD8 bursts per
-    * word inside one elected lane, then broadcast uvec4 via ST4 / LD4.
+    * word inside one task-elected lane, then broadcast per API subgroup.
     */
    nir_if *nif = nir_push_if(b, is_elected);
    {
@@ -1057,7 +1104,7 @@ lower_ballot_volcanic(nir_builder *b,
          nir_def *word_vals[4];
          for (unsigned o = 0; o < 4U; ++o) {
             nir_def *off =
-               nir_iadd_imm(b, subgroup_base, c * 32U + o * 8U);
+               nir_iadd_imm(b, init_base, c * 32U + o * 8U);
             nir_def *ld8 = volcanic_load_u32_burst(b, inv_base, off, 8U);
             nir_def *ch[8];
             for (unsigned j = 0; j < 8U; ++j)
@@ -1066,13 +1113,56 @@ lower_ballot_volcanic(nir_builder *b,
          }
          words[c] = combine_tree(b, nir_op_ior, word_vals, 4U);
       }
-      nir_store_deref(b, ballot_elem, nir_vec(b, words, 4), 0xf);
+      if (!sub_sg) {
+         nir_store_deref(b, ballot_elem, nir_vec(b, words, 4), 0xf);
+      } else {
+         nir_def *task_sg_base =
+            nir_udiv_imm(b, init_base, state->subgroup_size);
+         unsigned sgs_per_task =
+            state->hw_subgroup_size / state->subgroup_size;
+         for (unsigned s = 0; s < sgs_per_task; ++s) {
+            nir_deref_instr *dst =
+               nir_build_deref_array(b, ballot_base,
+                                     s ? nir_iadd_imm(b, task_sg_base, s)
+                                       : task_sg_base);
+            if (state->ballot_components == 1U) {
+               nir_store_deref(b, dst, words[s], 0x1);
+            } else {
+               assert(state->ballot_components == 2U);
+               nir_store_deref(b, dst,
+                               nir_vec2(b, words[s * 2U], words[s * 2U + 1U]),
+                               0x3);
+            }
+         }
+      }
    }
    nir_pop_if(b, nif);
 
    volcanic_subgroup_barrier(b);
 
    return nir_load_deref(b, ballot_elem);
+}
+
+static nir_def *
+lower_ballot_volcanic(nir_builder *b,
+                      nir_intrinsic_instr *intr,
+                      struct subgroup_state *state)
+{
+   return lower_ballot_volcanic_val(b, intr->src[0].ssa, state);
+}
+
+static nir_def *
+lower_first_invocation_volcanic(nir_builder *b, struct subgroup_state *state)
+{
+   nir_def *mask = lower_ballot_volcanic_val(b, nir_imm_true(b), state);
+   if (state->ballot_components == 1U)
+      return nir_find_lsb(b, mask);
+   assert(state->ballot_components == 2U);
+   nir_def *lo = nir_channel(b, mask, 0);
+   nir_def *hi = nir_channel(b, mask, 1);
+   return nir_bcsel(b, nir_ine_imm(b, lo, 0),
+                    nir_find_lsb(b, lo),
+                    nir_iadd_imm(b, nir_find_lsb(b, hi), 32U));
 }
 
 static nir_def *
@@ -1734,7 +1824,7 @@ volcanic_reduce_int64(nir_builder *b,
    const glsl_type *pair = glsl_vector_type(GLSL_TYPE_UINT, 2);
    if (!state->per_invoc_pair_var) {
       unsigned count = ALIGN_POT(subgroup_num_invocations(b->shader, state),
-                                 state->subgroup_size);
+                                 state->hw_subgroup_size);
       state->per_invoc_pair_var =
          nir_variable_create(b->shader, nir_var_mem_shared,
                              glsl_array_type(pair, count, 0), "per_invoc_pair");
@@ -1746,11 +1836,16 @@ volcanic_reduce_int64(nir_builder *b,
    nir_def *base = nir_imul_imm(b, subgroup_id_val(b, state), state->subgroup_size);
    nir_variable *var = state->per_invoc_pair_var;
    /* Uniformity also requires a whole number of subgroups. Seed holes in
-    * divergent and partial subgroups before publishing the active pairs.
+    * divergent, partial, and sub-hardware subgroups before publishing pairs.
     */
-   if (!block_is_subgroup_uniform(b->shader, intr->instr.block, state)) {
-      nir_def *elected = nir_ieq(b, lane, nir_first_invocation(b));
-      volcanic_init_invoc_var(b, var, base, identity, elected, state);
+   const bool sub_sg = state->subgroup_size < state->hw_subgroup_size;
+   if (sub_sg || !block_is_subgroup_uniform(b->shader, intr->instr.block, state)) {
+      nir_def *elected =
+         sub_sg ? volcanic_is_task_elected(b)
+                : nir_ieq(b, lane, nir_first_invocation(b));
+      nir_def *init_base = sub_sg ? volcanic_task_base(b, state) : base;
+      unsigned init_count = sub_sg ? state->hw_subgroup_size : state->subgroup_size;
+      volcanic_init_invoc_var_range(b, var, init_base, init_count, identity, elected);
    }
 
    nir_deref_instr *array = nir_build_deref_var(b, var);
@@ -1811,12 +1906,16 @@ lower_reduction_volcanic_scalar(nir_builder *b,
    nir_def *stored_val =
       prepare_volcanic_reduction_word(b, reduction_op, value, &init_val);
 
+   const bool sub_sg =
+      state->is_volcanic && state->subgroup_size < state->hw_subgroup_size;
    nir_def *subgroup_id = subgroup_id_val(b, state);
    nir_def *invocation_id = subgroup_invocation_id(b, state);
 
    nir_variable *var = subgroup_var(b->shader, state, true);
    nir_deref_instr *deref = nir_build_deref_var(b, var);
    nir_def *reduction_base = nir_imul_imm(b, subgroup_id, state->subgroup_size);
+   nir_def *init_base = sub_sg ? volcanic_task_base(b, state) : reduction_base;
+   unsigned init_count = sub_sg ? state->hw_subgroup_size : state->subgroup_size;
 
    bool uniform_sg =
       state->is_volcanic && state->subgroup_size == 128U &&
@@ -1831,9 +1930,12 @@ lower_reduction_volcanic_scalar(nir_builder *b,
    bool skip_init = uniform_sg || uniform_cluster;
 
    nir_def *is_elected =
-      skip_init ? NULL : nir_ieq(b, invocation_id, nir_first_invocation(b));
+      skip_init ? NULL
+                : (sub_sg ? volcanic_is_task_elected(b)
+                          : nir_ieq(b, invocation_id, nir_first_invocation(b)));
    if (!skip_init)
-      volcanic_init_invoc_var(b, var, reduction_base, init_val, is_elected, state);
+      volcanic_init_invoc_var_range(b, var, init_base, init_count, init_val,
+                                    is_elected);
 
    nir_deref_instr *deref_invoc =
       nir_build_deref_array(b,
@@ -1923,7 +2025,7 @@ lower_reduction_volcanic_scalar(nir_builder *b,
       nir_variable *accum_var =
          nir_local_variable_create(b->impl, glsl_uint_type(), "red_accum");
 
-      if (cluster_size == state->subgroup_size) {
+      if (!sub_sg && cluster_size == state->subgroup_size) {
          nir_variable *i_var =
             nir_local_variable_create(b->impl, glsl_uint_type(), "red_iter");
          nir_store_var(b, i_var, nir_imm_int(b, 0), 1);
@@ -1959,6 +2061,9 @@ lower_reduction_volcanic_scalar(nir_builder *b,
 
          result = nir_load_deref(b, sg_deref);
       } else {
+         nir_def *reduce_base = sub_sg ? init_base : reduction_base;
+         unsigned reduce_span =
+            sub_sg ? state->hw_subgroup_size : state->subgroup_size;
          nir_variable *c_var =
             nir_local_variable_create(b->impl, glsl_uint_type(), "red_cluster");
          nir_variable *j_var =
@@ -1969,7 +2074,7 @@ lower_reduction_volcanic_scalar(nir_builder *b,
          cloop->control = nir_loop_control_dont_unroll;
          {
             nir_def *c = nir_load_var(b, c_var);
-            nir_break_if(b, nir_uge_imm(b, c, state->subgroup_size));
+            nir_break_if(b, nir_uge_imm(b, c, reduce_span));
 
             nir_store_var(b, j_var, nir_imm_int(b, 0), 1);
             nir_store_var(b, accum_var, init_val, 1);
@@ -1983,7 +2088,7 @@ lower_reduction_volcanic_scalar(nir_builder *b,
                nir_if *nif = nir_push_if(b, is_elected);
                {
                   volcanic_reduce_chunk16(b, deref,
-                                          nir_iadd(b, reduction_base,
+                                          nir_iadd(b, reduce_base,
                                                    nir_iadd(b, c, j)),
                                           reduction_op, accum_var);
                }
@@ -1996,7 +2101,7 @@ lower_reduction_volcanic_scalar(nir_builder *b,
             nir_if *nif = nir_push_if(b, is_elected);
             {
                nir_deref_instr *dst_deref =
-                  nir_build_deref_array(b, deref, nir_iadd(b, reduction_base, c));
+                  nir_build_deref_array(b, deref, nir_iadd(b, reduce_base, c));
                nir_store_deref(b, dst_deref, nir_load_var(b, accum_var), 1);
             }
             nir_pop_if(b, nif);
@@ -2085,6 +2190,7 @@ lower_reduction(nir_builder *b,
          read_mask = (nir_component_mask_t)BITFIELD_MASK(value->num_components);
 
       if (intr->intrinsic == nir_intrinsic_reduce && !is_int64_reduction(intr) &&
+          state->subgroup_size == state->hw_subgroup_size &&
           (cs == 0U || cs >= state->subgroup_size)) {
          unsigned live = util_bitcount(read_mask);
          if (live == 1U) {
@@ -4332,7 +4438,17 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
       break;
 
    case nir_intrinsic_load_subgroup_invocation:
-      new_def = nir_load_instance_num_pco(b);
+      new_def = (state->is_volcanic &&
+                 state->subgroup_size < state->hw_subgroup_size)
+                   ? nir_iand_imm(b, nir_load_instance_num_pco(b),
+                                  state->subgroup_size - 1U)
+                   : nir_load_instance_num_pco(b);
+      break;
+
+   case nir_intrinsic_first_invocation:
+      if (!state->is_volcanic || state->subgroup_size == state->hw_subgroup_size)
+         return false;
+      new_def = lower_first_invocation_volcanic(b, state);
       break;
 
    case nir_intrinsic_load_subgroup_id:
@@ -4374,19 +4490,24 @@ static bool lower_subgroup_intrinsic(nir_builder *b,
 
 bool pco_nir_lower_subgroups(nir_shader *shader,
                              unsigned subgroup_size,
+                             unsigned hw_subgroup_size,
                              bool is_volcanic)
 {
    if (shader->info.internal)
       return false;
 
+   assert(util_is_power_of_two_nonzero(hw_subgroup_size) &&
+          hw_subgroup_size >= ROGUE_MAX_INSTANCES_PER_TASK &&
+          hw_subgroup_size <= VOLCANIC_MAX_INSTANCES_PER_TASK);
    assert(util_is_power_of_two_nonzero(subgroup_size) &&
           subgroup_size >= ROGUE_MAX_INSTANCES_PER_TASK &&
-          subgroup_size <= VOLCANIC_MAX_INSTANCES_PER_TASK);
+          subgroup_size <= hw_subgroup_size);
    assert(!shader->info.api_subgroup_size ||
           shader->info.api_subgroup_size == subgroup_size);
 
    struct subgroup_state state = {
       .subgroup_size = subgroup_size,
+      .hw_subgroup_size = hw_subgroup_size,
       .ballot_components = DIV_ROUND_UP(subgroup_size, 32U),
       .is_volcanic = is_volcanic,
    };

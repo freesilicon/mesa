@@ -55,7 +55,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          29U
+#define PVR_VOLCANIC_CACHE_VERSION          30U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -217,6 +217,7 @@ struct pvr_volcanic_cs_cache_header {
    uint32_t version;
    uint32_t binary_size;
    uint32_t workgroup_size[3];
+   uint32_t subgroup_size;
    uint32_t shared_size;
    uint32_t nir_instr_count;
    uint32_t usc_temps;
@@ -358,6 +359,7 @@ pvr_volcanic_hash_pipeline_layout(struct mesa_blake3 *ctx,
             lb->dynamic_buffer_idx,
             lb->tex_state_offset,
             lb->tex_state_stride,
+            lb->mutable_types_mask,
          };
          _mesa_blake3_update(ctx, lb_meta, sizeof(lb_meta));
       }
@@ -490,7 +492,12 @@ pvr_cache_write_bytes(uint8_t *dst, size_t *off, const void *src, size_t len)
 #define PVR_VOLCANIC_CS_CACHE_FLAG_LOCAL_SHMEM    (1U << 2)
 #define PVR_VOLCANIC_CS_CACHE_FLAG_USES_BARRIERS  (1U << 3)
 #define PVR_VOLCANIC_CS_CACHE_FLAG_HAS_LOCAL_ID   (1U << 4)
-#define PVR_VOLCANIC_CS_CACHE_FLAG_MASK           0x1fU
+#define PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT       5U
+#define PVR_VOLCANIC_CS_CACHE_FLAG_SG_MASK        (0x3U << PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_SG_32          (1U << PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_SG_64          (2U << PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_SG_128         (3U << PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_MASK           0x7fU
 
 #define PVR_VOLCANIC_CS_CACHE_RANGE_SCRATCH       (1U << 0)
 #define PVR_VOLCANIC_CS_CACHE_RANGE_SPILL         (1U << 1)
@@ -780,6 +787,20 @@ pvr_volcanic_serialize_cs_cache_header(uint8_t *dst,
       wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_USES_BARRIERS;
    if (hdr->has_local_id)
       wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_HAS_LOCAL_ID;
+   switch (hdr->subgroup_size) {
+   case 32U:
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_SG_32;
+      break;
+   case 64U:
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_SG_64;
+      break;
+   case 128U:
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_SG_128;
+      break;
+   default:
+      assert(hdr->subgroup_size == 0U);
+      break;
+   }
 
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       if (!(hdr->desc_set_used_mask & BITFIELD_BIT(s)))
@@ -882,6 +903,20 @@ pvr_volcanic_deserialize_cs_cache_entry(const uint8_t *data,
    hdr->local_shmem = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_LOCAL_SHMEM) != 0U;
    hdr->uses_barriers = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_USES_BARRIERS) != 0U;
    hdr->has_local_id = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_HAS_LOCAL_ID) != 0U;
+   switch (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_SG_MASK) {
+   case PVR_VOLCANIC_CS_CACHE_FLAG_SG_32:
+      hdr->subgroup_size = 32U;
+      break;
+   case PVR_VOLCANIC_CS_CACHE_FLAG_SG_64:
+      hdr->subgroup_size = 64U;
+      break;
+   case PVR_VOLCANIC_CS_CACHE_FLAG_SG_128:
+      hdr->subgroup_size = 128U;
+      break;
+   default:
+      hdr->subgroup_size = 0U;
+      break;
+   }
    hdr->global_shmem_sh_start = wire.global_shmem_sh_start;
    hdr->global_shmem_size = wire.global_shmem_size;
    hdr->desc_set_used_mask = wire.desc_set_used_mask;
@@ -1897,6 +1932,7 @@ pvr_volcanic_fill_cs_cache_header(struct pvr_volcanic_cs_cache_header *hdr,
    hdr->binary_size = pipeline->compute.binary_size;
    memcpy(hdr->workgroup_size, pipeline->compute.workgroup_size,
           sizeof(hdr->workgroup_size));
+   hdr->subgroup_size = pipeline->compute.subgroup_size;
    hdr->shared_size = pipeline->compute.shared_size;
    hdr->nir_instr_count = pipeline->compute.nir_instr_count;
    hdr->usc_temps = pipeline->compute.usc_temps;
@@ -1968,7 +2004,9 @@ pvr_volcanic_restore_cs_pipeline(struct pvr_device *device,
 
    memcpy(pipeline->compute.workgroup_size, hdr->workgroup_size,
           sizeof(hdr->workgroup_size));
-   pipeline->compute.subgroup_size = pipeline->target_info.subgroup_size;
+   pipeline->compute.subgroup_size =
+      hdr->subgroup_size ? hdr->subgroup_size
+                         : pipeline->target_info.subgroup_size;
    pipeline->compute.max_instances =
       volcanic_get_max_instances_per_task(dev_info);
    pipeline->compute.shared_size = hdr->shared_size;
@@ -2305,13 +2343,22 @@ static void pvr_volcanic_init_descriptors_for_stages(
       for (unsigned b = 0; b < set_layout->binding_count; ++b) {
          const struct pvr_descriptor_set_layout_binding *lb =
             &set_layout->bindings[b];
+         const bool is_mutable = lb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+         desc_set_data->bindings[b].is_mutable = is_mutable;
          desc_set_data->bindings[b].is_img_smp =
-            lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+            (is_mutable &&
+             (lb->mutable_types_mask &
+              BITFIELD_BIT((uint32_t)VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)));
          desc_set_data->bindings[b].is_separate_sampler =
-            lb->type == VK_DESCRIPTOR_TYPE_SAMPLER;
+            lb->type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+            (is_mutable &&
+             (lb->mutable_types_mask &
+              BITFIELD_BIT((uint32_t)VK_DESCRIPTOR_TYPE_SAMPLER)));
          desc_set_data->bindings[b].buffer_offset_is_zero =
             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-            lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+            is_mutable;
          desc_set_data->bindings[b].ubo_sh_eligible =
             !set_layout->in_memory &&
             (lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
@@ -5060,7 +5107,9 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          MAX2(nir->info.workgroup_size[1], 1U);
       pipeline->compute.workgroup_size[2] =
          MAX2(nir->info.workgroup_size[2], 1U);
-      pipeline->compute.subgroup_size = pipeline->target_info.subgroup_size;
+      pipeline->compute.subgroup_size =
+         nir->info.api_subgroup_size ? nir->info.api_subgroup_size
+                                     : pipeline->target_info.subgroup_size;
       pipeline->compute.max_instances =
          volcanic_get_max_instances_per_task(dev_info);
       pipeline->compute.shared_size = nir->info.shared_size;
@@ -10340,7 +10389,7 @@ VkResult PVR_PER_ARCH(GetPipelineExecutablePropertiesKHR)(
          props->stages = VK_SHADER_STAGE_COMPUTE_BIT;
          VK_COPY_STR(props->name, "compute");
          VK_COPY_STR(props->description, "Volcanic Vulkan Compute Shader");
-         props->subgroupSize = device->pdevice->vk.properties.subgroupSize;
+         props->subgroupSize = pipeline->compute.subgroup_size;
       }
    } else if (pipeline->type == PVR_PIPELINE_TYPE_GRAPHICS) {
       if (pipeline->graphics.stage_mask & VK_SHADER_STAGE_VERTEX_BIT) {

@@ -238,6 +238,7 @@ static void pvr_physical_device_get_supported_extensions(
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
+      .EXT_mutable_descriptor_type = is_volcanic,
       .EXT_non_seamless_cube_map = true,
       .EXT_physical_device_drm = true,
       .EXT_pipeline_creation_cache_control = is_volcanic,
@@ -515,6 +516,9 @@ static void pvr_physical_device_get_supported_features(
       .memoryMapPlaced = true,
       .memoryMapRangePlaced = false,
       .memoryUnmapReserve = true,
+
+      /* VK_EXT_mutable_descriptor_type */
+      .mutableDescriptorType = is_volcanic,
 
       /* VK_EXT_non_seamless_cube_map */
       .nonSeamlessCubeMap = true,
@@ -923,6 +927,7 @@ static bool pvr_physical_device_get_properties(
          VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
          VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
          VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
+         (is_volcanic ? VK_SUBGROUP_FEATURE_QUAD_BIT : 0) |
          VK_SUBGROUP_FEATURE_ROTATE_BIT |
          VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT,
       .subgroupQuadOperationsInAllStages = false,
@@ -1111,9 +1116,11 @@ static bool pvr_physical_device_get_properties(
       .integerDotProductAccumulatingSaturating64BitMixedSignednessAccelerated = false,
 
       /* Vulkan 1.3 / VK_EXT_subgroup_size_control */
-      .minSubgroupSize = subgroup_size,
+      .minSubgroupSize = is_volcanic ? 32U : subgroup_size,
       .maxSubgroupSize = subgroup_size,
-      .maxComputeWorkgroupSubgroups = max_compute_wg_invocations / subgroup_size,
+      .maxComputeWorkgroupSubgroups =
+         is_volcanic ? max_compute_wg_invocations / 32U
+                     : max_compute_wg_invocations / subgroup_size,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* Vulkan 1.2 / VK_KHR_timeline_semaphore */

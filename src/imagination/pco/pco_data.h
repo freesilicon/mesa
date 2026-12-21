@@ -236,6 +236,15 @@ enum pco_sampler_meta {
    PCO_SAMPLER_META_COUNT,
 };
 
+#define PCO_SMP_STATE_FLAG_GATHER       (1U << 0)
+#define PCO_SMP_STATE_FLAG_BARE_SAMPLER (1U << 1)
+#define PCO_SMP_STATE_FLAG_COMBINED     (1U << 2)
+
+#define PCO_TEX_BACKEND_FLAG_BARE_SAMPLER (1U << 30)
+#define PCO_TEX_BACKEND_FLAG_COMBINED     (1U << 31)
+#define PCO_TEX_BACKEND_FLAG_MASK \
+   (PCO_TEX_BACKEND_FLAG_BARE_SAMPLER | PCO_TEX_BACKEND_FLAG_COMBINED)
+
 /** PCO descriptor binding data. */
 typedef struct _pco_binding_data {
    pco_range range; /** Descriptor location range. */
@@ -244,6 +253,7 @@ typedef struct _pco_binding_data {
    /** Whether the descriptor binding is a combined image sampler. */
    bool is_img_smp;
    bool is_separate_sampler;
+   bool is_mutable;
 
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
