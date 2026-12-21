@@ -1320,6 +1320,20 @@ pvr_volcanic_build_gs_shaders(struct pvr_device *device,
          nir_def *gs_args[] = { prim_id, inv_id, gid, params_va };
          nir_inline_function_impl(&b, gs_impl, gs_args, gs_remap);
       }
+      nir_push_else(&b, NULL);
+      {
+         /* Zero stream-0 count for invalid/primitive-restart slots so GPU-side
+          * compaction and CB resubmission never rely on a CPU memset.
+          */
+         nir_def *counts =
+            pvr_gs_load_u64(&b, params_va,
+                            (uint32_t)offsetof(struct pvr_volcanic_gs_params, counts_va));
+         nir_def *c_addr =
+            pvr_gs_addr_add(&b, counts,
+                            nir_imul_imm(&b, gid, sizeof(struct pvr_volcanic_gs_counts)));
+         nir_store_global_2x32(&b, nir_imm_int(&b, 0U), c_addr,
+                               .write_mask = 0x1, .access = ACCESS_COHERENT, .align_mul = 4);
+      }
       nir_pop_if(&b, NULL);
    }
    nir_pop_if(&b, NULL);
@@ -1371,4 +1385,462 @@ pvr_volcanic_build_gs_shaders(struct pvr_device *device,
    post_gs_vs_data_out->common.shareds = 2U;
    *post_gs_vs_out = post_vs;
    return VK_SUCCESS;
+}
+
+static_assert(sizeof(struct pvr_volcanic_gs_compact_params) == 64U,
+              "pvr_volcanic_gs_compact_params must be cache-line aligned");
+static_assert(offsetof(struct pvr_volcanic_dce_indexed_draw_data, index_buffer_va) == 0U &&
+                 offsetof(struct pvr_volcanic_dce_indexed_draw_data, index_buffer_size) == 8U &&
+                 offsetof(struct pvr_volcanic_dce_indexed_draw_data, index_type) == 12U &&
+                 offsetof(struct pvr_volcanic_dce_indexed_draw_data, index_count) == 16U &&
+                 offsetof(struct pvr_volcanic_dce_indexed_draw_data, instance_count) == 20U &&
+                 offsetof(struct pvr_volcanic_dce_indexed_draw_data, first_index) == 24U &&
+                 offsetof(struct pvr_volcanic_dce_indexed_draw_data, vertex_offset) == 28U &&
+                 offsetof(struct pvr_volcanic_dce_indexed_draw_data, first_instance) == 32U &&
+                 sizeof(struct pvr_volcanic_dce_indexed_draw_data) == 40U,
+              "pvr_volcanic_dce_indexed_draw_data layout mismatch");
+
+static nir_def *
+pvr_gs_sh_load_dw(nir_builder *b, nir_variable *sh_var, nir_def *dw_idx)
+{
+   nir_deref_instr *base = nir_build_deref_var(b, sh_var);
+   return nir_load_deref(b, nir_build_deref_array(b, base, dw_idx));
+}
+
+static void
+pvr_gs_sh_store_dw(nir_builder *b,
+                   nir_variable *sh_var,
+                   nir_def *dw_idx,
+                   nir_def *val)
+{
+   nir_deref_instr *base = nir_build_deref_var(b, sh_var);
+   nir_store_deref(b, nir_build_deref_array(b, base, dw_idx), val, 1);
+}
+
+static void
+pvr_gs_lower_temp_vars(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_split_var_copies);
+   NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_split_array_vars, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_lower_var_copies);
+   NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_opt_deref);
+      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
+      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_opt_dce);
+   } while (progress);
+
+   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+            nir_var_function_temp | nir_var_shader_temp, 256);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_remove_dead_derefs);
+   NIR_PASS(_, nir, nir_remove_dead_variables,
+            nir_var_function_temp | nir_var_shader_temp, NULL);
+}
+
+static nir_def *
+pvr_gs_load_clamped_count(nir_builder *b,
+                          nir_def *counts_va,
+                          nir_def *slot,
+                          nir_def *capacity,
+                          nir_def *width)
+{
+   nir_def *c_addr =
+      pvr_gs_addr_add(b, counts_va,
+                      nir_imul_imm(b, slot, sizeof(struct pvr_volcanic_gs_counts)));
+   nir_def *raw = nir_load_global_2x32(b, 1, 32, c_addr,
+                                       .access = ACCESS_COHERENT, .align_mul = 4);
+   nir_def *clamped = nir_umin(b, raw, capacity);
+   nir_def *valid_w = nir_ugt_imm(b, width, 0U);
+   nir_def *safe_w = nir_bcsel(b, valid_w, width, nir_imm_int(b, 1U));
+   nir_def *aligned = nir_isub(b, clamped, nir_umod(b, clamped, safe_w));
+   return nir_bcsel(b, valid_w, aligned, nir_imm_int(b, 0U));
+}
+
+static VkResult
+pvr_gs_build_prefix_pipeline(struct pvr_device *device,
+                             void *mem_ctx,
+                             struct pvr_volcanic_pipeline **pipeline_out)
+{
+   pco_ctx *ctx = device->pdevice->pco_ctx;
+   const uint32_t wg = PVR_VOLCANIC_GS_WORKGROUP_SIZE;
+   const uint32_t v_sh_base = 0U;
+   const uint32_t w_sh_base = wg;
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "pvr_volcanic_gs_prefix");
+   ralloc_steal(mem_ctx, b.shader);
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = wg;
+   b.shader->info.workgroup_size[1] = 1U;
+   b.shader->info.workgroup_size[2] = 1U;
+   b.shader->info.shared_size = 0U;
+
+   const struct glsl_type *sh_arr_t =
+      glsl_array_type(glsl_uint_type(), wg * 2U, 4U);
+   nir_variable *sh_var =
+      nir_variable_create(b.shader, nir_var_mem_shared, sh_arr_t, "gs_pfx_sh");
+
+   nir_def *params_va = pvr_gs_load_va_preamble(&b, PVR_VOLCANIC_GS_PARAMS_SH_START);
+   nir_def *lid = nir_load_local_invocation_index(&b);
+
+   nir_def *counts_va =
+      pvr_gs_load_u64(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, counts_va));
+   nir_def *offsets_va =
+      pvr_gs_load_u64(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, offsets_va));
+   nir_def *ibo_va =
+      pvr_gs_load_u64(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, ibo_va));
+   nir_def *draw_cmd_va =
+      pvr_gs_load_u64(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, draw_cmd_va));
+   nir_def *slot_count =
+      pvr_gs_load_u32(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, slot_count));
+   nir_def *capacity =
+      pvr_gs_load_u32(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, capacity));
+   nir_def *width =
+      pvr_gs_load_u32(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, width));
+   nir_def *ibo_cap_verts =
+      pvr_gs_load_u32(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, ibo_cap_verts));
+   nir_def *ibo_size_bytes =
+      pvr_gs_load_u32(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, ibo_size_bytes));
+
+   nir_def *zero = nir_imm_int(&b, 0U);
+   nir_def *umax = nir_imm_int(&b, UINT32_MAX);
+
+   nir_variable *base_var = nir_local_variable_create(b.impl, glsl_uint_type(), "base");
+   nir_variable *cur_var = nir_local_variable_create(b.impl, glsl_uint_type(), "cur");
+   nir_variable *wrap_var = nir_local_variable_create(b.impl, glsl_uint_type(), "wrap");
+   nir_store_var(&b, base_var, zero, 1);
+   nir_store_var(&b, cur_var, zero, 1);
+   nir_store_var(&b, wrap_var, zero, 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *base = nir_load_var(&b, base_var);
+      nir_push_if(&b, nir_uge(&b, base, slot_count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *slot = nir_iadd(&b, base, lid);
+      nir_def *in_range = nir_ult(&b, slot, slot_count);
+
+      nir_variable *cnt_var = nir_local_variable_create(b.impl, glsl_uint_type(), "cnt");
+      nir_store_var(&b, cnt_var, zero, 1);
+      nir_push_if(&b, in_range);
+      {
+         nir_store_var(&b, cnt_var,
+                       pvr_gs_load_clamped_count(&b, counts_va, slot, capacity, width),
+                       1);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *pv = nir_load_var(&b, cnt_var);
+      pvr_gs_sh_store_dw(&b, sh_var, nir_iadd_imm(&b, lid, v_sh_base), pv);
+      nir_barrier(&b,
+                  .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+
+      for (uint32_t step = 1U; step < wg; step <<= 1U) {
+         nir_def *cv = pvr_gs_sh_load_dw(&b, sh_var, nir_iadd_imm(&b, lid, v_sh_base));
+         nir_variable *av_var = nir_local_variable_create(b.impl, glsl_uint_type(), "av");
+         nir_store_var(&b, av_var, zero, 1);
+         nir_push_if(&b, nir_uge_imm(&b, lid, step));
+         {
+            nir_def *src = nir_iadd_imm(&b, lid, 0U - step);
+            nir_store_var(&b, av_var,
+                          pvr_gs_sh_load_dw(&b, sh_var, nir_iadd_imm(&b, src, v_sh_base)),
+                          1);
+         }
+         nir_pop_if(&b, NULL);
+         nir_barrier(&b,
+                     .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+
+         nir_def *av = nir_load_var(&b, av_var);
+         nir_def *sv = nir_iadd(&b, cv, av);
+         nir_def *wv = nir_ult(&b, sv, cv);
+         nir_store_var(&b, wrap_var,
+                       nir_ior(&b, nir_load_var(&b, wrap_var), nir_b2i32(&b, wv)),
+                       1);
+         pvr_gs_sh_store_dw(&b, sh_var, nir_iadd_imm(&b, lid, v_sh_base),
+                            nir_bcsel(&b, wv, umax, sv));
+         nir_barrier(&b,
+                     .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      }
+
+      nir_def *cur = nir_load_var(&b, cur_var);
+      nir_def *has_pts = nir_ugt_imm(&b, pv, 0U);
+      nir_variable *ex_var = nir_local_variable_create(b.impl, glsl_uint_type(), "ex");
+      nir_store_var(&b, ex_var, zero, 1);
+      nir_push_if(&b, nir_ugt_imm(&b, lid, 0U));
+      {
+         nir_def *prev = nir_iadd_imm(&b, lid, 0U - 1U);
+         nir_store_var(&b, ex_var,
+                       pvr_gs_sh_load_dw(&b, sh_var, nir_iadd_imm(&b, prev, v_sh_base)),
+                       1);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, in_range);
+      {
+         nir_def *ex = nir_load_var(&b, ex_var);
+         nir_def *off_sum = nir_iadd(&b, cur, ex);
+         nir_def *w_off = nir_iand(&b, has_pts, nir_ult(&b, off_sum, cur));
+         nir_store_var(&b, wrap_var,
+                       nir_ior(&b, nir_load_var(&b, wrap_var), nir_b2i32(&b, w_off)),
+                       1);
+         nir_def *off_out = nir_bcsel(&b, has_pts, off_sum, zero);
+         nir_def *off_addr = pvr_gs_addr_add(&b, offsets_va, nir_ishl_imm(&b, slot, 2U));
+         nir_store_global_2x32(&b, off_out, off_addr,
+                               .write_mask = 0x1, .access = ACCESS_COHERENT, .align_mul = 4);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *c_tot =
+         pvr_gs_sh_load_dw(&b, sh_var, nir_imm_int(&b, v_sh_base + wg - 1U));
+      nir_def *nc = nir_iadd(&b, cur, c_tot);
+      nir_def *wnc = nir_ult(&b, nc, cur);
+      nir_store_var(&b, wrap_var,
+                    nir_ior(&b, nir_load_var(&b, wrap_var), nir_b2i32(&b, wnc)),
+                    1);
+      nir_store_var(&b, cur_var, nir_bcsel(&b, wnc, umax, nc), 1);
+      nir_store_var(&b, base_var, nir_iadd_imm(&b, base, wg), 1);
+
+      nir_barrier(&b,
+                  .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+   }
+   nir_pop_loop(&b, NULL);
+
+   pvr_gs_sh_store_dw(&b, sh_var, nir_iadd_imm(&b, lid, w_sh_base),
+                      nir_load_var(&b, wrap_var));
+   nir_barrier(&b,
+               .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+
+   nir_push_if(&b, nir_ieq_imm(&b, lid, 0U));
+   {
+      nir_def *any_wrap = zero;
+      for (uint32_t k = 0U; k < wg; k++) {
+         any_wrap = nir_ior(&b, any_wrap,
+                            pvr_gs_sh_load_dw(&b, sh_var, nir_imm_int(&b, w_sh_base + k)));
+      }
+      nir_def *tot_v = nir_load_var(&b, cur_var);
+      nir_def *is_ovf = nir_ior(&b,
+                                nir_ine_imm(&b, any_wrap, 0U),
+                                nir_ult(&b, ibo_cap_verts, tot_v));
+      nir_def *idx_cnt = nir_bcsel(&b, is_ovf, zero, tot_v);
+
+      /* Write full struct pvr_volcanic_dce_indexed_draw_data (36 live bytes +
+       * 4-byte zero tail padding) so unmapped GPU-only memory is fully initialized.
+       */
+      nir_def *dw0 = nir_vec4(&b,
+                              nir_channel(&b, ibo_va, 0),
+                              nir_channel(&b, ibo_va, 1),
+                              ibo_size_bytes,
+                              nir_imm_int(&b, VOLCANIC_DCE_INDEX_TYPE_UINT32));
+      nir_store_global_2x32(&b, dw0, draw_cmd_va,
+                            .write_mask = 0xf, .access = ACCESS_COHERENT, .align_mul = 16);
+
+      nir_def *dw1 = nir_vec4(&b, idx_cnt, nir_imm_int(&b, 1U), zero, zero);
+      nir_store_global_2x32(&b, dw1, pvr_gs_addr_add_imm(&b, draw_cmd_va, 16U),
+                            .write_mask = 0xf, .access = ACCESS_COHERENT, .align_mul = 16);
+
+      nir_def *dw2 = nir_vec2(&b, zero, zero);
+      nir_store_global_2x32(&b, dw2, pvr_gs_addr_add_imm(&b, draw_cmd_va, 32U),
+                            .write_mask = 0x3, .access = ACCESS_COHERENT, .align_mul = 8);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_index_ssa_defs(b.impl);
+   nir_progress(true, b.impl, nir_metadata_none);
+   pvr_gs_lower_temp_vars(b.shader);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   pco_data cs_data = {
+      .common = {
+         .preamble = {
+            .start = 0U,
+            .count = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
+         },
+         .shareds = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
+      },
+   };
+   return pvr_volcanic_compile_compute_nir_ex(
+      device, NULL, 0U, b.shader, cs_data,
+      PVR_VOLCANIC_GS_PARAMS_SH_START, 2U, NULL, mem_ctx,
+      pipeline_out);
+}
+
+static VkResult
+pvr_gs_build_idx_fill_pipeline(struct pvr_device *device,
+                               void *mem_ctx,
+                               struct pvr_volcanic_pipeline **pipeline_out)
+{
+   pco_ctx *ctx = device->pdevice->pco_ctx;
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "pvr_volcanic_gs_idx_fill");
+   ralloc_steal(mem_ctx, b.shader);
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = PVR_VOLCANIC_GS_WORKGROUP_SIZE;
+   b.shader->info.workgroup_size[1] = 1U;
+   b.shader->info.workgroup_size[2] = 1U;
+   b.shader->info.shared_size = 0U;
+
+   nir_def *params_va = pvr_gs_load_va_preamble(&b, PVR_VOLCANIC_GS_PARAMS_SH_START);
+   nir_def *slot = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+   nir_def *counts_va =
+      pvr_gs_load_u64(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, counts_va));
+   nir_def *offsets_va =
+      pvr_gs_load_u64(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, offsets_va));
+   nir_def *ibo_va =
+      pvr_gs_load_u64(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, ibo_va));
+   nir_def *slot_count =
+      pvr_gs_load_u32(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, slot_count));
+   nir_def *capacity =
+      pvr_gs_load_u32(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, capacity));
+   nir_def *width =
+      pvr_gs_load_u32(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, width));
+   nir_def *ibo_cap_verts =
+      pvr_gs_load_u32(&b, params_va,
+                      (uint32_t)offsetof(struct pvr_volcanic_gs_compact_params, ibo_cap_verts));
+
+   nir_push_if(&b, nir_ult(&b, slot, slot_count));
+   {
+      nir_def *n = pvr_gs_load_clamped_count(&b, counts_va, slot, capacity, width);
+      nir_push_if(&b, nir_ugt_imm(&b, n, 0U));
+      {
+         nir_def *off_addr = pvr_gs_addr_add(&b, offsets_va, nir_ishl_imm(&b, slot, 2U));
+         nir_def *dst = nir_load_global_2x32(&b, 1, 32, off_addr,
+                                             .access = ACCESS_COHERENT, .align_mul = 4);
+         nir_def *end = nir_iadd(&b, dst, n);
+         nir_def *in_bounds = nir_iand(&b, nir_uge(&b, end, dst),
+                                       nir_uge(&b, ibo_cap_verts, end));
+         nir_push_if(&b, in_bounds);
+         {
+            nir_def *src_base = nir_imul(&b, slot, capacity);
+            nir_variable *j_var = nir_local_variable_create(b.impl, glsl_uint_type(), "j");
+            nir_store_var(&b, j_var, nir_imm_int(&b, 0U), 1);
+            nir_push_loop(&b);
+            {
+               nir_def *j = nir_load_var(&b, j_var);
+               nir_push_if(&b, nir_uge(&b, j, n));
+               nir_jump(&b, nir_jump_break);
+               nir_pop_if(&b, NULL);
+
+               nir_def *dst_idx = nir_iadd(&b, dst, j);
+               nir_def *src_idx = nir_iadd(&b, src_base, j);
+               nir_def *ibo_addr =
+                  pvr_gs_addr_add(&b, ibo_va, nir_ishl_imm(&b, dst_idx, 2U));
+               nir_store_global_2x32(&b, src_idx, ibo_addr,
+                                     .write_mask = 0x1, .access = ACCESS_COHERENT, .align_mul = 4);
+               nir_store_var(&b, j_var, nir_iadd_imm(&b, j, 1U), 1);
+            }
+            nir_pop_loop(&b, NULL);
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_index_ssa_defs(b.impl);
+   nir_progress(true, b.impl, nir_metadata_none);
+   pvr_gs_lower_temp_vars(b.shader);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   pco_data cs_data = {
+      .common = {
+         .preamble = {
+            .start = 0U,
+            .count = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
+         },
+         .shareds = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
+      },
+   };
+   return pvr_volcanic_compile_compute_nir_ex(
+      device, NULL, 0U, b.shader, cs_data,
+      PVR_VOLCANIC_GS_PARAMS_SH_START, 2U, NULL, mem_ctx,
+      pipeline_out);
+}
+
+VkResult
+pvr_volcanic_get_gs_compact_pipelines(struct pvr_device *device,
+                                      struct pvr_volcanic_pipeline **prefix_out,
+                                      struct pvr_volcanic_pipeline **idx_fill_out)
+{
+   *prefix_out = NULL;
+   *idx_fill_out = NULL;
+
+   simple_mtx_lock(&device->volcanic.tess_gen_mtx);
+   VkResult res = VK_SUCCESS;
+   if (!device->volcanic.gs_prefix_pipeline) {
+      void *local_ctx = ralloc_context(NULL);
+      if (!local_ctx) {
+         res = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      } else {
+         struct pvr_volcanic_pipeline *pfx = NULL;
+         res = pvr_gs_build_prefix_pipeline(device, local_ctx, &pfx);
+         ralloc_free(local_ctx);
+         if (res == VK_SUCCESS)
+            device->volcanic.gs_prefix_pipeline = pfx;
+      }
+   }
+   if (res == VK_SUCCESS && !device->volcanic.gs_idx_fill_pipeline) {
+      void *local_ctx = ralloc_context(NULL);
+      if (!local_ctx) {
+         res = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      } else {
+         struct pvr_volcanic_pipeline *fill = NULL;
+         res = pvr_gs_build_idx_fill_pipeline(device, local_ctx, &fill);
+         ralloc_free(local_ctx);
+         if (res == VK_SUCCESS)
+            device->volcanic.gs_idx_fill_pipeline = fill;
+      }
+   }
+   struct pvr_volcanic_pipeline *pfx = device->volcanic.gs_prefix_pipeline;
+   struct pvr_volcanic_pipeline *fill = device->volcanic.gs_idx_fill_pipeline;
+   simple_mtx_unlock(&device->volcanic.tess_gen_mtx);
+
+   if (res == VK_SUCCESS) {
+      *prefix_out = pfx;
+      *idx_fill_out = fill;
+   }
+   return res;
 }
