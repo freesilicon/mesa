@@ -3779,7 +3779,8 @@ static VkResult pvr_volcanic_execute_query_ops(
       }
       case PVR_VOLCANIC_QUERY_OP_RESET_POOL: {
          VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
-         if (pool && pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+         if (pool && (pool->query_type == VK_QUERY_TYPE_TIMESTAMP ||
+                      pool->query_type == VK_QUERY_TYPE_OCCLUSION)) {
             uint32_t pending = p_atomic_read(&pool->volcanic_gpu_copy_pending);
             if (pending != 0U) {
                VkResult wait_res =
@@ -3788,17 +3789,17 @@ static VkResult pvr_volcanic_execute_query_ops(
                   return wait_res;
                p_atomic_cmpxchg(&pool->volcanic_gpu_copy_pending, pending, 0U);
             }
-         } else {
-            VkResult wait_res =
-               pvr_volcanic_wait_prior_gpu_for_query(device, queue);
-            if (wait_res != VK_SUCCESS)
-               return wait_res;
-            if (pool && pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
+            if (pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
                VkResult pend_res = pvr_query_pool_wait_volcanic_pending(
                   device, pool, op->first_query, op->query_count);
                if (pend_res != VK_SUCCESS)
                   return pend_res;
             }
+         } else {
+            VkResult wait_res =
+               pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+            if (wait_res != VK_SUCCESS)
+               return wait_res;
          }
          pvr_ResetQueryPool(pvr_device_to_handle(device),
                             op->query_pool,
@@ -3812,20 +3813,17 @@ static VkResult pvr_volcanic_execute_query_ops(
          VK_FROM_HANDLE(pvr_query_pool, pool, op->query_pool);
          if (!pool || op->first_query >= pool->query_count)
             continue;
-         if (queue->volcanic_wait_sync && pool->volcanic_pending_fds) {
-            VkResult wait_res =
-               pvr_volcanic_wait_prior_gpu_for_query(device, queue);
-            if (wait_res != VK_SUCCESS)
-               return wait_res;
-         }
-         const uint32_t end =
-            MIN2(pool->query_count, op->first_query + op->query_count);
-         const bool wait = (op->flags & VK_QUERY_RESULT_WAIT_BIT) != 0U;
-         for (uint32_t q = op->first_query; q < end; q++) {
-            VkResult res =
-               pvr_query_pool_resolve_volcanic_ts(device, pool, q, wait);
-            if (res != VK_SUCCESS)
-               return res;
+         if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+            const uint32_t end =
+               MIN2(pool->query_count, op->first_query + op->query_count);
+            const bool wait = (op->flags & VK_QUERY_RESULT_WAIT_BIT) != 0U ||
+                              op->gpu_copy_pending;
+            for (uint32_t q = op->first_query; q < end; q++) {
+               VkResult res =
+                  pvr_query_pool_resolve_volcanic_ts(device, pool, q, wait);
+               if (res != VK_SUCCESS)
+                  return res;
+            }
          }
          if (op->gpu_copy_pending)
             p_atomic_inc(&pool->volcanic_gpu_copy_pending);
@@ -3939,6 +3937,16 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                      ext_wait_pending = true;
                   if (sub_cmd->writes_imported_bo)
                      imp_wait_pending = true;
+               }
+               if (sub_cmd->query_ops.size) {
+                  result = pvr_volcanic_execute_query_ops(device,
+                                                          queue,
+                                                          &sub_cmd->query_ops,
+                                                          true,
+                                                          &xfb_query,
+                                                          &any_work_accepted);
+                  if (result != VK_SUCCESS)
+                     goto out;
                }
             } else {
                if (non_empty && result == VK_ERROR_DEVICE_LOST) {

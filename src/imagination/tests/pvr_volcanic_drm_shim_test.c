@@ -16445,6 +16445,13 @@ last_recorded_query_op(VkCommandBuffer cb)
    return util_dynarray_top_ptr(&sub->query_ops, struct pvr_volcanic_query_op);
 }
 
+static VkResult fake_fbsc_invalidate(struct pvr_winsys *ws, uint64_t mask)
+{
+   (void)ws;
+   (void)mask;
+   return VK_SUCCESS;
+}
+
 static int run_async_occlusion_and_reset_queries_test(void)
 {
    void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
@@ -16471,6 +16478,7 @@ static int run_async_occlusion_and_reset_queries_test(void)
    LOAD_INST(vkEnumeratePhysicalDevices);
    LOAD_INST(vkCreateDevice);
    LOAD_INST(vkGetDeviceProcAddr);
+   LOAD_INST(vkGetPhysicalDeviceMemoryProperties);
 
    uint32_t dev_count = 0;
    assert(p_vkEnumeratePhysicalDevices(instance, &dev_count, NULL) == VK_SUCCESS);
@@ -16507,6 +16515,16 @@ static int run_async_occlusion_and_reset_queries_test(void)
    LOAD_DEV(vkCmdResetQueryPool);
    LOAD_DEV(vkCmdBeginQuery);
    LOAD_DEV(vkCmdEndQuery);
+   LOAD_DEV(vkCmdWriteTimestamp);
+   LOAD_DEV(vkCmdCopyQueryPoolResults);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkMapMemory);
+   LOAD_DEV(vkUnmapMemory);
    LOAD_DEV(vkQueueSubmit);
 
    VkQueue queue = VK_NULL_HANDLE;
@@ -16720,6 +16738,217 @@ static int run_async_occlusion_and_reset_queries_test(void)
    assert(occ_pool->volcanic_pending_fds[0] == -1);
    assert(read(sync_pipe[0], &drain_b, 1) == 1);
 
+   /* 4. Double-buffered occlusion RESET_POOL with unrelated GPU work in flight
+    *    skips full-queue drain when slot fd is absent/already signaled.
+    */
+   pvr_q->volcanic_wait_sync = &fake.base;
+   fake.wait_calls = 0U;
+   assert(p_vkBeginCommandBuffer(cb, &cb_bi) == VK_SUCCESS);
+   p_vkCmdResetQueryPool(cb, occ_qp, 0U, 4U);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(fake.wait_calls == 0U);
+
+   /* Arm volcanic_gpu_copy_pending on occ_pool: drains once, clears to 0. */
+   p_atomic_set(&occ_pool->volcanic_gpu_copy_pending, 1U);
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(fake.wait_calls == 1U);
+   assert(p_atomic_read(&occ_pool->volcanic_gpu_copy_pending) == 0U);
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(fake.wait_calls == 1U);
+
+   /* 5. FLUSH_TIMESTAMPS never drains queue->volcanic_wait_sync just because
+    *    ts_pool->volcanic_pending_fds is non-NULL.
+    */
+   int ts_pipe[2] = { -1, -1 };
+   assert(pipe(ts_pipe) == 0);
+   struct fake_query_sync ts_fake = {
+      .base = {
+         .type = &fake_query_sync_type,
+         .flags = 0,
+      },
+      .rd_fd = ts_pipe[0],
+      .wr_fd = ts_pipe[1],
+   };
+   /* Defer slot 2 via WRITE_TIMESTAMP against unsignaled ts_fake (allocates
+    * ts_pool->volcanic_pending_fds permanently, leaves slot 0/1 at -1).
+    */
+   p_vkResetQueryPool(device, ts_qp, 0U, 4U);
+   pvr_q->volcanic_wait_sync = &ts_fake.base;
+   assert(p_vkBeginCommandBuffer(cb, &cb_bi) == VK_SUCCESS);
+   p_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_qp, 2U);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(ts_fake.wait_calls == 0U);
+   assert(ts_pool->volcanic_pending_fds != NULL);
+   assert(ts_pool->volcanic_pending_fds[0] == -1 &&
+          ts_pool->volcanic_pending_fds[1] == -1 &&
+          ts_pool->volcanic_pending_fds[2] >= 0);
+
+   /* Flush slots [0..2) while unrelated fake.base is unsignaled -> 0 drains! */
+   pvr_q->volcanic_wait_sync = &fake.base;
+   fake.wait_calls = 0U;
+   assert(p_vkBeginCommandBuffer(cb, &cb_bi) == VK_SUCCESS);
+   p_vkCmdResetQueryPool(cb, ts_qp, 0U, 2U);
+   struct pvr_volcanic_query_op *ts_fop = last_recorded_query_op(cb);
+   ts_fop->kind = PVR_VOLCANIC_QUERY_OP_FLUSH_TIMESTAMPS;
+   ts_fop->flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+   ts_fop->gpu_copy_pending = true;
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(fake.wait_calls == 0U);
+   assert(p_atomic_read(&ts_pool->volcanic_gpu_copy_pending) == 1U);
+   p_atomic_set(&ts_pool->volcanic_gpu_copy_pending, 0U);
+
+   /* Unsignaled deferred TS slot 2 waits only on its own sync_fd, not the queue. */
+   uint64_t *ts_results =
+      (uint64_t *)((uint8_t *)ts_pool->result_buffer->bo->bo->map +
+                   ts_pool->result_buffer->offset);
+   uint32_t *ts_avail =
+      (uint32_t *)((uint8_t *)ts_pool->availability_buffer->bo->bo->map +
+                   ts_pool->availability_buffer->offset);
+   ts_results[2] = 0ULL;
+   ts_avail[2] = 0U;
+   fake.wait_calls = 0U;
+   pvr_q->volcanic_wait_sync = &fake.base;
+   assert(p_vkBeginCommandBuffer(cb, &cb_bi) == VK_SUCCESS);
+   p_vkCmdResetQueryPool(cb, ts_qp, 2U, 1U);
+   ts_fop = last_recorded_query_op(cb);
+   ts_fop->kind = PVR_VOLCANIC_QUERY_OP_FLUSH_TIMESTAMPS;
+   ts_fop->flags = VK_QUERY_RESULT_64_BIT;
+   ts_fop->gpu_copy_pending = true;
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   struct deferred_signal_args ts_sig_args = {
+      .wr_fd = ts_pipe[1],
+      .result_slot = NULL,
+      .delay_us = 15000U,
+   };
+   pthread_t ts_thr;
+   assert(pthread_create(&ts_thr, NULL, deferred_signal_thread, &ts_sig_args) == 0);
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(pthread_join(ts_thr, NULL) == 0);
+   assert(fake.wait_calls == 0U);
+   assert(ts_results[2] != 0ULL);
+   assert(ts_avail[2] == 1U);
+   assert(ts_pool->volcanic_pending_fds[2] == -1);
+   close(ts_pipe[0]);
+   close(ts_pipe[1]);
+   p_atomic_set(&ts_pool->volcanic_gpu_copy_pending, 0U);
+
+   /* 6. CmdCopyQueryPoolResults on OCCLUSION emits GPU compute copy + per-slot
+    *    END_OCCLUSION tracking for 32/64-bit +/- availability and stride.
+    */
+   VkBuffer dst_buf = VK_NULL_HANDLE;
+   const VkBufferCreateInfo buf_ci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 256U,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+   };
+   assert(p_vkCreateBuffer(device, &buf_ci, NULL, &dst_buf) == VK_SUCCESS);
+   VkMemoryRequirements mr = { 0 };
+   p_vkGetBufferMemoryRequirements(device, dst_buf, &mr);
+   VkPhysicalDeviceMemoryProperties mp = { 0 };
+   p_vkGetPhysicalDeviceMemoryProperties(pdevs[0], &mp);
+   uint32_t host_mem_type = UINT32_MAX;
+   for (uint32_t i = 0U; i < mp.memoryTypeCount; i++) {
+      if ((mr.memoryTypeBits & (1U << i)) &&
+          (mp.memoryTypes[i].propertyFlags &
+           (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+             (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+         host_mem_type = i;
+         break;
+      }
+   }
+   assert(host_mem_type != UINT32_MAX);
+   const VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = host_mem_type,
+   };
+   VkDeviceMemory dst_mem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &mai, NULL, &dst_mem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, dst_buf, dst_mem, 0U) == VK_SUCCESS);
+
+   struct pvr_winsys *ws = pvr_q->device->ws;
+   const struct pvr_winsys_ops *orig_ws_ops = ws->ops;
+   struct pvr_winsys_ops gpu_occ_ops = *orig_ws_ops;
+   gpu_occ_ops.fbsc_invalidate = fake_fbsc_invalidate;
+   ws->ops = &gpu_occ_ops;
+
+   const struct {
+      VkDeviceSize offset;
+      VkDeviceSize stride;
+      VkQueryResultFlags flags;
+   } occ_copy_cases[] = {
+      { 0U, 4U, 0U },
+      { 0U, 8U, VK_QUERY_RESULT_64_BIT },
+      { 0U, 12U, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT },
+      { 0U, 24U, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT },
+   };
+   for (unsigned ci = 0U; ci < ARRAY_SIZE(occ_copy_cases); ci++) {
+      assert(p_vkBeginCommandBuffer(cb, &cb_bi) == VK_SUCCESS);
+      p_vkCmdCopyQueryPoolResults(cb, occ_qp, 0U, 3U, dst_buf,
+                                  occ_copy_cases[ci].offset,
+                                  occ_copy_cases[ci].stride,
+                                  occ_copy_cases[ci].flags |
+                                     VK_QUERY_RESULT_WAIT_BIT);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *drv_cb =
+         pvr_volcanic_cmd_buffer_from_handle(cb);
+      bool saw_compute = false;
+      bool saw_pend_occ = false;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
+         assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+         assert(sc->dispatch_count == 1U);
+         saw_compute = true;
+         util_dynarray_foreach (&sc->query_ops, struct pvr_volcanic_query_op, qop) {
+            assert(qop->kind == PVR_VOLCANIC_QUERY_OP_END_OCCLUSION);
+            assert(qop->first_query == 0U && qop->query_count == 3U);
+            saw_pend_occ = true;
+         }
+      }
+      assert(saw_compute && saw_pend_occ);
+   }
+   ws->ops = orig_ws_ops;
+
+   /* Verify CPU fallback COPY_RESULTS 32/64-bit, availability, and stride
+    * (misaligned dstOffset forces CPU path).
+    */
+   p_vkResetQueryPool(device, occ_qp, 0U, 2U);
+   occ_results[0] = 0x1122334455ULL;
+   occ_results[1] = 0x99aabbccddULL;
+   occ_avail[0] = 1U;
+   occ_avail[1] = 1U;
+   void *mapped = NULL;
+   assert(p_vkMapMemory(device, dst_mem, 0U, 256U, 0U, &mapped) == VK_SUCCESS);
+   memset(mapped, 0xaa, 256U);
+   p_vkUnmapMemory(device, dst_mem);
+   pvr_q->volcanic_wait_sync = NULL;
+   assert(p_vkBeginCommandBuffer(cb, &cb_bi) == VK_SUCCESS);
+   p_vkCmdCopyQueryPoolResults(cb, occ_qp, 0U, 2U, dst_buf, 1U, 12U,
+                               VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   p_vkCmdCopyQueryPoolResults(cb, occ_qp, 0U, 2U, dst_buf, 65U, 24U,
+                               VK_QUERY_RESULT_64_BIT |
+                                  VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkMapMemory(device, dst_mem, 0U, 256U, 0U, &mapped) == VK_SUCCESS);
+   uint32_t out32[2] = { 0 };
+   memcpy(out32, (uint8_t *)mapped + 1U, sizeof(out32));
+   assert(out32[0] == 0x22334455U && out32[1] == 1U);
+   memcpy(out32, (uint8_t *)mapped + 13U, sizeof(out32));
+   assert(out32[0] == 0xaabbccddU && out32[1] == 1U);
+   uint64_t out64[2] = { 0 };
+   memcpy(out64, (uint8_t *)mapped + 65U, sizeof(out64));
+   assert(out64[0] == 0x1122334455ULL && out64[1] == 1ULL);
+   memcpy(out64, (uint8_t *)mapped + 89U, sizeof(out64));
+   assert(out64[0] == 0x99aabbccddULL && out64[1] == 1ULL);
+   p_vkUnmapMemory(device, dst_mem);
+   p_vkDestroyBuffer(device, dst_buf, NULL);
+   p_vkFreeMemory(device, dst_mem, NULL);
+
    pvr_q->volcanic_wait_sync = orig_wait_sync;
    close(sync_pipe[0]);
    close(sync_pipe[1]);
@@ -16729,7 +16958,7 @@ static int run_async_occlusion_and_reset_queries_test(void)
    p_vkDestroyDevice(device, NULL);
    p_vkDestroyInstance(instance, NULL);
    dlclose(vk_lib);
-   printf("PASS: async END_OCCLUSION defer + non-blocking TS RESET_POOL + GPU copy drain + OCCLUSION RESET_POOL fd wait\n");
+   printf("PASS: async END_OCCLUSION defer + non-blocking TS/OCC RESET_POOL + FLUSH_TIMESTAMPS + GPU/CPU occlusion copy\n");
    return 0;
 }
 
