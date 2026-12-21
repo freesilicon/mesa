@@ -33,6 +33,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_winsys.h"
 #include "pvr_wsi.h"
+#include "volcanic/pvr_volcanic_diag_telemetry.h"
 
 static const struct vk_instance_extension_table pvr_instance_extensions = {
    .KHR_device_group_creation = true,
@@ -406,6 +407,8 @@ VkResult pvr_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       goto err_free_instance;
    }
 
+   PVR_DIAG_ACQUIRE();
+
    *pInstance = pvr_instance_to_handle(instance);
 
    return VK_SUCCESS;
@@ -432,6 +435,8 @@ void pvr_DestroyInstance(VkInstance _instance,
 
    vk_instance_finish(&instance->vk);
    vk_free(&instance->vk.alloc, instance);
+
+   PVR_DIAG_RELEASE();
 }
 
 VkResult pvr_EnumerateInstanceVersion(uint32_t *pApiVersion)

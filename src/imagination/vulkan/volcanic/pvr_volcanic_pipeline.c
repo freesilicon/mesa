@@ -29,6 +29,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_volcanic_csb.h"
+#include "pvr_volcanic_diag_telemetry.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_volcanic_shader_layout.h"
 #include "util/bitset.h"
@@ -3494,6 +3495,8 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                                                     info->pNext,
                                                     info->stage.pNext);
       const int64_t cs_stage_start_ns = os_time_get_nano();
+      struct pvr_diag_op_token diag_cs_tok =
+         PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_COMPILE);
       result = pvr_volcanic_compile_stage_nir(device,
                                               pipeline->pipeline_flags,
                                               &info->stage,
@@ -3504,6 +3507,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                                               &shader,
                                               &pipeline->compute.nir_instr_count,
                                               &encode_status);
+      PVR_DIAG_OP_END(diag_cs_tok);
       stage_duration_ns = (uint64_t)MAX2(os_time_get_nano() - cs_stage_start_ns, 0);
       if (result != VK_SUCCESS)
          goto fail;
@@ -5254,6 +5258,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
        VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
       return VK_PIPELINE_COMPILE_REQUIRED;
 
+   struct pvr_diag_op_token diag_vs_tok =
+      PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_COMPILE);
    nir_shader *vs_nir = NULL;
    VkResult res = vk_pipeline_shader_stage_to_nir(&device->vk,
                                                   pipeline->pipeline_flags,
@@ -5262,8 +5268,10 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                                                   pco_ctx_nir_options(ctx),
                                                   mem_ctx,
                                                   &vs_nir);
-   if (res != VK_SUCCESS || !vs_nir)
+   if (res != VK_SUCCESS || !vs_nir) {
+      PVR_DIAG_OP_END(diag_vs_tok);
       return res != VK_SUCCESS ? res : vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+   }
 
    if (retain_lto) {
       struct blob b;
@@ -5271,14 +5279,17 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       nir_serialize(&b, vs_nir, false);
       if (b.out_of_memory) {
          blob_finish(&b);
+         PVR_DIAG_OP_END(diag_vs_tok);
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
       res = pvr_volcanic_gpl_copy_blob(device, allocator, b.data, b.size,
                                        &pipeline->graphics.lto_vs_nir_blob,
                                        &pipeline->graphics.lto_vs_nir_size);
       blob_finish(&b);
-      if (res != VK_SUCCESS)
+      if (res != VK_SUCCESS) {
+         PVR_DIAG_OP_END(diag_vs_tok);
          return res;
+      }
       pipeline->graphics.lto_vs_robust = stage_robust;
    }
 
@@ -5289,8 +5300,10 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
    };
    pco_preprocess_nir(ctx, vs_nir, &vs_data);
    res = pvr_volcanic_lower_xfb(vs_nir, &vs_data, pipeline);
-   if (res != VK_SUCCESS)
+   if (res != VK_SUCCESS) {
+      PVR_DIAG_OP_END(diag_vs_tok);
       return res;
+   }
    pvr_volcanic_init_descriptors(&vs_data, vs_nir, stage_layout, mem_ctx);
 
    /* Decoupled GPL VS uses canonical 32-bit unpacked vi[] inputs so any
@@ -5346,6 +5359,7 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
    pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, stage_layout, pipeline, NULL, allow_psiz);
 
    if (vs_data.common.vtxins > 32U) {
+      PVR_DIAG_OP_END(diag_vs_tok);
       return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
                        "Volcanic GPL VS requires %u input dwords (maximum 32)",
                        vs_data.common.vtxins);
@@ -5353,28 +5367,36 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
 
    if (capture_ir) {
       pipeline->graphics.vs_nir_str = nir_shader_as_str(vs_nir, NULL);
-      if (!pipeline->graphics.vs_nir_str)
+      if (!pipeline->graphics.vs_nir_str) {
+         PVR_DIAG_OP_END(diag_vs_tok);
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
    }
 
    pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, stage_layout,
                                    &pipeline->graphics.vs_ubo_sh);
    pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
-   if (!vs_shader)
+   if (!vs_shader) {
+      PVR_DIAG_OP_END(diag_vs_tok);
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+   }
    pco_process_ir(ctx, vs_shader);
    pco_encode_ir(ctx, vs_shader);
    const uint32_t bin_size = pco_shader_binary_size(vs_shader);
    const void *bin_data = pco_shader_binary_data(vs_shader);
    if (pco_shader_encode_status(vs_shader) != PCO_ENCODE_STATUS_OK ||
-       !bin_size || !bin_data)
+       !bin_size || !bin_data) {
+      PVR_DIAG_OP_END(diag_vs_tok);
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+   }
 
    size_t out_sz = 0U;
    res = pvr_volcanic_gpl_copy_blob(device, allocator, bin_data, bin_size,
                                     &pipeline->graphics.vs_binary_copy, &out_sz);
-   if (res != VK_SUCCESS)
+   if (res != VK_SUCCESS) {
+      PVR_DIAG_OP_END(diag_vs_tok);
       return res;
+   }
    pipeline->graphics.vs_binary_size = (uint32_t)out_sz;
    pipeline->graphics.stage_mask |= VK_SHADER_STAGE_VERTEX_BIT;
 
@@ -5534,6 +5556,7 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       }
    }
 
+   PVR_DIAG_OP_END(diag_vs_tok);
    return VK_SUCCESS;
 }
 
@@ -5687,6 +5710,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
        VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
       return VK_PIPELINE_COMPILE_REQUIRED;
 
+   struct pvr_diag_op_token diag_fs_tok =
+      PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_COMPILE);
    nir_shader *fs_nir = NULL;
    VkResult res = vk_pipeline_shader_stage_to_nir(&device->vk,
                                                   pipeline->pipeline_flags,
@@ -5695,8 +5720,10 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                                                   pco_ctx_nir_options(ctx),
                                                   mem_ctx,
                                                   &fs_nir);
-   if (res != VK_SUCCESS || !fs_nir)
+   if (res != VK_SUCCESS || !fs_nir) {
+      PVR_DIAG_OP_END(diag_fs_tok);
       return res != VK_SUCCESS ? res : vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+   }
 
    /* Fast-link against an ordinary VS uses generated PrimitiveId. TES/GS
     * links already rebuild the pre-raster stages; retain FS NIR too so the
@@ -5712,14 +5739,17 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
       nir_serialize(&b, fs_nir, false);
       if (b.out_of_memory) {
          blob_finish(&b);
+         PVR_DIAG_OP_END(diag_fs_tok);
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
       res = pvr_volcanic_gpl_copy_blob(device, allocator, b.data, b.size,
                                        &pipeline->graphics.lto_fs_nir_blob,
                                        &pipeline->graphics.lto_fs_nir_size);
       blob_finish(&b);
-      if (res != VK_SUCCESS)
+      if (res != VK_SUCCESS) {
+         PVR_DIAG_OP_END(diag_fs_tok);
          return res;
+      }
       pipeline->graphics.lto_fs_robust = stage_robust;
    }
 
@@ -5810,8 +5840,10 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    unsigned clip_xy_loc = ~0U;
    if (reads_fragcoord_xy(fs_nir)) {
       uint32_t free_slots = ~generic_varying_mask(fs_nir, nir_var_shader_in);
-      if (!free_slots)
+      if (!free_slots) {
+         PVR_DIAG_OP_END(diag_fs_tok);
          return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+      }
       clip_xy_loc = VARYING_SLOT_VAR0 + u_bit_scan(&free_slots);
       struct fragcoord_state fc_state = {
          .location = clip_xy_loc,
@@ -5895,33 +5927,42 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    if (pvr_volcanic_nir_uses_intrinsic(fs_nir, nir_intrinsic_load_packed_sample_location_pco) &&
        fs_data.fs.sample_locations.count == 0U) {
       mesa_loge("pvr/volcanic: gl_SamplePosition requires sample-location shared table");
+      PVR_DIAG_OP_END(diag_fs_tok);
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
    }
 
    if (capture_ir) {
       pipeline->graphics.fs_nir_str = nir_shader_as_str(fs_nir, NULL);
-      if (!pipeline->graphics.fs_nir_str)
+      if (!pipeline->graphics.fs_nir_str) {
+         PVR_DIAG_OP_END(diag_fs_tok);
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
    }
 
    pvr_volcanic_setup_ubo_sh_spans(&fs_data, fs_nir, stage_layout,
                                    &pipeline->graphics.fs_ubo_sh);
    pco_shader *fs_shader = pco_trans_nir(ctx, fs_nir, &fs_data, mem_ctx);
-   if (!fs_shader)
+   if (!fs_shader) {
+      PVR_DIAG_OP_END(diag_fs_tok);
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+   }
    pco_process_ir(ctx, fs_shader);
    pco_encode_ir(ctx, fs_shader);
    const uint32_t bin_size = pco_shader_binary_size(fs_shader);
    const void *bin_data = pco_shader_binary_data(fs_shader);
    if (pco_shader_encode_status(fs_shader) != PCO_ENCODE_STATUS_OK ||
-       !bin_size || !bin_data)
+       !bin_size || !bin_data) {
+      PVR_DIAG_OP_END(diag_fs_tok);
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+   }
 
    size_t out_sz = 0U;
    res = pvr_volcanic_gpl_copy_blob(device, allocator, bin_data, bin_size,
                                     &pipeline->graphics.fs_binary_copy, &out_sz);
-   if (res != VK_SUCCESS)
+   if (res != VK_SUCCESS) {
+      PVR_DIAG_OP_END(diag_fs_tok);
       return res;
+   }
    pipeline->graphics.fs_binary_size = (uint32_t)out_sz;
    pipeline->graphics.stage_mask |= VK_SHADER_STAGE_FRAGMENT_BIT;
 
@@ -6060,6 +6101,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
       }
    }
 
+   PVR_DIAG_OP_END(diag_fs_tok);
    return VK_SUCCESS;
 }
 
@@ -7434,6 +7476,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       const VkGraphicsPipelineCreateInfo *info = &pCreateInfos[i];
       const int64_t pipeline_start_ns = os_time_get_nano();
       uint64_t stage_durations[8] = { 0 };
+      struct pvr_diag_op_token diag_gfx_tok = { 0 };
       struct pvr_volcanic_pipeline *pipeline;
       void *mem_ctx = NULL;
       VkResult result = VK_SUCCESS;
@@ -8027,6 +8070,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          goto fail;
       }
 
+      diag_gfx_tok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_COMPILE);
       for (uint32_t s = 0; info->pStages && s < info->stageCount; s++) {
          const VkPipelineShaderStageCreateInfo *stage_info = &info->pStages[s];
          const int64_t stage_start_ns = os_time_get_nano();
@@ -8555,6 +8599,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             }
          }
       }
+      PVR_DIAG_OP_END(diag_gfx_tok);
       pipeline->binary_encoded = true;
       ralloc_free(mem_ctx);
       pvr_volcanic_write_pipeline_feedback(
@@ -8564,6 +8609,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       continue;
 
 fail:
+      PVR_DIAG_OP_END(diag_gfx_tok);
       pvr_volcanic_write_pipeline_feedback(
          info->pNext, info->stageCount, pipeline_start_ns, NULL, false, false);
       ralloc_free(mem_ctx);

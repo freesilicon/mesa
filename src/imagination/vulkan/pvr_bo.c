@@ -47,6 +47,7 @@
 #include "pvr_types.h"
 #include "pvr_util.h"
 #include "pvr_winsys.h"
+#include "volcanic/pvr_volcanic_diag_telemetry.h"
 #include "util/macros.h"
 #include "util/rb_tree.h"
 #include "util/simple_mtx.h"
@@ -386,6 +387,7 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
       goto err_heap_free;
 
    pvr_bo_store_insert(device->bo_store, pvr_bo);
+   PVR_DIAG_ALLOC_ADD(pvr_bo, size);
    *pvr_bo_out = pvr_bo;
 
    return VK_SUCCESS;
@@ -480,6 +482,7 @@ static void pvr_bo_destroy_now(struct pvr_device *device, struct pvr_bo *pvr_bo)
    vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
 #endif /* defined(HAVE_VALGRIND) */
 
+   PVR_DIAG_ALLOC_SUB(pvr_bo);
    pvr_bo_store_remove(device->bo_store, pvr_bo);
 
    device->ws->ops->vma_unmap(pvr_bo->vma);
@@ -613,6 +616,7 @@ void pvr_bo_free_unquiesced_host(struct pvr_device *device, struct pvr_bo *pvr_b
       vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
 #endif /* defined(HAVE_VALGRIND) */
 
+   PVR_DIAG_ALLOC_SUB(pvr_bo);
    pvr_bo_store_remove(device->bo_store, pvr_bo);
 
    if (device->ws->ops->bo_free_unquiesced_host) {

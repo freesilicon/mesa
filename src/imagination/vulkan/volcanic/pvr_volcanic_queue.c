@@ -30,6 +30,7 @@
 #include "pvr_queue.h"
 #include "pvr_rt_dataset.h"
 #include "pvr_volcanic_csb.h"
+#include "pvr_volcanic_diag_telemetry.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/macros.h"
@@ -3715,6 +3716,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
       }
    }
    VkResult result = VK_SUCCESS;
+   struct pvr_diag_op_token diag_tok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_SUBMIT);
 
    result = pvr_volcanic_retire_queue_bo_batches(device, queue);
    if (result != VK_SUCCESS)
@@ -3986,6 +3988,7 @@ out:
 
    pvr_volcanic_free_cmd_bo_batch(device, submit_batch);
 
+   PVR_DIAG_OP_END(diag_tok);
    return result;
 }
 

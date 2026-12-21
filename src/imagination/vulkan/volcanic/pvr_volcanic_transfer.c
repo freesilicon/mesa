@@ -33,6 +33,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
 #include "pvr_volcanic_blit_spv.h"
+#include "pvr_volcanic_diag_telemetry.h"
 #include "pvr_volcanic_private.h"
 #include "util/bitset.h"
 #include "util/format/u_format_bptc.h"
@@ -973,6 +974,8 @@ static int bptc_decode_rows(void *data)
 
 static void bptc_decode_regions(const struct bptc_region *regions, unsigned count)
 {
+   struct pvr_diag_op_token diag_tok =
+      PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_BPTC_TRANSCODE);
    struct bptc_decode job = { .regions = regions };
    uint64_t blocks = 0;
    for (unsigned i = 0; i < count; i++) {
@@ -998,6 +1001,7 @@ static void bptc_decode_regions(const struct bptc_region *regions, unsigned coun
    bptc_decode_rows(&job);
    for (unsigned i = 0; i < started; i++)
       thrd_join(threads[i], NULL);
+   PVR_DIAG_OP_END(diag_tok);
 }
 
 static bool bptc_decode_shadow_region(const struct transfer_map *map,
