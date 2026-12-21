@@ -158,6 +158,10 @@ struct pvr_volcanic_pipeline {
          uint32_t const_pool_sh_start;
          uint32_t gs_params_sh_start;
          uint32_t gs_params_sh_count;
+         bool has_local_id;
+         uint32_t local_id_reg;
+         uint32_t workgroup_id_reg;
+         uint8_t wgid_comps;
 
          uint8_t *binary_copy;
          uint32_t binary_size;

@@ -48,12 +48,13 @@
 #include "vk_util.h"
 
 #define PVR_VOLCANIC_GFX_CACHE_MAGIC        0x50564731U /* "PVG1" */
+#define PVR_VOLCANIC_GFX_AUX_CACHE_MAGIC    0x50564741U /* "PVGA" */
 #define PVR_VOLCANIC_CS_CACHE_MAGIC         0x50564331U /* "PVC1" */
 #define PVR_VOLCANIC_GPL_VS_CACHE_MAGIC     0x50564756U /* "PVGV" */
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION 24U
+#define PVR_VOLCANIC_CACHE_VERSION 25U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -123,6 +124,7 @@ struct pvr_volcanic_gfx_cache_header {
    uint32_t fs_nir_instr_count;
    uint32_t vs_binary_size;
    uint32_t fs_binary_size;
+   uint32_t aux_size;
 
    pco_gfx_ubo_sh vs_ubo_sh;
    pco_gfx_ubo_sh fs_ubo_sh;
@@ -247,6 +249,62 @@ struct pvr_volcanic_cs_cache_header {
    uint32_t local_id_reg;
    uint32_t workgroup_id_reg;
    uint8_t wgid_comps;
+   uint32_t gs_params_sh_start;
+   uint32_t gs_params_sh_count;
+};
+
+enum pvr_volcanic_gfx_aux_pipe_slot {
+   PVR_VOLCANIC_GFX_AUX_TCS_CS = 0,
+   PVR_VOLCANIC_GFX_AUX_TESS_GEN = 1,
+   PVR_VOLCANIC_GFX_AUX_TES_CS = 2,
+   PVR_VOLCANIC_GFX_AUX_GS_CS = 3,
+   PVR_VOLCANIC_GFX_AUX_PIPE_COUNT = 4,
+};
+
+struct pvr_volcanic_gfx_aux_cache_header {
+   uint32_t magic;
+   uint32_t total_size;
+
+   VkPrimitiveTopology topology;
+
+   bool has_gs;
+   VkPrimitiveTopology gs_input_topology;
+   VkPrimitiveTopology gs_output_topology;
+   uint32_t gs_invocations;
+   uint32_t gs_out_dwords;
+   uint32_t gs_viewport_dw_plus_one;
+   uint32_t gs_out_verts_per_prim;
+   uint32_t gs_slot_capacity;
+   uint32_t vs_gs_out_va_start;
+   uint32_t vs_gs_out_va_count;
+   uint8_t gs_xfb_streams_written;
+   uint8_t gs_xfb_buffers[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   uint32_t gs_xfb_strides[PVR_XFB_MAX_BUFFERS];
+   uint32_t gs_xfb_stream_dwords[PVR_VOLCANIC_XFB_MAX_STREAMS];
+   uint32_t gs_xfb_output_count;
+   struct pvr_volcanic_gs_xfb_output gs_xfb_outputs[PVR_XFB_MAX_TOTAL_VARYINGS];
+
+   bool is_tess;
+   bool tess_ccw;
+   bool tess_point_mode;
+   bool tess_has_gs;
+   bool tess_eval_vs;
+   bool tess_use_global_vs;
+   uint8_t tess_domain;
+   uint8_t tess_spacing;
+   uint8_t tess_grid_level;
+   uint8_t tess_tcs_out_cp;
+   uint8_t tess_patch_cp_static;
+   uint8_t tess_domain_origin_static;
+   uint32_t tess_vs_out_dwords;
+   uint32_t tess_vtx_out_dwords;
+   uint32_t tess_patch_out_dwords;
+   uint32_t tess_patch_stride_dw;
+   uint32_t tess_tes_out_dwords;
+   uint32_t tess_patch_buf_total_dw;
+
+   uint32_t sub_pipe_mask;
+   uint32_t sub_pipe_blob_size[PVR_VOLCANIC_GFX_AUX_PIPE_COUNT];
 };
 
 static void
@@ -341,11 +399,183 @@ static bool pvr_volcanic_needs_depth_clamp(const struct pvr_volcanic_pipeline *p
           BITSET_TEST(pipeline->graphics.dynamic_states, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE);
 }
 
+static uint32_t
+pvr_volcanic_compute_cache_flags(bool cs_robust)
+{
+   return (cs_robust ? 1U : 0U) |
+          (debug_get_bool_option("PVR_VOLCANIC_WIDE_SHMEM", true) ? 2U : 0U) |
+          (pco_volcanic_paired_mma_enabled() ? 4U : 0U) |
+          (pco_volcanic_address_ivs_enabled() ? 8U : 0U) |
+          (pco_volcanic_dual_batch_enabled() ? 16U : 0U) |
+          (debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true) ? 32U : 0U) |
+          (pco_volcanic_elide_array_tao() ? 64U : 0U) |
+          ((pco_volcanic_dot_tree_width() & 0xfU) << 8);
+}
+
+static void
+pvr_volcanic_fill_cs_cache_header(struct pvr_volcanic_cs_cache_header *hdr,
+                                  const struct pvr_volcanic_pipeline *pipeline)
+{
+   memset(hdr, 0, sizeof(*hdr));
+   hdr->magic = PVR_VOLCANIC_CS_CACHE_MAGIC;
+   hdr->version = PVR_VOLCANIC_CACHE_VERSION;
+   hdr->binary_size = pipeline->compute.binary_size;
+   memcpy(hdr->workgroup_size, pipeline->compute.workgroup_size,
+          sizeof(hdr->workgroup_size));
+   hdr->shared_size = pipeline->compute.shared_size;
+   hdr->nir_instr_count = pipeline->compute.nir_instr_count;
+   hdr->usc_temps = pipeline->compute.usc_temps;
+   hdr->usc_vtxins = pipeline->compute.usc_vtxins;
+   hdr->usc_coeffs = pipeline->compute.usc_coeffs;
+   hdr->usc_shareds = pipeline->compute.usc_shareds;
+   hdr->entry_offset = pipeline->compute.entry_offset;
+   hdr->has_workgroup_id = pipeline->compute.has_workgroup_id;
+   hdr->global_shmem = pipeline->compute.global_shmem;
+   hdr->local_shmem = pipeline->compute.local_shmem;
+   hdr->uses_barriers = pipeline->compute.uses_barriers;
+   hdr->global_shmem_sh_start = pipeline->compute.global_shmem_sh_start;
+   hdr->global_shmem_size = pipeline->compute.global_shmem_size;
+   hdr->desc_set_used_mask = pipeline->compute.desc_set_used_mask;
+   hdr->desc_set_in_memory_mask = pipeline->compute.desc_set_in_memory_mask;
+   memcpy(hdr->desc_set_ranges, pipeline->compute.desc_set_ranges,
+          sizeof(hdr->desc_set_ranges));
+   memcpy(hdr->dynamic_desc_set_ranges,
+          pipeline->compute.dynamic_desc_set_ranges,
+          sizeof(hdr->dynamic_desc_set_ranges));
+   hdr->scratch_info = pipeline->compute.scratch_info;
+   hdr->scratch_size = pipeline->compute.scratch_size;
+   hdr->spill_info = pipeline->compute.spill_info;
+   hdr->spill_size = pipeline->compute.spill_size;
+   hdr->point_sampler = pipeline->compute.point_sampler;
+   hdr->push_consts_range = pipeline->compute.push_consts_range;
+   hdr->num_workgroups_range = pipeline->compute.num_workgroups_range;
+   hdr->usc_base_shareds = pipeline->compute.usc_base_shareds;
+   hdr->ubo_sh_span_count = pipeline->compute.ubo_sh_span_count;
+   if (hdr->ubo_sh_span_count > 0U) {
+      memcpy(hdr->ubo_sh_spans, pipeline->compute.ubo_sh_spans,
+             hdr->ubo_sh_span_count * sizeof(pco_ubo_sh_span));
+   }
+   hdr->const_pool_count = pipeline->compute.const_pool_count;
+   hdr->const_pool_sh_start = pipeline->compute.const_pool_sh_start;
+   if (hdr->const_pool_count > 0U) {
+      memcpy(hdr->const_pool, pipeline->compute.const_pool,
+             hdr->const_pool_count * sizeof(uint32_t));
+   }
+   hdr->has_local_id = pipeline->compute.has_local_id;
+   hdr->local_id_reg = pipeline->compute.local_id_reg;
+   hdr->workgroup_id_reg = pipeline->compute.workgroup_id_reg;
+   hdr->wgid_comps = pipeline->compute.wgid_comps;
+   hdr->gs_params_sh_start = pipeline->compute.gs_params_sh_start;
+   hdr->gs_params_sh_count = pipeline->compute.gs_params_sh_count;
+}
+
+static VkResult
+pvr_volcanic_upload_compute_pds_ex(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline *pipeline,
+   bool has_local_id,
+   uint32_t local_id_reg,
+   bool has_wgid,
+   uint32_t wgid_reg,
+   uint8_t wgid_comps,
+   bool uses_barriers,
+   const VkAllocationCallbacks *allocator);
+
+static VkResult
+pvr_volcanic_restore_cs_pipeline(struct pvr_device *device,
+                                 struct pvr_volcanic_pipeline *pipeline,
+                                 const struct pvr_volcanic_cs_cache_header *hdr,
+                                 const uint8_t *bin_data,
+                                 const VkAllocationCallbacks *allocator)
+{
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
+
+   memcpy(pipeline->compute.workgroup_size, hdr->workgroup_size,
+          sizeof(hdr->workgroup_size));
+   pipeline->compute.subgroup_size = pipeline->target_info.subgroup_size;
+   pipeline->compute.max_instances =
+      volcanic_get_max_instances_per_task(dev_info);
+   pipeline->compute.shared_size = hdr->shared_size;
+   pipeline->compute.nir_instr_count = hdr->nir_instr_count;
+   pipeline->compute.usc_temps = hdr->usc_temps;
+   pipeline->compute.usc_vtxins = hdr->usc_vtxins;
+   pipeline->compute.usc_coeffs = hdr->usc_coeffs;
+   pipeline->compute.usc_shareds = hdr->usc_shareds;
+   pipeline->compute.entry_offset = hdr->entry_offset;
+   pipeline->compute.has_workgroup_id = hdr->has_workgroup_id;
+   pipeline->compute.global_shmem = hdr->global_shmem;
+   pipeline->compute.local_shmem = hdr->local_shmem;
+   pipeline->compute.uses_barriers = hdr->uses_barriers;
+   pipeline->compute.global_shmem_sh_start = hdr->global_shmem_sh_start;
+   pipeline->compute.global_shmem_size = hdr->global_shmem_size;
+   pipeline->compute.desc_set_used_mask = hdr->desc_set_used_mask;
+   pipeline->compute.desc_set_in_memory_mask = hdr->desc_set_in_memory_mask;
+   memcpy(pipeline->compute.desc_set_ranges, hdr->desc_set_ranges,
+          sizeof(hdr->desc_set_ranges));
+   memcpy(pipeline->compute.dynamic_desc_set_ranges,
+          hdr->dynamic_desc_set_ranges,
+          sizeof(hdr->dynamic_desc_set_ranges));
+   pipeline->compute.scratch_info = hdr->scratch_info;
+   pipeline->compute.scratch_size = hdr->scratch_size;
+   pipeline->compute.spill_info = hdr->spill_info;
+   pipeline->compute.spill_size = hdr->spill_size;
+   pipeline->compute.point_sampler = hdr->point_sampler;
+   pipeline->compute.push_consts_range = hdr->push_consts_range;
+   pipeline->compute.num_workgroups_range = hdr->num_workgroups_range;
+   pipeline->compute.usc_base_shareds = hdr->usc_base_shareds;
+   pipeline->compute.ubo_sh_span_count =
+      MIN2(hdr->ubo_sh_span_count, PCO_VOLCANIC_MAX_UBO_SH_SPANS);
+   if (pipeline->compute.ubo_sh_span_count > 0U) {
+      memcpy(pipeline->compute.ubo_sh_spans, hdr->ubo_sh_spans,
+             pipeline->compute.ubo_sh_span_count * sizeof(pco_ubo_sh_span));
+   }
+   pipeline->compute.const_pool_count =
+      MIN2(hdr->const_pool_count, PCO_VOLCANIC_MAX_CONST_POOL);
+   pipeline->compute.const_pool_sh_start = hdr->const_pool_sh_start;
+   if (pipeline->compute.const_pool_count > 0U) {
+      memcpy(pipeline->compute.const_pool, hdr->const_pool,
+             pipeline->compute.const_pool_count * sizeof(uint32_t));
+   }
+   pipeline->compute.has_local_id = hdr->has_local_id;
+   pipeline->compute.local_id_reg = hdr->local_id_reg;
+   pipeline->compute.workgroup_id_reg = hdr->workgroup_id_reg;
+   pipeline->compute.wgid_comps = hdr->wgid_comps;
+   pipeline->compute.gs_params_sh_start = hdr->gs_params_sh_start;
+   pipeline->compute.gs_params_sh_count = hdr->gs_params_sh_count;
+
+   VkResult result = pvr_gpu_upload_usc(device, bin_data, hdr->binary_size,
+                                        cache_line_size,
+                                        &pipeline->compute.shader_bo);
+   if (result == VK_SUCCESS) {
+      result = pvr_volcanic_upload_compute_pds_ex(
+         device, pipeline, hdr->has_local_id, hdr->local_id_reg,
+         hdr->has_workgroup_id, hdr->workgroup_id_reg,
+         hdr->wgid_comps, hdr->uses_barriers, allocator);
+   }
+   if (result == VK_SUCCESS) {
+      pipeline->compute.binary_copy = vk_alloc2(
+         &device->vk.alloc, allocator, hdr->binary_size, 8,
+         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!pipeline->compute.binary_copy) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      } else {
+         memcpy(pipeline->compute.binary_copy, bin_data, hdr->binary_size);
+         pipeline->compute.binary_size = hdr->binary_size;
+         pipeline->binary_encoded = true;
+      }
+   }
+   return result;
+}
+
 static bool
 pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
                                     const struct pvr_volcanic_pipeline *pipeline,
                                     const VkGraphicsPipelineCreateInfo *info,
                                     const VkPipelineShaderStageCreateInfo *vs_stage,
+                                    const VkPipelineShaderStageCreateInfo *tcs_stage,
+                                    const VkPipelineShaderStageCreateInfo *tes_stage,
+                                    const VkPipelineShaderStageCreateInfo *gs_stage,
                                     const VkPipelineShaderStageCreateInfo *fs_stage,
                                     const pco_data *fs_data,
                                     bool color_only_discard,
@@ -357,6 +587,7 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
    uint32_t magic = PVR_VOLCANIC_GFX_CACHE_MAGIC;
    uint32_t version = PVR_VOLCANIC_CACHE_VERSION;
    uint64_t bvnc = pvr_get_packed_bvnc(&device->pdevice->dev_info);
+   const bool has_aux_stages = (tcs_stage || tes_stage || gs_stage);
    uint8_t vs_robust =
       (vs_stage && pvr_volcanic_pipeline_robust_buffer_access(
                       device, info->pNext, vs_stage->pNext))
@@ -367,12 +598,37 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
                       device, info->pNext, fs_stage->pNext))
          ? 1U
          : 0U;
-   uint8_t robust = (uint8_t)(vs_robust | (fs_robust << 1));
+   uint8_t tcs_robust =
+      (tcs_stage && pvr_volcanic_pipeline_robust_buffer_access(
+                       device, info->pNext, tcs_stage->pNext))
+         ? 1U
+         : 0U;
+   uint8_t tes_robust =
+      (tes_stage && pvr_volcanic_pipeline_robust_buffer_access(
+                       device, info->pNext, tes_stage->pNext))
+         ? 1U
+         : 0U;
+   uint8_t gs_robust =
+      (gs_stage && pvr_volcanic_pipeline_robust_buffer_access(
+                      device, info->pNext, gs_stage->pNext))
+         ? 1U
+         : 0U;
+   uint8_t robust = (uint8_t)(vs_robust | (fs_robust << 1) |
+                              (tcs_robust << 2) | (tes_robust << 3) |
+                              (gs_robust << 4));
+   const VkPrimitiveTopology input_topology =
+      (info && info->pInputAssemblyState)
+         ? info->pInputAssemblyState->topology
+         : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
    uint8_t allow_psiz =
-      (pipeline->graphics.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) ? 1U : 0U;
+      (input_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) ? 1U : 0U;
    uint8_t elide_tao = pco_volcanic_elide_array_tao() ? 1U : 0U;
-   uint32_t stage_mask = (vs_stage ? VK_SHADER_STAGE_VERTEX_BIT : 0U) |
-                         (fs_stage ? VK_SHADER_STAGE_FRAGMENT_BIT : 0U);
+   uint32_t stage_mask =
+      (vs_stage ? VK_SHADER_STAGE_VERTEX_BIT : 0U) |
+      (tcs_stage ? VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT : 0U) |
+      (tes_stage ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : 0U) |
+      (gs_stage ? VK_SHADER_STAGE_GEOMETRY_BIT : 0U) |
+      (fs_stage ? VK_SHADER_STAGE_FRAGMENT_BIT : 0U);
    _mesa_blake3_update(&ctx, &magic, sizeof(magic));
    _mesa_blake3_update(&ctx, &version, sizeof(version));
    _mesa_blake3_update(&ctx, &bvnc, sizeof(bvnc));
@@ -384,18 +640,16 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
                        pipeline->graphics.color_attachment_locations,
                        sizeof(pipeline->graphics.color_attachment_locations));
 
-   if (vs_stage) {
-      if (!pvr_volcanic_stage_can_hash(vs_stage))
+   const VkPipelineShaderStageCreateInfo *stages[5] = {
+      vs_stage, tcs_stage, tes_stage, gs_stage, fs_stage,
+   };
+   for (unsigned s = 0U; s < ARRAY_SIZE(stages); s++) {
+      if (!stages[s])
+         continue;
+      if (!pvr_volcanic_stage_can_hash(stages[s]))
          return false;
       blake3_hash sh;
-      vk_pipeline_hash_shader_stage(pipeline->pipeline_flags, vs_stage, NULL, sh);
-      _mesa_blake3_update(&ctx, sh, sizeof(sh));
-   }
-   if (fs_stage) {
-      if (!pvr_volcanic_stage_can_hash(fs_stage))
-         return false;
-      blake3_hash sh;
-      vk_pipeline_hash_shader_stage(pipeline->pipeline_flags, fs_stage, NULL, sh);
+      vk_pipeline_hash_shader_stage(pipeline->pipeline_flags, stages[s], NULL, sh);
       _mesa_blake3_update(&ctx, sh, sizeof(sh));
    }
 
@@ -413,6 +667,58 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
       }
    }
    _mesa_blake3_update(&ctx, attrib_fmts, sizeof(attrib_fmts));
+
+   if (has_aux_stages) {
+      /* Compute-lowered TCS/TES/GS bake topology, vertex binding/offset/rate/divisor,
+       * tessellation state, and compute codegen knobs into the generated CS pipelines. */
+      uint32_t aux_meta[4] = {
+         (uint32_t)input_topology,
+         pvr_volcanic_compute_cache_flags(false),
+         pco_volcanic_shmem_budget(device->pdevice->pco_ctx),
+         device->volcanic.min_vtxins,
+      };
+      _mesa_blake3_update(&ctx, aux_meta, sizeof(aux_meta));
+
+      uint32_t vtx_counts[2] = {
+         pipeline->graphics.vertex_attrib_count,
+         pipeline->graphics.vertex_binding_count,
+      };
+      _mesa_blake3_update(&ctx, vtx_counts, sizeof(vtx_counts));
+      for (uint32_t a = 0U; a < pipeline->graphics.vertex_attrib_count; a++) {
+         uint32_t aw[4] = {
+            pipeline->graphics.vertex_attribs[a].location,
+            pipeline->graphics.vertex_attribs[a].binding,
+            pipeline->graphics.vertex_attribs[a].offset,
+            (uint32_t)pipeline->graphics.vertex_attribs[a].format,
+         };
+         _mesa_blake3_update(&ctx, aw, sizeof(aw));
+      }
+      for (uint32_t b = 0U; b < pipeline->graphics.vertex_binding_count; b++) {
+         uint32_t bw[3] = {
+            pipeline->graphics.vertex_bindings[b].binding,
+            (uint32_t)pipeline->graphics.vertex_bindings[b].input_rate,
+            pipeline->graphics.vertex_bindings[b].divisor,
+         };
+         _mesa_blake3_update(&ctx, bw, sizeof(bw));
+      }
+
+      if (tcs_stage || tes_stage) {
+         uint32_t static_cp = 1U;
+         uint32_t domain_origin = 0U;
+         if (info && info->pTessellationState) {
+            if (info->pTessellationState->patchControlPoints)
+               static_cp = info->pTessellationState->patchControlPoints;
+            const VkPipelineTessellationDomainOriginStateCreateInfo *do_info =
+               vk_find_struct_const(
+                  info->pTessellationState->pNext,
+                  PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO);
+            if (do_info)
+               domain_origin = do_info->domainOrigin;
+         }
+         uint32_t tess_meta[2] = { CLAMP(static_cp, 1U, 32U), domain_origin };
+         _mesa_blake3_update(&ctx, tess_meta, sizeof(tess_meta));
+      }
+   }
 
    if (fs_stage) {
       uint32_t fs_meta[4] = {
@@ -470,15 +776,7 @@ pvr_volcanic_hash_compute_pipeline(struct pvr_device *device,
    uint64_t bvnc = pvr_get_packed_bvnc(&device->pdevice->dev_info);
    const bool cs_robust =
       pvr_volcanic_pipeline_robust_buffer_access(device, info->pNext, info->stage.pNext);
-   uint32_t cs_flags =
-      (cs_robust ? 1U : 0U) |
-      (debug_get_bool_option("PVR_VOLCANIC_WIDE_SHMEM", true) ? 2U : 0U) |
-      (pco_volcanic_paired_mma_enabled() ? 4U : 0U) |
-      (pco_volcanic_address_ivs_enabled() ? 8U : 0U) |
-      (pco_volcanic_dual_batch_enabled() ? 16U : 0U) |
-      (debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true) ? 32U : 0U) |
-      (pco_volcanic_elide_array_tao() ? 64U : 0U) |
-      ((pco_volcanic_dot_tree_width() & 0xfU) << 8);
+   uint32_t cs_flags = pvr_volcanic_compute_cache_flags(cs_robust);
    _mesa_blake3_update(&ctx, &magic, sizeof(magic));
    _mesa_blake3_update(&ctx, &version, sizeof(version));
    _mesa_blake3_update(&ctx, &bvnc, sizeof(bvnc));
@@ -3048,6 +3346,13 @@ pvr_volcanic_compile_compute_nir_ex(struct pvr_device *device,
       return result;
    }
 
+   pipe->compute.has_local_id =
+      sdata->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count > 0U;
+   pipe->compute.local_id_reg =
+      sdata->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].start;
+   pipe->compute.workgroup_id_reg =
+      sdata->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start;
+   pipe->compute.wgid_comps = (uint8_t)sdata->volcanic.wgid_comps;
    pipe->compute.binary_copy =
       vk_alloc2(&device->vk.alloc, allocator, bin_size, 8,
                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -3155,76 +3460,8 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                    hdr->binary_size > 0U &&
                    sizeof(*hdr) + hdr->binary_size == raw->data_size) {
                   const uint8_t *bin_data = (const uint8_t *)(hdr + 1);
-                  memcpy(pipeline->compute.workgroup_size, hdr->workgroup_size,
-                         sizeof(hdr->workgroup_size));
-                  pipeline->compute.subgroup_size = pipeline->target_info.subgroup_size;
-                  pipeline->compute.max_instances =
-                     volcanic_get_max_instances_per_task(dev_info);
-                  pipeline->compute.shared_size = hdr->shared_size;
-                  pipeline->compute.nir_instr_count = hdr->nir_instr_count;
-                  pipeline->compute.usc_temps = hdr->usc_temps;
-                  pipeline->compute.usc_vtxins = hdr->usc_vtxins;
-                  pipeline->compute.usc_coeffs = hdr->usc_coeffs;
-                  pipeline->compute.usc_shareds = hdr->usc_shareds;
-                  pipeline->compute.entry_offset = hdr->entry_offset;
-                  pipeline->compute.has_workgroup_id = hdr->has_workgroup_id;
-                  pipeline->compute.global_shmem = hdr->global_shmem;
-                  pipeline->compute.local_shmem = hdr->local_shmem;
-                  pipeline->compute.uses_barriers = hdr->uses_barriers;
-                  pipeline->compute.global_shmem_sh_start = hdr->global_shmem_sh_start;
-                  pipeline->compute.global_shmem_size = hdr->global_shmem_size;
-                  pipeline->compute.desc_set_used_mask = hdr->desc_set_used_mask;
-                  pipeline->compute.desc_set_in_memory_mask =
-                     hdr->desc_set_in_memory_mask;
-                  memcpy(pipeline->compute.desc_set_ranges, hdr->desc_set_ranges,
-                         sizeof(hdr->desc_set_ranges));
-                  memcpy(pipeline->compute.dynamic_desc_set_ranges,
-                         hdr->dynamic_desc_set_ranges,
-                         sizeof(hdr->dynamic_desc_set_ranges));
-                  pipeline->compute.scratch_info = hdr->scratch_info;
-                  pipeline->compute.scratch_size = hdr->scratch_size;
-                  pipeline->compute.spill_info = hdr->spill_info;
-                  pipeline->compute.spill_size = hdr->spill_size;
-                  pipeline->compute.point_sampler = hdr->point_sampler;
-                  pipeline->compute.push_consts_range = hdr->push_consts_range;
-                  pipeline->compute.num_workgroups_range = hdr->num_workgroups_range;
-                  pipeline->compute.usc_base_shareds = hdr->usc_base_shareds;
-                  pipeline->compute.ubo_sh_span_count =
-                     MIN2(hdr->ubo_sh_span_count, PCO_VOLCANIC_MAX_UBO_SH_SPANS);
-                  if (pipeline->compute.ubo_sh_span_count > 0U) {
-                     memcpy(pipeline->compute.ubo_sh_spans, hdr->ubo_sh_spans,
-                            pipeline->compute.ubo_sh_span_count *
-                               sizeof(pco_ubo_sh_span));
-                  }
-                  pipeline->compute.const_pool_count =
-                     MIN2(hdr->const_pool_count, PCO_VOLCANIC_MAX_CONST_POOL);
-                  pipeline->compute.const_pool_sh_start = hdr->const_pool_sh_start;
-                  if (pipeline->compute.const_pool_count > 0U) {
-                     memcpy(pipeline->compute.const_pool, hdr->const_pool,
-                            pipeline->compute.const_pool_count * sizeof(uint32_t));
-                  }
-
-                  result = pvr_gpu_upload_usc(device, bin_data, hdr->binary_size,
-                                              cache_line_size,
-                                              &pipeline->compute.shader_bo);
-                  if (result == VK_SUCCESS) {
-                     result = pvr_volcanic_upload_compute_pds_ex(
-                        device, pipeline, hdr->has_local_id, hdr->local_id_reg,
-                        hdr->has_workgroup_id, hdr->workgroup_id_reg,
-                        hdr->wgid_comps, hdr->uses_barriers, pAllocator);
-                  }
-                  if (result == VK_SUCCESS) {
-                     pipeline->compute.binary_copy = vk_alloc2(
-                        &device->vk.alloc, pAllocator, hdr->binary_size, 8,
-                        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-                     if (!pipeline->compute.binary_copy) {
-                        result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-                     } else {
-                        memcpy(pipeline->compute.binary_copy, bin_data, hdr->binary_size);
-                        pipeline->compute.binary_size = hdr->binary_size;
-                        pipeline->binary_encoded = true;
-                     }
-                  }
+                  result = pvr_volcanic_restore_cs_pipeline(
+                     device, pipeline, hdr, bin_data, pAllocator);
                   vk_pipeline_cache_object_unref(&device->vk, obj);
                   if (result != VK_SUCCESS)
                      goto fail;
@@ -3569,6 +3806,13 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
          }
          memcpy(pipeline->compute.binary_copy, bin_data, bin_size);
          pipeline->compute.binary_size = bin_size;
+         pipeline->compute.has_local_id =
+            cs_data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count > 0U;
+         pipeline->compute.local_id_reg =
+            cs_data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].start;
+         pipeline->compute.workgroup_id_reg =
+            cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start;
+         pipeline->compute.wgid_comps = (uint8_t)cs_data->volcanic.wgid_comps;
          pipeline->binary_encoded = true;
 
          if (has_cache_key) {
@@ -3578,59 +3822,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
             if (blob_buf) {
                struct pvr_volcanic_cs_cache_header *hdr =
                   (struct pvr_volcanic_cs_cache_header *)blob_buf;
-               memset(hdr, 0, sizeof(*hdr));
-               hdr->magic = PVR_VOLCANIC_CS_CACHE_MAGIC;
-               hdr->version = PVR_VOLCANIC_CACHE_VERSION;
-               hdr->binary_size = bin_size;
-               memcpy(hdr->workgroup_size, pipeline->compute.workgroup_size,
-                      sizeof(hdr->workgroup_size));
-               hdr->shared_size = pipeline->compute.shared_size;
-               hdr->nir_instr_count = pipeline->compute.nir_instr_count;
-               hdr->usc_temps = pipeline->compute.usc_temps;
-               hdr->usc_vtxins = pipeline->compute.usc_vtxins;
-               hdr->usc_coeffs = pipeline->compute.usc_coeffs;
-               hdr->usc_shareds = pipeline->compute.usc_shareds;
-               hdr->entry_offset = pipeline->compute.entry_offset;
-               hdr->has_workgroup_id = pipeline->compute.has_workgroup_id;
-               hdr->global_shmem = pipeline->compute.global_shmem;
-               hdr->local_shmem = pipeline->compute.local_shmem;
-               hdr->uses_barriers = pipeline->compute.uses_barriers;
-               hdr->global_shmem_sh_start = pipeline->compute.global_shmem_sh_start;
-               hdr->global_shmem_size = pipeline->compute.global_shmem_size;
-               hdr->desc_set_used_mask = pipeline->compute.desc_set_used_mask;
-               hdr->desc_set_in_memory_mask =
-                  pipeline->compute.desc_set_in_memory_mask;
-               memcpy(hdr->desc_set_ranges, pipeline->compute.desc_set_ranges,
-                      sizeof(hdr->desc_set_ranges));
-               memcpy(hdr->dynamic_desc_set_ranges,
-                      pipeline->compute.dynamic_desc_set_ranges,
-                      sizeof(hdr->dynamic_desc_set_ranges));
-               hdr->scratch_info = pipeline->compute.scratch_info;
-               hdr->scratch_size = pipeline->compute.scratch_size;
-               hdr->spill_info = pipeline->compute.spill_info;
-               hdr->spill_size = pipeline->compute.spill_size;
-               hdr->point_sampler = pipeline->compute.point_sampler;
-               hdr->push_consts_range = pipeline->compute.push_consts_range;
-               hdr->num_workgroups_range = pipeline->compute.num_workgroups_range;
-               hdr->usc_base_shareds = pipeline->compute.usc_base_shareds;
-               hdr->ubo_sh_span_count = pipeline->compute.ubo_sh_span_count;
-               if (hdr->ubo_sh_span_count > 0U) {
-                  memcpy(hdr->ubo_sh_spans, pipeline->compute.ubo_sh_spans,
-                         hdr->ubo_sh_span_count * sizeof(pco_ubo_sh_span));
-               }
-               hdr->const_pool_count = pipeline->compute.const_pool_count;
-               hdr->const_pool_sh_start = pipeline->compute.const_pool_sh_start;
-               if (hdr->const_pool_count > 0U) {
-                  memcpy(hdr->const_pool, pipeline->compute.const_pool,
-                         hdr->const_pool_count * sizeof(uint32_t));
-               }
-               hdr->has_local_id =
-                  cs_data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count > 0U;
-               hdr->local_id_reg =
-                  cs_data->common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].start;
-               hdr->workgroup_id_reg =
-                  cs_data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].start;
-               hdr->wgid_comps = (uint8_t)cs_data->volcanic.wgid_comps;
+               pvr_volcanic_fill_cs_cache_header(hdr, pipeline);
                memcpy(blob_buf + sizeof(*hdr), bin_data, bin_size);
                pvr_volcanic_cache_binary(device, cache, cache_key,
                                          blob_buf, total_size);
@@ -7443,24 +7635,23 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       const VkPipelineShaderStageCreateInfo *tes_stage_info = NULL;
       const VkPipelineShaderStageCreateInfo *gs_stage_info = NULL;
       const VkPipelineShaderStageCreateInfo *fs_stage_info = NULL;
-      bool has_other_stages = false;
+      bool has_unsupported_stages = false;
       for (uint32_t s = 0; info->pStages && s < info->stageCount; s++) {
          if (info->pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT)
             vs_stage_info = &info->pStages[s];
-         else if (info->pStages[s].stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) {
+         else if (info->pStages[s].stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)
             tcs_stage_info = &info->pStages[s];
-            has_other_stages = true;
-         } else if (info->pStages[s].stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) {
+         else if (info->pStages[s].stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
             tes_stage_info = &info->pStages[s];
-            has_other_stages = true;
-         } else if (info->pStages[s].stage == VK_SHADER_STAGE_GEOMETRY_BIT) {
+         else if (info->pStages[s].stage == VK_SHADER_STAGE_GEOMETRY_BIT)
             gs_stage_info = &info->pStages[s];
-            has_other_stages = true;
-         } else if (info->pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+         else if (info->pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
             fs_stage_info = &info->pStages[s];
          else
-            has_other_stages = true;
+            has_unsupported_stages = true;
       }
+      const bool has_aux_stages =
+         tcs_stage_info || tes_stage_info || gs_stage_info;
 
       nir_shader *vs_nir = NULL;
       nir_shader *tcs_nir = NULL;
@@ -7489,11 +7680,16 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
 
       blake3_hash cache_key;
       const bool has_cache_key =
-         cache != NULL && !capture_ir && !has_other_stages &&
+         cache != NULL && !capture_ir && !has_unsupported_stages &&
          (vs_stage_info || fs_stage_info) &&
+         (!has_aux_stages ||
+          (device->volcanic.cdm_bisect == PVR_VOLCANIC_CDM_BISECT_FULL &&
+           !getenv("PCO_DEBUG_PRINT"))) &&
          pvr_volcanic_hash_graphics_pipeline(device, pipeline, info,
-                                             vs_stage_info, fs_stage_info,
-                                             &fs_data, init_color_only_discard,
+                                             vs_stage_info, tcs_stage_info,
+                                             tes_stage_info, gs_stage_info,
+                                             fs_stage_info, &fs_data,
+                                             init_color_only_discard,
                                              cache_key);
 
       if (has_cache_key) {
@@ -7505,11 +7701,63 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                container_of(obj, struct vk_raw_data_cache_object, base);
             if (raw->data_size >= sizeof(struct pvr_volcanic_gfx_cache_header)) {
                const struct pvr_volcanic_gfx_cache_header *hdr = raw->data;
+               const size_t base_sz = sizeof(*hdr);
+               const size_t rem_after_hdr = raw->data_size - base_sz;
+               const bool sizes_ok =
+                  hdr->vs_binary_size <= rem_after_hdr &&
+                  hdr->fs_binary_size <= rem_after_hdr - hdr->vs_binary_size &&
+                  hdr->aux_size == rem_after_hdr - hdr->vs_binary_size - hdr->fs_binary_size &&
+                  (has_aux_stages
+                      ? hdr->aux_size >= sizeof(struct pvr_volcanic_gfx_aux_cache_header)
+                      : hdr->aux_size == 0U);
                if (hdr->magic == PVR_VOLCANIC_GFX_CACHE_MAGIC &&
                    hdr->version == PVR_VOLCANIC_CACHE_VERSION &&
-                   sizeof(*hdr) + hdr->vs_binary_size + hdr->fs_binary_size == raw->data_size) {
+                   sizes_ok) {
                   const uint8_t *vs_bin = (const uint8_t *)(hdr + 1);
                   const uint8_t *fs_bin = vs_bin + hdr->vs_binary_size;
+                  const uint8_t *aux_bin = fs_bin + hdr->fs_binary_size;
+                  struct pvr_volcanic_gfx_aux_cache_header aux_hdr;
+                  bool aux_valid = !has_aux_stages;
+                  if (has_aux_stages) {
+                     memcpy(&aux_hdr, aux_bin, sizeof(aux_hdr));
+                     aux_valid =
+                        aux_hdr.magic == PVR_VOLCANIC_GFX_AUX_CACHE_MAGIC &&
+                        aux_hdr.total_size == hdr->aux_size &&
+                        aux_hdr.gs_xfb_output_count <= PVR_XFB_MAX_TOTAL_VARYINGS &&
+                        (aux_hdr.sub_pipe_mask &
+                         ~((1U << PVR_VOLCANIC_GFX_AUX_PIPE_COUNT) - 1U)) == 0U;
+                     if (aux_valid) {
+                        size_t off = sizeof(aux_hdr);
+                        for (uint32_t p = 0U; p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT; p++) {
+                           if (!(aux_hdr.sub_pipe_mask & BITFIELD_BIT(p))) {
+                              if (aux_hdr.sub_pipe_blob_size[p] != 0U) {
+                                 aux_valid = false;
+                                 break;
+                              }
+                              continue;
+                           }
+                           const uint32_t p_sz = aux_hdr.sub_pipe_blob_size[p];
+                           if (p_sz < sizeof(struct pvr_volcanic_cs_cache_header) ||
+                               p_sz > hdr->aux_size - off) {
+                              aux_valid = false;
+                              break;
+                           }
+                           struct pvr_volcanic_cs_cache_header cs_hdr;
+                           memcpy(&cs_hdr, aux_bin + off, sizeof(cs_hdr));
+                           if (cs_hdr.magic != PVR_VOLCANIC_CS_CACHE_MAGIC ||
+                               cs_hdr.version != PVR_VOLCANIC_CACHE_VERSION ||
+                               cs_hdr.binary_size == 0U ||
+                               cs_hdr.binary_size != p_sz - sizeof(cs_hdr)) {
+                              aux_valid = false;
+                              break;
+                           }
+                           off += p_sz;
+                        }
+                        if (off != hdr->aux_size)
+                           aux_valid = false;
+                     }
+                  }
+                  if (aux_valid) {
                   const uint32_t slc_align = pvr_get_slc_cache_line_size(dev_info);
 
                   pipeline->graphics.stage_mask = hdr->stage_mask;
@@ -7666,6 +7914,96 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      }
                   }
 
+                  if (result == VK_SUCCESS && has_aux_stages) {
+                     pipeline->graphics.topology = aux_hdr.topology;
+                     pipeline->graphics.has_gs = aux_hdr.has_gs;
+                     pipeline->graphics.gs_input_topology = aux_hdr.gs_input_topology;
+                     pipeline->graphics.gs_output_topology = aux_hdr.gs_output_topology;
+                     pipeline->graphics.gs_invocations = aux_hdr.gs_invocations;
+                     pipeline->graphics.gs_out_dwords = aux_hdr.gs_out_dwords;
+                     pipeline->graphics.gs_viewport_dw_plus_one =
+                        aux_hdr.gs_viewport_dw_plus_one;
+                     pipeline->graphics.gs_out_verts_per_prim =
+                        aux_hdr.gs_out_verts_per_prim;
+                     pipeline->graphics.gs_slot_capacity = aux_hdr.gs_slot_capacity;
+                     pipeline->graphics.vs_gs_out_va_start = aux_hdr.vs_gs_out_va_start;
+                     pipeline->graphics.vs_gs_out_va_count = aux_hdr.vs_gs_out_va_count;
+                     pipeline->graphics.gs_xfb_streams_written =
+                        aux_hdr.gs_xfb_streams_written;
+                     memcpy(pipeline->graphics.gs_xfb_buffers, aux_hdr.gs_xfb_buffers,
+                            sizeof(aux_hdr.gs_xfb_buffers));
+                     memcpy(pipeline->graphics.gs_xfb_strides, aux_hdr.gs_xfb_strides,
+                            sizeof(aux_hdr.gs_xfb_strides));
+                     memcpy(pipeline->graphics.gs_xfb_stream_dwords,
+                            aux_hdr.gs_xfb_stream_dwords,
+                            sizeof(aux_hdr.gs_xfb_stream_dwords));
+                     pipeline->graphics.gs_xfb_output_count =
+                        aux_hdr.gs_xfb_output_count;
+                     memcpy(pipeline->graphics.gs_xfb_outputs, aux_hdr.gs_xfb_outputs,
+                            sizeof(aux_hdr.gs_xfb_outputs));
+                     pipeline->graphics.is_tess = aux_hdr.is_tess;
+                     pipeline->graphics.tess_ccw = aux_hdr.tess_ccw;
+                     pipeline->graphics.tess_point_mode = aux_hdr.tess_point_mode;
+                     pipeline->graphics.tess_has_gs = aux_hdr.tess_has_gs;
+                     pipeline->graphics.tess_eval_vs = aux_hdr.tess_eval_vs;
+                     pipeline->graphics.tess_use_global_vs = aux_hdr.tess_use_global_vs;
+                     pipeline->graphics.tess_domain = aux_hdr.tess_domain;
+                     pipeline->graphics.tess_spacing = aux_hdr.tess_spacing;
+                     pipeline->graphics.tess_grid_level = aux_hdr.tess_grid_level;
+                     pipeline->graphics.tess_tcs_out_cp = aux_hdr.tess_tcs_out_cp;
+                     pipeline->graphics.tess_patch_cp_static =
+                        aux_hdr.tess_patch_cp_static;
+                     pipeline->graphics.tess_domain_origin_static =
+                        aux_hdr.tess_domain_origin_static;
+                     pipeline->graphics.tess_vs_out_dwords = aux_hdr.tess_vs_out_dwords;
+                     pipeline->graphics.tess_vtx_out_dwords = aux_hdr.tess_vtx_out_dwords;
+                     pipeline->graphics.tess_patch_out_dwords =
+                        aux_hdr.tess_patch_out_dwords;
+                     pipeline->graphics.tess_patch_stride_dw =
+                        aux_hdr.tess_patch_stride_dw;
+                     pipeline->graphics.tess_tes_out_dwords = aux_hdr.tess_tes_out_dwords;
+                     pipeline->graphics.tess_patch_buf_total_dw =
+                        aux_hdr.tess_patch_buf_total_dw;
+
+                     struct pvr_volcanic_pipeline **sub_dsts[PVR_VOLCANIC_GFX_AUX_PIPE_COUNT] = {
+                        &pipeline->graphics.tcs_cs_pipeline,
+                        &pipeline->graphics.tess_gen_pipeline,
+                        &pipeline->graphics.tes_cs_pipeline,
+                        &pipeline->graphics.gs_cs_pipeline,
+                     };
+                     size_t off = sizeof(aux_hdr);
+                     for (uint32_t p = 0U;
+                          result == VK_SUCCESS && p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT;
+                          p++) {
+                        if (!(aux_hdr.sub_pipe_mask & BITFIELD_BIT(p)))
+                           continue;
+                        struct pvr_volcanic_cs_cache_header cs_hdr;
+                        memcpy(&cs_hdr, aux_bin + off, sizeof(cs_hdr));
+                        struct pvr_volcanic_pipeline *sub_pipe = vk_object_zalloc(
+                           &device->vk, pAllocator, sizeof(*sub_pipe),
+                           VK_OBJECT_TYPE_PIPELINE);
+                        if (!sub_pipe) {
+                           result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+                           break;
+                        }
+                        sub_pipe->type = PVR_PIPELINE_TYPE_COMPUTE;
+                        if (pipeline->layout)
+                           sub_pipe->layout = vk_pipeline_layout_ref(pipeline->layout);
+                        pco_get_target_info(dev_info, &sub_pipe->target_info);
+                        result = pvr_volcanic_restore_cs_pipeline(
+                           device, sub_pipe, &cs_hdr,
+                           aux_bin + off + sizeof(cs_hdr), pAllocator);
+                        if (result != VK_SUCCESS) {
+                           PVR_PER_ARCH(DestroyPipeline)(
+                              _device, pvr_volcanic_pipeline_to_handle(sub_pipe),
+                              pAllocator);
+                           break;
+                        }
+                        *sub_dsts[p] = sub_pipe;
+                        off += aux_hdr.sub_pipe_blob_size[p];
+                     }
+                  }
+
                   vk_pipeline_cache_object_unref(&device->vk, obj);
                   if (result != VK_SUCCESS)
                      goto fail;
@@ -7676,6 +8014,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      has_app_cache && cache_hit, true);
                   pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
                   continue;
+                  }
                }
             }
             vk_pipeline_cache_object_unref(&device->vk, obj);
@@ -7977,9 +8316,79 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       if (has_cache_key) {
          const uint32_t vs_sz = pipeline->graphics.vs_binary_size;
          const uint32_t fs_sz = pipeline->graphics.fs_binary_size;
+         const struct pvr_volcanic_pipeline *sub_pipes[PVR_VOLCANIC_GFX_AUX_PIPE_COUNT] = {
+            pipeline->graphics.tcs_cs_pipeline,
+            pipeline->graphics.tess_gen_pipeline,
+            pipeline->graphics.tes_cs_pipeline,
+            pipeline->graphics.gs_cs_pipeline,
+         };
+         uint32_t aux_sz = 0U;
+         struct pvr_volcanic_gfx_aux_cache_header aux_hdr = { 0 };
+         if (has_aux_stages) {
+            aux_hdr.magic = PVR_VOLCANIC_GFX_AUX_CACHE_MAGIC;
+            aux_hdr.topology = pipeline->graphics.topology;
+            aux_hdr.has_gs = pipeline->graphics.has_gs;
+            aux_hdr.gs_input_topology = pipeline->graphics.gs_input_topology;
+            aux_hdr.gs_output_topology = pipeline->graphics.gs_output_topology;
+            aux_hdr.gs_invocations = pipeline->graphics.gs_invocations;
+            aux_hdr.gs_out_dwords = pipeline->graphics.gs_out_dwords;
+            aux_hdr.gs_viewport_dw_plus_one = pipeline->graphics.gs_viewport_dw_plus_one;
+            aux_hdr.gs_out_verts_per_prim = pipeline->graphics.gs_out_verts_per_prim;
+            aux_hdr.gs_slot_capacity = pipeline->graphics.gs_slot_capacity;
+            aux_hdr.vs_gs_out_va_start = pipeline->graphics.vs_gs_out_va_start;
+            aux_hdr.vs_gs_out_va_count = pipeline->graphics.vs_gs_out_va_count;
+            aux_hdr.gs_xfb_streams_written = pipeline->graphics.gs_xfb_streams_written;
+            memcpy(aux_hdr.gs_xfb_buffers, pipeline->graphics.gs_xfb_buffers,
+                   sizeof(aux_hdr.gs_xfb_buffers));
+            memcpy(aux_hdr.gs_xfb_strides, pipeline->graphics.gs_xfb_strides,
+                   sizeof(aux_hdr.gs_xfb_strides));
+            memcpy(aux_hdr.gs_xfb_stream_dwords,
+                   pipeline->graphics.gs_xfb_stream_dwords,
+                   sizeof(aux_hdr.gs_xfb_stream_dwords));
+            aux_hdr.gs_xfb_output_count = pipeline->graphics.gs_xfb_output_count;
+            memcpy(aux_hdr.gs_xfb_outputs, pipeline->graphics.gs_xfb_outputs,
+                   sizeof(aux_hdr.gs_xfb_outputs));
+            aux_hdr.is_tess = pipeline->graphics.is_tess;
+            aux_hdr.tess_ccw = pipeline->graphics.tess_ccw;
+            aux_hdr.tess_point_mode = pipeline->graphics.tess_point_mode;
+            aux_hdr.tess_has_gs = pipeline->graphics.tess_has_gs;
+            aux_hdr.tess_eval_vs = pipeline->graphics.tess_eval_vs;
+            aux_hdr.tess_use_global_vs = pipeline->graphics.tess_use_global_vs;
+            aux_hdr.tess_domain = pipeline->graphics.tess_domain;
+            aux_hdr.tess_spacing = pipeline->graphics.tess_spacing;
+            aux_hdr.tess_grid_level = pipeline->graphics.tess_grid_level;
+            aux_hdr.tess_tcs_out_cp = pipeline->graphics.tess_tcs_out_cp;
+            aux_hdr.tess_patch_cp_static = pipeline->graphics.tess_patch_cp_static;
+            aux_hdr.tess_domain_origin_static =
+               pipeline->graphics.tess_domain_origin_static;
+            aux_hdr.tess_vs_out_dwords = pipeline->graphics.tess_vs_out_dwords;
+            aux_hdr.tess_vtx_out_dwords = pipeline->graphics.tess_vtx_out_dwords;
+            aux_hdr.tess_patch_out_dwords = pipeline->graphics.tess_patch_out_dwords;
+            aux_hdr.tess_patch_stride_dw = pipeline->graphics.tess_patch_stride_dw;
+            aux_hdr.tess_tes_out_dwords = pipeline->graphics.tess_tes_out_dwords;
+            aux_hdr.tess_patch_buf_total_dw = pipeline->graphics.tess_patch_buf_total_dw;
+            aux_sz = (uint32_t)sizeof(aux_hdr);
+            for (uint32_t p = 0U; p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT; p++) {
+               if (!sub_pipes[p])
+                  continue;
+               if (!sub_pipes[p]->compute.binary_copy ||
+                   !sub_pipes[p]->compute.binary_size) {
+                  aux_sz = 0U;
+                  break;
+               }
+               const uint32_t p_sz =
+                  (uint32_t)sizeof(struct pvr_volcanic_cs_cache_header) +
+                  sub_pipes[p]->compute.binary_size;
+               aux_hdr.sub_pipe_mask |= BITFIELD_BIT(p);
+               aux_hdr.sub_pipe_blob_size[p] = p_sz;
+               aux_sz += p_sz;
+            }
+            aux_hdr.total_size = aux_sz;
+         }
+         const bool can_serialize_aux = !has_aux_stages || aux_sz > 0U;
          const size_t total_size =
-            sizeof(struct pvr_volcanic_gfx_cache_header) + vs_sz + fs_sz;
-         uint8_t *blob_buf = ralloc_size(mem_ctx, total_size);
+            sizeof(struct pvr_volcanic_gfx_cache_header) + vs_sz + fs_sz + aux_sz;
+         uint8_t *blob_buf = can_serialize_aux ? ralloc_size(mem_ctx, total_size) : NULL;
          if (blob_buf) {
             struct pvr_volcanic_gfx_cache_header *hdr =
                (struct pvr_volcanic_gfx_cache_header *)blob_buf;
@@ -7991,6 +8400,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             hdr->fs_nir_instr_count = pipeline->graphics.fs_nir_instr_count;
             hdr->vs_binary_size = vs_sz;
             hdr->fs_binary_size = fs_sz;
+            hdr->aux_size = aux_sz;
 
             if (vs_nir) {
                hdr->has_xfb = pipeline->graphics.has_xfb;
@@ -8105,6 +8515,22 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                memcpy(dst, pipeline->graphics.vs_binary_copy, vs_sz);
             if (fs_sz && pipeline->graphics.fs_binary_copy)
                memcpy(dst + vs_sz, pipeline->graphics.fs_binary_copy, fs_sz);
+            if (has_aux_stages) {
+               uint8_t *aux_dst = dst + vs_sz + fs_sz;
+               memcpy(aux_dst, &aux_hdr, sizeof(aux_hdr));
+               size_t off = sizeof(aux_hdr);
+               for (uint32_t p = 0U; p < PVR_VOLCANIC_GFX_AUX_PIPE_COUNT; p++) {
+                  if (!(aux_hdr.sub_pipe_mask & BITFIELD_BIT(p)))
+                     continue;
+                  struct pvr_volcanic_cs_cache_header cs_hdr;
+                  pvr_volcanic_fill_cs_cache_header(&cs_hdr, sub_pipes[p]);
+                  memcpy(aux_dst + off, &cs_hdr, sizeof(cs_hdr));
+                  memcpy(aux_dst + off + sizeof(cs_hdr),
+                         sub_pipes[p]->compute.binary_copy,
+                         sub_pipes[p]->compute.binary_size);
+                  off += aux_hdr.sub_pipe_blob_size[p];
+               }
+            }
 
             pvr_volcanic_cache_binary(device, cache, cache_key,
                                       blob_buf, total_size);
@@ -8115,7 +8541,11 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             if (fs_nir && !fs_nir->info.fs.uses_discard) {
                blake3_hash alt_key;
                if (pvr_volcanic_hash_graphics_pipeline(device, pipeline, info,
-                                                       vs_stage_info, fs_stage_info,
+                                                       vs_stage_info,
+                                                       tcs_stage_info,
+                                                       tes_stage_info,
+                                                       gs_stage_info,
+                                                       fs_stage_info,
                                                        &fs_data,
                                                        !init_color_only_discard,
                                                        alt_key)) {

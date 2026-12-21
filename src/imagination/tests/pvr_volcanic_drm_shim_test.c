@@ -567,6 +567,12 @@ check_dxvk_device_and_xfb_streams(
       (PFN_vkDestroyRenderPass)p_vkGetDeviceProcAddr(dxvk_dev, "vkDestroyRenderPass");
    PFN_vkCreateGraphicsPipelines dxvk_vkCreateGraphicsPipelines =
       (PFN_vkCreateGraphicsPipelines)p_vkGetDeviceProcAddr(dxvk_dev, "vkCreateGraphicsPipelines");
+   PFN_vkCreatePipelineCache dxvk_vkCreatePipelineCache =
+      (PFN_vkCreatePipelineCache)p_vkGetDeviceProcAddr(dxvk_dev, "vkCreatePipelineCache");
+   PFN_vkGetPipelineCacheData dxvk_vkGetPipelineCacheData =
+      (PFN_vkGetPipelineCacheData)p_vkGetDeviceProcAddr(dxvk_dev, "vkGetPipelineCacheData");
+   PFN_vkDestroyPipelineCache dxvk_vkDestroyPipelineCache =
+      (PFN_vkDestroyPipelineCache)p_vkGetDeviceProcAddr(dxvk_dev, "vkDestroyPipelineCache");
    PFN_vkDestroyPipeline dxvk_vkDestroyPipeline =
       (PFN_vkDestroyPipeline)p_vkGetDeviceProcAddr(dxvk_dev, "vkDestroyPipeline");
    PFN_vkDestroyDevice dxvk_vkDestroyDevice =
@@ -702,7 +708,108 @@ check_dxvk_device_and_xfb_streams(
    assert(xfb_pipe->graphics.gs_xfb_buffers[0] == 1);
    assert(xfb_pipe->graphics.gs_xfb_buffers[1] == 2);
    assert(!xfb_pipe->graphics.has_xfb); /* No second capture in the replay VS. */
+   const uint32_t cold_gs_out_dw = xfb_pipe->graphics.gs_out_dwords;
+   const uint32_t cold_gs_inv = xfb_pipe->graphics.gs_invocations;
+   const uint32_t cold_gs_xfb_out = xfb_pipe->graphics.gs_xfb_output_count;
+   const VkPrimitiveTopology cold_topo = xfb_pipe->graphics.topology;
+   const VkPrimitiveTopology cold_gs_in_topo = xfb_pipe->graphics.gs_input_topology;
+   const VkPrimitiveTopology cold_gs_out_topo = xfb_pipe->graphics.gs_output_topology;
    dxvk_vkDestroyPipeline(dxvk_dev, gs_xfb_pipe, NULL);
+
+   /* VS+GS VkPipelineCache round-trip: cold -> serialize -> fresh cache -> warm hit
+    * with FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT and preserved GS/XFB metadata. */
+   {
+      VkPipelineCache cold_cache = VK_NULL_HANDLE;
+      VkPipelineCache warm_cache = VK_NULL_HANDLE;
+      const VkPipelineCacheCreateInfo empty_cache_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      };
+      assert(dxvk_vkCreatePipelineCache(dxvk_dev, &empty_cache_ci, NULL,
+                                        &cold_cache) == VK_SUCCESS);
+
+      VkPipelineCreationFeedback pipe_fb = { 0 };
+      VkPipelineCreationFeedback stage_fb[2] = { { 0 }, { 0 } };
+      const VkPipelineCreationFeedbackCreateInfo fb_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+         .pPipelineCreationFeedback = &pipe_fb,
+         .pipelineStageCreationFeedbackCount = 2,
+         .pPipelineStageCreationFeedbacks = stage_fb,
+      };
+      VkGraphicsPipelineCreateInfo cached_pci = pci;
+      cached_pci.pNext = &fb_ci;
+      VkPipeline cold_pipe = VK_NULL_HANDLE;
+      assert(dxvk_vkCreateGraphicsPipelines(dxvk_dev, cold_cache, 1, &cached_pci,
+                                            NULL, &cold_pipe) == VK_SUCCESS);
+      assert((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0);
+      assert((pipe_fb.flags &
+              VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) == 0);
+      dxvk_vkDestroyPipeline(dxvk_dev, cold_pipe, NULL);
+
+      size_t cache_sz = 0;
+      assert(dxvk_vkGetPipelineCacheData(dxvk_dev, cold_cache, &cache_sz, NULL) == VK_SUCCESS);
+      assert(cache_sz > 256);
+      void *cache_blob = malloc(cache_sz);
+      assert(cache_blob != NULL);
+      assert(dxvk_vkGetPipelineCacheData(dxvk_dev, cold_cache, &cache_sz, cache_blob) == VK_SUCCESS);
+      dxvk_vkDestroyPipelineCache(dxvk_dev, cold_cache, NULL);
+
+      const VkPipelineCacheCreateInfo warm_cache_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+         .initialDataSize = cache_sz,
+         .pInitialData = cache_blob,
+      };
+      assert(dxvk_vkCreatePipelineCache(dxvk_dev, &warm_cache_ci, NULL,
+                                        &warm_cache) == VK_SUCCESS);
+      free(cache_blob);
+
+      pipe_fb = (VkPipelineCreationFeedback){ 0 };
+      cached_pci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+      VkPipeline warm_pipe = VK_NULL_HANDLE;
+      assert(dxvk_vkCreateGraphicsPipelines(dxvk_dev, warm_cache, 1, &cached_pci,
+                                            NULL, &warm_pipe) == VK_SUCCESS);
+      assert(warm_pipe != VK_NULL_HANDLE);
+      assert((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0);
+      assert((pipe_fb.flags &
+              VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0);
+      const struct pvr_volcanic_pipeline *wp =
+         pvr_volcanic_pipeline_from_handle(warm_pipe);
+      assert(wp->graphics.has_gs);
+      assert(wp->graphics.gs_cs_pipeline != NULL);
+      assert(wp->graphics.gs_cs_pipeline->compute.shader_bo != NULL);
+      assert(wp->graphics.gs_cs_pipeline->compute.pds_primary.pvr_bo != NULL);
+      assert(wp->graphics.topology == cold_topo);
+      assert(wp->graphics.gs_input_topology == cold_gs_in_topo);
+      assert(wp->graphics.gs_output_topology == cold_gs_out_topo);
+      assert(wp->graphics.gs_invocations == cold_gs_inv);
+      assert(wp->graphics.gs_out_dwords == cold_gs_out_dw);
+      assert(wp->graphics.gs_xfb_streams_written == 3);
+      assert(wp->graphics.gs_xfb_buffers[0] == 1);
+      assert(wp->graphics.gs_xfb_buffers[1] == 2);
+      assert(wp->graphics.gs_xfb_output_count == cold_gs_xfb_out);
+      dxvk_vkDestroyPipeline(dxvk_dev, warm_pipe, NULL);
+
+      /* Changing baked vertex input binding/offset must miss the GS cache entry. */
+      const VkVertexInputBindingDescription alt_vb = {
+         .binding = 0, .stride = 16, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+      };
+      const VkVertexInputAttributeDescription alt_va = {
+         .location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 4,
+      };
+      const VkPipelineVertexInputStateCreateInfo alt_vi = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         .vertexBindingDescriptionCount = 1,
+         .pVertexBindingDescriptions = &alt_vb,
+         .vertexAttributeDescriptionCount = 1,
+         .pVertexAttributeDescriptions = &alt_va,
+      };
+      VkGraphicsPipelineCreateInfo miss_pci = cached_pci;
+      miss_pci.pVertexInputState = &alt_vi;
+      VkPipeline miss_pipe = VK_NULL_HANDLE;
+      assert(dxvk_vkCreateGraphicsPipelines(dxvk_dev, warm_cache, 1, &miss_pci,
+                                            NULL, &miss_pipe) == VK_PIPELINE_COMPILE_REQUIRED);
+      assert(miss_pipe == VK_NULL_HANDLE);
+      dxvk_vkDestroyPipelineCache(dxvk_dev, warm_cache, NULL);
+   }
 
    /* The streams have different holes and lengths. The second live
     * prefix overlaps its destination; its payload is not a sort key.
