@@ -27,25 +27,33 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
 {
    pco_validate_shader(shader, "before passes");
 
+   pco_diag_set_phase(PCO_COMPILE_PHASE_OPT);
    PCO_PASS(_, shader, pco_const_imms);
    PCO_PASS(_, shader, pco_opt);
 
+   pco_diag_set_phase(PCO_COMPILE_PHASE_DCE);
    bool progress;
    do {
+      pco_diag_inc_iter();
       progress = false;
       PCO_PASS(progress, shader, pco_dce);
    } while (progress);
 
+   pco_diag_set_phase(PCO_COMPILE_PHASE_BOOL);
    PCO_PASS(_, shader, pco_bool);
+   pco_diag_set_phase(PCO_COMPILE_PHASE_CF);
    PCO_PASS(_, shader, pco_cf);
 
+   pco_diag_set_phase(PCO_COMPILE_PHASE_OPT);
    PCO_PASS(_, shader, pco_shrink_vecs);
 
    PCO_PASS(_, shader, pco_const_imms);
    PCO_PASS(_, shader, pco_opt_comp_only_vecs);
    PCO_PASS(_, shader, pco_opt);
 
+   pco_diag_set_phase(PCO_COMPILE_PHASE_DCE);
    do {
+      pco_diag_inc_iter();
       progress = false;
       PCO_PASS(progress, shader, pco_dce);
    } while (progress);
@@ -61,11 +69,15 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    /* TODO: schedule after RA instead as e.g. vecs may no longer be the first
     * time a drc result is used.
     */
+   pco_diag_set_phase(PCO_COMPILE_PHASE_SCHED);
    PCO_PASS(_, shader, pco_schedule);
+   pco_diag_set_phase(PCO_COMPILE_PHASE_LEGALIZE);
    PCO_PASS(_, shader, pco_pre_ra_legalize);
+   pco_diag_set_phase(PCO_COMPILE_PHASE_RA);
    PCO_PASS(_, shader, pco_ra);
    if (shader->encode_status != PCO_ENCODE_STATUS_NOT_ENCODED)
       return;
+   pco_diag_set_phase(PCO_COMPILE_PHASE_LEGALIZE);
    PCO_PASS(_, shader, pco_post_ra_legalize);
    PCO_PASS(_, shader, pco_end);
    if (ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC)

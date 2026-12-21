@@ -389,6 +389,7 @@ static void emit_copies(pco_builder *b,
    bool progress = true;
    while (progress) {
       progress = false;
+      pco_diag_inc_iter();
 
       util_dynarray_foreach (copies, pco_copy, copy) {
          if (!copy->done && !copy_blocked(copy, temp_use_counts, lowest_temp)) {
@@ -1250,6 +1251,7 @@ static bool split_volcanic_tight_stores(pco_func *func, pco_ra_ctx *ctx)
       /* Prune dead VEC/COMP chains left behind (e.g. wide addr_data/data_comp). */
       bool dce_progress = true;
       while (dce_progress) {
+         pco_diag_inc_iter();
          dce_progress = false;
          unsigned cur_ssas = func->next_ssa;
          unsigned *uses = rzalloc_array_size(mem_ctx, sizeof(*uses), MAX2(cur_ssas, 1U));
@@ -2999,6 +3001,7 @@ bool pco_ra(pco_shader *shader)
       }
       progress |= preproc_vecs(func);
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
+         pco_diag_inc_iter();
          progress |= pco_ra_func(func, &ctx);
          if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
             unsigned limit = shader->data.volcanic.temp_limit;

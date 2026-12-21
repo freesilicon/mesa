@@ -42,8 +42,9 @@
 #define PVR_DIAG_MAX_INFLIGHT   64
 #define PVR_DIAG_SLOT_RESERVED  0xffU
 #define PVR_DIAG_INTERVAL_NS    1000000000ULL
-#define PVR_DIAG_SLOW_OP_MS     100ULL
-#define PVR_DIAG_LINE_MAX       2048
+#define PVR_DIAG_SLOW_OP_MS       100ULL
+#define PVR_DIAG_COMPILE_STALL_MS 2000ULL
+#define PVR_DIAG_LINE_MAX         2048
 
 struct pvr_diag_inflight_slot {
    _Atomic uint8_t state;
@@ -84,6 +85,13 @@ struct pvr_diag_state {
    _Atomic uint64_t ind_rsn_count[PVR_DIAG_IND_REASON_COUNT];
    _Atomic uint64_t max_tess_ovf_patches;
    _Atomic uint64_t max_tess_ovf_lvl;
+
+   _Atomic uint32_t compile_depth;
+   _Atomic uint32_t compile_stage;
+   _Atomic uint32_t compile_phase;
+   _Atomic uint32_t compile_hash;
+   _Atomic uint32_t compile_spv_words;
+   _Atomic uint32_t compile_iter;
 
    struct pvr_diag_inflight_slot inflight[PVR_DIAG_MAX_INFLIGHT];
 };
@@ -156,6 +164,51 @@ static void pvr_diag_atomic_max_u64(_Atomic uint64_t *dst, uint64_t val)
    }
 }
 
+static const char *pvr_diag_compile_stage_name(uint32_t stage)
+{
+   switch (stage) {
+   case PVR_DIAG_STAGE_VERT:
+      return "vert";
+   case PVR_DIAG_STAGE_TESC:
+      return "tesc";
+   case PVR_DIAG_STAGE_TESE:
+      return "tese";
+   case PVR_DIAG_STAGE_GEOM:
+      return "geom";
+   case PVR_DIAG_STAGE_FRAG:
+      return "frag";
+   case PVR_DIAG_STAGE_COMP:
+      return "comp";
+   default:
+      return "none";
+   }
+}
+
+static const char *pvr_diag_compile_phase_name(uint32_t phase)
+{
+   static const char *const names[] = {
+      "none",
+      "spirv_to_nir",
+      "nir_preprocess",
+      "nir_opt",
+      "nir_lower",
+      "nir_link",
+      "nir_postprocess",
+      "pco_trans_nir",
+      "pco_opt",
+      "pco_dce",
+      "pco_bool",
+      "pco_cf",
+      "pco_sched",
+      "pco_ra",
+      "pco_legalize",
+      "pco_encode",
+   };
+   if (phase < ARRAY_SIZE(names))
+      return names[phase];
+   return "unknown";
+}
+
 static const char *pvr_diag_op_name(uint8_t type)
 {
    switch (type) {
@@ -204,6 +257,13 @@ static void pvr_diag_reset_counters(void)
                          memory_order_relaxed);
    atomic_store_explicit(&g_diag.max_tess_ovf_lvl, 0U,
                          memory_order_relaxed);
+
+   atomic_store_explicit(&g_diag.compile_depth, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_stage, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_phase, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_hash, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_spv_words, 0U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_iter, 0U, memory_order_relaxed);
 
    for (int i = 0; i < PVR_DIAG_MAX_INFLIGHT; i++) {
       atomic_store_explicit(&g_diag.inflight[i].start_ns, 0U,
@@ -304,6 +364,31 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       strcpy(oldest_json, "null");
    }
 
+   const bool emit_compile_stall =
+      inflight_count > 0U && oldest_type == PVR_DIAG_OP_COMPILE &&
+      oldest_op_age_ms >= PVR_DIAG_COMPILE_STALL_MS;
+   char compile_stall_json[160];
+   if (emit_compile_stall) {
+      const uint32_t c_stage =
+         atomic_load_explicit(&g_diag.compile_stage, memory_order_relaxed);
+      const uint32_t c_phase =
+         atomic_load_explicit(&g_diag.compile_phase, memory_order_relaxed);
+      const uint32_t c_hash =
+         atomic_load_explicit(&g_diag.compile_hash, memory_order_relaxed);
+      const uint32_t c_words =
+         atomic_load_explicit(&g_diag.compile_spv_words, memory_order_relaxed);
+      const uint32_t c_iter =
+         atomic_load_explicit(&g_diag.compile_iter, memory_order_relaxed);
+      snprintf(compile_stall_json, sizeof(compile_stall_json),
+               ",\"compile_stall\":{\"stage\":\"%s\",\"phase\":\"%s\","
+               "\"hash\":\"%08x\",\"spv_words\":%u,\"iter\":%u}",
+               pvr_diag_compile_stage_name(c_stage),
+               pvr_diag_compile_phase_name(c_phase),
+               c_hash, c_words, c_iter);
+   } else {
+      compile_stall_json[0] = '\0';
+   }
+
    int n = snprintf(
       line, line_size,
       "{\"v\":%d,\"seq\":%" PRIu64 ",\"pid\":%d,"
@@ -332,7 +417,7 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       ",\"max_tess_ovf_patches\":%" PRIu64 ",\"max_tess_ovf_lvl\":%" PRIu64
       ",\"w_args\":%" PRIu64 ",\"w_comp_gs\":%" PRIu64
       ",\"w_comp_tess\":%" PRIu64 ",\"w_tail\":%" PRIu64
-      ",\"w_err\":%" PRIu64 "}}",
+      ",\"w_err\":%" PRIu64 "}%s}",
       PVR_DIAG_SCHEMA_VERSION, seq, (int)getpid(), epoch, now_ns,
       compile_count, compile_ns,
       fence_wait_count, fence_wait_ns,
@@ -360,7 +445,8 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       max_tess_ovf_patches, max_tess_ovf_lvl,
       ind_rsn[PVR_DIAG_IND_W_ARGS], ind_rsn[PVR_DIAG_IND_W_COMP_GS],
       ind_rsn[PVR_DIAG_IND_W_COMP_TESS], ind_rsn[PVR_DIAG_IND_W_TAIL],
-      ind_rsn[PVR_DIAG_IND_W_ERR]);
+      ind_rsn[PVR_DIAG_IND_W_ERR],
+      compile_stall_json);
 
    if (n <= 0 || n >= (int)line_size)
       return 0;
@@ -640,6 +726,51 @@ pvr_volcanic_diag_telemetry_tess_ovf(uint64_t patches, uint64_t max_level)
 void pvr_volcanic_diag_telemetry_present(void)
 {
    atomic_fetch_add_explicit(&g_diag.present_count, 1U, memory_order_relaxed);
+}
+
+void pvr_volcanic_diag_telemetry_compile_begin(enum pvr_diag_compile_stage stage,
+                                               uint32_t spv_hash,
+                                               uint32_t spv_words)
+{
+   atomic_fetch_add_explicit(&g_diag.compile_depth, 1U, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_stage, (uint32_t)stage,
+                         memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_phase, 1U /* spirv_to_nir */,
+                         memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_hash, spv_hash, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_spv_words, spv_words,
+                         memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_iter, 0U, memory_order_relaxed);
+}
+
+void pvr_volcanic_diag_telemetry_compile_phase(uint32_t phase)
+{
+   atomic_store_explicit(&g_diag.compile_phase, phase, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.compile_iter, 0U, memory_order_relaxed);
+}
+
+void pvr_volcanic_diag_telemetry_compile_end(void)
+{
+   uint32_t prev =
+      atomic_fetch_sub_explicit(&g_diag.compile_depth, 1U, memory_order_relaxed);
+   if (prev <= 1U) {
+      if (prev == 0U)
+         atomic_store_explicit(&g_diag.compile_depth, 0U, memory_order_relaxed);
+      atomic_store_explicit(&g_diag.compile_stage, 0U, memory_order_relaxed);
+      atomic_store_explicit(&g_diag.compile_phase, 0U, memory_order_relaxed);
+      atomic_store_explicit(&g_diag.compile_hash, 0U, memory_order_relaxed);
+      atomic_store_explicit(&g_diag.compile_spv_words, 0U, memory_order_relaxed);
+      atomic_store_explicit(&g_diag.compile_iter, 0U, memory_order_relaxed);
+   }
+}
+
+void pvr_volcanic_diag_telemetry_compile_diag_ptrs(_Atomic uint32_t **phase_out,
+                                                   _Atomic uint32_t **iter_out)
+{
+   if (phase_out)
+      *phase_out = &g_diag.compile_phase;
+   if (iter_out)
+      *iter_out = &g_diag.compile_iter;
 }
 
 uint64_t pvr_volcanic_diag_telemetry_alloc_add(uint64_t bytes,

@@ -29,8 +29,33 @@
 #include "util/u_math.h"
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+
+extern _Atomic(_Atomic uint32_t *) g_pco_diag_phase_ptr;
+extern _Atomic(_Atomic uint32_t *) g_pco_diag_iter_ptr;
+
+static inline void pco_diag_set_phase(enum pco_compile_phase phase)
+{
+   _Atomic uint32_t *phase_ptr =
+      atomic_load_explicit(&g_pco_diag_phase_ptr, memory_order_relaxed);
+   if (unlikely(phase_ptr)) {
+      atomic_store_explicit(phase_ptr, (uint32_t)phase, memory_order_relaxed);
+      _Atomic uint32_t *iter_ptr =
+         atomic_load_explicit(&g_pco_diag_iter_ptr, memory_order_relaxed);
+      if (iter_ptr)
+         atomic_store_explicit(iter_ptr, 0U, memory_order_relaxed);
+   }
+}
+
+static inline void pco_diag_inc_iter(void)
+{
+   _Atomic uint32_t *iter_ptr =
+      atomic_load_explicit(&g_pco_diag_iter_ptr, memory_order_relaxed);
+   if (unlikely(iter_ptr))
+      atomic_fetch_add_explicit(iter_ptr, 1U, memory_order_relaxed);
+}
 
 /** PCO compiler context. */
 typedef struct _pco_ctx {

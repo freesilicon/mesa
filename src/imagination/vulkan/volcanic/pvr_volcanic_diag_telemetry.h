@@ -57,6 +57,16 @@ enum pvr_diag_ind_reason {
    PVR_DIAG_IND_REASON_COUNT = 13,
 };
 
+enum pvr_diag_compile_stage {
+   PVR_DIAG_STAGE_NONE = 0,
+   PVR_DIAG_STAGE_VERT = 1,
+   PVR_DIAG_STAGE_TESC = 2,
+   PVR_DIAG_STAGE_TESE = 3,
+   PVR_DIAG_STAGE_GEOM = 4,
+   PVR_DIAG_STAGE_FRAG = 5,
+   PVR_DIAG_STAGE_COMP = 6,
+};
+
 struct pvr_diag_op_token {
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
    uint64_t start_ns;
@@ -71,6 +81,7 @@ struct pvr_diag_op_token {
 
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
 
+#include <stdatomic.h>
 #include <stdbool.h>
 
 void pvr_volcanic_diag_telemetry_acquire(void);
@@ -98,6 +109,13 @@ void
 pvr_volcanic_diag_telemetry_tess_ovf(uint64_t patches, uint64_t max_level);
 
 void pvr_volcanic_diag_telemetry_present(void);
+void pvr_volcanic_diag_telemetry_compile_begin(enum pvr_diag_compile_stage stage,
+                                               uint32_t spv_hash,
+                                               uint32_t spv_words);
+void pvr_volcanic_diag_telemetry_compile_phase(uint32_t phase);
+void pvr_volcanic_diag_telemetry_compile_end(void);
+void pvr_volcanic_diag_telemetry_compile_diag_ptrs(_Atomic uint32_t **phase_out,
+                                                   _Atomic uint32_t **iter_out);
 uint64_t pvr_volcanic_diag_telemetry_alloc_add(uint64_t bytes,
                                                uint64_t *epoch_out);
 void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch);
@@ -193,6 +211,34 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
          pvr_volcanic_diag_telemetry_present(); \
    } while (0)
 
+#define PVR_DIAG_COMPILE_BEGIN(_stage, _hash, _words) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_compile_begin((_stage), (_hash), (_words)); \
+   } while (0)
+
+#define PVR_DIAG_COMPILE_PHASE(_phase) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_compile_phase(_phase); \
+   } while (0)
+
+#define PVR_DIAG_COMPILE_END() \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_compile_end(); \
+   } while (0)
+
+#define PVR_DIAG_COMPILE_DIAG_PTRS(_phase_out, _iter_out) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_compile_diag_ptrs((_phase_out), (_iter_out)); \
+      else { \
+         *(_phase_out) = NULL; \
+         *(_iter_out) = NULL; \
+      } \
+   } while (0)
+
 #define PVR_DIAG_ALLOC_ADD(_bo, _bytes) \
    do { \
       if (pvr_volcanic_diag_telemetry_is_enabled()) { \
@@ -221,6 +267,15 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
 #define PVR_DIAG_OP_BEGIN(_type) ((struct pvr_diag_op_token){ 0 })
 #define PVR_DIAG_OP_END(_tok) ((void)(_tok))
 #define PVR_DIAG_PRESENT() ((void)0)
+#define PVR_DIAG_COMPILE_BEGIN(_stage, _hash, _words) \
+   ((void)(_stage), (void)(_hash), (void)(_words))
+#define PVR_DIAG_COMPILE_PHASE(_phase) ((void)(_phase))
+#define PVR_DIAG_COMPILE_END() ((void)0)
+#define PVR_DIAG_COMPILE_DIAG_PTRS(_phase_out, _iter_out) \
+   do { \
+      *(_phase_out) = NULL; \
+      *(_iter_out) = NULL; \
+   } while (0)
 #define PVR_DIAG_ALLOC_ADD(_bo, _bytes) ((void)(_bo), (void)(_bytes))
 #define PVR_DIAG_ALLOC_SUB(_bo) ((void)(_bo))
 #define PVR_DIAG_WAIT_SCOPE(_reason) ((void)(_reason))

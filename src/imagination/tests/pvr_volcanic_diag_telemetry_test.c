@@ -325,8 +325,95 @@ main(void)
    CHECK(atomic_load_explicit(&g_diag.wait_reason_count[PVR_DIAG_WAIT_APP],
                               memory_order_relaxed) == 1U);
 
+   /* compile_stall: omitted when oldest op is not compile or age < 2000 ms,
+    * emitted with exact fields when oldest op is compile and age >= 2000 ms,
+    * and cleared cleanly on compile_end / reset.
+    */
+   pvr_diag_reset_counters();
+   {
+      _Atomic uint32_t *phase_ptr = NULL;
+      _Atomic uint32_t *iter_ptr = NULL;
+      PVR_DIAG_COMPILE_DIAG_PTRS(&phase_ptr, &iter_ptr);
+      CHECK(phase_ptr == &g_diag.compile_phase);
+      CHECK(iter_ptr == &g_diag.compile_iter);
+
+      struct pvr_diag_op_token ctok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_COMPILE);
+      CHECK(ctok.active == 1U && ctok.slot >= 0);
+      PVR_DIAG_COMPILE_BEGIN(PVR_DIAG_STAGE_COMP, 0xdeadbeefU, 1234U);
+      atomic_store_explicit(phase_ptr, 13U /* pco_ra */, memory_order_relaxed);
+      atomic_store_explicit(iter_ptr, 42U, memory_order_relaxed);
+
+      const uint64_t start_ns =
+         atomic_load_explicit(&g_diag.inflight[ctok.slot].start_ns,
+                              memory_order_relaxed);
+
+      /* Age 1999 ms (< 2000 ms): compile_stall MUST be omitted. */
+      n = pvr_diag_format_sample(line, sizeof(line),
+                                 start_ns + 1999ULL * 1000000ULL);
+      CHECK(n > 0 && n < PVR_DIAG_LINE_MAX);
+      CHECK(strstr(line, "\"oldest_op_type\":\"compile\"") != NULL);
+      CHECK(strstr(line, "\"oldest_op_age_ms\":1999") != NULL);
+      CHECK(strstr(line, "compile_stall") == NULL);
+
+      /* Age 2000 ms (>= 2000 ms): compile_stall MUST emit exact fields. */
+      n = pvr_diag_format_sample(line, sizeof(line),
+                                 start_ns + 2000ULL * 1000000ULL);
+      CHECK(n > 0 && n < PVR_DIAG_LINE_MAX);
+      CHECK(strstr(line,
+                   "\"compile_stall\":{\"stage\":\"comp\","
+                   "\"phase\":\"pco_ra\",\"hash\":\"deadbeef\","
+                   "\"spv_words\":1234,\"iter\":42}}") != NULL);
+
+      /* Overlapping second compile end must NOT clear first active compile. */
+      PVR_DIAG_COMPILE_BEGIN(PVR_DIAG_STAGE_FRAG, 0x11223344U, 55U);
+      PVR_DIAG_COMPILE_END();
+      CHECK(atomic_load_explicit(&g_diag.compile_depth,
+                                 memory_order_relaxed) == 1U);
+
+      /* Final compile_end clears all compile_stall atomics. */
+      PVR_DIAG_COMPILE_END();
+      PVR_DIAG_OP_END(ctok);
+      CHECK(atomic_load_explicit(&g_diag.compile_depth,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_stage,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_phase,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_hash,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_spv_words,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_iter,
+                                 memory_order_relaxed) == 0U);
+
+      /* Non-compile op with age >= 2000 ms MUST NOT emit compile_stall. */
+      struct pvr_diag_op_token ftok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+      const uint64_t fstart_ns =
+         atomic_load_explicit(&g_diag.inflight[ftok.slot].start_ns,
+                              memory_order_relaxed);
+      n = pvr_diag_format_sample(line, sizeof(line),
+                                 fstart_ns + 5000ULL * 1000000ULL);
+      CHECK(n > 0 && n < PVR_DIAG_LINE_MAX);
+      CHECK(strstr(line, "compile_stall") == NULL);
+      PVR_DIAG_OP_END(ftok);
+   }
+
+   /* Disabled path leaves compile_stall untouched and returns NULL ptrs. */
    atomic_store_explicit(&g_diag.enabled, false, memory_order_release);
    atomic_store_explicit(&g_diag.epoch, 0U, memory_order_release);
+   {
+      _Atomic uint32_t *phase_ptr = (void *)1;
+      _Atomic uint32_t *iter_ptr = (void *)1;
+      PVR_DIAG_COMPILE_DIAG_PTRS(&phase_ptr, &iter_ptr);
+      CHECK(phase_ptr == NULL && iter_ptr == NULL);
+      PVR_DIAG_COMPILE_BEGIN(PVR_DIAG_STAGE_VERT, 0xabcdef01U, 77U);
+      PVR_DIAG_COMPILE_PHASE(3U);
+      PVR_DIAG_COMPILE_END();
+      CHECK(atomic_load_explicit(&g_diag.compile_stage,
+                                 memory_order_relaxed) == 0U);
+      CHECK(atomic_load_explicit(&g_diag.compile_hash,
+                                 memory_order_relaxed) == 0U);
+   }
 
    printf("pvr_volcanic_diag_telemetry_test: PASS\n");
    return 0;

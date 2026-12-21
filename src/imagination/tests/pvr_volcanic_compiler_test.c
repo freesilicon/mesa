@@ -17681,6 +17681,50 @@ int main(void)
       ralloc_free(mem_ctx);
    }
 
+   /* Regression: cached_xyz (12-byte SH+TEMP DMA.LD) must bound its
+    * W1-to-D0 loop and fail closed instead of spinning forever when addr_off
+    * falls outside the VWF tracked TEMP range (>= 256).
+    */
+   {
+      for (unsigned case_idx = 0U; case_idx < 2U; ++case_idx) {
+         const bool expect_ok = (case_idx == 0U);
+         const unsigned off_reg = expect_ok ? 0U : 260U;
+         nir_builder nir = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+            expect_ok ? "volcanic_cs_cached_xyz_ok"
+                      : "volcanic_cs_cached_xyz_oob_fail_closed");
+         nir.shader->info.workgroup_size[0] = 32U;
+         nir.shader->info.workgroup_size[1] = 1U;
+         nir.shader->info.workgroup_size[2] = 1U;
+         pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+         util_dynarray_init(&shader->binary, shader);
+         shader->data.common.temps = 8U;
+         shader->data.common.shareds = 4U;
+         shader->data.cs.workgroup_size[0] = 32U;
+         shader->data.cs.workgroup_size[1] = 1U;
+         shader->data.cs.workgroup_size[2] = 1U;
+
+         pco_builder b = volcanic_test_entrypoint(shader);
+         pco_ref sh_base = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 2);
+         pco_ref addr_off = pco_ref_hwreg(off_reg, PCO_REG_CLASS_TEMP);
+         pco_ref dst = pco_ref_hwreg_vec(4, PCO_REG_CLASS_TEMP, 3);
+         pco_ld_buffer(&b, dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(3),
+                       sh_base, addr_off);
+         pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+         pco_nop(&b, .end = true);
+
+         bool ok = pco_encode_volcanic_shader(volcanic_ctx, shader);
+         if (expect_ok) {
+            test_check(ok && pco_shader_binary_size(shader) > 0U,
+                       "cached_xyz valid TEMP addr_off encodes cleanly");
+         } else {
+            test_check(!ok,
+                       "cached_xyz OOB TEMP addr_off (>=256) fails closed without hanging");
+         }
+         ralloc_free(nir.shader);
+      }
+   }
+
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 
