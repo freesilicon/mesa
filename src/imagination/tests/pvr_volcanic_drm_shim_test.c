@@ -19185,7 +19185,7 @@ static int run_hw_non_indexed_indirect_child(void)
 
    /* 6. Native DCE_DRAW vertex/instance bases + scratch pool cap checks. */
    assert(PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE == 16ULL * 1024ULL * 1024ULL);
-   assert(PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES == 24ULL * 1024ULL * 1024ULL);
+   assert(PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES == 64ULL * 1024ULL * 1024ULL);
    assert(PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_BO_SIZE == 32ULL * 1024ULL * 1024ULL);
    assert(PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_TOTAL_BYTES == 32ULL * 1024ULL * 1024ULL);
 
@@ -25274,6 +25274,158 @@ spy_tess_reset_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
                                                     signal_sync);
 }
 
+struct tess_ovf_cdm_spy {
+   const struct pvr_winsys_ops *orig_ops;
+   struct pvr_winsys_ops spy_ops;
+   const struct vk_sync_type *orig_sync_type;
+   struct vk_sync_type spy_sync_type;
+   struct vk_sync *tracked_syncs[8];
+   uint32_t tracked_count;
+   struct vk_sync *waited_syncs[8];
+   uint32_t wait_calls;
+   struct vk_sync *compute_waits[4];
+   struct vk_sync *compute_signals[4];
+   uint32_t compute_calls;
+   uint32_t null_calls;
+   struct vk_sync *null_waits[4][2];
+   struct vk_sync *null_signals[4];
+   uint32_t render_calls;
+   struct vk_sync *render_geom_waits[4];
+   struct vk_sync *render_frag_waits[4];
+   struct vk_sync *render_geom_signals[4];
+   bool track_new_syncs;
+} g_tess_ovf_cdm_spy;
+
+static VkResult
+spy_tess_ovf_cdm_sync_wait(struct vk_device *device,
+                           struct vk_sync *sync,
+                           uint64_t wait_value,
+                           enum vk_sync_wait_flags wait_flags,
+                           uint64_t abs_timeout_ns)
+{
+   if (abs_timeout_ns != 0ULL) {
+      if (g_tess_ovf_cdm_spy.wait_calls < ARRAY_SIZE(g_tess_ovf_cdm_spy.waited_syncs))
+         g_tess_ovf_cdm_spy.waited_syncs[g_tess_ovf_cdm_spy.wait_calls] = sync;
+      g_tess_ovf_cdm_spy.wait_calls++;
+   }
+   return g_tess_ovf_cdm_spy.orig_sync_type->wait(device, sync, wait_value,
+                                                  wait_flags, abs_timeout_ns);
+}
+
+static VkResult
+spy_tess_ovf_cdm_sync_wait_many(struct vk_device *device,
+                                uint32_t wait_count,
+                                const struct vk_sync_wait *waits,
+                                enum vk_sync_wait_flags wait_flags,
+                                uint64_t abs_timeout_ns)
+{
+   if (abs_timeout_ns != 0ULL) {
+      for (uint32_t i = 0U; i < wait_count; i++) {
+         if (g_tess_ovf_cdm_spy.wait_calls < ARRAY_SIZE(g_tess_ovf_cdm_spy.waited_syncs))
+            g_tess_ovf_cdm_spy.waited_syncs[g_tess_ovf_cdm_spy.wait_calls] = waits[i].sync;
+         g_tess_ovf_cdm_spy.wait_calls++;
+      }
+   }
+   return g_tess_ovf_cdm_spy.orig_sync_type->wait_many(device, wait_count, waits,
+                                                       wait_flags, abs_timeout_ns);
+}
+
+static void
+tess_ovf_cdm_spy_track_sync(struct vk_sync *sync)
+{
+   if (!sync || !g_tess_ovf_cdm_spy.track_new_syncs)
+      return;
+   for (uint32_t i = 0U; i < g_tess_ovf_cdm_spy.tracked_count; i++) {
+      if (g_tess_ovf_cdm_spy.tracked_syncs[i] == sync)
+         return;
+   }
+   if (g_tess_ovf_cdm_spy.orig_sync_type &&
+       sync->type == &g_tess_ovf_cdm_spy.spy_sync_type)
+      return;
+   if (g_tess_ovf_cdm_spy.tracked_count < ARRAY_SIZE(g_tess_ovf_cdm_spy.tracked_syncs)) {
+      if (!g_tess_ovf_cdm_spy.orig_sync_type) {
+         g_tess_ovf_cdm_spy.orig_sync_type = sync->type;
+         g_tess_ovf_cdm_spy.spy_sync_type = *sync->type;
+         if (sync->type->wait)
+            g_tess_ovf_cdm_spy.spy_sync_type.wait = spy_tess_ovf_cdm_sync_wait;
+         if (sync->type->wait_many)
+            g_tess_ovf_cdm_spy.spy_sync_type.wait_many = spy_tess_ovf_cdm_sync_wait_many;
+      }
+      assert(sync->type == g_tess_ovf_cdm_spy.orig_sync_type);
+      sync->type = &g_tess_ovf_cdm_spy.spy_sync_type;
+      g_tess_ovf_cdm_spy.tracked_syncs[g_tess_ovf_cdm_spy.tracked_count++] = sync;
+   }
+}
+
+static void
+tess_ovf_cdm_spy_untrack_all(void)
+{
+   for (uint32_t i = 0U; i < g_tess_ovf_cdm_spy.tracked_count; i++)
+      g_tess_ovf_cdm_spy.tracked_syncs[i]->type = g_tess_ovf_cdm_spy.orig_sync_type;
+   g_tess_ovf_cdm_spy.tracked_count = 0U;
+   g_tess_ovf_cdm_spy.track_new_syncs = false;
+}
+
+static VkResult
+spy_tess_ovf_cdm_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
+                                const struct pvr_winsys_compute_submit_info *submit_info,
+                                const struct pvr_device_info *dev_info,
+                                struct vk_sync *signal_sync)
+{
+   if (g_tess_ovf_cdm_spy.compute_calls < ARRAY_SIZE(g_tess_ovf_cdm_spy.compute_waits)) {
+      g_tess_ovf_cdm_spy.compute_waits[g_tess_ovf_cdm_spy.compute_calls] =
+         submit_info->wait;
+      g_tess_ovf_cdm_spy.compute_signals[g_tess_ovf_cdm_spy.compute_calls] =
+         signal_sync;
+   }
+   g_tess_ovf_cdm_spy.compute_calls++;
+   tess_ovf_cdm_spy_track_sync(signal_sync);
+   return g_tess_ovf_cdm_spy.orig_ops->compute_submit(ctx, submit_info, dev_info,
+                                                      signal_sync);
+}
+
+static VkResult
+spy_tess_ovf_cdm_null_job_submit(struct pvr_winsys *ws,
+                                 struct vk_sync_wait *waits,
+                                 uint32_t wait_count,
+                                 struct vk_sync_signal *signal_sync)
+{
+   if (g_tess_ovf_cdm_spy.null_calls < ARRAY_SIZE(g_tess_ovf_cdm_spy.null_signals)) {
+      for (uint32_t i = 0U; i < 2U; i++) {
+         g_tess_ovf_cdm_spy.null_waits[g_tess_ovf_cdm_spy.null_calls][i] =
+            (i < wait_count) ? waits[i].sync : NULL;
+      }
+      g_tess_ovf_cdm_spy.null_signals[g_tess_ovf_cdm_spy.null_calls] =
+         signal_sync ? signal_sync->sync : NULL;
+   }
+   g_tess_ovf_cdm_spy.null_calls++;
+   if (signal_sync)
+      tess_ovf_cdm_spy_track_sync(signal_sync->sync);
+   return g_tess_ovf_cdm_spy.orig_ops->null_job_submit(ws, waits, wait_count,
+                                                       signal_sync);
+}
+
+static VkResult
+spy_tess_ovf_cdm_render_submit(const struct pvr_winsys_render_ctx *ctx,
+                               const struct pvr_winsys_render_submit_info *submit_info,
+                               const struct pvr_device_info *dev_info,
+                               struct vk_sync *signal_sync_geom,
+                               struct vk_sync *signal_sync_frag)
+{
+   if (g_tess_ovf_cdm_spy.render_calls < ARRAY_SIZE(g_tess_ovf_cdm_spy.render_geom_waits)) {
+      g_tess_ovf_cdm_spy.render_geom_waits[g_tess_ovf_cdm_spy.render_calls] =
+         submit_info->geometry.wait;
+      g_tess_ovf_cdm_spy.render_frag_waits[g_tess_ovf_cdm_spy.render_calls] =
+         submit_info->fragment.wait;
+      g_tess_ovf_cdm_spy.render_geom_signals[g_tess_ovf_cdm_spy.render_calls] =
+         signal_sync_geom;
+   }
+   g_tess_ovf_cdm_spy.render_calls++;
+   return g_tess_ovf_cdm_spy.orig_ops->render_submit(ctx, submit_info, dev_info,
+                                                     signal_sync_geom,
+                                                     signal_sync_frag);
+}
+
 static int
 run_tess_prefix_order_child(const char *bvnc)
 {
@@ -27056,6 +27208,299 @@ run_tess_prefix_order_child(const char *bvnc)
       pvr_dev->ws->ops = g_gs_pre_wait_spy.orig_ops;
       assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
       p_vkFreeCommandBuffers(device, cp, 1U, &cb_bar);
+   }
+
+   /* Async CDM-only w_args wait + Pass 2 frag-overlap + cross-CB / indirect
+    * request_geom_sync lookahead for tess_ovf draws.
+    */
+   {
+      struct pvr_volcanic_sub_cmd *ovf_gfx = NULL;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_ovf->sub_cmds, link) {
+         if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS && sc->indirect_draws.size > 0U) {
+            ovf_gfx = sc;
+            break;
+         }
+      }
+      assert(ovf_gfx != NULL && ovf_gfx->gs_pre_compute_sub_cmd != NULL);
+      assert(ovf_gfx->gs_pre_compute_sub_cmd->tess_resets.size >=
+             sizeof(struct pvr_volcanic_tess_reset));
+      const struct pvr_volcanic_tess_reset *ovf_reset =
+         ovf_gfx->gs_pre_compute_sub_cmd->tess_resets.data;
+      struct pvr_volcanic_tess_draw_cmd *ovf_dc = ovf_reset[0].draw_cmd_map;
+      assert(ovf_dc != NULL);
+      struct pvr_volcanic_tess_patch_desc *ovf_pdescs =
+         (struct pvr_volcanic_tess_patch_desc *)(ovf_dc + 1);
+
+      /* Plain graphics CB (non-tess) for heavy prior fragment pass. */
+      static const uint32_t ovf_vs_spv[] = {
+         0x07230203U, 0x00010300U, 0x0008000bU, 0x00000015U, 0x00000000U, 0x00020011U, 0x00000001U, 0x0006000bU,
+         0x00000001U, 0x4c534c47U, 0x6474732eU, 0x3035342eU, 0x00000000U, 0x0003000eU, 0x00000000U, 0x00000001U,
+         0x0006000fU, 0x00000000U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x0000000dU, 0x00030003U, 0x00000002U,
+         0x000001c2U, 0x00040005U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x00060005U, 0x0000000bU, 0x505f6c67U,
+         0x65567265U, 0x78657472U, 0x00000000U, 0x00060006U, 0x0000000bU, 0x00000000U, 0x505f6c67U, 0x7469736fU,
+         0x006e6f69U, 0x00070006U, 0x0000000bU, 0x00000001U, 0x505f6c67U, 0x746e696fU, 0x657a6953U, 0x00000000U,
+         0x00070006U, 0x0000000bU, 0x00000002U, 0x435f6c67U, 0x4470696cU, 0x61747369U, 0x0065636eU, 0x00070006U,
+         0x0000000bU, 0x00000003U, 0x435f6c67U, 0x446c6c75U, 0x61747369U, 0x0065636eU, 0x00030005U, 0x0000000dU,
+         0x00000000U, 0x00030047U, 0x0000000bU, 0x00000002U, 0x00050048U, 0x0000000bU, 0x00000000U, 0x0000000bU,
+         0x00000000U, 0x00050048U, 0x0000000bU, 0x00000001U, 0x0000000bU, 0x00000001U, 0x00050048U, 0x0000000bU,
+         0x00000002U, 0x0000000bU, 0x00000003U, 0x00050048U, 0x0000000bU, 0x00000003U, 0x0000000bU, 0x00000004U,
+         0x00020013U, 0x00000002U, 0x00030021U, 0x00000003U, 0x00000002U, 0x00030016U, 0x00000006U, 0x00000020U,
+         0x00040017U, 0x00000007U, 0x00000006U, 0x00000004U, 0x00040015U, 0x00000008U, 0x00000020U, 0x00000000U,
+         0x0004002bU, 0x00000008U, 0x00000009U, 0x00000001U, 0x0004001cU, 0x0000000aU, 0x00000006U, 0x00000009U,
+         0x0006001eU, 0x0000000bU, 0x00000007U, 0x00000006U, 0x0000000aU, 0x0000000aU, 0x00040020U, 0x0000000cU,
+         0x00000003U, 0x0000000bU, 0x0004003bU, 0x0000000cU, 0x0000000dU, 0x00000003U, 0x00040015U, 0x0000000eU,
+         0x00000020U, 0x00000001U, 0x0004002bU, 0x0000000eU, 0x0000000fU, 0x00000000U, 0x0004002bU, 0x00000006U,
+         0x00000010U, 0x00000000U, 0x0004002bU, 0x00000006U, 0x00000011U, 0x3f800000U, 0x0007002cU, 0x00000007U,
+         0x00000012U, 0x00000010U, 0x00000010U, 0x00000010U, 0x00000011U, 0x00040020U, 0x00000013U, 0x00000003U,
+         0x00000007U, 0x00050036U, 0x00000002U, 0x00000004U, 0x00000000U, 0x00000003U, 0x000200f8U, 0x00000005U,
+         0x00050041U, 0x00000013U, 0x00000014U, 0x0000000dU, 0x0000000fU, 0x0003003eU, 0x00000014U, 0x00000012U,
+         0x000100fdU, 0x00010038U,
+      };
+      VkShaderModule ovf_vsm = VK_NULL_HANDLE;
+      assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(ovf_vs_spv), .pCode = ovf_vs_spv,
+      }, NULL, &ovf_vsm) == VK_SUCCESS);
+      const VkPipelineShaderStageCreateInfo g0_stages[2] = {
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = ovf_vsm, .pName = "main" },
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fsm, .pName = "main" },
+      };
+      VkPipeline p_g0 = VK_NULL_HANDLE;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
+         &(VkGraphicsPipelineCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .stageCount = 2U, .pStages = g0_stages,
+            .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO },
+            .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+               .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST },
+            .pViewportState = &(VkPipelineViewportStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+               .viewportCount = 1U, .pViewports = &(VkViewport){ 0, 0, 64, 24, 0, 1 },
+               .scissorCount = 1U, .pScissors = &(VkRect2D){ { 0, 0 }, { 64, 24 } } },
+            .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+               .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1.0f },
+            .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+            .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+               .attachmentCount = 1U,
+               .pAttachments = &(VkPipelineColorBlendAttachmentState){
+                  .colorWriteMask = 0xf } },
+            .layout = pl, .renderPass = rp,
+         }, NULL, &p_g0) == VK_SUCCESS);
+
+      VkCommandBuffer cb_g0 = VK_NULL_HANDLE;
+      VkCommandBuffer cb_ind = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1U,
+      }, &cb_g0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb_g0, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb_g0, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp, .framebuffer = fb,
+         .renderArea = { { 0, 0 }, { 64U, 24U } },
+         .clearValueCount = 1U, .pClearValues = &clear,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cb_g0, VK_PIPELINE_BIND_POINT_GRAPHICS, p_g0);
+      p_vkCmdDraw(cb_g0, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRenderPass(cb_g0);
+      assert(p_vkEndCommandBuffer(cb_g0) == VK_SUCCESS);
+
+      VkBuffer ind_buf = VK_NULL_HANDLE;
+      VkDeviceMemory ind_mem = VK_NULL_HANDLE;
+      assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = 512U,
+         .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+      }, NULL, &ind_buf) == VK_SUCCESS);
+      VkMemoryRequirements ind_mr;
+      p_vkGetBufferMemoryRequirements(device, ind_buf, &ind_mr);
+      uint32_t ind_mt = 0U;
+      for (uint32_t i = 0U; i < mem_props.memoryTypeCount; i++) {
+         if ((ind_mr.memoryTypeBits & (1U << i)) &&
+             (mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            ind_mt = i;
+            break;
+         }
+      }
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = ind_mr.size, .memoryTypeIndex = ind_mt,
+      }, NULL, &ind_mem) == VK_SUCCESS);
+      assert(p_vkBindBufferMemory(device, ind_buf, ind_mem, 0U) == VK_SUCCESS);
+      LOAD_DEV(vkCmdDrawIndirect);
+      assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1U,
+      }, &cb_ind) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb_ind, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb_ind, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp, .framebuffer = fb,
+         .renderArea = { { 0, 0 }, { 64U, 24U } },
+         .clearValueCount = 1U, .pClearValues = &clear,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cb_ind, VK_PIPELINE_BIND_POINT_GRAPHICS, p_g0);
+      /* Unaligned offset forces DRAW_INDIRECT CPU fallback path. */
+      p_vkCmdDrawIndirect(cb_ind, ind_buf, 258U, 1U, 0U);
+      p_vkCmdEndRenderPass(cb_ind);
+      assert(p_vkEndCommandBuffer(cb_ind) == VK_SUCCESS);
+
+      const VkSubmitInfo g0_si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U, .pCommandBuffers = &cb_g0,
+      };
+      const VkSubmitInfo ovf_si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U, .pCommandBuffers = &cb_ovf,
+      };
+      const VkSubmitInfo ind_si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U, .pCommandBuffers = &cb_ind,
+      };
+
+      /* Case A: heavy gfx -> independent tess_ovf waits ONLY on Pass 1 CDM
+       * fence, preserves prior frag sync, and overlaps Pass 2 CDM with frag.
+       */
+      memset(&g_tess_ovf_cdm_spy, 0, sizeof(g_tess_ovf_cdm_spy));
+      g_tess_ovf_cdm_spy.orig_ops = pvr_dev->ws->ops;
+      g_tess_ovf_cdm_spy.spy_ops = *pvr_dev->ws->ops;
+      g_tess_ovf_cdm_spy.spy_ops.compute_submit = spy_tess_ovf_cdm_compute_submit;
+      g_tess_ovf_cdm_spy.spy_ops.null_job_submit = spy_tess_ovf_cdm_null_job_submit;
+      g_tess_ovf_cdm_spy.spy_ops.render_submit = spy_tess_ovf_cdm_render_submit;
+      pvr_dev->ws->ops = &g_tess_ovf_cdm_spy.spy_ops;
+
+      assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      struct vk_sync *g0_geom = pvr_q->volcanic_geom_wait_sync;
+      struct vk_sync *g0_frag = pvr_q->volcanic_wait_sync;
+      assert(g0_geom != NULL && g0_frag != NULL && g0_geom != g0_frag);
+      assert(pvr_q->volcanic_wait_sync_is_frag_only);
+
+      ovf_dc->overflow = 1U;
+      ovf_pdescs[0] = (struct pvr_volcanic_tess_patch_desc){
+         .vtx_count = 4U, .idx_count = 6U,
+      };
+      g_tess_ovf_cdm_spy.track_new_syncs = true;
+      tess_ovf_cdm_spy_track_sync(g0_geom);
+      tess_ovf_cdm_spy_track_sync(g0_frag);
+      assert(p_vkQueueSubmit(queue, 1U, &ovf_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      tess_ovf_cdm_spy_untrack_all();
+      ovf_dc->overflow = 0U;
+      memset(&ovf_pdescs[0], 0, sizeof(ovf_pdescs[0]));
+
+      /* Pass 1 overlapped g0_frag; w_args waited ONLY on Pass 1 CDM fence;
+       * Pass 2 overlapped g0_frag with wait=NULL and merged back into
+       * volcanic_wait_sync; graphics kick preserved prior frag chain.
+       */
+      assert(g_tess_ovf_cdm_spy.compute_calls == 2U);
+      assert(g_tess_ovf_cdm_spy.compute_waits[0] == g0_geom);
+      assert(g_tess_ovf_cdm_spy.null_calls == 2U);
+      assert(g_tess_ovf_cdm_spy.null_waits[0][0] == g0_frag);
+      assert(g_tess_ovf_cdm_spy.null_waits[0][1] == g_tess_ovf_cdm_spy.compute_signals[0]);
+      assert(g_tess_ovf_cdm_spy.wait_calls == 1U);
+      assert(g_tess_ovf_cdm_spy.waited_syncs[0] == g_tess_ovf_cdm_spy.compute_signals[0]);
+      assert(g_tess_ovf_cdm_spy.waited_syncs[0] != g0_frag);
+      assert(g_tess_ovf_cdm_spy.waited_syncs[0] != g_tess_ovf_cdm_spy.null_signals[0]);
+      assert(g_tess_ovf_cdm_spy.compute_waits[1] == NULL);
+      assert(g_tess_ovf_cdm_spy.null_waits[1][0] == g_tess_ovf_cdm_spy.null_signals[0]);
+      assert(g_tess_ovf_cdm_spy.null_waits[1][1] == g_tess_ovf_cdm_spy.compute_signals[1]);
+      assert(g_tess_ovf_cdm_spy.render_calls == 2U);
+      assert(g_tess_ovf_cdm_spy.render_geom_waits[1] == g_tess_ovf_cdm_spy.compute_signals[1]);
+      assert(g_tess_ovf_cdm_spy.render_frag_waits[1] == g_tess_ovf_cdm_spy.null_signals[1]);
+      assert(pvr_q->volcanic_wait_sync_is_frag_only);
+
+      /* Case B: fragment-barriered tess_ovf drains volcanic_wait_sync. */
+      const bool saved_ovf_gwf = ovf_gfx->geom_wait_frag;
+      const bool saved_ovf_gs_gwf = ovf_gfx->gs_pre_compute_sub_cmd->geom_wait_frag;
+      assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      g0_frag = pvr_q->volcanic_wait_sync;
+      assert(pvr_q->volcanic_geom_wait_sync != NULL && g0_frag != NULL);
+      ovf_gfx->geom_wait_frag = true;
+      ovf_gfx->gs_pre_compute_sub_cmd->geom_wait_frag = true;
+      g_tess_ovf_cdm_spy.compute_calls = 0U;
+      g_tess_ovf_cdm_spy.null_calls = 0U;
+      g_tess_ovf_cdm_spy.wait_calls = 0U;
+      g_tess_ovf_cdm_spy.track_new_syncs = true;
+      tess_ovf_cdm_spy_track_sync(pvr_q->volcanic_geom_wait_sync);
+      tess_ovf_cdm_spy_track_sync(g0_frag);
+      assert(p_vkQueueSubmit(queue, 1U, &ovf_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      tess_ovf_cdm_spy_untrack_all();
+      ovf_gfx->geom_wait_frag = saved_ovf_gwf;
+      ovf_gfx->gs_pre_compute_sub_cmd->geom_wait_frag = saved_ovf_gs_gwf;
+      assert(g_tess_ovf_cdm_spy.compute_calls == 1U);
+      assert(g_tess_ovf_cdm_spy.compute_waits[0] == g0_frag);
+      assert(g_tess_ovf_cdm_spy.null_calls == 0U);
+      assert(g_tess_ovf_cdm_spy.wait_calls == 1U);
+      assert(g_tess_ovf_cdm_spy.waited_syncs[0] == g_tess_ovf_cdm_spy.compute_signals[0]);
+
+      /* Case C: DRAW_INDIRECT drains volcanic_wait_sync, not geom_wait_sync. */
+      assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      g0_frag = pvr_q->volcanic_wait_sync;
+      assert(pvr_q->volcanic_geom_wait_sync != NULL && g0_frag != NULL);
+      g_tess_ovf_cdm_spy.wait_calls = 0U;
+      g_tess_ovf_cdm_spy.track_new_syncs = true;
+      tess_ovf_cdm_spy_track_sync(pvr_q->volcanic_geom_wait_sync);
+      tess_ovf_cdm_spy_track_sync(g0_frag);
+      assert(p_vkQueueSubmit(queue, 1U, &ind_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      tess_ovf_cdm_spy_untrack_all();
+      assert(g_tess_ovf_cdm_spy.wait_calls == 1U);
+      assert(g_tess_ovf_cdm_spy.waited_syncs[0] == g0_frag);
+
+      /* Case D & E: cross-CB lookahead and indirect-gfx lookahead export
+       * signal_sync_geom in elide_unused_geom_sync mode.
+       */
+      const bool saved_elide = pvr_dev->volcanic.elide_unused_geom_sync;
+      VkResult (*saved_import)(struct vk_device *, struct vk_sync *, int) =
+         pvr_dev->pdevice->ws->syncobj_type.import_opaque_fd;
+      pvr_dev->volcanic.elide_unused_geom_sync = true;
+      pvr_dev->pdevice->ws->syncobj_type.import_opaque_fd = NULL;
+
+      VkCommandBuffer xcb_pair[2] = { cb_g0, cb_ovf };
+      const VkSubmitInfo xcb_si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 2U, .pCommandBuffers = xcb_pair,
+      };
+      g_tess_ovf_cdm_spy.render_calls = 0U;
+      assert(p_vkQueueSubmit(queue, 1U, &xcb_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_tess_ovf_cdm_spy.render_calls == 2U);
+      assert(g_tess_ovf_cdm_spy.render_geom_signals[0] != NULL);
+      assert(g_tess_ovf_cdm_spy.render_geom_signals[1] == NULL);
+
+      VkCommandBuffer ind_pair[2] = { cb_ovf, cb_ovf };
+      const VkSubmitInfo ind_pair_si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 2U, .pCommandBuffers = ind_pair,
+      };
+      g_tess_ovf_cdm_spy.render_calls = 0U;
+      assert(p_vkQueueSubmit(queue, 1U, &ind_pair_si, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_tess_ovf_cdm_spy.render_calls == 2U);
+      assert(g_tess_ovf_cdm_spy.render_geom_signals[0] != NULL);
+      assert(g_tess_ovf_cdm_spy.render_geom_signals[1] == NULL);
+
+      pvr_dev->volcanic.elide_unused_geom_sync = saved_elide;
+      pvr_dev->pdevice->ws->syncobj_type.import_opaque_fd = saved_import;
+      pvr_dev->ws->ops = g_tess_ovf_cdm_spy.orig_ops;
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+      p_vkFreeCommandBuffers(device, cp, 1U, &cb_ind);
+      p_vkFreeCommandBuffers(device, cp, 1U, &cb_g0);
+      p_vkDestroyBuffer(device, ind_buf, NULL);
+      p_vkFreeMemory(device, ind_mem, NULL);
+      p_vkDestroyPipeline(device, p_g0, NULL);
+      p_vkDestroyShaderModule(device, ovf_vsm, NULL);
    }
 
    printf("TESS_PREFIX[%s]: binary=%u wg=%u nir=%u temps=%u shareds=%u dispatches=%u "
