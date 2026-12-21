@@ -12675,8 +12675,11 @@ pvr_volcanic_tess_can_hw_indirect(const struct pvr_volcanic_cmd_buffer *cmd,
    const uint32_t tes_stride_bytes =
       MAX2(pipe->graphics.tess_tes_out_dwords, 1U) * 4U;
    uint32_t max_vtx = 0U, max_idx = 0U;
-   pvr_volcanic_tess_max_per_patch(pipe->graphics.tess_domain, point_mode,
-                                   &max_vtx, &max_idx);
+   pvr_volcanic_tess_max_per_patch_level(pipe->graphics.tess_domain,
+                                         pipe->graphics.tess_spacing,
+                                         point_mode,
+                                         pipe->graphics.tess_max_level,
+                                         &max_vtx, &max_idx);
 
    const uint64_t worst_vtx = patch_count * max_vtx;
    const uint64_t worst_idx = patch_count * max_idx;
@@ -12754,10 +12757,13 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
    uint32_t alloc_idx = grid ? 0 : limits.indices;
    if (hw_indirect && !grid && !count_only) {
       uint32_t max_vtx = 0U, max_idx = 0U;
-      pvr_volcanic_tess_max_per_patch(pipe->graphics.tess_domain, point_mode,
-                                      &max_vtx, &max_idx);
-      alloc_vtx = MAX2(alloc_vtx, patch_count * max_vtx);
-      alloc_idx = point_mode ? 0U : MAX2(alloc_idx, patch_count * max_idx);
+      pvr_volcanic_tess_max_per_patch_level(pipe->graphics.tess_domain,
+                                            pipe->graphics.tess_spacing,
+                                            point_mode,
+                                            pipe->graphics.tess_max_level,
+                                            &max_vtx, &max_idx);
+      alloc_vtx = patch_count * max_vtx;
+      alloc_idx = point_mode ? 0U : patch_count * max_idx;
    }
 
    const uint32_t tes_group_x =
