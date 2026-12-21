@@ -490,9 +490,47 @@ int main(void)
    assert(pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_X8_D24_UNORM_PACK32));
    assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_X8_D24_UNORM_PACK32, &xfer_mode, &xfer_bpp) &&
           xfer_mode == 14U && xfer_bpp == 4U);
+   assert(pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_D24_UNORM_S8_UINT));
+   assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_D24_UNORM_S8_UINT, &xfer_mode, &xfer_bpp) &&
+          xfer_mode == 14U && xfer_bpp == 4U);
+   assert(pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_S8_UINT));
+   assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_S8_UINT, &xfer_mode, &xfer_bpp) &&
+          xfer_mode == 15U && xfer_bpp == 1U);
    assert(!pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_D32_SFLOAT_S8_UINT));
-   assert(!pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_D24_UNORM_S8_UINT));
-   assert(!pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_S8_UINT));
+   uint8_t ds_pixfmt = 0U, ds_swiz = 0U;
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_D24_UNORM_S8_UINT, &ds_pixfmt, &ds_swiz));
+   assert(pvr_volcanic_fbcdc_format_info(VK_FORMAT_S8_UINT, &ds_pixfmt, &ds_swiz));
+   assert(!pvr_volcanic_fbcdc_format_info(VK_FORMAT_D32_SFLOAT_S8_UINT, &ds_pixfmt, &ds_swiz));
+
+   /* Verify fbcdc_i2i_pipes capacity covers every distinct (view_fmt, aspect). */
+   static const struct {
+      VkFormat fmt;
+      VkImageAspectFlags aspect;
+   } i2i_pipe_keys[] = {
+      { VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_R8G8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_R16_UNORM, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_R16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_R16G16_UNORM, VK_IMAGE_ASPECT_COLOR_BIT },
+      { VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT },
+      { VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT },
+      { VK_FORMAT_X8_D24_UNORM_PACK32, VK_IMAGE_ASPECT_DEPTH_BIT },
+      { VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT },
+      { VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT },
+      { VK_FORMAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT },
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(i2i_pipe_keys); i++)
+      assert(pvr_volcanic_fbcdc_supports_gpu_transfer(i2i_pipe_keys[i].fmt));
+   assert(ARRAY_SIZE(i2i_pipe_keys) <= PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP);
    assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R8_UNORM, &xfer_mode, &xfer_bpp) &&
           xfer_mode == 7U && xfer_bpp == 1U);
    assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R8G8_UNORM, &xfer_mode, &xfer_bpp) &&
