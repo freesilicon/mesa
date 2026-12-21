@@ -2122,10 +2122,11 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
    return VK_SUCCESS;
 }
 
-VkResult pvr_volcanic_submit_compute_sub_cmd(
+static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
    struct pvr_device *device,
    struct pvr_queue *queue,
-   struct pvr_volcanic_sub_cmd *sub_cmd)
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool geom_wait_satisfied)
 {
    VkResult flush_res = pvr_volcanic_queue_ensure_wait_sync(device, queue);
    if (flush_res != VK_SUCCESS)
@@ -2133,16 +2134,17 @@ VkResult pvr_volcanic_submit_compute_sub_cmd(
 
    /* When no prior barrier, subpass dependency, event, or semaphore orders
     * fragment output into this pre-compute pass (tess Pass 1..3 / indirect
-    * pack), wait on the prior GFX geometry sync so CDM overlaps the prior
-    * fragment job. Merge (prior_frag, cdm) into volcanic_wait_sync so later
-    * fragment jobs, transfers, and external waits keep both dependencies.
+    * pack), wait on the prior GFX geometry sync (or nothing when the caller
+    * already waited on it) so CDM overlaps the prior fragment job. Merge
+    * (prior_frag, cdm) into volcanic_wait_sync so later fragment jobs,
+    * transfers, and external waits keep both dependencies.
     */
    const bool overlap_frag =
       sub_cmd->is_gs_pre_compute &&
       !sub_cmd->geom_wait_frag &&
       !sub_cmd->writes_external_bo &&
       !sub_cmd->writes_imported_bo &&
-      queue->volcanic_geom_wait_sync != NULL &&
+      (queue->volcanic_geom_wait_sync != NULL || geom_wait_satisfied) &&
       queue->volcanic_wait_sync_is_frag_only &&
       queue->volcanic_wait_sync != NULL &&
       device->ws->ops->null_job_submit != NULL;
@@ -2221,6 +2223,14 @@ VkResult pvr_volcanic_submit_compute_sub_cmd(
    }
 
    return result;
+}
+
+VkResult pvr_volcanic_submit_compute_sub_cmd(
+   struct pvr_device *device,
+   struct pvr_queue *queue,
+   struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   return pvr_volcanic_submit_compute_sub_cmd_opts(device, queue, sub_cmd, false);
 }
 
 VkResult pvr_volcanic_run_internal_compute(
@@ -3587,14 +3597,42 @@ pvr_volcanic_encode_bgobjdepth(uint64_t isp_zlsctl, float depth)
 
 static bool
 pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(
+   const struct vk_queue_submit *submit,
+   uint32_t cb_idx,
    const struct pvr_volcanic_cmd_buffer *cmd_buffer,
    const struct pvr_volcanic_sub_cmd *sub_cmd)
 {
-   if (sub_cmd->has_xfb_writes || sub_cmd->link.next == &cmd_buffer->sub_cmds)
+   if (sub_cmd->has_xfb_writes)
       return false;
 
-   const struct pvr_volcanic_sub_cmd *next =
-      list_entry(sub_cmd->link.next, struct pvr_volcanic_sub_cmd, link);
+   const struct pvr_volcanic_sub_cmd *next = NULL;
+   if (sub_cmd->link.next != &cmd_buffer->sub_cmds) {
+      next = list_entry(sub_cmd->link.next, struct pvr_volcanic_sub_cmd, link);
+   } else if (submit) {
+      if (cmd_buffer->geom_wait_frag_pending)
+         return false;
+
+      for (uint32_t next_cb_idx = cb_idx + 1U;
+           next_cb_idx < submit->command_buffer_count;
+           next_cb_idx++) {
+         const struct pvr_volcanic_cmd_buffer *next_cb =
+            container_of(submit->command_buffers[next_cb_idx],
+                         struct pvr_volcanic_cmd_buffer,
+                         vk);
+         if (!list_is_empty(&next_cb->sub_cmds)) {
+            next = list_first_entry(&next_cb->sub_cmds,
+                                    struct pvr_volcanic_sub_cmd,
+                                    link);
+            break;
+         }
+         if (next_cb->geom_wait_frag_pending)
+            return false;
+      }
+   }
+
+   if (!next)
+      return false;
+
    return next->type == PVR_SUB_CMD_TYPE_COMPUTE &&
           next->is_gs_pre_compute &&
           !next->geom_wait_frag &&
@@ -5107,19 +5145,13 @@ pvr_volcanic_get_max_abs_timeout_ns(void)
    return (uint64_t)os_time_get_absolute_timeout(ms * 1000000ULL);
 }
 
-VkResult
-pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
+static VkResult
+pvr_volcanic_wait_sync_with_timeout(struct pvr_queue *queue,
+                                    struct vk_sync *wait_sync,
+                                    bool advance_seq,
+                                    uint64_t wait_seq)
 {
    struct pvr_device *device = queue->device;
-
-   VkResult flush_res = pvr_volcanic_queue_ensure_wait_sync(device, queue);
-   if (flush_res != VK_SUCCESS)
-      return flush_res;
-
-   simple_mtx_lock(&queue->volcanic_wait_sync_mtx);
-   struct vk_sync *wait_sync = queue->volcanic_wait_sync;
-   const uint64_t wait_seq = queue->volcanic_wait_sync_seq;
-   simple_mtx_unlock(&queue->volcanic_wait_sync_mtx);
    if (!wait_sync)
       return VK_SUCCESS;
 
@@ -5158,10 +5190,64 @@ pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
          break;
       }
    }
-   if (res == VK_SUCCESS)
+   if (res == VK_SUCCESS && advance_seq)
       pvr_volcanic_queue_advance_completed_seq(queue, wait_seq);
    PVR_DIAG_OP_END(diag_tok);
    return res;
+}
+
+VkResult
+pvr_volcanic_wait_queue_sync_complete(struct pvr_queue *queue)
+{
+   struct pvr_device *device = queue->device;
+
+   VkResult flush_res = pvr_volcanic_queue_ensure_wait_sync(device, queue);
+   if (flush_res != VK_SUCCESS)
+      return flush_res;
+
+   simple_mtx_lock(&queue->volcanic_wait_sync_mtx);
+   struct vk_sync *wait_sync = queue->volcanic_wait_sync;
+   const uint64_t wait_seq = queue->volcanic_wait_sync_seq;
+   simple_mtx_unlock(&queue->volcanic_wait_sync_mtx);
+   return pvr_volcanic_wait_sync_with_timeout(queue, wait_sync, true, wait_seq);
+}
+
+static VkResult
+pvr_volcanic_wait_geom_sync_complete(struct pvr_queue *queue)
+{
+   struct pvr_device *device = queue->device;
+   struct vk_sync *geom_sync = queue->volcanic_geom_wait_sync;
+   VkResult res =
+      pvr_volcanic_wait_sync_with_timeout(queue, geom_sync, false, 0ULL);
+   if (res == VK_SUCCESS && queue->volcanic_geom_wait_sync == geom_sync &&
+       geom_sync != NULL) {
+      pvr_volcanic_queue_release_sync(device, queue, geom_sync);
+      queue->volcanic_geom_wait_sync = NULL;
+   }
+   return res;
+}
+
+static bool
+pvr_volcanic_sub_cmd_only_needs_tess_cdm_wait(
+   const struct pvr_queue *queue,
+   const struct pvr_volcanic_sub_cmd *source)
+{
+   if (!queue->volcanic_geom_wait_sync ||
+       !queue->volcanic_wait_sync_is_frag_only ||
+       !queue->volcanic_wait_sync)
+      return false;
+
+   if (!source->gs_pre_compute_sub_cmd ||
+       source->geom_wait_frag ||
+       source->gs_pre_compute_sub_cmd->geom_wait_frag ||
+       source->has_xfb_writes ||
+       source->link.prev != &source->gs_pre_compute_sub_cmd->link ||
+       source->gs_pre_compute_sub_cmd->writes_external_bo ||
+       source->gs_pre_compute_sub_cmd->writes_imported_bo ||
+       pvr_csb_is_empty(&source->gs_pre_compute_sub_cmd->control_stream))
+      return false;
+
+   return pvr_volcanic_sub_cmd_only_needs_tess_cdm_draws(source);
 }
 
 #define PVR_VOLCANIC_MAX_WRITTEN_IMPORTED_BOS 64U
@@ -5214,6 +5300,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                              struct pvr_volcanic_cmd_buffer *recorded,
                                              struct pvr_volcanic_sub_cmd *source,
                                              bool wait_for_args,
+                                             bool request_geom_sync,
                                              uint32_t xfb_offsets[PVR_XFB_MAX_BUFFERS],
                                              struct pvr_volcanic_xfb_query_state *xfb_query,
                                              bool *ext_wait_pending_out,
@@ -5222,20 +5309,34 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                              bool *accepted_out)
 {
    struct pvr_device *device = queue->device;
+   bool cdm_only_wait = false;
    if (wait_for_args) {
+      cdm_only_wait =
+         pvr_volcanic_sub_cmd_only_needs_tess_cdm_wait(queue, source);
       PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
-      if (queue->volcanic_wait_sync)
+      if (cdm_only_wait) {
          PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_ARGS);
-      VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
-      if (result != VK_SUCCESS)
-         return result;
-      if (ext_wait_pending_out)
-         *ext_wait_pending_out = false;
-      if (imp_wait_pending_out)
-         *imp_wait_pending_out = false;
-      if (imp_sync_out)
-         pvr_volcanic_imp_sync_reset(imp_sync_out);
-      pvr_volcanic_clear_geom_wait_sync(device, queue);
+         VkResult result = pvr_volcanic_wait_geom_sync_complete(queue);
+         if (result != VK_SUCCESS)
+            return result;
+         /* Preserve volcanic_wait_sync, volcanic_wait_sync_is_frag_only,
+          * ext_wait_pending_out, imp_wait_pending_out, and imp_sync_out so
+          * Pass N stays chained behind Pass N-1's fragment work on the GPU.
+          */
+      } else {
+         if (queue->volcanic_wait_sync)
+            PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_ARGS);
+         VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
+         if (result != VK_SUCCESS)
+            return result;
+         if (ext_wait_pending_out)
+            *ext_wait_pending_out = false;
+         if (imp_wait_pending_out)
+            *imp_wait_pending_out = false;
+         if (imp_sync_out)
+            pvr_volcanic_imp_sync_reset(imp_sync_out);
+         pvr_volcanic_clear_geom_wait_sync(device, queue);
+      }
    }
    struct pvr_volcanic_deferred_bo_batch *recorded_batch = NULL;
    VkResult batch_res =
@@ -5290,8 +5391,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
          bool replay = false;
          if (result == VK_SUCCESS && sub->gs_pre_compute_sub_cmd) {
             assert(sub->gs_pre_compute_sub_cmd->cdm_terminated);
-            result = pvr_volcanic_submit_compute_sub_cmd(
-               device, queue, sub->gs_pre_compute_sub_cmd);
+            result = pvr_volcanic_submit_compute_sub_cmd_opts(
+               device, queue, sub->gs_pre_compute_sub_cmd, cdm_only_wait);
             if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
                *accepted_out = true;
                submitted = true;
@@ -5304,7 +5405,7 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                                           queue,
                                                           sub,
                                                           true,
-                                                          false,
+                                                          request_geom_sync,
                                                           false,
                                                           ext_wait_pending_out,
                                                           imp_wait_pending_out,
@@ -5972,10 +6073,16 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   goto out;
             }
             if (sub_cmd->indirect_draws.size) {
+               const bool request_geom_sync =
+                  pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(submit,
+                                                                     i,
+                                                                     cmd_buffer,
+                                                                     sub_cmd);
                result = pvr_volcanic_submit_indirect(queue,
                                                      cmd_buffer,
                                                      sub_cmd,
                                                      wait_for_args,
+                                                     request_geom_sync,
                                                      xfb_offsets,
                                                      &xfb_query,
                                                      &ext_wait_pending,
@@ -5992,7 +6099,9 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                        sub_cmd->depth_clear || sub_cmd->stencil_clear) {
                bool kicked = false;
                const bool request_geom_sync =
-                  pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(cmd_buffer,
+                  pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(submit,
+                                                                     i,
+                                                                     cmd_buffer,
                                                                      sub_cmd);
                const bool allow_elide_frag_signal =
                   pvr_volcanic_sub_cmd_can_elide_frag_signal(device,
