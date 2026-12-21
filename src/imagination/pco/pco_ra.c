@@ -325,7 +325,7 @@ static bool preproc_vecs(pco_func *func)
    /* Inserted copies have creation-order indices, not program order. Only
     * the vector rewrites require renumbering the SSA values as well.
     */
-   if (needs_reindex || (pressure && progress))
+   if (progress)
       pco_index(func->parent_shader, !needs_reindex);
 
    return progress;
