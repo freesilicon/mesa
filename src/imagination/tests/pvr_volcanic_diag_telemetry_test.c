@@ -86,6 +86,7 @@ track(struct pvr_kick_prof *prof, enum pvr_kick_kind kind, uint32_t deps,
       .submit_ns = submit_ns, .job_num = job, .draws = 7U, .dispatches = 3U,
       .width = 1920U, .height = 1080U, .samples = 1U, .kind = kind,
       .deps = deps, .flags = PVR_KICK_FLAG_BARRIER | PVR_KICK_FLAG_EXTERNAL,
+      .geom_hash = { 0xa1U, 0xa2U }, .frag_hash = { 0xf1U, 0xf2U },
    };
    const int fd = fake_fence_fd(status, end_ns);
    pvr_kick_prof_track(prof, &info, fd);
@@ -173,6 +174,16 @@ test_kick_prof_intervals(void)
    CHECK(prof->top[0].dur_ns == 40U * MS);
    CHECK(prof->top[0].rec.pass == 3U && prof->top[0].rec.submit_id == 1U);
    CHECK(prof->top[1].dur_ns == 10U * MS && prof->top[1].rec.pass == 1U);
+   CHECK(prof->top[0].wait_ns == 12U * MS && prof->top[1].wait_ns == 2U * MS);
+
+   /* 100..113 and 113..158, then 200..203 and 300..301. The 1 ms geometry kick
+    * and the 1 ms pre-pass overlap a fragment kick.
+    */
+   CHECK(prof->busy_ns == 62U * MS);
+   uint64_t total_ns = 0U;
+   for (uint32_t i = 0U; i < PVR_KICK_KIND_COUNT; i++)
+      total_ns += prof->stats[i].total_ns;
+   CHECK(total_ns - prof->busy_ns == 2U * MS);
 
    /* A failed kick and one without a usable time are never given a duration. */
    track(prof, PVR_KICK_COMP_MAIN, PVR_KICK_DEP_ALL, 8U, 400U * MS, -5, 401U * MS);
@@ -197,19 +208,61 @@ test_kick_prof_intervals(void)
    CHECK(fread(text, 1, sizeof(text) - 1U, log) > 0U);
    fclose(log);
    fputs(text, stdout);
-   CHECK(strstr(text, " kicks=9 untimed=2 pending=0\n"));
+   CHECK(strstr(text, " kicks=9 untimed=2 pending=0"
+                      " busy_ms=62.000 resets=0(untracked)\n"));
    CHECK(strstr(text, " comp.main n=3 total_ms=44.000 "));
    CHECK(strstr(text, " max_ms=40.000\n"));
    CHECK(strstr(text, " top1 comp.main ms=40.000 submit=1 pass=3 job=3"
-                      " rt=1920x1080x1 draws=7 disp=3 flags=bx\n"));
+                      " rt=1920x1080x1 draws=7 disp=3 flags=bx"
+                      " wait_ms=12.000 first=000000a1/000000f1"
+                      " last=000000a2/000000f2\n"));
    CHECK(strstr(text, " top5 ") && !strstr(text, " top6 "));
-   CHECK(!strstr(text, "wait"));
+   CHECK(!strstr(text, " wait n=") && !strstr(text, " wait ms="));
    CHECK(prof->top_count == 0U && prof->untimed == 0U);
    CHECK(prof->stats[PVR_KICK_COMP_MAIN].count == 0U);
-   CHECK(prof->submit_id == 2U);
+   CHECK(prof->submit_id == 2U && prof->busy_ns == 0U);
 
    pvr_kick_prof_destroy(prof);
    CHECK(count_open_fds() == fds_before);
+}
+
+/* The firmware reports resets through memory, not through the fence. */
+static void
+test_kick_prof_resets(void)
+{
+   uint32_t status[PVR_KICK_RESET_STATUS_DWORDS] = { 0U };
+   struct pvr_kick_prof *prof = pvr_kick_prof_create();
+   CHECK(prof != NULL);
+   pvr_kick_prof_set_reset_status(prof, status);
+   pvr_kick_prof_begin_submit(prof);
+
+   track(prof, PVR_KICK_GEOM, PVR_KICK_DEP(GEOM), 0U, 100U * MS, 1, 101U * MS);
+   pvr_kick_prof_drain(prof);
+   CHECK(prof->resets == 0U && !pvr_kick_prof_was_reset(prof, 0U));
+
+   track(prof, PVR_KICK_GEOM, PVR_KICK_DEP(GEOM), 21U, 101U * MS, 1, 155U * MS);
+   status[1] = 21U;
+   status[0] = 1U;
+   pvr_kick_prof_drain(prof);
+   CHECK(status[0] == 0U);
+   CHECK(prof->resets == 1U && pvr_kick_prof_was_reset(prof, 21U));
+   CHECK(!pvr_kick_prof_was_reset(prof, 0U));
+   CHECK(prof->top[0].rec.info.job_num == 21U);
+   CHECK(prof->top[0].rec.info.flags & PVR_KICK_FLAG_RESET);
+   CHECK(!(prof->top[1].rec.info.flags & PVR_KICK_FLAG_RESET));
+
+   /* Only the latest jobs are remembered, and the count is per window. */
+   for (uint32_t i = 0U; i < PVR_KICK_PROF_RESETS; i++) {
+      status[1] = 30U + i;
+      status[0] = 3U;
+      pvr_kick_prof_begin_submit(prof);
+   }
+   CHECK(prof->resets == 1U + PVR_KICK_PROF_RESETS);
+   CHECK(!pvr_kick_prof_was_reset(prof, 21U));
+   CHECK(pvr_kick_prof_was_reset(prof, 30U));
+   pvr_kick_prof_emit(prof, prof->window_start_ns + MS);
+   CHECK(prof->resets == 0U && pvr_kick_prof_was_reset(prof, 30U));
+   pvr_kick_prof_destroy(prof);
 }
 
 static void
@@ -1000,6 +1053,7 @@ main(void)
    test_kick_prof_disabled();
    test_kick_prof_histogram();
    test_kick_prof_intervals();
+   test_kick_prof_resets();
    test_kick_prof_bounds();
    close(g_null_fd);
 

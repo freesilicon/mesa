@@ -207,6 +207,11 @@ struct pvr_winsys_render_ctx_create_info {
    enum pvr_winsys_ctx_priority priority;
    pvr_dev_addr_t vdm_callstack_addr;
 
+   /* Optional, or 0. Where the firmware reports resets of this context, as a
+    * reason dword followed by the job number.
+    */
+   uint64_t reset_status_addr;
+
    union {
       struct pvr_rogue_winsys_render_ctx_static_state {
          uint64_t vdm_ctx_state_base_addr;

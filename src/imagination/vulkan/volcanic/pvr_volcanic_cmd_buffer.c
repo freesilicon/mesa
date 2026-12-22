@@ -12959,6 +12959,13 @@ upload_vbo:
          sub_cmd->last_ppp_fs_tex_pds_data = fs_tex_pds_data_off.addr;
       }
 
+      if (unlikely(pipe && pipe->graphics.prof_geom_hash != 0U)) {
+         for (uint32_t i = sub_cmd->draw_count ? 1U : 0U; i < 2U; i++) {
+            sub_cmd->prof_geom_hash[i] = pipe->graphics.prof_geom_hash;
+            sub_cmd->prof_frag_hash[i] = pipe->graphics.prof_frag_hash;
+         }
+         sub_cmd->prof_tess |= pipe->graphics.is_tess;
+      }
       sub_cmd->draw_count++;
       if (sub_cmd->check_geom_hazard &&
           pvr_volcanic_pipeline_pre_rast_has_mem_access(pipe))

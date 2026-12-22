@@ -216,6 +216,8 @@ enum pvr_kick_flag {
    PVR_KICK_FLAG_LOAD = 1U << 2, /* l */
    PVR_KICK_FLAG_MEM_WRITE = 1U << 3, /* m */
    PVR_KICK_FLAG_EXTERNAL = 1U << 4, /* x */
+   PVR_KICK_FLAG_TESS = 1U << 5, /* t */
+   PVR_KICK_FLAG_RESET = 1U << 6, /* r: set by the profiler */
 };
 
 struct pvr_kick_info {
@@ -229,7 +231,15 @@ struct pvr_kick_info {
    enum pvr_kick_kind kind;
    uint32_t deps; /* PVR_KICK_DEP() mask of engines this kick waited on. */
    uint32_t flags; /* enum pvr_kick_flag */
+   /* SPIR-V hashes, as in FreePVRStats, for the first and last draw: the last
+    * pre-rasterization stage and the fragment shader. 0 is none or unknown.
+    */
+   uint32_t geom_hash[2];
+   uint32_t frag_hash[2];
 };
+
+/* Firmware layout: struct rogue_context_reset_reason_data. */
+#define PVR_KICK_RESET_STATUS_DWORDS 2U
 
 struct pvr_kick_prof;
 
@@ -307,6 +317,10 @@ void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch);
 struct pvr_kick_prof *pvr_kick_prof_create(void);
 /* Logs what is left and closes every tracked fd. */
 void pvr_kick_prof_destroy(struct pvr_kick_prof *prof);
+/* status is PVR_KICK_RESET_STATUS_DWORDS zeroed dwords that the firmware
+ * writes when it resets the render context. Must outlive prof.
+ */
+void pvr_kick_prof_set_reset_status(struct pvr_kick_prof *prof, void *status);
 void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof);
 /* Takes ownership of sync_fd. Pass -1 if the kick has no fence to time. */
 void pvr_kick_prof_track(struct pvr_kick_prof *prof,
@@ -559,6 +573,13 @@ static inline struct pvr_kick_prof *pvr_kick_prof_create(void)
 static inline void pvr_kick_prof_destroy(struct pvr_kick_prof *prof)
 {
    (void)prof;
+}
+
+static inline void pvr_kick_prof_set_reset_status(struct pvr_kick_prof *prof,
+                                                  void *status)
+{
+   (void)prof;
+   (void)status;
 }
 
 static inline void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof)
