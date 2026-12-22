@@ -3252,8 +3252,11 @@ static void pvr_volcanic_dispatch_internal_compute(
    VkCommandBuffer cb_h = pvr_volcanic_cmd_buffer_to_handle(cmd_buffer);
    struct pvr_volcanic_sub_cmd *sub =
       pvr_volcanic_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);
-   if (sub && sub->dispatch_count > 0U)
-      pvr_volcanic_emit_cdm_fence(cmd_buffer, sub);
+   if (sub) {
+      if (sub->dispatch_count > 0U)
+         pvr_volcanic_emit_cdm_fence(cmd_buffer, sub);
+      sub->has_transfer_dispatch = true;
+   }
 
    PVR_PER_ARCH(CmdBindPipeline)(cb_h, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_h);
    const VkPushConstantsInfoKHR pci = {

@@ -9504,6 +9504,24 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
    p_vkFreeMemory(device, col_img.memory, NULL);
 }
 
+/* Checks what a barrier after a dispatch which only uses buffers did to the
+ * job, and prepares it for the next barrier.
+ */
+static void check_copy_release(const struct pvr_volcanic_cmd_buffer *rec,
+                               bool copy_visible)
+{
+   struct pvr_volcanic_sub_cmd *sub = rec->current_sub_cmd;
+
+   /* Not every debug fence mode flushes, so these keep ending the job. */
+   if (copy_visible && rec->device->volcanic.cdm_fence_mode !=
+                          PVR_VOLCANIC_CDM_FENCE_LEGACY) {
+      assert(!sub);
+      return;
+   }
+   assert(sub && sub->copy_release_pending == copy_visible);
+   sub->copy_release_pending = false;
+}
+
 static int run_shim_test_cache(enum fence_mode mode,
                                bool keep_fence,
                                bool test_wgid,
@@ -12883,8 +12901,9 @@ static int run_shim_test_cache(enum fence_mode mode,
    res = p_vkEndCommandBuffer(cmd);
    assert(res == VK_SUCCESS);
 
-   /* CSF5 compute image visibility. Check the recorded job boundary for
-    * both image and global dependencies through both barrier entrypoints.
+   /* CSF5 compute visibility to copies. These dispatches only use a buffer,
+    * so with the default fence the job stays open until a copy follows. Check
+    * this for image and global dependencies through both barrier entrypoints.
     */
    {
       LOAD_DEV(vkCmdPipelineBarrier2);
@@ -12945,13 +12964,13 @@ static int run_shim_test_cache(enum fence_mode mode,
                .memoryBarrierCount = !image, .pMemoryBarriers = &m,
                .imageMemoryBarrierCount = image, .pImageMemoryBarriers = &im,
             };
-            const bool expect_split =
+            const bool copy_visible =
                cases[i].split && cases[i].dst == all &&
                (cases[i].dst_access & VK_ACCESS_MEMORY_READ_BIT);
             p_vkCmdDispatch(probe, 1, 1, 1);
             assert(rec->current_sub_cmd);
             p_vkCmdPipelineBarrier2(probe, &dep);
-            assert((rec->current_sub_cmd == NULL) == expect_split);
+            check_copy_release(rec, copy_visible);
 
             if ((m.srcAccessMask | m.dstAccessMask) > UINT32_MAX)
                continue;
@@ -12971,7 +12990,7 @@ static int run_shim_test_cache(enum fence_mode mode,
             assert(rec->current_sub_cmd);
             p_vkCmdPipelineBarrier(probe, cases[i].src, cases[i].dst, 0,
                                    !image, &legacy, 0, NULL, image, &legacy_im);
-            assert((rec->current_sub_cmd == NULL) == expect_split);
+            check_copy_release(rec, copy_visible);
          }
       }
       assert(p_vkEndCommandBuffer(probe) == VK_SUCCESS);

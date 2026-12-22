@@ -4,14 +4,22 @@
  * SPDX-License-Identifier: MIT
  *
  * A storage buffer update whose result depends on every previous dispatch.
+ * SOURCE is an optional resource that is read through the texture unit.
  */
 #version 460
+#extension GL_EXT_samplerless_texture_functions : enable
 
 layout(local_size_x = 32) in;
 layout(set = 0, binding = 0) buffer Data { uint v[]; };
+#ifdef SOURCE
+layout(set = 0, binding = 1) uniform SOURCE src;
+#endif
 layout(push_constant) uniform Push { uint add; };
 
 void main()
 {
    v[gl_GlobalInvocationID.x] = v[gl_GlobalInvocationID.x] * 3 + add;
+#ifdef SOURCE
+   v[gl_GlobalInvocationID.x] += FETCH;
+#endif
 }
