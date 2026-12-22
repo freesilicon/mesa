@@ -315,6 +315,8 @@ struct pvr_volcanic_pipeline {
          bool fs_writes_memory;
          bool vs_writes_memory;
          bool vs_reads_global_mem;
+         /* The vertex shader uses descriptors other than uniform buffers. */
+         bool vs_uses_non_ubo_desc;
          uint8_t fs_color_write_mask;
 
          /* Per-set FS shared-register descriptor ranges (from
@@ -1058,6 +1060,10 @@ struct pvr_volcanic_sub_cmd {
    uint32_t num_shared_regs;
    bool uses_barrier;
    bool copy_to_copy_barrier;
+   /* A barrier made shader writes visible to copies. Only a dispatch that
+    * uses nothing but buffers may still join the job.
+    */
+   bool copy_release_pending;
    bool uses_global_shmem;
    bool simultaneous_use;
    size_t global_shmem_size;
@@ -1065,6 +1071,8 @@ struct pvr_volcanic_sub_cmd {
    bool last_was_fence;
    bool barrier_pending;
    bool has_compute_dispatch;
+   bool has_transfer_dispatch;
+   bool uses_texels;
    bool copied_to_storage_image;
    /* Debug modes of the GPU 3D copy: wait for the queue on the CPU. */
    bool wait_idle_before;

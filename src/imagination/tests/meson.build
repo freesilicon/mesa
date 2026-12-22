@@ -520,16 +520,32 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     suite : ['imagination', 'drm-shim'],
   )
 
-  pvr_volcanic_cdm_coalesce_spv = custom_target(
-    'pvr_volcanic_cdm_coalesce_spv.h',
-    input : files('pvr_volcanic_cdm_coalesce.comp'),
-    output : 'pvr_volcanic_cdm_coalesce_spv.h',
-    command : [
-      prog_glslang, '-V', '--target-env', 'vulkan1.3', '-x',
-      '--vn', 'pvr_volcanic_cdm_coalesce_spv',
-      glslang_quiet, '-o', '@OUTPUT@', '@INPUT@',
+  pvr_volcanic_cdm_coalesce_spv = []
+  foreach name, defines : {
+    'pvr_volcanic_cdm_coalesce_spv' : [],
+    'pvr_volcanic_cdm_coalesce_texel_buffer_spv' : [
+      '-DSOURCE=utextureBuffer',
+      '-DFETCH=texelFetch(src, int(gl_GlobalInvocationID.x)).x',
     ],
-  )
+    'pvr_volcanic_cdm_coalesce_sampled_image_spv' : [
+      '-DSOURCE=utexture2D',
+      '-DFETCH=texelFetch(src, ivec2(gl_LocalInvocationID.x), 0).x',
+    ],
+    'pvr_volcanic_cdm_coalesce_storage_image_spv' : [
+      '-DSOURCE=layout(r32ui) readonly uimage2D',
+      '-DFETCH=imageLoad(src, ivec2(gl_LocalInvocationID.x)).x',
+    ],
+  }
+    pvr_volcanic_cdm_coalesce_spv += custom_target(
+      name + '.h',
+      input : files('pvr_volcanic_cdm_coalesce.comp'),
+      output : name + '.h',
+      command : [
+        prog_glslang, '-V', '--target-env', 'vulkan1.3', '-x', '--vn', name,
+        defines, glslang_quiet, '-o', '@OUTPUT@', '@INPUT@',
+      ],
+    )
+  endforeach
 
   pvr_volcanic_cdm_coalesce_test = executable(
     'pvr_volcanic_cdm_coalesce_test',
