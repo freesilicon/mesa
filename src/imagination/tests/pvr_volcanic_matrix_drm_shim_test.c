@@ -528,6 +528,9 @@ static struct {
    bool inject_tess_overflow_resubmit;
    uint32_t last_isp_bgobjdepth;
    uint64_t last_isp_zlsctl;
+   uint32_t last_pr_isp_bgobjdepth;
+   uint64_t last_pr_isp_zlsctl;
+   uint32_t last_pr_isp_bgobjvals;
    uint64_t last_oclqry_base;
    bool last_get_vis_results;
    uint32_t last_isp_bgobjvals;
@@ -701,6 +704,11 @@ static VkResult spy_render_submit(const struct pvr_winsys_render_ctx *ctx,
                              &g_spy.last_isp_zlsctl,
                              &g_spy.last_isp_bgobjdepth,
                              &g_spy.last_isp_bgobjvals);
+      decode_kmd_frag_fields(dev_info,
+                             submit_info->fragment_pr.fw_stream,
+                             &g_spy.last_pr_isp_zlsctl,
+                             &g_spy.last_pr_isp_bgobjdepth,
+                             &g_spy.last_pr_isp_bgobjvals);
    }
    return g_spy.orig_ops.render_submit(ctx, submit_info, dev_info,
                                        signal_sync_geom, signal_sync_frag);
@@ -1431,19 +1439,27 @@ static void test_64_bgobjdepth_and_clear_attachments(
       float clear_depth;
       bool expect_zls_nonzero;
       uint32_t expected_bgobjdepth;
+      bool expect_pr_zls_nonzero;
+      uint32_t expected_pr_bgobjdepth;
    } z_cases[] = {
       /* 1. D24S8 CLEAR + STORE: ZLS active -> normalized 24-bit bgobjdepth. */
       { VK_FORMAT_D24_UNORM_S8_UINT, VK_ATTACHMENT_LOAD_OP_CLEAR,
-        VK_ATTACHMENT_STORE_OP_STORE, false, 0.5f, true, 8388608U },
+        VK_ATTACHMENT_STORE_OP_STORE, false, 0.5f, true, 8388608U, true, 8388608U },
       /* 2. D24S8 LOAD + STORE with color-only draw: ZLS elided -> fui(1.0f). */
       { VK_FORMAT_D24_UNORM_S8_UINT, VK_ATTACHMENT_LOAD_OP_LOAD,
-        VK_ATTACHMENT_STORE_OP_STORE, true, 1.0f, false, 0x3f800000U },
+        VK_ATTACHMENT_STORE_OP_STORE, true, 1.0f, false, 0x3f800000U, false, 0x3f800000U },
       /* 3. D16_UNORM CLEAR + STORE: ZLS active -> normalized 16-bit bgobjdepth. */
       { VK_FORMAT_D16_UNORM, VK_ATTACHMENT_LOAD_OP_CLEAR,
-        VK_ATTACHMENT_STORE_OP_STORE, false, 0.5f, true, 32768U },
+        VK_ATTACHMENT_STORE_OP_STORE, false, 0.5f, true, 32768U, true, 32768U },
       /* 4. D32_SFLOAT CLEAR + STORE: ZLS active -> fui(0.25f) = 0x3e800000. */
       { VK_FORMAT_D32_SFLOAT, VK_ATTACHMENT_LOAD_OP_CLEAR,
-        VK_ATTACHMENT_STORE_OP_STORE, false, 0.25f, true, 0x3e800000U },
+        VK_ATTACHMENT_STORE_OP_STORE, false, 0.25f, true, 0x3e800000U, true, 0x3e800000U },
+      /* 5. D24S8 CLEAR + DONT_CARE: final ZLS=0, PR ZLS active -> 24-bit 1.0f. */
+      { VK_FORMAT_D24_UNORM_S8_UINT, VK_ATTACHMENT_LOAD_OP_CLEAR,
+        VK_ATTACHMENT_STORE_OP_DONT_CARE, false, 1.0f, false, 0x3f800000U, true, 0x00ffffffU },
+      /* 6. D16_UNORM CLEAR + DONT_CARE: final ZLS=0, PR ZLS active -> 16-bit 1.0f. */
+      { VK_FORMAT_D16_UNORM, VK_ATTACHMENT_LOAD_OP_CLEAR,
+        VK_ATTACHMENT_STORE_OP_DONT_CARE, false, 1.0f, false, 0x3f800000U, true, 0x0000ffffU },
    };
 
    g_spy.capture_render = true;
@@ -1609,6 +1625,8 @@ static void test_64_bgobjdepth_and_clear_attachments(
 
       g_spy.last_isp_zlsctl = 0xdeadbeefULL;
       g_spy.last_isp_bgobjdepth = 0xdeadbeefU;
+      g_spy.last_pr_isp_zlsctl = 0xdeadbeefULL;
+      g_spy.last_pr_isp_bgobjdepth = 0xdeadbeefU;
       assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
          .commandBufferCount = 1U,
@@ -1618,6 +1636,10 @@ static void test_64_bgobjdepth_and_clear_attachments(
 
       assert((g_spy.last_isp_zlsctl != 0ULL) == z_cases[zi].expect_zls_nonzero);
       assert(g_spy.last_isp_bgobjdepth == z_cases[zi].expected_bgobjdepth);
+      if (z_cases[zi].expect_pr_zls_nonzero) {
+         assert(g_spy.last_pr_isp_zlsctl != 0ULL);
+         assert(g_spy.last_pr_isp_bgobjdepth == z_cases[zi].expected_pr_bgobjdepth);
+      }
 
       assert(!g_spy.last_get_vis_results && !g_spy.last_oclqry_base);
       if (zi == 0)
