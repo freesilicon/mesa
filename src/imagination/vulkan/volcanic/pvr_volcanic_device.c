@@ -959,6 +959,29 @@ static enum pvr_volcanic_cdm_fence_mode pvr_volcanic_get_cdm_fence_mode(void)
    return PVR_VOLCANIC_CDM_FENCE_LEGACY;
 }
 
+/* PVR_VOLCANIC_GPU_3D_B2I selects how buffers are copied to twiddled 3D images:
+ *    unset, 0: on the CPU, once the queue is idle
+ *    1:        with a compute shader
+ *    pace:     like 1, but the CPU waits for the queue before each copy
+ *    sync:     like 1, but the CPU waits for the queue after each copy
+ * The last two are for debugging. If "sync" fixes a problem and "pace" does
+ * not, work after the copy is missing a dependency on it. If "pace" fixes it
+ * too, the problem depends on the CPU throttling the queue.
+ */
+static enum pvr_volcanic_gpu_3d_b2i pvr_volcanic_get_gpu_3d_b2i(void)
+{
+   const char *env = getenv("PVR_VOLCANIC_GPU_3D_B2I");
+   if (!env)
+      return PVR_VOLCANIC_GPU_3D_B2I_OFF;
+   if (strcmp(env, "1") == 0)
+      return PVR_VOLCANIC_GPU_3D_B2I_ON;
+   if (strcmp(env, "pace") == 0)
+      return PVR_VOLCANIC_GPU_3D_B2I_PACE;
+   if (strcmp(env, "sync") == 0)
+      return PVR_VOLCANIC_GPU_3D_B2I_SYNC;
+   return PVR_VOLCANIC_GPU_3D_B2I_OFF;
+}
+
 static void pvr_volcanic_finish_pipeline_cache(struct pvr_device *device)
 {
    struct pvr_volcanic_pipeline_cache *mem = &device->volcanic.mem_cache;
@@ -1068,6 +1091,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    const char *cpu_xfer_env = getenv("PVR_VOLCANIC_CPU_TRANSFER");
    device->volcanic.cpu_transfer =
       cpu_xfer_env && strcmp(cpu_xfer_env, "1") == 0;
+   device->volcanic.gpu_3d_b2i = pvr_volcanic_get_gpu_3d_b2i();
    const char *load_clip_env = getenv("PVR_VOLCANIC_LOAD_TILE_CLIP");
    device->volcanic.load_tile_clip =
       load_clip_env && strcmp(load_clip_env, "1") == 0;

@@ -6606,6 +6606,23 @@ pvr_volcanic_submit_speculative_tess(struct pvr_queue *queue,
    return VK_SUCCESS;
 }
 
+static VkResult
+wait_idle_for_3d_copy(struct pvr_queue *queue,
+                      bool *ext_wait_pending,
+                      bool *imp_wait_pending,
+                      struct pvr_volcanic_imp_sync_set *imp_sync)
+{
+   PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_TRANSFER);
+   VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *ext_wait_pending = false;
+   *imp_wait_pending = false;
+   pvr_volcanic_imp_sync_reset(imp_sync);
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                  struct vk_queue_submit *submit)
 {
@@ -6738,6 +6755,12 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
              * recorded tessellation CB needs no host queue drain or CPU memcpy.
              */
             const bool non_empty = !pvr_csb_is_empty(&sub_cmd->control_stream);
+            if (unlikely(sub_cmd->wait_idle_before)) {
+               result = wait_idle_for_3d_copy(queue, &ext_wait_pending,
+                                              &imp_wait_pending, &imp_sync);
+               if (result != VK_SUCCESS)
+                  goto out;
+            }
             result = pvr_volcanic_submit_compute_sub_cmd(device, queue, sub_cmd);
             if (result == VK_SUCCESS) {
                if (non_empty) {
@@ -6757,6 +6780,12 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                      imp_wait_pending = true;
                      pvr_volcanic_imp_sync_collect(&imp_sync, sub_cmd);
                   }
+               }
+               if (unlikely(sub_cmd->wait_idle_after)) {
+                  result = wait_idle_for_3d_copy(queue, &ext_wait_pending,
+                                                 &imp_wait_pending, &imp_sync);
+                  if (result != VK_SUCCESS)
+                     goto out;
                }
                if (sub_cmd->query_ops.size) {
                   result = pvr_volcanic_execute_query_ops(device,

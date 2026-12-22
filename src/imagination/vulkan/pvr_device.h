@@ -57,6 +57,13 @@ enum pvr_volcanic_cdm_fence_mode {
    PVR_VOLCANIC_CDM_FENCE_TIER3_PDS,
 };
 
+enum pvr_volcanic_gpu_3d_b2i {
+   PVR_VOLCANIC_GPU_3D_B2I_OFF,
+   PVR_VOLCANIC_GPU_3D_B2I_ON,
+   PVR_VOLCANIC_GPU_3D_B2I_PACE,
+   PVR_VOLCANIC_GPU_3D_B2I_SYNC,
+};
+
 struct pvr_compute_query_shader {
    struct pvr_suballoc_bo *usc_bo;
 
@@ -155,6 +162,7 @@ struct pvr_device {
       bool single_doutd;
       bool force_linear_morton;
       bool cpu_transfer;
+      enum pvr_volcanic_gpu_3d_b2i gpu_3d_b2i;
       bool cache_env_opts;
       bool recycle_csb_bos;
       bool elide_unused_geom_sync;

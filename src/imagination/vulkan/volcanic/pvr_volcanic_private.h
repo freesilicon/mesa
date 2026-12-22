@@ -1064,6 +1064,9 @@ struct pvr_volcanic_sub_cmd {
    bool barrier_pending;
    bool has_compute_dispatch;
    bool copied_to_storage_image;
+   /* Debug modes of the GPU 3D copy: wait for the queue on the CPU. */
+   bool wait_idle_before;
+   bool wait_idle_after;
    bool has_storage_image_write;
    bool written_images_overflow;
    uint8_t written_image_count;
