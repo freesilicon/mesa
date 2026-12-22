@@ -865,7 +865,7 @@ VkResult pvr_srv_winsys_render_ctx_create(
          frag_ctx_data,
          0U,
          RGX_CONTEXT_FLAG_DISABLESLR,
-         0ULL,
+         create_info->reset_status_addr,
          UINT_MAX,
          UINT_MAX,
          &srv_ctx->handle);

@@ -263,6 +263,7 @@ pvr_volcanic_build_csw_sr_store_usc(uint64_t slot_va,
 VkResult pvr_volcanic_render_ctx_create(
    struct pvr_device *device,
    enum pvr_winsys_ctx_priority priority,
+   bool track_resets,
    struct pvr_volcanic_render_ctx **ctx_out)
 {
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
@@ -380,6 +381,21 @@ VkResult pvr_volcanic_render_ctx_create(
    if (result != VK_SUCCESS)
       goto err_free_csw_noop_pds;
    memset(ctx->sr_state_bo->bo->map, 0, (size_t)sr_slot_size * 2U);
+
+   if (track_resets) {
+      result = pvr_bo_alloc(device,
+                            device->heaps.general_heap,
+                            device->ws->page_size,
+                            cache_line_size,
+                            PVR_BO_ALLOC_FLAG_CPU_MAPPED |
+                               PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
+                            &ctx->reset_status_bo);
+      if (result != VK_SUCCESS)
+         goto err_free_sr_state;
+      memset(ctx->reset_status_bo->bo->map, 0, device->ws->page_size);
+      create_info.reset_status_addr =
+         ctx->reset_status_bo->vma->dev_addr.addr;
+   }
 
    create_info.vdm_callstack_addr = ctx->vdm_callstack_bo->vma->dev_addr;
    create_info.static_state.volcanic.vdm_ctx_state_base_addr =
@@ -509,6 +525,9 @@ err_free_sr_csw:
       if (ctx->csw_store_usc_bo[i])
          pvr_bo_suballoc_free(ctx->csw_store_usc_bo[i]);
    }
+   if (ctx->reset_status_bo)
+      pvr_bo_free(device, ctx->reset_status_bo);
+err_free_sr_state:
    pvr_bo_free(device, ctx->sr_state_bo);
 err_free_csw_noop_pds:
    pvr_bo_suballoc_free(ctx->csw_noop_pds.pvr_bo);
@@ -560,6 +579,12 @@ void pvr_volcanic_render_ctx_destroy(struct pvr_volcanic_render_ctx *ctx)
          ctx->device, &ctx->csw_store_pds[i].pvr_bo, unquiesced);
       pvr_volcanic_free_suballoc_maybe_unquiesced(
          ctx->device, &ctx->csw_store_usc_bo[i], unquiesced);
+   }
+   if (ctx->reset_status_bo) {
+      if (unquiesced)
+         pvr_bo_free_unquiesced_host(ctx->device, ctx->reset_status_bo);
+      else
+         pvr_bo_free(ctx->device, ctx->reset_status_bo);
    }
    if (ctx->sr_state_bo) {
       if (unquiesced)
@@ -4372,8 +4397,11 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                 ? PVR_KICK_FLAG_LOAD
                 : 0U) |
             (sub_cmd->has_mem_write ? PVR_KICK_FLAG_MEM_WRITE : 0U) |
-            (sub_cmd->writes_external_bo ? PVR_KICK_FLAG_EXTERNAL : 0U),
+            (sub_cmd->writes_external_bo ? PVR_KICK_FLAG_EXTERNAL : 0U) |
+            (sub_cmd->prof_tess ? PVR_KICK_FLAG_TESS : 0U),
       };
+      memcpy(info.geom_hash, sub_cmd->prof_geom_hash, sizeof(info.geom_hash));
+      memcpy(info.frag_hash, sub_cmd->prof_frag_hash, sizeof(info.frag_hash));
       pvr_volcanic_prof_track_kick(device, prof, &info, signal_sync_geom);
       info.kind = has_draws ? PVR_KICK_FRAG_DRAW : PVR_KICK_FRAG_CLEAR;
       info.deps = elide_in_frag_wait ? PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(FRAG)
@@ -7254,20 +7282,29 @@ static VkResult pvr_volcanic_queue_init(
    if (result != VK_SUCCESS)
       goto err_transfer_ctx_destroy;
 
-   result = pvr_volcanic_render_ctx_create(device, ws_priority, &gfx_ctx);
+   queue->kick_prof = pvr_kick_prof_create();
+   result = pvr_volcanic_render_ctx_create(device,
+                                           ws_priority,
+                                           queue->kick_prof != NULL,
+                                           &gfx_ctx);
    if (result != VK_SUCCESS)
-      goto err_compute_ctx_destroy;
+      goto err_kick_prof_destroy;
+   if (gfx_ctx->reset_status_bo) {
+      pvr_kick_prof_set_reset_status(queue->kick_prof,
+                                     gfx_ctx->reset_status_bo->bo->map);
+   }
 
    queue->device = device;
    queue->transfer_ctx = (struct pvr_transfer_ctx *)transfer_ctx;
    queue->compute_ctx = (struct pvr_compute_ctx *)compute_ctx;
    queue->gfx_ctx = (struct pvr_render_ctx *)gfx_ctx;
-   queue->kick_prof = pvr_kick_prof_create();
    queue->vk.driver_submit = pvr_volcanic_driver_queue_submit;
 
    return VK_SUCCESS;
 
-err_compute_ctx_destroy:
+err_kick_prof_destroy:
+   pvr_kick_prof_destroy(queue->kick_prof);
+   queue->kick_prof = NULL;
    pvr_volcanic_compute_ctx_destroy(compute_ctx);
 err_transfer_ctx_destroy:
    pvr_volcanic_transfer_ctx_destroy(transfer_ctx);
