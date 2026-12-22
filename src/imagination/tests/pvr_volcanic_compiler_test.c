@@ -11097,6 +11097,110 @@ static void test_volcanic_register_spill(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+/* Returns the most values which can stay live across a workgroup barrier without
+ * spilling, and checks that the final number of temps stays within the limit.
+ */
+static unsigned max_unspilled_barrier_values(pco_ctx *ctx,
+                                             unsigned wg_size,
+                                             bool scratch_memory,
+                                             unsigned max_temps)
+{
+   unsigned most = 0U;
+
+   for (unsigned count = 4U; count <= 116U; count++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_barrier_temps");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = wg_size;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *off = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 2);
+      nir_def *lo = nir_imm_int(&b, 0x10000);
+      nir_def *hi = nir_imm_int(&b, 0);
+      nir_def *vals[116];
+      for (unsigned i = 0U; i < count; i++) {
+         nir_def *addr = nir_uadd64_32(&b, lo, hi, nir_iadd_imm(&b, off, i * 4096));
+         vals[i] = nir_load_global_2x32(&b, 1, 32, addr, .align_mul = 4);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_global);
+      nir_def *sum = vals[count - 1U];
+      for (unsigned i = count - 1U; i > 0U; i--)
+         sum = nir_iadd(&b, sum, vals[i - 1U]);
+      if (scratch_memory) {
+         b.shader->scratch_size = 16;
+         nir_store_scratch(&b, sum, nir_imm_int(&b, 0), .align_mul = 4);
+         sum = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      }
+      nir_store_global_2x32(&b, sum, nir_uadd64_32(&b, lo, hi, off),
+                            .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+      pco_data lowered = data;
+      init_compute_pco_data(&data, b.shader);
+      data.volcanic = lowered.volcanic;
+      data.cs.workgroup_size[0] = wg_size;
+      data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+      data.common.spill_info = (pco_range){ .start = 16U, .count = 3U };
+      data.common.scratch = b.shader->scratch_size;
+      data.common.scratch_info = (pco_range){ .start = 20U, .count = 3U };
+      data.common.shareds = MAX2(data.common.shareds, 24U);
+
+      pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "barrier_temps encode OK");
+      const pco_common_data *compiled = &pco_shader_data(shader)->common;
+      test_check(compiled->uses.barriers == (wg_size > 128U), "barrier_temps barrier");
+      test_check(compiled->temps <= max_temps, "barrier_temps within the limit");
+      const bool spilled = compiled->spilled_temps > 0U;
+      ralloc_free(b.shader);
+      if (spilled)
+         break;
+      most = count;
+   }
+
+   return most;
+}
+
+/* Workgroups with two slots may use 4 more temps on CSF5 if that avoids
+ * spilling. The number of temps of all slots together must not grow past what
+ * was possible before, as this can stop the workgroups from making progress.
+ */
+static void test_volcanic_barrier_temps(pco_ctx *csf5_ctx, pco_ctx *csf4_ctx)
+{
+   const unsigned csf5 = max_unspilled_barrier_values(csf5_ctx, 256U, false, 110U);
+   const unsigned csf4 = max_unspilled_barrier_values(csf4_ctx, 256U, false, 106U);
+   test_check(csf4 > 0U && csf5 == csf4 + 4U,
+              "barrier_temps two slots keep 4 more values on CSF5 only");
+   test_check(max_unspilled_barrier_values(csf5_ctx, 129U, false, 110U) == csf5,
+              "barrier_temps partly filled second slot");
+
+   /* The scratch address may need the encoder's larger block of temps, so the
+    * limit stays the same.
+    */
+   test_check(max_unspilled_barrier_values(csf5_ctx, 256U, true, 114U) ==
+                 max_unspilled_barrier_values(csf4_ctx, 256U, true, 114U),
+              "barrier_temps scratch memory");
+
+   /* 3, 4 and 8 slots. */
+   static const unsigned sizes[] = { 384U, 512U, 1024U };
+   for (unsigned i = 0U; i < ARRAY_SIZE(sizes); i++) {
+      const unsigned max_temps = 224U / DIV_ROUND_UP(sizes[i], 128U);
+      test_check(max_unspilled_barrier_values(csf5_ctx, sizes[i], false, max_temps) ==
+                    max_unspilled_barrier_values(csf4_ctx, sizes[i], false, max_temps),
+                 "barrier_temps more than two slots");
+   }
+}
+
 static void test_volcanic_register_spill_multi_src_and_vec(pco_ctx *ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -17380,6 +17484,14 @@ int main(void)
    test_volcanic_csf4_global_shmem_slot_sr(volcanic_ctx, &runtime_info);
    test_volcanic_register_spill(volcanic_ctx);
    test_volcanic_register_spill_multi_src_and_vec(volcanic_ctx);
+   {
+      struct pvr_device_info csf4_info = { 0 };
+      test_check(pvr_device_info_init(&csf4_info, PVR_BVNC_PACK(70, 3, 2448, 1042)) == 0,
+                 "pvr_device_info_init(csf4) == 0");
+      pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, &runtime_info, NULL);
+      test_volcanic_barrier_temps(volcanic_ctx, csf4_ctx);
+      ralloc_free(csf4_ctx);
+   }
    test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(volcanic_ctx);
    test_volcanic_isp_feedback_and_large_shareds(volcanic_ctx);
    test_volcanic_fragment_ubo_loop(volcanic_ctx);

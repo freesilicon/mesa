@@ -88,6 +88,7 @@ typedef struct _pco_ra_ctx {
    unsigned allocable_temps;
    unsigned allocable_vtxins;
    unsigned allocable_interns;
+   unsigned retry_temps; /**< Limit to try next instead of spilling, or 0. */
 
    unsigned temp_alloc_offset;
    unsigned spilled_temps;
@@ -2286,6 +2287,19 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          return false;
       }
 
+      /* Try once with the higher limit. If that isn't enough either, go back so
+       * that the shader spills the same way as without it.
+       */
+      if (!force_spill && ctx->state == PCO_RA_CTX_STATE_MAXIMUM && ctx->retry_temps) {
+         const unsigned temps = ctx->retry_temps;
+         const bool higher = temps > ctx->allocable_temps;
+         ctx->retry_temps = higher ? ctx->allocable_temps : 0U;
+         ctx->allocable_temps = temps;
+         ctx->no_overrides = !higher;
+         ralloc_free(ra_regs);
+         return false;
+      }
+
       if (ctx->state < PCO_RA_CTX_STATE_SPILLING) {
          if (ctx->allocable_temps <= PCO_SPILL_RESERVED_TEMPS ||
              func->parent_shader->data.common.spill_info.count < 3U) {
@@ -2920,6 +2934,54 @@ static unsigned pco_max_wg_temps(const pco_ctx *ctx,
 }
 
 /**
+ * \brief Returns the temp limit to try before spilling in a compute shader with
+ * barriers, or 0 if there is none above the normal limit.
+ *
+ * If too few slots fit in a cluster at once, workgroups with several slots stop
+ * making progress, and the rest of the dispatch is lost without an error. On
+ * DXT-48-1536 this was seen from 128 temps with two slots per workgroup, where
+ * 7 slots fit. 8 slots fit up to 114 temps, which the normal limit of 100 can
+ * already lead to, as the encoder may add up to 14 temps of scratch.
+ *
+ * Most shaders can't use the largest part of that scratch. With 104 temps they
+ * end up with 110 at most, so just as many slots fit as before.
+ */
+static unsigned volcanic_barrier_retry_temps(pco_shader *shader,
+                                             unsigned max_temps,
+                                             unsigned wg_size)
+{
+   const struct pvr_device_info *dev_info = shader->ctx->dev_info;
+   const unsigned retry_temps = 104U;
+
+   /* The limits of CSF4 devices haven't been measured. */
+   if (!dev_info || dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC ||
+       PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U) < 5U ||
+       !shader->data.common.uses.barriers || !wg_size ||
+       DIV_ROUND_UP(wg_size, pco_ctx_subgroup_size(shader->ctx)) != 2U ||
+       max_temps >= retry_temps)
+      return 0U;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func (instr, func) {
+         switch (instr->op) {
+         /* Users of vemit_get_mul64_temps(). */
+         case PCO_OP_FRED:
+         case PCO_OP_FSIGN:
+         case PCO_OP_ISIGN:
+         case PCO_OP_UADD_SAT:
+         case PCO_OP_IMADD64:
+            return 0U;
+
+         default:
+            break;
+         }
+      }
+   }
+
+   return retry_temps;
+}
+
+/**
  * \brief Register allocation pass.
  *
  * \param[in,out] shader PCO shader.
@@ -2966,6 +3028,7 @@ bool pco_ra(pco_shader *shader)
       .unspillable_ssas = UTIL_DYNARRAY_INIT,
    };
 
+   unsigned retry_temps = 0U;
    if (shader->stage == MESA_SHADER_COMPUTE) {
       unsigned wg_size = shader->data.cs.workgroup_size[0] *
                          shader->data.cs.workgroup_size[1] *
@@ -2977,6 +3040,8 @@ bool pco_ra(pco_shader *shader)
                                    shader->data.common.uses.barriers);
       if (max_temps <= opt_temps)
          alloc_max |= true;
+
+      retry_temps = volcanic_barrier_retry_temps(shader, max_temps, wg_size);
    }
 
    bool progress = false;
@@ -3017,6 +3082,8 @@ bool pco_ra(pco_shader *shader)
       ctx.state = PCO_RA_CTX_STATE_OPTIMAL;
       ctx.no_overrides = false;
       ctx.spill_base_emitted = false;
+      ctx.retry_temps =
+         retry_temps > reserved_temps ? (retry_temps - reserved_temps) : 0U;
       util_dynarray_clear(&ctx.unspillable_ssas);
       ctx.allocable_temps = avail_opt_temps;
       if (alloc_max) {
