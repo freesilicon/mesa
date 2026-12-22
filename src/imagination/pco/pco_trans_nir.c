@@ -39,6 +39,7 @@ typedef struct _trans_ctx {
    bool volcanic_cached_loads;
    bool volcanic_pack_half;
    bool volcanic_f16x2_mma;
+   bool volcanic_f16x2_dot2;
    bool volcanic_ibfe_s8;
 
    BITSET_WORD *float_types; /** NIR SSA float vars. */
@@ -4988,6 +4989,113 @@ static pco_instr *trans_packed_mma(trans_ctx *tctx, nir_alu_instr *alu,
    return pco_fadd_half(&tctx->b, dest, partial, packed, .f16_srcs = VOLCANIC_HALF_HI << 2);
 }
 
+static bool volcanic_match_dot2_pair(trans_ctx *tctx,
+                                     nir_scalar lo_0, nir_scalar lo_1,
+                                     nir_scalar hi_0, nir_scalar hi_1,
+                                     pco_ref *a_out, pco_ref *b_out)
+{
+   if (!trans_scalar_alu(lo_0, nir_op_f2f32) ||
+       !trans_scalar_alu(lo_1, nir_op_f2f32) ||
+       !trans_scalar_alu(hi_0, nir_op_f2f32) ||
+       !trans_scalar_alu(hi_1, nir_op_f2f32))
+      return false;
+
+   bool matched = (volcanic_packed_half_pair(lo_0, hi_0) == VOLCANIC_F16X2 &&
+                   volcanic_packed_half_pair(lo_1, hi_1) == VOLCANIC_F16X2) ||
+                  (volcanic_packed_half_pair(lo_0, hi_1) == VOLCANIC_F16X2 &&
+                   volcanic_packed_half_pair(lo_1, hi_0) == VOLCANIC_F16X2);
+   if (!matched)
+      return false;
+
+   bool high_a = false, high_b = false;
+   pco_ref a = trans_half_source(tctx, nir_scalar_as_alu(lo_0), &high_a);
+   pco_ref b = trans_half_source(tctx, nir_scalar_as_alu(lo_1), &high_b);
+   if (high_a || high_b || pco_ref_has_mods_set(a) || pco_ref_has_mods_set(b))
+      return false;
+
+   *a_out = a;
+   *b_out = b;
+   return true;
+}
+
+/* Fold a 2-way FP16 dot product into a single Volcanic FOP.FMAD with
+ * dst0_fmt=F32, src0_fmt=F16X2, src1_fmt=F16X2, src2_fmt=F32 (f16_srcs=0x0f).
+ *
+ * Verified on DXT-48-1536 (CSF5) to compute:
+ *   f32_rn_ftz(a.lo * b.lo + f32_rn_ftz(a.hi * b.hi + acc))
+ */
+static pco_instr *trans_volcanic_fmad_dot2(trans_ctx *tctx, nir_alu_instr *alu,
+                                           pco_ref dest)
+{
+   if (!tctx->volcanic_f16x2_dot2 || alu->def.num_components != 1 ||
+       alu->def.bit_size != 32)
+      return NULL;
+
+   nir_block *block = alu->instr.block;
+   nir_scalar curr = nir_get_scalar(&alu->def, 0);
+   nir_scalar prev = { 0 };
+   nir_scalar c0, c1, p0, p1;
+   pco_ref acc = pco_zero;
+   bool prev_is_ffma = false;
+
+   if (alu->op == nir_op_ffma) {
+      prev = nir_scalar_chase_alu_src(curr, 2);
+      if (!prev.def || prev.def->num_components != 1 || prev.def->bit_size != 32 ||
+          nir_def_block(prev.def) != block || !list_is_singular(&prev.def->uses))
+         return NULL;
+      if (trans_scalar_alu(prev, nir_op_ffma)) {
+         prev_is_ffma = true;
+         acc = pco_ref_nir_alu_src_t(nir_scalar_as_alu(prev), 2, tctx);
+         if (pco_ref_get_bits(acc) != 32)
+            return NULL;
+      } else if (!trans_scalar_alu(prev, nir_op_fmul)) {
+         return NULL;
+      }
+      c0 = nir_scalar_chase_alu_src(curr, 0);
+      c1 = nir_scalar_chase_alu_src(curr, 1);
+      p0 = nir_scalar_chase_alu_src(prev, 0);
+      p1 = nir_scalar_chase_alu_src(prev, 1);
+   } else if (alu->op == nir_op_fadd) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(curr, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(curr, 1);
+      if (!trans_scalar_alu(s0, nir_op_fmul) || !trans_scalar_alu(s1, nir_op_fmul) ||
+          nir_def_block(s0.def) != block || nir_def_block(s1.def) != block ||
+          !list_is_singular(&s0.def->uses) || !list_is_singular(&s1.def->uses))
+         return NULL;
+      curr = s0;
+      prev = s1;
+      c0 = nir_scalar_chase_alu_src(s0, 0);
+      c1 = nir_scalar_chase_alu_src(s0, 1);
+      p0 = nir_scalar_chase_alu_src(s1, 0);
+      p1 = nir_scalar_chase_alu_src(s1, 1);
+   } else {
+      return NULL;
+   }
+
+   nir_alu_instr *prev_alu = nir_scalar_as_alu(prev);
+   bool can_reassoc = !nir_alu_instr_is_exact(alu) &&
+                      !nir_alu_instr_no_reassoc(alu) &&
+                      !nir_alu_instr_is_exact(prev_alu) &&
+                      !nir_alu_instr_no_reassoc(prev_alu) &&
+                      (alu->op != nir_op_fadd ||
+                       (!nir_alu_instr_is_exact(nir_scalar_as_alu(curr)) &&
+                        !nir_alu_instr_no_reassoc(nir_scalar_as_alu(curr))));
+   if (alu->op == nir_op_fadd && !can_reassoc)
+      return NULL;
+   if (alu->op == nir_op_ffma && !prev_is_ffma && !can_reassoc)
+      return NULL;
+
+   pco_ref a, b;
+   bool matched = volcanic_match_dot2_pair(tctx, c0, c1, p0, p1, &a, &b);
+   if (!matched && can_reassoc)
+      matched = volcanic_match_dot2_pair(tctx, p0, p1, c0, c1, &a, &b);
+   if (!matched)
+      return NULL;
+
+   return pco_fmad(&tctx->b, dest, a, b, acc,
+                   .f16_srcs = VOLCANIC_F16X2 | (VOLCANIC_F16X2 << 2));
+}
+
 /* A signed byte times a widened half is exactly representable in f32
  * for finite operands. Keep both F32 inputs and the original conversion
  * rounding mode when folding the pack into the multiply.
@@ -5163,6 +5271,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_fadd:
+      if (tctx->volcanic_f16x2_dot2 && alu->def.num_components == 1 &&
+          alu->def.bit_size == 32) {
+         instr = trans_volcanic_fmad_dot2(tctx, alu, dest);
+         if (instr)
+            break;
+      }
       dest = direct_scalar_add_regs(tctx, alu, dest, src);
       instr = pco_fadd(&tctx->b, dest, src[0], src[1]);
       break;
@@ -5179,6 +5293,12 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       if (tctx->volcanic_f16x2_mma && alu->def.num_components == 1 &&
           alu->def.bit_size == 32) {
          instr = trans_packed_mma(tctx, alu, dest);
+         if (instr)
+            break;
+      }
+      if (tctx->volcanic_f16x2_dot2 && alu->def.num_components == 1 &&
+          alu->def.bit_size == 32) {
+         instr = trans_volcanic_fmad_dot2(tctx, alu, dest);
          if (instr)
             break;
       }
@@ -6120,6 +6240,10 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
       .volcanic_ibfe_s8 = ctx->dev_info &&
          ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
          debug_get_bool_option("PVR_VOLCANIC_IBFE_S8", true),
+      .volcanic_f16x2_dot2 = ctx->dev_info &&
+         ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+         ctx->dev_info->ident.device_id == 0x71244812 &&
+         debug_get_bool_option("PVR_VOLCANIC_FMAD_DOT2", true),
    };
 
    if (shader->stage == MESA_SHADER_FRAGMENT)
