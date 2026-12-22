@@ -57,6 +57,21 @@ enum pvr_diag_ind_reason {
    PVR_DIAG_IND_REASON_COUNT = 13,
 };
 
+enum pvr_diag_xfer_reason {
+   PVR_DIAG_XFER_CB = 0,
+   PVR_DIAG_XFER_CI = 1,
+   PVR_DIAG_XFER_B2I = 2,
+   PVR_DIAG_XFER_I2B = 3,
+   PVR_DIAG_XFER_CC = 4,
+   PVR_DIAG_XFER_CDS = 5,
+   PVR_DIAG_XFER_FB = 6,
+   PVR_DIAG_XFER_UB = 7,
+   PVR_DIAG_XFER_BLT = 8,
+   PVR_DIAG_XFER_FBCDC_SRC = 9,
+   PVR_DIAG_XFER_FBCDC_DST = 10,
+   PVR_DIAG_XFER_REASON_COUNT = 11,
+};
+
 enum pvr_diag_compile_stage {
    PVR_DIAG_STAGE_NONE = 0,
    PVR_DIAG_STAGE_VERT = 1,
@@ -105,6 +120,8 @@ void
 pvr_volcanic_diag_telemetry_sub_cmd(enum pvr_diag_sub_cmd_type type);
 void
 pvr_volcanic_diag_telemetry_ind_reason(enum pvr_diag_ind_reason reason);
+void
+pvr_volcanic_diag_telemetry_xfer_reason(enum pvr_diag_xfer_reason reason);
 void
 pvr_volcanic_diag_telemetry_tess_ovf(uint64_t patches, uint64_t max_level);
 void
@@ -194,6 +211,12 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
    do { \
       if (pvr_volcanic_diag_telemetry_is_enabled()) \
          pvr_volcanic_diag_telemetry_ind_reason(_reason); \
+   } while (0)
+
+#define PVR_DIAG_XFER_RSN_ADD(_reason) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_xfer_reason(_reason); \
    } while (0)
 
 #define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
@@ -336,6 +359,7 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
 #define PVR_DIAG_ENABLED() (false)
 #define PVR_DIAG_SUB_ADD(_type) ((void)(_type))
 #define PVR_DIAG_IND_RSN_ADD(_reason) ((void)(_reason))
+#define PVR_DIAG_XFER_RSN_ADD(_reason) ((void)(_reason))
 #define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
    ((void)(_patches), (void)(_lvl))
 #define PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(_tot_v, _tot_i, _reg_draws) \
