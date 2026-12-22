@@ -4028,15 +4028,21 @@ static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
    return vemit_append_packet(vc, w, len);
 }
 
-static bool vemit_membarrier(struct vemit_ctx *vc)
+/* MEMBARRIER3 orders and drains earlier MCU accesses. MEMBARRIER2 also drops
+ * cached texels, but may do so before the stores it drains have landed. When
+ * both are needed, emit MEMBARRIER3 first. MEMBARRIER2 with cache_coherent set
+ * works too but takes several times longer on CXTP.
+ */
+static bool vemit_membarrier(struct vemit_ctx *vc, bool tex_inval)
 {
    struct pco_volcanic_dma mbar = {
-      .op = PCO_VOLCANIC_DMA_MEMBARRIER3,
+      .op = tex_inval ? PCO_VOLCANIC_DMA_MEMBARRIER2
+                      : PCO_VOLCANIC_DMA_MEMBARRIER3,
       .cc = PCO_VOLCANIC_CC_ALWAYS,
       .sf = 1U,
       .fence_set = 1U,
       .cache_bypass = true,
-      .cache_coherent = true,
+      .cache_coherent = !tex_inval,
       .persist = 2U,
       .data = pco_vreg_none(),
       .index = pco_vreg_none(),
@@ -5044,6 +5050,11 @@ static bool vemit_wgid_spill(struct vemit_ctx *vc,
       if (!vemit_ctrl(vc, nop))
          return false;
    }
+   /* The load below waits on D0 anyway. Drain a pending SMP first, as these
+    * packets bypass the hazard checks and dst may hold its operands.
+    */
+   if (vc->uvsw_d0_pending && !vemit_drain_uvsw_d0(vc))
+      return false;
    static const uint32_t wgid_slot_imad[4] = {
       0x500042f0U, 0x01d0ad0dU, 0x040c0c98U, 0x80000080U,
    };
@@ -6413,6 +6424,17 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
    } else if (!vmap_ref(vc, data, &reg)) {
       return false;
    }
+
+   /* The packet is written directly below, so check it against the async D0
+    * batch here: a load must not overwrite the operands of a pending SMP, and
+    * neither op may read its result early.
+    */
+   const struct vwf_access access = {
+      .src = { { load ? pco_vreg_none() : reg, count }, VWF_REG(addr_reg) },
+      .dst = { { load ? reg : pco_vreg_none(), count } },
+   };
+   if (vemit_uvsw_d0_conflict(vc, &access) && !vemit_drain_uvsw_d0(vc))
+      return false;
 
    /* Local loads use D0 and local stores use W0. Drain pending wait fences so
     * LDMOV/STMOV never carries a wait of its own (fence_wait == 0).
@@ -10759,7 +10781,7 @@ imadd64_unfolded:
          /* A barrier alongside flat-local shared memory can also order
           * external accesses, independent of a backing shared-memory BO.
           */
-         return vemit_membarrier(vc) &&
+         return vemit_membarrier(vc, pco_instr_get_tex_inval(instr)) &&
                 vemit_ctrl(vc, (struct pco_volcanic_ctrl){
                    .op = PCO_VOLCANIC_CTRL_NOP, .fence_wait = 1U,
                 });
@@ -10836,7 +10858,7 @@ imadd64_unfolded:
          if (vc->shader->stage == MESA_SHADER_COMPUTE &&
              vc->shader->data.cs.global_shmem &&
              cdm_csf >= 5U) {
-            if (!vemit_membarrier(vc))
+            if (!vemit_membarrier(vc, false))
                return false;
             wgb_fw = 1U;
          }

@@ -355,6 +355,7 @@ OM_OFFSET_SD = op_mod_enum('offset_sd', [
 
 OM_IDF = op_mod('idf', BaseType.bool)
 OM_WORKGROUP_LOCAL = op_mod('workgroup_local', BaseType.bool)
+OM_TEX_INVAL = op_mod('tex_inval', BaseType.bool)
 # Two bits per source: 0 = f32, 1 = f16 low, 2 = f16 high, 3 = f16x2.
 OM_F16_SRCS = op_mod('f16_srcs', BaseType.uint)
 
@@ -434,7 +435,7 @@ O_ST_REGBL = hw_direct_op('st.regbl', [OM_MCU_CACHE_MODE_ST, OM_IDF], 0, 6)
 # { data, data size, drc, chans, addr, cov_msk}
 O_ST_TILED = hw_op('st.tiled', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_ST], 0, 6)
 
-O_IDF = hw_op('idf', OM_ALU_RPT1 + [OM_WORKGROUP_LOCAL], 0, 2)
+O_IDF = hw_op('idf', OM_ALU_RPT1 + [OM_WORKGROUP_LOCAL, OM_TEX_INVAL], 0, 2)
 
 O_ATOMIC = hw_op('atomic', [OM_OLCHK, OM_EXEC_CND, OM_END, OM_ATOM_OP, OM_MCU_CACHE_MODE_LD], 1, 2)
 

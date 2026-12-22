@@ -3428,6 +3428,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, pco_nir_forward_lane_loads);
    }
 
+   /* Turn availability/visibility semantics into ACCESS_COHERENT while the
+    * barriers that carry them still have all of their modes.
+    */
+   NIR_PASS(_, nir, nir_lower_memory_model);
+
    /* Explicit shared loads/stores have no derefs for opt_barrier_modes
     * to inspect. Their single-slot memory barriers must survive lowering.
     */
@@ -3435,14 +3440,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        (nir->info.stage != MESA_SHADER_COMPUTE &&
         nir->info.stage != MESA_SHADER_FRAGMENT &&
         nir->info.stage != MESA_SHADER_VERTEX) ||
-       !nir->info.shared_size)
-      NIR_PASS(_, nir, nir_opt_barrier_modes);
+       !nir->info.shared_size) {
+      if (is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE)
+         NIR_PASS(_, nir, pco_nir_opt_barrier_modes);
+      else
+         NIR_PASS(_, nir, nir_opt_barrier_modes);
+   }
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
-
-   /* Turn availability/visibility semantics into ACCESS_COHERENT before
-    * pco_nir_lower_barriers removes the barriers that carry them.
-    */
-   NIR_PASS(_, nir, nir_lower_memory_model);
 
    NIR_PASS(_, nir, pco_nir_lower_barriers, data, max_instances, is_volcanic);
 
