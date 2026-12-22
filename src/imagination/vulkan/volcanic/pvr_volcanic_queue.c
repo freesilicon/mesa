@@ -4106,6 +4106,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
        sub_cmd->pr_isp_zlsctl != sub_cmd->isp_zlsctl) {
       pr_frag_info = frag_info;
       pr_frag_info.isp_zlsctl = sub_cmd->pr_isp_zlsctl;
+      pr_frag_info.isp_bgobjdepth = pvr_volcanic_encode_bgobjdepth(
+         sub_cmd->pr_isp_zlsctl,
+         sub_cmd->depth_clear ? sub_cmd->ds_clear_value.depth : 1.0f);
       memcpy(pr_frag_info.zls_words, sub_cmd->pr_zls_words,
              sizeof(pr_frag_info.zls_words));
       const bool has_z = sub_cmd->zls_has_depth || sub_cmd->zls_packed_ds;
