@@ -1525,6 +1525,48 @@ static inline enum pco_atom_op to_atom_op(nir_atomic_op op)
    UNREACHABLE("");
 }
 
+static pco_instr *trans_volcanic_ap_atomic_shared(trans_ctx *tctx,
+                                                  nir_intrinsic_instr *intr,
+                                                  pco_ref dest,
+                                                  pco_ref offset_src,
+                                                  pco_ref value,
+                                                  pco_ref value_swap)
+{
+   unsigned chans = pco_ref_get_chans(dest);
+   ASSERTED unsigned bits = pco_ref_get_bits(dest);
+   assert(bits == 32 && chans == 1);
+   assert(tctx->pco_ctx->dev_info &&
+          PVR_GET_FEATURE_VALUE(tctx->pco_ctx->dev_info,
+                                cdm_control_stream_format, 5U) == 4U);
+
+   enum pco_atom_op atom_op = to_atom_op(nir_intrinsic_atomic_op(intr));
+   nir_src *noffset_src = &intr->src[0];
+   pco_ref lm_off = pco_ref_imm16(0U);
+   pco_ref lm_index = offset_src;
+   if (nir_src_is_const(*noffset_src)) {
+      uint32_t off_dw = nir_src_as_uint(*noffset_src);
+      if (off_dw <= 1023U) {
+         lm_off = pco_ref_imm16(off_dw);
+         lm_index = pco_ref_null();
+      }
+   }
+
+   pco_ref data = value;
+   if (atom_op == PCO_ATOM_OP_CMPXCHG) {
+      pco_ref comps[2] = { value_swap, value };
+      data = pco_ref_new_ssa(tctx->func, 32, 2);
+      pco_vec(&tctx->b, data, 2, comps);
+   }
+
+   return pco_atomic_local(&tctx->b,
+                           dest,
+                           lm_off,
+                           lm_index,
+                           data,
+                           .atom_op = atom_op,
+                           .s = nir_def_is_unused(&intr->def));
+}
+
 static pco_instr *trans_atomic_shared(trans_ctx *tctx,
                                       nir_intrinsic_instr *intr,
                                       pco_ref dest,
@@ -1532,6 +1574,13 @@ static pco_instr *trans_atomic_shared(trans_ctx *tctx,
                                       pco_ref value,
                                       pco_ref value_swap)
 {
+   if (tctx->pco_ctx->dev_info &&
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       tctx->shader->data.cs.local_ap_atomics) {
+      return trans_volcanic_ap_atomic_shared(tctx, intr, dest, offset_src,
+                                             value, value_swap);
+   }
+
    nir_src *noffset_src = &intr->src[0];
 
    unsigned chans = pco_ref_get_chans(dest);

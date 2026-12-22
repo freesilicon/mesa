@@ -879,9 +879,29 @@ static bool vectorize_volcanic_packed_io(unsigned align_mul, unsigned align_offs
           bit_size * num_components <= max_bits;
 }
 
+struct volcanic_local_addr_ctx {
+   unsigned base_bytes;
+   bool local_ap_atomics;
+};
+
 static bool tag_volcanic_local_address(nir_builder *b, nir_intrinsic_instr *intr,
                                        void *data)
 {
+   const struct volcanic_local_addr_ctx *ctx = data;
+   const unsigned base_bytes = ctx ? ctx->base_bytes : 0U;
+
+   if (intr->intrinsic == nir_intrinsic_shared_atomic ||
+       intr->intrinsic == nir_intrinsic_shared_atomic_swap) {
+      if (!ctx || !ctx->local_ap_atomics || !base_bytes)
+         return false;
+      assert(!(base_bytes & 3U));
+      assert(!nir_intrinsic_base(intr));
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src *offset = nir_get_io_offset_src(intr);
+      nir_src_rewrite(offset, nir_iadd_imm(b, offset->ssa, base_bytes / 4U));
+      return true;
+   }
+
    if (intr->intrinsic != nir_intrinsic_load_shared &&
        intr->intrinsic != nir_intrinsic_store_shared)
       return false;
@@ -890,7 +910,6 @@ static bool tag_volcanic_local_address(nir_builder *b, nir_intrinsic_instr *intr
    b->cursor = nir_before_instr(&intr->instr);
    nir_src *offset = nir_get_io_offset_src(intr);
    nir_def *addr = offset->ssa;
-   const unsigned base_bytes = data ? *(const unsigned *)data : 0U;
    if (base_bytes)
       addr = nir_iadd_imm(b, addr, base_bytes);
    nir_src_rewrite(offset, nir_ior_imm(b, addr, PCO_VOLCANIC_FLAT_LOCAL_TAG));
@@ -2430,17 +2449,109 @@ unsigned pco_volcanic_shmem_budget(const pco_ctx *ctx)
    return CLAMP(requested, INT64_C(0), (int64_t)units * 64 - prefix);
 }
 
+static bool volcanic_ap_atomic_op_supported(nir_intrinsic_instr *intr)
+{
+   if (intr->def.bit_size != 32U || intr->def.num_components != 1U)
+      return false;
+
+   if (nir_intrinsic_has_base(intr) && (nir_intrinsic_base(intr) & 3U) != 0U)
+      return false;
+
+   switch (nir_intrinsic_atomic_op(intr)) {
+   case nir_atomic_op_iadd:
+   case nir_atomic_op_imin:
+   case nir_atomic_op_umin:
+   case nir_atomic_op_imax:
+   case nir_atomic_op_umax:
+   case nir_atomic_op_iand:
+   case nir_atomic_op_ior:
+   case nir_atomic_op_ixor:
+   case nir_atomic_op_xchg:
+   case nir_atomic_op_cmpxchg:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool volcanic_cs_ap_atomics_eligible(nir_shader *nir,
+                                            unsigned max_bytes,
+                                            bool *has_atomics_out,
+                                            bool *all_supported_out)
+{
+   bool has_atomics = false;
+   bool all_supported = nir->info.shared_size <= max_bytes;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            bool is_shared_atomic =
+               intr->intrinsic == nir_intrinsic_shared_atomic ||
+               intr->intrinsic == nir_intrinsic_shared_atomic_swap;
+            if (!is_shared_atomic &&
+                (intr->intrinsic == nir_intrinsic_deref_atomic ||
+                 intr->intrinsic == nir_intrinsic_deref_atomic_swap)) {
+               nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+               is_shared_atomic = d && nir_deref_mode_is(d, nir_var_mem_shared);
+            }
+            if (!is_shared_atomic)
+               continue;
+            has_atomics = true;
+            if (!volcanic_ap_atomic_op_supported(intr))
+               all_supported = false;
+            if (intr->intrinsic == nir_intrinsic_shared_atomic ||
+                intr->intrinsic == nir_intrinsic_shared_atomic_swap) {
+               nir_src *off_src = nir_get_io_offset_src(intr);
+               if (nir_src_is_const(*off_src)) {
+                  uint32_t byte_off = nir_src_as_uint(*off_src);
+                  if (nir_intrinsic_has_base(intr))
+                     byte_off += nir_intrinsic_base(intr);
+                  if ((byte_off & 3U) != 0U || byte_off >= max_bytes ||
+                      (byte_off >> 2) > 1023U)
+                     all_supported = false;
+               }
+            }
+         }
+      }
+   }
+
+   if (has_atomics_out)
+      *has_atomics_out = has_atomics;
+   if (all_supported_out)
+      *all_supported_out = has_atomics && all_supported;
+   return has_atomics && all_supported;
+}
+
 static bool volcanic_spill_shmem(nir_shader *nir,
                                  unsigned subgroup_scratch_bytes,
                                  unsigned max_instances,
                                  unsigned max_bytes,
-                                 bool two_slot_csf4)
+                                 bool two_slot_csf4,
+                                 bool cxtp_ap,
+                                 bool *use_ap_atomics_out)
 {
+   if (use_ap_atomics_out)
+      *use_ap_atomics_out = false;
+
    /* Subgroup scratch (128-wide ballot/shuffle) uses 8-dword global DMA
     * bursts and expects cached global_shmem.
     */
    if (subgroup_scratch_bytes > 0U)
       return true;
+
+   if (cxtp_ap) {
+      bool has_ap_atomics = false;
+      bool all_ap_supported = false;
+      if (volcanic_cs_ap_atomics_eligible(nir, max_bytes,
+                                          &has_ap_atomics, &all_ap_supported)) {
+         if (use_ap_atomics_out)
+            *use_ap_atomics_out = true;
+         return false;
+      }
+   }
 
    bool has_atomics = false;
    bool all_supported = true;
@@ -2915,7 +3026,8 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
                                       unsigned shmem_usc_slots,
                                       unsigned shmem_max_inst,
                                       bool shmem_multislot_slot_cs,
-                                      bool two_slot_csf4)
+                                      bool two_slot_csf4,
+                                      bool cxtp_ap)
 {
    if (PCO_DEBUG(GLOBAL_SHMEM) || data->cs.global_shmem ||
        subgroup_scratch_bytes > 0U || !max_bytes)
@@ -3021,6 +3133,18 @@ volcanic_partition_atomic_shared_vars(nir_shader *nir,
             local_bytes = ALIGN_POT(local_bytes, align);
             local_bytes += sz;
          }
+      }
+
+      /* If all shared vars fit in Common Store and CXTP ISA_AP handles all
+       * atomic ops natively (no scratch needed), skip global_shmem partitioning.
+       */
+      if (cxtp_ap && total_bytes <= max_bytes) {
+         bool has_ap_atomics = false;
+         bool all_ap_supported = false;
+         volcanic_cs_ap_atomics_eligible(nir, max_bytes,
+                                         &has_ap_atomics, &all_ap_supported);
+         if (has_ap_atomics && all_ap_supported)
+            goto out;
       }
 
       /* If all shared vars + atomic CS scratch fit in Common Store and all
@@ -3385,6 +3509,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       (is_volcanic && cdm_csf >= 5U) ? UINT32_MAX : max_instances;
    const bool shmem_multislot_slot_cs = is_volcanic && cdm_csf < 5U;
 
+   const bool cxtp_ap = is_volcanic && cdm_csf == 4U && !PCO_DEBUG(GLOBAL_SHMEM);
    const bool two_slot_csf4 = is_volcanic && cdm_csf == 4 &&
                               max_instances == 128 && wg_size == 256 &&
                               !nir->info.workgroup_size_variable &&
@@ -3395,7 +3520,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       volcanic_partition_atomic_shared_vars(nir, data, subgroup_scratch_bytes,
                                             max_instances, shmem_budget,
                                             shmem_usc_slots, shmem_max_inst,
-                                            shmem_multislot_slot_cs, two_slot_csf4);
+                                            shmem_multislot_slot_cs, two_slot_csf4,
+                                            cxtp_ap);
    }
 
    NIR_PASS(_,
@@ -3426,14 +3552,18 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
    if (!data->cs.local_shmem && nir->info.stage == MESA_SHADER_COMPUTE &&
        nir->info.shared_size) {
+      bool use_ap_atomics = false;
       data->cs.global_shmem |=
          PCO_DEBUG(GLOBAL_SHMEM) ||
          (is_volcanic ? volcanic_spill_shmem(nir, subgroup_scratch_bytes,
                                              max_instances, shmem_budget,
-                                             two_slot_csf4)
+                                             two_slot_csf4, cxtp_ap,
+                                             &use_ap_atomics)
                       : should_spill_shmem(ctx, nir->info.shared_size));
-      if (is_volcanic && !data->cs.global_shmem)
+      if (is_volcanic && !data->cs.global_shmem) {
          data->cs.local_shmem = true;
+         data->cs.local_ap_atomics = use_ap_atomics;
+      }
    }
    bool local_shmem = data->cs.local_shmem;
    if (is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE &&
@@ -3455,6 +3585,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (is_volcanic && local_shmem && !data->cs.global_shmem &&
+       !data->cs.local_ap_atomics &&
        nir->info.stage == MESA_SHADER_COMPUTE && nir->info.shared_size) {
       bool lowered_cs_atomics = false;
       NIR_PASS(lowered_cs_atomics, nir, pco_nir_lower_shared_atomics_to_cs,
@@ -6961,8 +7092,12 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (data->cs.multislot_slot_cs)
          reserved_coeffs = MAX2(reserved_coeffs, PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG + 1U);
       unsigned local_base_bytes = ALIGN_POT(reserved_coeffs * 4U, 16U);
+      struct volcanic_local_addr_ctx local_addr_ctx = {
+         .base_bytes = local_base_bytes,
+         .local_ap_atomics = data->cs.local_ap_atomics,
+      };
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, tag_volcanic_local_address,
-               nir_metadata_control_flow, &local_base_bytes);
+               nir_metadata_control_flow, &local_addr_ctx);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_cse);
    }
