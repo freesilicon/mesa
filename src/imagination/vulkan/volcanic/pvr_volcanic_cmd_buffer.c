@@ -4154,6 +4154,21 @@ static void pvr_volcanic_pack_doutd_bursts(const struct pvr_doutd_burst *bursts,
    }
 }
 
+/* Dynamic offsets are unsigned and can exceed the signed DMA offset range.
+ * Rebase in 64 bits, leaving the shader offset relative to the unchanged
+ * descriptor range.
+ */
+static struct pvr_buffer_descriptor
+pvr_volcanic_dynamic_buffer(const struct pvr_descriptor_set *set,
+                            uint32_t idx,
+                            const uint32_t *dyn_offsets)
+{
+   struct pvr_buffer_descriptor desc = set->dynamic_buffers[idx];
+   if (desc.size)
+      desc.addr += dyn_offsets[idx];
+   return desc;
+}
+
 static VkResult pvr_volcanic_emit_compute_shared_load(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -4441,13 +4456,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       if (dyn.count && dyn.start + dyn.count <= sh_dwords) {
          pvr_volcanic_clear_shared_gap(sh_img, &initialized, dyn.start, dyn.count);
          for (unsigned i = 0; i < dyn.count / 4; i++) {
-            struct pvr_buffer_descriptor desc = set->dynamic_buffers[i];
-            /* Dynamic offsets are unsigned and can exceed the signed DMA
-             * offset range. Rebase in 64 bits, leaving the shader offset
-             * relative to the unchanged descriptor range.
-             */
-            if (desc.size)
-               desc.addr += dyn_offsets[s][i];
+            const struct pvr_buffer_descriptor desc =
+               pvr_volcanic_dynamic_buffer(set, i, dyn_offsets[s]);
             memcpy(sh_img + dyn.start + 4 * i, &desc, sizeof(desc));
          }
       }
@@ -4519,23 +4529,20 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       const pco_ubo_sh_span *sp = &pipeline->compute.ubo_sh_spans[i];
       const struct pvr_descriptor_set *set =
          (sp->set < PVR_MAX_DESCRIPTOR_SETS) ? desc_sets[sp->set] : NULL;
-      uint32_t valid_dw = 0U;
-      pvr_dev_addr_t ubo_va = PVR_DEV_ADDR(0ULL);
-      if (set && set->mapping && set->layout &&
-          sp->binding < set->layout->binding_count) {
+      struct pvr_buffer_descriptor desc = { 0 };
+      if (set && set->layout && sp->binding < set->layout->binding_count) {
          const struct pvr_descriptor_set_layout_binding *lb =
             &set->layout->bindings[sp->binding];
-         if (lb->offset != ~0U) {
-            const struct pvr_buffer_descriptor *desc =
-               (const struct pvr_buffer_descriptor *)
-               ((const uint8_t *)set->mapping + lb->offset);
-            const uint32_t byte_off =
-               (uint32_t)sp->ubo_dword_offset * sizeof(uint32_t);
-            valid_dw = pvr_volcanic_ubo_dma_dwords(sp, desc->addr, desc->size);
-            if (valid_dw)
-               ubo_va = PVR_DEV_ADDR_OFFSET(PVR_DEV_ADDR(desc->addr), byte_off);
+         if (lb->dynamic_buffer_idx != ~0U) {
+            desc = pvr_volcanic_dynamic_buffer(set, lb->dynamic_buffer_idx,
+                                               dyn_offsets[sp->set]);
+         } else if (set->mapping && lb->offset != ~0U) {
+            memcpy(&desc, (const uint8_t *)set->mapping + lb->offset, sizeof(desc));
          }
       }
+      const uint32_t valid_dw = pvr_volcanic_ubo_dma_dwords(sp, desc.addr, desc.size);
+      const pvr_dev_addr_t ubo_va =
+         PVR_DEV_ADDR(desc.addr + sp->ubo_dword_offset * sizeof(uint32_t));
       if (valid_dw > 0U &&
           !pvr_volcanic_append_doutd_burst(
              cmd_buffer, bursts, ARRAY_SIZE(bursts), &chunk_idx, sp->sh_start,
