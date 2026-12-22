@@ -1021,6 +1021,8 @@ struct pvr_volcanic_sub_cmd {
    bool has_xfb_writes;
    bool has_mem_write;
    bool serial_indirect;
+   bool spec_tess_hw_ind;
+   uint32_t indirect_cs_end;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
    enum pvr_event_type event_type;
@@ -1819,10 +1821,18 @@ VkResult pvr_volcanic_bo_cpu_view_unmap(struct pvr_device *device,
                                         struct pvr_volcanic_bo_cpu_view *view,
                                         bool *accepted_out);
 
+struct pvr_volcanic_tess_draw_cmd;
+
 bool pvr_volcanic_sub_cmd_needs_cpu_arg_wait(
    const struct pvr_volcanic_sub_cmd *sub_cmd);
 bool pvr_volcanic_sub_cmd_only_needs_tess_cdm_draws(
    const struct pvr_volcanic_sub_cmd *sub_cmd);
+bool pvr_volcanic_sub_cmd_can_speculate_tess(
+   const struct pvr_volcanic_sub_cmd *sub_cmd);
+uint32_t pvr_volcanic_sub_cmd_collect_tess_draw_cmds(
+   const struct pvr_volcanic_sub_cmd *sub_cmd,
+   struct pvr_volcanic_tess_draw_cmd **out,
+   uint32_t max_out);
 VkResult pvr_volcanic_expand_indirect_draws(
    struct pvr_volcanic_cmd_buffer *work,
    const struct pvr_volcanic_cmd_buffer *recorded,

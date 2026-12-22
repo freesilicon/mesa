@@ -99,6 +99,13 @@ VkResult pvr_QueuePresentKHR(VkQueue _queue,
    VK_FROM_HANDLE(pvr_queue, queue, _queue);
    VkResult result;
 
+   if (queue->volcanic_resolve_tess_guards &&
+       p_atomic_read(&queue->volcanic_tess_ovf_guard_count) > 0) {
+      result = queue->volcanic_resolve_tess_guards(queue, true);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
    result = wsi_common_queue_present(&queue->device->pdevice->wsi_device,
                                      &queue->vk,
                                      pPresentInfo);

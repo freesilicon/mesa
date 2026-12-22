@@ -3450,7 +3450,9 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
          if (jobs++)
             assert(sub->color_load_mask == 1 && !sub->color_clear_mask);
          if (count_only) {
-            assert(!pre->tess_resets.size && sub->indirect_draws.size);
+            const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
+            assert(pre->tess_resets.size == 2 * sizeof(*r));
+            assert(sub->spec_tess_hw_ind && sub->indirect_draws.size);
          } else if (levels[i] == 3 || i == 1) {
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
             assert(pre->tess_resets.size == 2 * sizeof(*r));
@@ -3493,7 +3495,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
          }
       }
       assert(jobs == (levels[i] == 32 ? 10 : levels[i] == 16 ? 2 : 1));
-      assert(dispatches == draws * (count_only ? 1 : eval_vs ? 3 : 2));
+      assert(dispatches == draws * (eval_vs ? 3 : 2));
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       p_vkDestroyPipeline(device, variant, NULL);
       p_vkDestroyShaderModule(device, gstages[1].module, NULL);
