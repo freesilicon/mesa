@@ -4144,6 +4144,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
        sub_cmd->pr_isp_zlsctl != sub_cmd->isp_zlsctl) {
       pr_frag_info = frag_info;
       pr_frag_info.isp_zlsctl = sub_cmd->pr_isp_zlsctl;
+      pr_frag_info.isp_bgobjdepth = pvr_volcanic_encode_bgobjdepth(
+         sub_cmd->pr_isp_zlsctl,
+         sub_cmd->depth_clear ? sub_cmd->ds_clear_value.depth : 1.0f);
       memcpy(pr_frag_info.zls_words, sub_cmd->pr_zls_words,
              sizeof(pr_frag_info.zls_words));
       const bool has_z = sub_cmd->zls_has_depth || sub_cmd->zls_packed_ds;
@@ -6597,26 +6600,17 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             (!previous_plain_indirect || !plain_indirect ||
              sub_cmd->geom_wait_frag);
          previous_plain_indirect = plain_indirect;
+         /* An overflowed pass is replayed in full, so nothing may be kicked
+          * between it and its replay. Clearing every attachment does not make
+          * a pass independent: it can sample or overwrite what the replay
+          * writes, or overwrite what the replay reads, and a fragment-only
+          * barrier recorded between passes leaves no trace on the sub-command.
+          */
          if (p_atomic_read(&queue->volcanic_tess_ovf_guard_count) > 0) {
-            result = pvr_volcanic_queue_resolve_tess_guards_ex(queue, false,
-                                                               false, true);
+            result = pvr_volcanic_queue_resolve_tess_guards_ex(queue, true,
+                                                               true, true);
             if (result != VK_SUCCESS)
                goto out;
-            const bool pure_indep_clear_gfx =
-               sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
-               !sub_cmd->geom_wait_frag && !sub_cmd->uses_barrier &&
-               sub_cmd->color_load_mask == 0U && !sub_cmd->depth_load &&
-               !sub_cmd->stencil_load && sub_cmd->indirect_draws.size == 0U &&
-               sub_cmd->query_ops.size == 0U &&
-               sub_cmd->pre_timestamp_ops.size == 0U &&
-               !sub_cmd->has_mem_write;
-            if (!pure_indep_clear_gfx &&
-                p_atomic_read(&queue->volcanic_tess_ovf_guard_count) > 0) {
-               result = pvr_volcanic_queue_resolve_tess_guards_ex(queue, true,
-                                                                  true, true);
-               if (result != VK_SUCCESS)
-                  goto out;
-            }
          }
          if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
             /* Pass 1.5 resets draw_cmd headers (including chunk_patch_start/end)
