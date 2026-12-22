@@ -6257,7 +6257,10 @@ VkResult pvr_volcanic_bo_cpu_view_unmap(struct pvr_device *device,
       VkResult result = ops->buffer_unmap(view->bo, false);
       view->bo = NULL;
       view->data = NULL;
-      return sync != VK_SUCCESS ? sync : result;
+      VkResult ret = sync != VK_SUCCESS ? sync : result;
+      if (ret == VK_SUCCESS && view->write && view->size > 0U && accepted_out)
+         *accepted_out = true;
+      return ret;
    }
 
    if (view->staging_bo) {
@@ -6748,7 +6751,8 @@ static void pvr_volcanic_cmd_copy_buffer_image(
       !(to_image && img->has_bptc_shadow) &&
       img->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
       buf->vma->bo_offset <= buf->vma->bo->size;
-   const bool gpu_ok = gpu_base_ok && img->memlayout == PVR_MEMLAYOUT_LINEAR;
+   const bool gpu_ok = gpu_base_ok && !img->fbcdc.bound &&
+                       img->memlayout == PVR_MEMLAYOUT_LINEAR;
 
    const uint64_t buf_size =
       gpu_ok ? MIN2(buf->vma->bo->size - buf->vma->bo_offset, buf->vk.size)
@@ -6969,6 +6973,7 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
       src_img->vk.samples == dst_img->vk.samples;
    const bool gpu_ok =
       gpu_base_ok &&
+      !src_img->fbcdc.bound && !dst_img->fbcdc.bound &&
       src_img->memlayout == PVR_MEMLAYOUT_LINEAR &&
       dst_img->memlayout == PVR_MEMLAYOUT_LINEAR;
 
