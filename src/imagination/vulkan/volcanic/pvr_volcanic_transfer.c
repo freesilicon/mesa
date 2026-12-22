@@ -32,6 +32,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
+#include "pvr_queue.h"
 #include "pvr_volcanic_blit_spv.h"
 #include "pvr_volcanic_bptc_spv.h"
 #include "pvr_volcanic_diag_telemetry.h"
@@ -389,6 +390,13 @@ struct transfer_map {
    uint8_t *data;
    VkDeviceSize base_offset;
    VkDeviceSize size;
+   struct pvr_bo *fbcdc_staging_bo;
+   struct pvr_bo *fbcdc_stencil_bo;
+   uint64_t fbcdc_row_pitch;
+   uint64_t fbcdc_stencil_pitch;
+   uint32_t fbcdc_bpp;
+   bool fbcdc_staged;
+   bool fbcdc_write;
 };
 
 static bool
@@ -522,6 +530,273 @@ static bool upload_run_range(const struct pvr_volcanic_transfer_op *ops,
    return true;
 }
 
+static VkResult fbcdc_sync_bo(struct pvr_bo *bo,
+                              bool start,
+                              bool read,
+                              bool write)
+{
+   if (!bo || !bo->bo)
+      return VK_SUCCESS;
+
+#if defined(__aarch64__)
+   if (!start && write)
+      __asm__ volatile("dsb ish" ::: "memory");
+#endif
+   const struct pvr_winsys_ops *ops = bo->bo->ws ? bo->bo->ws->ops : NULL;
+   if (ops && ops->buffer_cpu_sync)
+      return ops->buffer_cpu_sync(bo->bo, start, read, write);
+   return VK_SUCCESS;
+}
+
+static VkResult fbcdc_run_staging_xfer(struct pvr_device *device,
+                                       struct pvr_queue *queue,
+                                       struct pvr_image *image,
+                                       struct pvr_bo *staging_bo,
+                                       struct pvr_bo *stencil_bo,
+                                       uint64_t row_pitch,
+                                       uint64_t stencil_pitch,
+                                       uint32_t bpp,
+                                       bool to_image)
+{
+   if (!queue || (to_image && !queue->gfx_ctx))
+      return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
+
+   const uint32_t w = image->vk.extent.width;
+   const uint32_t h = image->vk.extent.height;
+   if (w == 0U || h == 0U || bpp == 0U || (row_pitch % bpp) != 0U)
+      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   VkDevice dev_h = pvr_device_to_handle(device);
+   const VkCommandPoolCreateInfo cpci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .queueFamilyIndex = queue->vk.queue_family_index,
+   };
+   VkCommandPool pool = VK_NULL_HANDLE;
+   VkResult res = vk_common_CreateCommandPool(dev_h, &cpci, NULL, &pool);
+   if (res != VK_SUCCESS)
+      return res;
+
+   const VkCommandBufferAllocateInfo cbai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   };
+   VkCommandBuffer cb_h = VK_NULL_HANDLE;
+   res = PVR_PER_ARCH(AllocateCommandBuffers)(dev_h, &cbai, &cb_h);
+   if (res != VK_SUCCESS) {
+      vk_common_DestroyCommandPool(dev_h, pool, NULL);
+      return res;
+   }
+
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   res = PVR_PER_ARCH(BeginCommandBuffer)(cb_h, &bi);
+   if (res != VK_SUCCESS) {
+      vk_common_DestroyCommandPool(dev_h, pool, NULL);
+      return res;
+   }
+
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, cb_h);
+   struct pvr_buffer staging_buf = {
+      .vk = { .size = staging_bo->bo->size - staging_bo->vma->bo_offset },
+      .vma = staging_bo->vma,
+      .dev_addr = staging_bo->vma->dev_addr,
+   };
+   const VkImageAspectFlags primary_aspect =
+      stencil_bo ? VK_IMAGE_ASPECT_DEPTH_BIT : image->vk.aspects;
+   const VkBufferImageCopy2 primary_region = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .bufferOffset = 0U,
+      .bufferRowLength = (uint32_t)(row_pitch / bpp),
+      .bufferImageHeight = h,
+      .imageSubresource = {
+         .aspectMask = primary_aspect,
+         .mipLevel = 0U,
+         .baseArrayLayer = 0U,
+         .layerCount = 1U,
+      },
+      .imageOffset = { 0, 0, 0 },
+      .imageExtent = { w, h, 1U },
+   };
+
+   bool ok = to_image
+      ? pvr_volcanic_try_gpu_fbcdc_b2i(cmd_buffer, &staging_buf, image, &primary_region)
+      : pvr_volcanic_try_gpu_fbcdc_i2b(cmd_buffer, &staging_buf, image, &primary_region);
+
+   if (ok && stencil_bo) {
+      struct pvr_buffer stencil_buf = {
+         .vk = { .size = stencil_bo->bo->size - stencil_bo->vma->bo_offset },
+         .vma = stencil_bo->vma,
+         .dev_addr = stencil_bo->vma->dev_addr,
+      };
+      const VkBufferImageCopy2 stencil_region = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+         .bufferOffset = 0U,
+         .bufferRowLength = (uint32_t)stencil_pitch,
+         .bufferImageHeight = h,
+         .imageSubresource = {
+            .aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT,
+            .mipLevel = 0U,
+            .baseArrayLayer = 0U,
+            .layerCount = 1U,
+         },
+         .imageOffset = { 0, 0, 0 },
+         .imageExtent = { w, h, 1U },
+      };
+      ok = to_image
+         ? pvr_volcanic_try_gpu_fbcdc_b2i(cmd_buffer, &stencil_buf, image, &stencil_region)
+         : pvr_volcanic_try_gpu_fbcdc_i2b(cmd_buffer, &stencil_buf, image, &stencil_region);
+   }
+
+   if (!ok) {
+      PVR_PER_ARCH(EndCommandBuffer)(cb_h);
+      vk_common_DestroyCommandPool(dev_h, pool, NULL);
+      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+   }
+
+   res = PVR_PER_ARCH(EndCommandBuffer)(cb_h);
+   if (res == VK_SUCCESS)
+      res = pvr_volcanic_run_internal_cmd_buffer(device, queue, cmd_buffer);
+   if (res == VK_SUCCESS && to_image && device->ws->ops->fbsc_invalidate) {
+      const uint64_t mask = pvr_volcanic_fbcdc_inval_mask(
+         image->fbcdc.slot_index, image->fbcdc.is_large);
+      res = device->ws->ops->fbsc_invalidate(device->ws, mask);
+   }
+
+   vk_common_DestroyCommandPool(dev_h, pool, NULL);
+   return res;
+}
+
+static VkResult transfer_map_fbcdc(struct pvr_device *device,
+                                   struct pvr_queue *queue,
+                                   struct pvr_image *image,
+                                   bool write,
+                                   bool preserve_existing,
+                                   struct transfer_map *map)
+{
+   /* Never map raw FBCDC headers + compressed payload directly as texels.
+    * Stage through a clean uncompressed linear BO using GPU FBCDC i2b/b2i.
+    */
+   if (!pvr_volcanic_gpu_transfer_enabled(device) || !queue ||
+       (write && !queue->gfx_ctx) ||
+       image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->vk.mip_levels != 1U ||
+       image->vk.array_layers != 1U ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       image->plane_count != 1U)
+      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   uint32_t mode = 0U, bpp = 0U;
+   if (!pvr_volcanic_fbcdc_gpu_transfer_info(image->vk.format, &mode, &bpp))
+      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+   (void)mode;
+
+   const uint32_t w = image->vk.extent.width;
+   const uint32_t h = image->vk.extent.height;
+   if (w == 0U || h == 0U || bpp == 0U || w > (UINT32_MAX - 15U) / bpp)
+      return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   const uint64_t row_pitch = align64((uint64_t)w * bpp, 16U);
+   uint64_t staging_size = 0U;
+   if (row_pitch > UINT32_MAX ||
+       __builtin_mul_overflow(row_pitch, (uint64_t)h, &staging_size) ||
+       staging_size == 0U || staging_size > SIZE_MAX)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   const bool has_stencil = image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT;
+   uint64_t stencil_pitch = 0U;
+   uint64_t stencil_size = 0U;
+   if (has_stencil) {
+      if (w > UINT32_MAX - 15U)
+         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      stencil_pitch = align64((uint64_t)w, 16U);
+      if (__builtin_mul_overflow(stencil_pitch, (uint64_t)h, &stencil_size) ||
+          stencil_size == 0U || stencil_size > SIZE_MAX)
+         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
+   struct pvr_bo *staging_bo = NULL;
+   VkResult res = pvr_bo_alloc(device,
+                               device->heaps.general_heap,
+                               staging_size,
+                               16U,
+                               PVR_BO_ALLOC_FLAG_CPU_MAPPED |
+                                  PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
+                               &staging_bo);
+   if (res != VK_SUCCESS)
+      return res;
+
+   struct pvr_bo *stencil_bo = NULL;
+   if (has_stencil) {
+      res = pvr_bo_alloc(device,
+                         device->heaps.general_heap,
+                         stencil_size,
+                         16U,
+                         PVR_BO_ALLOC_FLAG_CPU_MAPPED |
+                            PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
+                         &stencil_bo);
+      if (res != VK_SUCCESS) {
+         pvr_bo_free(device, staging_bo);
+         return res;
+      }
+   }
+
+   const bool load_existing = !write || preserve_existing;
+   if (load_existing) {
+      res = fbcdc_run_staging_xfer(device,
+                                   queue,
+                                   image,
+                                   staging_bo,
+                                   stencil_bo,
+                                   row_pitch,
+                                   stencil_pitch,
+                                   bpp,
+                                   false);
+      if (res == VK_SUCCESS)
+         res = fbcdc_sync_bo(staging_bo, true, true, write);
+      if (res == VK_SUCCESS && stencil_bo) {
+         res = fbcdc_sync_bo(stencil_bo, true, true, write);
+         if (res == VK_SUCCESS) {
+            uint8_t *dst_rows = (uint8_t *)staging_bo->bo->map;
+            const uint8_t *s_rows = (const uint8_t *)stencil_bo->bo->map;
+            for (uint32_t y = 0U; y < h; y++) {
+               uint32_t *d = (uint32_t *)(dst_rows + (uint64_t)y * row_pitch);
+               const uint8_t *s = s_rows + (uint64_t)y * stencil_pitch;
+               for (uint32_t x = 0U; x < w; x++)
+                  d[x] = (d[x] & 0x00ffffffU) | ((uint32_t)s[x] << 24);
+            }
+         }
+      }
+   } else {
+      res = fbcdc_sync_bo(staging_bo, true, false, true);
+      if (res == VK_SUCCESS && stencil_bo)
+         res = fbcdc_sync_bo(stencil_bo, true, false, true);
+   }
+
+   if (res != VK_SUCCESS) {
+      if (stencil_bo)
+         pvr_bo_free(device, stencil_bo);
+      pvr_bo_free(device, staging_bo);
+      return res;
+   }
+
+   map->image = image;
+   map->data = (uint8_t *)staging_bo->bo->map;
+   map->base_offset = 0U;
+   map->size = staging_size;
+   map->fbcdc_staging_bo = staging_bo;
+   map->fbcdc_stencil_bo = stencil_bo;
+   map->fbcdc_row_pitch = row_pitch;
+   map->fbcdc_stencil_pitch = stencil_pitch;
+   map->fbcdc_bpp = bpp;
+   map->fbcdc_staged = true;
+   map->fbcdc_write = write;
+   return VK_SUCCESS;
+}
+
 static VkResult transfer_map(struct pvr_device *device,
                              struct pvr_queue *queue,
                              VkBuffer buffer_handle,
@@ -545,6 +820,7 @@ static VkResult transfer_map(struct pvr_device *device,
    if (image && image->fbcdc.bound) {
       PVR_DIAG_XFER_RSN_ADD(write ? PVR_DIAG_XFER_FBCDC_DST
                                   : PVR_DIAG_XFER_FBCDC_SRC);
+      return transfer_map_fbcdc(device, queue, image, write, preserve_existing, map);
    }
 
    struct pvr_winsys_bo *bo = vma->bo;
@@ -594,9 +870,62 @@ static VkResult transfer_map(struct pvr_device *device,
 static VkResult transfer_unmap(struct pvr_device *device,
                                struct pvr_queue *queue,
                                struct transfer_map *map,
-                               bool *modified_out)
+                               bool modified,
+                               bool *accepted_out)
 {
-   return pvr_volcanic_bo_cpu_view_unmap(device, queue, &map->view, modified_out);
+   if (map->fbcdc_staged) {
+      VkResult res = VK_SUCCESS;
+      const bool do_writeback = map->fbcdc_write && modified;
+      if (do_writeback) {
+         if (map->fbcdc_stencil_bo) {
+            const uint32_t w = map->image->vk.extent.width;
+            const uint32_t h = map->image->vk.extent.height;
+            const uint8_t *src_rows = (const uint8_t *)map->fbcdc_staging_bo->bo->map;
+            uint8_t *s_rows = (uint8_t *)map->fbcdc_stencil_bo->bo->map;
+            for (uint32_t y = 0U; y < h; y++) {
+               const uint32_t *src =
+                  (const uint32_t *)(src_rows + (uint64_t)y * map->fbcdc_row_pitch);
+               uint8_t *s = s_rows + (uint64_t)y * map->fbcdc_stencil_pitch;
+               for (uint32_t x = 0U; x < w; x++)
+                  s[x] = (uint8_t)(src[x] >> 24);
+            }
+            res = fbcdc_sync_bo(map->fbcdc_stencil_bo, false, false, true);
+         }
+         if (res == VK_SUCCESS)
+            res = fbcdc_sync_bo(map->fbcdc_staging_bo, false, false, true);
+         if (res == VK_SUCCESS) {
+            res = fbcdc_run_staging_xfer(device,
+                                         queue,
+                                         map->image,
+                                         map->fbcdc_staging_bo,
+                                         map->fbcdc_stencil_bo,
+                                         map->fbcdc_row_pitch,
+                                         map->fbcdc_stencil_pitch,
+                                         map->fbcdc_bpp,
+                                         true);
+         }
+         if (res == VK_SUCCESS && accepted_out)
+            *accepted_out = true;
+      } else {
+         res = fbcdc_sync_bo(map->fbcdc_staging_bo, false, true, map->fbcdc_write);
+         if (map->fbcdc_stencil_bo) {
+            VkResult sres =
+               fbcdc_sync_bo(map->fbcdc_stencil_bo, false, true, map->fbcdc_write);
+            if (res == VK_SUCCESS)
+               res = sres;
+         }
+      }
+      if (map->fbcdc_stencil_bo) {
+         pvr_bo_free(device, map->fbcdc_stencil_bo);
+         map->fbcdc_stencil_bo = NULL;
+      }
+      pvr_bo_free(device, map->fbcdc_staging_bo);
+      map->fbcdc_staging_bo = NULL;
+      map->data = NULL;
+      map->fbcdc_staged = false;
+      return res;
+   }
+   return pvr_volcanic_bo_cpu_view_unmap(device, queue, &map->view, accepted_out);
 }
 
 /* Coordinates and extents are in format blocks. The whole addressed mip,
@@ -665,6 +994,23 @@ static bool image_surface_plane(const struct transfer_map *map,
       vk_format_get_plane_height(image->vk.format, plane_idx, s->extent.height);
    s->extent.width = block_count(s->extent.width, s->bw);
    s->extent.height = block_count(s->extent.height, s->bh);
+
+   if (map->fbcdc_staged) {
+      if (sub->mipLevel != 0U || sub->baseArrayLayer != 0U || s->layers != 1U ||
+          s->extent.depth != 1U || s->bw != 1U || s->bh != 1U ||
+          s->bytes != map->fbcdc_bpp)
+         return false;
+      s->row_pitch = map->fbcdc_row_pitch;
+      s->depth_pitch = map->fbcdc_row_pitch * s->extent.height;
+      s->layer_pitch = s->depth_pitch;
+      s->sample_pitch = s->depth_pitch;
+      s->twiddled = false;
+      s->twiddled_3d = false;
+      if (!range_fits(0U, s->depth_pitch, map->size))
+         return false;
+      s->base = map->data;
+      return true;
+   }
 
    VkSubresourceLayout layout;
    pvr_get_plane_subresource_layout(plane,
@@ -1791,20 +2137,28 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
                             true,
                             dst_preserve,
                             &dst);
-      if (result == VK_SUCCESS && count > 1 && dst.image->has_bptc_shadow &&
+      if (result != VK_SUCCESS) {
+         transfer_unmap(device, queue, &src, false, NULL);
+         return result;
+      }
+      bool op_modified = false;
+      if (count > 1 && dst.image && dst.image->has_bptc_shadow &&
           try_bptc_upload_run(device, op, count, &src, &dst)) {
          for (unsigned j = 0; j < count; j++)
             diag_record_xfer_op(op[j].kind);
-         if (modified_out)
-            *modified_out = true;
+         op_modified = true;
       } else {
          for (unsigned j = 0; j < count && result == VK_SUCCESS; j++)
-            result = execute_op(&op[j], &src, &dst, modified_out);
+            result = execute_op(&op[j], &src, &dst, &op_modified);
       }
       i += count;
 
-      VkResult dst_result = transfer_unmap(device, queue, &dst, modified_out);
-      VkResult src_result = transfer_unmap(device, queue, &src, NULL);
+      VkResult dst_result =
+         transfer_unmap(device, queue, &dst, op_modified,
+                        op_modified ? modified_out : NULL);
+      VkResult src_result = transfer_unmap(device, queue, &src, false, NULL);
+      if (op_modified && modified_out)
+         *modified_out = true;
       if (result != VK_SUCCESS)
          return result;
       if (dst_result != VK_SUCCESS)
