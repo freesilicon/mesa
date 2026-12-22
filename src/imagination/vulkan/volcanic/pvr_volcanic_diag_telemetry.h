@@ -187,6 +187,50 @@ enum pvr_diag_compile_stage {
    PVR_DIAG_STAGE_COMP = 6,
 };
 
+/* Opt-in per-kick GPU profiler, see pvr_kick_prof_create(). */
+enum pvr_kick_engine {
+   PVR_KICK_ENGINE_GEOM = 0,
+   PVR_KICK_ENGINE_FRAG = 1,
+   PVR_KICK_ENGINE_COMP = 2,
+   PVR_KICK_ENGINE_COUNT = 3,
+};
+
+#define PVR_KICK_DEP(_engine) (1U << PVR_KICK_ENGINE_##_engine)
+#define PVR_KICK_DEP_ALL      ((1U << PVR_KICK_ENGINE_COUNT) - 1U)
+
+enum pvr_kick_kind {
+   PVR_KICK_GEOM = 0,
+   PVR_KICK_FRAG_DRAW = 1,
+   PVR_KICK_FRAG_CLEAR = 2,
+   PVR_KICK_COMP_MAIN = 3,
+   PVR_KICK_COMP_PRE = 4, /* Tessellation/geometry shader pre-pass. */
+   PVR_KICK_WAIT = 5, /* Not a kick: external waits that later kicks follow. */
+   PVR_KICK_KIND_COUNT = 6,
+};
+
+enum pvr_kick_flag {
+   PVR_KICK_FLAG_GEOM_WAIT_FRAG = 1U << 0, /* w */
+   PVR_KICK_FLAG_BARRIER = 1U << 1, /* b */
+   PVR_KICK_FLAG_LOAD = 1U << 2, /* l */
+   PVR_KICK_FLAG_MEM_WRITE = 1U << 3, /* m */
+   PVR_KICK_FLAG_EXTERNAL = 1U << 4, /* x */
+};
+
+struct pvr_kick_info {
+   uint64_t submit_ns; /* CLOCK_MONOTONIC, taken just before the kick. */
+   uint32_t job_num; /* Shared by the geometry and fragment kicks of a pass. */
+   uint32_t draws;
+   uint32_t dispatches;
+   uint32_t width;
+   uint32_t height;
+   uint32_t samples;
+   enum pvr_kick_kind kind;
+   uint32_t deps; /* PVR_KICK_DEP() mask of engines this kick waited on. */
+   uint32_t flags; /* enum pvr_kick_flag */
+};
+
+struct pvr_kick_prof;
+
 struct pvr_diag_op_token {
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
    uint64_t start_ns;
@@ -256,6 +300,16 @@ void pvr_volcanic_diag_telemetry_compile_substep_ptr(_Atomic uint32_t **substep_
 uint64_t pvr_volcanic_diag_telemetry_alloc_add(uint64_t bytes,
                                                uint64_t *epoch_out);
 void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch);
+
+/* Returns NULL unless FREEPVR_KICK_PROFILE=1 or debug.freepvr.kick_profile=1. */
+struct pvr_kick_prof *pvr_kick_prof_create(void);
+/* Logs what is left and closes every tracked fd. */
+void pvr_kick_prof_destroy(struct pvr_kick_prof *prof);
+void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof);
+/* Takes ownership of sync_fd. Pass -1 if the kick has no fence to time. */
+void pvr_kick_prof_track(struct pvr_kick_prof *prof,
+                         const struct pvr_kick_info *info,
+                         int sync_fd);
 
 struct pvr_diag_wait_guard {
    uint8_t prev_reason;
@@ -494,6 +548,30 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
    ((void)(_patches), (void)(_lvl))
 #define PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(_tot_v, _tot_i, _reg_draws) \
    ((void)(_tot_v), (void)(_tot_i), (void)(_reg_draws))
+
+static inline struct pvr_kick_prof *pvr_kick_prof_create(void)
+{
+   return (struct pvr_kick_prof *)0;
+}
+
+static inline void pvr_kick_prof_destroy(struct pvr_kick_prof *prof)
+{
+   (void)prof;
+}
+
+static inline void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof)
+{
+   (void)prof;
+}
+
+static inline void pvr_kick_prof_track(struct pvr_kick_prof *prof,
+                                       const struct pvr_kick_info *info,
+                                       int sync_fd)
+{
+   (void)prof;
+   (void)info;
+   (void)sync_fd;
+}
 
 #endif /* PVR_VOLCANIC_DIAG_TELEMETRY */
 

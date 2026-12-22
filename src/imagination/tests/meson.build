@@ -24,7 +24,7 @@ pvr_volcanic_diag_telemetry_test = executable(
   'pvr_volcanic_diag_telemetry_test',
   files('pvr_volcanic_diag_telemetry_test.c'),
   include_directories : [
-    include_directories('../vulkan/volcanic'),
+    include_directories('../vulkan', '../vulkan/volcanic'),
     inc_imagination,
     inc_include,
     inc_src,

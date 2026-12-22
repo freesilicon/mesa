@@ -12,21 +12,30 @@
  * Emits compact (<= 3 KB) schema v1 single-line JSON at ~1 Hz over Android
  * liblog under the "FreePVRStats" tag. Holds no driver locks and makes no
  * Vulkan calls from the reporter thread.
+ *
+ * The per-kick GPU profiler ("FreePVRKickProf") at the end of this file has
+ * its own opt-in and is independent of the reporter.
  */
 
 #include "pvr_volcanic_diag_telemetry.h"
 
+#include <errno.h>
 #include <inttypes.h>
+#include <poll.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "c11/threads.h"
+#include "pvr_macros.h"
+#include "util/bitscan.h"
 #include "util/cnd_monotonic.h"
 #include "util/macros.h"
 #include "util/timespec.h"
@@ -148,19 +157,22 @@ static uint64_t pvr_diag_generate_epoch(uint64_t salt)
    return mixed != 0U ? mixed : 1U;
 }
 
-static bool pvr_diag_read_opt_in(void)
+static bool pvr_diag_opt_in(const char *prop_name, const char *env_name)
 {
 #ifdef __ANDROID__
    char prop[PROP_VALUE_MAX] = { 0 };
-   if (__system_property_get("debug.freepvr.telemetry", prop) > 0 &&
-       strcmp(prop, "1") == 0) {
+   if (__system_property_get(prop_name, prop) > 0 && strcmp(prop, "1") == 0)
       return true;
-   }
+#else
+   (void)prop_name;
 #endif
-   const char *env = getenv("FREEPVR_DIAG_TELEMETRY");
-   if (env && strcmp(env, "1") == 0)
-      return true;
-   return false;
+   const char *env = getenv(env_name);
+   return env && strcmp(env, "1") == 0;
+}
+
+static bool pvr_diag_read_opt_in(void)
+{
+   return pvr_diag_opt_in("debug.freepvr.telemetry", "FREEPVR_DIAG_TELEMETRY");
 }
 
 static void pvr_diag_atomic_max_u64(_Atomic uint64_t *dst, uint64_t val)
@@ -967,4 +979,362 @@ void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch)
          break;
       }
    }
+}
+
+/* Per-kick GPU profiler.
+ *
+ * Each kick's completion time is the time the kernel signaled its fence, read
+ * from the sync_file. There is no start time to read, so the kick is taken to
+ * start once it was submitted and everything it waits for had completed:
+ *
+ *    duration = end - max(submit, end of prior kicks on the engines in deps)
+ *
+ * That includes fence-signaling latency, GPU wake-up when idle, and contention
+ * with other engines and processes. Engines run in parallel, so the totals may
+ * add up to more than the window.
+ *
+ * All memory is allocated with the queue. The ring bounds the number of fds
+ * held; a kick that does not fit is counted as untimed, and so is the first
+ * later kick that depends on it, since its start is then unknown.
+ */
+#define PVR_KICK_PROF_LOG_TAG   "FreePVRKickProf"
+#define PVR_KICK_PROF_WINDOW_NS 5000000000ULL
+#define PVR_KICK_PROF_RING      512U
+#define PVR_KICK_PROF_TOP       5U
+#define PVR_KICK_PROF_FENCES    8U
+
+/* Histogram of microseconds: 16 linear buckets, then 16 per power of two, so a
+ * percentile is within about 3%.
+ */
+#define PVR_KICK_HIST_SUB_LOG2 4U
+#define PVR_KICK_HIST_SUB      (1U << PVR_KICK_HIST_SUB_LOG2)
+#define PVR_KICK_HIST_BUCKETS \
+   (PVR_KICK_HIST_SUB * (33U - PVR_KICK_HIST_SUB_LOG2))
+
+/* Layout of struct sync_fence_info from linux/sync_file.h. */
+struct pvr_kick_fence_info_uapi {
+   char obj_name[32];
+   char driver_name[32];
+   int32_t status;
+   uint32_t flags;
+   uint64_t timestamp_ns;
+};
+
+struct pvr_kick_record {
+   struct pvr_kick_info info;
+   uint64_t submit_id;
+   uint32_t pass;
+   int fd;
+   bool unknown_start;
+};
+
+struct pvr_kick_top {
+   struct pvr_kick_record rec;
+   uint64_t dur_ns;
+};
+
+struct pvr_kick_stats {
+   uint64_t count;
+   uint64_t total_ns;
+   uint64_t max_ns;
+   uint32_t hist[PVR_KICK_HIST_BUCKETS];
+};
+
+struct pvr_kick_prof {
+   mtx_t mtx;
+   uint32_t id;
+
+   struct pvr_kick_record ring[PVR_KICK_PROF_RING];
+   uint32_t head;
+   uint32_t count;
+
+   uint64_t submit_id;
+   uint32_t pass;
+   uint32_t last_job_num;
+
+   uint64_t engine_end_ns[PVR_KICK_ENGINE_COUNT];
+   uint32_t untimed_engines;
+
+   uint64_t window_start_ns;
+   uint64_t untimed;
+   struct pvr_kick_stats stats[PVR_KICK_KIND_COUNT];
+   struct pvr_kick_top top[PVR_KICK_PROF_TOP];
+   uint32_t top_count;
+};
+
+static const struct {
+   const char *name;
+   uint32_t engines;
+} pvr_kick_kinds[PVR_KICK_KIND_COUNT] = {
+   [PVR_KICK_GEOM] = { "geom", PVR_KICK_DEP(GEOM) },
+   [PVR_KICK_FRAG_DRAW] = { "frag.draw", PVR_KICK_DEP(FRAG) },
+   [PVR_KICK_FRAG_CLEAR] = { "frag.clear", PVR_KICK_DEP(FRAG) },
+   [PVR_KICK_COMP_MAIN] = { "comp.main", PVR_KICK_DEP(COMP) },
+   [PVR_KICK_COMP_PRE] = { "comp.pre", PVR_KICK_DEP(COMP) },
+   [PVR_KICK_WAIT] = { "wait", PVR_KICK_DEP_ALL },
+};
+
+static uint32_t pvr_kick_hist_bucket(uint64_t ns)
+{
+   const uint32_t us = (uint32_t)MIN2(ns / 1000ULL, (uint64_t)UINT32_MAX);
+   if (us < PVR_KICK_HIST_SUB)
+      return us;
+   const uint32_t shift = util_logbase2(us) - PVR_KICK_HIST_SUB_LOG2;
+   return PVR_KICK_HIST_SUB * (shift + 1U) +
+          ((us >> shift) & (PVR_KICK_HIST_SUB - 1U));
+}
+
+/* Midpoint of a bucket. */
+static uint64_t pvr_kick_hist_value_ns(uint32_t bucket)
+{
+   if (bucket < PVR_KICK_HIST_SUB)
+      return bucket * 1000ULL + 500ULL;
+   const uint32_t shift = bucket / PVR_KICK_HIST_SUB - 1U;
+   const uint64_t base = PVR_KICK_HIST_SUB + bucket % PVR_KICK_HIST_SUB;
+   return ((base << shift) * 1000ULL) + (1000ULL << shift) / 2ULL;
+}
+
+static uint64_t pvr_kick_percentile_ns(const struct pvr_kick_stats *stats,
+                                       uint32_t percent)
+{
+   const uint64_t rank = DIV_ROUND_UP(stats->count * percent, 100ULL);
+   uint64_t seen = 0U;
+   for (uint32_t i = 0U; i < PVR_KICK_HIST_BUCKETS; i++) {
+      seen += stats->hist[i];
+      if (seen >= rank)
+         return MIN2(pvr_kick_hist_value_ns(i), stats->max_ns);
+   }
+   return stats->max_ns;
+}
+
+/* Returns 0 while the kick is running, otherwise 1. *end_ns_out is then the
+ * time it completed, or 0 if it failed or the kernel reports no time.
+ */
+static int pvr_kick_fence_poll(int fd, uint64_t *end_ns_out)
+{
+   struct pvr_kick_fence_info_uapi fences[PVR_KICK_PROF_FENCES] = { 0 };
+   struct pvr_sync_file_info_uapi info = {
+      .num_fences = PVR_KICK_PROF_FENCES,
+      .sync_fence_info = (uint64_t)(uintptr_t)fences,
+   };
+   int ret;
+
+   *end_ns_out = 0U;
+   do {
+      ret = ioctl(fd, PVR_SYNC_IOC_FILE_INFO, &info);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+   if (ret < 0 || info.status < 0)
+      return 1;
+   if (info.status == 0)
+      return 0;
+
+   uint64_t end_ns = 0U;
+   for (uint32_t i = 0U; i < MIN2(info.num_fences, PVR_KICK_PROF_FENCES); i++)
+      end_ns = MAX2(end_ns, fences[i].timestamp_ns);
+   *end_ns_out = end_ns;
+   return 1;
+}
+
+static void PRINTFLIKE(1, 2) pvr_kick_prof_log(const char *fmt, ...)
+{
+   char line[256];
+   va_list args;
+   va_start(args, fmt);
+   vsnprintf(line, sizeof(line), fmt, args);
+   va_end(args);
+#ifdef __ANDROID__
+   __android_log_write(ANDROID_LOG_INFO, PVR_KICK_PROF_LOG_TAG, line);
+#else
+   fprintf(stderr, PVR_KICK_PROF_LOG_TAG ": %s\n", line);
+#endif
+}
+
+static void pvr_kick_prof_record(struct pvr_kick_prof *prof,
+                                 const struct pvr_kick_record *rec,
+                                 uint64_t dur_ns)
+{
+   struct pvr_kick_stats *stats = &prof->stats[rec->info.kind];
+   stats->count++;
+   stats->total_ns += dur_ns;
+   stats->max_ns = MAX2(stats->max_ns, dur_ns);
+   stats->hist[pvr_kick_hist_bucket(dur_ns)]++;
+
+   uint32_t pos = prof->top_count;
+   while (pos > 0U && prof->top[pos - 1U].dur_ns < dur_ns)
+      pos--;
+   if (pos == PVR_KICK_PROF_TOP)
+      return;
+   if (prof->top_count < PVR_KICK_PROF_TOP)
+      prof->top_count++;
+   memmove(&prof->top[pos + 1U], &prof->top[pos],
+           (prof->top_count - pos - 1U) * sizeof(prof->top[0]));
+   prof->top[pos] = (struct pvr_kick_top){ .rec = *rec, .dur_ns = dur_ns };
+}
+
+/* Consume completed kicks in submission order, so that everything a kick
+ * depends on has already updated engine_end_ns.
+ */
+static void pvr_kick_prof_drain(struct pvr_kick_prof *prof)
+{
+   while (prof->count > 0U) {
+      const struct pvr_kick_record *rec = &prof->ring[prof->head];
+      const uint32_t engines = pvr_kick_kinds[rec->info.kind].engines;
+      uint64_t end_ns;
+
+      if (!pvr_kick_fence_poll(rec->fd, &end_ns))
+         break;
+      close(rec->fd);
+
+      uint64_t start_ns = rec->info.submit_ns;
+      u_foreach_bit (e, rec->info.deps | engines)
+         start_ns = MAX2(start_ns, prof->engine_end_ns[e]);
+
+      if (rec->info.kind != PVR_KICK_WAIT) {
+         if (end_ns != 0U && !rec->unknown_start) {
+            pvr_kick_prof_record(prof, rec,
+                                 end_ns > start_ns ? end_ns - start_ns : 0U);
+         } else {
+            prof->untimed++;
+         }
+      }
+      u_foreach_bit (e, engines)
+         prof->engine_end_ns[e] = MAX2(prof->engine_end_ns[e], end_ns);
+
+      prof->head = (prof->head + 1U) % PVR_KICK_PROF_RING;
+      prof->count--;
+   }
+}
+
+static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
+{
+   uint64_t kicks = 0U;
+   for (uint32_t i = 0U; i < PVR_KICK_KIND_COUNT; i++)
+      kicks += prof->stats[i].count;
+
+   if (kicks != 0U || prof->untimed != 0U) {
+      pvr_kick_prof_log("q=%u win_ms=%" PRIu64 " kicks=%" PRIu64
+                        " untimed=%" PRIu64 " pending=%u",
+                        prof->id, (now_ns - prof->window_start_ns) / 1000000U,
+                        kicks, prof->untimed, prof->count);
+   }
+   for (uint32_t i = 0U; i < PVR_KICK_KIND_COUNT; i++) {
+      const struct pvr_kick_stats *stats = &prof->stats[i];
+      if (stats->count == 0U)
+         continue;
+      pvr_kick_prof_log("q=%u %s n=%" PRIu64
+                        " total_ms=%.3f p50_ms=%.3f p95_ms=%.3f max_ms=%.3f",
+                        prof->id, pvr_kick_kinds[i].name, stats->count,
+                        stats->total_ns / 1e6,
+                        pvr_kick_percentile_ns(stats, 50U) / 1e6,
+                        pvr_kick_percentile_ns(stats, 95U) / 1e6,
+                        stats->max_ns / 1e6);
+   }
+   for (uint32_t i = 0U; i < prof->top_count; i++) {
+      const struct pvr_kick_record *rec = &prof->top[i].rec;
+      const struct pvr_kick_info *info = &rec->info;
+      static const char flag_names[] = "wblmx";
+      char flags[sizeof(flag_names)];
+      uint32_t n = 0U;
+      for (uint32_t b = 0U; b < sizeof(flag_names) - 1U; b++) {
+         if (info->flags & BITFIELD_BIT(b))
+            flags[n++] = flag_names[b];
+      }
+      flags[n] = '\0';
+      pvr_kick_prof_log("q=%u top%u %s ms=%.3f submit=%" PRIu64
+                        " pass=%u job=%u rt=%ux%ux%u draws=%u disp=%u flags=%s",
+                        prof->id, i + 1U, pvr_kick_kinds[info->kind].name,
+                        prof->top[i].dur_ns / 1e6, rec->submit_id, rec->pass,
+                        info->job_num, info->width, info->height, info->samples,
+                        info->draws, info->dispatches, n != 0U ? flags : "-");
+   }
+
+   memset(prof->stats, 0, sizeof(prof->stats));
+   prof->top_count = 0U;
+   prof->untimed = 0U;
+   prof->window_start_ns = now_ns;
+}
+
+struct pvr_kick_prof *pvr_kick_prof_create(void)
+{
+   static _Atomic uint32_t next_id;
+
+   if (!pvr_diag_opt_in("debug.freepvr.kick_profile", "FREEPVR_KICK_PROFILE"))
+      return NULL;
+
+   struct pvr_kick_prof *prof = calloc(1, sizeof(*prof));
+   if (!prof)
+      return NULL;
+   mtx_init(&prof->mtx, mtx_plain);
+   prof->id = atomic_fetch_add_explicit(&next_id, 1U, memory_order_relaxed);
+   prof->window_start_ns = pvr_diag_mono_ns();
+   return prof;
+}
+
+void pvr_kick_prof_destroy(struct pvr_kick_prof *prof)
+{
+   if (!prof)
+      return;
+   pvr_kick_prof_drain(prof);
+   pvr_kick_prof_emit(prof, pvr_diag_mono_ns());
+   for (uint32_t i = 0U; i < prof->count; i++)
+      close(prof->ring[(prof->head + i) % PVR_KICK_PROF_RING].fd);
+   mtx_destroy(&prof->mtx);
+   free(prof);
+}
+
+void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof)
+{
+   mtx_lock(&prof->mtx);
+   pvr_kick_prof_drain(prof);
+   const uint64_t now_ns = pvr_diag_mono_ns();
+   if (now_ns - prof->window_start_ns >= PVR_KICK_PROF_WINDOW_NS)
+      pvr_kick_prof_emit(prof, now_ns);
+   prof->submit_id++;
+   prof->pass = 0U;
+   mtx_unlock(&prof->mtx);
+}
+
+void pvr_kick_prof_track(struct pvr_kick_prof *prof,
+                         const struct pvr_kick_info *info,
+                         int sync_fd)
+{
+   const uint32_t engines = pvr_kick_kinds[info->kind].engines;
+   const bool is_kick = info->kind != PVR_KICK_WAIT;
+
+   mtx_lock(&prof->mtx);
+   if (is_kick) {
+      if (prof->pass == 0U || info->job_num != prof->last_job_num)
+         prof->pass++;
+      prof->last_job_num = info->job_num;
+   }
+
+   if (prof->count == PVR_KICK_PROF_RING)
+      pvr_kick_prof_drain(prof);
+   if (sync_fd < 0 || prof->count == PVR_KICK_PROF_RING) {
+      if (sync_fd >= 0)
+         close(sync_fd);
+      prof->untimed += is_kick;
+      prof->untimed_engines |= engines;
+      mtx_unlock(&prof->mtx);
+      return;
+   }
+
+   /* Polling makes the kernel signal the fence from its completion interrupt,
+    * rather than when something next looks at it.
+    */
+   struct pollfd pfd = { .fd = sync_fd, .events = POLLIN };
+   (void)poll(&pfd, 1, 0);
+
+   prof->ring[(prof->head + prof->count) % PVR_KICK_PROF_RING] =
+      (struct pvr_kick_record){
+         .info = *info,
+         .submit_id = prof->submit_id,
+         .pass = prof->pass,
+         .fd = sync_fd,
+         .unknown_start =
+            (prof->untimed_engines & (info->deps | engines)) != 0U,
+      };
+   prof->count++;
+   prof->untimed_engines &= ~engines;
+   mtx_unlock(&prof->mtx);
 }
