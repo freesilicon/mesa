@@ -425,6 +425,7 @@ O_LD_BOUNDED = hw_op('ld.bounded', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_LD], 1, 6)
 O_LD_WGID = hw_op('ld.wgid', OM_ALU_RPT1, 1, 1)
 O_LD_LOCAL = hw_op('ld.local', OM_ALU_RPT1, 1, 2)
 O_ST_LOCAL = hw_op('st.local', OM_ALU_RPT1, 0, 3)
+O_ATOMIC_LOCAL = hw_op('atomic.local', OM_ALU_RPT1 + [OM_ATOM_OP, OM_S], 1, 3)
 O_LD_REGBL = hw_op('ld.regbl', OM_ALU_RPT1 + [OM_MCU_CACHE_MODE_LD], 1, 3)
 
 O_ST = hw_direct_op('st', [OM_MCU_CACHE_MODE_ST, OM_IDF], 0, 6)

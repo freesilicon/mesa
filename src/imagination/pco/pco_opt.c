@@ -1114,6 +1114,7 @@ static inline bool instr_has_side_effects(pco_instr *instr)
 
    switch (instr->op) {
    case PCO_OP_ATOMIC:
+   case PCO_OP_ATOMIC_LOCAL:
    case PCO_OP_FDSX:
    case PCO_OP_FDSY:
 
