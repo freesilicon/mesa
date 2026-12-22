@@ -7212,6 +7212,180 @@ static const uint32_t *uploaded_words(struct pvr_volcanic_cmd_buffer *cmd,
    return NULL;
 }
 
+/* Deferred draws read descriptors at submit time. Push A, defer a draw, push
+ * B and defer another: each expansion must see the set that was current when
+ * it was recorded, both for shared-register descriptors and for an indexed
+ * set that the shader fetches through its GPU copy.
+ */
+static void check_deferred_push_descriptors(
+   PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+   VkDevice device,
+   VkQueue queue,
+   const VkCommandBufferAllocateInfo *cb_alloc,
+   const VkRenderPassBeginInfo *rp_begin,
+   const VkGraphicsPipelineCreateInfo *gp_ci,
+   VkBuffer buf,
+   VkDeviceMemory buf_mem)
+{
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBeginRenderPass);
+   LOAD_DEV(vkCmdEndRenderPass);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdPushConstants);
+   LOAD_DEV(vkCmdPushDescriptorSetKHR);
+   LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCmdDrawIndirectByteCountEXT);
+   LOAD_DEV(vkMapMemory);
+   LOAD_DEV(vkUnmapMemory);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+
+   /* Three vertices of 16 bytes for vkCmdDrawIndirectByteCountEXT. */
+   const VkDeviceSize counter_offset = 2048;
+   uint8_t *mapped;
+   assert(p_vkMapMemory(device, buf_mem, 0, 4096, 0, (void **)&mapped) == VK_SUCCESS);
+   uint32_t saved_counter;
+   memcpy(&saved_counter, mapped + counter_offset, sizeof(saved_counter));
+   memcpy(mapped + counter_offset, &(uint32_t){ 48 }, sizeof(uint32_t));
+
+   for (unsigned indexed = 0; indexed < 2; indexed++) {
+      const uint32_t desc_count = indexed ? 2 : 1;
+      VkDescriptorSetLayout set_layout;
+      assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+         .bindingCount = 1,
+         .pBindings = &(VkDescriptorSetLayoutBinding){
+            0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, desc_count,
+            VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      }, NULL, &set_layout) == VK_SUCCESS);
+      const VkPushConstantRange range = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4 };
+      VkPipelineLayout layout;
+      assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &set_layout,
+         .pushConstantRangeCount = 1,
+         .pPushConstantRanges = &range,
+      }, NULL, &layout) == VK_SUCCESS);
+      VkPipelineShaderStageCreateInfo stages[] = { gp_ci->pStages[0], gp_ci->pStages[1] };
+      assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = indexed ? sizeof(indexed_ubo_frag_spv) : sizeof(draw_frag_spv),
+         .pCode = indexed ? indexed_ubo_frag_spv : draw_frag_spv,
+      }, NULL, &stages[1].module) == VK_SUCCESS);
+      VkGraphicsPipelineCreateInfo ci = *gp_ci;
+      ci.pStages = stages;
+      ci.layout = layout;
+      VkPipeline pipe;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ci, NULL, &pipe) == VK_SUCCESS);
+      assert(pvr_volcanic_pipeline_from_handle(pipe)->graphics.fs_desc_set_in_memory[0] == !!indexed);
+
+      VkCommandBuffer cb;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      p_vkCmdPushConstants(cb, layout, range.stageFlags, 0, range.size, &(uint32_t){ 0 });
+      for (unsigned push = 0; push < 2; push++) {
+         const VkDescriptorBufferInfo ubos[] = {
+            { buf, push * 512, 16 }, { buf, push * 512 + 256, 16 },
+         };
+         p_vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+                                     &(VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .descriptorCount = desc_count,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .pBufferInfo = ubos,
+         });
+         p_vkCmdDrawIndirectByteCountEXT(cb, 1, 0, buf, counter_offset, 0, 16);
+         p_vkCmdDraw(cb, 3, 1, 0, 0);
+         p_vkCmdDrawIndirectByteCountEXT(cb, 1, 0, buf, counter_offset, 0, 16);
+      }
+      /* One copy per push, shared by the draws around the direct one. */
+      assert(cmd->current_sub_cmd->indirect_draws.size);
+      assert(util_dynarray_num_elements(&cmd->push_set_snapshots,
+                                        struct pvr_descriptor_set *) == 2);
+      struct pvr_descriptor_set *const *sets = cmd->push_set_snapshots.data;
+      p_vkCmdEndRenderPass(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+      uint32_t expected[2];
+      for (unsigned i = 0; i < 2; i++) {
+         const struct pvr_buffer_descriptor *desc = sets[i]->mapping;
+         assert(sets[i] != sets[!i] && sets[i] != cmd->push_set_gfx.set);
+         for (unsigned d = 0; d < desc_count; d++)
+            assert(desc[d].addr == pvr_buffer_from_handle(buf)->dev_addr.addr +
+                                   i * 512 + d * 256);
+         assert(sets[i]->dev_addr.addr);
+         assert(!memcmp(uploaded_words(cmd, sets[i]->dev_addr, sets[i]->size / 4),
+                        sets[i]->mapping, sets[i]->size));
+         expected[i] = indexed ? sets[i]->dev_addr.addr : desc[0].addr;
+      }
+
+      /* Resubmit too: the expansion must not consume the copies. */
+      for (unsigned submit = 0; submit < 2; submit++) {
+         FILE *log = tmpfile();
+         assert(log != NULL);
+         fflush(stderr);
+         const int saved_err = dup(STDERR_FILENO);
+         assert(saved_err >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0);
+         assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1, .pCommandBuffers = &cb,
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         fflush(stderr);
+         assert(dup2(saved_err, STDERR_FILENO) >= 0);
+         close(saved_err);
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+         /* Expansion prints the shared registers it builds for each draw. */
+         rewind(log);
+         char line[4096], words[2][16];
+         unsigned seen[2] = { 0 };
+         for (unsigned i = 0; i < 2; i++)
+            snprintf(words[i], sizeof(words[i]), " %08x", expected[i]);
+         while (fgets(line, sizeof(line), log)) {
+            if (!strstr(line, "sh_buf("))
+               continue;
+            if (strstr(line, words[0])) {
+               assert(!seen[1]);
+               seen[0]++;
+            }
+            if (strstr(line, words[1]))
+               seen[1]++;
+         }
+         fclose(log);
+         assert(seen[0] && seen[1]);
+      }
+
+      assert(p_vkResetCommandBuffer(cb, 0) == VK_SUCCESS);
+      assert(!cmd->push_set_snapshots.size && !cmd->push_set_gfx.snapshot);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
+      p_vkDestroyPipeline(device, pipe, NULL);
+      p_vkDestroyShaderModule(device, stages[1].module, NULL);
+      p_vkDestroyPipelineLayout(device, layout, NULL);
+      p_vkDestroyDescriptorSetLayout(device, set_layout, NULL);
+   }
+   memcpy(mapped + counter_offset, &saved_counter, sizeof(saved_counter));
+   p_vkUnmapMemory(device, buf_mem);
+   printf("PASS: deferred draws keep the push descriptors they were recorded with\n");
+}
+
 static void inspect_ppp_terminate_words(struct pvr_volcanic_cmd_buffer *drv_cb,
                                         const struct pvr_volcanic_sub_cmd *sub_cmd,
                                         uint32_t *left_out,
@@ -12985,6 +13159,8 @@ static int run_shim_test_cache(enum fence_mode mode,
       LOAD_INST(vkGetPhysicalDeviceMemoryProperties);
       check_xfb_commands(p_vkGetDeviceProcAddr, device, queue, &cb_alloc, &rp_begin,
                          &gp_ci, buf, buf_mem);
+      check_deferred_push_descriptors(p_vkGetDeviceProcAddr, device, queue, &cb_alloc,
+                                      &rp_begin, &gp_ci, buf, buf_mem);
       check_dxvk_device_and_xfb_streams(p_vkGetPhysicalDeviceFeatures2,
                                         p_vkGetPhysicalDeviceMemoryProperties,
                                         p_vkCreateDevice,

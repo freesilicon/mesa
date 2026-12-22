@@ -1115,11 +1115,25 @@ static void pvr_volcanic_push_set_reset(
    }
    push_set->bound = false;
    push_set->bound_set = 0U;
+   push_set->snapshot = NULL;
    if (release_resources && push_set->storage) {
       vk_free(&cmd_buffer->vk.pool->alloc, push_set->storage);
       push_set->storage = NULL;
       push_set->storage_cap = 0U;
    }
+}
+
+static void
+pvr_volcanic_free_push_set_snapshots(struct pvr_volcanic_cmd_buffer *cmd_buffer)
+{
+   util_dynarray_foreach (&cmd_buffer->push_set_snapshots,
+                          struct pvr_descriptor_set *,
+                          snapshot) {
+      vk_descriptor_set_layout_unref(&cmd_buffer->device->vk,
+                                     &(*snapshot)->layout->vk);
+      vk_free(&cmd_buffer->vk.pool->alloc, *snapshot);
+   }
+   util_dynarray_fini(&cmd_buffer->push_set_snapshots);
 }
 
 #define PVR_VOLCANIC_DEFERRED_CS_SCRATCH_CAP (64U * 1024U)
@@ -1324,6 +1338,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    memset(cmd_buffer->draw.gfx_desc_sets, 0, sizeof(cmd_buffer->draw.gfx_desc_sets));
    pvr_volcanic_push_set_reset(cmd_buffer, &cmd_buffer->push_set_gfx, release_resources);
    pvr_volcanic_push_set_reset(cmd_buffer, &cmd_buffer->push_set_compute, release_resources);
+   pvr_volcanic_free_push_set_snapshots(cmd_buffer);
    memset(&cmd_buffer->xfb, 0, sizeof(cmd_buffer->xfb));
    if (release_resources || (dirty & PVR_VOLCANIC_RESET_XFB_QUERY))
       memset(&cmd_buffer->xfb_query, 0, sizeof(cmd_buffer->xfb_query));
@@ -2460,6 +2475,7 @@ VkResult PVR_PER_ARCH(AllocateCommandBuffers)(
       list_inithead(&cmd_buffer->suballoc_bo_list);
       list_inithead(&cmd_buffer->free_csb_bos);
       cmd_buffer->compute_pipeline_bos = UTIL_DYNARRAY_INIT;
+      cmd_buffer->push_set_snapshots = UTIL_DYNARRAY_INIT;
       cmd_buffer->deferred_cs_scratch = UTIL_DYNARRAY_INIT;
       pvr_volcanic_cmd_buffer_reset_state(cmd_buffer);
 
@@ -2644,6 +2660,7 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
    /* Both direct and template pushes invalidate the uploaded snapshot and
     * any cached stage template that references it, even on a partial push.
     */
+   push_set->snapshot = NULL;
    push_set->set->update_gen++;
    push_set->set->dev_addr = PVR_DEV_ADDR_INVALID;
    push_set->set->tex_state_base_idx = 0U;
@@ -2680,6 +2697,71 @@ static bool pvr_volcanic_upload_push_set(struct pvr_volcanic_cmd_buffer *cmd,
           pvr_volcanic_cmd_upload_in_heap(cmd, cmd->device->heaps.general_heap,
                                          set->size, 64U, set->mapping,
                                          &set->dev_addr) != NULL;
+}
+
+/* A deferred draw reads its descriptors at submit time, but the push set is
+ * rewritten in place by the next push. Copy its CPU state. The replay runs in
+ * a scratch command buffer that cannot recognize or upload push sets, so
+ * resolve the GPU copy now, while the recorded command buffer owns it.
+ */
+static const struct pvr_descriptor_set *
+pvr_volcanic_push_set_snapshot(struct pvr_volcanic_cmd_buffer *cmd,
+                               struct pvr_volcanic_push_set *push_set)
+{
+   if (push_set->snapshot)
+      return push_set->snapshot;
+
+   struct pvr_descriptor_set *set = push_set->set;
+   if (!pvr_volcanic_upload_push_set(cmd, set))
+      return NULL;
+
+   const size_t shadow_size = (size_t)set->size + set->tex_state_size;
+   const size_t sizes_size =
+      set->storage_image_size_count * sizeof(*set->storage_image_sizes);
+   const size_t pck_size =
+      set->storage_pck_info_count * sizeof(*set->storage_pck_info);
+   const size_t sizes_offset = ALIGN_POT(sizeof(*set), 8U);
+   const size_t shadow_offset = sizes_offset + sizes_size;
+   const size_t pck_offset = shadow_offset + ALIGN_POT(shadow_size, 8U);
+
+   uint8_t *mem = vk_alloc(&cmd->vk.pool->alloc,
+                           pck_offset + pck_size,
+                           8U,
+                           VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   struct pvr_descriptor_set **slot =
+      mem ? util_dynarray_grow(&cmd->push_set_snapshots,
+                               struct pvr_descriptor_set *, 1)
+          : NULL;
+   if (!slot) {
+      vk_free(&cmd->vk.pool->alloc, mem);
+      cmd->status = vk_error(cmd->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+
+   struct pvr_descriptor_set *copy = (struct pvr_descriptor_set *)mem;
+   *copy = *set;
+   if (set->mapping) {
+      copy->mapping = mem + shadow_offset;
+      memcpy(copy->mapping, set->mapping, set->size);
+   }
+   if (set->tex_state_mapping) {
+      copy->tex_state_mapping = mem + shadow_offset + set->size;
+      memcpy(copy->tex_state_mapping, set->tex_state_mapping,
+             set->tex_state_size);
+   }
+   if (sizes_size) {
+      copy->storage_image_sizes = (uint64_t *)(mem + sizes_offset);
+      memcpy(copy->storage_image_sizes, set->storage_image_sizes, sizes_size);
+   }
+   if (pck_size) {
+      copy->storage_pck_info = (uint32_t *)(mem + pck_offset);
+      memcpy(copy->storage_pck_info, set->storage_pck_info, pck_size);
+   }
+   vk_descriptor_set_layout_ref(&copy->layout->vk);
+
+   *slot = copy;
+   push_set->snapshot = copy;
+   return copy;
 }
 
 void PVR_PER_ARCH(CmdPushDescriptorSet2KHR)(
@@ -14107,6 +14189,15 @@ static struct pvr_volcanic_indirect_draw *
 record_view_op(struct pvr_volcanic_cmd_buffer *cmd,
                struct pvr_volcanic_sub_cmd *sub, enum pvr_volcanic_draw_op op)
 {
+   struct pvr_volcanic_push_set *push_set = &cmd->push_set_gfx;
+   const struct pvr_descriptor_set *push_snapshot = NULL;
+   if (push_set->bound &&
+       cmd->draw.gfx_desc_sets[push_set->bound_set] == push_set->set) {
+      push_snapshot = pvr_volcanic_push_set_snapshot(cmd, push_set);
+      if (!push_snapshot)
+         return NULL;
+   }
+
    /* A begin only reads counters. Captured draws and end-counter writes
     * must finish before another draw reads its arguments on the CPU.
     */
@@ -14128,6 +14219,8 @@ record_view_op(struct pvr_volcanic_cmd_buffer *cmd,
       .dynamic = cmd->vk.dynamic_graphics_state,
       .stream_offset = sub->control_stream.deferred_cs_mem.size,
    };
+   if (push_snapshot)
+      draw->state.gfx_desc_sets[push_set->bound_set] = push_snapshot;
    /* A deferred draw may change ISPCTL between two recorded direct draws. */
    if (sub->vis_test_base.addr)
       sub->last_ppp_valid = false;
