@@ -27428,6 +27428,149 @@ run_tess_prefix_order_child(const char *bvnc)
       ovf_dc->overflow = 0U;
       memset(&ovf_pdescs[0], 0, sizeof(ovf_pdescs[0]));
 
+      /* Case A3..A8: newly unlocked spec_hw_ind modes (both ovf=0 & ovf=1). */
+      for (unsigned mode_i = 0U; mode_i < 6U; mode_i++) {
+         const uint32_t saved_cclear = ovf_gfx->color_clear_mask;
+         const uint32_t saved_cload = ovf_gfx->color_load_mask;
+         const uint32_t saved_cstore = ovf_gfx->color_store_mask;
+         const bool saved_dload = ovf_gfx->depth_load;
+         const bool saved_dwrite = ovf_gfx->any_draw_writes_depth;
+         const bool saved_swrite = ovf_gfx->any_draw_writes_stencil;
+         const uint32_t saved_draws = ovf_gfx->draw_count;
+         const uint8_t saved_lmode = ovf_gfx->spec_load_replay_mode;
+         const bool saved_ubar = ovf_gfx->uses_barrier;
+         const bool saved_mid_bar = ovf_gfx->has_mid_rp_barrier;
+         const uint32_t saved_pre_ts = ovf_gfx->pre_timestamp_ops.size;
+         const uint32_t saved_post_ts = ovf_gfx->post_timestamp_ops.size;
+         struct pvr_volcanic_query_op ts_op = {
+            .kind = PVR_VOLCANIC_QUERY_OP_WRITE_TIMESTAMP,
+            .stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+         };
+
+         if (mode_i == 0U) {
+            /* A3: mixed CLEAR + LOAD single speculative draw. */
+            ovf_gfx->color_clear_mask = 1U;
+            ovf_gfx->depth_load = true;
+            ovf_gfx->any_draw_writes_depth = true;
+         } else if (mode_i == 1U) {
+            /* A4: read-only LOAD_OP_LOAD depth with multiple draws. */
+            ovf_gfx->color_load_mask = 0U;
+            ovf_gfx->depth_load = true;
+            ovf_gfx->any_draw_writes_depth = false;
+            ovf_gfx->draw_count = 3U;
+         } else if (mode_i == 2U) {
+            /* A5: depth-only LOAD_OP_LOAD min (shadow cascade) multi-draw. */
+            ovf_gfx->color_load_mask = 0U;
+            ovf_gfx->color_store_mask = 0U;
+            ovf_gfx->depth_load = true;
+            ovf_gfx->any_draw_writes_depth = true;
+            ovf_gfx->any_draw_writes_stencil = false;
+            ovf_gfx->draw_count = 3U;
+            ovf_gfx->spec_load_replay_mode = PVR_VOLCANIC_SPEC_LOAD_DEPTH_MIN;
+         } else if (mode_i == 3U) {
+            /* A6: opaque full-mask color+depth LEQUAL LOAD_OP_LOAD multi-draw. */
+            ovf_gfx->color_load_mask = 1U;
+            ovf_gfx->color_store_mask = 1U;
+            ovf_gfx->depth_load = true;
+            ovf_gfx->any_draw_writes_depth = true;
+            ovf_gfx->any_draw_writes_stencil = false;
+            ovf_gfx->draw_count = 3U;
+            ovf_gfx->spec_load_replay_mode = PVR_VOLCANIC_SPEC_LOAD_LEQUAL_OPAQUE;
+         } else if (mode_i == 4U) {
+            /* A7: pre/post WRITE_TIMESTAMP ops around speculative pass. */
+            util_dynarray_append(&ovf_gfx->pre_timestamp_ops, ts_op);
+            ts_op.stage = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+            util_dynarray_append(&ovf_gfx->post_timestamp_ops, ts_op);
+         } else {
+            /* A8: uses_barrier=true without mid-RP barrier (unsplit no-op). */
+            ovf_gfx->uses_barrier = true;
+            ovf_gfx->has_mid_rp_barrier = false;
+         }
+
+         for (unsigned ovf_v = 0U; ovf_v <= 1U; ovf_v++) {
+            assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
+            g_tess_ovf_cdm_spy.compute_calls = 0U;
+            g_tess_ovf_cdm_spy.null_calls = 0U;
+            g_tess_ovf_cdm_spy.render_calls = 0U;
+            g_tess_ovf_cdm_spy.wait_calls = 0U;
+            ovf_dc->overflow = ovf_v;
+            if (ovf_v) {
+               ovf_pdescs[0] = (struct pvr_volcanic_tess_patch_desc){
+                  .vtx_count = 4U, .idx_count = 6U,
+               };
+            }
+            g_tess_ovf_cdm_spy.track_new_syncs = true;
+            tess_ovf_cdm_spy_track_sync(pvr_q->volcanic_geom_wait_sync);
+            tess_ovf_cdm_spy_track_sync(pvr_q->volcanic_wait_sync);
+            assert(p_vkQueueSubmit(queue, 1U, &ovf_si, VK_NULL_HANDLE) == VK_SUCCESS);
+            tess_ovf_cdm_spy_untrack_all();
+            assert(g_tess_ovf_cdm_spy.wait_calls == 0U);
+            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+            assert(g_tess_ovf_cdm_spy.compute_calls == (ovf_v ? 2U : 1U));
+            ovf_dc->overflow = 0U;
+            memset(&ovf_pdescs[0], 0, sizeof(ovf_pdescs[0]));
+         }
+
+         ovf_gfx->color_clear_mask = saved_cclear;
+         ovf_gfx->color_load_mask = saved_cload;
+         ovf_gfx->color_store_mask = saved_cstore;
+         ovf_gfx->depth_load = saved_dload;
+         ovf_gfx->any_draw_writes_depth = saved_dwrite;
+         ovf_gfx->any_draw_writes_stencil = saved_swrite;
+         ovf_gfx->draw_count = saved_draws;
+         ovf_gfx->spec_load_replay_mode = saved_lmode;
+         ovf_gfx->uses_barrier = saved_ubar;
+         ovf_gfx->has_mid_rp_barrier = saved_mid_bar;
+         ovf_gfx->pre_timestamp_ops.size = saved_pre_ts;
+         ovf_gfx->post_timestamp_ops.size = saved_post_ts;
+      }
+
+      /* Case A9..A11: negative soundness guards MUST stay non-speculative. */
+      for (unsigned neg_i = 0U; neg_i < 3U; neg_i++) {
+         const uint32_t saved_cload = ovf_gfx->color_load_mask;
+         const uint32_t saved_draws = ovf_gfx->draw_count;
+         const uint8_t saved_lmode = ovf_gfx->spec_load_replay_mode;
+         const bool saved_mid_bar = ovf_gfx->has_mid_rp_barrier;
+         const uint32_t saved_post_ts = ovf_gfx->post_timestamp_ops.size;
+
+         if (neg_i == 0U) {
+            /* A9: multi-draw LOAD_OP_LOAD with BLOCKED (e.g. blend/partial mask). */
+            ovf_gfx->color_load_mask = 1U;
+            ovf_gfx->draw_count = 2U;
+            ovf_gfx->spec_load_replay_mode = PVR_VOLCANIC_SPEC_LOAD_BLOCKED;
+         } else if (neg_i == 1U) {
+            /* A10: mid-RP barrier in non-dynamic render pass. */
+            ovf_gfx->has_mid_rp_barrier = true;
+         } else {
+            /* A11: non-timestamp query op inside post_timestamp_ops. */
+            struct pvr_volcanic_query_op bad_op = {
+               .kind = PVR_VOLCANIC_QUERY_OP_END_OCCLUSION,
+            };
+            util_dynarray_append(&ovf_gfx->post_timestamp_ops, bad_op);
+         }
+
+         assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
+         g_tess_ovf_cdm_spy.compute_calls = 0U;
+         g_tess_ovf_cdm_spy.wait_calls = 0U;
+         ovf_dc->overflow = 0U;
+         g_tess_ovf_cdm_spy.track_new_syncs = true;
+         tess_ovf_cdm_spy_track_sync(pvr_q->volcanic_geom_wait_sync);
+         tess_ovf_cdm_spy_track_sync(pvr_q->volcanic_wait_sync);
+         assert(p_vkQueueSubmit(queue, 1U, &ovf_si, VK_NULL_HANDLE) == VK_SUCCESS);
+         tess_ovf_cdm_spy_untrack_all();
+         assert(g_tess_ovf_cdm_spy.wait_calls == 1U);
+         assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+         ovf_gfx->color_load_mask = saved_cload;
+         ovf_gfx->draw_count = saved_draws;
+         ovf_gfx->spec_load_replay_mode = saved_lmode;
+         ovf_gfx->has_mid_rp_barrier = saved_mid_bar;
+         ovf_gfx->post_timestamp_ops.size = saved_post_ts;
+      }
+
       /* Case A: non-speculative (simultaneous_use) heavy gfx -> independent
        * tess_ovf waits ONLY on Pass 1 CDM fence, preserves prior frag sync,
        * and overlaps Pass 2 CDM with frag.
