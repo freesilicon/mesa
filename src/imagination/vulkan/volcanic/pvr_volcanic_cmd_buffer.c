@@ -6874,6 +6874,8 @@ static void pvr_volcanic_cmd_copy_buffer_image(
          handled = pvr_volcanic_try_gpu_d32s8_b2i(cmd_buffer, buf, img, r, to_image, rej_ptr);
       } else if (gpu_base_ok && img->memlayout == PVR_MEMLAYOUT_TWIDDLED) {
          handled = pvr_volcanic_try_gpu_twiddle_b2i(cmd_buffer, buf, img, r, to_image, rej_ptr);
+      } else if (to_image && gpu_base_ok && img->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
+         handled = pvr_volcanic_try_gpu_twiddle3d_b2i(cmd_buffer, buf, img, r, rej_ptr);
       } else if (track_b2i_rej) {
          if (!gpu_xfer_en)
             b2i_rej |= PVR_DIAG_B2I_REJ_GPU_DISABLED;
