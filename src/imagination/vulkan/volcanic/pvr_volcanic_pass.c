@@ -860,16 +860,25 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          mb ? mb->srcStageMask : (VkPipelineStageFlags2)dep->srcStageMask;
       const VkPipelineStageFlags2 dst =
          mb ? mb->dstStageMask : (VkPipelineStageFlags2)dep->dstStageMask;
-      if (src != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT &&
-          src != VK_PIPELINE_STAGE_2_NONE &&
+      if (pvr_volcanic_barrier_src_includes_frag(src) &&
+          dst != VK_PIPELINE_STAGE_2_NONE &&
           !pvr_volcanic_stages_are_frag_only(dst)) {
-         /* An outgoing dependency orders the next kick, not this pass's
-          * geometry. A pass can have both incoming and outgoing edges.
-          */
-         if (dep->dstSubpass == VK_SUBPASS_EXTERNAL)
-            pass->external_geom_wait_frag = true;
-         else
-            pass->geom_wait_frag = true;
+         const VkAccessFlags2 dst_acc =
+            mb ? mb->dstAccessMask : (VkAccessFlags2)dep->dstAccessMask;
+         const bool attachment_only =
+            dep->dstSubpass != VK_SUBPASS_EXTERNAL &&
+            dst_acc != 0ULL &&
+            (dst_acc & ~PVR_VOLCANIC_ATTACHMENT_ONLY_ACCESS) == 0ULL &&
+            pvr_volcanic_stages_are_graphics_only(dst);
+         if (!attachment_only) {
+            /* An outgoing dependency orders the next kick, not this pass's
+             * geometry. A pass can have both incoming and outgoing edges.
+             */
+            if (dep->dstSubpass == VK_SUBPASS_EXTERNAL)
+               pass->external_geom_wait_frag = true;
+            else
+               pass->geom_wait_frag = true;
+         }
       }
    }
 

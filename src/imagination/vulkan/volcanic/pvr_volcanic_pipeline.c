@@ -56,7 +56,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          32U
+#define PVR_VOLCANIC_CACHE_VERSION          33U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -144,6 +144,7 @@ struct pvr_volcanic_gfx_cache_header {
    bool vs_has_viewport;
    bool vs_has_layer;
    bool vs_writes_memory;
+   bool vs_reads_global_mem;
    uint16_t vs_clip_cull_planes;
    uint32_t vs_output_clip_planes;
    pco_range vs_point_sampler;
@@ -567,7 +568,8 @@ struct pvr_volcanic_cs_cache_wire_header {
 #define PVR_VOLCANIC_GFX_VS_FLAG_HAS_PUSH_CONST        (1U << 11)
 #define PVR_VOLCANIC_GFX_VS_FLAG_HAS_F32_MASKS         (1U << 12)
 #define PVR_VOLCANIC_GFX_VS_FLAG_WRITES_MEM            (1U << 13)
-#define PVR_VOLCANIC_GFX_VS_FLAG_MASK                  0x3fffU
+#define PVR_VOLCANIC_GFX_VS_FLAG_READS_GLOBAL_MEM      (1U << 14)
+#define PVR_VOLCANIC_GFX_VS_FLAG_MASK                  0x7fffU
 
 #define PVR_VOLCANIC_GFX_VS_RANGE_VIEW_INDEX           (1U << 0)
 #define PVR_VOLCANIC_GFX_VS_RANGE_XFB                  (1U << 1)
@@ -1156,6 +1158,8 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
          vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_LAYER;
       if (hdr->vs_writes_memory)
          vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_WRITES_MEM;
+      if (hdr->vs_reads_global_mem)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_READS_GLOBAL_MEM;
       if (hdr->vertex_pds_info.has_vertex_id)
          vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_VERTEX_ID;
       if (hdr->vertex_pds_info.has_instance_id)
@@ -1441,6 +1445,8 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
       hdr->vs_has_viewport = (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_VIEWPORT) != 0U;
       hdr->vs_has_layer = (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_LAYER) != 0U;
       hdr->vs_writes_memory = (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_WRITES_MEM) != 0U;
+      hdr->vs_reads_global_mem =
+         (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_READS_GLOBAL_MEM) != 0U;
       hdr->vs_clip_cull_planes = vw.vs_clip_cull_planes;
       hdr->vs_output_clip_planes = vw.vs_output_clip_planes;
       hdr->vs_usc_temps = vw.vs_usc_temps;
@@ -3570,6 +3576,45 @@ static void pvr_volcanic_init_fragment_data(
          }
       }
    }
+}
+
+static bool
+pvr_volcanic_nir_uses_global_mem(const nir_shader *nir)
+{
+   if (!nir)
+      return false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_global:
+            case nir_intrinsic_load_global_bounded:
+            case nir_intrinsic_load_global_2x32:
+            case nir_intrinsic_load_global_offset:
+            case nir_intrinsic_load_global_constant:
+            case nir_intrinsic_load_global_constant_offset:
+            case nir_intrinsic_load_global_constant_bounded:
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_store_global_2x32:
+            case nir_intrinsic_store_global_offset:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_2x32:
+            case nir_intrinsic_global_atomic_pco:
+            case nir_intrinsic_global_atomic_swap:
+            case nir_intrinsic_global_atomic_swap_2x32:
+            case nir_intrinsic_global_atomic_swap_pco:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
 }
 
 static bool pvr_volcanic_nir_uses_intrinsic(const nir_shader *nir,
@@ -6506,6 +6551,7 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.vs_has_viewport = src->graphics.vs_has_viewport;
          dst->graphics.vs_has_layer = src->graphics.vs_has_layer;
          dst->graphics.vs_writes_memory = src->graphics.vs_writes_memory;
+         dst->graphics.vs_reads_global_mem = src->graphics.vs_reads_global_mem;
          dst->graphics.vs_clip_cull_planes = src->graphics.vs_clip_cull_planes;
          dst->graphics.vs_output_clip_planes = src->graphics.vs_output_clip_planes;
          dst->graphics.vs_point_sampler = src->graphics.vs_point_sampler;
@@ -6757,6 +6803,7 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    bool vs_has_viewport;
    bool vs_has_layer;
    bool vs_writes_memory;
+   bool vs_reads_global_mem;
    uint16_t vs_clip_cull_planes;
    uint32_t vs_output_clip_planes;
    pco_range vs_point_sampler;
@@ -6967,6 +7014,7 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                   pipeline->graphics.vs_has_viewport = hdr->vs_has_viewport;
                   pipeline->graphics.vs_has_layer = hdr->vs_has_layer;
                   pipeline->graphics.vs_writes_memory = hdr->vs_writes_memory;
+                     pipeline->graphics.vs_reads_global_mem = hdr->vs_reads_global_mem;
                   pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
                   pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
                   pipeline->graphics.vs_point_sampler = hdr->vs_point_sampler;
@@ -7215,6 +7263,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
    pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
    pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
    pipeline->graphics.vs_writes_memory = vs_nir->info.writes_memory;
+   pipeline->graphics.vs_reads_global_mem =
+      pvr_volcanic_nir_uses_global_mem(vs_nir);
 
    struct pvr_volcanic_vertex_pds_info vpds = { 0 };
    if (sdata->common.sys_vals[SYSTEM_VALUE_VERTEX_ID_ZERO_BASE].count > 0U) {
@@ -7296,6 +7346,7 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
          hdr->vs_has_viewport = pipeline->graphics.vs_has_viewport;
          hdr->vs_has_layer = pipeline->graphics.vs_has_layer;
          hdr->vs_writes_memory = pipeline->graphics.vs_writes_memory;
+         hdr->vs_reads_global_mem = pipeline->graphics.vs_reads_global_mem;
          hdr->vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
          hdr->vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
          hdr->vs_point_sampler = pipeline->graphics.vs_point_sampler;
@@ -8807,6 +8858,11 @@ static VkResult pvr_volcanic_gpl_link_lto(
          tcs_nir->info.writes_memory ||
          tes_nir->info.writes_memory ||
          (gs_nir && gs_nir->info.writes_memory);
+      pipeline->graphics.vs_reads_global_mem =
+         pvr_volcanic_nir_uses_global_mem(vs_nir) ||
+         pvr_volcanic_nir_uses_global_mem(tcs_nir) ||
+         pvr_volcanic_nir_uses_global_mem(tes_nir) ||
+         pvr_volcanic_nir_uses_global_mem(gs_nir);
       pipeline->graphics.tcs_subgroup_size =
          tcs_nir->info.api_subgroup_size ? tcs_nir->info.api_subgroup_size
                                          : pipeline->target_info.subgroup_size;
@@ -8838,6 +8894,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
    } else if (vs_nir && gs_nir) {
       pipeline->graphics.vs_writes_memory =
          vs_nir->info.writes_memory || gs_nir->info.writes_memory;
+      pipeline->graphics.vs_reads_global_mem =
+         pvr_volcanic_nir_uses_global_mem(vs_nir) ||
+         pvr_volcanic_nir_uses_global_mem(gs_nir);
       pipeline->graphics.gs_subgroup_size =
          gs_nir->info.api_subgroup_size ? gs_nir->info.api_subgroup_size
                                         : pipeline->target_info.subgroup_size;
@@ -8990,6 +9049,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
       pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
       pipeline->graphics.vs_writes_memory |= vs_nir->info.writes_memory;
+      pipeline->graphics.vs_reads_global_mem |=
+         pvr_volcanic_nir_uses_global_mem(vs_nir);
       result = pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
       if (result != VK_SUCCESS)
          return result;
@@ -9710,6 +9771,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.vs_has_viewport = hdr->vs_has_viewport;
                      pipeline->graphics.vs_has_layer = hdr->vs_has_layer;
                      pipeline->graphics.vs_writes_memory = hdr->vs_writes_memory;
+                     pipeline->graphics.vs_reads_global_mem = hdr->vs_reads_global_mem;
                      pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
                      pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
                      pipeline->graphics.vs_point_sampler = hdr->vs_point_sampler;
@@ -10058,6 +10120,11 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             tcs_nir->info.writes_memory ||
             tes_nir->info.writes_memory ||
             (gs_nir && gs_nir->info.writes_memory);
+         pipeline->graphics.vs_reads_global_mem =
+            pvr_volcanic_nir_uses_global_mem(vs_nir) ||
+            pvr_volcanic_nir_uses_global_mem(tcs_nir) ||
+            pvr_volcanic_nir_uses_global_mem(tes_nir) ||
+            pvr_volcanic_nir_uses_global_mem(gs_nir);
          pipeline->graphics.tcs_subgroup_size =
             tcs_nir->info.api_subgroup_size ? tcs_nir->info.api_subgroup_size
                                             : pipeline->target_info.subgroup_size;
@@ -10093,6 +10160,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
          pipeline->graphics.vs_writes_memory =
             vs_nir->info.writes_memory || gs_nir->info.writes_memory;
+         pipeline->graphics.vs_reads_global_mem =
+            pvr_volcanic_nir_uses_global_mem(vs_nir) ||
+            pvr_volcanic_nir_uses_global_mem(gs_nir);
          pipeline->graphics.gs_subgroup_size =
             gs_nir->info.api_subgroup_size ? gs_nir->info.api_subgroup_size
                                            : pipeline->target_info.subgroup_size;
@@ -10210,6 +10280,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
          pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
          pipeline->graphics.vs_writes_memory |= vs_nir->info.writes_memory;
+      pipeline->graphics.vs_reads_global_mem |=
+         pvr_volcanic_nir_uses_global_mem(vs_nir);
 
          result = pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
       }
@@ -10440,6 +10512,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             gfx_hdr.vs_has_viewport = pipeline->graphics.vs_has_viewport;
             gfx_hdr.vs_has_layer = pipeline->graphics.vs_has_layer;
             gfx_hdr.vs_writes_memory = pipeline->graphics.vs_writes_memory;
+            gfx_hdr.vs_reads_global_mem = pipeline->graphics.vs_reads_global_mem;
             gfx_hdr.vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
             gfx_hdr.vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
             gfx_hdr.vs_point_sampler = pipeline->graphics.vs_point_sampler;

@@ -31,6 +31,7 @@
 #include "vk_command_buffer.h"
 #include "vk_object.h"
 #include "vk_pipeline_layout.h"
+#include "vk_synchronization.h"
 
 #define PVR_VOLCANIC_MAX_VERTEX_BINDINGS 16U
 #define PVR_VOLCANIC_MAX_VERTEX_ATTRIBS 32U
@@ -310,6 +311,7 @@ struct pvr_volcanic_pipeline {
          bool fs_uses_discard;
          bool fs_writes_memory;
          bool vs_writes_memory;
+         bool vs_reads_global_mem;
          uint8_t fs_color_write_mask;
 
          /* Per-set FS shared-register descriptor ranges (from
@@ -587,11 +589,56 @@ enum pvr_volcanic_cdm_bisect_mode {
     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | \
     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)
 
+#define PVR_VOLCANIC_ALL_GRAPHICS_STAGES                  \
+   (VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |               \
+    VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |                \
+    VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |                 \
+    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |      \
+    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |               \
+    VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT | \
+    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT | \
+    VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |             \
+    VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |   \
+    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |        \
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |             \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |         \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |     \
+    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |                \
+    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)
+
+#define PVR_VOLCANIC_ATTACHMENT_ONLY_ACCESS               \
+   (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |               \
+    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |              \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |       \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |      \
+    VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)
+
 static inline bool
 pvr_volcanic_stages_are_frag_only(VkPipelineStageFlags2 dst_stage_mask)
 {
    return dst_stage_mask != 0ULL &&
           (dst_stage_mask & ~PVR_VOLCANIC_FRAG_ONLY_STAGES) == 0ULL;
+}
+
+static inline bool
+pvr_volcanic_stages_are_graphics_only(VkPipelineStageFlags2 stage_mask)
+{
+   return stage_mask != 0ULL &&
+          (stage_mask & ~PVR_VOLCANIC_ALL_GRAPHICS_STAGES) == 0ULL;
+}
+
+static inline bool
+pvr_volcanic_barrier_src_includes_frag(VkPipelineStageFlags2 src_stages)
+{
+   if (src_stages == VK_PIPELINE_STAGE_2_NONE ||
+       src_stages == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
+      return false;
+
+   const VkPipelineStageFlags2 expanded = vk_expand_src_stage_flags2(src_stages);
+   return (expanded & (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)) != 0ULL;
 }
 
 static inline enum pvr_volcanic_cdm_bisect_mode
@@ -1104,6 +1151,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t sls_stride;
    bool disable_pixel_merging;
    bool geom_wait_frag;
+   bool check_geom_hazard;
    bool is_gs_pre_compute;
    uint32_t clear_value_count;
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
@@ -1565,6 +1613,7 @@ struct pvr_volcanic_cmd_buffer {
    bool dyn_depth_store;
    bool dyn_stencil_store;
    bool geom_wait_frag_pending;
+   bool geom_hazard_check_pending;
    uint32_t subpass_idx;
    VkRect2D render_area;
    struct pvr_volcanic_attachment_state *attachments;
