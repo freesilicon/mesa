@@ -2797,6 +2797,7 @@ struct vemit_ctx {
    bool wf0_from_mov_d0; /* W0 bit armed by graphics D0 PCK/UNPCK */
    bool uvsw_d0_pending; /* Async graphics UVSW_WRITE or SMP outstanding on D0 */
    bool d0_has_uvsw;
+   bool d0_waited_wf1; /* A sample on D0 waits for all of the current W1 run. */
    uint8_t d0_inflight_count;
    BITSET_DECLARE(uvsw_d0_reads, VWF_REG_COUNT);
    BITSET_DECLARE(smp_d0_writes, VWF_REG_COUNT);
@@ -2907,6 +2908,8 @@ static void vemit_clear_wait(struct vemit_ctx *vc, uint8_t wait)
       vc->wf_stores &= ~fence;
       if (fence == 1U)
          vc->wf0_from_mov_d0 = false;
+      else
+         vc->d0_waited_wf1 = false;
       if (vc->wf_tail.fence == fence)
          vc->wf_tail.fence = 0;
    }
@@ -3124,6 +3127,9 @@ static bool vemit_wf_split_wait(struct vemit_ctx *vc, uint8_t *wait)
 
 static void vemit_clear_d0_state(struct vemit_ctx *vc)
 {
+   /* The run a sample waited for is done once the sample is. */
+   if (vc->d0_waited_wf1)
+      vemit_clear_wait(vc, 2U);
    vc->uvsw_d0_pending = false;
    vc->d0_has_uvsw = false;
    vc->d0_inflight_count = 0U;
@@ -3174,13 +3180,15 @@ static bool vemit_drain_uvsw_d0(struct vemit_ctx *vc)
 static void vemit_wf_issue_wait(struct vemit_ctx *vc,
                                 const struct vwf_access *access, uint8_t wait)
 {
-   /* An inline W1 wait orders the SMP after its coordinate producer, but
-    * does not stop a younger ALU packet from overwriting a producer input.
-    * Carry the run's reads into D0 after checking the old D0 batch and
-    * before retiring W1. W0 conflicts use a separate CTRL wait instead.
+   /* An inline W1 wait holds back only the sample, not the packets behind it.
+    * Those can still run ahead of the W1 run and of everything that run waited
+    * for, so leave W1 armed until a later packet waits on it or D0 drains.
+    * W0 conflicts use a separate CTRL wait, which does hold back later packets.
     */
-   if (access->async_smp && (wait & 2U))
-      BITSET_OR(vc->uvsw_d0_reads, vc->uvsw_d0_reads, vc->wf[1].reads);
+   if (access->async_smp && (wait & 2U)) {
+      vc->d0_waited_wf1 = true;
+      wait &= ~2U;
+   }
 
    vemit_clear_wait(vc, wait);
 }
@@ -3298,6 +3306,8 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
 
    if (*prod) {
       assert(!(*wait & *prod));
+      if (*prod == 2U)
+         vc->d0_waited_wf1 = false;
       struct vwf_fence *fence = &vc->wf[*prod >> 1U];
       for (unsigned i = 0; i < ARRAY_SIZE(access->dst); i++)
          vwf_mark(fence->writes, access->dst[i]);
