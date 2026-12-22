@@ -421,6 +421,29 @@ main(void)
    CHECK(atomic_load_explicit(&g_diag.wait_reason_count[PVR_DIAG_WAIT_APP],
                               memory_order_relaxed) == 1U);
 
+   /* Mid-submit internal RT slot stall pattern: WAIT_INTERNAL with suppressed
+    * inner vk_sync_wait bills wait.int, never wait.app, and restores APP. */
+   {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INTERNAL);
+      struct pvr_diag_op_token outer = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+      CHECK(outer.active == 1U);
+      {
+         PVR_DIAG_SUPPRESS_FENCE_WAIT_SCOPE();
+         struct pvr_diag_op_token inner = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
+         CHECK(inner.active == 0U);
+         PVR_DIAG_OP_END(inner);
+      }
+      outer.start_ns -= 5ULL * 1000000ULL;
+      PVR_DIAG_OP_END(outer);
+   }
+   CHECK(g_diag_wait_reason == PVR_DIAG_WAIT_APP);
+   CHECK(atomic_load_explicit(&g_diag.wait_reason_count[PVR_DIAG_WAIT_INTERNAL],
+                              memory_order_relaxed) == 1U);
+   CHECK(atomic_load_explicit(&g_diag.wait_reason_ns[PVR_DIAG_WAIT_INTERNAL],
+                              memory_order_relaxed) >= 5ULL * 1000000ULL);
+   CHECK(atomic_load_explicit(&g_diag.wait_reason_count[PVR_DIAG_WAIT_APP],
+                              memory_order_relaxed) == 1U);
+
    /* compile_stall: omitted when oldest op is not compile or age < 2000 ms,
     * emitted with exact fields when oldest op is compile and age >= 2000 ms,
     * emits sub and optional vs_hash/vs_words when paired, resets sub on phase
