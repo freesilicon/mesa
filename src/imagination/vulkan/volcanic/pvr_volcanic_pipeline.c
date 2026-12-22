@@ -56,7 +56,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          33U
+#define PVR_VOLCANIC_CACHE_VERSION          34U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -345,11 +345,12 @@ pvr_volcanic_hash_pipeline_layout(struct mesa_blake3 *ctx,
 
       const struct pvr_descriptor_set_layout *set_layout =
          vk_to_pvr_descriptor_set_layout(layout->set_layouts[s]);
-      uint32_t sl_meta[4] = {
+      uint32_t sl_meta[] = {
          set_layout->stage_flags,
          set_layout->size,
          set_layout->dynamic_buffer_count,
          set_layout->binding_count,
+         set_layout->in_memory,
       };
       _mesa_blake3_update(ctx, sl_meta, sizeof(sl_meta));
       for (uint32_t b = 0U; b < set_layout->binding_count; b++) {
@@ -367,6 +368,7 @@ pvr_volcanic_hash_pipeline_layout(struct mesa_blake3 *ctx,
             lb->tex_state_offset,
             lb->tex_state_stride,
             lb->mutable_types_mask,
+            lb->flags,
          };
          _mesa_blake3_update(ctx, lb_meta, sizeof(lb_meta));
       }
@@ -7180,11 +7182,11 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       (vs_nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ)) != 0;
    pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, stage_layout, pipeline, NULL, allow_psiz);
 
-   if (vs_data.common.vtxins > 32U) {
+   if (vs_data.common.vtxins > 128U) {
       pvr_volcanic_diag_compile_end_stage();
       PVR_DIAG_OP_END(diag_vs_tok);
       return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "Volcanic GPL VS requires %u input dwords (maximum 32)",
+                       "Volcanic GPL VS requires %u input dwords (maximum 128)",
                        vs_data.common.vtxins);
    }
 

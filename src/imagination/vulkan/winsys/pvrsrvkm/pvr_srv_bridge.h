@@ -94,7 +94,8 @@
 #define PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D2 12UL
 
 /* DDK 25.3 function IDs. Groups and IDs not listed here are either shared with
- * the definitions above or unused by the winsys.
+ * the definitions above or unused by the winsys. The event object calls are the
+ * same on DDK 26.1.
  */
 #define PVR_SRV_BRIDGE_SRVCORE_ACQUIREGLOBALEVENTOBJECT_DDK25 2U
 #define PVR_SRV_BRIDGE_SRVCORE_RELEASEGLOBALEVENTOBJECT_DDK25 3U
@@ -214,8 +215,16 @@
 #define PVR_SRV_DDK25_VERSION_BUILD 6908880U
 #define PVR_SRV_DDK25_BUILD_OPTIONS 0x80020018U
 
-/* Build option which is cleared by release builds of the DDK 26.1 kernel. */
-#define PVR_SRV_DDK25_BUILD_OPTION_BIT3 BITFIELD_BIT(3U)
+#define PVR_SRV_DDK26_VERSION_MAJ 26U
+#define PVR_SRV_DDK26_VERSION_MIN 1U
+#define PVR_SRV_DDK26_VERSION_BUILD 6967606U
+/* Release builds of the DDK 26.1 kernel clear bit 3, other builds of the same
+ * version set it. The kernel only accepts the options it was built with.
+ */
+#define PVR_SRV_DDK26_BUILD_OPTION_BIT3 BITFIELD_BIT(3U)
+#define PVR_SRV_DDK26_BUILD_OPTIONS_RELEASE 0x80020010U
+#define PVR_SRV_DDK26_BUILD_OPTIONS \
+   (PVR_SRV_DDK26_BUILD_OPTIONS_RELEASE | PVR_SRV_DDK26_BUILD_OPTION_BIT3)
 
 /*! This flags gets set if the client is 64 Bit compatible. */
 #define PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT BITFIELD_BIT(5U)
@@ -1404,12 +1413,15 @@ pvr_srv_lookup_abi(uint32_t ddk_major, uint32_t ddk_minor, uint32_t ddk_build)
          .rgxta3d_kick_ta3d2 = PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D2_DDK25,
       },
       {
-         .ddk_major = 26U,
-         .ddk_minor = 1U,
-         .ddk_build = 6967606U,
-         .build_options = 0x80020018U,
+         .ddk_major = PVR_SRV_DDK26_VERSION_MAJ,
+         .ddk_minor = PVR_SRV_DDK26_VERSION_MIN,
+         .ddk_build = PVR_SRV_DDK26_VERSION_BUILD,
+         .build_options = PVR_SRV_DDK26_BUILD_OPTIONS_RELEASE,
+         .fallback_build_options = PVR_SRV_DDK26_BUILD_OPTIONS,
          .is_ddk25_plus = true,
          .has_sync_prim_bridge = true,
+         .has_event_object_bridge = true,
+         .has_timeline_rename = true,
          .mm_pmr_unref = 7U,
          .mm_new_ram_pmr = 8U,
          .mm_ctx_create = 9U,

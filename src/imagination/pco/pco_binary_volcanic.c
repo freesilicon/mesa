@@ -4028,15 +4028,21 @@ static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
    return vemit_append_packet(vc, w, len);
 }
 
-static bool vemit_membarrier(struct vemit_ctx *vc)
+/* MEMBARRIER3 orders and drains earlier MCU accesses. MEMBARRIER2 also drops
+ * cached texels, but may do so before the stores it drains have landed. When
+ * both are needed, emit MEMBARRIER3 first. MEMBARRIER2 with cache_coherent set
+ * works too but takes several times longer on CXTP.
+ */
+static bool vemit_membarrier(struct vemit_ctx *vc, bool tex_inval)
 {
    struct pco_volcanic_dma mbar = {
-      .op = PCO_VOLCANIC_DMA_MEMBARRIER3,
+      .op = tex_inval ? PCO_VOLCANIC_DMA_MEMBARRIER2
+                      : PCO_VOLCANIC_DMA_MEMBARRIER3,
       .cc = PCO_VOLCANIC_CC_ALWAYS,
       .sf = 1U,
       .fence_set = 1U,
       .cache_bypass = true,
-      .cache_coherent = true,
+      .cache_coherent = !tex_inval,
       .persist = 2U,
       .data = pco_vreg_none(),
       .index = pco_vreg_none(),
@@ -5044,6 +5050,11 @@ static bool vemit_wgid_spill(struct vemit_ctx *vc,
       if (!vemit_ctrl(vc, nop))
          return false;
    }
+   /* The load below waits on D0 anyway. Drain a pending SMP first, as these
+    * packets bypass the hazard checks and dst may hold its operands.
+    */
+   if (vc->uvsw_d0_pending && !vemit_drain_uvsw_d0(vc))
+      return false;
    static const uint32_t wgid_slot_imad[4] = {
       0x500042f0U, 0x01d0ad0dU, 0x040c0c98U, 0x80000080U,
    };
@@ -6414,6 +6425,17 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       return false;
    }
 
+   /* The packet is written directly below, so check it against the async D0
+    * batch here: a load must not overwrite the operands of a pending SMP, and
+    * neither op may read its result early.
+    */
+   const struct vwf_access access = {
+      .src = { { load ? pco_vreg_none() : reg, count }, VWF_REG(addr_reg) },
+      .dst = { { load ? reg : pco_vreg_none(), count } },
+   };
+   if (vemit_uvsw_d0_conflict(vc, &access) && !vemit_drain_uvsw_d0(vc))
+      return false;
+
    /* Local loads use D0 and local stores use W0. Drain pending wait fences so
     * LDMOV/STMOV never carries a wait of its own (fence_wait == 0).
     */
@@ -7100,11 +7122,15 @@ static bool vemit_ap_atomic(struct vemit_ctx *vc,
       return false;
 
    vc->active_wf |= 1U;
-   if (dst.bank == PCO_VOLCANIC_BANK_NONE) {
+   if (dst.bank == PCO_VOLCANIC_BANK_NONE)
       vc->active_wf_is_store = true;
-   } else if (vc->wf_batch_limit) {
+   if (vc->wf_batch_limit) {
       vc->wf[0].count = 1U;
-      vwf_mark(vc->wf[0].writes, (struct vwf_range){ dst, 1U });
+      vc->wf[0].dedicated = true;
+      if (dst.bank == PCO_VOLCANIC_BANK_NONE)
+         vc->wf_stores |= 1U;
+      else
+         vwf_mark(vc->wf[0].writes, (struct vwf_range){ dst, 1U });
       if (lm_index.bank != PCO_VOLCANIC_BANK_NONE)
          vwf_mark(vc->wf[0].reads, (struct vwf_range){ lm_index, 1U });
       if (param.bank != PCO_VOLCANIC_BANK_NONE)
@@ -10020,9 +10046,10 @@ imadd64_unfolded:
       if (vresolve_const_u32(vc, instr->src[1], &off) &&
           vresolve_const_u32(vc, instr->src[2], &width)) {
          if (width == 0U || off >= 32U) {
-            return vemit_reg_copy(vc, cc, dst,
-                                  pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-                                  false, false, false);
+            if (!vemit_reg_copy(vc, cc, dst, pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                                false, false, false))
+               return false;
+            break;
          }
          const uint32_t mask = (width >= 32U) ? UINT32_MAX : ((1U << width) - 1U);
          struct pco_volcanic_reg val = s0;
@@ -10085,15 +10112,18 @@ imadd64_unfolded:
       if (vresolve_const_u32(vc, instr->src[1], &off) &&
           vresolve_const_u32(vc, instr->src[2], &width)) {
          if (width == 0U || off >= 32U) {
-            return vemit_reg_copy(vc, cc, orig_dst,
-                                  pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-                                  false, false, false);
+            if (!vemit_reg_copy(vc, cc, orig_dst, pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                                false, false, false))
+               return false;
+            break;
          }
          const uint32_t eff_width = MIN2(width, 32U - off);
          const uint32_t lsl_amt = 32U - off - eff_width;
          const uint32_t asr_amt = 32U - eff_width;
          if (lsl_amt == 0U && asr_amt == 0U) {
-            return vemit_reg_copy(vc, cc, orig_dst, s0, false, false, false);
+            if (!vemit_reg_copy(vc, cc, orig_dst, s0, false, false, false))
+               return false;
+            break;
          }
          if (stage_dst && !vemit_alloc_scratch_temp(vc, &dst))
             return false;
@@ -10351,15 +10381,19 @@ imadd64_unfolded:
    }
 
    case PCO_OP_LD_LOCAL:
-      return vemit_local_mem(vc, cc, instr->dest[0], instr->src[0],
-                             pco_ref_get_imm(instr->src[1]), true);
+      if (!vemit_local_mem(vc, cc, instr->dest[0], instr->src[0],
+                           pco_ref_get_imm(instr->src[1]), true))
+         return false;
+      break;
 
    case PCO_OP_ST_LOCAL:
       return vemit_local_mem(vc, cc, instr->src[0], instr->src[1],
                              pco_ref_get_imm(instr->src[2]), false);
 
    case PCO_OP_ATOMIC_LOCAL:
-      return vemit_ap_atomic(vc, cc, instr);
+      if (!vemit_ap_atomic(vc, cc, instr))
+         return false;
+      break;
 
    case PCO_OP_LD_BUFFER:
    case PCO_OP_LD_BOUNDED:
@@ -10747,7 +10781,7 @@ imadd64_unfolded:
          /* A barrier alongside flat-local shared memory can also order
           * external accesses, independent of a backing shared-memory BO.
           */
-         return vemit_membarrier(vc) &&
+         return vemit_membarrier(vc, pco_instr_get_tex_inval(instr)) &&
                 vemit_ctrl(vc, (struct pco_volcanic_ctrl){
                    .op = PCO_VOLCANIC_CTRL_NOP, .fence_wait = 1U,
                 });
@@ -10824,7 +10858,7 @@ imadd64_unfolded:
          if (vc->shader->stage == MESA_SHADER_COMPUTE &&
              vc->shader->data.cs.global_shmem &&
              cdm_csf >= 5U) {
-            if (!vemit_membarrier(vc))
+            if (!vemit_membarrier(vc, false))
                return false;
             wgb_fw = 1U;
          }
@@ -11899,7 +11933,10 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
    vc.optimize_waits = vc.wf_tail_enabled &&
                        (dev_id == 0x71244812 || dev_id == 0x70244810) &&
                        pco_volcanic_dot_tree_width() != 0;
-   vc.mov_wf = debug_get_bool_option("PVR_VOLCANIC_MOV_WF", true);
+   /* Graphics conversions hand off through D0. Wait fences there cost frame
+    * time in draw-heavy workloads.
+    */
+   vc.mov_wf = compute && debug_get_bool_option("PVR_VOLCANIC_MOV_WF", true);
    shader->data.volcanic.uses_wait_scoreboard = vc.wf_batch_limit != 0;
    util_dynarray_init(&vc.dwords, mem_ctx);
    util_dynarray_init(&vc.br_patches, mem_ctx);

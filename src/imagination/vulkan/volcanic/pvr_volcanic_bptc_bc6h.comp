@@ -20,6 +20,10 @@ layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer D
    uvec4 p[8];
 };
 
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer DstPx8 {
+   uvec2 v;
+};
+
 layout(push_constant) uniform PC {
    uvec2 src_va;
    uvec2 dst_va;
@@ -32,7 +36,7 @@ layout(push_constant) uniform PC {
    uint dst_by0;
    uint tw_bw;
    uint tw_bh;
-   uint flags; /* bit 0: is_signed (SFLOAT) */
+   uint flags; /* bit 0: is_signed (SFLOAT), bit 1: subblock texel twiddle */
 } pc;
 
 const uint kPart2[64] = uint[64](
@@ -170,7 +174,10 @@ void main() {
    uint src_off = layer * pc.src_layer_pitch + by * pc.src_row_pitch + bx * 16u;
    uvec4 blk = SrcUvec4(va_add(pc.src_va, src_off)).v;
 
-   uint tile_idx = morton2d_idx(pc.dst_bx0 + bx, pc.dst_by0 + by, pc.tw_bw, pc.tw_bh);
+   bool subblock = (pc.flags & 2u) != 0u;
+   uint tile_idx = subblock
+      ? 0u
+      : morton2d_idx(pc.dst_bx0 + bx, pc.dst_by0 + by, pc.tw_bw, pc.tw_bh);
    DstTile8 dst = DstTile8(va_add(pc.dst_va, layer * pc.dst_layer_pitch + tile_idx * 128u));
    bool is_signed = (pc.flags & 1u) != 0u;
 
@@ -186,9 +193,25 @@ void main() {
    }
 
    if (mode_num == 11u || mode_num == 13u || mode_num == 15u || mode_num == 17u) {
-      uvec4 z = uvec4(0u, 0x3c000000u, 0u, 0x3c000000u);
-      for (uint i = 0u; i < 8u; i++)
-         dst.p[i] = z;
+      if (subblock) {
+         uvec2 z = uvec2(0u, 0x3c000000u);
+         for (uint ty = 0u; ty < 4u; ty++) {
+            uint gy = (pc.dst_by0 + by) * 4u + ty;
+            if (gy >= pc.tw_bh)
+               continue;
+            for (uint tx = 0u; tx < 4u; tx++) {
+               uint gx = (pc.dst_bx0 + bx) * 4u + tx;
+               if (gx >= pc.tw_bw)
+                  continue;
+               uint pidx = morton2d_idx(gx, gy, pc.tw_bw, pc.tw_bh);
+               DstPx8(va_add(pc.dst_va, layer * pc.dst_layer_pitch + pidx * 8u)).v = z;
+            }
+         }
+      } else {
+         uvec4 z = uvec4(0u, 0x3c000000u, 0u, 0x3c000000u);
+         for (uint i = 0u; i < 8u; i++)
+            dst.p[i] = z;
+      }
       return;
    }
 
@@ -569,9 +592,21 @@ void main() {
          int vg = (iw * ag + w * bg + 32) >> 6;
          int vb = (iw * ab + w * bb + 32) >> 6;
          px[k] = pack_rgb16f(vr, vg, vb, is_signed);
+         if (subblock) {
+            uint tx = t & 3u;
+            uint ty = t >> 2u;
+            uint gx = (pc.dst_bx0 + bx) * 4u + tx;
+            uint gy = (pc.dst_by0 + by) * 4u + ty;
+            if (gx < pc.tw_bw && gy < pc.tw_bh) {
+               uint pidx = morton2d_idx(gx, gy, pc.tw_bw, pc.tw_bh);
+               DstPx8(va_add(pc.dst_va, layer * pc.dst_layer_pitch + pidx * 8u)).v = px[k];
+            }
+         }
       }
-      uint tw_map = (p == 1u) ? 2u : ((p == 2u) ? 1u :
-                    ((p == 5u) ? 6u : ((p == 6u) ? 5u : p)));
-      dst.p[tw_map] = uvec4(px[0], px[1]);
+      if (!subblock) {
+         uint tw_map = (p == 1u) ? 2u : ((p == 2u) ? 1u :
+                       ((p == 5u) ? 6u : ((p == 6u) ? 5u : p)));
+         dst.p[tw_map] = uvec4(px[0], px[1]);
+      }
    }
 }

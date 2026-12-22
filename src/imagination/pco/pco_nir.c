@@ -2482,8 +2482,13 @@ static bool volcanic_cs_ap_atomics_eligible(nir_shader *nir,
                                             bool *has_atomics_out,
                                             bool *all_supported_out)
 {
+   /* Keep ISA_AP within the 10-bit CS dword range after reserving the CSF4 prefix. */
+   const unsigned ap_prefix =
+      ALIGN_POT((PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG + 1U) * 4U, 16U);
+   const unsigned ap_max_bytes =
+      MIN2(max_bytes, 4096U > ap_prefix ? 4096U - ap_prefix : 0U);
    bool has_atomics = false;
-   bool all_supported = nir->info.shared_size <= max_bytes;
+   bool all_supported = nir->info.shared_size <= ap_max_bytes;
 
    nir_foreach_function_impl (impl, nir) {
       nir_foreach_block (block, impl) {
@@ -2508,13 +2513,15 @@ static bool volcanic_cs_ap_atomics_eligible(nir_shader *nir,
             if (intr->intrinsic == nir_intrinsic_shared_atomic ||
                 intr->intrinsic == nir_intrinsic_shared_atomic_swap) {
                nir_src *off_src = nir_get_io_offset_src(intr);
+               uint64_t base = nir_intrinsic_has_base(intr) ?
+                  (uint64_t)(uint32_t)nir_intrinsic_base(intr) : 0U;
                if (nir_src_is_const(*off_src)) {
-                  uint32_t byte_off = nir_src_as_uint(*off_src);
-                  if (nir_intrinsic_has_base(intr))
-                     byte_off += nir_intrinsic_base(intr);
-                  if ((byte_off & 3U) != 0U || byte_off >= max_bytes ||
+                  uint64_t byte_off = nir_src_as_uint(*off_src) + base;
+                  if ((byte_off & 3U) != 0U || byte_off >= ap_max_bytes ||
                       (byte_off >> 2) > 1023U)
                      all_supported = false;
+               } else if (base >= ap_max_bytes || (base >> 2) > 1023U) {
+                  all_supported = false;
                }
             }
          }
@@ -3421,6 +3428,11 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, pco_nir_forward_lane_loads);
    }
 
+   /* Turn availability/visibility semantics into ACCESS_COHERENT while the
+    * barriers that carry them still have all of their modes.
+    */
+   NIR_PASS(_, nir, nir_lower_memory_model);
+
    /* Explicit shared loads/stores have no derefs for opt_barrier_modes
     * to inspect. Their single-slot memory barriers must survive lowering.
     */
@@ -3428,12 +3440,17 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        (nir->info.stage != MESA_SHADER_COMPUTE &&
         nir->info.stage != MESA_SHADER_FRAGMENT &&
         nir->info.stage != MESA_SHADER_VERTEX) ||
-       !nir->info.shared_size)
-      NIR_PASS(_, nir, nir_opt_barrier_modes);
+       !nir->info.shared_size) {
+      if (is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE)
+         NIR_PASS(_, nir, pco_nir_opt_barrier_modes);
+      else
+         NIR_PASS(_, nir, nir_opt_barrier_modes);
+   }
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
-   NIR_PASS(_, nir, pco_nir_lower_barriers, data, max_instances, is_volcanic);
+   if (is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE)
+      NIR_PASS(_, nir, pco_nir_widen_image_barriers);
 
-   NIR_PASS(_, nir, nir_lower_memory_model);
+   NIR_PASS(_, nir, pco_nir_lower_barriers, data, max_instances, is_volcanic);
 
    NIR_PASS(_, nir, nir_opt_licm, NULL);
 

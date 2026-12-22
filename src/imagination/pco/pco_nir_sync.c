@@ -15,6 +15,7 @@
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_builtin_builder.h"
+#include "nir_deref.h"
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
@@ -32,7 +33,131 @@ struct pco_barrier_ctx {
    bool is_volcanic;
    unsigned cnt_seq_offset;
    unsigned max_instances;
+   /* Device memory modes with coherent loads or stores (Volcanic compute). */
+   nir_variable_mode coherent_modes;
 };
+
+/* SSBOs and physical pointers can refer to the same memory. */
+#define BUFFER_MODES (nir_var_mem_ssbo | nir_var_mem_global)
+
+static bool is_coherent(nir_shader *shader, nir_intrinsic_instr *intr, bool is_deref)
+{
+   enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (is_deref) {
+      /* The qualifiers may only be on the variable at this point. */
+      const nir_variable *var =
+         nir_get_binding_variable(shader, nir_chase_binding(intr->src[0]));
+      if (var)
+         access |= var->data.access;
+   }
+
+   return access & (ACCESS_COHERENT | ACCESS_VOLATILE);
+}
+
+/* Atomics don't count. They are uncached and complete in order, so they only
+ * need ordering against the plain accesses gathered here.
+ */
+static bool gather_coherent_modes(nir_builder *b,
+                                  nir_intrinsic_instr *intr,
+                                  void *cb_data)
+{
+   nir_variable_mode *modes = cb_data;
+   nir_variable_mode mode = BUFFER_MODES;
+   bool is_deref = true;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+      mode = nir_var_image;
+      break;
+
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+      if (!nir_deref_mode_may_be(nir_src_as_deref(intr->src[0]), BUFFER_MODES))
+         return false;
+      break;
+
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_load_global_2x32:
+   case nir_intrinsic_store_global_2x32:
+      is_deref = false;
+      break;
+
+   default:
+      return false;
+   }
+
+   if (is_coherent(b->shader, intr, is_deref))
+      *modes |= mode;
+
+   return false;
+}
+
+/**
+ * \brief nir_opt_barrier_modes() for Volcanic compute shaders.
+ *
+ * That pass drops the modes of accesses which are all dominated by the barrier,
+ * as if it only had to order this invocation's own accesses. An acquire must
+ * also drop texels that other invocations left in the texture cache, so keep
+ * the coherent modes of barriers that reach other invocations.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_opt_barrier_modes(nir_shader *shader)
+{
+   nir_variable_mode coherent_modes = 0;
+   nir_shader_intrinsics_pass(shader,
+                              gather_coherent_modes,
+                              nir_metadata_all,
+                              &coherent_modes);
+   if (!coherent_modes)
+      return nir_opt_barrier_modes(shader);
+
+   struct saved_barrier {
+      nir_intrinsic_instr *intr;
+      nir_variable_mode modes;
+      mesa_scope scope;
+   };
+   struct util_dynarray saved = UTIL_DYNARRAY_INIT;
+
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_barrier ||
+                nir_intrinsic_memory_scope(intr) < SCOPE_WORKGROUP)
+               continue;
+
+            struct saved_barrier barrier = {
+               .intr = intr,
+               .modes = nir_intrinsic_memory_modes(intr) & coherent_modes,
+               .scope = nir_intrinsic_memory_scope(intr),
+            };
+            if (barrier.modes)
+               util_dynarray_append(&saved, barrier);
+         }
+      }
+   }
+
+   bool progress = nir_opt_barrier_modes(shader);
+
+   util_dynarray_foreach (&saved, struct saved_barrier, barrier) {
+      nir_intrinsic_set_memory_modes(
+         barrier->intr,
+         nir_intrinsic_memory_modes(barrier->intr) | barrier->modes);
+      nir_intrinsic_set_memory_scope(barrier->intr, barrier->scope);
+   }
+   util_dynarray_fini(&saved);
+
+   return progress;
+}
 
 static bool instr_is_shared_atomic(const nir_instr *instr)
 {
@@ -252,6 +377,285 @@ static bool volcanic_atomic_barrier_is_redundant(nir_intrinsic_instr *intr)
    return false;
 }
 
+/* Drop texels cached before the stores of other invocations arrived. This must
+ * follow both the store drain and the workgroup rendezvous, if any.
+ */
+static void invalidate_images(nir_builder *b)
+{
+   nir_barrier(b,
+               .execution_scope = SCOPE_NONE,
+               .memory_scope = SCOPE_DEVICE,
+               .memory_semantics = NIR_MEMORY_ACQUIRE,
+               .memory_modes = nir_var_image);
+}
+
+/* Coherent image accesses, as arrays of nir_intrinsic_instr pointers. */
+struct image_accesses {
+   struct util_dynarray loads;
+   struct util_dynarray stores;
+};
+
+/* Unlike in gather_coherent_modes(), atomics count as stores here: a later load
+ * can still hit an old texel in the texture cache.
+ */
+static bool gather_coherent_image_accesses(nir_builder *b,
+                                           nir_intrinsic_instr *intr,
+                                           void *cb_data)
+{
+   struct image_accesses *accesses = cb_data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+      if (is_coherent(b->shader, intr, true))
+         util_dynarray_append(&accesses->loads, intr);
+      break;
+
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      if (is_coherent(b->shader, intr, true))
+         util_dynarray_append(&accesses->stores, intr);
+      break;
+
+   default:
+      break;
+   }
+
+   return false;
+}
+
+static bool may_access_same_image(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
+{
+   nir_deref_instr *a_deref = nir_src_as_deref(a->src[0]);
+   nir_deref_instr *b_deref = nir_src_as_deref(b->src[0]);
+   const nir_variable *a_var = nir_deref_instr_get_variable(a_deref);
+   const nir_variable *b_var = nir_deref_instr_get_variable(b_deref);
+
+   /* Different SPIR-V variables only alias if both are decorated Aliased, which
+    * nir_compare_derefs() does not check for images.
+    */
+   if (a_var && b_var && a_var != b_var)
+      return !((a_var->data.access | b_var->data.access) & ACCESS_RESTRICT);
+
+   return nir_compare_derefs(a_deref, b_deref) & nir_derefs_may_alias_bit;
+}
+
+static bool any_may_access_same_image(const struct util_dynarray *stores,
+                                      const struct util_dynarray *loads)
+{
+   util_dynarray_foreach (stores, nir_intrinsic_instr *, store) {
+      util_dynarray_foreach (loads, nir_intrinsic_instr *, load) {
+         if (may_access_same_image(*store, *load))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool is_image_rendezvous(const nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_barrier &&
+          nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP &&
+          nir_intrinsic_memory_scope(intr) >= SCOPE_WORKGROUP &&
+          (nir_intrinsic_memory_semantics(intr) & NIR_MEMORY_ACQUIRE) &&
+          (nir_intrinsic_memory_modes(intr) & nir_var_image);
+}
+
+/**
+ * \brief Gathers the coherent image accesses on one side of a barrier.
+ *
+ * The forward search stops at the next workgroup rendezvous on image memory. All
+ * invocations run that one too, so it can flush on behalf of this barrier.
+ *
+ * \param[in] b NIR builder.
+ * \param[in] barrier Barrier to start from.
+ * \param[in] backwards True to gather what may run before the barrier, false to
+ *                      gather what may run after it.
+ * \param[in,out] accesses Accesses found.
+ */
+static void gather_from_barrier(nir_builder *b,
+                                nir_intrinsic_instr *barrier,
+                                bool backwards,
+                                struct image_accesses *accesses)
+{
+   nir_block *block = barrier->instr.block;
+   nir_function_impl *impl = nir_cf_node_get_function(&block->cf_node);
+   nir_metadata_require(impl, nir_metadata_block_index);
+
+   BITSET_WORD *visited =
+      rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(impl->num_blocks));
+   struct util_dynarray stack = UTIL_DYNARRAY_INIT;
+   nir_instr *instr = backwards ? nir_instr_prev(&barrier->instr)
+                                : nir_instr_next(&barrier->instr);
+
+   while (block) {
+      bool stop = false;
+      while (instr && !stop) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            gather_coherent_image_accesses(b, intr, accesses);
+            stop = !backwards && is_image_rendezvous(intr);
+         }
+         instr = backwards ? nir_instr_prev(instr) : nir_instr_next(instr);
+      }
+
+      if (backwards) {
+         nir_foreach_pred (pred, block)
+            util_dynarray_append(&stack, pred);
+      } else if (!stop) {
+         for (unsigned i = 0; i < ARRAY_SIZE(block->successors); ++i) {
+            if (block->successors[i] && block->successors[i] != impl->end_block)
+               util_dynarray_append(&stack, block->successors[i]);
+         }
+      }
+
+      /* The barrier's own block is only marked once a loop leads back to it, as
+       * the first visit skips the instructions on its other side.
+       */
+      block = NULL;
+      while (!block && util_dynarray_contains(&stack, nir_block *)) {
+         nir_block *next = util_dynarray_pop(&stack, nir_block *);
+         if (!BITSET_TEST(visited, next->index))
+            block = next;
+      }
+      if (block) {
+         BITSET_SET(visited, block->index);
+         instr = backwards ? nir_block_last_instr(block)
+                           : nir_block_first_instr(block);
+      }
+   }
+
+   util_dynarray_fini(&stack);
+   ralloc_free(visited);
+}
+
+static void image_accesses_fini(struct image_accesses *accesses)
+{
+   util_dynarray_fini(&accesses->loads);
+   util_dynarray_fini(&accesses->stores);
+}
+
+static bool widen_image_barrier(nir_builder *b,
+                                nir_intrinsic_instr *intr,
+                                void *cb_data)
+{
+   const struct image_accesses *all = cb_data;
+
+   if (intr->intrinsic != nir_intrinsic_barrier ||
+       nir_intrinsic_memory_scope(intr) != SCOPE_WORKGROUP ||
+       !(nir_intrinsic_memory_modes(intr) & nir_var_image))
+      return false;
+
+   struct image_accesses before = { UTIL_DYNARRAY_INIT, UTIL_DYNARRAY_INIT };
+   struct image_accesses after = { UTIL_DYNARRAY_INIT, UTIL_DYNARRAY_INIT };
+   gather_from_barrier(b, intr, true, &before);
+   gather_from_barrier(b, intr, false, &after);
+
+   /* Without a rendezvous, the storing and the loading invocations can use
+    * different barriers, so only one of the accesses has to be next to this one.
+    */
+   const bool widen =
+      nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP
+         ? any_may_access_same_image(&before.stores, &after.loads)
+         : any_may_access_same_image(&before.stores, &all->loads) ||
+              any_may_access_same_image(&all->stores, &after.loads);
+   if (widen) {
+      nir_intrinsic_set_memory_scope(intr, SCOPE_QUEUE_FAMILY);
+
+      /* The load often follows at once, and may then still hit an old texel
+       * after a single invalidate. A second one makes that far less likely, but
+       * is not a guarantee. Only loads that bypass the texture cache would be.
+       */
+      b->cursor = nir_after_instr(&intr->instr);
+      invalidate_images(b);
+   }
+
+   image_accesses_fini(&before);
+   image_accesses_fini(&after);
+   return widen;
+}
+
+/**
+ * \brief Widens workgroup barriers that make coherent image stores visible.
+ *
+ * Image loads go through the texture cache even within one workgroup, so
+ * groupMemoryBarrier() then needs a flush like a wider barrier. Leave it alone
+ * unless it is between a coherent store and a coherent load of what may be
+ * the same image. Single-pass downsamplers use it after every mip, but pass
+ * texels on in shared memory. They only load one coherent mip, which is stored
+ * after all of those barriers.
+ *
+ * This must run once, after nir_opt_combine_barriers has merged
+ * groupMemoryBarrier() with barrier() and before pco_nir_lower_barriers.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_widen_image_barriers(nir_shader *shader)
+{
+   struct image_accesses all = { UTIL_DYNARRAY_INIT, UTIL_DYNARRAY_INIT };
+   nir_shader_intrinsics_pass(shader,
+                              gather_coherent_image_accesses,
+                              nir_metadata_all,
+                              &all);
+
+   bool progress = false;
+   if (any_may_access_same_image(&all.stores, &all.loads))
+      progress = nir_shader_intrinsics_pass(shader,
+                                            widen_image_barrier,
+                                            nir_metadata_control_flow,
+                                            &all);
+
+   image_accesses_fini(&all);
+   return progress;
+}
+
+/**
+ * \brief Splits the cross-workgroup part out of a Volcanic compute barrier.
+ *
+ * Coherent accesses bypass or write through the MCU, but a store can still be
+ * in flight when a later atomic lands, and image loads go through the texture
+ * cache. Emit barriers that keep a memory scope above workgroup for those; they
+ * become DMA.MEMBARRIERs. Every other barrier is limited to workgroup scope.
+ *
+ * \param[in] b NIR builder.
+ * \param[in,out] intr Barrier, left with the modes that still need lowering.
+ * \param[in] ctx Barrier lowering context.
+ * \param[out] invalidate Whether the texture cache must be invalidated once the
+ *                        barrier has completed.
+ * \return True if progress was made.
+ */
+static bool split_device_barrier(nir_builder *b,
+                                 nir_intrinsic_instr *intr,
+                                 const struct pco_barrier_ctx *ctx,
+                                 bool *invalidate)
+{
+   const mesa_scope mem_scope = nir_intrinsic_memory_scope(intr);
+   if (mem_scope <= SCOPE_WORKGROUP)
+      return false;
+
+   const nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+   const nir_memory_semantics sem = nir_intrinsic_memory_semantics(intr);
+   const nir_variable_mode device_modes = nir_var_image | BUFFER_MODES;
+
+   nir_intrinsic_set_memory_scope(intr, SCOPE_WORKGROUP);
+   if (!(modes & ctx->coherent_modes) || !(sem & NIR_MEMORY_ACQ_REL))
+      return true;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_barrier(b,
+               .execution_scope = SCOPE_NONE,
+               .memory_scope = mem_scope,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = modes & device_modes);
+   nir_intrinsic_set_memory_modes(intr, modes & ~device_modes);
+
+   *invalidate = (sem & NIR_MEMORY_ACQUIRE) &&
+                 (modes & ctx->coherent_modes & nir_var_image);
+   return true;
+}
+
 /**
  * \brief Lowers a barrier instruction.
  *
@@ -270,6 +674,16 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    struct pco_barrier_ctx *ctx = cb_data;
 
    mesa_scope exec_scope = nir_intrinsic_execution_scope(intr);
+
+   bool progress = false;
+   bool invalidate = false;
+   if (ctx->is_volcanic && info->stage == MESA_SHADER_COMPUTE) {
+      progress = split_device_barrier(b, intr, ctx, &invalidate);
+      if (invalidate) {
+         b->cursor = nir_after_instr(&intr->instr);
+         invalidate_images(b);
+      }
+   }
 
    unsigned wg_size = info->workgroup_size[0] * info->workgroup_size[1] *
                       info->workgroup_size[2];
@@ -293,7 +707,7 @@ lower_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
            info->stage == MESA_SHADER_VERTEX) &&
           (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared) &&
           (single_slot || !volcanic_atomic_barrier_is_redundant(intr)))
-         return false;
+         return progress;
 
       nir_instr_remove(&intr->instr);
       return true;
@@ -368,6 +782,12 @@ bool pco_nir_lower_barriers(nir_shader *shader,
       .cnt_seq_offset = ~0,
       .max_instances = max_instances,
    };
+
+   if (is_volcanic && shader->info.stage == MESA_SHADER_COMPUTE)
+      nir_shader_intrinsics_pass(shader,
+                                 gather_coherent_modes,
+                                 nir_metadata_all,
+                                 &ctx.coherent_modes);
 
    bool progress = nir_shader_intrinsics_pass(shader,
                                               lower_barrier,

@@ -15,20 +15,26 @@
  * registers as packed dwords, so both sides of a multiply always have
  * consecutive K components next to each other in a dword. With 128 lanes:
  *
+ *    64x32 (A)                lane = row * 2 + col / 16    16 components
  *    64x16 (A, accumulator)   lane = row * 2 + col / 8     8 components
+ *    16x32 (A)                lane = row * 8 + col / 4     4 components
  *    16x16 (A, accumulator)   lane = row * 8 + col / 2     2 components
+ *    32x16 (B)                lane = col * 8 + row / 4     4 components
  *    16x16 (B)                lane = col * 8 + row / 2     2 components
  *
  * A result component needs a whole row of A and a whole column of B, neither
  * of which fits in a slice. cmat_muladd therefore stages both operands in
- * shared memory, which takes a single subgroup barrier, and accumulates in
- * registers with packed dot products:
+ * shared memory, loads them back one block of K components at a time to limit
+ * the number of live registers, and accumulates with packed dot products:
  *
  *    FP16   ffma(a.lo, b.lo, ffma(a.hi, b.hi, acc)), folded by the PCO
  *           translation to one FOP.FMAD with F16X2 operands
  *    INT8   udot_4x8_uadd, i.e. one DOT8
  *
- * No other operation needs a barrier, apart from transposing an accumulator.
+ * Staging takes two subgroup barriers: one between the stores and the loads,
+ * and one after the loads, because the next operation (or loop iteration)
+ * overwrites the staging area. No other operation needs a barrier, apart from
+ * transposing an accumulator.
  */
 
 #include "nir.h"
@@ -44,12 +50,15 @@
 #include <stdbool.h>
 #include <string.h>
 
-/* 64x16 32-bit components over the smallest (32-lane) subgroup. */
-#define CMAT_MAX_SLICE_COMPS 32U
+/* 64x32 components, or 64x16 32-bit ones, over the smallest (32-lane) subgroup.
+ */
+#define CMAT_MAX_SLICE_COMPS 64U
 #define CMAT_MAX_SLICE_WORDS 32U
 
-/* Longest supported row of A/column of B, in packed dwords (16x FP16). */
-#define CMAT_MAX_K_WORDS 8U
+/* Packed dwords of each row of A/column of B that are in registers at a time.
+ * This is the size of a staging load, so smaller blocks would take more loads.
+ */
+#define CMAT_K_BLOCK_WORDS 4U
 
 /** How a cooperative matrix is distributed over the subgroup. */
 struct cmat_layout {
@@ -372,24 +381,25 @@ static void cmat_stage_store(nir_builder *b, const struct cmat_state *state,
    }
 }
 
-/* Loads a whole staged line as packed dwords. */
-static void cmat_stage_load_line(nir_builder *b, const struct cmat_state *state,
-                                 const struct cmat_layout *layout,
-                                 enum cmat_stage stage, nir_def *line,
-                                 nir_def **words)
+/* Loads one K-block of a staged line as packed dwords. */
+static void cmat_stage_load_block(nir_builder *b,
+                                  const struct cmat_state *state,
+                                  const struct cmat_layout *layout,
+                                  enum cmat_stage stage, nir_def *line,
+                                  unsigned first_word, nir_def **words)
 {
    const unsigned slots = cmat_slots_per_word(layout);
-   const unsigned num_words = layout->line * layout->bits / 32U;
-   const unsigned num_slots = num_words * slots;
-   nir_def *base = nir_imul_imm(b, line, num_slots);
+   const unsigned line_slots = layout->line * layout->bits / 32U * slots;
+   const unsigned num_slots = CMAT_K_BLOCK_WORDS * slots;
+   nir_def *base = nir_iadd_imm(b, nir_imul_imm(b, line, line_slots),
+                                first_word * slots);
 
-   assert(num_words <= CMAT_MAX_K_WORDS);
-   memset(words, 0, num_words * sizeof(*words));
+   assert(first_word * slots + num_slots <= line_slots);
+   memset(words, 0, CMAT_K_BLOCK_WORDS * sizeof(*words));
    for (unsigned s = 0; s < num_slots; s += 4) {
-      const unsigned count = MIN2(num_slots - s, 4U);
       nir_def *vec = nir_load_deref(
-         b, cmat_stage_deref(b, state, stage, nir_iadd_imm(b, base, s), count));
-      for (unsigned c = 0; c < count; ++c) {
+         b, cmat_stage_deref(b, state, stage, nir_iadd_imm(b, base, s), 4));
+      for (unsigned c = 0; c < 4; ++c) {
          nir_def **word = &words[(s + c) / slots];
          nir_def *slot = nir_channel(b, vec, c);
          *word = *word ? nir_ior(b, *word, slot) : slot;
@@ -414,7 +424,14 @@ static nir_def *cmat_stage_load_comp(nir_builder *b,
    return nir_u2uN(b, nir_ushr(b, val, shift), layout->bits);
 }
 
-/* Order the staging stores of every lane before the loads of its peers. */
+/* Orders the staging accesses of every lane before those of its peers that
+ * follow. This has to separate the stores from the loads, and the loads from
+ * the stores of whichever operation stages something next.
+ *
+ * The latter barrier belongs after the loads, not before the stores: the only
+ * operation of a loop would have a barrier that dominates every staging access,
+ * which nir_opt_barrier_modes takes to be useless in spite of the back edge.
+ */
 static void cmat_stage_barrier(nir_builder *b)
 {
    nir_barrier(b,
@@ -424,19 +441,19 @@ static void cmat_stage_barrier(nir_builder *b)
                .memory_modes = nir_var_mem_shared);
 }
 
-/* acc[c] += dot(a, b[c]), two FP16 products at a time. The high product goes
- * first to match the evaluation order of FOP.FMAD with F16X2 operands, which
- * makes that fold legal for exact operations. They have to be exact, or else
- * the products would be summed up in half precision (see trans_packed_mma).
+/* acc[c] += dot(a, b[c]) for a K-block, two FP16 products at a time. The high
+ * product goes first to match the evaluation order of FOP.FMAD with F16X2
+ * operands, which makes that fold legal for exact operations. They have to be
+ * exact, or else the products would be summed up in half precision (see
+ * trans_packed_mma).
  */
 static void cmat_muladd_f16(nir_builder *b, nir_def *const *a,
-                            nir_def *(*cols)[CMAT_MAX_K_WORDS],
-                            unsigned num_cols, unsigned num_words,
-                            nir_def **acc)
+                            nir_def *(*cols)[CMAT_K_BLOCK_WORDS],
+                            unsigned num_cols, nir_def **acc)
 {
    const unsigned fp_math_ctrl = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_fp_exact;
-   for (unsigned w = 0; w < num_words; ++w) {
+   for (unsigned w = 0; w < CMAT_K_BLOCK_WORDS; ++w) {
       nir_def *a_lo = nir_f2f32(b, cmat_unpack_comp(b, 16, &a[w], 0));
       nir_def *a_hi = nir_f2f32(b, cmat_unpack_comp(b, 16, &a[w], 1));
       for (unsigned c = 0; c < num_cols; ++c) {
@@ -457,32 +474,31 @@ static void cmat_muladd_f16(nir_builder *b, nir_def *const *a,
  * where the first sum is only needed when B is signed, the second one when A
  * is signed, and the constant when both are.
  */
-static nir_def *cmat_bias_sum(nir_builder *b, nir_def *const *words,
-                              unsigned num_words)
+static nir_def *cmat_bias_sum(nir_builder *b, nir_def *const *words)
 {
    nir_def *sum = nir_imm_int(b, 0);
-   for (unsigned w = 0; w < num_words; ++w)
+   for (unsigned w = 0; w < CMAT_K_BLOCK_WORDS; ++w)
       sum = nir_udot_4x8_uadd(b, words[w], nir_imm_int(b, 0x80808080), sum);
    return sum;
 }
 
 static void cmat_muladd_i8(nir_builder *b, nir_def *const *a,
-                           nir_def *(*cols)[CMAT_MAX_K_WORDS],
-                           unsigned num_cols, unsigned num_words,
-                           bool a_signed, bool b_signed, nir_def **acc)
+                           nir_def *(*cols)[CMAT_K_BLOCK_WORDS],
+                           unsigned num_cols, bool a_signed, bool b_signed,
+                           nir_def **acc)
 {
-   nir_def *bias =
-      nir_imm_int(b, a_signed && b_signed ? 128 * 128 * 4 * num_words : 0);
+   nir_def *bias = nir_imm_int(
+      b, a_signed && b_signed ? 128 * 128 * 4 * CMAT_K_BLOCK_WORDS : 0);
    if (b_signed)
-      bias = nir_isub(b, bias, cmat_bias_sum(b, a, num_words));
+      bias = nir_isub(b, bias, cmat_bias_sum(b, a));
 
    for (unsigned c = 0; c < num_cols; ++c) {
       acc[c] = nir_iadd(b, acc[c], bias);
       if (a_signed)
-         acc[c] = nir_isub(b, acc[c], cmat_bias_sum(b, cols[c], num_words));
+         acc[c] = nir_isub(b, acc[c], cmat_bias_sum(b, cols[c]));
    }
 
-   for (unsigned w = 0; w < num_words; ++w) {
+   for (unsigned w = 0; w < CMAT_K_BLOCK_WORDS; ++w) {
       for (unsigned c = 0; c < num_cols; ++c)
          acc[c] = nir_udot_4x8_uadd(b, a[w], cols[c][w], acc[c]);
    }
@@ -535,28 +551,33 @@ static bool lower_cmat_muladd(nir_builder *b, struct cmat_state *state,
    const unsigned num_words = la.line * la.bits / 32U;
    const unsigned num_rows = DIV_ROUND_UP(lc.comps, lc.cols);
    const unsigned num_cols = lc.comps / num_rows;
-   nir_def *row_words[CMAT_MAX_K_WORDS];
-   nir_def *col_words[CMAT_MAX_SLICE_COMPS][CMAT_MAX_K_WORDS];
+   nir_def *row_words[CMAT_K_BLOCK_WORDS];
+   nir_def *col_words[CMAT_MAX_SLICE_COMPS][CMAT_K_BLOCK_WORDS];
 
-   for (unsigned c = 0; c < num_cols; ++c) {
-      nir_def *row, *col;
-      cmat_comp_position(b, state, &lc, c, &row, &col);
-      cmat_stage_load_line(b, state, &lb, CMAT_STAGE_B, col, col_words[c]);
-   }
+   assert(num_words % CMAT_K_BLOCK_WORDS == 0);
+   for (unsigned w = 0; w < num_words; w += CMAT_K_BLOCK_WORDS) {
+      for (unsigned c = 0; c < num_cols; ++c) {
+         nir_def *row, *col;
+         cmat_comp_position(b, state, &lc, c, &row, &col);
+         cmat_stage_load_block(b, state, &lb, CMAT_STAGE_B, col, w,
+                               col_words[c]);
+      }
 
-   for (unsigned r = 0; r < num_rows; ++r) {
-      nir_def *row, *col;
-      cmat_comp_position(b, state, &lc, r * num_cols, &row, &col);
-      cmat_stage_load_line(b, state, &la, CMAT_STAGE_A, row, row_words);
+      for (unsigned r = 0; r < num_rows; ++r) {
+         nir_def *row, *col;
+         cmat_comp_position(b, state, &lc, r * num_cols, &row, &col);
+         cmat_stage_load_block(b, state, &la, CMAT_STAGE_A, row, w, row_words);
 
-      if (is_float) {
-         cmat_muladd_f16(b, row_words, col_words, num_cols, num_words,
-                         &acc[r * num_cols]);
-      } else {
-         cmat_muladd_i8(b, row_words, col_words, num_cols, num_words, a_signed,
-                        b_signed, &acc[r * num_cols]);
+         if (is_float) {
+            cmat_muladd_f16(b, row_words, col_words, num_cols,
+                            &acc[r * num_cols]);
+         } else {
+            cmat_muladd_i8(b, row_words, col_words, num_cols, a_signed, b_signed,
+                           &acc[r * num_cols]);
+         }
       }
    }
+   cmat_stage_barrier(b);
 
    cmat_store_slice(b, &lc, intr->src[0], acc);
    nir_instr_remove(&intr->instr);
@@ -601,6 +622,7 @@ static bool lower_cmat_convert(nir_builder *b, struct cmat_state *state,
          cmat_comp_position(b, state, &dst, c, &line, &pos);
          comps[c] = cmat_stage_load_comp(b, state, &src, CMAT_STAGE_A, pos, line);
       }
+      cmat_stage_barrier(b);
    } else {
       /* KHR_cooperative_matrix conversions preserve the use. */
       assert(intr->intrinsic == nir_intrinsic_cmat_transpose ||

@@ -1,0 +1,17 @@
+/*
+ * Copyright © 2026 FreeSilicon Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * A storage buffer update whose result depends on every previous dispatch.
+ */
+#version 460
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer Data { uint v[]; };
+layout(push_constant) uniform Push { uint add; };
+
+void main()
+{
+   v[gl_GlobalInvocationID.x] = v[gl_GlobalInvocationID.x] * 3 + add;
+}

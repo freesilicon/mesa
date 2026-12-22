@@ -129,6 +129,56 @@ enum pvr_diag_spec_rej_bit {
     PVR_DIAG_SPEC_REJ_LOAD_BLK_DEPTH_OP | \
     PVR_DIAG_SPEC_REJ_LOAD_BLK_MIX_CLR)
 
+/* Bitmask values for xfer_rsn.b2i_rej_mask (bitwise OR since epoch) and
+ * xfer_rsn.b2i_rej_last (last rejected vkCmdCopyBufferToImage region).
+ * Recorded only when to_image == true falls back to the CPU transfer path in
+ * pvr_volcanic_cmd_copy_buffer_image().
+ */
+enum pvr_diag_b2i_rej_bit {
+   /* Top-level gates in pvr_volcanic_cmd_copy_buffer_image(). */
+   PVR_DIAG_B2I_REJ_GPU_DISABLED     = 1U << 0,
+   PVR_DIAG_B2I_REJ_NO_BO_OR_MSAA    = 1U << 1,
+   PVR_DIAG_B2I_REJ_PATH_FBCDC       = 1U << 2,
+
+   /* BPTC shadow path (pvr_volcanic_try_gpu_bptc_b2i). */
+   PVR_DIAG_B2I_REJ_BPTC_META        = 1U << 3,
+   PVR_DIAG_B2I_REJ_BPTC_UNALIGNED   = 1U << 4,
+   PVR_DIAG_B2I_REJ_BPTC_SMALL_BLK   = 1U << 5,
+   PVR_DIAG_B2I_REJ_BPTC_BOUNDS      = 1U << 6,
+   PVR_DIAG_B2I_REJ_BPTC_ALIGN16_OVLP = 1U << 7,
+   PVR_DIAG_B2I_REJ_BPTC_PIPE_OR_GRID = 1U << 8,
+
+   /* D32_SFLOAT_S8_UINT path (pvr_volcanic_try_gpu_d32s8_b2i). */
+   PVR_DIAG_B2I_REJ_D32S8_META       = 1U << 9,
+   PVR_DIAG_B2I_REJ_D32S8_BOUNDS     = 1U << 10,
+   PVR_DIAG_B2I_REJ_D32S8_ALIGN_OVLP = 1U << 11,
+   PVR_DIAG_B2I_REJ_D32S8_PIPE_OR_GRID = 1U << 12,
+
+   /* 2D twiddled path (pvr_volcanic_try_gpu_twiddle_b2i). BPTC uploads to
+    * TRANSFER_SRC images also use it for the compressed blocks.
+    */
+   PVR_DIAG_B2I_REJ_TW_DEPTH_3D      = 1U << 13,
+   PVR_DIAG_B2I_REJ_TW_IMG_TYPE      = 1U << 14,
+   PVR_DIAG_B2I_REJ_TW_FMT_BYTES     = 1U << 15,
+   PVR_DIAG_B2I_REJ_TW_OFFSET_ALIGN  = 1U << 16,
+   PVR_DIAG_B2I_REJ_TW_BOUNDS        = 1U << 17,
+   PVR_DIAG_B2I_REJ_TW_OVERLAP       = 1U << 18,
+   PVR_DIAG_B2I_REJ_TW_SUBDWORD      = 1U << 19,
+   PVR_DIAG_B2I_REJ_TW_PIPE          = 1U << 20,
+
+   /* 3D twiddled (no GPU b2i path). */
+   PVR_DIAG_B2I_REJ_3DTWIDDLED       = 1U << 21,
+
+   /* Linear path in pvr_volcanic_cmd_copy_buffer_image(). */
+   PVR_DIAG_B2I_REJ_LIN_SURFACE      = 1U << 22,
+   PVR_DIAG_B2I_REJ_LIN_DIMS         = 1U << 23,
+   PVR_DIAG_B2I_REJ_LIN_BUF_FITS     = 1U << 24,
+   PVR_DIAG_B2I_REJ_LIN_OVERLAP      = 1U << 25,
+
+   /* Catch-all unexpected fallback. */
+   PVR_DIAG_B2I_REJ_OTHER            = 1U << 26,
+};
+
 enum pvr_diag_compile_stage {
    PVR_DIAG_STAGE_NONE = 0,
    PVR_DIAG_STAGE_VERT = 1,
@@ -138,6 +188,50 @@ enum pvr_diag_compile_stage {
    PVR_DIAG_STAGE_FRAG = 5,
    PVR_DIAG_STAGE_COMP = 6,
 };
+
+/* Opt-in per-kick GPU profiler, see pvr_kick_prof_create(). */
+enum pvr_kick_engine {
+   PVR_KICK_ENGINE_GEOM = 0,
+   PVR_KICK_ENGINE_FRAG = 1,
+   PVR_KICK_ENGINE_COMP = 2,
+   PVR_KICK_ENGINE_COUNT = 3,
+};
+
+#define PVR_KICK_DEP(_engine) (1U << PVR_KICK_ENGINE_##_engine)
+#define PVR_KICK_DEP_ALL      ((1U << PVR_KICK_ENGINE_COUNT) - 1U)
+
+enum pvr_kick_kind {
+   PVR_KICK_GEOM = 0,
+   PVR_KICK_FRAG_DRAW = 1,
+   PVR_KICK_FRAG_CLEAR = 2,
+   PVR_KICK_COMP_MAIN = 3,
+   PVR_KICK_COMP_PRE = 4, /* Tessellation/geometry shader pre-pass. */
+   PVR_KICK_WAIT = 5, /* Not a kick: external waits that later kicks follow. */
+   PVR_KICK_KIND_COUNT = 6,
+};
+
+enum pvr_kick_flag {
+   PVR_KICK_FLAG_GEOM_WAIT_FRAG = 1U << 0, /* w */
+   PVR_KICK_FLAG_BARRIER = 1U << 1, /* b */
+   PVR_KICK_FLAG_LOAD = 1U << 2, /* l */
+   PVR_KICK_FLAG_MEM_WRITE = 1U << 3, /* m */
+   PVR_KICK_FLAG_EXTERNAL = 1U << 4, /* x */
+};
+
+struct pvr_kick_info {
+   uint64_t submit_ns; /* CLOCK_MONOTONIC, taken just before the kick. */
+   uint32_t job_num; /* Shared by the geometry and fragment kicks of a pass. */
+   uint32_t draws;
+   uint32_t dispatches;
+   uint32_t width;
+   uint32_t height;
+   uint32_t samples;
+   enum pvr_kick_kind kind;
+   uint32_t deps; /* PVR_KICK_DEP() mask of engines this kick waited on. */
+   uint32_t flags; /* enum pvr_kick_flag */
+};
+
+struct pvr_kick_prof;
 
 struct pvr_diag_op_token {
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
@@ -182,6 +276,8 @@ pvr_volcanic_diag_telemetry_xfer_reason(enum pvr_diag_xfer_reason reason);
 void
 pvr_volcanic_diag_telemetry_spec_rej(uint64_t mask);
 void
+pvr_volcanic_diag_telemetry_b2i_rej(uint64_t mask);
+void
 pvr_volcanic_diag_telemetry_tess_ovf(uint64_t patches, uint64_t max_level);
 void
 pvr_volcanic_diag_telemetry_tess_ovf_expand(uint64_t tot_v,
@@ -206,6 +302,16 @@ void pvr_volcanic_diag_telemetry_compile_substep_ptr(_Atomic uint32_t **substep_
 uint64_t pvr_volcanic_diag_telemetry_alloc_add(uint64_t bytes,
                                                uint64_t *epoch_out);
 void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch);
+
+/* Returns NULL unless FREEPVR_KICK_PROFILE=1 or debug.freepvr.kick_profile=1. */
+struct pvr_kick_prof *pvr_kick_prof_create(void);
+/* Logs what is left and closes every tracked fd. */
+void pvr_kick_prof_destroy(struct pvr_kick_prof *prof);
+void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof);
+/* Takes ownership of sync_fd. Pass -1 if the kick has no fence to time. */
+void pvr_kick_prof_track(struct pvr_kick_prof *prof,
+                         const struct pvr_kick_info *info,
+                         int sync_fd);
 
 struct pvr_diag_wait_guard {
    uint8_t prev_reason;
@@ -288,6 +394,12 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
    do { \
       if (pvr_volcanic_diag_telemetry_is_enabled()) \
          (_sub)->spec_rej_rec_mask |= (_bits); \
+   } while (0)
+
+#define PVR_DIAG_B2I_REJ_ADD(_mask) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_b2i_rej((_mask)); \
    } while (0)
 
 #define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
@@ -433,10 +545,35 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
 #define PVR_DIAG_XFER_RSN_ADD(_reason) ((void)(_reason))
 #define PVR_DIAG_SPEC_REJ_ADD(_mask) ((void)(_mask))
 #define PVR_DIAG_SPEC_REJ_REC_OR(_sub, _bits) ((void)(_sub), (void)(_bits))
+#define PVR_DIAG_B2I_REJ_ADD(_mask) ((void)(_mask))
 #define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
    ((void)(_patches), (void)(_lvl))
 #define PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(_tot_v, _tot_i, _reg_draws) \
    ((void)(_tot_v), (void)(_tot_i), (void)(_reg_draws))
+
+static inline struct pvr_kick_prof *pvr_kick_prof_create(void)
+{
+   return (struct pvr_kick_prof *)0;
+}
+
+static inline void pvr_kick_prof_destroy(struct pvr_kick_prof *prof)
+{
+   (void)prof;
+}
+
+static inline void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof)
+{
+   (void)prof;
+}
+
+static inline void pvr_kick_prof_track(struct pvr_kick_prof *prof,
+                                       const struct pvr_kick_info *info,
+                                       int sync_fd)
+{
+   (void)prof;
+   (void)info;
+   (void)sync_fd;
+}
 
 #endif /* PVR_VOLCANIC_DIAG_TELEMETRY */
 

@@ -43,11 +43,14 @@ struct pvr_volcanic_fwif_cmd_cdm_ddk25 {
 
 #define PVR_VOLCANIC_CDM_DDK25_SNAPSHOT_BUFFER_ALIGNMENT 128U
 
-/* Shared registers are allocated in units of 64 bytes. */
-#define PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_UNIT_SIZE 64U
+/* Shared registers are allocated in units of 64 dwords (256 bytes). This isn't
+ * the unit of the common store sizes in the control stream, which is 16 dwords.
+ */
+#define PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_UNIT_DWORDS 64U
+#define PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_SHIFT 13U
 #define PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MASK 0x3fe000U
-#define PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_BYTES \
-   (PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_UNIT_SIZE * 511U)
+/* Limit of the allocation itself, the 9-bit field could hold more. */
+#define PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_DWORDS 2048U
 
 #define PVR_VOLCANIC_CDM_DDK25_TASK_STRIDE_SPACE 0x4000U
 #define PVR_VOLCANIC_CDM_DDK25_TASK_RANGE_LIMIT_MAX 61U
@@ -60,18 +63,19 @@ struct pvr_volcanic_cdm_ddk25_info {
    uint64_t ctrl_stream_addr;
    uint64_t context_state_addr;
    uint64_t snapshot_buffer_addr;
-   uint32_t shared_bytes;
+   uint32_t shared_dwords;
    /* 0 leaves both the task range limit and stride to the firmware. */
    uint32_t task_stride;
    bool prevent_all_overlap;
 };
 
-/* Only valid up to PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_BYTES. */
+/* Only valid up to PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_DWORDS. */
 static inline uint32_t
-pvr_volcanic_cdm_ddk25_shared_alloc(uint32_t shared_bytes)
+pvr_volcanic_cdm_ddk25_shared_alloc(uint32_t shared_dwords)
 {
-   /* DIV_ROUND_UP(shared_bytes, 64) << 13 */
-   return (shared_bytes * 128U + 8064U) &
+   return (DIV_ROUND_UP(shared_dwords,
+                        PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_UNIT_DWORDS)
+           << PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_SHIFT) &
           PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MASK;
 }
 
@@ -87,7 +91,7 @@ pvr_volcanic_cdm_ddk25_build(const struct pvr_volcanic_cdm_ddk25_info *info,
       return false;
    }
 
-   if (info->shared_bytes > PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_BYTES)
+   if (info->shared_dwords > PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_DWORDS)
       return false;
 
    /* The range limit would become 0, i.e. the much larger default. */
@@ -102,7 +106,7 @@ pvr_volcanic_cdm_ddk25_build(const struct pvr_volcanic_cdm_ddk25_info *info,
    cmd->cdm_ctrl_stream_base = info->ctrl_stream_addr;
    cmd->cdm_context_state_base = info->context_state_addr;
    cmd->usc_shared_alloc =
-      pvr_volcanic_cdm_ddk25_shared_alloc(info->shared_bytes);
+      pvr_volcanic_cdm_ddk25_shared_alloc(info->shared_dwords);
    cmd->cdm_snapshot_buffer = info->snapshot_buffer_addr;
 
    cmd->flags = PVR_VOLCANIC_CDM_DDK25_FLAG_DEFAULT;

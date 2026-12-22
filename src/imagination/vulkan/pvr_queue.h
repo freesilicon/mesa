@@ -27,6 +27,7 @@ struct pvr_device;
 struct pvr_render_ctx;
 struct pvr_compute_ctx;
 struct pvr_transfer_ctx;
+struct pvr_kick_prof;
 
 struct pvr_queue {
    struct vk_queue vk;
@@ -74,6 +75,8 @@ struct pvr_queue {
    uint64_t volcanic_ts_floor_ns;
    int volcanic_ts_order_fd;
    VkResult (*volcanic_resolve_tess_guards)(struct pvr_queue *queue, bool wait);
+   /* NULL unless the opt-in kick profiler is enabled. */
+   struct pvr_kick_prof *kick_prof;
    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
 };

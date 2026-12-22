@@ -110,8 +110,103 @@ static void test_generated_primitive_id(void)
    assert(a.data[6] == 0x0404 && a.data[7] == (BITFIELD_BIT(31) | (3U << 22)));
 }
 
+/* A handle entry has a 16-bit QWORD count, so longer streams must be cut into
+ * several component streams, each ending with a complete draw.
+ */
+static void check_dce_stream_split(void)
+{
+   const uint32_t max = PVR_VOLCANIC_DCE_STREAM_MAX_QWORDS;
+   assert(max == 65535U);
+   const uint32_t cap = 3U * max;
+   uint64_t *qw = calloc(cap, sizeof(*qw));
+   uint8_t *draw_end = calloc(cap + 1U, 1U);
+   assert(qw && draw_end);
+
+   const uint64_t handle =
+      pvr_volcanic_pack_dce_handle_entry(PVR_DEV_ADDR(0x1000), max);
+   assert(pvr_csb_unpack(&handle, DCE_HANDLE_ENTRY).qword_count == max);
+
+   /* Three-QWORD draws only, with the cut on either side of the limit. */
+   const struct pvr_volcanic_dce_draw_info plain = {
+      .arg_desc_count = 1U,
+   };
+   for (uint32_t pos = 0U; pos < cap; pos += 3U)
+      pvr_volcanic_pack_dce_draw(&plain, &qw[pos]);
+   assert(pvr_volcanic_dce_stream_split(qw, 1U) == 1U);
+   assert(pvr_volcanic_dce_stream_split(qw, max) == max);
+   assert(pvr_volcanic_dce_stream_split(qw, max + 1U) == max);
+   memmove(&qw[1], qw, (cap - 1U) * sizeof(*qw));
+   qw[0] = pvr_volcanic_pack_dce_barrier();
+   assert(pvr_volcanic_dce_stream_split(qw, max) == max);
+   assert(pvr_volcanic_dce_stream_split(qw, max + 1U) == max - 2U);
+
+   /* Every packet type, at every alignment to the limit. Rectangle and
+    * depth-bias payloads carry the draw opcode in their top byte.
+    */
+   const uint32_t draw_op = VOLCANIC_DCE_OPCODE_DRAW_COMMAND;
+   const float draw_like_slope = uif(draw_op << 24);
+   for (uint32_t lead = 0U; lead < 64U; lead++) {
+      uint32_t total = 0U;
+      memset(draw_end, 0, cap + 1U);
+      for (uint32_t i = 0U; i < lead; i++)
+         qw[total++] = pvr_volcanic_pack_dce_barrier();
+      for (uint32_t n = 0U; total + 64U < cap; n++) {
+         const uint32_t vps = 1U + n % PVR_VOLCANIC_MAX_VIEWPORTS;
+         for (uint32_t t = 0U; t < 2U; t++) {
+            qw[total++] = pvr_volcanic_pack_dce_scissor_hdr(vps, t);
+            for (uint32_t v = 0U; v < vps; v++)
+               qw[total++] = pvr_volcanic_pack_dce_scissor_rect(
+                  0U, 64U, 0U, draw_op << 8);
+         }
+         qw[total++] = pvr_volcanic_pack_dce_sample_mask(0xffffU);
+         pvr_volcanic_pack_dce_depth_bias(1.0f, draw_like_slope, 0.0f,
+                                          &qw[total]);
+         assert(qw[total + 1U] >> 56 == draw_op);
+         total += 2U;
+         qw[total++] = pvr_volcanic_pack_dce_scissor_dbias_emit(vps, true, true);
+         qw[total++] =
+            pvr_volcanic_pack_dce_ppp_state_update(PVR_DEV_ADDR(0x1000), 22U);
+         const struct pvr_volcanic_dce_shader_info shader = {
+            .stage = VOLCANIC_DCE_SHADER_STAGE_VERTEX,
+            .present = true,
+         };
+         pvr_volcanic_pack_dce_shader_state(&shader, &qw[total]);
+         total += 3U;
+         const struct pvr_volcanic_dce_draw_info draw = {
+            .arg_desc_count = 1U,
+            .indirect_count_present = n & 1U,
+            .multi_draw_present = n & 2U,
+         };
+         total += pvr_volcanic_pack_dce_draw(&draw, &qw[total]);
+         draw_end[total] = 1U;
+      }
+      /* The terminating PPP update may stand alone after the last cut. */
+      qw[total++] =
+         pvr_volcanic_pack_dce_ppp_state_update(PVR_DEV_ADDR(0x1000), 3U);
+
+      uint32_t pos = 0U, streams = 0U;
+      while (pos < total) {
+         const uint32_t len =
+            pvr_volcanic_dce_stream_split(&qw[pos], total - pos);
+         assert(len > 0U && len <= max);
+         pos += len;
+         streams++;
+         assert(pos == total || draw_end[pos]);
+         /* No later draw could have fitted. */
+         for (uint32_t q = pos + 1U; pos != total && q <= pos - len + max; q++)
+            assert(!draw_end[q]);
+      }
+      assert(pos == total && streams >= 3U);
+   }
+
+   free(draw_end);
+   free(qw);
+}
+
 int main(void)
 {
+   check_dce_stream_split();
+
    test_generated_primitive_id();
    assert(pvr_volcanic_instance_attribute_index(5, 7, 0) == 5);
    assert(pvr_volcanic_instance_attribute_index(5, 7, 1) == 12);
