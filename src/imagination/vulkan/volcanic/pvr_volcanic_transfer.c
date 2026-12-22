@@ -542,6 +542,11 @@ static VkResult transfer_map(struct pvr_device *device,
        vma->bo_offset > vma->bo->size)
       return VK_ERROR_MEMORY_MAP_FAILED;
 
+   if (image && image->fbcdc.bound) {
+      PVR_DIAG_XFER_RSN_ADD(write ? PVR_DIAG_XFER_FBCDC_DST
+                                  : PVR_DIAG_XFER_FBCDC_SRC);
+   }
+
    struct pvr_winsys_bo *bo = vma->bo;
    const VkDeviceSize avail_size = MIN2(bo->size - vma->bo_offset,
                                         image ? image->total_size : buffer->vk.size);
@@ -1636,11 +1641,46 @@ static VkResult exec_blit(const VkImageBlit2 *r, VkFilter filter,
    return VK_SUCCESS;
 }
 
+static void
+diag_record_xfer_op(enum pvr_volcanic_transfer_op_kind kind)
+{
+   switch (kind) {
+   case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER:
+      PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_CB);
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE:
+      PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_CI);
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER_TO_IMAGE:
+      PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_B2I);
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE_TO_BUFFER:
+      PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_I2B);
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_CLEAR_COLOR_IMAGE:
+      PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_CC);
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_CLEAR_DEPTH_STENCIL_IMAGE:
+      PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_CDS);
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER:
+      PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_FB);
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER:
+      PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_UB);
+      break;
+   case PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE:
+      PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_BLT);
+      break;
+   }
+}
+
 static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
                            const struct transfer_map *src,
                            const struct transfer_map *dst,
                            bool *modified_out)
 {
+   diag_record_xfer_op(op->kind);
    switch (op->kind) {
    case PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER: {
       const VkBufferCopy2 *r = &op->buffer_region;
@@ -1753,6 +1793,8 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
                             &dst);
       if (result == VK_SUCCESS && count > 1 && dst.image->has_bptc_shadow &&
           try_bptc_upload_run(device, op, count, &src, &dst)) {
+         for (unsigned j = 0; j < count; j++)
+            diag_record_xfer_op(op[j].kind);
          if (modified_out)
             *modified_out = true;
       } else {
