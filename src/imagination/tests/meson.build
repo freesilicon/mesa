@@ -493,6 +493,31 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     suite : ['imagination', 'drm-shim'],
   )
 
+  # export_dynamic lets the test's ioctl() and poll() take precedence over the
+  # shim's for the driver.
+  pvr_volcanic_timestamp_test = executable(
+    'pvr_volcanic_timestamp_test',
+    files('pvr_volcanic_timestamp_test.c'),
+    include_directories : [inc_include, inc_src],
+    dependencies : [dep_dl, dep_thread, idep_mesautil],
+    c_args : [no_override_init_args],
+    export_dynamic : true,
+  )
+
+  test(
+    'pvr_volcanic_timestamp',
+    pvr_volcanic_timestamp_test,
+    depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+    env : {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+    },
+    suite : ['imagination', 'drm-shim'],
+  )
+
   vk_volcanic_compute_smoke = executable(
     'vk_volcanic_compute_smoke',
     files('vk_volcanic_compute_smoke.c'),

@@ -18050,5 +18050,4 @@ void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
    op->query_pool = queryPool;
    op->first_query = query;
    op->query_count = 1U;
-   op->timestamp_ns = 0ULL;
 }

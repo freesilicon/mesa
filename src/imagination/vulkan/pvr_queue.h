@@ -68,6 +68,11 @@ struct pvr_queue {
    simple_mtx_t volcanic_tess_ovf_guard_mtx;
    simple_mtx_t volcanic_tess_submit_mtx;
    int32_t volcanic_tess_ovf_guard_count;
+   /* Order of timestamps written on this queue: a lower bound for the next
+    * one, and the merged fences of those still pending, or -1.
+    */
+   uint64_t volcanic_ts_floor_ns;
+   int volcanic_ts_order_fd;
    VkResult (*volcanic_resolve_tess_guards)(struct pvr_queue *queue, bool wait);
    struct vk_sync *last_job_signal_sync[PVR_JOB_TYPE_MAX];
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];

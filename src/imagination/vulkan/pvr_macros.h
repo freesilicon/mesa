@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <sys/ioctl.h>
 
 #include "util/u_debug.h"
@@ -130,6 +131,73 @@ static inline int pvr_sync_fd_check_status(int fd)
       return -1;
    }
    return 0;
+}
+
+struct pvr_sync_fence_info_uapi {
+   char obj_name[32];
+   char driver_name[32];
+   int32_t status;
+   uint32_t flags;
+   uint64_t timestamp_ns;
+};
+
+/* Read when a signaled sync_file completed: the CLOCK_MONOTONIC time, in
+ * nanoseconds, at which the kernel signaled the last of its fences.
+ *
+ * Returns -1 if a fence completed with an error. Returns 0 otherwise, with
+ * *time_ns_out left at 0 when the kernel has no usable time to report.
+ */
+static inline int pvr_sync_fd_get_signal_time(int fd, uint64_t *time_ns_out)
+{
+   struct pvr_sync_fence_info_uapi stack_fences[8] = { 0 };
+   struct pvr_sync_fence_info_uapi *fences = stack_fences;
+   struct pvr_sync_file_info_uapi info = { 0 };
+   uint64_t latest_ns = 0;
+   int result = 0;
+   int ret;
+
+   *time_ns_out = 0;
+
+   /* With num_fences == 0 the kernel only reports the status and count. */
+   do {
+      ret = ioctl(fd, PVR_SYNC_IOC_FILE_INFO, &info);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+   if (ret < 0)
+      return 0;
+   if (info.status < 0)
+      return -1;
+   if (info.num_fences == 0)
+      return 0;
+
+   if (info.num_fences > sizeof(stack_fences) / sizeof(stack_fences[0])) {
+      fences = calloc(info.num_fences, sizeof(*fences));
+      if (!fences)
+         return 0;
+   }
+
+   info.sync_fence_info = (uint64_t)(uintptr_t)fences;
+   do {
+      ret = ioctl(fd, PVR_SYNC_IOC_FILE_INFO, &info);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+
+   for (uint32_t i = 0; ret == 0 && i < info.num_fences; i++) {
+      if (fences[i].status < 0) {
+         result = -1;
+         break;
+      }
+      if (fences[i].status == 0 || fences[i].timestamp_ns == 0) {
+         latest_ns = 0;
+         break;
+      }
+      if (fences[i].timestamp_ns > latest_ns)
+         latest_ns = fences[i].timestamp_ns;
+   }
+
+   if (fences != stack_fences)
+      free(fences);
+   if (result == 0)
+      *time_ns_out = latest_ns;
+   return result;
 }
 
 static inline int pvr_sync_fd_poll_ready(int fd)
