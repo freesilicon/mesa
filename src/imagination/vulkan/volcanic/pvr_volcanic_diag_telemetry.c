@@ -89,6 +89,8 @@ struct pvr_diag_state {
    _Atomic uint64_t max_tess_ovf_tot_v;
    _Atomic uint64_t max_tess_ovf_tot_i;
    _Atomic uint64_t tess_ovf_reg_draws;
+   _Atomic uint64_t spec_rej_mask;
+   _Atomic uint64_t spec_rej_last;
 
    _Atomic uint32_t compile_depth;
    _Atomic uint32_t compile_stage;
@@ -274,6 +276,10 @@ static void pvr_diag_reset_counters(void)
                          memory_order_relaxed);
    atomic_store_explicit(&g_diag.tess_ovf_reg_draws, 0U,
                          memory_order_relaxed);
+   atomic_store_explicit(&g_diag.spec_rej_mask, 0U,
+                         memory_order_relaxed);
+   atomic_store_explicit(&g_diag.spec_rej_last, 0U,
+                         memory_order_relaxed);
 
    atomic_store_explicit(&g_diag.compile_depth, 0U, memory_order_relaxed);
    atomic_store_explicit(&g_diag.compile_stage, 0U, memory_order_relaxed);
@@ -360,6 +366,10 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       atomic_load_explicit(&g_diag.max_tess_ovf_tot_i, memory_order_relaxed);
    const uint64_t tess_ovf_reg_draws =
       atomic_load_explicit(&g_diag.tess_ovf_reg_draws, memory_order_relaxed);
+   const uint64_t spec_rej_mask =
+      atomic_load_explicit(&g_diag.spec_rej_mask, memory_order_relaxed);
+   const uint64_t spec_rej_last =
+      atomic_load_explicit(&g_diag.spec_rej_last, memory_order_relaxed);
 
    uint32_t inflight_count = 0U;
    uint8_t oldest_type = PVR_DIAG_OP_NONE;
@@ -464,7 +474,8 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       ",\"tess_ovf_reg_draws\":%" PRIu64
       ",\"w_args\":%" PRIu64 ",\"w_comp_gs\":%" PRIu64
       ",\"w_comp_tess\":%" PRIu64 ",\"w_tail\":%" PRIu64
-      ",\"w_err\":%" PRIu64 "},"
+      ",\"w_err\":%" PRIu64
+      ",\"spec_rej_mask\":%" PRIu64 ",\"spec_rej_last\":%" PRIu64 "},"
       "\"xfer_rsn\":{\"cb\":%" PRIu64 ",\"ci\":%" PRIu64
       ",\"b2i\":%" PRIu64 ",\"i2b\":%" PRIu64 ",\"cc\":%" PRIu64
       ",\"cds\":%" PRIu64 ",\"fb\":%" PRIu64 ",\"ub\":%" PRIu64
@@ -499,6 +510,7 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       ind_rsn[PVR_DIAG_IND_W_ARGS], ind_rsn[PVR_DIAG_IND_W_COMP_GS],
       ind_rsn[PVR_DIAG_IND_W_COMP_TESS], ind_rsn[PVR_DIAG_IND_W_TAIL],
       ind_rsn[PVR_DIAG_IND_W_ERR],
+      spec_rej_mask, spec_rej_last,
       xfer_rsn[PVR_DIAG_XFER_CB], xfer_rsn[PVR_DIAG_XFER_CI],
       xfer_rsn[PVR_DIAG_XFER_B2I], xfer_rsn[PVR_DIAG_XFER_I2B],
       xfer_rsn[PVR_DIAG_XFER_CC], xfer_rsn[PVR_DIAG_XFER_CDS],
@@ -780,6 +792,15 @@ pvr_volcanic_diag_telemetry_xfer_reason(enum pvr_diag_xfer_reason reason)
       atomic_fetch_add_explicit(&g_diag.xfer_rsn_count[reason], 1U,
                                 memory_order_relaxed);
    }
+}
+
+void
+pvr_volcanic_diag_telemetry_spec_rej(uint64_t mask)
+{
+   if (mask == 0U)
+      return;
+   atomic_fetch_or_explicit(&g_diag.spec_rej_mask, mask, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.spec_rej_last, mask, memory_order_relaxed);
 }
 
 void
