@@ -2408,8 +2408,12 @@ struct pvr_volcanic_sub_cmd *
 pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                       enum pvr_sub_cmd_type type)
 {
+   /* With a copy release pending, whatever gets here needs a new job.
+    * Dispatches that may join the current one don't, see defer_copy_release().
+    */
    if (type != PVR_SUB_CMD_TYPE_EVENT && cmd_buffer->current_sub_cmd &&
-       cmd_buffer->current_sub_cmd->type == type)
+       cmd_buffer->current_sub_cmd->type == type &&
+       !cmd_buffer->current_sub_cmd->copy_release_pending)
       return cmd_buffer->current_sub_cmd;
 
    pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
@@ -3472,6 +3476,59 @@ static bool compute_release_needs_split(const struct pvr_device *device,
    return false;
 }
 
+/* Whether the pipeline can read or write memory through the texture unit,
+ * going by the types of all descriptors in the sets it uses.
+ */
+static bool compute_uses_texels(const struct pvr_volcanic_pipeline *pipeline,
+                                const struct pvr_descriptor_set *const *sets)
+{
+   if (!pipeline)
+      return false;
+
+   u_foreach_bit(s, pipeline->compute.desc_set_used_mask) {
+      if (!sets[s])
+         continue;
+      const struct pvr_descriptor_set_layout *layout = sets[s]->layout;
+      for (unsigned b = 0; b < layout->binding_count; b++) {
+         switch (layout->bindings[b].type) {
+         case VK_DESCRIPTOR_TYPE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+            break;
+         default:
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* A barrier such as ALL_COMMANDS -> ALL_COMMANDS needs a new job for a copy,
+ * but a dispatch that only uses buffers can follow in the same job, behind the
+ * in-stream fence. Which one follows isn't known yet, so leave the job open
+ * and let the next command decide: anything but such a dispatch ends the job.
+ *
+ * The in-stream fence doesn't make cached texels coherent. Only defer if the
+ * job hasn't cached any, and contains no copies, which could have written to
+ * memory that is read as texels next. The debug fence modes don't all flush
+ * the shader writes, so they never defer.
+ */
+static bool defer_copy_release(const struct pvr_device *device,
+                               struct pvr_volcanic_sub_cmd *sub)
+{
+   if (sub->uses_texels || sub->has_transfer_dispatch ||
+       device->volcanic.cdm_fence_mode != PVR_VOLCANIC_CDM_FENCE_LEGACY ||
+       !device->nop_program.pds.pvr_bo ||
+       !device->pds_compute_fence_program.pvr_bo)
+      return false;
+
+   sub->copy_release_pending = true;
+   return true;
+}
+
 void PVR_PER_ARCH(CmdPipelineBarrier2)(
    VkCommandBuffer commandBuffer,
    const VkDependencyInfo *pDependencyInfo)
@@ -3598,8 +3655,9 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
       } else if (device->volcanic.split_barrier_subcmd ||
                  (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
                   (device->volcanic.split_compute_barrier_subcmd ||
-                   compute_release_needs_split(device, sub_cmd, pDependencyInfo) ||
-                   storage_copy_needs_split(device, sub_cmd, pDependencyInfo)))) {
+                   storage_copy_needs_split(device, sub_cmd, pDependencyInfo) ||
+                   (compute_release_needs_split(device, sub_cmd, pDependencyInfo) &&
+                    !defer_copy_release(device, sub_cmd))))) {
          pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
       } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
                  (mode >= PVR_VOLCANIC_CDM_FENCE_TIER2A ||
@@ -4577,7 +4635,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    case PVR_VOLCANIC_CDM_FENCE_LEGACY:
       if (prior_dispatch && !sub_cmd->barrier_pending &&
           device->nop_program.consts &&
-          !sub_cmd->copy_to_copy_barrier &&
+          !(sub_cmd->copy_to_copy_barrier && sub_cmd->has_transfer_dispatch) &&
           !(need_global_shmem && prior_global_shmem)) {
          /* Without an intervening VkMemoryBarrier (or pending copy/global
           * shmem dependency), stall the shared-register reload on prior USC
@@ -4864,6 +4922,9 @@ static void pvr_volcanic_emit_dispatch(
       }
       sub_cmd->dispatch_count++;
       sub_cmd->has_compute_dispatch = true;
+      sub_cmd->uses_texels |= compute_uses_texels(
+         pipeline, use_gfx_sets ? cmd_buffer->draw.gfx_desc_sets
+                                : cmd_buffer->compute_desc_sets);
       if (pipeline && pipeline->compute.uses_barriers)
          sub_cmd->uses_barrier = true;
       sub_cmd->last_was_fence = false;
@@ -4903,8 +4964,14 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    if (groupCountX == 0U || groupCountY == 0U || groupCountZ == 0U)
       return;
 
-   sub_cmd = pvr_volcanic_cmd_buffer_start_sub_cmd(cmd_buffer,
-                                                   PVR_SUB_CMD_TYPE_COMPUTE);
+   /* Join a job with a pending copy release if this only uses buffers. */
+   sub_cmd = cmd_buffer->current_sub_cmd;
+   if (!sub_cmd || !sub_cmd->copy_release_pending ||
+       compute_uses_texels(cmd_buffer->compute_pipeline,
+                           cmd_buffer->compute_desc_sets)) {
+      sub_cmd = pvr_volcanic_cmd_buffer_start_sub_cmd(cmd_buffer,
+                                                      PVR_SUB_CMD_TYPE_COMPUTE);
+   }
    if (!sub_cmd)
       return;
 
@@ -6101,6 +6168,7 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch_sub(
       }
       sub_cmd->dispatch_count++;
       sub_cmd->uses_barrier = true;
+      sub_cmd->has_transfer_dispatch = true;
       sub_cmd->last_was_fence = false;
    } else {
       cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);

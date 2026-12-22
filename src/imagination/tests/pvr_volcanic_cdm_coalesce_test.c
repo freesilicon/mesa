@@ -7,7 +7,10 @@
 /**
  * \file pvr_volcanic_cdm_coalesce_test.c
  *
- * \brief Checks which barriers between dispatches end a CSF5 compute job.
+ * \brief Checks what ends a CSF5 compute job after a barrier.
+ *
+ * Dispatches that only use buffers share a job whatever the barrier between
+ * them covers. The job ends once something else follows, such as a copy.
  *
  * Counts the jobs that reach the winsys, not only the recorded sub-commands,
  * and walks the recorded CDM stream to check what orders the dispatches that
@@ -28,7 +31,10 @@
 #include "hwdef/volcanic_hw_defs.h"
 #include "pvr_csb.h"
 #include "pvr_physical_device.h"
+#include "pvr_volcanic_cdm_coalesce_sampled_image_spv.h"
 #include "pvr_volcanic_cdm_coalesce_spv.h"
+#include "pvr_volcanic_cdm_coalesce_storage_image_spv.h"
+#include "pvr_volcanic_cdm_coalesce_texel_buffer_spv.h"
 #include "pvr_winsys.h"
 #include "volcanic/pvr_volcanic_private.h"
 
@@ -41,41 +47,63 @@
    X(AllocateMemory)                                                          \
    X(BeginCommandBuffer)                                                      \
    X(BindBufferMemory)                                                        \
+   X(BindImageMemory)                                                         \
    X(CmdBeginRendering)                                                       \
    X(CmdBindDescriptorSets)                                                   \
    X(CmdBindPipeline)                                                         \
+   X(CmdBlitImage)                                                            \
+   X(CmdClearColorImage)                                                      \
    X(CmdCopyBuffer)                                                           \
+   X(CmdCopyBufferToImage)                                                    \
+   X(CmdCopyImage)                                                            \
+   X(CmdCopyImageToBuffer)                                                    \
    X(CmdDispatch)                                                             \
    X(CmdDispatchIndirect)                                                     \
    X(CmdEndRendering)                                                         \
+   X(CmdFillBuffer)                                                           \
    X(CmdPipelineBarrier)                                                      \
    X(CmdPipelineBarrier2)                                                     \
    X(CmdPushConstants)                                                        \
+   X(CmdResetEvent)                                                           \
    X(CmdSetEvent)                                                             \
+   X(CmdUpdateBuffer)                                                         \
+   X(CmdWaitEvents)                                                           \
+   X(CmdWriteTimestamp)                                                       \
    X(CreateBuffer)                                                            \
+   X(CreateBufferView)                                                        \
    X(CreateCommandPool)                                                       \
    X(CreateComputePipelines)                                                  \
    X(CreateDescriptorPool)                                                    \
    X(CreateDescriptorSetLayout)                                               \
    X(CreateEvent)                                                             \
+   X(CreateImage)                                                             \
+   X(CreateImageView)                                                         \
    X(CreatePipelineLayout)                                                    \
+   X(CreateQueryPool)                                                         \
    X(CreateShaderModule)                                                      \
    X(DestroyBuffer)                                                           \
+   X(DestroyBufferView)                                                       \
    X(DestroyCommandPool)                                                      \
    X(DestroyDescriptorPool)                                                   \
    X(DestroyDescriptorSetLayout)                                              \
    X(DestroyDevice)                                                           \
    X(DestroyEvent)                                                            \
+   X(DestroyImage)                                                            \
+   X(DestroyImageView)                                                        \
    X(DestroyPipeline)                                                         \
    X(DestroyPipelineLayout)                                                   \
+   X(DestroyQueryPool)                                                        \
    X(DestroyShaderModule)                                                     \
    X(EndCommandBuffer)                                                        \
    X(FreeMemory)                                                              \
    X(GetBufferMemoryRequirements)                                             \
    X(GetDeviceQueue)                                                          \
+   X(GetImageMemoryRequirements)                                              \
    X(QueueSubmit)                                                             \
    X(QueueWaitIdle)                                                           \
-   X(ResetCommandBuffer)
+   X(ResetCommandBuffer)                                                      \
+   X(SetEvent)                                                                \
+   X(UpdateDescriptorSets)
 
 static struct {
 #define DECLARE_PROC(name) PFN_vk##name name;
@@ -87,9 +115,26 @@ static VkDevice device;
 static VkQueue queue;
 static VkCommandBuffer cmd;
 static VkBuffer buffer;
-static VkPipelineLayout layout;
-static VkDescriptorSet set;
-static VkPipeline pipeline;
+static VkImage image_2d[2];
+static VkImage image_3d;
+static VkEvent events[2];
+static VkQueryPool query_pool;
+
+/* What the shader reads besides the storage buffer that it updates. */
+enum source {
+   SOURCE_NONE,
+   SOURCE_TEXEL_BUFFER,
+   SOURCE_SAMPLED_IMAGE,
+   SOURCE_STORAGE_IMAGE,
+   NUM_SOURCES,
+};
+
+static struct {
+   VkDescriptorSetLayout set_layout;
+   VkPipelineLayout layout;
+   VkDescriptorSet set;
+   VkPipeline pipeline;
+} programs[NUM_SOURCES];
 
 static const struct pvr_winsys_ops *real_ops;
 static unsigned num_kicks;
@@ -111,17 +156,31 @@ static const struct pvr_volcanic_cmd_buffer *begin(void)
    };
    assert(vk.ResetCommandBuffer(cmd, 0) == VK_SUCCESS);
    assert(vk.BeginCommandBuffer(cmd, &info) == VK_SUCCESS);
-   vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-   vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
-                            &set, 0, NULL);
    return pvr_volcanic_cmd_buffer_from_handle(cmd);
 }
 
-static void dispatch(uint32_t add)
+static void dispatch_source(enum source source)
 {
-   vk.CmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(add),
-                       &add);
+   const uint32_t add = 1;
+   vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                      programs[source].pipeline);
+   vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                            programs[source].layout, 0, 1,
+                            &programs[source].set, 0, NULL);
+   vk.CmdPushConstants(cmd, programs[source].layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0, sizeof(add), &add);
    vk.CmdDispatch(cmd, 4, 1, 1);
+}
+
+static void dispatch(void)
+{
+   dispatch_source(SOURCE_NONE);
+}
+
+static void copy_buffer(void)
+{
+   vk.CmdCopyBuffer(cmd, buffer, buffer, 1,
+                    &(VkBufferCopy){ .dstOffset = 4096, .size = 4096 });
 }
 
 /* Returns the number of compute jobs handed to the winsys. */
@@ -320,24 +379,33 @@ static unsigned read_stream(const struct pvr_csb *csb,
    return count;
 }
 
-/* Checks the only job of the command buffer. */
-static void check_stream(const struct pvr_volcanic_cmd_buffer *rec, bool fenced)
+static const struct pvr_volcanic_sub_cmd *
+first_sub_cmd(const struct pvr_volcanic_cmd_buffer *rec)
 {
-   assert(list_is_singular(&rec->sub_cmds));
-   const struct pvr_volcanic_sub_cmd *sub =
-      list_first_entry(&rec->sub_cmds, struct pvr_volcanic_sub_cmd, link);
-   assert(sub->type == PVR_SUB_CMD_TYPE_COMPUTE);
-   assert(sub->dispatch_count == NUM_DISPATCHES);
+   return list_first_entry(&rec->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+}
 
-   enum block blocks[4 * NUM_DISPATCHES + 4];
+/* Checks a job of buffer dispatches. Barriers come before the dispatches in
+ * [1, num_fenced), and after the last one if trailing_barrier is set.
+ */
+static void check_stream(const struct pvr_volcanic_sub_cmd *sub,
+                         unsigned num_dispatches,
+                         unsigned num_fenced,
+                         bool trailing_barrier)
+{
+   assert(sub->type == PVR_SUB_CMD_TYPE_COMPUTE);
+   assert(sub->dispatch_count == num_dispatches);
+
+   enum block blocks[4 * NUM_DISPATCHES + 6];
    unsigned num_links;
    const unsigned count =
       read_stream(&sub->control_stream, blocks, ARRAY_SIZE(blocks), &num_links);
-   assert(num_links > 0);
+   assert(num_links > 0 || num_dispatches < NUM_DISPATCHES);
 
    unsigned b = 0;
-   for (unsigned i = 0; i < NUM_DISPATCHES; i++) {
-      if (i > 0 && fenced) {
+   for (unsigned i = 0; i < num_dispatches; i++) {
+      const bool fenced = i > 0 && i < num_fenced;
+      if (fenced) {
          assert(blocks[b++] == BLOCK_USC_FLUSH);
          assert(blocks[b++] == BLOCK_PDS_FENCE);
       }
@@ -345,18 +413,28 @@ static void check_stream(const struct pvr_volcanic_cmd_buffer *rec, bool fenced)
              (i > 0 && !fenced ? BLOCK_LOAD_AFTER_USC : BLOCK_LOAD));
       assert(blocks[b++] == BLOCK_DISPATCH);
    }
+   if (trailing_barrier) {
+      assert(blocks[b++] == BLOCK_USC_FLUSH);
+      assert(blocks[b++] == BLOCK_PDS_FENCE);
+   }
    assert(blocks[b++] == BLOCK_USC_FLUSH);
    assert(blocks[b++] == BLOCK_PDS_FENCE);
    assert(blocks[b++] == BLOCK_TERMINATE);
    assert(b == count);
 }
 
+static const struct dependency all_commands = {
+   .src_stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   .src_access = VK_ACCESS_2_MEMORY_WRITE_BIT,
+   .dst_stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   .dst_access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+};
+
 /* Dispatches that depend on each other through one kind of barrier. */
 static void test_dispatch_chains(void)
 {
    const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
    const VkPipelineStageFlags2 transfer = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
    const VkAccessFlags2 read = VK_ACCESS_2_SHADER_READ_BIT;
    const VkAccessFlags2 write = VK_ACCESS_2_SHADER_WRITE_BIT;
    const VkAccessFlags2 mem_read = VK_ACCESS_2_MEMORY_READ_BIT;
@@ -367,26 +445,24 @@ static void test_dispatch_chains(void)
    const struct {
       const char *name;
       struct dependency dep;
-      bool one_kick;
    } cases[] = {
-      { "compute write -> compute read", { cs, write, cs, read }, true },
+      { "compute write -> compute read", { cs, write, cs, read } },
       { "compute write -> compute read/write",
-        { cs, write, cs, read | write }, true },
+        { cs, write, cs, read | write } },
       { "compute read/write -> compute read/write",
-        { cs, read | write, cs, read | write }, true },
+        { cs, read | write, cs, read | write } },
       { "compute storage write -> compute storage read",
         { cs, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, cs,
-          VK_ACCESS_2_SHADER_STORAGE_READ_BIT }, true },
+          VK_ACCESS_2_SHADER_STORAGE_READ_BIT } },
       { "compute memory write -> compute memory read/write",
-        { cs, mem_write, cs, mem_read | mem_write }, true },
-      /* A copy can consume these, and may read stale data in the same job. */
+        { cs, mem_write, cs, mem_read | mem_write } },
+      /* A copy could consume these, but none follows. */
       { "compute write -> transfer read",
-        { cs, write, transfer, xfer_read }, false },
+        { cs, write, transfer, xfer_read } },
       { "compute/transfer -> compute/transfer",
         { cs | transfer, write | xfer_write, cs | transfer,
-          read | write | xfer_read | xfer_write }, false },
-      { "all commands -> all commands",
-        { all, mem_write, all, mem_read | mem_write }, false },
+          read | write | xfer_read | xfer_write } },
+      { "all commands -> all commands", all_commands },
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
@@ -398,112 +474,418 @@ static void test_dispatch_chains(void)
          for (unsigned i = 0; i < NUM_DISPATCHES; i++) {
             if (i > 0)
                barrier(kind, &cases[c].dep);
-            dispatch(i);
+            dispatch();
          }
          const unsigned kicks = end_and_submit();
          printf("%s (%s): %u dispatches, %u kicks\n", cases[c].name,
                 barrier_kind_names[kind], NUM_DISPATCHES, kicks);
-         assert(kicks == (cases[c].one_kick ? 1 : NUM_DISPATCHES));
-         if (cases[c].one_kick)
-            check_stream(rec, true);
+         assert(kicks == 1 && list_is_singular(&rec->sub_cmds));
+         check_stream(first_sub_cmd(rec), NUM_DISPATCHES, NUM_DISPATCHES, false);
       }
    }
 
    /* Without a barrier there is one kick too, but nothing to fence. */
    const struct pvr_volcanic_cmd_buffer *rec = begin();
    for (unsigned i = 0; i < NUM_DISPATCHES; i++)
-      dispatch(i);
-   assert(end_and_submit() == 1);
-   check_stream(rec, false);
+      dispatch();
+   assert(end_and_submit() == 1 && list_is_singular(&rec->sub_cmds));
+   check_stream(first_sub_cmd(rec), NUM_DISPATCHES, 1, false);
 }
 
-static void expect_sub_cmds(const struct pvr_volcanic_cmd_buffer *rec,
-                            const enum pvr_sub_cmd_type types[static 3])
+static const VkImageSubresourceLayers color_layer = {
+   .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+   .layerCount = 1,
+};
+
+static void fill_buffer(void)
 {
-   unsigned i = 0;
-   list_for_each_entry (struct pvr_volcanic_sub_cmd, sub, &rec->sub_cmds, link) {
-      assert(i < 3 && sub->type == types[i]);
-      if (sub->type == PVR_SUB_CMD_TYPE_COMPUTE)
-         assert(sub->dispatch_count == 1);
-      i++;
-   }
-   assert(i == 3);
+   vk.CmdFillBuffer(cmd, buffer, 0, 4096, 1);
 }
 
-/* Work outside the compute shader stage must not share a job with the
- * dispatch it depends on, whether or not the barrier itself ends the job.
+static void update_buffer(void)
+{
+   vk.CmdUpdateBuffer(cmd, buffer, 0, 16, (const uint32_t[4]){ 0 });
+}
+
+static void copy_image(void)
+{
+   vk.CmdCopyImage(cmd, image_2d[0], VK_IMAGE_LAYOUT_GENERAL, image_2d[1],
+                   VK_IMAGE_LAYOUT_GENERAL, 1, &(VkImageCopy){
+      .srcSubresource = color_layer,
+      .dstSubresource = color_layer,
+      .extent = { 32, 32, 1 },
+   });
+}
+
+static void blit_image(void)
+{
+   vk.CmdBlitImage(cmd, image_2d[0], VK_IMAGE_LAYOUT_GENERAL, image_2d[1],
+                   VK_IMAGE_LAYOUT_GENERAL, 1, &(VkImageBlit){
+      .srcSubresource = color_layer,
+      .srcOffsets = { { 0, 0, 0 }, { 32, 32, 1 } },
+      .dstSubresource = color_layer,
+      .dstOffsets = { { 0, 0, 0 }, { 16, 16, 1 } },
+   }, VK_FILTER_NEAREST);
+}
+
+static void clear_image(void)
+{
+   vk.CmdClearColorImage(cmd, image_2d[1], VK_IMAGE_LAYOUT_GENERAL,
+                         &(VkClearColorValue){ 0 }, 1,
+                         &(VkImageSubresourceRange){
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .levelCount = 1,
+      .layerCount = 1,
+   });
+}
+
+static void copy_buffer_to_image(void)
+{
+   vk.CmdCopyBufferToImage(cmd, buffer, image_2d[1], VK_IMAGE_LAYOUT_GENERAL, 1,
+                           &(VkBufferImageCopy){
+      .imageSubresource = color_layer,
+      .imageExtent = { 32, 32, 1 },
+   });
+}
+
+static void copy_buffer_to_3d_image(void)
+{
+   vk.CmdCopyBufferToImage(cmd, buffer, image_3d, VK_IMAGE_LAYOUT_GENERAL, 1,
+                           &(VkBufferImageCopy){
+      .imageSubresource = color_layer,
+      .imageExtent = { 8, 8, 8 },
+   });
+}
+
+static void copy_image_to_buffer(void)
+{
+   vk.CmdCopyImageToBuffer(cmd, image_2d[0], VK_IMAGE_LAYOUT_GENERAL, buffer, 1,
+                           &(VkBufferImageCopy){
+      .imageSubresource = color_layer,
+      .imageExtent = { 32, 32, 1 },
+   });
+}
+
+static void dispatch_indirect(void)
+{
+   vk.CmdDispatchIndirect(cmd, buffer, 0);
+}
+
+static void render_pass(void)
+{
+   vk.CmdBeginRendering(cmd, &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { .extent = { 32, 32 } },
+      .layerCount = 1,
+   });
+   vk.CmdEndRendering(cmd);
+}
+
+/* Within a command buffer the host learns about progress from events. */
+static void set_event(void)
+{
+   vk.CmdSetEvent(cmd, events[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+}
+
+static void reset_event(void)
+{
+   vk.CmdResetEvent(cmd, events[0], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+}
+
+static void wait_event(void)
+{
+   vk.CmdWaitEvents(cmd, 1, &events[1], VK_PIPELINE_STAGE_HOST_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, NULL, 0, NULL, 0,
+                    NULL);
+}
+
+static void write_timestamp(void)
+{
+   vk.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, 0);
+}
+
+/* Everything but a dispatch must not share a job with the dispatches it may
+ * depend on, however many of them follow the barrier.
  */
 static void test_other_consumers(void)
 {
-   const struct pvr_volcanic_cmd_buffer *rec;
-   struct dependency dep = {
-      .src_stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-      .src_access = VK_ACCESS_2_SHADER_WRITE_BIT,
+   static const struct {
+      const char *name;
+      void (*record)(void);
+   } consumers[] = {
+      { "vkCmdCopyBuffer", copy_buffer },
+      { "vkCmdFillBuffer", fill_buffer },
+      { "vkCmdUpdateBuffer", update_buffer },
+      { "vkCmdCopyImage", copy_image },
+      { "vkCmdBlitImage", blit_image },
+      { "vkCmdClearColorImage", clear_image },
+      { "vkCmdCopyBufferToImage, 2D", copy_buffer_to_image },
+      { "vkCmdCopyBufferToImage, 3D", copy_buffer_to_3d_image },
+      { "vkCmdCopyImageToBuffer", copy_image_to_buffer },
+      { "vkCmdDispatchIndirect", dispatch_indirect },
+      { "render pass", render_pass },
+      { "vkCmdSetEvent", set_event },
+      { "vkCmdResetEvent", reset_event },
+      { "vkCmdWaitEvents", wait_event },
+      { "vkCmdWriteTimestamp", write_timestamp },
+   };
+   const struct dependency deps[] = {
+      all_commands,
+      { VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT },
    };
 
-   for (unsigned kind = 0; kind < NUM_BARRIER_KINDS; kind++) {
-      dep.dst_stages = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-      dep.dst_access = VK_ACCESS_2_TRANSFER_READ_BIT;
-      rec = begin();
-      dispatch(0);
-      barrier(kind, &dep);
-      const struct pvr_volcanic_sub_cmd *producer =
-         list_first_entry(&rec->sub_cmds, struct pvr_volcanic_sub_cmd, link);
-      assert(!rec->current_sub_cmd);
-      vk.CmdCopyBuffer(cmd, buffer, buffer, 1,
-                       &(VkBufferCopy){ .dstOffset = 4096, .size = 4096 });
-      assert(rec->current_sub_cmd && rec->current_sub_cmd != producer);
-      assert(producer->dispatch_count == 1 && producer->cdm_terminated);
-      end_and_submit();
+   for (unsigned c = 0; c < ARRAY_SIZE(consumers); c++) {
+      for (unsigned d = 0; d < ARRAY_SIZE(deps); d++) {
+         for (unsigned kind = 0; kind < NUM_BARRIER_KINDS; kind++) {
+            for (unsigned unrelated = 0; unrelated < 3; unrelated++) {
+               const struct pvr_volcanic_cmd_buffer *rec = begin();
+               for (unsigned i = 0; i < 3; i++) {
+                  dispatch();
+                  barrier(kind, &deps[d]);
+               }
+               for (unsigned i = 0; i < unrelated; i++)
+                  dispatch();
+               const struct pvr_volcanic_sub_cmd *producer = first_sub_cmd(rec);
+               assert(rec->current_sub_cmd == producer);
+               assert(producer->copy_release_pending && !producer->cdm_terminated);
 
-      dep.dst_stages = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
-      dep.dst_access = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
-      rec = begin();
-      dispatch(0);
-      barrier(kind, &dep);
-      vk.CmdDispatchIndirect(cmd, buffer, 0);
-      assert(end_and_submit() == 2);
-      assert(list_length(&rec->sub_cmds) == 2);
+               consumers[c].record();
+               assert(rec->current_sub_cmd != producer);
+               assert(list_length(&rec->sub_cmds) >= 2);
 
-      dep.dst_stages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-      dep.dst_access = VK_ACCESS_2_SHADER_READ_BIT;
-      rec = begin();
-      dispatch(0);
-      barrier(kind, &dep);
-      vk.CmdBeginRendering(cmd, &(VkRenderingInfo){
-         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-         .renderArea = { .extent = { 32, 32 } },
-         .layerCount = 1,
-      });
-      vk.CmdEndRendering(cmd);
-      dispatch(1);
-      assert(end_and_submit() == 2);
-      expect_sub_cmds(rec, (enum pvr_sub_cmd_type[]){
-         PVR_SUB_CMD_TYPE_COMPUTE,
-         PVR_SUB_CMD_TYPE_GRAPHICS,
-         PVR_SUB_CMD_TYPE_COMPUTE,
-      });
-
-      /* Within a command buffer the host learns about progress from events. */
-      dep.dst_stages = VK_PIPELINE_STAGE_2_HOST_BIT;
-      dep.dst_access = VK_ACCESS_2_HOST_READ_BIT;
-      VkEvent event;
-      assert(vk.CreateEvent(device, &(VkEventCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,
-      }, NULL, &event) == VK_SUCCESS);
-      rec = begin();
-      dispatch(0);
-      barrier(kind, &dep);
-      vk.CmdSetEvent(cmd, event, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-      dispatch(1);
-      assert(end_and_submit() == 2);
-      expect_sub_cmds(rec, (enum pvr_sub_cmd_type[]){
-         PVR_SUB_CMD_TYPE_COMPUTE,
-         PVR_SUB_CMD_TYPE_EVENT,
-         PVR_SUB_CMD_TYPE_COMPUTE,
-      });
-      vk.DestroyEvent(device, event, NULL);
+               /* This can't get back into the first job. */
+               dispatch();
+               assert(end_and_submit() >= 2);
+               check_stream(producer, 3 + unrelated, 4, unrelated == 0);
+            }
+         }
+      }
+      printf("%s: ends the job\n", consumers[c].name);
    }
+
+   /* For the host it is enough that the job is complete and flushed. */
+   for (unsigned kind = 0; kind < NUM_BARRIER_KINDS; kind++) {
+      const struct pvr_volcanic_cmd_buffer *rec = begin();
+      dispatch();
+      barrier(kind, &all_commands);
+      dispatch();
+      barrier(kind, &(struct dependency){
+         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+         VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT });
+      assert(end_and_submit() == 1 && list_is_singular(&rec->sub_cmds));
+      check_stream(first_sub_cmd(rec), 2, 2, true);
+   }
+
+   /* The checks above do depend on the flag: without it, the copy joins the
+    * job of the dispatch. Don't submit that.
+    */
+   const struct pvr_volcanic_cmd_buffer *rec = begin();
+   dispatch();
+   barrier(GLOBAL_BARRIER, &all_commands);
+   assert(rec->current_sub_cmd->copy_release_pending);
+   rec->current_sub_cmd->copy_release_pending = false;
+   copy_buffer();
+   assert(rec->current_sub_cmd == first_sub_cmd(rec));
+   assert(vk.EndCommandBuffer(cmd) == VK_SUCCESS);
+}
+
+/* The in-stream fence leaves stale texels in the texture cache, so jobs which
+ * may read any through it still end at ALL_COMMANDS barriers.
+ */
+static void test_texels_and_copies(void)
+{
+   static const struct {
+      /* B: ALL_COMMANDS barrier, c: buffer copy, and dispatches that use
+       * b: buffers only, t: a texel buffer, s: a sampled or i: a storage image.
+       */
+      const char *commands;
+      unsigned job_dispatches[4];
+   } cases[] = {
+      { "bBb", { 2 } },
+      { "bBbbBb", { 4 } },
+      { "tBt", { 1, 1 } },
+      { "sBs", { 1, 1 } },
+      { "iBi", { 1, 1 } },
+      { "tBb", { 1, 1 } },
+      { "sBb", { 1, 1 } },
+      { "iBb", { 1, 1 } },
+      { "bBt", { 1, 1 } },
+      { "bBs", { 1, 1 } },
+      { "bBi", { 1, 1 } },
+      { "bBbBtBb", { 2, 1, 1 } },
+      { "btBb", { 2, 1 } },
+      { "bBc", { 1, 1 } },
+      { "bBbBc", { 2, 1 } },
+      { "bBbc", { 2, 1 } },
+      /* A copy that depends on nothing shares the job. */
+      { "bcBb", { 2, 1 } },
+      { "cBbBb", { 2, 1 } },
+      { "bBcBbBbBb", { 1, 2, 2 } },
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
+      const struct pvr_volcanic_cmd_buffer *rec = begin();
+      for (const char *p = cases[c].commands; *p; p++) {
+         switch (*p) {
+         case 'B':
+            barrier(GLOBAL_BARRIER, &all_commands);
+            break;
+         case 'b':
+            dispatch_source(SOURCE_NONE);
+            break;
+         case 't':
+            dispatch_source(SOURCE_TEXEL_BUFFER);
+            break;
+         case 's':
+            dispatch_source(SOURCE_SAMPLED_IMAGE);
+            break;
+         case 'i':
+            dispatch_source(SOURCE_STORAGE_IMAGE);
+            break;
+         case 'c':
+            copy_buffer();
+            break;
+         default:
+            UNREACHABLE("bad command");
+         }
+      }
+      const unsigned kicks = end_and_submit();
+      printf("%s: %u kicks\n", cases[c].commands, kicks);
+
+      unsigned job = 0;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sub, &rec->sub_cmds, link) {
+         assert(sub->type == PVR_SUB_CMD_TYPE_COMPUTE && sub->cdm_terminated);
+         assert(job < ARRAY_SIZE(cases[c].job_dispatches));
+         assert(sub->dispatch_count == cases[c].job_dispatches[job]);
+         job++;
+      }
+      assert(job == kicks);
+      assert(job == ARRAY_SIZE(cases[c].job_dispatches) ||
+             cases[c].job_dispatches[job] == 0);
+   }
+}
+
+static VkDeviceMemory allocate_memory(const VkMemoryRequirements *reqs)
+{
+   VkDeviceMemory memory;
+   assert(vk.AllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = reqs->size,
+      .memoryTypeIndex = ffs(reqs->memoryTypeBits) - 1,
+   }, NULL, &memory) == VK_SUCCESS);
+   return memory;
+}
+
+static VkImage create_image(VkImageType type, VkExtent3D extent,
+                            VkDeviceMemory *memory)
+{
+   VkImage image;
+   assert(vk.CreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = type,
+      .format = VK_FORMAT_R32_UINT,
+      .extent = extent,
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_STORAGE_BIT,
+   }, NULL, &image) == VK_SUCCESS);
+   VkMemoryRequirements reqs;
+   vk.GetImageMemoryRequirements(device, image, &reqs);
+   *memory = allocate_memory(&reqs);
+   assert(vk.BindImageMemory(device, image, *memory, 0) == VK_SUCCESS);
+   return image;
+}
+
+static void create_program(enum source source, VkDescriptorPool set_pool,
+                           const uint32_t *spv, size_t spv_size,
+                           VkBufferView buffer_view, VkImageView image_view)
+{
+   static const VkDescriptorType types[] = {
+      [SOURCE_TEXEL_BUFFER] = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      [SOURCE_SAMPLED_IMAGE] = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      [SOURCE_STORAGE_IMAGE] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+   };
+   const uint32_t count = source == SOURCE_NONE ? 1 : 2;
+
+   assert(vk.CreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = count,
+      .pBindings = (VkDescriptorSetLayoutBinding[]){
+         {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+         {
+            .binding = 1,
+            .descriptorType = types[source],
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         },
+      },
+   }, NULL, &programs[source].set_layout) == VK_SUCCESS);
+   assert(vk.AllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = set_pool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &programs[source].set_layout,
+   }, &programs[source].set) == VK_SUCCESS);
+   vk.UpdateDescriptorSets(device, count, (VkWriteDescriptorSet[]){
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = programs[source].set,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &(VkDescriptorBufferInfo){ buffer, 0, VK_WHOLE_SIZE },
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = programs[source].set,
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = types[source],
+         .pImageInfo = &(VkDescriptorImageInfo){
+            .imageView = image_view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         },
+         .pTexelBufferView = &buffer_view,
+      },
+   }, 0, NULL);
+
+   assert(vk.CreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &programs[source].set_layout,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &(VkPushConstantRange){
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         .size = sizeof(uint32_t),
+      },
+   }, NULL, &programs[source].layout) == VK_SUCCESS);
+   VkShaderModule module;
+   assert(vk.CreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = spv_size,
+      .pCode = spv,
+   }, NULL, &module) == VK_SUCCESS);
+   assert(vk.CreateComputePipelines(device, VK_NULL_HANDLE, 1,
+                                    &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = module,
+         .pName = "main",
+      },
+      .layout = programs[source].layout,
+   }, NULL, &programs[source].pipeline) == VK_SUCCESS);
+   vk.DestroyShaderModule(device, module, NULL);
 }
 
 int main(void)
@@ -581,82 +963,71 @@ int main(void)
       .size = 8192,
       .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+               VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
    }, NULL, &buffer) == VK_SUCCESS);
    VkMemoryRequirements reqs;
    vk.GetBufferMemoryRequirements(device, buffer, &reqs);
-   VkDeviceMemory memory;
-   assert(vk.AllocateMemory(device, &(VkMemoryAllocateInfo){
-      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .allocationSize = reqs.size,
-      .memoryTypeIndex = ffs(reqs.memoryTypeBits) - 1,
-   }, NULL, &memory) == VK_SUCCESS);
+   VkDeviceMemory memory = allocate_memory(&reqs);
    assert(vk.BindBufferMemory(device, buffer, memory, 0) == VK_SUCCESS);
+   VkBufferView buffer_view;
+   assert(vk.CreateBufferView(device, &(VkBufferViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+      .buffer = buffer,
+      .format = VK_FORMAT_R32_UINT,
+      .range = VK_WHOLE_SIZE,
+   }, NULL, &buffer_view) == VK_SUCCESS);
 
-   VkDescriptorSetLayout set_layout;
-   assert(vk.CreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .bindingCount = 1,
-      .pBindings = &(VkDescriptorSetLayoutBinding){
-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-         .descriptorCount = 1,
-         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      },
-   }, NULL, &set_layout) == VK_SUCCESS);
+   VkDeviceMemory image_memory[3];
+   for (unsigned i = 0; i < 2; i++) {
+      image_2d[i] = create_image(VK_IMAGE_TYPE_2D, (VkExtent3D){ 32, 32, 1 },
+                                 &image_memory[i]);
+   }
+   image_3d = create_image(VK_IMAGE_TYPE_3D, (VkExtent3D){ 8, 8, 8 },
+                           &image_memory[2]);
+   VkImageView image_view;
+   assert(vk.CreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = image_2d[0],
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R32_UINT,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+   }, NULL, &image_view) == VK_SUCCESS);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(events); i++) {
+      assert(vk.CreateEvent(device, &(VkEventCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,
+      }, NULL, &events[i]) == VK_SUCCESS);
+   }
+   assert(vk.SetEvent(device, events[1]) == VK_SUCCESS);
+   assert(vk.CreateQueryPool(device, &(VkQueryPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP,
+      .queryCount = 1,
+   }, NULL, &query_pool) == VK_SUCCESS);
+
    VkDescriptorPool set_pool;
    assert(vk.CreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-      .maxSets = 1,
-      .poolSizeCount = 1,
-      .pPoolSizes = &(VkDescriptorPoolSize){
-         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-         .descriptorCount = 1,
+      .maxSets = NUM_SOURCES,
+      .poolSizeCount = 4,
+      .pPoolSizes = (VkDescriptorPoolSize[]){
+         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NUM_SOURCES },
+         { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1 },
+         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 },
+         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 },
       },
    }, NULL, &set_pool) == VK_SUCCESS);
-   assert(vk.AllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-      .descriptorPool = set_pool,
-      .descriptorSetCount = 1,
-      .pSetLayouts = &set_layout,
-   }, &set) == VK_SUCCESS);
-   INSTANCE_PROC(vkUpdateDescriptorSets);
-   vkUpdateDescriptorSets(device, 1, &(VkWriteDescriptorSet){
-      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-      .dstSet = set,
-      .descriptorCount = 1,
-      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-      .pBufferInfo = &(VkDescriptorBufferInfo){ buffer, 0, VK_WHOLE_SIZE },
-   }, 0, NULL);
 
-   assert(vk.CreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-      .setLayoutCount = 1,
-      .pSetLayouts = &set_layout,
-      .pushConstantRangeCount = 1,
-      .pPushConstantRanges = &(VkPushConstantRange){
-         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-         .size = sizeof(uint32_t),
-      },
-   }, NULL, &layout) == VK_SUCCESS);
-   VkShaderModule module;
-   assert(vk.CreateShaderModule(device, &(VkShaderModuleCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-      .codeSize = sizeof(pvr_volcanic_cdm_coalesce_spv),
-      .pCode = (const uint32_t *)pvr_volcanic_cdm_coalesce_spv,
-   }, NULL, &module) == VK_SUCCESS);
-   assert(vk.CreateComputePipelines(device, VK_NULL_HANDLE, 1,
-                                    &(VkComputePipelineCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .stage = {
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-         .module = module,
-         .pName = "main",
-      },
-      .layout = layout,
-   }, NULL, &pipeline) == VK_SUCCESS);
-   vk.DestroyShaderModule(device, module, NULL);
+#define CREATE_PROGRAM(source, spv)                                           \
+   create_program(source, set_pool, (const uint32_t *)spv, sizeof(spv),        \
+                  buffer_view, image_view)
+   CREATE_PROGRAM(SOURCE_NONE, pvr_volcanic_cdm_coalesce_spv);
+   CREATE_PROGRAM(SOURCE_TEXEL_BUFFER, pvr_volcanic_cdm_coalesce_texel_buffer_spv);
+   CREATE_PROGRAM(SOURCE_SAMPLED_IMAGE, pvr_volcanic_cdm_coalesce_sampled_image_spv);
+   CREATE_PROGRAM(SOURCE_STORAGE_IMAGE, pvr_volcanic_cdm_coalesce_storage_image_spv);
+#undef CREATE_PROGRAM
 
    struct pvr_device *dev = pvr_device_from_handle(device);
    assert(PVR_GET_FEATURE_VALUE(&dev->pdevice->dev_info,
@@ -668,12 +1039,25 @@ int main(void)
 
    test_dispatch_chains();
    test_other_consumers();
+   test_texels_and_copies();
 
    dev->ws->ops = real_ops;
-   vk.DestroyPipeline(device, pipeline, NULL);
-   vk.DestroyPipelineLayout(device, layout, NULL);
+   for (unsigned i = 0; i < NUM_SOURCES; i++) {
+      vk.DestroyPipeline(device, programs[i].pipeline, NULL);
+      vk.DestroyPipelineLayout(device, programs[i].layout, NULL);
+      vk.DestroyDescriptorSetLayout(device, programs[i].set_layout, NULL);
+   }
    vk.DestroyDescriptorPool(device, set_pool, NULL);
-   vk.DestroyDescriptorSetLayout(device, set_layout, NULL);
+   vk.DestroyQueryPool(device, query_pool, NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(events); i++)
+      vk.DestroyEvent(device, events[i], NULL);
+   vk.DestroyImageView(device, image_view, NULL);
+   for (unsigned i = 0; i < 2; i++)
+      vk.DestroyImage(device, image_2d[i], NULL);
+   vk.DestroyImage(device, image_3d, NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(image_memory); i++)
+      vk.FreeMemory(device, image_memory[i], NULL);
+   vk.DestroyBufferView(device, buffer_view, NULL);
    vk.DestroyBuffer(device, buffer, NULL);
    vk.FreeMemory(device, memory, NULL);
    vk.DestroyCommandPool(device, cmd_pool, NULL);
