@@ -6152,6 +6152,7 @@ static void trans_if(trans_ctx *tctx,
        list_is_singular(&cond->uses) && nir_def_is_alu(cond)) {
       nir_alu_instr *cmp = nir_def_as_alu(cond);
       nir_op inverted;
+      bool is_cond = false;
       switch (cmp->op) {
       case nir_op_ieq: inverted = nir_op_ine; break;
       case nir_op_ine: inverted = nir_op_ieq; break;
@@ -6159,17 +6160,27 @@ static void trans_if(trans_ctx *tctx,
       case nir_op_ige: inverted = nir_op_ilt; break;
       case nir_op_ult: inverted = nir_op_uge; break;
       case nir_op_uge: inverted = nir_op_ult; break;
+      case nir_op_feq: inverted = nir_op_fneu; break;
+      case nir_op_fneu: inverted = nir_op_feq; break;
+      case nir_op_flt:
+      case nir_op_fge:
+         /* These have no exact inverse if a source is NaN. */
+         inverted = cmp->op;
+         is_cond = true;
+         break;
       default: inverted = nir_num_opcodes; break;
       }
       if (inverted != nir_num_opcodes && cmp->src[0].src.ssa->bit_size == 32) {
          /* The usual TSTZ sets p0 when the NIR condition is false. Invert
-          * the integer comparison to retain that polarity. CF lowering
-          * moves the compare next to CNDST so it can wait on p0.
+          * the comparison to retain that polarity if possible, or have CF
+          * lowering select on the opposite one. It also moves the compare
+          * next to CNDST so it can wait on p0.
           */
          pif->cond = pco_ref_pred(PCO_PRED_P0);
          pco_ref a = pco_ref_nir_alu_src_t(cmp, 0, tctx);
          pco_ref b = pco_ref_nir_alu_src_t(cmp, 1, tctx);
          pif->predicate_compare = trans_cmp(tctx, inverted, pif->cond, a, b);
+         pif->predicate_is_cond = is_cond;
       }
    }
 

@@ -191,6 +191,9 @@ lower_if_cond_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
       list_del(&cmp->link);
       pco_builder_insert_instr(&b, cmp);
       pif->predicate_compare = NULL;
+
+      /* TSTZ and inverted compares set p0 when the condition is false. */
+      invert_cond ^= pif->predicate_is_cond;
    } else {
       pco_tstz(&b,
                pco_ref_null(),

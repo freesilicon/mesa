@@ -353,6 +353,7 @@ typedef struct _pco_if {
    pco_func *parent_func; /** Parent function. */
    pco_ref cond; /** If condition. */
    pco_instr *predicate_compare; /** Compare producing p0 for CNDST, if any. */
+   bool predicate_is_cond; /** The compare sets p0 if the condition holds. */
    bool pred_exec; /** Whether this if construct uses predicated execution. */
    struct list_head prologue; /** List of pco_cf_nodes for if prologue. */
    struct list_head then_body; /** List of pco_cf_nodes for if body. */
