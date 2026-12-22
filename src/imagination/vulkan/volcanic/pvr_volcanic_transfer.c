@@ -6193,7 +6193,6 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
       return false;
 
    const uint64_t dst_va = buf->dev_addr.addr + r->bufferOffset;
-   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    const bool stencil = mode == 15U;
    const bool extra = mode >= 7U && !stencil;
    /* Only full groups: no bounds checks in the wide shader. All four
@@ -6204,7 +6203,6 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
       (mode == 0U || mode == 1U) && ((dst_va | buf_row_pitch) & 15U) == 0U &&
       r->imageExtent.width % 32U == 0U && r->imageExtent.height % 8U == 0U &&
       buf_row_pitch * r->imageExtent.height <= UINT32_MAX &&
-      PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 0U) == 5U &&
       pvr_volcanic_ensure_fbcdc_i2b(device, true, false, bgra, false);
    if (stencil && !pvr_volcanic_ensure_fbcdc_i2b(device, false, false, false, true))
       return false;
