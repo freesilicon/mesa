@@ -11933,7 +11933,10 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
    vc.optimize_waits = vc.wf_tail_enabled &&
                        (dev_id == 0x71244812 || dev_id == 0x70244810) &&
                        pco_volcanic_dot_tree_width() != 0;
-   vc.mov_wf = debug_get_bool_option("PVR_VOLCANIC_MOV_WF", true);
+   /* Graphics conversions hand off through D0. Wait fences there cost frame
+    * time in draw-heavy workloads.
+    */
+   vc.mov_wf = compute && debug_get_bool_option("PVR_VOLCANIC_MOV_WF", true);
    shader->data.volcanic.uses_wait_scoreboard = vc.wf_batch_limit != 0;
    util_dynarray_init(&vc.dwords, mem_ctx);
    util_dynarray_init(&vc.br_patches, mem_ctx);
