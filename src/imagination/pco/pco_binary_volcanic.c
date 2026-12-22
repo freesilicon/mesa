@@ -10024,9 +10024,10 @@ imadd64_unfolded:
       if (vresolve_const_u32(vc, instr->src[1], &off) &&
           vresolve_const_u32(vc, instr->src[2], &width)) {
          if (width == 0U || off >= 32U) {
-            return vemit_reg_copy(vc, cc, dst,
-                                  pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-                                  false, false, false);
+            if (!vemit_reg_copy(vc, cc, dst, pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                                false, false, false))
+               return false;
+            break;
          }
          const uint32_t mask = (width >= 32U) ? UINT32_MAX : ((1U << width) - 1U);
          struct pco_volcanic_reg val = s0;
@@ -10089,15 +10090,18 @@ imadd64_unfolded:
       if (vresolve_const_u32(vc, instr->src[1], &off) &&
           vresolve_const_u32(vc, instr->src[2], &width)) {
          if (width == 0U || off >= 32U) {
-            return vemit_reg_copy(vc, cc, orig_dst,
-                                  pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-                                  false, false, false);
+            if (!vemit_reg_copy(vc, cc, orig_dst, pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                                false, false, false))
+               return false;
+            break;
          }
          const uint32_t eff_width = MIN2(width, 32U - off);
          const uint32_t lsl_amt = 32U - off - eff_width;
          const uint32_t asr_amt = 32U - eff_width;
          if (lsl_amt == 0U && asr_amt == 0U) {
-            return vemit_reg_copy(vc, cc, orig_dst, s0, false, false, false);
+            if (!vemit_reg_copy(vc, cc, orig_dst, s0, false, false, false))
+               return false;
+            break;
          }
          if (stage_dst && !vemit_alloc_scratch_temp(vc, &dst))
             return false;
@@ -10355,15 +10359,19 @@ imadd64_unfolded:
    }
 
    case PCO_OP_LD_LOCAL:
-      return vemit_local_mem(vc, cc, instr->dest[0], instr->src[0],
-                             pco_ref_get_imm(instr->src[1]), true);
+      if (!vemit_local_mem(vc, cc, instr->dest[0], instr->src[0],
+                           pco_ref_get_imm(instr->src[1]), true))
+         return false;
+      break;
 
    case PCO_OP_ST_LOCAL:
       return vemit_local_mem(vc, cc, instr->src[0], instr->src[1],
                              pco_ref_get_imm(instr->src[2]), false);
 
    case PCO_OP_ATOMIC_LOCAL:
-      return vemit_ap_atomic(vc, cc, instr);
+      if (!vemit_ap_atomic(vc, cc, instr))
+         return false;
+      break;
 
    case PCO_OP_LD_BUFFER:
    case PCO_OP_LD_BOUNDED:
