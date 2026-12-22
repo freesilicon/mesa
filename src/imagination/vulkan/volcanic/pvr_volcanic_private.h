@@ -1081,6 +1081,8 @@ struct pvr_volcanic_sub_cmd {
    bool serial_indirect;
    bool spec_tess_hw_ind;
    uint8_t spec_load_replay_mode;
+   uint8_t spec_stencil_write_mask;
+   uint8_t spec_stencil_read_mask;
    uint32_t indirect_cs_end;
    uint32_t spec_rej_rec_mask;
 

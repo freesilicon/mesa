@@ -1977,6 +1977,32 @@ pvr_volcanic_timestamp_ops_spec_safe(const struct util_dynarray *ops)
    return true;
 }
 
+static inline bool
+pvr_volcanic_stencil_face_idempotent_replace(const VkStencilOpState *st,
+                                             uint8_t *wmask_out,
+                                             uint8_t *rmask_out)
+{
+   *wmask_out = 0U;
+   *rmask_out = (st->compareOp != VK_COMPARE_OP_ALWAYS &&
+                 st->compareOp != VK_COMPARE_OP_NEVER)
+                   ? (uint8_t)st->compareMask
+                   : 0U;
+   if (st->writeMask == 0U ||
+       (st->failOp == VK_STENCIL_OP_KEEP &&
+        st->passOp == VK_STENCIL_OP_KEEP &&
+        st->depthFailOp == VK_STENCIL_OP_KEEP))
+      return true;
+   if (st->failOp == VK_STENCIL_OP_KEEP &&
+       st->depthFailOp == VK_STENCIL_OP_KEEP &&
+       st->passOp == VK_STENCIL_OP_REPLACE &&
+       (st->compareOp == VK_COMPARE_OP_ALWAYS ||
+        (st->compareMask & st->writeMask) == 0U)) {
+      *wmask_out = (uint8_t)st->writeMask;
+      return true;
+   }
+   return false;
+}
+
 static bool
 pvr_volcanic_sub_cmd_spec_meta_ok(const struct pvr_volcanic_sub_cmd *sub_cmd)
 {
@@ -11543,15 +11569,26 @@ static void pvr_volcanic_emit_dce_draw_common(
       if (!rasterizer_discard &&
           sub_cmd->spec_load_replay_mode != PVR_VOLCANIC_SPEC_LOAD_BLOCKED) {
          uint8_t req = PVR_VOLCANIC_SPEC_LOAD_UNSET;
+         uint8_t wf = 0U, wb = 0U, rf = 0U, rb = 0U;
+         bool st_ok = true;
+         if (stencil_enable) {
+            st_ok = pvr_volcanic_stencil_face_idempotent_replace(
+               &st_front, &wf, &rf);
+            if (two_sided)
+               st_ok &= pvr_volcanic_stencil_face_idempotent_replace(
+                  &st_back, &wb, &rb);
+            else
+               wb = wf;
+         }
+         const uint8_t draw_wmask = (uint8_t)(wf | wb);
+         const uint8_t draw_rmask = (uint8_t)(rf | rb);
          const uint32_t cwe =
             pipe ? pvr_volcanic_get_color_write_enables(cmd_buffer, pipe) : 0U;
          const uint32_t full_cmask = sub_cmd->color_store_mask;
          const uint32_t written_cmask =
             (has_fs_pds && pipe) ? (pipe->graphics.fs_color_write_mask & cwe & full_cmask)
                                  : 0U;
-         if (draw_writes_stencil) {
-            req = PVR_VOLCANIC_SPEC_LOAD_BLOCKED;
-         } else if (written_cmask == 0U) {
+         if (written_cmask == 0U) {
             if (draw_writes_depth) {
                if (full_cmask != 0U || sub_cmd->color_load_mask != 0U) {
                   req = PVR_VOLCANIC_SPEC_LOAD_BLOCKED;
@@ -11565,6 +11602,14 @@ static void pvr_volcanic_emit_dce_draw_common(
                } else if (depth_cmp_vk == VK_COMPARE_OP_GREATER ||
                           depth_cmp_vk == VK_COMPARE_OP_GREATER_OR_EQUAL) {
                   req = PVR_VOLCANIC_SPEC_LOAD_DEPTH_MAX;
+               } else {
+                  req = PVR_VOLCANIC_SPEC_LOAD_BLOCKED;
+                  PVR_DIAG_SPEC_REJ_REC_OR(sub_cmd,
+                                           PVR_DIAG_SPEC_REJ_LOAD_BLK_DEPTH_OP);
+               }
+            } else if (draw_writes_stencil) {
+               if (!depth_test_enable || depth_cmp_vk == VK_COMPARE_OP_ALWAYS) {
+                  req = PVR_VOLCANIC_SPEC_LOAD_ALWAYS_OPAQUE;
                } else {
                   req = PVR_VOLCANIC_SPEC_LOAD_BLOCKED;
                   PVR_DIAG_SPEC_REJ_REC_OR(sub_cmd,
@@ -11591,15 +11636,42 @@ static void pvr_volcanic_emit_dce_draw_common(
             PVR_DIAG_SPEC_REJ_REC_OR(sub_cmd,
                                      PVR_DIAG_SPEC_REJ_LOAD_BLK_DEPTH_OP);
          }
-         if (req != PVR_VOLCANIC_SPEC_LOAD_UNSET) {
-            if (sub_cmd->spec_load_replay_mode == PVR_VOLCANIC_SPEC_LOAD_UNSET) {
-               sub_cmd->spec_load_replay_mode = req;
-            } else if (sub_cmd->spec_load_replay_mode != req) {
-               sub_cmd->spec_load_replay_mode = PVR_VOLCANIC_SPEC_LOAD_BLOCKED;
+         if (!st_ok)
+            req = PVR_VOLCANIC_SPEC_LOAD_BLOCKED;
+         uint8_t next_rmask = (uint8_t)(sub_cmd->spec_stencil_read_mask | draw_rmask);
+         uint8_t next_wmask = sub_cmd->spec_stencil_write_mask;
+         if (req != PVR_VOLCANIC_SPEC_LOAD_BLOCKED &&
+             req != PVR_VOLCANIC_SPEC_LOAD_UNSET) {
+            if (sub_cmd->spec_load_replay_mode != PVR_VOLCANIC_SPEC_LOAD_UNSET &&
+                sub_cmd->spec_load_replay_mode != req) {
+               req = PVR_VOLCANIC_SPEC_LOAD_BLOCKED;
                PVR_DIAG_SPEC_REJ_REC_OR(sub_cmd,
                                         PVR_DIAG_SPEC_REJ_LOAD_BLK_MIX_CLR);
+            } else if (req == PVR_VOLCANIC_SPEC_LOAD_DEPTH_MIN ||
+                       req == PVR_VOLCANIC_SPEC_LOAD_DEPTH_MAX) {
+               if (draw_wmask != 0U)
+                  req = PVR_VOLCANIC_SPEC_LOAD_BLOCKED;
+            } else if (req == PVR_VOLCANIC_SPEC_LOAD_LEQUAL_OPAQUE ||
+                       req == PVR_VOLCANIC_SPEC_LOAD_GEQUAL_OPAQUE) {
+               if ((two_sided && wf != wb) ||
+                   (sub_cmd->spec_load_replay_mode != PVR_VOLCANIC_SPEC_LOAD_UNSET &&
+                    sub_cmd->spec_stencil_write_mask != wf)) {
+                  req = PVR_VOLCANIC_SPEC_LOAD_BLOCKED;
+               } else {
+                  next_wmask = wf;
+               }
+            } else if (req == PVR_VOLCANIC_SPEC_LOAD_ALWAYS_OPAQUE) {
+               next_wmask = (uint8_t)(sub_cmd->spec_stencil_write_mask | draw_wmask);
             }
          }
+         if (req != PVR_VOLCANIC_SPEC_LOAD_BLOCKED &&
+             (next_rmask & next_wmask) != 0U) {
+            req = PVR_VOLCANIC_SPEC_LOAD_BLOCKED;
+         }
+         sub_cmd->spec_stencil_read_mask = next_rmask;
+         sub_cmd->spec_stencil_write_mask = next_wmask;
+         if (req != PVR_VOLCANIC_SPEC_LOAD_UNSET)
+            sub_cmd->spec_load_replay_mode = req;
       }
 
       if (sub_cmd->hw_color_clear_active && !rasterizer_discard && pipe) {
@@ -16993,6 +17065,28 @@ pvr_volcanic_sub_cmd_only_needs_tess_cdm_draws(
    return has_tess_wait;
 }
 
+static bool
+pvr_volcanic_sub_cmd_spec_load_idempotent(
+   const struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   const uint8_t mode = sub_cmd->spec_load_replay_mode;
+   if (mode == PVR_VOLCANIC_SPEC_LOAD_DEPTH_MIN ||
+       mode == PVR_VOLCANIC_SPEC_LOAD_DEPTH_MAX) {
+      return !sub_cmd->any_draw_writes_stencil &&
+             sub_cmd->color_load_mask == 0U &&
+             sub_cmd->color_store_mask == 0U;
+   }
+   if (mode == PVR_VOLCANIC_SPEC_LOAD_LEQUAL_OPAQUE ||
+       mode == PVR_VOLCANIC_SPEC_LOAD_GEQUAL_OPAQUE ||
+       mode == PVR_VOLCANIC_SPEC_LOAD_ALWAYS_OPAQUE) {
+      return (sub_cmd->spec_stencil_read_mask &
+              sub_cmd->spec_stencil_write_mask) == 0U &&
+             (!sub_cmd->any_draw_writes_stencil ||
+              sub_cmd->spec_stencil_write_mask != 0U);
+   }
+   return false;
+}
+
 bool
 pvr_volcanic_sub_cmd_can_speculate_tess(
    const struct pvr_volcanic_sub_cmd *sub_cmd)
@@ -17017,7 +17111,8 @@ pvr_volcanic_sub_cmd_can_speculate_tess(
     * - a single speculative draw (a hardware 0-vertex no-op if overflow == 1),
     *   even when cleared and loaded attachments are mixed, or
     * - passes where every draw is idempotent under replay (depth-only min/max
-    *   or opaque full-mask LEQUAL/GEQUAL/ALWAYS without stencil writes).
+    *   without stencil writes, or opaque full-mask LEQUAL/GEQUAL/ALWAYS with
+    *   either no stencil writes or disjoint overwrite-only REPLACE stencil).
     */
    const bool loaded_readonly_or_clear =
       sub_cmd->color_load_mask == 0U &&
@@ -17027,13 +17122,7 @@ pvr_volcanic_sub_cmd_can_speculate_tess(
       sub_cmd->draw_count == 1U &&
       sub_cmd->indirect_draws.size == sizeof(struct pvr_volcanic_indirect_draw);
    const bool idempotent_load =
-      !sub_cmd->any_draw_writes_stencil &&
-      (((sub_cmd->spec_load_replay_mode == PVR_VOLCANIC_SPEC_LOAD_DEPTH_MIN ||
-         sub_cmd->spec_load_replay_mode == PVR_VOLCANIC_SPEC_LOAD_DEPTH_MAX) &&
-        sub_cmd->color_load_mask == 0U && sub_cmd->color_store_mask == 0U) ||
-       sub_cmd->spec_load_replay_mode == PVR_VOLCANIC_SPEC_LOAD_LEQUAL_OPAQUE ||
-       sub_cmd->spec_load_replay_mode == PVR_VOLCANIC_SPEC_LOAD_GEQUAL_OPAQUE ||
-       sub_cmd->spec_load_replay_mode == PVR_VOLCANIC_SPEC_LOAD_ALWAYS_OPAQUE);
+      pvr_volcanic_sub_cmd_spec_load_idempotent(sub_cmd);
    if (!loaded_readonly_or_clear && !single_spec_draw && !idempotent_load)
       return false;
 
@@ -17124,13 +17213,7 @@ pvr_volcanic_sub_cmd_spec_reject_mask(
       sub_cmd->draw_count == 1U &&
       sub_cmd->indirect_draws.size == sizeof(struct pvr_volcanic_indirect_draw);
    const bool idempotent_load =
-      !sub_cmd->any_draw_writes_stencil &&
-      (((sub_cmd->spec_load_replay_mode == PVR_VOLCANIC_SPEC_LOAD_DEPTH_MIN ||
-         sub_cmd->spec_load_replay_mode == PVR_VOLCANIC_SPEC_LOAD_DEPTH_MAX) &&
-        sub_cmd->color_load_mask == 0U && sub_cmd->color_store_mask == 0U) ||
-       sub_cmd->spec_load_replay_mode == PVR_VOLCANIC_SPEC_LOAD_LEQUAL_OPAQUE ||
-       sub_cmd->spec_load_replay_mode == PVR_VOLCANIC_SPEC_LOAD_GEQUAL_OPAQUE ||
-       sub_cmd->spec_load_replay_mode == PVR_VOLCANIC_SPEC_LOAD_ALWAYS_OPAQUE);
+      pvr_volcanic_sub_cmd_spec_load_idempotent(sub_cmd);
    if (!loaded_readonly_or_clear && !single_spec_draw && !idempotent_load) {
       if (sub_cmd->any_draw_writes_stencil)
          mask |= PVR_DIAG_SPEC_REJ_STENCIL_WRITE;
