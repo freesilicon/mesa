@@ -1,0 +1,52 @@
+/*
+ * Copyright © 2026 FreeSilicon Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * C += A * B over a run of tiles, the inner loop of a matrix multiplication.
+ * OPERAND and ACC select the component types.
+ */
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint M = 16;
+
+layout(set = 0, binding = 0) readonly buffer BufA { OPERAND a[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { OPERAND b[]; };
+layout(set = 0, binding = 2) buffer BufC { ACC c[]; };
+
+layout(push_constant) uniform Push {
+   uint tiles;
+   uint stride_a;
+   uint stride_b;
+   uint stride_c;
+};
+
+void main()
+{
+   const uint tile = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+
+   coopmat<ACC, gl_ScopeSubgroup, M, 16, gl_MatrixUseAccumulator> acc;
+   coopMatLoad(acc, c, tile * 16, stride_c, gl_CooperativeMatrixLayoutRowMajor);
+
+   for (uint i = 0; i < tiles; ++i) {
+      coopmat<OPERAND, gl_ScopeSubgroup, M, 16, gl_MatrixUseA> lhs;
+      coopmat<OPERAND, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> rhs;
+      coopMatLoad(lhs, a, i * 16, stride_a, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(rhs, b, (tile * tiles + i) * 16, stride_b,
+                  gl_CooperativeMatrixLayoutColumnMajor);
+      acc = coopMatMulAdd(lhs, rhs, acc);
+   }
+
+   /* Exercise the composite interface, too. */
+   for (uint i = 0; i < acc.length(); ++i)
+      acc[i] = acc[i] + ACC(1);
+
+   coopMatStore(acc, c, tile * 16, stride_c, gl_CooperativeMatrixLayoutRowMajor);
+}

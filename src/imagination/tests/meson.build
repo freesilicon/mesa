@@ -275,6 +275,33 @@ test(
   suite : ['imagination', 'compiler'],
 )
 
+pvr_volcanic_coopmat_test = executable(
+  'pvr_volcanic_coopmat_test',
+  files('pvr_volcanic_coopmat_test.c'),
+  include_directories : [
+    inc_imagination,
+    inc_powervr_compiler,
+    inc_include,
+    inc_compiler,
+    inc_src,
+  ],
+  link_with : [libpowervr_compiler, libpowervr_common, libpowervr_uscgen],
+  dependencies : [
+    dep_csbgen,
+    idep_nir,
+    idep_vtn,
+    idep_mesautil,
+    idep_pco_uscgen_programs_headers,
+  ],
+  c_args : [imagination_c_args, no_override_init_args],
+)
+
+test(
+  'pvr_volcanic_coopmat',
+  pvr_volcanic_coopmat_test,
+  suite : ['imagination', 'compiler'],
+)
+
 if with_imagination_vk
   pvr_srv_sync_test = executable(
     'pvr_srv_sync_test',
@@ -456,6 +483,60 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     },
     suite : ['imagination', 'drm-shim'],
   )
+
+  vk_volcanic_coopmat_spv = []
+  foreach t : [['f16', 'float16_t', 'float'],
+               ['s8', 'int8_t', 'int'],
+               ['u8', 'uint8_t', 'uint']]
+    _name = 'vk_volcanic_coopmat_@0@_spv'.format(t[0])
+    _spv = custom_target(
+      _name + '.spv',
+      input : files('vk_volcanic_coopmat.comp'),
+      output : _name + '.spv',
+      command : [
+        prog_glslang, '-V', '--target-env', 'vulkan1.3',
+        '-DOPERAND=' + t[1], '-DACC=' + t[2],
+        glslang_quiet, '-o', '@OUTPUT@', '@INPUT@',
+      ],
+    )
+    vk_volcanic_coopmat_spv += custom_target(
+      _name + '.h',
+      input : _spv,
+      output : _name + '.h',
+      command : [prog_python, files_xxd, '-b', '@INPUT@', '@OUTPUT@', '--name', _name],
+      depend_files : files_xxd,
+    )
+  endforeach
+
+  vk_volcanic_coopmat_test = executable(
+    'vk_volcanic_coopmat_test',
+    [files('vk_volcanic_coopmat_test.c'), vk_volcanic_coopmat_spv],
+    include_directories : [
+      inc_include,
+      inc_src,
+    ],
+    dependencies : [dep_dl],
+    c_args : [imagination_c_args, no_override_init_args],
+  )
+
+  foreach t : [['dxt', '71.2.2448.1212', 'supported'],
+               ['cxtp', '70.3.2448.1042', 'supported'],
+               ['rogue', '36.53.104.796', 'unsupported']]
+    test(
+      'vk_volcanic_coopmat_' + t[0],
+      vk_volcanic_coopmat_test,
+      args : [t[2]],
+      depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+      env : {
+        'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+        'VK_DRIVER_FILES' : _dev_icd.full_path(),
+        'PVR_SHIM_DEVICE_BVNC' : t[1],
+        'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+        'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+      },
+      suite : ['imagination', 'drm-shim'],
+    )
+  endforeach
 
   vk_volcanic_3d_smoke = executable(
     'vk_volcanic_3d_smoke',

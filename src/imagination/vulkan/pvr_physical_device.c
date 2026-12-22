@@ -133,6 +133,7 @@ static void pvr_physical_device_get_supported_extensions(
       .KHR_8bit_storage = is_volcanic,
       .KHR_bind_memory2 = true,
       .KHR_buffer_device_address = is_volcanic,
+      .KHR_cooperative_matrix = is_volcanic,
       .KHR_copy_commands2 = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
@@ -557,6 +558,10 @@ static void pvr_physical_device_get_supported_features(
       .bufferDeviceAddress = is_volcanic,
       .bufferDeviceAddressCaptureReplay = false,
       .bufferDeviceAddressMultiDevice = false,
+
+      /* VK_KHR_cooperative_matrix */
+      .cooperativeMatrix = is_volcanic,
+      .cooperativeMatrixRobustBufferAccess = false,
 
       /* VK_KHR_shader_expect_assume */
       .shaderExpectAssume = true,
@@ -1199,6 +1204,10 @@ static bool pvr_physical_device_get_properties(
       /* VK_KHR_push_descriptor */
       .maxPushDescriptors = PVR_MAX_PUSH_DESCRIPTORS,
 
+      /* VK_KHR_cooperative_matrix */
+      .cooperativeMatrixSupportedStages =
+         is_volcanic ? VK_SHADER_STAGE_COMPUTE_BIT : 0,
+
       /* VK_KHR_line_rasterization */
       .lineSubPixelPrecisionBits = line_sub_pixel_precision_bits,
 
@@ -1608,6 +1617,54 @@ void pvr_GetPhysicalDeviceMemoryProperties2(
    vk_foreach_struct (sType, ext, pMemoryProperties->pNext) {
       vk_debug_ignored_stype(sType);
    }
+}
+
+VkResult pvr_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+   VkPhysicalDevice physicalDevice,
+   uint32_t *pPropertyCount,
+   VkCooperativeMatrixPropertiesKHR *pProperties)
+{
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
+   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR,
+                          out,
+                          pProperties,
+                          pPropertyCount);
+
+   /* Shapes that spread evenly over a 128-lane subgroup, with operand types
+    * that have a packed dot product. See pco_nir_cmat.c.
+    */
+   static const struct {
+      VkComponentTypeKHR operand;
+      VkComponentTypeKHR result;
+   } types[] = {
+      { VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR },
+      { VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR },
+      { VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT32_KHR },
+   };
+   static const uint32_t m_sizes[] = { 16U, 64U };
+
+   if (!pdevice->vk.supported_extensions.KHR_cooperative_matrix) {
+      *pPropertyCount = 0U;
+      return VK_SUCCESS;
+   }
+
+   for (uint32_t t = 0; t < ARRAY_SIZE(types); t++) {
+      for (uint32_t m = 0; m < ARRAY_SIZE(m_sizes); m++) {
+         vk_outarray_append_typed (VkCooperativeMatrixPropertiesKHR, &out, p) {
+            p->MSize = m_sizes[m];
+            p->NSize = 16U;
+            p->KSize = 16U;
+            p->AType = types[t].operand;
+            p->BType = types[t].operand;
+            p->CType = types[t].result;
+            p->ResultType = types[t].result;
+            p->saturatingAccumulation = VK_FALSE;
+            p->scope = VK_SCOPE_SUBGROUP_KHR;
+         }
+      }
+   }
+
+   return vk_outarray_status(&out);
 }
 
 #define PER_ARCH_FUNCS(arch)                                                  \
