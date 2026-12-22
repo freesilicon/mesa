@@ -1029,6 +1029,7 @@ static void test_render_ctx_lifecycle(void)
                 16384U, true, true);
    assert(pvr_srv_winsys_render_ctx_create(&srv_ws.base, &ci, &srv_ws.dev_info, &ctx) == VK_SUCCESS);
    assert(ctx != NULL);
+   assert(ctx->export_timeline_frag == NULL);
    assert(g_spy.active_dce_bos == 1U && g_spy.active_dce_vmas == 1U);
    assert(g_spy.last_dce_bo_size == 65536ULL);
    assert(g_spy.last_rctx_flags == RGX_CONTEXT_FLAG_DISABLESLR);
@@ -1067,6 +1068,8 @@ static void test_render_ctx_lifecycle(void)
    init_mock_ws(&srv_ws, 26U, 1U, 6967606U, PVR_BVNC_PACK(71, 2, 2448, 1212),
                 16384U, true, false);
    assert(pvr_srv_winsys_render_ctx_create(&srv_ws.base, &ci, &srv_ws.dev_info, &ctx) == VK_SUCCESS);
+   assert(ctx != NULL);
+   assert(ctx->export_timeline_frag == NULL);
    assert(g_spy.active_dce_bos == 0U && g_spy.active_dce_vmas == 0U);
    memcpy(&geom_data, g_spy.last_rctx_geom_data, sizeof(geom_data));
    assert(geom_data.dce_context_state_base_addr == (0x12345601ULL & ~0x1fULL));
