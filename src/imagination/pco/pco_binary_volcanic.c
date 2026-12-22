@@ -7317,6 +7317,79 @@ static bool vemit_bit_lsr_u32(struct vemit_ctx *vc,
    return vemit_bit(vc, b);
 }
 
+static bool vemit_bit_lsl_u32(struct vemit_ctx *vc,
+                              enum pco_volcanic_cc cc,
+                              struct pco_volcanic_reg dst,
+                              struct pco_volcanic_reg val,
+                              struct pco_volcanic_reg amt)
+{
+   if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &val) ||
+       !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &amt))
+      return false;
+   if (amt.bank == PCO_VOLCANIC_BANK_SH ||
+       amt.bank == PCO_VOLCANIC_BANK_INTERNAL) {
+      struct pco_volcanic_reg amt_tmp;
+      if (!vemit_alloc_scratch_temp(vc, &amt_tmp) ||
+          !vemit_reg_copy(vc, cc, amt_tmp, amt, false, false, false))
+         return false;
+      amt = amt_tmp;
+   }
+   struct pco_volcanic_bit b = {
+      .cc = cc,
+      .sf = PCO_VOLCANIC_SF_NONE,
+      .mask_en = false,
+      .tst_op0 = 2,
+      .src_sel = 2, /* LSL */
+      .sft2_mode = 0,
+      .lut = 0x0000ccccU,
+      .sh_c = 0,
+      .dst0 = dst,
+      .dst1 = pco_vreg_none(),
+      .src0 = amt,
+      .src1 = val,
+      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+   };
+   return vemit_bit(vc, b);
+}
+
+static bool vemit_bit_asr_s32(struct vemit_ctx *vc,
+                              enum pco_volcanic_cc cc,
+                              struct pco_volcanic_reg dst,
+                              struct pco_volcanic_reg val,
+                              struct pco_volcanic_reg amt)
+{
+   if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &val) ||
+       !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &amt))
+      return false;
+   if (amt.bank != PCO_VOLCANIC_BANK_TEMP && amt.bank != PCO_VOLCANIC_BANK_SC) {
+      struct pco_volcanic_reg amt_tmp;
+      if (!vemit_alloc_scratch_temp(vc, &amt_tmp) ||
+          !vemit_reg_copy(vc, cc, amt_tmp, amt, false, false, false))
+         return false;
+      amt = amt_tmp;
+   }
+   struct pco_volcanic_bit b = {
+      .cc = cc,
+      .sf = PCO_VOLCANIC_SF_NONE,
+      .sft1_mode = 0,
+      .mask_mode = 4,
+      .mask_en = true,
+      .tst_op0 = 0,
+      .src_sel = 3,
+      .sft2_mode = 0,
+      .lut = 0x0000aaaaU,
+      .sh_c = 3, /* ASR */
+      .dst0 = dst,
+      .dst1 = pco_vreg_none(),
+      .src0 = amt,
+      .src1 = val,
+      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+   };
+   return vemit_bit(vc, b);
+}
+
 /* Lower PCO_PCK_FMT_COV: converts float alpha in [0, 1] into an N-bit
  * coverage mask (N = rasterization_samples, 1..8) using 2x2 pixel-dithered
  * alpha-to-coverage matching Mesa's nir_lower_alpha_to_coverage formula.
@@ -9996,39 +10069,125 @@ imadd64_unfolded:
    }
 
    case PCO_OP_IBFE: {
-      struct pco_volcanic_reg dst, s0, s1, s2;
-      if (!vmap_ref(vc, instr->dest[0], &dst) ||
-          !vmap_ref(vc, instr->src[0], &s0))
-         return false;
-      if (!vmap_ref(vc, instr->src[1], &s1) ||
+      struct pco_volcanic_reg orig_dst, dst, s0, s1, s2;
+      if (!vmap_ref(vc, instr->dest[0], &orig_dst) ||
+          !vmap_ref(vc, instr->src[0], &s0) ||
+          !vmap_ref(vc, instr->src[1], &s1) ||
           !vmap_ref(vc, instr->src[2], &s2))
          return false;
-      if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s0) ||
-          !vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s1) ||
-          !vemit_stage_src(vc, cc, bit_src2_ranges, ARRAY_SIZE(bit_src2_ranges), &s2))
-         return false;
-      if (dst.bank == PCO_VOLCANIC_BANK_TEMP && s0.bank == PCO_VOLCANIC_BANK_SH) {
-         struct pco_volcanic_reg tmp = vemit_pick_scratch_int(s1, s2);
-         if (!vemit_sh_to_int(vc, cc, tmp, s0))
+
+      dst = orig_dst;
+      uint32_t dst_dummy;
+      bool stage_dst = !vslot_encode(int_dst0_ranges, ARRAY_SIZE(int_dst0_ranges),
+                                     orig_dst, &dst_dummy);
+
+      uint32_t off = 0U, width = 0U;
+      if (vresolve_const_u32(vc, instr->src[1], &off) &&
+          vresolve_const_u32(vc, instr->src[2], &width)) {
+         if (width == 0U || off >= 32U) {
+            return vemit_reg_copy(vc, cc, orig_dst,
+                                  pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                                  false, false, false);
+         }
+         const uint32_t eff_width = MIN2(width, 32U - off);
+         const uint32_t lsl_amt = 32U - off - eff_width;
+         const uint32_t asr_amt = 32U - eff_width;
+         if (lsl_amt == 0U && asr_amt == 0U) {
+            return vemit_reg_copy(vc, cc, orig_dst, s0, false, false, false);
+         }
+         if (stage_dst && !vemit_alloc_scratch_temp(vc, &dst))
             return false;
-         s0 = tmp;
+         struct pco_volcanic_reg val = s0;
+         if (lsl_amt > 0U) {
+            struct pco_volcanic_reg c_lsl;
+            if (!vemit_const_u32(vc, lsl_amt, &c_lsl) ||
+                !vemit_bit_lsl_u32(vc, cc, dst, val, c_lsl))
+               return false;
+            val = dst;
+         }
+         if (asr_amt > 0U) {
+            struct pco_volcanic_reg c_asr;
+            if (!vemit_const_u32(vc, asr_amt, &c_asr) ||
+                !vemit_bit_asr_s32(vc, cc, dst, val, c_asr))
+               return false;
+         }
+         if (stage_dst &&
+             !vemit_reg_copy(vc, cc, orig_dst, dst, false, false, false))
+            return false;
+         break;
       }
-      struct pco_volcanic_bit b = {
-         .cc = cc,
-         .sf = PCO_VOLCANIC_SF_NONE,
-         .mask_en = true,
-         .tst_op0 = 2,
-         .src_sel = 3,
-         .lut = 0x8888U,
-         .sh_c = instr->op == PCO_OP_UBFE ? 2 : 5,
-         .dst0 = dst,
-         .dst1 = pco_vreg_none(),
-         .src0 = s0,
-         .src1 = s1,
-         .src2 = s2,
-         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-      };
-      if (!vemit_bit(vc, b))
+
+      /* Branchless, predicate-free dynamic IBFE (safe under any cc and when
+       * dst aliases s0/s1/s2; keeps at most 3 live scratch temps in the
+       * 4-slot scratch ring):
+       *   width == 0 || off >= 32  -> 0
+       *   width >= 32 || off + width >= 32 -> (int32_t)val >> off
+       *   else -> (int32_t)(val << (32 - off - width)) >> (32 - width)
+       */
+      struct pco_volcanic_reg r0, r1, r2, c_32;
+      struct pco_volcanic_reg sc_0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+      struct pco_volcanic_reg sc_5 = pco_vreg(PCO_VOLCANIC_BANK_SC, 80);
+      struct pco_volcanic_reg sc_1f = pco_vreg(PCO_VOLCANIC_BANK_SC, 78);
+      if (!vemit_alloc_scratch_temp(vc, &r0) ||
+          !vemit_alloc_scratch_temp(vc, &r1) ||
+          !vemit_alloc_scratch_temp(vc, &r2) ||
+          !vemit_const_u32(vc, 32U, &c_32))
+         return false;
+
+      /* r2 = w_ge32 = ((width >> 5) | -(width >> 5)) >> 31 (0 or ~0) */
+      if (!vemit_bit_lsr_u32(vc, cc, r2, s2, sc_5) ||
+          !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, r1,
+                         sc_0, false, false, r2, true, false) ||
+          !vemit_bit_lut2(vc, cc, 0xeeeeU, r2, r2, r1) ||
+          !vemit_bit_asr_s32(vc, cc, r2, r2, sc_1f))
+         return false;
+
+      /* r1 = off_m = off & 31
+       * r0 = d = (32 - (off_m + width)) & ~w_ge32
+       * r2 = d_neg = (int32_t)d >> 31
+       * r0 = lsl_amt = (d & ~d_neg) & 31
+       * r1 = asr_amt = (off_m + lsl_amt) & 31
+       */
+      if (!vemit_bit_lut2(vc, cc, 0x8888U, r1, s1, sc_1f) ||
+          !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, r0,
+                         r1, false, false, s2, false, false) ||
+          !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, r0,
+                         r0, true, false, c_32, false, false) ||
+          !vemit_bit_lut2(vc, cc, 0x2222U, r0, r0, r2) ||
+          !vemit_bit_asr_s32(vc, cc, r2, r0, sc_1f) ||
+          !vemit_bit_lut2(vc, cc, 0x2222U, r0, r0, r2) ||
+          !vemit_bit_lut2(vc, cc, 0x8888U, r0, r0, sc_1f) ||
+          !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, r1,
+                         r1, false, false, r0, false, false) ||
+          !vemit_bit_lut2(vc, cc, 0x8888U, r1, r1, sc_1f))
+         return false;
+
+      /* r0 = (int32_t)(val << lsl_amt) >> asr_amt (r2 avoids dst==amt). */
+      if (!vemit_bit_lsl_u32(vc, cc, r2, s0, r0) ||
+          !vemit_bit_asr_s32(vc, cc, r0, r2, r1))
+         return false;
+
+      /* r1 = off_ge32 = ((off >> 5) | -(off >> 5)) >> 31; clear if off >= 32. */
+      if (!vemit_bit_lsr_u32(vc, cc, r1, s1, sc_5) ||
+          !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, r2,
+                         sc_0, false, false, r1, true, false) ||
+          !vemit_bit_lut2(vc, cc, 0xeeeeU, r1, r1, r2) ||
+          !vemit_bit_asr_s32(vc, cc, r1, r1, sc_1f) ||
+          !vemit_bit_lut2(vc, cc, 0x2222U, r0, r0, r1))
+         return false;
+
+      /* r1 = w_nz = (width | -width) >> 31; clear if width == 0. */
+      if (!vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, r2,
+                         sc_0, false, false, s2, true, false) ||
+          !vemit_bit_lut2(vc, cc, 0xeeeeU, r1, s2, r2) ||
+          !vemit_bit_asr_s32(vc, cc, r1, r1, sc_1f))
+         return false;
+
+      struct pco_volcanic_reg bit_dst = stage_dst ? r0 : orig_dst;
+      if (!vemit_bit_lut2(vc, cc, 0x8888U, bit_dst, r0, r1))
+         return false;
+      if (stage_dst &&
+          !vemit_reg_copy(vc, cc, orig_dst, bit_dst, false, false, false))
          return false;
       break;
    }
