@@ -11016,6 +11016,35 @@ static void check_spill_layout(pco_shader *shader, const char *name)
    test_check(instance_added, name);
 }
 
+/* Spill reloads use the cache, and that needs write-through spill stores. */
+static void check_spill_cache_modes(pco_shader *shader, const char *name)
+{
+   const uint32_t *words = pco_shader_binary_data(shader);
+   const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+   const unsigned spill_base = shader->data.common.spill_info.start;
+   unsigned loads = 0U, stores = 0U;
+
+   for (unsigned i = 0, len; i < count; i += len) {
+      struct pco_volcanic_dma dma;
+      len = pco_volcanic_packet_len(words + i, count - i);
+      test_check(len && i + len <= count, name);
+      if (!pco_volcanic_decode_dma(words + i, len, &dma, NULL) ||
+          dma.addr_base.bank != PCO_VOLCANIC_BANK_SH ||
+          dma.addr_base.index != spill_base ||
+          dma.addr_off.bank != PCO_VOLCANIC_BANK_TEMP)
+         continue;
+
+      if (dma.op == PCO_VOLCANIC_DMA_LD) {
+         test_check(!dma.cache_bypass && !dma.cache_coherent, name);
+         loads++;
+      } else if (dma.op == PCO_VOLCANIC_DMA_ST) {
+         test_check(dma.cache_bypass && dma.cache_coherent, name);
+         stores++;
+      }
+   }
+   test_check(loads > 0U && stores > 0U, name);
+}
+
 static void test_volcanic_register_spill(pco_ctx *ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -11092,6 +11121,7 @@ static void test_volcanic_register_spill(pco_ctx *ctx)
    test_check(spill_store && spill_load,
               "register_spill uses folded SH+TEMP DMA store/load");
    check_spill_layout(shader, "register_spill slot layout");
+   check_spill_cache_modes(shader, "register_spill cache modes");
 
    ralloc_free(b.shader);
    ralloc_free(mem_ctx);
@@ -11290,6 +11320,7 @@ static void test_volcanic_register_spill_multi_src_and_vec(pco_ctx *ctx)
    test_check(src_slot_mask != 0U,
               "register_spill_multi_src reloads into r6..r9");
    check_spill_layout(shader, "register_spill_multi_src slot layout");
+   check_spill_cache_modes(shader, "register_spill_multi_src cache modes");
 
    ralloc_free(b.shader);
    ralloc_free(mem_ctx);
@@ -11373,6 +11404,7 @@ static void test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(pco_ctx
       test_check(compiled->spilled_temps > 0U && compiled->temps <= 255U,
                  "fs_vec4_comp_spill spilled_temps > 0 and temps <= 255");
       check_spill_layout(fsh, "fs_vec4_comp_spill slot layout");
+      check_spill_cache_modes(fsh, "fs_vec4_comp_spill cache modes");
 
       const uint32_t *words = pco_shader_binary_data(fsh);
       const unsigned count = pco_shader_binary_size(fsh) / sizeof(*words);
@@ -11444,6 +11476,7 @@ static void test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(pco_ctx
       test_check(compiled->spilled_temps > 0U && compiled->temps <= 255U,
                  "phi_vreg_spill spilled_temps > 0 and temps <= 255");
       check_spill_layout(sh, "phi_vreg_spill slot layout");
+      check_spill_cache_modes(sh, "phi_vreg_spill cache modes");
 
       const uint32_t *words = pco_shader_binary_data(sh);
       const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
@@ -11504,6 +11537,7 @@ static void test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(pco_ctx
       test_check(compiled->spilled_temps > 0U && compiled->temps <= 255U,
                  "pure_vec4_spill spilled_temps > 0 and temps <= 255");
       check_spill_layout(sh, "pure_vec4_spill slot layout");
+      check_spill_cache_modes(sh, "pure_vec4_spill cache modes");
 
       const uint32_t *words = pco_shader_binary_data(sh);
       const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);

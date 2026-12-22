@@ -515,6 +515,13 @@ static void emit_spill_addr_setup(pco_builder *b,
                pco_ref_null());
 }
 
+/* A cache line only has slots of one task, and a task stays on one MCU. Each
+ * instance only reads slots which it has stored before, and a write-through
+ * store also updates the MCU's copy of the line. So the reloads can use the
+ * cache. Don't make the stores write-back as well: a dirty line could reach
+ * memory after a shader with another spill size, whose tasks use other
+ * addresses, has written there.
+ */
 static void emit_spill_store(pco_builder *b,
                              const pco_ra_ctx *ctx,
                              unsigned slot)
@@ -557,8 +564,7 @@ static void emit_spill_load(pco_builder *b,
           pco_ref_drc(PCO_DRC_0),
           pco_ref_imm8(dwords),
           ctx->spill_addr,
-          .mcu_cache_mode_ld = volcanic ? PCO_MCU_CACHE_MODE_LD_BYPASS
-                                        : PCO_MCU_CACHE_MODE_LD_NORMAL);
+          .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
    pco_wdf(b, pco_ref_drc(PCO_DRC_0));
 }
 
