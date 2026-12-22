@@ -1527,6 +1527,26 @@ uint64_t pvr_volcanic_pack_dce_ppp_state_update(pvr_dev_addr_t ppp_addr,
    return word;
 }
 
+/* How many vertices of a draw may be in flight, for the vertex size in dwords.
+ *
+ * Too many of them lock up the geometry job. It behaves as if vertices take
+ * space for their outputs early, and then wait for each other when it runs out.
+ *
+ * Measured on DXT-48-1536, always failing: 128 vertices of 70 dwords or more,
+ * 64 of 106 or more, and with long shaders also 128 of 46. Always working: 128
+ * of 34, 64 of 86, 32 of 130. Counts which aren't a power of two fail earlier,
+ * e.g. 28 of 130. Half of what works leaves some margin, and wasn't slower.
+ */
+#define VOLCANIC_VS_OUTPUT_DWORDS_IN_FLIGHT 2048U
+
+uint32_t pvr_volcanic_vs_max_vertices_in_flight(uint32_t output_size)
+{
+   /* The size field has 8 bits, so there are always at least 8 vertices. */
+   assert(output_size > 0U && output_size <= UINT8_MAX);
+
+   return MIN2(1U << util_logbase2(VOLCANIC_VS_OUTPUT_DWORDS_IN_FLIGHT / output_size), 128U);
+}
+
 void pvr_volcanic_pack_dce_shader_state(
    const struct pvr_volcanic_dce_shader_info *info,
    uint64_t qwords_out[static 3])
