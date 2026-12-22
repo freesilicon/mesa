@@ -6917,6 +6917,39 @@ static VkResult begin_image_copy(struct pvr_volcanic_cmd_buffer *cmd_buffer)
    return VK_SUCCESS;
 }
 
+static bool copy_buffer_to_3d_image(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                    struct pvr_buffer *buf,
+                                    struct pvr_image *img,
+                                    const VkBufferImageCopy2 *region,
+                                    uint64_t *rej_mask)
+{
+   const enum pvr_volcanic_gpu_3d_b2i mode = cmd_buffer->device->volcanic.gpu_3d_b2i;
+
+   if (mode == PVR_VOLCANIC_GPU_3D_B2I_OFF) {
+      if (rej_mask)
+         *rej_mask |= PVR_DIAG_B2I_REJ_3DTWIDDLED;
+      return false;
+   }
+
+   const bool pace = mode == PVR_VOLCANIC_GPU_3D_B2I_PACE;
+   const struct pvr_volcanic_sub_cmd *prev = cmd_buffer->current_sub_cmd;
+
+   /* The CPU can only wait between kicks. */
+   if (pace && prev && prev->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+       pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS)
+      return false;
+
+   if (!pvr_volcanic_try_gpu_twiddle3d_b2i(cmd_buffer, buf, img, region, rej_mask))
+      return false;
+
+   struct pvr_volcanic_sub_cmd *sub = cmd_buffer->current_sub_cmd;
+   if (sub) {
+      sub->wait_idle_before = pace;
+      sub->wait_idle_after = mode == PVR_VOLCANIC_GPU_3D_B2I_SYNC;
+   }
+   return true;
+}
+
 static void pvr_volcanic_cmd_copy_buffer_image(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    VkBuffer bufferHandle,
@@ -6970,7 +7003,7 @@ static void pvr_volcanic_cmd_copy_buffer_image(
       } else if (gpu_base_ok && img->memlayout == PVR_MEMLAYOUT_TWIDDLED) {
          handled = pvr_volcanic_try_gpu_twiddle_b2i(cmd_buffer, buf, img, r, to_image, rej_ptr);
       } else if (to_image && gpu_base_ok && img->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
-         handled = pvr_volcanic_try_gpu_twiddle3d_b2i(cmd_buffer, buf, img, r, rej_ptr);
+         handled = copy_buffer_to_3d_image(cmd_buffer, buf, img, r, rej_ptr);
       } else if (track_b2i_rej) {
          if (!gpu_xfer_en)
             b2i_rej |= PVR_DIAG_B2I_REJ_GPU_DISABLED;
@@ -7120,6 +7153,11 @@ static void pvr_volcanic_cmd_copy_buffer_image(
             mark_image_copy_dst(cmd_buffer->current_sub_cmd, img);
          else
             pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, buf->vma);
+
+         if (cmd_buffer->current_sub_cmd &&
+             cmd_buffer->current_sub_cmd->wait_idle_after &&
+             pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS)
+            return;
       } else {
          if (to_image) {
             if (track_b2i_rej)
@@ -12959,6 +12997,13 @@ upload_vbo:
          sub_cmd->last_ppp_fs_tex_pds_data = fs_tex_pds_data_off.addr;
       }
 
+      if (unlikely(pipe && pipe->graphics.prof_geom_hash != 0U)) {
+         for (uint32_t i = sub_cmd->draw_count ? 1U : 0U; i < 2U; i++) {
+            sub_cmd->prof_geom_hash[i] = pipe->graphics.prof_geom_hash;
+            sub_cmd->prof_frag_hash[i] = pipe->graphics.prof_frag_hash;
+         }
+         sub_cmd->prof_tess |= pipe->graphics.is_tess;
+      }
       sub_cmd->draw_count++;
       if (sub_cmd->check_geom_hazard &&
           pvr_volcanic_pipeline_pre_rast_has_mem_access(pipe))

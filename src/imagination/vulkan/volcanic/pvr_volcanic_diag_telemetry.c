@@ -991,7 +991,13 @@ void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch)
  *
  * That includes fence-signaling latency, GPU wake-up when idle, and contention
  * with other engines and processes. Engines run in parallel, so the totals may
- * add up to more than the window.
+ * add up to more than the window. busy_ms counts overlapping time once, so the
+ * totals minus busy_ms is the overlap and the window minus busy_ms is idle time.
+ *
+ * A kick that the firmware resets still signals its fence without an error, and
+ * its duration is then mostly the time taken to detect the hang. The firmware
+ * reports the reason and the job of the latest reset only, so resets that
+ * follow each other between two submissions are counted once.
  *
  * All memory is allocated with the queue. The ring bounds the number of fds
  * held; a kick that does not fit is counted as untimed, and so is the first
@@ -1002,6 +1008,7 @@ void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch)
 #define PVR_KICK_PROF_RING      512U
 #define PVR_KICK_PROF_TOP       5U
 #define PVR_KICK_PROF_FENCES    8U
+#define PVR_KICK_PROF_RESETS    8U
 
 /* Histogram of microseconds: 16 linear buckets, then 16 per power of two, so a
  * percentile is within about 3%.
@@ -1031,6 +1038,7 @@ struct pvr_kick_record {
 struct pvr_kick_top {
    struct pvr_kick_record rec;
    uint64_t dur_ns;
+   uint64_t wait_ns; /* From submission until it could start. */
 };
 
 struct pvr_kick_stats {
@@ -1055,8 +1063,16 @@ struct pvr_kick_prof {
    uint64_t engine_end_ns[PVR_KICK_ENGINE_COUNT];
    uint32_t untimed_engines;
 
+   volatile uint32_t *reset_status;
+   uint32_t reset_jobs[PVR_KICK_PROF_RESETS];
+   uint32_t reset_total;
+
+   uint64_t busy_end_ns;
+   uint64_t busy_ns;
+
    uint64_t window_start_ns;
    uint64_t untimed;
+   uint32_t resets;
    struct pvr_kick_stats stats[PVR_KICK_KIND_COUNT];
    struct pvr_kick_top top[PVR_KICK_PROF_TOP];
    uint32_t top_count;
@@ -1137,7 +1153,7 @@ static int pvr_kick_fence_poll(int fd, uint64_t *end_ns_out)
 
 static void PRINTFLIKE(1, 2) pvr_kick_prof_log(const char *fmt, ...)
 {
-   char line[256];
+   char line[384];
    va_list args;
    va_start(args, fmt);
    vsnprintf(line, sizeof(line), fmt, args);
@@ -1149,10 +1165,59 @@ static void PRINTFLIKE(1, 2) pvr_kick_prof_log(const char *fmt, ...)
 #endif
 }
 
+/* enum rogue_context_reset_reason. Do not rely on the reason alone: on DDK 25.3
+ * a kick that ran past the deadline by itself was reported as innocent_lockup
+ * more often than as guilty_overrun. Its duration, about 2.5 s against about
+ * 55 ms for a lockup, tells them apart.
+ */
+static const char *pvr_kick_reset_name(uint32_t reason)
+{
+   switch (reason) {
+   case 1U: return "guilty_lockup";
+   case 2U: return "innocent_lockup";
+   case 3U: return "guilty_overrun";
+   case 4U: return "innocent_overrun";
+   case 5U: return "hard_context_switch";
+   default: return "other";
+   }
+}
+
+static void pvr_kick_prof_check_reset(struct pvr_kick_prof *prof)
+{
+   volatile uint32_t *status = prof->reset_status;
+   if (!status || likely(status[0] == 0U))
+      return;
+
+   const uint32_t reason = status[0];
+   const uint32_t job = status[1];
+   status[0] = 0U;
+   prof->reset_jobs[prof->reset_total++ % PVR_KICK_PROF_RESETS] = job;
+   prof->resets++;
+   pvr_kick_prof_log("q=%u reset reason=%s(%u) job=%u", prof->id,
+                     pvr_kick_reset_name(reason), reason, job);
+}
+
+static bool pvr_kick_prof_was_reset(const struct pvr_kick_prof *prof,
+                                    uint32_t job_num)
+{
+   for (uint32_t i = 0U; i < MIN2(prof->reset_total, PVR_KICK_PROF_RESETS); i++) {
+      if (prof->reset_jobs[i] == job_num)
+         return true;
+   }
+   return false;
+}
+
 static void pvr_kick_prof_record(struct pvr_kick_prof *prof,
                                  const struct pvr_kick_record *rec,
-                                 uint64_t dur_ns)
+                                 uint64_t start_ns,
+                                 uint64_t end_ns)
 {
+   const uint64_t dur_ns = end_ns > start_ns ? end_ns - start_ns : 0U;
+   if (end_ns > prof->busy_end_ns) {
+      prof->busy_ns += MIN2(dur_ns, end_ns - prof->busy_end_ns);
+      prof->busy_end_ns = end_ns;
+   }
+
    struct pvr_kick_stats *stats = &prof->stats[rec->info.kind];
    stats->count++;
    stats->total_ns += dur_ns;
@@ -1168,7 +1233,14 @@ static void pvr_kick_prof_record(struct pvr_kick_prof *prof,
       prof->top_count++;
    memmove(&prof->top[pos + 1U], &prof->top[pos],
            (prof->top_count - pos - 1U) * sizeof(prof->top[0]));
-   prof->top[pos] = (struct pvr_kick_top){ .rec = *rec, .dur_ns = dur_ns };
+   prof->top[pos] = (struct pvr_kick_top){
+      .rec = *rec,
+      .dur_ns = dur_ns,
+      .wait_ns = start_ns - rec->info.submit_ns,
+   };
+   /* Only the render context reports resets. Both kicks of the pass match. */
+   if (rec->info.width != 0U && pvr_kick_prof_was_reset(prof, rec->info.job_num))
+      prof->top[pos].rec.info.flags |= PVR_KICK_FLAG_RESET;
 }
 
 /* Consume completed kicks in submission order, so that everything a kick
@@ -1184,6 +1256,8 @@ static void pvr_kick_prof_drain(struct pvr_kick_prof *prof)
       if (!pvr_kick_fence_poll(rec->fd, &end_ns))
          break;
       close(rec->fd);
+      /* The firmware reports a reset before it signals the fence. */
+      pvr_kick_prof_check_reset(prof);
 
       uint64_t start_ns = rec->info.submit_ns;
       u_foreach_bit (e, rec->info.deps | engines)
@@ -1191,8 +1265,7 @@ static void pvr_kick_prof_drain(struct pvr_kick_prof *prof)
 
       if (rec->info.kind != PVR_KICK_WAIT) {
          if (end_ns != 0U && !rec->unknown_start) {
-            pvr_kick_prof_record(prof, rec,
-                                 end_ns > start_ns ? end_ns - start_ns : 0U);
+            pvr_kick_prof_record(prof, rec, start_ns, end_ns);
          } else {
             prof->untimed++;
          }
@@ -1213,9 +1286,11 @@ static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
 
    if (kicks != 0U || prof->untimed != 0U) {
       pvr_kick_prof_log("q=%u win_ms=%" PRIu64 " kicks=%" PRIu64
-                        " untimed=%" PRIu64 " pending=%u",
+                        " untimed=%" PRIu64 " pending=%u busy_ms=%.3f"
+                        " resets=%u%s",
                         prof->id, (now_ns - prof->window_start_ns) / 1000000U,
-                        kicks, prof->untimed, prof->count);
+                        kicks, prof->untimed, prof->count, prof->busy_ns / 1e6,
+                        prof->resets, prof->reset_status ? "" : "(untracked)");
    }
    for (uint32_t i = 0U; i < PVR_KICK_KIND_COUNT; i++) {
       const struct pvr_kick_stats *stats = &prof->stats[i];
@@ -1232,7 +1307,7 @@ static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
    for (uint32_t i = 0U; i < prof->top_count; i++) {
       const struct pvr_kick_record *rec = &prof->top[i].rec;
       const struct pvr_kick_info *info = &rec->info;
-      static const char flag_names[] = "wblmx";
+      static const char flag_names[] = "wblmxtr";
       char flags[sizeof(flag_names)];
       uint32_t n = 0U;
       for (uint32_t b = 0U; b < sizeof(flag_names) - 1U; b++) {
@@ -1241,16 +1316,22 @@ static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
       }
       flags[n] = '\0';
       pvr_kick_prof_log("q=%u top%u %s ms=%.3f submit=%" PRIu64
-                        " pass=%u job=%u rt=%ux%ux%u draws=%u disp=%u flags=%s",
+                        " pass=%u job=%u rt=%ux%ux%u draws=%u disp=%u flags=%s"
+                        " wait_ms=%.3f first=%08x/%08x last=%08x/%08x",
                         prof->id, i + 1U, pvr_kick_kinds[info->kind].name,
                         prof->top[i].dur_ns / 1e6, rec->submit_id, rec->pass,
                         info->job_num, info->width, info->height, info->samples,
-                        info->draws, info->dispatches, n != 0U ? flags : "-");
+                        info->draws, info->dispatches, n != 0U ? flags : "-",
+                        prof->top[i].wait_ns / 1e6, info->geom_hash[0],
+                        info->frag_hash[0], info->geom_hash[1],
+                        info->frag_hash[1]);
    }
 
    memset(prof->stats, 0, sizeof(prof->stats));
    prof->top_count = 0U;
    prof->untimed = 0U;
+   prof->resets = 0U;
+   prof->busy_ns = 0U;
    prof->window_start_ns = now_ns;
 }
 
@@ -1282,9 +1363,15 @@ void pvr_kick_prof_destroy(struct pvr_kick_prof *prof)
    free(prof);
 }
 
+void pvr_kick_prof_set_reset_status(struct pvr_kick_prof *prof, void *status)
+{
+   prof->reset_status = status;
+}
+
 void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof)
 {
    mtx_lock(&prof->mtx);
+   pvr_kick_prof_check_reset(prof);
    pvr_kick_prof_drain(prof);
    const uint64_t now_ns = pvr_diag_mono_ns();
    if (now_ns - prof->window_start_ns >= PVR_KICK_PROF_WINDOW_NS)
@@ -1302,6 +1389,7 @@ void pvr_kick_prof_track(struct pvr_kick_prof *prof,
    const bool is_kick = info->kind != PVR_KICK_WAIT;
 
    mtx_lock(&prof->mtx);
+   pvr_kick_prof_check_reset(prof);
    if (is_kick) {
       if (prof->pass == 0U || info->job_num != prof->last_job_num)
          prof->pass++;

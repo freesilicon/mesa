@@ -97,6 +97,7 @@ struct spy_state {
    uint8_t last_rctx_geom_data[PVR_VOLCANIC_CTX_DATA_GEOM_SIZE];
    uint8_t last_rctx_frag_data[PVR_VOLCANIC_CTX_DATA_FRAG_SIZE];
    uint32_t last_rctx_flags;
+   uint64_t last_rctx_robustness_addr;
 
    /* Last kick parameters */
    uint32_t kick_calls;
@@ -340,7 +341,7 @@ VkResult pvr_srv_rgx_create_render_context_ddk25(
    const uint8_t *frag_context_data,
    uint32_t packed_ccb_size_u8888 UNUSED,
    uint32_t context_flags,
-   uint64_t robustness_address UNUSED,
+   uint64_t robustness_address,
    uint32_t max_geom_deadline_ms UNUSED,
    uint32_t max_frag_deadline_ms UNUSED,
    void **const render_context_out)
@@ -351,6 +352,7 @@ VkResult pvr_srv_rgx_create_render_context_ddk25(
    memcpy(g_spy.last_rctx_geom_data, geom_context_data, geom_context_data_size);
    memcpy(g_spy.last_rctx_frag_data, frag_context_data, frag_context_data_size);
    g_spy.last_rctx_flags = context_flags;
+   g_spy.last_rctx_robustness_addr = robustness_address;
    *render_context_out = spy_alloc_handle();
    return VK_SUCCESS;
 }
@@ -1033,6 +1035,7 @@ static void test_render_ctx_lifecycle(void)
    assert(g_spy.active_dce_bos == 1U && g_spy.active_dce_vmas == 1U);
    assert(g_spy.last_dce_bo_size == 65536ULL);
    assert(g_spy.last_rctx_flags == RGX_CONTEXT_FLAG_DISABLESLR);
+   assert(g_spy.last_rctx_robustness_addr == 0ULL);
 
    struct pvr_volcanic_geom_cswitch_data geom_data;
    uint64_t ipp_va = 0ULL;
@@ -1067,10 +1070,12 @@ static void test_render_ctx_lifecycle(void)
    spy_reset();
    init_mock_ws(&srv_ws, 26U, 1U, 6967606U, PVR_BVNC_PACK(71, 2, 2448, 1212),
                 16384U, true, false);
+   ci.reset_status_addr = 0x80456000ULL;
    assert(pvr_srv_winsys_render_ctx_create(&srv_ws.base, &ci, &srv_ws.dev_info, &ctx) == VK_SUCCESS);
    assert(ctx != NULL);
    assert(ctx->export_timeline_frag == NULL);
    assert(g_spy.active_dce_bos == 0U && g_spy.active_dce_vmas == 0U);
+   assert(g_spy.last_rctx_robustness_addr == 0x80456000ULL);
    memcpy(&geom_data, g_spy.last_rctx_geom_data, sizeof(geom_data));
    assert(geom_data.dce_context_state_base_addr == (0x12345601ULL & ~0x1fULL));
    assert(geom_data.rt_state[0].store_stream_out ==
