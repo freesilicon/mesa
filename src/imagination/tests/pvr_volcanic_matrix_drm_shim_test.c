@@ -27,6 +27,7 @@
 #include "pvr_image.h"
 #include "pvr_physical_device.h"
 #include "pvr_queue.h"
+#include "pvr_rt_dataset.h"
 #include "pvr_winsys.h"
 #include "util/macros.h"
 #include "util/u_atomic.h"
@@ -4095,6 +4096,300 @@ test_fbcdc_cpu_transfer_staging(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    printf("PASS: test_fbcdc_cpu_transfer_staging (i2b/b2i/fbsc_inval staged, zero raw FBCDC maps)\n");
 }
 
+static void
+test_rt_overflow_cap_and_lowest_seq_victim(
+   PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+   VkDevice device,
+   VkQueue queue,
+   VkCommandPool pool,
+   const VkPhysicalDeviceMemoryProperties *mp)
+{
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   struct pvr_queue *q0 = pvr_queue_from_handle(queue);
+   const uint32_t test_w = 137U;
+   const uint32_t test_h = 149U;
+
+   VkImage img = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { test_w, test_h, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   }, NULL, &img) == VK_SUCCESS);
+
+   VkMemoryRequirements mr = { 0 };
+   p_vkGetImageMemoryRequirements(device, img, &mr);
+   uint32_t mt = UINT32_MAX;
+   for (uint32_t i = 0U; i < mp->memoryTypeCount; i++) {
+      if ((mr.memoryTypeBits & (1U << i)) &&
+          (mp->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+         mt = i;
+         break;
+      }
+   }
+   assert(mt != UINT32_MAX);
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = mt,
+   }, NULL, &mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, img, mem, 0U) == VK_SUCCESS);
+
+   VkImageView view = VK_NULL_HANDLE;
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+   }, NULL, &view) == VK_SUCCESS);
+
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   const VkRenderingAttachmentInfo att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = view,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue = { .color = { .float32 = { 0.25f, 0.5f, 0.75f, 1.0f } } },
+   };
+   const VkRenderingInfo ri = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { test_w, test_h } },
+      .layerCount = 1U,
+      .colorAttachmentCount = 1U,
+      .pColorAttachments = &att,
+   };
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   struct pvr_volcanic_cmd_buffer *drv_cb =
+      pvr_volcanic_cmd_buffer_from_handle(cb);
+   struct pvr_volcanic_sub_cmd *sub =
+      list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   struct pvr_rt_dataset *primary_rt = sub->rt_dataset;
+   assert(primary_rt != NULL);
+
+   /* First submit primes the key; drain to get a clean seq baseline. */
+   const VkSubmitInfo si = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cb,
+   };
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   const uint64_t base_seq =
+      __atomic_load_n(&q0->volcanic_submit_seq, __ATOMIC_ACQUIRE);
+   const uint64_t saved_wait_sync_seq =
+      __atomic_load_n(&q0->volcanic_wait_sync_seq, __ATOMIC_ACQUIRE);
+   const uint64_t fake_busy_seq = base_seq + 1000ULL;
+   const uint64_t orig_completed_seq =
+      __atomic_load_n(&q0->volcanic_completed_seq, __ATOMIC_ACQUIRE);
+
+   /* Pin all matching datasets as unfenced-busy after each submit so the pool
+    * grows to PVR_VOLCANIC_RT_OVERFLOW_MAX_PER_KEY (47 overflows = 48 datasets
+    * / 96 slots for this key) without touching kernel fences.
+    */
+   for (uint32_t iter = 0U; iter < 47U; iter++) {
+      simple_mtx_lock(&pvr_dev->volcanic_rt_cache.mtx);
+      for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
+         struct pvr_volcanic_rt_cache_entry *e =
+            &pvr_dev->volcanic_rt_cache.entries[i];
+         if (e->width != test_w || e->height != test_h ||
+             e->samples != 1U || e->layers != 1U) {
+            continue;
+         }
+         struct pvr_rt_dataset *rt = e->rt_dataset;
+         mtx_lock(&rt->volcanic_slot_mtx);
+         for (uint32_t s = 0U; s < ARRAY_SIZE(rt->rt_datas); s++) {
+            if (rt->rt_datas[s].inflight_sync_fd >= 0) {
+               close(rt->rt_datas[s].inflight_sync_fd);
+               rt->rt_datas[s].inflight_sync_fd = -1;
+            }
+            rt->rt_datas[s].slot_busy = false;
+            rt->rt_datas[s].inflight_queue_idx = 0U;
+            rt->rt_datas[s].inflight_seq = fake_busy_seq;
+         }
+         rt->rt_data_idx = 0U;
+         pvr_volcanic_rt_update_next_hint_locked(rt);
+         mtx_unlock(&rt->volcanic_slot_mtx);
+      }
+      simple_mtx_unlock(&pvr_dev->volcanic_rt_cache.mtx);
+
+      __atomic_store_n(&q0->volcanic_wait_sync_seq, base_seq, __ATOMIC_RELEASE);
+      __atomic_store_n(&q0->volcanic_completed_seq, orig_completed_seq,
+                       __ATOMIC_RELEASE);
+      assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   }
+
+   /* Collect all matching overflow datasets and verify the raised cap. */
+   struct pvr_rt_dataset *overflows[64] = { 0 };
+   uint32_t overflow_count = 0U;
+   simple_mtx_lock(&pvr_dev->volcanic_rt_cache.mtx);
+   for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
+      struct pvr_volcanic_rt_cache_entry *e =
+         &pvr_dev->volcanic_rt_cache.entries[i];
+      if (e->width == test_w && e->height == test_h &&
+          e->samples == 1U && e->layers == 1U &&
+          e->rt_dataset != primary_rt) {
+         assert(overflow_count < ARRAY_SIZE(overflows));
+         overflows[overflow_count++] = e->rt_dataset;
+      }
+   }
+   simple_mtx_unlock(&pvr_dev->volcanic_rt_cache.mtx);
+   assert(overflow_count == 47U);
+
+   /* Saturate all 48 datasets as unfenced on q0 with distinct inflight_seq:
+    *   primary_rt: high seq (wait_base + 200)
+    *   overflows[k != 17]: mid seq (wait_base + 100 + k)
+    *   overflows[17]: lowest seq (wait_base + 5) -> MUST be selected victim.
+    */
+   const uint32_t victim_idx = 17U;
+   struct pvr_rt_dataset *expected_victim = overflows[victim_idx];
+   const int32_t victim_ref_before = p_atomic_read(&expected_victim->ref_count);
+   const uint64_t wait_base =
+      MAX2(__atomic_load_n(&q0->volcanic_submit_seq, __ATOMIC_ACQUIRE),
+           saved_wait_sync_seq);
+   const uint64_t high_seq = wait_base + 200ULL;
+   const uint64_t low_seq = wait_base + 5ULL;
+   const uint64_t covered_submit_seq = wait_base + 300ULL;
+
+   mtx_lock(&primary_rt->volcanic_slot_mtx);
+   for (uint32_t s = 0U; s < ARRAY_SIZE(primary_rt->rt_datas); s++) {
+      if (primary_rt->rt_datas[s].inflight_sync_fd >= 0) {
+         close(primary_rt->rt_datas[s].inflight_sync_fd);
+         primary_rt->rt_datas[s].inflight_sync_fd = -1;
+      }
+      primary_rt->rt_datas[s].slot_busy = false;
+      primary_rt->rt_datas[s].inflight_queue_idx = 0U;
+      primary_rt->rt_datas[s].inflight_seq = high_seq + s;
+   }
+   primary_rt->rt_data_idx = 0U;
+   pvr_volcanic_rt_update_next_hint_locked(primary_rt);
+   mtx_unlock(&primary_rt->volcanic_slot_mtx);
+
+   for (uint32_t k = 0U; k < overflow_count; k++) {
+      struct pvr_rt_dataset *rt = overflows[k];
+      const uint64_t seq =
+         (k == victim_idx) ? low_seq : (wait_base + 100ULL + k);
+      mtx_lock(&rt->volcanic_slot_mtx);
+      for (uint32_t s = 0U; s < ARRAY_SIZE(rt->rt_datas); s++) {
+         if (rt->rt_datas[s].inflight_sync_fd >= 0) {
+            close(rt->rt_datas[s].inflight_sync_fd);
+            rt->rt_datas[s].inflight_sync_fd = -1;
+         }
+         rt->rt_datas[s].slot_busy = false;
+         rt->rt_datas[s].inflight_queue_idx = 0U;
+         rt->rt_datas[s].inflight_seq = seq + (s == 1U ? 1ULL : 0ULL);
+      }
+      rt->rt_data_idx = 0U;
+      pvr_volcanic_rt_update_next_hint_locked(rt);
+      mtx_unlock(&rt->volcanic_slot_mtx);
+   }
+
+   __atomic_store_n(&q0->volcanic_submit_seq, covered_submit_seq,
+                    __ATOMIC_RELEASE);
+   __atomic_store_n(&q0->volcanic_wait_sync_seq, wait_base, __ATOMIC_RELEASE);
+   __atomic_store_n(&q0->volcanic_completed_seq, orig_completed_seq,
+                    __ATOMIC_RELEASE);
+
+   assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   /* Victim dataset must have been acquired/submitted (slot 0 seq replaced);
+    * primary_rt must remain untouched at high_seq; borrowed ref must be freed.
+    */
+   mtx_lock(&expected_victim->volcanic_slot_mtx);
+   const uint64_t victim_slot0_seq = expected_victim->rt_datas[0].inflight_seq;
+   mtx_unlock(&expected_victim->volcanic_slot_mtx);
+   assert(victim_slot0_seq != low_seq);
+
+   mtx_lock(&primary_rt->volcanic_slot_mtx);
+   const uint64_t primary_slot0_seq = primary_rt->rt_datas[0].inflight_seq;
+   mtx_unlock(&primary_rt->volcanic_slot_mtx);
+   assert(primary_slot0_seq == high_seq);
+
+   assert(p_atomic_read(&expected_victim->ref_count) == victim_ref_before);
+
+   /* Verify no 48th overflow dataset was allocated. */
+   uint32_t overflow_count_after = 0U;
+   simple_mtx_lock(&pvr_dev->volcanic_rt_cache.mtx);
+   for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
+      struct pvr_volcanic_rt_cache_entry *e =
+         &pvr_dev->volcanic_rt_cache.entries[i];
+      if (e->width == test_w && e->height == test_h &&
+          e->samples == 1U && e->layers == 1U &&
+          e->rt_dataset != primary_rt) {
+         overflow_count_after++;
+      }
+   }
+   simple_mtx_unlock(&pvr_dev->volcanic_rt_cache.mtx);
+   assert(overflow_count_after == 47U);
+
+   /* Reset synthetic inflight tags so teardown sees clean idle datasets. */
+   mtx_lock(&primary_rt->volcanic_slot_mtx);
+   for (uint32_t s = 0U; s < ARRAY_SIZE(primary_rt->rt_datas); s++) {
+      primary_rt->rt_datas[s].inflight_queue_idx = UINT32_MAX;
+      primary_rt->rt_datas[s].inflight_seq = 0ULL;
+   }
+   pvr_volcanic_rt_update_next_hint_locked(primary_rt);
+   mtx_unlock(&primary_rt->volcanic_slot_mtx);
+   for (uint32_t k = 0U; k < overflow_count; k++) {
+      struct pvr_rt_dataset *rt = overflows[k];
+      mtx_lock(&rt->volcanic_slot_mtx);
+      for (uint32_t s = 0U; s < ARRAY_SIZE(rt->rt_datas); s++) {
+         rt->rt_datas[s].inflight_queue_idx = UINT32_MAX;
+         rt->rt_datas[s].inflight_seq = 0ULL;
+      }
+      pvr_volcanic_rt_update_next_hint_locked(rt);
+      mtx_unlock(&rt->volcanic_slot_mtx);
+   }
+
+   p_vkFreeCommandBuffers(device, pool, 1U, &cb);
+   p_vkDestroyImageView(device, view, NULL);
+   p_vkDestroyImage(device, img, NULL);
+   p_vkFreeMemory(device, mem, NULL);
+   printf("PASS: RT overflow cap (47 overflows / 96 slots) + lowest inflight_seq victim selection\n");
+}
+
 int main(void)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
@@ -4192,6 +4487,7 @@ int main(void)
    test_regular_quads();
    test_30_tess_prepass_arena_and_shmem_pool(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
    test_fbcdc_cpu_transfer_staging(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
+   test_rt_overflow_cap_and_lowest_seq_victim(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
 
    uninstall_winsys_spy(pvr_dev);
    p_vkDestroyCommandPool(device, pool, NULL);
