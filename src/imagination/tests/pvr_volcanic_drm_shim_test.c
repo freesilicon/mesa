@@ -68,7 +68,7 @@ test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
          uint32_t w0 = 0U, w1 = 0U;
          memcpy(&w0, blob + off, sizeof(w0));
          memcpy(&w1, blob + off + 4U, sizeof(w1));
-         if (w0 == magic && w1 == 33U) {
+         if (w0 == magic && w1 == 34U) {
             out_entries[n++] = (struct test_cache_entry){
                .data_size_off = data_sz_off,
                .data_off = off,
@@ -7386,6 +7386,86 @@ static void check_deferred_push_descriptors(
    printf("PASS: deferred draws keep the push descriptors they were recorded with\n");
 }
 
+/* Binding flags select in-memory descriptors and UBO preloading at compile
+ * time. Layouts that differ only there must not share a cached binary.
+ */
+static void check_layout_flags_cache_key(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                         VkDevice device,
+                                         const VkComputePipelineCreateInfo *cp_ci)
+{
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreatePipelineCache);
+   LOAD_DEV(vkDestroyPipelineCache);
+   LOAD_DEV(vkGetPipelineCacheData);
+   LOAD_DEV(vkCreateComputePipelines);
+   LOAD_DEV(vkDestroyPipeline);
+
+   const VkDescriptorSetLayoutCreateFlags push =
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+   const VkDescriptorSetLayoutCreateFlags uab =
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+   const struct {
+      VkDescriptorSetLayoutCreateFlags layout_flags;
+      VkDescriptorBindingFlags flags;
+      uint32_t images;
+      bool in_memory, cached;
+   } cases[] = {
+      { 0, 0, 0, false, false },
+      { 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, false, false },
+      { uab, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, 0, true, false },
+      /* Only ordinary sets move to memory above 512 bytes. */
+      { push, 0, 16, false, false },
+      { 0, 0, 16, true, false },
+      { 0, 0, 0, false, true },
+      { uab, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, 0, true, true },
+      { push, 0, 16, false, true },
+   };
+   VkPipelineCache cache;
+   assert(p_vkCreatePipelineCache(device, &(VkPipelineCacheCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO }, NULL, &cache) == VK_SUCCESS);
+   size_t prev_size = 0;
+   assert(p_vkGetPipelineCacheData(device, cache, &prev_size, NULL) == VK_SUCCESS);
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const VkDescriptorSetLayoutBindingFlagsCreateInfo flags = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 1, .pBindingFlags = &cases[i].flags,
+      };
+      const VkDescriptorSetLayoutBinding bindings[] = {
+         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+         { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, cases[i].images,
+           VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      };
+      VkDescriptorSetLayout set_layout;
+      assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = cases[i].images ? NULL : &flags,
+         .flags = cases[i].layout_flags,
+         .bindingCount = cases[i].images ? 2 : 1,
+         .pBindings = bindings,
+      }, NULL, &set_layout) == VK_SUCCESS);
+      VkComputePipelineCreateInfo ci = *cp_ci;
+      assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1, .pSetLayouts = &set_layout,
+      }, NULL, &ci.layout) == VK_SUCCESS);
+      VkPipeline pipe;
+      assert(p_vkCreateComputePipelines(device, cache, 1, &ci, NULL, &pipe) == VK_SUCCESS);
+      assert(pvr_volcanic_pipeline_from_handle(pipe)->compute.desc_set_in_memory_mask ==
+             (cases[i].in_memory ? 1U : 0U));
+      size_t size = 0;
+      assert(p_vkGetPipelineCacheData(device, cache, &size, NULL) == VK_SUCCESS);
+      assert(cases[i].cached ? size == prev_size : size > prev_size);
+      prev_size = size;
+      p_vkDestroyPipeline(device, pipe, NULL);
+      p_vkDestroyPipelineLayout(device, ci.layout, NULL);
+      p_vkDestroyDescriptorSetLayout(device, set_layout, NULL);
+   }
+   p_vkDestroyPipelineCache(device, cache, NULL);
+}
+
 static void inspect_ppp_terminate_words(struct pvr_volcanic_cmd_buffer *drv_cb,
                                         const struct pvr_volcanic_sub_cmd *sub_cmd,
                                         uint32_t *left_out,
@@ -10177,6 +10257,7 @@ static int run_shim_test_cache(enum fence_mode mode,
    VkPipeline comp_pipe = VK_NULL_HANDLE;
    res = p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp_ci, NULL, &comp_pipe);
    assert(res == VK_SUCCESS && comp_pipe != VK_NULL_HANDLE);
+   check_layout_flags_cache_key(p_vkGetDeviceProcAddr, device, &cp_ci);
 
    /* Verify Vulkan 1.3 cache control + pipeline creation feedback + push descriptors +
     * GetDescriptorSetLayoutSupport + partially-bound descriptor indexing. */
