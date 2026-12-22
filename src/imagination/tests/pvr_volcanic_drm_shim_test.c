@@ -35,6 +35,7 @@
 #include "pco/pco_volcanic_isa.h"
 #include "volcanic/pvr_volcanic_private.h"
 #include "pvr_query.h"
+#include "vk_fence.h"
 
 struct test_cache_entry {
    size_t data_size_off;
@@ -18531,6 +18532,243 @@ static int run_ext_wait_and_csf5_cdm_child(void)
    return 0;
 }
 
+/* Must match the push constants in pvr_volcanic_bptc_bc7.comp. */
+struct bptc_decode_pc {
+   uint32_t src_va[2];
+   uint32_t dst_va[2];
+   uint32_t src_row_pitch, src_layer_pitch, dst_layer_pitch;
+   uint32_t blocks_w, blocks_h;
+   uint32_t dst_bx0, dst_by0, tw_bw, tw_bh;
+   uint32_t flags; /* 1: signed, 2: subblock, 4: twiddled source */
+   uint32_t src_bx0, src_by0, src_tw_bw, src_tw_bh;
+};
+
+/* vkCmdCopyImage to BC6H/BC7 images: count the dispatches recorded and check
+ * where the decoder reads and writes. Nothing is submitted.
+ */
+static void check_gpu_bptc_image_copy(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                      VkDevice device,
+                                      VkCommandBuffer cmd,
+                                      const VkPhysicalDeviceMemoryProperties *mem_props)
+{
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkCmdCopyImage);
+
+   enum {
+      BC7_SRC, BC7_DST, BC7_RAW, SRGB_DST, UF_SRC, UF_DST, SF_DST, BC5_SRC,
+      NPOT_SRC, NPOT_DST, RGBA32_SRC, VOL_DST, ALIAS_DST, BTV_DST, IMG_COUNT,
+   };
+   const VkImageUsageFlags dst_only =
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   const VkImageUsageFlags both = dst_only | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   const struct {
+      VkFormat fmt; VkExtent3D e; uint32_t mips, layers;
+      VkImageUsageFlags usage; VkImageCreateFlags flags;
+   } ci[IMG_COUNT] = {
+      [BC7_SRC] = { VK_FORMAT_BC7_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [BC7_DST] = { VK_FORMAT_BC7_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, dst_only },
+      [BC7_RAW] = { VK_FORMAT_BC7_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [SRGB_DST] = { VK_FORMAT_BC7_SRGB_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [UF_SRC] = { VK_FORMAT_BC6H_UFLOAT_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [UF_DST] = { VK_FORMAT_BC6H_UFLOAT_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [SF_DST] = { VK_FORMAT_BC6H_SFLOAT_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [BC5_SRC] = { VK_FORMAT_BC5_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [NPOT_SRC] = { VK_FORMAT_BC7_UNORM_BLOCK, { 200, 104, 1 }, 8, 3, both },
+      [NPOT_DST] = { VK_FORMAT_BC7_UNORM_BLOCK, { 100, 52, 1 }, 7, 3, both },
+      [RGBA32_SRC] = { VK_FORMAT_R32G32B32A32_UINT, { 16, 16, 1 }, 1, 1, both },
+      [VOL_DST] = { VK_FORMAT_BC7_UNORM_BLOCK, { 32, 32, 4 }, 1, 1, both },
+      [ALIAS_DST] = { VK_FORMAT_BC7_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, both,
+                      VK_IMAGE_CREATE_ALIAS_BIT },
+      [BTV_DST] = { VK_FORMAT_BC7_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, both,
+                    VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                       VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT },
+   };
+   VkImage img[IMG_COUNT];
+   VkDeviceMemory mem[IMG_COUNT];
+   for (unsigned i = 0; i < IMG_COUNT; i++) {
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = ci[i].flags,
+         .imageType = ci[i].e.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+         .format = ci[i].fmt,
+         .extent = ci[i].e,
+         .mipLevels = ci[i].mips,
+         .arrayLayers = ci[i].layers,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = ci[i].usage,
+      }, NULL, &img[i]) == VK_SUCCESS);
+      VkMemoryRequirements mr;
+      p_vkGetImageMemoryRequirements(device, img[i], &mr);
+      uint32_t mt = 0;
+      while (!(mr.memoryTypeBits & (1U << mt)) ||
+             !(mem_props->memoryTypes[mt].propertyFlags &
+               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+         mt++;
+         assert(mt < mem_props->memoryTypeCount);
+      }
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = mr.size,
+         .memoryTypeIndex = mt,
+      }, NULL, &mem[i]) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, img[i], mem[i], 0) == VK_SUCCESS);
+   }
+
+#define SUB(m, l, n) { VK_IMAGE_ASPECT_COLOR_BIT, m, l, n }
+#define FULL { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 0 }, { 64, 64, 1 } }
+   enum { NONE, NO_SHADOW, SRC_VA, SRC_FBCDC, SRC_IS_SHADOW_BO };
+   /* dispatches: 2 also copies the blocks, 1 only decodes, 0 is the CPU path. */
+   const struct {
+      unsigned src, dst;
+      VkImageCopy r;
+      unsigned dispatches, flags;
+      unsigned poke;
+   } cases[] = {
+      { BC7_SRC, BC7_DST, FULL, 1, 4 },
+      { BC7_SRC, BC7_RAW, FULL, 2, 4 },
+      { BC7_SRC, SRGB_DST, FULL, 2, 4 },
+      { UF_SRC, UF_DST, FULL, 2, 4 },
+      { UF_SRC, SF_DST, FULL, 2, 5 },
+      { BC5_SRC, BC7_DST, FULL, 1, 4 },
+      /* Sub-region with different source and destination offsets. */
+      { BC7_SRC, BC7_RAW, { SUB(0, 0, 1), { 8, 16, 0 }, SUB(0, 0, 1),
+                            { 32, 4, 0 }, { 20, 12, 1 } }, 2, 4 },
+      /* NPOT mips 100x52, 25x13 (partial edge block), 6x3 and 3x1. */
+      { NPOT_SRC, NPOT_DST, { SUB(1, 0, 3), { 0 }, SUB(0, 0, 3), { 0 },
+                              { 100, 52, 1 } }, 2, 4 },
+      { NPOT_SRC, NPOT_DST, { SUB(3, 1, 2), { 4, 8, 0 }, SUB(2, 0, 2),
+                              { 4, 8, 0 }, { 21, 5, 1 } }, 2, 4 },
+      { NPOT_SRC, NPOT_DST, { SUB(5, 2, 1), { 0 }, SUB(4, 1, 1), { 0 },
+                              { 6, 3, 1 } }, 2, 4 },
+      { NPOT_SRC, NPOT_DST, { SUB(6, 0, 1), { 0 }, SUB(5, 0, 1), { 0 },
+                              { 3, 1, 1 } }, 2, 6 },
+      /* Same image, different mips. */
+      { NPOT_SRC, NPOT_SRC, { SUB(0, 0, 1), { 0 }, SUB(1, 0, 1), { 0 },
+                              { 64, 32, 1 } }, 2, 4 },
+
+      /* Partial extent inside the image, and past the end of the source. */
+      { BC7_SRC, BC7_RAW, { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 0 },
+                            { 62, 62, 1 } }, 0 },
+      { BC7_SRC, NPOT_DST, { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 0 },
+                             { 68, 52, 1 } }, 0 },
+      /* Extent in source texels, with one block per texel. */
+      { RGBA32_SRC, BC7_RAW, { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 0 },
+                               { 16, 16, 1 } }, 0 },
+      /* Overlapping ranges in one image. */
+      { BC7_RAW, BC7_RAW, { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 32, 0, 0 },
+                            { 32, 64, 1 } }, 0 },
+      { BC7_SRC, VOL_DST, { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 0 },
+                            { 32, 32, 1 } }, 0 },
+      { BC7_SRC, ALIAS_DST, FULL, 0 },
+      { BC7_SRC, BTV_DST, FULL, 0 },
+      { BC7_SRC, BC7_DST, FULL, 0, 0, NO_SHADOW },
+      { BC7_SRC, BC7_DST, FULL, 0, 0, SRC_VA },
+      { BC7_SRC, BC7_DST, FULL, 0, 0, SRC_FBCDC },
+      { BC7_SRC, BC7_DST, FULL, 0, 0, SRC_IS_SHADOW_BO },
+   };
+#undef FULL
+#undef SUB
+
+   struct pvr_volcanic_cmd_buffer *drv_cb =
+      pvr_volcanic_cmd_buffer_from_handle(cmd);
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const VkImageCopy *r = &cases[i].r;
+      struct pvr_image *src = pvr_image_from_handle(img[cases[i].src]);
+      struct pvr_image *dst = pvr_image_from_handle(img[cases[i].dst]);
+      const struct pvr_image saved_src = *src;
+      struct pvr_bo *const saved_shadow = dst->bptc_shadow_bo;
+      struct pvr_winsys_bo *const saved_shadow_bo = saved_shadow->bo;
+      if (cases[i].poke == NO_SHADOW)
+         dst->bptc_shadow_bo = NULL;
+      else if (cases[i].poke == SRC_VA)
+         src->dev_addr.addr += 8;
+      else if (cases[i].poke == SRC_FBCDC)
+         src->fbcdc.bound = true;
+      else if (cases[i].poke == SRC_IS_SHADOW_BO)
+         saved_shadow->bo = src->vma->bo;
+
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      p_vkCmdCopyImage(cmd, img[cases[i].src], VK_IMAGE_LAYOUT_GENERAL,
+                       img[cases[i].dst], VK_IMAGE_LAYOUT_GENERAL, 1, r);
+
+      /* There are no application push constants to restore, so the constants of
+       * the last internal dispatch, the decode, are still in place.
+       */
+      struct bptc_decode_pc pc;
+      memcpy(&pc, drv_cb->draw.push_constants, sizeof(pc));
+      assert(drv_cb->draw.push_constants_size == 0U);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      src->dev_addr = saved_src.dev_addr;
+      src->fbcdc.bound = saved_src.fbcdc.bound;
+      dst->bptc_shadow_bo = saved_shadow;
+      saved_shadow->bo = saved_shadow_bo;
+
+      unsigned dispatches = 0, sub_cmds = 0;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
+         assert(sc->type == (cases[i].dispatches ? PVR_SUB_CMD_TYPE_COMPUTE
+                                                 : PVR_SUB_CMD_TYPE_TRANSFER));
+         if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE)
+            dispatches += sc->dispatch_count;
+         sub_cmds++;
+      }
+      if (sub_cmds != 1 || dispatches != cases[i].dispatches) {
+         fprintf(stderr, "BPTC image copy case %u: %u dispatches\n", i, dispatches);
+         abort();
+      }
+      if (!dispatches)
+         continue;
+
+      const VkImageSubresourceLayers *ss = &r->srcSubresource;
+      const VkImageSubresourceLayers *ds = &r->dstSubresource;
+      const VkExtent3D se = vk_image_mip_level_extent(&src->vk, ss->mipLevel);
+      const VkExtent3D de = vk_image_mip_level_extent(&dst->vk, ds->mipLevel);
+      const struct pvr_image_plane *sp = &src->planes[0];
+      const struct pvr_image_plane *dp = &dst->bptc_shadow_plane;
+      const uint64_t src_off = sp->offset + sp->mip_levels[ss->mipLevel].offset +
+                               ss->baseArrayLayer * sp->layer_size;
+      const uint64_t dst_off = dp->offset + dp->mip_levels[ds->mipLevel].offset +
+                               ds->baseArrayLayer * dp->layer_size;
+      const bool subblock = (cases[i].flags & 2) != 0;
+      const bool arrays = ss->layerCount > 1;
+      assert((pc.src_va[0] | (uint64_t)pc.src_va[1] << 32) ==
+             src->dev_addr.addr + src_off);
+      assert((pc.dst_va[0] | (uint64_t)pc.dst_va[1] << 32) ==
+             dst->bptc_shadow_bo->vma->dev_addr.addr + dst_off);
+      assert(pc.src_row_pitch == 0);
+      assert(pc.src_layer_pitch == (arrays ? sp->layer_size : 0));
+      assert(pc.dst_layer_pitch == (arrays ? dp->layer_size : 0));
+      assert(pc.blocks_w == DIV_ROUND_UP(r->extent.width, 4));
+      assert(pc.blocks_h == DIV_ROUND_UP(r->extent.height, 4));
+      assert(pc.src_bx0 == (uint32_t)r->srcOffset.x / 4);
+      assert(pc.src_by0 == (uint32_t)r->srcOffset.y / 4);
+      assert(pc.dst_bx0 == (uint32_t)r->dstOffset.x / 4);
+      assert(pc.dst_by0 == (uint32_t)r->dstOffset.y / 4);
+      assert(pc.src_tw_bw == util_next_power_of_two(DIV_ROUND_UP(se.width, 4)));
+      assert(pc.src_tw_bh == util_next_power_of_two(DIV_ROUND_UP(se.height, 4)));
+      assert(pc.tw_bw == util_next_power_of_two(de.width) / (subblock ? 1 : 4));
+      assert(pc.tw_bh == util_next_power_of_two(de.height) / (subblock ? 1 : 4));
+      assert(pc.flags == cases[i].flags);
+   }
+
+   for (unsigned i = 0; i < IMG_COUNT; i++) {
+      p_vkDestroyImage(device, img[i], NULL);
+      p_vkFreeMemory(device, mem[i], NULL);
+   }
+   printf("PASS: GPU copies to BC6H/BC7 images (12 GPU cases, 11 CPU fallbacks)\n");
+}
+
 static int run_gpu_bptc_decode_child(void)
 {
    assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
@@ -18826,6 +19064,8 @@ static int run_gpu_bptc_decode_child(void)
       comp_dispatches += sc->dispatch_count;
    }
    assert(comp_dispatches == 3);
+
+   check_gpu_bptc_image_copy(p_vkGetDeviceProcAddr, device, cmd, &mem_props);
 
    for (unsigned i = 0; i < ARRAY_SIZE(fbs); i++) {
       p_vkDestroyImage(device, *fbs[i].im, NULL);
@@ -23500,11 +23740,37 @@ rt_seq_submit_thread_fn(void *arg)
    return NULL;
 }
 
+/* A fence whose status the fence_poll subtest controls. With the DRM shim, all
+ * others are signaled.
+ */
+static VkResult g_poll_fence_result = VK_TIMEOUT;
+
+static VkResult
+poll_fence_wait(struct vk_device *device,
+                struct vk_sync *sync,
+                uint64_t wait_value,
+                enum vk_sync_wait_flags wait_flags,
+                uint64_t abs_timeout_ns)
+{
+   return g_poll_fence_result;
+}
+
+static VkResult
+poll_fence_wait_many(struct vk_device *device,
+                     uint32_t wait_count,
+                     const struct vk_sync_wait *waits,
+                     enum vk_sync_wait_flags wait_flags,
+                     uint64_t abs_timeout_ns)
+{
+   return g_poll_fence_result;
+}
+
 static int
 run_rt_slot_seq_tracking_child(void)
 {
    const char *subtest = getenv("PVR_TEST_RT_SLOT_SEQ_CHILD");
    const bool test_fence_err = subtest && strcmp(subtest, "fence_err") == 0;
+   const bool test_fence_poll = subtest && strcmp(subtest, "fence_poll") == 0;
    const bool test_xqueue_fail = subtest && strcmp(subtest, "xqueue_fail") == 0;
    const bool test_busy_suppress =
       subtest && strcmp(subtest, "busy_suppress") == 0;
@@ -24265,6 +24531,169 @@ run_rt_slot_seq_tracking_child(void)
       p_vkDestroyInstance(instance, NULL);
       dlclose(vk_lib);
       printf("PASS: elide_frag_sync (7/8 intra-CB + 8/10 cross-CB elision, slot-wrap forced sync, unfenced busy skip, submit-end fence, geom_wait_frag_pending + external boundaries, 8/8 seq-tracked submit_batch export elision)\n");
+      return 0;
+   }
+
+   /* vkWaitForFences() with a zero timeout skips the full status scan if one
+    * ran less than 1 ms ago, but only while the fences are not ready.
+    */
+   if (test_fence_poll) {
+      LOAD_DEV(vkCreateFence);
+      LOAD_DEV(vkDestroyFence);
+      LOAD_DEV(vkWaitForFences);
+      const uint64_t hour_ns = 3600ULL * 1000000000ULL;
+      const bool orig_direct_kmd = pvr_dev->ws->features.volcanic_direct_kmd_info;
+      pvr_dev->ws->features.volcanic_direct_kmd_info = true;
+
+      /* Fence 0 is unsignaled, fence 1 is signaled. */
+      VkFence fences[2];
+      for (uint32_t i = 0U; i < 2U; i++) {
+         assert(p_vkCreateFence(device, &(VkFenceCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .flags = i ? VK_FENCE_CREATE_SIGNALED_BIT : 0U,
+         }, NULL, &fences[i]) == VK_SUCCESS);
+      }
+      struct vk_sync *poll_sync =
+         vk_fence_get_active_sync(vk_fence_from_handle(fences[0]));
+      const struct vk_sync_type *const orig_poll_type = poll_sync->type;
+      struct vk_sync_type poll_type = *orig_poll_type;
+      if (poll_type.wait)
+         poll_type.wait = poll_fence_wait;
+      if (poll_type.wait_many)
+         poll_type.wait_many = poll_fence_wait_many;
+      poll_sync->type = &poll_type;
+
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &ri);
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      g_rt_seq_spy.track_frag_syncs = true;
+      g_rt_seq_spy.force_timeout = true;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+
+      /* Polls of the fences above are not counted, only those of the scan. */
+#define EXPECT_SCANS(call, expected_result, expected_scans)                    \
+      do {                                                                     \
+         g_rt_seq_spy.zero_wait_calls = 0U;                                    \
+         assert((call) == (expected_result));                                  \
+         assert(g_rt_seq_spy.zero_wait_calls == (expected_scans));             \
+      } while (0)
+#define SCAN_NOT_DUE()                                                         \
+      (pvr_dev->volcanic_poll_scan_ns = (uint64_t)os_time_get_nano() + hour_ns)
+
+      EXPECT_SCANS(pvr_dev->vk.check_status(&pvr_dev->vk), VK_SUCCESS, 1U);
+
+      /* The first poll scans, and later ones do not until 1 ms has passed. */
+      pvr_dev->volcanic_poll_scan_ns = 0U;
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                   VK_TIMEOUT, 1U);
+      assert(pvr_dev->volcanic_poll_scan_ns != 0U);
+      SCAN_NOT_DUE();
+      for (uint32_t i = 0U; i < 1000U; i++) {
+         EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                      VK_TIMEOUT, 0U);
+      }
+      pvr_dev->volcanic_poll_scan_ns = (uint64_t)os_time_get_nano() - 1000000U;
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                   VK_TIMEOUT, 1U);
+
+      /* Same against the real clock. */
+      {
+         const uint64_t start_ns = os_time_get_nano();
+         uint64_t elapsed_ns;
+         uint32_t polls = 0U;
+         pvr_dev->volcanic_poll_scan_ns = 0U;
+         g_rt_seq_spy.zero_wait_calls = 0U;
+         do {
+            assert(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U) ==
+                   VK_TIMEOUT);
+            polls++;
+            elapsed_ns = (uint64_t)os_time_get_nano() - start_ns;
+         } while (elapsed_ns < 20000000U);
+         assert(g_rt_seq_spy.zero_wait_calls >= 1U);
+         assert(g_rt_seq_spy.zero_wait_calls <= elapsed_ns / 1000000U + 1U);
+         printf("PASS: %u fence polls in %.1f ms ran %u status scans\n", polls,
+                elapsed_ns / 1e6, g_rt_seq_spy.zero_wait_calls);
+      }
+
+      /* Ready fences, blocking waits and explicit checks always scan. */
+      SCAN_NOT_DUE();
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, &fences[1], VK_TRUE, 0U),
+                   VK_SUCCESS, 1U);
+      EXPECT_SCANS(p_vkWaitForFences(device, 2U, fences, VK_FALSE, 0U),
+                   VK_SUCCESS, 1U);
+      EXPECT_SCANS(p_vkWaitForFences(device, 2U, fences, VK_TRUE, 0U),
+                   VK_TIMEOUT, 0U);
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_FALSE, 0U),
+                   VK_TIMEOUT, 0U);
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 1U),
+                   VK_TIMEOUT, 1U);
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, &fences[1], VK_TRUE, 1U),
+                   VK_SUCCESS, 1U);
+      EXPECT_SCANS(pvr_dev->vk.check_status(&pvr_dev->vk), VK_SUCCESS, 1U);
+
+      /* A loss that has already been flagged needs no scan. */
+      int *const loss_flags[] = {
+         &pvr_dev->ws->device_lost,
+         &pvr_dev->volcanic_unquiesced_loss,
+         &pvr_dev->vk._lost.lost,
+      };
+#define CLEAR_LOSS()                                                           \
+      do {                                                                     \
+         for (uint32_t _i = 0U; _i < ARRAY_SIZE(loss_flags); _i++)             \
+            p_atomic_set(loss_flags[_i], 0);                                   \
+      } while (0)
+      for (uint32_t i = 0U; i < ARRAY_SIZE(loss_flags); i++) {
+         SCAN_NOT_DUE();
+         p_atomic_set(loss_flags[i], 1);
+         EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                      VK_ERROR_DEVICE_LOST, 0U);
+         assert(vk_device_is_lost_no_report(&pvr_dev->vk));
+         CLEAR_LOSS();
+      }
+
+      /* An error in other in-flight work is reported by the next scan. */
+      g_rt_seq_spy.force_timeout = false;
+      g_rt_seq_spy.force_device_lost = true;
+      SCAN_NOT_DUE();
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                   VK_TIMEOUT, 0U);
+      pvr_dev->volcanic_poll_scan_ns = (uint64_t)os_time_get_nano() - 1000000U;
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                   VK_ERROR_DEVICE_LOST, 1U);
+      assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) != 0);
+      CLEAR_LOSS();
+
+      /* An error in the polled fence itself is reported right away. */
+      g_poll_fence_result = VK_ERROR_DEVICE_LOST;
+      SCAN_NOT_DUE();
+      assert(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U) ==
+             VK_ERROR_DEVICE_LOST);
+      poll_sync->type = orig_poll_type;
+#undef CLEAR_LOSS
+#undef SCAN_NOT_DUE
+#undef EXPECT_SCANS
+
+      pvr_dev->volcanic_unquiesced_loss = 1;
+      pvr_dev->ws->features.volcanic_direct_kmd_info = orig_direct_kmd;
+      rt_seq_clear_inflight_batches(pvr_q0);
+      p_vkDestroyFence(device, fences[0], NULL);
+      p_vkDestroyFence(device, fences[1], NULL);
+      close(g_rt_seq_spy.pending_pipe[0]);
+      close(g_rt_seq_spy.pending_pipe[1]);
+      pvr_dev->ws->ops = orig_ops;
+      p_vkDestroyCommandPool(device, cp, NULL);
+      p_vkDestroyImageView(device, view, NULL);
+      p_vkDestroyImage(device, img, NULL);
+      p_vkFreeMemory(device, mem, NULL);
+      p_vkDestroyDevice(device, NULL);
+      p_vkDestroyInstance(instance, NULL);
+      dlclose(vk_lib);
+      printf("PASS: fence_poll (status scan rate limit, immediate loss reporting)\n");
       return 0;
    }
 
@@ -25063,7 +25492,7 @@ run_rt_slot_seq_tracking_child(void)
 
 static void check_rt_slot_seq_tracking(void)
 {
-   const char *modes[] = { "main", "fence_err", "xqueue_fail", "busy_suppress", "overflow_retire", "elide_frag_sync" };
+   const char *modes[] = { "main", "fence_err", "xqueue_fail", "busy_suppress", "overflow_retire", "elide_frag_sync", "fence_poll" };
    for (unsigned i = 0U; i < ARRAY_SIZE(modes); i++) {
       pid_t child = fork();
       assert(child >= 0);

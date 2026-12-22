@@ -561,6 +561,7 @@ struct pco_volcanic_smp {
    bool dref;         /* W2[7]: compare depth before filtering */
    bool soo;          /* W2[15]: true for sample offset (texelFetchOffset / tg4Offset) */
    bool sno;          /* W2[28]: true for MSAA sample index appended to coord */
+   bool cache_bypass; /* W1[24]: read past the texture cache */
    struct pco_volcanic_reg img_base; /* SH (4..512 aligned conceptually) */
    struct pco_volcanic_reg smp_base; /* SH */
    struct pco_volcanic_reg coord;    /* TEMP/VI */
