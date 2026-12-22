@@ -24,6 +24,7 @@
 #ifndef PVR_SRV_JOB_COMPUTE_H
 #define PVR_SRV_JOB_COMPUTE_H
 
+#include <stdbool.h>
 #include <vulkan/vulkan.h>
 
 #include "pvr_macros.h"
@@ -32,6 +33,7 @@
 
 struct rogue_fwif_cmd_compute;
 struct pvr_device_info;
+struct pvr_srv_abi;
 struct vk_sync;
 
 struct pvr_srv_umq_slot {
@@ -60,12 +62,28 @@ struct pvr_srv_winsys_compute_ctx {
    bool umq_lost;
 };
 
+/* Firmware compute command layout. The kernel doesn't validate the command, so
+ * this must only return layouts known to match the DDK and core.
+ */
+enum pvr_volcanic_srv_cdm_layout {
+   PVR_VOLCANIC_SRV_CDM_LAYOUT_UNSUPPORTED = 0,
+   PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF4,
+   PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF4_V2,
+   PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF5_DDK25,
+   PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF5_DDK26,
+};
+
 #define to_pvr_srv_winsys_compute_ctx(ctx) \
    container_of(ctx, struct pvr_srv_winsys_compute_ctx, base)
 
 /*******************************************
    Function prototypes
  *******************************************/
+
+enum pvr_volcanic_srv_cdm_layout
+pvr_volcanic_srv_get_cdm_layout(const struct pvr_srv_abi *abi,
+                                const struct pvr_device_info *dev_info,
+                                bool ddk26_release_cdm_v2);
 
 VkResult pvr_srv_winsys_compute_ctx_create(
    struct pvr_winsys *ws,

@@ -337,6 +337,41 @@ if with_imagination_vk
     suite : ['imagination'],
   )
 
+  pvr_volcanic_srv_ddk25_abi_test = executable(
+    'pvr_volcanic_srv_ddk25_abi_test',
+    [
+      files('pvr_volcanic_srv_ddk25_abi_test.c'),
+      files('../vulkan/winsys/pvrsrvkm/pvr_srv_bridge.c'),
+      files('../vulkan/winsys/pvrsrvkm/pvr_srv_job_common.c'),
+      files('../vulkan/winsys/pvrsrvkm/pvr_srv_job_compute.c'),
+    ],
+    include_directories : [
+      include_directories('../vulkan'),
+      include_directories('../vulkan/winsys'),
+      include_directories('../vulkan/winsys/pvrsrvkm'),
+      pvr_includes,
+      inc_imagination,
+      inc_include,
+      inc_src,
+    ],
+    link_with : [libpowervr_common],
+    dependencies : [
+      dep_csbgen,
+      dep_libdrm,
+      dep_valgrind,
+      idep_mesautil,
+      idep_vulkan_runtime,
+    ],
+    c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
+    link_args : ['-Wl,--wrap=drmIoctl'],
+  )
+
+  test(
+    'pvr_volcanic_srv_ddk25_abi',
+    pvr_volcanic_srv_ddk25_abi_test,
+    suite : ['imagination'],
+  )
+
   pvr_volcanic_regression_corpus_test = executable(
     'pvr_volcanic_regression_corpus_test',
     [

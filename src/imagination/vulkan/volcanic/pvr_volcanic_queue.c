@@ -92,10 +92,14 @@ VkResult pvr_volcanic_compute_ctx_create(
 
    ctx->device = device;
 
+   /* The winsys also uses the upper half of the buffer. */
+   assert(volcanic_get_cdm_context_resume_buffer_size(dev_info) <=
+          PVR_WINSYS_VOLCANIC_CDM_CSWITCH_UPPER_OFFSET);
+
    result = pvr_bo_alloc(
       device,
       device->heaps.general_heap,
-      volcanic_get_cdm_context_resume_buffer_size(dev_info),
+      PVR_WINSYS_VOLCANIC_CDM_CSWITCH_BUFFER_SIZE,
       volcanic_get_cdm_context_resume_buffer_alignment(dev_info),
       PVR_BO_ALLOC_FLAG_CPU_MAPPED,
       &ctx->context_state_bo);
@@ -103,7 +107,7 @@ VkResult pvr_volcanic_compute_ctx_create(
       goto err_free_ctx;
    memset(ctx->context_state_bo->bo->map,
           0,
-          volcanic_get_cdm_context_resume_buffer_size(dev_info));
+          PVR_WINSYS_VOLCANIC_CDM_CSWITCH_BUFFER_SIZE);
 
    result = device->ws->ops->compute_ctx_create(device->ws,
                                                 &create_info,
@@ -2024,6 +2028,7 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
       &kmd_info,
       submit_info.fw_stream,
       sizeof(submit_info.fw_stream));
+   submit_info.volcanic_shared_bytes = PVR_DW_TO_BYTES(sub_cmd->num_shared_regs);
    submit_info.flags.prevent_all_overlap = sub_cmd->uses_barrier;
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {

@@ -347,6 +347,12 @@ struct pvr_winsys_transfer_submit_info {
    struct pvr_winsys_transfer_cmd cmds[PVR_TRANSFER_MAX_PREPARES_PER_SUBMIT];
 };
 
+/* Volcanic compute context switch buffer layout. The start of the buffer is
+ * passed to the winsys as the context state base in the firmware stream.
+ */
+#define PVR_WINSYS_VOLCANIC_CDM_CSWITCH_BUFFER_SIZE 0x1000U
+#define PVR_WINSYS_VOLCANIC_CDM_CSWITCH_UPPER_OFFSET 0x800U
+
 struct pvr_winsys_compute_submit_info {
    uint32_t frame_num;
    uint32_t job_num;
@@ -358,6 +364,9 @@ struct pvr_winsys_compute_submit_info {
     */
    uint8_t fw_stream[100];
    uint32_t fw_stream_len;
+
+   /* Volcanic only. Size of the largest shared register allocation. */
+   uint32_t volcanic_shared_bytes;
 
    struct pvr_winsys_compute_submit_flags {
       bool prevent_all_overlap : 1;

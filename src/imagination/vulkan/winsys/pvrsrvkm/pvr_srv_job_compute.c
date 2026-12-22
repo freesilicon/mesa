@@ -24,7 +24,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <sched.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -34,6 +33,7 @@
 
 #include "fw-api/pvr_rogue_fwif.h"
 #include "fw-api/pvr_rogue_fwif_rf.h"
+#include "fw-api/pvr_volcanic_fwif_cdm_ddk25.h"
 #include "pvr_device_info.h"
 #include "pvr_macros.h"
 #include "pvr_srv.h"
@@ -139,6 +139,39 @@ static bool pvr_volcanic_uses_umq(const struct pvr_device_info *dev_info)
    return cdm_csf >= 2U && cdm_csf <= 4U;
 }
 
+enum pvr_volcanic_srv_cdm_layout
+pvr_volcanic_srv_get_cdm_layout(const struct pvr_srv_abi *abi,
+                                const struct pvr_device_info *dev_info,
+                                bool ddk26_release_cdm_v2)
+{
+   const struct pvr_device_ident *ident = &dev_info->ident;
+   const bool ddk25_3 = abi->ddk_major == PVR_SRV_DDK25_VERSION_MAJ &&
+                        abi->ddk_minor == PVR_SRV_DDK25_VERSION_MIN &&
+                        abi->ddk_build == PVR_SRV_DDK25_VERSION_BUILD;
+   const bool ddk26_1 = abi->ddk_major == 26U && abi->ddk_minor == 1U;
+
+   if (ident->arch != PVR_DEVICE_ARCH_VOLCANIC || !(ddk25_3 || ddk26_1))
+      return PVR_VOLCANIC_SRV_CDM_LAYOUT_UNSUPPORTED;
+
+   if (pvr_volcanic_uses_umq(dev_info)) {
+      return ddk26_release_cdm_v2 ? PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF4_V2
+                                  : PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF4;
+   }
+
+   if (PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 0U) != 5U)
+      return PVR_VOLCANIC_SRV_CDM_LAYOUT_UNSUPPORTED;
+
+   if (ddk26_1)
+      return PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF5_DDK26;
+
+   if (ident->b == 71U && ident->v == 2U && ident->n == 2448U &&
+       ident->c == 1212U) {
+      return PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF5_DDK25;
+   }
+
+   return PVR_VOLCANIC_SRV_CDM_LAYOUT_UNSUPPORTED;
+}
+
 VkResult pvr_srv_winsys_compute_ctx_create(
    struct pvr_winsys *ws,
    const struct pvr_winsys_compute_ctx_create_info *create_info,
@@ -148,6 +181,24 @@ VkResult pvr_srv_winsys_compute_ctx_create(
    struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ws);
    struct pvr_srv_winsys_compute_ctx *srv_ctx;
    VkResult result;
+
+   if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       pvr_volcanic_srv_get_cdm_layout(srv_ws->abi,
+                                       dev_info,
+                                       srv_ws->ddk26_release_cdm_v2) ==
+          PVR_VOLCANIC_SRV_CDM_LAYOUT_UNSUPPORTED) {
+      return vk_errorf(NULL,
+                       VK_ERROR_INCOMPATIBLE_DRIVER,
+                       "No compute command layout for BVNC %u.%u.%u.%u with "
+                       "DDK %u.%u@%u",
+                       dev_info->ident.b,
+                       dev_info->ident.v,
+                       dev_info->ident.n,
+                       dev_info->ident.c,
+                       srv_ws->abi->ddk_major,
+                       srv_ws->abi->ddk_minor,
+                       srv_ws->abi->ddk_build);
+   }
 
    srv_ctx = vk_zalloc(ws->alloc,
                        sizeof(*srv_ctx),
@@ -168,6 +219,9 @@ VkResult pvr_srv_winsys_compute_ctx_create(
 
    if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       uint8_t volcanic_ctx_data[120] = { 0 };
+
+      pvr_srv_set_timeline_name(srv_ws, srv_ctx->timeline, "freepvr-cdm");
+
       if (create_info->static_state.volcanic.cdm_ctx_terminate_pds) {
          uint64_t tp0 = create_info->static_state.volcanic.cdm_ctx_terminate_pds;
          uint64_t tp1 = create_info->static_state.volcanic.cdm_ctx_terminate_pds1;
@@ -549,7 +603,12 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       (struct pvr_srv_winsys_compute_ctx *)to_pvr_srv_winsys_compute_ctx(ctx);
    const struct pvr_srv_winsys *srv_ws = to_pvr_srv_winsys(ctx->ws);
    const uint8_t *stream = submit_info->fw_stream;
+   const enum pvr_volcanic_srv_cdm_layout layout =
+      pvr_volcanic_srv_get_cdm_layout(srv_ws->abi,
+                                      dev_info,
+                                      srv_ws->ddk26_release_cdm_v2);
    struct pvr_volcanic_fwif_cmd_cdm cmd = { 0 };
+   struct pvr_volcanic_fwif_cmd_cdm_ddk25 ddk25_cmd;
    struct pvr_volcanic_csf4_fwif_cmd_cdm csf4_cmd = { 0 };
    struct pvr_volcanic_csf4_fwif_cmd_cdm_v2 csf4_cmd_v2 = { 0 };
    uint64_t border_color_table = 0;
@@ -566,10 +625,14 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
 
    STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cdm_regs) == 56);
    STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cmd_cdm) == 120);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_fwif_cmd_cdm_ddk25) == 120);
    STATIC_ASSERT(sizeof(struct pvr_volcanic_csf4_fwif_cdm_regs) == 72);
    STATIC_ASSERT(sizeof(struct pvr_volcanic_csf4_fwif_cmd_cdm) == 136);
    STATIC_ASSERT(sizeof(struct pvr_volcanic_csf4_fwif_cdm_regs_v2) == 80);
    STATIC_ASSERT(sizeof(struct pvr_volcanic_csf4_fwif_cmd_cdm_v2) == 144);
+
+   if (layout == PVR_VOLCANIC_SRV_CDM_LAYOUT_UNSUPPORTED)
+      return vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
 
    assert(submit_info->fw_stream_len >= 36U);
 
@@ -597,8 +660,13 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       off += sizeof(uint32_t);
    }
 
+   const uint64_t yuv_csc_va =
+      srv_ws->general_heap.base.static_data_carveout_addr.addr +
+      FWIF_GENERAL_HEAP_YUV_CSC_OFFSET_BYTES;
+
    struct pvr_srv_umq_slot *umq_slot = NULL;
-   if (pvr_volcanic_uses_umq(dev_info)) {
+   if (layout == PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF4 ||
+       layout == PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF4_V2) {
       if (srv_ctx->umq_lost)
          return vk_error(NULL, VK_ERROR_DEVICE_LOST);
 
@@ -622,15 +690,11 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       rr_init[1] = 0U;
       memset((uint8_t *)umq_slot->bo->map + 0x800, 0, 0x800U);
 
-      const uint64_t yuv_csc_va =
-         srv_ws->general_heap.base.static_data_carveout_addr.addr +
-         FWIF_GENERAL_HEAP_YUV_CSC_OFFSET_BYTES;
-
       const uint32_t csf4_flags =
          0x100U | (submit_info->flags.prevent_all_overlap ? BITFIELD_BIT(1) : 0U);
       const uint64_t ctx_state_va = cdm_context_state_base & ~UINT64_C(0x7f);
 
-      if (srv_ws->ddk26_release_cdm_v2) {
+      if (layout == PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF4_V2) {
          csf4_cmd_v2.frame_num = submit_info->frame_num;
          csf4_cmd_v2.regs.tpu_border_colour_table = border_color_table;
          csf4_cmd_v2.regs.tpu_yuv_csc_coeff = yuv_csc_va >> 2;
@@ -666,14 +730,40 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
          cmd_ptr = (const uint8_t *)&csf4_cmd;
          cmd_sz = sizeof(csf4_cmd);
       }
+   } else if (layout == PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF5_DDK25) {
+      const struct pvr_volcanic_cdm_ddk25_info info = {
+         .frame_num = submit_info->frame_num,
+         .border_colour_table = border_color_table,
+         .yuv_csc_coeff_addr = yuv_csc_va,
+         .ctrl_stream_addr = cdm_ctrl_stream_base,
+         .context_state_addr =
+            cdm_context_state_base
+               ? cdm_context_state_base +
+                    PVR_WINSYS_VOLCANIC_CDM_CSWITCH_UPPER_OFFSET
+               : 0ULL,
+         .snapshot_buffer_addr = cdm_context_state_base,
+         .shared_bytes = submit_info->volcanic_shared_bytes,
+         .prevent_all_overlap = submit_info->flags.prevent_all_overlap,
+      };
+
+      if (!pvr_volcanic_cdm_ddk25_build(&info, &ddk25_cmd))
+         return vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
+
+      cmd_ptr = (const uint8_t *)&ddk25_cmd;
+      cmd_sz = sizeof(ddk25_cmd);
    } else {
+      assert(layout == PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF5_DDK26);
+
       cmd.frame_num = submit_info->frame_num;
       cmd.regs.tpu_border_colour_table = border_color_table;
       cmd.regs.tpu_tag_cdm_ctrl = 0x2000000020ULL;
       cmd.regs.cdm_ctrl_stream_base = cdm_ctrl_stream_base;
       cmd.regs.cdm_context_state_base_addr = cdm_context_state_base;
       cmd.regs.cdm_cb_queue =
-         cdm_context_state_base ? (cdm_context_state_base + 0x800ULL) : 0ULL;
+         cdm_context_state_base
+            ? (cdm_context_state_base +
+               PVR_WINSYS_VOLCANIC_CDM_CSWITCH_UPPER_OFFSET)
+            : 0ULL;
       cmd.regs.cdm_resume_pds1 = cdm_resume_pds1;
       cmd.regs.cdm_item = cdm_item;
       cmd.flags = BITFIELD_BIT(4) |
@@ -705,7 +795,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
             result = vk_error(NULL, VK_ERROR_DEVICE_LOST);
             break;
          }
-         sched_yield();
+         pvr_srv_wait_kick_retry(srv_ws);
       }
    } while (result == VK_NOT_READY);
 
