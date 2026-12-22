@@ -18973,6 +18973,120 @@ int main(void)
       }
    }
 
+   /* Regression: clone_clip_cull_stores() and swap_clip_cull_load() run in
+    * pco_link_nir() before nir_lower_explicit_io(), when UBO/SSBO/BDA
+    * accesses are still nir_deref_type_cast -> nir_deref_type_array chains
+    * whose nir_deref_instr_get_variable() returns NULL. Also verify non-I/O
+    * array variables whose data.location collides with VARYING_SLOT_CLIP_DIST0
+    * are ignored and real gl_ClipDistance accesses still link cleanly.
+    */
+   {
+      nir_builder vs = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "vs_clip_cast_array_deref");
+      nir_builder fs = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "fs_clip_cast_array_deref");
+
+      nir_variable *clip_out = nir_variable_create(
+         vs.shader, nir_var_shader_out,
+         glsl_array_type(glsl_float_type(), 4, 0), "clip_out");
+      clip_out->data.location = VARYING_SLOT_CLIP_DIST0;
+      clip_out->data.compact = true;
+      nir_def *vid_f = nir_u2f32(&vs, nir_load_vertex_id(&vs));
+      for (unsigned i = 0; i < 4; i++) {
+         nir_deref_instr *d = nir_build_deref_array_imm(
+            &vs, nir_build_deref_var(&vs, clip_out), i);
+         nir_store_deref(&vs, d, nir_fadd_imm(&vs, vid_f, (float)i), 0x1);
+      }
+      vs.shader->info.clip_distance_array_size = 4;
+
+      /* SSBO cast -> array store_deref in VS (var == NULL). */
+      nir_def *ssbo_desc = nir_load_vulkan_descriptor(
+         &vs, 2, 32,
+         nir_vulkan_resource_index(&vs, 2, 32, nir_imm_int(&vs, 0),
+                                   .desc_set = 0, .binding = 0,
+                                   .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+         .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_deref_instr *ssbo_cast = nir_build_deref_cast(
+         &vs, ssbo_desc, nir_var_mem_ssbo,
+         glsl_array_type(glsl_float_type(), 4, 4), 4);
+      nir_deref_instr *ssbo_elem = nir_build_deref_array_imm(&vs, ssbo_cast, 1);
+      nir_store_deref(&vs, ssbo_elem, nir_imm_float(&vs, 2.0f), 0x1);
+
+      nir_variable *clip_in = nir_variable_create(
+         fs.shader, nir_var_shader_in,
+         glsl_array_type(glsl_float_type(), 4, 0), "clip_in");
+      clip_in->data.location = VARYING_SLOT_CLIP_DIST0;
+      clip_in->data.compact = true;
+      nir_def *sum = nir_imm_float(&fs, 0.0f);
+      for (unsigned i = 0; i < 4; i++) {
+         nir_deref_instr *d = nir_build_deref_array_imm(
+            &fs, nir_build_deref_var(&fs, clip_in), i);
+         sum = nir_fadd(&fs, sum, nir_load_deref(&fs, d));
+      }
+      fs.shader->info.clip_distance_array_size = 4;
+
+      /* UBO cast -> array load_deref in FS (var == NULL). */
+      nir_def *ubo_desc = nir_load_vulkan_descriptor(
+         &fs, 2, 32,
+         nir_vulkan_resource_index(&fs, 2, 32, nir_imm_int(&fs, 0),
+                                   .desc_set = 0, .binding = 1,
+                                   .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+         .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_deref_instr *ubo_cast = nir_build_deref_cast(
+         &fs, ubo_desc, nir_var_mem_ubo,
+         glsl_array_type(glsl_float_type(), 4, 4), 4);
+      nir_deref_instr *ubo_elem = nir_build_deref_array_imm(&fs, ubo_cast, 2);
+      sum = nir_fadd(&fs, sum, nir_load_deref(&fs, ubo_elem));
+
+      /* Non-I/O function_temp array must be ignored even if data.location
+       * happens to equal VARYING_SLOT_CLIP_DIST0.
+       */
+      nir_variable *tmp_arr = nir_local_variable_create(
+         nir_shader_get_entrypoint(fs.shader),
+         glsl_array_type(glsl_float_type(), 4, 0), "tmp_arr");
+      tmp_arr->data.location = VARYING_SLOT_CLIP_DIST0;
+      nir_deref_instr *tmp_elem = nir_build_deref_array_imm(
+         &fs, nir_build_deref_var(&fs, tmp_arr), 0);
+      nir_store_deref(&fs, tmp_elem, nir_imm_float(&fs, 3.0f), 0x1);
+      sum = nir_fadd(&fs, sum, nir_load_deref(&fs, tmp_elem));
+
+      nir_variable *col = nir_variable_create(
+         fs.shader, nir_var_shader_out, glsl_vec4_type(), "col");
+      col->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&fs, col, nir_vec4(&fs, sum, sum, sum, sum), 0xf);
+
+      nir_validate_shader(vs.shader, "clip_cast_array_deref pre-link vs");
+      nir_validate_shader(fs.shader, "clip_cast_array_deref pre-link fs");
+
+      pco_data vs_data = { 0 }, fs_data = { 0 };
+      pco_link_nir(volcanic_ctx, vs.shader, fs.shader, &vs_data, &fs_data);
+
+      nir_validate_shader(vs.shader, "clip_cast_array_deref linked vs");
+      nir_validate_shader(fs.shader, "clip_cast_array_deref linked fs");
+
+      /* Confirm gl_ClipDistance clone varying survived link in VS and FS. */
+      bool found_vs_clone = false, found_fs_clone = false;
+      nir_foreach_shader_out_variable (var, vs.shader) {
+         if (var->data.location >= VARYING_SLOT_VAR0 &&
+             var->data.location < VARYING_SLOT_MAX)
+            found_vs_clone = true;
+      }
+      nir_foreach_shader_in_variable (var, fs.shader) {
+         if (var->data.location >= VARYING_SLOT_VAR0 &&
+             var->data.location < VARYING_SLOT_MAX)
+            found_fs_clone = true;
+      }
+      test_check(found_vs_clone,
+                 "clip_cast_array_deref cloned gl_ClipDistance out in VS");
+      test_check(found_fs_clone,
+                 "clip_cast_array_deref cloned gl_ClipDistance in in FS");
+
+      ralloc_free(vs.shader);
+      ralloc_free(fs.shader);
+   }
+
    /* Volcanic MSAA sample-rate gl_FragCoord.xy: PCO_SR_X_S/Y_S map to hardware
     * POSITIONSAMPLE.{x,y} (SR 28/30) while PCO_SR_X_P/Y_P remain on PIX_{X,Y}
     * (SR 33/35), and PCO_OP_UBFE extracts fs_meta[26] via shift+mask (sh_c=2
@@ -19105,6 +19219,141 @@ int main(void)
                  "fs_is_single_sampled_meta UBFE shifts by 26 in src0");
       ralloc_free(b.shader);
       ralloc_free(mem_ctx);
+   }
+
+   /* Volcanic DXT-48-1536 (CSF5): FOP.FMAD F16X2.F16X2 -> F32 two-way dot2 */
+   {
+      /* 1. Exact encode/decode round-trip: i0.f32 = dot2(r16.x2, r8.x2) + r0.f32 */
+      const uint32_t spec_words[3] = { 0x24048729U, 0x00400908U, 0x80030400U };
+      struct pco_volcanic_fop dec;
+      unsigned dlen = 0;
+      test_check(pco_volcanic_decode_fop(spec_words, 3, &dec, &dlen) && dlen == 3,
+                 "decode FOP.FMAD dot2 spec vector");
+      test_check(dec.op == PCO_VOLCANIC_FOP_FMAD &&
+                 dec.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL && dec.dst0.index == 0 &&
+                 dec.src0.bank == PCO_VOLCANIC_BANK_TEMP && dec.src0.index == 16 &&
+                 dec.src1.bank == PCO_VOLCANIC_BANK_TEMP && dec.src1.index == 8 &&
+                 dec.src2.bank == PCO_VOLCANIC_BANK_TEMP && dec.src2.index == 0 &&
+                 dec.dst0_fmt == PCO_VOLCANIC_FOP_FMT_F32 &&
+                 dec.src0_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 &&
+                 dec.src1_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 &&
+                 dec.src2_fmt == PCO_VOLCANIC_FOP_FMT_F32,
+                 "FOP.FMAD dot2 decoded fields match spec");
+      uint32_t enc_words[4] = { 0 };
+      unsigned elen = pco_volcanic_encode_fop(&dec, enc_words);
+      test_check(elen == 3 &&
+                 enc_words[0] == spec_words[0] &&
+                 enc_words[1] == spec_words[1] &&
+                 enc_words[2] == spec_words[2],
+                 "FOP.FMAD dot2 re-encode matches 24048729 00400908 80030400");
+
+      /* 2. End-to-end NIR -> Volcanic binary folding tests */
+      enum dot2_case {
+         DOT2_LO_THEN_HI,
+         DOT2_HI_THEN_LO_EXACT,
+         DOT2_LO_THEN_HI_EXACT,
+         DOT2_FADD_FMUL,
+         DOT2_DISABLED_ENV,
+         DOT2_CXTP_GATED,
+      };
+      struct pvr_device_info cxtp_info;
+      struct pvr_device_runtime_info cxtp_rt = runtime_info;
+      test_check(pvr_device_info_init(&cxtp_info, PVR_BVNC_PACK(70, 3, 2448, 1042)) == 0,
+                 "pvr_device_info_init(cxtp dot2 gate) == 0");
+      pco_ctx *cxtp_ctx = pco_ctx_create(&cxtp_info, &cxtp_rt, NULL);
+      test_check(cxtp_ctx != NULL, "pco_ctx_create(cxtp dot2 gate)");
+
+      for (unsigned tc = 0; tc <= DOT2_CXTP_GATED; tc++) {
+         if (tc == DOT2_DISABLED_ENV)
+            assert(setenv("PVR_VOLCANIC_FMAD_DOT2", "0", 1) == 0);
+         else
+            assert(unsetenv("PVR_VOLCANIC_FMAD_DOT2") == 0);
+
+         pco_ctx *tctx = (tc == DOT2_CXTP_GATED) ? cxtp_ctx : volcanic_ctx;
+         void *mem_ctx = ralloc_context(NULL);
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                         pco_ctx_nir_options(tctx),
+                                                         "volcanic_fmad_dot2");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+         nir_def *lane = nir_load_local_invocation_index(&b);
+         nir_def *off = nir_ishl_imm(&b, lane, 2);
+         nir_def *in0 = nir_load_global_2x32(&b, 1, 32,
+            nir_vec2(&b, off, nir_imm_int(&b, 0)), .align_mul = 4);
+         nir_def *in1 = nir_load_global_2x32(&b, 1, 32,
+            nir_vec2(&b, off, nir_imm_int(&b, 1)), .align_mul = 4);
+         nir_def *acc = nir_load_global_2x32(&b, 1, 32,
+            nir_vec2(&b, off, nir_imm_int(&b, 2)), .align_mul = 4);
+         nir_def *a_lo = nir_f2f32(&b, nir_u2u16(&b, in0));
+         nir_def *a_hi = nir_f2f32(&b, nir_u2u16(&b, nir_ushr_imm(&b, in0, 16)));
+         nir_def *b_lo = nir_f2f32(&b, nir_u2u16(&b, in1));
+         nir_def *b_hi = nir_f2f32(&b, nir_u2u16(&b, nir_ushr_imm(&b, in1, 16)));
+         nir_def *res;
+         if (tc == DOT2_FADD_FMUL) {
+            nir_def *p0 = nir_fmul(&b, a_lo, b_lo);
+            nir_def *p1 = nir_fmul(&b, a_hi, b_hi);
+            res = nir_fadd(&b, p0, p1);
+         } else if (tc == DOT2_HI_THEN_LO_EXACT) {
+            b.fp_math_ctrl = nir_fp_exact;
+            nir_def *t = nir_ffma(&b, a_hi, b_hi, acc);
+            res = nir_ffma(&b, a_lo, b_lo, t);
+            b.fp_math_ctrl = nir_fp_fast_math;
+         } else if (tc == DOT2_LO_THEN_HI_EXACT) {
+            b.fp_math_ctrl = nir_fp_exact;
+            nir_def *t = nir_ffma(&b, a_lo, b_lo, acc);
+            res = nir_ffma(&b, a_hi, b_hi, t);
+            b.fp_math_ctrl = nir_fp_fast_math;
+         } else {
+            nir_def *t = nir_ffma(&b, a_lo, b_lo, acc);
+            res = nir_ffma(&b, a_hi, b_hi, t);
+         }
+         nir_store_global_2x32(&b, res, nir_vec2(&b, off, nir_imm_int(&b, 3)),
+                               .write_mask = 1, .align_mul = 4);
+
+         pco_data d = { 0 };
+         pco_shader *sh = compile_compute_end_to_end(tctx, b.shader, &d, mem_ctx);
+         test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                    "volcanic_fmad_dot2 compile OK");
+
+         const uint32_t *words = pco_shader_binary_data(sh);
+         unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
+         unsigned dot2_cnt = 0, fmad_cnt = 0;
+         bool dot2_sc0 = false;
+         for (unsigned i = 0, len; i < count; i += len) {
+            len = pco_volcanic_packet_len(words + i, count - i);
+            test_check(len && i + len <= count, "volcanic_fmad_dot2 packet len");
+            struct pco_volcanic_fop fop;
+            if (pco_volcanic_decode_fop(words + i, len, &fop, NULL) &&
+                fop.op == PCO_VOLCANIC_FOP_FMAD) {
+               fmad_cnt++;
+               if (fop.dst0_fmt == PCO_VOLCANIC_FOP_FMT_F32 &&
+                   fop.src0_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 &&
+                   fop.src1_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 &&
+                   fop.src2_fmt == PCO_VOLCANIC_FOP_FMT_F32) {
+                  dot2_cnt++;
+                  if (fop.src2.bank == PCO_VOLCANIC_BANK_SC && fop.src2.index == 0)
+                     dot2_sc0 = true;
+               }
+            }
+         }
+         bool expect_fold = (tc == DOT2_LO_THEN_HI ||
+                             tc == DOT2_HI_THEN_LO_EXACT ||
+                             tc == DOT2_FADD_FMUL);
+         if (expect_fold) {
+            test_check(dot2_cnt == 1 && fmad_cnt == 1,
+                       "volcanic_fmad_dot2 folds to single FOP.FMAD dot2");
+            if (tc == DOT2_FADD_FMUL)
+               test_check(dot2_sc0, "volcanic_fmad_dot2 fadd(fmul,fmul) uses sc0");
+         } else {
+            test_check(dot2_cnt == 0 && fmad_cnt >= 1,
+                       "volcanic_fmad_dot2 respects exact/env/device gates");
+         }
+         ralloc_free(b.shader);
+         ralloc_free(mem_ctx);
+      }
+      assert(unsetenv("PVR_VOLCANIC_FMAD_DOT2") == 0);
+      ralloc_free(cxtp_ctx);
    }
 
    ralloc_free(volcanic_ctx);

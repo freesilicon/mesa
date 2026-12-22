@@ -676,6 +676,12 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
    /* See if the modifiers can be propagated. */
    unsigned to_src_index = to - to_instr->src;
    if (pco_ref_has_mods_set(*from)) {
+      /* On FOP.FMAD with F16X2 sources, src0_neg negates only .lo while
+       * src0_abs applies to both lanes; never fold F32 modifiers into them.
+       */
+      if (to_instr->op == PCO_OP_FMAD && to_src_index < 2U &&
+          ((pco_instr_get_f16_srcs(to_instr) >> (2U * to_src_index)) & 3U) == 3U)
+         return false;
       if (from->oneminus && !pco_instr_src_has_oneminus(to_instr, to_src_index))
          return false;
       if (from->clamp && !pco_instr_src_has_clamp(to_instr, to_src_index))
