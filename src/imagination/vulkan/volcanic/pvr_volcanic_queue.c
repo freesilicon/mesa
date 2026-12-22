@@ -33,6 +33,7 @@
 #include "pvr_volcanic_diag_telemetry.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
+#include "util/libsync.h"
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "util/os_time.h"
@@ -5851,20 +5852,6 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
    return pvr_volcanic_execute_transfer_sub_cmd(device, queue, sub_cmd, accepted_out);
 }
 
-uint64_t pvr_volcanic_next_timestamp_ns(struct pvr_device *device)
-{
-   uint64_t now = (uint64_t)os_time_get_nano();
-   if (now == 0ULL)
-      now = 1ULL;
-
-   for (;;) {
-      uint64_t prev = p_atomic_read(&device->volcanic.last_timestamp_ns);
-      uint64_t next = MAX2(now, prev + 1ULL);
-      if (p_atomic_cmpxchg(&device->volcanic.last_timestamp_ns, prev, next) == prev)
-         return next;
-   }
-}
-
 static VkResult pvr_volcanic_wait_prior_gpu_for_query(struct pvr_device *device,
                                                       struct pvr_queue *queue)
 {
@@ -5950,11 +5937,129 @@ static VkResult pvr_volcanic_copy_query_results_to_buffer(
    return result != VK_SUCCESS ? result : unmap_res;
 }
 
+/* Write a timestamp once all prior work on the queue has completed.
+ *
+ * Neither kernel interface has a known way to attach a timestamp write to a
+ * job. The Services timer query keeps device-wide state and applies to the next
+ * kick from any process, so it cannot back queries. The value is instead the
+ * time at which the kernel signaled the fence covering the prior work, in
+ * CLOCK_MONOTONIC nanoseconds. Every stage uses that point, because an
+ * implementation may latch a timestamp at any later stage than requested.
+ *
+ * A fence time is only meaningful if the GPU was the last to do work for this
+ * submission. kick_floor_ns is then a host time preceding that kick. It is zero
+ * if the host was last, in which case the prior GPU work may have finished long
+ * ago and the timestamp cannot precede the current time.
+ */
+static VkResult pvr_volcanic_write_timestamp(struct pvr_device *device,
+                                             struct pvr_queue *queue,
+                                             struct pvr_query_pool *pool,
+                                             uint32_t query,
+                                             uint64_t kick_floor_ns)
+{
+   VkResult result = pvr_volcanic_queue_ensure_wait_sync(device, queue);
+   if (result != VK_SUCCESS)
+      return result;
+
+   int sync_fd = -1;
+   if (queue->volcanic_wait_sync &&
+       vk_sync_export_sync_file(&device->vk,
+                                queue->volcanic_wait_sync,
+                                &sync_fd) != VK_SUCCESS) {
+      sync_fd = -1;
+      result = pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   /* Polling also makes the kernel signal the fence from its completion
+    * interrupt, rather than when something next looks at it.
+    */
+   const int ready = sync_fd >= 0 ? pvr_sync_fd_poll_ready(sync_fd) : 1;
+   if (ready < 0)
+      goto err_fence;
+
+   if (queue->volcanic_ts_order_fd >= 0 &&
+       pvr_sync_fd_poll_ready(queue->volcanic_ts_order_fd) != 0) {
+      uint64_t prior_ns;
+      (void)pvr_sync_fd_get_signal_time(queue->volcanic_ts_order_fd, &prior_ns);
+      queue->volcanic_ts_floor_ns = MAX2(queue->volcanic_ts_floor_ns, prior_ns);
+      close(queue->volcanic_ts_order_fd);
+      queue->volcanic_ts_order_fd = -1;
+   }
+
+   uint64_t now_ns = (uint64_t)os_time_get_nano();
+
+   if (sync_fd >= 0 && (ready == 0 || queue->volcanic_ts_order_fd >= 0)) {
+      const uint64_t floor_ns =
+         MAX2(queue->volcanic_ts_floor_ns,
+              kick_floor_ns != 0ULL ? kick_floor_ns : now_ns);
+      const int next_fd = os_dupfd_cloexec(sync_fd);
+      const int order_fd = queue->volcanic_ts_order_fd >= 0
+                              ? os_dupfd_cloexec(queue->volcanic_ts_order_fd)
+                              : -1;
+
+      if (pvr_query_pool_defer_volcanic_ts(
+             device, pool, query, sync_fd, order_fd, floor_ns)) {
+         queue->volcanic_ts_floor_ns = floor_ns;
+         if (next_fd >= 0) {
+            if (sync_accumulate("pvr-ts",
+                                &queue->volcanic_ts_order_fd,
+                                next_fd) != 0) {
+               close(queue->volcanic_ts_order_fd);
+               queue->volcanic_ts_order_fd = os_dupfd_cloexec(next_fd);
+            }
+            close(next_fd);
+         }
+         return VK_SUCCESS;
+      }
+
+      if (next_fd >= 0)
+         close(next_fd);
+      if (order_fd >= 0)
+         close(order_fd);
+      result = pvr_volcanic_wait_prior_gpu_for_query(device, queue);
+      if (result != VK_SUCCESS) {
+         close(sync_fd);
+         return result;
+      }
+      now_ns = (uint64_t)os_time_get_nano();
+   }
+
+   uint64_t value_ns = 0ULL;
+   if (sync_fd >= 0) {
+      if (pvr_sync_fd_get_signal_time(sync_fd, &value_ns) < 0)
+         goto err_fence;
+      close(sync_fd);
+   }
+   /* Work kicked by this submission cannot have completed before it, so an
+    * older time comes from a fence that lost its own, such as a merged one.
+    */
+   if (kick_floor_ns == 0ULL || value_ns < kick_floor_ns)
+      value_ns = now_ns;
+   value_ns = MAX2(value_ns, queue->volcanic_ts_floor_ns);
+   queue->volcanic_ts_floor_ns = value_ns;
+
+   pvr_query_pool_clear_volcanic_ts(pool, query, 1U);
+   volatile uint64_t *ts_out = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
+   volatile uint32_t *avail_out =
+      pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+   ts_out[query] = value_ns;
+   __sync_synchronize();
+   avail_out[query] = 1U;
+   return VK_SUCCESS;
+
+err_fence:
+   close(sync_fd);
+   pvr_volcanic_mark_unquiesced_loss(device);
+   return vk_device_set_lost(&device->vk, "query timestamp fence error");
+}
+
 static VkResult pvr_volcanic_execute_query_ops(
    struct pvr_device *device,
    struct pvr_queue *queue,
    const struct util_dynarray *ops_arr,
-   bool wait_top_of_pipe,
+   uint64_t *kick_floor_ns,
    struct pvr_volcanic_xfb_query_state *xfb_query,
    bool *accepted_out)
 {
@@ -6056,50 +6161,13 @@ static VkResult pvr_volcanic_execute_query_ops(
          if (!pool || op->first_query >= pool->query_count ||
              !pool->result_buffer || !pool->availability_buffer)
             continue;
-         uint64_t ts = op->timestamp_ns ? op->timestamp_ns
-                                      : pvr_volcanic_next_timestamp_ns(device);
-         if ((queue->volcanic_wait_sync ||
-              __atomic_load_n(&queue->volcanic_wait_sync_seq, __ATOMIC_ACQUIRE) <
-                 __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_ACQUIRE)) &&
-             (wait_top_of_pipe ||
-              op->stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)) {
-            VkResult flush_res =
-               pvr_volcanic_queue_ensure_wait_sync(device, queue);
-            if (flush_res != VK_SUCCESS)
-               return flush_res;
-            int sync_fd = -1;
-            VkResult exp_res = vk_sync_export_sync_file(
-               &device->vk, queue->volcanic_wait_sync, &sync_fd);
-            if (exp_res != VK_SUCCESS) {
-               VkResult wait_res =
-                  pvr_volcanic_wait_prior_gpu_for_query(device, queue);
-               if (wait_res != VK_SUCCESS)
-                  return wait_res;
-            } else if (sync_fd >= 0) {
-               const int poll_ret = pvr_sync_fd_poll_ready(sync_fd);
-               if (poll_ret == 0) {
-                  pvr_query_pool_defer_volcanic_ts(
-                     device, pool, op->first_query, sync_fd, ts);
-                  if (accepted_out)
-                     *accepted_out = true;
-                  break;
-               }
-               close(sync_fd);
-               if (poll_ret < 0) {
-                  pvr_volcanic_mark_unquiesced_loss(device);
-                  return vk_device_set_lost(&device->vk,
-                                            "query timestamp fence error");
-               }
-            }
-         }
-         pvr_query_pool_clear_volcanic_ts(pool, op->first_query, 1U);
-         volatile uint64_t *ts_out =
-            pvr_bo_suballoc_get_map_addr(pool->result_buffer);
-         volatile uint32_t *avail_out =
-            pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
-         ts_out[op->first_query] = ts;
-         __sync_synchronize();
-         avail_out[op->first_query] = 1U;
+         VkResult ts_res = pvr_volcanic_write_timestamp(device,
+                                                        queue,
+                                                        pool,
+                                                        op->first_query,
+                                                        *kick_floor_ns);
+         if (ts_res != VK_SUCCESS)
+            return ts_res;
          if (accepted_out)
             *accepted_out = true;
          break;
@@ -6167,6 +6235,7 @@ static VkResult pvr_volcanic_execute_query_ops(
             pvr_volcanic_copy_query_results_to_buffer(device, queue, op, accepted_out);
          if (copy_res != VK_SUCCESS)
             return copy_res;
+         *kick_floor_ns = 0ULL;
          if (accepted_out)
             *accepted_out = true;
          break;
@@ -6530,6 +6599,9 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    }
    VkResult result = VK_SUCCESS;
    bool submit_mtx_locked = false;
+   const uint64_t submit_start_ns = (uint64_t)os_time_get_nano();
+   /* See pvr_volcanic_write_timestamp(). */
+   uint64_t kick_floor_ns = 0ULL;
    struct pvr_diag_op_token diag_tok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_SUBMIT);
 
    if (unlikely(queue->kick_prof))
@@ -6645,6 +6717,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   any_gpu_kick_submitted = true;
                   any_compute_kicked = true;
                   last_kick_was_gfx = false;
+                  kick_floor_ns = submit_start_ns;
                   PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_COMP);
                   /* CDM copies need the same external completion guarantee as
                    * PBE stores. Defer draining across split segments and wait
@@ -6661,7 +6734,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   result = pvr_volcanic_execute_query_ops(device,
                                                           queue,
                                                           &sub_cmd->query_ops,
-                                                          true,
+                                                          &kick_floor_ns,
                                                           &xfb_query,
                                                           &any_work_accepted);
                   if (result != VK_SUCCESS)
@@ -6689,6 +6762,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                goto out;
             }
             any_work_accepted = true;
+            kick_floor_ns = 0ULL;
          } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_TRANSFER) {
             result = pvr_volcanic_submit_transfer_sub_cmd(device,
                                                           queue,
@@ -6698,6 +6772,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                goto out;
             PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_XFER);
             last_kick_was_gfx = false;
+            kick_floor_ns = 0ULL;
             ext_wait_pending = false;
             imp_wait_pending = false;
             pvr_volcanic_imp_sync_reset(&imp_sync);
@@ -6705,7 +6780,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             result = pvr_volcanic_execute_query_ops(device,
                                                     queue,
                                                     &sub_cmd->query_ops,
-                                                    false,
+                                                    &kick_floor_ns,
                                                     &xfb_query,
                                                     &any_work_accepted);
             if (result != VK_SUCCESS)
@@ -6718,7 +6793,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   device,
                   queue,
                   &sub_cmd->pre_timestamp_ops,
-                  false,
+                  &kick_floor_ns,
                   NULL,
                   &any_work_accepted);
                if (result != VK_SUCCESS)
@@ -6743,6 +6818,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                      &last_kick_was_gfx);
                   if (result != VK_SUCCESS)
                      goto out;
+                  kick_floor_ns = submit_start_ns;
                   PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_GFX);
                } else {
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
@@ -6753,6 +6829,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                         PVR_DIAG_SPEC_REJ_ADD(spec_rej);
                   }
 #endif
+                  bool indirect_accepted = false;
                   result = pvr_volcanic_submit_indirect(queue,
                                                         cmd_buffer,
                                                         sub_cmd,
@@ -6763,7 +6840,11 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                         &ext_wait_pending,
                                                         &imp_wait_pending,
                                                         &imp_sync,
-                                                        &any_work_accepted);
+                                                        &indirect_accepted);
+                  if (indirect_accepted) {
+                     any_work_accepted = true;
+                     kick_floor_ns = submit_start_ns;
+                  }
                   if (result != VK_SUCCESS)
                      goto out;
                   any_indirect_kicked = true;
@@ -6799,6 +6880,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   any_work_accepted = true;
                   any_gpu_kick_submitted = true;
                   last_kick_was_gfx = true;
+                  kick_floor_ns = submit_start_ns;
                   last_gfx_seq =
                      __atomic_load_n(&queue->volcanic_submit_seq,
                                      __ATOMIC_RELAXED);
@@ -6820,7 +6902,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                result = pvr_volcanic_execute_query_ops(device,
                                                        queue,
                                                        &sub_cmd->query_ops,
-                                                       true,
+                                                       &kick_floor_ns,
                                                        &xfb_query,
                                                        &any_work_accepted);
                if (result != VK_SUCCESS)
@@ -6831,7 +6913,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   device,
                   queue,
                   &sub_cmd->post_timestamp_ops,
-                  true,
+                  &kick_floor_ns,
                   NULL,
                   &any_work_accepted);
                if (result != VK_SUCCESS)
@@ -7106,7 +7188,7 @@ static VkResult pvr_volcanic_queue_init(
    const enum pvr_winsys_ctx_priority ws_priority =
       pvr_volcanic_winsys_priority(global_priority);
 
-   *queue = (struct pvr_queue){ 0 };
+   *queue = (struct pvr_queue){ .volcanic_ts_order_fd = -1 };
    list_inithead(&queue->volcanic_inflight_bo_batches);
    list_inithead(&queue->volcanic_tess_ovf_guards);
    simple_mtx_init(&queue->volcanic_inflight_mtx, mtx_plain);
@@ -7177,6 +7259,10 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
    __atomic_fetch_add(&pvr_volcanic_queue_lifecycle_gen, 1ULL, __ATOMIC_RELEASE);
    __atomic_fetch_add(&pvr_volcanic_retire_gen, 1ULL, __ATOMIC_RELEASE);
    (void)pvr_volcanic_queue_resolve_tess_guards(queue, true);
+   if (queue->volcanic_ts_order_fd >= 0) {
+      close(queue->volcanic_ts_order_fd);
+      queue->volcanic_ts_order_fd = -1;
+   }
    pvr_kick_prof_destroy(queue->kick_prof);
    queue->kick_prof = NULL;
    pvr_volcanic_busy_ckpt_invalidate_owner(queue, UINT64_MAX);

@@ -69,6 +69,11 @@ struct pvr_queue {
    simple_mtx_t volcanic_tess_ovf_guard_mtx;
    simple_mtx_t volcanic_tess_submit_mtx;
    int32_t volcanic_tess_ovf_guard_count;
+   /* Order of timestamps written on this queue: a lower bound for the next
+    * one, and the merged fences of those still pending, or -1.
+    */
+   uint64_t volcanic_ts_floor_ns;
+   int volcanic_ts_order_fd;
    VkResult (*volcanic_resolve_tess_guards)(struct pvr_queue *queue, bool wait);
    /* NULL unless the opt-in kick profiler is enabled. */
    struct pvr_kick_prof *kick_prof;

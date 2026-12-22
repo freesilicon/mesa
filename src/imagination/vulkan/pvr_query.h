@@ -21,6 +21,16 @@
 
 struct pvr_device;
 
+/* A timestamp whose GPU work has not completed. The value is read from the
+ * completion fence in pvr_query_pool::volcanic_pending_fds once it signals.
+ */
+struct pvr_volcanic_pending_ts {
+   /* Earliest time this timestamp may report. */
+   uint64_t floor_ns;
+   /* Fences of earlier timestamps on the same queue, or -1. */
+   int order_fd;
+};
+
 struct pvr_query_pool {
    struct vk_object_base base;
 
@@ -42,7 +52,7 @@ struct pvr_query_pool {
    mtx_t volcanic_ts_mtx;
    bool volcanic_ts_mtx_init;
    int *volcanic_pending_fds;
-   uint64_t *volcanic_pending_ts;
+   struct pvr_volcanic_pending_ts *volcanic_pending_ts;
    uint32_t volcanic_gpu_copy_pending;
 };
 
@@ -105,11 +115,12 @@ void pvr_query_pool_write_xfb_result(struct pvr_query_pool *pool,
                                      uint64_t prims_written,
                                      uint64_t prims_needed);
 
-void pvr_query_pool_defer_volcanic_ts(struct pvr_device *device,
+bool pvr_query_pool_defer_volcanic_ts(struct pvr_device *device,
                                       struct pvr_query_pool *pool,
                                       uint32_t query_idx,
                                       int sync_fd,
-                                      uint64_t ts_ns);
+                                      int order_fd,
+                                      uint64_t floor_ns);
 
 bool pvr_query_pool_defer_volcanic_occlusion(struct pvr_device *device,
                                              struct pvr_query_pool *pool,

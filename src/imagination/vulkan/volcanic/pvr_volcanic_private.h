@@ -776,7 +776,6 @@ struct pvr_volcanic_query_op {
    VkDeviceSize dst_offset;
    VkDeviceSize stride;
    VkQueryResultFlags flags;
-   uint64_t timestamp_ns;
    bool gpu_copy_pending;
 };
 
@@ -1856,7 +1855,6 @@ VkResult pvr_volcanic_emit_gpu_fill_buffer(
    uint64_t dst_va,
    uint64_t fill_size,
    uint32_t data);
-uint64_t pvr_volcanic_next_timestamp_ns(struct pvr_device *device);
 
 bool pvr_volcanic_gpu_transfer_enabled(const struct pvr_device *device);
 VkResult pvr_volcanic_run_internal_compute(struct pvr_device *device,
