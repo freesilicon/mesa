@@ -25841,6 +25841,7 @@ struct tess_ovf_cdm_spy {
    struct vk_sync *render_geom_waits[4];
    struct vk_sync *render_frag_waits[4];
    struct vk_sync *render_geom_signals[4];
+   uint32_t render_compute_calls[4];
    bool track_new_syncs;
 } g_tess_ovf_cdm_spy;
 
@@ -25967,6 +25968,8 @@ spy_tess_ovf_cdm_render_submit(const struct pvr_winsys_render_ctx *ctx,
          submit_info->fragment.wait;
       g_tess_ovf_cdm_spy.render_geom_signals[g_tess_ovf_cdm_spy.render_calls] =
          signal_sync_geom;
+      g_tess_ovf_cdm_spy.render_compute_calls[g_tess_ovf_cdm_spy.render_calls] =
+         g_tess_ovf_cdm_spy.compute_calls;
    }
    g_tess_ovf_cdm_spy.render_calls++;
    return g_tess_ovf_cdm_spy.orig_ops->render_submit(ctx, submit_info, dev_info,
@@ -27975,6 +27978,70 @@ run_tess_prefix_order_child(const char *bvnc)
       assert(g_tess_ovf_cdm_spy.render_calls == 2U);
       ovf_dc->overflow = 0U;
       memset(&ovf_pdescs[0], 0, sizeof(ovf_pdescs[0]));
+
+      /* Case A2b: a following pass that clears its attachments and has no
+       * geometry dependency still cannot pass the replay. cb_g0 redraws the
+       * image the overflowed pass drew. cb_dep follows a fragment-only
+       * barrier, recorded while no sub-command is open.
+       */
+      VkCommandBuffer cb_dep = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1U,
+      }, &cb_dep) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb_dep, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      p_vkCmdPipelineBarrier(cb_dep, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0U,
+                             1U, &(VkMemoryBarrier){
+                                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                             }, 0U, NULL, 0U, NULL);
+      p_vkCmdBeginRenderPass(cb_dep, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp, .framebuffer = fb,
+         .renderArea = { { 0, 0 }, { 64U, 24U } },
+         .clearValueCount = 1U, .pClearValues = &clear,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cb_dep, VK_PIPELINE_BIND_POINT_GRAPHICS, p_g0);
+      p_vkCmdDraw(cb_dep, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRenderPass(cb_dep);
+      assert(p_vkEndCommandBuffer(cb_dep) == VK_SUCCESS);
+
+      for (unsigned dep_i = 0U; dep_i < 8U; dep_i++) {
+         const bool same_submit = dep_i & 1U;
+         const bool overflow = dep_i & 2U;
+         VkCommandBuffer pair[2] = { cb_ovf, dep_i & 4U ? cb_dep : cb_g0 };
+         ovf_dc->overflow = overflow;
+         if (overflow) {
+            ovf_pdescs[0] = (struct pvr_volcanic_tess_patch_desc){
+               .vtx_count = 4U, .idx_count = 6U,
+            };
+         }
+         g_tess_ovf_cdm_spy.compute_calls = 0U;
+         g_tess_ovf_cdm_spy.render_calls = 0U;
+         for (unsigned s = 0U; s < (same_submit ? 1U : 2U); s++) {
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = same_submit ? 2U : 1U,
+               .pCommandBuffers = &pair[s],
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+         }
+         /* The replay adds one CDM kick and one render ahead of the last pass. */
+         const uint32_t renders = overflow ? 3U : 2U;
+         assert(g_tess_ovf_cdm_spy.render_calls == renders);
+         assert(g_tess_ovf_cdm_spy.render_compute_calls[0] == 1U);
+         assert(g_tess_ovf_cdm_spy.render_compute_calls[1] == (overflow ? 2U : 1U));
+         assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(g_tess_ovf_cdm_spy.render_calls == renders);
+         ovf_dc->overflow = 0U;
+         memset(&ovf_pdescs[0], 0, sizeof(ovf_pdescs[0]));
+      }
+      p_vkFreeCommandBuffers(device, cp, 1U, &cb_dep);
 
       /* Case A3..A8: newly unlocked spec_hw_ind modes (both ovf=0 & ovf=1). */
       for (unsigned mode_i = 0U; mode_i < 6U; mode_i++) {
