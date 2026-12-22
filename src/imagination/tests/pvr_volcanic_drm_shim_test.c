@@ -22170,6 +22170,436 @@ static void check_gs_subcmd_batching(void)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+/* Follow a background object to its USC program and check the fetch rate. */
+static void check_bgnd_reload(struct pvr_device *dev,
+                              struct pvr_volcanic_cmd_buffer *cmd,
+                              const uint64_t pds[static 3],
+                              unsigned samples, unsigned loads)
+{
+   const bool ms = samples > 1;
+   const pvr_dev_addr_t blob_addr = PVR_DEV_ADDR(
+      dev->heaps.pds_heap->base_addr.addr + (uint32_t)(pds[0] & 0xfffffff0U));
+   const uint32_t *blob = uploaded_words(cmd, blob_addr, 9);
+   const uint64_t doutu = blob[0] | (uint64_t)blob[1] << 32;
+   const bool csf4 = PVR_GET_FEATURE_VALUE(&dev->pdevice->dev_info,
+                                           cdm_control_stream_format, 5U) < 5U;
+   const unsigned rate = (doutu >> (csf4 ? 33 : 31)) & 3;
+   assert(rate == (ms ? VOLCANIC_PDSINST_DOUTU_SAMPLE_RATE_FULL
+                      : VOLCANIC_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE));
+
+   const uint32_t *usc = NULL;
+   unsigned dwords = 0;
+   const uint64_t base = dev->heaps.usc_heap->base_addr.addr;
+   for (unsigned i = 0; i < dev->volcanic.bgnd_load_cache_count; i++) {
+      const struct pvr_volcanic_bgnd_load_cache_entry *e =
+         &dev->volcanic.bgnd_load_cache[i];
+      if (memcmp(e->pds_blob, blob, sizeof(e->pds_blob)) == 0) {
+         assert(!usc && e->samples == samples && e->dev_addr.addr > base);
+         usc = e->usc_words;
+         dwords = e->usc_dwords;
+      }
+   }
+   for (unsigned i = 0; i < dev->volcanic.bgnd_mrt_cache_count; i++) {
+      const struct pvr_volcanic_bgnd_mrt_cache_entry *e =
+         &dev->volcanic.bgnd_mrt_cache[i];
+      if (memcmp(e->pds_blob, blob, sizeof(e->pds_blob)) == 0) {
+         assert(!usc && e->dev_addr.addr > base);
+         usc = e->usc_words;
+         dwords = e->usc_dwords;
+      }
+   }
+   assert(usc && pco_volcanic_validate_binary(usc, dwords, NULL));
+
+   /* CSF4 holds the TEMP pair count at [41:35]. */
+   const unsigned temps = loads == 1 ? 6 : 20;
+   if (csf4)
+      assert(((doutu >> 35) & 0x7f) == temps * samples / 2);
+
+   bool imm = false, lookup = false, coords = false;
+   unsigned fetches = 0, writes = 0;
+   for (unsigned pos = 0, len; pos < dwords; pos += len) {
+      const uint32_t *w = usc + pos;
+      len = pco_volcanic_packet_len(w, dwords - pos);
+      assert(len && pos + len <= dwords);
+      struct pco_volcanic_ctrl ctrl;
+      struct pco_volcanic_int alu;
+      struct pco_volcanic_smp smp;
+      switch (pco_volcanic_classify_w0(w[0])) {
+      case PCO_VOLCANIC_FAM_CTRL:
+         assert(pco_volcanic_decode_ctrl(w, len, &ctrl, NULL));
+         if (ctrl.op == PCO_VOLCANIC_CTRL_LIMM && ctrl.dst == 3)
+            imm = ctrl.imm == 1U << 16;
+         break;
+      case PCO_VOLCANIC_FAM_INT:
+         assert(pco_volcanic_decode_int(w, len, &alu, NULL));
+         if (alu.src0.bank == PCO_VOLCANIC_BANK_SR &&
+             alu.src0.index == PCO_VOLCANIC_SR_TASK_OFFSET) {
+            assert(imm && !coords && alu.res_fmt == PCO_VOLCANIC_INT_ALU_MUL);
+            assert(alu.src2.bank == PCO_VOLCANIC_BANK_SLOT && alu.src2.index == 3);
+            assert(alu.dst0.bank == PCO_VOLCANIC_BANK_TEMP && alu.dst0.index == 2);
+            lookup = true;
+         } else {
+            assert(alu.dst0.bank != PCO_VOLCANIC_BANK_TEMP || alu.dst0.index != 2);
+         }
+         break;
+      case PCO_VOLCANIC_FAM_SMP:
+         assert(pco_volcanic_decode_smp(w, len, &smp, NULL));
+         assert(smp.sno == ms && lookup == ms && !smp.soo && smp.dmn == 1);
+         assert(smp.coord.bank == PCO_VOLCANIC_BANK_TEMP && smp.coord.index == 0);
+         assert(smp.dst.index == 0 || smp.dst.index > 2);
+         coords = true;
+         fetches++;
+         break;
+      case PCO_VOLCANIC_FAM_PSB_WR:
+         writes++;
+         break;
+      default:
+         break;
+      }
+   }
+   assert(fetches == loads && writes);
+}
+
+static struct {
+   unsigned count;
+   struct pvr_volcanic_kmd_frag_stream_info frag, pr;
+} g_zls_spy;
+
+/* Record the direct kicks and signal their syncs without running them. */
+static VkResult
+spy_zls_render_submit(const struct pvr_winsys_render_ctx *ctx,
+                      const struct pvr_winsys_render_submit_info *submit_info,
+                      UNUSED const struct pvr_device_info *dev_info,
+                      struct vk_sync *signal_sync_geom,
+                      struct vk_sync *signal_sync_frag)
+{
+   assert(submit_info->fragment.volcanic_info && submit_info->fragment_pr.volcanic_info);
+   g_zls_spy.count++;
+   g_zls_spy.frag = *submit_info->fragment.volcanic_info;
+   g_zls_spy.pr = *submit_info->fragment_pr.volcanic_info;
+   struct vk_sync *syncs[] = { signal_sync_geom, signal_sync_frag };
+   for (unsigned i = 0; i < ARRAY_SIZE(syncs); i++) {
+      if (!syncs[i])
+         continue;
+      VkResult res = ctx->ws->ops->null_job_submit(ctx->ws, NULL, 0,
+         &(struct vk_sync_signal){
+            .sync = syncs[i], .stage_mask = ~(VkPipelineStageFlags2)0,
+         });
+      if (res != VK_SUCCESS)
+         return res;
+   }
+   return VK_SUCCESS;
+}
+
+/* The kick after a partial render must find the depth it has spilled. */
+static void check_msaa_spill_depth(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                   VkDevice device, VkCommandBuffer cb)
+{
+   LOAD_DEV(vkGetDeviceQueue);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkFreeMemory);
+
+   struct pvr_device *dev = pvr_device_from_handle(device);
+   const struct pvr_winsys_ops *orig_ops = dev->ws->ops;
+   struct pvr_winsys_ops spy_ops = *orig_ops;
+   spy_ops.render_submit = spy_zls_render_submit;
+   dev->ws->ops = &spy_ops;
+   const bool direct = dev->ws->features.volcanic_direct_kmd_info;
+   dev->ws->features.volcanic_direct_kmd_info = true;
+   VkQueue queue;
+   p_vkGetDeviceQueue(device, 0, 0, &queue);
+
+   static const VkFormat ds_formats[] = {
+      VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT,
+   };
+   static const uint32_t zformats[] = {
+      VOLCANIC_CR_ZLS_FORMAT_D24S8, VOLCANIC_CR_ZLS_FORMAT_U16, VOLCANIC_CR_ZLS_FORMAT_F32Z,
+   };
+   for (unsigned n = 0; n < 3 * ARRAY_SIZE(ds_formats); n++) {
+      const unsigned samples = 1U << (n % 3), f = n / 3;
+      const bool stencil = ds_formats[f] == VK_FORMAT_D24_UNORM_S8_UINT;
+      const VkFormat formats[] = { VK_FORMAT_R8G8B8A8_UNORM, ds_formats[f] };
+      VkImage img[2];
+      VkDeviceMemory mem[2];
+      VkImageView view[2];
+      for (unsigned i = 0; i < 2; i++) {
+         create_test_img_view(p_vkGetDeviceProcAddr, device, 64, 64, 1, samples,
+                              formats[i], VK_IMAGE_TILING_OPTIMAL,
+                              i ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                              i ? VK_IMAGE_ASPECT_DEPTH_BIT |
+                                  (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)
+                                : VK_IMAGE_ASPECT_COLOR_BIT,
+                              0, &img[i], &mem[i], &view[i]);
+      }
+      const VkRenderingAttachmentInfo color = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view[0],
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo ds = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view[1],
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .clearValue.depthStencil.depth = 1.0f,
+      };
+      assert(p_vkResetCommandBuffer(cb, 0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { 64, 64 } },
+         .layerCount = 1,
+         .colorAttachmentCount = 1, .pColorAttachments = &color,
+         .pDepthAttachment = &ds, .pStencilAttachment = stencil ? &ds : NULL,
+      });
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      g_zls_spy.count = 0;
+      assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1, .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+      assert(g_zls_spy.count == 1);
+
+      const struct pvr_volcanic_kmd_frag_stream_info *frag = &g_zls_spy.frag;
+      const struct pvr_volcanic_kmd_frag_stream_info *pr = &g_zls_spy.pr;
+      const uint64_t addr = pvr_image_from_handle(img[1])->dev_addr.addr;
+      assert(pr->isp_zlsctl && pr->isp_zload_store_base.addr == addr &&
+             pr->isp_stencil_load_store_base.addr == (stencil ? addr : 0));
+      /* DONT_CARE stays free of depth traffic unless memory overflows. */
+      const uint32_t ctl[] = { frag->isp_zlsctl, pr->isp_zlsctl };
+      const struct VOLCANIC_CR_ISP_ZLSCTL zls = pvr_csb_unpack(&ctl[0], CR_ISP_ZLSCTL);
+      const struct VOLCANIC_CR_ISP_ZLSCTL spill = pvr_csb_unpack(&ctl[1], CR_ISP_ZLSCTL);
+      assert(!zls.zloaden && !zls.zstoreen && !zls.sloaden && !zls.sstoreen);
+      assert(spill.zformat == zformats[f] && spill.zstoreen);
+      if (samples > 1) {
+         assert(zls.zformat == spill.zformat && frag->isp_bgobjdepth == pr->isp_bgobjdepth);
+         assert(frag->isp_zload_store_base.addr == addr &&
+                frag->isp_stencil_load_store_base.addr ==
+                   pr->isp_stencil_load_store_base.addr);
+         assert(frag->zls_stride == pr->zls_stride && frag->sls_stride == pr->sls_stride);
+         assert(!memcmp(frag->zls_words, pr->zls_words, sizeof(pr->zls_words)));
+      } else {
+         assert(!frag->isp_zlsctl && !frag->isp_zload_store_base.addr &&
+                !frag->isp_stencil_load_store_base.addr);
+      }
+      for (unsigned i = 0; i < 2; i++) {
+         p_vkDestroyImageView(device, view[i], NULL);
+         p_vkDestroyImage(device, img[i], NULL);
+         p_vkFreeMemory(device, mem[i], NULL);
+      }
+   }
+   dev->ws->features.volcanic_direct_kmd_info = direct;
+   dev->ws->ops = orig_ops;
+}
+
+static int run_msaa_spm_reload_child(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      dlsym(vk_lib, "vkGetInstanceProcAddr");
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkGetPhysicalDeviceProperties);
+   LOAD_INST(vkGetPhysicalDeviceImageFormatProperties);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 1;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, &pdev) == VK_SUCCESS);
+   VkPhysicalDeviceProperties props;
+   p_vkGetPhysicalDeviceProperties(pdev, &props);
+   const float qprio = 1.0f;
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &(VkPhysicalDeviceVulkan13Features){
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+         .dynamicRendering = VK_TRUE,
+      },
+      .queueCreateInfoCount = 1,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueCount = 1, .pQueuePriorities = &qprio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+
+   VkCommandPool pool = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+   }, NULL, &pool) == VK_SUCCESS);
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool, .commandBufferCount = 1,
+   }, &cb) == VK_SUCCESS);
+
+   /* One RT per packing path, on-chip MRT, then MRT with tile buffers. */
+   static const struct {
+      unsigned count;
+      VkFormat formats[4];
+   } cases[] = {
+      { 1, { VK_FORMAT_R8G8B8A8_UNORM } },
+      { 1, { VK_FORMAT_R16G16B16A16_SFLOAT } },
+      { 1, { VK_FORMAT_R8G8_SINT } },
+      { 1, { VK_FORMAT_R32G32B32A32_SFLOAT } },
+      { 2, { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT } },
+      { 4, { VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+             VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT } },
+   };
+   static const VkAttachmentLoadOp ops[] = {
+      VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      VK_ATTACHMENT_LOAD_OP_LOAD,
+   };
+   struct pvr_device *dev = pvr_device_from_handle(device);
+   struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+   const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   unsigned checked_ms = 0;
+
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
+      for (unsigned samples = 1; samples <= 8; samples *= 2) {
+         if (!(props.limits.framebufferColorSampleCounts & samples))
+            continue;
+         VkImage img[4];
+         VkDeviceMemory mem[4];
+         VkImageView view[4];
+         bool supported = true;
+         for (unsigned i = 0; i < cases[c].count; i++) {
+            VkImageFormatProperties fmt;
+            supported &= p_vkGetPhysicalDeviceImageFormatProperties(
+                            pdev, cases[c].formats[i], VK_IMAGE_TYPE_2D,
+                            VK_IMAGE_TILING_OPTIMAL, usage, 0, &fmt) == VK_SUCCESS &&
+                         (fmt.sampleCounts & samples);
+         }
+         if (!supported)
+            continue;
+         for (unsigned i = 0; i < cases[c].count; i++) {
+            create_test_img_view(p_vkGetDeviceProcAddr, device, 64, 64, 1, samples,
+                                 cases[c].formats[i], VK_IMAGE_TILING_OPTIMAL, usage,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                 &img[i], &mem[i], &view[i]);
+         }
+         for (unsigned o = 0; o < ARRAY_SIZE(ops); o++) {
+            const bool load = ops[o] == VK_ATTACHMENT_LOAD_OP_LOAD;
+            VkRenderingAttachmentInfo atts[4];
+            for (unsigned i = 0; i < cases[c].count; i++) {
+               atts[i] = (VkRenderingAttachmentInfo){
+                  .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                  .imageView = view[i],
+                  .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  .loadOp = ops[o],
+                  .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+               };
+            }
+            assert(p_vkResetCommandBuffer(cb, 0) == VK_SUCCESS);
+            assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+               .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            }) == VK_SUCCESS);
+            p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+               .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+               .renderArea = { { 0, 0 }, { 64, 64 } },
+               .layerCount = 1,
+               .colorAttachmentCount = cases[c].count,
+               .pColorAttachments = atts,
+            });
+            assert(cmd->status == VK_SUCCESS);
+            const struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+            assert(sub && sub->samples == samples);
+
+            /* The reload must exist, and must not repeat the clear. */
+            assert(sub->pds_pr_bgnd[0]);
+            assert(load || memcmp(sub->pds_pr_bgnd, sub->pds_bgnd,
+                                  sizeof(sub->pds_bgnd)));
+            check_bgnd_reload(dev, cmd, sub->pds_pr_bgnd, samples, cases[c].count);
+            if (load) {
+               check_bgnd_reload(dev, cmd, sub->pds_bgnd, samples, cases[c].count);
+               const uint64_t *tex = (const uint64_t *)uploaded_words(
+                  cmd, sub->bgnd_tex_state_addr, 8 * (1 + cases[c].count));
+               for (unsigned i = 0; i < cases[c].count; i++) {
+                  const struct VOLCANIC_TEXSTATE_IMAGE_WORD2 w2 =
+                     pvr_csb_unpack(&tex[4 * (1 + i) + 2], TEXSTATE_IMAGE_WORD2);
+                  assert(1U << w2.smpcnt == samples);
+               }
+            }
+            checked_ms += samples > 1;
+            p_vkCmdEndRendering(cb);
+            assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         }
+         for (unsigned i = 0; i < cases[c].count; i++) {
+            p_vkDestroyImageView(device, view[i], NULL);
+            p_vkDestroyImage(device, img[i], NULL);
+            p_vkFreeMemory(device, mem[i], NULL);
+         }
+      }
+   }
+   assert(checked_ms);
+   check_msaa_spill_depth(p_vkGetDeviceProcAddr, device, cb);
+
+   p_vkDestroyCommandPool(device, pool, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   printf("PASS: multisampled SPM reload fetches each sample (%u cases)\n", checked_ms);
+   return 0;
+}
+
+static void check_msaa_spm_reload(const char *bvnc)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
+      assert(setenv("PVR_TEST_MSAA_SPM_RELOAD_CHILD", "1", 1) == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static int run_bgnd_cache_and_bo_batch_child(void)
 {
    assert(setenv("PVR_SHIM_DEVICE_BVNC", "70.3.2448.1042", 1) == 0);
@@ -32235,6 +32665,8 @@ int main(void)
       return run_imported_bo_sync_file_child();
    if (getenv("PVR_TEST_BGND_CACHE_BO_BATCH_CHILD"))
       return run_bgnd_cache_and_bo_batch_child();
+   if (getenv("PVR_TEST_MSAA_SPM_RELOAD_CHILD"))
+      return run_msaa_spm_reload_child();
    if (getenv("PVR_TEST_RT_SLOT_SEQ_CHILD"))
       return run_rt_slot_seq_tracking_child();
    if (getenv("PVR_TEST_EOT_CACHE_DCE_CHILD"))
@@ -32311,6 +32743,8 @@ int main(void)
    check_gs_subcmd_batching();
    check_imported_bo_sync_file_skips_ext_drain();
    check_bgnd_cache_and_bo_batch();
+   check_msaa_spm_reload("70.3.2448.1042");
+   check_msaa_spm_reload("71.2.2448.1212");
    check_rt_slot_seq_tracking();
    check_dynamic_render_ds_barrier_and_dont_care_split();
    check_eot_cache_and_coalesced_dce_upload();

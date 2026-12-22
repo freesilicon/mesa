@@ -7483,6 +7483,19 @@ static bool emit_layer_imm(uint32_t *out, uint32_t cap, uint32_t *n, uint32_t va
    return len == 2U && pvr_volcanic_usc_append(out, cap, n, w, len);
 }
 
+/* SMP reads the 2DMS sample index from the lookup word that follows the
+ * coordinates. The program must run at the full sample rate.
+ */
+static bool emit_sample_lookup(uint32_t *out, uint32_t cap, uint32_t *n,
+                               struct pco_volcanic_reg dst)
+{
+   return emit_layer_imm(out, cap, n, 1U << ROGUE_SMP_LOOKUP_MS_NUM_START) &&
+          emit_layer_op(out, cap, n, PCO_VOLCANIC_INT_ALU_MUL, dst,
+                        pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_TASK_OFFSET),
+                        pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                        pco_vreg(PCO_VOLCANIC_BANK_SLOT, 3));
+}
+
 static bool eot_layer_shr16(uint32_t *out, uint32_t *n, struct pco_volcanic_reg r)
 {
    uint32_t w[4];
@@ -8221,11 +8234,18 @@ pvr_volcanic_build_bgnd_load_usc(unsigned bytes,
                                  enum pvr_pbe_accum_format accum_fmt,
                                  unsigned accum_bytes,
                                  bool raw,
+                                 uint32_t samples,
                                  uint32_t out[static 32])
 {
    uint32_t n = 0U;
    uint32_t w[4];
    unsigned len;
+
+   if (samples > 1U) {
+      ASSERTED const bool ok =
+         emit_sample_lookup(out, 32U, &n, pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2U));
+      assert(ok);
+   }
 
    /* Pack screen-space pixel coordinates (sr27=x, sr29=y) into r0 (sf=W0). */
    out[n++] = 0x4301e1e0U;
@@ -8246,6 +8266,7 @@ pvr_volcanic_build_bgnd_load_usc(unsigned bytes,
       .chan = raw ? outputs - 1 : 3,
       .sb_mode = 3U,
       .fcnorm = !raw,
+      .sno = samples > 1U,
       .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
       .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
@@ -8532,6 +8553,7 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
                                 unsigned tb_sh_start,
                                 uint32_t preserve_pouts,
                                 unsigned tile_clear_samples,
+                                unsigned load_samples,
                                 uint32_t *out,
                                 unsigned out_cap)
 {
@@ -8722,12 +8744,18 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
          }
 
          if (!coord_packed) {
+            if (load_samples > 1U &&
+                !emit_sample_lookup(out, out_cap, &n,
+                                    pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2U)))
+               return 0U;
             /* Pack screen-space pixel coordinates (sr27=x, sr29=y) into r0 (sf=W0). */
             if (!pvr_volcanic_usc_append(out, out_cap, &n, coord_pack, 2U))
                return 0U;
             coord_packed = true;
          }
 
+         /* The Z coordinate and the sample lookup word share r2. */
+         assert(!rt->volume || load_samples <= 1U);
          if (rt->volume) {
             /* The unnormalized nearest fetch needs a third coordinate in
              * r2. Unlike PBE, SMP doesn't add the render target ID for us.
@@ -8768,6 +8796,7 @@ pvr_volcanic_build_bgnd_mrt_usc(const struct pvr_volcanic_bgnd_mrt_rt *rts,
             .chan = rt->load_raw ? rt->load_outputs - 1U : 3U,
             .sb_mode = 3U,
             .fcnorm = !rt->load_raw,
+            .sno = load_samples > 1U,
             .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
             .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
             .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
@@ -8865,12 +8894,17 @@ pvr_volcanic_pack_bgnd_pds_blob(const struct pvr_device_info *dev_info,
                                 const struct pvr_winsys_heap *usc_heap,
                                 pvr_dev_addr_t usc_addr,
                                 uint32_t temps,
+                                uint32_t samples,
                                 uint32_t blob_out[9])
 {
+   const bool sample_rate = samples > 1U;
+   /* TEMPs are allocated per pixel, not per sample-rate invocation. */
+   if (sample_rate)
+      temps *= samples;
    const pvr_dev_addr_t bgnd_exec_off =
       PVR_DEV_ADDR(usc_addr.addr - usc_heap->base_addr.addr);
    struct pvr_volcanic_compute_pds_prog bgnd_pds = { 0 };
-   pvr_volcanic_emit_fragment_pds(dev_info, bgnd_exec_off, temps, false,
+   pvr_volcanic_emit_fragment_pds(dev_info, bgnd_exec_off, temps, sample_rate,
                                   &bgnd_pds);
    memset(blob_out, 0, 9U * sizeof(uint32_t));
    blob_out[0] = bgnd_pds.data[0];
@@ -8885,6 +8919,7 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                   enum pvr_pbe_accum_format accum_fmt,
                                   unsigned accum_bytes,
                                   bool raw,
+                                  uint32_t samples,
                                   uint32_t usc_words_out[static 32],
                                   uint32_t *usc_dwords_out,
                                   uint32_t pds_blob_out[9])
@@ -8902,7 +8937,8 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
             &device->volcanic.bgnd_load_cache[i];
          if (e->valid && e->bytes == bytes &&
              e->accum_fmt == (uint32_t)accum_fmt &&
-             e->accum_bytes == accum_bytes && e->raw == raw) {
+             e->accum_bytes == accum_bytes && e->raw == raw &&
+             e->samples == samples) {
             *usc_dwords_out = e->usc_dwords;
             memcpy(usc_words_out, e->usc_words,
                    e->usc_dwords * sizeof(uint32_t));
@@ -8913,7 +8949,7 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    }
 
    const uint32_t dwords = pvr_volcanic_build_bgnd_load_usc(
-      bytes, accum_fmt, accum_bytes, raw, usc_words_out);
+      bytes, accum_fmt, accum_bytes, raw, samples, usc_words_out);
    *usc_dwords_out = dwords;
 
    if (usc_heap && dwords > 0U && dwords <= 32U) {
@@ -8930,7 +8966,7 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 
          uint32_t blob[9];
          pvr_volcanic_pack_bgnd_pds_blob(&device->pdevice->dev_info, usc_heap,
-                                         bo->dev_addr, 6U, blob);
+                                         bo->dev_addr, 6U, samples, blob);
 
          simple_mtx_lock(&device->volcanic.bgnd_load_cache_mtx);
          const uint32_t count =
@@ -8941,7 +8977,8 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                &device->volcanic.bgnd_load_cache[i];
             if (e->valid && e->bytes == bytes &&
                 e->accum_fmt == (uint32_t)accum_fmt &&
-                e->accum_bytes == accum_bytes && e->raw == raw) {
+                e->accum_bytes == accum_bytes && e->raw == raw &&
+                e->samples == samples) {
                memcpy(pds_blob_out, e->pds_blob, sizeof(e->pds_blob));
                simple_mtx_unlock(&device->volcanic.bgnd_load_cache_mtx);
                pvr_bo_suballoc_free(bo);
@@ -8955,6 +8992,7 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
             e->accum_fmt = (uint32_t)accum_fmt;
             e->accum_bytes = accum_bytes;
             e->raw = raw;
+            e->samples = samples;
             e->bo = bo;
             e->dev_addr = bo->dev_addr;
             e->usc_dwords = dwords;
@@ -8979,7 +9017,7 @@ pvr_volcanic_get_cached_bgnd_load(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       return false;
 
    pvr_volcanic_pack_bgnd_pds_blob(&device->pdevice->dev_info, usc_heap,
-                                   bgnd_usc_addr, 6U, pds_blob_out);
+                                   bgnd_usc_addr, 6U, samples, pds_blob_out);
    return true;
 }
 
@@ -8990,6 +9028,7 @@ pvr_volcanic_get_cached_bgnd_mrt(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                  unsigned lod_sh_reg,
                                  unsigned tb_sh_start,
                                  uint32_t bgnd_temps,
+                                 uint32_t samples,
                                  uint32_t *usc_words_out,
                                  unsigned usc_cap,
                                  uint32_t *usc_dwords_out,
@@ -9018,7 +9057,7 @@ pvr_volcanic_get_cached_bgnd_mrt(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       key_words[0] = rt_count;
       key_words[1] = lod_sh_reg;
       key_words[2] = tb_sh_start;
-      key_words[3] = bgnd_temps;
+      key_words[3] = bgnd_temps | (samples << 16);
       for (unsigned r = 0U; r < rt_count; r++) {
          const struct pvr_volcanic_bgnd_mrt_rt *rt = &rts[r];
          key_words[4U + r * 3U + 0U] =
@@ -9061,7 +9100,7 @@ pvr_volcanic_get_cached_bgnd_mrt(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    }
 
    const uint32_t dwords = pvr_volcanic_build_bgnd_mrt_usc(
-      rts, rt_count, lod_sh_reg, tb_sh_start, 0, 0, usc_words_out, usc_cap);
+      rts, rt_count, lod_sh_reg, tb_sh_start, 0, 0, samples, usc_words_out, usc_cap);
    *usc_dwords_out = dwords;
    if (dwords == 0U) {
       *oom_out = true;
@@ -9086,7 +9125,7 @@ pvr_volcanic_get_cached_bgnd_mrt(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 
          uint32_t blob[9];
          pvr_volcanic_pack_bgnd_pds_blob(&device->pdevice->dev_info, usc_heap,
-                                         bo->dev_addr, bgnd_temps, blob);
+                                         bo->dev_addr, bgnd_temps, samples, blob);
 
          simple_mtx_lock(&device->volcanic.bgnd_mrt_cache_mtx);
          const uint32_t count =
@@ -9137,7 +9176,7 @@ pvr_volcanic_get_cached_bgnd_mrt(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       return false;
 
    pvr_volcanic_pack_bgnd_pds_blob(&device->pdevice->dev_info, usc_heap,
-                                   bgnd_usc_addr, bgnd_temps, pds_blob_out);
+                                   bgnd_usc_addr, bgnd_temps, samples, pds_blob_out);
    return true;
 }
 
@@ -9488,6 +9527,7 @@ pvr_volcanic_emit_bgnd_load_object(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                                      accum_fmt,
                                                      accum_bytes,
                                                      raw,
+                                                     sub_cmd->samples,
                                                      usc_words_out,
                                                      usc_dwords_out,
                                                      bgnd_blob)) {
@@ -9637,6 +9677,7 @@ pvr_volcanic_emit_bgnd_load_object(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                                  lod_sh_reg,
                                                  tb_sh_start,
                                                  bgnd_temps,
+                                                 load_count > 0U ? sub_cmd->samples : 1U,
                                                  usc_words_out,
                                                  ARRAY_SIZE(local_usc_words),
                                                  usc_dwords_out,
@@ -9952,7 +9993,8 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
 
    /* Build a real SPM partial-render reload background object for all stored
     * color attachments so resumed/final 3D passes after a PR reload flushed
-    * 32x32 tiles instead of re-running CLEAR or zero.
+    * 32x32 tiles instead of re-running CLEAR or zero. Multisampled reloads
+    * run at sample rate and restore each stored sample individually.
     */
    const uint32_t pr_load_mask = sub_cmd->color_store_mask & active_view_mask;
    if (pr_load_mask != 0U) {
@@ -9960,7 +10002,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
           active_load_mask == pr_load_mask && mrt.num_tile_buffers == 0U) {
          memcpy(sub_cmd->pds_pr_bgnd, sub_cmd->pds_bgnd,
                 sizeof(sub_cmd->pds_pr_bgnd));
-      } else if (sub_cmd->samples == VK_SAMPLE_COUNT_1_BIT) {
+      } else {
          pvr_volcanic_emit_bgnd_load_object(cmd_buffer, sub_cmd, &mrt,
                                             0U, pr_load_mask,
                                             true, sub_cmd->pds_pr_bgnd);
@@ -17545,7 +17587,7 @@ static void clear_view(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       if (sub_cmd->hw_color_clear_active && preserve != 0U)
          sub_cmd->needs_bgnd_color_clear = true;
       fs_usc_dw = pvr_volcanic_build_bgnd_mrt_usc(rts, count, 0, 0, preserve,
-                                                   tb_count ? sub_cmd->samples : 0,
+                                                   tb_count ? sub_cmd->samples : 0, 0,
                                                    fs_usc, ARRAY_SIZE(fs_usc));
       if (!fs_usc_dw) {
          cmd_buffer->status = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);

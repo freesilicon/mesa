@@ -4157,6 +4157,26 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          has_s ? sub_cmd->zls_ds_addr : PVR_DEV_ADDR_INVALID;
       pr_frag_info.zls_stride = has_z ? sub_cmd->zls_array_pitch : 0U;
       pr_frag_info.sls_stride = has_s ? sub_cmd->zls_array_pitch : 0U;
+      /* A multisampled kick which resumes after a partial render reads the
+       * spilled depth and stencil through its own ZLS state, even if the pass
+       * itself neither loads nor stores them. Describe the spill, but leave
+       * the traffic disabled for passes which don't overflow.
+       */
+      if (sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT) {
+         frag_info = pr_frag_info;
+         frag_info.isp_zlsctl = sub_cmd->isp_zlsctl;
+         if (!sub_cmd->isp_zlsctl) {
+            uint32_t ctl = (uint32_t)sub_cmd->pr_isp_zlsctl;
+            struct VOLCANIC_CR_ISP_ZLSCTL idle =
+               pvr_csb_unpack(&ctl, CR_ISP_ZLSCTL);
+            idle.zloaden = idle.zstoreen = false;
+            idle.sloaden = idle.sstoreen = false;
+            pvr_csb_pack (&ctl, CR_ISP_ZLSCTL, packed) {
+               packed = idle;
+            }
+            frag_info.isp_zlsctl = ctl;
+         }
+      }
       pr_frag_ptr = &pr_frag_info;
    }
 
