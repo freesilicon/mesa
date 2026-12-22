@@ -4,12 +4,23 @@
  *
  * Host unit tests for FreePVRStats diagnostic telemetry wait-reason
  * attribution, nested scope restoration, sub-cmd counters, counter reset,
- * and backward-compatible schema v1 JSON formatting.
+ * and backward-compatible schema v1 JSON formatting, and for the per-kick GPU
+ * profiler (interval math, bounds and fd ownership).
  */
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+/* Answer SYNC_IOC_FILE_INFO for ordinary fds standing in for sync_files. */
+static int fake_sync_file_info(int fd, unsigned long request, void *arg);
+#define ioctl(_fd, _request, _arg) fake_sync_file_info(_fd, _request, _arg)
 
 #include "../vulkan/volcanic/pvr_volcanic_diag_telemetry.c"
 
@@ -20,6 +31,233 @@
          abort(); \
       } \
    } while (0)
+
+#define MS 1000000ULL
+
+struct fake_fence {
+   int status; /* 1 signaled, 0 pending, negative error */
+   uint64_t time_ns;
+};
+
+static struct fake_fence g_fences[2048];
+static int g_null_fd = -1;
+
+static int
+fake_sync_file_info(int fd, unsigned long request, void *arg)
+{
+   struct pvr_sync_file_info_uapi *info = arg;
+   CHECK(request == PVR_SYNC_IOC_FILE_INFO);
+   CHECK(fd >= 0 && fd < (int)ARRAY_SIZE(g_fences));
+   CHECK(info->num_fences >= 1U);
+   struct pvr_kick_fence_info_uapi *out = (void *)(uintptr_t)info->sync_fence_info;
+   out[0].status = g_fences[fd].status;
+   out[0].timestamp_ns = g_fences[fd].time_ns;
+   info->num_fences = 1U;
+   info->status = g_fences[fd].status;
+   return 0;
+}
+
+static int
+fake_fence_fd(int status, uint64_t time_ns)
+{
+   const int fd = dup(g_null_fd);
+   CHECK(fd >= 0 && fd < (int)ARRAY_SIZE(g_fences));
+   g_fences[fd] = (struct fake_fence){ .status = status, .time_ns = time_ns };
+   return fd;
+}
+
+static int
+count_open_fds(void)
+{
+   int n = 0;
+   DIR *dir = opendir("/proc/self/fd");
+   CHECK(dir != NULL);
+   while (readdir(dir))
+      n++;
+   closedir(dir);
+   return n;
+}
+
+static int
+track(struct pvr_kick_prof *prof, enum pvr_kick_kind kind, uint32_t deps,
+      uint32_t job, uint64_t submit_ns, int status, uint64_t end_ns)
+{
+   const struct pvr_kick_info info = {
+      .submit_ns = submit_ns, .job_num = job, .draws = 7U, .dispatches = 3U,
+      .width = 1920U, .height = 1080U, .samples = 1U, .kind = kind,
+      .deps = deps, .flags = PVR_KICK_FLAG_BARRIER | PVR_KICK_FLAG_EXTERNAL,
+   };
+   const int fd = fake_fence_fd(status, end_ns);
+   pvr_kick_prof_track(prof, &info, fd);
+   return fd;
+}
+
+static void
+test_kick_prof_disabled(void)
+{
+   unsetenv("FREEPVR_KICK_PROFILE");
+   CHECK(pvr_kick_prof_create() == NULL);
+   setenv("FREEPVR_KICK_PROFILE", "0", 1);
+   CHECK(pvr_kick_prof_create() == NULL);
+   pvr_kick_prof_destroy(NULL);
+}
+
+static void
+test_kick_prof_histogram(void)
+{
+   uint32_t prev = 0U;
+   for (uint64_t us = 1U; us <= UINT32_MAX; us += us / 37U + 1U) {
+      const uint32_t bucket = pvr_kick_hist_bucket(us * 1000U);
+      CHECK(bucket >= prev && bucket < PVR_KICK_HIST_BUCKETS);
+      prev = bucket;
+      const double err =
+         (double)pvr_kick_hist_value_ns(bucket) / (us * 1000.0) - 1.0;
+      CHECK(us < PVR_KICK_HIST_SUB || (err > -0.035 && err < 0.035));
+   }
+   CHECK(pvr_kick_hist_bucket(UINT64_MAX) == PVR_KICK_HIST_BUCKETS - 1U);
+}
+
+static void
+test_kick_prof_intervals(void)
+{
+   const uint32_t gfx = PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(FRAG);
+   const int fds_before = count_open_fds();
+   setenv("FREEPVR_KICK_PROFILE", "1", 1);
+   struct pvr_kick_prof *prof = pvr_kick_prof_create();
+   CHECK(prof != NULL);
+   pvr_kick_prof_begin_submit(prof);
+
+   /* All submitted together: each kick is charged from the end of what it
+    * waited for, not from submission.
+    */
+   track(prof, PVR_KICK_GEOM, PVR_KICK_DEP(GEOM), 1U, 100U * MS, 1, 102U * MS);
+   track(prof, PVR_KICK_FRAG_DRAW, gfx, 1U, 100U * MS, 1, 112U * MS);
+   track(prof, PVR_KICK_GEOM, PVR_KICK_DEP(GEOM), 2U, 100U * MS, 1, 103U * MS);
+   track(prof, PVR_KICK_FRAG_CLEAR, gfx, 2U, 100U * MS, 1, 113U * MS);
+   /* Compute ordered after everything, then a pre-pass overlapping fragments. */
+   track(prof, PVR_KICK_COMP_MAIN, PVR_KICK_DEP_ALL, 3U, 101U * MS, 1, 153U * MS);
+   const int pending = track(prof, PVR_KICK_FRAG_DRAW, PVR_KICK_DEP_ALL, 4U,
+                             101U * MS, 0, 0U);
+   track(prof, PVR_KICK_COMP_PRE, PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(COMP), 5U,
+         101U * MS, 1, 154U * MS);
+   /* An external wait is not a kick, but delays the start of the next one. */
+   track(prof, PVR_KICK_WAIT, 0U, 0U, 0U, 1, 200U * MS);
+   track(prof, PVR_KICK_COMP_MAIN, PVR_KICK_DEP_ALL, 6U, 160U * MS, 1, 203U * MS);
+   /* Submitted while idle: charged from submission. */
+   track(prof, PVR_KICK_COMP_MAIN, PVR_KICK_DEP_ALL, 7U, 300U * MS, 1, 301U * MS);
+
+   pvr_kick_prof_drain(prof);
+   CHECK(prof->count == 5U); /* Stops at the pending kick. */
+   CHECK(prof->stats[PVR_KICK_GEOM].count == 2U);
+   CHECK(prof->stats[PVR_KICK_GEOM].total_ns == 3U * MS);
+   CHECK(prof->stats[PVR_KICK_GEOM].max_ns == 2U * MS);
+   CHECK(prof->stats[PVR_KICK_FRAG_DRAW].total_ns == 10U * MS);
+   CHECK(prof->stats[PVR_KICK_FRAG_CLEAR].total_ns == 1U * MS);
+   CHECK(prof->stats[PVR_KICK_COMP_MAIN].total_ns == 40U * MS);
+
+   g_fences[pending] = (struct fake_fence){ .status = 1, .time_ns = 158U * MS };
+   pvr_kick_prof_drain(prof);
+   CHECK(prof->count == 0U && prof->untimed == 0U);
+   CHECK(count_open_fds() == fds_before);
+   CHECK(prof->stats[PVR_KICK_FRAG_DRAW].count == 2U);
+   CHECK(prof->stats[PVR_KICK_FRAG_DRAW].total_ns == 15U * MS);
+   CHECK(prof->stats[PVR_KICK_COMP_PRE].total_ns == 1U * MS);
+   CHECK(prof->stats[PVR_KICK_COMP_MAIN].count == 3U);
+   CHECK(prof->stats[PVR_KICK_COMP_MAIN].total_ns == 44U * MS);
+   CHECK(prof->stats[PVR_KICK_WAIT].count == 0U);
+
+   /* Slowest first, and a pass shares one number between its two kicks. */
+   CHECK(prof->top_count == PVR_KICK_PROF_TOP);
+   for (uint32_t i = 1U; i < prof->top_count; i++)
+      CHECK(prof->top[i - 1U].dur_ns >= prof->top[i].dur_ns);
+   CHECK(prof->top[0].dur_ns == 40U * MS);
+   CHECK(prof->top[0].rec.pass == 3U && prof->top[0].rec.submit_id == 1U);
+   CHECK(prof->top[1].dur_ns == 10U * MS && prof->top[1].rec.pass == 1U);
+
+   /* A failed kick and one without a usable time are never given a duration. */
+   track(prof, PVR_KICK_COMP_MAIN, PVR_KICK_DEP_ALL, 8U, 400U * MS, -5, 401U * MS);
+   track(prof, PVR_KICK_COMP_MAIN, PVR_KICK_DEP_ALL, 9U, 400U * MS, 1, 0U);
+   pvr_kick_prof_drain(prof);
+   CHECK(prof->untimed == 2U);
+   CHECK(prof->stats[PVR_KICK_COMP_MAIN].count == 3U);
+
+   /* The log is complete, and starts a new window. */
+   FILE *log = tmpfile();
+   CHECK(log != NULL);
+   const int saved_stderr = dup(STDERR_FILENO);
+   fflush(stderr);
+   CHECK(dup2(fileno(log), STDERR_FILENO) >= 0);
+   prof->window_start_ns = 0U;
+   pvr_kick_prof_begin_submit(prof);
+   fflush(stderr);
+   CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+   close(saved_stderr);
+   char text[4096] = { 0 };
+   rewind(log);
+   CHECK(fread(text, 1, sizeof(text) - 1U, log) > 0U);
+   fclose(log);
+   fputs(text, stdout);
+   CHECK(strstr(text, " kicks=9 untimed=2 pending=0\n"));
+   CHECK(strstr(text, " comp.main n=3 total_ms=44.000 "));
+   CHECK(strstr(text, " max_ms=40.000\n"));
+   CHECK(strstr(text, " top1 comp.main ms=40.000 submit=1 pass=3 job=3"
+                      " rt=1920x1080x1 draws=7 disp=3 flags=bx\n"));
+   CHECK(strstr(text, " top5 ") && !strstr(text, " top6 "));
+   CHECK(!strstr(text, "wait"));
+   CHECK(prof->top_count == 0U && prof->untimed == 0U);
+   CHECK(prof->stats[PVR_KICK_COMP_MAIN].count == 0U);
+   CHECK(prof->submit_id == 2U);
+
+   pvr_kick_prof_destroy(prof);
+   CHECK(count_open_fds() == fds_before);
+}
+
+static void
+test_kick_prof_bounds(void)
+{
+   const int fds_before = count_open_fds();
+   struct pvr_kick_prof *prof = pvr_kick_prof_create();
+   CHECK(prof != NULL);
+
+   /* Nothing completes: the ring holds a fixed number of fds, and the rest are
+    * closed and counted.
+    */
+   int first = -1;
+   for (uint32_t i = 0U; i < PVR_KICK_PROF_RING + 40U; i++) {
+      const int fd = track(prof, PVR_KICK_FRAG_DRAW, PVR_KICK_DEP(FRAG), i,
+                           MS, 0, 0U);
+      if (i == 0U)
+         first = fd;
+   }
+   CHECK(prof->count == PVR_KICK_PROF_RING && prof->untimed == 40U);
+   CHECK(count_open_fds() == fds_before + (int)PVR_KICK_PROF_RING);
+
+   /* The next kick that fits follows an untimed one, so its start is unknown.
+    * An independent engine is unaffected, and so is the kick after it.
+    */
+   for (uint32_t i = 0U; i < ARRAY_SIZE(g_fences); i++)
+      g_fences[i] = (struct fake_fence){ .status = 1, .time_ns = 2U * MS };
+   CHECK(first >= 0);
+   pvr_kick_prof_drain(prof);
+   CHECK(prof->count == 0U && count_open_fds() == fds_before);
+   track(prof, PVR_KICK_COMP_PRE, PVR_KICK_DEP(COMP), 900U, 2U * MS, 1, 5U * MS);
+   track(prof, PVR_KICK_FRAG_DRAW, PVR_KICK_DEP(FRAG), 901U, 2U * MS, 1, 9U * MS);
+   track(prof, PVR_KICK_FRAG_DRAW, PVR_KICK_DEP(FRAG), 902U, 2U * MS, 1, 10U * MS);
+   pvr_kick_prof_drain(prof);
+   CHECK(prof->untimed == 41U);
+   CHECK(prof->stats[PVR_KICK_COMP_PRE].total_ns == 3U * MS);
+   CHECK(prof->stats[PVR_KICK_FRAG_DRAW].count == PVR_KICK_PROF_RING + 1U);
+   CHECK(prof->stats[PVR_KICK_FRAG_DRAW].total_ns == 2U * MS);
+
+   /* A kick without a fence is counted, and destroy closes unsignaled fds. */
+   pvr_kick_prof_track(prof, &(struct pvr_kick_info){ .kind = PVR_KICK_GEOM }, -1);
+   CHECK(prof->untimed == 42U);
+   for (uint32_t i = 0U; i < 3U; i++)
+      track(prof, PVR_KICK_GEOM, PVR_KICK_DEP(GEOM), 910U + i, MS, 0, 0U);
+   CHECK(count_open_fds() == fds_before + 3);
+   pvr_kick_prof_destroy(prof);
+   CHECK(count_open_fds() == fds_before);
+}
 
 static void
 record_wait_with_ms(uint64_t ms)
@@ -756,6 +994,14 @@ main(void)
       CHECK(atomic_load_explicit(&g_diag.compile_aux_words,
                                  memory_order_relaxed) == 0U);
    }
+
+   g_null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+   CHECK(g_null_fd >= 0);
+   test_kick_prof_disabled();
+   test_kick_prof_histogram();
+   test_kick_prof_intervals();
+   test_kick_prof_bounds();
+   close(g_null_fd);
 
    printf("pvr_volcanic_diag_telemetry_test: PASS\n");
    return 0;
