@@ -9,7 +9,10 @@
  *
  * \brief Checks how VK_KHR_cooperative_matrix is exposed under the DRM shim.
  *
- * usage: vk_volcanic_coopmat_test supported|unsupported
+ * usage: vk_volcanic_coopmat_test KSIZE...
+ *
+ * where the KSIZEs are those of the supported configurations. The extension must
+ * not be exposed if there are none.
  */
 
 #include <dlfcn.h>
@@ -49,18 +52,20 @@ static PFN_vkGetInstanceProcAddr get_instance_proc;
 #define DEVICE_PROC(name)                                                     \
    PFN_##name name = (PFN_##name)vkGetDeviceProcAddr(device, #name)
 
-/* VkCooperativeMatrixPropertiesKHR, without the constant members. */
 static const struct {
-   uint32_t m, k, n;
    VkComponentTypeKHR operand, result;
-} expected[] = {
-   { 16, 16, 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR },
-   { 64, 16, 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR },
-   { 16, 16, 16, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR },
-   { 64, 16, 16, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR },
-   { 16, 16, 16, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT32_KHR },
-   { 64, 16, 16, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT32_KHR },
+} types[] = {
+   { VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR },
+   { VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR },
+   { VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT32_KHR },
 };
+static const uint32_t m_sizes[] = { 16, 64 };
+
+#define MAX_K_SIZES 2
+#define MAX_CONFIGS (ARRAY_SIZE(types) * ARRAY_SIZE(m_sizes) * MAX_K_SIZES)
+
+static uint32_t k_sizes[MAX_K_SIZES];
+static uint32_t num_k_sizes;
 
 static void test_properties(VkInstance instance, VkPhysicalDevice pdev)
 {
@@ -98,11 +103,13 @@ static void test_properties(VkInstance instance, VkPhysicalDevice pdev)
          "stages 0x%x", props.cooperativeMatrixSupportedStages);
    check(subgroup.subgroupSize == 128, "subgroupSize %u", subgroup.subgroupSize);
 
+   const uint32_t num_configs =
+      ARRAY_SIZE(types) * ARRAY_SIZE(m_sizes) * num_k_sizes;
    uint32_t count = 0;
    check_vk(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(pdev, &count, NULL));
-   check(count == ARRAY_SIZE(expected), "%u configurations", count);
+   check(count == num_configs, "%u configurations", count);
 
-   VkCooperativeMatrixPropertiesKHR configs[ARRAY_SIZE(expected) + 1];
+   VkCooperativeMatrixPropertiesKHR configs[MAX_CONFIGS + 1];
    for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
       configs[i] = (VkCooperativeMatrixPropertiesKHR){
          .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
@@ -110,26 +117,27 @@ static void test_properties(VkInstance instance, VkPhysicalDevice pdev)
       };
    }
 
-   count = ARRAY_SIZE(expected) - 1;
+   count = num_configs - 1;
    check(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
             pdev, &count, configs) == VK_INCOMPLETE &&
-            count == ARRAY_SIZE(expected) - 1,
+            count == num_configs - 1,
          "short arrays must return VK_INCOMPLETE");
 
    count = ARRAY_SIZE(configs);
    check_vk(
       vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(pdev, &count, configs));
-   check(count == ARRAY_SIZE(expected), "%u configurations", count);
+   check(count == num_configs, "%u configurations", count);
    for (unsigned i = 0; i < count; ++i) {
       const VkCooperativeMatrixPropertiesKHR *c = &configs[i];
       check(c->sType == VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
             "sType was overwritten");
-      check(c->MSize == expected[i].m && c->KSize == expected[i].k &&
-               c->NSize == expected[i].n,
+      const uint32_t k = k_sizes[i % num_k_sizes];
+      const uint32_t m = m_sizes[i / num_k_sizes % ARRAY_SIZE(m_sizes)];
+      const unsigned t = i / num_k_sizes / ARRAY_SIZE(m_sizes);
+      check(c->MSize == m && c->KSize == k && c->NSize == 16,
             "configuration %u is %ux%ux%u", i, c->MSize, c->KSize, c->NSize);
-      check(c->AType == expected[i].operand && c->BType == expected[i].operand &&
-               c->CType == expected[i].result &&
-               c->ResultType == expected[i].result,
+      check(c->AType == types[t].operand && c->BType == types[t].operand &&
+               c->CType == types[t].result && c->ResultType == types[t].result,
             "configuration %u has the wrong types", i);
       check(!c->saturatingAccumulation && c->scope == VK_SCOPE_SUBGROUP_KHR,
             "configuration %u saturates or has the wrong scope", i);
@@ -253,39 +261,48 @@ static void test_pipelines(VkInstance instance, VkPhysicalDevice pdev)
       VkShaderModule module;
       check_vk(vkCreateShaderModule(device, &module_info, NULL, &module));
 
-      for (uint32_t m = 16; m <= 64; m *= 4) {
-         for (unsigned i = 0; i < ARRAY_SIZE(subgroup_sizes); ++i) {
-            const VkSpecializationMapEntry entry = { .size = sizeof(m) };
-            const VkSpecializationInfo spec = {
-               .mapEntryCount = 1,
-               .pMapEntries = &entry,
-               .dataSize = sizeof(m),
-               .pData = &m,
-            };
-            const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size = {
-               .sType =
-                  VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-               .requiredSubgroupSize = subgroup_sizes[i],
-            };
-            const VkComputePipelineCreateInfo info = {
-               .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-               .stage = {
-                  .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                  .pNext = subgroup_sizes[i] ? &size : NULL,
-                  .flags =
-                     VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
-                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                  .module = module,
-                  .pName = "main",
-                  .pSpecializationInfo = &spec,
-               },
-               .layout = layout,
-            };
-            VkPipeline pipeline;
-            check_vk(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info,
-                                              NULL, &pipeline));
-            vkDestroyPipeline(device, pipeline, NULL);
-         }
+      for (unsigned i = 0;
+           i < ARRAY_SIZE(m_sizes) * num_k_sizes * ARRAY_SIZE(subgroup_sizes);
+           ++i) {
+         const uint32_t subgroup_size =
+            subgroup_sizes[i % ARRAY_SIZE(subgroup_sizes)];
+         const unsigned shape = i / ARRAY_SIZE(subgroup_sizes);
+         const uint32_t constants[] = {
+            m_sizes[shape / num_k_sizes],
+            k_sizes[shape % num_k_sizes],
+         };
+         const VkSpecializationMapEntry entries[] = {
+            { .constantID = 0, .offset = 0, .size = sizeof(uint32_t) },
+            { .constantID = 1, .offset = 4, .size = sizeof(uint32_t) },
+         };
+         const VkSpecializationInfo spec = {
+            .mapEntryCount = ARRAY_SIZE(entries),
+            .pMapEntries = entries,
+            .dataSize = sizeof(constants),
+            .pData = constants,
+         };
+         const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size = {
+            .sType =
+               VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            .requiredSubgroupSize = subgroup_size,
+         };
+         const VkComputePipelineCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = {
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               .pNext = subgroup_size ? &size : NULL,
+               .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
+               .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+               .module = module,
+               .pName = "main",
+               .pSpecializationInfo = &spec,
+            },
+            .layout = layout,
+         };
+         VkPipeline pipeline;
+         check_vk(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info,
+                                           NULL, &pipeline));
+         vkDestroyPipeline(device, pipeline, NULL);
       }
       vkDestroyShaderModule(device, module, NULL);
    }
@@ -297,8 +314,10 @@ static void test_pipelines(VkInstance instance, VkPhysicalDevice pdev)
 
 int main(int argc, char **argv)
 {
-   check(argc == 2, "usage: %s supported|unsupported", argv[0]);
-   const bool want = !strcmp(argv[1], "supported");
+   check(argc <= 1 + MAX_K_SIZES, "usage: %s KSIZE...", argv[0]);
+   for (int i = 1; i < argc; ++i)
+      k_sizes[num_k_sizes++] = strtoul(argv[i], NULL, 10);
+   const bool want = num_k_sizes != 0;
 
    void *lib = dlopen("libvulkan.so.1", RTLD_LAZY);
    check(lib, "%s", dlerror());
@@ -344,6 +363,6 @@ int main(int argc, char **argv)
    }
 
    vkDestroyInstance(instance, NULL);
-   printf("PASS: vk_volcanic_coopmat %s\n", argv[1]);
+   printf("PASS: vk_volcanic_coopmat, %u KSizes\n", num_k_sizes);
    return 0;
 }
