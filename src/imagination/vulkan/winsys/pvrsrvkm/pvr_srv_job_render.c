@@ -27,7 +27,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <sched.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -798,6 +797,9 @@ VkResult pvr_srv_winsys_render_ctx_create(
       result = pvr_srv_create_timeline(ws->render_fd, &srv_ctx->timeline_frag);
       if (result != VK_SUCCESS)
          goto err_close_timeline_geom;
+
+      pvr_srv_set_timeline_name(srv_ws, srv_ctx->timeline_geom, "freepvr-geom");
+      pvr_srv_set_timeline_name(srv_ws, srv_ctx->timeline_frag, "freepvr-frag");
 
       /* Allocate DCE geometry context state on Component Control when present
        * so VDM/DCE context-switch base matches the Volcanic heap layout.
@@ -1948,7 +1950,7 @@ VkResult pvr_volcanic_srv_winsys_render_submit(
             result = vk_error(NULL, VK_ERROR_DEVICE_LOST);
             break;
          }
-         sched_yield();
+         pvr_srv_wait_kick_retry(srv_ws);
       }
    } while (result == VK_NOT_READY);
 

@@ -86,6 +86,8 @@ struct pvr_srv_abi {
    uint32_t build_options;
    bool is_ddk25_plus;
    bool has_sync_prim_bridge;
+   bool has_event_object_bridge;
+   bool has_timeline_rename;
    uint32_t mm_pmr_unref;
    uint32_t mm_new_ram_pmr;
    uint32_t mm_ctx_create;
@@ -168,6 +170,10 @@ struct pvr_srv_winsys {
    struct pvr_winsys_vma *general_vma;
 
    struct pvr_srv_sync_prim_ctx sync_prim_ctx;
+
+   /* Signaled by the kernel on GPU progress. NULL when unavailable. */
+   void *global_event;
+   void *os_event;
 };
 
 /*******************************************

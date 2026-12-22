@@ -185,6 +185,18 @@ VkResult pvr_srv_create_timeline(int render_fd UNUSED, int *const fd_out)
    return VK_SUCCESS;
 }
 
+void pvr_srv_set_timeline_name(const struct pvr_srv_winsys *srv_ws UNUSED,
+                               int timeline_fd,
+                               const char *name)
+{
+   assert(timeline_fd >= 0);
+   assert(name);
+}
+
+void pvr_srv_wait_kick_retry(const struct pvr_srv_winsys *srv_ws UNUSED)
+{
+}
+
 VkResult pvr_srv_alloc_pmr(int fd UNUSED,
                            const struct pvr_srv_abi *abi UNUSED,
                            uint64_t size,

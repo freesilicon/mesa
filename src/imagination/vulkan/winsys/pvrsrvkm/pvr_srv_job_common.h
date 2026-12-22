@@ -26,6 +26,7 @@
 
 #include <stdint.h>
 
+#include "pvr_srv.h"
 #include "pvr_srv_bridge.h"
 #include "pvr_winsys.h"
 #include "util/macros.h"
@@ -48,5 +49,11 @@ pvr_srv_from_winsys_priority(enum pvr_winsys_ctx_priority priority)
 }
 
 VkResult pvr_srv_create_timeline(int render_fd, int *const fd_out);
+
+void pvr_srv_set_timeline_name(const struct pvr_srv_winsys *srv_ws,
+                               int timeline_fd,
+                               const char *name);
+
+void pvr_srv_wait_kick_retry(const struct pvr_srv_winsys *srv_ws);
 
 #endif /* PVR_SRV_JOB_COMMON_H */

@@ -817,6 +817,9 @@ static void pvr_srv_winsys_destroy(struct pvr_winsys *ws)
       return;
    }
 
+   if (srv_ws->os_event)
+      pvr_srv_event_object_close(fd, srv_ws->global_event, srv_ws->os_event);
+
    if (srv_ws->abi->has_sync_prim_bridge)
       pvr_srv_sync_prim_block_finish(srv_ws);
 
@@ -1220,6 +1223,14 @@ VkResult pvr_srv_winsys_create(const int render_fd,
       result = pvr_srv_sync_prim_block_init(srv_ws);
       if (result != VK_SUCCESS)
          goto err_pvr_srv_memctx_finish;
+   }
+
+   /* Only used to avoid busy waiting, so carry on without it on failure. */
+   if (srv_ws->abi->has_event_object_bridge) {
+      pvr_srv_event_object_open(render_fd,
+                                srv_ws->abi,
+                                &srv_ws->global_event,
+                                &srv_ws->os_event);
    }
 
    *ws_out = &srv_ws->base;

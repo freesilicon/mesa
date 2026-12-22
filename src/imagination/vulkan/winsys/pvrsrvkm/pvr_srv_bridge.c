@@ -129,6 +129,26 @@ VkResult pvr_srv_init_module(int fd, enum pvr_srvkm_module_type module)
    return VK_SUCCESS;
 }
 
+VkResult pvr_srv_rename_timeline(int timeline_fd, const char *name)
+{
+   struct drm_srvkm_sync_rename_data data = { 0 };
+   int ret;
+
+   assert(timeline_fd >= 0);
+
+   strncpy(data.name, name, sizeof(data.name) - 1U);
+
+   ret = drmIoctl(timeline_fd, DRM_IOCTL_SRVKM_SYNC_RENAME_CMD, &data);
+   if (unlikely(ret < 0)) {
+      return vk_errorf(NULL,
+                       VK_ERROR_UNKNOWN,
+                       "DRM_IOCTL_SRVKM_SYNC_RENAME_CMD failed, Errno: %s",
+                       strerror(errno));
+   }
+
+   return VK_SUCCESS;
+}
+
 VkResult pvr_srv_set_timeline_sw_only(int sw_timeline_fd)
 {
    int ret;
@@ -208,8 +228,7 @@ VkResult pvr_srv_connection_create(int fd,
       .flags = PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT,
       .build_options = abi->is_ddk25_plus ? abi->build_options : RGX_BUILD_OPTIONS,
       .DDK_version = abi->is_ddk25_plus
-                        ? (((abi->ddk_major & 0xFFFFU) << 16U) |
-                           (abi->ddk_minor & 0xFFFFU))
+                        ? PVR_SRV_DDK_VERSION(abi->ddk_major, abi->ddk_minor)
                         : PVR_SRV_VERSION,
       .DDK_build = abi->is_ddk25_plus ? abi->ddk_build : PVR_SRV_VERSION_BUILD,
    };
@@ -229,12 +248,15 @@ VkResult pvr_srv_connection_create(int fd,
                                 sizeof(cmd),
                                 &ret,
                                 sizeof(ret));
-   if (!result && ret.error == 28 && abi->is_ddk25_plus &&
-       (cmd.build_options & 0x8U)) {
+   if (!result && ret.error == PVR_SRV_ERROR_BUILD_OPTIONS_MISMATCH &&
+       abi->is_ddk25_plus && abi->ddk_major >= 26U &&
+       (cmd.build_options & PVR_SRV_DDK25_BUILD_OPTION_BIT3)) {
       /* Release DDK 26.1+ kernels (e.g. Android 17 6.12.81+) omit
-       * build_options bit 3 while sharing the same DDK version/build.
+       * build_options bit 3 while sharing the same DDK version/build. They
+       * also use a different compute command layout, so don't assume anything
+       * about a DDK 25.3 kernel which rejects the documented options.
        */
-      cmd.build_options &= ~0x8U;
+      cmd.build_options &= ~PVR_SRV_DDK25_BUILD_OPTION_BIT3;
       ret.error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
       result = pvr_srv_bridge_call(fd,
                                    PVR_SRV_BRIDGE_SRVCORE,
@@ -278,6 +300,152 @@ void pvr_srv_connection_destroy(int fd)
    if (result || ret.error != PVR_SRV_OK) {
       vk_bridge_err(VK_ERROR_UNKNOWN, "PVR_SRV_BRIDGE_SRVCORE_DISCONNECT", ret);
    }
+}
+
+static void pvr_srv_release_global_event_object(int fd, void *global_event)
+{
+   struct pvr_srv_release_global_event_object_cmd cmd = {
+      .global_event = global_event,
+   };
+
+   struct pvr_srv_error_ret ret = {
+      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result;
+
+   result =
+      pvr_srv_bridge_call(fd,
+                          PVR_SRV_BRIDGE_SRVCORE,
+                          PVR_SRV_BRIDGE_SRVCORE_RELEASEGLOBALEVENTOBJECT_DDK25,
+                          &cmd,
+                          sizeof(cmd),
+                          &ret,
+                          sizeof(ret));
+   if (result || ret.error != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_UNKNOWN,
+                    "PVR_SRV_BRIDGE_SRVCORE_RELEASEGLOBALEVENTOBJECT",
+                    ret);
+   }
+}
+
+VkResult pvr_srv_event_object_open(int fd,
+                                   const struct pvr_srv_abi *abi,
+                                   void **const global_event_out,
+                                   void **const os_event_out)
+{
+   struct pvr_srv_acquire_global_event_object_ret acquire_ret = {
+      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   struct pvr_srv_event_object_open_cmd open_cmd;
+   struct pvr_srv_event_object_open_ret open_ret = {
+      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result;
+
+   if (!abi->has_event_object_bridge)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   result =
+      pvr_srv_bridge_call(fd,
+                          PVR_SRV_BRIDGE_SRVCORE,
+                          PVR_SRV_BRIDGE_SRVCORE_ACQUIREGLOBALEVENTOBJECT_DDK25,
+                          NULL,
+                          0,
+                          &acquire_ret,
+                          sizeof(acquire_ret));
+   if (result || acquire_ret.error != PVR_SRV_OK) {
+      return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                           "PVR_SRV_BRIDGE_SRVCORE_ACQUIREGLOBALEVENTOBJECT",
+                           acquire_ret);
+   }
+
+   open_cmd.global_event = acquire_ret.global_event;
+
+   result = pvr_srv_bridge_call(fd,
+                                PVR_SRV_BRIDGE_SRVCORE,
+                                PVR_SRV_BRIDGE_SRVCORE_EVENTOBJECTOPEN_DDK25,
+                                &open_cmd,
+                                sizeof(open_cmd),
+                                &open_ret,
+                                sizeof(open_ret));
+   if (result || open_ret.error != PVR_SRV_OK) {
+      VkResult err = vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
+                                   "PVR_SRV_BRIDGE_SRVCORE_EVENTOBJECTOPEN",
+                                   open_ret);
+
+      pvr_srv_release_global_event_object(fd, acquire_ret.global_event);
+      return err;
+   }
+
+   *global_event_out = acquire_ret.global_event;
+   *os_event_out = open_ret.os_event;
+
+   return VK_SUCCESS;
+}
+
+void pvr_srv_event_object_close(int fd, void *global_event, void *os_event)
+{
+   struct pvr_srv_event_object_close_cmd cmd = {
+      .os_event = os_event,
+   };
+
+   struct pvr_srv_error_ret ret = {
+      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result;
+
+   result = pvr_srv_bridge_call(fd,
+                                PVR_SRV_BRIDGE_SRVCORE,
+                                PVR_SRV_BRIDGE_SRVCORE_EVENTOBJECTCLOSE_DDK25,
+                                &cmd,
+                                sizeof(cmd),
+                                &ret,
+                                sizeof(ret));
+   if (result || ret.error != PVR_SRV_OK) {
+      vk_bridge_err(VK_ERROR_UNKNOWN,
+                    "PVR_SRV_BRIDGE_SRVCORE_EVENTOBJECTCLOSE",
+                    ret);
+   }
+
+   pvr_srv_release_global_event_object(fd, global_event);
+}
+
+VkResult pvr_srv_event_object_wait(int fd, void *os_event, uint64_t timeout_us)
+{
+   struct pvr_srv_event_object_wait_timeout_cmd cmd = {
+      .timeout_us = timeout_us,
+      .os_event = os_event,
+   };
+
+   struct pvr_srv_error_ret ret = {
+      .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+   };
+
+   int result;
+
+   result =
+      pvr_srv_bridge_call(fd,
+                          PVR_SRV_BRIDGE_SRVCORE,
+                          PVR_SRV_BRIDGE_SRVCORE_EVENTOBJECTWAITTIMEOUT_DDK25,
+                          &cmd,
+                          sizeof(cmd),
+                          &ret,
+                          sizeof(ret));
+
+   /* This is called from retry loops, which have their own way to make progress
+    * when waiting isn't possible, so don't log failures.
+    */
+   if (result)
+      return VK_ERROR_UNKNOWN;
+
+   if (ret.error == PVR_SRV_ERROR_TIMEOUT)
+      return VK_TIMEOUT;
+
+   return ret.error == PVR_SRV_OK ? VK_SUCCESS : VK_ERROR_UNKNOWN;
 }
 
 VkResult pvr_srv_get_multicore_info(int fd,
@@ -455,11 +623,7 @@ VkResult pvr_srv_int_heap_create(int fd,
    int result;
 
    if (abi->is_ddk25_plus) {
-      struct {
-         void *server_memctx;
-         uint32_t heap_config_index;
-         uint32_t heap_index;
-      } PACKED cmd25 = {
+      struct pvr_srv_devmem_int_heap_create_ddk25_cmd cmd25 = {
          .server_memctx = server_memctx,
          .heap_config_index = 0,
          .heap_index = heap_index,
@@ -663,9 +827,7 @@ VkResult pvr_srv_int_ctx_create(int fd,
    int result;
 
    if (abi->is_ddk25_plus) {
-      struct {
-         uint8_t kernel_memory_ctx;
-      } PACKED cmd25 = {
+      struct pvr_srv_devmem_int_ctx_create_ddk25_cmd cmd25 = {
          .kernel_memory_ctx = 0,
       };
 
@@ -715,11 +877,7 @@ VkResult pvr_srv_int_reserve_addr(int fd,
    int result;
 
    if (abi->is_ddk25_plus) {
-      struct {
-         pvr_dev_addr_t addr;
-         uint64_t size;
-         void *server_heap;
-      } PACKED cmd25 = {
+      struct pvr_srv_devmemx_int_reserve_range_ddk25_cmd cmd25 = {
          .addr = addr,
          .size = size,
          .server_heap = server_heap,
@@ -1128,11 +1286,7 @@ void pvr_srv_int_unmap_pages(int fd,
    int result;
 
    if (abi->is_ddk25_plus) {
-      struct {
-         void *reservation;
-         uint32_t page_count;
-         uint32_t virt_page_offset;
-      } PACKED cmd25 = {
+      struct pvr_srv_devmemx_int_unmap_pages_ddk25_cmd cmd25 = {
          .reservation = reservation,
          .page_count = page_count,
          .virt_page_offset = 0U,
@@ -1182,16 +1336,11 @@ VkResult pvr_srv_int_map_pmr(int fd,
    int result;
 
    if (abi->is_ddk25_plus) {
-      struct {
-         void *pmr;
-         void *reservation;
-      } PACKED cmd25 = {
+      struct pvr_srv_devmem_int_map_pmr_ddk25_cmd cmd25 = {
          .pmr = pmr,
          .reservation = reservation,
       };
-      struct {
-         enum pvr_srv_error error;
-      } PACKED ret25 = {
+      struct pvr_srv_error_ret ret25 = {
          .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
       };
 
@@ -1538,28 +1687,17 @@ pvr_srv_rgx_create_compute_context(int fd,
    int result;
 
    if (abi->is_ddk25_plus) {
-      struct {
-         uint64_t robustness_address;
-         void *priv_data;
-         uint8_t *comp_ctx_data;
-         uint8_t *framework_cmd;
-         int32_t priority;
-         uint32_t comp_ctx_data_size;
-         uint32_t context_flags;
-         uint32_t framework_cmd_size;
-         uint32_t max_deadline_ms;
-         uint32_t packed_ccb_size_u88;
-      } PACKED cmd25 = {
+      struct pvr_srv_rgx_create_compute_context_ddk25_cmd cmd25 = {
          .robustness_address = robustness_address,
          .priv_data = priv_data,
-         .comp_ctx_data = static_compute_context_state,
-         .framework_cmd = reset_framework_cmd,
+         .static_compute_context_state = static_compute_context_state,
+         .reset_framework_cmd = reset_framework_cmd,
          .priority = (int32_t)priority,
-         .comp_ctx_data_size = static_compute_context_state_size,
+         .static_compute_context_state_size = static_compute_context_state_size,
          .context_flags = context_flags,
-         .framework_cmd_size = reset_framework_cmd_size,
+         .reset_framework_cmd_size = reset_framework_cmd_size,
          .max_deadline_ms = max_deadline_ms,
-         .packed_ccb_size_u88 = packed_ccb_size,
+         .packed_ccb_size = packed_ccb_size,
       };
 
       result = pvr_srv_bridge_call(fd,
@@ -1739,53 +1877,29 @@ VkResult pvr_srv_rgx_kick_cdm(int fd,
    else
       fence_name_buf[0] = '\0';
 
-   struct {
-      uint64_t deadline_in_us;
-      void *compute_ctx;
-      uint32_t *client_update_offset;
-      uint32_t *client_update_value;
-      uint32_t *sync_pmr_flags;
-      const uint8_t *dm_cmd;
-      const char *update_fence_name;
-      void **client_update_ufo_sync_prim_block;
-      void **sync_pmrs;
-      int32_t check_fence_fd;
-      int32_t export_fence_to_signal;
-      int32_t update_timeline;
-      uint32_t client_update_count;
-      uint32_t cmd_size;
-      uint32_t ext_job_ref;
-      uint32_t num_of_workgroups;
-      uint32_t num_of_workitems;
-      uint32_t pdump_flags;
-      uint32_t sync_pmr_count;
-   } PACKED cmd = {
-      .deadline_in_us = 0,
-      .compute_ctx = compute_context,
+   struct pvr_srv_rgx_kick_cdm_ddk25_cmd cmd = {
+      .max_deadline_us = 0,
+      .compute_context = compute_context,
       .client_update_offset = NULL,
       .client_update_value = NULL,
       .sync_pmr_flags = NULL,
-      .dm_cmd = dm_cmd,
+      .cdm_cmd = dm_cmd,
       .update_fence_name = fence_name_buf,
       .client_update_ufo_sync_prim_block = NULL,
       .sync_pmrs = NULL,
-      .check_fence_fd = check_fence_fd,
+      .check_fence = check_fence_fd,
       .export_fence_to_signal = -1,
       .update_timeline = update_timeline,
       .client_update_count = 0,
       .cmd_size = cmd_size,
       .ext_job_ref = ext_job_ref,
-      .num_of_workgroups = 0,
-      .num_of_workitems = 0,
+      .num_work_groups = 0,
+      .num_work_items = 0,
       .pdump_flags = 0,
       .sync_pmr_count = 0,
    };
 
-   struct {
-      enum pvr_srv_error error;
-      int32_t update_fence;
-      uint32_t int_job_ref;
-   } PACKED ret = {
+   struct pvr_srv_rgx_kick_cdm_ddk25_ret ret = {
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
       .update_fence = -1,
    };

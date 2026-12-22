@@ -23,6 +23,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -88,4 +89,34 @@ VkResult pvr_srv_create_timeline(int render_fd, int *const fd_out)
    *fd_out = fd;
 
    return VK_SUCCESS;
+}
+
+/* The name only shows up in kernel debug output, so failures are ignored. */
+void pvr_srv_set_timeline_name(const struct pvr_srv_winsys *srv_ws,
+                               int timeline_fd,
+                               const char *name)
+{
+   if (srv_ws->abi->has_timeline_rename)
+      pvr_srv_rename_timeline(timeline_fd, name);
+}
+
+/* Bounds how long a kick can be delayed by an event which was signaled before
+ * the wait started, and how often callers check for device loss.
+ */
+#define PVR_SRV_KICK_RETRY_WAIT_US 1000U
+
+/* A kick returns PVR_SRV_ERROR_RETRY when the client CCB is full. Wait for the
+ * kernel to report GPU progress before the caller retries the kick.
+ */
+void pvr_srv_wait_kick_retry(const struct pvr_srv_winsys *srv_ws)
+{
+   if (srv_ws->os_event) {
+      const VkResult result = pvr_srv_event_object_wait(srv_ws->base.render_fd,
+                                                        srv_ws->os_event,
+                                                        PVR_SRV_KICK_RETRY_WAIT_US);
+      if (result == VK_SUCCESS || result == VK_TIMEOUT)
+         return;
+   }
+
+   sched_yield();
 }

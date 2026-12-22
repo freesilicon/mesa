@@ -93,6 +93,52 @@
 #define PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT 9UL
 #define PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D2 12UL
 
+/* DDK 25.3 function IDs. Groups and IDs not listed here are either shared with
+ * the definitions above or unused by the winsys.
+ */
+#define PVR_SRV_BRIDGE_SRVCORE_ACQUIREGLOBALEVENTOBJECT_DDK25 2U
+#define PVR_SRV_BRIDGE_SRVCORE_RELEASEGLOBALEVENTOBJECT_DDK25 3U
+#define PVR_SRV_BRIDGE_SRVCORE_EVENTOBJECTOPEN_DDK25 4U
+#define PVR_SRV_BRIDGE_SRVCORE_EVENTOBJECTCLOSE_DDK25 6U
+#define PVR_SRV_BRIDGE_SRVCORE_EVENTOBJECTWAITTIMEOUT_DDK25 13U
+
+#define PVR_SRV_BRIDGE_MM_PMRUNREFPMR_DDK25 7U
+#define PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDPMR_DDK25 8U
+#define PVR_SRV_BRIDGE_MM_DEVMEMINTCTXCREATE_DDK25 9U
+#define PVR_SRV_BRIDGE_MM_DEVMEMINTCTXDESTROY_DDK25 10U
+#define PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPCREATE_DDK25 11U
+#define PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPDESTROY_DDK25 12U
+#define PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPMR_DDK25 13U
+#define PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPMR_DDK25 14U
+#define PVR_SRV_BRIDGE_MM_DEVMEMINTRESERVERANGE_DDK25 15U
+#define PVR_SRV_BRIDGE_MM_DEVMEMINTRESERVERANGEANDMAPPMR_DDK25 16U
+#define PVR_SRV_BRIDGE_MM_DEVMEMINTUNRESERVERANGE_DDK25 17U
+#define PVR_SRV_BRIDGE_MM_HEAPCFGHEAPCOUNT_DDK25 22U
+#define PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS_DDK25 24U
+#define PVR_SRV_BRIDGE_MM_DEVMEMXINTRESERVERANGE_DDK25 30U
+#define PVR_SRV_BRIDGE_MM_DEVMEMXINTUNRESERVERANGE_DDK25 31U
+#define PVR_SRV_BRIDGE_MM_DEVMEMXINTMAPPAGES_DDK25 32U
+#define PVR_SRV_BRIDGE_MM_DEVMEMXINTUNMAPPAGES_DDK25 33U
+
+#define PVR_SRV_BRIDGE_DMABUF_PHYSMEMEXPORTDMABUF_DDK25 1U
+#define PVR_SRV_BRIDGE_DMABUF_PHYSMEMIMPORTSPARSEDMABUF_DDK25 3U
+
+#define PVR_SRV_BRIDGE_SYNCTRACKING 23UL
+#define PVR_SRV_BRIDGE_SYNCTRACKING_SYNCRECORDADD_DDK25 1U
+
+#define PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM_DDK25 8U
+
+#define PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYHWRTDATASET_DDK25 0U
+#define PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYFREELIST_DDK25 5U
+#define PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT_DDK25 6U
+#define PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D2_DDK25 10U
+#define PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEHWRTDATASET_DDK25 11U
+#define PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEFREELIST_DDK25 12U
+#define PVR_SRV_BRIDGE_RGXTA3D_RGXCREATERENDERCONTEXT_DDK25 13U
+
+#define PVR_SRV_BRIDGE_RGXKICKSYNC 136UL
+#define PVR_SRV_BRIDGE_RGXKICKSYNC_RGXKICKSYNC2_DDK25 2U
+
 /******************************************************************************
    DRM Services specific defines
  ******************************************************************************/
@@ -102,6 +148,7 @@
 #define DRM_SRVKM_CMD 0U /* PVR Services command. */
 
 /* PVR Sync commands */
+#define DRM_SRVKM_SYNC_RENAME_CMD 1U
 #define DRM_SRVKM_SYNC_FORCE_SW_ONLY_CMD 2U
 
 /* PVR Software Sync commands */
@@ -111,9 +158,16 @@
 /* PVR Services Render Device Init command */
 #define DRM_SRVKM_INIT 5U /* PVR Services Render Device Init command. */
 
+/* PVR Sync export fence commands (DDK 25.3+) */
+#define DRM_SRVKM_SYNC_FORCE_EXP_ONLY_CMD 6U
+#define DRM_SRVKM_SYNC_CREATE_EXPORT_FENCE_CMD 7U
+
 /* These defines must be prefixed with "DRM_IOCTL_". */
 #define DRM_IOCTL_SRVKM_CMD \
    DRM_IOWR(DRM_COMMAND_BASE + DRM_SRVKM_CMD, struct drm_srvkm_cmd)
+#define DRM_IOCTL_SRVKM_SYNC_RENAME_CMD                  \
+   DRM_IOW(DRM_COMMAND_BASE + DRM_SRVKM_SYNC_RENAME_CMD, \
+           struct drm_srvkm_sync_rename_data)
 #define DRM_IOCTL_SRVKM_SYNC_FORCE_SW_ONLY_CMD \
    DRM_IO(DRM_COMMAND_BASE + DRM_SRVKM_SYNC_FORCE_SW_ONLY_CMD)
 #define DRM_IOCTL_SRVKM_SW_SYNC_CREATE_FENCE_CMD                   \
@@ -124,6 +178,12 @@
            struct drm_srvkm_sw_timeline_advance_data)
 #define DRM_IOCTL_SRVKM_INIT \
    DRM_IOWR(DRM_COMMAND_BASE + DRM_SRVKM_INIT, struct drm_srvkm_init_data)
+#define DRM_IOCTL_SRVKM_SYNC_FORCE_EXP_ONLY_CMD                   \
+   DRM_IOWR(DRM_COMMAND_BASE + DRM_SRVKM_SYNC_FORCE_EXP_ONLY_CMD, \
+            struct drm_srvkm_sw_sync_create_fence_data)
+#define DRM_IOCTL_SRVKM_SYNC_CREATE_EXPORT_FENCE_CMD                   \
+   DRM_IOWR(DRM_COMMAND_BASE + DRM_SRVKM_SYNC_CREATE_EXPORT_FENCE_CMD, \
+            struct drm_srvkm_sw_sync_create_fence_data)
 
 /******************************************************************************
    Misc defines
@@ -141,11 +201,21 @@
 #define PVR_SRV_VERSION_MAJ 1U
 #define PVR_SRV_VERSION_MIN 17U
 
-#define PVR_SRV_VERSION                                              \
-   (((uint32_t)((uint32_t)(PVR_SRV_VERSION_MAJ) & 0xFFFFU) << 16U) | \
-    (((PVR_SRV_VERSION_MIN) & 0xFFFFU) << 0U))
+#define PVR_SRV_DDK_VERSION(maj, min) \
+   ((((uint32_t)(maj) & 0xFFFFU) << 16U) | ((uint32_t)(min) & 0xFFFFU))
+
+#define PVR_SRV_VERSION \
+   PVR_SRV_DDK_VERSION(PVR_SRV_VERSION_MAJ, PVR_SRV_VERSION_MIN)
 
 #define PVR_SRV_VERSION_BUILD 6256262
+
+#define PVR_SRV_DDK25_VERSION_MAJ 25U
+#define PVR_SRV_DDK25_VERSION_MIN 3U
+#define PVR_SRV_DDK25_VERSION_BUILD 6908880U
+#define PVR_SRV_DDK25_BUILD_OPTIONS 0x80020018U
+
+/* Build option which is cleared by release builds of the DDK 26.1 kernel. */
+#define PVR_SRV_DDK25_BUILD_OPTION_BIT3 BITFIELD_BIT(3U)
 
 /*! This flags gets set if the client is 64 Bit compatible. */
 #define PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT BITFIELD_BIT(5U)
@@ -181,7 +251,10 @@ enum pvr_srv_bool {
 
 enum pvr_srv_error {
    PVR_SRV_OK,
+   PVR_SRV_ERROR_TIMEOUT = 9,
    PVR_SRV_ERROR_RETRY = 25,
+   PVR_SRV_ERROR_DDK_VERSION_MISMATCH = 26,
+   PVR_SRV_ERROR_BUILD_OPTIONS_MISMATCH = 28,
    PVR_SRV_ERROR_BRIDGE_CALL_FAILED = 37,
    PVR_SRV_ERROR_FORCE_I32 = 0x7fffffff
 };
@@ -934,6 +1007,165 @@ struct pvr_srv_rgx_kick_ta3d2_ret {
 } PACKED;
 
 /******************************************************************************
+   DDK 25.3+ bridge structs
+
+   The kernel rejects any call whose in/out sizes don't exactly match its
+   dispatch table, so these must stay packed. Fields can be unaligned.
+ ******************************************************************************/
+
+struct pvr_srv_acquire_global_event_object_ret {
+   void *global_event;
+   enum pvr_srv_error error;
+} PACKED;
+
+struct pvr_srv_release_global_event_object_cmd {
+   void *global_event;
+} PACKED;
+
+struct pvr_srv_event_object_open_cmd {
+   void *global_event;
+} PACKED;
+
+struct pvr_srv_event_object_open_ret {
+   void *os_event;
+   enum pvr_srv_error error;
+} PACKED;
+
+struct pvr_srv_event_object_close_cmd {
+   void *os_event;
+} PACKED;
+
+struct pvr_srv_event_object_wait_timeout_cmd {
+   uint64_t timeout_us;
+   void *os_event;
+} PACKED;
+
+/* Return struct of every call which only reports a status. */
+struct pvr_srv_error_ret {
+   enum pvr_srv_error error;
+} PACKED;
+
+struct pvr_srv_devmem_int_ctx_create_ddk25_cmd {
+   uint8_t kernel_memory_ctx;
+} PACKED;
+
+struct pvr_srv_devmem_int_heap_create_ddk25_cmd {
+   void *server_memctx;
+   uint32_t heap_config_index;
+   uint32_t heap_index;
+} PACKED;
+
+struct pvr_srv_devmem_int_map_pmr_ddk25_cmd {
+   void *pmr;
+   void *reservation;
+} PACKED;
+
+struct pvr_srv_devmem_int_reserve_range_ddk25_cmd {
+   pvr_dev_addr_t addr;
+   uint64_t size;
+   void *server_heap;
+   uint64_t flags;
+} PACKED;
+
+struct pvr_srv_devmemx_int_reserve_range_ddk25_cmd {
+   pvr_dev_addr_t addr;
+   uint64_t size;
+   void *server_heap;
+} PACKED;
+
+struct pvr_srv_devmemx_int_unmap_pages_ddk25_cmd {
+   void *reservation;
+   uint32_t page_count;
+   uint32_t virt_page_offset;
+} PACKED;
+
+/* Returns struct pvr_srv_phys_mem_import_dmabuf_ret. */
+struct pvr_srv_phys_mem_import_sparse_dmabuf_ddk25_cmd {
+   uint64_t chunk_size;
+   uint32_t *mapping_table;
+   const char *name;
+   int32_t buffer_fd;
+   uint32_t name_size;
+   uint32_t num_phys_chunks;
+   uint32_t num_virt_chunks;
+   uint64_t flags;
+} PACKED;
+
+struct pvr_srv_sync_record_add_ddk25_cmd {
+   void *sync_prim_block;
+   const char *name;
+   uint32_t name_size;
+   uint32_t fw_block_addr;
+   uint32_t sync_offset;
+   uint8_t server_sync;
+} PACKED;
+
+struct pvr_srv_sync_record_add_ddk25_ret {
+   void *record;
+   enum pvr_srv_error error;
+} PACKED;
+
+struct pvr_srv_rgx_create_compute_context_ddk25_cmd {
+   uint64_t robustness_address;
+   void *priv_data;
+   const uint8_t *static_compute_context_state;
+   const uint8_t *reset_framework_cmd;
+   int32_t priority;
+   uint32_t static_compute_context_state_size;
+   uint32_t context_flags;
+   uint32_t reset_framework_cmd_size;
+   uint32_t max_deadline_ms;
+   uint32_t packed_ccb_size;
+} PACKED;
+
+struct pvr_srv_rgx_kick_cdm_ddk25_cmd {
+   uint64_t max_deadline_us;
+   void *compute_context;
+   uint32_t *client_update_offset;
+   uint32_t *client_update_value;
+   uint32_t *sync_pmr_flags;
+   const uint8_t *cdm_cmd;
+   const char *update_fence_name;
+   void **client_update_ufo_sync_prim_block;
+   void **sync_pmrs;
+   int32_t check_fence;
+   int32_t export_fence_to_signal;
+   int32_t update_timeline;
+   uint32_t client_update_count;
+   uint32_t cmd_size;
+   uint32_t ext_job_ref;
+   uint32_t num_work_groups;
+   uint32_t num_work_items;
+   uint32_t pdump_flags;
+   /* Buffer sync isn't supported; the kernel rejects non-zero counts. */
+   uint32_t sync_pmr_count;
+} PACKED;
+
+struct pvr_srv_rgx_kick_cdm_ddk25_ret {
+   enum pvr_srv_error error;
+   int32_t update_fence;
+   uint32_t int_job_ref;
+} PACKED;
+
+struct pvr_srv_rgx_kick_sync2_ddk25_cmd {
+   void *kick_sync_context;
+   uint32_t *client_update_offset;
+   uint32_t *client_update_value;
+   const char *update_fence_name;
+   void **client_update_ufo_sync_prim_block;
+   int32_t check_fence;
+   int32_t update_timeline;
+   uint32_t client_update_count;
+   uint32_t ext_job_ref;
+   uint32_t reserved_56;
+} PACKED;
+
+struct pvr_srv_rgx_kick_sync2_ddk25_ret {
+   enum pvr_srv_error error;
+   int32_t update_fence;
+} PACKED;
+
+/******************************************************************************
    DDK 25.3+ / 26.1 RGXTA3D bridge structs
  ******************************************************************************/
 
@@ -1043,6 +1275,11 @@ struct drm_srvkm_init_data {
    uint32_t init_module;
 };
 
+struct drm_srvkm_sync_rename_data {
+   char name[32];
+};
+
+/* Also the payload of the export fence commands. */
 struct drm_srvkm_sw_sync_create_fence_data {
    char name[32];
    __s32 fence;
@@ -1068,6 +1305,8 @@ enum pvr_srvkm_module_type {
  ******************************************************************************/
 
 VkResult pvr_srv_init_module(int fd, enum pvr_srvkm_module_type module);
+
+VkResult pvr_srv_rename_timeline(int timeline_fd, const char *name);
 
 VkResult pvr_srv_set_timeline_sw_only(int sw_timeline_fd);
 
@@ -1122,37 +1361,47 @@ pvr_srv_lookup_abi(uint32_t ddk_major, uint32_t ddk_minor, uint32_t ddk_build)
          .rgxta3d_kick_ta3d2 = PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D2,
       },
       {
-         .ddk_major = 25U,
-         .ddk_minor = 3U,
-         .ddk_build = 6908880U,
-         .build_options = 0x80020018U,
+         .ddk_major = PVR_SRV_DDK25_VERSION_MAJ,
+         .ddk_minor = PVR_SRV_DDK25_VERSION_MIN,
+         .ddk_build = PVR_SRV_DDK25_VERSION_BUILD,
+         .build_options = PVR_SRV_DDK25_BUILD_OPTIONS,
          .is_ddk25_plus = true,
          .has_sync_prim_bridge = true,
-         .mm_pmr_unref = 7U,
-         .mm_new_ram_pmr = 8U,
-         .mm_ctx_create = 9U,
-         .mm_ctx_destroy = 10U,
-         .mm_heap_create = 11U,
-         .mm_heap_destroy = 12U,
-         .mm_map_pmr = 13U,
-         .mm_unmap_pmr = 14U,
-         .mm_heap_cfg_count = 22U,
-         .mm_heap_cfg_details = 24U,
-         .mm_reserve_range = 30U,
-         .mm_unreserve_range = 31U,
-         .mm_map_pages = 32U,
-         .mm_unmap_pages = 33U,
-         .dmabuf_export = 1U,
-         .rgxcmp_kick_cdm = 8U,
-         .mm_devmem_reserve_range_and_map_pmr = 16U,
-         .mm_devmem_unreserve_range = 17U,
-         .rgxta3d_create_hwrt_dataset = 11U,
-         .rgxta3d_destroy_hwrt_dataset = 0U,
-         .rgxta3d_create_free_list = 12U,
-         .rgxta3d_destroy_free_list = 5U,
-         .rgxta3d_create_render_context = 13U,
-         .rgxta3d_destroy_render_context = 6U,
-         .rgxta3d_kick_ta3d2 = 10U,
+         .has_event_object_bridge = true,
+         .has_timeline_rename = true,
+         .mm_pmr_unref = PVR_SRV_BRIDGE_MM_PMRUNREFPMR_DDK25,
+         .mm_new_ram_pmr = PVR_SRV_BRIDGE_MM_PHYSMEMNEWRAMBACKEDPMR_DDK25,
+         .mm_ctx_create = PVR_SRV_BRIDGE_MM_DEVMEMINTCTXCREATE_DDK25,
+         .mm_ctx_destroy = PVR_SRV_BRIDGE_MM_DEVMEMINTCTXDESTROY_DDK25,
+         .mm_heap_create = PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPCREATE_DDK25,
+         .mm_heap_destroy = PVR_SRV_BRIDGE_MM_DEVMEMINTHEAPDESTROY_DDK25,
+         .mm_map_pmr = PVR_SRV_BRIDGE_MM_DEVMEMINTMAPPMR_DDK25,
+         .mm_unmap_pmr = PVR_SRV_BRIDGE_MM_DEVMEMINTUNMAPPMR_DDK25,
+         .mm_heap_cfg_count = PVR_SRV_BRIDGE_MM_HEAPCFGHEAPCOUNT_DDK25,
+         .mm_heap_cfg_details = PVR_SRV_BRIDGE_MM_HEAPCFGHEAPDETAILS_DDK25,
+         .mm_reserve_range = PVR_SRV_BRIDGE_MM_DEVMEMXINTRESERVERANGE_DDK25,
+         .mm_unreserve_range = PVR_SRV_BRIDGE_MM_DEVMEMXINTUNRESERVERANGE_DDK25,
+         .mm_map_pages = PVR_SRV_BRIDGE_MM_DEVMEMXINTMAPPAGES_DDK25,
+         .mm_unmap_pages = PVR_SRV_BRIDGE_MM_DEVMEMXINTUNMAPPAGES_DDK25,
+         .dmabuf_export = PVR_SRV_BRIDGE_DMABUF_PHYSMEMEXPORTDMABUF_DDK25,
+         .rgxcmp_kick_cdm = PVR_SRV_BRIDGE_RGXCMP_RGXKICKCDM_DDK25,
+         .mm_devmem_reserve_range_and_map_pmr =
+            PVR_SRV_BRIDGE_MM_DEVMEMINTRESERVERANGEANDMAPPMR_DDK25,
+         .mm_devmem_unreserve_range =
+            PVR_SRV_BRIDGE_MM_DEVMEMINTUNRESERVERANGE_DDK25,
+         .rgxta3d_create_hwrt_dataset =
+            PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEHWRTDATASET_DDK25,
+         .rgxta3d_destroy_hwrt_dataset =
+            PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYHWRTDATASET_DDK25,
+         .rgxta3d_create_free_list =
+            PVR_SRV_BRIDGE_RGXTA3D_RGXCREATEFREELIST_DDK25,
+         .rgxta3d_destroy_free_list =
+            PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYFREELIST_DDK25,
+         .rgxta3d_create_render_context =
+            PVR_SRV_BRIDGE_RGXTA3D_RGXCREATERENDERCONTEXT_DDK25,
+         .rgxta3d_destroy_render_context =
+            PVR_SRV_BRIDGE_RGXTA3D_RGXDESTROYRENDERCONTEXT_DDK25,
+         .rgxta3d_kick_ta3d2 = PVR_SRV_BRIDGE_RGXTA3D_RGXKICKTA3D2_DDK25,
       },
       {
          .ddk_major = 26U,
@@ -1211,6 +1460,15 @@ VkResult pvr_srv_connection_create(int fd,
                                    uint64_t *const bvnc_out,
                                    bool *const ddk26_release_out);
 void pvr_srv_connection_destroy(int fd);
+
+VkResult pvr_srv_event_object_open(int fd,
+                                   const struct pvr_srv_abi *abi,
+                                   void **const global_event_out,
+                                   void **const os_event_out);
+void pvr_srv_event_object_close(int fd, void *global_event, void *os_event);
+/* Returns VK_TIMEOUT if nothing was signaled within timeout_us. */
+VkResult
+pvr_srv_event_object_wait(int fd, void *os_event, uint64_t timeout_us);
 
 VkResult pvr_srv_get_multicore_info(int fd,
                                     uint32_t caps_size,
