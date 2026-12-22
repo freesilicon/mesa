@@ -71,6 +71,8 @@ main(void)
       PVR_DIAG_OP_END(tok);
       PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_GFX);
       PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_GS);
+      PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_B2I);
+      PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_FBCDC_DST);
       PVR_DIAG_IND_TESS_OVF_ADD(128ULL, 64ULL);
       PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(4096ULL, 24576ULL, 2ULL);
    }
@@ -79,6 +81,10 @@ main(void)
                               memory_order_relaxed) == 0U);
    for (int i = 0; i < PVR_DIAG_IND_REASON_COUNT; i++) {
       CHECK(atomic_load_explicit(&g_diag.ind_rsn_count[i],
+                                 memory_order_relaxed) == 0U);
+   }
+   for (int i = 0; i < PVR_DIAG_XFER_REASON_COUNT; i++) {
+      CHECK(atomic_load_explicit(&g_diag.xfer_rsn_count[i],
                                  memory_order_relaxed) == 0U);
    }
    CHECK(atomic_load_explicit(&g_diag.max_tess_ovf_patches,
@@ -195,6 +201,24 @@ main(void)
    PVR_DIAG_IND_RSN_ADD(PVR_DIAG_IND_W_ERR);
    PVR_DIAG_IND_RSN_ADD((enum pvr_diag_ind_reason)99);
 
+   /* Transfer CPU-fallback reason counters + out-of-bounds clamp. */
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_CB);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_CI);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_CI);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_B2I);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_B2I);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_B2I);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_I2B);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_CC);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_CDS);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_FB);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_UB);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_BLT);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_FBCDC_SRC);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_FBCDC_DST);
+   PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_FBCDC_DST);
+   PVR_DIAG_XFER_RSN_ADD((enum pvr_diag_xfer_reason)99);
+
    /* Verify fence_wait_count == sum(wait_reason_count). */
    uint64_t wait_sum = 0U;
    for (int i = 0; i < PVR_DIAG_WAIT_REASON_COUNT; i++) {
@@ -238,7 +262,10 @@ main(void)
                       "\"max_tess_ovf_tot_v\":2048,\"max_tess_ovf_tot_i\":6144,"
                       "\"tess_ovf_reg_draws\":3,"
                       "\"w_args\":1,\"w_comp_gs\":2,\"w_comp_tess\":3,"
-                      "\"w_tail\":1,\"w_err\":1}}") != NULL);
+                      "\"w_tail\":1,\"w_err\":1},") != NULL);
+   CHECK(strstr(line, "\"xfer_rsn\":{\"cb\":1,\"ci\":2,\"b2i\":3,"
+                      "\"i2b\":1,\"cc\":1,\"cds\":1,\"fb\":1,\"ub\":1,"
+                      "\"blt\":1,\"fbcdc_src\":1,\"fbcdc_dst\":2}}") != NULL);
    CHECK(strstr(line, "\"wait_ms\":{\"app\":1,\"xfer\":11,\"qry\":3,"
                       "\"ind\":13,\"tess\":4,\"ext\":6,\"int\":7}") != NULL);
 
@@ -266,6 +293,10 @@ main(void)
    }
    for (int i = 0; i < PVR_DIAG_IND_REASON_COUNT; i++) {
       atomic_store_explicit(&g_diag.ind_rsn_count[i], UINT64_MAX,
+                            memory_order_relaxed);
+   }
+   for (int i = 0; i < PVR_DIAG_XFER_REASON_COUNT; i++) {
+      atomic_store_explicit(&g_diag.xfer_rsn_count[i], UINT64_MAX,
                             memory_order_relaxed);
    }
    atomic_store_explicit(&g_diag.max_tess_ovf_patches, UINT64_MAX,
@@ -297,6 +328,10 @@ main(void)
    }
    for (int i = 0; i < PVR_DIAG_IND_REASON_COUNT; i++) {
       CHECK(atomic_load_explicit(&g_diag.ind_rsn_count[i],
+                                 memory_order_relaxed) == 0U);
+   }
+   for (int i = 0; i < PVR_DIAG_XFER_REASON_COUNT; i++) {
+      CHECK(atomic_load_explicit(&g_diag.xfer_rsn_count[i],
                                  memory_order_relaxed) == 0U);
    }
    CHECK(atomic_load_explicit(&g_diag.max_tess_ovf_patches,
@@ -533,6 +568,11 @@ main(void)
       for (int i = 0; i < PVR_DIAG_IND_REASON_COUNT; i++) {
          atomic_store_explicit(&g_diag.ind_rsn_count[i],
                                3000000000ULL + (uint64_t)i,
+                               memory_order_relaxed);
+      }
+      for (int i = 0; i < PVR_DIAG_XFER_REASON_COUNT; i++) {
+         atomic_store_explicit(&g_diag.xfer_rsn_count[i],
+                               9000000000ULL + (uint64_t)i,
                                memory_order_relaxed);
       }
       atomic_store_explicit(&g_diag.max_tess_ovf_patches, 4000000000ULL,

@@ -9,7 +9,7 @@
  *   1. Android system property "debug.freepvr.telemetry" == "1" (primary)
  *   2. Environment variable "FREEPVR_DIAG_TELEMETRY" == "1" (fallback)
  *
- * Emits compact (<= 2 KB) schema v1 single-line JSON at ~1 Hz over Android
+ * Emits compact (<= 3 KB) schema v1 single-line JSON at ~1 Hz over Android
  * liblog under the "FreePVRStats" tag. Holds no driver locks and makes no
  * Vulkan calls from the reporter thread.
  */
@@ -44,7 +44,7 @@
 #define PVR_DIAG_INTERVAL_NS    1000000000ULL
 #define PVR_DIAG_SLOW_OP_MS       100ULL
 #define PVR_DIAG_COMPILE_STALL_MS 2000ULL
-#define PVR_DIAG_LINE_MAX         2048
+#define PVR_DIAG_LINE_MAX         3072
 
 struct pvr_diag_inflight_slot {
    _Atomic uint8_t state;
@@ -83,6 +83,7 @@ struct pvr_diag_state {
    _Atomic uint64_t wait_reason_ns[PVR_DIAG_WAIT_REASON_COUNT];
    _Atomic uint64_t sub_cmd_count[PVR_DIAG_SUB_COUNT];
    _Atomic uint64_t ind_rsn_count[PVR_DIAG_IND_REASON_COUNT];
+   _Atomic uint64_t xfer_rsn_count[PVR_DIAG_XFER_REASON_COUNT];
    _Atomic uint64_t max_tess_ovf_patches;
    _Atomic uint64_t max_tess_ovf_lvl;
    _Atomic uint64_t max_tess_ovf_tot_v;
@@ -259,6 +260,10 @@ static void pvr_diag_reset_counters(void)
       atomic_store_explicit(&g_diag.ind_rsn_count[i], 0U,
                             memory_order_relaxed);
    }
+   for (int i = 0; i < PVR_DIAG_XFER_REASON_COUNT; i++) {
+      atomic_store_explicit(&g_diag.xfer_rsn_count[i], 0U,
+                            memory_order_relaxed);
+   }
    atomic_store_explicit(&g_diag.max_tess_ovf_patches, 0U,
                          memory_order_relaxed);
    atomic_store_explicit(&g_diag.max_tess_ovf_lvl, 0U,
@@ -339,6 +344,11 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
    for (int i = 0; i < PVR_DIAG_IND_REASON_COUNT; i++) {
       ind_rsn[i] = atomic_load_explicit(&g_diag.ind_rsn_count[i],
                                         memory_order_relaxed);
+   }
+   uint64_t xfer_rsn[PVR_DIAG_XFER_REASON_COUNT];
+   for (int i = 0; i < PVR_DIAG_XFER_REASON_COUNT; i++) {
+      xfer_rsn[i] = atomic_load_explicit(&g_diag.xfer_rsn_count[i],
+                                         memory_order_relaxed);
    }
    const uint64_t max_tess_ovf_patches =
       atomic_load_explicit(&g_diag.max_tess_ovf_patches, memory_order_relaxed);
@@ -454,7 +464,12 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       ",\"tess_ovf_reg_draws\":%" PRIu64
       ",\"w_args\":%" PRIu64 ",\"w_comp_gs\":%" PRIu64
       ",\"w_comp_tess\":%" PRIu64 ",\"w_tail\":%" PRIu64
-      ",\"w_err\":%" PRIu64 "}%s}",
+      ",\"w_err\":%" PRIu64 "},"
+      "\"xfer_rsn\":{\"cb\":%" PRIu64 ",\"ci\":%" PRIu64
+      ",\"b2i\":%" PRIu64 ",\"i2b\":%" PRIu64 ",\"cc\":%" PRIu64
+      ",\"cds\":%" PRIu64 ",\"fb\":%" PRIu64 ",\"ub\":%" PRIu64
+      ",\"blt\":%" PRIu64 ",\"fbcdc_src\":%" PRIu64
+      ",\"fbcdc_dst\":%" PRIu64 "}%s}",
       PVR_DIAG_SCHEMA_VERSION, seq, (int)getpid(), epoch, now_ns,
       compile_count, compile_ns,
       fence_wait_count, fence_wait_ns,
@@ -484,6 +499,12 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       ind_rsn[PVR_DIAG_IND_W_ARGS], ind_rsn[PVR_DIAG_IND_W_COMP_GS],
       ind_rsn[PVR_DIAG_IND_W_COMP_TESS], ind_rsn[PVR_DIAG_IND_W_TAIL],
       ind_rsn[PVR_DIAG_IND_W_ERR],
+      xfer_rsn[PVR_DIAG_XFER_CB], xfer_rsn[PVR_DIAG_XFER_CI],
+      xfer_rsn[PVR_DIAG_XFER_B2I], xfer_rsn[PVR_DIAG_XFER_I2B],
+      xfer_rsn[PVR_DIAG_XFER_CC], xfer_rsn[PVR_DIAG_XFER_CDS],
+      xfer_rsn[PVR_DIAG_XFER_FB], xfer_rsn[PVR_DIAG_XFER_UB],
+      xfer_rsn[PVR_DIAG_XFER_BLT], xfer_rsn[PVR_DIAG_XFER_FBCDC_SRC],
+      xfer_rsn[PVR_DIAG_XFER_FBCDC_DST],
       compile_stall_json);
 
    if (n <= 0 || n >= (int)line_size)
@@ -748,6 +769,15 @@ pvr_volcanic_diag_telemetry_ind_reason(enum pvr_diag_ind_reason reason)
 {
    if ((uint32_t)reason < PVR_DIAG_IND_REASON_COUNT) {
       atomic_fetch_add_explicit(&g_diag.ind_rsn_count[reason], 1U,
+                                memory_order_relaxed);
+   }
+}
+
+void
+pvr_volcanic_diag_telemetry_xfer_reason(enum pvr_diag_xfer_reason reason)
+{
+   if ((uint32_t)reason < PVR_DIAG_XFER_REASON_COUNT) {
+      atomic_fetch_add_explicit(&g_diag.xfer_rsn_count[reason], 1U,
                                 memory_order_relaxed);
    }
 }
