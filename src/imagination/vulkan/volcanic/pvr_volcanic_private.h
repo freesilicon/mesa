@@ -1809,6 +1809,12 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
    const VkBufferImageCopy2 *region,
    bool to_image,
    uint64_t *rej_mask_out);
+bool pvr_volcanic_try_gpu_twiddle3d_b2i(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_buffer *buf,
+   struct pvr_image *img,
+   const VkBufferImageCopy2 *region,
+   uint64_t *rej_mask_out);
 bool pvr_volcanic_try_gpu_bptc_b2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_buffer *buf,
