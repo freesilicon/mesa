@@ -2482,8 +2482,13 @@ static bool volcanic_cs_ap_atomics_eligible(nir_shader *nir,
                                             bool *has_atomics_out,
                                             bool *all_supported_out)
 {
+   /* Keep ISA_AP within the 10-bit CS dword range after reserving the CSF4 prefix. */
+   const unsigned ap_prefix =
+      ALIGN_POT((PCO_VOLCANIC_CSF4_MULTISLOT_SLOT_CS_REG + 1U) * 4U, 16U);
+   const unsigned ap_max_bytes =
+      MIN2(max_bytes, 4096U > ap_prefix ? 4096U - ap_prefix : 0U);
    bool has_atomics = false;
-   bool all_supported = nir->info.shared_size <= max_bytes;
+   bool all_supported = nir->info.shared_size <= ap_max_bytes;
 
    nir_foreach_function_impl (impl, nir) {
       nir_foreach_block (block, impl) {
@@ -2508,13 +2513,15 @@ static bool volcanic_cs_ap_atomics_eligible(nir_shader *nir,
             if (intr->intrinsic == nir_intrinsic_shared_atomic ||
                 intr->intrinsic == nir_intrinsic_shared_atomic_swap) {
                nir_src *off_src = nir_get_io_offset_src(intr);
+               uint64_t base = nir_intrinsic_has_base(intr) ?
+                  (uint64_t)(uint32_t)nir_intrinsic_base(intr) : 0U;
                if (nir_src_is_const(*off_src)) {
-                  uint32_t byte_off = nir_src_as_uint(*off_src);
-                  if (nir_intrinsic_has_base(intr))
-                     byte_off += nir_intrinsic_base(intr);
-                  if ((byte_off & 3U) != 0U || byte_off >= max_bytes ||
+                  uint64_t byte_off = nir_src_as_uint(*off_src) + base;
+                  if ((byte_off & 3U) != 0U || byte_off >= ap_max_bytes ||
                       (byte_off >> 2) > 1023U)
                      all_supported = false;
+               } else if (base >= ap_max_bytes || (base >> 2) > 1023U) {
+                  all_supported = false;
                }
             }
          }
