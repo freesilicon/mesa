@@ -1143,6 +1143,8 @@ struct pvr_volcanic_sub_cmd {
    VkClearDepthStencilValue ds_clear_value;
    uint64_t isp_zlsctl;
    uint64_t zls_words[3];
+   uint64_t pr_isp_zlsctl;
+   uint64_t pr_zls_words[3];
    pvr_dev_addr_t zls_ds_addr;
    uint32_t zls_array_pitch;
    pvr_dev_addr_t isp_zload_store_base;
@@ -1160,6 +1162,7 @@ struct pvr_volcanic_sub_cmd {
    uint32_t pbe_state_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
    uint64_t pbe_reg_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
    uint64_t pds_bgnd[3];
+   uint64_t pds_pr_bgnd[3];
    uint32_t usc_clear_register[8];
    bool hw_color_clear_active;
    bool needs_bgnd_color_clear;
