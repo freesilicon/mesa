@@ -4685,14 +4685,18 @@ static bool vmap_sr(const struct pvr_device_info *dev_info,
       *volcanic_sr_out = PCO_VOLCANIC_SR_TIMER_LO;
       return true;
    case PCO_SR_X_P:
-   case PCO_SR_X_S:
    case PCO_SR_TILE_X_P:
       *volcanic_sr_out = PCO_VOLCANIC_SR_PIX_X;
       return true;
+   case PCO_SR_X_S:
+      *volcanic_sr_out = PCO_VOLCANIC_SR_POS_SAMPLE_X;
+      return true;
    case PCO_SR_Y_P:
-   case PCO_SR_Y_S:
    case PCO_SR_TILE_Y_P:
       *volcanic_sr_out = PCO_VOLCANIC_SR_PIX_Y;
+      return true;
+   case PCO_SR_Y_S:
+      *volcanic_sr_out = PCO_VOLCANIC_SR_POS_SAMPLE_Y;
       return true;
    case PCO_SR_RENDER_TGT_ID:
       *volcanic_sr_out = PCO_VOLCANIC_SR_RENDER_TGT_ID;
@@ -9771,7 +9775,66 @@ imadd64_unfolded:
       break;
    }
 
-   case PCO_OP_UBFE:
+   case PCO_OP_UBFE: {
+      struct pco_volcanic_reg dst, s0, s1, s2;
+      if (!vmap_ref(vc, instr->dest[0], &dst) ||
+          !vmap_ref(vc, instr->src[0], &s0) ||
+          !vmap_ref(vc, instr->src[1], &s1) ||
+          !vmap_ref(vc, instr->src[2], &s2))
+         return false;
+
+      uint32_t off = 0U, width = 0U;
+      if (vresolve_const_u32(vc, instr->src[1], &off) &&
+          vresolve_const_u32(vc, instr->src[2], &width)) {
+         if (width == 0U || off >= 32U) {
+            return vemit_reg_copy(vc, cc, dst,
+                                  pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                                  false, false, false);
+         }
+         const uint32_t mask = (width >= 32U) ? UINT32_MAX : ((1U << width) - 1U);
+         struct pco_volcanic_reg val = s0;
+         if (off > 0U) {
+            struct pco_volcanic_reg c_off;
+            if (!vemit_const_u32(vc, off, &c_off) ||
+                !vemit_bit_lsr_u32(vc, cc, dst, val, c_off))
+               return false;
+            val = dst;
+         }
+         if (mask != UINT32_MAX) {
+            struct pco_volcanic_reg c_mask;
+            if (!vemit_const_u32(vc, mask, &c_mask) ||
+                !vemit_bit_lut2(vc, cc, 0x8888U, dst, val, c_mask))
+               return false;
+         } else if (off == 0U) {
+            if (!vemit_reg_copy(vc, cc, dst, val, false, false, false))
+               return false;
+         }
+         break;
+      }
+
+      /* Dynamic UBFE: (val >> (off & 31)) & (~0u >> ((32 - width) & 31)).
+       * Callers from NIR guard width == 0 via bcsel.
+       */
+      struct pco_volcanic_reg r_amt, r_sh, c_32;
+      struct pco_volcanic_reg sc_1f = pco_vreg(PCO_VOLCANIC_BANK_SC, 78);
+      if (!vemit_alloc_scratch_temp(vc, &r_amt) ||
+          !vemit_alloc_scratch_temp(vc, &r_sh) ||
+          !vemit_const_u32(vc, 32U, &c_32) ||
+          !vemit_bit_lut2(vc, cc, 0x8888U, r_amt, s1, sc_1f) ||
+          !vemit_bit_lsr_u32(vc, cc, r_sh, s0, r_amt) ||
+          !vemit_reg_copy(vc, cc, r_amt, c_32, false, false, false) ||
+          !vemit_stage_src(vc, cc, int_src01_ranges,
+                           ARRAY_SIZE(int_src01_ranges), &s2) ||
+          !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, r_amt, r_amt,
+                         false, false, s2, true, false) ||
+          !vemit_bit_lut2(vc, cc, 0x8888U, r_amt, r_amt, sc_1f) ||
+          !vemit_bit_lsr_u32(vc, cc, r_amt,
+                             pco_vreg(PCO_VOLCANIC_BANK_SC, 36), r_amt) ||
+          !vemit_bit_lut2(vc, cc, 0x8888U, dst, r_sh, r_amt))
+         return false;
+      break;
+   }
+
    case PCO_OP_IBFE: {
       struct pco_volcanic_reg dst, s0, s1, s2;
       if (!vmap_ref(vc, instr->dest[0], &dst) ||
