@@ -1215,7 +1215,7 @@ static void test_61_bcn_multimip_separate_submits(
          const VkBufferImageCopy reg = {
             .bufferOffset = 0U,
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
-            .imageExtent = { with_src ? 16U : 6U, with_src ? 16U : 6U, 1U },
+            .imageExtent = { 6U, 6U, 1U },
          };
          p_vkCmdCopyBufferToImage(cmd, src_buf, img,
                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &reg);
