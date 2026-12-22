@@ -4281,6 +4281,52 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    return VK_SUCCESS;
 }
 
+VkResult pvr_volcanic_run_internal_cmd_buffer(
+   struct pvr_device *device,
+   struct pvr_queue *queue,
+   struct pvr_volcanic_cmd_buffer *cmd_buffer)
+{
+   if (!queue)
+      return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
+
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sub_cmd,
+                        &cmd_buffer->sub_cmds, link) {
+      VkResult res = VK_SUCCESS;
+      if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
+         if (pvr_csb_is_empty(&sub_cmd->control_stream))
+            continue;
+         res = pvr_volcanic_run_internal_compute(device, queue, sub_cmd);
+      } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+         if (!queue->gfx_ctx)
+            return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
+         if (sub_cmd->draw_count == 0U && sub_cmd->color_clear_mask == 0U &&
+             !sub_cmd->depth_clear && !sub_cmd->stencil_clear)
+            continue;
+         bool ext_wait = false;
+         bool imp_wait = false;
+         bool kicked = false;
+         res = pvr_volcanic_submit_graphics_sub_cmd(device,
+                                                    queue,
+                                                    sub_cmd,
+                                                    true,
+                                                    false,
+                                                    false,
+                                                    &ext_wait,
+                                                    &imp_wait,
+                                                    &kicked);
+         if (res == VK_SUCCESS && kicked) {
+            PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INTERNAL);
+            res = pvr_volcanic_wait_queue_sync_complete(queue);
+         }
+      }
+      if (res != VK_SUCCESS)
+         return res;
+   }
+
+   pvr_volcanic_clear_geom_wait_sync(device, queue);
+   return VK_SUCCESS;
+}
+
 #define PVR_VOLCANIC_BATCH_SEEN_CAP 512U
 #define PVR_VOLCANIC_BATCH_SEEN_MAX_LOAD 384U
 #define PVR_VOLCANIC_BATCH_LINEAR_LIMIT 4U
@@ -5567,7 +5613,9 @@ static VkResult pvr_volcanic_submit_transfer_sub_cmd(
    /* The previous GPU job or merged semaphore wait owns this dependency.
     * vk_sync_wait handles DRM syncobjs that implement only wait_many.
     */
-   if (queue->volcanic_wait_sync) {
+   if (queue->volcanic_wait_sync ||
+       __atomic_load_n(&queue->volcanic_wait_sync_seq, __ATOMIC_ACQUIRE) <
+          __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_ACQUIRE)) {
       PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_TRANSFER);
       VkResult result = pvr_volcanic_wait_queue_sync_complete(queue);
       if (result != VK_SUCCESS)
@@ -6465,6 +6513,14 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                      goto out;
                   PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_GFX);
                } else {
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+                  if (PVR_DIAG_ENABLED()) {
+                     const uint32_t spec_rej =
+                        pvr_volcanic_sub_cmd_spec_reject_mask(sub_cmd);
+                     if (spec_rej != 0U)
+                        PVR_DIAG_SPEC_REJ_ADD(spec_rej);
+                  }
+#endif
                   result = pvr_volcanic_submit_indirect(queue,
                                                         cmd_buffer,
                                                         sub_cmd,

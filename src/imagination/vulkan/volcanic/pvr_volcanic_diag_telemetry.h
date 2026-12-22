@@ -72,6 +72,63 @@ enum pvr_diag_xfer_reason {
    PVR_DIAG_XFER_REASON_COUNT = 11,
 };
 
+/* Bitmask values for ind_rsn.spec_rej_mask (bitwise OR since epoch) and
+ * ind_rsn.spec_rej_last (last rejected sub_cmd). Only recorded when a sub_cmd
+ * containing PVR_VOLCANIC_DRAW_TESS takes the indirect fallback branch in
+ * pvr_volcanic_queue.c instead of pvr_volcanic_submit_speculative_tess().
+ */
+enum pvr_diag_spec_rej_bit {
+   /* Sub-command metadata gates (pvr_volcanic_sub_cmd_spec_meta_ok). */
+   PVR_DIAG_SPEC_REJ_SIMULTANEOUS_USE  = 1U << 0,
+   PVR_DIAG_SPEC_REJ_HAS_XFB_WRITES    = 1U << 1,
+   PVR_DIAG_SPEC_REJ_HAS_MEM_WRITE     = 1U << 2,
+   PVR_DIAG_SPEC_REJ_HAS_STORAGE_WRITE = 1U << 3,
+   PVR_DIAG_SPEC_REJ_HAS_MID_RP_BARR   = 1U << 4,
+   PVR_DIAG_SPEC_REJ_WRITES_EXT_IMP_BO = 1U << 5,
+   PVR_DIAG_SPEC_REJ_QUERY_OPS         = 1U << 6,
+   PVR_DIAG_SPEC_REJ_TIMESTAMP_OPS     = 1U << 7,
+   PVR_DIAG_SPEC_REJ_VIS_TEST          = 1U << 8,
+
+   /* Submit-time sub-command and pre-compute GS/tess gates. */
+   PVR_DIAG_SPEC_REJ_NO_SPEC_FLAG      = 1U << 9,
+   PVR_DIAG_SPEC_REJ_NO_RT_OR_DCE_MAPS = 1U << 10,
+   PVR_DIAG_SPEC_REJ_GS_SUB_MISSING    = 1U << 11,
+   PVR_DIAG_SPEC_REJ_GS_SUB_SIDE_FX    = 1U << 12,
+
+   /* Loaded-attachment replay idempotency gates. */
+   PVR_DIAG_SPEC_REJ_STENCIL_WRITE     = 1U << 13,
+   PVR_DIAG_SPEC_REJ_COLOR_LOAD        = 1U << 14,
+   PVR_DIAG_SPEC_REJ_DEPTH_LOAD_WRITE  = 1U << 15,
+   PVR_DIAG_SPEC_REJ_LOAD_BLOCKED      = 1U << 16,
+   PVR_DIAG_SPEC_REJ_LOAD_MODE_UNSAFE  = 1U << 17,
+
+   /* Per-draw indirect_draws[] checks. */
+   PVR_DIAG_SPEC_REJ_DRAW_NON_TESS     = 1U << 18,
+   PVR_DIAG_SPEC_REJ_DRAW_XFB_ACTIVE   = 1U << 19,
+   PVR_DIAG_SPEC_REJ_DRAW_NOT_SPEC     = 1U << 20,
+   PVR_DIAG_SPEC_REJ_DRAW_NO_CMD_MAP   = 1U << 21,
+   PVR_DIAG_SPEC_REJ_DRAW_BAD_OFFSET   = 1U << 22,
+
+   /* Recording-time rejections (propagated via sub_cmd->spec_rej_rec_mask). */
+   PVR_DIAG_SPEC_REJ_REC_COUNT_ONLY    = 1U << 23,
+   PVR_DIAG_SPEC_REJ_REC_TESS_HAS_GS   = 1U << 24,
+   PVR_DIAG_SPEC_REJ_REC_XFB_ACTIVE    = 1U << 25,
+   PVR_DIAG_SPEC_REJ_REC_NO_MAPS       = 1U << 26,
+   PVR_DIAG_SPEC_REJ_REC_MULTI_SLICE   = 1U << 27,
+
+   /* Sub-reasons for PVR_DIAG_SPEC_REJ_LOAD_BLOCKED (recording time). */
+   PVR_DIAG_SPEC_REJ_LOAD_BLK_BLEND    = 1U << 28,
+   PVR_DIAG_SPEC_REJ_LOAD_BLK_MASK     = 1U << 29,
+   PVR_DIAG_SPEC_REJ_LOAD_BLK_DEPTH_OP = 1U << 30,
+   PVR_DIAG_SPEC_REJ_LOAD_BLK_MIX_CLR  = 1U << 31,
+};
+
+#define PVR_DIAG_SPEC_REJ_LOAD_BLK_MASK_ALL \
+   (PVR_DIAG_SPEC_REJ_LOAD_BLK_BLEND | \
+    PVR_DIAG_SPEC_REJ_LOAD_BLK_MASK | \
+    PVR_DIAG_SPEC_REJ_LOAD_BLK_DEPTH_OP | \
+    PVR_DIAG_SPEC_REJ_LOAD_BLK_MIX_CLR)
+
 enum pvr_diag_compile_stage {
    PVR_DIAG_STAGE_NONE = 0,
    PVR_DIAG_STAGE_VERT = 1,
@@ -122,6 +179,8 @@ void
 pvr_volcanic_diag_telemetry_ind_reason(enum pvr_diag_ind_reason reason);
 void
 pvr_volcanic_diag_telemetry_xfer_reason(enum pvr_diag_xfer_reason reason);
+void
+pvr_volcanic_diag_telemetry_spec_rej(uint64_t mask);
 void
 pvr_volcanic_diag_telemetry_tess_ovf(uint64_t patches, uint64_t max_level);
 void
@@ -217,6 +276,18 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
    do { \
       if (pvr_volcanic_diag_telemetry_is_enabled()) \
          pvr_volcanic_diag_telemetry_xfer_reason(_reason); \
+   } while (0)
+
+#define PVR_DIAG_SPEC_REJ_ADD(_mask) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_spec_rej((_mask)); \
+   } while (0)
+
+#define PVR_DIAG_SPEC_REJ_REC_OR(_sub, _bits) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         (_sub)->spec_rej_rec_mask |= (_bits); \
    } while (0)
 
 #define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
@@ -360,6 +431,8 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
 #define PVR_DIAG_SUB_ADD(_type) ((void)(_type))
 #define PVR_DIAG_IND_RSN_ADD(_reason) ((void)(_reason))
 #define PVR_DIAG_XFER_RSN_ADD(_reason) ((void)(_reason))
+#define PVR_DIAG_SPEC_REJ_ADD(_mask) ((void)(_mask))
+#define PVR_DIAG_SPEC_REJ_REC_OR(_sub, _bits) ((void)(_sub), (void)(_bits))
 #define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
    ((void)(_patches), (void)(_lvl))
 #define PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(_tot_v, _tot_i, _reg_draws) \
