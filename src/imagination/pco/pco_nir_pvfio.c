@@ -1167,6 +1167,12 @@ xfb_output_info_for_varying(const nir_shader *shader, gl_varying_slot location)
    return NULL;
 }
 
+static bool
+alloc_free_varying_slots(const nir_shader *producer,
+                         const nir_shader *consumer,
+                         unsigned num_slots,
+                         gl_varying_slot *out_slot);
+
 /**
  * \brief Vertex shader point size pass for xfb.
  *
@@ -1197,11 +1203,9 @@ bool pco_nir_point_size_xfb(nir_shader *shader)
       return nir_no_progress(impl);
 
    /* Find unused varying slot to use and create the new variable. */
-   gl_varying_slot clone_slot = VARYING_SLOT_VAR0;
-   nir_foreach_shader_out_variable (var, shader) {
-      clone_slot = MAX2(clone_slot, var->data.location + 1);
-   }
-   assert(clone_slot < VARYING_SLOT_MAX);
+   gl_varying_slot clone_slot;
+   if (!alloc_free_varying_slots(shader, NULL, 1, &clone_slot))
+      return nir_no_progress(impl);
 
    nir_create_variable_with_location(shader,
                                      nir_var_shader_out,
@@ -1552,7 +1556,7 @@ bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer)
    }
 
    /* Skip if clip/cull comps aren't actually consumed. */
-   if (!clip_cull_comps)
+   if (!clip_cull_comps || (!consumer && !producer->xfb_info))
       return false;
 
    const glsl_type *clone_var_type =
@@ -1600,7 +1604,7 @@ bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer)
                                  swap_clip_cull_load,
                                  nir_metadata_control_flow,
                                  clone_var);
-   } else {
+   } else if (producer->xfb_info) {
       /* TODO: we do this in this manner because of the cloned clip/cull
        * array(s) being "scalarised" to one varying per element... there are
        * better ways.

@@ -18971,6 +18971,147 @@ int main(void)
          ralloc_free(vs.shader);
          ralloc_free(fs.shader);
       }
+
+      /* Case 7: VS-only (consumer == NULL) with xfb_info == NULL must not
+       * dereference producer->xfb_info and must skip cloning entirely.
+       */
+      {
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_clip_no_consumer_no_xfb");
+         nir_variable *clip_out = nir_variable_create(
+            vs.shader, nir_var_shader_out,
+            glsl_array_type(glsl_float_type(), 2, 0), "clip_out");
+         clip_out->data.location = VARYING_SLOT_CLIP_DIST0;
+         clip_out->data.compact = true;
+         for (unsigned i = 0; i < 2; i++) {
+            nir_deref_instr *d = nir_build_deref_array_imm(
+               &vs, nir_build_deref_var(&vs, clip_out), i);
+            nir_store_deref(&vs, d, nir_imm_float(&vs, (float)i), 0x1);
+         }
+         vs.shader->info.clip_distance_array_size = 2;
+         vs.shader->xfb_info = NULL;
+
+         bool linked = pco_nir_link_clip_cull_vars(vs.shader, NULL);
+         test_check(!linked,
+                    "clip_cull skips cloning when consumer == NULL and xfb_info == NULL");
+         unsigned out_count = 0;
+         nir_foreach_shader_out_variable (var, vs.shader) {
+            test_check(var == clip_out,
+                       "clip_cull creates no clone varying without consumer or xfb_info");
+            out_count++;
+         }
+         test_check(out_count == 1,
+                    "clip_cull leaves producer outputs unchanged without consumer or xfb_info");
+         nir_validate_shader(vs.shader, "vs_clip_no_consumer_no_xfb");
+         ralloc_free(vs.shader);
+      }
+
+      /* Case 8: pco_nir_point_size_xfb() must allocate via
+       * alloc_free_varying_slots() instead of max(location + 1).
+       */
+      {
+         /* Subcase 8a: VAR31 occupied and VAR0 free -> picks VAR0. */
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_psiz_xfb_var31");
+         nir_variable *v31 = nir_variable_create(
+            vs.shader, nir_var_shader_out, glsl_vec4_type(), "v31");
+         v31->data.location = VARYING_SLOT_VAR31;
+         nir_store_output(&vs, nir_imm_float(&vs, 4.0f), nir_imm_int(&vs, 0),
+                          .base = 0, .range = 1, .write_mask = 1,
+                          .component = 0, .src_type = nir_type_float32,
+                          .io_semantics = {
+                             .location = VARYING_SLOT_PSIZ,
+                             .num_slots = 1,
+                          });
+         nir_xfb_info *xfb = rzalloc_size(vs.shader, nir_xfb_info_size(1));
+         xfb->output_count = 1;
+         xfb->outputs[0] = (nir_xfb_output_info){
+            .location = VARYING_SLOT_PSIZ,
+            .component_mask = 0x1,
+         };
+         vs.shader->xfb_info = xfb;
+
+         bool progress = pco_nir_point_size_xfb(vs.shader);
+         test_check(progress, "point_size_xfb succeeds when VAR31 occupied and VAR0 free");
+         test_check(vs.shader->xfb_info->outputs[0].location == VARYING_SLOT_VAR0,
+                    "point_size_xfb picks free VAR0 instead of overflowing past VAR31");
+         nir_foreach_shader_out_variable (var, vs.shader) {
+            test_check(var->data.location < VARYING_SLOT_MAX,
+                       "point_size_xfb emits no output >= VARYING_SLOT_MAX");
+         }
+         nir_validate_shader(vs.shader, "vs_psiz_xfb_var31");
+         ralloc_free(vs.shader);
+      }
+      {
+         /* Subcase 8b: multi-slot vec4[4] at VAR0 -> picks VAR4. */
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_psiz_xfb_multislot");
+         nir_variable *arr = nir_variable_create(
+            vs.shader, nir_var_shader_out,
+            glsl_array_type(glsl_vec4_type(), 4, 0), "arr");
+         arr->data.location = VARYING_SLOT_VAR0;
+         nir_store_output(&vs, nir_imm_float(&vs, 2.0f), nir_imm_int(&vs, 0),
+                          .base = 0, .range = 1, .write_mask = 1,
+                          .component = 0, .src_type = nir_type_float32,
+                          .io_semantics = {
+                             .location = VARYING_SLOT_PSIZ,
+                             .num_slots = 1,
+                          });
+         nir_xfb_info *xfb = rzalloc_size(vs.shader, nir_xfb_info_size(1));
+         xfb->output_count = 1;
+         xfb->outputs[0] = (nir_xfb_output_info){
+            .location = VARYING_SLOT_PSIZ,
+            .component_mask = 0x1,
+         };
+         vs.shader->xfb_info = xfb;
+
+         bool progress = pco_nir_point_size_xfb(vs.shader);
+         test_check(progress, "point_size_xfb succeeds alongside vec4[4] at VAR0");
+         test_check(vs.shader->xfb_info->outputs[0].location == VARYING_SLOT_VAR0 + 4,
+                    "point_size_xfb does not overlap vec4[4] at VAR0..VAR3");
+         nir_validate_shader(vs.shader, "vs_psiz_xfb_multislot");
+         ralloc_free(vs.shader);
+      }
+      {
+         /* Subcase 8c: all 32 generic varying slots occupied -> fails cleanly. */
+         nir_builder vs = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+            "vs_psiz_xfb_full");
+         for (unsigned i = 0; i < MAX_VARYING; i++) {
+            nir_variable *v = nir_variable_create(
+               vs.shader, nir_var_shader_out, glsl_vec4_type(), "v");
+            v->data.location = VARYING_SLOT_VAR0 + i;
+         }
+         nir_store_output(&vs, nir_imm_float(&vs, 3.0f), nir_imm_int(&vs, 0),
+                          .base = 0, .range = 1, .write_mask = 1,
+                          .component = 0, .src_type = nir_type_float32,
+                          .io_semantics = {
+                             .location = VARYING_SLOT_PSIZ,
+                             .num_slots = 1,
+                          });
+         nir_xfb_info *xfb = rzalloc_size(vs.shader, nir_xfb_info_size(1));
+         xfb->output_count = 1;
+         xfb->outputs[0] = (nir_xfb_output_info){
+            .location = VARYING_SLOT_PSIZ,
+            .component_mask = 0x1,
+         };
+         vs.shader->xfb_info = xfb;
+
+         bool progress = pco_nir_point_size_xfb(vs.shader);
+         test_check(!progress,
+                    "point_size_xfb returns false when all 32 generic varying slots are occupied");
+         test_check(vs.shader->xfb_info->outputs[0].location == VARYING_SLOT_PSIZ,
+                    "point_size_xfb leaves xfb location untouched when no slot is free");
+         nir_foreach_shader_out_variable (var, vs.shader) {
+            test_check(var->data.location < VARYING_SLOT_MAX,
+                       "point_size_xfb full case emits no output >= VARYING_SLOT_MAX");
+         }
+         nir_validate_shader(vs.shader, "vs_psiz_xfb_full");
+         ralloc_free(vs.shader);
+      }
    }
 
    /* Regression: clone_clip_cull_stores() and swap_clip_cull_load() run in
