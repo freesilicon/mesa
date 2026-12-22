@@ -17,7 +17,10 @@
 #define M 64
 #define K 16
 #define N 16
+/* More tiles spill more. */
+#ifndef TILES
 #define TILES 8
+#endif
 
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer BufA { float16_t a[]; };
