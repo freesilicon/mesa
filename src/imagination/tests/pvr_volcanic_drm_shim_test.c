@@ -4121,6 +4121,75 @@ static void *signal_pipe_thread(void *arg)
    return NULL;
 }
 
+static const uint32_t *suballoc_map(const struct pvr_suballoc_bo *bo)
+{
+   assert(bo && bo->bo->bo->map);
+   return (const uint32_t *)((const uint8_t *)bo->bo->bo->map + bo->offset);
+}
+
+/* A vertex shader which is switched out has to find all of its shared registers
+ * again. Follow the uploaded save program and compare it with the restore DMA.
+ */
+static void check_geom_csw_shareds(const struct pvr_volcanic_render_ctx *ctx,
+                                   unsigned slot)
+{
+   const uint64_t slot_va = ctx->sr_state_bo->vma->dev_addr.addr +
+                            slot * VOLCANIC_LLS_USC_SHARED_REGS_BUFFER_SIZE;
+   const uint32_t *words = suballoc_map(ctx->csw_store_usc_bo[slot]);
+   const unsigned count = ctx->csw_store_usc_bo[slot]->size / sizeof(*words);
+   bool saved[PVR_VOLCANIC_MAX_STAGE_SHAREDS] = { false };
+   uint32_t imm = 0, temps[4] = { 0 };
+   bool end = false;
+
+   for (unsigned pos = 0, len; !end; pos += len) {
+      assert(pos < count);
+      len = pco_volcanic_packet_len(words + pos, count - pos);
+      assert(len && len <= count - pos);
+      switch (pco_volcanic_classify_w0(words[pos])) {
+      case PCO_VOLCANIC_FAM_CTRL: {
+         struct pco_volcanic_ctrl ctrl;
+         assert(pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL));
+         if (ctrl.op == PCO_VOLCANIC_CTRL_LIMM)
+            imm = ctrl.imm;
+         end = ctrl.op == PCO_VOLCANIC_CTRL_END;
+         break;
+      }
+      case PCO_VOLCANIC_FAM_INT: {
+         struct pco_volcanic_int mov;
+         assert(pco_volcanic_decode_int(words + pos, len, &mov, NULL));
+         assert(mov.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                mov.dst0.index < ARRAY_SIZE(temps));
+         temps[mov.dst0.index] = imm;
+         break;
+      }
+      case PCO_VOLCANIC_FAM_DMA: {
+         struct pco_volcanic_dma st;
+         assert(pco_volcanic_decode_dma(words + pos, len, &st, NULL));
+         assert(st.op == PCO_VOLCANIC_DMA_ST);
+         assert(st.data.bank == PCO_VOLCANIC_BANK_SH);
+         assert(st.addr_base.bank == PCO_VOLCANIC_BANK_TEMP && st.addr_base.index == 0);
+         assert(st.addr_off.bank == PCO_VOLCANIC_BANK_TEMP && st.addr_off.index == 3);
+         assert(st.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM);
+         assert((((uint64_t)temps[1] << 32) | temps[0]) == slot_va);
+         assert(temps[3] == st.data.index * 4U);
+         for (unsigned i = 0; i < st.burst_bytes.index / 4U; i++) {
+            assert(st.data.index + i < ARRAY_SIZE(saved));
+            saved[st.data.index + i] = true;
+         }
+         break;
+      }
+      default:
+         assert(!"unexpected packet in the save program");
+      }
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(saved); i++)
+      assert(saved[i]);
+
+   const uint32_t *pds = suballoc_map(ctx->csw_resume_pds[slot].pvr_bo);
+   assert((((uint64_t)pds[1] << 32) | pds[0]) == slot_va);
+   assert((pds[2] & 0xfffU) == PVR_VOLCANIC_MAX_STAGE_SHAREDS);
+}
+
 static void check_async_3d_slot_pipelining(
    PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    VkDevice device,
@@ -4157,6 +4226,7 @@ static void check_async_3d_slot_pipelining(
       assert(rctx->csw_store_usc_bo[i] != NULL);
       assert(rctx->csw_store_pds[i].pvr_bo != NULL);
       assert(rctx->csw_resume_pds[i].pvr_bo != NULL);
+      check_geom_csw_shareds(rctx, i);
    }
 
    enum { NUM_ASYNC_CMDS = 6 };

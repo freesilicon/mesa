@@ -10425,7 +10425,7 @@ pvr_volcanic_build_stage_sh_pds_slow(
    struct pvr_volcanic_compute_pds_prog local_prog;
    struct pvr_volcanic_compute_pds_prog *out_prog =
       prog_out ? prog_out : &local_prog;
-   uint32_t sh_buf[512];
+   uint32_t sh_buf[PVR_VOLCANIC_MAX_STAGE_SHAREDS];
 
    if (tmpl) {
       if (push_const_start == 0U && push_const_count == total_sh_dw &&
