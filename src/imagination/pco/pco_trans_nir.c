@@ -26,6 +26,16 @@
 #include <assert.h>
 #include <stdio.h>
 
+/** Words of an in-memory buffer descriptor that are already in registers. */
+struct in_memory_desc {
+   unsigned desc_set;
+   unsigned binding;
+   unsigned elem;
+   pco_ref base_lo;
+   pco_ref base_hi;
+   pco_ref buf_off; /** Null if the buffer offset is known to be zero. */
+};
+
 /** Translation context. */
 typedef struct _trans_ctx {
    pco_ctx *pco_ctx; /** PCO compiler context. */
@@ -44,6 +54,8 @@ typedef struct _trans_ctx {
 
    BITSET_WORD *float_types; /** NIR SSA float vars. */
    BITSET_WORD *int_types; /** NIR SSA int vars. */
+
+   struct util_dynarray in_memory_descs; /** in_memory_desc, current block. */
 } trans_ctx;
 
 /* Forward declarations. */
@@ -1076,39 +1088,69 @@ static void trans_in_memory_buffer_addr(trans_ctx *tctx,
 {
    const pco_common_data *common = &tctx->shader->data.common;
    const pco_binding_data *bdata = &common->desc_sets[desc_set].bindings[binding];
-   unsigned dwords = bdata->buffer_offset_is_zero ? 2U : 4U;
 
-   pco_ref desc_words = pco_ref_new_ssa(tctx->func, 32, dwords);
-   trans_load_in_memory_dwords(tctx,
-                               desc_set,
-                               binding,
-                               is_dynidx,
-                               const_elem,
-                               dynidx_elem,
-                               0U,
-                               desc_words,
-                               dwords,
-                               PCO_MCU_CACHE_MODE_LD_NORMAL);
+   /* A descriptor can't change while the shader that uses it is running, so
+    * every access through it in this block can share one load.
+    */
+   struct in_memory_desc desc = {
+      .desc_set = desc_set,
+      .binding = binding,
+      .elem = const_elem,
+   };
+   bool found = false;
+   if (!is_dynidx) {
+      util_dynarray_foreach (&tctx->in_memory_descs,
+                             struct in_memory_desc,
+                             prev) {
+         if (prev->desc_set == desc_set && prev->binding == binding &&
+             prev->elem == const_elem) {
+            desc = *prev;
+            found = true;
+            break;
+         }
+      }
+   }
 
-   pco_ref base_lo = pco_ref_new_ssa32(tctx->func);
-   pco_ref base_hi = pco_ref_new_ssa32(tctx->func);
-   pco_comp(&tctx->b, base_lo, desc_words, pco_ref_val16(0));
-   pco_comp(&tctx->b, base_hi, desc_words, pco_ref_val16(1));
+   if (!found) {
+      unsigned dwords = bdata->buffer_offset_is_zero ? 2U : 4U;
+      pco_ref desc_words = pco_ref_new_ssa(tctx->func, 32, dwords);
+      trans_load_in_memory_dwords(tctx,
+                                  desc_set,
+                                  binding,
+                                  is_dynidx,
+                                  const_elem,
+                                  dynidx_elem,
+                                  0U,
+                                  desc_words,
+                                  dwords,
+                                  PCO_MCU_CACHE_MODE_LD_NORMAL);
+
+      desc.base_lo = pco_ref_new_ssa32(tctx->func);
+      desc.base_hi = pco_ref_new_ssa32(tctx->func);
+      pco_comp(&tctx->b, desc.base_lo, desc_words, pco_ref_val16(0));
+      pco_comp(&tctx->b, desc.base_hi, desc_words, pco_ref_val16(1));
+
+      desc.buf_off = pco_ref_null();
+      if (!bdata->buffer_offset_is_zero) {
+         desc.buf_off = pco_ref_new_ssa32(tctx->func);
+         pco_comp(&tctx->b, desc.buf_off, desc_words, pco_ref_val16(3));
+      }
+
+      if (!is_dynidx)
+         util_dynarray_append(&tctx->in_memory_descs, desc);
+   }
 
    pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
    pco_add64_32(&tctx->b,
                 addr_comps[0],
                 addr_comps[1],
-                base_lo,
-                base_hi,
+                desc.base_lo,
+                desc.base_hi,
                 offset_src,
                 pco_ref_null(),
                 .s = true);
 
-   if (!bdata->buffer_offset_is_zero) {
-      pco_ref buf_off = pco_ref_new_ssa32(tctx->func);
-      pco_comp(&tctx->b, buf_off, desc_words, pco_ref_val16(3));
-
+   if (!pco_ref_is_null(desc.buf_off)) {
       pco_ref with_off[2];
       pco_ref_new_ssa_addr_comps(tctx->func, with_off);
       pco_add64_32(&tctx->b,
@@ -1116,7 +1158,7 @@ static void trans_in_memory_buffer_addr(trans_ctx *tctx,
                    with_off[1],
                    addr_comps[0],
                    addr_comps[1],
-                   buf_off,
+                   desc.buf_off,
                    pco_ref_null(),
                    .s = true);
       addr_comps[0] = with_off[0];
@@ -1159,7 +1201,8 @@ static pco_ref trans_in_memory_tex_slot(trans_ctx *tctx,
    assert(desc_set_data->in_memory && desc_set_data->range.count >= 3U);
    assert(bdata->tex_slot_offset != ~0U && bdata->tex_slot_stride);
 
-   const unsigned flags = nir_intrinsic_flags(state);
+   /* Only the sampler state intrinsic has flags. */
+   const unsigned flags = is_smp ? nir_intrinsic_flags(state) : 0U;
    uint32_t slot_off = bdata->tex_slot_offset;
    if (is_smp && pco_smp_is_img_smp(bdata, flags))
       slot_off += 2U;
@@ -6069,6 +6112,7 @@ static pco_block *trans_block(trans_ctx *tctx,
 
    tctx->b = pco_builder_create(tctx->func, pco_cursor_after_block(block));
 
+   util_dynarray_clear(&tctx->in_memory_descs);
    nir_foreach_instr (ninstr, nblock) {
       trans_instr(tctx, ninstr);
    }
@@ -6204,11 +6248,14 @@ static pco_func *trans_func(trans_ctx *tctx, nir_function_impl *impl)
    tctx->int_types = BITSET_RZALLOC(NULL, impl->ssa_alloc);
    nir_gather_types(impl, tctx->float_types, tctx->int_types);
 
+   util_dynarray_init(&tctx->in_memory_descs, NULL);
+
    tctx->flag = PCO_CF_NODE_FLAG_BODY;
    trans_cf_nodes(tctx, &func->cf_node, &func->body, &impl->body);
 
    ralloc_free(tctx->float_types);
    ralloc_free(tctx->int_types);
+   util_dynarray_fini(&tctx->in_memory_descs);
 
    return func;
 }
