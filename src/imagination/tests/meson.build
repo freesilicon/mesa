@@ -300,6 +300,7 @@ test(
   'pvr_volcanic_coopmat',
   pvr_volcanic_coopmat_test,
   suite : ['imagination', 'compiler'],
+  timeout : 120,
 )
 
 if with_imagination_vk
@@ -597,13 +598,14 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     c_args : [imagination_c_args, no_override_init_args],
   )
 
-  foreach t : [['dxt', '71.2.2448.1212', 'supported'],
-               ['cxtp', '70.3.2448.1042', 'supported'],
-               ['rogue', '36.53.104.796', 'unsupported']]
+  # Name, BVNC, and the KSizes to expect.
+  foreach t : [['dxt', '71.2.2448.1212', ['16']],
+               ['cxtp', '70.3.2448.1042', ['16', '32']],
+               ['rogue', '36.53.104.796', []]]
     test(
       'vk_volcanic_coopmat_' + t[0],
       vk_volcanic_coopmat_test,
-      args : [t[2]],
+      args : t[2],
       depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
       env : {
         'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),

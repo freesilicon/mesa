@@ -16,6 +16,7 @@
 
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint M = 16;
+layout(constant_id = 1) const uint K = 16;
 
 layout(set = 0, binding = 0) readonly buffer BufA { OPERAND a[]; };
 layout(set = 0, binding = 1) readonly buffer BufB { OPERAND b[]; };
@@ -36,10 +37,10 @@ void main()
    coopMatLoad(acc, c, tile * 16, stride_c, gl_CooperativeMatrixLayoutRowMajor);
 
    for (uint i = 0; i < tiles; ++i) {
-      coopmat<OPERAND, gl_ScopeSubgroup, M, 16, gl_MatrixUseA> lhs;
-      coopmat<OPERAND, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> rhs;
-      coopMatLoad(lhs, a, i * 16, stride_a, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatLoad(rhs, b, (tile * tiles + i) * 16, stride_b,
+      coopmat<OPERAND, gl_ScopeSubgroup, M, K, gl_MatrixUseA> lhs;
+      coopmat<OPERAND, gl_ScopeSubgroup, K, 16, gl_MatrixUseB> rhs;
+      coopMatLoad(lhs, a, i * K, stride_a, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(rhs, b, (tile * tiles + i) * K, stride_b,
                   gl_CooperativeMatrixLayoutColumnMajor);
       acc = coopMatMulAdd(lhs, rhs, acc);
    }

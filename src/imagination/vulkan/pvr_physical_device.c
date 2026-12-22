@@ -1642,6 +1642,15 @@ VkResult pvr_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
       { VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT32_KHR },
    };
    static const uint32_t m_sizes[] = { 16U, 64U };
+   static const uint32_t k_sizes[] = { 16U, 32U };
+
+   /* The lowering handles KSize = 32 on every Volcanic core, but only expose it
+    * on CSF4 (CXTP) for now.
+    */
+   const uint32_t cdm_csf = PVR_GET_FEATURE_VALUE(&pdevice->dev_info,
+                                                  cdm_control_stream_format,
+                                                  5U);
+   const uint32_t num_k_sizes = cdm_csf < 5U ? ARRAY_SIZE(k_sizes) : 1U;
 
    if (!pdevice->vk.supported_extensions.KHR_cooperative_matrix) {
       *pPropertyCount = 0U;
@@ -1650,16 +1659,20 @@ VkResult pvr_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
 
    for (uint32_t t = 0; t < ARRAY_SIZE(types); t++) {
       for (uint32_t m = 0; m < ARRAY_SIZE(m_sizes); m++) {
-         vk_outarray_append_typed (VkCooperativeMatrixPropertiesKHR, &out, p) {
-            p->MSize = m_sizes[m];
-            p->NSize = 16U;
-            p->KSize = 16U;
-            p->AType = types[t].operand;
-            p->BType = types[t].operand;
-            p->CType = types[t].result;
-            p->ResultType = types[t].result;
-            p->saturatingAccumulation = VK_FALSE;
-            p->scope = VK_SCOPE_SUBGROUP_KHR;
+         for (uint32_t k = 0; k < num_k_sizes; k++) {
+            vk_outarray_append_typed (VkCooperativeMatrixPropertiesKHR,
+                                      &out,
+                                      p) {
+               p->MSize = m_sizes[m];
+               p->NSize = 16U;
+               p->KSize = k_sizes[k];
+               p->AType = types[t].operand;
+               p->BType = types[t].operand;
+               p->CType = types[t].result;
+               p->ResultType = types[t].result;
+               p->saturatingAccumulation = VK_FALSE;
+               p->scope = VK_SCOPE_SUBGROUP_KHR;
+            }
          }
       }
    }
