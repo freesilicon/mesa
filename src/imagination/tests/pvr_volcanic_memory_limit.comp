@@ -1,0 +1,66 @@
+/*
+ * Copyright © 2026 FreeSilicon Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * A matrix multiplication that stages its operands in shared memory and keeps
+ * several tiles per subgroup. With two subgroups in a workgroup there are too
+ * few registers for that, so it spills.
+ */
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#define M 64
+#define K 16
+#define N 16
+#define TILES 8
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer BufA { float16_t a[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float16_t b[]; };
+layout(set = 0, binding = 2) buffer BufC { float c[]; };
+layout(push_constant) uniform Push { uint steps; };
+
+shared float16_t shared_a[M * K * TILES];
+shared float16_t shared_b[K * N * TILES];
+
+void main()
+{
+   coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> acc[TILES];
+   for (uint t = 0; t < TILES; t++) {
+      acc[t] = coopmat<float, gl_ScopeSubgroup, M, N,
+                       gl_MatrixUseAccumulator>(0.0);
+   }
+
+   for (uint i = 0; i < steps; i++) {
+      for (uint j = gl_LocalInvocationIndex; j < shared_a.length();
+           j += gl_WorkGroupSize.x)
+         shared_a[j] = a[i * M * K + j] * 2.0hf;
+      for (uint j = gl_LocalInvocationIndex; j < shared_b.length();
+           j += gl_WorkGroupSize.x)
+         shared_b[j] = b[i * K * N + j];
+      barrier();
+
+      for (uint t = 0; t < TILES; t++) {
+         coopmat<float16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> lhs;
+         coopmat<float16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> rhs;
+         coopMatLoad(lhs, shared_a, t * M * K, K,
+                     gl_CooperativeMatrixLayoutRowMajor);
+         coopMatLoad(rhs, shared_b, t * K * N, K,
+                     gl_CooperativeMatrixLayoutColumnMajor);
+         acc[t] = coopMatMulAdd(lhs, rhs, acc[t]);
+      }
+      barrier();
+   }
+
+   const uint first =
+      (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * TILES;
+   for (uint t = 0; t < TILES; t++) {
+      coopMatStore(acc[t], c, (first + t) * M * N, N,
+                   gl_CooperativeMatrixLayoutRowMajor);
+   }
+}

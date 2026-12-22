@@ -67,6 +67,7 @@
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "vk_device_memory.h"
 #include "vk_extensions.h"
@@ -229,6 +230,70 @@ VkResult pvr_device_memory_import_fd(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+static bool pvr_charge(uint64_t *used, uint64_t size, uint64_t limit)
+{
+   uint64_t old = p_atomic_read(used);
+
+   while (true) {
+      if (size > limit || old > limit - size)
+         return false;
+
+      const uint64_t prev = p_atomic_cmpxchg(used, old, old + size);
+      if (prev == old)
+         return true;
+      old = prev;
+   }
+}
+
+/**
+ * \brief Account for memory before allocating it.
+ *
+ * The GPU's memory is system memory, and the kernel driver doesn't limit how
+ * much of it a process gets. Running out takes down the whole system rather
+ * than the application, so refuse to go past the size of the heap.
+ *
+ * Applications can't see how much memory their shaders need for spilled
+ * registers, private and shared memory (\p scratch). It is a multiple of the
+ * number of hardware instances and allocated for each command buffer, so a few
+ * bytes in a shader can turn into gigabytes. Limit it to a quarter of the heap.
+ *
+ * \return false if the memory must not be allocated.
+ *
+ * \sa #pvr_device_release_memory()
+ */
+bool pvr_device_charge_memory(struct pvr_device *device,
+                              uint64_t size,
+                              bool scratch)
+{
+   const uint64_t heap_size = device->pdevice->memory.memoryHeaps[0].size;
+
+   if (scratch && !pvr_charge(&device->scratch_used, size, heap_size / 4))
+      return false;
+
+   if (!pvr_charge(&device->heap_used, size, heap_size)) {
+      if (scratch)
+         p_atomic_add(&device->scratch_used, -(int64_t)size);
+      return false;
+   }
+
+   return true;
+}
+
+void pvr_device_release_memory(struct pvr_device *device,
+                               uint64_t size,
+                               bool scratch)
+{
+   if (!size)
+      return;
+
+   assert(p_atomic_read(&device->heap_used) >= size);
+   p_atomic_add(&device->heap_used, -(int64_t)size);
+   if (scratch) {
+      assert(p_atomic_read(&device->scratch_used) >= size);
+      p_atomic_add(&device->scratch_used, -(int64_t)size);
+   }
+}
+
 VkResult pvr_AllocateMemory(VkDevice _device,
                             const VkMemoryAllocateInfo *pAllocateInfo,
                             const VkAllocationCallbacks *pAllocator,
@@ -374,14 +439,24 @@ VkResult pvr_AllocateMemory(VkDevice _device,
       if (export_info && export_info->handleTypes != 0U)
          ws_flags |= PVR_WINSYS_BO_FLAG_GPU_UNCACHED;
 
+      while (!pvr_device_charge_memory(device, aligned_alloc_size, false)) {
+         if (!device->ws->is_volcanic || !pvr_volcanic_shmem_pool_trim(device)) {
+            result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            goto err_vk_device_memory_destroy;
+         }
+      }
+
       result = device->ws->ops->buffer_create(device->ws,
                                               pAllocateInfo->allocationSize,
                                               alignment,
                                               type,
                                               ws_flags,
                                               &mem->bo);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         pvr_device_release_memory(device, aligned_alloc_size, false);
          goto err_vk_device_memory_destroy;
+      }
+      mem->heap_charge = aligned_alloc_size;
    }
 
    *pMem = pvr_device_memory_to_handle(mem);
@@ -512,6 +587,7 @@ void pvr_FreeMemory(VkDevice _device,
       device->ws->ops->buffer_unmap(mem->bo, false);
 
    device->ws->ops->buffer_destroy(mem->bo);
+   pvr_device_release_memory(device, mem->heap_charge, false);
 
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
 }

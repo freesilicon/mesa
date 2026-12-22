@@ -940,18 +940,13 @@ pvr_volcanic_shmem_slot_release_idle(struct pvr_device *device,
       pvr_volcanic_shmem_slot_destroy(device, slot);
 }
 
-static VkResult
-pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
-                                size_t required_size,
-                                struct pvr_volcanic_shmem_slot **slot_out)
+/* Makes the slots of finished jobs available again. */
+static VkResult pvr_volcanic_shmem_pool_retire(struct pvr_device *device)
 {
    struct list_head to_retire;
-   struct list_head to_destroy;
-   struct pvr_volcanic_shmem_slot *chosen = NULL;
    bool fence_error = false;
 
    list_inithead(&to_retire);
-   list_inithead(&to_destroy);
 
    simple_mtx_lock(&device->compute_shmem_pool_mtx);
    for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++) {
@@ -997,13 +992,79 @@ pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
       device->compute_shmem_idle_count++;
    }
 
+   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
    if (fence_error) {
-      simple_mtx_unlock(&device->compute_shmem_pool_mtx);
       pvr_volcanic_mark_unquiesced_loss(device);
       return vk_device_set_lost(&device->vk,
                                 "compute shared-memory slot fence error");
    }
 
+   return VK_SUCCESS;
+}
+
+/* Frees the slots that aren't in use. Returns false if there were none. */
+bool pvr_volcanic_shmem_pool_trim(struct pvr_device *device)
+{
+   struct list_head idle;
+
+   /* An error means that the device is lost, which others will report. */
+   (void)pvr_volcanic_shmem_pool_retire(device);
+
+   list_inithead(&idle);
+   simple_mtx_lock(&device->compute_shmem_pool_mtx);
+   list_splicetail(&device->compute_shmem_idle_slots, &idle);
+   list_inithead(&device->compute_shmem_idle_slots);
+   device->compute_shmem_idle_count = 0U;
+   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
+   if (list_is_empty(&idle))
+      return false;
+
+   list_for_each_entry_safe (struct pvr_volcanic_shmem_slot, slot, &idle, link) {
+      list_del(&slot->link);
+      pvr_volcanic_shmem_slot_destroy(device, slot);
+   }
+   return true;
+}
+
+/* Allocates memory that running shaders use for spilled registers, private or
+ * shared memory.
+ */
+VkResult pvr_volcanic_scratch_bo_alloc(struct pvr_device *device,
+                                       uint64_t size,
+                                       struct pvr_bo **bo_out)
+{
+   VkResult result;
+
+   do {
+      result = pvr_bo_alloc(device,
+                            device->heaps.general_heap,
+                            size,
+                            4096U,
+                            PVR_BO_ALLOC_FLAG_SCRATCH,
+                            bo_out);
+   } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+            pvr_volcanic_shmem_pool_trim(device));
+
+   return result;
+}
+
+static VkResult
+pvr_volcanic_shmem_slot_try_acquire(struct pvr_device *device,
+                                    size_t required_size,
+                                    struct pvr_volcanic_shmem_slot **slot_out)
+{
+   struct list_head to_destroy;
+   struct pvr_volcanic_shmem_slot *chosen = NULL;
+
+   list_inithead(&to_destroy);
+
+   VkResult result = pvr_volcanic_shmem_pool_retire(device);
+   if (result != VK_SUCCESS)
+      return result;
+
+   simple_mtx_lock(&device->compute_shmem_pool_mtx);
    list_for_each_entry (struct pvr_volcanic_shmem_slot,
                         slot,
                         &device->compute_shmem_idle_slots,
@@ -1057,44 +1118,72 @@ pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
       list_inithead(&chosen->transient_bos);
       list_inithead(&chosen->transient_suballoc_bos);
 
-      VkResult res = pvr_bo_alloc(device,
-                                  device->heaps.general_heap,
-                                  alloc_size,
-                                  128U,
-                                  0U,
-                                  &chosen->bo);
-      if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
-         struct list_head oom_evict;
-         list_inithead(&oom_evict);
-         simple_mtx_lock(&device->compute_shmem_pool_mtx);
-         list_splicetail(&device->compute_shmem_idle_slots, &oom_evict);
-         list_inithead(&device->compute_shmem_idle_slots);
-         device->compute_shmem_idle_count = 0U;
-         simple_mtx_unlock(&device->compute_shmem_pool_mtx);
-
-         list_for_each_entry_safe (struct pvr_volcanic_shmem_slot,
-                                   slot,
-                                   &oom_evict,
-                                   link) {
-            list_del(&slot->link);
-            pvr_volcanic_shmem_slot_destroy(device, slot);
-         }
-
-         res = pvr_bo_alloc(device,
-                            device->heaps.general_heap,
-                            alloc_size,
-                            128U,
-                            0U,
-                            &chosen->bo);
-      }
-      if (res != VK_SUCCESS || !chosen->bo) {
+      VkResult res =
+         pvr_volcanic_scratch_bo_alloc(device, alloc_size, &chosen->bo);
+      if (res != VK_SUCCESS) {
+         chosen->bo = NULL;
          pvr_volcanic_shmem_slot_destroy(device, chosen);
-         return res != VK_SUCCESS ? res : vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return res;
       }
    }
 
    *slot_out = chosen;
    return VK_SUCCESS;
+}
+
+/* Waits for the oldest job of any queue that uses a slot. Returns false if
+ * there is none or it doesn't finish.
+ */
+static bool pvr_volcanic_shmem_pool_wait(struct pvr_device *device)
+{
+   int fd = -1;
+
+   simple_mtx_lock(&device->compute_shmem_pool_mtx);
+   for (unsigned q = 0U;
+        fd < 0 && q < ARRAY_SIZE(device->compute_shmem_inflight_slots);
+        q++) {
+      if (!list_is_empty(&device->compute_shmem_inflight_slots[q])) {
+         const struct pvr_volcanic_shmem_slot *slot =
+            list_first_entry(&device->compute_shmem_inflight_slots[q],
+                             struct pvr_volcanic_shmem_slot,
+                             link);
+         fd = os_dupfd_cloexec(slot->sync_fd);
+      }
+   }
+   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+
+   if (fd < 0)
+      return false;
+
+   const int ret = sync_wait(fd, 10000);
+   close(fd);
+   return ret == 0;
+}
+
+static VkResult
+pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
+                                size_t required_size,
+                                struct pvr_volcanic_shmem_slot **slot_out)
+{
+   VkResult result;
+
+   /* The number of jobs in flight isn't limited, but the memory for them is.
+    * Failing the submission would be fatal to most applications, so wait for
+    * earlier ones to return their slots first.
+    */
+   do {
+      result =
+         pvr_volcanic_shmem_slot_try_acquire(device, required_size, slot_out);
+   } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+            pvr_volcanic_shmem_pool_wait(device));
+
+   if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+      return vk_errorf(device,
+                       result,
+                       "no memory for %zu bytes of workgroup shared memory",
+                       required_size);
+   }
+   return result;
 }
 
 static VkResult

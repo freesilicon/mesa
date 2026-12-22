@@ -359,6 +359,17 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
    pvr_bo->ref_count = 1;
    pvr_bo->cpu_mapped = false;
    pvr_bo->cache_allocator = NULL;
+   pvr_bo->scratch_charge = 0;
+
+   if (flags & PVR_BO_ALLOC_FLAG_SCRATCH) {
+      const uint64_t charge = align64(size, device->ws->page_size);
+      if (!pvr_device_charge_memory(device, charge, true)) {
+         /* The caller may be able to recover, so leave logging to it. */
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         goto err_free_bo;
+      }
+      pvr_bo->scratch_charge = charge;
+   }
 
    result = device->ws->ops->buffer_create(device->ws,
                                            size,
@@ -367,7 +378,7 @@ VkResult pvr_bo_alloc(struct pvr_device *device,
                                            pvr_bo_alloc_to_winsys_flags(flags),
                                            &pvr_bo->bo);
    if (result != VK_SUCCESS)
-      goto err_free_bo;
+      goto err_release_charge;
 
    if (flags & PVR_BO_ALLOC_FLAG_CPU_MAPPED) {
       result = device->ws->ops->buffer_map(pvr_bo->bo, NULL);
@@ -401,6 +412,9 @@ err_buffer_unmap:
 
 err_buffer_destroy:
    device->ws->ops->buffer_destroy(pvr_bo->bo);
+
+err_release_charge:
+   pvr_device_release_memory(device, pvr_bo->scratch_charge, true);
 
 err_free_bo:
    pvr_bo_free_bo(device, pvr_bo);
@@ -492,6 +506,7 @@ static void pvr_bo_destroy_now(struct pvr_device *device, struct pvr_bo *pvr_bo)
       device->ws->ops->buffer_unmap(pvr_bo->bo, false);
 
    device->ws->ops->buffer_destroy(pvr_bo->bo);
+   pvr_device_release_memory(device, pvr_bo->scratch_charge, true);
 
    pvr_bo_free_bo(device, pvr_bo);
 }

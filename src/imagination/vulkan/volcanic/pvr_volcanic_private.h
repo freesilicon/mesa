@@ -1976,6 +1976,9 @@ VkResult pvr_volcanic_compute_ctx_create(
    enum pvr_winsys_ctx_priority priority,
    struct pvr_volcanic_compute_ctx **ctx_out);
 void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx);
+VkResult pvr_volcanic_scratch_bo_alloc(struct pvr_device *device,
+                                       uint64_t size,
+                                       struct pvr_bo **bo_out);
 void pvr_volcanic_shmem_pool_fini(struct pvr_device *device);
 void pvr_volcanic_shmem_pool_free_unquiesced_host(struct pvr_device *device);
 

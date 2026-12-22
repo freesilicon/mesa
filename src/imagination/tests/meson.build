@@ -579,6 +579,52 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     suite : ['imagination', 'drm-shim'],
   )
 
+  pvr_volcanic_memory_limit_spv = custom_target(
+    'pvr_volcanic_memory_limit_spv.h',
+    input : files('pvr_volcanic_memory_limit.comp'),
+    output : 'pvr_volcanic_memory_limit_spv.h',
+    command : [
+      prog_glslang, '-V', '--target-env', 'vulkan1.3', '-x',
+      '--vn', 'pvr_volcanic_memory_limit_spv',
+      glslang_quiet, '-o', '@OUTPUT@', '@INPUT@',
+    ],
+  )
+
+  # export_dynamic lets the test's ioctl() take precedence over the shim's for
+  # the driver.
+  pvr_volcanic_memory_limit_test = executable(
+    'pvr_volcanic_memory_limit_test',
+    [files('pvr_volcanic_memory_limit_test.c'), pvr_volcanic_memory_limit_spv],
+    include_directories : [
+      include_directories('../vulkan'), pvr_includes,
+      inc_compiler,
+      inc_imagination,
+      inc_include,
+      inc_src,
+    ],
+    dependencies : [
+      dep_csbgen, dep_libdrm, idep_nir, idep_vulkan_wsi_headers,
+      dep_dl, dep_thread, dep_valgrind, idep_mesautilformat,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+    ],
+    c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
+    export_dynamic : true,
+  )
+
+  test(
+    'pvr_volcanic_memory_limit',
+    pvr_volcanic_memory_limit_test,
+    depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+    env : {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+    },
+    suite : ['imagination', 'drm-shim'],
+  )
+
   vk_volcanic_compute_smoke = executable(
     'vk_volcanic_compute_smoke',
     files('vk_volcanic_compute_smoke.c'),

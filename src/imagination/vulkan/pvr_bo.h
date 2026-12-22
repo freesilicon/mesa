@@ -59,6 +59,7 @@ struct pvr_bo {
    struct pvr_suballocator *cache_allocator;
    bool cpu_mapped;
    uint32_t ref_count;
+   uint64_t scratch_charge; /* See PVR_BO_ALLOC_FLAG_SCRATCH. */
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
    uint64_t diag_requested_size;
    uint64_t diag_epoch;
@@ -131,6 +132,13 @@ struct pvr_suballoc_bo {
  * firmware processor.
  */
 #define PVR_BO_ALLOC_FLAG_PM_FW_PROTECT BITFIELD_BIT(3U)
+/**
+ * \brief Flag passed to #pvr_bo_alloc() to indicate that the buffer backs
+ * registers, private or shared memory of running shaders. Its size is a multiple
+ * of the number of hardware instances, so the total is limited, see
+ * #pvr_device_charge_memory().
+ */
+#define PVR_BO_ALLOC_FLAG_SCRATCH BITFIELD_BIT(4U)
 
 VkResult pvr_bo_alloc(struct pvr_device *device,
                       struct pvr_winsys_heap *heap,

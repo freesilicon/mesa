@@ -123,6 +123,12 @@ struct pvr_device {
 
    struct pvr_free_list *global_free_list;
 
+   /* Bytes charged by pvr_device_charge_memory(). heap_used includes
+    * scratch_used.
+    */
+   uint64_t heap_used;
+   uint64_t scratch_used;
+
    struct pvr_queue *queues;
    uint32_t queue_count;
 
@@ -460,6 +466,7 @@ struct pvr_device_memory {
    struct vk_device_memory vk;
    bool host_mapped;
    struct pvr_winsys_bo *bo;
+   uint64_t heap_charge; /* Zero for imported memory. */
    struct pvr_volcanic_deferred_mem_bo *deferred_node;
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
    bool has_ahb_layout;
@@ -475,6 +482,15 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
                                VK_OBJECT_TYPE_DEVICE_MEMORY)
 
 VK_DEFINE_HANDLE_CASTS(pvr_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+
+bool pvr_device_charge_memory(struct pvr_device *device,
+                              uint64_t size,
+                              bool scratch);
+void pvr_device_release_memory(struct pvr_device *device,
+                               uint64_t size,
+                               bool scratch);
+
+bool pvr_volcanic_shmem_pool_trim(struct pvr_device *device);
 
 static inline struct pvr_device *vk_to_pvr_device(struct vk_device *device)
 {
