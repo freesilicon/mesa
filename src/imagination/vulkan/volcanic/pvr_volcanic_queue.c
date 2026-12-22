@@ -199,6 +199,18 @@ pvr_volcanic_emit_limm_to_r(uint32_t dst_r, uint32_t imm, uint32_t *out)
    return n;
 }
 
+/* A geometry job can be switched out in the middle of a draw. The rest of the
+ * draw then only has the shared registers which are saved and restored here.
+ * Neither program knows the vertex shader, so cover the most it can use.
+ */
+#define PVR_VOLCANIC_CSW_SR_BURSTS 8U
+#define PVR_VOLCANIC_CSW_SR_BURST_DWORDS \
+   (PVR_VOLCANIC_MAX_STAGE_SHAREDS / PVR_VOLCANIC_CSW_SR_BURSTS)
+static_assert(PVR_VOLCANIC_MAX_STAGE_SHAREDS % PVR_VOLCANIC_CSW_SR_BURSTS == 0 &&
+                 PVR_DW_TO_BYTES(PVR_VOLCANIC_MAX_STAGE_SHAREDS) <=
+                    VOLCANIC_LLS_USC_SHARED_REGS_BUFFER_SIZE,
+              "The shared registers must fit into the save buffer");
+
 static uint32_t
 pvr_volcanic_build_csw_sr_store_usc(uint64_t slot_va,
                                     uint32_t out[static 160])
@@ -214,13 +226,14 @@ pvr_volcanic_build_csw_sr_store_usc(uint64_t slot_va,
    n += pvr_volcanic_emit_limm_to_r(0U, (uint32_t)(slot_va & 0xffffffffULL), &out[n]);
    n += pvr_volcanic_emit_limm_to_r(1U, (uint32_t)(slot_va >> 32), &out[n]);
 
-   /* Save sh0..sh31 (8 x 16-byte bursts = 128 bytes) to slot_va + 0..112. */
-   for (uint32_t k = 0U; k < 8U; k++) {
+   for (uint32_t k = 0U; k < PVR_VOLCANIC_CSW_SR_BURSTS; k++) {
+      const uint32_t sh = k * PVR_VOLCANIC_CSW_SR_BURST_DWORDS;
+
       len = pco_volcanic_encode_ctrl(&nop_w0, w);
       memcpy(&out[n], w, len * sizeof(uint32_t));
       n += len;
 
-      n += pvr_volcanic_emit_limm_to_r(3U, k * 16U, &out[n]);
+      n += pvr_volcanic_emit_limm_to_r(3U, PVR_DW_TO_BYTES(sh), &out[n]);
 
       len = pco_volcanic_encode_ctrl(&nop_w0, w);
       memcpy(&out[n], w, len * sizeof(uint32_t));
@@ -234,13 +247,15 @@ pvr_volcanic_build_csw_sr_store_usc(uint64_t slot_va,
          .fence_wait = 0U,
          .cache_bypass = true,
          .cache_coherent = true,
-         .data = pco_vreg(PCO_VOLCANIC_BANK_SH, k * 4U),
+         .data = pco_vreg(PCO_VOLCANIC_BANK_SH, sh),
          .index = pco_vreg_none(),
          .addr_base = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
          .addr_off = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 3U),
          .dst = pco_vreg_none(),
          .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
-         .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, 16U),
+         .burst_bytes =
+            pco_vreg(PCO_VOLCANIC_BANK_IMM,
+                     PVR_DW_TO_BYTES(PVR_VOLCANIC_CSW_SR_BURST_DWORDS)),
          .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
          .aux_state = pco_vreg_none(),
       }, w);
@@ -455,7 +470,7 @@ VkResult pvr_volcanic_render_ctx_create(
          goto err_free_sr_csw;
 
       struct pvr_volcanic_compute_pds_prog rs_pds = { 0 };
-      pvr_volcanic_emit_sh_dma_pds(slot_va, 32U, &rs_pds);
+      pvr_volcanic_emit_sh_dma_pds(slot_va, PVR_VOLCANIC_MAX_STAGE_SHAREDS, &rs_pds);
       result = pvr_gpu_upload_pds(device,
                                   rs_pds.data,
                                   rs_pds.data_size_dw,
@@ -484,7 +499,9 @@ VkResult pvr_volcanic_render_ctx_create(
          .stage_aux_flag = false,
          .present = false,
          .vertex_output_stride = 1U,
-         .usc_common_size = 2U,
+         .usc_common_size =
+            DIV_ROUND_UP(PVR_DW_TO_BYTES(PVR_VOLCANIC_MAX_STAGE_SHAREDS),
+                         VOLCANIC_DCE_SHADER_STATE1_USC_COMMON_SIZE_UNIT_SIZE),
          .pds_data_size = DIV_ROUND_UP(rs_pds.data_size_dw, 4U),
          .pds_temp_size = 0U,
          .pds_code_addr = PVR_DEV_ADDR(ctx->csw_resume_pds[i].code_offset),
