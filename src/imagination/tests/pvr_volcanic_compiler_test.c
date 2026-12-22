@@ -9745,6 +9745,98 @@ static void test_volcanic_cxtp_ap_atomic_wf_tracking(pco_ctx *csf4_ctx)
    free(saved_wf_copy);
 }
 
+/* Post-LUT LSR reads amt[13:8] as an extraction width, so a dynamic amount
+ * must be masked with 0x1f first. Return the number of LSRs with a TEMP
+ * amount, checking that a mask feeds each one.
+ */
+static unsigned check_masked_shift_amounts(pco_shader *shader)
+{
+   test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+              "masked shift encode OK");
+   const uint32_t *words = pco_shader_binary_data(shader);
+   unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+   unsigned shifts = 0;
+   int masked = -1;
+
+   for (unsigned off = 0, len; off < count; off += len) {
+      len = pco_volcanic_packet_len(words + off, count - off);
+      test_check(len && len <= count - off, "masked shift packet len valid");
+      struct pco_volcanic_bit bit;
+      if (pco_volcanic_classify_w0(words[off]) != PCO_VOLCANIC_FAM_BIT_LUT16 ||
+          !pco_volcanic_decode_bit(words + off, len, &bit, NULL))
+         continue;
+
+      if (bit.sh_c == 2U && bit.src0.bank == PCO_VOLCANIC_BANK_TEMP) {
+         test_check(masked == bit.src0.index, "dynamic shift amount masked with 0x1f");
+         shifts++;
+      }
+      if (bit.sh_c == 0U && bit.lut == 0x8888U &&
+          bit.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+          bit.src1.bank == PCO_VOLCANIC_BANK_SC && bit.src1.index == 78U)
+         masked = bit.dst0.index;
+      else if (bit.dst0.bank == PCO_VOLCANIC_BANK_TEMP && bit.dst0.index == masked)
+         masked = -1;
+   }
+   return shifts;
+}
+
+/* A result that reuses the register of a tracked constant must drop the
+ * constant, or the shift encoder treats the new value as a known amount.
+ */
+static void test_volcanic_stale_const_shift(pco_ctx *csf4_ctx)
+{
+   /* y = id >> (atomicCompSwap(acc, 0, 1) & 31): RA gives the result the
+    * register that held the constant 1.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(csf4_ctx), "cmpxchg_shift");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64U;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1U;
+      nir_variable *acc = nir_variable_create(
+         b.shader, nir_var_mem_shared, glsl_uint_type(), "acc");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, id, 2), nir_imm_int(&b, 1));
+      nir_def *old = nir_deref_atomic_swap(
+         &b, 32, &nir_build_deref_var(&b, acc)->def, nir_imm_int(&b, 0),
+         nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_cmpxchg);
+      nir_def *y = nir_ushr(&b, id, nir_iand_imm(&b, old, 31));
+      nir_store_global_2x32(&b, y, out, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(csf4_ctx, b.shader, &data, b.shader);
+      test_check(data.cs.local_ap_atomics, "cmpxchg_shift uses ISA_AP");
+      test_check(check_masked_shift_amounts(shader) == 1U, "cmpxchg_shift has one LSR");
+      ralloc_free(b.shader);
+   }
+
+   /* Pin the registers for each op, independent of RA. */
+   enum { OP_LD_LOCAL, OP_ATOMIC_LOCAL, OP_IBFE_COPY, OP_COUNT };
+   for (unsigned op = 0; op < OP_COUNT; ++op) {
+      pco_builder b = volcanic_schedule_test_builder(csf4_ctx, "stale_const_shift");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+      pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+
+      pco_movi32(&b, r5, pco_ref_imm32(6));
+      if (op == OP_LD_LOCAL)
+         pco_ld_local(&b, r5, r0, pco_ref_imm8(32));
+      else if (op == OP_ATOMIC_LOCAL)
+         pco_atomic_local(&b, r5, pco_ref_imm16(4), r0, r1, .atom_op = PCO_ATOM_OP_ADD);
+      else
+         pco_ibfe(&b, r5, r0, pco_ref_imm32(0), pco_ref_imm32(32));
+      pco_shift(&b, r6, r1, r5, pco_ref_null(), .shiftop = PCO_SHIFTOP_SHR);
+
+      pco_end(shader);
+      pco_encode_ir(csf4_ctx, shader);
+      test_check(check_masked_shift_amounts(shader) == 1U, "stale_const_shift has one LSR");
+      ralloc_free(shader->nir);
+   }
+}
+
 static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
                                                     const struct pvr_device_runtime_info *rt_info)
 {
@@ -9758,6 +9850,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    test_check(csf4_ctx != NULL, "csf4_ctx != NULL");
    test_volcanic_cxtp_ap_lm_atomics(csf4_ctx, volcanic_ctx);
    test_volcanic_cxtp_ap_atomic_wf_tracking(csf4_ctx);
+   test_volcanic_stale_const_shift(csf4_ctx);
    test_volcanic_loop_components(csf4_ctx);
    test_volcanic_empty_tickets(csf4_ctx);
    test_volcanic_loop_reservation(csf4_ctx);
