@@ -2080,6 +2080,79 @@ static void pvr_volcanic_prof_track_kick(struct pvr_device *device,
    pvr_kick_prof_track(prof, info, result == VK_SUCCESS ? fd : -1);
 }
 
+/* What the final state of a render loads into the tiles, and stores from them.
+ * Clipped renders only visit the tiles inside the rectangles in that state.
+ */
+static void
+pvr_volcanic_prof_tile_traffic(const struct pvr_device *device,
+                               const struct pvr_volcanic_sub_cmd *sub_cmd,
+                               struct pvr_kick_info *info)
+{
+   const uint64_t copies = (uint64_t)MAX2((uint32_t)sub_cmd->samples, 1U) *
+                           MAX2(sub_cmd->layers, 1U);
+   const VkRect2D area = sub_cmd->render_area;
+   const int64_t area_w =
+      MIN2((int64_t)area.offset.x + area.extent.width, sub_cmd->fb_width) -
+      MAX2(area.offset.x, 0);
+   const int64_t area_h =
+      MIN2((int64_t)area.offset.y + area.extent.height, sub_cmd->fb_height) -
+      MAX2(area.offset.y, 0);
+   const uint64_t area_px = MAX2(area_w, 0) * MAX2(area_h, 0);
+
+   for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
+      const VkFormat format = sub_cmd->color_formats[i];
+      if (format == VK_FORMAT_UNDEFINED)
+         continue;
+      const uint32_t bit = BITFIELD_BIT(i);
+      uint64_t px = area_px;
+      if (sub_cmd->color_store_mask & bit) {
+         const struct VOLCANIC_PBESTATE_STATE_WORD1 state =
+            pvr_csb_unpack(&sub_cmd->pbe_state_words[i][1], PBESTATE_STATE_WORD1);
+         const struct VOLCANIC_PBESTATE_REG_WORD1 clip =
+            pvr_csb_unpack(&sub_cmd->pbe_reg_words[i][1], PBESTATE_REG_WORD1);
+         px = state.emptytile ? 0U
+                              : (uint64_t)(clip.maxclip_x - clip.minclip_x + 1U) *
+                                   (clip.maxclip_y - clip.minclip_y + 1U);
+      }
+      const uint64_t bytes = px * copies * vk_format_get_blocksize(format);
+      if (sub_cmd->color_load_mask & ~sub_cmd->color_clear_mask & bit) {
+         info->load_mask |= bit;
+         info->load_bytes += bytes;
+      }
+      if ((sub_cmd->color_store_mask & bit) && bytes != 0U) {
+         info->store_mask |= bit;
+         info->store_bytes += bytes;
+      }
+   }
+
+   if (sub_cmd->isp_zlsctl != 0ULL) {
+      const uint32_t ctl_word = (uint32_t)sub_cmd->isp_zlsctl;
+      const struct VOLCANIC_CR_ISP_ZLSCTL ctl =
+         pvr_csb_unpack(&ctl_word, CR_ISP_ZLSCTL);
+      const struct VOLCANIC_CR_ZLS_WORD1 rect =
+         pvr_csb_unpack(&sub_cmd->zls_words[1], CR_ZLS_WORD1);
+      const uint64_t bytes =
+         (uint64_t)(rect.max_x_m1 - rect.min_x + 1U) *
+         (rect.max_y_m1 - rect.min_y + 1U) * copies *
+         vk_format_get_blocksize(sub_cmd->ds_format);
+      info->load_mask |= (ctl.zloaden ? PVR_KICK_ATT_DEPTH : 0U) |
+                         (ctl.sloaden ? PVR_KICK_ATT_STENCIL : 0U);
+      info->store_mask |= (ctl.zstoreen ? PVR_KICK_ATT_DEPTH : 0U) |
+                          (ctl.sstoreen ? PVR_KICK_ATT_STENCIL : 0U);
+      /* Depth and stencil share their texels in all formats that have both. */
+      if (ctl.zloaden || ctl.sloaden)
+         info->load_bytes += bytes;
+      if (ctl.zstoreen || ctl.sstoreen)
+         info->store_bytes += bytes;
+   }
+
+   struct pvr_volcanic_mrt_layout mrt;
+   pvr_volcanic_alloc_mrt_layout(&device->pdevice->dev_info,
+                                 sub_cmd->color_formats,
+                                 PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS, &mrt);
+   info->tile_buffers = mrt.num_tile_buffers;
+}
+
 static VkResult pvr_volcanic_submit_compute_on_ctx(
    struct pvr_device *device,
    struct pvr_queue *queue_opt,
@@ -4512,6 +4585,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       memcpy(info.frag_hash, sub_cmd->prof_frag_hash, sizeof(info.frag_hash));
       pvr_volcanic_prof_track_kick(device, prof, &info, signal_sync_geom);
       info.kind = has_draws ? PVR_KICK_FRAG_DRAW : PVR_KICK_FRAG_CLEAR;
+      pvr_volcanic_prof_tile_traffic(device, sub_cmd, &info);
       info.deps = elide_in_frag_wait ? PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(FRAG)
                                      : PVR_KICK_DEP_ALL;
       pvr_volcanic_prof_track_kick(device, prof, &info, signal_sync_frag);

@@ -232,6 +232,12 @@ enum pvr_kick_origin {
 };
 #define PVR_KICK_ORIGIN_COUNT 7U
 
+/* Attachments, after one bit for each color attachment. */
+#define PVR_KICK_ATT_COLORS  0xffU
+#define PVR_KICK_ATT_DEPTH   (1U << 8)
+#define PVR_KICK_ATT_STENCIL (1U << 9)
+#define PVR_KICK_ATT_DS      (PVR_KICK_ATT_DEPTH | PVR_KICK_ATT_STENCIL)
+
 struct pvr_kick_info {
    uint64_t submit_ns; /* CLOCK_MONOTONIC, taken just before the kick. */
    uint32_t job_num; /* Shared by the geometry and fragment kicks of a pass. */
@@ -244,6 +250,14 @@ struct pvr_kick_info {
    uint32_t deps; /* PVR_KICK_DEP() mask of engines this kick waited on. */
    uint32_t flags; /* enum pvr_kick_flag */
    uint32_t origins; /* enum pvr_kick_origin mask, compute only. */
+   /* Attachments copied from memory to the tiles at the start of a render, and
+    * back at the end, with their uncompressed sizes. Fragment kicks only.
+    */
+   uint32_t load_mask;
+   uint32_t store_mask;
+   uint64_t load_bytes;
+   uint64_t store_bytes;
+   uint32_t tile_buffers; /* Color that did not fit on-chip, and is in memory. */
    /* SPIR-V hashes, as in FreePVRStats, for the first and last draw: the last
     * pre-rasterization stage and the fragment shader. 0 is none or unknown.
     * For compute, geom_hash is for the first and last dispatch with a hash: the
