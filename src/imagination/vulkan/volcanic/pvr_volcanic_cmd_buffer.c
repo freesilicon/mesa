@@ -6814,8 +6814,9 @@ static void pvr_volcanic_cmd_copy_buffer_image(
    VK_FROM_HANDLE(pvr_image, img, imageHandle);
    struct pvr_device *device = cmd_buffer->device;
 
+   const bool gpu_xfer_en = pvr_volcanic_gpu_transfer_enabled(device);
    const bool gpu_base_ok =
-      pvr_volcanic_gpu_transfer_enabled(device) && buf && img && buf->vma &&
+      gpu_xfer_en && buf && img && buf->vma &&
       buf->vma->bo && img->vma && img->vma->bo &&
       !(to_image && img->has_bptc_shadow) &&
       img->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
@@ -6826,23 +6827,36 @@ static void pvr_volcanic_cmd_copy_buffer_image(
    const uint64_t buf_size =
       gpu_ok ? MIN2(buf->vma->bo->size - buf->vma->bo_offset, buf->vk.size)
              : 0ULL;
+   const bool track_b2i_rej = to_image && PVR_DIAG_ENABLED();
 
    for (uint32_t i = 0U; i < regionCount; i++) {
       const VkBufferImageCopy2 *r = &pRegions[i];
       bool handled = false;
+      uint64_t b2i_rej = 0U;
+      uint64_t *rej_ptr = track_b2i_rej ? &b2i_rej : NULL;
 
       if (gpu_base_ok && img->fbcdc.bound) {
          handled = to_image
                       ? pvr_volcanic_try_gpu_fbcdc_b2i(cmd_buffer, buf, img, r)
                       : pvr_volcanic_try_gpu_fbcdc_i2b(cmd_buffer, buf, img, r);
-      } else if (to_image && img && img->has_bptc_shadow &&
-                 pvr_volcanic_gpu_transfer_enabled(device)) {
-         handled = pvr_volcanic_try_gpu_bptc_b2i(cmd_buffer, buf, img, r);
+         if (!handled && track_b2i_rej)
+            b2i_rej |= PVR_DIAG_B2I_REJ_PATH_FBCDC;
+      } else if (to_image && img && img->has_bptc_shadow && gpu_xfer_en) {
+         handled = pvr_volcanic_try_gpu_bptc_b2i(cmd_buffer, buf, img, r, rej_ptr);
       } else if (gpu_base_ok &&
                  img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-         handled = pvr_volcanic_try_gpu_d32s8_b2i(cmd_buffer, buf, img, r, to_image);
+         handled = pvr_volcanic_try_gpu_d32s8_b2i(cmd_buffer, buf, img, r, to_image, rej_ptr);
       } else if (gpu_base_ok && img->memlayout == PVR_MEMLAYOUT_TWIDDLED) {
-         handled = pvr_volcanic_try_gpu_twiddle_b2i(cmd_buffer, buf, img, r, to_image);
+         handled = pvr_volcanic_try_gpu_twiddle_b2i(cmd_buffer, buf, img, r, to_image, rej_ptr);
+      } else if (track_b2i_rej) {
+         if (!gpu_xfer_en)
+            b2i_rej |= PVR_DIAG_B2I_REJ_GPU_DISABLED;
+         else if (!gpu_base_ok)
+            b2i_rej |= PVR_DIAG_B2I_REJ_NO_BO_OR_MSAA;
+         else if (img->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
+            b2i_rej |= PVR_DIAG_B2I_REJ_3DTWIDDLED;
+         else if (!gpu_ok)
+            b2i_rej |= PVR_DIAG_B2I_REJ_OTHER;
       }
 
       if (!handled && gpu_ok) {
@@ -6961,9 +6975,17 @@ static void pvr_volcanic_cmd_copy_buffer_image(
                      if (res != VK_SUCCESS)
                         return;
                      handled = true;
+                  } else if (track_b2i_rej) {
+                     b2i_rej |= PVR_DIAG_B2I_REJ_LIN_OVERLAP;
                   }
+               } else if (track_b2i_rej) {
+                  b2i_rej |= PVR_DIAG_B2I_REJ_LIN_BUF_FITS;
                }
+            } else if (track_b2i_rej) {
+               b2i_rej |= PVR_DIAG_B2I_REJ_LIN_DIMS;
             }
+         } else if (track_b2i_rej) {
+            b2i_rej |= PVR_DIAG_B2I_REJ_LIN_SURFACE;
          }
       }
 
@@ -6977,6 +6999,8 @@ static void pvr_volcanic_cmd_copy_buffer_image(
             pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, buf->vma);
       } else {
          if (to_image) {
+            if (track_b2i_rej)
+               PVR_DIAG_B2I_REJ_ADD(b2i_rej ? b2i_rej : PVR_DIAG_B2I_REJ_OTHER);
             pvr_volcanic_record_copy_buffer_to_image_region(cmd_buffer,
                                                             bufferHandle,
                                                             imageHandle,

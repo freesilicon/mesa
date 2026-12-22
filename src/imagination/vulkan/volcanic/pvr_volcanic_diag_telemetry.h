@@ -129,6 +129,54 @@ enum pvr_diag_spec_rej_bit {
     PVR_DIAG_SPEC_REJ_LOAD_BLK_DEPTH_OP | \
     PVR_DIAG_SPEC_REJ_LOAD_BLK_MIX_CLR)
 
+/* Bitmask values for xfer_rsn.b2i_rej_mask (bitwise OR since epoch) and
+ * xfer_rsn.b2i_rej_last (last rejected vkCmdCopyBufferToImage region).
+ * Recorded only when to_image == true falls back to the CPU transfer path in
+ * pvr_volcanic_cmd_copy_buffer_image().
+ */
+enum pvr_diag_b2i_rej_bit {
+   /* Top-level gates in pvr_volcanic_cmd_copy_buffer_image(). */
+   PVR_DIAG_B2I_REJ_GPU_DISABLED     = 1U << 0,
+   PVR_DIAG_B2I_REJ_NO_BO_OR_MSAA    = 1U << 1,
+   PVR_DIAG_B2I_REJ_PATH_FBCDC       = 1U << 2,
+
+   /* BPTC shadow path (pvr_volcanic_try_gpu_bptc_b2i). */
+   PVR_DIAG_B2I_REJ_BPTC_META        = 1U << 3,
+   PVR_DIAG_B2I_REJ_BPTC_UNALIGNED   = 1U << 4,
+   PVR_DIAG_B2I_REJ_BPTC_SMALL_BLK   = 1U << 5,
+   PVR_DIAG_B2I_REJ_BPTC_BOUNDS      = 1U << 6,
+   PVR_DIAG_B2I_REJ_BPTC_ALIGN16_OVLP = 1U << 7,
+   PVR_DIAG_B2I_REJ_BPTC_PIPE_OR_GRID = 1U << 8,
+
+   /* D32_SFLOAT_S8_UINT path (pvr_volcanic_try_gpu_d32s8_b2i). */
+   PVR_DIAG_B2I_REJ_D32S8_META       = 1U << 9,
+   PVR_DIAG_B2I_REJ_D32S8_BOUNDS     = 1U << 10,
+   PVR_DIAG_B2I_REJ_D32S8_ALIGN_OVLP = 1U << 11,
+   PVR_DIAG_B2I_REJ_D32S8_PIPE_OR_GRID = 1U << 12,
+
+   /* 2D twiddled path (pvr_volcanic_try_gpu_twiddle_b2i). */
+   PVR_DIAG_B2I_REJ_TW_DEPTH_3D      = 1U << 13,
+   PVR_DIAG_B2I_REJ_TW_IMG_TYPE      = 1U << 14,
+   PVR_DIAG_B2I_REJ_TW_FMT_BYTES     = 1U << 15,
+   PVR_DIAG_B2I_REJ_TW_OFFSET_ALIGN  = 1U << 16,
+   PVR_DIAG_B2I_REJ_TW_BOUNDS        = 1U << 17,
+   PVR_DIAG_B2I_REJ_TW_OVERLAP       = 1U << 18,
+   PVR_DIAG_B2I_REJ_TW_SUBDWORD      = 1U << 19,
+   PVR_DIAG_B2I_REJ_TW_PIPE          = 1U << 20,
+
+   /* 3D twiddled (no GPU b2i path). */
+   PVR_DIAG_B2I_REJ_3DTWIDDLED       = 1U << 21,
+
+   /* Linear path in pvr_volcanic_cmd_copy_buffer_image(). */
+   PVR_DIAG_B2I_REJ_LIN_SURFACE      = 1U << 22,
+   PVR_DIAG_B2I_REJ_LIN_DIMS         = 1U << 23,
+   PVR_DIAG_B2I_REJ_LIN_BUF_FITS     = 1U << 24,
+   PVR_DIAG_B2I_REJ_LIN_OVERLAP      = 1U << 25,
+
+   /* Catch-all unexpected fallback. */
+   PVR_DIAG_B2I_REJ_OTHER            = 1U << 26,
+};
+
 enum pvr_diag_compile_stage {
    PVR_DIAG_STAGE_NONE = 0,
    PVR_DIAG_STAGE_VERT = 1,
@@ -181,6 +229,8 @@ void
 pvr_volcanic_diag_telemetry_xfer_reason(enum pvr_diag_xfer_reason reason);
 void
 pvr_volcanic_diag_telemetry_spec_rej(uint64_t mask);
+void
+pvr_volcanic_diag_telemetry_b2i_rej(uint64_t mask);
 void
 pvr_volcanic_diag_telemetry_tess_ovf(uint64_t patches, uint64_t max_level);
 void
@@ -288,6 +338,12 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
    do { \
       if (pvr_volcanic_diag_telemetry_is_enabled()) \
          (_sub)->spec_rej_rec_mask |= (_bits); \
+   } while (0)
+
+#define PVR_DIAG_B2I_REJ_ADD(_mask) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_b2i_rej((_mask)); \
    } while (0)
 
 #define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
@@ -433,6 +489,7 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
 #define PVR_DIAG_XFER_RSN_ADD(_reason) ((void)(_reason))
 #define PVR_DIAG_SPEC_REJ_ADD(_mask) ((void)(_mask))
 #define PVR_DIAG_SPEC_REJ_REC_OR(_sub, _bits) ((void)(_sub), (void)(_bits))
+#define PVR_DIAG_B2I_REJ_ADD(_mask) ((void)(_mask))
 #define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
    ((void)(_patches), (void)(_lvl))
 #define PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(_tot_v, _tot_i, _reg_draws) \
