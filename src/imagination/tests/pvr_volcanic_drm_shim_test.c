@@ -18532,6 +18532,243 @@ static int run_ext_wait_and_csf5_cdm_child(void)
    return 0;
 }
 
+/* Must match the push constants in pvr_volcanic_bptc_bc7.comp. */
+struct bptc_decode_pc {
+   uint32_t src_va[2];
+   uint32_t dst_va[2];
+   uint32_t src_row_pitch, src_layer_pitch, dst_layer_pitch;
+   uint32_t blocks_w, blocks_h;
+   uint32_t dst_bx0, dst_by0, tw_bw, tw_bh;
+   uint32_t flags; /* 1: signed, 2: subblock, 4: twiddled source */
+   uint32_t src_bx0, src_by0, src_tw_bw, src_tw_bh;
+};
+
+/* vkCmdCopyImage to BC6H/BC7 images: count the dispatches recorded and check
+ * where the decoder reads and writes. Nothing is submitted.
+ */
+static void check_gpu_bptc_image_copy(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                      VkDevice device,
+                                      VkCommandBuffer cmd,
+                                      const VkPhysicalDeviceMemoryProperties *mem_props)
+{
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkCmdCopyImage);
+
+   enum {
+      BC7_SRC, BC7_DST, BC7_RAW, SRGB_DST, UF_SRC, UF_DST, SF_DST, BC5_SRC,
+      NPOT_SRC, NPOT_DST, RGBA32_SRC, VOL_DST, ALIAS_DST, BTV_DST, IMG_COUNT,
+   };
+   const VkImageUsageFlags dst_only =
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   const VkImageUsageFlags both = dst_only | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   const struct {
+      VkFormat fmt; VkExtent3D e; uint32_t mips, layers;
+      VkImageUsageFlags usage; VkImageCreateFlags flags;
+   } ci[IMG_COUNT] = {
+      [BC7_SRC] = { VK_FORMAT_BC7_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [BC7_DST] = { VK_FORMAT_BC7_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, dst_only },
+      [BC7_RAW] = { VK_FORMAT_BC7_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [SRGB_DST] = { VK_FORMAT_BC7_SRGB_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [UF_SRC] = { VK_FORMAT_BC6H_UFLOAT_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [UF_DST] = { VK_FORMAT_BC6H_UFLOAT_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [SF_DST] = { VK_FORMAT_BC6H_SFLOAT_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [BC5_SRC] = { VK_FORMAT_BC5_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, both },
+      [NPOT_SRC] = { VK_FORMAT_BC7_UNORM_BLOCK, { 200, 104, 1 }, 8, 3, both },
+      [NPOT_DST] = { VK_FORMAT_BC7_UNORM_BLOCK, { 100, 52, 1 }, 7, 3, both },
+      [RGBA32_SRC] = { VK_FORMAT_R32G32B32A32_UINT, { 16, 16, 1 }, 1, 1, both },
+      [VOL_DST] = { VK_FORMAT_BC7_UNORM_BLOCK, { 32, 32, 4 }, 1, 1, both },
+      [ALIAS_DST] = { VK_FORMAT_BC7_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, both,
+                      VK_IMAGE_CREATE_ALIAS_BIT },
+      [BTV_DST] = { VK_FORMAT_BC7_UNORM_BLOCK, { 64, 64, 1 }, 1, 1, both,
+                    VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                       VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT },
+   };
+   VkImage img[IMG_COUNT];
+   VkDeviceMemory mem[IMG_COUNT];
+   for (unsigned i = 0; i < IMG_COUNT; i++) {
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = ci[i].flags,
+         .imageType = ci[i].e.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+         .format = ci[i].fmt,
+         .extent = ci[i].e,
+         .mipLevels = ci[i].mips,
+         .arrayLayers = ci[i].layers,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = ci[i].usage,
+      }, NULL, &img[i]) == VK_SUCCESS);
+      VkMemoryRequirements mr;
+      p_vkGetImageMemoryRequirements(device, img[i], &mr);
+      uint32_t mt = 0;
+      while (!(mr.memoryTypeBits & (1U << mt)) ||
+             !(mem_props->memoryTypes[mt].propertyFlags &
+               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+         mt++;
+         assert(mt < mem_props->memoryTypeCount);
+      }
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = mr.size,
+         .memoryTypeIndex = mt,
+      }, NULL, &mem[i]) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, img[i], mem[i], 0) == VK_SUCCESS);
+   }
+
+#define SUB(m, l, n) { VK_IMAGE_ASPECT_COLOR_BIT, m, l, n }
+#define FULL { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 0 }, { 64, 64, 1 } }
+   enum { NONE, NO_SHADOW, SRC_VA, SRC_FBCDC, SRC_IS_SHADOW_BO };
+   /* dispatches: 2 also copies the blocks, 1 only decodes, 0 is the CPU path. */
+   const struct {
+      unsigned src, dst;
+      VkImageCopy r;
+      unsigned dispatches, flags;
+      unsigned poke;
+   } cases[] = {
+      { BC7_SRC, BC7_DST, FULL, 1, 4 },
+      { BC7_SRC, BC7_RAW, FULL, 2, 4 },
+      { BC7_SRC, SRGB_DST, FULL, 2, 4 },
+      { UF_SRC, UF_DST, FULL, 2, 4 },
+      { UF_SRC, SF_DST, FULL, 2, 5 },
+      { BC5_SRC, BC7_DST, FULL, 1, 4 },
+      /* Sub-region with different source and destination offsets. */
+      { BC7_SRC, BC7_RAW, { SUB(0, 0, 1), { 8, 16, 0 }, SUB(0, 0, 1),
+                            { 32, 4, 0 }, { 20, 12, 1 } }, 2, 4 },
+      /* NPOT mips 100x52, 25x13 (partial edge block), 6x3 and 3x1. */
+      { NPOT_SRC, NPOT_DST, { SUB(1, 0, 3), { 0 }, SUB(0, 0, 3), { 0 },
+                              { 100, 52, 1 } }, 2, 4 },
+      { NPOT_SRC, NPOT_DST, { SUB(3, 1, 2), { 4, 8, 0 }, SUB(2, 0, 2),
+                              { 4, 8, 0 }, { 21, 5, 1 } }, 2, 4 },
+      { NPOT_SRC, NPOT_DST, { SUB(5, 2, 1), { 0 }, SUB(4, 1, 1), { 0 },
+                              { 6, 3, 1 } }, 2, 4 },
+      { NPOT_SRC, NPOT_DST, { SUB(6, 0, 1), { 0 }, SUB(5, 0, 1), { 0 },
+                              { 3, 1, 1 } }, 2, 6 },
+      /* Same image, different mips. */
+      { NPOT_SRC, NPOT_SRC, { SUB(0, 0, 1), { 0 }, SUB(1, 0, 1), { 0 },
+                              { 64, 32, 1 } }, 2, 4 },
+
+      /* Partial extent inside the image, and past the end of the source. */
+      { BC7_SRC, BC7_RAW, { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 0 },
+                            { 62, 62, 1 } }, 0 },
+      { BC7_SRC, NPOT_DST, { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 0 },
+                             { 68, 52, 1 } }, 0 },
+      /* Extent in source texels, with one block per texel. */
+      { RGBA32_SRC, BC7_RAW, { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 0 },
+                               { 16, 16, 1 } }, 0 },
+      /* Overlapping ranges in one image. */
+      { BC7_RAW, BC7_RAW, { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 32, 0, 0 },
+                            { 32, 64, 1 } }, 0 },
+      { BC7_SRC, VOL_DST, { SUB(0, 0, 1), { 0 }, SUB(0, 0, 1), { 0 },
+                            { 32, 32, 1 } }, 0 },
+      { BC7_SRC, ALIAS_DST, FULL, 0 },
+      { BC7_SRC, BTV_DST, FULL, 0 },
+      { BC7_SRC, BC7_DST, FULL, 0, 0, NO_SHADOW },
+      { BC7_SRC, BC7_DST, FULL, 0, 0, SRC_VA },
+      { BC7_SRC, BC7_DST, FULL, 0, 0, SRC_FBCDC },
+      { BC7_SRC, BC7_DST, FULL, 0, 0, SRC_IS_SHADOW_BO },
+   };
+#undef FULL
+#undef SUB
+
+   struct pvr_volcanic_cmd_buffer *drv_cb =
+      pvr_volcanic_cmd_buffer_from_handle(cmd);
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const VkImageCopy *r = &cases[i].r;
+      struct pvr_image *src = pvr_image_from_handle(img[cases[i].src]);
+      struct pvr_image *dst = pvr_image_from_handle(img[cases[i].dst]);
+      const struct pvr_image saved_src = *src;
+      struct pvr_bo *const saved_shadow = dst->bptc_shadow_bo;
+      struct pvr_winsys_bo *const saved_shadow_bo = saved_shadow->bo;
+      if (cases[i].poke == NO_SHADOW)
+         dst->bptc_shadow_bo = NULL;
+      else if (cases[i].poke == SRC_VA)
+         src->dev_addr.addr += 8;
+      else if (cases[i].poke == SRC_FBCDC)
+         src->fbcdc.bound = true;
+      else if (cases[i].poke == SRC_IS_SHADOW_BO)
+         saved_shadow->bo = src->vma->bo;
+
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      p_vkCmdCopyImage(cmd, img[cases[i].src], VK_IMAGE_LAYOUT_GENERAL,
+                       img[cases[i].dst], VK_IMAGE_LAYOUT_GENERAL, 1, r);
+
+      /* There are no application push constants to restore, so the constants of
+       * the last internal dispatch, the decode, are still in place.
+       */
+      struct bptc_decode_pc pc;
+      memcpy(&pc, drv_cb->draw.push_constants, sizeof(pc));
+      assert(drv_cb->draw.push_constants_size == 0U);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      src->dev_addr = saved_src.dev_addr;
+      src->fbcdc.bound = saved_src.fbcdc.bound;
+      dst->bptc_shadow_bo = saved_shadow;
+      saved_shadow->bo = saved_shadow_bo;
+
+      unsigned dispatches = 0, sub_cmds = 0;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
+         assert(sc->type == (cases[i].dispatches ? PVR_SUB_CMD_TYPE_COMPUTE
+                                                 : PVR_SUB_CMD_TYPE_TRANSFER));
+         if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE)
+            dispatches += sc->dispatch_count;
+         sub_cmds++;
+      }
+      if (sub_cmds != 1 || dispatches != cases[i].dispatches) {
+         fprintf(stderr, "BPTC image copy case %u: %u dispatches\n", i, dispatches);
+         abort();
+      }
+      if (!dispatches)
+         continue;
+
+      const VkImageSubresourceLayers *ss = &r->srcSubresource;
+      const VkImageSubresourceLayers *ds = &r->dstSubresource;
+      const VkExtent3D se = vk_image_mip_level_extent(&src->vk, ss->mipLevel);
+      const VkExtent3D de = vk_image_mip_level_extent(&dst->vk, ds->mipLevel);
+      const struct pvr_image_plane *sp = &src->planes[0];
+      const struct pvr_image_plane *dp = &dst->bptc_shadow_plane;
+      const uint64_t src_off = sp->offset + sp->mip_levels[ss->mipLevel].offset +
+                               ss->baseArrayLayer * sp->layer_size;
+      const uint64_t dst_off = dp->offset + dp->mip_levels[ds->mipLevel].offset +
+                               ds->baseArrayLayer * dp->layer_size;
+      const bool subblock = (cases[i].flags & 2) != 0;
+      const bool arrays = ss->layerCount > 1;
+      assert((pc.src_va[0] | (uint64_t)pc.src_va[1] << 32) ==
+             src->dev_addr.addr + src_off);
+      assert((pc.dst_va[0] | (uint64_t)pc.dst_va[1] << 32) ==
+             dst->bptc_shadow_bo->vma->dev_addr.addr + dst_off);
+      assert(pc.src_row_pitch == 0);
+      assert(pc.src_layer_pitch == (arrays ? sp->layer_size : 0));
+      assert(pc.dst_layer_pitch == (arrays ? dp->layer_size : 0));
+      assert(pc.blocks_w == DIV_ROUND_UP(r->extent.width, 4));
+      assert(pc.blocks_h == DIV_ROUND_UP(r->extent.height, 4));
+      assert(pc.src_bx0 == (uint32_t)r->srcOffset.x / 4);
+      assert(pc.src_by0 == (uint32_t)r->srcOffset.y / 4);
+      assert(pc.dst_bx0 == (uint32_t)r->dstOffset.x / 4);
+      assert(pc.dst_by0 == (uint32_t)r->dstOffset.y / 4);
+      assert(pc.src_tw_bw == util_next_power_of_two(DIV_ROUND_UP(se.width, 4)));
+      assert(pc.src_tw_bh == util_next_power_of_two(DIV_ROUND_UP(se.height, 4)));
+      assert(pc.tw_bw == util_next_power_of_two(de.width) / (subblock ? 1 : 4));
+      assert(pc.tw_bh == util_next_power_of_two(de.height) / (subblock ? 1 : 4));
+      assert(pc.flags == cases[i].flags);
+   }
+
+   for (unsigned i = 0; i < IMG_COUNT; i++) {
+      p_vkDestroyImage(device, img[i], NULL);
+      p_vkFreeMemory(device, mem[i], NULL);
+   }
+   printf("PASS: GPU copies to BC6H/BC7 images (12 GPU cases, 11 CPU fallbacks)\n");
+}
+
 static int run_gpu_bptc_decode_child(void)
 {
    assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
@@ -18827,6 +19064,8 @@ static int run_gpu_bptc_decode_child(void)
       comp_dispatches += sc->dispatch_count;
    }
    assert(comp_dispatches == 3);
+
+   check_gpu_bptc_image_copy(p_vkGetDeviceProcAddr, device, cmd, &mem_props);
 
    for (unsigned i = 0; i < ARRAY_SIZE(fbs); i++) {
       p_vkDestroyImage(device, *fbs[i].im, NULL);
