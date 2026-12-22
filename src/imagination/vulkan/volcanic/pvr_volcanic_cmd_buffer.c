@@ -3757,15 +3757,13 @@ pvr_volcanic_write_slot_bo(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          ALIGN_POT((size_t)num_clusters * 128ULL * stride, 4096ULL);
       if (!*bo || *bo_size < req_bytes) {
          struct pvr_bo *sbo = NULL;
-         VkResult sres = pvr_bo_alloc(device,
-                                      device->heaps.general_heap,
-                                      req_bytes,
-                                      4096U,
-                                      0U,
-                                      &sbo);
-         if (sres != VK_SUCCESS || !sbo) {
-            cmd_buffer->status = sres != VK_SUCCESS ? sres
-                                                    : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         VkResult sres = pvr_volcanic_scratch_bo_alloc(device, req_bytes, &sbo);
+         if (sres != VK_SUCCESS) {
+            cmd_buffer->status =
+               vk_errorf(device,
+                         sres,
+                         "no memory for %zu bytes of shader scratch space",
+                         req_bytes);
             return false;
          }
          if (*bo)
@@ -3800,15 +3798,13 @@ pvr_volcanic_write_instance_bo(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          ALIGN_POT((size_t)stride_bytes * 65536ULL, 4096ULL);
       if (!*bo || *bo_size < req_bytes) {
          struct pvr_bo *sbo = NULL;
-         VkResult sres = pvr_bo_alloc(device,
-                                      device->heaps.general_heap,
-                                      req_bytes,
-                                      4096U,
-                                      0U,
-                                      &sbo);
-         if (sres != VK_SUCCESS || !sbo) {
-            cmd_buffer->status = sres != VK_SUCCESS ? sres
-                                                    : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         VkResult sres = pvr_volcanic_scratch_bo_alloc(device, req_bytes, &sbo);
+         if (sres != VK_SUCCESS) {
+            cmd_buffer->status =
+               vk_errorf(device,
+                         sres,
+                         "no memory for %zu bytes of shader scratch space",
+                         req_bytes);
             return false;
          }
          if (*bo)
