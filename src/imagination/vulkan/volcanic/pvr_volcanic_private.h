@@ -986,6 +986,16 @@ struct pvr_volcanic_tess_reset {
 #define PVR_VOLCANIC_EOT_USC_MAX_DW 1024U
 #define PVR_VOLCANIC_BGND_USC_MAX_DW 2048U
 
+enum pvr_volcanic_spec_load_mode {
+   PVR_VOLCANIC_SPEC_LOAD_UNSET = 0,
+   PVR_VOLCANIC_SPEC_LOAD_DEPTH_MIN,
+   PVR_VOLCANIC_SPEC_LOAD_DEPTH_MAX,
+   PVR_VOLCANIC_SPEC_LOAD_LEQUAL_OPAQUE,
+   PVR_VOLCANIC_SPEC_LOAD_GEQUAL_OPAQUE,
+   PVR_VOLCANIC_SPEC_LOAD_ALWAYS_OPAQUE,
+   PVR_VOLCANIC_SPEC_LOAD_BLOCKED,
+};
+
 struct pvr_volcanic_sub_cmd {
    struct list_head link;
    enum pvr_sub_cmd_type type;
@@ -1020,8 +1030,10 @@ struct pvr_volcanic_sub_cmd {
    uint32_t tess_grid_vbos;
    bool has_xfb_writes;
    bool has_mem_write;
+   bool has_mid_rp_barrier;
    bool serial_indirect;
    bool spec_tess_hw_ind;
+   uint8_t spec_load_replay_mode;
    uint32_t indirect_cs_end;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */

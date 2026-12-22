@@ -19362,7 +19362,7 @@ int main(void)
       ralloc_free(mem_ctx);
    }
 
-   /* Volcanic DXT-48-1536 (CSF5): FOP.FMAD F16X2.F16X2 -> F32 two-way dot2 */
+   /* Volcanic DXT-48-1536 (CSF5) and CXTP-48-1536 (CSF4): FOP.FMAD F16X2.F16X2 -> F32 two-way dot2 */
    {
       /* 1. Exact encode/decode round-trip: i0.f32 = dot2(r16.x2, r8.x2) + r0.f32 */
       const uint32_t spec_words[3] = { 0x24048729U, 0x00400908U, 0x80030400U };
@@ -19395,22 +19395,24 @@ int main(void)
          DOT2_LO_THEN_HI_EXACT,
          DOT2_FADD_FMUL,
          DOT2_DISABLED_ENV,
-         DOT2_CXTP_GATED,
+         DOT2_CXTP_ENABLED,
+         DOT2_CXTP_DISABLED_ENV,
       };
       struct pvr_device_info cxtp_info;
       struct pvr_device_runtime_info cxtp_rt = runtime_info;
       test_check(pvr_device_info_init(&cxtp_info, PVR_BVNC_PACK(70, 3, 2448, 1042)) == 0,
-                 "pvr_device_info_init(cxtp dot2 gate) == 0");
+                 "pvr_device_info_init(cxtp dot2) == 0");
       pco_ctx *cxtp_ctx = pco_ctx_create(&cxtp_info, &cxtp_rt, NULL);
-      test_check(cxtp_ctx != NULL, "pco_ctx_create(cxtp dot2 gate)");
+      test_check(cxtp_ctx != NULL, "pco_ctx_create(cxtp dot2)");
 
-      for (unsigned tc = 0; tc <= DOT2_CXTP_GATED; tc++) {
-         if (tc == DOT2_DISABLED_ENV)
+      for (unsigned tc = 0; tc <= DOT2_CXTP_DISABLED_ENV; tc++) {
+         if (tc == DOT2_DISABLED_ENV || tc == DOT2_CXTP_DISABLED_ENV)
             assert(setenv("PVR_VOLCANIC_FMAD_DOT2", "0", 1) == 0);
          else
             assert(unsetenv("PVR_VOLCANIC_FMAD_DOT2") == 0);
 
-         pco_ctx *tctx = (tc == DOT2_CXTP_GATED) ? cxtp_ctx : volcanic_ctx;
+         pco_ctx *tctx = (tc == DOT2_CXTP_ENABLED || tc == DOT2_CXTP_DISABLED_ENV) ?
+                         cxtp_ctx : volcanic_ctx;
          void *mem_ctx = ralloc_context(NULL);
          nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                          pco_ctx_nir_options(tctx),
@@ -19480,7 +19482,8 @@ int main(void)
          }
          bool expect_fold = (tc == DOT2_LO_THEN_HI ||
                              tc == DOT2_HI_THEN_LO_EXACT ||
-                             tc == DOT2_FADD_FMUL);
+                             tc == DOT2_FADD_FMUL ||
+                             tc == DOT2_CXTP_ENABLED);
          if (expect_fold) {
             test_check(dot2_cnt == 1 && fmad_cnt == 1,
                        "volcanic_fmad_dot2 folds to single FOP.FMAD dot2");
