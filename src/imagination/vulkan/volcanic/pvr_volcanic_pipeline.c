@@ -7182,11 +7182,11 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       (vs_nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ)) != 0;
    pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, stage_layout, pipeline, NULL, allow_psiz);
 
-   if (vs_data.common.vtxins > 32U) {
+   if (vs_data.common.vtxins > 128U) {
       pvr_volcanic_diag_compile_end_stage();
       PVR_DIAG_OP_END(diag_vs_tok);
       return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "Volcanic GPL VS requires %u input dwords (maximum 32)",
+                       "Volcanic GPL VS requires %u input dwords (maximum 128)",
                        vs_data.common.vtxins);
    }
 
