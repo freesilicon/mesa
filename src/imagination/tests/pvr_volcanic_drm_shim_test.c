@@ -1841,6 +1841,30 @@ make_test_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    return img;
 }
 
+/* The wide readback shader writes four texels with a single 16-byte store. */
+static void check_wide_fbcdc_i2b_pipe(VkPipeline pipe)
+{
+   const struct pvr_volcanic_pipeline *wide = pvr_volcanic_pipeline_from_handle(pipe);
+   assert(wide && wide->binary_encoded && !wide->compute.spill_size);
+   const uint32_t *words = (const uint32_t *)wide->compute.binary_copy;
+   const unsigned count = wide->compute.binary_size / sizeof(*words);
+   unsigned stores = 0;
+   for (unsigned pos = 0, len; pos < count; pos += len) {
+      len = pco_volcanic_packet_len(words + pos, count - pos);
+      assert(len && len <= count - pos);
+      if (pco_volcanic_classify_w0(words[pos]) != PCO_VOLCANIC_FAM_DMA)
+         continue;
+      struct pco_volcanic_dma dma;
+      assert(pco_volcanic_decode_dma(words + pos, len, &dma, NULL));
+      if (dma.op == PCO_VOLCANIC_DMA_ST) {
+         assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM);
+         assert(dma.burst_bytes.index == 16);
+         stores++;
+      }
+   }
+   assert(stores == 1);
+}
+
 static void check_combined_cache(
    const struct pvr_combined_image_sampler_descriptor *desc)
 {
@@ -5705,26 +5729,7 @@ static void check_async_gpu_transfer_and_pipelining(
    assert(!dev->volcanic.fbcdc_rgba8_i2b_pipe);
    p_vkCmdCopyImageToBuffer(gpu_xfer_cb, gpu_blit_img.image, VK_IMAGE_LAYOUT_GENERAL,
                             buf, 1, &full_groups);
-   const struct pvr_volcanic_pipeline *wide =
-      pvr_volcanic_pipeline_from_handle(dev->volcanic.fbcdc_rgba8_i2b_pipe);
-   assert(wide && wide->binary_encoded && !wide->compute.spill_size);
-   const uint32_t *words = (const uint32_t *)wide->compute.binary_copy;
-   const unsigned count = wide->compute.binary_size / sizeof(*words);
-   unsigned stores = 0;
-   for (unsigned pos = 0, len; pos < count; pos += len) {
-      len = pco_volcanic_packet_len(words + pos, count - pos);
-      assert(len && len <= count - pos);
-      if (pco_volcanic_classify_w0(words[pos]) != PCO_VOLCANIC_FAM_DMA)
-         continue;
-      struct pco_volcanic_dma dma;
-      assert(pco_volcanic_decode_dma(words + pos, len, &dma, NULL));
-      if (dma.op == PCO_VOLCANIC_DMA_ST) {
-         assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM);
-         assert(dma.burst_bytes.index == 16);
-         stores++;
-      }
-   }
-   assert(stores == 1);
+   check_wide_fbcdc_i2b_pipe(dev->volcanic.fbcdc_rgba8_i2b_pipe);
    clr_pvr->fbcdc.bound = clr_was_fbcdc;
    blit_pvr->fbcdc.bound = blit_was_fbcdc;
    assert(p_vkEndCommandBuffer(gpu_xfer_cb) == VK_SUCCESS);
@@ -5941,26 +5946,7 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(!dev->volcanic.fbcdc_bgra8_i2b_pipe);
       p_vkCmdCopyImageToBuffer(s283_cb, bgra_img.image, VK_IMAGE_LAYOUT_GENERAL,
                                buf, 1, &bgra_full);
-      const struct pvr_volcanic_pipeline *bwide =
-         pvr_volcanic_pipeline_from_handle(dev->volcanic.fbcdc_bgra8_i2b_pipe);
-      assert(bwide && bwide->binary_encoded && !bwide->compute.spill_size);
-      const uint32_t *bwords = (const uint32_t *)bwide->compute.binary_copy;
-      const unsigned bcount = bwide->compute.binary_size / sizeof(*bwords);
-      unsigned bstores = 0;
-      for (unsigned pos = 0, len; pos < bcount; pos += len) {
-         len = pco_volcanic_packet_len(bwords + pos, bcount - pos);
-         assert(len && len <= bcount - pos);
-         if (pco_volcanic_classify_w0(bwords[pos]) != PCO_VOLCANIC_FAM_DMA)
-            continue;
-         struct pco_volcanic_dma dma;
-         assert(pco_volcanic_decode_dma(bwords + pos, len, &dma, NULL));
-         if (dma.op == PCO_VOLCANIC_DMA_ST) {
-            assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM);
-            assert(dma.burst_bytes.index == 16);
-            bstores++;
-         }
-      }
-      assert(bstores == 1);
+      check_wide_fbcdc_i2b_pipe(dev->volcanic.fbcdc_bgra8_i2b_pipe);
       bgra_pvr->fbcdc.bound = bgra_was_fbcdc;
 
       struct transfer_test_image r8_tw =
@@ -19174,6 +19160,183 @@ static int run_gpu_twiddle3d_b2i_child(void)
    printf("PASS: GPU 3D twiddle b2i (1/2/4/8/16B + BC1/BC3, %u COMPUTE dispatches, 3 fail-closed TRANSFER fallbacks)\n",
           expected_dispatches);
    return 0;
+}
+
+static int run_csf4_wide_fbcdc_i2b_child(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) == VK_SUCCESS);
+
+   const float prio = 1.0f;
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &prio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkUnmapMemory);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkCmdCopyImageToBuffer);
+
+   const struct pvr_device *dev = pvr_device_from_handle(device);
+   assert(PVR_GET_FEATURE_VALUE(&dev->pdevice->dev_info,
+                                cdm_control_stream_format, 0U) == 4U);
+
+   VkCommandPool pool = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .queueFamilyIndex = 0U,
+   }, NULL, &pool) == VK_SUCCESS);
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cmd) == VK_SUCCESS);
+
+   VkBuffer buf = VK_NULL_HANDLE;
+   assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 4096,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   }, NULL, &buf) == VK_SUCCESS);
+   VkMemoryRequirements bmr;
+   p_vkGetBufferMemoryRequirements(device, buf, &bmr);
+   VkDeviceMemory bmem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = bmr.size,
+      .memoryTypeIndex = find_host_visible_mem_type(device, bmr.memoryTypeBits),
+   }, NULL, &bmem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, buf, bmem, 0) == VK_SUCCESS);
+
+   const VkFormat fmts[] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM };
+   struct transfer_test_image imgs[ARRAY_SIZE(fmts)];
+   for (unsigned i = 0; i < ARRAY_SIZE(fmts); i++) {
+      imgs[i] = make_test_image(p_vkGetDeviceProcAddr, device, fmts[i],
+                                (VkExtent3D){ 64, 16, 1 }, 1, 1,
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                   VK_IMAGE_USAGE_SAMPLED_BIT);
+      struct pvr_image *img = pvr_image_from_handle(imgs[i].image);
+      img->fbcdc.bound = true;
+      img->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+      img->fbcdc.encoded_addr =
+         PVR_DEV_ADDR(UINT64_C(0x800010000000) + i * UINT64_C(0x10000000));
+   }
+
+   const VkBufferImageCopy full_groups = {
+      .bufferOffset = 16,
+      .bufferRowLength = 36,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageOffset = { 1, 2, 0 },
+      .imageExtent = { 32, 8, 1 },
+   };
+   assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+
+   /* The generic pipeline is created on first use, so its absence shows that
+    * both copies picked the wide one.
+    */
+   for (unsigned i = 0; i < ARRAY_SIZE(fmts); i++)
+      p_vkCmdCopyImageToBuffer(cmd, imgs[i].image, VK_IMAGE_LAYOUT_GENERAL,
+                               buf, 1, &full_groups);
+   check_wide_fbcdc_i2b_pipe(dev->volcanic.fbcdc_rgba8_i2b_pipe);
+   check_wide_fbcdc_i2b_pipe(dev->volcanic.fbcdc_bgra8_i2b_pipe);
+   assert(!dev->volcanic.fbcdc_i2b_pipe);
+
+   /* A misaligned destination still needs the generic shader. */
+   VkBufferImageCopy unaligned = full_groups;
+   unaligned.bufferOffset = 4;
+   p_vkCmdCopyImageToBuffer(cmd, imgs[0].image, VK_IMAGE_LAYOUT_GENERAL,
+                            buf, 1, &unaligned);
+   assert(dev->volcanic.fbcdc_i2b_pipe);
+   assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+   unsigned dispatches = 0;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc,
+                        &pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds, link) {
+      assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+      dispatches += sc->dispatch_count;
+   }
+   assert(dispatches == 3);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(fmts); i++) {
+      pvr_image_from_handle(imgs[i].image)->fbcdc.bound = false;
+      p_vkUnmapMemory(device, imgs[i].memory);
+      p_vkDestroyImage(device, imgs[i].image, NULL);
+      p_vkFreeMemory(device, imgs[i].memory, NULL);
+   }
+   p_vkDestroyBuffer(device, buf, NULL);
+   p_vkFreeMemory(device, bmem, NULL);
+   p_vkDestroyCommandPool(device, pool, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   printf("PASS: CSF4 wide RGBA8/BGRA8 FBCDC readback\n");
+   return 0;
+}
+
+static void check_csf4_wide_fbcdc_i2b(void)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      /* The shim picks its device when it is loaded. */
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", "70.3.2448.1042", 1) == 0);
+      assert(setenv("PVR_TEST_CSF4_WIDE_FBCDC_I2B_CHILD", "1", 1) == 0);
+      assert(unsetenv("PVR_VOLCANIC_CPU_TRANSFER") == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static void check_gpu_twiddle3d_b2i(void)
@@ -32773,6 +32936,8 @@ int main(void)
       return run_cs_quad_and_ssc();
    if (getenv("PVR_TEST_CSF4_LOCAL_ID_CHILD"))
       return run_csf4_local_id_keeps_wgid();
+   if (getenv("PVR_TEST_CSF4_WIDE_FBCDC_I2B_CHILD"))
+      return run_csf4_wide_fbcdc_i2b_child();
 
    const char *env = getenv("PVR_VOLCANIC_CDM_FENCE_MODE");
    const char *keep = getenv("PVR_VOLCANIC_KEEP_PDS_FENCE");
@@ -32812,6 +32977,7 @@ int main(void)
    check_depth_only_nofs_and_d24s8_swizzle();
    check_csf4_local_id_keeps_wgid("70.3.2448.1042", true);
    check_csf4_local_id_keeps_wgid("71.2.2448.1212", false);
+   check_csf4_wide_fbcdc_i2b();
    check_tess_gen_dedup_and_sharing("70.3.2448.1042");
    check_tess_prefix_order_dispatch("70.3.2448.1042");
    check_tess_prefix_order_dispatch("71.2.2448.1212");
