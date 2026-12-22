@@ -1421,6 +1421,87 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
    return progress;
 }
 
+/* Longest distance, in instructions, to keep a constant around for reuse. */
+#define VOLCANIC_CONST_REUSE_DISTANCE 8U
+
+/**
+ * \brief Reuses a nearby copy of the same constant.
+ *
+ * Constants are rematerialized for every use to keep register pressure low.
+ * Each one costs a LIMM and a move, so share it when the uses are close.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_volcanic_opt_reuse_consts(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_ref *repl = rzalloc_array(NULL, pco_ref, func->next_ssa);
+
+      pco_foreach_block_in_func (block, func) {
+         struct {
+            pco_instr *movi;
+            unsigned pos;
+         } recent[VOLCANIC_CONST_REUSE_DISTANCE] = { 0 };
+         unsigned pos = 0, count = 0;
+
+         pco_foreach_instr_in_block_safe (instr, block) {
+            ++pos;
+
+            /* A constant held across a sample gets in the way of batching it
+             * with its neighbours.
+             */
+            if (instr->op == PCO_OP_SMP) {
+               memset(recent, 0, sizeof(recent));
+               continue;
+            }
+
+            if (instr->op != PCO_OP_MOVI32 || !pco_ref_is_ssa(instr->dest[0]) ||
+                !pco_ref_is_scalar(instr->dest[0]) ||
+                !pco_instr_has_default_exec(instr) ||
+                (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)))
+               continue;
+
+            uint32_t imm = pco_ref_get_imm(instr->src[0]);
+            pco_instr *same = NULL;
+            for (unsigned i = 0; i < ARRAY_SIZE(recent) && !same; ++i) {
+               if (recent[i].movi &&
+                   pos - recent[i].pos <= VOLCANIC_CONST_REUSE_DISTANCE &&
+                   pco_ref_get_imm(recent[i].movi->src[0]) == imm)
+                  same = recent[i].movi;
+            }
+
+            if (same) {
+               repl[instr->dest[0].val] = same->dest[0];
+               pco_instr_delete(instr);
+               progress = true;
+               continue;
+            }
+
+            recent[count].movi = instr;
+            recent[count].pos = pos;
+            count = (count + 1) % ARRAY_SIZE(recent);
+         }
+      }
+
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            if (pco_ref_is_ssa(repl[psrc->val]))
+               psrc->val = repl[psrc->val].val;
+         }
+      }
+      pco_foreach_vreg_ssa_if_in_func (pif, func) {
+         if (pco_ref_is_ssa(pif->cond) && pco_ref_is_ssa(repl[pif->cond.val]))
+            pif->cond.val = repl[pif->cond.val].val;
+      }
+
+      ralloc_free(repl);
+   }
+
+   return progress;
+}
 
 struct s8888_group {
    pco_instr *first;

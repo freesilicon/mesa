@@ -1643,6 +1643,31 @@ static void test_volcanic_select_group(pco_ctx *ctx, bool interrupted, bool modi
    ralloc_free(shader->nir);
 }
 
+/* Loads a constant twice, with gap instructions in between. */
+static void test_volcanic_reuse_consts(pco_ctx *ctx, unsigned gap,
+                                       uint32_t second, bool reused)
+{
+   pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_reuse_consts");
+   pco_shader *shader = b.func->parent_shader;
+   pco_ref in = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref c0 = pco_ref_new_ssa32(b.func);
+   pco_ref c1 = pco_ref_new_ssa32(b.func);
+
+   pco_movi32(&b, c0, pco_ref_imm32(0x3f000000));
+   for (unsigned i = 0; i < gap; i++)
+      pco_fmul(&b, pco_ref_hwreg(1 + i, PCO_REG_CLASS_TEMP), in, c0);
+   pco_movi32(&b, c1, pco_ref_imm32(second));
+   pco_instr *use = pco_fmul(&b, pco_ref_hwreg(1 + gap, PCO_REG_CLASS_TEMP), in, c1);
+
+   assert(pco_volcanic_opt_reuse_consts(shader) == reused);
+   assert(use->src[1].val == (reused ? c0.val : c1.val));
+   unsigned loads = 0;
+   pco_foreach_instr_in_func (instr, b.func)
+      loads += instr->op == PCO_OP_MOVI32;
+   assert(loads == (reused ? 1 : 2));
+   ralloc_free(shader->nir);
+}
+
 static void test_volcanic_fmad_rows(pco_ctx *ctx, bool dependent)
 {
    pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_fmad_rows");
@@ -17239,6 +17264,10 @@ int main(void)
    test_volcanic_shared_io_to_global(volcanic_ctx, rogue_ctx);
    test_volcanic_shared_lane_loop(volcanic_ctx);
    test_volcanic_halfword_ssbo_burst(volcanic_ctx);
+   test_volcanic_reuse_consts(volcanic_ctx, 1, 0x3f000000, true);
+   test_volcanic_reuse_consts(volcanic_ctx, 7, 0x3f000000, true);
+   test_volcanic_reuse_consts(volcanic_ctx, 8, 0x3f000000, false);
+   test_volcanic_reuse_consts(volcanic_ctx, 1, 0x3f800000, false);
    test_volcanic_select_group(volcanic_ctx, false, false);
    test_volcanic_select_group(volcanic_ctx, true, false);
    test_volcanic_select_group(volcanic_ctx, false, true);

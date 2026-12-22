@@ -35,6 +35,7 @@
 #include "pco/pco_volcanic_isa.h"
 #include "volcanic/pvr_volcanic_private.h"
 #include "pvr_query.h"
+#include "vk_fence.h"
 
 struct test_cache_entry {
    size_t data_size_off;
@@ -23500,11 +23501,37 @@ rt_seq_submit_thread_fn(void *arg)
    return NULL;
 }
 
+/* A fence whose status the fence_poll subtest controls. With the DRM shim, all
+ * others are signaled.
+ */
+static VkResult g_poll_fence_result = VK_TIMEOUT;
+
+static VkResult
+poll_fence_wait(struct vk_device *device,
+                struct vk_sync *sync,
+                uint64_t wait_value,
+                enum vk_sync_wait_flags wait_flags,
+                uint64_t abs_timeout_ns)
+{
+   return g_poll_fence_result;
+}
+
+static VkResult
+poll_fence_wait_many(struct vk_device *device,
+                     uint32_t wait_count,
+                     const struct vk_sync_wait *waits,
+                     enum vk_sync_wait_flags wait_flags,
+                     uint64_t abs_timeout_ns)
+{
+   return g_poll_fence_result;
+}
+
 static int
 run_rt_slot_seq_tracking_child(void)
 {
    const char *subtest = getenv("PVR_TEST_RT_SLOT_SEQ_CHILD");
    const bool test_fence_err = subtest && strcmp(subtest, "fence_err") == 0;
+   const bool test_fence_poll = subtest && strcmp(subtest, "fence_poll") == 0;
    const bool test_xqueue_fail = subtest && strcmp(subtest, "xqueue_fail") == 0;
    const bool test_busy_suppress =
       subtest && strcmp(subtest, "busy_suppress") == 0;
@@ -24265,6 +24292,169 @@ run_rt_slot_seq_tracking_child(void)
       p_vkDestroyInstance(instance, NULL);
       dlclose(vk_lib);
       printf("PASS: elide_frag_sync (7/8 intra-CB + 8/10 cross-CB elision, slot-wrap forced sync, unfenced busy skip, submit-end fence, geom_wait_frag_pending + external boundaries, 8/8 seq-tracked submit_batch export elision)\n");
+      return 0;
+   }
+
+   /* vkWaitForFences() with a zero timeout skips the full status scan if one
+    * ran less than 1 ms ago, but only while the fences are not ready.
+    */
+   if (test_fence_poll) {
+      LOAD_DEV(vkCreateFence);
+      LOAD_DEV(vkDestroyFence);
+      LOAD_DEV(vkWaitForFences);
+      const uint64_t hour_ns = 3600ULL * 1000000000ULL;
+      const bool orig_direct_kmd = pvr_dev->ws->features.volcanic_direct_kmd_info;
+      pvr_dev->ws->features.volcanic_direct_kmd_info = true;
+
+      /* Fence 0 is unsignaled, fence 1 is signaled. */
+      VkFence fences[2];
+      for (uint32_t i = 0U; i < 2U; i++) {
+         assert(p_vkCreateFence(device, &(VkFenceCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .flags = i ? VK_FENCE_CREATE_SIGNALED_BIT : 0U,
+         }, NULL, &fences[i]) == VK_SUCCESS);
+      }
+      struct vk_sync *poll_sync =
+         vk_fence_get_active_sync(vk_fence_from_handle(fences[0]));
+      const struct vk_sync_type *const orig_poll_type = poll_sync->type;
+      struct vk_sync_type poll_type = *orig_poll_type;
+      if (poll_type.wait)
+         poll_type.wait = poll_fence_wait;
+      if (poll_type.wait_many)
+         poll_type.wait_many = poll_fence_wait_many;
+      poll_sync->type = &poll_type;
+
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &ri);
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      g_rt_seq_spy.track_frag_syncs = true;
+      g_rt_seq_spy.force_timeout = true;
+      assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+
+      /* Polls of the fences above are not counted, only those of the scan. */
+#define EXPECT_SCANS(call, expected_result, expected_scans)                    \
+      do {                                                                     \
+         g_rt_seq_spy.zero_wait_calls = 0U;                                    \
+         assert((call) == (expected_result));                                  \
+         assert(g_rt_seq_spy.zero_wait_calls == (expected_scans));             \
+      } while (0)
+#define SCAN_NOT_DUE()                                                         \
+      (pvr_dev->volcanic_poll_scan_ns = (uint64_t)os_time_get_nano() + hour_ns)
+
+      EXPECT_SCANS(pvr_dev->vk.check_status(&pvr_dev->vk), VK_SUCCESS, 1U);
+
+      /* The first poll scans, and later ones do not until 1 ms has passed. */
+      pvr_dev->volcanic_poll_scan_ns = 0U;
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                   VK_TIMEOUT, 1U);
+      assert(pvr_dev->volcanic_poll_scan_ns != 0U);
+      SCAN_NOT_DUE();
+      for (uint32_t i = 0U; i < 1000U; i++) {
+         EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                      VK_TIMEOUT, 0U);
+      }
+      pvr_dev->volcanic_poll_scan_ns = (uint64_t)os_time_get_nano() - 1000000U;
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                   VK_TIMEOUT, 1U);
+
+      /* Same against the real clock. */
+      {
+         const uint64_t start_ns = os_time_get_nano();
+         uint64_t elapsed_ns;
+         uint32_t polls = 0U;
+         pvr_dev->volcanic_poll_scan_ns = 0U;
+         g_rt_seq_spy.zero_wait_calls = 0U;
+         do {
+            assert(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U) ==
+                   VK_TIMEOUT);
+            polls++;
+            elapsed_ns = (uint64_t)os_time_get_nano() - start_ns;
+         } while (elapsed_ns < 20000000U);
+         assert(g_rt_seq_spy.zero_wait_calls >= 1U);
+         assert(g_rt_seq_spy.zero_wait_calls <= elapsed_ns / 1000000U + 1U);
+         printf("PASS: %u fence polls in %.1f ms ran %u status scans\n", polls,
+                elapsed_ns / 1e6, g_rt_seq_spy.zero_wait_calls);
+      }
+
+      /* Ready fences, blocking waits and explicit checks always scan. */
+      SCAN_NOT_DUE();
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, &fences[1], VK_TRUE, 0U),
+                   VK_SUCCESS, 1U);
+      EXPECT_SCANS(p_vkWaitForFences(device, 2U, fences, VK_FALSE, 0U),
+                   VK_SUCCESS, 1U);
+      EXPECT_SCANS(p_vkWaitForFences(device, 2U, fences, VK_TRUE, 0U),
+                   VK_TIMEOUT, 0U);
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_FALSE, 0U),
+                   VK_TIMEOUT, 0U);
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 1U),
+                   VK_TIMEOUT, 1U);
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, &fences[1], VK_TRUE, 1U),
+                   VK_SUCCESS, 1U);
+      EXPECT_SCANS(pvr_dev->vk.check_status(&pvr_dev->vk), VK_SUCCESS, 1U);
+
+      /* A loss that has already been flagged needs no scan. */
+      int *const loss_flags[] = {
+         &pvr_dev->ws->device_lost,
+         &pvr_dev->volcanic_unquiesced_loss,
+         &pvr_dev->vk._lost.lost,
+      };
+#define CLEAR_LOSS()                                                           \
+      do {                                                                     \
+         for (uint32_t _i = 0U; _i < ARRAY_SIZE(loss_flags); _i++)             \
+            p_atomic_set(loss_flags[_i], 0);                                   \
+      } while (0)
+      for (uint32_t i = 0U; i < ARRAY_SIZE(loss_flags); i++) {
+         SCAN_NOT_DUE();
+         p_atomic_set(loss_flags[i], 1);
+         EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                      VK_ERROR_DEVICE_LOST, 0U);
+         assert(vk_device_is_lost_no_report(&pvr_dev->vk));
+         CLEAR_LOSS();
+      }
+
+      /* An error in other in-flight work is reported by the next scan. */
+      g_rt_seq_spy.force_timeout = false;
+      g_rt_seq_spy.force_device_lost = true;
+      SCAN_NOT_DUE();
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                   VK_TIMEOUT, 0U);
+      pvr_dev->volcanic_poll_scan_ns = (uint64_t)os_time_get_nano() - 1000000U;
+      EXPECT_SCANS(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U),
+                   VK_ERROR_DEVICE_LOST, 1U);
+      assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) != 0);
+      CLEAR_LOSS();
+
+      /* An error in the polled fence itself is reported right away. */
+      g_poll_fence_result = VK_ERROR_DEVICE_LOST;
+      SCAN_NOT_DUE();
+      assert(p_vkWaitForFences(device, 1U, fences, VK_TRUE, 0U) ==
+             VK_ERROR_DEVICE_LOST);
+      poll_sync->type = orig_poll_type;
+#undef CLEAR_LOSS
+#undef SCAN_NOT_DUE
+#undef EXPECT_SCANS
+
+      pvr_dev->volcanic_unquiesced_loss = 1;
+      pvr_dev->ws->features.volcanic_direct_kmd_info = orig_direct_kmd;
+      rt_seq_clear_inflight_batches(pvr_q0);
+      p_vkDestroyFence(device, fences[0], NULL);
+      p_vkDestroyFence(device, fences[1], NULL);
+      close(g_rt_seq_spy.pending_pipe[0]);
+      close(g_rt_seq_spy.pending_pipe[1]);
+      pvr_dev->ws->ops = orig_ops;
+      p_vkDestroyCommandPool(device, cp, NULL);
+      p_vkDestroyImageView(device, view, NULL);
+      p_vkDestroyImage(device, img, NULL);
+      p_vkFreeMemory(device, mem, NULL);
+      p_vkDestroyDevice(device, NULL);
+      p_vkDestroyInstance(instance, NULL);
+      dlclose(vk_lib);
+      printf("PASS: fence_poll (status scan rate limit, immediate loss reporting)\n");
       return 0;
    }
 
@@ -25063,7 +25253,7 @@ run_rt_slot_seq_tracking_child(void)
 
 static void check_rt_slot_seq_tracking(void)
 {
-   const char *modes[] = { "main", "fence_err", "xqueue_fail", "busy_suppress", "overflow_retire", "elide_frag_sync" };
+   const char *modes[] = { "main", "fence_err", "xqueue_fail", "busy_suppress", "overflow_retire", "elide_frag_sync", "fence_poll" };
    for (unsigned i = 0U; i < ARRAY_SIZE(modes); i++) {
       pid_t child = fork();
       assert(child >= 0);
