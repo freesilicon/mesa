@@ -269,6 +269,9 @@ typedef struct _pco_binding_data {
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
 
+   /** Whether the descriptor binding can only be read as a uniform buffer. */
+   bool is_ubo;
+
    /** The uploaded buffer base already includes the binding offset. */
    bool buffer_offset_is_zero;
 
