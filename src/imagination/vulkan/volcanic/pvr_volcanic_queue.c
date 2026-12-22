@@ -4028,7 +4028,10 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
           sub_cmd->pbe_reg_words,
           sizeof(frag_info.pbe_word));
    memcpy(frag_info.pds_bgnd, sub_cmd->pds_bgnd, sizeof(frag_info.pds_bgnd));
-   memcpy(frag_info.pds_pr_bgnd, sub_cmd->pds_bgnd, sizeof(sub_cmd->pds_bgnd));
+   memcpy(frag_info.pds_pr_bgnd,
+          sub_cmd->pds_pr_bgnd[0] != 0ULL ? sub_cmd->pds_pr_bgnd
+                                          : sub_cmd->pds_bgnd,
+          sizeof(frag_info.pds_pr_bgnd));
    memcpy(frag_info.usc_clear_register,
           sub_cmd->usc_clear_register,
           sizeof(frag_info.usc_clear_register));
@@ -4095,6 +4098,27 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT,
    };
 
+   struct pvr_volcanic_kmd_frag_stream_info pr_frag_info;
+   const struct pvr_volcanic_kmd_frag_stream_info *pr_frag_ptr = &frag_info;
+   if (sub_cmd->pr_isp_zlsctl != 0ULL &&
+       sub_cmd->zls_ds_addr.addr != 0ULL &&
+       (sub_cmd->zls_has_depth || sub_cmd->zls_has_stencil) &&
+       sub_cmd->pr_isp_zlsctl != sub_cmd->isp_zlsctl) {
+      pr_frag_info = frag_info;
+      pr_frag_info.isp_zlsctl = sub_cmd->pr_isp_zlsctl;
+      memcpy(pr_frag_info.zls_words, sub_cmd->pr_zls_words,
+             sizeof(pr_frag_info.zls_words));
+      const bool has_z = sub_cmd->zls_has_depth || sub_cmd->zls_packed_ds;
+      const bool has_s = sub_cmd->zls_has_stencil || sub_cmd->zls_packed_ds;
+      pr_frag_info.isp_zload_store_base =
+         has_z ? sub_cmd->zls_ds_addr : PVR_DEV_ADDR_INVALID;
+      pr_frag_info.isp_stencil_load_store_base =
+         has_s ? sub_cmd->zls_ds_addr : PVR_DEV_ADDR_INVALID;
+      pr_frag_info.zls_stride = has_z ? sub_cmd->zls_array_pitch : 0U;
+      pr_frag_info.sls_stride = has_s ? sub_cmd->zls_array_pitch : 0U;
+      pr_frag_ptr = &pr_frag_info;
+   }
+
    if (use_direct_kmd) {
       submit_info.geometry.fw_stream_len = 0U;
       submit_info.geometry.volcanic_info = &geom_info;
@@ -4103,7 +4127,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       submit_info.fragment_pr.fw_stream_len = 0U;
       submit_info.fragment_pr.flags = submit_info.fragment.flags;
       submit_info.fragment_pr.wait = NULL;
-      submit_info.fragment_pr.volcanic_info = &frag_info;
+      submit_info.fragment_pr.volcanic_info = pr_frag_ptr;
    } else {
       submit_info.geometry.volcanic_info = NULL;
       submit_info.geometry.fw_stream_len = pvr_volcanic_pack_kmd_geom_stream(
@@ -4117,8 +4141,14 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          &frag_info,
          submit_info.fragment.fw_stream,
          sizeof(submit_info.fragment.fw_stream));
-      submit_info.fragment_pr = submit_info.fragment;
+      submit_info.fragment_pr.volcanic_info = NULL;
+      submit_info.fragment_pr.flags = submit_info.fragment.flags;
       submit_info.fragment_pr.wait = NULL;
+      submit_info.fragment_pr.fw_stream_len = pvr_volcanic_pack_kmd_frag_stream(
+         dev_info,
+         pr_frag_ptr,
+         submit_info.fragment_pr.fw_stream,
+         sizeof(submit_info.fragment_pr.fw_stream));
    }
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
