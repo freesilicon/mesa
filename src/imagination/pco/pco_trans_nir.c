@@ -5021,7 +5021,7 @@ static bool volcanic_match_dot2_pair(trans_ctx *tctx,
 /* Fold a 2-way FP16 dot product into a single Volcanic FOP.FMAD with
  * dst0_fmt=F32, src0_fmt=F16X2, src1_fmt=F16X2, src2_fmt=F32 (f16_srcs=0x0f).
  *
- * Verified on DXT-48-1536 (CSF5) to compute:
+ * Verified on DXT-48-1536 (CSF5) and CXTP-48-1536 (CSF4) to compute:
  *   f32_rn_ftz(a.lo * b.lo + f32_rn_ftz(a.hi * b.hi + acc))
  */
 static pco_instr *trans_volcanic_fmad_dot2(trans_ctx *tctx, nir_alu_instr *alu,
@@ -6242,7 +6242,8 @@ pco_trans_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data, void *mem_ctx)
          debug_get_bool_option("PVR_VOLCANIC_IBFE_S8", true),
       .volcanic_f16x2_dot2 = ctx->dev_info &&
          ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-         ctx->dev_info->ident.device_id == 0x71244812 &&
+         (ctx->dev_info->ident.device_id == 0x71244812 ||
+          ctx->dev_info->ident.device_id == 0x70244810) &&
          debug_get_bool_option("PVR_VOLCANIC_FMAD_DOT2", true),
    };
 
