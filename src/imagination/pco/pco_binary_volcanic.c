@@ -5962,10 +5962,12 @@ static bool vemit_stage_floor(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
  *   flat_inst_id = (((sr9 & 7) * 64 + sr11) * 128 + sr14) & 0xffff
  * where sr9=cluster (0..5), sr11=slot (0..63), sr14=lane (0..127), strictly
  * bounded to 0..65,535 (fitting within 65,536 * scratch_size).
+ * Without add_instance, this is the index of the first instance of the task.
  */
-static bool vemit_flat_inst_id(struct vemit_ctx *vc,
-                               enum pco_volcanic_cc cc,
-                               struct pco_volcanic_reg dst)
+static bool vemit_flat_id(struct vemit_ctx *vc,
+                          enum pco_volcanic_cc cc,
+                          struct pco_volcanic_reg dst,
+                          bool add_instance)
 {
    uint16_t sc64_idx = 0U, sc128_idx = 0U;
    uint8_t sc64_elem = 0U, sc128_elem = 0U;
@@ -6003,13 +6005,52 @@ static bool vemit_flat_inst_id(struct vemit_ctx *vc,
                                  pco_vreg(PCO_VOLCANIC_BANK_SC, sc128_idx),
                                  false, false, (int)sc128_elem,
                                  false, sc0, false, false) ||
-       !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, dst,
-                      dst, false, false,
-                      pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM),
-                      false, false) ||
+       (add_instance &&
+        !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, dst,
+                       dst, false, false,
+                       pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM),
+                       false, false)) ||
        !vemit_u16_lo(vc, cc, dst, dst))
       return false;
    return true;
+}
+
+static bool vemit_flat_inst_id(struct vemit_ctx *vc,
+                               enum pco_volcanic_cc cc,
+                               struct pco_volcanic_reg dst)
+{
+   return vemit_flat_id(vc, cc, dst, true);
+}
+
+/* Byte offset of the first spill slot of this instance:
+ *    first instance of the task * spill size + instance * 4
+ * The slots of an instance are 128 * 4 bytes apart, see emit_spill_addr_setup().
+ */
+static bool vemit_spill_offset(struct vemit_ctx *vc,
+                               enum pco_volcanic_cc cc,
+                               struct pco_volcanic_reg dst,
+                               struct pco_volcanic_reg tmp,
+                               struct pco_volcanic_reg spill_size)
+{
+   const struct pco_volcanic_reg sc0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+   uint16_t sc4_idx = 0U;
+   uint8_t sc4_elem = 0U;
+
+   return pco_volcanic_sc_lookup_u8(4U, &sc4_idx, &sc4_elem) &&
+          vemit_flat_id(vc, cc, dst, false) &&
+          vemit_int_mul_or_mad_ext(vc, cc, PCO_VOLCANIC_INT_FMT_U32, dst,
+                                   dst, false, false,
+                                   spill_size, false, false, -1,
+                                   false, sc0, false, false) &&
+          vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, tmp,
+                        sc0, false, false,
+                        pco_vreg(PCO_VOLCANIC_BANK_SR, PCO_VOLCANIC_SR_INST_NUM),
+                        false, false) &&
+          vemit_int_mul_or_mad_ext(vc, cc, PCO_VOLCANIC_INT_FMT_U32, dst,
+                                   tmp, false, false,
+                                   pco_vreg(PCO_VOLCANIC_BANK_SC, sc4_idx),
+                                   false, false, (int)sc4_elem,
+                                   true, dst, false, false);
 }
 
 static bool vreg_is_local_addr_inst_num(struct pco_volcanic_reg reg)
@@ -9048,25 +9089,18 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
       if (d0.bank == PCO_VOLCANIC_BANK_NONE && d1.bank == PCO_VOLCANIC_BANK_NONE)
          break;
 
-      /* Folded RA register spill base:
+      /* Folded RA register spill base. pco_ra gives it as
        * (r0, r1) = SH[spill_info] + LOCAL_ADDR_INST_NUM * SH[spill_info + 2].
-       * Compute flat_inst_id * spill_stride into r0 and latch spill_sh_base.
+       * Compute the offset into r0, with r1 as scratch, and latch spill_sh_base.
        */
       const pco_common_data *common = &vc->shader->data.common;
       const unsigned spill_base = vc->shader->data.volcanic.reserved_temps;
       if (common->spilled_temps > 0U &&
           common->spill_info.count >= 3U &&
-          common->spilled_temps * sizeof(uint32_t) <= UINT16_MAX &&
           d0.bank == PCO_VOLCANIC_BANK_TEMP && d0.index == spill_base + 0U &&
           d1.bank == PCO_VOLCANIC_BANK_TEMP && d1.index == spill_base + 1U &&
           s2.bank == PCO_VOLCANIC_BANK_SH &&
-          s2.index == common->spill_info.start && (s2.index & 1U) == 0U &&
-          s3.bank == PCO_VOLCANIC_BANK_SH &&
-          s3.index == common->spill_info.start + 1U &&
-          !instr->src[0].neg && !instr->src[0].abs &&
-          !instr->src[1].neg && !instr->src[1].abs &&
-          !instr->src[2].neg && !instr->src[2].abs &&
-          (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK)) {
+          s2.index == common->spill_info.start) {
          struct pco_volcanic_reg sh_stride = pco_vreg_none();
          if (vreg_is_local_addr_inst_num(s1) &&
              s0.bank == PCO_VOLCANIC_BANK_SH &&
@@ -9077,18 +9111,24 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
                     s1.index == common->spill_info.start + 2U) {
             sh_stride = s1;
          }
-         if (sh_stride.bank == PCO_VOLCANIC_BANK_SH) {
-            if (!vemit_flat_inst_id(vc, cc, d0) ||
-                !vemit_int_mul_or_mad_ext(vc, cc, PCO_VOLCANIC_INT_FMT_U32, d0,
-                                          d0, false, false, sh_stride, false, false,
-                                          -1, false, pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-                                          false, false))
-               return false;
-            vssbo_invalidate_instr_dests(vc, instr);
-            vc->spill_base_folded = true;
-            vc->spill_sh_base = s2.index;
-            return true;
-         }
+         /* Only this computes the offset for the layout pco_ra uses. The generic
+          * code below would let instances overwrite each other's slots.
+          */
+         if (sh_stride.bank != PCO_VOLCANIC_BANK_SH ||
+             common->spilled_temps * sizeof(uint32_t) > UINT16_MAX ||
+             (s2.index & 1U) != 0U ||
+             s3.bank != PCO_VOLCANIC_BANK_SH ||
+             s3.index != common->spill_info.start + 1U ||
+             instr->src[0].neg || instr->src[0].abs ||
+             instr->src[1].neg || instr->src[1].abs ||
+             instr->src[2].neg || instr->src[2].abs ||
+             (cc != PCO_VOLCANIC_CC_ALWAYS && cc != PCO_VOLCANIC_CC_EXEC_MASK) ||
+             !vemit_spill_offset(vc, cc, d0, d1, sh_stride))
+            return false;
+         vssbo_invalidate_instr_dests(vc, instr);
+         vc->spill_base_folded = true;
+         vc->spill_sh_base = s2.index;
+         return true;
       }
 
       /* Folded RA per-access spill address:

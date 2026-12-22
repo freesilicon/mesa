@@ -10970,6 +10970,52 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    ralloc_free(csf4_ctx);
 }
 
+/* All instances of a task have to store the same spill slot next to each other:
+ * the slots are 128 instances apart, and the instance number is only added after
+ * scaling with the spill size.
+ */
+static void check_spill_layout(pco_shader *shader, const char *name)
+{
+   const pco_common_data *common = &shader->data.common;
+   const unsigned offset_temp = shader->data.volcanic.reserved_temps + 5U;
+   unsigned accesses = 0U, last_slot = 0U;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op != PCO_OP_MOVI32 || !pco_ref_is_temp(instr->dest[0]) ||
+             pco_ref_get_temp(instr->dest[0]) != offset_temp)
+            continue;
+         const uint32_t slot = pco_ref_get_imm(instr->src[0]);
+         test_check(slot % 128U == 0U, name);
+         last_slot = MAX2(last_slot, slot / 128U);
+         accesses++;
+      }
+   }
+   test_check(accesses > 0U && last_slot + 1U == common->spilled_temps, name);
+
+   const uint32_t *words = pco_shader_binary_data(shader);
+   const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+   bool scaled = false, instance_added = false;
+   for (unsigned i = 0, len; i < count && !instance_added; i += len) {
+      struct pco_volcanic_int alu;
+      len = pco_volcanic_packet_len(words + i, count - i);
+      test_check(len && i + len <= count, name);
+      if (!pco_volcanic_decode_int(words + i, len, &alu, NULL))
+         continue;
+      const struct pco_volcanic_reg srcs[] = { alu.src0, alu.src1, alu.src2 };
+      for (unsigned k = 0U; k < ARRAY_SIZE(srcs); k++) {
+         scaled |= srcs[k].bank == PCO_VOLCANIC_BANK_SH &&
+                   srcs[k].index == common->spill_info.start + 2U;
+         if (srcs[k].bank == PCO_VOLCANIC_BANK_SR &&
+             srcs[k].index == PCO_VOLCANIC_SR_INST_NUM) {
+            test_check(scaled, name);
+            instance_added = true;
+         }
+      }
+   }
+   test_check(instance_added, name);
+}
+
 static void test_volcanic_register_spill(pco_ctx *ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -11045,6 +11091,7 @@ static void test_volcanic_register_spill(pco_ctx *ctx)
    }
    test_check(spill_store && spill_load,
               "register_spill uses folded SH+TEMP DMA store/load");
+   check_spill_layout(shader, "register_spill slot layout");
 
    ralloc_free(b.shader);
    ralloc_free(mem_ctx);
@@ -11138,6 +11185,7 @@ static void test_volcanic_register_spill_multi_src_and_vec(pco_ctx *ctx)
    }
    test_check(src_slot_mask != 0U,
               "register_spill_multi_src reloads into r6..r9");
+   check_spill_layout(shader, "register_spill_multi_src slot layout");
 
    ralloc_free(b.shader);
    ralloc_free(mem_ctx);
@@ -11220,6 +11268,7 @@ static void test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(pco_ctx
       const pco_common_data *compiled = &pco_shader_data(fsh)->common;
       test_check(compiled->spilled_temps > 0U && compiled->temps <= 255U,
                  "fs_vec4_comp_spill spilled_temps > 0 and temps <= 255");
+      check_spill_layout(fsh, "fs_vec4_comp_spill slot layout");
 
       const uint32_t *words = pco_shader_binary_data(fsh);
       const unsigned count = pco_shader_binary_size(fsh) / sizeof(*words);
@@ -11290,6 +11339,7 @@ static void test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(pco_ctx
       const pco_common_data *compiled = &pco_shader_data(sh)->common;
       test_check(compiled->spilled_temps > 0U && compiled->temps <= 255U,
                  "phi_vreg_spill spilled_temps > 0 and temps <= 255");
+      check_spill_layout(sh, "phi_vreg_spill slot layout");
 
       const uint32_t *words = pco_shader_binary_data(sh);
       const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
@@ -11349,6 +11399,7 @@ static void test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(pco_ctx
       const pco_common_data *compiled = &pco_shader_data(sh)->common;
       test_check(compiled->spilled_temps > 0U && compiled->temps <= 255U,
                  "pure_vec4_spill spilled_temps > 0 and temps <= 255");
+      check_spill_layout(sh, "pure_vec4_spill slot layout");
 
       const uint32_t *words = pco_shader_binary_data(sh);
       const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
