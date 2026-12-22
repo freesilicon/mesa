@@ -7220,11 +7220,11 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    if (begin_image_copy(cmd_buffer) != VK_SUCCESS)
       return;
 
-   const bool gpu_base_ok =
+   const bool gpu_img_ok =
       pvr_volcanic_gpu_transfer_enabled(device) && src_img && dst_img &&
       src_img->vma && src_img->vma->bo && dst_img->vma && dst_img->vma->bo &&
-      !dst_img->has_bptc_shadow &&
       src_img->vk.samples == dst_img->vk.samples;
+   const bool gpu_base_ok = gpu_img_ok && !dst_img->has_bptc_shadow;
    const bool gpu_ok =
       gpu_base_ok &&
       !src_img->fbcdc.bound && !dst_img->fbcdc.bound &&
@@ -7235,7 +7235,10 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
       const VkImageCopy2 *r = &pCopyImageInfo->pRegions[i];
       bool handled = false;
 
-      if (gpu_base_ok && (src_img->fbcdc.bound || dst_img->fbcdc.bound)) {
+      if (gpu_img_ok && dst_img->has_bptc_shadow) {
+         handled = pvr_volcanic_try_gpu_bptc_i2i(cmd_buffer, src_img, dst_img, r);
+      } else if (gpu_base_ok &&
+                 (src_img->fbcdc.bound || dst_img->fbcdc.bound)) {
          handled = pvr_volcanic_try_gpu_fbcdc_i2i(cmd_buffer, src_img, dst_img, r);
       } else if (gpu_base_ok &&
                  (src_img->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
