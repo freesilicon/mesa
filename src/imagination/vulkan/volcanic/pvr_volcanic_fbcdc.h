@@ -85,6 +85,13 @@ bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
                                           uint32_t *mode_out,
                                           uint32_t *bpp_out);
 bool pvr_volcanic_fbcdc_supports_gpu_transfer(VkFormat vk_format);
+bool pvr_volcanic_fbcdc_raw_copy_bytes(
+   const struct pvr_volcanic_fbcdc_image *src,
+   const struct pvr_volcanic_fbcdc_image *dst,
+   uint64_t *copy_bytes_out);
+bool pvr_volcanic_fbcdc_raw_copy_cache_get(struct pvr_device *device,
+                                           VkPipelineLayout **pl_out,
+                                           VkPipeline **pipe_out);
 bool pvr_volcanic_fbcdc_is_enabled(const struct pvr_device *device);
 
 VkResult pvr_volcanic_fbcdc_table_init(struct pvr_device *device);

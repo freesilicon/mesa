@@ -19,6 +19,7 @@
 #include "pvr_formats.h"
 #include "pvr_image.h"
 #include "pvr_physical_device.h"
+#include "pvr_entrypoints.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/bitset.h"
@@ -26,6 +27,7 @@
 #include "util/simple_mtx.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
+#include "vk_common_entrypoints.h"
 #include "vk_format.h"
 #include "vk_log.h"
 #include "vk_util.h"
@@ -46,6 +48,8 @@ struct pvr_volcanic_fbcdc_table {
    simple_mtx_t mtx;
    struct pvr_volcanic_fbcdc_pool default_pool;
    struct pvr_volcanic_fbcdc_pool large_pool;
+   VkPipelineLayout raw_copy_pl;
+   VkPipeline raw_copy_pipe;
 };
 
 static inline void pvr_volcanic_fbcdc_write_barrier(void)
@@ -161,11 +165,35 @@ void pvr_volcanic_fbcdc_table_finish(struct pvr_device *device, bool unquiesced)
    if (!table)
       return;
 
+   if (table->raw_copy_pipe != VK_NULL_HANDLE) {
+      if (!unquiesced) {
+         PVR_PER_ARCH(DestroyPipeline)(
+            pvr_device_to_handle(device), table->raw_copy_pipe, NULL);
+      }
+      table->raw_copy_pipe = VK_NULL_HANDLE;
+   }
+   if (table->raw_copy_pl != VK_NULL_HANDLE) {
+      vk_common_DestroyPipelineLayout(
+         pvr_device_to_handle(device), table->raw_copy_pl, NULL);
+      table->raw_copy_pl = VK_NULL_HANDLE;
+   }
    pvr_volcanic_fbcdc_pool_finish(device, &table->large_pool, unquiesced);
    pvr_volcanic_fbcdc_pool_finish(device, &table->default_pool, unquiesced);
    simple_mtx_destroy(&table->mtx);
    vk_free(&device->vk.alloc, table);
    device->volcanic.fbcdc_table = NULL;
+}
+
+bool pvr_volcanic_fbcdc_raw_copy_cache_get(struct pvr_device *device,
+                                           VkPipelineLayout **pl_out,
+                                           VkPipeline **pipe_out)
+{
+   if (!device || !device->volcanic.fbcdc_table)
+      return false;
+
+   *pl_out = &device->volcanic.fbcdc_table->raw_copy_pl;
+   *pipe_out = &device->volcanic.fbcdc_table->raw_copy_pipe;
+   return true;
 }
 
 static uint8_t pvr_volcanic_fbcdc_msaa_code(VkSampleCountFlagBits samples)
