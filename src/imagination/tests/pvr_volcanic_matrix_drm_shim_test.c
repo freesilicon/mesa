@@ -1140,13 +1140,8 @@ static void test_61_bcn_multimip_separate_submits(
          }, VK_NULL_HANDLE) == VK_SUCCESS);
          assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
          const uint32_t after_cs = p_atomic_read(&g_spy.compute_submits);
-         const bool gpu_bptc =
-            mw >= 4U && mh >= 4U && (mw & 3U) == 0U && (mh & 3U) == 0U &&
-            (mw / 4U) * (mh / 4U) >= 64U;
-         /* Full >=64-block mips decode directly on GPU (1 compute submit);
-          * smaller/partial mips take the CPU bounce path (1 readback + 1 writeback).
-          */
-         assert(after_cs - before_cs == (gpu_bptc ? 1U : 2U));
+         /* All POT/NPOT/small 2D mips decode directly on GPU (1 compute submit). */
+         assert(after_cs - before_cs == 1U);
 
          p_vkFreeCommandBuffers(device, pool, 1U, &cmd);
       }
@@ -1155,9 +1150,91 @@ static void test_61_bcn_multimip_separate_submits(
       p_vkFreeMemory(device, imem, NULL);
    }
 
+   /* Verify CPU-fallback b2i on a non-TRANSFER_SRC DEVICE_LOCAL BC7 image skips
+    * the full-image staging_bo GPU<->CPU bounce (0 compute submits) while still
+    * decoding into bptc_shadow_bo, whereas TRANSFER_SRC still bounces (2 submits).
+    */
+   {
+      static const uint8_t bc7_m0[16] = {
+         0xe1, 0xff, 0xff, 0x1f, 0x00, 0x00, 0x00, 0x11,
+         0x11, 0xb1, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+      };
+      static const uint8_t expect_rgba[4] = { 0xff, 0x08, 0x8c, 0xff };
+      assert(p_vkMapMemory(device, src_mem, 0U, 256U, 0U, &smap) == VK_SUCCESS);
+      for (unsigned b = 0U; b < 16U; b++)
+         memcpy((uint8_t *)smap + b * 16U, bc7_m0, 16U);
+      p_vkUnmapMemory(device, src_mem);
+
+      for (unsigned with_src = 0U; with_src < 2U; with_src++) {
+         VkImage img = VK_NULL_HANDLE;
+         assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_BC7_UNORM_BLOCK,
+            .extent = { 16U, 16U, 1U },
+            .mipLevels = 1U,
+            .arrayLayers = 1U,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                     (with_src ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0U),
+         }, NULL, &img) == VK_SUCCESS);
+
+         VkMemoryRequirements ireq = { 0 };
+         p_vkGetImageMemoryRequirements(device, img, &ireq);
+         VkDeviceMemory imem = VK_NULL_HANDLE;
+         assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = ireq.size,
+            .memoryTypeIndex = find_mem_type(mp, ireq.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+         }, NULL, &imem) == VK_SUCCESS);
+         assert(!pvr_device_memory_from_handle(imem)->bo->cpu_accessible);
+         assert(p_vkBindImageMemory(device, img, imem, 0U) == VK_SUCCESS);
+
+         VkCommandBuffer cmd = VK_NULL_HANDLE;
+         assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1U,
+         }, &cmd) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         }) == VK_SUCCESS);
+         /* Interior non-block-aligned extent forces CPU b2i fallback. */
+         const VkBufferImageCopy reg = {
+            .bufferOffset = 0U,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+            .imageExtent = { with_src ? 16U : 6U, with_src ? 16U : 6U, 1U },
+         };
+         p_vkCmdCopyBufferToImage(cmd, src_buf, img,
+                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &reg);
+         assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+         const uint32_t before_cs = p_atomic_read(&g_spy.compute_submits);
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U,
+            .pCommandBuffers = &cmd,
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         const uint32_t after_cs = p_atomic_read(&g_spy.compute_submits);
+         assert(after_cs - before_cs == (with_src ? 2U : 0U));
+
+         const struct pvr_image *pvr_img = pvr_image_from_handle(img);
+         assert(memcmp(pvr_img->bptc_shadow_bo->bo->map, expect_rgba, 4U) == 0);
+
+         p_vkFreeCommandBuffers(device, pool, 1U, &cmd);
+         p_vkDestroyImage(device, img, NULL);
+         p_vkFreeMemory(device, imem, NULL);
+      }
+   }
+
    p_vkDestroyBuffer(device, src_buf, NULL);
    p_vkFreeMemory(device, src_mem, NULL);
-   printf("PASS: #61 BC6H/BC7 POT+NPOT multi-mip separate-submit *preserve_out\n");
+   printf("PASS: #61 BC6H/BC7 POT+NPOT/small multi-mip GPU decode + shadow-only zero-bounce\n");
 }
 
 /* --------------------------------------------------------------------------
