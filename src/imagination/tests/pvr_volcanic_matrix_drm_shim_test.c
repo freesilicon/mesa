@@ -4489,6 +4489,202 @@ test_rt_overflow_cap_and_lowest_seq_victim(
    printf("PASS: RT overflow cap (47 overflows / 96 slots) + lowest inflight_seq victim selection\n");
 }
 
+/* A pipeline library accepts as many vertex input dwords as a monolithic
+ * pipeline (128), with and without a format-conversion prolog at link time.
+ */
+static void test_gpl_wide_vertex_input(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                       PFN_vkCreateDevice p_vkCreateDevice,
+                                       VkPhysicalDevice pdev)
+{
+   const char *exts[] = {
+      VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
+      VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
+   };
+   const VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+      .graphicsPipelineLibrary = VK_TRUE,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &gpl,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueCount = 1U, .pQueuePriorities = &(float){ 1.0f },
+      },
+      .enabledExtensionCount = ARRAY_SIZE(exts), .ppEnabledExtensionNames = exts,
+   }, NULL, &device) == VK_SUCCESS);
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateRenderPass);
+   LOAD_DEV(vkDestroyRenderPass);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkDestroyShaderModule);
+
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, NULL, &layout) == VK_SUCCESS);
+   VkRenderPass rp = VK_NULL_HANDLE;
+   assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = 1U,
+      .pAttachments = &(VkAttachmentDescription){
+         .format = VK_FORMAT_R8G8B8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      },
+      .subpassCount = 1U,
+      .pSubpasses = &(VkSubpassDescription){
+         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+         .colorAttachmentCount = 1U,
+         .pColorAttachments = &(VkAttachmentReference){
+            0U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+      },
+   }, NULL, &rp) == VK_SUCCESS);
+
+   const VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   struct spv_buf fs_spv;
+   spv_build_fragment_shader(&fs_spv, 1U, 1U);
+   VkShaderModule fsm = create_spv_mod(p_vkGetDeviceProcAddr, device, &fs_spv);
+   VkPipeline fs_lib = VK_NULL_HANDLE, out_lib = VK_NULL_HANDLE;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &(VkGraphicsPipelineLibraryCreateInfoEXT){
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+         .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT },
+      .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+      .stageCount = 1U,
+      .pStages = &(VkPipelineShaderStageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fsm, .pName = "main" },
+      .pMultisampleState = &ms, .layout = layout, .renderPass = rp,
+   }, NULL, &fs_lib) == VK_SUCCESS);
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &(VkGraphicsPipelineLibraryCreateInfoEXT){
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+         .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT },
+      .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+      .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1U,
+         .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xfU } },
+      .pMultisampleState = &ms, .renderPass = rp,
+   }, NULL, &out_lib) == VK_SUCCESS);
+
+   static const struct {
+      uint32_t attrs;
+      bool use_vtx_idx;
+   } cases[] = {
+      { 8U, false },  /* The old library limit, 32 dwords. */
+      { 9U, false },
+      { 16U, false },
+      { 32U, false }, /* 128 dwords. */
+      { 32U, true },  /* 129 dwords must still fail cleanly. */
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(cases); i++) {
+      const uint32_t n = cases[i].attrs;
+      struct spv_buf vs_spv;
+      spv_build_vertex_shader(&vs_spv, n, 1U, cases[i].use_vtx_idx);
+      VkShaderModule vsm = create_spv_mod(p_vkGetDeviceProcAddr, device, &vs_spv);
+      VkPipeline vs_lib = VK_NULL_HANDLE;
+      const VkResult res = p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
+                                                       &(VkGraphicsPipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &(VkGraphicsPipelineLibraryCreateInfoEXT){
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+            .flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT },
+         .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+         .stageCount = 1U,
+         .pStages = &(VkPipelineShaderStageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vsm, .pName = "main" },
+         .pViewportState = &(VkPipelineViewportStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1U, .pViewports = &(VkViewport){ 0, 0, 32, 32, 0, 1 },
+            .scissorCount = 1U, .pScissors = &(VkRect2D){ { 0, 0 }, { 32, 32 } } },
+         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .lineWidth = 1.0f },
+         .layout = layout, .renderPass = rp,
+      }, NULL, &vs_lib);
+      p_vkDestroyShaderModule(device, vsm, NULL);
+      if (cases[i].use_vtx_idx) {
+         assert(res == VK_ERROR_FEATURE_NOT_PRESENT && vs_lib == VK_NULL_HANDLE);
+         continue;
+      }
+      assert(res == VK_SUCCESS && vs_lib != VK_NULL_HANDLE);
+
+      for (unsigned prolog = 0U; prolog < 2U; prolog++) {
+         VkVertexInputAttributeDescription attrs[32];
+         for (uint32_t a = 0U; a < n; a++) {
+            attrs[a] = (VkVertexInputAttributeDescription){
+               .location = a, .offset = a * 16U,
+               .format = prolog ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R32G32B32A32_SFLOAT,
+            };
+         }
+         VkPipeline vi_lib = VK_NULL_HANDLE, linked = VK_NULL_HANDLE;
+         assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
+                                            &(VkGraphicsPipelineCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .pNext = &(VkGraphicsPipelineLibraryCreateInfoEXT){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+               .flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT },
+            .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+            .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+               .vertexBindingDescriptionCount = 1U,
+               .pVertexBindingDescriptions =
+                  &(VkVertexInputBindingDescription){ .stride = 512U },
+               .vertexAttributeDescriptionCount = n,
+               .pVertexAttributeDescriptions = attrs },
+            .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+               .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST },
+         }, NULL, &vi_lib) == VK_SUCCESS);
+         const VkPipeline libs[] = { vi_lib, vs_lib, fs_lib, out_lib };
+         assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
+                                            &(VkGraphicsPipelineCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .pNext = &(VkPipelineLibraryCreateInfoKHR){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+               .libraryCount = ARRAY_SIZE(libs), .pLibraries = libs },
+            .layout = layout, .renderPass = rp,
+         }, NULL, &linked) == VK_SUCCESS);
+
+         const struct pvr_volcanic_pipeline *lib = pvr_volcanic_pipeline_from_handle(vs_lib);
+         const struct pvr_volcanic_pipeline *drv = pvr_volcanic_pipeline_from_handle(linked);
+         assert(drv->graphics.vs_usc_vtxins == n * 4U);
+         assert(drv->graphics.vertex_attrib_count == n);
+         assert((drv->graphics.vs_binary_size > lib->graphics.vs_binary_size) == !!prolog);
+         for (uint32_t a = 0U; a < n; a++) {
+            assert(drv->graphics.vertex_attribs[a].vi_start ==
+                   drv->graphics.vertex_attribs[a].location * 4U);
+            assert(drv->graphics.vertex_attribs[a].vi_dwords == (prolog ? 1U : 4U));
+         }
+         /* The prolog has no spill support. Converting every input at once
+          * must stay below the register allocator's limit.
+          */
+         assert(drv->graphics.vs_usc_temps < 240U && !drv->graphics.vs_spill_size);
+         p_vkDestroyPipeline(device, linked, NULL);
+         p_vkDestroyPipeline(device, vi_lib, NULL);
+      }
+      p_vkDestroyPipeline(device, vs_lib, NULL);
+   }
+   p_vkDestroyPipeline(device, out_lib, NULL);
+   p_vkDestroyPipeline(device, fs_lib, NULL);
+   p_vkDestroyShaderModule(device, fsm, NULL);
+   p_vkDestroyRenderPass(device, rp, NULL);
+   p_vkDestroyPipelineLayout(device, layout, NULL);
+   p_vkDestroyDevice(device, NULL);
+}
+
 int main(void)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
@@ -4587,6 +4783,8 @@ int main(void)
    test_30_tess_prepass_arena_and_shmem_pool(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
    test_fbcdc_cpu_transfer_staging(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
    test_rt_overflow_cap_and_lowest_seq_victim(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
+
+   test_gpl_wide_vertex_input(p_vkGetDeviceProcAddr, p_vkCreateDevice, pdev);
 
    uninstall_winsys_spy(pvr_dev);
    p_vkDestroyCommandPool(device, pool, NULL);

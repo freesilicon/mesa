@@ -1443,6 +1443,8 @@ struct pvr_volcanic_push_set {
    size_t storage_cap;
    bool bound;
    uint32_t bound_set;
+   /* Immutable copy shared by the draws deferred since the last push. */
+   const struct pvr_descriptor_set *snapshot;
 };
 
 #define PVR_VOLCANIC_STAGE_SH_CACHE_WAYS 4U
@@ -1633,6 +1635,7 @@ struct pvr_volcanic_cmd_buffer {
    uint32_t compute_dynamic_offsets[PVR_MAX_DESCRIPTOR_SETS][PVR_MAX_DYNAMIC_BUFFERS];
    struct pvr_volcanic_push_set push_set_gfx;
    struct pvr_volcanic_push_set push_set_compute;
+   struct util_dynarray push_set_snapshots;
 
    /* Cached per-command-buffer GPU scratch BO for shaders with common.scratch > 0. */
    struct pvr_bo *scratch_bo;
