@@ -8104,6 +8104,12 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
           !vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &s2))
          return false;
 
+      /* Verified on DXT-48-1536 (CSF5): with dst0_fmt=F32, src0_fmt=F16X2,
+       * src1_fmt=F16X2, src2_fmt=F32 (f16_srcs=0x0f), FOP.FMAD computes
+       * f32_rn_ftz(src0.lo * src1.lo + f32_rn_ftz(src0.hi * src1.hi + src2))
+       * with canonical qNaN 0x7fc00000. src0_neg negates only .lo, whereas
+       * src0_abs applies to both lanes; src2_neg/src2_abs/sat apply normally.
+       */
       struct pco_volcanic_fop f = {
          .op = fop,
          .cc = cc,
