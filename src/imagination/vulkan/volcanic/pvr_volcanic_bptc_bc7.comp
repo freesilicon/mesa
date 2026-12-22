@@ -20,6 +20,10 @@ layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer D
    uvec4 q[4];
 };
 
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer DstPx4 {
+   uint v;
+};
+
 layout(push_constant) uniform PC {
    uvec2 src_va;
    uvec2 dst_va;
@@ -184,15 +188,33 @@ void main() {
    uint src_off = layer * pc.src_layer_pitch + by * pc.src_row_pitch + bx * 16u;
    uvec4 blk = SrcUvec4(va_add(pc.src_va, src_off)).v;
 
-   uint tile_idx = morton2d_idx(pc.dst_bx0 + bx, pc.dst_by0 + by, pc.tw_bw, pc.tw_bh);
+   bool subblock = (pc.flags & 2u) != 0u;
+   uint tile_idx = subblock
+      ? 0u
+      : morton2d_idx(pc.dst_bx0 + bx, pc.dst_by0 + by, pc.tw_bw, pc.tw_bh);
    DstTile4 dst = DstTile4(va_add(pc.dst_va, layer * pc.dst_layer_pitch + tile_idx * 64u));
 
    uint b0 = blk.x & 0xffu;
    if (b0 == 0u) {
-      dst.q[0] = uvec4(0u);
-      dst.q[1] = uvec4(0u);
-      dst.q[2] = uvec4(0u);
-      dst.q[3] = uvec4(0u);
+      if (subblock) {
+         for (uint ty = 0u; ty < 4u; ty++) {
+            uint gy = (pc.dst_by0 + by) * 4u + ty;
+            if (gy >= pc.tw_bh)
+               continue;
+            for (uint tx = 0u; tx < 4u; tx++) {
+               uint gx = (pc.dst_bx0 + bx) * 4u + tx;
+               if (gx >= pc.tw_bw)
+                  continue;
+               uint pidx = morton2d_idx(gx, gy, pc.tw_bw, pc.tw_bh);
+               DstPx4(va_add(pc.dst_va, layer * pc.dst_layer_pitch + pidx * 4u)).v = 0u;
+            }
+         }
+      } else {
+         dst.q[0] = uvec4(0u);
+         dst.q[1] = uvec4(0u);
+         dst.q[2] = uvec4(0u);
+         dst.q[3] = uvec4(0u);
+      }
       return;
    }
 
@@ -296,11 +318,21 @@ void main() {
          uint w_alp = (sec_idx_bits != 0u) ? weight_lookup((idx_sel == 0u) ? i1 : i0, alp_ib) : w_rgb;
          uint sub = (subsets >> (t * 2u)) & 3u;
          uint px = interp_rgba(ep[sub * 2u], ep[sub * 2u + 1u], w_rgb, w_alp, rot);
-         if (k == 0u) out_v.x = px;
-         else if (k == 1u) out_v.y = px;
-         else if (k == 2u) out_v.z = px;
-         else out_v.w = px;
+         if (subblock) {
+            uint gx = (pc.dst_bx0 + bx) * 4u + tx;
+            uint gy = (pc.dst_by0 + by) * 4u + ty;
+            if (gx < pc.tw_bw && gy < pc.tw_bh) {
+               uint pidx = morton2d_idx(gx, gy, pc.tw_bw, pc.tw_bh);
+               DstPx4(va_add(pc.dst_va, layer * pc.dst_layer_pitch + pidx * 4u)).v = px;
+            }
+         } else {
+            if (k == 0u) out_v.x = px;
+            else if (k == 1u) out_v.y = px;
+            else if (k == 2u) out_v.z = px;
+            else out_v.w = px;
+         }
       }
-      dst.q[i] = out_v;
+      if (!subblock)
+         dst.q[i] = out_v;
    }
 }

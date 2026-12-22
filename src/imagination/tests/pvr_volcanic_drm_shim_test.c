@@ -3731,8 +3731,8 @@ check_bcn_multi_mip_layouts(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
             };
             assert(p_vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS);
             assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
-            /* 2 mips * (1 GPU readback preserve + 1 GPU writeback) = 4 submits. */
-            assert(g_bcn_compute_submits == 4U);
+            /* 2 mips decoded directly on GPU in one compute sub-cmd. */
+            assert(g_bcn_compute_submits == 1U);
 
             p_vkFreeCommandBuffers(device, pool, 1, &cmd);
             p_vkDestroyImage(device, dl_img, NULL);
@@ -18467,7 +18467,9 @@ static int run_gpu_bptc_decode_child(void)
    }
    assert(comp_dispatches == 4);
 
-   /* Fail-closed checks: TRANSFER_SRC, 3D, tiny (<64 blocks), partial extent. */
+   /* Fail-closed checks: TRANSFER_SRC, 3D, partial interior extent.
+    * Small (<64 block) 2D mips (e.g. 16x16) now take the GPU COMPUTE path.
+    */
    VkImage fb_src = VK_NULL_HANDLE, fb_3d = VK_NULL_HANDLE, fb_tiny = VK_NULL_HANDLE;
    VkDeviceMemory fm_src = VK_NULL_HANDLE, fm_3d = VK_NULL_HANDLE, fm_tiny = VK_NULL_HANDLE;
    struct { VkImage *im; VkDeviceMemory *m; VkImageType t; VkExtent3D e; VkImageUsageFlags u; } fbs[3] = {
@@ -18524,17 +18526,23 @@ static int run_gpu_bptc_decode_child(void)
    };
    const VkBufferImageCopy fb_regions[4] = { full, r_3d, r_tiny, r_partial };
    VkImage fb_targets[4] = { fb_src, fb_3d, fb_tiny, imgs[0] };
+   const enum pvr_sub_cmd_type expect_types[4] = {
+      PVR_SUB_CMD_TYPE_TRANSFER,
+      PVR_SUB_CMD_TYPE_TRANSFER,
+      PVR_SUB_CMD_TYPE_COMPUTE,
+      PVR_SUB_CMD_TYPE_TRANSFER,
+   };
    for (int i = 0; i < 4; i++) {
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
       p_vkCmdCopyBufferToImage(cmd, buf, fb_targets[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &fb_regions[i]);
       assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
-      unsigned xfer_cnt = 0;
+      unsigned cnt = 0;
       list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
-         assert(sc->type == PVR_SUB_CMD_TYPE_TRANSFER);
-         xfer_cnt++;
+         assert(sc->type == expect_types[i]);
+         cnt++;
       }
-      assert(xfer_cnt == 1);
+      assert(cnt == 1);
    }
 
    for (int i = 0; i < 3; i++) {
@@ -18551,7 +18559,7 @@ static int run_gpu_bptc_decode_child(void)
    p_vkDestroyDevice(device, NULL);
    p_vkDestroyInstance(instance, NULL);
    dlclose(vk_lib);
-   printf("PASS: GPU BPTC decode (BC7/BC6H binary_encoded, spill=0, 4 COMPUTE dispatches, 4 fail-closed TRANSFER fallbacks)\n");
+   printf("PASS: GPU BPTC decode (BC7/BC6H binary_encoded, spill=0, 4+1 small COMPUTE dispatches, 3 fail-closed TRANSFER fallbacks)\n");
    return 0;
 }
 
