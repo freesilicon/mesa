@@ -315,6 +315,8 @@ struct pvr_volcanic_pipeline {
          bool fs_writes_memory;
          bool vs_writes_memory;
          bool vs_reads_global_mem;
+         /* The vertex shader uses descriptors other than uniform buffers. */
+         bool vs_uses_non_ubo_desc;
          uint8_t fs_color_write_mask;
 
          /* Per-set FS shared-register descriptor ranges (from

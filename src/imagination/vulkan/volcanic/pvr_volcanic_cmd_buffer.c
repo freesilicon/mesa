@@ -2039,14 +2039,8 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 
    /* A graphics pass with no kick can't consume a pending geometry wait. */
    if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
-      if (!graphics_has_draws_or_clears(sub_cmd)) {
-         if (sub_cmd->geom_wait_frag)
-            cmd_buffer->geom_wait_frag_pending = true;
-         if (sub_cmd->check_geom_hazard)
-            cmd_buffer->geom_hazard_check_pending = true;
-      } else if (sub_cmd->check_geom_hazard && sub_cmd->draw_count == 0U) {
-         cmd_buffer->geom_hazard_check_pending = true;
-      }
+      if (!graphics_has_draws_or_clears(sub_cmd) && sub_cmd->geom_wait_frag)
+         cmd_buffer->geom_wait_frag_pending = true;
       if (sub_cmd->check_geom_hazard &&
           (sub_cmd->indirect_draws.size != 0U ||
            sub_cmd->gs_pre_compute_sub_cmd)) {
@@ -2054,6 +2048,11 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          if (sub_cmd->gs_pre_compute_sub_cmd)
             sub_cmd->gs_pre_compute_sub_cmd->geom_wait_frag = true;
       }
+      /* The barrier covers all later passes. One that didn't have to wait
+       * leaves the check to the next.
+       */
+      if (sub_cmd->check_geom_hazard && !sub_cmd->geom_wait_frag)
+         cmd_buffer->geom_hazard_check_pending = true;
    }
 
    if (sub_cmd->gs_pre_compute_sub_cmd &&
@@ -3072,15 +3071,18 @@ pvr_volcanic_image_barrier_allows_geom_hazard_check(
 {
    if (b->dstAccessMask == 0ULL)
       return false;
-   if (!pvr_volcanic_stages_are_graphics_only(b->dstStageMask))
-      return false;
 
-   /* Allow attachment accesses and image shader reads only; consumer draws
-    * must still prove zero pre-rasterization descriptor, UBO, SSBO, GS, tess,
-    * indirect, or global-memory accesses. Fail closed on VB/IB/indirect/UBO/
-    * SSBO/storage-write/transfer/memory access bits.
+   /* The accesses matter here, not the stages. The memory dependency is limited
+    * to accesses through the image, so of the pre-rasterization stages only
+    * those of draws that may read images, storage buffers or global memory can
+    * depend on it, which is checked per draw. The execution dependency only
+    * matters to draws that write memory in those stages. Compute and transfer
+    * work gets its own sub-command, before which the pending check turns into a
+    * wait. Fail closed on VB/IB/indirect/UBO/storage/memory access bits.
     */
    const VkAccessFlags2 allowed = PVR_VOLCANIC_ATTACHMENT_ONLY_ACCESS |
+                                  VK_ACCESS_2_TRANSFER_READ_BIT |
+                                  VK_ACCESS_2_TRANSFER_WRITE_BIT |
                                   VK_ACCESS_2_SHADER_READ_BIT |
                                   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
    return (b->dstAccessMask & ~allowed) == 0ULL;
@@ -3090,20 +3092,12 @@ static bool
 pvr_volcanic_pipeline_pre_rast_has_mem_access(
    const struct pvr_volcanic_pipeline *pipe)
 {
-   if (!pipe)
-      return true;
-   if (pipe->graphics.vs_writes_memory ||
-       pipe->graphics.vs_reads_global_mem ||
-       pipe->graphics.has_gs ||
-       pipe->graphics.is_tess ||
-       pipe->graphics.vs_ubo_sh.count > 0U)
-      return true;
-   for (uint32_t ds = 0U; ds < PVR_MAX_DESCRIPTOR_SETS; ds++) {
-      if (pipe->graphics.vs_desc_set_used[ds] ||
-          pipe->graphics.vs_desc_set_in_memory[ds])
-         return true;
-   }
-   return false;
+   /* Uniform buffers are fine: an image barrier can't make them visible. */
+   return !pipe || pipe->graphics.vs_writes_memory ||
+          pipe->graphics.vs_reads_global_mem ||
+          pipe->graphics.vs_uses_non_ubo_desc ||
+          pipe->graphics.has_gs || pipe->graphics.is_tess ||
+          pipe->graphics.has_xfb;
 }
 
 static bool
@@ -3525,7 +3519,11 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
       }
    }
 
+   /* An open compute or transfer sub-command can take more work that depends on
+    * this barrier, without starting a new one.
+    */
    const bool can_narrow_cb =
+      (!sub_cmd || sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) &&
       cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
       (cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) == 0U;
    bool geom_needs_frag = false;
