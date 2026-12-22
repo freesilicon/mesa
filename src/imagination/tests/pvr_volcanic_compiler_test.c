@@ -18672,6 +18672,120 @@ int main(void)
       }
    }
 
+   /* Regression: clone_clip_cull_stores() and swap_clip_cull_load() run in
+    * pco_link_nir() before nir_lower_explicit_io(), when UBO/SSBO/BDA
+    * accesses are still nir_deref_type_cast -> nir_deref_type_array chains
+    * whose nir_deref_instr_get_variable() returns NULL. Also verify non-I/O
+    * array variables whose data.location collides with VARYING_SLOT_CLIP_DIST0
+    * are ignored and real gl_ClipDistance accesses still link cleanly.
+    */
+   {
+      nir_builder vs = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "vs_clip_cast_array_deref");
+      nir_builder fs = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "fs_clip_cast_array_deref");
+
+      nir_variable *clip_out = nir_variable_create(
+         vs.shader, nir_var_shader_out,
+         glsl_array_type(glsl_float_type(), 4, 0), "clip_out");
+      clip_out->data.location = VARYING_SLOT_CLIP_DIST0;
+      clip_out->data.compact = true;
+      nir_def *vid_f = nir_u2f32(&vs, nir_load_vertex_id(&vs));
+      for (unsigned i = 0; i < 4; i++) {
+         nir_deref_instr *d = nir_build_deref_array_imm(
+            &vs, nir_build_deref_var(&vs, clip_out), i);
+         nir_store_deref(&vs, d, nir_fadd_imm(&vs, vid_f, (float)i), 0x1);
+      }
+      vs.shader->info.clip_distance_array_size = 4;
+
+      /* SSBO cast -> array store_deref in VS (var == NULL). */
+      nir_def *ssbo_desc = nir_load_vulkan_descriptor(
+         &vs, 2, 32,
+         nir_vulkan_resource_index(&vs, 2, 32, nir_imm_int(&vs, 0),
+                                   .desc_set = 0, .binding = 0,
+                                   .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+         .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_deref_instr *ssbo_cast = nir_build_deref_cast(
+         &vs, ssbo_desc, nir_var_mem_ssbo,
+         glsl_array_type(glsl_float_type(), 4, 4), 4);
+      nir_deref_instr *ssbo_elem = nir_build_deref_array_imm(&vs, ssbo_cast, 1);
+      nir_store_deref(&vs, ssbo_elem, nir_imm_float(&vs, 2.0f), 0x1);
+
+      nir_variable *clip_in = nir_variable_create(
+         fs.shader, nir_var_shader_in,
+         glsl_array_type(glsl_float_type(), 4, 0), "clip_in");
+      clip_in->data.location = VARYING_SLOT_CLIP_DIST0;
+      clip_in->data.compact = true;
+      nir_def *sum = nir_imm_float(&fs, 0.0f);
+      for (unsigned i = 0; i < 4; i++) {
+         nir_deref_instr *d = nir_build_deref_array_imm(
+            &fs, nir_build_deref_var(&fs, clip_in), i);
+         sum = nir_fadd(&fs, sum, nir_load_deref(&fs, d));
+      }
+      fs.shader->info.clip_distance_array_size = 4;
+
+      /* UBO cast -> array load_deref in FS (var == NULL). */
+      nir_def *ubo_desc = nir_load_vulkan_descriptor(
+         &fs, 2, 32,
+         nir_vulkan_resource_index(&fs, 2, 32, nir_imm_int(&fs, 0),
+                                   .desc_set = 0, .binding = 1,
+                                   .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+         .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_deref_instr *ubo_cast = nir_build_deref_cast(
+         &fs, ubo_desc, nir_var_mem_ubo,
+         glsl_array_type(glsl_float_type(), 4, 4), 4);
+      nir_deref_instr *ubo_elem = nir_build_deref_array_imm(&fs, ubo_cast, 2);
+      sum = nir_fadd(&fs, sum, nir_load_deref(&fs, ubo_elem));
+
+      /* Non-I/O function_temp array must be ignored even if data.location
+       * happens to equal VARYING_SLOT_CLIP_DIST0.
+       */
+      nir_variable *tmp_arr = nir_local_variable_create(
+         nir_shader_get_entrypoint(fs.shader),
+         glsl_array_type(glsl_float_type(), 4, 0), "tmp_arr");
+      tmp_arr->data.location = VARYING_SLOT_CLIP_DIST0;
+      nir_deref_instr *tmp_elem = nir_build_deref_array_imm(
+         &fs, nir_build_deref_var(&fs, tmp_arr), 0);
+      nir_store_deref(&fs, tmp_elem, nir_imm_float(&fs, 3.0f), 0x1);
+      sum = nir_fadd(&fs, sum, nir_load_deref(&fs, tmp_elem));
+
+      nir_variable *col = nir_variable_create(
+         fs.shader, nir_var_shader_out, glsl_vec4_type(), "col");
+      col->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&fs, col, nir_vec4(&fs, sum, sum, sum, sum), 0xf);
+
+      nir_validate_shader(vs.shader, "clip_cast_array_deref pre-link vs");
+      nir_validate_shader(fs.shader, "clip_cast_array_deref pre-link fs");
+
+      pco_data vs_data = { 0 }, fs_data = { 0 };
+      pco_link_nir(volcanic_ctx, vs.shader, fs.shader, &vs_data, &fs_data);
+
+      nir_validate_shader(vs.shader, "clip_cast_array_deref linked vs");
+      nir_validate_shader(fs.shader, "clip_cast_array_deref linked fs");
+
+      /* Confirm gl_ClipDistance clone varying survived link in VS and FS. */
+      bool found_vs_clone = false, found_fs_clone = false;
+      nir_foreach_shader_out_variable (var, vs.shader) {
+         if (var->data.location >= VARYING_SLOT_VAR0 &&
+             var->data.location < VARYING_SLOT_MAX)
+            found_vs_clone = true;
+      }
+      nir_foreach_shader_in_variable (var, fs.shader) {
+         if (var->data.location >= VARYING_SLOT_VAR0 &&
+             var->data.location < VARYING_SLOT_MAX)
+            found_fs_clone = true;
+      }
+      test_check(found_vs_clone,
+                 "clip_cast_array_deref cloned gl_ClipDistance out in VS");
+      test_check(found_fs_clone,
+                 "clip_cast_array_deref cloned gl_ClipDistance in in FS");
+
+      ralloc_free(vs.shader);
+      ralloc_free(fs.shader);
+   }
+
    /* Volcanic MSAA sample-rate gl_FragCoord.xy: PCO_SR_X_S/Y_S map to hardware
     * POSITIONSAMPLE.{x,y} (SR 28/30) while PCO_SR_X_P/Y_P remain on PIX_{X,Y}
     * (SR 33/35), and PCO_OP_UBFE extracts fs_meta[26] via shift+mask (sh_c=2
