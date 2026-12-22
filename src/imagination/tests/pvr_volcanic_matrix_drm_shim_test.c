@@ -4690,6 +4690,10 @@ int main(void)
    setvbuf(stdout, NULL, _IONBF, 0);
    assert(setenv("PVR_DEBUG", "track_bos", 1) == 0);
    assert(unsetenv("PVR_VOLCANIC_CPU_TRANSFER") == 0);
+   /* The disk cache's writer threads open files at any time, which the open fd
+    * counts below would report as leaks.
+    */
+   assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
 
    void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
    assert(vk_lib != NULL);
