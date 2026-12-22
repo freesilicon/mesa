@@ -3447,6 +3447,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_opt_barrier_modes);
    }
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
+   if (is_volcanic && nir->info.stage == MESA_SHADER_COMPUTE)
+      NIR_PASS(_, nir, pco_nir_widen_image_barriers);
 
    NIR_PASS(_, nir, pco_nir_lower_barriers, data, max_instances, is_volcanic);
 
