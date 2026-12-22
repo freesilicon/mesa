@@ -18611,6 +18611,7 @@ static int run_gpu_bptc_decode_child(void)
    LOAD_DEV(vkAllocateMemory);
    LOAD_DEV(vkFreeMemory);
    LOAD_DEV(vkCmdCopyBufferToImage);
+   LOAD_DEV(vkCmdCopyImageToBuffer);
 
    VkCommandPool pool = VK_NULL_HANDLE;
    assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
@@ -18630,7 +18631,7 @@ static int run_gpu_bptc_decode_child(void)
    assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = 64 * 64,
-      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
    }, NULL, &buf) == VK_SUCCESS);
    VkMemoryRequirements bmr;
@@ -18724,22 +18725,38 @@ static int run_gpu_bptc_decode_child(void)
    }
    assert(comp_dispatches == 4);
 
-   /* Fail-closed checks: TRANSFER_SRC, 3D, partial interior extent.
-    * Small (<64 block) 2D mips (e.g. 16x16) now take the GPU COMPUTE path.
+   /* Fail-closed checks: 3D, partial interior extent, ALIAS and
+    * BLOCK_TEXEL_VIEW_COMPATIBLE. Small (<64 block) 2D mips (e.g. 16x16) take
+    * the GPU COMPUTE path, as does TRANSFER_SRC with a second dispatch that
+    * writes the compressed blocks.
     */
    VkImage fb_src = VK_NULL_HANDLE, fb_3d = VK_NULL_HANDLE, fb_tiny = VK_NULL_HANDLE;
+   VkImage fb_alias = VK_NULL_HANDLE, fb_btv = VK_NULL_HANDLE;
    VkDeviceMemory fm_src = VK_NULL_HANDLE, fm_3d = VK_NULL_HANDLE, fm_tiny = VK_NULL_HANDLE;
-   struct { VkImage *im; VkDeviceMemory *m; VkImageType t; VkExtent3D e; VkImageUsageFlags u; } fbs[3] = {
+   VkDeviceMemory fm_alias = VK_NULL_HANDLE, fm_btv = VK_NULL_HANDLE;
+   const VkImageUsageFlags src_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                       VK_IMAGE_USAGE_SAMPLED_BIT;
+   struct {
+      VkImage *im; VkDeviceMemory *m; VkImageType t; VkExtent3D e;
+      VkImageUsageFlags u; VkImageCreateFlags f;
+   } fbs[5] = {
       { &fb_src, &fm_src, VK_IMAGE_TYPE_2D, { 64, 64, 1 },
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT },
+        src_usage },
       { &fb_3d, &fm_3d, VK_IMAGE_TYPE_3D, { 32, 32, 4 },
         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT },
       { &fb_tiny, &fm_tiny, VK_IMAGE_TYPE_2D, { 16, 16, 1 },
         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT },
+      { &fb_alias, &fm_alias, VK_IMAGE_TYPE_2D, { 64, 64, 1 }, src_usage,
+        VK_IMAGE_CREATE_ALIAS_BIT },
+      { &fb_btv, &fm_btv, VK_IMAGE_TYPE_2D, { 64, 64, 1 }, src_usage,
+        VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+           VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT },
    };
-   for (int i = 0; i < 3; i++) {
+   for (unsigned i = 0; i < ARRAY_SIZE(fbs); i++) {
       assert(p_vkCreateImage(device, &(VkImageCreateInfo){
          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = fbs[i].f,
          .imageType = fbs[i].t,
          .format = VK_FORMAT_BC7_UNORM_BLOCK,
          .extent = fbs[i].e,
@@ -18781,28 +18798,50 @@ static int run_gpu_bptc_decode_child(void)
       .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
       .imageExtent = { 62, 62, 1 },
    };
-   const VkBufferImageCopy fb_regions[4] = { full, r_3d, r_tiny, r_partial };
-   VkImage fb_targets[4] = { fb_src, fb_3d, fb_tiny, imgs[0] };
-   const enum pvr_sub_cmd_type expect_types[4] = {
-      PVR_SUB_CMD_TYPE_TRANSFER,
-      PVR_SUB_CMD_TYPE_TRANSFER,
-      PVR_SUB_CMD_TYPE_COMPUTE,
-      PVR_SUB_CMD_TYPE_TRANSFER,
+   /* expect_dispatches == 0 means the CPU transfer path. */
+   const struct {
+      VkImage im; const VkBufferImageCopy *region; unsigned expect_dispatches;
+   } fb_cases[] = {
+      { fb_src, &full, 2 },
+      { fb_3d, &r_3d, 0 },
+      { fb_tiny, &r_tiny, 1 },
+      { imgs[0], &r_partial, 0 },
+      { fb_src, &r_partial, 0 },
+      { fb_alias, &full, 0 },
+      { fb_btv, &full, 0 },
    };
-   for (int i = 0; i < 4; i++) {
+   for (unsigned i = 0; i < ARRAY_SIZE(fb_cases); i++) {
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
-      p_vkCmdCopyBufferToImage(cmd, buf, fb_targets[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &fb_regions[i]);
+      p_vkCmdCopyBufferToImage(cmd, buf, fb_cases[i].im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, fb_cases[i].region);
       assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
       unsigned cnt = 0;
       list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
-         assert(sc->type == expect_types[i]);
+         assert(sc->type == (fb_cases[i].expect_dispatches
+                                ? PVR_SUB_CMD_TYPE_COMPUTE
+                                : PVR_SUB_CMD_TYPE_TRANSFER));
+         if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE)
+            assert(sc->dispatch_count == fb_cases[i].expect_dispatches);
          cnt++;
       }
       assert(cnt == 1);
    }
+   assert(dev->volcanic.twiddle_copy_pipe != VK_NULL_HANDLE);
 
-   for (int i = 0; i < 3; i++) {
+   /* Upload and readback of a TRANSFER_SRC image never leave the GPU. */
+   assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+   p_vkCmdCopyBufferToImage(cmd, buf, fb_src, VK_IMAGE_LAYOUT_GENERAL, 1, &full);
+   p_vkCmdCopyImageToBuffer(cmd, fb_src, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &full);
+   assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+   comp_dispatches = 0;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
+      assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+      comp_dispatches += sc->dispatch_count;
+   }
+   assert(comp_dispatches == 3);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(fbs); i++) {
       p_vkDestroyImage(device, *fbs[i].im, NULL);
       p_vkFreeMemory(device, *fbs[i].m, NULL);
    }
@@ -18816,7 +18855,7 @@ static int run_gpu_bptc_decode_child(void)
    p_vkDestroyDevice(device, NULL);
    p_vkDestroyInstance(instance, NULL);
    dlclose(vk_lib);
-   printf("PASS: GPU BPTC decode (BC7/BC6H binary_encoded, spill=0, 4+1 small COMPUTE dispatches, 3 fail-closed TRANSFER fallbacks)\n");
+   printf("PASS: GPU BPTC decode (BC7/BC6H binary_encoded, spill=0, 4+1 small COMPUTE dispatches, TRANSFER_SRC raw+shadow dual write, 5 fail-closed TRANSFER fallbacks)\n");
    return 0;
 }
 

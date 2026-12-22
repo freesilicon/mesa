@@ -3905,7 +3905,6 @@ bool pvr_volcanic_try_gpu_bptc_b2i(
        img->bptc_shadow_memlayout != PVR_MEMLAYOUT_TWIDDLED ||
        img->vk.image_type != VK_IMAGE_TYPE_2D ||
        img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
-       (img->vk.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0U ||
        (img->vk.create_flags &
         (VK_IMAGE_CREATE_ALIAS_BIT |
          VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) != 0U ||
@@ -4081,6 +4080,15 @@ bool pvr_volcanic_try_gpu_bptc_b2i(
       b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_PIPE_OR_GRID);
       return false;
    }
+
+   /* Copies out of the image read the blocks, not the shadow. Keep both in
+    * step. Nothing below can fail, so a rejected raw copy leaves neither plane
+    * written by the GPU and the CPU path replays the whole region.
+    */
+   if ((img->vk.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0U &&
+       !pvr_volcanic_try_gpu_twiddle_b2i(cmd_buffer, buf, img, r, true,
+                                         rej_mask_out))
+      return false;
 
    const struct pvr_volcanic_bptc_decode_constants pc = {
       .src_va = { (uint32_t)src_va, (uint32_t)(src_va >> 32) },
@@ -4379,6 +4387,9 @@ bool pvr_volcanic_try_gpu_twiddle3d_b2i(
    return true;
 }
 
+/* For a BPTC upload this writes only the compressed blocks. The caller,
+ * pvr_volcanic_try_gpu_bptc_b2i(), also decodes the sampled shadow.
+ */
 bool pvr_volcanic_try_gpu_twiddle_b2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_buffer *buf,
@@ -4389,8 +4400,7 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
 {
    struct pvr_device *device = cmd_buffer->device;
    if (!buf || !buf->vma || !buf->vma->bo ||
-       buf->vma->bo_offset > buf->vma->bo->size ||
-       (to_image && img->has_bptc_shadow)) {
+       buf->vma->bo_offset > buf->vma->bo->size) {
       b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_OTHER);
       return false;
    }

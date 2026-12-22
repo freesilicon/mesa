@@ -154,7 +154,9 @@ enum pvr_diag_b2i_rej_bit {
    PVR_DIAG_B2I_REJ_D32S8_ALIGN_OVLP = 1U << 11,
    PVR_DIAG_B2I_REJ_D32S8_PIPE_OR_GRID = 1U << 12,
 
-   /* 2D twiddled path (pvr_volcanic_try_gpu_twiddle_b2i). */
+   /* 2D twiddled path (pvr_volcanic_try_gpu_twiddle_b2i). BPTC uploads to
+    * TRANSFER_SRC images also use it for the compressed blocks.
+    */
    PVR_DIAG_B2I_REJ_TW_DEPTH_3D      = 1U << 13,
    PVR_DIAG_B2I_REJ_TW_IMG_TYPE      = 1U << 14,
    PVR_DIAG_B2I_REJ_TW_FMT_BYTES     = 1U << 15,
