@@ -36,6 +36,8 @@
 #define PVR_VOLCANIC_MAX_VERTEX_BINDINGS 16U
 #define PVR_VOLCANIC_MAX_VERTEX_ATTRIBS 32U
 #define PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS 8U
+/* Limit of the shared registers used by one vertex or fragment shader. */
+#define PVR_VOLCANIC_MAX_STAGE_SHAREDS 512U
 #define PVR_VOLCANIC_RESOLVE_DEPTH PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS
 #define PVR_VOLCANIC_RESOLVE_STENCIL (PVR_VOLCANIC_RESOLVE_DEPTH + 1U)
 #define PVR_VOLCANIC_MAX_GPL_VARYINGS 32U
@@ -313,6 +315,8 @@ struct pvr_volcanic_pipeline {
          bool fs_writes_memory;
          bool vs_writes_memory;
          bool vs_reads_global_mem;
+         /* The vertex shader uses descriptors other than uniform buffers. */
+         bool vs_uses_non_ubo_desc;
          uint8_t fs_color_write_mask;
 
          /* Per-set FS shared-register descriptor ranges (from
@@ -1848,6 +1852,11 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
    const VkBufferImageCopy2 *region,
    bool to_image,
    uint64_t *rej_mask_out);
+bool pvr_volcanic_try_gpu_bptc_i2i(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_image *src_img,
+   struct pvr_image *dst_img,
+   const VkImageCopy2 *region);
 bool pvr_volcanic_try_gpu_twiddle_i2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_image *src_img,

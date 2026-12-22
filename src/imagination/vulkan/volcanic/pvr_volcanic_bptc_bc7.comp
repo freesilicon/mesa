@@ -36,7 +36,11 @@ layout(push_constant) uniform PC {
    uint dst_by0;
    uint tw_bw;
    uint tw_bh;
-   uint flags;
+   uint flags; /* bit 1: subblock texel twiddle, bit 2: twiddled source */
+   uint src_bx0;
+   uint src_by0;
+   uint src_tw_bw;
+   uint src_tw_bh;
 } pc;
 
 const uint kPart2[64] = uint[64](
@@ -185,7 +189,11 @@ void main() {
    if (bx >= pc.blocks_w || by >= pc.blocks_h)
       return;
 
-   uint src_off = layer * pc.src_layer_pitch + by * pc.src_row_pitch + bx * 16u;
+   uint src_off = layer * pc.src_layer_pitch;
+   if ((pc.flags & 4u) != 0u)
+      src_off += morton2d_idx(pc.src_bx0 + bx, pc.src_by0 + by, pc.src_tw_bw, pc.src_tw_bh) * 16u;
+   else
+      src_off += by * pc.src_row_pitch + bx * 16u;
    uvec4 blk = SrcUvec4(va_add(pc.src_va, src_off)).v;
 
    bool subblock = (pc.flags & 2u) != 0u;

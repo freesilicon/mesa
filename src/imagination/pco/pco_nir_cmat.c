@@ -31,6 +31,9 @@
  *           translation to one FOP.FMAD with F16X2 operands
  *    INT8   udot_4x8_uadd, i.e. one DOT8
  *
+ * Products are always summed up in 32 bits. FP16 accumulators are widened
+ * before the first one and rounded once, after the last.
+ *
  * Staging takes two subgroup barriers: one between the stores and the loads,
  * and one after the loads, because the next operation (or loop iteration)
  * overwrites the staging area. No other operation needs a barrier, apart from
@@ -523,21 +526,33 @@ static bool lower_cmat_muladd(nir_builder *b, struct cmat_state *state,
    const bool a_signed = signed_mask & NIR_CMAT_A_SIGNED;
    const bool b_signed = signed_mask & NIR_CMAT_B_SIGNED;
    const bool is_float = la.type == GLSL_TYPE_FLOAT16;
+   const bool acc_f16 = lc.type == GLSL_TYPE_FLOAT16;
 
-   /* Guaranteed by the advertised VkCooperativeMatrixPropertiesKHR. */
+   /* Guaranteed by the advertised VkCooperativeMatrixPropertiesKHR, except that
+    * these have no FP16 accumulators. Applications use them regardless.
+    */
    assert(!nir_intrinsic_saturate(intr));
    assert(!la.by_column && lb.by_column && !lc.by_column);
    assert(la.rows == lc.rows && lb.cols == lc.cols && la.cols == lb.rows);
-   assert(la.bits == lb.bits && lc.bits == 32);
-   assert(is_float ? lb.type == GLSL_TYPE_FLOAT16 && lc.type == GLSL_TYPE_FLOAT
-                   : la.bits == 8 && glsl_base_type_is_integer(lc.type));
+   assert(la.bits == lb.bits);
+   assert(is_float ? lb.type == GLSL_TYPE_FLOAT16 &&
+                        (lc.type == GLSL_TYPE_FLOAT || acc_f16)
+                   : la.bits == 8 && lc.bits == 32 &&
+                        glsl_base_type_is_integer(lc.type));
 
    nir_def *a[CMAT_MAX_SLICE_WORDS];
    nir_def *b_slice[CMAT_MAX_SLICE_WORDS];
-   nir_def *acc[CMAT_MAX_SLICE_WORDS];
+   nir_def *acc_words[CMAT_MAX_SLICE_WORDS];
+   /* One 32-bit value per component, however many fit in a dword of C. */
+   nir_def *acc[CMAT_MAX_SLICE_COMPS];
    cmat_load_slice(b, &la, intr->src[1], a);
    cmat_load_slice(b, &lb, intr->src[2], b_slice);
-   cmat_load_slice(b, &lc, intr->src[3], acc);
+   cmat_load_slice(b, &lc, intr->src[3], acc_words);
+   cmat_unpack_slice(b, &lc, acc_words, acc);
+   if (acc_f16) {
+      for (unsigned c = 0; c < lc.comps; ++c)
+         acc[c] = nir_f2f32(b, acc[c]);
+   }
 
    if (!is_float && a_signed)
       cmat_flip_signs(b, &la, a);
@@ -579,7 +594,16 @@ static bool lower_cmat_muladd(nir_builder *b, struct cmat_state *state,
    }
    cmat_stage_barrier(b);
 
-   cmat_store_slice(b, &lc, intr->src[0], acc);
+   if (acc_f16) {
+      /* The result has to be rounded, even if the next multiply widens it. */
+      const unsigned fp_math_ctrl = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_fp_exact;
+      for (unsigned c = 0; c < lc.comps; ++c)
+         acc[c] = nir_f2f16(b, acc[c]);
+      b->fp_math_ctrl = fp_math_ctrl;
+   }
+   cmat_pack_slice(b, &lc, acc, acc_words);
+   cmat_store_slice(b, &lc, intr->src[0], acc_words);
    nir_instr_remove(&intr->instr);
    return true;
 }
