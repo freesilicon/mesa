@@ -91,6 +91,8 @@ struct pvr_diag_state {
    _Atomic uint64_t tess_ovf_reg_draws;
    _Atomic uint64_t spec_rej_mask;
    _Atomic uint64_t spec_rej_last;
+   _Atomic uint64_t b2i_rej_mask;
+   _Atomic uint64_t b2i_rej_last;
 
    _Atomic uint32_t compile_depth;
    _Atomic uint32_t compile_stage;
@@ -280,6 +282,10 @@ static void pvr_diag_reset_counters(void)
                          memory_order_relaxed);
    atomic_store_explicit(&g_diag.spec_rej_last, 0U,
                          memory_order_relaxed);
+   atomic_store_explicit(&g_diag.b2i_rej_mask, 0U,
+                         memory_order_relaxed);
+   atomic_store_explicit(&g_diag.b2i_rej_last, 0U,
+                         memory_order_relaxed);
 
    atomic_store_explicit(&g_diag.compile_depth, 0U, memory_order_relaxed);
    atomic_store_explicit(&g_diag.compile_stage, 0U, memory_order_relaxed);
@@ -370,6 +376,10 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       atomic_load_explicit(&g_diag.spec_rej_mask, memory_order_relaxed);
    const uint64_t spec_rej_last =
       atomic_load_explicit(&g_diag.spec_rej_last, memory_order_relaxed);
+   const uint64_t b2i_rej_mask =
+      atomic_load_explicit(&g_diag.b2i_rej_mask, memory_order_relaxed);
+   const uint64_t b2i_rej_last =
+      atomic_load_explicit(&g_diag.b2i_rej_last, memory_order_relaxed);
 
    uint32_t inflight_count = 0U;
    uint8_t oldest_type = PVR_DIAG_OP_NONE;
@@ -480,7 +490,8 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       ",\"b2i\":%" PRIu64 ",\"i2b\":%" PRIu64 ",\"cc\":%" PRIu64
       ",\"cds\":%" PRIu64 ",\"fb\":%" PRIu64 ",\"ub\":%" PRIu64
       ",\"blt\":%" PRIu64 ",\"fbcdc_src\":%" PRIu64
-      ",\"fbcdc_dst\":%" PRIu64 "}%s}",
+      ",\"fbcdc_dst\":%" PRIu64
+      ",\"b2i_rej_mask\":%" PRIu64 ",\"b2i_rej_last\":%" PRIu64 "}%s}",
       PVR_DIAG_SCHEMA_VERSION, seq, (int)getpid(), epoch, now_ns,
       compile_count, compile_ns,
       fence_wait_count, fence_wait_ns,
@@ -517,6 +528,7 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       xfer_rsn[PVR_DIAG_XFER_FB], xfer_rsn[PVR_DIAG_XFER_UB],
       xfer_rsn[PVR_DIAG_XFER_BLT], xfer_rsn[PVR_DIAG_XFER_FBCDC_SRC],
       xfer_rsn[PVR_DIAG_XFER_FBCDC_DST],
+      b2i_rej_mask, b2i_rej_last,
       compile_stall_json);
 
    if (n <= 0 || n >= (int)line_size)
@@ -801,6 +813,15 @@ pvr_volcanic_diag_telemetry_spec_rej(uint64_t mask)
       return;
    atomic_fetch_or_explicit(&g_diag.spec_rej_mask, mask, memory_order_relaxed);
    atomic_store_explicit(&g_diag.spec_rej_last, mask, memory_order_relaxed);
+}
+
+void
+pvr_volcanic_diag_telemetry_b2i_rej(uint64_t mask)
+{
+   if (mask == 0U)
+      return;
+   atomic_fetch_or_explicit(&g_diag.b2i_rej_mask, mask, memory_order_relaxed);
+   atomic_store_explicit(&g_diag.b2i_rej_last, mask, memory_order_relaxed);
 }
 
 void

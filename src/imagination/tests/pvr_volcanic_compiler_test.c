@@ -9528,6 +9528,223 @@ static void test_volcanic_cxtp_ap_lm_atomics(pco_ctx *csf4_ctx, pco_ctx *csf5_ct
    }
 }
 
+static void test_volcanic_cxtp_ap_atomic_wf_tracking(pco_ctx *csf4_ctx)
+{
+   const char *saved_wf = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved_wf_copy = saved_wf ? strdup(saved_wf) : NULL;
+   const char *saved_dt = getenv("PVR_VOLCANIC_DOT_TREE");
+   char *saved_dt_copy = saved_dt ? strdup(saved_dt) : NULL;
+   const char *saved_max = getenv("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES");
+   char *saved_max_copy = saved_max ? strdup(saved_max) : NULL;
+   test_check(!saved_wf || saved_wf_copy, "strdup wf");
+   test_check(!saved_dt || saved_dt_copy, "strdup dt");
+   test_check(!saved_max || saved_max_copy, "strdup max");
+
+   /* Exercise both tail+optimize_waits (CXTP 0x70244810) and standard batching. */
+   test_check(setenv("PVR_VOLCANIC_WF_MODE", "tail", 1) == 0, "setenv wf");
+   test_check(setenv("PVR_VOLCANIC_DOT_TREE", "2", 1) == 0, "setenv dt");
+
+   enum {
+      CASE_CLOBBER_LM_INDEX,
+      CASE_CLOBBER_PARAM,
+      CASE_CLOBBER_CMPXCHG_PARAM1,
+      CASE_BEFORE_DMA_LD,
+      CASE_BEFORE_LOCAL_IDF,
+      CASE_BEFORE_CNDEND,
+      CASE_COUNT,
+   };
+
+   for (unsigned tc = 0; tc < CASE_COUNT; ++tc) {
+      pco_builder b = volcanic_schedule_test_builder(csf4_ctx, "ap_atomic_wf_s1");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r9 = pco_ref_hwreg(9, PCO_REG_CLASS_TEMP);
+      pco_ref emc = pco_ref_hwreg(11, PCO_REG_CLASS_TEMP);
+      pco_ref param = (tc == CASE_CLOBBER_CMPXCHG_PARAM1)
+         ? pco_ref_hwreg_vec(1, PCO_REG_CLASS_TEMP, 2)
+         : r1;
+      enum pco_atom_op aop = (tc == CASE_CLOBBER_CMPXCHG_PARAM1)
+         ? PCO_ATOM_OP_CMPXCHG
+         : PCO_ATOM_OP_ADD;
+
+      pco_atomic_local(&b, r9, pco_ref_imm16(4U), r0, param,
+                       .atom_op = aop, .s = true);
+
+      switch (tc) {
+      case CASE_CLOBBER_LM_INDEX:
+         pco_iadd32(&b, r0, r0, pco_ref_imm32(1U), pco_ref_null());
+         break;
+      case CASE_CLOBBER_PARAM:
+         pco_iadd32(&b, r1, r1, pco_ref_imm32(1U), pco_ref_null());
+         break;
+      case CASE_CLOBBER_CMPXCHG_PARAM1:
+         pco_iadd32(&b, r2, r2, pco_ref_imm32(1U), pco_ref_null());
+         break;
+      case CASE_BEFORE_DMA_LD:
+         pco_ld_buffer(&b, pco_ref_hwreg_vec(6, PCO_REG_CLASS_TEMP, 2),
+                       pco_ref_drc(PCO_DRC_0), pco_ref_imm8(2U),
+                       pco_ref_hwreg_vec(12, PCO_REG_CLASS_SHARED, 2),
+                       pco_ref_hwreg(5, PCO_REG_CLASS_TEMP));
+         break;
+      case CASE_BEFORE_LOCAL_IDF:
+         pco_idf(&b, pco_ref_drc(PCO_DRC_0),
+                 pco_ref_hwreg_vec(12, PCO_REG_CLASS_SHARED, 2),
+                 .workgroup_local = true);
+         break;
+      case CASE_BEFORE_CNDEND:
+         pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), emc, emc, pco_ref_imm8(1U),
+                    .exec_cnd = PCO_EXEC_CND_EX_ZX);
+         break;
+      }
+
+      pco_end(shader);
+      pco_encode_ir(csf4_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "ap_atomic_wf_s1 encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      bool saw_ap = false;
+      bool waited_w0 = false;
+      bool saw_target = false;
+
+      for (unsigned off = 0, len; off < count; off += len) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+         len = pco_volcanic_packet_len(words + off, count - off);
+         test_check(len != 0U && off + len <= count, "ap_atomic_wf_s1 len valid");
+
+         if (!saw_ap) {
+            if (fam == PCO_VOLCANIC_FAM_AP) {
+               struct pco_volcanic_ap ap;
+               test_check(pco_volcanic_decode_ap(words + off, len, &ap, NULL),
+                          "ap_atomic_wf_s1 ISA_AP decode OK");
+               if (ap.barrier_mode == 0U &&
+                   ap.dst.bank == PCO_VOLCANIC_BANK_NONE &&
+                   ap.sf_type == 1U && ap.fence_set == 1U) {
+                  saw_ap = true;
+               }
+            }
+            continue;
+         }
+
+         if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl ctrl;
+            if (pco_volcanic_decode_ctrl(words + off, len, &ctrl, NULL) &&
+                (ctrl.op == PCO_VOLCANIC_CTRL_NOP ||
+                 ctrl.op == PCO_VOLCANIC_CTRL_END) &&
+                (ctrl.fence_wait & 1U)) {
+               waited_w0 = true;
+               if (tc == CASE_BEFORE_LOCAL_IDF)
+                  saw_target = true;
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_INT) {
+            struct pco_volcanic_int iv;
+            if (pco_volcanic_decode_int(words + off, len, &iv, NULL)) {
+               if (iv.fence_wait & 1U)
+                  waited_w0 = true;
+               unsigned want_dst = tc == CASE_CLOBBER_LM_INDEX ? 0U :
+                                   tc == CASE_CLOBBER_PARAM ? 1U : 2U;
+               if (tc <= CASE_CLOBBER_CMPXCHG_PARAM1 &&
+                   iv.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                   iv.dst0.index == want_dst) {
+                  test_check(waited_w0,
+                             "s=1 ISA_AP waits on W0 before clobbering operand");
+                  saw_target = true;
+                  break;
+               }
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_DMA && tc == CASE_BEFORE_DMA_LD) {
+            struct pco_volcanic_dma dma;
+            if (pco_volcanic_decode_dma(words + off, len, &dma, NULL) &&
+                dma.op == PCO_VOLCANIC_DMA_LD) {
+               if (dma.fence_wait & 1U)
+                  waited_w0 = true;
+               test_check(waited_w0,
+                          "s=1 ISA_AP waits on W0 before DMA.LD");
+               saw_target = true;
+               break;
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_COND && tc == CASE_BEFORE_CNDEND) {
+            struct pco_volcanic_cond cond;
+            if (pco_volcanic_decode_cond(words + off, len, &cond, NULL) &&
+                cond.op == PCO_VOLCANIC_COND_CNDEND) {
+               test_check(waited_w0,
+                          "s=1 ISA_AP waits on W0 before CNDEND");
+               saw_target = true;
+               break;
+            }
+         }
+      }
+
+      test_check(saw_ap, "ap_atomic_wf_s1 saw s=1 ISA_AP packet");
+      test_check(waited_w0 && saw_target,
+                 "ap_atomic_wf_s1 observed W0 wait before target");
+      ralloc_free(shader->nir);
+   }
+
+   /* Verify dynamic shared atomics fail closed above the 10-bit CS range minus prefix. */
+   const struct {
+      unsigned elems;
+      const char *max_bytes_env;
+   } cap_cases[] = {
+      { 1024U, NULL },   /* 4096 B > 4064 B (4096 - 32B CSF4 prefix) */
+      { 2048U, "8192" }, /* 8192 B > 4064 B even when env raises CS budget */
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cap_cases); ++i) {
+      if (cap_cases[i].max_bytes_env)
+         test_check(setenv("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES",
+                           cap_cases[i].max_bytes_env, 1) == 0, "setenv max");
+      else
+         test_check(unsetenv("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES") == 0, "unsetenv max");
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(csf4_ctx), "ap_cap_fail_closed");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64U;
+      b.shader->info.workgroup_size[1] = 1U;
+      b.shader->info.workgroup_size[2] = 1U;
+      nir_variable *arr = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_uint_type(), cap_cases[i].elems, 0), "big");
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_deref_instr *elem =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, arr), id);
+      nir_deref_atomic(&b, 32, &elem->def, nir_imm_int(&b, 1U),
+                       .atomic_op = nir_atomic_op_iadd);
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared);
+      nir_def *val = nir_load_deref(&b, elem);
+      nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, id, 2), nir_imm_int(&b, 1));
+      nir_store_global_2x32(&b, val, out, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(csf4_ctx, b.shader, &data, b.shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "ap_cap_fail_closed encode OK");
+      test_check(!data.cs.local_ap_atomics,
+                 "CSF4 fails closed on dynamic shared atomic exceeding 10-bit CS range");
+      ralloc_free(b.shader);
+   }
+
+   if (saved_max_copy)
+      test_check(setenv("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES", saved_max_copy, 1) == 0, "restore max");
+   else
+      test_check(unsetenv("PVR_VOLCANIC_CS_SHMEM_MAX_BYTES") == 0, "unset max");
+   if (saved_dt_copy)
+      test_check(setenv("PVR_VOLCANIC_DOT_TREE", saved_dt_copy, 1) == 0, "restore dt");
+   else
+      test_check(unsetenv("PVR_VOLCANIC_DOT_TREE") == 0, "unset dt");
+   if (saved_wf_copy)
+      test_check(setenv("PVR_VOLCANIC_WF_MODE", saved_wf_copy, 1) == 0, "restore wf");
+   else
+      test_check(unsetenv("PVR_VOLCANIC_WF_MODE") == 0, "unset wf");
+   free(saved_max_copy);
+   free(saved_dt_copy);
+   free(saved_wf_copy);
+}
+
 static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
                                                     const struct pvr_device_runtime_info *rt_info)
 {
@@ -9540,6 +9757,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, rt_info, NULL);
    test_check(csf4_ctx != NULL, "csf4_ctx != NULL");
    test_volcanic_cxtp_ap_lm_atomics(csf4_ctx, volcanic_ctx);
+   test_volcanic_cxtp_ap_atomic_wf_tracking(csf4_ctx);
    test_volcanic_loop_components(csf4_ctx);
    test_volcanic_empty_tickets(csf4_ctx);
    test_volcanic_loop_reservation(csf4_ctx);
