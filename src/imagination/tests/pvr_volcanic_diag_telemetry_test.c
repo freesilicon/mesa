@@ -319,6 +319,108 @@ test_kick_prof_origins(void)
    pvr_kick_prof_destroy(prof);
 }
 
+static void
+track_pass(struct pvr_kick_prof *prof, uint32_t first, uint32_t last,
+           uint32_t size, uint32_t load_mask, uint32_t store_mask,
+           uint64_t submit_ns, uint64_t end_ns)
+{
+   const uint64_t bytes = 4ULL * size * size;
+   const struct pvr_kick_info info = {
+      .submit_ns = submit_ns, .draws = 3U, .width = size, .height = size,
+      .samples = 1U, .kind = PVR_KICK_FRAG_DRAW, .deps = PVR_KICK_DEP(FRAG),
+      .geom_hash = { 0xa0U, 0xa0U }, .frag_hash = { first, last },
+      .load_mask = load_mask, .store_mask = store_mask,
+      .load_bytes = bytes * util_bitcount(load_mask),
+      .store_bytes = bytes * util_bitcount(store_mask),
+   };
+   pvr_kick_prof_track(prof, &info, fake_fence_fd(1, end_ns));
+}
+
+/* Fragment time is broken down by tile traffic, and by pass. */
+static void
+test_kick_prof_frag(void)
+{
+   const uint32_t z = PVR_KICK_ATT_DEPTH;
+   struct pvr_kick_prof *prof = pvr_kick_prof_create();
+   CHECK(prof != NULL);
+   pvr_kick_prof_begin_submit(prof);
+
+   track_pass(prof, 0xf1U, 0xf2U, 1000U, 0U, 0x3U | z, 100U * MS, 101U * MS);
+   track_pass(prof, 0xf3U, 0xf3U, 1000U, 0x1U | z, 0x1U, 101U * MS, 111U * MS);
+   track_pass(prof, 0xf3U, 0xf3U, 1000U, 0x1U | z, 0x1U, 111U * MS, 123U * MS);
+   /* The same shader with other attachments, or another size, is another pass. */
+   track_pass(prof, 0xf3U, 0xf3U, 1000U, 0U, 0x1U, 123U * MS, 126U * MS);
+   track_pass(prof, 0xf3U, 0xf3U, 500U, 0U, 0x1U, 126U * MS, 128U * MS);
+   track_pass(prof, 0U, 0U, 1000U, PVR_KICK_ATT_DS, PVR_KICK_ATT_DS,
+              128U * MS, 132U * MS);
+   track_pass(prof, 0xf4U, 0xf4U, 1000U, 0U, 0U, 132U * MS, 137U * MS);
+   /* Clears and geometry are only in the totals. */
+   track(prof, PVR_KICK_FRAG_CLEAR, PVR_KICK_DEP(FRAG), 1U, 137U * MS, 1, 138U * MS);
+   track(prof, PVR_KICK_GEOM, PVR_KICK_DEP(GEOM), 2U, 138U * MS, 1, 139U * MS);
+
+   char text[32768];
+   read_log(prof, text, sizeof(text));
+   CHECK(strstr(text, " frag.draw n=7 total_ms=37.000 "));
+   CHECK(strstr(text, " fls frag.draw ld=- st=- ms=5.000 n=1"
+                      " ld_mb=0.000 st_mb=0.000\n"));
+   CHECK(strstr(text, " fls frag.draw ld=- st=c ms=5.000 n=2"
+                      " ld_mb=0.000 st_mb=5.000\n"));
+   CHECK(strstr(text, " fls frag.draw ld=- st=c+ds ms=1.000 n=1"
+                      " ld_mb=0.000 st_mb=12.000\n"));
+   CHECK(strstr(text, " fls frag.draw ld=c+ds st=c ms=22.000 n=2"
+                      " ld_mb=16.000 st_mb=8.000\n"));
+   CHECK(strstr(text, " fls frag.draw ld=ds st=ds ms=4.000 n=1"
+                      " ld_mb=8.000 st_mb=8.000\n"));
+   /* Slowest first. */
+   const char *slowest = strstr(text, " fs frag.draw ");
+   const char *line = strstr(text, " fs frag.draw ms=22.000 n=2"
+                                   " first=000000a0/000000f3"
+                                   " last=000000a0/000000f3 rt=1000x1000x1"
+                                   " draws=6 ld=c01z st=c01 tb=0"
+                                   " ld_mb=16.000 st_mb=8.000\n");
+   CHECK(line != NULL && line == slowest);
+   CHECK(strstr(text, " fs frag.draw ms=1.000 n=1 first=000000a0/000000f1"
+                      " last=000000a0/000000f2 rt=1000x1000x1 draws=3 ld=-"
+                      " st=c03z tb=0 ld_mb=0.000 st_mb=12.000\n"));
+   CHECK(strstr(text, " rt=500x500x1 draws=3 ld=- st=c01 tb=0"
+                      " ld_mb=0.000 st_mb=1.000\n"));
+   CHECK(strstr(text, " first=000000a0/00000000 last=000000a0/00000000"
+                      " rt=1000x1000x1 draws=3 ld=zs st=zs "));
+   CHECK(!strstr(text, " fs frag.draw rest ") && !strstr(text, "frag.clear ld="));
+   CHECK(!strstr(text, " fs geom ") && !strstr(text, " fls geom "));
+
+   /* The next window starts empty. More passes than are logged, and then more
+    * than are tracked: the rest is summed up, so that no time is lost.
+    */
+   CHECK(prof->pass_count == 0U);
+   const uint32_t count = PVR_KICK_PROF_PASSES + 10U;
+   for (uint32_t i = 0U; i < count; i++) {
+      track_pass(prof, 1U + i, 1U + i, 1000U, 0U, 0x1U, (200U + 2U * i) * MS,
+                 (200U + 2U * i + (i < PVR_KICK_PROF_PASS_LOG ? 2U : 1U)) * MS);
+   }
+   read_log(prof, text, sizeof(text));
+   uint32_t lines = 0U;
+   for (const char *at = text; (at = strstr(at, " fs frag.draw ms=")); at++) {
+      CHECK(!strncmp(at, " fs frag.draw ms=2.000 n=1 ", 27U));
+      lines++;
+   }
+   CHECK(lines == PVR_KICK_PROF_PASS_LOG);
+   char rest[96];
+   snprintf(rest, sizeof(rest),
+            " fs frag.draw rest ms=%u.000 n=%u ld_mb=0.000 st_mb=%u.000\n",
+            count - lines, count - lines, 4U * (count - lines));
+   CHECK(strstr(text, rest));
+   CHECK(prof->untracked_passes.count == 0U);
+
+   /* All names fit. */
+   char buf[8];
+   CHECK(!strcmp(pvr_kick_attachments_str(PVR_KICK_ATT_COLORS | PVR_KICK_ATT_DS,
+                                          buf), "cffzs"));
+   CHECK(!strcmp(pvr_kick_attachments_str(PVR_KICK_ATT_STENCIL, buf), "s"));
+   CHECK(!strcmp(pvr_kick_attachments_str(0U, buf), "-"));
+   pvr_kick_prof_destroy(prof);
+}
+
 /* The firmware reports resets through memory, not through the fence. */
 static void
 test_kick_prof_resets(void)
@@ -1147,6 +1249,7 @@ main(void)
    test_kick_prof_histogram();
    test_kick_prof_intervals();
    test_kick_prof_origins();
+   test_kick_prof_frag();
    test_kick_prof_resets();
    test_kick_prof_bounds();
    close(g_null_fd);

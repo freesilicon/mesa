@@ -1004,6 +1004,18 @@ void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch)
  * charged once, to that combination: the src totals add up to the comp.* totals.
  * The cs table is bounded, and kicks that do not fit are only missing there.
  *
+ * The time of fragment kicks with draws is broken down by whether they load and
+ * store color ("c") and depth/stencil ("ds") ("fls"), and by the shaders of
+ * their first and last draw, size and attachments ("fs"). The fls lines add up
+ * to the frag.draw total. So do the fs lines, as those not among the slowest are
+ * summed up in a "rest" line.
+ *
+ * ld_mb and st_mb are how much the loads and stores move, in 10^6 bytes, so
+ * dividing them by ms gives GB/s. If that is far below what the memory can do,
+ * the time went to shading or texturing instead. They are estimates: compression
+ * makes them smaller, while partial renders and color attachments that are in
+ * tile buffers ("tb") add traffic that is not included.
+ *
  * All memory is allocated with the queue. The ring bounds the number of fds
  * held; a kick that does not fit is counted as untimed, and so is the first
  * later kick that depends on it, since its start is then unknown.
@@ -1015,6 +1027,8 @@ void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch)
 #define PVR_KICK_PROF_FENCES    8U
 #define PVR_KICK_PROF_RESETS    8U
 #define PVR_KICK_PROF_SHADERS   64U
+#define PVR_KICK_PROF_PASSES    256U /* Tracked, of which the slowest are logged. */
+#define PVR_KICK_PROF_PASS_LOG  64U
 
 /* Histogram of microseconds: 16 linear buckets, then 16 per power of two, so a
  * percentile is within about 3%.
@@ -1063,6 +1077,20 @@ struct pvr_kick_shader {
    uint32_t hash[2];
 };
 
+struct pvr_kick_traffic {
+   uint64_t count;
+   uint64_t total_ns;
+   uint64_t load_bytes;
+   uint64_t store_bytes;
+};
+
+/* Fragment kicks with the same shaders, size and attachments. */
+struct pvr_kick_pass {
+   struct pvr_kick_info info; /* Of the first one. */
+   struct pvr_kick_traffic sum;
+   uint64_t draws;
+};
+
 struct pvr_kick_prof {
    mtx_t mtx;
    uint32_t id;
@@ -1097,6 +1125,10 @@ struct pvr_kick_prof {
    } origins[PVR_KICK_KIND_COUNT][1U << PVR_KICK_ORIGIN_COUNT];
    struct pvr_kick_shader shaders[PVR_KICK_PROF_SHADERS];
    uint32_t shader_count;
+   struct pvr_kick_traffic frag[16]; /* By pvr_kick_traffic_class(). */
+   struct pvr_kick_pass passes[PVR_KICK_PROF_PASSES];
+   uint32_t pass_count;
+   struct pvr_kick_traffic untracked_passes;
 };
 
 static const struct {
@@ -1267,6 +1299,72 @@ static void pvr_kick_prof_record_compute(struct pvr_kick_prof *prof,
    prof->shaders[i].total_ns += dur_ns;
 }
 
+/* Loads in bits 0 and 1, stores in bits 2 and 3: color, then depth/stencil. */
+static uint32_t pvr_kick_traffic_class(const struct pvr_kick_info *info)
+{
+   return ((info->load_mask & PVR_KICK_ATT_COLORS) != 0U ? 1U : 0U) |
+          ((info->load_mask & PVR_KICK_ATT_DS) != 0U ? 2U : 0U) |
+          ((info->store_mask & PVR_KICK_ATT_COLORS) != 0U ? 4U : 0U) |
+          ((info->store_mask & PVR_KICK_ATT_DS) != 0U ? 8U : 0U);
+}
+
+/* E.g. "c03zs" for color attachments 0 and 1, depth and stencil. */
+static const char *pvr_kick_attachments_str(uint32_t mask, char buf[static 8])
+{
+   uint32_t n = 0U;
+   if (mask & PVR_KICK_ATT_COLORS)
+      n = snprintf(buf, 8U, "c%02x", mask & PVR_KICK_ATT_COLORS);
+   if (mask & PVR_KICK_ATT_DEPTH)
+      buf[n++] = 'z';
+   if (mask & PVR_KICK_ATT_STENCIL)
+      buf[n++] = 's';
+   buf[n] = '\0';
+   return n != 0U ? buf : "-";
+}
+
+static void pvr_kick_traffic_add(struct pvr_kick_traffic *sum,
+                                 const struct pvr_kick_traffic *add)
+{
+   sum->count += add->count;
+   sum->total_ns += add->total_ns;
+   sum->load_bytes += add->load_bytes;
+   sum->store_bytes += add->store_bytes;
+}
+
+static void pvr_kick_prof_record_frag(struct pvr_kick_prof *prof,
+                                      const struct pvr_kick_info *info,
+                                      uint64_t dur_ns)
+{
+   const struct pvr_kick_traffic kick = {
+      .count = 1U,
+      .total_ns = dur_ns,
+      .load_bytes = info->load_bytes,
+      .store_bytes = info->store_bytes,
+   };
+   pvr_kick_traffic_add(&prof->frag[pvr_kick_traffic_class(info)], &kick);
+
+   uint32_t i = 0U;
+   for (; i < prof->pass_count; i++) {
+      const struct pvr_kick_info *other = &prof->passes[i].info;
+      if (!memcmp(other->geom_hash, info->geom_hash, sizeof(info->geom_hash)) &&
+          !memcmp(other->frag_hash, info->frag_hash, sizeof(info->frag_hash)) &&
+          other->width == info->width && other->height == info->height &&
+          other->samples == info->samples &&
+          other->load_mask == info->load_mask &&
+          other->store_mask == info->store_mask &&
+          other->tile_buffers == info->tile_buffers)
+         break;
+   }
+   if (i == PVR_KICK_PROF_PASSES) {
+      pvr_kick_traffic_add(&prof->untracked_passes, &kick);
+      return;
+   }
+   if (i == prof->pass_count)
+      prof->passes[prof->pass_count++] = (struct pvr_kick_pass){ .info = *info };
+   pvr_kick_traffic_add(&prof->passes[i].sum, &kick);
+   prof->passes[i].draws += info->draws;
+}
+
 static void pvr_kick_prof_record(struct pvr_kick_prof *prof,
                                  const struct pvr_kick_record *rec,
                                  uint64_t start_ns,
@@ -1285,6 +1383,8 @@ static void pvr_kick_prof_record(struct pvr_kick_prof *prof,
    stats->hist[pvr_kick_hist_bucket(dur_ns)]++;
    if (rec->info.kind == PVR_KICK_COMP_MAIN || rec->info.kind == PVR_KICK_COMP_PRE)
       pvr_kick_prof_record_compute(prof, &rec->info, dur_ns);
+   if (rec->info.kind == PVR_KICK_FRAG_DRAW)
+      pvr_kick_prof_record_frag(prof, &rec->info, dur_ns);
 
    uint32_t pos = prof->top_count;
    while (pos > 0U && prof->top[pos - 1U].dur_ns < dur_ns)
@@ -1340,6 +1440,62 @@ static void pvr_kick_prof_drain(struct pvr_kick_prof *prof)
    }
 }
 
+/* Slowest first. */
+static int pvr_kick_pass_cmp(const void *a, const void *b)
+{
+   const uint64_t a_ns = ((const struct pvr_kick_pass *)a)->sum.total_ns;
+   const uint64_t b_ns = ((const struct pvr_kick_pass *)b)->sum.total_ns;
+   return (a_ns < b_ns) - (a_ns > b_ns);
+}
+
+static void pvr_kick_prof_emit_frag(struct pvr_kick_prof *prof)
+{
+   static const char *const class_names[] = { "-", "c", "ds", "c+ds" };
+   const char *const kind = pvr_kick_kinds[PVR_KICK_FRAG_DRAW].name;
+
+   for (uint32_t i = 0U; i < ARRAY_SIZE(prof->frag); i++) {
+      const struct pvr_kick_traffic *sum = &prof->frag[i];
+      if (sum->count == 0U)
+         continue;
+      pvr_kick_prof_log("q=%u fls %s ld=%s st=%s ms=%.3f n=%" PRIu64
+                        " ld_mb=%.3f st_mb=%.3f",
+                        prof->id, kind, class_names[i & 3U], class_names[i >> 2],
+                        sum->total_ns / 1e6, sum->count, sum->load_bytes / 1e6,
+                        sum->store_bytes / 1e6);
+   }
+
+   qsort(prof->passes, prof->pass_count, sizeof(prof->passes[0]),
+         pvr_kick_pass_cmp);
+   struct pvr_kick_traffic rest = prof->untracked_passes;
+   for (uint32_t i = 0U; i < prof->pass_count; i++) {
+      const struct pvr_kick_pass *pass = &prof->passes[i];
+      const struct pvr_kick_info *info = &pass->info;
+      if (i >= PVR_KICK_PROF_PASS_LOG) {
+         pvr_kick_traffic_add(&rest, &pass->sum);
+         continue;
+      }
+      char load[8], store[8];
+      pvr_kick_prof_log("q=%u fs %s ms=%.3f n=%" PRIu64
+                        " first=%08x/%08x last=%08x/%08x rt=%ux%ux%u"
+                        " draws=%" PRIu64 " ld=%s st=%s tb=%u"
+                        " ld_mb=%.3f st_mb=%.3f",
+                        prof->id, kind, pass->sum.total_ns / 1e6,
+                        pass->sum.count, info->geom_hash[0], info->frag_hash[0],
+                        info->geom_hash[1], info->frag_hash[1], info->width,
+                        info->height, info->samples, pass->draws,
+                        pvr_kick_attachments_str(info->load_mask, load),
+                        pvr_kick_attachments_str(info->store_mask, store),
+                        info->tile_buffers, pass->sum.load_bytes / 1e6,
+                        pass->sum.store_bytes / 1e6);
+   }
+   if (rest.count != 0U) {
+      pvr_kick_prof_log("q=%u fs %s rest ms=%.3f n=%" PRIu64
+                        " ld_mb=%.3f st_mb=%.3f",
+                        prof->id, kind, rest.total_ns / 1e6, rest.count,
+                        rest.load_bytes / 1e6, rest.store_bytes / 1e6);
+   }
+}
+
 static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
 {
    uint64_t kicks = 0U;
@@ -1387,6 +1543,7 @@ static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
                         cs->total_ns / 1e6, cs->count, cs->hash[0],
                         cs->hash[1]);
    }
+   pvr_kick_prof_emit_frag(prof);
    for (uint32_t i = 0U; i < prof->top_count; i++) {
       const struct pvr_kick_record *rec = &prof->top[i].rec;
       const struct pvr_kick_info *info = &rec->info;
@@ -1416,6 +1573,9 @@ static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
    memset(prof->stats, 0, sizeof(prof->stats));
    memset(prof->origins, 0, sizeof(prof->origins));
    prof->shader_count = 0U;
+   memset(prof->frag, 0, sizeof(prof->frag));
+   memset(&prof->untracked_passes, 0, sizeof(prof->untracked_passes));
+   prof->pass_count = 0U;
    prof->top_count = 0U;
    prof->untimed = 0U;
    prof->resets = 0U;
