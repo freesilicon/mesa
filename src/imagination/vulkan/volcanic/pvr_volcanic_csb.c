@@ -1457,6 +1457,48 @@ uint64_t pvr_volcanic_pack_dce_handle_entry(pvr_dev_addr_t stream_addr,
    return word;
 }
 
+static uint32_t dce_packet_qwords(const uint64_t *qwords)
+{
+   switch (qwords[0] >> 56) {
+   case VOLCANIC_DCE_OPCODE_PPP_STATE_UPDATE:
+   case VOLCANIC_DCE_OPCODE_SAMPLE_MASK_UPDATE:
+   case VOLCANIC_DCE_OPCODE_SCISSOR_DBIAS_EMIT:
+   case VOLCANIC_DCE_OPCODE_BARRIER:
+      return 1U;
+   case VOLCANIC_DCE_OPCODE_DEPTH_BIAS_UPDATE:
+      return 2U;
+   case VOLCANIC_DCE_OPCODE_SHADER_STATE_UPDATE:
+      return 3U;
+   case VOLCANIC_DCE_OPCODE_SCISSOR_ARRAY:
+      return 2U + pvr_csb_unpack(qwords, DCE_SCISSOR_HDR).count_m1;
+   case VOLCANIC_DCE_OPCODE_DRAW_COMMAND: {
+      const struct VOLCANIC_DCE_DRAW0 draw = pvr_csb_unpack(qwords, DCE_DRAW0);
+      return 3U + draw.indirect_count_present + draw.multi_draw_present;
+   }
+   default:
+      UNREACHABLE("Invalid DCE opcode");
+   }
+}
+
+uint32_t pvr_volcanic_dce_stream_split(const uint64_t *qwords, uint32_t count)
+{
+   if (likely(count <= PVR_VOLCANIC_DCE_STREAM_MAX_QWORDS))
+      return count;
+
+   /* Cut after a draw, so that each draw stays with the state before it. */
+   uint32_t split = 0U;
+   for (uint32_t pos = 0U; pos < PVR_VOLCANIC_DCE_STREAM_MAX_QWORDS;) {
+      const bool is_draw =
+         qwords[pos] >> 56 == VOLCANIC_DCE_OPCODE_DRAW_COMMAND;
+      pos += dce_packet_qwords(&qwords[pos]);
+      if (is_draw && pos <= PVR_VOLCANIC_DCE_STREAM_MAX_QWORDS)
+         split = pos;
+   }
+   assert(split > 0U);
+
+   return split;
+}
+
 void pvr_volcanic_pack_dce_resident_desc(pvr_dev_addr_t handle_buf_addr,
                                          pvr_dev_addr_t desc_addr,
                                          uint64_t desc_out[static 2])

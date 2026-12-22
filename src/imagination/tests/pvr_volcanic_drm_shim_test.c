@@ -25650,6 +25650,53 @@ static int run_draw_reset_pbe_lut_child(void)
    assert(sub->draw_count == 1U && sub->ppp_state_count == 1U &&
           sub->scissor_emit_count == 1U && sub->last_ppp_cache_valid);
    p_vkCmdEndRendering(cmd);
+
+   /* A long pass is cut into several handle entries, because the hardware
+    * locks up on a component stream above 65535 QWORDs. The last case needs
+    * more than the eight entries in a 64 B table.
+    */
+   const uint32_t long_draws[] = { 7000U, 8192U, 60000U };
+   const uint32_t long_handles[] = { 1U, 2U, 9U };
+   for (unsigned c = 0U; c < ARRAY_SIZE(long_draws); c++) {
+      p_vkCmdBeginRendering(cmd, &ri);
+      sub = cb->current_sub_cmd;
+      for (uint32_t i = 0U; i < long_draws[c]; i++) {
+         sc.extent.width = 1U + (i & 31U);
+         p_vkCmdSetScissor(cmd, 0U, 1U, &sc);
+         p_vkCmdDraw(cmd, 3U, 1U, 0U, 0U);
+      }
+      p_vkCmdEndRendering(cmd);
+      assert(cb->status == VK_SUCCESS);
+      assert(sub->draw_count == long_draws[c]);
+      assert(sub->dce_handle_count == long_handles[c]);
+
+      const uint64_t *stream = sub->control_stream.start;
+      const uint32_t total =
+         (const uint64_t *)sub->control_stream.next - stream;
+      const uint64_t *handles = sub->dce_handle_map;
+      const uint32_t table_qwords = ALIGN_POT(long_handles[c], 8U);
+      const uint64_t first_addr =
+         pvr_csb_unpack(&handles[0], DCE_HANDLE_ENTRY).stream_addr.addr;
+      uint32_t pos = 0U;
+      for (uint32_t h = 0U; h < long_handles[c]; h++) {
+         const struct VOLCANIC_DCE_HANDLE_ENTRY entry =
+            pvr_csb_unpack(&handles[h], DCE_HANDLE_ENTRY);
+         assert(handles[h] >> 48 == 0U && entry.qword_count > 0U);
+         assert(entry.stream_addr.addr == first_addr + pos * 8ULL);
+         pos += entry.qword_count;
+         /* These direct draws are three QWORDs long. */
+         assert(pos == total ||
+                stream[pos - 3U] >> 56 == VOLCANIC_DCE_OPCODE_DRAW_COMMAND);
+      }
+      assert(pos == total);
+      for (uint32_t h = long_handles[c]; h < table_qwords; h++)
+         assert(handles[h] == 0ULL);
+      const uint64_t *rdesc = sub->dce_resident_desc_map;
+      assert(rdesc == handles + table_qwords);
+      assert(sub->dce_resident_desc_addr.addr ==
+             sub->dce_handle_addr.addr + table_qwords * 8ULL);
+      assert(rdesc[4] == 0ULL && rdesc[5] == long_handles[c]);
+   }
    assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
 
    /* (b) reset_state_ex() thorough cleanup across reused CBs (no RELEASE). */
