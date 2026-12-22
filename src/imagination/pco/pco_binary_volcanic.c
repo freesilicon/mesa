@@ -7100,11 +7100,15 @@ static bool vemit_ap_atomic(struct vemit_ctx *vc,
       return false;
 
    vc->active_wf |= 1U;
-   if (dst.bank == PCO_VOLCANIC_BANK_NONE) {
+   if (dst.bank == PCO_VOLCANIC_BANK_NONE)
       vc->active_wf_is_store = true;
-   } else if (vc->wf_batch_limit) {
+   if (vc->wf_batch_limit) {
       vc->wf[0].count = 1U;
-      vwf_mark(vc->wf[0].writes, (struct vwf_range){ dst, 1U });
+      vc->wf[0].dedicated = true;
+      if (dst.bank == PCO_VOLCANIC_BANK_NONE)
+         vc->wf_stores |= 1U;
+      else
+         vwf_mark(vc->wf[0].writes, (struct vwf_range){ dst, 1U });
       if (lm_index.bank != PCO_VOLCANIC_BANK_NONE)
          vwf_mark(vc->wf[0].reads, (struct vwf_range){ lm_index, 1U });
       if (param.bank != PCO_VOLCANIC_BANK_NONE)
