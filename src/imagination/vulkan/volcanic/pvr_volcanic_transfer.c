@@ -3233,21 +3233,33 @@ struct pvr_volcanic_twiddle_surface_info {
    bool twiddled;
 };
 
+static inline void b2i_rej_set(uint64_t *rej_mask_out, uint64_t bits)
+{
+   if (rej_mask_out)
+      *rej_mask_out |= bits;
+}
+
 static bool pvr_volcanic_twiddle_surface_info_init(
    const struct pvr_image *img,
    const VkImageSubresourceLayers *sub,
    bool allow_subdword,
-   struct pvr_volcanic_twiddle_surface_info *out)
+   struct pvr_volcanic_twiddle_surface_info *out,
+   uint64_t *rej_mask_out)
 {
    if (!img || !sub || !img->vma || !img->vma->bo ||
        img->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
        img->vma->bo_offset > img->vma->bo->size ||
-       img->vk.image_type != VK_IMAGE_TYPE_2D ||
        img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        img->fbcdc.bound ||
        (img->memlayout != PVR_MEMLAYOUT_LINEAR &&
-        img->memlayout != PVR_MEMLAYOUT_TWIDDLED))
+        img->memlayout != PVR_MEMLAYOUT_TWIDDLED)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_OTHER);
       return false;
+   }
+   if (img->vk.image_type != VK_IMAGE_TYPE_2D) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_IMG_TYPE);
+      return false;
+   }
 
    const struct pvr_image_plane *plane =
       pvr_plane_from_aspect_const(img, sub->aspectMask);
@@ -3258,8 +3270,10 @@ static bool pvr_volcanic_twiddle_surface_info_init(
        !(sub->aspectMask & img->vk.aspects) ||
        !util_is_power_of_two_nonzero(sub->aspectMask) ||
        (vk_format_has_depth(img->vk.format) &&
-        vk_format_has_stencil(img->vk.format)))
+        vk_format_has_stencil(img->vk.format))) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_FMT_BYTES);
       return false;
+   }
 
    const uint32_t layers =
       bounded_count(sub->baseArrayLayer, sub->layerCount, img->vk.array_layers);
@@ -3269,8 +3283,10 @@ static bool pvr_volcanic_twiddle_surface_info_init(
    const bool subdword = allow_subdword && (bytes == 1U || bytes == 2U) &&
                          bw == 1U && bh == 1U;
    if (!layers || !bw || !bh ||
-       (!subdword && bytes != 4U && bytes != 8U && bytes != 16U))
+       (!subdword && bytes != 4U && bytes != 8U && bytes != 16U)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_FMT_BYTES);
       return false;
+   }
 
    VkExtent3D mip_ext = vk_image_mip_level_extent(&img->vk, sub->mipLevel);
    mip_ext.width = block_count(
@@ -3284,26 +3300,34 @@ static bool pvr_volcanic_twiddle_surface_info_init(
       MIN2(img->vma->bo->size - img->vma->bo_offset, img->total_size);
    if (layout.offset > img_size || layout.size > img_size - layout.offset ||
        !layout.arrayPitch || layout.size > layout.arrayPitch ||
-       layers - 1U > (img_size - layout.offset - layout.size) / layout.arrayPitch)
+       layers - 1U > (img_size - layout.offset - layout.size) / layout.arrayPitch) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_BOUNDS);
       return false;
+   }
 
    const bool tw = img->memlayout == PVR_MEMLAYOUT_TWIDDLED;
    uint32_t tw_w = 1U;
    uint32_t tw_h = 1U;
    if (tw) {
-      if (subdword && (mip_ext.width > 32768U || mip_ext.height > 32768U))
+      if (subdword && (mip_ext.width > 32768U || mip_ext.height > 32768U)) {
+         b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_SUBDWORD);
          return false;
+      }
       tw_w = MAX2(util_next_power_of_two(mip_ext.width), 1U);
       tw_h = MAX2(util_next_power_of_two(mip_ext.height), 1U);
       if (subdword &&
           (tw_w > 32768U || tw_h > 32768U ||
            (uint64_t)tw_w * tw_h > layout.size / bytes ||
-           (uint64_t)tw_w * tw_h > UINT32_MAX / bytes))
+           (uint64_t)tw_w * tw_h > UINT32_MAX / bytes)) {
+         b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_SUBDWORD);
          return false;
+      }
    } else if (subdword) {
       if (!layout.rowPitch || (uint64_t)mip_ext.width * bytes > layout.rowPitch ||
-          (uint64_t)mip_ext.height > layout.size / layout.rowPitch)
+          (uint64_t)mip_ext.height > layout.size / layout.rowPitch) {
+         b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_SUBDWORD);
          return false;
+      }
    }
    const uint64_t span_bytes =
       (uint64_t)(layers - 1U) * layout.arrayPitch + layout.size;
@@ -3807,7 +3831,8 @@ bool pvr_volcanic_try_gpu_bptc_b2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_buffer *buf,
    struct pvr_image *img,
-   const VkBufferImageCopy2 *r)
+   const VkBufferImageCopy2 *r,
+   uint64_t *rej_mask_out)
 {
    struct pvr_device *device = cmd_buffer->device;
    if (device->volcanic.cpu_transfer ||
@@ -3826,8 +3851,10 @@ bool pvr_volcanic_try_gpu_bptc_b2i(
         (VK_IMAGE_CREATE_ALIAS_BIT |
          VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) != 0U ||
        r->imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
-       r->imageOffset.z != 0 || r->imageExtent.depth != 1U)
+       r->imageOffset.z != 0 || r->imageExtent.depth != 1U) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_META);
       return false;
+   }
 
    const VkFormat fmt = img->vk.format;
    bool is_bc6h = false;
@@ -3841,18 +3868,23 @@ bool pvr_volcanic_try_gpu_bptc_b2i(
       is_bc6h = true;
       is_signed = true;
    } else {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_META);
       return false;
    }
 
    const VkImageSubresourceLayers *sub = &r->imageSubresource;
    if (sub->mipLevel >= img->vk.mip_levels ||
-       sub->mipLevel >= ARRAY_SIZE(img->bptc_shadow_plane.mip_levels))
+       sub->mipLevel >= ARRAY_SIZE(img->bptc_shadow_plane.mip_levels)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_META);
       return false;
+   }
 
    const uint32_t layers =
       bounded_count(sub->baseArrayLayer, sub->layerCount, img->vk.array_layers);
-   if (layers == 0U || layers > 65535U)
+   if (layers == 0U || layers > 65535U) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_META);
       return false;
+   }
 
    /* Require block-aligned, full 4x4 block regions; fail closed otherwise. */
    if (r->imageOffset.x < 0 || r->imageOffset.y < 0 ||
@@ -3860,8 +3892,10 @@ bool pvr_volcanic_try_gpu_bptc_b2i(
        r->imageExtent.width < 4U || r->imageExtent.height < 4U ||
        (r->imageExtent.width & 3U) != 0U || (r->imageExtent.height & 3U) != 0U ||
        (r->bufferRowLength != 0U && (r->bufferRowLength & 3U) != 0U) ||
-       (r->bufferImageHeight != 0U && (r->bufferImageHeight & 3U) != 0U))
+       (r->bufferImageHeight != 0U && (r->bufferImageHeight & 3U) != 0U)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_UNALIGNED);
       return false;
+   }
 
    const VkExtent3D mip_ext = vk_image_mip_level_extent(&img->vk, sub->mipLevel);
    const uint32_t ox = (uint32_t)r->imageOffset.x / 4U;
@@ -3869,17 +3903,24 @@ bool pvr_volcanic_try_gpu_bptc_b2i(
    const uint32_t bw = r->imageExtent.width / 4U;
    const uint32_t bh = r->imageExtent.height / 4U;
    if (bw == 0U || bh == 0U ||
-       (uint64_t)bw * bh < 64ULL ||
-       (uint64_t)ox + bw > mip_ext.width / 4U ||
-       (uint64_t)oy + bh > mip_ext.height / 4U)
+       (uint64_t)bw * bh < 64ULL) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_SMALL_BLK);
       return false;
+   }
+   if ((uint64_t)ox + bw > mip_ext.width / 4U ||
+       (uint64_t)oy + bh > mip_ext.height / 4U) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_BOUNDS);
+      return false;
+   }
 
    const uint32_t row_blks =
       r->bufferRowLength ? (r->bufferRowLength / 4U) : bw;
    const uint32_t img_h_blks =
       r->bufferImageHeight ? (r->bufferImageHeight / 4U) : bh;
-   if (row_blks < bw || img_h_blks < bh)
+   if (row_blks < bw || img_h_blks < bh) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_BOUNDS);
       return false;
+   }
 
    const uint64_t src_row_pitch = (uint64_t)row_blks * 16ULL;
    const uint64_t src_layer_pitch = src_row_pitch * img_h_blks;
@@ -3893,8 +3934,10 @@ bool pvr_volcanic_try_gpu_bptc_b2i(
         (!src_layer_pitch ||
          layers - 1U > (buf_size - r->bufferOffset - last_layer) / src_layer_pitch ||
          (uint64_t)(layers - 1U) * src_layer_pitch + last_layer > UINT32_MAX)) ||
-       (layers == 1U && last_layer > UINT32_MAX))
+       (layers == 1U && last_layer > UINT32_MAX)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_BOUNDS);
       return false;
+   }
 
    VkSubresourceLayout layout = { 0 };
    pvr_get_plane_subresource_layout(&img->bptc_shadow_plane,
@@ -3904,8 +3947,10 @@ bool pvr_volcanic_try_gpu_bptc_b2i(
    const uint64_t shadow_size = img->bptc_shadow_plane.size;
    const uint32_t tw_w = MAX2(util_next_power_of_two(mip_ext.width), 1U);
    const uint32_t tw_h = MAX2(util_next_power_of_two(mip_ext.height), 1U);
-   if (tw_w < 4U || tw_h < 4U || (tw_w & 3U) != 0U || (tw_h & 3U) != 0U)
+   if (tw_w < 4U || tw_h < 4U || (tw_w & 3U) != 0U || (tw_h & 3U) != 0U) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_BOUNDS);
       return false;
+   }
 
    const uint32_t tw_bw = tw_w / 4U;
    const uint32_t tw_bh = tw_h / 4U;
@@ -3920,22 +3965,30 @@ bool pvr_volcanic_try_gpu_bptc_b2i(
          (layout.arrayPitch & 15ULL) != 0ULL ||
          layers - 1U > (shadow_size - layout.offset - layout.size) / layout.arrayPitch ||
          (uint64_t)(layers - 1U) * layout.arrayPitch +
-            (uint64_t)tw_bw * tw_bh * tile_bytes > UINT32_MAX)))
+            (uint64_t)tw_bw * tw_bh * tile_bytes > UINT32_MAX))) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_BOUNDS);
       return false;
+   }
 
    const uint64_t src_va = buf->dev_addr.addr + r->bufferOffset;
    const uint64_t dst_va = img->bptc_shadow_bo->vma->dev_addr.addr + layout.offset;
    if (((src_va | dst_va) & 15ULL) != 0ULL ||
-       buf->vma->bo == img->bptc_shadow_bo->bo)
+       buf->vma->bo == img->bptc_shadow_bo->bo) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_ALIGN16_OVLP);
       return false;
+   }
 
    const uint32_t gx = DIV_ROUND_UP(bw, 8U);
    const uint32_t gy = DIV_ROUND_UP(bh, 8U);
-   if (gx == 0U || gy == 0U || gx > 65535U || gy > 65535U)
+   if (gx == 0U || gy == 0U || gx > 65535U || gy > 65535U) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_PIPE_OR_GRID);
       return false;
+   }
 
-   if (!pvr_volcanic_ensure_bptc_decode(device, is_bc6h))
+   if (!pvr_volcanic_ensure_bptc_decode(device, is_bc6h)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_BPTC_PIPE_OR_GRID);
       return false;
+   }
 
    const struct pvr_volcanic_bptc_decode_constants pc = {
       .src_va = { (uint32_t)src_va, (uint32_t)(src_va >> 32) },
@@ -3969,44 +4022,59 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
    struct pvr_buffer *buf,
    struct pvr_image *img,
    const VkBufferImageCopy2 *r,
-   bool to_image)
+   bool to_image,
+   uint64_t *rej_mask_out)
 {
    struct pvr_device *device = cmd_buffer->device;
    if (!buf || !buf->vma || !buf->vma->bo ||
        buf->vma->bo_offset > buf->vma->bo->size ||
-       (to_image && img->has_bptc_shadow) ||
-       r->imageExtent.depth != 1U || r->imageOffset.z != 0)
+       (to_image && img->has_bptc_shadow)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_OTHER);
       return false;
+   }
+   if (r->imageExtent.depth != 1U || r->imageOffset.z != 0) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_DEPTH_3D);
+      return false;
+   }
 
    struct pvr_volcanic_twiddle_surface_info isurf;
-   if (!pvr_volcanic_twiddle_surface_info_init(img, &r->imageSubresource, true, &isurf))
+   if (!pvr_volcanic_twiddle_surface_info_init(img, &r->imageSubresource, true,
+                                               &isurf, rej_mask_out))
       return false;
 
    if (r->imageOffset.x < 0 || r->imageOffset.y < 0 ||
        (r->imageOffset.x % (int32_t)isurf.bw) != 0 ||
-       (r->imageOffset.y % (int32_t)isurf.bh) != 0)
+       (r->imageOffset.y % (int32_t)isurf.bh) != 0) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_OFFSET_ALIGN);
       return false;
+   }
 
    const uint32_t ox = (uint32_t)r->imageOffset.x / isurf.bw;
    const uint32_t oy = (uint32_t)r->imageOffset.y / isurf.bh;
    const uint32_t w = block_count(r->imageExtent.width, isurf.bw);
    const uint32_t h = block_count(r->imageExtent.height, isurf.bh);
    if (w == 0U || h == 0U || ox > isurf.mip_blk_w || w > isurf.mip_blk_w - ox ||
-       oy > isurf.mip_blk_h || h > isurf.mip_blk_h - oy)
+       oy > isurf.mip_blk_h || h > isurf.mip_blk_h - oy) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_BOUNDS);
       return false;
+   }
 
    const uint32_t bw_len =
       r->bufferRowLength ? block_count(r->bufferRowLength, isurf.bw) : w;
    const uint32_t bh_len =
       r->bufferImageHeight ? block_count(r->bufferImageHeight, isurf.bh) : h;
-   if (bw_len < w || bh_len < h)
+   if (bw_len < w || bh_len < h) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_BOUNDS);
       return false;
+   }
 
    const uint64_t buf_row_pitch = (uint64_t)bw_len * isurf.bytes;
    const uint64_t buf_layer_pitch = buf_row_pitch * bh_len;
    if (buf_row_pitch > UINT32_MAX || buf_layer_pitch > UINT32_MAX ||
-       isurf.row_pitch > UINT32_MAX || isurf.layer_pitch > UINT32_MAX)
+       isurf.row_pitch > UINT32_MAX || isurf.layer_pitch > UINT32_MAX) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_BOUNDS);
       return false;
+   }
 
    const uint64_t buf_size =
       MIN2(buf->vma->bo->size - buf->vma->bo_offset, buf->vk.size);
@@ -4015,15 +4083,17 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
    if (r->bufferOffset > buf_size || last_layer > buf_size - r->bufferOffset ||
        (isurf.layers > 1U &&
         isurf.layers - 1U >
-           (buf_size - r->bufferOffset - last_layer) / buf_layer_pitch))
+           (buf_size - r->bufferOffset - last_layer) / buf_layer_pitch)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_BOUNDS);
       return false;
+   }
 
    const uint64_t buf_span =
       (uint64_t)(isurf.layers - 1U) * buf_layer_pitch + last_layer;
    if (isurf.bytes < 4U) {
       const uint64_t buf_bo_off = buf->vma->bo_offset + r->bufferOffset;
       const uint64_t buf_va = buf->dev_addr.addr + r->bufferOffset;
-      return pvr_volcanic_dispatch_subdword_twiddle_copy(
+      bool ok = pvr_volcanic_dispatch_subdword_twiddle_copy(
          cmd_buffer,
          to_image ? buf->vma->bo : img->vma->bo,
          to_image ? buf_bo_off : isurf.base_bo_offset,
@@ -4044,17 +4114,24 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
          to_image ? isurf.tw_w : 1U, to_image ? isurf.tw_h : 1U,
          !to_image && isurf.twiddled, to_image && isurf.twiddled,
          isurf.bytes);
+      if (!ok)
+         b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_SUBDWORD);
+      return ok;
    }
 
    if (buf->vma->bo == img->vma->bo &&
        pvr_volcanic_xfer_ranges_overlap(buf->vma->bo_offset + r->bufferOffset,
                                    buf_span,
                                    isurf.base_bo_offset,
-                                   isurf.span_bytes))
+                                   isurf.span_bytes)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_OVERLAP);
       return false;
+   }
 
-   if (!pvr_volcanic_ensure_gpu_comp_xfer(device))
+   if (!pvr_volcanic_ensure_gpu_comp_xfer(device)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_TW_PIPE);
       return false;
+   }
 
    const struct {
       uint64_t src_va;
@@ -4123,8 +4200,8 @@ bool pvr_volcanic_try_gpu_twiddle_i2i(
       return false;
 
    struct pvr_volcanic_twiddle_surface_info s, d;
-   if (!pvr_volcanic_twiddle_surface_info_init(src_img, &r->srcSubresource, true, &s) ||
-       !pvr_volcanic_twiddle_surface_info_init(dst_img, &r->dstSubresource, true, &d) ||
+   if (!pvr_volcanic_twiddle_surface_info_init(src_img, &r->srcSubresource, true, &s, NULL) ||
+       !pvr_volcanic_twiddle_surface_info_init(dst_img, &r->dstSubresource, true, &d, NULL) ||
        s.bytes != d.bytes || s.bw != d.bw || s.bh != d.bh)
       return false;
 
@@ -4537,7 +4614,8 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
    struct pvr_buffer *buf,
    struct pvr_image *img,
    const VkBufferImageCopy2 *r,
-   bool to_image)
+   bool to_image,
+   uint64_t *rej_mask_out)
 {
    struct pvr_device *device = cmd_buffer->device;
    if (!buf || !img || !r || !buf->vma || !buf->vma->bo ||
@@ -4553,13 +4631,17 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
        (img->memlayout != PVR_MEMLAYOUT_LINEAR &&
         img->memlayout != PVR_MEMLAYOUT_TWIDDLED) ||
        r->imageExtent.depth != 1U || r->imageOffset.z != 0 ||
-       r->imageOffset.x < 0 || r->imageOffset.y < 0)
+       r->imageOffset.x < 0 || r->imageOffset.y < 0) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_META);
       return false;
+   }
 
    const VkImageAspectFlags aspect = r->imageSubresource.aspectMask;
    if (aspect != VK_IMAGE_ASPECT_DEPTH_BIT &&
-       aspect != VK_IMAGE_ASPECT_STENCIL_BIT)
+       aspect != VK_IMAGE_ASPECT_STENCIL_BIT) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_META);
       return false;
+   }
    const bool is_stencil = aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
 
    const struct pvr_image_plane *plane = pvr_plane_from_aspect_const(img, aspect);
@@ -4570,15 +4652,19 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
        vk_format_get_blockheight(fmt) != 1U ||
        vk_format_get_blocksize(fmt) != 8U ||
        r->imageSubresource.mipLevel >= img->vk.mip_levels ||
-       r->imageSubresource.mipLevel >= ARRAY_SIZE(plane->mip_levels))
+       r->imageSubresource.mipLevel >= ARRAY_SIZE(plane->mip_levels)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_META);
       return false;
+   }
 
    const uint32_t layers =
       bounded_count(r->imageSubresource.baseArrayLayer,
                     r->imageSubresource.layerCount,
                     img->vk.array_layers);
-   if (layers == 0U || layers > 65535U)
+   if (layers == 0U || layers > 65535U) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_META);
       return false;
+   }
 
    const VkExtent3D mip_ext =
       vk_image_mip_level_extent(&img->vk, r->imageSubresource.mipLevel);
@@ -4588,8 +4674,10 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
    const uint32_t h = r->imageExtent.height;
    if (w == 0U || h == 0U ||
        ox > mip_ext.width || w > mip_ext.width - ox ||
-       oy > mip_ext.height || h > mip_ext.height - oy)
+       oy > mip_ext.height || h > mip_ext.height - oy) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_BOUNDS);
       return false;
+   }
 
    VkSubresourceLayout layout = { 0 };
    pvr_get_plane_subresource_layout(plane, r->imageSubresource.mipLevel,
@@ -4599,38 +4687,50 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
    if (layout.offset > img_size || layout.size > img_size - layout.offset ||
        !layout.arrayPitch || layout.size > layout.arrayPitch ||
        layers - 1U > (img_size - layout.offset - layout.size) / layout.arrayPitch ||
-       layout.rowPitch > UINT32_MAX || layout.arrayPitch > UINT32_MAX)
+       layout.rowPitch > UINT32_MAX || layout.arrayPitch > UINT32_MAX) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_BOUNDS);
       return false;
+   }
 
    const bool tw = img->memlayout == PVR_MEMLAYOUT_TWIDDLED;
    uint32_t tw_w = 1U;
    uint32_t tw_h = 1U;
    if (tw) {
-      if (mip_ext.width > 32768U || mip_ext.height > 32768U)
+      if (mip_ext.width > 32768U || mip_ext.height > 32768U) {
+         b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_BOUNDS);
          return false;
+      }
       tw_w = MAX2(util_next_power_of_two(mip_ext.width), 1U);
       tw_h = MAX2(util_next_power_of_two(mip_ext.height), 1U);
       if (tw_w > 32768U || tw_h > 32768U ||
           (uint64_t)tw_w * tw_h > layout.size / 8ULL ||
-          (uint64_t)tw_w * tw_h > UINT32_MAX / 8ULL)
+          (uint64_t)tw_w * tw_h > UINT32_MAX / 8ULL) {
+         b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_BOUNDS);
          return false;
+      }
    } else {
       if (!layout.rowPitch || (uint64_t)mip_ext.width * 8ULL > layout.rowPitch ||
-          (uint64_t)mip_ext.height > layout.size / layout.rowPitch)
+          (uint64_t)mip_ext.height > layout.size / layout.rowPitch) {
+         b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_BOUNDS);
          return false;
+      }
    }
 
    const uint64_t img_va = img->dev_addr.addr + layout.offset;
    if ((img_va & 3ULL) != 0ULL || (layout.arrayPitch & 3ULL) != 0ULL ||
        (!tw && (layout.rowPitch & 3ULL) != 0ULL) ||
-       (uint64_t)(layers - 1U) * layout.arrayPitch > UINT32_MAX)
+       (uint64_t)(layers - 1U) * layout.arrayPitch > UINT32_MAX) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_ALIGN_OVLP);
       return false;
+   }
 
    const uint32_t aspect_bytes = is_stencil ? 1U : 4U;
    const uint32_t bw_len = r->bufferRowLength ? r->bufferRowLength : w;
    const uint32_t bh_len = r->bufferImageHeight ? r->bufferImageHeight : h;
-   if (bw_len < w || bh_len < h)
+   if (bw_len < w || bh_len < h) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_BOUNDS);
       return false;
+   }
 
    uint64_t buf_row_pitch = 0U;
    uint64_t buf_layer_pitch = 0U;
@@ -4639,8 +4739,10 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
        __builtin_mul_overflow(buf_row_pitch, (uint64_t)bh_len,
                               &buf_layer_pitch) ||
        buf_row_pitch > UINT32_MAX || buf_layer_pitch > UINT32_MAX ||
-       (uint64_t)(layers - 1U) * buf_layer_pitch > UINT32_MAX)
+       (uint64_t)(layers - 1U) * buf_layer_pitch > UINT32_MAX) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_BOUNDS);
       return false;
+   }
 
    const uint64_t buf_size =
       MIN2(buf->vma->bo->size - buf->vma->bo_offset, buf->vk.size);
@@ -4649,12 +4751,16 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
    if (r->bufferOffset > buf_size || last_layer > buf_size - r->bufferOffset ||
        (layers > 1U &&
         layers - 1U >
-           (buf_size - r->bufferOffset - last_layer) / buf_layer_pitch))
+           (buf_size - r->bufferOffset - last_layer) / buf_layer_pitch)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_BOUNDS);
       return false;
+   }
 
    const uint64_t buf_va = buf->dev_addr.addr + r->bufferOffset;
-   if (!is_stencil && ((buf_va | buf_row_pitch | buf_layer_pitch) & 3ULL) != 0ULL)
+   if (!is_stencil && ((buf_va | buf_row_pitch | buf_layer_pitch) & 3ULL) != 0ULL) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_ALIGN_OVLP);
       return false;
+   }
 
    const uint64_t buf_bo_start = buf->vma->bo_offset + r->bufferOffset;
    const uint64_t buf_span =
@@ -4665,15 +4771,21 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
    uint64_t chk_buf_start = buf_bo_start;
    uint64_t chk_buf_span = buf_span;
    if (is_stencil) {
-      if (buf_span > UINT64_MAX - buf_bo_start)
+      if (buf_span > UINT64_MAX - buf_bo_start) {
+         b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_ALIGN_OVLP);
          return false;
+      }
       const uint64_t buf_bo_end = buf_bo_start + buf_span;
-      if (buf_bo_end > UINT64_MAX - 3ULL)
+      if (buf_bo_end > UINT64_MAX - 3ULL) {
+         b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_ALIGN_OVLP);
          return false;
+      }
       const uint64_t aligned_start = buf_bo_start & ~3ULL;
       const uint64_t aligned_end = (buf_bo_end + 3ULL) & ~3ULL;
-      if (aligned_end > buf->vma->bo->size)
+      if (aligned_end > buf->vma->bo->size) {
+         b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_ALIGN_OVLP);
          return false;
+      }
       chk_buf_start = aligned_start;
       chk_buf_span = aligned_end - aligned_start;
    }
@@ -4681,8 +4793,10 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
    if (buf->vma->bo == img->vma->bo &&
        pvr_volcanic_xfer_ranges_overlap(chk_buf_start, chk_buf_span,
                                         img->vma->bo_offset + layout.offset,
-                                        img_span))
+                                        img_span)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_ALIGN_OVLP);
       return false;
+   }
 
    const bool buf_align4 =
       is_stencil && !to_image &&
@@ -4690,11 +4804,15 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
    const uint32_t lanes_x = buf_align4 ? DIV_ROUND_UP(w, 4U) : w;
    const uint32_t gx = DIV_ROUND_UP(lanes_x, 8U);
    const uint32_t gy = DIV_ROUND_UP(h, 8U);
-   if (gx == 0U || gy == 0U || gx > 65535U || gy > 65535U)
+   if (gx == 0U || gy == 0U || gx > 65535U || gy > 65535U) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_PIPE_OR_GRID);
       return false;
+   }
 
-   if (!pvr_volcanic_ensure_d32s8_copy(device))
+   if (!pvr_volcanic_ensure_d32s8_copy(device)) {
+      b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_D32S8_PIPE_OR_GRID);
       return false;
+   }
 
    const struct d32s8_copy_constants pc = {
       .buf_va = { (uint32_t)buf_va, (uint32_t)(buf_va >> 32) },
