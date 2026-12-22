@@ -3898,6 +3898,18 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_barrier:
+      /* pco_nir_lower_barriers only leaves a scope above workgroup on barriers
+       * that must reach other workgroups. An acquire without a release follows
+       * the drain and invalidates the texture cache.
+       */
+      if (tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+          tctx->stage == MESA_SHADER_COMPUTE &&
+          nir_intrinsic_memory_scope(intr) > SCOPE_WORKGROUP) {
+         return pco_idf(&tctx->b, pco_ref_drc(PCO_DRC_0), pco_ref_null(),
+                        .tex_inval = !(nir_intrinsic_memory_semantics(intr) &
+                                       NIR_MEMORY_RELEASE));
+      }
+
       /* A hybrid partition tags backing fences with mem_global. A
        * shared-only fence orders Common Store, just as in a local tile.
        * The following AP remains the hardware rendezvous.

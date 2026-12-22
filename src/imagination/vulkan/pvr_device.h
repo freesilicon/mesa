@@ -210,6 +210,9 @@ struct pvr_device {
       VkPipelineLayout twiddle_copy_pl;
       VkShaderModule twiddle_copy_cs;
       VkPipeline twiddle_copy_pipe;
+      VkPipelineLayout twiddle3d_b2i_pl;
+      VkShaderModule twiddle3d_b2i_cs;
+      VkPipeline twiddle3d_b2i_pipe;
       VkPipelineLayout twiddle_subdword_pl;
       VkPipeline twiddle_subdword_pipe;
       VkPipelineLayout bptc_decode_pl;
@@ -265,6 +268,7 @@ struct pvr_device {
          uint32_t accum_fmt;
          uint32_t accum_bytes;
          bool raw;
+         uint32_t samples;
          struct pvr_suballoc_bo *bo;
          pvr_dev_addr_t dev_addr;
          uint32_t usc_dwords;

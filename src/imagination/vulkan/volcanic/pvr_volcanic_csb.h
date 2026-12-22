@@ -657,6 +657,14 @@ uint32_t pvr_volcanic_pack_ipf_stream_link(pvr_dev_addr_t next_ctrl_addr);
 uint64_t pvr_volcanic_pack_dce_handle_entry(pvr_dev_addr_t stream_addr,
                                             uint32_t qword_count);
 
+/* A handle entry holds a 16-bit QWORD count. The geometry front end locks up
+ * when one component stream is longer than this.
+ */
+#define PVR_VOLCANIC_DCE_STREAM_MAX_QWORDS UINT16_MAX
+
+/* Length of the next component stream to cut from the front of a DCE stream. */
+uint32_t pvr_volcanic_dce_stream_split(const uint64_t *qwords, uint32_t count);
+
 void pvr_volcanic_pack_dce_resident_desc(pvr_dev_addr_t handle_buf_addr,
                                          pvr_dev_addr_t desc_addr,
                                          uint64_t desc_out[static 2]);
