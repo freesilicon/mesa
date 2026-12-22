@@ -1082,6 +1082,63 @@ static void test_volcanic_barriers(pco_ctx *volcanic_ctx, pco_ctx *rogue_ctx)
    }
 }
 
+/* Vulkan memory model availability/visibility must reach the accesses as
+ * ACCESS_COHERENT even though the barriers themselves are lowered away.
+ */
+static void test_memory_model_access(pco_ctx *ctx, unsigned wg_size, bool vis_avail)
+{
+   const nir_variable_mode modes = nir_var_mem_global | nir_var_mem_ssbo;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "memory_model_%u_%u",
+      wg_size, vis_avail);
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = wg_size;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_deref_instr *deref[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(deref); ++i) {
+      deref[i] = nir_build_deref_cast(
+         &b, nir_imm_ivec2(&b, 0x1000 * (i + 1), 1), nir_var_mem_global,
+         glsl_uint_type(), 4);
+      deref[i]->cast.align_mul = 4;
+   }
+   nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
+               .memory_semantics = NIR_MEMORY_ACQUIRE |
+                                   (vis_avail ? NIR_MEMORY_MAKE_VISIBLE : 0),
+               .memory_modes = modes);
+   nir_store_deref(&b, deref[1], nir_load_deref(&b, deref[0]), 1);
+   nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
+               .memory_semantics = NIR_MEMORY_RELEASE |
+                                   (vis_avail ? NIR_MEMORY_MAKE_AVAILABLE : 0),
+               .memory_modes = modes);
+
+   pco_data data = { 0 };
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   nir_validate_shader(b.shader, "after pco_lower_nir");
+
+   unsigned loads = 0, stores = 0;
+   nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_global_2x32)
+            loads++;
+         else if (intr->intrinsic == nir_intrinsic_store_global_2x32)
+            stores++;
+         else
+            continue;
+         test_check(!!(nir_intrinsic_access(intr) & ACCESS_COHERENT) == vis_avail,
+                    "memory model access coherent iff visible/available");
+      }
+   }
+   test_check(loads == 1 && stores == 1, "memory model load and store kept");
+   test_check(!shader_has_intrinsic(b.shader, nir_intrinsic_barrier),
+              "memory model barriers lowered");
+   ralloc_free(b.shader);
+}
+
 static void test_volcanic_shared_io_to_global(pco_ctx *volcanic_ctx,
                                               pco_ctx *rogue_ctx)
 {
@@ -16586,6 +16643,11 @@ int main(void)
       test_indexed_inline_ubo(volcanic_ctx, chans);
    test_fsqrt(volcanic_ctx, rogue_ctx);
    test_volcanic_barriers(volcanic_ctx, rogue_ctx);
+   for (unsigned vis_avail = 0; vis_avail < 2; ++vis_avail) {
+      test_memory_model_access(volcanic_ctx, 64, vis_avail);
+      test_memory_model_access(volcanic_ctx, 512, vis_avail);
+      test_memory_model_access(rogue_ctx, 128, vis_avail);
+   }
    test_volcanic_shared_io_to_global(volcanic_ctx, rogue_ctx);
    test_volcanic_shared_lane_loop(volcanic_ctx);
    test_volcanic_halfword_ssbo_burst(volcanic_ctx);
