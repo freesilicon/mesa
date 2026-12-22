@@ -18672,6 +18672,140 @@ int main(void)
       }
    }
 
+   /* Volcanic MSAA sample-rate gl_FragCoord.xy: PCO_SR_X_S/Y_S map to hardware
+    * POSITIONSAMPLE.{x,y} (SR 28/30) while PCO_SR_X_P/Y_P remain on PIX_{X,Y}
+    * (SR 33/35), and PCO_OP_UBFE extracts fs_meta[26] via shift+mask (sh_c=2
+    * with amt in src0, val in src1) rather than (val & off) >> val.
+    */
+   {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "volcanic_fragcoord_sample_sr");
+      b.shader->info.internal = false;
+      b.shader->info.fs.uses_sample_shading = true;
+
+      nir_variable *out_c = nir_variable_create(
+         b.shader, nir_var_shader_out, glsl_vec4_type(), "color");
+      out_c->data.location = FRAG_RESULT_DATA0;
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_store_var(&b, out_c, fc, 0xf);
+
+      pco_shader *sh = compile_volcanic_tex_test_fs(
+         volcanic_ctx, &b, mem_ctx, 4U, true, true);
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
+      bool saw_pix_x = false, saw_pix_y = false;
+      bool saw_sample_x = false, saw_sample_y = false;
+      bool saw_ubfe_lsr_26 = false;
+      uint32_t slot_val[16] = { 0 };
+      bool slot_valid[16] = { false };
+      uint32_t temp_val[256] = { 0 };
+      bool temp_valid[256] = { false };
+
+      for (unsigned w = 0, len; w < count; w += len) {
+         len = pco_volcanic_packet_len(words + w, count - w);
+         struct pco_volcanic_ctrl cv;
+         struct pco_volcanic_mov mv;
+         struct pco_volcanic_fop fv;
+         struct pco_volcanic_int iv;
+         struct pco_volcanic_bit bv;
+         if (pco_volcanic_decode_ctrl(words + w, len, &cv, NULL) &&
+             cv.op == PCO_VOLCANIC_CTRL_LIMM && cv.dst < 16U) {
+            slot_val[cv.dst] = cv.imm;
+            slot_valid[cv.dst] = true;
+         }
+         struct pco_volcanic_reg sr_srcs[4] = { 0 };
+         unsigned n_sr = 0U;
+         if (pco_volcanic_decode_mov(words + w, len, &mv, NULL)) {
+            sr_srcs[n_sr++] = mv.src;
+            if (mv.dst.bank == PCO_VOLCANIC_BANK_TEMP && mv.dst.index < 256U) {
+               if (mv.src.bank == PCO_VOLCANIC_BANK_SLOT && mv.src.index < 16U &&
+                   slot_valid[mv.src.index]) {
+                  temp_val[mv.dst.index] = slot_val[mv.src.index];
+                  temp_valid[mv.dst.index] = true;
+               } else if (mv.src.bank == PCO_VOLCANIC_BANK_SC &&
+                          mv.src.index < PCO_VOLCANIC_SC_COUNT) {
+                  temp_val[mv.dst.index] = pco_volcanic_sc_table[mv.src.index];
+                  temp_valid[mv.dst.index] = true;
+               }
+            }
+         } else if (pco_volcanic_decode_fop(words + w, len, &fv, NULL)) {
+            sr_srcs[n_sr++] = fv.src0;
+            sr_srcs[n_sr++] = fv.src1;
+            sr_srcs[n_sr++] = fv.src2;
+         } else if (pco_volcanic_decode_int(words + w, len, &iv, NULL)) {
+            sr_srcs[n_sr++] = iv.src0;
+            sr_srcs[n_sr++] = iv.src1;
+            if (iv.alu_mode == PCO_VOLCANIC_INT_MODE_ALU &&
+                iv.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+                iv.src1.bank == PCO_VOLCANIC_BANK_SC && iv.src1.index == 0U &&
+                iv.dst0.bank == PCO_VOLCANIC_BANK_TEMP && iv.dst0.index < 256U) {
+               if (iv.src0.bank == PCO_VOLCANIC_BANK_SLOT && iv.src0.index < 16U &&
+                   slot_valid[iv.src0.index]) {
+                  temp_val[iv.dst0.index] = slot_val[iv.src0.index];
+                  temp_valid[iv.dst0.index] = true;
+               } else if (iv.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                          iv.src0.index < 256U && temp_valid[iv.src0.index]) {
+                  temp_val[iv.dst0.index] = temp_val[iv.src0.index];
+                  temp_valid[iv.dst0.index] = true;
+               }
+            }
+         } else if (pco_volcanic_decode_bit(words + w, len, &bv, NULL)) {
+            sr_srcs[n_sr++] = bv.src0;
+            sr_srcs[n_sr++] = bv.src1;
+            if (bv.sh_c == 0U && bv.src_sel == 2U && bv.lut == 0xccccU &&
+                bv.dst0.bank == PCO_VOLCANIC_BANK_TEMP && bv.dst0.index < 256U) {
+               if (bv.src1.bank == PCO_VOLCANIC_BANK_SLOT && bv.src1.index < 16U &&
+                   slot_valid[bv.src1.index]) {
+                  temp_val[bv.dst0.index] = slot_val[bv.src1.index];
+                  temp_valid[bv.dst0.index] = true;
+               } else if (bv.src1.bank == PCO_VOLCANIC_BANK_SC &&
+                          bv.src1.index < PCO_VOLCANIC_SC_COUNT) {
+                  temp_val[bv.dst0.index] = pco_volcanic_sc_table[bv.src1.index];
+                  temp_valid[bv.dst0.index] = true;
+               }
+            }
+            if (bv.sh_c == 2U && bv.mask_mode == 4U) {
+               const bool is_sc_26 =
+                  bv.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                  bv.src0.index < PCO_VOLCANIC_SC_COUNT &&
+                  pco_volcanic_sc_table[bv.src0.index] == PVR_FS_META_SAMPLE_SHADING;
+               const bool is_slot_26 =
+                  bv.src0.bank == PCO_VOLCANIC_BANK_SLOT &&
+                  bv.src0.index < 16U && slot_valid[bv.src0.index] &&
+                  slot_val[bv.src0.index] == PVR_FS_META_SAMPLE_SHADING;
+               const bool is_temp_26 =
+                  bv.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                  bv.src0.index < 256U && temp_valid[bv.src0.index] &&
+                  temp_val[bv.src0.index] == PVR_FS_META_SAMPLE_SHADING;
+               if (is_sc_26 || is_slot_26 || is_temp_26)
+                  saw_ubfe_lsr_26 = true;
+            }
+         }
+         for (unsigned i = 0; i < n_sr; i++) {
+            if (sr_srcs[i].bank != PCO_VOLCANIC_BANK_SR)
+               continue;
+            if (sr_srcs[i].index == PCO_VOLCANIC_SR_PIX_X)
+               saw_pix_x = true;
+            if (sr_srcs[i].index == PCO_VOLCANIC_SR_PIX_Y)
+               saw_pix_y = true;
+            if (sr_srcs[i].index == PCO_VOLCANIC_SR_POS_SAMPLE_X)
+               saw_sample_x = true;
+            if (sr_srcs[i].index == PCO_VOLCANIC_SR_POS_SAMPLE_Y)
+               saw_sample_y = true;
+         }
+      }
+      test_check(saw_pix_x && saw_pix_y,
+                 "FragCoord pixel path emits SR_PIX_X/Y (33/35)");
+      test_check(saw_sample_x && saw_sample_y,
+                 "FragCoord sample path emits SR_POS_SAMPLE_X/Y (28/30)");
+      test_check(saw_ubfe_lsr_26,
+                 "fs_is_single_sampled_meta UBFE shifts by 26 in src0");
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 

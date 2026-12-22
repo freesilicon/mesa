@@ -3105,6 +3105,12 @@ static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
 {
    if (!reads_fragcoord_xy(fs))
       return VK_SUCCESS;
+   /* Per-sample MSAA shading reads hardware POSITIONSAMPLE.{x,y} (SR 28/30)
+    * directly via PCO_SR_X_S/Y_S; pixel-center clip_xy lowering loses subpixel
+    * sample offsets.
+    */
+   if (fs_data->fs.uses.sample_shading && fs_data->fs.rasterization_samples > 1U)
+      return VK_SUCCESS;
 
    uint32_t free_slots = ~(generic_varying_mask(vs, nir_var_shader_out) |
                            generic_varying_mask(fs, nir_var_shader_in));
