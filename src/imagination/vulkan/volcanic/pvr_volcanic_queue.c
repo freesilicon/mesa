@@ -2575,6 +2575,9 @@ pvr_volcanic_wait_queue_seq(struct pvr_queue *waiter,
       return VK_SUCCESS;
    }
 
+   /* Mid-submit RT slot stalls belong to wait.internal, not wait.app. */
+   PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INTERNAL);
+
    /* Same-queue wait: caller already serializes submissions on owner. Wait on
     * the oldest covering checkpoint sync instead of draining the whole queue.
     */
@@ -2829,7 +2832,11 @@ pvr_volcanic_rt_slot_acquire(struct pvr_queue *queue,
    }
 }
 
-#define PVR_VOLCANIC_RT_OVERFLOW_MAX_PER_KEY 19U
+/* Allow up to 48 datasets (96 HWRTData slots) per geometry key so
+ * 86-pass frames stay pipelined without overflowing the pool. Total
+ * device cache memory remains bounded by PVR_VOLCANIC_RT_CACHE_MAX.
+ */
+#define PVR_VOLCANIC_RT_OVERFLOW_MAX_PER_KEY 47U
 
 static inline bool
 pvr_volcanic_queue_seq_is_unfenced(struct pvr_device *device,
@@ -3262,6 +3269,86 @@ pvr_volcanic_rt_find_victim_locked(struct pvr_device *device,
    return UINT32_MAX;
 }
 
+/* When primary and all matching overflow datasets are busy, wait on the
+ * dataset whose next round-robin slot has the lowest inflight_seq (on the
+ * same owner queue) rather than blindly blocking on a recently-kicked
+ * primary slot. Takes a borrowed ref when returning an overflow dataset.
+ */
+static struct pvr_rt_dataset *
+pvr_volcanic_rt_select_wait_victim(struct pvr_device *device,
+                                   struct pvr_rt_dataset *primary_rt,
+                                   bool *borrowed_ref_out)
+{
+   struct pvr_volcanic_rt_cache_entry *cache =
+      device->volcanic_rt_cache.entries;
+   const uint32_t width = primary_rt->width;
+   const uint32_t height = primary_rt->height;
+   const uint32_t samples = primary_rt->samples;
+   const uint32_t layers = primary_rt->layers;
+   struct pvr_rt_dataset *best_rt = primary_rt;
+   uint32_t best_owner_idx = UINT32_MAX;
+   uint64_t best_seq = UINT64_MAX;
+   bool best_found = false;
+
+   *borrowed_ref_out = false;
+
+   simple_mtx_lock(&device->volcanic_rt_cache.mtx);
+
+   mtx_lock(&primary_rt->volcanic_slot_mtx);
+   const uint32_t prim_idx = primary_rt->rt_data_idx;
+   if (!primary_rt->rt_datas[prim_idx].slot_busy &&
+       primary_rt->rt_datas[prim_idx].inflight_sync_fd < 0) {
+      best_owner_idx = primary_rt->rt_datas[prim_idx].inflight_queue_idx;
+      best_seq = primary_rt->rt_datas[prim_idx].inflight_seq;
+      best_found = true;
+   }
+   mtx_unlock(&primary_rt->volcanic_slot_mtx);
+
+   if (!(best_found && best_seq == 0ULL)) {
+      for (uint32_t i = 0U; i < device->volcanic_rt_cache.count; i++) {
+         struct pvr_rt_dataset *rt = cache[i].rt_dataset;
+         if (cache[i].width != width || cache[i].height != height ||
+             cache[i].samples != samples || cache[i].layers != layers ||
+             rt == primary_rt) {
+            continue;
+         }
+
+         mtx_lock(&rt->volcanic_slot_mtx);
+         const uint32_t idx = rt->rt_data_idx;
+         const bool busy = rt->rt_datas[idx].slot_busy;
+         const int fd = rt->rt_datas[idx].inflight_sync_fd;
+         const uint32_t owner_idx = rt->rt_datas[idx].inflight_queue_idx;
+         const uint64_t owner_seq = rt->rt_datas[idx].inflight_seq;
+         mtx_unlock(&rt->volcanic_slot_mtx);
+
+         if (busy || fd >= 0)
+            continue;
+         if (owner_seq == 0ULL) {
+            best_rt = rt;
+            best_owner_idx = owner_idx;
+            best_seq = 0ULL;
+            best_found = true;
+            break;
+         }
+         if (!best_found ||
+             (owner_idx == best_owner_idx && owner_seq < best_seq)) {
+            best_rt = rt;
+            best_owner_idx = owner_idx;
+            best_seq = owner_seq;
+            best_found = true;
+         }
+      }
+   }
+
+   if (best_rt != primary_rt) {
+      p_atomic_inc(&best_rt->ref_count);
+      *borrowed_ref_out = true;
+   }
+   simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
+
+   return best_rt;
+}
+
 static VkResult
 pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
                                       struct pvr_rt_dataset *primary_rt,
@@ -3528,8 +3615,21 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
       }
    }
 
-   /* All primary and overflow slots are busy: wait on the oldest primary slot. */
-   return pvr_volcanic_rt_slot_acquire(queue, primary_rt, slot_idx_out);
+   /* All primary and overflow slots are busy: wait on the dataset whose next
+    * slot has the lowest inflight_seq on its owner queue.
+    */
+   bool victim_borrowed = false;
+   struct pvr_rt_dataset *victim_rt =
+      pvr_volcanic_rt_select_wait_victim(device, primary_rt, &victim_borrowed);
+   res = pvr_volcanic_rt_slot_acquire(queue, victim_rt, slot_idx_out);
+   if (res == VK_SUCCESS) {
+      *active_rt_out = victim_rt;
+      *borrowed_ref_out = victim_borrowed;
+      return VK_SUCCESS;
+   }
+   if (victim_borrowed)
+      pvr_volcanic_render_target_dataset_destroy(victim_rt);
+   return res;
 }
 
 static void
