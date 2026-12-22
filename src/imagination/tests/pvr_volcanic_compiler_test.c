@@ -9898,6 +9898,120 @@ static void test_volcanic_stale_const_shift(pco_ctx *csf4_ctx)
    }
 }
 
+/* A sample stays pending on D0 after it is issued. Shared-memory operations
+ * must drain it before they overwrite its coordinates or use its result.
+ */
+static void test_volcanic_smp_local_mem(pco_ctx *csf4_ctx, pco_ctx *csf5_ctx)
+{
+   enum {
+      OP_LD_COORDS,
+      OP_LD_OVER_RESULT,
+      OP_LD_RESULT_ADDR,
+      OP_ST_RESULT,
+      OP_ST_RESULT_ADDR,
+      OP_ATOMIC_COORDS,
+      OP_WGID_COORDS,
+      OP_LD_INDEPENDENT,
+      OP_ST_INDEPENDENT,
+      OP_COUNT,
+   };
+   const char *saved = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved_copy = saved ? strdup(saved) : NULL;
+   test_check(!saved || saved_copy, "strdup wf");
+
+   static const char *const wf_modes[] = { "tail", "multi7", "legacy" };
+   for (unsigned i = 0; i < ARRAY_SIZE(wf_modes) * OP_COUNT; ++i) {
+      const unsigned op = i % OP_COUNT;
+      test_check(setenv("PVR_VOLCANIC_WF_MODE", wf_modes[i / OP_COUNT], 1) == 0, "setenv wf");
+
+      /* ISA_AP is CSF4 only and the WorkGroupID spill load is CSF5 only. */
+      pco_ctx *ctx = op == OP_WGID_COORDS ? csf5_ctx : csf4_ctx;
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_local_mem");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r[16];
+      for (unsigned j = 0; j < ARRAY_SIZE(r); ++j)
+         r[j] = pco_ref_hwreg(j, PCO_REG_CLASS_TEMP);
+
+      pco_ref drc = pco_ref_drc(PCO_DRC_0);
+      pco_smp(&b, pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 4), drc,
+              pco_ref_hwreg_vec(40, PCO_REG_CLASS_SHARED, 4),
+              pco_ref_hwreg_vec(9, PCO_REG_CLASS_TEMP, 3),
+              pco_ref_hwreg_vec(44, PCO_REG_CLASS_SHARED, 4),
+              pco_ref_null(), pco_ref_imm8(4), .dim = PCO_DIM_2D,
+              .nncoords = true, .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+      switch (op) {
+      case OP_LD_COORDS:
+         pco_ld_local(&b, r[10], r[5], pco_ref_imm8(32));
+         break;
+      case OP_LD_OVER_RESULT:
+         pco_ld_local(&b, r[3], r[5], pco_ref_imm8(32));
+         break;
+      case OP_LD_RESULT_ADDR:
+         pco_ld_local(&b, r[6], r[1], pco_ref_imm8(32));
+         break;
+      case OP_ST_RESULT:
+         pco_st_local(&b, r[2], r[5], pco_ref_imm8(32));
+         break;
+      case OP_ST_RESULT_ADDR:
+         pco_st_local(&b, r[6], r[2], pco_ref_imm8(32));
+         break;
+      case OP_ATOMIC_COORDS:
+         pco_atomic_local(&b, r[11], pco_ref_imm16(4), r[5], r[6],
+                          .atom_op = PCO_ATOM_OP_ADD);
+         break;
+      case OP_WGID_COORDS:
+         pco_ld_wgid(&b, pco_ref_hwreg_vec(9, PCO_REG_CLASS_TEMP, 3),
+                     pco_ref_hwreg_vec(0, PCO_REG_CLASS_COEFF, 3));
+         break;
+      case OP_LD_INDEPENDENT:
+         pco_ld_local(&b, r[6], r[5], pco_ref_imm8(32));
+         break;
+      case OP_ST_INDEPENDENT:
+         /* Reading the coordinates again is not a hazard. */
+         pco_st_local(&b, r[9], r[5], pco_ref_imm8(32));
+         break;
+      }
+
+      pco_end(shader);
+      pco_encode_ir(ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "smp_local_mem encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      bool sampled = false, drained = false, found = false;
+      for (unsigned off = 0, len; off < count && !found; off += len) {
+         len = pco_volcanic_packet_len(words + off, count - off);
+         test_check(len && len <= count - off, "smp_local_mem packet len valid");
+         const enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+         struct pco_volcanic_ctrl ctrl;
+         struct pco_volcanic_mov mov;
+         if (fam == PCO_VOLCANIC_FAM_SMP)
+            sampled = true;
+         else if (!sampled)
+            continue;
+         else if (fam == PCO_VOLCANIC_FAM_CTRL &&
+                  pco_volcanic_decode_ctrl(words + off, len, &ctrl, NULL))
+            drained |= ctrl.op == PCO_VOLCANIC_CTRL_NOP && (ctrl.fence_set & 1U);
+         else if (fam == PCO_VOLCANIC_FAM_MOV &&
+                  pco_volcanic_decode_mov(words + off, len, &mov, NULL))
+            found = mov.cs_mem_en;
+         else
+            found = fam == PCO_VOLCANIC_FAM_AP || fam == PCO_VOLCANIC_FAM_INT;
+      }
+      test_check(found, "smp_local_mem emits the shared-memory operation");
+      test_check(drained == (op < OP_LD_INDEPENDENT),
+                 "pending sample drained iff its registers are reused");
+      ralloc_free(shader->nir);
+   }
+
+   if (saved_copy)
+      test_check(setenv("PVR_VOLCANIC_WF_MODE", saved_copy, 1) == 0, "restore wf");
+   else
+      test_check(unsetenv("PVR_VOLCANIC_WF_MODE") == 0, "unset wf");
+   free(saved_copy);
+}
+
 static nir_deref_instr *build_global_uint_deref(nir_builder *b, nir_def *addr)
 {
    nir_deref_instr *deref =
@@ -10096,6 +10210,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    test_volcanic_cxtp_ap_lm_atomics(csf4_ctx, volcanic_ctx);
    test_volcanic_cxtp_ap_atomic_wf_tracking(csf4_ctx);
    test_volcanic_stale_const_shift(csf4_ctx);
+   test_volcanic_smp_local_mem(csf4_ctx, volcanic_ctx);
    test_volcanic_device_barriers(csf4_ctx);
    test_volcanic_device_barriers(volcanic_ctx);
    test_volcanic_loop_components(csf4_ctx);
