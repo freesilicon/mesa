@@ -268,6 +268,7 @@ struct pvr_device {
          uint32_t accum_fmt;
          uint32_t accum_bytes;
          bool raw;
+         uint32_t samples;
          struct pvr_suballoc_bo *bo;
          pvr_dev_addr_t dev_addr;
          uint32_t usc_dwords;

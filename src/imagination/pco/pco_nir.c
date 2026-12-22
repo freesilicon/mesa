@@ -3438,9 +3438,13 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        !nir->info.shared_size)
       NIR_PASS(_, nir, nir_opt_barrier_modes);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
-   NIR_PASS(_, nir, pco_nir_lower_barriers, data, max_instances, is_volcanic);
 
+   /* Turn availability/visibility semantics into ACCESS_COHERENT before
+    * pco_nir_lower_barriers removes the barriers that carry them.
+    */
    NIR_PASS(_, nir, nir_lower_memory_model);
+
+   NIR_PASS(_, nir, pco_nir_lower_barriers, data, max_instances, is_volcanic);
 
    NIR_PASS(_, nir, nir_opt_licm, NULL);
 

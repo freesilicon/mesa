@@ -1935,6 +1935,19 @@ static void pvr_volcanic_clear_geom_wait_sync(struct pvr_device *device,
    }
 }
 
+static void pvr_volcanic_prof_track_kick(struct pvr_device *device,
+                                         struct pvr_kick_prof *prof,
+                                         const struct pvr_kick_info *info,
+                                         struct vk_sync *sync)
+{
+   int fd = -1;
+   const VkResult result = vk_sync_export_sync_file(&device->vk, sync, &fd);
+   /* Waits that have already completed cannot delay a later kick. */
+   if (info->kind == PVR_KICK_WAIT && result == VK_SUCCESS && fd < 0)
+      return;
+   pvr_kick_prof_track(prof, info, result == VK_SUCCESS ? fd : -1);
+}
+
 static VkResult pvr_volcanic_submit_compute_on_ctx(
    struct pvr_device *device,
    struct pvr_queue *queue_opt,
@@ -2074,6 +2087,8 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
                        __ATOMIC_RELEASE);
    }
 
+   struct pvr_kick_prof *prof = queue_opt ? queue_opt->kick_prof : NULL;
+   const uint64_t kick_ns = prof ? (uint64_t)os_time_get_nano() : 0ULL;
    result = device->ws->ops->compute_submit(compute_ctx->ws_ctx,
                                             &submit_info,
                                             dev_info,
@@ -2090,6 +2105,26 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
       }
       pvr_volcanic_queue_release_sync(device, queue_opt, signal_sync);
       return result;
+   }
+
+   if (unlikely(prof)) {
+      const struct pvr_kick_info info = {
+         .submit_ns = kick_ns,
+         .job_num = submit_info.job_num,
+         .dispatches = sub_cmd->dispatch_count,
+         .kind = sub_cmd->is_gs_pre_compute ? PVR_KICK_COMP_PRE
+                                            : PVR_KICK_COMP_MAIN,
+         /* An overlapping pre-pass does not wait for the prior fragments. */
+         .deps = wait_sync == queue_opt->volcanic_wait_sync
+                    ? PVR_KICK_DEP_ALL
+                    : PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(COMP),
+         .flags =
+            (sub_cmd->geom_wait_frag ? PVR_KICK_FLAG_GEOM_WAIT_FRAG : 0U) |
+            (sub_cmd->uses_barrier ? PVR_KICK_FLAG_BARRIER : 0U) |
+            (sub_cmd->has_mem_write ? PVR_KICK_FLAG_MEM_WRITE : 0U) |
+            (sub_cmd->writes_external_bo ? PVR_KICK_FLAG_EXTERNAL : 0U),
+      };
+      pvr_volcanic_prof_track_kick(device, prof, &info, signal_sync);
    }
 
    if (shmem_slot) {
@@ -3909,7 +3944,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       request_geom_sync ||
       !device->volcanic.elide_unused_geom_sync ||
       device->pdevice->ws->syncobj_type.import_opaque_fd != NULL;
-   if (need_geom_sync) {
+   /* Profiling needs a fence for each kick, including those otherwise elided. */
+   struct pvr_kick_prof *prof = queue->kick_prof;
+   if (need_geom_sync || prof) {
       result = pvr_volcanic_queue_alloc_sync_opts(device,
                                                   queue,
                                                   reset_pooled_sync,
@@ -3937,6 +3974,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    const uint64_t wait_sync_seq =
       __atomic_load_n(&queue->volcanic_wait_sync_seq, __ATOMIC_ACQUIRE);
    const bool need_frag_sync =
+      prof ||
       !allow_elide_frag_signal ||
       request_geom_sync ||
       !pvr_volcanic_rt_other_slot_covered(rt_dataset, rt_idx, wait_sync_seq);
@@ -4119,6 +4157,26 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          has_s ? sub_cmd->zls_ds_addr : PVR_DEV_ADDR_INVALID;
       pr_frag_info.zls_stride = has_z ? sub_cmd->zls_array_pitch : 0U;
       pr_frag_info.sls_stride = has_s ? sub_cmd->zls_array_pitch : 0U;
+      /* A multisampled kick which resumes after a partial render reads the
+       * spilled depth and stencil through its own ZLS state, even if the pass
+       * itself neither loads nor stores them. Describe the spill, but leave
+       * the traffic disabled for passes which don't overflow.
+       */
+      if (sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT) {
+         frag_info = pr_frag_info;
+         frag_info.isp_zlsctl = sub_cmd->isp_zlsctl;
+         if (!sub_cmd->isp_zlsctl) {
+            uint32_t ctl = (uint32_t)sub_cmd->pr_isp_zlsctl;
+            struct VOLCANIC_CR_ISP_ZLSCTL idle =
+               pvr_csb_unpack(&ctl, CR_ISP_ZLSCTL);
+            idle.zloaden = idle.zstoreen = false;
+            idle.sloaden = idle.sstoreen = false;
+            pvr_csb_pack (&ctl, CR_ISP_ZLSCTL, packed) {
+               packed = idle;
+            }
+            frag_info.isp_zlsctl = ctl;
+         }
+      }
       pr_frag_ptr = &pr_frag_info;
    }
 
@@ -4275,6 +4333,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       fprintf(stderr, "\n");
    }
 
+   const uint64_t kick_ns = prof ? (uint64_t)os_time_get_nano() : 0ULL;
    result = device->ws->ops->render_submit(render_ctx->ws_ctx,
                                            &submit_info,
                                            dev_info,
@@ -4291,6 +4350,35 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
    if (kicked_out)
       *kicked_out = true;
+
+   if (unlikely(prof)) {
+      struct pvr_kick_info info = {
+         .submit_ns = kick_ns,
+         .job_num = submit_info.job_num,
+         .draws = sub_cmd->draw_count,
+         .width = sub_cmd->fb_width,
+         .height = sub_cmd->fb_height,
+         .samples = sub_cmd->samples,
+         .kind = PVR_KICK_GEOM,
+         /* volcanic_geom_wait_sync is the prior geometry or compute kick. */
+         .deps = wait_frag_in_geom ? PVR_KICK_DEP_ALL
+                                   : PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(COMP),
+         .flags =
+            (sub_cmd->geom_wait_frag ? PVR_KICK_FLAG_GEOM_WAIT_FRAG : 0U) |
+            (sub_cmd->uses_barrier ? PVR_KICK_FLAG_BARRIER : 0U) |
+            (sub_cmd->color_load_mask || sub_cmd->depth_load ||
+                   sub_cmd->stencil_load
+                ? PVR_KICK_FLAG_LOAD
+                : 0U) |
+            (sub_cmd->has_mem_write ? PVR_KICK_FLAG_MEM_WRITE : 0U) |
+            (sub_cmd->writes_external_bo ? PVR_KICK_FLAG_EXTERNAL : 0U),
+      };
+      pvr_volcanic_prof_track_kick(device, prof, &info, signal_sync_geom);
+      info.kind = has_draws ? PVR_KICK_FRAG_DRAW : PVR_KICK_FRAG_CLEAR;
+      info.deps = elide_in_frag_wait ? PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(FRAG)
+                                     : PVR_KICK_DEP_ALL;
+      pvr_volcanic_prof_track_kick(device, prof, &info, signal_sync_frag);
+   }
 
    const uint32_t queue_idx = queue->vk.index_in_family;
    const uint64_t next_seq =
@@ -4346,8 +4434,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    const bool prev_wait_is_frag_only = queue->volcanic_wait_sync_is_frag_only;
    pvr_volcanic_clear_geom_wait_sync(device, queue);
    if (signal_sync_geom) {
-      if (exp_res == VK_SUCCESS && ext_wait_res == VK_SUCCESS &&
-          !sub_cmd->has_xfb_writes) {
+      if (need_geom_sync && exp_res == VK_SUCCESS &&
+          ext_wait_res == VK_SUCCESS && !sub_cmd->has_xfb_writes) {
          queue->volcanic_geom_wait_sync = signal_sync_geom;
       } else {
          pvr_volcanic_queue_release_sync(device, queue, signal_sync_geom);
@@ -6120,6 +6208,10 @@ pvr_volcanic_wait_sync_fd_blocking(struct pvr_device *device, int fd)
 {
    if (fd < 0)
       return VK_SUCCESS;
+   /* Only used to resolve speculative indirect tessellation draws. */
+   PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
+   struct pvr_diag_op_token diag_tok =
+      PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
    struct pollfd pfd = {
       .fd = fd,
       .events = POLLIN,
@@ -6128,6 +6220,7 @@ pvr_volcanic_wait_sync_fd_blocking(struct pvr_device *device, int fd)
    do {
       ret = poll(&pfd, 1, -1);
    } while (ret < 0 && errno == EINTR);
+   PVR_DIAG_OP_END(diag_tok);
    if (ret <= 0 || (pfd.revents & (POLLERR | POLLNVAL)) ||
        pvr_sync_fd_check_status(fd) < 0) {
       pvr_volcanic_mark_unquiesced_loss(device);
@@ -6439,6 +6532,9 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    bool submit_mtx_locked = false;
    struct pvr_diag_op_token diag_tok = PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_SUBMIT);
 
+   if (unlikely(queue->kick_prof))
+      pvr_kick_prof_begin_submit(queue->kick_prof);
+
    if (device->queue_count > 1U) {
       for (uint32_t qi = 0U; qi < device->queue_count; qi++) {
          if (&device->queues[qi] == queue)
@@ -6479,6 +6575,13 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                    result,
                    submit->wait_count);
          goto out;
+      }
+      if (unlikely(queue->kick_prof) && queue->volcanic_wait_sync) {
+         const struct pvr_kick_info wait_info = { .kind = PVR_KICK_WAIT };
+         pvr_volcanic_prof_track_kick(device,
+                                      queue->kick_prof,
+                                      &wait_info,
+                                      queue->volcanic_wait_sync);
       }
       any_work_accepted = true;
    }
@@ -7048,6 +7151,7 @@ static VkResult pvr_volcanic_queue_init(
    queue->transfer_ctx = (struct pvr_transfer_ctx *)transfer_ctx;
    queue->compute_ctx = (struct pvr_compute_ctx *)compute_ctx;
    queue->gfx_ctx = (struct pvr_render_ctx *)gfx_ctx;
+   queue->kick_prof = pvr_kick_prof_create();
    queue->vk.driver_submit = pvr_volcanic_driver_queue_submit;
 
    return VK_SUCCESS;
@@ -7073,6 +7177,8 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
    __atomic_fetch_add(&pvr_volcanic_queue_lifecycle_gen, 1ULL, __ATOMIC_RELEASE);
    __atomic_fetch_add(&pvr_volcanic_retire_gen, 1ULL, __ATOMIC_RELEASE);
    (void)pvr_volcanic_queue_resolve_tess_guards(queue, true);
+   pvr_kick_prof_destroy(queue->kick_prof);
+   queue->kick_prof = NULL;
    pvr_volcanic_busy_ckpt_invalidate_owner(queue, UINT64_MAX);
    pvr_volcanic_retire_busy_invalidate(queue);
 
