@@ -1795,6 +1795,10 @@ bool pvr_volcanic_gpu_transfer_enabled(const struct pvr_device *device);
 VkResult pvr_volcanic_run_internal_compute(struct pvr_device *device,
                                            struct pvr_queue *queue_opt,
                                            struct pvr_volcanic_sub_cmd *sub_cmd);
+VkResult pvr_volcanic_run_internal_cmd_buffer(
+   struct pvr_device *device,
+   struct pvr_queue *queue,
+   struct pvr_volcanic_cmd_buffer *cmd_buffer);
 VkResult pvr_volcanic_gpu_copy_range(struct pvr_device *device,
                                      struct pvr_queue *queue_opt,
                                      uint64_t src_va,
