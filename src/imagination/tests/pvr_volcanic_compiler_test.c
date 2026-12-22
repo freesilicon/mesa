@@ -10058,8 +10058,9 @@ static nir_deref_instr *build_global_uint_deref(nir_builder *b, nir_def *addr)
 }
 
 /* Compile a shader and return its memory operations as a string: S/L/A = DMA
- * store/load/atomic, T = texture fetch, 3 = store drain, 2 = texel invalidate,
- * B = workgroup rendezvous. Frees the shader.
+ * store/load/atomic, T/t = texture fetch through/past the texture cache,
+ * 3 = store drain, 2 = texel invalidate, B = workgroup rendezvous. Frees the
+ * shader.
  */
 static void encode_barrier_sequence(pco_ctx *ctx, nir_shader *nir, char *seq,
                                     unsigned seq_size)
@@ -10099,6 +10100,7 @@ static void encode_barrier_sequence(pco_ctx *ctx, nir_shader *nir, char *seq,
       test_check(len && len <= size - off, "device barrier packet len valid");
       char op = 0;
       struct pco_volcanic_dma dma;
+      struct pco_volcanic_smp smp;
       struct pco_volcanic_ap ap;
       struct pco_volcanic_ctrl ctrl;
       switch (pco_volcanic_classify_w0(words[off])) {
@@ -10116,7 +10118,9 @@ static void encode_barrier_sequence(pco_ctx *ctx, nir_shader *nir, char *seq,
                        "device barrier waits for its own completion");
          break;
       case PCO_VOLCANIC_FAM_SMP:
-         op = 'T';
+         test_check(pco_volcanic_decode_smp(words + off, len, &smp, NULL),
+                    "device barrier SMP decodes");
+         op = smp.cache_bypass ? 't' : 'T';
          break;
       case PCO_VOLCANIC_FAM_AP:
          if (pco_volcanic_decode_ap(words + off, len, &ap, NULL) && ap.barrier_mode)
@@ -10212,15 +10216,15 @@ static void test_volcanic_device_barriers(pco_ctx *ctx)
    } cases[] = {
       { false, true, SCOPE_NONE, SCOPE_DEVICE, "S3A3LS" },
       { false, true, SCOPE_NONE, SCOPE_QUEUE_FAMILY, "S3A3LS" },
-      { true, true, SCOPE_NONE, SCOPE_DEVICE, "S32A32TS" },
+      { true, true, SCOPE_NONE, SCOPE_DEVICE, "S32A32tS" },
       /* Texels must be dropped after the other slots arrive. */
       { false, true, SCOPE_WORKGROUP, SCOPE_DEVICE, "S3BA3BLS" },
-      { true, true, SCOPE_WORKGROUP, SCOPE_DEVICE, "S3B2A3B2TS" },
+      { true, true, SCOPE_WORKGROUP, SCOPE_DEVICE, "S3B2A3B2tS" },
       /* Another workgroup may have cached the texels. */
-      { true, true, SCOPE_NONE, SCOPE_DEVICE, "A32TS", .reader = true },
+      { true, true, SCOPE_NONE, SCOPE_DEVICE, "A32tS", .reader = true },
       { false, true, SCOPE_NONE, SCOPE_DEVICE, "A3LS", .reader = true },
       { true, false, SCOPE_NONE, SCOPE_DEVICE, "ATS", .reader = true },
-      { true, true, SCOPE_NONE, SCOPE_WORKGROUP, "ATS", .reader = true },
+      { true, true, SCOPE_NONE, SCOPE_WORKGROUP, "AtS", .reader = true },
       /* Nothing to flush without coherent accesses, or for buffers without a
        * wider scope.
        */
@@ -10228,8 +10232,8 @@ static void test_volcanic_device_barriers(pco_ctx *ctx)
       { true, false, SCOPE_NONE, SCOPE_DEVICE, "SATS" },
       { false, true, SCOPE_NONE, SCOPE_WORKGROUP, "SALS" },
       /* Texels are cached even within a workgroup. */
-      { true, true, SCOPE_NONE, SCOPE_WORKGROUP, "S3232A3232TS" },
-      { true, true, SCOPE_WORKGROUP, SCOPE_WORKGROUP, "SBA3B232TS" },
+      { true, true, SCOPE_NONE, SCOPE_WORKGROUP, "S3232A3232tS" },
+      { true, true, SCOPE_WORKGROUP, SCOPE_WORKGROUP, "SBA3B232tS" },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -10240,6 +10244,85 @@ static void test_volcanic_device_barriers(pco_ctx *ctx)
          fprintf(stderr, "device barrier case %u: got %s, expected %s\n", i, seq, cases[i].seq);
       test_check(!strcmp(seq, cases[i].seq), "device barrier sequence");
    }
+}
+
+/* Image loads must bypass the texture cache if they are coherent or volatile, no
+ * matter whether the variable or, as with the Vulkan memory model, only the load
+ * says so. All others must stay cached.
+ */
+static void test_volcanic_image_load_cache_bypass(pco_ctx *ctx)
+{
+   static const struct {
+      enum gl_access_qualifier var, load;
+      const char *seq;
+   } cases[] = {
+      { 0, 0, "TS" },
+      { ACCESS_COHERENT, 0, "tS" },
+      { ACCESS_VOLATILE, 0, "tS" },
+      { 0, ACCESS_COHERENT, "tS" },
+      { 0, ACCESS_VOLATILE, "tS" },
+      { ACCESS_RESTRICT | ACCESS_NON_WRITEABLE, ACCESS_NON_TEMPORAL, "TS" },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "image_load_cache_bypass");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *img = nir_variable_create(
+         b.shader, nir_var_image,
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT), "img");
+      img->data.image.format = PIPE_FORMAT_R32_UINT;
+      img->data.access = cases[i].var;
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *texel =
+         nir_image_deref_load(&b, 4, 32, &nir_build_deref_var(&b, img)->def,
+                              nir_vec4(&b, lid, zero, zero, zero), zero, zero,
+                              .image_dim = GLSL_SAMPLER_DIM_2D,
+                              .format = PIPE_FORMAT_R32_UINT,
+                              .access = cases[i].load,
+                              .dest_type = nir_type_uint32);
+      nir_def *addr = nir_vec2(&b, nir_ishl_imm(&b, lid, 2), nir_imm_int(&b, 1));
+      nir_store_deref(&b, build_global_uint_deref(&b, addr), nir_channel(&b, texel, 0), 1);
+
+      char seq[32];
+      encode_barrier_sequence(ctx, b.shader, seq, sizeof(seq));
+      if (strcmp(seq, cases[i].seq))
+         fprintf(stderr, "image load case %u: got %s, expected %s\n", i, seq, cases[i].seq);
+      test_check(!strcmp(seq, cases[i].seq), "image load cache bypass");
+   }
+
+   /* The bypass must not disturb any other field of the packet. */
+   struct pco_volcanic_smp smp = {
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .sf = PCO_VOLCANIC_SF_1,
+      .dmn = 1U,
+      .lodm = 1U,
+      .chan = 3U,
+      .sb_mode = 3U,
+      .nncoords = true,
+      .img_base = { PCO_VOLCANIC_BANK_SH, 0U },
+      .smp_base = { PCO_VOLCANIC_BANK_SH, 8U },
+      .coord = { PCO_VOLCANIC_BANK_TEMP, 4U },
+      .dst = { PCO_VOLCANIC_BANK_TEMP, 8U },
+      .lod = { PCO_VOLCANIC_BANK_SH, 4U },
+   };
+   uint32_t cached[4] = { 0 }, bypass[4] = { 0 };
+   struct pco_volcanic_smp dec;
+   test_check(pco_volcanic_encode_smp(&smp, cached) == 3U, "cached SMP encodes");
+   smp.cache_bypass = true;
+   test_check(pco_volcanic_encode_smp(&smp, bypass) == 3U, "bypass SMP encodes");
+   test_check(cached[0] == bypass[0] && (cached[1] | BITFIELD_BIT(24)) == bypass[1] &&
+              cached[1] != bypass[1] && cached[2] == bypass[2],
+              "bypass SMP only sets W1[24]");
+   test_check(pco_volcanic_decode_smp(cached, 3U, &dec, NULL) && !dec.cache_bypass,
+              "cached SMP decodes");
+   test_check(pco_volcanic_decode_smp(bypass, 3U, &dec, NULL) && dec.cache_bypass,
+              "bypass SMP decodes");
 }
 
 /* groupMemoryBarrier() must flush coherent image stores for later loads, but only
@@ -10255,40 +10338,40 @@ static void test_volcanic_workgroup_image_barriers(pco_ctx *ctx)
    static const struct {
       const char *program, *seq;
    } cases[] = {
-      { "sbl", "S3B232TS" },
-      { "xbl", "AL3B232TS" },
-      { "sgagl", "S3232A3232TS" },
+      { "sbl", "S3B232tS" },
+      { "xbl", "AL3B232tS" },
+      { "sgagl", "S3232A3232tS" },
       /* The storing and the loading invocations use different barriers. */
-      { "a{sga|gl}", "AS3232A3232TS" },
-      { "a{gl|sga}", "A3232TS3232AS" },
+      { "a{sga|gl}", "AS3232A3232tS" },
+      { "a{gl|sga}", "A3232tS3232AS" },
       /* The first barrier comes before every image access of this invocation. */
-      { "aglsga", "A3232TS3232AS" },
+      { "aglsga", "A3232tS3232AS" },
       /* A barrier next to the accesses, but not between them. */
-      { "lbs", "TBSS" },
-      { "lgs", "TSS" },
+      { "lbs", "tBSS" },
+      { "lgs", "tSS" },
       /* Only the last rendezvous before the load has to flush. */
-      { "sbabl", "SBA3B232TS" },
-      { "sbadabl", "SBA32A3B232TS" },
+      { "sbabl", "SBA3B232tS" },
+      { "sbadabl", "SBA32A3B232tS" },
       /* ... unless a path to the load skips that rendezvous. */
-      { "sba{b|a}l", "S3B232A3B232ATS" },
+      { "sba{b|a}l", "S3B232A3B232AtS" },
       /* Both sides can be reached through the back edge of a loop. */
-      { "[sblb]", "S3B232TBAS" },
-      { "[lbsb]", "TBS3B232AS" },
-      { "[{s|a}b{a|l}]", "SA3B232ATAS" },
-      { "s[bl]", "S3B232TAS" },
+      { "[sblb]", "S3B232tBAS" },
+      { "[lbsb]", "tBS3B232AS" },
+      { "[{s|a}b{a|l}]", "SA3B232AtAS" },
+      { "s[bl]", "S3B232tAS" },
       /* Single-pass downsampler: every mip is followed by a barrier, but the
        * coherent one is stored after the last of them and loaded once.
        */
-      { "nbnbnbsdadlnbnbnbn", "SBSBSBS32A32TSBSBSBSS" },
-      { "obobobsdadlobobobo", "SBSBSBS32A32TSBSBSBSS" },
-      { "qbqbqbqdadrqbqbqbq", "SBSBSBS32A32TSBSBSBSS" },
+      { "nbnbnbsdadlnbnbnbn", "SBSBSBS32A32tSBSBSBSS" },
+      { "obobobsdadlobobobo", "SBSBSBS32A32tSBSBSBSS" },
+      { "qbqbqbqdadrqbqbqbq", "SBSBSBS32A32tSBSBSBSS" },
       /* Images that may be the same one. */
-      { "pbl", "S3B232TS" },
-      { "obl", "SBTS" },
+      { "pbl", "S3B232tS" },
+      { "obl", "SBtS" },
       /* Without the coherent load or store there is nothing to order. */
       { "sbsb", "SBSBS" },
-      { "nbl", "SBTS" },
-      { "lbl", "TBTS" },
+      { "nbl", "SBtS" },
+      { "lbl", "tBtS" },
    };
 
    bool ok = true;
@@ -10431,6 +10514,8 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    test_volcanic_smp_local_mem(csf4_ctx, volcanic_ctx);
    test_volcanic_device_barriers(csf4_ctx);
    test_volcanic_device_barriers(volcanic_ctx);
+   test_volcanic_image_load_cache_bypass(csf4_ctx);
+   test_volcanic_image_load_cache_bypass(volcanic_ctx);
    test_volcanic_workgroup_image_barriers(csf4_ctx);
    test_volcanic_workgroup_image_barriers(volcanic_ctx);
    test_volcanic_loop_components(csf4_ctx);

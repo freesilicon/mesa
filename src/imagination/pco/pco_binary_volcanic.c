@@ -1974,6 +1974,7 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
    vbit_set(w, 2, 28, in->sno ? 1U : 0U);
    vbit_set(w, 2, 1, in->array ? 1U : 0U);
    vbit_set(w, 2, 7, in->dref ? 1U : 0U);
+   vbit_set(w, 1, 24, in->cache_bypass ? 1U : 0U);
    vbits_put(w, smp_img_bits, 10, im);
    vbits_put(w, smp_smp_bits, 10, sm);
    vbits_put(w, smp_dst_bits, 8, ds);
@@ -2021,6 +2022,7 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
    out->sno = vbit_get(w, 2, 28) != 0;
    out->array = vbit_get(w, 2, 1) != 0;
    out->dref = vbit_get(w, 2, 7) != 0;
+   out->cache_bypass = vbit_get(w, 1, 24) != 0;
    out->lod_mode = (uint8_t)((w[0] >> 24) & 3U);
    out->lod_high = vbit_get(w, 0, 24) != 0;
 
@@ -11397,8 +11399,6 @@ imadd64_unfolded:
          return false;
       }
 
-      (void)pco_instr_get_mcu_cache_mode_ld(instr);
-
       const enum pco_lod_mode pco_lod = pco_instr_get_lod_mode(instr);
       const bool int_coords = pco_instr_get_integer(instr);
       const bool nncoords = pco_instr_get_nncoords(instr);
@@ -11559,6 +11559,8 @@ imadd64_unfolded:
          .dref = pco_instr_get_dref(instr),
          .soo = pco_instr_get_soo(instr),
          .sno = pco_instr_get_sno(instr),
+         .cache_bypass = pco_instr_get_mcu_cache_mode_ld(instr) ==
+                         PCO_MCU_CACHE_MODE_LD_BYPASS,
          .img_base = img,
          .smp_base = smpb,
          .coord = coord,

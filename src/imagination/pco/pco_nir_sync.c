@@ -563,9 +563,9 @@ static bool widen_image_barrier(nir_builder *b,
    if (widen) {
       nir_intrinsic_set_memory_scope(intr, SCOPE_QUEUE_FAMILY);
 
-      /* The load often follows at once, and may then still hit an old texel
-       * after a single invalidate. A second one makes that far less likely, but
-       * is not a guarantee. Only loads that bypass the texture cache would be.
+      /* A load that follows at once may still hit an old texel after a single
+       * invalidate, and rarely even after two. Coherent loads don't depend on
+       * this, as they bypass the texture cache.
        */
       b->cursor = nir_after_instr(&intr->instr);
       invalidate_images(b);
