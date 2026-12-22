@@ -742,7 +742,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
                     PVR_WINSYS_VOLCANIC_CDM_CSWITCH_UPPER_OFFSET
                : 0ULL,
          .snapshot_buffer_addr = cdm_context_state_base,
-         .shared_bytes = submit_info->volcanic_shared_bytes,
+         .shared_dwords = submit_info->volcanic_shared_dwords,
          .prevent_all_overlap = submit_info->flags.prevent_all_overlap,
       };
 

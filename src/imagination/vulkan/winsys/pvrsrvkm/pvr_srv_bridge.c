@@ -238,7 +238,6 @@ VkResult pvr_srv_connection_create(int fd,
       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
    };
 
-   bool ddk26_release = false;
    int result;
 
    result = pvr_srv_bridge_call(fd,
@@ -249,14 +248,8 @@ VkResult pvr_srv_connection_create(int fd,
                                 &ret,
                                 sizeof(ret));
    if (!result && ret.error == PVR_SRV_ERROR_BUILD_OPTIONS_MISMATCH &&
-       abi->is_ddk25_plus && abi->ddk_major >= 26U &&
-       (cmd.build_options & PVR_SRV_DDK25_BUILD_OPTION_BIT3)) {
-      /* Release DDK 26.1+ kernels (e.g. Android 17 6.12.81+) omit
-       * build_options bit 3 while sharing the same DDK version/build. They
-       * also use a different compute command layout, so don't assume anything
-       * about a DDK 25.3 kernel which rejects the documented options.
-       */
-      cmd.build_options &= ~PVR_SRV_DDK25_BUILD_OPTION_BIT3;
+       abi->fallback_build_options) {
+      cmd.build_options = abi->fallback_build_options;
       ret.error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
       result = pvr_srv_bridge_call(fd,
                                    PVR_SRV_BRIDGE_SRVCORE,
@@ -265,8 +258,6 @@ VkResult pvr_srv_connection_create(int fd,
                                    sizeof(cmd),
                                    &ret,
                                    sizeof(ret));
-      if (!result && ret.error == PVR_SRV_OK)
-         ddk26_release = true;
    }
    if (result || ret.error != PVR_SRV_OK) {
       return vk_bridge_err(VK_ERROR_INITIALIZATION_FAILED,
@@ -275,8 +266,15 @@ VkResult pvr_srv_connection_create(int fd,
    }
 
    *bvnc_out = ret.bvnc;
-   if (ddk26_release_out)
-      *ddk26_release_out = ddk26_release;
+   if (ddk26_release_out) {
+      /* Release DDK 26.1 kernels (e.g. Android 17 6.12.81+) use a different
+       * compute command layout than other builds of the same version. The
+       * options which were accepted are the only way to tell them apart.
+       */
+      *ddk26_release_out =
+         abi->ddk_major == PVR_SRV_DDK26_VERSION_MAJ &&
+         cmd.build_options == PVR_SRV_DDK26_BUILD_OPTIONS_RELEASE;
+   }
 
    return VK_SUCCESS;
 }
