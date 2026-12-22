@@ -637,6 +637,22 @@ static void lower_for_interp(pco_ctx *ctx, nir_shader *nir,
  * multiply.
  */
 
+struct muladd_types {
+   const char *name;
+   enum glsl_base_type type; /* Of A and B. */
+   enum glsl_base_type acc; /* Of C and the result. */
+};
+
+/* The driver doesn't advertise FP16 accumulators, but llama.cpp's flash
+ * attention uses them all the same.
+ */
+static const struct muladd_types muladd_types[] = {
+   { "f16", GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT },
+   { "f16 acc16", GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16 },
+   { "s8", GLSL_TYPE_INT8, GLSL_TYPE_INT },
+   { "u8", GLSL_TYPE_UINT8, GLSL_TYPE_UINT },
+};
+
 struct muladd {
    enum glsl_base_type type;
    struct mat a, b, c, r; /* A and B are the first of MAX_MULTIPLIES each. */
@@ -670,12 +686,11 @@ static uint32_t rand_u32(void)
    return state >> 32;
 }
 
-static struct muladd make_muladd(enum glsl_base_type type, unsigned m,
+static struct muladd make_muladd(const struct muladd_types *types, unsigned m,
                                  unsigned k, unsigned col_major_mask)
 {
-   const enum glsl_base_type acc = type == GLSL_TYPE_FLOAT16 ? GLSL_TYPE_FLOAT
-                                   : type == GLSL_TYPE_INT8  ? GLSL_TYPE_INT
-                                                             : GLSL_TYPE_UINT;
+   const enum glsl_base_type type = types->type;
+   const enum glsl_base_type acc = types->acc;
    const struct muladd mm = {
       .type = type,
       .a = make_mat(type, GLSL_CMAT_USE_A, m, k, col_major_mask & 1, 0x20000),
@@ -776,8 +791,11 @@ static uint32_t ref_muladd(const struct interp_mem *mem, const struct muladd *mm
                            unsigned sg, unsigned row, unsigned col,
                            unsigned count)
 {
+   const bool acc_f16 = mm->c.type == GLSL_TYPE_FLOAT16;
    uint32_t acc = mat_get(mem, &mm->c, sg, row, col);
    for (unsigned i = 0; i < count; ++i) {
+      if (acc_f16)
+         acc = fui(_mesa_half_to_float(acc));
       const struct mat mat_a = mat_at(mm->a, i);
       const struct mat mat_b = mat_at(mm->b, i);
       for (unsigned k = 0; k < mat_a.cols; ++k) {
@@ -791,6 +809,9 @@ static uint32_t ref_muladd(const struct interp_mem *mem, const struct muladd *mm
             acc += a * b;
          }
       }
+      /* Every multiply rounds its result, but not the sums leading to it. */
+      if (acc_f16)
+         acc = _mesa_float_to_half(uif(acc));
    }
    return acc;
 }
@@ -822,9 +843,12 @@ static void fill_muladd(struct interp_mem *mem, const struct muladd *mm,
       for (unsigned r = 0; r < mm->c.rows; ++r) {
          for (unsigned c = 0; c < mm->c.cols; ++c) {
             /* Integer accumulators wrap. */
-            const uint32_t v = mm->type == GLSL_TYPE_FLOAT16
-                                  ? fui((int)(rand_u32() % 1024) - 512)
-                                  : rand_u32();
+            uint32_t v = rand_u32();
+            if (mm->type == GLSL_TYPE_FLOAT16) {
+               const float f = (int)(v % 1024) - 512;
+               v = mm->c.type == GLSL_TYPE_FLOAT16 ? _mesa_float_to_half(f)
+                                                   : fui(f);
+            }
             mat_set(mem, &mm->c, sg, r, c, v);
          }
       }
@@ -884,12 +908,6 @@ static void run_muladd(pco_ctx *ctx, const struct muladd *mm, unsigned wg_size,
    free(mem);
 }
 
-static const enum glsl_base_type operand_types[] = {
-   GLSL_TYPE_FLOAT16,
-   GLSL_TYPE_INT8,
-   GLSL_TYPE_UINT8,
-};
-
 static const char *type_name(enum glsl_base_type type)
 {
    return type == GLSL_TYPE_FLOAT16 ? "f16"
@@ -898,20 +916,26 @@ static const char *type_name(enum glsl_base_type type)
 }
 
 static void test_muladd_config(pco_ctx *dxt, pco_ctx *cxtp,
-                               enum glsl_base_type type, unsigned m, unsigned k)
+                               const struct muladd_types *types, unsigned m,
+                               unsigned k)
 {
    /* Every combination of row- and column-major operands. */
    for (unsigned layouts = 0; layouts < 16; ++layouts) {
-      const struct muladd mm = make_muladd(type, m, k, layouts);
-      set_test_name("muladd %s %ux16x%u layouts 0x%x", type_name(type), m, k,
+      const struct muladd mm = make_muladd(types, m, k, layouts);
+      set_test_name("muladd %s %ux16x%u layouts 0x%x", types->name, m, k,
                     layouts);
       run_muladd(dxt, &mm, 128, 128, 1, CHAIN_STRAIGHT, false);
+      /* The driver splits subword stores into atomics, which the interpreter
+       * doesn't implement.
+       */
+      if (mm.r.type == GLSL_TYPE_FLOAT16 && mm.r.col_major)
+         continue;
       run_muladd(dxt, &mm, 128, 128, 1, CHAIN_STRAIGHT, true);
       run_muladd(cxtp, &mm, 128, 128, 1, CHAIN_STRAIGHT, true);
    }
 
-   struct muladd mm = make_muladd(type, m, k, 0);
-   set_test_name("muladd %s %ux16x%u", type_name(type), m, k);
+   struct muladd mm = make_muladd(types, m, k, 0);
+   set_test_name("muladd %s %ux16x%u", types->name, m, k);
    /* Several subgroups per workgroup must not share a staging area. */
    run_muladd(dxt, &mm, 256, 128, 1, CHAIN_STRAIGHT, false);
    run_muladd(dxt, &mm, 256, 128, 1, CHAIN_STRAIGHT, true);
@@ -923,7 +947,7 @@ static void test_muladd_config(pco_ctx *dxt, pco_ctx *cxtp,
 
    /* The next multiply reuses the staging area for other operands. */
    for (enum chain chain = 0; chain < NUM_CHAINS; ++chain) {
-      set_test_name("muladd %s %ux16x%u %s", type_name(type), m, k,
+      set_test_name("muladd %s %ux16x%u %s", types->name, m, k,
                     chain == CHAIN_LOOP ? "loop" : "chain");
       run_muladd(dxt, &mm, 128, 128, MAX_MULTIPLIES, chain, false);
       run_muladd(dxt, &mm, 128, 128, MAX_MULTIPLIES, chain, true);
@@ -932,7 +956,7 @@ static void test_muladd_config(pco_ctx *dxt, pco_ctx *cxtp,
    }
 
    /* The stride is in units of the pointed-to type. */
-   set_test_name("muladd %s %ux16x%u uvec4 pointers", type_name(type), m, k);
+   set_test_name("muladd %s %ux16x%u uvec4 pointers", types->name, m, k);
    mm.a.pointee = glsl_uvec4_type();
    mm.b.pointee = glsl_uvec4_type();
    mm.c.pointee = glsl_uint_type();
@@ -942,10 +966,10 @@ static void test_muladd_config(pco_ctx *dxt, pco_ctx *cxtp,
 
 static void test_muladd(pco_ctx *dxt, pco_ctx *cxtp)
 {
-   for (unsigned t = 0; t < ARRAY_SIZE(operand_types); ++t) {
+   for (unsigned t = 0; t < ARRAY_SIZE(muladd_types); ++t) {
       for (unsigned m = 16; m <= 64; m *= 4) {
          for (unsigned k = 16; k <= 32; k *= 2)
-            test_muladd_config(dxt, cxtp, operand_types[t], m, k);
+            test_muladd_config(dxt, cxtp, &muladd_types[t], m, k);
       }
    }
    printf("  A * B + C matches the reference\n");
@@ -1298,16 +1322,20 @@ static const struct {
 };
 
 static void test_code_config(pco_ctx *ctx, const char *core,
-                             enum glsl_base_type type, unsigned m, unsigned k)
+                             const struct muladd_types *types, unsigned m,
+                             unsigned k)
 {
-   set_test_name("code %-4s %s %ux16x%u", core, type_name(type), m, k);
+   const enum glsl_base_type type = types->type;
+   set_test_name("code %-4s %s %ux16x%u", core, types->name, m, k);
    /* Everything contiguous in memory: A and C by row, B by column. */
-   const struct muladd mm = make_muladd(type, m, k, 0x2);
+   const struct muladd mm = make_muladd(types, m, k, 0x2);
    /* The bias of signed operands only pays off with DOT8, so compare them with
     * unsigned scalar code, too.
     */
-   const struct muladd ref = make_muladd(
-      type == GLSL_TYPE_INT8 ? GLSL_TYPE_UINT8 : type, m, k, 0x2);
+   static const struct muladd_types u8 = { "u8", GLSL_TYPE_UINT8,
+                                           GLSL_TYPE_UINT };
+   const struct muladd ref =
+      make_muladd(type == GLSL_TYPE_INT8 ? &u8 : types, m, k, 0x2);
    const struct code_stats scalar = compile_scalar(
       ctx, build_muladd(ctx, &ref, 128, 128, 1, CHAIN_STRAIGHT));
    check(!scalar.dot8 && !scalar.fmad_dot2, "scalar code isn't scalar");
@@ -1322,7 +1350,7 @@ static void test_code_config(pco_ctx *ctx, const char *core,
                                  ? macs / 4 + (1 + comps) * k / 4
                                  : macs / 4;
 
-   printf("  %-23s %3u dot2 %3u DOT8, packets/temps:", test_name, want_dot2,
+   printf("  %-29s %3u dot2 %3u DOT8, packets/temps:", test_name, want_dot2,
           want_dot8);
    for (unsigned v = 0; v < ARRAY_SIZE(code_variants); ++v) {
       const char *name = code_variants[v].name;
@@ -1356,7 +1384,7 @@ static void test_code_config(pco_ctx *ctx, const char *core,
    printf(", scalar %u\n", scalar.packets);
 
    /* Other layouts and several subgroups must at least compile. */
-   const struct muladd swapped = make_muladd(type, m, k, 0xd);
+   const struct muladd swapped = make_muladd(types, m, k, 0xd);
    compile(ctx, build_muladd(ctx, &swapped, 128, 128, 2, CHAIN_STRAIGHT), true);
    compile(ctx, build_muladd(ctx, &mm, 256, 128, 1, CHAIN_STRAIGHT), true);
    compile(ctx, build_muladd(ctx, &swapped, 256, 128, 1, CHAIN_STRAIGHT), true);
@@ -1364,10 +1392,10 @@ static void test_code_config(pco_ctx *ctx, const char *core,
 
 static void test_code(pco_ctx *ctx, const char *core)
 {
-   for (unsigned t = 0; t < ARRAY_SIZE(operand_types); ++t) {
+   for (unsigned t = 0; t < ARRAY_SIZE(muladd_types); ++t) {
       for (unsigned m = 16; m <= 64; m *= 4) {
          for (unsigned k = 16; k <= 32; k *= 2)
-            test_code_config(ctx, core, operand_types[t], m, k);
+            test_code_config(ctx, core, &muladd_types[t], m, k);
       }
    }
 }
