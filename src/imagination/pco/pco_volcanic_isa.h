@@ -618,17 +618,36 @@ struct pco_volcanic_psb_rd {
 
 /* ---- ISA_AP (0x28): CSF4 atomic local memory / workgroup barrier ---- */
 
+enum pco_volcanic_ap_op {
+   PCO_VOLCANIC_AP_ADD = 0,
+   PCO_VOLCANIC_AP_SUB = 1,
+   PCO_VOLCANIC_AP_XCHG = 2,
+   PCO_VOLCANIC_AP_INC = 3,
+   PCO_VOLCANIC_AP_DEC = 4,
+   PCO_VOLCANIC_AP_CMPXCHG = 5,
+   PCO_VOLCANIC_AP_UMIN = 6,
+   PCO_VOLCANIC_AP_IMIN = 7,
+   PCO_VOLCANIC_AP_UMAX = 8,
+   PCO_VOLCANIC_AP_IMAX = 9,
+   PCO_VOLCANIC_AP_AND = 10,
+   PCO_VOLCANIC_AP_OR = 11,
+   PCO_VOLCANIC_AP_XOR = 12,
+};
+
 struct pco_volcanic_ap {
-   enum pco_volcanic_cc cc; /* 0=ALWAYS, 1=EXEC_MASK, 2=!p0, 3=p0 */
-   uint8_t fence_wait;      /* 0..3 */
-   uint8_t fence_set;       /* 0..7 */
-   uint8_t sf_type;         /* 0=W, 1=D, 2=NONE */
-   uint8_t sf_sub;          /* 0..2 */
-   uint16_t lm_off;         /* Common Store dword offset 0..1023 */
-   uint8_t op;              /* 3 = LMATOM_BARRIER */
-   uint8_t barrier_mode;    /* 2 = WORKGROUP */
-   bool reinit;             /* true = re-arm counter after barrier */
-   uint8_t min_words;       /* 0..2 */
+   enum pco_volcanic_cc cc;          /* 0=ALWAYS, 1=EXEC_MASK, 2=!p0, 3=p0 */
+   uint8_t fence_wait;               /* 0..3 */
+   uint8_t fence_set;                /* 0..7 */
+   uint8_t sf_type;                  /* 0=W, 1=D, 2=NONE */
+   uint8_t sf_sub;                   /* 0..2 */
+   uint16_t lm_off;                  /* Common Store dword offset 0..1023 */
+   uint8_t op;                       /* 0..14 (enum pco_volcanic_ap_op) */
+   uint8_t barrier_mode;             /* 0 = atomic, 2 = WORKGROUP */
+   bool reinit;                      /* true = re-arm counter after barrier */
+   uint8_t min_words;                /* 0..2 */
+   struct pco_volcanic_reg dst;      /* TEMP(0..255), VI(0..127), NONE */
+   struct pco_volcanic_reg lm_index; /* TEMP(0..255), VI(0..127), NONE */
+   struct pco_volcanic_reg param;    /* TEMP(0..255), VI(0..127), NONE */
 };
 
 /* ---- Core Tables & Framing API ---- */

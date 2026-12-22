@@ -2574,19 +2574,34 @@ bool pco_volcanic_decode_psb_rd(const uint32_t *words,
 }
 
 /* =========================================================================
- * ISA_AP (0x28): CSF4 atomic local memory / LMATOM_BARRIER — [V-PROBE:subgroup_add_128]
+ * ISA_AP (0x28): CSF4 atomic local memory / LMATOM_BARRIER — [V-BIN] [V-PROBE]
  * ========================================================================= */
 
 static const struct vbit_pos ap_cc_bits[2] = { {1,7}, {0,30} };
 static const struct vbit_pos ap_sf_bits[3] = { {0,16}, {0,13}, {1,24} };
 static const struct vbit_pos ap_fset_bits[3] = { {0,20}, {0,19}, {1,6} };
 static const struct vbit_pos ap_fwait_bits[2] = { {0,9}, {0,26} };
+static const struct vbit_pos ap_dst_bits[9] = {
+   {0,24}, {1,11}, {1,19}, {1,20}, {1,21}, {1,22}, {1,23}, {0,18}, {1,2},
+};
 static const struct vbit_pos ap_lm_bits[10] = {
    {1,3}, {1,4}, {0,25}, {1,8}, {0,15},
    {1,13}, {1,12}, {1,15}, {1,16}, {1,17},
 };
+static const struct vbit_pos ap_index_bits[9] = {
+   {0,8}, {0,17}, {0,22}, {1,1}, {0,28}, {1,10}, {1,14}, {0,6}, {0,10},
+};
+static const struct vbit_pos ap_param_bits[9] = {
+   {0,23}, {1,5}, {1,9}, {1,25}, {1,26}, {1,27}, {1,28}, {0,12}, {0,21},
+};
 static const struct vbit_pos ap_bm_bits[2] = { {1,18}, {0,11} };
-static const struct vbit_pos ap_op_bits[3] = { {0,14}, {0,27}, {0,29} };
+static const struct vbit_pos ap_op_bits[4] = { {0,14}, {0,27}, {0,29}, {1,0} };
+
+static const struct vslot_range ap_reg_ranges[] = {
+   { PCO_VOLCANIC_BANK_TEMP, 0x000U, 255U },
+   { PCO_VOLCANIC_BANK_VI,   0x100U, 127U },
+   { PCO_VOLCANIC_BANK_NONE, 0x180U,   0U },
+};
 
 unsigned pco_volcanic_encode_ap(const struct pco_volcanic_ap *in,
                                 uint32_t out[4])
@@ -2594,21 +2609,30 @@ unsigned pco_volcanic_encode_ap(const struct pco_volcanic_ap *in,
    static const uint8_t sf_enc[3] = { 4U, 1U, 0U };
 
    if (in->sf_type > 2U || in->sf_sub > 2U || in->fence_set > 7U ||
-       in->fence_wait > 3U || in->lm_off > 1023U || in->op > 7U ||
+       in->fence_wait > 3U || in->lm_off > 1023U || in->op > 14U ||
        in->barrier_mode > 2U)
       return 0U;
 
    if (in->sf_type == 2U && in->sf_sub != 0U)
       return 0U;
 
-   uint32_t w[4] = { 0x00241468U, 0x00000004U, 0U, 0U };
+   uint32_t dst_slot, idx_slot, param_slot;
+   if (!vslot_encode(ap_reg_ranges, ARRAY_SIZE(ap_reg_ranges), in->dst, &dst_slot) ||
+       !vslot_encode(ap_reg_ranges, ARRAY_SIZE(ap_reg_ranges), in->lm_index, &idx_slot) ||
+       !vslot_encode(ap_reg_ranges, ARRAY_SIZE(ap_reg_ranges), in->param, &param_slot))
+      return 0U;
+
+   uint32_t w[4] = { 0x28U, 0U, 0U, 0U };
    vbits_put(w, ap_cc_bits, 2, (uint32_t)in->cc & 3U);
    vbits_put(w, ap_sf_bits, 3, (sf_enc[in->sf_type] + in->sf_sub) & 7U);
    vbits_put(w, ap_fset_bits, 3, in->fence_set);
    vbits_put(w, ap_fwait_bits, 2, in->fence_wait);
+   vbits_put(w, ap_dst_bits, 9, dst_slot);
    vbits_put(w, ap_lm_bits, 10, in->lm_off);
+   vbits_put(w, ap_index_bits, 9, idx_slot);
+   vbits_put(w, ap_param_bits, 9, param_slot);
    vbits_put(w, ap_bm_bits, 2, in->barrier_mode);
-   vbits_put(w, ap_op_bits, 3, in->op);
+   vbits_put(w, ap_op_bits, 4, in->op);
    vbit_set(w, 0, 7, in->reinit ? 1U : 0U);
 
    return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_AP, w, in->min_words, out);
@@ -2625,6 +2649,19 @@ bool pco_volcanic_decode_ap(const uint32_t *words,
    if (!pco_volcanic_unpack_words(words, max_avail, &fam, w, &len))
       return false;
    if (fam != PCO_VOLCANIC_FAM_AP)
+      return false;
+
+   uint8_t op = (uint8_t)vbits_get(w, ap_op_bits, 4);
+   if (op > 14U)
+      return false;
+
+   struct pco_volcanic_reg dst, lm_index, param;
+   if (!vslot_decode(ap_reg_ranges, ARRAY_SIZE(ap_reg_ranges),
+                     vbits_get(w, ap_dst_bits, 9), &dst) ||
+       !vslot_decode(ap_reg_ranges, ARRAY_SIZE(ap_reg_ranges),
+                     vbits_get(w, ap_index_bits, 9), &lm_index) ||
+       !vslot_decode(ap_reg_ranges, ARRAY_SIZE(ap_reg_ranges),
+                     vbits_get(w, ap_param_bits, 9), &param))
       return false;
 
    memset(out, 0, sizeof(*out));
@@ -2644,8 +2681,11 @@ bool pco_volcanic_decode_ap(const uint32_t *words,
    out->fence_wait = (uint8_t)vbits_get(w, ap_fwait_bits, 2);
    out->lm_off = (uint16_t)vbits_get(w, ap_lm_bits, 10);
    out->barrier_mode = (uint8_t)vbits_get(w, ap_bm_bits, 2);
-   out->op = (uint8_t)vbits_get(w, ap_op_bits, 3);
+   out->op = op;
    out->reinit = vbit_get(w, 0, 7) != 0U;
+   out->dst = dst;
+   out->lm_index = lm_index;
+   out->param = param;
 
    if (len_out)
       *len_out = len;
@@ -6960,6 +7000,120 @@ static bool vmap_atom_op(enum pco_atom_op op, enum pco_volcanic_dma_atomop *out)
    }
 }
 
+static bool vmap_ap_atom_op(enum pco_atom_op op, enum pco_volcanic_ap_op *out)
+{
+   switch (op) {
+   case PCO_ATOM_OP_ADD:     *out = PCO_VOLCANIC_AP_ADD; return true;
+   case PCO_ATOM_OP_SUB:     *out = PCO_VOLCANIC_AP_SUB; return true;
+   case PCO_ATOM_OP_XCHG:    *out = PCO_VOLCANIC_AP_XCHG; return true;
+   case PCO_ATOM_OP_CMPXCHG: *out = PCO_VOLCANIC_AP_CMPXCHG; return true;
+   case PCO_ATOM_OP_UMIN:    *out = PCO_VOLCANIC_AP_UMIN; return true;
+   case PCO_ATOM_OP_IMIN:    *out = PCO_VOLCANIC_AP_IMIN; return true;
+   case PCO_ATOM_OP_UMAX:    *out = PCO_VOLCANIC_AP_UMAX; return true;
+   case PCO_ATOM_OP_IMAX:    *out = PCO_VOLCANIC_AP_IMAX; return true;
+   case PCO_ATOM_OP_AND:     *out = PCO_VOLCANIC_AP_AND; return true;
+   case PCO_ATOM_OP_OR:      *out = PCO_VOLCANIC_AP_OR; return true;
+   case PCO_ATOM_OP_XOR:     *out = PCO_VOLCANIC_AP_XOR; return true;
+   default:                  return false;
+   }
+}
+
+static bool vemit_ap_atomic(struct vemit_ctx *vc,
+                            enum pco_volcanic_cc cc,
+                            const pco_instr *instr)
+{
+   const struct pvr_device_info *dev_info = vc->shader->ctx->dev_info;
+   const uint32_t cdm_csf =
+      dev_info ? PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U)
+               : 5U;
+   /* ISA_AP (0x28/0x68) is CXTP (CSF4) only; invalid on DXT (CSF5+). */
+   if (cdm_csf != 4U)
+      return false;
+
+   enum pco_volcanic_ap_op aop;
+   if (!vmap_ap_atom_op(pco_instr_get_atom_op(instr), &aop))
+      return false;
+
+   uint32_t lm_off = pco_ref_get_imm(instr->src[0]);
+   if (lm_off > 1023U)
+      return false;
+
+   struct pco_volcanic_reg dst = pco_vreg_none();
+   if (!pco_instr_get_s(instr)) {
+      if (!vmap_ref(vc, instr->dest[0], &dst))
+         return false;
+      if (dst.bank != PCO_VOLCANIC_BANK_TEMP && dst.bank != PCO_VOLCANIC_BANK_VI)
+         return false;
+   }
+
+   struct pco_volcanic_reg lm_index = pco_vreg_none();
+   if (!pco_ref_is_null(instr->src[1])) {
+      if (!vemit_buffer_temp(vc, cc, instr->src[1], &lm_index))
+         return false;
+   }
+
+   struct pco_volcanic_reg param = pco_vreg_none();
+   if (aop == PCO_VOLCANIC_AP_CMPXCHG) {
+      if (!vmap_ref(vc, instr->src[2], &param))
+         return false;
+      /* Hardware reads [swap, compare] from consecutive param, param+1 pair. */
+      if (param.bank == PCO_VOLCANIC_BANK_TEMP) {
+         if (param.index >= 255U)
+            return false;
+      } else if (param.bank == PCO_VOLCANIC_BANK_VI) {
+         if (param.index >= 127U)
+            return false;
+      } else {
+         return false;
+      }
+   } else if (!vemit_buffer_temp(vc, cc, instr->src[2], &param)) {
+      return false;
+   }
+
+   /* Drain pending wait fences before issuing ISA_AP with D0/fset=1 so it
+    * never self-waits on its own fence.
+    */
+   if (vc->active_wf) {
+      if (vc->wf_batch_limit) {
+         if (!vemit_wf_nop(vc, vc->active_wf))
+            return false;
+      } else if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){ .op = PCO_VOLCANIC_CTRL_NOP })) {
+         return false;
+      }
+   }
+
+   struct pco_volcanic_ap ap = {
+      .cc = cc,
+      .sf_type = 1U, /* D0 */
+      .sf_sub = 0U,
+      .fence_set = 1U,
+      .fence_wait = 0U,
+      .lm_off = (uint16_t)lm_off,
+      .op = (uint8_t)aop,
+      .barrier_mode = 0U,
+      .reinit = false,
+      .dst = dst,
+      .lm_index = lm_index,
+      .param = param,
+   };
+   if (!vemit_ap(vc, ap))
+      return false;
+
+   vc->active_wf |= 1U;
+   if (dst.bank == PCO_VOLCANIC_BANK_NONE) {
+      vc->active_wf_is_store = true;
+   } else if (vc->wf_batch_limit) {
+      vc->wf[0].count = 1U;
+      vwf_mark(vc->wf[0].writes, (struct vwf_range){ dst, 1U });
+      if (lm_index.bank != PCO_VOLCANIC_BANK_NONE)
+         vwf_mark(vc->wf[0].reads, (struct vwf_range){ lm_index, 1U });
+      if (param.bank != PCO_VOLCANIC_BANK_NONE)
+         vwf_mark(vc->wf[0].reads, (struct vwf_range){
+            param, aop == PCO_VOLCANIC_AP_CMPXCHG ? 2U : 1U });
+   }
+   return true;
+}
+
 static uint16_t vmap_logiop_lut16(enum pco_logiop op)
 {
    /* Volcanic BIT_LUT16 (0x38) with mask_en=1 replicates the 4-bit 2-input
@@ -8104,7 +8258,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
           !vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &s2))
          return false;
 
-      /* Verified on DXT-48-1536 (CSF5): with dst0_fmt=F32, src0_fmt=F16X2,
+      /* Verified on DXT-48-1536 (CSF5) and CXTP-48-1536 (CSF4): with dst0_fmt=F32, src0_fmt=F16X2,
        * src1_fmt=F16X2, src2_fmt=F32 (f16_srcs=0x0f), FOP.FMAD computes
        * f32_rn_ftz(src0.lo * src1.lo + f32_rn_ftz(src0.hi * src1.hi + src2))
        * with canonical qNaN 0x7fc00000. src0_neg negates only .lo, whereas
@@ -10044,6 +10198,9 @@ imadd64_unfolded:
    case PCO_OP_ST_LOCAL:
       return vemit_local_mem(vc, cc, instr->src[0], instr->src[1],
                              pco_ref_get_imm(instr->src[2]), false);
+
+   case PCO_OP_ATOMIC_LOCAL:
+      return vemit_ap_atomic(vc, cc, instr);
 
    case PCO_OP_LD_BUFFER:
    case PCO_OP_LD_BOUNDED:
