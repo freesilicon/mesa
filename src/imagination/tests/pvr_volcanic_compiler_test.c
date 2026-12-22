@@ -7437,7 +7437,12 @@ static void test_volcanic_unpack_access(pco_ctx *ctx)
  */
 static void test_volcanic_smp_coordinate_lifetime(pco_ctx *ctx)
 {
-   for (unsigned reuse = 0; reuse < 2; reuse++) {
+   /* The sample waits inline for its coordinates. Whatever follows it must wait
+    * for them too: an unrelated write, an overwrite of an input of the
+    * coordinate run, and a read of one of its results.
+    */
+   enum { UNRELATED, OVERWRITE, READ, CASES };
+   for (unsigned c = 0; c < CASES; c++) {
       nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                        pco_ctx_nir_options(ctx),
                                                        "smp_coordinate_lifetime");
@@ -7464,7 +7469,10 @@ static void test_volcanic_smp_coordinate_lifetime(pco_ctx *ctx)
               pco_ref_null(), pco_ref_imm8(4), .dim = PCO_DIM_2D,
               .fcnorm = true, .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
       pco_wdf(&b, drc);
-      pco_movi32(&b, reuse ? r[3] : r[12], pco_ref_imm32(0x3e123456));
+      if (c == READ)
+         pco_mbyp(&b, r[12], r[5]);
+      else
+         pco_movi32(&b, c == OVERWRITE ? r[3] : r[12], pco_ref_imm32(0x3e123456));
       pco_fadd(&b, r[13], r[8], r[14]);
       pco_nop(&b, .end = true);
       assert(pco_encode_volcanic_shader(ctx, shader));
@@ -7478,16 +7486,16 @@ static void test_volcanic_smp_coordinate_lifetime(pco_ctx *ctx)
       struct pco_volcanic_smp smp;
       EXPECT_PACKET(&stream, smp, smp);
       assert(smp.fence_wait == 2 && smp.sf == PCO_VOLCANIC_SF_1);
-      expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_LIMM, 0);
+      if (c != READ)
+         expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_LIMM, 0);
       struct pco_volcanic_int copy;
+      EXPECT_PACKET(&stream, int, copy);
+      assert(copy.fence_wait == 2);
+      assert(copy.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+             copy.dst0.index == (c == OVERWRITE ? 3 : 12));
       struct pco_volcanic_ctrl drain;
-      if (!reuse)
-         EXPECT_PACKET(&stream, int, copy);
       EXPECT_PACKET(&stream, ctrl, drain);
       assert(drain.op == PCO_VOLCANIC_CTRL_NOP && drain.fence_set == 1);
-      if (reuse)
-         EXPECT_PACKET(&stream, int, copy);
-      assert(copy.dst0.bank == PCO_VOLCANIC_BANK_TEMP && copy.dst0.index == (reuse ? 3 : 12));
       ralloc_free(nir.shader);
    }
 }
@@ -8808,8 +8816,11 @@ static void test_volcanic_gpl_alpha(pco_ctx *ctx)
             test_check(len && i + len <= count, "GPL epilogue packet length");
             struct pco_volcanic_emi emi;
             if (pco_volcanic_decode_emi(words + i, len, &emi, NULL) &&
-                emi.op == PCO_VOLCANIC_EMI_ISP_FEEDBACK_ATST)
+                emi.op == PCO_VOLCANIC_EMI_ISP_FEEDBACK_ATST) {
                feedback++;
+               test_check(emi.sf == PCO_VOLCANIC_SF_1 && emi.fence_set == 1,
+                          "alpha test waits on its own fence");
+            }
          }
          test_check(feedback == coverage, "GPL coverage emits exactly one alpha test");
          ralloc_free(b.shader);
@@ -11405,6 +11416,8 @@ static void test_volcanic_isp_feedback_and_large_shareds(pco_ctx *ctx)
          if (pco_volcanic_decode_emi(words + i, len, &emi, NULL) &&
              emi.op == PCO_VOLCANIC_EMI_ISP_FEEDBACK_DEPTH) {
             saw_depth_emi = true;
+            test_check(emi.sf == PCO_VOLCANIC_SF_1 && emi.fence_set == 1U,
+                       "depth feedback waits on its own fence");
          }
       }
       test_check(olchk_count == 1U && olchk_imm == 3U,
@@ -13231,10 +13244,11 @@ static void test_volcanic_pbr_smp_schedule(pco_ctx *ctx)
                     "pbr_smp deferred discard compiles cleanly");
       } else {
          /* Cap=3 batches 5 SSA separate-descriptor taps (base 4/7/10 -> cap3
-          * 2/3/14).
+          * 2/4/14). Packets behind a sample wait for its coordinates too, which
+          * leaves one run on W0 that needs a CTRL.NOP before the next sample.
           */
          test_check(d0_drains > 0 && d0_drains <= 2 &&
-                       shader->data.volcanic.ctrl_nops <= 3 &&
+                       shader->data.volcanic.ctrl_nops <= 4 &&
                        shader->data.common.temps <= 20,
                     "pbr_smp batches SSA separate-descriptor taps within temp budget");
       }
