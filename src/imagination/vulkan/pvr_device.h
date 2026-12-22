@@ -331,6 +331,9 @@ struct pvr_device {
    struct list_head volcanic_deferred_mem_bos;
    int volcanic_unquiesced_loss;
 
+   /* When a zero-timeout fence poll last ran a full device status scan. */
+   uint64_t volcanic_poll_scan_ns;
+
    struct {
       struct pvr_pds_upload pds;
       struct pvr_suballoc_bo *usc;

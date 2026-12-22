@@ -40,6 +40,7 @@
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "util/os_time.h"
+#include "util/stack_array.h"
 #include "util/timespec.h"
 #include "vk_alloc.h"
 #include "vk_device.h"
@@ -331,6 +332,70 @@ static VkResult pvr_srv_sync_get_status(struct vk_device *device,
    return result;
 }
 
+/* Longest sleep while a sync has no payload yet. A signal operation submitted
+ * by another thread does not wake poll().
+ */
+#define PVR_SRV_SYNC_ANY_PENDING_POLL_NS (1000ULL * 1000ULL)
+
+/* Longest sleep otherwise, to notice a device loss flagged by another thread. */
+#define PVR_SRV_SYNC_ANY_POLL_NS (100ULL * 1000ULL * 1000ULL)
+
+/* Sleep until one of the syncs may have signaled, or abs_timeout_ns passed.
+ * May return early, so the caller has to check the syncs again.
+ */
+static void pvr_srv_sync_poll_any(uint32_t wait_count,
+                                  const struct vk_sync_wait *waits,
+                                  uint64_t abs_timeout_ns)
+{
+   uint64_t max_sleep_ns = PVR_SRV_SYNC_ANY_POLL_NS;
+   bool signaled = false;
+   nfds_t count = 0U;
+
+   STACK_ARRAY(struct pollfd, pfds, wait_count);
+
+   for (uint32_t i = 0U; i < wait_count && !signaled; i++) {
+      struct pvr_srv_sync *srv_sync = to_srv_sync(waits[i].sync);
+      int fd = -1;
+
+      /* Another thread may replace and close the payload during the poll. */
+      mtx_lock(&srv_sync->mtx);
+      signaled = srv_sync->signaled;
+      if (srv_sync->fd >= 0)
+         fd = os_dupfd_cloexec(srv_sync->fd);
+      mtx_unlock(&srv_sync->mtx);
+
+      if (fd >= 0 && pfds) {
+         pfds[count++] = (struct pollfd){ .fd = fd, .events = POLLIN };
+      } else {
+         /* No payload yet, or out of resources: look again soon. */
+         max_sleep_ns = PVR_SRV_SYNC_ANY_PENDING_POLL_NS;
+         if (fd >= 0)
+            close(fd);
+      }
+   }
+
+   const uint64_t now_ns = os_time_get_nano();
+   if (!signaled && now_ns < abs_timeout_ns) {
+      struct timespec ts;
+
+      /* poll() would round the timeout to milliseconds. */
+      timespec_from_nsec(&ts, MIN2(abs_timeout_ns - now_ns, max_sleep_ns));
+      if (ppoll(pfds, count, &ts, NULL) < 0 && errno != EINTR &&
+          errno != EAGAIN) {
+         /* E.g. more syncs than RLIMIT_NOFILE. */
+         timespec_from_nsec(&ts,
+                            MIN2(abs_timeout_ns - now_ns,
+                                 PVR_SRV_SYNC_ANY_PENDING_POLL_NS));
+         nanosleep(&ts, NULL);
+      }
+   }
+
+   for (nfds_t i = 0U; i < count; i++)
+      close(pfds[i].fd);
+
+   STACK_ARRAY_FINISH(pfds);
+}
+
 /* abs_timeout_ns == 0 -> Get status without waiting.
  * abs_timeout_ns == ~0 -> Wait infinitely.
  * else wait for the given abs_timeout_ns in nanoseconds. */
@@ -372,10 +437,18 @@ static VkResult pvr_srv_sync_wait_many(struct vk_device *device,
          goto out;
       }
 
-      /* TODO: Use pvrsrvkm global events to stop busy waiting and for a bonus
-       * catch device loss.
-       */
-      sched_yield();
+      if (wait_any) {
+         if (device && vk_device_is_lost_no_report(device)) {
+            ret = VK_ERROR_DEVICE_LOST;
+            goto out;
+         }
+         pvr_srv_sync_poll_any(wait_count, waits, abs_timeout_ns);
+      } else {
+         /* Each sync was already waited on until the deadline, to within the
+          * millisecond granularity of poll().
+          */
+         sched_yield();
+      }
    }
 
 out:
