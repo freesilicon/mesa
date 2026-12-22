@@ -6518,6 +6518,14 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                      goto out;
                   PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_GFX);
                } else {
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+                  if (PVR_DIAG_ENABLED()) {
+                     const uint32_t spec_rej =
+                        pvr_volcanic_sub_cmd_spec_reject_mask(sub_cmd);
+                     if (spec_rej != 0U)
+                        PVR_DIAG_SPEC_REJ_ADD(spec_rej);
+                  }
+#endif
                   result = pvr_volcanic_submit_indirect(queue,
                                                         cmd_buffer,
                                                         sub_cmd,

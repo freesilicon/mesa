@@ -1713,6 +1713,9 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
           subgroup_size <= hw_subgroup_size);
    assert(ballot_components >= 1U && ballot_components <= 4U);
 
+   if (is_volcanic && !internal)
+      NIR_PASS(_, nir, pco_nir_lower_volcanic_cmat, subgroup_size);
+
    if (is_volcanic && !internal && nir->info.stage == MESA_SHADER_COMPUTE) {
       const bool avoid_unroll =
          pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data);
@@ -3479,6 +3482,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    NIR_PASS(_, nir, nir_opt_move, move_options);
 
    unsigned subgroup_scratch_bytes = 0U;
+   unsigned cmat_stage_bytes = 0U;
    if (is_volcanic && (nir->info.stage == MESA_SHADER_COMPUTE ||
                        nir->info.stage == MESA_SHADER_FRAGMENT ||
                        nir->info.stage == MESA_SHADER_VERTEX)) {
@@ -3495,6 +3499,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             const glsl_type *elem = glsl_get_array_element(var->type);
             unsigned elem_bytes = glsl_get_vector_elements(elem) * 4U;
             subgroup_scratch_bytes += glsl_array_size(var->type) * elem_bytes;
+         } else if (var->name &&
+                    !strncmp(var->name, PCO_CMAT_STAGE_VAR_PREFIX,
+                             strlen(PCO_CMAT_STAGE_VAR_PREFIX))) {
+            cmat_stage_bytes += glsl_array_size(var->type) * 16U;
          }
       }
    }
@@ -3602,10 +3610,17 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
        */
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_cse);
+      /* Cooperative matrix staging doesn't make a shader a tiled compute
+       * shader: matrix loads never leave the bounds of their matrix.
+       */
+      const unsigned app_shared_size =
+         nir->info.shared_size > cmat_stage_bytes
+            ? nir->info.shared_size - cmat_stage_bytes
+            : 0U;
       const unsigned effective_shared_size =
-         nir->info.shared_size > subgroup_scratch_bytes
-            ? nir->info.shared_size - subgroup_scratch_bytes
-            : nir->info.shared_size;
+         app_shared_size > subgroup_scratch_bytes
+            ? app_shared_size - subgroup_scratch_bytes
+            : app_shared_size;
       if (data->common.robust_buffer_access &&
           (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_FRAGMENT)) {
          NIR_PASS(_, nir, nir_opt_constant_folding);
