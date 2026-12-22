@@ -315,42 +315,62 @@ static bool pvr_query_pool_ensure_pending_fds_locked(struct pvr_device *device,
       pool->volcanic_pending_fds = fds;
    }
    if (need_ts && !pool->volcanic_pending_ts) {
-      uint64_t *ts = vk_zalloc(&device->vk.alloc,
-                               pool->query_count * sizeof(uint64_t),
-                               8U,
-                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      struct pvr_volcanic_pending_ts *ts =
+         vk_alloc(&device->vk.alloc,
+                  pool->query_count * sizeof(*ts),
+                  8U,
+                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!ts)
          return false;
+      for (uint32_t i = 0U; i < pool->query_count; i++)
+         ts[i] = (struct pvr_volcanic_pending_ts){ .order_fd = -1 };
       pool->volcanic_pending_ts = ts;
    }
    return true;
 }
 
-void pvr_query_pool_defer_volcanic_ts(struct pvr_device *device,
+static void pvr_query_pool_clear_pending_locked(struct pvr_query_pool *pool,
+                                                uint32_t query_idx)
+{
+   if (pool->volcanic_pending_fds[query_idx] >= 0) {
+      close(pool->volcanic_pending_fds[query_idx]);
+      pool->volcanic_pending_fds[query_idx] = -1;
+   }
+   if (pool->volcanic_pending_ts) {
+      struct pvr_volcanic_pending_ts *ts =
+         &pool->volcanic_pending_ts[query_idx];
+      if (ts->order_fd >= 0)
+         close(ts->order_fd);
+      *ts = (struct pvr_volcanic_pending_ts){ .order_fd = -1 };
+   }
+}
+
+/* Takes ownership of sync_fd and order_fd only when returning true. */
+bool pvr_query_pool_defer_volcanic_ts(struct pvr_device *device,
                                       struct pvr_query_pool *pool,
                                       uint32_t query_idx,
                                       int sync_fd,
-                                      uint64_t ts_ns)
+                                      int order_fd,
+                                      uint64_t floor_ns)
 {
-   if (!pool || query_idx >= pool->query_count || !pool->volcanic_ts_mtx_init) {
-      if (sync_fd >= 0)
-         close(sync_fd);
-      return;
-   }
+   if (!pool || query_idx >= pool->query_count ||
+       !pool->volcanic_ts_mtx_init || sync_fd < 0)
+      return false;
 
    mtx_lock(&pool->volcanic_ts_mtx);
    if (!pvr_query_pool_ensure_pending_fds_locked(device, pool, true)) {
       mtx_unlock(&pool->volcanic_ts_mtx);
-      if (sync_fd >= 0)
-         close(sync_fd);
-      return;
+      return false;
    }
 
-   if (pool->volcanic_pending_fds[query_idx] >= 0)
-      close(pool->volcanic_pending_fds[query_idx]);
+   pvr_query_pool_clear_pending_locked(pool, query_idx);
    pool->volcanic_pending_fds[query_idx] = sync_fd;
-   pool->volcanic_pending_ts[query_idx] = ts_ns;
+   pool->volcanic_pending_ts[query_idx] = (struct pvr_volcanic_pending_ts){
+      .floor_ns = floor_ns,
+      .order_fd = order_fd,
+   };
    mtx_unlock(&pool->volcanic_ts_mtx);
+   return true;
 }
 
 /* Takes ownership of sync_fd only when returning true. */
@@ -421,16 +441,55 @@ void pvr_query_pool_clear_volcanic_ts(struct pvr_query_pool *pool,
 
    const uint32_t count = MIN2(query_count, pool->query_count - first_query);
    mtx_lock(&pool->volcanic_ts_mtx);
-   for (uint32_t i = 0U; i < count; i++) {
-      const uint32_t q = first_query + i;
-      if (pool->volcanic_pending_fds[q] >= 0) {
-         close(pool->volcanic_pending_fds[q]);
-         pool->volcanic_pending_fds[q] = -1;
-      }
-      if (pool->volcanic_pending_ts)
-         pool->volcanic_pending_ts[q] = 0ULL;
-   }
+   for (uint32_t i = 0U; i < count; i++)
+      pvr_query_pool_clear_pending_locked(pool, first_query + i);
    mtx_unlock(&pool->volcanic_ts_mtx);
+}
+
+/* Earlier timestamps on a queue depend only on work that already completed on
+ * the GPU by the time a later one resolves, so the host is at most catching up
+ * on signaling their fences.
+ */
+#define PVR_VOLCANIC_TS_ORDER_TIMEOUT_MS 10
+
+/* Compute the value of a timestamp whose completion fence has signaled.
+ * Returns false if the GPU work failed.
+ */
+static bool
+pvr_volcanic_pending_ts_get_value(int sync_fd,
+                                  const struct pvr_volcanic_pending_ts *pending,
+                                  uint64_t *value_out)
+{
+   uint64_t value;
+
+   if (pvr_sync_fd_get_signal_time(sync_fd, &value) < 0)
+      return false;
+
+   /* Without a signal time, use the time completion was observed. */
+   if (value == 0ULL)
+      value = (uint64_t)os_time_get_nano();
+
+   /* Fences on different kernel timelines may be signaled out of order. Never
+    * let a timestamp precede one recorded before it on the same queue.
+    */
+   if (pending->order_fd >= 0) {
+      struct pollfd pfd = { .fd = pending->order_fd, .events = POLLIN };
+      uint64_t prior = 0ULL;
+      int ret;
+
+      do {
+         ret = poll(&pfd, 1, PVR_VOLCANIC_TS_ORDER_TIMEOUT_MS);
+      } while (ret < 0 && errno == EINTR);
+
+      if (ret == 0)
+         prior = (uint64_t)os_time_get_nano();
+      else if (ret > 0)
+         (void)pvr_sync_fd_get_signal_time(pending->order_fd, &prior);
+      value = MAX2(value, prior);
+   }
+
+   *value_out = MAX2(value, pending->floor_ns);
+   return true;
 }
 
 VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
@@ -449,8 +508,6 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
       return VK_SUCCESS;
    }
 
-   const uint64_t ts_ns =
-      pool->volcanic_pending_ts ? pool->volcanic_pending_ts[query_idx] : 0ULL;
    bool ready = false;
    struct pollfd pfd = { .fd = fd, .events = POLLIN };
    int ret;
@@ -463,8 +520,7 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
    }
    if (ret > 0) {
       if (pfd.revents & (POLLERR | POLLNVAL)) {
-         close(fd);
-         pool->volcanic_pending_fds[query_idx] = -1;
+         pvr_query_pool_clear_pending_locked(pool, query_idx);
          mtx_unlock(&pool->volcanic_ts_mtx);
          return vk_error(device, VK_ERROR_DEVICE_LOST);
       }
@@ -491,8 +547,7 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
          }
          if (ret > 0) {
             if (pfd.revents & (POLLERR | POLLNVAL)) {
-               close(fd);
-               pool->volcanic_pending_fds[query_idx] = -1;
+               pvr_query_pool_clear_pending_locked(pool, query_idx);
                mtx_unlock(&pool->volcanic_ts_mtx);
                return vk_error(device, VK_ERROR_DEVICE_LOST);
             }
@@ -507,6 +562,13 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
       if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
          if (pool->result_buffer && pool->availability_buffer &&
              pool->volcanic_pending_ts) {
+            uint64_t ts_ns;
+            if (!pvr_volcanic_pending_ts_get_value(
+                   fd, &pool->volcanic_pending_ts[query_idx], &ts_ns)) {
+               pvr_query_pool_clear_pending_locked(pool, query_idx);
+               mtx_unlock(&pool->volcanic_ts_mtx);
+               return vk_error(device, VK_ERROR_DEVICE_LOST);
+            }
             volatile uint64_t *ts_out =
                pvr_bo_suballoc_get_map_addr(pool->result_buffer);
             volatile uint32_t *avail_out =
@@ -521,8 +583,7 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
          __sync_synchronize();
          p_atomic_set(&avail_out[query_idx], 1U);
       }
-      close(fd);
-      pool->volcanic_pending_fds[query_idx] = -1;
+      pvr_query_pool_clear_pending_locked(pool, query_idx);
    }
    mtx_unlock(&pool->volcanic_ts_mtx);
    return VK_SUCCESS;

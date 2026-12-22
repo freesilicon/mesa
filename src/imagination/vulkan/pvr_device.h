@@ -166,7 +166,6 @@ struct pvr_device {
       const char *g4a2_bisect;
       bool elide_noop_zls;
       bool fbcdc_enable;
-      uint64_t last_timestamp_ns;
       /* The implicit cache holds weak references. Keep recent binaries alive
        * within both a payload budget and a bound on keys and metadata.
        */
