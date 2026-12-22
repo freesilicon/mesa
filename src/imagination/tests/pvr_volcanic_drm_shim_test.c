@@ -18845,8 +18845,102 @@ static int run_gpu_bptc_decode_child(void)
    return 0;
 }
 
-static int run_gpu_twiddle3d_b2i_child(void)
+/* Upload a 3D image with a padded copy and a sub-region copy, read it back on
+ * the CPU, and check each texel.
+ */
+static void check_3d_b2i_contents(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                  VkDevice device,
+                                  VkCommandBuffer cmd,
+                                  VkBuffer buf,
+                                  uint8_t *map,
+                                  VkImage img,
+                                  VkExtent3D ext,
+                                  unsigned bytes)
 {
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkCmdCopyBufferToImage);
+   LOAD_DEV(vkCmdCopyImageToBuffer);
+   LOAD_DEV(vkGetDeviceQueue);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+
+   const unsigned row = ext.width + 4, rows = ext.height + 2;
+   const unsigned sub_offset = 64 * 1024, dst_offset = 128 * 1024;
+   const VkOffset3D sub = { 1, 2, 1 };
+   const VkExtent3D sub_ext = { 5, 4, 3 };
+   const VkBufferImageCopy uploads[] = {
+      {
+         .bufferRowLength = row,
+         .bufferImageHeight = rows,
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageExtent = ext,
+      },
+      {
+         .bufferOffset = sub_offset,
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageOffset = sub,
+         .imageExtent = sub_ext,
+      },
+   };
+   const VkBufferImageCopy readback = {
+      .bufferOffset = dst_offset,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageExtent = ext,
+   };
+   assert(row * rows * ext.depth * bytes <= sub_offset);
+   for (unsigned i = 0; i < dst_offset; i++)
+      map[i] = (i * 2654435761u) >> 24;
+   memset(map + dst_offset, 0, dst_offset);
+
+   assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   for (unsigned i = 0; i < ARRAY_SIZE(uploads); i++) {
+      p_vkCmdCopyBufferToImage(cmd, buf, img, VK_IMAGE_LAYOUT_GENERAL, 1,
+                               &uploads[i]);
+   }
+   p_vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &readback);
+   assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+   VkQueue queue = VK_NULL_HANDLE;
+   p_vkGetDeviceQueue(device, 0, 0, &queue);
+   assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &cmd,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   for (unsigned z = 0; z < ext.depth; z++) {
+      for (unsigned y = 0; y < ext.height; y++) {
+         for (unsigned x = 0; x < ext.width; x++) {
+            /* Offsets below the origin wrap and fail the range check. */
+            const unsigned sx = x - sub.x, sy = y - sub.y, sz = z - sub.z;
+            const bool patched = sx < sub_ext.width && sy < sub_ext.height &&
+                                 sz < sub_ext.depth;
+            const unsigned src =
+               patched ? sub_offset +
+                            ((sz * sub_ext.height + sy) * sub_ext.width + sx) * bytes
+                       : ((z * rows + y) * row + x) * bytes;
+            const unsigned dst =
+               dst_offset + ((z * ext.height + y) * ext.width + x) * bytes;
+            assert(memcmp(map + dst, map + src, bytes) == 0);
+         }
+      }
+   }
+}
+
+static int run_gpu_twiddle3d_b2i_child(const char *env,
+                                       enum pvr_volcanic_gpu_3d_b2i mode)
+{
+   const bool gpu = mode != PVR_VOLCANIC_GPU_3D_B2I_OFF;
+   if (env)
+      assert(setenv("PVR_VOLCANIC_GPU_3D_B2I", env, 1) == 0);
+   else
+      assert(unsetenv("PVR_VOLCANIC_GPU_3D_B2I") == 0);
    assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
    assert(unsetenv("PVR_VOLCANIC_CPU_TRANSFER") == 0);
 
@@ -18910,6 +19004,7 @@ static int run_gpu_twiddle3d_b2i_child(void)
    LOAD_DEV(vkBindImageMemory);
    LOAD_DEV(vkAllocateMemory);
    LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkMapMemory);
    LOAD_DEV(vkCmdCopyBufferToImage);
    LOAD_DEV(vkCmdCopyImageToBuffer);
 
@@ -18952,6 +19047,8 @@ static int run_gpu_twiddle3d_b2i_child(void)
       .memoryTypeIndex = bmt,
    }, NULL, &bmem) == VK_SUCCESS);
    assert(p_vkBindBufferMemory(device, buf, bmem, 0) == VK_SUCCESS);
+   void *bmap = NULL;
+   assert(p_vkMapMemory(device, bmem, 0, VK_WHOLE_SIZE, 0, &bmap) == VK_SUCCESS);
 
    const struct {
       VkFormat fmt;
@@ -19003,6 +19100,7 @@ static int run_gpu_twiddle3d_b2i_child(void)
    }
 
    struct pvr_device *dev = pvr_device_from_handle(device);
+   assert(dev->volcanic.gpu_3d_b2i == mode);
    assert(!dev->volcanic.twiddle3d_b2i_pipe);
 
    const VkCommandBufferBeginInfo bi = {
@@ -19043,16 +19141,55 @@ static int run_gpu_twiddle3d_b2i_child(void)
 
    const struct pvr_volcanic_pipeline *tw3d_p =
       pvr_volcanic_pipeline_from_handle(dev->volcanic.twiddle3d_b2i_pipe);
-   assert(tw3d_p && tw3d_p->binary_encoded);
+   assert(gpu ? tw3d_p && tw3d_p->binary_encoded : !tw3d_p);
 
    struct pvr_volcanic_cmd_buffer *drv_cb =
       pvr_volcanic_cmd_buffer_from_handle(cmd);
-   unsigned comp_dispatches = 0;
+   const bool pace = mode == PVR_VOLCANIC_GPU_3D_B2I_PACE;
+   const bool sync = mode == PVR_VOLCANIC_GPU_3D_B2I_SYNC;
+   unsigned copies = 0, kicks = 0;
    list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
-      assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
-      comp_dispatches += sc->dispatch_count;
+      if (gpu) {
+         assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+         assert(!sc->transfer_ops.size);
+         copies += sc->dispatch_count;
+      } else {
+         assert(sc->type == PVR_SUB_CMD_TYPE_TRANSFER);
+         copies += util_dynarray_num_elements(&sc->transfer_ops,
+                                              struct pvr_volcanic_transfer_op);
+      }
+      assert(sc->wait_idle_before == pace);
+      assert(sc->wait_idle_after == sync);
+      kicks++;
    }
-   assert(comp_dispatches == expected_dispatches);
+   assert(copies == expected_dispatches);
+   /* The CPU can only wait between kicks, so each copy needs its own. */
+   if (pace || sync)
+      assert(kicks == expected_dispatches);
+
+   /* The shim does not run shaders, so only the CPU path has contents to check. */
+   if (!gpu) {
+      check_3d_b2i_contents(p_vkGetDeviceProcAddr, device, cmd, buf, bmap,
+                            imgs[0], cases[0].ext, 1);
+      check_3d_b2i_contents(p_vkGetDeviceProcAddr, device, cmd, buf, bmap,
+                            imgs[1], cases[1].ext, 2);
+      check_3d_b2i_contents(p_vkGetDeviceProcAddr, device, cmd, buf, bmap,
+                            imgs[2], cases[2].ext, 4);
+      check_3d_b2i_contents(p_vkGetDeviceProcAddr, device, cmd, buf, bmap,
+                            imgs[4], cases[4].ext, 16);
+   } else {
+      LOAD_DEV(vkGetDeviceQueue);
+      LOAD_DEV(vkQueueSubmit);
+      LOAD_DEV(vkQueueWaitIdle);
+      VkQueue queue = VK_NULL_HANDLE;
+      p_vkGetDeviceQueue(device, 0, 0, &queue);
+      assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &cmd,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   }
 
    /* Fail-closed checks: unaligned bufferOffset, 3D i2b, and overlapping BO. */
    const VkBufferImageCopy unaligned_r = {
@@ -19157,8 +19294,8 @@ static int run_gpu_twiddle3d_b2i_child(void)
    p_vkDestroyDevice(device, NULL);
    p_vkDestroyInstance(instance, NULL);
    dlclose(vk_lib);
-   printf("PASS: GPU 3D twiddle b2i (1/2/4/8/16B + BC1/BC3, %u COMPUTE dispatches, 3 fail-closed TRANSFER fallbacks)\n",
-          expected_dispatches);
+   printf("PASS: 3D twiddle b2i, PVR_VOLCANIC_GPU_3D_B2I=%s (1/2/4/8/16B + BC1/BC3, %u copies in %u %s sub-commands, 3 fail-closed TRANSFER fallbacks)\n",
+          env ? env : "(unset)", copies, kicks, gpu ? "COMPUTE" : "TRANSFER");
    return 0;
 }
 
@@ -19341,13 +19478,27 @@ static void check_csf4_wide_fbcdc_i2b(void)
 
 static void check_gpu_twiddle3d_b2i(void)
 {
-   pid_t child = fork();
-   assert(child >= 0);
-   if (child == 0)
-      _exit(run_gpu_twiddle3d_b2i_child());
-   int status;
-   assert(waitpid(child, &status, 0) == child);
-   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+   static const struct {
+      const char *env;
+      enum pvr_volcanic_gpu_3d_b2i mode;
+   } modes[] = {
+      { NULL, PVR_VOLCANIC_GPU_3D_B2I_OFF },
+      { "0", PVR_VOLCANIC_GPU_3D_B2I_OFF },
+      { "unrecognized", PVR_VOLCANIC_GPU_3D_B2I_OFF },
+      { "1", PVR_VOLCANIC_GPU_3D_B2I_ON },
+      { "pace", PVR_VOLCANIC_GPU_3D_B2I_PACE },
+      { "sync", PVR_VOLCANIC_GPU_3D_B2I_SYNC },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(modes); i++) {
+      pid_t child = fork();
+      assert(child >= 0);
+      if (child == 0)
+         _exit(run_gpu_twiddle3d_b2i_child(modes[i].env, modes[i].mode));
+      int status;
+      assert(waitpid(child, &status, 0) == child);
+      assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+   }
 }
 
 static void check_gpu_bptc_decode(void)
