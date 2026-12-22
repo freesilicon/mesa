@@ -84,6 +84,8 @@ struct pvr_srv_abi {
    uint32_t ddk_minor;
    uint32_t ddk_build;
    uint32_t build_options;
+   /* Tried if the kernel rejects build_options, 0 if there is no alternative. */
+   uint32_t fallback_build_options;
    bool is_ddk25_plus;
    bool has_sync_prim_bridge;
    bool has_event_object_bridge;

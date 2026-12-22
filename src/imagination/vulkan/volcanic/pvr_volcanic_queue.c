@@ -2028,7 +2028,7 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
       &kmd_info,
       submit_info.fw_stream,
       sizeof(submit_info.fw_stream));
-   submit_info.volcanic_shared_bytes = PVR_DW_TO_BYTES(sub_cmd->num_shared_regs);
+   submit_info.volcanic_shared_dwords = sub_cmd->num_shared_regs;
    submit_info.flags.prevent_all_overlap = sub_cmd->uses_barrier;
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
