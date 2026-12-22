@@ -329,7 +329,7 @@ if with_imagination_vk
       idep_vulkan_wsi_headers,
     ],
     c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
-    link_args : ['-Wl,--gc-sections,--wrap=pthread_cond_broadcast'],
+    link_args : ['-Wl,--gc-sections,--wrap=pthread_cond_broadcast,--wrap=ppoll,--wrap=sched_yield,--wrap=ioctl'],
   )
 
   test(

@@ -7,14 +7,23 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "pvr_device.h"
+#include "pvr_macros.h"
 #include "pvr_srv_sync.h"
 #include "util/os_time.h"
+#include "vk_instance.h"
+#include "vk_physical_device.h"
 #include "vk_sync.h"
 
 extern int __real_pthread_cond_broadcast(pthread_cond_t *cond);
@@ -26,6 +35,62 @@ int __wrap_pthread_cond_broadcast(pthread_cond_t *cond)
 {
    __atomic_fetch_add(&g_broadcast_calls, 1U, __ATOMIC_RELAXED);
    return __real_pthread_cond_broadcast(cond);
+}
+
+static uint32_t g_yield_calls = 0U;
+
+int __wrap_sched_yield(void);
+int __wrap_sched_yield(void)
+{
+   __atomic_fetch_add(&g_yield_calls, 1U, __ATOMIC_RELAXED);
+   return 0;
+}
+
+static uint32_t g_ppoll_calls = 0U;
+static uint32_t g_ppoll_max_nfds = 0U;
+
+/* Fail this many ppoll() calls with this errno. */
+static uint32_t g_ppoll_failures = 0U;
+static int g_ppoll_errno = 0;
+
+int __real_ppoll(struct pollfd *fds,
+                 nfds_t nfds,
+                 const struct timespec *timeout,
+                 const sigset_t *sigmask);
+int __wrap_ppoll(struct pollfd *fds,
+                 nfds_t nfds,
+                 const struct timespec *timeout,
+                 const sigset_t *sigmask);
+int __wrap_ppoll(struct pollfd *fds,
+                 nfds_t nfds,
+                 const struct timespec *timeout,
+                 const sigset_t *sigmask)
+{
+   g_ppoll_max_nfds = MAX2(g_ppoll_max_nfds, (uint32_t)nfds);
+   __atomic_fetch_add(&g_ppoll_calls, 1U, __ATOMIC_RELEASE);
+   if (g_ppoll_failures > 0U) {
+      g_ppoll_failures--;
+      errno = g_ppoll_errno;
+      return -1;
+   }
+   return __real_ppoll(fds, nfds, timeout, sigmask);
+}
+
+/* Pipes stand in for sync files. This is their status once readable. */
+static int32_t g_fence_status = 1;
+
+int __wrap_ioctl(int fd, unsigned long request, ...);
+int __wrap_ioctl(int fd, unsigned long request, ...)
+{
+   va_list ap;
+   va_start(ap, request);
+   struct pvr_sync_file_info_uapi *info = va_arg(ap, void *);
+   va_end(ap);
+
+   (void)fd;
+   assert(request == (unsigned long)PVR_SYNC_IOC_FILE_INFO);
+   info->status = g_fence_status;
+   return 0;
 }
 
 /* Satisfy pvr_srv_sync_export_sync_file() without pulling in the full winsys. */
@@ -209,10 +274,275 @@ static void test_active_waiter_wake_paths(void)
    }
 }
 
+#define MSEC 1000000ULL
+#define ANY_MAX_SYNCS 20U
+
+struct any_test {
+   struct pvr_srv_sync syncs[ANY_MAX_SYNCS];
+   struct vk_sync_wait waits[ANY_MAX_SYNCS];
+   int write_fds[ANY_MAX_SYNCS];
+   uint32_t count;
+   int first_free_fd;
+};
+
+static int first_free_fd(void)
+{
+   const int fd = dup(STDOUT_FILENO);
+   assert(fd >= 0);
+   close(fd);
+   return fd;
+}
+
+/* The first payload_count syncs get an fd, the others stay without payload. */
+static void any_init(struct any_test *t, uint32_t count, uint32_t payload_count)
+{
+   memset(t, 0, sizeof(*t));
+   t->count = count;
+   t->first_free_fd = first_free_fd();
+   for (uint32_t i = 0U; i < count; i++) {
+      t->syncs[i].base.type = &pvr_srv_sync_type;
+      assert(pvr_srv_sync_type.init(NULL, &t->syncs[i].base, 0U) == VK_SUCCESS);
+      t->waits[i].sync = &t->syncs[i].base;
+      t->write_fds[i] = -1;
+      if (i < payload_count) {
+         int p[2];
+         assert(pipe(p) == 0);
+         pvr_srv_set_sync_payload(&t->syncs[i], p[0]);
+         t->write_fds[i] = p[1];
+      }
+   }
+   g_yield_calls = 0U;
+   g_ppoll_max_nfds = 0U;
+   g_ppoll_failures = 0U;
+   __atomic_store_n(&g_ppoll_calls, 0U, __ATOMIC_RELEASE);
+}
+
+static void any_finish(struct any_test *t)
+{
+   /* The wait must never go back to spinning. */
+   assert(g_yield_calls == 0U);
+   for (uint32_t i = 0U; i < t->count; i++) {
+      if (t->write_fds[i] >= 0)
+         close(t->write_fds[i]);
+      pvr_srv_sync_type.finish(NULL, &t->syncs[i].base);
+   }
+   assert(first_free_fd() == t->first_free_fd);
+}
+
+static VkResult any_wait(struct any_test *t,
+                         struct vk_device *device,
+                         uint64_t abs_timeout_ns)
+{
+   return pvr_srv_sync_type.wait_many(device,
+                                      t->count,
+                                      t->waits,
+                                      VK_SYNC_WAIT_COMPLETE | VK_SYNC_WAIT_ANY,
+                                      abs_timeout_ns);
+}
+
+static uint64_t thread_cpu_ns(void)
+{
+   struct timespec ts;
+   assert(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0);
+   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+struct any_signaler {
+   struct any_test *t;
+   uint32_t idx;
+   uint64_t delay_us;
+   struct vk_device *lose_device;
+};
+
+/* Acts once the waiter is asleep, or after a few seconds if it never sleeps. */
+static void *any_signal_thread(void *arg)
+{
+   struct any_signaler *s = arg;
+
+   for (uint32_t i = 0U; i < 20000U; i++) {
+      if (__atomic_load_n(&g_ppoll_calls, __ATOMIC_ACQUIRE) > 0U)
+         break;
+      os_time_sleep(100);
+   }
+   os_time_sleep(s->delay_us);
+
+   if (s->lose_device)
+      p_atomic_set(&s->lose_device->_lost.lost, 1);
+   else if (s->t->write_fds[s->idx] >= 0)
+      assert(write(s->t->write_fds[s->idx], "x", 1) == 1);
+   else
+      assert(pvr_srv_sync_type.signal(NULL, s->t->waits[s->idx].sync, 0U) ==
+             VK_SUCCESS);
+   return NULL;
+}
+
+static void test_wait_any_signal(void)
+{
+   const struct {
+      uint32_t count, payload_count, idx;
+   } cases[] = {
+      { 2U, 2U, 1U },
+      { 3U, 3U, 0U },
+      { ANY_MAX_SYNCS, ANY_MAX_SYNCS, ANY_MAX_SYNCS - 1U },
+      /* Some or all syncs have no payload yet. */
+      { 3U, 2U, 1U },
+      { 3U, 2U, 2U },
+      { 2U, 0U, 1U },
+   };
+
+   for (uint32_t i = 0U; i < ARRAY_SIZE(cases); i++) {
+      struct any_test t;
+      any_init(&t, cases[i].count, cases[i].payload_count);
+
+      struct any_signaler s = { &t, cases[i].idx, 40000U, NULL };
+      pthread_t th;
+      const uint64_t start_ns = os_time_get_nano();
+      const uint64_t start_cpu_ns = thread_cpu_ns();
+      assert(pthread_create(&th, NULL, any_signal_thread, &s) == 0);
+      assert(any_wait(&t, NULL, UINT64_MAX) == VK_SUCCESS);
+      const uint64_t cpu_ns = thread_cpu_ns() - start_cpu_ns;
+      const uint64_t elapsed_ns = (uint64_t)os_time_get_nano() - start_ns;
+      assert(pthread_join(th, NULL) == 0);
+
+      /* Sleeps are at most 100 ms, or 1 ms with a sync without payload. */
+      const uint64_t sleep_ns =
+         cases[i].payload_count == cases[i].count ? 100U * MSEC : MSEC;
+      assert(elapsed_ns >= 40U * MSEC);
+      assert(g_ppoll_calls <= elapsed_ns / sleep_ns + 1U);
+      assert(g_ppoll_max_nfds == cases[i].payload_count);
+      assert(cpu_ns < elapsed_ns / 2U);
+
+      any_finish(&t);
+   }
+}
+
+static void test_wait_any_timeout(void)
+{
+   const uint64_t timeouts_ns[] = { 300000U, 5500000U, 30U * MSEC };
+   struct any_test t;
+
+   for (uint32_t pending = 0U; pending < 2U; pending++) {
+      any_init(&t, 2U, 2U - pending);
+
+      /* Zero, and already expired: never sleeps. */
+      assert(any_wait(&t, NULL, 0U) == VK_TIMEOUT);
+      assert(any_wait(&t, NULL, 1U) == VK_TIMEOUT);
+      assert(g_ppoll_calls == 0U);
+
+      for (uint32_t i = 0U; i < ARRAY_SIZE(timeouts_ns); i++) {
+         g_ppoll_calls = 0U;
+         const uint64_t deadline_ns =
+            (uint64_t)os_time_get_nano() + timeouts_ns[i];
+         assert(any_wait(&t, NULL, deadline_ns) == VK_TIMEOUT);
+         assert((uint64_t)os_time_get_nano() >= deadline_ns);
+         assert(g_ppoll_calls <= (pending ? timeouts_ns[i] / MSEC : 0U) + 1U);
+      }
+
+      /* Ready syncs win over an expired deadline. */
+      assert(write(t.write_fds[0], "x", 1) == 1);
+      g_ppoll_calls = 0U;
+      assert(any_wait(&t, NULL, 0U) == VK_SUCCESS);
+      assert(any_wait(&t, NULL, 1U) == VK_SUCCESS);
+      assert(any_wait(&t, NULL, UINT64_MAX) == VK_SUCCESS);
+      assert(g_ppoll_calls == 0U);
+      any_finish(&t);
+   }
+}
+
+static void test_wait_any_poll_failures(void)
+{
+   const int errnos[] = { EINTR, EAGAIN, EINVAL, ENOMEM };
+
+   for (uint32_t i = 0U; i < ARRAY_SIZE(errnos); i++) {
+      struct any_test t;
+      any_init(&t, 2U, 2U);
+
+      /* Neither an error nor an early timeout. */
+      g_ppoll_errno = errnos[i];
+      g_ppoll_failures = 3U;
+      const uint64_t deadline_ns = (uint64_t)os_time_get_nano() + 20U * MSEC;
+      assert(any_wait(&t, NULL, deadline_ns) == VK_TIMEOUT);
+      assert((uint64_t)os_time_get_nano() >= deadline_ns);
+
+      g_ppoll_calls = 0U;
+      g_ppoll_failures = 3U;
+      struct any_signaler s = { &t, 0U, 0U, NULL };
+      pthread_t th;
+      assert(pthread_create(&th, NULL, any_signal_thread, &s) == 0);
+      assert(any_wait(&t, NULL, UINT64_MAX) == VK_SUCCESS);
+      assert(pthread_join(th, NULL) == 0);
+      any_finish(&t);
+   }
+
+   /* Out of file descriptors: falls back to checking every millisecond. */
+   struct any_test t;
+   struct rlimit orig_limit;
+   any_init(&t, 3U, 3U);
+   assert(getrlimit(RLIMIT_NOFILE, &orig_limit) == 0);
+   struct rlimit limit = orig_limit;
+   limit.rlim_cur = 3U;
+   assert(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+   struct any_signaler s = { &t, 2U, 5000U, NULL };
+   pthread_t th;
+   assert(pthread_create(&th, NULL, any_signal_thread, &s) == 0);
+   assert(any_wait(&t, NULL, UINT64_MAX) == VK_SUCCESS);
+   assert(pthread_join(th, NULL) == 0);
+   assert(g_ppoll_max_nfds == 0U);
+   assert(setrlimit(RLIMIT_NOFILE, &orig_limit) == 0);
+   any_finish(&t);
+}
+
+static void test_wait_any_device_loss(void)
+{
+   static struct vk_instance instance;
+   static struct vk_physical_device pdevice;
+   static struct pvr_winsys ws;
+   static struct pvr_device device;
+   struct any_test t;
+
+   list_inithead(&instance.debug_report.callbacks);
+   list_inithead(&instance.debug_utils.callbacks);
+   mtx_init(&instance.debug_report.callbacks_mutex, mtx_plain);
+   mtx_init(&instance.debug_utils.callbacks_mutex, mtx_plain);
+   pdevice.instance = &instance;
+   device.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   device.vk.base.device = &device.vk;
+   device.vk.physical = &pdevice;
+   list_inithead(&device.vk.queues);
+   device.ws = &ws;
+
+   /* Flagged by another thread while the fences stay unsignaled. */
+   any_init(&t, 2U, 2U);
+   struct any_signaler s = { &t, 0U, 0U, &device.vk };
+   pthread_t th;
+   assert(pthread_create(&th, NULL, any_signal_thread, &s) == 0);
+   assert(any_wait(&t, &device.vk, UINT64_MAX) == VK_ERROR_DEVICE_LOST);
+   assert(pthread_join(th, NULL) == 0);
+   any_finish(&t);
+   device.vk._lost.lost = 0;
+
+   /* A fence completes with an error. */
+   any_init(&t, 2U, 2U);
+   g_fence_status = -EIO;
+   s = (struct any_signaler){ &t, 1U, 0U, NULL };
+   assert(pthread_create(&th, NULL, any_signal_thread, &s) == 0);
+   assert(any_wait(&t, &device.vk, UINT64_MAX) == VK_ERROR_DEVICE_LOST);
+   assert(pthread_join(th, NULL) == 0);
+   assert(p_atomic_read(&ws.device_lost) != 0);
+   assert(vk_device_is_lost_no_report(&device.vk));
+   g_fence_status = 1;
+   any_finish(&t);
+}
+
 int main(void)
 {
    test_zero_waiters_and_fd_lifetime();
    test_active_waiter_wake_paths();
+   test_wait_any_signal();
+   test_wait_any_timeout();
+   test_wait_any_poll_failures();
+   test_wait_any_device_loss();
+   printf("PASS: pvr_srv_sync wait-any sleeps, deadlines, poll failures, and device loss\n");
    printf("PASS: pvr_srv_sync waiter-count broadcast elision, wake paths, and fd lifetime\n");
    return 0;
 }
