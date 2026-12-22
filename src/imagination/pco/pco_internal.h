@@ -1875,6 +1875,9 @@ bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
 bool pco_nir_lower_alpha_to_one(nir_shader *shader);
 bool pco_nir_lower_alu(nir_shader *shader);
 bool pco_nir_lower_volcanic_fp16(nir_shader *shader);
+/** Shared variables holding cooperative matrix operands during a multiply. */
+#define PCO_CMAT_STAGE_VAR_PREFIX "pco_cmat_stage"
+bool pco_nir_lower_volcanic_cmat(nir_shader *shader, unsigned subgroup_size);
 bool pco_nir_lower_atomics(nir_shader *shader,
                            pco_data *data,
                            unsigned max_instances,
