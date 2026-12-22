@@ -11,8 +11,9 @@
  *
  * The lowered NIR is executed for every lane of a workgroup by a small
  * lockstep interpreter, and its results are compared with a plain triple loop.
- * The interpreter rejects loads of data another lane has stored since the last
- * barrier. A second set of tests checks the generated Volcanic code.
+ * The interpreter rejects accesses that conflict with those of another lane and
+ * that no barrier orders: loads after stores, stores after loads and stores
+ * after stores. A second set of tests checks the generated Volcanic code.
  */
 
 #include <stdbool.h>
@@ -62,18 +63,41 @@ static char test_name[128];
 
 struct interp_mem {
    uint8_t data[MEM_SIZE];
-   /* Lane (plus one) that has stored a byte since the last barrier. */
-   uint16_t writer[MEM_SIZE];
+};
+
+/* The lanes that have accessed each byte. Entries hold the number of barriers
+ * executed before the access and an ACCESS_* value, and expire at the next
+ * barrier.
+ */
+#define ACCESS_NONE 0U
+#define ACCESS_LANE(lane) ((lane) + 1U)
+#define ACCESS_SEVERAL 0xffffU
+
+struct interp_accesses {
+   uint32_t writer[MEM_SIZE];
+   uint32_t reader[MEM_SIZE];
+};
+
+struct interp_space {
+   const char *name;
+   struct interp_mem *mem;
+   struct interp_accesses *accesses;
+   uint32_t size;
 };
 
 struct interp {
    unsigned num_lanes;
    unsigned subgroup_size;
-   struct interp_mem *global;
-   struct interp_mem *shared;
+   struct interp_space global;
+   struct interp_space shared;
    nir_const_value *vals; /* [def index][lane][component] */
    nir_block *prev_block[MAX_LANES];
    unsigned barriers;
+};
+
+/* Lanes that have skipped the rest of the innermost loop's iteration. */
+struct interp_loop {
+   bool continued[MAX_LANES];
 };
 
 static nir_const_value *interp_val(struct interp *in, const nir_def *def,
@@ -99,7 +123,6 @@ static void interp_alu(struct interp *in, nir_alu_instr *alu, unsigned lane)
    if (!nir_alu_type_get_type_size(info->output_type))
       bit_size = alu->def.bit_size;
 
-   memset(src, 0, sizeof(src));
    for (unsigned s = 0; s < info->num_inputs; ++s) {
       const nir_const_value *val = interp_val(in, alu->src[s].src.ssa, lane);
       for (unsigned c = 0; c < nir_ssa_alu_instr_src_components(alu, s); ++c)
@@ -114,29 +137,61 @@ static void interp_alu(struct interp *in, nir_alu_instr *alu, unsigned lane)
                          srcs, 0);
 }
 
-static void interp_mem_access(struct interp *in, struct interp_mem *mem,
-                              uint32_t size, uint32_t addr, unsigned lane,
-                              nir_const_value *val, unsigned bit_size,
-                              unsigned mask, bool store)
+static uint32_t interp_access_get(const struct interp *in, uint32_t entry)
+{
+   return entry >> 16 == in->barriers ? entry & 0xffffU : ACCESS_NONE;
+}
+
+static uint32_t interp_access_entry(const struct interp *in, uint32_t access)
+{
+   return in->barriers << 16 | access;
+}
+
+/* Fails if a lane other than the calling one has made the recorded access. */
+static void interp_check_order(const struct interp *in,
+                               const struct interp_space *space, uint32_t entry,
+                               unsigned lane, uint32_t at, const char *hazard)
+{
+   const uint32_t access = interp_access_get(in, entry);
+   check(access == ACCESS_NONE || access == ACCESS_LANE(lane),
+         "%s hazard at %s 0x%x: no barrier between lane %u and %s", hazard,
+         space->name, at, lane,
+         access == ACCESS_SEVERAL ? "several others" : "another");
+}
+
+static void interp_mem_access(struct interp *in, struct interp_space *space,
+                              uint32_t addr, unsigned lane, nir_const_value *val,
+                              unsigned bit_size, unsigned mask, bool store)
 {
    const unsigned bytes = bit_size / 8;
+   uint8_t *data = space->mem->data;
 
    u_foreach_bit (c, mask) {
       const uint32_t at = addr + c * bytes;
-      check(at < size && size - at >= bytes, "address 0x%x out of bounds", at);
+      check(at < space->size && space->size - at >= bytes,
+            "address 0x%x out of bounds", at);
       check(at % bytes == 0, "misaligned %u-bit access at 0x%x", bit_size, at);
-      for (unsigned i = 0; i < bytes; ++i) {
+      for (unsigned i = at; i < at + bytes; ++i) {
+         uint32_t *writer = &space->accesses->writer[i];
+         uint32_t *reader = &space->accesses->reader[i];
+
          if (store) {
-            mem->data[at + i] = val[c].u64 >> (i * 8);
-            mem->writer[at + i] = lane + 1;
+            interp_check_order(in, space, *reader, lane, i, "write-after-read");
+            interp_check_order(in, space, *writer, lane, i, "write-after-write");
+            data[i] = val[c].u64 >> ((i - at) * 8);
+            *writer = interp_access_entry(in, ACCESS_LANE(lane));
          } else {
-            check(!mem->writer[at + i] || mem->writer[at + i] == lane + 1,
-                  "lane %u reads 0x%x without a barrier", lane, at);
+            const uint32_t prev = interp_access_get(in, *reader);
+            const bool only_reader =
+               prev == ACCESS_NONE || prev == ACCESS_LANE(lane);
+            interp_check_order(in, space, *writer, lane, i, "read-after-write");
+            *reader = interp_access_entry(
+               in, only_reader ? ACCESS_LANE(lane) : ACCESS_SEVERAL);
          }
       }
       if (!store) {
          uint64_t v = 0;
-         memcpy(&v, &mem->data[at], bytes);
+         memcpy(&v, &data[at], bytes);
          val[c].u64 = v;
       }
    }
@@ -172,27 +227,27 @@ static void interp_intrinsic(struct interp *in, nir_intrinsic_instr *intr,
       break;
    case nir_intrinsic_load_global_2x32:
       check(!interp_u32(in, intr->src[0], lane, 1), "bad address");
-      interp_mem_access(in, in->global, MEM_SIZE,
+      interp_mem_access(in, &in->global,
                         interp_u32(in, intr->src[0], lane, 0), lane, dst,
                         intr->def.bit_size, BITFIELD_MASK(comps), false);
       break;
    case nir_intrinsic_store_global_2x32:
       check(!interp_u32(in, intr->src[1], lane, 1), "bad address");
-      interp_mem_access(in, in->global, MEM_SIZE,
+      interp_mem_access(in, &in->global,
                         interp_u32(in, intr->src[1], lane, 0), lane,
                         interp_val(in, intr->src[0].ssa, lane),
                         nir_src_bit_size(intr->src[0]),
                         nir_intrinsic_write_mask(intr), true);
       break;
    case nir_intrinsic_load_shared:
-      interp_mem_access(in, in->shared, SHARED_SIZE,
+      interp_mem_access(in, &in->shared,
                         interp_u32(in, intr->src[0], lane, 0) +
                            nir_intrinsic_base(intr),
                         lane, dst, intr->def.bit_size, BITFIELD_MASK(comps),
                         false);
       break;
    case nir_intrinsic_store_shared:
-      interp_mem_access(in, in->shared, SHARED_SIZE,
+      interp_mem_access(in, &in->shared,
                         interp_u32(in, intr->src[1], lane, 0) +
                            nir_intrinsic_base(intr),
                         lane, interp_val(in, intr->src[0].ssa, lane),
@@ -201,11 +256,9 @@ static void interp_intrinsic(struct interp *in, nir_intrinsic_instr *intr,
       break;
    case nir_intrinsic_barrier:
    case nir_intrinsic_mutex_pco:
-      if (lane == 0) {
-         memset(in->global->writer, 0, sizeof(in->global->writer));
-         memset(in->shared->writer, 0, sizeof(in->shared->writer));
+      /* Every lane arrives before any of them leaves, see interp_block. */
+      if (lane == 0)
          in->barriers++;
-      }
       break;
    default:
       check(false, "unhandled intrinsic %s",
@@ -213,13 +266,48 @@ static void interp_intrinsic(struct interp *in, nir_intrinsic_instr *intr,
    }
 }
 
-static void interp_block(struct interp *in, nir_block *block, const bool *active)
+/* Phis read their sources in parallel, and may depend on each other. */
+static void interp_phis(struct interp *in, nir_block *block, const bool *active)
 {
-   /* Phis read their sources in parallel, but none of ours depend on another
-    * phi of the same block.
-    */
+   static nir_const_value vals[256][NIR_MAX_VEC_COMPONENTS];
+
+   for (unsigned lane = 0; lane < in->num_lanes; ++lane) {
+      if (!active[lane])
+         continue;
+
+      unsigned count = 0;
+      nir_foreach_phi (phi, block) {
+         nir_phi_src *src =
+            nir_phi_get_src_from_block(phi, in->prev_block[lane]);
+         check(count < ARRAY_SIZE(vals), "too many phis");
+         memcpy(vals[count++], interp_val(in, src->src.ssa, lane),
+                sizeof(vals[0]));
+      }
+      count = 0;
+      nir_foreach_phi (phi, block)
+         memcpy(interp_val(in, &phi->def, lane), vals[count++], sizeof(vals[0]));
+   }
+}
+
+static bool interp_is_barrier(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+   return op == nir_intrinsic_barrier || op == nir_intrinsic_mutex_pco;
+}
+
+static void interp_block(struct interp *in, nir_block *block, bool *active,
+                         struct interp_loop *loop)
+{
+   interp_phis(in, block, active);
+
    nir_foreach_instr (instr, block) {
+      const bool is_barrier = interp_is_barrier(instr);
+
       for (unsigned lane = 0; lane < in->num_lanes; ++lane) {
+         check(!is_barrier || active[lane], "lane %u misses a barrier", lane);
          if (!active[lane])
             continue;
 
@@ -238,15 +326,16 @@ static void interp_block(struct interp *in, nir_block *block, const bool *active
          case nir_instr_type_intrinsic:
             interp_intrinsic(in, nir_instr_as_intrinsic(instr), lane);
             break;
-         case nir_instr_type_phi: {
-            nir_phi_instr *phi = nir_instr_as_phi(instr);
-            nir_foreach_phi_src (src, phi) {
-               if (src->pred == in->prev_block[lane]) {
-                  memcpy(interp_val(in, &phi->def, lane),
-                         interp_val(in, src->src.ssa, lane),
-                         phi->def.num_components * sizeof(nir_const_value));
-               }
-            }
+         case nir_instr_type_phi:
+            break;
+         case nir_instr_type_jump: {
+            const nir_jump_type type = nir_instr_as_jump(instr)->type;
+            check(loop && (type == nir_jump_break || type == nir_jump_continue),
+                  "unhandled jump %u", type);
+            /* Lanes that break stay inactive until after the loop. */
+            loop->continued[lane] = type == nir_jump_continue;
+            in->prev_block[lane] = block;
+            active[lane] = false;
             break;
          }
          default:
@@ -261,12 +350,21 @@ static void interp_block(struct interp *in, nir_block *block, const bool *active
    }
 }
 
+static bool interp_any_lane(const struct interp *in, const bool *active)
+{
+   return memchr(active, true, in->num_lanes) != NULL;
+}
+
+/* Clears the lanes that jump out of the list from the active ones. */
 static void interp_cf_list(struct interp *in, struct exec_list *list,
-                           const bool *active)
+                           bool *active, struct interp_loop *loop)
 {
    foreach_list_typed (nir_cf_node, node, node, list) {
+      if (!interp_any_lane(in, active))
+         return;
+
       if (node->type == nir_cf_node_block) {
-         interp_block(in, nir_cf_node_as_block(node), active);
+         interp_block(in, nir_cf_node_as_block(node), active, loop);
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
          bool then_active[MAX_LANES] = { false };
@@ -278,8 +376,25 @@ static void interp_cf_list(struct interp *in, struct exec_list *list,
             then_active[lane] = cond;
             else_active[lane] = !cond;
          }
-         interp_cf_list(in, &nif->then_list, then_active);
-         interp_cf_list(in, &nif->else_list, else_active);
+         interp_cf_list(in, &nif->then_list, then_active, loop);
+         interp_cf_list(in, &nif->else_list, else_active, loop);
+         for (unsigned lane = 0; lane < in->num_lanes; ++lane)
+            active[lane] = then_active[lane] || else_active[lane];
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *nloop = nir_cf_node_as_loop(node);
+         check(!nir_loop_has_continue_construct(nloop),
+               "unhandled continue construct");
+
+         struct interp_loop inner = { 0 };
+         bool body_active[MAX_LANES];
+         memcpy(body_active, active, sizeof(body_active));
+         while (interp_any_lane(in, body_active)) {
+            interp_cf_list(in, &nloop->body, body_active, &inner);
+            for (unsigned lane = 0; lane < in->num_lanes; ++lane) {
+               body_active[lane] |= inner.continued[lane];
+               inner.continued[lane] = false;
+            }
+         }
       } else {
          check(false, "unhandled control flow");
       }
@@ -295,14 +410,24 @@ static unsigned interp_run(nir_shader *nir, unsigned subgroup_size,
    struct interp in = {
       .num_lanes = nir_static_workgroup_size(nir),
       .subgroup_size = subgroup_size,
-      .global = global,
-      .shared = calloc(1, sizeof(struct interp_mem)),
+      .global = {
+         .name = "global",
+         .mem = global,
+         .accesses = calloc(1, sizeof(struct interp_accesses)),
+         .size = MEM_SIZE,
+      },
+      .shared = {
+         .name = "shared",
+         .mem = malloc(sizeof(struct interp_mem)),
+         .accesses = calloc(1, sizeof(struct interp_accesses)),
+         .size = SHARED_SIZE,
+      },
    };
 
    check(in.num_lanes <= MAX_LANES, "too many lanes");
    memset(active, true, sizeof(active));
    /* Poison, to catch assumptions about the contents of shared memory. */
-   memset(in.shared->data, 0xa5, sizeof(in.shared->data));
+   memset(in.shared.mem->data, 0xa5, SHARED_SIZE);
    memset(&global->data[SHARED_GLOBAL_BASE], 0xa5,
           MEM_SIZE - SHARED_GLOBAL_BASE);
 
@@ -310,10 +435,12 @@ static unsigned interp_run(nir_shader *nir, unsigned subgroup_size,
    in.vals = calloc((size_t)impl->ssa_alloc * in.num_lanes *
                        NIR_MAX_VEC_COMPONENTS,
                     sizeof(nir_const_value));
-   interp_cf_list(&in, &impl->body, active);
+   interp_cf_list(&in, &impl->body, active, NULL);
 
    free(in.vals);
-   free(in.shared);
+   free(in.shared.accesses);
+   free(in.shared.mem);
+   free(in.global.accesses);
    return in.barriers;
 }
 
@@ -332,7 +459,7 @@ struct mat {
 };
 
 /* Distance between the matrices of consecutive subgroups. */
-#define SUBGROUP_STRIDE 0x4000U
+#define SUBGROUP_STRIDE 0x8000U
 
 static unsigned mat_comp_bytes(const struct mat *m)
 {
@@ -417,13 +544,19 @@ static nir_deref_instr *mat_var(nir_builder *b, enum glsl_base_type type,
       b, nir_local_variable_create(b->impl, glsl_cmat_type(&desc), "mat"));
 }
 
-static nir_def *mat_ptr(nir_builder *b, const struct mat *m)
+static nir_def *mat_ptr_offset(nir_builder *b, const struct mat *m,
+                               nir_def *offset)
 {
    nir_def *sg = nir_load_subgroup_id(b);
-   nir_def *addr =
-      nir_vec2(b, nir_iadd_imm(b, nir_imul_imm(b, sg, SUBGROUP_STRIDE), m->addr),
-               nir_imm_int(b, 0));
+   nir_def *base =
+      nir_iadd_imm(b, nir_imul_imm(b, sg, SUBGROUP_STRIDE), m->addr);
+   nir_def *addr = nir_vec2(b, nir_iadd(b, base, offset), nir_imm_int(b, 0));
    return &nir_build_deref_cast(b, addr, nir_var_mem_global, m->pointee, 0)->def;
+}
+
+static nir_def *mat_ptr(nir_builder *b, const struct mat *m)
+{
+   return mat_ptr_offset(b, m, nir_imm_int(b, 0));
 }
 
 static nir_def *mat_stride(nir_builder *b, const struct mat *m)
@@ -440,12 +573,18 @@ static enum glsl_matrix_layout mat_glsl_layout(const struct mat *m)
                        : GLSL_MATRIX_LAYOUT_ROW_MAJOR;
 }
 
-static nir_deref_instr *build_load(nir_builder *b, const struct mat *m)
+static nir_deref_instr *build_load_offset(nir_builder *b, const struct mat *m,
+                                          nir_def *offset)
 {
    nir_deref_instr *var = mat_var(b, m->type, m->use, m->rows, m->cols);
-   nir_cmat_load(b, &var->def, mat_ptr(b, m), mat_stride(b, m),
+   nir_cmat_load(b, &var->def, mat_ptr_offset(b, m, offset), mat_stride(b, m),
                  .matrix_layout = mat_glsl_layout(m));
    return var;
+}
+
+static nir_deref_instr *build_load(nir_builder *b, const struct mat *m)
+{
+   return build_load_offset(b, m, nir_imm_int(b, 0));
 }
 
 static void build_store(nir_builder *b, const struct mat *m, nir_deref_instr *var)
@@ -494,13 +633,28 @@ static void lower_for_interp(pco_ctx *ctx, nir_shader *nir,
 }
 
 /*
- * A * B + C.
+ * C + A[0] * B[0] + A[1] * B[1] + ..., with different operands for every
+ * multiply.
  */
 
 struct muladd {
    enum glsl_base_type type;
-   struct mat a, b, c, r;
+   struct mat a, b, c, r; /* A and B are the first of MAX_MULTIPLIES each. */
 };
+
+#define MAX_MULTIPLIES 3U
+#define A_STEP 0x1400U
+#define B_STEP 0x600U
+
+/* How the shader goes through the multiplies. */
+enum chain {
+   CHAIN_STRAIGHT, /* One after the other. */
+   CHAIN_LOOP, /* In a loop whose trip count is only known at run time. */
+   NUM_CHAINS,
+};
+
+/* Where the loop finds its trip count. */
+#define TRIP_COUNT_ADDR 0x100U
 
 enum fill {
    FILL_RANDOM,
@@ -517,37 +671,77 @@ static uint32_t rand_u32(void)
 }
 
 static struct muladd make_muladd(enum glsl_base_type type, unsigned m,
-                                 unsigned col_major_mask)
+                                 unsigned k, unsigned col_major_mask)
 {
    const enum glsl_base_type acc = type == GLSL_TYPE_FLOAT16 ? GLSL_TYPE_FLOAT
                                    : type == GLSL_TYPE_INT8  ? GLSL_TYPE_INT
                                                              : GLSL_TYPE_UINT;
-   return (struct muladd){
+   const struct muladd mm = {
       .type = type,
-      .a = make_mat(type, GLSL_CMAT_USE_A, m, 16, col_major_mask & 1, 0x20000),
-      .b = make_mat(type, GLSL_CMAT_USE_B, 16, 16, col_major_mask & 2, 0x21000),
+      .a = make_mat(type, GLSL_CMAT_USE_A, m, k, col_major_mask & 1, 0x20000),
+      .b = make_mat(type, GLSL_CMAT_USE_B, k, 16, col_major_mask & 2, 0x24000),
       .c = make_mat(acc, GLSL_CMAT_USE_ACCUMULATOR, m, 16, col_major_mask & 4,
-                    0x21800),
+                    0x26000),
       .r = make_mat(acc, GLSL_CMAT_USE_ACCUMULATOR, m, 16, col_major_mask & 8,
                     0x40000),
    };
+   assert(mm.a.stride * (mm.a.col_major ? k : m) <= A_STEP);
+   assert(mm.b.stride * (mm.b.col_major ? 16 : k) <= B_STEP);
+   return mm;
+}
+
+/* One of the A or B matrices. */
+static struct mat mat_at(struct mat mat, unsigned i)
+{
+   mat.addr += i * (mat.use == GLSL_CMAT_USE_B ? B_STEP : A_STEP);
+   return mat;
+}
+
+/* acc += A[i] * B[i] */
+static void build_multiply(nir_builder *b, const struct muladd *mm, nir_def *i,
+                           nir_deref_instr *acc)
+{
+   nir_deref_instr *mat_a =
+      build_load_offset(b, &mm->a, nir_imul_imm(b, i, A_STEP));
+   nir_deref_instr *mat_b =
+      build_load_offset(b, &mm->b, nir_imul_imm(b, i, B_STEP));
+   nir_deref_instr *res =
+      mat_var(b, mm->r.type, mm->r.use, mm->r.rows, mm->r.cols);
+   nir_cmat_muladd(b, &res->def, &mat_a->def, &mat_b->def, &acc->def,
+                   .cmat_signed_mask = type_signed_mask(mm->type));
+   nir_cmat_copy(b, &acc->def, &res->def);
 }
 
 static nir_shader *build_muladd(pco_ctx *ctx, const struct muladd *mm,
                                 unsigned wg_size, unsigned subgroup_size,
-                                unsigned count)
+                                unsigned count, enum chain chain)
 {
    nir_builder b = make_builder(ctx, wg_size, subgroup_size);
-   nir_deref_instr *mat_a = build_load(&b, &mm->a);
-   nir_deref_instr *mat_b = build_load(&b, &mm->b);
    nir_deref_instr *acc = build_load(&b, &mm->c);
 
-   for (unsigned i = 0; i < count; ++i) {
-      nir_deref_instr *res =
-         mat_var(&b, mm->r.type, mm->r.use, mm->r.rows, mm->r.cols);
-      nir_cmat_muladd(&b, &res->def, &mat_a->def, &mat_b->def, &acc->def,
-                      .cmat_signed_mask = type_signed_mask(mm->type));
-      acc = res;
+   assert(count <= MAX_MULTIPLIES);
+   if (chain == CHAIN_LOOP) {
+      nir_def *trips_addr = nir_imm_ivec2(&b, TRIP_COUNT_ADDR, 0);
+      nir_def *trips = nir_load_deref(
+         &b, nir_build_deref_cast(&b, trips_addr, nir_var_mem_global,
+                                  glsl_uint_type(), 0));
+      nir_variable *i_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, i_var);
+         nir_break_if(&b, nir_uge(&b, i, trips));
+         /* Re-emit the derefs of the accumulator in the block of their use. */
+         build_multiply(&b, mm, i, nir_build_deref_var(&b, acc->var));
+         nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+      acc = nir_build_deref_var(&b, acc->var);
+   } else {
+      for (unsigned i = 0; i < count; ++i)
+         build_multiply(&b, mm, nir_imm_int(&b, i), acc);
    }
 
    build_store(&b, &mm->r, acc);
@@ -584,9 +778,11 @@ static uint32_t ref_muladd(const struct interp_mem *mem, const struct muladd *mm
 {
    uint32_t acc = mat_get(mem, &mm->c, sg, row, col);
    for (unsigned i = 0; i < count; ++i) {
-      for (unsigned k = 0; k < 16; ++k) {
-         const uint32_t a = mat_get(mem, &mm->a, sg, row, k);
-         const uint32_t b = mat_get(mem, &mm->b, sg, k, col);
+      const struct mat mat_a = mat_at(mm->a, i);
+      const struct mat mat_b = mat_at(mm->b, i);
+      for (unsigned k = 0; k < mat_a.cols; ++k) {
+         const uint32_t a = mat_get(mem, &mat_a, sg, row, k);
+         const uint32_t b = mat_get(mem, &mat_b, sg, k, col);
          if (mm->type == GLSL_TYPE_FLOAT16) {
             acc = fui(uif(acc) + _mesa_half_to_float(a) * _mesa_half_to_float(b));
          } else if (mm->type == GLSL_TYPE_INT8) {
@@ -600,20 +796,28 @@ static uint32_t ref_muladd(const struct interp_mem *mem, const struct muladd *mm
 }
 
 static void fill_muladd(struct interp_mem *mem, const struct muladd *mm,
-                        unsigned num_subgroups, enum fill fill)
+                        unsigned num_subgroups, unsigned count, enum fill fill)
 {
    memset(mem, 0, sizeof(*mem));
-   for (unsigned i = 0; i < SHARED_GLOBAL_BASE; ++i)
-      mem->data[i] = 0xc3;
+   memset(mem->data, 0xc3, SHARED_GLOBAL_BASE);
+   memcpy(&mem->data[TRIP_COUNT_ADDR], &count, sizeof(count));
 
    for (unsigned sg = 0; sg < num_subgroups; ++sg) {
-      for (unsigned r = 0; r < mm->a.rows; ++r) {
-         for (unsigned c = 0; c < mm->a.cols; ++c)
-            mat_set(mem, &mm->a, sg, r, c, fill_operand(mm->type, fill, r + c));
-      }
-      for (unsigned r = 0; r < mm->b.rows; ++r) {
-         for (unsigned c = 0; c < mm->b.cols; ++c)
-            mat_set(mem, &mm->b, sg, r, c, fill_operand(mm->type, fill, r * c));
+      for (unsigned i = 0; i < count; ++i) {
+         const struct mat mat_a = mat_at(mm->a, i);
+         const struct mat mat_b = mat_at(mm->b, i);
+         for (unsigned r = 0; r < mat_a.rows; ++r) {
+            for (unsigned c = 0; c < mat_a.cols; ++c) {
+               mat_set(mem, &mat_a, sg, r, c,
+                       fill_operand(mm->type, fill, r + c));
+            }
+         }
+         for (unsigned r = 0; r < mat_b.rows; ++r) {
+            for (unsigned c = 0; c < mat_b.cols; ++c) {
+               mat_set(mem, &mat_b, sg, r, c,
+                       fill_operand(mm->type, fill, r * c));
+            }
+         }
       }
       for (unsigned r = 0; r < mm->c.rows; ++r) {
          for (unsigned c = 0; c < mm->c.cols; ++c) {
@@ -628,17 +832,19 @@ static void fill_muladd(struct interp_mem *mem, const struct muladd *mm,
 }
 
 static void run_muladd(pco_ctx *ctx, const struct muladd *mm, unsigned wg_size,
-                       unsigned subgroup_size, unsigned count, bool full)
+                       unsigned subgroup_size, unsigned count, enum chain chain,
+                       bool full)
 {
    struct interp_mem *mem = malloc(sizeof(*mem));
    struct interp_mem *expected = malloc(sizeof(*expected));
    const unsigned num_subgroups = wg_size / subgroup_size;
 
-   nir_shader *nir = build_muladd(ctx, mm, wg_size, subgroup_size, count);
+   nir_shader *nir =
+      build_muladd(ctx, mm, wg_size, subgroup_size, count, chain);
    lower_for_interp(ctx, nir, subgroup_size, full);
 
    for (enum fill fill = 0; fill < NUM_FILLS; ++fill) {
-      fill_muladd(mem, mm, num_subgroups, fill);
+      fill_muladd(mem, mm, num_subgroups, count, fill);
       memcpy(expected, mem, sizeof(*mem));
       for (unsigned sg = 0; sg < num_subgroups; ++sg) {
          for (unsigned r = 0; r < mm->r.rows; ++r) {
@@ -650,16 +856,21 @@ static void run_muladd(pco_ctx *ctx, const struct muladd *mm, unsigned wg_size,
       }
 
       const unsigned barriers = interp_run(nir, subgroup_size, mem);
-      check(barriers == count, "%u barriers for %u multiplies", barriers, count);
+      /* One before the first staging load, one after the last. */
+      check(barriers == 2 * count, "%u barriers for %u multiplies", barriers,
+            count);
 
+      const unsigned lane_comps = mm->r.rows * mm->r.cols / subgroup_size;
       for (unsigned sg = 0; sg < num_subgroups; ++sg) {
          for (unsigned r = 0; r < mm->r.rows; ++r) {
             for (unsigned c = 0; c < mm->r.cols; ++c) {
                const uint32_t got = mat_get(mem, &mm->r, sg, r, c);
                const uint32_t want = mat_get(expected, &mm->r, sg, r, c);
                check(got == want,
-                     "fill %u subgroup %u [%u][%u]: got 0x%08x, expected 0x%08x",
-                     fill, sg, r, c, got, want);
+                     "fill %u subgroup %u lane %u [%u][%u]: got 0x%08x, "
+                     "expected 0x%08x",
+                     fill, sg, (r * mm->r.cols + c) / lane_comps, r, c, got,
+                     want);
             }
          }
       }
@@ -686,43 +897,55 @@ static const char *type_name(enum glsl_base_type type)
                                     : "u8";
 }
 
+static void test_muladd_config(pco_ctx *dxt, pco_ctx *cxtp,
+                               enum glsl_base_type type, unsigned m, unsigned k)
+{
+   /* Every combination of row- and column-major operands. */
+   for (unsigned layouts = 0; layouts < 16; ++layouts) {
+      const struct muladd mm = make_muladd(type, m, k, layouts);
+      set_test_name("muladd %s %ux16x%u layouts 0x%x", type_name(type), m, k,
+                    layouts);
+      run_muladd(dxt, &mm, 128, 128, 1, CHAIN_STRAIGHT, false);
+      run_muladd(dxt, &mm, 128, 128, 1, CHAIN_STRAIGHT, true);
+      run_muladd(cxtp, &mm, 128, 128, 1, CHAIN_STRAIGHT, true);
+   }
+
+   struct muladd mm = make_muladd(type, m, k, 0);
+   set_test_name("muladd %s %ux16x%u", type_name(type), m, k);
+   /* Several subgroups per workgroup must not share a staging area. */
+   run_muladd(dxt, &mm, 256, 128, 1, CHAIN_STRAIGHT, false);
+   run_muladd(dxt, &mm, 256, 128, 1, CHAIN_STRAIGHT, true);
+   /* VkPipelineShaderStageRequiredSubgroupSizeCreateInfo. */
+   run_muladd(dxt, &mm, 128, 64, 1, CHAIN_STRAIGHT, false);
+   run_muladd(dxt, &mm, 128, 32, 1, CHAIN_STRAIGHT, false);
+   run_muladd(dxt, &mm, 64, 64, 1, CHAIN_STRAIGHT, true);
+   run_muladd(dxt, &mm, 32, 32, 1, CHAIN_STRAIGHT, true);
+
+   /* The next multiply reuses the staging area for other operands. */
+   for (enum chain chain = 0; chain < NUM_CHAINS; ++chain) {
+      set_test_name("muladd %s %ux16x%u %s", type_name(type), m, k,
+                    chain == CHAIN_LOOP ? "loop" : "chain");
+      run_muladd(dxt, &mm, 128, 128, MAX_MULTIPLIES, chain, false);
+      run_muladd(dxt, &mm, 128, 128, MAX_MULTIPLIES, chain, true);
+      run_muladd(dxt, &mm, 256, 128, MAX_MULTIPLIES, chain, true);
+      run_muladd(cxtp, &mm, 128, 128, MAX_MULTIPLIES, chain, true);
+   }
+
+   /* The stride is in units of the pointed-to type. */
+   set_test_name("muladd %s %ux16x%u uvec4 pointers", type_name(type), m, k);
+   mm.a.pointee = glsl_uvec4_type();
+   mm.b.pointee = glsl_uvec4_type();
+   mm.c.pointee = glsl_uint_type();
+   mm.r.pointee = glsl_uvec4_type();
+   run_muladd(dxt, &mm, 128, 128, 1, CHAIN_STRAIGHT, false);
+}
+
 static void test_muladd(pco_ctx *dxt, pco_ctx *cxtp)
 {
    for (unsigned t = 0; t < ARRAY_SIZE(operand_types); ++t) {
       for (unsigned m = 16; m <= 64; m *= 4) {
-         /* Every combination of row- and column-major operands. */
-         for (unsigned layouts = 0; layouts < 16; ++layouts) {
-            struct muladd mm = make_muladd(operand_types[t], m, layouts);
-            set_test_name("muladd %s %ux16x16 layouts 0x%x",
-                          type_name(mm.type), m, layouts);
-            run_muladd(dxt, &mm, 128, 128, 1, false);
-            run_muladd(dxt, &mm, 128, 128, 1, true);
-         }
-
-         struct muladd mm = make_muladd(operand_types[t], m, 0);
-         set_test_name("muladd %s %ux16x16", type_name(mm.type), m);
-         /* Common Store staging. */
-         run_muladd(cxtp, &mm, 128, 128, 1, true);
-         /* Several subgroups per workgroup must not share a staging area. */
-         run_muladd(dxt, &mm, 256, 128, 1, false);
-         run_muladd(dxt, &mm, 256, 128, 1, true);
-         /* A staging area is reused by the next multiply. */
-         run_muladd(dxt, &mm, 128, 128, 3, false);
-         run_muladd(dxt, &mm, 128, 128, 3, true);
-         /* VkPipelineShaderStageRequiredSubgroupSizeCreateInfo. */
-         run_muladd(dxt, &mm, 128, 64, 1, false);
-         run_muladd(dxt, &mm, 128, 32, 1, false);
-         run_muladd(dxt, &mm, 64, 64, 1, true);
-         run_muladd(dxt, &mm, 32, 32, 1, true);
-
-         /* The stride is in units of the pointed-to type. */
-         set_test_name("muladd %s %ux16x16 uvec4 pointers",
-                       type_name(mm.type), m);
-         mm.a.pointee = glsl_uvec4_type();
-         mm.b.pointee = glsl_uvec4_type();
-         mm.c.pointee = glsl_uint_type();
-         mm.r.pointee = glsl_uvec4_type();
-         run_muladd(dxt, &mm, 128, 128, 1, false);
+         for (unsigned k = 16; k <= 32; k *= 2)
+            test_muladd_config(dxt, cxtp, operand_types[t], m, k);
       }
    }
    printf("  A * B + C matches the reference\n");
@@ -867,10 +1090,12 @@ static void test_subword(pco_ctx *ctx, enum glsl_base_type type, unsigned rows,
 
 static void test_transpose(pco_ctx *ctx, enum glsl_base_type type,
                            enum glsl_cmat_use src_use, enum glsl_cmat_use dst_use,
-                           unsigned subgroup_size, bool full)
+                           unsigned subgroup_size, unsigned count, bool full)
 {
-   set_test_name("transpose type %u use %u -> %u subgroup %u%s",
-                 type, src_use, dst_use, subgroup_size, full ? " full" : "");
+   set_test_name("transpose type %u use %u -> %u subgroup %u x%u%s", type,
+                 src_use, dst_use, subgroup_size, count, full ? " full" : "");
+   /* Only an odd number of transposes is one. */
+   assert(count % 2 == 1 && (count == 1 || src_use == dst_use));
 
    const struct mat src = make_mat(type, src_use, 16, 16, false, 0x20000);
    /* Store along the lines of the destination. */
@@ -878,9 +1103,12 @@ static void test_transpose(pco_ctx *ctx, enum glsl_base_type type,
                                    dst_use == GLSL_CMAT_USE_B, 0x40000);
    nir_builder b = make_builder(ctx, subgroup_size, subgroup_size);
    nir_deref_instr *x = build_load(&b, &src);
-   nir_deref_instr *res = mat_var(&b, type, dst_use, 16, 16);
-   nir_cmat_transpose(&b, &res->def, &x->def);
-   build_store(&b, &dst, res);
+   for (unsigned i = 0; i < count; ++i) {
+      nir_deref_instr *res = mat_var(&b, type, dst_use, 16, 16);
+      nir_cmat_transpose(&b, &res->def, &x->def);
+      x = res;
+   }
+   build_store(&b, &dst, x);
 
    nir_shader *nir = b.shader;
    lower_for_interp(ctx, nir, subgroup_size, full);
@@ -892,7 +1120,8 @@ static void test_transpose(pco_ctx *ctx, enum glsl_base_type type,
    }
    const bool moves =
       (src_use == GLSL_CMAT_USE_B) == (dst_use == GLSL_CMAT_USE_B);
-   check(interp_run(nir, subgroup_size, mem) == moves, "wrong barrier count");
+   check(interp_run(nir, subgroup_size, mem) == (moves ? 2 * count : 0),
+         "wrong barrier count");
    for (unsigned r = 0; r < 16; ++r) {
       for (unsigned c = 0; c < 16; ++c) {
          check(mat_get(mem, &dst, 0, c, r) == mat_get(mem, &src, 0, r, c),
@@ -917,8 +1146,11 @@ static void test_other_ops(pco_ctx *dxt)
       }
 
       for (unsigned sg = 32; sg <= 128; sg *= 2) {
-         test_transpose(dxt, GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR,
-                        GLSL_CMAT_USE_ACCUMULATOR, sg, full);
+         /* Later transposes reuse the staging area of the first. */
+         for (unsigned count = 1; count <= 3; count += 2) {
+            test_transpose(dxt, GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR,
+                           GLSL_CMAT_USE_ACCUMULATOR, sg, count, full);
+         }
       }
    }
    /* The driver splits some of these stores into atomics, which the interpreter
@@ -926,15 +1158,15 @@ static void test_other_ops(pco_ctx *dxt)
     */
    for (unsigned sg = 32; sg <= 128; sg *= 2) {
       test_transpose(dxt, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, GLSL_CMAT_USE_B, sg,
-                     false);
+                     1, false);
       test_transpose(dxt, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_B, GLSL_CMAT_USE_A, sg,
-                     false);
+                     1, false);
       test_transpose(dxt, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, GLSL_CMAT_USE_A, sg,
-                     false);
+                     3, false);
       test_transpose(dxt, GLSL_TYPE_INT8, GLSL_CMAT_USE_A, GLSL_CMAT_USE_A, sg,
-                     false);
+                     3, false);
       test_transpose(dxt, GLSL_TYPE_INT8, GLSL_CMAT_USE_A, GLSL_CMAT_USE_B, sg,
-                     false);
+                     1, false);
    }
    printf("  other operations match the reference\n");
 }
@@ -945,17 +1177,38 @@ static void test_other_ops(pco_ctx *dxt)
 
 struct code_stats {
    unsigned packets;
+   unsigned temps;
+   unsigned spilled_temps;
    unsigned dot8;
    unsigned fmad;
    unsigned fmad_dot2;
 };
 
-static struct code_stats compile(pco_ctx *ctx, nir_shader *nir)
+/* Removes the barrier that follows the last staging load of a shader with a
+ * single multiply.
+ */
+static void remove_last_barrier(nir_shader *nir)
+{
+   nir_foreach_block_reverse (block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr_reverse (instr, block) {
+         if (interp_is_barrier(instr)) {
+            nir_instr_remove(instr);
+            return;
+         }
+      }
+   }
+   check(false, "no barrier to remove");
+}
+
+static struct code_stats compile(pco_ctx *ctx, nir_shader *nir,
+                                 bool last_barrier)
 {
    void *mem_ctx = ralloc_context(NULL);
    pco_data data = { 0 };
 
    pco_preprocess_nir(ctx, nir, &data);
+   if (!last_barrier)
+      remove_last_barrier(nir);
    pco_lower_nir(ctx, nir, &data);
    pco_postprocess_nir(ctx, nir, &data);
    nir_validate_shader(nir, "after pco_postprocess_nir");
@@ -985,7 +1238,10 @@ static struct code_stats compile(pco_ctx *ctx, nir_shader *nir)
    check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
          "encoding failed");
 
-   struct code_stats stats = { 0 };
+   struct code_stats stats = {
+      .temps = shader->data.common.temps,
+      .spilled_temps = shader->data.common.spilled_temps,
+   };
    const uint32_t *words = pco_shader_binary_data(shader);
    const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
    for (unsigned i = 0, len; i < count; i += len) {
@@ -1022,63 +1278,96 @@ static struct code_stats compile_scalar(pco_ctx *ctx, nir_shader *nir)
    nir->options = &options;
 
    setenv("PVR_VOLCANIC_FMAD_DOT2", "0", 1);
-   const struct code_stats stats = compile(ctx, nir);
+   const struct code_stats stats = compile(ctx, nir, true);
    unsetenv("PVR_VOLCANIC_FMAD_DOT2");
    return stats;
 }
 
-static void test_code(pco_ctx *dxt, pco_ctx *cxtp)
-{
-   for (unsigned t = 0; t < ARRAY_SIZE(operand_types); ++t) {
-      const enum glsl_base_type type = operand_types[t];
-      for (unsigned m = 16; m <= 64; m *= 4) {
-         set_test_name("code %s %ux16x16", type_name(type), m);
-         /* Everything contiguous in memory: A and C by row, B by column. */
-         const struct muladd mm = make_muladd(type, m, 0x2);
-         const struct code_stats code =
-            compile(dxt, build_muladd(dxt, &mm, 128, 128, 1));
-         /* The bias of signed operands only pays off with DOT8, so compare them
-          * with unsigned scalar code, too.
-          */
-         const struct muladd ref = make_muladd(
-            type == GLSL_TYPE_INT8 ? GLSL_TYPE_UINT8 : type, m, 0x2);
-         const struct code_stats scalar =
-            compile_scalar(dxt, build_muladd(dxt, &ref, 128, 128, 1));
-         check(!scalar.dot8 && !scalar.fmad_dot2, "scalar code isn't scalar");
+/* The shaders to check the code of, and the most registers each may take: the
+ * more it takes, the fewer workgroups run at a time.
+ */
+static const struct {
+   const char *name;
+   enum chain chain;
+   unsigned multiplies; /* In the code. */
+   unsigned max_temps;
+} code_variants[] = {
+   { "once", CHAIN_STRAIGHT, 1, 72 },
+   { "chain", CHAIN_STRAIGHT, MAX_MULTIPLIES, 96 },
+   { "loop", CHAIN_LOOP, 1, 72 },
+};
 
-         /* 16 products for each of the lane's result components. */
-         const unsigned macs = m * 16 / 128 * 16;
-         if (type == GLSL_TYPE_FLOAT16) {
-            check(code.fmad_dot2 == macs / 2 && code.fmad == code.fmad_dot2,
-                  "%u dot2 of %u FMADs, expected %u", code.fmad_dot2, code.fmad,
-                  macs / 2);
-            check(code.dot8 == 0, "unexpected DOT8");
-         } else {
-            /* Signed operands add the byte sums of a row and each column. */
-            const unsigned sums =
-               type == GLSL_TYPE_INT8 ? 4 + m * 16 / 128 * 4 : 0;
-            check(code.dot8 == macs / 4 + sums, "%u DOT8s, expected %u",
-                  code.dot8, macs / 4 + sums);
-            check(code.fmad == 0, "unexpected FMAD");
-         }
+static void test_code_config(pco_ctx *ctx, const char *core,
+                             enum glsl_base_type type, unsigned m, unsigned k)
+{
+   set_test_name("code %-4s %s %ux16x%u", core, type_name(type), m, k);
+   /* Everything contiguous in memory: A and C by row, B by column. */
+   const struct muladd mm = make_muladd(type, m, k, 0x2);
+   /* The bias of signed operands only pays off with DOT8, so compare them with
+    * unsigned scalar code, too.
+    */
+   const struct muladd ref = make_muladd(
+      type == GLSL_TYPE_INT8 ? GLSL_TYPE_UINT8 : type, m, k, 0x2);
+   const struct code_stats scalar = compile_scalar(
+      ctx, build_muladd(ctx, &ref, 128, 128, 1, CHAIN_STRAIGHT));
+   check(!scalar.dot8 && !scalar.fmad_dot2, "scalar code isn't scalar");
+
+   /* K products for each of the lane's result components. */
+   const unsigned comps = m * 16 / 128;
+   const unsigned macs = comps * k;
+   const unsigned want_dot2 = type == GLSL_TYPE_FLOAT16 ? macs / 2 : 0;
+   /* Signed operands add the byte sums of a row and each column. */
+   const unsigned want_dot8 = type == GLSL_TYPE_FLOAT16 ? 0
+                              : type == GLSL_TYPE_INT8
+                                 ? macs / 4 + (1 + comps) * k / 4
+                                 : macs / 4;
+
+   printf("  %-23s %3u dot2 %3u DOT8, packets/temps:", test_name, want_dot2,
+          want_dot8);
+   for (unsigned v = 0; v < ARRAY_SIZE(code_variants); ++v) {
+      const char *name = code_variants[v].name;
+      const enum chain chain = code_variants[v].chain;
+      const unsigned n = code_variants[v].multiplies;
+      const struct code_stats code =
+         compile(ctx, build_muladd(ctx, &mm, 128, 128, n, chain), true);
+
+      check(code.fmad_dot2 == n * want_dot2 && code.fmad == n * want_dot2,
+            "%s: %u dot2 of %u FMADs, expected %u", name, code.fmad_dot2,
+            code.fmad, n * want_dot2);
+      check(code.dot8 == n * want_dot8, "%s: %u DOT8s, expected %u", name,
+            code.dot8, n * want_dot8);
+      check(!code.spilled_temps && code.temps <= code_variants[v].max_temps,
+            "%s: %u temps, %u spilled", name, code.temps, code.spilled_temps);
+      printf(" %s %4u/%2u", name, code.packets, code.temps);
+
+      if (n == 1) {
+         /* The loads have already waited for their data. */
+         const struct code_stats unordered = compile(
+            ctx, build_muladd(ctx, &mm, 128, 128, n, chain), false);
+         check(code.packets == unordered.packets,
+               "%s: %u packets, %u without a barrier after the loads", name,
+               code.packets, unordered.packets);
+      }
+      if (n == 1 && chain == CHAIN_STRAIGHT) {
          check(code.packets < scalar.packets, "%u packets, scalar takes %u",
                code.packets, scalar.packets);
-         printf("  %-20s %4u packets (%3u FMAD dot2, %2u DOT8), scalar %4u\n",
-                test_name, code.packets, code.fmad_dot2, code.dot8, scalar.packets);
+      }
+   }
+   printf(", scalar %u\n", scalar.packets);
 
-         /* The other Volcanic core folds the same dot products. */
-         const struct code_stats other =
-            compile(cxtp, build_muladd(cxtp, &mm, 128, 128, 1));
-         check(other.fmad_dot2 == code.fmad_dot2 && other.fmad == code.fmad &&
-                  other.dot8 == code.dot8,
-               "CXTP: %u dot2 of %u FMADs, %u DOT8s", other.fmad_dot2,
-               other.fmad, other.dot8);
+   /* Other layouts and several subgroups must at least compile. */
+   const struct muladd swapped = make_muladd(type, m, k, 0xd);
+   compile(ctx, build_muladd(ctx, &swapped, 128, 128, 2, CHAIN_STRAIGHT), true);
+   compile(ctx, build_muladd(ctx, &mm, 256, 128, 1, CHAIN_STRAIGHT), true);
+   compile(ctx, build_muladd(ctx, &swapped, 256, 128, 1, CHAIN_STRAIGHT), true);
+}
 
-         /* Other layouts and several subgroups must at least compile. */
-         const struct muladd swapped = make_muladd(type, m, 0xd);
-         compile(dxt, build_muladd(dxt, &swapped, 128, 128, 2));
-         compile(dxt, build_muladd(dxt, &mm, 256, 128, 1));
-         compile(cxtp, build_muladd(cxtp, &swapped, 256, 128, 1));
+static void test_code(pco_ctx *ctx, const char *core)
+{
+   for (unsigned t = 0; t < ARRAY_SIZE(operand_types); ++t) {
+      for (unsigned m = 16; m <= 64; m *= 4) {
+         for (unsigned k = 16; k <= 32; k *= 2)
+            test_code_config(ctx, core, operand_types[t], m, k);
       }
    }
 }
@@ -1099,7 +1388,8 @@ int main(void)
 
    test_muladd(dxt, cxtp);
    test_other_ops(dxt);
-   test_code(dxt, cxtp);
+   test_code(dxt, "DXT");
+   test_code(cxtp, "CXTP");
 
    ralloc_free(cxtp);
    ralloc_free(dxt);
