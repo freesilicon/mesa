@@ -34,6 +34,7 @@ struct in_memory_desc {
    pco_ref base_lo;
    pco_ref base_hi;
    pco_ref buf_off; /** Null if the buffer offset is known to be zero. */
+   nir_block *block; /** Block that loaded it. */
 };
 
 /** Translation context. */
@@ -55,7 +56,8 @@ typedef struct _trans_ctx {
    BITSET_WORD *float_types; /** NIR SSA float vars. */
    BITSET_WORD *int_types; /** NIR SSA int vars. */
 
-   struct util_dynarray in_memory_descs; /** in_memory_desc, current block. */
+   struct util_dynarray in_memory_descs; /** in_memory_desc, current function. */
+   nir_block *nir_block; /** Block being translated. */
 } trans_ctx;
 
 /* Forward declarations. */
@@ -1090,12 +1092,13 @@ static void trans_in_memory_buffer_addr(trans_ctx *tctx,
    const pco_binding_data *bdata = &common->desc_sets[desc_set].bindings[binding];
 
    /* A descriptor can't change while the shader that uses it is running, so
-    * every access through it in this block can share one load.
+    * every access it dominates can share one load.
     */
    struct in_memory_desc desc = {
       .desc_set = desc_set,
       .binding = binding,
       .elem = const_elem,
+      .block = tctx->nir_block,
    };
    bool found = false;
    if (!is_dynidx) {
@@ -1103,7 +1106,8 @@ static void trans_in_memory_buffer_addr(trans_ctx *tctx,
                              struct in_memory_desc,
                              prev) {
          if (prev->desc_set == desc_set && prev->binding == binding &&
-             prev->elem == const_elem) {
+             prev->elem == const_elem &&
+             nir_block_dominates(prev->block, tctx->nir_block)) {
             desc = *prev;
             found = true;
             break;
@@ -6112,7 +6116,7 @@ static pco_block *trans_block(trans_ctx *tctx,
 
    tctx->b = pco_builder_create(tctx->func, pco_cursor_after_block(block));
 
-   util_dynarray_clear(&tctx->in_memory_descs);
+   tctx->nir_block = nblock;
    nir_foreach_instr (ninstr, nblock) {
       trans_instr(tctx, ninstr);
    }
@@ -6249,6 +6253,7 @@ static pco_func *trans_func(trans_ctx *tctx, nir_function_impl *impl)
    nir_gather_types(impl, tctx->float_types, tctx->int_types);
 
    util_dynarray_init(&tctx->in_memory_descs, NULL);
+   nir_metadata_require(impl, nir_metadata_dominance);
 
    tctx->flag = PCO_CF_NODE_FLAG_BODY;
    trans_cf_nodes(tctx, &func->cf_node, &func->body, &impl->body);
