@@ -94,6 +94,40 @@ track(struct pvr_kick_prof *prof, enum pvr_kick_kind kind, uint32_t deps,
 }
 
 static void
+track_compute(struct pvr_kick_prof *prof, enum pvr_kick_kind kind,
+              uint32_t origins, uint32_t first, uint32_t last,
+              uint64_t submit_ns, uint64_t end_ns)
+{
+   const struct pvr_kick_info info = {
+      .submit_ns = submit_ns, .dispatches = 2U, .kind = kind,
+      .deps = PVR_KICK_DEP(COMP), .origins = origins,
+      .geom_hash = { first, last },
+   };
+   pvr_kick_prof_track(prof, &info, fake_fence_fd(1, end_ns));
+}
+
+/* Ends the window and returns what it logs. */
+static void
+read_log(struct pvr_kick_prof *prof, char *text, size_t size)
+{
+   FILE *log = tmpfile();
+   CHECK(log != NULL);
+   const int saved_stderr = dup(STDERR_FILENO);
+   fflush(stderr);
+   CHECK(dup2(fileno(log), STDERR_FILENO) >= 0);
+   prof->window_start_ns = 0U;
+   pvr_kick_prof_begin_submit(prof);
+   fflush(stderr);
+   CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+   close(saved_stderr);
+   memset(text, 0, size);
+   rewind(log);
+   CHECK(fread(text, 1, size - 1U, log) > 0U);
+   fclose(log);
+   fputs(text, stdout);
+}
+
+static void
 test_kick_prof_disabled(void)
 {
    unsetenv("FREEPVR_KICK_PROFILE");
@@ -193,21 +227,8 @@ test_kick_prof_intervals(void)
    CHECK(prof->stats[PVR_KICK_COMP_MAIN].count == 3U);
 
    /* The log is complete, and starts a new window. */
-   FILE *log = tmpfile();
-   CHECK(log != NULL);
-   const int saved_stderr = dup(STDERR_FILENO);
-   fflush(stderr);
-   CHECK(dup2(fileno(log), STDERR_FILENO) >= 0);
-   prof->window_start_ns = 0U;
-   pvr_kick_prof_begin_submit(prof);
-   fflush(stderr);
-   CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
-   close(saved_stderr);
-   char text[4096] = { 0 };
-   rewind(log);
-   CHECK(fread(text, 1, sizeof(text) - 1U, log) > 0U);
-   fclose(log);
-   fputs(text, stdout);
+   char text[4096];
+   read_log(prof, text, sizeof(text));
    CHECK(strstr(text, " kicks=9 untimed=2 pending=0"
                       " busy_ms=62.000 resets=0(untracked)\n"));
    CHECK(strstr(text, " comp.main n=3 total_ms=44.000 "));
@@ -224,6 +245,78 @@ test_kick_prof_intervals(void)
 
    pvr_kick_prof_destroy(prof);
    CHECK(count_open_fds() == fds_before);
+}
+
+/* Compute time is broken down by what it was for, and by shader. */
+static void
+test_kick_prof_origins(void)
+{
+   const uint32_t app = PVR_KICK_ORIGIN_APP;
+   const uint32_t b2i = PVR_KICK_ORIGIN_B2I;
+   const enum pvr_kick_kind comp_main = PVR_KICK_COMP_MAIN;
+   struct pvr_kick_prof *prof = pvr_kick_prof_create();
+   CHECK(prof != NULL);
+   pvr_kick_prof_begin_submit(prof);
+
+   track_compute(prof, comp_main, app, 0xc1U, 0xc2U, 100U * MS, 110U * MS);
+   track_compute(prof, comp_main, app, 0xc1U, 0xc2U, 110U * MS, 122U * MS);
+   track_compute(prof, comp_main, app, 0xc3U, 0xc3U, 122U * MS, 123U * MS);
+   track_compute(prof, comp_main, b2i, 0xd1U, 0xd1U, 123U * MS, 126U * MS);
+   track_compute(prof, comp_main, PVR_KICK_ORIGIN_CI, 0xd2U, 0xd2U,
+                 126U * MS, 130U * MS);
+   track_compute(prof, comp_main, PVR_KICK_ORIGIN_BUF, 0U, 0U,
+                 130U * MS, 132U * MS);
+   /* Charged once, to the combination. */
+   track_compute(prof, comp_main, app | b2i, 0xd1U, 0xc1U, 132U * MS, 139U * MS);
+   track_compute(prof, PVR_KICK_COMP_PRE, PVR_KICK_ORIGIN_GS_PRE, 0xe1U, 0xe2U,
+                 139U * MS, 144U * MS);
+   track(prof, PVR_KICK_GEOM, PVR_KICK_DEP(GEOM), 1U, 144U * MS, 1, 146U * MS);
+
+   char text[8192];
+   read_log(prof, text, sizeof(text));
+   CHECK(strstr(text, " comp.main n=7 total_ms=39.000 "));
+   CHECK(strstr(text, " comp.pre n=1 total_ms=5.000 "));
+   CHECK(strstr(text, " src comp.main app ms=23.000 n=3\n"));
+   CHECK(strstr(text, " src comp.main b2i ms=3.000 n=1\n"));
+   CHECK(strstr(text, " src comp.main ci ms=4.000 n=1\n"));
+   CHECK(strstr(text, " src comp.main buf ms=2.000 n=1\n"));
+   CHECK(strstr(text, " src comp.main app+b2i ms=7.000 n=1\n"));
+   CHECK(strstr(text, " src comp.pre gs_pre ms=5.000 n=1\n"));
+   CHECK(!strstr(text, " src geom ") && !strstr(text, " cs geom "));
+   CHECK(strstr(text, " cs comp.main app ms=22.000 n=2"
+                      " first=000000c1 last=000000c2\n"));
+   CHECK(strstr(text, " cs comp.main app ms=1.000 n=1"
+                      " first=000000c3 last=000000c3\n"));
+   CHECK(strstr(text, " cs comp.main app+b2i ms=7.000 n=1"
+                      " first=000000d1 last=000000c1\n"));
+   CHECK(strstr(text, " cs comp.pre gs_pre ms=5.000 n=1"
+                      " first=000000e1 last=000000e2\n"));
+   CHECK(strstr(text, " top1 comp.main ms=12.000 "));
+   CHECK(strstr(text, " first=000000c1/00000000 last=000000c2/00000000"
+                      " src=app\n"));
+   CHECK(strstr(text, " first=000000d1/00000000 last=000000c1/00000000"
+                      " src=app+b2i\n"));
+
+   /* The next window starts empty. Its shader table overflows, which must not
+    * lose any time from the totals by origin.
+    */
+   CHECK(prof->shader_count == 0U);
+   for (uint32_t i = 0U; i < PVR_KICK_PROF_SHADERS + 10U; i++) {
+      track_compute(prof, comp_main, app, 1U + i, 1U + i, (200U + i) * MS,
+                    (201U + i) * MS);
+   }
+   pvr_kick_prof_drain(prof);
+   CHECK(prof->shader_count == PVR_KICK_PROF_SHADERS);
+   CHECK(prof->origins[comp_main][app].count == PVR_KICK_PROF_SHADERS + 10U);
+   CHECK(prof->origins[comp_main][app].total_ns ==
+         prof->stats[comp_main].total_ns);
+
+   /* All names fit. */
+   char buf[40];
+   CHECK(!strcmp(pvr_kick_origin_str((1U << PVR_KICK_ORIGIN_COUNT) - 1U, buf),
+                 "app+gs_pre+b2i+ci+i2b+buf+other"));
+   CHECK(!strcmp(pvr_kick_origin_str(0U, buf), "-"));
+   pvr_kick_prof_destroy(prof);
 }
 
 /* The firmware reports resets through memory, not through the fence. */
@@ -1053,6 +1146,7 @@ main(void)
    test_kick_prof_disabled();
    test_kick_prof_histogram();
    test_kick_prof_intervals();
+   test_kick_prof_origins();
    test_kick_prof_resets();
    test_kick_prof_bounds();
    close(g_null_fd);

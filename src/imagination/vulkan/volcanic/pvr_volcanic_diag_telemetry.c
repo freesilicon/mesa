@@ -999,6 +999,11 @@ void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch)
  * reports the reason and the job of the latest reset only, so resets that
  * follow each other between two submissions are counted once.
  *
+ * Compute time is also broken down by what the dispatches were for ("src"), and
+ * by shader ("cs"). A kick cannot be split, so one with several origins is
+ * charged once, to that combination: the src totals add up to the comp.* totals.
+ * The cs table is bounded, and kicks that do not fit are only missing there.
+ *
  * All memory is allocated with the queue. The ring bounds the number of fds
  * held; a kick that does not fit is counted as untimed, and so is the first
  * later kick that depends on it, since its start is then unknown.
@@ -1009,6 +1014,7 @@ void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch)
 #define PVR_KICK_PROF_TOP       5U
 #define PVR_KICK_PROF_FENCES    8U
 #define PVR_KICK_PROF_RESETS    8U
+#define PVR_KICK_PROF_SHADERS   64U
 
 /* Histogram of microseconds: 16 linear buckets, then 16 per power of two, so a
  * percentile is within about 3%.
@@ -1048,6 +1054,15 @@ struct pvr_kick_stats {
    uint32_t hist[PVR_KICK_HIST_BUCKETS];
 };
 
+/* Compute kicks with the same kind, origins, and first and last shader. */
+struct pvr_kick_shader {
+   uint64_t count;
+   uint64_t total_ns;
+   enum pvr_kick_kind kind;
+   uint32_t origins;
+   uint32_t hash[2];
+};
+
 struct pvr_kick_prof {
    mtx_t mtx;
    uint32_t id;
@@ -1076,6 +1091,12 @@ struct pvr_kick_prof {
    struct pvr_kick_stats stats[PVR_KICK_KIND_COUNT];
    struct pvr_kick_top top[PVR_KICK_PROF_TOP];
    uint32_t top_count;
+   struct {
+      uint64_t count;
+      uint64_t total_ns;
+   } origins[PVR_KICK_KIND_COUNT][1U << PVR_KICK_ORIGIN_COUNT];
+   struct pvr_kick_shader shaders[PVR_KICK_PROF_SHADERS];
+   uint32_t shader_count;
 };
 
 static const struct {
@@ -1207,6 +1228,45 @@ static bool pvr_kick_prof_was_reset(const struct pvr_kick_prof *prof,
    return false;
 }
 
+/* E.g. "app+b2i", or "-" for none. */
+static const char *pvr_kick_origin_str(uint32_t origins, char buf[static 40])
+{
+   static const char *const names[PVR_KICK_ORIGIN_COUNT] = {
+      "app", "gs_pre", "b2i", "ci", "i2b", "buf", "other",
+   };
+   uint32_t n = 0U;
+   u_foreach_bit (b, origins)
+      n += snprintf(&buf[n], 40U - n, "%s%s", n != 0U ? "+" : "", names[b]);
+   return n != 0U ? buf : "-";
+}
+
+static void pvr_kick_prof_record_compute(struct pvr_kick_prof *prof,
+                                         const struct pvr_kick_info *info,
+                                         uint64_t dur_ns)
+{
+   prof->origins[info->kind][info->origins].count++;
+   prof->origins[info->kind][info->origins].total_ns += dur_ns;
+
+   uint32_t i = 0U;
+   while (i < prof->shader_count &&
+          (prof->shaders[i].kind != info->kind ||
+           prof->shaders[i].origins != info->origins ||
+           prof->shaders[i].hash[0] != info->geom_hash[0] ||
+           prof->shaders[i].hash[1] != info->geom_hash[1]))
+      i++;
+   if (i == PVR_KICK_PROF_SHADERS)
+      return;
+   if (i == prof->shader_count) {
+      prof->shaders[prof->shader_count++] = (struct pvr_kick_shader){
+         .kind = info->kind,
+         .origins = info->origins,
+         .hash = { info->geom_hash[0], info->geom_hash[1] },
+      };
+   }
+   prof->shaders[i].count++;
+   prof->shaders[i].total_ns += dur_ns;
+}
+
 static void pvr_kick_prof_record(struct pvr_kick_prof *prof,
                                  const struct pvr_kick_record *rec,
                                  uint64_t start_ns,
@@ -1223,6 +1283,8 @@ static void pvr_kick_prof_record(struct pvr_kick_prof *prof,
    stats->total_ns += dur_ns;
    stats->max_ns = MAX2(stats->max_ns, dur_ns);
    stats->hist[pvr_kick_hist_bucket(dur_ns)]++;
+   if (rec->info.kind == PVR_KICK_COMP_MAIN || rec->info.kind == PVR_KICK_COMP_PRE)
+      pvr_kick_prof_record_compute(prof, &rec->info, dur_ns);
 
    uint32_t pos = prof->top_count;
    while (pos > 0U && prof->top[pos - 1U].dur_ns < dur_ns)
@@ -1304,6 +1366,27 @@ static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
                         pvr_kick_percentile_ns(stats, 95U) / 1e6,
                         stats->max_ns / 1e6);
    }
+   char origins[40];
+   for (uint32_t kind = 0U; kind < PVR_KICK_KIND_COUNT; kind++) {
+      for (uint32_t i = 0U; i < ARRAY_SIZE(prof->origins[kind]); i++) {
+         if (prof->origins[kind][i].count == 0U)
+            continue;
+         pvr_kick_prof_log("q=%u src %s %s ms=%.3f n=%" PRIu64, prof->id,
+                           pvr_kick_kinds[kind].name,
+                           pvr_kick_origin_str(i, origins),
+                           prof->origins[kind][i].total_ns / 1e6,
+                           prof->origins[kind][i].count);
+      }
+   }
+   for (uint32_t i = 0U; i < prof->shader_count; i++) {
+      const struct pvr_kick_shader *cs = &prof->shaders[i];
+      pvr_kick_prof_log("q=%u cs %s %s ms=%.3f n=%" PRIu64
+                        " first=%08x last=%08x",
+                        prof->id, pvr_kick_kinds[cs->kind].name,
+                        pvr_kick_origin_str(cs->origins, origins),
+                        cs->total_ns / 1e6, cs->count, cs->hash[0],
+                        cs->hash[1]);
+   }
    for (uint32_t i = 0U; i < prof->top_count; i++) {
       const struct pvr_kick_record *rec = &prof->top[i].rec;
       const struct pvr_kick_info *info = &rec->info;
@@ -1317,17 +1400,22 @@ static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
       flags[n] = '\0';
       pvr_kick_prof_log("q=%u top%u %s ms=%.3f submit=%" PRIu64
                         " pass=%u job=%u rt=%ux%ux%u draws=%u disp=%u flags=%s"
-                        " wait_ms=%.3f first=%08x/%08x last=%08x/%08x",
+                        " wait_ms=%.3f first=%08x/%08x last=%08x/%08x%s%s",
                         prof->id, i + 1U, pvr_kick_kinds[info->kind].name,
                         prof->top[i].dur_ns / 1e6, rec->submit_id, rec->pass,
                         info->job_num, info->width, info->height, info->samples,
                         info->draws, info->dispatches, n != 0U ? flags : "-",
                         prof->top[i].wait_ns / 1e6, info->geom_hash[0],
                         info->frag_hash[0], info->geom_hash[1],
-                        info->frag_hash[1]);
+                        info->frag_hash[1], info->origins != 0U ? " src=" : "",
+                        info->origins != 0U
+                           ? pvr_kick_origin_str(info->origins, origins)
+                           : "");
    }
 
    memset(prof->stats, 0, sizeof(prof->stats));
+   memset(prof->origins, 0, sizeof(prof->origins));
+   prof->shader_count = 0U;
    prof->top_count = 0U;
    prof->untimed = 0U;
    prof->resets = 0U;

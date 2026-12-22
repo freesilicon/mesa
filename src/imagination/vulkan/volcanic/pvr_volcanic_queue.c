@@ -2151,7 +2151,7 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
    }
 
    if (unlikely(prof)) {
-      const struct pvr_kick_info info = {
+      struct pvr_kick_info info = {
          .submit_ns = kick_ns,
          .job_num = submit_info.job_num,
          .dispatches = sub_cmd->dispatch_count,
@@ -2166,7 +2166,9 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
             (sub_cmd->uses_barrier ? PVR_KICK_FLAG_BARRIER : 0U) |
             (sub_cmd->has_mem_write ? PVR_KICK_FLAG_MEM_WRITE : 0U) |
             (sub_cmd->writes_external_bo ? PVR_KICK_FLAG_EXTERNAL : 0U),
+         .origins = sub_cmd->prof_origins,
       };
+      memcpy(info.geom_hash, sub_cmd->prof_geom_hash, sizeof(info.geom_hash));
       pvr_volcanic_prof_track_kick(device, prof, &info, signal_sync);
    }
 

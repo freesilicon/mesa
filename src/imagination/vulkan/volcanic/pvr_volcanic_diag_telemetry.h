@@ -220,6 +220,18 @@ enum pvr_kick_flag {
    PVR_KICK_FLAG_RESET = 1U << 6, /* r: set by the profiler */
 };
 
+/* What the dispatches of a compute kick are for. */
+enum pvr_kick_origin {
+   PVR_KICK_ORIGIN_APP = 1U << 0, /* vkCmdDispatch*() */
+   PVR_KICK_ORIGIN_GS_PRE = 1U << 1, /* Lowered tessellation/geometry shaders. */
+   PVR_KICK_ORIGIN_B2I = 1U << 2, /* Buffer to image copy. */
+   PVR_KICK_ORIGIN_CI = 1U << 3, /* Image to image copy. */
+   PVR_KICK_ORIGIN_I2B = 1U << 4, /* Image to buffer copy. */
+   PVR_KICK_ORIGIN_BUF = 1U << 5, /* Buffer copy, fill, update, query results. */
+   PVR_KICK_ORIGIN_OTHER = 1U << 6, /* Anything else, e.g. indirect draw packing. */
+};
+#define PVR_KICK_ORIGIN_COUNT 7U
+
 struct pvr_kick_info {
    uint64_t submit_ns; /* CLOCK_MONOTONIC, taken just before the kick. */
    uint32_t job_num; /* Shared by the geometry and fragment kicks of a pass. */
@@ -231,8 +243,11 @@ struct pvr_kick_info {
    enum pvr_kick_kind kind;
    uint32_t deps; /* PVR_KICK_DEP() mask of engines this kick waited on. */
    uint32_t flags; /* enum pvr_kick_flag */
+   uint32_t origins; /* enum pvr_kick_origin mask, compute only. */
    /* SPIR-V hashes, as in FreePVRStats, for the first and last draw: the last
     * pre-rasterization stage and the fragment shader. 0 is none or unknown.
+    * For compute, geom_hash is for the first and last dispatch with a hash: the
+    * compute shader, or the last pre-rasterization stage for a pre-pass.
     */
    uint32_t geom_hash[2];
    uint32_t frag_hash[2];

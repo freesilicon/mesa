@@ -5290,6 +5290,12 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
 
       pco_get_target_info(dev_info, &pipeline->target_info);
       pipeline->binary_encoded = false;
+      if (unlikely(device->queues && device->queues[0].kick_prof)) {
+         uint32_t words;
+         pvr_volcanic_diag_stage_hash_words(&info->stage,
+                                            &pipeline->compute.prof_hash,
+                                            &words);
+      }
 
       const bool capture_ir =
          (info->flags &
