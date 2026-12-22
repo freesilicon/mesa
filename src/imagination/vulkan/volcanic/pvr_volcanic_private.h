@@ -1035,6 +1035,7 @@ struct pvr_volcanic_sub_cmd {
    bool spec_tess_hw_ind;
    uint8_t spec_load_replay_mode;
    uint32_t indirect_cs_end;
+   uint32_t spec_rej_rec_mask;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
    enum pvr_event_type event_type;
@@ -1845,6 +1846,10 @@ bool pvr_volcanic_sub_cmd_only_needs_tess_cdm_draws(
    const struct pvr_volcanic_sub_cmd *sub_cmd);
 bool pvr_volcanic_sub_cmd_can_speculate_tess(
    const struct pvr_volcanic_sub_cmd *sub_cmd);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+uint32_t pvr_volcanic_sub_cmd_spec_reject_mask(
+   const struct pvr_volcanic_sub_cmd *sub_cmd);
+#endif
 uint32_t pvr_volcanic_sub_cmd_collect_tess_draw_cmds(
    const struct pvr_volcanic_sub_cmd *sub_cmd,
    struct pvr_volcanic_tess_draw_cmd **out,
