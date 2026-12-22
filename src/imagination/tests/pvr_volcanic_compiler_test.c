@@ -7047,18 +7047,21 @@ static void test_volcanic_gfx_wait_and_f16_tail(pco_ctx *ctx)
    char *saved_mov = mov_wf_env ? strdup(mov_wf_env) : NULL;
    assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
 
-   /* 1. Graphics mov_wf on int_to_float conversions (S32=66, S8888=70, U32=84)
-    * avoids D0 desched-fence and allows W0->W1 rename before DMA.LD.
+   /* 1. TEMP int_to_float conversions (S32=66, S8888=70, U32=84) use wait
+    * fences on compute only. VS/FS keep the D0 handoff whatever the option says.
     */
-   for (unsigned s = 0; s < 2; s++) {
-      mesa_shader_stage stage = s ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
-      unsigned nops[2] = { 0 };
-      unsigned bytes[2] = { 0 };
+   static const mesa_shader_stage mov_stages[] = {
+      MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE,
+   };
+   static const uint16_t mov_fmts[] = { 66, 84, 70 };
+   for (unsigned s = 0; s < ARRAY_SIZE(mov_stages); s++) {
       for (unsigned off = 0; off < 2; off++) {
+         const bool compute = mov_stages[s] == MESA_SHADER_COMPUTE;
+         const bool mov_wf = compute && !off;
          assert(setenv("PVR_VOLCANIC_MOV_WF", off ? "0" : "1", 1) == 0);
-         nir_builder nir = nir_builder_init_simple_shader(stage,
+         nir_builder nir = nir_builder_init_simple_shader(mov_stages[s],
                                                           pco_ctx_nir_options(ctx),
-                                                          "volcanic_gfx_mov_wf");
+                                                          "volcanic_mov_wf");
          pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
          util_dynarray_init(&shader->binary, shader);
          shader->data.common.temps = 24;
@@ -7081,35 +7084,33 @@ static void test_volcanic_gfx_wait_and_f16_tail(pco_ctx *ctx)
          pco_nop(&b, .end = true);
 
          assert(pco_encode_volcanic_shader(ctx, shader));
-         nops[off] = shader->data.volcanic.ctrl_nops;
-         bytes[off] = shader->binary.size;
-
-         if (!off) {
-            struct volcanic_test_stream stream = {
-               .words = shader->binary.data,
-               .count = shader->binary.size / sizeof(uint32_t),
-            };
+         struct volcanic_test_stream stream = {
+            .words = shader->binary.data,
+            .count = shader->binary.size / sizeof(uint32_t),
+         };
+         for (unsigned i = 0; i < ARRAY_SIZE(mov_fmts); i++) {
             struct pco_volcanic_mov mov;
             EXPECT_PACKET(&stream, mov, mov);
-            assert(mov.sf == 4 && mov.fence_set == 0 && mov.fence_wait == 0 &&
-                   mov.idx_addr.index == 66);
-            EXPECT_PACKET(&stream, mov, mov);
-            assert(mov.sf == 5 && mov.fence_set == 0 && mov.fence_wait == 1 &&
-                   mov.idx_addr.index == 84);
-            EXPECT_PACKET(&stream, mov, mov);
-            assert(mov.sf == 4 && mov.fence_set == 0 && mov.fence_wait == 2 &&
-                   mov.idx_addr.index == 70);
-            struct pco_volcanic_dma dma;
-            EXPECT_PACKET(&stream, dma, dma);
-            assert(dma.op == PCO_VOLCANIC_DMA_LD && dma.sf == 2 &&
-                   dma.fence_set == 2 && dma.fence_wait == 1);
-            expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 0);
-            assert(!stream.count);
+            assert(mov.idx_addr.index == mov_fmts[i]);
+            if (mov_wf) {
+               assert(mov.sf == (i == 1 ? 4 : 5) && mov.fence_set == 0 &&
+                      mov.fence_wait == (i == 0 ? 0 : i == 1 ? 2 : 1));
+            } else {
+               assert(mov.sf == 1 && mov.fence_set == 1 && mov.fence_wait == 0);
+               /* Graphics drains D0 before reusing it. */
+               if (!compute && i < 2)
+                  expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
+            }
          }
+         struct pco_volcanic_dma dma;
+         EXPECT_PACKET(&stream, dma, dma);
+         assert(dma.op == PCO_VOLCANIC_DMA_LD && dma.sf == (compute ? 1 : 2) &&
+                dma.fence_set == (compute ? 1 : 2) &&
+                dma.fence_wait == (mov_wf ? 2 : compute ? 0 : 1));
+         expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 0);
+         assert(!stream.count);
          ralloc_free(nir.shader);
       }
-      assert(nops[0] <= nops[1]);
-      assert(bytes[0] <= bytes[1]);
    }
    assert(unsetenv("PVR_VOLCANIC_MOV_WF") == 0);
 
