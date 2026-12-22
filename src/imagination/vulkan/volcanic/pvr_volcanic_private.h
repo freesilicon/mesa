@@ -85,6 +85,7 @@ struct pvr_volcanic_render_ctx {
    struct pvr_bo *geom_state_bo;
    struct pvr_bo *context_state_3d_bo;
    struct pvr_bo *sr_state_bo;
+   struct pvr_bo *reset_status_bo; /* Only allocated for the kick profiler. */
    struct pvr_suballoc_bo *csw_store_usc_bo[2];
    struct pvr_pds_upload csw_store_pds[2];
    struct pvr_pds_upload csw_resume_pds[2];
@@ -412,6 +413,10 @@ struct pvr_volcanic_pipeline {
          struct pvr_volcanic_pipeline *tcs_cs_pipeline;
          struct pvr_volcanic_pipeline *tess_gen_pipeline;
          struct pvr_volcanic_pipeline *tes_cs_pipeline;
+
+         /* SPIR-V hashes, only set while the kick profiler is enabled. */
+         uint32_t prof_geom_hash;
+         uint32_t prof_frag_hash;
 
          uint8_t *vs_binary_copy;
          uint32_t vs_binary_size;
@@ -1084,6 +1089,10 @@ struct pvr_volcanic_sub_cmd {
    uint8_t spec_stencil_read_mask;
    uint32_t indirect_cs_end;
    uint32_t spec_rej_rec_mask;
+   /* Shaders of the first and last draw, for the kick profiler. */
+   uint32_t prof_geom_hash[2];
+   uint32_t prof_frag_hash[2];
+   bool prof_tess;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
    enum pvr_event_type event_type;
@@ -1949,6 +1958,7 @@ void pvr_volcanic_shmem_pool_free_unquiesced_host(struct pvr_device *device);
 VkResult pvr_volcanic_render_ctx_create(
    struct pvr_device *device,
    enum pvr_winsys_ctx_priority priority,
+   bool track_resets,
    struct pvr_volcanic_render_ctx **ctx_out);
 void pvr_volcanic_render_ctx_destroy(struct pvr_volcanic_render_ctx *ctx);
 

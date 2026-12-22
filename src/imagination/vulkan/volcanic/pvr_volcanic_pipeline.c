@@ -28,6 +28,7 @@
 #include "pvr_formats.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_queue.h"
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_diag_telemetry.h"
 #include "pvr_volcanic_private.h"
@@ -4670,6 +4671,48 @@ pvr_volcanic_diag_stage_hash_words(const VkPipelineShaderStageCreateInfo *stage_
    }
    *hash_out = hash;
    *words_out = words;
+}
+
+/* Name the shaders of a pass in the kick profiler's log. */
+static void
+pvr_volcanic_prof_hash_shaders(const struct pvr_device *device,
+                               struct pvr_volcanic_pipeline *pipeline,
+                               const VkGraphicsPipelineCreateInfo *info,
+                               const VkGraphicsPipelineLibraryCreateInfoEXT *gpl_info,
+                               const VkPipelineLibraryCreateInfoKHR *lib_info)
+{
+   if (likely(!device->queues || !device->queues[0].kick_prof))
+      return;
+
+   /* pStages is ignored without either of the shader subsets. */
+   const bool has_libs = lib_info && lib_info->libraryCount > 0U;
+   const bool has_stages =
+      gpl_info ? (gpl_info->flags &
+                  (VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+                   VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) != 0U
+               : !has_libs;
+
+   for (uint32_t i = 0U; has_libs && i < lib_info->libraryCount; i++) {
+      VK_FROM_HANDLE(pvr_volcanic_pipeline, lib, lib_info->pLibraries[i]);
+      if (lib && lib->graphics.prof_geom_hash)
+         pipeline->graphics.prof_geom_hash = lib->graphics.prof_geom_hash;
+      if (lib && lib->graphics.prof_frag_hash)
+         pipeline->graphics.prof_frag_hash = lib->graphics.prof_frag_hash;
+   }
+
+   VkShaderStageFlags last_geom_stage = 0U;
+   for (uint32_t i = 0U; has_stages && i < info->stageCount; i++) {
+      const VkPipelineShaderStageCreateInfo *stage = &info->pStages[i];
+      uint32_t hash, words;
+      if (stage->stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+         pvr_volcanic_diag_stage_hash_words(stage, &hash, &words);
+         pipeline->graphics.prof_frag_hash = hash;
+      } else if (stage->stage > last_geom_stage) {
+         last_geom_stage = stage->stage;
+         pvr_volcanic_diag_stage_hash_words(stage, &hash, &words);
+         pipeline->graphics.prof_geom_hash = hash;
+      }
+   }
 }
 
 static void
@@ -9448,6 +9491,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          vk_find_struct_const(info->pNext, GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT);
       const VkPipelineLibraryCreateInfoKHR *lib_info =
          vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
+      pvr_volcanic_prof_hash_shaders(device, pipeline, info, gpl_info, lib_info);
       const bool is_gpl_or_linked =
          (pipeline->pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0 ||
          (lib_info && lib_info->libraryCount > 0U);
