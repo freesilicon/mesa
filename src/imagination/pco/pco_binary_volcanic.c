@@ -4131,8 +4131,10 @@ static bool vemit_emi(struct vemit_ctx *vc, struct pco_volcanic_emi e)
       e.fence_set = 1U;
       e.fence_wait |= 1U;
    } else if (graphics) {
-      e.fence_set =
-         (e.op != PCO_VOLCANIC_EMI_UVSW_WRITE && !is_isp_feedback);
+      /* ISP feedback must wait on D0 itself. Waiting with a CTRL.NOP behind it
+       * can lock up the GPU, depending on where the packets land in memory.
+       */
+      e.fence_set = e.op != PCO_VOLCANIC_EMI_UVSW_WRITE;
    }
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_emi(&e, w);
@@ -4140,14 +4142,9 @@ static bool vemit_emi(struct vemit_ctx *vc, struct pco_volcanic_emi e)
       return false;
    if (e.sf == PCO_VOLCANIC_SF_1 && (e.fence_set & 1U))
       vemit_clear_d0_state(vc);
-   /* ISPFEEDBACK drains D0 immediately so downstream PSB_WR observes kill state.
-    * UVSW_WRITE queues asynchronously on D0; record its TEMP/SLOT source and
+   /* UVSW_WRITE queues asynchronously on D0; record its TEMP/SLOT source and
     * drain D0 lazily before any WAR overwrite, non-UVSW D0 op, or block exit.
     */
-   if (graphics && is_isp_feedback)
-      return vemit_ctrl(vc, (struct pco_volcanic_ctrl){
-         .op = PCO_VOLCANIC_CTRL_NOP, .fence_set = 1U,
-      });
    if (graphics && e.op == PCO_VOLCANIC_EMI_UVSW_WRITE &&
        (e.src1.bank == PCO_VOLCANIC_BANK_TEMP ||
         e.src1.bank == PCO_VOLCANIC_BANK_SLOT)) {

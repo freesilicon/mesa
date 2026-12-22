@@ -8816,8 +8816,11 @@ static void test_volcanic_gpl_alpha(pco_ctx *ctx)
             test_check(len && i + len <= count, "GPL epilogue packet length");
             struct pco_volcanic_emi emi;
             if (pco_volcanic_decode_emi(words + i, len, &emi, NULL) &&
-                emi.op == PCO_VOLCANIC_EMI_ISP_FEEDBACK_ATST)
+                emi.op == PCO_VOLCANIC_EMI_ISP_FEEDBACK_ATST) {
                feedback++;
+               test_check(emi.sf == PCO_VOLCANIC_SF_1 && emi.fence_set == 1,
+                          "alpha test waits on its own fence");
+            }
          }
          test_check(feedback == coverage, "GPL coverage emits exactly one alpha test");
          ralloc_free(b.shader);
@@ -11413,6 +11416,8 @@ static void test_volcanic_isp_feedback_and_large_shareds(pco_ctx *ctx)
          if (pco_volcanic_decode_emi(words + i, len, &emi, NULL) &&
              emi.op == PCO_VOLCANIC_EMI_ISP_FEEDBACK_DEPTH) {
             saw_depth_emi = true;
+            test_check(emi.sf == PCO_VOLCANIC_SF_1 && emi.fence_set == 1U,
+                       "depth feedback waits on its own fence");
          }
       }
       test_check(olchk_count == 1U && olchk_imm == 3U,
