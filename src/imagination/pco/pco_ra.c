@@ -484,11 +484,25 @@ static void ensure_spill_base_emitted(pco_func *func, pco_ra_ctx *ctx)
    ctx->spill_base_emitted = true;
 }
 
+static bool spill_is_volcanic(const pco_func *func)
+{
+   const struct pvr_device_info *dev_info = func->parent_shader->ctx->dev_info;
+   return dev_info && dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+}
+
+/* On Volcanic, a slot of all instances in a task is stored contiguously:
+ *    task * 128 * spill size + slot * 128 * 4 + instance * 4
+ * The instances of a task spill and reload together, so this touches a few cache
+ * lines instead of one per instance. The spill base has the first and last term,
+ * see the folded spill base in pco_binary_volcanic.c.
+ */
 static void emit_spill_addr_setup(pco_builder *b,
                                   const pco_ra_ctx *ctx,
                                   unsigned slot)
 {
-   pco_ref imm_off = pco_ref_imm32(slot);
+   const unsigned slot_dwords =
+      spill_is_volcanic(b->func) ? VOLCANIC_MAX_INSTANCES_PER_TASK : 1U;
+   pco_ref imm_off = pco_ref_imm32(slot * slot_dwords);
    pco_movi32(b, ctx->spill_off, imm_off);
    pco_imadd64(b,
                ctx->spill_addr_comps[0],
@@ -516,15 +530,25 @@ static void emit_spill_store(pco_builder *b,
 }
 
 static void emit_spill_load(pco_builder *b,
-                            const pco_ra_ctx *ctx,
+                            pco_ra_ctx *ctx,
                             pco_ref dst,
                             unsigned dwords,
                             unsigned slot)
 {
-   const pco_shader *shader = b->func->parent_shader;
-   const bool volcanic =
-      shader->ctx->dev_info &&
-      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   const bool volcanic = spill_is_volcanic(b->func);
+
+   /* Consecutive slots of one instance aren't contiguous. */
+   if (volcanic && dwords > 1U) {
+      pco_ref comps[16];
+      assert(dwords <= ARRAY_SIZE(comps));
+      for (unsigned c = 0U; c < dwords; ++c) {
+         comps[c] = pco_ref_new_ssa32(b->func);
+         util_dynarray_append_typed(&ctx->unspillable_ssas, unsigned, comps[c].val);
+         emit_spill_load(b, ctx, comps[c], 1U, slot + c);
+      }
+      pco_vec(b, dst, dwords, comps);
+      return;
+   }
 
    emit_spill_addr_setup(b, ctx, slot);
    pco_ld(b,
@@ -546,7 +570,7 @@ static pco_cursor spill_after_instr_cursor(pco_instr *instr)
 }
 
 static void spill_reload_src_slot(pco_builder *b,
-                                  const pco_ra_ctx *ctx,
+                                  pco_ra_ctx *ctx,
                                   pco_ref *psrc,
                                   unsigned var_idx,
                                   unsigned slot,
