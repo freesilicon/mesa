@@ -27791,6 +27791,139 @@ run_tess_prefix_order_child(const char *bvnc)
          ovf_gfx->post_timestamp_ops.size = saved_post_ts;
       }
 
+      /* Case A12..A14: opaque loaded color+depth+stencil with disjoint
+       * overwrite-only REPLACE stencil (both ovf=0 & ovf=1).
+       */
+      for (unsigned st_i = 0U; st_i < 3U; st_i++) {
+         const uint32_t saved_cload = ovf_gfx->color_load_mask;
+         const uint32_t saved_cstore = ovf_gfx->color_store_mask;
+         const bool saved_dload = ovf_gfx->depth_load;
+         const bool saved_dwrite = ovf_gfx->any_draw_writes_depth;
+         const bool saved_sload = ovf_gfx->stencil_load;
+         const bool saved_swrite = ovf_gfx->any_draw_writes_stencil;
+         const uint32_t saved_draws = ovf_gfx->draw_count;
+         const uint8_t saved_lmode = ovf_gfx->spec_load_replay_mode;
+         const uint8_t saved_swmask = ovf_gfx->spec_stencil_write_mask;
+         const uint8_t saved_srmask = ovf_gfx->spec_stencil_read_mask;
+
+         ovf_gfx->color_load_mask = 1U;
+         ovf_gfx->color_store_mask = 1U;
+         ovf_gfx->depth_load = true;
+         ovf_gfx->any_draw_writes_depth = true;
+         ovf_gfx->stencil_load = true;
+         ovf_gfx->any_draw_writes_stencil = true;
+         ovf_gfx->draw_count = 3U;
+         ovf_gfx->spec_stencil_write_mask = (st_i == 2U) ? 0x02U : 0xffU;
+         ovf_gfx->spec_stencil_read_mask = (st_i == 2U) ? 0x01U : 0x00U;
+         ovf_gfx->spec_load_replay_mode =
+            (st_i == 0U) ? PVR_VOLCANIC_SPEC_LOAD_LEQUAL_OPAQUE :
+            (st_i == 1U) ? PVR_VOLCANIC_SPEC_LOAD_GEQUAL_OPAQUE :
+                           PVR_VOLCANIC_SPEC_LOAD_ALWAYS_OPAQUE;
+
+         for (unsigned ovf_v = 0U; ovf_v <= 1U; ovf_v++) {
+            assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
+            g_tess_ovf_cdm_spy.compute_calls = 0U;
+            g_tess_ovf_cdm_spy.null_calls = 0U;
+            g_tess_ovf_cdm_spy.render_calls = 0U;
+            g_tess_ovf_cdm_spy.wait_calls = 0U;
+            ovf_dc->overflow = ovf_v;
+            if (ovf_v) {
+               ovf_pdescs[0] = (struct pvr_volcanic_tess_patch_desc){
+                  .vtx_count = 4U, .idx_count = 6U,
+               };
+            }
+            g_tess_ovf_cdm_spy.track_new_syncs = true;
+            tess_ovf_cdm_spy_track_sync(pvr_q->volcanic_geom_wait_sync);
+            tess_ovf_cdm_spy_track_sync(pvr_q->volcanic_wait_sync);
+            assert(p_vkQueueSubmit(queue, 1U, &ovf_si, VK_NULL_HANDLE) == VK_SUCCESS);
+            tess_ovf_cdm_spy_untrack_all();
+            assert(g_tess_ovf_cdm_spy.wait_calls == 0U);
+            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+            assert(g_tess_ovf_cdm_spy.compute_calls == (ovf_v ? 2U : 1U));
+            ovf_dc->overflow = 0U;
+            memset(&ovf_pdescs[0], 0, sizeof(ovf_pdescs[0]));
+         }
+
+         ovf_gfx->color_load_mask = saved_cload;
+         ovf_gfx->color_store_mask = saved_cstore;
+         ovf_gfx->depth_load = saved_dload;
+         ovf_gfx->any_draw_writes_depth = saved_dwrite;
+         ovf_gfx->stencil_load = saved_sload;
+         ovf_gfx->any_draw_writes_stencil = saved_swrite;
+         ovf_gfx->draw_count = saved_draws;
+         ovf_gfx->spec_load_replay_mode = saved_lmode;
+         ovf_gfx->spec_stencil_write_mask = saved_swmask;
+         ovf_gfx->spec_stencil_read_mask = saved_srmask;
+      }
+
+      /* Case A15..A17: negative stencil soundness guards MUST stay non-speculative. */
+      for (unsigned neg_s = 0U; neg_s < 3U; neg_s++) {
+         const uint32_t saved_cload = ovf_gfx->color_load_mask;
+         const uint32_t saved_cstore = ovf_gfx->color_store_mask;
+         const bool saved_dload = ovf_gfx->depth_load;
+         const bool saved_dwrite = ovf_gfx->any_draw_writes_depth;
+         const bool saved_sload = ovf_gfx->stencil_load;
+         const bool saved_swrite = ovf_gfx->any_draw_writes_stencil;
+         const uint32_t saved_draws = ovf_gfx->draw_count;
+         const uint8_t saved_lmode = ovf_gfx->spec_load_replay_mode;
+         const uint8_t saved_swmask = ovf_gfx->spec_stencil_write_mask;
+         const uint8_t saved_srmask = ovf_gfx->spec_stencil_read_mask;
+
+         ovf_gfx->draw_count = 3U;
+         ovf_gfx->depth_load = true;
+         ovf_gfx->any_draw_writes_depth = true;
+         ovf_gfx->stencil_load = true;
+         ovf_gfx->any_draw_writes_stencil = true;
+         if (neg_s == 0U) {
+            /* A15: stencil write without validated non-zero write mask. */
+            ovf_gfx->color_load_mask = 1U;
+            ovf_gfx->color_store_mask = 1U;
+            ovf_gfx->spec_load_replay_mode = PVR_VOLCANIC_SPEC_LOAD_LEQUAL_OPAQUE;
+            ovf_gfx->spec_stencil_write_mask = 0x00U;
+            ovf_gfx->spec_stencil_read_mask = 0x00U;
+         } else if (neg_s == 1U) {
+            /* A16: stencil read/write mask overlap. */
+            ovf_gfx->color_load_mask = 1U;
+            ovf_gfx->color_store_mask = 1U;
+            ovf_gfx->spec_load_replay_mode = PVR_VOLCANIC_SPEC_LOAD_LEQUAL_OPAQUE;
+            ovf_gfx->spec_stencil_write_mask = 0x03U;
+            ovf_gfx->spec_stencil_read_mask = 0x01U;
+         } else {
+            /* A17: DEPTH_MIN with stencil write (strict LESS tie-break unsafe). */
+            ovf_gfx->color_load_mask = 0U;
+            ovf_gfx->color_store_mask = 0U;
+            ovf_gfx->spec_load_replay_mode = PVR_VOLCANIC_SPEC_LOAD_DEPTH_MIN;
+            ovf_gfx->spec_stencil_write_mask = 0xffU;
+            ovf_gfx->spec_stencil_read_mask = 0x00U;
+         }
+
+         assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
+         g_tess_ovf_cdm_spy.compute_calls = 0U;
+         g_tess_ovf_cdm_spy.wait_calls = 0U;
+         ovf_dc->overflow = 0U;
+         g_tess_ovf_cdm_spy.track_new_syncs = true;
+         tess_ovf_cdm_spy_track_sync(pvr_q->volcanic_geom_wait_sync);
+         tess_ovf_cdm_spy_track_sync(pvr_q->volcanic_wait_sync);
+         assert(p_vkQueueSubmit(queue, 1U, &ovf_si, VK_NULL_HANDLE) == VK_SUCCESS);
+         tess_ovf_cdm_spy_untrack_all();
+         assert(g_tess_ovf_cdm_spy.wait_calls == 1U);
+         assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+         ovf_gfx->color_load_mask = saved_cload;
+         ovf_gfx->color_store_mask = saved_cstore;
+         ovf_gfx->depth_load = saved_dload;
+         ovf_gfx->any_draw_writes_depth = saved_dwrite;
+         ovf_gfx->stencil_load = saved_sload;
+         ovf_gfx->any_draw_writes_stencil = saved_swrite;
+         ovf_gfx->draw_count = saved_draws;
+         ovf_gfx->spec_load_replay_mode = saved_lmode;
+         ovf_gfx->spec_stencil_write_mask = saved_swmask;
+         ovf_gfx->spec_stencil_read_mask = saved_srmask;
+      }
+
       /* Case A: non-speculative (simultaneous_use) heavy gfx -> independent
        * tess_ovf waits ONLY on Pass 1 CDM fence, preserves prior frag sync,
        * and overlaps Pass 2 CDM with frag.
