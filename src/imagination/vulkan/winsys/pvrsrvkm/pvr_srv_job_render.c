@@ -746,11 +746,6 @@ static void pvr_srv_render_ctx_fw_static_state_init(
    }
 }
 
-static VkResult
-pvr_volcanic_srv_winsys_export_timeline_frag(
-   const struct pvr_winsys_render_ctx *ctx,
-   struct vk_sync *signal_sync_frag);
-
 VkResult pvr_srv_winsys_render_ctx_create(
    struct pvr_winsys *ws,
    struct pvr_winsys_render_ctx_create_info *create_info,
@@ -878,8 +873,13 @@ VkResult pvr_srv_winsys_render_ctx_create(
          goto err_unmap_dce_vma;
 
       srv_ctx->base.ws = ws;
-      srv_ctx->base.export_timeline_frag =
-         pvr_volcanic_srv_winsys_export_timeline_frag;
+      /* On pvrsrvkm DDK 25.3+, RGXKICKTA3D2 rejects zero-kick and NULL-command
+       * sync-only calls with PVR_SRV_ERROR 203. Leave export_timeline_frag
+       * NULL so the Volcanic queue signals signal_sync_frag inline instead of
+       * eliding it and falling back to a dummy 16x16 zero-write render flush
+       * barrier kick.
+       */
+      srv_ctx->base.export_timeline_frag = NULL;
       *ctx_out = &srv_ctx->base;
       return VK_SUCCESS;
    }
@@ -1786,22 +1786,6 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
    }
 
    return VK_SUCCESS;
-}
-
-static VkResult
-pvr_volcanic_srv_winsys_export_timeline_frag(
-   const struct pvr_winsys_render_ctx *ctx,
-   struct vk_sync *signal_sync_frag)
-{
-   (void)ctx;
-   (void)signal_sync_frag;
-
-   /* On pvrsrvkm DDK 25.3+, RGXKICKTA3D2 rejects zero-kick and NULL-command
-    * sync-only calls with PVR_SRV_ERROR 203. Return FEATURE_NOT_PRESENT so
-    * the Volcanic queue falls back to its lazy 16x16 zero-write render flush
-    * barrier on the same render context timeline.
-    */
-   return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
 VkResult pvr_volcanic_srv_winsys_render_submit(
