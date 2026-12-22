@@ -68,7 +68,7 @@ test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
          uint32_t w0 = 0U, w1 = 0U;
          memcpy(&w0, blob + off, sizeof(w0));
          memcpy(&w1, blob + off + 4U, sizeof(w1));
-         if (w0 == magic && w1 == 32U) {
+         if (w0 == magic && w1 == 33U) {
             out_entries[n++] = (struct test_cache_entry){
                .data_size_off = data_sz_off,
                .data_off = off,
@@ -6461,6 +6461,218 @@ static void check_async_gpu_transfer_and_pipelining(
    assert(p_vkCreateRenderPass(device, &outgoing, NULL, &dep_rp) == VK_SUCCESS);
    assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_wait_frag);
    p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+   /* Safe fail-closed geom_wait_frag elision (Phase 1):
+    * 1. Attachment-only RenderPass subpass dependency and image barrier
+    *    (frag -> ALL_GRAPHICS) with a pure-transform VS elide geom_wait_frag.
+    * 2. Global VkMemoryBarrier, VkBufferMemoryBarrier, VS descriptor use
+    *    (e.g. --vs-sample), vs_writes_memory, vs_reads_global_mem (BDA),
+    *    non-zero/disallowed dstAccessMask, ALL_COMMANDS, SIMULTANEOUS_USE,
+    *    draw_count == 0, and CB boundaries all fail closed.
+    */
+   {
+      VkSubpassDependency att_only_edge = {
+         .srcSubpass = VK_SUBPASS_EXTERNAL,
+         .dstSubpass = 0,
+         .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      };
+      VkRenderPassCreateInfo att_rp_ci = dep_rp_ci;
+      att_rp_ci.pDependencies = &att_only_edge;
+      att_rp_ci.dependencyCount = 1;
+      assert(p_vkCreateRenderPass(device, &att_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
+      assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
+      p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+      /* Incoming non-attachment / empty / ALL_COMMANDS / outgoing edges fail closed. */
+      att_only_edge.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      assert(p_vkCreateRenderPass(device, &att_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
+      assert(pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
+      p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+      att_only_edge.dstAccessMask = 0U;
+      assert(p_vkCreateRenderPass(device, &att_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
+      assert(pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
+      p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+      att_only_edge.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      att_only_edge.dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+      assert(p_vkCreateRenderPass(device, &att_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
+      assert(pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
+      p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+      att_only_edge.srcSubpass = 0;
+      att_only_edge.dstSubpass = VK_SUBPASS_EXTERNAL;
+      att_only_edge.dstStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+      assert(p_vkCreateRenderPass(device, &att_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
+      assert(pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_wait_frag);
+      p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+      const struct pvr_image_view *test_iv =
+         pvr_volcanic_framebuffer_from_handle(rp_begin->framebuffer)->attachments[0];
+      VkImage test_img =
+         pvr_image_to_handle(container_of(test_iv->vk.image, struct pvr_image, vk));
+      VkImageMemoryBarrier ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .image = test_img,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+      };
+      VkMemoryBarrier mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      };
+      VkBufferMemoryBarrier bb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+         .buffer = buf,
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      };
+      struct pvr_volcanic_pipeline *drv_blend =
+         pvr_volcanic_pipeline_from_handle(blend_pipe);
+      /* Ensure test pipeline represents a pure-transform VS for positive case. */
+      bool saved_ds0 = drv_blend->graphics.vs_desc_set_used[0];
+      bool saved_wm = drv_blend->graphics.vs_writes_memory;
+      bool saved_gm = drv_blend->graphics.vs_reads_global_mem;
+      assert(!saved_ds0 && !saved_wm && !saved_gm);
+
+      VkCommandBuffer gwf_cb = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &gwf_cb) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *drv_gwf =
+         pvr_volcanic_cmd_buffer_from_handle(gwf_cb);
+      assert(p_vkBeginCommandBuffer(gwf_cb, &begin) == VK_SUCCESS);
+
+      /* Positive 1: attachment-only image barrier frag -> ALL_GRAPHICS + pure VS. */
+      p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(gwf_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+      p_vkCmdDraw(gwf_cb, 3, 1, 0, 0);
+      p_vkCmdEndRenderPass(gwf_cb);
+      p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
+                             0, NULL, 0, NULL, 1, &ib);
+      assert(!drv_gwf->geom_wait_frag_pending && drv_gwf->geom_hazard_check_pending);
+      p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(gwf_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+      p_vkCmdDraw(gwf_cb, 3, 1, 0, 0);
+      assert(!drv_gwf->current_sub_cmd->geom_wait_frag);
+      p_vkCmdEndRenderPass(gwf_cb);
+
+      /* Positive 2: image barrier with SHADER_READ + pure VS (no VS desc sets). */
+      ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
+                             0, NULL, 0, NULL, 1, &ib);
+      p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(gwf_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+      p_vkCmdDraw(gwf_cb, 3, 1, 0, 0);
+      assert(!drv_gwf->current_sub_cmd->geom_wait_frag);
+      p_vkCmdEndRenderPass(gwf_cb);
+
+      /* Negative 1: VS samples a descriptor set (--vs-sample). */
+      drv_blend->graphics.vs_desc_set_used[0] = true;
+      p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
+                             0, NULL, 0, NULL, 1, &ib);
+      p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(gwf_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+      p_vkCmdDraw(gwf_cb, 3, 1, 0, 0);
+      assert(drv_gwf->current_sub_cmd->geom_wait_frag);
+      p_vkCmdEndRenderPass(gwf_cb);
+      drv_blend->graphics.vs_desc_set_used[0] = saved_ds0;
+
+      /* Negative 2: VS writes memory (SSBO / storage image / BDA store). */
+      drv_blend->graphics.vs_writes_memory = true;
+      p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
+                             0, NULL, 0, NULL, 1, &ib);
+      p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(gwf_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+      p_vkCmdDraw(gwf_cb, 3, 1, 0, 0);
+      assert(drv_gwf->current_sub_cmd->geom_wait_frag);
+      p_vkCmdEndRenderPass(gwf_cb);
+      drv_blend->graphics.vs_writes_memory = saved_wm;
+
+      /* Negative 3: VS reads global memory (read-only BDA). */
+      drv_blend->graphics.vs_reads_global_mem = true;
+      p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
+                             0, NULL, 0, NULL, 1, &ib);
+      p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(gwf_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+      p_vkCmdDraw(gwf_cb, 3, 1, 0, 0);
+      assert(drv_gwf->current_sub_cmd->geom_wait_frag);
+      p_vkCmdEndRenderPass(gwf_cb);
+      drv_blend->graphics.vs_reads_global_mem = saved_gm;
+
+      /* Negative 4: global VkMemoryBarrier always fails closed. */
+      p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
+                             1, &mb, 0, NULL, 0, NULL);
+      assert(drv_gwf->geom_wait_frag_pending);
+      p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(gwf_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+      p_vkCmdDraw(gwf_cb, 3, 1, 0, 0);
+      assert(drv_gwf->current_sub_cmd->geom_wait_frag);
+      p_vkCmdEndRenderPass(gwf_cb);
+
+      /* Negative 5: VkBufferMemoryBarrier always fails closed. */
+      p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0,
+                             0, NULL, 1, &bb, 0, NULL);
+      assert(drv_gwf->geom_wait_frag_pending);
+      p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(gwf_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+      p_vkCmdDraw(gwf_cb, 3, 1, 0, 0);
+      assert(drv_gwf->current_sub_cmd->geom_wait_frag);
+      p_vkCmdEndRenderPass(gwf_cb);
+
+      /* Negative 6: empty / storage-write / ALL_COMMANDS image barrier fails closed. */
+      ib.dstAccessMask = 0U;
+      p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
+                             0, NULL, 0, NULL, 1, &ib);
+      assert(drv_gwf->geom_wait_frag_pending);
+      p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(gwf_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+      p_vkCmdDraw(gwf_cb, 3, 1, 0, 0);
+      assert(drv_gwf->current_sub_cmd->geom_wait_frag);
+      p_vkCmdEndRenderPass(gwf_cb);
+
+      ib.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
+                             0, NULL, 0, NULL, 1, &ib);
+      assert(drv_gwf->geom_wait_frag_pending);
+      p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(gwf_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
+      p_vkCmdDraw(gwf_cb, 3, 1, 0, 0);
+      assert(drv_gwf->current_sub_cmd->geom_wait_frag);
+      p_vkCmdEndRenderPass(gwf_cb);
+
+      /* Negative 7: draw_count == 0 pass propagates hazard check forward. */
+      ib.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
+                             0, NULL, 0, NULL, 1, &ib);
+      p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdEndRenderPass(gwf_cb);
+      assert(drv_gwf->geom_hazard_check_pending);
+
+      /* Negative 8: trailing narrowed image barrier promotes at EndCommandBuffer. */
+      assert(p_vkEndCommandBuffer(gwf_cb) == VK_SUCCESS);
+      assert(!drv_gwf->geom_hazard_check_pending && drv_gwf->geom_wait_frag_pending);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &gwf_cb);
+   }
 
    /* TBDR subpass merging: compatible color+DS subpasses merge into one
     * pass, whereas input-attachment subpasses do not merge. */

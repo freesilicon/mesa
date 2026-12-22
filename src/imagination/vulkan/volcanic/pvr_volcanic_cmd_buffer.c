@@ -1317,6 +1317,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    cmd_buffer->dyn_depth_store = false;
    cmd_buffer->dyn_stencil_store = false;
    cmd_buffer->geom_wait_frag_pending = false;
+   cmd_buffer->geom_hazard_check_pending = false;
    memset(cmd_buffer->compute_desc_sets,
           0,
           sizeof(cmd_buffer->compute_desc_sets));
@@ -1996,9 +1997,23 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    VkResult result = VK_SUCCESS;
 
    /* A graphics pass with no kick can't consume a pending geometry wait. */
-   if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS && sub_cmd->geom_wait_frag &&
-       !graphics_has_draws_or_clears(sub_cmd))
-      cmd_buffer->geom_wait_frag_pending = true;
+   if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+      if (!graphics_has_draws_or_clears(sub_cmd)) {
+         if (sub_cmd->geom_wait_frag)
+            cmd_buffer->geom_wait_frag_pending = true;
+         if (sub_cmd->check_geom_hazard)
+            cmd_buffer->geom_hazard_check_pending = true;
+      } else if (sub_cmd->check_geom_hazard && sub_cmd->draw_count == 0U) {
+         cmd_buffer->geom_hazard_check_pending = true;
+      }
+      if (sub_cmd->check_geom_hazard &&
+          (sub_cmd->indirect_draws.size != 0U ||
+           sub_cmd->gs_pre_compute_sub_cmd)) {
+         sub_cmd->geom_wait_frag = true;
+         if (sub_cmd->gs_pre_compute_sub_cmd)
+            sub_cmd->gs_pre_compute_sub_cmd->geom_wait_frag = true;
+      }
+   }
 
    if (sub_cmd->gs_pre_compute_sub_cmd &&
        !pvr_csb_is_empty(&sub_cmd->gs_pre_compute_sub_cmd->control_stream) &&
@@ -2303,6 +2318,11 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
    sub_cmd->post_timestamp_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->tess_resets = UTIL_DYNARRAY_INIT;
    sub_cmd->written_imported_bos = UTIL_DYNARRAY_INIT;
+   if (type != PVR_SUB_CMD_TYPE_GRAPHICS &&
+       cmd_buffer->geom_hazard_check_pending) {
+      cmd_buffer->geom_wait_frag_pending = true;
+      cmd_buffer->geom_hazard_check_pending = false;
+   }
    if (type == PVR_SUB_CMD_TYPE_COMPUTE) {
       pvr_csb_init(cmd_buffer->device,
                    PVR_CMD_STREAM_TYPE_COMPUTE,
@@ -2311,9 +2331,11 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
          sub_cmd->control_stream.recycle_bo_list = &cmd_buffer->free_csb_bos;
    } else if (type == PVR_SUB_CMD_TYPE_GRAPHICS) {
       sub_cmd->geom_wait_frag = cmd_buffer->geom_wait_frag_pending;
+      sub_cmd->check_geom_hazard = cmd_buffer->geom_hazard_check_pending;
       if (cmd_buffer->draw.occlusion_pool)
          sub_cmd->vis_test_base = pvr_volcanic_vis_base(&cmd_buffer->draw);
       cmd_buffer->geom_wait_frag_pending = false;
+      cmd_buffer->geom_hazard_check_pending = false;
       pvr_csb_init(cmd_buffer->device,
                    PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED,
                    &sub_cmd->control_stream);
@@ -2447,6 +2469,11 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
 
    pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
+   /* Fail closed across command buffer boundaries. */
+   if (cmd_buffer->geom_hazard_check_pending) {
+      cmd_buffer->geom_wait_frag_pending = true;
+      cmd_buffer->geom_hazard_check_pending = false;
+   }
 
    if (cmd_buffer->status != VK_SUCCESS)
       vk_command_buffer_set_error(&cmd_buffer->vk, cmd_buffer->status);
@@ -2919,17 +2946,43 @@ static void pvr_volcanic_split_render(struct pvr_volcanic_cmd_buffer *cmd)
 }
 
 static bool
-barrier_src_includes_frag(VkPipelineStageFlags2 src_stages)
+pvr_volcanic_image_barrier_allows_geom_hazard_check(
+   const VkImageMemoryBarrier2 *b)
 {
-   if (src_stages == VK_PIPELINE_STAGE_2_NONE ||
-       src_stages == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
+   if (b->dstAccessMask == 0ULL)
+      return false;
+   if (!pvr_volcanic_stages_are_graphics_only(b->dstStageMask))
       return false;
 
-   const VkPipelineStageFlags2 expanded = vk_expand_src_stage_flags2(src_stages);
-   return (expanded & (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)) != 0ULL;
+   /* Allow attachment accesses and image shader reads only; consumer draws
+    * must still prove zero pre-rasterization descriptor, UBO, SSBO, GS, tess,
+    * indirect, or global-memory accesses. Fail closed on VB/IB/indirect/UBO/
+    * SSBO/storage-write/transfer/memory access bits.
+    */
+   const VkAccessFlags2 allowed = PVR_VOLCANIC_ATTACHMENT_ONLY_ACCESS |
+                                  VK_ACCESS_2_SHADER_READ_BIT |
+                                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+   return (b->dstAccessMask & ~allowed) == 0ULL;
+}
+
+static bool
+pvr_volcanic_pipeline_pre_rast_has_mem_access(
+   const struct pvr_volcanic_pipeline *pipe)
+{
+   if (!pipe)
+      return true;
+   if (pipe->graphics.vs_writes_memory ||
+       pipe->graphics.vs_reads_global_mem ||
+       pipe->graphics.has_gs ||
+       pipe->graphics.is_tess ||
+       pipe->graphics.vs_ubo_sh.count > 0U)
+      return true;
+   for (uint32_t ds = 0U; ds < PVR_MAX_DESCRIPTOR_SETS; ds++) {
+      if (pipe->graphics.vs_desc_set_used[ds] ||
+          pipe->graphics.vs_desc_set_in_memory[ds])
+         return true;
+   }
+   return false;
 }
 
 static bool
@@ -3351,7 +3404,11 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
       }
    }
 
+   const bool can_narrow_cb =
+      cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+      (cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) == 0U;
    bool geom_needs_frag = false;
+   bool narrow_geom_hazard = false;
    if (!pDependencyInfo ||
        (pDependencyInfo->memoryBarrierCount == 0U &&
         pDependencyInfo->bufferMemoryBarrierCount == 0U &&
@@ -3360,25 +3417,37 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    } else {
       for (uint32_t i = 0U; i < pDependencyInfo->memoryBarrierCount && !geom_needs_frag; i++) {
          const VkMemoryBarrier2 *b = &pDependencyInfo->pMemoryBarriers[i];
-         if (barrier_src_includes_frag(b->srcStageMask) &&
+         if (pvr_volcanic_barrier_src_includes_frag(b->srcStageMask) &&
              b->dstStageMask != VK_PIPELINE_STAGE_2_NONE &&
              !pvr_volcanic_stages_are_frag_only(b->dstStageMask))
             geom_needs_frag = true;
       }
       for (uint32_t i = 0U; i < pDependencyInfo->bufferMemoryBarrierCount && !geom_needs_frag; i++) {
          const VkBufferMemoryBarrier2 *b = &pDependencyInfo->pBufferMemoryBarriers[i];
-         if (barrier_src_includes_frag(b->srcStageMask) &&
+         if (pvr_volcanic_barrier_src_includes_frag(b->srcStageMask) &&
              b->dstStageMask != VK_PIPELINE_STAGE_2_NONE &&
              !pvr_volcanic_stages_are_frag_only(b->dstStageMask))
             geom_needs_frag = true;
       }
       for (uint32_t i = 0U; i < pDependencyInfo->imageMemoryBarrierCount && !geom_needs_frag; i++) {
          const VkImageMemoryBarrier2 *b = &pDependencyInfo->pImageMemoryBarriers[i];
-         if (barrier_src_includes_frag(b->srcStageMask) &&
+         if (pvr_volcanic_barrier_src_includes_frag(b->srcStageMask) &&
              b->dstStageMask != VK_PIPELINE_STAGE_2_NONE &&
-             !pvr_volcanic_stages_are_frag_only(b->dstStageMask))
-            geom_needs_frag = true;
+             !pvr_volcanic_stages_are_frag_only(b->dstStageMask)) {
+            if (can_narrow_cb &&
+                pvr_volcanic_image_barrier_allows_geom_hazard_check(b))
+               narrow_geom_hazard = true;
+            else
+               geom_needs_frag = true;
+         }
       }
+   }
+   if (narrow_geom_hazard && !geom_needs_frag) {
+      if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+          sub_cmd->draw_count == 0U)
+         sub_cmd->check_geom_hazard = true;
+      else
+         cmd_buffer->geom_hazard_check_pending = true;
    }
    if (geom_needs_frag) {
       if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
@@ -12609,6 +12678,9 @@ upload_vbo:
       }
 
       sub_cmd->draw_count++;
+      if (sub_cmd->check_geom_hazard &&
+          pvr_volcanic_pipeline_pre_rast_has_mem_access(pipe))
+         sub_cmd->geom_wait_frag = true;
       if (pipe && (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory))
          sub_cmd->has_mem_write = true;
    } else {
@@ -13956,6 +14028,8 @@ pvr_volcanic_ensure_gs_pre_compute_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd,
    }
    gs_sub->type = PVR_SUB_CMD_TYPE_COMPUTE;
    gs_sub->is_gs_pre_compute = true;
+   if (gfx_sub->check_geom_hazard || cmd->geom_hazard_check_pending)
+      gfx_sub->geom_wait_frag = true;
    gs_sub->geom_wait_frag =
       gfx_sub->geom_wait_frag || cmd->geom_wait_frag_pending;
    gs_sub->simultaneous_use =
