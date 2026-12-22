@@ -12661,6 +12661,137 @@ static void test_volcanic_pbr_smp_schedule(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+/* Batching samples keeps their results live together. It must stay enabled for
+ * light shaders, but not push a register-heavy one further past the occupancy
+ * cliff. Six taps, each reduced to a scalar, with 0-6 vec4s live throughout.
+ * From two live vec4s up, the budgets are the TEMP counts without batching.
+ */
+static void test_volcanic_smp_batch_pressure(pco_ctx *ctx, const char *name)
+{
+   static const struct {
+      unsigned live_vec4s;
+      unsigned max_temps;
+      unsigned max_ctrl_nops;
+      unsigned max_d0_drains;
+   } cases[] = {
+      { 0U, 18U, 7U, 6U },
+      { 1U, 20U, 5U, 4U }, /* Batched: one drain per tap otherwise. */
+      { 2U, 21U, 6U, 6U },
+      { 4U, 30U, 8U, 6U },
+      { 6U, 38U, 8U, 6U },
+   };
+   const nir_lower_blend_channel replace = {
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_ZERO,
+   };
+   const unsigned taps = 6U;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const unsigned live = cases[i].live_vec4s;
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "volcanic_smp_batch_pressure");
+      b.shader->info.internal = false;
+
+      nir_variable *in[7];
+      for (unsigned v = 0; v < ARRAY_SIZE(in); v++) {
+         in[v] = nir_variable_create(b.shader, nir_var_shader_in,
+                                     v ? glsl_vec4_type() : glsl_vec2_type(), "in");
+         in[v]->data.location = VARYING_SLOT_VAR0 + v;
+         in[v]->data.interpolation = INTERP_MODE_SMOOTH;
+      }
+      nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "color");
+      out_c->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *uv = nir_load_var(&b, in[0]);
+      nir_def *keep[6];
+      for (unsigned k = 0; k < live; k++)
+         keep[k] = nir_fsin(&b, nir_load_var(&b, in[1 + k]));
+
+      nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+      for (unsigned t = 0; t < taps; t++) {
+         nir_def *tex = build_pbr_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                      false, false, t % 2,
+                                      nir_fadd_imm(&b, uv, 0.125f * (t + 1)),
+                                      NULL, NULL, NULL, NULL);
+         nir_def *weights = nir_imm_vec4(&b, 0.1f * t + 0.3f, 0.2f, 0.3f, 0.4f);
+         nir_def *s = nir_fdot(&b, tex, weights);
+         acc = nir_ffma(&b, nir_replicate(&b, nir_fmul(&b, s, s), 4),
+                        live ? keep[t % live] : tex, acc);
+      }
+      for (unsigned k = 0; k < live; k++)
+         acc = nir_fadd(&b, acc, nir_fmul(&b, keep[k], keep[k]));
+      nir_store_var(&b, out_c, acc, 0xf);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 1U;
+      data.fs.uses.no_isp_feedback = true;
+      data.fs.uses.w = true;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.scalar_blend_const = true;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].rgb = replace;
+      data.fs.blend_opts.rt[0].alpha = replace;
+      data.fs.blend_opts.rt[0].colormask = 0xfU;
+
+      pco_binding_data binds[2] = {
+         { .is_img_smp = true, .used = true },
+         { .is_img_smp = true, .used = true },
+      };
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = ARRAY_SIZE(binds);
+      data.common.desc_sets[0].bindings = binds;
+
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+      data.fs.varyings[VARYING_SLOT_POS] = (pco_range){ .start = 0U, .count = 3U };
+      unsigned coeffs = 3U;
+      for (unsigned v = 0; v < ARRAY_SIZE(in); v++) {
+         const unsigned count = v ? 12U : 6U;
+         data.fs.varyings[VARYING_SLOT_VAR0 + v] =
+            (pco_range){ .start = coeffs, .count = count };
+         coeffs += count;
+      }
+      data.common.coeffs = coeffs;
+      data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 24U };
+      for (unsigned d = 0; d < ARRAY_SIZE(binds); d++)
+         binds[d].range = (pco_range){ .start = d * 12U, .count = 12U, .stride = 12U };
+      data.common.shareds = 24U;
+
+      pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, mem_ctx);
+      test_check(shader != NULL, "smp_batch_pressure trans_nir");
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "smp_batch_pressure encode ok");
+
+      unsigned samples = 0, d0_drains = 0;
+      count_volcanic_smp_drains(shader, &samples, &d0_drains, NULL, NULL);
+      fprintf(stderr,
+              "smp_batch_pressure[%s live_vec4s=%u]: samples=%u d0_drains=%u ctrl_nops=%u spilled=%u temps=%u\n",
+              name, live, samples, d0_drains, shader->data.volcanic.ctrl_nops,
+              shader->data.common.spilled_temps, shader->data.common.temps);
+
+      test_check(samples == taps, "smp_batch_pressure preserves all reads");
+      test_check(!shader->data.common.spilled_temps, "smp_batch_pressure no spills");
+      test_check(shader->data.common.temps <= cases[i].max_temps,
+                 "smp_batch_pressure stays within the temp budget");
+      test_check(shader->data.volcanic.ctrl_nops <= cases[i].max_ctrl_nops,
+                 "smp_batch_pressure bounds the added waits");
+      test_check(d0_drains <= cases[i].max_d0_drains,
+                 "smp_batch_pressure still batches light shaders");
+
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+}
+
 static void test_volcanic_array_tao_elision(pco_ctx *ctx)
 {
    const uint64_t saved_debug = pco_debug;
@@ -16563,6 +16694,14 @@ int main(void)
    test_volcanic_graphics_codegen_perf(volcanic_ctx);
    test_volcanic_async_smp_pipelining(volcanic_ctx);
    test_volcanic_pbr_smp_schedule(volcanic_ctx);
+   test_volcanic_smp_batch_pressure(volcanic_ctx, "DXT");
+   struct pvr_device_info cxtp_info = { 0 };
+   test_check(pvr_device_info_init(&cxtp_info, PVR_BVNC_PACK(70, 3, 2448, 1042)) == 0,
+              "init cxtp info");
+   pco_ctx *cxtp_ctx = pco_ctx_create(&cxtp_info, &runtime_info, NULL);
+   test_check(cxtp_ctx != NULL, "cxtp_ctx create");
+   test_volcanic_smp_batch_pressure(cxtp_ctx, "CXTP");
+   ralloc_free(cxtp_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);

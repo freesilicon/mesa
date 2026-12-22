@@ -620,12 +620,90 @@ static bool in_sample_window(const pco_instr *instr)
    return true;
 }
 
+/* Estimated live TEMPs above which another sample must not join a batch.
+ * Occupancy was measured to drop at ~20 TEMPs on CXTP-48-1536; leave a little
+ * room for scratch that the estimate does not see. DXT-48-1536 has the same
+ * unified store depth and USC slot count, so it shares the limit.
+ */
+#define VOLCANIC_SAMPLE_BATCH_LIVE_TEMPS 18U
+
+/* Estimate how many TEMPs are live after each instruction, indexed by
+ * instr->index. Follows the allocator: ranges are linear, a COMP keeps its
+ * whole source vector alive, and values from outside a loop that are read in
+ * it stay live until the loop ends. Returns NULL on allocation failure.
+ */
+static unsigned *estimate_live_temps(pco_func *func)
+{
+   struct range {
+      unsigned var, chans, start, end;
+   };
+   const unsigned num_ssas = func->next_ssa;
+   const unsigned num_vars = num_ssas + func->next_vreg;
+   struct range *ranges = calloc(MAX2(num_vars, 1U), sizeof(*ranges));
+   unsigned *live = calloc(func->next_instr + 1U, sizeof(*live));
+   if (!ranges || !live) {
+      free(ranges);
+      free(live);
+      return NULL;
+   }
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src (src, instr) {
+         if (pco_ref_is_ssa(*src))
+            ranges[ranges[src->val].var].end = instr->index;
+         else if (pco_ref_is_vreg(*src))
+            ranges[num_ssas + src->val].end = instr->index;
+      }
+
+      pco_foreach_instr_dest (dest, instr) {
+         if (!pco_ref_is_ssa(*dest) && !pco_ref_is_vreg(*dest))
+            continue;
+
+         unsigned var = pco_ref_is_ssa(*dest) ? dest->val : num_ssas + dest->val;
+         ranges[var].var = var;
+         if (instr->op == PCO_OP_COMP && pco_ref_is_ssa(*dest) &&
+             pco_ref_is_ssa(instr->src[0])) {
+            ranges[var].var = ranges[instr->src[0].val].var;
+            continue;
+         }
+
+         /* Only vregs can be written more than once. */
+         if (!ranges[var].chans)
+            ranges[var].start = instr->index;
+         ranges[var].chans = pco_ref_get_chans(*dest);
+         ranges[var].end = instr->index;
+      }
+   }
+
+   pco_foreach_loop_in_func (loop, func) {
+      unsigned loop_start =
+         pco_first_instr(pco_cf_node_as_block(pco_cf_node_head(&loop->prologue)))->index;
+      unsigned loop_end =
+         pco_last_instr(pco_cf_node_as_block(pco_cf_node_tail(&loop->epilogue)))->index;
+      for (unsigned v = 0; v < num_vars; v++) {
+         if (ranges[v].start < loop_start && ranges[v].end > loop_start)
+            ranges[v].end = MAX2(ranges[v].end, loop_end);
+      }
+   }
+
+   /* Unsigned wraparound cancels out in the prefix sum. */
+   for (unsigned v = 0; v < num_vars; v++) {
+      live[ranges[v].start] += ranges[v].chans;
+      live[ranges[v].end] -= ranges[v].chans;
+   }
+   for (unsigned i = 1; i < func->next_instr; i++)
+      live[i] += live[i - 1];
+
+   free(ranges);
+   return live;
+}
+
 /* The first use of a sample drains all outstanding D0 reads. Sink the
  * transitive SSA users past independent samples, preserving both sample and
  * consumer order. Stop at a dependent sample or any non-SSA/side effect.
  * The encoder still handles physical register hazards after allocation.
  */
-static bool schedule_volcanic_samples(pco_block *block)
+static bool schedule_volcanic_samples(pco_block *block, const unsigned *live_temps)
 {
    bool progress = false;
    pco_instr *first = pco_first_instr(block);
@@ -638,7 +716,11 @@ static bool schedule_volcanic_samples(pco_block *block)
       /* Bound both lookahead and register pressure. Cap batches at 3 samples
        * (at most 12 RGBA channels live) to stay below the ~20-temp occupancy
        * cliff on Volcanic C-Series while still hiding D0 fetch latency.
+       * Batching keeps every result live at once, so also stop early if the
+       * results no longer fit next to what is already live. The scan
+       * resumes after everything it moved, so live_temps stays valid.
        */
+      unsigned live = live_temps[first->index];
       pco_instr *pending[48] = { first };
       unsigned count = 1, samples = 1, end = 1;
       pco_instr *next = pco_next_instr(first);
@@ -652,7 +734,8 @@ static bool schedule_volcanic_samples(pco_block *block)
                dependent |= src->val == pending[j]->dest[0].val;
          }
          if (next->op == PCO_OP_SMP) {
-            if (dependent)
+            live += pco_ref_get_chans(next->dest[0]);
+            if (dependent || live > VOLCANIC_SAMPLE_BATCH_LIVE_TEMPS)
                break;
             pending[count++] = next;
             end = count;
@@ -996,9 +1079,14 @@ bool pco_schedule(pco_shader *shader)
    bool progress = false;
    if (shader->stage == MESA_SHADER_FRAGMENT &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      pco_index(shader, true);
       pco_foreach_func_in_shader (func, shader) {
+         unsigned *live_temps = estimate_live_temps(func);
+         if (!live_temps)
+            continue;
          pco_foreach_block_in_func (block, func)
-            progress |= schedule_volcanic_samples(block);
+            progress |= schedule_volcanic_samples(block, live_temps);
+         free(live_temps);
       }
    }
    if (shader->stage != MESA_SHADER_COMPUTE &&
