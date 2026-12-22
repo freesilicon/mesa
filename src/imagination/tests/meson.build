@@ -328,8 +328,9 @@ if with_imagination_vk
       idep_vulkan_runtime,
       idep_vulkan_wsi_headers,
     ],
-    c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
-    link_args : ['-Wl,--gc-sections,--wrap=pthread_cond_broadcast'],
+    # Fortified headers call __ppoll_chk() instead, which --wrap=ppoll misses.
+    c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC', '-U_FORTIFY_SOURCE'],
+    link_args : ['-Wl,--gc-sections,--wrap=pthread_cond_broadcast,--wrap=ppoll,--wrap=sched_yield,--wrap=ioctl'],
   )
 
   test(

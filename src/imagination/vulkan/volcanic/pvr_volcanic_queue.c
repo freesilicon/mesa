@@ -5350,18 +5350,28 @@ static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
-VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device)
+/* Check for a loss that has already been detected. Takes no locks. */
+static VkResult pvr_volcanic_device_check_lost(struct pvr_device *device)
 {
-   struct pvr_device *device = container_of(vk_device, struct pvr_device, vk);
-
-   if (vk_device_is_lost_no_report(vk_device))
+   if (vk_device_is_lost_no_report(&device->vk))
       return VK_ERROR_DEVICE_LOST;
 
    if (p_atomic_read(&device->volcanic_unquiesced_loss) ||
        p_atomic_read(&device->ws->device_lost)) {
       pvr_volcanic_mark_unquiesced_loss(device);
-      return vk_device_set_lost(vk_device, "Volcanic device lost");
+      return vk_device_set_lost(&device->vk, "Volcanic device lost");
    }
+
+   return VK_SUCCESS;
+}
+
+VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device)
+{
+   struct pvr_device *device = container_of(vk_device, struct pvr_device, vk);
+
+   const VkResult lost_result = pvr_volcanic_device_check_lost(device);
+   if (lost_result != VK_SUCCESS)
+      return lost_result;
 
    simple_mtx_lock(&device->compute_shmem_pool_mtx);
    for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++) {
@@ -7555,6 +7565,60 @@ static void pvr_volcanic_dump_compute_spill_bo(struct pvr_device *device)
            nonzero_slots, device->volcanic.wgid_spill_slots);
 }
 
+/* Shortest time between full status scans while polling fences. */
+#define PVR_VOLCANIC_POLL_SCAN_INTERVAL_NS (1000ULL * 1000ULL)
+
+/* Claim the next full status scan for a fence poll. */
+static bool pvr_volcanic_poll_status_scan_due(struct pvr_device *device)
+{
+   const uint64_t now_ns = os_time_get_nano();
+   uint64_t last_ns =
+      __atomic_load_n(&device->volcanic_poll_scan_ns, __ATOMIC_RELAXED);
+
+   if (now_ns < last_ns + PVR_VOLCANIC_POLL_SCAN_INTERVAL_NS)
+      return false;
+
+   /* If this fails, another thread has just claimed it. */
+   return __atomic_compare_exchange_n(&device->volcanic_poll_scan_ns,
+                                      &last_ns,
+                                      now_ns,
+                                      false,
+                                      __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED);
+}
+
+/* vkWaitForFences() with a zero timeout. Applications may call this in a tight
+ * loop, so while the fences are not ready, only look for errors in other
+ * in-flight work every PVR_VOLCANIC_POLL_SCAN_INTERVAL_NS. Errors in the fences
+ * themselves and an already detected loss are still reported by every call.
+ */
+static VkResult pvr_volcanic_poll_fences(struct pvr_device *device,
+                                         uint32_t fence_count,
+                                         const VkFence *fences,
+                                         bool wait_all)
+{
+   VkResult result = wait_all ? VK_SUCCESS : VK_TIMEOUT;
+
+   for (uint32_t i = 0U; i < fence_count; i++) {
+      const VkResult status =
+         vk_common_GetFenceStatus(vk_device_to_handle(&device->vk), fences[i]);
+
+      if (status == VK_NOT_READY) {
+         result = VK_TIMEOUT;
+      } else if (status != VK_SUCCESS || !wait_all) {
+         result = status;
+         break;
+      }
+   }
+
+   const VkResult device_status =
+      result == VK_TIMEOUT && !pvr_volcanic_poll_status_scan_due(device)
+         ? pvr_volcanic_device_check_lost(device)
+         : vk_device_check_status(&device->vk);
+
+   return device_status != VK_SUCCESS ? device_status : result;
+}
+
 VkResult PVR_PER_ARCH(WaitForFences)(VkDevice _device,
                                      uint32_t fenceCount,
                                      const VkFence *pFences,
@@ -7563,7 +7627,13 @@ VkResult PVR_PER_ARCH(WaitForFences)(VkDevice _device,
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
    VkResult result =
-      vk_common_WaitForFences(_device, fenceCount, pFences, waitAll, timeout);
+      timeout == 0U && fenceCount > 0U
+         ? pvr_volcanic_poll_fences(device, fenceCount, pFences, waitAll)
+         : vk_common_WaitForFences(_device,
+                                   fenceCount,
+                                   pFences,
+                                   waitAll,
+                                   timeout);
    if (result == VK_SUCCESS)
       result = pvr_volcanic_device_resolve_tess_guards(device, false);
    if (result == VK_SUCCESS && PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
