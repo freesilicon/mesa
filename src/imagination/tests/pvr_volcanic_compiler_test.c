@@ -10021,11 +10021,91 @@ static nir_deref_instr *build_global_uint_deref(nir_builder *b, nir_def *addr)
    return deref;
 }
 
+/* Compile a shader and return its memory operations as a string: S/L/A = DMA
+ * store/load/atomic, T = texture fetch, 3 = store drain, 2 = texel invalidate,
+ * B = workgroup rendezvous. Frees the shader.
+ */
+static void encode_barrier_sequence(pco_ctx *ctx, nir_shader *nir, char *seq,
+                                    unsigned seq_size)
+{
+   pco_binding_data binding = { .used = true, .stride = 32, .tex_slot_offset = ~0U };
+   pco_data data = { 0 };
+   data.common.desc_sets[0].used = true;
+   data.common.desc_sets[0].binding_count = 1;
+   data.common.desc_sets[0].bindings = &binding;
+   pco_preprocess_nir(ctx, nir, &data);
+   pco_lower_nir(ctx, nir, &data);
+   pco_postprocess_nir(ctx, nir, &data);
+   nir_validate_shader(nir, "after pco_postprocess_nir");
+   data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count = 1;
+   data.common.vtxins = 1;
+   data.common.coeffs = 5;
+   data.cs.workgroup_size[0] = 256;
+   data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+   data.common.shareds = data.common.desc_sets[0].range.count = 8;
+   binding.range = (pco_range){ .count = 8, .stride = 8 };
+   data.common.point_sampler = (pco_range){ .start = data.common.shareds, .count = 4 };
+   data.common.shareds += 5;
+   pvr_volcanic_alloc_shader_constants(&data, MESA_SHADER_COMPUTE);
+
+   pco_shader *shader = pco_trans_nir(ctx, nir, &data, nir);
+   test_check(shader != NULL, "device barrier trans_nir");
+   pco_process_ir(ctx, shader);
+   pco_encode_ir(ctx, shader);
+   test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+              "device barrier encode OK");
+
+   const uint32_t *words = pco_shader_binary_data(shader);
+   const unsigned size = pco_shader_binary_size(shader) / sizeof(*words);
+   unsigned n = 0;
+   for (unsigned off = 0, len; off < size; off += len) {
+      len = pco_volcanic_packet_len(words + off, size - off);
+      test_check(len && len <= size - off, "device barrier packet len valid");
+      char op = 0;
+      struct pco_volcanic_dma dma;
+      struct pco_volcanic_ap ap;
+      struct pco_volcanic_ctrl ctrl;
+      switch (pco_volcanic_classify_w0(words[off])) {
+      case PCO_VOLCANIC_FAM_DMA:
+         test_check(pco_volcanic_decode_dma(words + off, len, &dma, NULL),
+                    "device barrier DMA decodes");
+         op = dma.op == PCO_VOLCANIC_DMA_ST             ? 'S' :
+              dma.op == PCO_VOLCANIC_DMA_LD             ? 'L' :
+              dma.op == PCO_VOLCANIC_DMA_ATOM32         ? 'A' :
+              dma.op == PCO_VOLCANIC_DMA_MEMBARRIER3    ? '3' :
+              dma.op == PCO_VOLCANIC_DMA_MEMBARRIER2    ? '2' : '?';
+         if (op == '2' || op == '3')
+            test_check(dma.cc == PCO_VOLCANIC_CC_ALWAYS && dma.sf == 1U &&
+                       dma.fence_set == 1U && dma.cache_bypass && dma.persist == 2U,
+                       "device barrier waits for its own completion");
+         break;
+      case PCO_VOLCANIC_FAM_SMP:
+         op = 'T';
+         break;
+      case PCO_VOLCANIC_FAM_AP:
+         if (pco_volcanic_decode_ap(words + off, len, &ap, NULL) && ap.barrier_mode)
+            op = 'B';
+         break;
+      case PCO_VOLCANIC_FAM_CTRL:
+         if (pco_volcanic_decode_ctrl(words + off, len, &ctrl, NULL) &&
+             ctrl.op == PCO_VOLCANIC_CTRL_WGBARRIER)
+            op = 'B';
+         break;
+      default:
+         break;
+      }
+      if (op) {
+         test_check(n + 1 < seq_size, "device barrier sequence fits");
+         seq[n++] = op;
+      }
+   }
+   seq[n] = 0;
+   ralloc_free(nir);
+}
+
 /* Store, barrier, atomic, barrier, load: the message passing pattern between
  * workgroups. With reader set, leave out the store and its barrier, so that the
- * other barrier precedes every data access. Return the memory operations in the encoded shader as a string:
- * S/L/A = DMA store/load/atomic, T = texture fetch, 3 = store drain,
- * 2 = texel invalidate, B = workgroup rendezvous.
+ * other barrier precedes every data access.
  */
 static void get_barrier_sequence(pco_ctx *ctx, bool reader, bool image, bool coherent,
                                  mesa_scope exec_scope, mesa_scope mem_scope,
@@ -10083,79 +10163,7 @@ static void get_barrier_sequence(pco_ctx *ctx, bool reader, bool image, bool coh
    }
    nir_store_deref(&b, build_global_uint_deref(&b, addr[2]), nir_iadd(&b, value, flag), 1);
 
-   pco_binding_data binding = { .used = true, .stride = 32, .tex_slot_offset = ~0U };
-   pco_data data = { 0 };
-   data.common.desc_sets[0].used = true;
-   data.common.desc_sets[0].binding_count = 1;
-   data.common.desc_sets[0].bindings = &binding;
-   pco_preprocess_nir(ctx, b.shader, &data);
-   pco_lower_nir(ctx, b.shader, &data);
-   pco_postprocess_nir(ctx, b.shader, &data);
-   nir_validate_shader(b.shader, "after pco_postprocess_nir");
-   data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count = 1;
-   data.common.vtxins = 1;
-   data.common.coeffs = 5;
-   data.cs.workgroup_size[0] = 256;
-   data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
-   data.common.shareds = data.common.desc_sets[0].range.count = 8;
-   binding.range = (pco_range){ .count = 8, .stride = 8 };
-   data.common.point_sampler = (pco_range){ .start = data.common.shareds, .count = 4 };
-   data.common.shareds += 5;
-   pvr_volcanic_alloc_shader_constants(&data, MESA_SHADER_COMPUTE);
-
-   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
-   test_check(shader != NULL, "device barrier trans_nir");
-   pco_process_ir(ctx, shader);
-   pco_encode_ir(ctx, shader);
-   test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
-              "device barrier encode OK");
-
-   const uint32_t *words = pco_shader_binary_data(shader);
-   const unsigned size = pco_shader_binary_size(shader) / sizeof(*words);
-   unsigned n = 0;
-   for (unsigned off = 0, len; off < size; off += len) {
-      len = pco_volcanic_packet_len(words + off, size - off);
-      test_check(len && len <= size - off, "device barrier packet len valid");
-      char op = 0;
-      struct pco_volcanic_dma dma;
-      struct pco_volcanic_ap ap;
-      struct pco_volcanic_ctrl ctrl;
-      switch (pco_volcanic_classify_w0(words[off])) {
-      case PCO_VOLCANIC_FAM_DMA:
-         test_check(pco_volcanic_decode_dma(words + off, len, &dma, NULL),
-                    "device barrier DMA decodes");
-         op = dma.op == PCO_VOLCANIC_DMA_ST             ? 'S' :
-              dma.op == PCO_VOLCANIC_DMA_LD             ? 'L' :
-              dma.op == PCO_VOLCANIC_DMA_ATOM32         ? 'A' :
-              dma.op == PCO_VOLCANIC_DMA_MEMBARRIER3    ? '3' :
-              dma.op == PCO_VOLCANIC_DMA_MEMBARRIER2    ? '2' : '?';
-         if (op == '2' || op == '3')
-            test_check(dma.cc == PCO_VOLCANIC_CC_ALWAYS && dma.sf == 1U &&
-                       dma.fence_set == 1U && dma.cache_bypass && dma.persist == 2U,
-                       "device barrier waits for its own completion");
-         break;
-      case PCO_VOLCANIC_FAM_SMP:
-         op = 'T';
-         break;
-      case PCO_VOLCANIC_FAM_AP:
-         if (pco_volcanic_decode_ap(words + off, len, &ap, NULL) && ap.barrier_mode)
-            op = 'B';
-         break;
-      case PCO_VOLCANIC_FAM_CTRL:
-         if (pco_volcanic_decode_ctrl(words + off, len, &ctrl, NULL) &&
-             ctrl.op == PCO_VOLCANIC_CTRL_WGBARRIER)
-            op = 'B';
-         break;
-      default:
-         break;
-      }
-      if (op) {
-         test_check(n + 1 < seq_size, "device barrier sequence fits");
-         seq[n++] = op;
-      }
-   }
-   seq[n] = 0;
-   ralloc_free(b.shader);
+   encode_barrier_sequence(ctx, b.shader, seq, seq_size);
 }
 
 static void test_volcanic_device_barriers(pco_ctx *ctx)
@@ -10177,14 +10185,15 @@ static void test_volcanic_device_barriers(pco_ctx *ctx)
       { false, true, SCOPE_NONE, SCOPE_DEVICE, "A3LS", .reader = true },
       { true, false, SCOPE_NONE, SCOPE_DEVICE, "ATS", .reader = true },
       { true, true, SCOPE_NONE, SCOPE_WORKGROUP, "ATS", .reader = true },
-      /* Nothing to flush without coherent accesses or a wider scope. The
-       * latter is what single-pass downsamplers use between mips.
+      /* Nothing to flush without coherent accesses, or for buffers without a
+       * wider scope.
        */
       { false, false, SCOPE_NONE, SCOPE_DEVICE, "SALS" },
       { true, false, SCOPE_NONE, SCOPE_DEVICE, "SATS" },
       { false, true, SCOPE_NONE, SCOPE_WORKGROUP, "SALS" },
-      { true, true, SCOPE_NONE, SCOPE_WORKGROUP, "SATS" },
-      { true, true, SCOPE_WORKGROUP, SCOPE_WORKGROUP, "SBABTS" },
+      /* Texels are cached even within a workgroup. */
+      { true, true, SCOPE_NONE, SCOPE_WORKGROUP, "S3232A3232TS" },
+      { true, true, SCOPE_WORKGROUP, SCOPE_WORKGROUP, "SBA3B232TS" },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -10195,6 +10204,178 @@ static void test_volcanic_device_barriers(pco_ctx *ctx)
          fprintf(stderr, "device barrier case %u: got %s, expected %s\n", i, seq, cases[i].seq);
       test_check(!strcmp(seq, cases[i].seq), "device barrier sequence");
    }
+}
+
+/* groupMemoryBarrier() must flush coherent image stores for later loads, but only
+ * where it is between the two. Each character of a program is one operation:
+ * s/n/x = coherent store/other store/coherent atomic on an image, l = coherent
+ * load, o/p = coherent store to another image which may not/may alias it, q/r =
+ * coherent store/load of another element of an image array, a = buffer atomic, g = groupMemoryBarrier(), b = groupMemoryBarrier() and
+ * barrier(), d = memoryBarrierImage(), { | } = if/else, [ ] = loop. Workgroup
+ * barriers invalidate twice.
+ */
+static void test_volcanic_workgroup_image_barriers(pco_ctx *ctx)
+{
+   static const struct {
+      const char *program, *seq;
+   } cases[] = {
+      { "sbl", "S3B232TS" },
+      { "xbl", "AL3B232TS" },
+      { "sgagl", "S3232A3232TS" },
+      /* The storing and the loading invocations use different barriers. */
+      { "a{sga|gl}", "AS3232A3232TS" },
+      { "a{gl|sga}", "A3232TS3232AS" },
+      /* The first barrier comes before every image access of this invocation. */
+      { "aglsga", "A3232TS3232AS" },
+      /* A barrier next to the accesses, but not between them. */
+      { "lbs", "TBSS" },
+      { "lgs", "TSS" },
+      /* Only the last rendezvous before the load has to flush. */
+      { "sbabl", "SBA3B232TS" },
+      { "sbadabl", "SBA32A3B232TS" },
+      /* ... unless a path to the load skips that rendezvous. */
+      { "sba{b|a}l", "S3B232A3B232ATS" },
+      /* Both sides can be reached through the back edge of a loop. */
+      { "[sblb]", "S3B232TBAS" },
+      { "[lbsb]", "TBS3B232AS" },
+      { "[{s|a}b{a|l}]", "SA3B232ATAS" },
+      { "s[bl]", "S3B232TAS" },
+      /* Single-pass downsampler: every mip is followed by a barrier, but the
+       * coherent one is stored after the last of them and loaded once.
+       */
+      { "nbnbnbsdadlnbnbnbn", "SBSBSBS32A32TSBSBSBSS" },
+      { "obobobsdadlobobobo", "SBSBSBS32A32TSBSBSBSS" },
+      { "qbqbqbqdadrqbqbqbq", "SBSBSBS32A32TSBSBSBSS" },
+      /* Images that may be the same one. */
+      { "pbl", "S3B232TS" },
+      { "obl", "SBTS" },
+      /* Without the coherent load or store there is nothing to order. */
+      { "sbsb", "SBSBS" },
+      { "nbl", "SBTS" },
+      { "lbl", "TBTS" },
+   };
+
+   bool ok = true;
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "workgroup_image_barrier");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 256;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+      enum { COHERENT, PLAIN, RESTRICTED, ALIASED, ARRAY, IMG_COUNT };
+      nir_variable *imgs[IMG_COUNT];
+      for (unsigned j = 0; j < IMG_COUNT; ++j) {
+         const glsl_type *type =
+            glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT);
+         imgs[j] = nir_variable_create(b.shader, nir_var_image,
+                                       j == ARRAY ? glsl_array_type(type, 2, 0) : type, "img");
+         imgs[j]->data.image.format = PIPE_FORMAT_R32_UINT;
+         imgs[j]->data.access = (j == PLAIN ? 0 : ACCESS_COHERENT) |
+                                (j == RESTRICTED ? ACCESS_RESTRICT : 0);
+      }
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *coord = nir_vec4(&b, lid, zero, zero, zero);
+      nir_def *flag_addr = nir_vec2(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, lid, 2), 0x1000),
+                                    nir_imm_int(&b, 1));
+      nir_def *out_addr = nir_vec2(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, lid, 2), 0x2000),
+                                   nir_imm_int(&b, 1));
+      nir_variable *sum = nir_local_variable_create(b.impl, glsl_uint_type(), "sum");
+      nir_store_var(&b, sum, zero, 1);
+
+      for (const char *op = cases[i].program; *op; ++op) {
+         /* Create derefs where they are used, as in SPIR-V. */
+         nir_deref_instr *deref = NULL;
+         switch (*op) {
+         case 's': case 'x': case 'l': deref = nir_build_deref_var(&b, imgs[COHERENT]); break;
+         case 'n': deref = nir_build_deref_var(&b, imgs[PLAIN]); break;
+         case 'o': deref = nir_build_deref_var(&b, imgs[RESTRICTED]); break;
+         case 'p': deref = nir_build_deref_var(&b, imgs[ALIASED]); break;
+         case 'q': case 'r':
+            deref = nir_build_deref_array_imm(&b, nir_build_deref_var(&b, imgs[ARRAY]), *op == 'r');
+            break;
+         }
+         nir_def *img = deref ? &deref->def : NULL;
+         nir_def *value = NULL;
+         switch (*op) {
+         case 's':
+         case 'n':
+         case 'o':
+         case 'p':
+         case 'q':
+            nir_image_deref_store(&b, img, coord, zero, nir_vec4(&b, lid, lid, lid, lid),
+                                  zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                                  .format = PIPE_FORMAT_R32_UINT,
+                                  .src_type = nir_type_uint32);
+            break;
+         case 'x':
+            nir_image_deref_atomic(&b, 32, img, coord, zero, lid,
+                                   .image_dim = GLSL_SAMPLER_DIM_2D,
+                                   .format = PIPE_FORMAT_R32_UINT,
+                                   .atomic_op = nir_atomic_op_iadd);
+            break;
+         case 'l':
+         case 'r':
+            value = nir_channel(
+               &b,
+               nir_image_deref_load(&b, 4, 32, img, coord, zero, zero,
+                                    .image_dim = GLSL_SAMPLER_DIM_2D,
+                                    .format = PIPE_FORMAT_R32_UINT,
+                                    .dest_type = nir_type_uint32),
+               0);
+            break;
+         case 'g':
+            nir_barrier(&b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                        nir_var_image | nir_var_mem_ssbo | nir_var_mem_global);
+            break;
+         case 'b':
+            /* Two barriers, as in GLSL. */
+            nir_barrier(&b, SCOPE_NONE, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                        nir_var_image | nir_var_mem_ssbo | nir_var_mem_global);
+            nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                        nir_var_mem_shared);
+            break;
+         case 'd':
+            nir_barrier(&b, SCOPE_NONE, SCOPE_DEVICE, NIR_MEMORY_ACQ_REL, nir_var_image);
+            break;
+         case '{':
+            nir_push_if(&b, nir_ult_imm(&b, nir_load_var(&b, sum), 100));
+            break;
+         case '|':
+            nir_push_else(&b, NULL);
+            break;
+         case '}':
+            nir_pop_if(&b, NULL);
+            break;
+         case '[':
+            nir_push_loop(&b);
+            break;
+         case 'a':
+         case ']':
+            value = nir_deref_atomic(&b, 32, &build_global_uint_deref(&b, flag_addr)->def,
+                                     lid, .atomic_op = nir_atomic_op_iadd);
+            break;
+         }
+         if (value)
+            nir_store_var(&b, sum, nir_iadd(&b, nir_load_var(&b, sum), value), 1);
+         if (*op == ']') {
+            nir_break_if(&b, nir_ieq_imm(&b, value, 0));
+            nir_pop_loop(&b, NULL);
+         }
+      }
+      nir_store_deref(&b, build_global_uint_deref(&b, out_addr), nir_load_var(&b, sum), 1);
+
+      char seq[32];
+      encode_barrier_sequence(ctx, b.shader, seq, sizeof(seq));
+      if (strcmp(seq, cases[i].seq)) {
+         fprintf(stderr, "workgroup image barrier %s: got %s, expected %s\n",
+                 cases[i].program, seq, cases[i].seq);
+         ok = false;
+      }
+   }
+   test_check(ok, "workgroup image barrier sequences");
 }
 
 static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
@@ -10214,6 +10395,8 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    test_volcanic_smp_local_mem(csf4_ctx, volcanic_ctx);
    test_volcanic_device_barriers(csf4_ctx);
    test_volcanic_device_barriers(volcanic_ctx);
+   test_volcanic_workgroup_image_barriers(csf4_ctx);
+   test_volcanic_workgroup_image_barriers(volcanic_ctx);
    test_volcanic_loop_components(csf4_ctx);
    test_volcanic_empty_tickets(csf4_ctx);
    test_volcanic_loop_reservation(csf4_ctx);

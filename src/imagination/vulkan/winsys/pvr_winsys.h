@@ -365,8 +365,8 @@ struct pvr_winsys_compute_submit_info {
    uint8_t fw_stream[100];
    uint32_t fw_stream_len;
 
-   /* Volcanic only. Size of the largest shared register allocation. */
-   uint32_t volcanic_shared_bytes;
+   /* Volcanic only. Size of the largest shared register allocation in dwords. */
+   uint32_t volcanic_shared_dwords;
 
    struct pvr_winsys_compute_submit_flags {
       bool prevent_all_overlap : 1;

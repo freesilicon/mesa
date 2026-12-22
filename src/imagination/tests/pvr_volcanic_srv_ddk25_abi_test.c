@@ -4,7 +4,8 @@
  */
 
 /* Checks the DDK 25.3 pvrsrvkm bridge ABI: struct sizes and field offsets, the
- * bytes which reach the kernel, and the Volcanic compute kick built on top.
+ * bytes which reach the kernel, and the Volcanic compute kick built on top. Also
+ * covers the parts of it which are shared with DDK 26.1, and how that connects.
  */
 
 #undef NDEBUG
@@ -789,19 +790,75 @@ static void test_connect(void)
           VK_SUCCESS);
    assert(g.call_count == 1U);
 
-   /* The DDK 26.1 release build fallback keeps working. */
-   reset();
-   g.connect_errors[0] = PVR_SRV_ERROR_BUILD_OPTIONS_MISMATCH;
-   assert(pvr_srv_connection_create(RENDER_FD, abi26(), &bvnc, &ddk26_release) ==
-          VK_SUCCESS);
-   assert(ddk26_release);
-   assert(g.call_count == 2U);
-   assert(rd32(g.calls[1].in, 0) == 0x80020010U);
-
    reset();
    pvr_srv_connection_destroy(RENDER_FD);
    assert(g.call_count == 1U);
    assert(g.calls[0].group == 1U && g.calls[0].func == 1U);
+}
+
+static void test_connect_ddk26(void)
+{
+   const uint64_t bvnc_cxtp = PVR_BVNC_PACK(70, 3, 2448, 1042);
+   const struct pvr_device_info cxtp = dev_info(70, 3, 2448, 1042);
+   bool ddk26_release = false;
+   uint64_t bvnc = 0U;
+
+   static_assert(PVR_SRV_DDK_VERSION(26, 1) == 0x001A0001U, "version");
+   static_assert(PVR_SRV_DDK26_VERSION_BUILD == 6967606U, "build");
+   static_assert(PVR_SRV_DDK26_BUILD_OPTIONS_RELEASE == 0x80020010U, "options");
+   static_assert(PVR_SRV_DDK26_BUILD_OPTIONS == 0x80020018U, "options");
+
+   assert(abi26()->build_options == 0x80020010U);
+   assert(abi26()->fallback_build_options == 0x80020018U);
+   assert(abi26()->has_event_object_bridge);
+   assert(abi26()->has_timeline_rename);
+   assert(abi25()->fallback_build_options == 0U);
+
+   /* Release builds are tried first, and use the 144 byte compute command. */
+   reset();
+   g.bvnc = bvnc_cxtp;
+   assert(pvr_srv_connection_create(RENDER_FD, abi26(), &bvnc, &ddk26_release) ==
+          VK_SUCCESS);
+   assert(bvnc == bvnc_cxtp);
+   assert(ddk26_release);
+   assert(g.call_count == 1U);
+   assert(rd32(g.calls[0].in, 0) == 0x80020010U);
+   assert(rd32(g.calls[0].in, 4) == 6967606U);
+   assert(rd32(g.calls[0].in, 8) == 0x001A0001U);
+   assert(rd32(g.calls[0].in, 12) == PVR_SRV_FLAGS_CLIENT_64BIT_COMPAT);
+   assert(pvr_volcanic_srv_get_cdm_layout(abi26(), &cxtp, ddk26_release) ==
+          PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF4_V2);
+
+   /* Other builds are the fallback. Only the options change. */
+   reset();
+   g.bvnc = bvnc_cxtp;
+   g.connect_errors[0] = PVR_SRV_ERROR_BUILD_OPTIONS_MISMATCH;
+   bvnc = 0U;
+   assert(pvr_srv_connection_create(RENDER_FD, abi26(), &bvnc, &ddk26_release) ==
+          VK_SUCCESS);
+   assert(bvnc == bvnc_cxtp);
+   assert(!ddk26_release);
+   assert(g.call_count == 2U);
+   assert(rd32(g.calls[0].in, 0) == 0x80020010U);
+   assert(rd32(g.calls[1].in, 0) == 0x80020018U);
+   assert(!memcmp(g.calls[0].in + 4, g.calls[1].in + 4, 12U));
+   assert(pvr_volcanic_srv_get_cdm_layout(abi26(), &cxtp, ddk26_release) ==
+          PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF4);
+
+   /* There is no third attempt. */
+   reset();
+   g.connect_errors[0] = PVR_SRV_ERROR_BUILD_OPTIONS_MISMATCH;
+   g.connect_errors[1] = PVR_SRV_ERROR_BUILD_OPTIONS_MISMATCH;
+   assert(pvr_srv_connection_create(RENDER_FD, abi26(), &bvnc, &ddk26_release) !=
+          VK_SUCCESS);
+   assert(g.call_count == 2U);
+
+   /* Other options don't help with other errors. */
+   reset();
+   g.connect_errors[0] = PVR_SRV_ERROR_DDK_VERSION_MISMATCH;
+   assert(pvr_srv_connection_create(RENDER_FD, abi26(), &bvnc, &ddk26_release) !=
+          VK_SUCCESS);
+   assert(g.call_count == 1U);
 }
 
 static void test_memory(void)
@@ -878,19 +935,22 @@ static void test_memory(void)
    assert(fd == 77);
 }
 
-static void test_event_object(void)
+static void test_event_object(const struct pvr_srv_abi *abi)
 {
    void *global_event = NULL, *os_event = NULL;
-   struct pvr_srv_winsys srv_ws = { .abi = abi25() };
+   struct pvr_srv_winsys srv_ws = { .abi = abi, .base.render_fd = RENDER_FD };
 
    reset();
-   assert(pvr_srv_event_object_open(RENDER_FD, abi25(), &global_event,
+   assert(pvr_srv_event_object_open(RENDER_FD, abi, &global_event,
                                     &os_event) == VK_SUCCESS);
    assert(global_event == GLOBAL_EVENT && os_event == OS_EVENT);
    assert(g.call_count == 2U);
+   assert(g.calls[0].group == 1U && g.calls[0].func == 2U);
+   assert(g.calls[1].group == 1U && g.calls[1].func == 4U);
 
    reset();
    assert(pvr_srv_event_object_wait(RENDER_FD, os_event, 1234U) == VK_SUCCESS);
+   assert(g.calls[0].group == 1U && g.calls[0].func == 13U);
    assert(rd64(g.calls[0].in, 0) == 1234U);
    assert(rd64(g.calls[0].in, 8) == (uintptr_t)OS_EVENT);
    g.wait_error = PVR_SRV_ERROR_TIMEOUT;
@@ -898,6 +958,14 @@ static void test_event_object(void)
    g.wait_error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
    assert(pvr_srv_event_object_wait(RENDER_FD, os_event, 0U) ==
           VK_ERROR_UNKNOWN);
+
+   /* A full client CCB waits on the event object. */
+   reset();
+   srv_ws.os_event = os_event;
+   pvr_srv_wait_kick_retry(&srv_ws);
+   assert(g.call_count == 1U);
+   assert(g.calls[0].group == 1U && g.calls[0].func == 13U);
+   assert(rd64(g.calls[0].in, 8) == (uintptr_t)OS_EVENT);
 
    reset();
    pvr_srv_event_object_close(RENDER_FD, global_event, os_event);
@@ -911,26 +979,28 @@ static void test_event_object(void)
    reset();
    global_event = os_event = NULL;
    g.open_error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED;
-   assert(pvr_srv_event_object_open(RENDER_FD, abi25(), &global_event,
+   assert(pvr_srv_event_object_open(RENDER_FD, abi, &global_event,
                                     &os_event) != VK_SUCCESS);
    assert(!global_event && !os_event);
    assert(g.call_count == 3U && g.calls[2].func == 3U);
 
-   /* The function IDs are only known for DDK 25.3. */
+   /* The function IDs aren't known for DDK 1.17. */
    reset();
-   assert(pvr_srv_event_object_open(RENDER_FD, abi26(), &global_event,
+   assert(pvr_srv_event_object_open(RENDER_FD,
+                                    pvr_srv_lookup_abi(1U, 17U, 0U),
+                                    &global_event,
                                     &os_event) == VK_ERROR_FEATURE_NOT_PRESENT);
    assert(g.call_count == 0U);
 
    /* Without an event object there is nothing to wait for. */
-   srv_ws.base.render_fd = RENDER_FD;
+   srv_ws.os_event = NULL;
    pvr_srv_wait_kick_retry(&srv_ws);
    assert(g.call_count == 0U);
 }
 
-static void test_timeline(void)
+static void test_timeline(const struct pvr_srv_abi *abi)
 {
-   struct pvr_srv_winsys srv_ws = { .abi = abi25() };
+   struct pvr_srv_winsys srv_ws = { .abi = abi };
    uint64_t sync_pt = 0U;
    int fd = -1;
 
@@ -946,7 +1016,7 @@ static void test_timeline(void)
    assert(strlen(g.timeline_name) == 31U);
 
    reset();
-   srv_ws.abi = abi26();
+   srv_ws.abi = pvr_srv_lookup_abi(1U, 17U, 0U);
    pvr_srv_set_timeline_name(&srv_ws, TIMELINE_FD, "freepvr-cdm");
    assert(g.last_timeline_ioctl == 0U);
 
@@ -960,21 +1030,39 @@ static void test_timeline(void)
 
 static void test_shared_alloc(void)
 {
-   assert(pvr_volcanic_cdm_ddk25_shared_alloc(0U) == 0U);
-   assert(pvr_volcanic_cdm_ddk25_shared_alloc(4U) == 1U << 13);
-   assert(pvr_volcanic_cdm_ddk25_shared_alloc(64U) == 1U << 13);
-   assert(pvr_volcanic_cdm_ddk25_shared_alloc(65U) == 2U << 13);
-   /* 512 dwords, the most the driver allocates. */
-   assert(pvr_volcanic_cdm_ddk25_shared_alloc(2048U) == 32U << 13);
+   /* Written as raw numbers on purpose, the unit is 64 dwords and not bytes. */
+   static const struct {
+      uint32_t dwords, field;
+   } cases[] = {
+      { 0U, 0U },
+      { 1U, 1U << 13 },
+      { 64U, 1U << 13 },
+      { 65U, 2U << 13 },
+      { 128U, 2U << 13 },
+      { 129U, 3U << 13 },
+      /* The most the driver allocates. */
+      { 512U, 8U << 13 },
+      { 2048U, 32U << 13 },
+   };
 
-   for (uint32_t bytes = 0U;
-        bytes <= PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_BYTES;
-        bytes++) {
-      assert(pvr_volcanic_cdm_ddk25_shared_alloc(bytes) ==
-             DIV_ROUND_UP(bytes, 64U) << 13);
+   static_assert(PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_DWORDS == 2048U,
+                 "limit");
+
+   for (unsigned i = 0U; i < ARRAY_SIZE(cases); i++) {
+      assert(pvr_volcanic_cdm_ddk25_shared_alloc(cases[i].dwords) ==
+             cases[i].field);
    }
-   assert(pvr_volcanic_cdm_ddk25_shared_alloc(
-             PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_BYTES) == 0x3fe000U);
+
+   /* Always enough, and never a whole unit too much. */
+   for (uint32_t dwords = 0U;
+        dwords <= PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_DWORDS;
+        dwords++) {
+      const uint32_t field = pvr_volcanic_cdm_ddk25_shared_alloc(dwords);
+      const uint32_t allocated = (field >> 13) * 64U;
+
+      assert(!(field & ~0x3fe000U));
+      assert(allocated >= dwords && allocated < dwords + 64U);
+   }
 }
 
 static void test_cdm_build(void)
@@ -986,7 +1074,7 @@ static void test_cdm_build(void)
       .ctrl_stream_addr = 0x8001234500ULL,
       .context_state_addr = 0x8002000800ULL,
       .snapshot_buffer_addr = 0x8002000000ULL,
-      .shared_bytes = 200U,
+      .shared_dwords = 200U,
       .prevent_all_overlap = true,
    };
    struct pvr_volcanic_fwif_cmd_cdm_ddk25 cmd;
@@ -1036,11 +1124,11 @@ static void test_cdm_build(void)
    assert(!pvr_volcanic_cdm_ddk25_build(&info, &cmd));
 
    info = base;
-   info.shared_bytes = PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_BYTES;
+   info.shared_dwords = PVR_VOLCANIC_CDM_DDK25_SHARED_ALLOC_MAX_DWORDS;
    assert(pvr_volcanic_cdm_ddk25_build(&info, &cmd));
-   info.shared_bytes++;
+   info.shared_dwords++;
    assert(!pvr_volcanic_cdm_ddk25_build(&info, &cmd));
-   info.shared_bytes = UINT32_MAX;
+   info.shared_dwords = UINT32_MAX;
    assert(!pvr_volcanic_cdm_ddk25_build(&info, &cmd));
 
    info = base;
@@ -1137,9 +1225,9 @@ static void init_submit(struct pvr_winsys_compute_submit_info *submit_info)
    wr64(submit_info->fw_stream, 8, 0x2000040000ULL);
    wr64(submit_info->fw_stream, 16, 0x8001234500ULL);
    wr64(submit_info->fw_stream, 24, 0x8002000000ULL);
-   /* Resume state in the units of the other layouts, must not be used. */
+   /* Deliberately doesn't match the size below, to tell which one is used. */
    wr32(submit_info->fw_stream, 32, 1U << 13);
-   submit_info->volcanic_shared_bytes = 100U * 4U;
+   submit_info->volcanic_shared_dwords = 200U;
 }
 
 static void test_submit(void)
@@ -1211,7 +1299,7 @@ static void test_submit(void)
    assert(rd64(g.kick_cmd, 0x10) == 0x2000000020ULL);
    assert(rd64(g.kick_cmd, 0x18) == 0x8001234500ULL);
    assert(rd64(g.kick_cmd, 0x20) == 0x8002000800ULL);
-   assert(rd64(g.kick_cmd, 0x28) == 7U << 13);
+   assert(rd64(g.kick_cmd, 0x28) == 4U << 13);
    assert(rd64(g.kick_cmd, 0x30) == 0x8002000000ULL);
    assert(rd32(g.kick_cmd, 0x40) == 0x10U);
 
@@ -1226,7 +1314,7 @@ static void test_submit(void)
 
    /* Nothing reaches the kernel if the command can't be trusted. */
    reset();
-   submit_info.volcanic_shared_bytes = UINT32_MAX;
+   submit_info.volcanic_shared_dwords = UINT32_MAX;
    assert(pvr_volcanic_srv_winsys_compute_submit(&ctx.base, &submit_info, &dxt,
                                                  &signal.base) != VK_SUCCESS);
    assert(g.call_count == 0U);
@@ -1257,9 +1345,12 @@ static void test_submit(void)
 int main(void)
 {
    test_connect();
+   test_connect_ddk26();
    test_memory();
-   test_event_object();
-   test_timeline();
+   test_event_object(abi25());
+   test_event_object(abi26());
+   test_timeline(abi25());
+   test_timeline(abi26());
    test_shared_alloc();
    test_cdm_build();
    test_layout_gate();
