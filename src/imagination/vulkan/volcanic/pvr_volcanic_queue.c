@@ -6117,6 +6117,10 @@ pvr_volcanic_wait_sync_fd_blocking(struct pvr_device *device, int fd)
 {
    if (fd < 0)
       return VK_SUCCESS;
+   /* Only used to resolve speculative indirect tessellation draws. */
+   PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
+   struct pvr_diag_op_token diag_tok =
+      PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_FENCE_WAIT);
    struct pollfd pfd = {
       .fd = fd,
       .events = POLLIN,
@@ -6125,6 +6129,7 @@ pvr_volcanic_wait_sync_fd_blocking(struct pvr_device *device, int fd)
    do {
       ret = poll(&pfd, 1, -1);
    } while (ret < 0 && errno == EINTR);
+   PVR_DIAG_OP_END(diag_tok);
    if (ret <= 0 || (pfd.revents & (POLLERR | POLLNVAL)) ||
        pvr_sync_fd_check_status(fd) < 0) {
       pvr_volcanic_mark_unquiesced_loss(device);
