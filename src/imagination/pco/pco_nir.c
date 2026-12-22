@@ -3613,7 +3613,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       /* Cooperative matrix staging doesn't make a shader a tiled compute
        * shader: matrix loads never leave the bounds of their matrix.
        */
-      const unsigned app_shared_size = nir->info.shared_size - cmat_stage_bytes;
+      const unsigned app_shared_size =
+         nir->info.shared_size > cmat_stage_bytes
+            ? nir->info.shared_size - cmat_stage_bytes
+            : 0U;
       const unsigned effective_shared_size =
          app_shared_size > subgroup_scratch_bytes
             ? app_shared_size - subgroup_scratch_bytes
