@@ -68,7 +68,8 @@ component streams whose QWORD0[63:56] carries an 8-bit DCE opcode.
   </enum>
   <!-- [V-HW:hw_csb_render_compute] struct HANDLE_ENTRY -->
   <struct name="HANDLE_ENTRY" length="2">
-    <field name="qword_count" start="32" end="63" type="uint" />
+    <!-- A count above 65535 hangs the geometry front end. -->
+    <field name="qword_count" start="32" end="47" type="uint" />
     <field name="stream_addr" start="0" end="31" shift="3" type="address" />
   </struct>
   <!-- [V-HW:hw_csb_render_compute] struct RESIDENT_DESC0 -->

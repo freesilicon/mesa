@@ -2227,8 +2227,6 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       const uint32_t qword_count = words->size / sizeof(uint64_t);
       sub_cmd->control_stream.start = stream_map;
       sub_cmd->control_stream.next = (uint8_t *)stream_map + words->size;
-      if (sub_cmd->indirect_draws.size == 0U)
-         pvr_volcanic_recycle_deferred_cs_mem(cmd_buffer, words);
       /* Each draw commits a viewport scissor and depth-bias/sample mask.
        * Clear-only passes do not bind these tables, so skip the uncached
        * allocation when draw_count == 0.
@@ -2260,36 +2258,51 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          sub_cmd->scissor_base = PVR_DEV_ADDR_INVALID;
          sub_cmd->dbias_base = PVR_DEV_ADDR_INVALID;
       }
-      uint64_t dce_meta[16] = { 0 };
-      dce_meta[0] =
-         pvr_volcanic_pack_dce_handle_entry(PVR_DEV_ADDR(stream_off),
-                                            qword_count);
-      /* Coalesce the two 64 B DCE blocks into one 128 B upload:
-       *   +0x00 (64 B): handle entry table
-       *   +0x40 (64 B): resident descriptor (+0x00) and state block (+0x20)
+      const uint64_t *qwords = words->data;
+      uint32_t handle_count = 0U;
+      for (uint32_t pos = 0U; pos < qword_count; handle_count++)
+         pos += pvr_volcanic_dce_stream_split(&qwords[pos], qword_count - pos);
+
+      /* Coalesce the DCE blocks into one upload, 128 B with up to 8 handles:
+       *   +0x00        : handle entry table, padded to 64 B
+       *   +table_bytes : resident descriptor (+0x00) and state block (+0x20)
        */
+      const uint32_t table_bytes =
+         ALIGN_POT(handle_count * (uint32_t)sizeof(uint64_t), 64U);
       pvr_dev_addr_t dce_meta_addr = PVR_DEV_ADDR_INVALID;
       uint8_t *dce_meta_map = pvr_volcanic_cmd_upload(
-         cmd_buffer, sizeof(dce_meta), 16U, NULL, &dce_meta_addr);
+         cmd_buffer, table_bytes + 64U, 16U, NULL, &dce_meta_addr);
       if (dce_meta_map) {
          const pvr_dev_addr_t handle_addr = dce_meta_addr;
          const pvr_dev_addr_t rdesc_addr =
-            PVR_DEV_ADDR_OFFSET(dce_meta_addr, 0x40U);
+            PVR_DEV_ADDR_OFFSET(dce_meta_addr, table_bytes);
          const pvr_dev_addr_t state_va =
             PVR_DEV_ADDR_OFFSET(rdesc_addr, 0x20U);
-         sub_cmd->dce_handle_count = 1U;
-         pvr_volcanic_pack_dce_resident_desc(handle_addr, state_va,
-                                             &dce_meta[8]);
-         dce_meta[12] = 0ULL;
-         dce_meta[13] = (uint64_t)sub_cmd->dce_handle_count;
-         memcpy(dce_meta_map, dce_meta, sizeof(dce_meta));
+         uint64_t *handles = (uint64_t *)dce_meta_map;
+         uint32_t pos = 0U;
+         for (uint32_t i = 0U; i < handle_count; i++) {
+            const uint32_t count =
+               pvr_volcanic_dce_stream_split(&qwords[pos], qword_count - pos);
+            handles[i] = pvr_volcanic_pack_dce_handle_entry(
+               PVR_DEV_ADDR(stream_off + pos * sizeof(uint64_t)), count);
+            pos += count;
+         }
+         memset(&handles[handle_count], 0,
+                table_bytes - handle_count * sizeof(*handles));
+         sub_cmd->dce_handle_count = handle_count;
+         uint64_t rdesc[8] = { 0 };
+         pvr_volcanic_pack_dce_resident_desc(handle_addr, state_va, rdesc);
+         rdesc[5] = (uint64_t)handle_count;
+         memcpy(dce_meta_map + table_bytes, rdesc, sizeof(rdesc));
          sub_cmd->dce_handle_addr = handle_addr;
          sub_cmd->dce_handle_map = dce_meta_map;
          sub_cmd->dce_resident_desc_addr = rdesc_addr;
-         sub_cmd->dce_resident_desc_map = dce_meta_map + 0x40U;
+         sub_cmd->dce_resident_desc_map = dce_meta_map + table_bytes;
       } else {
          result = cmd_buffer->status;
       }
+      if (sub_cmd->indirect_draws.size == 0U)
+         pvr_volcanic_recycle_deferred_cs_mem(cmd_buffer, words);
    }
 
    return result;
