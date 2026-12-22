@@ -34,6 +34,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
+#include "pvr_queue.h"
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_diag_telemetry.h"
 #include "pvr_volcanic_private.h"
@@ -1321,6 +1322,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    cmd_buffer->ds_view = NULL;
    cmd_buffer->current_sub_cmd = NULL;
    cmd_buffer->compute_pipeline = NULL;
+   cmd_buffer->prof_origin = 0U;
    cmd_buffer->draw.gfx_pipeline = NULL;
    cmd_buffer->draw.occlusion_pool = NULL;
    cmd_buffer->render_pass = NULL;
@@ -4770,6 +4772,24 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    return cmd_buffer->status;
 }
 
+static bool pvr_volcanic_prof_enabled(const struct pvr_device *device)
+{
+   return unlikely(device->queues && device->queues[0].kick_prof);
+}
+
+/* Note what a dispatch is for in the kick profiler's log. */
+static void pvr_volcanic_prof_dispatch(struct pvr_volcanic_sub_cmd *sub_cmd,
+                                       enum pvr_kick_origin origin,
+                                       uint32_t hash)
+{
+   sub_cmd->prof_origins |= origin;
+   if (hash == 0U)
+      return;
+   if (sub_cmd->prof_geom_hash[0] == 0U)
+      sub_cmd->prof_geom_hash[0] = hash;
+   sub_cmd->prof_geom_hash[1] = hash;
+}
+
 static void pvr_volcanic_emit_dispatch(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -4919,6 +4939,21 @@ static void pvr_volcanic_emit_dispatch(
          fprintf(stderr, "[pvr-volcanic] dispatch pds_code_off=0x%" PRIx64
                          " groups=%ux%ux%u\n",
                  kinfo.pds_code_addr.addr, groupCountX, groupCountY, groupCountZ);
+      }
+      if (pvr_volcanic_prof_enabled(cmd_buffer->device)) {
+         const struct pvr_volcanic_pipeline *gfx = cmd_buffer->draw.gfx_pipeline;
+         uint32_t origin = cmd_buffer->prof_origin;
+         uint32_t hash = pipeline ? pipeline->compute.prof_hash : 0U;
+         /* Only tessellation/geometry pre-passes have parameters. Those that
+          * run the application's shaders also use its graphics descriptors.
+          */
+         if (gs_params_va) {
+            origin = PVR_KICK_ORIGIN_GS_PRE;
+            hash = use_gfx_sets && gfx ? gfx->graphics.prof_geom_hash : 0U;
+         }
+         pvr_volcanic_prof_dispatch(sub_cmd,
+                                    origin ? origin : PVR_KICK_ORIGIN_APP,
+                                    hash);
       }
       sub_cmd->dispatch_count++;
       sub_cmd->has_compute_dispatch = true;
@@ -6166,6 +6201,14 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch_sub(
                  group_count_z,
                  prog->usc_temps);
       }
+      if (pvr_volcanic_prof_enabled(device)) {
+         uint32_t origin = cmd_buffer->prof_origin;
+         if (prog_kind == PVR_VOLCANIC_XFER_PROG_PACK_IDX_IND)
+            origin = PVR_KICK_ORIGIN_OTHER;
+         pvr_volcanic_prof_dispatch(sub_cmd,
+                                    origin ? origin : PVR_KICK_ORIGIN_BUF,
+                                    0U);
+      }
       sub_cmd->dispatch_count++;
       sub_cmd->uses_barrier = true;
       sub_cmd->has_transfer_dispatch = true;
@@ -7249,12 +7292,14 @@ void PVR_PER_ARCH(CmdCopyBufferToImage2)(
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    if (!pCopyBufferToImageInfo)
       return;
+   cmd_buffer->prof_origin = PVR_KICK_ORIGIN_B2I;
    pvr_volcanic_cmd_copy_buffer_image(cmd_buffer,
                                       pCopyBufferToImageInfo->srcBuffer,
                                       pCopyBufferToImageInfo->dstImage,
                                       pCopyBufferToImageInfo->regionCount,
                                       pCopyBufferToImageInfo->pRegions,
                                       true);
+   cmd_buffer->prof_origin = 0U;
 }
 
 void PVR_PER_ARCH(CmdCopyImageToBuffer2)(
@@ -7264,12 +7309,14 @@ void PVR_PER_ARCH(CmdCopyImageToBuffer2)(
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    if (!pCopyImageToBufferInfo)
       return;
+   cmd_buffer->prof_origin = PVR_KICK_ORIGIN_I2B;
    pvr_volcanic_cmd_copy_buffer_image(cmd_buffer,
                                       pCopyImageToBufferInfo->dstBuffer,
                                       pCopyImageToBufferInfo->srcImage,
                                       pCopyImageToBufferInfo->regionCount,
                                       pCopyImageToBufferInfo->pRegions,
                                       false);
+   cmd_buffer->prof_origin = 0U;
 }
 
 void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
@@ -7285,6 +7332,7 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
 
    if (begin_image_copy(cmd_buffer) != VK_SUCCESS)
       return;
+   cmd_buffer->prof_origin = PVR_KICK_ORIGIN_CI;
 
    const bool gpu_img_ok =
       pvr_volcanic_gpu_transfer_enabled(device) && src_img && dst_img &&
@@ -7387,6 +7435,7 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
                                                r);
       }
    }
+   cmd_buffer->prof_origin = 0U;
 }
 
 static uint32_t pvr_volcanic_dce_topology(VkPrimitiveTopology topology)

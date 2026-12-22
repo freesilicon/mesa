@@ -601,6 +601,7 @@ static VkResult fbcdc_run_staging_xfer(struct pvr_device *device,
    }
 
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, cb_h);
+   cmd_buffer->prof_origin = to_image ? PVR_KICK_ORIGIN_B2I : PVR_KICK_ORIGIN_I2B;
    struct pvr_buffer staging_buf = {
       .vk = { .size = staging_bo->bo->size - staging_bo->vma->bo_offset },
       .vma = staging_bo->vma,
@@ -3268,7 +3269,12 @@ static void pvr_volcanic_dispatch_internal_compute(
       .pValues = pc_data,
    };
    PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
+   /* Never take an internal dispatch for one of the application's. */
+   const uint32_t saved_origin = cmd_buffer->prof_origin;
+   if (saved_origin == 0U)
+      cmd_buffer->prof_origin = PVR_KICK_ORIGIN_OTHER;
    PVR_PER_ARCH(CmdDispatchBase)(cb_h, 0U, 0U, 0U, gx, gy, gz);
+   cmd_buffer->prof_origin = saved_origin;
 
    cmd_buffer->compute_pipeline = saved_comp;
    if (saved_pc_size > 0U)
