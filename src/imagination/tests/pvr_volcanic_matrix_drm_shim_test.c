@@ -520,6 +520,9 @@ static struct {
    uint64_t mapped_bytes_live;
    uint32_t compute_submits;
    uint32_t render_submits;
+   uint32_t fbsc_invalidates;
+   struct pvr_winsys_bo *forbid_map_bo;
+   uint32_t forbid_map_hits;
    const struct util_dynarray *inject_tess_overflow;
    bool inject_tess_overflow_resubmit;
    uint32_t last_isp_bgobjdepth;
@@ -624,6 +627,8 @@ static void spy_bo_free_unquiesced_host(struct pvr_winsys *ws,
 
 static VkResult spy_buffer_map(struct pvr_winsys_bo *bo, void *addr)
 {
+   if (bo && bo == g_spy.forbid_map_bo)
+      p_atomic_inc(&g_spy.forbid_map_hits);
    const bool was_mapped = (bo->map != NULL);
    VkResult res = g_spy.orig_ops.buffer_map(bo, addr);
    if (res == VK_SUCCESS && !was_mapped && bo->map != NULL) {
@@ -700,6 +705,14 @@ static VkResult spy_render_submit(const struct pvr_winsys_render_ctx *ctx,
                                        signal_sync_geom, signal_sync_frag);
 }
 
+static VkResult spy_fbsc_invalidate(struct pvr_winsys *ws, uint64_t mask)
+{
+   p_atomic_inc(&g_spy.fbsc_invalidates);
+   if (g_spy.orig_ops.fbsc_invalidate)
+      return g_spy.orig_ops.fbsc_invalidate(ws, mask);
+   return VK_SUCCESS;
+}
+
 static void install_winsys_spy(struct pvr_device *dev)
 {
    memset(&g_spy, 0, sizeof(g_spy));
@@ -714,6 +727,7 @@ static void install_winsys_spy(struct pvr_device *dev)
    g_spy.wrapped_ops.buffer_unmap = spy_buffer_unmap;
    g_spy.wrapped_ops.compute_submit = spy_compute_submit;
    g_spy.wrapped_ops.render_submit = spy_render_submit;
+   g_spy.wrapped_ops.fbsc_invalidate = spy_fbsc_invalidate;
    dev->ws->ops = &g_spy.wrapped_ops;
 }
 
@@ -3893,6 +3907,194 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
           cold_bos, warm_bos, pvr_dev->compute_shmem_idle_count);
 }
 
+static void
+test_fbcdc_cpu_transfer_staging(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                VkDevice device,
+                                VkQueue queue,
+                                VkCommandPool pool,
+                                const VkPhysicalDeviceMemoryProperties *mp)
+{
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkCmdCopyImage);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+
+   const uint32_t w = 64U, h = 64U;
+   VkImage fb_img = VK_NULL_HANDLE, lin_r32 = VK_NULL_HANDLE;
+   VkDeviceMemory fb_mem = VK_NULL_HANDLE, lin_mem = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { w, h, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   }, NULL, &fb_img) == VK_SUCCESS);
+
+   VkMemoryRequirements fb_mr = { 0 };
+   p_vkGetImageMemoryRequirements(device, fb_img, &fb_mr);
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = fb_mr.size,
+      .memoryTypeIndex = find_mem_type(mp, fb_mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0U),
+   }, NULL, &fb_mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, fb_img, fb_mem, 0U) == VK_SUCCESS);
+
+   struct pvr_image *pvr_fb = pvr_image_from_handle(fb_img);
+   const struct pvr_volcanic_fbcdc_image saved_fbcdc = pvr_fb->fbcdc;
+   if (!pvr_fb->fbcdc.bound) {
+      /* On Linux drm-shim (no fbcdc_heap/fbsc_invalidate in winsys), mark the
+       * image FBCDC-bound with a synthetic descriptor so transfer_map_fbcdc and
+       * GPU i2b/b2i/fbsc_invalidate staging execute end-to-end.
+       */
+      pvr_fb->fbcdc.bound = true;
+      pvr_fb->fbcdc.twiddled = true;
+      pvr_fb->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+      pvr_fb->fbcdc.slot_index = 1U;
+      pvr_fb->fbcdc.is_large = false;
+      pvr_fb->fbcdc.encoded_addr = pvr_fb->dev_addr;
+   }
+
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R32_UINT,
+      .extent = { w, h, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_LINEAR,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   }, NULL, &lin_r32) == VK_SUCCESS);
+
+   VkMemoryRequirements lin_mr = { 0 };
+   p_vkGetImageMemoryRequirements(device, lin_r32, &lin_mr);
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = lin_mr.size,
+      .memoryTypeIndex = find_mem_type(mp, lin_mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0U),
+   }, NULL, &lin_mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, lin_r32, lin_mem, 0U) == VK_SUCCESS);
+
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+
+   const VkImageCopy full_copy = {
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .extent = { w, h, 1U },
+   };
+
+   g_spy.forbid_map_bo = pvr_fb->vma->bo;
+   g_spy.forbid_map_hits = 0U;
+
+   /* 1. fbcdc_src: RGBA8_UNORM FBCDC -> R32_UINT linear (must run i2b, no raw map). */
+   uint32_t cs0 = g_spy.compute_submits;
+   uint32_t rs0 = g_spy.render_submits;
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdCopyImage(cb, fb_img, VK_IMAGE_LAYOUT_GENERAL,
+                    lin_r32, VK_IMAGE_LAYOUT_GENERAL, 1U, &full_copy);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cb,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   assert(g_spy.forbid_map_hits == 0U);
+   assert(g_spy.compute_submits > cs0);
+   assert(g_spy.render_submits == rs0);
+
+   /* 2. fbcdc_dst: R32_UINT linear -> RGBA8_UNORM FBCDC (must run i2b + b2i + fbsc_inval, no raw map). */
+   uint32_t cs1 = g_spy.compute_submits;
+   uint32_t rs1 = g_spy.render_submits;
+   uint32_t inv1 = g_spy.fbsc_invalidates;
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdCopyImage(cb, lin_r32, VK_IMAGE_LAYOUT_GENERAL,
+                    fb_img, VK_IMAGE_LAYOUT_GENERAL, 1U, &full_copy);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cb,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   assert(g_spy.forbid_map_hits == 0U);
+   assert(g_spy.compute_submits > cs1);
+   assert(g_spy.render_submits > rs1);
+   assert(g_spy.fbsc_invalidates > inv1);
+
+   /* 3. fbcdc self-copy: RGBA8_UNORM FBCDC -> itself (2x i2b + 1x b2i + fbsc_inval, no raw map). */
+   uint32_t cs2 = g_spy.compute_submits;
+   uint32_t rs2 = g_spy.render_submits;
+   uint32_t inv2 = g_spy.fbsc_invalidates;
+   const VkImageCopy self_copy = {
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .srcOffset = { 0, 0, 0 },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .dstOffset = { 32, 32, 0 },
+      .extent = { 32U, 32U, 1U },
+   };
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdCopyImage(cb, fb_img, VK_IMAGE_LAYOUT_GENERAL,
+                    fb_img, VK_IMAGE_LAYOUT_GENERAL, 1U, &self_copy);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cb,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   assert(g_spy.forbid_map_hits == 0U);
+   assert(g_spy.compute_submits >= cs2 + 2U);
+   assert(g_spy.render_submits > rs2);
+   assert(g_spy.fbsc_invalidates > inv2);
+
+   g_spy.forbid_map_bo = NULL;
+   pvr_fb->fbcdc = saved_fbcdc;
+   p_vkFreeCommandBuffers(device, pool, 1U, &cb);
+   p_vkDestroyImage(device, lin_r32, NULL);
+   p_vkFreeMemory(device, lin_mem, NULL);
+   p_vkDestroyImage(device, fb_img, NULL);
+   p_vkFreeMemory(device, fb_mem, NULL);
+   printf("PASS: test_fbcdc_cpu_transfer_staging (i2b/b2i/fbsc_inval staged, zero raw FBCDC maps)\n");
+}
+
 int main(void)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
@@ -3989,6 +4191,7 @@ int main(void)
    test_d9_quiescent_churn_deltas(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
    test_regular_quads();
    test_30_tess_prepass_arena_and_shmem_pool(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
+   test_fbcdc_cpu_transfer_staging(p_vkGetDeviceProcAddr, device, queue, pool, &mp);
 
    uninstall_winsys_spy(pvr_dev);
    p_vkDestroyCommandPool(device, pool, NULL);
