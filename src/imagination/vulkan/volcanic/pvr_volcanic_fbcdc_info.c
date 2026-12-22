@@ -431,3 +431,31 @@ bool pvr_volcanic_fbcdc_supports_gpu_transfer(VkFormat vk_format)
 {
    return pvr_volcanic_fbcdc_gpu_transfer_info(vk_format, NULL, NULL);
 }
+
+bool pvr_volcanic_fbcdc_raw_copy_bytes(
+   const struct pvr_volcanic_fbcdc_image *src,
+   const struct pvr_volcanic_fbcdc_image *dst,
+   uint64_t *copy_bytes_out)
+{
+   if (!src || !dst || !src->bound || !dst->bound ||
+       src->is_external || dst->is_external ||
+       src->twiddled != dst->twiddled ||
+       src->packed_8x8 != dst->packed_8x8 ||
+       src->lossy != dst->lossy ||
+       src->tile_shape != dst->tile_shape ||
+       src->pixfmt != dst->pixfmt ||
+       src->swizzle != dst->swizzle ||
+       src->msaa != dst->msaa ||
+       src->header_size != dst->header_size ||
+       src->data_bytes != dst->data_bytes ||
+       src->header_size > UINT64_MAX - src->data_bytes)
+      return false;
+
+   const uint64_t copy_bytes = (uint64_t)src->header_size + src->data_bytes;
+   if (copy_bytes == 0U || (copy_bytes & 15ULL) != 0ULL)
+      return false;
+
+   if (copy_bytes_out)
+      *copy_bytes_out = copy_bytes;
+   return true;
+}

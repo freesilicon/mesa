@@ -5569,6 +5569,262 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
    return true;
 }
 
+struct fbcdc_raw_copy_constants {
+   uint32_t src_va[2];
+   uint32_t dst_va[2];
+   uint32_t header_size;
+   uint32_t hdr_tiles;
+   uint32_t occ_tx;
+   uint32_t occ_ty;
+   uint32_t tw_tx;
+   uint32_t tw_ty;
+};
+
+static nir_def *fbcdc_raw_pc(nir_builder *b, unsigned offset, unsigned components)
+{
+   return nir_load_push_constant(b, components, 32, nir_imm_int(b, offset),
+                                 .range = sizeof(struct fbcdc_raw_copy_constants));
+}
+
+/* Non-coherent cached 256B-coalesced raw FBCDC copy (16 lanes x 16B per tile).
+ * Rows [0, occ_ty) copy only occupied Morton tiles; trailing rows copy the full
+ * header linearly so header indexing stays architecture-independent.
+ */
+static nir_shader *build_fbcdc_raw_tile_copy_cs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "pvr_fbcdc_raw_tile_copy");
+   b.shader->info.workgroup_size[0] = 16;
+   b.shader->info.workgroup_size[1] = 4;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *src_va = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, src_va), 2);
+   nir_def *dst_va = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, dst_va), 2);
+   nir_def *header_size = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, header_size), 1);
+   nir_def *hdr_tiles = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, hdr_tiles), 1);
+   nir_def *occ_tx = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, occ_tx), 1);
+   nir_def *occ_ty = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, occ_ty), 1);
+   nir_def *tw_tx = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, tw_tx), 1);
+   nir_def *tw_ty = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, tw_ty), 1);
+
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *wg = nir_load_workgroup_id(&b);
+   nir_def *lane = nir_channel(&b, lid, 0);
+   nir_def *tx = nir_channel(&b, wg, 0);
+   nir_def *ty = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, wg, 1), 2),
+                          nir_channel(&b, lid, 1));
+   nir_def *lane_off = nir_ishl_imm(&b, lane, 4);
+
+   nir_push_if(&b, nir_ult(&b, ty, occ_ty));
+   {
+      nir_def *min_dim = nir_umin(&b, tw_tx, tw_ty);
+      nir_def *min_bits = nir_find_lsb(&b, min_dim);
+      nir_def *sq_mask = nir_iadd_imm(&b, min_dim, -1);
+      nir_def *low = nir_ior(&b,
+                             twiddle_morton_spread_16(&b, nir_iand(&b, tx, sq_mask)),
+                             nir_ishl_imm(&b, twiddle_morton_spread_16(&b, nir_iand(&b, ty, sq_mask)), 1));
+      nir_def *hi = nir_ior(&b, nir_ushr(&b, tx, min_bits), nir_ushr(&b, ty, min_bits));
+      nir_def *tile_idx = nir_ior(&b, low, nir_ishl(&b, hi, nir_ishl_imm(&b, min_bits, 1)));
+      nir_def *off = nir_iadd(&b, header_size,
+                              nir_iadd(&b, nir_ishl_imm(&b, tile_idx, 8), lane_off));
+      nir_def *sa = nir_build_addr_iadd(&b, src_va, nir_address_format_2x32bit_global,
+                                        nir_var_mem_global, off);
+      nir_def *da = nir_build_addr_iadd(&b, dst_va, nir_address_format_2x32bit_global,
+                                        nir_var_mem_global, off);
+      nir_def *v = nir_load_global_2x32(&b, 4, 32, sa, .align_mul = 16);
+      nir_store_global_2x32(&b, v, da, .write_mask = 0xf, .align_mul = 16);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_def *hdr_idx = nir_iadd(&b, nir_imul(&b, nir_isub(&b, ty, occ_ty), occ_tx), tx);
+      nir_push_if(&b, nir_ult(&b, hdr_idx, hdr_tiles));
+      {
+         nir_def *off = nir_iadd(&b, nir_ishl_imm(&b, hdr_idx, 8), lane_off);
+         nir_def *sa = nir_build_addr_iadd(&b, src_va, nir_address_format_2x32bit_global,
+                                           nir_var_mem_global, off);
+         nir_def *da = nir_build_addr_iadd(&b, dst_va, nir_address_format_2x32bit_global,
+                                           nir_var_mem_global, off);
+         nir_def *v = nir_load_global_2x32(&b, 4, 32, sa, .align_mul = 16);
+         nir_store_global_2x32(&b, v, da, .write_mask = 0xf, .align_mul = 16);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static bool pvr_volcanic_ensure_fbcdc_raw_copy(struct pvr_device *device,
+                                               VkPipelineLayout *pl_out,
+                                               VkPipeline *pipe_out)
+{
+   VkPipelineLayout *pl_slot = NULL;
+   VkPipeline *pipe_slot = NULL;
+   if (!pvr_volcanic_fbcdc_raw_copy_cache_get(device, &pl_slot, &pipe_slot))
+      return false;
+
+   simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
+   if (*pipe_slot != VK_NULL_HANDLE) {
+      *pl_out = *pl_slot;
+      *pipe_out = *pipe_slot;
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return true;
+   }
+
+   VkDevice dev_h = pvr_device_to_handle(device);
+   if (*pl_slot == VK_NULL_HANDLE) {
+      const VkPushConstantRange pc_range = {
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         .offset = 0U,
+         .size = sizeof(struct fbcdc_raw_copy_constants),
+      };
+      const VkPipelineLayoutCreateInfo pl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .pushConstantRangeCount = 1U,
+         .pPushConstantRanges = &pc_range,
+      };
+      if (vk_common_CreatePipelineLayout(dev_h, &pl_ci, NULL, pl_slot) != VK_SUCCESS) {
+         simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+         return false;
+      }
+   }
+
+   const VkPipelineShaderStageNirCreateInfoMESA stage = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = build_fbcdc_raw_tile_copy_cs(),
+   };
+   const VkComputePipelineCreateInfo cpci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &stage,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = *pl_slot,
+   };
+   VkResult res = PVR_PER_ARCH(CreateComputePipelines)(
+      dev_h, VK_NULL_HANDLE, 1U, &cpci, NULL, pipe_slot);
+   ralloc_free(stage.nir);
+   if (res != VK_SUCCESS) {
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return false;
+   }
+
+   *pl_out = *pl_slot;
+   *pipe_out = *pipe_slot;
+   simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+   return true;
+}
+
+static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_image *src_img,
+   struct pvr_image *dst_img,
+   const VkImageCopy2 *r)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   uint64_t copy_bytes = 0U;
+   if (!pvr_volcanic_fbcdc_raw_copy_bytes(&src_img->fbcdc, &dst_img->fbcdc,
+                                          &copy_bytes))
+      return false;
+
+   if (src_img->vk.format != dst_img->vk.format ||
+       src_img->memlayout != dst_img->memlayout ||
+       src_img->memlayout != PVR_MEMLAYOUT_TWIDDLED ||
+       !src_img->fbcdc.twiddled ||
+       src_img->fbcdc.packed_8x8 ||
+       src_img->vk.mip_levels != 1U || dst_img->vk.mip_levels != 1U ||
+       src_img->vk.array_layers != 1U || dst_img->vk.array_layers != 1U ||
+       r->srcSubresource.mipLevel != 0U || r->dstSubresource.mipLevel != 0U ||
+       r->srcSubresource.baseArrayLayer != 0U ||
+       r->dstSubresource.baseArrayLayer != 0U ||
+       r->srcOffset.x != 0 || r->srcOffset.y != 0 ||
+       r->dstOffset.x != 0 || r->dstOffset.y != 0 ||
+       src_img->vk.extent.width != dst_img->vk.extent.width ||
+       src_img->vk.extent.height != dst_img->vk.extent.height ||
+       r->extent.width != src_img->vk.extent.width ||
+       r->extent.height != src_img->vk.extent.height ||
+       src_img->total_size != dst_img->total_size ||
+       copy_bytes > src_img->total_size ||
+       copy_bytes > UINT32_MAX ||
+       (src_img->fbcdc.header_size & 255U) != 0U)
+      return false;
+
+   const uint32_t cpp = vk_format_get_blocksize(src_img->vk.format);
+   uint32_t tile_w = 0U, tile_h = 0U, tslices = 1U;
+   if (!cpp ||
+       !pvr_volcanic_fbcdc_tile_dims(src_img->fbcdc.tile_shape,
+                                     true, cpp * 8U,
+                                     &tile_w, &tile_h, &tslices) ||
+       tslices != 1U || (uint64_t)tile_w * tile_h * cpp != 256ULL)
+      return false;
+
+   const uint32_t phys_w = util_next_power_of_two(src_img->vk.extent.width);
+   const uint32_t phys_h = util_next_power_of_two(src_img->vk.extent.height);
+   if ((phys_w % tile_w) != 0U || (phys_h % tile_h) != 0U)
+      return false;
+
+   const uint32_t tw_tx = phys_w / tile_w;
+   const uint32_t tw_ty = phys_h / tile_h;
+   if (tw_tx == 0U || tw_ty == 0U || tw_tx > 32768U || tw_ty > 32768U ||
+       (uint64_t)tw_tx * tw_ty * 256ULL != src_img->fbcdc.data_bytes)
+      return false;
+
+   const uint32_t occ_tx = DIV_ROUND_UP(src_img->vk.extent.width, tile_w);
+   const uint32_t occ_ty = DIV_ROUND_UP(src_img->vk.extent.height, tile_h);
+   const uint32_t hdr_tiles = src_img->fbcdc.header_size / 256U;
+   const uint32_t hdr_rows = hdr_tiles ? DIV_ROUND_UP(hdr_tiles, occ_tx) : 0U;
+   const uint32_t total_rows = occ_ty + hdr_rows;
+   const uint32_t gy = DIV_ROUND_UP(total_rows, 4U);
+   if (occ_tx == 0U || occ_tx > 65535U || gy == 0U || gy > 65535U)
+      return false;
+
+   const uint64_t s_off = src_img->planes[0].offset;
+   const uint64_t d_off = dst_img->planes[0].offset;
+   if (src_img->vma->bo_offset > src_img->vma->bo->size ||
+       dst_img->vma->bo_offset > dst_img->vma->bo->size ||
+       s_off > src_img->vma->bo->size - src_img->vma->bo_offset ||
+       d_off > dst_img->vma->bo->size - dst_img->vma->bo_offset)
+      return false;
+
+   const uint64_t src_bo_off = src_img->vma->bo_offset + s_off;
+   const uint64_t dst_bo_off = dst_img->vma->bo_offset + d_off;
+   if (copy_bytes > src_img->vma->bo->size - src_bo_off ||
+       copy_bytes > dst_img->vma->bo->size - dst_bo_off)
+      return false;
+
+   if (src_img->vma->bo == dst_img->vma->bo &&
+       pvr_volcanic_xfer_ranges_overlap(src_bo_off, copy_bytes,
+                                        dst_bo_off, copy_bytes))
+      return false;
+
+   const uint64_t src_va = src_img->dev_addr.addr + s_off;
+   const uint64_t dst_va = dst_img->dev_addr.addr + d_off;
+   if (((src_va | dst_va) & 15ULL) != 0ULL)
+      return false;
+
+   VkPipelineLayout pl = VK_NULL_HANDLE;
+   VkPipeline pipe = VK_NULL_HANDLE;
+   if (!pvr_volcanic_ensure_fbcdc_raw_copy(device, &pl, &pipe))
+      return false;
+
+   const struct fbcdc_raw_copy_constants pc = {
+      .src_va = { (uint32_t)src_va, (uint32_t)(src_va >> 32) },
+      .dst_va = { (uint32_t)dst_va, (uint32_t)(dst_va >> 32) },
+      .header_size = src_img->fbcdc.header_size,
+      .hdr_tiles = hdr_tiles,
+      .occ_tx = occ_tx,
+      .occ_ty = occ_ty,
+      .tw_tx = tw_tx,
+      .tw_ty = tw_ty,
+   };
+   pvr_volcanic_dispatch_internal_compute(
+      cmd_buffer, pipe, pl, &pc, sizeof(pc), occ_tx, gy, 1U);
+   return true;
+}
+
 bool pvr_volcanic_try_gpu_fbcdc_i2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_image *src_img,
@@ -5658,6 +5914,15 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
 
    if (src_img == dst_img)
       return false;
+
+   /* Full-cover copies of matching internal FBCDC D24S8 (D|S) and S8 images
+    * copy header + payload directly in one compute pass instead of running
+    * 8-pass stencil feedback draws.
+    */
+   if (((combined_ds && src_img->vk.format == VK_FORMAT_D24_UNORM_S8_UINT) ||
+        (is_stencil && src_img->vk.format == VK_FORMAT_S8_UINT)) &&
+       pvr_volcanic_try_gpu_fbcdc_raw_i2i(cmd_buffer, src_img, dst_img, r))
+      return true;
 
    struct pvr_device *device = cmd_buffer->device;
    const VkFormat src_view_fmt = pvr_volcanic_fbcdc_linear_view_format(src_img->vk.format);

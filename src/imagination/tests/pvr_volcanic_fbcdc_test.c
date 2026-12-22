@@ -553,5 +553,50 @@ int main(void)
                                        true, 64U, &b64_tw, &b64_th, &b64_ts));
    assert(b64_tw == 8U && b64_th * b64_ts == 8U);
 
+   /* 10. Raw FBCDC full-cover copy compatibility invariants. */
+   const struct pvr_volcanic_fbcdc_image raw_base = {
+      .bound = true,
+      .is_external = false,
+      .twiddled = true,
+      .packed_8x8 = false,
+      .lossy = false,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+      .pixfmt = 0x16U,
+      .swizzle = 0x0U,
+      .msaa = 0U,
+      .header_size = 0x10000U,
+      .data_bytes = UINT64_C(0x1000000),
+   };
+   struct pvr_volcanic_fbcdc_image raw_other = raw_base;
+   uint64_t raw_bytes = 0U;
+   assert(pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes) &&
+          raw_bytes == UINT64_C(0x1010000));
+   raw_other.bound = false;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes));
+   raw_other = raw_base; raw_other.is_external = true;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes));
+   raw_other = raw_base; raw_other.twiddled = false;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes));
+   raw_other = raw_base; raw_other.packed_8x8 = true;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes));
+   raw_other = raw_base; raw_other.lossy = true;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes));
+   raw_other = raw_base; raw_other.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_16X4;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes));
+   raw_other = raw_base; raw_other.pixfmt = 0x00U;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes));
+   raw_other = raw_base; raw_other.swizzle = 0x4U;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes));
+   raw_other = raw_base; raw_other.msaa = 1U;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes));
+   raw_other = raw_base; raw_other.header_size = 0x100U;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes));
+   raw_other = raw_base; raw_other.data_bytes = 0x10000U;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_base, &raw_other, &raw_bytes));
+   struct pvr_volcanic_fbcdc_image raw_unaligned = raw_base;
+   raw_unaligned.data_bytes += 4U;
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_unaligned, &raw_unaligned, &raw_bytes));
+   assert(!pvr_volcanic_fbcdc_raw_copy_bytes(NULL, &raw_base, &raw_bytes));
+
    return 0;
 }
