@@ -1,0 +1,145 @@
+/*
+ * Copyright © 2026 Freesilicon Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Compute shader for linear buffer -> 3D Morton-twiddled image copies using
+ * physical storage buffer addresses (1, 2, 4, 8, or 16-byte texels/blocks).
+ *
+ * Volcanic interleaves X before Y inside each 4x4 slice of a 4x4x4 cube and
+ * X, then Y, then Z between cubes, matching twiddled_block() in
+ * pvr_volcanic_transfer.c.
+ */
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent readonly buffer Src128 {
+   uvec4 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent writeonly buffer Dst128 {
+   uvec4 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) coherent readonly buffer Src64 {
+   uvec2 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) coherent writeonly buffer Dst64 {
+   uvec2 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent readonly buffer Src32 {
+   uint v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent writeonly buffer Dst32 {
+   uint v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer DstAtom32 {
+   uint v;
+};
+
+layout(push_constant) uniform PC {
+   uvec2 src_va;
+   uvec2 dst_va;
+   uint src_row_pitch;
+   uint src_depth_pitch;
+   uint width;
+   uint height;
+   uint depth;
+   uint dst_x0;
+   uint dst_y0;
+   uint dst_z0;
+   uint tw_w;
+   uint tw_h;
+   uint tw_d;
+   uint elem_bytes;
+} pc;
+
+uint twiddle_3d(uint x, uint y, uint z, uint tw_w, uint tw_h, uint tw_d)
+{
+   uint idx = (x & 1u) | ((y & 1u) << 1u) | ((x & 2u) << 1u) |
+              ((y & 2u) << 2u) | ((z & 3u) << 4u);
+   uint sh = 6u;
+   uint max_d = max(tw_w, max(tw_h, tw_d));
+
+   for (uint b = 4u; b < max_d; b <<= 1u) {
+      if (b < tw_w) {
+         if ((x & b) != 0u)
+            idx |= 1u << sh;
+         sh++;
+      }
+      if (b < tw_h) {
+         if ((y & b) != 0u)
+            idx |= 1u << sh;
+         sh++;
+      }
+      if (b < tw_d) {
+         if ((z & b) != 0u)
+            idx |= 1u << sh;
+         sh++;
+      }
+   }
+
+   return idx;
+}
+
+uvec2 add_mul(uvec2 base, uint a, uint b)
+{
+   uint hi;
+   uint lo;
+   umulExtended(a, b, hi, lo);
+
+   uint c;
+   uint rlo = uaddCarry(base.x, lo, c);
+   return uvec2(rlo, base.y + hi + c);
+}
+
+void main()
+{
+   uint x = gl_GlobalInvocationID.x;
+   uint y = gl_GlobalInvocationID.y;
+   uint z = gl_GlobalInvocationID.z;
+
+   if (x >= pc.width || y >= pc.height || z >= pc.depth)
+      return;
+
+   uvec2 sa = add_mul(pc.src_va, z, pc.src_depth_pitch);
+   sa = add_mul(sa, y, pc.src_row_pitch);
+   sa = add_mul(sa, x, pc.elem_bytes);
+
+   uint dx = pc.dst_x0 + x;
+   uint dy = pc.dst_y0 + y;
+   uint dz = pc.dst_z0 + z;
+   uint tw_idx = twiddle_3d(dx, dy, dz, pc.tw_w, pc.tw_h, pc.tw_d);
+   uvec2 da = add_mul(pc.dst_va, tw_idx, pc.elem_bytes);
+
+   if (pc.elem_bytes == 16u) {
+      Dst128(da).v = Src128(sa).v;
+   } else if (pc.elem_bytes == 8u) {
+      Dst64(da).v = Src64(sa).v;
+   } else if (pc.elem_bytes == 4u) {
+      Dst32(da).v = Src32(sa).v;
+   } else {
+      uvec2 sa_aligned = uvec2(sa.x & ~3u, sa.y);
+      uint s_shift = (sa.x & 3u) * 8u;
+      uint s_word = Src32(sa_aligned).v;
+
+      uvec2 da_aligned = uvec2(da.x & ~3u, da.y);
+      uint d_shift = (da.x & 3u) * 8u;
+
+      if (pc.elem_bytes == 2u) {
+         uint val = (s_word >> s_shift) & 0xffffu;
+         atomicAnd(DstAtom32(da_aligned).v, ~(0xffffu << d_shift));
+         atomicOr(DstAtom32(da_aligned).v, val << d_shift);
+      } else {
+         uint val = (s_word >> s_shift) & 0xffu;
+         atomicAnd(DstAtom32(da_aligned).v, ~(0xffu << d_shift));
+         atomicOr(DstAtom32(da_aligned).v, val << d_shift);
+      }
+   }
+}

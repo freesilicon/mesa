@@ -214,6 +214,7 @@ _pvr_volcanic_blit_shaders = [
   ['pvr_volcanic_blit_vs_spv', 'volcanic/pvr_volcanic_blit.vert', false],
   ['pvr_volcanic_blit_fs_spv', 'volcanic/pvr_volcanic_blit.frag', false],
   ['pvr_volcanic_twiddle_copy_cs_spv', 'volcanic/pvr_volcanic_twiddle_copy.comp', false],
+  ['pvr_volcanic_twiddle3d_b2i_cs_spv', 'volcanic/pvr_volcanic_twiddle3d_b2i.comp', true],
   ['pvr_volcanic_fbcdc_i2b_cs_spv', 'volcanic/pvr_volcanic_fbcdc_i2b.comp', true],
   ['pvr_volcanic_fbcdc_i2i_fs_spv', 'volcanic/pvr_volcanic_fbcdc_i2i.frag', false],
 ]
