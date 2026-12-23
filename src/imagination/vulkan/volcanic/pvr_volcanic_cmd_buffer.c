@@ -2970,6 +2970,19 @@ static bool pvr_volcanic_can_fuse_dispatch_fence(const struct pvr_device *device
           device->nop_program.pds.pvr_bo;
 }
 
+/* Without an intervening VkMemoryBarrier or pending copy dependency, stall a
+ * shared-register reload on prior USC waves directly via SD_TYPE_USC instead of
+ * emitting a standalone drain + PDS fence.
+ */
+static bool can_wait_on_usc(const struct pvr_device *device,
+                            const struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   return device->volcanic.cdm_fence_mode == PVR_VOLCANIC_CDM_FENCE_LEGACY &&
+          sub_cmd->dispatch_count > 0U && !sub_cmd->last_was_fence &&
+          !sub_cmd->barrier_pending && device->nop_program.consts &&
+          !(sub_cmd->copy_to_copy_barrier && sub_cmd->has_transfer_dispatch);
+}
+
 static void pvr_volcanic_emit_cdm_fence_with_dependency(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -4641,15 +4654,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    uint32_t sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE;
    switch (mode) {
    case PVR_VOLCANIC_CDM_FENCE_LEGACY:
-      if (prior_dispatch && !sub_cmd->barrier_pending &&
-          device->nop_program.consts &&
-          !(sub_cmd->copy_to_copy_barrier && sub_cmd->has_transfer_dispatch) &&
+      if (can_wait_on_usc(device, sub_cmd) &&
           !(need_global_shmem && prior_global_shmem)) {
-         /* Without an intervening VkMemoryBarrier (or pending copy/global
-          * shmem dependency), stall the shared-register reload on prior USC
-          * waves directly via SD_TYPE_USC instead of emitting a standalone
-          * drain + PDS fence.
-          */
          sd_type = VOLCANIC_CDMCTRL_SD_TYPE_USC;
          break;
       }
@@ -6108,8 +6114,12 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch_sub(
    const struct pvr_volcanic_transfer_prog *prog =
       &device->volcanic.xfer_progs[prog_kind];
 
-   /* Fence any prior dispatch in this CDM stream before overwriting shared regs. */
-   pvr_volcanic_emit_cdm_fence(cmd_buffer, sub_cmd);
+   /* Prior dispatches in this CDM stream must finish before their shared regs are
+    * overwritten. Copies which don't depend on each other need no more than that.
+    */
+   const bool wait_on_usc = can_wait_on_usc(device, sub_cmd);
+   if (!wait_on_usc)
+      pvr_volcanic_emit_cdm_fence(cmd_buffer, sub_cmd);
    if (cmd_buffer->status != VK_SUCCESS)
       return cmd_buffer->status;
 
@@ -6157,7 +6167,8 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch_sub(
       .usc_target = VOLCANIC_CDMCTRL_USC_TARGET_ALL,
       .pds_data_addr = PVR_DEV_ADDR(sh_data_offset),
       .pds_code_addr = PVR_DEV_ADDR(sh_code_offset),
-      .sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE,
+      .sd_type = wait_on_usc ? VOLCANIC_CDMCTRL_SD_TYPE_USC
+                             : VOLCANIC_CDMCTRL_SD_TYPE_NONE,
       .usc_common_shared = true,
       .max_instances = 1U,
       .usc_common_size = DIV_ROUND_UP(sh_dwords, 16U),

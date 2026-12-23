@@ -21665,7 +21665,7 @@ static int run_hw_indexed_indirect_child(void)
    p_vkCmdEndRendering(cb);
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
-   /* 3. Indirect count (max=4, stride=24) + max=1 (stride=0) with CDM fence between dispatches. */
+   /* 3. Indirect count (max=4, stride=24) + max=1 (stride=0) in the same job. */
    assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
    assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
    p_vkCmdBeginRendering(cb, &ri);
@@ -21695,10 +21695,10 @@ static int run_hw_indexed_indirect_child(void)
    p_vkCmdDrawIndexedIndirectCount(cb, buf, 128U, buf, 516U, 1U, 0U);
    assert(sub->indirect_draws.size == 0U && sub->draw_count == 2U);
    assert(pack_sub->dispatch_count == 2U);
-   /* Fence + SH DOUTD + primary kernel (> 2 kernels worth of bytes added). */
+   /* SH DOUTD waiting for earlier USC tasks + primary kernel, but no fence. */
    const size_t pack_size_2 = (size_t)((uint8_t *)pack_sub->control_stream.next -
                                        (uint8_t *)pack_sub->control_stream.start);
-   assert(pack_size_2 > pack_size_1 + 64U);
+   assert(pack_size_2 == pack_size_1 + 64U);
    end = (const uint64_t *)((const uint8_t *)sub->control_stream.deferred_cs_mem.data +
                             sub->control_stream.deferred_cs_mem.size);
    d3 = pvr_csb_unpack(end - 2, DCE_DRAW3);
