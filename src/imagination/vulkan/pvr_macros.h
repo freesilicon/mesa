@@ -18,8 +18,11 @@
 #include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 
+#include "util/log.h"
+#include "util/u_atomic.h"
 #include "util/u_debug.h"
 
 #ifdef HAVE_VALGRIND
@@ -119,6 +122,19 @@ struct pvr_sync_file_info_uapi {
 #define PVR_SYNC_IOC_FILE_INFO \
    _IOWR('>', 4, struct pvr_sync_file_info_uapi)
 
+/* Log why a sync_file is unusable. This usually means that the device is lost,
+ * and tells a failed job from a descriptor which isn't a fence any more. Idle
+ * checks can hit the same fence over and over, so there is a limit.
+ */
+static inline void
+pvr_sync_fd_log_error(int fd, const char *what, int value, const char *detail)
+{
+   static int count;
+
+   if (p_atomic_inc_return(&count) <= 8)
+      mesa_loge("sync fd %d: %s %d (%s)", fd, what, value, detail);
+}
+
 static inline int pvr_sync_fd_check_status(int fd)
 {
    struct pvr_sync_file_info_uapi info = { 0 };
@@ -127,10 +143,28 @@ static inline int pvr_sync_fd_check_status(int fd)
       ret = ioctl(fd, PVR_SYNC_IOC_FILE_INFO, &info);
    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
    if (ret < 0 || info.status < 0) {
+      if (ret < 0)
+         pvr_sync_fd_log_error(fd, "ioctl errno", errno, strerror(errno));
+      else
+         pvr_sync_fd_log_error(fd, "fence status", info.status, "job failed");
       errno = EIO;
       return -1;
    }
    return 0;
+}
+
+/* Check a sync_file which poll() reported events for. */
+static inline int pvr_sync_fd_check_revents(int fd, short revents)
+{
+   if (revents & (POLLERR | POLLNVAL)) {
+      pvr_sync_fd_log_error(fd,
+                            "poll revents",
+                            revents,
+                            revents & POLLNVAL ? "not open" : "error");
+      errno = EINVAL;
+      return -1;
+   }
+   return pvr_sync_fd_check_status(fd);
 }
 
 struct pvr_sync_fence_info_uapi {
@@ -164,8 +198,10 @@ static inline int pvr_sync_fd_get_signal_time(int fd, uint64_t *time_ns_out)
    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
    if (ret < 0)
       return 0;
-   if (info.status < 0)
+   if (info.status < 0) {
+      pvr_sync_fd_log_error(fd, "fence status", info.status, "job failed");
       return -1;
+   }
    if (info.num_fences == 0)
       return 0;
 
@@ -182,6 +218,10 @@ static inline int pvr_sync_fd_get_signal_time(int fd, uint64_t *time_ns_out)
 
    for (uint32_t i = 0; ret == 0 && i < info.num_fences; i++) {
       if (fences[i].status < 0) {
+         pvr_sync_fd_log_error(fd,
+                               "fence status",
+                               fences[i].status,
+                               "job failed");
          result = -1;
          break;
       }
@@ -208,11 +248,7 @@ static inline int pvr_sync_fd_poll_ready(int fd)
    };
    int ret = poll(&pfd, 1, 0);
    if (ret > 0) {
-      if (pfd.revents & (POLLERR | POLLNVAL)) {
-         errno = EINVAL;
-         return -1;
-      }
-      if (pvr_sync_fd_check_status(fd) < 0)
+      if (pvr_sync_fd_check_revents(fd, pfd.revents) < 0)
          return -1;
       return 1;
    }

@@ -38,6 +38,7 @@
 #include "util/detect_os.h"
 #include "util/u_debug.h"
 #include "util/hash_table.h"
+#include "util/log.h"
 #include "util/perf/cpu_trace.h"
 #include "util/ralloc.h"
 #include "util/timespec.h"
@@ -437,10 +438,17 @@ _vk_device_set_lost(struct vk_device *device,
    p_atomic_inc(&device->_lost.lost);
    device->_lost.reported = true;
 
+   char reason[256];
    va_list ap;
    va_start(ap, msg);
-   __vk_errorv(device, VK_ERROR_DEVICE_LOST, file, line, msg, ap);
+   vsnprintf(reason, sizeof(reason), msg, ap);
    va_end(ap);
+
+   /* Release builds drop vk_error*() messages unless the application listens
+    * for them, but the reason is needed to make sense of any bug report.
+    */
+   mesa_loge("%s:%d: device lost: %s", file, line, reason);
+   __vk_errorf(device, VK_ERROR_DEVICE_LOST, file, line, "%s", reason);
 
    vk_logd(VK_LOG_OBJS(device), "Timeline mode is %s.",
            timeline_mode_str(device));

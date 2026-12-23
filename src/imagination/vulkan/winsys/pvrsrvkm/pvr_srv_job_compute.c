@@ -43,6 +43,7 @@
 #include "pvr_srv_job_compute.h"
 #include "pvr_srv_sync.h"
 #include "pvr_winsys.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "vk_alloc.h"
@@ -434,6 +435,7 @@ pvr_srv_umq_slot_acquire(struct pvr_srv_winsys *srv_ws,
             list_del(&slot->link);
             list_addtail(&slot->link, &srv_ctx->umq_pinned_slots);
             srv_ctx->umq_lost = true;
+            mesa_loge("compute kick: fence of an earlier job failed");
             return vk_error(NULL, VK_ERROR_DEVICE_LOST);
          }
          close(slot->sync_fd);
@@ -796,6 +798,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
          if (pvr_winsys_is_device_lost(&srv_ws->base) ||
              (retry_deadline != UINT64_MAX &&
               (uint64_t)os_time_get_nano() >= retry_deadline)) {
+            mesa_loge("compute kick: gave up, the kernel still wants a retry");
             result = vk_error(NULL, VK_ERROR_DEVICE_LOST);
             break;
          }
@@ -816,6 +819,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
          list_addtail(&umq_slot->link, &srv_ctx->umq_pinned_slots);
          srv_ctx->umq_lost = true;
       }
+      mesa_loge("compute kick: accepted without a fence");
       return vk_error(NULL, VK_ERROR_DEVICE_LOST);
    }
 
@@ -830,6 +834,8 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
             umq_slot->sync_fd = tracked_fd;
             list_addtail(&umq_slot->link, &srv_ctx->umq_inflight_slots);
          } else {
+            mesa_loge("compute kick: can't duplicate the fence: %s",
+                      strerror(errno));
             /* Do not block the caller after kick acceptance; pin the slot and
              * retain ownership of the completion fence without returning it.
              */

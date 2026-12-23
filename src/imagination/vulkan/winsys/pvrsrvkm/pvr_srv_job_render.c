@@ -1931,6 +1931,7 @@ VkResult pvr_volcanic_srv_winsys_render_submit(
          if (pvr_winsys_is_device_lost(&srv_ws->base) ||
              (retry_deadline != UINT64_MAX &&
               (uint64_t)os_time_get_nano() >= retry_deadline)) {
+            mesa_loge("render kick: gave up, the kernel still wants a retry");
             result = vk_error(NULL, VK_ERROR_DEVICE_LOST);
             break;
          }
