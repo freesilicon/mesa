@@ -693,6 +693,55 @@ static void test_other_consumers(void)
    assert(vk.EndCommandBuffer(cmd) == VK_SUCCESS);
 }
 
+/* Copies, fills and updates which don't depend on each other share a job. Each
+ * waits for the tasks of the one before, and only the end of the job is fenced.
+ */
+static void test_independent_copies(void)
+{
+   static const struct {
+      const char *name;
+      void (*record)(void);
+   } cases[] = {
+      { "vkCmdCopyBuffer", copy_buffer },
+      { "vkCmdFillBuffer", fill_buffer },
+      { "vkCmdUpdateBuffer", update_buffer },
+      { "vkCmdCopyBufferToImage, 2D", copy_buffer_to_image },
+      { "vkCmdCopyImageToBuffer", copy_image_to_buffer },
+      { "vkCmdDispatch", dispatch },
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
+      const struct pvr_volcanic_cmd_buffer *rec = begin();
+      for (unsigned i = 0; i < NUM_DISPATCHES; i++)
+         cases[c].record();
+      const unsigned kicks = end_and_submit();
+      printf("%u x %s: %u kicks\n", NUM_DISPATCHES, cases[c].name, kicks);
+      assert(kicks == 1 && list_is_singular(&rec->sub_cmds));
+      check_stream(first_sub_cmd(rec), NUM_DISPATCHES, 1, false);
+   }
+
+   /* Mixed with dispatches of the application. */
+   const struct pvr_volcanic_cmd_buffer *rec = begin();
+   for (unsigned i = 0; i < NUM_DISPATCHES; i++)
+      cases[i % ARRAY_SIZE(cases)].record();
+   assert(end_and_submit() == 1 && list_is_singular(&rec->sub_cmds));
+   check_stream(first_sub_cmd(rec), NUM_DISPATCHES, 1, false);
+
+   /* A barrier still needs the fence, for each kind of dispatch after it. */
+   const struct dependency to_shader = {
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
+      rec = begin();
+      dispatch();
+      barrier(GLOBAL_BARRIER, &to_shader);
+      cases[c].record();
+      assert(end_and_submit() == 1 && list_is_singular(&rec->sub_cmds));
+      check_stream(first_sub_cmd(rec), 2, 2, false);
+   }
+}
+
 /* The in-stream fence leaves stale texels in the texture cache, so jobs which
  * may read any through it still end at ALL_COMMANDS barriers.
  */
@@ -1077,6 +1126,7 @@ int main(void)
 
    test_dispatch_chains();
    test_other_consumers();
+   test_independent_copies();
    test_texels_and_copies();
    test_group_barrier();
 
