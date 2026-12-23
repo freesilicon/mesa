@@ -579,16 +579,21 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     suite : ['imagination', 'drm-shim'],
   )
 
-  pvr_volcanic_memory_limit_spv = custom_target(
-    'pvr_volcanic_memory_limit_spv.h',
-    input : files('pvr_volcanic_memory_limit.comp'),
-    output : 'pvr_volcanic_memory_limit_spv.h',
-    command : [
-      prog_glslang, '-V', '--target-env', 'vulkan1.3', '-x',
-      '--vn', 'pvr_volcanic_memory_limit_spv',
-      glslang_quiet, '-o', '@OUTPUT@', '@INPUT@',
-    ],
-  )
+  pvr_volcanic_memory_limit_spv = []
+  foreach name, defines : {
+    'pvr_volcanic_memory_limit_spv' : [],
+    'pvr_volcanic_memory_limit_small_spv' : ['-DTILES=7'],
+  }
+    pvr_volcanic_memory_limit_spv += custom_target(
+      name + '.h',
+      input : files('pvr_volcanic_memory_limit.comp'),
+      output : name + '.h',
+      command : [
+        prog_glslang, '-V', '--target-env', 'vulkan1.3', '-x', '--vn', name,
+        defines, glslang_quiet, '-o', '@OUTPUT@', '@INPUT@',
+      ],
+    )
+  endforeach
 
   # export_dynamic lets the test's ioctl() take precedence over the shim's for
   # the driver.
