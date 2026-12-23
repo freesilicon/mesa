@@ -1247,6 +1247,13 @@ int main(void)
    pvr_volcanic_pack_dce_shader_state(&dsh_vs, dsh_vs_qws);
    assert(dsh_vs_qws[0] == UINT64_C(0x04027e2008280000));
 
+   /* The largest power of two whose vertices fit in 2048 dwords, up to 128. */
+   for (uint32_t size = 1U; size <= UINT8_MAX; size++) {
+      const uint32_t n = pvr_volcanic_vs_max_vertices_in_flight(size);
+      assert(util_is_power_of_two_nonzero(n) && n >= 8U && n <= 128U);
+      assert(n * size <= 2048U && (n == 128U || n * 2U * size > 2048U));
+   }
+
    const struct pvr_volcanic_dce_draw_info ddraw = {
       .cut_index = 0xffffffffU,
       .cut_index_enable = true,

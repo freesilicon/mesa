@@ -674,6 +674,8 @@ void pvr_volcanic_pack_dce_resident_desc(pvr_dev_addr_t handle_buf_addr,
 uint64_t pvr_volcanic_pack_dce_ppp_state_update(pvr_dev_addr_t ppp_addr,
                                                 uint32_t word_count);
 
+uint32_t pvr_volcanic_vs_max_vertices_in_flight(uint32_t output_size);
+
 void pvr_volcanic_pack_dce_shader_state(
    const struct pvr_volcanic_dce_shader_info *info,
    uint64_t qwords_out[static 3]);
