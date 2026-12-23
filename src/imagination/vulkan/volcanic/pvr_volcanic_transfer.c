@@ -3254,7 +3254,12 @@ static void pvr_volcanic_dispatch_internal_compute(
    struct pvr_volcanic_sub_cmd *sub =
       pvr_volcanic_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);
    if (sub) {
-      if (sub->dispatch_count > 0U)
+      /* By default CmdDispatchBase waits for earlier dispatches, and fences them
+       * if there was a barrier. The debug modes don't.
+       */
+      if (sub->dispatch_count > 0U &&
+          cmd_buffer->device->volcanic.cdm_fence_mode !=
+             PVR_VOLCANIC_CDM_FENCE_LEGACY)
          pvr_volcanic_emit_cdm_fence(cmd_buffer, sub);
       sub->has_transfer_dispatch = true;
    }
