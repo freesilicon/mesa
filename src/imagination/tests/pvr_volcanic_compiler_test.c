@@ -1471,15 +1471,19 @@ static void test_vertex_dma_address(pco_ctx *ctx)
       len = pco_volcanic_packet_len(words + pos, count - pos);
       assert(len && pos + len <= count);
       struct pco_volcanic_int alu;
+      struct pco_volcanic_fop sel;
       struct pco_volcanic_dma dma;
       struct pco_volcanic_ctrl ctrl;
-      if (pco_volcanic_decode_int(words + pos, len, &alu, NULL)) {
+      if (pco_volcanic_decode_fop(words + pos, len, &sel, NULL)) {
+         carry_one |= compare && sel.op == PCO_VOLCANIC_FOP_FMOVC_PRED &&
+                      sel.dst0.bank == PCO_VOLCANIC_BANK_TEMP && sel.dst0.index == 4 &&
+                      sel.src2.bank == PCO_VOLCANIC_BANK_SC && sel.src2.index == 33 &&
+                      sel.src0.bank == PCO_VOLCANIC_BANK_SC && sel.src0.index == 0;
+      } else if (pco_volcanic_decode_int(words + pos, len, &alu, NULL)) {
          if (alu.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
              alu.dst0.bank == PCO_VOLCANIC_BANK_TEMP) {
             low_add |= alu.dst0.index == 0 && alu.src0.index == 3 &&
                        alu.src0.bank == PCO_VOLCANIC_BANK_TEMP;
-            carry_one |= compare && alu.dst0.index == 4 && alu.cc == PCO_VOLCANIC_CC_P0 &&
-                         alu.src1.bank == PCO_VOLCANIC_BANK_SC && alu.src1.index == 33;
             high_add |= carry_one && alu.dst0.index == 1 &&
                         alu.src0.bank == PCO_VOLCANIC_BANK_TEMP && alu.src0.index == 4;
          }
@@ -1597,10 +1601,14 @@ static void test_volcanic_pre_dma_wait(pco_ctx *ctx, bool legacy)
 /* A channel group needs one wait on the comparison and one tail signal.
  * Neither a predicate clobber nor a source modifier may be ignored.
  */
-static void test_volcanic_select_group(pco_ctx *ctx, bool interrupted, bool modifier)
+static void test_volcanic_select_group(pco_ctx *ctx, mesa_shader_stage stage,
+                                       bool interrupted, bool modifier)
 {
    pco_builder b = volcanic_schedule_test_builder(ctx, "select_group");
    pco_shader *shader = b.func->parent_shader;
+   shader->stage = shader->nir->info.stage = stage;
+   if (stage != MESA_SHADER_COMPUTE)
+      memset(&shader->data.cs, 0, sizeof(shader->data.cs));
    pco_ref cond = pco_ref_new_ssa32(b.func);
    pco_ref a = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
    pco_ref z = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
@@ -17839,9 +17847,14 @@ int main(void)
    test_volcanic_reuse_consts(volcanic_ctx, 7, 0x3f000000, true);
    test_volcanic_reuse_consts(volcanic_ctx, 8, 0x3f000000, false);
    test_volcanic_reuse_consts(volcanic_ctx, 1, 0x3f800000, false);
-   test_volcanic_select_group(volcanic_ctx, false, false);
-   test_volcanic_select_group(volcanic_ctx, true, false);
-   test_volcanic_select_group(volcanic_ctx, false, true);
+   const mesa_shader_stage select_stages[] = {
+      MESA_SHADER_COMPUTE, MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(select_stages); i++) {
+      test_volcanic_select_group(volcanic_ctx, select_stages[i], false, false);
+      test_volcanic_select_group(volcanic_ctx, select_stages[i], true, false);
+      test_volcanic_select_group(volcanic_ctx, select_stages[i], false, true);
+   }
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 2, 4, 2 }, 3);
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 2, 4, 4, 4 }, 4);
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 1, 2, 8, 1, 2, 8 }, 6);
