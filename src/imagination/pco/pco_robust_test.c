@@ -220,8 +220,11 @@ static void test_volcanic_texel_and_null_guards(pco_ctx *ctx, bool buffer)
    pco_preprocess_nir(ctx, b.shader, &data);
    pco_lower_nir(ctx, b.shader, &data);
 
-   /* txf, imageLoad, and imageStore must each be guarded. */
-   assert(count_ifs(b.shader) >= 3);
+   /* txf, imageLoad, and imageStore must each be guarded. Whether an image is
+    * null is the same for all invocations, so the load and the store share the
+    * check. Whether they are out of bounds isn't.
+    */
+   assert(count_ifs(b.shader) == (buffer ? 3 : 2));
    if (buffer) {
       /* nir_opt_algebraic folds !uge(coord, count) into ult(coord, count). */
       assert(shader_has_op(b.shader, nir_op_ult) ||
@@ -439,6 +442,8 @@ static void test_volcanic_shared_image_desc(pco_ctx *ctx, bool null_descriptor)
    unsigned samples, bank_loads;
    count_image_accesses(b.shader, &samples, &bank_loads);
    assert(samples == ARRAY_SIZE(images));
+   /* The first three are checked together. */
+   assert(count_ifs(b.shader) == (null_descriptor ? 3 : 0));
    assert(bank_loads == 2);
 
    pco_postprocess_nir(ctx, b.shader, &data);

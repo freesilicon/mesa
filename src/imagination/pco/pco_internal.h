@@ -1962,6 +1962,7 @@ typedef enum {
 bool pco_nir_lower_null_descriptors(
    nir_shader *shader,
    pco_nir_lower_null_descriptor_options options);
+bool pco_nir_join_null_guards(nir_shader *shader);
 
 /**
  * \brief Returns the PCO bits for a bit size.

@@ -4200,8 +4200,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    pco_nir_opt(ctx, nir, data, true);
 
-   if (is_volcanic)
+   if (is_volcanic) {
       NIR_PASS(_, nir, pco_nir_share_image_desc_loads);
+      if (data->common.null_descriptor) {
+         /* Equal checks have to be the same value to be recognized. */
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, pco_nir_join_null_guards);
+      }
+   }
 
    NIR_PASS(_, nir, nir_opt_vectorize_io, nir_var_shader_in, false);
 
