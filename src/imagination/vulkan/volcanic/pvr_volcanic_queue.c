@@ -5113,10 +5113,21 @@ pvr_volcanic_collect_cmd_bos(struct pvr_volcanic_bo_batch_builder *b,
     * the transient expansion command buffer is reset immediately after kick.
     */
    if (!pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->scratch_bo) ||
-       !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->spill_bo) ||
-       !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->fs_sg_shmem_bo) ||
-       !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->vs_sg_shmem_bo))
+       !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->spill_bo))
       return false;
+
+   const struct util_dynarray *const slot_bos[] = {
+      &cmd_buffer->fs_sg_shmem_bos,
+      &cmd_buffer->vs_sg_shmem_bos,
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(slot_bos); i++) {
+      util_dynarray_foreach (slot_bos[i],
+                             const struct pvr_volcanic_slot_bo,
+                             slot_bo) {
+         if (!pvr_volcanic_bo_batch_builder_add_bo(b, slot_bo->bo))
+            return false;
+      }
+   }
 
    list_for_each_entry (struct pvr_bo, bo, &cmd_buffer->bo_list, link) {
       if (!pvr_volcanic_bo_batch_builder_add_bo(b, bo))

@@ -1160,6 +1160,14 @@ pvr_volcanic_recycle_deferred_cs_mem(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    util_dynarray_fini(words);
 }
 
+static void pvr_volcanic_free_slot_bos(struct pvr_device *device,
+                                       struct util_dynarray *slot_bos)
+{
+   util_dynarray_foreach (slot_bos, struct pvr_volcanic_slot_bo, slot_bo)
+      pvr_bo_free(device, slot_bo->bo);
+   util_dynarray_fini(slot_bos);
+}
+
 static void pvr_volcanic_cmd_buffer_reset_state_ex(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    bool release_resources)
@@ -1376,16 +1384,10 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
          cmd_buffer->spill_bo = NULL;
          cmd_buffer->spill_bo_stride = 0U;
       }
-      if (cmd_buffer->fs_sg_shmem_bo) {
-         pvr_bo_free(cmd_buffer->device, cmd_buffer->fs_sg_shmem_bo);
-         cmd_buffer->fs_sg_shmem_bo = NULL;
-         cmd_buffer->fs_sg_shmem_bo_size = 0U;
-      }
-      if (cmd_buffer->vs_sg_shmem_bo) {
-         pvr_bo_free(cmd_buffer->device, cmd_buffer->vs_sg_shmem_bo);
-         cmd_buffer->vs_sg_shmem_bo = NULL;
-         cmd_buffer->vs_sg_shmem_bo_size = 0U;
-      }
+      pvr_volcanic_free_slot_bos(cmd_buffer->device,
+                                 &cmd_buffer->fs_sg_shmem_bos);
+      pvr_volcanic_free_slot_bos(cmd_buffer->device,
+                                 &cmd_buffer->vs_sg_shmem_bos);
    }
    if (release_resources || (dirty & PVR_VOLCANIC_RESET_TESS_GRID)) {
       memset(&cmd_buffer->tess_grid, 0, sizeof(cmd_buffer->tess_grid));
@@ -2496,6 +2498,8 @@ VkResult PVR_PER_ARCH(AllocateCommandBuffers)(
       cmd_buffer->compute_pipeline_bos = UTIL_DYNARRAY_INIT;
       cmd_buffer->push_set_snapshots = UTIL_DYNARRAY_INIT;
       cmd_buffer->deferred_cs_scratch = UTIL_DYNARRAY_INIT;
+      cmd_buffer->fs_sg_shmem_bos = UTIL_DYNARRAY_INIT;
+      cmd_buffer->vs_sg_shmem_bos = UTIL_DYNARRAY_INIT;
       pvr_volcanic_cmd_buffer_reset_state(cmd_buffer);
 
       pCommandBuffers[i] = pvr_volcanic_cmd_buffer_to_handle(cmd_buffer);
@@ -3796,10 +3800,14 @@ static void pvr_volcanic_clear_shared_gap(uint32_t *image,
    *initialized = MAX2(*initialized, start + count);
 }
 
+/* The offset of a task in the buffer is its slot times the stride which was
+ * compiled into its shader. Tasks of different shaders can run at the same time,
+ * so only shaders with the same stride can share a buffer. Otherwise tasks in
+ * different slots get overlapping parts of it.
+ */
 static bool
 pvr_volcanic_write_slot_bo(struct pvr_volcanic_cmd_buffer *cmd_buffer,
-                           struct pvr_bo **bo,
-                           size_t *bo_size,
+                           struct util_dynarray *slot_bos,
                            uint32_t *sh_buf,
                            unsigned total_sh_dw,
                            unsigned shmem_bytes,
@@ -3812,11 +3820,17 @@ pvr_volcanic_write_slot_bo(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       const uint32_t num_clusters =
          MAX2(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U), 6U);
       const uint32_t stride = pco_global_shmem_stride(shmem_bytes);
-      const size_t req_bytes =
-         ALIGN_POT((size_t)num_clusters * 128ULL * stride, 4096ULL);
-      if (!*bo || *bo_size < req_bytes) {
-         struct pvr_bo *sbo = NULL;
-         VkResult sres = pvr_volcanic_scratch_bo_alloc(device, req_bytes, &sbo);
+      struct pvr_bo *bo = NULL;
+      util_dynarray_foreach (slot_bos, struct pvr_volcanic_slot_bo, slot_bo) {
+         if (slot_bo->stride == stride) {
+            bo = slot_bo->bo;
+            break;
+         }
+      }
+      if (!bo) {
+         const size_t req_bytes =
+            ALIGN_POT((size_t)num_clusters * 128ULL * stride, 4096ULL);
+         VkResult sres = pvr_volcanic_scratch_bo_alloc(device, req_bytes, &bo);
          if (sres != VK_SUCCESS) {
             cmd_buffer->status =
                vk_errorf(device,
@@ -3825,12 +3839,19 @@ pvr_volcanic_write_slot_bo(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                          req_bytes);
             return false;
          }
-         if (*bo)
-            list_addtail(&(*bo)->link, &cmd_buffer->bo_list);
-         *bo = sbo;
-         *bo_size = req_bytes;
+         struct pvr_volcanic_slot_bo *slot_bo =
+            util_dynarray_grow(slot_bos, struct pvr_volcanic_slot_bo, 1);
+         if (!slot_bo) {
+            pvr_bo_free(device, bo);
+            cmd_buffer->status = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return false;
+         }
+         *slot_bo = (struct pvr_volcanic_slot_bo){
+            .bo = bo,
+            .stride = stride,
+         };
       }
-      const uint64_t sva = (*bo)->vma->dev_addr.addr;
+      const uint64_t sva = bo->vma->dev_addr.addr;
       sh_buf[range.start + 0U] = (uint32_t)(sva & 0xffffffffULL);
       sh_buf[range.start + 1U] = (uint32_t)(sva >> 32);
    }
@@ -10692,10 +10713,8 @@ pvr_volcanic_build_stage_sh_pds_slow(
                                        sh_buf, total_sh_dw, spill_size,
                                        (pco_range){ .start = spill_start, .count = spill_count }) ||
        !pvr_volcanic_write_slot_bo(cmd_buffer,
-                                   fragment ? &cmd_buffer->fs_sg_shmem_bo
-                                            : &cmd_buffer->vs_sg_shmem_bo,
-                                   fragment ? &cmd_buffer->fs_sg_shmem_bo_size
-                                            : &cmd_buffer->vs_sg_shmem_bo_size,
+                                   fragment ? &cmd_buffer->fs_sg_shmem_bos
+                                            : &cmd_buffer->vs_sg_shmem_bos,
                                    sh_buf, total_sh_dw, sg_shmem_size,
                                    (pco_range){ .start = sg_shmem_start, .count = sg_shmem_count }))
       return false;

@@ -1474,6 +1474,14 @@ struct pvr_volcanic_push_set {
    const struct pvr_descriptor_set *snapshot;
 };
 
+/* Subgroup scratch for all shaders of a stage which use this many bytes per
+ * task.
+ */
+struct pvr_volcanic_slot_bo {
+   struct pvr_bo *bo;
+   uint32_t stride;
+};
+
 #define PVR_VOLCANIC_STAGE_SH_CACHE_WAYS 4U
 #define PVR_VOLCANIC_STAGE_SH_CACHE_SIZE 1024U
 #define PVR_VOLCANIC_STAGE_SH_CACHE_BUCKETS (PVR_VOLCANIC_STAGE_SH_CACHE_SIZE / PVR_VOLCANIC_STAGE_SH_CACHE_WAYS)
@@ -1678,11 +1686,12 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_bo *spill_bo;
    unsigned spill_bo_stride;
 
-   /* Cached per-command-buffer per-slot BOs for FS/VS subgroup cross-lane scratch. */
-   struct pvr_bo *fs_sg_shmem_bo;
-   size_t fs_sg_shmem_bo_size;
-   struct pvr_bo *vs_sg_shmem_bo;
-   size_t vs_sg_shmem_bo_size;
+   /* Cached per-command-buffer per-slot BOs for FS/VS subgroup cross-lane scratch,
+    * as struct pvr_volcanic_slot_bo. There is one for each stride: unlike for the
+    * buffers above, the stride is a constant in the shader.
+    */
+   struct util_dynarray fs_sg_shmem_bos;
+   struct util_dynarray vs_sg_shmem_bos;
 
    /* Large grid outputs can be recycled only after the consuming graphics
     * job. A following CDM kick waits on that job's fragment fence.
