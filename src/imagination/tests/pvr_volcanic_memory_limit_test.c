@@ -16,6 +16,9 @@
  *
  * Shared memory of jobs in flight counts, too, but is waited for.
  *
+ * To save memory, all shaders in a command buffer share their scratch space. As
+ * they can run at the same time, they have to agree on how it is divided.
+ *
  * Sizes are measured at the winsys, not taken from the driver's accounting.
  */
 
@@ -28,6 +31,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -36,6 +40,7 @@
 
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_volcanic_memory_limit_small_spv.h"
 #include "pvr_volcanic_memory_limit_spv.h"
 #include "pvr_winsys.h"
 #include "util/u_atomic.h"
@@ -99,6 +104,8 @@ static VkCommandPool cmd_pool;
 static VkPipelineLayout layout;
 static VkDescriptorSet set;
 static VkPipeline pipeline;
+/* Spills less. */
+static VkPipeline small_pipeline;
 
 static const struct pvr_winsys_ops *real_ops;
 static uint64_t live_bytes;
@@ -299,6 +306,68 @@ static void test_scratch(void)
    vk.FreeCommandBuffers(device, cmd_pool, NUM_CMDS, cmds);
 }
 
+/* Dispatches without a barrier in between can overlap. If they spill to the same
+ * memory, all have to use the same number of bytes per instance, and each needs
+ * at least what it spills.
+ */
+static void test_shared_scratch(void)
+{
+   const VkPipeline order[] = { small_pipeline, pipeline, small_pipeline,
+                                pipeline };
+   uint32_t spill[ARRAY_SIZE(order)][3];
+   VkCommandBuffer cmd;
+
+   const uint32_t small_size =
+      pvr_volcanic_pipeline_from_handle(small_pipeline)->compute.spill_size;
+   assert(small_size > 0);
+   assert(small_size <
+          pvr_volcanic_pipeline_from_handle(pipeline)->compute.spill_size);
+
+   alloc_cmds(&cmd, 1);
+   const struct pvr_volcanic_cmd_buffer *drv =
+      pvr_volcanic_cmd_buffer_from_handle(cmd);
+   assert(vk.BeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
+                            &set, 0, NULL);
+   vk.CmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4,
+                       &(uint32_t){ 1 });
+
+   for (unsigned i = 0; i < ARRAY_SIZE(order); i++) {
+      const struct pvr_volcanic_pipeline *p =
+         pvr_volcanic_pipeline_from_handle(order[i]);
+      const struct pvr_volcanic_upload_chunk *chunk = &drv->shared_regs_upload;
+      const uint32_t offset = ALIGN_POT(chunk->next_offset, 16);
+
+      vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, order[i]);
+      vk.CmdDispatch(cmd, 1, 1, 1);
+
+      /* The initial values of the shared registers. */
+      const struct pvr_suballoc_bo *bo = chunk->bo;
+      assert(bo && chunk->next_offset > offset);
+      const uint32_t *shared =
+         (const uint32_t *)((const uint8_t *)bo->bo->bo->map + bo->offset +
+                            offset);
+      memcpy(spill[i], shared + p->compute.spill_info.start, sizeof(spill[i]));
+      printf("dispatch %u spills %u bytes, has %u at 0x%x%08x\n", i,
+             p->compute.spill_size, spill[i][2], spill[i][1], spill[i][0]);
+
+      assert(spill[i][0] || spill[i][1]);
+      assert(spill[i][2] >= p->compute.spill_size);
+      for (unsigned j = 0; j < i; j++) {
+         if (!memcmp(spill[i], spill[j], 2 * sizeof(uint32_t)))
+            assert(spill[i][2] == spill[j][2]);
+      }
+   }
+   /* The memory is shared once it is large enough. */
+   assert(!memcmp(spill[1], spill[2], sizeof(spill[1])));
+   assert(!memcmp(spill[1], spill[3], sizeof(spill[1])));
+
+   assert(vk.EndCommandBuffer(cmd) == VK_SUCCESS);
+   vk.FreeCommandBuffers(device, cmd_pool, 1, &cmd);
+}
+
 /* Workgroup shared memory is allocated for each job in flight. Submitting many
  * must neither fail nor exceed the limit.
  */
@@ -383,6 +452,31 @@ static void test_heap(void)
    for (unsigned i = 2; i < count; i++)
       vk.FreeMemory(device, memory[i], NULL);
    assert(allocate(HEAP_SIZE + 1, &memory[0]) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+
+static VkPipeline create_pipeline(const uint32_t *spv, size_t size)
+{
+   VkShaderModule module;
+   VkPipeline result;
+
+   assert(vk.CreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = size,
+      .pCode = spv,
+   }, NULL, &module) == VK_SUCCESS);
+   assert(vk.CreateComputePipelines(device, VK_NULL_HANDLE, 1,
+                                    &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = module,
+         .pName = "main",
+      },
+      .layout = layout,
+   }, NULL, &result) == VK_SUCCESS);
+   vk.DestroyShaderModule(device, module, NULL);
+   return result;
 }
 
 int main(void)
@@ -533,23 +627,10 @@ int main(void)
          .size = 4,
       },
    }, NULL, &layout) == VK_SUCCESS);
-   VkShaderModule module;
-   assert(vk.CreateShaderModule(device, &(VkShaderModuleCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-      .codeSize = sizeof(pvr_volcanic_memory_limit_spv),
-      .pCode = pvr_volcanic_memory_limit_spv,
-   }, NULL, &module) == VK_SUCCESS);
-   assert(vk.CreateComputePipelines(device, VK_NULL_HANDLE, 1,
-                                    &(VkComputePipelineCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .stage = {
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-         .module = module,
-         .pName = "main",
-      },
-      .layout = layout,
-   }, NULL, &pipeline) == VK_SUCCESS);
+   pipeline = create_pipeline(pvr_volcanic_memory_limit_spv,
+                              sizeof(pvr_volcanic_memory_limit_spv));
+   small_pipeline = create_pipeline(pvr_volcanic_memory_limit_small_spv,
+                                    sizeof(pvr_volcanic_memory_limit_small_spv));
 
    struct pvr_winsys_ops ops = *dev->ws->ops;
    real_ops = dev->ws->ops;
@@ -558,13 +639,14 @@ int main(void)
    dev->ws->ops = &ops;
 
    test_scratch();
+   test_shared_scratch();
    test_jobs_in_flight(&ops);
    test_heap();
 
    dev->ws->ops = real_ops;
 
    vk.DestroyPipeline(device, pipeline, NULL);
-   vk.DestroyShaderModule(device, module, NULL);
+   vk.DestroyPipeline(device, small_pipeline, NULL);
    vk.DestroyPipelineLayout(device, layout, NULL);
    vk.DestroyDescriptorPool(device, set_pool, NULL);
    vk.DestroyDescriptorSetLayout(device, set_layout, NULL);
