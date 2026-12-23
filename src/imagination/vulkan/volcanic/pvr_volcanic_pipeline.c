@@ -3085,6 +3085,20 @@ static bool lower_fragcoord_xy(nir_builder *b, nir_intrinsic_instr *intr, void *
    return true;
 }
 
+/* Without room for the varying, take the sample position. The registers with the
+ * pixel position are relative to the tile. Go back to the center of the pixel.
+ */
+static bool center_fragcoord_xy(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (!is_fragcoord_xy(intr))
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *center = nir_fadd_imm(b, nir_ffloor(b, &intr->def), 0.5f);
+   nir_def_rewrite_uses_after(&intr->def, center);
+   return true;
+}
+
 static bool export_clip_xy(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    const struct fragcoord_state *state = data;
@@ -3145,6 +3159,19 @@ static void lower_fragment(struct pvr_volcanic_pipeline *pipeline,
    pco_lower_nir(ctx, fs, data);
 }
 
+/* Vertices of up to 128 components work. Beyond that the fragment job locks
+ * up. Applications can use all of them, so only take two if they are free.
+ */
+#define PVR_VOLCANIC_MAX_VERTEX_OUTPUT_COMPONENTS 128U
+
+static bool has_room_for_clip_xy(nir_shader *vs)
+{
+   unsigned comps = 0U;
+   nir_foreach_shader_out_variable (var, vs)
+      comps += glsl_get_component_slots(var->type);
+   return comps + 2U <= PVR_VOLCANIC_MAX_VERTEX_OUTPUT_COMPONENTS;
+}
+
 static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
                                   nir_shader *vs, nir_shader *fs, pco_data *fs_data)
 {
@@ -3159,8 +3186,12 @@ static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
 
    uint32_t free_slots = ~(generic_varying_mask(vs, nir_var_shader_out) |
                            generic_varying_mask(fs, nir_var_shader_in));
-   if (!free_slots)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (!free_slots || !has_room_for_clip_xy(vs)) {
+      fs_data->fs.fragcoord_from_sample = true;
+      nir_shader_intrinsics_pass(fs, center_fragcoord_xy,
+                                 nir_metadata_control_flow, NULL);
+      return VK_SUCCESS;
+   }
    struct fragcoord_state state = {
       .location = VARYING_SLOT_VAR0 + u_bit_scan(&free_slots),
       .vp_start = MAX2(fs_data->common.preamble.count, fs_data->common.shareds),

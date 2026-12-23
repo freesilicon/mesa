@@ -176,6 +176,9 @@ typedef struct _pco_fs_data {
    pco_range shmem;
    bool global_shmem;
    uint32_t global_shmem_size;
+
+   /** Read gl_FragCoord.xy from the sample position, not the pixel position. */
+   bool fragcoord_from_sample;
 } pco_fs_data;
 
 #define PCO_VOLCANIC_MAX_UBO_SH_SPANS 24U
