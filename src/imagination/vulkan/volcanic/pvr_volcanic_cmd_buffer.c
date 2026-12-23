@@ -12895,16 +12895,19 @@ upload_vbo:
    if (vs_qws_hit) {
       emit_shader = false;
    } else {
+      const uint32_t vs_in_flight =
+         pvr_volcanic_vs_max_vertices_in_flight(vs_vtxouts);
       const struct pvr_volcanic_dce_shader_info vs_info = {
          .stage = VOLCANIC_DCE_SHADER_STAGE_VERTEX,
          .present = true,
-         .max_instances = 64U,
+         .max_instances = MIN2(vs_in_flight, 64U),
          .flatshade_ctrl = flat_vertex,
          .vertex_output_stride = 1U,
          .output_size = vs_vtxouts,
          .input_size = vs_vtxins,
          .cam_vertex_count = bisect_no_so_cam ? 32U : 0U,
-         .cam_size = bisect_no_so_cam ? 64U : 0U,
+         /* 7 bits, 0 means 128. */
+         .cam_size = (bisect_no_so_cam ? 64U : vs_in_flight) & 0x7fU,
          .usc_unified_size = vs_usc_unified_size,
          .pds_data_size = vs_pds_data_size,
          .pds_temp_size = vs_pds_temp_size,

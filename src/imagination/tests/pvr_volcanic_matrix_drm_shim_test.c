@@ -408,8 +408,14 @@ static void spv_build_vertex_shader(struct spv_buf *b,
    spv_op4(b, 65U, t_ptr_out_v4, pos_ptr, v_gl_pv, c_zero_i);
    spv_op2(b, 62U, pos_ptr, acc);
 
-   for (uint32_t i = 0U; i < num_varyings; ++i)
-      spv_op2(b, 62U, v_out[i], acc);
+   /* Different values, or the linker merges them into one varying. */
+   uint32_t value = acc;
+   for (uint32_t i = 0U; i < num_varyings; ++i) {
+      spv_op2(b, 62U, v_out[i], value);
+      const uint32_t next = spv_id(b);
+      spv_op4(b, 129U, t_v4f32, next, value, acc);
+      value = next;
+   }
 
    spv_opn(b, 253U, NULL, 0U);
    spv_opn(b, 56U, NULL, 0U);
@@ -1909,12 +1915,13 @@ static void test_66_and_d7_api_boundaries(
       uint32_t varyings;
       bool use_vtx_idx;
       bool expect_ok;
+      uint32_t vs_in_flight;
    } gfx_cases[] = {
-      { 2U, 1U, false, true },    /* Reversed declarations, one eight-word DMA. */
-      { 15U, 12U, false, true },  /* 15 attrs, 48 varying comps (>131 CF) */
-      { 17U, 16U, false, true },  /* 17 attrs (68 vtxins), 64 varying comps */
-      { 31U, 24U, false, true },  /* 124 vtxins (below), 96 varying comps */
-      { 32U, 32U, false, true },  /* 128 vtxins (at cap), 128 varying comps (384 CF) */
+      { 2U, 1U, false, true, 128U },   /* Reversed declarations, one eight-word DMA. */
+      { 15U, 12U, false, true, 32U },  /* 15 attrs, 48 varying comps (>131 CF) */
+      { 17U, 16U, false, true, 16U },  /* 17 attrs (68 vtxins), 64 varying comps */
+      { 31U, 24U, false, true, 16U },  /* 124 vtxins (below), 96 varying comps */
+      { 32U, 32U, false, true, 8U },   /* 128 vtxins (at cap), 128 varying comps (384 CF) */
       { 32U, 1U, true, false },   /* 129 vtxins (above 128U) -> clean rejection */
    };
 
@@ -2051,6 +2058,16 @@ static void test_66_and_d7_api_boundaries(
          p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gp);
          p_vkCmdBindVertexBuffers(cmd, 0U, n_binds, vbos, offs);
          p_vkCmdDraw(cmd, 3U, 1U, 0U, 0U);
+
+         /* Large vertices must not fill the output storage (0 means 128). */
+         const struct pvr_volcanic_sub_cmd *sub =
+            pvr_volcanic_cmd_buffer_from_handle(cmd)->current_sub_cmd;
+         assert(sub->last_vs_qws_valid);
+         const struct VOLCANIC_DCE_SHADER_STATE0 vs =
+            pvr_csb_unpack(&sub->last_vs_qws[0], DCE_SHADER_STATE0);
+         assert(vs.output_size >= 4U * (gfx_cases[gi].varyings + 1U));
+         assert(vs.cam_size == gfx_cases[gi].vs_in_flight % 128U);
+         assert(vs.max_instances_m1 + 1U == MIN2(gfx_cases[gi].vs_in_flight, 64U));
          p_vkCmdEndRenderPass(cmd);
          assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
          assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
