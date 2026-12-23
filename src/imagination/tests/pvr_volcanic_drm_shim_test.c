@@ -31773,10 +31773,73 @@ static bool test_ubo_preloaded(const pco_ubo_sh_span *spans, unsigned count,
    return false;
 }
 
-/* Dynamic uniform buffers are preloaded into shared registers in all stages,
- * even if their set is too large to be there itself. The same pipeline and set
- * have to follow new dynamic offsets. "game" is how DXVK sets up its device:
- * with robustBufferAccess2 and nullDescriptor.
+/* DMA transfers for a dispatch: the registers in front of the preloaded
+ * constants, these constants, and the constant pool. A constant range which
+ * the buffer's range ends in takes two.
+ */
+static unsigned test_dispatch_bursts(const struct pvr_volcanic_pipeline *p,
+                                     unsigned spans,
+                                     const struct pvr_buffer_descriptor ubos[2][4])
+{
+   unsigned n = DIV_ROUND_UP(MAX2(p->compute.usc_base_shareds,
+                                  p->compute.gs_params_sh_start +
+                                     p->compute.gs_params_sh_count), 64U);
+   for (unsigned i = 0; i < spans; i++) {
+      const pco_ubo_sh_span *sp = &p->compute.ubo_sh_spans[i];
+      const uint32_t size = ubos[sp->set][sp->binding].size;
+      const uint32_t start = sp->ubo_dword_offset * 4;
+      n += size > start && size < start + sp->dword_count * 4 ? 2 : 1;
+   }
+   return n;
+}
+
+/* Find the DMA program of a pre-pass among what a draw has uploaded, by the
+ * transfer for its first preloaded constants. Return the end of the program.
+ */
+static const uint32_t *
+test_check_prepass_dma(const struct pvr_volcanic_cmd_buffer *cmd,
+                       const struct pvr_volcanic_pipeline *p,
+                       const uint32_t *data, const uint32_t *end,
+                       const struct pvr_buffer_descriptor ubos[2][4],
+                       const struct pvr_buffer_descriptor dyn[2])
+{
+   const unsigned count = p->compute.ubo_sh_span_count;
+   unsigned first = 0;
+   while (first < count &&
+          ubos[p->compute.ubo_sh_spans[first].set][p->compute.ubo_sh_spans[first].binding].size <=
+             p->compute.ubo_sh_spans[first].ubo_dword_offset * 4)
+      first++;
+   assert(first < count);
+   const pco_ubo_sh_span *sp = &p->compute.ubo_sh_spans[first];
+   const uint64_t va = ubos[sp->set][sp->binding].addr + sp->ubo_dword_offset * 4;
+   const unsigned index = test_dispatch_bursts(p, first, ubos);
+   const unsigned bursts = test_dispatch_bursts(p, count, ubos) +
+                           DIV_ROUND_UP(p->compute.const_pool_count, 64U);
+   for (; data + 4 * bursts <= end; data += 4) {
+      const uint32_t *burst = data + 4 * index;
+      if ((burst[0] | ((uint64_t)burst[1] << 32)) != va ||
+          ((burst[2] >> 13) & 0x1fff) != sp->sh_start)
+         continue;
+      const struct test_ubo_dma dma =
+         test_decode_ubo_dma(cmd, data, bursts, p->compute.usc_shareds);
+      test_check_ubo_spans(&dma, p->compute.ubo_sh_spans, count, ubos);
+      for (unsigned j = 0; j < 2; j++) {
+         const uint32_t *desc = dma.image + p->compute.dynamic_desc_set_ranges[0].start + 4 * j;
+         assert(desc[2] == dyn[j].size && desc[3] == 0);
+         assert(!desc[2] || (desc[0] | ((uint64_t)desc[1] << 32)) == dyn[j].addr);
+      }
+      return data + 4 * bursts;
+   }
+   assert(!"no DMA program with the current dynamic offsets");
+   return NULL;
+}
+
+/* Compute shaders preload dynamic uniform buffers into shared registers even
+ * if their set is too large to be there itself. So do the compute pre-passes
+ * for tessellation and geometry shaders. Vertex and fragment shaders only do
+ * it in smaller sets. The same pipeline and set have to follow new dynamic
+ * offsets. "game" is how DXVK sets up its device: with robustBufferAccess2 and
+ * nullDescriptor.
  */
 static void check_dynamic_ubo_preload(const char *bvnc, bool game)
 {
@@ -31834,6 +31897,8 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
       .ppEnabledExtensionNames = &ext,
       .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
          .robustBufferAccess = game,
+         .geometryShader = VK_TRUE,
+         .tessellationShader = VK_TRUE,
          .shaderUniformBufferArrayDynamicIndexing = VK_TRUE,
       },
    }, NULL, &device) == VK_SUCCESS);
@@ -31924,15 +31989,18 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
       VkDescriptorBindingFlags b_flags, d_flags;
       bool indexed; /* The shader indexes the filler, for which its set is read from memory. */
       bool big;
-      bool preloaded[ARRAY_SIZE(reads)];
+      bool compute[ARRAY_SIZE(reads)], graphics[ARRAY_SIZE(reads)]; /* Preloaded. */
    } cases[] = {
-      { "small", 4, 0, 0, false, false, { true, true, true, true } },
-      { "large", 40, 0, 0, false, false, { true, true, false, true } },
-      { "indexed", 4, 0, 0, true, false, { true, true, false, true } },
+      { "small", 4, 0, 0, false, false,
+        { true, true, true, true }, { true, true, true, true } },
+      { "large", 40, 0, 0, false, false,
+        { true, true, false, true }, { false, false, false, true } },
+      { "indexed", 4, 0, 0, true, false,
+        { true, true, false, true }, { false, false, false, true } },
       { "update after bind", 40, 0, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
-        false, false, { true, true, false, false } },
+        false, false, { true, true, false, false }, { false, false, false, false } },
       { "partially bound", 4, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0,
-        false, false, { true, false, true, true } },
+        false, false, { true, false, true, true }, { true, false, true, true } },
       { "too many constants", 40, 0, 0, false, true },
    };
 
@@ -32028,13 +32096,20 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
          { .codeSize = indexed ? sizeof(dynamic_ubo_indexed_frag_spv)
                                : sizeof(dynamic_ubo_frag_spv),
            .pCode = indexed ? dynamic_ubo_indexed_frag_spv : dynamic_ubo_frag_spv },
+         { .codeSize = sizeof(dynamic_ubo_tesc_spv), .pCode = dynamic_ubo_tesc_spv },
+         { .codeSize = sizeof(dynamic_ubo_tese_spv), .pCode = dynamic_ubo_tese_spv },
+         { .codeSize = sizeof(dynamic_ubo_geom_spv), .pCode = dynamic_ubo_geom_spv },
       };
-      VkPipelineShaderStageCreateInfo stages[3];
-      for (unsigned i = 0; i < 3; i++) {
+      static const VkShaderStageFlagBits stage_bits[ARRAY_SIZE(code)] = {
+         VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
+         VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+         VK_SHADER_STAGE_GEOMETRY_BIT,
+      };
+      VkPipelineShaderStageCreateInfo stages[ARRAY_SIZE(code)];
+      for (unsigned i = 0; i < ARRAY_SIZE(code); i++) {
          stages[i] = (VkPipelineShaderStageCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = i == 0 ? VK_SHADER_STAGE_COMPUTE_BIT :
-                     i == 1 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT,
+            .stage = stage_bits[i],
             .pName = "main",
          };
          VkShaderModuleCreateInfo info = code[i];
@@ -32042,13 +32117,14 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
          assert(p_vkCreateShaderModule(device, &info, NULL, &stages[i].module) == VK_SUCCESS);
       }
       VkPipeline comp = VK_NULL_HANDLE, gfx = VK_NULL_HANDLE;
+      VkPipeline tess = VK_NULL_HANDLE, geom = VK_NULL_HANDLE;
       assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1U, &(VkComputePipelineCreateInfo){
          .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
          .flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT,
          .stage = stages[0],
          .layout = layout,
       }, NULL, &comp) == VK_SUCCESS);
-      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+      VkGraphicsPipelineCreateInfo gfx_info = {
          .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
          .pNext = &(VkPipelineRenderingCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
@@ -32078,10 +32154,47 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
             .attachmentCount = 1U,
             .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xfU } },
          .layout = layout,
-      }, NULL, &gfx) == VK_SUCCESS);
+      };
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &gfx_info, NULL,
+                                         &gfx) == VK_SUCCESS);
+      /* The other stages have no variants which index descriptors. */
+      if (!indexed) {
+         gfx_info.pStages = (VkPipelineShaderStageCreateInfo[]){
+            stages[1], stages[2], stages[5] };
+         gfx_info.stageCount = 3U;
+         assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &gfx_info, NULL,
+                                            &geom) == VK_SUCCESS);
+         gfx_info.pStages = (VkPipelineShaderStageCreateInfo[]){
+            stages[1], stages[2], stages[3], stages[4] };
+         gfx_info.stageCount = 4U;
+         gfx_info.pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST };
+         gfx_info.pTessellationState = &(VkPipelineTessellationStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+            .patchControlPoints = 3U };
+         assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &gfx_info, NULL,
+                                            &tess) == VK_SUCCESS);
+      }
 
       const struct pvr_volcanic_pipeline *cp = pvr_volcanic_pipeline_from_handle(comp);
       const struct pvr_volcanic_pipeline *gp = pvr_volcanic_pipeline_from_handle(gfx);
+      /* Vertex and control stage, evaluation stage, vertex and geometry stage. */
+      const struct pvr_volcanic_pipeline *pre[3] = { NULL };
+      if (!indexed) {
+         pre[0] = pvr_volcanic_pipeline_from_handle(tess)->graphics.tcs_cs_pipeline;
+         pre[1] = pvr_volcanic_pipeline_from_handle(tess)->graphics.tes_cs_pipeline;
+         pre[2] = pvr_volcanic_pipeline_from_handle(geom)->graphics.gs_cs_pipeline;
+         for (unsigned i = 0; i < ARRAY_SIZE(pre); i++) {
+            assert(pre[i]);
+            for (unsigned j = 0; !big && j < ARRAY_SIZE(reads); j++) {
+               assert(test_ubo_preloaded(pre[i]->compute.ubo_sh_spans,
+                                         pre[i]->compute.ubo_sh_span_count,
+                                         reads[j].set, reads[j].binding,
+                                         reads[j].start, 4) == cases[t].compute[j]);
+            }
+         }
+      }
       const struct {
          const pco_ubo_sh_span *spans;
          unsigned count, shareds, dyn_start;
@@ -32097,10 +32210,12 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
          unsigned dwords = 0;
          for (unsigned j = 0; j < progs[i].count; j++) {
             dwords += progs[i].spans[j].dword_count;
+            /* Draws have to stay small if the set isn't in shared registers. */
+            assert(!i || progs[i].spans[j].set || !(cases[t].filler > 32 || indexed));
             assert(progs[i].spans[j].sh_start + progs[i].spans[j].dword_count <=
                    512 - PCO_VOLCANIC_CONST_POOL_HEADROOM);
          }
-         assert(progs[i].shareds <= 512);
+         assert(progs[i].shareds <= (i && (cases[t].filler > 32 || indexed) ? 64 : 512));
          if (big) {
             /* What doesn't fit is still loaded by the shader. */
             assert(i || (dwords >= 256 && dwords < 800));
@@ -32110,10 +32225,11 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
             const bool preloaded = test_ubo_preloaded(progs[i].spans, progs[i].count,
                                                       reads[j].set, reads[j].binding,
                                                       reads[j].start, 4);
-            if (preloaded != cases[t].preloaded[j])
+            const bool expected = i ? cases[t].graphics[j] : cases[t].compute[j];
+            if (preloaded != expected)
                fprintf(stderr, "dynamic UBO case \"%s\": stage %u read %u: got %d\n",
                        cases[t].name, i, j, preloaded);
-            assert(preloaded == cases[t].preloaded[j]);
+            assert(preloaded == expected);
          }
       }
 
@@ -32133,7 +32249,7 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
       static const uint32_t offsets[][2] = {
          { 0, 0 }, { 256, 0 }, { 256, 1024 }, { 0, 0 }, { 256, 1024 },
       };
-      for (unsigned gfx_pass = 0; gfx_pass < 2; gfx_pass++) {
+      for (unsigned gfx_pass = 0; gfx_pass < (indexed ? 2 : 4); gfx_pass++) {
          const VkPipelineBindPoint point =
             gfx_pass ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE;
          if (gfx_pass) {
@@ -32152,7 +32268,7 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
             });
             p_vkCmdBindIndexBuffer(cb, buf, 12288, VK_INDEX_TYPE_UINT16);
          }
-         p_vkCmdBindPipeline(cb, point, gfx_pass ? gfx : comp);
+         p_vkCmdBindPipeline(cb, point, (VkPipeline[]){ comp, gfx, tess, geom }[gfx_pass]);
 
          for (unsigned i = 0; i < ARRAY_SIZE(offsets); i++) {
             const bool last = i == ARRAY_SIZE(offsets) - 1;
@@ -32169,6 +32285,23 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
             struct pvr_buffer_descriptor dyn[2] = { ubos[0][A], ubos[0][B] };
             for (unsigned j = 0; j < 2; j++)
                ubos[0][A + j].addr += offsets[i][j];
+
+            const struct pvr_volcanic_upload_chunk *pds = &cmd->shared_pds_upload;
+            if (gfx_pass >= 2) {
+               /* The second draw reuses the code and uploads just the DMA data. */
+               uint32_t begin = 0;
+               for (unsigned j = 0; j < 2; j++) {
+                  begin = pds->next_offset;
+                  p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+               }
+               assert(begin < pds->next_offset);
+               const uint32_t *data = test_upload_map(pds, pds->bo->dev_addr.addr + begin);
+               const uint32_t *end = data + (pds->next_offset - begin) / 4;
+               const struct pvr_buffer_descriptor rebased[2] = { ubos[0][A], ubos[0][B] };
+               for (unsigned j = gfx_pass == 2 ? 0 : 2; j < (gfx_pass == 2 ? 2 : 3); j++)
+                  data = test_check_prepass_dma(cmd, pre[j], data, end, ubos, rebased);
+               continue;
+            }
 
             for (unsigned kind = 0; kind < 3; kind++) {
                if (gfx_pass) {
@@ -32190,13 +32323,13 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
                         cmd, test_upload_map(&cmd->shared_pds_upload, data_va),
                         tmpl->data_dw / 4, progs[s].shareds);
                      test_check_ubo_spans(&dma, progs[s].spans, progs[s].count, ubos);
-                     /* Shaders add the offset for what isn't preloaded. */
+                     /* Either the address or the last word has the offset. */
                      for (unsigned j = 0; j < 2; j++) {
                         const uint32_t *desc = dma.image + progs[s].dyn_start + 4 * j;
                         assert(desc[2] == dyn[j].size);
                         assert(!desc[2] ||
-                               ((desc[0] | ((uint64_t)desc[1] << 32)) == dyn[j].addr &&
-                                desc[3] == offsets[i][j]));
+                               (desc[0] | ((uint64_t)desc[1] << 32)) + desc[3] ==
+                                  dyn[j].addr + offsets[i][j]);
                      }
                   }
                   continue;
@@ -32211,16 +32344,9 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
                   else
                      p_vkCmdDispatchIndirect(cb, buf, 12800);
                }
-               unsigned bursts = DIV_ROUND_UP(cp->compute.usc_base_shareds, 64U) +
-                                 DIV_ROUND_UP(cp->compute.const_pool_count, 64U);
-               for (unsigned j = 0; j < progs[0].count; j++) {
-                  const pco_ubo_sh_span *sp = &progs[0].spans[j];
-                  const uint32_t size = ubos[sp->set][sp->binding].size;
-                  const uint32_t start = sp->ubo_dword_offset * 4;
-                  bursts += size > start && size < start + sp->dword_count * 4 ? 2 : 1;
-               }
+               const unsigned bursts = test_dispatch_bursts(cp, progs[0].count, ubos) +
+                                       DIV_ROUND_UP(cp->compute.const_pool_count, 64U);
                assert(bursts <= PVR_VOLCANIC_MAX_DOUTD_BURSTS);
-               const struct pvr_volcanic_upload_chunk *pds = &cmd->shared_pds_upload;
                const struct test_ubo_dma dma = test_decode_ubo_dma(
                   cmd, test_upload_map(pds, pds->bo->dev_addr.addr + pds->next_offset -
                                                bursts * 16),
@@ -32240,9 +32366,11 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
       }
       assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
+      p_vkDestroyPipeline(device, geom, NULL);
+      p_vkDestroyPipeline(device, tess, NULL);
       p_vkDestroyPipeline(device, gfx, NULL);
       p_vkDestroyPipeline(device, comp, NULL);
-      for (unsigned i = 0; i < 3; i++)
+      for (unsigned i = 0; i < ARRAY_SIZE(stages); i++)
          p_vkDestroyShaderModule(device, stages[i].module, NULL);
       p_vkDestroyDescriptorPool(device, dpool, NULL);
       p_vkDestroyPipelineLayout(device, layout, NULL);
