@@ -33,6 +33,7 @@ struct in_memory_desc {
    unsigned elem;
    pco_ref base_lo;
    pco_ref base_hi;
+   pco_ref size; /** Null if it isn't loaded with the address. */
    pco_ref buf_off; /** Null if the buffer offset is known to be zero. */
    nir_block *block; /** Block that loaded it. */
 };
@@ -1082,6 +1083,57 @@ static pco_instr *trans_load_in_memory_dwords(trans_ctx *tctx,
                  .mcu_cache_mode_ld = cache);
 }
 
+/* Address and size of a buffer. A descriptor can't change while the shader that
+ * uses it is running, so every access it dominates can share one load. The
+ * bounds check needs the size first, and is outside of the branches around
+ * loads. For draws, load both there.
+ */
+static struct in_memory_desc trans_in_memory_desc(trans_ctx *tctx,
+                                                  unsigned desc_set,
+                                                  unsigned binding,
+                                                  bool is_dynidx,
+                                                  unsigned elem,
+                                                  pco_ref dynidx_elem)
+{
+   if (!is_dynidx) {
+      util_dynarray_foreach (&tctx->in_memory_descs, struct in_memory_desc, prev) {
+         if (prev->desc_set == desc_set && prev->binding == binding &&
+             prev->elem == elem && nir_block_dominates(prev->block, tctx->nir_block))
+            return *prev;
+      }
+   }
+
+   const pco_binding_data *bdata =
+      &tctx->shader->data.common.desc_sets[desc_set].bindings[binding];
+   const bool has_offset = !bdata->buffer_offset_is_zero;
+   const bool has_size = !is_dynidx && tctx->stage != MESA_SHADER_COMPUTE;
+   const unsigned dwords = has_offset ? 4U : has_size ? 3U : 2U;
+   pco_ref words = pco_ref_new_ssa(tctx->func, 32, dwords);
+   trans_load_in_memory_dwords(tctx, desc_set, binding, is_dynidx, elem, dynidx_elem,
+                               0U, words, dwords, PCO_MCU_CACHE_MODE_LD_NORMAL);
+
+   struct in_memory_desc desc = {
+      .desc_set = desc_set,
+      .binding = binding,
+      .elem = elem,
+      .block = tctx->nir_block,
+      .base_lo = pco_ref_new_ssa32(tctx->func),
+      .base_hi = pco_ref_new_ssa32(tctx->func),
+      .size = has_size ? pco_ref_new_ssa32(tctx->func) : pco_ref_null(),
+      .buf_off = has_offset ? pco_ref_new_ssa32(tctx->func) : pco_ref_null(),
+   };
+   pco_comp(&tctx->b, desc.base_lo, words, pco_ref_val16(0));
+   pco_comp(&tctx->b, desc.base_hi, words, pco_ref_val16(1));
+   if (has_size)
+      pco_comp(&tctx->b, desc.size, words, pco_ref_val16(2));
+   if (has_offset)
+      pco_comp(&tctx->b, desc.buf_off, words, pco_ref_val16(3));
+
+   if (!is_dynidx)
+      util_dynarray_append(&tctx->in_memory_descs, desc);
+   return desc;
+}
+
 static void trans_in_memory_buffer_addr(trans_ctx *tctx,
                                         unsigned desc_set,
                                         unsigned binding,
@@ -1091,61 +1143,8 @@ static void trans_in_memory_buffer_addr(trans_ctx *tctx,
                                         pco_ref offset_src,
                                         pco_ref addr_comps[2])
 {
-   const pco_common_data *common = &tctx->shader->data.common;
-   const pco_binding_data *bdata = &common->desc_sets[desc_set].bindings[binding];
-
-   /* A descriptor can't change while the shader that uses it is running, so
-    * every access it dominates can share one load.
-    */
-   struct in_memory_desc desc = {
-      .desc_set = desc_set,
-      .binding = binding,
-      .elem = const_elem,
-      .block = tctx->nir_block,
-   };
-   bool found = false;
-   if (!is_dynidx) {
-      util_dynarray_foreach (&tctx->in_memory_descs,
-                             struct in_memory_desc,
-                             prev) {
-         if (prev->desc_set == desc_set && prev->binding == binding &&
-             prev->elem == const_elem &&
-             nir_block_dominates(prev->block, tctx->nir_block)) {
-            desc = *prev;
-            found = true;
-            break;
-         }
-      }
-   }
-
-   if (!found) {
-      unsigned dwords = bdata->buffer_offset_is_zero ? 2U : 4U;
-      pco_ref desc_words = pco_ref_new_ssa(tctx->func, 32, dwords);
-      trans_load_in_memory_dwords(tctx,
-                                  desc_set,
-                                  binding,
-                                  is_dynidx,
-                                  const_elem,
-                                  dynidx_elem,
-                                  0U,
-                                  desc_words,
-                                  dwords,
-                                  PCO_MCU_CACHE_MODE_LD_NORMAL);
-
-      desc.base_lo = pco_ref_new_ssa32(tctx->func);
-      desc.base_hi = pco_ref_new_ssa32(tctx->func);
-      pco_comp(&tctx->b, desc.base_lo, desc_words, pco_ref_val16(0));
-      pco_comp(&tctx->b, desc.base_hi, desc_words, pco_ref_val16(1));
-
-      desc.buf_off = pco_ref_null();
-      if (!bdata->buffer_offset_is_zero) {
-         desc.buf_off = pco_ref_new_ssa32(tctx->func);
-         pco_comp(&tctx->b, desc.buf_off, desc_words, pco_ref_val16(3));
-      }
-
-      if (!is_dynidx)
-         util_dynarray_append(&tctx->in_memory_descs, desc);
-   }
+   const struct in_memory_desc desc =
+      trans_in_memory_desc(tctx, desc_set, binding, is_dynidx, const_elem, dynidx_elem);
 
    pco_ref_new_ssa_addr_comps(tctx->func, addr_comps);
    pco_add64_32(&tctx->b,
@@ -2230,6 +2229,10 @@ static pco_instr *trans_get_buffer_size(trans_ctx *tctx,
    pco_unpack_desc(packed_desc, &set, &binding);
    if (is_in_memory_binding(common, set, binding, false)) {
       assert(!common->desc_sets[set].bindings[binding].is_inline_ubo);
+      if (!is_dynidx && tctx->stage != MESA_SHADER_COMPUTE)
+         return pco_mov(&tctx->b, dest,
+                        trans_in_memory_desc(tctx, set, binding, false, elem,
+                                             dynidx_elem).size);
       return trans_load_in_memory_dwords(tctx,
                                          set,
                                          binding,

@@ -12275,6 +12275,89 @@ static void test_volcanic_block_loads(pco_ctx *ctx)
    }
 }
 
+/* A storage buffer whose descriptor is in memory. Its address comes with the
+ * size for the bounds check, and is only loaded once. Volatile loads stay as
+ * they are.
+ */
+static void test_volcanic_ssbo_block_loads(pco_ctx *ctx, bool is_volatile)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, pco_ctx_nir_options(ctx), "ssbo_block_loads");
+   b.shader->info.internal = false;
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "pos");
+   out->data.location = VARYING_SLOT_POS;
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 2, 32, nir_imm_int(&b, 0), .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   nir_def *desc = nir_load_vulkan_descriptor(
+      &b, 3, 32, idx, .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   nir_deref_instr *array = nir_build_deref_cast_with_alignment(
+      &b, desc, nir_var_mem_ssbo, glsl_array_type(glsl_uint_type(), 0, 4), 4, 4, 0);
+   nir_def *first = nir_imul_imm(&b, nir_load_vertex_id(&b), 12);
+   nir_def *comps[4];
+   for (unsigned c = 0; c < 4; c++) {
+      nir_def *v[2];
+      for (unsigned i = 0; i < 2; i++) {
+         nir_deref_instr *elem =
+            nir_build_deref_array(&b, array, nir_iadd_imm(&b, first, 4 * i + c));
+         v[i] = nir_load_deref_with_access(&b, elem, is_volatile ? ACCESS_VOLATILE :
+                                           ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      }
+      comps[c] = nir_fadd(&b, v[0], v[1]);
+   }
+   nir_store_var(&b, out, nir_vec(&b, comps, 4), 0xf);
+
+   pco_binding_data binding = {
+      .range = { .count = 4, .stride = 4 }, .offset = 192, .stride = 16,
+      .buffer_offset_is_zero = true,
+   };
+   pco_data data = { .common.robust_buffer_access = true };
+   data.common.desc_sets[0] = (pco_descriptor_set_data){
+      .binding_count = 1, .bindings = &binding, .used = true, .in_memory = true,
+      .range = { .count = 2 },
+   };
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   pco_postprocess_nir(ctx, b.shader, &data);
+   data.vs.varyings[VARYING_SLOT_POS].count = 4;
+   data.vs.vtxouts = 4;
+   data.common.sys_vals[SYSTEM_VALUE_VERTEX_ID] = (pco_range){ .count = 1 };
+   data.common.vtxins = 1;
+   data.common.shareds = 2;
+   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   assert(shader);
+   pco_process_ir(ctx, shader);
+   pco_encode_ir(ctx, shader);
+   assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+
+   const uint32_t *words = pco_shader_binary_data(shader);
+   const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+   unsigned descs = 0, blocks = 0, dwords = 0;
+   for (unsigned pos = 0, len; pos < count; pos += len) {
+      struct pco_volcanic_dma dma;
+      len = pco_volcanic_packet_len(words + pos, count - pos);
+      assert(len);
+      if (!pco_volcanic_decode_dma(words + pos, len, &dma, NULL))
+         continue;
+      if (dma.addr_base.bank == PCO_VOLCANIC_BANK_SH) {
+         assert(dma.burst_bytes.index == 12 && !blocks && !dwords);
+         descs++;
+         continue;
+      }
+      /* The offset is part of the 64-bit address. */
+      assert(dma.addr_base.bank == PCO_VOLCANIC_BANK_TEMP && !(dma.addr_base.index & 1));
+      assert(dma.addr_off.bank == PCO_VOLCANIC_BANK_NONE);
+      if (dma.burst_bytes.index == 4)
+         dwords++;
+      else if (dma.burst_bytes.index == 16)
+         blocks++;
+   }
+   assert(descs == 1);
+   assert(blocks == (is_volatile ? 0 : 2));
+   assert(dwords == 8);
+   ralloc_free(b.shader);
+}
+
 static void test_volcanic_graphics_codegen_perf(pco_ctx *ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -17830,6 +17913,8 @@ int main(void)
    test_volcanic_isp_feedback_and_large_shareds(volcanic_ctx);
    test_volcanic_fragment_ubo_loop(volcanic_ctx);
    test_volcanic_block_loads(volcanic_ctx);
+   test_volcanic_ssbo_block_loads(volcanic_ctx, false);
+   test_volcanic_ssbo_block_loads(volcanic_ctx, true);
    test_volcanic_graphics_codegen_perf(volcanic_ctx);
    test_volcanic_async_smp_pipelining(volcanic_ctx);
    test_volcanic_async_uvsw_write_wait(volcanic_ctx);

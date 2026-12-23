@@ -2218,6 +2218,33 @@ static bool clamp_volcanic_vector_offset(nir_builder *b,
    return true;
 }
 
+static const pco_binding_data *volcanic_load_binding(const nir_intrinsic_instr *intr,
+                                                     const pco_common_data *common,
+                                                     bool *in_memory)
+{
+   nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
+   if (!nir_scalar_is_intrinsic(scalar))
+      return NULL;
+   nir_intrinsic_instr *desc = nir_scalar_as_intrinsic(scalar);
+   if (desc->intrinsic != nir_intrinsic_load_vulkan_descriptor ||
+       !nir_def_is_intrinsic(desc->src[0].ssa))
+      return NULL;
+   nir_intrinsic_instr *idx = nir_def_as_intrinsic(desc->src[0].ssa);
+   if (idx->intrinsic != nir_intrinsic_vulkan_resource_index ||
+       !nir_src_is_const(idx->src[0]) || nir_src_as_uint(idx->src[0]) != 0)
+      return NULL;
+
+   const unsigned set = nir_intrinsic_desc_set(idx);
+   const unsigned binding = nir_intrinsic_binding(idx);
+   if (set >= ARRAY_SIZE(common->desc_sets))
+      return NULL;
+   const pco_descriptor_set_data *ds = &common->desc_sets[set];
+   if (!ds->bindings || binding >= ds->binding_count)
+      return NULL;
+   *in_memory = ds->in_memory && ds->bindings[binding].offset != ~0U;
+   return &ds->bindings[binding];
+}
+
 static bool volcanic_bounded_ubo(const nir_intrinsic_instr *intr,
                                  const pco_common_data *common)
 {
@@ -2225,25 +2252,22 @@ static bool volcanic_bounded_ubo(const nir_intrinsic_instr *intr,
        intr->def.num_components != 1 || nir_intrinsic_align(intr) < 4)
       return false;
 
-   nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
-   if (!nir_scalar_is_intrinsic(scalar))
-      return false;
-   nir_intrinsic_instr *desc = nir_scalar_as_intrinsic(scalar);
-   if (desc->intrinsic != nir_intrinsic_load_vulkan_descriptor ||
-       !nir_def_is_intrinsic(desc->src[0].ssa))
-      return false;
-   nir_intrinsic_instr *idx = nir_def_as_intrinsic(desc->src[0].ssa);
-   if (idx->intrinsic != nir_intrinsic_vulkan_resource_index ||
-       !nir_src_is_const(idx->src[0]) || nir_src_as_uint(idx->src[0]) != 0)
+   bool in_memory;
+   const pco_binding_data *binding = volcanic_load_binding(intr, common, &in_memory);
+   return binding && binding->ubo_sh_eligible;
+}
+
+/* A read-only dword of a storage buffer whose descriptor is in memory. */
+static bool volcanic_block_ssbo(nir_intrinsic_instr *intr,
+                                const pco_common_data *common)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ssbo || intr->def.bit_size != 32 ||
+       intr->def.num_components != 1 || nir_intrinsic_align(intr) < 4 ||
+       nir_intrinsic_offset_shift(intr) != 0 || !nir_intrinsic_can_reorder(intr))
       return false;
 
-   const unsigned set = nir_intrinsic_desc_set(idx);
-   const unsigned binding = nir_intrinsic_binding(idx);
-   if (set >= ARRAY_SIZE(common->desc_sets))
-      return false;
-   const pco_descriptor_set_data *ds = &common->desc_sets[set];
-   return ds->bindings && binding < ds->binding_count &&
-          ds->bindings[binding].ubo_sh_eligible;
+   bool in_memory;
+   return volcanic_load_binding(intr, common, &in_memory) && in_memory;
 }
 
 /* offset = (base << shift) + a constant, or only a constant. */
@@ -2323,7 +2347,7 @@ static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *c
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (!volcanic_bounded_ubo(intr, common))
+            if (!volcanic_bounded_ubo(intr, common) && !volcanic_block_ssbo(intr, common))
                continue;
 
             struct volcanic_dword_load load = { .intr = intr };
@@ -2358,7 +2382,9 @@ static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *c
                nir_def *base = nir_mov_scalar(&b, ref.block.base);
                offset = nir_iadd(&b, nir_ishl_imm(&b, base, ref.block.shift), offset);
             }
-            nir_def *size = nir_get_ubo_size(&b, 32, ref.intr->src[0].ssa);
+            nir_def *size = ref.intr->intrinsic == nir_intrinsic_load_ubo
+                               ? nir_get_ubo_size(&b, 32, ref.intr->src[0].ssa)
+                               : nir_get_ssbo_size(&b, 32, ref.intr->src[0].ssa);
             nir_def *vec = nir_load_ssbo_block_pco(
                &b, util_last_bit(mask) - start, ref.intr->src[0].ssa, offset,
                nir_iand_imm(&b, size, -4), nir_iand_imm(&b, size, -16),
