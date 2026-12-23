@@ -31,6 +31,7 @@
 #include "hwdef/volcanic_hw_defs.h"
 #include "pvr_csb.h"
 #include "pvr_physical_device.h"
+#include "pvr_volcanic_cdm_coalesce_group_barrier_spv.h"
 #include "pvr_volcanic_cdm_coalesce_sampled_image_spv.h"
 #include "pvr_volcanic_cdm_coalesce_spv.h"
 #include "pvr_volcanic_cdm_coalesce_storage_image_spv.h"
@@ -126,6 +127,8 @@ enum source {
    SOURCE_TEXEL_BUFFER,
    SOURCE_SAMPLED_IMAGE,
    SOURCE_STORAGE_IMAGE,
+   /* Nothing, but its workgroups need two tasks and have a barrier. */
+   SOURCE_NONE_GROUP_BARRIER,
    NUM_SOURCES,
 };
 
@@ -801,6 +804,38 @@ static VkImage create_image(VkImageType type, VkExtent3D extent,
    return image;
 }
 
+static uint32_t dispatch_common_size(enum source source)
+{
+   const struct pvr_volcanic_cmd_buffer *rec = begin();
+   dispatch_source(source);
+   assert(vk.EndCommandBuffer(cmd) == VK_SUCCESS);
+
+   const struct pvr_csb *csb = &first_sub_cmd(rec)->control_stream;
+   const uint32_t *words =
+      list_first_entry(&csb->pvr_bo_list, struct pvr_bo, link)->bo->map;
+   assert(classify_block(&words[0]) == BLOCK_LOAD);
+   assert(classify_block(&words[8]) == BLOCK_DISPATCH);
+   return pvr_csb_unpack(&words[14], CDMCTRL_KERNEL8).usc_common_size;
+}
+
+/* If workgroups have a barrier and several tasks, their number has to be
+ * limited, as they can deadlock otherwise.
+ */
+static void test_group_barrier(void)
+{
+   VK_FROM_HANDLE(pvr_volcanic_pipeline, pipeline,
+                  programs[SOURCE_NONE_GROUP_BARRIER].pipeline);
+   assert(pipeline->compute.uses_barriers);
+
+   const uint32_t size = dispatch_common_size(SOURCE_NONE_GROUP_BARRIER);
+   printf("barrier in a workgroup of two tasks: %u common store units\n", size);
+   assert(size > 1);
+   assert(size == pvr_volcanic_compute_barrier_common_size(
+                     256, 128, pipeline->compute.usc_temps,
+                     pipeline->compute.usc_vtxins));
+   assert(dispatch_common_size(SOURCE_NONE) == 1);
+}
+
 static void create_program(enum source source, VkDescriptorPool set_pool,
                            const uint32_t *spv, size_t spv_size,
                            VkBufferView buffer_view, VkImageView image_view)
@@ -810,7 +845,8 @@ static void create_program(enum source source, VkDescriptorPool set_pool,
       [SOURCE_SAMPLED_IMAGE] = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
       [SOURCE_STORAGE_IMAGE] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
    };
-   const uint32_t count = source == SOURCE_NONE ? 1 : 2;
+   const uint32_t count =
+      source == SOURCE_NONE || source == SOURCE_NONE_GROUP_BARRIER ? 1 : 2;
 
    assert(vk.CreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -1027,6 +1063,8 @@ int main(void)
    CREATE_PROGRAM(SOURCE_TEXEL_BUFFER, pvr_volcanic_cdm_coalesce_texel_buffer_spv);
    CREATE_PROGRAM(SOURCE_SAMPLED_IMAGE, pvr_volcanic_cdm_coalesce_sampled_image_spv);
    CREATE_PROGRAM(SOURCE_STORAGE_IMAGE, pvr_volcanic_cdm_coalesce_storage_image_spv);
+   CREATE_PROGRAM(SOURCE_NONE_GROUP_BARRIER,
+                  pvr_volcanic_cdm_coalesce_group_barrier_spv);
 #undef CREATE_PROGRAM
 
    struct pvr_device *dev = pvr_device_from_handle(device);
@@ -1040,6 +1078,7 @@ int main(void)
    test_dispatch_chains();
    test_other_consumers();
    test_texels_and_copies();
+   test_group_barrier();
 
    dev->ws->ops = real_ops;
    for (unsigned i = 0; i < NUM_SOURCES; i++) {
