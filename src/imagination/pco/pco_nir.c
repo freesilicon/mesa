@@ -4200,6 +4200,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    pco_nir_opt(ctx, nir, data, true);
 
+   if (is_volcanic)
+      NIR_PASS(_, nir, pco_nir_share_image_desc_loads);
+
    NIR_PASS(_, nir, nir_opt_vectorize_io, nir_var_shader_in, false);
 
    /* Special case for frag coords:

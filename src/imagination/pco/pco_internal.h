@@ -1862,6 +1862,7 @@ bool pco_index(pco_shader *shader, bool skip_ssa);
 bool pco_opt_comp_only_vecs(pco_shader *shader);
 bool pco_nir_compute_instance_check(nir_shader *shader);
 bool pco_nir_reduce_loop_pressure(nir_shader *nir, pco_data *data);
+bool pco_nir_share_image_desc_loads(nir_shader *shader);
 bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer);
 bool pco_nir_link_multiview(nir_shader *producer,
                             nir_shader *consumer,
