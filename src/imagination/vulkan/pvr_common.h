@@ -45,6 +45,7 @@
 #include "pvr_types.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/simple_mtx.h"
 #include "util/vma.h"
 #include "vk_descriptor_set_layout.h"
 #include "vk_object.h"
@@ -241,6 +242,10 @@ static_assert(
 struct pvr_event {
    struct vk_object_base base;
 
+   /* Protects the fields below. A queue submission replaces and destroys the
+    * sync, while the application may look at the event from another thread.
+    */
+   simple_mtx_t mtx;
    enum pvr_event_state state;
    struct vk_sync *sync;
 };

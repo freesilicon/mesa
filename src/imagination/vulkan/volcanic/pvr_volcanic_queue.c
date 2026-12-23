@@ -2688,12 +2688,12 @@ static VkResult pvr_volcanic_process_event_sub_cmd(
          return result;
       }
 
-      if (event->sync)
-         vk_sync_destroy(&device->vk, event->sync);
-      event->sync = signal_sync;
-      event->state = (sub_cmd->event_type == PVR_EVENT_TYPE_SET)
-                        ? PVR_EVENT_STATE_SET_BY_DEVICE
-                        : PVR_EVENT_STATE_RESET_BY_DEVICE;
+      pvr_event_set_sync(device,
+                         event,
+                         signal_sync,
+                         sub_cmd->event_type == PVR_EVENT_TYPE_SET
+                            ? PVR_EVENT_STATE_SET_BY_DEVICE
+                            : PVR_EVENT_STATE_RESET_BY_DEVICE);
       return VK_SUCCESS;
    }
 
@@ -2703,6 +2703,9 @@ static VkResult pvr_volcanic_process_event_sub_cmd(
       if (!waits)
          return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+      /* No need to lock the events: Only submissions to this queue replace
+       * their syncs, as events don't work across queues.
+       */
       uint32_t wait_count = 0U;
       for (uint32_t i = 0U; i < sub_cmd->wait_event_count; i++) {
          struct pvr_event *event = sub_cmd->wait_events[i];

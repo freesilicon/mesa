@@ -610,11 +610,7 @@ pvr_process_event_cmd_set_or_reset(struct pvr_device *device,
       return result;
    }
 
-   if (sub_cmd->event->sync)
-      vk_sync_destroy(&device->vk, sub_cmd->event->sync);
-
-   sub_cmd->event->sync = signal_sync;
-   sub_cmd->event->state = new_event_state;
+   pvr_event_set_sync(device, sub_cmd->event, signal_sync, new_event_state);
 
    return VK_SUCCESS;
 }
