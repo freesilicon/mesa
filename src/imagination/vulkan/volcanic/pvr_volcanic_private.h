@@ -1664,13 +1664,17 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_push_set push_set_compute;
    struct util_dynarray push_set_snapshots;
 
-   /* Cached per-command-buffer GPU scratch BO for shaders with common.scratch > 0. */
+   /* Cached per-command-buffer GPU scratch BO for shaders with common.scratch > 0.
+    * All shaders which use it get the same number of bytes per instance.
+    */
    struct pvr_bo *scratch_bo;
-   size_t scratch_bo_size;
+   unsigned scratch_bo_stride;
 
-   /* Cached per-command-buffer GPU spill BO for shaders with spilled_temps > 0. */
+   /* Cached per-command-buffer GPU spill BO for shaders with spilled_temps > 0.
+    * All shaders which use it get the same number of bytes per instance.
+    */
    struct pvr_bo *spill_bo;
-   size_t spill_bo_size;
+   unsigned spill_bo_stride;
 
    /* Cached per-command-buffer per-slot BOs for FS/VS subgroup cross-lane scratch. */
    struct pvr_bo *fs_sg_shmem_bo;
