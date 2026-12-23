@@ -1415,6 +1415,7 @@ struct pvr_volcanic_stage_sh_cache {
 };
 
 struct pvr_volcanic_dyn_sh_patch {
+   struct pvr_buffer_descriptor desc; /* Without the dynamic offset. */
    uint32_t dst_dw;
    uint8_t set_idx;
    uint8_t dyn_idx;
