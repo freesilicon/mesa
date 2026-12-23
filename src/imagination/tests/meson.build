@@ -535,6 +535,7 @@ if with_imagination_vk and with_tools.contains('drm-shim')
       '-DSOURCE=layout(r32ui) readonly uimage2D',
       '-DFETCH=imageLoad(src, ivec2(gl_LocalInvocationID.x)).x',
     ],
+    'pvr_volcanic_cdm_coalesce_group_barrier_spv' : ['-DGROUP_BARRIER'],
   }
     pvr_volcanic_cdm_coalesce_spv += custom_target(
       name + '.h',

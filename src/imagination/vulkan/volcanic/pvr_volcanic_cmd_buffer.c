@@ -4883,11 +4883,21 @@ static void pvr_volcanic_emit_dispatch(
       (pipeline && local_mem_bytes > 0U)
          ? ALIGN_POT(pipeline->compute.usc_coeffs * 4U, 16U)
          : 0U;
-   const uint32_t usc_common_size = pvr_volcanic_compute_usc_common_size(
+   uint32_t usc_common_size = pvr_volcanic_compute_usc_common_size(
       local_mem_offset + local_mem_bytes,
       pipeline && (pipeline->compute.has_workgroup_id ||
                    pipeline->compute.uses_barriers ||
                    pipeline->compute.usc_coeffs > 0U));
+   /* CSF4 hasn't been measured. */
+   if (cdm_csf >= 5U && pipeline && pipeline->compute.uses_barriers) {
+      usc_common_size =
+         MAX2(usc_common_size,
+              pvr_volcanic_compute_barrier_common_size(
+                 wg_invocations,
+                 max_instances,
+                 pipeline->compute.usc_temps,
+                 unified_dwords));
+   }
    struct pvr_volcanic_cdm_kernel_info kinfo = {
       .use_ext_block_type = false,
       .indirect_addr = indirect_addr,
