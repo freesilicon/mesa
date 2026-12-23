@@ -4022,7 +4022,7 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != pco_ubo_sh_load_op(&data->common) ||
+            if (!pco_is_ubo_sh_load(&data->common, intr->intrinsic) ||
                 !nir_src_is_const(intr->src[0]) ||
                 !nir_src_is_const(intr->src[1]) ||
                 intr->def.bit_size != 32U ||

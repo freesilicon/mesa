@@ -1084,6 +1084,18 @@ static pco_ref emit_split_ld_chunk(pco_builder *b,
       break;
    }
 
+   case PCO_OP_LD_BLOCK: {
+      pco_ref addr = ld->src[2];
+      if (!pco_ref_is_reg(addr) || pco_ref_get_reg_class(addr) != PCO_REG_CLASS_SHARED)
+         addr = ra_offset_addr64_ref(b, func, addr, byte_off, exec_cnd);
+      pco_ref off = ra_offset_byte_ref(b, func, ld->src[3], byte_off, exec_cnd);
+      pco_ld_block(b, dest, ld->src[0], pco_ref_imm8(chunk_dwords),
+                   addr, off, ld->src[4], ld->src[5],
+                   .olchk = olchk, .exec_cnd = exec_cnd, .end = end,
+                   .atom = atom, .mcu_cache_mode_ld = cache_mode);
+      break;
+   }
+
    default:
       UNREACHABLE("");
    }
@@ -1335,7 +1347,7 @@ static bool split_wide_vec_loads(pco_func *func, pco_ra_ctx *ctx)
 
    pco_foreach_instr_in_func (instr, func) {
       if (instr->op != PCO_OP_LD_BUFFER && instr->op != PCO_OP_LD &&
-          instr->op != PCO_OP_LD_BOUNDED)
+          instr->op != PCO_OP_LD_BOUNDED && instr->op != PCO_OP_LD_BLOCK)
          continue;
 
       if (!pco_ref_is_ssa(instr->dest[0]) ||
@@ -1408,7 +1420,7 @@ static bool split_wide_vec_loads(pco_func *func, pco_ra_ctx *ctx)
          ld->src[3] = ra_snapshot_temp_scalar(&b, func, ld->src[3], exec_cnd);
       } else {
          ld->src[2] = ra_snapshot_temp_addr64(&b, func, ld->src[2], exec_cnd);
-         if (ld->op == PCO_OP_LD_BOUNDED) {
+         if (ld->op == PCO_OP_LD_BOUNDED || ld->op == PCO_OP_LD_BLOCK) {
             ld->src[3] = ra_snapshot_temp_scalar(&b, func, ld->src[3], exec_cnd);
             ld->src[4] = ra_snapshot_temp_scalar(&b, func, ld->src[4], exec_cnd);
          }
