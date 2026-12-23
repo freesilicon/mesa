@@ -34681,12 +34681,16 @@ static void test_check_dynamic_draw(struct pvr_volcanic_cmd_buffer *cmd,
    }
 }
 
-/* Each load has to be predicated by its own bounds check, without a branch. */
-static void test_check_bounded_loads(const uint8_t *code, unsigned size, unsigned expected)
+/* Each load has to be predicated by its own bounds check, without a branch.
+ * Lanes which are out of bounds read zero. A load which replaces its offset
+ * must not zero the offset in the other lanes, and doesn't need a copy of it.
+ */
+static unsigned test_check_bounded_loads(const uint8_t *code, unsigned size, unsigned expected)
 {
    const uint32_t *words = (const uint32_t *)code;
    const unsigned count = size / sizeof(*words);
-   unsigned loads = 0, checks = 0;
+   unsigned loads = 0, checks = 0, in_place = 0;
+   struct pco_volcanic_fop zero = { .dst0 = { .bank = PCO_VOLCANIC_BANK_NONE } };
    for (unsigned pos = 0, len; pos < count; pos += len) {
       len = pco_volcanic_packet_len(words + pos, count - pos);
       assert(len && len <= count - pos);
@@ -34700,6 +34704,8 @@ static void test_check_bounded_loads(const uint8_t *code, unsigned size, unsigne
       } else if (fam == PCO_VOLCANIC_FAM_INT) {
          assert(pco_volcanic_decode_int(words + pos, len, &cmp, NULL));
          checks += cmp.dst0.bank == PCO_VOLCANIC_BANK_NONE;
+      } else if (fam == PCO_VOLCANIC_FAM_FOP) {
+         assert(pco_volcanic_decode_fop(words + pos, len, &zero, NULL));
       } else if (fam == PCO_VOLCANIC_FAM_DMA) {
          assert(pco_volcanic_decode_dma(words + pos, len, &dma, NULL));
          if (dma.op != PCO_VOLCANIC_DMA_LD)
@@ -34710,9 +34716,17 @@ static void test_check_bounded_loads(const uint8_t *code, unsigned size, unsigne
          assert(dma.addr_base.bank == PCO_VOLCANIC_BANK_SH);
          loads++;
          assert(checks == loads);
+         assert(zero.op == PCO_VOLCANIC_FOP_FMOV && zero.src2.bank == PCO_VOLCANIC_BANK_SC &&
+                zero.src2.index == 0);
+         assert(zero.dst0.bank == dma.dst.bank && zero.dst0.index == dma.dst.index);
+         const bool same = dma.addr_off.bank == dma.dst.bank &&
+                           dma.addr_off.index == dma.dst.index;
+         assert(zero.cc == (same ? PCO_VOLCANIC_CC_NOT_P0 : PCO_VOLCANIC_CC_EXEC_MASK));
+         in_place += same;
       }
    }
    assert(loads == expected);
+   return in_place;
 }
 
 /* Draws add dynamic offsets to the address, and shaders don't. "game" is how
@@ -34963,18 +34977,20 @@ static void check_dynamic_offset_in_address(const char *bvnc, bool game)
    /* A dynamic buffer has cheap bounds checks in any set, also where the offset
     * isn't constant. Constants are only preloaded from small sets.
     */
+   unsigned in_place = 0;
    for (unsigned l = 0; l < LAYOUTS; l++) {
       const struct pvr_volcanic_pipeline *pipe = pvr_volcanic_pipeline_from_handle(bounds[l]);
       const unsigned preloaded = l == LARGE ? 0 : 1;
       assert(pipe->graphics.vs_ubo_sh.count == preloaded);
       assert(pipe->graphics.fs_ubo_sh.count == preloaded);
       if (game) {
-         test_check_bounded_loads(pipe->graphics.vs_binary_copy, pipe->graphics.vs_binary_size,
-                                  3 - preloaded);
-         test_check_bounded_loads(pipe->graphics.fs_binary_copy, pipe->graphics.fs_binary_size,
-                                  3 - preloaded);
+         in_place += test_check_bounded_loads(pipe->graphics.vs_binary_copy,
+                                              pipe->graphics.vs_binary_size, 3 - preloaded);
+         in_place += test_check_bounded_loads(pipe->graphics.fs_binary_copy,
+                                              pipe->graphics.fs_binary_size, 3 - preloaded);
       }
    }
+   assert(!game || in_place);
 
    for (unsigned l = SMALL; l < LAYOUTS; l += LARGE - SMALL) {
       /* The last set has null descriptors, or another real buffer. */
