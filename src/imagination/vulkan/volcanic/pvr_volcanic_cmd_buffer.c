@@ -12225,6 +12225,23 @@ static void pvr_volcanic_emit_dce_draw_common(
          objtype != VOLCANIC_TA_OBJTYPE_TRIANGLE ||
          (depth_write_disable && depth_cmp_mode == VOLCANIC_TA_CMPMODE_ALWAYS);
 
+      /* Backstop for pipelines whose sample count was not known (or did not
+       * match the render pass) at creation: never emit a pixel shader table
+       * entry whose per-sample coefficient blocks overflow the per-pixel
+       * common-store pool.
+       */
+      if (pipe && (pipe->graphics.fs_sample_rate ||
+                   pipe->graphics.sample_shading_enable) &&
+          !pvr_volcanic_fs_coeff_common_fits(fs_usc_coeffs, true, sub_cmd->samples)) {
+         cmd_buffer->status = vk_errorf(device,
+                                        VK_ERROR_FEATURE_NOT_PRESENT,
+                                        "sample-rate fragment coefficients exceed the "
+                                        "per-pixel common-store allocation "
+                                        "(coeffs=%u dwords samples=%u)",
+                                        fs_usc_coeffs, sub_cmd->samples);
+         return;
+      }
+
       uint64_t ps_entry[2] = { 0 };
       pvr_volcanic_pack_pixel_shader_table_entry_ex(
          fs_pds_blob_off,
