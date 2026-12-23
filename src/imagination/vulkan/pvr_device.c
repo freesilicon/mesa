@@ -440,7 +440,7 @@ VkResult pvr_AllocateMemory(VkDevice _device,
          ws_flags |= PVR_WINSYS_BO_FLAG_GPU_UNCACHED;
 
       while (!pvr_device_charge_memory(device, aligned_alloc_size, false)) {
-         if (!device->ws->is_volcanic || !pvr_volcanic_shmem_pool_trim(device)) {
+         if (!device->ws->is_volcanic || !pvr_volcanic_scratch_trim(device)) {
             result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
             goto err_vk_device_memory_destroy;
          }

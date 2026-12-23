@@ -1033,7 +1033,7 @@ static VkResult pvr_volcanic_shmem_pool_retire(struct pvr_device *device)
 }
 
 /* Frees the slots that aren't in use. Returns false if there were none. */
-bool pvr_volcanic_shmem_pool_trim(struct pvr_device *device)
+static bool pvr_volcanic_shmem_pool_trim(struct pvr_device *device)
 {
    struct list_head idle;
 
@@ -1057,9 +1057,53 @@ bool pvr_volcanic_shmem_pool_trim(struct pvr_device *device)
    return true;
 }
 
-/* Allocates memory that running shaders use for spilled registers, private or
- * shared memory.
+/* References are only added with the mutex held, so if the device has the only
+ * one, neither a command buffer nor a job uses the memory.
  */
+static bool
+pvr_volcanic_shared_scratch_trim_locked(struct pvr_device *device,
+                                        struct pvr_volcanic_shared_scratch *shared)
+{
+   simple_mtx_assert_locked(&device->volcanic.shared_scratch_mtx);
+
+   if (!shared->bo || p_atomic_read(&shared->bo->ref_count) != 1U)
+      return false;
+
+   pvr_bo_free(device, shared->bo);
+   *shared = (struct pvr_volcanic_shared_scratch){ 0 };
+   return true;
+}
+
+/* Frees memory of shaders that is only kept for later. Returns false if there
+ * was none.
+ */
+bool pvr_volcanic_scratch_trim(struct pvr_device *device)
+{
+   bool freed = pvr_volcanic_shmem_pool_trim(device);
+
+   simple_mtx_lock(&device->volcanic.shared_scratch_mtx);
+   freed |= pvr_volcanic_shared_scratch_trim_locked(
+      device, &device->volcanic.shared_spill);
+   freed |= pvr_volcanic_shared_scratch_trim_locked(
+      device, &device->volcanic.shared_private);
+   simple_mtx_unlock(&device->volcanic.shared_scratch_mtx);
+
+   return freed;
+}
+
+static VkResult pvr_volcanic_scratch_bo_try_alloc(struct pvr_device *device,
+                                                  uint64_t size,
+                                                  struct pvr_bo **bo_out)
+{
+   return pvr_bo_alloc(device,
+                       device->heaps.general_heap,
+                       size,
+                       4096U,
+                       PVR_BO_ALLOC_FLAG_SCRATCH,
+                       bo_out);
+}
+
+/* Allocates memory that running shaders use for private or shared memory. */
 VkResult pvr_volcanic_scratch_bo_alloc(struct pvr_device *device,
                                        uint64_t size,
                                        struct pvr_bo **bo_out)
@@ -1067,16 +1111,73 @@ VkResult pvr_volcanic_scratch_bo_alloc(struct pvr_device *device,
    VkResult result;
 
    do {
-      result = pvr_bo_alloc(device,
-                            device->heaps.general_heap,
-                            size,
-                            4096U,
-                            PVR_BO_ALLOC_FLAG_SCRATCH,
-                            bo_out);
+      result = pvr_volcanic_scratch_bo_try_alloc(device, size, bo_out);
    } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
-            pvr_volcanic_shmem_pool_trim(device));
+            pvr_volcanic_scratch_trim(device));
 
    return result;
+}
+
+static VkResult
+pvr_volcanic_shared_scratch_try_get(struct pvr_device *device,
+                                    struct pvr_volcanic_shared_scratch *shared,
+                                    uint32_t min_stride,
+                                    struct pvr_volcanic_shared_scratch *out)
+{
+   VkResult result = VK_SUCCESS;
+
+   /* Also held while allocating, for others to wait for the new buffer instead
+    * of allocating their own.
+    */
+   simple_mtx_lock(&device->volcanic.shared_scratch_mtx);
+
+   if (!shared->bo || shared->stride < min_stride) {
+      /* 6 USC clusters * 64 slots * 128 instances = 49152 simultaneous hardware
+       * instances; flat_inst_id is clamped to 0..65535.
+       */
+      const uint64_t size = (uint64_t)min_stride * 65536ULL;
+      struct pvr_bo *bo = NULL;
+
+      /* This one is too small for good. */
+      pvr_volcanic_shared_scratch_trim_locked(device, shared);
+
+      do {
+         result = pvr_volcanic_scratch_bo_try_alloc(device, size, &bo);
+      } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+               (pvr_volcanic_shmem_pool_trim(device) ||
+                pvr_volcanic_shared_scratch_trim_locked(
+                   device, &device->volcanic.shared_spill) ||
+                pvr_volcanic_shared_scratch_trim_locked(
+                   device, &device->volcanic.shared_private)));
+
+      if (result == VK_SUCCESS) {
+         pvr_bo_free(device, shared->bo);
+         shared->bo = bo;
+         shared->stride = min_stride;
+      }
+   }
+
+   if (result == VK_SUCCESS) {
+      p_atomic_inc(&shared->bo->ref_count);
+      *out = *shared;
+   }
+
+   simple_mtx_unlock(&device->volcanic.shared_scratch_mtx);
+
+   return result;
+}
+
+/* Returns whether new command buffers would get this buffer, too. */
+bool pvr_volcanic_shared_scratch_is_current(
+   struct pvr_device *device,
+   const struct pvr_volcanic_shared_scratch *shared,
+   const struct pvr_bo *bo)
+{
+   simple_mtx_lock(&device->volcanic.shared_scratch_mtx);
+   const bool current = shared->bo == bo;
+   simple_mtx_unlock(&device->volcanic.shared_scratch_mtx);
+
+   return current;
 }
 
 static VkResult
@@ -1187,6 +1288,43 @@ static bool pvr_volcanic_shmem_pool_wait(struct pvr_device *device)
    const int ret = sync_wait(fd, 10000);
    close(fd);
    return ret == 0;
+}
+
+/**
+ * \brief Get memory for spilled registers or private memory.
+ *
+ * Shaders address it by the hardware slot they run in. Whatever runs at the same
+ * time is in different slots, whether it is from the same command buffer or not.
+ * Nothing in it outlives a task either. So all command buffers can use the same
+ * memory, as long as they agree on the number of bytes per instance.
+ *
+ * If a shader needs more than there is, allocate a new buffer. Command buffers
+ * that use the old one keep it alive.
+ *
+ * \param[in] device      Logical device pointer.
+ * \param[in,out] shared  shared_spill or shared_private of the device.
+ * \param[in] min_stride  Number of bytes each instance needs.
+ * \param[out] out        The buffer, with a reference for the caller, and the
+ *                        number of bytes per instance that shaders have to use.
+ */
+VkResult
+pvr_volcanic_shared_scratch_get(struct pvr_device *device,
+                                struct pvr_volcanic_shared_scratch *shared,
+                                uint32_t min_stride,
+                                struct pvr_volcanic_shared_scratch *out)
+{
+   VkResult result;
+
+   /* Jobs in flight may have what is missing, see
+    * pvr_volcanic_shmem_slot_acquire().
+    */
+   do {
+      result =
+         pvr_volcanic_shared_scratch_try_get(device, shared, min_stride, out);
+   } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+            pvr_volcanic_shmem_pool_wait(device));
+
+   return result;
 }
 
 static VkResult
@@ -5108,15 +5246,23 @@ pvr_volcanic_collect_cmd_bos(struct pvr_volcanic_bo_batch_builder *b,
       }
    }
 
-   /* Superseded instance BOs are on bo_list, but the most recent pair
-    * lives outside it. In particular the tessellator spills registers and
-    * the transient expansion command buffer is reset immediately after kick.
+   /* Superseded slot BOs are on bo_list and superseded instance BOs in
+    * outgrown_scratch_bos, but the most recent ones live outside them. In
+    * particular the tessellator spills registers and the transient expansion
+    * command buffer is reset immediately after kick.
     */
-   if (!pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->scratch_bo) ||
-       !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->spill_bo) ||
+   if (!pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->scratch.bo) ||
+       !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->spill.bo) ||
        !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->fs_sg_shmem_bo) ||
        !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->vs_sg_shmem_bo))
       return false;
+
+   util_dynarray_foreach (&cmd_buffer->outgrown_scratch_bos,
+                          struct pvr_bo *,
+                          entry) {
+      if (!pvr_volcanic_bo_batch_builder_add_bo(b, *entry))
+         return false;
+   }
 
    list_for_each_entry (struct pvr_bo, bo, &cmd_buffer->bo_list, link) {
       if (!pvr_volcanic_bo_batch_builder_add_bo(b, bo))

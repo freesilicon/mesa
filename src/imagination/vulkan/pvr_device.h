@@ -113,6 +113,11 @@ struct pvr_volcanic_deferred_mem_bo {
    bool host_mapped;
 };
 
+struct pvr_volcanic_shared_scratch {
+   struct pvr_bo *bo;
+   uint32_t stride; /* Bytes per hardware instance. */
+};
+
 struct pvr_device {
    struct vk_device vk;
    struct pvr_instance *instance;
@@ -156,6 +161,13 @@ struct pvr_device {
    unsigned compute_shmem_idle_count;
    bool compute_spill_debug_pending;
    struct {
+      /* Backs spilled registers and private memory of all command buffers, see
+       * pvr_volcanic_shared_scratch_get(). Protected by shared_scratch_mtx.
+       */
+      simple_mtx_t shared_scratch_mtx;
+      struct pvr_volcanic_shared_scratch shared_spill;
+      struct pvr_volcanic_shared_scratch shared_private;
+
       struct vk_device_dispatch_table command_dispatch;
       unsigned cdm_bisect;
       enum pvr_volcanic_cdm_fence_mode cdm_fence_mode;
@@ -490,7 +502,7 @@ void pvr_device_release_memory(struct pvr_device *device,
                                uint64_t size,
                                bool scratch);
 
-bool pvr_volcanic_shmem_pool_trim(struct pvr_device *device);
+bool pvr_volcanic_scratch_trim(struct pvr_device *device);
 
 static inline struct pvr_device *vk_to_pvr_device(struct vk_device *device)
 {
