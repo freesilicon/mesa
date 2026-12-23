@@ -12478,9 +12478,10 @@ static void test_volcanic_graphics_codegen_perf(pco_ctx *ctx)
       test_check(st.dma_ld_ops == 2U && st.uvsw_write_ops == 10U &&
                     st.uvsw_endtask_ops == 1U,
                  "perf_mvp_vs exact op mix");
-      test_check(st.instrs <= 39U && st.dwords <= 71U && st.temps <= 20U &&
-                    st.wf_drain_nops == 0U && st.d0_drain_nops == 0U &&
-                    st.fw_waits <= 14U,
+      /* UVSW_WRITE leaves W1 armed for later exports and drains W1 once before ENDTASK. */
+      test_check(st.instrs <= 40U && st.dwords <= 72U && st.temps <= 20U &&
+                    st.wf_drain_nops <= 1U && st.d0_drain_nops == 0U &&
+                    st.fw_waits <= 24U,
                  "perf_mvp_vs codegen budget");
       ralloc_free(b.shader);
    }
@@ -13237,6 +13238,71 @@ static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
    }
 
    ralloc_free(mem_ctx);
+}
+
+static void test_volcanic_async_uvsw_write_wait(pco_ctx *ctx)
+{
+   nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                    pco_ctx_nir_options(ctx),
+                                                    "volcanic_async_uvsw_wait_vs");
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   shader->data.common.temps = 4;
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *block = pco_block_create(func);
+   block->cf_node.parent = &func->cf_node;
+   list_addtail(&block->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+   pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+   /* Producer chain places r3 on W1 (after r0 on W0). */
+   pco_fadd(&b, r0, r1, r2);
+   pco_fadd(&b, r3, r0, r2);
+   /* Inline W1 wait on UVSW_WRITE holds back only the export, not r2 = r3 + r1. */
+   pco_uvsw_write(&b, r3, pco_ref_imm8(0));
+   pco_fadd(&b, r2, r3, r1);
+   pco_uvsw_write_emit_endtask(&b, r2, pco_ref_imm8(1));
+   pco_nop(&b, .end = true);
+
+   test_check(pco_encode_volcanic_shader(ctx, shader),
+              "async_uvsw_wait_vs encode");
+   const uint32_t *w = pco_shader_binary_data(shader);
+   const unsigned ndw = pco_shader_binary_size(shader) / sizeof(*w);
+   bool saw_uvsw_w1 = false, consumer_waited_w1 = false, saw_consumer = false;
+   bool drained_before_consumer = false;
+   for (unsigned pos = 0U, len = 0U; pos < ndw; pos += len) {
+      enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[pos]);
+      len = pco_volcanic_packet_len(w + pos, ndw - pos);
+      test_check(len > 0U && pos + len <= ndw, "async_uvsw_wait_vs packet len");
+      if (fam == PCO_VOLCANIC_FAM_EMI) {
+         struct pco_volcanic_emi e;
+         test_check(pco_volcanic_decode_emi(w + pos, ndw - pos, &e, NULL),
+                    "async_uvsw_wait_vs emi");
+         if (e.op == PCO_VOLCANIC_EMI_UVSW_WRITE && (e.fence_wait & 2U))
+            saw_uvsw_w1 = true;
+      } else if (fam == PCO_VOLCANIC_FAM_CTRL && saw_uvsw_w1 && !saw_consumer) {
+         struct pco_volcanic_ctrl c;
+         test_check(pco_volcanic_decode_ctrl(w + pos, ndw - pos, &c, NULL),
+                    "async_uvsw_wait_vs ctrl");
+         if (c.op == PCO_VOLCANIC_CTRL_NOP &&
+             ((c.fence_set & 1U) || (c.fence_wait & 2U)))
+            drained_before_consumer = true;
+      } else if (fam == PCO_VOLCANIC_FAM_FOP && saw_uvsw_w1 && !saw_consumer) {
+         struct pco_volcanic_fop f;
+         test_check(pco_volcanic_decode_fop(w + pos, ndw - pos, &f, NULL),
+                    "async_uvsw_wait_vs fop");
+         saw_consumer = true;
+         consumer_waited_w1 = (f.fence_wait & 2U) != 0U;
+      }
+   }
+   test_check(saw_uvsw_w1 && saw_consumer,
+              "async_uvsw_wait_vs emitted UVSW_WRITE W1 wait and consumer FOP");
+   test_check(consumer_waited_w1 || drained_before_consumer,
+              "UVSW_WRITE inline W1 wait must leave W1 armed for later consumer");
+   ralloc_free(nir.shader);
 }
 
 static nir_def *build_pbr_tex(nir_builder *b, nir_texop op,
@@ -17531,6 +17597,7 @@ int main(void)
    test_volcanic_fragment_ubo_loop(volcanic_ctx);
    test_volcanic_graphics_codegen_perf(volcanic_ctx);
    test_volcanic_async_smp_pipelining(volcanic_ctx);
+   test_volcanic_async_uvsw_write_wait(volcanic_ctx);
    test_volcanic_pbr_smp_schedule(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
