@@ -13712,6 +13712,77 @@ static void count_volcanic_smp_drains(pco_shader *shader,
       *drains_before_second_smp_out = drains_before_second;
 }
 
+/* An input that is only needed later must not take a register until then. */
+static void test_volcanic_fs_input_ranges(pco_ctx *ctx)
+{
+   enum { NUM_INPUTS = 4 };
+   void *mem_ctx = ralloc_context(NULL);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "volcanic_fs_inputs");
+   b.shader->info.internal = false;
+
+   nir_def *in[NUM_INPUTS];
+   for (unsigned i = 0; i < NUM_INPUTS; i++) {
+      nir_variable *var = nir_variable_create(b.shader, nir_var_shader_in,
+                                              glsl_vec4_type(), "in");
+      var->data.location = VARYING_SLOT_VAR0 + i;
+      var->data.interpolation = INTERP_MODE_SMOOTH;
+      in[i] = nir_load_var(&b, var);
+   }
+
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < NUM_INPUTS * 4; i++) {
+      acc = nir_fadd(&b, acc, nir_channel(&b, in[i / 4], i % 4));
+      for (unsigned j = 0; j < 10; j++)
+         acc = nir_fsin(&b, nir_fexp2(&b, acc));
+   }
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, nir_replicate(&b, acc, 4), 0xf);
+
+   const nir_lower_blend_channel replace = {
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_ZERO,
+   };
+   pco_data data = { 0 };
+   data.fs.z_replicate = ~0u;
+   data.fs.rasterization_samples = 1U;
+   data.fs.uses.no_isp_feedback = true;
+   data.fs.uses.w = true;
+   data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+   data.fs.blend_opts.scalar_blend_const = true;
+   data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   data.fs.blend_opts.rt[0].rgb = replace;
+   data.fs.blend_opts.rt[0].alpha = replace;
+   data.fs.blend_opts.rt[0].colormask = 0xfU;
+
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   pco_postprocess_nir(ctx, b.shader, &data);
+   data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .count = 1U };
+   data.fs.varyings[VARYING_SLOT_POS] = (pco_range){ .count = 3U };
+   for (unsigned i = 0; i < NUM_INPUTS; i++) {
+      data.fs.varyings[VARYING_SLOT_VAR0 + i] =
+         (pco_range){ .start = 3U + 12U * i, .count = 12U };
+   }
+   data.common.coeffs = 3U + 12U * NUM_INPUTS;
+
+   pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, mem_ctx);
+   test_check(shader != NULL, "fs_inputs trans_nir");
+   pco_process_ir(ctx, shader);
+   pco_encode_ir(ctx, shader);
+   test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+              "fs_inputs encode ok");
+   fprintf(stderr, "fs_inputs: temps=%u\n", shader->data.common.temps);
+   test_check(shader->data.common.temps <= 8, "fs_inputs doesn't keep inputs");
+
+   ralloc_free(b.shader);
+   ralloc_free(mem_ctx);
+}
+
 static void test_volcanic_pbr_smp_schedule(pco_ctx *ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -17931,6 +18002,7 @@ int main(void)
    test_volcanic_graphics_codegen_perf(volcanic_ctx);
    test_volcanic_async_smp_pipelining(volcanic_ctx);
    test_volcanic_async_uvsw_write_wait(volcanic_ctx);
+   test_volcanic_fs_input_ranges(volcanic_ctx);
    test_volcanic_pbr_smp_schedule(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);

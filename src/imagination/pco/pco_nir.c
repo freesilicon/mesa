@@ -7197,6 +7197,32 @@ sink_volcanic_phi_edge_f2f16(nir_shader *nir)
    return progress;
 }
 
+/* All components of a vector are live until the last use of any of them. Only
+ * split it if that is a while after the first use, as it takes more packets.
+ */
+static bool input_has_distant_uses(const nir_intrinsic_instr *intr,
+                                   UNUSED const void *data)
+{
+   const nir_block *block = NULL;
+   unsigned first = UINT_MAX;
+   unsigned last = 0;
+
+   nir_foreach_use_including_if (use, &intr->def) {
+      if (nir_src_is_if(use))
+         return true;
+
+      const nir_instr *user = nir_src_use_instr(use);
+      if (user->type == nir_instr_type_phi || (block && user->block != block))
+         return true;
+
+      block = user->block;
+      first = MIN2(first, user->index);
+      last = MAX2(last, user->index);
+   }
+
+   return last > first + 32;
+}
+
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_POSTPROCESS);
@@ -7209,6 +7235,23 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    nir_move_options move_options = nir_move_const_undef | nir_move_copies |
                                    nir_move_comparisons | nir_move_alu;
+
+   if (ctx->dev_info && ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       nir->info.stage == MESA_SHADER_FRAGMENT && !internal) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      nir_metadata_require(impl, nir_metadata_instr_index);
+
+      /* Iterating an input takes one instruction and no other registers, so do
+       * it where the value is needed. In short shaders that isn't worth the
+       * additional waits.
+       */
+      if (nir_impl_last_block(impl)->end_ip > 128) {
+         NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_in,
+                  input_has_distant_uses, NULL);
+         move_options |= nir_move_load_input;
+      }
+   }
+
    NIR_PASS(_, nir, nir_opt_sink, move_options);
    if (volcanic_compute)
       NIR_PASS(_, nir, sink_volcanic_phi_edge_f2f16);
