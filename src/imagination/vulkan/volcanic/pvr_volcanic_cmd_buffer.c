@@ -46,6 +46,7 @@
 #include "util/macros.h"
 #include "util/simple_mtx.h"
 #include "util/u_math.h"
+#include "util/u_overflow.h"
 #include "vk_alloc.h"
 #include "vk_command_buffer.h"
 #include "vk_command_pool.h"
@@ -10452,6 +10453,22 @@ pvr_volcanic_sh_cache_lookup_pc_only(
    return false;
 }
 
+/* Add the dynamic offset of a draw to the address, so that shaders don't have
+ * to do it for each access. If that wraps, nothing is in range.
+ */
+static void
+pvr_volcanic_write_dynamic_desc(uint32_t *sh,
+                                struct pvr_buffer_descriptor desc,
+                                uint32_t dynamic_offset)
+{
+   uint64_t addr = desc.addr;
+   if (util_add_overflow(uint64_t, addr, (uint64_t)dynamic_offset, &addr))
+      desc.size = 0U;
+   else
+      desc.addr = addr;
+   memcpy(sh, &desc, sizeof(desc));
+}
+
 static __attribute__((noinline)) bool
 pvr_volcanic_build_stage_sh_pds_slow(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -10559,8 +10576,9 @@ pvr_volcanic_build_stage_sh_pds_slow(
          for (uint32_t p = 0U; p < tmpl->dyn_patch_count; p++) {
             const struct pvr_volcanic_dyn_sh_patch *dp = &tmpl->dyn_patches[p];
             if (dp->active)
-               sh_buf[dp->dst_dw + 3U] =
-                  cmd_buffer->draw.gfx_dynamic_offsets[dp->set_idx][dp->dyn_idx];
+               pvr_volcanic_write_dynamic_desc(
+                  sh_buf + dp->dst_dw, dp->desc,
+                  cmd_buffer->draw.gfx_dynamic_offsets[dp->set_idx][dp->dyn_idx]);
          }
       }
       goto upload_image;
@@ -10736,12 +10754,13 @@ pvr_volcanic_build_stage_sh_pds_slow(
                   dyn_addr = zero_va;
                   dyn_off = 0U;
                }
-               sh_buf[dst_dw + 0U] = (uint32_t)(dyn_addr & 0xffffffffULL);
-               sh_buf[dst_dw + 1U] = (uint32_t)(dyn_addr >> 32);
-               sh_buf[dst_dw + 2U] = dyn_size;
-               sh_buf[dst_dw + 3U] = dyn_off;
+               const struct pvr_buffer_descriptor dyn_desc = {
+                  .addr = dyn_addr, .size = dyn_size,
+               };
+               pvr_volcanic_write_dynamic_desc(sh_buf + dst_dw, dyn_desc, dyn_off);
                if (dyn_patch_count < ARRAY_SIZE(dyn_patches)) {
                   dyn_patches[dyn_patch_count++] = (struct pvr_volcanic_dyn_sh_patch){
+                     .desc = dyn_desc,
                      .dst_dw = dst_dw,
                      .set_idx = (uint8_t)s,
                      .dyn_idx = (uint8_t)(bind->dynamic_buffer_idx + elem),
