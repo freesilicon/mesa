@@ -28,6 +28,7 @@
 
 #include "hash_table.h"
 #include "macros.h"
+#include "os_android_option.h"
 #include "os_misc.h"
 #include "os_file.h"
 #include "ralloc.h"
@@ -145,78 +146,15 @@ os_log_message(const char *message)
 }
 
 #if DETECT_OS_ANDROID
-#  include <ctype.h>
-#  include "c11/threads.h"
+static_assert(OS_ANDROID_PROP_VALUE_MAX == PROP_VALUE_MAX,
+              "values of properties have to fit");
 
-/**
- * In Android 26+ there is no restriction on the length of the name for a
- * property, replace the default max length with one large enough to support
- * all property names.
+/* As a fallback to getenv() (which is generally less useful on android due to
+ * processes typically being forked from the zygote). Not freed, for the values to
+ * stay valid.
  */
-#if ANDROID_API_LEVEL >= 26
-#undef PROP_NAME_MAX
-#define PROP_NAME_MAX 128
-#endif /* ANDROID_API_LEVEL >= 26 */
-
-/**
- * Get an option value from android's property system, as a fallback to
- * getenv() (which is generally less useful on android due to processes
- * typically being forked from the zygote.
- *
- * The option name used for getenv is translated into a property name
- * by:
- *
- *  1) convert to lowercase
- *  2) replace '_' with '.'
- *  3) replace "MESA_" or prepend with "mesa."
- *  4) look for "debug.mesa." prefix
- *  5) look for "vendor.mesa." prefix
- *  6) look for "mesa." prefix
- *
- * For example:
- *  - MESA_EXTENSION_OVERRIDE -> mesa.extension.override
- *  - GALLIUM_HUD -> mesa.gallium.hud
- *
- */
-static char *
-os_get_android_option(const char *name)
-{
-   static thread_local char os_android_option_value[PROP_VALUE_MAX];
-   char key[PROP_NAME_MAX];
-   char *p = key, *end = key + PROP_NAME_MAX;
-   /* add "mesa." prefix if necessary: */
-   if (strstr(name, "MESA_") != name)
-      p += strlcpy(p, "mesa.", end - p);
-   p += strlcpy(p, name, end - p);
-   for (int i = 0; key[i]; i++) {
-      if (key[i] == '_') {
-         key[i] = '.';
-      } else {
-         key[i] = tolower(key[i]);
-      }
-   }
-
-   /* prefixes to search sorted by preference */
-   const char *prefices[] =
-   {
-      "debug.",
-      "vendor.",
-#if ANDROID_API_LEVEL < 33
-      /* Before Android T, non-prefixed sysprops were allowed */
-      "",
-#endif
-   };
-   char full_key[PROP_NAME_MAX];
-   int len = 0;
-   for (int i = 0; i < ARRAY_SIZE(prefices); i++) {
-      strlcpy(full_key, prefices[i], PROP_NAME_MAX);
-      strlcat(full_key, key, PROP_NAME_MAX);
-      len = __system_property_get(full_key, os_android_option_value);
-      if (len > 0)
-         return os_android_option_value;
-   }
-   return NULL;
-}
+static struct os_android_options android_options =
+   OS_ANDROID_OPTIONS_INITIALIZER(__system_property_get);
 #endif
 
 #if DETECT_OS_WINDOWS
@@ -250,7 +188,7 @@ os_get_option_internal(const char *name, bool use_secure_getenv)
    }
 #if DETECT_OS_ANDROID
    if (!opt) {
-      opt = os_get_android_option(name);
+      opt = os_android_option_get(&android_options, name);
    }
 #endif
    return opt;
