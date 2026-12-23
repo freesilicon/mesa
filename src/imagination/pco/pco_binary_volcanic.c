@@ -10480,11 +10480,16 @@ imadd64_unfolded:
                                   limit, false, false))
             return false;
 
-         /* RA may reuse the address register for the load result. Preserve
-          * any overlapping inputs before zeroing the destination.
+         /* RA may reuse the address register for the load result. If a dword
+          * replaces its own offset, only zero the lanes which don't load. The
+          * others still need the offset. Otherwise preserve any overlapping
+          * inputs before zeroing the destination.
           */
-         if (addr_off.bank == dst.bank && addr_off.index >= dst.index &&
-             addr_off.index < dst.index + dwords) {
+         enum pco_volcanic_cc zero_cc = cc;
+         if (dwords == 1U && addr_off.bank == dst.bank && addr_off.index == dst.index) {
+            zero_cc = PCO_VOLCANIC_CC_NOT_P0;
+         } else if (addr_off.bank == dst.bank && addr_off.index >= dst.index &&
+                    addr_off.index < dst.index + dwords) {
             struct pco_volcanic_reg saved;
             if (!vemit_alloc_scratch_temp(vc, &saved) ||
                 !vemit_reg_copy(vc, cc, saved, addr_off, false, false, false))
@@ -10503,7 +10508,7 @@ imadd64_unfolded:
             addr = saved;
          }
          for (unsigned i = 0; i < dwords; ++i) {
-            if (!vemit_fmov_raw(vc, cc, pco_vreg(dst.bank, dst.index + i),
+            if (!vemit_fmov_raw(vc, zero_cc, pco_vreg(dst.bank, dst.index + i),
                                 pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
                                 false, false, false))
                return false;
