@@ -276,6 +276,10 @@ VkResult pvr_srv_winsys_compute_ctx_create(
          srv_ctx->cb_queue_va = cbq_addr.addr;
       }
 
+      uint64_t reset_status_addr = create_info->reset_status_addr;
+      if (reset_status_addr == 0ULL && srv_ctx->cb_queue_va)
+         reset_status_addr = srv_ctx->cb_queue_va + 0x400ULL;
+
       result = pvr_srv_rgx_create_compute_context(
          ws->render_fd,
          srv_ws->abi,
@@ -287,7 +291,7 @@ VkResult pvr_srv_winsys_compute_ctx_create(
          volcanic_ctx_data,
          0U,
          RGX_CONTEXT_FLAG_DISABLESLR,
-         srv_ctx->cb_queue_va ? (srv_ctx->cb_queue_va + 0x400ULL) : 0ULL,
+         reset_status_addr,
          UINT_MAX,
          &srv_ctx->handle);
       if (result != VK_SUCCESS)
@@ -786,7 +790,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
                                     "freepvr-cdm",
                                     cmd_sz,
                                     cmd_ptr,
-                                    submit_info->frame_num,
+                                    submit_info->job_num,
                                     &fence);
       if (result == VK_NOT_READY) {
          if (pvr_winsys_is_device_lost(&srv_ws->base) ||

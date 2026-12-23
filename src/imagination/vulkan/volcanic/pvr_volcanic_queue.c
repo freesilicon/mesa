@@ -72,9 +72,26 @@ pvr_volcanic_winsys_priority(const VkQueueGlobalPriority priority)
    }
 }
 
+static VkResult
+pvr_volcanic_reset_status_bo_alloc(struct pvr_device *device,
+                                   struct pvr_bo **bo_out)
+{
+   VkResult result =
+      pvr_bo_alloc(device,
+                   device->heaps.general_heap,
+                   device->ws->page_size,
+                   pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
+                   PVR_BO_ALLOC_FLAG_CPU_MAPPED | PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
+                   bo_out);
+   if (result == VK_SUCCESS)
+      memset((*bo_out)->bo->map, 0, device->ws->page_size);
+   return result;
+}
+
 VkResult pvr_volcanic_compute_ctx_create(
    struct pvr_device *device,
    enum pvr_winsys_ctx_priority priority,
+   bool track_resets,
    struct pvr_volcanic_compute_ctx **ctx_out)
 {
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
@@ -110,16 +127,28 @@ VkResult pvr_volcanic_compute_ctx_create(
           0,
           PVR_WINSYS_VOLCANIC_CDM_CSWITCH_BUFFER_SIZE);
 
+   if (track_resets) {
+      result =
+         pvr_volcanic_reset_status_bo_alloc(device, &ctx->reset_status_bo);
+      if (result != VK_SUCCESS)
+         goto err_free_bo;
+      create_info.reset_status_addr =
+         ctx->reset_status_bo->vma->dev_addr.addr;
+   }
+
    result = device->ws->ops->compute_ctx_create(device->ws,
                                                 &create_info,
                                                 dev_info,
                                                 &ctx->ws_ctx);
    if (result != VK_SUCCESS)
-      goto err_free_bo;
+      goto err_free_reset_status;
 
    *ctx_out = ctx;
    return VK_SUCCESS;
 
+err_free_reset_status:
+   if (ctx->reset_status_bo)
+      pvr_bo_free(device, ctx->reset_status_bo);
 err_free_bo:
    pvr_bo_free(device, ctx->context_state_bo);
 err_free_ctx:
@@ -144,6 +173,12 @@ void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx)
       } else {
          pvr_bo_free(ctx->device, ctx->context_state_bo);
       }
+   }
+   if (ctx->reset_status_bo) {
+      if (ctx->device->ws->compute_teardown_unquiesced)
+         pvr_bo_free_unquiesced_host(ctx->device, ctx->reset_status_bo);
+      else
+         pvr_bo_free(ctx->device, ctx->reset_status_bo);
    }
 
    vk_free(&ctx->device->vk.alloc, ctx);
@@ -398,16 +433,10 @@ VkResult pvr_volcanic_render_ctx_create(
    memset(ctx->sr_state_bo->bo->map, 0, (size_t)sr_slot_size * 2U);
 
    if (track_resets) {
-      result = pvr_bo_alloc(device,
-                            device->heaps.general_heap,
-                            device->ws->page_size,
-                            cache_line_size,
-                            PVR_BO_ALLOC_FLAG_CPU_MAPPED |
-                               PVR_BO_ALLOC_FLAG_GPU_UNCACHED,
-                            &ctx->reset_status_bo);
+      result =
+         pvr_volcanic_reset_status_bo_alloc(device, &ctx->reset_status_bo);
       if (result != VK_SUCCESS)
          goto err_free_sr_state;
-      memset(ctx->reset_status_bo->bo->map, 0, device->ws->page_size);
       create_info.reset_status_addr =
          ctx->reset_status_bo->vma->dev_addr.addr;
    }
@@ -2501,6 +2530,7 @@ VkResult pvr_volcanic_run_internal_compute(
       VkResult ctx_res = pvr_volcanic_compute_ctx_create(
          device,
          PVR_WINSYS_CTX_PRIORITY_MEDIUM,
+         false,
          &device->volcanic.internal_compute_ctx);
       if (ctx_res != VK_SUCCESS) {
          simple_mtx_unlock(&device->volcanic.internal_compute_mtx);
@@ -7470,20 +7500,27 @@ static VkResult pvr_volcanic_queue_init(
    if (result != VK_SUCCESS)
       goto err_vk_queue_finish;
 
-   result = pvr_volcanic_compute_ctx_create(device, ws_priority, &compute_ctx);
-   if (result != VK_SUCCESS)
-      goto err_transfer_ctx_destroy;
-
    queue->kick_prof = pvr_kick_prof_create();
+   result = pvr_volcanic_compute_ctx_create(device,
+                                            ws_priority,
+                                            queue->kick_prof != NULL,
+                                            &compute_ctx);
+   if (result != VK_SUCCESS)
+      goto err_kick_prof_destroy;
+
    result = pvr_volcanic_render_ctx_create(device,
                                            ws_priority,
                                            queue->kick_prof != NULL,
                                            &gfx_ctx);
    if (result != VK_SUCCESS)
-      goto err_kick_prof_destroy;
-   if (gfx_ctx->reset_status_bo) {
+      goto err_compute_ctx_destroy;
+   if (queue->kick_prof) {
       pvr_kick_prof_set_reset_status(queue->kick_prof,
+                                     PVR_KICK_CTX_RENDER,
                                      gfx_ctx->reset_status_bo->bo->map);
+      pvr_kick_prof_set_reset_status(queue->kick_prof,
+                                     PVR_KICK_CTX_COMPUTE,
+                                     compute_ctx->reset_status_bo->bo->map);
    }
 
    queue->device = device;
@@ -7494,11 +7531,11 @@ static VkResult pvr_volcanic_queue_init(
 
    return VK_SUCCESS;
 
+err_compute_ctx_destroy:
+   pvr_volcanic_compute_ctx_destroy(compute_ctx);
 err_kick_prof_destroy:
    pvr_kick_prof_destroy(queue->kick_prof);
    queue->kick_prof = NULL;
-   pvr_volcanic_compute_ctx_destroy(compute_ctx);
-err_transfer_ctx_destroy:
    pvr_volcanic_transfer_ctx_destroy(transfer_ctx);
 err_vk_queue_finish:
    vk_queue_finish(&queue->vk);

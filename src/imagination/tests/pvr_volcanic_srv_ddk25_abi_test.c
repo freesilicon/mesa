@@ -1221,6 +1221,7 @@ static void init_submit(struct pvr_winsys_compute_submit_info *submit_info)
 {
    memset(submit_info, 0, sizeof(*submit_info));
    submit_info->frame_num = 21U;
+   submit_info->job_num = 22U;
    submit_info->fw_stream_len = 36U;
    wr64(submit_info->fw_stream, 8, 0x2000040000ULL);
    wr64(submit_info->fw_stream, 16, 0x8001234500ULL);
@@ -1289,7 +1290,8 @@ static void test_submit(void)
    assert(rd32(kick->in, 80) == TIMELINE_FD);
    assert(rd32(kick->in, 84) == 0U);
    assert(rd32(kick->in, 88) == 0x78U);
-   assert(rd32(kick->in, 92) == 21U);
+   /* The firmware reports this number if it resets the job. */
+   assert(rd32(kick->in, 92) == 22U);
    assert(rd32(kick->in, 108) == 0U);
    assert(!strcmp(g.kick_fence_name, "freepvr-cdm"));
 
