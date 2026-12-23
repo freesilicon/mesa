@@ -378,10 +378,11 @@ typedef struct _pco_common_data {
  * SSBOs. Only a static UBO binding can own a span. Never match an ordinary
  * robust load_ubo: it may be a widened subword read in a partial dword.
  */
-static inline nir_intrinsic_op pco_ubo_sh_load_op(const pco_common_data *common)
+static inline bool pco_is_ubo_sh_load(const pco_common_data *common, nir_intrinsic_op op)
 {
-   return common->robust_buffer_access ? nir_intrinsic_load_ssbo_bounded_pco
-                                       : nir_intrinsic_load_ubo;
+   return common->robust_buffer_access ? op == nir_intrinsic_load_ssbo_bounded_pco ||
+                                         op == nir_intrinsic_load_ssbo_block_pco
+                                       : op == nir_intrinsic_load_ubo;
 }
 
 /** PCO shader data. */

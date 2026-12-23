@@ -3336,6 +3336,11 @@ intrinsic("dma_ld_pco", src_comp=[2], dest_comp=0, flags=[CAN_ELIMINATE], bit_si
 intrinsic("load_ssbo_bounded_pco", src_comp=[-1, 1, 1, 1], dest_comp=0,
           indices=[ACCESS], flags=[CAN_ELIMINATE], bit_sizes=[32])
 
+# Dwords of one 16-byte block of a buffer. Every dword at or past the limit is 0.
+# load_ssbo_block_pco(descriptor, offset, exclusive limit, limit rounded down to 16)
+intrinsic("load_ssbo_block_pco", src_comp=[-1, 1, 1, 1], dest_comp=0,
+          indices=[ACCESS], flags=[CAN_ELIMINATE], bit_sizes=[32])
+
 # dma_st_pco(address_data, emit_idf)
 intrinsic("dma_st_pco", src_comp=[0], indices=[FLAGS], bit_sizes=[32])
 

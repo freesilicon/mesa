@@ -1849,6 +1849,7 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
                                     pco_ref limit)
 {
    const pco_common_data *common = &tctx->shader->data.common;
+   const bool block = intr->intrinsic == nir_intrinsic_load_ssbo_block_pco;
 
    unsigned chans = pco_ref_get_chans(dest);
    ASSERTED unsigned bits = pco_ref_get_bits(dest);
@@ -1879,7 +1880,7 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    const pco_data *data = &tctx->shader->data;
    const pco_gfx_ubo_sh *gfx = data->volcanic.gfx_ubo_sh;
    if ((gfx || tctx->shader->stage == MESA_SHADER_COMPUTE) &&
-       intr->intrinsic == pco_ubo_sh_load_op(common) && !is_dynidx && !elem &&
+       pco_is_ubo_sh_load(common, intr->intrinsic) && !is_dynidx && !elem &&
        nir_src_is_const(intr->src[1]) && chans <= 16U) {
       const uint32_t byte_off = nir_src_as_uint(intr->src[1]);
       if ((byte_off & 3U) == 0U) {
@@ -1927,6 +1928,10 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
       pco_ref addr = pco_ref_new_ssa_addr(tctx->func);
       pco_vec(&tctx->b, addr, ARRAY_SIZE(addr_comps), addr_comps);
 
+      if (block)
+         return pco_ld_block(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
+                             pco_ref_imm8(chans), addr, offset_src, access_offset, limit,
+                             .mcu_cache_mode_ld = get_ld_cache_mode(intr));
       if (!pco_ref_is_null(limit))
          return pco_ld_bounded(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
                                pco_ref_imm8(chans), addr, offset_src,
@@ -1967,6 +1972,12 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
       /* Volcanic buffers expose at most 2 GiB, so every in-bounds byte
        * offset fits the signed DMA offset. Keep the SH base out of RA.
        */
+      if (block)
+         return pco_ld_block(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
+                             pco_ref_imm8(chans),
+                             pco_ref_hwreg_vec(sh_index, PCO_REG_CLASS_SHARED, 2),
+                             offset_src, access_offset, limit,
+                             .mcu_cache_mode_ld = get_ld_cache_mode(intr));
       if (!pco_ref_is_null(limit))
          return pco_ld_bounded(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
                                pco_ref_imm8(chans),
@@ -1985,6 +1996,10 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
    pco_ref addr = pco_ref_new_ssa_addr(tctx->func);
    pco_vec(&tctx->b, addr, ARRAY_SIZE(addr_comps), addr_comps);
 
+   if (block)
+      return pco_ld_block(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
+                          pco_ref_imm8(chans), addr, offset_src, access_offset, limit,
+                          .mcu_cache_mode_ld = get_ld_cache_mode(intr));
    if (!pco_ref_is_null(limit))
       return pco_ld_bounded(&tctx->b, dest, pco_ref_drc(PCO_DRC_0),
                             pco_ref_imm8(chans), addr, offset_src, access_offset, limit,
@@ -3709,6 +3724,11 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
           nir_src_is_const(intr->src[1]) && nir_src_is_const(intr->src[2]) &&
           nir_src_as_uint(intr->src[1]) == nir_src_as_uint(intr->src[2]))
          src[2] = src[1];
+      instr = trans_load_buffer(tctx, intr, dest, src[0], src[1], src[2], src[3]);
+      break;
+
+   case nir_intrinsic_load_ssbo_block_pco:
+      /* src[2] is the limit of a dword and src[3] that of the block. */
       instr = trans_load_buffer(tctx, intr, dest, src[0], src[1], src[2], src[3]);
       break;
 

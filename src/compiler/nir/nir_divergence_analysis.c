@@ -684,6 +684,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
       break;
 
    case nir_intrinsic_load_ssbo_bounded_pco:
+   case nir_intrinsic_load_ssbo_block_pco:
       is_divergent = src_divergent(instr->src[0], state) ||
                      src_divergent(instr->src[1], state) ||
                      src_divergent(instr->src[2], state) ||
