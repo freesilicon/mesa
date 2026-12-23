@@ -275,7 +275,9 @@ typedef struct _pco_binding_data {
    /** The uploaded buffer base already includes the binding offset. */
    bool buffer_offset_is_zero;
 
-   /** A single UBO eligible for a direct DOUTD preload. */
+   /** A single UBO, whose loads are bounds checked without branches so that
+    * they can be replaced by a DOUTD preload. The driver selects which are.
+    */
    bool ubo_sh_eligible;
 
    /** Volcanic inline block size in bytes, before SH allocation. */
