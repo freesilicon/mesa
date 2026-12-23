@@ -426,9 +426,11 @@ static void
 test_kick_prof_resets(void)
 {
    uint32_t status[PVR_KICK_RESET_STATUS_DWORDS] = { 0U };
+   uint32_t compute_status[PVR_KICK_RESET_STATUS_DWORDS] = { 0U };
    struct pvr_kick_prof *prof = pvr_kick_prof_create();
    CHECK(prof != NULL);
-   pvr_kick_prof_set_reset_status(prof, status);
+   pvr_kick_prof_set_reset_status(prof, PVR_KICK_CTX_RENDER, status);
+   pvr_kick_prof_set_reset_status(prof, PVR_KICK_CTX_COMPUTE, compute_status);
    pvr_kick_prof_begin_submit(prof);
 
    track(prof, PVR_KICK_GEOM, PVR_KICK_DEP(GEOM), 0U, 100U * MS, 1, 101U * MS);
@@ -446,13 +448,27 @@ test_kick_prof_resets(void)
    CHECK(prof->top[0].rec.info.flags & PVR_KICK_FLAG_RESET);
    CHECK(!(prof->top[1].rec.info.flags & PVR_KICK_FLAG_RESET));
 
+   /* The compute context has its own status, also for pre-passes. */
+   static const enum pvr_kick_kind compute_kinds[] = { PVR_KICK_COMP_MAIN,
+                                                       PVR_KICK_COMP_PRE };
+   for (uint32_t i = 0U; i < ARRAY_SIZE(compute_kinds); i++) {
+      track(prof, compute_kinds[i], PVR_KICK_DEP(COMP), 22U + i,
+            (200U + 100U * i) * MS, 1, (260U + 101U * i) * MS);
+      compute_status[1] = 22U + i;
+      compute_status[0] = 1U;
+      pvr_kick_prof_drain(prof);
+      CHECK(compute_status[0] == 0U && prof->resets == 2U + i);
+      CHECK(prof->top[0].rec.info.job_num == 22U + i);
+      CHECK(prof->top[0].rec.info.flags & PVR_KICK_FLAG_RESET);
+   }
+
    /* Only the latest jobs are remembered, and the count is per window. */
    for (uint32_t i = 0U; i < PVR_KICK_PROF_RESETS; i++) {
       status[1] = 30U + i;
       status[0] = 3U;
       pvr_kick_prof_begin_submit(prof);
    }
-   CHECK(prof->resets == 1U + PVR_KICK_PROF_RESETS);
+   CHECK(prof->resets == 3U + PVR_KICK_PROF_RESETS);
    CHECK(!pvr_kick_prof_was_reset(prof, 21U));
    CHECK(pvr_kick_prof_was_reset(prof, 30U));
    pvr_kick_prof_emit(prof, prof->window_start_ns + MS);
