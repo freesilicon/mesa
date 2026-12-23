@@ -20,6 +20,7 @@
 
 #include "hwdef/volcanic_hw_defs.h"
 #include "pvr_volcanic_draw_shader.h"
+#include "pvr_volcanic_dynamic_ubo_spv.h"
 #include "pvr_volcanic_geom_wait_spv.h"
 #include "pvr_volcanic_xfb_shader.h"
 #include "pvr_volcanic_indexed_push_spv.h"
@@ -14305,8 +14306,8 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
    };
 
-   /* Read x and w from 18 UBOs. The dynamic binding must stay on the
-    * guarded path, and even a split on every span must fit the PDS program.
+   /* Read x and w from 18 UBOs, the first of them dynamic. Even a split on
+    * every span must fit the PDS program.
     */
    {
       VkDescriptorSetLayoutBinding bindings[19];
@@ -14354,11 +14355,14 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
       assert(spans == (PVR_VOLCANIC_MAX_DOUTD_BURSTS - base -
                        DIV_ROUND_UP(PCO_VOLCANIC_MAX_CONST_POOL, 64U) - 1) / 2);
       assert(base + 2 * spans + pool <= PVR_VOLCANIC_MAX_DOUTD_BURSTS);
+      bool dyn_preloaded = false;
       for (unsigned i = 0; i < spans; i++) {
          const pco_ubo_sh_span *sp = &p->compute.ubo_sh_spans[i];
-         assert(sp->binding > 1 && sp->dword_count == 4);
+         assert(sp->binding > 0 && sp->dword_count == 4);
          assert(sp->sh_start + sp->dword_count <= 512 - PCO_VOLCANIC_CONST_POOL_HEADROOM);
+         dyn_preloaded |= sp->binding == 1;
       }
+      assert(dyn_preloaded);
 
       /* Round-trip populated ubo_sh_spans + const_pool through VkPipelineCache. */
       {
@@ -14492,8 +14496,9 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
          for (unsigned i = 0; i < spans; i++) {
             const unsigned start = p->compute.ubo_sh_spans[i].sh_start;
             if (valid) {
+               const uint32_t off = p->compute.ubo_sh_spans[i].binding == 1 ? dyn : 0;
                assert((dma[0] | ((uint64_t)dma[1] << 32)) ==
-                      pvr_buffer_from_handle(buf)->dev_addr.addr + ubo.offset);
+                      pvr_buffer_from_handle(buf)->dev_addr.addr + ubo.offset + off);
                assert(((dma[2] >> 13) & 0x1fff) == start && (dma[2] & 0xfff) == valid);
                dma += 4;
             }
@@ -31698,6 +31703,693 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
    fprintf(stderr, "PASS: geom_wait_frag for image barriers (%s)\n", bvnc);
 }
 
+struct test_ubo_dma {
+   uint64_t src[512]; /* Where the DMA program loads each shared register from. */
+   const uint32_t *image;
+   uint64_t image_va;
+};
+
+static const void *test_upload_map(const struct pvr_volcanic_upload_chunk *chunk,
+                                   uint64_t va)
+{
+   const struct pvr_suballoc_bo *bo = chunk->bo;
+   assert(bo && va >= bo->dev_addr.addr && va < bo->dev_addr.addr + bo->size);
+   return (const uint8_t *)bo->bo->bo->map + bo->offset + (va - bo->dev_addr.addr);
+}
+
+/* All shared registers have to be loaded, and the first one always comes from
+ * the image that the command buffer has uploaded.
+ */
+static struct test_ubo_dma
+test_decode_ubo_dma(const struct pvr_volcanic_cmd_buffer *cmd,
+                    const uint32_t *data, unsigned bursts, unsigned shareds)
+{
+   struct test_ubo_dma dma = { 0 };
+   for (unsigned i = 0; i < bursts; i++, data += 4) {
+      const uint64_t va = data[0] | ((uint64_t)data[1] << 32);
+      const unsigned start = (data[2] >> 13) & 0x1fff, count = data[2] & 0xfff;
+      assert(count && start + count <= ARRAY_SIZE(dma.src));
+      for (unsigned j = 0; j < count; j++)
+         dma.src[start + j] = va + 4 * j;
+   }
+   for (unsigned i = 0; i < shareds; i++)
+      assert(dma.src[i]);
+   dma.image_va = dma.src[0];
+   dma.image = test_upload_map(&cmd->shared_regs_upload, dma.image_va);
+   return dma;
+}
+
+/* Preloaded constants come from the buffer up to the end of the descriptor's
+ * range, and are zero after it.
+ */
+static void test_check_ubo_spans(const struct test_ubo_dma *dma,
+                                 const pco_ubo_sh_span *spans, unsigned count,
+                                 const struct pvr_buffer_descriptor ubos[2][4])
+{
+   for (unsigned i = 0; i < count; i++) {
+      const struct pvr_buffer_descriptor *ubo = &ubos[spans[i].set][spans[i].binding];
+      for (unsigned j = 0; j < spans[i].dword_count; j++) {
+         const unsigned sh = spans[i].sh_start + j;
+         const unsigned offset = (spans[i].ubo_dword_offset + j) * 4;
+         if (offset + 4 <= ubo->size) {
+            assert(dma->src[sh] == ubo->addr + offset);
+         } else {
+            assert(dma->src[sh] == dma->image_va + sh * 4);
+            assert(dma->image[sh] == 0);
+         }
+      }
+   }
+}
+
+static bool test_ubo_preloaded(const pco_ubo_sh_span *spans, unsigned count,
+                               unsigned set, unsigned binding,
+                               unsigned start, unsigned dwords)
+{
+   for (unsigned i = 0; i < count; i++) {
+      if (spans[i].set == set && spans[i].binding == binding &&
+          spans[i].ubo_dword_offset <= start &&
+          spans[i].ubo_dword_offset + spans[i].dword_count >= start + dwords)
+         return true;
+   }
+   return false;
+}
+
+/* DMA transfers for a dispatch: the registers in front of the preloaded
+ * constants, these constants, and the constant pool. A constant range which
+ * the buffer's range ends in takes two.
+ */
+static unsigned test_dispatch_bursts(const struct pvr_volcanic_pipeline *p,
+                                     unsigned spans,
+                                     const struct pvr_buffer_descriptor ubos[2][4])
+{
+   unsigned n = DIV_ROUND_UP(MAX2(p->compute.usc_base_shareds,
+                                  p->compute.gs_params_sh_start +
+                                     p->compute.gs_params_sh_count), 64U);
+   for (unsigned i = 0; i < spans; i++) {
+      const pco_ubo_sh_span *sp = &p->compute.ubo_sh_spans[i];
+      const uint32_t size = ubos[sp->set][sp->binding].size;
+      const uint32_t start = sp->ubo_dword_offset * 4;
+      n += size > start && size < start + sp->dword_count * 4 ? 2 : 1;
+   }
+   return n;
+}
+
+/* Find the DMA program of a pre-pass among what a draw has uploaded, by the
+ * transfer for its first preloaded constants. Return the end of the program.
+ */
+static const uint32_t *
+test_check_prepass_dma(const struct pvr_volcanic_cmd_buffer *cmd,
+                       const struct pvr_volcanic_pipeline *p,
+                       const uint32_t *data, const uint32_t *end,
+                       const struct pvr_buffer_descriptor ubos[2][4],
+                       const struct pvr_buffer_descriptor dyn[2])
+{
+   const unsigned count = p->compute.ubo_sh_span_count;
+   unsigned first = 0;
+   while (first < count &&
+          ubos[p->compute.ubo_sh_spans[first].set][p->compute.ubo_sh_spans[first].binding].size <=
+             p->compute.ubo_sh_spans[first].ubo_dword_offset * 4)
+      first++;
+   assert(first < count);
+   const pco_ubo_sh_span *sp = &p->compute.ubo_sh_spans[first];
+   const uint64_t va = ubos[sp->set][sp->binding].addr + sp->ubo_dword_offset * 4;
+   const unsigned index = test_dispatch_bursts(p, first, ubos);
+   const unsigned bursts = test_dispatch_bursts(p, count, ubos) +
+                           DIV_ROUND_UP(p->compute.const_pool_count, 64U);
+   for (; data + 4 * bursts <= end; data += 4) {
+      const uint32_t *burst = data + 4 * index;
+      if ((burst[0] | ((uint64_t)burst[1] << 32)) != va ||
+          ((burst[2] >> 13) & 0x1fff) != sp->sh_start)
+         continue;
+      const struct test_ubo_dma dma =
+         test_decode_ubo_dma(cmd, data, bursts, p->compute.usc_shareds);
+      test_check_ubo_spans(&dma, p->compute.ubo_sh_spans, count, ubos);
+      for (unsigned j = 0; j < 2; j++) {
+         const uint32_t *desc = dma.image + p->compute.dynamic_desc_set_ranges[0].start + 4 * j;
+         assert(desc[2] == dyn[j].size && desc[3] == 0);
+         assert(!desc[2] || (desc[0] | ((uint64_t)desc[1] << 32)) == dyn[j].addr);
+      }
+      return data + 4 * bursts;
+   }
+   assert(!"no DMA program with the current dynamic offsets");
+   return NULL;
+}
+
+/* Compute shaders preload dynamic uniform buffers into shared registers even
+ * if their set is too large to be there itself. So do the compute pre-passes
+ * for tessellation and geometry shaders. Vertex and fragment shaders only do
+ * it in smaller sets. The same pipeline and set have to follow new dynamic
+ * offsets. "game" is how DXVK sets up its device: with robustBufferAccess2 and
+ * nullDescriptor.
+ */
+static void check_dynamic_ubo_preload(const char *bvnc, bool game)
+{
+   assert(setenv("PVR_VOLCANIC_BVNC", bvnc, 1) == 0);
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) == VK_SUCCESS);
+   VkPhysicalDeviceRobustness2FeaturesEXT rob2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+      .robustBufferAccess2 = VK_TRUE,
+      .nullDescriptor = VK_TRUE,
+   };
+   VkPhysicalDeviceVulkan12Features feat12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = game ? &rob2 : NULL,
+      .descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE,
+      .descriptorBindingPartiallyBound = VK_TRUE,
+   };
+   const char *ext = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &(VkPhysicalDeviceVulkan13Features){
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+         .pNext = &feat12,
+         .dynamicRendering = VK_TRUE,
+      },
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueCount = 1U,
+         .pQueuePriorities = &(float){ 1.0f },
+      },
+      .enabledExtensionCount = game ? 1U : 0U,
+      .ppEnabledExtensionNames = &ext,
+      .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
+         .robustBufferAccess = game,
+         .geometryShader = VK_TRUE,
+         .tessellationShader = VK_TRUE,
+         .shaderUniformBufferArrayDynamicIndexing = VK_TRUE,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreateDescriptorPool);
+   LOAD_DEV(vkDestroyDescriptorPool);
+   LOAD_DEV(vkAllocateDescriptorSets);
+   LOAD_DEV(vkUpdateDescriptorSets);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkCreateComputePipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdBindDescriptorSets);
+   LOAD_DEV(vkCmdBindIndexBuffer);
+   LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCmdDrawIndexed);
+   LOAD_DEV(vkCmdDrawIndirect);
+   LOAD_DEV(vkCmdDispatch);
+   LOAD_DEV(vkCmdDispatchBase);
+   LOAD_DEV(vkCmdDispatchIndirect);
+
+   VkImage img;
+   VkDeviceMemory img_mem;
+   VkImageView view;
+   create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
+                           p_vkAllocateMemory, p_vkBindImageMemory,
+                           p_vkCreateImageView, device, 0U, VK_FORMAT_R8G8B8A8_UNORM,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, 1U, &img, &img_mem, &view);
+
+   VkBuffer buf = VK_NULL_HANDLE;
+   assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 16384U,
+      .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+   }, NULL, &buf) == VK_SUCCESS);
+   VkMemoryRequirements req;
+   p_vkGetBufferMemoryRequirements(device, buf, &req);
+   VkDeviceMemory buf_mem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size,
+      .memoryTypeIndex = find_host_visible_mem_type(device, req.memoryTypeBits),
+   }, NULL, &buf_mem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, buf, buf_mem, 0U) == VK_SUCCESS);
+   const uint64_t buf_va = pvr_buffer_from_handle(buf)->dev_addr.addr;
+
+   VkCommandPool cpool = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+   }, NULL, &cpool) == VK_SUCCESS);
+
+   /* What the shaders read: 4 dwords of each buffer at these offsets. */
+   enum { A = 1, B = 2, C = 3 };
+   static const struct { unsigned set, binding, start; } reads[] = {
+      { 0, A, 8 }, { 0, B, 4 }, { 0, C, 12 }, { 1, 0, 0 },
+   };
+   const struct {
+      const char *name;
+      unsigned filler; /* Unrelated descriptors, 16 bytes each. */
+      VkDescriptorBindingFlags b_flags, d_flags;
+      bool indexed; /* The shader indexes the filler, for which its set is read from memory. */
+      bool big;
+      bool compute[ARRAY_SIZE(reads)], graphics[ARRAY_SIZE(reads)]; /* Preloaded. */
+   } cases[] = {
+      { "small", 4, 0, 0, false, false,
+        { true, true, true, true }, { true, true, true, true } },
+      { "large", 40, 0, 0, false, false,
+        { true, true, false, true }, { false, false, false, true } },
+      { "indexed", 4, 0, 0, true, false,
+        { true, true, false, true }, { false, false, false, true } },
+      { "update after bind", 40, 0, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+        false, false, { true, true, false, false }, { false, false, false, false } },
+      { "partially bound", 4, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0,
+        false, false, { true, false, true, true }, { true, false, true, true } },
+      { "too many constants", 40, 0, 0, false, true },
+   };
+
+   for (unsigned t = 0; t < ARRAY_SIZE(cases); t++) {
+      const bool big = cases[t].big;
+      VkDescriptorSetLayoutBinding bindings[] = {
+         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL },
+         { A, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL },
+         { B, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL },
+         { C, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL },
+         { 4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cases[t].filler, VK_SHADER_STAGE_ALL, NULL },
+      };
+      const VkDescriptorSetLayoutBinding d_binding = {
+         0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL
+      };
+      const VkDescriptorBindingFlags flags[ARRAY_SIZE(bindings)] = { [B] = cases[t].b_flags };
+      VkDescriptorSetLayout set_layouts[3];
+      for (unsigned i = 0; i < 2; i++) {
+         assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .pNext = &(VkDescriptorSetLayoutBindingFlagsCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+               .bindingCount = i ? 1 : ARRAY_SIZE(bindings),
+               .pBindingFlags = i ? &cases[t].d_flags : flags,
+            },
+            .flags = i && cases[t].d_flags
+                        ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0,
+            .bindingCount = i ? 1 : ARRAY_SIZE(bindings),
+            .pBindings = i ? &d_binding : bindings,
+         }, NULL, &set_layouts[i]) == VK_SUCCESS);
+      }
+      set_layouts[2] = set_layouts[0];
+      VkPipelineLayout layout = VK_NULL_HANDLE;
+      assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 2U, .pSetLayouts = set_layouts,
+      }, NULL, &layout) == VK_SUCCESS);
+
+      /* Set 0, set 1, and set 0 with a null descriptor. */
+      const VkDescriptorPoolSize sizes[] = {
+         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 },
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4 },
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * cases[t].filler + 3 },
+      };
+      VkDescriptorPool dpool = VK_NULL_HANDLE;
+      assert(p_vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+         .maxSets = 3U, .poolSizeCount = ARRAY_SIZE(sizes), .pPoolSizes = sizes,
+      }, NULL, &dpool) == VK_SUCCESS);
+      VkDescriptorSet sets[3];
+      assert(p_vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dpool, .descriptorSetCount = 3U, .pSetLayouts = set_layouts,
+      }, sets) == VK_SUCCESS);
+      assert(pvr_descriptor_set_from_handle(sets[0])->layout->in_memory ==
+             (cases[t].filler > 32));
+
+      /* The shaders read bytes 16 to 32 of B, which ends in the middle. */
+      const VkDescriptorBufferInfo a = { buf, 256, big ? 3200 : 64 };
+      const VkDescriptorBufferInfo b = { buf, 4096, game ? 24 : 32 };
+      const VkDescriptorBufferInfo c = { buf, 8192, 64 }, d = { buf, 8448, 64 };
+      const VkDescriptorBufferInfo null = { VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
+      VkDescriptorBufferInfo filler[40];
+      for (unsigned i = 0; i < ARRAY_SIZE(filler); i++)
+         filler[i] = c;
+      for (unsigned i = 0; i < 3; i++) {
+         const VkDescriptorBufferInfo *info[] = {
+            &c, i == 2 && game ? &null : &a, &b, &c, filler
+         };
+         for (unsigned j = 0; j < (i == 1 ? 1 : ARRAY_SIZE(bindings)); j++) {
+            p_vkUpdateDescriptorSets(device, 1U, &(VkWriteDescriptorSet){
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = sets[i], .dstBinding = j,
+               .descriptorCount = i == 1 ? 1 : bindings[j].descriptorCount,
+               .descriptorType = i == 1 ? d_binding.descriptorType
+                                        : bindings[j].descriptorType,
+               .pBufferInfo = i == 1 ? &d : info[j],
+            }, 0U, NULL);
+         }
+      }
+
+      const bool indexed = cases[t].indexed;
+      const VkShaderModuleCreateInfo code[] = {
+         { .codeSize = big ? sizeof(dynamic_ubo_big_comp_spv)
+                           : indexed ? sizeof(dynamic_ubo_indexed_comp_spv)
+                                     : sizeof(dynamic_ubo_comp_spv),
+           .pCode = big ? dynamic_ubo_big_comp_spv
+                        : indexed ? dynamic_ubo_indexed_comp_spv : dynamic_ubo_comp_spv },
+         { .codeSize = indexed ? sizeof(dynamic_ubo_indexed_vert_spv)
+                               : sizeof(dynamic_ubo_vert_spv),
+           .pCode = indexed ? dynamic_ubo_indexed_vert_spv : dynamic_ubo_vert_spv },
+         { .codeSize = indexed ? sizeof(dynamic_ubo_indexed_frag_spv)
+                               : sizeof(dynamic_ubo_frag_spv),
+           .pCode = indexed ? dynamic_ubo_indexed_frag_spv : dynamic_ubo_frag_spv },
+         { .codeSize = sizeof(dynamic_ubo_tesc_spv), .pCode = dynamic_ubo_tesc_spv },
+         { .codeSize = sizeof(dynamic_ubo_tese_spv), .pCode = dynamic_ubo_tese_spv },
+         { .codeSize = sizeof(dynamic_ubo_geom_spv), .pCode = dynamic_ubo_geom_spv },
+      };
+      static const VkShaderStageFlagBits stage_bits[ARRAY_SIZE(code)] = {
+         VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
+         VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+         VK_SHADER_STAGE_GEOMETRY_BIT,
+      };
+      VkPipelineShaderStageCreateInfo stages[ARRAY_SIZE(code)];
+      for (unsigned i = 0; i < ARRAY_SIZE(code); i++) {
+         stages[i] = (VkPipelineShaderStageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = stage_bits[i],
+            .pName = "main",
+         };
+         VkShaderModuleCreateInfo info = code[i];
+         info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+         assert(p_vkCreateShaderModule(device, &info, NULL, &stages[i].module) == VK_SUCCESS);
+      }
+      VkPipeline comp = VK_NULL_HANDLE, gfx = VK_NULL_HANDLE;
+      VkPipeline tess = VK_NULL_HANDLE, geom = VK_NULL_HANDLE;
+      assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1U, &(VkComputePipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT,
+         .stage = stages[0],
+         .layout = layout,
+      }, NULL, &comp) == VK_SUCCESS);
+      VkGraphicsPipelineCreateInfo gfx_info = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &(VkPipelineRenderingCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            .colorAttachmentCount = 1U,
+            .pColorAttachmentFormats = &(VkFormat){ VK_FORMAT_R8G8B8A8_UNORM },
+         },
+         .stageCount = 2U, .pStages = &stages[1],
+         .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO },
+         .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST },
+         .pViewportState = &(VkPipelineViewportStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1U,
+            .pViewports = &(VkViewport){ 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f },
+            .scissorCount = 1U,
+            .pScissors = &(VkRect2D){ { 0, 0 }, { 64U, 64U } } },
+         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .lineWidth = 1.0f },
+         .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1U,
+            .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xfU } },
+         .layout = layout,
+      };
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &gfx_info, NULL,
+                                         &gfx) == VK_SUCCESS);
+      /* The other stages have no variants which index descriptors. */
+      if (!indexed) {
+         gfx_info.pStages = (VkPipelineShaderStageCreateInfo[]){
+            stages[1], stages[2], stages[5] };
+         gfx_info.stageCount = 3U;
+         assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &gfx_info, NULL,
+                                            &geom) == VK_SUCCESS);
+         gfx_info.pStages = (VkPipelineShaderStageCreateInfo[]){
+            stages[1], stages[2], stages[3], stages[4] };
+         gfx_info.stageCount = 4U;
+         gfx_info.pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST };
+         gfx_info.pTessellationState = &(VkPipelineTessellationStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+            .patchControlPoints = 3U };
+         assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &gfx_info, NULL,
+                                            &tess) == VK_SUCCESS);
+      }
+
+      const struct pvr_volcanic_pipeline *cp = pvr_volcanic_pipeline_from_handle(comp);
+      const struct pvr_volcanic_pipeline *gp = pvr_volcanic_pipeline_from_handle(gfx);
+      /* Vertex and control stage, evaluation stage, vertex and geometry stage. */
+      const struct pvr_volcanic_pipeline *pre[3] = { NULL };
+      if (!indexed) {
+         pre[0] = pvr_volcanic_pipeline_from_handle(tess)->graphics.tcs_cs_pipeline;
+         pre[1] = pvr_volcanic_pipeline_from_handle(tess)->graphics.tes_cs_pipeline;
+         pre[2] = pvr_volcanic_pipeline_from_handle(geom)->graphics.gs_cs_pipeline;
+         for (unsigned i = 0; i < ARRAY_SIZE(pre); i++) {
+            assert(pre[i]);
+            for (unsigned j = 0; !big && j < ARRAY_SIZE(reads); j++) {
+               assert(test_ubo_preloaded(pre[i]->compute.ubo_sh_spans,
+                                         pre[i]->compute.ubo_sh_span_count,
+                                         reads[j].set, reads[j].binding,
+                                         reads[j].start, 4) == cases[t].compute[j]);
+            }
+         }
+      }
+      const struct {
+         const pco_ubo_sh_span *spans;
+         unsigned count, shareds, dyn_start;
+      } progs[] = {
+         { cp->compute.ubo_sh_spans, cp->compute.ubo_sh_span_count,
+           cp->compute.usc_shareds, cp->compute.dynamic_desc_set_ranges[0].start },
+         { gp->graphics.vs_ubo_sh.spans, gp->graphics.vs_ubo_sh.count,
+           gp->graphics.vs_usc_shareds, gp->graphics.vs_desc_set_dyn_sh_start[0] },
+         { gp->graphics.fs_ubo_sh.spans, gp->graphics.fs_ubo_sh.count,
+           gp->graphics.fs_usc_shareds, gp->graphics.fs_desc_set_dyn_sh_start[0] },
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(progs); i++) {
+         unsigned dwords = 0;
+         for (unsigned j = 0; j < progs[i].count; j++) {
+            dwords += progs[i].spans[j].dword_count;
+            /* Draws have to stay small if the set isn't in shared registers. */
+            assert(!i || progs[i].spans[j].set || !(cases[t].filler > 32 || indexed));
+            assert(progs[i].spans[j].sh_start + progs[i].spans[j].dword_count <=
+                   512 - PCO_VOLCANIC_CONST_POOL_HEADROOM);
+         }
+         assert(progs[i].shareds <= (i && (cases[t].filler > 32 || indexed) ? 64 : 512));
+         if (big) {
+            /* What doesn't fit is still loaded by the shader. */
+            assert(i || (dwords >= 256 && dwords < 800));
+            continue;
+         }
+         for (unsigned j = 0; j < ARRAY_SIZE(reads); j++) {
+            const bool preloaded = test_ubo_preloaded(progs[i].spans, progs[i].count,
+                                                      reads[j].set, reads[j].binding,
+                                                      reads[j].start, 4);
+            const bool expected = i ? cases[t].graphics[j] : cases[t].compute[j];
+            if (preloaded != expected)
+               fprintf(stderr, "dynamic UBO case \"%s\": stage %u read %u: got %d\n",
+                       cases[t].name, i, j, preloaded);
+            assert(preloaded == expected);
+         }
+      }
+
+      VkCommandBuffer cb = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = cpool, .commandBufferCount = 1U,
+      }, &cb) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+
+      /* Rebind the same set with other offsets, return to the first ones, then
+       * switch to the set with the null descriptor.
+       */
+      static const uint32_t offsets[][2] = {
+         { 0, 0 }, { 256, 0 }, { 256, 1024 }, { 0, 0 }, { 256, 1024 },
+      };
+      for (unsigned gfx_pass = 0; gfx_pass < (indexed ? 2 : 4); gfx_pass++) {
+         const VkPipelineBindPoint point =
+            gfx_pass ? VK_PIPELINE_BIND_POINT_GRAPHICS : VK_PIPELINE_BIND_POINT_COMPUTE;
+         if (gfx_pass) {
+            p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+               .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+               .renderArea = { { 0, 0 }, { 64U, 64U } },
+               .layerCount = 1U,
+               .colorAttachmentCount = 1U,
+               .pColorAttachments = &(VkRenderingAttachmentInfo){
+                  .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                  .imageView = view,
+                  .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                  .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+               },
+            });
+            p_vkCmdBindIndexBuffer(cb, buf, 12288, VK_INDEX_TYPE_UINT16);
+         }
+         p_vkCmdBindPipeline(cb, point, (VkPipeline[]){ comp, gfx, tess, geom }[gfx_pass]);
+
+         for (unsigned i = 0; i < ARRAY_SIZE(offsets); i++) {
+            const bool last = i == ARRAY_SIZE(offsets) - 1;
+            const VkDescriptorSet bound[] = { sets[last ? 2 : 0], sets[1] };
+            p_vkCmdBindDescriptorSets(cb, point, layout, 0U, 2U, bound, 2U, offsets[i]);
+
+            struct pvr_buffer_descriptor ubos[2][4] = {
+               { [A] = { buf_va + a.offset, a.range }, [B] = { buf_va + b.offset, b.range },
+                 [C] = { buf_va + c.offset, c.range } },
+               { { buf_va + d.offset, d.range } },
+            };
+            if (last && game)
+               ubos[0][A].size = 0;
+            struct pvr_buffer_descriptor dyn[2] = { ubos[0][A], ubos[0][B] };
+            for (unsigned j = 0; j < 2; j++)
+               ubos[0][A + j].addr += offsets[i][j];
+
+            const struct pvr_volcanic_upload_chunk *pds = &cmd->shared_pds_upload;
+            if (gfx_pass >= 2) {
+               /* The second draw reuses the code and uploads just the DMA data. */
+               uint32_t begin = 0;
+               for (unsigned j = 0; j < 2; j++) {
+                  begin = pds->next_offset;
+                  p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+               }
+               assert(begin < pds->next_offset);
+               const uint32_t *data = test_upload_map(pds, pds->bo->dev_addr.addr + begin);
+               const uint32_t *end = data + (pds->next_offset - begin) / 4;
+               const struct pvr_buffer_descriptor rebased[2] = { ubos[0][A], ubos[0][B] };
+               for (unsigned j = gfx_pass == 2 ? 0 : 2; j < (gfx_pass == 2 ? 2 : 3); j++)
+                  data = test_check_prepass_dma(cmd, pre[j], data, end, ubos, rebased);
+               continue;
+            }
+
+            for (unsigned kind = 0; kind < 3; kind++) {
+               if (gfx_pass) {
+                  if (kind == 0)
+                     p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+                  else if (kind == 1)
+                     p_vkCmdDrawIndexed(cb, 3U, 1U, 0U, 0, 0U);
+                  else
+                     p_vkCmdDrawIndirect(cb, buf, 12800, 1U, 0U);
+                  assert(!cmd->current_sub_cmd->indirect_draws.size);
+                  for (unsigned s = 1; s < 3; s++) {
+                     const struct pvr_volcanic_stage_desc_template *tmpl =
+                        s == 1 ? cmd->caches->last_vs_desc_tmpl
+                               : cmd->caches->last_fs_desc_tmpl;
+                     assert(tmpl && tmpl->pipe == gp);
+                     const uint64_t data_va =
+                        cmd->device->heaps.pds_heap->base_addr.addr + tmpl->data_offset;
+                     const struct test_ubo_dma dma = test_decode_ubo_dma(
+                        cmd, test_upload_map(&cmd->shared_pds_upload, data_va),
+                        tmpl->data_dw / 4, progs[s].shareds);
+                     test_check_ubo_spans(&dma, progs[s].spans, progs[s].count, ubos);
+                     /* Either the address or the last word has the offset. */
+                     for (unsigned j = 0; j < 2; j++) {
+                        const uint32_t *desc = dma.image + progs[s].dyn_start + 4 * j;
+                        assert(desc[2] == dyn[j].size);
+                        assert(!desc[2] ||
+                               (desc[0] | ((uint64_t)desc[1] << 32)) + desc[3] ==
+                                  dyn[j].addr + offsets[i][j]);
+                     }
+                  }
+                  continue;
+               }
+
+               /* The second dispatch reuses the code and uploads just the DMA data. */
+               for (unsigned j = 0; j < 2; j++) {
+                  if (kind == 0)
+                     p_vkCmdDispatch(cb, 1U, 1U, 1U);
+                  else if (kind == 1)
+                     p_vkCmdDispatchBase(cb, 0U, 0U, 0U, 1U, 1U, 1U);
+                  else
+                     p_vkCmdDispatchIndirect(cb, buf, 12800);
+               }
+               const unsigned bursts = test_dispatch_bursts(cp, progs[0].count, ubos) +
+                                       DIV_ROUND_UP(cp->compute.const_pool_count, 64U);
+               assert(bursts <= PVR_VOLCANIC_MAX_DOUTD_BURSTS);
+               const struct test_ubo_dma dma = test_decode_ubo_dma(
+                  cmd, test_upload_map(pds, pds->bo->dev_addr.addr + pds->next_offset -
+                                               bursts * 16),
+                  bursts, progs[0].shareds);
+               test_check_ubo_spans(&dma, progs[0].spans, progs[0].count, ubos);
+               /* The offset is already part of the address. */
+               for (unsigned j = 0; j < 2; j++) {
+                  const uint32_t *desc = dma.image + progs[0].dyn_start + 4 * j;
+                  assert(desc[2] == dyn[j].size && desc[3] == 0);
+                  assert(!desc[2] || (desc[0] | ((uint64_t)desc[1] << 32)) ==
+                                        dyn[j].addr + offsets[i][j]);
+               }
+            }
+         }
+         if (gfx_pass)
+            p_vkCmdEndRendering(cb);
+      }
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+      p_vkDestroyPipeline(device, geom, NULL);
+      p_vkDestroyPipeline(device, tess, NULL);
+      p_vkDestroyPipeline(device, gfx, NULL);
+      p_vkDestroyPipeline(device, comp, NULL);
+      for (unsigned i = 0; i < ARRAY_SIZE(stages); i++)
+         p_vkDestroyShaderModule(device, stages[i].module, NULL);
+      p_vkDestroyDescriptorPool(device, dpool, NULL);
+      p_vkDestroyPipelineLayout(device, layout, NULL);
+      for (unsigned i = 0; i < 2; i++)
+         p_vkDestroyDescriptorSetLayout(device, set_layouts[i], NULL);
+   }
+
+   p_vkDestroyCommandPool(device, cpool, NULL);
+   p_vkDestroyBuffer(device, buf, NULL);
+   p_vkFreeMemory(device, buf_mem, NULL);
+   p_vkDestroyImageView(device, view, NULL);
+   p_vkDestroyImage(device, img, NULL);
+   p_vkFreeMemory(device, img_mem, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   fprintf(stderr, "PASS: dynamic UBO preload (%s%s)\n", bvnc, game ? ", robust" : "");
+}
+
 static void check_dynamic_render_smart_barrier_split(void)
 {
    assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
@@ -34575,6 +35267,10 @@ int main(void)
    check_dynamic_render_smart_barrier_split();
    check_geom_wait_frag_image_reads("70.3.2448.1042");
    check_geom_wait_frag_image_reads("71.2.2448.1212");
+   for (unsigned game = 0; game < 2; game++) {
+      check_dynamic_ubo_preload("70.3.2448.1042", game);
+      check_dynamic_ubo_preload("71.2.2448.1212", game);
+   }
    check_direct_gs_hw_indirect();
    return 0;
 }

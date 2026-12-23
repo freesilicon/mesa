@@ -2374,6 +2374,8 @@ static void pvr_volcanic_init_descriptors_for_stages(
          const struct pvr_descriptor_set_layout_binding *lb =
             &set_layout->bindings[b];
          const bool is_mutable = lb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+         const bool is_cs_dynamic = lb->dynamic_buffer_idx != ~0U &&
+                                    nir->info.stage == MESA_SHADER_COMPUTE;
          desc_set_data->bindings[b].is_mutable = is_mutable;
          desc_set_data->bindings[b].is_img_smp =
             lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
@@ -2385,17 +2387,27 @@ static void pvr_volcanic_init_descriptors_for_stages(
             (is_mutable &&
              (lb->mutable_types_mask &
               BITFIELD_BIT((uint32_t)VK_DESCRIPTOR_TYPE_SAMPLER)));
+         /* Dispatches add the dynamic offset to the address, see
+          * pvr_volcanic_dynamic_buffer(). Draws leave it to the shader.
+          */
          desc_set_data->bindings[b].buffer_offset_is_zero =
             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+            is_cs_dynamic ||
             is_mutable;
+         /* Dynamic buffers are in shared registers even if the rest of the
+          * set is in memory, and can't change once they are bound. Use that
+          * for compute, which includes tessellation and geometry pre-passes.
+          * Vertex and fragment shaders don't preload from such sets: more
+          * shared registers per draw make draws with new offsets slower.
+          */
          desc_set_data->bindings[b].ubo_sh_eligible =
-            !set_layout->in_memory &&
+            (!set_layout->in_memory || is_cs_dynamic) &&
             (lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-             (nir->info.stage != MESA_SHADER_COMPUTE &&
-              lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) &&
+             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) &&
             lb->descriptor_count == 1 &&
-            !(lb->flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
+            !(lb->flags & (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                           VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT));
          desc_set_data->bindings[b].is_inline_ubo =
             lb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
          desc_set_data->bindings[b].is_ubo =
@@ -3988,7 +4000,8 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
                continue;
             const pco_descriptor_set_data *ds = &data->common.desc_sets[set];
             if (binding >= ds->binding_count || !ds->bindings ||
-                ds->in_memory || !ds->bindings[binding].ubo_sh_eligible ||
+                (ds->in_memory && (gfx || ds->bindings[binding].offset != ~0U)) ||
+                !ds->bindings[binding].ubo_sh_eligible ||
                 (gfx && ds->bindings[binding].range.start + 4U > data->common.shareds))
                continue;
 
