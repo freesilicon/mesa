@@ -1084,6 +1084,18 @@ static pco_ref emit_split_ld_chunk(pco_builder *b,
       break;
    }
 
+   case PCO_OP_LD_BLOCK: {
+      pco_ref addr = ld->src[2];
+      if (!pco_ref_is_reg(addr) || pco_ref_get_reg_class(addr) != PCO_REG_CLASS_SHARED)
+         addr = ra_offset_addr64_ref(b, func, addr, byte_off, exec_cnd);
+      pco_ref off = ra_offset_byte_ref(b, func, ld->src[3], byte_off, exec_cnd);
+      pco_ld_block(b, dest, ld->src[0], pco_ref_imm8(chunk_dwords),
+                   addr, off, ld->src[4], ld->src[5],
+                   .olchk = olchk, .exec_cnd = exec_cnd, .end = end,
+                   .atom = atom, .mcu_cache_mode_ld = cache_mode);
+      break;
+   }
+
    default:
       UNREACHABLE("");
    }
@@ -1212,6 +1224,15 @@ static bool split_volcanic_tight_stores(pco_func *func, pco_ra_ctx *ctx)
             pco_vec(&b, addr2, 2, addr_comps, .exec_cnd = exec_cnd);
             base_addr = addr2;
             raw_data = addr_def->src[2];
+
+            /* The vec may have been given e.g. a constant or shared register,
+             * which stores can't use as their data.
+             */
+            if (dwords == 1U && !pco_ref_is_ssa(raw_data)) {
+               pco_ref data = pco_ref_new_ssa32(func);
+               pco_mbyp(&b, data, raw_data, .exec_cnd = exec_cnd);
+               raw_data = data;
+            }
          } else if (pco_ref_get_chans(base_addr) > 2U) {
             pco_ref lo = pco_ref_new_ssa32(func);
             pco_ref hi = pco_ref_new_ssa32(func);
@@ -1326,7 +1347,7 @@ static bool split_wide_vec_loads(pco_func *func, pco_ra_ctx *ctx)
 
    pco_foreach_instr_in_func (instr, func) {
       if (instr->op != PCO_OP_LD_BUFFER && instr->op != PCO_OP_LD &&
-          instr->op != PCO_OP_LD_BOUNDED)
+          instr->op != PCO_OP_LD_BOUNDED && instr->op != PCO_OP_LD_BLOCK)
          continue;
 
       if (!pco_ref_is_ssa(instr->dest[0]) ||
@@ -1399,7 +1420,7 @@ static bool split_wide_vec_loads(pco_func *func, pco_ra_ctx *ctx)
          ld->src[3] = ra_snapshot_temp_scalar(&b, func, ld->src[3], exec_cnd);
       } else {
          ld->src[2] = ra_snapshot_temp_addr64(&b, func, ld->src[2], exec_cnd);
-         if (ld->op == PCO_OP_LD_BOUNDED) {
+         if (ld->op == PCO_OP_LD_BOUNDED || ld->op == PCO_OP_LD_BLOCK) {
             ld->src[3] = ra_snapshot_temp_scalar(&b, func, ld->src[3], exec_cnd);
             ld->src[4] = ra_snapshot_temp_scalar(&b, func, ld->src[4], exec_cnd);
          }
@@ -2223,7 +2244,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
-   /* Make srcs and dests interfere for instructions with repeat > 1. */
+   /* Make srcs and dests interfere for instructions with repeat > 1. Refs that
+    * are part of a vector get their registers from the vector's node.
+    */
    pco_foreach_instr_in_func_rev (instr, func) {
       if (!pco_instr_has_rpt(instr))
          continue;
@@ -2232,8 +2255,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
 
       pco_foreach_instr_dest_ssa (pdest, instr) {
+         struct vec_override *dest_override =
+            _mesa_hash_table_u64_search(overrides, pdest->val);
+         unsigned dest_node = dest_override ? dest_override->ref.val : pdest->val;
+
          pco_foreach_instr_src_ssa (psrc, instr) {
-            ra_add_node_interference(ra_graph, pdest->val, psrc->val);
+            struct vec_override *src_override =
+               _mesa_hash_table_u64_search(overrides, psrc->val);
+            unsigned src_node = src_override ? src_override->ref.val : psrc->val;
+
+            /* Both can be parts of the same vector, at different offsets. */
+            if (dest_node != src_node)
+               ra_add_node_interference(ra_graph, dest_node, src_node);
          }
       }
    }

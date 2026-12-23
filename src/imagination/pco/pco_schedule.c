@@ -1008,10 +1008,13 @@ bool pco_schedule(pco_shader *shader)
        pco_volcanic_wf_tail_enabled()) {
       progress |= schedule_volcanic_fmad_rows(shader);
       progress |= schedule_volcanic_compute_fop_waves(shader);
-      if (shader->data.cs.local_shmem || shader->data.cs.global_shmem) {
-         pco_foreach_func_in_shader (func, shader)
-            progress |= schedule_volcanic_selects(func);
-      }
+   }
+   if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       pco_volcanic_wf_tail_enabled() &&
+       (shader->stage != MESA_SHADER_COMPUTE || shader->data.cs.local_shmem ||
+        shader->data.cs.global_shmem)) {
+      pco_foreach_func_in_shader (func, shader)
+         progress |= schedule_volcanic_selects(func);
    }
    if (shader->data.volcanic.stream_shared_loads &&
        shader->data.volcanic.stream_row_pairs && pco_volcanic_wf_tail_enabled())

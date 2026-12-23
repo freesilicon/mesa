@@ -47,6 +47,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_xfb.h"
 #include "volcanic/pvr_volcanic_diag_telemetry.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "util/os_time.h"
@@ -492,6 +493,18 @@ pvr_volcanic_pending_ts_get_value(int sync_fd,
    return true;
 }
 
+/* The application gets this error without the device being marked as lost, so
+ * nothing else logs the reason.
+ */
+static VkResult pvr_query_device_lost(struct pvr_device *device,
+                                      uint32_t query_idx,
+                                      const char *what,
+                                      int value)
+{
+   mesa_loge("query %u: device lost: %s (%d)", query_idx, what, value);
+   return vk_error(device, VK_ERROR_DEVICE_LOST);
+}
+
 VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
                                             struct pvr_query_pool *pool,
                                             uint32_t query_idx,
@@ -515,14 +528,18 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
       ret = poll(&pfd, 1, 0);
    } while (ret < 0 && errno == EINTR);
    if (ret < 0) {
+      const int err = errno;
       mtx_unlock(&pool->volcanic_ts_mtx);
-      return vk_error(device, VK_ERROR_DEVICE_LOST);
+      return pvr_query_device_lost(device, query_idx, "fence poll errno", err);
    }
    if (ret > 0) {
       if (pfd.revents & (POLLERR | POLLNVAL)) {
          pvr_query_pool_clear_pending_locked(pool, query_idx);
          mtx_unlock(&pool->volcanic_ts_mtx);
-         return vk_error(device, VK_ERROR_DEVICE_LOST);
+         return pvr_query_device_lost(device,
+                                      query_idx,
+                                      "fence poll revents",
+                                      pfd.revents);
       }
       ready = (pfd.revents & POLLIN) != 0;
    }
@@ -534,7 +551,10 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
          const uint64_t now = (uint64_t)os_time_get_nano();
          if (now >= abs_timeout) {
             mtx_unlock(&pool->volcanic_ts_mtx);
-            return vk_error(device, VK_ERROR_DEVICE_LOST);
+            return pvr_query_device_lost(device,
+                                         query_idx,
+                                         "fence timeout, seconds",
+                                         (int)PVR_WAIT_TIMEOUT);
          }
          const int timeout_ms =
             (int)MIN2((abs_timeout - now) / 1000000ULL + 1ULL, 1000ULL);
@@ -542,14 +562,21 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
          if (ret < 0) {
             if (errno == EINTR)
                continue;
+            const int err = errno;
             mtx_unlock(&pool->volcanic_ts_mtx);
-            return vk_error(device, VK_ERROR_DEVICE_LOST);
+            return pvr_query_device_lost(device,
+                                         query_idx,
+                                         "fence poll errno",
+                                         err);
          }
          if (ret > 0) {
             if (pfd.revents & (POLLERR | POLLNVAL)) {
                pvr_query_pool_clear_pending_locked(pool, query_idx);
                mtx_unlock(&pool->volcanic_ts_mtx);
-               return vk_error(device, VK_ERROR_DEVICE_LOST);
+               return pvr_query_device_lost(device,
+                                            query_idx,
+                                            "fence poll revents",
+                                            pfd.revents);
             }
             ready = (pfd.revents & POLLIN) != 0;
             if (ready)
@@ -567,7 +594,10 @@ VkResult pvr_query_pool_resolve_volcanic_ts(struct pvr_device *device,
                    fd, &pool->volcanic_pending_ts[query_idx], &ts_ns)) {
                pvr_query_pool_clear_pending_locked(pool, query_idx);
                mtx_unlock(&pool->volcanic_ts_mtx);
-               return vk_error(device, VK_ERROR_DEVICE_LOST);
+               return pvr_query_device_lost(device,
+                                            query_idx,
+                                            "job failed, sync fd",
+                                            fd);
             }
             volatile uint64_t *ts_out =
                pvr_bo_suballoc_get_map_addr(pool->result_buffer);
@@ -649,7 +679,10 @@ static VkResult pvr_wait_for_available(struct pvr_device *device,
          return VK_SUCCESS;
    }
 
-   return vk_error(device, VK_ERROR_DEVICE_LOST);
+   return pvr_query_device_lost(device,
+                                query_idx,
+                                "not available, timeout in seconds",
+                                (int)PVR_WAIT_TIMEOUT);
 }
 
 #undef NSEC_PER_SEC

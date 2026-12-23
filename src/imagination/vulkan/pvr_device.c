@@ -440,7 +440,7 @@ VkResult pvr_AllocateMemory(VkDevice _device,
          ws_flags |= PVR_WINSYS_BO_FLAG_GPU_UNCACHED;
 
       while (!pvr_device_charge_memory(device, aligned_alloc_size, false)) {
-         if (!device->ws->is_volcanic || !pvr_volcanic_shmem_pool_trim(device)) {
+         if (!device->ws->is_volcanic || !pvr_volcanic_scratch_trim(device)) {
             result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
             goto err_vk_device_memory_destroy;
          }
@@ -864,6 +864,7 @@ VkResult pvr_CreateEvent(VkDevice _device,
    if (!event)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   simple_mtx_init(&event->mtx, mtx_plain);
    event->sync = NULL;
    event->state = PVR_EVENT_STATE_RESET_BY_HOST;
 
@@ -884,8 +885,27 @@ void pvr_DestroyEvent(VkDevice _device,
 
    if (event->sync)
       vk_sync_destroy(&device->vk, event->sync);
+   simple_mtx_destroy(&event->mtx);
 
    vk_object_free(&device->vk, pAllocator, event);
+}
+
+/* Called by a queue which sets or resets the event once sync signals. Takes
+ * ownership of the sync.
+ */
+void pvr_event_set_sync(struct pvr_device *device,
+                        struct pvr_event *event,
+                        struct vk_sync *sync,
+                        enum pvr_event_state state)
+{
+   simple_mtx_lock(&event->mtx);
+   struct vk_sync *old_sync = event->sync;
+   event->sync = sync;
+   event->state = state;
+   simple_mtx_unlock(&event->mtx);
+
+   if (old_sync)
+      vk_sync_destroy(&device->vk, old_sync);
 }
 
 VkResult pvr_GetEventStatus(VkDevice _device, VkEvent _event)
@@ -894,10 +914,13 @@ VkResult pvr_GetEventStatus(VkDevice _device, VkEvent _event)
    VK_FROM_HANDLE(pvr_event, event, _event);
    VkResult result;
 
+   simple_mtx_lock(&event->mtx);
    switch (event->state) {
    case PVR_EVENT_STATE_SET_BY_DEVICE:
-      if (!event->sync)
-         return VK_EVENT_RESET;
+      if (!event->sync) {
+         result = VK_EVENT_RESET;
+         break;
+      }
 
       result =
          vk_sync_wait(&device->vk, event->sync, 0U, VK_SYNC_WAIT_COMPLETE, 0);
@@ -905,8 +928,10 @@ VkResult pvr_GetEventStatus(VkDevice _device, VkEvent _event)
       break;
 
    case PVR_EVENT_STATE_RESET_BY_DEVICE:
-      if (!event->sync)
-         return VK_EVENT_RESET;
+      if (!event->sync) {
+         result = VK_EVENT_RESET;
+         break;
+      }
 
       result =
          vk_sync_wait(&device->vk, event->sync, 0U, VK_SYNC_WAIT_COMPLETE, 0);
@@ -924,42 +949,41 @@ VkResult pvr_GetEventStatus(VkDevice _device, VkEvent _event)
    default:
       UNREACHABLE("Event object in unknown state");
    }
+   simple_mtx_unlock(&event->mtx);
 
    return result;
 }
 
 VkResult pvr_SetEvent(VkDevice _device, VkEvent _event)
 {
+   VK_FROM_HANDLE(pvr_device, device, _device);
    VK_FROM_HANDLE(pvr_event, event, _event);
+   VkResult result = VK_SUCCESS;
 
-   if (event->sync) {
-      VK_FROM_HANDLE(pvr_device, device, _device);
+   simple_mtx_lock(&event->mtx);
+   if (event->sync)
+      result = vk_sync_signal(&device->vk, event->sync, 0);
+   if (result == VK_SUCCESS)
+      event->state = PVR_EVENT_STATE_SET_BY_HOST;
+   simple_mtx_unlock(&event->mtx);
 
-      const VkResult result = vk_sync_signal(&device->vk, event->sync, 0);
-      if (result != VK_SUCCESS)
-         return result;
-   }
-
-   event->state = PVR_EVENT_STATE_SET_BY_HOST;
-
-   return VK_SUCCESS;
+   return result;
 }
 
 VkResult pvr_ResetEvent(VkDevice _device, VkEvent _event)
 {
+   VK_FROM_HANDLE(pvr_device, device, _device);
    VK_FROM_HANDLE(pvr_event, event, _event);
+   VkResult result = VK_SUCCESS;
 
-   if (event->sync) {
-      VK_FROM_HANDLE(pvr_device, device, _device);
+   simple_mtx_lock(&event->mtx);
+   if (event->sync)
+      result = vk_sync_reset(&device->vk, event->sync);
+   if (result == VK_SUCCESS)
+      event->state = PVR_EVENT_STATE_RESET_BY_HOST;
+   simple_mtx_unlock(&event->mtx);
 
-      const VkResult result = vk_sync_reset(&device->vk, event->sync);
-      if (result != VK_SUCCESS)
-         return result;
-   }
-
-   event->state = PVR_EVENT_STATE_RESET_BY_HOST;
-
-   return VK_SUCCESS;
+   return result;
 }
 
 /* Buffer functions. */

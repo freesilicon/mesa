@@ -1674,17 +1674,16 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_push_set push_set_compute;
    struct util_dynarray push_set_snapshots;
 
-   /* Cached per-command-buffer GPU scratch BO for shaders with common.scratch > 0.
-    * All shaders which use it get the same number of bytes per instance.
+   /* References to the device's memory for shaders with common.scratch > 0 and
+    * with spilled_temps > 0. Other command buffers use the same memory, see
+    * pvr_volcanic_shared_scratch_get().
     */
-   struct pvr_bo *scratch_bo;
-   unsigned scratch_bo_stride;
-
-   /* Cached per-command-buffer GPU spill BO for shaders with spilled_temps > 0.
-    * All shaders which use it get the same number of bytes per instance.
+   struct pvr_volcanic_shared_scratch scratch;
+   struct pvr_volcanic_shared_scratch spill;
+   /* What earlier shaders in this command buffer use, if later ones need more.
+    * These are also shared, so they can't be on bo_list.
     */
-   struct pvr_bo *spill_bo;
-   unsigned spill_bo_stride;
+   struct util_dynarray outgrown_scratch_bos;
 
    /* Cached per-command-buffer per-slot BOs for FS/VS subgroup cross-lane scratch,
     * as struct pvr_volcanic_slot_bo. There is one for each stride: unlike for the
@@ -1995,6 +1994,15 @@ void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx);
 VkResult pvr_volcanic_scratch_bo_alloc(struct pvr_device *device,
                                        uint64_t size,
                                        struct pvr_bo **bo_out);
+VkResult
+pvr_volcanic_shared_scratch_get(struct pvr_device *device,
+                                struct pvr_volcanic_shared_scratch *shared,
+                                uint32_t min_stride,
+                                struct pvr_volcanic_shared_scratch *out);
+bool pvr_volcanic_shared_scratch_is_current(
+   struct pvr_device *device,
+   const struct pvr_volcanic_shared_scratch *shared,
+   const struct pvr_bo *bo);
 void pvr_volcanic_shmem_pool_fini(struct pvr_device *device);
 void pvr_volcanic_shmem_pool_free_unquiesced_host(struct pvr_device *device);
 

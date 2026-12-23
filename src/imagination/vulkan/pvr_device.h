@@ -87,6 +87,7 @@ enum pvr_volcanic_transfer_prog_kind {
    PVR_VOLCANIC_XFER_PROG_COPY_1D_1B = 0,
    PVR_VOLCANIC_XFER_PROG_COPY_1D_4B,
    PVR_VOLCANIC_XFER_PROG_COPY_1D_16B,
+   PVR_VOLCANIC_XFER_PROG_COPY_1D_128B,
    PVR_VOLCANIC_XFER_PROG_COPY_3D_1B,
    PVR_VOLCANIC_XFER_PROG_COPY_3D_4B,
    PVR_VOLCANIC_XFER_PROG_COPY_3D_16B,
@@ -111,6 +112,11 @@ struct pvr_volcanic_deferred_mem_bo {
    struct list_head link;
    struct pvr_winsys_bo *bo;
    bool host_mapped;
+};
+
+struct pvr_volcanic_shared_scratch {
+   struct pvr_bo *bo;
+   uint32_t stride; /* Bytes per hardware instance. */
 };
 
 struct pvr_device {
@@ -156,6 +162,13 @@ struct pvr_device {
    unsigned compute_shmem_idle_count;
    bool compute_spill_debug_pending;
    struct {
+      /* Backs spilled registers and private memory of all command buffers, see
+       * pvr_volcanic_shared_scratch_get(). Protected by shared_scratch_mtx.
+       */
+      simple_mtx_t shared_scratch_mtx;
+      struct pvr_volcanic_shared_scratch shared_spill;
+      struct pvr_volcanic_shared_scratch shared_private;
+
       struct vk_device_dispatch_table command_dispatch;
       unsigned cdm_bisect;
       enum pvr_volcanic_cdm_fence_mode cdm_fence_mode;
@@ -177,6 +190,7 @@ struct pvr_device {
       bool dump_rgn;
       bool load_tile_clip;
       bool region_clip;
+      bool robust_gfx_ssbos;
       const char *g4a2_bisect;
       bool elide_noop_zls;
       bool fbcdc_enable;
@@ -490,7 +504,12 @@ void pvr_device_release_memory(struct pvr_device *device,
                                uint64_t size,
                                bool scratch);
 
-bool pvr_volcanic_shmem_pool_trim(struct pvr_device *device);
+void pvr_event_set_sync(struct pvr_device *device,
+                        struct pvr_event *event,
+                        struct vk_sync *sync,
+                        enum pvr_event_state state);
+
+bool pvr_volcanic_scratch_trim(struct pvr_device *device);
 
 static inline struct pvr_device *vk_to_pvr_device(struct vk_device *device)
 {

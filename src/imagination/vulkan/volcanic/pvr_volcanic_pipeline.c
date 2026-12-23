@@ -328,8 +328,11 @@ pvr_volcanic_hash_pipeline_layout(struct mesa_blake3 *ctx,
    const bool null_descriptor = layout->base.device->enabled_features.nullDescriptor;
    const bool robust_image_access2 =
       layout->base.device->enabled_features.robustImageAccess2;
+   const bool robust_gfx_ssbos =
+      container_of(layout->base.device, struct pvr_device, vk)->volcanic.robust_gfx_ssbos;
    _mesa_blake3_update(ctx, &null_descriptor, sizeof(null_descriptor));
    _mesa_blake3_update(ctx, &robust_image_access2, sizeof(robust_image_access2));
+   _mesa_blake3_update(ctx, &robust_gfx_ssbos, sizeof(robust_gfx_ssbos));
    _mesa_blake3_update(ctx, &layout->set_count, sizeof(layout->set_count));
    _mesa_blake3_update(ctx, &layout->push_range_count,
                        sizeof(layout->push_range_count));
@@ -2353,6 +2356,12 @@ static void pvr_volcanic_init_descriptors_for_stages(
    data->common.null_descriptor = layout->base.device->enabled_features.nullDescriptor;
    data->common.robust_image_access2 =
       layout->base.device->enabled_features.robustImageAccess2;
+   /* Pre-passes for tessellation and geometry shaders are compute shaders, but
+    * use the descriptors of graphics stages.
+    */
+   data->common.robust_ssbo_access =
+      !(desc_stage_mask & VK_SHADER_STAGE_COMPUTE_BIT) &&
+      container_of(layout->base.device, struct pvr_device, vk)->volcanic.robust_gfx_ssbos;
    for (unsigned s = 0; s < layout->set_count; ++s) {
       if (!layout->set_layouts[s])
          continue;
@@ -3076,6 +3085,20 @@ static bool lower_fragcoord_xy(nir_builder *b, nir_intrinsic_instr *intr, void *
    return true;
 }
 
+/* Without room for the varying, take the sample position. The registers with the
+ * pixel position are relative to the tile. Go back to the center of the pixel.
+ */
+static bool center_fragcoord_xy(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (!is_fragcoord_xy(intr))
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *center = nir_fadd_imm(b, nir_ffloor(b, &intr->def), 0.5f);
+   nir_def_rewrite_uses_after(&intr->def, center);
+   return true;
+}
+
 static bool export_clip_xy(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    const struct fragcoord_state *state = data;
@@ -3136,6 +3159,19 @@ static void lower_fragment(struct pvr_volcanic_pipeline *pipeline,
    pco_lower_nir(ctx, fs, data);
 }
 
+/* Vertices of up to 128 components work. Beyond that the fragment job locks
+ * up. Applications can use all of them, so only take two if they are free.
+ */
+#define PVR_VOLCANIC_MAX_VERTEX_OUTPUT_COMPONENTS 128U
+
+static bool has_room_for_clip_xy(nir_shader *vs)
+{
+   unsigned comps = 0U;
+   nir_foreach_shader_out_variable (var, vs)
+      comps += glsl_get_component_slots(var->type);
+   return comps + 2U <= PVR_VOLCANIC_MAX_VERTEX_OUTPUT_COMPONENTS;
+}
+
 static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
                                   nir_shader *vs, nir_shader *fs, pco_data *fs_data)
 {
@@ -3150,8 +3186,12 @@ static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
 
    uint32_t free_slots = ~(generic_varying_mask(vs, nir_var_shader_out) |
                            generic_varying_mask(fs, nir_var_shader_in));
-   if (!free_slots)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (!free_slots || !has_room_for_clip_xy(vs)) {
+      fs_data->fs.fragcoord_from_sample = true;
+      nir_shader_intrinsics_pass(fs, center_fragcoord_xy,
+                                 nir_metadata_control_flow, NULL);
+      return VK_SUCCESS;
+   }
    struct fragcoord_state state = {
       .location = VARYING_SLOT_VAR0 + u_bit_scan(&free_slots),
       .vp_start = MAX2(fs_data->common.preamble.count, fs_data->common.shareds),
@@ -3982,7 +4022,7 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != pco_ubo_sh_load_op(&data->common) ||
+            if (!pco_is_ubo_sh_load(&data->common, intr->intrinsic) ||
                 !nir_src_is_const(intr->src[0]) ||
                 !nir_src_is_const(intr->src[1]) ||
                 intr->def.bit_size != 32U ||

@@ -176,6 +176,9 @@ typedef struct _pco_fs_data {
    pco_range shmem;
    bool global_shmem;
    uint32_t global_shmem_size;
+
+   /** Read gl_FragCoord.xy from the sample position, not the pixel position. */
+   bool fragcoord_from_sample;
 } pco_fs_data;
 
 #define PCO_VOLCANIC_MAX_UBO_SH_SPANS 24U
@@ -363,6 +366,7 @@ typedef struct _pco_common_data {
    } uses;
 
    bool robust_buffer_access;
+   bool robust_ssbo_access; /** Check SSBOs even without robust_buffer_access. */
    bool robust_image_access2;
    bool null_descriptor;
    bool image_2d_view_of_3d;
@@ -374,10 +378,11 @@ typedef struct _pco_common_data {
  * SSBOs. Only a static UBO binding can own a span. Never match an ordinary
  * robust load_ubo: it may be a widened subword read in a partial dword.
  */
-static inline nir_intrinsic_op pco_ubo_sh_load_op(const pco_common_data *common)
+static inline bool pco_is_ubo_sh_load(const pco_common_data *common, nir_intrinsic_op op)
 {
-   return common->robust_buffer_access ? nir_intrinsic_load_ssbo_bounded_pco
-                                       : nir_intrinsic_load_ubo;
+   return common->robust_buffer_access ? op == nir_intrinsic_load_ssbo_bounded_pco ||
+                                         op == nir_intrinsic_load_ssbo_block_pco
+                                       : op == nir_intrinsic_load_ubo;
 }
 
 /** PCO shader data. */
