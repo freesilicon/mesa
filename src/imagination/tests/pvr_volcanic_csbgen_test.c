@@ -2253,6 +2253,35 @@ int main(void)
                  pvr_volcanic_compute_usc_common_size(16 + 4084, true) == 65 &&
                  pvr_volcanic_compute_usc_common_size(16 + 4096, true) == 65,
                  "round WorkGroupID prefix and tile together in 64-byte units");
+
+      /* Workgroups with several tasks: 128 units per cluster, and two halves
+       * of 480 registers for the temps.
+       */
+      test_check(pvr_volcanic_compute_barrier_common_size(128U, 128U, 91U, 4U) == 0U &&
+                 pvr_volcanic_compute_barrier_common_size(1U, 128U, 240U, 4U) == 0U,
+                 "a single task can't wait for another one");
+      test_check(pvr_volcanic_compute_barrier_common_size(256U, 128U, 91U, 4U) == 26U,
+                 "5 tasks of 96 registers per half allow 4 workgroups");
+      test_check(pvr_volcanic_compute_barrier_common_size(256U, 128U, 110U, 4U) == 33U,
+                 "4 tasks of 120 registers per half allow 3 workgroups");
+      test_check(pvr_volcanic_compute_barrier_common_size(256U, 128U, 240U, 4U) == 65U,
+                 "one workgroup is always possible");
+      for (uint32_t tasks = 2U; tasks <= 8U; tasks++) {
+         for (uint32_t temps = 0U; temps <= 248U; temps++) {
+            const uint32_t units = pvr_volcanic_compute_barrier_common_size(
+               tasks * 128U - 1U, 128U, temps, 4U);
+            const uint32_t half_tasks = 480U / ALIGN_POT(temps + 4U, 8U);
+            const uint32_t workgroups = 128U / units;
+            /* Waiting tasks leave space for one more, or there are none of
+             * other workgroups.
+             */
+            if (workgroups < 1U ||
+                (workgroups > 1U && workgroups * (tasks - 1U) >= half_tasks)) {
+               test_check(false, "workgroups with barriers make progress");
+            }
+         }
+      }
+
       for (unsigned i = 0; i < ARRAY_SIZE(csf4_cases); ++i) {
          const uint32_t usc_coeffs = csf4_cases[i].global_shmem && csf4_cases[i].wg_x > 128U ? 4U : 0U;
          struct pvr_volcanic_cdm_kernel_info cinfo = {

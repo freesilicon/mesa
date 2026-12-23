@@ -1601,6 +1601,8 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
 
       if (data->common.robust_buffer_access)
          vectorize_opts.robust_modes = nir_var_mem_ubo | nir_var_mem_ssbo;
+      else if (data->common.robust_ssbo_access)
+         vectorize_opts.robust_modes = nir_var_mem_ssbo;
 
       pco_diag_set_substep(24U);
       NIR_PASS(progress, nir, nir_opt_load_store_vectorize, &vectorize_opts);
@@ -3648,7 +3650,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       }
       const bool tiled_compute = nir->info.stage == MESA_SHADER_COMPUTE &&
                                  effective_shared_size >= 1536;
-      if (data->common.robust_buffer_access || tiled_compute) {
+      const bool robust_ssbos = data->common.robust_buffer_access ||
+                                data->common.robust_ssbo_access;
+      if (robust_ssbos || tiled_compute) {
          /* Tiled compute can fetch beyond the logical matrix dimensions.
           * Guard the original access before widening subword loads to
           * dwords so a halfword at the end of a descriptor stays readable.
@@ -3685,7 +3689,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                &(nir_load_store_vectorize_options){
                   .modes = nir_var_mem_shared | nir_var_mem_ssbo,
                   .callback = vectorize_volcanic_packed_io,
-                  .robust_modes = data->common.robust_buffer_access ? nir_var_mem_ssbo : 0,
+                  .robust_modes = robust_ssbos ? nir_var_mem_ssbo : 0,
                });
       NIR_PASS(_,
                nir,

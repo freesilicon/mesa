@@ -34,6 +34,7 @@
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/libsync.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "util/os_time.h"
@@ -1435,6 +1436,7 @@ pvr_volcanic_clone_shmem_sub_cmd(struct pvr_device *device,
          }
       }
       if (!found) {
+         mesa_loge("compute control stream link to clone not found");
          result = vk_error(device, VK_ERROR_DEVICE_LOST);
          goto out_free_arrays;
       }
@@ -1510,6 +1512,7 @@ pvr_volcanic_clone_shmem_sub_cmd(struct pvr_device *device,
       if (!target_csb ||
           patch->csb_kernel_dword_off + 8U >
              target_csb->bo->size / sizeof(uint32_t)) {
+         mesa_loge("compute control stream to patch not found");
          result = vk_error(device, VK_ERROR_DEVICE_LOST);
          goto out_free_arrays;
       }
@@ -2826,12 +2829,12 @@ static VkResult pvr_volcanic_process_event_sub_cmd(
          return result;
       }
 
-      if (event->sync)
-         vk_sync_destroy(&device->vk, event->sync);
-      event->sync = signal_sync;
-      event->state = (sub_cmd->event_type == PVR_EVENT_TYPE_SET)
-                        ? PVR_EVENT_STATE_SET_BY_DEVICE
-                        : PVR_EVENT_STATE_RESET_BY_DEVICE;
+      pvr_event_set_sync(device,
+                         event,
+                         signal_sync,
+                         sub_cmd->event_type == PVR_EVENT_TYPE_SET
+                            ? PVR_EVENT_STATE_SET_BY_DEVICE
+                            : PVR_EVENT_STATE_RESET_BY_DEVICE);
       return VK_SUCCESS;
    }
 
@@ -2841,6 +2844,9 @@ static VkResult pvr_volcanic_process_event_sub_cmd(
       if (!waits)
          return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+      /* No need to lock the events: Only submissions to this queue replace
+       * their syncs, as events don't work across queues.
+       */
       uint32_t wait_count = 0U;
       for (uint32_t i = 0U; i < sub_cmd->wait_event_count; i++) {
          struct pvr_event *event = sub_cmd->wait_events[i];
@@ -2918,8 +2924,7 @@ pvr_volcanic_wait_pending_sync_fd(struct pvr_queue *queue, int sync_fd)
       };
       const int ret = poll(&pfd, 1, timeout_ms);
       if (ret > 0) {
-         if ((pfd.revents & (POLLERR | POLLNVAL)) ||
-             pvr_sync_fd_check_status(sync_fd) < 0) {
+         if (pvr_sync_fd_check_revents(sync_fd, pfd.revents) < 0) {
             pvr_volcanic_mark_unquiesced_loss(device);
             return vk_device_set_lost(&device->vk,
                                       "render-target slot fence error");
@@ -3622,6 +3627,7 @@ pvr_volcanic_rt_try_overflow_locked(struct pvr_queue *queue,
    int ret = pending ? poll(fds, pending, 0) : 0;
    /* As in pvr_sync_fd_poll_ready(), transient errors mean not ready. */
    if (ret < 0 && errno != EINTR && errno != EAGAIN) {
+      pvr_sync_fd_log_error(-1, "poll errno", errno, strerror(errno));
       fence_error = true;
       goto out;
    }
@@ -3632,8 +3638,7 @@ pvr_volcanic_rt_try_overflow_locked(struct pvr_queue *queue,
          continue;
 
       struct pvr_rt_dataset *rt = cache[candidates[i]].rt_dataset;
-      fence_error = (fds[i].revents & (POLLERR | POLLNVAL)) ||
-                    pvr_sync_fd_check_status(fds[i].fd) < 0;
+      fence_error = pvr_sync_fd_check_revents(fds[i].fd, fds[i].revents) < 0;
       close(fds[i].fd);
       rt->rt_datas[rt->rt_data_idx].inflight_sync_fd = -1;
       const uint64_t retired_hint = pvr_volcanic_rt_update_next_hint_locked(rt);
@@ -6686,11 +6691,12 @@ pvr_volcanic_wait_sync_fd_blocking(struct pvr_device *device, int fd)
       ret = poll(&pfd, 1, -1);
    } while (ret < 0 && errno == EINTR);
    PVR_DIAG_OP_END(diag_tok);
-   if (ret <= 0 || (pfd.revents & (POLLERR | POLLNVAL)) ||
-       pvr_sync_fd_check_status(fd) < 0) {
+   if (ret <= 0 || pvr_sync_fd_check_revents(fd, pfd.revents) < 0) {
+      const int err = errno;
       pvr_volcanic_mark_unquiesced_loss(device);
       return vk_device_set_lost(&device->vk,
-                                "speculative tess sync_file wait failed");
+                                "speculative tess sync_file wait failed (%d)",
+                                err);
    }
    return VK_SUCCESS;
 }

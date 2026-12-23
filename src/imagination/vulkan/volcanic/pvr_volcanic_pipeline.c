@@ -328,8 +328,11 @@ pvr_volcanic_hash_pipeline_layout(struct mesa_blake3 *ctx,
    const bool null_descriptor = layout->base.device->enabled_features.nullDescriptor;
    const bool robust_image_access2 =
       layout->base.device->enabled_features.robustImageAccess2;
+   const bool robust_gfx_ssbos =
+      container_of(layout->base.device, struct pvr_device, vk)->volcanic.robust_gfx_ssbos;
    _mesa_blake3_update(ctx, &null_descriptor, sizeof(null_descriptor));
    _mesa_blake3_update(ctx, &robust_image_access2, sizeof(robust_image_access2));
+   _mesa_blake3_update(ctx, &robust_gfx_ssbos, sizeof(robust_gfx_ssbos));
    _mesa_blake3_update(ctx, &layout->set_count, sizeof(layout->set_count));
    _mesa_blake3_update(ctx, &layout->push_range_count,
                        sizeof(layout->push_range_count));
@@ -2353,6 +2356,12 @@ static void pvr_volcanic_init_descriptors_for_stages(
    data->common.null_descriptor = layout->base.device->enabled_features.nullDescriptor;
    data->common.robust_image_access2 =
       layout->base.device->enabled_features.robustImageAccess2;
+   /* Pre-passes for tessellation and geometry shaders are compute shaders, but
+    * use the descriptors of graphics stages.
+    */
+   data->common.robust_ssbo_access =
+      !(desc_stage_mask & VK_SHADER_STAGE_COMPUTE_BIT) &&
+      container_of(layout->base.device, struct pvr_device, vk)->volcanic.robust_gfx_ssbos;
    for (unsigned s = 0; s < layout->set_count; ++s) {
       if (!layout->set_layouts[s])
          continue;
@@ -2374,6 +2383,7 @@ static void pvr_volcanic_init_descriptors_for_stages(
          const struct pvr_descriptor_set_layout_binding *lb =
             &set_layout->bindings[b];
          const bool is_mutable = lb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+         const bool is_dynamic = lb->dynamic_buffer_idx != ~0U;
          desc_set_data->bindings[b].is_mutable = is_mutable;
          desc_set_data->bindings[b].is_img_smp =
             lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
@@ -2385,17 +2395,28 @@ static void pvr_volcanic_init_descriptors_for_stages(
             (is_mutable &&
              (lb->mutable_types_mask &
               BITFIELD_BIT((uint32_t)VK_DESCRIPTOR_TYPE_SAMPLER)));
+         /* Dispatches add the dynamic offset to the address, see
+          * pvr_volcanic_dynamic_buffer(). Draws leave it to the shader.
+          */
          desc_set_data->bindings[b].buffer_offset_is_zero =
             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+            (is_dynamic && nir->info.stage == MESA_SHADER_COMPUTE) ||
             is_mutable;
+         /* Dynamic buffers are in shared registers even if the rest of the
+          * set is in memory, and can't change once they are bound. Compute,
+          * which includes tessellation and geometry pre-passes, preloads from
+          * them. Vertex and fragment shaders only get loads which are bounds
+          * checked without branches, see pvr_volcanic_setup_ubo_sh_spans():
+          * more shared registers per draw make draws with new offsets slower.
+          */
          desc_set_data->bindings[b].ubo_sh_eligible =
-            !set_layout->in_memory &&
+            (!set_layout->in_memory || is_dynamic) &&
             (lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-             (nir->info.stage != MESA_SHADER_COMPUTE &&
-              lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) &&
+             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) &&
             lb->descriptor_count == 1 &&
-            !(lb->flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
+            !(lb->flags & (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                           VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT));
          desc_set_data->bindings[b].is_inline_ubo =
             lb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
          desc_set_data->bindings[b].is_ubo =
@@ -2409,6 +2430,11 @@ static void pvr_volcanic_init_descriptors_for_stages(
          desc_set_data->bindings[b].tex_slot_offset =
             (lb->tex_state_offset != ~0U) ? (lb->tex_state_offset >> 4) : ~0U;
          desc_set_data->bindings[b].tex_slot_stride = lb->tex_state_stride >> 4;
+         /* Draws add the dynamic offset to the address, see
+          * pvr_volcanic_write_dynamic_desc().
+          */
+         if (is_dynamic && nir->info.stage != MESA_SHADER_COMPUTE)
+            desc_set_data->bindings[b].buffer_offset_is_zero = true;
       }
    }
 }
@@ -3059,6 +3085,20 @@ static bool lower_fragcoord_xy(nir_builder *b, nir_intrinsic_instr *intr, void *
    return true;
 }
 
+/* Without room for the varying, take the sample position. The registers with the
+ * pixel position are relative to the tile. Go back to the center of the pixel.
+ */
+static bool center_fragcoord_xy(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (!is_fragcoord_xy(intr))
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *center = nir_fadd_imm(b, nir_ffloor(b, &intr->def), 0.5f);
+   nir_def_rewrite_uses_after(&intr->def, center);
+   return true;
+}
+
 static bool export_clip_xy(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    const struct fragcoord_state *state = data;
@@ -3119,6 +3159,19 @@ static void lower_fragment(struct pvr_volcanic_pipeline *pipeline,
    pco_lower_nir(ctx, fs, data);
 }
 
+/* Vertices of up to 128 components work. Beyond that the fragment job locks
+ * up. Applications can use all of them, so only take two if they are free.
+ */
+#define PVR_VOLCANIC_MAX_VERTEX_OUTPUT_COMPONENTS 128U
+
+static bool has_room_for_clip_xy(nir_shader *vs)
+{
+   unsigned comps = 0U;
+   nir_foreach_shader_out_variable (var, vs)
+      comps += glsl_get_component_slots(var->type);
+   return comps + 2U <= PVR_VOLCANIC_MAX_VERTEX_OUTPUT_COMPONENTS;
+}
+
 static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
                                   nir_shader *vs, nir_shader *fs, pco_data *fs_data)
 {
@@ -3133,8 +3186,12 @@ static VkResult link_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
 
    uint32_t free_slots = ~(generic_varying_mask(vs, nir_var_shader_out) |
                            generic_varying_mask(fs, nir_var_shader_in));
-   if (!free_slots)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (!free_slots || !has_room_for_clip_xy(vs)) {
+      fs_data->fs.fragcoord_from_sample = true;
+      nir_shader_intrinsics_pass(fs, center_fragcoord_xy,
+                                 nir_metadata_control_flow, NULL);
+      return VK_SUCCESS;
+   }
    struct fragcoord_state state = {
       .location = VARYING_SLOT_VAR0 + u_bit_scan(&free_slots),
       .vp_start = MAX2(fs_data->common.preamble.count, fs_data->common.shareds),
@@ -3983,7 +4040,8 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
                continue;
             const pco_descriptor_set_data *ds = &data->common.desc_sets[set];
             if (binding >= ds->binding_count || !ds->bindings ||
-                ds->in_memory || !ds->bindings[binding].ubo_sh_eligible ||
+                (ds->in_memory && (gfx || ds->bindings[binding].offset != ~0U)) ||
+                !ds->bindings[binding].ubo_sh_eligible ||
                 (gfx && ds->bindings[binding].range.start + 4U > data->common.shareds))
                continue;
 

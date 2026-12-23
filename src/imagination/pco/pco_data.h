@@ -176,6 +176,9 @@ typedef struct _pco_fs_data {
    pco_range shmem;
    bool global_shmem;
    uint32_t global_shmem_size;
+
+   /** Read gl_FragCoord.xy from the sample position, not the pixel position. */
+   bool fragcoord_from_sample;
 } pco_fs_data;
 
 #define PCO_VOLCANIC_MAX_UBO_SH_SPANS 24U
@@ -275,7 +278,9 @@ typedef struct _pco_binding_data {
    /** The uploaded buffer base already includes the binding offset. */
    bool buffer_offset_is_zero;
 
-   /** A single UBO eligible for a direct DOUTD preload. */
+   /** A single UBO, whose loads are bounds checked without branches so that
+    * they can be replaced by a DOUTD preload. The driver selects which are.
+    */
    bool ubo_sh_eligible;
 
    /** Volcanic inline block size in bytes, before SH allocation. */
@@ -361,6 +366,7 @@ typedef struct _pco_common_data {
    } uses;
 
    bool robust_buffer_access;
+   bool robust_ssbo_access; /** Check SSBOs even without robust_buffer_access. */
    bool robust_image_access2;
    bool null_descriptor;
    bool image_2d_view_of_3d;

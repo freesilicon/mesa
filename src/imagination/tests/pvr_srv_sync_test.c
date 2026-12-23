@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -21,9 +22,11 @@
 #include "pvr_device.h"
 #include "pvr_macros.h"
 #include "pvr_srv_sync.h"
+#include "util/log.h"
 #include "util/os_time.h"
 #include "vk_instance.h"
 #include "vk_physical_device.h"
+#include "vk_queue.h"
 #include "vk_sync.h"
 
 extern int __real_pthread_cond_broadcast(pthread_cond_t *cond);
@@ -79,6 +82,9 @@ int __wrap_ppoll(struct pollfd *fds,
 /* Pipes stand in for sync files. This is their status once readable. */
 static int32_t g_fence_status = 1;
 
+/* Fail to get the status with this errno instead. */
+static int g_fence_errno = 0;
+
 int __wrap_ioctl(int fd, unsigned long request, ...);
 int __wrap_ioctl(int fd, unsigned long request, ...)
 {
@@ -89,6 +95,10 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 
    (void)fd;
    assert(request == (unsigned long)PVR_SYNC_IOC_FILE_INFO);
+   if (g_fence_errno != 0) {
+      errno = g_fence_errno;
+      return -1;
+   }
    info->status = g_fence_status;
    return 0;
 }
@@ -492,13 +502,14 @@ static void test_wait_any_poll_failures(void)
    any_finish(&t);
 }
 
-static void test_wait_any_device_loss(void)
+/* A device without debug callbacks, as in almost every application. */
+static struct pvr_device device;
+
+static void device_init(void)
 {
    static struct vk_instance instance;
    static struct vk_physical_device pdevice;
    static struct pvr_winsys ws;
-   static struct pvr_device device;
-   struct any_test t;
 
    list_inithead(&instance.debug_report.callbacks);
    list_inithead(&instance.debug_utils.callbacks);
@@ -510,6 +521,11 @@ static void test_wait_any_device_loss(void)
    device.vk.physical = &pdevice;
    list_inithead(&device.vk.queues);
    device.ws = &ws;
+}
+
+static void test_wait_any_device_loss(void)
+{
+   struct any_test t;
 
    /* Flagged by another thread while the fences stay unsignaled. */
    any_init(&t, 2U, 2U);
@@ -528,20 +544,127 @@ static void test_wait_any_device_loss(void)
    assert(pthread_create(&th, NULL, any_signal_thread, &s) == 0);
    assert(any_wait(&t, &device.vk, UINT64_MAX) == VK_ERROR_DEVICE_LOST);
    assert(pthread_join(th, NULL) == 0);
-   assert(p_atomic_read(&ws.device_lost) != 0);
+   assert(p_atomic_read(&device.ws->device_lost) != 0);
    assert(vk_device_is_lost_no_report(&device.vk));
    g_fence_status = 1;
    any_finish(&t);
+   device.vk._lost.lost = 0;
+   device.vk._lost.reported = false;
+}
+
+/* Returns how often the text was logged since the last call with NULL. */
+static uint32_t log_count(const char *path, const char *text)
+{
+   static long start = 0;
+   char line[512];
+   uint32_t count = 0U;
+   FILE *f = fopen(path, "r");
+   assert(f);
+
+   if (!text) {
+      assert(fseek(f, 0, SEEK_END) == 0);
+      start = ftell(f);
+   } else {
+      assert(fseek(f, start, SEEK_SET) == 0);
+      /* Debug builds log some of this as a warning, too. */
+      while (fgets(line, sizeof(line), f))
+         count += strstr(line, "error: ") && strstr(line, text);
+   }
+   fclose(f);
+   return count;
+}
+
+/* The reason for a device loss has to be in the log of release builds, once. */
+static void test_device_loss_is_logged(const char *log_path)
+{
+   const struct {
+      int32_t status;
+      int ioctl_errno;
+      bool close_fd;
+      const char *detail, *reason;
+   } cases[] = {
+      { -EIO, 0, false, "fence status -5", "sync poll failed (5)" },
+      { 1, ENOTTY, false, "ioctl errno 25", "sync poll failed (5)" },
+      /* Something else closed the descriptor. */
+      { 1, 0, true, "(not open)", "sync poll failed (22)" },
+   };
+
+   for (uint32_t i = 0U; i < ARRAY_SIZE(cases); i++) {
+      struct any_test t;
+      any_init(&t, 1U, 1U);
+      struct pvr_srv_sync *srv_sync = to_srv_sync(t.waits[0].sync);
+
+      log_count(log_path, NULL);
+      assert(any_wait(&t, &device.vk, 0U) == VK_TIMEOUT);
+      assert(log_count(log_path, "") == 0U);
+
+      g_fence_status = cases[i].status;
+      g_fence_errno = cases[i].ioctl_errno;
+      if (cases[i].close_fd)
+         assert(close(srv_sync->fd) == 0);
+      else
+         assert(write(t.write_fds[0], "x", 1) == 1);
+
+      assert(any_wait(&t, &device.vk, 0U) == VK_ERROR_DEVICE_LOST);
+      assert(log_count(log_path, cases[i].detail) == 1U);
+      assert(log_count(log_path, cases[i].reason) == 1U);
+      assert(log_count(log_path, "pvr_srv_sync.c:") == 1U);
+
+      /* Later errors are only a consequence. */
+      assert(any_wait(&t, &device.vk, 0U) == VK_ERROR_DEVICE_LOST);
+      assert(log_count(log_path, "device lost: ") == 1U);
+
+      g_fence_status = 1;
+      g_fence_errno = 0;
+      if (cases[i].close_fd)
+         srv_sync->fd = -1;
+      any_finish(&t);
+      device.vk._lost.lost = 0;
+      device.vk._lost.reported = false;
+   }
+
+   /* The runtime marks queues as lost, too. */
+   static struct vk_queue queue;
+   queue.base.type = VK_OBJECT_TYPE_QUEUE;
+   queue.base.device = &device.vk;
+   log_count(log_path, NULL);
+   for (uint32_t i = 0U; i < 2U; i++) {
+      assert(vk_queue_set_lost(&queue, "reason %d", 42) ==
+             VK_ERROR_DEVICE_LOST);
+   }
+   assert(log_count(log_path, "queue lost: reason 42") == 1U);
+   device.vk._lost.lost = 0;
+
+   /* A fence which is checked over and over must not flood the log. */
+   g_fence_status = -EIO;
+   log_count(log_path, NULL);
+   for (uint32_t i = 0U; i < 1000U; i++)
+      assert(pvr_sync_fd_check_status(0) == -1 && errno == EIO);
+   const uint32_t logged = log_count(log_path, "sync fd 0: fence status -5");
+   assert(logged >= 1U && logged <= 8U);
+   g_fence_status = 1;
 }
 
 int main(void)
 {
+   char log_path[] = "/tmp/pvr_srv_sync_test_XXXXXX";
+   const int log_fd = mkstemp(log_path);
+   assert(log_fd >= 0);
+   close(log_fd);
+   setenv("MESA_LOG_FILE", log_path, 1);
+   /* Open it now, as the tests check for leaked descriptors. */
+   mesa_loge("start");
+
+   device_init();
    test_zero_waiters_and_fd_lifetime();
    test_active_waiter_wake_paths();
    test_wait_any_signal();
    test_wait_any_timeout();
    test_wait_any_poll_failures();
    test_wait_any_device_loss();
+   test_device_loss_is_logged(log_path);
+   unlink(log_path);
+   printf("PASS: pvr_srv_sync device loss reasons in the log\n");
    printf("PASS: pvr_srv_sync wait-any sleeps, deadlines, poll failures, and device loss\n");
    printf("PASS: pvr_srv_sync waiter-count broadcast elision, wake paths, and fd lifetime\n");
    return 0;

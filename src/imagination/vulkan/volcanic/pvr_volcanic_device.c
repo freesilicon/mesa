@@ -25,6 +25,7 @@
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_fbcdc.h"
 #include "pvr_volcanic_private.h"
+#include "pvr_volcanic_shader_layout.h"
 #include "pvr_winsys.h"
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
@@ -1104,6 +1105,9 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    const char *region_clip_env = getenv("PVR_VOLCANIC_REGION_CLIP");
    device->volcanic.region_clip =
       region_clip_env && strcmp(region_clip_env, "1") == 0;
+   device->volcanic.robust_gfx_ssbos = pvr_volcanic_app_needs_robust_ssbos(
+      instance->vk.app_info.app_name, instance->vk.app_info.engine_name,
+      device->vk.enabled_features.robustBufferAccess);
    const char *cache_env_opts_env = getenv("PVR_VOLCANIC_CACHE_ENV_OPTS");
    device->volcanic.cache_env_opts =
       !cache_env_opts_env || strcmp(cache_env_opts_env, "0") != 0;

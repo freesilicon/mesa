@@ -183,13 +183,7 @@ static int pvr_sync_fd_wait_until(int fd, uint64_t abs_timeout_ns)
       const int timeout_ms = pvr_get_relative_time_ms(abs_timeout_ns);
       const int ret = poll(&pfd, 1, timeout_ms);
       if (ret > 0) {
-         if (pfd.revents & (POLLERR | POLLNVAL)) {
-            errno = EINVAL;
-            return -1;
-         }
-         if (pvr_sync_fd_check_status(fd) < 0)
-            return -1;
-         return 0;
+         return pvr_sync_fd_check_revents(fd, pfd.revents);
       }
       if (ret == 0) {
          errno = ETIME;

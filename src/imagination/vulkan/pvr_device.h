@@ -87,6 +87,7 @@ enum pvr_volcanic_transfer_prog_kind {
    PVR_VOLCANIC_XFER_PROG_COPY_1D_1B = 0,
    PVR_VOLCANIC_XFER_PROG_COPY_1D_4B,
    PVR_VOLCANIC_XFER_PROG_COPY_1D_16B,
+   PVR_VOLCANIC_XFER_PROG_COPY_1D_128B,
    PVR_VOLCANIC_XFER_PROG_COPY_3D_1B,
    PVR_VOLCANIC_XFER_PROG_COPY_3D_4B,
    PVR_VOLCANIC_XFER_PROG_COPY_3D_16B,
@@ -189,6 +190,7 @@ struct pvr_device {
       bool dump_rgn;
       bool load_tile_clip;
       bool region_clip;
+      bool robust_gfx_ssbos;
       const char *g4a2_bisect;
       bool elide_noop_zls;
       bool fbcdc_enable;
@@ -501,6 +503,11 @@ bool pvr_device_charge_memory(struct pvr_device *device,
 void pvr_device_release_memory(struct pvr_device *device,
                                uint64_t size,
                                bool scratch);
+
+void pvr_event_set_sync(struct pvr_device *device,
+                        struct pvr_event *event,
+                        struct vk_sync *sync,
+                        enum pvr_event_state state);
 
 bool pvr_volcanic_scratch_trim(struct pvr_device *device);
 

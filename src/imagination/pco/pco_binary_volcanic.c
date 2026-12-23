@@ -2759,7 +2759,7 @@ struct vwf_range {
 struct vwf_access {
    struct vwf_range src[8];
    struct vwf_range dst[3];
-   bool async_smp;
+   bool async_d0;
 };
 
 struct vwf_tail {
@@ -2799,7 +2799,7 @@ struct vemit_ctx {
    bool wf0_from_mov_d0; /* W0 bit armed by graphics D0 PCK/UNPCK */
    bool uvsw_d0_pending; /* Async graphics UVSW_WRITE or SMP outstanding on D0 */
    bool d0_has_uvsw;
-   bool d0_waited_wf1; /* A sample on D0 waits for all of the current W1 run. */
+   bool d0_waited_wf1; /* An async D0 op waits for all of the current W1 run. */
    uint8_t d0_inflight_count;
    BITSET_DECLARE(uvsw_d0_reads, VWF_REG_COUNT);
    BITSET_DECLARE(smp_d0_writes, VWF_REG_COUNT);
@@ -3129,7 +3129,7 @@ static bool vemit_wf_split_wait(struct vemit_ctx *vc, uint8_t *wait)
 
 static void vemit_clear_d0_state(struct vemit_ctx *vc)
 {
-   /* The run a sample waited for is done once the sample is. */
+   /* The run an async D0 op waited for is done once D0 drains. */
    if (vc->d0_waited_wf1)
       vemit_clear_wait(vc, 2U);
    vc->uvsw_d0_pending = false;
@@ -3182,12 +3182,13 @@ static bool vemit_drain_uvsw_d0(struct vemit_ctx *vc)
 static void vemit_wf_issue_wait(struct vemit_ctx *vc,
                                 const struct vwf_access *access, uint8_t wait)
 {
-   /* An inline W1 wait holds back only the sample, not the packets behind it.
-    * Those can still run ahead of the W1 run and of everything that run waited
-    * for, so leave W1 armed until a later packet waits on it or D0 drains.
-    * W0 conflicts use a separate CTRL wait, which does hold back later packets.
+   /* An inline W1 wait on an async D0-queued op (SMP, TAP, or graphics
+    * UVSW_WRITE) holds back only that op, not the packets behind it. Those can
+    * still run ahead of the W1 run and of everything that run waited for, so
+    * leave W1 armed until a later packet waits on it or D0 drains. W0
+    * conflicts use a separate CTRL wait, which does hold back later packets.
     */
-   if (access->async_smp && (wait & 2U)) {
+   if (access->async_d0 && (wait & 2U)) {
       vc->d0_waited_wf1 = true;
       wait &= ~2U;
    }
@@ -4118,6 +4119,7 @@ static bool vemit_emi(struct vemit_ctx *vc, struct pco_volcanic_emi e)
          VWF_REG(is_isp_feedback ? VWF_EXEC_MASK : pco_vreg_none()),
       },
       .dst = { VWF_REG(e.dst) },
+      .async_d0 = graphics && e.op == PCO_VOLCANIC_EMI_UVSW_WRITE,
    };
    if (vc->wf_batch_limit && is_endtask)
       e.fence_wait |= vc->active_wf;
@@ -4149,8 +4151,11 @@ static bool vemit_emi(struct vemit_ctx *vc, struct pco_volcanic_emi e)
     */
    if (graphics && e.op == PCO_VOLCANIC_EMI_UVSW_WRITE &&
        (e.src1.bank == PCO_VOLCANIC_BANK_TEMP ||
-        e.src1.bank == PCO_VOLCANIC_BANK_SLOT)) {
-      vwf_mark(vc->uvsw_d0_reads, (struct vwf_range)VWF_REG(e.src1));
+        e.src1.bank == PCO_VOLCANIC_BANK_SLOT ||
+        (e.fence_wait & 2U))) {
+      if (e.src1.bank == PCO_VOLCANIC_BANK_TEMP ||
+          e.src1.bank == PCO_VOLCANIC_BANK_SLOT)
+         vwf_mark(vc->uvsw_d0_reads, (struct vwf_range)VWF_REG(e.src1));
       vc->uvsw_d0_pending = true;
       vc->d0_has_uvsw = true;
    }
@@ -4212,6 +4217,7 @@ static bool vemit_tap(struct vemit_ctx *vc, struct pco_volcanic_tap t,
    const struct vwf_access access = {
       .src = { { t.coord, MAX2(coord_chans, 1U) }, { t.img_base, img_count } },
       .dst = { { t.dst, 2U } },
+      .async_d0 = true,
    };
    if (vc->uvsw_d0_pending &&
        (vc->d0_has_uvsw || vc->d0_inflight_count >= 6U ||
@@ -4272,7 +4278,7 @@ static bool vemit_smp(struct vemit_ctx *vc, struct pco_volcanic_smp s,
       .src = { { s.coord, MAX2(coord_chans, 1U) }, { s.img_base, img_count },
                { s.smp_base, smp_count }, VWF_REG(s.lod) },
       .dst = { { s.wrt ? pco_vreg_none() : s.dst, total_dst_chans } },
-      .async_smp = true,
+      .async_d0 = true,
    };
    if (vc->uvsw_d0_pending &&
        (vc->d0_has_uvsw || vc->d0_inflight_count >= 6U ||
@@ -10474,11 +10480,16 @@ imadd64_unfolded:
                                   limit, false, false))
             return false;
 
-         /* RA may reuse the address register for the load result. Preserve
-          * any overlapping inputs before zeroing the destination.
+         /* RA may reuse the address register for the load result. If a dword
+          * replaces its own offset, only zero the lanes which don't load. The
+          * others still need the offset. Otherwise preserve any overlapping
+          * inputs before zeroing the destination.
           */
-         if (addr_off.bank == dst.bank && addr_off.index >= dst.index &&
-             addr_off.index < dst.index + dwords) {
+         enum pco_volcanic_cc zero_cc = cc;
+         if (dwords == 1U && addr_off.bank == dst.bank && addr_off.index == dst.index) {
+            zero_cc = PCO_VOLCANIC_CC_NOT_P0;
+         } else if (addr_off.bank == dst.bank && addr_off.index >= dst.index &&
+                    addr_off.index < dst.index + dwords) {
             struct pco_volcanic_reg saved;
             if (!vemit_alloc_scratch_temp(vc, &saved) ||
                 !vemit_reg_copy(vc, cc, saved, addr_off, false, false, false))
@@ -10497,7 +10508,7 @@ imadd64_unfolded:
             addr = saved;
          }
          for (unsigned i = 0; i < dwords; ++i) {
-            if (!vemit_fmov_raw(vc, cc, pco_vreg(dst.bank, dst.index + i),
+            if (!vemit_fmov_raw(vc, zero_cc, pco_vreg(dst.bank, dst.index + i),
                                 pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
                                 false, false, false))
                return false;

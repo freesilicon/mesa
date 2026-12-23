@@ -5,11 +5,27 @@
 #ifndef PVR_VOLCANIC_SHADER_LAYOUT_H
 #define PVR_VOLCANIC_SHADER_LAYOUT_H
 
+#include <string.h>
+
 #include "compiler/nir/nir.h"
 #include "hwdef/rogue_hw_defs.h"
 #include "pco/pco_data.h"
 #include "util/bitscan.h"
 #include "util/u_math.h"
+
+/* DOOM (2016) finds the lights of a particle with an index which it doesn't
+ * clamp to the screen, so it reads past the end of a storage buffer. The
+ * garbage from there leads to more reads, far out of bounds, and most likely
+ * to GPU faults and resets. It doesn't enable robustBufferAccess. Reading
+ * zeros instead means "no lights", so checking storage buffers is enough.
+ */
+static inline bool
+pvr_volcanic_app_needs_robust_ssbos(const char *app_name, const char *engine_name,
+                                    bool robust_buffer_access)
+{
+   return !robust_buffer_access && app_name && engine_name &&
+          !strcmp(app_name, "DOOM") && !strcmp(engine_name, "idTech");
+}
 
 /* Only complete dwords are accessible. A dynamic descriptor's offset moves
  * its base, not the end of the range relative to that base.
