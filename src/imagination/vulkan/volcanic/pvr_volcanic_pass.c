@@ -418,13 +418,20 @@ VkResult pvr_volcanic_render_target_dataset_create(
    rt->volcanic_slot_sync_init = true;
    pvr_volcanic_rt_hint_slot_alloc(device, rt);
 
+   /* The local list backs the PM pages held by each in-flight render job
+    * for this dataset. Cap it at 1 MiB (256 pages) and live render jobs
+    * beyond that fail with OUT_OF_DEVICE_MEMORY, so let it grow into the
+    * global list (which itself grows to 256 MiB) like the global list
+    * grows into the device pool. pvr_free_list_create clamps the maximum
+    * to what the firmware supports.
+    */
    const uint32_t local_fl_size =
       MAX2(runtime_info->min_free_list_size, 1024U * 1024U);
    result = pvr_free_list_create(device,
                                  local_fl_size,
-                                 local_fl_size,
-                                 0U,
-                                 0U,
+                                 PVR_VOLCANIC_GLOBAL_FREE_LIST_MAX_SIZE,
+                                 1024U * 1024U,
+                                 PVR_VOLCANIC_GLOBAL_FREE_LIST_GROW_THRESHOLD,
                                  rt->global_free_list,
                                  &rt->local_free_list);
    if (result != VK_SUCCESS)
