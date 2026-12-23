@@ -490,6 +490,11 @@ void pvr_device_release_memory(struct pvr_device *device,
                                uint64_t size,
                                bool scratch);
 
+void pvr_event_set_sync(struct pvr_device *device,
+                        struct pvr_event *event,
+                        struct vk_sync *sync,
+                        enum pvr_event_state state);
+
 bool pvr_volcanic_shmem_pool_trim(struct pvr_device *device);
 
 static inline struct pvr_device *vk_to_pvr_device(struct vk_device *device)

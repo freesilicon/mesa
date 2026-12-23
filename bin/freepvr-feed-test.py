@@ -363,6 +363,47 @@ class FreePvrFeedTests(unittest.TestCase):
         )
         self.assertFalse(miss_ota["matched"])
 
+    def test_draft_stock_ddk_and_api_eligibility(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            dist = tmp / "dist"
+            dist.mkdir()
+            _make_adpkg(dist / "freepvr-volcanic-android-arm64-deadbeef.adpkg.zip")
+            draft = ff.build_draft_index(dist, commit="deadbeef", release_tag="freepvr-android-deadbeef", published_at="2026-12-17T01:30:00Z")
+            idx = _write_json(tmp / "index.json", draft)
+            eligibility = draft["releases"][0]["packageEligibility"]
+            ff.validate_selector(eligibility, "draft")
+            fingerprint = eligibility["buildFingerprintPatterns"][0].replace("*", "device:17/BUILD/1:user/release-keys")
+
+            def resolve(stock_ddk: str, api: int) -> dict:
+                return ff.resolve_tuple(
+                    idx,
+                    REPO_ROOT / "feed" / "profiles.json",
+                    soc=eligibility["socModels"][0],
+                    api=api,
+                    page_size=16384,
+                    fingerprint=fingerprint,
+                    stock_ddk=stock_ddk,
+                    app_package="app.gamenative",
+                    wrapper_version="1.4.2",
+                    now_iso="2026-12-17T02:00:00Z",
+                )
+
+            for ddk in ("25.3@6908880", "26.1@6967606"):
+                # There is no upper limit, so Android 16 and 17 match, too.
+                for api in (35, 36, 37):
+                    with self.subTest(ddk=ddk, api=api):
+                        res = resolve(ddk, api)
+                        self.assertTrue(res["matched"])
+                        self.assertEqual(res["releaseId"], "freepvr-android-deadbeef")
+                with self.subTest(ddk=ddk, api=34):
+                    self.assertEqual(resolve(ddk, 34), {"matched": False, "reason": "no_eligible_release"})
+
+            # Unknown versions, and known ones with another build number -> fail closed
+            for ddk in ("26.2@7000000", "26.1@9999999", "26.1@6908880", "25.3@6967606", "26.1", ""):
+                with self.subTest(ddk=ddk):
+                    self.assertEqual(resolve(ddk, 37), {"matched": False, "reason": "no_eligible_release"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
