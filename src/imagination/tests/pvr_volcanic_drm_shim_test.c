@@ -5272,7 +5272,7 @@ static void check_async_gpu_transfer_and_pipelining(
    struct pvr_queue *pvr_q = pvr_queue_from_handle(queue);
    struct pvr_device *pvr_dev = pvr_q->device;
 
-   /* 1. Default mode enables async GPU transfers and caches all 7 programs. */
+   /* 1. Default mode enables async GPU transfers and caches all programs. */
    assert(!pvr_dev->volcanic.cpu_transfer);
    for (unsigned i = 0U; i < PVR_VOLCANIC_XFER_PROG_COUNT; i++) {
       assert(pvr_dev->volcanic.xfer_progs[i].usc_bo != NULL);
@@ -5280,7 +5280,7 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(pvr_dev->volcanic.xfer_progs[i].usc_temps > 0U);
    }
 
-   /* 2. Record GPU transfer ops covering 16B/4B/1B copies, fill, update,
+   /* 2. Record GPU transfer ops covering 128B/16B/4B/1B copies, fill, update,
     *    1D-contiguous & 3D-strided buffer<->image copies, and linear image copy.
     */
    const VkImageUsageFlags xfer_usage =
@@ -5305,12 +5305,13 @@ static void check_async_gpu_transfer_and_pipelining(
    assert(saved_err >= 0 && dup2(fileno(cdm_log), STDERR_FILENO) >= 0);
    assert(p_vkBeginCommandBuffer(gpu_cb, &begin) == VK_SUCCESS);
 
-   const VkBufferCopy copies[3] = {
-      { .srcOffset = 0, .dstOffset = 256, .size = 128 },   /* 16B burst */
+   const VkBufferCopy copies[4] = {
+      { .srcOffset = 4, .dstOffset = 2048, .size = 140 },  /* 128B burst */
+      { .srcOffset = 0, .dstOffset = 256, .size = 112 },   /* 16B burst */
       { .srcOffset = 4, .dstOffset = 516, .size = 20 },    /* 4B burst */
       { .srcOffset = 1, .dstOffset = 603, .size = 19 },    /* 1B burst */
    };
-   p_vkCmdCopyBuffer(gpu_cb, buf, buf, 3, copies);
+   p_vkCmdCopyBuffer(gpu_cb, buf, buf, ARRAY_SIZE(copies), copies);
    p_vkCmdFillBuffer(gpu_cb, buf, 1024, 256, 0xdeadbeefU);
    uint32_t upd[16];
    for (unsigned i = 0; i < ARRAY_SIZE(upd); i++)
@@ -5366,7 +5367,7 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(!sc->writes_external_bo);
       gpu_dispatches += sc->dispatch_count;
    }
-   assert(gpu_dispatches >= 9U);
+   assert(gpu_dispatches >= 10U);
 
    /* Submit GPU transfer CB with PVR_DEBUG=cs and verify cached PDS reuse. */
    const VkSubmitInfo gpu_si = {
@@ -5383,10 +5384,12 @@ static void check_async_gpu_transfer_and_pipelining(
    rewind(cdm_log);
    char line[2048];
    bool saw_cdm = false;
-   bool saw_1d_16 = false, saw_1d_4 = false, saw_1d_1 = false;
+   bool saw_1d_128 = false, saw_1d_16 = false, saw_1d_4 = false, saw_1d_1 = false;
    bool saw_fill = false, saw_3d = false;
-   char pat_1d_16[48], pat_1d_4[48], pat_1d_1[48], pat_fill[48];
+   char pat_1d_128[48], pat_1d_16[48], pat_1d_4[48], pat_1d_1[48], pat_fill[48];
    char pat_3d_16[48], pat_3d_4[48], pat_3d_1[48];
+   snprintf(pat_1d_128, sizeof(pat_1d_128), "pds_code_off=0x%" PRIx32 " groups=1x1x1",
+            pvr_dev->volcanic.xfer_progs[PVR_VOLCANIC_XFER_PROG_COPY_1D_128B].pds_primary.code_offset);
    snprintf(pat_1d_16, sizeof(pat_1d_16), "pds_code_off=0x%" PRIx32,
             pvr_dev->volcanic.xfer_progs[PVR_VOLCANIC_XFER_PROG_COPY_1D_16B].pds_primary.code_offset);
    snprintf(pat_1d_4, sizeof(pat_1d_4), "pds_code_off=0x%" PRIx32,
@@ -5403,6 +5406,7 @@ static void check_async_gpu_transfer_and_pipelining(
             pvr_dev->volcanic.xfer_progs[PVR_VOLCANIC_XFER_PROG_COPY_3D_1B].pds_primary.code_offset);
    while (fgets(line, sizeof(line), cdm_log)) {
       saw_cdm |= strstr(line, "CDM submit") != NULL;
+      saw_1d_128 |= strstr(line, pat_1d_128) != NULL;
       saw_1d_16 |= strstr(line, pat_1d_16) != NULL;
       saw_1d_4 |= strstr(line, pat_1d_4) != NULL;
       saw_1d_1 |= strstr(line, pat_1d_1) != NULL;
@@ -5415,7 +5419,7 @@ static void check_async_gpu_transfer_and_pipelining(
    /* Verify CSF5 uses the MCU memory-flush USC drain program (not NOP). */
    assert(pvr_dev->nop_program.consts != NULL);
    assert(pvr_dev->nop_program.usc != NULL);
-   assert(saw_cdm && saw_1d_16 && saw_1d_4 && saw_1d_1 && saw_fill && saw_3d);
+   assert(saw_cdm && saw_1d_128 && saw_1d_16 && saw_1d_4 && saw_1d_1 && saw_fill && saw_3d);
 
    /* 3. Automatic per-region CPU fallback under default GPU mode:
     *    overlapping CopyBuffer, unaligned 3D twiddled image, partial D24S8
