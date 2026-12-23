@@ -1,0 +1,44 @@
+/*
+ * Copyright © 2026 FreeSilicon Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 450
+#extension GL_EXT_buffer_reference : require
+
+/* Large enough for the barriers to leave few registers per invocation. */
+layout(local_size_x = 1024) in;
+
+layout(buffer_reference, std430) buffer Data {
+   uint data[];
+};
+
+layout(push_constant) uniform Push {
+   Data src;
+   Data dst;
+   Data flags;
+};
+
+shared uint count;
+
+void main()
+{
+   uint i = gl_GlobalInvocationID.x;
+   uint values[24];
+
+   /* Enough values to need spilling. */
+   for (uint v = 0; v < 24; v++)
+      values[v] = src.data[i * 24 + v];
+
+   if (gl_LocalInvocationIndex == 0)
+      count = values[0];
+   barrier();
+
+   uint sum = count;
+   for (uint v = 0; v < 24; v++)
+      sum = sum * values[v] + v;
+
+   dst.data[i] = sum;
+   flags.data[i] = 1;
+}

@@ -523,6 +523,9 @@ For example:
    $ adb shell getprop debug.mesa.libgl.debug
    verbose
 
+Mesa looks up each property once per process and remembers the result, also if
+it isn't set. Restart the process for changes to take effect.
+
 NOTE: Any driver that wishes to support Android system properties should replace
 any calls to ``getenv()`` with ``os_get_option()``, which automatically handles
 both environment variables and Android system properties.

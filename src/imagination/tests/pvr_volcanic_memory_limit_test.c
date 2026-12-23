@@ -12,12 +12,13 @@
  * The driver has to return VK_ERROR_OUT_OF_DEVICE_MEMORY before the system runs
  * out, both for memory the application asks for and for the scratch space of its
  * shaders. The latter is large: a cooperative matrix shader that spills a
- * kilobyte takes over 64 MiB in every command buffer.
+ * kilobyte needs over 64 MiB.
  *
  * Shared memory of jobs in flight counts, too, but is waited for.
  *
- * To save memory, all shaders in a command buffer share their scratch space. As
- * they can run at the same time, they have to agree on how it is divided.
+ * To save memory, all command buffers of a device share their scratch space. As
+ * their shaders can run at the same time, they have to agree on how it is
+ * divided.
  *
  * Sizes are measured at the winsys, not taken from the driver's accounting.
  */
@@ -53,8 +54,9 @@
 #define HEAP_SIZE (1024 * MiB)
 #define SCRATCH_LIMIT (HEAP_SIZE / 4)
 
-/* Unlimited, these would need 4.5 GiB. */
+/* If each had its own scratch space, these would need 4.5 GiB. */
 #define NUM_CMDS 64
+#define NUM_THREADS 8
 #define NUM_ALLOCS 64
 #define NUM_JOBS 32
 
@@ -198,9 +200,11 @@ submit_unfinished_job(const struct pvr_winsys_compute_ctx *ctx,
 
 static void *finish_jobs(void *data)
 {
+   const unsigned count = (uintptr_t)data;
+
    /* Give the main thread time to run out of memory. */
    usleep(50000);
-   for (unsigned job = 0; job < NUM_JOBS; job++) {
+   for (unsigned job = 0; job < count; job++) {
       while (p_atomic_read(&jobs.count) <= job)
          usleep(100);
       assert(write(jobs.write_fds[job], "", 1) == 1);
@@ -209,13 +213,13 @@ static void *finish_jobs(void *data)
    return NULL;
 }
 
-static VkResult record(VkCommandBuffer cmd)
+static VkResult record_pipeline(VkCommandBuffer cmd, VkPipeline p)
 {
    assert(vk.BeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
    }) == VK_SUCCESS);
-   vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p);
    vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
                             &set, 0, NULL);
    vk.CmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4,
@@ -223,6 +227,11 @@ static VkResult record(VkCommandBuffer cmd)
    vk.CmdDispatch(cmd, 1, 1, 1);
    vk.CmdDispatch(cmd, 1, 1, 1);
    return vk.EndCommandBuffer(cmd);
+}
+
+static VkResult record(VkCommandBuffer cmd)
+{
+   return record_pipeline(cmd, pipeline);
 }
 
 static VkResult submit(VkCommandBuffer cmd)
@@ -244,66 +253,189 @@ static void alloc_cmds(VkCommandBuffer *cmds, unsigned count)
    }, cmds) == VK_SUCCESS);
 }
 
-/* Returns how many command buffers can be recorded. */
-static unsigned record_until_failure(const VkCommandBuffer *cmds)
-{
-   const uint64_t before = live_bytes;
-
-   for (unsigned i = 0; i < NUM_CMDS; i++) {
-      const VkResult result = record(cmds[i]);
-      /* Allow for the control streams and such. */
-      assert(live_bytes - before <= SCRATCH_LIMIT + 16 * MiB);
-      if (result != VK_SUCCESS) {
-         assert(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return i;
-      }
-   }
-   assert(!"scratch space isn't limited");
-}
-
-static void test_scratch(void)
+static uint64_t scratch_bytes(VkPipeline handle)
 {
    const struct pvr_volcanic_pipeline *p =
-      pvr_volcanic_pipeline_from_handle(pipeline);
-   const uint64_t per_cmd =
-      (p->compute.scratch_size + (uint64_t)p->compute.spill_size) * 65536;
-   printf("scratch %u bytes, spill %u bytes: %.1f MiB per command buffer\n",
-          p->compute.scratch_size, p->compute.spill_size,
-          (double)per_cmd / MiB);
+      pvr_volcanic_pipeline_from_handle(handle);
+   return (p->compute.scratch_size + (uint64_t)p->compute.spill_size) * 65536;
+}
+
+static const struct pvr_bo *spill_bo(VkCommandBuffer cmd)
+{
+   const struct pvr_bo *bo = pvr_volcanic_cmd_buffer_from_handle(cmd)->spill.bo;
+   assert(bo);
+   return bo;
+}
+
+static VkResult allocate(uint64_t size, VkDeviceMemory *memory)
+{
+   return vk.AllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = size,
+   }, NULL, memory);
+}
+
+/* The device keeps scratch space for later command buffers, unless the
+ * application needs the memory.
+ */
+static void drop_unused_scratch(void)
+{
+   VkDeviceMemory memory;
+   assert(allocate(HEAP_SIZE - 16 * MiB, &memory) == VK_SUCCESS);
+   vk.FreeMemory(device, memory, NULL);
+}
+
+static void set_scratch_limit(uint64_t limit)
+{
+   pvr_device_from_handle(device)->pdevice->memory.memoryHeaps[0].size =
+      limit * 4;
+}
+
+/* Many command buffers can spill, and be in use at the same time. */
+static void test_many_command_buffers(void)
+{
+   const uint64_t size = scratch_bytes(pipeline);
+   printf("%.1f MiB of scratch space\n", (double)size / MiB);
    /* Needs a different shader if the compiler learns to not spill here. */
-   assert(per_cmd >= 32 * MiB);
+   assert(size >= 32 * MiB);
+   assert(NUM_CMDS * size > HEAP_SIZE);
 
    VkCommandBuffer cmds[NUM_CMDS];
    alloc_cmds(cmds, NUM_CMDS);
 
-   const unsigned count = record_until_failure(cmds);
-   printf("%u command buffers fit in %llu MiB\n", count,
-          SCRATCH_LIMIT / MiB);
-   assert(count >= 1 && count == SCRATCH_LIMIT / per_cmd);
+   const uint64_t before = live_bytes;
+   for (unsigned i = 0; i < NUM_CMDS; i++) {
+      assert(record(cmds[i]) == VK_SUCCESS);
+      assert(spill_bo(cmds[i]) == spill_bo(cmds[0]));
+      /* Allow for the control streams and such. */
+      assert(live_bytes - before <= size + 16 * MiB);
+   }
+   printf("%u command buffers take %.1f MiB\n", NUM_CMDS,
+          (double)(live_bytes - before) / MiB);
 
-   /* What was recorded has to work, */
-   for (unsigned i = 0; i < count; i++)
+   for (unsigned i = 0; i < NUM_CMDS; i++)
       assert(submit(cmds[i]) == VK_SUCCESS);
    assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
 
-   /* and the rest once there is memory again. Memory for the submissions
-    * doesn't get in the way.
+   /* The others can still be submitted when some are gone. */
+   vk.FreeCommandBuffers(device, cmd_pool, NUM_CMDS - 1, cmds);
+   assert(submit(cmds[NUM_CMDS - 1]) == VK_SUCCESS);
+   assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
+   vk.FreeCommandBuffers(device, cmd_pool, 1, &cmds[NUM_CMDS - 1]);
+
+   /* The application gets the memory if it needs it. */
+   const uint64_t unused = live_bytes;
+   drop_unused_scratch();
+   assert(unused - live_bytes >= size);
+}
+
+/* Scratch space is limited, and recording works again when there is enough. */
+static void test_scratch_limit(void)
+{
+   const uint64_t size = scratch_bytes(pipeline);
+   const uint64_t small_size = scratch_bytes(small_pipeline);
+   assert(small_size > 0 && small_size < size);
+
+   VkCommandBuffer cmds[2];
+   alloc_cmds(cmds, 2);
+
+   drop_unused_scratch();
+   set_scratch_limit(size - 1);
+   assert(record(cmds[0]) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(vk.ResetCommandBuffer(cmds[0], 0) == VK_SUCCESS);
+   set_scratch_limit(size);
+   assert(record(cmds[0]) == VK_SUCCESS);
+
+   /* What is there is enough for a shader that spills less. */
+   assert(record_pipeline(cmds[1], small_pipeline) == VK_SUCCESS);
+   assert(spill_bo(cmds[0]) == spill_bo(cmds[1]));
+   vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
+   set_scratch_limit(SCRATCH_LIMIT);
+   drop_unused_scratch();
+
+   /* The other way round, a larger buffer has to be allocated. The one that is
+    * too small counts while a command buffer uses it.
     */
-   assert(vk.ResetCommandBuffer(cmds[count], 0) == VK_SUCCESS);
-   assert(record(cmds[count]) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   alloc_cmds(cmds, 2);
+   set_scratch_limit(size + small_size - 1);
+   assert(record_pipeline(cmds[0], small_pipeline) == VK_SUCCESS);
+   assert(record(cmds[1]) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(vk.ResetCommandBuffer(cmds[1], 0) == VK_SUCCESS);
    assert(vk.ResetCommandBuffer(
              cmds[0], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) ==
           VK_SUCCESS);
-   assert(vk.ResetCommandBuffer(cmds[count], 0) == VK_SUCCESS);
-   assert(record(cmds[count]) == VK_SUCCESS);
-   assert(submit(cmds[count]) == VK_SUCCESS);
-   assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
+   assert(record(cmds[1]) == VK_SUCCESS);
+   assert(record_pipeline(cmds[0], small_pipeline) == VK_SUCCESS);
+   assert(spill_bo(cmds[0]) == spill_bo(cmds[1]));
+   vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
 
-   /* Everything must be returned, also after failures. */
-   vk.FreeCommandBuffers(device, cmd_pool, NUM_CMDS, cmds);
-   alloc_cmds(cmds, NUM_CMDS);
-   assert(record_until_failure(cmds) == count);
-   vk.FreeCommandBuffers(device, cmd_pool, NUM_CMDS, cmds);
+   /* Resetting is enough to give up a buffer that nobody else will use. */
+   set_scratch_limit(SCRATCH_LIMIT);
+   drop_unused_scratch();
+   alloc_cmds(cmds, 2);
+   const uint64_t before = live_bytes;
+   assert(record_pipeline(cmds[0], small_pipeline) == VK_SUCCESS);
+   assert(record(cmds[1]) == VK_SUCCESS);
+   assert(live_bytes - before >= size + small_size);
+   assert(vk.ResetCommandBuffer(cmds[0], 0) == VK_SUCCESS);
+   assert(live_bytes - before < size + small_size);
+   vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
+}
+
+static pthread_barrier_t record_barrier;
+
+static void *record_thread(void *data)
+{
+   VkCommandBuffer cmd = data;
+   pthread_barrier_wait(&record_barrier);
+   assert(record(cmd) == VK_SUCCESS);
+   return NULL;
+}
+
+/* Threads that need scratch space at the same time must get the same. */
+static void test_threads(void)
+{
+   VkCommandPool pools[NUM_THREADS];
+   VkCommandBuffer cmds[NUM_THREADS];
+   pthread_t threads[NUM_THREADS];
+
+   for (unsigned i = 0; i < NUM_THREADS; i++) {
+      assert(vk.CreateCommandPool(device, &(VkCommandPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      }, NULL, &pools[i]) == VK_SUCCESS);
+      assert(vk.AllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = pools[i],
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1,
+      }, &cmds[i]) == VK_SUCCESS);
+   }
+
+   assert(pthread_barrier_init(&record_barrier, NULL, NUM_THREADS) == 0);
+   for (unsigned round = 0; round < 32; round++) {
+      drop_unused_scratch();
+      /* There is only enough for one. */
+      set_scratch_limit(scratch_bytes(pipeline));
+      for (unsigned i = 0; i < NUM_THREADS; i++) {
+         assert(pthread_create(&threads[i], NULL, record_thread, cmds[i]) ==
+                0);
+      }
+      for (unsigned i = 0; i < NUM_THREADS; i++)
+         assert(pthread_join(threads[i], NULL) == 0);
+      for (unsigned i = 1; i < NUM_THREADS; i++)
+         assert(spill_bo(cmds[i]) == spill_bo(cmds[0]));
+      for (unsigned i = 0; i < NUM_THREADS; i++) {
+         assert(vk.ResetCommandBuffer(
+                   cmds[i], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) ==
+                VK_SUCCESS);
+      }
+      set_scratch_limit(SCRATCH_LIMIT);
+   }
+   pthread_barrier_destroy(&record_barrier);
+
+   for (unsigned i = 0; i < NUM_THREADS; i++)
+      vk.DestroyCommandPool(device, pools[i], NULL);
 }
 
 /* Dispatches without a barrier in between can overlap. If they spill to the same
@@ -322,6 +454,10 @@ static void test_shared_scratch(void)
    assert(small_size > 0);
    assert(small_size <
           pvr_volcanic_pipeline_from_handle(pipeline)->compute.spill_size);
+
+   /* Otherwise there is enough for all from the start. */
+   drop_unused_scratch();
+   const uint64_t before = live_bytes;
 
    alloc_cmds(&cmd, 1);
    const struct pvr_volcanic_cmd_buffer *drv =
@@ -364,8 +500,16 @@ static void test_shared_scratch(void)
    assert(!memcmp(spill[1], spill[2], sizeof(spill[1])));
    assert(!memcmp(spill[1], spill[3], sizeof(spill[1])));
 
+   /* The first dispatch still uses the smaller buffer. */
+   assert(memcmp(spill[0], spill[1], 2 * sizeof(uint32_t)));
+   const uint64_t both = scratch_bytes(pipeline) + scratch_bytes(small_pipeline);
    assert(vk.EndCommandBuffer(cmd) == VK_SUCCESS);
+   assert(live_bytes - before >= both);
+   assert(submit(cmd) == VK_SUCCESS);
+   assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
+   assert(live_bytes - before >= both);
    vk.FreeCommandBuffers(device, cmd_pool, 1, &cmd);
+   assert(live_bytes - before < both);
 }
 
 /* Workgroup shared memory is allocated for each job in flight. Submitting many
@@ -387,7 +531,8 @@ static void test_jobs_in_flight(struct pvr_winsys_ops *ops)
    ops->compute_submit = submit_unfinished_job;
    const uint64_t before = live_bytes;
    pthread_t thread;
-   assert(pthread_create(&thread, NULL, finish_jobs, NULL) == 0);
+   assert(pthread_create(&thread, NULL, finish_jobs,
+                         (void *)(uintptr_t)NUM_JOBS) == 0);
    for (unsigned i = 0; i < NUM_JOBS; i++) {
       assert(submit(cmd) == VK_SUCCESS);
       assert(live_bytes - before <= SCRATCH_LIMIT + 16 * MiB);
@@ -402,12 +547,36 @@ static void test_jobs_in_flight(struct pvr_winsys_ops *ops)
    vk.FreeCommandBuffers(device, cmd_pool, 1, &cmd);
 }
 
-static VkResult allocate(uint64_t size, VkDeviceMemory *memory)
+/* Scratch space can also be missing because of the shared memory of jobs. */
+static void test_wait_for_jobs(struct pvr_winsys_ops *ops)
 {
-   return vk.AllocateMemory(device, &(VkMemoryAllocateInfo){
-      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .allocationSize = size,
-   }, NULL, memory);
+   const uint64_t size = scratch_bytes(pipeline);
+   const uint64_t small_size = scratch_bytes(small_pipeline);
+   VkCommandBuffer cmds[2];
+
+   drop_unused_scratch();
+   alloc_cmds(cmds, 2);
+   assert(record_pipeline(cmds[0], small_pipeline) == VK_SUCCESS);
+
+   ops->compute_submit = submit_unfinished_job;
+   jobs.count = 0;
+   const uint64_t before = live_bytes;
+   assert(submit(cmds[0]) == VK_SUCCESS);
+   assert(jobs.count == 1);
+   const uint64_t job_size = live_bytes - before;
+   assert(job_size >= 16 * MiB);
+
+   set_scratch_limit(size + small_size + job_size / 2);
+   pthread_t thread;
+   assert(pthread_create(&thread, NULL, finish_jobs, (void *)1) == 0);
+   assert(record(cmds[1]) == VK_SUCCESS);
+   assert(pthread_join(thread, NULL) == 0);
+   ops->compute_submit = real_ops->compute_submit;
+   set_scratch_limit(SCRATCH_LIMIT);
+
+   assert(submit(cmds[1]) == VK_SUCCESS);
+   assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
+   vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
 }
 
 static unsigned allocate_until_failure(VkDeviceMemory *memory, uint64_t size)
@@ -638,9 +807,12 @@ int main(void)
    ops.buffer_destroy = count_buffer_destroy;
    dev->ws->ops = &ops;
 
-   test_scratch();
+   test_many_command_buffers();
+   test_scratch_limit();
+   test_threads();
    test_shared_scratch();
    test_jobs_in_flight(&ops);
+   test_wait_for_jobs(&ops);
    test_heap();
 
    dev->ws->ops = real_ops;
