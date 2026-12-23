@@ -1106,7 +1106,7 @@ struct pvr_kick_prof {
    uint64_t engine_end_ns[PVR_KICK_ENGINE_COUNT];
    uint32_t untimed_engines;
 
-   volatile uint32_t *reset_status;
+   volatile uint32_t *reset_status[PVR_KICK_CTX_COUNT];
    uint32_t reset_jobs[PVR_KICK_PROF_RESETS];
    uint32_t reset_total;
 
@@ -1237,17 +1237,24 @@ static const char *pvr_kick_reset_name(uint32_t reason)
 
 static void pvr_kick_prof_check_reset(struct pvr_kick_prof *prof)
 {
-   volatile uint32_t *status = prof->reset_status;
-   if (!status || likely(status[0] == 0U))
-      return;
+   static const char *const ctx_names[PVR_KICK_CTX_COUNT] = {
+      [PVR_KICK_CTX_RENDER] = "render",
+      [PVR_KICK_CTX_COMPUTE] = "compute",
+   };
 
-   const uint32_t reason = status[0];
-   const uint32_t job = status[1];
-   status[0] = 0U;
-   prof->reset_jobs[prof->reset_total++ % PVR_KICK_PROF_RESETS] = job;
-   prof->resets++;
-   pvr_kick_prof_log("q=%u reset reason=%s(%u) job=%u", prof->id,
-                     pvr_kick_reset_name(reason), reason, job);
+   for (uint32_t i = 0U; i < PVR_KICK_CTX_COUNT; i++) {
+      volatile uint32_t *status = prof->reset_status[i];
+      if (!status || likely(status[0] == 0U))
+         continue;
+
+      const uint32_t reason = status[0];
+      const uint32_t job = status[1];
+      status[0] = 0U;
+      prof->reset_jobs[prof->reset_total++ % PVR_KICK_PROF_RESETS] = job;
+      prof->resets++;
+      pvr_kick_prof_log("q=%u reset reason=%s(%u) job=%u ctx=%s", prof->id,
+                        pvr_kick_reset_name(reason), reason, job, ctx_names[i]);
+   }
 }
 
 static bool pvr_kick_prof_was_reset(const struct pvr_kick_prof *prof,
@@ -1400,8 +1407,8 @@ static void pvr_kick_prof_record(struct pvr_kick_prof *prof,
       .dur_ns = dur_ns,
       .wait_ns = start_ns - rec->info.submit_ns,
    };
-   /* Only the render context reports resets. Both kicks of the pass match. */
-   if (rec->info.width != 0U && pvr_kick_prof_was_reset(prof, rec->info.job_num))
+   /* Job numbers are unique on the device, but both kicks of a pass match. */
+   if (pvr_kick_prof_was_reset(prof, rec->info.job_num))
       prof->top[pos].rec.info.flags |= PVR_KICK_FLAG_RESET;
 }
 
@@ -1508,7 +1515,11 @@ static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
                         " resets=%u%s",
                         prof->id, (now_ns - prof->window_start_ns) / 1000000U,
                         kicks, prof->untimed, prof->count, prof->busy_ns / 1e6,
-                        prof->resets, prof->reset_status ? "" : "(untracked)");
+                        prof->resets,
+                        prof->reset_status[PVR_KICK_CTX_RENDER] &&
+                              prof->reset_status[PVR_KICK_CTX_COMPUTE]
+                           ? ""
+                           : "(untracked)");
    }
    for (uint32_t i = 0U; i < PVR_KICK_KIND_COUNT; i++) {
       const struct pvr_kick_stats *stats = &prof->stats[i];
@@ -1611,9 +1622,11 @@ void pvr_kick_prof_destroy(struct pvr_kick_prof *prof)
    free(prof);
 }
 
-void pvr_kick_prof_set_reset_status(struct pvr_kick_prof *prof, void *status)
+void pvr_kick_prof_set_reset_status(struct pvr_kick_prof *prof,
+                                    enum pvr_kick_ctx ctx,
+                                    void *status)
 {
-   prof->reset_status = status;
+   prof->reset_status[ctx] = status;
 }
 
 void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof)

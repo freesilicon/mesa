@@ -2421,6 +2421,11 @@ static void pvr_volcanic_init_descriptors_for_stages(
          desc_set_data->bindings[b].tex_slot_offset =
             (lb->tex_state_offset != ~0U) ? (lb->tex_state_offset >> 4) : ~0U;
          desc_set_data->bindings[b].tex_slot_stride = lb->tex_state_stride >> 4;
+         /* Draws add the dynamic offset to the address, see
+          * pvr_volcanic_write_dynamic_desc().
+          */
+         if (lb->dynamic_buffer_idx != ~0U && nir->info.stage != MESA_SHADER_COMPUTE)
+            desc_set_data->bindings[b].buffer_offset_is_zero = true;
       }
    }
 }

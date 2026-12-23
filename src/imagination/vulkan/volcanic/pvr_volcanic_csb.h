@@ -13,6 +13,8 @@
 
 #include "pvr_device_info.h"
 #include "pvr_types.h"
+#include "util/macros.h"
+#include "util/u_math.h"
 
 struct pvr_volcanic_cdm_kernel_info {
    bool use_ext_block_type;
@@ -858,6 +860,44 @@ pvr_volcanic_compute_usc_common_size(uint32_t local_mem_bytes,
     */
    const uint32_t local_units = (local_mem_bytes + 63U) / 64U;
    return (local_units > 0U || !has_workgroup_id) ? local_units : 1U;
+}
+
+/* Smallest KERNEL8.usc_common_size which keeps workgroups with barriers and
+ * several tasks from deadlocking, or 0 if there is no need for one.
+ *
+ * A workgroup keeps its Common Store allocation from its first task to its last
+ * one. As long as there is space for that, a cluster starts more workgroups,
+ * even if there are no temps for all of their tasks. Tasks which are resident
+ * then wait at a barrier for tasks which can't start, because other waiting
+ * tasks have the temps. The firmware resets the job in the end, which loses the
+ * rest of the dispatch.
+ *
+ * Measured on DXT-48-1536: a cluster has 128 units for this, so it runs
+ * 128 / usc_common_size workgroups. Temps behave like two halves of 480
+ * registers, and the tasks of a workgroup don't switch to the other half if
+ * theirs is full. To always make progress, one task has to fit into a half in
+ * addition to the waiting ones, which are all but one of each workgroup.
+ */
+static inline uint32_t
+pvr_volcanic_compute_barrier_common_size(uint32_t wg_invocations,
+                                         uint32_t max_instances,
+                                         uint32_t temps,
+                                         uint32_t vtxins)
+{
+   const uint32_t cluster_units = 128U;
+   const uint32_t half_regs = 480U;
+   const uint32_t tasks = DIV_ROUND_UP(wg_invocations, max_instances);
+
+   if (tasks <= 1U)
+      return 0U;
+
+   const uint32_t task_regs = ALIGN_POT(MAX2(temps + vtxins, 1U), 8U);
+   const uint32_t half_tasks = half_regs / task_regs;
+   const uint32_t workgroups =
+      half_tasks > tasks ? (half_tasks - 1U) / (tasks - 1U) : 1U;
+
+   /* The smallest size of which workgroups + 1 don't fit. */
+   return cluster_units / (workgroups + 1U) + 1U;
 }
 
 #endif /* PVR_VOLCANIC_CSB_H */

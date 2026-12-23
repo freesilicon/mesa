@@ -264,6 +264,9 @@ struct pvr_winsys_render_ctx {
 struct pvr_winsys_compute_ctx_create_info {
    enum pvr_winsys_ctx_priority priority;
 
+   /* As in pvr_winsys_render_ctx_create_info. */
+   uint64_t reset_status_addr;
+
    union {
       struct pvr_rogue_winsys_compute_ctx_static_state {
          uint64_t cdm_ctx_store_pds0;

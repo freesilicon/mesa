@@ -67,6 +67,7 @@ struct pvr_volcanic_compute_ctx {
    struct pvr_device *device;
    struct pvr_winsys_compute_ctx *ws_ctx;
    struct pvr_bo *context_state_bo;
+   struct pvr_bo *reset_status_bo; /* Only allocated for the kick profiler. */
 };
 
 struct pvr_volcanic_deferred_bo_batch {
@@ -1414,6 +1415,7 @@ struct pvr_volcanic_stage_sh_cache {
 };
 
 struct pvr_volcanic_dyn_sh_patch {
+   struct pvr_buffer_descriptor desc; /* Without the dynamic offset. */
    uint32_t dst_dw;
    uint8_t set_idx;
    uint8_t dyn_idx;
@@ -1978,6 +1980,7 @@ void pvr_volcanic_cmd_buffer_reset_state(struct pvr_volcanic_cmd_buffer *cmd_buf
 VkResult pvr_volcanic_compute_ctx_create(
    struct pvr_device *device,
    enum pvr_winsys_ctx_priority priority,
+   bool track_resets,
    struct pvr_volcanic_compute_ctx **ctx_out);
 void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx);
 VkResult pvr_volcanic_scratch_bo_alloc(struct pvr_device *device,

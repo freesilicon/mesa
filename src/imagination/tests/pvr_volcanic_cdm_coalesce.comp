@@ -9,7 +9,12 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : enable
 
+#ifdef GROUP_BARRIER
+layout(local_size_x = 256) in;
+shared uint first[256];
+#else
 layout(local_size_x = 32) in;
+#endif
 layout(set = 0, binding = 0) buffer Data { uint v[]; };
 #ifdef SOURCE
 layout(set = 0, binding = 1) uniform SOURCE src;
@@ -21,5 +26,10 @@ void main()
    v[gl_GlobalInvocationID.x] = v[gl_GlobalInvocationID.x] * 3 + add;
 #ifdef SOURCE
    v[gl_GlobalInvocationID.x] += FETCH;
+#endif
+#ifdef GROUP_BARRIER
+   first[gl_LocalInvocationIndex] = v[gl_GlobalInvocationID.x];
+   barrier();
+   v[gl_GlobalInvocationID.x] = first[gl_LocalInvocationIndex ^ 255];
 #endif
 }
