@@ -34681,6 +34681,40 @@ static void test_check_dynamic_draw(struct pvr_volcanic_cmd_buffer *cmd,
    }
 }
 
+/* Each load has to be predicated by its own bounds check, without a branch. */
+static void test_check_bounded_loads(const uint8_t *code, unsigned size, unsigned expected)
+{
+   const uint32_t *words = (const uint32_t *)code;
+   const unsigned count = size / sizeof(*words);
+   unsigned loads = 0, checks = 0;
+   for (unsigned pos = 0, len; pos < count; pos += len) {
+      len = pco_volcanic_packet_len(words + pos, count - pos);
+      assert(len && len <= count - pos);
+      const enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[pos]);
+      struct pco_volcanic_ctrl ctrl;
+      struct pco_volcanic_int cmp;
+      struct pco_volcanic_dma dma;
+      if (fam == PCO_VOLCANIC_FAM_CTRL) {
+         assert(pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL));
+         assert(ctrl.op != PCO_VOLCANIC_CTRL_BR);
+      } else if (fam == PCO_VOLCANIC_FAM_INT) {
+         assert(pco_volcanic_decode_int(words + pos, len, &cmp, NULL));
+         checks += cmp.dst0.bank == PCO_VOLCANIC_BANK_NONE;
+      } else if (fam == PCO_VOLCANIC_FAM_DMA) {
+         assert(pco_volcanic_decode_dma(words + pos, len, &dma, NULL));
+         if (dma.op != PCO_VOLCANIC_DMA_LD)
+            continue;
+         assert(dma.cc == PCO_VOLCANIC_CC_P0);
+         assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM && dma.burst_bytes.index == 4);
+         /* The base comes straight from the descriptor. */
+         assert(dma.addr_base.bank == PCO_VOLCANIC_BANK_SH);
+         loads++;
+         assert(checks == loads);
+      }
+   }
+   assert(loads == expected);
+}
+
 /* Draws add dynamic offsets to the address, and shaders don't. "game" is how
  * DXVK sets up its device: with robustBufferAccess2 and nullDescriptor.
  */
@@ -34834,12 +34868,14 @@ static void check_dynamic_offset_in_address(const char *bvnc, bool game)
       { .codeSize = sizeof(dynamic_offset_store_frag_spv),
         .pCode = dynamic_offset_store_frag_spv },
       { .codeSize = sizeof(dynamic_offset_frag_spv), .pCode = dynamic_offset_frag_spv },
+      { .codeSize = sizeof(dynamic_bounds_vert_spv), .pCode = dynamic_bounds_vert_spv },
+      { .codeSize = sizeof(dynamic_bounds_frag_spv), .pCode = dynamic_bounds_frag_spv },
    };
    VkPipelineShaderStageCreateInfo stages[ARRAY_SIZE(code)];
    for (unsigned i = 0; i < ARRAY_SIZE(code); i++) {
       stages[i] = (VkPipelineShaderStageCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT,
+         .stage = i % 3 ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT,
          .pName = "main",
       };
       VkShaderModuleCreateInfo info = code[i];
@@ -34854,7 +34890,7 @@ static void check_dynamic_offset_in_address(const char *bvnc, bool game)
    enum { SMALL, STATIC, LARGE, LAYOUTS };
    VkDescriptorSetLayout set_layouts[LAYOUTS];
    VkPipelineLayout layouts[LAYOUTS];
-   VkPipeline pipes[LAYOUTS];
+   VkPipeline pipes[LAYOUTS], bounds[LAYOUTS];
    for (unsigned l = 0; l < LAYOUTS; l++) {
       const bool dynamic = l != STATIC;
       assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
@@ -34872,7 +34908,7 @@ static void check_dynamic_offset_in_address(const char *bvnc, bool game)
          .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
          .setLayoutCount = 1U, .pSetLayouts = &set_layouts[l],
       }, NULL, &layouts[l]) == VK_SUCCESS);
-      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+      VkGraphicsPipelineCreateInfo info = {
          .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
          .pNext = &(VkPipelineRenderingCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
@@ -34905,7 +34941,12 @@ static void check_dynamic_offset_in_address(const char *bvnc, bool game)
             .attachmentCount = 1U,
             .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xfU } },
          .layout = layouts[l],
-      }, NULL, &pipes[l]) == VK_SUCCESS);
+      };
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &info, NULL,
+                                         &pipes[l]) == VK_SUCCESS);
+      info.pStages = &stages[3];
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &info, NULL,
+                                         &bounds[l]) == VK_SUCCESS);
    }
 
    /* Shaders can't tell a dynamic buffer from a static one. */
@@ -34918,6 +34959,22 @@ static void check_dynamic_offset_in_address(const char *bvnc, bool game)
    assert(dynamic->graphics.fs_binary_size == fixed->graphics.fs_binary_size);
    assert(!memcmp(dynamic->graphics.fs_binary_copy, fixed->graphics.fs_binary_copy,
                   fixed->graphics.fs_binary_size));
+
+   /* A dynamic buffer has cheap bounds checks in any set, also where the offset
+    * isn't constant. Constants are only preloaded from small sets.
+    */
+   for (unsigned l = 0; l < LAYOUTS; l++) {
+      const struct pvr_volcanic_pipeline *pipe = pvr_volcanic_pipeline_from_handle(bounds[l]);
+      const unsigned preloaded = l == LARGE ? 0 : 1;
+      assert(pipe->graphics.vs_ubo_sh.count == preloaded);
+      assert(pipe->graphics.fs_ubo_sh.count == preloaded);
+      if (game) {
+         test_check_bounded_loads(pipe->graphics.vs_binary_copy, pipe->graphics.vs_binary_size,
+                                  3 - preloaded);
+         test_check_bounded_loads(pipe->graphics.fs_binary_copy, pipe->graphics.fs_binary_size,
+                                  3 - preloaded);
+      }
+   }
 
    for (unsigned l = SMALL; l < LAYOUTS; l += LARGE - SMALL) {
       /* The last set has null descriptors, or another real buffer. */
@@ -35137,6 +35194,7 @@ static void check_dynamic_offset_in_address(const char *bvnc, bool game)
    p_vkDestroyCommandPool(device, cpool, NULL);
    for (unsigned l = 0; l < LAYOUTS; l++) {
       p_vkDestroyPipeline(device, pipes[l], NULL);
+      p_vkDestroyPipeline(device, bounds[l], NULL);
       p_vkDestroyPipelineLayout(device, layouts[l], NULL);
       p_vkDestroyDescriptorSetLayout(device, set_layouts[l], NULL);
    }
