@@ -837,6 +837,12 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device,
 static void pvr_volcanic_drain_deferred_bos(struct pvr_device *device,
                                             bool unquiesced)
 {
+   pvr_volcanic_release_bo(device,
+                           &device->volcanic.shared_spill.bo,
+                           unquiesced);
+   pvr_volcanic_release_bo(device,
+                           &device->volcanic.shared_private.bo,
+                           unquiesced);
    list_for_each_entry_safe (struct pvr_volcanic_deferred_bo_batch,
                              batch,
                              &device->volcanic_deferred_bo_batches,
@@ -1280,6 +1286,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    pvr_volcanic_eot_usc_cache_init(device);
    device->volcanic.internal_compute_ctx = NULL;
    simple_mtx_init(&device->compute_shmem_pool_mtx, mtx_plain);
+   simple_mtx_init(&device->volcanic.shared_scratch_mtx, mtx_plain);
    list_inithead(&device->compute_shmem_idle_slots);
    for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++)
       list_inithead(&device->compute_shmem_inflight_slots[q]);
@@ -1367,6 +1374,7 @@ err_free_list_destroy:
    simple_mtx_destroy(&device->volcanic.bgnd_mrt_cache_mtx);
    pvr_volcanic_drain_deferred_bos(device, unquiesced);
    simple_mtx_destroy(&device->compute_shmem_pool_mtx);
+   simple_mtx_destroy(&device->volcanic.shared_scratch_mtx);
    simple_mtx_destroy(&device->rs_mtx);
 err_finish_null_pages:
    pvr_volcanic_fbcdc_table_finish(device, unquiesced);
@@ -1489,6 +1497,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    simple_mtx_destroy(&device->volcanic.gpu_xfer_mtx);
 
    simple_mtx_destroy(&device->compute_shmem_pool_mtx);
+   simple_mtx_destroy(&device->volcanic.shared_scratch_mtx);
    simple_mtx_destroy(&device->rs_mtx);
    pvr_bo_store_destroy(device);
    pvr_winsys_destroy(device->ws);

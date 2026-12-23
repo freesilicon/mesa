@@ -1224,6 +1224,15 @@ static bool split_volcanic_tight_stores(pco_func *func, pco_ra_ctx *ctx)
             pco_vec(&b, addr2, 2, addr_comps, .exec_cnd = exec_cnd);
             base_addr = addr2;
             raw_data = addr_def->src[2];
+
+            /* The vec may have been given e.g. a constant or shared register,
+             * which stores can't use as their data.
+             */
+            if (dwords == 1U && !pco_ref_is_ssa(raw_data)) {
+               pco_ref data = pco_ref_new_ssa32(func);
+               pco_mbyp(&b, data, raw_data, .exec_cnd = exec_cnd);
+               raw_data = data;
+            }
          } else if (pco_ref_get_chans(base_addr) > 2U) {
             pco_ref lo = pco_ref_new_ssa32(func);
             pco_ref hi = pco_ref_new_ssa32(func);
@@ -2235,7 +2244,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
-   /* Make srcs and dests interfere for instructions with repeat > 1. */
+   /* Make srcs and dests interfere for instructions with repeat > 1. Refs that
+    * are part of a vector get their registers from the vector's node.
+    */
    pco_foreach_instr_in_func_rev (instr, func) {
       if (!pco_instr_has_rpt(instr))
          continue;
@@ -2244,8 +2255,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          continue;
 
       pco_foreach_instr_dest_ssa (pdest, instr) {
+         struct vec_override *dest_override =
+            _mesa_hash_table_u64_search(overrides, pdest->val);
+         unsigned dest_node = dest_override ? dest_override->ref.val : pdest->val;
+
          pco_foreach_instr_src_ssa (psrc, instr) {
-            ra_add_node_interference(ra_graph, pdest->val, psrc->val);
+            struct vec_override *src_override =
+               _mesa_hash_table_u64_search(overrides, psrc->val);
+            unsigned src_node = src_override ? src_override->ref.val : psrc->val;
+
+            /* Both can be parts of the same vector, at different offsets. */
+            if (dest_node != src_node)
+               ra_add_node_interference(ra_graph, dest_node, src_node);
          }
       }
    }
