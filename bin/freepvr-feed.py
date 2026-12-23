@@ -611,7 +611,7 @@ def build_draft_index(
                     "minApi": adpkg_check["meta"]["minApi"],
                     "pageSizeBytes": 16384,
                     "socModels": ["Tensor G6"],
-                    "stockDdkVersions": ["25.3@6908880"],
+                    "stockDdkVersions": ["25.3@6908880", "26.1@6967606"],
                 },
                 "releaseId": release_tag,
                 "releaseUrl": f"https://github.com/freesilicon/mesa/releases/tag/{release_tag}",
