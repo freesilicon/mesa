@@ -177,6 +177,7 @@ struct pvr_device {
       bool dump_rgn;
       bool load_tile_clip;
       bool region_clip;
+      bool robust_gfx_ssbos;
       const char *g4a2_bisect;
       bool elide_noop_zls;
       bool fbcdc_enable;

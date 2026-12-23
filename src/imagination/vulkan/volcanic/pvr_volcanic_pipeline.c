@@ -328,8 +328,11 @@ pvr_volcanic_hash_pipeline_layout(struct mesa_blake3 *ctx,
    const bool null_descriptor = layout->base.device->enabled_features.nullDescriptor;
    const bool robust_image_access2 =
       layout->base.device->enabled_features.robustImageAccess2;
+   const bool robust_gfx_ssbos =
+      container_of(layout->base.device, struct pvr_device, vk)->volcanic.robust_gfx_ssbos;
    _mesa_blake3_update(ctx, &null_descriptor, sizeof(null_descriptor));
    _mesa_blake3_update(ctx, &robust_image_access2, sizeof(robust_image_access2));
+   _mesa_blake3_update(ctx, &robust_gfx_ssbos, sizeof(robust_gfx_ssbos));
    _mesa_blake3_update(ctx, &layout->set_count, sizeof(layout->set_count));
    _mesa_blake3_update(ctx, &layout->push_range_count,
                        sizeof(layout->push_range_count));
@@ -2353,6 +2356,12 @@ static void pvr_volcanic_init_descriptors_for_stages(
    data->common.null_descriptor = layout->base.device->enabled_features.nullDescriptor;
    data->common.robust_image_access2 =
       layout->base.device->enabled_features.robustImageAccess2;
+   /* Pre-passes for tessellation and geometry shaders are compute shaders, but
+    * use the descriptors of graphics stages.
+    */
+   data->common.robust_ssbo_access =
+      !(desc_stage_mask & VK_SHADER_STAGE_COMPUTE_BIT) &&
+      container_of(layout->base.device, struct pvr_device, vk)->volcanic.robust_gfx_ssbos;
    for (unsigned s = 0; s < layout->set_count; ++s) {
       if (!layout->set_layouts[s])
          continue;

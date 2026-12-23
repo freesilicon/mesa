@@ -35226,6 +35226,348 @@ static void check_dynamic_offset_in_address(const char *bvnc, bool game)
    fprintf(stderr, "PASS: dynamic offsets in the address (%s%s)\n", bvnc, game ? ", robust" : "");
 }
 
+/* Reads a uniform buffer at a constant offset and with an index, and a storage
+ * buffer with an index:
+ *
+ * layout(set = 0, binding = 0) uniform U { vec4 v[4]; } u;
+ * layout(set = 0, binding = 1) readonly buffer S { vec4 v[]; } s;
+ * layout(location = 0) out vec4 color;
+ * void main() {
+ *    uint i = uint(gl_FragCoord.x);
+ *    color = u.v[1] * u.v[i] * s.v[i];
+ * }
+ */
+static const uint32_t robust_ssbo_frag_spv[] = {
+   0x07230203, 0x00010000, 0x0008000b, 0x0000002b, 0x00000000, 0x00020011,
+   0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+   0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000004,
+   0x00000004, 0x6e69616d, 0x00000000, 0x0000000c, 0x00000013, 0x00030010,
+   0x00000004, 0x00000007, 0x00040047, 0x0000000c, 0x0000000b, 0x0000000f,
+   0x00040047, 0x00000013, 0x0000001e, 0x00000000, 0x00040047, 0x00000015,
+   0x00000006, 0x00000010, 0x00030047, 0x00000016, 0x00000002, 0x00050048,
+   0x00000016, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000018,
+   0x00000021, 0x00000000, 0x00040047, 0x00000018, 0x00000022, 0x00000000,
+   0x00040047, 0x00000023, 0x00000006, 0x00000010, 0x00030047, 0x00000024,
+   0x00000003, 0x00040048, 0x00000024, 0x00000000, 0x00000018, 0x00050048,
+   0x00000024, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000026,
+   0x00000018, 0x00040047, 0x00000026, 0x00000021, 0x00000001, 0x00040047,
+   0x00000026, 0x00000022, 0x00000000, 0x00020013, 0x00000002, 0x00030021,
+   0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000,
+   0x00030016, 0x00000009, 0x00000020, 0x00040017, 0x0000000a, 0x00000009,
+   0x00000004, 0x00040020, 0x0000000b, 0x00000001, 0x0000000a, 0x0004003b,
+   0x0000000b, 0x0000000c, 0x00000001, 0x0004002b, 0x00000006, 0x0000000d,
+   0x00000000, 0x00040020, 0x0000000e, 0x00000001, 0x00000009, 0x00040020,
+   0x00000012, 0x00000003, 0x0000000a, 0x0004003b, 0x00000012, 0x00000013,
+   0x00000003, 0x0004002b, 0x00000006, 0x00000014, 0x00000004, 0x0004001c,
+   0x00000015, 0x0000000a, 0x00000014, 0x0003001e, 0x00000016, 0x00000015,
+   0x00040020, 0x00000017, 0x00000002, 0x00000016, 0x0004003b, 0x00000017,
+   0x00000018, 0x00000002, 0x00040015, 0x00000019, 0x00000020, 0x00000001,
+   0x0004002b, 0x00000019, 0x0000001a, 0x00000000, 0x0004002b, 0x00000019,
+   0x0000001b, 0x00000001, 0x00040020, 0x0000001c, 0x00000002, 0x0000000a,
+   0x0003001d, 0x00000023, 0x0000000a, 0x0003001e, 0x00000024, 0x00000023,
+   0x00040020, 0x00000025, 0x00000002, 0x00000024, 0x0004003b, 0x00000025,
+   0x00000026, 0x00000002, 0x00050036, 0x00000002, 0x00000004, 0x00000000,
+   0x00000003, 0x000200f8, 0x00000005, 0x00050041, 0x0000000e, 0x0000000f,
+   0x0000000c, 0x0000000d, 0x0004003d, 0x00000009, 0x00000010, 0x0000000f,
+   0x0004006d, 0x00000006, 0x00000011, 0x00000010, 0x00060041, 0x0000001c,
+   0x0000001d, 0x00000018, 0x0000001a, 0x0000001b, 0x0004003d, 0x0000000a,
+   0x0000001e, 0x0000001d, 0x00060041, 0x0000001c, 0x00000020, 0x00000018,
+   0x0000001a, 0x00000011, 0x0004003d, 0x0000000a, 0x00000021, 0x00000020,
+   0x00050085, 0x0000000a, 0x00000022, 0x0000001e, 0x00000021, 0x00060041,
+   0x0000001c, 0x00000028, 0x00000026, 0x0000001a, 0x00000011, 0x0004003d,
+   0x0000000a, 0x00000029, 0x00000028, 0x00050085, 0x0000000a, 0x0000002a,
+   0x00000022, 0x00000029, 0x0003003e, 0x00000013, 0x0000002a, 0x000100fd,
+   0x00010038,
+};
+
+/*
+ * layout(local_size_x = 64) in;
+ * layout(set = 0, binding = 0) uniform U { vec4 scale; } u;
+ * layout(set = 0, binding = 1) buffer S { vec4 v[]; } s;
+ * void main() { s.v[gl_GlobalInvocationID.x] *= u.scale; }
+ */
+static const uint32_t robust_ssbo_comp_spv[] = {
+   0x07230203, 0x00010000, 0x0008000b, 0x00000023, 0x00000000, 0x00020011,
+   0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+   0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0006000f, 0x00000005,
+   0x00000004, 0x6e69616d, 0x00000000, 0x00000011, 0x00060010, 0x00000004,
+   0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00040047, 0x00000008,
+   0x00000006, 0x00000010, 0x00030047, 0x00000009, 0x00000003, 0x00050048,
+   0x00000009, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000000b,
+   0x00000021, 0x00000001, 0x00040047, 0x0000000b, 0x00000022, 0x00000000,
+   0x00040047, 0x00000011, 0x0000000b, 0x0000001c, 0x00030047, 0x00000016,
+   0x00000002, 0x00050048, 0x00000016, 0x00000000, 0x00000023, 0x00000000,
+   0x00040047, 0x00000018, 0x00000021, 0x00000000, 0x00040047, 0x00000018,
+   0x00000022, 0x00000000, 0x00040047, 0x00000022, 0x0000000b, 0x00000019,
+   0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016,
+   0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004,
+   0x0003001d, 0x00000008, 0x00000007, 0x0003001e, 0x00000009, 0x00000008,
+   0x00040020, 0x0000000a, 0x00000002, 0x00000009, 0x0004003b, 0x0000000a,
+   0x0000000b, 0x00000002, 0x00040015, 0x0000000c, 0x00000020, 0x00000001,
+   0x0004002b, 0x0000000c, 0x0000000d, 0x00000000, 0x00040015, 0x0000000e,
+   0x00000020, 0x00000000, 0x00040017, 0x0000000f, 0x0000000e, 0x00000003,
+   0x00040020, 0x00000010, 0x00000001, 0x0000000f, 0x0004003b, 0x00000010,
+   0x00000011, 0x00000001, 0x0004002b, 0x0000000e, 0x00000012, 0x00000000,
+   0x00040020, 0x00000013, 0x00000001, 0x0000000e, 0x0003001e, 0x00000016,
+   0x00000007, 0x00040020, 0x00000017, 0x00000002, 0x00000016, 0x0004003b,
+   0x00000017, 0x00000018, 0x00000002, 0x00040020, 0x00000019, 0x00000002,
+   0x00000007, 0x0004002b, 0x0000000e, 0x00000020, 0x00000040, 0x0004002b,
+   0x0000000e, 0x00000021, 0x00000001, 0x0006002c, 0x0000000f, 0x00000022,
+   0x00000020, 0x00000021, 0x00000021, 0x00050036, 0x00000002, 0x00000004,
+   0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x00050041, 0x00000013,
+   0x00000014, 0x00000011, 0x00000012, 0x0004003d, 0x0000000e, 0x00000015,
+   0x00000014, 0x00050041, 0x00000019, 0x0000001a, 0x00000018, 0x0000000d,
+   0x0004003d, 0x00000007, 0x0000001b, 0x0000001a, 0x00060041, 0x00000019,
+   0x0000001c, 0x0000000b, 0x0000000d, 0x00000015, 0x0004003d, 0x00000007,
+   0x0000001d, 0x0000001c, 0x00050085, 0x00000007, 0x0000001e, 0x0000001d,
+   0x0000001b, 0x0003003e, 0x0000001c, 0x0000001e, 0x000100fd, 0x00010038,
+};
+
+/*
+ * void main() { gl_Position = vec4(gl_VertexIndex & 1, gl_VertexIndex >> 1, 0, 1); }
+ */
+static const uint32_t robust_ssbo_vert_spv[] = {
+   0x07230203, 0x00010000, 0x0008000b, 0x0000001e, 0x00000000, 0x00020011,
+   0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+   0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000000,
+   0x00000004, 0x6e69616d, 0x00000000, 0x0000000d, 0x00000011, 0x00030047,
+   0x0000000b, 0x00000002, 0x00050048, 0x0000000b, 0x00000000, 0x0000000b,
+   0x00000000, 0x00050048, 0x0000000b, 0x00000001, 0x0000000b, 0x00000001,
+   0x00050048, 0x0000000b, 0x00000002, 0x0000000b, 0x00000003, 0x00050048,
+   0x0000000b, 0x00000003, 0x0000000b, 0x00000004, 0x00040047, 0x00000011,
+   0x0000000b, 0x0000002a, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
+   0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007,
+   0x00000006, 0x00000004, 0x00040015, 0x00000008, 0x00000020, 0x00000000,
+   0x0004002b, 0x00000008, 0x00000009, 0x00000001, 0x0004001c, 0x0000000a,
+   0x00000006, 0x00000009, 0x0006001e, 0x0000000b, 0x00000007, 0x00000006,
+   0x0000000a, 0x0000000a, 0x00040020, 0x0000000c, 0x00000003, 0x0000000b,
+   0x0004003b, 0x0000000c, 0x0000000d, 0x00000003, 0x00040015, 0x0000000e,
+   0x00000020, 0x00000001, 0x0004002b, 0x0000000e, 0x0000000f, 0x00000000,
+   0x00040020, 0x00000010, 0x00000001, 0x0000000e, 0x0004003b, 0x00000010,
+   0x00000011, 0x00000001, 0x0004002b, 0x0000000e, 0x00000013, 0x00000001,
+   0x0004002b, 0x00000006, 0x00000019, 0x00000000, 0x0004002b, 0x00000006,
+   0x0000001a, 0x3f800000, 0x00040020, 0x0000001c, 0x00000003, 0x00000007,
+   0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
+   0x00000005, 0x0004003d, 0x0000000e, 0x00000012, 0x00000011, 0x000500c7,
+   0x0000000e, 0x00000014, 0x00000012, 0x00000013, 0x0004006f, 0x00000006,
+   0x00000015, 0x00000014, 0x000500c3, 0x0000000e, 0x00000017, 0x00000012,
+   0x00000013, 0x0004006f, 0x00000006, 0x00000018, 0x00000017, 0x00070050,
+   0x00000007, 0x0000001b, 0x00000015, 0x00000018, 0x00000019, 0x0000001a,
+   0x00050041, 0x0000001c, 0x0000001d, 0x0000000d, 0x0000000f, 0x0003003e,
+   0x0000001d, 0x0000001b, 0x000100fd, 0x00010038,
+};
+
+struct robust_ssbo_sizes {
+   uint32_t vs, fs, cs;
+};
+
+/* Size of the shaders an application gets. The pipeline cache starts with the
+ * given data, which is replaced with that of the cache at the end.
+ */
+static struct robust_ssbo_sizes
+robust_ssbo_shader_sizes(const char *app, const char *engine, bool robust,
+                         void **cache_data, size_t *cache_size)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .pApplicationName = app,
+         .pEngineName = engine,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) == VK_SUCCESS);
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &(VkPhysicalDeviceVulkan13Features){
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+         .dynamicRendering = VK_TRUE,
+      },
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueCount = 1U,
+         .pQueuePriorities = &(float){ 1.0f },
+      },
+      .pEnabledFeatures = &(VkPhysicalDeviceFeatures){ .robustBufferAccess = robust },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreatePipelineCache);
+   LOAD_DEV(vkGetPipelineCacheData);
+   LOAD_DEV(vkDestroyPipelineCache);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkCreateComputePipelines);
+   LOAD_DEV(vkDestroyPipeline);
+
+   const VkDescriptorSetLayoutBinding bindings[] = {
+      { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL },
+   };
+   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(bindings), .pBindings = bindings,
+   }, NULL, &set_layout) == VK_SUCCESS);
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1U, .pSetLayouts = &set_layout,
+   }, NULL, &layout) == VK_SUCCESS);
+
+   const struct {
+      VkShaderStageFlagBits stage;
+      const uint32_t *code;
+      size_t size;
+   } code[] = {
+      { VK_SHADER_STAGE_VERTEX_BIT, robust_ssbo_vert_spv, sizeof(robust_ssbo_vert_spv) },
+      { VK_SHADER_STAGE_FRAGMENT_BIT, robust_ssbo_frag_spv, sizeof(robust_ssbo_frag_spv) },
+      { VK_SHADER_STAGE_COMPUTE_BIT, robust_ssbo_comp_spv, sizeof(robust_ssbo_comp_spv) },
+   };
+   VkPipelineShaderStageCreateInfo stages[ARRAY_SIZE(code)];
+   for (unsigned i = 0; i < ARRAY_SIZE(code); i++) {
+      stages[i] = (VkPipelineShaderStageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = code[i].stage,
+         .pName = "main",
+      };
+      assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = code[i].size, .pCode = code[i].code,
+      }, NULL, &stages[i].module) == VK_SUCCESS);
+   }
+
+   VkPipelineCache cache = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineCache(device, &(VkPipelineCacheCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      .initialDataSize = *cache_size, .pInitialData = *cache_data,
+   }, NULL, &cache) == VK_SUCCESS);
+
+   const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+   VkPipeline gfx = VK_NULL_HANDLE, compute = VK_NULL_HANDLE;
+   assert(p_vkCreateGraphicsPipelines(device, cache, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &(VkPipelineRenderingCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+         .colorAttachmentCount = 1U, .pColorAttachmentFormats = &format,
+      },
+      .stageCount = 2U, .pStages = stages,
+      .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      },
+      .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      },
+      .pViewportState = &(VkPipelineViewportStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1U, .scissorCount = 1U,
+      },
+      .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .lineWidth = 1.0f,
+      },
+      .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      },
+      .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1U,
+         .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xf },
+      },
+      .pDynamicState = &(VkPipelineDynamicStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .dynamicStateCount = 2U,
+         .pDynamicStates = (VkDynamicState[]){ VK_DYNAMIC_STATE_VIEWPORT,
+                                               VK_DYNAMIC_STATE_SCISSOR },
+      },
+      .layout = layout,
+   }, NULL, &gfx) == VK_SUCCESS);
+   assert(p_vkCreateComputePipelines(device, cache, 1U, &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = stages[2], .layout = layout,
+   }, NULL, &compute) == VK_SUCCESS);
+
+   const struct robust_ssbo_sizes sizes = {
+      .vs = pvr_volcanic_pipeline_from_handle(gfx)->graphics.vs_binary_size,
+      .fs = pvr_volcanic_pipeline_from_handle(gfx)->graphics.fs_binary_size,
+      .cs = pvr_volcanic_pipeline_from_handle(compute)->compute.binary_size,
+   };
+   assert(sizes.vs && sizes.fs && sizes.cs);
+
+   free(*cache_data);
+   assert(p_vkGetPipelineCacheData(device, cache, cache_size, NULL) == VK_SUCCESS);
+   *cache_data = malloc(*cache_size);
+   assert(*cache_data);
+   assert(p_vkGetPipelineCacheData(device, cache, cache_size, *cache_data) == VK_SUCCESS);
+
+   p_vkDestroyPipeline(device, compute, NULL);
+   p_vkDestroyPipeline(device, gfx, NULL);
+   p_vkDestroyPipelineCache(device, cache, NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); i++)
+      p_vkDestroyShaderModule(device, stages[i].module, NULL);
+   p_vkDestroyPipelineLayout(device, layout, NULL);
+   p_vkDestroyDescriptorSetLayout(device, set_layout, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   return sizes;
+}
+
+/* Only DOOM gets bounds checks for storage buffers without asking for them, and
+ * only in graphics shaders. It must not get shaders without the checks from a
+ * pipeline cache either, nor pass on its own.
+ */
+static void check_robust_ssbo_quirk(const char *bvnc)
+{
+   assert(setenv("PVR_VOLCANIC_BVNC", bvnc, 1) == 0);
+   void *cache = NULL;
+   size_t cache_size = 0;
+   const struct robust_ssbo_sizes other =
+      robust_ssbo_shader_sizes("other", "idTech", false, &cache, &cache_size);
+   const struct robust_ssbo_sizes doom =
+      robust_ssbo_shader_sizes("DOOM", "idTech", false, &cache, &cache_size);
+   const struct robust_ssbo_sizes again =
+      robust_ssbo_shader_sizes("other", "idTech", false, &cache, &cache_size);
+   const struct robust_ssbo_sizes unnamed =
+      robust_ssbo_shader_sizes(NULL, NULL, false, &cache, &cache_size);
+   const struct robust_ssbo_sizes robust =
+      robust_ssbo_shader_sizes("other", "idTech", true, &cache, &cache_size);
+   const struct robust_ssbo_sizes robust_doom =
+      robust_ssbo_shader_sizes("DOOM", "idTech", true, &cache, &cache_size);
+   free(cache);
+
+   assert(doom.vs == other.vs && doom.cs == other.cs);
+   assert(doom.fs > other.fs && doom.fs < robust.fs);
+   assert(!memcmp(&again, &other, sizeof(other)));
+   assert(!memcmp(&unnamed, &other, sizeof(other)));
+   assert(!memcmp(&robust_doom, &robust, sizeof(robust)));
+}
+
 int main(void)
 {
    if (getenv("PVR_TEST_GS_BATCH_CHILD"))
@@ -35346,5 +35688,7 @@ int main(void)
       check_dynamic_ubo_preload("71.2.2448.1212", game);
    }
    check_direct_gs_hw_indirect();
+   check_robust_ssbo_quirk("70.3.2448.1042");
+   check_robust_ssbo_quirk("71.2.2448.1212");
    return 0;
 }
