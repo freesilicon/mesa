@@ -1,0 +1,30 @@
+/*
+ * Copyright © 2026 FreeSilicon Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0, std430) readonly buffer Src {
+   ivec2 src[];
+};
+
+layout(binding = 1, std430) writeonly buffer Dst {
+   vec4 dst[];
+};
+
+vec4 unpack(int v)
+{
+   return vec4(bitfieldExtract(v, 0, 8), bitfieldExtract(v, 8, 8),
+               bitfieldExtract(v, 16, 8), bitfieldExtract(v, 24, 8));
+}
+
+void main()
+{
+   uint i = gl_GlobalInvocationID.x;
+   ivec2 v = src[i];
+   dst[i] = unpack(v.x) * unpack(v.y);
+}
