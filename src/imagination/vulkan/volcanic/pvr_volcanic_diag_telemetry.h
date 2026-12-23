@@ -270,6 +270,13 @@ struct pvr_kick_info {
 /* Firmware layout: struct rogue_context_reset_reason_data. */
 #define PVR_KICK_RESET_STATUS_DWORDS 2U
 
+/* The contexts of a queue which report their resets. Pre-passes are compute. */
+enum pvr_kick_ctx {
+   PVR_KICK_CTX_RENDER,
+   PVR_KICK_CTX_COMPUTE,
+   PVR_KICK_CTX_COUNT,
+};
+
 struct pvr_kick_prof;
 
 struct pvr_diag_op_token {
@@ -347,9 +354,11 @@ struct pvr_kick_prof *pvr_kick_prof_create(void);
 /* Logs what is left and closes every tracked fd. */
 void pvr_kick_prof_destroy(struct pvr_kick_prof *prof);
 /* status is PVR_KICK_RESET_STATUS_DWORDS zeroed dwords that the firmware
- * writes when it resets the render context. Must outlive prof.
+ * writes when it resets ctx. Must outlive prof.
  */
-void pvr_kick_prof_set_reset_status(struct pvr_kick_prof *prof, void *status);
+void pvr_kick_prof_set_reset_status(struct pvr_kick_prof *prof,
+                                    enum pvr_kick_ctx ctx,
+                                    void *status);
 void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof);
 /* Takes ownership of sync_fd. Pass -1 if the kick has no fence to time. */
 void pvr_kick_prof_track(struct pvr_kick_prof *prof,
@@ -605,9 +614,11 @@ static inline void pvr_kick_prof_destroy(struct pvr_kick_prof *prof)
 }
 
 static inline void pvr_kick_prof_set_reset_status(struct pvr_kick_prof *prof,
+                                                  enum pvr_kick_ctx ctx,
                                                   void *status)
 {
    (void)prof;
+   (void)ctx;
    (void)status;
 }
 
