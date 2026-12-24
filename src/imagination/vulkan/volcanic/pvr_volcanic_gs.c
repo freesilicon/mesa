@@ -619,6 +619,8 @@ pvr_gs_rewrite_vs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void *da
                                      .access = ACCESS_COHERENT, .align_mul = 4);
             } else {
                nir_deref_instr *base_deref = nir_build_deref_var(b, ctx->vs_out_var);
+               if (ctx->vs_out_patch)
+                  base_deref = nir_build_deref_array(b, base_deref, ctx->vs_out_patch);
                nir_deref_instr *elem = nir_build_deref_array(b, base_deref, idx);
                nir_store_deref(b, elem, val, 1);
             }
