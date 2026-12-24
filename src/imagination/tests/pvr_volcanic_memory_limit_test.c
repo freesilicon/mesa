@@ -112,6 +112,8 @@ static VkPipeline small_pipeline;
 
 static const struct pvr_winsys_ops *real_ops;
 static uint64_t live_bytes;
+/* Set to NULL when this buffer is destroyed. Its address may then be reused. */
+static const struct pvr_winsys_bo *watched_bo;
 
 static VkResult count_buffer_create(struct pvr_winsys *ws,
                                     uint64_t size,
@@ -130,6 +132,8 @@ static VkResult count_buffer_create(struct pvr_winsys *ws,
 static void count_buffer_destroy(struct pvr_winsys_bo *bo)
 {
    p_atomic_add(&live_bytes, -(int64_t)bo->size);
+   if (bo == p_atomic_read(&watched_bo))
+      p_atomic_set(&watched_bo, NULL);
    real_ops->buffer_destroy(bo);
 }
 
@@ -617,8 +621,12 @@ static void *finish_job_after_delay(void *data)
    /* Give the recording thread time to run into the tight budget. */
    usleep(300000);
    /* The job has not finished, so its batch must still hold the buffer. */
+   assert(p_atomic_read(&watched_bo));
    assert(p_atomic_read(&reclaim_small_bo->ref_count) == reclaim_refs_before);
-   for (unsigned i = 0; i < reclaim_num_jobs; i++) {
+   /* All pipes stand for the same job. The recording thread waits for the
+    * slot's, which is the first, and expects the batch to be finished by then.
+    */
+   for (unsigned i = reclaim_num_jobs; i-- > 0;) {
       assert(write(jobs.write_fds[i], "", 1) == 1);
       close(jobs.write_fds[i]);
    }
@@ -645,6 +653,7 @@ static void test_reclaim_completed_batches(struct pvr_winsys_ops *ops)
    alloc_cmds(cmds, 2);
    assert(record_pipeline(cmds[0], small_pipeline) == VK_SUCCESS);
    reclaim_small_bo = spill_bo(cmds[0]);
+   p_atomic_set(&watched_bo, reclaim_small_bo->bo);
 
    /* The kick sync is exported twice (slot, then as the queue wait sync
     * for the submit batch), so keep its pipe type for both exports. */
@@ -677,7 +686,11 @@ static void test_reclaim_completed_batches(struct pvr_winsys_ops *ops)
    assert(pthread_create(&thread, NULL, finish_job_after_delay, NULL) == 0);
    assert(record(cmds[1]) == VK_SUCCESS);
    assert(pthread_join(thread, NULL) == 0);
-   assert(spill_bo(cmds[1]) != reclaim_small_bo);
+   /* The small buffer is gone, and the new one is large enough. Comparing their
+    * addresses says nothing, as malloc() can return one that was just freed.
+    */
+   assert(!p_atomic_read(&watched_bo));
+   assert(spill_bo(cmds[1])->bo->size >= size);
    printf("completed batch reclaimed under a tight scratch budget\n");
 
    vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
