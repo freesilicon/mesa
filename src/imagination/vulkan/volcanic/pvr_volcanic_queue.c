@@ -2254,6 +2254,7 @@ static void pvr_volcanic_clear_geom_wait_sync(struct pvr_device *device,
                                               struct pvr_queue *queue)
 {
    queue->volcanic_wait_sync_is_frag_only = false;
+   queue->volcanic_geom_overlap_allowed = false;
    if (queue->volcanic_geom_wait_sync) {
       pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_geom_wait_sync);
       queue->volcanic_geom_wait_sync = NULL;
@@ -2579,13 +2580,17 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
     * (prior_frag, cdm) into volcanic_wait_sync so later fragment jobs,
     * transfers, and external waits keep both dependencies.
     */
+   const bool prev_frag_only = queue->volcanic_wait_sync_is_frag_only;
+   const bool geom_overlap_ok =
+      queue->volcanic_wait_sync_is_frag_only ||
+      queue->volcanic_geom_overlap_allowed;
    const bool overlap_frag =
       sub_cmd->is_gs_pre_compute &&
       !sub_cmd->geom_wait_frag &&
       !sub_cmd->writes_external_bo &&
       !sub_cmd->writes_imported_bo &&
       (queue->volcanic_geom_wait_sync != NULL || geom_wait_satisfied) &&
-      queue->volcanic_wait_sync_is_frag_only &&
+      geom_overlap_ok &&
       queue->volcanic_wait_sync != NULL &&
       device->ws->ops->null_job_submit != NULL;
    struct vk_sync *wait_sync =
@@ -2635,7 +2640,8 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
                pvr_volcanic_queue_set_wait_sync(queue, merged_wait, cur_seq);
             if (old_wait)
                pvr_volcanic_queue_release_sync(device, queue, old_wait);
-            queue->volcanic_wait_sync_is_frag_only = true;
+            queue->volcanic_wait_sync_is_frag_only = prev_frag_only;
+            queue->volcanic_geom_overlap_allowed = true;
          } else {
             /* Fail-closed: drain prior frag before dropping it from wait_sync. */
             if (merged_wait)
@@ -2789,10 +2795,20 @@ static VkResult pvr_volcanic_process_queue_waits(
       return result;
    }
 
-   if (!all_frag_only)
+   const bool had_wait_sync = queue->volcanic_wait_sync != NULL;
+   const bool prev_geom_overlap =
+      queue->volcanic_wait_sync_is_frag_only ||
+      queue->volcanic_geom_overlap_allowed;
+   if (!all_frag_only) {
       pvr_volcanic_clear_geom_wait_sync(device, queue);
-   else
+   } else {
+      /* External frag-only semaphores cannot be elided from fragment.wait,
+       * but geometry can still run ahead on volcanic_geom_wait_sync (or NULL
+       * when the queue had no prior work).
+       */
       queue->volcanic_wait_sync_is_frag_only = false;
+      queue->volcanic_geom_overlap_allowed = !had_wait_sync || prev_geom_overlap;
+   }
    const uint64_t cur_seq =
       __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED);
    struct vk_sync *old_wait =
@@ -4499,9 +4515,12 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
     * preceding render (e.g. a vertex texture fetch in a present pass).
     * Keep independent internal passes pipelined.
     */
+   const bool geom_overlap_ok =
+      queue->volcanic_wait_sync_is_frag_only ||
+      queue->volcanic_geom_overlap_allowed;
    const bool wait_frag_in_geom = sub_cmd->geom_wait_frag ||
                                   sub_cmd->writes_external_bo ||
-                                  !queue->volcanic_wait_sync_is_frag_only;
+                                  !geom_overlap_ok;
    const bool elide_in_frag_wait =
       device->ws->features.volcanic_direct_kmd_info &&
       queue->volcanic_wait_sync_is_frag_only &&
@@ -4839,6 +4858,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
     * matching volcanic_wait_sync_seq.
     */
    const bool prev_wait_is_frag_only = queue->volcanic_wait_sync_is_frag_only;
+   const bool prev_geom_overlap =
+      queue->volcanic_wait_sync_is_frag_only ||
+      queue->volcanic_geom_overlap_allowed;
    pvr_volcanic_clear_geom_wait_sync(device, queue);
    if (signal_sync_geom) {
       if (need_geom_sync && exp_res == VK_SUCCESS &&
@@ -4859,13 +4881,17 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                                                   !slot_done);
       if (old_wait_sync)
          pvr_volcanic_queue_release_sync(device, queue, old_wait_sync);
-      queue->volcanic_wait_sync_is_frag_only =
+      const bool frag_only_now =
          (exp_res == VK_SUCCESS && ext_wait_res == VK_SUCCESS &&
           !sub_cmd->has_xfb_writes);
+      queue->volcanic_wait_sync_is_frag_only = frag_only_now;
+      queue->volcanic_geom_overlap_allowed = frag_only_now;
    } else {
-      queue->volcanic_wait_sync_is_frag_only =
-         (prev_wait_is_frag_only && exp_res == VK_SUCCESS &&
-          ext_wait_res == VK_SUCCESS && !sub_cmd->has_xfb_writes);
+      const bool ok =
+         (exp_res == VK_SUCCESS && ext_wait_res == VK_SUCCESS &&
+          !sub_cmd->has_xfb_writes);
+      queue->volcanic_wait_sync_is_frag_only = prev_wait_is_frag_only && ok;
+      queue->volcanic_geom_overlap_allowed = prev_geom_overlap && ok;
    }
    if (slot_done)
       pvr_volcanic_queue_advance_completed_seq(queue, next_seq);

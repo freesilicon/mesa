@@ -46,6 +46,7 @@ struct pvr_queue {
    struct vk_sync *volcanic_wait_sync;
    struct vk_sync *volcanic_geom_wait_sync;
    bool volcanic_wait_sync_is_frag_only;
+   bool volcanic_geom_overlap_allowed;
    simple_mtx_t volcanic_wait_sync_mtx;
    uint64_t volcanic_submit_seq;
    uint64_t volcanic_wait_sync_seq;
