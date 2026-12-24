@@ -618,7 +618,11 @@ static void *finish_job_after_delay(void *data)
    usleep(300000);
    /* The job has not finished, so its batch must still hold the buffer. */
    assert(p_atomic_read(&reclaim_small_bo->ref_count) == reclaim_refs_before);
-   for (unsigned i = 0; i < reclaim_num_jobs; i++) {
+   /* The pipes stand for the same fence, but can't be signalled at once. Do the
+    * slot's, which is the first, last: recording waits for it, and expects the
+    * batch to be finished, too, once it is.
+    */
+   for (unsigned i = reclaim_num_jobs; i-- > 0;) {
       assert(write(jobs.write_fds[i], "", 1) == 1);
       close(jobs.write_fds[i]);
    }
@@ -664,6 +668,7 @@ static void test_reclaim_completed_batches(struct pvr_winsys_ops *ops)
    assert(vk.ResetCommandBuffer(
              cmds[0], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) ==
           VK_SUCCESS);
+   assert(reclaim_small_bo->bo->size < size);
    reclaim_refs_before = p_atomic_read(&reclaim_small_bo->ref_count);
    assert(reclaim_refs_before >= 2);
 
@@ -677,7 +682,10 @@ static void test_reclaim_completed_batches(struct pvr_winsys_ops *ops)
    assert(pthread_create(&thread, NULL, finish_job_after_delay, NULL) == 0);
    assert(record(cmds[1]) == VK_SUCCESS);
    assert(pthread_join(thread, NULL) == 0);
-   assert(spill_bo(cmds[1]) != reclaim_small_bo);
+   /* The small buffer is gone, and the new one can have the same address, so
+    * compare sizes instead of pointers.
+    */
+   assert(spill_bo(cmds[1])->bo->size >= size);
    printf("completed batch reclaimed under a tight scratch budget\n");
 
    vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
