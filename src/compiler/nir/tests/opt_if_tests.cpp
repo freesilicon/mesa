@@ -42,6 +42,108 @@ nir_opt_if_test::nir_opt_if_test()
    out_var = nir_variable_create(b->shader, nir_var_shader_out, glsl_int_type(), "out");
 }
 
+static nir_def *
+lowered_pow(nir_builder *b, nir_def *base, float exponent)
+{
+   return nir_fexp2(b, nir_fmul_imm(b, nir_flog2(b, base), exponent));
+}
+
+TEST_F(nir_opt_if_test, sink_pow_nested)
+{
+   nir_def *input = nir_i2f32(b, in_def);
+   nir_if *first = nir_push_if(b, nir_ieq_imm(b, in_def, 0));
+   nir_def *a = nir_fadd_imm(b, input, 1.0f);
+   nir_def *x = lowered_pow(b, a, 0.45f);
+   nir_push_else(b, NULL);
+   nir_if *second = nir_push_if(b, nir_ieq_imm(b, in_def, 1));
+   nir_def *c = nir_fadd_imm(b, input, 2.0f);
+   nir_def *y = lowered_pow(b, c, 0.45f);
+   nir_push_else(b, NULL);
+   nir_def *d = nir_fadd_imm(b, input, 3.0f);
+   nir_def *z = lowered_pow(b, d, 0.45f);
+   nir_pop_if(b, NULL);
+   nir_def *inner = nir_if_phi(b, y, z);
+   nir_pop_if(b, NULL);
+   nir_def *outer = nir_if_phi(b, x, inner);
+   nir_alu_instr *use = nir_def_as_alu(nir_fneg(b, outer));
+   nir_store_var(b, out_var, &use->def, 1);
+
+   ASSERT_TRUE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+   nir_validate_shader(b->shader, NULL);
+   nir_def *result = use->src[0].src.ssa;
+   for (nir_op op : {nir_op_fexp2, nir_op_fmul, nir_op_flog2}) {
+      ASSERT_TRUE(nir_def_is_alu(result));
+      nir_alu_instr *alu = nir_def_as_alu(result);
+      EXPECT_EQ(alu->op, op);
+      EXPECT_EQ(alu->instr.block, nir_def_block(outer));
+      if (op == nir_op_fmul) {
+         ASSERT_TRUE(nir_src_is_const(alu->src[1].src));
+         EXPECT_EQ(nir_src_as_float(alu->src[1].src), 0.45f);
+      }
+      result = alu->src[0].src.ssa;
+   }
+   EXPECT_EQ(result, outer);
+   auto src = [](nir_def *def, nir_block *pred) {
+      return nir_phi_get_src_from_block(nir_def_as_phi(def), pred)->src.ssa;
+   };
+   EXPECT_EQ(src(outer, nir_if_last_then_block(first)), a);
+   EXPECT_EQ(src(outer, nir_if_last_else_block(first)), inner);
+   EXPECT_EQ(src(inner, nir_if_last_then_block(second)), c);
+   EXPECT_EQ(src(inner, nir_if_last_else_block(second)), d);
+
+   unsigned exps = 0;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == nir_op_fexp2)
+            ++exps;
+      }
+   }
+   EXPECT_EQ(exps, 1u);
+   EXPECT_FALSE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+}
+
+TEST_F(nir_opt_if_test, sink_pow_guards)
+{
+   nir_def *a = nir_i2f32(b, in_def);
+   nir_def *c = nir_fadd_imm(b, a, 1.0f);
+   nir_push_if(b, nir_ieq_imm(b, in_def, 0));
+   nir_def *x = lowered_pow(b, a, 0.45f);
+   nir_def *strict = lowered_pow(b, a, 0.45f);
+   nir_def_as_alu(strict)->fp_math_ctrl ^= nir_fp_preserve_nan;
+   nir_def *shared = lowered_pow(b, a, 0.45f);
+   nir_store_var(b, out_var, shared, 1);
+   nir_push_else(b, NULL);
+   nir_def *y = lowered_pow(b, c, 0.5f);
+   nir_def *relaxed = lowered_pow(b, c, 0.45f);
+   nir_def *single = lowered_pow(b, c, 0.45f);
+   nir_pop_if(b, NULL);
+   nir_def *p = nir_if_phi(b, x, y);
+   nir_def *q = nir_if_phi(b, strict, relaxed);
+   nir_def *r = nir_if_phi(b, shared, single);
+   nir_store_var(b, out_var, nir_fadd(b, p, nir_fadd(b, q, r)), 1);
+
+   EXPECT_FALSE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+   nir_validate_shader(b->shader, NULL);
+}
+
+TEST_F(nir_opt_if_test, sink_pow_partial_merge)
+{
+   nir_def *base = nir_i2f32(b, in_def);
+   nir_push_if(b, nir_ieq_imm(b, in_def, 0));
+   nir_push_if(b, nir_ilt_imm(b, nir_load_local_invocation_index(b), 4));
+   nir_def *x = lowered_pow(b, base, 0.45f);
+   nir_push_else(b, NULL);
+   nir_def *y = lowered_pow(b, nir_fadd_imm(b, base, 1.0f), 0.45f);
+   nir_pop_if(b, NULL);
+   nir_def *inner = nir_if_phi(b, x, y);
+   nir_push_else(b, NULL);
+   nir_pop_if(b, NULL);
+   nir_store_var(b, out_var, nir_if_phi(b, inner, base), 1);
+
+   EXPECT_FALSE(nir_opt_if(b->shader, nir_opt_if_optimize_phi_true_false));
+   nir_validate_shader(b->shader, NULL);
+}
+
 TEST_F(nir_opt_if_test, opt_if_simplification)
 {
    /* Tests that opt_if_simplification correctly optimizes a simple case:
