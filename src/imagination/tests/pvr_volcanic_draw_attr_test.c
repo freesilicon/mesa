@@ -328,10 +328,73 @@ test_multithreaded(void)
    assert(sum.total_comp_kicks == THREADS * ITERS);
    assert(sum.total_app_comp_blocked == THREADS * ITERS);
    assert(sum.block_reason_counts[6] == THREADS * ITERS); /* event */
-   assert(sum.draw_ring_count == PVR_DRAW_ATTR_DRAW_RING);
+   assert(sum.draw_ring_count ==
+          (THREADS * ITERS < PVR_DRAW_ATTR_DRAW_RING ? THREADS * ITERS
+                                                     : PVR_DRAW_ATTR_DRAW_RING));
    assert(sum.disp_ring_count == PVR_DRAW_ATTR_DISP_RING);
 
    pvr_volcanic_draw_attr_destroy(da);
+}
+
+static void
+test_standby_and_burst_arming(void)
+{
+   setenv("PVR_VOLCANIC_DRAW_ATTR", "2", 1);
+   struct pvr_volcanic_draw_attr *da = pvr_volcanic_draw_attr_create();
+   assert(da != NULL);
+
+   /* Standby ("2") must skip record_draw/kick logging cleanly. */
+   const struct pvr_draw_attr_draw_rec d = {
+      .sub_id = pvr_volcanic_draw_attr_next_sub_id(da),
+      .draw_idx = 0U,
+      .geom_hash = 0x1234U,
+      .frag_hash = 0x5678U,
+      .count = 3U,
+      .instance_count = 1U,
+   };
+   const struct pvr_draw_attr_disp_rec disp = {
+      .job_num = 1U,
+      .sub_id = 1U,
+      .dispatches = 1U,
+      .cs_hash = { 0x29cd42edU, 0x29cd42edU },
+      .block_reasons = PVR_DA_BLK_SHADER_BARRIER,
+      .is_app_compute = true,
+      .overlap_allowed = false,
+      .waited_all = true,
+      .prevent_all_overlap = true,
+   };
+   pvr_volcanic_draw_attr_record_draw(da, &d);
+   pvr_volcanic_draw_attr_record_disp_kick(da, &disp, PVR_DA_KR_NONE);
+
+   struct pvr_draw_attr_summary sum;
+   pvr_volcanic_draw_attr_get_summary(da, &sum);
+   assert(sum.total_draws == 0U && sum.total_comp_kicks == 0U &&
+          sum.logged_lines == 0U);
+
+   /* Token change to "3" resets counters and logs a fresh bounded burst. */
+   setenv("PVR_VOLCANIC_DRAW_ATTR", "3", 1);
+   pvr_volcanic_draw_attr_trigger_burst(da, "3");
+   pvr_volcanic_draw_attr_record_draw(da, &d);
+   for (uint32_t i = 0U; i < PVR_DRAW_ATTR_LOG_CAP + 8U; i++)
+      pvr_volcanic_draw_attr_record_disp_kick(da, &disp, PVR_DA_KR_NONE);
+
+   pvr_volcanic_draw_attr_get_summary(da, &sum);
+   assert(sum.total_draws == 1U);
+   assert(sum.logged_lines == PVR_DRAW_ATTR_LOG_CAP);
+   /* Once cap hit with armed_poll, subsequent disps skip recording in standby. */
+   assert(sum.total_comp_kicks == PVR_DRAW_ATTR_LOG_CAP - 1U);
+
+   /* Token change to "4" opens a second clean burst window. */
+   setenv("PVR_VOLCANIC_DRAW_ATTR", "4", 1);
+   pvr_volcanic_draw_attr_trigger_burst(da, "4");
+   pvr_volcanic_draw_attr_record_draw(da, &d);
+   pvr_volcanic_draw_attr_record_disp_kick(da, &disp, PVR_DA_KR_NONE);
+   pvr_volcanic_draw_attr_get_summary(da, &sum);
+   assert(sum.total_draws == 1U && sum.total_comp_kicks == 1U);
+   assert(sum.logged_lines == 2U); /* burst line + disp line */
+
+   pvr_volcanic_draw_attr_destroy(da);
+   unsetenv("PVR_VOLCANIC_DRAW_ATTR");
 }
 
 int
@@ -342,6 +405,7 @@ main(void)
    test_overlap_block_reasons();
    test_bounded_ring_wrap();
    test_multithreaded();
+   test_standby_and_burst_arming();
    printf("pvr_volcanic_draw_attr_test: PASS\n");
    return 0;
 }

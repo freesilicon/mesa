@@ -25,6 +25,11 @@
 struct pvr_volcanic_draw_attr {
    mtx_t mtx;
    bool emit_logs;
+   _Atomic bool standby;
+   bool armed_poll;
+   bool summary_emitted_for_cap;
+   uint32_t poll_ticks;
+   char last_token[32];
    _Atomic uint32_t next_sub_id;
 
    uint64_t total_draws;
@@ -53,17 +58,48 @@ struct pvr_volcanic_draw_attr {
    uint32_t logged_lines;
 };
 
-static bool
-pvr_draw_attr_opt_in(void)
+static void
+pvr_draw_attr_read_mode(char *buf, size_t size)
 {
+   if (!buf || size == 0U)
+      return;
+   buf[0] = '\0';
 #ifdef __ANDROID__
    char prop[PROP_VALUE_MAX] = { 0 };
-   if (__system_property_get("debug.freepvr.draw_attr", prop) > 0 &&
-       strcmp(prop, "1") == 0)
-      return true;
+   if (__system_property_get("debug.freepvr.draw_attr", prop) > 0) {
+      snprintf(buf, size, "%s", prop);
+      return;
+   }
 #endif
    const char *env = getenv("PVR_VOLCANIC_DRAW_ATTR");
-   return env && strcmp(env, "1") == 0;
+   if (env && env[0] != '\0')
+      snprintf(buf, size, "%s", env);
+}
+
+static void
+pvr_volcanic_draw_attr_emit_summary_locked(struct pvr_volcanic_draw_attr *da);
+
+static void
+pvr_volcanic_draw_attr_reset_window_locked(struct pvr_volcanic_draw_attr *da)
+{
+   da->total_draws = 0U;
+   da->total_gfx_kicks = 0U;
+   da->total_comp_kicks = 0U;
+   da->total_app_comp_kicks = 0U;
+   da->total_app_comp_overlap = 0U;
+   da->total_app_comp_blocked = 0U;
+   da->total_app_comp_pav = 0U;
+   da->total_dispatches = 0U;
+   da->total_dropped_draw_logs = 0U;
+   memset(da->block_reason_counts, 0, sizeof(da->block_reason_counts));
+   da->draw_head = 0U;
+   da->draw_count = 0U;
+   da->disp_head = 0U;
+   da->disp_count = 0U;
+   da->kick_head = 0U;
+   da->kick_count = 0U;
+   da->logged_lines = 0U;
+   da->summary_emitted_for_cap = false;
 }
 
 static void PRINTFLIKE(2, 3)
@@ -84,6 +120,50 @@ pvr_draw_attr_log(struct pvr_volcanic_draw_attr *da, const char *fmt, ...)
 #else
    fprintf(stderr, "%s: %s\n", PVR_DRAW_ATTR_LOG_TAG, line);
 #endif
+}
+
+static void
+pvr_draw_attr_apply_token_locked(struct pvr_volcanic_draw_attr *da,
+                                 const char *token)
+{
+   if (!token)
+      token = "";
+   if (strcmp(token, da->last_token) == 0)
+      return;
+   snprintf(da->last_token, sizeof(da->last_token), "%s", token);
+   if (token[0] == '\0' || strcmp(token, "0") == 0 || strcmp(token, "2") == 0) {
+      da->emit_logs = false;
+      atomic_store_explicit(&da->standby, true, memory_order_relaxed);
+      return;
+   }
+   pvr_volcanic_draw_attr_reset_window_locked(da);
+   da->emit_logs = true;
+   atomic_store_explicit(&da->standby, false, memory_order_relaxed);
+   pvr_draw_attr_log(da, "burst token=%s", da->last_token);
+}
+
+static void
+pvr_volcanic_draw_attr_poll_trigger_locked(struct pvr_volcanic_draw_attr *da)
+{
+   if (!da->armed_poll)
+      return;
+   if ((da->poll_ticks++ & 63U) != 0U)
+      return;
+   char mode[32];
+   pvr_draw_attr_read_mode(mode, sizeof(mode));
+   pvr_draw_attr_apply_token_locked(da, mode);
+}
+
+static void
+pvr_draw_attr_finish_cap_locked(struct pvr_volcanic_draw_attr *da)
+{
+   if (!da->emit_logs || da->logged_lines < PVR_DRAW_ATTR_LOG_CAP ||
+       da->summary_emitted_for_cap)
+      return;
+   da->summary_emitted_for_cap = true;
+   pvr_volcanic_draw_attr_emit_summary_locked(da);
+   if (da->armed_poll)
+      atomic_store_explicit(&da->standby, true, memory_order_relaxed);
 }
 
 const char *
@@ -228,6 +308,9 @@ pvr_volcanic_draw_attr_create_forced(bool emit_logs)
       return NULL;
    mtx_init(&da->mtx, mtx_plain);
    da->emit_logs = emit_logs;
+   atomic_init(&da->standby, false);
+   da->armed_poll = false;
+   da->summary_emitted_for_cap = false;
    atomic_init(&da->next_sub_id, 1U);
    return da;
 }
@@ -235,9 +318,20 @@ pvr_volcanic_draw_attr_create_forced(bool emit_logs)
 struct pvr_volcanic_draw_attr *
 pvr_volcanic_draw_attr_create(void)
 {
-   if (!pvr_draw_attr_opt_in())
+   char mode[32];
+   pvr_draw_attr_read_mode(mode, sizeof(mode));
+   if (mode[0] == '\0' || strcmp(mode, "0") == 0)
       return NULL;
-   return pvr_volcanic_draw_attr_create_forced(true);
+
+   const bool start_standby = strcmp(mode, "2") == 0;
+   struct pvr_volcanic_draw_attr *da =
+      pvr_volcanic_draw_attr_create_forced(!start_standby);
+   if (!da)
+      return NULL;
+   atomic_store_explicit(&da->standby, start_standby, memory_order_relaxed);
+   da->armed_poll = true;
+   snprintf(da->last_token, sizeof(da->last_token), "%s", mode);
+   return da;
 }
 
 void
@@ -266,6 +360,8 @@ pvr_volcanic_draw_attr_record_draw(struct pvr_volcanic_draw_attr *da,
 {
    if (!da || !rec)
       return;
+   if (atomic_load_explicit(&da->standby, memory_order_relaxed))
+      return;
 
    mtx_lock(&da->mtx);
    da->total_draws++;
@@ -289,6 +385,11 @@ pvr_volcanic_draw_attr_record_gfx_kick(struct pvr_volcanic_draw_attr *da,
       return;
 
    mtx_lock(&da->mtx);
+   pvr_volcanic_draw_attr_poll_trigger_locked(da);
+   if (atomic_load_explicit(&da->standby, memory_order_relaxed)) {
+      mtx_unlock(&da->mtx);
+      return;
+   }
    da->total_gfx_kicks++;
    if (da->kick_count < PVR_DRAW_ATTR_KICK_RING) {
       const uint32_t idx = (da->kick_head + da->kick_count) % PVR_DRAW_ATTR_KICK_RING;
@@ -335,6 +436,7 @@ pvr_volcanic_draw_attr_record_gfx_kick(struct pvr_volcanic_draw_attr *da,
                            d->att_count, fmts, d->ds_format, fl);
          emitted++;
       }
+      pvr_draw_attr_finish_cap_locked(da);
    }
    mtx_unlock(&da->mtx);
 }
@@ -348,6 +450,11 @@ pvr_volcanic_draw_attr_record_disp_kick(struct pvr_volcanic_draw_attr *da,
       return;
 
    mtx_lock(&da->mtx);
+   pvr_volcanic_draw_attr_poll_trigger_locked(da);
+   if (atomic_load_explicit(&da->standby, memory_order_relaxed)) {
+      mtx_unlock(&da->mtx);
+      return;
+   }
    da->total_comp_kicks++;
    da->total_dispatches += rec->dispatches;
    if (rec->is_app_compute) {
@@ -409,6 +516,7 @@ pvr_volcanic_draw_attr_record_disp_kick(struct pvr_volcanic_draw_attr *da,
                         rec->block_reasons, reasons,
                         rec->src_stage_mask, rec->dst_stage_mask,
                         rec->src_access_mask, rec->dst_access_mask);
+      pvr_draw_attr_finish_cap_locked(da);
    }
    mtx_unlock(&da->mtx);
 }
@@ -484,12 +592,9 @@ pvr_volcanic_draw_attr_copy_kicks(struct pvr_volcanic_draw_attr *da,
    return n;
 }
 
-void
-pvr_volcanic_draw_attr_emit_summary(struct pvr_volcanic_draw_attr *da)
+static void
+pvr_volcanic_draw_attr_emit_summary_locked(struct pvr_volcanic_draw_attr *da)
 {
-   if (!da)
-      return;
-   mtx_lock(&da->mtx);
    char counts[320];
    size_t off = 0U;
    counts[0] = '\0';
@@ -525,5 +630,25 @@ pvr_volcanic_draw_attr_emit_summary(struct pvr_volcanic_draw_attr *da)
       fprintf(stderr, "%s: %s\n", PVR_DRAW_ATTR_LOG_TAG, line);
 #endif
    }
+}
+
+void
+pvr_volcanic_draw_attr_emit_summary(struct pvr_volcanic_draw_attr *da)
+{
+   if (!da)
+      return;
+   mtx_lock(&da->mtx);
+   pvr_volcanic_draw_attr_emit_summary_locked(da);
+   mtx_unlock(&da->mtx);
+}
+
+void
+pvr_volcanic_draw_attr_trigger_burst(struct pvr_volcanic_draw_attr *da,
+                                     const char *token)
+{
+   if (!da)
+      return;
+   mtx_lock(&da->mtx);
+   pvr_draw_attr_apply_token_locked(da, token);
    mtx_unlock(&da->mtx);
 }

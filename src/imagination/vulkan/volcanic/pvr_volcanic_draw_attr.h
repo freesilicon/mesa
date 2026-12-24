@@ -7,8 +7,16 @@
  *
  * Disabled by default (zero overhead, bit-identical control streams and kicks).
  * Opt-in:
- *   1. Android system property "debug.freepvr.draw_attr" == "1"
- *   2. Environment variable "PVR_VOLCANIC_DRAW_ATTR" == "1"
+ *   1. Android system property "debug.freepvr.draw_attr" (primary)
+ *   2. Environment variable "PVR_VOLCANIC_DRAW_ATTR" (fallback)
+ *
+ * Modes:
+ *   - unset / "0": disabled (NULL handle, zero allocation)
+ *   - "2": standby/armed (shader hashes populated; logging skipped until the
+ *          mode token changes mid-game, e.g. to "3", "4", ...)
+ *   - any other non-empty token (including "1"): log a bounded burst of up to
+ *     PVR_DRAW_ATTR_LOG_CAP lines, auto-emit summary once at cap, then return
+ *     to standby until the token changes again.
  */
 
 #ifndef PVR_VOLCANIC_DRAW_ATTR_H
@@ -21,7 +29,7 @@
 #include <vulkan/vulkan_core.h>
 
 #define PVR_DRAW_ATTR_MAX_COLORS   8U
-#define PVR_DRAW_ATTR_DRAW_RING    1024U
+#define PVR_DRAW_ATTR_DRAW_RING    4096U
 #define PVR_DRAW_ATTR_DISP_RING    512U
 #define PVR_DRAW_ATTR_KICK_RING    512U
 #define PVR_DRAW_ATTR_LOG_CAP      4096U
@@ -190,6 +198,8 @@ uint32_t pvr_volcanic_draw_attr_copy_kicks(struct pvr_volcanic_draw_attr *da,
                                            uint32_t max_out);
 
 void pvr_volcanic_draw_attr_emit_summary(struct pvr_volcanic_draw_attr *da);
+void pvr_volcanic_draw_attr_trigger_burst(struct pvr_volcanic_draw_attr *da,
+                                          const char *token);
 
 const char *pvr_draw_attr_kick_reason_name(enum pvr_draw_attr_kick_reason kr);
 char *pvr_draw_attr_format_reasons(uint32_t mask, char *buf, size_t size);
