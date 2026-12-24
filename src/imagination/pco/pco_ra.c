@@ -1502,6 +1502,42 @@ static unsigned select_dma_addr_reg(unsigned node, BITSET_WORD *available,
    return first;
 }
 
+/* Take the start of the shortest run of positions available to this node, so
+ * that longer runs stay intact for vectors.
+ */
+static unsigned select_packed_reg(UNUSED unsigned node, BITSET_WORD *available,
+                                  void *data, UNUSED bool optimistic)
+{
+   const unsigned reg_count = *(const unsigned *)data;
+   unsigned best = ~0U, best_len = ~0U;
+
+   for (unsigned r = 0; r < reg_count; ++r) {
+      if (!BITSET_TEST(available, r))
+         continue;
+
+      const unsigned start = r;
+      while (r < reg_count && BITSET_TEST(available, r))
+         ++r;
+      if (r - start < best_len) {
+         best = start;
+         best_len = r - start;
+      }
+   }
+
+   return best;
+}
+
+static unsigned count_used_regs(struct ra_graph *graph,
+                                const struct live_range *ranges, unsigned count)
+{
+   unsigned used = 0;
+   for (unsigned v = 0; v < count; ++v) {
+      if (ranges[v].start != ~0U)
+         used = MAX2(used, ra_get_node_reg(graph, v) + ranges[v].channels);
+   }
+   return used;
+}
+
 struct vreg_dead_gap {
    unsigned start;
    unsigned end;
@@ -2235,9 +2271,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       .temp_offset = ctx->temp_alloc_offset,
    };
    const pco_shader *shader = func->parent_shader;
-   if (shader->ctx->dev_info &&
-       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-       shader->stage == MESA_SHADER_COMPUTE && shader->data.cs.global_shmem) {
+   const bool volcanic =
+      shader->ctx->dev_info &&
+      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   if (volcanic && shader->stage == MESA_SHADER_COMPUTE &&
+       shader->data.cs.global_shmem) {
       /* A TEMP DMA base is quad-aligned. Prefer the nearest available quad
        * before falling back to the encoder's address-pair copies.
        */
@@ -2661,6 +2699,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    bool allocated = ra_allocate(ra_graph);
+   if (allocated && volcanic && !prefs.nodes) {
+      /* Taking the lowest free registers can split the gaps that vectors need.
+       * Only keep the packed assignment if it uses fewer registers.
+       */
+      const unsigned used = count_used_regs(ra_graph, live_ranges, num_vars);
+      ra_set_select_reg_callback(ra_graph, select_packed_reg, &prefs.reg_count);
+      if (!ra_allocate(ra_graph) ||
+          count_used_regs(ra_graph, live_ranges, num_vars) >= used) {
+         ra_set_select_reg_callback(ra_graph, NULL, NULL);
+         allocated = ra_allocate(ra_graph);
+      }
+   }
    if (!allocated && ctx->state != PCO_RA_CTX_STATE_OPTIMAL &&
        !ctx->no_overrides && ctx->sharing) {
       ctx->sharing = PCO_RA_SHARING_OFF;
@@ -3026,10 +3076,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
-   const bool volcanic =
-      func->parent_shader->ctx->dev_info &&
-      func->parent_shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
-   if ((prefs.nodes || volcanic) && !ctx->temp_alloc_offset &&
+   if (volcanic && !ctx->temp_alloc_offset &&
        !ctx->allocable_vtxins && !vreg_read_before_definition)
       record_live_temps(func, ra_graph, live_ranges, num_ssas + num_vregs);
 
