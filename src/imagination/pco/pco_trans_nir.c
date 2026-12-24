@@ -2873,7 +2873,9 @@ static pco_instr *lower_load_tex_smp_state_meta(trans_ctx *tctx,
          if (smp && pco_smp_is_img_smp(bdata, intr_flags))
             word_off += PCO_IMAGE_META_COUNT + ROGUE_NUM_TEXSTATE_DWORDS;
       } else {
-         assert(start_comp + chans <= ROGUE_NUM_TEXSTATE_DWORDS);
+         /* The metadata of an image can be loaded along with its state. */
+         assert(start_comp + chans <=
+                ROGUE_NUM_TEXSTATE_DWORDS + (smp ? 0U : PCO_IMAGE_META_COUNT));
          if (smp && pco_smp_is_img_smp(bdata, intr_flags))
             word_off += ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT;
          if (smp && (intr_flags & PCO_SMP_STATE_FLAG_GATHER))
@@ -3038,13 +3040,26 @@ static pco_instr *lower_smp(trans_ctx *tctx,
       UNREACHABLE("");
    }
 
-   nir_intrinsic_instr *nir_tex_state = nir_src_as_intrinsic(intr->src[1]);
-   nir_intrinsic_instr *nir_smp_state = nir_src_as_intrinsic(intr->src[2]);
-
-   assert(nir_intrinsic_dest_components(nir_tex_state) ==
-          ROGUE_NUM_TEXSTATE_DWORDS);
-   assert(nir_intrinsic_dest_components(nir_smp_state) ==
-          ROGUE_NUM_TEXSTATE_DWORDS);
+   nir_intrinsic_instr *nir_tex_state = NULL;
+   nir_intrinsic_instr *nir_smp_state = NULL;
+   for (unsigned s = 0; s < 2U; s++) {
+      nir_def *def = intr->src[1U + s].ssa;
+      nir_intrinsic_instr *found = NULL;
+      assert(def->num_components == ROGUE_NUM_TEXSTATE_DWORDS);
+      for (unsigned c = 0; c < def->num_components; c++) {
+         nir_scalar scalar = nir_scalar_resolved(def, c);
+         assert(nir_scalar_is_intrinsic(scalar));
+         nir_intrinsic_instr *state =
+            nir_instr_as_intrinsic(nir_def_instr(scalar.def));
+         assert(!found || found == state);
+         found = state;
+      }
+      if (s)
+         nir_smp_state = found;
+      else
+         nir_tex_state = found;
+   }
+   assert(nir_tex_state && nir_smp_state);
 
    /* Either both are preamble state or neither are. */
    assert((nir_tex_state->intrinsic == nir_intrinsic_load_preamble) ==

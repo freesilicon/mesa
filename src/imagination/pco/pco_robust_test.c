@@ -2,6 +2,7 @@
 
 #include <vulkan/vulkan.h>
 #include "compiler/nir/nir_builder.h"
+#include "hwdef/rogue_hw_defs.h"
 #include "pco.h"
 #include "pco_internal.h"
 #include "pco_volcanic_isa.h"
@@ -457,6 +458,89 @@ static void test_volcanic_shared_image_desc(pco_ctx *ctx, bool null_descriptor)
    ralloc_free(b.shader);
 }
 
+/* Draws load each in-memory image once, including its border color bank. */
+static void test_volcanic_batch_image_desc(pco_ctx *ctx, bool null_descriptor)
+{
+   static const uint8_t images[] = { 0, 0, 1, 0 };
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, pco_ctx_nir_options(ctx), "batch_image_desc");
+   b.shader->info.internal = false;
+
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < ARRAY_SIZE(images); i++) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->texture_index = pco_pack_desc(0, images[i]);
+      tex->sampler_index = pco_pack_desc(0, 2);
+      tex->src[0] = nir_tex_src_for_ssa(
+         nir_tex_src_coord, nir_imm_vec2(&b, 0.1f * (i + 1), 0.2f * (i + 1)));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_backend1, nir_imm_int(&b, 0));
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_backend2, nir_imm_int(&b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      acc = nir_fadd(&b, acc, nir_channel(&b, &tex->def, i % 4));
+   }
+   nir_store_output(&b, nir_vec4(&b, acc, acc, acc, acc), nir_imm_int(&b, 0),
+                    .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+
+   pco_binding_data bindings[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(bindings); i++) {
+      bindings[i] = (pco_binding_data){
+         .used = true,
+         .is_separate_sampler = i == 2,
+         .offset = 64 * i,
+         .stride = 64,
+         .tex_slot_offset = 1 + 8 * i,
+         .tex_slot_stride = 8,
+      };
+   }
+   pco_data data = { .common.null_descriptor = null_descriptor };
+   data.common.desc_sets[0] = (pco_descriptor_set_data){
+      .binding_count = ARRAY_SIZE(bindings),
+      .bindings = bindings,
+      .used = true,
+      .in_memory = true,
+      .range = { .count = 3 },
+   };
+   data.common.shareds = 3;
+
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+
+   unsigned samples, bank_loads, wide_loads = 0;
+   count_image_accesses(b.shader, &samples, &bank_loads);
+   nir_foreach_function_impl (impl, b.shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            wide_loads += intr->intrinsic == nir_intrinsic_load_tex_state_pco &&
+                          intr->def.num_components > ROGUE_NUM_TEXSTATE_DWORDS;
+         }
+      }
+   }
+   assert(samples == ARRAY_SIZE(images));
+   assert(bank_loads == 0);
+   assert(wide_loads >= 2);
+   /* Same image in a row shares a check. The last sample is on its own. */
+   assert(count_ifs(b.shader) == (null_descriptor ? 3 : 0));
+
+   pco_postprocess_nir(ctx, b.shader, &data);
+   pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   assert(sh);
+   pco_process_ir(ctx, sh);
+   pco_encode_ir(ctx, sh);
+   assert(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK);
+   ralloc_free(b.shader);
+}
+
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx)
@@ -471,6 +555,8 @@ void test_volcanic_robust_ubo(pco_ctx *ctx)
    test_volcanic_texel_and_null_guards(ctx, false);
    test_volcanic_shared_image_desc(ctx, false);
    test_volcanic_shared_image_desc(ctx, true);
+   test_volcanic_batch_image_desc(ctx, false);
+   test_volcanic_batch_image_desc(ctx, true);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_1D, false);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_2D, false);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_2D, true);

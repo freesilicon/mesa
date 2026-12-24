@@ -2154,3 +2154,202 @@ bool pco_nir_share_image_desc_loads(nir_shader *shader)
 
    return progress;
 }
+
+#define IMAGE_DESC_DWORDS (ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT)
+
+/* Descriptors to load at once. Each one takes registers until its image is
+ * accessed, and there is little to gain once the loads hide their latency.
+ */
+#define MAX_IMAGE_DESC_BATCH 4U
+
+struct image_desc {
+   unsigned desc_set;
+   unsigned binding;
+   unsigned elem;
+   nir_component_mask_t dwords;
+   nir_block *block; /** Block that dominates all accesses. */
+   nir_instr *before; /** First load, if it is in that block. */
+};
+
+struct image_desc_access {
+   nir_intrinsic_instr *intr;
+   unsigned dword;
+   unsigned desc; /** Index of the descriptor. */
+};
+
+/* Loads one after the other, for blocks which all run if the first one does. */
+struct image_desc_batch {
+   nir_block *block;
+   nir_instr *last;
+   unsigned count;
+};
+
+/* Returns the first dword that is loaded, or -1 if this can't be combined. */
+static int image_desc_load_dword(const nir_instr *instr, const pco_common_data *common)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return -1;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if ((intr->intrinsic != nir_intrinsic_load_tex_state_pco &&
+        intr->intrinsic != nir_intrinsic_load_tex_meta_pco) ||
+       !nir_src_is_const(intr->src[0]))
+      return -1;
+
+   const unsigned set = nir_intrinsic_desc_set(intr);
+   if (set >= ARRAY_SIZE(common->desc_sets) || !common->desc_sets[set].in_memory)
+      return -1;
+
+   return nir_intrinsic_component(intr) +
+          (intr->intrinsic == nir_intrinsic_load_tex_meta_pco ? ROGUE_NUM_TEXSTATE_DWORDS : 0U);
+}
+
+static bool same_image_desc(const struct image_desc *desc, const nir_intrinsic_instr *intr)
+{
+   return desc->desc_set == nir_intrinsic_desc_set(intr) &&
+          desc->binding == nir_intrinsic_binding(intr) &&
+          desc->elem == nir_src_as_uint(intr->src[0]);
+}
+
+/* Returns all dwords of the descriptor. The ones that aren't read are undefined. */
+static nir_def *load_image_desc(const struct image_desc *desc,
+                                struct util_dynarray *batches)
+{
+   struct image_desc_batch *batch = NULL;
+   util_dynarray_foreach (batches, struct image_desc_batch, it) {
+      if (it->count < MAX_IMAGE_DESC_BATCH &&
+          it->block->cf_node.parent == desc->block->cf_node.parent &&
+          nir_block_dominates(it->block, desc->block))
+         batch = it;
+   }
+
+   nir_builder b = nir_builder_at(
+      batch          ? nir_after_instr(batch->last)
+      : desc->before ? nir_before_instr(desc->before)
+                     : nir_after_block_before_jump(desc->block));
+
+   unsigned first = ffs(desc->dwords) - 1;
+   unsigned count = util_last_bit(desc->dwords) - first;
+   if (!nir_num_components_valid(count)) {
+      first = 0;
+      count = IMAGE_DESC_DWORDS;
+   }
+   nir_def *load = nir_load_tex_state_pco(&b, count, nir_imm_int(&b, desc->elem),
+                                          .desc_set = desc->desc_set,
+                                          .binding = desc->binding,
+                                          .component = first);
+
+   if (!batch) {
+      batch = util_dynarray_grow(batches, struct image_desc_batch, 1);
+      *batch = (struct image_desc_batch){ .block = desc->block };
+   }
+
+   nir_def *dwords[IMAGE_DESC_DWORDS];
+   for (unsigned i = 0; i < IMAGE_DESC_DWORDS; i++) {
+      dwords[i] = i >= first && i < first + count ? nir_channel(&b, load, i - first)
+                                                  : nir_undef(&b, 1, 32);
+   }
+   nir_def *vec = nir_vec(&b, dwords, IMAGE_DESC_DWORDS);
+   batch->last = nir_def_instr(vec);
+   batch->count++;
+   return vec;
+}
+
+static bool batch_image_desc_loads(nir_function_impl *impl, const pco_common_data *common)
+{
+   struct util_dynarray descs = UTIL_DYNARRAY_INIT;
+   struct util_dynarray accesses = UTIL_DYNARRAY_INIT;
+   nir_metadata_require(impl, nir_metadata_dominance_lca);
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         const int dword = image_desc_load_dword(instr, common);
+         if (dword < 0)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         nir_component_mask_t read = 0;
+         nir_foreach_use_including_if (use, &intr->def)
+            read |= nir_src_components_read(use);
+         if (!read)
+            continue;
+
+         struct image_desc *desc = NULL;
+         util_dynarray_foreach (&descs, struct image_desc, it) {
+            if (same_image_desc(it, intr)) {
+               desc = it;
+               break;
+            }
+         }
+         if (!desc) {
+            desc = util_dynarray_grow(&descs, struct image_desc, 1);
+            *desc = (struct image_desc){
+               .desc_set = nir_intrinsic_desc_set(intr),
+               .binding = nir_intrinsic_binding(intr),
+               .elem = nir_src_as_uint(intr->src[0]),
+               .block = block,
+               .before = instr,
+            };
+         }
+         desc->dwords |= read << dword;
+
+         nir_block *lca = nir_dominance_lca(desc->block, block);
+         if (lca != desc->block) {
+            desc->block = lca;
+            desc->before = NULL;
+         }
+
+         const struct image_desc_access access = {
+            .intr = intr,
+            .dword = dword,
+            .desc = desc - (struct image_desc *)util_dynarray_begin(&descs),
+         };
+         util_dynarray_append(&accesses, access);
+      }
+   }
+
+   const unsigned count = util_dynarray_num_elements(&descs, struct image_desc);
+   struct util_dynarray batches = UTIL_DYNARRAY_INIT;
+   for (unsigned i = 0; i < count; i++) {
+      nir_def *dwords =
+         load_image_desc(util_dynarray_element(&descs, struct image_desc, i), &batches);
+
+      util_dynarray_foreach (&accesses, struct image_desc_access, access) {
+         if (access->desc != i)
+            continue;
+
+         nir_builder b = nir_builder_at(nir_before_instr(&access->intr->instr));
+         nir_def *value = nir_channels(
+            &b, dwords,
+            BITFIELD_RANGE(access->dword, access->intr->def.num_components));
+         nir_foreach_use_including_if_safe (use, &access->intr->def)
+            nir_src_rewrite(use, value);
+      }
+   }
+
+   util_dynarray_fini(&batches);
+   util_dynarray_fini(&accesses);
+   util_dynarray_fini(&descs);
+   return nir_progress(count > 0, impl, nir_metadata_control_flow);
+}
+
+/**
+ * \brief Loads image descriptors in memory with few round trips.
+ *
+ * A sample first needs to know if there is an image, and which kind of border
+ * color it has. Each of the two was a load, and only then could the next image
+ * start with its own. Load all of an image at once, and several images in a row.
+ *
+ * \param[in,out] shader NIR shader.
+ * \param[in] data Shader data.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_batch_image_desc_loads(nir_shader *shader, const pco_data *data)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl (impl, shader)
+      progress |= batch_image_desc_loads(impl, &data->common);
+
+   return progress;
+}
