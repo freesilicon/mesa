@@ -206,6 +206,66 @@ TEST_F(nir_opt_algebraic_test, commutative_match_does_not_leak_fp_math_ctrl)
    EXPECT_EQ(optimized->fp_math_ctrl & nir_fp_exact, 0);
 }
 
+TEST_F(nir_opt_algebraic_test, nan_guarded_fsat)
+{
+   const struct {
+      uint32_t input, expected;
+   } cases[] = {
+      { 0x00000000, 0 }, { 0x80000000, 0 }, /* signed zeros */
+      { 0x00000001, 1 }, { 0x80000001, 0 }, /* subnormals */
+      { 0x3f000000, 0x3f000000 }, { 0x40000000, 0x3f800000 }, /* 0.5, 2 */
+      { 0x7f800000, 0x3f800000 }, { 0xff800000, 0 }, /* infinities */
+      { 0x7fc00001, 0 }, { 0xffc00001, 0 }, /* NaNs */
+   };
+   nir_intrinsic_instr *stores[ARRAY_SIZE(cases)];
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      nir_def *x = nir_imm_int(b, cases[i].input);
+      nir_def *sat = nir_fsat(b, x);
+      nir_def_as_alu(sat)->fp_math_ctrl &= ~nir_fp_preserve_nan;
+      nir_def *zero = nir_imm_float(b, 0.0f);
+      nir_def *result = nir_bcsel(b, nir_fneu(b, x, x), zero, sat);
+      stores[i] = nir_build_store_deref(b, &nir_build_deref_var(b, res_var)->def,
+                                        result, 1);
+   }
+
+   ASSERT_TRUE(nir_opt_algebraic_late(b->shader));
+   nir_opt_constant_folding(b->shader);
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      ASSERT_TRUE(nir_src_is_const(stores[i]->src[1]));
+      EXPECT_EQ(nir_src_as_uint(stores[i]->src[1]), cases[i].expected);
+   }
+}
+
+TEST_F(nir_opt_algebraic_test, nan_guarded_fsat_guards)
+{
+   nir_def *x = nir_load_var(b, res_var);
+   nir_def *y = nir_load_var(b, res_var);
+   nir_def *isnan = nir_fneu(b, x, x);
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *shared = nir_fsat(b, x);
+   nir_store_var(b, res_var, shared, 1);
+   nir_store_var(b, res_var, nir_bcsel(b, isnan, zero, shared), 1);
+   nir_store_var(b, res_var, nir_bcsel(b, isnan, zero, nir_fsat(b, y)), 1);
+   for (float fallback : {-0.0f, 1.0f}) {
+      nir_def *other = nir_imm_float(b, fallback);
+      nir_store_var(b, res_var, nir_bcsel(b, isnan, other, nir_fsat(b, x)), 1);
+   }
+   EXPECT_FALSE(nir_opt_algebraic_late(b->shader));
+
+   nir_def *sat = nir_fsat(b, x);
+   nir_def_as_alu(sat)->fp_math_ctrl &= ~nir_fp_preserve_nan;
+   nir_def *result = nir_bcsel(b, isnan, zero, sat);
+   nir_intrinsic_instr *store = nir_build_store_deref(
+      b, &nir_build_deref_var(b, res_var)->def, result, 1);
+   ASSERT_TRUE(nir_opt_algebraic_late(b->shader));
+   const nir_alu_instr *alu = nir_src_as_alu(store->src[1]);
+   ASSERT_NE(alu, nullptr);
+   ASSERT_EQ(alu->op, nir_op_fsat);
+   EXPECT_EQ(alu->src[0].src.ssa, x);
+   EXPECT_TRUE(nir_alu_instr_is_nan_preserve(alu));
+}
+
 TEST_F(nir_opt_algebraic_test, nan_guarded_max_zero)
 {
    options.has_fused_comp_and_csel = true;
