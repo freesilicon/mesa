@@ -1062,6 +1062,7 @@ static bool pvr_volcanic_shmem_pool_trim(struct pvr_device *device)
  * the batch retirement code below; declared here for the scratch paths.
  */
 static bool pvr_volcanic_reclaim_completed_bo_batches(struct pvr_device *device);
+static bool pvr_volcanic_bo_batch_wait(struct pvr_device *device);
 
 /* References are only added with the mutex held, so if the device has the only
  * one, neither a command buffer nor a job uses the memory.
@@ -1339,14 +1340,16 @@ pvr_volcanic_shared_scratch_get(struct pvr_device *device,
 
    /* Jobs in flight may have what is missing, see
     * pvr_volcanic_shmem_slot_acquire(). First drop the references of
-    * batches that already finished; only wait if that didn't help.
+    * batches that already finished; only wait if that didn't help. Not every
+    * job has a slot, and batches can finish later than the slots of their jobs.
     */
    do {
       result =
          pvr_volcanic_shared_scratch_try_get(device, shared, min_stride, out);
    } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
             (pvr_volcanic_reclaim_completed_bo_batches(device) ||
-             pvr_volcanic_shmem_pool_wait(device)));
+             pvr_volcanic_shmem_pool_wait(device) ||
+             pvr_volcanic_bo_batch_wait(device)));
 
    return result;
 }
@@ -5811,6 +5814,47 @@ pvr_volcanic_reclaim_completed_bo_batches(struct pvr_device *device)
    }
 
    return reclaimed;
+}
+
+/* Waits for the oldest batch of any queue. Returns false if there is none or
+ * it doesn't finish.
+ */
+static bool pvr_volcanic_bo_batch_wait(struct pvr_device *device)
+{
+   if (!device->queues)
+      return false;
+
+   for (uint32_t q = 0U; q < device->queue_count; q++) {
+      struct pvr_queue *queue = &device->queues[q];
+      uint64_t seq = 0ULL;
+      int fd = -1;
+
+      simple_mtx_lock(&queue->volcanic_inflight_mtx);
+      if (!list_is_empty(&queue->volcanic_inflight_bo_batches)) {
+         const struct pvr_volcanic_deferred_bo_batch *batch =
+            list_first_entry(&queue->volcanic_inflight_bo_batches,
+                             struct pvr_volcanic_deferred_bo_batch,
+                             link);
+         if (pvr_volcanic_batch_is_seq(batch))
+            seq = pvr_volcanic_batch_get_seq(batch);
+         else
+            fd = os_dupfd_cloexec(batch->sync_fd);
+      }
+      simple_mtx_unlock(&queue->volcanic_inflight_mtx);
+
+      if (seq > 0ULL) {
+         /* Doesn't wait if no fence covers the batch yet. */
+         pvr_volcanic_queue_wait_seq_timeout(device, q, seq, 10000ULL);
+         return pvr_volcanic_queue_seq_poll_ready(device, q, seq) > 0;
+      }
+      if (fd >= 0) {
+         const int ret = sync_wait(fd, 10000);
+         close(fd);
+         return ret == 0;
+      }
+   }
+
+   return false;
 }
 
 /* Check for a loss that has already been detected. Takes no locks. */
