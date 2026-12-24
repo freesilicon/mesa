@@ -20346,6 +20346,289 @@ int main(void)
          ralloc_free(cb.shader);
       }
 
+      /* 6b. Multi-slot barrier compute shaders merge only same-block scalar
+       *     loads into load_ssbo_block_pco; cross-block loads stay unmerged.
+       *     Non-barrier compute shaders do not merge block loads.
+       */
+      for (unsigned barrier = 0U; barrier <= 1U; barrier++) {
+         nir_builder cb = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+            "volcanic_local_merge_block_loads_%u", barrier);
+         cb.shader->info.internal = false;
+         cb.shader->info.workgroup_size[0] = 16U;
+         cb.shader->info.workgroup_size[1] = 16U;
+         cb.shader->info.workgroup_size[2] = 1U;
+         nir_def *idx = nir_vulkan_resource_index(
+            &cb, 2, 32, nir_imm_int(&cb, 0), .desc_set = 0, .binding = 0,
+            .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+         nir_def *desc = nir_load_vulkan_descriptor(
+            &cb, 3, 32, idx, .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+         nir_def *lid = nir_load_local_invocation_index(&cb);
+         /* Same-block pair at offsets 0 and 4. */
+         nir_def *l0 = nir_load_ubo(&cb, 1, 32, desc, nir_imm_int(&cb, 0),
+                                    .align_mul = 4, .align_offset = 0,
+                                    .range = 64);
+         nir_def *l1 = nir_load_ubo(&cb, 1, 32, desc, nir_imm_int(&cb, 4),
+                                    .align_mul = 4, .align_offset = 0,
+                                    .range = 64);
+         nir_def *local_sum = nir_iadd(&cb, l0, l1);
+         /* Cross-block pair at offsets 16 and 20 (l2 used in both blocks so
+          * nir_opt_sink cannot move it into the branch, while still having a
+          * cross-block use that blocks merging under local_only).
+          */
+         nir_def *l2 = nir_load_ubo(&cb, 1, 32, desc, nir_imm_int(&cb, 16),
+                                    .align_mul = 4, .align_offset = 0,
+                                    .range = 64);
+         nir_def *l3 = nir_load_ubo(&cb, 1, 32, desc, nir_imm_int(&cb, 20),
+                                    .align_mul = 4, .align_offset = 0,
+                                    .range = 64);
+         nir_def *pre_sum = nir_iadd(&cb, local_sum,
+                                     nir_iadd(&cb, l3, nir_ishl_imm(&cb, l2, 1)));
+         if (barrier) {
+            nir_variable *shv = nir_variable_create(
+               cb.shader, nir_var_mem_shared, glsl_uint_type(), "tmp");
+            cb.shader->info.shared_size = 4U;
+            nir_store_var(&cb, shv, pre_sum, 1);
+            nir_barrier(&cb, .execution_scope = SCOPE_WORKGROUP,
+                        .memory_scope = SCOPE_WORKGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL,
+                        .memory_modes = nir_var_mem_shared);
+            pre_sum = nir_load_var(&cb, shv);
+         }
+         nir_push_if(&cb, nir_ine_imm(&cb, lid, 0U));
+         nir_def *out = nir_vec2(&cb, nir_ishl_imm(&cb, lid, 2), nir_imm_int(&cb, 0));
+         nir_store_global_2x32(&cb, nir_iadd(&cb, pre_sum, nir_ixor(&cb, l2, nir_imm_int(&cb, 0x55))),
+                               out, .write_mask = 1, .align_mul = 4);
+         nir_pop_if(&cb, NULL);
+
+         pco_binding_data binding = {
+            .range = { .count = 4, .stride = 4 }, .buffer_offset_is_zero = true,
+            .ubo_sh_eligible = true,
+         };
+         pco_data data = { .common.robust_buffer_access = true };
+         data.common.desc_sets[0] = (pco_descriptor_set_data){
+            .binding_count = 1, .bindings = &binding, .used = true,
+            .range = { .count = 4 },
+         };
+         pco_preprocess_nir(volcanic_ctx, cb.shader, &data);
+         pco_lower_nir(volcanic_ctx, cb.shader, &data);
+         nir_validate_shader(cb.shader, "after local block-load merge test");
+
+         unsigned block_loads = 0U, bounded_loads = 0U;
+         bool saw_block_0 = false, saw_block_16 = false;
+         nir_foreach_function_impl (impl, cb.shader) {
+            nir_foreach_block (blk, impl) {
+               nir_foreach_instr (instr, blk) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_load_ssbo_block_pco) {
+                     block_loads++;
+                     test_check(intr->def.num_components == 2U,
+                                "merged block load has 2 components");
+                     if (nir_src_is_const(intr->src[1])) {
+                        uint32_t off = nir_src_as_uint(intr->src[1]);
+                        if (off == 0U)
+                           saw_block_0 = true;
+                        else if (off == 16U)
+                           saw_block_16 = true;
+                     }
+                  } else if (intr->intrinsic == nir_intrinsic_load_ssbo_bounded_pco) {
+                     bounded_loads++;
+                  }
+               }
+            }
+         }
+         if (barrier) {
+            test_check(block_loads == 1U && saw_block_0 && !saw_block_16 &&
+                          bounded_loads == 2U,
+                       "multi-slot barrier merges only same-block scalar loads");
+         } else {
+            test_check(block_loads == 0U && !saw_block_0 && !saw_block_16 &&
+                          bounded_loads == 4U,
+                       "non-barrier compute does not merge block loads");
+         }
+         ralloc_free(cb.shader);
+      }
+
+      /* 6c. Partial UBO shared-register promotion on load_ssbo_block_pco:
+       *     promoted dwords move from shared regs, singleton gaps emit
+       *     PCO_OP_LD_BOUNDED with limit = round_down(size, 4), and multi-dword
+       *     gaps emit PCO_OP_LD_BLOCK with dword/block limits preserved.
+       */
+      {
+         const struct {
+            uint32_t byte_off;
+            unsigned chans;
+            unsigned span_count;
+            pco_ubo_sh_span spans[2];
+            unsigned expect_sh_movs;
+            unsigned expect_bounded;
+            unsigned expect_block;
+            unsigned expect_block_chans;
+            uint32_t expect_bounded_off[2];
+            uint32_t expect_block_off;
+         } cases[] = {
+            { /* {SH, SH, SH, SH} */
+              .byte_off = 0U, .chans = 4U, .span_count = 1U,
+              .spans = { { .sh_start = 16U, .ubo_dword_offset = 0U, .dword_count = 4U } },
+              .expect_sh_movs = 4U, .expect_bounded = 0U, .expect_block = 0U,
+            },
+            { /* {SH, U, U, U} -> run_len=3 LD_BLOCK at byte 4 */
+              .byte_off = 0U, .chans = 4U, .span_count = 1U,
+              .spans = { { .sh_start = 16U, .ubo_dword_offset = 0U, .dword_count = 1U } },
+              .expect_sh_movs = 1U, .expect_bounded = 0U, .expect_block = 1U,
+              .expect_block_chans = 3U, .expect_block_off = 4U,
+            },
+            { /* {SH, U, SH, U} -> two run_len=1 LD_BOUNDED at bytes 4, 12 */
+              .byte_off = 0U, .chans = 4U, .span_count = 2U,
+              .spans = { { .sh_start = 16U, .ubo_dword_offset = 0U, .dword_count = 1U },
+                         { .sh_start = 18U, .ubo_dword_offset = 2U, .dword_count = 1U } },
+              .expect_sh_movs = 2U, .expect_bounded = 2U, .expect_block = 0U,
+              .expect_bounded_off = { 4U, 12U },
+            },
+            { /* {SH, U, U, SH} -> run_len=2 LD_BLOCK at byte 4 */
+              .byte_off = 0U, .chans = 4U, .span_count = 2U,
+              .spans = { { .sh_start = 16U, .ubo_dword_offset = 0U, .dword_count = 1U },
+                         { .sh_start = 19U, .ubo_dword_offset = 3U, .dword_count = 1U } },
+              .expect_sh_movs = 2U, .expect_bounded = 0U, .expect_block = 1U,
+              .expect_block_chans = 2U, .expect_block_off = 4U,
+            },
+            { /* Non-16B-aligned block {4, 8, 12}: {SH, U, U} -> run_len=2 LD_BLOCK at byte 8 */
+              .byte_off = 4U, .chans = 3U, .span_count = 1U,
+              .spans = { { .sh_start = 16U, .ubo_dword_offset = 1U, .dword_count = 1U } },
+              .expect_sh_movs = 1U, .expect_bounded = 0U, .expect_block = 1U,
+              .expect_block_chans = 2U, .expect_block_off = 8U,
+            },
+         };
+         for (unsigned ci = 0U; ci < ARRAY_SIZE(cases); ci++) {
+            nir_builder cb = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+               "volcanic_partial_ubo_sh_block_%u", ci);
+            cb.shader->info.internal = false;
+            cb.shader->info.workgroup_size[0] = 16U;
+            cb.shader->info.workgroup_size[1] = 16U;
+            cb.shader->info.workgroup_size[2] = 1U;
+            nir_def *idx = nir_vulkan_resource_index(
+               &cb, 2, 32, nir_imm_int(&cb, 0), .desc_set = 0, .binding = 0,
+               .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            nir_def *desc = nir_load_vulkan_descriptor(
+               &cb, 3, 32, idx, .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            nir_def *sum = nir_load_ubo(&cb, 1, 32, desc,
+                                        nir_imm_int(&cb, cases[ci].byte_off),
+                                        .align_mul = 4, .align_offset = 0,
+                                        .range = 64);
+            for (unsigned j = 1U; j < cases[ci].chans; j++) {
+               nir_def *comp = nir_load_ubo(
+                  &cb, 1, 32, desc,
+                  nir_imm_int(&cb, cases[ci].byte_off + 4U * j),
+                  .align_mul = 4, .align_offset = 0, .range = 64);
+               sum = nir_iadd(&cb, sum, comp);
+            }
+            nir_def *lid = nir_load_local_invocation_index(&cb);
+            nir_def *out = nir_vec2(&cb, nir_ishl_imm(&cb, lid, 2), nir_imm_int(&cb, 0));
+            nir_store_global_2x32(&cb, sum, out, .write_mask = 1, .align_mul = 4);
+            nir_barrier(&cb, .execution_scope = SCOPE_WORKGROUP,
+                        .memory_scope = SCOPE_WORKGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL,
+                        .memory_modes = nir_var_mem_shared);
+
+            pco_binding_data binding = {
+               .range = { .count = 4, .stride = 4 }, .buffer_offset_is_zero = true,
+               .ubo_sh_eligible = true,
+            };
+            pco_data data = { .common.robust_buffer_access = true };
+            data.common.desc_sets[0] = (pco_descriptor_set_data){
+               .binding_count = 1, .bindings = &binding, .used = true,
+               .range = { .count = 4 },
+            };
+            pco_preprocess_nir(volcanic_ctx, cb.shader, &data);
+            pco_lower_nir(volcanic_ctx, cb.shader, &data);
+            bool saw_block = false;
+            nir_foreach_function_impl (impl, cb.shader) {
+               nir_foreach_block (blk, impl) {
+                  nir_foreach_instr (instr, blk) {
+                     if (instr->type == nir_instr_type_intrinsic &&
+                         nir_instr_as_intrinsic(instr)->intrinsic ==
+                            nir_intrinsic_load_ssbo_block_pco) {
+                        saw_block = true;
+                        test_check(nir_instr_as_intrinsic(instr)->def.num_components ==
+                                      cases[ci].chans,
+                                   "lowered load_ssbo_block_pco width matches");
+                     }
+                  }
+               }
+            }
+            test_check(saw_block, "test 6c lowered scalar UBO loads to block load");
+            pco_postprocess_nir(volcanic_ctx, cb.shader, &data);
+            data.cs.workgroup_size[0] = 16U;
+            data.cs.workgroup_size[1] = 16U;
+            data.cs.workgroup_size[2] = 1U;
+            data.common.shareds = 20U;
+            data.cs.ubo_sh_span_count = cases[ci].span_count;
+            for (unsigned s = 0U; s < cases[ci].span_count; s++)
+               data.cs.ubo_sh_spans[s] = cases[ci].spans[s];
+
+            pco_shader *sh = pco_trans_nir(volcanic_ctx, cb.shader, &data, mem_ctx);
+            test_check(sh != NULL, "partial UBO block promotion trans_nir");
+
+            unsigned sh_movs = 0U, n_bounded = 0U, n_block = 0U;
+            pco_foreach_func_in_shader (func, sh) {
+               pco_foreach_instr_in_func (instr, func) {
+                  if (instr->op == PCO_OP_MOV &&
+                      pco_ref_is_hwreg(instr->src[0]) &&
+                      pco_ref_get_reg_class(instr->src[0]) == PCO_REG_CLASS_SHARED &&
+                      pco_ref_get_reg_index(instr->src[0]) >= 16U &&
+                      pco_ref_get_reg_index(instr->src[0]) < 20U) {
+                     sh_movs++;
+                  } else if (instr->op == PCO_OP_LD_BOUNDED) {
+                     test_check(pco_ref_get_imm(instr->src[1]) == 1U,
+                                "LD_BOUNDED fallback is 1 dword");
+                     test_check(pco_ref_is_ssa(instr->src[3]) &&
+                                   pco_refs_are_equal(instr->src[4], instr->src[3], false) &&
+                                   !pco_refs_are_equal(instr->src[5], instr->src[3], false),
+                                "LD_BOUNDED fallback passes (off, off, dw_limit)");
+                     pco_instr *def_off = find_parent_instr_from(instr->src[3], instr);
+                     test_check(def_off && def_off->op == PCO_OP_MOVI32 &&
+                                   n_bounded < cases[ci].expect_bounded &&
+                                   pco_ref_get_imm(def_off->src[0]) ==
+                                      cases[ci].expect_bounded_off[n_bounded],
+                                "LD_BOUNDED fallback offset matches gap byte offset");
+                     n_bounded++;
+                  } else if (instr->op == PCO_OP_LD_BLOCK) {
+                     test_check(pco_ref_get_imm(instr->src[1]) ==
+                                   cases[ci].expect_block_chans,
+                                "LD_BLOCK fallback dword count matches gap length");
+                     test_check(!pco_refs_are_equal(instr->src[4], instr->src[3], false) &&
+                                   !pco_refs_are_equal(instr->src[5], instr->src[3], false) &&
+                                   !pco_refs_are_equal(instr->src[5], instr->src[4], false),
+                                "LD_BLOCK fallback passes (off, dw_limit, blk_limit)");
+                     pco_instr *def_off = find_parent_instr_from(instr->src[3], instr);
+                     test_check(def_off && def_off->op == PCO_OP_MOVI32 &&
+                                   pco_ref_get_imm(def_off->src[0]) ==
+                                      cases[ci].expect_block_off,
+                                "LD_BLOCK fallback offset matches gap byte offset");
+                     n_block++;
+                  }
+               }
+            }
+            test_check(sh_movs == cases[ci].expect_sh_movs &&
+                          n_bounded == cases[ci].expect_bounded &&
+                          n_block == cases[ci].expect_block,
+                       "partial UBO block promotion op counts match");
+            pco_process_ir(volcanic_ctx, sh);
+            pco_encode_ir(volcanic_ctx, sh);
+            /* vemit_ld_block emits 1 fast-path burst + 1 scalar DMA per dword. */
+            unsigned expect_dma = cases[ci].expect_bounded +
+                                  (cases[ci].expect_block ?
+                                      1U + cases[ci].expect_block_chans : 0U);
+            test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK &&
+                          pco_shader_data(sh)->volcanic.dma_loads == expect_dma,
+                       "partial UBO block promotion encode OK and dma_loads exact");
+            ralloc_free(cb.shader);
+         }
+      }
+
       /* 7. Compute shared atomic + redundant SCOPE_NONE barrier compiles on CSF4. */
       {
          struct pvr_device_info dev70;
