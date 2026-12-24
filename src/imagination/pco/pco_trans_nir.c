@@ -1886,6 +1886,21 @@ static void trans_buffer_addr(trans_ctx *tctx,
    addr_comps[1] = with_offset[1];
 }
 
+static pco_instr *trans_load_buffer_mem(trans_ctx *tctx,
+                                        nir_intrinsic_instr *intr,
+                                        pco_ref dest,
+                                        unsigned chans,
+                                        bool block,
+                                        uint32_t packed_desc,
+                                        unsigned set,
+                                        unsigned binding,
+                                        bool is_dynidx,
+                                        unsigned elem,
+                                        pco_ref dynidx_elem,
+                                        pco_ref offset_src,
+                                        pco_ref access_offset,
+                                        pco_ref limit);
+
 static pco_instr *trans_load_buffer(trans_ctx *tctx,
                                     nir_intrinsic_instr *intr,
                                     pco_ref dest,
@@ -1933,28 +1948,91 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
          const uint32_t dw_off = byte_off >> 2;
          const unsigned count = gfx ? gfx->count : data->cs.ubo_sh_span_count;
          const pco_ubo_sh_span *spans = gfx ? gfx->spans : data->cs.ubo_sh_spans;
-         for (unsigned i = 0; i < count; i++) {
-            const pco_ubo_sh_span *sp = &spans[i];
-            if (sp->set == set && sp->binding == binding &&
-                dw_off >= sp->ubo_dword_offset &&
-                dw_off + chans <= sp->ubo_dword_offset + sp->dword_count) {
-               const unsigned sh_base =
-                  sp->sh_start + (dw_off - sp->ubo_dword_offset);
-               if (chans == 1U) {
-                  return pco_mov(&tctx->b, dest,
-                                 pco_ref_hwreg(sh_base, PCO_REG_CLASS_SHARED));
+         unsigned sh_reg[16];
+         unsigned promoted = 0U;
+         for (unsigned c = 0; c < chans; c++) {
+            sh_reg[c] = UINT32_MAX;
+            for (unsigned i = 0; i < count; i++) {
+               const pco_ubo_sh_span *sp = &spans[i];
+               if (sp->set == set && sp->binding == binding &&
+                   dw_off + c >= sp->ubo_dword_offset &&
+                   dw_off + c < sp->ubo_dword_offset + sp->dword_count) {
+                  sh_reg[c] = sp->sh_start + (dw_off + c - sp->ubo_dword_offset);
+                  promoted++;
+                  break;
                }
-               pco_ref comps[16];
-               for (unsigned c = 0; c < chans; c++) {
+            }
+         }
+         if (promoted == chans) {
+            if (chans == 1U) {
+               return pco_mov(&tctx->b, dest,
+                              pco_ref_hwreg(sh_reg[0], PCO_REG_CLASS_SHARED));
+            }
+            pco_ref comps[16];
+            for (unsigned c = 0; c < chans; c++) {
+               comps[c] = pco_ref_new_ssa32(tctx->func);
+               pco_mov(&tctx->b, comps[c],
+                       pco_ref_hwreg(sh_reg[c], PCO_REG_CLASS_SHARED));
+            }
+            return pco_vec(&tctx->b, dest, chans, comps);
+         }
+         if (promoted > 0U && block) {
+            pco_ref comps[16];
+            for (unsigned c = 0; c < chans;) {
+               if (sh_reg[c] != UINT32_MAX) {
                   comps[c] = pco_ref_new_ssa32(tctx->func);
                   pco_mov(&tctx->b, comps[c],
-                          pco_ref_hwreg(sh_base + c, PCO_REG_CLASS_SHARED));
+                          pco_ref_hwreg(sh_reg[c], PCO_REG_CLASS_SHARED));
+                  c++;
+                  continue;
                }
-               return pco_vec(&tctx->b, dest, chans, comps);
+               unsigned run_len = 1U;
+               while (c + run_len < chans && sh_reg[c + run_len] == UINT32_MAX)
+                  run_len++;
+               pco_ref off = pco_ref_new_ssa32(tctx->func);
+               pco_movi32(&tctx->b, off, pco_ref_imm32(byte_off + 4U * c));
+               pco_ref sub_dest = pco_ref_new_ssa(tctx->func, 32, run_len);
+               trans_load_buffer_mem(tctx, intr, sub_dest, run_len, run_len > 1U,
+                                     packed_desc, set, binding, false, 0U,
+                                     pco_ref_null(), off,
+                                     run_len > 1U ? access_offset : off,
+                                     run_len > 1U ? limit : access_offset);
+               if (run_len == 1U) {
+                  comps[c] = sub_dest;
+               } else {
+                  for (unsigned j = 0; j < run_len; j++) {
+                     comps[c + j] = pco_ref_new_ssa32(tctx->func);
+                     pco_comp(&tctx->b, comps[c + j], sub_dest, pco_ref_val16(j));
+                  }
+               }
+               c += run_len;
             }
+            return pco_vec(&tctx->b, dest, chans, comps);
          }
       }
    }
+
+   return trans_load_buffer_mem(tctx, intr, dest, chans, block, packed_desc,
+                                set, binding, is_dynidx, elem, dynidx_elem,
+                                offset_src, access_offset, limit);
+}
+
+static pco_instr *trans_load_buffer_mem(trans_ctx *tctx,
+                                        nir_intrinsic_instr *intr,
+                                        pco_ref dest,
+                                        unsigned chans,
+                                        bool block,
+                                        uint32_t packed_desc,
+                                        unsigned set,
+                                        unsigned binding,
+                                        bool is_dynidx,
+                                        unsigned elem,
+                                        pco_ref dynidx_elem,
+                                        pco_ref offset_src,
+                                        pco_ref access_offset,
+                                        pco_ref limit)
+{
+   const pco_common_data *common = &tctx->shader->data.common;
 
    if (is_in_memory_binding(common, set, binding, false)) {
       const pco_binding_data *bdata = &common->desc_sets[set].bindings[binding];

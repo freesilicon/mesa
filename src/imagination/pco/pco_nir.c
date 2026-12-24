@@ -3833,6 +3833,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NIR_PASS(_, nir, nir_lower_io_to_scalar,
                      nir_var_mem_ubo | nir_var_mem_ssbo,
                      robustness_filter, &data->common);
+            if (!volcanic_tight_ubo_budget(ctx, nir))
+               NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common);
             NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                      lower_volcanic_bounded_ubo_load,
                      nir_metadata_control_flow, &data->common);
@@ -5079,6 +5081,7 @@ static bool volcanic_tile_read(nir_instr *instr)
    case nir_intrinsic_load_global_2x32:
    case nir_intrinsic_load_ssbo:
    case nir_intrinsic_load_ssbo_bounded_pco:
+   case nir_intrinsic_load_ssbo_block_pco:
       return !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT));
    default:
       return false;

@@ -33,11 +33,13 @@ static void check_limm_copies(pco_shader *sh)
    assert(saw_limm);
 }
 
-/* Static channels may use SH independently. Neither a variable index nor a
- * channel that would wrap through zero may alias the promoted prefix.
+/* Static channels may use SH independently, even when merged into a 16-byte
+ * block load. Neither a variable index nor a channel that would wrap through
+ * zero may alias the promoted prefix.
  */
 static void test_ubo(pco_ctx *ctx, unsigned offset, bool variable,
-                     unsigned promoted, unsigned expected_dma)
+                     unsigned promoted, unsigned expected_bounded,
+                     unsigned expected_block_dwords, unsigned expected_dma)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "robust_ubo");
@@ -67,21 +69,25 @@ static void test_ubo(pco_ctx *ctx, unsigned offset, bool variable,
    pco_preprocess_nir(ctx, b.shader, &data);
    pco_lower_nir(ctx, b.shader, &data);
 
-   unsigned bounded = 0;
+   unsigned total_chans = 0;
    nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
       nir_foreach_instr (instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-         if (load->intrinsic != nir_intrinsic_load_ssbo_bounded_pco)
-            continue;
-         assert(load->def.num_components == 1);
-         assert(load->src[1].ssa == load->src[2].ssa);
-         assert(!(nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE));
-         bounded++;
+         if (load->intrinsic == nir_intrinsic_load_ssbo_bounded_pco) {
+            assert(load->def.num_components == 1);
+            assert(load->src[1].ssa == load->src[2].ssa);
+            assert(!(nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE));
+            total_chans += 1;
+         } else if (load->intrinsic == nir_intrinsic_load_ssbo_block_pco) {
+            assert(load->def.num_components >= 2 && load->def.num_components <= 4);
+            assert(!(nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE));
+            total_chans += load->def.num_components;
+         }
       }
    }
-   assert(bounded == 4);
+   assert(total_chans == 4);
 
    pco_postprocess_nir(ctx, b.shader, &data);
    data.cs.workgroup_size[0] = 16;
@@ -95,25 +101,116 @@ static void test_ubo(pco_ctx *ctx, unsigned offset, bool variable,
    pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, b.shader);
    assert(sh);
    pco_process_ir(ctx, sh);
-   unsigned checked = 0;
+   unsigned checked_bounded = 0, checked_block_dwords = 0;
    pco_foreach_func_in_shader (func, sh) {
       pco_foreach_instr_in_func (instr, func) {
-         if (instr->op != PCO_OP_LD_BOUNDED)
-            continue;
-         /* Dword UBOs use the same byte offset for the check and DMA,
-          * even after constant rematerialization. Zero-fill must not kill it.
-          */
-         assert(pco_refs_are_equal(instr->src[3], instr->src[4], true));
-         assert(!pco_refs_are_equal(instr->src[3], instr->dest[0], true));
-         checked++;
+         if (instr->op == PCO_OP_LD_BOUNDED) {
+            /* Dword UBOs use the same byte offset for the check and DMA,
+             * even after constant rematerialization. Zero-fill must not kill it.
+             */
+            assert(pco_refs_are_equal(instr->src[3], instr->src[4], true));
+            assert(!pco_refs_are_equal(instr->src[3], instr->dest[0], true));
+            checked_bounded++;
+         } else if (instr->op == PCO_OP_LD_BLOCK) {
+            checked_block_dwords += pco_ref_get_imm(instr->src[1]);
+         }
       }
    }
-   assert(checked == expected_dma);
+   assert(checked_bounded == expected_bounded);
+   assert(checked_block_dwords == expected_block_dwords);
    pco_encode_ir(ctx, sh);
    assert(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK);
    assert(pco_shader_data(sh)->volcanic.dma_loads == expected_dma);
    if (offset)
       check_limm_copies(sh);
+   ralloc_free(b.shader);
+}
+
+/* Compute shaders coalesce contiguous 16-byte-aligned scalar UBO loads (such as
+ * 144-byte-strided light records) into ld.block while keeping misaligned strides
+ * and tight >4-slot CSF5 workgroups on scalar bounded loads.
+ */
+static void test_compute_block_loads(pco_ctx *ctx, unsigned stride,
+                                     unsigned wg_size, unsigned expected_blocks,
+                                     unsigned expected_bounded)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "cs_block_loads");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = wg_size;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 2, 32, nir_imm_int(&b, 0), .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+   nir_def *desc = nir_load_vulkan_descriptor(
+      &b, 3, 32, idx, .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *base = nir_imul_imm(&b, lid, stride);
+   nir_def *comps[4];
+   for (unsigned c = 0; c < 4; c++) {
+      comps[c] = nir_load_ubo(&b, 1, 32, nir_trim_vector(&b, desc, 2),
+                              nir_iadd_imm(&b, base, 0x3a0 + 4 * c),
+                              .align_mul = 4, .range = UINT32_MAX);
+   }
+   nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, lid, 4), nir_imm_int(&b, 0));
+   nir_store_global_2x32(&b, nir_vec(&b, comps, 4), out,
+                         .write_mask = 0xf, .align_mul = 16);
+
+   pco_binding_data binding = {
+      .range = { .count = 4, .stride = 4 },
+      .buffer_offset_is_zero = true,
+      .ubo_sh_eligible = true,
+   };
+   pco_data data = { .common.robust_buffer_access = true };
+   data.common.desc_sets[0] = (pco_descriptor_set_data){
+      .binding_count = 1, .bindings = &binding, .used = true, .range = { .count = 4 },
+   };
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+
+   unsigned blocks = 0, bounded = 0;
+   nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+         if (load->intrinsic == nir_intrinsic_load_ssbo_block_pco) {
+            assert(load->def.num_components == 4);
+            blocks++;
+         } else if (load->intrinsic == nir_intrinsic_load_ssbo_bounded_pco) {
+            bounded++;
+         }
+      }
+   }
+   assert(blocks == expected_blocks);
+   assert(bounded == expected_bounded);
+
+   pco_postprocess_nir(ctx, b.shader, &data);
+   data.cs.workgroup_size[0] = wg_size;
+   data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+   data.common.shareds = 4;
+   pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   assert(sh);
+   pco_process_ir(ctx, sh);
+   pco_encode_ir(ctx, sh);
+   assert(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK);
+
+   const uint32_t *words = pco_shader_binary_data(sh);
+   const unsigned count = pco_shader_binary_size(sh) / sizeof(*words);
+   unsigned fast_blocks = 0, scalar_dmas = 0;
+   for (unsigned pos = 0, len; pos < count; pos += len) {
+      struct pco_volcanic_dma dma;
+      len = pco_volcanic_packet_len(words + pos, count - pos);
+      assert(len);
+      if (pco_volcanic_decode_dma(words + pos, len, &dma, NULL) &&
+          dma.op == PCO_VOLCANIC_DMA_LD) {
+         if (dma.burst_bytes.index == 16)
+            fast_blocks++;
+         else if (dma.burst_bytes.index == 4)
+            scalar_dmas++;
+      }
+   }
+   assert(fast_blocks == expected_blocks);
+   assert(scalar_dmas == (expected_blocks ? 4 * expected_blocks : expected_bounded));
    ralloc_free(b.shader);
 }
 
@@ -629,12 +726,16 @@ void test_volcanic_robust_ubo(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx)
 {
-   test_ubo(ctx, 0, false, 0, 4);
-   test_ubo(ctx, 0, false, 2, 2);
-   test_ubo(ctx, 0, false, 4, 0);
-   test_ubo(ctx, 0, true, 4, 4);
-   test_ubo(ctx, UINT32_MAX - 3, false, 4, 4);
-   test_ubo(ctx, 1020, false, 4, 4);
+   test_ubo(ctx, 0, false, 0, 0, 4, 5);
+   test_ubo(ctx, 0, false, 2, 0, 2, 3);
+   test_ubo(ctx, 0, false, 3, 1, 0, 1);
+   test_ubo(ctx, 0, false, 4, 0, 0, 0);
+   test_ubo(ctx, 0, true, 4, 4, 0, 4);
+   test_ubo(ctx, UINT32_MAX - 3, false, 4, 4, 0, 4);
+   test_ubo(ctx, 1020, false, 4, 1, 3, 5);
+   test_compute_block_loads(ctx, 144, 256, 1, 0);
+   test_compute_block_loads(ctx, 12, 256, 0, 4);
+   test_compute_block_loads(ctx, 144, 1024, 0, 4);
    test_volcanic_texel_and_null_guards(ctx, true);
    test_volcanic_texel_and_null_guards(ctx, false);
    test_volcanic_shared_image_desc(ctx, false);
