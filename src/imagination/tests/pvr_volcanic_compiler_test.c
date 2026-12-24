@@ -1651,6 +1651,37 @@ static void test_volcanic_select_group(pco_ctx *ctx, mesa_shader_stage stage,
    ralloc_free(shader->nir);
 }
 
+/* Many comparison groups in one function serialize on P0. Without memory
+ * operations to cover the wait, keep the register selects instead.
+ */
+static void test_volcanic_select_group_dense(pco_ctx *ctx, bool with_memops)
+{
+   enum { NUM_GROUPS = 16 };
+   pco_builder b = volcanic_schedule_test_builder(ctx, "select_group_dense");
+   pco_shader *shader = b.func->parent_shader;
+   pco_ref a = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref z = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_instr *first_cmp = NULL;
+
+   for (unsigned i = 0; i < NUM_GROUPS; i++) {
+      pco_ref cond = pco_ref_new_ssa32(b.func);
+      pco_instr *cmp = pco_bcmp(&b, cond, a, z,
+                                .tst_type_main = PCO_TST_TYPE_MAIN_F32,
+                                .tst_op_main = PCO_TST_OP_MAIN_LESS);
+      if (!first_cmp)
+         first_cmp = cmp;
+      pco_bcsel(&b, pco_ref_hwreg(2, PCO_REG_CLASS_TEMP), cond, a, z);
+      if (with_memops)
+         pco_ld(&b, pco_ref_hwreg(4, PCO_REG_CLASS_TEMP),
+                pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 2));
+   }
+
+   pco_schedule(shader);
+   assert(pco_ref_is_pred(first_cmp->dest[0]) == with_memops);
+   ralloc_free(shader->nir);
+}
+
 /* Loads a constant twice, with gap instructions in between. */
 static void test_volcanic_reuse_consts(pco_ctx *ctx, unsigned gap,
                                        uint32_t second, bool reused)
@@ -17926,6 +17957,8 @@ int main(void)
       test_volcanic_select_group(volcanic_ctx, select_stages[i], true, false);
       test_volcanic_select_group(volcanic_ctx, select_stages[i], false, true);
    }
+   test_volcanic_select_group_dense(volcanic_ctx, false);
+   test_volcanic_select_group_dense(volcanic_ctx, true);
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 2, 4, 2 }, 3);
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 2, 4, 4, 4 }, 4);
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 1, 2, 8, 1, 2, 8 }, 6);
