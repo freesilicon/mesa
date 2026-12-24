@@ -21663,6 +21663,243 @@ int main(void)
       }
    }
 
+   /* Test Volcanic direct LIMM/SLOT reads, special-constant (-SC & F16_SC)
+    * folding, sign/modifier handling, and slot_const interference/invalidation.
+    */
+   {
+      /* 1. Special-constant lookup invariants (F16_LO preference, -SC, no SC115). */
+      uint16_t sc_idx = 0U;
+      enum pco_volcanic_fop_fmt sc_fmt = PCO_VOLCANIC_FOP_FMT_F32;
+      bool sc_neg = false;
+      test_check(pco_volcanic_sc_lookup_f16(0x437f0000U /* 255.0f */, &sc_idx, &sc_fmt) &&
+                 sc_idx != 115U && sc_fmt == PCO_VOLCANIC_FOP_FMT_F16_LO,
+                 "sc_lookup_f16 prefers F16_LO for 255.0f");
+      test_check(pco_volcanic_sc_lookup_f16(0x3fc00000U /* 1.5f */, &sc_idx, &sc_fmt) &&
+                 sc_idx != 115U && sc_fmt == PCO_VOLCANIC_FOP_FMT_F16_HI,
+                 "sc_lookup_f16 finds F16_HI for 1.5f");
+      test_check(!pco_volcanic_sc_lookup_f16(0x00000001U, &sc_idx, &sc_fmt) &&
+                 !pco_volcanic_sc_lookup_f16(0x7f800000U, &sc_idx, &sc_fmt) &&
+                 !pco_volcanic_sc_lookup_f16(0x7fc00000U, &sc_idx, &sc_fmt) &&
+                 !pco_volcanic_sc_lookup_f16(0x3e99999aU /* 0.3f */, &sc_idx, &sc_fmt),
+                 "sc_lookup_f16 rejects subnormal/inf/nan/inexact F32");
+      test_check(pco_volcanic_sc_lookup_fop(0xbf000000U /* -0.5f */, true, true,
+                                            &sc_idx, &sc_fmt, &sc_neg) &&
+                 sc_idx == 42U && sc_fmt == PCO_VOLCANIC_FOP_FMT_F32 && sc_neg,
+                 "sc_lookup_fop prefers F32 -SC for -0.5f when allow_neg");
+      test_check(pco_volcanic_sc_lookup_fop(0xbf000000U /* -0.5f */, false, true,
+                                            &sc_idx, &sc_fmt, &sc_neg) &&
+                 sc_fmt == PCO_VOLCANIC_FOP_FMT_F16_HI && !sc_neg,
+                 "sc_lookup_fop falls back to F16_HI for -0.5f when !allow_neg");
+      test_check(!pco_volcanic_sc_lookup_fop(0xbfb8aa3bU /* -log2(e) */, false, true,
+                                             &sc_idx, &sc_fmt, &sc_neg),
+                 "sc_lookup_fop respects !allow_neg for non-F16 -SC");
+
+      /* 2. Direct LIMM folding + modifier folding + F16_SC/-SC + DIRECT_LIMM=0 toggle. */
+      for (int direct_mode = 1; direct_mode >= 0; --direct_mode) {
+         if (direct_mode)
+            unsetenv("PVR_VOLCANIC_DIRECT_LIMM");
+         else
+            setenv("PVR_VOLCANIC_DIRECT_LIMM", "0", 1);
+
+         nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                          pco_ctx_nir_options(volcanic_ctx),
+                                                          "volcanic_direct_limm_opt");
+         pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+         util_dynarray_init(&shader->binary, shader);
+         shader->data.common.temps = 8;
+         pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+         pco_block *block = pco_block_create(func);
+         block->cf_node.parent = &func->cf_node;
+         list_addtail(&block->cf_node.link, &func->body);
+         pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+         pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+         pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+         pco_ref c_nonsc = pco_ref_new_ssa32(func);
+         pco_ref c_neg05 = pco_ref_new_ssa32(func);
+         pco_ref c_255 = pco_ref_new_ssa32(func);
+         pco_ref c_1p5 = pco_ref_new_ssa32(func);
+         pco_ref s_mul = pco_ref_new_ssa32(func);
+         pco_ref s_neg = pco_ref_new_ssa32(func);
+         pco_ref s_mad = pco_ref_new_ssa32(func);
+
+         pco_movi32(&b, c_nonsc, pco_ref_imm32(0x3e9e147bU));
+         pco_fmul(&b, s_mul, r0, pco_ref_neg(c_nonsc));
+         pco_movi32(&b, c_neg05, pco_ref_imm32(0xbf000000U));
+         pco_fmul(&b, s_neg, s_mul, c_neg05);
+         pco_movi32(&b, c_255, pco_ref_imm32(0x437f0000U));
+         pco_fmad(&b, s_mad, s_neg, c_255, r1);
+         pco_movi32(&b, c_1p5, pco_ref_imm32(0x3fc00000U));
+         pco_scmp(&b, pco_ref_hwreg(2, PCO_REG_CLASS_TEMP), s_mad, c_1p5,
+                  .tst_op_main = PCO_TST_OP_MAIN_LESS);
+         pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT),
+                  pco_ref_hwreg(2, PCO_REG_CLASS_TEMP), .end = true);
+
+         pco_opt(shader);
+         pco_dce(shader);
+         /* Map remaining SSAs to temp regs 3..7 for encoding. */
+         unsigned next_t = 3U;
+         unsigned ssa_map[32] = { 0 };
+         pco_foreach_instr_in_func (in, func) {
+            pco_foreach_instr_dest_ssa (pd, in) {
+               if (!ssa_map[pd->val])
+                  ssa_map[pd->val] = next_t++;
+               *pd = pco_ref_hwreg(ssa_map[pd->val], PCO_REG_CLASS_TEMP);
+            }
+            pco_foreach_instr_src_ssa (ps, in) {
+               unsigned reg = ssa_map[ps->val];
+               pco_ref hw = pco_ref_hwreg(reg, PCO_REG_CLASS_TEMP);
+               hw.neg = ps->neg; hw.abs = ps->abs; hw.flr = ps->flr;
+               *ps = hw;
+            }
+         }
+         shader->data.common.temps = next_t;
+         test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                    "volcanic_direct_limm_opt encode OK");
+         test_check(shader->data.common.const_pool_count == 0U &&
+                    shader->data.common.shareds == 0U,
+                    "volcanic_direct_limm_opt uses zero extra shared regs");
+
+         const uint32_t *words = pco_shader_binary_data(shader);
+         const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+         validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+         unsigned fop_slot_reads = 0U, limm_be99 = 0U, f16_lo_sc = 0U, f16_hi_sc = 0U;
+         unsigned neg_sc42_on_s0 = 0U, int_slot_movs = 0U;
+         for (unsigned pos = 0U, len = 0U; pos < count; pos += len) {
+            len = pco_volcanic_packet_len(words + pos, count - pos);
+            struct pco_volcanic_ctrl ctrl;
+            struct pco_volcanic_fop fop;
+            struct pco_volcanic_int iv;
+            if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL)) {
+               if (ctrl.op == PCO_VOLCANIC_CTRL_LIMM && ctrl.imm == 0xbe9e147bU)
+                  limm_be99++;
+            } else if (pco_volcanic_decode_fop(words + pos, len, &fop, NULL)) {
+               if (fop.src0.bank == PCO_VOLCANIC_BANK_SLOT ||
+                   fop.src1.bank == PCO_VOLCANIC_BANK_SLOT ||
+                   fop.src2.bank == PCO_VOLCANIC_BANK_SLOT)
+                  fop_slot_reads++;
+               if (fop.op == PCO_VOLCANIC_FOP_FMAD &&
+                   fop.src1.bank == PCO_VOLCANIC_BANK_SC &&
+                   fop.src1_fmt == PCO_VOLCANIC_FOP_FMT_F16_LO)
+                  f16_lo_sc++;
+               if (fop.op == PCO_VOLCANIC_FOP_FCOMP &&
+                   fop.src2.bank == PCO_VOLCANIC_BANK_SC &&
+                   fop.src2_fmt == PCO_VOLCANIC_FOP_FMT_F16_HI)
+                  f16_hi_sc++;
+               if (fop.op == PCO_VOLCANIC_FOP_FMUL &&
+                   fop.src1.bank == PCO_VOLCANIC_BANK_SC &&
+                   fop.src1.index == 42U && fop.src0_neg)
+                  neg_sc42_on_s0++;
+            } else if (pco_volcanic_decode_int(words + pos, len, &iv, NULL)) {
+               if (iv.src0.bank == PCO_VOLCANIC_BANK_SLOT &&
+                   iv.src1.bank == PCO_VOLCANIC_BANK_SC && iv.src1.index == 0U)
+                  int_slot_movs++;
+            }
+         }
+         test_check(f16_lo_sc == 1U && f16_hi_sc == 1U && neg_sc42_on_s0 == 1U,
+                    "volcanic_direct_limm_opt folds F16_LO, F16_HI, and -SC");
+         if (direct_mode) {
+            test_check(fop_slot_reads == 1U && limm_be99 == 1U && int_slot_movs == 0U,
+                       "volcanic_direct_limm_opt direct SLOT read + folded sign mod");
+         } else {
+            test_check(fop_slot_reads == 0U && int_slot_movs == 1U,
+                       "PVR_VOLCANIC_DIRECT_LIMM=0 disables direct FOP SLOT reads");
+         }
+         ralloc_free(nir.shader);
+      }
+      unsetenv("PVR_VOLCANIC_DIRECT_LIMM");
+
+      /* 3. Intra-block slot_const reuse, multi-imm no-clobber, COND invalidation,
+       *    and wrap-around slot_ctrl_fence safety.
+       */
+      {
+         nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                          pco_ctx_nir_options(volcanic_ctx),
+                                                          "volcanic_slot_const_safety");
+         pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+         util_dynarray_init(&shader->binary, shader);
+         shader->data.common.temps = 8;
+         pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+         pco_block *block = pco_block_create(func);
+         block->cf_node.parent = &func->cf_node;
+         list_addtail(&block->cf_node.link, &func->body);
+         pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+         pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+         pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+         pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+         /* Same constant twice -> single LIMM via slot_const cache. */
+         pco_fmul(&b, r0, r0, pco_ref_imm32(0x3e9e147bU));
+         pco_fmul(&b, r1, r1, pco_ref_imm32(0x3e9e147bU));
+         /* Two distinct immediates in one FMAD -> must use two distinct slots. */
+         pco_fmad(&b, r2, r0, pco_ref_imm32(0x3f123456U), pco_ref_imm32(0x3f234567U));
+         /* COND invalidates slot_const -> next 0x3e9e147b must re-emit LIMM. */
+         pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                   pco_p0, pco_ref_imm8(1U),
+                   .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+         pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                    pco_ref_null(), pco_ref_imm8(1U),
+                    .exec_cnd = PCO_EXEC_CND_EX_ZX);
+         pco_fmul(&b, r0, r0, pco_ref_imm32(0x3e9e147bU));
+         /* 4 more distinct constants to wrap sl0..sl3 and check slot_ctrl_fence. */
+         pco_fmul(&b, r1, r1, pco_ref_imm32(0x3f345678U));
+         pco_fmul(&b, r2, r2, pco_ref_imm32(0x3f456789U));
+         pco_fmul(&b, r0, r0, pco_ref_imm32(0x3f56789aU));
+         pco_fmul(&b, r1, r1, pco_ref_imm32(0x3f6789abU));
+         pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), r1, .end = true);
+
+         test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                    "volcanic_slot_const_safety encode OK");
+         const uint32_t *words = pco_shader_binary_data(shader);
+         const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+         validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+         unsigned limm_3e99 = 0U, saw_dual_slot_fmad = 0U;
+         uint8_t slot_pending_wf[16] = { 0 };
+         for (unsigned pos = 0U, len = 0U; pos < count; pos += len) {
+            len = pco_volcanic_packet_len(words + pos, count - pos);
+            struct pco_volcanic_ctrl ctrl;
+            struct pco_volcanic_fop fop;
+            if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL)) {
+               for (unsigned s = 0U; s < ARRAY_SIZE(slot_pending_wf); ++s)
+                  slot_pending_wf[s] &= ~ctrl.fence_wait;
+               if (ctrl.op == PCO_VOLCANIC_CTRL_LIMM) {
+                  test_check(slot_pending_wf[ctrl.dst] == 0U,
+                             "direct LIMM must wait before overwriting live SLOT");
+                  if (ctrl.imm == 0x3e9e147bU)
+                     limm_3e99++;
+               }
+            } else if (pco_volcanic_decode_fop(words + pos, len, &fop, NULL)) {
+               uint8_t prod = fop.sf == PCO_VOLCANIC_SF_0 ? 1U :
+                              fop.sf == PCO_VOLCANIC_SF_ALT ? 2U : 0U;
+               for (unsigned s = 0U; s < ARRAY_SIZE(slot_pending_wf); ++s) {
+                  if (slot_pending_wf[s] & fop.fence_wait)
+                     slot_pending_wf[s] = (slot_pending_wf[s] & ~fop.fence_wait) | prod;
+               }
+               if (prod) {
+                  if (fop.src0.bank == PCO_VOLCANIC_BANK_SLOT)
+                     slot_pending_wf[fop.src0.index] |= prod;
+                  if (fop.src1.bank == PCO_VOLCANIC_BANK_SLOT)
+                     slot_pending_wf[fop.src1.index] |= prod;
+                  if (fop.src2.bank == PCO_VOLCANIC_BANK_SLOT)
+                     slot_pending_wf[fop.src2.index] |= prod;
+               }
+               if (fop.op == PCO_VOLCANIC_FOP_FMAD &&
+                   fop.src1.bank == PCO_VOLCANIC_BANK_SLOT &&
+                   fop.src2.bank == PCO_VOLCANIC_BANK_SLOT &&
+                   fop.src1.index != fop.src2.index)
+                  saw_dual_slot_fmad++;
+            }
+         }
+         test_check(limm_3e99 == 2U,
+                    "slot_const reuses intra-block LIMM and invalidates across COND");
+         test_check(saw_dual_slot_fmad == 1U,
+                    "multi-imm FMAD uses two distinct SLOT registers without clobber");
+         ralloc_free(nir.shader);
+      }
+   }
+
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 
