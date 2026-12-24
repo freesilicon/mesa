@@ -68,8 +68,8 @@ struct pvr_descriptor_set_layout {
    bool has_variable_descriptor_count;
    bool has_mutable_descriptor;
    bool in_memory;
-   /* Only in memory because of its size. A draw can still have the bindings
-    * that its shaders use in shared registers.
+   /* Only in memory because of its size. A draw or dispatch can still have
+    * the bindings that its shader uses in shared registers.
     */
    bool in_memory_for_size;
    uint32_t variable_binding;
