@@ -658,6 +658,11 @@ extern const uint32_t pco_volcanic_sc_table[PCO_VOLCANIC_SC_COUNT];
 int pco_volcanic_sc_lookup(uint32_t val);
 int pco_volcanic_sc_for_low_bit_clear(uint32_t mask);
 bool pco_volcanic_sc_lookup_u8(uint32_t val, uint16_t *sc_idx_out, uint8_t *elem_out);
+bool pco_volcanic_sc_lookup_f16(uint32_t f32_val, uint16_t *sc_idx_out,
+                                enum pco_volcanic_fop_fmt *fmt_out);
+bool pco_volcanic_sc_lookup_fop(uint32_t f32_val, bool allow_neg, bool allow_f16,
+                                uint16_t *sc_idx_out, enum pco_volcanic_fop_fmt *fmt_out,
+                                bool *neg_out);
 enum pco_volcanic_family pco_volcanic_classify_w0(uint32_t w0);
 unsigned pco_volcanic_family_max_words(enum pco_volcanic_family fam);
 void pco_volcanic_family_defaults(enum pco_volcanic_family fam, uint32_t def[4]);
