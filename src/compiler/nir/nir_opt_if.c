@@ -781,6 +781,109 @@ opt_if_simplification(nir_builder *b, nir_if *nif)
    return true;
 }
 
+static const nir_op pow_ops[] = { nir_op_fexp2, nir_op_fmul, nir_op_flog2 };
+
+/* Match a lowered pow with the same constant exponent on every leaf of
+ * an if/else-if chain. Require single-use, branch-local computations so
+ * the existing phis can carry the bases without duplicating any work.
+ */
+static bool
+match_phi_pow(nir_phi_instr *phi, nir_alu_instr **tail)
+{
+   if (exec_list_length(&phi->srcs) != 2)
+      return false;
+
+   nir_foreach_phi_src(src, phi) {
+      nir_def *def = src->src.ssa;
+      nir_phi_instr *nested = nir_src_as_phi(src->src);
+      if (nested) {
+         nir_cf_node *prev = nir_cf_node_prev(&src->pred->cf_node);
+         if (nir_def_block(def) != src->pred || !list_is_singular(&def->uses) ||
+             !prev || prev->type != nir_cf_node_if || !match_phi_pow(nested, tail))
+            return false;
+         continue;
+      }
+
+      for (unsigned i = 0; i < ARRAY_SIZE(pow_ops); ++i) {
+         nir_alu_instr *alu = nir_def_as_alu_or_null(def);
+         if (!alu || alu->op != pow_ops[i] || !nir_alu_has_trivial_src(alu, 0) ||
+             alu->instr.block != src->pred || !list_is_singular(&def->uses))
+            return false;
+
+         if (!tail[i])
+            tail[i] = alu;
+         if (alu->fp_math_ctrl != tail[i]->fp_math_ctrl)
+            return false;
+
+         if (alu->op == nir_op_fmul) {
+            nir_alu_src *a = &alu->src[1], *b = &tail[i]->src[1];
+            if (!nir_src_is_const(a->src) ||
+                !nir_instrs_equal(nir_def_instr(a->src.ssa), nir_def_instr(b->src.ssa)) ||
+                memcmp(a->swizzle, b->swizzle, def->num_components))
+               return false;
+         }
+         def = alu->src[0].src.ssa;
+      }
+   }
+   return true;
+}
+
+static void
+replace_phi_pow_with_base(nir_phi_instr *phi, nir_alu_instr *keep)
+{
+   nir_foreach_phi_src(src, phi) {
+      nir_phi_instr *nested = nir_src_as_phi(src->src);
+      if (nested) {
+         replace_phi_pow_with_base(nested, keep);
+      } else {
+         nir_alu_instr *exp = nir_src_as_alu(src->src);
+         nir_alu_instr *mul = nir_src_as_alu(exp->src[0].src);
+         nir_alu_instr *log = nir_src_as_alu(mul->src[0].src);
+         nir_src_rewrite(&src->src, log->src[0].src.ssa);
+         if (exp != keep)
+            nir_instr_free_and_dce(&exp->instr);
+      }
+   }
+}
+
+/* Sink exp2(mul(log2(x), k)) to the point where all paths reconverge.
+ * Avoid partial merges: sinking into an intermediate branch can leave
+ * both its input and output live across the outer selection.
+ */
+static bool
+sink_phi_pow(nir_builder *b, nir_phi_instr *phi)
+{
+   nir_foreach_use(use, &phi->def) {
+      if (nir_src_use_instr(use)->type == nir_instr_type_phi)
+         return false;
+   }
+
+   nir_alu_instr *tail[ARRAY_SIZE(pow_ops)] = { NULL };
+   if (!match_phi_pow(phi, tail))
+      return false;
+
+   nir_alu_instr *exp = tail[0], *mul = tail[1], *log = tail[2];
+   replace_phi_pow_with_base(phi, exp);
+   nir_def_rewrite_uses(&phi->def, &exp->def);
+   nir_src_rewrite(&log->src[0].src, &phi->def);
+
+   /* The exponent may be defined inside an arm. */
+   nir_src *exponent = &mul->src[1].src;
+   nir_instr *constant = nir_def_instr(exponent->ssa);
+   nir_cursor cursor = nir_after_phis(phi->instr.block);
+   if (list_is_singular(&exponent->ssa->uses)) {
+      nir_instr_move(cursor, constant);
+   } else {
+      constant = nir_instr_clone(b->shader, constant);
+      nir_instr_insert(cursor, constant);
+      nir_src_rewrite(exponent, nir_instr_def(constant));
+   }
+   nir_instr_move(nir_after_instr(constant), &log->instr);
+   nir_instr_move(nir_after_instr(&log->instr), &mul->instr);
+   nir_instr_move(nir_after_instr(&mul->instr), &exp->instr);
+   return true;
+}
+
 /* Find phi statements after an if that choose between true and false, and
  * replace them with the if statement's condition (or an inot of it).
  */
@@ -1459,6 +1562,8 @@ opt_if_cf_list(nir_builder *b, struct exec_list *cf_list,
                                     options);
          progress |= opt_if_merge(nif);
          progress |= opt_if_simplification(b, nif);
+         nir_foreach_phi(phi, nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node)))
+            progress |= sink_phi_pow(b, phi);
          if (options & nir_opt_if_optimize_phi_true_false)
             progress |= opt_if_phi_is_condition(b, nif);
          break;
