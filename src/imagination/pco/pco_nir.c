@@ -7784,6 +7784,14 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_opt_dce);
    }
 
+   if (!data->volcanic.loop_pressure &&
+       pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data)) {
+      bool rematerialized = false;
+      NIR_PASS(rematerialized, nir, pco_nir_remat_loop_inputs);
+      if (rematerialized)
+         NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_move_vec_src_uses_to_dest, true);

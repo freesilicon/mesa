@@ -2007,6 +2007,72 @@ static void test_volcanic_fragment_licm(pco_ctx *ctx, unsigned pressure, bool ow
    ralloc_free(b.shader);
 }
 
+/* A loop that needs the most registers recomputes cheap values from others that
+ * are live across it, but doesn't repeat that in a nested loop.
+ */
+static void test_volcanic_loop_remat(pco_ctx *ctx, unsigned temporaries, bool expect)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                   pco_ctx_nir_options(ctx),
+                                                   "volcanic_loop_remat");
+   nir_def *id = nir_load_local_invocation_index(&b);
+   nir_def *x[24], *y[24], *temps[48];
+   assert(temporaries <= ARRAY_SIZE(temps));
+   for (unsigned i = 0; i < ARRAY_SIZE(x); i++)
+      x[i] = nir_fsqrt(&b, nir_u2f32(&b, nir_iadd_imm(&b, id, i)));
+   for (unsigned i = 0; i < ARRAY_SIZE(y); i++)
+      y[i] = nir_fadd_imm(&b, nir_fneg(&b, x[i]), 1.0);
+
+   nir_variable *var = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, var, nir_imm_int(&b, 0), 1);
+   nir_def *inner[2];
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, var);
+      nir_break_if(&b, nir_uge_imm(&b, i, 4));
+      nir_def *acc = nir_imm_float(&b, 0.0f);
+      for (unsigned t = 0; t < temporaries; t++)
+         temps[t] = nir_fsqrt(&b, nir_u2f32(&b, nir_iadd_imm(&b, i, t)));
+      for (unsigned t = 0; t < temporaries; t++)
+         acc = nir_ffma(&b, acc, temps[t], temps[t]);
+      nir_store_global(&b, acc, nir_imm_int64(&b, 12288));
+      nir_push_if(&b, nir_ieq(&b, i, id));
+      inner[0] = nir_fmul(&b, y[0], y[0]);
+      nir_store_global(&b, inner[0], nir_imm_int64(&b, 4096));
+      nir_pop_if(&b, NULL);
+      nir_loop *nested = nir_push_loop(&b);
+      inner[1] = nir_fmul(&b, y[1], x[1]);
+      nir_store_global(&b, inner[1], nir_imm_int64(&b, 8192));
+      nir_break_if(&b, nir_uge(&b, nir_load_global(&b, 1, 32, nir_imm_int64(&b, 4096)), id));
+      nir_pop_loop(&b, nested);
+      nir_store_var(&b, var, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_def *sum = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < ARRAY_SIZE(x); i++)
+      sum = nir_ffma(&b, x[i], y[i], sum);
+   nir_store_global(&b, sum, nir_imm_int64(&b, 0));
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "before Volcanic loop remat");
+
+   nir_block *preheader = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   assert(pco_nir_remat_loop_inputs(b.shader) == expect);
+   nir_validate_shader(b.shader, "after Volcanic loop remat");
+
+   /* Both operands share the copy next to them. */
+   nir_alu_instr *mul = nir_def_as_alu(inner[0]);
+   assert(mul->src[0].src.ssa == mul->src[1].src.ssa);
+   assert((nir_def_block(mul->src[0].src.ssa) == mul->instr.block) == expect);
+   assert(nir_def_as_alu(inner[1])->src[0].src.ssa == y[1]);
+   for (unsigned i = 2; i < ARRAY_SIZE(y); i++)
+      assert(nir_def_is_unused(y[i]) == expect);
+   for (unsigned i = 0; i < ARRAY_SIZE(x); i++)
+      assert(nir_def_block(x[i]) == preheader && !nir_def_is_unused(x[i]));
+   ralloc_free(b.shader);
+}
+
 static void test_volcanic_address_iv(pco_ctx *ctx, unsigned shift, unsigned scale)
 {
    const uint32_t first = 0x003ffffe;
@@ -18217,6 +18283,8 @@ int main(void)
    test_volcanic_fragment_licm(volcanic_ctx, 12, false, true);
    test_volcanic_fragment_licm(volcanic_ctx, 0, false, false);
    test_volcanic_fragment_licm(volcanic_ctx, 0, true, true);
+   test_volcanic_loop_remat(volcanic_ctx, 48, true);
+   test_volcanic_loop_remat(volcanic_ctx, 4, false);
    test_volcanic_wgid_conversion(volcanic_ctx);
    test_volcanic_wgid_and_shared_burst(volcanic_ctx, false);
    test_volcanic_wgid_and_shared_burst(volcanic_ctx, true);
