@@ -31674,6 +31674,569 @@ static void check_fbcdc_b2i_helper_guard(void)
    fprintf(stderr, "PASS: FBCDC b2i helper-lane bounds guard (fbcdc_on=%d)\n", fbcdc_on);
 }
 
+static struct pvr_winsys_ops g_split_ds_orig_ops;
+static struct pvr_winsys_ops g_split_ds_wrapped_ops;
+static struct pvr_winsys_heap *g_split_ds_real_heap;
+static struct pvr_winsys_heap g_split_ds_fbcdc_heap;
+static uint32_t g_split_ds_inval_calls;
+static uint64_t g_split_ds_inval_masks[16];
+static struct pvr_winsys_vma *g_split_ds_saved_vma;
+static pvr_dev_addr_t g_split_ds_saved_addr;
+
+static VkResult split_ds_fbsc_inval(struct pvr_winsys *ws UNUSED, uint64_t mask)
+{
+   if (g_split_ds_inval_calls < ARRAY_SIZE(g_split_ds_inval_masks))
+      g_split_ds_inval_masks[g_split_ds_inval_calls] = mask;
+   g_split_ds_inval_calls++;
+   return VK_SUCCESS;
+}
+
+static VkResult split_ds_heap_alloc(struct pvr_winsys_heap *heap,
+                                    uint64_t size,
+                                    uint64_t alignment,
+                                    struct pvr_winsys_vma **vma_out)
+{
+   if (heap == &g_split_ds_fbcdc_heap) {
+      VkResult r = g_split_ds_orig_ops.heap_alloc(g_split_ds_real_heap,
+                                                  size, alignment, vma_out);
+      if (r == VK_SUCCESS) {
+         (*vma_out)->heap = &g_split_ds_fbcdc_heap;
+         g_split_ds_saved_vma = *vma_out;
+      }
+      return r;
+   }
+   return g_split_ds_orig_ops.heap_alloc(heap, size, alignment, vma_out);
+}
+
+static void split_ds_heap_free(struct pvr_winsys_vma *vma)
+{
+   if (vma && vma->heap == &g_split_ds_fbcdc_heap) {
+      vma->heap = g_split_ds_real_heap;
+      if (vma == g_split_ds_saved_vma)
+         g_split_ds_saved_vma = NULL;
+   }
+   g_split_ds_orig_ops.heap_free(vma);
+}
+
+static VkResult split_ds_vma_map(struct pvr_winsys_vma *vma,
+                                 struct pvr_winsys_bo *bo,
+                                 uint64_t offset,
+                                 uint64_t size,
+                                 pvr_dev_addr_t *dev_addr_out)
+{
+   VkResult r = g_split_ds_orig_ops.vma_map(vma, bo, offset, size, dev_addr_out);
+   if (r == VK_SUCCESS && vma == g_split_ds_saved_vma) {
+      g_split_ds_saved_addr = vma->dev_addr;
+      vma->dev_addr = g_split_ds_fbcdc_heap.base_addr;
+      if (dev_addr_out)
+         *dev_addr_out = vma->dev_addr;
+   }
+   return r;
+}
+
+static void split_ds_vma_unmap(struct pvr_winsys_vma *vma)
+{
+   if (vma && vma == g_split_ds_saved_vma)
+      vma->dev_addr = g_split_ds_saved_addr;
+   g_split_ds_orig_ops.vma_unmap(vma);
+}
+
+static void check_d32s8_split_dual_fbcdc(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance);
+
+   const VkApplicationInfo app_info = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "d32s8_split_dual_fbcdc_test",
+      .apiVersion = VK_API_VERSION_1_4,
+   };
+   const VkInstanceCreateInfo inst_ci = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app_info,
+   };
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&inst_ci, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkGetPhysicalDeviceProperties);
+   LOAD_INST(vkGetPhysicalDeviceMemoryProperties);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 4U;
+   VkPhysicalDevice pdevs[4] = { 0 };
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, pdevs) == VK_SUCCESS);
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   for (uint32_t i = 0U; i < pd_count; i++) {
+      VkPhysicalDeviceProperties props = { 0 };
+      p_vkGetPhysicalDeviceProperties(pdevs[i], &props);
+      if (strstr(props.deviceName, "DXT-48-1536") != NULL) {
+         pdev = pdevs[i];
+         break;
+      }
+   }
+   assert(pdev != VK_NULL_HANDLE);
+
+   VkPhysicalDeviceMemoryProperties mp = { 0 };
+   p_vkGetPhysicalDeviceMemoryProperties(pdev, &mp);
+
+   const float prio = 1.0f;
+   const VkDeviceQueueCreateInfo qci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0U,
+      .queueCount = 1U,
+      .pQueuePriorities = &prio,
+   };
+   const VkPhysicalDeviceDynamicRenderingFeatures dr = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+      .dynamicRendering = VK_TRUE,
+   };
+   const VkDeviceCreateInfo dci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &dr,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &qci,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &dci, NULL, &device) == VK_SUCCESS);
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+   LOAD_DEV(vkCmdCopyBufferToImage);
+   LOAD_DEV(vkCmdCopyImageToBuffer);
+   LOAD_DEV(vkCmdCopyImage);
+   LOAD_DEV(vkCmdClearDepthStencilImage);
+   LOAD_DEV(vkCmdBlitImage);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   const struct pvr_winsys_ops *orig_ops_ptr = pvr_dev->ws->ops;
+   struct pvr_winsys_heap *orig_fbcdc_heap = pvr_dev->heaps.fbcdc_heap;
+   struct pvr_winsys_heap *orig_fbcdc_large_heap = pvr_dev->heaps.fbcdc_large_heap;
+   const bool orig_fbcdc_enable = pvr_dev->volcanic.fbcdc_enable;
+   const bool orig_cpu_transfer = pvr_dev->volcanic.cpu_transfer;
+   const bool injected_fbcdc = !pvr_dev->volcanic.fbcdc_table;
+
+   if (injected_fbcdc) {
+      const struct pvr_device_info *dev_info = &pvr_dev->pdevice->dev_info;
+      assert(PVR_GET_FEATURE_VALUE(dev_info, fbcdc_algorithm, 0U) ==
+             VOLCANIC_FBCDC_ALGORITHM);
+      assert(PVR_GET_FEATURE_VALUE(dev_info, fbcdc_architecture, 0U) ==
+             VOLCANIC_FBCDC_ARCHITECTURE);
+      g_split_ds_orig_ops = *orig_ops_ptr;
+      g_split_ds_wrapped_ops = g_split_ds_orig_ops;
+      g_split_ds_wrapped_ops.fbsc_invalidate = split_ds_fbsc_inval;
+      g_split_ds_wrapped_ops.heap_alloc = split_ds_heap_alloc;
+      g_split_ds_wrapped_ops.heap_free = split_ds_heap_free;
+      g_split_ds_wrapped_ops.vma_map = split_ds_vma_map;
+      g_split_ds_wrapped_ops.vma_unmap = split_ds_vma_unmap;
+      g_split_ds_real_heap = pvr_dev->heaps.general_heap;
+      memset(&g_split_ds_fbcdc_heap, 0, sizeof(g_split_ds_fbcdc_heap));
+      g_split_ds_fbcdc_heap.ws = pvr_dev->ws;
+      g_split_ds_fbcdc_heap.base_addr = PVR_DEV_ADDR(UINT64_C(0x100000000));
+      g_split_ds_fbcdc_heap.size = 4096U * 8U;
+      g_split_ds_fbcdc_heap.page_size = MAX2(pvr_dev->ws->page_size, 4096U);
+      g_split_ds_fbcdc_heap.log2_page_size =
+         util_logbase2(g_split_ds_fbcdc_heap.page_size);
+      g_split_ds_inval_calls = 0U;
+      g_split_ds_saved_vma = NULL;
+      struct pvr_volcanic_fbcdc_table *tbl =
+         pvr_dev->vk.alloc.pfnAllocation(pvr_dev->vk.alloc.pUserData,
+                                         sizeof(*tbl), 8U,
+                                         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      assert(tbl != NULL);
+      memset(tbl, 0, sizeof(*tbl));
+      simple_mtx_init(&tbl->mtx, mtx_plain);
+      tbl->default_pool.heap = &g_split_ds_fbcdc_heap;
+      tbl->default_pool.page_size = g_split_ds_fbcdc_heap.page_size;
+      tbl->default_pool.slots_per_page =
+         tbl->default_pool.page_size / VOLCANIC_FBCDC_DESC_SIZE;
+      tbl->default_pool.max_slots =
+         MIN2(VOLCANIC_FBCDC_DEFAULT_MAX_SLOTS,
+              (uint32_t)(g_split_ds_fbcdc_heap.size / VOLCANIC_FBCDC_DESC_SIZE));
+      pvr_dev->ws->ops = &g_split_ds_wrapped_ops;
+      pvr_dev->heaps.fbcdc_heap = &g_split_ds_fbcdc_heap;
+      pvr_dev->heaps.fbcdc_large_heap = NULL;
+      pvr_dev->volcanic.fbcdc_enable = true;
+      pvr_dev->volcanic.cpu_transfer = false;
+      pvr_dev->volcanic.fbcdc_table = tbl;
+   }
+   assert(pvr_dev->volcanic.fbcdc_enable &&
+          pvr_dev->volcanic.fbcdc_table != NULL &&
+          pvr_dev->heaps.fbcdc_heap != NULL &&
+          pvr_dev->ws->ops->fbsc_invalidate != NULL);
+
+   const VkImageUsageFlags ds_usage =
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+   /* 1. 256x256 eligible split D32S8 image: dual FBCDC planes, sizing & bind. */
+   VkImage img256 = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .extent = { 256U, 256U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = ds_usage,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   }, NULL, &img256) == VK_SUCCESS);
+   struct pvr_image *p256 = pvr_image_from_handle(img256);
+   assert(p256->fbcdc.requested && p256->fbcdc.split_ds);
+   assert(p256->fbcdc.pixfmt == 0x12U && p256->fbcdc.swizzle == 0x0U);
+   assert(p256->fbcdc.tile_shape == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8);
+   assert(p256->fbcdc.packed_8x8);
+   assert(p256->fbcdc.data_bytes == 256U * 256U * 4U);
+   assert(p256->fbcdc.header_size == 0x400U);
+   assert(p256->fbcdc.stencil.pixfmt == 0x00U &&
+          p256->fbcdc.stencil.swizzle == 0x0U);
+   assert(!p256->fbcdc.stencil.packed_8x8);
+   assert(p256->fbcdc.stencil.data_bytes == 256U * 256U);
+   assert(p256->fbcdc.stencil.header_size == 0x100U);
+   assert(p256->planes[1].offset >=
+          p256->fbcdc.header_size + p256->fbcdc.data_bytes);
+   assert((p256->planes[1].offset & (VOLCANIC_FBCDC_HEADER_ALIGN_BYTES - 1U)) == 0U);
+   assert(p256->total_size == p256->planes[1].offset +
+                                 p256->fbcdc.stencil.header_size +
+                                 p256->fbcdc.stencil.data_bytes);
+
+   VkMemoryRequirements mr256 = { 0 };
+   p_vkGetImageMemoryRequirements(device, img256, &mr256);
+   assert(mr256.size >= p256->total_size);
+   uint32_t mt256 = 0U;
+   while (!(mr256.memoryTypeBits & (1U << mt256)))
+      mt256++;
+   VkDeviceMemory mem256 = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr256.size,
+      .memoryTypeIndex = mt256,
+   }, NULL, &mem256) == VK_SUCCESS);
+   const uint32_t inv_before = g_split_ds_inval_calls;
+   assert(p_vkBindImageMemory(device, img256, mem256, 0U) == VK_SUCCESS);
+   assert(p256->fbcdc.bound);
+   assert(p256->fbcdc.encoded_addr.addr & VOLCANIC_FBCDC_INDIRECT_BIT);
+   assert(p256->fbcdc.stencil.encoded_addr.addr & VOLCANIC_FBCDC_INDIRECT_BIT);
+   assert(p256->fbcdc.encoded_addr.addr != p256->fbcdc.stencil.encoded_addr.addr);
+   assert(p256->fbcdc.slot_index != p256->fbcdc.stencil.slot_index);
+   if (injected_fbcdc)
+      assert(g_split_ds_inval_calls == inv_before + 2U);
+
+   /* 2. 1280x720 non-square split D32S8 sizing & physical extents. */
+   VkImage img720 = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .extent = { 1280U, 720U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = ds_usage,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   }, NULL, &img720) == VK_SUCCESS);
+   struct pvr_image *p720 = pvr_image_from_handle(img720);
+   assert(p720->fbcdc.requested && p720->fbcdc.split_ds);
+   assert(p720->planes[0].physical_extent.width == 2048U &&
+          p720->planes[0].physical_extent.height == 1024U);
+   assert(p720->planes[1].physical_extent.width == 2048U &&
+          p720->planes[1].physical_extent.height == 1024U);
+   assert(p720->fbcdc.data_bytes == 2048ULL * 1024ULL * 4ULL);
+   assert(p720->fbcdc.header_size == 0x8000U);
+   assert(p720->fbcdc.stencil.data_bytes == 2048ULL * 1024ULL);
+   assert(p720->fbcdc.stencil.header_size == 0x2000U);
+   assert(!p720->fbcdc.stencil.packed_8x8 && p720->fbcdc.packed_8x8);
+   assert(p720->total_size == p720->planes[1].offset +
+                                 p720->fbcdc.stencil.header_size +
+                                 p720->fbcdc.stencil.data_bytes);
+
+   /* 3. Unaligned 100x100 and ineligible cases cleanly fall back to X24U8F32. */
+   const struct {
+      uint32_t w, h;
+      VkImageUsageFlags usage;
+      VkImageCreateFlags flags;
+      uint32_t mips, layers;
+      VkSampleCountFlagBits samples;
+   } rej_cases[] = {
+      { 100U, 100U, ds_usage, 0U, 1U, 1U, VK_SAMPLE_COUNT_1_BIT },
+      { 72U, 64U, ds_usage, 0U, 1U, 1U, VK_SAMPLE_COUNT_1_BIT },
+      { 64U, 64U, ds_usage | VK_IMAGE_USAGE_STORAGE_BIT, 0U, 1U, 1U, VK_SAMPLE_COUNT_1_BIT },
+      { 64U, 64U, ds_usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 1U, 1U, VK_SAMPLE_COUNT_1_BIT },
+      { 64U, 64U, ds_usage, 0U, 2U, 1U, VK_SAMPLE_COUNT_1_BIT },
+      { 64U, 64U, ds_usage, 0U, 1U, 2U, VK_SAMPLE_COUNT_1_BIT },
+      { 64U, 64U, ds_usage, 0U, 1U, 1U, VK_SAMPLE_COUNT_4_BIT },
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(rej_cases); i++) {
+      VkImage rimg = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = rej_cases[i].flags,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .extent = { rej_cases[i].w, rej_cases[i].h, 1U },
+         .mipLevels = rej_cases[i].mips,
+         .arrayLayers = rej_cases[i].layers,
+         .samples = rej_cases[i].samples,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = rej_cases[i].usage,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      }, NULL, &rimg) == VK_SUCCESS);
+      const struct pvr_image *pr = pvr_image_from_handle(rimg);
+      assert(!pr->fbcdc.requested && !pr->fbcdc.split_ds);
+      p_vkDestroyImage(device, rimg, NULL);
+   }
+
+   /* 4. VkImageView TPU state distinguishes depth (plane 0) vs stencil (plane 1). */
+   VkImageView d_iv = VK_NULL_HANDLE, s_iv = VK_NULL_HANDLE, ds_iv = VK_NULL_HANDLE;
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img256,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 1U, 0U, 1U },
+   }, NULL, &d_iv) == VK_SUCCESS);
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img256,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .subresourceRange = { VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 1U, 0U, 1U },
+   }, NULL, &s_iv) == VK_SUCCESS);
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img256,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                            0U, 1U, 0U, 1U },
+   }, NULL, &ds_iv) == VK_SUCCESS);
+   const struct pvr_image_view *pd_iv = pvr_image_view_from_handle(d_iv);
+   const struct pvr_image_view *ps_iv = pvr_image_view_from_handle(s_iv);
+   assert(pd_iv->image_state[0].words[0] != ps_iv->image_state[0].words[0]);
+   assert(pd_iv->image_state[0].words[1] != ps_iv->image_state[0].words[1]);
+
+   /* 5. ZLS bases, shared F32Z, fbcdc_enable=1, fbc_or_flush=0, 16x16 widening. */
+   VkCommandPool pool = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0U,
+   }, NULL, &pool) == VK_SUCCESS);
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   const VkRenderingAttachmentInfo ds_clear_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = ds_iv,
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue = { .depthStencil = { 0.5f, 0x5aU } },
+   };
+   p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 19, 23 }, { 64U, 64U } },
+      .layerCount = 1U,
+      .pDepthAttachment = &ds_clear_att,
+      .pStencilAttachment = &ds_clear_att,
+   });
+   struct pvr_volcanic_cmd_buffer *pcb = pvr_volcanic_cmd_buffer_from_handle(cb);
+   const struct pvr_volcanic_sub_cmd *sub = pcb->current_sub_cmd;
+   assert(sub && sub->zls_configured && !sub->zls_packed_ds);
+   assert(sub->isp_zload_store_base.addr == p256->fbcdc.encoded_addr.addr);
+   assert(sub->isp_stencil_load_store_base.addr ==
+          p256->fbcdc.stencil.encoded_addr.addr);
+   const uint32_t zctl_u32 = (uint32_t)sub->isp_zlsctl;
+   const struct VOLCANIC_CR_ISP_ZLSCTL zctl =
+      pvr_csb_unpack(&zctl_u32, CR_ISP_ZLSCTL);
+   assert(zctl.zformat == VOLCANIC_CR_ZLS_FORMAT_F32Z);
+   assert(!zctl.z_fbc_or_flush && !zctl.s_fbc_or_flush);
+   const struct VOLCANIC_CR_ZLS_WORD0 zw0 =
+      pvr_csb_unpack(&sub->zls_words[0], CR_ZLS_WORD0);
+   assert(zw0.fbcdc_enable && zw0.twiddled);
+   const struct VOLCANIC_CR_ZLS_WORD1 zw1 =
+      pvr_csb_unpack(&sub->zls_words[1], CR_ZLS_WORD1);
+   /* {19,23,64,64} -> [19..83, 23..87] widened to 16x16 -> [16..95, 16..95]. */
+   assert(zw1.min_x == 16U && zw1.max_x_m1 == 95U);
+   assert(zw1.min_y == 16U && zw1.max_y_m1 == 95U);
+   p_vkCmdEndRendering(cb);
+
+   /* Stencil-only pass uses stencil FBCDC base and keeps fbcdc_enable=1. */
+   p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 256U, 256U } },
+      .layerCount = 1U,
+      .pStencilAttachment = &(VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = s_iv,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = { .depthStencil = { 0.0f, 0xaaU } },
+      },
+   });
+   sub = pcb->current_sub_cmd;
+   assert(sub && sub->zls_configured && !sub->zls_packed_ds);
+   assert(sub->isp_zload_store_base.addr == PVR_DEV_ADDR_INVALID.addr);
+   assert(sub->isp_stencil_load_store_base.addr ==
+          p256->fbcdc.stencil.encoded_addr.addr);
+   const struct VOLCANIC_CR_ZLS_WORD0 szw0 =
+      pvr_csb_unpack(&sub->zls_words[0], CR_ZLS_WORD0);
+   assert(szw0.fbcdc_enable && szw0.twiddled);
+   p_vkCmdEndRendering(cb);
+
+   /* 6. Record b2i/i2b/CopyImage/ClearDepthStencilImage/BlitImage paths. */
+   VkImage dst256 = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .extent = { 256U, 256U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = ds_usage,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   }, NULL, &dst256) == VK_SUCCESS);
+   VkMemoryRequirements dmr = { 0 };
+   p_vkGetImageMemoryRequirements(device, dst256, &dmr);
+   VkDeviceMemory dmem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = dmr.size,
+      .memoryTypeIndex = mt256,
+   }, NULL, &dmem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, dst256, dmem, 0U) == VK_SUCCESS);
+   assert(pvr_image_from_handle(dst256)->fbcdc.bound);
+
+   VkBuffer buf = VK_NULL_HANDLE;
+   assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 256U * 256U * 4U,
+      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+   }, NULL, &buf) == VK_SUCCESS);
+   VkMemoryRequirements bmr = { 0 };
+   p_vkGetBufferMemoryRequirements(device, buf, &bmr);
+   uint32_t bmt = 0U;
+   while (!(bmr.memoryTypeBits & (1U << bmt)))
+      bmt++;
+   VkDeviceMemory bmem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = bmr.size,
+      .memoryTypeIndex = bmt,
+   }, NULL, &bmem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, buf, bmem, 0U) == VK_SUCCESS);
+
+   const VkBufferImageCopy d_bic = {
+      .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 0U, 1U },
+      .imageExtent = { 256U, 256U, 1U },
+   };
+   const VkBufferImageCopy s_bic = {
+      .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 0U, 1U },
+      .imageExtent = { 256U, 256U, 1U },
+   };
+   p_vkCmdCopyBufferToImage(cb, buf, img256, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &d_bic);
+   p_vkCmdCopyBufferToImage(cb, buf, img256, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &s_bic);
+   p_vkCmdCopyImageToBuffer(cb, img256, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1U, &d_bic);
+   p_vkCmdCopyImageToBuffer(cb, img256, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1U, &s_bic);
+   const VkImageCopy ds_ic = {
+      .srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 0U, 1U },
+      .dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 0U, 1U },
+      .extent = { 256U, 256U, 1U },
+   };
+   p_vkCmdCopyImage(cb, img256, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    dst256, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &ds_ic);
+   const VkClearDepthStencilValue clr_ds = { 0.25f, 0x33U };
+   const VkImageSubresourceRange clr_rng = {
+      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 1U, 0U, 1U
+   };
+   p_vkCmdClearDepthStencilImage(cb, img256, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &clr_ds, 1U, &clr_rng);
+   const VkImageBlit blit_d = {
+      .srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 0U, 1U },
+      .srcOffsets = { { 0, 0, 0 }, { 256, 256, 1 } },
+      .dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 0U, 1U },
+      .dstOffsets = { { 0, 0, 0 }, { 256, 256, 1 } },
+   };
+   p_vkCmdBlitImage(cb, img256, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    dst256, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1U, &blit_d, VK_FILTER_NEAREST);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   /* Must route through FBCDC copy pipelines, never the uncompressed D32S8 path. */
+   assert(pvr_dev->volcanic.fbcdc_b2i_pipe_count > 0U);
+   assert(pvr_dev->volcanic.fbcdc_i2i_pipe_count >= 2U);
+   assert(pvr_dev->volcanic.fbcdc_i2b_pipe != VK_NULL_HANDLE);
+   assert(pvr_dev->volcanic.fbcdc_stencil_i2b_pipe != VK_NULL_HANDLE);
+   assert(pvr_dev->volcanic.d32s8_copy_pipe == VK_NULL_HANDLE);
+
+   p_vkDestroyBuffer(device, buf, NULL);
+   p_vkFreeMemory(device, bmem, NULL);
+   p_vkDestroyImage(device, dst256, NULL);
+   p_vkFreeMemory(device, dmem, NULL);
+   p_vkDestroyCommandPool(device, pool, NULL);
+   p_vkDestroyImageView(device, ds_iv, NULL);
+   p_vkDestroyImageView(device, s_iv, NULL);
+   p_vkDestroyImageView(device, d_iv, NULL);
+   p_vkDestroyImage(device, img720, NULL);
+   p_vkDestroyImage(device, img256, NULL);
+   p_vkFreeMemory(device, mem256, NULL);
+
+   /* Destroy device while wrapped ops remain installed so fbcdc_table_finish
+    * frees the synthetic FBCDC pool page cleanly via split_ds_vma_unmap/free.
+    */
+   (void)orig_ops_ptr;
+   (void)orig_fbcdc_heap;
+   (void)orig_fbcdc_large_heap;
+   (void)orig_fbcdc_enable;
+   (void)orig_cpu_transfer;
+   (void)mp;
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   fprintf(stderr, "PASS: D32S8 dual-FBCDC split-plane (injected=%d)\n", injected_fbcdc);
+}
+
 static uint32_t
 count_gfx_sub_cmds(const struct pvr_volcanic_cmd_buffer *cb)
 {
@@ -38062,6 +38625,7 @@ int main(void)
    check_xfb_queries();
    check_fbcdc_coverage_expansion();
    check_fbcdc_b2i_helper_guard();
+   check_d32s8_split_dual_fbcdc();
    check_ext_wait_and_csf5_cdm();
    check_gpu_bptc_decode();
    check_gpu_twiddle3d_b2i();

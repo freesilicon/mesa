@@ -11,15 +11,38 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
+#include "hwdef/volcanic_hw_defs.h"
 #include "pvr_types.h"
+#include "util/bitset.h"
+#include "util/simple_mtx.h"
 
-#define PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP 20U
+#define PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP 22U
+#define PVR_VOLCANIC_FBCDC_MAX_PAGES 8U
 
+struct pvr_bo;
 struct pvr_device;
 struct pvr_device_memory;
 struct pvr_image;
-struct pvr_volcanic_fbcdc_table;
+struct pvr_winsys_heap;
 struct pvr_volcanic_pbe_info;
+
+struct pvr_volcanic_fbcdc_pool {
+   struct pvr_winsys_heap *heap;
+   uint32_t max_slots;
+   uint32_t slots_per_page;
+   uint32_t page_size;
+   uint32_t next_hint;
+   struct pvr_bo *pages[PVR_VOLCANIC_FBCDC_MAX_PAGES];
+   BITSET_DECLARE(used, VOLCANIC_FBCDC_DEFAULT_MAX_SLOTS);
+};
+
+struct pvr_volcanic_fbcdc_table {
+   simple_mtx_t mtx;
+   struct pvr_volcanic_fbcdc_pool default_pool;
+   struct pvr_volcanic_fbcdc_pool large_pool;
+   VkPipelineLayout raw_copy_pl;
+   VkPipeline raw_copy_pipe;
+};
 
 struct pvr_volcanic_fbcdc_image {
    bool requested;
@@ -29,6 +52,11 @@ struct pvr_volcanic_fbcdc_image {
    bool twiddled;
    bool packed_8x8;
    bool lossy;
+   /* D32_SFLOAT_S8_UINT stored as two independent FBCDC planes inside the
+    * single backing allocation: D32_SFLOAT (F32, 8x8) in planes[0] and
+    * S8_UINT (U8, 16x16) in planes[1].
+    */
+   bool split_ds;
    uint8_t tile_shape; /* VOLCANIC_FBCDC_TILE_SHAPE_*: 1=8x8, 2=16x4, 3=32x2 */
    uint8_t pixfmt;
    uint8_t swizzle;
@@ -37,6 +65,16 @@ struct pvr_volcanic_fbcdc_image {
    uint32_t header_size;
    uint64_t data_bytes;
    pvr_dev_addr_t encoded_addr;
+   struct {
+      bool is_large;
+      bool packed_8x8;
+      uint8_t pixfmt;
+      uint8_t swizzle;
+      uint32_t slot_index;
+      uint32_t header_size;
+      uint64_t data_bytes;
+      pvr_dev_addr_t encoded_addr;
+   } stencil;
 };
 
 struct pvr_volcanic_fbcdc_desc_info {

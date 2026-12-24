@@ -137,7 +137,8 @@ static void pvr_image_plane_init_physical_extent_for(
       plane->physical_extent.depth =
          util_next_power_of_two(image->vk.extent.depth);
 
-      if (image->fbcdc.requested && plane_idx == 0U &&
+      if (image->fbcdc.requested &&
+          (plane_idx == 0U || image->fbcdc.split_ds) &&
           memlayout == PVR_MEMLAYOUT_TWIDDLED) {
          const uint32_t cpp = vk_format_get_blocksize(plane_format);
          uint32_t tw = 0U, th = 0U;
@@ -207,9 +208,9 @@ static void pvr_image_init_physical_extent(struct pvr_image *image,
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(image->vk.format);
 
-   for (uint8_t plane = 0; plane < image->plane_count; plane++) {
-      const VkFormat plane_format =
-         vk_format_get_plane_format(image->vk.format, plane);
+   for (uint8_t plane = 0; plane < pvr_image_storage_plane_count(image);
+        plane++) {
+      const VkFormat plane_format = pvr_image_get_plane_format(image, plane);
       pvr_image_plane_init_physical_extent_for(image,
                                                &image->planes[plane],
                                                image->memlayout,
@@ -320,9 +321,9 @@ void pvr_image_setup_mip_levels(struct pvr_image *image)
 {
    VkDeviceSize offset = 0;
    VkDeviceSize total_size = 0;
-   for (uint8_t plane = 0; plane < image->plane_count; plane++) {
-      const VkFormat plane_format =
-         vk_format_get_plane_format(image->vk.format, plane);
+   for (uint8_t plane = 0; plane < pvr_image_storage_plane_count(image);
+        plane++) {
+      const VkFormat plane_format = pvr_image_get_plane_format(image, plane);
       const VkExtent3D extent =
          vk_image_extent_to_elements(&image->vk,
                                      image->planes[plane].physical_extent);

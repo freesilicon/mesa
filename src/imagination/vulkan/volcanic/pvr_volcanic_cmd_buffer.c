@@ -13720,8 +13720,8 @@ pvr_volcanic_set_zls_bases(struct pvr_volcanic_sub_cmd *sub_cmd,
       needs_z_base ? sub_cmd->zls_ds_addr : PVR_DEV_ADDR_INVALID;
    sub_cmd->zls_stride = needs_z_base ? sub_cmd->zls_array_pitch : 0U;
    sub_cmd->isp_stencil_load_store_base =
-      stencil ? sub_cmd->zls_ds_addr : PVR_DEV_ADDR_INVALID;
-   sub_cmd->sls_stride = stencil ? sub_cmd->zls_array_pitch : 0U;
+      stencil ? sub_cmd->sls_ds_addr : PVR_DEV_ADDR_INVALID;
+   sub_cmd->sls_stride = stencil ? sub_cmd->sls_array_pitch : 0U;
 }
 
 /* Return the load-op aspects that need a scissored clear at render start. */
@@ -13735,6 +13735,8 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    sub_cmd->zls_has_stencil = sub_cmd->has_stencil_buffer || sub_cmd->stencil_clear;
    sub_cmd->zls_ds_addr = PVR_DEV_ADDR_INVALID;
    sub_cmd->zls_array_pitch = 0U;
+   sub_cmd->sls_ds_addr = PVR_DEV_ADDR_INVALID;
+   sub_cmd->sls_array_pitch = 0U;
    sub_cmd->isp_zlsctl = 0ULL;
    memset(sub_cmd->zls_words, 0, sizeof(sub_cmd->zls_words));
    sub_cmd->pr_isp_zlsctl = 0ULL;
@@ -13748,7 +13750,11 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    if (!ds_img || !ds_img->dev_addr.addr)
       return 0;
 
-   const VkFormat ds_fmt = ds_view->vk.format;
+   /* Split D32S8 stores depth (F32) and stencil (U8) as independent FBCDC
+    * planes with separate base addresses, using the shared F32Z ZLS format.
+    */
+   const bool split_ds = ds_img->fbcdc.split_ds;
+   const VkFormat ds_fmt = split_ds ? VK_FORMAT_D32_SFLOAT : ds_view->vk.format;
    uint32_t zformat = 0U;
    if (!pvr_volcanic_ds_zls_format(ds_fmt, &zformat))
       return 0;
@@ -13762,18 +13768,21 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    if (x1 <= x0 || y1 <= y0)
       return 0;
 
-   /* Compressed D24S8 ZLS operates on whole 8x8 blocks. Load the
-    * intersecting blocks, including both packed aspects, so stores preserve
-    * pixels outside the render area. Only the clear draw uses the exact rect.
+   /* Compressed D24S8 ZLS operates on whole 8x8 blocks; split D32S8 uses 2x2
+    * groups of 8x8 depth blocks and 16x16 stencil tiles, so align both planes
+    * to 16x16. Load the intersecting blocks so stores preserve pixels outside
+    * the render area. Only the clear draw uses the exact rect.
     */
    VkImageAspectFlags clear = 0;
-   if (ds_fmt == VK_FORMAT_D24_UNORM_S8_UINT && ds_img->fbcdc.bound &&
+   const unsigned block = split_ds ? 16U : 8U;
+   if ((ds_fmt == VK_FORMAT_D24_UNORM_S8_UINT || split_ds) &&
+       ds_img->fbcdc.bound &&
        ds_img->fbcdc.tile_shape == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8 &&
-       ((x0 | y0 | x1 | y1) & 7U)) {
-      x0 &= ~7;
-      y0 &= ~7;
-      x1 = MIN2(ALIGN_POT(x1, 8), extent.width);
-      y1 = MIN2(ALIGN_POT(y1, 8), extent.height);
+       ((x0 | y0 | x1 | y1) & (block - 1U))) {
+      x0 &= ~(int64_t)(block - 1U);
+      y0 &= ~(int64_t)(block - 1U);
+      x1 = MIN2(ALIGN_POT(x1, block), extent.width);
+      y1 = MIN2(ALIGN_POT(y1, block), extent.height);
       if (sub_cmd->depth_clear)
          clear |= VK_IMAGE_ASPECT_DEPTH_BIT;
       if (sub_cmd->stencil_clear)
@@ -13854,6 +13863,17 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    sub_cmd->zls_packed_ds = packed_ds;
    sub_cmd->zls_ds_addr = ds_addr;
    sub_cmd->zls_array_pitch = (uint32_t)ds_layout.arrayPitch;
+   if (split_ds) {
+      const struct pvr_image_plane *stencil = &ds_img->planes[1];
+      sub_cmd->sls_ds_addr = ds_img->fbcdc.bound
+                                ? ds_img->fbcdc.stencil.encoded_addr
+                                : PVR_DEV_ADDR_OFFSET(ds_img->dev_addr,
+                                                      stencil->offset);
+      sub_cmd->sls_array_pitch = (uint32_t)stencil->layer_size;
+   } else {
+      sub_cmd->sls_ds_addr = sub_cmd->zls_ds_addr;
+      sub_cmd->sls_array_pitch = sub_cmd->zls_array_pitch;
+   }
 
    uint32_t pr_zlsctl = 0U;
    pvr_volcanic_pack_cr_zls_v2(&pr_zls_info, &pr_zlsctl, sub_cmd->pr_zls_words);
@@ -14921,6 +14941,8 @@ static void resume_render_view(struct pvr_volcanic_cmd_buffer *cmd,
       sub->zls_has_stencil = prev->zls_has_stencil;
       sub->zls_ds_addr = prev->zls_ds_addr;
       sub->zls_array_pitch = prev->zls_array_pitch;
+      sub->sls_ds_addr = prev->sls_ds_addr;
+      sub->sls_array_pitch = prev->sls_array_pitch;
       sub->isp_zlsctl = prev->isp_zlsctl;
       memcpy(sub->zls_words, prev->zls_words, sizeof(sub->zls_words));
       sub->pr_isp_zlsctl = prev->pr_isp_zlsctl;

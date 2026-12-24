@@ -229,8 +229,12 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
 
    const bool use_bptc_shadow =
       image->has_bptc_shadow && pvr_vk_format_is_bptc(iview->vk.format);
+   const bool split_ds = image->fbcdc.split_ds;
+   const bool split_stencil =
+      split_ds && iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT;
    const VkFormat tex_vk_format =
       use_bptc_shadow ? pvr_volcanic_bptc_shadow_format(iview->vk.format)
+      : split_ds      ? pvr_image_get_plane_format(image, split_stencil)
                       : iview->vk.format;
    const uint32_t texformat =
       use_bptc_shadow
@@ -246,7 +250,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    else if (ycbcr_image && !ycbcr_iview)
       plane = pvr_plane_from_aspect_const(image, iview->vk.aspects);
    else
-      plane = &image->planes[0];
+      plane = &image->planes[split_stencil ? 1 : 0];
    const enum pvr_memlayout plane_memlayout =
       use_bptc_shadow ? image->bptc_shadow_memlayout : image->memlayout;
    /* Attachment views of a volume address slices with a Z coordinate, not
@@ -268,7 +272,8 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    if (use_bptc_shadow)
       base_addr = image->bptc_shadow_bo->vma->dev_addr;
    else if (use_fbcdc)
-      base_addr = image->fbcdc.encoded_addr;
+      base_addr = split_stencil ? image->fbcdc.stencil.encoded_addr
+                                : image->fbcdc.encoded_addr;
    else
       base_addr = PVR_DEV_ADDR_OFFSET(image->dev_addr, plane->offset);
 

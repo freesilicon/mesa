@@ -33,26 +33,6 @@
 #include "vk_log.h"
 #include "vk_util.h"
 
-#define PVR_VOLCANIC_FBCDC_MAX_PAGES 8U
-
-struct pvr_volcanic_fbcdc_pool {
-   struct pvr_winsys_heap *heap;
-   uint32_t max_slots;
-   uint32_t slots_per_page;
-   uint32_t page_size;
-   uint32_t next_hint;
-   struct pvr_bo *pages[PVR_VOLCANIC_FBCDC_MAX_PAGES];
-   BITSET_DECLARE(used, VOLCANIC_FBCDC_DEFAULT_MAX_SLOTS);
-};
-
-struct pvr_volcanic_fbcdc_table {
-   simple_mtx_t mtx;
-   struct pvr_volcanic_fbcdc_pool default_pool;
-   struct pvr_volcanic_fbcdc_pool large_pool;
-   VkPipelineLayout raw_copy_pl;
-   VkPipeline raw_copy_pipe;
-};
-
 static inline void pvr_volcanic_fbcdc_write_barrier(void)
 {
 #if defined(__aarch64__)
@@ -283,10 +263,16 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       FBCDC_REJ(PVR_DA_FBCDC_REJ_OTHER);
 
    uint8_t pixfmt = 0U, swizzle = 0U;
+   uint8_t s_pixfmt = 0U, s_swizzle = 0U;
+   const bool split_ds = image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+   const VkFormat fbc_format =
+      split_ds ? VK_FORMAT_D32_SFLOAT : image->vk.format;
    const bool fmt_ok =
-      pvr_volcanic_fbcdc_format_info(image->vk.format, &pixfmt, &swizzle);
+      pvr_volcanic_fbcdc_format_info(fbc_format, &pixfmt, &swizzle) &&
+      (!split_ds ||
+       pvr_volcanic_fbcdc_format_info(VK_FORMAT_S8_UINT, &s_pixfmt, &s_swizzle));
 
-   if (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)
+   if ((image->vk.usage | image->vk.stencil_usage) & VK_IMAGE_USAGE_STORAGE_BIT)
       FBCDC_REJ(PVR_DA_FBCDC_REJ_STORAGE);
 
    const bool is_ds = vk_format_is_depth_or_stencil(image->vk.format);
@@ -295,9 +281,11 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
        image->vk.format == VK_FORMAT_D16_UNORM ||
        image->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32 ||
        image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+       split_ds ||
        image->vk.format == VK_FORMAT_S8_UINT) &&
       !device->volcanic.cpu_transfer &&
-      pvr_volcanic_fbcdc_supports_gpu_transfer(image->vk.format);
+      pvr_volcanic_fbcdc_supports_gpu_transfer(fbc_format) &&
+      (!split_ds || pvr_volcanic_fbcdc_supports_gpu_transfer(VK_FORMAT_S8_UINT));
 
    VkImageUsageFlags disallowed_usage = VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
    if (!allow_gpu_xfer) {
@@ -310,27 +298,26 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       VK_IMAGE_CREATE_ALIAS_BIT |
       VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
 
-   if (!fmt_ok) {
-      FBCDC_REJ(image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT
-                   ? PVR_DA_FBCDC_REJ_DS32S8
-                   : PVR_DA_FBCDC_REJ_FMT);
-   }
-   if (image->vk.usage & disallowed_usage)
+   if (!fmt_ok)
+      FBCDC_REJ(split_ds ? PVR_DA_FBCDC_REJ_DS32S8 : PVR_DA_FBCDC_REJ_FMT);
+   if ((image->vk.usage | image->vk.stencil_usage) & disallowed_usage)
       FBCDC_REJ(PVR_DA_FBCDC_REJ_USAGE);
    if (image->vk.create_flags & disallowed_flags)
       FBCDC_REJ(PVR_DA_FBCDC_REJ_OTHER);
 
    if ((image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
-       !pvr_volcanic_fbcdc_mutable_formats_compatible(pCreateInfo,
-                                                      pixfmt,
-                                                      swizzle))
+       (split_ds ||
+        !pvr_volcanic_fbcdc_mutable_formats_compatible(pCreateInfo,
+                                                       pixfmt,
+                                                       swizzle)))
       FBCDC_REJ(PVR_DA_FBCDC_REJ_MUTABLE);
 
    /* Volcanic twiddled DIRECT_8X8 drops partial trailing FBCDC tile blocks when
     * extent dimensions are not aligned to the format's tile block (e.g. 80x45
     * RGBA16F losing rows 40..44). Fall back to uncompressed twiddled for those.
+    * Split D32S8 combines 8x8 depth and 16x16 stencil tiles, so require 16x16.
     */
-   const uint32_t cpp = vk_format_get_blocksize(image->vk.format);
+   const uint32_t cpp = vk_format_get_blocksize(fbc_format);
    uint32_t tw = 0U, th = 0U, tslices = 1U;
    if (!cpp ||
        !pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
@@ -340,8 +327,20 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
                                      &th,
                                      &tslices))
       FBCDC_REJ(PVR_DA_FBCDC_REJ_OTHER);
-   const uint32_t block_w = tw;
-   const uint32_t block_h = th * tslices;
+   uint32_t block_w = tw;
+   uint32_t block_h = th * tslices;
+   if (split_ds) {
+      uint32_t stw = 0U, sth = 0U, stslices = 1U;
+      if (!pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+                                        true,
+                                        8U,
+                                        &stw,
+                                        &sth,
+                                        &stslices))
+         FBCDC_REJ(PVR_DA_FBCDC_REJ_OTHER);
+      block_w = MAX2(block_w, stw);
+      block_h = MAX2(block_h, sth * stslices);
+   }
    if ((image->vk.extent.width & (block_w - 1U)) != 0U ||
        (image->vk.extent.height & (block_h - 1U)) != 0U)
       FBCDC_REJ(PVR_DA_FBCDC_REJ_ALIGN);
@@ -349,13 +348,13 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
 #undef FBCDC_REJ
 
    const bool is_depth_only =
-      vk_format_has_depth(image->vk.format) &&
-      !vk_format_has_stencil(image->vk.format);
+      vk_format_has_depth(fbc_format) && !vk_format_has_stencil(fbc_format);
 
    image->fbcdc.requested = true;
    image->fbcdc.is_external = false;
    image->fbcdc.twiddled = true;
    image->fbcdc.lossy = false;
+   image->fbcdc.split_ds = split_ds;
    image->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
    image->fbcdc.pixfmt = pixfmt;
    image->fbcdc.swizzle = swizzle;
@@ -363,6 +362,12 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    image->fbcdc.packed_8x8 =
       (!is_ds || is_depth_only) &&
       image->vk.extent.width > 8U && image->vk.extent.height > 8U;
+   if (split_ds) {
+      image->fbcdc.stencil.pixfmt = s_pixfmt;
+      image->fbcdc.stencil.swizzle = s_swizzle;
+      /* Match standalone VK_FORMAT_S8_UINT FBCDC identically. */
+      image->fbcdc.stencil.packed_8x8 = false;
+   }
 
    if (unlikely(da))
       pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_ACC,
@@ -439,6 +444,19 @@ void pvr_volcanic_fbcdc_update_image_geometry(struct pvr_image *image)
       image->fbcdc.is_large =
          image->fbcdc.data_bytes > VOLCANIC_FBCDC_LARGE_THRESHOLD;
       image->total_size = image->fbcdc.header_size + image->fbcdc.data_bytes;
+      if (image->fbcdc.split_ds) {
+         image->fbcdc.stencil.data_bytes = image->planes[1].size;
+         image->fbcdc.stencil.header_size =
+            pvr_volcanic_fbcdc_calc_header_size(image->fbcdc.stencil.data_bytes);
+         image->fbcdc.stencil.is_large =
+            image->fbcdc.stencil.data_bytes > VOLCANIC_FBCDC_LARGE_THRESHOLD;
+         const VkDeviceSize align_bytes =
+            MAX2(image->alignment, VOLCANIC_FBCDC_HEADER_ALIGN_BYTES);
+         image->planes[1].offset = align64(image->total_size, align_bytes);
+         image->total_size = image->planes[1].offset +
+                             image->fbcdc.stencil.header_size +
+                             image->fbcdc.stencil.data_bytes;
+      }
    } else {
       image->total_size = MAX2(image->total_size,
                                image->planes[0].offset +
@@ -584,20 +602,21 @@ static VkResult pvr_volcanic_fbcdc_zero_headers(struct pvr_device *device,
    return sync_res != VK_SUCCESS ? sync_res : unmap_res;
 }
 
-VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
-                                       struct pvr_image *image,
-                                       struct pvr_device_memory *mem,
-                                       VkDeviceSize offset)
+static VkResult pvr_volcanic_fbcdc_bind_plane(struct pvr_device *device,
+                                              const struct pvr_image *image,
+                                              struct pvr_device_memory *mem,
+                                              VkDeviceSize mem_offset,
+                                              VkDeviceSize plane_offset,
+                                              uint32_t header_size,
+                                              bool is_large,
+                                              uint8_t pixfmt,
+                                              uint8_t swizzle,
+                                              bool packed_8x8,
+                                              uint32_t *slot_out,
+                                              pvr_dev_addr_t *encoded_out)
 {
-   if (!image->fbcdc.requested)
-      return VK_SUCCESS;
-
-   if (!pvr_volcanic_fbcdc_is_enabled(device))
-      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
-
-   const uint64_t surface_vaddr =
-      image->dev_addr.addr + image->planes[0].offset;
-   const uint64_t data_addr = surface_vaddr + image->fbcdc.header_size;
+   const uint64_t surface_vaddr = image->dev_addr.addr + plane_offset;
+   const uint64_t data_addr = surface_vaddr + header_size;
    if ((data_addr & (VOLCANIC_FBCDC_HEADER_ALIGN_BYTES - 1U)) != 0ULL) {
       return vk_errorf(device,
                        VK_ERROR_INVALID_EXTERNAL_HANDLE,
@@ -607,8 +626,8 @@ VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
 
    if (!image->fbcdc.is_external && mem && mem->bo) {
       VkResult zero_res = pvr_volcanic_fbcdc_zero_headers(
-         device, mem->bo, surface_vaddr, offset + image->planes[0].offset,
-         image->fbcdc.header_size);
+         device, mem->bo, surface_vaddr, mem_offset + plane_offset,
+         header_size);
       if (zero_res != VK_SUCCESS)
          return zero_res;
    }
@@ -618,7 +637,7 @@ VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
    uint32_t *desc_cpu = NULL;
    VkResult res = pvr_volcanic_fbcdc_alloc_slot(device,
                                                 table,
-                                                image->fbcdc.is_large,
+                                                is_large,
                                                 &slot_index,
                                                 &desc_cpu);
    if (res != VK_SUCCESS)
@@ -626,14 +645,14 @@ VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
 
    const struct pvr_volcanic_fbcdc_desc_info desc_info = {
       .data_addr = data_addr,
-      .pixfmt = image->fbcdc.pixfmt,
-      .swizzle = image->fbcdc.swizzle,
+      .pixfmt = pixfmt,
+      .swizzle = swizzle,
       .lossy = image->fbcdc.lossy,
       .decorr_mode = 0U,
       .twiddled = image->fbcdc.twiddled,
       .tile_shape = image->fbcdc.tile_shape,
       .msaa = image->fbcdc.msaa,
-      .packed_8x8 = image->fbcdc.packed_8x8,
+      .packed_8x8 = packed_8x8,
       .clear_color = 0ULL,
    };
 
@@ -645,18 +664,74 @@ VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
    desc_cpu[3] = desc[3];
    pvr_volcanic_fbcdc_write_barrier();
 
-   const uint64_t mask =
-      pvr_volcanic_fbcdc_inval_mask(slot_index, image->fbcdc.is_large);
+   const uint64_t mask = pvr_volcanic_fbcdc_inval_mask(slot_index, is_large);
    res = device->ws->ops->fbsc_invalidate(device->ws, mask);
    if (res != VK_SUCCESS) {
-      pvr_volcanic_fbcdc_free_slot(table, image->fbcdc.is_large, slot_index);
+      pvr_volcanic_fbcdc_free_slot(table, is_large, slot_index);
       return res;
    }
 
+   *slot_out = slot_index;
+   *encoded_out =
+      PVR_DEV_ADDR(pvr_volcanic_fbcdc_encode_vaddr(slot_index, is_large));
+   return VK_SUCCESS;
+}
+
+VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
+                                       struct pvr_image *image,
+                                       struct pvr_device_memory *mem,
+                                       VkDeviceSize offset)
+{
+   if (!image->fbcdc.requested)
+      return VK_SUCCESS;
+
+   if (!pvr_volcanic_fbcdc_is_enabled(device))
+      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   uint32_t slot_index = 0U;
+   pvr_dev_addr_t encoded_addr = PVR_DEV_ADDR_INVALID;
+   VkResult res = pvr_volcanic_fbcdc_bind_plane(device,
+                                                image,
+                                                mem,
+                                                offset,
+                                                image->planes[0].offset,
+                                                image->fbcdc.header_size,
+                                                image->fbcdc.is_large,
+                                                image->fbcdc.pixfmt,
+                                                image->fbcdc.swizzle,
+                                                image->fbcdc.packed_8x8,
+                                                &slot_index,
+                                                &encoded_addr);
+   if (res != VK_SUCCESS)
+      return res;
+
+   if (image->fbcdc.split_ds) {
+      uint32_t s_slot_index = 0U;
+      pvr_dev_addr_t s_encoded_addr = PVR_DEV_ADDR_INVALID;
+      res = pvr_volcanic_fbcdc_bind_plane(device,
+                                          image,
+                                          mem,
+                                          offset,
+                                          image->planes[1].offset,
+                                          image->fbcdc.stencil.header_size,
+                                          image->fbcdc.stencil.is_large,
+                                          image->fbcdc.stencil.pixfmt,
+                                          image->fbcdc.stencil.swizzle,
+                                          image->fbcdc.stencil.packed_8x8,
+                                          &s_slot_index,
+                                          &s_encoded_addr);
+      if (res != VK_SUCCESS) {
+         pvr_volcanic_fbcdc_free_slot(device->volcanic.fbcdc_table,
+                                      image->fbcdc.is_large,
+                                      slot_index);
+         return res;
+      }
+      image->fbcdc.stencil.slot_index = s_slot_index;
+      image->fbcdc.stencil.encoded_addr = s_encoded_addr;
+   }
+
    image->fbcdc.slot_index = slot_index;
-   image->fbcdc.encoded_addr =
-      PVR_DEV_ADDR(pvr_volcanic_fbcdc_encode_vaddr(slot_index,
-                                                   image->fbcdc.is_large));
+   image->fbcdc.encoded_addr = encoded_addr;
    image->fbcdc.bound = true;
 
    return VK_SUCCESS;
@@ -668,6 +743,12 @@ void pvr_volcanic_fbcdc_unbind_image(struct pvr_device *device,
    if (!image->fbcdc.bound || !device || !device->volcanic.fbcdc_table)
       return;
 
+   if (image->fbcdc.split_ds) {
+      pvr_volcanic_fbcdc_free_slot(device->volcanic.fbcdc_table,
+                                   image->fbcdc.stencil.is_large,
+                                   image->fbcdc.stencil.slot_index);
+      image->fbcdc.stencil.encoded_addr = PVR_DEV_ADDR_INVALID;
+   }
    pvr_volcanic_fbcdc_free_slot(device->volcanic.fbcdc_table,
                                 image->fbcdc.is_large,
                                 image->fbcdc.slot_index);

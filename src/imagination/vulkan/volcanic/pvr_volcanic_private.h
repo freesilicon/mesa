@@ -1258,6 +1258,8 @@ struct pvr_volcanic_sub_cmd {
    uint64_t pr_zls_words[3];
    pvr_dev_addr_t zls_ds_addr;
    uint32_t zls_array_pitch;
+   pvr_dev_addr_t sls_ds_addr;
+   uint32_t sls_array_pitch;
    pvr_dev_addr_t isp_zload_store_base;
    pvr_dev_addr_t isp_stencil_load_store_base;
    uint32_t zls_stride;
