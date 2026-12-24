@@ -1333,7 +1333,10 @@ struct pvr_volcanic_sub_cmd {
    /* Pre-pass compute sub-command for compute-lowered GS draws in this pass. */
    struct pvr_volcanic_sub_cmd *gs_pre_compute_sub_cmd;
    struct util_dynarray gs_compact_ops;
+   struct util_dynarray tess_batch_ops;
+   uint32_t global_shmem_active_stride;
    bool gs_prev_may_alias_mem;
+   bool cdm_batch_independent;
 
    /* Cold scratch arrays kept at the end so alloc_sub_cmd() only zeroes the
     * prefix below. Every array here is guarded by its length or valid flag.
@@ -2186,6 +2189,10 @@ VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device);
 #define PVR_VOLCANIC_GS_PARAMS_SH_START  8U
 #define PVR_VOLCANIC_GS_WORKGROUP_SIZE   64U
 #define PVR_VOLCANIC_TESS_WORKGROUP_SIZE 64U
+#define PVR_VOLCANIC_TESS_PREFIX_ITEMS 8U
+#define PVR_VOLCANIC_TESS_PREFIX_BLOCK_PATCHES \
+   (PVR_VOLCANIC_TESS_WORKGROUP_SIZE * PVR_VOLCANIC_TESS_PREFIX_ITEMS)
+#define PVR_VOLCANIC_TESS_PREFIX_THRESHOLD 1024U
 #define PVR_GS_MAX_SLOTS                 48U
 
 struct pvr_gs_slot_info {
@@ -2346,6 +2353,7 @@ struct pvr_volcanic_tess_params {
    uint64_t patch_buf_va;
    uint64_t tes_vbo_va;
    struct pvr_volcanic_gs_vbo_desc vbos[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   uint64_t prefix_blocks_va;
 };
 
 struct pvr_gs_vs_rewrite_ctx {
@@ -2488,6 +2496,11 @@ VkResult pvr_volcanic_get_tess_gen_pipeline(
 VkResult pvr_volcanic_get_tess_prefix_pipeline(
    struct pvr_device *device,
    struct pvr_volcanic_pipeline **pipeline_out);
+VkResult pvr_volcanic_get_tess_prefix_parallel_pipelines(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline **block_out,
+   struct pvr_volcanic_pipeline **scan_blocks_out,
+   struct pvr_volcanic_pipeline **add_out);
 
 VkResult pvr_volcanic_build_tess_shaders(
    struct pvr_device *device,
