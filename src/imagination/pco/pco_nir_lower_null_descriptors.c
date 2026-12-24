@@ -427,6 +427,11 @@ static nir_block *get_only_block(struct exec_list *list)
 /* Longest code between two ifs to have twice. */
 #define MAX_INSTRS_BETWEEN_GUARDS 64U
 
+/* Most between-guard instructions that may be recomputed in the else branch
+ * (see join_guards) before the join stops paying off.
+ */
+#define MAX_RECOMPUTED_INSTRS_BETWEEN_GUARDS 28U
+
 /* Turns
  *
  *    if (c) { A } else { B }
@@ -439,6 +444,21 @@ static nir_block *get_only_block(struct exec_list *list)
  *
  * In the else side, X mostly folds to constants.
  */
+struct join_cost_state {
+   struct hash_table *defs, *recomputed;
+   bool livein, is_recomputed;
+};
+static bool
+join_cost_cb(nir_src *src, void *state)
+{
+   struct join_cost_state *st = state;
+   if (!_mesa_hash_table_search(st->defs, src->ssa))
+      st->livein = true;
+   else if (_mesa_hash_table_search(st->recomputed, src->ssa))
+      st->is_recomputed = true;
+   return true;
+}
+
 static bool join_guards(nir_builder *b, nir_if *first, nir_if *second)
 {
    nir_block *between = nir_cf_node_as_block(nir_cf_node_next(&first->cf_node));
@@ -457,6 +477,43 @@ static bool join_guards(nir_builder *b, nir_if *first, nir_if *second)
       if (!can_copy_between_guards(instr) ||
           ++count > MAX_INSTRS_BETWEEN_GUARDS)
          return false;
+   }
+
+   /* The else side gets a copy of the between code. Instructions that only
+    * use phis of the between block, constants, or other instructions that
+    * are already cheap in the else branch fold or rename away there.
+    * Instructions that read values defined before the first guard (and
+    * everything depending on them) are recomputed for real: each one makes
+    * the else branch, and the binary, larger without hiding any latency.
+    * Joining is only a win while that recomputation stays small; beyond it
+    * the extra branch is cheaper than the duplicated work.
+    */
+   {
+      void *cost_ctx = ralloc_context(NULL);
+      struct hash_table *defs = _mesa_pointer_hash_table_create(cost_ctx);
+      struct hash_table *recomputed = _mesa_pointer_hash_table_create(cost_ctx);
+      unsigned n_recomputed = 0;
+
+      nir_foreach_instr (instr, between) {
+         nir_def *d = nir_instr_def(instr);
+         if (d)
+            _mesa_hash_table_insert(defs, d, d);
+      }
+      nir_foreach_instr (instr, between) {
+         if (instr->type == nir_instr_type_phi)
+            continue;
+         struct join_cost_state st = { defs, recomputed, false, false };
+         nir_foreach_src(instr, join_cost_cb, &st);
+         if (st.livein || st.is_recomputed) {
+            if (++n_recomputed > MAX_RECOMPUTED_INSTRS_BETWEEN_GUARDS) {
+               ralloc_free(cost_ctx);
+               return false;
+            }
+            _mesa_hash_table_insert(recomputed, nir_instr_def(instr),
+                                    nir_instr_def(instr));
+         }
+      }
+      ralloc_free(cost_ctx);
    }
 
    /* What each value of the block in between is in either side. */

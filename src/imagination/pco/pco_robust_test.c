@@ -541,6 +541,90 @@ static void test_volcanic_batch_image_desc(pco_ctx *ctx, bool null_descriptor)
    ralloc_free(b.shader);
 }
 
+/* Two samples from the same image share a null guard only while the code
+ * between them stays cheap to recompute in the else branch.
+ */
+static void test_volcanic_join_guard_cost(pco_ctx *ctx, unsigned chain,
+                                          unsigned expected_ifs)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "join_guard_cost");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *acc = lid;
+
+   nir_def *samples[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(samples); i++) {
+      if (i == 1) {
+         /* Live-in dependent ALU between the two guards. */
+         for (unsigned k = 0; k < chain; k++) {
+            acc = nir_iadd(&b, acc, lid);
+            acc = nir_ixor(&b, acc, lid);
+         }
+      }
+      nir_def *coord = nir_replicate(
+         &b, nir_fmul_imm(&b, nir_u2f32(&b, lid), 0.01 * (i + 1)), 2);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->texture_index = pco_pack_desc(0, 0);
+      tex->sampler_index = pco_pack_desc(0, 2);
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_backend1, nir_imm_int(&b, 0));
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_backend2, nir_imm_int(&b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      samples[i] = nir_channel(&b, &tex->def, i);
+   }
+
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, samples[0], samples[1]),
+                            nir_u2f32(&b, acc));
+   nir_store_global_2x32(&b, sum,
+                         nir_vec2(&b, nir_ishl_imm(&b, lid, 2), nir_imm_int(&b, 0)),
+                         .write_mask = 0x1, .align_mul = 4);
+
+   pco_binding_data bindings[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(bindings); i++) {
+      bindings[i] = (pco_binding_data){
+         .used = true,
+         .is_separate_sampler = i == 2,
+         .offset = 64 * i,
+         .stride = 64,
+         .tex_slot_offset = 1 + 8 * i,
+         .tex_slot_stride = 8,
+      };
+   }
+   pco_data data = { .common.null_descriptor = true };
+   data.common.desc_sets[0] = (pco_descriptor_set_data){
+      .binding_count = ARRAY_SIZE(bindings),
+      .bindings = bindings,
+      .used = true,
+      .in_memory = true,
+      .range = { .count = 3 },
+   };
+   data.common.shareds = 3;
+
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   assert(count_ifs(b.shader) == expected_ifs);
+
+   pco_postprocess_nir(ctx, b.shader, &data);
+   data.cs.workgroup_size[0] = 64;
+   data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+   pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   assert(sh);
+   pco_process_ir(ctx, sh);
+   pco_encode_ir(ctx, sh);
+   assert(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK);
+   ralloc_free(b.shader);
+}
+
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx)
@@ -557,6 +641,8 @@ void test_volcanic_robust_ubo(pco_ctx *ctx)
    test_volcanic_shared_image_desc(ctx, true);
    test_volcanic_batch_image_desc(ctx, false);
    test_volcanic_batch_image_desc(ctx, true);
+   test_volcanic_join_guard_cost(ctx, 2, 1);
+   test_volcanic_join_guard_cost(ctx, 24, 2);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_1D, false);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_2D, false);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_2D, true);

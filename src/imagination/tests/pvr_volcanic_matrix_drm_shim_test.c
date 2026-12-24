@@ -3514,8 +3514,15 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
    g_spy.track_non_csb_bo = false;
    const uint32_t warm_bos = p_atomic_read(&g_spy.bo_creates) - warm_bo_before;
    const uint32_t warm_tess_bos = p_atomic_read(&g_spy.non_csb_bo_creates);
-   assert(warm_tess_bos == 0U);
-   assert(warm_bos <= 1U);
+   /* Chunk reservations are sized to the request, so the kept chunk from
+    * the cold pass fills sooner than the old flat 64 KiB reservation did
+    * and the warm pass may allocate one fresh slab when it supersedes the
+    * allocator's slab (still referenced by the kept chunk, so not yet
+    * cacheable). What matters is that warm reuse stays O(1) slabs rather
+    * than per-draw allocations.
+    */
+   assert(warm_tess_bos <= 1U);
+   assert(warm_bos <= 2U);
 
    /* Level three now proves tess_max_level=3 and takes zero-readback HW
     * indirect even at 100 patches. Level thirty-three (non-power-of-two,
