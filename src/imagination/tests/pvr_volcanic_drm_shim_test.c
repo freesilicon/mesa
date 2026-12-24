@@ -36728,8 +36728,315 @@ static void check_many_live_cbs(void)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+
+struct geom_overlap_spy_state {
+   uint32_t render_submits;
+   struct vk_sync *last_geom_wait;
+   struct vk_sync *last_frag_wait;
+   VkResult (*orig_render_submit)(
+      const struct pvr_winsys_render_ctx *ctx,
+      const struct pvr_winsys_render_submit_info *submit_info,
+      const struct pvr_device_info *dev_info,
+      struct vk_sync *signal_sync_geom,
+      struct vk_sync *signal_sync_frag);
+};
+
+static struct geom_overlap_spy_state g_geom_overlap_spy;
+
+static VkResult
+spy_geom_overlap_render_submit(
+   const struct pvr_winsys_render_ctx *ctx,
+   const struct pvr_winsys_render_submit_info *submit_info,
+   const struct pvr_device_info *dev_info,
+   struct vk_sync *signal_sync_geom,
+   struct vk_sync *signal_sync_frag)
+{
+   g_geom_overlap_spy.render_submits++;
+   g_geom_overlap_spy.last_geom_wait = submit_info->geometry.wait;
+   g_geom_overlap_spy.last_frag_wait = submit_info->fragment.wait;
+   return g_geom_overlap_spy.orig_render_submit(ctx, submit_info, dev_info,
+                                                signal_sync_geom,
+                                                signal_sync_frag);
+}
+
+static int
+run_frag_wait_geom_overlap_child(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+   assert(vk_lib);
+   PFN_vkGetInstanceProcAddr p_gipa =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_gipa);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_gipa(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance);
+
+   const VkApplicationInfo app = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .apiVersion = VK_API_VERSION_1_3,
+   };
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app,
+   }, NULL, &instance) == VK_SUCCESS);
+
+#define GO_INST(fn) \
+   PFN_##fn p_##fn = (PFN_##fn)p_gipa(instance, #fn); \
+   assert(p_##fn)
+   GO_INST(vkDestroyInstance);
+   GO_INST(vkEnumeratePhysicalDevices);
+   GO_INST(vkGetDeviceProcAddr);
+   GO_INST(vkCreateDevice);
+#undef GO_INST
+
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) ==
+             VK_SUCCESS && pdev_count == 1U);
+
+   const float qprio = 1.0f;
+   VkPhysicalDeviceVulkan13Features feat13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .synchronization2 = VK_TRUE,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &feat13,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &qprio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+#define GO_DEV(fn) \
+   PFN_##fn p_##fn = (PFN_##fn)p_vkGetDeviceProcAddr(device, #fn); \
+   assert(p_##fn)
+   GO_DEV(vkDestroyDevice);
+   GO_DEV(vkGetDeviceQueue);
+   GO_DEV(vkQueueSubmit);
+   GO_DEV(vkQueueWaitIdle);
+   GO_DEV(vkCreateSemaphore);
+   GO_DEV(vkDestroySemaphore);
+   GO_DEV(vkCreateImage);
+   GO_DEV(vkDestroyImage);
+   GO_DEV(vkGetImageMemoryRequirements);
+   GO_DEV(vkCreateImageView);
+   GO_DEV(vkDestroyImageView);
+   GO_DEV(vkAllocateMemory);
+   GO_DEV(vkFreeMemory);
+   GO_DEV(vkBindImageMemory);
+   GO_DEV(vkCreateCommandPool);
+   GO_DEV(vkDestroyCommandPool);
+   GO_DEV(vkAllocateCommandBuffers);
+   GO_DEV(vkBeginCommandBuffer);
+   GO_DEV(vkEndCommandBuffer);
+   GO_DEV(vkCmdBeginRendering);
+   GO_DEV(vkCmdEndRendering);
+   GO_DEV(vkCmdClearAttachments);
+#undef GO_DEV
+
+   VkQueue queue = VK_NULL_HANDLE;
+   p_vkGetDeviceQueue(device, 0U, 0U, &queue);
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   struct pvr_queue *pvr_q = pvr_queue_from_handle(queue);
+
+   VkImage img = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 64U, 64U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   }, NULL, &img) == VK_SUCCESS);
+
+   VkMemoryRequirements mr;
+   p_vkGetImageMemoryRequirements(device, img, &mr);
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = 0U,
+   }, NULL, &mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, img, mem, 0U) == VK_SUCCESS);
+
+   VkImageView view = VK_NULL_HANDLE;
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+   }, NULL, &view) == VK_SUCCESS);
+
+   VkCommandPool cp = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0U,
+   }, NULL, &cp) == VK_SUCCESS);
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cp,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+
+   const VkClearColorValue red = { .float32 = { 1.0f, 0.0f, 0.0f, 1.0f } };
+   const VkClearAttachment clear_att = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .colorAttachment = 0U,
+      .clearValue = { .color = red },
+   };
+   const VkClearRect clear_rect = {
+      .rect = { { 0, 0 }, { 16U, 16U } },
+      .baseArrayLayer = 0U,
+      .layerCount = 1U,
+   };
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64U, 64U } },
+      .layerCount = 1U,
+      .colorAttachmentCount = 1U,
+      .pColorAttachments = &(VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = { .color = red },
+      },
+   });
+   p_vkCmdClearAttachments(cb, 1U, &clear_att, 1U, &clear_rect);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   VkSemaphore sem_frag = VK_NULL_HANDLE, sem_vert = VK_NULL_HANDLE;
+   assert(p_vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+   }, NULL, &sem_frag) == VK_SUCCESS);
+   assert(p_vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+   }, NULL, &sem_vert) == VK_SUCCESS);
+
+   const struct pvr_winsys_ops *orig_ops = pvr_dev->ws->ops;
+   struct pvr_winsys_ops spy_ops = *orig_ops;
+   memset(&g_geom_overlap_spy, 0, sizeof(g_geom_overlap_spy));
+   g_geom_overlap_spy.orig_render_submit = orig_ops->render_submit;
+   spy_ops.render_submit = spy_geom_overlap_render_submit;
+   pvr_dev->ws->ops = &spy_ops;
+
+   /* Fresh idle queue + frag-only semaphore: geometry.wait == NULL,
+    * fragment.wait != NULL.
+    */
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .signalSemaphoreCount = 1U,
+      .pSignalSemaphores = &sem_frag,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   const VkPipelineStageFlags frag_stage =
+      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .waitSemaphoreCount = 1U,
+      .pWaitSemaphores = &sem_frag,
+      .pWaitDstStageMask = &frag_stage,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cb,
+      .signalSemaphoreCount = 1U,
+      .pSignalSemaphores = &sem_frag,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(g_geom_overlap_spy.render_submits == 1U);
+   assert(g_geom_overlap_spy.last_geom_wait == NULL);
+   assert(g_geom_overlap_spy.last_frag_wait != NULL);
+   assert(pvr_q->volcanic_geom_wait_sync != NULL);
+   assert(pvr_q->volcanic_geom_overlap_allowed);
+
+   /* Subsequent submit with frag-only semaphore: geometry waits on prior
+    * geom sync (not merged frag+sem wait), fragment waits on merged wait.
+    */
+   struct vk_sync *prev_geom = pvr_q->volcanic_geom_wait_sync;
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .waitSemaphoreCount = 1U,
+      .pWaitSemaphores = &sem_frag,
+      .pWaitDstStageMask = &frag_stage,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cb,
+      .signalSemaphoreCount = 1U,
+      .pSignalSemaphores = &sem_vert,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(g_geom_overlap_spy.render_submits == 2U);
+   assert(g_geom_overlap_spy.last_geom_wait == prev_geom);
+   assert(g_geom_overlap_spy.last_frag_wait != NULL);
+   assert(g_geom_overlap_spy.last_frag_wait != prev_geom);
+
+   /* Non-frag semaphore wait (VERTEX_SHADER): geometry MUST wait on the
+    * merged queue wait sync.
+    */
+   const VkPipelineStageFlags vert_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .waitSemaphoreCount = 1U,
+      .pWaitSemaphores = &sem_vert,
+      .pWaitDstStageMask = &vert_stage,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cb,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(g_geom_overlap_spy.render_submits == 3U);
+   assert(g_geom_overlap_spy.last_geom_wait != NULL);
+   assert(g_geom_overlap_spy.last_geom_wait == g_geom_overlap_spy.last_frag_wait);
+
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   pvr_dev->ws->ops = orig_ops;
+
+   p_vkDestroySemaphore(device, sem_vert, NULL);
+   p_vkDestroySemaphore(device, sem_frag, NULL);
+   p_vkDestroyCommandPool(device, cp, NULL);
+   p_vkDestroyImageView(device, view, NULL);
+   p_vkDestroyImage(device, img, NULL);
+   p_vkFreeMemory(device, mem, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   printf("PASS: frag-only semaphore geom overlap\n");
+   return 0;
+}
+
+static void
+check_frag_wait_geom_overlap(const char *bvnc)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
+      assert(setenv("PVR_TEST_FRAG_WAIT_GEOM_OVERLAP_CHILD", "1", 1) == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
+   if (getenv("PVR_TEST_FRAG_WAIT_GEOM_OVERLAP_CHILD"))
+      return run_frag_wait_geom_overlap_child();
    if (getenv("PVR_TEST_SAMPLE_COEFF_CHILD"))
       return run_sample_coeff_child();
    if (getenv("PVR_TEST_MANY_LIVE_CBS_CHILD"))
@@ -36862,5 +37169,7 @@ int main(void)
    check_subgroup_scratch("70.3.2448.1042");
    check_sample_coeff();
    check_subgroup_scratch("71.2.2448.1212");
+   check_frag_wait_geom_overlap("70.3.2448.1042");
+   check_frag_wait_geom_overlap("71.2.2448.1212");
    return 0;
 }
