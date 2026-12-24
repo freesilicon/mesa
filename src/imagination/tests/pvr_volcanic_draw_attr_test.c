@@ -198,14 +198,29 @@ test_overlap_block_reasons(void)
       .prevent_all_overlap = false,
    };
 
+   /* A pre-pass which overlaps the fragments before it. */
+   const struct pvr_draw_attr_disp_rec r_pre = {
+      .job_num = 13U,
+      .sub_id = 4U,
+      .dispatches = 1U,
+      .cs_hash = { 0xd9bc0a91U, 0xd9bc0a91U },
+      .block_reasons = PVR_DA_BLK_SHADER_BARRIER,
+      .is_app_compute = false,
+      .overlap_allowed = true,
+      .waited_all = false,
+      .prevent_all_overlap = false,
+   };
+
    pvr_volcanic_draw_attr_record_disp_kick(da, &r_ovl, PVR_DA_KR_NONE);
    pvr_volcanic_draw_attr_record_disp_kick(da, &r_blk, PVR_DA_KR_BARRIER_SPLIT);
    pvr_volcanic_draw_attr_record_disp_kick(da, &r_non_app, PVR_DA_KR_NONE);
+   pvr_volcanic_draw_attr_record_disp_kick(da, &r_pre, PVR_DA_KR_NONE);
 
    struct pvr_draw_attr_summary sum;
    pvr_volcanic_draw_attr_get_summary(da, &sum);
-   assert(sum.total_comp_kicks == 3U);
-   assert(sum.total_dispatches == 4U);
+   assert(sum.total_comp_kicks == 4U);
+   assert(sum.total_dispatches == 5U);
+   /* The counters of application dispatches exclude the others. */
    assert(sum.total_app_comp_kicks == 2U);
    assert(sum.total_app_comp_overlap == 1U);
    assert(sum.total_app_comp_blocked == 1U);
@@ -218,7 +233,13 @@ test_overlap_block_reasons(void)
    assert(sum.block_reason_counts[13] == 0U);
 
    struct pvr_draw_attr_disp_rec got[4];
-   assert(pvr_volcanic_draw_attr_copy_disps(da, got, 4U) == 3U);
+   assert(pvr_volcanic_draw_attr_copy_disps(da, got, 4U) == 4U);
+   assert(!got[2].overlap_allowed && got[2].waited_all);
+   assert(!got[3].is_app_compute && got[3].overlap_allowed &&
+          !got[3].waited_all && !got[3].prevent_all_overlap);
+   struct pvr_draw_attr_kick_rec kicks[4];
+   assert(pvr_volcanic_draw_attr_copy_kicks(da, kicks, 4U) == 4U);
+   assert(kicks[3].is_compute && kicks[3].overlap_allowed);
    assert(got[1].src_stage_mask == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
    assert(got[1].dst_stage_mask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
    assert(got[1].src_access_mask == VK_ACCESS_2_SHADER_WRITE_BIT);

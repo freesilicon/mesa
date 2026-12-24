@@ -1120,10 +1120,11 @@ struct pvr_volcanic_sub_cmd {
    uint32_t dispatch_count;
    uint32_t draw_count;
    uint32_t num_shared_regs;
+   /* Set by API barriers, shaders with barriers and transfer dispatches. */
    bool uses_barrier;
-   /* Number of dispatches before the API barrier that set uses_barrier, or 0
-    * if something else did.
-    */
+   /* Set by API barriers only, unlike barriers within a workgroup. */
+   bool has_api_barrier;
+   /* Number of dispatches before the first API barrier. */
    uint32_t barrier_dispatch_count;
    /* PVR_VOLCANIC_LANE_* that wait for all work before this sub-command. */
    uint8_t wait_lanes;
@@ -1179,7 +1180,6 @@ struct pvr_volcanic_sub_cmd {
    /* Opt-in host-side draw/dispatch/barrier attribution (only set when enabled). */
    uint32_t da_sub_id;
    uint8_t da_kick_reason;
-   bool da_has_api_barrier;
    bool da_has_shader_barrier;
    uint32_t da_wait_reasons;
    uint64_t da_wait_src_stage;

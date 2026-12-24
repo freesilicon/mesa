@@ -3812,12 +3812,11 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
       const bool had_gfx_work =
          sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
          graphics_has_draws_or_clears(sub_cmd);
-      if (!sub_cmd->uses_barrier)
+      if (!sub_cmd->has_api_barrier)
          sub_cmd->barrier_dispatch_count = sub_cmd->dispatch_count;
       for (struct pvr_volcanic_sub_cmd *sub = sub_cmd; sub; sub = sub->next_view) {
          sub->uses_barrier = true;
-         if (unlikely(device->volcanic.draw_attr))
-            sub->da_has_api_barrier = true;
+         sub->has_api_barrier = true;
       }
       if (cmd_buffer->in_dynamic_rendering && had_gfx_work) {
          /* A load-op clear is a write even before the first draw. Only split

@@ -24,11 +24,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "pvr_volcanic_cdm_coalesce_group_barrier_spv.h"
 #include "pvr_volcanic_cdm_coalesce_spv.h"
 #include "pvr_device.h"
+#include "pvr_physical_device.h"
 #include "pvr_queue.h"
 #include "pvr_winsys.h"
 #include "volcanic/pvr_volcanic_private.h"
@@ -44,8 +46,10 @@
    X(CmdBeginRendering)                                                       \
    X(CmdBindDescriptorSets)                                                   \
    X(CmdBindPipeline)                                                         \
+   X(CmdClearColorImage)                                                      \
    X(CmdCopyBuffer)                                                           \
    X(CmdDispatch)                                                             \
+   X(CmdDispatchIndirect)                                                     \
    X(CmdEndRenderPass)                                                        \
    X(CmdEndRendering)                                                         \
    X(CmdPipelineBarrier2)                                                     \
@@ -138,6 +142,8 @@ static unsigned num_syncs;
 static const struct pvr_winsys_ops *real_ops;
 /* Fails the merge after this many others, if it isn't negative. */
 static int fail_merge = -1;
+/* Whether draw attribution is on, which must not change any job. */
+static bool tracing;
 
 static uint64_t job_mask(unsigned job)
 {
@@ -243,6 +249,15 @@ static bool render_follows(unsigned job, unsigned earlier)
    const uint64_t geom = 1ull << (2 * earlier);
    return !jobs[job].compute && !jobs[earlier].compute &&
           (jobs[job].before & geom) && (jobs[job].before_frag & mask) == mask;
+}
+
+/* Whether a job waits for the geometry of an earlier render, but no part of it
+ * that has to wait for its fragments.
+ */
+static bool skips_frag(unsigned job, unsigned earlier)
+{
+   assert(earlier < job && job < num_jobs && !jobs[earlier].compute);
+   return ((jobs[job].before & job_mask(earlier)) >> (2 * earlier)) == 1;
 }
 
 /* Whether no part of a job waits for any of an earlier one. */
@@ -807,14 +822,435 @@ static void test_open_job(void)
       assert(!jobs[1].prevent_overlap && !jobs[3].prevent_overlap);
    }
 
-   /* Barriers in the shader still prevent any overlap. */
+}
+
+enum shader_kind {
+   SHADER_PLAIN,
+   SHADER_BARRIER,
+   /* Also uses shared memory, which keeps its jobs out of the lane for
+    * application dispatches. API barriers at their end count, too.
+    */
+   SHADER_BARRIER_SHARED,
+   NUM_SHADER_KINDS,
+};
+
+static void bind_shader(enum shader_kind kind)
+{
+   VK_FROM_HANDLE(pvr_volcanic_pipeline, plain, pipeline);
+   plain->compute.uses_barriers = kind == SHADER_BARRIER;
+   vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                      kind == SHADER_BARRIER_SHARED ? group_barrier_pipeline
+                                                    : pipeline);
+}
+
+static void dispatch_shader(enum shader_kind kind)
+{
+   bind_shader(kind);
+   dispatch_pipeline(kind == SHADER_BARRIER_SHARED ? group_barrier_pipeline
+                                                   : pipeline);
+}
+
+/* Barriers in shaders don't concern other jobs, and don't hide API barriers. */
+static void test_shader_barriers(void)
+{
+   for (enum shader_kind a = 0; a < NUM_SHADER_KINDS; a++) {
+      for (enum shader_kind b = 0; b < NUM_SHADER_KINDS; b++) {
+         const bool shared =
+            a == SHADER_BARRIER_SHARED || b == SHADER_BARRIER_SHARED;
+
+         /* No API barrier. */
+         reset_jobs();
+         begin(0);
+         dispatch_shader(a);
+         dispatch_shader(b);
+         end();
+         submit(0, 1);
+         assert(num_jobs == 1 && !jobs[0].prevent_overlap);
+
+         /* After the last dispatch. */
+         reset_jobs();
+         begin(0);
+         dispatch_shader(a);
+         dispatch_shader(b);
+         barrier(GLOBAL_BARRIER, ALL, ALL);
+         barrier(GLOBAL_BARRIER, COMPUTE, COMPUTE);
+         end();
+         submit(0, 1);
+         assert(num_jobs == 1 && jobs[0].prevent_overlap == shared);
+
+         /* Between dispatches, with or without another one at the end. */
+         for (unsigned tail = 0; tail < 2; tail++) {
+            reset_jobs();
+            begin(0);
+            dispatch_shader(a);
+            barrier(GLOBAL_BARRIER, COMPUTE, COMPUTE);
+            dispatch_shader(b);
+            if (tail)
+               barrier(GLOBAL_BARRIER, ALL, ALL);
+            end();
+            submit(0, 1);
+            assert(num_jobs == 1 && jobs[0].prevent_overlap);
+         }
+
+         /* Indirect dispatches after a barrier get another job. */
+         reset_jobs();
+         begin(0);
+         dispatch_shader(a);
+         barrier(BUFFER_BARRIER, COMPUTE, INDIRECT);
+         bind_shader(b);
+         vk.CmdDispatchIndirect(cmd, buffer, 0);
+         end();
+         submit(0, 1);
+         assert(num_jobs == 2 && waits_for(1, 0));
+         assert(jobs[0].prevent_overlap == (a == SHADER_BARRIER_SHARED) &&
+                !jobs[1].prevent_overlap);
+      }
+   }
+   bind_shader(SHADER_PLAIN);
+
+   /* Transfers and pre-passes with API barriers aren't exempt. */
+   for (unsigned transfer = 0; transfer < 2; transfer++) {
+      reset_jobs();
+      begin(0);
+      dispatch();
+      if (!transfer)
+         barrier(GLOBAL_BARRIER, ALL, ALL);
+      end();
+      struct pvr_volcanic_sub_cmd *sub =
+         list_first_entry(&pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds,
+                          struct pvr_volcanic_sub_cmd, link);
+      sub->has_transfer_dispatch = transfer;
+      sub->uses_barrier = true;
+      sub->is_gs_pre_compute = !transfer;
+      submit(0, 1);
+      assert(num_jobs == 1 && jobs[0].prevent_overlap);
+   }
+}
+
+/* Turns the last dispatches before the last render of the current command
+ * buffer into the pre-pass of that render. As with those of the driver, only
+ * the render knows about the barriers before it.
+ */
+static struct pvr_volcanic_sub_cmd *make_pre_pass(void)
+{
+   struct list_head *subs = &pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds;
+   struct pvr_volcanic_sub_cmd *consumer =
+      list_last_entry(subs, struct pvr_volcanic_sub_cmd, link);
+   assert(consumer->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+   struct pvr_volcanic_sub_cmd *pre =
+      list_entry(consumer->link.prev, struct pvr_volcanic_sub_cmd, link);
+   assert(pre->type == PVR_SUB_CMD_TYPE_COMPUTE);
+   pre->is_gs_pre_compute = true;
+   pre->geom_wait_frag = consumer->geom_wait_frag;
+   consumer->wait_lanes |= pre->wait_lanes;
+   pre->wait_lanes = 0;
+   return pre;
+}
+
+/* Submits a command buffer. If draw attribution is on, checks what it says
+ * about the last pre-pass.
+ */
+static void submit_pre_pass(unsigned first, unsigned count, bool overlaps)
+{
+   FILE *log = NULL;
+   int saved_stderr = -1;
+   if (tracing) {
+      log = tmpfile();
+      assert(log);
+      fflush(stderr);
+      saved_stderr = dup(STDERR_FILENO);
+      assert(saved_stderr >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0);
+   }
+   submit(first, count);
+   if (!tracing)
+      return;
+
+   fflush(stderr);
+   assert(dup2(saved_stderr, STDERR_FILENO) >= 0);
+   close(saved_stderr);
+   rewind(log);
+   char line[1024], last[1024] = "";
+   while (fgets(line, sizeof(line), log)) {
+      if (strstr(line, " disp ") && strstr(line, " app=0 "))
+         memcpy(last, line, sizeof(last));
+   }
+   fclose(log);
+   assert(strstr(last, overlaps ? " ovl=1 all=0 pav=0 " : " ovl=0 all=1 "));
+   assert(!strstr(last, "non_app_comp") == overlaps);
+}
+
+enum pre_pass_hazard {
+   HAZARD_NONE,
+   HAZARD_GEOM_WAIT_FRAG,
+   HAZARD_EXTERNAL,
+   HAZARD_IMPORTED,
+   NUM_PRE_PASS_HAZARDS,
+};
+
+/* Pre-passes only wait for the geometry of earlier renders, unless a dependency
+ * needs their fragments. Renders wait for all of their own pre-pass.
+ */
+static void test_pre_pass(void)
+{
+   /* Without application dispatches in flight. */
+   for (unsigned hazard = 0; hazard < NUM_PRE_PASS_HAZARDS; hazard++) {
+      for (unsigned split = 0; split < 2; split++) {
+         reset_jobs();
+         begin(0);
+         render();
+         if (split) {
+            end();
+            submit(0, 1);
+            begin(1);
+         }
+         dispatch_pipeline(group_barrier_pipeline);
+         render();
+         end();
+         struct pvr_volcanic_sub_cmd *pre = make_pre_pass();
+         pre->geom_wait_frag |= hazard == HAZARD_GEOM_WAIT_FRAG;
+         pre->writes_external_bo = hazard == HAZARD_EXTERNAL;
+         pre->writes_imported_bo = hazard == HAZARD_IMPORTED;
+         submit_pre_pass(split, 1, hazard == HAZARD_NONE);
+         assert(num_jobs == 3 && jobs[1].compute);
+         assert(hazard == HAZARD_NONE ? skips_frag(1, 0) : waits_for(1, 0));
+         assert(!jobs[1].prevent_overlap);
+         assert(waits_for(2, 1) && render_follows(2, 0));
+      }
+   }
+
+   /* With dispatches in flight that no render waited for, both before and after
+    * the render that the pre-pass overlaps. It always waits for them, and for
+    * everything if its render has to wait for other kinds of work.
+    */
+   for (unsigned dependency = 0; dependency < 2; dependency++) {
+      for (unsigned late = 0; late < 2; late++) {
+         for (unsigned split = 0; split < 2; split++) {
+            for (unsigned consumer_waits = 0; consumer_waits < 2; consumer_waits++) {
+               reset_jobs();
+               begin(0);
+               record_prologue();
+               end();
+               submit(0, 1);
+               begin(1);
+               render();
+               if (late)
+                  dispatch();
+               if (split) {
+                  end();
+                  submit(1, 1);
+                  begin(2);
+               } else if (late) {
+                  /* Keep the pre-pass out of the job. */
+                  end();
+                  begin(2);
+               }
+               dispatch();
+               render();
+               if (dependency) {
+                  /* A barrier after the dispatches and before the render. */
+                  struct pvr_volcanic_cmd_buffer *cb =
+                     pvr_volcanic_cmd_buffer_from_handle(cmd);
+                  list_last_entry(&cb->sub_cmds, struct pvr_volcanic_sub_cmd,
+                                  link)->wait_lanes = PVR_VOLCANIC_LANE_GFX;
+               }
+               dispatch();
+               end();
+
+               struct list_head *subs =
+                  &pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds;
+               struct pvr_volcanic_sub_cmd *after =
+                  list_last_entry(subs, struct pvr_volcanic_sub_cmd, link);
+               struct pvr_volcanic_sub_cmd *consumer =
+                  list_entry(after->link.prev, struct pvr_volcanic_sub_cmd, link);
+               struct pvr_volcanic_sub_cmd *pre =
+                  list_entry(consumer->link.prev, struct pvr_volcanic_sub_cmd,
+                             link);
+               assert(pre->type == PVR_SUB_CMD_TYPE_COMPUTE);
+               pre->is_gs_pre_compute = true;
+               /* Even if its geometry waits for "everything". */
+               consumer->geom_wait_frag = consumer_waits;
+
+               if (split)
+                  submit_pre_pass(2, 1, !dependency);
+               else
+                  submit_pre_pass(1, late ? 2 : 1, !dependency);
+
+               const unsigned p = late ? 4 : 3;
+               assert(num_jobs == p + 3 && jobs[p].compute);
+               assert(may_overlap(2, 1));
+               assert(dependency ? waits_for(p, 2) : skips_frag(p, 2));
+               assert(waits_for(p, 1) && (!late || waits_for(p, 3)));
+               /* The render follows the pre-pass and all fragments. */
+               assert(waits_for(p + 1, p) && render_follows(p + 1, 2));
+               assert(waits_for(p + 1, 1) && (!late || waits_for(p + 1, 3)));
+               if (consumer_waits)
+                  assert(waits_for(p + 1, 2));
+               /* Dispatches after it wait for all of that again. */
+               for (unsigned i = 0; i <= p; i++)
+                  assert(waits_for(p + 2, i));
+            }
+         }
+      }
+   }
+
+   /* The dispatches have no sync of their own after a barrier for them. */
    reset_jobs();
    begin(0);
-   dispatch_pipeline(group_barrier_pipeline);
-   barrier(GLOBAL_BARRIER, ALL, ALL);
+   record_prologue();
+   render();
    end();
    submit(0, 1);
-   assert(num_jobs == 1 && jobs[0].prevent_overlap);
+   begin(1);
+   dispatch();
+   render();
+   end();
+   make_pre_pass()->wait_lanes = PVR_VOLCANIC_LANE_COMPUTE;
+   submit_pre_pass(1, 1, false);
+   assert(num_jobs == 5 && waits_for(3, 1) && waits_for(3, 2));
+   assert(waits_for(4, 3));
+}
+
+/* A geometry sync is only requested if a pre-pass can use it. */
+static void test_pre_pass_elision(void)
+{
+   const struct pvr_queue *q = pvr_queue_from_handle(queue);
+   struct pvr_device *dev = pvr_device_from_handle(device);
+   struct vk_sync_type *type = &dev->pdevice->ws->syncobj_type;
+   const struct vk_sync_type saved_type = *type;
+   const bool saved_elide = dev->volcanic.elide_unused_geom_sync;
+
+   type->import_opaque_fd = NULL;
+   dev->volcanic.elide_unused_geom_sync = true;
+
+   reset_jobs();
+   begin(0);
+   render();
+   end();
+   submit(0, 1);
+   assert(!q->volcanic_geom_wait_sync);
+
+   for (unsigned dispatches = 0; dispatches < 2; dispatches++) {
+      for (unsigned split = 0; split < 2; split++) {
+         if (dispatches && !split)
+            continue;
+         reset_jobs();
+         begin(0);
+         /* The first dispatches wait for everything, later ones don't. */
+         if (dispatches)
+            dispatch();
+         render();
+         if (dispatches)
+            dispatch();
+         if (split) {
+            end();
+            begin(1);
+         }
+         dispatch();
+         render();
+         end();
+         make_pre_pass();
+         submit_pre_pass(0, 1 + split, true);
+         const unsigned r = dispatches, p = 1 + 2 * dispatches;
+         assert(num_jobs == p + 2 && skips_frag(p, r));
+         assert(!dispatches || (waits_for(p, 0) && waits_for(p, 2)));
+         assert(waits_for(p + 1, p) && render_follows(p + 1, r));
+      }
+   }
+
+   *type = saved_type;
+   dev->volcanic.elide_unused_geom_sync = saved_elide;
+}
+
+/* Jobs that the driver orders itself, between a render and a pre-pass. These
+ * may write what the pre-pass or its render read, which neither the external
+ * nor the geometry hazard flags tell. So everything has to wait for them, even
+ * if there is no trace of a dependency.
+ */
+static void test_pre_pass_after_clear(void)
+{
+   for (unsigned with_barrier = 0; with_barrier < 2; with_barrier++) {
+      for (unsigned dispatches = 0; dispatches < 2; dispatches++) {
+         /* A job for the compute data master. */
+         reset_jobs();
+         begin(0);
+         if (dispatches)
+            record_prologue();
+         render();
+         dispatch();
+         end();
+         struct pvr_volcanic_sub_cmd *transfer =
+            list_last_entry(&pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds,
+                            struct pvr_volcanic_sub_cmd, link);
+         transfer->has_transfer_dispatch = transfer->uses_barrier = true;
+         begin(1);
+         if (with_barrier)
+            barrier(IMAGE_BARRIER, TRANSFER, VERTEX);
+         dispatch();
+         render();
+         end();
+         make_pre_pass();
+         submit_pre_pass(0, 2, false);
+         const unsigned clear = dispatches ? 3 : 1;
+         assert(num_jobs == clear + 3 && jobs[clear].prevent_overlap);
+         assert(waits_for(clear, clear - 1));
+         assert(waits_for(clear + 1, clear) && waits_for(clear + 1, clear - 1));
+         assert(waits_for(clear + 2, clear + 1) && waits_for(clear + 2, clear));
+      }
+   }
+
+   /* Clears of images are renders. Barriers after them name the transfer stage,
+    * so nothing but the lanes to wait for tells that fragments matter.
+    */
+   for (unsigned split = 0; split < 2; split++) {
+      reset_jobs();
+      begin(0);
+      record_prologue();
+      vk.CmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_GENERAL,
+                            &(VkClearColorValue){ .uint32 = { 1 } }, 1,
+                            &(VkImageSubresourceRange){
+                               VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+      if (split) {
+         end();
+         begin(1);
+      }
+      barrier(IMAGE_BARRIER, TRANSFER, VERTEX);
+      dispatch();
+      render();
+      end();
+      make_pre_pass();
+      submit_pre_pass(0, 1 + split, false);
+      assert(num_jobs == 5 && !jobs[2].compute && jobs[3].compute);
+      assert(waits_for(3, 2) && waits_for(4, 2) && waits_for(4, 3));
+   }
+}
+
+/* Without memory for a merged sync, pre-passes wait for everything. */
+static void test_pre_pass_merge_failure(void)
+{
+   for (unsigned merge = 0; merge < 2; merge++) {
+      reset_jobs();
+      begin(0);
+      record_prologue();
+      render();
+      end();
+      submit(0, 1);
+      begin(1);
+      dispatch();
+      render();
+      end();
+      make_pre_pass();
+
+      fail_merge = merge;
+      assert(vk.QueueSubmit(queue, 1, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &cmds[1],
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(fail_merge == -1 && num_jobs == 5);
+      assert(waits_for(3, 1) && waits_for(4, 3));
+      /* The host waits for the fragments if only the second merge fails. */
+      assert(merge ? skips_frag(3, 2) : waits_for(3, 2) && waits_for(4, 2));
+   }
 }
 
 /* Jobs that use shared memory slots or write memory that others can see. */
@@ -982,6 +1418,8 @@ int main(void)
 
    void *lib = dlopen("libvulkan.so.1", RTLD_LAZY);
    assert(lib);
+   const char *draw_attr = getenv("PVR_VOLCANIC_DRAW_ATTR");
+   tracing = draw_attr && !strcmp(draw_attr, "1");
    PFN_vkGetInstanceProcAddr get_proc =
       (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
    assert(get_proc);
@@ -1046,6 +1484,7 @@ int main(void)
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = 8192,
       .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
    }, NULL, &buffer) == VK_SUCCESS);
@@ -1062,7 +1501,8 @@ int main(void)
       .mipLevels = 1,
       .arrayLayers = 1,
       .samples = VK_SAMPLE_COUNT_1_BIT,
-      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
    }, NULL, &image) == VK_SUCCESS);
    vk.GetImageMemoryRequirements(device, image, &reqs);
    VkDeviceMemory image_memory = allocate_memory(&reqs);
@@ -1166,6 +1606,12 @@ int main(void)
    spy_ops.null_job_submit = spy_null_job_submit;
    dev->ws->ops = &spy_ops;
 
+   /* First, since there is a limit to what draw attribution logs. */
+   test_pre_pass();
+   test_pre_pass_elision();
+   test_pre_pass_after_clear();
+   test_pre_pass_merge_failure();
+   test_shader_barriers();
    test_independent();
    test_barriers();
    test_other_dependencies();
