@@ -41,6 +41,7 @@
 
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
+#include "pvr_queue.h"
 #include "pvr_volcanic_memory_limit_small_spv.h"
 #include "pvr_volcanic_memory_limit_spv.h"
 #include "pvr_winsys.h"
@@ -140,6 +141,10 @@ static struct {
    struct vk_sync_type type;
    int write_fds[NUM_JOBS];
    unsigned count;
+   /* Export function for the next unfinished job, or NULL for export_pipe. */
+   VkResult (*export_fn)(struct vk_device *vk_dev,
+                         struct vk_sync *sync,
+                         int *sync_file);
 } jobs;
 
 /* Takes precedence over the shim's, to report that the jobs succeeded. */
@@ -181,6 +186,27 @@ static VkResult export_pipe(struct vk_device *vk_dev,
    return VK_SUCCESS;
 }
 
+/* Like export_pipe, but leaves the sync's type in place so a second export
+ * of the same sync (as the queue wait sync) also yields a pipe.
+ */
+static VkResult export_pipe_keep(struct vk_device *vk_dev,
+                                 struct vk_sync *sync,
+                                 int *sync_file)
+{
+   (void)vk_dev;
+   (void)sync;
+   int fds[2];
+   assert(pipe(fds) == 0);
+   *sync_file = fds[0];
+
+   const unsigned job = p_atomic_read(&jobs.count);
+   assert(job < NUM_JOBS);
+   jobs.write_fds[job] = fds[1];
+   p_atomic_set(&jobs.count, job + 1);
+
+   return VK_SUCCESS;
+}
+
 static VkResult
 submit_unfinished_job(const struct pvr_winsys_compute_ctx *ctx,
                       const struct pvr_winsys_compute_submit_info *submit_info,
@@ -192,7 +218,8 @@ submit_unfinished_job(const struct pvr_winsys_compute_ctx *ctx,
    if (result == VK_SUCCESS) {
       jobs.real_type = signal_sync->type;
       jobs.type = *signal_sync->type;
-      jobs.type.export_sync_file = export_pipe;
+      jobs.type.export_sync_file =
+         jobs.export_fn ? jobs.export_fn : export_pipe;
       signal_sync->type = &jobs.type;
    }
    return result;
@@ -579,6 +606,84 @@ static void test_wait_for_jobs(struct pvr_winsys_ops *ops)
    vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
 }
 
+static const struct pvr_bo *reclaim_small_bo;
+static uint32_t reclaim_refs_before;
+static unsigned reclaim_num_jobs;
+
+static void *finish_job_after_delay(void *data)
+{
+   (void)data;
+
+   /* Give the recording thread time to run into the tight budget. */
+   usleep(300000);
+   /* The job has not finished, so its batch must still hold the buffer. */
+   assert(p_atomic_read(&reclaim_small_bo->ref_count) == reclaim_refs_before);
+   for (unsigned i = 0; i < reclaim_num_jobs; i++) {
+      assert(write(jobs.write_fds[i], "", 1) == 1);
+      close(jobs.write_fds[i]);
+   }
+   return NULL;
+}
+
+/* A finished job's scratch buffer must be reclaimable when the next buffer
+ * is allocated, without a submit in between. A running job's must not be
+ * freed, however little memory there is.
+ *
+ * The shim's own syncs are signalled right away, so the job's syncs are
+ * replaced with pipes: the compute kick's, for the shared-memory slot the
+ * allocation path waits on, and the queue wait sync's, which the submit
+ * batch polls. Both become readable when the helper above finishes.
+ */
+static void test_reclaim_completed_batches(struct pvr_winsys_ops *ops)
+{
+   const uint64_t size = scratch_bytes(pipeline);
+   const uint64_t small_size = scratch_bytes(small_pipeline);
+   VkCommandBuffer cmds[2];
+   struct pvr_queue *queue0 = &pvr_device_from_handle(device)->queues[0];
+
+   drop_unused_scratch();
+   alloc_cmds(cmds, 2);
+   assert(record_pipeline(cmds[0], small_pipeline) == VK_SUCCESS);
+   reclaim_small_bo = spill_bo(cmds[0]);
+
+   /* The kick sync is exported twice (slot, then as the queue wait sync
+    * for the submit batch), so keep its pipe type for both exports. */
+   jobs.export_fn = export_pipe_keep;
+   ops->compute_submit = submit_unfinished_job;
+   jobs.count = 0;
+   assert(submit(cmds[0]) == VK_SUCCESS);
+   jobs.export_fn = NULL;
+   ops->compute_submit = real_ops->compute_submit;
+   assert(queue0->volcanic_wait_sync);
+   queue0->volcanic_wait_sync->type = jobs.real_type;
+   /* The slot and batch pipes, at least. */
+   assert(jobs.count >= 2);
+   reclaim_num_jobs = jobs.count;
+
+   /* Only the device and the in-flight batch still hold the small buffer. */
+   assert(vk.ResetCommandBuffer(
+             cmds[0], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) ==
+          VK_SUCCESS);
+   reclaim_refs_before = p_atomic_read(&reclaim_small_bo->ref_count);
+   assert(reclaim_refs_before >= 2);
+
+   /* The large buffer fits on its own, but not next to the small one. A
+    * helper finishes the job after a delay: recording must keep the small
+    * buffer while it runs, and succeed once it has finished, with no
+    * submit in between.
+    */
+   set_scratch_limit(size + small_size - 1);
+   pthread_t thread;
+   assert(pthread_create(&thread, NULL, finish_job_after_delay, NULL) == 0);
+   assert(record(cmds[1]) == VK_SUCCESS);
+   assert(pthread_join(thread, NULL) == 0);
+   assert(spill_bo(cmds[1]) != reclaim_small_bo);
+   printf("completed batch reclaimed under a tight scratch budget\n");
+
+   vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
+   set_scratch_limit(SCRATCH_LIMIT);
+}
+
 static unsigned allocate_until_failure(VkDeviceMemory *memory, uint64_t size)
 {
    for (unsigned i = 0; i < NUM_ALLOCS; i++) {
@@ -813,6 +918,7 @@ int main(void)
    test_shared_scratch();
    test_jobs_in_flight(&ops);
    test_wait_for_jobs(&ops);
+   test_reclaim_completed_batches(&ops);
    test_heap();
 
    dev->ws->ops = real_ops;
