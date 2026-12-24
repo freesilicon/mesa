@@ -3095,13 +3095,35 @@ static void pvr_volcanic_init_descriptors_for_stages(
    }
 }
 
-static void pvr_volcanic_init_descriptors(pco_data *data,
-                                          nir_shader *nir,
-                                          struct vk_pipeline_layout *layout,
-                                          void *mem_ctx)
+/* The compiler indexes the bindings of the layout without a bounds check. A
+ * shader that uses a binding which the layout doesn't have is invalid, but must
+ * not corrupt the heap.
+ */
+static VkResult pvr_volcanic_check_descriptors(struct pvr_device *device,
+                                               const pco_data *data,
+                                               nir_shader *nir)
+{
+   unsigned desc_set, binding;
+   if (!pco_nir_find_missing_binding(nir, data, &desc_set, &binding))
+      return VK_SUCCESS;
+
+   return vk_errorf(device,
+                    VK_ERROR_INITIALIZATION_FAILED,
+                    "%s shader uses set %u binding %u, which the pipeline "
+                    "layout does not have for this stage",
+                    _mesa_shader_stage_to_string(nir->info.stage),
+                    desc_set, binding);
+}
+
+static VkResult pvr_volcanic_init_descriptors(struct pvr_device *device,
+                                              pco_data *data,
+                                              nir_shader *nir,
+                                              struct vk_pipeline_layout *layout,
+                                              void *mem_ctx)
 {
    pvr_volcanic_init_descriptors_for_stages(
       data, nir, mesa_to_vk_shader_stage(nir->info.stage), layout, mem_ctx);
+   return pvr_volcanic_check_descriptors(device, data, nir);
 }
 
 static void
@@ -6148,7 +6170,9 @@ static VkResult pvr_volcanic_compile_stage_nir(
    pco_preprocess_nir(ctx, nir, &data);
    if (storage_usage_out)
       pvr_volcanic_scan_storage_images(nir, layout, storage_usage_out);
-   pvr_volcanic_init_descriptors(&data, nir, layout, mem_ctx);
+   result = pvr_volcanic_init_descriptors(device, &data, nir, layout, mem_ctx);
+   if (result != VK_SUCCESS)
+      return result;
 
    *instr_count_out = pvr_volcanic_count_nir_instrs(nir);
    *encode_status_out = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
@@ -6424,6 +6448,13 @@ pvr_volcanic_compile_compute_nir_ex(struct pvr_device *device,
    pvr_volcanic_scan_compute_storage(pipe, cs_nir, layout);
    pvr_volcanic_init_descriptors_for_stages(&cs_data, cs_nir, desc_stage_mask,
                                             layout, mem_ctx);
+   VkResult result = pvr_volcanic_check_descriptors(device, &cs_data, cs_nir);
+   if (result != VK_SUCCESS) {
+      PVR_PER_ARCH(DestroyPipeline)(pvr_device_to_handle(device),
+                                    pvr_volcanic_pipeline_to_handle(pipe),
+                                    allocator);
+      return result;
+   }
    pco_lower_nir(ctx, cs_nir, &cs_data);
 
    pipe->compute.workgroup_size[0] = cs_nir->info.workgroup_size[0];
@@ -6514,9 +6545,9 @@ pvr_volcanic_compile_compute_nir_ex(struct pvr_device *device,
       }
    }
 
-   VkResult result = pvr_gpu_upload_usc(device, bin_data, bin_size,
-                                        cache_line_size,
-                                        &pipe->compute.shader_bo);
+   result = pvr_gpu_upload_usc(device, bin_data, bin_size,
+                               cache_line_size,
+                               &pipe->compute.shader_bo);
    if (result == VK_SUCCESS)
       result = pvr_volcanic_upload_compute_pds(device, pipe, sdata, allocator);
    if (result != VK_SUCCESS) {
@@ -8844,7 +8875,12 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       PVR_DIAG_OP_END(diag_vs_tok);
       return res;
    }
-   pvr_volcanic_init_descriptors(&vs_data, vs_nir, stage_layout, mem_ctx);
+   res = pvr_volcanic_init_descriptors(device, &vs_data, vs_nir, stage_layout, mem_ctx);
+   if (res != VK_SUCCESS) {
+      pvr_volcanic_diag_compile_end_stage();
+      PVR_DIAG_OP_END(diag_vs_tok);
+      return res;
+   }
 
    /* Decoupled GPL VS uses canonical 32-bit unpacked vi[] inputs so any
     * VERTEX_INPUT_INTERFACE can fast-link via a tiny Vertex Input Prolog.
@@ -9400,7 +9436,12 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
          in_var->data.interpolation = INTERP_MODE_SMOOTH;
       }
    }
-   pvr_volcanic_init_descriptors(&fs_data, fs_nir, stage_layout, mem_ctx);
+   res = pvr_volcanic_init_descriptors(device, &fs_data, fs_nir, stage_layout, mem_ctx);
+   if (res != VK_SUCCESS) {
+      pvr_volcanic_diag_compile_end_stage();
+      PVR_DIAG_OP_END(diag_fs_tok);
+      return res;
+   }
    pipeline->graphics.fs_nir_instr_count = pvr_volcanic_count_nir_instrs(fs_nir);
 
    /* Assign dedicated ABI temp registers r[0..4*N-1] for raw FS color outputs
@@ -10766,7 +10807,10 @@ static VkResult pvr_volcanic_gpl_link_lto(
    if (fs_nir) {
       pco_preprocess_nir(ctx, fs_nir, &fs_data);
       pvr_volcanic_scan_graphics_storage(pipeline, fs_nir, fs_layout);
-      pvr_volcanic_init_descriptors(&fs_data, fs_nir, fs_layout, mem_ctx);
+      VkResult res =
+         pvr_volcanic_init_descriptors(device, &fs_data, fs_nir, fs_layout, mem_ctx);
+      if (res != VK_SUCCESS)
+         return res;
    }
 
    if (vs_nir && (tcs_nir || tes_nir)) {
@@ -10808,7 +10852,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
       res = pvr_volcanic_lower_xfb(vs_nir, &vs_data, pipeline);
       if (res != VK_SUCCESS)
          return res;
-      pvr_volcanic_init_descriptors(&vs_data, vs_nir, vs_layout, mem_ctx);
+      res = pvr_volcanic_init_descriptors(device, &vs_data, vs_nir, vs_layout, mem_ctx);
+      if (res != VK_SUCCESS)
+         return res;
       pipeline->graphics.vs_nir_instr_count = pvr_volcanic_count_nir_instrs(vs_nir);
    } else if (vs_nir && gs_nir) {
       const nir_shader *pre_rast_nirs[2] = { vs_nir, gs_nir };
@@ -10833,7 +10879,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
       res = pvr_volcanic_lower_xfb(vs_nir, &vs_data, pipeline);
       if (res != VK_SUCCESS)
          return res;
-      pvr_volcanic_init_descriptors(&vs_data, vs_nir, vs_layout, mem_ctx);
+      res = pvr_volcanic_init_descriptors(device, &vs_data, vs_nir, vs_layout, mem_ctx);
+      if (res != VK_SUCCESS)
+         return res;
       pipeline->graphics.vs_nir_instr_count = pvr_volcanic_count_nir_instrs(vs_nir);
    } else if (vs_nir) {
       pco_preprocess_nir(ctx, vs_nir, &vs_data);
@@ -10841,7 +10889,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
       VkResult res = pvr_volcanic_lower_xfb(vs_nir, &vs_data, pipeline);
       if (res != VK_SUCCESS)
          return res;
-      pvr_volcanic_init_descriptors(&vs_data, vs_nir, vs_layout, mem_ctx);
+      res = pvr_volcanic_init_descriptors(device, &vs_data, vs_nir, vs_layout, mem_ctx);
+      if (res != VK_SUCCESS)
+         return res;
       for (uint32_t a = 0U; a < pipeline->graphics.vertex_attrib_count; a++) {
          const uint32_t loc = pipeline->graphics.vertex_attribs[a].location;
          if (loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS) {
@@ -10867,7 +10917,10 @@ static VkResult pvr_volcanic_gpl_link_lto(
    } else if (vs_nir && depth_only && !pipeline->graphics.has_xfb) {
       if (pvr_volcanic_strip_depth_only_vs_outputs(ctx, vs_nir, &vs_data, allow_psiz)) {
          memset(vs_data.common.desc_sets, 0, sizeof(vs_data.common.desc_sets));
-         pvr_volcanic_init_descriptors(&vs_data, vs_nir, vs_layout, mem_ctx);
+         VkResult res =
+            pvr_volcanic_init_descriptors(device, &vs_data, vs_nir, vs_layout, mem_ctx);
+         if (res != VK_SUCCESS)
+            return res;
          pipeline->graphics.vs_nir_instr_count =
             pvr_volcanic_count_nir_instrs(vs_nir);
       }
@@ -12135,7 +12188,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                   pvr_volcanic_diag_compile_end_stage();
                   break;
                }
-               pvr_volcanic_init_descriptors(&vs_data, nir, pipeline->layout, mem_ctx);
+               result = pvr_volcanic_init_descriptors(device, &vs_data, nir,
+                                                      pipeline->layout, mem_ctx);
+               if (result != VK_SUCCESS) {
+                  pvr_volcanic_diag_compile_end_stage();
+                  break;
+               }
                pvr_volcanic_init_vertex_data(&vs_data, info);
                pipeline->graphics.vs_nir_instr_count =
                   pvr_volcanic_count_nir_instrs(nir);
@@ -12160,7 +12218,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             fs_data.common.robust_buffer_access = stage_robust;
             pco_preprocess_nir(ctx, nir, &fs_data);
             pvr_volcanic_scan_graphics_storage(pipeline, nir, pipeline->layout);
-            pvr_volcanic_init_descriptors(&fs_data, nir, pipeline->layout, mem_ctx);
+            result = pvr_volcanic_init_descriptors(device, &fs_data, nir,
+                                                   pipeline->layout, mem_ctx);
+            if (result != VK_SUCCESS) {
+               pvr_volcanic_diag_compile_end_stage();
+               break;
+            }
             pipeline->graphics.fs_nir_instr_count =
                pvr_volcanic_count_nir_instrs(nir);
             fs_nir = nir;
@@ -12205,7 +12268,10 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          result = pvr_volcanic_lower_xfb(vs_nir, &vs_data, pipeline);
          if (result != VK_SUCCESS)
             goto fail;
-         pvr_volcanic_init_descriptors(&vs_data, vs_nir, pipeline->layout, mem_ctx);
+         result = pvr_volcanic_init_descriptors(device, &vs_data, vs_nir,
+                                                pipeline->layout, mem_ctx);
+         if (result != VK_SUCCESS)
+            goto fail;
          pipeline->graphics.vs_nir_instr_count =
             pvr_volcanic_count_nir_instrs(vs_nir);
       } else if (result == VK_SUCCESS && gs_nir) {
@@ -12233,7 +12299,10 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          result = pvr_volcanic_lower_xfb(vs_nir, &vs_data, pipeline);
          if (result != VK_SUCCESS)
             goto fail;
-         pvr_volcanic_init_descriptors(&vs_data, vs_nir, pipeline->layout, mem_ctx);
+         result = pvr_volcanic_init_descriptors(device, &vs_data, vs_nir,
+                                                pipeline->layout, mem_ctx);
+         if (result != VK_SUCCESS)
+            goto fail;
          pipeline->graphics.vs_nir_instr_count =
             pvr_volcanic_count_nir_instrs(vs_nir);
       }
@@ -12248,7 +12317,10 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       } else if (result == VK_SUCCESS && vs_nir && !fs_nir && !pipeline->graphics.has_xfb) {
          if (pvr_volcanic_strip_depth_only_vs_outputs(ctx, vs_nir, &vs_data, allow_psiz)) {
             memset(vs_data.common.desc_sets, 0, sizeof(vs_data.common.desc_sets));
-            pvr_volcanic_init_descriptors(&vs_data, vs_nir, pipeline->layout, mem_ctx);
+            result = pvr_volcanic_init_descriptors(device, &vs_data, vs_nir,
+                                                   pipeline->layout, mem_ctx);
+            if (result != VK_SUCCESS)
+               goto fail;
             pipeline->graphics.vs_nir_instr_count =
                pvr_volcanic_count_nir_instrs(vs_nir);
          }
