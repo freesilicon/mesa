@@ -21512,6 +21512,51 @@ int main(void)
       }
    }
 
+   /* A shader that uses a binding missing from the descriptor data must be found
+    * before the lowering passes index the binding array with it.
+    */
+   {
+      enum { SSBO, IMAGE, SAMPLER_ARRAY, KINDS };
+      for (unsigned kind = 0; kind < KINDS; kind++) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx), "missing_binding");
+         if (kind == SSBO) {
+            nir_def *index = nir_vulkan_resource_index(
+               &b, 2, 32, nir_imm_int(&b, 0), .desc_set = 1, .binding = 12,
+               .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+            nir_load_vulkan_descriptor(&b, 2, 32, index,
+                                       .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+         } else {
+            const struct glsl_type *type =
+               kind == IMAGE
+                  ? glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT)
+                  : glsl_array_type(glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false,
+                                                      false, GLSL_TYPE_FLOAT), 2, 0);
+            nir_variable *var = nir_variable_create(
+               b.shader, kind == IMAGE ? nir_var_image : nir_var_uniform, type, "res");
+            var->data.descriptor_set = 1;
+            var->data.binding = 12;
+            nir_build_deref_var(&b, var);
+         }
+
+         pco_binding_data bindings[13] = { 0 };
+         pco_data data = { 0 };
+         pco_descriptor_set_data *set = &data.common.desc_sets[1];
+         unsigned desc_set = ~0U, binding = ~0U;
+         test_check(pco_nir_find_missing_binding(b.shader, &data, &desc_set, &binding),
+                    "set without bindings is found");
+         set->bindings = bindings;
+         set->binding_count = 12;
+         test_check(pco_nir_find_missing_binding(b.shader, &data, &desc_set, &binding) &&
+                       desc_set == 1 && binding == 12,
+                    "first binding past the end is found");
+         set->binding_count = 13;
+         test_check(!pco_nir_find_missing_binding(b.shader, &data, &desc_set, &binding),
+                    "last binding is accepted");
+         ralloc_free(b.shader);
+      }
+   }
+
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
 

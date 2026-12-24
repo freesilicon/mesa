@@ -1,0 +1,29 @@
+/*
+ * Copyright © 2026 FreeSilicon Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 450
+
+/* Like a lookup table that is copied to shared memory: the table's binding
+ * comes after all the others.
+ */
+layout(local_size_x = 64) in;
+
+layout(binding = 0, std430) writeonly buffer Dst {
+   uint dst[];
+};
+
+layout(binding = 12, std430) readonly buffer Table {
+   uint table[];
+};
+
+shared uint grid[64];
+
+void main()
+{
+   grid[gl_LocalInvocationIndex] = table[gl_LocalInvocationIndex];
+   barrier();
+   dst[gl_GlobalInvocationID.x] = grid[gl_LocalInvocationIndex ^ 1u];
+}

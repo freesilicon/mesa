@@ -665,6 +665,41 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     suite : ['imagination', 'drm-shim', 'compiler'],
   )
 
+  pvr_volcanic_missing_binding_spv = []
+  foreach stage : ['comp', 'vert', 'frag']
+    _name = 'pvr_volcanic_missing_binding_' + stage + '_spv'
+    pvr_volcanic_missing_binding_spv += custom_target(
+      _name + '.h',
+      input : files('pvr_volcanic_missing_binding.' + stage),
+      output : _name + '.h',
+      command : [
+        prog_glslang, '-V', '--target-env', 'vulkan1.3', '-x', '--vn', _name,
+        glslang_quiet, '-o', '@OUTPUT@', '@INPUT@',
+      ],
+    )
+  endforeach
+
+  pvr_volcanic_missing_binding_test = executable(
+    'pvr_volcanic_missing_binding_test',
+    [files('pvr_volcanic_missing_binding_test.c'), pvr_volcanic_missing_binding_spv],
+    include_directories : [inc_include, inc_src],
+    dependencies : [dep_dl],
+  )
+
+  test(
+    'pvr_volcanic_missing_binding',
+    pvr_volcanic_missing_binding_test,
+    depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+    env : {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+    },
+    suite : ['imagination', 'drm-shim', 'compiler'],
+  )
+
   pvr_volcanic_event_race_test = executable(
     'pvr_volcanic_event_race_test',
     files('pvr_volcanic_event_race_test.c'),

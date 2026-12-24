@@ -21,14 +21,70 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+static bool has_binding(const pco_common_data *common, unsigned desc_set, unsigned binding)
+{
+   return desc_set < ARRAY_SIZE(common->desc_sets) &&
+          common->desc_sets[desc_set].bindings &&
+          binding < common->desc_sets[desc_set].binding_count;
+}
+
+/**
+ * \brief Finds a descriptor that a shader uses but its descriptor data lacks.
+ *
+ * The lowering passes index the binding arrays without a bounds check, so
+ * drivers must call this before pco_lower_nir().
+ *
+ * \param[in] nir NIR shader.
+ * \param[in] data Shader data.
+ * \param[out] desc_set Descriptor set of the missing binding.
+ * \param[out] binding Missing binding.
+ * \return True if a binding is missing.
+ */
+bool pco_nir_find_missing_binding(nir_shader *nir,
+                                  const pco_data *data,
+                                  unsigned *desc_set,
+                                  unsigned *binding)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_vulkan_resource_index)
+                  continue;
+               *desc_set = nir_intrinsic_desc_set(intr);
+               *binding = nir_intrinsic_binding(intr);
+            } else if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *deref = nir_instr_as_deref(instr);
+               if (deref->deref_type != nir_deref_type_var ||
+                   !nir_deref_mode_is_one_of(deref, nir_var_uniform | nir_var_image))
+                  continue;
+               const struct glsl_type *type = glsl_without_array(deref->var->type);
+               if (!glsl_type_is_image(type) && !glsl_type_is_texture(type) &&
+                   !glsl_type_is_sampler(type))
+                  continue;
+               *desc_set = deref->var->data.descriptor_set;
+               *binding = deref->var->data.binding;
+            } else {
+               continue;
+            }
+
+            if (!has_binding(&data->common, *desc_set, *binding))
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 static void
 set_resource_used(pco_common_data *common, unsigned desc_set, unsigned binding)
 {
-   assert(desc_set < ARRAY_SIZE(common->desc_sets));
+   assert(has_binding(common, desc_set, binding));
    pco_descriptor_set_data *desc_set_data = &common->desc_sets[desc_set];
    desc_set_data->used = true;
 
-   assert(desc_set_data->bindings && binding < desc_set_data->binding_count);
    pco_binding_data *binding_data = &desc_set_data->bindings[binding];
    binding_data->used = true;
 }
