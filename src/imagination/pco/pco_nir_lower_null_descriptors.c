@@ -376,3 +376,215 @@ bool pco_nir_lower_null_descriptors(
                                        nir_metadata_none,
                                        &options);
 }
+
+/* Only one of the two copies runs, and nothing moves past anything else, so
+ * loads are fine even if they can't be reordered.
+ */
+static bool can_copy_between_guards(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      return intr->intrinsic == nir_intrinsic_load_ssbo_bounded_pco ||
+             nir_intrinsic_can_reorder(intr);
+   }
+
+   default:
+      return false;
+   }
+}
+
+static nir_def *remap_def(struct hash_table *remap, nir_def *def)
+{
+   struct hash_entry *entry = _mesa_hash_table_search(remap, def);
+   return entry ? entry->data : def;
+}
+
+static bool remap_src(nir_src *src, void *remap)
+{
+   nir_def *def = remap_def(remap, src->ssa);
+   if (def != src->ssa)
+      nir_src_rewrite(src, def);
+   return true;
+}
+
+/* Returns the block if there is nothing else, and no jump. */
+static nir_block *get_only_block(struct exec_list *list)
+{
+   if (!exec_list_is_singular(list))
+      return NULL;
+
+   nir_block *block = nir_cf_node_as_block(
+      exec_node_data(nir_cf_node, exec_list_get_head(list), node));
+   return nir_block_ends_in_jump(block) ? NULL : block;
+}
+
+/* Longest code between two ifs to have twice. */
+#define MAX_INSTRS_BETWEEN_GUARDS 64U
+
+/* Turns
+ *
+ *    if (c) { A } else { B }
+ *    X
+ *    if (c) { C } else { D }
+ *
+ * into
+ *
+ *    if (c) { A; X; C } else { B; X; D }
+ *
+ * In the else side, X mostly folds to constants.
+ */
+static bool join_guards(nir_builder *b, nir_if *first, nir_if *second)
+{
+   nir_block *between = nir_cf_node_as_block(nir_cf_node_next(&first->cf_node));
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&second->cf_node));
+   nir_block *sides[2] = { get_only_block(&first->then_list),
+                           get_only_block(&first->else_list) };
+   nir_block *second_sides[2] = { get_only_block(&second->then_list),
+                                  get_only_block(&second->else_list) };
+   if (!sides[0] || !sides[1] || !second_sides[0] || !second_sides[1])
+      return false;
+
+   unsigned count = 0;
+   nir_foreach_instr (instr, between) {
+      if (instr->type == nir_instr_type_phi)
+         continue;
+      if (!can_copy_between_guards(instr) ||
+          ++count > MAX_INSTRS_BETWEEN_GUARDS)
+         return false;
+   }
+
+   /* What each value of the block in between is in either side. */
+   void *mem_ctx = ralloc_context(NULL);
+   struct hash_table *remap[2];
+   for (unsigned s = 0; s < ARRAY_SIZE(sides); s++) {
+      remap[s] = _mesa_pointer_hash_table_create(mem_ctx);
+      nir_foreach_phi (phi, between) {
+         nir_phi_src *src = nir_phi_get_src_from_block(phi, sides[s]);
+         _mesa_hash_table_insert(remap[s], &phi->def, src->src.ssa);
+      }
+   }
+
+   /* The else side gets the copy. */
+   struct util_dynarray moved = UTIL_DYNARRAY_INIT;
+   nir_foreach_instr_safe (instr, between) {
+      if (instr->type == nir_instr_type_phi)
+         continue;
+
+      nir_instr *copy = nir_instr_clone_deep(b->shader, instr, remap[1]);
+      nir_instr_insert(nir_after_block(sides[1]), copy);
+
+      nir_instr_remove(instr);
+      nir_instr_insert(nir_after_block(sides[0]), instr);
+      nir_foreach_src(instr, remap_src, remap[0]);
+      util_dynarray_append(&moved, instr);
+   }
+
+   for (unsigned s = 0; s < ARRAY_SIZE(sides); s++) {
+      nir_foreach_instr_safe (instr, second_sides[s]) {
+         nir_instr_remove(instr);
+         nir_instr_insert(nir_after_block(sides[s]), instr);
+         nir_foreach_src(instr, remap_src, remap[s]);
+      }
+   }
+
+   b->cursor = nir_after_phis(between);
+   nir_foreach_phi_safe (phi, after) {
+      nir_def *defs[2];
+      for (unsigned s = 0; s < ARRAY_SIZE(sides); s++) {
+         nir_phi_src *src = nir_phi_get_src_from_block(phi, second_sides[s]);
+         defs[s] = remap_def(remap[s], src->src.ssa);
+      }
+      nir_def_replace(&phi->def, nir_if_phi(b, defs[0], defs[1]));
+   }
+
+   /* Anything else that is still used needs a phi, too. */
+   util_dynarray_foreach (&moved, nir_instr *, instr) {
+      nir_def *def = nir_instr_def(*instr);
+      nir_def *phi = NULL;
+
+      nir_foreach_use_including_if_safe (use, def) {
+         if (!nir_src_is_if(use)) {
+            nir_instr *user = nir_src_use_instr(use);
+            /* The phis in between read it at the end of the side. */
+            if (user->block == sides[0] ||
+                (user->block == between && user->type == nir_instr_type_phi))
+               continue;
+         }
+
+         if (!phi) {
+            b->cursor = nir_after_phis(between);
+            phi = nir_if_phi(b, def, remap_def(remap[1], def));
+         }
+         nir_src_rewrite(use, phi);
+      }
+   }
+
+   util_dynarray_fini(&moved);
+   ralloc_free(mem_ctx);
+
+   nir_cf_node_remove(&second->cf_node);
+   return true;
+}
+
+static bool join_guards_in_list(nir_builder *b, struct exec_list *list)
+{
+   bool progress = false;
+
+   foreach_list_typed (nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= join_guards_in_list(b, &loop->body);
+         progress |= join_guards_in_list(b, &loop->continue_list);
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+
+         /* If invocations could disagree, they would run both copies. */
+         while (!nir_src_is_divergent(&nif->condition)) {
+            nir_cf_node *next = nir_cf_node_next(nir_cf_node_next(node));
+            if (!next || next->type != nir_cf_node_if ||
+                !nir_srcs_equal(nif->condition,
+                                nir_cf_node_as_if(next)->condition) ||
+                !join_guards(b, nif, nir_cf_node_as_if(next)))
+               break;
+            progress = true;
+         }
+
+         progress |= join_guards_in_list(b, &nif->then_list);
+         progress |= join_guards_in_list(b, &nif->else_list);
+      }
+   }
+
+   return progress;
+}
+
+/**
+ * \brief Joins ifs with the same uniform condition.
+ *
+ * Each access to a descriptor that may be null has its own if. For samples from
+ * the same image that is a branch each, and one can't start before the last one
+ * is done.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_join_null_guards(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_divergence_analysis(shader);
+
+   nir_foreach_function_impl (impl, shader) {
+      nir_builder b = nir_builder_create(impl);
+      progress |= nir_progress(join_guards_in_list(&b, &impl->body),
+                               impl,
+                               nir_metadata_none);
+   }
+
+   return progress;
+}

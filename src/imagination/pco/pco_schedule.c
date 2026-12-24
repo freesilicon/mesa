@@ -934,10 +934,48 @@ static bool schedule_volcanic_compute_fop_waves(pco_shader *shader)
    return progress;
 }
 
+/* Memory operations whose latency can hide the predicate scoreboard
+ * between two comparison groups.
+ */
+static bool volcanic_select_memop(enum pco_op op)
+{
+   switch (op) {
+   case PCO_OP_SMP:
+   case PCO_OP_SMP_DYNIDX:
+   case PCO_OP_SMP_WRT:
+   case PCO_OP_SMP_WRT_DYNIDX:
+   case PCO_OP_LD:
+   case PCO_OP_LD_BOUNDED:
+   case PCO_OP_LD_BLOCK:
+   case PCO_OP_LD_BUFFER:
+   case PCO_OP_LD_LOCAL:
+   case PCO_OP_LD_REGBL:
+   case PCO_OP_ST:
+   case PCO_OP_ST32:
+   case PCO_OP_ST32_BUFFER:
+   case PCO_OP_ST_LOCAL:
+   case PCO_OP_ST_TILED:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* Scalarized vector selects often share a comparison. Keep it in P0 when
  * every use is in the immediately following run: an intervening instruction
  * (including a bounded load) could implicitly overwrite the predicate.
+ *
+ * P0 is the only predicate, so groups in one function serialize on it:
+ * a comparison cannot issue until the previous group's selects have read
+ * P0. With few groups, or with memory operations whose latency covers the
+ * wait, that costs less than the packets saved. In a purely arithmetic
+ * shader with many groups it dominates instead, and takes longer than the
+ * register selects it replaces despite fewer packets. Skip the conversion
+ * there: no selects at all when groups outnumber memory operations
+ * by more than two to one.
  */
+#define VOLCANIC_MAX_P0_GROUPS 8U
+
 static bool schedule_volcanic_selects(pco_func *func)
 {
    unsigned *uses = calloc(func->next_ssa, sizeof(*uses));
@@ -947,6 +985,38 @@ static bool schedule_volcanic_selects(pco_func *func)
    pco_foreach_instr_in_func (instr, func) {
       pco_foreach_instr_src_ssa (src, instr)
          uses[src->val]++;
+   }
+
+   unsigned groups = 0, memops = 0;
+   pco_foreach_instr_in_func (instr, func) {
+      if (volcanic_select_memop(instr->op))
+         memops++;
+   }
+   pco_foreach_instr_in_func (cmp, func) {
+      if (cmp->op != PCO_OP_BCMP || !pco_ref_is_ssa(cmp->dest[0]) ||
+          !pco_ref_is_scalar(cmp->dest[0]) || !pco_instr_has_default_exec(cmp) ||
+          pco_instr_get_rpt(cmp) != 1 || pco_instr_get_end(cmp) ||
+          pco_instr_get_atom(cmp))
+         continue;
+
+      unsigned count = 0;
+      pco_instr *end = pco_next_instr(cmp);
+      while (end && end->parent_block == cmp->parent_block &&
+             end->op == PCO_OP_BCSEL && pco_instr_has_default_exec(end) &&
+             pco_instr_get_rpt(end) == 1 && !pco_instr_get_atom(end) &&
+             !pco_instr_get_end(end) &&
+             pco_refs_are_equal(end->src[0], cmp->dest[0], true) &&
+             !pco_ref_has_mods_set(end->src[1]) &&
+             !pco_ref_has_mods_set(end->src[2])) {
+         count++;
+         end = pco_next_instr(end);
+      }
+      if (count && count == uses[cmp->dest[0].val])
+         groups++;
+   }
+   if (groups > VOLCANIC_MAX_P0_GROUPS && groups > 2U * memops) {
+      free(uses);
+      return false;
    }
 
    bool progress = false;
