@@ -668,11 +668,19 @@ pvr_volcanic_barrier_src_includes_frag(VkPipelineStageFlags2 src_stages)
        src_stages == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
       return false;
 
+   /* GPU image clears, blits, resolves, and 3D FBCDC copies execute as 3D
+    * fragment passes, so transfer source stages must also order subsequent
+    * geometry and pre-pass stages after fragment completion.
+    */
    const VkPipelineStageFlags2 expanded = vk_expand_src_stage_flags2(src_stages);
    return (expanded & (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)) != 0ULL;
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                       VK_PIPELINE_STAGE_2_COPY_BIT |
+                       VK_PIPELINE_STAGE_2_BLIT_BIT |
+                       VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+                       VK_PIPELINE_STAGE_2_CLEAR_BIT)) != 0ULL;
 }
 
 /* Jobs of the same lane always run in order. Application dispatches and
