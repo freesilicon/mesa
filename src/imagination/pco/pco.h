@@ -121,6 +121,10 @@ void pco_link_nir(pco_ctx *ctx,
                   pco_data *producer_data,
                   pco_data *consumer_data);
 void pco_rev_link_nir(pco_ctx *ctx, nir_shader *producer, nir_shader *consumer);
+bool pco_nir_find_missing_binding(nir_shader *nir,
+                                  const pco_data *data,
+                                  unsigned *desc_set,
+                                  unsigned *binding);
 void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
 bool pco_lower_vertex_inputs(nir_shader *nir, pco_data *data);
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
