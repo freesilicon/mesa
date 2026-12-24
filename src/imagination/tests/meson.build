@@ -580,6 +580,38 @@ if with_imagination_vk and with_tools.contains('drm-shim')
     suite : ['imagination', 'drm-shim'],
   )
 
+  pvr_volcanic_compute_overlap_test = executable(
+    'pvr_volcanic_compute_overlap_test',
+    [files('pvr_volcanic_compute_overlap_test.c'), pvr_volcanic_cdm_coalesce_spv],
+    include_directories : [
+      include_directories('../vulkan'), pvr_includes,
+      inc_compiler,
+      inc_imagination,
+      inc_include,
+      inc_src,
+    ],
+    dependencies : [
+      dep_csbgen, dep_libdrm, idep_nir, idep_vulkan_wsi_headers,
+      dep_dl, dep_valgrind, idep_mesautilformat,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+    ],
+    c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
+  )
+
+  test(
+    'pvr_volcanic_compute_overlap',
+    pvr_volcanic_compute_overlap_test,
+    depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+    env : {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+    },
+    suite : ['imagination', 'drm-shim'],
+  )
+
   pvr_volcanic_memory_limit_spv = []
   foreach name, defines : {
     'pvr_volcanic_memory_limit_spv' : [],

@@ -550,6 +550,11 @@ struct pvr_volcanic_render_pass {
    bool has_load_load_op;
    bool geom_wait_frag;
    bool external_geom_wait_frag;
+   /* PVR_VOLCANIC_LANE_* that external dependencies make wait, before and
+    * after the render pass.
+    */
+   uint8_t lanes_before;
+   uint8_t lanes_after;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_render_pass,
@@ -652,6 +657,43 @@ pvr_volcanic_barrier_src_includes_frag(VkPipelineStageFlags2 src_stages)
                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)) != 0ULL;
+}
+
+/* Jobs of the same lane always run in order. Application dispatches and
+ * graphics only wait for each other if a dependency asks for it.
+ */
+#define PVR_VOLCANIC_LANE_GFX BITFIELD_BIT(0)
+#define PVR_VOLCANIC_LANE_COMPUTE BITFIELD_BIT(1)
+#define PVR_VOLCANIC_LANE_ALL BITFIELD_MASK(2)
+
+/* Lanes with work in these stages, or all if that isn't certain. Indirect
+ * dispatches read their arguments in DRAW_INDIRECT, too.
+ */
+static inline uint8_t
+pvr_volcanic_stage_lanes(VkPipelineStageFlags2 stages)
+{
+   const VkPipelineStageFlags2 gfx =
+      PVR_VOLCANIC_ALL_GRAPHICS_STAGES &
+      ~(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+        VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+
+   if (stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+      return PVR_VOLCANIC_LANE_COMPUTE;
+   if (stages && !(stages & ~gfx))
+      return PVR_VOLCANIC_LANE_GFX;
+   return PVR_VOLCANIC_LANE_ALL;
+}
+
+/* Lanes that have to wait for the other one because of a dependency. */
+static inline uint8_t
+pvr_volcanic_dependency_lanes(VkPipelineStageFlags2 src_stages,
+                              VkPipelineStageFlags2 dst_stages)
+{
+   const uint8_t src = pvr_volcanic_stage_lanes(src_stages);
+   const uint8_t dst = pvr_volcanic_stage_lanes(dst_stages);
+
+   return src == PVR_VOLCANIC_LANE_ALL ? dst : dst & ~src;
 }
 
 static inline enum pvr_volcanic_cdm_bisect_mode
@@ -1063,6 +1105,12 @@ struct pvr_volcanic_sub_cmd {
    uint32_t draw_count;
    uint32_t num_shared_regs;
    bool uses_barrier;
+   /* Number of dispatches before the API barrier that set uses_barrier, or 0
+    * if something else did.
+    */
+   uint32_t barrier_dispatch_count;
+   /* PVR_VOLCANIC_LANE_* that wait for all work before this sub-command. */
+   uint8_t wait_lanes;
    bool copy_to_copy_barrier;
    /* A barrier made shader writes visible to copies. Only a dispatch that
     * uses nothing but buffers may still join the job.
@@ -1658,6 +1706,8 @@ struct pvr_volcanic_cmd_buffer {
    bool dyn_stencil_store;
    bool geom_wait_frag_pending;
    bool geom_hazard_check_pending;
+   /* wait_lanes for the next sub-command or dispatch. */
+   uint8_t wait_lanes_pending;
    uint32_t subpass_idx;
    VkRect2D render_area;
    struct pvr_volcanic_attachment_state *attachments;

@@ -1377,6 +1377,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    cmd_buffer->dyn_stencil_store = false;
    cmd_buffer->geom_wait_frag_pending = false;
    cmd_buffer->geom_hazard_check_pending = false;
+   cmd_buffer->wait_lanes_pending = 0U;
    memset(cmd_buffer->compute_desc_sets,
           0,
           sizeof(cmd_buffer->compute_desc_sets));
@@ -2415,6 +2416,8 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
    sub_cmd->post_timestamp_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->tess_resets = UTIL_DYNARRAY_INIT;
    sub_cmd->written_imported_bos = UTIL_DYNARRAY_INIT;
+   sub_cmd->wait_lanes = cmd_buffer->wait_lanes_pending;
+   cmd_buffer->wait_lanes_pending = 0U;
    if (type != PVR_SUB_CMD_TYPE_GRAPHICS &&
        cmd_buffer->geom_hazard_check_pending) {
       cmd_buffer->geom_wait_frag_pending = true;
@@ -3589,6 +3592,30 @@ static bool defer_copy_release(const struct pvr_device *device,
    return true;
 }
 
+static uint8_t dependency_info_lanes(const VkDependencyInfo *info)
+{
+   if (!info || (!info->memoryBarrierCount && !info->bufferMemoryBarrierCount &&
+                 !info->imageMemoryBarrierCount))
+      return PVR_VOLCANIC_LANE_ALL;
+
+   uint8_t lanes = 0U;
+   for (uint32_t i = 0U; i < info->memoryBarrierCount; i++) {
+      lanes |= pvr_volcanic_dependency_lanes(info->pMemoryBarriers[i].srcStageMask,
+                                             info->pMemoryBarriers[i].dstStageMask);
+   }
+   for (uint32_t i = 0U; i < info->bufferMemoryBarrierCount; i++) {
+      lanes |= pvr_volcanic_dependency_lanes(
+         info->pBufferMemoryBarriers[i].srcStageMask,
+         info->pBufferMemoryBarriers[i].dstStageMask);
+   }
+   for (uint32_t i = 0U; i < info->imageMemoryBarrierCount; i++) {
+      lanes |= pvr_volcanic_dependency_lanes(
+         info->pImageMemoryBarriers[i].srcStageMask,
+         info->pImageMemoryBarriers[i].dstStageMask);
+   }
+   return lanes;
+}
+
 void PVR_PER_ARCH(CmdPipelineBarrier2)(
    VkCommandBuffer commandBuffer,
    const VkDependencyInfo *pDependencyInfo)
@@ -3597,6 +3624,14 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    const struct pvr_device *device = cmd_buffer->device;
    const enum pvr_volcanic_cdm_fence_mode mode = device->volcanic.cdm_fence_mode;
    struct pvr_volcanic_sub_cmd *sub_cmd = cmd_buffer->current_sub_cmd;
+
+   /* An open compute job only gets the dependency if it gets more dispatches.
+    * More draws can follow in an open render either way.
+    */
+   const uint8_t wait_lanes = dependency_info_lanes(pDependencyInfo);
+   cmd_buffer->wait_lanes_pending |= wait_lanes;
+   if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+      sub_cmd->wait_lanes |= wait_lanes;
 
    if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE && pDependencyInfo) {
       /* Remember the dependency until the next copy into an image, even
@@ -3704,6 +3739,8 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
       const bool had_gfx_work =
          sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
          graphics_has_draws_or_clears(sub_cmd);
+      if (!sub_cmd->uses_barrier)
+         sub_cmd->barrier_dispatch_count = sub_cmd->dispatch_count;
       for (struct pvr_volcanic_sub_cmd *sub = sub_cmd; sub; sub = sub->next_view)
          sub->uses_barrier = true;
       if (cmd_buffer->in_dynamic_rendering && had_gfx_work) {
@@ -5060,6 +5097,10 @@ static void pvr_volcanic_emit_dispatch(
       }
       sub_cmd->dispatch_count++;
       sub_cmd->has_compute_dispatch = true;
+      /* Later graphics may still have to wait for this very job. */
+      sub_cmd->wait_lanes |=
+         cmd_buffer->wait_lanes_pending & PVR_VOLCANIC_LANE_COMPUTE;
+      cmd_buffer->wait_lanes_pending &= ~PVR_VOLCANIC_LANE_COMPUTE;
       sub_cmd->uses_texels |= compute_uses_texels(
          pipeline, use_gfx_sets ? cmd_buffer->draw.gfx_desc_sets
                                 : cmd_buffer->compute_desc_sets);
@@ -13901,6 +13942,7 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    cmd->draw.framebuffer = fb;
    cmd->in_render_pass = true;
    cmd->subpass_idx = 0;
+   cmd->wait_lanes_pending |= pass->lanes_before;
    cmd->render_area = pRenderPassBegin->renderArea;
    if (pass->attachment_count) {
       cmd->attachments = vk_zalloc(&cmd->vk.pool->alloc,
@@ -14007,6 +14049,8 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
    end_render_with_resolves(cmd_buffer);
    if (cmd_buffer->render_pass && cmd_buffer->render_pass->external_geom_wait_frag)
       cmd_buffer->geom_wait_frag_pending = true;
+   if (cmd_buffer->render_pass)
+      cmd_buffer->wait_lanes_pending |= cmd_buffer->render_pass->lanes_after;
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->attachments);
    cmd_buffer->attachments = NULL;
    cmd_buffer->render_sub_cmd = NULL;
