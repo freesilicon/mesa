@@ -206,6 +206,65 @@ TEST_F(nir_opt_algebraic_test, commutative_match_does_not_leak_fp_math_ctrl)
    EXPECT_EQ(optimized->fp_math_ctrl & nir_fp_exact, 0);
 }
 
+TEST_F(nir_opt_algebraic_test, nan_guarded_max_zero)
+{
+   options.has_fused_comp_and_csel = true;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   const uint32_t inputs[] = {
+      0x00000000, 0x80000000, /* signed zeros */
+      0x00000001, 0x80000001, /* subnormals */
+      0x3f800000, 0xbf800000, /* finite */
+      0x7f800000, 0xff800000, /* infinities */
+      0x7fc00001, 0xffc00001, /* NaNs */
+   };
+   nir_intrinsic_instr *stores[ARRAY_SIZE(inputs)];
+   for (unsigned i = 0; i < ARRAY_SIZE(inputs); i++) {
+      nir_def *x = nir_imm_int(b, inputs[i]);
+      nir_def *zero = nir_imm_float(b, 0.0f);
+      nir_def *max = nir_fmax(b, zero, x);
+      nir_def_as_alu(max)->fp_math_ctrl &= ~nir_fp_preserve_nan;
+      nir_def *result = nir_bcsel(b, nir_fneu(b, x, x), zero, max);
+      stores[i] = nir_build_store_deref(b, &nir_build_deref_var(b, res_var)->def,
+                                        result, 1);
+   }
+
+   ASSERT_TRUE(nir_opt_algebraic_late(b->shader));
+   nir_opt_constant_folding(b->shader);
+   for (unsigned i = 0; i < ARRAY_SIZE(inputs); i++) {
+      ASSERT_TRUE(nir_src_is_const(stores[i]->src[1]));
+      EXPECT_EQ(nir_src_as_uint(stores[i]->src[1]),
+                inputs[i] <= 0x7f800000 ? inputs[i] : 0u);
+   }
+}
+
+TEST_F(nir_opt_algebraic_test, nan_guarded_max_zero_guards)
+{
+   nir_def *x = nir_load_var(b, res_var);
+   nir_def *isnan = nir_fneu(b, x, x);
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *neg_zero = nir_imm_float(b, -0.0f);
+   nir_def *max = nir_fmax(b, x, zero);
+   nir_store_var(b, res_var, nir_bcsel(b, isnan, zero, max), 1);
+   EXPECT_FALSE(nir_opt_algebraic_late(b->shader));
+
+   options.has_fused_comp_and_csel = true;
+   nir_store_var(b, res_var, max, 1); /* The max is now shared. */
+   nir_store_var(b, res_var,
+                 nir_bcsel(b, isnan, neg_zero, nir_fmax(b, x, zero)), 1);
+   nir_store_var(b, res_var,
+                 nir_bcsel(b, isnan, zero, nir_fmax(b, x, neg_zero)), 1);
+   EXPECT_FALSE(nir_opt_algebraic_late(b->shader));
+
+   nir_def *result = nir_bcsel(b, isnan, zero, nir_fmax(b, x, zero));
+   nir_intrinsic_instr *store = nir_build_store_deref(
+      b, &nir_build_deref_var(b, res_var)->def, result, 1);
+   ASSERT_TRUE(nir_opt_algebraic_late(b->shader));
+   const nir_alu_instr *alu = nir_src_as_alu(store->src[1]);
+   ASSERT_NE(alu, nullptr);
+   ASSERT_EQ(alu->op, nir_op_fcsel_gt);
+   EXPECT_TRUE(nir_alu_instr_is_nan_preserve(alu));
+}
+
 TEST_F(nir_opt_mqsad_test, mqsad)
 {
    options.lower_bitfield_extract = true;
