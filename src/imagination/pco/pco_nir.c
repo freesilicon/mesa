@@ -7137,6 +7137,83 @@ static bool hoist_volcanic_shared_base(nir_shader *nir, bool multislot_slot_cs,
    return progress;
 }
 
+/* Check that a value is still needed after an instruction in the same block. */
+static bool volcanic_is_live_after(nir_def *def, nir_instr *instr)
+{
+   if (u_sparse_bitset_test(&instr->block->live_out, def->index))
+      return true;
+
+   nir_foreach_use_including_if (src, def) {
+      if (!nir_src_is_if(src) && nir_src_use_instr(src)->block == instr->block &&
+          nir_src_use_instr(src)->index > instr->index)
+         return true;
+   }
+   return false;
+}
+
+/* Check that moving an instruction down to its user extends the lifetime of at
+ * most one value.
+ */
+static bool volcanic_can_sink_to_user(nir_alu_instr *alu, nir_instr *user)
+{
+   unsigned extended = 0;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+      nir_def *src = alu->src[i].src.ssa;
+      extended += !nir_def_is_const(src) && !volcanic_is_live_after(src, user);
+   }
+   return extended <= 1;
+}
+
+/* Place each single-use expression right before its user, so only one partial
+ * sum is live at a time. nir_opt_move leaves these alone since they read more
+ * than one value.
+ */
+static bool sink_volcanic_expressions_impl(nir_function_impl *impl)
+{
+   bool progress = false;
+
+   nir_metadata_require(impl, nir_metadata_live_defs | nir_metadata_instr_index);
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_reverse_safe (instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->def.bit_size != 32 || !list_is_singular(&alu->def.uses))
+            continue;
+
+         nir_src *use = list_first_entry(&alu->def.uses, nir_src, use_link);
+         if (nir_src_is_if(use))
+            continue;
+
+         nir_instr *user = nir_src_use_instr(use);
+         if (user->block != block || user->type != nir_instr_type_alu)
+            continue;
+
+         /* Partial sums share most of their inputs with later sums. */
+         const bool is_float =
+            nir_alu_type_get_base_type(nir_op_infos[alu->op].output_type) == nir_type_float;
+         if ((is_float || volcanic_can_sink_to_user(alu, user)) &&
+             nir_instr_move(nir_before_instr(user), instr)) {
+            /* Keep the indices ordered for the remaining checks. */
+            instr->index = user->index;
+            progress = true;
+         }
+      }
+   }
+
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+static bool sink_volcanic_expressions(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir)
+      progress |= sink_volcanic_expressions_impl(impl);
+   return progress;
+}
+
 /**
  * \brief Runs post-processing passes on a NIR shader.
  *
@@ -7506,6 +7583,11 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(scheduled, nir, pco_nir_reduce_loop_pressure, data);
       if (scheduled)
          NIR_PASS(_, nir, nir_opt_dce);
+   }
+
+   if (schedule_buffers && data->volcanic.sink_expressions) {
+      NIR_PASS(_, nir, sink_volcanic_expressions);
+      NIR_PASS(_, nir, nir_opt_move, move_options);
    }
 
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
