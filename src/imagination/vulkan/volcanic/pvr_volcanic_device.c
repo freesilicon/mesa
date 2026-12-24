@@ -1379,7 +1379,7 @@ err_free_list_destroy:
    simple_mtx_destroy(&device->rs_mtx);
 err_finish_null_pages:
    pvr_volcanic_fbcdc_table_finish(device, unquiesced);
-   pvr_volcanic_border_color_table_finish(device);
+   pvr_volcanic_border_color_table_finish(device, unquiesced);
    pvr_volcanic_finish_null_pages(device, unquiesced);
 err_dec_device_count:
    p_atomic_dec(&instance->active_device_count);
@@ -1490,7 +1490,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
 
    pvr_volcanic_finish_gpu_xfer(device, unquiesced);
    pvr_volcanic_fbcdc_table_finish(device, unquiesced);
-   pvr_volcanic_border_color_table_finish(device);
+   pvr_volcanic_border_color_table_finish(device, unquiesced);
    pvr_volcanic_finish_null_pages(device, unquiesced);
    pvr_volcanic_drain_deferred_bos(device, unquiesced);
    pvr_volcanic_finish_suballocators(device, unquiesced);

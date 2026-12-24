@@ -257,6 +257,9 @@ struct pvr_winsys_render_ctx_create_info {
 
 struct pvr_winsys_render_ctx {
    struct pvr_winsys *ws;
+   /* Makes the sync signal once all fragment jobs submitted so far are done.
+    * NULL if not supported. Can be called while another thread submits.
+    */
    VkResult (*export_timeline_frag)(const struct pvr_winsys_render_ctx *ctx,
                                     struct vk_sync *signal_sync_frag);
 };

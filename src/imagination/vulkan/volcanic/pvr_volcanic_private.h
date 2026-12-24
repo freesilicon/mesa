@@ -2102,7 +2102,8 @@ unsigned pvr_volcanic_border_bank(VkFormat format);
 uint32_t pvr_volcanic_border_index(const struct pvr_sampler *sampler,
                                    unsigned bank);
 VkResult pvr_volcanic_border_color_table_init(struct pvr_device *device);
-void pvr_volcanic_border_color_table_finish(struct pvr_device *device);
+void pvr_volcanic_border_color_table_finish(struct pvr_device *device,
+                                            bool unquiesced);
 VkResult pvr_volcanic_border_color_table_get_or_create_entry(
    struct pvr_device *device,
    const struct pvr_sampler *sampler,

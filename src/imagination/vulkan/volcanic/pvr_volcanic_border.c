@@ -436,13 +436,17 @@ VkResult pvr_volcanic_border_color_table_init(struct pvr_device *device)
    return VK_SUCCESS;
 }
 
-void pvr_volcanic_border_color_table_finish(struct pvr_device *device)
+void pvr_volcanic_border_color_table_finish(struct pvr_device *device,
+                                            bool unquiesced)
 {
    struct pvr_volcanic_border_color_table *table = device->volcanic_border_table;
    if (!table)
       return;
 
-   pvr_bo_free(device, table->table);
+   if (unquiesced)
+      pvr_bo_free_unquiesced_host(device, table->table);
+   else
+      pvr_bo_free(device, table->table);
    simple_mtx_destroy(&table->mtx);
    vk_free(&device->vk.alloc, table);
    device->volcanic_border_table = NULL;
