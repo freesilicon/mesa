@@ -30,6 +30,7 @@
 #include "pvr_volcanic_cdm_coalesce_group_barrier_spv.h"
 #include "pvr_volcanic_cdm_coalesce_spv.h"
 #include "pvr_device.h"
+#include "pvr_image.h"
 #include "pvr_physical_device.h"
 #include "pvr_queue.h"
 #include "pvr_winsys.h"
@@ -46,8 +47,12 @@
    X(CmdBeginRendering)                                                       \
    X(CmdBindDescriptorSets)                                                   \
    X(CmdBindPipeline)                                                         \
+   X(CmdBlitImage)                                                            \
    X(CmdClearColorImage)                                                      \
+   X(CmdClearDepthStencilImage)                                               \
    X(CmdCopyBuffer)                                                           \
+   X(CmdCopyBufferToImage)                                                    \
+   X(CmdCopyImage)                                                            \
    X(CmdDispatch)                                                             \
    X(CmdDispatchIndirect)                                                     \
    X(CmdEndRenderPass)                                                        \
@@ -55,6 +60,7 @@
    X(CmdPipelineBarrier2)                                                     \
    X(CmdPushConstants)                                                        \
    X(CmdResetEvent)                                                           \
+   X(CmdResolveImage)                                                         \
    X(CmdSetEvent)                                                             \
    X(CmdWaitEvents)                                                           \
    X(CmdWriteTimestamp)                                                       \
@@ -110,6 +116,7 @@ static VkCommandBuffer cmd;
 static VkBuffer buffer;
 static VkImage image;
 static VkImageView image_view;
+static VkImage xfer_src, xfer_dst, xfer_depth, xfer_msaa;
 static VkEvent event;
 static VkQueryPool query_pool;
 static VkSemaphore semaphore;
@@ -355,12 +362,15 @@ static void record(char job)
 /* Shorter names for the tables. */
 #define ALL VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
 #define ALL_GFX VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+#define BLIT VK_PIPELINE_STAGE_2_BLIT_BIT
+#define CLEAR VK_PIPELINE_STAGE_2_CLEAR_BIT
 #define COMPUTE VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
 #define COPY VK_PIPELINE_STAGE_2_COPY_BIT
 #define FRAG VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
 #define HOST VK_PIPELINE_STAGE_2_HOST_BIT
 #define INDIRECT VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
 #define OUTPUT VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+#define RESOLVE VK_PIPELINE_STAGE_2_RESOLVE_BIT
 #define TRANSFER VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
 #define VERTEX VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
 #define VERTEX_INPUT VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT
@@ -1347,6 +1357,214 @@ static void test_merge_failure(void)
    }
 }
 
+enum xfer_3d_kind {
+   XFER_3D_CLEAR_COLOR,
+   XFER_3D_CLEAR_DS,
+   XFER_3D_BLIT,
+   XFER_3D_RESOLVE,
+   XFER_3D_COPY_IMAGE,
+   XFER_3D_COPY_B2I,
+   NUM_XFER_3D_KINDS,
+};
+
+static void record_3d_transfer(enum xfer_3d_kind kind)
+{
+   switch (kind) {
+   case XFER_3D_CLEAR_COLOR:
+      vk.CmdClearColorImage(cmd, xfer_dst, VK_IMAGE_LAYOUT_GENERAL,
+                            &(VkClearColorValue){ .float32 = { 0.25f, 0.5f, 0.75f, 1.0f } },
+                            1, &(VkImageSubresourceRange){
+                               VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+      break;
+   case XFER_3D_CLEAR_DS:
+      vk.CmdClearDepthStencilImage(cmd, xfer_depth, VK_IMAGE_LAYOUT_GENERAL,
+                                   &(VkClearDepthStencilValue){ 0.5f, 0 },
+                                   1, &(VkImageSubresourceRange){
+                                      VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 });
+      break;
+   case XFER_3D_BLIT:
+      vk.CmdBlitImage(cmd, xfer_src, VK_IMAGE_LAYOUT_GENERAL,
+                      xfer_dst, VK_IMAGE_LAYOUT_GENERAL, 1,
+                      &(VkImageBlit){
+                         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                         .srcOffsets = { { 0, 0, 0 }, { 64, 64, 1 } },
+                         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                         .dstOffsets = { { 0, 0, 0 }, { 64, 64, 1 } },
+                      }, VK_FILTER_NEAREST);
+      break;
+   case XFER_3D_RESOLVE:
+      vk.CmdResolveImage(cmd, xfer_msaa, VK_IMAGE_LAYOUT_GENERAL,
+                         xfer_dst, VK_IMAGE_LAYOUT_GENERAL, 1,
+                         &(VkImageResolve){
+                            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                            .extent = { 64, 64, 1 },
+                         });
+      break;
+   case XFER_3D_COPY_IMAGE: {
+      struct pvr_image *src_pvr = pvr_image_from_handle(xfer_src);
+      struct pvr_image *dst_pvr = pvr_image_from_handle(xfer_dst);
+      const struct pvr_volcanic_fbcdc_image saved_src = src_pvr->fbcdc;
+      const struct pvr_volcanic_fbcdc_image saved_dst = dst_pvr->fbcdc;
+      src_pvr->fbcdc.bound = true;
+      src_pvr->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+      src_pvr->fbcdc.encoded_addr = PVR_DEV_ADDR(UINT64_C(0x800010000000));
+      dst_pvr->fbcdc.bound = true;
+      dst_pvr->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+      dst_pvr->fbcdc.encoded_addr = PVR_DEV_ADDR(UINT64_C(0x800020000000));
+      vk.CmdCopyImage(cmd, xfer_src, VK_IMAGE_LAYOUT_GENERAL,
+                      xfer_dst, VK_IMAGE_LAYOUT_GENERAL, 1,
+                      &(VkImageCopy){
+                         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                         .extent = { 64, 64, 1 },
+                      });
+      src_pvr->fbcdc = saved_src;
+      dst_pvr->fbcdc = saved_dst;
+      break;
+   }
+   case XFER_3D_COPY_B2I: {
+      struct pvr_image *dst_pvr = pvr_image_from_handle(xfer_dst);
+      const struct pvr_volcanic_fbcdc_image saved_dst = dst_pvr->fbcdc;
+      dst_pvr->fbcdc.bound = true;
+      dst_pvr->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+      dst_pvr->fbcdc.encoded_addr = PVR_DEV_ADDR(UINT64_C(0x800020000000));
+      vk.CmdCopyBufferToImage(cmd, buffer, xfer_dst, VK_IMAGE_LAYOUT_GENERAL, 1,
+                              &(VkBufferImageCopy){
+                                 .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                 .imageExtent = { 32, 32, 1 },
+                              });
+      dst_pvr->fbcdc = saved_dst;
+      break;
+   }
+   default:
+      assert(!"unreachable");
+   }
+}
+
+/* 3D-executed transfers (clears, blits, resolves, FBCDC copies) run on the
+ * fragment pipeline. Barriers from transfer stages to pre-rasterization or
+ * indirect stages must order subsequent geometry and pre-passes after the
+ * transfer's fragment pass, whether or not app compute is in flight.
+ */
+static void test_transfer_to_geom(void)
+{
+   static const struct {
+      enum xfer_3d_kind op;
+      VkPipelineStageFlags2 exact_src;
+   } ops[NUM_XFER_3D_KINDS] = {
+      { XFER_3D_CLEAR_COLOR, CLEAR },
+      { XFER_3D_CLEAR_DS, CLEAR },
+      { XFER_3D_BLIT, BLIT },
+      { XFER_3D_RESOLVE, RESOLVE },
+      { XFER_3D_COPY_IMAGE, COPY },
+      { XFER_3D_COPY_B2I, COPY },
+   };
+
+   for (unsigned oi = 0; oi < ARRAY_SIZE(ops); oi++) {
+      const VkPipelineStageFlags2 srcs[2] = { TRANSFER, ops[oi].exact_src };
+      const VkPipelineStageFlags2 dsts[2] = { VERTEX, INDIRECT };
+
+      for (unsigned open = 0; open < 2; open++) {
+         for (unsigned si = 0; si < ARRAY_SIZE(srcs); si++) {
+            for (unsigned di = 0; di < ARRAY_SIZE(dsts); di++) {
+               for (unsigned kind = 0; kind < NUM_BARRIER_KINDS; kind++) {
+                  for (unsigned split = 0; split < NUM_SPLITS; split++) {
+                     const bool before = split == SPLIT_BEFORE ||
+                                         split == SPLIT_SUBMIT_BEFORE;
+                     const bool after = split == SPLIT_AFTER ||
+                                        split == SPLIT_SUBMIT_AFTER;
+                     reset_jobs();
+                     if (open) {
+                        begin(0);
+                        record_prologue();
+                        end();
+                        submit(0, 1);
+                     }
+                     begin(1);
+                     record_3d_transfer(ops[oi].op);
+                     if (before) {
+                        end();
+                        begin(2);
+                     }
+                     barrier(kind, srcs[si], dsts[di]);
+                     if (after) {
+                        end();
+                        begin(2);
+                     }
+                     render();
+                     end();
+                     if (split == SPLIT_SUBMIT_BEFORE ||
+                         split == SPLIT_SUBMIT_AFTER) {
+                        submit(1, 1);
+                        submit(2, 1);
+                     } else {
+                        submit(1, split == SPLIT_NONE ? 1 : 2);
+                     }
+
+                     const unsigned xfer = open ? 2 : 0;
+                     const unsigned draw = xfer + 1;
+                     assert(num_jobs == draw + 1);
+                     assert(!jobs[xfer].compute && !jobs[draw].compute);
+                     assert(waits_for(draw, xfer));
+                  }
+               }
+            }
+         }
+
+         /* Pre-pass + consumer render after a 3D transfer + TRANSFER -> VERTEX. */
+         reset_jobs();
+         if (open) {
+            begin(0);
+            record_prologue();
+            end();
+            submit(0, 1);
+         }
+         begin(1);
+         record_3d_transfer(ops[oi].op);
+         barrier(IMAGE_BARRIER, TRANSFER, VERTEX);
+         dispatch();
+         render();
+         end();
+         struct list_head *subs =
+            &pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds;
+         struct pvr_volcanic_sub_cmd *consumer =
+            list_last_entry(subs, struct pvr_volcanic_sub_cmd, link);
+         struct pvr_volcanic_sub_cmd *pre =
+            list_entry(consumer->link.prev, struct pvr_volcanic_sub_cmd, link);
+         assert(consumer->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+                pre->type == PVR_SUB_CMD_TYPE_COMPUTE);
+         pre->is_gs_pre_compute = true;
+         pre->geom_wait_frag = consumer->geom_wait_frag;
+         consumer->wait_lanes |= pre->wait_lanes;
+         pre->wait_lanes = 0;
+         submit(1, 1);
+
+         const unsigned xfer = open ? 2 : 0;
+         const unsigned pre_job = xfer + 1;
+         const unsigned draw = xfer + 2;
+         assert(num_jobs == draw + 1);
+         assert(!jobs[xfer].compute && jobs[pre_job].compute &&
+                !jobs[draw].compute);
+         assert(waits_for(pre_job, xfer) && waits_for(draw, xfer) &&
+                waits_for(draw, pre_job));
+      }
+
+      /* TRANSFER -> FRAG keeps render-to-render geometry pipelining intact. */
+      reset_jobs();
+      begin(0);
+      record_3d_transfer(ops[oi].op);
+      barrier(IMAGE_BARRIER, TRANSFER, FRAG);
+      render();
+      end();
+      submit(0, 1);
+      assert(num_jobs == 2 && !jobs[0].compute && !jobs[1].compute);
+      assert(render_follows(1, 0) && !waits_for(1, 0));
+   }
+   printf("3D transfer -> geom: %u ops x open={0,1}, pre-pass, and frag-only pipelining\n",
+          NUM_XFER_3D_KINDS);
+}
+
 static VkDeviceMemory allocate_memory(const VkMemoryRequirements *reqs)
 {
    VkDeviceMemory memory;
@@ -1515,6 +1733,63 @@ int main(void)
       .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
    }, NULL, &image_view) == VK_SUCCESS);
 
+   const VkImageCreateInfo xfer_color_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 64, 64, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   };
+   assert(vk.CreateImage(device, &xfer_color_ci, NULL, &xfer_src) == VK_SUCCESS);
+   vk.GetImageMemoryRequirements(device, xfer_src, &reqs);
+   VkDeviceMemory xfer_src_mem = allocate_memory(&reqs);
+   assert(vk.BindImageMemory(device, xfer_src, xfer_src_mem, 0) == VK_SUCCESS);
+
+   assert(vk.CreateImage(device, &xfer_color_ci, NULL, &xfer_dst) == VK_SUCCESS);
+   vk.GetImageMemoryRequirements(device, xfer_dst, &reqs);
+   VkDeviceMemory xfer_dst_mem = allocate_memory(&reqs);
+   assert(vk.BindImageMemory(device, xfer_dst, xfer_dst_mem, 0) == VK_SUCCESS);
+
+   assert(vk.CreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT,
+      .extent = { 64, 64, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   }, NULL, &xfer_depth) == VK_SUCCESS);
+   vk.GetImageMemoryRequirements(device, xfer_depth, &reqs);
+   VkDeviceMemory xfer_depth_mem = allocate_memory(&reqs);
+   assert(vk.BindImageMemory(device, xfer_depth, xfer_depth_mem, 0) == VK_SUCCESS);
+
+   assert(vk.CreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 64, 64, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_4_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+   }, NULL, &xfer_msaa) == VK_SUCCESS);
+   vk.GetImageMemoryRequirements(device, xfer_msaa, &reqs);
+   VkDeviceMemory xfer_msaa_mem = allocate_memory(&reqs);
+   assert(vk.BindImageMemory(device, xfer_msaa, xfer_msaa_mem, 0) == VK_SUCCESS);
+
    assert(vk.CreateEvent(device, &(VkEventCreateInfo){
       .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,
    }, NULL, &event) == VK_SUCCESS);
@@ -1620,6 +1895,7 @@ int main(void)
    test_open_job();
    test_hazards();
    test_merge_failure();
+   test_transfer_to_geom();
 
    assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
    dev->ws->ops = real_ops;
@@ -1634,6 +1910,14 @@ int main(void)
    vk.DestroyQueryPool(device, query_pool, NULL);
    vk.DestroySemaphore(device, semaphore, NULL);
    vk.DestroyEvent(device, event, NULL);
+   vk.DestroyImage(device, xfer_msaa, NULL);
+   vk.FreeMemory(device, xfer_msaa_mem, NULL);
+   vk.DestroyImage(device, xfer_depth, NULL);
+   vk.FreeMemory(device, xfer_depth_mem, NULL);
+   vk.DestroyImage(device, xfer_dst, NULL);
+   vk.FreeMemory(device, xfer_dst_mem, NULL);
+   vk.DestroyImage(device, xfer_src, NULL);
+   vk.FreeMemory(device, xfer_src_mem, NULL);
    vk.DestroyImageView(device, image_view, NULL);
    vk.DestroyImage(device, image, NULL);
    vk.FreeMemory(device, image_memory, NULL);

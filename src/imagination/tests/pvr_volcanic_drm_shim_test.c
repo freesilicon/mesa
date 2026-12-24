@@ -6581,6 +6581,33 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_wait_frag);
       p_vkDestroyRenderPass(device, dep_rp, NULL);
 
+      /* Incoming transfer -> vertex dependency must wait on 3D transfer fragments,
+       * while transfer -> fragment or attachment-only keeps geometry pipelined.
+       */
+      VkSubpassDependency xfer_edge = {
+         .srcSubpass = VK_SUBPASS_EXTERNAL,
+         .dstSubpass = 0,
+         .srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+      };
+      att_rp_ci.pDependencies = &xfer_edge;
+      assert(p_vkCreateRenderPass(device, &att_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
+      assert(pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
+      p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+      xfer_edge.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+      assert(p_vkCreateRenderPass(device, &att_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
+      assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
+      p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+      xfer_edge.dstStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+      xfer_edge.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      assert(p_vkCreateRenderPass(device, &att_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
+      assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
+      p_vkDestroyRenderPass(device, dep_rp, NULL);
+
       const struct pvr_image_view *test_iv =
          pvr_volcanic_framebuffer_from_handle(rp_begin->framebuffer)->attachments[0];
       VkImage test_img =
@@ -32073,6 +32100,78 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
       assert(wait == cases[i].wait);
    }
 
+   /* 3D-executed transfers (clear/blit/resolve/copy) follow the same narrowing:
+    * pure-transform VS keeps geometry pipelined, while VS image/buffer/indirect
+    * consumers wait on fragment completion, and frag-only dst never waits.
+    */
+   const VkPipelineStageFlags2 xfer_srcs[] = {
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_2_CLEAR_BIT,
+      VK_PIPELINE_STAGE_2_BLIT_BIT,
+      VK_PIPELINE_STAGE_2_RESOLVE_BIT,
+      VK_PIPELINE_STAGE_2_COPY_BIT,
+   };
+   const struct {
+      uint32_t kind;
+      VkPipelineStageFlags2 dst_stage;
+      VkAccessFlags2 dst_access;
+      bool wait;
+   } xfer_cases[] = {
+      { NONE, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, false },
+      { UBO, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, false },
+      { TEXTURE, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true },
+      { SSBO, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT, true },
+      { STORAGE_IMAGE, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT, true },
+      { TEXEL_BUFFER, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT, true },
+      { UBO, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, true },
+      { TEXTURE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, false },
+   };
+   for (uint32_t s = 0U; s < ARRAY_SIZE(xfer_srcs); s++) {
+      for (uint32_t i = 0U; i < ARRAY_SIZE(xfer_cases); i++) {
+         VkCommandBuffer cb = VK_NULL_HANDLE;
+         assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = pool, .commandBufferCount = 1U,
+         }, &cb) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+         const VkImageMemoryBarrier2 ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = xfer_srcs[s],
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = xfer_cases[i].dst_stage,
+            .dstAccessMask = xfer_cases[i].dst_access,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .image = img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+         };
+         p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib,
+         });
+         struct pvr_volcanic_cmd_buffer *drv = pvr_volcanic_cmd_buffer_from_handle(cb);
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             pipes[xfer_cases[i].kind]);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         assert(drv->current_sub_cmd && drv->current_sub_cmd->draw_count == 1U);
+         const bool wait = drv->current_sub_cmd->geom_wait_frag;
+         p_vkCmdEndRendering(cb);
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         if (wait != xfer_cases[i].wait)
+            fprintf(stderr, "xfer geom_wait_frag src=%u case=%u: got %d\n", s, i, wait);
+         assert(wait == xfer_cases[i].wait);
+      }
+   }
+
    p_vkDestroyCommandPool(device, pool, NULL);
    p_vkDestroyPipeline(device, comp, NULL);
    for (uint32_t i = 0U; i < KIND_COUNT; i++)
@@ -33539,23 +33638,15 @@ static void check_dynamic_render_smart_barrier_split(void)
       .memoryBarrierCount = 1U, .pMemoryBarriers = &mb,
    });
    assert(!drv->geom_wait_frag_pending);
-   /* 1d. TRANSFER -> VERTEX_SHADER buffer barrier (also no geom_wait_frag!). */
+   /* 1e. COMPUTE -> VERTEX_SHADER buffer barrier. */
    VkBufferMemoryBarrier2 bb = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-      .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
       .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
       .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
       .buffer = buf, .offset = 0U, .size = VK_WHOLE_SIZE,
    };
-   p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
-      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-      .bufferMemoryBarrierCount = 1U, .pBufferMemoryBarriers = &bb,
-   });
-   assert(!drv->geom_wait_frag_pending);
-   /* 1e. COMPUTE -> VERTEX_SHADER buffer barrier. */
-   bb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-   bb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
    p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
       .bufferMemoryBarrierCount = 1U, .pBufferMemoryBarriers = &bb,
@@ -33579,6 +33670,19 @@ static void check_dynamic_render_smart_barrier_split(void)
       .memoryBarrierCount = 1U, .pMemoryBarriers = &mb,
    });
    assert(!drv->geom_wait_frag_pending);
+   /* 1d. TRANSFER -> VERTEX_SHADER buffer barrier: does not split dynamic
+    *     rendering, but sets geom_wait_frag_pending because 3D-executed
+    *     transfers run on the fragment pipeline.
+    */
+   bb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   bb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   bb.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+   bb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+   p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1U, .pBufferMemoryBarriers = &bb,
+   });
+   assert(drv->geom_wait_frag_pending);
    /* 1a. Pure execution-only barrier (does not split dynamic rendering; still
     *     conservatively sets geom_wait_frag_pending because vkCmdPipelineBarrier
     *     strips stages when all barrier counts are 0).
