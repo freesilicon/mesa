@@ -2008,6 +2008,39 @@ int pvr_volcanic_queue_seq_poll_ready(struct pvr_device *device,
                                                  NULL);
 }
 
+/* Exports a fence for jobs up to seq, which were submitted without one. Only the
+ * caller gets to see it. The queue's state is for submitting to change, but this
+ * is also for threads that don't submit, and must not wait for one that does.
+ */
+static VkResult pvr_volcanic_queue_export_unfenced(struct pvr_device *device,
+                                                   struct pvr_queue *queue,
+                                                   uint64_t seq,
+                                                   int *fd_out)
+{
+   const struct pvr_volcanic_render_ctx *render_ctx =
+      (const struct pvr_volcanic_render_ctx *)queue->gfx_ctx;
+   struct vk_sync *sync;
+
+   if (!render_ctx || !render_ctx->ws_ctx->export_timeline_frag ||
+       p_atomic_read(&device->volcanic_unquiesced_loss) ||
+       __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_ACQUIRE) < seq)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   VkResult result = vk_sync_create(&device->vk,
+                                    &device->pdevice->ws->syncobj_type,
+                                    0U,
+                                    0ULL,
+                                    &sync);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = render_ctx->ws_ctx->export_timeline_frag(render_ctx->ws_ctx, sync);
+   if (result == VK_SUCCESS)
+      result = vk_sync_export_sync_file(&device->vk, sync, fd_out);
+   vk_sync_destroy(&device->vk, sync);
+   return result;
+}
+
 void pvr_volcanic_queue_wait_seq_timeout(struct pvr_device *device,
                                          uint32_t queue_idx,
                                          uint64_t seq,
@@ -2036,6 +2069,11 @@ void pvr_volcanic_queue_wait_seq_timeout(struct pvr_device *device,
       exp_res = vk_sync_export_sync_file(&device->vk, cover_sync, &wait_fd);
    simple_mtx_unlock(&owner->volcanic_wait_sync_mtx);
 
+   if (!cover_sync) {
+      sync_seq = seq;
+      exp_res =
+         pvr_volcanic_queue_export_unfenced(device, owner, seq, &wait_fd);
+   }
    if (exp_res != VK_SUCCESS)
       return;
    if (wait_fd < 0) {
@@ -6051,7 +6089,6 @@ static bool pvr_volcanic_bo_batch_wait(struct pvr_device *device,
       simple_mtx_unlock(&queue->volcanic_inflight_mtx);
 
       if (seq > 0ULL) {
-         /* Doesn't wait if no fence covers the batch yet. */
          const int64_t left_ms = (deadline - os_time_get_nano()) / 1000000LL;
          pvr_volcanic_queue_wait_seq_timeout(device, q, seq, MAX2(left_ms, 0LL));
          return pvr_volcanic_queue_seq_poll_ready(device, q, seq) > 0;
@@ -8080,6 +8117,15 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
    pvr_volcanic_busy_ckpt_invalidate_owner(queue, UINT64_MAX);
    pvr_volcanic_retire_busy_invalidate(queue);
 
+   /* Jobs may still run. All of the waits below end at the same time, and there
+    * is no point in waiting if the memory can't be freed anyway.
+    */
+   const uint64_t deadline =
+      device->ws->compute_teardown_unquiesced ||
+            p_atomic_read(&device->volcanic_unquiesced_loss)
+         ? 0ULL
+         : (uint64_t)PVR_VOLCANIC_JOB_WAIT_DEADLINE();
+
    /* volcanic_wait_sync also covers these. */
    if (queue->volcanic_compute_sync)
       vk_sync_destroy(&device->vk, queue->volcanic_compute_sync);
@@ -8093,7 +8139,7 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
                        queue->volcanic_geom_wait_sync,
                        0,
                        VK_SYNC_WAIT_COMPLETE,
-                       0) != VK_SUCCESS) {
+                       deadline) != VK_SUCCESS) {
          pvr_volcanic_mark_unquiesced_loss(device);
          device->ws->compute_teardown_unquiesced = true;
       }
@@ -8131,7 +8177,7 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
                        ckpt_syncs[i],
                        0,
                        VK_SYNC_WAIT_COMPLETE,
-                       0) == VK_SUCCESS) {
+                       deadline) == VK_SUCCESS) {
          pvr_volcanic_queue_advance_completed_seq(queue, ckpt_seqs[i]);
       } else {
          pvr_volcanic_mark_unquiesced_loss(device);
@@ -8144,7 +8190,7 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
                        wait_sync,
                        0,
                        VK_SYNC_WAIT_COMPLETE,
-                       0) == VK_SUCCESS) {
+                       deadline) == VK_SUCCESS) {
          pvr_volcanic_queue_advance_completed_seq(queue, wait_seq);
       } else {
          pvr_volcanic_mark_unquiesced_loss(device);
@@ -8162,6 +8208,13 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
    simple_mtx_lock(&queue->volcanic_inflight_mtx);
    const uint64_t finish_completed_seq =
       __atomic_load_n(&queue->volcanic_completed_seq, __ATOMIC_ACQUIRE);
+   /* Not every job has a batch, and there may be no fence for the last ones. */
+   if (p_atomic_read(&device->volcanic_unquiesced_loss) ||
+       finish_completed_seq <
+          __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_ACQUIRE)) {
+      pvr_volcanic_mark_unquiesced_loss(device);
+      device->ws->compute_teardown_unquiesced = true;
+   }
    list_for_each_entry (struct pvr_volcanic_deferred_bo_batch,
                         batch,
                         &queue->volcanic_inflight_bo_batches,
