@@ -7499,6 +7499,133 @@ static void test_volcanic_unpack_access(pco_ctx *ctx)
  * input of the coordinate calculation. Exercise a read in the middle of
  * an FOP run whose signal is moved to the final packet.
  */
+/* Run register allocation on samples that have most of their coordinates in
+ * common, then follow the values through the registers.
+ */
+static void test_volcanic_sample_register_sharing(pco_ctx *ctx)
+{
+   enum {
+      LAYERS, /* Only the array layer differs. */
+      EARLY, /* The layers are known before the first sample. */
+      GRADIENT, /* So does a gradient of one sample. */
+      OVERLAP, /* All coordinates are built before the first sample. */
+      PHI, /* The results are copied to vregs. */
+      PHI_READ, /* An old value is used after the next sample. */
+      PHI_SWIZZLE, /* The vregs get different components each time. */
+      CASES,
+   };
+   enum { SAMPLES = 4, COORDS = 7, LAYER = 2, INPUT = 1000, RESULT = 2000 };
+
+   for (unsigned c = 0; c < CASES; c++) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "sample_register_sharing");
+      pco_shader *shader = b.func->parent_shader;
+      shader->stage = MESA_SHADER_FRAGMENT;
+      const pco_ref drc = pco_ref_drc(PCO_DRC_0);
+
+      unsigned coords[SAMPLES][COORDS], outs[SAMPLES * 5], num_outs = 0;
+      pco_ref inputs[COORDS], vecs[SAMPLES], vregs[4], layers[SAMPLES];
+      for (unsigned i = 0; i < COORDS; i++) {
+         inputs[i] = pco_ref_new_ssa32(b.func);
+         pco_mbyp(&b, inputs[i], pco_ref_hwreg(i, PCO_REG_CLASS_SHARED));
+      }
+      for (unsigned n = 0; c == EARLY && n < SAMPLES; n++) {
+         layers[n] = pco_ref_new_ssa32(b.func);
+         pco_movi32(&b, layers[n], pco_ref_imm32(100 + n * 10 + LAYER));
+      }
+      unsigned vreg_values[4];
+      for (unsigned i = 0; c >= PHI && i < ARRAY_SIZE(vregs); i++) {
+         vregs[i] = pco_ref_new_vreg(b.func);
+         vreg_values[i] = INPUT + i;
+         pco_mbyp(&b, vregs[i], pco_ref_hwreg(i, PCO_REG_CLASS_SHARED));
+      }
+
+      for (unsigned step = 0; step < 2 * SAMPLES; step++) {
+         const unsigned n = c == OVERLAP ? step % SAMPLES : step / 2;
+         if (c == OVERLAP ? step < SAMPLES : !(step & 1)) {
+            pco_ref srcs[COORDS];
+            for (unsigned i = 0; i < COORDS; i++) {
+               const bool differs =
+                  i == LAYER || (c == GRADIENT && n == 2 && i == 4);
+               coords[n][i] = differs ? 100 + n * 10 + i : INPUT + i;
+               srcs[i] = c == EARLY && differs ? layers[n]
+                         : differs             ? pco_ref_new_ssa32(b.func)
+                                               : inputs[i];
+               if (differs && c != EARLY)
+                  pco_movi32(&b, srcs[i], pco_ref_imm32(coords[n][i]));
+            }
+            vecs[n] = pco_ref_new_ssa(b.func, 32, COORDS);
+            pco_vec(&b, vecs[n], COORDS, srcs);
+            continue;
+         }
+
+         pco_ref result = pco_ref_new_ssa(b.func, 32, 4), comps[4];
+         pco_smp(&b, result, drc, pco_ref_hwreg_vec(16, PCO_REG_CLASS_SHARED, 4),
+                 vecs[n], pco_ref_hwreg_vec(24, PCO_REG_CLASS_SHARED, 4),
+                 pco_ref_null(), pco_ref_imm8(4), .dim = PCO_DIM_2D,
+                 .fcnorm = true, .array = true, .lod_mode = PCO_LOD_MODE_GRADIENTS);
+         for (unsigned i = 0; i < 4; i++) {
+            comps[i] = pco_ref_new_ssa32(b.func);
+            pco_comp(&b, comps[i], result, pco_ref_val16(i));
+         }
+         if (c == PHI_READ) {
+            pco_mbyp(&b, pco_ref_hwreg(num_outs, PCO_REG_CLASS_PIXOUT), vregs[1]);
+            outs[num_outs++] = vreg_values[1];
+         }
+         for (unsigned i = 0; c >= PHI && i < 4; i++) {
+            const unsigned comp = c == PHI_SWIZZLE ? (i + n) % 4 : i;
+            pco_mbyp(&b, vregs[i], comps[comp]);
+            vreg_values[i] = RESULT + n * 10 + comp;
+         }
+         for (unsigned i = 0; i < 4; i++) {
+            pco_mbyp(&b, pco_ref_hwreg(num_outs, PCO_REG_CLASS_PIXOUT),
+                     c >= PHI ? vregs[i] : comps[i]);
+            outs[num_outs++] = c >= PHI ? vreg_values[i] : RESULT + n * 10 + i;
+         }
+      }
+
+      pco_ra(shader);
+
+      unsigned temps[256] = { 0 }, samples = 0, checked = 0, copies = 0;
+      pco_foreach_instr_in_func (instr, b.func) {
+         const pco_ref dest = instr->dest[0];
+         if (instr->op == PCO_OP_MOVI32) {
+            temps[dest.val] = pco_ref_get_imm(instr->src[0]);
+         } else if (instr->op == PCO_OP_SMP) {
+            for (unsigned i = 0; i < COORDS; i++)
+               test_check(temps[instr->src[2].val + i] == coords[samples][i],
+                          "sample has the right coordinates");
+            for (unsigned i = 0; i < 4; i++)
+               temps[dest.val + i] = RESULT + samples * 10 + i;
+            samples++;
+         } else {
+            test_check(instr->op == PCO_OP_MBYP && pco_instr_get_rpt(instr) == 1,
+                       "sample registers only need copies");
+            const pco_ref src = instr->src[0];
+            const unsigned value = pco_ref_is_temp(src) ? temps[src.val]
+                                                        : INPUT + src.val;
+            if (pco_ref_is_temp(dest)) {
+               temps[dest.val] = value;
+               copies += pco_ref_is_temp(src);
+            } else {
+               test_check(value == outs[checked++], "sample result is preserved");
+            }
+         }
+      }
+      test_check(samples == SAMPLES && checked == num_outs,
+                 "sample register sharing keeps all instructions");
+      fprintf(stderr, "sample_register_sharing[%u]: copies=%u temps=%u\n", c,
+              copies, shader->data.common.temps);
+      if (c == LAYERS || c == EARLY || c == PHI)
+         test_check(copies <= (c == EARLY ? SAMPLES : 0),
+                    "samples only write what differs");
+      /* All inputs and coordinates, or as many as without sharing. */
+      if (c == LAYERS || c == GRADIENT)
+         test_check(shader->data.common.temps < 2 * COORDS,
+                    "shared coordinates need no more temps");
+      ralloc_free(shader->nir);
+   }
+}
+
 static void test_volcanic_smp_coordinate_lifetime(pco_ctx *ctx)
 {
    /* The sample waits inline for its coordinates. Whatever follows it must wait
@@ -17990,6 +18117,7 @@ int main(void)
    test_volcanic_descriptor_atomics(volcanic_ctx);
    test_volcanic_atomic_wait(volcanic_ctx);
    test_volcanic_smp_coordinate_lifetime(volcanic_ctx);
+   test_volcanic_sample_register_sharing(volcanic_ctx);
    test_volcanic_cs_common_store_shmem(volcanic_ctx);
    test_volcanic_single_fence_tail(volcanic_ctx);
    test_volcanic_gfx_wait_and_f16_tail(volcanic_ctx);

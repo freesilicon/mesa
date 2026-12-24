@@ -83,6 +83,16 @@ enum pco_ra_ctx_state {
 typedef struct _pco_ra_ctx {
    enum pco_ra_ctx_state state;
    bool no_overrides;
+
+   /** Whether vecs may share registers with others and with vregs. */
+   enum {
+      PCO_RA_SHARING_OFF,
+      PCO_RA_SHARING_MEASURE, /**< Get the number of live temps without it. */
+      PCO_RA_SHARING_TRIM, /**< Drop what needs more temps than that. */
+      PCO_RA_SHARING_ON,
+   } sharing;
+   unsigned max_live;
+   BITSET_WORD *unshared; /**< Vecs which mustn't share their registers. */
    bool spill_base_emitted;
 
    unsigned allocable_temps;
@@ -1663,6 +1673,335 @@ static void set_scalar_spill_costs(pco_func *func,
    }
 }
 
+/** Where an SSA variable is defined and used. */
+struct ssa_info {
+   pco_instr *def;
+   pco_instr *last_user;
+   unsigned first_use; /**< Of the variable or its components. */
+   unsigned uses;
+   unsigned comp_uses;
+   unsigned vec_uses;
+   bool other_block; /**< Used in another block than the one defining it. */
+};
+
+static struct ssa_info *gather_ssa_info(pco_func *func, void *mem_ctx)
+{
+   struct ssa_info *infos =
+      rzalloc_array_size(mem_ctx, sizeof(*infos), func->next_ssa);
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_src_ssa (psrc, instr) {
+         struct ssa_info *info = &infos[psrc->val];
+         info->last_user = instr;
+         info->uses++;
+         info->comp_uses += instr->op == PCO_OP_COMP;
+         info->vec_uses += instr->op == PCO_OP_VEC;
+         info->other_block |= info->def->parent_block != instr->parent_block;
+
+         if (info->def->op == PCO_OP_COMP)
+            info = &infos[info->def->src[0].val];
+         if (!info->first_use && instr->op != PCO_OP_COMP)
+            info->first_use = instr->index;
+      }
+
+      pco_foreach_instr_dest_ssa (pdest, instr)
+         infos[pdest->val].def = instr;
+   }
+
+   return infos;
+}
+
+static void add_override(struct hash_table_u64 *overrides,
+                         unsigned var,
+                         pco_ref ref,
+                         unsigned offset)
+{
+   struct vec_override *override = rzalloc_size(overrides, sizeof(*override));
+   override->ref = ref;
+   override->offset = offset;
+   _mesa_hash_table_u64_insert(overrides, var, override);
+}
+
+static unsigned get_var_reg(struct ra_graph *graph,
+                            struct hash_table_u64 *overrides,
+                            unsigned var)
+{
+   const struct vec_override *override =
+      _mesa_hash_table_u64_search(overrides, var);
+   return override ? ra_get_node_reg(graph, override->ref.val) + override->offset
+                   : ra_get_node_reg(graph, var);
+}
+
+static bool is_plain_copy(const pco_instr *instr)
+{
+   return instr->op == PCO_OP_MBYP && pco_instr_has_default_exec(instr) &&
+          pco_ref_is_ssa(instr->src[0]) &&
+          !pco_ref_has_mods_set(instr->src[0]) &&
+          pco_ref_get_chans(instr->src[0]) == pco_ref_get_chans(instr->dest[0]);
+}
+
+/** Vecs which are built in the registers of the first one. */
+struct vec_web {
+   pco_instr *first;
+   pco_instr *last_user; /**< Of the latest vec. */
+   uint32_t common; /**< Sources that all vecs have in common. */
+};
+
+/* Returns the value a vec source has been copied from by preproc_vecs(), if it
+ * can be in the registers of the vec from the start.
+ */
+static unsigned vec_src_origin(const struct ssa_info *infos, pco_ref src)
+{
+   if (!pco_ref_is_ssa(src) || pco_ref_has_mods_set(src) ||
+       infos[src.val].uses != 1U || !is_plain_copy(infos[src.val].def))
+      return ~0U;
+
+   const pco_ref origin = infos[src.val].def->src[0];
+   const struct ssa_info *info = &infos[origin.val];
+   if (info->vec_uses || info->comp_uses || info->def->op == PCO_OP_VEC ||
+       info->def->op == PCO_OP_COMP || !pco_instr_has_default_exec(info->def))
+      return ~0U;
+
+   return origin.val;
+}
+
+static void add_to_web(struct vec_web *web,
+                       pco_instr *vec,
+                       const struct ssa_info *infos,
+                       struct hash_table_u64 *overrides,
+                       BITSET_WORD *shared_vecs)
+{
+   const pco_ref regs = web->first->dest[0];
+   unsigned offset = 0;
+
+   if (vec != web->first)
+      add_override(overrides, vec->dest[0].val, regs, 0);
+   BITSET_SET(shared_vecs, vec->dest[0].val);
+
+   for (unsigned s = 0; s < vec->num_srcs; ++s) {
+      const pco_ref src = vec->src[s];
+      const struct ssa_info *info = pco_ref_is_ssa(src) ? &infos[src.val] : NULL;
+
+      if (web->common & BITFIELD_BIT(s)) {
+         /* If the original is already part of others, keep the copy. */
+         const unsigned origin = vec_src_origin(infos, src);
+         if (!_mesa_hash_table_u64_search(overrides, origin))
+            add_override(overrides, origin, regs, offset);
+         add_override(overrides, src.val, regs, offset);
+      } else if (info && info->uses == 1U && !info->other_block &&
+                 (vec == web->first ||
+                  info->def->index > web->last_user->index) &&
+                 info->def->op != PCO_OP_VEC && info->def->op != PCO_OP_COMP &&
+                 pco_instr_has_default_exec(info->def)) {
+         /* Nothing uses the previous vec anymore, so write it in place. */
+         add_override(overrides, src.val, regs, offset);
+      }
+      offset += pco_ref_get_chans(src);
+   }
+   web->last_user = infos[vec->dest[0].val].last_user;
+}
+
+/* The gradients and coordinates of a material are often the same for all of its
+ * textures, but each sample needs them in consecutive registers. Keep them in
+ * the registers of the first vec, and only write what differs before the next
+ * sample. This works if a vec isn't used anymore when the next one is built.
+ */
+static void share_vecs(pco_func *func,
+                       const pco_ra_ctx *ctx,
+                       const struct ssa_info *infos,
+                       struct hash_table_u64 *overrides,
+                       BITSET_WORD *shared_vecs)
+{
+   struct util_dynarray webs = UTIL_DYNARRAY_INIT;
+
+   pco_foreach_instr_in_func (vec, func) {
+      if (vec->op != PCO_OP_VEC || vec->num_srcs > 32U ||
+          !pco_instr_has_default_exec(vec))
+         continue;
+
+      const struct ssa_info *info = &infos[vec->dest[0].val];
+      if (!info->uses || info->other_block || info->vec_uses || info->comp_uses)
+         continue;
+
+      struct vec_web *match = NULL;
+      util_dynarray_foreach (&webs, struct vec_web, web) {
+         const pco_instr *user = web->last_user;
+         if (web->first->num_srcs != vec->num_srcs || user->index >= vec->index)
+            continue;
+
+         bool same_layout = true;
+         uint32_t common = 0;
+         for (unsigned s = 0; s < vec->num_srcs; ++s) {
+            const unsigned origin = vec_src_origin(infos, vec->src[s]);
+            same_layout &= pco_ref_get_chans(web->first->src[s]) ==
+                           pco_ref_get_chans(vec->src[s]);
+            if (origin != ~0U &&
+                origin == vec_src_origin(infos, web->first->src[s]))
+               common |= BITFIELD_BIT(s);
+         }
+
+         const unsigned count = util_bitcount(common);
+         if (!same_layout || count < 2U || (web->common & ~common))
+            continue;
+
+         /* The coordinates of a sample can't be written until its result
+          * arrives. Rather copy up to three of them than wait if nothing needs
+          * the result yet.
+          */
+         if (count < MIN2(vec->num_srcs, 4U) &&
+             user->parent_block == vec->parent_block && user->num_dests == 1U &&
+             pco_ref_is_ssa(user->dest[0]) &&
+             (!infos[user->dest[0].val].first_use ||
+              infos[user->dest[0].val].first_use > vec->index))
+            continue;
+
+         match = web;
+         if (!web->common) {
+            web->common = common;
+            add_to_web(web, web->first, infos, overrides, shared_vecs);
+         }
+         break;
+      }
+
+      if (match) {
+         add_to_web(match, vec, infos, overrides, shared_vecs);
+      } else if (!BITSET_TEST(ctx->unshared, vec->dest[0].val)) {
+         struct vec_web web = { .first = vec, .last_user = info->last_user };
+         util_dynarray_append(&webs, web);
+      }
+   }
+
+   util_dynarray_fini(&webs);
+}
+
+/* Results of samples are copied to a vreg for each component if they are the
+ * source of a phi. Let the sample write the vregs instead, if nothing uses their
+ * previous values. Loads are left alone as they may write to inactive lanes.
+ */
+static void share_sample_results(pco_func *func,
+                                 const pco_ra_ctx *ctx,
+                                 const struct ssa_info *infos,
+                                 struct hash_table_u64 *overrides,
+                                 BITSET_WORD *shared_vecs)
+{
+   /* The last sample after which a vreg has been used. */
+   unsigned *used =
+      rzalloc_array_size(overrides, sizeof(*used), func->next_vreg);
+
+   pco_foreach_instr_in_func (smp, func) {
+      if (smp->op != PCO_OP_SMP || !pco_ref_is_ssa(smp->dest[0]) ||
+          !pco_instr_has_default_exec(smp))
+         continue;
+
+      const struct ssa_info *info = &infos[smp->dest[0].val];
+      if (info->uses < 2U || info->uses != info->comp_uses ||
+          info->other_block || BITSET_TEST(ctx->unshared, smp->dest[0].val))
+         continue;
+
+      unsigned vregs[32];
+      uint32_t copied = 0;
+      bool valid = true;
+      const unsigned stamp = smp->index + 1U;
+      pco_foreach_instr_src_vreg (psrc, smp)
+         used[psrc->val] = stamp;
+
+      for (pco_instr *instr = pco_next_instr(smp);
+           valid && util_bitcount(copied) < info->uses && instr &&
+           instr->parent_block == smp->parent_block;
+           instr = pco_next_instr(instr)) {
+         const struct ssa_info *src =
+            is_plain_copy(instr) ? &infos[instr->src[0].val] : NULL;
+         if (src && src->def->op == PCO_OP_COMP &&
+             src->def->src[0].val == smp->dest[0].val &&
+             pco_ref_is_vreg(instr->dest[0])) {
+            const unsigned chan = pco_ref_get_imm(src->def->src[1]);
+            vregs[chan] = func->next_ssa + instr->dest[0].val;
+            valid = src->uses == 1U && used[instr->dest[0].val] != stamp &&
+                    !(copied & BITFIELD_BIT(chan));
+            copied |= BITFIELD_BIT(chan);
+         }
+
+         pco_foreach_instr_src_vreg (psrc, instr)
+            used[psrc->val] = stamp;
+         pco_foreach_instr_dest_vreg (pdest, instr)
+            used[pdest->val] = stamp;
+      }
+      if (!valid || util_bitcount(copied) != info->uses)
+         continue;
+
+      /* The vregs have to be free, or be the result of the same other vec. */
+      const struct vec_override *other =
+         _mesa_hash_table_u64_search(overrides, vregs[ffs(copied) - 1]);
+      const pco_ref regs = other ? other->ref : smp->dest[0];
+      valid = infos[regs.val].uses == info->uses &&
+              pco_ref_get_chans(regs) >= pco_ref_get_chans(smp->dest[0]);
+      u_foreach_bit (chan, copied) {
+         const struct vec_override *vreg =
+            _mesa_hash_table_u64_search(overrides, vregs[chan]);
+         valid &= other ? vreg && vreg->ref.val == regs.val && vreg->offset == chan
+                        : !vreg;
+      }
+      if (valid && other)
+         add_override(overrides, smp->dest[0].val, regs, 0);
+      if (valid && !other) {
+         BITSET_SET(shared_vecs, regs.val);
+         u_foreach_bit (chan, copied)
+            add_override(overrides, vregs[chan], regs, chan);
+      }
+   }
+}
+
+/**
+ * \brief Drops shared registers that would increase the number of temps.
+ *
+ * \return True if the live ranges are final.
+ */
+static bool trim_sharing(const pco_func *func,
+                         pco_ra_ctx *ctx,
+                         const struct live_range *live_ranges,
+                         const BITSET_WORD *shared_vecs,
+                         unsigned num_vars)
+{
+   int *delta = calloc(func->next_instr + 2U, sizeof(*delta));
+   for (unsigned v = 0; v < num_vars; ++v) {
+      const struct live_range r = live_ranges[v];
+      if (r.start != ~0U) {
+         delta[r.start] += r.channels;
+         delta[live_range_sweep_end(r.start, r.end)] -= r.channels;
+      }
+   }
+
+   unsigned max_live = 0, live = 0, peak = 0;
+   for (unsigned i = 0; i < func->next_instr; ++i) {
+      live += delta[i];
+      if (live > max_live) {
+         max_live = live;
+         peak = i;
+      }
+   }
+   free(delta);
+
+   if (ctx->sharing == PCO_RA_SHARING_MEASURE) {
+      ctx->max_live = max_live;
+      ctx->sharing = PCO_RA_SHARING_TRIM;
+      return false;
+   }
+
+   int drop = -1;
+   for (unsigned v = 0; v < func->next_ssa && max_live > ctx->max_live; ++v) {
+      if (BITSET_TEST(shared_vecs, v) && live_ranges[v].start <= peak &&
+          live_ranges[v].end > peak &&
+          (drop < 0 || live_ranges[v].channels > live_ranges[drop].channels))
+         drop = v;
+   }
+   if (drop >= 0)
+      BITSET_SET(ctx->unshared, drop);
+   else
+      ctx->sharing = PCO_RA_SHARING_ON;
+
+   return drop < 0;
+}
+
 /**
  * \brief Performs register allocation on a function.
  *
@@ -1729,9 +2068,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
    /* Overrides for vector coalescing. */
    struct hash_table_u64 *overrides = _mesa_hash_table_u64_create(ra_regs);
+   BITSET_WORD *shared_vecs =
+      rzalloc_array_size(ra_regs, sizeof(*shared_vecs), BITSET_WORDS(num_ssas));
+   if (!ctx->no_overrides && ctx->sharing >= PCO_RA_SHARING_TRIM) {
+      const struct ssa_info *infos = gather_ssa_info(func, ra_regs);
+      share_vecs(func, ctx, infos, overrides, shared_vecs);
+      share_sample_results(func, ctx, infos, overrides, shared_vecs);
+   }
+
    if (!ctx->no_overrides) {
       pco_foreach_instr_in_func_rev (instr, func) {
-         if (instr->op != PCO_OP_VEC)
+         if (instr->op != PCO_OP_VEC ||
+             BITSET_TEST(shared_vecs, instr->dest[0].val))
             continue;
 
          /* A padded vector would reserve its non-SSA channels from the
@@ -1959,6 +2307,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          /* Place vregs after ssa vars. */
          dest.val += num_ssas;
 
+         const struct vec_override *override =
+            _mesa_hash_table_u64_search(overrides, dest.val);
+         if (override)
+            dest = override->ref;
+
          live_ranges[dest.val].channels = pco_ref_get_chans(dest);
          live_ranges[dest.val].start =
             MIN2(live_ranges[dest.val].start, instr->index);
@@ -1977,6 +2330,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
          /* Place vregs after ssa vars. */
          src.val += num_ssas;
+         const struct vec_override *override =
+            _mesa_hash_table_u64_search(overrides, src.val);
+         if (override)
+            src = override->ref;
          vreg_read_before_definition |= live_ranges[src.val].start == ~0U;
 
          live_ranges[src.val].end =
@@ -2099,6 +2456,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    for (unsigned var = 0; var < num_vars; ++var)
       if (live_ranges[var].start != ~0U && live_ranges[var].end == 0)
          live_ranges[var].end = live_ranges[var].start;
+
+   if (ctx->sharing != PCO_RA_SHARING_OFF && ctx->sharing != PCO_RA_SHARING_ON &&
+       !trim_sharing(func, ctx, live_ranges, shared_vecs, num_vars)) {
+      ralloc_free(ra_regs);
+      return false;
+   }
 
    /* Collect intra-block dead gaps [last_read, next_uncond_write] for vregs.
     * Inside a straight-line basic block, once a vreg is read and later
@@ -2280,12 +2643,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       unsigned count = 0U;
       for (unsigned d = 0U; d < instr->num_dests && count < ARRAY_SIZE(nodes); ++d) {
          pco_ref dst = instr->dest[d];
-         if (pco_ref_is_ssa(dst)) {
+         if (pco_ref_is_ssa(dst) || pco_ref_is_vreg(dst)) {
+            const unsigned var =
+               dst.val + (pco_ref_is_vreg(dst) ? num_ssas : 0U);
             struct vec_override *override =
-               _mesa_hash_table_u64_search(overrides, dst.val);
-            nodes[count++] = override ? override->ref.val : dst.val;
-         } else if (pco_ref_is_vreg(dst)) {
-            nodes[count++] = dst.val + num_ssas;
+               _mesa_hash_table_u64_search(overrides, var);
+            nodes[count++] = override ? override->ref.val : var;
          }
       }
 
@@ -2298,6 +2661,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    bool allocated = ra_allocate(ra_graph);
+   if (!allocated && ctx->state != PCO_RA_CTX_STATE_OPTIMAL &&
+       !ctx->no_overrides && ctx->sharing) {
+      ctx->sharing = PCO_RA_SHARING_OFF;
+      ralloc_free(ra_regs);
+      return false;
+   }
+
    bool force_spill = PCO_DEBUG(RA_FORCE_SPILL);
    if (ctx->state == PCO_RA_CTX_STATE_OPTIMAL && !allocated && !force_spill) {
       ralloc_free(ra_regs);
@@ -2712,7 +3082,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                   }
                } else if (pco_ref_is_vreg(*psrc)) {
                   temp_src_base =
-                     ra_get_node_reg(ra_graph, psrc->val + num_ssas);
+                     get_var_reg(ra_graph, overrides, psrc->val + num_ssas);
                }
 
                for (unsigned u = 0; u < chans; ++u) {
@@ -2858,7 +3228,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       pco_foreach_instr_dest_vreg (pdest, instr) {
-         unsigned val = ra_get_node_reg(ra_graph, pdest->val + num_ssas);
+         unsigned val = get_var_reg(ra_graph, overrides, pdest->val + num_ssas);
          unsigned dest_temps = val + 1;
 
          pdest->type = PCO_REF_TYPE_REG;
@@ -2876,7 +3246,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       pco_foreach_instr_src_vreg (psrc, instr) {
-         unsigned val = ra_get_node_reg(ra_graph, psrc->val + num_ssas);
+         unsigned val = get_var_reg(ra_graph, overrides, psrc->val + num_ssas);
 
          psrc->type = PCO_REF_TYPE_REG;
          psrc->reg_class = PCO_REG_CLASS_TEMP;
@@ -3130,9 +3500,21 @@ bool pco_ra(pco_shader *shader)
          ctx.allocable_temps = avail_max_temps;
       }
       progress |= preproc_vecs(func);
+
+      ctx.sharing = PCO_RA_SHARING_OFF;
+      if (shader->ctx->dev_info &&
+          shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+          !shader->data.volcanic.loop_pressure && !PCO_DEBUG(RA_FORCE_SPILL)) {
+         ctx.sharing = PCO_RA_SHARING_MEASURE;
+         ctx.unshared = rzalloc_array_size(func, sizeof(*ctx.unshared),
+                                           BITSET_WORDS(func->next_ssa));
+      }
       while (ctx.state != PCO_RA_CTX_STATE_DONE) {
          pco_diag_inc_iter();
          progress |= pco_ra_func(func, &ctx);
+         if (ctx.sharing == PCO_RA_SHARING_TRIM)
+            continue;
+
          if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
             unsigned limit = shader->data.volcanic.temp_limit;
             unsigned avail_limit =
