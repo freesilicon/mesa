@@ -42,6 +42,7 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_queue.h"
+#include "pvr_volcanic_memory_limit_no_shmem_spv.h"
 #include "pvr_volcanic_memory_limit_small_spv.h"
 #include "pvr_volcanic_memory_limit_spv.h"
 #include "pvr_winsys.h"
@@ -109,6 +110,8 @@ static VkDescriptorSet set;
 static VkPipeline pipeline;
 /* Spills less. */
 static VkPipeline small_pipeline;
+/* Spills less, too, and has no shared memory. */
+static VkPipeline no_shmem_pipeline;
 
 static const struct pvr_winsys_ops *real_ops;
 static uint64_t live_bytes;
@@ -692,6 +695,43 @@ static void test_reclaim_completed_batches(struct pvr_winsys_ops *ops)
    set_scratch_limit(SCRATCH_LIMIT);
 }
 
+/* Jobs without shared memory have no slot to wait for, but their batch keeps
+ * the scratch space they use.
+ */
+static void test_wait_for_batch(struct pvr_winsys_ops *ops)
+{
+   const uint64_t size = scratch_bytes(pipeline);
+   const uint64_t no_shmem_size = scratch_bytes(no_shmem_pipeline);
+   VkCommandBuffer cmds[2];
+
+   assert(!pvr_volcanic_pipeline_from_handle(no_shmem_pipeline)
+              ->compute.global_shmem);
+   assert(no_shmem_size > 0 && no_shmem_size < size);
+
+   drop_unused_scratch();
+   alloc_cmds(cmds, 2);
+   assert(record_pipeline(cmds[0], no_shmem_pipeline) == VK_SUCCESS);
+
+   ops->compute_submit = submit_unfinished_job;
+   jobs.count = 0;
+   assert(submit(cmds[0]) == VK_SUCCESS);
+   ops->compute_submit = real_ops->compute_submit;
+   assert(jobs.count == 1);
+
+   /* Only the job still needs the smaller buffer. */
+   assert(vk.ResetCommandBuffer(
+             cmds[0], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) ==
+          VK_SUCCESS);
+   set_scratch_limit(size + no_shmem_size - 1);
+   pthread_t thread;
+   assert(pthread_create(&thread, NULL, finish_jobs, (void *)1) == 0);
+   assert(record(cmds[1]) == VK_SUCCESS);
+   assert(pthread_join(thread, NULL) == 0);
+   set_scratch_limit(SCRATCH_LIMIT);
+
+   vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
+}
+
 static unsigned allocate_until_failure(VkDeviceMemory *memory, uint64_t size)
 {
    for (unsigned i = 0; i < NUM_ALLOCS; i++) {
@@ -913,6 +953,9 @@ int main(void)
                               sizeof(pvr_volcanic_memory_limit_spv));
    small_pipeline = create_pipeline(pvr_volcanic_memory_limit_small_spv,
                                     sizeof(pvr_volcanic_memory_limit_small_spv));
+   no_shmem_pipeline =
+      create_pipeline(pvr_volcanic_memory_limit_no_shmem_spv,
+                      sizeof(pvr_volcanic_memory_limit_no_shmem_spv));
 
    struct pvr_winsys_ops ops = *dev->ws->ops;
    real_ops = dev->ws->ops;
@@ -927,12 +970,14 @@ int main(void)
    test_jobs_in_flight(&ops);
    test_wait_for_jobs(&ops);
    test_reclaim_completed_batches(&ops);
+   test_wait_for_batch(&ops);
    test_heap();
 
    dev->ws->ops = real_ops;
 
    vk.DestroyPipeline(device, pipeline, NULL);
    vk.DestroyPipeline(device, small_pipeline, NULL);
+   vk.DestroyPipeline(device, no_shmem_pipeline, NULL);
    vk.DestroyPipelineLayout(device, layout, NULL);
    vk.DestroyDescriptorPool(device, set_pool, NULL);
    vk.DestroyDescriptorSetLayout(device, set_layout, NULL);
