@@ -555,6 +555,15 @@ struct pvr_volcanic_render_pass {
     */
    uint8_t lanes_before;
    uint8_t lanes_after;
+   /* Opt-in draw attribution stage/access masks for external deps. */
+   uint64_t da_before_src_stage;
+   uint64_t da_before_dst_stage;
+   uint64_t da_before_src_access;
+   uint64_t da_before_dst_access;
+   uint64_t da_after_src_stage;
+   uint64_t da_after_dst_stage;
+   uint64_t da_after_src_access;
+   uint64_t da_after_dst_access;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_render_pass,
@@ -1160,6 +1169,17 @@ struct pvr_volcanic_sub_cmd {
    uint32_t prof_origins;
    bool prof_tess;
 
+   /* Opt-in host-side draw/dispatch/barrier attribution (only set when enabled). */
+   uint32_t da_sub_id;
+   uint8_t da_kick_reason;
+   bool da_has_api_barrier;
+   bool da_has_shader_barrier;
+   uint32_t da_wait_reasons;
+   uint64_t da_wait_src_stage;
+   uint64_t da_wait_dst_stage;
+   uint64_t da_wait_src_access;
+   uint64_t da_wait_dst_access;
+
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
    enum pvr_event_type event_type;
    struct pvr_event *event;
@@ -1708,6 +1728,11 @@ struct pvr_volcanic_cmd_buffer {
    bool geom_hazard_check_pending;
    /* wait_lanes for the next sub-command or dispatch. */
    uint8_t wait_lanes_pending;
+   uint32_t da_wait_reasons_pending;
+   uint64_t da_wait_src_stage_pending;
+   uint64_t da_wait_dst_stage_pending;
+   uint64_t da_wait_src_access_pending;
+   uint64_t da_wait_dst_access_pending;
    uint32_t subpass_idx;
    VkRect2D render_area;
    struct pvr_volcanic_attachment_state *attachments;

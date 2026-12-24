@@ -860,10 +860,23 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          mb ? mb->srcStageMask : (VkPipelineStageFlags2)dep->srcStageMask;
       const VkPipelineStageFlags2 dst =
          mb ? mb->dstStageMask : (VkPipelineStageFlags2)dep->dstStageMask;
-      if (dep->srcSubpass == VK_SUBPASS_EXTERNAL)
+      const VkAccessFlags2 src_acc =
+         mb ? mb->srcAccessMask : (VkAccessFlags2)dep->srcAccessMask;
+      const VkAccessFlags2 dst_acc =
+         mb ? mb->dstAccessMask : (VkAccessFlags2)dep->dstAccessMask;
+      if (dep->srcSubpass == VK_SUBPASS_EXTERNAL) {
          pass->lanes_before |= pvr_volcanic_dependency_lanes(src, dst);
-      else if (dep->dstSubpass == VK_SUBPASS_EXTERNAL)
+         pass->da_before_src_stage |= src;
+         pass->da_before_dst_stage |= dst;
+         pass->da_before_src_access |= src_acc;
+         pass->da_before_dst_access |= dst_acc;
+      } else if (dep->dstSubpass == VK_SUBPASS_EXTERNAL) {
          pass->lanes_after |= pvr_volcanic_dependency_lanes(src, dst);
+         pass->da_after_src_stage |= src;
+         pass->da_after_dst_stage |= dst;
+         pass->da_after_src_access |= src_acc;
+         pass->da_after_dst_access |= dst_acc;
+      }
       if (pvr_volcanic_barrier_src_includes_frag(src) &&
           dst != VK_PIPELINE_STAGE_2_NONE &&
           !pvr_volcanic_stages_are_frag_only(dst)) {

@@ -25,6 +25,7 @@
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_fbcdc.h"
 #include "pvr_volcanic_private.h"
+#include "pvr_volcanic_draw_attr.h"
 #include "pvr_volcanic_shader_layout.h"
 #include "pvr_winsys.h"
 #include "util/u_atomic.h"
@@ -1135,6 +1136,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    const char *debug_3d_env = getenv("PVR_VOLCANIC_DEBUG_3D");
    device->volcanic.debug_3d =
       debug_3d_env && debug_3d_env[0] != '\0' && debug_3d_env[0] != '0';
+   device->volcanic.draw_attr = pvr_volcanic_draw_attr_create();
 
    const struct vk_pipeline_cache_create_info mem_cache_info = {
       .force_enable = true,
@@ -1494,6 +1496,9 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_volcanic_finish_null_pages(device, unquiesced);
    pvr_volcanic_drain_deferred_bos(device, unquiesced);
    pvr_volcanic_finish_suballocators(device, unquiesced);
+
+   pvr_volcanic_draw_attr_destroy(device->volcanic.draw_attr);
+   device->volcanic.draw_attr = NULL;
 
    simple_mtx_destroy(&device->volcanic.gpu_xfer_mtx);
 

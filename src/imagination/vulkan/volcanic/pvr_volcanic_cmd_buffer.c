@@ -37,6 +37,7 @@
 #include "pvr_queue.h"
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_diag_telemetry.h"
+#include "pvr_volcanic_draw_attr.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_volcanic_shader_layout.h"
 #include "pvr_volcanic_tess_grid.h"
@@ -1378,6 +1379,11 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    cmd_buffer->geom_wait_frag_pending = false;
    cmd_buffer->geom_hazard_check_pending = false;
    cmd_buffer->wait_lanes_pending = 0U;
+   cmd_buffer->da_wait_reasons_pending = 0U;
+   cmd_buffer->da_wait_src_stage_pending = 0ULL;
+   cmd_buffer->da_wait_dst_stage_pending = 0ULL;
+   cmd_buffer->da_wait_src_access_pending = 0ULL;
+   cmd_buffer->da_wait_dst_access_pending = 0ULL;
    memset(cmd_buffer->compute_desc_sets,
           0,
           sizeof(cmd_buffer->compute_desc_sets));
@@ -2418,6 +2424,20 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
    sub_cmd->written_imported_bos = UTIL_DYNARRAY_INIT;
    sub_cmd->wait_lanes = cmd_buffer->wait_lanes_pending;
    cmd_buffer->wait_lanes_pending = 0U;
+   if (unlikely(cmd_buffer->device->volcanic.draw_attr)) {
+      sub_cmd->da_sub_id =
+         pvr_volcanic_draw_attr_next_sub_id(cmd_buffer->device->volcanic.draw_attr);
+      sub_cmd->da_wait_reasons = cmd_buffer->da_wait_reasons_pending;
+      sub_cmd->da_wait_src_stage = cmd_buffer->da_wait_src_stage_pending;
+      sub_cmd->da_wait_dst_stage = cmd_buffer->da_wait_dst_stage_pending;
+      sub_cmd->da_wait_src_access = cmd_buffer->da_wait_src_access_pending;
+      sub_cmd->da_wait_dst_access = cmd_buffer->da_wait_dst_access_pending;
+      cmd_buffer->da_wait_reasons_pending = 0U;
+      cmd_buffer->da_wait_src_stage_pending = 0ULL;
+      cmd_buffer->da_wait_dst_stage_pending = 0ULL;
+      cmd_buffer->da_wait_src_access_pending = 0ULL;
+      cmd_buffer->da_wait_dst_access_pending = 0ULL;
+   }
    if (type != PVR_SUB_CMD_TYPE_GRAPHICS &&
        cmd_buffer->geom_hazard_check_pending) {
       cmd_buffer->geom_wait_frag_pending = true;
@@ -3126,8 +3146,12 @@ static void store_render_view(struct pvr_volcanic_cmd_buffer *cmd,
 static void pvr_volcanic_split_render(struct pvr_volcanic_cmd_buffer *cmd)
 {
    for (struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd; sub;
-        sub = sub->next_view)
+        sub = sub->next_view) {
+      if (unlikely(cmd->device->volcanic.draw_attr) &&
+          sub->da_kick_reason == PVR_DA_KR_NONE)
+         sub->da_kick_reason = PVR_DA_KR_DYN_BARRIER_SPLIT;
       store_render_view(cmd, sub);
+   }
    cmd->geom_wait_frag_pending = true;
    pvr_volcanic_cmd_buffer_end_sub_cmd(cmd);
 }
@@ -3632,6 +3656,45 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    cmd_buffer->wait_lanes_pending |= wait_lanes;
    if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
       sub_cmd->wait_lanes |= wait_lanes;
+   if (unlikely(device->volcanic.draw_attr) && wait_lanes != 0U) {
+      uint64_t da_src_st = 0ULL, da_dst_st = 0ULL;
+      uint64_t da_src_ac = 0ULL, da_dst_ac = 0ULL;
+      if (pDependencyInfo) {
+         for (uint32_t i = 0U; i < pDependencyInfo->memoryBarrierCount; i++) {
+            const VkMemoryBarrier2 *b = &pDependencyInfo->pMemoryBarriers[i];
+            da_src_st |= b->srcStageMask;
+            da_dst_st |= b->dstStageMask;
+            da_src_ac |= b->srcAccessMask;
+            da_dst_ac |= b->dstAccessMask;
+         }
+         for (uint32_t i = 0U; i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
+            const VkBufferMemoryBarrier2 *b = &pDependencyInfo->pBufferMemoryBarriers[i];
+            da_src_st |= b->srcStageMask;
+            da_dst_st |= b->dstStageMask;
+            da_src_ac |= b->srcAccessMask;
+            da_dst_ac |= b->dstAccessMask;
+         }
+         for (uint32_t i = 0U; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+            const VkImageMemoryBarrier2 *b = &pDependencyInfo->pImageMemoryBarriers[i];
+            da_src_st |= b->srcStageMask;
+            da_dst_st |= b->dstStageMask;
+            da_src_ac |= b->srcAccessMask;
+            da_dst_ac |= b->dstAccessMask;
+         }
+      }
+      cmd_buffer->da_wait_reasons_pending |= PVR_DA_BLK_PIPE_BARRIER;
+      cmd_buffer->da_wait_src_stage_pending |= da_src_st;
+      cmd_buffer->da_wait_dst_stage_pending |= da_dst_st;
+      cmd_buffer->da_wait_src_access_pending |= da_src_ac;
+      cmd_buffer->da_wait_dst_access_pending |= da_dst_ac;
+      if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+         sub_cmd->da_wait_reasons |= PVR_DA_BLK_PIPE_BARRIER;
+         sub_cmd->da_wait_src_stage |= da_src_st;
+         sub_cmd->da_wait_dst_stage |= da_dst_st;
+         sub_cmd->da_wait_src_access |= da_src_ac;
+         sub_cmd->da_wait_dst_access |= da_dst_ac;
+      }
+   }
 
    if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE && pDependencyInfo) {
       /* Remember the dependency until the next copy into an image, even
@@ -3741,8 +3804,11 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
          graphics_has_draws_or_clears(sub_cmd);
       if (!sub_cmd->uses_barrier)
          sub_cmd->barrier_dispatch_count = sub_cmd->dispatch_count;
-      for (struct pvr_volcanic_sub_cmd *sub = sub_cmd; sub; sub = sub->next_view)
+      for (struct pvr_volcanic_sub_cmd *sub = sub_cmd; sub; sub = sub->next_view) {
          sub->uses_barrier = true;
+         if (unlikely(device->volcanic.draw_attr))
+            sub->da_has_api_barrier = true;
+      }
       if (cmd_buffer->in_dynamic_rendering && had_gfx_work) {
          /* A load-op clear is a write even before the first draw. Only split
           * when the barrier can observe an active attachment or shader write.
@@ -3755,7 +3821,10 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
                    storage_copy_needs_split(device, sub_cmd, pDependencyInfo) ||
                    (compute_release_needs_split(device, sub_cmd, pDependencyInfo) &&
                     !defer_copy_release(device, sub_cmd))))) {
-         pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
+         if (unlikely(device->volcanic.draw_attr) &&
+          sub_cmd->da_kick_reason == PVR_DA_KR_NONE)
+         sub_cmd->da_kick_reason = PVR_DA_KR_BARRIER_SPLIT;
+      pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
       } else if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
                  (mode >= PVR_VOLCANIC_CDM_FENCE_TIER2A ||
                   (mode == PVR_VOLCANIC_CDM_FENCE_LEGACY &&
@@ -4904,7 +4973,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
 static bool pvr_volcanic_prof_enabled(const struct pvr_device *device)
 {
-   return unlikely(device->queues && device->queues[0].kick_prof);
+   return unlikely((device->queues && device->queues[0].kick_prof) ||
+                   device->volcanic.draw_attr);
 }
 
 /* Note what a dispatch is for in the kick profiler's log. */
@@ -5098,14 +5168,32 @@ static void pvr_volcanic_emit_dispatch(
       sub_cmd->dispatch_count++;
       sub_cmd->has_compute_dispatch = true;
       /* Later graphics may still have to wait for this very job. */
+      if (unlikely(cmd_buffer->device->volcanic.draw_attr) &&
+          (cmd_buffer->wait_lanes_pending & PVR_VOLCANIC_LANE_COMPUTE)) {
+         sub_cmd->da_wait_reasons |= cmd_buffer->da_wait_reasons_pending;
+         sub_cmd->da_wait_src_stage |= cmd_buffer->da_wait_src_stage_pending;
+         sub_cmd->da_wait_dst_stage |= cmd_buffer->da_wait_dst_stage_pending;
+         sub_cmd->da_wait_src_access |= cmd_buffer->da_wait_src_access_pending;
+         sub_cmd->da_wait_dst_access |= cmd_buffer->da_wait_dst_access_pending;
+         if (!(cmd_buffer->wait_lanes_pending & PVR_VOLCANIC_LANE_GFX)) {
+            cmd_buffer->da_wait_reasons_pending = 0U;
+            cmd_buffer->da_wait_src_stage_pending = 0ULL;
+            cmd_buffer->da_wait_dst_stage_pending = 0ULL;
+            cmd_buffer->da_wait_src_access_pending = 0ULL;
+            cmd_buffer->da_wait_dst_access_pending = 0ULL;
+         }
+      }
       sub_cmd->wait_lanes |=
          cmd_buffer->wait_lanes_pending & PVR_VOLCANIC_LANE_COMPUTE;
       cmd_buffer->wait_lanes_pending &= ~PVR_VOLCANIC_LANE_COMPUTE;
       sub_cmd->uses_texels |= compute_uses_texels(
          pipeline, use_gfx_sets ? cmd_buffer->draw.gfx_desc_sets
                                 : cmd_buffer->compute_desc_sets);
-      if (pipeline && pipeline->compute.uses_barriers)
+      if (pipeline && pipeline->compute.uses_barriers) {
          sub_cmd->uses_barrier = true;
+         if (unlikely(cmd_buffer->device->volcanic.draw_attr))
+            sub_cmd->da_has_shader_barrier = true;
+      }
       sub_cmd->last_was_fence = false;
    } else {
       cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);
@@ -12331,6 +12419,82 @@ static void pvr_volcanic_emit_dce_draw_common(
          objtype != VOLCANIC_TA_OBJTYPE_TRIANGLE ||
          (depth_write_disable && depth_cmp_mode == VOLCANIC_TA_CMPMODE_ALWAYS);
 
+      if (unlikely(device->volcanic.draw_attr)) {
+         uint32_t da_flags = 0U;
+         if (depth_test_enable)
+            da_flags |= PVR_DA_DRAW_DEPTH_TEST;
+         if (depth_write_flag)
+            da_flags |= PVR_DA_DRAW_DEPTH_WRITE;
+         if (pipe && pipe->graphics.is_translucent)
+            da_flags |= PVR_DA_DRAW_BLEND;
+         if (pipe && pipe->graphics.fs_uses_discard)
+            da_flags |= PVR_DA_DRAW_DISCARD;
+         if (indexed)
+            da_flags |= PVR_DA_DRAW_INDEXED;
+         if (hw_indirect) {
+            da_flags |= PVR_DA_DRAW_INDIRECT;
+            if (hw_indirect->has_count_buffer)
+               da_flags |= PVR_DA_DRAW_INDIRECT_COUNT;
+         }
+         if (pipe && pipe->graphics.is_tess)
+            da_flags |= PVR_DA_DRAW_TESS;
+         if (pipe && pipe->graphics.has_gs)
+            da_flags |= PVR_DA_DRAW_GS;
+
+         uint32_t da_count = 0U;
+         uint32_t da_inst = 0U;
+         uint32_t da_ind = hw_indirect ? hw_indirect->draw_count : 0U;
+         if (!hw_indirect && draw_data) {
+            if (indexed &&
+                draw_data_size >= sizeof(struct pvr_volcanic_dce_indexed_draw_data)) {
+               const struct pvr_volcanic_dce_indexed_draw_data *el = draw_data;
+               da_count = el->index_count;
+               da_inst = el->instance_count;
+            } else if (!indexed &&
+                       draw_data_size >= sizeof(struct pvr_volcanic_dce_non_indexed_draw_data)) {
+               const struct pvr_volcanic_dce_non_indexed_draw_data *dr = draw_data;
+               da_count = dr->vertex_count;
+               da_inst = dr->instance_count;
+            }
+         }
+
+         const uint32_t geom_hash = pipe ? pipe->graphics.prof_geom_hash : 0U;
+         const uint32_t frag_hash = pipe ? pipe->graphics.prof_frag_hash : 0U;
+         const uint32_t vp_w = vp.width > 0.0f ? (uint32_t)vp.width : 0U;
+         const uint32_t vp_h = vp.height > 0.0f ? (uint32_t)vp.height : 0U;
+         const uint32_t sc_w = sc.extent.width;
+         const uint32_t sc_h = sc.extent.height;
+         uint32_t att_count = has_ds_attachment ? 1U : 0U;
+         struct pvr_draw_attr_draw_rec rec = {
+            .sub_id = sub_cmd->da_sub_id,
+            .draw_idx = sub_cmd->draw_count,
+            .pipe_hash = pvr_draw_attr_pipe_hash(geom_hash, frag_hash, da_flags),
+            .geom_hash = geom_hash,
+            .frag_hash = frag_hash,
+            .count = da_count,
+            .instance_count = da_inst,
+            .indirect_count = da_ind,
+            .vp_w = vp_w,
+            .vp_h = vp_h,
+            .vp_area = vp_w * vp_h,
+            .sc_w = sc_w,
+            .sc_h = sc_h,
+            .sc_area = sc_w * sc_h,
+            .fb_w = fb_w,
+            .fb_h = fb_h,
+            .samples = sub_cmd->samples,
+            .ds_format = has_ds_attachment ? (uint32_t)sub_cmd->ds_format : 0U,
+            .flags = da_flags,
+         };
+         for (uint32_t c = 0U; c < PVR_DRAW_ATTR_MAX_COLORS; c++) {
+            rec.color_formats[c] = (uint32_t)sub_cmd->color_formats[c];
+            if (sub_cmd->color_formats[c] != VK_FORMAT_UNDEFINED)
+               att_count++;
+         }
+         rec.att_count = att_count;
+         pvr_volcanic_draw_attr_record_draw(device->volcanic.draw_attr, &rec);
+      }
+
       /* Backstop for pipelines whose sample count was not known (or did not
        * match the render pass) at creation: never emit a pixel shader table
        * entry whose per-sample coefficient blocks overflow the per-pixel
@@ -13943,6 +14107,13 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    cmd->in_render_pass = true;
    cmd->subpass_idx = 0;
    cmd->wait_lanes_pending |= pass->lanes_before;
+   if (unlikely(cmd->device->volcanic.draw_attr) && pass->lanes_before != 0U) {
+      cmd->da_wait_reasons_pending |= PVR_DA_BLK_RP_EXT_BEFORE;
+      cmd->da_wait_src_stage_pending |= pass->da_before_src_stage;
+      cmd->da_wait_dst_stage_pending |= pass->da_before_dst_stage;
+      cmd->da_wait_src_access_pending |= pass->da_before_src_access;
+      cmd->da_wait_dst_access_pending |= pass->da_before_dst_access;
+   }
    cmd->render_area = pRenderPassBegin->renderArea;
    if (pass->attachment_count) {
       cmd->attachments = vk_zalloc(&cmd->vk.pool->alloc,
@@ -14032,6 +14203,9 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
       cmd->subpass_idx = next_idx;
       return;
    }
+   if (unlikely(cmd->device->volcanic.draw_attr) && cmd->current_sub_cmd &&
+       cmd->current_sub_cmd->da_kick_reason == PVR_DA_KR_NONE)
+      cmd->current_sub_cmd->da_kick_reason = PVR_DA_KR_SUBPASS;
    end_render_with_resolves(cmd);
    if (cmd->status != VK_SUCCESS)
       return;
@@ -14046,11 +14220,28 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
 
    (void)pSubpassEndInfo;
+   if (unlikely(cmd_buffer->device->volcanic.draw_attr) &&
+       cmd_buffer->current_sub_cmd &&
+       cmd_buffer->current_sub_cmd->da_kick_reason == PVR_DA_KR_NONE)
+      cmd_buffer->current_sub_cmd->da_kick_reason = PVR_DA_KR_RP_END;
    end_render_with_resolves(cmd_buffer);
    if (cmd_buffer->render_pass && cmd_buffer->render_pass->external_geom_wait_frag)
       cmd_buffer->geom_wait_frag_pending = true;
-   if (cmd_buffer->render_pass)
+   if (cmd_buffer->render_pass) {
       cmd_buffer->wait_lanes_pending |= cmd_buffer->render_pass->lanes_after;
+      if (unlikely(cmd_buffer->device->volcanic.draw_attr) &&
+          cmd_buffer->render_pass->lanes_after != 0U) {
+         cmd_buffer->da_wait_reasons_pending |= PVR_DA_BLK_RP_EXT_AFTER;
+         cmd_buffer->da_wait_src_stage_pending |=
+            cmd_buffer->render_pass->da_after_src_stage;
+         cmd_buffer->da_wait_dst_stage_pending |=
+            cmd_buffer->render_pass->da_after_dst_stage;
+         cmd_buffer->da_wait_src_access_pending |=
+            cmd_buffer->render_pass->da_after_src_access;
+         cmd_buffer->da_wait_dst_access_pending |=
+            cmd_buffer->render_pass->da_after_dst_access;
+      }
+   }
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->attachments);
    cmd_buffer->attachments = NULL;
    cmd_buffer->render_sub_cmd = NULL;
@@ -14271,6 +14462,10 @@ void PVR_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
 
+   if (unlikely(cmd_buffer->device->volcanic.draw_attr) &&
+       cmd_buffer->current_sub_cmd &&
+       cmd_buffer->current_sub_cmd->da_kick_reason == PVR_DA_KR_NONE)
+      cmd_buffer->current_sub_cmd->da_kick_reason = PVR_DA_KR_RP_END;
    end_render_with_resolves(cmd_buffer);
    cmd_buffer->in_render_pass = false;
    cmd_buffer->in_dynamic_rendering = false;
