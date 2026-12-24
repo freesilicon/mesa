@@ -1819,6 +1819,134 @@ static void test_volcanic_dot_tree(pco_ctx *ctx, unsigned width, bool exact)
    ralloc_free(b.shader);
 }
 
+/* Unsigned fields are unpacked with 32-bit shifts and masks. Check the result,
+ * and that no narrow value or repeated mask is left.
+ */
+static void test_volcanic_unsigned_fields(pco_ctx *ctx)
+{
+   static const struct {
+      unsigned bits, shift;
+      uint32_t mask;
+      unsigned masks;
+   } fields[] = {
+      { 8, 0, 0, 1 },     { 8, 8, 0, 1 },     { 8, 24, 0, 0 },
+      { 8, 4, 0xf, 1 },   { 8, 28, 0xf, 1 },  { 8, 6, 0x3f, 1 },
+      { 8, 3, 0xff0, 1 }, { 16, 0, 0, 1 },    { 16, 5, 0, 1 },
+      { 16, 16, 0, 0 },   { 16, 7, 0xfff, 1 }, { 16, 1, 0x7fff8, 1 },
+   };
+   static const uint32_t words[] = { 0, 0x80000000, 0x7fffffff, 0xffffffff, 0x9a5bc3f7 };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(fields) * ARRAY_SIZE(words); i++) {
+      const unsigned f = i / ARRAY_SIZE(words);
+      const uint32_t word = words[i % ARRAY_SIZE(words)];
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_unsigned_fields");
+      nir_def *src = nir_load_local_invocation_index(&b);
+      nir_def *field = fields[f].shift ? nir_ushr_imm(&b, src, fields[f].shift) : src;
+      if (fields[f].mask)
+         field = nir_iand_imm(&b, field, fields[f].mask);
+      nir_def *value = nir_u2f32(&b, nir_u2uN(&b, field, fields[f].bits));
+      nir_store_global_2x32(&b, value, nir_imm_ivec2(&b, 0, 0), .write_mask = 1, .align_mul = 4);
+      nir_intrinsic_instr *store =
+         nir_instr_as_intrinsic(nir_block_last_instr(nir_impl_last_block(b.impl)));
+
+      assert(pco_nir_opt_volcanic_packed(b.shader));
+      nir_opt_constant_folding(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after unpacking unsigned fields");
+      unsigned masks = 0;
+      nir_foreach_block (block, b.impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            assert(nir_instr_as_alu(instr)->def.bit_size == 32);
+            masks += nir_instr_as_alu(instr)->op == nir_op_iand;
+         }
+      }
+      assert(masks == fields[f].masks);
+
+      b.cursor = nir_after_def(src);
+      nir_def_replace(src, nir_imm_int(&b, word));
+      nir_opt_constant_folding(b.shader);
+      uint32_t expected = word >> fields[f].shift;
+      if (fields[f].mask)
+         expected &= fields[f].mask;
+      expected &= BITFIELD_MASK(fields[f].bits);
+      assert(nir_src_is_const(store->src[0]));
+      assert(nir_src_as_float(store->src[0]) == (float)expected);
+      ralloc_free(b.shader);
+   }
+}
+
+/* A 4-bit dot product with one scale per word, plus a sum that needs every
+ * input. All fields and partial sums start out live at the same time.
+ */
+static pco_common_data compile_volcanic_quant_dot(pco_ctx *ctx, bool sink)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "volcanic_quant_dot");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 512;
+   nir_def *shared = nir_load_shared_base_ptr(&b, 2, 32);
+   nir_def *base = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 7);
+   nir_def *loads[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(loads); i++) {
+      nir_def *addr = nir_uadd64_32(&b, nir_channel(&b, shared, 0), nir_channel(&b, shared, 1),
+                                    nir_iadd_imm(&b, base, 32 * i));
+      loads[i] = nir_load_global_2x32(&b, i < 2 ? 8 : 4, 32, addr, .align_mul = 32);
+   }
+
+   nir_def *q[16];
+   for (unsigned i = 0; i < ARRAY_SIZE(q); i++) {
+      nir_def *word = nir_channel(&b, loads[2], i / 8);
+      q[i] = nir_u2u8(&b, nir_iand_imm(&b, nir_ushr_imm(&b, word, 4 * (i % 8)), 0xf));
+   }
+   nir_def *scale[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(scale); i++)
+      scale[i] = nir_u2u8(&b, nir_ushr_imm(&b, nir_channel(&b, loads[3], 0), 8 * i));
+
+   nir_def *sums[4], *mins = NULL;
+   for (unsigned i = 0; i < 16; i++) {
+      nir_def *x = nir_channel(&b, loads[i / 8], i % 8);
+      nir_def *w = nir_u2f32(&b, q[i]);
+      sums[i / 4] = i % 4 ? nir_ffma(&b, x, w, sums[i / 4]) : nir_fmul(&b, x, w);
+   }
+   for (unsigned i = 0; i < 16; i++) {
+      nir_def *x = nir_channel(&b, loads[(i % 4) / 2], (i % 2) * 4 + i / 4);
+      nir_def *w = nir_channel(&b, loads[3], 1 + i % 3);
+      mins = i ? nir_ffma(&b, x, w, mins) : nir_fmul(&b, x, w);
+   }
+   nir_def *sum = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(sums); i++) {
+      nir_def *w = nir_u2f32(&b, scale[i]);
+      sum = i ? nir_ffma(&b, sums[i], w, sum) : nir_fmul(&b, sums[i], w);
+   }
+   nir_def *addr = nir_uadd64_32(&b, nir_channel(&b, shared, 0), nir_channel(&b, shared, 1), base);
+   nir_store_global_2x32(&b, nir_ffma(&b, mins, nir_channel(&b, loads[2], 2), sum), addr,
+                         .write_mask = 1, .align_mul = 4);
+
+   pco_data data = { .cs.global_shmem = true };
+   data.volcanic.sink_expressions = sink;
+   pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+   assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+   pco_common_data compiled = pco_shader_data(shader)->common;
+   ralloc_free(b.shader);
+   return compiled;
+}
+
+static void test_volcanic_quant_dot_pressure(pco_ctx *ctx)
+{
+   const pco_common_data regular = compile_volcanic_quant_dot(ctx, false);
+   const pco_common_data sunk = compile_volcanic_quant_dot(ctx, true);
+   printf("quant dot TEMPs: %u, %u after sinking\n", regular.temps, sunk.temps);
+   assert(!regular.spilled_temps && !sunk.spilled_temps);
+   assert(sunk.temps < regular.temps);
+}
+
 static void test_volcanic_dual_batch(pco_ctx *ctx)
 {
    assert(unsetenv("PVR_VOLCANIC_MATVEC_DUAL_BATCH") == 0);
@@ -17977,6 +18105,8 @@ int main(void)
    test_volcanic_dot_tree(volcanic_ctx, 4, false);
    test_volcanic_dot_tree(volcanic_ctx, 2, true);
    test_volcanic_dual_batch(volcanic_ctx);
+   test_volcanic_unsigned_fields(volcanic_ctx);
+   test_volcanic_quant_dot_pressure(volcanic_ctx);
    test_volcanic_packed_stream(volcanic_ctx, false);
    test_volcanic_packed_stream(volcanic_ctx, true);
    test_volcanic_address_iv(volcanic_ctx, 10, 34);

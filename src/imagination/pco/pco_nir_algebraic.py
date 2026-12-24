@@ -97,6 +97,18 @@ opt_volcanic_packed += [
     ('i2f32', ('ishr', ('ishl', a, 24), 24))),
 ]
 
+# The same applies to unsigned fields. A narrow value in between would keep
+# the shift and mask away from the conversion, and mask the field twice.
+for bits in (8, 16):
+   opt_volcanic_packed += [
+      (('u2f32', (f'u2u{bits}', ('iand@32(is_used_once)', a, '#b'))),
+       ('u2f32', ('iand', a, ('iand', b, (1 << bits) - 1)))),
+      (('u2f32', (f'u2u{bits}', ('ushr@32', a, 32 - bits))),
+       ('u2f32', ('ushr', a, 32 - bits))),
+      (('u2f32', (f'u2u{bits}', 'a@32')),
+       ('u2f32', ('iand', a, (1 << bits) - 1))),
+   ]
+
 # Selecting a packed halfword uses only the low five shift-count bits.
 # A stride of 272 bits (34 bytes) is equivalent to a stride of 16 here.
 opt_volcanic_packed.append((

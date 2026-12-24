@@ -4629,6 +4629,68 @@ static void pvr_volcanic_try_packed_compute_variants(
    }
 }
 
+/* A shader a few TEMPs over an allocation tier can often reach it with less
+ * load lookahead or shorter partial sums. Climb one tier at a time while the
+ * result stays spill-free and the work per resident wave does not grow.
+ */
+static void pvr_volcanic_try_occupancy_tiers(
+   struct pvr_device *device,
+   const nir_shader *nir,
+   struct vk_pipeline_layout *layout,
+   void *mem_ctx,
+   struct pvr_volcanic_compute_variant *best)
+{
+   static const struct {
+      unsigned waves;
+      unsigned temp_limit;
+   } tiers[] = {
+      { 5, 70 },
+      { 6, 58 },
+      { 7, 50 },
+      { 8, 42 },
+      { 9, 38 },
+      { 10, 32 },
+      { 11, 30 },
+   };
+   const unsigned widths[] = { 5, 3, 1 };
+
+   /* Retries are too slow for the largest unrolled kernels. */
+   if (best->waves < 4 || best->options.volcanic.shared_load_pairs ||
+       pco_shader_binary_size(best->shader) > 64 * 1024)
+      return;
+
+   for (unsigned t = 0; t < ARRAY_SIZE(tiers); t++) {
+      if (tiers[t].waves <= best->waves)
+         continue;
+
+      const pco_data *prior = pco_shader_data(best->shader);
+      if (prior->common.spilled_temps || prior->volcanic.uses_packed_mma)
+         return;
+
+      struct pvr_volcanic_compute_variant next = { 0 };
+      pco_data data = best->options;
+      data.volcanic.temp_limit = tiers[t].temp_limit;
+      for (unsigned i = 0; i < ARRAY_SIZE(widths) * 2; i++) {
+         data.volcanic.dma_batch_width = widths[i / 2];
+         data.volcanic.sink_expressions = (i & 1) != 0;
+         pvr_volcanic_try_compute_variant(device, nir, data, layout, mem_ctx,
+                                          tiers[t].waves, &next);
+      }
+      if (!next.shader)
+         return;
+
+      const pco_data *trial = pco_shader_data(next.shader);
+      if (trial->common.spilled_temps || trial->common.scratch ||
+          pvr_volcanic_schedule_cost(next.shader, next.waves) * best->waves >
+             pvr_volcanic_schedule_cost(best->shader, best->waves) * next.waves) {
+         pvr_volcanic_free_compute_variant(next);
+         return;
+      }
+      pvr_volcanic_free_compute_variant(*best);
+      *best = next;
+   }
+}
+
 static pco_shader *pvr_volcanic_compile_scheduled_compute(
    struct pvr_device *device,
    nir_shader **nir,
@@ -4977,6 +5039,8 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
             break;
       }
    }
+
+   pvr_volcanic_try_occupancy_tiers(device, *nir, layout, mem_ctx, &best);
 
    /* Keep the normal compiler dumps tied to the selected schedule. */
    if (getenv("PCO_DEBUG_PRINT")) {
