@@ -4026,7 +4026,7 @@ static bool pvr_volcanic_upload_static_desc(
    uint32_t elem,
    size_t set_bytes,
    uint32_t total_sh_dw,
-   uint32_t sh_base,
+   uint32_t dst_dw,
    uint32_t *sh_buf,
    bool check_words_fit)
 {
@@ -4037,7 +4037,6 @@ static bool pvr_volcanic_upload_static_desc(
    if (src_off + binding->stride > set_bytes)
       return true;
 
-   const uint32_t dst_dw = sh_base + (uint32_t)(src_off / sizeof(uint32_t));
    const bool words_fit = !check_words_fit || dst_dw < total_sh_dw;
    const uint8_t *shader_src = (const uint8_t *)set->mapping + src_off;
    const uint8_t *src = shader_src;
@@ -4128,7 +4127,13 @@ static bool pvr_volcanic_upload_static_desc(
          sh_buf[dst_dw + 0U] = img_idx;
          memcpy(sh_buf + dst_dw + 1U, shader_src, sampled ? 28U : 24U);
          if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
-             set->storage_pck_info) {
+             set->layout->in_memory) {
+            /* These sets only have it in the descriptor. */
+            sh_buf[dst_dw + ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_PCK_INFO] =
+               ((const struct pvr_image_descriptor *)shader_src)
+                  ->meta[PCO_IMAGE_META_PCK_INFO];
+         } else if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                    set->storage_pck_info) {
             const uint32_t slot =
                (binding->offset / (uint32_t)sizeof(struct pvr_image_descriptor)) +
                elem;
@@ -4501,7 +4506,10 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                                                     e,
                                                     range.count * sizeof(uint32_t),
                                                     sh_dwords,
-                                                    range.start,
+                                                    range.start +
+                                                       (binding->offset +
+                                                        e * binding->stride) /
+                                                          sizeof(uint32_t),
                                                     sh_img,
                                                     false))
                   return cmd_buffer->status;
@@ -10701,6 +10709,61 @@ pvr_volcanic_write_dynamic_desc(uint32_t *sh,
    memcpy(sh, &desc, sizeof(desc));
 }
 
+/* Write all descriptors of a binding to where a draw has them. */
+static bool
+pvr_volcanic_write_shared_desc(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                               const struct vk_pipeline_layout *pipe_layout,
+                               const pco_desc_sh *desc,
+                               uint64_t zero_va,
+                               uint32_t *sh_buf,
+                               uint32_t total_sh_dw)
+{
+   const struct pvr_descriptor_set *set = cmd_buffer->draw.gfx_desc_sets[desc->set];
+   const struct pvr_descriptor_set_layout *layout = set ? set->layout : NULL;
+   if (!layout && pipe_layout && desc->set < pipe_layout->set_count &&
+       pipe_layout->set_layouts[desc->set])
+      layout = vk_to_pvr_descriptor_set_layout(pipe_layout->set_layouts[desc->set]);
+   if (!layout || desc->binding >= layout->binding_count)
+      return true;
+
+   const struct pvr_descriptor_set_layout_binding *bind = &layout->bindings[desc->binding];
+   if (bind->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+      if (set && set->mapping &&
+          desc->sh_start * sizeof(uint32_t) + bind->descriptor_count <=
+             total_sh_dw * sizeof(uint32_t))
+         memcpy(sh_buf + desc->sh_start, (const uint8_t *)set->mapping + bind->offset,
+                bind->descriptor_count);
+      return true;
+   }
+
+   if (desc->sh_start + desc->dwords * bind->descriptor_count > total_sh_dw)
+      return false;
+
+   for (uint32_t elem = 0U; elem < bind->descriptor_count; elem++) {
+      uint32_t *dst = sh_buf + desc->sh_start + elem * desc->dwords;
+      if (bind->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+          bind->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+         struct pvr_buffer_descriptor buffer = { 0 };
+         if (set && set->mapping)
+            memcpy(&buffer, (const uint8_t *)set->mapping + bind->offset + elem * bind->stride,
+                   sizeof(buffer));
+         if (!buffer.addr)
+            buffer.addr = zero_va;
+         memcpy(dst, &buffer, sizeof(buffer));
+         continue;
+      }
+
+      /* The shader may not need all of it. */
+      uint32_t words[PVR_MAX_DESCRIPTOR_SIZE / sizeof(uint32_t)] = { 0 };
+      assert(desc->dwords <= ARRAY_SIZE(words));
+      if (!pvr_volcanic_upload_static_desc(cmd_buffer, set, bind, elem, layout->size,
+                                           ARRAY_SIZE(words), 0U, words, true))
+         return false;
+      memcpy(dst, words, desc->dwords * sizeof(uint32_t));
+   }
+   return true;
+}
+
 static __attribute__((noinline)) bool
 pvr_volcanic_build_stage_sh_pds_slow(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -10935,7 +10998,6 @@ pvr_volcanic_build_stage_sh_pds_slow(
       const uint32_t sh_base = desc_set_sh_start[s];
       const uint32_t dyn_sh_base = desc_set_dyn_sh_start[s];
       assert(sh_base <= total_sh_dw);
-      const unsigned set_dw = MIN2(desc_set_sh_count[s], total_sh_dw - sh_base);
       if (in_mem && desc_set_sh_count[s] >= 3U &&
           sh_base + desc_set_sh_count[s] <= total_sh_dw) {
          if (set && set == cmd_buffer->push_set_gfx.set &&
@@ -10949,92 +11011,54 @@ pvr_volcanic_build_stage_sh_pds_slow(
          if (desc_set_sh_count[s] > 3U)
             sh_buf[sh_base + 3U] = 0U;
       }
-      for (uint32_t b = 0U; b < layout->binding_count; b++) {
+      for (uint32_t b = 0U; layout->dynamic_buffer_count && b < layout->binding_count; b++) {
          const struct pvr_descriptor_set_layout_binding *bind =
             &layout->bindings[b];
-         const bool is_dynamic = (bind->dynamic_buffer_idx != ~0U);
-         if (!is_dynamic && (in_mem || bind->offset == ~0U))
+         if (bind->dynamic_buffer_idx == ~0U)
             continue;
-         if (bind->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
-            if (set && set->mapping &&
-                bind->offset + (size_t)bind->descriptor_count <= set_dw * sizeof(uint32_t))
-               memcpy((uint8_t *)(sh_buf + sh_base) + bind->offset,
-                      (const uint8_t *)set->mapping + bind->offset, bind->descriptor_count);
-            continue;
-         }
          for (uint32_t elem = 0U; elem < bind->descriptor_count; elem++) {
-            if (is_dynamic) {
-               const uint32_t dst_dw =
-                  dyn_sh_base + (bind->dynamic_buffer_idx + elem) * 4U;
-               if (dst_dw + 4U > total_sh_dw)
-                  continue;
-               uint64_t dyn_addr = 0ULL;
-               uint32_t dyn_size = 0U;
-               uint32_t dyn_off = 0U;
-               if (set) {
-                  const struct pvr_buffer_descriptor *desc =
-                     &set->dynamic_buffers[bind->dynamic_buffer_idx + elem];
-                  dyn_addr = desc->addr;
-                  dyn_size = desc->size;
-                  dyn_off = desc->size
-                            ? cmd_buffer->draw.gfx_dynamic_offsets[s][bind->dynamic_buffer_idx + elem]
-                            : 0U;
-               }
-               if (dyn_addr == 0ULL && zero_va != 0ULL) {
-                  dyn_addr = zero_va;
-                  dyn_off = 0U;
-               }
-               const struct pvr_buffer_descriptor dyn_desc = {
-                  .addr = dyn_addr, .size = dyn_size,
-               };
-               pvr_volcanic_write_dynamic_desc(sh_buf + dst_dw, dyn_desc, dyn_off);
-               if (dyn_patch_count < ARRAY_SIZE(dyn_patches)) {
-                  dyn_patches[dyn_patch_count++] = (struct pvr_volcanic_dyn_sh_patch){
-                     .desc = dyn_desc,
-                     .dst_dw = dst_dw,
-                     .set_idx = (uint8_t)s,
-                     .dyn_idx = (uint8_t)(bind->dynamic_buffer_idx + elem),
-                     .active = (set != NULL && dyn_size != 0U &&
-                                !(dyn_addr == zero_va && dyn_off == 0U &&
-                                  set->dynamic_buffers[bind->dynamic_buffer_idx + elem].addr == 0ULL)),
-                  };
-               }
+            const uint32_t dst_dw =
+               dyn_sh_base + (bind->dynamic_buffer_idx + elem) * 4U;
+            if (dst_dw + 4U > total_sh_dw)
                continue;
+            uint64_t dyn_addr = 0ULL;
+            uint32_t dyn_size = 0U;
+            uint32_t dyn_off = 0U;
+            if (set) {
+               const struct pvr_buffer_descriptor *desc =
+                  &set->dynamic_buffers[bind->dynamic_buffer_idx + elem];
+               dyn_addr = desc->addr;
+               dyn_size = desc->size;
+               dyn_off = desc->size
+                         ? cmd_buffer->draw.gfx_dynamic_offsets[s][bind->dynamic_buffer_idx + elem]
+                         : 0U;
             }
-            const uint32_t src_off = bind->offset + elem * bind->stride;
-            const uint32_t dst_dw = sh_base + src_off / 4U;
-            const bool words_fit = dst_dw < total_sh_dw;
-            switch (bind->type) {
-            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-               if (words_fit && dst_dw + 4U <= total_sh_dw) {
-                  if (set && set->mapping) {
-                     memcpy(sh_buf + dst_dw,
-                            (const uint8_t *)set->mapping + src_off,
-                            16U);
-                  }
-                  if (sh_buf[dst_dw + 0U] == 0U && sh_buf[dst_dw + 1U] == 0U &&
-                      zero_va != 0ULL) {
-                     sh_buf[dst_dw + 0U] = (uint32_t)(zero_va & 0xffffffffULL);
-                     sh_buf[dst_dw + 1U] = (uint32_t)(zero_va >> 32);
-                  }
-               }
-               break;
-            default:
-               if (!pvr_volcanic_upload_static_desc(cmd_buffer,
-                                                    set,
-                                                    bind,
-                                                    elem,
-                                                    set_dw * sizeof(uint32_t),
-                                                    total_sh_dw,
-                                                    sh_base,
-                                                    sh_buf,
-                                                    true))
-                  return false;
-               break;
+            if (dyn_addr == 0ULL && zero_va != 0ULL) {
+               dyn_addr = zero_va;
+               dyn_off = 0U;
+            }
+            const struct pvr_buffer_descriptor dyn_desc = {
+               .addr = dyn_addr, .size = dyn_size,
+            };
+            pvr_volcanic_write_dynamic_desc(sh_buf + dst_dw, dyn_desc, dyn_off);
+            if (dyn_patch_count < ARRAY_SIZE(dyn_patches)) {
+               dyn_patches[dyn_patch_count++] = (struct pvr_volcanic_dyn_sh_patch){
+                  .desc = dyn_desc,
+                  .dst_dw = dst_dw,
+                  .set_idx = (uint8_t)s,
+                  .dyn_idx = (uint8_t)(bind->dynamic_buffer_idx + elem),
+                  .active = (set != NULL && dyn_size != 0U &&
+                             !(dyn_addr == zero_va && dyn_off == 0U &&
+                               set->dynamic_buffers[bind->dynamic_buffer_idx + elem].addr == 0ULL)),
+               };
             }
          }
       }
+   }
+   for (uint32_t d = 0U; d < ubo_sh->desc_count; d++) {
+      if (!pvr_volcanic_write_shared_desc(cmd_buffer, pipe_layout, &ubo_sh->descs[d],
+                                          zero_va, sh_buf, total_sh_dw))
+         return false;
    }
 
    if (use_template) {

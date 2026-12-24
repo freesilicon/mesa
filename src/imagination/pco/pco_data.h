@@ -193,10 +193,24 @@ typedef struct _pco_ubo_sh_span {
    uint16_t desc_sh; /** Graphics descriptor in the patched stage SH image. */
 } pco_ubo_sh_span;
 
+#define PCO_VOLCANIC_MAX_DESC_SH 64U
+
+/** Shared registers of a descriptor binding that a draw uses. */
+typedef struct _pco_desc_sh {
+   uint16_t set;
+   uint16_t binding;
+   uint16_t sh_start;
+   uint16_t dwords; /** Size of each descriptor, without what no shader reads. */
+} pco_desc_sh;
+
 typedef struct _pco_gfx_ubo_sh {
    unsigned count;
    /* Pixel PDS has room for 31 bursts: two per span and one tail. */
    pco_ubo_sh_span spans[15];
+
+   /** Where the descriptors are, apart from dynamic buffers. */
+   unsigned desc_count;
+   pco_desc_sh descs[PCO_VOLCANIC_MAX_DESC_SH];
 } pco_gfx_ubo_sh;
 
 /** PCO compute shader-specific data. */
