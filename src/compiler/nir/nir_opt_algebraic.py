@@ -4295,6 +4295,11 @@ late_optimizations += [
   (('bcsel', ('ige', 'a@32', 0), 'b@32', 'c@32'), ('i32csel_ge', a, b, c), "options->has_fused_comp_and_csel && !options->no_integers"),
   (('bcsel', ('ige', 0, 'a@32'), 'b@32', 'c@32'), ('i32csel_gt', a, c, b), "options->has_fused_comp_and_csel && !options->no_integers"),
 
+  # An ordered comparison rejects NaN as well as both signs of zero.
+  # Fold the NaN fixup and max together, after min/max lowering.
+  (('bcsel', ('fneu', 'a@32', a), 0.0, ('fmax(is_used_once)', a, 0.0)),
+   ('fcsel_gt(preserve_nan_inf_sz)', a, a, 0.0), "options->has_fused_comp_and_csel"),
+
   (('bcsel', ('flt', 0, 'a@32'), 'b@32', 'c@32'), ('fcsel_gt', a, b, c), "options->has_fused_comp_and_csel"),
   (('bcsel', ('flt', 'a@32', 0), 'b@32', 'c@32'), ('fcsel_gt', ('fneg', a), b, c), "options->has_fused_comp_and_csel"),
   (('bcsel', ('fge', 'a@32', 0), 'b@32', 'c@32'), ('fcsel_ge', a, b, c), "options->has_fused_comp_and_csel"),
