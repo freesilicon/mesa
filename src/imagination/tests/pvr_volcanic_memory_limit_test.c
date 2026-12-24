@@ -732,6 +732,52 @@ static void test_wait_for_batch(struct pvr_winsys_ops *ops)
    vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
 }
 
+/* Shared memory counts towards the same limit as scratch space. Submitting has
+ * to wait for such a batch, too, if its buffer is what is in the way.
+ */
+static void test_submit_waits_for_batch(struct pvr_winsys_ops *ops)
+{
+   struct pvr_device *dev = pvr_device_from_handle(device);
+   const uint64_t no_shmem_size = scratch_bytes(no_shmem_pipeline);
+   VkCommandBuffer cmds[2];
+
+   drop_unused_scratch();
+   alloc_cmds(cmds, 2);
+   assert(record_pipeline(cmds[0], no_shmem_pipeline) == VK_SUCCESS);
+
+   ops->compute_submit = submit_unfinished_job;
+   jobs.count = 0;
+   assert(submit(cmds[0]) == VK_SUCCESS);
+   ops->compute_submit = real_ops->compute_submit;
+   assert(jobs.count == 1);
+
+   /* Only the job still needs the smaller buffer. This one has its own. */
+   assert(vk.ResetCommandBuffer(
+             cmds[0], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) ==
+          VK_SUCCESS);
+   assert(record(cmds[1]) == VK_SUCCESS);
+
+   /* No slot is left over or in flight, so the job needs a new one, for which
+    * there is only room once the smaller buffer is gone.
+    */
+   const uint64_t used = p_atomic_read(&dev->scratch_used);
+   assert(used >= scratch_bytes(pipeline) + no_shmem_size);
+   assert(list_is_empty(&dev->compute_shmem_idle_slots));
+   for (unsigned q = 0; q < ARRAY_SIZE(dev->compute_shmem_inflight_slots); q++)
+      assert(list_is_empty(&dev->compute_shmem_inflight_slots[q]));
+   set_scratch_limit(used);
+
+   pthread_t thread;
+   assert(pthread_create(&thread, NULL, finish_jobs, (void *)1) == 0);
+   assert(submit(cmds[1]) == VK_SUCCESS);
+   assert(pthread_join(thread, NULL) == 0);
+   assert(p_atomic_read(&dev->scratch_used) <= used);
+   set_scratch_limit(SCRATCH_LIMIT);
+
+   assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
+   vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
+}
+
 static unsigned allocate_until_failure(VkDeviceMemory *memory, uint64_t size)
 {
    for (unsigned i = 0; i < NUM_ALLOCS; i++) {
@@ -971,6 +1017,7 @@ int main(void)
    test_wait_for_jobs(&ops);
    test_reclaim_completed_batches(&ops);
    test_wait_for_batch(&ops);
+   test_submit_waits_for_batch(&ops);
    test_heap();
 
    dev->ws->ops = real_ops;

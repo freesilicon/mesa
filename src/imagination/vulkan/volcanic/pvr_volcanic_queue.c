@@ -1363,13 +1363,16 @@ pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
 
    /* The number of jobs in flight isn't limited, but the memory for them is.
     * Failing the submission would be fatal to most applications, so wait for
-    * earlier ones to return their slots first.
+    * earlier ones to return their slots first. Scratch buffers count towards
+    * the same limit, and batches keep those, also of jobs without a slot.
     */
    do {
       result =
          pvr_volcanic_shmem_slot_try_acquire(device, required_size, slot_out);
    } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
-            pvr_volcanic_shmem_pool_wait(device));
+            (pvr_volcanic_reclaim_completed_bo_batches(device) ||
+             pvr_volcanic_shmem_pool_wait(device) ||
+             pvr_volcanic_bo_batch_wait(device)));
 
    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
       return vk_errorf(device,
