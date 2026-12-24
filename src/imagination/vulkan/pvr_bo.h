@@ -108,6 +108,11 @@ struct pvr_suballoc_bo {
    pvr_dev_addr_t dev_addr;
    uint64_t offset;
    uint32_t size;
+   /* Bytes actually uploaded into this slice by a command-buffer arena
+    * chunk (<= size; the rest is unused reservation). Maintained by
+    * pvr_volcanic_alloc_arena_aligned().
+    */
+   uint32_t used_size;
 };
 
 /**

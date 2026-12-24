@@ -886,6 +886,7 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
             PVR_DEV_ADDR_OFFSET(allocator->bo->vma->dev_addr, aligned_offset);
          suballoc_bo->offset = aligned_offset;
          suballoc_bo->size = aligned_size;
+         suballoc_bo->used_size = 0;
 
          allocator->next_offset = (uint32_t)(aligned_offset + aligned_size64);
 
@@ -942,6 +943,7 @@ VkResult pvr_bo_suballoc(struct pvr_suballocator *allocator,
    suballoc_bo->dev_addr = allocator->bo->vma->dev_addr;
    suballoc_bo->offset = 0;
    suballoc_bo->size = aligned_size;
+   suballoc_bo->used_size = 0;
 
    allocator->next_offset = aligned_size;
 

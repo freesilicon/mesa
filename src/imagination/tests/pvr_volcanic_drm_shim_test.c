@@ -7132,35 +7132,54 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(p_vkCreateCommandPool(device, &rpool_ci, NULL, &rpool) == VK_SUCCESS);
       VkCommandBufferAllocateInfo rcb_ai = *cb_alloc;
       rcb_ai.commandPool = rpool;
-      rcb_ai.commandBufferCount = 3U;
-      VkCommandBuffer rec_cbs[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+      rcb_ai.commandBufferCount = 64U;
+      VkCommandBuffer rec_cbs[64] = { 0 };
       assert(p_vkAllocateCommandBuffers(device, &rcb_ai, rec_cbs) == VK_SUCCESS);
 
-      /* Record 3 CBs so Slab A (128 KiB) in suballoc_vdm_dce is filled by
-       * rec_cbs[0..1] (64 KiB each) and superseded by rec_cbs[2] (Slab B).
-       * Releasing rec_cbs[0..1] while batch 1 holds a ref cannot cache Slab A
-       * yet; retiring batch 1 on the next submit caches Slab A via
+      /* Record CBs until a fresh 128 KiB slab in suballoc_vdm_dce has been
+       * filled and superseded by the next one. Chunk reservations track the
+       * request size, so the number of buffers needed to fill a slab varies
+       * with the draw; loop until the allocator's current BO has changed
+       * twice instead of assuming a fixed chunk size. The middle slab is
+       * fresh: only buffers recorded in this loop reference it. (The first
+       * slab may still be referenced by earlier phases of this test.)
+       * Releasing the middle-slab buffers while batch 1 holds refs cannot
+       * cache it yet; retiring batch 1 on the next submit caches it via
        * pvr_bo_free_or_cache().
        */
       const VkCommandBufferBeginInfo reuse_begin = {
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       };
-      for (unsigned k = 0U; k < 3U; k++) {
+      struct pvr_bo *slab0 = NULL, *slab1 = NULL;
+      unsigned slab1_first = 0, num_rec = 0;
+      for (unsigned k = 0U; k < 64U; k++) {
          assert(p_vkBeginCommandBuffer(rec_cbs[k], &reuse_begin) == VK_SUCCESS);
          p_vkCmdBeginRenderPass(rec_cbs[k], rp_begin, VK_SUBPASS_CONTENTS_INLINE);
          p_vkCmdBindPipeline(rec_cbs[k], VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pipe);
          p_vkCmdDraw(rec_cbs[k], 3, 1, 0, 0);
          p_vkCmdEndRenderPass(rec_cbs[k]);
          assert(p_vkEndCommandBuffer(rec_cbs[k]) == VK_SUCCESS);
+         num_rec = k + 1U;
+         struct pvr_bo *cur_slab = pvr_q->device->suballoc_vdm_dce.bo;
+         if (!slab0)
+            slab0 = cur_slab;
+         else if (!slab1 && cur_slab && cur_slab != slab0) {
+            slab1 = cur_slab;
+            slab1_first = k;
+         } else if (slab1 && cur_slab && cur_slab != slab1)
+            break;
       }
+      assert(slab0 && slab1 && num_rec < 64U);
+      assert(slab1_first + 1U < num_rec);
+      const unsigned num_slab1 = num_rec - 1U - slab1_first;
 
       VkFence rec_fence = VK_NULL_HANDLE;
       const VkFenceCreateInfo rf_ci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
       assert(p_vkCreateFence(device, &rf_ci, NULL, &rec_fence) == VK_SUCCESS);
       const VkSubmitInfo rec_si = {
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-         .commandBufferCount = 2U,
-         .pCommandBuffers = rec_cbs,
+         .commandBufferCount = num_slab1,
+         .pCommandBuffers = &rec_cbs[slab1_first],
       };
       assert(p_vkQueueSubmit(queue, 1, &rec_si, rec_fence) == VK_SUCCESS);
       assert(p_vkWaitForFences(device, 1, &rec_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
@@ -7168,10 +7187,10 @@ static void check_async_gpu_transfer_and_pipelining(
 
       const uint32_t vdm_cached_before =
          pvr_q->device->suballoc_vdm_dce.bo_cached_count;
-      assert(p_vkResetCommandBuffer(
-         rec_cbs[0], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
-      assert(p_vkResetCommandBuffer(
-         rec_cbs[1], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
+      for (unsigned k = 0U; k < num_slab1; k++)
+         assert(p_vkResetCommandBuffer(
+            rec_cbs[slab1_first + k],
+            VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
 
       assert(p_vkQueueSubmit(queue, 1, &plain_gfx, rec_fence) == VK_SUCCESS);
       assert(p_vkWaitForFences(device, 1, &rec_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
@@ -31715,12 +31734,21 @@ struct test_ubo_dma {
    uint64_t image_va;
 };
 
-static const void *test_upload_map(const struct pvr_volcanic_upload_chunk *chunk,
+/* Uploads from one command buffer may span several chunks; find the
+ * suballocation that owns this address instead of assuming the current
+ * chunk holds it.
+ */
+static const void *test_upload_map(struct pvr_volcanic_cmd_buffer *cmd,
                                    uint64_t va)
 {
-   const struct pvr_suballoc_bo *bo = chunk->bo;
-   assert(bo && va >= bo->dev_addr.addr && va < bo->dev_addr.addr + bo->size);
-   return (const uint8_t *)bo->bo->bo->map + bo->offset + (va - bo->dev_addr.addr);
+   list_for_each_entry(struct pvr_suballoc_bo, sbo,
+                       &cmd->suballoc_bo_list, link) {
+      if (va >= sbo->dev_addr.addr && va < sbo->dev_addr.addr + sbo->size)
+         return (const uint8_t *)sbo->bo->bo->map + sbo->offset +
+                (va - sbo->dev_addr.addr);
+   }
+   assert(0 && "va not found in any upload chunk");
+   return NULL;
 }
 
 /* All shared registers have to be loaded, and the first one always comes from
@@ -31741,7 +31769,7 @@ test_decode_ubo_dma(const struct pvr_volcanic_cmd_buffer *cmd,
    for (unsigned i = 0; i < shareds; i++)
       assert(dma.src[i]);
    dma.image_va = dma.src[0];
-   dma.image = test_upload_map(&cmd->shared_regs_upload, dma.image_va);
+   dma.image = test_upload_map((struct pvr_volcanic_cmd_buffer *)cmd, dma.image_va);
    return dma;
 }
 
@@ -31800,15 +31828,73 @@ static unsigned test_dispatch_bursts(const struct pvr_volcanic_pipeline *p,
    return n;
 }
 
-/* Find the DMA program of a pre-pass among what a draw has uploaded, by the
- * transfer for its first preloaded constants. Return the end of the program.
+/* Copy the PDS-heap uploads at and after the cursor chunk into one
+ * contiguous stream, in allocation order. A draw's uploads may span
+ * several chunks (the DMA bursts and the constant pool can land in
+ * different ones), but their order in the stream is the upload order.
  */
-static const uint32_t *
+static uint32_t *
+test_pds_upload_stream(const struct pvr_volcanic_cmd_buffer *cmd,
+                       const struct pvr_suballoc_bo *cursor_sbo,
+                       uint32_t cursor_off, unsigned *nwords_out)
+{
+   const struct pvr_suballoc_bo *sbos[1024];
+   unsigned n_sbos = 0;
+   list_for_each_entry(struct pvr_suballoc_bo, sbo,
+                       &((struct pvr_volcanic_cmd_buffer *)cmd)->suballoc_bo_list,
+                       link) {
+      if (sbo->bo->vma->heap == cmd->device->heaps.pds_heap &&
+          n_sbos < ARRAY_SIZE(sbos))
+         sbos[n_sbos++] = sbo;
+   }
+   unsigned first = 0;
+   if (cursor_sbo) {
+      while (first < n_sbos && sbos[first] != cursor_sbo)
+         first++;
+      assert(first < n_sbos);
+   }
+   /* Only bytes actually uploaded belong in the stream; each chunk's
+    * unused reservation tail is skipped, exactly as it was packed out
+    * when all uploads shared one chunk.
+    */
+   size_t total = 0;
+   for (unsigned i = first; i < n_sbos; i++) {
+      const uint32_t used = sbos[i] == cmd->shared_pds_upload.bo
+         ? cmd->shared_pds_upload.next_offset
+         : (sbos[i]->used_size ? sbos[i]->used_size : sbos[i]->size);
+      total += used > (i == first ? cursor_off : 0)
+         ? used - (i == first ? cursor_off : 0) : 0;
+   }
+   uint32_t *stream = malloc(total ? total : 4);
+   assert(stream);
+   size_t at = 0;
+   for (unsigned i = first; i < n_sbos; i++) {
+      const uint32_t used = sbos[i] == cmd->shared_pds_upload.bo
+         ? cmd->shared_pds_upload.next_offset
+         : (sbos[i]->used_size ? sbos[i]->used_size : sbos[i]->size);
+      const uint32_t skip = i == first ? cursor_off : 0;
+      if (used <= skip)
+         continue;
+      memcpy((uint8_t *)stream + at,
+             (const uint8_t *)sbos[i]->bo->bo->map + sbos[i]->offset + skip,
+             used - skip);
+      at += used - skip;
+   }
+   *nwords_out = (unsigned)(at / 4);
+   return stream;
+}
+
+/* Find the DMA program of a pre-pass among what a draw has uploaded, by the
+ * transfer for its first preloaded constants. Scans the upload stream
+ * forward from *cursor_words and advances it past the program.
+ */
+static void
 test_check_prepass_dma(const struct pvr_volcanic_cmd_buffer *cmd,
                        const struct pvr_volcanic_pipeline *p,
-                       const uint32_t *data, const uint32_t *end,
                        const struct pvr_buffer_descriptor ubos[2][4],
-                       const struct pvr_buffer_descriptor dyn[2])
+                       const struct pvr_buffer_descriptor dyn[2],
+                       const uint32_t *stream, unsigned nwords,
+                       unsigned *cursor_words)
 {
    const unsigned count = p->compute.ubo_sh_span_count;
    unsigned first = 0;
@@ -31822,11 +31908,14 @@ test_check_prepass_dma(const struct pvr_volcanic_cmd_buffer *cmd,
    const unsigned index = test_dispatch_bursts(p, first, ubos);
    const unsigned bursts = test_dispatch_bursts(p, count, ubos) +
                            DIV_ROUND_UP(p->compute.const_pool_count, 64U);
-   for (; data + 4 * bursts <= end; data += 4) {
+
+   for (unsigned off = *cursor_words; off + 4 * bursts <= nwords; off += 4) {
+      const uint32_t *data = stream + off;
       const uint32_t *burst = data + 4 * index;
       if ((burst[0] | ((uint64_t)burst[1] << 32)) != va ||
           ((burst[2] >> 13) & 0x1fff) != sp->sh_start)
          continue;
+
       const struct test_ubo_dma dma =
          test_decode_ubo_dma(cmd, data, bursts, p->compute.usc_shareds);
       test_check_ubo_spans(&dma, p->compute.ubo_sh_spans, count, ubos);
@@ -31835,10 +31924,10 @@ test_check_prepass_dma(const struct pvr_volcanic_cmd_buffer *cmd,
          assert(desc[2] == dyn[j].size && desc[3] == 0);
          assert(!desc[2] || (desc[0] | ((uint64_t)desc[1] << 32)) == dyn[j].addr);
       }
-      return data + 4 * bursts;
+      *cursor_words = off + 4 * bursts;
+      return;
    }
    assert(!"no DMA program with the current dynamic offsets");
-   return NULL;
 }
 
 /* Compute shaders preload dynamic uniform buffers into shared registers even
@@ -32305,17 +32394,23 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
             const struct pvr_volcanic_upload_chunk *pds = &cmd->shared_pds_upload;
             if (gfx_pass >= 2) {
                /* The second draw reuses the code and uploads just the DMA data. */
-               uint32_t begin = 0;
+               const struct pvr_suballoc_bo *cursor_sbo = NULL;
+               uint32_t cursor_off = 0;
                for (unsigned j = 0; j < 2; j++) {
-                  begin = pds->next_offset;
+                  if (j == 1) {
+                     cursor_sbo = pds->bo;
+                     cursor_off = cursor_sbo ? pds->next_offset : 0;
+                  }
                   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
                }
-               assert(begin < pds->next_offset);
-               const uint32_t *data = test_upload_map(pds, pds->bo->dev_addr.addr + begin);
-               const uint32_t *end = data + (pds->next_offset - begin) / 4;
                const struct pvr_buffer_descriptor rebased[2] = { ubos[0][A], ubos[0][B] };
+               unsigned nwords = 0, cursor_words = 0;
+               uint32_t *stream = test_pds_upload_stream(cmd, cursor_sbo,
+                                                         cursor_off, &nwords);
                for (unsigned j = gfx_pass == 2 ? 0 : 2; j < (gfx_pass == 2 ? 2 : 3); j++)
-                  data = test_check_prepass_dma(cmd, pre[j], data, end, ubos, rebased);
+                  test_check_prepass_dma(cmd, pre[j], ubos, rebased,
+                                         stream, nwords, &cursor_words);
+               free(stream);
                continue;
             }
 
@@ -32336,7 +32431,7 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
                      const uint64_t data_va =
                         cmd->device->heaps.pds_heap->base_addr.addr + tmpl->data_offset;
                      const struct test_ubo_dma dma = test_decode_ubo_dma(
-                        cmd, test_upload_map(&cmd->shared_pds_upload, data_va),
+                        cmd, test_upload_map(cmd, data_va),
                         tmpl->data_dw / 4, progs[s].shareds);
                      test_check_ubo_spans(&dma, progs[s].spans, progs[s].count, ubos);
                      /* Either the address or the last word has the offset. */
@@ -32364,7 +32459,7 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
                                        DIV_ROUND_UP(cp->compute.const_pool_count, 64U);
                assert(bursts <= PVR_VOLCANIC_MAX_DOUTD_BURSTS);
                const struct test_ubo_dma dma = test_decode_ubo_dma(
-                  cmd, test_upload_map(pds, pds->bo->dev_addr.addr + pds->next_offset -
+                  cmd, test_upload_map(cmd, pds->bo->dev_addr.addr + pds->next_offset -
                                                bursts * 16),
                   bursts, progs[0].shareds);
                test_check_ubo_spans(&dma, progs[0].spans, progs[0].count, ubos);
@@ -36253,10 +36348,203 @@ static void check_subgroup_scratch(const char *bvnc)
    fprintf(stderr, "PASS: subgroup scratch for each stage and stride (%s)\n", bvnc);
 }
 
+/* Live recorded command buffers each hold an upload chunk per heap they
+ * upload to. The chunk reservation must track the request size: a flat
+ * 64 KiB reservation charges 64 KiB of heap address space per buffer per
+ * heap, so a few hundred live buffers exhaust a small heap window and
+ * recording fails with VK_ERROR_OUT_OF_DEVICE_MEMORY.
+ */
+static int run_many_live_cbs_child(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, &pdev) == VK_SUCCESS);
+
+   float qprio = 1.0f;
+   VkPhysicalDeviceVulkan11Features feat11 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+      .multiview = VK_TRUE,
+   };
+   VkPhysicalDeviceVulkan13Features feat13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &feat11,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &feat13,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &qprio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+
+   VkImage img = VK_NULL_HANDLE;
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   VkImageView view = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R32_UINT,
+      .extent = { 128U, 128U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+   }, NULL, &img) == VK_SUCCESS);
+   VkMemoryRequirements req;
+   p_vkGetImageMemoryRequirements(device, img, &req);
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size,
+      .memoryTypeIndex = (uint32_t)(ffs((int)req.memoryTypeBits) - 1),
+   }, NULL, &mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, img, mem, 0U) == VK_SUCCESS);
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R32_UINT,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+   }, NULL, &view) == VK_SUCCESS);
+
+   VkCommandPool pool = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .queueFamilyIndex = 0U,
+   }, NULL, &pool) == VK_SUCCESS);
+
+   enum { NUM_CBS = 320 };
+   VkCommandBuffer cmds[NUM_CBS];
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = NUM_CBS,
+   }, cmds) == VK_SUCCESS);
+
+   for (unsigned i = 0U; i < NUM_CBS; i++) {
+      assert(p_vkBeginCommandBuffer(cmds[i], &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cmds[i], &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { 128U, 128U } },
+         .layerCount = 1U,
+         .colorAttachmentCount = 1U,
+         .pColorAttachments = &(VkRenderingAttachmentInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = { .color = { 0.0f, 0.0f, 0.0f, 0.0f } },
+         },
+      });
+      p_vkCmdEndRendering(cmds[i]);
+      assert(p_vkEndCommandBuffer(cmds[i]) == VK_SUCCESS);
+   }
+
+   /* Sum the upload-chunk reservations held by all live buffers in the
+    * general and DCE heaps. Recording a clear pass uploads only a few
+    * hundred bytes per buffer, so the reservations must stay in the KiB
+    * range per buffer: 320 buffers at a flat 64 KiB reservation would
+    * charge 40 MiB across the two heaps.
+    */
+   uint64_t reserved = 0;
+   for (unsigned i = 0U; i < NUM_CBS; i++) {
+      struct pvr_volcanic_cmd_buffer *drv =
+         pvr_volcanic_cmd_buffer_from_handle(cmds[i]);
+      list_for_each_entry(struct pvr_suballoc_bo, sbo,
+                          &drv->suballoc_bo_list, link) {
+         struct pvr_winsys_heap *heap = sbo->bo->vma->heap;
+         if (heap == drv->device->heaps.general_heap ||
+             heap == drv->device->heaps.vdm_dce_heap)
+            reserved += sbo->size;
+      }
+   }
+   printf("many_live_cbs reserved=%" PRIu64 " bytes for %u cbs\n",
+          reserved, NUM_CBS);
+   assert(reserved > 0);
+   assert(reserved < 8ULL * 1024ULL * 1024ULL);
+
+   p_vkFreeCommandBuffers(device, pool, NUM_CBS, cmds);
+   p_vkDestroyCommandPool(device, pool, NULL);
+   p_vkDestroyImageView(device, view, NULL);
+   p_vkDestroyImage(device, img, NULL);
+   p_vkFreeMemory(device, mem, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   return 0;
+}
+
+static void check_many_live_cbs(void)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
+      assert(setenv("PVR_TEST_MANY_LIVE_CBS_CHILD", "1", 1) == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
    if (getenv("PVR_TEST_SAMPLE_COEFF_CHILD"))
       return run_sample_coeff_child();
+   if (getenv("PVR_TEST_MANY_LIVE_CBS_CHILD"))
+      return run_many_live_cbs_child();
    if (getenv("PVR_TEST_GS_BATCH_CHILD"))
       return run_gs_subcmd_batching_child();
    if (getenv("PVR_TEST_DIRECT_GS_HW_IND_CHILD"))
@@ -36358,6 +36646,7 @@ int main(void)
    check_dynamic_render_ds_barrier_and_dont_care_split();
    check_eot_cache_and_coalesced_dce_upload();
    check_cmdbuf_rec_hotpaths();
+   check_many_live_cbs();
    check_draw_reset_pbe_lut();
    check_mrt_cache_rec_cuts();
    check_export_cache_coherency();

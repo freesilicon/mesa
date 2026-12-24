@@ -632,25 +632,25 @@ pvr_volcanic_alloc_arena_aligned(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    }
 
    /* Retain every chunk until reset, including those no longer current.
-    * Oversized outliers allocate a standalone suballoc without discarding the
-    * remaining free space in the active chunk.
+    * The new allocation always becomes the current chunk, sized to hold
+    * the request, so the chunk state describes the most recent upload.
     */
    struct pvr_suballoc_bo *bo;
-   const bool oversized = aligned_size > default_chunk_size;
-   const uint32_t chunk_size = oversized ? aligned_size : default_chunk_size;
+   const uint32_t chunk_size = MAX2(default_chunk_size, aligned_size);
    VkResult result = pvr_bo_suballoc(allocator, chunk_size, align, false, &bo);
    if (result != VK_SUCCESS) {
       cmd_buffer->status = result;
       return PVR_DEV_ADDR_INVALID;
    }
 
+   if (chunk->bo)
+      chunk->bo->used_size = chunk->next_offset;
    list_addtail(&bo->link, &cmd_buffer->suballoc_bo_list);
-   if (!oversized) {
-      *chunk = (struct pvr_volcanic_upload_chunk){
-         .bo = bo,
-         .next_offset = aligned_size,
-      };
-   }
+   *chunk = (struct pvr_volcanic_upload_chunk){
+      .bo = bo,
+      .next_offset = aligned_size,
+   };
+   bo->used_size = aligned_size;
 
    if (map_out)
       *map_out = pvr_bo_suballoc_get_map_addr(bo);
@@ -668,8 +668,23 @@ pvr_volcanic_alloc_upload_aligned(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    void *map = NULL;
    /* An expansion lives for a single render pass rather than an entire
     * command buffer. Pack small passes into the same backing BO.
+    *
+    * A chunk is a reservation: every live recorded command buffer holds
+    * one chunk per heap it uploads to until it is reset, so a flat 64 KiB
+    * reservation charges 64 KiB of heap address space per command buffer
+    * per heap. A few hundred live buffers exhaust a small heap window
+    * (256 buffers x 64 KiB = 16 MiB) and recording starts failing with
+    * VK_ERROR_OUT_OF_DEVICE_MEMORY even though only a few KiB per buffer
+    * are actually uploaded. Size the reservation to the request instead,
+    * rounded up to a page: small uploads pack by the KiB and large ones
+    * keep the old granularity.
     */
-   const uint32_t chunk_size = cmd_buffer->expand_queue ? 4096U : 65536U;
+   uint32_t chunk_size = 4096U;
+   if (!cmd_buffer->expand_queue) {
+      const uint64_t want =
+         ALIGN_POT((uint64_t)MAX2(size, (size_t)4096U), (uint64_t)4096U);
+      chunk_size = (uint32_t)MIN2(want, (uint64_t)65536U);
+   }
    *addr = pvr_volcanic_alloc_arena_aligned(cmd_buffer, chunk, allocator,
                                             chunk_size, size, alignment, &map);
    return map;
