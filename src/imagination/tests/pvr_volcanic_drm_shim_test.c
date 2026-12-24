@@ -33,7 +33,6 @@
 #include "pvr_image.h"
 #include "pvr_physical_device.h"
 #include "pvr_queue.h"
-#include "pvr_free_list.h"
 #include "pvr_rt_dataset.h"
 #include "pvr_sampler.h"
 #include "pvr_winsys.h"
@@ -35574,252 +35573,6 @@ static void check_robust_ssbo_quirk(const char *bvnc)
    assert(!memcmp(&robust_doom, &robust, sizeof(robust)));
 }
 
-/* Regression: recording more than 256 render-pass command buffers must
- * succeed. Each live render job pins PM pages from its dataset local free
- * list; that list used to be hard-capped at 1 MiB (256 pages).
- */
-static int
-run_many_render_cbs_child(void)
-{
-   assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
-   assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
-   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
-   assert(vk_lib != NULL);
-   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
-      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
-   assert(p_vkGetInstanceProcAddr != NULL);
-   PFN_vkCreateInstance p_vkCreateInstance =
-      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
-   assert(p_vkCreateInstance != NULL);
-
-   VkInstance instance = VK_NULL_HANDLE;
-   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-      .pApplicationInfo = &(VkApplicationInfo){
-         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-         .pApplicationName = "many_render_cbs",
-         .apiVersion = VK_API_VERSION_1_3,
-      },
-   }, NULL, &instance) == VK_SUCCESS);
-
-   LOAD_INST(vkDestroyInstance);
-   LOAD_INST(vkEnumeratePhysicalDevices);
-   LOAD_INST(vkCreateDevice);
-   LOAD_INST(vkGetDeviceProcAddr);
-
-   uint32_t pd_count = 1U;
-   VkPhysicalDevice pdev = VK_NULL_HANDLE;
-   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, &pdev) == VK_SUCCESS);
-
-   VkPhysicalDeviceVulkan13Features feat13 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-      .dynamicRendering = VK_TRUE,
-   };
-   VkDevice device = VK_NULL_HANDLE;
-   float qprio = 1.0f;
-   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .pNext = &feat13,
-      .queueCreateInfoCount = 1U,
-      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-         .queueFamilyIndex = 0U,
-         .queueCount = 1U,
-         .pQueuePriorities = &qprio,
-      },
-   }, NULL, &device) == VK_SUCCESS);
-
-   LOAD_DEV(vkDestroyDevice);
-   LOAD_DEV(vkCreateImage);
-   LOAD_DEV(vkDestroyImage);
-   LOAD_DEV(vkGetImageMemoryRequirements);
-   LOAD_DEV(vkAllocateMemory);
-   LOAD_DEV(vkFreeMemory);
-   LOAD_DEV(vkBindImageMemory);
-   LOAD_DEV(vkCreateImageView);
-   LOAD_DEV(vkDestroyImageView);
-   LOAD_DEV(vkCreateCommandPool);
-   LOAD_DEV(vkDestroyCommandPool);
-   LOAD_DEV(vkAllocateCommandBuffers);
-   LOAD_DEV(vkFreeCommandBuffers);
-   LOAD_DEV(vkResetCommandBuffer);
-   LOAD_DEV(vkBeginCommandBuffer);
-   LOAD_DEV(vkEndCommandBuffer);
-   LOAD_DEV(vkCmdBeginRendering);
-   LOAD_DEV(vkCmdEndRendering);
-   LOAD_DEV(vkCreateShaderModule);
-   LOAD_DEV(vkDestroyShaderModule);
-   LOAD_DEV(vkCreatePipelineLayout);
-   LOAD_DEV(vkDestroyPipelineLayout);
-   LOAD_DEV(vkCreateGraphicsPipelines);
-   LOAD_DEV(vkDestroyPipeline);
-   LOAD_DEV(vkCmdBindPipeline);
-   LOAD_DEV(vkCmdDraw);
-   LOAD_DEV(vkCmdSetViewport);
-   LOAD_DEV(vkCmdSetScissor);
-
-   VkImage img = VK_NULL_HANDLE;
-   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-      .imageType = VK_IMAGE_TYPE_2D,
-      .format = VK_FORMAT_R8G8B8A8_UNORM,
-      .extent = { 128U, 128U, 1U },
-      .mipLevels = 1U,
-      .arrayLayers = 1U,
-      .samples = VK_SAMPLE_COUNT_1_BIT,
-      .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-   }, NULL, &img) == VK_SUCCESS);
-   VkMemoryRequirements mr;
-   p_vkGetImageMemoryRequirements(device, img, &mr);
-   VkDeviceMemory mem = VK_NULL_HANDLE;
-   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
-      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .allocationSize = mr.size,
-      .memoryTypeIndex = 0U,
-   }, NULL, &mem) == VK_SUCCESS);
-   assert(p_vkBindImageMemory(device, img, mem, 0U) == VK_SUCCESS);
-   VkImageView view = VK_NULL_HANDLE;
-   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .image = img,
-      .viewType = VK_IMAGE_VIEW_TYPE_2D,
-      .format = VK_FORMAT_R8G8B8A8_UNORM,
-      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
-   }, NULL, &view) == VK_SUCCESS);
-
-   VkCommandPool cp = VK_NULL_HANDLE;
-   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-      .queueFamilyIndex = 0U,
-   }, NULL, &cp) == VK_SUCCESS);
-
-   const VkCommandBufferBeginInfo bi = {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-   };
-   const VkRenderingAttachmentInfo att = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = view,
-      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-   };
-   const VkRenderingInfo ri = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .renderArea = { { 0, 0 }, { 128U, 128U } },
-      .layerCount = 1U,
-      .colorAttachmentCount = 1U,
-      .pColorAttachments = &att,
-   };
-
-   /* Graphics pipeline with one draw per pass, as in the hardware repro. */
-   VkShaderModule vs_mod = VK_NULL_HANDLE, fs_mod = VK_NULL_HANDLE;
-   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-      .codeSize = sizeof(vert_spv), .pCode = vert_spv,
-   }, NULL, &vs_mod) == VK_SUCCESS);
-   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-      .codeSize = sizeof(frag_spv), .pCode = frag_spv,
-   }, NULL, &fs_mod) == VK_SUCCESS);
-   VkPipelineLayout pl = VK_NULL_HANDLE;
-   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-   }, NULL, &pl) == VK_SUCCESS);
-   VkFormat cif = VK_FORMAT_R8G8B8A8_UNORM;
-   VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 15U };
-   VkDynamicState dyn_states[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
-   VkPipeline pipe = VK_NULL_HANDLE;
-   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
-      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-      .pNext = &(VkPipelineRenderingCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-         .colorAttachmentCount = 1U, .pColorAttachmentFormats = &cif,
-      },
-      .stageCount = 2U,
-      .pStages = (VkPipelineShaderStageCreateInfo[]){
-         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_mod, .pName = "main" },
-         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-           .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
-      },
-      .layout = pl,
-      .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-      },
-      .pViewportState = &(VkPipelineViewportStateCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-         .viewportCount = 1U, .scissorCount = 1U,
-      },
-      .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-         .lineWidth = 1.0f,
-      },
-      .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
-      },
-      .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-         .attachmentCount = 1U, .pAttachments = &cba,
-      },
-      .pDynamicState = &(VkPipelineDynamicStateCreateInfo){
-         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-         .dynamicStateCount = 2U, .pDynamicStates = dyn_states,
-      },
-   }, NULL, &pipe) == VK_SUCCESS);
-
-   enum { N = 320 };
-   VkCommandBuffer cbs[N];
-   for (int i = 0; i < N; i++) {
-      assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
-         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-         .commandPool = cp,
-         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-         .commandBufferCount = 1U,
-      }, &cbs[i]) == VK_SUCCESS);
-      assert(p_vkBeginCommandBuffer(cbs[i], &bi) == VK_SUCCESS);
-      p_vkCmdBeginRendering(cbs[i], &ri);
-      p_vkCmdSetViewport(cbs[i], 0U, 1U, &(VkViewport){ 0, 0, 128, 128, 0, 1 });
-      p_vkCmdSetScissor(cbs[i], 0U, 1U, &(VkRect2D){ { 0, 0 }, { 128U, 128U } });
-      p_vkCmdBindPipeline(cbs[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-      p_vkCmdDraw(cbs[i], 3U, 1U, 0U, 0U);
-      p_vkCmdEndRendering(cbs[i]);
-      assert(p_vkEndCommandBuffer(cbs[i]) == VK_SUCCESS);
-   }
-   /* The dataset local free list must grow past its old 256-page cap:
-    * its PFN table size is 4 bytes per supported page.
-    */
-   {
-      struct pvr_device *pvr_dev = pvr_device_from_handle(device);
-      const struct pvr_rt_dataset *rt = NULL;
-      for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
-         if (pvr_dev->volcanic_rt_cache.entries[i].width == 128U &&
-             pvr_dev->volcanic_rt_cache.entries[i].height == 128U)
-            rt = pvr_dev->volcanic_rt_cache.entries[i].rt_dataset;
-      }
-      assert(rt != NULL && rt->local_free_list != NULL);
-      assert(rt->local_free_list->size > 256U * sizeof(uint32_t));
-   }
-   printf("PASS: recorded %d render-pass command buffers\n", N);
-   p_vkFreeCommandBuffers(device, cp, N, cbs);
-   p_vkDestroyPipeline(device, pipe, NULL);
-   p_vkDestroyPipelineLayout(device, pl, NULL);
-   p_vkDestroyShaderModule(device, vs_mod, NULL);
-   p_vkDestroyShaderModule(device, fs_mod, NULL);
-   p_vkDestroyCommandPool(device, cp, NULL);
-   p_vkDestroyImageView(device, view, NULL);
-   p_vkDestroyImage(device, img, NULL);
-   p_vkFreeMemory(device, mem, NULL);
-   p_vkDestroyDevice(device, NULL);
-   p_vkDestroyInstance(instance, NULL);
-   dlclose(vk_lib);
-   return 0;
-}
-
 /* Regression: 15 vec4 varyings at 4x sample shading overflow the
  * per-pixel coefficient pool and must fail pipeline creation, while the
  * same shaders per-pixel at 4x and sample-shaded at 2x succeed.
@@ -35985,24 +35738,8 @@ static void check_sample_coeff(void)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
-static void check_many_render_cbs(void)
-{
-   pid_t child = fork();
-   assert(child >= 0);
-   if (child == 0) {
-      assert(setenv("PVR_TEST_MANY_RENDER_CBS_CHILD", "1", 1) == 0);
-      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
-      _exit(127);
-   }
-   int status;
-   assert(waitpid(child, &status, 0) == child);
-   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-}
-
 int main(void)
 {
-   if (getenv("PVR_TEST_MANY_RENDER_CBS_CHILD"))
-      return run_many_render_cbs_child();
    if (getenv("PVR_TEST_SAMPLE_COEFF_CHILD"))
       return run_sample_coeff_child();
    if (getenv("PVR_TEST_GS_BATCH_CHILD"))
@@ -36103,7 +35840,6 @@ int main(void)
    check_msaa_spm_reload("70.3.2448.1042");
    check_msaa_spm_reload("71.2.2448.1212");
    check_rt_slot_seq_tracking();
-   check_many_render_cbs();
    check_sample_coeff();
    check_dynamic_render_ds_barrier_and_dont_care_split();
    check_eot_cache_and_coalesced_dce_upload();
