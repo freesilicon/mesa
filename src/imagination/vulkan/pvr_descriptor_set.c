@@ -55,6 +55,9 @@
 #include "vk_util.h"
 #include "vulkan/util/vk_enum_to_str.h"
 
+/* Larger sets have no copy in host memory, and stay in memory for all shaders. */
+#define PVR_MAX_HOST_DESCRIPTOR_SET_SIZE 16384U
+
 static bool
 binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
 {
@@ -358,11 +361,17 @@ VkResult pvr_CreateDescriptorSetLayout(
       }
    }
 
+   const bool changes_after_recording =
+      layout->has_update_after_bind || layout->has_variable_descriptor_count ||
+      layout->has_mutable_descriptor;
    layout->in_memory =
       is_volcanic &&
       !(layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) &&
-      (layout->has_update_after_bind || layout->has_variable_descriptor_count ||
-       layout->has_mutable_descriptor || layout->size > 512U);
+      (changes_after_recording || layout->size > 512U);
+   layout->in_memory_for_size =
+      layout->in_memory && !changes_after_recording &&
+      (layout->stage_flags & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)) &&
+      layout->size <= PVR_MAX_HOST_DESCRIPTOR_SET_SIZE;
 
    assert(dynamic_buffer_count == dynamic_buffer_idx);
 
@@ -600,13 +609,15 @@ pvr_descriptor_set_create(struct pvr_device *device,
    /* Volcanic reads small static descriptors repeatedly while assembling
     * shared registers. Keep those bytes in ordinary host memory rather than
     * reading the pool BO on every cache miss. In-memory layouts (including
-    * variable counts and update-after-bind) keep just the pool mapping.
+    * variable counts and update-after-bind) keep just the pool mapping, unless
+    * draws may read them as well.
     */
    const bool host_only =
       ((pool->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT) != 0) ||
       ((layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_HOST_ONLY_POOL_BIT_EXT) != 0);
    const size_t host_size =
-      arch == PVR_DEVICE_ARCH_VOLCANIC && !layout->in_memory && !host_only
+      arch == PVR_DEVICE_ARCH_VOLCANIC &&
+            (!layout->in_memory || layout->in_memory_for_size) && !host_only
          ? layout->size
          : 0;
    VkResult result;

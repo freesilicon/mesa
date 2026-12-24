@@ -2219,8 +2219,7 @@ static bool clamp_volcanic_vector_offset(nir_builder *b,
 }
 
 static const pco_binding_data *volcanic_load_binding(const nir_intrinsic_instr *intr,
-                                                     const pco_common_data *common,
-                                                     bool *in_memory)
+                                                     const pco_common_data *common)
 {
    nir_scalar scalar = nir_scalar_resolved(intr->src[0].ssa, 0);
    if (!nir_scalar_is_intrinsic(scalar))
@@ -2241,7 +2240,6 @@ static const pco_binding_data *volcanic_load_binding(const nir_intrinsic_instr *
    const pco_descriptor_set_data *ds = &common->desc_sets[set];
    if (!ds->bindings || binding >= ds->binding_count)
       return NULL;
-   *in_memory = ds->in_memory && ds->bindings[binding].offset != ~0U;
    return &ds->bindings[binding];
 }
 
@@ -2252,12 +2250,11 @@ static bool volcanic_bounded_ubo(const nir_intrinsic_instr *intr,
        intr->def.num_components != 1 || nir_intrinsic_align(intr) < 4)
       return false;
 
-   bool in_memory;
-   const pco_binding_data *binding = volcanic_load_binding(intr, common, &in_memory);
+   const pco_binding_data *binding = volcanic_load_binding(intr, common);
    return binding && binding->ubo_sh_eligible;
 }
 
-/* A read-only dword of a storage buffer whose descriptor is in memory. */
+/* A read-only dword of a storage buffer. */
 static bool volcanic_block_ssbo(nir_intrinsic_instr *intr,
                                 const pco_common_data *common)
 {
@@ -2266,8 +2263,7 @@ static bool volcanic_block_ssbo(nir_intrinsic_instr *intr,
        nir_intrinsic_offset_shift(intr) != 0 || !nir_intrinsic_can_reorder(intr))
       return false;
 
-   bool in_memory;
-   return volcanic_load_binding(intr, common, &in_memory) && in_memory;
+   return volcanic_load_binding(intr, common) != NULL;
 }
 
 /* offset = (base << shift) + a constant, or only a constant. */
@@ -4202,6 +4198,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (is_volcanic) {
       NIR_PASS(_, nir, pco_nir_share_image_desc_loads);
+      if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(_, nir, pco_nir_batch_image_desc_loads, data);
       if (data->common.null_descriptor) {
          /* Equal checks have to be the same value to be recognized. */
          NIR_PASS(_, nir, nir_opt_cse);
