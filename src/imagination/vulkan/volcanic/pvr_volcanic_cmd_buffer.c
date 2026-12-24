@@ -15292,9 +15292,12 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
       pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
 
    /* Pass 1: VS + TCS + count. */
+   const uint32_t group_patches =
+      pipe->graphics.tcs_cs_pipeline->compute.workgroup_size[0] /
+      pipe->graphics.tess_tcs_out_cp;
    pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
                                       pipe->graphics.tcs_cs_pipeline,
-                                      patch_count, 1U, 1U,
+                                      DIV_ROUND_UP(patch_count, group_patches), 1U, 1U,
                                       true, params_addr.addr);
    if (cmd->status != VK_SUCCESS)
       return cmd->status;

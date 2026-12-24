@@ -27433,6 +27433,111 @@ check_fs_subgroups_and_ssc(void)
    fprintf(stderr, "PASS: FS subgroups and SSC (32/64/128)\n");
 }
 
+/* glslangValidator -V -g0:
+ *
+ * #version 450
+ * layout(vertices = 1) out;
+ * layout(location = 0) in vec4 in_color[];
+ * layout(location = 0) out vec4 out_color[];
+ * layout(location = 1) patch out vec4 out_patch;
+ * layout(push_constant) uniform Push { float level; };
+ * void main()
+ * {
+ *    gl_out[gl_InvocationID].gl_Position = gl_in[0].gl_Position;
+ *    out_color[gl_InvocationID] = in_color[0];
+ *    out_patch = in_color[0].wzyx;
+ *    for (int i = 0; i < 4; i++)
+ *       gl_TessLevelOuter[i] = level;
+ *    gl_TessLevelInner[0] = level;
+ * }
+ */
+static const uint32_t tess_single_cp_tesc_spv[] = {
+   0x07230203, 0x00010000, 0x0008000b, 0x0000004e, 0x00000000, 0x00020011, 0x00000003, 0x0006000b,
+   0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+   0x000d000f, 0x00000001, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000e, 0x00000011, 0x00000018,
+   0x00000020, 0x00000024, 0x00000028, 0x0000003a, 0x0000004a, 0x00040010, 0x00000004, 0x0000001a,
+   0x00000001, 0x00030047, 0x0000000b, 0x00000002, 0x00050048, 0x0000000b, 0x00000000, 0x0000000b,
+   0x00000000, 0x00050048, 0x0000000b, 0x00000001, 0x0000000b, 0x00000001, 0x00050048, 0x0000000b,
+   0x00000002, 0x0000000b, 0x00000003, 0x00050048, 0x0000000b, 0x00000003, 0x0000000b, 0x00000004,
+   0x00040047, 0x00000011, 0x0000000b, 0x00000008, 0x00030047, 0x00000014, 0x00000002, 0x00050048,
+   0x00000014, 0x00000000, 0x0000000b, 0x00000000, 0x00050048, 0x00000014, 0x00000001, 0x0000000b,
+   0x00000001, 0x00050048, 0x00000014, 0x00000002, 0x0000000b, 0x00000003, 0x00050048, 0x00000014,
+   0x00000003, 0x0000000b, 0x00000004, 0x00040047, 0x00000020, 0x0000001e, 0x00000000, 0x00040047,
+   0x00000024, 0x0000001e, 0x00000000, 0x00030047, 0x00000028, 0x0000000f, 0x00040047, 0x00000028,
+   0x0000001e, 0x00000001, 0x00040047, 0x0000003a, 0x0000000b, 0x0000000b, 0x00030047, 0x0000003a,
+   0x0000000f, 0x00030047, 0x0000003c, 0x00000002, 0x00050048, 0x0000003c, 0x00000000, 0x00000023,
+   0x00000000, 0x00040047, 0x0000004a, 0x0000000b, 0x0000000c, 0x00030047, 0x0000004a, 0x0000000f,
+   0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020,
+   0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040015, 0x00000008, 0x00000020, 0x00000000,
+   0x0004002b, 0x00000008, 0x00000009, 0x00000001, 0x0004001c, 0x0000000a, 0x00000006, 0x00000009,
+   0x0006001e, 0x0000000b, 0x00000007, 0x00000006, 0x0000000a, 0x0000000a, 0x0004001c, 0x0000000c,
+   0x0000000b, 0x00000009, 0x00040020, 0x0000000d, 0x00000003, 0x0000000c, 0x0004003b, 0x0000000d,
+   0x0000000e, 0x00000003, 0x00040015, 0x0000000f, 0x00000020, 0x00000001, 0x00040020, 0x00000010,
+   0x00000001, 0x0000000f, 0x0004003b, 0x00000010, 0x00000011, 0x00000001, 0x0004002b, 0x0000000f,
+   0x00000013, 0x00000000, 0x0006001e, 0x00000014, 0x00000007, 0x00000006, 0x0000000a, 0x0000000a,
+   0x0004002b, 0x00000008, 0x00000015, 0x00000020, 0x0004001c, 0x00000016, 0x00000014, 0x00000015,
+   0x00040020, 0x00000017, 0x00000001, 0x00000016, 0x0004003b, 0x00000017, 0x00000018, 0x00000001,
+   0x00040020, 0x00000019, 0x00000001, 0x00000007, 0x00040020, 0x0000001c, 0x00000003, 0x00000007,
+   0x0004001c, 0x0000001e, 0x00000007, 0x00000009, 0x00040020, 0x0000001f, 0x00000003, 0x0000001e,
+   0x0004003b, 0x0000001f, 0x00000020, 0x00000003, 0x0004001c, 0x00000022, 0x00000007, 0x00000015,
+   0x00040020, 0x00000023, 0x00000001, 0x00000022, 0x0004003b, 0x00000023, 0x00000024, 0x00000001,
+   0x0004003b, 0x0000001c, 0x00000028, 0x00000003, 0x00040020, 0x0000002c, 0x00000007, 0x0000000f,
+   0x0004002b, 0x0000000f, 0x00000034, 0x00000004, 0x00020014, 0x00000035, 0x0004002b, 0x00000008,
+   0x00000037, 0x00000004, 0x0004001c, 0x00000038, 0x00000006, 0x00000037, 0x00040020, 0x00000039,
+   0x00000003, 0x00000038, 0x0004003b, 0x00000039, 0x0000003a, 0x00000003, 0x0003001e, 0x0000003c,
+   0x00000006, 0x00040020, 0x0000003d, 0x00000009, 0x0000003c, 0x0004003b, 0x0000003d, 0x0000003e,
+   0x00000009, 0x00040020, 0x0000003f, 0x00000009, 0x00000006, 0x00040020, 0x00000042, 0x00000003,
+   0x00000006, 0x0004002b, 0x0000000f, 0x00000045, 0x00000001, 0x0004002b, 0x00000008, 0x00000047,
+   0x00000002, 0x0004001c, 0x00000048, 0x00000006, 0x00000047, 0x00040020, 0x00000049, 0x00000003,
+   0x00000048, 0x0004003b, 0x00000049, 0x0000004a, 0x00000003, 0x00050036, 0x00000002, 0x00000004,
+   0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x0000002c, 0x0000002d, 0x00000007,
+   0x0004003d, 0x0000000f, 0x00000012, 0x00000011, 0x00060041, 0x00000019, 0x0000001a, 0x00000018,
+   0x00000013, 0x00000013, 0x0004003d, 0x00000007, 0x0000001b, 0x0000001a, 0x00060041, 0x0000001c,
+   0x0000001d, 0x0000000e, 0x00000012, 0x00000013, 0x0003003e, 0x0000001d, 0x0000001b, 0x0004003d,
+   0x0000000f, 0x00000021, 0x00000011, 0x00050041, 0x00000019, 0x00000025, 0x00000024, 0x00000013,
+   0x0004003d, 0x00000007, 0x00000026, 0x00000025, 0x00050041, 0x0000001c, 0x00000027, 0x00000020,
+   0x00000021, 0x0003003e, 0x00000027, 0x00000026, 0x00050041, 0x00000019, 0x00000029, 0x00000024,
+   0x00000013, 0x0004003d, 0x00000007, 0x0000002a, 0x00000029, 0x0009004f, 0x00000007, 0x0000002b,
+   0x0000002a, 0x0000002a, 0x00000003, 0x00000002, 0x00000001, 0x00000000, 0x0003003e, 0x00000028,
+   0x0000002b, 0x0003003e, 0x0000002d, 0x00000013, 0x000200f9, 0x0000002e, 0x000200f8, 0x0000002e,
+   0x000400f6, 0x00000030, 0x00000031, 0x00000000, 0x000200f9, 0x00000032, 0x000200f8, 0x00000032,
+   0x0004003d, 0x0000000f, 0x00000033, 0x0000002d, 0x000500b1, 0x00000035, 0x00000036, 0x00000033,
+   0x00000034, 0x000400fa, 0x00000036, 0x0000002f, 0x00000030, 0x000200f8, 0x0000002f, 0x0004003d,
+   0x0000000f, 0x0000003b, 0x0000002d, 0x00050041, 0x0000003f, 0x00000040, 0x0000003e, 0x00000013,
+   0x0004003d, 0x00000006, 0x00000041, 0x00000040, 0x00050041, 0x00000042, 0x00000043, 0x0000003a,
+   0x0000003b, 0x0003003e, 0x00000043, 0x00000041, 0x000200f9, 0x00000031, 0x000200f8, 0x00000031,
+   0x0004003d, 0x0000000f, 0x00000044, 0x0000002d, 0x00050080, 0x0000000f, 0x00000046, 0x00000044,
+   0x00000045, 0x0003003e, 0x0000002d, 0x00000046, 0x000200f9, 0x0000002e, 0x000200f8, 0x00000030,
+   0x00050041, 0x0000003f, 0x0000004b, 0x0000003e, 0x00000013, 0x0004003d, 0x00000006, 0x0000004c,
+   0x0000004b, 0x00050041, 0x00000042, 0x0000004d, 0x0000004a, 0x00000013, 0x0003003e, 0x0000004d,
+   0x0000004c, 0x000100fd, 0x00010038,
+};
+
+/* The number of workgroups of the only dispatch of this pipeline. */
+static uint32_t
+find_dispatch_groups(const struct pvr_volcanic_cmd_buffer *cmd,
+                     const struct pvr_volcanic_pipeline *pipe)
+{
+   uint32_t groups = 0U;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &cmd->sub_cmds, link) {
+      if (sc->type != PVR_SUB_CMD_TYPE_COMPUTE)
+         continue;
+      const struct pvr_csb *csb = &sc->control_stream;
+      const struct pvr_bo *bo = list_first_entry(&csb->pvr_bo_list, struct pvr_bo, link);
+      assert(bo == csb->pvr_bo);
+      for (const uint32_t *w = bo->bo->map; w + 8 <= (const uint32_t *)csb->next; w++) {
+         if (pvr_csb_unpack(&w[1], CDMCTRL_KERNEL1).data_addr.addr !=
+                pipe->compute.pds_primary.data_offset ||
+             pvr_csb_unpack(&w[2], CDMCTRL_KERNEL2).code_addr.addr !=
+                pipe->compute.pds_primary.code_offset)
+            continue;
+         assert(!groups);
+         groups = pvr_csb_unpack(&w[3], CDMCTRL_KERNEL3).workgroup_x + 1U;
+      }
+   }
+   return groups;
+}
+
 static struct {
    struct vk_sync *target_sync;
    const struct vk_sync_type *orig_type;
@@ -28140,6 +28245,67 @@ run_tess_prefix_order_child(const char *bvnc)
    }
    /* 4 dispatches per non-grid draw: Pass 1, Pass 1.5 (prefix sum), Pass 2 (gen), Pass 3 (TES). */
    assert(prepass_dispatches == 8U);
+
+   /* Pass 1 runs several patches per workgroup, and one patch per lane without
+    * shared memory if a single control point doesn't need any.
+    */
+   for (uint32_t cps = 1U; cps <= 3U; cps += 2U) {
+      VkShaderModule tcs_one = VK_NULL_HANDLE;
+      assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(tess_single_cp_tesc_spv), .pCode = tess_single_cp_tesc_spv,
+      }, NULL, &tcs_one) == VK_SUCCESS);
+      VkPipelineShaderStageCreateInfo group_stages[4];
+      memcpy(group_stages, stages, sizeof(group_stages));
+      if (cps == 1U)
+         group_stages[1].module = tcs_one;
+      VkGraphicsPipelineCreateInfo group_ci = gp_ci;
+      group_ci.pStages = group_stages;
+      VkPipeline group_pipe = VK_NULL_HANDLE;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &group_ci, NULL,
+                                         &group_pipe) == VK_SUCCESS);
+      const struct pvr_volcanic_pipeline *tcs_cs =
+         pvr_volcanic_pipeline_from_handle(group_pipe)->graphics.tcs_cs_pipeline;
+      const uint32_t patches = tcs_cs->compute.workgroup_size[0] / cps;
+      assert(tcs_cs->compute.workgroup_size[0] == patches * cps && patches > 1U);
+      if (cps == 1U) {
+         assert(patches == PVR_VOLCANIC_TESS_WORKGROUP_SIZE);
+         assert(!tcs_cs->compute.shared_size && !tcs_cs->compute.uses_barriers);
+      } else {
+         assert(tcs_cs->compute.shared_size);
+      }
+
+      VkCommandBuffer group_cbs[2] = { VK_NULL_HANDLE };
+      assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = ARRAY_SIZE(group_cbs),
+      }, group_cbs) == VK_SUCCESS);
+      for (uint32_t extra = 0U; extra < ARRAY_SIZE(group_cbs); extra++) {
+         const VkCommandBuffer group_cb = group_cbs[extra];
+         assert(p_vkBeginCommandBuffer(group_cb, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         }) == VK_SUCCESS);
+         p_vkCmdBeginRenderPass(group_cb, &(VkRenderPassBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = rp, .framebuffer = fb,
+            .renderArea = { { 0, 0 }, { 64U, 24U } },
+            .clearValueCount = 1U, .pClearValues = &clear,
+         }, VK_SUBPASS_CONTENTS_INLINE);
+         p_vkCmdBindPipeline(group_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, group_pipe);
+         p_vkCmdPushConstants(group_cb, pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                              0U, 4U, &lvl);
+         p_vkCmdBindVertexBuffers(group_cb, 0U, 1U, &vb, &vb_off);
+         p_vkCmdDraw(group_cb, 3U * (2U * patches + extra), 1U, 0U, 0U);
+         p_vkCmdEndRenderPass(group_cb);
+         assert(p_vkEndCommandBuffer(group_cb) == VK_SUCCESS);
+         assert(find_dispatch_groups(pvr_volcanic_cmd_buffer_from_handle(group_cb),
+                                     tcs_cs) == 2U + extra);
+      }
+      p_vkFreeCommandBuffers(device, cp, ARRAY_SIZE(group_cbs), group_cbs);
+      p_vkDestroyPipeline(device, group_pipe, NULL);
+      p_vkDestroyShaderModule(device, tcs_one, NULL);
+   }
 
    /* Verify Pass 1.5 emits coherent DMA stores for both header words [0..15]
     * (16 B) and chunk_patch_start/end [16..23] (8 B), plus per-patch [0..7] (8 B).
@@ -30824,6 +30990,9 @@ static void check_all_stage_subgroups_and_ssc(void)
       assert(p_get_exec(device, &(VkPipelineInfoKHR){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = pipe,
       }, &ec, ep) == VK_SUCCESS && ec == 4U);
+      /* These control shaders use subgroup operations: one patch per workgroup. */
+      assert(pvr_volcanic_pipeline_from_handle(pipe)
+                ->graphics.tcs_cs_pipeline->compute.workgroup_size[0] == 4U);
       const uint32_t exp_tcs = tess_cases[i].tcs_sg ? tess_cases[i].tcs_sg : 128U;
       const uint32_t exp_tes = tess_cases[i].tes_sg ? tess_cases[i].tes_sg : 128U;
       bool saw_tcs = false, saw_tes = false;

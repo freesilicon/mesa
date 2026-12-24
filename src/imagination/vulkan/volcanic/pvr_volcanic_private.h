@@ -2266,6 +2266,7 @@ struct pvr_gs_vs_rewrite_ctx {
    const struct pvr_volcanic_pipeline *pipeline;
    const struct pvr_gs_slot_table *vs_to_gs;
    nir_variable *vs_out_var;
+   nir_def *vs_out_patch; /* Outer index of vs_out_var if it is a 2D array. */
    nir_def *vs_out_global_va;
    nir_def *params_va;
    uint32_t vbos_param_off;
