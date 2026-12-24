@@ -9570,6 +9570,51 @@ static void test_volcanic_loop_components(pco_ctx *ctx)
    ralloc_free(shader->nir);
 }
 
+/* Leave a gap of two registers below a gap of one, then define a scalar and
+ * optionally a vec2. The vec2 only fits if the scalar takes the smaller gap.
+ * Without it, packing saves nothing and the scalar keeps the lowest register.
+ */
+static void test_volcanic_packed_regs(pco_ctx *ctx, bool vec2, bool global_shmem,
+                                      unsigned scalar_reg, unsigned temps)
+{
+   pco_builder b = volcanic_schedule_test_builder(ctx, "packed_regs");
+   pco_shader *shader = b.func->parent_shader;
+   shader->data.cs.global_shmem = global_shmem;
+   const pco_ref base = pco_ref_hwreg_vec(12, PCO_REG_CLASS_SHARED, 2);
+   const pco_ref drc = pco_ref_drc(PCO_DRC_0);
+   pco_ref values[5];
+   for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {
+      values[i] = pco_ref_new_ssa32(b.func);
+      pco_mbyp(&b, values[i], pco_ref_hwreg(16 + i, PCO_REG_CLASS_SHARED));
+   }
+
+   /* Keep 2 and 4. */
+   const unsigned dead[] = { 0, 1, 3 };
+   for (unsigned i = 0; i < ARRAY_SIZE(dead); i++)
+      pco_mbyp(&b, pco_ref_hwreg(i, PCO_REG_CLASS_PIXOUT), values[dead[i]]);
+
+   const pco_ref scalar = pco_ref_new_ssa32(b.func);
+   pco_instr *def = pco_mbyp(&b, scalar, pco_ref_hwreg(24, PCO_REG_CLASS_SHARED));
+   if (vec2) {
+      const pco_ref vec = pco_ref_new_ssa(b.func, 32, 2);
+      pco_ld_buffer(&b, vec, drc, pco_ref_imm8(2), base, pco_ref_imm32(0));
+      pco_wdf(&b, drc);
+      pco_st32_buffer(&b, vec, drc, pco_ref_imm8(2), base, pco_ref_imm32(16));
+   }
+   const pco_ref live[] = { values[2], values[4], scalar };
+   for (unsigned i = 0; i < ARRAY_SIZE(live); i++)
+      pco_mbyp(&b, pco_ref_hwreg(i, PCO_REG_CLASS_PIXOUT), live[i]);
+
+   pco_ra(shader);
+   fprintf(stderr, "packed_regs[%u,%u]: scalar=%u temps=%u\n", vec2, global_shmem,
+           (unsigned)def->dest[0].val, shader->data.common.temps);
+   test_check(pco_ref_is_temp(def->dest[0]) && def->dest[0].val == scalar_reg,
+              "scalar takes the expected gap");
+   test_check(shader->data.common.temps == temps, "expected number of temps");
+   test_check(!shader->data.common.spilled_temps, "no spills");
+   ralloc_free(shader->nir);
+}
+
 /* Two sums in opposite orders use the same lane-dependent inputs on
  * either side of a variable-trip loop. The returning atomic must stay in
  * the loop and the tile and rendezvous must survive pressure reduction.
@@ -18141,6 +18186,11 @@ int main(void)
    }
    test_volcanic_select_group_dense(volcanic_ctx, false);
    test_volcanic_select_group_dense(volcanic_ctx, true);
+   test_volcanic_packed_regs(volcanic_ctx, true, false, 3, 5);
+   test_volcanic_packed_regs(volcanic_ctx, false, false, 0, 5);
+   /* DMA address preferences and Rogue keep the lowest free register. */
+   test_volcanic_packed_regs(volcanic_ctx, true, true, 0, 7);
+   test_volcanic_packed_regs(rogue_ctx, true, false, 0, 7);
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 2, 4, 2 }, 3);
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 2, 4, 4, 4 }, 4);
    test_volcanic_dma_offset_lifetime(volcanic_ctx, (unsigned[]){ 1, 2, 8, 1, 2, 8 }, 6);
