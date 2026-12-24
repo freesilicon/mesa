@@ -57,7 +57,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          37U
+#define PVR_VOLCANIC_CACHE_VERSION          38U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -2414,17 +2414,25 @@ pvr_volcanic_binding_sh_dwords(const struct pvr_descriptor_set_layout_binding *l
  * every draw. Past this total the copies cost more than the loads they save.
  */
 #define PVR_VOLCANIC_MAX_DRAW_SHAREDS 448U
-
-/* Decide which sets a vertex or fragment shader reads from memory. Later
- * passes can remove uses, but not add any. Sets with an indexed binding are
- * moved to memory once the index is known not to be constant.
+/* Same idea for dispatches: a set that is only in memory because of its size
+ * is promoted only while the descriptors before it leave this much room.
+ * Sets small enough to always have been in shared registers keep their old
+ * behaviour either way; push constants, spill and scratch slots, the
+ * constant pool and UBO preload spans are allocated around them and stay
+ * inside the 512 shared-register limit.
  */
-static void pvr_volcanic_place_descriptor_sets(pco_data *data,
-                                               nir_shader *nir,
-                                               const struct vk_pipeline_layout *layout)
+#define PVR_VOLCANIC_MAX_COMPUTE_DESC_SHAREDS 384U
+
+/* Which bindings the shader reads. Later passes can remove uses, but not
+ * add any. Sets with an indexed binding are moved to memory once the index
+ * is known not to be constant.
+ */
+static void
+pvr_volcanic_scan_desc_uses(nir_shader *nir,
+                            const struct vk_pipeline_layout *layout,
+                            void *mem_ctx,
+                            uint8_t *uses[PVR_MAX_DESCRIPTOR_SETS])
 {
-   void *mem_ctx = ralloc_context(NULL);
-   uint8_t *uses[PVR_MAX_DESCRIPTOR_SETS] = { NULL };
    for (unsigned s = 0; s < layout->set_count; s++) {
       if (layout->set_layouts[s])
          uses[s] = rzalloc_array(
@@ -2452,7 +2460,8 @@ static void pvr_volcanic_place_descriptor_sets(pco_data *data,
                           nir_intrinsic_vulkan_resource_index) {
                set = nir_intrinsic_desc_set(nir_instr_as_intrinsic(instr));
                binding = nir_intrinsic_binding(nir_instr_as_intrinsic(instr));
-               if (set < layout->set_count && uses[set])
+               if (set < layout->set_count && uses[set] &&
+                   binding < vk_to_pvr_descriptor_set_layout(layout->set_layouts[set])->binding_count)
                   uses[set][binding] = 1;
                continue;
             }
@@ -2467,6 +2476,16 @@ static void pvr_volcanic_place_descriptor_sets(pco_data *data,
          }
       }
    }
+}
+
+/* Decide which sets a vertex or fragment shader reads from memory. */
+static void pvr_volcanic_place_descriptor_sets(pco_data *data,
+                                               nir_shader *nir,
+                                               const struct vk_pipeline_layout *layout)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   uint8_t *uses[PVR_MAX_DESCRIPTOR_SETS] = { NULL };
+   pvr_volcanic_scan_desc_uses(nir, layout, mem_ctx, uses);
 
    unsigned total = 0U, total_bindings = 0U;
    for (unsigned s = 0; s < layout->set_count; s++) {
@@ -2496,6 +2515,63 @@ static void pvr_volcanic_place_descriptor_sets(pco_data *data,
       } else {
          total += dwords;
          total_bindings += bindings;
+      }
+   }
+
+   ralloc_free(mem_ctx);
+}
+
+/* Decide which sets a compute shader (including the tessellation and
+ * geometry pre-passes, which compile as compute) reads from memory.
+ * Dispatches keep the set's own offsets and full array extents in shared
+ * registers, through the last binding the shader reads, so the upload in
+ * pvr_volcanic_emit_compute_shared_load() copies one prefix and dynamic
+ * indexing keeps working. Sets that can change after recording stay in
+ * memory, and a set that is only in memory because of its size is promoted
+ * only while its prefix (plus its dynamic buffers) fits the cap above.
+ * Sets that were always in shared registers are never demoted.
+ */
+static void
+pvr_volcanic_place_compute_descriptor_sets(pco_data *data,
+                                           nir_shader *nir,
+                                           const struct vk_pipeline_layout *layout)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   uint8_t *uses[PVR_MAX_DESCRIPTOR_SETS] = { NULL };
+   pvr_volcanic_scan_desc_uses(nir, layout, mem_ctx, uses);
+
+   unsigned total = 0U;
+   for (unsigned s = 0; s < layout->set_count; s++) {
+      if (!layout->set_layouts[s])
+         continue;
+
+      const struct pvr_descriptor_set_layout *set_layout =
+         vk_to_pvr_descriptor_set_layout(layout->set_layouts[s]);
+      if (set_layout->in_memory && !set_layout->in_memory_for_size) {
+         data->common.desc_sets[s].in_memory = true;
+         continue;
+      }
+
+      unsigned prefix_dw = 0U;
+      for (unsigned b = 0; b < set_layout->binding_count; b++) {
+         const struct pvr_descriptor_set_layout_binding *lb = &set_layout->bindings[b];
+         if (!uses[s][b] || lb->offset == ~0U)
+            continue;
+         prefix_dw = MAX2(prefix_dw,
+                          (lb->offset + lb->stride * lb->descriptor_count) /
+                             sizeof(uint32_t));
+      }
+      const unsigned dyn_dw =
+         (set_layout->dynamic_buffer_count *
+          sizeof(struct pvr_buffer_descriptor)) /
+         sizeof(uint32_t);
+      const unsigned cost = ALIGN_POT(prefix_dw, 2U) + dyn_dw;
+
+      if (set_layout->in_memory &&
+          total + cost > PVR_VOLCANIC_MAX_COMPUTE_DESC_SHAREDS) {
+         data->common.desc_sets[s].in_memory = true;
+      } else {
+         total += cost;
       }
    }
 
@@ -2565,8 +2641,11 @@ static void pvr_volcanic_init_descriptors_for_stages(
       container_of(layout->base.device, struct pvr_device, vk)->volcanic.robust_gfx_ssbos;
    const bool draw = nir->info.stage == MESA_SHADER_VERTEX ||
                      nir->info.stage == MESA_SHADER_FRAGMENT;
+   const bool compute = nir->info.stage == MESA_SHADER_COMPUTE;
    if (draw)
       pvr_volcanic_place_descriptor_sets(data, nir, layout);
+   else if (compute)
+      pvr_volcanic_place_compute_descriptor_sets(data, nir, layout);
 
    for (unsigned s = 0; s < layout->set_count; ++s) {
       if (!layout->set_layouts[s])
@@ -2578,7 +2657,7 @@ static void pvr_volcanic_init_descriptors_for_stages(
       if (!(desc_stage_mask & set_layout->stage_flags))
          continue;
 
-      if (!draw)
+      if (!draw && !compute)
          desc_set_data->in_memory = set_layout->in_memory;
       desc_set_data->binding_count = set_layout->binding_count;
       desc_set_data->bindings =

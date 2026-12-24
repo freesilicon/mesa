@@ -370,7 +370,11 @@ VkResult pvr_CreateDescriptorSetLayout(
       (changes_after_recording || layout->size > 512U);
    layout->in_memory_for_size =
       layout->in_memory && !changes_after_recording &&
-      (layout->stage_flags & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)) &&
+      (layout->stage_flags & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+                              VK_SHADER_STAGE_COMPUTE_BIT |
+                              VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                              VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+                              VK_SHADER_STAGE_GEOMETRY_BIT)) &&
       layout->size <= PVR_MAX_HOST_DESCRIPTOR_SET_SIZE;
 
    assert(dynamic_buffer_count == dynamic_buffer_idx);

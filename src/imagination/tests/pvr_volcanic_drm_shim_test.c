@@ -74,7 +74,7 @@ test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
          uint32_t w0 = 0U, w1 = 0U;
          memcpy(&w0, blob + off, sizeof(w0));
          memcpy(&w1, blob + off + 4U, sizeof(w1));
-         if (w0 == magic && w1 == 37U) {
+         if (w0 == magic && w1 == 38U) {
             out_entries[n++] = (struct test_cache_entry){
                .data_size_off = data_sz_off,
                .data_off = off,
@@ -1425,7 +1425,11 @@ static void check_descriptor_backing(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAd
    const struct pvr_descriptor_set *small = pvr_descriptor_set_from_handle(sets[0]);
    const struct pvr_descriptor_set *large = pvr_descriptor_set_from_handle(sets[1]);
    assert(!small->layout->in_memory && small->mapping != descriptor_pool_bytes(small));
-   assert(large->layout->in_memory && large->mapping == descriptor_pool_bytes(large));
+   /* The large compute set is in memory only because of its size, so it
+    * keeps a host copy that dispatches can promote used bindings from.
+    */
+   assert(large->layout->in_memory && large->layout->in_memory_for_size &&
+          large->mapping != descriptor_pool_bytes(large));
    const VkDescriptorBufferInfo info[] = { { buffer, 0, 64 }, { buffer, 256, 128 } };
    const VkWriteDescriptorSet writes[] = {
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[0],
@@ -7513,9 +7517,13 @@ static void check_layout_flags_cache_key(PFN_vkGetDeviceProcAddr p_vkGetDevicePr
       { 0, 0, 0, false, false },
       { 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, false, false },
       { uab, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, 0, true, false },
-      /* Only ordinary sets move to memory above 512 bytes. */
+      /* Only ordinary sets move to memory above 512 bytes. This shader
+       * reads only binding 0, so the dispatch still promotes that prefix
+       * to shared registers; the layout flag still keys the cache apart
+       * from the push case above.
+       */
       { push, 0, 16, false, false },
-      { 0, 0, 16, true, false },
+      { 0, 0, 16, false, false },
       { 0, 0, 0, false, true },
       { uab, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, 0, true, true },
       { push, 0, 16, false, true },
@@ -32093,14 +32101,17 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
    } cases[] = {
       { "small", 4, 0, 0, false, false,
         { true, true, true, true }, { true, true, true, true } },
+      /* Compute pre-passes promote the used prefix here too, so the static
+       * UBO C preloads like it does for draws.
+       */
       { "large", 40, 0, 0, false, false,
-        { true, true, false, true }, { true, true, true, true } },
+        { true, true, true, true }, { true, true, true, true } },
       { "huge", MAX_FILLER, 0, 0, false, false,
         { true, true, false, true }, { false, false, false, true } },
       { "indexed", 4, 0, 0, true, false,
         { true, true, false, true }, { false, false, false, true } },
       { "update after bind", 40, 0, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
-        false, false, { true, true, false, false }, { true, true, true, false } },
+        false, false, { true, true, true, false }, { true, true, true, false } },
       { "partially bound", 4, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0,
         false, false, { true, false, true, true }, { true, false, true, true } },
       { "too many constants", 40, 0, 0, false, true },
@@ -32696,6 +32707,184 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
    p_vkDestroyDevice(device, NULL);
    p_vkDestroyInstance(instance, NULL);
    fprintf(stderr, "PASS: draw descriptor shared regs (%s%s)\n", bvnc, game ? ", robust" : "");
+}
+
+/* A dispatch can put the descriptors it uses in shared registers even if the
+ * set as a whole is too large, keeping the set's own offsets through the
+ * last binding it reads. Update-after-bind sets, and sets whose used prefix
+ * does not fit the cap, stay in memory.
+ */
+static void check_compute_desc_shared_regs(const char *bvnc, bool game)
+{
+   assert(setenv("PVR_VOLCANIC_BVNC", bvnc, 1) == 0);
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) == VK_SUCCESS);
+   VkPhysicalDeviceRobustness2FeaturesEXT rob2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+      .robustBufferAccess2 = VK_TRUE,
+      .robustImageAccess2 = VK_TRUE,
+      .nullDescriptor = VK_TRUE,
+   };
+   VkPhysicalDeviceVulkan12Features feat12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = game ? &rob2 : NULL,
+      .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
+      .descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE,
+   };
+   const char *ext = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &(VkPhysicalDeviceVulkan13Features){
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+         .pNext = &feat12,
+         .dynamicRendering = VK_TRUE,
+      },
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &(float){ 1.0f },
+      },
+      .enabledExtensionCount = game ? 1U : 0U,
+      .ppEnabledExtensionNames = &ext,
+      .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
+         .robustBufferAccess = game,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreateComputePipelines);
+   LOAD_DEV(vkDestroyPipeline);
+
+   VkShaderModule cs_tex = VK_NULL_HANDLE, cs_ubo = VK_NULL_HANDLE;
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(desc_sh_cs_tex_spv), .pCode = desc_sh_cs_tex_spv,
+   }, NULL, &cs_tex) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(desc_sh_cs_ubo_spv), .pCode = desc_sh_cs_ubo_spv,
+   }, NULL, &cs_ubo) == VK_SUCCESS);
+
+   const uint32_t combined_dw =
+      sizeof(struct pvr_combined_image_sampler_descriptor) / sizeof(uint32_t);
+   const uint32_t buffer_dw =
+      sizeof(struct pvr_buffer_descriptor) / sizeof(uint32_t);
+   const struct {
+      const char *name;
+      unsigned filler;
+      bool uab;
+      bool use_ubo;
+      bool in_memory;
+   } cases[] = {
+      /* Only bindings 0-1 are read; the 40 unused UBOs after them do not
+       * stop the prefix through binding 1 from going to shared registers.
+       */
+      { "large unused", 40, false, false, false },
+      { "update after bind", 40, true, false, true },
+      /* Binding 2 is read, but the prefix through it still fits the cap. */
+      { "used prefix fits", 40, false, true, false },
+      /* The used prefix through binding 2 is past the cap. */
+      { "used prefix too big", 96, false, true, true },
+   };
+
+   for (unsigned t = 0; t < ARRAY_SIZE(cases); t++) {
+      VkDescriptorSetLayoutBinding binds[3] = {
+         { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+           VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+           VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+         { 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, cases[t].filler,
+           VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      };
+      VkDescriptorBindingFlags bind_flags[3] = { 0, 0, 0 };
+      if (cases[t].uab)
+         bind_flags[0] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+      VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+      assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &(VkDescriptorSetLayoutBindingFlagsCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+            .bindingCount = 3, .pBindingFlags = bind_flags,
+         },
+         .flags = cases[t].uab ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0,
+         .bindingCount = 3, .pBindings = binds,
+      }, NULL, &set_layout) == VK_SUCCESS);
+
+      VkPipelineLayout layout = VK_NULL_HANDLE;
+      assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1, .pSetLayouts = &set_layout,
+      }, NULL, &layout) == VK_SUCCESS);
+
+      VkPipeline pipe = VK_NULL_HANDLE;
+      assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                    .module = cases[t].use_ubo ? cs_ubo : cs_tex,
+                    .pName = "main" },
+         .layout = layout,
+      }, NULL, &pipe) == VK_SUCCESS);
+
+      const struct pvr_volcanic_pipeline *cp = pvr_volcanic_pipeline_from_handle(pipe);
+      const bool in_memory =
+         (cp->compute.desc_set_in_memory_mask & BITFIELD_BIT(0)) != 0U;
+      if (in_memory != cases[t].in_memory)
+         fprintf(stderr, "compute desc SH case \"%s\": got in_memory %d\n",
+                 cases[t].name, in_memory);
+      assert(in_memory == cases[t].in_memory);
+      assert(cp->compute.usc_shareds <= 512U);
+      if (!cases[t].in_memory) {
+         const uint32_t want_dw =
+            combined_dw + buffer_dw +
+            (cases[t].use_ubo ? cases[t].filler * buffer_dw : 0U);
+         if (cp->compute.desc_set_ranges[0].count != want_dw)
+            fprintf(stderr, "compute desc SH case \"%s\": got %u dw, want %u\n",
+                    cases[t].name, cp->compute.desc_set_ranges[0].count, want_dw);
+         assert(cp->compute.desc_set_ranges[0].count == want_dw);
+      }
+
+      p_vkDestroyPipeline(device, pipe, NULL);
+      p_vkDestroyPipelineLayout(device, layout, NULL);
+      p_vkDestroyDescriptorSetLayout(device, set_layout, NULL);
+   }
+
+   p_vkDestroyShaderModule(device, cs_ubo, NULL);
+   p_vkDestroyShaderModule(device, cs_tex, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   fprintf(stderr, "PASS: compute descriptor shared regs (%s%s)\n", bvnc,
+           game ? ", robust" : "");
 }
 
 static void check_dynamic_render_smart_barrier_split(void)
@@ -36664,6 +36853,8 @@ int main(void)
       check_dynamic_ubo_preload("71.2.2448.1212", game);
       check_draw_desc_shared_regs("70.3.2448.1042", game);
       check_draw_desc_shared_regs("71.2.2448.1212", game);
+      check_compute_desc_shared_regs("70.3.2448.1042", game);
+      check_compute_desc_shared_regs("71.2.2448.1212", game);
    }
    check_direct_gs_hw_indirect();
    check_robust_ssbo_quirk("70.3.2448.1042");
