@@ -1952,6 +1952,61 @@ static void test_volcanic_packed_stream(pco_ctx *ctx, bool paired)
    assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
 }
 
+/* Invariant arithmetic leaves a conditional block in a loop if its operand
+ * dies with it, or while the loop needs fewer registers than other code.
+ */
+static void test_volcanic_fragment_licm(pco_ctx *ctx, unsigned pressure, bool own_operand,
+                                        bool expect)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                   pco_ctx_nir_options(ctx),
+                                                   "volcanic_fragment_licm");
+   nir_def *x = nir_i2f32(&b, nir_load_sample_id(&b));
+   nir_def *y = nir_i2f32(&b, nir_load_primitive_id(&b));
+   nir_def *live[16];
+   nir_def *sum = nir_imm_float(&b, 0.0f);
+   assert(pressure <= ARRAY_SIZE(live));
+   for (unsigned i = 0; i < pressure; i++)
+      live[i] = nir_fmul_imm(&b, x, i + 2.0);
+   for (unsigned i = 0; i < pressure; i++)
+      sum = nir_fadd(&b, sum, live[i]);
+   nir_store_output(&b, sum, nir_imm_int(&b, 0), .src_type = nir_type_float32,
+                    .io_semantics = { .location = FRAG_RESULT_DATA1, .num_slots = 1 });
+   nir_def *operand = own_operand ? nir_fmul(&b, x, y) : x;
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   nir_block *header = nir_loop_first_block(loop);
+   nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+   nir_phi_instr *acc = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv->instr, &iv->def, 1, 32);
+   nir_def_init(&acc->instr, &acc->def, 1, 32);
+   nir_phi_instr_add_src(iv, preheader, nir_imm_float(&b, 0.0f));
+   nir_phi_instr_add_src(acc, preheader, nir_imm_float(&b, 0.0f));
+   nir_break_if(&b, nir_fge(&b, &iv->def, y));
+   nir_push_if(&b, nir_flt(&b, &iv->def, x));
+   nir_def *invariant = nir_fsqrt(&b, nir_fadd_imm(&b, operand, 1.0));
+   nir_def *lit = nir_fadd(&b, &acc->def, nir_fmul(&b, invariant, &iv->def));
+   nir_pop_if(&b, NULL);
+   nir_def *next_acc = nir_if_phi(&b, lit, &acc->def);
+   nir_def *next_iv = nir_fadd_imm(&b, &iv->def, 1.0);
+   nir_phi_instr_add_src(iv, nir_cursor_current_block(b.cursor), next_iv);
+   nir_phi_instr_add_src(acc, nir_cursor_current_block(b.cursor), next_acc);
+   nir_pop_loop(&b, loop);
+   nir_instr_insert(nir_before_block(header), &acc->instr);
+   nir_instr_insert(nir_before_block(header), &iv->instr);
+   nir_store_output(&b, &acc->def, nir_imm_int(&b, 0), .src_type = nir_type_float32,
+                    .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+   nir_validate_shader(b.shader, "before Volcanic fragment LICM");
+
+   assert(pco_nir_opt_volcanic_licm(b.shader) == expect);
+   nir_validate_shader(b.shader, "after Volcanic fragment LICM");
+   assert((nir_def_block(invariant) == preheader) == expect);
+   assert((nir_def_block(nir_def_as_alu(invariant)->src[0].src.ssa) == preheader) == expect);
+   assert(nir_def_block(lit) != preheader);
+   ralloc_free(b.shader);
+}
+
 static void test_volcanic_address_iv(pco_ctx *ctx, unsigned shift, unsigned scale)
 {
    const uint32_t first = 0x003ffffe;
@@ -18109,6 +18164,9 @@ int main(void)
    test_volcanic_address_iv(volcanic_ctx, 10, 34);
    test_volcanic_address_iv(volcanic_ctx, 10, 32);
    test_volcanic_address_iv(volcanic_ctx, 3, 34);
+   test_volcanic_fragment_licm(volcanic_ctx, 12, false, true);
+   test_volcanic_fragment_licm(volcanic_ctx, 0, false, false);
+   test_volcanic_fragment_licm(volcanic_ctx, 0, true, true);
    test_volcanic_wgid_conversion(volcanic_ctx);
    test_volcanic_wgid_and_shared_burst(volcanic_ctx, false);
    test_volcanic_wgid_and_shared_burst(volcanic_ctx, true);
