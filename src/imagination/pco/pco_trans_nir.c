@@ -58,8 +58,16 @@ typedef struct _trans_ctx {
    BITSET_WORD *int_types; /** NIR SSA int vars. */
 
    struct util_dynarray in_memory_descs; /** in_memory_desc, current function. */
+   struct util_dynarray heap_indices; /** heap_index, current block. */
    nir_block *nir_block; /** Block being translated. */
 } trans_ctx;
+
+/** Index of an image or a sampler in the texture state heap. */
+struct heap_index {
+   bool with_bank; /** The key is two SSA values, else set and offset. */
+   unsigned key[2];
+   pco_ref ref;
+};
 
 /* Forward declarations. */
 static pco_block *trans_cf_nodes(trans_ctx *tctx,
@@ -1194,6 +1202,38 @@ static bool pco_smp_is_separate(const pco_binding_data *bdata, unsigned flags)
    return bdata->is_separate_sampler;
 }
 
+/* Samples in a row often use the same image or sampler. Only share the index
+ * within a block, so that it doesn't take a register for long.
+ */
+static const pco_ref *find_heap_index(const trans_ctx *tctx,
+                                      bool with_bank,
+                                      unsigned key0,
+                                      unsigned key1)
+{
+   util_dynarray_foreach (&tctx->heap_indices, struct heap_index, index) {
+      if (index->with_bank == with_bank && index->key[0] == key0 &&
+          index->key[1] == key1)
+         return &index->ref;
+   }
+
+   return NULL;
+}
+
+static void add_heap_index(trans_ctx *tctx,
+                           bool with_bank,
+                           unsigned key0,
+                           unsigned key1,
+                           pco_ref ref)
+{
+   const struct heap_index index = {
+      .with_bank = with_bank,
+      .key = { key0, key1 },
+      .ref = ref,
+   };
+
+   util_dynarray_append(&tctx->heap_indices, index);
+}
+
 static pco_ref trans_in_memory_tex_slot(trans_ctx *tctx,
                                         nir_intrinsic_instr *state,
                                         bool is_smp)
@@ -1219,14 +1259,19 @@ static pco_ref trans_in_memory_tex_slot(trans_ctx *tctx,
    pco_ref base_idx_reg =
       pco_ref_hwreg(desc_set_data->range.start + 2U, PCO_REG_CLASS_SHARED);
 
+   const bool is_const = nir_src_is_const(elem_src);
    pco_ref total_slot_off;
-   if (nir_src_is_const(elem_src)) {
-      uint32_t off =
-         slot_off + nir_src_as_uint(elem_src) * bdata->tex_slot_stride;
-      if (off == 0U)
+   if (is_const) {
+      slot_off += nir_src_as_uint(elem_src) * bdata->tex_slot_stride;
+      if (slot_off == 0U)
          return base_idx_reg;
+
+      const pco_ref *shared = find_heap_index(tctx, false, desc_set, slot_off);
+      if (shared)
+         return *shared;
+
       total_slot_off = pco_ref_new_ssa32(tctx->func);
-      pco_movi32(&tctx->b, total_slot_off, pco_ref_imm32(off));
+      pco_movi32(&tctx->b, total_slot_off, pco_ref_imm32(slot_off));
    } else {
       pco_ref elem_ref = pco_ref_nir_src_t(&elem_src, tctx);
       pco_ref stride_ref = pco_ref_new_ssa32(tctx->func);
@@ -1248,6 +1293,8 @@ static pco_ref trans_in_memory_tex_slot(trans_ctx *tctx,
 
    pco_ref out_idx = pco_ref_new_ssa32(tctx->func);
    pco_iadd32(&tctx->b, out_idx, base_idx_reg, total_slot_off, pco_ref_null());
+   if (is_const)
+      add_heap_index(tctx, false, desc_set, slot_off, out_idx);
    return out_idx;
 }
 
@@ -3066,14 +3113,27 @@ static pco_instr *lower_smp(trans_ctx *tctx,
                                              nir_intrinsic_binding(nir_tex_state),
                                              common))) {
          /* The bank is a 16-byte slot offset from the normal or gather base. */
-         pco_ref bank = volcanic_border_bank(tctx, nir_tex_state, tex_state,
-                                             tex_state_elem, tex_state_stride);
+         pco_ref bank =
+            nir_src_is_undef(nir_smp_state->src[1])
+               ? volcanic_border_bank(tctx, nir_tex_state, tex_state,
+                                      tex_state_elem, tex_state_stride)
+               : pco_ref_nir_src_t(&nir_smp_state->src[1], tctx);
          pco_ref base = volcanic_state_word(tctx, smp_state, smp_state_elem,
                                            smp_state_stride);
          tex_state = volcanic_state_word(tctx, tex_state, tex_state_elem,
                                          tex_state_stride);
-         smp_state = pco_ref_new_ssa32(tctx->func);
-         pco_iadd32(&tctx->b, smp_state, base, bank, pco_ref_null());
+
+         const bool can_share = pco_ref_is_ssa(base) && pco_ref_is_ssa(bank);
+         const pco_ref *shared =
+            can_share ? find_heap_index(tctx, true, base.val, bank.val) : NULL;
+         if (shared) {
+            smp_state = *shared;
+         } else {
+            smp_state = pco_ref_new_ssa32(tctx->func);
+            pco_iadd32(&tctx->b, smp_state, base, bank, pco_ref_null());
+            if (can_share)
+               add_heap_index(tctx, true, base.val, bank.val, smp_state);
+         }
          is_dynidx_tex_state = is_dynidx_smp_state = false;
       }
    }
@@ -6143,6 +6203,7 @@ static pco_block *trans_block(trans_ctx *tctx,
    tctx->b = pco_builder_create(tctx->func, pco_cursor_after_block(block));
 
    tctx->nir_block = nblock;
+   util_dynarray_clear(&tctx->heap_indices);
    nir_foreach_instr (ninstr, nblock) {
       trans_instr(tctx, ninstr);
    }
@@ -6290,6 +6351,7 @@ static pco_func *trans_func(trans_ctx *tctx, nir_function_impl *impl)
    nir_gather_types(impl, tctx->float_types, tctx->int_types);
 
    util_dynarray_init(&tctx->in_memory_descs, NULL);
+   util_dynarray_init(&tctx->heap_indices, NULL);
    nir_metadata_require(impl, nir_metadata_dominance);
 
    tctx->flag = PCO_CF_NODE_FLAG_BODY;
@@ -6298,6 +6360,7 @@ static pco_func *trans_func(trans_ctx *tctx, nir_function_impl *impl)
    ralloc_free(tctx->float_types);
    ralloc_free(tctx->int_types);
    util_dynarray_fini(&tctx->in_memory_descs);
+   util_dynarray_fini(&tctx->heap_indices);
 
    return func;
 }

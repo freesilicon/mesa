@@ -2810,6 +2810,9 @@ struct vemit_ctx {
    uint8_t drc_wait_fence_mask; /* retained for DRC tracking */
    uint8_t next_scratch_slot;  /* sl0..sl3 for LIMM / uniform staging (DXT-48-1536 has 4 SLOT regs) */
    uint8_t scratch_slot_mask; /* Slots claimed by the current PCO instruction. */
+   /* The last sampler index that was copied to a slot, if both are unchanged. */
+   struct pco_volcanic_reg smp_slot;
+   struct pco_volcanic_reg smp_slot_src;
    uint8_t next_scratch_int;   /* i0..i1 for per-lane scratch */
    uint8_t next_scratch_temp;  /* Cycle through four 32-bit scratch TEMPs. */
    unsigned ra_temps;
@@ -3211,6 +3214,13 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
    if (vemit_uvsw_d0_conflict(vc, access) && !vemit_drain_uvsw_d0(vc))
       return false;
 
+   for (unsigned i = 0; i < ARRAY_SIZE(access->dst); i++) {
+      const struct vwf_range *dst = &access->dst[i];
+      if (vreg_overlap(dst->reg, dst->count, vc->smp_slot, 1) ||
+          vreg_overlap(dst->reg, dst->count, vc->smp_slot_src, 1))
+         vc->smp_slot = pco_vreg_none();
+   }
+
    if (!vc->wf_batch_limit) {
       uint8_t legacy_wait;
       vemit_wf_legacy(vc, produces, &legacy_wait, prod);
@@ -3350,6 +3360,9 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
    vc->shader->data.volcanic.ctrl_nops += c.op == PCO_VOLCANIC_CTRL_NOP;
    if (c.op == PCO_VOLCANIC_CTRL_LIMM && c.min_words == 0U && vc->limm_min_words)
       c.min_words = vc->limm_min_words;
+   if (c.op == PCO_VOLCANIC_CTRL_LIMM ? c.dst == vc->smp_slot.index
+                                      : c.op != PCO_VOLCANIC_CTRL_NOP)
+      vc->smp_slot = pco_vreg_none();
    if (c.op == PCO_VOLCANIC_CTRL_LIMM) {
       if (vc->uvsw_d0_pending &&
           (BITSET_TEST(vc->uvsw_d0_reads, VWF_SLOT + c.dst) ||
@@ -3413,6 +3426,7 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
 
 static bool vemit_ap(struct vemit_ctx *vc, struct pco_volcanic_ap ap)
 {
+   vc->smp_slot = pco_vreg_none();
    if (vc->uvsw_d0_pending && !vemit_drain_uvsw_d0(vc))
       return false;
    if (!ap.fence_wait)
@@ -5064,6 +5078,7 @@ static bool vemit_wgid_spill(struct vemit_ctx *vc,
                             unsigned axis,
                             unsigned chans)
 {
+   vc->smp_slot = pco_vreg_none();
    if (axis > 2U || dst.bank != PCO_VOLCANIC_BANK_TEMP)
       return false;
    if (vc->active_wf != 0U) {
@@ -6610,6 +6625,7 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
 static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
                             pco_ref data, pco_ref addr, unsigned bits, bool load)
 {
+   vc->smp_slot = pco_vreg_none();
    const unsigned count = pco_ref_get_chans(data);
    assert(count >= 1 && count <= 4);
    assert(bits == 32 || bits == 16 || bits == 8);
@@ -11733,7 +11749,13 @@ imadd64_unfolded:
          /* Stage dynamic indirect sampler bases into a scalar SLOT register
           * so divergent/nonuniform waterfall iterations execute uniformly.
           */
-         struct pco_volcanic_reg smpb_slot = vemit_alloc_slot(vc);
+         const bool in_slot =
+            cc == PCO_VOLCANIC_CC_ALWAYS && vc->wf_batch_limit &&
+            vc->smp_slot.bank == PCO_VOLCANIC_BANK_SLOT &&
+            vreg_overlap(vc->smp_slot_src, 1, smpb, 1) &&
+            !vreg_overlap(vc->smp_slot, 1, lod_reg, 1);
+         struct pco_volcanic_reg smpb_slot =
+            in_slot ? vc->smp_slot : vemit_alloc_slot(vc);
          unsigned slot_tries = 0U;
          while (lod_reg.bank == PCO_VOLCANIC_BANK_SLOT &&
                 smpb_slot.index == lod_reg.index) {
@@ -11743,9 +11765,13 @@ imadd64_unfolded:
             }
             smpb_slot = vemit_alloc_slot(vc);
          }
-         if (!vemit_bit_mov(vc, cc, smpb_slot, smpb)) {
+         if (!in_slot && !vemit_bit_mov(vc, cc, smpb_slot, smpb)) {
             mesa_loge("pco-volcanic: SMP failed to stage indirect sampler into SLOT");
             return false;
+         }
+         if (cc == PCO_VOLCANIC_CC_ALWAYS) {
+            vc->smp_slot = smpb_slot;
+            vc->smp_slot_src = smpb;
          }
          smpb = smpb_slot;
       }
@@ -12273,6 +12299,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
             .dword_offset = vemit_cur_dword(&vc),
          };
          util_dynarray_append(&vc.block_offsets, boff);
+         vc.smp_slot = pco_vreg_none();
 
          pco_foreach_instr_in_block (instr, block) {
             if (!vemit_pco_instr(&vc, instr)) {

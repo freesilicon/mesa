@@ -537,6 +537,52 @@ static void project_cube_gradients(nir_builder *b,
 }
 
 /**
+ * \brief Loads the border color bank of an image.
+ *
+ * Separate samplers have a heap slot for each kind of border color, and the
+ * image knows which one it needs. If its descriptor is in memory, load that
+ * here so that samples from the same image can share it. Otherwise it is in a
+ * shared register, where the backend can read it directly.
+ *
+ * \param[in] b NIR builder.
+ * \param[in] data Shader data.
+ * \param[in] tex_elem Image descriptor array element.
+ * \param[in] tex_desc_set Image descriptor set.
+ * \param[in] tex_binding Image binding.
+ * \param[in] smp_desc_set Sampler descriptor set.
+ * \param[in] smp_binding Sampler binding.
+ * \return The bank, or undef if the backend has to get it.
+ */
+static nir_def *load_border_bank(nir_builder *b,
+                                 const pco_data *data,
+                                 nir_def *tex_elem,
+                                 unsigned tex_desc_set,
+                                 unsigned tex_binding,
+                                 unsigned smp_desc_set,
+                                 unsigned smp_binding)
+{
+   const pco_descriptor_set_data *sets = data->common.desc_sets;
+
+   if (tex_desc_set >= ARRAY_SIZE(data->common.desc_sets) ||
+       smp_desc_set >= ARRAY_SIZE(data->common.desc_sets) ||
+       !sets[tex_desc_set].in_memory ||
+       !sets[smp_desc_set].bindings[smp_binding].is_separate_sampler)
+      return nir_undef(b, 1, 32);
+
+   const pco_binding_data *image = &sets[tex_desc_set].bindings[tex_binding];
+   if (image->offset == ~0U || image->tex_slot_offset == ~0U)
+      return nir_undef(b, 1, 32);
+
+   return nir_load_tex_meta_pco(b,
+                                1,
+                                tex_elem,
+                                .desc_set = tex_desc_set,
+                                .binding = tex_binding,
+                                .component =
+                                   PCO_VOLCANIC_IMAGE_META_BORDER_BANK);
+}
+
+/**
  * \brief Lowers a texture instruction.
  *
  * \param[in] b NIR builder.
@@ -634,10 +680,19 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    if (tex->backend_flags & PCO_TEX_BACKEND_FLAG_COMBINED)
       smp_flags |= PCO_SMP_STATE_FLAG_COMBINED;
 
+   nir_def *border_bank = load_border_bank(b,
+                                           data,
+                                           tex_elem,
+                                           tex_desc_set,
+                                           tex_binding,
+                                           smp_desc_set,
+                                           smp_binding);
+
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
                              ROGUE_NUM_TEXSTATE_DWORDS,
                              smp_elem,
+                             border_bank,
                              .desc_set = smp_desc_set,
                              .binding = smp_binding,
                              .flags = smp_flags);
@@ -1800,6 +1855,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    nir_def *smp_state = nir_load_smp_state_pco(b,
                                                ROGUE_NUM_TEXSTATE_DWORDS,
                                                nir_imm_int(b, 0),
+                                               nir_undef(b, 1, 32),
                                                .desc_set = smp_desc,
                                                .binding = smp_desc);
 
@@ -2011,4 +2067,90 @@ bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx)
                                      lower_image,
                                      nir_metadata_none,
                                      &state);
+}
+
+struct image_desc_load {
+   nir_intrinsic_instr *intr;
+   nir_block *block;
+};
+
+static bool same_image_desc_load(const nir_intrinsic_instr *a,
+                                 const nir_intrinsic_instr *b)
+{
+   return a->intrinsic == b->intrinsic &&
+          a->def.num_components == b->def.num_components &&
+          nir_intrinsic_desc_set(a) == nir_intrinsic_desc_set(b) &&
+          nir_intrinsic_binding(a) == nir_intrinsic_binding(b) &&
+          nir_intrinsic_component(a) == nir_intrinsic_component(b) &&
+          nir_src_as_uint(a->src[0]) == nir_src_as_uint(b->src[0]);
+}
+
+static bool share_image_desc_loads(nir_function_impl *impl)
+{
+   struct util_dynarray loads = UTIL_DYNARRAY_INIT;
+   bool progress = false;
+
+   nir_metadata_require(impl, nir_metadata_dominance_lca);
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if ((intr->intrinsic != nir_intrinsic_load_tex_meta_pco &&
+              intr->intrinsic != nir_intrinsic_load_tex_state_pco) ||
+             !nir_src_is_const(intr->src[0]))
+            continue;
+
+         struct image_desc_load *shared = NULL;
+         util_dynarray_foreach (&loads, struct image_desc_load, load) {
+            if (same_image_desc_load(load->intr, intr)) {
+               shared = load;
+               break;
+            }
+         }
+
+         if (!shared) {
+            const struct image_desc_load load = { intr, block };
+            util_dynarray_append(&loads, load);
+            continue;
+         }
+
+         nir_block *lca = nir_dominance_lca(shared->block, block);
+         if (lca != shared->block) {
+            nir_builder b = nir_builder_at(nir_after_block_before_jump(lca));
+            nir_def *elem = nir_imm_int(&b, nir_src_as_uint(intr->src[0]));
+            nir_src_rewrite(&shared->intr->src[0], elem);
+            nir_instr_move(b.cursor, &shared->intr->instr);
+            shared->block = lca;
+         }
+
+         nir_def_replace(&intr->def, &shared->intr->def);
+         progress = true;
+      }
+   }
+
+   util_dynarray_fini(&loads);
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/**
+ * \brief Shares equal loads from image descriptors.
+ *
+ * Other than CSE, this moves a load up if neither of two blocks dominates the
+ * other. Descriptors can't change while the shader runs, and there is a
+ * descriptor in memory whether or not the shader gets to using it.
+ *
+ * \param[in,out] shader NIR shader.
+ * \return True if the pass made progress.
+ */
+bool pco_nir_share_image_desc_loads(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl (impl, shader)
+      progress |= share_image_desc_loads(impl);
+
+   return progress;
 }
