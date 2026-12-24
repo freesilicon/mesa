@@ -33,6 +33,11 @@ void nir_store_ssbo(uint32_t value,
                     uint align_offset,
                     uint offset_shift);
 
+void OVERLOADABLE
+nir_store_global_2x32(uint3 value, uint2 addr, uint write_mask, uint access, uint align_mul, uint align_offset);
+void OVERLOADABLE
+nir_store_global_2x32(uint4 value, uint2 addr, uint write_mask, uint access, uint align_mul, uint align_offset);
+
 uint32_t
 nir_load_shared(uint offset, uint base, uint access, uint align_mul, uint align_offset);
 
@@ -85,6 +90,7 @@ uint16 nir_dma_ld_pco__16(uint2 addr);
 
 void nir_dma_st_pco__1(uint3 addr_data, uint flags);
 void nir_dma_st_pco__2(uint4 addr_data, uint flags);
+void nir_dma_st_pco__6(uint8 addr_data, uint flags);
 
 #define SELECT_ARGS_ST(flags, addr, ...) \
    ((CAT2(uint, NUM_ARGS_PLUS_2(__VA_ARGS__)))(addr, __VA_ARGS__), flags)

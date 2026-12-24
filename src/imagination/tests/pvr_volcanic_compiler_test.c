@@ -18809,8 +18809,31 @@ int main(void)
          test_check(!pco_shader_data(sh)->common.spilled_temps,
                     "tess_gen uses no per-instance spills");
          unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
-         validate_volcanic_binary_stream(pco_shader_binary_data(sh), dw,
-                                         NULL, NULL, NULL, NULL, NULL);
+         const uint32_t *words = pco_shader_binary_data(sh);
+         validate_volcanic_binary_stream(words, dw, NULL, NULL, NULL, NULL, NULL);
+         /* One lane generates a whole patch. Points, triangles and pairs of
+          * triangles have to be stored at once, not index by index. Only
+          * lines are stored in single indices.
+          */
+         unsigned stores[7] = { 0 };
+         for (unsigned pos = 0U, len; pos < dw; pos += len) {
+            struct pco_volcanic_dma dma;
+            len = pco_volcanic_packet_len(words + pos, dw - pos);
+            test_check(len > 0U && pos + len <= dw, "tess_gen packet len");
+            if (!pco_volcanic_decode_dma(words + pos, len, &dma, NULL) ||
+                dma.op != PCO_VOLCANIC_DMA_ST)
+               continue;
+            test_check(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                       dma.burst_bytes.index % 4U == 0U && dma.burst_bytes.index <= 24U,
+                       "tess_gen store size");
+            stores[dma.burst_bytes.index / 4U]++;
+         }
+         test_check(stores[4] > 0U && stores[2] == 0U && stores[5] == 0U,
+                    "tess_gen stores a point at once");
+         if (e < 2U) {
+            test_check(stores[1] == 0U && stores[3] > 0U && stores[6] > 0U,
+                       "tess_gen stores one or two triangles at once");
+         }
          ralloc_free(nir);
          ralloc_free(mem_ctx);
       }
