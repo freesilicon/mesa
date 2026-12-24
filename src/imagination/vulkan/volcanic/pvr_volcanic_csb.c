@@ -2069,6 +2069,26 @@ uint32_t pvr_volcanic_passtype(bool run_fs,
                       : VOLCANIC_TA_PASSTYPE_OPAQUE;
 }
 
+uint32_t
+pvr_volcanic_fs_coeff_common_units(uint32_t fs_usc_coeff_dwords)
+{
+   if (!fs_usc_coeff_dwords)
+      return 0U;
+
+   return DIV_ROUND_UP(DIV_ROUND_UP(fs_usc_coeff_dwords, 3U), 4U);
+}
+
+bool
+pvr_volcanic_fs_coeff_common_fits(uint32_t fs_usc_coeff_dwords,
+                                  bool sample_rate,
+                                  uint32_t samples)
+{
+   if (!sample_rate || samples <= 1U)
+      return true;
+
+   return pvr_volcanic_fs_coeff_common_units(fs_usc_coeff_dwords) <= 63U / samples;
+}
+
 void pvr_volcanic_pack_pixel_shader_table_entry_ex(
    pvr_dev_addr_t pds_shader_base,
    pvr_dev_addr_t pds_tex_unicode_base,
@@ -2089,10 +2109,7 @@ void pvr_volcanic_pack_pixel_shader_table_entry_ex(
       e1.pds_coeff_code_base = pds_coeff_blob_base;
       e1.pds_data_size = (pds_data_dwords + 3U) >> 2;
       e1.pds_coeff_data_size = (coeff_pds_data_dwords + 3U) >> 2;
-      e1.usc_common_size = fs_usc_coeff_dwords > 0U
-                              ? DIV_ROUND_UP(
-                                   DIV_ROUND_UP(fs_usc_coeff_dwords, 3U), 4U)
-                              : 0U;
+      e1.usc_common_size = pvr_volcanic_fs_coeff_common_units(fs_usc_coeff_dwords);
       e1.disable_tri_merge = disable_tri_merge;
       e1.prim_pack_en = true;
       e1.usc_unified_size = (usc_unified_bytes + 63U) >> 6;
