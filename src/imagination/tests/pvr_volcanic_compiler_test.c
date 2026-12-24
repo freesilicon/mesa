@@ -8433,8 +8433,27 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
       pco_lower_nir(volcanic_ctx, b.shader, &data);
       pco_postprocess_nir(volcanic_ctx, b.shader, &data);
       test_check(data.fs.uses.z && data.fs.uses.depth_feedback &&
-                    !data.fs.uses.no_isp_feedback,
-                 "depth clamp keeps fragment Z and ISP feedback");
+                    !data.fs.uses.no_isp_feedback && !data.fs.uses.discard,
+                 "depth clamp keeps fragment Z and ISP feedback without discard");
+      ralloc_free(b.shader);
+   }
+
+   /* Unclamped empty fragment shader stays on no_isp_feedback. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_unclamped_empty_fs");
+      b.shader->info.internal = false;
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 1;
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      test_check(data.fs.uses.no_isp_feedback &&
+                    !data.fs.uses.depth_feedback &&
+                    !data.fs.uses.discard,
+                 "unclamped empty FS skips ISP feedback and discard");
       ralloc_free(b.shader);
    }
 
@@ -8499,6 +8518,7 @@ static void test_volcanic_msaa_no_isp_feedback(pco_ctx *volcanic_ctx)
       pco_preprocess_nir(volcanic_ctx, b.shader, &data);
       pco_lower_nir(volcanic_ctx, b.shader, &data);
       test_check(data.fs.uses.depth_feedback && !data.fs.uses.sample_shading &&
+                    !data.fs.uses.discard &&
                     shader_has_intrinsic(b.shader, nir_intrinsic_isp_feedback_pco) &&
                     !shader_has_intrinsic(b.shader, nir_intrinsic_load_sample_id),
                  "pixel-rate depth export must preserve nonzero samples");

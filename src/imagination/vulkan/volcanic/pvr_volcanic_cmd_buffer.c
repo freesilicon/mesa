@@ -11873,6 +11873,36 @@ static void pvr_volcanic_emit_dce_draw_common(
                          .maxDepth = 1.0f };
    }
 
+   const bool has_ds_attachment =
+      (cmd_buffer->draw.framebuffer &&
+       cmd_buffer->draw.framebuffer->has_depth_stencil) ||
+      (cmd_buffer->render_sub_cmd &&
+       (cmd_buffer->render_sub_cmd->has_depth_buffer ||
+        cmd_buffer->render_sub_cmd->has_stencil_buffer));
+   const bool rasterizer_discard = pvr_volcanic_rasterizer_discard(cmd_buffer);
+   const bool depth_clamp_enable =
+      (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) &&
+       BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE))
+         ? dyn->rs.depth_clamp_enable
+         : (pipe ? pipe->graphics.depth_clamp_enable : false);
+   const enum vk_mesa_depth_clip_enable depth_clip_mode =
+      (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) &&
+       BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE))
+         ? dyn->rs.depth_clip_enable
+         : (pipe ? pipe->graphics.depth_clip_enable : VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP);
+   const bool depth_clip_enable =
+      depth_clip_mode == VK_MESA_DEPTH_CLIP_ENABLE_TRUE ||
+      (depth_clip_mode == VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP && !depth_clamp_enable);
+   const bool enable_ds = has_ds_attachment && !rasterizer_discard;
+
+   if (depth_clamp_enable && !depth_clip_enable && enable_ds &&
+       pipe && pipe->graphics.clamp_state) {
+      struct pvr_volcanic_pipeline *clamp_pipe =
+         pvr_volcanic_get_clamp_pipeline(device, pipe);
+      if (clamp_pipe)
+         pipe = clamp_pipe;
+   }
+
    /* 1. Upload 16-byte indirect Pixel Shader Descriptor Table entry into
     *    DRM_PVR_HEAP_PDS_INDIRECT (0xED_0000_0000) with real FS PDS blob offset.
     *    ENTRY1.pds_data_size/pds_temp_size and PPP.pds_data_addr belong to the
@@ -11969,12 +11999,6 @@ static void pvr_volcanic_emit_dce_draw_common(
       pvr_volcanic_is_polygon_topology(topology) ? PCO_FRONT_FACE_OP_NOP
                                                  : PCO_FRONT_FACE_OP_TRUE;
 
-   const bool depth_clamp_enable =
-      (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) &&
-       BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE))
-         ? dyn->rs.depth_clamp_enable
-         : (pipe ? pipe->graphics.depth_clamp_enable : false);
-
    /* FS shared-register descriptor upload (DOUTD -> SH) via shared helper. */
    if (pipe && pipe->graphics.fs_usc_shareds > 0U) {
       const bool dump_cs = unlikely(PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM));
@@ -12055,12 +12079,6 @@ static void pvr_volcanic_emit_dce_draw_common(
                  fs_tex_pds_data_dw);
    }
 
-   const bool has_ds_attachment =
-      (cmd_buffer->draw.framebuffer &&
-       cmd_buffer->draw.framebuffer->has_depth_stencil) ||
-      (cmd_buffer->render_sub_cmd &&
-       (cmd_buffer->render_sub_cmd->has_depth_buffer ||
-        cmd_buffer->render_sub_cmd->has_stencil_buffer));
    const bool primitive_restart =
       (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) &&
        BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE))
@@ -12144,7 +12162,6 @@ static void pvr_volcanic_emit_dce_draw_common(
             : (pipe && pipe->graphics.line_width > 0.0f ? pipe->graphics.line_width : 1.0f);
       const uint32_t point_line_width =
          (uint32_t)CLAMP(lroundf(line_width * 16.0f) - 1L, 0L, 255L);
-      const bool rasterizer_discard = pvr_volcanic_rasterizer_discard(cmd_buffer);
       const bool depth_bias_active =
          (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE) &&
           BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE))
@@ -12153,14 +12170,6 @@ static void pvr_volcanic_emit_dce_draw_common(
       /* DOUTI.depthbias needs a valid bias even when the dynamic state is off. */
       depth_bias_enable =
          depth_bias_active || (pipe && pvr_volcanic_bias_feedback_z(pipe));
-      const enum vk_mesa_depth_clip_enable depth_clip_mode =
-         (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) &&
-          BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE))
-            ? dyn->rs.depth_clip_enable
-            : (pipe ? pipe->graphics.depth_clip_enable : VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP);
-      const bool depth_clip_enable =
-         depth_clip_mode == VK_MESA_DEPTH_CLIP_ENABLE_TRUE ||
-         (depth_clip_mode == VK_MESA_DEPTH_CLIP_ENABLE_NOT_CLAMP && !depth_clamp_enable);
       /* Without late depth feedback, let the clipper generate the clamped
        * portions of primitives instead of interpolating clamped vertices.
        */
@@ -12173,7 +12182,6 @@ static void pvr_volcanic_emit_dce_draw_common(
       /* Suppressing tag writes skips shading, but the ISP can still update
        * depth and stencil for discarded primitives.
        */
-      const bool enable_ds = has_ds_attachment && !rasterizer_discard;
       const bool depth_test_enable =
          enable_ds &&
          ((pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) &&
