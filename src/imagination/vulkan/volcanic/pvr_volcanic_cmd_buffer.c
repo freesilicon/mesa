@@ -3883,7 +3883,14 @@ pvr_volcanic_write_slot_bo(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       if (!bo) {
          const size_t req_bytes =
             ALIGN_POT((size_t)num_clusters * 128ULL * stride, 4096ULL);
-         VkResult sres = pvr_volcanic_scratch_bo_alloc(device, req_bytes, &bo);
+         /* Jobs in flight may have the memory. Indirect draws are expanded
+          * with the locks held which submitting takes, so only recording can
+          * wait for them.
+          */
+         VkResult sres =
+            cmd_buffer->expand_queue
+               ? pvr_volcanic_scratch_bo_alloc(device, req_bytes, &bo)
+               : pvr_volcanic_scratch_bo_alloc_wait(device, req_bytes, &bo);
          if (sres != VK_SUCCESS) {
             cmd_buffer->status =
                vk_errorf(device,

@@ -1062,7 +1062,8 @@ static bool pvr_volcanic_shmem_pool_trim(struct pvr_device *device)
  * the batch retirement code below; declared here for the scratch paths.
  */
 static bool pvr_volcanic_reclaim_completed_bo_batches(struct pvr_device *device);
-static bool pvr_volcanic_bo_batch_wait(struct pvr_device *device);
+static bool pvr_volcanic_bo_batch_wait(struct pvr_device *device,
+                                       int64_t deadline);
 
 /* References are only added with the mutex held, so if the device has the only
  * one, neither a command buffer nor a job uses the memory.
@@ -1284,10 +1285,34 @@ pvr_volcanic_shmem_slot_try_acquire(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
-/* Waits for the oldest job of any queue that uses a slot. Returns false if
- * there is none or it doesn't finish.
+/* For callers that only limit each wait, not all of them together. */
+#define PVR_VOLCANIC_JOB_WAIT_DEADLINE() \
+   os_time_get_absolute_timeout(10ULL * 1000ULL * 1000ULL * 1000ULL)
+
+/* Waits for a sync file until a time of os_time_get_nano(). Unlike with
+ * sync_wait(), signals don't start the wait over.
  */
-static bool pvr_volcanic_shmem_pool_wait(struct pvr_device *device)
+static bool pvr_volcanic_sync_fd_wait_until(int fd, int64_t deadline)
+{
+   struct pollfd pfd = {
+      .fd = fd,
+      .events = POLLIN,
+   };
+   int ret;
+
+   do {
+      const int64_t left_ms = (deadline - os_time_get_nano()) / 1000000LL;
+      ret = poll(&pfd, 1, (int)CLAMP(left_ms, 0LL, (int64_t)INT_MAX));
+   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+
+   return ret > 0 && !(pfd.revents & (POLLERR | POLLNVAL));
+}
+
+/* Waits for the oldest job of any queue that uses a slot. Returns false if
+ * there is none or it doesn't finish by the deadline.
+ */
+static bool pvr_volcanic_shmem_pool_wait(struct pvr_device *device,
+                                         int64_t deadline)
 {
    int fd = -1;
 
@@ -1308,9 +1333,9 @@ static bool pvr_volcanic_shmem_pool_wait(struct pvr_device *device)
    if (fd < 0)
       return false;
 
-   const int ret = sync_wait(fd, 10000);
+   const bool done = pvr_volcanic_sync_fd_wait_until(fd, deadline);
    close(fd);
-   return ret == 0;
+   return done;
 }
 
 /**
@@ -1348,8 +1373,35 @@ pvr_volcanic_shared_scratch_get(struct pvr_device *device,
          pvr_volcanic_shared_scratch_try_get(device, shared, min_stride, out);
    } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
             (pvr_volcanic_reclaim_completed_bo_batches(device) ||
-             pvr_volcanic_shmem_pool_wait(device) ||
-             pvr_volcanic_bo_batch_wait(device)));
+             pvr_volcanic_shmem_pool_wait(device,
+                                          PVR_VOLCANIC_JOB_WAIT_DEADLINE()) ||
+             pvr_volcanic_bo_batch_wait(device,
+                                        PVR_VOLCANIC_JOB_WAIT_DEADLINE())));
+
+   return result;
+}
+
+/* Like pvr_volcanic_scratch_bo_alloc(), but waits for jobs in flight if they
+ * have what is missing. The retries and waits together take no longer than
+ * scratch_wait_ms, however often a wait makes progress or is interrupted.
+ *
+ * Jobs can depend on later submissions, so this is not for callers that hold a
+ * lock which submitting takes.
+ */
+VkResult pvr_volcanic_scratch_bo_alloc_wait(struct pvr_device *device,
+                                            uint64_t size,
+                                            struct pvr_bo **bo_out)
+{
+   const int64_t deadline = os_time_get_absolute_timeout(
+      (uint64_t)device->volcanic.scratch_wait_ms * 1000000ULL);
+   VkResult result;
+
+   do {
+      result = pvr_volcanic_scratch_bo_alloc(device, size, bo_out);
+   } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+            os_time_get_nano() < deadline &&
+            (pvr_volcanic_shmem_pool_wait(device, deadline) ||
+             pvr_volcanic_bo_batch_wait(device, deadline)));
 
    return result;
 }
@@ -1371,8 +1423,10 @@ pvr_volcanic_shmem_slot_acquire(struct pvr_device *device,
          pvr_volcanic_shmem_slot_try_acquire(device, required_size, slot_out);
    } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
             (pvr_volcanic_reclaim_completed_bo_batches(device) ||
-             pvr_volcanic_shmem_pool_wait(device) ||
-             pvr_volcanic_bo_batch_wait(device)));
+             pvr_volcanic_shmem_pool_wait(device,
+                                          PVR_VOLCANIC_JOB_WAIT_DEADLINE()) ||
+             pvr_volcanic_bo_batch_wait(device,
+                                        PVR_VOLCANIC_JOB_WAIT_DEADLINE())));
 
    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
       return vk_errorf(device,
@@ -1967,6 +2021,7 @@ void pvr_volcanic_queue_wait_seq_timeout(struct pvr_device *device,
    if (__atomic_load_n(&owner->volcanic_completed_seq, __ATOMIC_ACQUIRE) >= seq)
       return;
 
+   const int64_t deadline = os_time_get_absolute_timeout(timeout_ms * 1000000ULL);
    int wait_fd = -1;
    uint64_t sync_seq = 0ULL;
    simple_mtx_lock(&owner->volcanic_wait_sync_mtx);
@@ -1988,15 +2043,7 @@ void pvr_volcanic_queue_wait_seq_timeout(struct pvr_device *device,
       return;
    }
 
-   struct pollfd pfd = {
-      .fd = wait_fd,
-      .events = POLLIN,
-   };
-   int ret;
-   do {
-      ret = poll(&pfd, 1, (int)MIN2(timeout_ms, (uint64_t)INT_MAX));
-   } while (ret < 0 && errno == EINTR);
-   if (ret > 0 && !(pfd.revents & (POLLERR | POLLNVAL)) &&
+   if (pvr_volcanic_sync_fd_wait_until(wait_fd, deadline) &&
        pvr_sync_fd_check_status(wait_fd) == 0) {
       pvr_volcanic_queue_advance_completed_seq(owner, sync_seq);
    }
@@ -5820,9 +5867,10 @@ pvr_volcanic_reclaim_completed_bo_batches(struct pvr_device *device)
 }
 
 /* Waits for the oldest batch of any queue. Returns false if there is none or
- * it doesn't finish.
+ * it doesn't finish by the deadline.
  */
-static bool pvr_volcanic_bo_batch_wait(struct pvr_device *device)
+static bool pvr_volcanic_bo_batch_wait(struct pvr_device *device,
+                                       int64_t deadline)
 {
    if (!device->queues)
       return false;
@@ -5847,13 +5895,14 @@ static bool pvr_volcanic_bo_batch_wait(struct pvr_device *device)
 
       if (seq > 0ULL) {
          /* Doesn't wait if no fence covers the batch yet. */
-         pvr_volcanic_queue_wait_seq_timeout(device, q, seq, 10000ULL);
+         const int64_t left_ms = (deadline - os_time_get_nano()) / 1000000LL;
+         pvr_volcanic_queue_wait_seq_timeout(device, q, seq, MAX2(left_ms, 0LL));
          return pvr_volcanic_queue_seq_poll_ready(device, q, seq) > 0;
       }
       if (fd >= 0) {
-         const int ret = sync_wait(fd, 10000);
+         const bool done = pvr_volcanic_sync_fd_wait_until(fd, deadline);
          close(fd);
-         return ret == 0;
+         return done;
       }
    }
 
