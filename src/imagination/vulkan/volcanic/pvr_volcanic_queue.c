@@ -2620,12 +2620,14 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
       sizeof(submit_info.fw_stream));
    submit_info.volcanic_shared_dwords = sub_cmd->num_shared_regs;
    /* An API barrier after the last dispatch only affects later jobs, which
-    * wait for this one if they have to.
+    * wait for this one if they have to. Barriers in shaders only order the
+    * invocations of a workgroup, so they don't concern other jobs at all.
     */
    submit_info.flags.prevent_all_overlap =
-      sub_cmd->uses_barrier &&
-      !(pvr_volcanic_sub_cmd_is_app_compute(sub_cmd) &&
-        sub_cmd->barrier_dispatch_count == sub_cmd->dispatch_count);
+      sub_cmd->has_transfer_dispatch ||
+      (sub_cmd->has_api_barrier &&
+       !(pvr_volcanic_sub_cmd_is_app_compute(sub_cmd) &&
+         sub_cmd->barrier_dispatch_count == sub_cmd->dispatch_count));
 
    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
       const enum pvr_volcanic_cdm_bisect_mode bisect =
@@ -2717,18 +2719,25 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
    if (unlikely(device->volcanic.draw_attr) && queue_opt) {
       const bool is_app = pvr_volcanic_sub_cmd_is_app_compute(sub_cmd);
       const bool waited_all = wait_sync == queue_opt->volcanic_wait_sync;
-      const bool ovl = is_app && !waited_all && wait_sync != NULL &&
-                       wait_sync == queue_opt->volcanic_compute_sync;
+      /* A pre-pass only waits for less than everything if it may overlap the
+       * prior fragments. There is no sync if the host waited for the geometry.
+       */
+      const bool ovl =
+         !waited_all &&
+         (is_app ? wait_sync != NULL &&
+                      wait_sync == queue_opt->volcanic_compute_sync
+                 : sub_cmd->is_gs_pre_compute);
       uint32_t blk = 0U;
       if (sub_cmd->da_has_shader_barrier)
          blk |= PVR_DA_BLK_SHADER_BARRIER;
-      if (sub_cmd->da_has_api_barrier) {
+      if (sub_cmd->has_api_barrier) {
          blk |= (sub_cmd->barrier_dispatch_count == sub_cmd->dispatch_count)
                    ? PVR_DA_BLK_API_BARR_TAIL
                    : PVR_DA_BLK_API_BARR_MID;
       }
       if (!is_app) {
-         blk |= PVR_DA_BLK_NON_APP_COMP;
+         if (!ovl)
+            blk |= PVR_DA_BLK_NON_APP_COMP;
          if (sub_cmd->uses_global_shmem)
             blk |= PVR_DA_BLK_GLOBAL_SHMEM;
          if (sub_cmd->writes_external_bo || sub_cmd->writes_imported_bo)
@@ -2822,12 +2831,6 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
    if (flush_res != VK_SUCCESS)
       return flush_res;
 
-   pvr_volcanic_queue_join_lanes_reason(
-      device, queue, PVR_VOLCANIC_LANE_ALL,
-      pvr_volcanic_sub_cmd_is_app_compute(sub_cmd) ? PVR_DA_BLK_NONE
-                                                   : PVR_DA_BLK_NON_APP_COMP,
-      0ULL, 0ULL, 0ULL, 0ULL);
-
    /* When no prior barrier, subpass dependency, event, or semaphore orders
     * fragment output into this pre-compute pass (tess Pass 1..3 / indirect
     * pack), wait on the prior GFX geometry sync (or nothing when the caller
@@ -2835,11 +2838,13 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
     * (prior_frag, cdm) into volcanic_wait_sync so later fragment jobs,
     * transfers, and external waits keep both dependencies.
     */
-   const bool prev_frag_only = queue->volcanic_wait_sync_is_frag_only;
+   const bool lanes_open = queue->volcanic_gfx_sync != NULL;
+   const bool prev_frag_only =
+      queue->volcanic_wait_sync_is_frag_only && !lanes_open;
    const bool geom_overlap_ok =
       queue->volcanic_wait_sync_is_frag_only ||
       queue->volcanic_geom_overlap_allowed;
-   const bool overlap_frag =
+   bool overlap_frag =
       sub_cmd->is_gs_pre_compute &&
       !sub_cmd->geom_wait_frag &&
       !sub_cmd->writes_external_bo &&
@@ -2848,9 +2853,39 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
       geom_overlap_ok &&
       queue->volcanic_wait_sync != NULL &&
       device->ws->ops->null_job_submit != NULL;
-   struct vk_sync *wait_sync =
-      overlap_frag ? queue->volcanic_geom_wait_sync
-                   : queue->volcanic_wait_sync;
+
+   struct vk_sync *wait_sync = overlap_frag ? queue->volcanic_geom_wait_sync
+                                            : queue->volcanic_wait_sync;
+   struct vk_sync *lanes_wait = NULL;
+   if (overlap_frag && lanes_open) {
+      /* The geometry sync doesn't cover the dispatches in flight. Later
+       * geometry only waits for this job once the lanes are joined below, so
+       * it has to. That is only possible without the fragments if they still
+       * have a sync of their own.
+       */
+      if (!queue->volcanic_compute_sync) {
+         overlap_frag = false;
+      } else if (!wait_sync) {
+         wait_sync = queue->volcanic_compute_sync;
+      } else if (pvr_volcanic_queue_merge_syncs(
+                    device, queue, wait_sync, queue->volcanic_compute_sync,
+                    &lanes_wait) == VK_SUCCESS) {
+         wait_sync = lanes_wait;
+      } else {
+         overlap_frag = false;
+      }
+      if (!overlap_frag)
+         wait_sync = queue->volcanic_wait_sync;
+   }
+
+   const uint32_t join_reasons = pvr_volcanic_sub_cmd_is_app_compute(sub_cmd)
+                                    ? PVR_DA_BLK_NONE
+                                    : PVR_DA_BLK_NON_APP_COMP;
+   if (!overlap_frag) {
+      pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
+                                           join_reasons, 0ULL, 0ULL, 0ULL, 0ULL);
+   }
+
    struct vk_sync *signal_sync = NULL;
    VkResult result = pvr_volcanic_submit_compute_on_ctx(
       device,
@@ -2860,6 +2895,14 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
       wait_sync,
       sub_cmd,
       &signal_sync);
+
+   if (overlap_frag) {
+      /* The job may wait for syncs of the lanes, so join them only now. */
+      if (lanes_wait)
+         pvr_volcanic_queue_release_sync(device, queue, lanes_wait);
+      pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
+                                           join_reasons, 0ULL, 0ULL, 0ULL, 0ULL);
+   }
 
    if (signal_sync) {
       if (overlap_frag) {
@@ -4470,6 +4513,9 @@ pvr_volcanic_encode_bgobjdepth(uint64_t isp_zlsctl, float depth)
    }
 }
 
+/* Whether the next job after this one, other than application dispatches which
+ * may overlap it, is a pre-pass that only needs its geometry to be done.
+ */
 static bool
 pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(
    const struct vk_queue_submit *submit,
@@ -4480,40 +4526,33 @@ pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(
    if (sub_cmd->has_xfb_writes)
       return false;
 
-   const struct pvr_volcanic_sub_cmd *next = NULL;
-   if (sub_cmd->link.next != &cmd_buffer->sub_cmds) {
-      next = list_entry(sub_cmd->link.next, struct pvr_volcanic_sub_cmd, link);
-   } else if (submit) {
-      if (cmd_buffer->geom_wait_frag_pending)
-         return false;
-
-      for (uint32_t next_cb_idx = cb_idx + 1U;
-           next_cb_idx < submit->command_buffer_count;
-           next_cb_idx++) {
-         const struct pvr_volcanic_cmd_buffer *next_cb =
-            container_of(submit->command_buffers[next_cb_idx],
-                         struct pvr_volcanic_cmd_buffer,
-                         vk);
-         if (!list_is_empty(&next_cb->sub_cmds)) {
-            next = list_first_entry(&next_cb->sub_cmds,
-                                    struct pvr_volcanic_sub_cmd,
-                                    link);
-            break;
-         }
-         if (next_cb->geom_wait_frag_pending)
+   const struct list_head *link = sub_cmd->link.next;
+   while (true) {
+      while (link == &cmd_buffer->sub_cmds) {
+         if (!submit || cmd_buffer->geom_wait_frag_pending ||
+             ++cb_idx >= submit->command_buffer_count)
             return false;
+         cmd_buffer = container_of(submit->command_buffers[cb_idx],
+                                   struct pvr_volcanic_cmd_buffer,
+                                   vk);
+         link = cmd_buffer->sub_cmds.next;
       }
+
+      const struct pvr_volcanic_sub_cmd *next =
+         list_entry(link, struct pvr_volcanic_sub_cmd, link);
+      if (next->type != PVR_SUB_CMD_TYPE_COMPUTE)
+         return false;
+      if (next->is_gs_pre_compute) {
+         return !next->geom_wait_frag &&
+                !next->writes_external_bo &&
+                !next->writes_imported_bo &&
+                !pvr_csb_is_empty(&next->control_stream);
+      }
+      /* The pre-pass waits for these dispatches. */
+      if (!pvr_volcanic_sub_cmd_is_app_compute(next) || next->wait_lanes)
+         return false;
+      link = link->next;
    }
-
-   if (!next)
-      return false;
-
-   return next->type == PVR_SUB_CMD_TYPE_COMPUTE &&
-          next->is_gs_pre_compute &&
-          !next->geom_wait_frag &&
-          !next->writes_external_bo &&
-          !next->writes_imported_bo &&
-          !pvr_csb_is_empty(&next->control_stream);
 }
 
 static bool
@@ -7661,9 +7700,19 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             if (sub_cmd->pre_timestamp_ops.size || sub_cmd->post_timestamp_ops.size)
                da_join_reasons |= PVR_DA_BLK_TIMESTAMP;
          }
+         uint8_t wait_lanes = ordered ? PVR_VOLCANIC_LANE_ALL : sub_cmd->wait_lanes;
+         /* Only the render right after a pre-pass knows what both depend on. It
+          * may be the fragments of a clear or blit, which geom_wait_frag doesn't
+          * tell.
+          */
+         if (sub_cmd->is_gs_pre_compute &&
+             sub_cmd->link.next != &cmd_buffer->sub_cmds) {
+            const struct pvr_volcanic_sub_cmd *render =
+               list_entry(sub_cmd->link.next, struct pvr_volcanic_sub_cmd, link);
+            wait_lanes |= render->wait_lanes & PVR_VOLCANIC_LANE_GFX;
+         }
          pvr_volcanic_queue_join_lanes_reason(
-            device, queue, ordered ? PVR_VOLCANIC_LANE_ALL : sub_cmd->wait_lanes,
-            da_join_reasons,
+            device, queue, wait_lanes, da_join_reasons,
             sub_cmd->da_wait_src_stage, sub_cmd->da_wait_dst_stage,
             sub_cmd->da_wait_src_access, sub_cmd->da_wait_dst_access);
          if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
