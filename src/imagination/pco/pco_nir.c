@@ -2327,7 +2327,17 @@ static bool volcanic_same_block(const struct volcanic_dword_load *a,
  * the bounds check of each dword. Blocks are aligned to 16 bytes from the start
  * of the buffer, so that the offset of a dword can't wrap.
  */
-static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *common)
+static bool volcanic_used_in_block(nir_def *def, const nir_block *block)
+{
+   nir_foreach_use_including_if (use, def) {
+      if (nir_src_get_block(use) != block)
+         return false;
+   }
+   return true;
+}
+
+static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *common,
+                                       bool local_only)
 {
    bool progress = false;
    struct hash_table *lsb = _mesa_pointer_hash_table_create(NULL);
@@ -2344,6 +2354,8 @@ static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *c
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (!volcanic_bounded_ubo(intr, common) && !volcanic_block_ssbo(intr, common))
+               continue;
+            if (local_only && !volcanic_used_in_block(&intr->def, block))
                continue;
 
             struct volcanic_dword_load load = { .intr = intr };
@@ -3807,7 +3819,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_ubo, static_gfx_ubo, NULL);
          NIR_PASS(_, nir, nir_opt_cse);
-         NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common);
+         NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common, false);
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                   lower_volcanic_bounded_ubo_load,
                   nir_metadata_control_flow, &data->common);
@@ -3833,6 +3845,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NIR_PASS(_, nir, nir_lower_io_to_scalar,
                      nir_var_mem_ubo | nir_var_mem_ssbo,
                      robustness_filter, &data->common);
+            if (!volcanic_tight_ubo_budget(ctx, nir) &&
+                pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data))
+               NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common, true);
             NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                      lower_volcanic_bounded_ubo_load,
                      nir_metadata_control_flow, &data->common);

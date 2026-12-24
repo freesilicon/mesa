@@ -6909,6 +6909,124 @@ static unsigned vinstr_dest_chans(const pco_instr *instr, unsigned idx)
    return chans;
 }
 
+static const struct list_head *vcf_parent_list(const pco_cf_node *node)
+{
+   const pco_cf_node *parent = node->parent;
+   if (!parent)
+      return NULL;
+   switch (parent->type) {
+   case PCO_CF_NODE_TYPE_FUNC:
+      return &((const pco_func *)parent)->body;
+   case PCO_CF_NODE_TYPE_IF: {
+      const pco_if *pif = (const pco_if *)parent;
+      switch (node->flag) {
+      case PCO_CF_NODE_FLAG_PROLOGUE:
+         return &pif->prologue;
+      case PCO_CF_NODE_FLAG_IF_THEN:
+         return &pif->then_body;
+      case PCO_CF_NODE_FLAG_INTERLOGUE:
+         return &pif->interlogue;
+      case PCO_CF_NODE_FLAG_IF_ELSE:
+         return &pif->else_body;
+      case PCO_CF_NODE_FLAG_EPILOGUE:
+         return &pif->epilogue;
+      default:
+         return NULL;
+      }
+   }
+   case PCO_CF_NODE_TYPE_LOOP: {
+      const pco_loop *loop = (const pco_loop *)parent;
+      switch (node->flag) {
+      case PCO_CF_NODE_FLAG_PROLOGUE:
+         return &loop->prologue;
+      case PCO_CF_NODE_FLAG_BODY:
+         return &loop->body;
+      case PCO_CF_NODE_FLAG_INTERLOGUE:
+         return &loop->interlogue;
+      case PCO_CF_NODE_FLAG_EPILOGUE:
+         return &loop->epilogue;
+      default:
+         return NULL;
+      }
+   }
+   default:
+      return NULL;
+   }
+}
+
+static bool vblock_strictly_dominates(const pco_block *def, const pco_block *use)
+{
+   if (def == use || def->parent_func != use->parent_func)
+      return false;
+   const pco_cf_node *def_node = &def->cf_node;
+   for (const pco_cf_node *node = &use->cf_node; node->parent; node = node->parent) {
+      if (node->parent != def_node->parent)
+         continue;
+      if (def_node->flag == PCO_CF_NODE_FLAG_PROLOGUE &&
+          node->flag != PCO_CF_NODE_FLAG_PROLOGUE)
+         return true;
+      if (def_node->flag != node->flag)
+         return false;
+      const struct list_head *head = vcf_parent_list(node);
+      if (!head)
+         return false;
+      for (const struct list_head *cur = node->link.prev; cur != head; cur = cur->prev) {
+         if (cur == &def_node->link)
+            return true;
+      }
+      return false;
+   }
+   return false;
+}
+
+static bool vresolve_pck_prog_const_u32(const struct vemit_ctx *vc,
+                                        const pco_instr *use,
+                                        pco_ref ref,
+                                        uint32_t *val_out)
+{
+   if (vresolve_const_u32(vc, ref, val_out))
+      return true;
+   if (!pco_ref_is_reg(ref) ||
+       pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP ||
+       pco_ref_get_chans(ref) != 1U ||
+       !use->parent_block || !use->parent_block->parent_func)
+      return false;
+
+   const uint16_t reg = ref.val;
+   const pco_instr *def = NULL;
+   uint32_t imm = 0U;
+   pco_foreach_block_in_func (block, use->parent_block->parent_func) {
+      pco_foreach_instr_in_block (cand, block) {
+         bool writes_reg = false;
+         for (unsigned d = 0U; d < cand->num_dests; d++) {
+            if (vref_touches_temp(cand->dest[d], reg, vinstr_dest_chans(cand, d))) {
+               writes_reg = true;
+               break;
+            }
+         }
+         if (!writes_reg)
+            continue;
+         if (def)
+            return false;
+         enum pco_volcanic_cc def_cc = PCO_VOLCANIC_CC_EXEC_MASK;
+         if (pco_instr_has_exec_cnd(cand))
+            def_cc = vmap_exec_cnd(pco_instr_get_exec_cnd(cand));
+         if (cand->op != PCO_OP_MOVI32 ||
+             cand->num_dests != 1U ||
+             vinstr_dest_chans(cand, 0U) != 1U ||
+             (def_cc != PCO_VOLCANIC_CC_ALWAYS &&
+              def_cc != PCO_VOLCANIC_CC_EXEC_MASK) ||
+             !vref_const_val(cand->src[0], &imm))
+            return false;
+         def = cand;
+      }
+   }
+   if (!def || !vblock_strictly_dominates(def->parent_block, use->parent_block))
+      return false;
+   *val_out = imm;
+   return true;
+}
+
 static unsigned vinstr_src_chans(const pco_instr *instr, unsigned idx)
 {
    unsigned chans = pco_ref_get_chans(instr->src[idx]);
@@ -8560,7 +8678,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
          return false;
 
       uint32_t const_fmt = 0U;
-      if (vresolve_const_u32(vc, instr->src[1], &const_fmt)) {
+      if (vresolve_pck_prog_const_u32(vc, instr, instr->src[1], &const_fmt)) {
          if (const_fmt == PVR_PCK_FORMAT_INVALID) {
             unsigned copy_chans = MIN2(src_chans, dst_chans);
             for (unsigned c = 0U; c < copy_chans; c++) {
