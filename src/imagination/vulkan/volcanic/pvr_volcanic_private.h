@@ -485,9 +485,16 @@ struct pvr_volcanic_pipeline {
          uint8_t *lto_fs_nir_blob;
          size_t lto_fs_nir_size;
          bool lto_fs_robust;
+
+         /* Lazy clamped-FS variant for dynamic DEPTH_CLAMP_ENABLE pipelines. */
+         struct pvr_volcanic_clamp_state *clamp_state;
       } graphics;
    };
 };
+
+struct pvr_volcanic_pipeline *
+pvr_volcanic_get_clamp_pipeline(struct pvr_device *device,
+                                const struct pvr_volcanic_pipeline *pipe);
 
 /* The first four viewport words reconstruct FragCoord.xy. Clamped shaders
  * also consume the ordered depth bounds. DOUTI must apply any raster bias
