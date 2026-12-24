@@ -5257,10 +5257,21 @@ pvr_volcanic_collect_cmd_bos(struct pvr_volcanic_bo_batch_builder *b,
     * command buffer is reset immediately after kick.
     */
    if (!pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->scratch.bo) ||
-       !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->spill.bo) ||
-       !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->fs_sg_shmem_bo) ||
-       !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->vs_sg_shmem_bo))
+       !pvr_volcanic_bo_batch_builder_add_bo(b, cmd_buffer->spill.bo))
       return false;
+
+   const struct util_dynarray *const slot_bos[] = {
+      &cmd_buffer->fs_sg_shmem_bos,
+      &cmd_buffer->vs_sg_shmem_bos,
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(slot_bos); i++) {
+      util_dynarray_foreach (slot_bos[i],
+                             const struct pvr_volcanic_slot_bo,
+                             slot_bo) {
+         if (!pvr_volcanic_bo_batch_builder_add_bo(b, slot_bo->bo))
+            return false;
+      }
+   }
 
    util_dynarray_foreach (&cmd_buffer->outgrown_scratch_bos,
                           struct pvr_bo *,
