@@ -92,6 +92,30 @@ enum pvr_draw_attr_block_reason {
 
 #define PVR_DA_BLK_BIT_COUNT 22U
 
+enum pvr_draw_attr_fbcdc_rej {
+   PVR_DA_FBCDC_ACC = 0,
+   PVR_DA_FBCDC_REJ_MUTABLE,
+   PVR_DA_FBCDC_REJ_STORAGE,
+   PVR_DA_FBCDC_REJ_MIP,
+   PVR_DA_FBCDC_REJ_ARRAY,
+   PVR_DA_FBCDC_REJ_DS32S8,
+   PVR_DA_FBCDC_REJ_ALIGN,
+   PVR_DA_FBCDC_REJ_FMT,
+   PVR_DA_FBCDC_REJ_USAGE,
+   PVR_DA_FBCDC_REJ_OTHER,
+   PVR_DA_FBCDC_REJ_COUNT,
+};
+
+#define PVR_DRAW_ATTR_FBCDC_FMT_SLOTS 16U
+
+struct pvr_draw_attr_fbcdc_fmt_stat {
+   uint32_t vk_format;
+   uint32_t reason;
+   uint32_t width;
+   uint32_t height;
+   uint64_t count;
+};
+
 struct pvr_draw_attr_draw_rec {
    uint32_t sub_id;
    uint32_t draw_idx;
@@ -158,6 +182,9 @@ struct pvr_draw_attr_summary {
    uint64_t total_dispatches;
    uint64_t total_dropped_draw_logs;
    uint64_t block_reason_counts[PVR_DA_BLK_BIT_COUNT];
+   uint64_t fbcdc_counts[PVR_DA_FBCDC_REJ_COUNT];
+   uint32_t fbcdc_top_fmt_count;
+   struct pvr_draw_attr_fbcdc_fmt_stat fbcdc_top_fmts[PVR_DRAW_ATTR_FBCDC_FMT_SLOTS];
    uint32_t draw_ring_count;
    uint32_t disp_ring_count;
    uint32_t kick_ring_count;
@@ -181,6 +208,14 @@ void pvr_volcanic_draw_attr_record_gfx_kick(struct pvr_volcanic_draw_attr *da,
 void pvr_volcanic_draw_attr_record_disp_kick(struct pvr_volcanic_draw_attr *da,
                                              const struct pvr_draw_attr_disp_rec *rec,
                                              enum pvr_draw_attr_kick_reason kr);
+
+void pvr_volcanic_draw_attr_record_fbcdc(struct pvr_volcanic_draw_attr *da,
+                                         enum pvr_draw_attr_fbcdc_rej reason,
+                                         VkFormat format,
+                                         uint32_t width,
+                                         uint32_t height);
+
+const char *pvr_draw_attr_fbcdc_reason_name(enum pvr_draw_attr_fbcdc_rej reason);
 
 void pvr_volcanic_draw_attr_get_summary(struct pvr_volcanic_draw_attr *da,
                                         struct pvr_draw_attr_summary *out);

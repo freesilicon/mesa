@@ -32,6 +32,8 @@ test_disabled_mode(void)
    pvr_volcanic_draw_attr_record_draw(NULL, &draw);
    pvr_volcanic_draw_attr_record_gfx_kick(NULL, &kick);
    pvr_volcanic_draw_attr_record_disp_kick(NULL, &disp, PVR_DA_KR_NONE);
+   pvr_volcanic_draw_attr_record_fbcdc(NULL, PVR_DA_FBCDC_REJ_MUTABLE,
+                                       VK_FORMAT_R8G8B8A8_UNORM, 1280U, 720U);
    pvr_volcanic_draw_attr_get_summary(NULL, &sum);
    assert(sum.total_draws == 99U);
    assert(pvr_volcanic_draw_attr_copy_draws(NULL, &draw, 1U) == 0U);
@@ -397,6 +399,62 @@ test_standby_and_burst_arming(void)
    unsetenv("PVR_VOLCANIC_DRAW_ATTR");
 }
 
+static void
+test_fbcdc_rej_counters(void)
+{
+   struct pvr_volcanic_draw_attr *da =
+      pvr_volcanic_draw_attr_create_forced(false);
+   assert(da != NULL);
+
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_ACC,
+                                       VK_FORMAT_R8G8B8A8_UNORM, 1280U, 720U);
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_ACC,
+                                       VK_FORMAT_D32_SFLOAT_S8_UINT, 1280U, 720U);
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_REJ_MUTABLE,
+                                       VK_FORMAT_D16_UNORM, 2048U, 2048U);
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_REJ_MUTABLE,
+                                       VK_FORMAT_D16_UNORM, 2048U, 2048U);
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_REJ_STORAGE,
+                                       VK_FORMAT_R16G16B16A16_SFLOAT, 1280U, 720U);
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_REJ_MIP,
+                                       VK_FORMAT_R8G8B8A8_UNORM, 1024U, 1024U);
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_REJ_ARRAY,
+                                       VK_FORMAT_D16_UNORM, 1024U, 1024U);
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_REJ_DS32S8,
+                                       VK_FORMAT_D32_SFLOAT_S8_UINT, 1280U, 720U);
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_REJ_ALIGN,
+                                       VK_FORMAT_B10G11R11_UFLOAT_PACK32, 276U, 966U);
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_REJ_FMT,
+                                       VK_FORMAT_R8G8B8_UNORM, 64U, 64U);
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_REJ_USAGE,
+                                       VK_FORMAT_R8G8B8A8_UNORM, 256U, 256U);
+   pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_REJ_OTHER,
+                                       VK_FORMAT_R8G8B8A8_UNORM, 64U, 64U);
+
+   struct pvr_draw_attr_summary sum;
+   pvr_volcanic_draw_attr_get_summary(da, &sum);
+   assert(sum.fbcdc_counts[PVR_DA_FBCDC_ACC] == 2U);
+   assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_MUTABLE] == 2U);
+   assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_STORAGE] == 1U);
+   assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_MIP] == 1U);
+   assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_ARRAY] == 1U);
+   assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_DS32S8] == 1U);
+   assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_ALIGN] == 1U);
+   assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_FMT] == 1U);
+   assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_USAGE] == 1U);
+   assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_OTHER] == 1U);
+   assert(sum.fbcdc_top_fmt_count == 9U);
+   assert(sum.fbcdc_top_fmts[0].vk_format == (uint32_t)VK_FORMAT_D16_UNORM &&
+          sum.fbcdc_top_fmts[0].reason == PVR_DA_FBCDC_REJ_MUTABLE &&
+          sum.fbcdc_top_fmts[0].count == 2U);
+   assert(strcmp(pvr_draw_attr_fbcdc_reason_name(PVR_DA_FBCDC_REJ_DS32S8),
+                 "ds32s8") == 0);
+   assert(strcmp(pvr_draw_attr_fbcdc_reason_name(PVR_DA_FBCDC_REJ_ALIGN),
+                 "align") == 0);
+
+   pvr_volcanic_draw_attr_destroy(da);
+}
+
 int
 main(void)
 {
@@ -406,6 +464,7 @@ main(void)
    test_bounded_ring_wrap();
    test_multithreaded();
    test_standby_and_burst_arming();
+   test_fbcdc_rej_counters();
    printf("pvr_volcanic_draw_attr_test: PASS\n");
    return 0;
 }
