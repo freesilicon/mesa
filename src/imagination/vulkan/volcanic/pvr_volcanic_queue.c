@@ -1058,6 +1058,11 @@ static bool pvr_volcanic_shmem_pool_trim(struct pvr_device *device)
    return true;
 }
 
+/* Frees already-completed inflight BO batches on every queue. Defined with
+ * the batch retirement code below; declared here for the scratch paths.
+ */
+static bool pvr_volcanic_reclaim_completed_bo_batches(struct pvr_device *device);
+
 /* References are only added with the mutex held, so if the device has the only
  * one, neither a command buffer nor a job uses the memory.
  */
@@ -1088,6 +1093,22 @@ bool pvr_volcanic_scratch_trim(struct pvr_device *device)
    freed |= pvr_volcanic_shared_scratch_trim_locked(
       device, &device->volcanic.shared_private);
    simple_mtx_unlock(&device->volcanic.shared_scratch_mtx);
+
+   /* Finished jobs keep their scratch buffers alive until the next submit
+    * reaps their batches. If the GPU is idle, that may never come before
+    * the caller runs out of scratch space, so drop the references of
+    * batches that already completed and trim again. This only polls fence
+    * state: a batch that is still running stays untouched.
+    */
+   if (pvr_volcanic_reclaim_completed_bo_batches(device)) {
+      freed = true;
+      simple_mtx_lock(&device->volcanic.shared_scratch_mtx);
+      freed |= pvr_volcanic_shared_scratch_trim_locked(
+         device, &device->volcanic.shared_spill);
+      freed |= pvr_volcanic_shared_scratch_trim_locked(
+         device, &device->volcanic.shared_private);
+      simple_mtx_unlock(&device->volcanic.shared_scratch_mtx);
+   }
 
    return freed;
 }
@@ -1317,13 +1338,15 @@ pvr_volcanic_shared_scratch_get(struct pvr_device *device,
    VkResult result;
 
    /* Jobs in flight may have what is missing, see
-    * pvr_volcanic_shmem_slot_acquire().
+    * pvr_volcanic_shmem_slot_acquire(). First drop the references of
+    * batches that already finished; only wait if that didn't help.
     */
    do {
       result =
          pvr_volcanic_shared_scratch_try_get(device, shared, min_stride, out);
    } while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
-            pvr_volcanic_shmem_pool_wait(device));
+            (pvr_volcanic_reclaim_completed_bo_batches(device) ||
+             pvr_volcanic_shmem_pool_wait(device)));
 
    return result;
 }
@@ -5596,14 +5619,25 @@ pvr_volcanic_retire_busy_record(struct pvr_queue *queue,
    slot->skips_left = PVR_VOLCANIC_RETIRE_BUSY_MAX_SKIPS;
 }
 
-static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
-                                                     struct pvr_queue *queue)
+/* Reaps the completed prefix of a queue's inflight batches. With
+ * force_poll, the busy-head skip cache is bypassed so the fence state is
+ * always polled; freed_any_out then reports whether a batch was freed.
+ * Never waits, and never frees a batch that is still running.
+ */
+static VkResult
+pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
+                                     struct pvr_queue *queue,
+                                     bool force_poll,
+                                     bool *freed_any_out)
 {
    struct list_head completed;
    struct list_head lost_batches;
    struct pvr_volcanic_deferred_bo_batch *busy_head = NULL;
    bool retired_any = false;
    bool lost = false;
+
+   if (freed_any_out)
+      *freed_any_out = false;
    const bool fail_closed = p_atomic_read(&device->volcanic_unquiesced_loss) ||
                             vk_device_is_lost_no_report(&device->vk);
 
@@ -5624,7 +5658,7 @@ static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
    const bool head_is_seq = pvr_volcanic_batch_is_seq(head);
    const uint64_t head_seq =
       head_is_seq ? pvr_volcanic_batch_get_seq(head) : 0ULL;
-   if (!fail_closed && (head->sync_fd >= 0 || head_is_seq)) {
+   if (!force_poll && !fail_closed && (head->sync_fd >= 0 || head_is_seq)) {
       const uint64_t cur_completed =
          __atomic_load_n(&queue->volcanic_completed_seq, __ATOMIC_ACQUIRE);
       if (!(head_is_seq && cur_completed >= head_seq) &&
@@ -5701,6 +5735,9 @@ static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
    }
    simple_mtx_unlock(&queue->volcanic_inflight_mtx);
 
+   if (freed_any_out)
+      *freed_any_out = !list_is_empty(&completed);
+
    list_for_each_entry_safe (struct pvr_volcanic_deferred_bo_batch,
                              batch,
                              &completed,
@@ -5722,6 +5759,32 @@ static VkResult pvr_volcanic_retire_queue_bo_batches(struct pvr_device *device,
    }
 
    return VK_SUCCESS;
+}
+
+/* Drops the BO references of batches whose GPU work already finished, on
+ * every queue. Returns true if any batch was freed. Only polls fence
+ * state, so it is safe to call on allocation failure paths: still-running
+ * batches keep their references, and completion is never waited for.
+ */
+static bool
+pvr_volcanic_reclaim_completed_bo_batches(struct pvr_device *device)
+{
+   bool reclaimed = false;
+
+   if (!device->queues)
+      return false;
+
+   for (uint32_t q = 0U; q < device->queue_count; q++) {
+      bool freed = false;
+
+      (void)pvr_volcanic_retire_queue_bo_batches(device,
+                                                 &device->queues[q],
+                                                 true,
+                                                 &freed);
+      reclaimed |= freed;
+   }
+
+   return reclaimed;
 }
 
 /* Check for a loss that has already been detected. Takes no locks. */
@@ -7059,7 +7122,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    simple_mtx_lock(&queue->volcanic_tess_submit_mtx);
    submit_mtx_locked = true;
 
-   result = pvr_volcanic_retire_queue_bo_batches(device, queue);
+   result = pvr_volcanic_retire_queue_bo_batches(device, queue, false, NULL);
    if (result != VK_SUCCESS)
       goto out;
 
