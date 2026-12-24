@@ -20,6 +20,7 @@
 #include "pvr_image.h"
 #include "pvr_physical_device.h"
 #include "pvr_entrypoints.h"
+#include "pvr_volcanic_draw_attr.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/bitset.h"
@@ -245,23 +246,48 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    if (!pvr_volcanic_fbcdc_is_enabled(device))
       return false;
 
+   const VkImageUsageFlags required_usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+   if (!(image->vk.usage & required_usage))
+      return false;
+
+   struct pvr_volcanic_draw_attr *da = device->volcanic.draw_attr;
+#define FBCDC_REJ(rsn)                                                         \
+   do {                                                                        \
+      if (unlikely(da))                                                        \
+         pvr_volcanic_draw_attr_record_fbcdc(da, (rsn), image->vk.format,      \
+                                             image->vk.extent.width,           \
+                                             image->vk.extent.height);         \
+      return false;                                                            \
+   } while (0)
+
    /* Keep mip_levels != 1, array_layers != 1, and MSAA gated:
     * - pvr_volcanic_fbcdc_image stores a single descriptor slot/encoded_addr,
     *   while array/mip paths require per-subresource descriptors and unaligned
     *   mip tails (< 8x8) cannot satisfy DIRECT_8X8 block alignment.
     * - MSAA resolve/PBE packing is not wired for compressed MSAA targets.
     */
+   if (image->vk.mip_levels != 1U)
+      FBCDC_REJ(PVR_DA_FBCDC_REJ_MIP);
+   if (image->vk.array_layers != 1U)
+      FBCDC_REJ(PVR_DA_FBCDC_REJ_ARRAY);
    if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        image->vk.image_type != VK_IMAGE_TYPE_2D ||
-       image->vk.mip_levels != 1U ||
-       image->vk.array_layers != 1U ||
        image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        image->vk.wsi_legacy_scanout ||
        (image->vk.compr_flags & VK_IMAGE_COMPRESSION_DISABLED_EXT) ||
        vk_format_get_ycbcr_info(image->vk.format) ||
        vk_format_is_block_compressed(image->vk.format) ||
        image->has_bptc_shadow)
-      return false;
+      FBCDC_REJ(PVR_DA_FBCDC_REJ_OTHER);
+
+   uint8_t pixfmt = 0U, swizzle = 0U;
+   const bool fmt_ok =
+      pvr_volcanic_fbcdc_format_info(image->vk.format, &pixfmt, &swizzle);
+
+   if (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)
+      FBCDC_REJ(PVR_DA_FBCDC_REJ_STORAGE);
 
    const bool is_ds = vk_format_is_depth_or_stencil(image->vk.format);
    const bool allow_gpu_xfer =
@@ -273,11 +299,7 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       !device->volcanic.cpu_transfer &&
       pvr_volcanic_fbcdc_supports_gpu_transfer(image->vk.format);
 
-   const VkImageUsageFlags required_usage =
-      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-   VkImageUsageFlags disallowed_usage =
-      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+   VkImageUsageFlags disallowed_usage = VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
    if (!allow_gpu_xfer) {
       /* Keep other D/S + TRANSFER gated until GPU FBCDC D/S copy shaders exist. */
       disallowed_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -288,20 +310,21 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       VK_IMAGE_CREATE_ALIAS_BIT |
       VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
 
-   if (!(image->vk.usage & required_usage) ||
-       (image->vk.usage & disallowed_usage) ||
-       (image->vk.create_flags & disallowed_flags))
-      return false;
-
-   uint8_t pixfmt = 0U, swizzle = 0U;
-   if (!pvr_volcanic_fbcdc_format_info(image->vk.format, &pixfmt, &swizzle))
-      return false;
+   if (!fmt_ok) {
+      FBCDC_REJ(image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT
+                   ? PVR_DA_FBCDC_REJ_DS32S8
+                   : PVR_DA_FBCDC_REJ_FMT);
+   }
+   if (image->vk.usage & disallowed_usage)
+      FBCDC_REJ(PVR_DA_FBCDC_REJ_USAGE);
+   if (image->vk.create_flags & disallowed_flags)
+      FBCDC_REJ(PVR_DA_FBCDC_REJ_OTHER);
 
    if ((image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
        !pvr_volcanic_fbcdc_mutable_formats_compatible(pCreateInfo,
                                                       pixfmt,
                                                       swizzle))
-      return false;
+      FBCDC_REJ(PVR_DA_FBCDC_REJ_MUTABLE);
 
    /* Volcanic twiddled DIRECT_8X8 drops partial trailing FBCDC tile blocks when
     * extent dimensions are not aligned to the format's tile block (e.g. 80x45
@@ -316,12 +339,14 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
                                      &tw,
                                      &th,
                                      &tslices))
-      return false;
+      FBCDC_REJ(PVR_DA_FBCDC_REJ_OTHER);
    const uint32_t block_w = tw;
    const uint32_t block_h = th * tslices;
    if ((image->vk.extent.width & (block_w - 1U)) != 0U ||
        (image->vk.extent.height & (block_h - 1U)) != 0U)
-      return false;
+      FBCDC_REJ(PVR_DA_FBCDC_REJ_ALIGN);
+
+#undef FBCDC_REJ
 
    const bool is_depth_only =
       vk_format_has_depth(image->vk.format) &&
@@ -339,6 +364,11 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       (!is_ds || is_depth_only) &&
       image->vk.extent.width > 8U && image->vk.extent.height > 8U;
 
+   if (unlikely(da))
+      pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_ACC,
+                                          image->vk.format,
+                                          image->vk.extent.width,
+                                          image->vk.extent.height);
    return true;
 }
 

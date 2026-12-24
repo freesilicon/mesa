@@ -42,6 +42,9 @@ struct pvr_volcanic_draw_attr {
    uint64_t total_dispatches;
    uint64_t total_dropped_draw_logs;
    uint64_t block_reason_counts[PVR_DA_BLK_BIT_COUNT];
+   uint64_t fbcdc_counts[PVR_DA_FBCDC_REJ_COUNT];
+   struct pvr_draw_attr_fbcdc_fmt_stat fbcdc_fmts[PVR_DRAW_ATTR_FBCDC_FMT_SLOTS];
+   uint32_t fbcdc_fmt_count;
 
    struct pvr_draw_attr_draw_rec draws[PVR_DRAW_ATTR_DRAW_RING];
    uint32_t draw_head;
@@ -210,6 +213,47 @@ static const char *const g_block_reason_names[PVR_DA_BLK_BIT_COUNT] = {
    "other_sub",
    "unknown",
 };
+
+const char *
+pvr_draw_attr_fbcdc_reason_name(enum pvr_draw_attr_fbcdc_rej reason)
+{
+   static const char *const names[PVR_DA_FBCDC_REJ_COUNT] = {
+      [PVR_DA_FBCDC_ACC] = "acc",
+      [PVR_DA_FBCDC_REJ_MUTABLE] = "mutable",
+      [PVR_DA_FBCDC_REJ_STORAGE] = "storage",
+      [PVR_DA_FBCDC_REJ_MIP] = "mip",
+      [PVR_DA_FBCDC_REJ_ARRAY] = "array",
+      [PVR_DA_FBCDC_REJ_DS32S8] = "ds32s8",
+      [PVR_DA_FBCDC_REJ_ALIGN] = "align",
+      [PVR_DA_FBCDC_REJ_FMT] = "fmt",
+      [PVR_DA_FBCDC_REJ_USAGE] = "usage",
+      [PVR_DA_FBCDC_REJ_OTHER] = "other",
+   };
+   if ((uint32_t)reason < PVR_DA_FBCDC_REJ_COUNT && names[reason])
+      return names[reason];
+   return "other";
+}
+
+static uint32_t
+pvr_draw_attr_sort_fbcdc_fmts_locked(
+   const struct pvr_volcanic_draw_attr *da,
+   struct pvr_draw_attr_fbcdc_fmt_stat out[PVR_DRAW_ATTR_FBCDC_FMT_SLOTS])
+{
+   const uint32_t n = MIN2(da->fbcdc_fmt_count, PVR_DRAW_ATTR_FBCDC_FMT_SLOTS);
+   if (n == 0U)
+      return 0U;
+   memcpy(out, da->fbcdc_fmts, n * sizeof(out[0]));
+   for (uint32_t i = 0U; i < n; i++) {
+      for (uint32_t j = i + 1U; j < n; j++) {
+         if (out[j].count > out[i].count) {
+            const struct pvr_draw_attr_fbcdc_fmt_stat tmp = out[i];
+            out[i] = out[j];
+            out[j] = tmp;
+         }
+      }
+   }
+   return n;
+}
 
 char *
 pvr_draw_attr_format_reasons(uint32_t mask, char *buf, size_t size)
@@ -522,6 +566,52 @@ pvr_volcanic_draw_attr_record_disp_kick(struct pvr_volcanic_draw_attr *da,
 }
 
 void
+pvr_volcanic_draw_attr_record_fbcdc(struct pvr_volcanic_draw_attr *da,
+                                    enum pvr_draw_attr_fbcdc_rej reason,
+                                    VkFormat format,
+                                    uint32_t width,
+                                    uint32_t height)
+{
+   if (!da)
+      return;
+   if ((uint32_t)reason >= PVR_DA_FBCDC_REJ_COUNT)
+      reason = PVR_DA_FBCDC_REJ_OTHER;
+
+   mtx_lock(&da->mtx);
+   da->fbcdc_counts[reason]++;
+   if (reason != PVR_DA_FBCDC_ACC) {
+      bool matched = false;
+      uint32_t min_idx = 0U;
+      for (uint32_t i = 0U; i < da->fbcdc_fmt_count; i++) {
+         struct pvr_draw_attr_fbcdc_fmt_stat *s = &da->fbcdc_fmts[i];
+         if (s->vk_format == (uint32_t)format &&
+             s->reason == (uint32_t)reason &&
+             s->width == width && s->height == height) {
+            s->count++;
+            matched = true;
+            break;
+         }
+         if (s->count < da->fbcdc_fmts[min_idx].count)
+            min_idx = i;
+      }
+      if (!matched) {
+         const uint32_t slot =
+            da->fbcdc_fmt_count < PVR_DRAW_ATTR_FBCDC_FMT_SLOTS
+               ? da->fbcdc_fmt_count++
+               : min_idx;
+         da->fbcdc_fmts[slot] = (struct pvr_draw_attr_fbcdc_fmt_stat){
+            .vk_format = (uint32_t)format,
+            .reason = (uint32_t)reason,
+            .width = width,
+            .height = height,
+            .count = 1U,
+         };
+      }
+   }
+   mtx_unlock(&da->mtx);
+}
+
+void
 pvr_volcanic_draw_attr_get_summary(struct pvr_volcanic_draw_attr *da,
                                    struct pvr_draw_attr_summary *out)
 {
@@ -540,6 +630,9 @@ pvr_volcanic_draw_attr_get_summary(struct pvr_volcanic_draw_attr *da,
    out->total_dropped_draw_logs = da->total_dropped_draw_logs;
    memcpy(out->block_reason_counts, da->block_reason_counts,
           sizeof(out->block_reason_counts));
+   memcpy(out->fbcdc_counts, da->fbcdc_counts, sizeof(out->fbcdc_counts));
+   out->fbcdc_top_fmt_count =
+      pvr_draw_attr_sort_fbcdc_fmts_locked(da, out->fbcdc_top_fmts);
    out->draw_ring_count = da->draw_count;
    out->disp_ring_count = da->disp_count;
    out->kick_ring_count = da->kick_count;
@@ -624,6 +717,60 @@ pvr_volcanic_draw_attr_emit_summary_locked(struct pvr_volcanic_draw_attr *da)
                da->total_app_comp_kicks, da->total_app_comp_overlap,
                da->total_app_comp_blocked, da->total_app_comp_pav,
                da->total_dropped_draw_logs, off ? counts : "none");
+#ifdef __ANDROID__
+      __android_log_write(ANDROID_LOG_INFO, PVR_DRAW_ATTR_LOG_TAG, line);
+#else
+      fprintf(stderr, "%s: %s\n", PVR_DRAW_ATTR_LOG_TAG, line);
+#endif
+   }
+
+   uint64_t fbcdc_rej_total = 0U;
+   for (uint32_t i = 1U; i < PVR_DA_FBCDC_REJ_COUNT; i++)
+      fbcdc_rej_total += da->fbcdc_counts[i];
+   const uint64_t fbcdc_acc = da->fbcdc_counts[PVR_DA_FBCDC_ACC];
+   if (da->emit_logs && (fbcdc_acc || fbcdc_rej_total)) {
+      char rej_buf[224];
+      size_t roff = 0U;
+      rej_buf[0] = '\0';
+      for (uint32_t i = 1U; i < PVR_DA_FBCDC_REJ_COUNT; i++) {
+         if (!da->fbcdc_counts[i])
+            continue;
+         const int n = snprintf(
+            rej_buf + roff, sizeof(rej_buf) - roff, "%s%s=%" PRIu64,
+            roff ? "," : "",
+            pvr_draw_attr_fbcdc_reason_name((enum pvr_draw_attr_fbcdc_rej)i),
+            da->fbcdc_counts[i]);
+         if (n < 0 || (size_t)n >= sizeof(rej_buf) - roff) {
+            rej_buf[sizeof(rej_buf) - 1U] = '\0';
+            break;
+         }
+         roff += (size_t)n;
+      }
+
+      struct pvr_draw_attr_fbcdc_fmt_stat top[PVR_DRAW_ATTR_FBCDC_FMT_SLOTS];
+      const uint32_t top_n = pvr_draw_attr_sort_fbcdc_fmts_locked(da, top);
+      char top_buf[256];
+      size_t toff = 0U;
+      top_buf[0] = '\0';
+      for (uint32_t i = 0U; i < top_n && i < 8U; i++) {
+         const int n = snprintf(
+            top_buf + toff, sizeof(top_buf) - toff, "%s%u:%ux%u/%s=%" PRIu64,
+            toff ? "," : "", top[i].vk_format, top[i].width, top[i].height,
+            pvr_draw_attr_fbcdc_reason_name(
+               (enum pvr_draw_attr_fbcdc_rej)top[i].reason),
+            top[i].count);
+         if (n < 0 || (size_t)n >= sizeof(top_buf) - toff) {
+            top_buf[sizeof(top_buf) - 1U] = '\0';
+            break;
+         }
+         toff += (size_t)n;
+      }
+
+      char line[576];
+      snprintf(line, sizeof(line),
+               "fbcdc_rej acc=%" PRIu64 " rej=%" PRIu64 "(%s) top=%s",
+               fbcdc_acc, fbcdc_rej_total, roff ? rej_buf : "none",
+               toff ? top_buf : "none");
 #ifdef __ANDROID__
       __android_log_write(ANDROID_LOG_INFO, PVR_DRAW_ATTR_LOG_TAG, line);
 #else
