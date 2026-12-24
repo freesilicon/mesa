@@ -1231,6 +1231,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       util_dynarray_fini(&sub_cmd->post_timestamp_ops);
       util_dynarray_fini(&sub_cmd->tess_resets);
       util_dynarray_fini(&sub_cmd->gs_compact_ops);
+      util_dynarray_fini(&sub_cmd->tess_batch_ops);
       util_dynarray_fini(&sub_cmd->written_imported_bos);
       if (sub_cmd->wait_events)
          vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->wait_events);
@@ -2033,6 +2034,10 @@ static void
 pvr_volcanic_flush_gs_compact_batch(struct pvr_volcanic_cmd_buffer *cmd,
                                     struct pvr_volcanic_sub_cmd *gs_sub);
 
+static void
+pvr_volcanic_flush_tess_batch(struct pvr_volcanic_cmd_buffer *cmd,
+                              struct pvr_volcanic_sub_cmd *comp_sub);
+
 static bool
 pvr_volcanic_timestamp_ops_spec_safe(const struct util_dynarray *ops)
 {
@@ -2110,6 +2115,9 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
        !pvr_csb_is_empty(&sub_cmd->gs_pre_compute_sub_cmd->control_stream) &&
        !sub_cmd->gs_pre_compute_sub_cmd->cdm_terminated) {
       struct pvr_volcanic_sub_cmd *gs_sub = sub_cmd->gs_pre_compute_sub_cmd;
+      if (gs_sub->tess_batch_ops.size > 0U && cmd_buffer->status == VK_SUCCESS)
+         pvr_volcanic_flush_tess_batch(cmd_buffer, gs_sub);
+      util_dynarray_clear(&gs_sub->tess_batch_ops);
       if (gs_sub->gs_compact_ops.size > 0U && cmd_buffer->status == VK_SUCCESS)
          pvr_volcanic_flush_gs_compact_batch(cmd_buffer, gs_sub);
       util_dynarray_clear(&gs_sub->gs_compact_ops);
@@ -2421,6 +2429,7 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
    sub_cmd->pre_timestamp_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->post_timestamp_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->tess_resets = UTIL_DYNARRAY_INIT;
+   sub_cmd->tess_batch_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->written_imported_bos = UTIL_DYNARRAY_INIT;
    sub_cmd->wait_lanes = cmd_buffer->wait_lanes_pending;
    cmd_buffer->wait_lanes_pending = 0U;
@@ -3088,6 +3097,7 @@ static void pvr_volcanic_emit_cdm_fence_with_dependency(
       cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);
    }
    sub_cmd->barrier_pending = false;
+   sub_cmd->global_shmem_active_stride = 0U;
    pvr_csb_clear_relocation_mark(&sub_cmd->control_stream);
 }
 
@@ -4491,12 +4501,14 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    }
 
    const uint32_t sh_start = pipeline->compute.global_shmem_sh_start;
+   uint32_t cur_global_shmem_stride = 0U;
    if (need_global_shmem) {
       const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
       const uint32_t num_clusters =
          MAX2(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U), 6U);
       const uint32_t aligned_shared =
          pco_global_shmem_stride(global_shmem_bytes);
+      cur_global_shmem_stride = aligned_shared;
       /* All Volcanic global_shmem shaders index resident workgroup slots
        * within SR[9] * 128 + slot (using SR[56] on CSF5+, SR[11] on CSF4
        * single-slot, and Wave 0's cs[3] slot broadcast on CSF4 multi-slot).
@@ -4836,13 +4848,21 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    const bool prior_dispatch = sub_cmd->dispatch_count > 0U &&
                                !sub_cmd->last_was_fence;
+   const bool global_shmem_conflict =
+      need_global_shmem && prior_global_shmem && prior_dispatch &&
+      !(sub_cmd->cdm_batch_independent &&
+        cur_global_shmem_stride != 0U &&
+        sub_cmd->global_shmem_active_stride == cur_global_shmem_stride);
    bool emit_usc_drain = false;
    bool pds_seq_dep = false;
    uint32_t sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE;
    switch (mode) {
    case PVR_VOLCANIC_CDM_FENCE_LEGACY:
-      if (can_wait_on_usc(device, sub_cmd) &&
-          !(need_global_shmem && prior_global_shmem)) {
+      if (sub_cmd->cdm_batch_independent && !global_shmem_conflict) {
+         sd_type = VOLCANIC_CDMCTRL_SD_TYPE_NONE;
+         break;
+      }
+      if (can_wait_on_usc(device, sub_cmd) && !global_shmem_conflict) {
          sd_type = VOLCANIC_CDMCTRL_SD_TYPE_USC;
          break;
       }
@@ -4963,6 +4983,10 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       sub_cmd->num_shared_regs = MAX2(sub_cmd->num_shared_regs, sh_dwords);
       sub_cmd->last_was_fence = false;
       sub_cmd->barrier_pending = false;
+      if (emit_usc_drain)
+         sub_cmd->global_shmem_active_stride = 0U;
+      if (need_global_shmem)
+         sub_cmd->global_shmem_active_stride = cur_global_shmem_stride;
    } else {
       cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);
    }
@@ -6782,6 +6806,7 @@ static VkResult pvr_volcanic_run_internal_transfer_sub(
       .pre_timestamp_ops = UTIL_DYNARRAY_INIT,
       .post_timestamp_ops = UTIL_DYNARRAY_INIT,
       .tess_resets = UTIL_DYNARRAY_INIT,
+      .tess_batch_ops = UTIL_DYNARRAY_INIT,
    };
    pvr_csb_init(device, PVR_CMD_STREAM_TYPE_COMPUTE, &sub.control_stream);
 
@@ -15072,6 +15097,7 @@ pvr_volcanic_ensure_gs_pre_compute_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd,
    gs_sub->post_timestamp_ops = UTIL_DYNARRAY_INIT;
    gs_sub->tess_resets = UTIL_DYNARRAY_INIT;
    gs_sub->gs_compact_ops = UTIL_DYNARRAY_INIT;
+   gs_sub->tess_batch_ops = UTIL_DYNARRAY_INIT;
    pvr_csb_init(cmd->device, PVR_CMD_STREAM_TYPE_COMPUTE, &gs_sub->control_stream);
    if (cmd->device->volcanic.recycle_csb_bos)
       gs_sub->control_stream.recycle_bo_list = &cmd->free_csb_bos;
@@ -15329,6 +15355,239 @@ pvr_volcanic_tess_can_hw_indirect(const struct pvr_volcanic_cmd_buffer *cmd,
    return true;
 }
 
+struct pvr_volcanic_tess_batch_op {
+   uint64_t params_va;
+   uint64_t prefix_blocks_va;
+   uint32_t prefix_blocks;
+   uint32_t patch_count;
+   uint32_t tes_group_x;
+   const struct pvr_volcanic_pipeline *tess_gen_pipeline;
+   const struct pvr_volcanic_pipeline *tes_cs_pipeline;
+   const struct pvr_volcanic_pipeline *gfx_pipeline;
+   bool tess_eval_vs;
+   const struct pvr_descriptor_set *gfx_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t gfx_dyn_offsets[PVR_MAX_DESCRIPTOR_SETS][PVR_MAX_DYNAMIC_BUFFERS];
+   uint8_t push_constants[PVR_MAX_PUSH_CONSTANTS_SIZE];
+   uint32_t push_constants_size;
+};
+
+static bool
+pvr_volcanic_cs_may_write_mem(const struct pvr_volcanic_cmd_buffer *cmd,
+                              const struct pvr_volcanic_pipeline *cs)
+{
+   if (!cs)
+      return true;
+   u_foreach_bit (s, cs->compute.desc_set_used_mask) {
+      if (s >= PVR_MAX_DESCRIPTOR_SETS)
+         continue;
+      const struct pvr_descriptor_set *set = cmd->draw.gfx_desc_sets[s];
+      if (!set || !set->layout)
+         continue;
+      if (set->layout->has_update_after_bind ||
+          set->layout->has_mutable_descriptor)
+         return true;
+      for (unsigned b = 0; b < set->layout->binding_count; b++) {
+         switch (set->layout->bindings[b].type) {
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+            return true;
+         default:
+            break;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+pvr_volcanic_cs_uses_push_set(const struct pvr_volcanic_cmd_buffer *cmd,
+                              const struct pvr_volcanic_pipeline *cs)
+{
+   if (!cmd->push_set_gfx.bound || !cmd->push_set_gfx.set || !cs)
+      return false;
+   u_foreach_bit (s, cs->compute.desc_set_used_mask) {
+      if (s < PVR_MAX_DESCRIPTOR_SETS &&
+          cmd->draw.gfx_desc_sets[s] == cmd->push_set_gfx.set)
+         return true;
+   }
+   return false;
+}
+
+static void
+pvr_volcanic_flush_tess_batch(struct pvr_volcanic_cmd_buffer *cmd,
+                              struct pvr_volcanic_sub_cmd *comp_sub)
+{
+   if (!comp_sub || !comp_sub->tess_batch_ops.size)
+      return;
+
+   if (cmd->status != VK_SUCCESS) {
+      util_dynarray_clear(&comp_sub->tess_batch_ops);
+      return;
+   }
+
+   bool any_serial_prefix = false;
+   bool any_parallel_prefix = false;
+   util_dynarray_foreach (&comp_sub->tess_batch_ops,
+                          struct pvr_volcanic_tess_batch_op, op) {
+      if (op->prefix_blocks_va)
+         any_parallel_prefix = true;
+      else
+         any_serial_prefix = true;
+   }
+
+   struct pvr_volcanic_pipeline *prefix_pipe = NULL;
+   struct pvr_volcanic_pipeline *prefix_block_pipe = NULL;
+   struct pvr_volcanic_pipeline *prefix_scan_pipe = NULL;
+   struct pvr_volcanic_pipeline *prefix_add_pipe = NULL;
+   VkResult res = VK_SUCCESS;
+   if (any_serial_prefix)
+      res = pvr_volcanic_get_tess_prefix_pipeline(cmd->device, &prefix_pipe);
+   if (res == VK_SUCCESS && any_parallel_prefix) {
+      res = pvr_volcanic_get_tess_prefix_parallel_pipelines(
+         cmd->device, &prefix_block_pipe, &prefix_scan_pipe, &prefix_add_pipe);
+   }
+   if (res != VK_SUCCESS) {
+      cmd->status = res;
+      util_dynarray_clear(&comp_sub->tess_batch_ops);
+      return;
+   }
+
+   /* 1. Single CDM fence after all queued Pass 1 (tcs_cs) dispatches. */
+   pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
+
+   /* 2. Emit Pass 1.5 (serial for small draws, block scan for large draws). */
+   comp_sub->cdm_batch_independent = true;
+   util_dynarray_foreach (&comp_sub->tess_batch_ops,
+                          struct pvr_volcanic_tess_batch_op, op) {
+      if (cmd->status != VK_SUCCESS)
+         break;
+      if (op->prefix_blocks_va) {
+         pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                            prefix_block_pipe,
+                                            op->prefix_blocks, 1U, 1U,
+                                            false, op->params_va);
+      } else {
+         pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                            prefix_pipe,
+                                            1U, 1U, 1U,
+                                            false, op->params_va);
+      }
+   }
+   comp_sub->cdm_batch_independent = false;
+   if (cmd->status != VK_SUCCESS) {
+      util_dynarray_clear(&comp_sub->tess_batch_ops);
+      return;
+   }
+
+   if (any_parallel_prefix) {
+      /* 2b. Single-WG exclusive scan of block totals per large draw. */
+      pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
+      comp_sub->cdm_batch_independent = true;
+      util_dynarray_foreach (&comp_sub->tess_batch_ops,
+                             struct pvr_volcanic_tess_batch_op, op) {
+         if (cmd->status != VK_SUCCESS)
+            break;
+         if (!op->prefix_blocks_va)
+            continue;
+         pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                            prefix_scan_pipe,
+                                            1U, 1U, 1U,
+                                            false, op->params_va);
+      }
+      comp_sub->cdm_batch_independent = false;
+      if (cmd->status != VK_SUCCESS) {
+         util_dynarray_clear(&comp_sub->tess_batch_ops);
+         return;
+      }
+
+      /* 2c. Parallel block-offset add back into patch_desc. */
+      pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
+      comp_sub->cdm_batch_independent = true;
+      util_dynarray_foreach (&comp_sub->tess_batch_ops,
+                             struct pvr_volcanic_tess_batch_op, op) {
+         if (cmd->status != VK_SUCCESS)
+            break;
+         if (!op->prefix_blocks_va)
+            continue;
+         pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                            prefix_add_pipe,
+                                            op->prefix_blocks, 1U, 1U,
+                                            false, op->params_va);
+      }
+      comp_sub->cdm_batch_independent = false;
+      if (cmd->status != VK_SUCCESS) {
+         util_dynarray_clear(&comp_sub->tess_batch_ops);
+         return;
+      }
+   }
+
+   /* 3. Single CDM fence after all Pass 1.5 dispatches. */
+   pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
+
+   /* 4. Emit all Pass 2 (tess_gen) dispatches in parallel. */
+   bool any_tes_cs = false;
+   comp_sub->cdm_batch_independent = true;
+   util_dynarray_foreach (&comp_sub->tess_batch_ops,
+                          struct pvr_volcanic_tess_batch_op, op) {
+      if (cmd->status != VK_SUCCESS)
+         break;
+      if (!op->tess_eval_vs)
+         any_tes_cs = true;
+      pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                         op->tess_gen_pipeline,
+                                         DIV_ROUND_UP(op->patch_count, 64U), 1U, 1U,
+                                         false, op->params_va);
+   }
+   comp_sub->cdm_batch_independent = false;
+   if (cmd->status != VK_SUCCESS || !any_tes_cs) {
+      util_dynarray_clear(&comp_sub->tess_batch_ops);
+      return;
+   }
+
+   /* 5. Single CDM fence after all Pass 2 dispatches. */
+   pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
+
+   /* 6. Emit all Pass 3 (tes_cs) dispatches in parallel with snapshotted state. */
+   const struct pvr_volcanic_pipeline *saved_gfx_pipe = cmd->draw.gfx_pipeline;
+   const struct pvr_descriptor_set *saved_sets[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t saved_dyn[PVR_MAX_DESCRIPTOR_SETS][PVR_MAX_DYNAMIC_BUFFERS];
+   uint8_t saved_pc[PVR_MAX_PUSH_CONSTANTS_SIZE];
+   const uint32_t saved_pc_size = cmd->draw.push_constants_size;
+   memcpy(saved_sets, cmd->draw.gfx_desc_sets, sizeof(saved_sets));
+   memcpy(saved_dyn, cmd->draw.gfx_dynamic_offsets, sizeof(saved_dyn));
+   memcpy(saved_pc, cmd->draw.push_constants, sizeof(saved_pc));
+
+   comp_sub->cdm_batch_independent = true;
+   util_dynarray_foreach (&comp_sub->tess_batch_ops,
+                          struct pvr_volcanic_tess_batch_op, op) {
+      if (cmd->status != VK_SUCCESS)
+         break;
+      if (op->tess_eval_vs)
+         continue;
+      cmd->draw.gfx_pipeline = op->gfx_pipeline;
+      memcpy(cmd->draw.gfx_desc_sets, op->gfx_desc_sets, sizeof(op->gfx_desc_sets));
+      memcpy(cmd->draw.gfx_dynamic_offsets, op->gfx_dyn_offsets, sizeof(op->gfx_dyn_offsets));
+      memcpy(cmd->draw.push_constants, op->push_constants, sizeof(op->push_constants));
+      cmd->draw.push_constants_size = op->push_constants_size;
+      pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                         op->tes_cs_pipeline,
+                                         op->tes_group_x, 1U, 1U,
+                                         true, op->params_va);
+   }
+   comp_sub->cdm_batch_independent = false;
+
+   cmd->draw.gfx_pipeline = saved_gfx_pipe;
+   memcpy(cmd->draw.gfx_desc_sets, saved_sets, sizeof(saved_sets));
+   memcpy(cmd->draw.gfx_dynamic_offsets, saved_dyn, sizeof(saved_dyn));
+   memcpy(cmd->draw.push_constants, saved_pc, sizeof(saved_pc));
+   cmd->draw.push_constants_size = saved_pc_size;
+
+   util_dynarray_clear(&comp_sub->tess_batch_ops);
+}
+
 static VkResult
 pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
                                  struct pvr_volcanic_sub_cmd *comp_sub,
@@ -15457,6 +15716,18 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
             cmd, (uint64_t)alloc_idx * 4U, &ibo_va);
       }
    }
+   const uint32_t prefix_blocks_raw =
+      DIV_ROUND_UP(patch_count, PVR_VOLCANIC_TESS_PREFIX_BLOCK_PATCHES);
+   const bool use_parallel_prefix =
+      !grid && !count_only &&
+      patch_count > PVR_VOLCANIC_TESS_PREFIX_THRESHOLD &&
+      prefix_blocks_raw <= 65536U;
+   const uint32_t prefix_blocks = use_parallel_prefix ? prefix_blocks_raw : 0U;
+   uint64_t prefix_blocks_va = 0ULL;
+   if (res == VK_SUCCESS && use_parallel_prefix) {
+      res = pvr_volcanic_alloc_tess_gpu(
+         cmd, (uint64_t)prefix_blocks * 16U, &prefix_blocks_va);
+   }
    if (res != VK_SUCCESS)
       return res;
 
@@ -15497,6 +15768,8 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
       util_dynarray_append(&comp_sub->tess_resets, tess_reset);
    }
 
+   static_assert(sizeof(struct pvr_volcanic_tess_draw_cmd) % 16U == 0U,
+                 "patch_desc_va must remain 16-byte aligned");
    struct pvr_volcanic_tess_params params = {
       .draw_cmd_va = draw_cmd_va,
       .patch_desc_va = draw_cmd_va + sizeof(*draw_cmd_map),
@@ -15521,6 +15794,7 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
       .vs_scratch_va = vs_scratch_va,
       .patch_buf_va = patch_buf_va,
       .tes_vbo_va = tes_vbo_va,
+      .prefix_blocks_va = prefix_blocks_va,
    };
    if (indexed) {
       const uint64_t ib_bytes = cmd->draw.index_buffer ? cmd->draw.index_buffer_size : 0U;
@@ -15542,6 +15816,97 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
    if (!params_map)
       return cmd->status;
 
+   if (comp_sub->gs_compact_ops.size > 0U) {
+      pvr_volcanic_flush_gs_compact_batch(cmd, comp_sub);
+      if (cmd->status != VK_SUCCESS)
+         return cmd->status;
+   }
+
+   const bool uses_push_set =
+      !pipe->graphics.tess_eval_vs &&
+      pvr_volcanic_cs_uses_push_set(cmd, pipe->graphics.tes_cs_pipeline);
+   const bool cur_may_write_mem =
+      pvr_volcanic_cs_may_write_mem(cmd, pipe->graphics.tcs_cs_pipeline) ||
+      (!pipe->graphics.tess_eval_vs &&
+       pvr_volcanic_cs_may_write_mem(cmd, pipe->graphics.tes_cs_pipeline));
+   const bool cur_uses_shared_scratch =
+      pipe->graphics.tcs_cs_pipeline->compute.scratch_info.count > 0U ||
+      pipe->graphics.tcs_cs_pipeline->compute.spill_size > 0U ||
+      (!pipe->graphics.tess_eval_vs &&
+       (pipe->graphics.tes_cs_pipeline->compute.scratch_info.count > 0U ||
+        pipe->graphics.tes_cs_pipeline->compute.spill_size > 0U));
+   const bool can_batch =
+      !grid && !count_only && !pipe->graphics.tess_has_gs &&
+      !uses_push_set && !cur_may_write_mem && !cur_uses_shared_scratch &&
+      !comp_sub->barrier_pending;
+
+   if (can_batch) {
+      if (use_parallel_prefix) {
+         struct pvr_volcanic_pipeline *pb = NULL, *ps = NULL, *pa = NULL;
+         res = pvr_volcanic_get_tess_prefix_parallel_pipelines(
+            cmd->device, &pb, &ps, &pa);
+      } else {
+         struct pvr_volcanic_pipeline *prefix_pipe = NULL;
+         res = pvr_volcanic_get_tess_prefix_pipeline(cmd->device, &prefix_pipe);
+      }
+      if (res != VK_SUCCESS)
+         return res;
+
+      if (comp_sub->tess_batch_ops.size == 0U) {
+         if (!pvr_csb_is_empty(&comp_sub->control_stream))
+            pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
+      } else {
+         comp_sub->cdm_batch_independent = true;
+      }
+
+      /* Pass 1: VS + TCS + count (Pass 1.5/2/3 deferred to batch flush). */
+      const uint32_t group_patches =
+         pipe->graphics.tcs_cs_pipeline->compute.workgroup_size[0] /
+         pipe->graphics.tess_tcs_out_cp;
+      pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                         pipe->graphics.tcs_cs_pipeline,
+                                         DIV_ROUND_UP(patch_count, group_patches), 1U, 1U,
+                                         true, params_addr.addr);
+      comp_sub->cdm_batch_independent = false;
+      if (cmd->status != VK_SUCCESS)
+         return cmd->status;
+
+      struct pvr_volcanic_tess_batch_op *op =
+         util_dynarray_grow(&comp_sub->tess_batch_ops,
+                            struct pvr_volcanic_tess_batch_op, 1);
+      if (!op) {
+         cmd->status = vk_error(cmd->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return cmd->status;
+      }
+      op->params_va = params_addr.addr;
+      op->prefix_blocks_va = prefix_blocks_va;
+      op->prefix_blocks = prefix_blocks;
+      op->patch_count = patch_count;
+      op->tes_group_x = tes_group_x;
+      op->tess_gen_pipeline = pipe->graphics.tess_gen_pipeline;
+      op->tes_cs_pipeline = pipe->graphics.tes_cs_pipeline;
+      op->gfx_pipeline = pipe;
+      op->tess_eval_vs = pipe->graphics.tess_eval_vs;
+      if (!pipe->graphics.tess_eval_vs) {
+         memcpy(op->gfx_desc_sets, cmd->draw.gfx_desc_sets,
+                sizeof(op->gfx_desc_sets));
+         memcpy(op->gfx_dyn_offsets, cmd->draw.gfx_dynamic_offsets,
+                sizeof(op->gfx_dyn_offsets));
+         memcpy(op->push_constants, cmd->draw.push_constants,
+                sizeof(op->push_constants));
+         op->push_constants_size = cmd->draw.push_constants_size;
+      } else {
+         tes_vbo_va = coord_va;
+      }
+      goto done;
+   }
+
+   if (comp_sub->tess_batch_ops.size > 0U) {
+      pvr_volcanic_flush_tess_batch(cmd, comp_sub);
+      if (cmd->status != VK_SUCCESS)
+         return cmd->status;
+   }
+
    if (!pvr_csb_is_empty(&comp_sub->control_stream))
       pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
 
@@ -15562,16 +15927,42 @@ pvr_volcanic_encode_tess_prepass(struct pvr_volcanic_cmd_buffer *cmd,
    pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
 
    if (!grid) {
-      struct pvr_volcanic_pipeline *prefix_pipe = NULL;
-      res = pvr_volcanic_get_tess_prefix_pipeline(cmd->device, &prefix_pipe);
-      if (res != VK_SUCCESS)
-         return res;
+      if (use_parallel_prefix) {
+         struct pvr_volcanic_pipeline *pb = NULL, *ps = NULL, *pa = NULL;
+         res = pvr_volcanic_get_tess_prefix_parallel_pipelines(
+            cmd->device, &pb, &ps, &pa);
+         if (res != VK_SUCCESS)
+            return res;
 
-      /* Pass 1.5: Deterministic submission-order prefix sum over patch_desc. */
-      pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
-                                         prefix_pipe,
-                                         1U, 1U, 1U,
-                                         false, params_addr.addr);
+         pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                            pb, prefix_blocks, 1U, 1U,
+                                            false, params_addr.addr);
+         if (cmd->status != VK_SUCCESS)
+            return cmd->status;
+         pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
+
+         pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                            ps, 1U, 1U, 1U,
+                                            false, params_addr.addr);
+         if (cmd->status != VK_SUCCESS)
+            return cmd->status;
+         pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
+
+         pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                            pa, prefix_blocks, 1U, 1U,
+                                            false, params_addr.addr);
+      } else {
+         struct pvr_volcanic_pipeline *prefix_pipe = NULL;
+         res = pvr_volcanic_get_tess_prefix_pipeline(cmd->device, &prefix_pipe);
+         if (res != VK_SUCCESS)
+            return res;
+
+         /* Pass 1.5: Deterministic submission-order prefix sum over patch_desc. */
+         pvr_volcanic_emit_compute_dispatch(cmd, comp_sub,
+                                            prefix_pipe,
+                                            1U, 1U, 1U,
+                                            false, params_addr.addr);
+      }
       if (cmd->status != VK_SUCCESS)
          return cmd->status;
       pvr_volcanic_emit_cdm_fence(cmd, comp_sub);
@@ -15975,7 +16366,11 @@ static void
 pvr_volcanic_flush_gs_compact_batch(struct pvr_volcanic_cmd_buffer *cmd,
                                     struct pvr_volcanic_sub_cmd *gs_sub)
 {
-   if (!gs_sub || !gs_sub->gs_compact_ops.size)
+   if (!gs_sub)
+      return;
+   if (gs_sub->tess_batch_ops.size > 0U)
+      pvr_volcanic_flush_tess_batch(cmd, gs_sub);
+   if (!gs_sub->gs_compact_ops.size)
       return;
 
    uint32_t fused_count = 0U;
@@ -16202,6 +16597,8 @@ pvr_volcanic_try_record_direct_gs_hw_indirect(struct pvr_volcanic_cmd_buffer *cm
       pvr_volcanic_ensure_gs_pre_compute_sub_cmd(cmd, gfx_sub);
    if (!gs_sub)
       return true;
+   if (gs_sub->tess_batch_ops.size > 0U)
+      pvr_volcanic_flush_tess_batch(cmd, gs_sub);
 
    struct pvr_volcanic_gs_compact_op *op =
       util_dynarray_grow(&gs_sub->gs_compact_ops,
@@ -16600,6 +16997,10 @@ pvr_volcanic_try_hw_indexed_indirect(struct pvr_volcanic_cmd_buffer *cmd,
       pvr_volcanic_ensure_gs_pre_compute_sub_cmd(cmd, first_sub);
    if (!pack_sub)
       return true;
+   if (pack_sub->tess_batch_ops.size > 0U)
+      pvr_volcanic_flush_tess_batch(cmd, pack_sub);
+   if (pack_sub->gs_compact_ops.size > 0U)
+      pvr_volcanic_flush_gs_compact_batch(cmd, pack_sub);
 
    const uint64_t src_va =
       PVR_DEV_ADDR_OFFSET(buf->vma->dev_addr, offset).addr;
@@ -16942,6 +17343,11 @@ pvr_volcanic_run_work_compute_sub(struct pvr_volcanic_cmd_buffer *work,
                                   enum pvr_diag_ind_reason wait_rsn)
 {
    VkResult res = work->status;
+   if (res == VK_SUCCESS && comp_sub->tess_batch_ops.size > 0U) {
+      pvr_volcanic_flush_tess_batch(work, comp_sub);
+      res = work->status;
+   }
+   util_dynarray_clear(&comp_sub->tess_batch_ops);
    if (res == VK_SUCCESS)
       res = pvr_volcanic_terminate_compute(&comp_sub->control_stream, false);
    if (res == VK_SUCCESS) {
@@ -16957,6 +17363,7 @@ pvr_volcanic_run_work_compute_sub(struct pvr_volcanic_cmd_buffer *work,
    pvr_csb_finish(&comp_sub->control_stream);
    util_dynarray_fini(&comp_sub->shmem_patches);
    util_dynarray_fini(&comp_sub->tess_resets);
+   util_dynarray_fini(&comp_sub->tess_batch_ops);
    util_dynarray_fini(&comp_sub->written_imported_bos);
    return res;
 }
@@ -16974,6 +17381,7 @@ pvr_volcanic_init_work_compute_sub(struct pvr_volcanic_cmd_buffer *work,
       .pre_timestamp_ops = UTIL_DYNARRAY_INIT,
       .post_timestamp_ops = UTIL_DYNARRAY_INIT,
       .tess_resets = UTIL_DYNARRAY_INIT,
+      .tess_batch_ops = UTIL_DYNARRAY_INIT,
       .written_imported_bos = UTIL_DYNARRAY_INIT,
    };
    pvr_csb_init(work->device, PVR_CMD_STREAM_TYPE_COMPUTE, &comp_sub->control_stream);
@@ -17055,6 +17463,7 @@ pvr_volcanic_gs_batch_discard(struct pvr_volcanic_gs_batch *batch)
       pvr_csb_finish(&batch->comp.control_stream);
       util_dynarray_fini(&batch->comp.shmem_patches);
       util_dynarray_fini(&batch->comp.tess_resets);
+      util_dynarray_fini(&batch->comp.tess_batch_ops);
       batch->comp_initialized = false;
    }
    util_dynarray_fini(&batch->entries);
@@ -17582,6 +17991,10 @@ pvr_volcanic_expand_tess_draw(
          comp = pvr_volcanic_ensure_gs_pre_compute_sub_cmd(work, work->current_sub_cmd);
          if (!comp)
             return work->status;
+         if (comp->tess_batch_ops.size > 0U)
+            pvr_volcanic_flush_tess_batch(work, comp);
+         if (comp->gs_compact_ops.size > 0U)
+            pvr_volcanic_flush_gs_compact_batch(work, comp);
       } else {
          pvr_volcanic_init_work_compute_sub(work, comp);
       }
@@ -17812,6 +18225,7 @@ static VkResult pvr_volcanic_expand_draw(struct pvr_volcanic_cmd_buffer *work,
             pvr_csb_finish(&comp_sub.control_stream);
             util_dynarray_fini(&comp_sub.shmem_patches);
             util_dynarray_fini(&comp_sub.tess_resets);
+            util_dynarray_fini(&comp_sub.tess_batch_ops);
          }
          if (t_res != VK_SUCCESS) {
             work->status = t_res;

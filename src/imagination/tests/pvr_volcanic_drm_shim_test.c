@@ -28246,6 +28246,193 @@ run_tess_prefix_order_child(const char *bvnc)
    /* 4 dispatches per non-grid draw: Pass 1, Pass 1.5 (prefix sum), Pass 2 (gen), Pass 3 (TES). */
    assert(prepass_dispatches == 8U);
 
+   /* Cross-draw batching must coalesce 2 draws from 7 -> 3 CDM fences, emit
+    * phases in order (P1s -> fence -> P1.5s -> fence -> P2s -> fence -> P3s),
+    * and avoid SD_TYPE_USC serialization between independent batched draws.
+    */
+   {
+      struct pvr_volcanic_sub_cmd *gs_sub = NULL;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
+         if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE) {
+            gs_sub = sc;
+            break;
+         }
+      }
+      assert(gs_sub != NULL);
+      assert(gs_sub->tess_batch_ops.size == 0U);
+      const uint32_t *w = (const uint32_t *)gs_sub->control_stream.start;
+      const uint32_t ndw = (uint32_t)((const uint8_t *)gs_sub->control_stream.next -
+                                      (const uint8_t *)gs_sub->control_stream.start) / 4U;
+      const uint64_t fence_code = pvr_dev->pds_compute_fence_program.code_offset;
+      const uint64_t pfx_code = pfx->compute.pds_primary.code_offset;
+      const struct pvr_volcanic_pipeline *pa = pvr_volcanic_pipeline_from_handle(p_a);
+      const struct pvr_volcanic_pipeline *pb = pvr_volcanic_pipeline_from_handle(p_b);
+      const uint64_t gen_code = pa->graphics.tess_gen_pipeline->compute.pds_primary.code_offset;
+      const uint64_t tcs_a = pa->graphics.tcs_cs_pipeline->compute.pds_primary.code_offset;
+      const uint64_t tcs_b = pb->graphics.tcs_cs_pipeline->compute.pds_primary.code_offset;
+      const uint64_t tes_a = pa->graphics.tes_cs_pipeline->compute.pds_primary.code_offset;
+      const uint64_t tes_b = pb->graphics.tes_cs_pipeline->compute.pds_primary.code_offset;
+      unsigned fences = 0U, usc_waits = 0U;
+      /* Phase codes: 1=tcs, 2=pfx, 3=gen, 4=tes, 9=fence */
+      unsigned seq[32];
+      unsigned nseq = 0U;
+      for (uint32_t off = 0U; off + 8U <= ndw; off += 8U) {
+         const struct VOLCANIC_CDMCTRL_KERNEL0 k0 =
+            pvr_csb_unpack(&w[off], CDMCTRL_KERNEL0);
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_LINK) {
+            off = ndw;
+            break;
+         }
+         /* Stop before the final terminate-fence/terminate pair emitted by
+          * pvr_volcanic_terminate_compute() so we count intra-stream fences.
+          */
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT &&
+             k0.event_object_present)
+            break;
+         const struct VOLCANIC_CDMCTRL_KERNEL1 k1 =
+            pvr_csb_unpack(&w[off + 1U], CDMCTRL_KERNEL1);
+         const struct VOLCANIC_CDMCTRL_KERNEL2 k2 =
+            pvr_csb_unpack(&w[off + 2U], CDMCTRL_KERNEL2);
+         const uint64_t code = k2.code_addr.addr;
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT &&
+             !k0.event_object_present && code == fence_code) {
+            /* Exclude the terminate fence immediately preceding terminate_kernel. */
+            if (off + 16U <= ndw) {
+               const struct VOLCANIC_CDMCTRL_KERNEL0 nk0 =
+                  pvr_csb_unpack(&w[off + 8U], CDMCTRL_KERNEL0);
+               if (nk0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT &&
+                   nk0.event_object_present)
+                  break;
+            }
+            fences++;
+            if (nseq < ARRAY_SIZE(seq))
+               seq[nseq++] = 9U;
+         } else if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL &&
+                    !k1.usc_common_shared) {
+            if (k1.sd_type == VOLCANIC_CDMCTRL_SD_TYPE_USC)
+               usc_waits++;
+            unsigned tag = 0U;
+            if (code == tcs_a || code == tcs_b)
+               tag = 1U;
+            else if (code == pfx_code)
+               tag = 2U;
+            else if (code == gen_code)
+               tag = 3U;
+            else if (code == tes_a || code == tes_b)
+               tag = 4U;
+            if (tag && nseq < ARRAY_SIZE(seq))
+               seq[nseq++] = tag;
+         }
+      }
+      const unsigned expect[11] = { 1U, 1U, 9U, 2U, 2U, 9U, 3U, 3U, 9U, 4U, 4U };
+      if (fences != 3U || usc_waits != 0U || nseq != ARRAY_SIZE(expect) ||
+          memcmp(seq, expect, sizeof(expect)) != 0) {
+         fprintf(stderr, "TESS_BATCH FAIL: fences=%u usc_waits=%u nseq=%u seq=",
+                 fences, usc_waits, nseq);
+         for (unsigned i = 0U; i < nseq; i++)
+            fprintf(stderr, "%u,", seq[i]);
+         fprintf(stderr, "\n");
+      }
+      assert(fences == 3U);
+      assert(usc_waits == 0U);
+      assert(nseq == ARRAY_SIZE(expect));
+      assert(memcmp(seq, expect, sizeof(expect)) == 0);
+   }
+
+   /* Large-draw (patch_count > 1024) 2-level parallel prefix scan:
+    * Verify 1024 stays on the 3-fence serial fast path, and 2x 1025 patches
+    * batch cleanly across P1 -> F -> block -> F -> scan -> F -> add -> F ->
+    * gen -> F -> tes with zero SD_TYPE_USC waits.
+    */
+   {
+      VkCommandBuffer cb_par[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+      assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 2U,
+      }, cb_par) == VK_SUCCESS);
+
+      const uint32_t patch_counts[2] = { 1024U, 1025U };
+      for (unsigned ci = 0U; ci < 2U; ci++) {
+         const uint32_t pc = patch_counts[ci];
+         assert(p_vkBeginCommandBuffer(cb_par[ci], &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+         }) == VK_SUCCESS);
+         p_vkCmdBeginRenderPass(cb_par[ci], &(VkRenderPassBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = rp, .framebuffer = fb,
+            .renderArea = { { 0, 0 }, { 64U, 24U } },
+            .clearValueCount = 1U, .pClearValues = &clear,
+         }, VK_SUBPASS_CONTENTS_INLINE);
+         p_vkCmdBindPipeline(cb_par[ci], VK_PIPELINE_BIND_POINT_GRAPHICS, p_a);
+         p_vkCmdPushConstants(cb_par[ci], pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                              0U, 4U, &lvl);
+         p_vkCmdBindVertexBuffers(cb_par[ci], 0U, 1U, &vb, &vb_off);
+         p_vkCmdDraw(cb_par[ci], pc * 3U, 1U, 0U, 0U);
+         p_vkCmdDraw(cb_par[ci], pc * 3U, 1U, 0U, 0U);
+         p_vkCmdEndRenderPass(cb_par[ci]);
+         assert(p_vkEndCommandBuffer(cb_par[ci]) == VK_SUCCESS);
+
+         struct pvr_volcanic_cmd_buffer *drv_par =
+            pvr_volcanic_cmd_buffer_from_handle(cb_par[ci]);
+         struct pvr_volcanic_sub_cmd *gs_par = NULL;
+         list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_par->sub_cmds, link) {
+            if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE) {
+               gs_par = sc;
+               break;
+            }
+         }
+         assert(gs_par != NULL);
+         assert(gs_par->tess_batch_ops.size == 0U);
+         assert(gs_par->dispatch_count == (ci == 0U ? 8U : 12U));
+
+         const uint32_t *pw = (const uint32_t *)gs_par->control_stream.start;
+         const uint32_t pndw =
+            (uint32_t)((const uint8_t *)gs_par->control_stream.next -
+                       (const uint8_t *)gs_par->control_stream.start) / 4U;
+         const uint64_t fence_code = pvr_dev->pds_compute_fence_program.code_offset;
+         unsigned pfences = 0U, pwaits = 0U;
+         for (uint32_t off = 0U; off + 8U <= pndw; off += 8U) {
+            const struct VOLCANIC_CDMCTRL_KERNEL0 k0 =
+               pvr_csb_unpack(&pw[off], CDMCTRL_KERNEL0);
+            if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_LINK)
+               break;
+            if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT &&
+                k0.event_object_present)
+               break;
+            const struct VOLCANIC_CDMCTRL_KERNEL1 k1 =
+               pvr_csb_unpack(&pw[off + 1U], CDMCTRL_KERNEL1);
+            const struct VOLCANIC_CDMCTRL_KERNEL2 k2 =
+               pvr_csb_unpack(&pw[off + 2U], CDMCTRL_KERNEL2);
+            if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT &&
+                !k0.event_object_present && k2.code_addr.addr == fence_code) {
+               if (off + 16U <= pndw) {
+                  const struct VOLCANIC_CDMCTRL_KERNEL0 nk0 =
+                     pvr_csb_unpack(&pw[off + 8U], CDMCTRL_KERNEL0);
+                  if (nk0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT &&
+                      nk0.event_object_present)
+                     break;
+               }
+               pfences++;
+            } else if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL &&
+                       !k1.usc_common_shared &&
+                       k1.sd_type == VOLCANIC_CDMCTRL_SD_TYPE_USC) {
+               pwaits++;
+            }
+         }
+         assert(pfences == (ci == 0U ? 3U : 5U));
+         assert(pwaits == 0U);
+      }
+      assert(pvr_dev->volcanic.tess_prefix_block_pipeline != NULL);
+      assert(pvr_dev->volcanic.tess_prefix_scan_blocks_pipeline != NULL);
+      assert(pvr_dev->volcanic.tess_prefix_add_pipeline != NULL);
+      assert(pvr_dev->volcanic.tess_prefix_block_pipeline->compute.workgroup_size[0] == 64U);
+      assert(pvr_dev->volcanic.tess_prefix_scan_blocks_pipeline->compute.workgroup_size[0] == 64U);
+      assert(pvr_dev->volcanic.tess_prefix_add_pipeline->compute.workgroup_size[0] == 64U);
+      p_vkFreeCommandBuffers(device, cp, 2U, cb_par);
+   }
+
    /* Pass 1 runs several patches per workgroup, and one patch per lane without
     * shared memory if a single control point doesn't need any.
     */
