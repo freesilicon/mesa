@@ -14,7 +14,8 @@
  * shaders. The latter is large: a cooperative matrix shader that spills a
  * kilobyte needs over 64 MiB.
  *
- * Shared memory of jobs in flight counts, too, but is waited for.
+ * Shared memory of jobs in flight counts, too, but is waited for. So is the
+ * scratch space of jobs, for a limited time.
  *
  * To save memory, all command buffers of a device share their scratch space. As
  * their shaders can run at the same time, they have to agree on how it is
@@ -26,7 +27,10 @@
 #undef NDEBUG
 #include <assert.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <poll.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -36,6 +40,7 @@
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -45,6 +50,7 @@
 #include "pvr_volcanic_memory_limit_no_shmem_spv.h"
 #include "pvr_volcanic_memory_limit_small_spv.h"
 #include "pvr_volcanic_memory_limit_spv.h"
+#include "pvr_volcanic_subgroup_scratch_spv.h"
 #include "pvr_winsys.h"
 #include "util/u_atomic.h"
 #include "vk_sync.h"
@@ -62,21 +68,33 @@
 #define NUM_ALLOCS 64
 #define NUM_JOBS 32
 
+/* How long recording may wait for a job that doesn't finish. */
+#define WAIT_BOUND_MS 300
+/* The time after which a wait is interrupted, as if by a signal. */
+#define WAIT_SLICE_MS 20
+
 #define DEVICE_PROCS(X)                                                       \
    X(AllocateCommandBuffers)                                                  \
    X(AllocateDescriptorSets)                                                  \
    X(AllocateMemory)                                                          \
    X(BeginCommandBuffer)                                                      \
    X(BindBufferMemory)                                                        \
+   X(BindImageMemory)                                                         \
+   X(CmdBeginRendering)                                                       \
    X(CmdBindDescriptorSets)                                                   \
    X(CmdBindPipeline)                                                         \
    X(CmdDispatch)                                                             \
+   X(CmdDraw)                                                                 \
+   X(CmdEndRendering)                                                         \
    X(CmdPushConstants)                                                        \
    X(CreateBuffer)                                                            \
    X(CreateCommandPool)                                                       \
    X(CreateComputePipelines)                                                  \
    X(CreateDescriptorPool)                                                    \
    X(CreateDescriptorSetLayout)                                               \
+   X(CreateGraphicsPipelines)                                                 \
+   X(CreateImage)                                                             \
+   X(CreateImageView)                                                         \
    X(CreatePipelineLayout)                                                    \
    X(CreateShaderModule)                                                      \
    X(DestroyBuffer)                                                           \
@@ -84,6 +102,8 @@
    X(DestroyDescriptorPool)                                                   \
    X(DestroyDescriptorSetLayout)                                              \
    X(DestroyDevice)                                                           \
+   X(DestroyImage)                                                            \
+   X(DestroyImageView)                                                        \
    X(DestroyPipeline)                                                         \
    X(DestroyPipelineLayout)                                                   \
    X(DestroyShaderModule)                                                     \
@@ -91,6 +111,7 @@
    X(FreeCommandBuffers)                                                      \
    X(FreeMemory)                                                              \
    X(GetBufferMemoryRequirements)                                             \
+   X(GetImageMemoryRequirements)                                              \
    X(GetDeviceQueue)                                                          \
    X(QueueSubmit)                                                             \
    X(QueueWaitIdle)                                                           \
@@ -112,6 +133,9 @@ static VkPipeline pipeline;
 static VkPipeline small_pipeline;
 /* Spills less, too, and has no shared memory. */
 static VkPipeline no_shmem_pipeline;
+/* Draws with subgroup operations, which need scratch space for each stage. */
+static VkPipeline draw_pipeline;
+static VkImageView draw_view;
 
 static const struct pvr_winsys_ops *real_ops;
 static uint64_t live_bytes;
@@ -226,6 +250,67 @@ submit_unfinished_job(const struct pvr_winsys_compute_ctx *ctx,
       signal_sync->type = &jobs.type;
    }
    return result;
+}
+
+static int64_t now_ms(void)
+{
+   struct timespec ts;
+   assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+   return ts.tv_sec * 1000ll + ts.tv_nsec / 1000000;
+}
+
+/* What the driver does while it waits for an unfinished job. */
+static struct {
+   /* Only then is a wait for a pipe one for a job. */
+   bool watch;
+   /* Interrupt the waits, for the driver to start them again. */
+   bool interrupt;
+   /* The time the driver has for all of its waits, from the first one on. */
+   int64_t bound_ms;
+   int64_t first_ms;
+   int64_t returned_ms;
+   unsigned entries;
+   /* Posted when a wait begins, and when recording is over. */
+   sem_t entered;
+   bool recorded;
+   bool finished;
+} waits;
+
+/* Takes precedence over libc's, for the test to know when the driver waits for
+ * a job rather than to guess it, and to interrupt that.
+ */
+int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+   static int (*next_poll)(struct pollfd *fds, nfds_t nfds, int timeout);
+   struct stat st;
+
+   if (!next_poll)
+      next_poll = dlsym(RTLD_NEXT, "poll");
+   if (!waits.watch || nfds != 1 || timeout == 0 ||
+       fstat(fds[0].fd, &st) != 0 || !S_ISFIFO(st.st_mode))
+      return next_poll(fds, nfds, timeout);
+
+   /* The driver read the clock after the last wait returned, so no wait may
+    * ask for more than what was left of the bound back then. Restarting a wait
+    * with its whole timeout, or a new one for each retry, would.
+    */
+   if (!waits.entries)
+      waits.first_ms = waits.returned_ms = now_ms();
+   assert(timeout > 0);
+   assert(timeout <= waits.bound_ms - (waits.returned_ms - waits.first_ms));
+   waits.entries++;
+   assert(sem_post(&waits.entered) == 0);
+
+   const bool cut = waits.interrupt && timeout > WAIT_SLICE_MS;
+   int ret = next_poll(fds, nfds, cut ? WAIT_SLICE_MS : timeout);
+   waits.returned_ms = now_ms();
+   /* Nothing but the job gives the memory back. */
+   assert(ret <= 0 || p_atomic_read(&waits.finished));
+   if (cut && ret == 0) {
+      errno = EINTR;
+      ret = -1;
+   }
+   return ret;
 }
 
 static void *finish_jobs(void *data)
@@ -778,6 +863,189 @@ static void test_submit_waits_for_batch(struct pvr_winsys_ops *ops)
    vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
 }
 
+static VkResult record_draw(VkCommandBuffer cmd)
+{
+   assert(vk.BeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   vk.CmdBeginRendering(cmd, &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64, 64 } },
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &(VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = draw_view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+   });
+   vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
+   vk.CmdDraw(cmd, 3, 1, 0, 0);
+   vk.CmdEndRendering(cmd);
+   return vk.EndCommandBuffer(cmd);
+}
+
+/* What the job has that recording needs. Its reference count if it is a buffer
+ * of the batch, or NULL for the job's slot, which only shows in the total.
+ */
+static const struct pvr_bo *held_bo;
+static uint32_t held_refs;
+static uint64_t held_used;
+
+static void *finish_job_when_waited_for(void *data)
+{
+   (void)data;
+
+   /* No sleep: recording either waits for the job or is over. */
+   assert(sem_wait(&waits.entered) == 0);
+   if (p_atomic_read(&waits.recorded))
+      return NULL;
+
+   /* The job has not finished, so it must still have its memory. */
+   assert(p_atomic_read(&pvr_device_from_handle(device)->scratch_used) ==
+          held_used);
+   if (held_bo)
+      assert(p_atomic_read(&held_bo->ref_count) == held_refs);
+
+   p_atomic_set(&waits.finished, true);
+   assert(write(jobs.write_fds[0], "", 1) == 1);
+   close(jobs.write_fds[0]);
+   return NULL;
+}
+
+/* A draw needs scratch space of its own for subgroup operations, apart from
+ * what all command buffers share. Its command buffer has none yet, and there is
+ * only room for it once the unfinished job is done, so recording has to wait
+ * for the job. It must not do so for longer than the device allows, however
+ * the waits end.
+ *
+ * The job keeps its memory with its slot if it has shared memory, and else
+ * with its batch.
+ */
+static void test_draw_waits_for_job(struct pvr_winsys_ops *ops, bool slot)
+{
+   struct pvr_device *dev = pvr_device_from_handle(device);
+   const struct pvr_volcanic_pipeline *p =
+      pvr_volcanic_pipeline_from_handle(draw_pipeline);
+   const VkPipeline job_pipeline = slot ? pipeline : no_shmem_pipeline;
+   VkCommandBuffer cmds[2];
+
+   /* Nothing of what the draw needs is shared with other command buffers, so
+    * no other allocation of the draw waits for the job first.
+    */
+   assert(p->graphics.vs_sg_shmem_count == 2 && p->graphics.vs_sg_shmem_size);
+   assert(p->graphics.fs_sg_shmem_count == 2 && p->graphics.fs_sg_shmem_size);
+   assert(!p->graphics.vs_scratch_size && !p->graphics.vs_spill_size);
+   assert(!p->graphics.fs_scratch_size && !p->graphics.fs_spill_size);
+
+   drop_unused_scratch();
+   alloc_cmds(cmds, 2);
+
+   uint64_t before = p_atomic_read(&dev->scratch_used);
+   assert(record_draw(cmds[1]) == VK_SUCCESS);
+   const uint64_t draw_size = p_atomic_read(&dev->scratch_used) - before;
+   assert(draw_size > 0);
+   assert(vk.ResetCommandBuffer(
+             cmds[1], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) ==
+          VK_SUCCESS);
+   assert(p_atomic_read(&dev->scratch_used) == before);
+
+   assert(record_pipeline(cmds[0], job_pipeline) == VK_SUCCESS);
+   held_bo = slot ? NULL : spill_bo(cmds[0]);
+   before = p_atomic_read(&dev->scratch_used);
+   ops->compute_submit = submit_unfinished_job;
+   jobs.count = 0;
+   assert(submit(cmds[0]) == VK_SUCCESS);
+   ops->compute_submit = real_ops->compute_submit;
+   assert(jobs.count == 1);
+
+   assert(list_is_empty(&dev->compute_shmem_idle_slots));
+   bool slot_in_flight = false;
+   for (unsigned q = 0; q < ARRAY_SIZE(dev->compute_shmem_inflight_slots); q++)
+      slot_in_flight |= !list_is_empty(&dev->compute_shmem_inflight_slots[q]);
+   assert(slot_in_flight == slot);
+
+   uint64_t job_size;
+   if (slot) {
+      /* The command buffer keeps the buffers for all, the job has the slot. */
+      job_size = p_atomic_read(&dev->scratch_used) - before;
+   } else {
+      /* Only the job, and the device for later, still need the buffer. */
+      assert(vk.ResetCommandBuffer(
+                cmds[0], VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) ==
+             VK_SUCCESS);
+      job_size = held_bo->bo->size;
+      held_refs = p_atomic_read(&held_bo->ref_count);
+      assert(held_refs >= 2);
+   }
+   assert(job_size >= draw_size);
+
+   /* There is no room left, and just enough without the job. */
+   held_used = p_atomic_read(&dev->scratch_used);
+   set_scratch_limit(held_used);
+
+   /* The job doesn't finish. Recording gives up in time, although its waits
+    * are interrupted over and over.
+    */
+   const uint32_t default_wait_ms = dev->volcanic.scratch_wait_ms;
+   assert(default_wait_ms >= 1000);
+   dev->volcanic.scratch_wait_ms = WAIT_BOUND_MS;
+   assert(sem_init(&waits.entered, 0, 0) == 0);
+   waits.bound_ms = WAIT_BOUND_MS;
+   waits.entries = 0;
+   waits.interrupt = true;
+   waits.finished = false;
+   waits.watch = true;
+   int64_t start_ms = now_ms();
+   VkResult result = record_draw(cmds[1]);
+   int64_t time_ms = now_ms() - start_ms;
+   waits.watch = false;
+   const unsigned interrupted = waits.entries;
+   assert(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(interrupted > 1);
+   assert(time_ms >= WAIT_BOUND_MS - WAIT_SLICE_MS);
+   /* The driver's own waits are checked exactly, see poll(). This is for
+    * whatever else could take long, with room for a busy machine.
+    */
+   assert(time_ms < WAIT_BOUND_MS + 3000);
+   assert(p_atomic_read(&dev->scratch_used) == held_used);
+   assert(vk.ResetCommandBuffer(cmds[1], 0) == VK_SUCCESS);
+   assert(sem_destroy(&waits.entered) == 0);
+
+   /* The job finishes once recording waits for it, and not before. */
+   dev->volcanic.scratch_wait_ms = default_wait_ms;
+   assert(sem_init(&waits.entered, 0, 0) == 0);
+   waits.bound_ms = default_wait_ms;
+   waits.entries = 0;
+   waits.interrupt = false;
+   waits.recorded = false;
+   waits.finished = false;
+   waits.watch = true;
+   pthread_t thread;
+   assert(pthread_create(&thread, NULL, finish_job_when_waited_for, NULL) == 0);
+   start_ms = now_ms();
+   result = record_draw(cmds[1]);
+   time_ms = now_ms() - start_ms;
+   waits.watch = false;
+   p_atomic_set(&waits.recorded, true);
+   assert(sem_post(&waits.entered) == 0);
+   assert(pthread_join(thread, NULL) == 0);
+   assert(result == VK_SUCCESS);
+   assert(waits.entries >= 1 && p_atomic_read(&waits.finished));
+   assert(p_atomic_read(&dev->scratch_used) <= held_used);
+   assert(sem_destroy(&waits.entered) == 0);
+   printf("draw waited for the %s of a job: %u interrupted waits gave up "
+          "after %u ms, %u for %d ms once it finished\n",
+          slot ? "slot" : "batch", interrupted, WAIT_BOUND_MS, waits.entries,
+          (int)time_ms);
+
+   set_scratch_limit(SCRATCH_LIMIT);
+   assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
+   vk.FreeCommandBuffers(device, cmd_pool, 2, cmds);
+}
+
 static unsigned allocate_until_failure(VkDeviceMemory *memory, uint64_t size)
 {
    for (unsigned i = 0; i < NUM_ALLOCS; i++) {
@@ -822,16 +1090,89 @@ static void test_heap(void)
    assert(allocate(HEAP_SIZE + 1, &memory[0]) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
 }
 
-static VkPipeline create_pipeline(const uint32_t *spv, size_t size)
+static VkShaderModule create_module(const uint32_t *spv, size_t size)
 {
    VkShaderModule module;
-   VkPipeline result;
 
    assert(vk.CreateShaderModule(device, &(VkShaderModuleCreateInfo){
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = size,
       .pCode = spv,
    }, NULL, &module) == VK_SUCCESS);
+   return module;
+}
+
+static VkPipeline create_draw_pipeline(VkPipelineLayout draw_layout)
+{
+   const VkPipelineShaderStageCreateInfo stages[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = create_module(subgroup_wide_vert_spv,
+                                 sizeof(subgroup_wide_vert_spv)),
+         .pName = "main",
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = create_module(subgroup_wide_frag_spv,
+                                 sizeof(subgroup_wide_frag_spv)),
+         .pName = "main",
+      },
+   };
+   VkPipeline result;
+
+   assert(vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
+                                     &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &(VkPipelineRenderingCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+         .colorAttachmentCount = 1,
+         .pColorAttachmentFormats = &(VkFormat){ VK_FORMAT_R8G8B8A8_UNORM },
+      },
+      .stageCount = ARRAY_SIZE(stages),
+      .pStages = stages,
+      .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      },
+      .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      },
+      .pViewportState = &(VkPipelineViewportStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1,
+         .pViewports = &(VkViewport){ 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f },
+         .scissorCount = 1,
+         .pScissors = &(VkRect2D){ { 0, 0 }, { 64, 64 } },
+      },
+      .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .lineWidth = 1.0f,
+      },
+      .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      },
+      .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1,
+         .pAttachments = &(VkPipelineColorBlendAttachmentState){
+            .colorWriteMask = 0xf,
+         },
+      },
+      .layout = draw_layout,
+   }, NULL, &result) == VK_SUCCESS);
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); i++)
+      vk.DestroyShaderModule(device, stages[i].module, NULL);
+   return result;
+}
+
+static VkPipeline create_pipeline(const uint32_t *spv, size_t size)
+{
+   VkShaderModule module = create_module(spv, size);
+   VkPipeline result;
+
    assert(vk.CreateComputePipelines(device, VK_NULL_HANDLE, 1,
                                     &(VkComputePipelineCreateInfo){
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -881,10 +1222,16 @@ int main(void)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
       .cooperativeMatrix = VK_TRUE,
    };
+   VkPhysicalDeviceVulkan13Features vk13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &coopmat,
+      .dynamicRendering = VK_TRUE,
+   };
    VkPhysicalDeviceVulkan12Features vk12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-      .pNext = &coopmat,
+      .pNext = &vk13,
       .shaderFloat16 = VK_TRUE,
+      .shaderSubgroupExtendedTypes = VK_TRUE,
       .vulkanMemoryModel = VK_TRUE,
    };
    assert(vkCreateDevice(pdev, &(VkDeviceCreateInfo){
@@ -903,6 +1250,7 @@ int main(void)
       .enabledExtensionCount = 1,
       .ppEnabledExtensionNames =
          &(const char *){ VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME },
+      .pEnabledFeatures = &(VkPhysicalDeviceFeatures){ .shaderInt64 = VK_TRUE },
    }, NULL, &device) == VK_SUCCESS);
 
 #define LOAD_PROC(name)                                                       \
@@ -1003,6 +1351,42 @@ int main(void)
       create_pipeline(pvr_volcanic_memory_limit_no_shmem_spv,
                       sizeof(pvr_volcanic_memory_limit_no_shmem_spv));
 
+   VkImage image;
+   assert(vk.CreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 64, 64, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+   }, NULL, &image) == VK_SUCCESS);
+   vk.GetImageMemoryRequirements(device, image, &reqs);
+   VkDeviceMemory image_memory;
+   assert(vk.AllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = reqs.size,
+      .memoryTypeIndex = ffs(reqs.memoryTypeBits) - 1,
+   }, NULL, &image_memory) == VK_SUCCESS);
+   assert(vk.BindImageMemory(device, image, image_memory, 0) == VK_SUCCESS);
+   assert(vk.CreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .levelCount = 1,
+         .layerCount = 1,
+      },
+   }, NULL, &draw_view) == VK_SUCCESS);
+   VkPipelineLayout draw_layout;
+   assert(vk.CreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+   }, NULL, &draw_layout) == VK_SUCCESS);
+   draw_pipeline = create_draw_pipeline(draw_layout);
+
    struct pvr_winsys_ops ops = *dev->ws->ops;
    real_ops = dev->ws->ops;
    ops.buffer_create = count_buffer_create;
@@ -1018,6 +1402,8 @@ int main(void)
    test_reclaim_completed_batches(&ops);
    test_wait_for_batch(&ops);
    test_submit_waits_for_batch(&ops);
+   test_draw_waits_for_job(&ops, true);
+   test_draw_waits_for_job(&ops, false);
    test_heap();
 
    dev->ws->ops = real_ops;
@@ -1025,6 +1411,11 @@ int main(void)
    vk.DestroyPipeline(device, pipeline, NULL);
    vk.DestroyPipeline(device, small_pipeline, NULL);
    vk.DestroyPipeline(device, no_shmem_pipeline, NULL);
+   vk.DestroyPipeline(device, draw_pipeline, NULL);
+   vk.DestroyPipelineLayout(device, draw_layout, NULL);
+   vk.DestroyImageView(device, draw_view, NULL);
+   vk.DestroyImage(device, image, NULL);
+   vk.FreeMemory(device, image_memory, NULL);
    vk.DestroyPipelineLayout(device, layout, NULL);
    vk.DestroyDescriptorPool(device, set_pool, NULL);
    vk.DestroyDescriptorSetLayout(device, set_layout, NULL);

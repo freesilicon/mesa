@@ -1994,6 +1994,9 @@ void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx);
 VkResult pvr_volcanic_scratch_bo_alloc(struct pvr_device *device,
                                        uint64_t size,
                                        struct pvr_bo **bo_out);
+VkResult pvr_volcanic_scratch_bo_alloc_wait(struct pvr_device *device,
+                                            uint64_t size,
+                                            struct pvr_bo **bo_out);
 VkResult
 pvr_volcanic_shared_scratch_get(struct pvr_device *device,
                                 struct pvr_volcanic_shared_scratch *shared,

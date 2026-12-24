@@ -168,6 +168,8 @@ struct pvr_device {
       simple_mtx_t shared_scratch_mtx;
       struct pvr_volcanic_shared_scratch shared_spill;
       struct pvr_volcanic_shared_scratch shared_private;
+      /* How long recording waits for jobs in flight to free scratch memory. */
+      uint32_t scratch_wait_ms;
 
       struct vk_device_dispatch_table command_dispatch;
       unsigned cdm_bisect;

@@ -1287,6 +1287,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->volcanic.internal_compute_ctx = NULL;
    simple_mtx_init(&device->compute_shmem_pool_mtx, mtx_plain);
    simple_mtx_init(&device->volcanic.shared_scratch_mtx, mtx_plain);
+   device->volcanic.scratch_wait_ms = 10000U;
    list_inithead(&device->compute_shmem_idle_slots);
    for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++)
       list_inithead(&device->compute_shmem_inflight_slots[q]);
