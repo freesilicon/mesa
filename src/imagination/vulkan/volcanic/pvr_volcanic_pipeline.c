@@ -3841,6 +3841,7 @@ static void pvr_volcanic_setup_fragment_data(
    if (data->common.coeffs)
       data->common.coeffs = MAX2(data->common.coeffs, first_varying + exports * 3U);
 
+
    if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE)) {
       data->common.sys_vals[SYSTEM_VALUE_FRONT_FACE] = (pco_range){
          .start = data->common.shareds,
@@ -8884,6 +8885,13 @@ static VkResult pvr_volcanic_gpl_finish_fast_link_fs(
    const bool sample_rate =
       (pipeline->graphics.fs_sample_rate || pipeline->graphics.sample_shading_enable ||
        pipeline->graphics.alpha_to_coverage) && samples > 1U;
+   if (!pvr_volcanic_fs_coeff_common_fits(pipeline->graphics.fs_usc_coeffs,
+                                          sample_rate, samples))
+      return vk_errorf(device,
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                       "sample-rate fragment coefficients exceed the per-pixel "
+                       "common-store allocation (coeffs=%u dwords samples=%u)",
+                       pipeline->graphics.fs_usc_coeffs, samples);
    pipeline->graphics.fs_sample_rate = sample_rate;
    res = pvr_volcanic_upload_fragment_pds(device, pipeline, sample_rate, samples);
    if (res != VK_SUCCESS)
@@ -9276,6 +9284,15 @@ static VkResult pvr_volcanic_gpl_link_lto(
       const bool sample_rate =
          (sdata->fs.uses.sample_shading || pipeline->graphics.sample_shading_enable) &&
          sdata->fs.rasterization_samples > 1U;
+      if (!pvr_volcanic_fs_coeff_common_fits(pipeline->graphics.fs_usc_coeffs,
+                                             sample_rate,
+                                             sdata->fs.rasterization_samples))
+         return vk_errorf(device,
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "sample-rate fragment coefficients exceed the per-pixel "
+                          "common-store allocation (coeffs=%u dwords samples=%u)",
+                          pipeline->graphics.fs_usc_coeffs,
+                          sdata->fs.rasterization_samples);
       pipeline->graphics.fs_sample_rate = sample_rate;
       result = pvr_volcanic_upload_fragment_pds(
          device, pipeline, sample_rate, MAX2(sdata->fs.rasterization_samples, 1U));
@@ -10536,6 +10553,17 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             (sdata->fs.uses.sample_shading ||
              pipeline->graphics.sample_shading_enable) &&
             sdata->fs.rasterization_samples > 1;
+         if (!pvr_volcanic_fs_coeff_common_fits(pipeline->graphics.fs_usc_coeffs,
+                                                sample_rate,
+                                                sdata->fs.rasterization_samples)) {
+            result = vk_errorf(device,
+                               VK_ERROR_FEATURE_NOT_PRESENT,
+                               "sample-rate fragment coefficients exceed the per-pixel "
+                               "common-store allocation (coeffs=%u dwords samples=%u)",
+                               pipeline->graphics.fs_usc_coeffs,
+                               sdata->fs.rasterization_samples);
+            goto fail;
+         }
          pipeline->graphics.fs_sample_rate = sample_rate;
          result = pvr_volcanic_upload_fragment_pds(
             device, pipeline, sample_rate, MAX2(sdata->fs.rasterization_samples, 1U));

@@ -35573,6 +35573,173 @@ static void check_robust_ssbo_quirk(const char *bvnc)
    assert(!memcmp(&robust_doom, &robust, sizeof(robust)));
 }
 
+#include "pvr_volcanic_sample_coeff15_spv.h"
+
+/* Regression: 15 vec4 varyings at 4x sample shading overflow the
+ * per-pixel coefficient pool and must fail pipeline creation, while the
+ * same shaders per-pixel at 4x and sample-shaded at 2x succeed.
+ */
+static int
+run_sample_coeff_child(void)
+{
+   assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
+   assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .pApplicationName = "sample_coeff",
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, &pdev) == VK_SUCCESS);
+
+   VkPhysicalDeviceVulkan13Features feat13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkPhysicalDeviceFeatures feats = { .sampleRateShading = VK_TRUE };
+   VkDevice device = VK_NULL_HANDLE;
+   float qprio = 1.0f;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &feat13,
+      .pEnabledFeatures = &feats,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &qprio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+
+   VkShaderModule vs_mod = VK_NULL_HANDLE, fs_mod = VK_NULL_HANDLE;
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(sample_coeff15_vert_spv), .pCode = sample_coeff15_vert_spv,
+   }, NULL, &vs_mod) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(sample_coeff15_frag_spv), .pCode = sample_coeff15_frag_spv,
+   }, NULL, &fs_mod) == VK_SUCCESS);
+   VkPipelineLayout pl = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+   }, NULL, &pl) == VK_SUCCESS);
+
+   VkFormat cif = VK_FORMAT_R8G8B8A8_UNORM;
+   VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 15U };
+   const struct {
+      VkSampleCountFlagBits samples;
+      VkBool32 shading;
+      VkResult expect;
+   } cases[] = {
+      { VK_SAMPLE_COUNT_4_BIT, VK_TRUE, VK_ERROR_FEATURE_NOT_PRESENT },
+      { VK_SAMPLE_COUNT_4_BIT, VK_FALSE, VK_SUCCESS },
+      { VK_SAMPLE_COUNT_2_BIT, VK_TRUE, VK_SUCCESS },
+      { VK_SAMPLE_COUNT_1_BIT, VK_TRUE, VK_SUCCESS },
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(cases); i++) {
+      VkPipeline pipe = VK_NULL_HANDLE;
+      VkResult r = p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
+         &(VkGraphicsPipelineCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .pNext = &(VkPipelineRenderingCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+               .colorAttachmentCount = 1U, .pColorAttachmentFormats = &cif,
+            },
+            .stageCount = 2U,
+            .pStages = (VkPipelineShaderStageCreateInfo[]){
+               { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                 .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_mod, .pName = "main" },
+               { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                 .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+            },
+            .layout = pl,
+            .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+               .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            },
+            .pViewportState = &(VkPipelineViewportStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+               .viewportCount = 1U, .scissorCount = 1U,
+            },
+            .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+               .lineWidth = 1.0f,
+            },
+            .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+               .rasterizationSamples = cases[i].samples,
+               .sampleShadingEnable = cases[i].shading,
+               .minSampleShading = 1.0f,
+            },
+            .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+               .attachmentCount = 1U, .pAttachments = &cba,
+            },
+         }, NULL, &pipe);
+      printf("sample_coeff case %u samples=%u shading=%u result=%d expect=%d coeffs=%u sample_rate=%u\n",
+             i, cases[i].samples, cases[i].shading, (int)r, (int)cases[i].expect,
+             pipe ? pvr_volcanic_pipeline_from_handle(pipe)->graphics.fs_usc_coeffs : 0U,
+             pipe ? pvr_volcanic_pipeline_from_handle(pipe)->graphics.fs_sample_rate : 0U);
+      fflush(stdout);
+      assert(r == cases[i].expect);
+      if (pipe != VK_NULL_HANDLE)
+         p_vkDestroyPipeline(device, pipe, NULL);
+   }
+
+   p_vkDestroyPipelineLayout(device, pl, NULL);
+   p_vkDestroyShaderModule(device, vs_mod, NULL);
+   p_vkDestroyShaderModule(device, fs_mod, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   printf("PASS: sample-shaded coefficient pool limit\n");
+   return 0;
+}
+
+static void check_sample_coeff(void)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_TEST_SAMPLE_COEFF_CHILD", "1", 1) == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 /* The address of the subgroup scratch memory which draws with this pipeline have
  * loaded into shared registers.
  */
@@ -35880,6 +36047,8 @@ static void check_subgroup_scratch(const char *bvnc)
 
 int main(void)
 {
+   if (getenv("PVR_TEST_SAMPLE_COEFF_CHILD"))
+      return run_sample_coeff_child();
    if (getenv("PVR_TEST_GS_BATCH_CHILD"))
       return run_gs_subcmd_batching_child();
    if (getenv("PVR_TEST_DIRECT_GS_HW_IND_CHILD"))
@@ -36001,6 +36170,7 @@ int main(void)
    check_robust_ssbo_quirk("70.3.2448.1042");
    check_robust_ssbo_quirk("71.2.2448.1212");
    check_subgroup_scratch("70.3.2448.1042");
+   check_sample_coeff();
    check_subgroup_scratch("71.2.2448.1212");
    return 0;
 }

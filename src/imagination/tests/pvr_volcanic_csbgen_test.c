@@ -2211,6 +2211,40 @@ int main(void)
       assert((w_tr[2] >> 25 & 7U) == VOLCANIC_TA_PASSTYPE_TRANSLUCENT);
    }
 
+   /* Sample-rate coefficient pool: units * samples must fit in 63. The
+    * hardware thresholds are at 15 vec4 inputs with 4x sample shading and
+    * at 31 vec4 with 2x (each plus the generated Z/W coefficients).
+    */
+   {
+      const uint32_t zw_dwords = 3U * 2U; /* generated Z, W */
+      assert(pvr_volcanic_fs_coeff_common_units(0U) == 0U);
+      assert(pvr_volcanic_fs_coeff_common_units(3U * 58U) == 15U);
+      assert(pvr_volcanic_fs_coeff_common_fits(
+         zw_dwords + 3U * 4U * 14U, true, 4U));
+      assert(!pvr_volcanic_fs_coeff_common_fits(
+         zw_dwords + 3U * 4U * 15U, true, 4U));
+      assert(pvr_volcanic_fs_coeff_common_fits(
+         zw_dwords + 3U * 4U * 30U, true, 2U));
+      assert(!pvr_volcanic_fs_coeff_common_fits(
+         zw_dwords + 3U * 4U * 31U, true, 2U));
+      /* Per-pixel shading and single-sample execution allocate once. */
+      assert(pvr_volcanic_fs_coeff_common_fits(
+         zw_dwords + 3U * 4U * 31U, false, 4U));
+      assert(pvr_volcanic_fs_coeff_common_fits(
+         zw_dwords + 3U * 4U * 31U, true, 1U));
+      assert(pvr_volcanic_fs_coeff_common_fits(0U, true, 8U));
+
+      uint64_t e_sc[2] = { 0 };
+      const uint32_t dwords15 = zw_dwords + 3U * 4U * 15U;
+      pvr_volcanic_pack_pixel_shader_table_entry_ex(PVR_DEV_ADDR(0U),
+                                                    PVR_DEV_ADDR(0U),
+                                                    PVR_DEV_ADDR(0U), 0U, 0U, 0U,
+                                                    dwords15, false, e_sc);
+      struct VOLCANIC_TA_PIXEL_SHADER_TABLE_ENTRY1 u_sc =
+         pvr_csb_unpack(&e_sc[1], TA_PIXEL_SHADER_TABLE_ENTRY1);
+      assert(u_sc.usc_common_size == 16U);
+   }
+
    /* Packet 54 §3.2: pvr_volcanic_pack_pds_bgnd with texunicode/texturedatas. */
    {
       uint64_t bgnd[3] = { 0 };

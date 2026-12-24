@@ -744,6 +744,20 @@ uint32_t pvr_volcanic_passtype(bool run_fs,
                                bool discard,
                                bool translucent);
 
+/* PSTBL ENTRY1 usc_common_size units for a fragment coefficient allocation:
+ * one unit covers four coefficient sets (each set is 3 dwords). The field
+ * is 6 bits wide.
+ */
+uint32_t pvr_volcanic_fs_coeff_common_units(uint32_t fs_usc_coeff_dwords);
+
+/* At sample rate the hardware allocates one coefficient block per sample
+ * from a per-pixel pool of 63 common-size units, so units * samples must
+ * not exceed 63. Per-pixel shading (or a single sample) allocates once.
+ */
+bool pvr_volcanic_fs_coeff_common_fits(uint32_t fs_usc_coeff_dwords,
+                                       bool sample_rate,
+                                       uint32_t samples);
+
 void pvr_volcanic_pack_pixel_shader_table_entry_ex(
    pvr_dev_addr_t pds_shader_base,
    pvr_dev_addr_t pds_tex_unicode_base,
