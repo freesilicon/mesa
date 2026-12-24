@@ -426,19 +426,26 @@ static int sim_sync_file_info(struct sim_fence *f, struct sync_file_info *info)
    return 0;
 }
 
+/* Identify an ioctl by type and number only, like the kernel. The size of its
+ * argument is part of the request, and differs if libdrm was built with kernel
+ * headers in which the struct has more fields than in Mesa's.
+ */
+#define IOCTL_ID(request)                                                      \
+   _IOC(_IOC_NONE, _IOC_TYPE(request), _IOC_NR(request), 0U)
+
 /* Returns false to pass the request on to the shim. */
 static bool sim_ioctl(int fd, unsigned long request, void *arg, int *ret)
 {
    *ret = 0;
-   switch (request) {
-   case SYNC_IOC_FILE_INFO: {
+   switch (IOCTL_ID(request)) {
+   case IOCTL_ID(SYNC_IOC_FILE_INFO): {
       struct sim_fence *f = sim_fence_from_fd(fd);
       if (!f)
          return false;
       *ret = sim_sync_file_info(f, arg);
       return true;
    }
-   case SYNC_IOC_MERGE: {
+   case IOCTL_ID(SYNC_IOC_MERGE): {
       struct sync_merge_data *d = arg;
       struct sim_fence *a = sim_fence_from_fd(fd);
       struct sim_fence *b = sim_fence_from_fd(d->fd2);
@@ -447,7 +454,7 @@ static bool sim_ioctl(int fd, unsigned long request, void *arg, int *ret)
       d->fence = sim_fence_export(sim_fence_merge(a, b));
       return true;
    }
-   case DRM_IOCTL_SYNCOBJ_CREATE: {
+   case IOCTL_ID(DRM_IOCTL_SYNCOBJ_CREATE): {
       struct drm_syncobj_create *c = arg;
       assert(sim.syncobj_count < SIM_MAX_SYNCOBJS);
       c->handle = sim.syncobj_count++;
@@ -456,22 +463,22 @@ static bool sim_ioctl(int fd, unsigned long request, void *arg, int *ret)
                                    : NULL;
       return true;
    }
-   case DRM_IOCTL_SYNCOBJ_DESTROY:
+   case IOCTL_ID(DRM_IOCTL_SYNCOBJ_DESTROY):
       sim.syncobjs[((struct drm_syncobj_destroy *)arg)->handle] = NULL;
       return true;
-   case DRM_IOCTL_SYNCOBJ_RESET:
-   case DRM_IOCTL_SYNCOBJ_SIGNAL: {
+   case IOCTL_ID(DRM_IOCTL_SYNCOBJ_RESET):
+   case IOCTL_ID(DRM_IOCTL_SYNCOBJ_SIGNAL): {
       const struct drm_syncobj_array *a = arg;
       const uint32_t *handles = (const uint32_t *)(uintptr_t)a->handles;
+      const bool signal =
+         IOCTL_ID(request) == IOCTL_ID(DRM_IOCTL_SYNCOBJ_SIGNAL);
       for (uint32_t i = 0U; i < a->count_handles; i++) {
-         sim.syncobjs[handles[i]] = request == DRM_IOCTL_SYNCOBJ_SIGNAL
-                                       ? sim_fence_create_signaled()
-                                       : NULL;
+         sim.syncobjs[handles[i]] = signal ? sim_fence_create_signaled() : NULL;
       }
       pthread_cond_broadcast(&sim.cond);
       return true;
    }
-   case DRM_IOCTL_SYNCOBJ_TRANSFER: {
+   case IOCTL_ID(DRM_IOCTL_SYNCOBJ_TRANSFER): {
       const struct drm_syncobj_transfer *t = arg;
       struct sim_fence *src = sim.syncobjs[t->src_handle];
       struct sim_fence *dst = sim.syncobjs[t->dst_handle];
@@ -486,10 +493,11 @@ static bool sim_ioctl(int fd, unsigned long request, void *arg, int *ret)
       pthread_cond_broadcast(&sim.cond);
       return true;
    }
-   case DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: {
+   case IOCTL_ID(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD): {
       struct drm_syncobj_handle *h = arg;
       struct sim_fence *f = sim.syncobjs[h->handle];
-      assert(h->flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE);
+      /* Other flags may give meaning to fields that Mesa's struct lacks. */
+      assert(h->flags == DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE);
       if (!f) {
          errno = EINVAL;
          *ret = -1;
@@ -498,7 +506,7 @@ static bool sim_ioctl(int fd, unsigned long request, void *arg, int *ret)
       h->fd = sim_fence_export(f);
       return true;
    }
-   case DRM_IOCTL_SYNCOBJ_WAIT: {
+   case IOCTL_ID(DRM_IOCTL_SYNCOBJ_WAIT): {
       struct drm_syncobj_wait *w = arg;
       *ret = sim_syncobj_wait((const uint32_t *)(uintptr_t)w->handles,
                               w->count_handles,
@@ -507,7 +515,7 @@ static bool sim_ioctl(int fd, unsigned long request, void *arg, int *ret)
                               &w->first_signaled);
       return true;
    }
-   case DRM_IOCTL_PVR_SUBMIT_JOBS: {
+   case IOCTL_ID(DRM_IOCTL_PVR_SUBMIT_JOBS): {
       const struct drm_pvr_ioctl_submit_jobs_args *s = arg;
       assert(s->jobs.stride == sizeof(struct drm_pvr_job));
       const struct drm_pvr_job *jobs =
