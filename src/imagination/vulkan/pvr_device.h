@@ -40,6 +40,7 @@ typedef struct _pdsc_program pdsc_program;
 
 struct pvr_border_color_table;
 struct pvr_volcanic_border_color_table;
+struct pvr_volcanic_draw_attr;
 struct pvr_volcanic_fbcdc_table;
 struct pvr_device_static_clear_state;
 struct pvr_instance;
@@ -322,6 +323,9 @@ struct pvr_device {
       } bgnd_mrt_cache[PVR_VOLCANIC_BGND_MRT_CACHE_SIZE];
       /* Append-only until device destroy; acquire/release published count. */
       uint32_t bgnd_mrt_cache_count;
+
+      /* Opt-in host-side draw/dispatch/barrier attribution (NULL when off). */
+      struct pvr_volcanic_draw_attr *draw_attr;
    } volcanic;
 
    /* Compute shaders for queries. */

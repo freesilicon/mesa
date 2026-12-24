@@ -5136,7 +5136,8 @@ pvr_volcanic_prof_hash_shaders(const struct pvr_device *device,
                                const VkGraphicsPipelineLibraryCreateInfoEXT *gpl_info,
                                const VkPipelineLibraryCreateInfoKHR *lib_info)
 {
-   if (likely(!device->queues || !device->queues[0].kick_prof))
+   if (likely((!device->queues || !device->queues[0].kick_prof) &&
+              !device->volcanic.draw_attr))
       return;
 
    /* pStages is ignored without either of the shader subsets. */
@@ -5716,7 +5717,8 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
 
       pco_get_target_info(dev_info, &pipeline->target_info);
       pipeline->binary_encoded = false;
-      if (unlikely(device->queues && device->queues[0].kick_prof)) {
+      if (unlikely((device->queues && device->queues[0].kick_prof) ||
+                   device->volcanic.draw_attr)) {
          uint32_t words;
          pvr_volcanic_diag_stage_hash_words(&info->stage,
                                             &pipeline->compute.prof_hash,

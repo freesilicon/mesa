@@ -31,6 +31,7 @@
 #include "pvr_rt_dataset.h"
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_diag_telemetry.h"
+#include "pvr_volcanic_draw_attr.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/libsync.h"
@@ -2353,10 +2354,27 @@ static void pvr_volcanic_clear_geom_wait_sync(struct pvr_device *device,
 }
 
 /* Makes the next jobs of these lanes wait for everything before them. */
-static void pvr_volcanic_queue_join_lanes(struct pvr_device *device,
-                                          struct pvr_queue *queue,
-                                          uint8_t lanes)
+static void
+pvr_volcanic_queue_join_lanes_reason(struct pvr_device *device,
+                                     struct pvr_queue *queue,
+                                     uint8_t lanes,
+                                     uint32_t reasons,
+                                     uint64_t src_stage,
+                                     uint64_t dst_stage,
+                                     uint64_t src_access,
+                                     uint64_t dst_access)
 {
+   if (unlikely(device->volcanic.draw_attr) && reasons != PVR_DA_BLK_NONE) {
+      if (lanes & PVR_VOLCANIC_LANE_COMPUTE) {
+         queue->da_compute_join_reasons |= reasons;
+         queue->da_compute_src_stage |= src_stage;
+         queue->da_compute_dst_stage |= dst_stage;
+         queue->da_compute_src_access |= src_access;
+         queue->da_compute_dst_access |= dst_access;
+      }
+      if (lanes & PVR_VOLCANIC_LANE_GFX)
+         queue->da_gfx_join_reasons |= reasons;
+   }
    if ((lanes & PVR_VOLCANIC_LANE_COMPUTE) && queue->volcanic_compute_sync) {
       pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_compute_sync);
       queue->volcanic_compute_sync = NULL;
@@ -2367,6 +2385,15 @@ static void pvr_volcanic_queue_join_lanes(struct pvr_device *device,
       /* What geometry waits for doesn't cover the dispatches. */
       pvr_volcanic_clear_geom_wait_sync(device, queue);
    }
+}
+
+static void pvr_volcanic_queue_join_lanes(struct pvr_device *device,
+                                          struct pvr_queue *queue,
+                                          uint8_t lanes)
+{
+   pvr_volcanic_queue_join_lanes_reason(device, queue, lanes,
+                                        PVR_DA_BLK_UNKNOWN,
+                                        0ULL, 0ULL, 0ULL, 0ULL);
 }
 
 /* Merges the completion of a job with b, which may be NULL. */
@@ -2687,6 +2714,69 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
       pvr_volcanic_prof_track_kick(device, prof, &info, signal_sync);
    }
 
+   if (unlikely(device->volcanic.draw_attr) && queue_opt) {
+      const bool is_app = pvr_volcanic_sub_cmd_is_app_compute(sub_cmd);
+      const bool waited_all = wait_sync == queue_opt->volcanic_wait_sync;
+      const bool ovl = is_app && !waited_all && wait_sync != NULL &&
+                       wait_sync == queue_opt->volcanic_compute_sync;
+      uint32_t blk = 0U;
+      if (sub_cmd->da_has_shader_barrier)
+         blk |= PVR_DA_BLK_SHADER_BARRIER;
+      if (sub_cmd->da_has_api_barrier) {
+         blk |= (sub_cmd->barrier_dispatch_count == sub_cmd->dispatch_count)
+                   ? PVR_DA_BLK_API_BARR_TAIL
+                   : PVR_DA_BLK_API_BARR_MID;
+      }
+      if (!is_app) {
+         blk |= PVR_DA_BLK_NON_APP_COMP;
+         if (sub_cmd->uses_global_shmem)
+            blk |= PVR_DA_BLK_GLOBAL_SHMEM;
+         if (sub_cmd->writes_external_bo || sub_cmd->writes_imported_bo)
+            blk |= PVR_DA_BLK_EXT_BO_WRITE;
+         if (sub_cmd->wait_idle_before || sub_cmd->wait_idle_after)
+            blk |= PVR_DA_BLK_WAIT_IDLE;
+         if (sub_cmd->query_ops.size)
+            blk |= PVR_DA_BLK_QUERY;
+      }
+      if (waited_all) {
+         blk |= queue_opt->da_compute_join_reasons;
+         if (__atomic_load_n(&queue_opt->volcanic_submit_seq, __ATOMIC_RELAXED) == 0ULL)
+            blk |= PVR_DA_BLK_FIRST_SUBMIT;
+         if (!device->ws->ops->null_job_submit)
+            blk |= PVR_DA_BLK_NO_MERGE;
+         const uint32_t non_local =
+            blk & ~(PVR_DA_BLK_SHADER_BARRIER | PVR_DA_BLK_API_BARR_MID |
+                    PVR_DA_BLK_API_BARR_TAIL);
+         if (non_local == 0U)
+            blk |= PVR_DA_BLK_UNKNOWN;
+      }
+      struct pvr_draw_attr_disp_rec rec = {
+         .job_num = submit_info.job_num,
+         .sub_id = sub_cmd->da_sub_id,
+         .dispatches = sub_cmd->dispatch_count,
+         .cs_hash = { sub_cmd->prof_geom_hash[0], sub_cmd->prof_geom_hash[1] },
+         .block_reasons = blk,
+         .src_stage_mask = queue_opt->da_compute_src_stage,
+         .dst_stage_mask = queue_opt->da_compute_dst_stage,
+         .src_access_mask = queue_opt->da_compute_src_access,
+         .dst_access_mask = queue_opt->da_compute_dst_access,
+         .is_app_compute = is_app,
+         .overlap_allowed = ovl,
+         .waited_all = waited_all,
+         .prevent_all_overlap = submit_info.flags.prevent_all_overlap,
+      };
+      pvr_volcanic_draw_attr_record_disp_kick(
+         device->volcanic.draw_attr, &rec,
+         (enum pvr_draw_attr_kick_reason)sub_cmd->da_kick_reason);
+      if (waited_all) {
+         queue_opt->da_compute_join_reasons = 0U;
+         queue_opt->da_compute_src_stage = 0ULL;
+         queue_opt->da_compute_dst_stage = 0ULL;
+         queue_opt->da_compute_src_access = 0ULL;
+         queue_opt->da_compute_dst_access = 0ULL;
+      }
+   }
+
    if (shmem_slot) {
       int slot_fd = -1;
       VkResult exp_res =
@@ -2732,7 +2822,11 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
    if (flush_res != VK_SUCCESS)
       return flush_res;
 
-   pvr_volcanic_queue_join_lanes(device, queue, PVR_VOLCANIC_LANE_ALL);
+   pvr_volcanic_queue_join_lanes_reason(
+      device, queue, PVR_VOLCANIC_LANE_ALL,
+      pvr_volcanic_sub_cmd_is_app_compute(sub_cmd) ? PVR_DA_BLK_NONE
+                                                   : PVR_DA_BLK_NON_APP_COMP,
+      0ULL, 0ULL, 0ULL, 0ULL);
 
    /* When no prior barrier, subpass dependency, event, or semaphore orders
     * fragment output into this pre-compute pass (tess Pass 1..3 / indirect
@@ -2864,7 +2958,9 @@ pvr_volcanic_submit_app_compute_sub_cmd(struct pvr_device *device,
          if (result == VK_SUCCESS)
             result = wait_result;
       }
-      pvr_volcanic_queue_join_lanes(device, queue, PVR_VOLCANIC_LANE_ALL);
+      pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
+                                           PVR_DA_BLK_MERGE_FAIL,
+                                           0ULL, 0ULL, 0ULL, 0ULL);
       new_wait = signal_sync;
    }
 
@@ -2872,7 +2968,10 @@ pvr_volcanic_submit_app_compute_sub_cmd(struct pvr_device *device,
       queue, new_wait,
       __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED));
    if (merged) {
-      pvr_volcanic_queue_join_lanes(device, queue, PVR_VOLCANIC_LANE_COMPUTE);
+      pvr_volcanic_queue_join_lanes_reason(device, queue,
+                                           PVR_VOLCANIC_LANE_COMPUTE,
+                                           PVR_DA_BLK_NONE,
+                                           0ULL, 0ULL, 0ULL, 0ULL);
       queue->volcanic_compute_sync = signal_sync;
       if (!queue->volcanic_gfx_sync) {
          queue->volcanic_gfx_sync = old_wait;
@@ -2956,7 +3055,9 @@ static VkResult pvr_volcanic_process_queue_waits(
    if (result != VK_SUCCESS)
       return result;
 
-   pvr_volcanic_queue_join_lanes(device, queue, PVR_VOLCANIC_LANE_ALL);
+   pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
+                                        PVR_DA_BLK_QUEUE_WAIT,
+                                        0ULL, 0ULL, 0ULL, 0ULL);
 
    STACK_ARRAY(struct vk_sync_wait, combined_waits, wait_count + 1U);
    if (!combined_waits)
@@ -4575,7 +4676,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
    if (sub_cmd->writes_external_bo || sub_cmd->writes_imported_bo ||
        sub_cmd->has_xfb_writes)
-      pvr_volcanic_queue_join_lanes(device, queue, PVR_VOLCANIC_LANE_ALL);
+      pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
+                                           PVR_DA_BLK_GFX_EXT_WRITE,
+                                           0ULL, 0ULL, 0ULL, 0ULL);
 
    const bool reset_pooled_sync = !device->ws->features.volcanic_direct_kmd_info;
    const bool need_geom_sync =
@@ -5033,6 +5136,30 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       pvr_volcanic_prof_track_kick(device, prof, &info, signal_sync_frag);
    }
 
+   if (unlikely(device->volcanic.draw_attr)) {
+      uint32_t att_count = (sub_cmd->has_depth_buffer || sub_cmd->has_stencil_buffer) ? 1U : 0U;
+      for (uint32_t c = 0U; c < PVR_DRAW_ATTR_MAX_COLORS; c++) {
+         if (sub_cmd->color_formats[c] != VK_FORMAT_UNDEFINED)
+            att_count++;
+      }
+      struct pvr_draw_attr_kick_rec kick = {
+         .job_num = submit_info.job_num,
+         .sub_id = sub_cmd->da_sub_id,
+         .draws = sub_cmd->draw_count,
+         .fb_w = sub_cmd->fb_width,
+         .fb_h = sub_cmd->fb_height,
+         .samples = sub_cmd->samples,
+         .att_count = att_count,
+         .block_reasons = queue->volcanic_gfx_sync ? 0U : queue->da_gfx_join_reasons,
+         .kick_reason = sub_cmd->da_kick_reason,
+         .is_compute = false,
+         .overlap_allowed = queue->volcanic_gfx_sync != NULL,
+      };
+      pvr_volcanic_draw_attr_record_gfx_kick(device->volcanic.draw_attr, &kick);
+      if (!queue->volcanic_gfx_sync)
+         queue->da_gfx_join_reasons = 0U;
+   }
+
    const uint32_t queue_idx = queue->vk.index_in_family;
    const uint64_t next_seq =
       __atomic_add_fetch(&queue->volcanic_submit_seq, 1ULL, __ATOMIC_RELAXED);
@@ -5195,7 +5322,9 @@ VkResult pvr_volcanic_run_internal_cmd_buffer(
    if (!queue)
       return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
 
-   pvr_volcanic_queue_join_lanes(device, queue, PVR_VOLCANIC_LANE_ALL);
+   pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
+                                        PVR_DA_BLK_INTERNAL_CB,
+                                        0ULL, 0ULL, 0ULL, 0ULL);
    list_for_each_entry (struct pvr_volcanic_sub_cmd, sub_cmd,
                         &cmd_buffer->sub_cmds, link) {
       VkResult res = VK_SUCCESS;
@@ -7518,8 +7647,25 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
              sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS) ||
             sub_cmd->query_ops.size || sub_cmd->pre_timestamp_ops.size ||
             sub_cmd->post_timestamp_ops.size;
-         pvr_volcanic_queue_join_lanes(
-            device, queue, ordered ? PVR_VOLCANIC_LANE_ALL : sub_cmd->wait_lanes);
+         uint32_t da_join_reasons = sub_cmd->da_wait_reasons;
+         if (unlikely(device->volcanic.draw_attr) && ordered) {
+            if (sub_cmd->type == PVR_SUB_CMD_TYPE_EVENT)
+               da_join_reasons |= PVR_DA_BLK_EVENT;
+            else if (sub_cmd->type == PVR_SUB_CMD_TYPE_TRANSFER)
+               da_join_reasons |= PVR_DA_BLK_TRANSFER;
+            else if (sub_cmd->type != PVR_SUB_CMD_TYPE_COMPUTE &&
+                     sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS)
+               da_join_reasons |= PVR_DA_BLK_OTHER_SUB_CMD;
+            if (sub_cmd->query_ops.size)
+               da_join_reasons |= PVR_DA_BLK_QUERY;
+            if (sub_cmd->pre_timestamp_ops.size || sub_cmd->post_timestamp_ops.size)
+               da_join_reasons |= PVR_DA_BLK_TIMESTAMP;
+         }
+         pvr_volcanic_queue_join_lanes_reason(
+            device, queue, ordered ? PVR_VOLCANIC_LANE_ALL : sub_cmd->wait_lanes,
+            da_join_reasons,
+            sub_cmd->da_wait_src_stage, sub_cmd->da_wait_dst_stage,
+            sub_cmd->da_wait_src_access, sub_cmd->da_wait_dst_access);
          if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
             /* Pass 1.5 resets draw_cmd headers (including chunk_patch_start/end)
              * on the GPU ahead of Pass 2 via the CDM fence, so resubmitting a
@@ -7754,8 +7900,13 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
       }
       if (cmd_buffer->geom_wait_frag_pending)
          pvr_volcanic_clear_geom_wait_sync(device, queue);
-      pvr_volcanic_queue_join_lanes(device, queue,
-                                    cmd_buffer->wait_lanes_pending);
+      pvr_volcanic_queue_join_lanes_reason(
+         device, queue, cmd_buffer->wait_lanes_pending,
+         cmd_buffer->da_wait_reasons_pending,
+         cmd_buffer->da_wait_src_stage_pending,
+         cmd_buffer->da_wait_dst_stage_pending,
+         cmd_buffer->da_wait_src_access_pending,
+         cmd_buffer->da_wait_dst_access_pending);
    }
 
    /* Explicit-sync exported-only BOs inherit queue->volcanic_wait_sync on every

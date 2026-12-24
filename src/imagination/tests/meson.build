@@ -39,6 +39,28 @@ test(
   suite : ['imagination'],
 )
 
+pvr_volcanic_draw_attr_test = executable(
+  'pvr_volcanic_draw_attr_test',
+  [
+    files('pvr_volcanic_draw_attr_test.c'),
+    files('../vulkan/volcanic/pvr_volcanic_draw_attr.c'),
+  ],
+  include_directories : [
+    include_directories('../vulkan', '../vulkan/volcanic'),
+    inc_imagination,
+    inc_include,
+    inc_src,
+  ],
+  dependencies : [idep_mesautil],
+  c_args : [imagination_c_args, no_override_init_args],
+)
+
+test(
+  'pvr_volcanic_draw_attr',
+  pvr_volcanic_draw_attr_test,
+  suite : ['imagination'],
+)
+
 pvr_volcanic_csbgen_test = executable(
   'pvr_volcanic_csbgen_test',
   [
@@ -608,6 +630,21 @@ if with_imagination_vk and with_tools.contains('drm-shim')
       'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
       'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
       'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+    },
+    suite : ['imagination', 'drm-shim'],
+  )
+
+  test(
+    'pvr_volcanic_compute_overlap_draw_attr',
+    pvr_volcanic_compute_overlap_test,
+    depends : [libvulkan_powervr_mesa, libpowervr_noop_drm_shim, _dev_icd],
+    env : {
+      'LD_PRELOAD' : libpowervr_noop_drm_shim.full_path(),
+      'VK_DRIVER_FILES' : _dev_icd.full_path(),
+      'PVR_SHIM_DEVICE_BVNC' : '71.2.2448.1212',
+      'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER' : '1',
+      'PVR_IGNORE_FINISHME_WARNINGS' : '1',
+      'PVR_VOLCANIC_DRAW_ATTR' : '1',
     },
     suite : ['imagination', 'drm-shim'],
   )
