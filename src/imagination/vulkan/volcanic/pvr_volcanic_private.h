@@ -43,6 +43,104 @@
 #define PVR_VOLCANIC_RESOLVE_DEPTH PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS
 #define PVR_VOLCANIC_RESOLVE_STENCIL (PVR_VOLCANIC_RESOLVE_DEPTH + 1U)
 #define PVR_VOLCANIC_MAX_GPL_VARYINGS 32U
+#define PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES 16U
+
+struct pvr_volcanic_frag_write_set {
+   bool unknown;
+   uint8_t count;
+   uint64_t addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+};
+
+static inline uint64_t
+pvr_volcanic_frag_addr_bits(uint64_t addr)
+{
+   return addr & (((UINT64_C(1) << 45) - 1U) | (UINT64_C(1) << 47));
+}
+
+static inline void
+pvr_volcanic_frag_range_add_bounds(
+   bool *unknown,
+   uint8_t *count,
+   uint64_t addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES],
+   uint64_t ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES],
+   uint64_t start,
+   uint64_t end)
+{
+   if (*unknown)
+      return;
+   if (!start || end <= start) {
+      *unknown = true;
+      return;
+   }
+   for (uint8_t i = 0U; i < *count; i++) {
+      if (addrs[i] == start) {
+         if (end > ends[i])
+            ends[i] = end;
+         return;
+      }
+   }
+   if (*count >= PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES) {
+      *unknown = true;
+      return;
+   }
+   const uint8_t idx = (*count)++;
+   addrs[idx] = start;
+   ends[idx] = end;
+}
+
+static inline void
+pvr_volcanic_frag_range_add(
+   bool *unknown,
+   uint8_t *count,
+   uint64_t addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES],
+   uint64_t ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES],
+   uint64_t start,
+   uint64_t size)
+{
+   if (*unknown)
+      return;
+   start = pvr_volcanic_frag_addr_bits(start);
+   if (!start || !size || size > UINT64_MAX - start) {
+      *unknown = true;
+      return;
+   }
+   pvr_volcanic_frag_range_add_bounds(unknown, count, addrs, ends,
+                                      start, start + size);
+}
+
+static inline void
+pvr_volcanic_frag_write_set_clear(struct pvr_volcanic_frag_write_set *set)
+{
+   set->unknown = false;
+   set->count = 0U;
+}
+
+static inline void
+pvr_volcanic_frag_write_set_add_bounds(struct pvr_volcanic_frag_write_set *set,
+                                       uint64_t start,
+                                       uint64_t end)
+{
+   pvr_volcanic_frag_range_add_bounds(&set->unknown, &set->count,
+                                      set->addrs, set->ends, start, end);
+}
+
+static inline bool
+pvr_volcanic_frag_ranges_overlap(uint8_t a_count,
+                                 const uint64_t *a_addrs,
+                                 const uint64_t *a_ends,
+                                 uint8_t b_count,
+                                 const uint64_t *b_addrs,
+                                 const uint64_t *b_ends)
+{
+   for (uint8_t i = 0U; i < a_count; i++) {
+      for (uint8_t j = 0U; j < b_count; j++) {
+         if (a_addrs[i] < b_ends[j] && b_addrs[j] < a_ends[i])
+            return true;
+      }
+   }
+   return false;
+}
 
 struct pvr_volcanic_gpl_vs_input {
    bool used;
@@ -103,6 +201,15 @@ struct pvr_volcanic_render_ctx {
    struct pvr_bo *frag_flush_eot_pds_bo;
    uint64_t frag_flush_rdesc_va;
    uint32_t frag_flush_eot_pds_data_off;
+   /* Cross-CB pending fragment write ranges for submit-time VS hazard check. */
+   struct pvr_volcanic_frag_write_set pending_frag_writes;
+   /* Sync covering all work before the current internal graphics run, used by
+    * independent app compute jobs to overlap in-flight fragment passes when
+    * volcanic_compute_sync is NULL.
+    */
+   struct vk_sync *pre_gfx_compute_sync;
+   bool pre_gfx_compute_valid;
+   uint64_t pre_gfx_compute_min_seq;
 };
 
 struct pvr_volcanic_transfer_ctx {
@@ -771,16 +878,15 @@ pvr_volcanic_geom_dependency(VkPipelineStageFlags2 src_stages,
 #define PVR_VOLCANIC_LANE_ALL BITFIELD_MASK(2)
 
 /* Lanes with work in these stages, or all if that isn't certain. Indirect
- * dispatches read their arguments in DRAW_INDIRECT, too.
+ * dispatches fail closed out of the async app-compute lane, so DRAW_INDIRECT
+ * and ALL_GRAPHICS only apply to the graphics lane.
  */
 static inline uint8_t
 pvr_volcanic_stage_lanes(VkPipelineStageFlags2 stages)
 {
    const VkPipelineStageFlags2 gfx =
       PVR_VOLCANIC_ALL_GRAPHICS_STAGES &
-      ~(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
-        VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
-        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+      ~VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
 
    if (stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
       return PVR_VOLCANIC_LANE_COMPUTE;
@@ -794,6 +900,12 @@ static inline uint8_t
 pvr_volcanic_dependency_lanes(VkPipelineStageFlags2 src_stages,
                               VkPipelineStageFlags2 dst_stages)
 {
+   if (src_stages == VK_PIPELINE_STAGE_2_NONE ||
+       src_stages == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT ||
+       dst_stages == VK_PIPELINE_STAGE_2_NONE ||
+       dst_stages == VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)
+      return 0U;
+
    const uint8_t src = pvr_volcanic_stage_lanes(src_stages);
    const uint8_t dst = pvr_volcanic_stage_lanes(dst_stages);
 
@@ -1346,8 +1458,15 @@ struct pvr_volcanic_sub_cmd {
    uint32_t sls_stride;
    bool disable_pixel_merging;
    bool geom_wait_frag;
+   bool geom_wait_frag_defer_to_queue;
    bool check_geom_hazard;
    bool is_gs_pre_compute;
+   bool has_indirect_dispatch;
+   bool frag_writes_recorded;
+   bool frag_writes_unknown;
+   uint8_t frag_writes_count;
+   bool vs_read_unknown;
+   uint8_t vs_read_count;
    uint32_t clear_value_count;
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t isp_ctl;
@@ -1442,6 +1561,10 @@ struct pvr_volcanic_sub_cmd {
    uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
    uint64_t last_sc_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
    uint64_t last_vp_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
+   uint64_t frag_writes_addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t frag_writes_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t vs_read_addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t vs_read_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
 };
 
 struct pvr_volcanic_vertex_binding_state {
@@ -1832,10 +1955,14 @@ struct pvr_volcanic_cmd_buffer {
    bool dyn_stencil_store;
    bool geom_wait_frag_pending;
    bool geom_hazard_check_pending;
-   /* Fragment writes still in flight for geom_hazard_check_pending draws. */
+   /* Fragment writes still in flight for geom_hazard_check_pending draws.
+    * prior_cb_frag_write_pending tracks whether earlier command buffers may
+    * still have unwaited fragment writes; local writes are tracked in
+    * pending_frag_write_* and cross-CB ranges are resolved at vkQueueSubmit.
+    */
    bool pending_frag_write_unknown;
+   bool prior_cb_frag_write_pending;
    uint8_t pending_frag_write_count;
-#define PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES 16U
    uint64_t pending_frag_write_addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
    uint64_t pending_frag_write_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
    /* wait_lanes for the next sub-command or dispatch. */

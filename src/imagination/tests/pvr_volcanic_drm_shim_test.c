@@ -36162,6 +36162,111 @@ static void check_fbcdc_storage_audit_regressions(void)
 
 
 
+struct overlap_wave2_spy_state {
+   const struct pvr_winsys_ops *orig_ops;
+   struct pvr_winsys_ops spy_ops;
+   uint32_t render_calls;
+   struct vk_sync *geom_waits[8];
+   struct vk_sync *frag_waits[8];
+   struct vk_sync *geom_signals[8];
+   struct vk_sync *frag_signals[8];
+   struct vk_sync *last_geom_wait;
+   struct vk_sync *last_frag_wait;
+   struct vk_sync *last_geom_signal;
+   struct vk_sync *last_frag_signal;
+   uint32_t compute_calls;
+   struct vk_sync *last_compute_wait;
+   struct vk_sync *last_compute_signal;
+   uint32_t null_calls;
+   uint32_t last_null_wait_count;
+   struct vk_sync *last_null_waits[2];
+   struct vk_sync *last_null_signal;
+   bool fail_next_null;
+};
+
+static struct overlap_wave2_spy_state g_overlap_w2_spy;
+
+static VkResult
+spy_overlap_w2_render_submit(
+   const struct pvr_winsys_render_ctx *ctx,
+   const struct pvr_winsys_render_submit_info *submit_info,
+   const struct pvr_device_info *dev_info,
+   struct vk_sync *signal_sync_geom,
+   struct vk_sync *signal_sync_frag)
+{
+   if (g_overlap_w2_spy.render_calls < ARRAY_SIZE(g_overlap_w2_spy.geom_waits)) {
+      const uint32_t idx = g_overlap_w2_spy.render_calls;
+      g_overlap_w2_spy.geom_waits[idx] = submit_info->geometry.wait;
+      g_overlap_w2_spy.frag_waits[idx] = submit_info->fragment.wait;
+      g_overlap_w2_spy.geom_signals[idx] = signal_sync_geom;
+      g_overlap_w2_spy.frag_signals[idx] = signal_sync_frag;
+   }
+   g_overlap_w2_spy.render_calls++;
+   g_overlap_w2_spy.last_geom_wait = submit_info->geometry.wait;
+   g_overlap_w2_spy.last_frag_wait = submit_info->fragment.wait;
+   g_overlap_w2_spy.last_geom_signal = signal_sync_geom;
+   g_overlap_w2_spy.last_frag_signal = signal_sync_frag;
+   return g_overlap_w2_spy.orig_ops->render_submit(ctx, submit_info, dev_info,
+                                                   signal_sync_geom,
+                                                   signal_sync_frag);
+}
+
+static VkResult
+spy_overlap_w2_compute_submit(
+   const struct pvr_winsys_compute_ctx *ctx,
+   const struct pvr_winsys_compute_submit_info *submit_info,
+   const struct pvr_device_info *dev_info,
+   struct vk_sync *signal_sync)
+{
+   g_overlap_w2_spy.compute_calls++;
+   g_overlap_w2_spy.last_compute_wait = submit_info->wait;
+   g_overlap_w2_spy.last_compute_signal = signal_sync;
+   return g_overlap_w2_spy.orig_ops->compute_submit(ctx, submit_info, dev_info,
+                                                    signal_sync);
+}
+
+static VkResult
+spy_overlap_w2_null_job_submit(struct pvr_winsys *ws,
+                               struct vk_sync_wait *waits,
+                               uint32_t wait_count,
+                               struct vk_sync_signal *signal_sync)
+{
+   g_overlap_w2_spy.null_calls++;
+   g_overlap_w2_spy.last_null_wait_count = wait_count;
+   for (uint32_t i = 0U; i < 2U; i++)
+      g_overlap_w2_spy.last_null_waits[i] = (i < wait_count) ? waits[i].sync : NULL;
+   g_overlap_w2_spy.last_null_signal = signal_sync ? signal_sync->sync : NULL;
+   if (g_overlap_w2_spy.fail_next_null) {
+      g_overlap_w2_spy.fail_next_null = false;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   return g_overlap_w2_spy.orig_ops->null_job_submit(ws, waits, wait_count,
+                                                     signal_sync);
+}
+
+static void
+overlap_w2_spy_reset_counts(void)
+{
+   g_overlap_w2_spy.render_calls = 0U;
+   memset(g_overlap_w2_spy.geom_waits, 0, sizeof(g_overlap_w2_spy.geom_waits));
+   memset(g_overlap_w2_spy.frag_waits, 0, sizeof(g_overlap_w2_spy.frag_waits));
+   memset(g_overlap_w2_spy.geom_signals, 0, sizeof(g_overlap_w2_spy.geom_signals));
+   memset(g_overlap_w2_spy.frag_signals, 0, sizeof(g_overlap_w2_spy.frag_signals));
+   g_overlap_w2_spy.last_geom_wait = NULL;
+   g_overlap_w2_spy.last_frag_wait = NULL;
+   g_overlap_w2_spy.last_geom_signal = NULL;
+   g_overlap_w2_spy.last_frag_signal = NULL;
+   g_overlap_w2_spy.compute_calls = 0U;
+   g_overlap_w2_spy.last_compute_wait = NULL;
+   g_overlap_w2_spy.last_compute_signal = NULL;
+   g_overlap_w2_spy.null_calls = 0U;
+   g_overlap_w2_spy.last_null_wait_count = 0U;
+   g_overlap_w2_spy.last_null_waits[0] = NULL;
+   g_overlap_w2_spy.last_null_waits[1] = NULL;
+   g_overlap_w2_spy.last_null_signal = NULL;
+   g_overlap_w2_spy.fail_next_null = false;
+}
+
 /* An image barrier after a fragment pass must hold back the geometry of the next
  * pass only if its pre-rasterization stages can depend on it: vertex shaders
  * that only read uniform buffers can't.
@@ -36259,6 +36364,17 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
    LOAD_DEV(vkDestroyFramebuffer);
    LOAD_DEV(vkCmdBeginRenderPass);
    LOAD_DEV(vkCmdEndRenderPass);
+   LOAD_DEV(vkGetDeviceQueue);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+   LOAD_DEV(vkCreateSemaphore);
+   LOAD_DEV(vkDestroySemaphore);
+   LOAD_DEV(vkCreateEvent);
+   LOAD_DEV(vkDestroyEvent);
+   LOAD_DEV(vkCmdSetEvent2);
+   LOAD_DEV(vkCmdWaitEvents2);
+   LOAD_DEV(vkCmdDispatchIndirect);
+   LOAD_DEV(vkFreeCommandBuffers);
 
    VkImage img;
    VkDeviceMemory img_mem;
@@ -36904,8 +37020,8 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
       create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
                               p_vkAllocateMemory, p_vkBindImageMemory,
                               p_vkCreateImageView, device, 0U, VK_FORMAT_R8G8B8A8_UNORM,
-                              VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1U,
-                              &img2, &img2_mem, &view2);
+                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                              VK_IMAGE_ASPECT_COLOR_BIT, 1U, &img2, &img2_mem, &view2);
       VkSampler sampler = VK_NULL_HANDLE;
       assert(p_vkCreateSampler(device, &(VkSamplerCreateInfo){
          .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -37242,9 +37358,11 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
          assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
       }
 
-      /* Fresh command buffer starts with pending_frag_write_unknown = true so
-       * in-flight prior CBs force the first disjoint VS draw to wait; once
-       * that pass waits and clears unknown state, a subsequent pass overlaps.
+      /* Fresh command buffer starts with prior_cb_frag_write_pending = true
+       * and local pending_frag_write_unknown = false. Locally disjoint VS
+       * reads defer their wait to vkQueueSubmit (geom_wait_frag = true &&
+       * geom_wait_frag_defer_to_queue = true) while preserving prior-CB checks
+       * across later passes until an unconditional wait clears prior-CB state.
        */
       {
          p_vkUpdateDescriptorSets(device, 1U, &(VkWriteDescriptorSet){
@@ -37263,7 +37381,8 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
          }, &cb) == VK_SUCCESS);
          assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);
          struct pvr_volcanic_cmd_buffer *drv = pvr_volcanic_cmd_buffer_from_handle(cb);
-         assert(drv->pending_frag_write_unknown);
+         assert(!drv->pending_frag_write_unknown);
+         assert(drv->prior_cb_frag_write_pending);
          p_vkCmdBeginRendering(cb, &rendering);
          p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
          p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
@@ -37283,25 +37402,59 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
             .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib,
          });
-         /* Pass 2: unknown prior CB writes force wait (and clear unknown). */
+         /* Pass 2: locally disjoint from Pass 1 (img); defers prior-CB check
+          * to vkQueueSubmit and keeps prior_cb_frag_write_pending armed.
+          */
          p_vkCmdBeginRendering(cb, &rendering);
          p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TEXTURE]);
          p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                                    0U, 1U, &dset, 1U, &(uint32_t){ 0U });
          p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
          assert(drv->current_sub_cmd->geom_wait_frag);
+         assert(drv->current_sub_cmd->geom_wait_frag_defer_to_queue);
+         assert(drv->current_sub_cmd->vs_read_count == 1U);
          p_vkCmdEndRendering(cb);
+         assert(drv->prior_cb_frag_write_pending);
+         assert(drv->geom_hazard_check_pending);
+         /* Pass 3 (no extra barrier): still defers prior-CB check. */
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TEXTURE]);
+         p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                   0U, 1U, &dset, 1U, &(uint32_t){ 0U });
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         assert(drv->current_sub_cmd->geom_wait_frag);
+         assert(drv->current_sub_cmd->geom_wait_frag_defer_to_queue);
+         p_vkCmdEndRendering(cb);
+         /* Unconditional wait (ALL_COMMANDS barrier) clears prior-CB state so
+          * a following locally-disjoint pass overlaps statically.
+          */
+         p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1U,
+            .pMemoryBarriers = &(VkMemoryBarrier2){
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+            },
+         });
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(cb);
+         assert(!drv->prior_cb_frag_write_pending);
          p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
             .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib,
          });
-         /* Pass 3: only Pass 2 (img) is pending; disjoint view2 overlaps. */
          p_vkCmdBeginRendering(cb, &rendering);
          p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TEXTURE]);
          p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                                    0U, 1U, &dset, 1U, &(uint32_t){ 0U });
          p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
          assert(!drv->current_sub_cmd->geom_wait_frag);
+         assert(!drv->current_sub_cmd->geom_wait_frag_defer_to_queue);
          p_vkCmdEndRendering(cb);
          assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
       }
@@ -37378,6 +37531,631 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
          p_vkDestroyDescriptorPool(device, copy_pool, NULL);
          p_vkDestroyPipelineLayout(device, copy_pl, NULL);
          p_vkDestroyDescriptorSetLayout(device, copy_layout, NULL);
+      }
+
+      /* Volcanic Overlap Wave 2:
+       * 1. Cross-CB pending-fragment-write BO propagation across vkQueueSubmit.
+       * 2. Cold-lane app comp.main <-> frag.draw overlap + refined stage lanes.
+       */
+      {
+         /* Unit checks for pvr_volcanic_dependency_lanes() refinements. */
+         assert(pvr_volcanic_dependency_lanes(
+                   VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) == 0U);
+         assert(pvr_volcanic_dependency_lanes(
+                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) == 0U);
+         assert(pvr_volcanic_dependency_lanes(
+                   VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) == 0U);
+         assert(pvr_volcanic_dependency_lanes(
+                   VK_PIPELINE_STAGE_2_NONE,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) == 0U);
+         assert(pvr_volcanic_dependency_lanes(
+                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) == 0U);
+         /* Dependency chains and cross-lane edges still join fail-closed. */
+         assert(pvr_volcanic_dependency_lanes(
+                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) == PVR_VOLCANIC_LANE_COMPUTE);
+         assert(pvr_volcanic_dependency_lanes(
+                   VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) == PVR_VOLCANIC_LANE_COMPUTE);
+         assert(pvr_volcanic_dependency_lanes(
+                   VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) == PVR_VOLCANIC_LANE_COMPUTE);
+         assert(pvr_volcanic_dependency_lanes(
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) == PVR_VOLCANIC_LANE_GFX);
+         assert(pvr_volcanic_dependency_lanes(
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                   VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) == PVR_VOLCANIC_LANE_GFX);
+
+         VkQueue queue = VK_NULL_HANDLE;
+         p_vkGetDeviceQueue(device, 0U, 0U, &queue);
+         struct pvr_queue *pvr_q = pvr_queue_from_handle(queue);
+         struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+         struct pvr_volcanic_render_ctx *render_ctx =
+            (struct pvr_volcanic_render_ctx *)pvr_q->gfx_ctx;
+
+         VkImage img3;
+         VkDeviceMemory img3_mem;
+         VkImageView view3;
+         create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
+                                 p_vkAllocateMemory, p_vkBindImageMemory,
+                                 p_vkCreateImageView, device, 0U,
+                                 VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, 1U,
+                                 &img3, &img3_mem, &view3);
+
+         VkDescriptorPool w2_dpool = VK_NULL_HANDLE;
+         assert(p_vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = 2U,
+            .poolSizeCount = 6U,
+            .pPoolSizes = (VkDescriptorPoolSize[]){
+               { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2U },
+               { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2U },
+               { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2U },
+               { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2U },
+               { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 2U },
+               { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2U },
+            },
+         }, NULL, &w2_dpool) == VK_SUCCESS);
+         VkDescriptorSet w2_sets[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+         assert(p_vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = w2_dpool,
+            .descriptorSetCount = 2U,
+            .pSetLayouts = (VkDescriptorSetLayout[]){ set_layout, set_layout },
+         }, w2_sets) == VK_SUCCESS);
+         p_vkUpdateDescriptorSets(device, 2U, (VkWriteDescriptorSet[]){
+            {
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = w2_sets[0], .dstBinding = 1U, .descriptorCount = 1U,
+               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+               .pImageInfo = &(VkDescriptorImageInfo){
+                  .sampler = sampler, .imageView = view2,
+                  .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               },
+            },
+            {
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = w2_sets[1], .dstBinding = 1U, .descriptorCount = 1U,
+               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+               .pImageInfo = &(VkDescriptorImageInfo){
+                  .sampler = sampler, .imageView = view3,
+                  .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               },
+            },
+         }, 0U, NULL);
+
+         const VkRenderingInfo rendering2 = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { { 0, 0 }, { 64U, 64U } },
+            .layerCount = 1U,
+            .colorAttachmentCount = 1U,
+            .pColorAttachments = &(VkRenderingAttachmentInfo){
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = view2,
+               .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            },
+         };
+         const VkImageMemoryBarrier2 ib_gfx_narrow = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .image = img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+         };
+
+         VkCommandBuffer w2_cbs[12] = { 0 };
+         assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = ARRAY_SIZE(w2_cbs),
+         }, w2_cbs) == VK_SUCCESS);
+
+         /* w2_cbs[0]: writes img (disjoint from view2). */
+         assert(p_vkBeginCommandBuffer(w2_cbs[0], &begin) == VK_SUCCESS);
+         p_vkCmdBeginRendering(w2_cbs[0], &rendering);
+         p_vkCmdBindPipeline(w2_cbs[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(w2_cbs[0], 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(w2_cbs[0]);
+         assert(p_vkEndCommandBuffer(w2_cbs[0]) == VK_SUCCESS);
+
+         /* w2_cbs[1]: narrowed barrier + VS reads view2 (deferred to queue). */
+         assert(p_vkBeginCommandBuffer(w2_cbs[1], &begin) == VK_SUCCESS);
+         p_vkCmdPipelineBarrier2(w2_cbs[1], &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib_gfx_narrow,
+         });
+         p_vkCmdBeginRendering(w2_cbs[1], &rendering);
+         p_vkCmdBindPipeline(w2_cbs[1], VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TEXTURE]);
+         p_vkCmdBindDescriptorSets(w2_cbs[1], VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                   layout, 0U, 1U, &w2_sets[0], 1U, &(uint32_t){ 0U });
+         p_vkCmdDraw(w2_cbs[1], 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(w2_cbs[1]);
+         assert(p_vkEndCommandBuffer(w2_cbs[1]) == VK_SUCCESS);
+
+         /* w2_cbs[2]: writes img2 (aliases w2_cbs[1]'s view2). */
+         assert(p_vkBeginCommandBuffer(w2_cbs[2], &begin) == VK_SUCCESS);
+         p_vkCmdBeginRendering(w2_cbs[2], &rendering2);
+         p_vkCmdBindPipeline(w2_cbs[2], VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(w2_cbs[2], 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(w2_cbs[2]);
+         assert(p_vkEndCommandBuffer(w2_cbs[2]) == VK_SUCCESS);
+
+         /* w2_cbs[3]: multi-pass CB2 — Pass 1 reads disjoint view3, Pass 2
+          * (no extra barrier) reads view2 (must catch CB1's write to img2).
+          */
+         assert(p_vkBeginCommandBuffer(w2_cbs[3], &begin) == VK_SUCCESS);
+         p_vkCmdPipelineBarrier2(w2_cbs[3], &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib_gfx_narrow,
+         });
+         p_vkCmdBeginRendering(w2_cbs[3], &rendering);
+         p_vkCmdBindPipeline(w2_cbs[3], VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TEXTURE]);
+         p_vkCmdBindDescriptorSets(w2_cbs[3], VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                   layout, 0U, 1U, &w2_sets[1], 1U, &(uint32_t){ 0U });
+         p_vkCmdDraw(w2_cbs[3], 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(w2_cbs[3]);
+         p_vkCmdBeginRendering(w2_cbs[3], &rendering);
+         p_vkCmdBindPipeline(w2_cbs[3], VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TEXTURE]);
+         p_vkCmdBindDescriptorSets(w2_cbs[3], VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                   layout, 0U, 1U, &w2_sets[0], 1U, &(uint32_t){ 0U });
+         p_vkCmdDraw(w2_cbs[3], 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(w2_cbs[3]);
+         assert(p_vkEndCommandBuffer(w2_cbs[3]) == VK_SUCCESS);
+
+         /* w2_cbs[4]: unknown producer (fs_writes_memory = true). */
+         {
+            struct pvr_volcanic_pipeline *none_p =
+               pvr_volcanic_pipeline_from_handle(pipes[NONE]);
+            const bool saved_fs_wm = none_p->graphics.fs_writes_memory;
+            none_p->graphics.fs_writes_memory = true;
+            assert(p_vkBeginCommandBuffer(w2_cbs[4], &begin) == VK_SUCCESS);
+            p_vkCmdBeginRendering(w2_cbs[4], &rendering);
+            p_vkCmdBindPipeline(w2_cbs[4], VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+            p_vkCmdDraw(w2_cbs[4], 3U, 1U, 0U, 0U);
+            p_vkCmdEndRendering(w2_cbs[4]);
+            assert(p_vkEndCommandBuffer(w2_cbs[4]) == VK_SUCCESS);
+            none_p->graphics.fs_writes_memory = saved_fs_wm;
+         }
+
+         /* w2_cbs[5]: pure-app compute dispatch (no barrier). */
+         assert(p_vkBeginCommandBuffer(w2_cbs[5], &begin) == VK_SUCCESS);
+         p_vkCmdBindPipeline(w2_cbs[5], VK_PIPELINE_BIND_POINT_COMPUTE, comp);
+         p_vkCmdDispatch(w2_cbs[5], 1U, 1U, 1U);
+         assert(p_vkEndCommandBuffer(w2_cbs[5]) == VK_SUCCESS);
+
+         /* w2_cbs[6]: G1 -> barrier(COLOR_ATTACHMENT -> COMPUTE) -> G2 -> C1. */
+         assert(p_vkBeginCommandBuffer(w2_cbs[6], &begin) == VK_SUCCESS);
+         p_vkCmdBeginRendering(w2_cbs[6], &rendering);
+         p_vkCmdBindPipeline(w2_cbs[6], VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(w2_cbs[6], 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(w2_cbs[6]);
+         p_vkCmdPipelineBarrier2(w2_cbs[6], &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1U,
+            .pMemoryBarriers = &(VkMemoryBarrier2){
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+            },
+         });
+         p_vkCmdBeginRendering(w2_cbs[6], &rendering);
+         p_vkCmdBindPipeline(w2_cbs[6], VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(w2_cbs[6], 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(w2_cbs[6]);
+         p_vkCmdBindPipeline(w2_cbs[6], VK_PIPELINE_BIND_POINT_COMPUTE, comp);
+         p_vkCmdDispatch(w2_cbs[6], 1U, 1U, 1U);
+         assert(p_vkEndCommandBuffer(w2_cbs[6]) == VK_SUCCESS);
+
+         /* w2_cbs[7]: ALL_GRAPHICS -> ALL_GRAPHICS barrier + G2 (keeps compute lane open). */
+         assert(p_vkBeginCommandBuffer(w2_cbs[7], &begin) == VK_SUCCESS);
+         p_vkCmdPipelineBarrier2(w2_cbs[7], &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1U,
+            .pMemoryBarriers = &(VkMemoryBarrier2){
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+               .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+               .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            },
+         });
+         p_vkCmdBeginRendering(w2_cbs[7], &rendering);
+         p_vkCmdBindPipeline(w2_cbs[7], VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(w2_cbs[7], 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(w2_cbs[7]);
+         assert(p_vkEndCommandBuffer(w2_cbs[7]) == VK_SUCCESS);
+
+         /* w2_cbs[8]: FRAG -> COMPUTE barrier + C1 (must wait on prior frag). */
+         assert(p_vkBeginCommandBuffer(w2_cbs[8], &begin) == VK_SUCCESS);
+         p_vkCmdPipelineBarrier2(w2_cbs[8], &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1U,
+            .pMemoryBarriers = &(VkMemoryBarrier2){
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+            },
+         });
+         p_vkCmdBindPipeline(w2_cbs[8], VK_PIPELINE_BIND_POINT_COMPUTE, comp);
+         p_vkCmdDispatch(w2_cbs[8], 1U, 1U, 1U);
+         assert(p_vkEndCommandBuffer(w2_cbs[8]) == VK_SUCCESS);
+
+         /* w2_cbs[9]: vkCmdDispatchIndirect (must fail closed out of app compute lane). */
+         assert(p_vkBeginCommandBuffer(w2_cbs[9], &begin) == VK_SUCCESS);
+         p_vkCmdBindPipeline(w2_cbs[9], VK_PIPELINE_BIND_POINT_COMPUTE, comp);
+         p_vkCmdDispatchIndirect(w2_cbs[9], buf, 0U);
+         assert(p_vkEndCommandBuffer(w2_cbs[9]) == VK_SUCCESS);
+         {
+            struct pvr_volcanic_cmd_buffer *ind_drv =
+               pvr_volcanic_cmd_buffer_from_handle(w2_cbs[9]);
+            struct pvr_volcanic_sub_cmd *ind_sub =
+               list_first_entry(&ind_drv->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+            assert(ind_sub->has_indirect_dispatch);
+         }
+
+         VkEvent ev = VK_NULL_HANDLE;
+         assert(p_vkCreateEvent(device, &(VkEventCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,
+         }, NULL, &ev) == VK_SUCCESS);
+         /* w2_cbs[10]: G1 + SetEvent2. */
+         assert(p_vkBeginCommandBuffer(w2_cbs[10], &begin) == VK_SUCCESS);
+         p_vkCmdBeginRendering(w2_cbs[10], &rendering);
+         p_vkCmdBindPipeline(w2_cbs[10], VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(w2_cbs[10], 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(w2_cbs[10]);
+         p_vkCmdSetEvent2(w2_cbs[10], ev, &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         });
+         assert(p_vkEndCommandBuffer(w2_cbs[10]) == VK_SUCCESS);
+
+         /* w2_cbs[11]: WaitEvents2 + narrowed barrier + VS reads view2. */
+         assert(p_vkBeginCommandBuffer(w2_cbs[11], &begin) == VK_SUCCESS);
+         const VkDependencyInfo ev_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         };
+         p_vkCmdWaitEvents2(w2_cbs[11], 1U, &ev, &ev_dep);
+         p_vkCmdPipelineBarrier2(w2_cbs[11], &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib_gfx_narrow,
+         });
+         p_vkCmdBeginRendering(w2_cbs[11], &rendering);
+         p_vkCmdBindPipeline(w2_cbs[11], VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TEXTURE]);
+         p_vkCmdBindDescriptorSets(w2_cbs[11], VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                   layout, 0U, 1U, &w2_sets[0], 1U, &(uint32_t){ 0U });
+         p_vkCmdDraw(w2_cbs[11], 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(w2_cbs[11]);
+         assert(p_vkEndCommandBuffer(w2_cbs[11]) == VK_SUCCESS);
+
+         VkSemaphore sem_frag = VK_NULL_HANDLE;
+         assert(p_vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+         }, NULL, &sem_frag) == VK_SUCCESS);
+
+         memset(&g_overlap_w2_spy, 0, sizeof(g_overlap_w2_spy));
+         g_overlap_w2_spy.orig_ops = pvr_dev->ws->ops;
+         g_overlap_w2_spy.spy_ops = *pvr_dev->ws->ops;
+         g_overlap_w2_spy.spy_ops.render_submit = spy_overlap_w2_render_submit;
+         g_overlap_w2_spy.spy_ops.compute_submit = spy_overlap_w2_compute_submit;
+         g_overlap_w2_spy.spy_ops.null_job_submit = spy_overlap_w2_null_job_submit;
+         pvr_dev->ws->ops = &g_overlap_w2_spy.spy_ops;
+
+         /* --- Wave 2 #1 Positive 1A: disjoint cross-CB VS texture read overlaps --- */
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         struct vk_sync *g1_geom = pvr_q->volcanic_geom_wait_sync;
+         struct vk_sync *g1_frag = pvr_q->volcanic_wait_sync;
+         assert(g1_geom != NULL && g1_frag != NULL && g1_geom != g1_frag);
+         assert(!render_ctx->pending_frag_writes.unknown &&
+                render_ctx->pending_frag_writes.count >= 1U);
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[1],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.render_calls == 1U);
+         assert(g_overlap_w2_spy.last_geom_wait == g1_geom);
+         assert(g_overlap_w2_spy.last_geom_wait != g1_frag);
+
+         /* --- Wave 2 #1 Negative 1B: same CB2 after aliasing CB1 (img2) waits --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[2],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         g1_geom = pvr_q->volcanic_geom_wait_sync;
+         g1_frag = pvr_q->volcanic_wait_sync;
+         assert(g1_geom != NULL && g1_frag != NULL && g1_geom != g1_frag);
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[1],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.render_calls == 1U);
+         assert(g_overlap_w2_spy.last_geom_wait == g1_frag);
+
+         /* --- Wave 2 #1 Negative 1C: multi-pass CB2 catches CB1 alias on Pass 2 --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[2],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         g1_geom = pvr_q->volcanic_geom_wait_sync;
+         g1_frag = pvr_q->volcanic_wait_sync;
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[3],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.render_calls == 2U);
+         assert(g_overlap_w2_spy.geom_waits[0] == g1_geom);
+         assert(g_overlap_w2_spy.geom_waits[1] == g_overlap_w2_spy.frag_signals[0]);
+
+         /* --- Wave 2 #1 Negative 1D: unknown producer in CB1 fails closed --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[4],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(render_ctx->pending_frag_writes.unknown);
+         g1_frag = pvr_q->volcanic_wait_sync;
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[1],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.render_calls == 1U);
+         assert(g_overlap_w2_spy.last_geom_wait == g1_frag);
+
+         /* --- Wave 2 #1 Negative 1E: queue pending-write overflow fails closed --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(!render_ctx->pending_frag_writes.unknown &&
+                render_ctx->pending_frag_writes.count == 0U);
+         /* Prime a frag-only wait sync so the next pass keeps prior pending writes. */
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         render_ctx->pending_frag_writes.count = PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES;
+         for (uint8_t w = 0U; w < PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES; w++) {
+            render_ctx->pending_frag_writes.addrs[w] = 0x1000ULL + w;
+            render_ctx->pending_frag_writes.ends[w] = 0x1001ULL + w;
+         }
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(render_ctx->pending_frag_writes.unknown);
+         g1_frag = pvr_q->volcanic_wait_sync;
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[1],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.render_calls == 1U);
+         assert(g_overlap_w2_spy.last_geom_wait == g1_frag);
+
+         /* --- Wave 2 #1 Negative 1F: external frag-only semaphore fails closed --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+            .signalSemaphoreCount = 1U, .pSignalSemaphores = &sem_frag,
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         g1_geom = pvr_q->volcanic_geom_wait_sync;
+         const VkPipelineStageFlags frag_wait_stage =
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = 1U, .pWaitSemaphores = &sem_frag,
+            .pWaitDstStageMask = &frag_wait_stage,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[1],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.render_calls == 1U);
+         assert(g_overlap_w2_spy.last_geom_wait != g1_geom);
+         assert(g_overlap_w2_spy.last_geom_wait == g_overlap_w2_spy.last_frag_wait);
+
+         /* --- Wave 2 #1 Negative 1G: WaitEvents2 between CBs fails closed --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[10],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[11],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.render_calls == 1U);
+         assert(g_overlap_w2_spy.last_geom_wait == g_overlap_w2_spy.last_frag_wait);
+
+         /* --- Wave 2 #2 Positive 2A: cold-lane G1 -> C1 overlaps G1.frag --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(pvr_q->volcanic_compute_sync == NULL && pvr_q->volcanic_gfx_sync == NULL);
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(render_ctx->pre_gfx_compute_valid);
+         struct vk_sync *pre_gfx_sync = render_ctx->pre_gfx_compute_sync;
+         g1_frag = pvr_q->volcanic_wait_sync;
+         assert(g1_frag != NULL && pre_gfx_sync != g1_frag);
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[5],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.compute_calls == 1U);
+         assert(g_overlap_w2_spy.last_compute_wait == pre_gfx_sync);
+         assert(g_overlap_w2_spy.last_compute_wait != g1_frag);
+         assert(g_overlap_w2_spy.null_calls == 1U);
+         assert(g_overlap_w2_spy.last_null_wait_count == 2U);
+         assert(g_overlap_w2_spy.last_null_waits[0] == g_overlap_w2_spy.last_compute_signal);
+         assert(g_overlap_w2_spy.last_null_waits[1] == g1_frag);
+         assert(pvr_q->volcanic_compute_sync == g_overlap_w2_spy.last_compute_signal);
+         assert(pvr_q->volcanic_gfx_sync == g1_frag);
+         assert(pvr_q->volcanic_wait_sync == g_overlap_w2_spy.last_null_signal);
+         assert(!render_ctx->pre_gfx_compute_valid);
+
+         /* --- Wave 2 #2 Positive 2C: ALL_GRAPHICS->ALL_GRAPHICS keeps lanes open --- */
+         struct vk_sync *c1_sig = pvr_q->volcanic_compute_sync;
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[7],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.render_calls == 1U);
+         assert(g_overlap_w2_spy.last_frag_wait == g1_frag);
+         assert(pvr_q->volcanic_compute_sync == c1_sig);
+         assert(pvr_q->volcanic_gfx_sync != NULL);
+
+         /* --- Wave 2 #2 Positive 2B: G1 -> barrier(FRAG->COMP) -> G2 -> C1 --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         /* Close open lanes via non-app indirect compute before testing clean cold-lane. */
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[9],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(pvr_q->volcanic_compute_sync == NULL && pvr_q->volcanic_gfx_sync == NULL);
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[6],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.render_calls == 2U);
+         assert(g_overlap_w2_spy.compute_calls == 1U);
+         assert(g_overlap_w2_spy.frag_signals[0] != NULL &&
+                g_overlap_w2_spy.frag_signals[1] != NULL &&
+                g_overlap_w2_spy.frag_signals[0] != g_overlap_w2_spy.frag_signals[1]);
+         assert(g_overlap_w2_spy.last_compute_wait == g_overlap_w2_spy.frag_signals[0]);
+         assert(g_overlap_w2_spy.last_compute_wait != g_overlap_w2_spy.frag_signals[1]);
+         assert(g_overlap_w2_spy.last_null_wait_count == 2U);
+         assert(g_overlap_w2_spy.last_null_waits[0] == g_overlap_w2_spy.last_compute_signal);
+         assert(g_overlap_w2_spy.last_null_waits[1] == g_overlap_w2_spy.frag_signals[1]);
+
+         /* --- Wave 2 #2 Negative 2D: FRAG->COMP barrier forces C1 to wait on G1 --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         g1_frag = pvr_q->volcanic_wait_sync;
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[8],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.compute_calls == 1U);
+         assert(g_overlap_w2_spy.last_compute_wait == g1_frag);
+
+         /* --- Wave 2 #2 Negative 2E: DispatchIndirect fails closed --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         g1_frag = pvr_q->volcanic_wait_sync;
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[9],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.compute_calls == 1U);
+         assert(g_overlap_w2_spy.last_compute_wait == g1_frag);
+         assert(pvr_q->volcanic_compute_sync == NULL);
+         assert(pvr_q->volcanic_gfx_sync == NULL);
+
+         /* --- Wave 2 #2 Negative 2F: merge failure on cold-lane G1->C1 drains --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(render_ctx->pre_gfx_compute_valid);
+         pre_gfx_sync = render_ctx->pre_gfx_compute_sync;
+         g1_frag = pvr_q->volcanic_wait_sync;
+         overlap_w2_spy_reset_counts();
+         g_overlap_w2_spy.fail_next_null = true;
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[5],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.compute_calls == 1U);
+         assert(g_overlap_w2_spy.last_compute_wait == pre_gfx_sync);
+         assert(g_overlap_w2_spy.null_calls == 1U);
+         assert(pvr_q->volcanic_wait_sync == g_overlap_w2_spy.last_compute_signal);
+         assert(pvr_q->volcanic_compute_sync == NULL);
+         assert(pvr_q->volcanic_gfx_sync == NULL);
+         assert(pvr_q->volcanic_geom_wait_sync == NULL);
+         assert(!render_ctx->pre_gfx_compute_valid);
+         assert(!render_ctx->pending_frag_writes.unknown &&
+                render_ctx->pending_frag_writes.count == 0U);
+
+         /* --- Wave 2 #2 Negative 2G: external BO write clears/blocks cold-lane --- */
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(render_ctx->pre_gfx_compute_valid);
+         {
+            struct pvr_volcanic_cmd_buffer *ext_drv =
+               pvr_volcanic_cmd_buffer_from_handle(w2_cbs[0]);
+            struct pvr_volcanic_sub_cmd *ext_sub =
+               list_first_entry(&ext_drv->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+            ext_sub->writes_external_bo = true;
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            ext_sub->writes_external_bo = false;
+         }
+         assert(!render_ctx->pre_gfx_compute_valid);
+         g1_frag = pvr_q->volcanic_wait_sync;
+         overlap_w2_spy_reset_counts();
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[5],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_overlap_w2_spy.compute_calls == 1U);
+         assert(g_overlap_w2_spy.last_compute_wait == g1_frag);
+
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+         pvr_dev->ws->ops = g_overlap_w2_spy.orig_ops;
+
+         p_vkDestroySemaphore(device, sem_frag, NULL);
+         p_vkDestroyEvent(device, ev, NULL);
+         p_vkFreeCommandBuffers(device, pool, ARRAY_SIZE(w2_cbs), w2_cbs);
+         p_vkDestroyDescriptorPool(device, w2_dpool, NULL);
+         p_vkDestroyImageView(device, view3, NULL);
+         p_vkDestroyImage(device, img3, NULL);
+         p_vkFreeMemory(device, img3_mem, NULL);
       }
 
       p_vkDestroyDescriptorPool(device, dpool, NULL);
