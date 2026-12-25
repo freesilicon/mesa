@@ -74,7 +74,7 @@ test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
          uint32_t w0 = 0U, w1 = 0U;
          memcpy(&w0, blob + off, sizeof(w0));
          memcpy(&w1, blob + off + 4U, sizeof(w1));
-         if (w0 == magic && w1 == 38U) {
+         if (w0 == magic && w1 == 39U) {
             out_entries[n++] = (struct test_cache_entry){
                .data_size_off = data_sz_off,
                .data_off = off,
@@ -33672,6 +33672,7 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
    LOAD_DEV(vkDestroyPipeline);
 
    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, many = VK_NULL_HANDLE;
+   VkShaderModule ubo_run = VK_NULL_HANDLE;
    assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = sizeof(desc_sh_vert_spv), .pCode = desc_sh_vert_spv,
@@ -33684,6 +33685,10 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = sizeof(desc_sh_many_frag_spv), .pCode = desc_sh_many_frag_spv,
    }, NULL, &many) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(desc_sh_ubo_run_frag_spv), .pCode = desc_sh_ubo_run_frag_spv,
+   }, NULL, &ubo_run) == VK_SUCCESS);
 
    const struct {
       const char *name;
@@ -33691,10 +33696,17 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
       VkDescriptorBindingFlags flags;
       bool many;
       bool in_memory;
+      /* Read this many matrices from one UBO. */
+      int ubo_mat4s;
+      unsigned min_shareds, max_shareds;
    } cases[] = {
       { "large unused", 40, 0, false, false },
       { "update after bind", 40, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, false, true },
       { "too many used", 0, 0, true, true },
+      { "UBO copies fit", 0, 0, false, false, 25, 401, 416 },
+      /* 416 dwords and the descriptor. The shortest copy is left out. */
+      { "UBO copies trimmed", 0, 0, false, false, 26, 385, 416 },
+      { "UBO copies too large", 0, 0, false, true, 28, 0, 64 },
    };
 
    for (unsigned t = 0; t < ARRAY_SIZE(cases); t++) {
@@ -33708,6 +33720,11 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
                VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
             bind_flags[n] = cases[t].flags;
          }
+      } else if (cases[t].ubo_mat4s) {
+         binds[n] = (VkDescriptorSetLayoutBinding){
+            0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+            VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+         bind_flags[n++] = cases[t].flags;
       } else {
          binds[n] = (VkDescriptorSetLayoutBinding){
             0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -33740,7 +33757,14 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
            .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main" },
          { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
            .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-           .module = cases[t].many ? many : fs, .pName = "main" },
+           .module = cases[t].many ? many : cases[t].ubo_mat4s ? ubo_run : fs,
+           .pName = "main",
+           .pSpecializationInfo = cases[t].ubo_mat4s ? &(VkSpecializationInfo){
+              .mapEntryCount = 1,
+              .pMapEntries = &(VkSpecializationMapEntry){ 0, 0, sizeof(int) },
+              .dataSize = sizeof(int),
+              .pData = &cases[t].ubo_mat4s,
+           } : NULL },
       };
       VkPipeline pipe = VK_NULL_HANDLE;
       assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
@@ -33781,12 +33805,27 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
                  cases[t].name, gp->graphics.fs_desc_set_in_memory[0]);
       assert(gp->graphics.fs_desc_set_in_memory[0] == cases[t].in_memory);
       assert(gp->graphics.fs_usc_shareds <= 512U);
+      if (cases[t].ubo_mat4s) {
+         fprintf(stderr, "desc SH case \"%s\": %u shareds, %u copies\n", cases[t].name,
+                 gp->graphics.fs_usc_shareds, gp->graphics.fs_ubo_sh.count);
+         assert(gp->graphics.fs_usc_shareds >= cases[t].min_shareds &&
+                gp->graphics.fs_usc_shareds <= cases[t].max_shareds);
+         assert((gp->graphics.fs_ubo_sh.count == 0) == cases[t].in_memory);
+         unsigned end = 0;
+         for (unsigned i = 0; i < gp->graphics.fs_ubo_sh.count; i++) {
+            const pco_ubo_sh_span *span = &gp->graphics.fs_ubo_sh.spans[i];
+            assert(!i || span->sh_start == end);
+            end = span->sh_start + span->dword_count;
+         }
+         assert(end <= gp->graphics.fs_usc_shareds);
+      }
 
       p_vkDestroyPipeline(device, pipe, NULL);
       p_vkDestroyPipelineLayout(device, layout, NULL);
       p_vkDestroyDescriptorSetLayout(device, set_layout, NULL);
    }
 
+   p_vkDestroyShaderModule(device, ubo_run, NULL);
    p_vkDestroyShaderModule(device, many, NULL);
    p_vkDestroyShaderModule(device, fs, NULL);
    p_vkDestroyShaderModule(device, vs, NULL);
