@@ -3189,34 +3189,24 @@ void pvr_volcanic_split_render(struct pvr_volcanic_cmd_buffer *cmd)
    pvr_volcanic_cmd_buffer_end_sub_cmd(cmd);
 }
 
+/* Whether geom_hazard_check_pending may be used instead of always waiting.
+ * Secondary and simultaneous use command buffers fail closed.
+ */
 static bool
-pvr_volcanic_image_barrier_allows_geom_hazard_check(
-   const VkImageMemoryBarrier2 *b)
+can_check_geom_hazard(const struct pvr_volcanic_cmd_buffer *cmd_buffer)
 {
-   if (b->dstAccessMask == 0ULL)
-      return false;
-
-   /* The accesses matter here, not the stages. The memory dependency is limited
-    * to accesses through the image, so of the pre-rasterization stages only
-    * those of draws that may read images, storage buffers or global memory can
-    * depend on it, which is checked per draw. The execution dependency only
-    * matters to draws that write memory in those stages. Compute and transfer
-    * work gets its own sub-command, before which the pending check turns into a
-    * wait. Fail closed on VB/IB/indirect/UBO/storage/memory access bits.
-    */
-   const VkAccessFlags2 allowed = PVR_VOLCANIC_ATTACHMENT_ONLY_ACCESS |
-                                  VK_ACCESS_2_TRANSFER_READ_BIT |
-                                  VK_ACCESS_2_TRANSFER_WRITE_BIT |
-                                  VK_ACCESS_2_SHADER_READ_BIT |
-                                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-   return (b->dstAccessMask & ~allowed) == 0ULL;
+   return cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+          !(cmd_buffer->usage_flags &
+            VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
 }
 
 static bool
 pvr_volcanic_pipeline_pre_rast_has_mem_access(
    const struct pvr_volcanic_pipeline *pipe)
 {
-   /* Uniform buffers are fine: an image barrier can't make them visible. */
+   /* Uniform buffers are fine: dependencies that make them visible always wait,
+    * see pvr_volcanic_access_allows_geom_hazard_check().
+    */
    return !pipe || pipe->graphics.vs_writes_memory ||
           pipe->graphics.vs_reads_global_mem ||
           pipe->graphics.vs_uses_non_ubo_desc ||
@@ -3649,6 +3639,34 @@ static bool defer_copy_release(const struct pvr_device *device,
    return true;
 }
 
+/* PVR_VOLCANIC_GEOM_DEP_* of all barriers. */
+static uint8_t dependency_info_geom_dep(const VkDependencyInfo *info)
+{
+   if (!info || (!info->memoryBarrierCount && !info->bufferMemoryBarrierCount &&
+                 !info->imageMemoryBarrierCount))
+      return PVR_VOLCANIC_GEOM_DEP_WAIT;
+
+   uint8_t deps = 0U;
+   for (uint32_t i = 0U; i < info->memoryBarrierCount; i++) {
+      deps |= pvr_volcanic_geom_dependency(info->pMemoryBarriers[i].srcStageMask,
+                                           info->pMemoryBarriers[i].dstStageMask,
+                                           info->pMemoryBarriers[i].dstAccessMask);
+   }
+   for (uint32_t i = 0U; i < info->bufferMemoryBarrierCount; i++) {
+      deps |= pvr_volcanic_geom_dependency(
+         info->pBufferMemoryBarriers[i].srcStageMask,
+         info->pBufferMemoryBarriers[i].dstStageMask,
+         info->pBufferMemoryBarriers[i].dstAccessMask);
+   }
+   for (uint32_t i = 0U; i < info->imageMemoryBarrierCount; i++) {
+      deps |= pvr_volcanic_geom_dependency(
+         info->pImageMemoryBarriers[i].srcStageMask,
+         info->pImageMemoryBarriers[i].dstStageMask,
+         info->pImageMemoryBarriers[i].dstAccessMask);
+   }
+   return deps;
+}
+
 static uint8_t dependency_info_lanes(const VkDependencyInfo *info)
 {
    if (!info || (!info->memoryBarrierCount && !info->bufferMemoryBarrierCount &&
@@ -3771,47 +3789,24 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    }
 
    /* An open compute or transfer sub-command can take more work that depends on
-    * this barrier, without starting a new one.
+    * this barrier, without starting a new one. So can the compute job for the
+    * geometry and tessellation shaders of an open render.
     */
-   const bool can_narrow_cb =
+   bool can_narrow_cb =
       (!sub_cmd || sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) &&
-      cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
-      (cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) == 0U;
-   bool geom_needs_frag = false;
-   bool narrow_geom_hazard = false;
-   if (!pDependencyInfo ||
-       (pDependencyInfo->memoryBarrierCount == 0U &&
-        pDependencyInfo->bufferMemoryBarrierCount == 0U &&
-        pDependencyInfo->imageMemoryBarrierCount == 0U)) {
-      geom_needs_frag = true;
-   } else {
-      for (uint32_t i = 0U; i < pDependencyInfo->memoryBarrierCount && !geom_needs_frag; i++) {
-         const VkMemoryBarrier2 *b = &pDependencyInfo->pMemoryBarriers[i];
-         if (pvr_volcanic_barrier_src_includes_frag(b->srcStageMask) &&
-             b->dstStageMask != VK_PIPELINE_STAGE_2_NONE &&
-             !pvr_volcanic_stages_are_frag_only(b->dstStageMask))
-            geom_needs_frag = true;
-      }
-      for (uint32_t i = 0U; i < pDependencyInfo->bufferMemoryBarrierCount && !geom_needs_frag; i++) {
-         const VkBufferMemoryBarrier2 *b = &pDependencyInfo->pBufferMemoryBarriers[i];
-         if (pvr_volcanic_barrier_src_includes_frag(b->srcStageMask) &&
-             b->dstStageMask != VK_PIPELINE_STAGE_2_NONE &&
-             !pvr_volcanic_stages_are_frag_only(b->dstStageMask))
-            geom_needs_frag = true;
-      }
-      for (uint32_t i = 0U; i < pDependencyInfo->imageMemoryBarrierCount && !geom_needs_frag; i++) {
-         const VkImageMemoryBarrier2 *b = &pDependencyInfo->pImageMemoryBarriers[i];
-         if (pvr_volcanic_barrier_src_includes_frag(b->srcStageMask) &&
-             b->dstStageMask != VK_PIPELINE_STAGE_2_NONE &&
-             !pvr_volcanic_stages_are_frag_only(b->dstStageMask)) {
-            if (can_narrow_cb &&
-                pvr_volcanic_image_barrier_allows_geom_hazard_check(b))
-               narrow_geom_hazard = true;
-            else
-               geom_needs_frag = true;
-         }
-      }
-   }
+      can_check_geom_hazard(cmd_buffer);
+   for (struct pvr_volcanic_sub_cmd *sub = sub_cmd; sub; sub = sub->next_view)
+      can_narrow_cb &= !sub->gs_pre_compute_sub_cmd;
+   const bool geom_check_pending =
+      cmd_buffer->geom_hazard_check_pending ||
+      (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+       sub_cmd->check_geom_hazard);
+   const uint8_t geom_dep = dependency_info_geom_dep(pDependencyInfo);
+   const bool narrow_geom_hazard = geom_dep & PVR_VOLCANIC_GEOM_DEP_CHECK;
+   const bool geom_needs_frag =
+      (geom_dep & PVR_VOLCANIC_GEOM_DEP_WAIT) ||
+      (narrow_geom_hazard && !can_narrow_cb) ||
+      ((geom_dep & PVR_VOLCANIC_GEOM_DEP_CHAIN) && geom_check_pending);
    if (narrow_geom_hazard && !geom_needs_frag) {
       if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
           sub_cmd->draw_count == 0U)
@@ -13709,8 +13704,11 @@ upload_vbo:
          sub_cmd->prof_tess |= pipe->graphics.is_tess;
       }
       sub_cmd->draw_count++;
+      /* Barriers for indirect arguments always wait. Still fail closed if the
+       * barrier doesn't name that access.
+       */
       if (sub_cmd->check_geom_hazard &&
-          pvr_volcanic_pipeline_pre_rast_has_mem_access(pipe))
+          (hw_indirect || pvr_volcanic_pipeline_pre_rast_has_mem_access(pipe)))
          sub_cmd->geom_wait_frag = true;
       if (pipe && (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory))
          sub_cmd->has_mem_write = true;
@@ -14179,6 +14177,11 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
 
 static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
 {
+   /* Also for outgoing dependencies, which may continue an earlier one through
+    * this render pass's geometry.
+    */
+   if (cmd->render_pass->geom_chain_dep && cmd->geom_hazard_check_pending)
+      cmd->geom_wait_frag_pending = true;
    for (uint32_t i = 0U; i < cmd->render_pass->attachment_count; i++) {
       const struct pvr_image_view *view = cmd->attachments[i].view;
       pvr_volcanic_fbcdc_storage_access(
@@ -14325,9 +14328,14 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
        cmd_buffer->current_sub_cmd->da_kick_reason == PVR_DA_KR_NONE)
       cmd_buffer->current_sub_cmd->da_kick_reason = PVR_DA_KR_RP_END;
    end_render_with_resolves(cmd_buffer);
-   if (cmd_buffer->render_pass && cmd_buffer->render_pass->external_geom_wait_frag)
-      cmd_buffer->geom_wait_frag_pending = true;
    if (cmd_buffer->render_pass) {
+      const struct pvr_volcanic_render_pass *pass = cmd_buffer->render_pass;
+      if (pass->external_geom_wait_frag ||
+          (pass->external_geom_hazard_check &&
+           !can_check_geom_hazard(cmd_buffer)))
+         cmd_buffer->geom_wait_frag_pending = true;
+      else if (pass->external_geom_hazard_check)
+         cmd_buffer->geom_hazard_check_pending = true;
       cmd_buffer->wait_lanes_pending |= cmd_buffer->render_pass->lanes_after;
       if (unlikely(cmd_buffer->device->volcanic.draw_attr) &&
           cmd_buffer->render_pass->lanes_after != 0U) {
