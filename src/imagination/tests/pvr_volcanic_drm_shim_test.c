@@ -7276,7 +7276,13 @@ static void check_async_gpu_transfer_and_pipelining(
                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
       };
       assert(p_vkCreateImage(device, &rt_ici, NULL, &npot_img) == VK_SUCCESS);
-      assert(!pvr_image_from_handle(npot_img)->fbcdc.requested);
+      if (pvr_q->device->volcanic.fbcdc_enable && pvr_q->device->volcanic.fbcdc_table) {
+         const struct pvr_image *npot = pvr_image_from_handle(npot_img);
+         assert(npot->fbcdc.requested);
+         assert(npot->fbcdc.pad_w == 80U && npot->fbcdc.pad_h == 48U);
+      } else {
+         assert(!pvr_image_from_handle(npot_img)->fbcdc.requested);
+      }
       rt_ici.extent = (VkExtent3D){ 1280U, 720U, 1U };
       assert(p_vkCreateImage(device, &rt_ici, NULL, &pot_img) == VK_SUCCESS);
       if (pvr_q->device->volcanic.fbcdc_enable && pvr_q->device->volcanic.fbcdc_table)
@@ -31562,6 +31568,174 @@ static void check_fbcdc_coverage_expansion(void)
    fprintf(stderr, "PASS: FBCDC coverage expansion (fbcdc_on=%d)\n", fbcdc_on);
 }
 
+static void inject_fbcdc_heap(struct pvr_device *pvr_dev);
+
+static void check_fbcdc_unaligned(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance);
+
+   const VkApplicationInfo app_info = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "fbcdc_array_align_test",
+      .apiVersion = VK_API_VERSION_1_4,
+   };
+   const VkInstanceCreateInfo inst_ci = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app_info,
+   };
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&inst_ci, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkGetPhysicalDeviceProperties);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 4U;
+   VkPhysicalDevice pdevs[4] = { 0 };
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, pdevs) == VK_SUCCESS);
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   for (uint32_t i = 0U; i < pd_count; i++) {
+      VkPhysicalDeviceProperties props = { 0 };
+      p_vkGetPhysicalDeviceProperties(pdevs[i], &props);
+      if (strstr(props.deviceName, "DXT-48-1536") != NULL) {
+         pdev = pdevs[i];
+         break;
+      }
+   }
+   assert(pdev != VK_NULL_HANDLE);
+
+   const float prio = 1.0f;
+   const VkDeviceQueueCreateInfo qci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0U,
+      .queueCount = 1U,
+      .pQueuePriorities = &prio,
+   };
+   const VkDeviceCreateInfo dci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &qci,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &dci, NULL, &device) == VK_SUCCESS);
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   if (!pvr_dev->volcanic.fbcdc_table)
+      inject_fbcdc_heap(pvr_dev);
+   const bool fbcdc_on = pvr_dev->volcanic.fbcdc_enable &&
+                         pvr_dev->volcanic.fbcdc_table != NULL;
+   assert(fbcdc_on);
+
+   const VkImageUsageFlags usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   const VkImageUsageFlags ds_usage =
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+   /* Tiny unaligned images (< block_w x block_h) stay uncompressed so
+    * pad_w/pad_h never exceed physical_extent.
+    */
+   static const struct {
+      VkFormat format;
+      uint32_t w, h;
+      VkImageUsageFlags usage;
+   } rejects[] = {
+      { VK_FORMAT_R8G8B8A8_UNORM, 2U, 2U, usage },
+      { VK_FORMAT_R8_UNORM, 8U, 8U, usage },
+      { VK_FORMAT_D16_UNORM, 8U, 64U, ds_usage },
+      { VK_FORMAT_D32_SFLOAT_S8_UINT, 8U, 16U, ds_usage },
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(rejects); i++) {
+      VkImage tiny = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = rejects[i].format,
+         .extent = { rejects[i].w, rejects[i].h, 1U },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = rejects[i].usage,
+      }, NULL, &tiny) == VK_SUCCESS);
+      assert(!pvr_image_from_handle(tiny)->fbcdc.requested);
+      p_vkDestroyImage(device, tiny, NULL);
+   }
+
+   /* Unaligned targets >= block_w x block_h request FBCDC and pad inside physical_extent. */
+   static const struct {
+      VkFormat format;
+      uint32_t w, h;
+      VkImageUsageFlags usage;
+   } pads[] = {
+      { VK_FORMAT_R8_UNORM, 16U, 17U, usage },
+      { VK_FORMAT_D16_UNORM, 16U, 9U, ds_usage },
+      { VK_FORMAT_R16G16B16A16_SFLOAT, 80U, 45U, usage },
+      { VK_FORMAT_B10G11R11_UFLOAT_PACK32, 320U, 180U, usage },
+      { VK_FORMAT_R8_UNORM, 640U, 360U, usage },
+      { VK_FORMAT_R8G8B8A8_UNORM, 400U, 300U, usage },
+      { VK_FORMAT_D16_UNORM, 276U, 966U, ds_usage },
+      { VK_FORMAT_D32_SFLOAT, 228U, 128U, ds_usage },
+      { VK_FORMAT_D32_SFLOAT_S8_UINT, 100U, 100U, ds_usage },
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(pads); i++) {
+      VkImage img = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = pads[i].format,
+         .extent = { pads[i].w, pads[i].h, 1U },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = pads[i].usage,
+      }, NULL, &img) == VK_SUCCESS);
+      const struct pvr_image *pi = pvr_image_from_handle(img);
+      assert(pi->fbcdc.requested);
+      assert(pi->fbcdc.store_w && pi->fbcdc.store_h);
+      assert(pi->fbcdc.pad_w == ALIGN_POT(pads[i].w, pi->fbcdc.store_w));
+      assert(pi->fbcdc.pad_h == ALIGN_POT(pads[i].h, pi->fbcdc.store_h));
+      assert(pi->fbcdc.pad_w >= pads[i].w && pi->fbcdc.pad_h >= pads[i].h);
+      assert(pi->fbcdc.pad_w <= pi->planes[0].physical_extent.width);
+      assert(pi->fbcdc.pad_h <= pi->planes[0].physical_extent.height);
+      p_vkDestroyImage(device, img, NULL);
+   }
+
+   /* 2D arrays stay uncompressed: 2D_ARRAY sampling does not walk FBCDC layers. */
+   assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+      VK_FORMAT_D16_UNORM, ds_usage, 0, 1, 4, VK_SAMPLE_COUNT_1_BIT, NULL, 0,
+      false));
+
+   /* STORAGE arrays stay uncompressed. */
+   assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+      VK_FORMAT_R8G8B8A8_UNORM, usage | VK_IMAGE_USAGE_STORAGE_BIT, 0, 1, 2,
+      VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   fprintf(stderr, "PASS: FBCDC unaligned extents\n");
+}
+
 static void check_fbcdc_b2i_helper_guard(void)
 {
    void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
@@ -32372,7 +32546,30 @@ static void check_d32s8_split_dual_fbcdc(void)
                                  p720->fbcdc.stencil.header_size +
                                  p720->fbcdc.stencil.data_bytes);
 
-   /* 3. Unaligned 100x100 and ineligible cases cleanly fall back to X24U8F32. */
+   /* 3. Unaligned D32S8 pads to 16x16; remaining ineligible cases fall back. */
+   {
+      static const uint32_t unaligned_ds[][2] = { { 100U, 100U }, { 72U, 64U } };
+      for (unsigned i = 0U; i < ARRAY_SIZE(unaligned_ds); i++) {
+         VkImage uimg = VK_NULL_HANDLE;
+         assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+            .extent = { unaligned_ds[i][0], unaligned_ds[i][1], 1U },
+            .mipLevels = 1U,
+            .arrayLayers = 1U,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = ds_usage,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         }, NULL, &uimg) == VK_SUCCESS);
+         const struct pvr_image *pu = pvr_image_from_handle(uimg);
+         assert(pu->fbcdc.requested && pu->fbcdc.split_ds);
+         assert(pu->fbcdc.pad_w == ALIGN_POT(unaligned_ds[i][0], 16U));
+         assert(pu->fbcdc.pad_h == ALIGN_POT(unaligned_ds[i][1], 16U));
+         p_vkDestroyImage(device, uimg, NULL);
+      }
+   }
    const struct {
       uint32_t w, h;
       VkImageUsageFlags usage;
@@ -32380,12 +32577,10 @@ static void check_d32s8_split_dual_fbcdc(void)
       uint32_t mips, layers;
       VkSampleCountFlagBits samples;
    } rej_cases[] = {
-      { 100U, 100U, ds_usage, 0U, 1U, 1U, VK_SAMPLE_COUNT_1_BIT },
-      { 72U, 64U, ds_usage, 0U, 1U, 1U, VK_SAMPLE_COUNT_1_BIT },
       { 64U, 64U, ds_usage | VK_IMAGE_USAGE_STORAGE_BIT, 0U, 1U, 1U, VK_SAMPLE_COUNT_1_BIT },
       { 64U, 64U, ds_usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 1U, 1U, VK_SAMPLE_COUNT_1_BIT },
       { 64U, 64U, ds_usage, 0U, 2U, 1U, VK_SAMPLE_COUNT_1_BIT },
-      { 64U, 64U, ds_usage, 0U, 1U, 2U, VK_SAMPLE_COUNT_1_BIT },
+      { 64U, 64U, ds_usage, 0U, 1U, 2U, VK_SAMPLE_COUNT_1_BIT }, /* split D32S8 arrays stay gated */
       { 64U, 64U, ds_usage, 0U, 1U, 1U, VK_SAMPLE_COUNT_4_BIT },
    };
    for (unsigned i = 0U; i < ARRAY_SIZE(rej_cases); i++) {
@@ -33150,7 +33345,7 @@ static void check_fbcdc_storage_shadow(void)
       { VK_FORMAT_R8_UNORM, 1280U, 720U, 1U, 1U, usage, true },
       { VK_FORMAT_R16G16_SFLOAT, 640U, 360U, 1U, 1U, usage, true },
       { VK_FORMAT_R8G8B8A8_UNORM, 256U, 256U, 2U, 1U, usage, false },
-      { VK_FORMAT_R8G8B8A8_UNORM, 256U, 256U, 1U, 2U, usage, false },
+      { VK_FORMAT_R8G8B8A8_UNORM, 256U, 256U, 1U, 2U, usage, false }, /* STORAGE arrays stay gated */
       { VK_FORMAT_R8G8B8A8_UNORM, 256U, 256U, 1U, 1U, usage & ~color, false },
       { VK_FORMAT_R32_UINT, 256U, 256U, 1U, 1U, usage, true },
       { VK_FORMAT_R8G8B8A8_SNORM, 128U, 128U, 1U, 1U, usage, true },
@@ -42620,6 +42815,7 @@ int main(void)
    check_cs_quad_and_ssc();
    check_xfb_queries();
    check_fbcdc_coverage_expansion();
+   check_fbcdc_unaligned();
    check_fbcdc_b2i_helper_guard();
    check_d32s8_split_dual_fbcdc();
    check_fbcdc_int_transfer();

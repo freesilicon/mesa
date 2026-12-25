@@ -237,8 +237,16 @@ void pvr_volcanic_fbcdc_adjust_pbe_clip(
    bool load,
    struct pvr_volcanic_pbe_info *pbe)
 {
-   if (!fbcdc->bound || !load || pbe->emptytile)
+   if (!fbcdc->bound || pbe->emptytile)
       return;
+
+   if (!load) {
+      if (fbcdc->pad_w && pbe->maxclip_x + 1U == extent.width)
+         pbe->maxclip_x = (uint32_t)fbcdc->pad_w - 1U;
+      if (fbcdc->pad_h && pbe->maxclip_y + 1U == extent.height)
+         pbe->maxclip_y = (uint32_t)fbcdc->pad_h - 1U;
+      return;
+   }
 
    /* Clipping a packed block can corrupt the rest of the block. LOAD has
     * populated the border from the image and draws are scissored to
@@ -247,10 +255,12 @@ void pvr_volcanic_fbcdc_adjust_pbe_clip(
     */
    const uint32_t mask_x = MAX2(fbcdc->store_w, 1U) - 1U;
    const uint32_t mask_y = MAX2(fbcdc->store_h, 1U) - 1U;
+   const uint32_t clip_w = fbcdc->pad_w ? fbcdc->pad_w : extent.width;
+   const uint32_t clip_h = fbcdc->pad_h ? fbcdc->pad_h : extent.height;
    pbe->minclip_x &= ~mask_x;
    pbe->minclip_y &= ~mask_y;
-   pbe->maxclip_x = MIN2(pbe->maxclip_x | mask_x, extent.width - 1U);
-   pbe->maxclip_y = MIN2(pbe->maxclip_y | mask_y, extent.height - 1U);
+   pbe->maxclip_x = MIN2(pbe->maxclip_x | mask_x, clip_w - 1U);
+   pbe->maxclip_y = MIN2(pbe->maxclip_y | mask_y, clip_h - 1U);
 }
 
 uint32_t pvr_volcanic_fbcdc_calc_header_size(uint64_t data_bytes)

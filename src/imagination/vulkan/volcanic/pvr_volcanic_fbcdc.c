@@ -345,10 +345,14 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
                                                        swizzle)))
       FBCDC_REJ(PVR_DA_FBCDC_REJ_MUTABLE);
 
-   /* Volcanic twiddled DIRECT_8X8 drops partial trailing FBCDC tile blocks when
-    * extent dimensions are not aligned to the format's tile block (e.g. 80x45
-    * RGBA16F losing rows 40..44). Fall back to uncompressed twiddled for those.
-    * Split D32S8 combines 8x8 depth and 16x16 stencil tiles, so require 16x16.
+   /* Twiddled DIRECT_8X8 drops a trailing partial tile when the compressor is
+    * programmed with the exact extent (80x45 RGBA16F lost rows 40..44). Pad
+    * the compressed surface to the tile block and keep image->vk.extent for
+    * PBE clip, ISP, TPU and transfers. Require at least one tile block
+    * (block_w x block_h) so pad_w <= physical_extent.width and
+    * pad_h <= physical_extent.height hold for every format (and skip tiny
+    * images where the extra header tiles cost more than compression saves).
+    * Split D32S8 combines 8x8 depth and 16x16 stencil tiles, so pad to 16x16.
     */
    const uint32_t cpp = vk_format_get_blocksize(fbc_format);
    uint32_t tw = 0U, th = 0U, tslices = 1U;
@@ -374,8 +378,11 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       block_w = MAX2(block_w, stw);
       block_h = MAX2(block_h, sth * stslices);
    }
-   if ((image->vk.extent.width & (block_w - 1U)) != 0U ||
-       (image->vk.extent.height & (block_h - 1U)) != 0U)
+   const bool unaligned =
+      (image->vk.extent.width & (block_w - 1U)) != 0U ||
+      (image->vk.extent.height & (block_h - 1U)) != 0U;
+   if (unaligned &&
+       (image->vk.extent.width < block_w || image->vk.extent.height < block_h))
       FBCDC_REJ(PVR_DA_FBCDC_REJ_ALIGN);
 
 #undef FBCDC_REJ
@@ -415,6 +422,14 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    if (image->fbcdc.packed_8x8) {
       image->fbcdc.store_w = MAX2(image->fbcdc.store_w, packed_w);
       image->fbcdc.store_h = MAX2(image->fbcdc.store_h, packed_h);
+   }
+   if (unaligned) {
+      image->fbcdc.store_w = MAX2(image->fbcdc.store_w, (uint8_t)block_w);
+      image->fbcdc.store_h = MAX2(image->fbcdc.store_h, (uint8_t)block_h);
+      image->fbcdc.pad_w = (uint16_t)ALIGN_POT(image->vk.extent.width,
+                                               image->fbcdc.store_w);
+      image->fbcdc.pad_h = (uint16_t)ALIGN_POT(image->vk.extent.height,
+                                               image->fbcdc.store_h);
    }
    if (split_ds) {
       image->fbcdc.stencil.pixfmt = s_pixfmt;

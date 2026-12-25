@@ -13826,8 +13826,12 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
       const unsigned block_h = ds_img->fbcdc.store_h;
       x0 &= ~(int64_t)(block_w - 1U);
       y0 &= ~(int64_t)(block_h - 1U);
-      x1 = MIN2(ALIGN_POT(x1, block_w), extent.width);
-      y1 = MIN2(ALIGN_POT(y1, block_h), extent.height);
+      const uint32_t zls_w = ds_img->fbcdc.pad_w ? ds_img->fbcdc.pad_w
+                                                : extent.width;
+      const uint32_t zls_h = ds_img->fbcdc.pad_h ? ds_img->fbcdc.pad_h
+                                                : extent.height;
+      x1 = MIN2(ALIGN_POT(x1, block_w), zls_w);
+      y1 = MIN2(ALIGN_POT(y1, block_h), zls_h);
       if (sub_cmd->depth_clear)
          clear |= VK_IMAGE_ASPECT_DEPTH_BIT;
       if (sub_cmd->stencil_clear)
@@ -13836,6 +13840,12 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
       sub_cmd->depth_dont_care = sub_cmd->stencil_dont_care = false;
       sub_cmd->depth_load = sub_cmd->has_depth_buffer;
       sub_cmd->stencil_load = sub_cmd->has_stencil_buffer;
+   } else if (ds_img->fbcdc.bound && ds_img->fbcdc.pad_w &&
+              ds_img->fbcdc.pad_h) {
+      if (x1 == (int64_t)extent.width)
+         x1 = ds_img->fbcdc.pad_w;
+      if (y1 == (int64_t)extent.height)
+         y1 = ds_img->fbcdc.pad_h;
    }
 
    const bool packed_ds =
