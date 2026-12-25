@@ -57,7 +57,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          38U
+#define PVR_VOLCANIC_CACHE_VERSION          39U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -2450,10 +2450,6 @@ pvr_volcanic_binding_sh_dwords(const struct pvr_descriptor_set_layout_binding *l
  * Dynamic buffers and later UBO copies are outside this count.
  */
 #define PVR_VOLCANIC_MAX_DESC_SHAREDS 256U
-/* A promoted fragment stage still pays for those extra shared registers on
- * every draw. Past this total the copies cost more than the loads they save.
- */
-#define PVR_VOLCANIC_MAX_DRAW_SHAREDS 448U
 /* Same idea for dispatches: a set that is only in memory because of its size
  * is promoted only while the descriptors before it leave this much room.
  * Sets small enough to always have been in shared registers keep their old
@@ -4522,6 +4518,8 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
 
    qsort(cands, merged, sizeof(cands[0]), cmp_ubo_sh_cand_score);
 
+   const unsigned base_shareds = data->common.shareds;
+place_spans:
    for (unsigned i = 0U; i < merged && *count < max_spans; i++) {
       const unsigned dw = cands[i].end_dw - cands[i].start_dw;
       if (data->common.shareds + dw > max_ubo_sh_end)
@@ -4543,6 +4541,14 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
       }
       spans[(*count)++] = span;
       data->common.shareds += dw;
+   }
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       pvr_volcanic_fs_should_trim_ubo_sh(base_shareds, data->common.shareds)) {
+      max_ubo_sh_end = PVR_VOLCANIC_FAST_FS_SHAREDS;
+      data->common.shareds = base_shareds;
+      *count = 0;
+      goto place_spans;
    }
 }
 

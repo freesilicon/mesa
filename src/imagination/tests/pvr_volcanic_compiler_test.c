@@ -18196,6 +18196,13 @@ static void test_compute_ubo_budget(pco_ctx *ctx)
       budget += pvr_volcanic_ubo_span_bursts(spans, i, &spans[i]);
    assert(budget == 9);
 
+   /* Trim only if leaving out UBO copies can reach the lower total. */
+   assert(!pvr_volcanic_fs_should_trim_ubo_sh(8, 416));
+   assert(pvr_volcanic_fs_should_trim_ubo_sh(8, 417));
+   assert(pvr_volcanic_fs_should_trim_ubo_sh(416, 448));
+   assert(!pvr_volcanic_fs_should_trim_ubo_sh(417, 448));
+   assert(!pvr_volcanic_fs_should_trim_ubo_sh(8, 449));
+
    /* Two overlapping spans may both need a zero-filled tail. */
    for (unsigned size = 0; size <= 48; size++) {
       unsigned bursts = 0;
