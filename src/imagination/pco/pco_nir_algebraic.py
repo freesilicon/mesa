@@ -123,6 +123,19 @@ opt_volcanic_int = [(
    ('imad', 'c', ('usub_sat', b, a), 'd'),
 )]
 
+# FMOVC returns the number if one source of an fmin or fmax is a NaN, so remove
+# the checks which pco_nir_lower_alu and the shaders add for it. This runs late to
+# keep the results of the other optimizations, fmul and fadd fusing in particular,
+# the same as with the checks.
+opt_volcanic_minmax = [
+   (('fcsel_gt@32', a, a, 0.0), ('fmax(preserve_nan_inf_sz)', a, 0.0)),
+]
+
+for op in ('fmin', 'fmax'):
+   for src in (a, ('fneg', a), ('fabs', a), ('fneg', ('fabs', a))):
+      opt_volcanic_minmax.append(
+         (('bcsel@32', ('fneu', a, a), b, (op, src, b)), (op + '(preserve_nan_inf)', src, b)))
+
 # Share the workgroup and lane bases across accesses with different constant
 # displacements. Run after imad formation to retain the common base.
 opt_volcanic_shared_offsets = [
@@ -181,6 +194,7 @@ def run():
     print('#include "pco_internal.h"')
     print(nir_algebraic.AlgebraicPass('pco_nir_lower_algebraic', lower_algebraic, params=params).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_int', opt_volcanic_int).render())
+    print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_minmax', opt_volcanic_minmax).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_packed', opt_volcanic_packed).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_shared_offsets', opt_volcanic_shared_offsets).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_lower_algebraic_late', lower_algebraic_late, params=params).render())

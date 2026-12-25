@@ -1598,6 +1598,204 @@ static void test_volcanic_pre_dma_wait(pco_ctx *ctx, bool legacy)
    assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
 }
 
+/* Find the FMOVC and count the packets which write or read the predicate. */
+static unsigned find_volcanic_fminmax(pco_shader *shader, struct pco_volcanic_fop *found,
+                                      unsigned *pred_ops)
+{
+   const uint32_t *words = pco_shader_binary_data(shader);
+   const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+   unsigned num = 0;
+   *pred_ops = 0;
+   for (unsigned i = 0, len; i < count; i += len) {
+      len = pco_volcanic_packet_len(words + i, count - i);
+      test_check(len && len <= count - i, "fminmax packet length");
+      struct pco_volcanic_fop f;
+      if (!pco_volcanic_decode_fop(words + i, len, &f, NULL))
+         continue;
+      *pred_ops += f.op == PCO_VOLCANIC_FOP_FCOMP || f.op == PCO_VOLCANIC_FOP_FMOVC_PRED;
+      if (f.op == PCO_VOLCANIC_FOP_FMOVC) {
+         *found = f;
+         num++;
+      }
+   }
+   return num;
+}
+
+/* An F32 min or max is one FMOVC without a predicate. If both sources are zeros
+ * it has to return the second one: src2 of FMIN_TEST and src0 of FMAX_TEST.
+ */
+static void test_volcanic_fminmax_encoding(pco_ctx *ctx, bool is_max, enum pco_tst_type_main type)
+{
+   pco_builder b = volcanic_schedule_test_builder(ctx, "fminmax_encoding");
+   pco_shader *shader = b.func->parent_shader;
+   pco_ref dst = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+   pco_ref s0 = pco_ref_neg(pco_ref_hwreg(1, PCO_REG_CLASS_TEMP));
+   pco_ref s1 = pco_ref_abs(pco_ref_hwreg(2, PCO_REG_CLASS_TEMP));
+   if (is_max)
+      pco_max(&b, dst, s0, s1, .tst_type_main = type);
+   else
+      pco_min(&b, dst, s0, s1, .tst_type_main = type);
+   shader->data.common.temps = 5;
+   pco_end(shader);
+   pco_encode_ir(ctx, shader);
+   test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK, "fminmax_encoding encode");
+
+   struct pco_volcanic_fop f;
+   unsigned pred_ops;
+   const unsigned num = find_volcanic_fminmax(shader, &f, &pred_ops);
+   if (type == PCO_TST_TYPE_MAIN_F32) {
+      test_check(num == 1 && pred_ops == 0, "F32 min/max is one FMOVC");
+      test_check(f.tst_type == (is_max ? 3 : 2) && f.cmp_mode == 1, "FMOVC test");
+      test_check(f.dst0.index == 4 && f.src0.index == (is_max ? 2 : 1) &&
+                 f.src2.index == (is_max ? 1 : 2), "the second source wins a tie");
+      test_check(f.src0_neg == !is_max && f.src0_abs == is_max &&
+                 f.src2_neg == is_max && f.src2_abs == !is_max, "modifiers follow the sources");
+      test_check(shader->data.common.temps == 5, "F32 min/max needs no scratch");
+   } else {
+      test_check(num == 0 && pred_ops == 1, "integer min/max compares and selects");
+   }
+   ralloc_free(shader->nir);
+}
+
+/* NaN checks around fmin and fmax are redundant, and a constant zero only needs
+ * the right source order. Other selects have to stay.
+ */
+static void test_volcanic_fminmax_nir(pco_ctx *ctx)
+{
+   enum { VAR, CONST, NEG_VAR, GUARD, OTHER_GUARD, OTHER_VALUE, ZERO_VAR };
+   static const struct {
+      unsigned kind;
+      bool is_max;
+      float value;
+      bool value_wins; /* the constant is returned if both sources are zeros */
+      bool uses_pred;
+   } cases[] = {
+      { VAR, false }, { VAR, true }, { NEG_VAR, false }, { NEG_VAR, true },
+      { CONST, true, 0.0f, true }, { CONST, true, -0.0f, false },
+      { CONST, false, 0.0f, false }, { CONST, false, -0.0f, true },
+      { CONST, true, 1.0f, true }, { CONST, false, 1.0f, true },
+      { GUARD, false }, { GUARD, true },
+      { OTHER_GUARD, true, .uses_pred = true }, { OTHER_VALUE, true, .uses_pred = true },
+      { ZERO_VAR, true, .uses_pred = true }, { ZERO_VAR, false, .uses_pred = true },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      for (unsigned swap = 0; swap < 2; ++swap) {
+         const unsigned kind = cases[i].kind;
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                        pco_ctx_nir_options(ctx),
+                                                        "fminmax_%u_%u", i, swap);
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] =
+            b.shader->info.workgroup_size[2] = 1;
+         nir_def *in = nir_load_global_2x32(&b, 4, 32, nir_imm_ivec2(&b, 0x60000, 0),
+                                            .align_mul = 16);
+         nir_def *x = nir_channel(&b, in, 0), *y = nir_channel(&b, in, 1);
+         nir_def *z = nir_channel(&b, in, 2);
+         if (kind == CONST)
+            y = nir_imm_float(&b, cases[i].value);
+         if (kind == NEG_VAR)
+            x = nir_fneg(&b, x);
+
+         const bool guard = kind == GUARD || kind == OTHER_GUARD || kind == OTHER_VALUE;
+         b.fp_math_ctrl = guard ? nir_fp_fast_math : nir_fp_preserve_nan | nir_fp_preserve_inf;
+         if (kind == CONST || kind == ZERO_VAR)
+            b.fp_math_ctrl |= nir_fp_preserve_signed_zero;
+         nir_def *s0 = swap ? y : x, *s1 = swap ? x : y;
+         nir_def *res = cases[i].is_max ? nir_fmax(&b, s0, s1) : nir_fmin(&b, s0, s1);
+         b.fp_math_ctrl = nir_fp_preserve_nan | nir_fp_preserve_inf | nir_fp_preserve_signed_zero;
+         if (guard) {
+            nir_def *tested = kind == OTHER_GUARD ? z : x;
+            res = nir_bcsel(&b, nir_fneu(&b, tested, tested), kind == OTHER_VALUE ? z : y, res);
+         }
+         nir_store_global_2x32(&b, res, nir_imm_ivec2(&b, 0x70000, 0), .write_mask = 1,
+                               .align_mul = 4);
+
+         pco_data data = { 0 };
+         pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+         test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK, b.shader->info.name);
+
+         struct pco_volcanic_fop f;
+         unsigned pred_ops;
+         test_check(find_volcanic_fminmax(shader, &f, &pred_ops) == 1, b.shader->info.name);
+         test_check(f.tst_type == (cases[i].is_max ? 3 : 2), b.shader->info.name);
+         test_check((pred_ops != 0) == cases[i].uses_pred, b.shader->info.name);
+         if (kind == CONST) {
+            const struct pco_volcanic_reg wins = cases[i].is_max ? f.src0 : f.src2;
+            test_check((wins.bank == PCO_VOLCANIC_BANK_SC) == cases[i].value_wins,
+                       b.shader->info.name);
+         }
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* F16 constant-zero is widened before pco_nir_opt, so trans_nir sees the
+    * folded 32-bit constant and orders sources so the IEEE tie winner wins
+    * without a predicate compare.
+    */
+   static const struct {
+      bool is_max;
+      double value;
+      bool value_wins;
+   } f16_cases[] = {
+      { true,   0.0, true },
+      { true,  -0.0, false },
+      { false,  0.0, false },
+      { false, -0.0, true },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(f16_cases); ++i) {
+      const bool is_max = f16_cases[i].is_max;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "fminmax_f16_const_%u", i);
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] =
+         b.shader->info.workgroup_size[2] = 1;
+      nir_def *x16 = nir_load_global_2x32(&b, 1, 16, nir_imm_ivec2(&b, 0x60000, 0),
+                                          .align_mul = 2);
+      nir_def *z16 = nir_imm_floatN_t(&b, f16_cases[i].value, 16);
+      b.fp_math_ctrl = nir_fp_preserve_nan | nir_fp_preserve_inf | nir_fp_preserve_signed_zero;
+      nir_def *r16 = is_max ? nir_fmax(&b, x16, z16) : nir_fmin(&b, x16, z16);
+      nir_def *res = nir_f2f32(&b, r16);
+      nir_store_global_2x32(&b, res, nir_imm_ivec2(&b, 0x70000, 0), .write_mask = 1,
+                            .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(ctx, b.shader, &data, b.shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK, b.shader->info.name);
+
+      struct pco_volcanic_fop f;
+      unsigned pred_ops;
+      test_check(find_volcanic_fminmax(shader, &f, &pred_ops) == 1, b.shader->info.name);
+      test_check(f.tst_type == (is_max ? 3 : 2), b.shader->info.name);
+      test_check(pred_ops == 0, b.shader->info.name);
+      const struct pco_volcanic_reg wins = is_max ? f.src0 : f.src2;
+      test_check((wins.bank == PCO_VOLCANIC_BANK_SC) == f16_cases[i].value_wins,
+                 b.shader->info.name);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Float modifiers must not become integer ones: max.s32(-x, y) on the bits of
+ * a float isn't max.s32 of the negated integer.
+ */
+static void test_volcanic_int_tests_keep_float_mods(pco_ctx *ctx, enum pco_tst_type_main type)
+{
+   pco_builder b = volcanic_schedule_test_builder(ctx, "int_float_mods");
+   pco_shader *shader = b.func->parent_shader;
+   pco_ref x = pco_ref_hwreg(12, PCO_REG_CLASS_SHARED);
+   pco_ref y = pco_ref_hwreg(13, PCO_REG_CLASS_SHARED);
+   pco_ref neg = pco_ref_new_ssa32(b.func);
+   pco_mov(&b, neg, pco_ref_neg(x));
+   pco_instr *max = pco_max(&b, pco_ref_hwreg(0, PCO_REG_CLASS_TEMP), neg, y,
+                            .tst_type_main = type);
+   pco_end(shader);
+   pco_opt(shader);
+   test_check(max->src[0].neg == (type == PCO_TST_TYPE_MAIN_F32),
+              "only F32 tests take float modifiers");
+   ralloc_free(shader->nir);
+}
+
 /* A channel group needs one wait on the comparison and one tail signal.
  * Neither a predicate clobber nor a source modifier may be ignored.
  */
@@ -6164,8 +6362,8 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                 bw[0] == 0x0003f81cU && bw[1] == 0x80000000U);
       }
 
-      /* Regression: NIR FADD + FMIN + FMAX must emit FOP.FADD and FOP.FCOMP
-       * with src1 == sc0 and the second operand in src2.
+      /* Regression: NIR FADD, FMIN + FMAX and a comparison must emit FOP.FADD,
+       * FOP.FMOVC and FOP.FCOMP with src1 == sc0 and the second operand in src2.
        */
       {
          nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -6183,6 +6381,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
          nir_def *added = nir_fadd_imm(&fb, x, 1.0);
          nir_def *clamped = nir_fmax(&fb, nir_fmin(&fb, added, nir_imm_float(&fb, 2.0f)),
                                      nir_imm_float(&fb, 0.0f));
+         clamped = nir_bcsel(&fb, nir_flt(&fb, x, clamped), clamped, added);
          nir_store_global_2x32(&fb, clamped, base, .write_mask = 1, .align_mul = 4);
 
          pco_data fdata = { 0 };
@@ -6191,7 +6390,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
          const uint32_t *fw = pco_shader_binary_data(fsh);
          const unsigned fdw = pco_shader_binary_size(fsh) / sizeof(uint32_t);
          validate_volcanic_binary_stream(fw, fdw, NULL, NULL, NULL, NULL, NULL);
-         bool saw_fadd = false, saw_fcomp = false;
+         bool saw_fadd = false, saw_fcomp = false, saw_fmovc = false;
          for (unsigned off_w = 0; off_w < fdw; ) {
             enum pco_volcanic_family fam = pco_volcanic_classify_w0(fw[off_w]);
             unsigned len = pco_volcanic_packet_len(fw + off_w, fdw - off_w);
@@ -6205,11 +6404,14 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                } else if (f.op == PCO_VOLCANIC_FOP_FCOMP) {
                   assert(f.src1.bank == PCO_VOLCANIC_BANK_SC && f.src1.index == 0U);
                   saw_fcomp = true;
+               } else if (f.op == PCO_VOLCANIC_FOP_FMOVC) {
+                  assert(f.src1.bank == PCO_VOLCANIC_BANK_SC && f.src1.index == 0U);
+                  saw_fmovc = true;
                }
             }
             off_w += len;
          }
-         assert(saw_fadd && saw_fcomp);
+         assert(saw_fadd && saw_fcomp && saw_fmovc);
          ralloc_free(fb.shader);
       }
    }
@@ -18277,6 +18479,13 @@ int main(void)
       test_volcanic_select_group(volcanic_ctx, select_stages[i], true, false);
       test_volcanic_select_group(volcanic_ctx, select_stages[i], false, true);
    }
+   for (unsigned is_max = 0; is_max < 2; is_max++) {
+      test_volcanic_fminmax_encoding(volcanic_ctx, is_max, PCO_TST_TYPE_MAIN_F32);
+      test_volcanic_fminmax_encoding(volcanic_ctx, is_max, PCO_TST_TYPE_MAIN_S32);
+   }
+   test_volcanic_fminmax_nir(volcanic_ctx);
+   test_volcanic_int_tests_keep_float_mods(volcanic_ctx, PCO_TST_TYPE_MAIN_F32);
+   test_volcanic_int_tests_keep_float_mods(volcanic_ctx, PCO_TST_TYPE_MAIN_S32);
    test_volcanic_select_group_dense(volcanic_ctx, false);
    test_volcanic_select_group_dense(volcanic_ctx, true);
    test_volcanic_packed_regs(volcanic_ctx, true, false, 3, 5);
@@ -22499,7 +22708,7 @@ int main(void)
       }
 
       /* 5. Volcanic binary emitter dead-TEMP hole reuse for scalar scratch
-       *    (PCO_OP_MAX with source modifier) and quad-aligned even pair.
+       *    (integer PCO_OP_MAX with source modifier) and quad-aligned even pair.
        */
       {
          nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -22514,16 +22723,16 @@ int main(void)
          list_addtail(&block->cf_node.link, &func->body);
          pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
 
-         /* PCO_OP_MAX with .neg on src0 at live_temps=61 with r53/r56 free:
+         /* Integer PCO_OP_MAX with .neg on src0 at live_temps=61 with r53/r56 free:
           * must reuse a dead scalar temp hole instead of growing temps to 66.
           */
          pco_ref r10 = pco_ref_hwreg(10, PCO_REG_CLASS_TEMP);
          pco_ref r11 = pco_ref_hwreg(11, PCO_REG_CLASS_TEMP);
          pco_ref r11_neg = pco_ref_neg(r11);
-         pco_instr *fmax_i = pco_max(&b, r10, r11_neg, pco_ref_imm32(0),
-                                     .tst_type_main = PCO_TST_TYPE_MAIN_F32);
-         fmax_i->live_temps = 61U;
-         fmax_i->live_temps_mask[0] = 0x1edfffffffffffffULL; /* r53, r56, r61, r62 dead */
+         pco_instr *max_i = pco_max(&b, r10, r11_neg, pco_ref_imm32(0),
+                                    .tst_type_main = PCO_TST_TYPE_MAIN_S32);
+         max_i->live_temps = 61U;
+         max_i->live_temps_mask[0] = 0x1edfffffffffffffULL; /* r53, r56, r61, r62 dead */
 
          /* PCO_OP_UADD_CARRY needing an even pair at live_temps=61
           * with quad-aligned pair r12..r13 dead: must reuse r12..r13 without

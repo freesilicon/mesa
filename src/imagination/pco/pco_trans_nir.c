@@ -5510,6 +5510,26 @@ static UNUSED pco_instr *trans_merge_halves(trans_ctx *tctx, nir_alu_instr *alu,
                            pco_ref_nir_alu_src_t(nir_scalar_as_alu(high), 0, tctx));
 }
 
+/* If both sources are zeros, Volcanic returns the second one. With a constant
+ * source, order them so that fmax prefers +0.0 and fmin prefers -0.0.
+ */
+static bool fminmax_swap_srcs(const trans_ctx *tctx, const nir_alu_instr *alu)
+{
+   if ((alu->op != nir_op_fmin && alu->op != nir_op_fmax) || alu->def.bit_size != 32 ||
+       !tctx->pco_ctx->dev_info ||
+       tctx->pco_ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC)
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!nir_src_is_const(alu->src[i].src))
+         continue;
+      const uint32_t loses_tie = alu->op == nir_op_fmax ? 0x80000000U : 0U;
+      const bool second = nir_alu_src_as_uint(alu->src[i]) != loses_tie;
+      return second != (i == 1);
+   }
+   return false;
+}
+
 /**
  * \brief Translates a NIR alu instruction into PCO.
  *
@@ -6004,7 +6024,10 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
 
    case nir_op_umin:
    case nir_op_umax:
-      instr = trans_min_max(tctx, alu->op, dest, src[0], src[1]);
+      if (fminmax_swap_srcs(tctx, alu))
+         instr = trans_min_max(tctx, alu->op, dest, src[1], src[0]);
+      else
+         instr = trans_min_max(tctx, alu->op, dest, src[0], src[1]);
       break;
 
    case nir_op_pack_half_2x16:
