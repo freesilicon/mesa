@@ -20,7 +20,20 @@
  * The compressed image is up to date at the end of each command buffer. No state
  * has to be passed on to others, which may be recorded in a different order than
  * they are submitted in. Memory that is reused within a command buffer is the
- * exception that barriers are needed for, see flush_overlap().
+ * exception that barriers are needed for, see handle_overlap().
+ *
+ * That only pays off for images that are rendered to more often than they are
+ * copied. Others spend more time on copies than compression saves, for example
+ * the textures of a simulation that dispatches keep storing to and sampling, and
+ * that only have COLOR_ATTACHMENT usage because the application always asks for
+ * it. Such an image moves to its shadow for good: command buffers that begin after
+ * that render to the shadow, sample it, and leave the contents there. The
+ * compressed image is then only updated for descriptors that were written before.
+ *
+ * Command buffers from before and after that can be submitted in any order. The
+ * contents are where the last one left them, and submitting one that expects them
+ * elsewhere inserts a command buffer to copy them. Descriptors and command buffers
+ * are normally only used for a frame or so, and then it's one copy per image.
  *
  * If storage descriptors can be updated after bind, any image may turn out to be
  * used. The copies are then recorded for all of them, and submitting skips those
@@ -41,13 +54,18 @@
 #include "pvr_volcanic_diag_telemetry.h"
 #include "pvr_volcanic_draw_attr.h"
 #include "pvr_volcanic_fbcdc.h"
+#include "pvr_entrypoints.h"
+#include "pvr_queue.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
+#include "vk_command_pool.h"
+#include "vk_common_entrypoints.h"
 #include "vk_log.h"
+#include "vk_queue.h"
 
 /* Command buffer state that recording a copy changes. */
 struct shadow_sync {
@@ -78,6 +96,11 @@ struct shadow_sync {
    uint64_t da_wait_dst_access;
 };
 
+struct pvr_volcanic_fbcdc_shadow_view {
+   struct list_head link;
+   struct pvr_image_view view;
+};
+
 static struct pvr_volcanic_fbcdc_table *
 storage_table(const struct pvr_volcanic_cmd_buffer *cmd)
 {
@@ -102,9 +125,76 @@ find_state(struct pvr_volcanic_cmd_buffer *cmd, uint32_t id)
    return NULL;
 }
 
-static struct pvr_volcanic_fbcdc_shadow_state *
-get_state(struct pvr_volcanic_cmd_buffer *cmd, uint32_t id)
+/* Whether command buffers of a generation keep the contents in the shadow. */
+static bool is_moved(const struct pvr_image *image, uint32_t gen)
 {
+   const uint32_t since =
+      __atomic_load_n(&image->fbcdc.home_since, __ATOMIC_ACQUIRE);
+
+   return since && gen >= since &&
+          gen < __atomic_load_n(&image->fbcdc.home_until, __ATOMIC_ACQUIRE);
+}
+
+/* To rule out most images that never moved without looking them up. */
+static uint64_t moved_id_bit(uint32_t id)
+{
+   return BITFIELD64_BIT(id % 64U);
+}
+
+/* The generation of the table is written last. Command buffers that have it see
+ * the image moved, and those that already exist don't.
+ */
+static void move_image(struct pvr_volcanic_fbcdc_table *table,
+                       struct pvr_image *image)
+{
+   simple_mtx_assert_locked(&table->storage_mtx);
+   assert(!image->fbcdc.home_since && image->fbcdc.storage_shadow);
+
+   const uint32_t gen = table->storage_home_gen + 1U;
+   table->storage_moved_ids |= moved_id_bit(image->fbcdc.storage_id);
+   __atomic_store_n(&image->fbcdc.home_until, UINT32_MAX, __ATOMIC_RELAXED);
+   __atomic_store_n(&image->fbcdc.home_since, gen, __ATOMIC_RELEASE);
+   __atomic_store_n(&table->storage_home_gen, gen, __ATOMIC_RELEASE);
+}
+
+/* Go back to the compressed image, and stay there. */
+static void move_image_back(struct pvr_volcanic_fbcdc_table *table,
+                            struct pvr_image *image)
+{
+   simple_mtx_assert_locked(&table->storage_mtx);
+
+   if (!pvr_volcanic_fbcdc_storage_has_moved(image) ||
+       image->fbcdc.storage_aliased)
+      return;
+
+   const uint32_t gen = table->storage_home_gen + 1U;
+   __atomic_store_n(&image->fbcdc.home_until, gen, __ATOMIC_RELEASE);
+   __atomic_store_n(&table->storage_home_gen, gen, __ATOMIC_RELEASE);
+}
+
+/* Each copy costs at least as much time as compression can save in one render, so
+ * only images that are rendered to more often than they are copied are worth it.
+ */
+static void count_copy(struct pvr_volcanic_fbcdc_table *table,
+                       struct pvr_image *image)
+{
+   if (!image->fbcdc.storage_used || image->fbcdc.home_since ||
+       ++image->fbcdc.storage_copies < PVR_VOLCANIC_FBCDC_MOVE_COPIES)
+      return;
+
+   if (image->fbcdc.storage_renders <= image->fbcdc.storage_copies &&
+       !image->fbcdc.storage_aliased && !table->has_storage_uab_layout &&
+       !table->storage_unknown_images &&
+       !(image->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
+      move_image(table, image);
+   image->fbcdc.storage_copies = 0U;
+   image->fbcdc.storage_renders = 0U;
+}
+
+static struct pvr_volcanic_fbcdc_shadow_state *
+get_state(struct pvr_volcanic_cmd_buffer *cmd, const struct pvr_image *image)
+{
+   const uint32_t id = image->fbcdc.storage_id;
    struct pvr_volcanic_fbcdc_shadow_state *state = find_state(cmd, id);
    if (state)
       return state;
@@ -116,7 +206,13 @@ get_state(struct pvr_volcanic_cmd_buffer *cmd, uint32_t id)
       cmd->status = vk_error(cmd->device, VK_ERROR_OUT_OF_HOST_MEMORY);
       return NULL;
    }
-   *state = (struct pvr_volcanic_fbcdc_shadow_state){ .id = id };
+   const bool moved = is_moved(image, cmd->fbcdc_home_gen);
+   *state = (struct pvr_volcanic_fbcdc_shadow_state){
+      .id = id,
+      .valid = moved,
+      .dirty = moved,
+      .moved = moved,
+   };
    return state;
 }
 
@@ -124,8 +220,11 @@ static void set_dirty(struct pvr_volcanic_cmd_buffer *cmd,
                       struct pvr_volcanic_fbcdc_shadow_state *state,
                       bool dirty)
 {
-   cmd->dirty_fbcdc_shadows += dirty;
-   cmd->dirty_fbcdc_shadows -= state->dirty;
+   /* Only those that have to be flushed at the end. */
+   if (!state->moved) {
+      cmd->dirty_fbcdc_shadows += dirty;
+      cmd->dirty_fbcdc_shadows -= state->dirty;
+   }
    state->dirty = dirty;
 }
 
@@ -262,13 +361,29 @@ static void flush_state(struct pvr_volcanic_cmd_buffer *cmd,
                         struct shadow_sync *sync,
                         struct pvr_volcanic_fbcdc_shadow_state *state)
 {
-   if (!state->dirty)
+   if (!state->dirty || state->moved)
       return;
 
    struct pvr_image *image =
       pvr_volcanic_fbcdc_storage_image_locked(cmd->device, state->id);
-   if (image)
+   if (image) {
       copy_image(cmd, sync, image, false);
+      count_copy(cmd->device->volcanic.fbcdc_table, image);
+   }
+   set_dirty(cmd, state, false);
+}
+
+/* Update the compressed image for a descriptor from before the image moved. */
+static void sync_moved(struct pvr_volcanic_cmd_buffer *cmd,
+                       struct shadow_sync *sync,
+                       struct pvr_image *image)
+{
+   struct pvr_volcanic_fbcdc_shadow_state *state = get_state(cmd, image);
+   if (!state || !state->dirty)
+      return;
+
+   assert(state->moved);
+   copy_image(cmd, sync, image, false);
    set_dirty(cmd, state, false);
 }
 
@@ -297,17 +412,13 @@ void pvr_volcanic_fbcdc_storage_flush(struct pvr_volcanic_cmd_buffer *cmd)
    simple_mtx_unlock(&table->storage_mtx);
 }
 
+/* The dependency of whatever uses the images next is on the shader write, not on
+ * these copies. Compute waits after end_sync(), other fragments run after them
+ * anyway, and EndCommandBuffer() makes later geometry wait as well.
+ */
 void pvr_volcanic_fbcdc_storage_end(struct pvr_volcanic_cmd_buffer *cmd)
 {
-   if (!cmd->dirty_fbcdc_shadows)
-      return;
-
    pvr_volcanic_fbcdc_storage_flush(cmd);
-   /* The dependency of whatever uses the image next is on the shader write, not
-    * on this copy.
-    */
-   cmd->wait_lanes_pending = PVR_VOLCANIC_LANE_ALL;
-   cmd->geom_wait_frag_pending = true;
 }
 
 /* Shaders can't use the attachments of the current render through descriptors.
@@ -325,7 +436,10 @@ static bool is_attachment(const struct pvr_volcanic_cmd_buffer *cmd,
       return false;
 
    for (uint32_t i = 0U; i < ARRAY_SIZE(cmd->color_views); i++) {
-      if (color_views[i] && pvr_image_view_get_image(color_views[i]) == image)
+      if (!color_views[i])
+         continue;
+      const struct pvr_image *att = pvr_image_view_get_image(color_views[i]);
+      if (att == image || att->fbcdc.shadow_of == image)
          return true;
    }
    return false;
@@ -337,18 +451,82 @@ static bool sync_storage(struct pvr_volcanic_cmd_buffer *cmd,
                          struct pvr_image *image,
                          bool may_write)
 {
-   struct pvr_volcanic_fbcdc_shadow_state *state =
-      get_state(cmd, image->fbcdc.storage_id);
+   if (is_moved(image, cmd->fbcdc_home_gen)) {
+      struct pvr_volcanic_fbcdc_shadow_state *state =
+         find_state(cmd, image->fbcdc.storage_id);
+      if (state && may_write)
+         set_dirty(cmd, state, true);
+      return true;
+   }
+
+   struct pvr_volcanic_fbcdc_shadow_state *state = get_state(cmd, image);
    if (!state)
       return false;
    if (!state->valid) {
       assert(!state->dirty);
       copy_image(cmd, sync, image, true);
+      count_copy(cmd->device->volcanic.fbcdc_table, image);
       state->valid = true;
    }
    if (may_write)
       set_dirty(cmd, state, true);
    return true;
+}
+
+/* Make what a sampled descriptor refers to up to date. */
+static bool sync_sampled(struct pvr_volcanic_cmd_buffer *cmd,
+                         struct pvr_volcanic_fbcdc_table *table,
+                         struct shadow_sync *sync,
+                         uint32_t ref)
+{
+   const uint32_t id = (ref & ~PVR_VOLCANIC_FBCDC_REF_SHADOW) >> 1;
+
+   if (table->storage_moved_ids & moved_id_bit(id)) {
+      struct pvr_image *image =
+         pvr_volcanic_fbcdc_storage_image_locked(cmd->device, id);
+      if (!image || is_attachment(cmd, sync, image))
+         return true;
+      if (is_moved(image, cmd->fbcdc_home_gen)) {
+         if (!(ref & PVR_VOLCANIC_FBCDC_REF_SHADOW))
+            sync_moved(cmd, sync, image);
+         return cmd->status == VK_SUCCESS;
+      }
+      if (ref & PVR_VOLCANIC_FBCDC_REF_SHADOW)
+         return sync_storage(cmd, sync, image, false);
+   }
+
+   struct pvr_volcanic_fbcdc_shadow_state *state = find_state(cmd, id);
+   if (state)
+      flush_state(cmd, sync, state);
+   return true;
+}
+
+/* Untracked descriptors of images that have ever moved can refer to either of the
+ * two. Since that needs a copy for every draw after a write, move them back. Other
+ * resources in the same memory may own it, unless this command buffer uses the
+ * image.
+ */
+static bool sync_unknown_moved(struct pvr_volcanic_cmd_buffer *cmd,
+                               struct pvr_volcanic_fbcdc_table *table,
+                               struct shadow_sync *sync)
+{
+   list_for_each_entry (struct pvr_image,
+                        image,
+                        &table->storage_image_list,
+                        fbcdc.storage_link) {
+      if (!image->fbcdc.home_since || is_attachment(cmd, sync, image))
+         continue;
+      if (is_moved(image, cmd->fbcdc_home_gen)) {
+         if (!image->fbcdc.storage_aliased ||
+             find_state(cmd, image->fbcdc.storage_id))
+            sync_moved(cmd, sync, image);
+      } else if (p_atomic_read(&table->storage_unknown_shadows) &&
+                 !sync_storage(cmd, sync, image, false)) {
+         return false;
+      }
+      move_image_back(table, image);
+   }
+   return cmd->status == VK_SUCCESS;
 }
 
 struct storage_binding_usage {
@@ -443,14 +621,20 @@ static void sync_sets(struct pvr_volcanic_cmd_buffer *cmd,
                          sets[s]->has_unknown_fbcdc_refs;
    }
    unknown_images |= unknown_storage;
-   unknown_images &= cmd->dirty_fbcdc_shadows != 0U;
+   if (unknown_images && !p_atomic_read(&table->storage_unknown_images))
+      p_atomic_set(&table->storage_unknown_images, true);
+   unknown_images &= cmd->dirty_fbcdc_shadows != 0U ||
+                     p_atomic_read(&table->storage_home_gen) != 0U;
    if (!ref_mask && !unknown_images && !unknown_storage)
       return;
 
    struct shadow_sync sync = { 0 };
    simple_mtx_lock(&table->storage_mtx);
-   if (unknown_images)
+   if (unknown_images) {
       flush_all(cmd, &sync);
+      if (!sync_unknown_moved(cmd, table, &sync))
+         goto out;
+   }
 
    /* Flush first, in case one image is used both ways. */
    for (uint32_t storage = 0U; storage < 2U; storage++) {
@@ -461,10 +645,8 @@ static void sync_sets(struct pvr_volcanic_cmd_buffer *cmd,
                continue;
 
             if (!storage) {
-               struct pvr_volcanic_fbcdc_shadow_state *state =
-                  find_state(cmd, ref >> 1);
-               if (state)
-                  flush_state(cmd, &sync, state);
+               if (!sync_sampled(cmd, table, &sync, ref))
+                  goto out;
                continue;
             }
 
@@ -570,18 +752,33 @@ void pvr_volcanic_fbcdc_storage_draw(struct pvr_volcanic_cmd_buffer *cmd)
    sync_sets(cmd, table, cmd->draw.gfx_desc_sets, used_mask, &usage);
 }
 
-void pvr_volcanic_fbcdc_storage_access(struct pvr_volcanic_cmd_buffer *cmd,
-                                       const struct pvr_image *image,
-                                       bool write)
+struct pvr_image *
+pvr_volcanic_fbcdc_storage_access(struct pvr_volcanic_cmd_buffer *cmd,
+                                  struct pvr_image *image,
+                                  bool write)
 {
    struct pvr_volcanic_fbcdc_table *table = storage_table(cmd);
-   if (!table || !image || !image->fbcdc.storage_id)
-      return;
+   if (!table || !image)
+      return image;
+
+   struct pvr_image *shadow = image;
+   if (image->fbcdc.shadow_of)
+      image = image->fbcdc.shadow_of;
+   else if (!image->fbcdc.storage_id)
+      return image;
 
    struct pvr_volcanic_fbcdc_shadow_state *state =
       find_state(cmd, image->fbcdc.storage_id);
+   if (is_moved(image, cmd->fbcdc_home_gen)) {
+      if (state && write)
+         set_dirty(cmd, state, true);
+      return image->fbcdc.storage_shadow;
+   }
+
+   /* Only what has moved is replaced, for the whole command buffer. */
+   assert(shadow == image);
    if (!state)
-      return;
+      return image;
 
    if (state->dirty) {
       struct shadow_sync sync = { 0 };
@@ -592,6 +789,118 @@ void pvr_volcanic_fbcdc_storage_access(struct pvr_volcanic_cmd_buffer *cmd,
    }
    if (write)
       state->valid = false;
+   return image;
+}
+
+/* Something overwrites the whole image without reading it. */
+static void discard_shadow(struct pvr_volcanic_cmd_buffer *cmd,
+                           const struct pvr_image *image)
+{
+   if (!image || !image->fbcdc.storage_id)
+      return;
+
+   struct pvr_volcanic_fbcdc_shadow_state *state =
+      find_state(cmd, image->fbcdc.storage_id);
+   if (state)
+      set_dirty(cmd, state, false);
+}
+
+/* Create a view of the shadow that is like a view of the image. The storage state
+ * of the latter only lacks the address. Views of the shadow live as long as the
+ * image, because command buffers use them.
+ */
+static const struct pvr_image_view *
+get_shadow_view(struct pvr_volcanic_cmd_buffer *cmd,
+                struct pvr_image *image,
+                const struct pvr_image_view *view)
+{
+   struct pvr_device *device = cmd->device;
+   struct pvr_image *shadow = image->fbcdc.storage_shadow;
+
+   simple_mtx_assert_locked(&device->volcanic.fbcdc_table->storage_mtx);
+
+   list_for_each_entry (struct pvr_volcanic_fbcdc_shadow_view,
+                        entry,
+                        &image->fbcdc.storage_views,
+                        link) {
+      const struct vk_image_view *vk = &entry->view.vk;
+      if (vk->view_type == view->vk.view_type &&
+          vk->format == view->vk.format &&
+          vk->view_format == view->vk.view_format &&
+          vk->aspects == view->vk.aspects &&
+          !memcmp(&vk->swizzle, &view->vk.swizzle, sizeof(vk->swizzle)))
+         return &entry->view;
+   }
+
+   struct pvr_volcanic_fbcdc_shadow_view *entry =
+      vk_alloc(&device->vk.alloc, sizeof(*entry), 8U,
+               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!entry) {
+      cmd->status = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return view;
+   }
+
+   entry->view = *view;
+   vk_object_base_init(&device->vk, &entry->view.vk.base,
+                       VK_OBJECT_TYPE_IMAGE_VIEW);
+   entry->view.vk.image = &shadow->vk;
+   struct pvr_image_descriptor state =
+      view->image_state[PVR_TEXTURE_STATE_STORAGE];
+   state.words[1] |= shadow->dev_addr.addr;
+   for (uint32_t i = 0U; i < ARRAY_SIZE(entry->view.image_state); i++)
+      entry->view.image_state[i] = state;
+   list_addtail(&entry->link, &image->fbcdc.storage_views);
+   return &entry->view;
+}
+
+/* For an image that is about to be destroyed. */
+void pvr_volcanic_fbcdc_storage_free_views(struct pvr_device *device,
+                                           struct pvr_image *image)
+{
+   list_for_each_entry_safe (struct pvr_volcanic_fbcdc_shadow_view,
+                             entry,
+                             &image->fbcdc.storage_views,
+                             link) {
+      list_del(&entry->link);
+      vk_object_base_finish(&entry->view.vk.base);
+      vk_free(&device->vk.alloc, entry);
+   }
+}
+
+const struct pvr_image_view *
+pvr_volcanic_fbcdc_storage_attachment(struct pvr_volcanic_cmd_buffer *cmd,
+                                      const struct pvr_image_view *view)
+{
+   struct pvr_volcanic_fbcdc_table *table = storage_table(cmd);
+   if (!table || !view)
+      return view;
+
+   struct pvr_image *image = container_of(view->vk.image, struct pvr_image, vk);
+   if (!image->fbcdc.storage_id)
+      return view;
+
+   simple_mtx_lock(&table->storage_mtx);
+   if (is_moved(image, cmd->fbcdc_home_gen))
+      view = get_shadow_view(cmd, image, view);
+   else if (image->fbcdc.storage_used)
+      image->fbcdc.storage_renders++;
+   simple_mtx_unlock(&table->storage_mtx);
+   return view;
+}
+
+/* Whether a render leaves nothing of what was in a color attachment before. */
+static bool is_overwritten(const struct pvr_image_view *view,
+                           VkRect2D area,
+                           VkAttachmentLoadOp load_op,
+                           VkAttachmentStoreOp store_op)
+{
+   return (load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+           load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE) &&
+          (store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+           store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE) &&
+          area.offset.x <= 0 && area.offset.y <= 0 &&
+          (int64_t)area.offset.x + area.extent.width >= view->vk.extent.width &&
+          (int64_t)area.offset.y + area.extent.height >= view->vk.extent.height;
 }
 
 void pvr_volcanic_fbcdc_storage_begin_rendering(
@@ -601,44 +910,87 @@ void pvr_volcanic_fbcdc_storage_begin_rendering(
    if (!storage_table(cmd))
       return;
 
+   const uint32_t count = info->pColorAttachments ? info->colorAttachmentCount : 0U;
+   for (uint32_t i = 0U;
+        i < count && !(info->flags & VK_RENDERING_RESUMING_BIT);
+        i++) {
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
+      const struct pvr_image_view *view =
+         pvr_image_view_from_handle(att->imageView);
+      if (view &&
+          is_overwritten(view, info->renderArea, att->loadOp, att->storeOp)) {
+         discard_shadow(cmd, pvr_image_view_get_image(view));
+      }
+   }
+
    /* Whatever the render samples would otherwise have to interrupt it. */
    pvr_volcanic_fbcdc_storage_flush(cmd);
 
-   if (!info->pColorAttachments)
-      return;
-   for (uint32_t i = 0U; i < info->colorAttachmentCount; i++) {
+   for (uint32_t i = 0U; i < count; i++) {
       const struct pvr_image_view *view =
          pvr_image_view_from_handle(info->pColorAttachments[i].imageView);
       if (view) {
-         pvr_volcanic_fbcdc_storage_access(cmd,
-                                           pvr_image_view_get_image(view),
-                                           true);
+         pvr_volcanic_fbcdc_storage_access(
+            cmd, container_of(view->vk.image, struct pvr_image, vk), true);
       }
+   }
+}
+
+/* With the attachments known, and before begin_subpass() accesses them. */
+void pvr_volcanic_fbcdc_storage_begin_render_pass(
+   struct pvr_volcanic_cmd_buffer *cmd)
+{
+   if (!storage_table(cmd))
+      return;
+
+   /* Attachments that later subpasses use first are loaded then. */
+   const struct pvr_volcanic_render_pass *pass = cmd->render_pass;
+   const struct pvr_volcanic_subpass *sp = &pass->subpasses[0];
+   for (uint32_t i = 0U; i < sp->color_attachment_count; i++) {
+      const uint32_t index = sp->color_attachments[i];
+      if (index == VK_ATTACHMENT_UNUSED || !cmd->attachments[index].view)
+         continue;
+      const struct pvr_image_view *view = cmd->attachments[index].view;
+      if (is_overwritten(view, cmd->render_area, pass->attachments[index].load_op,
+                         pass->attachments[index].store_op))
+         discard_shadow(cmd, pvr_image_view_get_image(view));
+   }
+
+   pvr_volcanic_fbcdc_storage_flush(cmd);
+
+   for (uint32_t i = 0U; i < pass->attachment_count; i++) {
+      cmd->attachments[i].view =
+         pvr_volcanic_fbcdc_storage_attachment(cmd, cmd->attachments[i].view);
    }
 }
 
 /* A barrier can be where other resources in the same memory take over. Images
  * whose shadow is dirty have to be written before that, not at the end of the
- * command buffer.
+ * command buffer. Those that have moved must not be written anymore.
  */
-static void flush_overlap(struct pvr_volcanic_cmd_buffer *cmd,
-                          struct shadow_sync *sync,
-                          const struct pvr_winsys_vma *vma,
-                          uint64_t size)
+static void handle_overlap(struct pvr_volcanic_cmd_buffer *cmd,
+                           struct pvr_volcanic_fbcdc_table *table,
+                           struct shadow_sync *sync,
+                           const struct pvr_winsys_vma *vma,
+                           uint64_t size)
 {
-   if (!vma || !vma->bo || !cmd->dirty_fbcdc_shadows)
+   if (!vma || !vma->bo)
       return;
 
-   util_dynarray_foreach (&cmd->fbcdc_shadows,
-                          struct pvr_volcanic_fbcdc_shadow_state,
-                          state) {
-      if (!state->dirty)
+   list_for_each_entry (struct pvr_image,
+                        image,
+                        &table->storage_image_list,
+                        fbcdc.storage_link) {
+      if (!image->fbcdc.storage_shadow || image->vma == vma ||
+          image->vma->bo != vma->bo ||
+          image->vma->bo_offset >= vma->bo_offset + size ||
+          vma->bo_offset >= image->vma->bo_offset + image->total_size)
          continue;
-      const struct pvr_image *image =
-         pvr_volcanic_fbcdc_storage_image_locked(cmd->device, state->id);
-      if (image && image->vma != vma && image->vma->bo == vma->bo &&
-          image->vma->bo_offset < vma->bo_offset + size &&
-          vma->bo_offset < image->vma->bo_offset + image->total_size)
+
+      image->fbcdc.storage_aliased = true;
+      struct pvr_volcanic_fbcdc_shadow_state *state =
+         find_state(cmd, image->fbcdc.storage_id);
+      if (state)
          flush_state(cmd, sync, state);
    }
 }
@@ -649,7 +1001,9 @@ void pvr_volcanic_fbcdc_storage_barrier(struct pvr_volcanic_cmd_buffer *cmd,
    struct pvr_volcanic_fbcdc_table *table = storage_table(cmd);
    if (!table || !info ||
        (!info->imageMemoryBarrierCount &&
-        (!info->bufferMemoryBarrierCount || !cmd->dirty_fbcdc_shadows)))
+        (!info->bufferMemoryBarrierCount ||
+         (!cmd->dirty_fbcdc_shadows &&
+          !p_atomic_read(&table->storage_home_gen)))))
       return;
 
    struct shadow_sync sync = { 0 };
@@ -663,20 +1017,19 @@ void pvr_volcanic_fbcdc_storage_barrier(struct pvr_volcanic_cmd_buffer *cmd,
 
       if (image->fbcdc.storage_id) {
          /* Without contents to preserve, any shadow will do. */
-         struct pvr_volcanic_fbcdc_shadow_state *state =
-            get_state(cmd, image->fbcdc.storage_id);
+         struct pvr_volcanic_fbcdc_shadow_state *state = get_state(cmd, image);
          if (!state)
             break;
          set_dirty(cmd, state, false);
          state->valid = true;
       }
-      flush_overlap(cmd, &sync, image->vma, image->total_size);
+      handle_overlap(cmd, table, &sync, image->vma, image->total_size);
    }
    for (uint32_t i = 0U; i < info->bufferMemoryBarrierCount; i++) {
       const struct pvr_buffer *buffer =
          pvr_buffer_from_handle(info->pBufferMemoryBarriers[i].buffer);
       if (buffer)
-         flush_overlap(cmd, &sync, buffer->vma, buffer->vk.size);
+         handle_overlap(cmd, table, &sync, buffer->vma, buffer->vk.size);
    }
    end_sync(cmd, &sync);
    simple_mtx_unlock(&table->storage_mtx);
@@ -698,4 +1051,205 @@ void pvr_volcanic_fbcdc_storage_submit(struct pvr_volcanic_cmd_buffer *cmd)
       }
    }
    simple_mtx_unlock(&table->storage_mtx);
+}
+
+static struct pvr_volcanic_cmd_buffer *
+to_cmd_buffer(struct vk_command_buffer *vk)
+{
+   return container_of(vk, struct pvr_volcanic_cmd_buffer, vk);
+}
+
+/* Without a lock, this only tells whether to take storage_submit_mtx. */
+bool pvr_volcanic_fbcdc_storage_needs_moves(
+   const struct pvr_device *device,
+   const struct vk_queue_submit *submit)
+{
+   const struct pvr_volcanic_fbcdc_table *table = device->volcanic.fbcdc_table;
+   if (!table || !p_atomic_read(&table->storage_home_gen))
+      return false;
+
+   const uint32_t gen = p_atomic_read(&table->storage_submitted_gen);
+   for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
+      if (to_cmd_buffer(submit->command_buffers[i])->fbcdc_home_gen != gen)
+         return true;
+   }
+   return false;
+}
+
+static bool any_moves(struct pvr_volcanic_fbcdc_table *table,
+                      uint32_t from,
+                      uint32_t to)
+{
+   if (from == to)
+      return false;
+
+   list_for_each_entry (struct pvr_image,
+                        image,
+                        &table->storage_image_list,
+                        fbcdc.storage_link) {
+      if (is_moved(image, from) != is_moved(image, to))
+         return true;
+   }
+   return false;
+}
+
+static VkResult record_moves(struct pvr_volcanic_cmd_buffer *cmd,
+                             struct pvr_volcanic_fbcdc_table *table,
+                             uint32_t from,
+                             uint32_t to)
+{
+   VkCommandBuffer handle = pvr_volcanic_cmd_buffer_to_handle(cmd);
+   VkResult result = PVR_PER_ARCH(BeginCommandBuffer)(
+      handle,
+      &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+      });
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct shadow_sync sync = { 0 };
+   list_for_each_entry (struct pvr_image,
+                        image,
+                        &table->storage_image_list,
+                        fbcdc.storage_link) {
+      const bool to_shadow = is_moved(image, to);
+      if (is_moved(image, from) == to_shadow ||
+          (!to_shadow && image->fbcdc.storage_aliased))
+         continue;
+      copy_image(cmd, &sync, image, to_shadow);
+      if (!to_shadow &&
+          ++image->fbcdc.storage_exports >= PVR_VOLCANIC_FBCDC_MAX_EXPORTS)
+         move_image_back(table, image);
+   }
+   end_sync(cmd, &sync);
+
+   result = PVR_PER_ARCH(EndCommandBuffer)(handle);
+   /* The application doesn't know about these copies. */
+   cmd->wait_lanes_pending = PVR_VOLCANIC_LANE_ALL;
+   cmd->geom_wait_frag_pending = true;
+   return result;
+}
+
+/* Before each command buffer that expects the contents of images elsewhere than
+ * where the one before leaves them, insert one that copies them. What they use
+ * is kept alive by the submission, so they can be freed right after it.
+ */
+VkResult pvr_volcanic_fbcdc_storage_begin_moves(
+   struct pvr_queue *queue,
+   struct vk_queue_submit *submit,
+   struct pvr_volcanic_fbcdc_moves *moves)
+{
+   struct pvr_device *device = queue->device;
+   struct pvr_volcanic_fbcdc_table *table = device->volcanic.fbcdc_table;
+   const VkDevice device_h = pvr_device_to_handle(device);
+   const uint32_t app_count = submit->command_buffer_count;
+   VkCommandBuffer *handles = NULL;
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_assert_locked(&table->storage_submit_mtx);
+   assert(!moves->active && app_count > 0U);
+
+   simple_mtx_lock(&table->storage_mtx);
+   uint32_t gen = table->storage_submitted_gen;
+   uint32_t count = 0U;
+   for (uint32_t i = 0U; i < app_count; i++) {
+      const uint32_t next = to_cmd_buffer(submit->command_buffers[i])->fbcdc_home_gen;
+      count += any_moves(table, gen, next);
+      gen = next;
+   }
+   simple_mtx_unlock(&table->storage_mtx);
+
+   *moves = (struct pvr_volcanic_fbcdc_moves){ .active = true, .gen = gen };
+   if (count == 0U)
+      return VK_SUCCESS;
+
+   moves->command_buffers = vk_alloc(&device->vk.alloc,
+                                     (app_count + count) *
+                                        sizeof(*moves->command_buffers),
+                                     8U,
+                                     VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   handles = vk_alloc(&device->vk.alloc, count * sizeof(*handles), 8U,
+                      VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!moves->command_buffers || !handles) {
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto out;
+   }
+
+   result = vk_common_CreateCommandPool(
+      device_h,
+      &(VkCommandPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+         .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+         .queueFamilyIndex = queue->vk.queue_family_index,
+      },
+      NULL, &moves->pool);
+   if (result != VK_SUCCESS)
+      goto out;
+   result = PVR_PER_ARCH(AllocateCommandBuffers)(
+      device_h,
+      &(VkCommandBufferAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = moves->pool,
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = count,
+      },
+      handles);
+   if (result != VK_SUCCESS)
+      goto out;
+
+   uint32_t inserted = 0U;
+   simple_mtx_lock(&table->storage_mtx);
+   gen = table->storage_submitted_gen;
+   for (uint32_t i = 0U; i < app_count && result == VK_SUCCESS; i++) {
+      const uint32_t next = to_cmd_buffer(submit->command_buffers[i])->fbcdc_home_gen;
+      /* Destroying unused images on another thread can only make this fewer. */
+      if (inserted < count && any_moves(table, gen, next)) {
+         struct pvr_volcanic_cmd_buffer *cmd =
+            pvr_volcanic_cmd_buffer_from_handle(handles[inserted]);
+         result = record_moves(cmd, table, gen, next);
+         moves->command_buffers[i + inserted++] = &cmd->vk;
+      }
+      moves->command_buffers[i + inserted] = submit->command_buffers[i];
+      gen = next;
+   }
+   simple_mtx_unlock(&table->storage_mtx);
+   if (result != VK_SUCCESS)
+      goto out;
+
+   moves->app_command_buffers = submit->command_buffers;
+   moves->app_command_buffer_count = app_count;
+   submit->command_buffers = moves->command_buffers;
+   submit->command_buffer_count = app_count + inserted;
+
+out:
+   vk_free(&device->vk.alloc, handles);
+   return result;
+}
+
+void pvr_volcanic_fbcdc_storage_end_moves(
+   struct pvr_queue *queue,
+   struct vk_queue_submit *submit,
+   struct pvr_volcanic_fbcdc_moves *moves,
+   bool submitted)
+{
+   struct pvr_device *device = queue->device;
+   struct pvr_volcanic_fbcdc_table *table = device->volcanic.fbcdc_table;
+
+   if (!moves->active)
+      return;
+
+   simple_mtx_assert_locked(&table->storage_submit_mtx);
+   if (moves->app_command_buffers) {
+      submit->command_buffers = moves->app_command_buffers;
+      submit->command_buffer_count = moves->app_command_buffer_count;
+   }
+   if (moves->pool != VK_NULL_HANDLE) {
+      vk_common_DestroyCommandPool(pvr_device_to_handle(device), moves->pool,
+                                   NULL);
+   }
+   vk_free(&device->vk.alloc, moves->command_buffers);
+   if (submitted)
+      p_atomic_set(&table->storage_submitted_gen, moves->gen);
+   moves->active = false;
 }

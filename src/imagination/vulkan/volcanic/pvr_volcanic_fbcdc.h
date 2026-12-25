@@ -67,6 +67,20 @@ struct pvr_volcanic_fbcdc_table {
     * refers to any of the images above, and no more images are added.
     */
    bool has_storage_uab_layout;
+   /* Incremented whenever an image moves, see home_since below. */
+   uint32_t storage_home_gen;
+   /* A bit for storage_id % 64 of each image that has ever moved. */
+   uint64_t storage_moved_ids;
+   /* The fbcdc_home_gen of the last command buffer that was submitted, which
+    * tells where the contents of all images are. Written with storage_submit_mtx
+    * held.
+    */
+   uint32_t storage_submitted_gen;
+   /* Whether shaders may have used images that aren't tracked, and whether such
+    * descriptors may refer to a shadow.
+    */
+   bool storage_unknown_images;
+   bool storage_unknown_shadows;
 
    /* Only one queue at a time can use the images while copies to or from shadows
     * are in flight, since the application doesn't know about them. Submissions
@@ -109,6 +123,25 @@ struct pvr_volcanic_fbcdc_image {
    bool storage_used;
    struct pvr_image *storage_shadow;
    struct pvr_bo *storage_shadow_bo;
+   /* Views of the shadow, to render to it. Protected by storage_mtx. */
+   struct list_head storage_views;
+   /* In a shadow, the image that it belongs to. */
+   struct pvr_image *shadow_of;
+   /* Recorded copies, and renders to the compressed image. Protected by
+    * storage_mtx.
+    */
+   uint32_t storage_copies;
+   uint32_t storage_renders;
+   uint32_t storage_exports;
+   /* Command buffers with home_since <= fbcdc_home_gen < home_until keep the
+    * contents in the shadow, and others in the compressed image. home_since is 0
+    * until the image moves. Each is only set once, to a generation that no
+    * command buffer has yet.
+    */
+   uint32_t home_since;
+   uint32_t home_until;
+   /* Other resources have used the same memory. */
+   bool storage_aliased;
    uint8_t tile_shape; /* VOLCANIC_FBCDC_TILE_SHAPE_*: 1=8x8, 2=16x4, 3=32x2 */
    uint8_t pixfmt;
    uint8_t swizzle;

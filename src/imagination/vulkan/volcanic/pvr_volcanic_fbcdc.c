@@ -21,6 +21,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_volcanic_draw_attr.h"
+#include "pvr_volcanic_fbcdc_storage.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/bitset.h"
@@ -775,10 +776,12 @@ pvr_volcanic_fbcdc_register_storage_image(struct pvr_device *device,
    }
    if (!table->storage_images)
       table->storage_images = _mesa_hash_table_u64_create(NULL);
-   /* Descriptor sets keep the ID in 31 bits, and 0 means none. */
-   if (!table->storage_images || table->storage_next_id >= INT32_MAX) {
+   /* Descriptor sets have 30 bits for the ID, and 0 means none. */
+   if (!table->storage_images ||
+       table->storage_next_id >= BITFIELD_MASK(30)) {
       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    } else {
+      list_inithead(&image->fbcdc.storage_views);
       image->fbcdc.storage_id = ++table->storage_next_id;
       _mesa_hash_table_u64_insert(table->storage_images,
                                   image->fbcdc.storage_id,
@@ -827,6 +830,7 @@ pvr_volcanic_fbcdc_ensure_storage_shadow_locked(struct pvr_device *device,
    *shadow = *image;
    vk_object_base_init(&device->vk, &shadow->vk.base, VK_OBJECT_TYPE_IMAGE);
    memset(&shadow->fbcdc, 0, sizeof(shadow->fbcdc));
+   shadow->fbcdc.shadow_of = image;
    shadow->memlayout = PVR_MEMLAYOUT_TWIDDLED;
    shadow->planes[0].offset = 0U;
    shadow->total_size = image->planes[0].size;
@@ -834,7 +838,7 @@ pvr_volcanic_fbcdc_ensure_storage_shadow_locked(struct pvr_device *device,
    shadow->dev_addr = bo->vma->dev_addr;
 
    image->fbcdc.storage_shadow_bo = bo;
-   image->fbcdc.storage_shadow = shadow;
+   __atomic_store_n(&image->fbcdc.storage_shadow, shadow, __ATOMIC_RELEASE);
    if (unlikely(device->volcanic.draw_attr))
       pvr_volcanic_draw_attr_record_fbcdc_shadow(device->volcanic.draw_attr,
                                                  PVR_DA_FBCDC_SHADOW_ALLOC);
@@ -873,6 +877,7 @@ static void pvr_volcanic_fbcdc_free_storage(struct pvr_device *device,
    if (!shadow)
       return;
 
+   pvr_volcanic_fbcdc_storage_free_views(device, image);
    vk_object_base_finish(&shadow->vk.base);
    vk_free(&device->vk.alloc, shadow);
    if (p_atomic_read(&device->volcanic_unquiesced_loss) ||

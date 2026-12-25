@@ -201,8 +201,8 @@ void PVR_PER_ARCH(CmdClearColorImage)(VkCommandBuffer commandBuffer,
    (void)imageLayout;
    if (!image || !pClearColor || rangeCount == 0U)
       return;
-   pvr_volcanic_fbcdc_storage_access(cmd_buffer, pvr_image_from_handle(image),
-                                     true);
+   image = pvr_image_to_handle(pvr_volcanic_fbcdc_storage_access(
+      cmd_buffer, pvr_image_from_handle(image), true));
    const bool try_gpu =
       !cmd_buffer->in_render_pass &&
       pvr_volcanic_gpu_transfer_enabled(cmd_buffer->device);
@@ -311,18 +311,18 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    if (!pBlitImageInfo || pBlitImageInfo->regionCount == 0U)
       return;
-   pvr_volcanic_fbcdc_storage_access(
-      cmd_buffer, pvr_image_from_handle(pBlitImageInfo->srcImage), false);
-   pvr_volcanic_fbcdc_storage_access(
-      cmd_buffer, pvr_image_from_handle(pBlitImageInfo->dstImage), true);
+   const VkImage src = pvr_image_to_handle(pvr_volcanic_fbcdc_storage_access(
+      cmd_buffer, pvr_image_from_handle(pBlitImageInfo->srcImage), false));
+   const VkImage dst = pvr_image_to_handle(pvr_volcanic_fbcdc_storage_access(
+      cmd_buffer, pvr_image_from_handle(pBlitImageInfo->dstImage), true));
    const bool try_gpu =
       !cmd_buffer->in_render_pass &&
       pvr_volcanic_gpu_transfer_enabled(cmd_buffer->device);
    for (uint32_t i = 0U; i < pBlitImageInfo->regionCount; i++) {
       if (try_gpu &&
           pvr_volcanic_try_gpu_blit_2d(cmd_buffer,
-                                       pBlitImageInfo->srcImage,
-                                       pBlitImageInfo->dstImage,
+                                       src,
+                                       dst,
                                        &pBlitImageInfo->pRegions[i],
                                        pBlitImageInfo->filter,
                                        VK_FORMAT_UNDEFINED, VK_RESOLVE_MODE_NONE))
@@ -332,12 +332,11 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
       if (!op)
          return;
       op->kind = PVR_VOLCANIC_TRANSFER_OP_BLIT_IMAGE;
-      op->src_image = pBlitImageInfo->srcImage;
-      op->dst_image = pBlitImageInfo->dstImage;
+      op->src_image = src;
+      op->dst_image = dst;
       op->blit_region = pBlitImageInfo->pRegions[i];
       op->blit_filter = pBlitImageInfo->filter;
-      transfer_mark_dst_image_external(cmd_buffer->current_sub_cmd,
-                                       pBlitImageInfo->dstImage);
+      transfer_mark_dst_image_external(cmd_buffer->current_sub_cmd, dst);
    }
 }
 
@@ -346,8 +345,10 @@ void pvr_volcanic_resolve_image(struct pvr_volcanic_cmd_buffer *cmd,
                                  const VkImageResolve2 *r,
                                  VkResolveModeFlagBits mode)
 {
-   pvr_volcanic_fbcdc_storage_access(cmd, pvr_image_from_handle(src), false);
-   pvr_volcanic_fbcdc_storage_access(cmd, pvr_image_from_handle(dst), true);
+   src = pvr_image_to_handle(
+      pvr_volcanic_fbcdc_storage_access(cmd, pvr_image_from_handle(src), false));
+   dst = pvr_image_to_handle(
+      pvr_volcanic_fbcdc_storage_access(cmd, pvr_image_from_handle(dst), true));
 
    const VkImageBlit2 blit = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,

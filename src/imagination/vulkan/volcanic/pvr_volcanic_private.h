@@ -1912,6 +1912,8 @@ struct pvr_volcanic_cmd_buffer {
    uint32_t dirty_fbcdc_shadows;
    bool syncing_fbcdc_shadows;
    bool has_fbcdc_shadow_copies;
+   /* Which images have moved to their shadow for this command buffer. */
+   uint32_t fbcdc_home_gen;
 
    struct pvr_queue *expand_queue;
    bool expand_accepted;

@@ -33359,23 +33359,25 @@ static void check_fbcdc_storage_shadow(void)
       .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,                            \
       .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,                             \
    }, 0U, NULL, 0U, NULL)
-#define RENDER()                                                              \
+#define RENDER_AREA(load, store, x, width, fl)                                \
    do {                                                                       \
       p_vkCmdBeginRendering(cb, &(VkRenderingInfo){                           \
          .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,                           \
-         .renderArea = { .extent = { 64U, 64U } },                            \
+         .flags = fl,                                                         \
+         .renderArea = { { x, 0 }, { width, 64U } },                          \
          .layerCount = 1U,                                                    \
          .colorAttachmentCount = 1U,                                          \
          .pColorAttachments = &(VkRenderingAttachmentInfo){                   \
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,             \
             .imageView = views[0],                                            \
             .imageLayout = VK_IMAGE_LAYOUT_GENERAL,                           \
-            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,                            \
-            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,                          \
+            .loadOp = VK_ATTACHMENT_LOAD_OP_##load,                           \
+            .storeOp = VK_ATTACHMENT_STORE_OP_##store,                        \
          },                                                                   \
       });                                                                     \
       p_vkCmdEndRendering(cb);                                                \
    } while (0)
+#define RENDER() RENDER_AREA(LOAD, STORE, 0, 64U, 0U)
 #define EXPECT(copies, is_valid, is_dirty)                                    \
    do {                                                                       \
       const struct pvr_volcanic_fbcdc_shadow_state st =                       \
@@ -33419,7 +33421,8 @@ static void check_fbcdc_storage_shadow(void)
       const struct pvr_volcanic_cmd_buffer *cmd =
          pvr_volcanic_cmd_buffer_from_handle(cb);
       assert(cmd->dirty_fbcdc_shadows == 0U);
-      assert(cmd->wait_lanes_pending == PVR_VOLCANIC_LANE_ALL);
+      /* Fragments run after that copy anyway. */
+      assert(cmd->wait_lanes_pending == PVR_VOLCANIC_LANE_COMPUTE);
       assert(cmd->geom_wait_frag_pending);
       /* Each copy waits for everything before it. */
       list_for_each_entry (struct pvr_volcanic_sub_cmd, sub, &cmd->sub_cmds, link) {
@@ -33433,6 +33436,30 @@ static void check_fbcdc_storage_shadow(void)
       .pCommandBuffers = &cb,
    }, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   /* A render that overwrites the image doesn't need what shaders wrote. */
+#define OVERWRITE(copies, ...)                                                \
+   do {                                                                       \
+      BEGIN();                                                                \
+      DISPATCH(sets[0]);                                                      \
+      EXPECT(1U, true, true);                                                 \
+      RENDER_AREA(__VA_ARGS__);                                               \
+      EXPECT(copies, false, false);                                           \
+      END();                                                                  \
+      EXPECT(copies, false, false);                                           \
+   } while (0)
+   OVERWRITE(1U, CLEAR, STORE, 0, 64U, 0U);
+   OVERWRITE(1U, DONT_CARE, STORE, 0, 64U, 0U);
+   OVERWRITE(1U, CLEAR, DONT_CARE, 0, 64U, 0U);
+   OVERWRITE(1U, CLEAR, STORE, 0, 64U, VK_RENDERING_SUSPENDING_BIT);
+   /* These keep some or all of it. */
+   OVERWRITE(2U, LOAD, STORE, 0, 64U, 0U);
+   OVERWRITE(2U, CLEAR, STORE, 0, 63U, 0U);
+   OVERWRITE(2U, CLEAR, STORE, 1, 63U, 0U);
+   OVERWRITE(2U, DONT_CARE, STORE, 0, 32U, 0U);
+   OVERWRITE(2U, CLEAR, NONE, 0, 64U, 0U);
+   OVERWRITE(2U, CLEAR, STORE, 0, 64U, VK_RENDERING_RESUMING_BIT);
+#undef OVERWRITE
 
    /* Nothing to preserve: no copy to the shadow. */
    BEGIN();
@@ -33452,6 +33479,12 @@ static void check_fbcdc_storage_shadow(void)
    EXPECT(0U, true, true);
    END();
    EXPECT(1U, true, false);
+   {
+      const struct pvr_volcanic_cmd_buffer *cmd =
+         pvr_volcanic_cmd_buffer_from_handle(cb);
+      assert(cmd->wait_lanes_pending & PVR_VOLCANIC_LANE_COMPUTE);
+      assert(cmd->geom_wait_frag_pending);
+   }
 
    /* Transfers use the compressed image, and push descriptors the shadow. */
    BEGIN();
@@ -33564,6 +33597,7 @@ static void check_fbcdc_storage_shadow(void)
 #undef DISPATCH
 #undef GLOBAL_BARRIER
 #undef RENDER
+#undef RENDER_AREA
 #undef EXPECT
    fprintf(stderr, "PASS: storage shadows of FBCDC images\n");
 }
@@ -34806,6 +34840,598 @@ static void check_fbcdc_storage_binding_usage(void)
 #undef END
 #undef RENDER
    fprintf(stderr, "PASS: storage binding used/writable masks\n");
+}
+
+/* Images that shaders store to more often than they are rendered to move to their
+ * shadow. Command buffers and descriptors from before that still work.
+ */
+static void check_fbcdc_storage_moves(uint32_t queue_count)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) >= 0);
+   VkPhysicalDeviceVulkan12Features feat12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .descriptorBindingStorageImageUpdateAfterBind = VK_TRUE,
+      .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
+   };
+   VkPhysicalDeviceVulkan13Features feat13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &feat12,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &feat13,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueCount = queue_count,
+         .pQueuePriorities = (float[]){ 1.0f, 1.0f },
+      },
+      .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
+         .fragmentStoresAndAtomics = VK_TRUE,
+         .shaderStorageImageWriteWithoutFormat = VK_TRUE,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkGetDeviceQueue);
+   LOAD_DEV(vkQueueSubmit);
+   LOAD_DEV(vkQueueWaitIdle);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreateDescriptorPool);
+   LOAD_DEV(vkDestroyDescriptorPool);
+   LOAD_DEV(vkAllocateDescriptorSets);
+   LOAD_DEV(vkUpdateDescriptorSets);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateComputePipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdBindDescriptorSets);
+   LOAD_DEV(vkCmdDispatch);
+   LOAD_DEV(vkCmdPipelineBarrier);
+   LOAD_DEV(vkCmdCopyImage);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   if (!pvr_dev->volcanic.fbcdc_table)
+      inject_fbcdc_heap(pvr_dev);
+   struct pvr_volcanic_fbcdc_table *table = pvr_dev->volcanic.fbcdc_table;
+   assert(pvr_dev->queue_count == queue_count);
+   assert(pvr_dev->vk.enabled_features
+             .descriptorBindingStorageImageUpdateAfterBind);
+   VkQueue queue;
+   p_vkGetDeviceQueue(device, 0U, queue_count - 1U, &queue);
+
+   /* Image 0 moves, image 1 is rendered to more often, image 2 is never
+    * compressed, and image 3 has a usage that prevents moving.
+    */
+   const VkImageUsageFlags usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   const VkImageUsageFlags usages[] = {
+      usage, usage, usage & ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      usage | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+   };
+   VkImage images[4];
+   VkDeviceMemory mems[4];
+   VkImageView views[4];
+   struct pvr_image *img[4];
+   for (uint32_t i = 0U; i < 4U; i++) {
+      create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
+                              p_vkAllocateMemory, p_vkBindImageMemory,
+                              p_vkCreateImageView, device, 0U,
+                              VK_FORMAT_R8G8B8A8_UNORM, usages[i],
+                              VK_IMAGE_ASPECT_COLOR_BIT, 1U,
+                              &images[i], &mems[i], &views[i]);
+      img[i] = pvr_image_from_handle(images[i]);
+      assert((img[i]->fbcdc.storage_id != 0U) == (i != 2U));
+   }
+
+   VkDescriptorSetLayout dsl;
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 2U,
+      .pBindings = (VkDescriptorSetLayoutBinding[]){
+         { 0U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+         { 1U, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+      },
+   }, NULL, &dsl) == VK_SUCCESS);
+   VkDescriptorPool dpool;
+   assert(p_vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 8U,
+      .poolSizeCount = 2U,
+      .pPoolSizes = (VkDescriptorPoolSize[]){
+         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8U },
+         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8U },
+      },
+   }, NULL, &dpool) == VK_SUCCESS);
+   /* Even sets store to an image, odd ones sample it. Set 6 is for later. */
+   VkDescriptorSet sets[8];
+   for (uint32_t i = 0U; i < 8U; i++) {
+      assert(p_vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dpool,
+         .descriptorSetCount = 1U,
+         .pSetLayouts = &dsl,
+      }, &sets[i]) == VK_SUCCESS);
+   }
+#define UPDATE(set, store, sample)                                            \
+   p_vkUpdateDescriptorSets(device, 2U, (VkWriteDescriptorSet[]){             \
+      {                                                                       \
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,                     \
+         .dstSet = set, .dstBinding = 0U, .descriptorCount = 1U,              \
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,                  \
+         .pImageInfo = &(VkDescriptorImageInfo){                              \
+            .imageView = store, .imageLayout = VK_IMAGE_LAYOUT_GENERAL },     \
+      },                                                                      \
+      {                                                                       \
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,                     \
+         .dstSet = set, .dstBinding = 1U, .descriptorCount = 1U,              \
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,                  \
+         .pImageInfo = &(VkDescriptorImageInfo){                              \
+            .imageView = sample, .imageLayout = VK_IMAGE_LAYOUT_GENERAL },    \
+      },                                                                      \
+   }, 0U, NULL)
+#define SAMPLED_DESC(s)                                                       \
+   ((const struct pvr_image_descriptor *)((const uint8_t *)                   \
+       pvr_descriptor_set_from_handle(sets[s])->mapping +                     \
+       pvr_descriptor_set_from_handle(sets[s])->layout->bindings[1].offset))
+   static const uint32_t set_images[] = { 0U, 1U, 3U };
+   for (uint32_t i = 0U; i < 3U; i++) {
+      UPDATE(sets[2U * i], views[set_images[i]], views[2]);
+      UPDATE(sets[2U * i + 1U], views[2], views[set_images[i]]);
+   }
+
+   VkShaderModule module;
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(storage_copy_spv),
+      .pCode = storage_copy_spv,
+   }, NULL, &module) == VK_SUCCESS);
+   VkPipelineLayout layout;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1U,
+      .pSetLayouts = &dsl,
+   }, NULL, &layout) == VK_SUCCESS);
+   VkPipeline pipe;
+   assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1U,
+                                     &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = module,
+         .pName = "main",
+      },
+      .layout = layout,
+   }, NULL, &pipe) == VK_SUCCESS);
+   VkCommandPool cpool;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+   }, NULL, &cpool) == VK_SUCCESS);
+   VkCommandBuffer cbs[3];
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cpool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 3U,
+   }, cbs) == VK_SUCCESS);
+
+#define BEGIN(cb)                                                             \
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){             \
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,                   \
+   }) == VK_SUCCESS)
+#define END(cb) assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS)
+#define DISPATCH(cb, set)                                                     \
+   do {                                                                       \
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);          \
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout,   \
+                                0U, 1U, &(set), 0U, NULL);                    \
+      p_vkCmdDispatch(cb, 8U, 8U, 1U);                                        \
+   } while (0)
+#define BEGIN_RENDER_OP(cb, v, op)                                            \
+   p_vkCmdBeginRendering(cb, &(VkRenderingInfo){                              \
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,                              \
+      .renderArea = { .extent = { 64U, 64U } },                               \
+      .layerCount = 1U,                                                       \
+      .colorAttachmentCount = 1U,                                             \
+      .pColorAttachments = &(VkRenderingAttachmentInfo){                      \
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,                \
+         .imageView = v,                                                      \
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,                              \
+         .loadOp = VK_ATTACHMENT_LOAD_OP_##op,                                \
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,                             \
+      },                                                                      \
+   })
+#define BEGIN_RENDER(cb, v) BEGIN_RENDER_OP(cb, v, LOAD)
+#define IMAGE_BARRIER(cb, i, src, dst, src_access, dst_access, old)           \
+   p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_##src##_BIT,                  \
+                          VK_PIPELINE_STAGE_##dst##_BIT, 0U, 0U, NULL, 0U,    \
+                          NULL, 1U, &(VkImageMemoryBarrier){                  \
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,                        \
+      .srcAccessMask = src_access,                                            \
+      .dstAccessMask = dst_access,                                            \
+      .oldLayout = VK_IMAGE_LAYOUT_##old,                                     \
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,                                   \
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,                         \
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,                         \
+      .image = images[i],                                                     \
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },      \
+   })
+#define SUBMIT(n, ...)                                                        \
+   do {                                                                       \
+      assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){                      \
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,                              \
+         .commandBufferCount = n,                                             \
+         .pCommandBuffers = (VkCommandBuffer[]){ __VA_ARGS__ },               \
+      }, VK_NULL_HANDLE) == VK_SUCCESS);                                      \
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);                         \
+   } while (0)
+
+   /* 1. Moving. The command buffer in which it happens goes on as before. */
+   for (uint32_t s = 2U; s < 6U; s += 2U) {
+      for (uint32_t i = 0U; i < PVR_VOLCANIC_FBCDC_MOVE_COPIES; i++) {
+         BEGIN(cbs[0]);
+         DISPATCH(cbs[0], sets[s]);
+         DISPATCH(cbs[0], sets[s + 1U]);
+         /* Twice as many renders as copies for image 1, and none for image 3. */
+         for (uint32_t j = 0U; s == 2U && j < 4U; j++) {
+            BEGIN_RENDER(cbs[0], views[1]);
+            p_vkCmdEndRendering(cbs[0]);
+         }
+         END(cbs[0]);
+         assert(shadow_copies(cbs[0]) == 2U);
+      }
+      assert(table->storage_home_gen == 0U);
+   }
+   BEGIN(cbs[0]);
+   DISPATCH(cbs[0], sets[0]);
+   for (uint32_t i = 1U; i < PVR_VOLCANIC_FBCDC_MOVE_COPIES; i++) {
+      assert(!pvr_volcanic_fbcdc_storage_has_moved(img[0]));
+      DISPATCH(cbs[0], sets[1]);
+      DISPATCH(cbs[0], sets[0]);
+      assert(shadow_copies(cbs[0]) == 1U + i);
+   }
+   assert(pvr_volcanic_fbcdc_storage_has_moved(img[0]));
+   assert(!pvr_volcanic_fbcdc_storage_has_moved(img[1]));
+   assert(!pvr_volcanic_fbcdc_storage_has_moved(img[3]));
+   assert(table->storage_home_gen == 1U);
+   assert(shadow_state(cbs[0], img[0]).dirty && !shadow_state(cbs[0], img[0]).moved);
+   END(cbs[0]);
+   assert(shadow_copies(cbs[0]) == PVR_VOLCANIC_FBCDC_MOVE_COPIES + 1U);
+   const struct pvr_image *shadow = img[0]->fbcdc.storage_shadow;
+
+   /* 2. New sampled descriptors refer to the shadow, and old ones don't. */
+   UPDATE(sets[6], views[2], views[0]);
+   assert((SAMPLED_DESC(6)->words[1] & BITFIELD64_MASK(45)) ==
+          shadow->dev_addr.addr);
+   assert(!memcmp(SAMPLED_DESC(1)->words,
+                  pvr_image_view_from_handle(views[0])
+                     ->image_state[PVR_TEXTURE_STATE_SAMPLE].words,
+                  sizeof(SAMPLED_DESC(1)->words)));
+   p_vkUpdateDescriptorSets(device, 0U, NULL, 2U, (VkCopyDescriptorSet[]){
+      { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = sets[6],
+        .dstSet = sets[7], .descriptorCount = 1U },
+      { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = sets[6],
+        .srcBinding = 1U, .dstSet = sets[7], .dstBinding = 1U,
+        .descriptorCount = 1U },
+   });
+   assert(!memcmp(SAMPLED_DESC(6), SAMPLED_DESC(7), sizeof(*SAMPLED_DESC(6))));
+   assert(!table->storage_unknown_shadows);
+
+   /* 3. No more copies, except for old descriptors. Like for any other image, a
+    * dependency on the shader write must end the job if the device needs that.
+    */
+   BEGIN(cbs[1]);
+   for (uint32_t i = 0U; i < 4U; i++) {
+      DISPATCH(cbs[1], sets[0]);
+      const struct pvr_volcanic_cmd_buffer *cmd =
+         pvr_volcanic_cmd_buffer_from_handle(cbs[1]);
+      const struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+      IMAGE_BARRIER(cbs[1], 0U, COMPUTE_SHADER, COMPUTE_SHADER,
+                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, GENERAL);
+      if (PVR_GET_FEATURE_VALUE(&pvr_dev->pdevice->dev_info,
+                                cdm_control_stream_format, 5U) == 5U)
+         assert(cmd->current_sub_cmd != sub);
+      DISPATCH(cbs[1], sets[6U + i % 2U]);
+   }
+   assert(shadow_copies(cbs[1]) == 0U);
+   DISPATCH(cbs[1], sets[1]);
+   DISPATCH(cbs[1], sets[1]);
+   assert(shadow_copies(cbs[1]) == 1U);
+   DISPATCH(cbs[1], sets[0]);
+   DISPATCH(cbs[1], sets[1]);
+   assert(shadow_copies(cbs[1]) == 2U);
+
+   /* Renders use the shadow, and see barriers for the image. */
+   BEGIN_RENDER(cbs[1], views[0]);
+   {
+      struct pvr_volcanic_cmd_buffer *cmd =
+         pvr_volcanic_cmd_buffer_from_handle(cbs[1]);
+      const struct pvr_image_view *att = cmd->color_views[0];
+      assert(pvr_image_view_get_image(att) == shadow);
+      assert(!memcmp(att->image_state[PVR_TEXTURE_STATE_SAMPLE].words,
+                     SAMPLED_DESC(6)->words, sizeof(SAMPLED_DESC(6)->words)));
+      p_vkCmdEndRendering(cbs[1]);
+      BEGIN_RENDER_OP(cbs[1], views[0], CLEAR);
+      assert(cmd->color_views[0] == att);
+      const struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+      IMAGE_BARRIER(cbs[1], 2U, COLOR_ATTACHMENT_OUTPUT, FRAGMENT_SHADER,
+                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT, GENERAL);
+      assert(sub && cmd->current_sub_cmd == sub);
+      IMAGE_BARRIER(cbs[1], 0U, COLOR_ATTACHMENT_OUTPUT, FRAGMENT_SHADER,
+                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT, GENERAL);
+      assert(cmd->current_sub_cmd != sub);
+   }
+   p_vkCmdEndRendering(cbs[1]);
+   assert(shadow_copies(cbs[1]) == 2U);
+   DISPATCH(cbs[1], sets[6]);
+   assert(shadow_copies(cbs[1]) == 2U);
+   DISPATCH(cbs[1], sets[1]);
+   assert(shadow_copies(cbs[1]) == 3U);
+
+   /* So do transfers. */
+   const VkImageCopy whole = {
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .extent = { 64U, 64U, 1U },
+   };
+   p_vkCmdCopyImage(cbs[1], images[0], VK_IMAGE_LAYOUT_GENERAL, images[1],
+                    VK_IMAGE_LAYOUT_GENERAL, 1U, &whole);
+   DISPATCH(cbs[1], sets[1]);
+   assert(shadow_copies(cbs[1]) == 3U);
+   p_vkCmdCopyImage(cbs[1], images[1], VK_IMAGE_LAYOUT_GENERAL, images[0],
+                    VK_IMAGE_LAYOUT_GENERAL, 1U, &whole);
+   DISPATCH(cbs[1], sets[6]);
+   assert(shadow_copies(cbs[1]) == 3U);
+   DISPATCH(cbs[1], sets[1]);
+   assert(shadow_copies(cbs[1]) == 4U);
+   DISPATCH(cbs[1], sets[0]);
+   END(cbs[1]);
+   /* The contents stay in the shadow. */
+   assert(shadow_copies(cbs[1]) == 4U);
+   assert(shadow_state(cbs[1], img[0]).dirty && shadow_state(cbs[1], img[0]).moved);
+   list_for_each_entry (struct pvr_volcanic_sub_cmd,
+                        sub,
+                        &pvr_volcanic_cmd_buffer_from_handle(cbs[1])->sub_cmds,
+                        link)
+      assert(sub->type != PVR_SUB_CMD_TYPE_TRANSFER);
+
+   /* 4. Submissions copy the contents to where a command buffer expects them. */
+   assert(table->storage_submitted_gen == 0U);
+   SUBMIT(1U, cbs[0]);
+   assert(table->storage_submitted_gen == 0U);
+   SUBMIT(1U, cbs[1]);
+   assert(table->storage_submitted_gen == 1U && !img[0]->fbcdc.storage_exports);
+   SUBMIT(2U, cbs[1], cbs[1]);
+   assert(!img[0]->fbcdc.storage_exports);
+   SUBMIT(1U, cbs[0]);
+   assert(table->storage_submitted_gen == 0U && img[0]->fbcdc.storage_exports == 1U);
+   SUBMIT(3U, cbs[1], cbs[0], cbs[1]);
+   assert(table->storage_submitted_gen == 1U && img[0]->fbcdc.storage_exports == 2U);
+   /* An empty submission changes nothing. */
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(table->storage_submitted_gen == 1U);
+
+   /* 5. An image that has to move back too often stays compressed. Command
+    * buffers from in between still use the shadow.
+    */
+   while (pvr_volcanic_fbcdc_storage_has_moved(img[0]))
+      SUBMIT(2U, cbs[1], cbs[0]);
+   assert(img[0]->fbcdc.storage_exports == PVR_VOLCANIC_FBCDC_MAX_EXPORTS);
+   assert(table->storage_home_gen == 2U && table->storage_submitted_gen == 0U);
+   BEGIN(cbs[2]);
+   BEGIN_RENDER(cbs[2], views[0]);
+   assert(pvr_image_view_get_image(pvr_volcanic_cmd_buffer_from_handle(cbs[2])
+                                      ->color_views[0]) == img[0]);
+   p_vkCmdEndRendering(cbs[2]);
+   DISPATCH(cbs[2], sets[1]);
+   assert(shadow_copies(cbs[2]) == 0U);
+   /* Descriptors from in between need the shadow. */
+   DISPATCH(cbs[2], sets[6]);
+   DISPATCH(cbs[2], sets[7]);
+   assert(shadow_copies(cbs[2]) == 1U);
+   DISPATCH(cbs[2], sets[0]);
+   DISPATCH(cbs[2], sets[6]);
+   assert(shadow_copies(cbs[2]) == 1U);
+   DISPATCH(cbs[2], sets[1]);
+   assert(shadow_copies(cbs[2]) == 2U);
+   END(cbs[2]);
+   SUBMIT(1U, cbs[1]);
+   assert(table->storage_submitted_gen == 1U);
+   SUBMIT(1U, cbs[2]);
+   assert(table->storage_submitted_gen == 2U);
+   assert(img[0]->fbcdc.storage_exports == PVR_VOLCANIC_FBCDC_MAX_EXPORTS + 1U);
+   UPDATE(sets[6], views[2], views[0]);
+   assert(!memcmp(SAMPLED_DESC(6)->words, SAMPLED_DESC(1)->words,
+                  sizeof(SAMPLED_DESC(1)->words)));
+   BEGIN(cbs[2]);
+   for (uint32_t i = 0U; i < 2U * PVR_VOLCANIC_FBCDC_MOVE_COPIES; i++) {
+      DISPATCH(cbs[2], sets[0]);
+      DISPATCH(cbs[2], sets[6]);
+   }
+   END(cbs[2]);
+   assert(table->storage_home_gen == 2U);
+
+   /* 6. Memory that something else uses too keeps the image where it is. */
+   img[3]->vk.usage &= ~VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   VkImage reuse;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 32U, 32U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+   }, NULL, &reuse) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, reuse, mems[3], 0U) == VK_SUCCESS);
+   const VkImage saved = images[2];
+   BEGIN(cbs[2]);
+   images[2] = reuse;
+   IMAGE_BARRIER(cbs[2], 2U, TOP_OF_PIPE, TRANSFER, 0U,
+                 VK_ACCESS_TRANSFER_WRITE_BIT, UNDEFINED);
+   images[2] = saved;
+   assert(img[3]->fbcdc.storage_aliased && !img[0]->fbcdc.storage_aliased);
+   for (uint32_t i = 0U; i < 2U * PVR_VOLCANIC_FBCDC_MOVE_COPIES; i++) {
+      DISPATCH(cbs[2], sets[4]);
+      DISPATCH(cbs[2], sets[5]);
+   }
+   END(cbs[2]);
+   assert(!pvr_volcanic_fbcdc_storage_has_moved(img[3]));
+
+   /* 7. Descriptors that aren't tracked. The image has to move back, since these
+    * may refer to either of the two.
+    */
+   img[3]->fbcdc.storage_aliased = false;
+   BEGIN(cbs[2]);
+   for (uint32_t i = 0U; i < 2U * PVR_VOLCANIC_FBCDC_MOVE_COPIES; i++) {
+      DISPATCH(cbs[2], sets[4]);
+      DISPATCH(cbs[2], sets[5]);
+   }
+   END(cbs[2]);
+   assert(pvr_volcanic_fbcdc_storage_has_moved(img[3]));
+   UPDATE(sets[7], views[2], views[3]);
+   VkDescriptorSetLayout uab_dsl;
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &(VkDescriptorSetLayoutBindingFlagsCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 2U,
+         .pBindingFlags = (VkDescriptorBindingFlags[]){
+            0U, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT },
+      },
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      .bindingCount = 2U,
+      .pBindings = (VkDescriptorSetLayoutBinding[]){
+         { 0U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+         { 1U, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+      },
+   }, NULL, &uab_dsl) == VK_SUCCESS);
+   VkDescriptorPool uab_pool;
+   assert(p_vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+      .maxSets = 1U,
+      .poolSizeCount = 2U,
+      .pPoolSizes = (VkDescriptorPoolSize[]){
+         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U },
+         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1U },
+      },
+   }, NULL, &uab_pool) == VK_SUCCESS);
+   sets[1] = VK_NULL_HANDLE;
+   assert(p_vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = uab_pool,
+      .descriptorSetCount = 1U,
+      .pSetLayouts = &uab_dsl,
+   }, &sets[1]) == VK_SUCCESS);
+   UPDATE(sets[1], views[2], views[3]);
+   assert(!memcmp(SAMPLED_DESC(1)->words,
+                  pvr_image_view_from_handle(views[3])
+                     ->image_state[PVR_TEXTURE_STATE_SAMPLE].words,
+                  sizeof(SAMPLED_DESC(1)->words)));
+   BEGIN(cbs[2]);
+   DISPATCH(cbs[2], sets[4]);
+   assert(shadow_copies(cbs[2]) == 0U);
+   DISPATCH(cbs[2], sets[1]);
+   assert(shadow_copies(cbs[2]) == 1U);
+   assert(table->storage_unknown_images);
+   assert(!pvr_volcanic_fbcdc_storage_has_moved(img[3]));
+   DISPATCH(cbs[2], sets[1]);
+   assert(shadow_copies(cbs[2]) == 1U);
+   END(cbs[2]);
+   /* A copy of a descriptor of the shadow needs that as well. */
+   BEGIN(cbs[2]);
+   DISPATCH(cbs[2], sets[1]);
+   assert(shadow_copies(cbs[2]) == 0U);
+   END(cbs[2]);
+   p_vkUpdateDescriptorSets(device, 0U, NULL, 1U, &(VkCopyDescriptorSet){
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = sets[7],
+      .srcBinding = 1U, .dstSet = sets[1], .dstBinding = 1U,
+      .descriptorCount = 1U,
+   });
+   assert(table->storage_unknown_shadows);
+   BEGIN(cbs[2]);
+   DISPATCH(cbs[2], sets[1]);
+   /* For images 0 and 3. */
+   assert(shadow_copies(cbs[2]) == 2U);
+   END(cbs[2]);
+
+   p_vkDestroyCommandPool(device, cpool, NULL);
+   p_vkDestroyPipeline(device, pipe, NULL);
+   p_vkDestroyPipelineLayout(device, layout, NULL);
+   p_vkDestroyShaderModule(device, module, NULL);
+   p_vkDestroyDescriptorPool(device, uab_pool, NULL);
+   p_vkDestroyDescriptorPool(device, dpool, NULL);
+   p_vkDestroyDescriptorSetLayout(device, uab_dsl, NULL);
+   p_vkDestroyDescriptorSetLayout(device, dsl, NULL);
+   p_vkDestroyImage(device, reuse, NULL);
+   for (uint32_t i = 0U; i < 4U; i++) {
+      p_vkDestroyImageView(device, views[i], NULL);
+      p_vkDestroyImage(device, images[i], NULL);
+      p_vkFreeMemory(device, mems[i], NULL);
+   }
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+#undef UPDATE
+#undef SAMPLED_DESC
+#undef BEGIN
+#undef END
+#undef DISPATCH
+#undef BEGIN_RENDER_OP
+#undef BEGIN_RENDER
+#undef IMAGE_BARRIER
+#undef SUBMIT
+   fprintf(stderr, "PASS: FBCDC images that move to their storage shadow, %u queue(s)\n",
+           queue_count);
 }
 
 static const uint32_t storage_b1_store_spv[] = {
@@ -42000,6 +42626,8 @@ int main(void)
    check_fbcdc_storage_shadow();
    check_fbcdc_storage_queues_and_uab();
    check_fbcdc_storage_binding_usage();
+   check_fbcdc_storage_moves(1U);
+   check_fbcdc_storage_moves(2U);
    check_fbcdc_storage_audit_regressions();
    check_ext_wait_and_csf5_cdm();
    check_gpu_bptc_decode();

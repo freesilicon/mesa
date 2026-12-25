@@ -11,30 +11,77 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
-struct pvr_image;
+#include "pvr_image.h"
+#include "util/u_atomic.h"
+
+struct pvr_device;
+struct pvr_queue;
 struct pvr_volcanic_cmd_buffer;
+struct vk_command_buffer;
+struct vk_queue_submit;
+
+/* Added to PVR_FBCDC_STORAGE_REF() for a sampled descriptor that refers to the
+ * shadow, because the image has moved there.
+ */
+#define PVR_VOLCANIC_FBCDC_REF_SHADOW (UINT32_C(1) << 31)
+
+/* Number of recorded copies after which to decide whether an image moves. */
+#define PVR_VOLCANIC_FBCDC_MOVE_COPIES 16U
+/* Images that have to move back this often stay compressed. */
+#define PVR_VOLCANIC_FBCDC_MAX_EXPORTS 4U
 
 /* What a command buffer knows about the storage shadow of an image. Without an
- * entry, only the compressed image is up to date. That is also the state in
- * which every command buffer leaves the image.
+ * entry, only the compressed image is up to date, or only the shadow if the
+ * image has moved. That is also the state in which every command buffer leaves
+ * the image.
  */
 struct pvr_volcanic_fbcdc_shadow_state {
    uint32_t id;
    bool valid; /* The shadow is up to date. */
    bool dirty; /* The shadow is newer than the compressed image. */
+   bool moved; /* The contents stay in the shadow. */
+};
+
+/* Command buffers inserted into a submission, see
+ * pvr_volcanic_fbcdc_storage_begin_moves().
+ */
+struct pvr_volcanic_fbcdc_moves {
+   bool active;
+   uint32_t gen;
+   VkCommandPool pool;
+   struct vk_command_buffer **command_buffers;
+   struct vk_command_buffer **app_command_buffers;
+   uint32_t app_command_buffer_count;
 };
 
 /* Before dispatches and draws: synchronize the images they may use. */
 void pvr_volcanic_fbcdc_storage_dispatch(struct pvr_volcanic_cmd_buffer *cmd);
 void pvr_volcanic_fbcdc_storage_draw(struct pvr_volcanic_cmd_buffer *cmd);
 
-/* Before anything else that uses the compressed image. */
-void pvr_volcanic_fbcdc_storage_access(struct pvr_volcanic_cmd_buffer *cmd,
-                                       const struct pvr_image *image,
-                                       bool write);
+/* Before anything else that uses an image. Returns the image to use instead. */
+struct pvr_image *
+pvr_volcanic_fbcdc_storage_access(struct pvr_volcanic_cmd_buffer *cmd,
+                                  struct pvr_image *image,
+                                  bool write);
+/* Returns the view to render to instead. */
+const struct pvr_image_view *
+pvr_volcanic_fbcdc_storage_attachment(struct pvr_volcanic_cmd_buffer *cmd,
+                                      const struct pvr_image_view *view);
+void pvr_volcanic_fbcdc_storage_free_views(struct pvr_device *device,
+                                           struct pvr_image *image);
+/* Whether new sampled descriptors should refer to the shadow. */
+static inline bool
+pvr_volcanic_fbcdc_storage_has_moved(const struct pvr_image *image)
+{
+   return __atomic_load_n(&image->fbcdc.home_since, __ATOMIC_ACQUIRE) &&
+          __atomic_load_n(&image->fbcdc.home_until, __ATOMIC_ACQUIRE) ==
+             UINT32_MAX;
+}
 void pvr_volcanic_fbcdc_storage_begin_rendering(
    struct pvr_volcanic_cmd_buffer *cmd,
    const VkRenderingInfo *info);
+void pvr_volcanic_fbcdc_storage_begin_render_pass(
+   struct pvr_volcanic_cmd_buffer *cmd);
 
 /* Make all compressed images up to date. */
 void pvr_volcanic_fbcdc_storage_flush(struct pvr_volcanic_cmd_buffer *cmd);
@@ -43,5 +90,18 @@ void pvr_volcanic_fbcdc_storage_end(struct pvr_volcanic_cmd_buffer *cmd);
 void pvr_volcanic_fbcdc_storage_barrier(struct pvr_volcanic_cmd_buffer *cmd,
                                         const VkDependencyInfo *info);
 void pvr_volcanic_fbcdc_storage_submit(struct pvr_volcanic_cmd_buffer *cmd);
+
+bool pvr_volcanic_fbcdc_storage_needs_moves(
+   const struct pvr_device *device,
+   const struct vk_queue_submit *submit);
+VkResult pvr_volcanic_fbcdc_storage_begin_moves(
+   struct pvr_queue *queue,
+   struct vk_queue_submit *submit,
+   struct pvr_volcanic_fbcdc_moves *moves);
+void pvr_volcanic_fbcdc_storage_end_moves(
+   struct pvr_queue *queue,
+   struct vk_queue_submit *submit,
+   struct pvr_volcanic_fbcdc_moves *moves,
+   bool submitted);
 
 #endif /* PVR_VOLCANIC_FBCDC_STORAGE_H */
