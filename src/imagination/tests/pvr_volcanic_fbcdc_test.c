@@ -115,6 +115,38 @@ static void check_packed_load_clip(void)
    fbcdc.store_w = fbcdc.store_h = 0;
    pvr_volcanic_fbcdc_adjust_pbe_clip(&fbcdc, extent, true, &pbe);
    assert(pbe.minclip_y == 8 && pbe.maxclip_x == 23);
+
+   /* Unaligned padded surface (80x45 -> 80x48): !load widens only the edge
+    * reaching extent; load widens interior edges to pad_w/pad_h.
+    */
+   const VkExtent3D u_ext = { 80, 45, 1 };
+   const struct pvr_volcanic_fbcdc_image u_fbcdc = {
+      .bound = true,
+      .store_w = 16,
+      .store_h = 8,
+      .pad_w = 80,
+      .pad_h = 48,
+   };
+   struct pvr_volcanic_pbe_info up = {
+      .minclip_x = 0, .maxclip_x = 79, .minclip_y = 0, .maxclip_y = 44,
+   };
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&u_fbcdc, u_ext, false, &up);
+   assert(up.minclip_x == 0 && up.maxclip_x == 79 &&
+          up.minclip_y == 0 && up.maxclip_y == 47);
+
+   up = (struct pvr_volcanic_pbe_info){
+      .minclip_x = 0, .maxclip_x = 79, .minclip_y = 0, .maxclip_y = 39,
+   };
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&u_fbcdc, u_ext, false, &up);
+   assert(up.minclip_x == 0 && up.maxclip_x == 79 &&
+          up.minclip_y == 0 && up.maxclip_y == 39);
+
+   up = (struct pvr_volcanic_pbe_info){
+      .minclip_x = 0, .maxclip_x = 79, .minclip_y = 0, .maxclip_y = 41,
+   };
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&u_fbcdc, u_ext, true, &up);
+   assert(up.minclip_x == 0 && up.maxclip_x == 79 &&
+          up.minclip_y == 0 && up.maxclip_y == 47);
 }
 
 static void check_packed_clear_clip(void)
@@ -149,6 +181,22 @@ static void check_packed_clear_clip(void)
    fbcdc.packed_8x8 = false;
    fbcdc.store_w = fbcdc.store_h = 0;
    assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, odd));
+
+   /* Unaligned 80x45 (store=16x8, pad=80x48): full clear needs no load draw. */
+   const VkExtent3D u_ext = { 80, 45, 1 };
+   const struct pvr_volcanic_fbcdc_image u_fbcdc = {
+      .bound = true,
+      .store_w = 16,
+      .store_h = 8,
+      .pad_w = 80,
+      .pad_h = 48,
+   };
+   const VkRect2D u_full = { { 0, 0 }, { 80, 45 } };
+   const VkRect2D u_part = { { 0, 0 }, { 80, 42 } };
+   const VkRect2D u_align = { { 0, 0 }, { 80, 40 } };
+   assert(!pvr_volcanic_fbcdc_needs_clear_draw(&u_fbcdc, u_ext, u_full));
+   assert(pvr_volcanic_fbcdc_needs_clear_draw(&u_fbcdc, u_ext, u_part));
+   assert(!pvr_volcanic_fbcdc_needs_clear_draw(&u_fbcdc, u_ext, u_align));
 }
 
 /* A packed block is 1 KiB, so its size in pixels depends on the format. */

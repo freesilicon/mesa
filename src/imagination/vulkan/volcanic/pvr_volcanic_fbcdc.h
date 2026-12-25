@@ -104,6 +104,13 @@ struct pvr_volcanic_fbcdc_image {
     */
    uint8_t store_w;
    uint8_t store_h;
+   /* Tile-aligned surface size used by FBCDC stores. Equal to 0 when the
+    * image extent is already aligned. PBE clip, ISP and TPU keep the exact
+    * image extent; only the compressed backing and store rectangle grow to
+    * cover a trailing partial tile.
+    */
+   uint16_t pad_w;
+   uint16_t pad_h;
    /* D32_SFLOAT_S8_UINT stored as two independent FBCDC planes inside the
     * single backing allocation: D32_SFLOAT (F32, 8x8) in planes[0] and
     * S8_UINT (U8, 16x16) in planes[1].
