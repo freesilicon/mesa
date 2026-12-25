@@ -1712,14 +1712,17 @@ static void mark_image_copy_dst(struct pvr_volcanic_sub_cmd *sub,
                                 const struct pvr_image *image)
 {
    pvr_volcanic_mark_bo_write(sub, image->vma);
-   if (sub && sub->type == PVR_SUB_CMD_TYPE_COMPUTE &&
-       (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
-      sub->copied_to_storage_image = true;
-      const uint64_t base =
-         image->dev_addr.addr &
-         (((UINT64_C(1) << 45) - 1U) | (UINT64_C(1) << 47));
-      pvr_volcanic_sub_cmd_note_written_image(
-         sub, base, base + (image->total_size ? image->total_size : 1U));
+   if (sub && sub->type == PVR_SUB_CMD_TYPE_COMPUTE) {
+      if (image->vk.usage & (VK_IMAGE_USAGE_STORAGE_BIT |
+                             VK_IMAGE_USAGE_SAMPLED_BIT))
+         sub->copied_to_shader_image = true;
+      if (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+         const uint64_t base =
+            image->dev_addr.addr &
+            (((UINT64_C(1) << 45) - 1U) | (UINT64_C(1) << 47));
+         pvr_volcanic_sub_cmd_note_written_image(
+            sub, base, base + (image->total_size ? image->total_size : 1U));
+      }
    }
 }
 
@@ -3854,16 +3857,17 @@ dynamic_barrier_needs_split(const struct pvr_volcanic_cmd_buffer *cmd,
    return false;
 }
 
-/* On CSF5, the in-stream CDM fence can leave a storage image with a mix
- * of uploaded and shader-written texels after an imageLoad/imageStore pair.
- * End the copy kick at the dependency. Include global barriers and aggregate
- * stage masks: the consuming descriptors need not be known at record time.
+/* On CSF5, the in-stream CDM fence does not guarantee TPU/storage texel
+ * coherency after a CDM copy into a sampled or storage image. End the copy
+ * kick at a COPY -> COMPUTE_SHADER dependency. Include global barriers and
+ * aggregate stage masks: the consuming descriptors need not be known at
+ * record time.
  */
 static bool storage_copy_needs_split(const struct pvr_device *device,
                                      const struct pvr_volcanic_sub_cmd *sub,
                                      const VkDependencyInfo *info)
 {
-   if (!sub->copied_to_storage_image || !info ||
+   if (!sub->copied_to_shader_image || !info ||
        PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
                              cdm_control_stream_format, 5U) != 5U)
       return false;

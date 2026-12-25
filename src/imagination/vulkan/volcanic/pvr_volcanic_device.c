@@ -968,8 +968,8 @@ static enum pvr_volcanic_cdm_fence_mode pvr_volcanic_get_cdm_fence_mode(void)
 }
 
 /* PVR_VOLCANIC_GPU_3D_B2I selects how buffers are copied to twiddled 3D images:
- *    unset, 0: on the CPU, once the queue is idle
- *    1:        with a compute shader
+ *    unset, 1: with a compute shader
+ *    0:        on the CPU, once the queue is idle (kill-switch)
  *    pace:     like 1, but the CPU waits for the queue before each copy
  *    sync:     like 1, but the CPU waits for the queue after each copy
  * The last two are for debugging. If "sync" fixes a problem and "pace" does
@@ -980,6 +980,8 @@ static enum pvr_volcanic_gpu_3d_b2i pvr_volcanic_get_gpu_3d_b2i(void)
 {
    const char *env = getenv("PVR_VOLCANIC_GPU_3D_B2I");
    if (!env)
+      return PVR_VOLCANIC_GPU_3D_B2I_ON;
+   if (strcmp(env, "0") == 0)
       return PVR_VOLCANIC_GPU_3D_B2I_OFF;
    if (strcmp(env, "1") == 0)
       return PVR_VOLCANIC_GPU_3D_B2I_ON;
@@ -987,7 +989,7 @@ static enum pvr_volcanic_gpu_3d_b2i pvr_volcanic_get_gpu_3d_b2i(void)
       return PVR_VOLCANIC_GPU_3D_B2I_PACE;
    if (strcmp(env, "sync") == 0)
       return PVR_VOLCANIC_GPU_3D_B2I_SYNC;
-   return PVR_VOLCANIC_GPU_3D_B2I_OFF;
+   return PVR_VOLCANIC_GPU_3D_B2I_ON;
 }
 
 static void pvr_volcanic_finish_pipeline_cache(struct pvr_device *device)
