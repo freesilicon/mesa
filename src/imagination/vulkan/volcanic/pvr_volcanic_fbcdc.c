@@ -392,9 +392,29 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    image->fbcdc.pixfmt = pixfmt;
    image->fbcdc.swizzle = swizzle;
    image->fbcdc.msaa = pvr_volcanic_fbcdc_msaa_code(image->vk.samples);
+
+   /* Packed blocks have to fit in the image in both directions. Rendering to a
+    * packed 16x272 R8 image causes page faults and corruption, for example.
+    */
+   uint32_t packed_w, packed_h;
+   pvr_volcanic_fbcdc_packed_block_dims(cpp * 8U, &packed_w, &packed_h);
    image->fbcdc.packed_8x8 =
       (!is_ds || is_depth_only) &&
-      image->vk.extent.width > 8U && image->vk.extent.height > 8U;
+      image->vk.extent.width > 8U && image->vk.extent.height > 8U &&
+      image->vk.extent.width >= packed_w &&
+      image->vk.extent.height >= packed_h;
+
+   /* The PBE can store parts of tiles unless they are packed, but ZLS can't.
+    * For split D32S8, block_w and block_h include the stencil tiles.
+    */
+   if (is_ds) {
+      image->fbcdc.store_w = block_w;
+      image->fbcdc.store_h = block_h;
+   }
+   if (image->fbcdc.packed_8x8) {
+      image->fbcdc.store_w = MAX2(image->fbcdc.store_w, packed_w);
+      image->fbcdc.store_h = MAX2(image->fbcdc.store_h, packed_h);
+   }
    if (split_ds) {
       image->fbcdc.stencil.pixfmt = s_pixfmt;
       image->fbcdc.stencil.swizzle = s_swizzle;
@@ -456,6 +476,10 @@ bool pvr_volcanic_fbcdc_setup_external_image(const struct pvr_device *device,
    image->fbcdc.pixfmt = pixfmt;
    image->fbcdc.swizzle = swizzle;
    image->fbcdc.msaa = pvr_volcanic_fbcdc_msaa_code(image->vk.samples);
+   if (vk_format_is_depth_or_stencil(image->vk.format)) {
+      image->fbcdc.store_w = tw;
+      image->fbcdc.store_h = th;
+   }
    image->fbcdc.data_bytes = (uint64_t)padded_w * padded_h * cpp * tslices;
    image->fbcdc.header_size =
       pvr_volcanic_fbcdc_calc_header_size(image->fbcdc.data_bytes);

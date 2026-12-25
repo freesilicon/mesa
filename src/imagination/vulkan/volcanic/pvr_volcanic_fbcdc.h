@@ -85,6 +85,11 @@ struct pvr_volcanic_fbcdc_image {
    bool twiddled;
    bool packed_8x8;
    bool lossy;
+   /* Pixels in the smallest area that a render target store can write without
+    * damaging its neighbors, 0 if there is no such limit.
+    */
+   uint8_t store_w;
+   uint8_t store_h;
    /* D32_SFLOAT_S8_UINT stored as two independent FBCDC planes inside the
     * single backing allocation: D32_SFLOAT (F32, 8x8) in planes[0] and
     * S8_UINT (U8, 16x16) in planes[1].
@@ -147,6 +152,9 @@ bool pvr_volcanic_fbcdc_tile_dims(uint32_t tile_shape,
                                   uint32_t *tw_out,
                                   uint32_t *th_out,
                                   uint32_t *tslices_out);
+void pvr_volcanic_fbcdc_packed_block_dims(uint32_t bpp_bits,
+                                          uint32_t *w_out,
+                                          uint32_t *h_out);
 bool pvr_volcanic_fbcdc_needs_clear_draw(
    const struct pvr_volcanic_fbcdc_image *fbcdc,
    VkExtent3D extent,
