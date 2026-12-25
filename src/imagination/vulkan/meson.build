@@ -156,6 +156,7 @@ volcanic_files = files(
    'volcanic/pvr_volcanic_draw_attr.c',
    'volcanic/pvr_volcanic_fbcdc.c',
    'volcanic/pvr_volcanic_fbcdc_info.c',
+   'volcanic/pvr_volcanic_fbcdc_storage.c',
    'volcanic/pvr_volcanic_formats.c',
   'volcanic/pvr_volcanic_gs.c',
   'volcanic/pvr_volcanic_image.c',

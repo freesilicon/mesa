@@ -106,6 +106,14 @@ enum pvr_draw_attr_fbcdc_rej {
    PVR_DA_FBCDC_REJ_COUNT,
 };
 
+/* Uncompressed shadows of FBCDC images with STORAGE usage. */
+enum pvr_draw_attr_fbcdc_shadow {
+   PVR_DA_FBCDC_SHADOW_ALLOC = 0,
+   PVR_DA_FBCDC_SHADOW_DECOMPRESS,
+   PVR_DA_FBCDC_SHADOW_RECOMPRESS,
+   PVR_DA_FBCDC_SHADOW_COUNT,
+};
+
 #define PVR_DRAW_ATTR_FBCDC_FMT_SLOTS 16U
 
 struct pvr_draw_attr_fbcdc_fmt_stat {
@@ -183,6 +191,7 @@ struct pvr_draw_attr_summary {
    uint64_t total_dropped_draw_logs;
    uint64_t block_reason_counts[PVR_DA_BLK_BIT_COUNT];
    uint64_t fbcdc_counts[PVR_DA_FBCDC_REJ_COUNT];
+   uint64_t fbcdc_shadow_counts[PVR_DA_FBCDC_SHADOW_COUNT];
    uint32_t fbcdc_top_fmt_count;
    struct pvr_draw_attr_fbcdc_fmt_stat fbcdc_top_fmts[PVR_DRAW_ATTR_FBCDC_FMT_SLOTS];
    uint32_t draw_ring_count;
@@ -214,6 +223,10 @@ void pvr_volcanic_draw_attr_record_fbcdc(struct pvr_volcanic_draw_attr *da,
                                          VkFormat format,
                                          uint32_t width,
                                          uint32_t height);
+
+void pvr_volcanic_draw_attr_record_fbcdc_shadow(
+   struct pvr_volcanic_draw_attr *da,
+   enum pvr_draw_attr_fbcdc_shadow op);
 
 const char *pvr_draw_attr_fbcdc_reason_name(enum pvr_draw_attr_fbcdc_rej reason);
 

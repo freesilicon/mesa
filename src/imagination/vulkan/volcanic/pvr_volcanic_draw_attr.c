@@ -43,6 +43,7 @@ struct pvr_volcanic_draw_attr {
    uint64_t total_dropped_draw_logs;
    uint64_t block_reason_counts[PVR_DA_BLK_BIT_COUNT];
    uint64_t fbcdc_counts[PVR_DA_FBCDC_REJ_COUNT];
+   uint64_t fbcdc_shadow_counts[PVR_DA_FBCDC_SHADOW_COUNT];
    struct pvr_draw_attr_fbcdc_fmt_stat fbcdc_fmts[PVR_DRAW_ATTR_FBCDC_FMT_SLOTS];
    uint32_t fbcdc_fmt_count;
 
@@ -612,6 +613,18 @@ pvr_volcanic_draw_attr_record_fbcdc(struct pvr_volcanic_draw_attr *da,
 }
 
 void
+pvr_volcanic_draw_attr_record_fbcdc_shadow(struct pvr_volcanic_draw_attr *da,
+                                           enum pvr_draw_attr_fbcdc_shadow op)
+{
+   if (!da || (uint32_t)op >= PVR_DA_FBCDC_SHADOW_COUNT)
+      return;
+
+   mtx_lock(&da->mtx);
+   da->fbcdc_shadow_counts[op]++;
+   mtx_unlock(&da->mtx);
+}
+
+void
 pvr_volcanic_draw_attr_get_summary(struct pvr_volcanic_draw_attr *da,
                                    struct pvr_draw_attr_summary *out)
 {
@@ -631,6 +644,8 @@ pvr_volcanic_draw_attr_get_summary(struct pvr_volcanic_draw_attr *da,
    memcpy(out->block_reason_counts, da->block_reason_counts,
           sizeof(out->block_reason_counts));
    memcpy(out->fbcdc_counts, da->fbcdc_counts, sizeof(out->fbcdc_counts));
+   memcpy(out->fbcdc_shadow_counts, da->fbcdc_shadow_counts,
+          sizeof(out->fbcdc_shadow_counts));
    out->fbcdc_top_fmt_count =
       pvr_draw_attr_sort_fbcdc_fmts_locked(da, out->fbcdc_top_fmts);
    out->draw_ring_count = da->draw_count;
@@ -766,11 +781,16 @@ pvr_volcanic_draw_attr_emit_summary_locked(struct pvr_volcanic_draw_attr *da)
          toff += (size_t)n;
       }
 
-      char line[576];
+      char line[704];
       snprintf(line, sizeof(line),
-               "fbcdc_rej acc=%" PRIu64 " rej=%" PRIu64 "(%s) top=%s",
+               "fbcdc_rej acc=%" PRIu64 " rej=%" PRIu64 "(%s) top=%s"
+               " shadow_alloc=%" PRIu64 " decompress=%" PRIu64
+               " recompress=%" PRIu64,
                fbcdc_acc, fbcdc_rej_total, roff ? rej_buf : "none",
-               toff ? top_buf : "none");
+               toff ? top_buf : "none",
+               da->fbcdc_shadow_counts[PVR_DA_FBCDC_SHADOW_ALLOC],
+               da->fbcdc_shadow_counts[PVR_DA_FBCDC_SHADOW_DECOMPRESS],
+               da->fbcdc_shadow_counts[PVR_DA_FBCDC_SHADOW_RECOMPRESS]);
 #ifdef __ANDROID__
       __android_log_write(ANDROID_LOG_INFO, PVR_DRAW_ATTR_LOG_TAG, line);
 #else
