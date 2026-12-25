@@ -125,6 +125,14 @@ struct pvr_descriptor_set {
    uint64_t *storage_image_sizes;
    uint32_t storage_image_size_count;
 
+   /* Host-side sampled/combined/texel BO ranges. Volcanic image meta holds
+    * TEXSTATE WORD2/WORD3, so draw-time hazard checks cannot recover size
+    * from the descriptor mapping.
+    */
+   uint64_t *sampled_image_addrs;
+   uint64_t *sampled_image_sizes;
+   uint32_t sampled_image_count;
+
    /* FBCDC images with STORAGE usage that descriptors in this set refer to, as
     * PVR_FBCDC_STORAGE_REF() per slot. Only tracked for application sets, and
     * not for update-after-bind bindings: these can change after recording, and

@@ -77,7 +77,7 @@ test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
          uint32_t w0 = 0U, w1 = 0U;
          memcpy(&w0, blob + off, sizeof(w0));
          memcpy(&w1, blob + off + 4U, sizeof(w1));
-         if (w0 == magic && w1 == 44U) {
+         if (w0 == magic && w1 == 45U) {
             out_entries[n++] = (struct test_cache_entry){
                .data_size_off = data_sz_off,
                .data_off = off,
@@ -36241,11 +36241,18 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
    LOAD_DEV(vkCmdEndRendering);
    LOAD_DEV(vkCmdPipelineBarrier2);
    LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdBindDescriptorSets);
    LOAD_DEV(vkCmdDraw);
    LOAD_DEV(vkCmdDispatch);
    LOAD_DEV(vkCmdFillBuffer);
    LOAD_DEV(vkCmdDrawIndirect);
    LOAD_DEV(vkCmdExecuteCommands);
+   LOAD_DEV(vkCreateSampler);
+   LOAD_DEV(vkDestroySampler);
+   LOAD_DEV(vkCreateDescriptorPool);
+   LOAD_DEV(vkDestroyDescriptorPool);
+   LOAD_DEV(vkAllocateDescriptorSets);
+   LOAD_DEV(vkUpdateDescriptorSets);
    LOAD_DEV(vkCreateRenderPass2);
    LOAD_DEV(vkDestroyRenderPass);
    LOAD_DEV(vkCreateFramebuffer);
@@ -36374,6 +36381,13 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
       }, NULL, &pipes[kind]) == VK_SUCCESS);
       assert(pvr_volcanic_pipeline_from_handle(pipes[kind])->graphics.vs_uses_non_ubo_desc ==
              (kind > DYNAMIC_UBO));
+      if (kind > DYNAMIC_UBO) {
+         const uint32_t binding = kind == TEXTURE ? 1U :
+                                  kind == SSBO ? 2U :
+                                  kind == STORAGE_IMAGE ? 3U : 4U;
+         assert(pvr_volcanic_pipeline_from_handle(pipes[kind])
+                   ->graphics.vs_non_ubo_bindings[0] & (1ULL << binding));
+      }
    }
    VkPipeline comp = VK_NULL_HANDLE;
    assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1U, &(VkComputePipelineCreateInfo){
@@ -36880,6 +36894,499 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
          p_vkDestroyFramebuffer(device, fbs[p], NULL);
          p_vkDestroyRenderPass(device, passes[p], NULL);
       }
+   }
+
+   /* Exact-BO VS non-UBO tracking: disjoint reads overlap, aliases wait. */
+   {
+      VkImage img2;
+      VkDeviceMemory img2_mem;
+      VkImageView view2;
+      create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
+                              p_vkAllocateMemory, p_vkBindImageMemory,
+                              p_vkCreateImageView, device, 0U, VK_FORMAT_R8G8B8A8_UNORM,
+                              VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1U,
+                              &img2, &img2_mem, &view2);
+      VkSampler sampler = VK_NULL_HANDLE;
+      assert(p_vkCreateSampler(device, &(VkSamplerCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+      }, NULL, &sampler) == VK_SUCCESS);
+      VkBuffer ssbo = VK_NULL_HANDLE;
+      assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = 256U,
+         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      }, NULL, &ssbo) == VK_SUCCESS);
+      VkMemoryRequirements ssbo_req;
+      p_vkGetBufferMemoryRequirements(device, ssbo, &ssbo_req);
+      VkDeviceMemory ssbo_mem = VK_NULL_HANDLE;
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = ssbo_req.size,
+         .memoryTypeIndex = (uint32_t)ffs((int)ssbo_req.memoryTypeBits) - 1U,
+      }, NULL, &ssbo_mem) == VK_SUCCESS);
+      assert(p_vkBindBufferMemory(device, ssbo, ssbo_mem, 0U) == VK_SUCCESS);
+      VkDescriptorPool dpool = VK_NULL_HANDLE;
+      assert(p_vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1U,
+         .poolSizeCount = 6U,
+         .pPoolSizes = (VkDescriptorPoolSize[]){
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1U },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U },
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U },
+            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1U },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1U },
+         },
+      }, NULL, &dpool) == VK_SUCCESS);
+      VkDescriptorSet dset = VK_NULL_HANDLE;
+      assert(p_vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dpool, .descriptorSetCount = 1U, .pSetLayouts = &set_layout,
+      }, &dset) == VK_SUCCESS);
+
+      const VkImageMemoryBarrier2 to_sample = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .image = img2,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      };
+
+      struct {
+         uint32_t kind;
+         VkImageView sampled;
+         VkBuffer storage;
+         bool poke_unknown;
+         bool poke_uab;
+         bool wait;
+      } bo_cases[] = {
+         { TEXTURE, view2, VK_NULL_HANDLE, false, false, false },
+         { TEXTURE, view, VK_NULL_HANDLE, false, false, true },
+         { SSBO, VK_NULL_HANDLE, ssbo, false, false, false },
+         { TEXTURE, view2, VK_NULL_HANDLE, true, false, true },
+         { TEXTURE, view2, VK_NULL_HANDLE, false, true, true },
+         { STORAGE_IMAGE, view2, VK_NULL_HANDLE, false, false, true },
+         { TEXTURE, VK_NULL_HANDLE, VK_NULL_HANDLE, false, false, true },
+      };
+      for (uint32_t i = 0U; i < ARRAY_SIZE(bo_cases); i++) {
+         VkWriteDescriptorSet writes[3];
+         uint32_t nwrites = 0U;
+         VkDescriptorImageInfo samp_info = {
+            .sampler = sampler,
+            .imageView = bo_cases[i].sampled ? bo_cases[i].sampled : view2,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         };
+         VkDescriptorBufferInfo ssbo_info = {
+            .buffer = bo_cases[i].storage ? bo_cases[i].storage : ssbo,
+            .range = 256U,
+         };
+         VkDescriptorImageInfo stor_info = {
+            .imageView = view2,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         };
+         if (bo_cases[i].kind == TEXTURE && bo_cases[i].sampled) {
+            writes[nwrites++] = (VkWriteDescriptorSet){
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = dset, .dstBinding = 1U, .descriptorCount = 1U,
+               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+               .pImageInfo = &samp_info,
+            };
+         } else if (bo_cases[i].kind == SSBO) {
+            writes[nwrites++] = (VkWriteDescriptorSet){
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = dset, .dstBinding = 2U, .descriptorCount = 1U,
+               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+               .pBufferInfo = &ssbo_info,
+            };
+         } else if (bo_cases[i].kind == STORAGE_IMAGE) {
+            writes[nwrites++] = (VkWriteDescriptorSet){
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = dset, .dstBinding = 3U, .descriptorCount = 1U,
+               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+               .pImageInfo = &stor_info,
+            };
+         }
+         if (nwrites)
+            p_vkUpdateDescriptorSets(device, nwrites, writes, 0U, NULL);
+
+         VkCommandBuffer cb = VK_NULL_HANDLE;
+         assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = pool, .commandBufferCount = 1U,
+         }, &cb) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+         /* Sync prior command buffers so pending_frag_write_unknown starts
+          * cleared for the tracked passes below (verified separately below).
+          */
+         p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1U,
+            .pMemoryBarriers = &(VkMemoryBarrier2){
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+            },
+         });
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(cb);
+         p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &to_sample,
+         });
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(cb);
+         const VkImageMemoryBarrier2 ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = all_stages,
+            .dstAccessMask = all_reads,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .image = img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+         };
+         p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib,
+         });
+         struct pvr_volcanic_cmd_buffer *drv = pvr_volcanic_cmd_buffer_from_handle(cb);
+         if (bo_cases[i].poke_unknown)
+            drv->pending_frag_write_unknown = true;
+         if (bo_cases[i].poke_uab)
+            ((struct pvr_descriptor_set *)pvr_descriptor_set_from_handle(dset))
+               ->layout->has_update_after_bind = true;
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[bo_cases[i].kind]);
+         if (bo_cases[i].sampled || bo_cases[i].storage ||
+             bo_cases[i].kind == STORAGE_IMAGE)
+            p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                      0U, 1U, &dset, 1U, &(uint32_t){ 0U });
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         const bool wait = drv->current_sub_cmd->geom_wait_frag;
+         p_vkCmdEndRendering(cb);
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         if (bo_cases[i].poke_uab)
+            ((struct pvr_descriptor_set *)pvr_descriptor_set_from_handle(dset))
+               ->layout->has_update_after_bind = false;
+         if (wait != bo_cases[i].wait)
+            fprintf(stderr, "vs-desc BO case %u: got %d want %d\n",
+                    i, wait, bo_cases[i].wait);
+         assert(wait == bo_cases[i].wait);
+      }
+
+      /* Disjoint VS texture reads still wait if the producer wrote memory or
+       * the consumer pipeline is GS/tess.
+       */
+      {
+         struct pvr_volcanic_pipeline *none =
+            pvr_volcanic_pipeline_from_handle(pipes[NONE]);
+         struct pvr_volcanic_pipeline *tex =
+            pvr_volcanic_pipeline_from_handle(pipes[TEXTURE]);
+         const bool saved_fs = none->graphics.fs_writes_memory;
+         const bool saved_gs = tex->graphics.has_gs;
+         const bool saved_tess = tex->graphics.is_tess;
+         p_vkUpdateDescriptorSets(device, 1U, &(VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = dset, .dstBinding = 1U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &(VkDescriptorImageInfo){
+               .sampler = sampler, .imageView = view2,
+               .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            },
+         }, 0U, NULL);
+
+         for (uint32_t n = 0U; n < 3U; n++) {
+            VkCommandBuffer cb = VK_NULL_HANDLE;
+            assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+               .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+               .commandPool = pool, .commandBufferCount = 1U,
+            }, &cb) == VK_SUCCESS);
+            assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+            p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = 1U,
+               .pMemoryBarriers = &(VkMemoryBarrier2){
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                  .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                  .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                  .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                  .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+               },
+            });
+            p_vkCmdBeginRendering(cb, &rendering);
+            p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+            p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+            p_vkCmdEndRendering(cb);
+            p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &to_sample,
+            });
+            none->graphics.fs_writes_memory = n == 0U;
+            p_vkCmdBeginRendering(cb, &rendering);
+            p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+            p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+            p_vkCmdEndRendering(cb);
+            none->graphics.fs_writes_memory = saved_fs;
+            p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .imageMemoryBarrierCount = 1U,
+               .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                  .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                  .dstStageMask = all_stages,
+                  .dstAccessMask = all_reads,
+                  .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  .image = img,
+                  .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+               },
+            });
+            tex->graphics.has_gs = n == 1U;
+            tex->graphics.is_tess = n == 2U;
+            p_vkCmdBeginRendering(cb, &rendering);
+            p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TEXTURE]);
+            p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                      0U, 1U, &dset, 1U, &(uint32_t){ 0U });
+            p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+            struct pvr_volcanic_cmd_buffer *drv =
+               pvr_volcanic_cmd_buffer_from_handle(cb);
+            if (n == 0U)
+               assert(drv->current_sub_cmd->geom_wait_frag);
+            p_vkCmdEndRendering(cb);
+            assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+            tex->graphics.has_gs = saved_gs;
+            tex->graphics.is_tess = saved_tess;
+            if (n != 0U) {
+               bool wait = drv->geom_wait_frag_pending;
+               list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv->sub_cmds, link) {
+                  if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+                     wait |= sc->geom_wait_frag;
+               }
+               assert(wait);
+            }
+         }
+      }
+
+      /* A full pending-write table fail-closes when the next pass adds a BO. */
+      {
+         VkWriteDescriptorSet samp = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = dset, .dstBinding = 1U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &(VkDescriptorImageInfo){
+               .sampler = sampler, .imageView = view2,
+               .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            },
+         };
+         p_vkUpdateDescriptorSets(device, 1U, &samp, 0U, NULL);
+         VkCommandBuffer cb = VK_NULL_HANDLE;
+         assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = pool, .commandBufferCount = 1U,
+         }, &cb) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(cb);
+         const VkImageMemoryBarrier2 ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = all_stages,
+            .dstAccessMask = all_reads,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .image = img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+         };
+         p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib,
+         });
+         struct pvr_volcanic_cmd_buffer *drv = pvr_volcanic_cmd_buffer_from_handle(cb);
+         drv->pending_frag_write_count = PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES;
+         for (uint8_t w = 0U; w < PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES; w++) {
+            drv->pending_frag_write_addrs[w] = 0x1000ULL + w;
+            drv->pending_frag_write_ends[w] = 0x1001ULL + w;
+         }
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(cb);
+         assert(drv->pending_frag_write_unknown);
+         p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib,
+         });
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TEXTURE]);
+         p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                   0U, 1U, &dset, 1U, &(uint32_t){ 0U });
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         assert(drv->current_sub_cmd->geom_wait_frag);
+         p_vkCmdEndRendering(cb);
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      }
+
+      /* Fresh command buffer starts with pending_frag_write_unknown = true so
+       * in-flight prior CBs force the first disjoint VS draw to wait; once
+       * that pass waits and clears unknown state, a subsequent pass overlaps.
+       */
+      {
+         p_vkUpdateDescriptorSets(device, 1U, &(VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = dset, .dstBinding = 1U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &(VkDescriptorImageInfo){
+               .sampler = sampler, .imageView = view2,
+               .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            },
+         }, 0U, NULL);
+         VkCommandBuffer cb = VK_NULL_HANDLE;
+         assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = pool, .commandBufferCount = 1U,
+         }, &cb) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+         struct pvr_volcanic_cmd_buffer *drv = pvr_volcanic_cmd_buffer_from_handle(cb);
+         assert(drv->pending_frag_write_unknown);
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(cb);
+         const VkImageMemoryBarrier2 ib = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = all_stages,
+            .dstAccessMask = all_reads,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .image = img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+         };
+         p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib,
+         });
+         /* Pass 2: unknown prior CB writes force wait (and clear unknown). */
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TEXTURE]);
+         p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                   0U, 1U, &dset, 1U, &(uint32_t){ 0U });
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         assert(drv->current_sub_cmd->geom_wait_frag);
+         p_vkCmdEndRendering(cb);
+         p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib,
+         });
+         /* Pass 3: only Pass 2 (img) is pending; disjoint view2 overlaps. */
+         p_vkCmdBeginRendering(cb, &rendering);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[TEXTURE]);
+         p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                   0U, 1U, &dset, 1U, &(uint32_t){ 0U });
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         assert(!drv->current_sub_cmd->geom_wait_frag);
+         p_vkCmdEndRendering(cb);
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      }
+
+      /* CopyDescriptorSets with srcArrayElement >= 64 must fail closed instead
+       * of aliasing into the next binding's sampled slot table.
+       */
+      {
+         VkDescriptorSetLayout copy_layout = VK_NULL_HANDLE;
+         assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 2U,
+            .pBindings = (VkDescriptorSetLayoutBinding[]){
+               { 0U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 65U,
+                 VK_SHADER_STAGE_VERTEX_BIT, NULL },
+               { 1U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U,
+                 VK_SHADER_STAGE_VERTEX_BIT, NULL },
+            },
+         }, NULL, &copy_layout) == VK_SUCCESS);
+         VkPipelineLayout copy_pl = VK_NULL_HANDLE;
+         assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1U, .pSetLayouts = &copy_layout,
+         }, NULL, &copy_pl) == VK_SUCCESS);
+         VkDescriptorPool copy_pool = VK_NULL_HANDLE;
+         assert(p_vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = 2U,
+            .poolSizeCount = 1U,
+            .pPoolSizes = &(VkDescriptorPoolSize){
+               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 132U,
+            },
+         }, NULL, &copy_pool) == VK_SUCCESS);
+         VkDescriptorSet sets[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+         assert(p_vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = copy_pool,
+            .descriptorSetCount = 2U,
+            .pSetLayouts = (VkDescriptorSetLayout[]){ copy_layout, copy_layout },
+         }, sets) == VK_SUCCESS);
+         p_vkUpdateDescriptorSets(device, 2U, (VkWriteDescriptorSet[]){
+            {
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = sets[0], .dstBinding = 0U, .dstArrayElement = 64U,
+               .descriptorCount = 1U,
+               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+               .pImageInfo = &(VkDescriptorImageInfo){
+                  .sampler = sampler, .imageView = view,
+                  .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               },
+            },
+            {
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = sets[0], .dstBinding = 1U, .dstArrayElement = 0U,
+               .descriptorCount = 1U,
+               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+               .pImageInfo = &(VkDescriptorImageInfo){
+                  .sampler = sampler, .imageView = view2,
+                  .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               },
+            },
+         }, 0U, NULL);
+         p_vkUpdateDescriptorSets(device, 0U, NULL, 1U, &(VkCopyDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+            .srcSet = sets[0], .srcBinding = 0U, .srcArrayElement = 64U,
+            .dstSet = sets[1], .dstBinding = 0U, .dstArrayElement = 0U,
+            .descriptorCount = 1U,
+         });
+         struct pvr_descriptor_set *dst_set =
+            (struct pvr_descriptor_set *)pvr_descriptor_set_from_handle(sets[1]);
+         assert(dst_set->sampled_image_count > 0U &&
+                dst_set->sampled_image_addrs[0] == 1U &&
+                dst_set->sampled_image_sizes[0] == 0U);
+         p_vkDestroyDescriptorPool(device, copy_pool, NULL);
+         p_vkDestroyPipelineLayout(device, copy_pl, NULL);
+         p_vkDestroyDescriptorSetLayout(device, copy_layout, NULL);
+      }
+
+      p_vkDestroyDescriptorPool(device, dpool, NULL);
+      p_vkDestroySampler(device, sampler, NULL);
+      p_vkDestroyBuffer(device, ssbo, NULL);
+      p_vkFreeMemory(device, ssbo_mem, NULL);
+      p_vkDestroyImageView(device, view2, NULL);
+      p_vkDestroyImage(device, img2, NULL);
+      p_vkFreeMemory(device, img2_mem, NULL);
    }
 
    p_vkDestroyCommandPool(device, pool, NULL);

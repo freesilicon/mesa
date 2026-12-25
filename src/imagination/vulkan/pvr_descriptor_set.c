@@ -548,6 +548,8 @@ static void pvr_free_descriptor_set(struct pvr_device *device,
    vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
    vk_free(&device->vk.alloc, set->storage_pck_info);
    vk_free(&device->vk.alloc, set->storage_image_sizes);
+   vk_free(&device->vk.alloc, set->sampled_image_addrs);
+   vk_free(&device->vk.alloc, set->sampled_image_sizes);
    vk_free(&device->vk.alloc, set->fbcdc_storage_refs);
    vk_free(&device->vk.alloc, set->mutable_types);
    if (set->tex_state_bo)
