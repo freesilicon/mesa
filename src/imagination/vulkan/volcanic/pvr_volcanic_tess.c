@@ -1137,7 +1137,7 @@ pvr_tess_rewrite_tes_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
             b, intr->def.num_components, 32,
             pvr_gs_addr_add_imm(b, ctx->pdesc_addr,
                                 offsetof(struct pvr_volcanic_tess_patch_desc, outer)),
-            .access = ACCESS_COHERENT, .align_mul = 4));
+            .access = ACCESS_NON_WRITEABLE, .align_mul = 4));
       return true;
 
    case nir_intrinsic_load_tess_level_inner:
@@ -1147,7 +1147,7 @@ pvr_tess_rewrite_tes_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
             b, intr->def.num_components, 32,
             pvr_gs_addr_add_imm(b, ctx->pdesc_addr,
                                 offsetof(struct pvr_volcanic_tess_patch_desc, inner)),
-            .access = ACCESS_COHERENT, .align_mul = 4));
+            .access = ACCESS_NON_WRITEABLE, .align_mul = 4));
       return true;
 
    case nir_intrinsic_load_per_vertex_input: {
@@ -1170,7 +1170,7 @@ pvr_tess_rewrite_tes_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
        */
       nir_def *addr = pvr_gs_addr_add(b, ctx->patch_ptr_va, nir_ishl_imm(b, dw_off, 2U));
       nir_def *val = nir_load_global_2x32(b, ncomps, 32, addr,
-         .access = ctx->eval_vs ? ACCESS_NON_WRITEABLE : ACCESS_COHERENT, .align_mul = 4);
+         .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
       nir_def_replace(&intr->def, intr->def.bit_size == 16U ? nir_u2u16(b, val) : val);
       return true;
    }
@@ -1192,7 +1192,7 @@ pvr_tess_rewrite_tes_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
             chans[c] = nir_load_global_2x32(
                b, 1, 32,
                pvr_gs_addr_add(b, ctx->pdesc_addr, nir_iadd_imm(b, byte_off, c * 4U)),
-               .access = ACCESS_COHERENT, .align_mul = 4);
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
          }
          nir_def_replace(&intr->def, nir_vec(b, chans, ncomps));
          return true;
@@ -1211,7 +1211,7 @@ pvr_tess_rewrite_tes_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
          nir_def *addr =
             pvr_gs_addr_add(b, ctx->patch_ptr_va, nir_ishl_imm(b, nir_iadd_imm(b, dw_off, c), 2U));
          nir_def *val = nir_load_global_2x32(b, 1, 32, addr,
-                                             .access = ACCESS_COHERENT, .align_mul = 4);
+                                             .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
          if (intr->def.bit_size == 16U)
             val = nir_u2u16(b, val);
          chans[c] = val;
@@ -1600,8 +1600,7 @@ pvr_tess_build_prefix_pipeline_mode(struct pvr_device *device,
          {
             if (mode == PVR_TESS_PREFIX_SCAN_BLOCKS) {
                nir_def *blk3 = nir_load_global_2x32(
-                  &b, 3, 32, pdesc_addr,
-                  .access = ACCESS_COHERENT, .align_mul = 16);
+                  &b, 3, 32, pdesc_addr, .align_mul = 16);
                nir_def *bv = nir_channel(&b, blk3, 0);
                nir_def *bi = nir_channel(&b, blk3, 1);
                nir_def *bw = nir_channel(&b, blk3, 2);
@@ -1614,7 +1613,7 @@ pvr_tess_build_prefix_pipeline_mode(struct pvr_device *device,
                   &b, 2, 32,
                   pvr_gs_addr_add_imm(&b, pdesc_addr,
                                       (uint32_t)offsetof(struct pvr_volcanic_tess_patch_desc, vtx_count)),
-                  .access = ACCESS_COHERENT, .align_mul = 8);
+                  .align_mul = 8);
                nir_def *npts = nir_channel(&b, counts2, 0);
                nir_def *nidx = nir_channel(&b, counts2, 1);
                nir_store_var(&b, pv_vars[j], npts, 1);
@@ -1921,7 +1920,7 @@ pvr_tess_build_prefix_add_pipeline(struct pvr_device *device,
       nir_def *blk_addr =
          pvr_gs_addr_add(&b, prefix_blocks_va, nir_imul_imm(&b, wg_id, 16U));
       nir_def *blk_off = nir_load_global_2x32(
-         &b, 2, 32, blk_addr, .access = ACCESS_COHERENT, .align_mul = 16);
+         &b, 2, 32, blk_addr, .access = ACCESS_NON_WRITEABLE, .align_mul = 16);
       nir_def *blk_v = nir_channel(&b, blk_off, 0);
       nir_def *blk_i = nir_channel(&b, blk_off, 1);
 
@@ -1950,8 +1949,7 @@ pvr_tess_build_prefix_add_pipeline(struct pvr_device *device,
             nir_push_if(&b, nir_ult(&b, p, patch_count));
             {
                nir_def *pd4 = nir_load_global_2x32(
-                  &b, 4, 32, pdesc_addr,
-                  .access = ACCESS_COHERENT, .align_mul = 16);
+                  &b, 4, 32, pdesc_addr, .align_mul = 16);
                nir_def *lb_v = nir_channel(&b, pd4, 0);
                nir_def *lb_i = nir_channel(&b, pd4, 1);
                nir_def *npts = nir_channel(&b, pd4, 2);
@@ -2256,6 +2254,7 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
          .k_idx = nir_load_param(&vb, 6),
       };
       struct util_dynarray vs_intrs = UTIL_DYNARRAY_INIT;
+      pvr_gs_coalesce_vs_load_inputs(vs_impl);
       pvr_gs_collect_intrinsics(vs_impl, &vs_intrs);
       util_dynarray_foreach (&vs_intrs, nir_intrinsic_instr *, intr_ptr) {
          pvr_gs_rewrite_vs_intrinsics(&vb, *intr_ptr, &rctx);
@@ -2810,7 +2809,7 @@ pvr_tess_build_pass3(struct pvr_device *device,
          }
          nir_def *coord_addr = pvr_gs_addr_add(&b, tess_coord_va, nir_ishl_imm(&b, vid, 4U));
          nir_def *coord3 = nir_load_global_2x32(&b, 3, 32, coord_addr,
-                                                .access = ACCESS_COHERENT, .align_mul = 16);
+                                                .access = ACCESS_NON_WRITEABLE, .align_mul = 16);
          nir_def *uv = nir_channels(&b, coord3, 0x3);
          nir_def *patch_idx = nir_channel(&b, coord3, 2);
          if (level) {
@@ -2961,7 +2960,7 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
                  &b, 1, 32,
                  pvr_gs_addr_add(&b, tess_ibo_va,
                                  nir_ishl_imm(&b, nir_iadd_imm(&b, nir_imul_imm(&b, prim_id, k_verts), k), 2U)),
-                 .access = ACCESS_COHERENT, .align_mul = 4);
+                 .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
          /* After TES, PrimitiveId identifies the patch, not the
           * generated primitive. All its vertices share the same patch
           * index in the tessellator's (u, v, patch, pad) records.
@@ -2970,7 +2969,7 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
             nir_def *addr = pvr_gs_addr_add(&b, coord_va, nir_ishl_imm(&b, vid, 4));
             nir_def *patch = nir_load_global_2x32(
                &b, 1, 32, pvr_gs_addr_add_imm(&b, addr, 8U),
-               .access = ACCESS_COHERENT, .align_mul = 4);
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
             nir_def *first_patch = pvr_gs_load_u32(
                &b, params_va, offsetof(struct pvr_volcanic_gs_params, first_patch));
             patch_id = nir_iadd(&b, first_patch, nir_umod(&b, patch, patches_per_instance));
@@ -2980,7 +2979,7 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
          for (uint32_t d = 0U; d < tes_out->total_dwords; d++) {
             nir_def *val = nir_load_global_2x32(
                &b, 1, 32, pvr_gs_addr_add_imm(&b, vtx_addr, d * 4U),
-               .access = ACCESS_COHERENT, .align_mul = 4);
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
             nir_store_deref(
                &b,
                nir_build_deref_array_imm(&b, arr_d, k * tes_out->total_dwords + d),
@@ -3148,6 +3147,8 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
          }
          pvr_gs_finalize_slot_table(&gs_out);
       }
+      pvr_gs_prune_dead_output_slots(&gs_out, fs_nir, gs_nir,
+                                     pipeline->graphics.is_library);
    } else {
       pvr_gs_collect_slots_from_shader_outputs(tes_nir, &tes_out, false);
       if (fs_nir) {
@@ -3185,6 +3186,8 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
          }
          pvr_gs_finalize_slot_table(&tes_out);
       }
+      pvr_gs_prune_dead_output_slots(&tes_out, fs_nir, tes_nir,
+                                     pipeline->graphics.is_library);
    }
 
    NIR_PASS(_, tcs_nir, nir_remove_dead_variables,

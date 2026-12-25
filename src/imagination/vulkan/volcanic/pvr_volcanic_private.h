@@ -2431,6 +2431,10 @@ VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device);
 /* Shared register slot for compute-lowered GS/Tess runtime parameter pointer. */
 #define PVR_VOLCANIC_GS_PARAMS_SH_START  8U
 #define PVR_VOLCANIC_GS_WORKGROUP_SIZE   64U
+#define PVR_VOLCANIC_GS_PREFIX_BLOCK_SLOTS PVR_VOLCANIC_GS_WORKGROUP_SIZE
+#define PVR_VOLCANIC_GS_PREFIX_SCAN_ITEMS 8U
+#define PVR_VOLCANIC_GS_PREFIX_SCAN_CHUNK \
+   (PVR_VOLCANIC_GS_WORKGROUP_SIZE * PVR_VOLCANIC_GS_PREFIX_SCAN_ITEMS)
 #define PVR_VOLCANIC_TESS_WORKGROUP_SIZE 64U
 #define PVR_VOLCANIC_TESS_PREFIX_ITEMS 8U
 #define PVR_VOLCANIC_TESS_PREFIX_BLOCK_PATCHES \
@@ -2498,7 +2502,8 @@ struct pvr_volcanic_gs_compact_params {
    uint32_t width;
    uint32_t ibo_cap_verts;
    uint32_t ibo_size_bytes;
-   uint32_t pad[3];
+   uint32_t block_count;
+   uint64_t prefix_blocks_va;
 };
 
 /* The compute job owns disjoint slots in logical invocation order. Once
@@ -2613,6 +2618,10 @@ struct pvr_gs_vs_rewrite_ctx {
    nir_def *first_inst;
    nir_def *draw_id;
    nir_def *k_idx;
+   nir_def *vbo_addr[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   nir_def *vbo_stride[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   nir_def *vbo_size[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   nir_def *vbo_has[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
 };
 
 struct pvr_gs_body_rewrite_ctx {
@@ -2648,7 +2657,12 @@ void pvr_gs_add_var_slots(struct pvr_gs_slot_table *tbl,
                           const nir_variable *var,
                           bool arrayed_io);
 void pvr_gs_finalize_slot_table(struct pvr_gs_slot_table *tbl);
+void pvr_gs_prune_dead_output_slots(struct pvr_gs_slot_table *tbl,
+                                    nir_shader *fs_nir,
+                                    const nir_shader *producer_nir,
+                                    bool is_library);
 void pvr_gs_collect_intrinsics(nir_function_impl *impl, struct util_dynarray *out);
+void pvr_gs_coalesce_vs_load_inputs(nir_function_impl *vs_impl);
 void pvr_gs_collect_slots_from_shader_inputs(const nir_shader *nir,
                                              struct pvr_gs_slot_table *tbl,
                                              bool include_pos_fallback,
@@ -2725,7 +2739,9 @@ VkResult pvr_volcanic_build_gs_shaders(
 
 VkResult pvr_volcanic_get_gs_compact_pipelines(
    struct pvr_device *device,
-   struct pvr_volcanic_pipeline **prefix_out,
+   struct pvr_volcanic_pipeline **prefix_block_out,
+   struct pvr_volcanic_pipeline **prefix_scan_blocks_out,
+   struct pvr_volcanic_pipeline **prefix_add_out,
    struct pvr_volcanic_pipeline **idx_fill_out);
 
 VkResult pvr_volcanic_get_gs_compact_fused_pipeline(

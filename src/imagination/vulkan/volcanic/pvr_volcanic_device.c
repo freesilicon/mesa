@@ -1375,12 +1375,29 @@ err_free_list_destroy:
          NULL);
       device->volcanic.tess_prefix_add_pipeline = NULL;
    }
-   if (device->volcanic.gs_prefix_pipeline) {
+   if (device->volcanic.gs_prefix_block_pipeline) {
       PVR_PER_ARCH(DestroyPipeline)(
          pvr_device_to_handle(device),
-         pvr_volcanic_pipeline_to_handle(device->volcanic.gs_prefix_pipeline),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_block_pipeline),
          NULL);
-      device->volcanic.gs_prefix_pipeline = NULL;
+      device->volcanic.gs_prefix_block_pipeline = NULL;
+   }
+   if (device->volcanic.gs_prefix_scan_blocks_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_scan_blocks_pipeline),
+         NULL);
+      device->volcanic.gs_prefix_scan_blocks_pipeline = NULL;
+   }
+   if (device->volcanic.gs_prefix_add_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_add_pipeline),
+         NULL);
+      device->volcanic.gs_prefix_add_pipeline = NULL;
    }
    if (device->volcanic.gs_idx_fill_pipeline) {
       PVR_PER_ARCH(DestroyPipeline)(
@@ -1475,12 +1492,29 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
          NULL);
       device->volcanic.tess_prefix_add_pipeline = NULL;
    }
-   if (device->volcanic.gs_prefix_pipeline) {
+   if (device->volcanic.gs_prefix_block_pipeline) {
       PVR_PER_ARCH(DestroyPipeline)(
          pvr_device_to_handle(device),
-         pvr_volcanic_pipeline_to_handle(device->volcanic.gs_prefix_pipeline),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_block_pipeline),
          NULL);
-      device->volcanic.gs_prefix_pipeline = NULL;
+      device->volcanic.gs_prefix_block_pipeline = NULL;
+   }
+   if (device->volcanic.gs_prefix_scan_blocks_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_scan_blocks_pipeline),
+         NULL);
+      device->volcanic.gs_prefix_scan_blocks_pipeline = NULL;
+   }
+   if (device->volcanic.gs_prefix_add_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_add_pipeline),
+         NULL);
+      device->volcanic.gs_prefix_add_pipeline = NULL;
    }
    if (device->volcanic.gs_idx_fill_pipeline) {
       PVR_PER_ARCH(DestroyPipeline)(

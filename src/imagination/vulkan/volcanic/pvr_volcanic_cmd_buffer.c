@@ -16899,6 +16899,7 @@ pvr_volcanic_fill_gs_params(const struct pvr_volcanic_cmd_buffer *cmd,
 struct pvr_volcanic_gs_compact_op {
    uint64_t params_va;
    uint32_t groups;
+   uint32_t prefix_blocks;
    bool fused;
    struct pvr_volcanic_gs_compact_params fused_params;
 };
@@ -16925,14 +16926,18 @@ pvr_volcanic_flush_gs_compact_batch(struct pvr_volcanic_cmd_buffer *cmd,
    }
 
    struct pvr_volcanic_pipeline *fused_pipe = NULL;
-   struct pvr_volcanic_pipeline *prefix_pipe = NULL;
+   struct pvr_volcanic_pipeline *prefix_block_pipe = NULL;
+   struct pvr_volcanic_pipeline *prefix_scan_pipe = NULL;
+   struct pvr_volcanic_pipeline *prefix_add_pipe = NULL;
    struct pvr_volcanic_pipeline *idx_fill_pipe = NULL;
    VkResult res = VK_SUCCESS;
    if (fused_count > 0U)
       res = pvr_volcanic_get_gs_compact_fused_pipeline(cmd->device, &fused_pipe);
    if (res == VK_SUCCESS && large_count > 0U) {
       res = pvr_volcanic_get_gs_compact_pipelines(cmd->device,
-                                                  &prefix_pipe,
+                                                  &prefix_block_pipe,
+                                                  &prefix_scan_pipe,
+                                                  &prefix_add_pipe,
                                                   &idx_fill_pipe);
    }
    if (res != VK_SUCCESS) {
@@ -16943,53 +16948,99 @@ pvr_volcanic_flush_gs_compact_batch(struct pvr_volcanic_cmd_buffer *cmd,
 
    /* Emit a single CDM fence after all Pass 1 dispatches. Small-slot draws
     * (slot_count <= 64) run in one fused dispatch(N, 1, 1) with no offsets
-    * buffer and no second fence; larger draws fall back to prefix + idx_fill.
+    * buffer and no second fence; larger draws run a 2-level parallel prefix
+    * scan (block_scan -> scan_blocks -> add_block_totals) followed by idx_fill.
+    * Dispatches within each compaction phase operate on disjoint per-draw
+    * scratch buffers and overlap via cdm_batch_independent.
     */
    pvr_volcanic_emit_cdm_fence(cmd, gs_sub);
 
-   if (fused_count > 0U && cmd->status == VK_SUCCESS) {
-      struct pvr_volcanic_gs_compact_params stack_params[64];
-      struct pvr_volcanic_gs_compact_params *params_buf = stack_params;
-      if (fused_count > ARRAY_SIZE(stack_params)) {
-         params_buf = malloc((size_t)fused_count * sizeof(*params_buf));
-         if (!params_buf) {
-            cmd->status = vk_error(cmd->device, VK_ERROR_OUT_OF_HOST_MEMORY);
-            util_dynarray_clear(&gs_sub->gs_compact_ops);
-            return;
+   if ((fused_count > 0U || large_count > 0U) && cmd->status == VK_SUCCESS) {
+      gs_sub->cdm_batch_independent = true;
+      if (fused_count > 0U) {
+         struct pvr_volcanic_gs_compact_params stack_params[64];
+         struct pvr_volcanic_gs_compact_params *params_buf = stack_params;
+         if (fused_count > ARRAY_SIZE(stack_params)) {
+            params_buf = malloc((size_t)fused_count * sizeof(*params_buf));
+            if (!params_buf) {
+               gs_sub->cdm_batch_independent = false;
+               cmd->status = vk_error(cmd->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+               util_dynarray_clear(&gs_sub->gs_compact_ops);
+               return;
+            }
+         }
+         uint32_t idx = 0U;
+         util_dynarray_foreach (&gs_sub->gs_compact_ops,
+                                struct pvr_volcanic_gs_compact_op, op) {
+            if (op->fused)
+               params_buf[idx++] = op->fused_params;
+         }
+         for (uint32_t off = 0U; off < fused_count && cmd->status == VK_SUCCESS; ) {
+            const uint32_t chunk = MIN2(fused_count - off, 65535U);
+            pvr_dev_addr_t batch_va = PVR_DEV_ADDR_INVALID;
+            if (!pvr_volcanic_cmd_upload(cmd, (size_t)chunk * sizeof(*params_buf),
+                                         64U, params_buf + off, &batch_va))
+               break;
+            pvr_volcanic_emit_compute_dispatch(cmd, gs_sub, fused_pipe,
+                                               chunk, 1U, 1U, false, batch_va.addr);
+            off += chunk;
+         }
+         if (params_buf != stack_params)
+            free(params_buf);
+      }
+
+      if (large_count > 0U && cmd->status == VK_SUCCESS) {
+         /* Phase 2a: parallel per-block exclusive prefix scan + block totals. */
+         util_dynarray_foreach (&gs_sub->gs_compact_ops,
+                                struct pvr_volcanic_gs_compact_op, op) {
+            if (op->fused)
+               continue;
+            pvr_volcanic_emit_compute_dispatch(cmd, gs_sub, prefix_block_pipe,
+                                               op->prefix_blocks, 1U, 1U, false,
+                                               op->params_va);
+            if (cmd->status != VK_SUCCESS)
+               break;
          }
       }
-      uint32_t idx = 0U;
-      util_dynarray_foreach (&gs_sub->gs_compact_ops,
-                             struct pvr_volcanic_gs_compact_op, op) {
-         if (op->fused)
-            params_buf[idx++] = op->fused_params;
-      }
-      for (uint32_t off = 0U; off < fused_count && cmd->status == VK_SUCCESS; ) {
-         const uint32_t chunk = MIN2(fused_count - off, 65535U);
-         pvr_dev_addr_t batch_va = PVR_DEV_ADDR_INVALID;
-         if (!pvr_volcanic_cmd_upload(cmd, (size_t)chunk * sizeof(*params_buf),
-                                      64U, params_buf + off, &batch_va))
-            break;
-         pvr_volcanic_emit_compute_dispatch(cmd, gs_sub, fused_pipe,
-                                            chunk, 1U, 1U, false, batch_va.addr);
-         off += chunk;
-      }
-      if (params_buf != stack_params)
-         free(params_buf);
+      gs_sub->cdm_batch_independent = false;
    }
 
    if (large_count > 0U && cmd->status == VK_SUCCESS) {
+      /* Phase 2b: single-WG exclusive scan of block totals + draw_cmd write. */
+      pvr_volcanic_emit_cdm_fence(cmd, gs_sub);
+      gs_sub->cdm_batch_independent = true;
       util_dynarray_foreach (&gs_sub->gs_compact_ops,
                              struct pvr_volcanic_gs_compact_op, op) {
          if (op->fused)
             continue;
-         pvr_volcanic_emit_compute_dispatch(cmd, gs_sub, prefix_pipe,
+         pvr_volcanic_emit_compute_dispatch(cmd, gs_sub, prefix_scan_pipe,
                                             1U, 1U, 1U, false, op->params_va);
          if (cmd->status != VK_SUCCESS)
             break;
       }
+      gs_sub->cdm_batch_independent = false;
+
       if (cmd->status == VK_SUCCESS) {
+         /* Phase 2c: parallel add of exclusive block offsets into offsets_va. */
          pvr_volcanic_emit_cdm_fence(cmd, gs_sub);
+         gs_sub->cdm_batch_independent = true;
+         util_dynarray_foreach (&gs_sub->gs_compact_ops,
+                                struct pvr_volcanic_gs_compact_op, op) {
+            if (op->fused)
+               continue;
+            pvr_volcanic_emit_compute_dispatch(cmd, gs_sub, prefix_add_pipe,
+                                               op->prefix_blocks, 1U, 1U, false,
+                                               op->params_va);
+            if (cmd->status != VK_SUCCESS)
+               break;
+         }
+         gs_sub->cdm_batch_independent = false;
+      }
+
+      if (cmd->status == VK_SUCCESS) {
+         /* Phase 2d: parallel dense 32-bit IBO fill. */
+         pvr_volcanic_emit_cdm_fence(cmd, gs_sub);
+         gs_sub->cdm_batch_independent = true;
          util_dynarray_foreach (&gs_sub->gs_compact_ops,
                                 struct pvr_volcanic_gs_compact_op, op) {
             if (op->fused)
@@ -17000,8 +17051,10 @@ pvr_volcanic_flush_gs_compact_batch(struct pvr_volcanic_cmd_buffer *cmd,
             if (cmd->status != VK_SUCCESS)
                break;
          }
+         gs_sub->cdm_batch_independent = false;
       }
    }
+   gs_sub->gs_prev_may_alias_mem = false;
    util_dynarray_clear(&gs_sub->gs_compact_ops);
 }
 
@@ -17048,6 +17101,9 @@ pvr_volcanic_try_record_direct_gs_hw_indirect(struct pvr_volcanic_cmd_buffer *cm
       return false;
 
    const bool use_fused = slots64 <= PVR_VOLCANIC_GS_WORKGROUP_SIZE;
+   const uint32_t prefix_blocks = use_fused
+      ? 0U
+      : DIV_ROUND_UP((uint32_t)slots64, PVR_VOLCANIC_GS_PREFIX_BLOCK_SLOTS);
    const uint64_t total_cap = 64ULL << 20;
    const uint64_t cap_verts64 = slots64 * (uint64_t)capacity;
    const uint64_t stride64 = (uint64_t)out_dwords * 4ULL;
@@ -17059,13 +17115,17 @@ pvr_volcanic_try_record_direct_gs_hw_indirect(struct pvr_volcanic_cmd_buffer *cm
    const uint64_t offsets_bytes = use_fused
       ? 0ULL
       : ALIGN_POT(MAX2(slots64 * sizeof(uint32_t), 64ULL), 64ULL);
+   const uint64_t prefix_blocks_bytes = use_fused
+      ? 0ULL
+      : ALIGN_POT(MAX2((uint64_t)prefix_blocks * 8ULL, 64ULL), 64ULL);
    const uint64_t slot_vbo_bytes =
       ALIGN_POT(MAX2(cap_verts64 * stride64, 64ULL), 64ULL);
    const uint64_t ibo_raw_bytes = cap_verts64 * 4ULL;
    const uint64_t ibo_bytes = ALIGN_POT(MAX2(ibo_raw_bytes, 64ULL), 64ULL);
    const uint64_t draw_cmd_bytes = 64ULL;
    if (ibo_raw_bytes > UINT32_MAX ||
-       counts_bytes + offsets_bytes + slot_vbo_bytes + ibo_bytes + draw_cmd_bytes > total_cap)
+       counts_bytes + offsets_bytes + prefix_blocks_bytes + slot_vbo_bytes +
+          ibo_bytes + draw_cmd_bytes > total_cap)
       return false;
 
    struct pvr_volcanic_sub_cmd *gfx_sub = ensure_graphics_sub_cmd(cmd);
@@ -17084,21 +17144,24 @@ pvr_volcanic_try_record_direct_gs_hw_indirect(struct pvr_volcanic_cmd_buffer *cm
       if (pvr_volcanic_get_gs_compact_fused_pipeline(cmd->device, &fused_pipe) != VK_SUCCESS)
          return false;
    } else {
-      struct pvr_volcanic_pipeline *prefix_pipe = NULL;
+      struct pvr_volcanic_pipeline *pb = NULL, *ps = NULL, *pa = NULL;
       struct pvr_volcanic_pipeline *idx_fill_pipe = NULL;
-      if (pvr_volcanic_get_gs_compact_pipelines(cmd->device, &prefix_pipe,
+      if (pvr_volcanic_get_gs_compact_pipelines(cmd->device, &pb, &ps, &pa,
                                                 &idx_fill_pipe) != VK_SUCCESS)
          return false;
    }
 
    uint64_t counts_va = 0ULL;
    uint64_t offsets_va = 0ULL;
+   uint64_t prefix_blocks_va = 0ULL;
    uint64_t slot_vbo_va = 0ULL;
    uint64_t ibo_va = 0ULL;
    uint64_t draw_cmd_va = 0ULL;
    if (pvr_volcanic_alloc_tess_gpu(cmd, counts_bytes, &counts_va) != VK_SUCCESS ||
        (!use_fused &&
         pvr_volcanic_alloc_tess_gpu(cmd, offsets_bytes, &offsets_va) != VK_SUCCESS) ||
+       (!use_fused &&
+        pvr_volcanic_alloc_tess_gpu(cmd, prefix_blocks_bytes, &prefix_blocks_va) != VK_SUCCESS) ||
        pvr_volcanic_alloc_tess_gpu(cmd, slot_vbo_bytes, &slot_vbo_va) != VK_SUCCESS ||
        pvr_volcanic_alloc_tess_gpu(cmd, ibo_bytes, &ibo_va) != VK_SUCCESS ||
        pvr_volcanic_alloc_tess_gpu(cmd, draw_cmd_bytes, &draw_cmd_va) != VK_SUCCESS) {
@@ -17123,6 +17186,8 @@ pvr_volcanic_try_record_direct_gs_hw_indirect(struct pvr_volcanic_cmd_buffer *cm
       .width = width,
       .ibo_cap_verts = (uint32_t)cap_verts64,
       .ibo_size_bytes = (uint32_t)ibo_raw_bytes,
+      .block_count = prefix_blocks,
+      .prefix_blocks_va = prefix_blocks_va,
    };
 
    pvr_dev_addr_t gs_params_addr = PVR_DEV_ADDR_INVALID;
@@ -17141,6 +17206,36 @@ pvr_volcanic_try_record_direct_gs_hw_indirect(struct pvr_volcanic_cmd_buffer *cm
    if (gs_sub->tess_batch_ops.size > 0U)
       pvr_volcanic_flush_tess_batch(cmd, gs_sub);
 
+   const bool had_batched_gs = gs_sub->gs_compact_ops.size > 0U;
+   const bool cur_uses_shared_scratch =
+      pipe->graphics.gs_cs_pipeline->compute.scratch_info.count > 0U ||
+      pipe->graphics.gs_cs_pipeline->compute.spill_size > 0U;
+   const bool cur_may_alias =
+      pvr_volcanic_gs_may_alias_mem(cmd, pipe) || cur_uses_shared_scratch;
+   const bool need_pass1_fence =
+      gs_sub->dispatch_count > 0U &&
+      (gfx_sub->uses_barrier || gs_sub->barrier_pending ||
+       gs_sub->gs_prev_may_alias_mem || cur_may_alias);
+   if (need_pass1_fence)
+      pvr_volcanic_emit_cdm_fence(cmd, gs_sub);
+
+   const bool batch_independent =
+      had_batched_gs && !need_pass1_fence &&
+      !gfx_sub->uses_barrier && !gs_sub->barrier_pending &&
+      !gs_sub->gs_prev_may_alias_mem && !cur_may_alias;
+
+   const uint32_t groups = DIV_ROUND_UP(slots, PVR_VOLCANIC_GS_WORKGROUP_SIZE);
+   /* Pass 1: fused VS+GS compute dispatch into disjoint per-slot VBO + counts.
+    * Defer compaction until gs_sub flush so all direct GS draws in the pass
+    * share one CDM compaction fence (and one fused dispatch when slots <= 64).
+    */
+   gs_sub->cdm_batch_independent = batch_independent;
+   pvr_volcanic_emit_compute_dispatch(cmd, gs_sub, pipe->graphics.gs_cs_pipeline,
+                                      groups, 1U, 1U, true, gs_params_addr.addr);
+   gs_sub->cdm_batch_independent = false;
+   if (cmd->status != VK_SUCCESS)
+      return true;
+
    struct pvr_volcanic_gs_compact_op *op =
       util_dynarray_grow(&gs_sub->gs_compact_ops,
                          struct pvr_volcanic_gs_compact_op, 1);
@@ -17148,25 +17243,10 @@ pvr_volcanic_try_record_direct_gs_hw_indirect(struct pvr_volcanic_cmd_buffer *cm
       cmd->status = vk_error(cmd->device, VK_ERROR_OUT_OF_HOST_MEMORY);
       return true;
    }
-
-   const bool cur_may_alias = pvr_volcanic_gs_may_alias_mem(cmd, pipe);
-   if (gs_sub->dispatch_count > 0U &&
-       (gfx_sub->uses_barrier || gs_sub->gs_prev_may_alias_mem || cur_may_alias)) {
-      pvr_volcanic_emit_cdm_fence(cmd, gs_sub);
-   }
-
-   const uint32_t groups = DIV_ROUND_UP(slots, PVR_VOLCANIC_GS_WORKGROUP_SIZE);
-   /* Pass 1: fused VS+GS compute dispatch into disjoint per-slot VBO + counts.
-    * Defer compaction until gs_sub flush so all direct GS draws in the pass
-    * share one CDM compaction fence (and one fused dispatch when slots <= 64).
-    */
-   pvr_volcanic_emit_compute_dispatch(cmd, gs_sub, pipe->graphics.gs_cs_pipeline,
-                                      groups, 1U, 1U, true, gs_params_addr.addr);
-   if (cmd->status != VK_SUCCESS)
-      return true;
    *op = (struct pvr_volcanic_gs_compact_op){
       .params_va = compact_params_addr.addr,
       .groups = groups,
+      .prefix_blocks = prefix_blocks,
       .fused = use_fused,
       .fused_params = use_fused ? compact_params
                                 : (struct pvr_volcanic_gs_compact_params){ 0 },
@@ -18176,15 +18256,26 @@ pvr_volcanic_run_gs(struct pvr_volcanic_cmd_buffer *work,
          pvr_volcanic_init_work_compute_sub(work, &batch->comp);
          batch->comp_initialized = true;
       }
-      const bool cur_may_alias = pvr_volcanic_gs_may_alias_mem(work, pipe);
-      if (batch->comp.dispatch_count > 0U &&
-          (batch->sub->uses_barrier || batch->prev_may_alias_mem || cur_may_alias)) {
+      const bool cur_uses_shared_scratch =
+         pipe->graphics.gs_cs_pipeline->compute.scratch_info.count > 0U ||
+         pipe->graphics.gs_cs_pipeline->compute.spill_size > 0U;
+      const bool cur_may_alias =
+         pvr_volcanic_gs_may_alias_mem(work, pipe) || cur_uses_shared_scratch;
+      const bool need_batch_fence =
+         batch->comp.dispatch_count > 0U &&
+         (batch->sub->uses_barrier || batch->comp.barrier_pending ||
+          batch->prev_may_alias_mem || cur_may_alias);
+      if (need_batch_fence)
          pvr_volcanic_emit_cdm_fence(work, &batch->comp);
-      }
+      batch->comp.cdm_batch_independent =
+         batch->comp.dispatch_count > 0U && !need_batch_fence &&
+         !batch->sub->uses_barrier && !batch->comp.barrier_pending &&
+         !batch->prev_may_alias_mem && !cur_may_alias;
       pvr_volcanic_emit_compute_dispatch(
          work, &batch->comp, pipe->graphics.gs_cs_pipeline,
          DIV_ROUND_UP(params->slot_count, PVR_VOLCANIC_GS_WORKGROUP_SIZE),
          1, 1, true, addr.addr);
+      batch->comp.cdm_batch_independent = false;
       if (work->status != VK_SUCCESS)
          return work->status;
 

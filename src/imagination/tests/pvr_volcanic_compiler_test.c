@@ -24821,6 +24821,143 @@ int main(void)
                           "9d ADD64_32 elides carry ICMP on +0 and keeps carry + direct SLOT add on +0x30");
                ralloc_free(nir.shader);
             }
+            /* GS pre-pass modernization codegen checks:
+             * 1. Post-fence post_gs_vs vec4 loads emit cached 16B DMA.LD (zero LD_BYPASS).
+             * 2. Vectorized vec4 VBO load + constant-width-3 umul_high specialization +
+             *    coherent vec4 GS vertex store emit cached 16B DMA.LD and coherent 16B DMA.ST.
+             */
+            {
+               nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                              pco_ctx_nir_options(volcanic_ctx),
+                                                              "volcanic_post_gs_vs_cached_ld");
+               b.shader->info.internal = false;
+               nir_def *vbo_va = nir_load_preamble(&b, 2, 32, .base = 0U);
+               nir_def *vid = nir_load_vertex_id(&b);
+               nir_def *off = nir_imul_imm(&b, vid, 32U);
+               nir_def *addr0 = nir_build_addr_iadd(&b, vbo_va,
+                                                    nir_address_format_2x32bit_global,
+                                                    nir_var_mem_global, off);
+               nir_def *addr1 = nir_build_addr_iadd(&b, addr0,
+                                                    nir_address_format_2x32bit_global,
+                                                    nir_var_mem_global, nir_imm_int(&b, 16U));
+               nir_def *pos = nir_load_global_2x32(&b, 4, 32, addr0,
+                                                   .access = ACCESS_NON_WRITEABLE,
+                                                   .align_mul = 4);
+               nir_def *col = nir_load_global_2x32(&b, 4, 32, addr1,
+                                                   .access = ACCESS_NON_WRITEABLE,
+                                                   .align_mul = 4);
+               nir_variable *pos_out = nir_variable_create(b.shader, nir_var_shader_out,
+                                                           glsl_vec4_type(), "gl_Position");
+               pos_out->data.location = VARYING_SLOT_POS;
+               nir_variable *col_out = nir_variable_create(b.shader, nir_var_shader_out,
+                                                           glsl_vec4_type(), "out_col");
+               col_out->data.location = VARYING_SLOT_VAR0;
+               nir_store_var(&b, pos_out, pos, 0xf);
+               nir_store_var(&b, col_out, col, 0xf);
+
+               pco_data data = {
+                  .common = {
+                     .preamble = { .start = 0U, .count = 2U },
+                     .shareds = 2U,
+                  },
+               };
+               pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+               pco_lower_nir(volcanic_ctx, b.shader, &data);
+               pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+               data.vs.varyings[VARYING_SLOT_POS] = (pco_range){ .start = 0U, .count = 4U };
+               data.vs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 4U, .count = 4U };
+               data.vs.vtxouts = 8U;
+               data.common.sys_vals[SYSTEM_VALUE_VERTEX_ID] = (pco_range){ .start = 0U, .count = 1U };
+               data.common.vtxins = 1U;
+
+               pco_shader *shader = pco_trans_nir(volcanic_ctx, b.shader, &data, b.shader);
+               assert(shader != NULL);
+               pco_process_ir(volcanic_ctx, shader);
+               pco_encode_ir(volcanic_ctx, shader);
+               test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                          "post_gs_vs cached vec4 load encode OK");
+
+               const uint32_t *words = pco_shader_binary_data(shader);
+               const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+               validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+               unsigned ld_16_cached = 0U, ld_bypass = 0U;
+               for (unsigned off_dw = 0U; off_dw < count;) {
+                  unsigned len = pco_volcanic_packet_len(words + off_dw, count - off_dw);
+                  if (pco_volcanic_classify_w0(words[off_dw]) == PCO_VOLCANIC_FAM_DMA) {
+                     struct pco_volcanic_dma dma = { 0 };
+                     assert(pco_volcanic_decode_dma(words + off_dw, len, &dma, NULL));
+                     if (dma.op == PCO_VOLCANIC_DMA_LD) {
+                        if (dma.cache_bypass || dma.cache_coherent)
+                           ld_bypass++;
+                        else if (dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                                 dma.burst_bytes.index == 16U)
+                           ld_16_cached++;
+                     }
+                  }
+                  off_dw += len;
+               }
+               test_check(ld_16_cached >= 2U && ld_bypass == 0U,
+                          "post_gs_vs emits cached 16B DMA.LD with zero LD_BYPASS");
+               ralloc_free(b.shader);
+            }
+            {
+               nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                              pco_ctx_nir_options(volcanic_ctx),
+                                                              "volcanic_gs_vec4_io_and_w3");
+               b.shader->info.internal = false;
+               b.shader->info.workgroup_size[0] = 64U;
+               b.shader->info.workgroup_size[1] = 1U;
+               b.shader->info.workgroup_size[2] = 1U;
+               nir_def *lane = nir_load_local_invocation_index(&b);
+               nir_def *src_base = nir_vec2(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, lane, 4U), 0x1000U),
+                                            nir_imm_int(&b, 0U));
+               nir_def *dst_base = nir_vec2(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, lane, 4U), 0x2000U),
+                                            nir_imm_int(&b, 0U));
+               nir_def *v4 = nir_load_global_2x32(&b, 4, 32, src_base,
+                                                  .access = ACCESS_NON_WRITEABLE,
+                                                  .align_mul = 4);
+               nir_def *c0 = nir_channel(&b, v4, 0);
+               nir_def *q3 = nir_ushr_imm(&b, nir_umul_high(&b, c0, nir_imm_int(&b, 0xAAAAAAABU)), 1U);
+               nir_def *w3 = nir_imul_imm(&b, q3, 3U);
+               nir_def *out4 = nir_vec4(&b, w3,
+                                        nir_channel(&b, v4, 1),
+                                        nir_channel(&b, v4, 2),
+                                        nir_channel(&b, v4, 3));
+               nir_store_global_2x32(&b, out4, dst_base,
+                                     .write_mask = 0xf, .access = ACCESS_COHERENT,
+                                     .align_mul = 4);
+
+               pco_data data = { 0 };
+               pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, b.shader);
+               test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                          "GS vec4 VBO load + width-3 umul_high + coherent vec4 store encode OK");
+               const uint32_t *words = pco_shader_binary_data(shader);
+               const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+               validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+               unsigned ld_16_cached = 0U, ld_bypass = 0U, st_16_coh = 0U;
+               for (unsigned off_dw = 0U; off_dw < count;) {
+                  unsigned len = pco_volcanic_packet_len(words + off_dw, count - off_dw);
+                  if (pco_volcanic_classify_w0(words[off_dw]) == PCO_VOLCANIC_FAM_DMA) {
+                     struct pco_volcanic_dma dma = { 0 };
+                     assert(pco_volcanic_decode_dma(words + off_dw, len, &dma, NULL));
+                     if (dma.op == PCO_VOLCANIC_DMA_LD) {
+                        if (dma.cache_bypass || dma.cache_coherent)
+                           ld_bypass++;
+                        else if (dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                                 dma.burst_bytes.index == 16U)
+                           ld_16_cached++;
+                     } else if (dma.op == PCO_VOLCANIC_DMA_ST && dma.cache_coherent &&
+                                dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                                dma.burst_bytes.index == 16U) {
+                        st_16_coh++;
+                     }
+                  }
+                  off_dw += len;
+               }
+               test_check(ld_16_cached >= 1U && ld_bypass == 0U && st_16_coh >= 1U,
+                          "GS compute vec4 VBO load (cached) and coherent vec4 store emit 16B DMA bursts");
+               ralloc_free(b.shader);
+            }
          }
       }
    }
