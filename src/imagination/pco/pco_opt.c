@@ -345,6 +345,8 @@ static bool volcanic_alu_accepts_imm(const pco_instr *alu, unsigned src,
    case PCO_OP_SHIFT:
       return for_movi32 && src == 1 &&
              pco_instr_get_shiftop(alu) == PCO_SHIFTOP_LSL;
+   case PCO_OP_ADD64_32:
+      return for_movi32 && src == 2;
    default:
       return false;
    }
@@ -541,13 +543,15 @@ static bool fold_volcanic_alu_move(struct pco_use *uses,
          from = pco_ref_imm32(imm);
          clear_sign_mods = true;
       }
-      if ((alu->op == PCO_OP_PSEL || alu->op == PCO_OP_SHIFT) &&
+      if ((alu->op == PCO_OP_PSEL || alu->op == PCO_OP_SHIFT ||
+           alu->op == PCO_OP_ADD64_32) &&
           pco_ref_has_mods_set(*use->psrc))
          return false;
       if (alu->op == PCO_OP_SHIFT && (imm >= 32U || imm == 24U))
          return false;
       if (!compute && alu->op != PCO_OP_IADD32 && alu->op != PCO_OP_IMUL32 &&
           alu->op != PCO_OP_IMADD32 && alu->op != PCO_OP_LOGICAL &&
+          !(alu->op == PCO_OP_ADD64_32 && pco_volcanic_sc_lookup(imm) >= 0) &&
           !pco_volcanic_direct_limm_enabled() &&
           !volcanic_fop_imm_is_free_sc(alu, src, imm,
                                        pco_volcanic_sc_f16_enabled()))
