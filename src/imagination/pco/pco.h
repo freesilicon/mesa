@@ -115,6 +115,7 @@ const nir_shader_compiler_options *pco_ctx_nir_options(const pco_ctx *ctx);
 uint32_t pco_ctx_subgroup_size(const pco_ctx *ctx);
 
 void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data);
+void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic);
 void pco_link_nir(pco_ctx *ctx,
                   nir_shader *producer,
                   nir_shader *consumer,

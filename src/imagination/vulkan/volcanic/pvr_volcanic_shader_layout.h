@@ -63,7 +63,7 @@ pvr_volcanic_ubo_span_bursts(const pco_ubo_sh_span *spans, unsigned count,
    return seen ? 1 : 2;
 }
 
-/* A promoted fragment stage still pays for those extra shared registers on
+/* A promoted draw stage still pays for those extra shared registers on
  * every draw. Past this total the copies cost more than the loads they save.
  */
 #define PVR_VOLCANIC_MAX_DRAW_SHAREDS 448U
@@ -72,16 +72,16 @@ pvr_volcanic_ubo_span_bursts(const pco_ubo_sh_span *spans, unsigned count,
  * the allocation grows from 26 to 27 blocks of 16 dwords. The number of DMA
  * bursts makes no measurable difference.
  */
-#define PVR_VOLCANIC_FAST_FS_SHAREDS 416U
+#define PVR_VOLCANIC_FAST_DRAW_SHAREDS 416U
 
 /* Leave out some UBO copies if that is enough to stay below the step. Totals
  * above PVR_VOLCANIC_MAX_DRAW_SHAREDS put the descriptors in memory instead.
  */
 static inline bool
-pvr_volcanic_fs_should_trim_ubo_sh(unsigned base_shareds, unsigned total_shareds)
+pvr_volcanic_draw_should_trim_ubo_sh(unsigned base_shareds, unsigned total_shareds)
 {
-   return base_shareds <= PVR_VOLCANIC_FAST_FS_SHAREDS &&
-          total_shareds > PVR_VOLCANIC_FAST_FS_SHAREDS &&
+   return base_shareds <= PVR_VOLCANIC_FAST_DRAW_SHAREDS &&
+          total_shareds > PVR_VOLCANIC_FAST_DRAW_SHAREDS &&
           total_shareds <= PVR_VOLCANIC_MAX_DRAW_SHAREDS;
 }
 

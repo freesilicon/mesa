@@ -1500,7 +1500,7 @@ static bool volcanic_tight_ubo_budget(const pco_ctx *ctx, const nir_shader *nir)
           nir_static_workgroup_size(nir) > 4U * pco_ctx_subgroup_size(ctx);
 }
 
-static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
+void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
 {
    const bool avoid_unroll =
       pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data);

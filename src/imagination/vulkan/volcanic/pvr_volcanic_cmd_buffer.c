@@ -11205,6 +11205,43 @@ pvr_volcanic_stage_tmpl_matches(
    return true;
 }
 
+static inline uint64_t
+pvr_volcanic_stage_sh_tmpl_hash(
+   const struct pvr_volcanic_stage_desc_template *tmpl,
+   uint32_t total_sh_dw,
+   uint32_t push_const_start,
+   uint32_t push_const_count,
+   const uint8_t *push_constants,
+   size_t push_constants_bytes,
+   const uint32_t *sh_buf)
+{
+   uint64_t h = ((uint64_t)(uintptr_t)tmpl ^
+                 ((uint64_t)total_sh_dw << 1)) *
+                UINT64_C(0x9e3779b97f4a7c15);
+   if (push_const_count > 0U && push_const_start < total_sh_dw) {
+      const uint32_t pc_dw =
+         MIN2(MIN2(push_const_count, total_sh_dw - push_const_start),
+              (uint32_t)(push_constants_bytes / sizeof(uint32_t)));
+      for (uint32_t i = 0U; i < pc_dw; i++) {
+         uint32_t w;
+         memcpy(&w, push_constants + (size_t)i * sizeof(uint32_t), sizeof(w));
+         h = (h ^ (uint64_t)w) * UINT64_C(0xbf58476d1ce4e5b9);
+      }
+   }
+   if (sh_buf) {
+      for (uint32_t p = 0U; p < tmpl->dyn_patch_count; p++) {
+         const struct pvr_volcanic_dyn_sh_patch *dp = &tmpl->dyn_patches[p];
+         if (!dp->active)
+            continue;
+         for (uint32_t i = 0U; i < 4U && dp->dst_dw + i < total_sh_dw; i++) {
+            h = (h ^ (uint64_t)sh_buf[dp->dst_dw + i]) *
+                UINT64_C(0xbf58476d1ce4e5b9);
+         }
+      }
+   }
+   return h;
+}
+
 static bool
 pvr_volcanic_sh_cache_lookup_pc_only(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -11219,25 +11256,22 @@ pvr_volcanic_sh_cache_lookup_pc_only(
    pvr_dev_addr_t *data_off_out,
    uint32_t *data_dw_out)
 {
-   uint32_t tmp[64];
    const size_t bytes = (size_t)total_sh_dw * sizeof(uint32_t);
-   if (push_const_start == 0U && push_const_count == total_sh_dw &&
-       bytes <= sizeof(cmd_buffer->draw.push_constants)) {
-      memcpy(tmp, cmd_buffer->draw.push_constants, bytes);
-   } else {
-      memcpy(tmp, tmpl->words, bytes);
-      if (push_const_start < total_sh_dw) {
-         const uint32_t pc_dw =
-            MIN2(push_const_count, total_sh_dw - push_const_start);
-         const uint32_t pc_bytes =
-            MIN2(pc_dw * 4U, (uint32_t)sizeof(cmd_buffer->draw.push_constants));
-         memcpy(tmp + push_const_start, cmd_buffer->draw.push_constants,
-                pc_bytes);
-      }
-   }
-   uint64_t sh_hash = (uint64_t)total_sh_dw * UINT64_C(0x9e3779b97f4a7c15);
-   for (uint32_t i = 0U; i < total_sh_dw; i++)
-      sh_hash = (sh_hash ^ (uint64_t)tmp[i]) * UINT64_C(0xbf58476d1ce4e5b9);
+   const size_t pc_off_bytes =
+      (size_t)MIN2(push_const_start, total_sh_dw) * sizeof(uint32_t);
+   const uint32_t pc_dw =
+      push_const_start < total_sh_dw
+         ? MIN2(push_const_count, total_sh_dw - push_const_start)
+         : 0U;
+   const size_t pc_bytes =
+      MIN2((size_t)pc_dw * sizeof(uint32_t),
+           sizeof(cmd_buffer->draw.push_constants));
+   const size_t pc_end_bytes = pc_off_bytes + pc_bytes;
+
+   const uint64_t sh_hash = pvr_volcanic_stage_sh_tmpl_hash(
+      tmpl, total_sh_dw, push_const_start, push_const_count,
+      cmd_buffer->draw.push_constants, sizeof(cmd_buffer->draw.push_constants),
+      NULL);
    const uint32_t sh_bucket =
       ((uint32_t)(sh_hash ^ (sh_hash >> 32))) &
       (PVR_VOLCANIC_STAGE_SH_CACHE_BUCKETS - 1U);
@@ -11249,7 +11283,15 @@ pvr_volcanic_sh_cache_lookup_pc_only(
           sc->total_dw == total_sh_dw &&
           sc->hash == sh_hash &&
           sc->words &&
-          memcmp(sc->words, tmp, bytes) == 0) {
+          (pc_off_bytes == 0U ||
+           memcmp(sc->words, tmpl->words, pc_off_bytes) == 0) &&
+          (pc_bytes == 0U ||
+           memcmp((const uint8_t *)sc->words + pc_off_bytes,
+                  cmd_buffer->draw.push_constants, pc_bytes) == 0) &&
+          (pc_end_bytes == bytes ||
+           memcmp((const uint8_t *)sc->words + pc_end_bytes,
+                  (const uint8_t *)tmpl->words + pc_end_bytes,
+                  bytes - pc_end_bytes) == 0)) {
          if (prog_out) {
             prog_out->data_size_dw = sc->data_dw;
             prog_out->code_size_dw = sc->data_dw / 4U;
@@ -11712,18 +11754,31 @@ upload_image:
    }
 
    /* Compare the patched image, not the UBO contents. Reusing the DMA
-    * program still fetches the addressed UBO on every execution. Avoid
-    * hashing large templates and templates with no variable words.
+    * program still fetches the addressed UBO on every execution. For
+    * templated stages up to PVR_VOLCANIC_MAX_DRAW_SHAREDS, hash only the
+    * template pointer and variable words (push constants and active dynamic
+    * descriptor patches); full memcmp against sc->words prevents false
+    * aliasing across template eviction or static descriptor updates.
     */
    const bool by_content =
-      !tmpl || (total_sh_dw <= 64U && (push_const_count || tmpl->dyn_patch_count));
+      !tmpl ||
+      (total_sh_dw <= PVR_VOLCANIC_MAX_DRAW_SHAREDS &&
+       (push_const_count || tmpl->dyn_patch_count));
    uint32_t sh_data_offset = 0U, sh_code_offset = 0U;
    uint64_t sh_hash = 0ULL;
    uint32_t sh_bucket = 0U;
    if (by_content) {
-      sh_hash = (uint64_t)total_sh_dw * UINT64_C(0x9e3779b97f4a7c15);
-      for (uint32_t i = 0U; i < total_sh_dw; i++)
-         sh_hash = (sh_hash ^ (uint64_t)sh_buf[i]) * UINT64_C(0xbf58476d1ce4e5b9);
+      if (tmpl) {
+         sh_hash = pvr_volcanic_stage_sh_tmpl_hash(
+            tmpl, total_sh_dw, push_const_start, push_const_count,
+            cmd_buffer->draw.push_constants,
+            sizeof(cmd_buffer->draw.push_constants),
+            sh_buf);
+      } else {
+         sh_hash = (uint64_t)total_sh_dw * UINT64_C(0x9e3779b97f4a7c15);
+         for (uint32_t i = 0U; i < total_sh_dw; i++)
+            sh_hash = (sh_hash ^ (uint64_t)sh_buf[i]) * UINT64_C(0xbf58476d1ce4e5b9);
+      }
       sh_bucket = ((uint32_t)(sh_hash ^ (sh_hash >> 32))) &
                   (PVR_VOLCANIC_STAGE_SH_CACHE_BUCKETS - 1U);
       for (uint32_t w = 0U; w < PVR_VOLCANIC_STAGE_SH_CACHE_WAYS; w++) {
@@ -12033,7 +12088,7 @@ push_only_hit:
          return true;
       }
       if (!tmpl->dyn_patch_count && push_const_count > 0U &&
-          total_sh_dw <= 64U &&
+          total_sh_dw <= PVR_VOLCANIC_MAX_DRAW_SHAREDS &&
           likely(!PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))) {
          struct pvr_volcanic_stage_sh_cache *sh_caches =
             fragment ? caches->fs_sh_cache : caches->vs_sh_cache;
@@ -13454,11 +13509,25 @@ static void pvr_volcanic_emit_dce_draw_common(
             }
          }
       }
-      /* Spread a pipeline's draws across buckets so a repeated sequence of
-       * base instances doesn't evict itself from a single two-way set.
+      /* Spread a pipeline's draws across buckets by active vertex buffer
+       * address and base instance so multi-VBO or repeated base-instance
+       * sequences don't evict themselves from a single two-way set.
        */
-      const uint32_t vc_bucket = (pvr_volcanic_ptr_hash(pipe) ^ key_first_instance) &
-                                 (PVR_VOLCANIC_VBO_PDS_CACHE_BUCKETS - 1U);
+      uint32_t vb_hash = 0U;
+      uint32_t vb_mask = cmd_buffer->draw.vertex_bindings_mask;
+      if (vb_mask) {
+         const uint32_t first_b = u_bit_scan(&vb_mask);
+         if (first_b < ARRAY_SIZE(cmd_buffer->draw.vertex_bindings)) {
+            uint64_t h = (cmd_buffer->draw.vertex_bindings[first_b].dev_addr.addr >> 4) *
+                         UINT64_C(0x9e3779b97f4a7c15);
+            h ^= h >> 32;
+            h *= UINT64_C(0xbf58476d1ce4e5b9);
+            vb_hash = (uint32_t)(h ^ (h >> 32));
+         }
+      }
+      const uint32_t vc_bucket =
+         (pvr_volcanic_ptr_hash(pipe) ^ key_first_instance ^ vb_hash) &
+         (PVR_VOLCANIC_VBO_PDS_CACHE_BUCKETS - 1U);
       struct pvr_volcanic_vbo_pds_cache *vc = NULL;
       bool vbo_hit = false;
       for (uint32_t w = 0U; vbo_caches && w < 2U; w++) {
