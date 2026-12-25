@@ -1071,7 +1071,8 @@ bool pco_schedule(pco_shader *shader)
       }
    }
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-       pco_volcanic_wf_tail_enabled())
+       pco_volcanic_wf_tail_enabled() &&
+       !shader->data.volcanic.high_reg_pressure)
       progress |= schedule_volcanic_ssa_fop_waves(shader);
    if (shader->stage == MESA_SHADER_COMPUTE &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&

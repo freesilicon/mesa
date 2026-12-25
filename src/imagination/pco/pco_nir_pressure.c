@@ -281,8 +281,11 @@ pco_nir_reduce_loop_pressure(nir_shader *nir, pco_data *data)
  * don't carry a value around it that a few instructions can recompute from
  * others that are carried anyway.
  */
-#define REMAT_MIN_PEAK 64U
-#define REMAT_MAX_OPS 3U
+#define REMAT_MIN_PEAK 56U
+#define REMAT_MAX_OPS 6U
+#define REMAT_MAX_POST_OPS 12U
+#define REMAT_MAX_LOOP_COST 6U
+#define REMAT_MAX_LEAF_FREE_COST 12U
 #define REMAT_NONE 0xffU
 
 struct loop_remat {
@@ -310,6 +313,15 @@ remat_alu(nir_def *def)
 
    switch (nir_instr_as_alu(instr)->op) {
    case nir_op_mov:
+   case nir_op_imul:
+   case nir_op_isub:
+   case nir_op_fsub:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_imin:
+   case nir_op_imax:
+   case nir_op_fmin:
+   case nir_op_fmax:
    case nir_op_b2f32:
    case nir_op_b2i32:
    case nir_op_ieq:
@@ -344,35 +356,70 @@ remat_input(nir_def *def)
       return false;
 
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   return intr->intrinsic == nir_intrinsic_load_ssbo_bounded_pco &&
-          nir_src_is_const(intr->src[0]) && nir_src_is_const(intr->src[1]);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo_bounded_pco:
+   case nir_intrinsic_load_ssbo_block_pco:
+      return nir_src_is_const(intr->src[0]) && nir_src_is_const(intr->src[1]);
+   case nir_intrinsic_load_tex_state_pco:
+   case nir_intrinsic_load_tex_meta_pco:
+      return nir_src_is_const(intr->src[0]);
+   default:
+      return false;
+   }
+}
+
+/* Pure hardware inputs and constant-descriptor sizes that can be cloned at
+ * their use sites without duplicating memory traffic.
+ */
+static bool
+remat_cloneable(nir_def *def)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_workgroup_id:
+   case nir_intrinsic_load_local_invocation_index:
+      return true;
+   case nir_intrinsic_get_ubo_size:
+   case nir_intrinsic_get_ssbo_size:
+      return nir_src_is_const(intr->src[0]);
+   default:
+      return false;
+   }
 }
 
 /* Number of instructions that recompute a value from those carried around the
  * loop, or REMAT_NONE.
  */
 static unsigned
-remat_ops(const struct loop_remat *r, nir_def *def, bool root)
+remat_ops(const struct loop_remat *r, nir_def *def, bool root, unsigned max_ops)
 {
    if (remat_input(def))
       return 0U;
    if (!root && !BITSET_TEST(r->removed, def->index) &&
        u_sparse_bitset_test(&r->header->live_in, def->index))
       return 0U;
+   if (remat_cloneable(def)) {
+      nir_intrinsic_instr *intr = nir_def_as_intrinsic(def);
+      return intr->intrinsic == nir_intrinsic_load_workgroup_id ? 1U : 0U;
+   }
    if (!remat_alu(def))
       return REMAT_NONE;
 
    nir_alu_instr *alu = nir_def_as_alu(def);
    unsigned ops = !remat_free(alu->op);
    for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
-      if (ops > REMAT_MAX_OPS)
+      if (ops > max_ops)
          return REMAT_NONE;
-      const unsigned src_ops = remat_ops(r, alu->src[i].src.ssa, false);
+      const unsigned src_ops = remat_ops(r, alu->src[i].src.ssa, false, max_ops);
       if (src_ops == REMAT_NONE)
          return REMAT_NONE;
       ops += src_ops;
    }
-   return ops <= REMAT_MAX_OPS ? ops : REMAT_NONE;
+   return ops <= max_ops ? ops : REMAT_NONE;
 }
 
 static bool
@@ -381,21 +428,161 @@ in_loop(const struct loop_remat *r, const nir_block *block)
    return block->index > r->pre->index && block->index < r->exit->index;
 }
 
+static nir_loop *
+enclosing_loop(nir_cf_node *node)
+{
+   do {
+      node = node->parent;
+   } while (node && node->type != nir_cf_node_loop);
+   return node ? nir_cf_node_as_loop(node) : NULL;
+}
+
+/* Find the merge block of the innermost enclosing `if` (within the same
+ * enclosing loop) that dominates `use_blk`, or NULL.
+ */
+static nir_block *
+remat_enclosing_merge(const struct loop_remat *r, nir_block *use_blk)
+{
+   for (nir_cf_node *node = r->loop->cf_node.parent; node; node = node->parent) {
+      if (node->type == nir_cf_node_loop)
+         break;
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_cf_node *next = nir_cf_node_next(node);
+      if (!next || next->type != nir_cf_node_block)
+         continue;
+      nir_block *merge = nir_cf_node_as_block(next);
+      if (nir_block_dominates(merge, use_blk))
+         return merge;
+   }
+   return NULL;
+}
+
+static bool
+remat_cloneable_dominates(nir_def *def, nir_block *target)
+{
+   if (!target)
+      return true;
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic(def);
+   for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++) {
+      if (!nir_block_dominates(nir_def_block(intr->src[i].ssa), target))
+         return false;
+   }
+   return true;
+}
+
+/* True if every leaf operand of `def`'s remat recipe is either free/cloneable
+ * or already live-in at `merge` (and dominates `merge`), so rematerializing
+ * `def` once at `merge` adds zero live-in registers there.
+ */
+static bool
+remat_leaves_live_at(const struct loop_remat *r, nir_def *def,
+                     nir_block *merge, bool root, unsigned depth)
+{
+   if (remat_input(def))
+      return nir_block_dominates(nir_def_block(def), merge);
+   if (remat_cloneable(def))
+      return remat_cloneable_dominates(def, merge);
+   if (!root && !BITSET_TEST(r->removed, def->index) &&
+       u_sparse_bitset_test(&r->header->live_in, def->index)) {
+      return u_sparse_bitset_test(&merge->live_in, def->index) &&
+             nir_block_dominates(nir_def_block(def), merge);
+   }
+   if (depth >= REMAT_MAX_POST_OPS || !remat_alu(def))
+      return false;
+
+   nir_alu_instr *alu = nir_def_as_alu(def);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+      if (!remat_leaves_live_at(r, alu->src[i].src.ssa, merge, false, depth + 1U))
+         return false;
+   }
+   return true;
+}
+
+static void
+remat_pin_leaves(const struct loop_remat *r, nir_def *def,
+                 BITSET_WORD *pinned, bool root, unsigned depth)
+{
+   if (remat_input(def) || remat_cloneable(def))
+      return;
+   if (!root && !BITSET_TEST(r->removed, def->index) &&
+       u_sparse_bitset_test(&r->header->live_in, def->index)) {
+      BITSET_SET(pinned, def->index);
+      return;
+   }
+   if (depth >= REMAT_MAX_POST_OPS || !remat_alu(def))
+      return;
+
+   nir_alu_instr *alu = nir_def_as_alu(def);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      remat_pin_leaves(r, alu->src[i].src.ssa, pinned, false, depth + 1U);
+}
+
+/* True if def can be recomputed solely from constants, promoted reads, and
+ * cloneable hardware inputs, without referencing any other loop-carried temp.
+ */
+static bool
+remat_leaf_free(nir_def *def, nir_block *target, unsigned depth)
+{
+   if (remat_input(def))
+      return !target || nir_block_dominates(nir_def_block(def), target);
+   if (remat_cloneable(def))
+      return remat_cloneable_dominates(def, target);
+   if (depth >= REMAT_MAX_POST_OPS || !remat_alu(def))
+      return false;
+
+   nir_alu_instr *alu = nir_def_as_alu(def);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+      if (!remat_leaf_free(alu->src[i].src.ssa, target, depth + 1U))
+         return false;
+   }
+   return true;
+}
+
+static nir_block *
+remat_use_block(nir_src *use)
+{
+   if (!nir_src_is_if(use) &&
+       nir_src_use_instr(use)->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(nir_src_use_instr(use));
+      nir_foreach_phi_src (phi_src, phi) {
+         if (&phi_src->src == use)
+            return phi_src->pred;
+      }
+      return NULL;
+   }
+   return nir_src_get_block(use);
+}
+
 /* Number of blocks in the loop that need the value, or REMAT_NONE if one of its
  * uses can't be served by a copy in the same block or after the loop.
  */
 static unsigned
-remat_blocks(const struct loop_remat *r, nir_def *def)
+remat_blocks(const struct loop_remat *r, nir_def *def, bool *uses_merge)
 {
    const nir_block *last = NULL;
    unsigned blocks = 0;
+   nir_loop *outer_loop = enclosing_loop(&r->loop->cf_node);
+   *uses_merge = false;
 
    nir_foreach_use_including_if (use, def) {
       nir_block *block = nir_src_get_block(use);
       if (block->index <= r->pre->index)
          continue;
       if (!in_loop(r, block)) {
-         if (!nir_block_dominates(r->exit, block))
+         if (nir_block_dominates(r->exit, block))
+            continue;
+         nir_block *target = remat_use_block(use);
+         if (!target || target->index <= r->pre->index || in_loop(r, target))
+            return REMAT_NONE;
+         nir_block *merge = remat_enclosing_merge(r, target);
+         if (merge && remat_leaves_live_at(r, def, merge, true, 0U)) {
+            *uses_merge = true;
+            continue;
+         }
+         if (enclosing_loop(&target->cf_node) != outer_loop)
+            return REMAT_NONE;
+         if (!remat_leaf_free(def, target, 0U))
             return REMAT_NONE;
          continue;
       }
@@ -413,15 +600,6 @@ remat_blocks(const struct loop_remat *r, nir_def *def)
    return MIN2(blocks, REMAT_NONE - 1U);
 }
 
-static nir_loop *
-enclosing_loop(nir_cf_node *node)
-{
-   do {
-      node = node->parent;
-   } while (node && node->type != nir_cf_node_loop);
-   return node ? nir_cf_node_as_loop(node) : NULL;
-}
-
 static nir_def *
 remat_copy(struct loop_remat *r, nir_def *def, bool root)
 {
@@ -431,6 +609,15 @@ remat_copy(struct loop_remat *r, nir_def *def, bool root)
       return def;
    if (r->copied_in[def->index] == r->block)
       return r->copies[def->index];
+
+   if (remat_cloneable(def)) {
+      nir_instr *clone = nir_instr_clone(r->nir, nir_def_instr(def));
+      nir_instr_insert(r->cursor, clone);
+      nir_def *clone_def = nir_instr_def(clone);
+      r->copied_in[def->index] = r->block;
+      r->copies[def->index] = clone_def;
+      return clone_def;
+   }
 
    nir_alu_instr *alu =
       nir_instr_as_alu(nir_instr_clone(r->nir, nir_def_instr(def)));
@@ -461,10 +648,28 @@ struct live_count {
    unsigned count;
 };
 
+static nir_def *
+unwrap_free_mod(nir_def *def)
+{
+   for (unsigned depth = 0; depth < 4U; depth++) {
+      nir_instr *instr = nir_def_instr(def);
+      if (instr->type != nir_instr_type_alu)
+         break;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (!remat_free(alu->op) || def->num_components != 1U ||
+          alu->src[0].src.ssa->num_components != 1U)
+         break;
+      def = alu->src[0].src.ssa;
+   }
+   return def;
+}
+
 static bool
 live_count_def(nir_def *def, void *data)
 {
    struct live_count *c = data;
+   if (unwrap_free_mod(def) != def)
+      return true;
    if (BITSET_TEST(c->live, def->index)) {
       BITSET_CLEAR(c->live, def->index);
       c->count -= def->num_components;
@@ -476,9 +681,10 @@ static bool
 live_count_use(nir_src *src, void *data)
 {
    struct live_count *c = data;
-   if (!remat_input(src->ssa) && !BITSET_TEST(c->live, src->ssa->index)) {
-      BITSET_SET(c->live, src->ssa->index);
-      c->count += src->ssa->num_components;
+   nir_def *def = unwrap_free_mod(src->ssa);
+   if (!remat_input(def) && !BITSET_TEST(c->live, def->index)) {
+      BITSET_SET(c->live, def->index);
+      c->count += def->num_components;
    }
    return true;
 }
@@ -518,12 +724,14 @@ record_def(nir_def *def, void *data)
 
 /* Every value that was dropped has to stay cheap without this one. */
 static bool
-try_remove(struct loop_remat *r, nir_def **defs, nir_def *def)
+try_remove(struct loop_remat *r, nir_def **defs, nir_def *def,
+           uint8_t *def_max_ops, unsigned max_ops)
 {
    BITSET_SET(r->removed, def->index);
+   def_max_ops[def->index] = (uint8_t)max_ops;
    unsigned i;
    BITSET_FOREACH_SET (i, r->removed, r->num_defs) {
-      if (remat_ops(r, defs[i], true) == REMAT_NONE) {
+      if (remat_ops(r, defs[i], true, def_max_ops[i]) == REMAT_NONE) {
          BITSET_CLEAR(r->removed, def->index);
          return false;
       }
@@ -531,8 +739,36 @@ try_remove(struct loop_remat *r, nir_def **defs, nir_def *def)
    return true;
 }
 
+static nir_instr *
+block_first_non_phi(nir_block *block)
+{
+   nir_instr *first = nir_block_first_instr(block);
+   while (first && first->type == nir_instr_type_phi)
+      first = nir_instr_next(first);
+   return first;
+}
+
+static nir_cursor
+block_anchor_cursor(nir_block *block, nir_instr **anchors)
+{
+   return anchors[block->index] ? nir_before_instr(anchors[block->index])
+                                : nir_after_block(block);
+}
+
+static nir_loop *
+outermost_loop(nir_cf_node *node)
+{
+   nir_loop *loop = enclosing_loop(node);
+   if (!loop)
+      return NULL;
+   for (nir_loop *outer; (outer = enclosing_loop(&loop->cf_node));)
+      loop = outer;
+   return loop;
+}
+
 static bool
-remat_loop_inputs(nir_shader *nir, nir_function_impl *impl)
+remat_one_loop(nir_shader *nir, nir_function_impl *impl, nir_loop *loop,
+               unsigned target)
 {
    const unsigned num_defs = impl->ssa_alloc;
    void *mem_ctx = ralloc_context(NULL);
@@ -542,6 +778,10 @@ remat_loop_inputs(nir_shader *nir, nir_function_impl *impl)
    };
    struct loop_remat r = {
       .nir = nir,
+      .loop = loop,
+      .pre = nir_loop_predecessor_block(loop),
+      .header = nir_loop_first_block(loop),
+      .exit = nir_loop_successor_block(loop),
       .num_defs = num_defs,
       .removed = BITSET_RZALLOC(mem_ctx, num_defs),
       .copies = rzalloc_array(mem_ctx, nir_def *, num_defs),
@@ -555,47 +795,47 @@ remat_loop_inputs(nir_shader *nir, nir_function_impl *impl)
    }
 
    unsigned peak = 0U;
-   nir_block *peak_block = NULL;
    nir_foreach_block (block, impl) {
-      const unsigned pressure = block_pressure(block, defs, &count, num_defs);
-      if (pressure > peak) {
-         peak = pressure;
-         peak_block = block;
-      }
+      if (in_loop(&r, block))
+         peak = MAX2(peak, block_pressure(block, defs, &count, num_defs));
    }
-   if (peak > REMAT_MIN_PEAK)
-      r.loop = enclosing_loop(&peak_block->cf_node);
-   if (!r.loop)
+   if (peak <= target)
       goto out;
-   for (nir_loop *outer; (outer = enclosing_loop(&r.loop->cf_node));)
-      r.loop = outer;
 
-   r.pre = nir_loop_predecessor_block(r.loop);
-   r.header = nir_loop_first_block(r.loop);
-   r.exit = nir_loop_successor_block(r.loop);
-
-   /* It doesn't help to go below the peak of the rest of the shader. */
-   unsigned target = REMAT_MIN_PEAK;
-   nir_foreach_block (block, impl) {
-      if (!in_loop(&r, block))
-         target = MAX2(target, block_pressure(block, defs, &count, num_defs));
-   }
-
-   /* Start with the values that add the least work to the loop. */
-   for (unsigned max_cost = 0U; max_cost <= REMAT_MAX_OPS; max_cost++) {
+   /* Start with the values that add the least work to the loop. Zero-loop-cost
+    * values (blocks == 0, used only after the loop) can still lower the
+    * post-loop target once sunk, so allow them down to REMAT_MIN_PEAK and up to
+    * REMAT_MAX_POST_OPS. Beyond REMAT_MAX_LOOP_COST, only allow 1-op leaf-free
+    * values (e.g. masked buffer sizes) up to REMAT_MAX_LEAF_FREE_COST blocks.
+    */
+   BITSET_WORD *pinned = BITSET_RZALLOC(mem_ctx, num_defs);
+   uint8_t *def_max_ops = rzalloc_array(mem_ctx, uint8_t, num_defs);
+   for (unsigned max_cost = 0U; max_cost <= REMAT_MAX_LEAF_FREE_COST; max_cost++) {
+      const unsigned goal =
+         (max_cost == 0U || max_cost > REMAT_MAX_LOOP_COST) ? REMAT_MIN_PEAK : target;
+      const unsigned max_ops = max_cost == 0U ? REMAT_MAX_POST_OPS : REMAT_MAX_OPS;
       U_SPARSE_BITSET_FOREACH_SET (&r.header->live_in, i) {
-         if (peak <= target)
+         if (peak <= goal)
             break;
-         if (BITSET_TEST(r.removed, i) || remat_input(defs[i]) ||
-             nir_def_block(defs[i])->index > r.pre->index)
+         if (BITSET_TEST(r.removed, i) || BITSET_TEST(pinned, i) ||
+             remat_input(defs[i]) || nir_def_block(defs[i])->index > r.pre->index)
             continue;
-         const unsigned ops = remat_ops(&r, defs[i], true);
+         const unsigned ops = remat_ops(&r, defs[i], true, max_ops);
          if (ops == REMAT_NONE)
             continue;
-         const unsigned blocks = remat_blocks(&r, defs[i]);
+         if (max_cost > REMAT_MAX_LOOP_COST &&
+             (ops > 1U || !remat_leaf_free(defs[i], NULL, 0U)))
+            continue;
+         bool uses_merge = false;
+         const unsigned blocks = remat_blocks(&r, defs[i], &uses_merge);
          if (blocks != REMAT_NONE && blocks * ops <= max_cost &&
-             try_remove(&r, defs, defs[i]))
-            peak--;
+             (blocks == 0U || ops <= REMAT_MAX_OPS) &&
+             try_remove(&r, defs, defs[i], def_max_ops,
+                        blocks == 0U ? REMAT_MAX_POST_OPS : REMAT_MAX_OPS)) {
+            if (uses_merge)
+               remat_pin_leaves(&r, defs[i], pinned, true, 0U);
+            peak -= MIN2(peak, defs[i]->num_components);
+         }
       }
    }
 
@@ -616,23 +856,740 @@ remat_loop_inputs(nir_shader *nir, nir_function_impl *impl)
       }
    }
 
-   r.block = r.exit;
-   nir_instr *first = nir_block_first_instr(r.exit);
-   while (first && first->type == nir_instr_type_phi)
-      first = nir_instr_next(first);
-   r.cursor = first ? nir_before_instr(first) : nir_after_block(r.exit);
+   nir_instr **anchors = rzalloc_array(mem_ctx, nir_instr *, impl->num_blocks);
+   nir_foreach_block (block, impl)
+      anchors[block->index] = block_first_non_phi(block);
+
    unsigned i;
+   r.block = r.exit;
+   r.cursor = block_anchor_cursor(r.exit, anchors);
    BITSET_FOREACH_SET (i, r.removed, num_defs) {
       progress = true;
       nir_foreach_use_including_if_safe (use, defs[i]) {
-         if (nir_src_get_block(use)->index >= r.exit->index)
+         nir_block *use_blk = nir_src_get_block(use);
+         if (use_blk->index >= r.exit->index &&
+             nir_block_dominates(r.exit, use_blk))
             nir_src_rewrite(use, remat_copy(&r, defs[i], true));
+      }
+   }
+   /* Rematerialize once at each enclosing if-merge block (e.g. after a
+    * loop-guard `if`) so downstream loops and blocks reuse a single copy.
+    */
+   for (nir_cf_node *node = r.loop->cf_node.parent; node; node = node->parent) {
+      if (node->type == nir_cf_node_loop)
+         break;
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_cf_node *next = nir_cf_node_next(node);
+      if (!next || next->type != nir_cf_node_block)
+         continue;
+      nir_block *merge = nir_cf_node_as_block(next);
+      r.block = merge;
+      r.cursor = block_anchor_cursor(merge, anchors);
+      BITSET_FOREACH_SET (i, r.removed, num_defs) {
+         if (!remat_leaves_live_at(&r, defs[i], merge, true, 0U))
+            continue;
+         nir_foreach_use_including_if_safe (use, defs[i]) {
+            nir_block *target = remat_use_block(use);
+            if (target && target->index >= merge->index &&
+                nir_block_dominates(merge, target))
+               nir_src_rewrite(use, remat_copy(&r, defs[i], true));
+         }
+      }
+   }
+   BITSET_FOREACH_SET (i, r.removed, num_defs) {
+      nir_foreach_use_including_if_safe (use, defs[i]) {
+         nir_block *use_blk = nir_src_get_block(use);
+         if (use_blk->index < r.exit->index ||
+             nir_block_dominates(r.exit, use_blk))
+            continue;
+         bool is_phi = !nir_src_is_if(use) &&
+                       nir_src_use_instr(use)->type == nir_instr_type_phi;
+         nir_block *target = remat_use_block(use);
+         r.block = target;
+         r.cursor = is_phi ? nir_after_block_before_jump(target)
+                           : block_anchor_cursor(target, anchors);
+         nir_src_rewrite(use, remat_copy(&r, defs[i], true));
       }
    }
 
 out:
    ralloc_free(mem_ctx);
    return progress;
+}
+
+static bool
+remat_loop_inputs(nir_shader *nir, nir_function_impl *impl)
+{
+   const unsigned num_defs = impl->ssa_alloc;
+   void *mem_ctx = ralloc_context(NULL);
+   nir_def **defs = rzalloc_array(mem_ctx, nir_def *, num_defs);
+   struct live_count count = {
+      .live = BITSET_RZALLOC(mem_ctx, num_defs),
+   };
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block)
+         nir_foreach_def(instr, record_def, defs);
+   }
+
+   /* Compute the non-loop pressure floor and collect all outermost loops
+    * exceeding it so multi-loop shaders don't deadlock each other's targets.
+    */
+   unsigned non_loop_peak = REMAT_MIN_PEAK;
+   nir_loop *loops[16];
+   unsigned num_loops = 0U;
+
+   nir_foreach_block (block, impl) {
+      nir_loop *outer = outermost_loop(&block->cf_node);
+      const unsigned pressure = block_pressure(block, defs, &count, num_defs);
+      if (!outer) {
+         non_loop_peak = MAX2(non_loop_peak, pressure);
+         continue;
+      }
+      if (pressure <= REMAT_MIN_PEAK)
+         continue;
+      bool seen = false;
+      for (unsigned k = 0; k < num_loops; k++) {
+         if (loops[k] == outer) {
+            seen = true;
+            break;
+         }
+      }
+      if (!seen && num_loops < ARRAY_SIZE(loops))
+         loops[num_loops++] = outer;
+   }
+
+   ralloc_free(mem_ctx);
+
+   bool progress = false;
+   for (unsigned k = 0; k < num_loops; k++) {
+      if (k > 0U && progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         nir_metadata_require(impl, nir_metadata_live_defs |
+                                    nir_metadata_dominance |
+                                    nir_metadata_block_index);
+      }
+      progress |= remat_one_loop(nir, impl, loops[k], non_loop_peak);
+   }
+   return progress;
+}
+
+struct sink_live_state {
+   nir_block *lca;
+   nir_def *seen[NIR_ALU_MAX_INPUTS];
+   unsigned num_seen;
+   unsigned new_live;
+};
+
+static bool
+sink_count_src(nir_src *src, void *data)
+{
+   struct sink_live_state *st = data;
+   nir_def *def = src->ssa;
+   if (remat_input(def) || remat_cloneable(def))
+      return true;
+   for (unsigned i = 0; i < st->num_seen; i++) {
+      if (st->seen[i] == def)
+         return true;
+   }
+   if (st->num_seen < ARRAY_SIZE(st->seen))
+      st->seen[st->num_seen++] = def;
+   if (!u_sparse_bitset_test(&st->lca->live_in, def->index))
+      st->new_live += def->num_components;
+   return true;
+}
+
+struct sink_clone_state {
+   nir_shader *nir;
+   nir_instr *before;
+};
+
+static bool
+sink_clone_src(nir_src *src, void *data)
+{
+   struct sink_clone_state *st = data;
+   if (!remat_cloneable(src->ssa))
+      return true;
+   if (nir_def_block(src->ssa) == st->before->block)
+      return true;
+
+   nir_instr *clone = nir_instr_clone(st->nir, nir_def_instr(src->ssa));
+   nir_instr_insert_before(st->before, clone);
+   nir_src_rewrite(src, nir_instr_def(clone));
+   return true;
+}
+
+static bool
+sink_pure_instr(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_alu)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_def *def = nir_instr_def(instr);
+   return def && remat_cloneable(def);
+}
+
+/* Sink pure instructions across same-loop control flow (such as if/else
+ * diamonds) to the dominance LCA of their uses whenever doing so does not
+ * widen the live set at the destination block.
+ */
+static bool
+sink_to_lca_impl(nir_shader *nir, nir_function_impl *impl)
+{
+   bool progress = false;
+
+   nir_foreach_block_reverse (block, impl) {
+      nir_loop *def_loop = enclosing_loop(&block->cf_node);
+      nir_foreach_instr_reverse_safe (instr, block) {
+         if (!sink_pure_instr(instr))
+            continue;
+         nir_def *def = nir_instr_def(instr);
+         if (!def || nir_def_is_unused(def))
+            continue;
+
+         nir_block *lca = NULL;
+         nir_foreach_use_including_if (use, def) {
+            nir_block *use_block = NULL;
+            if (!nir_src_is_if(use) &&
+                nir_src_use_instr(use)->type == nir_instr_type_phi) {
+               nir_phi_instr *phi = nir_instr_as_phi(nir_src_use_instr(use));
+               nir_foreach_phi_src (phi_src, phi) {
+                  if (&phi_src->src == use) {
+                     use_block = phi_src->pred;
+                     break;
+                  }
+               }
+            } else {
+               use_block = nir_src_get_block(use);
+            }
+            if (!use_block) {
+               lca = block;
+               break;
+            }
+            lca = lca ? nir_dominance_lca(lca, use_block) : use_block;
+            if (lca == block)
+               break;
+         }
+
+         if (!lca || lca == block || !nir_block_dominates(block, lca))
+            continue;
+         if (enclosing_loop(&lca->cf_node) != def_loop)
+            continue;
+
+         struct sink_live_state st = { .lca = lca };
+         nir_foreach_src(instr, sink_count_src, &st);
+         if (st.new_live > def->num_components)
+            continue;
+
+         nir_instr_move(nir_after_phis(lca), instr);
+         struct sink_clone_state clone_st = { .nir = nir, .before = instr };
+         nir_foreach_src(instr, sink_clone_src, &clone_st);
+         u_sparse_bitset_clear(&lca->live_in, def->index);
+         for (unsigned i = 0; i < st.num_seen; i++)
+            u_sparse_bitset_set(&lca->live_in, st.seen[i]->index);
+         progress = true;
+      }
+   }
+
+   return progress;
+}
+
+bool
+pco_nir_sink_to_lca(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_live_defs |
+                                 nir_metadata_block_index |
+                                 nir_metadata_dominance |
+                                 nir_metadata_dominance_lca);
+      progress |= nir_progress(sink_to_lca_impl(nir, impl), impl,
+                               nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+static bool
+sched_reorderable(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+      return nir_op_infos[nir_instr_as_alu(instr)->op].num_inputs <= 16U;
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_ssbo_bounded_pco:
+      case nir_intrinsic_load_ssbo_block_pco:
+      case nir_intrinsic_load_tex_state_pco:
+      case nir_intrinsic_load_tex_meta_pco:
+      case nir_intrinsic_load_workgroup_id:
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_get_ubo_size:
+      case nir_intrinsic_get_ssbo_size:
+         return true;
+      default:
+         return false;
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+sched_is_mem_load(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   return intr->intrinsic == nir_intrinsic_load_ubo ||
+          intr->intrinsic == nir_intrinsic_load_ssbo_bounded_pco ||
+          intr->intrinsic == nir_intrinsic_load_ssbo_block_pco;
+}
+
+struct sched_src_collect {
+   int *def_to_node;
+   unsigned *ext_uses;
+   unsigned num_defs;
+   unsigned node_idx;
+   int *preds;
+   unsigned num_preds;
+   unsigned max_preds;
+   unsigned *ext_srcs;
+   unsigned num_ext;
+   unsigned max_ext;
+};
+
+static bool
+sched_is_free_def(nir_def *def)
+{
+   nir_instr *instr = nir_def_instr(def);
+   return instr->type == nir_instr_type_load_const ||
+          instr->type == nir_instr_type_undef;
+}
+
+static bool
+sched_collect_src(nir_src *src, void *data)
+{
+   struct sched_src_collect *c = data;
+   nir_def *def = src->ssa;
+   if (def->index >= c->num_defs)
+      return true;
+   int p = c->def_to_node[def->index];
+   if (p >= 0) {
+      for (unsigned i = 0; i < c->num_preds; i++) {
+         if (c->preds[i] == p)
+            return true;
+      }
+      if (c->num_preds < c->max_preds)
+         c->preds[c->num_preds++] = p;
+   } else if (!sched_is_free_def(def)) {
+      for (unsigned i = 0; i < c->num_ext; i++) {
+         if (c->ext_srcs[i] == def->index)
+            return true;
+      }
+      if (c->num_ext < c->max_ext)
+         c->ext_srcs[c->num_ext++] = def->index;
+   }
+   return true;
+}
+
+static bool
+sched_mark_after_src(nir_src *src, void *data)
+{
+   BITSET_WORD *used_after = data;
+   BITSET_SET(used_after, src->ssa->index);
+   return true;
+}
+
+#define SCHED_MAX_REGION 512U
+#define SCHED_MAX_SRCS 16U
+
+static bool
+schedule_region(nir_block *block, nir_instr **nodes, unsigned n,
+                nir_instr *after_region, nir_def **defs, unsigned num_defs,
+                int *def_to_node, BITSET_WORD *used_after, void *mem_ctx)
+{
+   if (n < 4U || n > SCHED_MAX_REGION)
+      return false;
+
+   for (unsigned i = 0; i < n; i++) {
+      nir_def *d = nir_instr_def(nodes[i]);
+      if (d)
+         def_to_node[d->index] = (int)i;
+   }
+
+   /* Mark any defs used outside this region (after_region..end of block,
+    * following if, or live_out).
+    */
+   memset(used_after, 0, BITSET_BYTES(num_defs));
+   U_SPARSE_BITSET_FOREACH_SET (&block->live_out, idx)
+      BITSET_SET(used_after, idx);
+   nir_if *nif = nir_block_get_following_if(block);
+   if (nif)
+      BITSET_SET(used_after, nif->condition.ssa->index);
+   for (nir_instr *it = after_region; it; it = nir_instr_next(it))
+      nir_foreach_src(it, sched_mark_after_src, used_after);
+
+   int (*preds)[SCHED_MAX_SRCS] = rzalloc_array_size(mem_ctx, sizeof(*preds), n);
+   unsigned *num_preds = rzalloc_array(mem_ctx, unsigned, n);
+   unsigned (*ext_srcs)[SCHED_MAX_SRCS] =
+      rzalloc_array_size(mem_ctx, sizeof(*ext_srcs), n);
+   unsigned *num_ext = rzalloc_array(mem_ctx, unsigned, n);
+   unsigned *in_deg = rzalloc_array(mem_ctx, unsigned, n);
+   unsigned *rem_uses = rzalloc_array(mem_ctx, unsigned, n);
+   unsigned *total_uses = rzalloc_array(mem_ctx, unsigned, n);
+   unsigned *def_comps = rzalloc_array(mem_ctx, unsigned, n);
+   unsigned *ext_rem = rzalloc_array(mem_ctx, unsigned, num_defs);
+   bool *is_const_like = rzalloc_array(mem_ctx, bool, n);
+   bool *is_load = rzalloc_array(mem_ctx, bool, n);
+
+   for (unsigned i = 0; i < n; i++) {
+      nir_def *d = nir_instr_def(nodes[i]);
+      is_const_like[i] = !d || sched_is_free_def(d);
+      is_load[i] = sched_is_mem_load(nodes[i]);
+      def_comps[i] = (d && !is_const_like[i]) ? d->num_components : 0U;
+      if (d && BITSET_TEST(used_after, d->index))
+         rem_uses[i] = 1U;
+
+      struct sched_src_collect col = {
+         .def_to_node = def_to_node,
+         .num_defs = num_defs,
+         .node_idx = i,
+         .preds = preds[i],
+         .max_preds = SCHED_MAX_SRCS,
+         .ext_srcs = ext_srcs[i],
+         .max_ext = SCHED_MAX_SRCS,
+      };
+      nir_foreach_src(nodes[i], sched_collect_src, &col);
+      num_preds[i] = col.num_preds;
+      num_ext[i] = col.num_ext;
+      in_deg[i] = col.num_preds;
+      for (unsigned k = 0; k < col.num_preds; k++)
+         rem_uses[preds[i][k]]++;
+      for (unsigned k = 0; k < col.num_ext; k++) {
+         unsigned ei = ext_srcs[i][k];
+         if (!BITSET_TEST(used_after, ei))
+            ext_rem[ei]++;
+      }
+   }
+   for (unsigned i = 0; i < n; i++)
+      total_uses[i] = rem_uses[i];
+
+   /* Compute original peak relative to region entry live-in, plus peak at
+    * memory loads / integer multiplies (which require contiguous tuples or
+    * binary-emitter scratch TEMPs).
+    */
+   unsigned *orig_rem = ralloc_array(mem_ctx, unsigned, n);
+   unsigned *orig_ext = ralloc_array(mem_ctx, unsigned, num_defs);
+   memcpy(orig_rem, rem_uses, n * sizeof(unsigned));
+   memcpy(orig_ext, ext_rem, num_defs * sizeof(unsigned));
+   int cur = 0, orig_peak = 0, orig_load_peak = 0;
+   for (unsigned i = 0; i < n; i++) {
+      cur += (int)def_comps[i];
+      if (cur > orig_peak)
+         orig_peak = cur;
+      if (is_load[i] && cur > orig_load_peak)
+         orig_load_peak = cur;
+      for (unsigned k = 0; k < num_preds[i]; k++) {
+         int p = preds[i][k];
+         if (orig_rem[p] && --orig_rem[p] == 0U)
+            cur -= (int)def_comps[p];
+      }
+      for (unsigned k = 0; k < num_ext[i]; k++) {
+         unsigned ei = ext_srcs[i][k];
+         if (orig_ext[ei] && --orig_ext[ei] == 0U)
+            cur -= (int)defs[ei]->num_components;
+      }
+      if (def_comps[i] && orig_rem[i] == 0U)
+         cur -= (int)def_comps[i];
+   }
+
+   /* Build adjacency lists for successors so we decrement in_deg in O(E). */
+   unsigned *succ_cnt = rzalloc_array(mem_ctx, unsigned, n);
+   for (unsigned i = 0; i < n; i++)
+      for (unsigned k = 0; k < num_preds[i]; k++)
+         succ_cnt[preds[i][k]]++;
+   unsigned *succ_off = rzalloc_array(mem_ctx, unsigned, n + 1U);
+   for (unsigned i = 0; i < n; i++)
+      succ_off[i + 1U] = succ_off[i] + succ_cnt[i];
+   unsigned *succ_list = rzalloc_array(mem_ctx, unsigned, succ_off[n] + 1U);
+   memset(succ_cnt, 0, n * sizeof(unsigned));
+   for (unsigned i = 0; i < n; i++) {
+      for (unsigned k = 0; k < num_preds[i]; k++) {
+         int p = preds[i][k];
+         succ_list[succ_off[p] + succ_cnt[p]++] = i;
+      }
+   }
+
+   bool *scheduled = rzalloc_array(mem_ctx, bool, n);
+   unsigned *order = rzalloc_array(mem_ctx, unsigned, n);
+   unsigned *best_order = rzalloc_array(mem_ctx, unsigned, n);
+   unsigned *height = rzalloc_array(mem_ctx, unsigned, n);
+   bool *feeds_load = rzalloc_array(mem_ctx, bool, n);
+   for (int i = (int)n - 1; i >= 0; i--) {
+      unsigned h = 0U;
+      bool fl = is_load[i];
+      for (unsigned e = succ_off[i]; e < succ_off[i + 1U]; e++) {
+         unsigned s = succ_list[e];
+         h = MAX2(h, height[s] + 1U);
+         fl |= feeds_load[s];
+      }
+      height[i] = h;
+      feeds_load[i] = fl;
+   }
+
+   unsigned *work_in_deg = ralloc_array(mem_ctx, unsigned, n);
+   unsigned *work_rem = ralloc_array(mem_ctx, unsigned, n);
+   unsigned *work_ext = ralloc_array(mem_ctx, unsigned, num_defs);
+   int best_peak = orig_peak;
+   int best_load_peak = orig_load_peak;
+   bool improved = false;
+
+   /* Run three complementary min-pressure passes and keep the strictly lowest
+    * peak (breaking ties by lowest peak at memory loads):
+    *   pass 0: min-delta greedy (favors leaf loads & immediate consumers).
+    *   pass 1: take any non-increasing (delta <= 0) node first, otherwise
+    *           start the deepest dependency chain first so shallow leaves
+    *           are delayed until their consumers are ready.
+    *   pass 2: issue memory loads (and their address chains) first while
+    *           in-block live count is low, then min-delta greedy.
+    */
+   for (unsigned pass = 0U; pass < 3U; pass++) {
+      memset(scheduled, 0, n * sizeof(bool));
+      memcpy(work_in_deg, in_deg, n * sizeof(unsigned));
+      memcpy(work_rem, rem_uses, n * sizeof(unsigned));
+      memcpy(work_ext, ext_rem, num_defs * sizeof(unsigned));
+      cur = 0;
+      int new_peak = 0;
+      int new_load_peak = 0;
+
+      for (unsigned step = 0; step < n; step++) {
+         int best = -1;
+         int best_delta = INT_MAX;
+         bool best_const = false;
+         bool best_load = true;
+         bool best_feeds_load = false;
+         unsigned best_uses = UINT_MAX;
+         unsigned best_height = 0U;
+
+         for (unsigned u = 0; u < n; u++) {
+            if (scheduled[u] || work_in_deg[u] != 0U)
+               continue;
+
+            int kills = 0;
+            for (unsigned k = 0; k < num_preds[u]; k++) {
+               int p = preds[u][k];
+               if (work_rem[p] == 1U)
+                  kills += (int)def_comps[p];
+            }
+            for (unsigned k = 0; k < num_ext[u]; k++) {
+               unsigned ei = ext_srcs[u][k];
+               if (work_ext[ei] == 1U)
+                  kills += (int)defs[ei]->num_components;
+            }
+            int delta = (int)def_comps[u] - kills;
+            bool c_like = is_const_like[u];
+            bool ld = is_load[u];
+            bool fl = feeds_load[u];
+            unsigned uses = total_uses[u];
+            unsigned h = height[u];
+
+            bool better = false;
+            if (best < 0) {
+               better = true;
+            } else if (pass == 0U || pass == 2U) {
+               if (pass == 2U && fl != best_feeds_load) {
+                  better = fl;
+               } else if (delta != best_delta) {
+                  better = delta < best_delta;
+               } else if (c_like != best_const) {
+                  better = c_like;
+               } else if (ld != best_load) {
+                  better = !ld;
+               } else if (ld && uses != best_uses) {
+                  better = uses < best_uses;
+               }
+            } else {
+               bool non_inc = delta <= 0;
+               bool best_non_inc = best_delta <= 0;
+               if (c_like != best_const) {
+                  better = c_like;
+               } else if (non_inc != best_non_inc) {
+                  better = non_inc;
+               } else if (non_inc) {
+                  if (delta != best_delta)
+                     better = delta < best_delta;
+                  else if (h != best_height)
+                     better = h > best_height;
+               } else {
+                  if (h != best_height)
+                     better = h > best_height;
+                  else if (delta != best_delta)
+                     better = delta < best_delta;
+               }
+            }
+
+            if (better) {
+               best = (int)u;
+               best_delta = delta;
+               best_const = c_like;
+               best_load = ld;
+               best_feeds_load = fl;
+               best_uses = uses;
+               best_height = h;
+            }
+         }
+
+         assert(best >= 0);
+         unsigned u = (unsigned)best;
+         scheduled[u] = true;
+         order[step] = u;
+
+         cur += (int)def_comps[u];
+         if (cur > new_peak)
+            new_peak = cur;
+         if (is_load[u] && cur > new_load_peak)
+            new_load_peak = cur;
+         for (unsigned k = 0; k < num_preds[u]; k++) {
+            int p = preds[u][k];
+            if (work_rem[p] && --work_rem[p] == 0U)
+               cur -= (int)def_comps[p];
+         }
+         for (unsigned k = 0; k < num_ext[u]; k++) {
+            unsigned ei = ext_srcs[u][k];
+            if (work_ext[ei] && --work_ext[ei] == 0U)
+               cur -= (int)defs[ei]->num_components;
+         }
+         if (def_comps[u] && work_rem[u] == 0U)
+            cur -= (int)def_comps[u];
+
+         for (unsigned e = succ_off[u]; e < succ_off[u + 1U]; e++)
+            work_in_deg[succ_list[e]]--;
+      }
+
+      if (new_peak < best_peak ||
+          (new_peak == best_peak && new_load_peak < best_load_peak)) {
+         best_peak = new_peak;
+         best_load_peak = new_load_peak;
+         improved = true;
+         memcpy(best_order, order, n * sizeof(unsigned));
+      }
+   }
+
+   for (unsigned i = 0; i < n; i++) {
+      nir_def *d = nir_instr_def(nodes[i]);
+      if (d)
+         def_to_node[d->index] = -1;
+   }
+
+   if (!improved)
+      return false;
+
+   nir_cursor cur_pos = after_region ? nir_before_instr(after_region)
+                                     : nir_after_block_before_jump(block);
+   for (unsigned step = 0; step < n; step++)
+      nir_instr_move(cur_pos, nodes[best_order[step]]);
+
+   return true;
+}
+
+static bool
+schedule_high_pressure_impl(nir_function_impl *impl)
+{
+   const unsigned num_defs = impl->ssa_alloc;
+   void *mem_ctx = ralloc_context(NULL);
+   nir_def **defs = rzalloc_array(mem_ctx, nir_def *, num_defs);
+   struct live_count count = {
+      .live = BITSET_RZALLOC(mem_ctx, num_defs),
+   };
+   BITSET_WORD *used_after = BITSET_RZALLOC(mem_ctx, num_defs);
+   int *def_to_node = ralloc_array(mem_ctx, int, num_defs);
+   for (unsigned i = 0; i < num_defs; i++)
+      def_to_node[i] = -1;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block)
+         nir_foreach_def(instr, record_def, defs);
+   }
+
+   bool progress = false;
+   nir_instr *region[SCHED_MAX_REGION];
+
+   nir_foreach_block (block, impl) {
+      if (block_pressure(block, defs, &count, num_defs) <= 44U)
+         continue;
+
+      unsigned n = 0U;
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type == nir_instr_type_phi)
+            continue;
+         if (sched_reorderable(instr) && n < SCHED_MAX_REGION) {
+            region[n++] = instr;
+         } else {
+            if (n >= 4U)
+               progress |= schedule_region(block, region, n, instr, defs,
+                                           num_defs, def_to_node, used_after,
+                                           mem_ctx);
+            n = 0U;
+         }
+      }
+      if (n >= 4U)
+         progress |= schedule_region(block, region, n, NULL, defs, num_defs,
+                                     def_to_node, used_after, mem_ctx);
+   }
+
+   ralloc_free(mem_ctx);
+   return progress;
+}
+
+bool
+pco_nir_schedule_high_pressure_blocks(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_live_defs |
+                                 nir_metadata_block_index);
+      progress |= nir_progress(schedule_high_pressure_impl(impl), impl,
+                               nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+bool
+pco_nir_has_high_reg_pressure(nir_shader *nir, unsigned threshold)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_live_defs |
+                                 nir_metadata_block_index);
+      const unsigned num_defs = impl->ssa_alloc;
+      void *mem_ctx = ralloc_context(NULL);
+      nir_def **defs = rzalloc_array(mem_ctx, nir_def *, num_defs);
+      struct live_count count = {
+         .live = BITSET_RZALLOC(mem_ctx, num_defs),
+      };
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block)
+            nir_foreach_def(instr, record_def, defs);
+      }
+      bool high = false;
+      nir_foreach_block (block, impl) {
+         if (block_pressure(block, defs, &count, num_defs) > threshold) {
+            high = true;
+            break;
+         }
+      }
+      ralloc_free(mem_ctx);
+      if (high)
+         return true;
+   }
+   return false;
 }
 
 bool

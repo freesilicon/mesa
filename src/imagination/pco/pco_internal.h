@@ -308,6 +308,7 @@ typedef struct _pco_instr {
 
    unsigned index; /** Instruction index. */
    unsigned live_temps; /** Exclusive TEMP bound at this instruction, or zero if unknown. */
+   uint64_t live_temps_mask[2]; /** Exact live TEMP bitmask for r0..r127 when live_temps != 0. */
    char *comment; /** Comment string. */
 } pco_instr;
 
@@ -1862,6 +1863,9 @@ bool pco_index(pco_shader *shader, bool skip_ssa);
 bool pco_opt_comp_only_vecs(pco_shader *shader);
 bool pco_nir_compute_instance_check(nir_shader *shader);
 bool pco_nir_reduce_loop_pressure(nir_shader *nir, pco_data *data);
+bool pco_nir_sink_to_lca(nir_shader *nir);
+bool pco_nir_schedule_high_pressure_blocks(nir_shader *nir);
+bool pco_nir_has_high_reg_pressure(nir_shader *nir, unsigned threshold);
 bool pco_nir_remat_loop_inputs(nir_shader *nir);
 bool pco_nir_share_image_desc_loads(nir_shader *shader);
 bool pco_nir_batch_image_desc_loads(nir_shader *shader, const pco_data *data);
