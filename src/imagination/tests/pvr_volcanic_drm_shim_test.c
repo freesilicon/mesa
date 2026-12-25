@@ -19363,7 +19363,7 @@ static void check_3d_b2i_contents(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    }
 }
 
-static int run_gpu_twiddle3d_b2i_child(const char *env,
+static int run_gpu_twiddle3d_b2i_child(const char *bvnc, const char *env,
                                        enum pvr_volcanic_gpu_3d_b2i mode)
 {
    const bool gpu = mode != PVR_VOLCANIC_GPU_3D_B2I_OFF;
@@ -19371,7 +19371,7 @@ static int run_gpu_twiddle3d_b2i_child(const char *env,
       assert(setenv("PVR_VOLCANIC_GPU_3D_B2I", env, 1) == 0);
    else
       assert(unsetenv("PVR_VOLCANIC_GPU_3D_B2I") == 0);
-   assert(setenv("PVR_SHIM_DEVICE_BVNC", "71.2.2448.1212", 1) == 0);
+   assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
    assert(unsetenv("PVR_VOLCANIC_CPU_TRANSFER") == 0);
 
    void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
@@ -19437,6 +19437,7 @@ static int run_gpu_twiddle3d_b2i_child(const char *env,
    LOAD_DEV(vkMapMemory);
    LOAD_DEV(vkCmdCopyBufferToImage);
    LOAD_DEV(vkCmdCopyImageToBuffer);
+   LOAD_DEV(vkCmdPipelineBarrier2);
 
    VkCommandPool pool = VK_NULL_HANDLE;
    assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
@@ -19711,6 +19712,201 @@ static int run_gpu_twiddle3d_b2i_child(const char *env,
    }
    assert(cnt == 1);
 
+   if (mode == PVR_VOLCANIC_GPU_3D_B2I_ON) {
+      const bool is_csf5 = strcmp(bvnc, "71.2.2448.1212") == 0;
+      assert(PVR_GET_FEATURE_VALUE(&dev->pdevice->dev_info,
+                                   cdm_control_stream_format, 5U) ==
+             (is_csf5 ? 5U : 4U));
+
+      /* CSF5 sampled-only 3D COPY -> COMPUTE_SHADER must split. */
+      VkImage smp_img = VK_NULL_HANDLE;
+      VkDeviceMemory smp_mem = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_3D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = { 8, 8, 4 },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      }, NULL, &smp_img) == VK_SUCCESS);
+      VkMemoryRequirements smp_mr;
+      p_vkGetImageMemoryRequirements(device, smp_img, &smp_mr);
+      uint32_t smp_mt = UINT32_MAX;
+      for (uint32_t j = 0; j < mem_props.memoryTypeCount; j++) {
+         if ((smp_mr.memoryTypeBits & (1U << j)) &&
+             (mem_props.memoryTypes[j].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            smp_mt = j;
+            break;
+         }
+      }
+      assert(smp_mt != UINT32_MAX);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = smp_mr.size,
+         .memoryTypeIndex = smp_mt,
+      }, NULL, &smp_mem) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, smp_img, smp_mem, 0) == VK_SUCCESS);
+
+      const VkBufferImageCopy r3d = {
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageExtent = { 8, 8, 4 },
+      };
+      const VkMemoryBarrier2 tr_to_tr = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+      };
+      const VkMemoryBarrier2 tr_to_cs_sample = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      };
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBufferToImage(cmd, buf, smp_img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r3d);
+      assert(drv_cb->current_sub_cmd &&
+             drv_cb->current_sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+             drv_cb->current_sub_cmd->copied_to_shader_image);
+      p_vkCmdPipelineBarrier2(cmd, &(VkDependencyInfo){
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1U,
+         .pMemoryBarriers = &tr_to_tr,
+      });
+      assert(drv_cb->current_sub_cmd != NULL);
+      p_vkCmdPipelineBarrier2(cmd, &(VkDependencyInfo){
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1U,
+         .pMemoryBarriers = &tr_to_cs_sample,
+      });
+      if (is_csf5)
+         assert(drv_cb->current_sub_cmd == NULL);
+      else
+         assert(drv_cb->current_sub_cmd != NULL &&
+                drv_cb->current_sub_cmd->has_transfer_dispatch);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+      /* Transfer-only 3D image must not trigger storage_copy_needs_split on
+       * COPY -> COMPUTE_SHADER (preserving #105 behavior).
+       */
+      VkImage xfer_img = VK_NULL_HANDLE;
+      VkDeviceMemory xfer_mem = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_3D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = { 8, 8, 4 },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      }, NULL, &xfer_img) == VK_SUCCESS);
+      VkMemoryRequirements xfer_mr;
+      p_vkGetImageMemoryRequirements(device, xfer_img, &xfer_mr);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = xfer_mr.size,
+         .memoryTypeIndex = smp_mt,
+      }, NULL, &xfer_mem) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, xfer_img, xfer_mem, 0) == VK_SUCCESS);
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBufferToImage(cmd, buf, xfer_img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r3d);
+      assert(drv_cb->current_sub_cmd &&
+             !drv_cb->current_sub_cmd->copied_to_shader_image);
+      p_vkCmdPipelineBarrier2(cmd, &(VkDependencyInfo){
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1U,
+         .pMemoryBarriers = &tr_to_cs_sample,
+      });
+      assert(drv_cb->current_sub_cmd != NULL);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+      /* copy_to_copy_barrier splits dependent 3D copy on CSF5 only. */
+      const VkBufferImageCopy sub_r3d = {
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageOffset = { 1, 1, 0 },
+         .imageExtent = { 4, 4, 2 },
+      };
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBufferToImage(cmd, buf, smp_img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r3d);
+      p_vkCmdPipelineBarrier2(cmd, &(VkDependencyInfo){
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1U,
+         .pMemoryBarriers = &tr_to_tr,
+      });
+      p_vkCmdCopyBufferToImage(cmd, buf, smp_img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &sub_r3d);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      cnt = 0;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
+         assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+         cnt++;
+      }
+      assert(cnt == (is_csf5 ? 2U : 1U));
+
+      /* buf_depth_pitch uint64_t overflow must fail closed to TRANSFER. */
+      VkImage ovf_img = VK_NULL_HANDLE;
+      VkDeviceMemory ovf_mem = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_3D,
+         .format = VK_FORMAT_R32G32B32A32_SFLOAT,
+         .extent = { 4, 4, 2 },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      }, NULL, &ovf_img) == VK_SUCCESS);
+      VkMemoryRequirements ovf_mr;
+      p_vkGetImageMemoryRequirements(device, ovf_img, &ovf_mr);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = ovf_mr.size,
+         .memoryTypeIndex = smp_mt,
+      }, NULL, &ovf_mem) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, ovf_img, ovf_mem, 0) == VK_SUCCESS);
+      const VkBufferImageCopy ovf_r = {
+         .bufferRowLength = 0x40000000U,
+         .bufferImageHeight = 0x40000000U,
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageExtent = { 4, 4, 2 },
+      };
+      assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBufferToImage(cmd, buf, ovf_img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ovf_r);
+      assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+      cnt = 0;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cb->sub_cmds, link) {
+         assert(sc->type == PVR_SUB_CMD_TYPE_TRANSFER);
+         cnt++;
+      }
+      assert(cnt == 1U);
+
+      p_vkDestroyImage(device, ovf_img, NULL);
+      p_vkFreeMemory(device, ovf_mem, NULL);
+      p_vkDestroyImage(device, xfer_img, NULL);
+      p_vkFreeMemory(device, xfer_mem, NULL);
+      p_vkDestroyImage(device, smp_img, NULL);
+      p_vkFreeMemory(device, smp_mem, NULL);
+   }
+
    p_vkDestroyBuffer(device, ov_buf, NULL);
    p_vkDestroyImage(device, ov_img, NULL);
    p_vkFreeMemory(device, ov_mem, NULL);
@@ -19724,8 +19920,8 @@ static int run_gpu_twiddle3d_b2i_child(const char *env,
    p_vkDestroyDevice(device, NULL);
    p_vkDestroyInstance(instance, NULL);
    dlclose(vk_lib);
-   printf("PASS: 3D twiddle b2i, PVR_VOLCANIC_GPU_3D_B2I=%s (1/2/4/8/16B + BC1/BC3, %u copies in %u %s sub-commands, 3 fail-closed TRANSFER fallbacks)\n",
-          env ? env : "(unset)", copies, kicks, gpu ? "COMPUTE" : "TRANSFER");
+   printf("PASS: 3D twiddle b2i [%s], PVR_VOLCANIC_GPU_3D_B2I=%s (1/2/4/8/16B + BC1/BC3, %u copies in %u %s sub-commands, fail-closed + CSF5 sampled split)\n",
+          bvnc, env ? env : "(unset)", copies, kicks, gpu ? "COMPUTE" : "TRANSFER");
    return 0;
 }
 
@@ -19906,28 +20102,58 @@ static void check_csf4_wide_fbcdc_i2b(void)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static int run_gpu_twiddle3d_b2i_env_child(void)
+{
+   const char *bvnc = getenv("PVR_SHIM_DEVICE_BVNC");
+   const char *env = getenv("PVR_TEST_TWIDDLE3D_B2I_ENV");
+   const char *mode_s = getenv("PVR_TEST_TWIDDLE3D_B2I_MODE");
+   assert(bvnc && mode_s);
+   const enum pvr_volcanic_gpu_3d_b2i mode =
+      (enum pvr_volcanic_gpu_3d_b2i)atoi(mode_s);
+   return run_gpu_twiddle3d_b2i_child(bvnc, env && env[0] ? env : NULL, mode);
+}
+
 static void check_gpu_twiddle3d_b2i(void)
 {
+   static const char *const bvncs[] = {
+      "71.2.2448.1212",
+      "70.3.2448.1042",
+   };
    static const struct {
       const char *env;
       enum pvr_volcanic_gpu_3d_b2i mode;
    } modes[] = {
-      { NULL, PVR_VOLCANIC_GPU_3D_B2I_OFF },
-      { "0", PVR_VOLCANIC_GPU_3D_B2I_OFF },
-      { "unrecognized", PVR_VOLCANIC_GPU_3D_B2I_OFF },
+      { NULL, PVR_VOLCANIC_GPU_3D_B2I_ON },
+      { "unrecognized", PVR_VOLCANIC_GPU_3D_B2I_ON },
       { "1", PVR_VOLCANIC_GPU_3D_B2I_ON },
+      { "0", PVR_VOLCANIC_GPU_3D_B2I_OFF },
       { "pace", PVR_VOLCANIC_GPU_3D_B2I_PACE },
       { "sync", PVR_VOLCANIC_GPU_3D_B2I_SYNC },
    };
 
-   for (unsigned i = 0; i < ARRAY_SIZE(modes); i++) {
-      pid_t child = fork();
-      assert(child >= 0);
-      if (child == 0)
-         _exit(run_gpu_twiddle3d_b2i_child(modes[i].env, modes[i].mode));
-      int status;
-      assert(waitpid(child, &status, 0) == child);
-      assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+   for (unsigned b = 0; b < ARRAY_SIZE(bvncs); b++) {
+      for (unsigned i = 0; i < ARRAY_SIZE(modes); i++) {
+         pid_t child = fork();
+         assert(child >= 0);
+         if (child == 0) {
+            char mode_buf[16];
+            snprintf(mode_buf, sizeof(mode_buf), "%d", (int)modes[i].mode);
+            /* The shim picks its device when it is loaded. */
+            assert(setenv("PVR_SHIM_DEVICE_BVNC", bvncs[b], 1) == 0);
+            assert(setenv("PVR_TEST_TWIDDLE3D_B2I_CHILD", "1", 1) == 0);
+            assert(setenv("PVR_TEST_TWIDDLE3D_B2I_MODE", mode_buf, 1) == 0);
+            if (modes[i].env)
+               assert(setenv("PVR_TEST_TWIDDLE3D_B2I_ENV", modes[i].env, 1) == 0);
+            else
+               assert(unsetenv("PVR_TEST_TWIDDLE3D_B2I_ENV") == 0);
+            assert(unsetenv("PVR_VOLCANIC_CPU_TRANSFER") == 0);
+            execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+            _exit(127);
+         }
+         int status;
+         assert(waitpid(child, &status, 0) == child);
+         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      }
    }
 }
 
@@ -44054,6 +44280,8 @@ int main(void)
       return run_csf4_local_id_keeps_wgid();
    if (getenv("PVR_TEST_CSF4_WIDE_FBCDC_I2B_CHILD"))
       return run_csf4_wide_fbcdc_i2b_child();
+   if (getenv("PVR_TEST_TWIDDLE3D_B2I_CHILD"))
+      return run_gpu_twiddle3d_b2i_env_child();
 
    const char *env = getenv("PVR_VOLCANIC_CDM_FENCE_MODE");
    const char *keep = getenv("PVR_VOLCANIC_KEEP_PDS_FENCE");

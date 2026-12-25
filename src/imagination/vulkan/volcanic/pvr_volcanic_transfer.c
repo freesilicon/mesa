@@ -4480,8 +4480,10 @@ bool pvr_volcanic_try_gpu_twiddle3d_b2i(
    }
 
    const uint64_t buf_row_pitch = (uint64_t)bw_len * bytes;
-   const uint64_t buf_depth_pitch = buf_row_pitch * bh_len;
-   if (buf_row_pitch > UINT32_MAX || buf_depth_pitch > UINT32_MAX) {
+   uint64_t buf_depth_pitch = 0U;
+   if (buf_row_pitch > UINT32_MAX ||
+       __builtin_mul_overflow(buf_row_pitch, bh_len, &buf_depth_pitch) ||
+       buf_depth_pitch > UINT32_MAX) {
       b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_3DTWIDDLED | PVR_DIAG_B2I_REJ_TW_BOUNDS);
       return false;
    }
