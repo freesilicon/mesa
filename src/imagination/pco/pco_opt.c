@@ -50,6 +50,9 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
                                      struct pco_opt_ctx *ctx)
 {
    bool progress = false;
+   const bool volcanic =
+      shader->ctx && shader->ctx->dev_info &&
+      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
 
    util_dynarray_init(&ctx->mods, ctx->mem_ctx);
 
@@ -59,8 +62,13 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
     */
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func_safe (mod, func) {
+         /* Volcanic FOP.FADD/FMUL/FMAD have no hardware .flr input modifier,
+          * whereas FOP.FMOV natively computes src2.flr. Keep PCO_OP_FFLR
+          * intact on Volcanic so it lowers to a single FOP.FMOV instead of
+          * Rogue's fadd(flr(x), -0.0) pair or duplicated per-use floors.
+          */
          if (mod->op != PCO_OP_FNEG && mod->op != PCO_OP_FABS &&
-             mod->op != PCO_OP_FFLR)
+             (volcanic || mod->op != PCO_OP_FFLR))
             continue;
 
          pco_foreach_instr_in_func_from (instr, mod) {
@@ -989,6 +997,7 @@ static bool volcanic_op_allows_direct_vreg_dest(enum pco_op op)
    case PCO_OP_FADD:
    case PCO_OP_FMUL:
    case PCO_OP_FMAD:
+   case PCO_OP_FFLR:
    case PCO_OP_FADD_HALF:
    case PCO_OP_IADD32:
    case PCO_OP_IMUL32:

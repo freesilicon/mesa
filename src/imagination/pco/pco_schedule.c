@@ -683,7 +683,7 @@ static bool is_volcanic_ssa_fop(const pco_instr *instr, const pco_block *block)
    if (!instr || instr->parent_block != block)
       return false;
    if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
-       instr->op != PCO_OP_FMAD)
+       instr->op != PCO_OP_FMAD && instr->op != PCO_OP_FFLR)
       return false;
    if (instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]) ||
        pco_ref_get_bits(instr->dest[0]) != 32 ||
@@ -975,6 +975,125 @@ static bool volcanic_select_memop(enum pco_op op)
  * by more than two to one.
  */
 #define VOLCANIC_MAX_P0_GROUPS 8U
+#define VOLCANIC_SELECT_P0_WINDOW 6U
+
+/* Strictly whitelist scalar ALU/copy ops whose Volcanic lowering never reads
+ * or writes P0 so a comparison can stay in P0 across a short intervening run.
+ */
+static bool volcanic_instr_preserves_p0(const pco_instr *instr)
+{
+   if ((pco_instr_has_exec_cnd(instr) && !pco_instr_has_default_exec(instr)) ||
+       (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) != 1) ||
+       (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
+       (pco_instr_has_end(instr) && pco_instr_get_end(instr)))
+      return false;
+
+   pco_foreach_instr_dest (pdest, instr) {
+      if (pco_ref_is_pred(*pdest))
+         return false;
+   }
+   pco_foreach_instr_src (psrc, instr) {
+      if (pco_ref_is_pred(*psrc))
+         return false;
+   }
+
+   switch (instr->op) {
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_MBYP:
+   case PCO_OP_MOV:
+   case PCO_OP_MOVI32:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_SHIFT:
+   case PCO_OP_FRCP:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FSQRT:
+   case PCO_OP_FLOG:
+   case PCO_OP_FLOGCN:
+   case PCO_OP_FEXP:
+   case PCO_OP_FFLR:
+   case PCO_OP_FCEIL:
+   case PCO_OP_FDSX:
+   case PCO_OP_FDSXF:
+   case PCO_OP_FDSY:
+   case PCO_OP_FDSYF:
+   case PCO_OP_UNPCK:
+   case PCO_OP_COMP:
+   case PCO_OP_VEC:
+      return true;
+   case PCO_OP_PCK:
+      return pco_instr_get_pck_fmt(instr) != PCO_PCK_FMT_COV;
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+      return pco_ref_is_null(instr->src[2]) &&
+             (!pco_instr_has_sat(instr) || !pco_instr_get_sat(instr));
+   case PCO_OP_IMADD32:
+      return pco_ref_is_null(instr->src[3]) &&
+             (!pco_instr_has_sat(instr) || !pco_instr_get_sat(instr));
+   default:
+      return false;
+   }
+}
+
+static bool volcanic_is_matching_bcsel(const pco_instr *instr, pco_ref cmp_dest)
+{
+   return instr->op == PCO_OP_BCSEL && pco_instr_has_default_exec(instr) &&
+          pco_instr_get_rpt(instr) == 1 && !pco_instr_get_atom(instr) &&
+          !pco_instr_get_end(instr) &&
+          pco_refs_are_equal(instr->src[0], cmp_dest, true) &&
+          !pco_refs_are_equal(instr->src[1], cmp_dest, true) &&
+          !pco_refs_are_equal(instr->src[2], cmp_dest, true) &&
+          !pco_ref_has_mods_set(instr->src[1]) &&
+          !pco_ref_has_mods_set(instr->src[2]);
+}
+
+static bool match_volcanic_select_group(pco_instr *cmp,
+                                        const unsigned *uses,
+                                        unsigned max_gap,
+                                        pco_instr **last_sel_out)
+{
+   if (cmp->op != PCO_OP_BCMP || !pco_ref_is_ssa(cmp->dest[0]) ||
+       !pco_ref_is_scalar(cmp->dest[0]) || !pco_instr_has_default_exec(cmp) ||
+       pco_instr_get_rpt(cmp) != 1 || pco_instr_get_end(cmp) ||
+       pco_instr_get_atom(cmp))
+      return false;
+
+   const unsigned total_uses = uses[cmp->dest[0].val];
+   if (!total_uses)
+      return false;
+
+   unsigned count = 0;
+   unsigned gap = 0;
+   pco_instr *last_sel = NULL;
+   for (pco_instr *cur = pco_next_instr(cmp);
+        cur && cur->parent_block == cmp->parent_block && count < total_uses;
+        cur = pco_next_instr(cur)) {
+      if (volcanic_is_matching_bcsel(cur, cmp->dest[0])) {
+         count++;
+         last_sel = cur;
+         continue;
+      }
+      if (gap >= max_gap || !volcanic_instr_preserves_p0(cur))
+         break;
+      bool reads_cmp = false;
+      pco_foreach_instr_src (psrc, cur) {
+         if (pco_ref_is_ssa(*psrc) && psrc->val == cmp->dest[0].val) {
+            reads_cmp = true;
+            break;
+         }
+      }
+      if (reads_cmp)
+         break;
+      gap++;
+   }
+
+   if (!count || count != total_uses)
+      return false;
+   if (last_sel_out)
+      *last_sel_out = last_sel;
+   return true;
+}
 
 static bool schedule_volcanic_selects(pco_func *func)
 {
@@ -987,32 +1106,27 @@ static bool schedule_volcanic_selects(pco_func *func)
          uses[src->val]++;
    }
 
+   unsigned max_gap =
+      func->parent_shader->data.volcanic.high_reg_pressure
+         ? 0U
+         : VOLCANIC_SELECT_P0_WINDOW;
+
    unsigned groups = 0, memops = 0;
    pco_foreach_instr_in_func (instr, func) {
       if (volcanic_select_memop(instr->op))
          memops++;
    }
    pco_foreach_instr_in_func (cmp, func) {
-      if (cmp->op != PCO_OP_BCMP || !pco_ref_is_ssa(cmp->dest[0]) ||
-          !pco_ref_is_scalar(cmp->dest[0]) || !pco_instr_has_default_exec(cmp) ||
-          pco_instr_get_rpt(cmp) != 1 || pco_instr_get_end(cmp) ||
-          pco_instr_get_atom(cmp))
-         continue;
-
-      unsigned count = 0;
-      pco_instr *end = pco_next_instr(cmp);
-      while (end && end->parent_block == cmp->parent_block &&
-             end->op == PCO_OP_BCSEL && pco_instr_has_default_exec(end) &&
-             pco_instr_get_rpt(end) == 1 && !pco_instr_get_atom(end) &&
-             !pco_instr_get_end(end) &&
-             pco_refs_are_equal(end->src[0], cmp->dest[0], true) &&
-             !pco_ref_has_mods_set(end->src[1]) &&
-             !pco_ref_has_mods_set(end->src[2])) {
-         count++;
-         end = pco_next_instr(end);
-      }
-      if (count && count == uses[cmp->dest[0].val])
+      if (match_volcanic_select_group(cmp, uses, max_gap, NULL))
          groups++;
+   }
+   if (groups > VOLCANIC_MAX_P0_GROUPS && groups > 2U * memops && max_gap > 0U) {
+      max_gap = 0U;
+      groups = 0U;
+      pco_foreach_instr_in_func (cmp, func) {
+         if (match_volcanic_select_group(cmp, uses, 0U, NULL))
+            groups++;
+      }
    }
    if (groups > VOLCANIC_MAX_P0_GROUPS && groups > 2U * memops) {
       free(uses);
@@ -1021,32 +1135,19 @@ static bool schedule_volcanic_selects(pco_func *func)
 
    bool progress = false;
    pco_foreach_instr_in_func (cmp, func) {
-      if (cmp->op != PCO_OP_BCMP || !pco_ref_is_ssa(cmp->dest[0]) ||
-          !pco_ref_is_scalar(cmp->dest[0]) || !pco_instr_has_default_exec(cmp) ||
-          pco_instr_get_rpt(cmp) != 1 || pco_instr_get_end(cmp) ||
-          pco_instr_get_atom(cmp))
+      pco_instr *last_sel = NULL;
+      if (!match_volcanic_select_group(cmp, uses, max_gap, &last_sel))
          continue;
 
-      unsigned count = 0;
-      pco_instr *end = pco_next_instr(cmp);
-      while (end && end->parent_block == cmp->parent_block &&
-             end->op == PCO_OP_BCSEL && pco_instr_has_default_exec(end) &&
-             pco_instr_get_rpt(end) == 1 && !pco_instr_get_atom(end) &&
-             !pco_instr_get_end(end) &&
-             pco_refs_are_equal(end->src[0], cmp->dest[0], true) &&
-             !pco_ref_has_mods_set(end->src[1]) &&
-             !pco_ref_has_mods_set(end->src[2])) {
-         count++;
-         end = pco_next_instr(end);
-      }
-      if (!count || count != uses[cmp->dest[0].val])
-         continue;
-
+      pco_ref orig_dest = cmp->dest[0];
       cmp->dest[0] = pco_p0;
-      for (pco_instr *sel = pco_next_instr(cmp); sel != end;
-           sel = pco_next_instr(sel)) {
-         sel->op = PCO_OP_PSEL;
-         sel->src[0] = pco_p0;
+      for (pco_instr *cur = pco_next_instr(cmp); ; cur = pco_next_instr(cur)) {
+         if (volcanic_is_matching_bcsel(cur, orig_dest)) {
+            cur->op = PCO_OP_PSEL;
+            cur->src[0] = pco_p0;
+         }
+         if (cur == last_sel)
+            break;
       }
       progress = true;
    }
