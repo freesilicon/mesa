@@ -192,24 +192,43 @@ bool pvr_volcanic_fbcdc_tile_dims(uint32_t tile_shape,
    return true;
 }
 
-/* Packed stores must not split a 2x2 group of 8x8 blocks. */
-#define PACKED_GROUP_MASK (16U - 1U)
+/* packed_8x8 compresses four tiles that are consecutive in Morton order
+ * together. That is 1 KiB of pixels, and the block is square or twice as wide
+ * as high: 32x32 at 8bpp, 32x16 at 16bpp, 16x16 at 32bpp, 16x8 at 64bpp and
+ * 8x8 at 128bpp.
+ */
+void pvr_volcanic_fbcdc_packed_block_dims(uint32_t bpp_bits,
+                                          uint32_t *w_out,
+                                          uint32_t *h_out)
+{
+   assert(bpp_bits >= 8U && bpp_bits <= 128U);
+   const uint32_t pixels_log2 =
+      util_logbase2(4U * VOLCANIC_FBCDC_TILE_BYTES * 8U / bpp_bits);
 
+   *w_out = 1U << DIV_ROUND_UP(pixels_log2, 2U);
+   *h_out = 1U << (pixels_log2 / 2U);
+}
+
+/* Whether a render area splits blocks that can only be stored as a whole. A
+ * clear then has to be a draw on top of the loaded image.
+ */
 bool pvr_volcanic_fbcdc_needs_clear_draw(
    const struct pvr_volcanic_fbcdc_image *fbcdc,
    VkExtent3D extent,
    VkRect2D area)
 {
-   if (!fbcdc->bound || !fbcdc->packed_8x8 || !area.extent.width ||
-       !area.extent.height)
+   if (!fbcdc->bound || !area.extent.width || !area.extent.height)
       return false;
+
+   const uint32_t mask_x = MAX2(fbcdc->store_w, 1U) - 1U;
+   const uint32_t mask_y = MAX2(fbcdc->store_h, 1U) - 1U;
 
    /* A clear at the view edge has no border to preserve on that side. */
    const uint32_t x1 = area.offset.x + area.extent.width;
    const uint32_t y1 = area.offset.y + area.extent.height;
-   return ((area.offset.x | area.offset.y) & PACKED_GROUP_MASK) ||
-          (x1 < extent.width && (x1 & PACKED_GROUP_MASK)) ||
-          (y1 < extent.height && (y1 & PACKED_GROUP_MASK));
+   return (area.offset.x & mask_x) || (area.offset.y & mask_y) ||
+          (x1 < extent.width && (x1 & mask_x)) ||
+          (y1 < extent.height && (y1 & mask_y));
 }
 
 void pvr_volcanic_fbcdc_adjust_pbe_clip(
@@ -218,19 +237,20 @@ void pvr_volcanic_fbcdc_adjust_pbe_clip(
    bool load,
    struct pvr_volcanic_pbe_info *pbe)
 {
-   if (!fbcdc->bound || !fbcdc->packed_8x8 || !load || pbe->emptytile)
+   if (!fbcdc->bound || !load || pbe->emptytile)
       return;
 
-   /* Clipping a packed 2x2 group of 8x8 blocks can corrupt the other
-    * blocks in the group. LOAD has populated the border from the image
-    * and draws are scissored to renderArea, so widen only the PBE store.
-    * The upper clip coordinates are inclusive.
+   /* Clipping a packed block can corrupt the rest of the block. LOAD has
+    * populated the border from the image and draws are scissored to
+    * renderArea, so widen only the PBE store. The upper clip coordinates
+    * are inclusive.
     */
-   const uint32_t mask = PACKED_GROUP_MASK;
-   pbe->minclip_x &= ~mask;
-   pbe->minclip_y &= ~mask;
-   pbe->maxclip_x = MIN2(pbe->maxclip_x | mask, extent.width - 1U);
-   pbe->maxclip_y = MIN2(pbe->maxclip_y | mask, extent.height - 1U);
+   const uint32_t mask_x = MAX2(fbcdc->store_w, 1U) - 1U;
+   const uint32_t mask_y = MAX2(fbcdc->store_h, 1U) - 1U;
+   pbe->minclip_x &= ~mask_x;
+   pbe->minclip_y &= ~mask_y;
+   pbe->maxclip_x = MIN2(pbe->maxclip_x | mask_x, extent.width - 1U);
+   pbe->maxclip_y = MIN2(pbe->maxclip_y | mask_y, extent.height - 1U);
 }
 
 uint32_t pvr_volcanic_fbcdc_calc_header_size(uint64_t data_bytes)

@@ -73,6 +73,8 @@ static void check_packed_load_clip(void)
    struct pvr_volcanic_fbcdc_image fbcdc = {
       .bound = true,
       .packed_8x8 = true,
+      .store_w = 16,
+      .store_h = 16,
    };
    struct pvr_volcanic_pbe_info pbe = {
       .minclip_x = 2,
@@ -110,6 +112,7 @@ static void check_packed_load_clip(void)
 
    fbcdc.bound = true;
    fbcdc.packed_8x8 = false;
+   fbcdc.store_w = fbcdc.store_h = 0;
    pvr_volcanic_fbcdc_adjust_pbe_clip(&fbcdc, extent, true, &pbe);
    assert(pbe.minclip_y == 8 && pbe.maxclip_x == 23);
 }
@@ -120,6 +123,8 @@ static void check_packed_clear_clip(void)
    struct pvr_volcanic_fbcdc_image fbcdc = {
       .bound = true,
       .packed_8x8 = true,
+      .store_w = 16,
+      .store_h = 16,
    };
    const VkRect2D odd = { { 2, 1 }, { 28, 14 } };
    const VkRect2D block = { { 8, 0 }, { 16, 16 } };
@@ -142,7 +147,63 @@ static void check_packed_clear_clip(void)
    assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, odd));
    fbcdc.bound = true;
    fbcdc.packed_8x8 = false;
+   fbcdc.store_w = fbcdc.store_h = 0;
    assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, odd));
+}
+
+/* A packed block is 1 KiB, so its size in pixels depends on the format. */
+static void check_packed_block_dims(void)
+{
+   static const struct {
+      uint32_t bpp, w, h;
+   } blocks[] = {
+      { 8, 32, 32 }, { 16, 32, 16 }, { 32, 16, 16 }, { 64, 16, 8 }, { 128, 8, 8 },
+   };
+   const VkExtent3D extent = { 128, 128, 1 };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(blocks); i++) {
+      const uint32_t w = blocks[i].w, h = blocks[i].h;
+      uint32_t got_w = 0, got_h = 0;
+      pvr_volcanic_fbcdc_packed_block_dims(blocks[i].bpp, &got_w, &got_h);
+      assert(got_w == w && got_h == h);
+      assert(w * h * blocks[i].bpp / 8U == 4U * VOLCANIC_FBCDC_TILE_BYTES);
+
+      const struct pvr_volcanic_fbcdc_image fbcdc = {
+         .bound = true,
+         .packed_8x8 = true,
+         .store_w = w,
+         .store_h = h,
+      };
+      const VkRect2D whole = { { w, h }, { 2 * w, h } };
+      assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, whole));
+
+      /* Move each of the edges by half a block. */
+      const VkRect2D split[] = {
+         { { w / 2, h }, { w / 2, h } },
+         { { w, h / 2 }, { w, h / 2 } },
+         { { w, h }, { w / 2, h } },
+         { { w, h }, { w, h / 2 } },
+      };
+      const uint32_t clip[][4] = {
+         { 0, w - 1, h, 2 * h - 1 },
+         { w, 2 * w - 1, 0, h - 1 },
+         { w, 2 * w - 1, h, 2 * h - 1 },
+         { w, 2 * w - 1, h, 2 * h - 1 },
+      };
+      for (unsigned j = 0; j < ARRAY_SIZE(split); j++) {
+         const VkRect2D area = split[j];
+         assert(pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, area));
+         struct pvr_volcanic_pbe_info pbe = {
+            .minclip_x = area.offset.x,
+            .maxclip_x = area.offset.x + area.extent.width - 1,
+            .minclip_y = area.offset.y,
+            .maxclip_y = area.offset.y + area.extent.height - 1,
+         };
+         pvr_volcanic_fbcdc_adjust_pbe_clip(&fbcdc, extent, true, &pbe);
+         assert(pbe.minclip_x == clip[j][0] && pbe.maxclip_x == clip[j][1]);
+         assert(pbe.minclip_y == clip[j][2] && pbe.maxclip_y == clip[j][3]);
+      }
+   }
 }
 
 int main(void)
@@ -152,6 +213,7 @@ int main(void)
 #endif
    check_packed_load_clip();
    check_packed_clear_clip();
+   check_packed_block_dims();
 
    /* 1. encoded_vaddr construction (default 2048 slots & large 32 slots). */
    assert(pvr_volcanic_fbcdc_encode_vaddr(0U, false) ==
