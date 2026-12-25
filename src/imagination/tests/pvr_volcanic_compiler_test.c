@@ -22384,6 +22384,168 @@ int main(void)
                     "multi-imm FMAD uses two distinct SLOT registers without clobber");
          ralloc_free(nir.shader);
       }
+
+      /* 4. NIR pressure reduction passes: LCA sinking, high-pressure block
+       *    scheduling, and enclosing if-merge post-loop rematerialization.
+       */
+      {
+         /* 4a. pco_nir_sink_to_lca sinks pure ALU into single-branch use block. */
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                        pco_ctx_nir_options(volcanic_ctx),
+                                                        "volcanic_nir_sink_to_lca");
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *x = nir_channel(&b, gid, 0);
+         nir_def *y = nir_channel(&b, gid, 1);
+         nir_def *sunk_cand = nir_iadd_imm(&b, x, 13);
+         nir_def *kept_cand = nir_ixor(&b, x, y);
+         nir_def *cond = nir_ine_imm(&b, x, 0);
+         nir_if *nif = nir_push_if(&b, cond);
+         nir_block *then_blk = nir_if_first_then_block(nif);
+         nir_def *t_val = nir_imul(&b, sunk_cand, kept_cand);
+         nir_push_else(&b, nif);
+         nir_def *e_val = nir_iadd_imm(&b, kept_cand, 7);
+         nir_pop_if(&b, nif);
+         nir_def *res = nir_if_phi(&b, t_val, e_val);
+         nir_store_ssbo(&b, res, nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+
+         nir_block *pre_blk = nir_def_instr(sunk_cand)->block;
+         test_check(pco_nir_sink_to_lca(b.shader),
+                    "pco_nir_sink_to_lca reports progress on single-branch def");
+         test_check(nir_def_instr(sunk_cand)->block == then_blk,
+                    "pco_nir_sink_to_lca sinks single-branch ALU into then block");
+         test_check(nir_def_instr(kept_cand)->block == pre_blk,
+                    "pco_nir_sink_to_lca leaves both-branch ALU in LCA block");
+         nir_validate_shader(b.shader, "after pco_nir_sink_to_lca");
+         ralloc_free(b.shader);
+
+         /* 4b. pco_nir_schedule_high_pressure_blocks reduces peak live regs. */
+         nir_builder sb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                         pco_ctx_nir_options(volcanic_ctx),
+                                                         "volcanic_nir_sched_hp");
+         nir_def *sgid = nir_load_global_invocation_id(&sb, 32);
+         nir_def *sx = nir_u2f32(&sb, nir_channel(&sb, sgid, 0));
+         nir_def *sy = nir_u2f32(&sb, nir_channel(&sb, sgid, 1));
+         /* Create 52 independent live roots, then fold them pairwise into an
+          * accumulator; interleaved order keeps all 52 live at once.
+          */
+         nir_def *roots[52];
+         for (unsigned i = 0; i < ARRAY_SIZE(roots); i++)
+            roots[i] = nir_fadd(&sb, sx, nir_fmul_imm(&sb, sy, (float)(i + 1U)));
+         nir_def *acc = nir_imm_float(&sb, 0.0f);
+         for (unsigned i = 0; i < ARRAY_SIZE(roots); i++)
+            acc = nir_fadd(&sb, acc, nir_fmul(&sb, roots[i], roots[i]));
+         nir_store_ssbo(&sb, acc, nir_imm_int(&sb, 0), nir_imm_int(&sb, 0));
+         nir_progress(true, sb.impl, nir_metadata_none);
+
+         test_check(pco_nir_has_high_reg_pressure(sb.shader, 50U),
+                    "pco_nir_has_high_reg_pressure detects >50 live scalars");
+         test_check(pco_nir_schedule_high_pressure_blocks(sb.shader),
+                    "pco_nir_schedule_high_pressure_blocks lowers interleaved peak");
+         test_check(!pco_nir_has_high_reg_pressure(sb.shader, 20U),
+                    "pco_nir_schedule_high_pressure_blocks collapses serializable chains");
+         nir_validate_shader(sb.shader, "after pco_nir_schedule_high_pressure_blocks");
+         ralloc_free(sb.shader);
+
+         /* 4c. pco_nir_remat_loop_inputs rematerializes into enclosing if-merge. */
+         nir_builder rb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                         pco_ctx_nir_options(volcanic_ctx),
+                                                         "volcanic_nir_remat_if_merge");
+         nir_def *rgid = nir_load_global_invocation_id(&rb, 32);
+         nir_def *rx = nir_channel(&rb, rgid, 0);
+         nir_def *ry = nir_channel(&rb, rgid, 1);
+         /* Build 40 pre-loop live values + 20 in-loop live values so the loop
+          * peak (~62) exceeds both REMAT_MIN_PEAK (56) and non_loop_peak (~44).
+          */
+         nir_def *live[40];
+         for (unsigned i = 0; i < ARRAY_SIZE(live); i++)
+            live[i] = nir_load_ssbo(&rb, 1, 32, nir_imm_int(&rb, 0),
+                                    nir_iadd_imm(&rb, rx, (int)(i * 4U)));
+         /* Pure cheap values used only in the enclosing if's merge block. */
+         nir_def *post0 = nir_iand_imm(&rb, nir_get_ssbo_size(&rb, 32, nir_imm_int(&rb, 0)), -16);
+         nir_def *post1 = nir_iadd(&rb, rx, ry);
+         nir_if *guard = nir_push_if(&rb, nir_ine_imm(&rb, rx, 0));
+         nir_loop *loop = nir_push_loop(&rb);
+         nir_def *in_live[20];
+         for (unsigned i = 0; i < ARRAY_SIZE(in_live); i++)
+            in_live[i] = nir_load_ssbo(&rb, 1, 32, nir_imm_int(&rb, 0),
+                                       nir_iadd_imm(&rb, ry, (int)(i * 4U)));
+         nir_def *lsum = nir_imm_int(&rb, 0);
+         for (unsigned i = 0; i < ARRAY_SIZE(live); i++)
+            lsum = nir_iadd(&rb, lsum, live[i]);
+         for (unsigned i = 0; i < ARRAY_SIZE(in_live); i++)
+            lsum = nir_iadd(&rb, lsum, in_live[i]);
+         nir_store_ssbo(&rb, lsum, nir_imm_int(&rb, 0), nir_imm_int(&rb, 0));
+         nir_if *brk_if = nir_push_if(&rb, nir_ine_imm(&rb, lsum, 0));
+         nir_jump(&rb, nir_jump_break);
+         nir_pop_if(&rb, brk_if);
+         nir_pop_loop(&rb, loop);
+         nir_pop_if(&rb, guard);
+         nir_block *merge_blk = nir_cf_node_as_block(nir_cf_node_next(&guard->cf_node));
+         nir_def *merged = nir_iadd(&rb, post0, post1);
+         nir_store_ssbo(&rb, merged, nir_imm_int(&rb, 0), nir_imm_int(&rb, 4));
+         nir_progress(true, rb.impl, nir_metadata_none);
+
+         test_check(pco_nir_remat_loop_inputs(rb.shader),
+                    "pco_nir_remat_loop_inputs clones post-loop uses into enclosing if-merge");
+         /* At least one of merged's sources must now be defined in merge_blk. */
+         nir_alu_instr *m_alu = nir_instr_as_alu(nir_def_instr(merged));
+         bool cloned_in_merge =
+            nir_def_instr(m_alu->src[0].src.ssa)->block == merge_blk ||
+            nir_def_instr(m_alu->src[1].src.ssa)->block == merge_blk;
+         test_check(cloned_in_merge,
+                    "enclosing if-merge remat places clone directly in merge block");
+         nir_validate_shader(rb.shader, "after pco_nir_remat_loop_inputs");
+         ralloc_free(rb.shader);
+      }
+
+      /* 5. Volcanic binary emitter dead-TEMP hole reuse for scalar scratch
+       *    (PCO_OP_MAX with source modifier) and quad-aligned even pair.
+       */
+      {
+         nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                          pco_ctx_nir_options(volcanic_ctx),
+                                                          "volcanic_dead_hole_scratch");
+         pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+         util_dynarray_init(&shader->binary, shader);
+         shader->data.common.temps = 63U;
+         pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+         pco_block *block = pco_block_create(func);
+         block->cf_node.parent = &func->cf_node;
+         list_addtail(&block->cf_node.link, &func->body);
+         pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+         /* PCO_OP_MAX with .neg on src0 at live_temps=61 with r53/r56 free:
+          * must reuse a dead scalar temp hole instead of growing temps to 66.
+          */
+         pco_ref r10 = pco_ref_hwreg(10, PCO_REG_CLASS_TEMP);
+         pco_ref r11 = pco_ref_hwreg(11, PCO_REG_CLASS_TEMP);
+         pco_ref r11_neg = pco_ref_neg(r11);
+         pco_instr *fmax_i = pco_max(&b, r10, r11_neg, pco_ref_imm32(0),
+                                     .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+         fmax_i->live_temps = 61U;
+         fmax_i->live_temps_mask[0] = 0x1edfffffffffffffULL; /* r53, r56, r61, r62 dead */
+
+         /* PCO_OP_UADD_CARRY needing an even pair at live_temps=61
+          * with quad-aligned pair r12..r13 dead: must reuse r12..r13 without
+          * growing shader->data.common.temps above 63.
+          */
+         pco_ref r20 = pco_ref_hwreg(20, PCO_REG_CLASS_TEMP);
+         pco_ref r21 = pco_ref_hwreg(21, PCO_REG_CLASS_TEMP);
+         pco_instr *uadd_i = pco_uadd_carry(&b, r20, r21, r20, r21);
+         uadd_i->live_temps = 61U;
+         uadd_i->live_temps_mask[0] = 0x1fffffffffffcfffULL; /* r12, r13 dead */
+
+         pco_nop(&b, .end = true);
+
+         test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                    "volcanic_dead_hole_scratch encode OK");
+         test_check(shader->data.common.temps == 63U,
+                    "dead-TEMP hole reuse keeps temps at 63 instead of growing to 66");
+         const uint32_t *words = pco_shader_binary_data(shader);
+         const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+         validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+         ralloc_free(nir.shader);
+      }
    }
 
    ralloc_free(volcanic_ctx);

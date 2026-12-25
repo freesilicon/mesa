@@ -439,6 +439,7 @@ typedef struct _pco_data {
       bool reduce_address_ivs;
       bool uses_packed_mma;
       bool schedule_for_pressure;
+      bool high_reg_pressure;
       bool uses_wait_scoreboard;
       bool quiet;
       unsigned reserved_temps; /**< Reserved TEMP[0..N-1] ABI handoff registers. */

@@ -2870,7 +2870,10 @@ struct vemit_ctx {
    uint8_t next_scratch_temp;  /* Cycle through four 32-bit scratch TEMPs. */
    unsigned ra_temps;
    unsigned live_temps;
+   uint64_t live_temps_mask[2];
+   uint64_t scratch_used_mask[2];
    uint16_t scratch_temp_base;
+   uint16_t scratch_temp_slots[4];
    uint16_t even_temp_scratch; /* Quad-aligned TEMP pair, if used. */
    uint8_t func_dma_st_wait_mask; /* Wait-Fence (1=W0, 2=W1) for CTRL.END after DMA.ST */
    bool cached_ld;
@@ -4549,18 +4552,99 @@ static unsigned vemit_scratch_temp_base(struct vemit_ctx *vc)
    return vc->scratch_temp_base;
 }
 
+static inline void vemit_mark_temp_busy(uint64_t busy[2], unsigned reg)
+{
+   if (reg < 128U)
+      busy[reg >> 6] |= 1ULL << (reg & 63U);
+}
+
+static inline void vemit_mark_vreg_busy(uint64_t busy[2],
+                                        struct pco_volcanic_reg reg,
+                                        unsigned count)
+{
+   if (reg.bank != PCO_VOLCANIC_BANK_TEMP)
+      return;
+   for (unsigned i = 0; i < count; i++)
+      vemit_mark_temp_busy(busy, reg.index + i);
+}
+
+static void vemit_build_scratch_busy_mask(struct vemit_ctx *vc,
+                                          uint64_t busy[2])
+{
+   busy[0] = vc->live_temps_mask[0] | vc->scratch_used_mask[0];
+   busy[1] = vc->live_temps_mask[1] | vc->scratch_used_mask[1];
+
+   unsigned reserved = vc->shader->data.volcanic.reserved_temps;
+   for (unsigned i = 0; i < MIN2(reserved, 128U); i++)
+      vemit_mark_temp_busy(busy, i);
+
+   unsigned ssbo_lim = MIN2(vc->ra_temps, ARRAY_SIZE(vc->ssbo_addr));
+   for (unsigned i = 0; i < ssbo_lim; i++) {
+      if (vc->ssbo_addr[i].valid) {
+         vemit_mark_temp_busy(busy, i);
+         vemit_mark_temp_busy(busy, i + 1U);
+         vemit_mark_temp_busy(busy, vc->ssbo_addr[i].off_reg);
+         vemit_mark_temp_busy(busy, vc->ssbo_addr[i].hi_reg);
+      }
+   }
+
+   unsigned track_lim = MIN2(vc->ra_temps, 128U);
+   for (unsigned i = 0; i < track_lim; i++) {
+      if ((i < ARRAY_SIZE(vc->temp_from_sh) && vc->temp_from_sh[i].valid) ||
+          (i < ARRAY_SIZE(vc->temp_const) && vc->temp_const[i].valid))
+         vemit_mark_temp_busy(busy, i);
+   }
+
+   for (unsigned i = 0; i < vc->ld_batch_count; i++) {
+      const struct pco_volcanic_dma *ld = &vc->ld_batch[i];
+      vemit_mark_vreg_busy(busy, ld->dst, vdma_ld_dwords(ld));
+      vemit_mark_vreg_busy(busy, ld->addr_base, 2U);
+      vemit_mark_vreg_busy(busy, ld->addr_off, 1U);
+   }
+
+   vemit_mark_vreg_busy(busy, vc->smp_slot_src, 1U);
+   if (vc->uvsw_d0_pending) {
+      for (unsigned i = 0; i < track_lim; i++) {
+         if (BITSET_TEST(vc->uvsw_d0_reads, VWF_TEMP + i) ||
+             BITSET_TEST(vc->smp_d0_writes, VWF_TEMP + i))
+            vemit_mark_temp_busy(busy, i);
+      }
+   }
+}
+
 /* Scalar staging starts at the first free TEMP. Reserve a quad-aligned pair
  * only for instructions that need one, after any scalars already allocated.
+ * When exact per-instruction live TEMP bitmasks are available from RA, reuse a
+ * dead quad-aligned register hole below ra_temps before growing the register
+ * footprint.
  */
 static bool vemit_get_even_temp_pair(struct vemit_ctx *vc,
                                      struct pco_volcanic_reg *out)
 {
    if (vc->even_temp_scratch == UINT16_MAX) {
+      if (vc->live_temps) {
+         uint64_t busy[2];
+         vemit_build_scratch_busy_mask(vc, busy);
+         unsigned lim = MIN2(vc->ra_temps, 128U);
+         for (unsigned q = 0; q + 1U < lim; q += 4U) {
+            if (((busy[q >> 6] >> (q & 63U)) & 3ULL) == 0ULL) {
+               vc->even_temp_scratch = (uint16_t)q;
+               vemit_mark_temp_busy(vc->scratch_used_mask, q);
+               vemit_mark_temp_busy(vc->scratch_used_mask, q + 1U);
+               vc->shader->data.common.temps =
+                  MAX2(vc->shader->data.common.temps, q + 2U);
+               *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, vc->even_temp_scratch);
+               return true;
+            }
+         }
+      }
       unsigned base = vemit_scratch_temp_base(vc);
       base = ALIGN_POT(base + MIN2(vc->next_scratch_temp, 4U), 4U);
       if (base + 1U > 255U)
          return false;
       vc->even_temp_scratch = (uint16_t)base;
+      vemit_mark_temp_busy(vc->scratch_used_mask, base);
+      vemit_mark_temp_busy(vc->scratch_used_mask, base + 1U);
       vc->shader->data.common.temps = MAX2(vc->shader->data.common.temps, base + 2U);
    }
    *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, vc->even_temp_scratch);
@@ -4570,11 +4654,34 @@ static bool vemit_get_even_temp_pair(struct vemit_ctx *vc,
 static bool vemit_alloc_scratch_temp(struct vemit_ctx *vc,
                                      struct pco_volcanic_reg *out)
 {
-   unsigned idx = vemit_scratch_temp_base(vc) + (vc->next_scratch_temp++ & 3U);
-   if (idx >= vc->even_temp_scratch)
+   unsigned slot = vc->next_scratch_temp++ & 3U;
+   if (vc->scratch_temp_slots[slot] != UINT16_MAX) {
+      *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, vc->scratch_temp_slots[slot]);
+      return true;
+   }
+   if (vc->live_temps) {
+      uint64_t busy[2];
+      vemit_build_scratch_busy_mask(vc, busy);
+      unsigned lim = MIN2(vc->ra_temps, 128U);
+      for (unsigned t = 0; t < lim; t++) {
+         if (((busy[t >> 6] >> (t & 63U)) & 1ULL) == 0ULL) {
+            vc->scratch_temp_slots[slot] = (uint16_t)t;
+            vemit_mark_temp_busy(vc->scratch_used_mask, t);
+            vc->shader->data.common.temps =
+               MAX2(vc->shader->data.common.temps, t + 1U);
+            *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, t);
+            return true;
+         }
+      }
+   }
+   unsigned base = vemit_scratch_temp_base(vc);
+   unsigned idx = base + slot;
+   if (vc->even_temp_scratch >= base && idx >= vc->even_temp_scratch)
       idx += 2U;
    if (idx > 255U)
       return false;
+   vc->scratch_temp_slots[slot] = (uint16_t)idx;
+   vemit_mark_temp_busy(vc->scratch_used_mask, idx);
    vc->shader->data.common.temps = MAX2(vc->shader->data.common.temps, idx + 1U);
    *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, idx);
    return true;
@@ -8232,7 +8339,31 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
 static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
 {
    vc->live_temps = instr->live_temps;
+   vc->live_temps_mask[0] = instr->live_temps_mask[0];
+   vc->live_temps_mask[1] = instr->live_temps_mask[1];
+   if (vc->live_temps) {
+      pco_foreach_instr_dest (pdest, instr) {
+         if (pco_ref_is_temp(*pdest)) {
+            unsigned c = MAX2(pco_ref_get_chans(*pdest), 1U);
+            for (unsigned k = 0; k < c; k++)
+               vemit_mark_temp_busy(vc->live_temps_mask, pdest->val + k);
+         }
+      }
+      pco_foreach_instr_src (psrc, instr) {
+         if (pco_ref_is_temp(*psrc)) {
+            unsigned c = MAX2(pco_ref_get_chans(*psrc), 1U);
+            for (unsigned k = 0; k < c; k++)
+               vemit_mark_temp_busy(vc->live_temps_mask, psrc->val + k);
+         }
+      }
+   }
+   vc->scratch_used_mask[0] = 0;
+   vc->scratch_used_mask[1] = 0;
    vc->scratch_temp_base = UINT16_MAX;
+   vc->scratch_temp_slots[0] = UINT16_MAX;
+   vc->scratch_temp_slots[1] = UINT16_MAX;
+   vc->scratch_temp_slots[2] = UINT16_MAX;
+   vc->scratch_temp_slots[3] = UINT16_MAX;
    vc->even_temp_scratch = UINT16_MAX;
    vc->mul64_temp_scratch = UINT16_MAX;
    vc->next_scratch_slot = 0;
@@ -10087,24 +10218,21 @@ imadd64_unfolded:
       bool s0_mod = instr->src[0].neg || instr->src[0].abs;
       bool s1_mod = instr->src[1].neg || instr->src[1].abs;
       if (t == PCO_TST_TYPE_MAIN_F32) {
-         if (s0_mod || s1_mod) {
-            struct pco_volcanic_reg pair;
-            if (!vemit_get_even_temp_pair(vc, &pair))
+         if (s0_mod) {
+            struct pco_volcanic_reg s0_tmp;
+            if (!vemit_alloc_scratch_temp(vc, &s0_tmp) ||
+                !vemit_reg_copy(vc, cc, s0_tmp, s0, instr->src[0].neg,
+                                instr->src[0].abs, false))
                return false;
-            if (s0_mod) {
-               if (!vemit_reg_copy(vc, cc, pair, s0, instr->src[0].neg,
-                                   instr->src[0].abs, false))
-                  return false;
-               s0 = pair;
-            }
-            if (s1_mod) {
-               struct pco_volcanic_reg s1_tmp =
-                  pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)(pair.index + 1U));
-               if (!vemit_reg_copy(vc, cc, s1_tmp, s1, instr->src[1].neg,
-                                   instr->src[1].abs, false))
-                  return false;
-               s1 = s1_tmp;
-            }
+            s0 = s0_tmp;
+         }
+         if (s1_mod) {
+            struct pco_volcanic_reg s1_tmp;
+            if (!vemit_alloc_scratch_temp(vc, &s1_tmp) ||
+                !vemit_reg_copy(vc, cc, s1_tmp, s1, instr->src[1].neg,
+                                instr->src[1].abs, false))
+               return false;
+            s1 = s1_tmp;
          }
          if (!vemit_compare_to_p0(vc, cc, t, cmp, s0, false, false,
                                   s1, false, false))
@@ -10123,25 +10251,22 @@ imadd64_unfolded:
          if (!vemit_stage_cs_cf(vc, cc, &s0) ||
              !vemit_stage_cs_cf(vc, cc, &s1))
             return false;
-         if (s0_mod || s1_mod) {
-            struct pco_volcanic_reg pair;
-            if (!vemit_get_even_temp_pair(vc, &pair))
+         struct pco_volcanic_reg zero = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+         if (s0_mod) {
+            struct pco_volcanic_reg s0_tmp;
+            if (!vemit_alloc_scratch_temp(vc, &s0_tmp) ||
+                !vemit_int_add(vc, cc, ifmt, s0_tmp, s0, instr->src[0].neg,
+                               instr->src[0].abs, zero, false, false))
                return false;
-            struct pco_volcanic_reg zero = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
-            if (s0_mod) {
-               if (!vemit_int_add(vc, cc, ifmt, pair, s0, instr->src[0].neg,
-                                  instr->src[0].abs, zero, false, false))
-                  return false;
-               s0 = pair;
-            }
-            if (s1_mod) {
-               struct pco_volcanic_reg s1_tmp =
-                  pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)(pair.index + 1U));
-               if (!vemit_int_add(vc, cc, ifmt, s1_tmp, s1, instr->src[1].neg,
-                                  instr->src[1].abs, zero, false, false))
-                  return false;
-               s1 = s1_tmp;
-            }
+            s0 = s0_tmp;
+         }
+         if (s1_mod) {
+            struct pco_volcanic_reg s1_tmp;
+            if (!vemit_alloc_scratch_temp(vc, &s1_tmp) ||
+                !vemit_int_add(vc, cc, ifmt, s1_tmp, s1, instr->src[1].neg,
+                               instr->src[1].abs, zero, false, false))
+               return false;
+            s1 = s1_tmp;
          }
          if (!vemit_compare_to_p0(vc, cc, t, cmp, s0, false, false,
                                   s1, false, false))
@@ -12456,6 +12581,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       .mem_ctx = mem_ctx,
       .ra_temps = shader->data.common.temps,
       .scratch_temp_base = UINT16_MAX,
+      .scratch_temp_slots = { UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX },
       .even_temp_scratch = UINT16_MAX,
       .direct_limm = pco_volcanic_direct_limm_enabled(),
       .sc_f16 = pco_volcanic_sc_f16_enabled(),

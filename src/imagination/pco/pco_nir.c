@@ -4313,6 +4313,16 @@ remat_load_const(nir_builder *b, nir_instr *instr, void *cb_data)
    return true;
 }
 
+static unsigned block_loop_depth(const nir_block *block)
+{
+   unsigned depth = 0U;
+   for (const nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
+      if (node->type == nir_cf_node_loop)
+         depth++;
+   }
+   return depth;
+}
+
 static bool remat_cheap_alu(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
 {
    if (instr->type != nir_instr_type_alu)
@@ -4348,14 +4358,27 @@ static bool remat_cheap_alu(nir_builder *b, nir_instr *instr, UNUSED void *cb_da
    if (list_is_singular(&alu->def.uses))
       return false;
 
-   bool progress = false;
-   nir_foreach_use_safe (src, &alu->def) {
+   /* Do not clone high-fanout values, values that must stay live for a phi/if
+    * use anyway, or loop-invariant ALU ops into deeper loops (e.g. rounded
+    * buffer sizes shared across many bounded loads).
+    */
+   const unsigned def_depth = block_loop_depth(instr->block);
+   unsigned uses = 0U;
+   nir_foreach_use_including_if (src, &alu->def) {
       if (nir_src_is_if(src))
-         continue;
+         return false;
       nir_instr *use_instr = nir_src_use_instr(src);
       if (use_instr->type == nir_instr_type_phi)
-         continue;
+         return false;
+      if (block_loop_depth(use_instr->block) > def_depth)
+         return false;
+      if (++uses > 8U)
+         return false;
+   }
 
+   bool progress = false;
+   nir_foreach_use_safe (src, &alu->def) {
+      nir_instr *use_instr = nir_src_use_instr(src);
       nir_instr *clone = nir_instr_clone(b->shader, instr);
       nir_instr_insert_before(use_instr, clone);
       nir_src_rewrite(src, &nir_instr_as_alu(clone)->def);
@@ -7801,10 +7824,27 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (!data->volcanic.loop_pressure &&
        pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data)) {
+      NIR_PASS(_, nir, pco_nir_sink_to_lca);
+      NIR_PASS(_, nir, pco_nir_schedule_high_pressure_blocks);
       bool rematerialized = false;
       NIR_PASS(rematerialized, nir, pco_nir_remat_loop_inputs);
-      if (rematerialized)
+      if (rematerialized) {
          NIR_PASS(_, nir, nir_opt_dce);
+         bool sunk = false;
+         NIR_PASS(sunk, nir, pco_nir_sink_to_lca);
+         NIR_PASS(sunk, nir, pco_nir_schedule_high_pressure_blocks);
+         if (sunk) {
+            bool remat2 = false;
+            NIR_PASS(remat2, nir, pco_nir_remat_loop_inputs);
+            if (remat2) {
+               NIR_PASS(_, nir, nir_opt_dce);
+               NIR_PASS(_, nir, pco_nir_sink_to_lca);
+               NIR_PASS(_, nir, pco_nir_schedule_high_pressure_blocks);
+            }
+         }
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      data->volcanic.high_reg_pressure = pco_nir_has_high_reg_pressure(nir, 52U);
    }
 
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);

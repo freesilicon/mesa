@@ -1567,34 +1567,74 @@ vreg_dead_during(const struct vreg_dead_gaps *vreg_gaps, unsigned vreg_idx,
  * registers for a single instruction. Both inputs and outputs are occupied
  * during that expansion. Include the endpoints of the allocator's ranges.
  */
+static unsigned get_var_reg(struct ra_graph *graph,
+                            struct hash_table_u64 *overrides,
+                            unsigned var);
+
 static void record_live_temps(pco_func *func, struct ra_graph *graph,
-                              const struct live_range *ranges, unsigned count)
+                              struct hash_table_u64 *overrides,
+                              const struct live_range *ranges, unsigned count,
+                              unsigned temp_alloc_offset)
 {
    pco_foreach_instr_in_func(instr, func) {
       pco_foreach_instr_dest(pdest, instr) {
-         if (pco_ref_is_temp(*pdest) || pco_ref_is_idx_reg(*pdest))
+         if (pco_ref_is_idx_reg(*pdest))
+            return;
+         if (pco_ref_is_temp(*pdest) &&
+             pdest->val + MAX2(pco_ref_get_chans(*pdest), 1U) > temp_alloc_offset)
             return;
       }
       pco_foreach_instr_src(psrc, instr) {
-         if (pco_ref_is_temp(*psrc) || pco_ref_is_idx_reg(*psrc))
+         if (pco_ref_is_idx_reg(*psrc))
+            return;
+         if (pco_ref_is_temp(*psrc) &&
+             psrc->val + MAX2(pco_ref_get_chans(*psrc), 1U) > temp_alloc_offset)
             return;
       }
    }
 
    const unsigned length = func->next_instr;
    unsigned *bounds = rzalloc_array_size(graph, sizeof(*bounds), length);
+   uint64_t (*masks)[2] = rzalloc_array_size(graph, sizeof(*masks), length);
+   uint64_t res_m0 = 0, res_m1 = 0;
+   for (unsigned r = 0; r < temp_alloc_offset; r++) {
+      if (r < 64U)
+         res_m0 |= 1ULL << r;
+      else if (r < 128U)
+         res_m1 |= 1ULL << (r - 64U);
+   }
+   for (unsigned i = 0; i < length; i++) {
+      bounds[i] = temp_alloc_offset;
+      masks[i][0] = res_m0;
+      masks[i][1] = res_m1;
+   }
    for (unsigned v = 0; v < count; v++) {
       const struct live_range *r = &ranges[v];
       if (r->start == ~0U)
          continue;
-      unsigned bound = ra_get_node_reg(graph, v) + r->channels;
+      unsigned reg = get_var_reg(graph, overrides, v) + temp_alloc_offset;
+      unsigned bound = reg + r->channels;
+      uint64_t m0 = 0, m1 = 0;
+      for (unsigned c = 0; c < r->channels; c++) {
+         unsigned tr = reg + c;
+         if (tr < 64U)
+            m0 |= 1ULL << tr;
+         else if (tr < 128U)
+            m1 |= 1ULL << (tr - 64U);
+      }
       assert(r->end < length);
-      for (unsigned i = r->start; i <= r->end; i++)
+      for (unsigned i = r->start; i <= r->end; i++) {
          bounds[i] = MAX2(bounds[i], bound);
+         masks[i][0] |= m0;
+         masks[i][1] |= m1;
+      }
    }
 
-   pco_foreach_instr_in_func(instr, func)
+   pco_foreach_instr_in_func(instr, func) {
       instr->live_temps = bounds[instr->index];
+      instr->live_temps_mask[0] = masks[instr->index][0];
+      instr->live_temps_mask[1] = masks[instr->index][1];
+   }
 }
 
 /**
@@ -3076,9 +3116,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
-   if (volcanic && !ctx->temp_alloc_offset &&
-       !ctx->allocable_vtxins && !vreg_read_before_definition)
-      record_live_temps(func, ra_graph, live_ranges, num_ssas + num_vregs);
+   if (volcanic && !ctx->allocable_vtxins && !vreg_read_before_definition)
+      record_live_temps(func, ra_graph, overrides, live_ranges,
+                        num_ssas + num_vregs, ctx->temp_alloc_offset);
 
    /* Replace vars with allocated registers. */
    unsigned temps = 0;
