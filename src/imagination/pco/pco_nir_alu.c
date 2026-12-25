@@ -17,6 +17,32 @@
 #include "nir_defines.h"
 #include "pco_internal.h"
 
+/* A native fmin or fmax needs help to order zeros of different signs. With a
+ * constant source, trans_nir picks the source that wins a tie instead.
+ */
+static bool lower_fminmax_zeros(nir_builder *b, nir_alu_instr *alu)
+{
+   if (b->shader->options->lower_fminmax_signed_zero ||
+       !nir_alu_instr_is_signed_zero_preserve(alu) ||
+       (alu->def.bit_size == 32 &&
+        (nir_src_is_const(alu->src[0].src) || nir_src_is_const(alu->src[1].src))))
+      return false;
+
+   const uint32_t old_fp_math_ctrl = b->fp_math_ctrl;
+   b->cursor = nir_after_instr(&alu->instr);
+   b->fp_math_ctrl = alu->fp_math_ctrl;
+   alu->fp_math_ctrl &= ~nir_fp_preserve_signed_zero;
+
+   nir_def *src0 = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *src1 = nir_ssa_for_alu_src(b, alu, 1);
+   nir_def *tie = alu->op == nir_op_fmax ? nir_imax(b, src0, src1) : nir_imin(b, src0, src1);
+   nir_def *res = nir_bcsel(b, nir_feq(b, src0, src1), nir_fcanonicalize(b, tie), &alu->def);
+   nir_def_rewrite_uses_after(&alu->def, res);
+
+   b->fp_math_ctrl = old_fp_math_ctrl;
+   return true;
+}
+
 /**
  * \brief Lowers ALU instructions with float_controls2 decorations.
  *
@@ -31,10 +57,17 @@ pco_nir_lower_alu_instr(nir_builder *b, nir_alu_instr *alu, void *cb_data)
    if (!nir_alu_instr_is_signed_zero_inf_nan_preserve(alu))
       return false;
 
+   const bool lower_fminmax = *(const bool *)cb_data;
    uint32_t old_fp_math_ctrl = b->fp_math_ctrl;
    switch (alu->op) {
    case nir_op_fmax:
    case nir_op_fmin:
+      if (!lower_fminmax)
+         break;
+
+      if (lower_fminmax_zeros(b, alu))
+         return true;
+
       /* All hardware comparison instructions return false if any operand is NaN
        * so a NaN check before is needed.
        * Directly return the other operand if one of the operands is NaN,
@@ -90,14 +123,16 @@ pco_nir_lower_alu_instr(nir_builder *b, nir_alu_instr *alu, void *cb_data)
  * \brief Pass that lowers ALU instructions based on special conditions.
  *
  * \param[in,out] shader NIR shader.
+ * \param[in] lower_fminmax Whether to add the NaN and signed zero checks for fmin
+ *                          and fmax.
  * \return True if the pass made progress.
  */
-bool pco_nir_lower_alu(nir_shader *shader)
+bool pco_nir_lower_alu(nir_shader *shader, bool lower_fminmax)
 {
    return nir_shader_alu_pass(shader,
                               pco_nir_lower_alu_instr,
                               nir_metadata_control_flow,
-                              NULL);
+                              &lower_fminmax);
 }
 
 static bool

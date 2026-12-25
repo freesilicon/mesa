@@ -6637,6 +6637,39 @@ static bool vemit_cps(struct vemit_ctx *vc,
    return vemit_fop(vc, f);
 }
 
+/* Emit an F32 minimum or maximum as one FMOVC. If one source is a NaN, the
+ * result is the other source. If both are zeros of any sign, FMIN_TEST selects
+ * src2 and FMAX_TEST selects src0, so pass s1 there. Then max(x, +0.0) never
+ * returns -0.0.
+ */
+static bool vemit_fminmax(struct vemit_ctx *vc, enum pco_volcanic_cc cc, bool is_max,
+                          struct pco_volcanic_reg dst,
+                          struct pco_volcanic_reg s0, enum pco_volcanic_fop_fmt s0_fmt,
+                          bool s0_neg, bool s0_abs,
+                          struct pco_volcanic_reg s1, enum pco_volcanic_fop_fmt s1_fmt,
+                          bool s1_neg, bool s1_abs)
+{
+   if (!vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &s0) ||
+       !vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &s1))
+      return false;
+   struct pco_volcanic_fop f = {
+      .op = PCO_VOLCANIC_FOP_FMOVC, .cc = cc,
+      .tst_type = is_max ? 3 /* FMAX_TEST */ : 2 /* FMIN_TEST */, .cmp_mode = 1,
+      .dst0 = dst, .dst1 = pco_vreg_none(),
+      .src0 = s0, .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0), .src2 = s1,
+      .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32, .src0_fmt = s0_fmt,
+      .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32, .src2_fmt = s1_fmt,
+      .src0_neg = s0_neg, .src0_abs = s0_abs, .src2_neg = s1_neg, .src2_abs = s1_abs,
+   };
+   if (is_max) {
+      SWAP(f.src0, f.src2);
+      SWAP(f.src0_fmt, f.src2_fmt);
+      SWAP(f.src0_neg, f.src2_neg);
+      SWAP(f.src0_abs, f.src2_abs);
+   }
+   return vemit_fop(vc, f);
+}
+
 /* Volcanic DMA 64-bit address pairs in TEMP must be quad-aligned (reg % 4 == 0,
  * e.g. r0:r1, r4:r5, r8:r9) on DXT-48-1536 hardware. Copy any non-quad-aligned
  * TEMP pair into our lazily reserved quad-aligned scratch pair via 1-dw FMOV.
@@ -10208,8 +10241,27 @@ imadd64_unfolded:
    case PCO_OP_MAX: {
       enum pco_tst_type_main t = pco_instr_get_tst_type_main(instr);
       struct pco_volcanic_reg dst, s0, s1;
-      if (!vmap_ref(vc, instr->dest[0], &dst) ||
-          !vmap_alu_ref(vc, cc, instr->src[0], &s0) ||
+      if (!vmap_ref(vc, instr->dest[0], &dst))
+         return false;
+      if (t == PCO_TST_TYPE_MAIN_F32) {
+         enum pco_volcanic_fop_fmt s0_fmt = PCO_VOLCANIC_FOP_FMT_F32;
+         enum pco_volcanic_fop_fmt s1_fmt = PCO_VOLCANIC_FOP_FMT_F32;
+         bool s0_neg = instr->src[0].neg, s0_abs = instr->src[0].abs, s0_flr = false;
+         bool s1_neg = instr->src[1].neg, s1_abs = instr->src[1].abs, s1_flr = false;
+         if (!vmap_fop_alu_ref(vc, cc, instr->src[0], true, &s0, &s0_fmt, &s0_neg, &s0_abs, &s0_flr) ||
+             !vmap_fop_alu_ref(vc, cc, instr->src[1], true, &s1, &s1_fmt, &s1_neg, &s1_abs, &s1_flr) ||
+             !vemit_fminmax(vc, cc, instr->op == PCO_OP_MAX, dst, s0, s0_fmt, s0_neg, s0_abs,
+                            s1, s1_fmt, s1_neg, s1_abs))
+            return false;
+         break;
+      }
+
+      /* Volcanic DXT-48-1536 INT.MINMAX (alu_mode=2, res_fmt=MOV_TEST)
+       * does not select the min/max operand on silicon and returns src0
+       * unconditionally (breaking e.g. count_experts write_tiles). Lower
+       * integer MIN/MAX via verified ICMP -> p0 + predicated select.
+       */
+      if (!vmap_alu_ref(vc, cc, instr->src[0], &s0) ||
           !vmap_alu_ref(vc, cc, instr->src[1], &s1))
          return false;
 
@@ -10217,63 +10269,34 @@ imadd64_unfolded:
          instr->op == PCO_OP_MIN ? PCO_TST_OP_MAIN_LESS : PCO_TST_OP_MAIN_GREATER;
       bool s0_mod = instr->src[0].neg || instr->src[0].abs;
       bool s1_mod = instr->src[1].neg || instr->src[1].abs;
-      if (t == PCO_TST_TYPE_MAIN_F32) {
-         if (s0_mod) {
-            struct pco_volcanic_reg s0_tmp;
-            if (!vemit_alloc_scratch_temp(vc, &s0_tmp) ||
-                !vemit_reg_copy(vc, cc, s0_tmp, s0, instr->src[0].neg,
-                                instr->src[0].abs, false))
-               return false;
-            s0 = s0_tmp;
-         }
-         if (s1_mod) {
-            struct pco_volcanic_reg s1_tmp;
-            if (!vemit_alloc_scratch_temp(vc, &s1_tmp) ||
-                !vemit_reg_copy(vc, cc, s1_tmp, s1, instr->src[1].neg,
-                                instr->src[1].abs, false))
-               return false;
-            s1 = s1_tmp;
-         }
-         if (!vemit_compare_to_p0(vc, cc, t, cmp, s0, false, false,
-                                  s1, false, false))
+      enum pco_volcanic_int_fmt ifmt;
+      if (!vmap_tst_type_int_fmt(t, &ifmt))
+         return false;
+      if (!vemit_stage_cs_cf(vc, cc, &s0) ||
+          !vemit_stage_cs_cf(vc, cc, &s1))
+         return false;
+      struct pco_volcanic_reg zero = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+      if (s0_mod) {
+         struct pco_volcanic_reg s0_tmp;
+         if (!vemit_alloc_scratch_temp(vc, &s0_tmp) ||
+             !vemit_int_add(vc, cc, ifmt, s0_tmp, s0, instr->src[0].neg,
+                            instr->src[0].abs, zero, false, false))
             return false;
-         if (!vemit_cps(vc, cc, dst, s0, s1))
-            return false;
-      } else {
-         /* Volcanic DXT-48-1536 INT.MINMAX (alu_mode=2, res_fmt=MOV_TEST)
-          * does not select the min/max operand on silicon and returns src0
-          * unconditionally (breaking e.g. count_experts write_tiles). Lower
-          * integer MIN/MAX via verified ICMP -> p0 + predicated select.
-          */
-         enum pco_volcanic_int_fmt ifmt;
-         if (!vmap_tst_type_int_fmt(t, &ifmt))
-            return false;
-         if (!vemit_stage_cs_cf(vc, cc, &s0) ||
-             !vemit_stage_cs_cf(vc, cc, &s1))
-            return false;
-         struct pco_volcanic_reg zero = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
-         if (s0_mod) {
-            struct pco_volcanic_reg s0_tmp;
-            if (!vemit_alloc_scratch_temp(vc, &s0_tmp) ||
-                !vemit_int_add(vc, cc, ifmt, s0_tmp, s0, instr->src[0].neg,
-                               instr->src[0].abs, zero, false, false))
-               return false;
-            s0 = s0_tmp;
-         }
-         if (s1_mod) {
-            struct pco_volcanic_reg s1_tmp;
-            if (!vemit_alloc_scratch_temp(vc, &s1_tmp) ||
-                !vemit_int_add(vc, cc, ifmt, s1_tmp, s1, instr->src[1].neg,
-                               instr->src[1].abs, zero, false, false))
-               return false;
-            s1 = s1_tmp;
-         }
-         if (!vemit_compare_to_p0(vc, cc, t, cmp, s0, false, false,
-                                  s1, false, false))
-            return false;
-         if (!vemit_cps(vc, cc, dst, s0, s1))
-            return false;
+         s0 = s0_tmp;
       }
+      if (s1_mod) {
+         struct pco_volcanic_reg s1_tmp;
+         if (!vemit_alloc_scratch_temp(vc, &s1_tmp) ||
+             !vemit_int_add(vc, cc, ifmt, s1_tmp, s1, instr->src[1].neg,
+                            instr->src[1].abs, zero, false, false))
+            return false;
+         s1 = s1_tmp;
+      }
+      if (!vemit_compare_to_p0(vc, cc, t, cmp, s0, false, false,
+                               s1, false, false))
+         return false;
+      if (!vemit_cps(vc, cc, dst, s0, s1))
+         return false;
       break;
    }
 

@@ -142,6 +142,7 @@ void pco_setup_nir_options(
       out_nir_options->lower_mul_high = true;
       out_nir_options->lower_mul_high16 = true;
       out_nir_options->lower_fceil = true;
+      out_nir_options->lower_fminmax_signed_zero = false; /* pco_nir_lower_alu */
       out_nir_options->lower_fsqrt = false;
       out_nir_options->lower_fsign = true;
       out_nir_options->lower_isign = true;
@@ -1570,7 +1571,9 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       pco_diag_set_substep(18U);
       NIR_PASS(progress, nir, nir_lower_alu);
       pco_diag_set_substep(19U);
-      NIR_PASS(progress, nir, pco_nir_lower_alu);
+      /* pco_nir_opt_volcanic_minmax has removed the checks by the last call. */
+      NIR_PASS(progress, nir, pco_nir_lower_alu, algebraic || !ctx->dev_info ||
+               ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC);
       pco_diag_set_substep(20U);
       NIR_PASS(progress, nir, nir_lower_pack);
 
@@ -7546,9 +7549,9 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_POSTPROCESS);
    bool internal = nir->info.internal;
-   const bool volcanic_compute = ctx->dev_info &&
-      ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-      nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool volcanic = ctx->dev_info &&
+      ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   const bool volcanic_compute = volcanic && nir->info.stage == MESA_SHADER_COMPUTE;
    const bool schedule_buffers = volcanic_compute && nir->info.shared_size &&
       !pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data);
 
@@ -7584,6 +7587,16 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
       NIR_PASS(_, nir, nir_opt_algebraic_late);
       NIR_PASS(_, nir, pco_nir_lower_algebraic_late);
+      /* Removing one check copies the modifier of the source. The pattern for
+       * the check of the other source needs both uses to share it again.
+       */
+      bool folded = volcanic;
+      while (folded) {
+         folded = false;
+         NIR_PASS(folded, nir, pco_nir_opt_volcanic_minmax);
+         if (folded)
+            NIR_PASS(_, nir, nir_opt_cse);
+      }
       if (volcanic_compute)
          NIR_PASS(_, nir, pco_nir_opt_volcanic_int);
       if (schedule_buffers)
