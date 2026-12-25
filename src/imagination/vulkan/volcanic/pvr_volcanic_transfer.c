@@ -6810,19 +6810,49 @@ static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_image *src_img,
    struct pvr_image *dst_img,
-   const VkImageCopy2 *r)
+   const VkImageCopy2 *r,
+   bool stencil_plane)
 {
    struct pvr_device *device = cmd_buffer->device;
    uint64_t copy_bytes = 0U;
-   if (!pvr_volcanic_fbcdc_raw_copy_bytes(&src_img->fbcdc, &dst_img->fbcdc,
-                                          &copy_bytes))
-      return false;
+   uint32_t header_size;
+   uint64_t data_bytes;
+   bool packed_8x8;
+   uint32_t cpp;
+   uint64_t s_off;
+   uint64_t d_off;
+
+   if (stencil_plane) {
+      if (!src_img->fbcdc.split_ds || !dst_img->fbcdc.split_ds ||
+          src_img->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT ||
+          dst_img->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT ||
+          !pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&src_img->fbcdc,
+                                                     &dst_img->fbcdc,
+                                                     &copy_bytes))
+         return false;
+      header_size = src_img->fbcdc.stencil.header_size;
+      data_bytes = src_img->fbcdc.stencil.data_bytes;
+      packed_8x8 = src_img->fbcdc.stencil.packed_8x8;
+      cpp = 1U;
+      s_off = src_img->planes[1].offset;
+      d_off = dst_img->planes[1].offset;
+   } else {
+      if (!pvr_volcanic_fbcdc_raw_copy_bytes(&src_img->fbcdc, &dst_img->fbcdc,
+                                             &copy_bytes))
+         return false;
+      header_size = src_img->fbcdc.header_size;
+      data_bytes = src_img->fbcdc.data_bytes;
+      packed_8x8 = src_img->fbcdc.packed_8x8;
+      cpp = vk_format_get_blocksize(src_img->vk.format);
+      s_off = src_img->planes[0].offset;
+      d_off = dst_img->planes[0].offset;
+   }
 
    if (src_img->vk.format != dst_img->vk.format ||
        src_img->memlayout != dst_img->memlayout ||
        src_img->memlayout != PVR_MEMLAYOUT_TWIDDLED ||
        !src_img->fbcdc.twiddled ||
-       src_img->fbcdc.packed_8x8 ||
+       packed_8x8 ||
        src_img->vk.mip_levels != 1U || dst_img->vk.mip_levels != 1U ||
        src_img->vk.array_layers != 1U || dst_img->vk.array_layers != 1U ||
        r->srcSubresource.mipLevel != 0U || r->dstSubresource.mipLevel != 0U ||
@@ -6837,16 +6867,24 @@ static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
        src_img->total_size != dst_img->total_size ||
        copy_bytes > src_img->total_size ||
        copy_bytes > UINT32_MAX ||
-       (src_img->fbcdc.header_size & 255U) != 0U)
+       (header_size & 255U) != 0U)
       return false;
 
-   const uint32_t cpp = vk_format_get_blocksize(src_img->vk.format);
+   if (stencil_plane &&
+       (s_off > src_img->total_size ||
+        copy_bytes > src_img->total_size - s_off ||
+        d_off > dst_img->total_size ||
+        copy_bytes > dst_img->total_size - d_off))
+      return false;
+
    uint32_t tile_w = 0U, tile_h = 0U, tslices = 1U;
    if (!cpp ||
        !pvr_volcanic_fbcdc_tile_dims(src_img->fbcdc.tile_shape,
                                      true, cpp * 8U,
                                      &tile_w, &tile_h, &tslices) ||
        tslices != 1U || (uint64_t)tile_w * tile_h * cpp != 256ULL)
+      return false;
+   if (stencil_plane && (tile_w != 16U || tile_h != 16U))
       return false;
 
    const uint32_t phys_w = util_next_power_of_two(src_img->vk.extent.width);
@@ -6857,20 +6895,18 @@ static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
    const uint32_t tw_tx = phys_w / tile_w;
    const uint32_t tw_ty = phys_h / tile_h;
    if (tw_tx == 0U || tw_ty == 0U || tw_tx > 32768U || tw_ty > 32768U ||
-       (uint64_t)tw_tx * tw_ty * 256ULL != src_img->fbcdc.data_bytes)
+       (uint64_t)tw_tx * tw_ty * 256ULL != data_bytes)
       return false;
 
    const uint32_t occ_tx = DIV_ROUND_UP(src_img->vk.extent.width, tile_w);
    const uint32_t occ_ty = DIV_ROUND_UP(src_img->vk.extent.height, tile_h);
-   const uint32_t hdr_tiles = src_img->fbcdc.header_size / 256U;
+   const uint32_t hdr_tiles = header_size / 256U;
    const uint32_t hdr_rows = hdr_tiles ? DIV_ROUND_UP(hdr_tiles, occ_tx) : 0U;
    const uint32_t total_rows = occ_ty + hdr_rows;
    const uint32_t gy = DIV_ROUND_UP(total_rows, 4U);
    if (occ_tx == 0U || occ_tx > 65535U || gy == 0U || gy > 65535U)
       return false;
 
-   const uint64_t s_off = src_img->planes[0].offset;
-   const uint64_t d_off = dst_img->planes[0].offset;
    if (src_img->vma->bo_offset > src_img->vma->bo->size ||
        dst_img->vma->bo_offset > dst_img->vma->bo->size ||
        s_off > src_img->vma->bo->size - src_img->vma->bo_offset ||
@@ -6901,7 +6937,7 @@ static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
    const struct fbcdc_raw_copy_constants pc = {
       .src_va = { (uint32_t)src_va, (uint32_t)(src_va >> 32) },
       .dst_va = { (uint32_t)dst_va, (uint32_t)(dst_va >> 32) },
-      .header_size = src_img->fbcdc.header_size,
+      .header_size = header_size,
       .hdr_tiles = hdr_tiles,
       .occ_tx = occ_tx,
       .occ_ty = occ_ty,
@@ -7005,13 +7041,21 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
    if (src_img == dst_img)
       return false;
 
-   /* Full-cover copies of matching internal FBCDC D24S8 (D|S) and S8 images
-    * copy header + payload directly in one compute pass instead of running
-    * 8-pass stencil feedback draws.
+   /* Full-cover copies of matching internal FBCDC D24S8 (D|S), S8, and
+    * split-plane D32S8 stencil images copy header + payload directly in one
+    * compute pass instead of running 8-pass stencil feedback draws.
+    * Combined D32S8 D|S copies recurse into DEPTH then STENCIL, so enabling
+    * the split-plane stencil raw path also accelerates D|S copies.
     */
+   const bool split_ds_stencil =
+      is_stencil && src_img->fbcdc.split_ds && dst_img->fbcdc.split_ds &&
+      src_img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+      dst_img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
    if (((combined_ds && src_img->vk.format == VK_FORMAT_D24_UNORM_S8_UINT) ||
-        (is_stencil && src_img->vk.format == VK_FORMAT_S8_UINT)) &&
-       pvr_volcanic_try_gpu_fbcdc_raw_i2i(cmd_buffer, src_img, dst_img, r))
+        (is_stencil && src_img->vk.format == VK_FORMAT_S8_UINT) ||
+        split_ds_stencil) &&
+       pvr_volcanic_try_gpu_fbcdc_raw_i2i(cmd_buffer, src_img, dst_img, r,
+                                          split_ds_stencil))
       return true;
 
    struct pvr_device *device = cmd_buffer->device;

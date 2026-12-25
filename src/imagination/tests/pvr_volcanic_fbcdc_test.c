@@ -598,5 +598,64 @@ int main(void)
    assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_unaligned, &raw_unaligned, &raw_bytes));
    assert(!pvr_volcanic_fbcdc_raw_copy_bytes(NULL, &raw_base, &raw_bytes));
 
+   /* 11. Split-plane D32S8 stencil raw-copy compatibility invariants. */
+   const struct pvr_volcanic_fbcdc_image st_base = {
+      .bound = true,
+      .is_external = false,
+      .twiddled = true,
+      .packed_8x8 = true,
+      .lossy = false,
+      .split_ds = true,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+      .pixfmt = 0x12U,
+      .swizzle = 0x0U,
+      .msaa = 0U,
+      .header_size = 0x8000U,
+      .data_bytes = UINT64_C(0x800000),
+      .stencil = {
+         .packed_8x8 = false,
+         .pixfmt = 0x00U,
+         .swizzle = 0x0U,
+         .header_size = 0x2000U,
+         .data_bytes = UINT64_C(0x200000),
+      },
+   };
+   struct pvr_volcanic_fbcdc_image st_other = st_base;
+   uint64_t st_bytes = 0U;
+   assert(pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes) &&
+          st_bytes == UINT64_C(0x202000));
+   st_other = st_base; st_other.split_ds = false;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.bound = false;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.is_external = true;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.twiddled = false;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.stencil.packed_8x8 = true;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.lossy = true;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_16X4;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.stencil.pixfmt = 0x12U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.stencil.swizzle = 0x4U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.msaa = 1U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.stencil.header_size = 0x100U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.stencil.data_bytes = 0x10000U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   struct pvr_volcanic_fbcdc_image st_unaligned = st_base;
+   st_unaligned.stencil.data_bytes += 4U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_unaligned, &st_unaligned, &st_bytes));
+   struct pvr_volcanic_fbcdc_image st_overflow = st_base;
+   st_overflow.stencil.header_size = 16U;
+   st_overflow.stencil.data_bytes = UINT64_MAX - 8U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_overflow, &st_overflow, &st_bytes));
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(NULL, &st_base, &st_bytes));
+
    return 0;
 }

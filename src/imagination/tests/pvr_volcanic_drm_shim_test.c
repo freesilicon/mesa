@@ -32211,6 +32211,74 @@ static void check_d32s8_split_dual_fbcdc(void)
    assert(pvr_dev->volcanic.fbcdc_stencil_i2b_pipe != VK_NULL_HANDLE);
    assert(pvr_dev->volcanic.d32s8_copy_pipe == VK_NULL_HANDLE);
 
+   /* Full-cover split-plane stencil / D|S copies take the raw compute path;
+    * partial stencil copies keep the 8-pass graphics feedback draws.
+    */
+   {
+      struct pvr_volcanic_cmd_buffer *copy_cb =
+         pvr_volcanic_cmd_buffer_from_handle(cb);
+      const VkCommandBufferBeginInfo copy_bi = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+      uint32_t gfx_n = 0U, comp_n = 0U;
+
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &copy_bi) == VK_SUCCESS);
+      const VkImageCopy st_full = {
+         .srcSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 0U, 1U },
+         .dstSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 0U, 1U },
+         .extent = { 256U, 256U, 1U },
+      };
+      p_vkCmdCopyImage(cb, img256, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst256, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &st_full);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &copy_cb->sub_cmds, link) {
+         if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+            gfx_n++;
+         else if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE)
+            comp_n++;
+      }
+      assert(comp_n >= 1U && gfx_n == 0U);
+      assert(pvr_dev->volcanic.fbcdc_table->raw_copy_pipe != VK_NULL_HANDLE);
+
+      gfx_n = 0U;
+      comp_n = 0U;
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &copy_bi) == VK_SUCCESS);
+      p_vkCmdCopyImage(cb, img256, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst256, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &ds_ic);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &copy_cb->sub_cmds, link) {
+         if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+            gfx_n++;
+         else if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE)
+            comp_n++;
+      }
+      assert(comp_n >= 1U && gfx_n >= 1U);
+
+      gfx_n = 0U;
+      comp_n = 0U;
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &copy_bi) == VK_SUCCESS);
+      const VkImageCopy st_part = {
+         .srcSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 0U, 1U },
+         .dstSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 0U, 1U },
+         .srcOffset = { 16, 16, 0 },
+         .dstOffset = { 32, 32, 0 },
+         .extent = { 64U, 64U, 1U },
+      };
+      p_vkCmdCopyImage(cb, img256, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst256, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &st_part);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &copy_cb->sub_cmds, link) {
+         if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+            gfx_n++;
+         else if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE)
+            comp_n++;
+      }
+      assert(gfx_n >= 1U && comp_n == 0U);
+   }
+
    p_vkDestroyBuffer(device, buf, NULL);
    p_vkFreeMemory(device, bmem, NULL);
    p_vkDestroyImage(device, dst256, NULL);

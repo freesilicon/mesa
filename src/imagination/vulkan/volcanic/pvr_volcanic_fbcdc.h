@@ -127,6 +127,10 @@ bool pvr_volcanic_fbcdc_raw_copy_bytes(
    const struct pvr_volcanic_fbcdc_image *src,
    const struct pvr_volcanic_fbcdc_image *dst,
    uint64_t *copy_bytes_out);
+bool pvr_volcanic_fbcdc_stencil_raw_copy_bytes(
+   const struct pvr_volcanic_fbcdc_image *src,
+   const struct pvr_volcanic_fbcdc_image *dst,
+   uint64_t *copy_bytes_out);
 bool pvr_volcanic_fbcdc_raw_copy_cache_get(struct pvr_device *device,
                                            VkPipelineLayout **pl_out,
                                            VkPipeline **pipe_out);
