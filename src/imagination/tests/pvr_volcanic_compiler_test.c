@@ -18568,11 +18568,13 @@ static void test_compute_ubo_budget(pco_ctx *ctx)
    assert(budget == 9);
 
    /* Trim only if leaving out UBO copies can reach the lower total. */
-   assert(!pvr_volcanic_fs_should_trim_ubo_sh(8, 416));
-   assert(pvr_volcanic_fs_should_trim_ubo_sh(8, 417));
-   assert(pvr_volcanic_fs_should_trim_ubo_sh(416, 448));
-   assert(!pvr_volcanic_fs_should_trim_ubo_sh(417, 448));
-   assert(!pvr_volcanic_fs_should_trim_ubo_sh(8, 449));
+   assert(PVR_VOLCANIC_FAST_DRAW_SHAREDS == 416U);
+   assert(PVR_VOLCANIC_MAX_DRAW_SHAREDS == 448U);
+   assert(!pvr_volcanic_draw_should_trim_ubo_sh(8, 416));
+   assert(pvr_volcanic_draw_should_trim_ubo_sh(8, 417));
+   assert(pvr_volcanic_draw_should_trim_ubo_sh(416, 448));
+   assert(!pvr_volcanic_draw_should_trim_ubo_sh(417, 448));
+   assert(!pvr_volcanic_draw_should_trim_ubo_sh(8, 449));
 
    /* Two overlapping spans may both need a zero-filled tail. */
    for (unsigned size = 0; size <= 48; size++) {
