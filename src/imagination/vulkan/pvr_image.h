@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "util/list.h"
+#include "vk_format.h"
 #include "vk_image.h"
 
 #include "pvr_common.h"
@@ -101,6 +102,24 @@ pvr_single_plane_const(const struct pvr_image *image)
 {
    assert(image->plane_count == 1);
    return &image->planes[0];
+}
+
+/* The format of a plane's texels, which only differs from the format's own
+ * planes for depth/stencil images stored as separate planes.
+ */
+static inline VkFormat pvr_image_get_plane_format(const struct pvr_image *image,
+                                                  uint8_t plane)
+{
+   if (image->fbcdc.split_ds)
+      return plane ? VK_FORMAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
+
+   return vk_format_get_plane_format(image->vk.format, plane);
+}
+
+/* Split depth/stencil images still count as a single plane for the API. */
+static inline uint8_t pvr_image_storage_plane_count(const struct pvr_image *image)
+{
+   return image->plane_count + (image->fbcdc.split_ds ? 1U : 0U);
 }
 
 static inline struct pvr_image_plane *

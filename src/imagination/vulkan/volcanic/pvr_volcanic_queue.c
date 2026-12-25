@@ -2488,19 +2488,26 @@ pvr_volcanic_prof_tile_traffic(const struct pvr_device *device,
          pvr_csb_unpack(&ctl_word, CR_ISP_ZLSCTL);
       const struct VOLCANIC_CR_ZLS_WORD1 rect =
          pvr_csb_unpack(&sub_cmd->zls_words[1], CR_ZLS_WORD1);
-      const uint64_t bytes =
+      const uint64_t texels =
          (uint64_t)(rect.max_x_m1 - rect.min_x + 1U) *
-         (rect.max_y_m1 - rect.min_y + 1U) * copies *
-         vk_format_get_blocksize(sub_cmd->ds_format);
+         (rect.max_y_m1 - rect.min_y + 1U) * copies;
+      const bool split_ds = !sub_cmd->zls_packed_ds &&
+                            sub_cmd->ds_format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+      const unsigned z_bytes =
+         split_ds ? 4U : vk_format_get_blocksize(sub_cmd->ds_format);
       info->load_mask |= (ctl.zloaden ? PVR_KICK_ATT_DEPTH : 0U) |
                          (ctl.sloaden ? PVR_KICK_ATT_STENCIL : 0U);
       info->store_mask |= (ctl.zstoreen ? PVR_KICK_ATT_DEPTH : 0U) |
                           (ctl.sstoreen ? PVR_KICK_ATT_STENCIL : 0U);
-      /* Depth and stencil share their texels in all formats that have both. */
-      if (ctl.zloaden || ctl.sloaden)
-         info->load_bytes += bytes;
-      if (ctl.zstoreen || ctl.sstoreen)
-         info->store_bytes += bytes;
+      /* Depth and stencil share their texels, unless in separate planes. */
+      if (ctl.zloaden || (ctl.sloaden && !split_ds))
+         info->load_bytes += texels * z_bytes;
+      if (ctl.zstoreen || (ctl.sstoreen && !split_ds))
+         info->store_bytes += texels * z_bytes;
+      if (split_ds) {
+         info->load_bytes += ctl.sloaden ? texels : 0U;
+         info->store_bytes += ctl.sstoreen ? texels : 0U;
+      }
    }
 
    struct pvr_volcanic_mrt_layout mrt;
@@ -4942,9 +4949,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       pr_frag_info.isp_zload_store_base =
          has_z ? sub_cmd->zls_ds_addr : PVR_DEV_ADDR_INVALID;
       pr_frag_info.isp_stencil_load_store_base =
-         has_s ? sub_cmd->zls_ds_addr : PVR_DEV_ADDR_INVALID;
+         has_s ? sub_cmd->sls_ds_addr : PVR_DEV_ADDR_INVALID;
       pr_frag_info.zls_stride = has_z ? sub_cmd->zls_array_pitch : 0U;
-      pr_frag_info.sls_stride = has_s ? sub_cmd->zls_array_pitch : 0U;
+      pr_frag_info.sls_stride = has_s ? sub_cmd->sls_array_pitch : 0U;
       /* A multisampled kick which resumes after a partial render reads the
        * spilled depth and stencil through its own ZLS state, even if the pass
        * itself neither loads nor stores them. Describe the spill, but leave

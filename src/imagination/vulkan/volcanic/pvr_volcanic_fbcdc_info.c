@@ -320,6 +320,9 @@ bool pvr_volcanic_fbcdc_format_info(VkFormat vk_format,
                                     uint8_t *pixfmt_out,
                                     uint8_t *swizzle_out)
 {
+   /* Packed D32S8 FBCDC corrupts both aspects. Such images are split into
+    * two separate FBCDC planes instead, see pvr_volcanic_fbcdc_image::split_ds.
+    */
    if (vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT)
       return false;
 
