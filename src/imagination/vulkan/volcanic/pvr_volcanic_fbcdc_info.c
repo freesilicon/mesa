@@ -462,3 +462,33 @@ bool pvr_volcanic_fbcdc_raw_copy_bytes(
       *copy_bytes_out = copy_bytes;
    return true;
 }
+
+bool pvr_volcanic_fbcdc_stencil_raw_copy_bytes(
+   const struct pvr_volcanic_fbcdc_image *src,
+   const struct pvr_volcanic_fbcdc_image *dst,
+   uint64_t *copy_bytes_out)
+{
+   if (!src || !dst || !src->bound || !dst->bound ||
+       !src->split_ds || !dst->split_ds ||
+       src->is_external || dst->is_external ||
+       !src->twiddled || !dst->twiddled ||
+       src->stencil.packed_8x8 || dst->stencil.packed_8x8 ||
+       src->lossy != dst->lossy ||
+       src->tile_shape != dst->tile_shape ||
+       src->stencil.pixfmt != dst->stencil.pixfmt ||
+       src->stencil.swizzle != dst->stencil.swizzle ||
+       src->msaa != dst->msaa ||
+       src->stencil.header_size != dst->stencil.header_size ||
+       src->stencil.data_bytes != dst->stencil.data_bytes ||
+       src->stencil.header_size > UINT64_MAX - src->stencil.data_bytes)
+      return false;
+
+   const uint64_t copy_bytes =
+      (uint64_t)src->stencil.header_size + src->stencil.data_bytes;
+   if (copy_bytes == 0U || (copy_bytes & 15ULL) != 0ULL)
+      return false;
+
+   if (copy_bytes_out)
+      *copy_bytes_out = copy_bytes;
+   return true;
+}
