@@ -330,6 +330,8 @@ struct pvr_volcanic_pipeline {
          bool vs_reads_global_mem;
          /* The vertex shader uses descriptors other than uniform buffers. */
          bool vs_uses_non_ubo_desc;
+         /* Per-set VS non-UBO binding bits. Bit 63 also marks unknown usage. */
+         uint64_t vs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
          uint8_t fs_color_write_mask;
 
          /* Per-set FS shared-register descriptor ranges (from
@@ -1830,6 +1832,12 @@ struct pvr_volcanic_cmd_buffer {
    bool dyn_stencil_store;
    bool geom_wait_frag_pending;
    bool geom_hazard_check_pending;
+   /* Fragment writes still in flight for geom_hazard_check_pending draws. */
+   bool pending_frag_write_unknown;
+   uint8_t pending_frag_write_count;
+#define PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES 16U
+   uint64_t pending_frag_write_addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t pending_frag_write_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
    /* wait_lanes for the next sub-command or dispatch. */
    uint8_t wait_lanes_pending;
    uint32_t da_wait_reasons_pending;

@@ -59,7 +59,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          44U
+#define PVR_VOLCANIC_CACHE_VERSION          45U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -149,6 +149,7 @@ struct pvr_volcanic_gfx_cache_header {
    bool vs_writes_memory;
    bool vs_reads_global_mem;
    bool vs_uses_non_ubo_desc;
+   uint64_t vs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
    uint16_t vs_clip_cull_planes;
    uint32_t vs_output_clip_planes;
    pco_range vs_point_sampler;
@@ -1105,6 +1106,8 @@ pvr_volcanic_gfx_cache_header_size(const struct pvr_volcanic_gfx_cache_header *h
              !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
             return false;
       }
+      if (!pvr_cache_add_size(&sz, sizeof(hdr->vs_non_ubo_bindings)))
+         return false;
       if ((hdr->vs_push_const_start != 0U || hdr->vs_push_const_count != 0U) &&
           !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
          return false;
@@ -1331,6 +1334,8 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
             pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
          }
       }
+      pvr_cache_write_bytes(dst, &off, hdr->vs_non_ubo_bindings,
+                            sizeof(hdr->vs_non_ubo_bindings));
       if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_PUSH_CONST) {
          uint32_t pair[2] = { hdr->vs_push_const_start, hdr->vs_push_const_count };
          pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
@@ -1629,6 +1634,9 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
             hdr->vs_desc_set_dyn_sh_count[s] = pair[1];
          }
       }
+      if (!pvr_cache_read_bytes(&r, hdr->vs_non_ubo_bindings,
+                                sizeof(hdr->vs_non_ubo_bindings)))
+         return false;
       if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_PUSH_CONST) {
          uint32_t pair[2];
          if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
@@ -4413,6 +4421,34 @@ static bool pvr_volcanic_uses_non_ubo_descriptors(const pco_common_data *common)
       }
    }
    return false;
+}
+
+/* Bit 63 marks a set whose non-UBO bindings cannot be named exactly. */
+#define PVR_VOLCANIC_VS_NON_UBO_UNKNOWN BITFIELD64_BIT(63)
+
+static void
+pvr_volcanic_fill_vs_non_ubo_bindings(uint64_t masks[PVR_MAX_DESCRIPTOR_SETS],
+                                      const pco_common_data *common)
+{
+   memset(masks, 0, sizeof(uint64_t) * PVR_MAX_DESCRIPTOR_SETS);
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      const pco_descriptor_set_data *set = &common->desc_sets[s];
+      if (!set->used)
+         continue;
+      if (!set->bindings || set->dynamic_access) {
+         masks[s] = PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+         continue;
+      }
+      for (unsigned b = 0U; b < set->binding_count; b++) {
+         if (!set->bindings[b].used || set->bindings[b].is_ubo)
+            continue;
+         if (b >= 63U) {
+            masks[s] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+            break;
+         }
+         masks[s] |= BITFIELD64_BIT(b);
+      }
+   }
 }
 
 static bool pvr_volcanic_nir_uses_intrinsic(const nir_shader *nir,
@@ -7724,6 +7760,8 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.vs_writes_memory = src->graphics.vs_writes_memory;
          dst->graphics.vs_reads_global_mem = src->graphics.vs_reads_global_mem;
          dst->graphics.vs_uses_non_ubo_desc = src->graphics.vs_uses_non_ubo_desc;
+         memcpy(dst->graphics.vs_non_ubo_bindings, src->graphics.vs_non_ubo_bindings,
+                sizeof(dst->graphics.vs_non_ubo_bindings));
          dst->graphics.vs_clip_cull_planes = src->graphics.vs_clip_cull_planes;
          dst->graphics.vs_output_clip_planes = src->graphics.vs_output_clip_planes;
          dst->graphics.vs_point_sampler = src->graphics.vs_point_sampler;
@@ -7985,6 +8023,7 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    bool vs_writes_memory;
    bool vs_reads_global_mem;
    bool vs_uses_non_ubo_desc;
+   uint64_t vs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
    uint16_t vs_clip_cull_planes;
    uint32_t vs_output_clip_planes;
    pco_range vs_point_sampler;
@@ -8203,6 +8242,9 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                   pipeline->graphics.vs_writes_memory = hdr->vs_writes_memory;
                      pipeline->graphics.vs_reads_global_mem = hdr->vs_reads_global_mem;
                      pipeline->graphics.vs_uses_non_ubo_desc = hdr->vs_uses_non_ubo_desc;
+                     memcpy(pipeline->graphics.vs_non_ubo_bindings,
+                            hdr->vs_non_ubo_bindings,
+                            sizeof(hdr->vs_non_ubo_bindings));
                   pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
                   pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
                   pipeline->graphics.vs_point_sampler = hdr->vs_point_sampler;
@@ -8465,6 +8507,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       pvr_volcanic_nir_uses_global_mem(vs_nir);
    pipeline->graphics.vs_uses_non_ubo_desc =
       pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
+   pvr_volcanic_fill_vs_non_ubo_bindings(pipeline->graphics.vs_non_ubo_bindings,
+                                         &sdata->common);
 
    struct pvr_volcanic_vertex_pds_info vpds = { 0 };
    if (sdata->common.sys_vals[SYSTEM_VALUE_VERTEX_ID_ZERO_BASE].count > 0U) {
@@ -8548,6 +8592,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
          hdr->vs_writes_memory = pipeline->graphics.vs_writes_memory;
          hdr->vs_reads_global_mem = pipeline->graphics.vs_reads_global_mem;
          hdr->vs_uses_non_ubo_desc = pipeline->graphics.vs_uses_non_ubo_desc;
+         memcpy(hdr->vs_non_ubo_bindings, pipeline->graphics.vs_non_ubo_bindings,
+                sizeof(hdr->vs_non_ubo_bindings));
          hdr->vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
          hdr->vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
          hdr->vs_point_sampler = pipeline->graphics.vs_point_sampler;
@@ -10438,6 +10484,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
          pvr_volcanic_nir_uses_global_mem(vs_nir);
       pipeline->graphics.vs_uses_non_ubo_desc =
          pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
+      pvr_volcanic_fill_vs_non_ubo_bindings(pipeline->graphics.vs_non_ubo_bindings,
+                                            &sdata->common);
       result = pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
       if (result != VK_SUCCESS)
          return result;
@@ -11189,6 +11237,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.vs_writes_memory = hdr->vs_writes_memory;
                      pipeline->graphics.vs_reads_global_mem = hdr->vs_reads_global_mem;
                      pipeline->graphics.vs_uses_non_ubo_desc = hdr->vs_uses_non_ubo_desc;
+                     memcpy(pipeline->graphics.vs_non_ubo_bindings,
+                            hdr->vs_non_ubo_bindings,
+                            sizeof(hdr->vs_non_ubo_bindings));
                      pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
                      pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
                      pipeline->graphics.vs_point_sampler = hdr->vs_point_sampler;
@@ -11741,6 +11792,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             pvr_volcanic_nir_uses_global_mem(vs_nir);
          pipeline->graphics.vs_uses_non_ubo_desc =
             pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
+         pvr_volcanic_fill_vs_non_ubo_bindings(
+            pipeline->graphics.vs_non_ubo_bindings, &sdata->common);
 
          result = pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
       }
@@ -12015,6 +12068,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             gfx_hdr.vs_writes_memory = pipeline->graphics.vs_writes_memory;
             gfx_hdr.vs_reads_global_mem = pipeline->graphics.vs_reads_global_mem;
             gfx_hdr.vs_uses_non_ubo_desc = pipeline->graphics.vs_uses_non_ubo_desc;
+            memcpy(gfx_hdr.vs_non_ubo_bindings,
+                   pipeline->graphics.vs_non_ubo_bindings,
+                   sizeof(gfx_hdr.vs_non_ubo_bindings));
             gfx_hdr.vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
             gfx_hdr.vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
             gfx_hdr.vs_point_sampler = pipeline->graphics.vs_point_sampler;

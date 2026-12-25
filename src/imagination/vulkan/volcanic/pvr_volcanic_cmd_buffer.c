@@ -1129,6 +1129,13 @@ static void pvr_volcanic_push_set_reset(
          push_set->set->storage_image_sizes = NULL;
          push_set->set->storage_image_size_count = 0U;
          vk_free(&cmd_buffer->device->vk.alloc,
+                 push_set->set->sampled_image_addrs);
+         push_set->set->sampled_image_addrs = NULL;
+         vk_free(&cmd_buffer->device->vk.alloc,
+                 push_set->set->sampled_image_sizes);
+         push_set->set->sampled_image_sizes = NULL;
+         push_set->set->sampled_image_count = 0U;
+         vk_free(&cmd_buffer->device->vk.alloc,
                  push_set->set->fbcdc_storage_refs);
          vk_free(&cmd_buffer->vk.pool->alloc, push_set->set);
          push_set->set = NULL;
@@ -1382,6 +1389,11 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    cmd_buffer->dyn_stencil_store = false;
    cmd_buffer->geom_wait_frag_pending = false;
    cmd_buffer->geom_hazard_check_pending = false;
+   /* Prior command buffers may have in-flight fragment writes until a pass
+    * waits for them or a non-graphics sync drains them.
+    */
+   cmd_buffer->pending_frag_write_unknown = true;
+   cmd_buffer->pending_frag_write_count = 0U;
    cmd_buffer->wait_lanes_pending = 0U;
    if (release_resources)
       util_dynarray_fini(&cmd_buffer->fbcdc_shadows);
@@ -2047,6 +2059,12 @@ static bool graphics_has_draws_or_clears(const struct pvr_volcanic_sub_cmd *sub)
 }
 
 static void
+pvr_volcanic_clear_pending_frag_writes(struct pvr_volcanic_cmd_buffer *cmd);
+static void
+pvr_volcanic_record_pass_frag_writes(struct pvr_volcanic_cmd_buffer *cmd,
+                                     struct pvr_volcanic_sub_cmd *sub);
+
+static void
 pvr_volcanic_flush_gs_compact_batch(struct pvr_volcanic_cmd_buffer *cmd,
                                     struct pvr_volcanic_sub_cmd *gs_sub);
 
@@ -2125,6 +2143,8 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
        */
       if (sub_cmd->check_geom_hazard && !sub_cmd->geom_wait_frag)
          cmd_buffer->geom_hazard_check_pending = true;
+      if (graphics_has_draws_or_clears(sub_cmd))
+         pvr_volcanic_record_pass_frag_writes(cmd_buffer, sub_cmd);
    }
 
    if (sub_cmd->gs_pre_compute_sub_cmd &&
@@ -2467,6 +2487,7 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
        cmd_buffer->geom_hazard_check_pending) {
       cmd_buffer->geom_wait_frag_pending = true;
       cmd_buffer->geom_hazard_check_pending = false;
+      pvr_volcanic_clear_pending_frag_writes(cmd_buffer);
    }
    if (type == PVR_SUB_CMD_TYPE_COMPUTE) {
       pvr_csb_init(cmd_buffer->device,
@@ -2633,6 +2654,7 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    if (cmd_buffer->geom_hazard_check_pending) {
       cmd_buffer->geom_wait_frag_pending = true;
       cmd_buffer->geom_hazard_check_pending = false;
+      pvr_volcanic_clear_pending_frag_writes(cmd_buffer);
    }
 
    if (cmd_buffer->status != VK_SUCCESS)
@@ -2772,6 +2794,12 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
          push_set->set->storage_pck_info[i] = PVR_PCK_FORMAT_INVALID;
       for (uint32_t i = 0U; i < push_set->set->storage_image_size_count; i++)
          push_set->set->storage_image_sizes[i] = 0U;
+      for (uint32_t i = 0U; i < push_set->set->sampled_image_count; i++) {
+         if (push_set->set->sampled_image_addrs)
+            push_set->set->sampled_image_addrs[i] = 0U;
+         if (push_set->set->sampled_image_sizes)
+            push_set->set->sampled_image_sizes[i] = 0U;
+      }
       if (push_set->set->fbcdc_storage_refs_used) {
          memset(push_set->set->fbcdc_storage_refs,
                 0,
@@ -2843,10 +2871,13 @@ pvr_volcanic_push_set_snapshot(struct pvr_volcanic_cmd_buffer *cmd,
    const size_t shadow_size = (size_t)set->size + set->tex_state_size;
    const size_t sizes_size =
       set->storage_image_size_count * sizeof(*set->storage_image_sizes);
+   const size_t sampled_size =
+      set->sampled_image_count * sizeof(*set->sampled_image_sizes);
    const size_t pck_size =
       set->storage_pck_info_count * sizeof(*set->storage_pck_info);
    const size_t sizes_offset = ALIGN_POT(sizeof(*set), 8U);
-   const size_t shadow_offset = sizes_offset + sizes_size;
+   const size_t sampled_offset = sizes_offset + sizes_size;
+   const size_t shadow_offset = sampled_offset + sampled_size * 2U;
    const size_t pck_offset = shadow_offset + ALIGN_POT(shadow_size, 8U);
 
    uint8_t *mem = vk_alloc(&cmd->vk.pool->alloc,
@@ -2881,6 +2912,13 @@ pvr_volcanic_push_set_snapshot(struct pvr_volcanic_cmd_buffer *cmd,
    if (sizes_size) {
       copy->storage_image_sizes = (uint64_t *)(mem + sizes_offset);
       memcpy(copy->storage_image_sizes, set->storage_image_sizes, sizes_size);
+   }
+   if (sampled_size) {
+      copy->sampled_image_addrs = (uint64_t *)(mem + sampled_offset);
+      copy->sampled_image_sizes =
+         (uint64_t *)(mem + sampled_offset + sampled_size);
+      memcpy(copy->sampled_image_addrs, set->sampled_image_addrs, sampled_size);
+      memcpy(copy->sampled_image_sizes, set->sampled_image_sizes, sampled_size);
    }
    if (pck_size) {
       copy->storage_pck_info = (uint32_t *)(mem + pck_offset);
@@ -3220,9 +3258,275 @@ pvr_volcanic_pipeline_pre_rast_has_mem_access(
     */
    return !pipe || pipe->graphics.vs_writes_memory ||
           pipe->graphics.vs_reads_global_mem ||
-          pipe->graphics.vs_uses_non_ubo_desc ||
           pipe->graphics.has_gs || pipe->graphics.is_tess ||
           pipe->graphics.has_xfb;
+}
+
+#define PVR_VOLCANIC_VS_NON_UBO_UNKNOWN BITFIELD64_BIT(63)
+#define PVR_VOLCANIC_MAX_VS_DESC_ELEMS 64U
+
+static uint64_t
+pvr_volcanic_frag_addr_bits(uint64_t addr)
+{
+   return addr & (((UINT64_C(1) << 45) - 1U) | (UINT64_C(1) << 47));
+}
+
+static void
+pvr_volcanic_clear_pending_frag_writes(struct pvr_volcanic_cmd_buffer *cmd)
+{
+   cmd->pending_frag_write_unknown = false;
+   cmd->pending_frag_write_count = 0U;
+}
+
+static void
+pvr_volcanic_note_pending_frag_write(struct pvr_volcanic_cmd_buffer *cmd,
+                                     uint64_t start,
+                                     uint64_t size)
+{
+   if (cmd->pending_frag_write_unknown)
+      return;
+   start = pvr_volcanic_frag_addr_bits(start);
+   if (!start || !size || size > UINT64_MAX - start) {
+      cmd->pending_frag_write_unknown = true;
+      return;
+   }
+   const uint64_t end = start + size;
+   for (uint8_t i = 0U; i < cmd->pending_frag_write_count; i++) {
+      if (cmd->pending_frag_write_addrs[i] == start) {
+         if (end > cmd->pending_frag_write_ends[i])
+            cmd->pending_frag_write_ends[i] = end;
+         return;
+      }
+   }
+   if (cmd->pending_frag_write_count >= PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES) {
+      cmd->pending_frag_write_unknown = true;
+      return;
+   }
+   const uint8_t idx = cmd->pending_frag_write_count++;
+   cmd->pending_frag_write_addrs[idx] = start;
+   cmd->pending_frag_write_ends[idx] = end;
+}
+
+static void
+pvr_volcanic_note_pending_frag_image(struct pvr_volcanic_cmd_buffer *cmd,
+                                     const struct pvr_image *image)
+{
+   if (!image)
+      return;
+   if (!image->vma || !image->vma->bo || !image->dev_addr.addr ||
+       !image->total_size) {
+      cmd->pending_frag_write_unknown = true;
+      return;
+   }
+   if (image->vma->bo->is_imported || image->vma->bo->is_exported) {
+      cmd->pending_frag_write_unknown = true;
+      return;
+   }
+   pvr_volcanic_note_pending_frag_write(cmd, image->dev_addr.addr,
+                                        image->total_size);
+   if (image->fbcdc.bound) {
+      const uint64_t enc_size =
+         (uint64_t)image->fbcdc.header_size + image->fbcdc.data_bytes;
+      pvr_volcanic_note_pending_frag_write(cmd, image->fbcdc.encoded_addr.addr,
+                                           enc_size);
+      if (image->fbcdc.split_ds) {
+         const uint64_t st_size =
+            (uint64_t)image->fbcdc.stencil.header_size +
+            image->fbcdc.stencil.data_bytes;
+         pvr_volcanic_note_pending_frag_write(
+            cmd, image->fbcdc.stencil.encoded_addr.addr, st_size);
+      }
+   }
+   if (image->has_bptc_shadow && image->bptc_shadow_bo &&
+       image->bptc_shadow_bo->vma && image->bptc_shadow_plane.size) {
+      pvr_volcanic_note_pending_frag_write(
+         cmd, image->bptc_shadow_bo->vma->dev_addr.addr,
+         image->bptc_shadow_plane.size);
+   }
+   const struct pvr_image *shadow =
+      __atomic_load_n(&image->fbcdc.storage_shadow, __ATOMIC_ACQUIRE);
+   if (shadow && shadow != image)
+      pvr_volcanic_note_pending_frag_image(cmd, shadow);
+}
+
+static void
+pvr_volcanic_record_pass_frag_writes(struct pvr_volcanic_cmd_buffer *cmd,
+                                     struct pvr_volcanic_sub_cmd *sub)
+{
+   if (sub->geom_wait_frag)
+      pvr_volcanic_clear_pending_frag_writes(cmd);
+   if (sub->has_mem_write || sub->has_storage_image_write ||
+       sub->writes_external_bo || sub->writes_imported_bo) {
+      cmd->pending_frag_write_unknown = true;
+      return;
+   }
+   for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
+      if (cmd->color_views[i])
+         pvr_volcanic_note_pending_frag_image(
+            cmd, pvr_image_view_get_image(cmd->color_views[i]));
+   }
+   if (cmd->ds_view)
+      pvr_volcanic_note_pending_frag_image(
+         cmd, pvr_image_view_get_image(cmd->ds_view));
+}
+
+static bool
+pvr_volcanic_range_hits_pending_frag(const struct pvr_volcanic_cmd_buffer *cmd,
+                                     uint64_t start,
+                                     uint64_t size)
+{
+   if (cmd->pending_frag_write_unknown)
+      return true;
+   if (!start || !size)
+      return false;
+   start = pvr_volcanic_frag_addr_bits(start);
+   if (size > UINT64_MAX - start)
+      return true;
+   const uint64_t end = start + size;
+   for (uint8_t i = 0U; i < cmd->pending_frag_write_count; i++) {
+      if (start < cmd->pending_frag_write_ends[i] &&
+          cmd->pending_frag_write_addrs[i] < end)
+         return true;
+   }
+   return false;
+}
+
+static bool
+pvr_volcanic_sampled_slot_range(const struct pvr_descriptor_set *set,
+                                const struct pvr_descriptor_set_layout_binding *binding,
+                                uint32_t elem,
+                                uint64_t *addr_out,
+                                uint64_t *size_out)
+{
+   if (!set->layout || !set->sampled_image_addrs || !set->sampled_image_sizes ||
+       elem >= PVR_VOLCANIC_MAX_VS_DESC_ELEMS)
+      return false;
+   const uint32_t b = (uint32_t)(binding - set->layout->bindings);
+   const uint32_t slot = b * PVR_VOLCANIC_MAX_VS_DESC_ELEMS + elem;
+   if (slot >= set->sampled_image_count)
+      return false;
+   *addr_out = set->sampled_image_addrs[slot];
+   *size_out = set->sampled_image_sizes[slot];
+   return true;
+}
+
+static bool
+pvr_volcanic_vs_desc_elem_hits_pending(
+   const struct pvr_volcanic_cmd_buffer *cmd,
+   const struct pvr_descriptor_set *set,
+   const struct pvr_descriptor_set_layout_binding *binding,
+   uint32_t elem)
+{
+   VkDescriptorType type = binding->type;
+   if (type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+      if (!set->mutable_types)
+         return true;
+      const uint32_t slot = binding->mutable_slot_offset + elem;
+      if (slot >= set->mutable_slot_count || !set->mutable_types[slot])
+         return true;
+      type = (VkDescriptorType)(set->mutable_types[slot] - 1U);
+   }
+
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+      return false;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      return true;
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+      if (!set->mapping || binding->offset == ~0U ||
+          binding->stride < sizeof(struct pvr_buffer_descriptor))
+         return true;
+      struct pvr_buffer_descriptor desc;
+      memcpy(&desc,
+             (const uint8_t *)set->mapping + binding->offset +
+                (size_t)elem * binding->stride,
+             sizeof(desc));
+      if (!desc.addr)
+         return false;
+      if (!desc.size)
+         return true;
+      return pvr_volcanic_range_hits_pending_frag(cmd, desc.addr, desc.size);
+   }
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: {
+      uint64_t addr = 0U;
+      uint64_t size = 0U;
+      if (!pvr_volcanic_sampled_slot_range(set, binding, elem, &addr, &size))
+         return true;
+      if (!addr && !size)
+         return false;
+      if (!addr || !size)
+         return true;
+      return pvr_volcanic_range_hits_pending_frag(cmd, addr, size);
+   }
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      return true;
+   default:
+      return true;
+   }
+}
+
+static bool
+pvr_volcanic_vs_non_ubo_hits_pending_frag(
+   const struct pvr_volcanic_cmd_buffer *cmd,
+   const struct pvr_volcanic_pipeline *pipe)
+{
+   if (!pipe || !pipe->graphics.vs_uses_non_ubo_desc)
+      return false;
+   if (cmd->pending_frag_write_unknown)
+      return true;
+
+   bool any_mask = false;
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      const uint64_t mask = pipe->graphics.vs_non_ubo_bindings[s];
+      if (!mask)
+         continue;
+      any_mask = true;
+      if (mask & PVR_VOLCANIC_VS_NON_UBO_UNKNOWN)
+         return true;
+      const struct pvr_descriptor_set *set = cmd->draw.gfx_desc_sets[s];
+      if (!set || !set->layout || set->layout->has_update_after_bind ||
+          set->layout->has_variable_descriptor_count ||
+          set->layout->has_mutable_descriptor)
+         return true;
+      u_foreach_bit64 (b, mask) {
+         if (b >= set->layout->binding_count)
+            return true;
+         const struct pvr_descriptor_set_layout_binding *binding =
+            &set->layout->bindings[b];
+         if (binding->flags &
+             (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+              VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+              VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT))
+            return true;
+         uint32_t count = binding->descriptor_count;
+         if (!count || count > PVR_VOLCANIC_MAX_VS_DESC_ELEMS)
+            return true;
+         for (uint32_t e = 0U; e < count; e++) {
+            if (pvr_volcanic_vs_desc_elem_hits_pending(cmd, set, binding, e))
+               return true;
+         }
+      }
+   }
+   /* Flag without recorded bindings: fail closed. */
+   return !any_mask;
+}
+
+static bool
+pvr_volcanic_draw_needs_geom_wait_frag(
+   const struct pvr_volcanic_cmd_buffer *cmd,
+   const struct pvr_volcanic_pipeline *pipe,
+   bool hw_indirect)
+{
+   if (hw_indirect || pvr_volcanic_pipeline_pre_rast_has_mem_access(pipe))
+      return true;
+   return pvr_volcanic_vs_non_ubo_hits_pending_frag(cmd, pipe);
 }
 
 static bool
@@ -13722,7 +14026,7 @@ upload_vbo:
        * barrier doesn't name that access.
        */
       if (sub_cmd->check_geom_hazard &&
-          (hw_indirect || pvr_volcanic_pipeline_pre_rast_has_mem_access(pipe)))
+          pvr_volcanic_draw_needs_geom_wait_frag(cmd_buffer, pipe, hw_indirect))
          sub_cmd->geom_wait_frag = true;
       if (pipe && (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory))
          sub_cmd->has_mem_write = true;
