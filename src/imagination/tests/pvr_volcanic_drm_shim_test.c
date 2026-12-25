@@ -33093,6 +33093,87 @@ static void check_d32s8_split_dual_fbcdc(void)
 
    check_fbcdc_store_blocks(p_vkGetDeviceProcAddr, device, pool);
 
+   /* Mutable D32_SFLOAT_S8_UINT allows FBCDC only with a format list
+    * containing strictly VK_FORMAT_D32_SFLOAT_S8_UINT.
+    */
+   if (injected_fbcdc) {
+      const VkFormat ok_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+      const VkImageFormatListCreateInfo ok_list = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+         .viewFormatCount = 1U,
+         .pViewFormats = &ok_fmt,
+      };
+      VkImage m_ok = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &ok_list,
+         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .extent = { 256U, 256U, 1U },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = ds_usage,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      }, NULL, &m_ok) == VK_SUCCESS);
+      VkMemoryRequirements mmr = { 0 };
+      p_vkGetImageMemoryRequirements(device, m_ok, &mmr);
+      VkDeviceMemory mmem = VK_NULL_HANDLE;
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = mmr.size,
+         .memoryTypeIndex = mt256,
+      }, NULL, &mmem) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, m_ok, mmem, 0U) == VK_SUCCESS);
+      assert(pvr_image_from_handle(m_ok)->fbcdc.bound &&
+             pvr_image_from_handle(m_ok)->fbcdc.split_ds);
+      p_vkDestroyImage(device, m_ok, NULL);
+      p_vkFreeMemory(device, mmem, NULL);
+
+      VkImage m_nolist = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .extent = { 256U, 256U, 1U },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = ds_usage,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      }, NULL, &m_nolist) == VK_SUCCESS);
+      assert(!pvr_image_from_handle(m_nolist)->fbcdc.bound);
+      p_vkDestroyImage(device, m_nolist, NULL);
+
+      const VkFormat bad_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
+      const VkImageFormatListCreateInfo bad_list = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+         .viewFormatCount = 1U,
+         .pViewFormats = &bad_fmt,
+      };
+      VkImage m_bad = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = &bad_list,
+         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .extent = { 256U, 256U, 1U },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = ds_usage,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      }, NULL, &m_bad) == VK_SUCCESS);
+      assert(!pvr_image_from_handle(m_bad)->fbcdc.bound);
+      p_vkDestroyImage(device, m_bad, NULL);
+   }
+
    p_vkDestroyBuffer(device, buf, NULL);
    p_vkFreeMemory(device, bmem, NULL);
    p_vkDestroyImage(device, dst256, NULL);
@@ -44232,8 +44313,226 @@ check_frag_wait_geom_overlap(const char *bvnc)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static int
+run_format_channel_mask_hsr_child(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) == VK_SUCCESS);
+   float prio = 1.0f;
+   VkPhysicalDeviceDynamicRenderingFeatures dr = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &dr,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &prio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+
+   static const uint32_t vs_spv[] = {
+      0x07230203U, 0x00010300U, 0x0008000bU, 0x0000000dU, 0x00000000U, 0x00020011U,
+      0x00000001U, 0x0006000bU, 0x00000001U, 0x4c534c47U, 0x6474732eU, 0x3035342eU,
+      0x00000000U, 0x0003000eU, 0x00000000U, 0x00000001U, 0x0006000fU, 0x00000000U,
+      0x00000004U, 0x6e69616dU, 0x00000000U, 0x00000009U, 0x00040047U, 0x00000009U,
+      0x0000000bU, 0x00000000U, 0x00020013U, 0x00000002U, 0x00030021U, 0x00000003U,
+      0x00000002U, 0x00030016U, 0x00000006U, 0x00000020U, 0x00040017U, 0x00000007U,
+      0x00000006U, 0x00000004U, 0x00040020U, 0x00000008U, 0x00000003U, 0x00000007U,
+      0x0004003bU, 0x00000008U, 0x00000009U, 0x00000003U, 0x0004002bU, 0x00000006U,
+      0x0000000aU, 0x00000000U, 0x0004002bU, 0x00000006U, 0x0000000bU, 0x3f800000U,
+      0x0007002cU, 0x00000007U, 0x0000000cU, 0x0000000aU, 0x0000000aU, 0x0000000aU,
+      0x0000000bU, 0x00050036U, 0x00000002U, 0x00000004U, 0x00000000U, 0x00000003U,
+      0x000200f8U, 0x00000005U, 0x0003003eU, 0x00000009U, 0x0000000cU, 0x000100fdU,
+      0x00010038U,
+   };
+   static const uint32_t fs_spv[] = {
+      0x07230203U, 0x00010300U, 0x0008000bU, 0x0000000cU, 0x00000000U, 0x00020011U,
+      0x00000001U, 0x0006000bU, 0x00000001U, 0x4c534c47U, 0x6474732eU, 0x3035342eU,
+      0x00000000U, 0x0003000eU, 0x00000000U, 0x00000001U, 0x0006000fU, 0x00000004U,
+      0x00000004U, 0x6e69616dU, 0x00000000U, 0x00000009U, 0x00030010U, 0x00000004U,
+      0x00000007U, 0x00040047U, 0x00000009U, 0x0000001eU, 0x00000000U, 0x00020013U,
+      0x00000002U, 0x00030021U, 0x00000003U, 0x00000002U, 0x00030016U, 0x00000006U,
+      0x00000020U, 0x00040017U, 0x00000007U, 0x00000006U, 0x00000004U, 0x00040020U,
+      0x00000008U, 0x00000003U, 0x00000007U, 0x0004003bU, 0x00000008U, 0x00000009U,
+      0x00000003U, 0x0004002bU, 0x00000006U, 0x0000000aU, 0x3f800000U, 0x0007002cU,
+      0x00000007U, 0x0000000bU, 0x0000000aU, 0x0000000aU, 0x0000000aU, 0x0000000aU,
+      0x00050036U, 0x00000002U, 0x00000004U, 0x00000000U, 0x00000003U, 0x000200f8U,
+      0x00000005U, 0x0003003eU, 0x00000009U, 0x0000000bU, 0x000100fdU, 0x00010038U,
+   };
+   VkShaderModule vs_mod = VK_NULL_HANDLE, fs_mod = VK_NULL_HANDLE;
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(vs_spv), .pCode = vs_spv,
+   }, NULL, &vs_mod) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(fs_spv), .pCode = fs_spv,
+   }, NULL, &fs_mod) == VK_SUCCESS);
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+   }, NULL, &layout) == VK_SUCCESS);
+
+   static const struct {
+      const char *name;
+      VkFormat fmt;
+      VkPipelineColorBlendAttachmentState att;
+      bool expect_translucent;
+   } cases[] = {
+      { "B10G11R11 mask=0x7", VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+        { .colorWriteMask = 0x7U }, false },
+      { "B10G11R11 mask=0x3", VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+        { .colorWriteMask = 0x3U }, true },
+      { "B10G11R11 opaque RGB + blend A", VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+        { .blendEnable = VK_TRUE,
+          .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+          .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+          .colorBlendOp = VK_BLEND_OP_ADD,
+          .srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+          .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+          .alphaBlendOp = VK_BLEND_OP_ADD,
+          .colorWriteMask = 0x7U }, false },
+      { "R8 mask=0x1", VK_FORMAT_R8_UNORM,
+        { .colorWriteMask = 0x1U }, false },
+      { "R8 mask=0x0", VK_FORMAT_R8_UNORM,
+        { .colorWriteMask = 0x0U }, true },
+      { "R8 mask=0x8", VK_FORMAT_R8_UNORM,
+        { .colorWriteMask = VK_COLOR_COMPONENT_A_BIT }, true },
+      { "R16G16 mask=0x3", VK_FORMAT_R16G16_SFLOAT,
+        { .colorWriteMask = 0x3U }, false },
+      { "R16G16 mask=0x1", VK_FORMAT_R16G16_SFLOAT,
+        { .colorWriteMask = 0x1U }, true },
+      { "RGBA8 mask=0x7", VK_FORMAT_R8G8B8A8_UNORM,
+        { .colorWriteMask = 0x7U }, true },
+   };
+
+   VkPipelineShaderStageCreateInfo stages[2] = {
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_mod, .pName = "main" },
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+   };
+   VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      VkPipelineRenderingCreateInfo prci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+         .colorAttachmentCount = 1U,
+         .pColorAttachmentFormats = &cases[i].fmt,
+      };
+      VkPipeline pipe = VK_NULL_HANDLE;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &prci,
+         .stageCount = 2U,
+         .pStages = stages,
+         .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         },
+         .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         },
+         .pViewportState = &(VkPipelineViewportStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1U, .scissorCount = 1U,
+         },
+         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL,
+            .lineWidth = 1.0f,
+         },
+         .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+         },
+         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1U,
+            .pAttachments = &cases[i].att,
+         },
+         .pDynamicState = &(VkPipelineDynamicStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = 2U, .pDynamicStates = dyn,
+         },
+         .layout = layout,
+      }, NULL, &pipe) == VK_SUCCESS);
+      const struct pvr_volcanic_pipeline *p = pvr_volcanic_pipeline_from_handle(pipe);
+      if (p->graphics.is_translucent != cases[i].expect_translucent) {
+         fprintf(stderr, "FAIL format_channel_mask_hsr %s got=%d exp=%d\n",
+                 cases[i].name, p->graphics.is_translucent,
+                 cases[i].expect_translucent);
+         return 1;
+      }
+      p_vkDestroyPipeline(device, pipe, NULL);
+   }
+
+   p_vkDestroyPipelineLayout(device, layout, NULL);
+   p_vkDestroyShaderModule(device, fs_mod, NULL);
+   p_vkDestroyShaderModule(device, vs_mod, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   printf("PASS: format channel mask HSR (B10G11R11/R8/R16G16/RGBA8)\n");
+   return 0;
+}
+
+static void
+check_format_channel_mask_hsr(void)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", "70.3.2448.1042", 1) == 0);
+      assert(setenv("PVR_TEST_FMT_MASK_HSR_CHILD", "1", 1) == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
+   if (getenv("PVR_TEST_FMT_MASK_HSR_CHILD"))
+      return run_format_channel_mask_hsr_child();
    if (getenv("PVR_TEST_FRAG_WAIT_GEOM_OVERLAP_CHILD"))
       return run_frag_wait_geom_overlap_child();
    if (getenv("PVR_TEST_DYN_DEPTH_CLAMP_HSR_CHILD"))
@@ -44384,5 +44683,6 @@ int main(void)
    check_subgroup_scratch("71.2.2448.1212");
    check_frag_wait_geom_overlap("70.3.2448.1042");
    check_frag_wait_geom_overlap("71.2.2448.1212");
+   check_format_channel_mask_hsr();
    return 0;
 }

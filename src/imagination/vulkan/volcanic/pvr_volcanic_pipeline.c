@@ -4142,6 +4142,26 @@ static bool pvr_volcanic_is_single_dword_unorm_rt(VkFormat format)
           format == VK_FORMAT_B8G8R8A8_UNORM;
 }
 
+static uint32_t pvr_volcanic_format_color_write_mask(VkFormat vk_fmt)
+{
+   if (vk_fmt == VK_FORMAT_UNDEFINED)
+      return 0xfU;
+
+   const enum pipe_format pfmt = vk_format_to_pipe_format(vk_fmt);
+   const struct util_format_description *desc = util_format_description(pfmt);
+   if (!desc || desc->nr_channels == 0U || desc->nr_channels > 4U)
+      return 0xfU;
+
+   uint32_t mask = 0U;
+   for (unsigned c = 0U; c < 4U; c++) {
+      if (desc->swizzle[c] <= PIPE_SWIZZLE_W)
+         mask |= 1U << c;
+   }
+   if (mask != BITFIELD_MASK(desc->nr_channels))
+      return 0xfU;
+   return mask;
+}
+
 static bool pvr_volcanic_blend_channel_is_opaque(VkBlendOp op,
                                                  VkBlendFactor src,
                                                  VkBlendFactor dst,
@@ -4293,21 +4313,30 @@ static void pvr_volcanic_init_fragment_data(
               u++) {
             if (pipeline->graphics.color_formats[u] == VK_FORMAT_UNDEFINED)
                continue;
+            const uint32_t fmt_mask =
+               pvr_volcanic_format_color_write_mask(
+                  pipeline->graphics.color_formats[u]);
             const VkPipelineColorBlendAttachmentState *att =
                &info->pColorBlendState->pAttachments[u];
-            if (att->colorWriteMask != 0xfU) {
+            if ((att->colorWriteMask & fmt_mask) != fmt_mask) {
                translucent = true;
                continue;
             }
+            const bool has_rgb = (fmt_mask & (VK_COLOR_COMPONENT_R_BIT |
+                                              VK_COLOR_COMPONENT_G_BIT |
+                                              VK_COLOR_COMPONENT_B_BIT)) != 0U;
+            const bool has_a = (fmt_mask & VK_COLOR_COMPONENT_A_BIT) != 0U;
             if (att->blendEnable == VK_TRUE &&
-                (!pvr_volcanic_blend_channel_is_opaque(att->colorBlendOp,
-                                                       att->srcColorBlendFactor,
-                                                       att->dstColorBlendFactor,
-                                                       true) ||
-                 !pvr_volcanic_blend_channel_is_opaque(att->alphaBlendOp,
-                                                       att->srcAlphaBlendFactor,
-                                                       att->dstAlphaBlendFactor,
-                                                       false))) {
+                ((has_rgb &&
+                  !pvr_volcanic_blend_channel_is_opaque(att->colorBlendOp,
+                                                        att->srcColorBlendFactor,
+                                                        att->dstColorBlendFactor,
+                                                        true)) ||
+                 (has_a &&
+                  !pvr_volcanic_blend_channel_is_opaque(att->alphaBlendOp,
+                                                        att->srcAlphaBlendFactor,
+                                                        att->dstAlphaBlendFactor,
+                                                        false)))) {
                translucent = true;
             }
          }
@@ -4317,9 +4346,15 @@ static void pvr_volcanic_init_fragment_data(
               u < info->pColorBlendState->attachmentCount &&
               u < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS;
               u++) {
+            const uint32_t fmt_mask =
+               u < rt_count
+                  ? pvr_volcanic_format_color_write_mask(
+                       pipeline->graphics.color_formats[u])
+                  : 0xfU;
             const VkPipelineColorBlendAttachmentState *att =
                &info->pColorBlendState->pAttachments[u];
-            if (att->blendEnable == VK_TRUE || att->colorWriteMask != 0xfU)
+            if (att->blendEnable == VK_TRUE ||
+                (att->colorWriteMask & fmt_mask) != fmt_mask)
                translucent = true;
          }
       }
@@ -4344,22 +4379,33 @@ static void pvr_volcanic_init_fragment_data(
       if (info && info->pColorBlendState &&
           a < info->pColorBlendState->attachmentCount &&
           info->pColorBlendState->pAttachments) {
+         const uint32_t fmt_mask = pvr_volcanic_format_color_write_mask(vk_fmt);
+         const bool has_rgb = (fmt_mask & (VK_COLOR_COMPONENT_R_BIT |
+                                           VK_COLOR_COMPONENT_G_BIT |
+                                           VK_COLOR_COMPONENT_B_BIT)) != 0U;
+         const bool has_a = (fmt_mask & VK_COLOR_COMPONENT_A_BIT) != 0U;
          const VkPipelineColorBlendAttachmentState *att =
             &info->pColorBlendState->pAttachments[a];
-         data->fs.blend_opts.rt[loc_idx].colormask = att->colorWriteMask;
+         const uint32_t eff_mask = att->colorWriteMask & fmt_mask;
+         data->fs.blend_opts.rt[loc_idx].colormask =
+            (eff_mask == fmt_mask) ? 0xfU : eff_mask;
          if (!data->fs.blend_opts.logicop_enable && att->blendEnable == VK_TRUE) {
-            data->fs.blend_opts.rt[loc_idx].rgb.func =
-               vk_blend_op_to_pipe(att->colorBlendOp);
-            data->fs.blend_opts.rt[loc_idx].rgb.src_factor =
-               vk_blend_factor_to_pipe(att->srcColorBlendFactor);
-            data->fs.blend_opts.rt[loc_idx].rgb.dst_factor =
-               vk_blend_factor_to_pipe(att->dstColorBlendFactor);
-            data->fs.blend_opts.rt[loc_idx].alpha.func =
-               vk_blend_op_to_pipe(att->alphaBlendOp);
-            data->fs.blend_opts.rt[loc_idx].alpha.src_factor =
-               vk_blend_factor_to_pipe(att->srcAlphaBlendFactor);
-            data->fs.blend_opts.rt[loc_idx].alpha.dst_factor =
-               vk_blend_factor_to_pipe(att->dstAlphaBlendFactor);
+            if (has_rgb) {
+               data->fs.blend_opts.rt[loc_idx].rgb.func =
+                  vk_blend_op_to_pipe(att->colorBlendOp);
+               data->fs.blend_opts.rt[loc_idx].rgb.src_factor =
+                  vk_blend_factor_to_pipe(att->srcColorBlendFactor);
+               data->fs.blend_opts.rt[loc_idx].rgb.dst_factor =
+                  vk_blend_factor_to_pipe(att->dstColorBlendFactor);
+            }
+            if (has_a) {
+               data->fs.blend_opts.rt[loc_idx].alpha.func =
+                  vk_blend_op_to_pipe(att->alphaBlendOp);
+               data->fs.blend_opts.rt[loc_idx].alpha.src_factor =
+                  vk_blend_factor_to_pipe(att->srcAlphaBlendFactor);
+               data->fs.blend_opts.rt[loc_idx].alpha.dst_factor =
+                  vk_blend_factor_to_pipe(att->dstAlphaBlendFactor);
+            }
          }
       }
    }

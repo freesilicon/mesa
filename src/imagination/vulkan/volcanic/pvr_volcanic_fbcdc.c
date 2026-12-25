@@ -226,6 +226,26 @@ pvr_volcanic_fbcdc_mutable_formats_compatible(const VkImageCreateInfo *pCreateIn
    return true;
 }
 
+static bool
+pvr_volcanic_fbcdc_split_ds_mutable_compatible(const VkImageCreateInfo *pCreateInfo)
+{
+   if (!pCreateInfo)
+      return false;
+
+   const VkImageFormatListCreateInfo *format_list =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   if (!format_list || format_list->viewFormatCount == 0U ||
+       !format_list->pViewFormats)
+      return false;
+
+   for (uint32_t i = 0U; i < format_list->viewFormatCount; i++) {
+      if (format_list->pViewFormats[i] != VK_FORMAT_D32_SFLOAT_S8_UINT)
+         return false;
+   }
+
+   return true;
+}
+
 /* Copies between an image and its shadow are recorded where a descriptor set
  * uses the image, and command buffers leave the compressed image up to date.
  * Storage descriptors that change after recording could refer to any image. That
@@ -339,10 +359,11 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       FBCDC_REJ(PVR_DA_FBCDC_REJ_OTHER);
 
    if ((image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
-       (split_ds ||
-        !pvr_volcanic_fbcdc_mutable_formats_compatible(pCreateInfo,
-                                                       pixfmt,
-                                                       swizzle)))
+       (split_ds
+           ? !pvr_volcanic_fbcdc_split_ds_mutable_compatible(pCreateInfo)
+           : !pvr_volcanic_fbcdc_mutable_formats_compatible(pCreateInfo,
+                                                            pixfmt,
+                                                            swizzle)))
       FBCDC_REJ(PVR_DA_FBCDC_REJ_MUTABLE);
 
    /* Twiddled DIRECT_8X8 drops a trailing partial tile when the compressor is
