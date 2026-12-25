@@ -3563,6 +3563,32 @@ static bool vemit_cond(struct vemit_ctx *vc, struct pco_volcanic_cond c)
    return vemit_append_words(vc, w, len);
 }
 
+static enum pco_volcanic_cc vmap_exec_cnd(enum pco_exec_cnd cnd);
+
+static bool vcond_absorbs_wait(const pco_instr *instr)
+{
+   return instr &&
+          (instr->op == PCO_OP_CNDEF || instr->op == PCO_OP_CNDEND) &&
+          (!pco_instr_has_exec_cnd(instr) ||
+           vmap_exec_cnd(pco_instr_get_exec_cnd(instr)) ==
+              PCO_VOLCANIC_CC_ALWAYS);
+}
+
+/* Fold a pending slot/EMC wait onto the join packet. ISA_COND can wait one
+ * fence; a combined W0+W1 wait drains W0 first and leaves W1 for the join.
+ */
+static bool vcond_fold_slot_wait(struct vemit_ctx *vc)
+{
+   uint8_t merged = vc->active_wf | vemit_slot_ctrl_fence_mask(vc);
+   if (merged == 3U) {
+      if (!vemit_wf_nop(vc, 1U))
+         return false;
+      merged = 2U;
+   }
+   vc->active_wf = merged;
+   return true;
+}
+
 static bool vemit_bit_mov(struct vemit_ctx *vc,
                           enum pco_volcanic_cc cc,
                           struct pco_volcanic_reg dst,
@@ -3950,6 +3976,75 @@ static bool vemit_can_batch_load(const struct vemit_ctx *vc,
       d->burst_bytes.index % 4U == 0;
 }
 
+static void vemit_bump_dword_offsets(struct vemit_ctx *vc, unsigned after)
+{
+   util_dynarray_foreach (&vc->block_offsets, struct vnode_offset, e) {
+      if (e->dword_offset > after)
+         e->dword_offset++;
+   }
+   util_dynarray_foreach (&vc->instr_offsets, struct vnode_offset, e) {
+      if (e->dword_offset > after)
+         e->dword_offset++;
+   }
+   util_dynarray_foreach (&vc->br_patches, struct vbr_patch, p) {
+      if (p->br_dword > after)
+         p->br_dword++;
+   }
+   if (vc->wf_tail.fence) {
+      if (vc->wf_tail.offset > after)
+         vc->wf_tail.offset++;
+      if (vc->wf_tail.end > after)
+         vc->wf_tail.end++;
+   }
+   if (vc->wf_chain_start != UINT32_MAX && vc->wf_chain_start > after)
+      vc->wf_chain_start++;
+   if (vc->has_last_psb_wr && vc->last_psb_wr_dword > after)
+      vc->last_psb_wr_dword++;
+}
+
+static bool vemit_insert_dword_after(struct vemit_ctx *vc, unsigned pos,
+                                     uint32_t word)
+{
+   unsigned n = vemit_cur_dword(vc);
+   if (pos >= n || !util_dynarray_grow(&vc->dwords, uint32_t, 1))
+      return false;
+
+   uint32_t *words = vc->dwords.data;
+   memmove(&words[pos + 2U], &words[pos + 1U],
+           (n - pos - 1U) * sizeof(*words));
+   words[pos + 1U] = word;
+   vemit_bump_dword_offsets(vc, pos);
+   return true;
+}
+
+/* 1-dw FOP can signal W0, but the W1 SF bit lives on word 1. Expand those
+ * packets before an in-place W0->W1 rewrite.
+ */
+static bool vemit_expand_1dw_fop_chain(struct vemit_ctx *vc)
+{
+   uint32_t def[4];
+   pco_volcanic_family_defaults(PCO_VOLCANIC_FAM_FOP, def);
+
+   for (unsigned pos = vc->wf_chain_start; pos < vemit_cur_dword(vc);) {
+      uint32_t *words = vc->dwords.data;
+      unsigned end = vemit_cur_dword(vc);
+      unsigned len = pco_volcanic_packet_len(&words[pos], end - pos);
+      if (!len)
+         return false;
+      if (pco_volcanic_classify_w0(words[pos]) == PCO_VOLCANIC_FAM_FOP &&
+          len == 1U) {
+         words[pos] &= PCO_VOLCANIC_PAYLOAD_MASK;
+         if (!vemit_insert_dword_after(vc, pos,
+                                       def[1] | PCO_VOLCANIC_EOI_BIT))
+            return false;
+         pos += 2U;
+      } else {
+         pos += len;
+      }
+   }
+   return true;
+}
+
 /* A tail1 dependency chain can exchange W0 and W1 from its first
  * producer with fw=0. Require the whole chain to be in this block and
  * to contain only packets whose fence fields can be changed in place.
@@ -4005,6 +4100,30 @@ static bool vemit_rename_wf_chain(struct vemit_ctx *vc, bool rewrite)
          sf_count = 3;
          w0 = 4;
          w1 = 5;
+         /* Graphics MOV/PCK signals D0, but still waits a W fence. Treat a
+          * desched MOV as wait-only so a later D0 op can rename the W chain.
+          */
+         if (len > MAX2(fw[0].word, fw[1].word)) {
+            unsigned mov_sf = vbits_get(packet, sf, sf_count);
+            if (mov_sf < 4U) {
+               if (vc->shader->stage != MESA_SHADER_COMPUTE &&
+                   len > mov_fset_bits[0].word &&
+                   (vbits_get(packet, mov_fset_bits, 3) & 1U))
+                  return false;
+               unsigned wait = vbits_get(packet, fw, 2);
+               if (wait && wait != live)
+                  return false;
+               /* After W0<->W1 swap, a desched MOV must not wait its own D fence. */
+               if (wait && mov_sf >= 1U && mov_sf <= 2U &&
+                   (((wait ^ 3U) >> (mov_sf - 1U)) & 1U))
+                  return false;
+               if (rewrite && wait)
+                  vbits_put(packet, fw, 2, wait ^ 3U);
+               live &= ~wait;
+               pos += len;
+               continue;
+            }
+         }
          break;
       case PCO_VOLCANIC_FAM_ITR: {
          struct pco_volcanic_itr it;
@@ -4019,9 +4138,18 @@ static bool vemit_rename_wf_chain(struct vemit_ctx *vc, bool rewrite)
       case PCO_VOLCANIC_FAM_CTRL: {
          struct pco_volcanic_ctrl c;
          if (!pco_volcanic_decode_ctrl(packet, len, &c, NULL) ||
-             c.fence_wait != 0U || c.fence_set != 0U ||
+             c.fence_set != 0U ||
              (c.op != PCO_VOLCANIC_CTRL_OLCHK && c.op != PCO_VOLCANIC_CTRL_LIMM))
             return false;
+         /* LIMM/OLCHK may wait the live W fence. Swap that wait in place so a
+          * later D0 op can rename the chain.
+          */
+         if (c.fence_wait && c.fence_wait != live)
+            return false;
+         if (rewrite && c.fence_wait)
+            packet[0] = (packet[0] & ~(3U << 10)) |
+                        ((uint32_t)(c.fence_wait ^ 3U) << 10);
+         live &= ~c.fence_wait;
          pos += len;
          continue;
       }
@@ -4041,14 +4169,22 @@ static bool vemit_rename_wf_chain(struct vemit_ctx *vc, bool rewrite)
       }
 
       const bool cond_1dw = family == PCO_VOLCANIC_FAM_COND && len == 1U;
-      if (!cond_1dw &&
+      const bool fop_1dw = family == PCO_VOLCANIC_FAM_FOP && len == 1U;
+      if (!cond_1dw && !fop_1dw &&
           (len <= MAX4(sf[0].word, sf[1].word, fw[0].word, fw[1].word) ||
            (sf_count == 3 && len <= sf[2].word)))
          return false;
 
+      uint32_t unpacked[4];
+      const uint32_t *bits = packet;
+      if (fop_1dw) {
+         if (!pco_volcanic_unpack_words(packet, len, NULL, unpacked, NULL))
+            return false;
+         bits = unpacked;
+      }
       unsigned signal = cond_1dw ? (4U | vbit_get(packet, 0, 8))
-                                 : vbits_get(packet, sf, sf_count);
-      unsigned wait = vbits_get(packet, fw, 2);
+                                 : vbits_get(bits, sf, sf_count);
+      unsigned wait = fop_1dw ? 0U : vbits_get(packet, fw, 2);
       if (signal != w0 && signal != w1 && (signal || store))
          return false;
       unsigned next = signal == w0 ? 1 : signal == w1 ? 2 : 0;
@@ -4073,19 +4209,56 @@ static bool vemit_rename_wf_chain(struct vemit_ctx *vc, bool rewrite)
    return live == 1;
 }
 
+static void vemit_recover_wf_chain_start(struct vemit_ctx *vc)
+{
+   if (vc->active_wf != 1U || !vc->block_offsets.size)
+      return;
+   if (vc->wf_chain_start != UINT32_MAX &&
+       vemit_rename_wf_chain(vc, false))
+      return;
+
+   const struct vnode_offset *boff =
+      util_dynarray_top_ptr(&vc->block_offsets, struct vnode_offset);
+   unsigned end = vemit_cur_dword(vc);
+   unsigned found = UINT32_MAX;
+   unsigned scan = boff->dword_offset;
+   if (vc->wf_chain_start != UINT32_MAX && vc->wf_chain_start > scan)
+      scan = vc->wf_chain_start;
+   uint32_t *words = vc->dwords.data;
+   for (unsigned pos = scan; pos < end;) {
+      unsigned len = pco_volcanic_packet_len(&words[pos], end - pos);
+      if (!len)
+         break;
+      uint32_t saved = vc->wf_chain_start;
+      vc->wf_chain_start = pos;
+      if (vemit_rename_wf_chain(vc, false))
+         found = pos;
+      vc->wf_chain_start = saved;
+      pos += len;
+   }
+   if (found != UINT32_MAX)
+      vc->wf_chain_start = found;
+}
+
 static bool vemit_try_rename_w0_to_w1(struct vemit_ctx *vc)
 {
+   const uint32_t orig_chain_start = vc->wf_chain_start;
+   if (vc->wf_tail_enabled && vc->active_wf == 1U)
+      vemit_recover_wf_chain_start(vc);
+   const bool recovered = vc->wf_chain_start != orig_chain_start;
    if (!vc->wf_tail_enabled || vc->active_wf != 1U || vc->wf_stores ||
        vc->ld_batch_count || vc->wf0_from_mov_d0 ||
        !vemit_rename_wf_chain(vc, false))
       return false;
-   vemit_rename_wf_chain(vc, true);
+   if (!vemit_expand_1dw_fop_chain(vc) || !vemit_rename_wf_chain(vc, true))
+      return false;
    vc->wf[1] = vc->wf[0];
    memset(&vc->wf[0], 0, sizeof(vc->wf[0]));
    vc->active_wf = 2U;
    for (unsigned i = 0; i < ARRAY_SIZE(vc->slot_ctrl_fence); ++i) {
       if (vc->slot_ctrl_fence[i] & 1U)
-         vc->slot_ctrl_fence[i] = (vc->slot_ctrl_fence[i] & ~1U) | 2U;
+         vc->slot_ctrl_fence[i] = recovered ? (vc->slot_ctrl_fence[i] | 2U)
+                                            : ((vc->slot_ctrl_fence[i] & ~1U) | 2U);
    }
    vc->wf_tail.fence = 0;
    return true;
@@ -6867,10 +7040,17 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
          return false;
    }
 
-   /* The branch lands behind this wait, with nothing outstanding. */
-   const uint8_t wait = vc->active_wf | vemit_slot_ctrl_fence_mask(vc);
-   if (wait && !vemit_wf_nop(vc, wait))
-      return false;
+   /* The taken branch already waited the CNDST fence. Fallthrough CNDEND can
+    * absorb a leftover slot/EMC wait instead of a CTRL.NOP drain.
+    */
+   if (vc->optimize_waits && !vc->wf0_from_mov_d0) {
+      if (!vcond_fold_slot_wait(vc))
+         return false;
+   } else {
+      const uint8_t wait = vc->active_wf | vemit_slot_ctrl_fence_mask(vc);
+      if (wait && !vemit_wf_nop(vc, wait))
+         return false;
+   }
    uint32_t w[4];
    br.imm = vemit_cur_dword(vc) - br_dword;
    if (pco_volcanic_encode_ctrl(&br, w) != 2U)
@@ -11688,12 +11868,20 @@ imadd64_unfolded:
          default:               return false;
          }
       }
-      /* Tail1 can consume the predecessor fence on the join packet.
-       * Leave pending store drains and the legacy sequences explicit.
+      /* Tail1 can consume the predecessor fence on the join packet,
+       * including a DMA.ST wait-fence. Keep the D0 pack handoff and the
+       * legacy sequences explicit.
        */
       if ((cop == PCO_VOLCANIC_COND_CNDEND || cop == PCO_VOLCANIC_COND_CNDEF) &&
-          vc->active_wf &&
-          (!vc->optimize_waits || vc->wf_stores || vc->wf0_from_mov_d0)) {
+          cc == PCO_VOLCANIC_CC_ALWAYS && vc->optimize_waits &&
+          !vc->wf0_from_mov_d0) {
+         if (!vcond_fold_slot_wait(vc))
+            return false;
+      } else if ((cop == PCO_VOLCANIC_COND_CNDEND ||
+                  cop == PCO_VOLCANIC_COND_CNDEF) &&
+                 vc->active_wf &&
+                 (cc != PCO_VOLCANIC_CC_ALWAYS || !vc->optimize_waits ||
+                  vc->wf0_from_mov_d0)) {
          if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
                 .op = PCO_VOLCANIC_CTRL_NOP,
              }))
@@ -12608,8 +12796,15 @@ static bool vblock_is_branch_target(const struct util_dynarray *targets,
 static void vadd_branch_target(struct util_dynarray *targets,
                                const pco_block *block)
 {
-   if (block && !vblock_is_branch_target(targets, block))
+   if (!block)
+      return;
+   if (!vblock_is_branch_target(targets, block))
       util_dynarray_append(targets, block);
+   if (list_is_empty(&block->instrs)) {
+      const pco_block *next = pco_next_block_nonempty((pco_block *)block);
+      if (next && !vblock_is_branch_target(targets, next))
+         util_dynarray_append(targets, next);
+   }
 }
 
 static void vcollect_branch_targets(const pco_shader *shader,
@@ -12870,7 +13065,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
           * CNDEF/CNDEND join packet consumes the single-bit fence directly.
           * Single-predecessor fallthrough blocks inherit active wait-fences.
           */
-         pco_block *following = pco_next_block(block);
+         pco_block *following = pco_next_block_nonempty(block);
          uint8_t bwait = vc.active_wf;
          if (following)
             bwait |= vemit_slot_ctrl_fence_mask(&vc);
@@ -12879,17 +13074,19 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
             if (vc.wf_batch_limit) {
                if (following && !vblock_is_branch_target(&br_targets, following)) {
                   skip_drain = true;
-               } else if (following && vc.optimize_waits && !vc.wf_stores &&
-                          !vc.wf0_from_mov_d0 && bwait == vc.active_wf &&
-                          (bwait == 1U || bwait == 2U)) {
-                  pco_instr *next = pco_first_instr(following);
-                  if (next &&
-                      (next->op == PCO_OP_CNDEF || next->op == PCO_OP_CNDEND) &&
-                      (!pco_instr_has_exec_cnd(next) ||
-                       vmap_exec_cnd(pco_instr_get_exec_cnd(next)) ==
-                          PCO_VOLCANIC_CC_ALWAYS)) {
-                     skip_drain = true;
+               } else if (following && vc.optimize_waits &&
+                          !vc.wf0_from_mov_d0 &&
+                          vcond_absorbs_wait(pco_first_instr(following))) {
+                  /* CNDEF/CNDEND wait the incoming fence, including a
+                   * DMA.ST wait and a leftover slot/EMC fence after DMA.LD.
+                   * A combined W0+W1 wait drains W0 here and leaves W1.
+                   */
+                  if (bwait == 3U && !vemit_wf_nop(&vc, 1U)) {
+                     ok = false;
+                     break;
                   }
+                  vc.active_wf = (bwait == 3U) ? 2U : bwait;
+                  skip_drain = true;
                }
             } else if (vemit_chain_block_wait(&vc, block)) {
                skip_drain = true;
