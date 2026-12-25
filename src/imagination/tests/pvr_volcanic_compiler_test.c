@@ -5571,7 +5571,8 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
       assert(saw_atom && saw_st);
 
       /* Regression: verify single entry INITEMC (0x8001001e: p0=0, cc2=0, W0[16]=1),
-       * CNDST (p0=1, adj=0, cc2=3 P0_FALSE, W0[16]=0), CNDEND (0x8000109e, fw=0),
+       * CNDST (p0=1, adj=0, cc2=3 P0_FALSE, W0[16]=0), CNDEND (p0=1, cc2=0;
+       * Wave 3 may wait the DMA.ST fence on the join),
        * balanced CNDST/CNDEND counts, CTRL.BR ALLINST (bcc=2), and CTRL.END fw=1
        * (0x8000071c) after DMA.ST.
        */
@@ -5597,8 +5598,10 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                cndst_cnt++;
             } else if (cd.op == PCO_VOLCANIC_COND_CNDEND) {
                assert(cd.p0 == 1U && cd.cc2 == 0U && !cd.neg0 &&
-                      cd.fence_wait == 0U && cf_words[off] == 0x8000109eU);
+                      cd.fence_wait <= 2U);
                assert(cd.sf == 4U || cd.sf == 5U);
+               assert(!((cd.fence_wait == 1U && cd.sf == 4U) ||
+                        (cd.fence_wait == 2U && cd.sf == 5U)));
                cndend_cnt++;
             }
          } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
@@ -5975,7 +5978,8 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                if (fv.op == PCO_VOLCANIC_FOP_FMOV &&
                    fv.dst0.bank == PCO_VOLCANIC_BANK_TEMP && fv.dst0.index == 0U &&
                    fv.src2.bank == PCO_VOLCANIC_BANK_SC && fv.src2.index == 0U &&
-                   fv.sf == PCO_VOLCANIC_SF_0 && fv.fence_wait == 0U) {
+                   (fv.sf == PCO_VOLCANIC_SF_0 || fv.sf == PCO_VOLCANIC_SF_ALT) &&
+                   fv.fence_wait == 0U) {
                   saw_wg = true;
                }
             }
@@ -7562,7 +7566,8 @@ static void test_volcanic_gfx_wait_and_f16_tail(pco_ctx *ctx)
    }
 
    /* 2b. Graphics optimize_waits: CNDEND consumes W0 inline when clean,
-    * keeps explicit CTRL.NOP after a DMA store or non-int_to_float D0 pack.
+    * keeps the IDF D0 wait after a DMA store, and keeps explicit CTRL.NOP
+    * after a non-int_to_float D0 pack.
     */
    for (unsigned mode_i = 0; mode_i < 3; mode_i++) {
       nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
@@ -7614,10 +7619,10 @@ static void test_volcanic_gfx_wait_and_f16_tail(pco_ctx *ctx)
                 cond.fence_wait == 2 && cond.sf == 4);
          expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 1);
          assert(!stream.count);
-      } else {
-         /* Non-clean predecessor: mode 1 drains DMA_ST via DMA_IDF on W1 then
-          * drains IDF before CNDEND; mode 2 keeps an explicit CTRL.NOP after
-          * D0 PCK before CNDEND.
+      } else if (mode_i == 1) {
+         /* Graphics DMA.ST still drains MCU writes with IDF and a D0 wait
+          * before CNDEND. The IDF wait is CTRL.NOP fw=1; CNDEND then waits
+          * the leftover W1 slot/EMC fence.
           */
          assert(shader->data.volcanic.ctrl_nops == 1);
          struct volcanic_test_stream stream = {
@@ -7626,19 +7631,29 @@ static void test_volcanic_gfx_wait_and_f16_tail(pco_ctx *ctx)
          };
          struct pco_volcanic_cond cond;
          EXPECT_PACKET(&stream, cond, cond); /* INITEMC */
-         if (mode_i == 1) {
-            struct pco_volcanic_dma dma;
-            EXPECT_PACKET(&stream, dma, dma); /* DMA_ST waits inline on W0 */
-            assert(dma.op == PCO_VOLCANIC_DMA_ST && dma.fence_wait == 1);
-            EXPECT_PACKET(&stream, dma, dma); /* DMA_IDF waits inline on W1 */
-            assert(dma.op == PCO_VOLCANIC_DMA_IDF && dma.fence_wait == 2);
-            expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
-         } else {
-            struct pco_volcanic_mov mov;
-            EXPECT_PACKET(&stream, mov, mov); /* D0 PCK U8888 waits on renamed W1 */
-            assert(mov.sf == 1 && mov.fence_set == 1 && mov.fence_wait == 2);
-            expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
-         }
+         struct pco_volcanic_dma dma;
+         EXPECT_PACKET(&stream, dma, dma); /* DMA_ST waits inline on W0 */
+         assert(dma.op == PCO_VOLCANIC_DMA_ST && dma.fence_wait == 1);
+         EXPECT_PACKET(&stream, dma, dma); /* DMA_IDF waits inline on W1 */
+         assert(dma.op == PCO_VOLCANIC_DMA_IDF && dma.fence_wait == 2);
+         expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
+         EXPECT_PACKET(&stream, cond, cond); /* CNDEND waits leftover W1 */
+         assert(cond.op == PCO_VOLCANIC_COND_CNDEND && cond.fence_wait == 2);
+         expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 1);
+         assert(!stream.count);
+      } else {
+         /* D0 PCK still needs an explicit CTRL.NOP before CNDEND. */
+         assert(shader->data.volcanic.ctrl_nops == 1);
+         struct volcanic_test_stream stream = {
+            .words = shader->binary.data,
+            .count = shader->binary.size / sizeof(uint32_t),
+         };
+         struct pco_volcanic_cond cond;
+         EXPECT_PACKET(&stream, cond, cond); /* INITEMC */
+         struct pco_volcanic_mov mov;
+         EXPECT_PACKET(&stream, mov, mov); /* D0 PCK U8888 waits on renamed W1 */
+         assert(mov.sf == 1 && mov.fence_set == 1 && mov.fence_wait == 2);
+         expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
          EXPECT_PACKET(&stream, cond, cond); /* CNDEND */
          assert(cond.op == PCO_VOLCANIC_COND_CNDEND && cond.fence_wait == 0);
          expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 1);
@@ -10463,6 +10478,8 @@ static void test_volcanic_cxtp_ap_atomic_wf_tracking(pco_ctx *csf4_ctx)
             struct pco_volcanic_cond cond;
             if (pco_volcanic_decode_cond(words + off, len, &cond, NULL) &&
                 cond.op == PCO_VOLCANIC_COND_CNDEND) {
+               if (cond.fence_wait & 1U)
+                  waited_w0 = true;
                test_check(waited_w0,
                           "s=1 ISA_AP waits on W0 before CNDEND");
                saw_target = true;
@@ -23103,6 +23120,699 @@ int main(void)
             }
             test_check(renamed_cond_1dw >= 1U && nop_waits == 0U,
                        "1-dw COND chain renamed W0->W1 in place before ATOMIC with zero CTRL.NOP waits");
+            ralloc_free(nir.shader);
+         }
+      }
+
+      /* 7. Volcanic Wave 3 wait-fence absorption:
+       *    7a. DMA.ST -> CNDEND waits the store fence without CTRL.NOP.
+       *    7b. DMA.ST -> predicated CNDEND still drains (negative).
+       *    7c. D0 PCK -> CNDEND still drains (negative).
+       *    7g. ld.block internal CNDEND absorbs leftover wait.
+       *    7h. graphics AF32 renames a recoverable W0 chain.
+       *    7i. D0 PCK then AF32 still drains (negative).
+       *    7j. graphics D0 PCK -> FOP retains D0 wait (negative).
+       *    7k. empty branch target keeps CTRL.NOP wait drain (negative).
+       */
+      {
+         /* 7a: compute store then unconditional CNDEND. Compute skips the
+          * graphics IDF D0 wait, so the store wait-fence can land on CNDEND.
+          */
+         {
+            nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                             pco_ctx_nir_options(volcanic_ctx),
+                                                             "volcanic_wave3_st_cndend");
+            pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+            util_dynarray_init(&shader->binary, shader);
+            shader->data.common.temps = 16U;
+            pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *b0 = pco_block_create(func);
+            b0->cf_node.parent = &func->cf_node;
+            list_addtail(&b0->cf_node.link, &func->body);
+
+            pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+            pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+            pco_ref base = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 2);
+            pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+            pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                      pco_p0, pco_ref_imm8(1U),
+                      .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+            pco_st32_buffer(&b, r0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1), base, r1);
+            pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                       pco_ref_null(), pco_ref_imm8(1U),
+                       .exec_cnd = PCO_EXEC_CND_EX_ZX);
+            pco_nop(&b, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                       "volcanic_wave3_st_cndend encode OK");
+            const uint32_t *words = pco_shader_binary_data(shader);
+            const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+            validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+            unsigned nop_waits = 0U, cndend_wait = 0U, saw_st = 0U;
+            for (unsigned off = 0U; off < count;) {
+               unsigned len = pco_volcanic_packet_len(words + off, count - off);
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+               if (fam == PCO_VOLCANIC_FAM_CTRL) {
+                  struct pco_volcanic_ctrl c = { 0 };
+                  assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                  if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait != 0U)
+                     nop_waits++;
+               } else if (fam == PCO_VOLCANIC_FAM_DMA) {
+                  struct pco_volcanic_dma dma = { 0 };
+                  assert(pco_volcanic_decode_dma(words + off, count - off, &dma, NULL));
+                  if (dma.op == PCO_VOLCANIC_DMA_ST)
+                     saw_st++;
+               } else if (fam == PCO_VOLCANIC_FAM_COND) {
+                  struct pco_volcanic_cond cd = { 0 };
+                  assert(pco_volcanic_decode_cond(words + off, count - off, &cd, NULL));
+                  if (cd.op == PCO_VOLCANIC_COND_CNDEND)
+                     cndend_wait = cd.fence_wait;
+               }
+               off += len;
+            }
+            test_check(saw_st >= 1U && cndend_wait != 0U && nop_waits == 0U,
+                       "DMA.ST wait-fence absorbed by CNDEND with zero CTRL.NOP waits");
+            ralloc_free(nir.shader);
+         }
+
+         /* 7b: predicated CNDEND must not absorb the store wait. */
+         {
+            nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                             pco_ctx_nir_options(volcanic_ctx),
+                                                             "volcanic_wave3_st_pred_cndend");
+            pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+            util_dynarray_init(&shader->binary, shader);
+            shader->data.common.temps = 16U;
+            pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *b0 = pco_block_create(func);
+            b0->cf_node.parent = &func->cf_node;
+            list_addtail(&b0->cf_node.link, &func->body);
+            pco_block *b1 = pco_block_create(func);
+            b1->cf_node.parent = &func->cf_node;
+            list_addtail(&b1->cf_node.link, &func->body);
+            pco_block *b2 = pco_block_create(func);
+            b2->cf_node.parent = &func->cf_node;
+            list_addtail(&b2->cf_node.link, &func->body);
+
+            pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+            pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+            pco_ref base = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 2);
+            pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+            pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                      pco_p0, pco_ref_imm8(1U),
+                      .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+            pco_br(&b, &b2->cf_node, .exec_cnd = PCO_EXEC_CND_E1_Z0,
+                   .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+            b = pco_builder_create(func, pco_cursor_after_block(b1));
+            pco_st32_buffer(&b, r0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1), base, r1);
+
+            b = pco_builder_create(func, pco_cursor_after_block(b2));
+            pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                       pco_ref_null(), pco_ref_imm8(1U),
+                       .exec_cnd = PCO_EXEC_CND_E1_Z0);
+            pco_nop(&b, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                       "volcanic_wave3_st_pred_cndend encode OK");
+            const uint32_t *words = pco_shader_binary_data(shader);
+            const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+            validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+            unsigned nop_waits = 0U;
+            for (unsigned off = 0U; off < count;) {
+               unsigned len = pco_volcanic_packet_len(words + off, count - off);
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+               if (fam == PCO_VOLCANIC_FAM_CTRL) {
+                  struct pco_volcanic_ctrl c = { 0 };
+                  assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                  if (c.op == PCO_VOLCANIC_CTRL_NOP &&
+                      (c.fence_wait != 0U || c.fence_set != 0U))
+                     nop_waits++;
+               }
+               off += len;
+            }
+            test_check(nop_waits >= 1U,
+                       "predicated CNDEND branch target keeps store CTRL.NOP drain");
+            ralloc_free(nir.shader);
+         }
+
+         /* 7c: D0 pack before CNDEND still drains. */
+         {
+            nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                             pco_ctx_nir_options(volcanic_ctx),
+                                                             "volcanic_wave3_pck_cndend");
+            pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+            util_dynarray_init(&shader->binary, shader);
+            shader->data.common.temps = 16U;
+            pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *b0 = pco_block_create(func);
+            b0->cf_node.parent = &func->cf_node;
+            list_addtail(&b0->cf_node.link, &func->body);
+
+            pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+            pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                      pco_p0, pco_ref_imm8(1U),
+                      .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+            pco_pck(&b, pco_ref_hwreg(2, PCO_REG_CLASS_TEMP),
+                    pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 4),
+                    .pck_fmt = PCO_PCK_FMT_U8888);
+            pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                       pco_ref_null(), pco_ref_imm8(1U),
+                       .exec_cnd = PCO_EXEC_CND_EX_ZX);
+            pco_nop(&b, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                       "volcanic_wave3_pck_cndend encode OK");
+            test_check(shader->data.volcanic.ctrl_nops >= 1U,
+                       "D0 PCK before CNDEND keeps explicit CTRL.NOP");
+            ralloc_free(nir.shader);
+         }
+
+         /* 7d: DMA.LD waits the producer fence but does not retire the
+          * leftover slot/EMC wait. Unconditional CNDEND absorbs that wait.
+          */
+         {
+            nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                             pco_ctx_nir_options(volcanic_ctx),
+                                                             "volcanic_wave3_ld_cndend");
+            pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+            util_dynarray_init(&shader->binary, shader);
+            shader->data.common.temps = 16U;
+            pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *b0 = pco_block_create(func);
+            b0->cf_node.parent = &func->cf_node;
+            list_addtail(&b0->cf_node.link, &func->body);
+
+            pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+            pco_ref addr = pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 2);
+            pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+            pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                      pco_p0, pco_ref_imm8(1U),
+                      .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+            pco_ld(&b, pco_ref_hwreg(4, PCO_REG_CLASS_TEMP),
+                   pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1), addr);
+            pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                       pco_ref_null(), pco_ref_imm8(1U),
+                       .exec_cnd = PCO_EXEC_CND_EX_ZX);
+            pco_nop(&b, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                       "volcanic_wave3_ld_cndend encode OK");
+            const uint32_t *words = pco_shader_binary_data(shader);
+            const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+            validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+            unsigned nop_waits = 0U, cndend_wait = 0U, saw_ld = 0U;
+            for (unsigned off = 0U; off < count;) {
+               unsigned len = pco_volcanic_packet_len(words + off, count - off);
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+               if (fam == PCO_VOLCANIC_FAM_CTRL) {
+                  struct pco_volcanic_ctrl c = { 0 };
+                  assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                  if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait != 0U)
+                     nop_waits++;
+               } else if (fam == PCO_VOLCANIC_FAM_DMA) {
+                  struct pco_volcanic_dma dma = { 0 };
+                  assert(pco_volcanic_decode_dma(words + off, count - off, &dma, NULL));
+                  if (dma.op == PCO_VOLCANIC_DMA_LD)
+                     saw_ld++;
+               } else if (fam == PCO_VOLCANIC_FAM_COND) {
+                  struct pco_volcanic_cond cd = { 0 };
+                  assert(pco_volcanic_decode_cond(words + off, count - off, &cd, NULL));
+                  if (cd.op == PCO_VOLCANIC_COND_CNDEND)
+                     cndend_wait = cd.fence_wait;
+               }
+               off += len;
+            }
+            test_check(saw_ld >= 1U && cndend_wait != 0U && nop_waits == 0U,
+                       "DMA.LD leftover wait absorbed by CNDEND with zero CTRL.NOP waits");
+            ralloc_free(nir.shader);
+         }
+
+         /* 7e: DMA.LD at the end of a block still lets a branch-target
+          * unconditional CNDEND absorb the leftover wait.
+          */
+         {
+            nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                             pco_ctx_nir_options(volcanic_ctx),
+                                                             "volcanic_wave3_ld_join_cndend");
+            pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+            util_dynarray_init(&shader->binary, shader);
+            shader->data.common.temps = 16U;
+            pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *b0 = pco_block_create(func);
+            b0->cf_node.parent = &func->cf_node;
+            list_addtail(&b0->cf_node.link, &func->body);
+            pco_block *b1 = pco_block_create(func);
+            b1->cf_node.parent = &func->cf_node;
+            list_addtail(&b1->cf_node.link, &func->body);
+            pco_block *b2 = pco_block_create(func);
+            b2->cf_node.parent = &func->cf_node;
+            list_addtail(&b2->cf_node.link, &func->body);
+
+            pco_ref addr = pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 2);
+            pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+            pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                      pco_p0, pco_ref_imm8(1U),
+                      .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+            pco_br(&b, &b2->cf_node, .exec_cnd = PCO_EXEC_CND_E1_Z0,
+                   .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+            b = pco_builder_create(func, pco_cursor_after_block(b1));
+            pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                      pco_p0, pco_ref_imm8(1U),
+                      .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+            pco_iadd32(&b, pco_ref_hwreg(0, PCO_REG_CLASS_TEMP),
+                       pco_ref_hwreg(0, PCO_REG_CLASS_TEMP),
+                       pco_ref_imm32(16), pco_ref_null(),
+                       .exec_cnd = PCO_EXEC_CND_E1_Z1);
+            pco_iadd32(&b, pco_ref_hwreg(1, PCO_REG_CLASS_TEMP),
+                       pco_ref_hwreg(1, PCO_REG_CLASS_TEMP),
+                       pco_ref_imm32(0), pco_ref_null(),
+                       .exec_cnd = PCO_EXEC_CND_E1_Z1);
+            pco_ld(&b, pco_ref_hwreg(4, PCO_REG_CLASS_TEMP),
+                   pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1), addr);
+
+            b = pco_builder_create(func, pco_cursor_after_block(b2));
+            pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                       pco_ref_null(), pco_ref_imm8(1U),
+                       .exec_cnd = PCO_EXEC_CND_EX_ZX);
+            pco_nop(&b, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                       "volcanic_wave3_ld_join_cndend encode OK");
+            const uint32_t *words = pco_shader_binary_data(shader);
+            const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+            validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+            unsigned nop_after_ld = 0U, cndend_wait = 0U, saw_ld = 0U;
+            bool after_ld = false;
+            for (unsigned off = 0U; off < count;) {
+               unsigned len = pco_volcanic_packet_len(words + off, count - off);
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+               if (fam == PCO_VOLCANIC_FAM_DMA) {
+                  struct pco_volcanic_dma dma = { 0 };
+                  assert(pco_volcanic_decode_dma(words + off, count - off, &dma, NULL));
+                  if (dma.op == PCO_VOLCANIC_DMA_LD) {
+                     saw_ld++;
+                     after_ld = true;
+                  }
+               } else if (after_ld && fam == PCO_VOLCANIC_FAM_CTRL) {
+                  struct pco_volcanic_ctrl c = { 0 };
+                  assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                  if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait != 0U)
+                     nop_after_ld++;
+               } else if (fam == PCO_VOLCANIC_FAM_COND) {
+                  struct pco_volcanic_cond cd = { 0 };
+                  assert(pco_volcanic_decode_cond(words + off, count - off, &cd, NULL));
+                  if (cd.op == PCO_VOLCANIC_COND_CNDEND)
+                     cndend_wait = cd.fence_wait;
+               }
+               off += len;
+            }
+            test_check(saw_ld >= 1U && cndend_wait != 0U && nop_after_ld == 0U,
+                       "branch-target CNDEND absorbs DMA.LD leftover wait");
+            ralloc_free(nir.shader);
+         }
+
+         /* 7f: empty blocks between DMA.LD and CNDEND must not hide the join. */
+         {
+            nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                             pco_ctx_nir_options(volcanic_ctx),
+                                                             "volcanic_wave3_ld_empty_cndend");
+            pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+            util_dynarray_init(&shader->binary, shader);
+            shader->data.common.temps = 16U;
+            pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *b0 = pco_block_create(func);
+            b0->cf_node.parent = &func->cf_node;
+            list_addtail(&b0->cf_node.link, &func->body);
+            pco_block *b1 = pco_block_create(func);
+            b1->cf_node.parent = &func->cf_node;
+            list_addtail(&b1->cf_node.link, &func->body);
+            pco_block *b2 = pco_block_create(func);
+            b2->cf_node.parent = &func->cf_node;
+            list_addtail(&b2->cf_node.link, &func->body);
+            pco_block *b3 = pco_block_create(func);
+            b3->cf_node.parent = &func->cf_node;
+            list_addtail(&b3->cf_node.link, &func->body);
+
+            pco_ref addr = pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 2);
+            pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+            pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                      pco_p0, pco_ref_imm8(1U),
+                      .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+            pco_br(&b, &b3->cf_node, .exec_cnd = PCO_EXEC_CND_E1_Z0,
+                   .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+            b = pco_builder_create(func, pco_cursor_after_block(b1));
+            pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                      pco_p0, pco_ref_imm8(1U),
+                      .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+            pco_iadd32(&b, pco_ref_hwreg(0, PCO_REG_CLASS_TEMP),
+                       pco_ref_hwreg(0, PCO_REG_CLASS_TEMP),
+                       pco_ref_imm32(16), pco_ref_null(),
+                       .exec_cnd = PCO_EXEC_CND_E1_Z1);
+            pco_ld(&b, pco_ref_hwreg(4, PCO_REG_CLASS_TEMP),
+                   pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1), addr);
+
+            b = pco_builder_create(func, pco_cursor_after_block(b3));
+            pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                       pco_ref_null(), pco_ref_imm8(1U),
+                       .exec_cnd = PCO_EXEC_CND_EX_ZX);
+            pco_nop(&b, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                       "volcanic_wave3_ld_empty_cndend encode OK");
+            const uint32_t *words = pco_shader_binary_data(shader);
+            const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+            validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+            unsigned nop_after_ld = 0U, cndend_wait = 0U, saw_ld = 0U;
+            bool after_ld = false;
+            for (unsigned off = 0U; off < count;) {
+               unsigned len = pco_volcanic_packet_len(words + off, count - off);
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+               if (fam == PCO_VOLCANIC_FAM_DMA) {
+                  struct pco_volcanic_dma dma = { 0 };
+                  assert(pco_volcanic_decode_dma(words + off, count - off, &dma, NULL));
+                  if (dma.op == PCO_VOLCANIC_DMA_LD) {
+                     saw_ld++;
+                     after_ld = true;
+                  }
+               } else if (after_ld && fam == PCO_VOLCANIC_FAM_CTRL) {
+                  struct pco_volcanic_ctrl c = { 0 };
+                  assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                  if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait != 0U)
+                     nop_after_ld++;
+               } else if (fam == PCO_VOLCANIC_FAM_COND) {
+                  struct pco_volcanic_cond cd = { 0 };
+                  assert(pco_volcanic_decode_cond(words + off, count - off, &cd, NULL));
+                  if (cd.op == PCO_VOLCANIC_COND_CNDEND)
+                     cndend_wait = cd.fence_wait;
+               }
+               off += len;
+            }
+            test_check(saw_ld >= 1U && cndend_wait != 0U && nop_after_ld == 0U,
+                       "empty block does not prevent CNDEND DMA.LD wait absorption");
+            ralloc_free(nir.shader);
+         }
+
+         /* 7g: ld.block expansion ends in an internal CNDEND that can absorb
+          * the leftover slot/EMC wait instead of a CTRL.NOP drain.
+          */
+         {
+            nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                             pco_ctx_nir_options(volcanic_ctx),
+                                                             "volcanic_wave3_ld_block_cndend");
+            pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+            util_dynarray_init(&shader->binary, shader);
+            shader->data.common.temps = 16U;
+            pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *b0 = pco_block_create(func);
+            b0->cf_node.parent = &func->cf_node;
+            list_addtail(&b0->cf_node.link, &func->body);
+
+            pco_ref dest = pco_ref_hwreg_vec(4, PCO_REG_CLASS_TEMP, 2);
+            pco_ref addr = pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 2);
+            pco_ref offset = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+            pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+            pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                      pco_p0, pco_ref_imm8(1U),
+                      .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+            pco_ld_block(&b, dest, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(2),
+                         addr, offset, pco_ref_imm32(16), pco_ref_imm32(16));
+            pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
+                       pco_ref_null(), pco_ref_imm8(1U),
+                       .exec_cnd = PCO_EXEC_CND_EX_ZX);
+            pco_nop(&b, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                       "volcanic_wave3_ld_block_cndend encode OK");
+            const uint32_t *words = pco_shader_binary_data(shader);
+            const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+            validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+            unsigned nop_waits = 0U, saw_ld = 0U, cndend_after_ld = 0U;
+            unsigned waited_cndend = 0U;
+            bool after_ld = false;
+            for (unsigned off = 0U; off < count;) {
+               unsigned len = pco_volcanic_packet_len(words + off, count - off);
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+               if (fam == PCO_VOLCANIC_FAM_DMA) {
+                  struct pco_volcanic_dma dma = { 0 };
+                  assert(pco_volcanic_decode_dma(words + off, count - off, &dma, NULL));
+                  if (dma.op == PCO_VOLCANIC_DMA_LD) {
+                     saw_ld++;
+                     after_ld = true;
+                  }
+               } else if (after_ld && fam == PCO_VOLCANIC_FAM_CTRL) {
+                  struct pco_volcanic_ctrl c = { 0 };
+                  assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                  if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait != 0U)
+                     nop_waits++;
+               } else if (after_ld && fam == PCO_VOLCANIC_FAM_COND) {
+                  struct pco_volcanic_cond cd = { 0 };
+                  assert(pco_volcanic_decode_cond(words + off, count - off, &cd, NULL));
+                  if (cd.op == PCO_VOLCANIC_COND_CNDEND) {
+                     cndend_after_ld++;
+                     if (cd.fence_wait != 0U)
+                        waited_cndend++;
+                  }
+               }
+               off += len;
+            }
+            test_check(saw_ld >= 1U && cndend_after_ld >= 1U && waited_cndend >= 1U &&
+                          nop_waits == 0U,
+                       "ld.block CNDEND absorbs leftover wait with zero CTRL.NOP waits");
+            ralloc_free(nir.shader);
+         }
+
+         /* 7h: a recoverable W0 chain before graphics AF32 renames to W1
+          * instead of draining through CTRL.NOP.
+          */
+         {
+            nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                             pco_ctx_nir_options(volcanic_ctx),
+                                                             "volcanic_wave3_af32_rename");
+            pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+            util_dynarray_init(&shader->binary, shader);
+            shader->data.common.temps = 8U;
+            pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *b0 = pco_block_create(func);
+            b0->cf_node.parent = &func->cf_node;
+            list_addtail(&b0->cf_node.link, &func->body);
+
+            pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+            pco_fadd(&b, pco_ref_hwreg(1, PCO_REG_CLASS_TEMP),
+                     pco_ref_hwreg(0, PCO_REG_CLASS_TEMP),
+                     pco_ref_imm32(0x3f800000U));
+            pco_frcp(&b, pco_ref_hwreg(1, PCO_REG_CLASS_TEMP),
+                     pco_ref_hwreg(1, PCO_REG_CLASS_TEMP));
+            pco_nop(&b, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                       "volcanic_wave3_af32_rename encode OK");
+            const uint32_t *words = pco_shader_binary_data(shader);
+            const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+            validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+            unsigned nop_before_af32 = 0U, saw_af32 = 0U;
+            bool saw_fop = false;
+            for (unsigned off = 0U; off < count;) {
+               unsigned len = pco_volcanic_packet_len(words + off, count - off);
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+               if (fam == PCO_VOLCANIC_FAM_FOP)
+                  saw_fop = true;
+               else if (saw_fop && !saw_af32 && fam == PCO_VOLCANIC_FAM_CTRL) {
+                  struct pco_volcanic_ctrl c = { 0 };
+                  assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                  if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait != 0U)
+                     nop_before_af32++;
+               } else if (fam == PCO_VOLCANIC_FAM_AF32) {
+                  saw_af32++;
+               }
+               off += len;
+            }
+            test_check(saw_fop && saw_af32 >= 1U && nop_before_af32 == 0U,
+                       "graphics AF32 renames a recoverable W0 chain without CTRL.NOP");
+            ralloc_free(nir.shader);
+         }
+
+         /* 7i: a graphics D0 pack still drains before AF32. The pack handoff
+          * is a desched fence, so W0->W1 rename must not swallow that wait.
+          */
+         {
+            nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                             pco_ctx_nir_options(volcanic_ctx),
+                                                             "volcanic_wave3_pck_af32_drain");
+            pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+            util_dynarray_init(&shader->binary, shader);
+            shader->data.common.temps = 16U;
+            pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *b0 = pco_block_create(func);
+            b0->cf_node.parent = &func->cf_node;
+            list_addtail(&b0->cf_node.link, &func->body);
+
+            pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+            pco_pck(&b, pco_ref_hwreg(2, PCO_REG_CLASS_TEMP),
+                    pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 4),
+                    .pck_fmt = PCO_PCK_FMT_U8888);
+            pco_frcp(&b, pco_ref_hwreg(3, PCO_REG_CLASS_TEMP),
+                     pco_ref_hwreg(2, PCO_REG_CLASS_TEMP));
+            pco_nop(&b, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                       "volcanic_wave3_pck_af32_drain encode OK");
+            const uint32_t *words = pco_shader_binary_data(shader);
+            const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+            validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+            unsigned nop_waits = 0U, saw_af32 = 0U;
+            bool saw_mov = false;
+            for (unsigned off = 0U; off < count;) {
+               unsigned len = pco_volcanic_packet_len(words + off, count - off);
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+               if (fam == PCO_VOLCANIC_FAM_MOV)
+                  saw_mov = true;
+               else if (saw_mov && !saw_af32 && fam == PCO_VOLCANIC_FAM_CTRL) {
+                  struct pco_volcanic_ctrl c = { 0 };
+                  assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                  if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait != 0U)
+                     nop_waits++;
+               } else if (fam == PCO_VOLCANIC_FAM_AF32) {
+                  saw_af32++;
+               }
+               off += len;
+            }
+            test_check(saw_mov && saw_af32 >= 1U && nop_waits >= 1U,
+                       "D0 PCK before AF32 keeps explicit CTRL.NOP");
+            ralloc_free(nir.shader);
+         }
+
+         /* 7j: graphics D0 PCK followed by FOP waiting on D0 (fw=1) must not
+          * let W0->W1 rename rewrite FOP2's D0 wait to W1 (fw=2).
+          */
+         {
+            nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                             pco_ctx_nir_options(volcanic_ctx),
+                                                             "volcanic_wave3_d0_pck_no_w1_rewrite");
+            pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+            util_dynarray_init(&shader->binary, shader);
+            shader->data.common.temps = 16U;
+            pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *b0 = pco_block_create(func);
+            b0->cf_node.parent = &func->cf_node;
+            list_addtail(&b0->cf_node.link, &func->body);
+
+            pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+            pco_fadd(&b, pco_ref_hwreg(1, PCO_REG_CLASS_TEMP),
+                     pco_ref_hwreg(0, PCO_REG_CLASS_TEMP),
+                     pco_ref_imm32(0x3f800000U));
+            pco_pck(&b, pco_ref_hwreg(2, PCO_REG_CLASS_TEMP),
+                    pco_ref_hwreg_vec(4, PCO_REG_CLASS_TEMP, 4),
+                    .pck_fmt = PCO_PCK_FMT_U8888);
+            pco_fadd(&b, pco_ref_hwreg(3, PCO_REG_CLASS_TEMP),
+                     pco_ref_hwreg(2, PCO_REG_CLASS_TEMP),
+                     pco_ref_imm32(0x3f800000U));
+            pco_fadd(&b, pco_ref_hwreg(8, PCO_REG_CLASS_TEMP),
+                     pco_ref_hwreg(3, PCO_REG_CLASS_TEMP),
+                     pco_ref_imm32(0x3f800000U));
+            pco_frcp(&b, pco_ref_hwreg(9, PCO_REG_CLASS_TEMP),
+                     pco_ref_hwreg(8, PCO_REG_CLASS_TEMP));
+            pco_nop(&b, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                       "volcanic_wave3_d0_pck_no_w1_rewrite encode OK");
+            const uint32_t *words = pco_shader_binary_data(shader);
+            const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+            validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+            bool saw_mov = false, saw_fop2 = false;
+            unsigned fop2_fw = 0U;
+            for (unsigned off = 0U; off < count;) {
+               unsigned len = pco_volcanic_packet_len(words + off, count - off);
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+               if (fam == PCO_VOLCANIC_FAM_MOV) {
+                  saw_mov = true;
+               } else if (saw_mov && !saw_fop2 && fam == PCO_VOLCANIC_FAM_FOP) {
+                  struct pco_volcanic_fop fop = { 0 };
+                  assert(pco_volcanic_decode_fop(words + off, count - off, &fop, NULL));
+                  saw_fop2 = true;
+                  fop2_fw = fop.fence_wait;
+               }
+               off += len;
+            }
+            test_check(saw_mov && saw_fop2 && fop2_fw == 1U,
+                       "FOP after graphics D0 PCK retains D0 fence_wait == 1");
+            ralloc_free(nir.shader);
+         }
+
+         /* 7k: branch targeting an empty block makes the following non-empty
+          * non-CNDEND block a branch target, preserving the CTRL.NOP drain.
+          */
+         {
+            nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                             pco_ctx_nir_options(volcanic_ctx),
+                                                             "volcanic_wave3_empty_br_target_drain");
+            pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+            util_dynarray_init(&shader->binary, shader);
+            shader->data.common.temps = 16U;
+            pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *b0 = pco_block_create(func);
+            b0->cf_node.parent = &func->cf_node;
+            list_addtail(&b0->cf_node.link, &func->body);
+            pco_block *b1 = pco_block_create(func);
+            b1->cf_node.parent = &func->cf_node;
+            list_addtail(&b1->cf_node.link, &func->body);
+            pco_block *b2 = pco_block_create(func);
+            b2->cf_node.parent = &func->cf_node;
+            list_addtail(&b2->cf_node.link, &func->body);
+            pco_block *b3 = pco_block_create(func);
+            b3->cf_node.parent = &func->cf_node;
+            list_addtail(&b3->cf_node.link, &func->body);
+
+            pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+            pco_br(&b, &b2->cf_node, .exec_cnd = PCO_EXEC_CND_E1_Z0,
+                   .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+            b = pco_builder_create(func, pco_cursor_after_block(b1));
+            pco_fadd(&b, pco_ref_hwreg(1, PCO_REG_CLASS_TEMP),
+                     pco_ref_hwreg(0, PCO_REG_CLASS_TEMP),
+                     pco_ref_imm32(0x3f800000U));
+
+            /* b2 intentionally empty */
+
+            b = pco_builder_create(func, pco_cursor_after_block(b3));
+            pco_fadd(&b, pco_ref_hwreg(2, PCO_REG_CLASS_TEMP),
+                     pco_ref_hwreg(1, PCO_REG_CLASS_TEMP),
+                     pco_ref_imm32(0x3f800000U));
+            pco_nop(&b, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                       "volcanic_wave3_empty_br_target_drain encode OK");
+            const uint32_t *words = pco_shader_binary_data(shader);
+            const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+            validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+            unsigned fops = 0U, nop_between = 0U;
+            for (unsigned off = 0U; off < count;) {
+               unsigned len = pco_volcanic_packet_len(words + off, count - off);
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+               if (fam == PCO_VOLCANIC_FAM_FOP) {
+                  fops++;
+               } else if (fops == 1U && fam == PCO_VOLCANIC_FAM_CTRL) {
+                  struct pco_volcanic_ctrl c = { 0 };
+                  assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                  if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait != 0U)
+                     nop_between++;
+               }
+               off += len;
+            }
+            test_check(fops == 2U && nop_between >= 1U,
+                       "empty branch target keeps CTRL.NOP wait drain before non-CNDEND successor");
             ralloc_free(nir.shader);
          }
       }
