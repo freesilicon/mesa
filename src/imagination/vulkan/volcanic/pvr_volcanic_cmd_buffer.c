@@ -1390,6 +1390,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    cmd_buffer->dirty_fbcdc_shadows = 0U;
    cmd_buffer->syncing_fbcdc_shadows = false;
    cmd_buffer->has_fbcdc_shadow_copies = false;
+   cmd_buffer->fbcdc_home_gen = 0U;
    cmd_buffer->da_wait_reasons_pending = 0U;
    cmd_buffer->da_wait_src_stage_pending = 0ULL;
    cmd_buffer->da_wait_dst_stage_pending = 0ULL;
@@ -1675,6 +1676,11 @@ pvr_volcanic_sub_cmd_may_write_image(const struct pvr_volcanic_sub_cmd *sub,
    if (!sub->has_storage_image_write)
       return false;
    if (sub->written_images_overflow || !img || !img->dev_addr.addr)
+      return true;
+   /* Shaders write to the storage shadow instead of a compressed image. */
+   const struct pvr_image *shadow =
+      __atomic_load_n(&img->fbcdc.storage_shadow, __ATOMIC_ACQUIRE);
+   if (shadow && pvr_volcanic_sub_cmd_may_write_image(sub, shadow))
       return true;
    const uint64_t b0 =
       img->dev_addr.addr & (((UINT64_C(1) << 45) - 1U) | (UINT64_C(1) << 47));
@@ -2608,6 +2614,11 @@ VkResult PVR_PER_ARCH(BeginCommandBuffer)(
 
    vk_command_buffer_begin(&cmd_buffer->vk, pBeginInfo);
    cmd_buffer->usage_flags = pBeginInfo->flags;
+   if (cmd_buffer->device->volcanic.fbcdc_table) {
+      cmd_buffer->fbcdc_home_gen = __atomic_load_n(
+         &cmd_buffer->device->volcanic.fbcdc_table->storage_home_gen,
+         __ATOMIC_ACQUIRE);
+   }
 
    return VK_SUCCESS;
 }
@@ -3243,6 +3254,8 @@ view_overlaps_image_barrier(const struct pvr_image_view *view,
    const struct pvr_image *att = pvr_image_view_get_image(view);
    if (!att)
       return false;
+   if (att->fbcdc.shadow_of)
+      att = att->fbcdc.shadow_of;
    if (att != img)
       return images_alias(att, img);
    if (!(range->aspectMask & view->vk.aspects))
@@ -7514,7 +7527,8 @@ static void pvr_volcanic_cmd_copy_buffer_image(
    VK_FROM_HANDLE(pvr_buffer, buf, bufferHandle);
    VK_FROM_HANDLE(pvr_image, img, imageHandle);
 
-   pvr_volcanic_fbcdc_storage_access(cmd_buffer, img, to_image);
+   img = pvr_volcanic_fbcdc_storage_access(cmd_buffer, img, to_image);
+   imageHandle = pvr_image_to_handle(img);
    if (to_image && begin_image_copy(cmd_buffer) != VK_SUCCESS)
       return;
 
@@ -7773,8 +7787,8 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_image, dst_img, pCopyImageInfo->dstImage);
    struct pvr_device *device = cmd_buffer->device;
 
-   pvr_volcanic_fbcdc_storage_access(cmd_buffer, src_img, false);
-   pvr_volcanic_fbcdc_storage_access(cmd_buffer, dst_img, true);
+   src_img = pvr_volcanic_fbcdc_storage_access(cmd_buffer, src_img, false);
+   dst_img = pvr_volcanic_fbcdc_storage_access(cmd_buffer, dst_img, true);
    if (begin_image_copy(cmd_buffer) != VK_SUCCESS)
       return;
    cmd_buffer->prof_origin = PVR_KICK_ORIGIN_CI;
@@ -14185,7 +14199,9 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
    for (uint32_t i = 0U; i < cmd->render_pass->attachment_count; i++) {
       const struct pvr_image_view *view = cmd->attachments[i].view;
       pvr_volcanic_fbcdc_storage_access(
-         cmd, view ? pvr_image_view_get_image(view) : NULL, true);
+         cmd,
+         view ? container_of(view->vk.image, struct pvr_image, vk) : NULL,
+         true);
    }
    for (struct pvr_volcanic_sub_cmd *sub = start_render_views(cmd); sub;
         sub = sub->next_view)
@@ -14203,7 +14219,6 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
 
    if (cmd->status != VK_SUCCESS)
       return;
-   pvr_volcanic_fbcdc_storage_flush(cmd);
    cmd->render_pass = pass;
    cmd->draw.framebuffer = fb;
    cmd->in_render_pass = true;
@@ -14235,6 +14250,7 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
       if (i < pRenderPassBegin->clearValueCount)
          cmd->attachments[i].clear = pRenderPassBegin->pClearValues[i];
    }
+   pvr_volcanic_fbcdc_storage_begin_render_pass(cmd);
    begin_subpass(cmd);
 }
 
@@ -14427,7 +14443,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          if (att->imageView == VK_NULL_HANDLE)
             continue;
 
-         VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
+         const struct pvr_image_view *iv = pvr_volcanic_fbcdc_storage_attachment(
+            cmd_buffer, pvr_image_view_from_handle(att->imageView));
          color_views[i] = iv;
          if (!first_color_iview)
             first_color_iview = iv;
