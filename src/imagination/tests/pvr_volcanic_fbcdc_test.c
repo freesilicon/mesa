@@ -19,6 +19,7 @@
 #ifdef HAVE_PVR_VK_BLIT_SPV
 #include "pvr_volcanic_blit_spv.h"
 #endif
+#include "vk_format.h"
 #include "volcanic/pvr_volcanic_csb.h"
 #include "volcanic/pvr_volcanic_fbcdc.h"
 
@@ -546,6 +547,39 @@ int main(void)
    assert(pvr_volcanic_fbcdc_gpu_transfer_info(VK_FORMAT_R16G16_UNORM, &xfer_mode, &xfer_bpp) &&
           xfer_mode == 13U && xfer_bpp == 4U);
    assert(pvr_volcanic_fbcdc_calc_header_size(UINT64_C(2048) * 1024U * 4U) == 0x8000U);
+
+   /* Views for integer copies must not change how FBCDC interprets the image, and
+    * must not convert SNORM, which would merge the two encodings of -1.0.
+    */
+   uint32_t int_views = 0U;
+   for (VkFormat fmt = VK_FORMAT_UNDEFINED; fmt <= VK_FORMAT_BC1_RGB_UNORM_BLOCK; fmt++) {
+      VkFormat view = VK_FORMAT_UNDEFINED;
+      uint32_t int_mode = 0U;
+      const bool has_view = pvr_volcanic_fbcdc_int_view(fmt, &view, &int_mode);
+      if (pvr_volcanic_fbcdc_gpu_transfer_info(fmt, &xfer_mode, &xfer_bpp) &&
+          xfer_mode >= PVR_VOLCANIC_FBCDC_INT_MODE_BASE) {
+         assert(has_view && int_mode == xfer_mode && vk_format_is_int(view));
+         assert(xfer_bpp == vk_format_get_blocksize(fmt));
+         int_views += view == fmt;
+      }
+      if (!has_view)
+         continue;
+      uint8_t view_pixfmt = 0U, view_swiz = 0U;
+      uint32_t view_mode = 0U;
+      assert(pvr_volcanic_fbcdc_supports_gpu_transfer(fmt));
+      assert(int_mode - PVR_VOLCANIC_FBCDC_INT_MODE_BASE <
+             PVR_VOLCANIC_FBCDC_INT_MODE_COUNT);
+      assert(pvr_volcanic_fbcdc_format_info(fmt, &pixfmt, &swiz));
+      assert(pvr_volcanic_fbcdc_format_info(view, &view_pixfmt, &view_swiz));
+      assert(view_pixfmt == pixfmt && view_swiz == swiz);
+      assert(pvr_volcanic_fbcdc_int_view(view, &view, &view_mode) &&
+             view_mode == int_mode);
+      assert(vk_format_get_blocksize(view) == vk_format_get_blocksize(fmt));
+      assert(vk_format_is_snorm(fmt) ? vk_format_is_sint(view)
+                                     : vk_format_is_int(view) || view == fmt);
+   }
+   assert(int_views == PVR_VOLCANIC_FBCDC_INT_VIEW_COUNT);
+   assert(ARRAY_SIZE(i2i_pipe_keys) + int_views <= PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP);
 
    /* 9. Twiddled 64bpp DIRECT_8X8 tile block alignment (8x8 pixels = 8x4 x 2). */
    uint32_t b64_tw = 0U, b64_th = 0U, b64_ts = 0U;
