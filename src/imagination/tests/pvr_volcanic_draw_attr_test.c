@@ -452,9 +452,16 @@ test_fbcdc_rej_counters(void)
    pvr_volcanic_draw_attr_record_fbcdc(da, PVR_DA_FBCDC_REJ_OTHER,
                                        VK_FORMAT_R8G8B8A8_UNORM, 64U, 64U);
 
+   pvr_volcanic_draw_attr_record_fbcdc_shadow(da, PVR_DA_FBCDC_SHADOW_ALLOC);
+   for (uint32_t i = 0U; i < 3U; i++)
+      pvr_volcanic_draw_attr_record_fbcdc_shadow(da, PVR_DA_FBCDC_SHADOW_RECOMPRESS);
+
    struct pvr_draw_attr_summary sum;
    pvr_volcanic_draw_attr_get_summary(da, &sum);
    assert(sum.fbcdc_counts[PVR_DA_FBCDC_ACC] == 2U);
+   assert(sum.fbcdc_shadow_counts[PVR_DA_FBCDC_SHADOW_ALLOC] == 1U);
+   assert(sum.fbcdc_shadow_counts[PVR_DA_FBCDC_SHADOW_DECOMPRESS] == 0U);
+   assert(sum.fbcdc_shadow_counts[PVR_DA_FBCDC_SHADOW_RECOMPRESS] == 3U);
    assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_MUTABLE] == 2U);
    assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_STORAGE] == 1U);
    assert(sum.fbcdc_counts[PVR_DA_FBCDC_REJ_MIP] == 1U);

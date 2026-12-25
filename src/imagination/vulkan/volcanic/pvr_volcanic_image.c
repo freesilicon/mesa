@@ -350,6 +350,17 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       storage_info.depth = MAX2(iview->vk.layer_count, 1U);
       pvr_volcanic_pack_tex_words(plane_memlayout, &storage_info, storage_words);
       storage_src = storage_words;
+   } else if (use_fbcdc && image->fbcdc.storage) {
+      /* Shaders use the uncompressed shadow. It may not exist yet, so writing
+       * the descriptor adds the address.
+       */
+      struct pvr_volcanic_tex_image_info storage_info = tex_info;
+      storage_info.fbc_mode = VOLCANIC_TEXSTATE_FBC_MODE_NONE;
+      storage_info.texaddr = PVR_DEV_ADDR(0U);
+      pvr_volcanic_pack_tex_words(PVR_MEMLAYOUT_TWIDDLED,
+                                  &storage_info,
+                                  storage_words);
+      storage_src = storage_words;
    }
 
    /* Volcanic TEXSTATE is 4x64b: WORD0..1 in words[], WORD2..3 in meta[] so

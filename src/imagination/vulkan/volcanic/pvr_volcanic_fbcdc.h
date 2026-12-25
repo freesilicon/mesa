@@ -14,11 +14,13 @@
 #include "hwdef/volcanic_hw_defs.h"
 #include "pvr_types.h"
 #include "util/bitset.h"
+#include "util/list.h"
 #include "util/simple_mtx.h"
 
 #define PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP 22U
 #define PVR_VOLCANIC_FBCDC_MAX_PAGES 8U
 
+struct hash_table_u64;
 struct pvr_bo;
 struct pvr_device;
 struct pvr_device_memory;
@@ -42,6 +44,29 @@ struct pvr_volcanic_fbcdc_table {
    struct pvr_volcanic_fbcdc_pool large_pool;
    VkPipelineLayout raw_copy_pl;
    VkPipeline raw_copy_pipe;
+
+   /* Bound images that may get a storage shadow, by storage_id. Descriptor sets
+    * and command buffers refer to them by ID, because a set may still contain
+    * the descriptor of an image that is gone. The lock also protects the shadows
+    * and is held while copies between an image and its shadow are recorded.
+    */
+   simple_mtx_t storage_mtx;
+   struct hash_table_u64 *storage_images;
+   struct list_head storage_image_list;
+   uint32_t storage_next_id;
+   /* Set for good once there is a descriptor set layout whose storage images can
+    * be updated after bind. Command buffers then have to assume that such a set
+    * refers to any of the images above, and no more images are added.
+    */
+   bool has_storage_uab_layout;
+
+   /* Only one queue at a time can use the images while copies to or from shadows
+    * are in flight, since the application doesn't know about them. Submissions
+    * that have copies, or that find another queue in the mask, hold the lock. It
+    * is taken before any queue's volcanic_tess_submit_mtx.
+    */
+   simple_mtx_t storage_submit_mtx;
+   uint32_t storage_active_queues; /* Written with the lock held. */
 };
 
 struct pvr_volcanic_fbcdc_image {
@@ -57,6 +82,20 @@ struct pvr_volcanic_fbcdc_image {
     * S8_UINT (U8, 16x16) in planes[1].
     */
    bool split_ds;
+   /* Color image with STORAGE usage. The hardware can't write compressed tiles
+    * from shaders, so storage descriptors point to an uncompressed twiddled
+    * shadow, which is allocated when the first one is written. See
+    * pvr_volcanic_fbcdc_storage.c for how the two are kept coherent.
+    */
+   bool storage;
+   uint32_t storage_id; /* 0 unless bound */
+   struct list_head storage_link;
+   /* There has been a storage descriptor. Until then, copies that were recorded
+    * just in case are skipped. Protected by storage_mtx.
+    */
+   bool storage_used;
+   struct pvr_image *storage_shadow;
+   struct pvr_bo *storage_shadow_bo;
    uint8_t tile_shape; /* VOLCANIC_FBCDC_TILE_SHAPE_*: 1=8x8, 2=16x4, 3=32x2 */
    uint8_t pixfmt;
    uint8_t swizzle;
@@ -155,5 +194,15 @@ VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
                                        VkDeviceSize offset);
 void pvr_volcanic_fbcdc_unbind_image(struct pvr_device *device,
                                      struct pvr_image *image);
+
+void pvr_volcanic_fbcdc_note_storage_uab_layout(struct pvr_device *device);
+VkResult
+pvr_volcanic_fbcdc_ensure_storage_shadow_locked(struct pvr_device *device,
+                                                struct pvr_image *image);
+VkResult pvr_volcanic_fbcdc_ensure_storage_shadow(struct pvr_device *device,
+                                                  struct pvr_image *image);
+struct pvr_image *
+pvr_volcanic_fbcdc_storage_image_locked(const struct pvr_device *device,
+                                        uint32_t id);
 
 #endif /* PVR_VOLCANIC_FBCDC_H */

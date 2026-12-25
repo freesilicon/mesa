@@ -335,8 +335,16 @@ VkResult pvr_CreateDescriptorSetLayout(
             layout->mutable_slot_count += binding->descriptorCount;
       }
 
-      if (bflags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)
+      if (bflags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) {
          layout->has_update_after_bind = true;
+         layout->has_sampled_image_update_after_bind |=
+            binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+            binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+            binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+         layout->has_storage_image_update_after_bind |=
+            binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+            binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+      }
 
       layout_binding->type = binding->descriptorType;
 
@@ -378,6 +386,9 @@ VkResult pvr_CreateDescriptorSetLayout(
       layout->size <= PVR_MAX_HOST_DESCRIPTOR_SET_SIZE;
 
    assert(dynamic_buffer_count == dynamic_buffer_idx);
+
+   if (layout->has_storage_image_update_after_bind)
+      pvr_volcanic_fbcdc_note_storage_uab_layout(device);
 
    vk_destroy_sorted_bindings(&device->vk, pAllocator, sorted);
 
@@ -537,6 +548,7 @@ static void pvr_free_descriptor_set(struct pvr_device *device,
    vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
    vk_free(&device->vk.alloc, set->storage_pck_info);
    vk_free(&device->vk.alloc, set->storage_image_sizes);
+   vk_free(&device->vk.alloc, set->fbcdc_storage_refs);
    vk_free(&device->vk.alloc, set->mutable_types);
    if (set->tex_state_bo)
       pvr_bo_suballoc_free(set->tex_state_bo);
@@ -713,6 +725,7 @@ pvr_descriptor_set_create(struct pvr_device *device,
    vk_descriptor_set_layout_ref(&layout->vk);
    set->layout = layout;
    set->pool = pool;
+   set->track_fbcdc_storage = true;
 
    list_addtail(&set->link, &pool->desc_sets);
 

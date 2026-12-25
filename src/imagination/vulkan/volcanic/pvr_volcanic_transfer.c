@@ -36,6 +36,7 @@
 #include "pvr_volcanic_blit_spv.h"
 #include "pvr_volcanic_bptc_spv.h"
 #include "pvr_volcanic_diag_telemetry.h"
+#include "pvr_volcanic_fbcdc_storage.h"
 #include "pvr_volcanic_private.h"
 #include "util/bitset.h"
 #include "util/format/u_format_bptc.h"
@@ -200,6 +201,8 @@ void PVR_PER_ARCH(CmdClearColorImage)(VkCommandBuffer commandBuffer,
    (void)imageLayout;
    if (!image || !pClearColor || rangeCount == 0U)
       return;
+   pvr_volcanic_fbcdc_storage_access(cmd_buffer, pvr_image_from_handle(image),
+                                     true);
    const bool try_gpu =
       !cmd_buffer->in_render_pass &&
       pvr_volcanic_gpu_transfer_enabled(cmd_buffer->device);
@@ -308,6 +311,10 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    if (!pBlitImageInfo || pBlitImageInfo->regionCount == 0U)
       return;
+   pvr_volcanic_fbcdc_storage_access(
+      cmd_buffer, pvr_image_from_handle(pBlitImageInfo->srcImage), false);
+   pvr_volcanic_fbcdc_storage_access(
+      cmd_buffer, pvr_image_from_handle(pBlitImageInfo->dstImage), true);
    const bool try_gpu =
       !cmd_buffer->in_render_pass &&
       pvr_volcanic_gpu_transfer_enabled(cmd_buffer->device);
@@ -339,6 +346,9 @@ void pvr_volcanic_resolve_image(struct pvr_volcanic_cmd_buffer *cmd,
                                  const VkImageResolve2 *r,
                                  VkResolveModeFlagBits mode)
 {
+   pvr_volcanic_fbcdc_storage_access(cmd, pvr_image_from_handle(src), false);
+   pvr_volcanic_fbcdc_storage_access(cmd, pvr_image_from_handle(dst), true);
+
    const VkImageBlit2 blit = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
       .srcSubresource = r->srcSubresource,

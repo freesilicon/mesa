@@ -32,6 +32,7 @@
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_diag_telemetry.h"
 #include "pvr_volcanic_draw_attr.h"
+#include "pvr_volcanic_fbcdc_storage.h"
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/libsync.h"
@@ -4567,6 +4568,7 @@ pvr_volcanic_sub_cmd_is_kickable_gfx(
    const struct pvr_volcanic_sub_cmd *sub_cmd)
 {
    return sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+          !sub_cmd->fbcdc_storage_skip &&
           (sub_cmd->draw_count > 0U || sub_cmd->color_clear_mask != 0U ||
            sub_cmd->depth_clear || sub_cmd->stencil_clear);
 }
@@ -7562,6 +7564,49 @@ wait_idle_for_3d_copy(struct pvr_queue *queue,
    return VK_SUCCESS;
 }
 
+/* Copies between FBCDC images and their storage shadows may write to images that
+ * other queues are allowed to read at the same time. Wait for the queues that
+ * could conflict with a submission, with storage_submit_mtx held until it is done.
+ */
+static VkResult
+pvr_volcanic_fbcdc_storage_idle_queues(struct pvr_queue *queue,
+                                       struct pvr_volcanic_fbcdc_table *table,
+                                       bool has_copies)
+{
+   struct pvr_device *device = queue->device;
+
+   simple_mtx_assert_locked(&table->storage_submit_mtx);
+
+   /* Before looking at the other queues: whoever submits without our lock either
+    * sees this with their volcanic_tess_submit_mtx held, or has already submitted
+    * when we get that.
+    */
+   if (has_copies) {
+      p_atomic_set(&table->storage_active_queues,
+                   table->storage_active_queues |
+                      BITFIELD_BIT(queue - device->queues));
+   }
+
+   for (uint32_t qi = 0U; qi < device->queue_count; qi++) {
+      struct pvr_queue *other = &device->queues[qi];
+      if (other == queue ||
+          (!has_copies && !(table->storage_active_queues & BITFIELD_BIT(qi))))
+         continue;
+
+      simple_mtx_lock(&other->volcanic_tess_submit_mtx);
+      VkResult result =
+         pvr_volcanic_queue_resolve_tess_guards_ex(other, true, false, true);
+      if (result == VK_SUCCESS)
+         result = pvr_volcanic_wait_queue_sync_complete(other);
+      simple_mtx_unlock(&other->volcanic_tess_submit_mtx);
+      if (result != VK_SUCCESS)
+         return result;
+      p_atomic_set(&table->storage_active_queues,
+                   table->storage_active_queues & ~BITFIELD_BIT(qi));
+   }
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                  struct vk_queue_submit *submit)
 {
@@ -7583,6 +7628,11 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    }
    VkResult result = VK_SUCCESS;
    bool submit_mtx_locked = false;
+   struct pvr_volcanic_fbcdc_table *const fbcdc_table =
+      device->queue_count > 1U && submit->command_buffer_count > 0U
+         ? device->volcanic.fbcdc_table
+         : NULL;
+   bool shadow_submit_mtx_locked = false;
    const uint64_t submit_start_ns = (uint64_t)os_time_get_nano();
    /* See pvr_volcanic_write_timestamp(). */
    uint64_t kick_floor_ns = 0ULL;
@@ -7610,8 +7660,34 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
          goto out;
    }
 
-   simple_mtx_lock(&queue->volcanic_tess_submit_mtx);
-   submit_mtx_locked = true;
+   bool has_fbcdc_shadow = false;
+   for (uint32_t i = 0U; fbcdc_table && i < submit->command_buffer_count; i++) {
+      has_fbcdc_shadow |= container_of(submit->command_buffers[i],
+                                       struct pvr_volcanic_cmd_buffer,
+                                       vk)->has_fbcdc_shadow_copies;
+   }
+   const uint32_t other_queues = ~BITFIELD_BIT(queue - device->queues);
+   for (bool idle_queues = has_fbcdc_shadow;; idle_queues = true) {
+      if (idle_queues) {
+         simple_mtx_lock(&fbcdc_table->storage_submit_mtx);
+         shadow_submit_mtx_locked = true;
+         result = pvr_volcanic_fbcdc_storage_idle_queues(queue,
+                                                         fbcdc_table,
+                                                         has_fbcdc_shadow);
+         if (result != VK_SUCCESS)
+            goto out;
+      }
+
+      simple_mtx_lock(&queue->volcanic_tess_submit_mtx);
+      submit_mtx_locked = true;
+      if (!fbcdc_table || shadow_submit_mtx_locked ||
+          !(p_atomic_read(&fbcdc_table->storage_active_queues) & other_queues))
+         break;
+
+      /* Start over, to take the locks in the right order. */
+      simple_mtx_unlock(&queue->volcanic_tess_submit_mtx);
+      submit_mtx_locked = false;
+   }
 
    result = pvr_volcanic_retire_queue_bo_batches(device, queue, false, NULL);
    if (result != VK_SUCCESS)
@@ -7645,6 +7721,12 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    bool ext_wait_pending = false;
    bool imp_wait_pending = false;
    struct pvr_volcanic_imp_sync_set imp_sync = { 0 };
+   for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
+      pvr_volcanic_fbcdc_storage_submit(
+         container_of(submit->command_buffers[i],
+                      struct pvr_volcanic_cmd_buffer,
+                      vk));
+   }
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
       struct pvr_volcanic_cmd_buffer *cmd_buffer =
          container_of(submit->command_buffers[i],
@@ -7884,9 +7966,10 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   last_kick_was_gfx = false;
                   PVR_DIAG_SUB_ADD(PVR_DIAG_SUB_INDIRECT);
                }
-            } else if (sub_cmd->draw_count > 0U ||
-                       sub_cmd->color_clear_mask != 0U ||
-                       sub_cmd->depth_clear || sub_cmd->stencil_clear) {
+            } else if (!sub_cmd->fbcdc_storage_skip &&
+                       (sub_cmd->draw_count > 0U ||
+                        sub_cmd->color_clear_mask != 0U ||
+                        sub_cmd->depth_clear || sub_cmd->stencil_clear)) {
                bool kicked = false;
                const bool request_geom_sync =
                   pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(submit,
@@ -8111,6 +8194,8 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
 out:
    if (submit_mtx_locked)
       simple_mtx_unlock(&queue->volcanic_tess_submit_mtx);
+   if (shadow_submit_mtx_locked)
+      simple_mtx_unlock(&fbcdc_table->storage_submit_mtx);
    if (any_work_accepted && pvr_volcanic_submit_scope_tls &&
        pvr_volcanic_submit_scope_tls->queue == queue) {
       pvr_volcanic_submit_scope_tls->accepted = true;

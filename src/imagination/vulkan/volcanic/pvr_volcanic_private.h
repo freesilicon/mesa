@@ -1344,6 +1344,12 @@ struct pvr_volcanic_sub_cmd {
    struct pvr_volcanic_sub_cmd *gs_pre_compute_sub_cmd;
    struct util_dynarray gs_compact_ops;
    struct util_dynarray tess_batch_ops;
+   /* Copy between this FBCDC image and its storage shadow, or 0. Skipped if, when
+    * the command buffer is submitted, the image is gone or never had a storage
+    * descriptor: then no shader can store to it.
+    */
+   uint32_t fbcdc_storage_id;
+   bool fbcdc_storage_skip;
    uint32_t global_shmem_active_stride;
    bool gs_prev_may_alias_mem;
    bool cdm_batch_independent;
@@ -1820,6 +1826,15 @@ struct pvr_volcanic_cmd_buffer {
    uint32_t push_const_gen_next;
    struct pvr_volcanic_cmd_draw_caches *caches;
    uint32_t reset_dirty_flags;
+
+   /* FBCDC images whose storage shadow this command buffer knows about, as
+    * struct pvr_volcanic_fbcdc_shadow_state.
+    */
+   struct util_dynarray fbcdc_shadows;
+   uint32_t dirty_fbcdc_shadows;
+   bool syncing_fbcdc_shadows;
+   bool has_fbcdc_shadow_copies;
+
    struct pvr_queue *expand_queue;
    bool expand_accepted;
 };
@@ -1906,6 +1921,9 @@ void pvr_volcanic_record_update_buffer(
    VkDeviceSize dataSize,
    const void *pData);
 
+void pvr_volcanic_split_render(struct pvr_volcanic_cmd_buffer *cmd);
+VkResult
+pvr_volcanic_cmd_buffer_end_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd);
 struct pvr_volcanic_sub_cmd *
 pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                       enum pvr_sub_cmd_type type);

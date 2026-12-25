@@ -24,6 +24,7 @@
 #include "pvr_volcanic_private.h"
 #include "pvr_winsys.h"
 #include "util/bitset.h"
+#include "util/hash_table.h"
 #include "util/macros.h"
 #include "util/simple_mtx.h"
 #include "util/u_math.h"
@@ -129,6 +130,9 @@ VkResult pvr_volcanic_fbcdc_table_init(struct pvr_device *device)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    simple_mtx_init(&table->mtx, mtx_plain);
+   simple_mtx_init(&table->storage_mtx, mtx_plain);
+   simple_mtx_init(&table->storage_submit_mtx, mtx_plain);
+   list_inithead(&table->storage_image_list);
    pvr_volcanic_fbcdc_pool_init(&table->default_pool,
                                 device->heaps.fbcdc_heap,
                                 VOLCANIC_FBCDC_DEFAULT_MAX_SLOTS);
@@ -160,6 +164,10 @@ void pvr_volcanic_fbcdc_table_finish(struct pvr_device *device, bool unquiesced)
    }
    pvr_volcanic_fbcdc_pool_finish(device, &table->large_pool, unquiesced);
    pvr_volcanic_fbcdc_pool_finish(device, &table->default_pool, unquiesced);
+   if (table->storage_images)
+      _mesa_hash_table_u64_destroy(table->storage_images);
+   simple_mtx_destroy(&table->storage_submit_mtx);
+   simple_mtx_destroy(&table->storage_mtx);
    simple_mtx_destroy(&table->mtx);
    vk_free(&device->vk.alloc, table);
    device->volcanic.fbcdc_table = NULL;
@@ -217,6 +225,27 @@ pvr_volcanic_fbcdc_mutable_formats_compatible(const VkImageCreateInfo *pCreateIn
    return true;
 }
 
+/* Copies between an image and its shadow are recorded where a descriptor set
+ * uses the image, and command buffers leave the compressed image up to date.
+ * Storage descriptors that change after recording could refer to any image. That
+ * works, but costs copies of all of them, so add no more once there are any.
+ */
+static bool
+pvr_volcanic_fbcdc_storage_supported(const struct pvr_device *device,
+                                     const struct pvr_image *image,
+                                     const VkImageCreateInfo *pCreateInfo)
+{
+   return pCreateInfo &&
+          (image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+          !vk_format_is_depth_or_stencil(image->vk.format) &&
+          !image->vk.external_handle_types &&
+          pCreateInfo->sharingMode == VK_SHARING_MODE_EXCLUSIVE &&
+          !p_atomic_read(
+             &device->volcanic.fbcdc_table->has_storage_uab_layout) &&
+          pvr_volcanic_gpu_transfer_enabled(device) &&
+          pvr_volcanic_fbcdc_supports_gpu_transfer(image->vk.format);
+}
+
 bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
                                              struct pvr_image *image,
                                              const VkImageCreateInfo *pCreateInfo)
@@ -272,7 +301,10 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       (!split_ds ||
        pvr_volcanic_fbcdc_format_info(VK_FORMAT_S8_UINT, &s_pixfmt, &s_swizzle));
 
-   if ((image->vk.usage | image->vk.stencil_usage) & VK_IMAGE_USAGE_STORAGE_BIT)
+   const bool storage =
+      (image->vk.usage | image->vk.stencil_usage) & VK_IMAGE_USAGE_STORAGE_BIT;
+   if (storage &&
+       !pvr_volcanic_fbcdc_storage_supported(device, image, pCreateInfo))
       FBCDC_REJ(PVR_DA_FBCDC_REJ_STORAGE);
 
    const bool is_ds = vk_format_is_depth_or_stencil(image->vk.format);
@@ -355,6 +387,7 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    image->fbcdc.twiddled = true;
    image->fbcdc.lossy = false;
    image->fbcdc.split_ds = split_ds;
+   image->fbcdc.storage = storage;
    image->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
    image->fbcdc.pixfmt = pixfmt;
    image->fbcdc.swizzle = swizzle;
@@ -677,6 +710,158 @@ static VkResult pvr_volcanic_fbcdc_bind_plane(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+struct pvr_image *
+pvr_volcanic_fbcdc_storage_image_locked(const struct pvr_device *device,
+                                        uint32_t id)
+{
+   struct pvr_volcanic_fbcdc_table *table = device->volcanic.fbcdc_table;
+
+   simple_mtx_assert_locked(&table->storage_mtx);
+   return id && table->storage_images
+             ? _mesa_hash_table_u64_search(table->storage_images, id)
+             : NULL;
+}
+
+/* With the lock, every image is either in the list before the layout can be used,
+ * or stays uncompressed.
+ */
+void pvr_volcanic_fbcdc_note_storage_uab_layout(struct pvr_device *device)
+{
+   struct pvr_volcanic_fbcdc_table *table = device->volcanic.fbcdc_table;
+   if (!table || p_atomic_read(&table->has_storage_uab_layout))
+      return;
+
+   simple_mtx_lock(&table->storage_mtx);
+   p_atomic_set(&table->has_storage_uab_layout, true);
+   simple_mtx_unlock(&table->storage_mtx);
+}
+
+/* Clears image->fbcdc.storage if the image can't be compressed anymore. */
+static VkResult
+pvr_volcanic_fbcdc_register_storage_image(struct pvr_device *device,
+                                          struct pvr_image *image)
+{
+   struct pvr_volcanic_fbcdc_table *table = device->volcanic.fbcdc_table;
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&table->storage_mtx);
+   if (table->has_storage_uab_layout) {
+      image->fbcdc.storage = false;
+      goto out;
+   }
+   if (!table->storage_images)
+      table->storage_images = _mesa_hash_table_u64_create(NULL);
+   /* Descriptor sets keep the ID in 31 bits, and 0 means none. */
+   if (!table->storage_images || table->storage_next_id >= INT32_MAX) {
+      result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   } else {
+      image->fbcdc.storage_id = ++table->storage_next_id;
+      _mesa_hash_table_u64_insert(table->storage_images,
+                                  image->fbcdc.storage_id,
+                                  image);
+      list_addtail(&image->fbcdc.storage_link, &table->storage_image_list);
+   }
+out:
+   simple_mtx_unlock(&table->storage_mtx);
+
+   return result;
+}
+
+/* The shadow is an image of its own to the copies: same format and geometry as
+ * the compressed image, without the header.
+ */
+VkResult
+pvr_volcanic_fbcdc_ensure_storage_shadow_locked(struct pvr_device *device,
+                                                struct pvr_image *image)
+{
+   simple_mtx_assert_locked(&device->volcanic.fbcdc_table->storage_mtx);
+   assert(image->fbcdc.storage && image->fbcdc.bound);
+
+   if (image->fbcdc.storage_shadow)
+      return VK_SUCCESS;
+
+   struct pvr_image *shadow = vk_alloc(&device->vk.alloc,
+                                       sizeof(*shadow),
+                                       8U,
+                                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!shadow)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct pvr_bo *bo = NULL;
+   const VkResult result = pvr_bo_alloc(device,
+                                        device->heaps.general_heap,
+                                        image->planes[0].size,
+                                        image->alignment,
+                                        0U,
+                                        &bo);
+   if (result != VK_SUCCESS) {
+      vk_free(&device->vk.alloc, shadow);
+      return result;
+   }
+   list_inithead(&bo->link);
+
+   *shadow = *image;
+   vk_object_base_init(&device->vk, &shadow->vk.base, VK_OBJECT_TYPE_IMAGE);
+   memset(&shadow->fbcdc, 0, sizeof(shadow->fbcdc));
+   shadow->memlayout = PVR_MEMLAYOUT_TWIDDLED;
+   shadow->planes[0].offset = 0U;
+   shadow->total_size = image->planes[0].size;
+   shadow->vma = bo->vma;
+   shadow->dev_addr = bo->vma->dev_addr;
+
+   image->fbcdc.storage_shadow_bo = bo;
+   image->fbcdc.storage_shadow = shadow;
+   if (unlikely(device->volcanic.draw_attr))
+      pvr_volcanic_draw_attr_record_fbcdc_shadow(device->volcanic.draw_attr,
+                                                 PVR_DA_FBCDC_SHADOW_ALLOC);
+   return VK_SUCCESS;
+}
+
+/* For storage descriptors of the image. */
+VkResult pvr_volcanic_fbcdc_ensure_storage_shadow(struct pvr_device *device,
+                                                  struct pvr_image *image)
+{
+   struct pvr_volcanic_fbcdc_table *table = device->volcanic.fbcdc_table;
+
+   simple_mtx_lock(&table->storage_mtx);
+   const VkResult result =
+      pvr_volcanic_fbcdc_ensure_storage_shadow_locked(device, image);
+   image->fbcdc.storage_used |= result == VK_SUCCESS;
+   simple_mtx_unlock(&table->storage_mtx);
+   return result;
+}
+
+static void pvr_volcanic_fbcdc_free_storage(struct pvr_device *device,
+                                            struct pvr_image *image)
+{
+   struct pvr_volcanic_fbcdc_table *table = device->volcanic.fbcdc_table;
+
+   simple_mtx_lock(&table->storage_mtx);
+   _mesa_hash_table_u64_remove(table->storage_images, image->fbcdc.storage_id);
+   list_del(&image->fbcdc.storage_link);
+   image->fbcdc.storage_id = 0U;
+   struct pvr_image *shadow = image->fbcdc.storage_shadow;
+   struct pvr_bo *bo = image->fbcdc.storage_shadow_bo;
+   image->fbcdc.storage_shadow = NULL;
+   image->fbcdc.storage_shadow_bo = NULL;
+   simple_mtx_unlock(&table->storage_mtx);
+
+   if (!shadow)
+      return;
+
+   vk_object_base_finish(&shadow->vk.base);
+   vk_free(&device->vk.alloc, shadow);
+   if (p_atomic_read(&device->volcanic_unquiesced_loss) ||
+       vk_device_is_lost_no_report(&device->vk)) {
+      /* The GPU may still use it: keep it until teardown. */
+      simple_mtx_lock(&device->rs_mtx);
+      list_addtail(&bo->link, &device->volcanic_deferred_bos);
+      simple_mtx_unlock(&device->rs_mtx);
+   } else {
+      pvr_bo_free(device, bo);
+   }
+}
+
 VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
                                        struct pvr_image *image,
                                        struct pvr_device_memory *mem,
@@ -687,6 +872,14 @@ VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
 
    if (!pvr_volcanic_fbcdc_is_enabled(device))
       return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   /* The memory is large enough without compression too. */
+   if (image->fbcdc.storage &&
+       p_atomic_read(&device->volcanic.fbcdc_table->has_storage_uab_layout)) {
+      assert(image->planes[0].size <= image->total_size);
+      image->fbcdc.storage = false;
+      return VK_SUCCESS;
+   }
 
    uint32_t slot_index = 0U;
    pvr_dev_addr_t encoded_addr = PVR_DEV_ADDR_INVALID;
@@ -734,7 +927,19 @@ VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
    image->fbcdc.encoded_addr = encoded_addr;
    image->fbcdc.bound = true;
 
-   return VK_SUCCESS;
+   /* Last, because other threads can find the image from here on. */
+   if (image->fbcdc.storage) {
+      res = pvr_volcanic_fbcdc_register_storage_image(device, image);
+      if (!image->fbcdc.storage_id) {
+         pvr_volcanic_fbcdc_free_slot(device->volcanic.fbcdc_table,
+                                      image->fbcdc.is_large,
+                                      slot_index);
+         image->fbcdc.encoded_addr = PVR_DEV_ADDR_INVALID;
+         image->fbcdc.bound = false;
+      }
+   }
+
+   return res;
 }
 
 void pvr_volcanic_fbcdc_unbind_image(struct pvr_device *device,
@@ -742,6 +947,9 @@ void pvr_volcanic_fbcdc_unbind_image(struct pvr_device *device,
 {
    if (!image->fbcdc.bound || !device || !device->volcanic.fbcdc_table)
       return;
+
+   if (image->fbcdc.storage_id)
+      pvr_volcanic_fbcdc_free_storage(device, image);
 
    if (image->fbcdc.split_ds) {
       pvr_volcanic_fbcdc_free_slot(device->volcanic.fbcdc_table,
