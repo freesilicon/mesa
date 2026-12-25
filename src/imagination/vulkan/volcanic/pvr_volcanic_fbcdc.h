@@ -17,7 +17,15 @@
 #include "util/list.h"
 #include "util/simple_mtx.h"
 
-#define PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP 22U
+#define PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP 40U
+/* Transfer modes from here on copy integers, one mode for each layout of the
+ * channels. See pvr_volcanic_fbcdc_int_view().
+ */
+#define PVR_VOLCANIC_FBCDC_INT_MODE_BASE 16U
+#define PVR_VOLCANIC_FBCDC_INT_MODE_COUNT 10U
+/* Signed and unsigned views of each layout, but there is no signed RGB10A2. */
+#define PVR_VOLCANIC_FBCDC_INT_VIEW_COUNT \
+   (2U * PVR_VOLCANIC_FBCDC_INT_MODE_COUNT - 1U)
 #define PVR_VOLCANIC_FBCDC_MAX_PAGES 8U
 
 struct hash_table_u64;
@@ -162,6 +170,9 @@ bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
                                           uint32_t *mode_out,
                                           uint32_t *bpp_out);
 bool pvr_volcanic_fbcdc_supports_gpu_transfer(VkFormat vk_format);
+bool pvr_volcanic_fbcdc_int_view(VkFormat vk_format,
+                                 VkFormat *view_format_out,
+                                 uint32_t *mode_out);
 bool pvr_volcanic_fbcdc_raw_copy_bytes(
    const struct pvr_volcanic_fbcdc_image *src,
    const struct pvr_volcanic_fbcdc_image *dst,

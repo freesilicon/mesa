@@ -32438,6 +32438,217 @@ shadow_state(VkCommandBuffer cb, const struct pvr_image *image)
    return (struct pvr_volcanic_fbcdc_shadow_state){ 0 };
 }
 
+/* Images in integer and SNORM formats are compressed even if they are copied, and
+ * no copy of them leaves the GPU, whatever the other image looks like.
+ */
+static void check_fbcdc_int_transfer(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) >= 0);
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueCount = 1U,
+         .pQueuePriorities = &(float){ 1.0f },
+      },
+   }, NULL, &device) == VK_SUCCESS);
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdCopyBufferToImage);
+   LOAD_DEV(vkCmdCopyImageToBuffer);
+   LOAD_DEV(vkCmdCopyImage);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   if (!pvr_dev->volcanic.fbcdc_table)
+      inject_fbcdc_heap(pvr_dev);
+
+   VkBuffer buffer;
+   assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 64U * 64U * 16U,
+      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+   }, NULL, &buffer) == VK_SUCCESS);
+   VkMemoryRequirements req;
+   p_vkGetBufferMemoryRequirements(device, buffer, &req);
+   VkDeviceMemory buffer_mem;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size,
+      .memoryTypeIndex = ffs(req.memoryTypeBits) - 1,
+   }, NULL, &buffer_mem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, buffer, buffer_mem, 0U) == VK_SUCCESS);
+   VkCommandPool pool;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+   }, NULL, &pool) == VK_SUCCESS);
+   VkCommandBuffer cb;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+
+   /* Other: a format of the same size that images are also copied to and from. */
+   static const struct {
+      VkFormat format, other;
+      /* The two share a channel layout, so both of them can be compressed. */
+      bool same_layout;
+   } cases[] = {
+      { VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_UNORM, true },
+      { VK_FORMAT_R8G8B8A8_SINT, VK_FORMAT_R8G8B8A8_SNORM, true },
+      { VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_B8G8R8A8_UNORM, false },
+      { VK_FORMAT_A8B8G8R8_SNORM_PACK32, VK_FORMAT_R8G8B8A8_SNORM, true },
+      { VK_FORMAT_A8B8G8R8_SINT_PACK32, VK_FORMAT_R8G8B8A8_UINT, true },
+      { VK_FORMAT_A8B8G8R8_UINT_PACK32, VK_FORMAT_R8G8B8A8_SRGB, true },
+      { VK_FORMAT_R8_SNORM, VK_FORMAT_R8_UNORM, true },
+      { VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT, true },
+      { VK_FORMAT_R8_SINT, VK_FORMAT_R8_SNORM, true },
+      { VK_FORMAT_R8G8_SNORM, VK_FORMAT_R16_SFLOAT, false },
+      { VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8_UNORM, true },
+      { VK_FORMAT_R8G8_SINT, VK_FORMAT_R16_UINT, false },
+      { VK_FORMAT_R16_SNORM, VK_FORMAT_R16_UNORM, true },
+      { VK_FORMAT_R16_UINT, VK_FORMAT_R16_SNORM, true },
+      { VK_FORMAT_R16_SINT, VK_FORMAT_R8G8_UNORM, false },
+      { VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16_UNORM, true },
+      { VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SFLOAT, false },
+      { VK_FORMAT_R16G16_SINT, VK_FORMAT_R32_UINT, false },
+      { VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_UINT, true },
+      { VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_SFLOAT, false },
+      { VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R32G32_SFLOAT, false },
+      { VK_FORMAT_R16G16B16A16_SINT, VK_FORMAT_R16G16B16A16_SNORM, true },
+      { VK_FORMAT_R32_UINT, VK_FORMAT_R32_SFLOAT, true },
+      { VK_FORMAT_R32_SINT, VK_FORMAT_R8G8B8A8_SNORM, false },
+      { VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SFLOAT, true },
+      { VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32_UINT, true },
+      { VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SFLOAT, true },
+      { VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_UINT, true },
+      { VK_FORMAT_A2B10G10R10_UINT_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32, true },
+   };
+   const VkImageUsageFlags xfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                  VK_IMAGE_USAGE_SAMPLED_BIT;
+   const VkImageUsageFlags color = xfer | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   const VkImageSubresourceLayers layers = {
+      VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U
+   };
+
+   for (uint32_t i = 0U; i < ARRAY_SIZE(cases); i++) {
+      /* Compressed, compressed, not compressed, and both ways in the other. */
+      VkImage images[5];
+      VkDeviceMemory mems[5];
+      VkImageView views[5];
+      for (uint32_t j = 0U; j < 5U; j++) {
+         const bool compress = j < 2U || j == 3U;
+         create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
+                                 p_vkAllocateMemory, p_vkBindImageMemory,
+                                 p_vkCreateImageView, device, 0U,
+                                 j < 3U ? cases[i].format : cases[i].other,
+                                 compress ? color : xfer,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, 1U,
+                                 &images[j], &mems[j], &views[j]);
+         assert(pvr_image_from_handle(images[j])->fbcdc.bound == compress);
+      }
+
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      const VkBufferImageCopy buffer_copy = {
+         .imageSubresource = layers,
+         .imageOffset = { 5, 7, 0 },
+         .imageExtent = { 37U, 29U, 1U },
+      };
+      p_vkCmdCopyBufferToImage(cb, buffer, images[0], VK_IMAGE_LAYOUT_GENERAL,
+                               1U, &buffer_copy);
+      p_vkCmdCopyImageToBuffer(cb, images[0], VK_IMAGE_LAYOUT_GENERAL, buffer,
+                               1U, &buffer_copy);
+      const VkImageCopy copy = {
+         .srcSubresource = layers,
+         .dstSubresource = layers,
+         .extent = { 64U, 64U, 1U },
+      };
+      for (uint32_t j = 1U; j < 5U; j++) {
+         if (j == 3U && !cases[i].same_layout)
+            continue;
+         p_vkCmdCopyImage(cb, images[0], VK_IMAGE_LAYOUT_GENERAL, images[j],
+                          VK_IMAGE_LAYOUT_GENERAL, 1U, &copy);
+         p_vkCmdCopyImage(cb, images[j], VK_IMAGE_LAYOUT_GENERAL, images[0],
+                          VK_IMAGE_LAYOUT_GENERAL, 1U, &copy);
+      }
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      uint32_t renders = 0U;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd,
+                           sub,
+                           &pvr_volcanic_cmd_buffer_from_handle(cb)->sub_cmds,
+                           link) {
+         assert(sub->type != PVR_SUB_CMD_TYPE_TRANSFER);
+         renders += sub->type == PVR_SUB_CMD_TYPE_GRAPHICS;
+      }
+      assert(renders == (cases[i].same_layout ? 9U : 7U));
+
+      for (uint32_t j = 0U; j < 5U; j++) {
+         p_vkDestroyImageView(device, views[j], NULL);
+         p_vkDestroyImage(device, images[j], NULL);
+         p_vkFreeMemory(device, mems[j], NULL);
+      }
+   }
+
+   /* One pipeline for each view, no matter how many formats share it. */
+   assert(pvr_dev->volcanic.fbcdc_int_b2i_pipe_count ==
+          PVR_VOLCANIC_FBCDC_INT_VIEW_COUNT);
+   assert(pvr_dev->volcanic.fbcdc_i2i_pipe_count >
+             PVR_VOLCANIC_FBCDC_INT_VIEW_COUNT &&
+          pvr_dev->volcanic.fbcdc_i2i_pipe_count <= PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP);
+   for (uint32_t i = 0U; i < PVR_VOLCANIC_FBCDC_INT_MODE_COUNT; i++)
+      assert(pvr_dev->volcanic.fbcdc_int_i2b_pipes[i] != VK_NULL_HANDLE);
+
+   p_vkDestroyCommandPool(device, pool, NULL);
+   p_vkDestroyBuffer(device, buffer, NULL);
+   p_vkFreeMemory(device, buffer_mem, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   fprintf(stderr, "PASS: GPU copies of FBCDC images with integer and SNORM formats\n");
+}
+
 /* Number of copies between images and their shadows so far. */
 static uint32_t shadow_copies(VkCommandBuffer cb)
 {
@@ -32560,8 +32771,11 @@ static void check_fbcdc_storage_shadow(void)
       { VK_FORMAT_R8G8B8A8_UNORM, 256U, 256U, 2U, 1U, usage, false },
       { VK_FORMAT_R8G8B8A8_UNORM, 256U, 256U, 1U, 2U, usage, false },
       { VK_FORMAT_R8G8B8A8_UNORM, 256U, 256U, 1U, 1U, usage & ~color, false },
+      { VK_FORMAT_R32_UINT, 256U, 256U, 1U, 1U, usage, true },
+      { VK_FORMAT_R8G8B8A8_SNORM, 128U, 128U, 1U, 1U, usage, true },
+      { VK_FORMAT_R16G16B16A16_SINT, 256U, 256U, 1U, 1U, usage, true },
       /* There is no GPU copy for this one. */
-      { VK_FORMAT_R32_UINT, 256U, 256U, 1U, 1U, usage, false },
+      { VK_FORMAT_R5G6B5_UNORM_PACK16, 256U, 256U, 1U, 1U, usage, false },
    };
    for (uint32_t pass = 0U; pass < 2U; pass++) {
       const bool uab = pass == 1U;
@@ -40016,6 +40230,7 @@ int main(void)
    check_fbcdc_coverage_expansion();
    check_fbcdc_b2i_helper_guard();
    check_d32s8_split_dual_fbcdc();
+   check_fbcdc_int_transfer();
    check_fbcdc_storage_shadow();
    check_fbcdc_storage_queues_and_uab();
    check_ext_wait_and_csf5_cdm();

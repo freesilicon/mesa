@@ -345,6 +345,97 @@ bool pvr_volcanic_fbcdc_format_info(VkFormat vk_format,
    return true;
 }
 
+/* The view that copies the texels of a color format without converting them, and
+ * the integer transfer mode for its channel layout.
+ *
+ * SNORM has two encodings of -1.0, which can't be told apart once the texture
+ * unit has converted them to float, so these formats are viewed as SINT. The view
+ * has to have the same FBCDC pixel format and swizzle as the image, which holds
+ * for SNORM and SINT, and for UNORM and UINT. 32-bit floats are never converted,
+ * and have a pixel format of their own.
+ */
+bool pvr_volcanic_fbcdc_int_view(VkFormat vk_format,
+                                 VkFormat *view_format_out,
+                                 uint32_t *mode_out)
+{
+   enum {
+      INT_R8 = PVR_VOLCANIC_FBCDC_INT_MODE_BASE,
+      INT_R8G8,
+      INT_R8G8B8A8,
+      INT_R16,
+      INT_R16G16,
+      INT_R16G16B16A16,
+      INT_R32,
+      INT_R32G32,
+      INT_R32G32B32A32,
+      INT_R10G10B10A2,
+      INT_END,
+   };
+   STATIC_ASSERT(INT_END - INT_R8 == PVR_VOLCANIC_FBCDC_INT_MODE_COUNT);
+
+   VkFormat view_format = vk_format;
+   uint32_t mode;
+   switch (vk_format) {
+#define UNSIGNED_AND_SIGNED(channels)                                          \
+   case VK_FORMAT_##channels##_UNORM:                                          \
+   case VK_FORMAT_##channels##_UINT:                                           \
+      view_format = VK_FORMAT_##channels##_UINT;                               \
+      mode = INT_##channels;                                                   \
+      break;                                                                   \
+   case VK_FORMAT_##channels##_SNORM:                                          \
+   case VK_FORMAT_##channels##_SINT:                                           \
+      view_format = VK_FORMAT_##channels##_SINT;                               \
+      mode = INT_##channels;                                                   \
+      break
+   UNSIGNED_AND_SIGNED(R8);
+   UNSIGNED_AND_SIGNED(R8G8);
+   UNSIGNED_AND_SIGNED(R8G8B8A8);
+   UNSIGNED_AND_SIGNED(R16);
+   UNSIGNED_AND_SIGNED(R16G16);
+   UNSIGNED_AND_SIGNED(R16G16B16A16);
+#undef UNSIGNED_AND_SIGNED
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+   case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+      view_format = VK_FORMAT_R8G8B8A8_UINT;
+      mode = INT_R8G8B8A8;
+      break;
+   case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+      view_format = VK_FORMAT_R8G8B8A8_SINT;
+      mode = INT_R8G8B8A8;
+      break;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+      view_format = VK_FORMAT_A2B10G10R10_UINT_PACK32;
+      mode = INT_R10G10B10A2;
+      break;
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+   case VK_FORMAT_R32_SFLOAT:
+      mode = INT_R32;
+      break;
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32_SINT:
+   case VK_FORMAT_R32G32_SFLOAT:
+      mode = INT_R32G32;
+      break;
+   case VK_FORMAT_R32G32B32A32_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      mode = INT_R32G32B32A32;
+      break;
+   default:
+      return false;
+   }
+   if (view_format_out)
+      *view_format_out = view_format;
+   if (mode_out)
+      *mode_out = mode;
+   return true;
+}
+
 bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
                                           uint32_t *mode_out,
                                           uint32_t *bpp_out)
@@ -353,6 +444,8 @@ bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
    switch (vk_format) {
    case VK_FORMAT_R8G8B8A8_UNORM:
    case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
       mode = 0U;
       bpp = 4U;
       break;
@@ -421,7 +514,10 @@ bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
       bpp = 1U;
       break;
    default:
-      return false;
+      if (!pvr_volcanic_fbcdc_int_view(vk_format, NULL, &mode))
+         return false;
+      bpp = vk_format_get_blocksize(vk_format);
+      break;
    }
    if (mode_out)
       *mode_out = mode;
