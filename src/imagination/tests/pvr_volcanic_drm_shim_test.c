@@ -6234,11 +6234,13 @@ static void check_async_gpu_transfer_and_pipelining(
    p_vkCmdDraw(pipe_cb, 3, 1, 0, 0);
    p_vkCmdEndRenderPass(pipe_cb);
 
-   /* Non-frag barrier -> Pass 3 geometry MUST wait on Pass 2 fragment. */
+   /* Non-frag barrier -> Pass 3 geometry MUST wait on Pass 2 fragment, as uniform
+    * buffer reads aren't checked per draw.
+    */
    const VkMemoryBarrier vs_bar = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+      .dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT,
    };
    p_vkCmdPipelineBarrier(pipe_cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0,
@@ -6493,7 +6495,8 @@ static void check_async_gpu_transfer_and_pipelining(
    outgoing.dependencyCount = ARRAY_SIZE(edges);
    assert(p_vkCreateRenderPass(device, &outgoing, NULL, &dep_rp) == VK_SUCCESS);
    assert(pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
-   assert(pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_wait_frag);
+   assert(pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_hazard_check);
+   assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_wait_frag);
    p_vkDestroyRenderPass(device, dep_rp, NULL);
 
    outgoing.pDependencies = &edges[1];
@@ -6521,11 +6524,11 @@ static void check_async_gpu_transfer_and_pipelining(
    p_vkCmdBeginRenderPass(vtf_cb, &producer, VK_SUBPASS_CONTENTS_INLINE);
    assert(!vtf->current_sub_cmd->geom_wait_frag);
    p_vkCmdEndRenderPass(vtf_cb);
-   assert(vtf->geom_wait_frag_pending);
+   assert(!vtf->geom_wait_frag_pending && vtf->geom_hazard_check_pending);
    p_vkCmdBeginRenderPass(vtf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
-   assert(vtf->current_sub_cmd->geom_wait_frag);
+   assert(vtf->current_sub_cmd->check_geom_hazard);
    p_vkCmdEndRenderPass(vtf_cb);
-   assert(!vtf->geom_wait_frag_pending);
+   assert(!vtf->geom_wait_frag_pending && vtf->geom_hazard_check_pending);
    assert(p_vkEndCommandBuffer(vtf_cb) == VK_SUCCESS);
    p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &vtf_cb);
    p_vkDestroyFramebuffer(device, producer.framebuffer, NULL);
@@ -6534,15 +6537,16 @@ static void check_async_gpu_transfer_and_pipelining(
    edges[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
    assert(p_vkCreateRenderPass(device, &outgoing, NULL, &dep_rp) == VK_SUCCESS);
    assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_wait_frag);
+   assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_hazard_check);
    p_vkDestroyRenderPass(device, dep_rp, NULL);
 
    /* Safe fail-closed geom_wait_frag elision (Phase 1):
     * 1. Attachment-only RenderPass subpass dependency and image barrier
     *    (frag -> ALL_GRAPHICS) with a pure-transform VS elide geom_wait_frag.
-    * 2. Global VkMemoryBarrier, VkBufferMemoryBarrier, VS descriptor use
-    *    (e.g. --vs-sample), vs_writes_memory, vs_reads_global_mem (BDA),
-    *    non-zero/disallowed dstAccessMask, ALL_COMMANDS, SIMULTANEOUS_USE,
-    *    draw_count == 0, and CB boundaries all fail closed.
+    * 2. VS descriptor use (e.g. --vs-sample), vs_writes_memory,
+    *    vs_reads_global_mem (BDA), zero/disallowed dstAccessMask,
+    *    SIMULTANEOUS_USE, draw_count == 0, and CB boundaries all fail closed,
+    *    whatever kind of dependency it is.
     */
    {
       VkSubpassDependency att_only_edge = {
@@ -6561,7 +6565,7 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
       p_vkDestroyRenderPass(device, dep_rp, NULL);
 
-      /* Incoming non-attachment / empty / ALL_COMMANDS / outgoing edges fail closed. */
+      /* Incoming non-attachment / empty / ALL_COMMANDS edges fail closed. */
       att_only_edge.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
       assert(p_vkCreateRenderPass(device, &att_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
       assert(pvr_volcanic_render_pass_from_handle(dep_rp)->geom_wait_frag);
@@ -6581,6 +6585,12 @@ static void check_async_gpu_transfer_and_pipelining(
       att_only_edge.srcSubpass = 0;
       att_only_edge.dstSubpass = VK_SUBPASS_EXTERNAL;
       att_only_edge.dstStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+      assert(p_vkCreateRenderPass(device, &att_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
+      assert(!pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_wait_frag);
+      assert(pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_hazard_check);
+      p_vkDestroyRenderPass(device, dep_rp, NULL);
+
+      att_only_edge.dstAccessMask |= VK_ACCESS_MEMORY_READ_BIT;
       assert(p_vkCreateRenderPass(device, &att_rp_ci, NULL, &dep_rp) == VK_SUCCESS);
       assert(pvr_volcanic_render_pass_from_handle(dep_rp)->external_geom_wait_frag);
       p_vkDestroyRenderPass(device, dep_rp, NULL);
@@ -6629,7 +6639,7 @@ static void check_async_gpu_transfer_and_pipelining(
       VkMemoryBarrier mb = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
          .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-         .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
       };
       VkBufferMemoryBarrier bb = {
          .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -6727,7 +6737,7 @@ static void check_async_gpu_transfer_and_pipelining(
       p_vkCmdEndRenderPass(gwf_cb);
       drv_blend->graphics.vs_reads_global_mem = saved_gm;
 
-      /* Negative 4: global VkMemoryBarrier always fails closed. */
+      /* Negative 4: global VkMemoryBarrier for any read fails closed. */
       p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
                              VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
                              1, &mb, 0, NULL, 0, NULL);
@@ -6738,7 +6748,7 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(drv_gwf->current_sub_cmd->geom_wait_frag);
       p_vkCmdEndRenderPass(gwf_cb);
 
-      /* Negative 5: VkBufferMemoryBarrier always fails closed. */
+      /* Negative 5: VkBufferMemoryBarrier for vertex buffers fails closed. */
       p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0,
                              0, NULL, 1, &bb, 0, NULL);
@@ -6749,7 +6759,7 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(drv_gwf->current_sub_cmd->geom_wait_frag);
       p_vkCmdEndRenderPass(gwf_cb);
 
-      /* Negative 6: empty / storage-write / ALL_COMMANDS image barrier fails closed. */
+      /* Negative 6: image barrier without accesses fails closed. */
       ib.dstAccessMask = 0U;
       p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
                              VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
@@ -6761,15 +6771,16 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(drv_gwf->current_sub_cmd->geom_wait_frag);
       p_vkCmdEndRenderPass(gwf_cb);
 
+      /* Positive 3: storage writes are known per pipeline, too. */
       ib.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
       p_vkCmdPipelineBarrier(gwf_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
                              VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
                              0, NULL, 0, NULL, 1, &ib);
-      assert(drv_gwf->geom_wait_frag_pending);
+      assert(!drv_gwf->geom_wait_frag_pending && drv_gwf->geom_hazard_check_pending);
       p_vkCmdBeginRenderPass(gwf_cb, rp_begin, VK_SUBPASS_CONTENTS_INLINE);
       p_vkCmdBindPipeline(gwf_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, blend_pipe);
       p_vkCmdDraw(gwf_cb, 3, 1, 0, 0);
-      assert(drv_gwf->current_sub_cmd->geom_wait_frag);
+      assert(!drv_gwf->current_sub_cmd->geom_wait_frag);
       p_vkCmdEndRenderPass(gwf_cb);
 
       /* Negative 7: draw_count == 0 pass propagates hazard check forward. */
@@ -22331,6 +22342,30 @@ static int run_imported_bo_sync_file_child(void)
    return 0;
 }
 
+/* Fragment work whose results a geometry or tessellation shader may read. */
+static void record_frag_to_geom_barrier(PFN_vkCmdPipelineBarrier barrier,
+                                        VkCommandBuffer cb)
+{
+   barrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0U, 1U, &(VkMemoryBarrier){
+              .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+              .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+           }, 0U, NULL, 0U, NULL);
+   const struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+   assert(cmd->geom_hazard_check_pending && !cmd->geom_wait_frag_pending);
+}
+
+/* Both the render and the compute job for its GS or tessellation have to wait. */
+static void check_pre_compute_waits_for_frag(VkCommandBuffer cb)
+{
+   const struct pvr_volcanic_sub_cmd *sub =
+      pvr_volcanic_cmd_buffer_from_handle(cb)->current_sub_cmd;
+   assert(sub && sub->type == PVR_SUB_CMD_TYPE_GRAPHICS && sub->gs_pre_compute_sub_cmd);
+   assert(sub->geom_wait_frag);
+   assert(sub->gs_pre_compute_sub_cmd->geom_wait_frag);
+}
+
 static void check_imported_bo_sync_file_skips_ext_drain(void)
 {
    pid_t child = fork();
@@ -22900,6 +22935,24 @@ run_gs_subcmd_batching_child(void)
    assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
    assert(g_gs_batch_spy.compute_submits == 1U);
+
+   /* 7. A render only waits for earlier fragments once it has a GS draw. */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   record_frag_to_geom_barrier(p_vkCmdPipelineBarrier, cb);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, nongs_pipe);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(!pvr_volcanic_cmd_buffer_from_handle(cb)->current_sub_cmd->geom_wait_frag);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, gs_pipe);
+   p_vkCmdDraw(cb, 1U, 1U, 0U, 0U);
+   const struct pvr_volcanic_sub_cmd *gs_sub =
+      pvr_volcanic_cmd_buffer_from_handle(cb)->current_sub_cmd;
+   p_vkCmdEndRendering(cb);
+   assert(gs_sub->geom_wait_frag);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
    pvr_dev->ws->ops = g_gs_batch_spy.orig_ops;
    p_vkDestroyCommandPool(device, cp, NULL);
@@ -30501,6 +30554,30 @@ run_tess_prefix_order_child(const char *bvnc)
           hw_gfx_draws, hw_indirect_size, ovf_indirect_size,
           g_tess_reset_spy.wait_calls_at_submit);
 
+   /* Tessellation may read what earlier fragments wrote. */
+   VkCommandBuffer wait_cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cp, .commandBufferCount = 1U,
+   }, &wait_cb) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(wait_cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   record_frag_to_geom_barrier(p_vkCmdPipelineBarrier, wait_cb);
+   p_vkCmdBeginRenderPass(wait_cb, &(VkRenderPassBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = rp, .framebuffer = fb,
+      .renderArea = { { 0, 0 }, { 64U, 24U } },
+      .clearValueCount = 1U, .pClearValues = &clear,
+   }, VK_SUBPASS_CONTENTS_INLINE);
+   p_vkCmdBindPipeline(wait_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_a);
+   p_vkCmdPushConstants(wait_cb, pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
+   p_vkCmdBindVertexBuffers(wait_cb, 0U, 1U, &vb, &vb_off);
+   p_vkCmdDraw(wait_cb, 6U, 1U, 0U, 0U);
+   check_pre_compute_waits_for_frag(wait_cb);
+   p_vkCmdEndRenderPass(wait_cb);
+   assert(p_vkEndCommandBuffer(wait_cb) == VK_SUCCESS);
+
    p_vkDestroyPipeline(device, p_a, NULL);
    assert(pvr_dev->volcanic.tess_prefix_pipeline == pfx);
    p_vkDestroyPipeline(device, p_b, NULL);
@@ -35346,6 +35423,14 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
    LOAD_DEV(vkCmdDraw);
    LOAD_DEV(vkCmdDispatch);
    LOAD_DEV(vkCmdFillBuffer);
+   LOAD_DEV(vkCmdDrawIndirect);
+   LOAD_DEV(vkCmdExecuteCommands);
+   LOAD_DEV(vkCreateRenderPass2);
+   LOAD_DEV(vkDestroyRenderPass);
+   LOAD_DEV(vkCreateFramebuffer);
+   LOAD_DEV(vkDestroyFramebuffer);
+   LOAD_DEV(vkCmdBeginRenderPass);
+   LOAD_DEV(vkCmdEndRenderPass);
 
    VkImage img;
    VkDeviceMemory img_mem;
@@ -35360,7 +35445,7 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
    assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = 4096U,
-      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
    }, NULL, &buf) == VK_SUCCESS);
    VkMemoryRequirements req;
    p_vkGetBufferMemoryRequirements(device, buf, &req);
@@ -35510,7 +35595,9 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
       { UBO, DIRECT, VK_ACCESS_2_UNIFORM_READ_BIT, true },
       { UBO, DIRECT, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT, true },
       { UBO, DIRECT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, true },
-      { UBO, DIRECT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, true },
+      { UBO, DIRECT, VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT, true },
+      { UBO, DIRECT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, false },
+      { STORAGE_IMAGE, DIRECT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, true },
       { UBO, DIRECT, VK_ACCESS_2_MEMORY_READ_BIT, true },
       /* Work that reads the image can write the uniform buffer. */
       { UBO, DISPATCH_AFTER, 0, true },
@@ -35695,6 +35782,285 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
       }
    }
 
+   /* The same for all kinds of dependencies. Global and buffer dependencies can
+    * cover more than an image, but only through the accesses that they name.
+    */
+   enum { VIA_SUBPASS, VIA_MEMORY, VIA_BUFFER, VIA_IMAGE, VIA_COUNT };
+   enum {
+      THEN_DRAW, THEN_INDIRECT, THEN_DISPATCH, THEN_FILL, THEN_NEW_CB, THEN_PASS,
+      THEN_CHAIN_INDIRECT, THEN_CHAIN_VERTEX, THEN_CHAIN_SHADER, THEN_CHAIN_SUBPASS,
+      THEN_CHAIN_OUTGOING, THEN_SECONDARY, IN_SECONDARY, IN_SIMULTANEOUS_USE, THEN_EMPTY_PASS,
+   };
+   const VkAccessFlags2 dxvk = all_reads | VK_ACCESS_2_SHADER_WRITE_BIT;
+   const struct {
+      uint32_t kind;
+      int then;
+      VkPipelineStageFlags2 dst_stage;
+      VkAccessFlags2 dst_access;
+      bool wait;
+   } dep_cases[] = {
+      /* What DXVK uses after render passes. */
+      { NONE, THEN_DRAW, all_stages, dxvk, false },
+      { UBO, THEN_DRAW, all_stages, dxvk, false },
+      { DYNAMIC_UBO, THEN_DRAW, all_stages, dxvk, false },
+      { UBO, THEN_DRAW, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dxvk, false },
+      { UBO, THEN_PASS, all_stages, dxvk, false },
+      { TEXTURE, THEN_DRAW, all_stages, dxvk, true },
+      { SSBO, THEN_DRAW, all_stages, dxvk, true },
+      { STORAGE_IMAGE, THEN_DRAW, all_stages, dxvk, true },
+      { TEXEL_BUFFER, THEN_DRAW, all_stages, dxvk, true },
+      { TEXTURE, THEN_PASS, all_stages, dxvk, true },
+      { TEXTURE, THEN_EMPTY_PASS, all_stages, dxvk, true },
+      /* Only fragments depend on it. */
+      { TEXTURE, THEN_DRAW, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT, false },
+      /* Accesses that aren't known per pipeline. */
+      { UBO, THEN_INDIRECT, all_stages | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+        dxvk | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, true },
+      { UBO, THEN_INDIRECT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, true },
+      { UBO, THEN_INDIRECT, all_stages, dxvk, true },
+      { UBO, THEN_DRAW, all_stages, dxvk | VK_ACCESS_2_UNIFORM_READ_BIT, true },
+      { NONE, THEN_DRAW, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+        VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT, true },
+      { NONE, THEN_DRAW, VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+        VK_ACCESS_2_INDEX_READ_BIT, true },
+      { NONE, THEN_DRAW, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        VK_ACCESS_2_MEMORY_READ_BIT, true },
+      { NONE, THEN_DRAW, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        VK_ACCESS_2_MEMORY_WRITE_BIT, true },
+      { NONE, THEN_DRAW, all_stages, 0, true },
+      /* Other work depends on the fragments, and geometry on that work. */
+      { UBO, THEN_DISPATCH, all_stages, dxvk, true },
+      { UBO, THEN_FILL, all_stages, dxvk, true },
+      /* So can geometry without any other work in between. */
+      { UBO, THEN_CHAIN_INDIRECT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT, true },
+      { UBO, THEN_CHAIN_VERTEX, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT, true },
+      { UBO, THEN_CHAIN_SUBPASS, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT, true },
+      { UBO, THEN_CHAIN_OUTGOING, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT, true },
+      { UBO, THEN_CHAIN_SHADER, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT, false },
+      { TEXTURE, THEN_CHAIN_SHADER, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT, true },
+      /* What follows isn't known, or may change. */
+      { UBO, THEN_NEW_CB, all_stages, dxvk, true },
+      { UBO, IN_SIMULTANEOUS_USE, all_stages, dxvk, true },
+      /* Secondary command buffers are recorded into the primary one. */
+      { UBO, THEN_SECONDARY, all_stages, dxvk, false },
+      { TEXTURE, THEN_SECONDARY, all_stages, dxvk, true },
+      { UBO, IN_SECONDARY, all_stages, dxvk, false },
+      { TEXTURE, IN_SECONDARY, all_stages, dxvk, true },
+   };
+   const VkAttachmentDescription2 dep_att = {
+      .sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+   };
+   const VkSubpassDescription2 dep_subpass = {
+      .sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+      .colorAttachmentCount = 1U,
+      .pColorAttachments = &(VkAttachmentReference2){
+         .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      },
+   };
+   /* A dependency of the second pass, or a second barrier. */
+   const VkMemoryBarrier2 chain_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+   };
+
+   for (uint32_t i = 0U; i < VIA_COUNT * ARRAY_SIZE(dep_cases); i++) {
+      const uint32_t c = i / VIA_COUNT;
+      const int via = i % VIA_COUNT;
+      const int then = dep_cases[c].then;
+      if (then == IN_SECONDARY && via == VIA_SUBPASS)
+         continue;
+
+      const VkPipelineStageFlags2 src_stage =
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      const VkAccessFlags2 src_access =
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = src_stage, .srcAccessMask = src_access,
+         .dstStageMask = dep_cases[c].dst_stage,
+         .dstAccessMask = dep_cases[c].dst_access,
+      };
+      const VkBufferMemoryBarrier2 bb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = src_stage, .srcAccessMask = src_access,
+         .dstStageMask = dep_cases[c].dst_stage,
+         .dstAccessMask = dep_cases[c].dst_access,
+         .buffer = buf, .size = VK_WHOLE_SIZE,
+      };
+      const VkImageMemoryBarrier2 ib = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = src_stage, .srcAccessMask = src_access,
+         .dstStageMask = dep_cases[c].dst_stage,
+         .dstAccessMask = dep_cases[c].dst_access,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .image = img,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      };
+      const VkDependencyInfo barrier = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = via == VIA_MEMORY, .pMemoryBarriers = &mb,
+         .bufferMemoryBarrierCount = via == VIA_BUFFER, .pBufferMemoryBarriers = &bb,
+         .imageMemoryBarrierCount = via == VIA_IMAGE, .pImageMemoryBarriers = &ib,
+      };
+      VkRenderPass passes[2];
+      VkFramebuffer fbs[2];
+      for (uint32_t p = 0U; p < 2U; p++) {
+         const VkSubpassDependency2 dep = {
+            .sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
+            .pNext = p ? &chain_mb : &mb,
+            .srcSubpass = p && then == THEN_CHAIN_SUBPASS ? VK_SUBPASS_EXTERNAL : 0U,
+            .dstSubpass = p && then == THEN_CHAIN_SUBPASS ? 0U : VK_SUBPASS_EXTERNAL,
+         };
+         assert(p_vkCreateRenderPass2(device, &(VkRenderPassCreateInfo2){
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+            .attachmentCount = 1U, .pAttachments = &dep_att,
+            .subpassCount = 1U, .pSubpasses = &dep_subpass,
+            .dependencyCount = p ? then == THEN_CHAIN_SUBPASS ||
+                                      then == THEN_CHAIN_OUTGOING
+                                 : via == VIA_SUBPASS,
+            .pDependencies = &dep,
+         }, NULL, &passes[p]) == VK_SUCCESS);
+         assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .renderPass = passes[p], .attachmentCount = 1U, .pAttachments = &view,
+            .width = 64U, .height = 64U, .layers = 1U,
+         }, NULL, &fbs[p]) == VK_SUCCESS);
+      }
+      VkCommandBuffer cb = VK_NULL_HANDLE, sec = VK_NULL_HANDLE;
+      VkCommandBufferAllocateInfo cb_alloc = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = pool, .commandBufferCount = 1U,
+      };
+      assert(p_vkAllocateCommandBuffers(device, &cb_alloc, &cb) == VK_SUCCESS);
+      cb_alloc.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+      assert(p_vkAllocateCommandBuffers(device, &cb_alloc, &sec) == VK_SUCCESS);
+      struct pvr_volcanic_cmd_buffer *drv = pvr_volcanic_cmd_buffer_from_handle(cb);
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = then == IN_SIMULTANEOUS_USE
+                     ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT : 0U,
+      }) == VK_SUCCESS);
+      if (then == THEN_SECONDARY || then == IN_SECONDARY) {
+         const bool inside = then == THEN_SECONDARY;
+         assert(p_vkBeginCommandBuffer(sec, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = inside ? VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT : 0U,
+            .pInheritanceInfo = &(VkCommandBufferInheritanceInfo){
+               .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+               .renderPass = inside ? passes[1] : VK_NULL_HANDLE,
+            },
+         }) == VK_SUCCESS);
+         if (inside) {
+            p_vkCmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                pipes[dep_cases[c].kind]);
+            p_vkCmdDraw(sec, 3U, 1U, 0U, 0U);
+         } else {
+            p_vkCmdPipelineBarrier2(sec, &barrier);
+         }
+         assert(p_vkEndCommandBuffer(sec) == VK_SUCCESS);
+      }
+
+      VkRenderPassBeginInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = passes[0], .framebuffer = fbs[0],
+         .renderArea = { { 0, 0 }, { 64U, 64U } },
+         .clearValueCount = 1U, .pClearValues = &(VkClearValue){ { { 0 } } },
+      };
+      p_vkCmdBeginRenderPass(cb, &rp, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(!drv->current_sub_cmd->geom_wait_frag);
+      p_vkCmdEndRenderPass(cb);
+      if (then == IN_SECONDARY)
+         p_vkCmdExecuteCommands(cb, 1U, &sec);
+      else if (via != VIA_SUBPASS)
+         p_vkCmdPipelineBarrier2(cb, &barrier);
+
+      rp.renderPass = passes[1];
+      rp.framebuffer = fbs[1];
+      if (then == THEN_DISPATCH) {
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, comp);
+         p_vkCmdDispatch(cb, 1U, 1U, 1U);
+      } else if (then == THEN_FILL) {
+         p_vkCmdFillBuffer(cb, buf, 0U, 256U, 0U);
+      } else if (then == THEN_PASS) {
+         p_vkCmdBeginRenderPass(cb, &rp, VK_SUBPASS_CONTENTS_INLINE);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[UBO]);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         assert(!drv->current_sub_cmd->geom_wait_frag);
+         p_vkCmdEndRenderPass(cb);
+      } else if (then == THEN_EMPTY_PASS) {
+         p_vkCmdBeginRenderPass(cb, &rp, VK_SUBPASS_CONTENTS_INLINE);
+         p_vkCmdEndRenderPass(cb);
+      } else if (then == THEN_CHAIN_INDIRECT || then == THEN_CHAIN_VERTEX ||
+                 then == THEN_CHAIN_SHADER) {
+         VkMemoryBarrier2 next = chain_mb;
+         if (then == THEN_CHAIN_INDIRECT) {
+            next.dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+            next.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+         } else if (then == THEN_CHAIN_SHADER) {
+            next.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+            next.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+         }
+         p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1U, .pMemoryBarriers = &next,
+         });
+      }
+
+      bool wait;
+      if (then == THEN_NEW_CB) {
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         wait = drv->geom_wait_frag_pending;
+      } else {
+         p_vkCmdBeginRenderPass(cb, &rp,
+                                then == THEN_SECONDARY
+                                   ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS
+                                   : VK_SUBPASS_CONTENTS_INLINE);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             pipes[dep_cases[c].kind]);
+         if (then == THEN_SECONDARY)
+            p_vkCmdExecuteCommands(cb, 1U, &sec);
+         else if (then == THEN_INDIRECT || then == THEN_CHAIN_INDIRECT)
+            p_vkCmdDrawIndirect(cb, buf, 0U, 1U, 16U);
+         else
+            p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         const struct pvr_volcanic_sub_cmd *sub = drv->current_sub_cmd;
+         assert(sub && sub->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+         p_vkCmdEndRenderPass(cb);
+         wait = sub->geom_wait_frag;
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      }
+      if (wait != dep_cases[c].wait)
+         fprintf(stderr, "geom_wait_frag dependency case %u via %d: got %d\n",
+                 c, via, wait);
+      assert(wait == dep_cases[c].wait);
+
+      for (uint32_t p = 0U; p < 2U; p++) {
+         p_vkDestroyFramebuffer(device, fbs[p], NULL);
+         p_vkDestroyRenderPass(device, passes[p], NULL);
+      }
+   }
+
    p_vkDestroyCommandPool(device, pool, NULL);
    p_vkDestroyPipeline(device, comp, NULL);
    for (uint32_t i = 0U; i < KIND_COUNT; i++)
@@ -35711,7 +36077,7 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
    p_vkFreeMemory(device, img_mem, NULL);
    p_vkDestroyDevice(device, NULL);
    p_vkDestroyInstance(instance, NULL);
-   fprintf(stderr, "PASS: geom_wait_frag for image barriers (%s)\n", bvnc);
+   fprintf(stderr, "PASS: geom_wait_frag for dependencies (%s)\n", bvnc);
 }
 
 struct test_ubo_dma {
@@ -37233,8 +37599,8 @@ static void check_dynamic_render_smart_barrier_split(void)
    });
    assert(!drv->geom_wait_frag_pending);
    /* 1d. TRANSFER -> VERTEX_SHADER buffer barrier: does not split dynamic
-    *     rendering, but sets geom_wait_frag_pending because 3D-executed
-    *     transfers run on the fragment pipeline.
+    *     rendering, but later draws are checked because 3D-executed transfers
+    *     run on the fragment pipeline.
     */
    bb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
    bb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -37244,7 +37610,7 @@ static void check_dynamic_render_smart_barrier_split(void)
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
       .bufferMemoryBarrierCount = 1U, .pBufferMemoryBarriers = &bb,
    });
-   assert(drv->geom_wait_frag_pending);
+   assert(!drv->geom_wait_frag_pending && drv->geom_hazard_check_pending);
    /* 1a. Pure execution-only barrier (does not split dynamic rendering; still
     *     conservatively sets geom_wait_frag_pending because vkCmdPipelineBarrier
     *     strips stages when all barrier counts are 0).
@@ -38567,6 +38933,7 @@ run_direct_gs_hw_indirect_child(void)
    LOAD_DEV(vkCmdSetScissor);
    LOAD_DEV(vkCmdBindIndexBuffer);
    LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCmdPipelineBarrier);
    LOAD_DEV(vkCmdDrawIndexed);
 
    struct pvr_device *pvr_dev = pvr_device_from_handle(device);
@@ -39034,15 +39401,19 @@ run_direct_gs_hw_indirect_child(void)
    p_vkCmdEndRendering(cb);
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
-   /* 4. Indexed primitive restart + OOB index zeroing uses fused GPU-indirect path. */
+   /* 4. Indexed primitive restart + OOB index zeroing uses fused GPU-indirect path,
+    * which waits for earlier fragments.
+    */
    assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
    assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   record_frag_to_geom_barrier(p_vkCmdPipelineBarrier, cb);
    p_vkCmdBeginRendering(cb, &ri);
    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, tri_pr_pipe);
    p_vkCmdSetViewport(cb, 0U, 1U, &vp);
    p_vkCmdSetScissor(cb, 0U, 1U, &sc);
    p_vkCmdBindIndexBuffer(cb, ibo, 0U, VK_INDEX_TYPE_UINT16);
    p_vkCmdDrawIndexed(cb, 6U, 1U, 0U, 0, 0U);
+   check_pre_compute_waits_for_frag(cb);
    struct pvr_volcanic_sub_cmd *gs_sub_pr =
       drv_cb->current_sub_cmd->gs_pre_compute_sub_cmd;
    assert(gs_sub_pr != NULL);

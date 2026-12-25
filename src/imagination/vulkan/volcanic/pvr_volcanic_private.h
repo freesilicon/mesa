@@ -570,6 +570,14 @@ struct pvr_volcanic_render_pass {
    bool has_load_load_op;
    bool geom_wait_frag;
    bool external_geom_wait_frag;
+   /* Like external_geom_wait_frag, but only for draws that may access memory
+    * through descriptors or pointers before rasterization.
+    */
+   bool external_geom_hazard_check;
+   /* A dependency that doesn't name fragment work itself, but may continue one
+    * that does with accesses that aren't checked per draw.
+    */
+   bool geom_chain_dep;
    /* PVR_VOLCANIC_LANE_* that external dependencies make wait, before and
     * after the render pass.
     */
@@ -694,6 +702,63 @@ pvr_volcanic_barrier_src_includes_frag(VkPipelineStageFlags2 src_stages)
                        VK_PIPELINE_STAGE_2_BLIT_BIT |
                        VK_PIPELINE_STAGE_2_RESOLVE_BIT |
                        VK_PIPELINE_STAGE_2_CLEAR_BIT)) != 0ULL;
+}
+
+/* Whether draws can be checked one by one for accesses that a dependency from
+ * fragment work covers. The accesses matter here, not the stages: a dependency
+ * only makes memory visible to the accesses it names, and all shader accesses
+ * except uniform buffer reads are known per pipeline. Attachments are only
+ * accessed by fragment work. Compute and transfer work gets its own
+ * sub-command, before which a pending check turns into a wait.
+ *
+ * Fail closed on vertex, index, indirect, uniform, transform feedback and
+ * generic memory accesses, and if there are none, as the dependency may be
+ * part of a chain.
+ */
+static inline bool
+pvr_volcanic_access_allows_geom_hazard_check(VkAccessFlags2 dst_access)
+{
+   const VkAccessFlags2 allowed = PVR_VOLCANIC_ATTACHMENT_ONLY_ACCESS |
+                                  VK_ACCESS_2_TRANSFER_READ_BIT |
+                                  VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                                  VK_ACCESS_2_SHADER_READ_BIT |
+                                  VK_ACCESS_2_SHADER_WRITE_BIT |
+                                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                                  VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+   return dst_access != 0ULL && (dst_access & ~allowed) == 0ULL;
+}
+
+/* How geometry depends on earlier fragments because of a dependency:
+ * only if it continues one that is still checked per draw,
+ */
+#define PVR_VOLCANIC_GEOM_DEP_CHAIN BITFIELD_BIT(0)
+/* only for draws that may access memory in their shaders, */
+#define PVR_VOLCANIC_GEOM_DEP_CHECK BITFIELD_BIT(1)
+/* or always. */
+#define PVR_VOLCANIC_GEOM_DEP_WAIT BITFIELD_BIT(2)
+
+static inline uint8_t
+pvr_volcanic_geom_dependency(VkPipelineStageFlags2 src_stages,
+                             VkPipelineStageFlags2 dst_stages,
+                             VkAccessFlags2 dst_access)
+{
+   if (dst_stages == VK_PIPELINE_STAGE_2_NONE ||
+       pvr_volcanic_stages_are_frag_only(dst_stages))
+      return 0U;
+
+   const bool check = pvr_volcanic_access_allows_geom_hazard_check(dst_access);
+   if (pvr_volcanic_barrier_src_includes_frag(src_stages))
+      return check ? PVR_VOLCANIC_GEOM_DEP_CHECK : PVR_VOLCANIC_GEOM_DEP_WAIT;
+
+   /* E.g. fragment to compute, then compute to indirect draw. The per-draw
+    * check for the first doesn't know about the arguments.
+    */
+   if (check || src_stages == VK_PIPELINE_STAGE_2_NONE ||
+       src_stages == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
+      return 0U;
+   return PVR_VOLCANIC_GEOM_DEP_CHAIN;
 }
 
 /* Jobs of the same lane always run in order. Application dispatches and

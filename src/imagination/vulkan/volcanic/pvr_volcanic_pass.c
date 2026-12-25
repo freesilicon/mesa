@@ -877,25 +877,25 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          pass->da_after_src_access |= src_acc;
          pass->da_after_dst_access |= dst_acc;
       }
-      if (pvr_volcanic_barrier_src_includes_frag(src) &&
-          dst != VK_PIPELINE_STAGE_2_NONE &&
-          !pvr_volcanic_stages_are_frag_only(dst)) {
-         const VkAccessFlags2 dst_acc =
-            mb ? mb->dstAccessMask : (VkAccessFlags2)dep->dstAccessMask;
+
+      const uint8_t geom_dep = pvr_volcanic_geom_dependency(src, dst, dst_acc);
+      if (geom_dep & PVR_VOLCANIC_GEOM_DEP_CHAIN) {
+         pass->geom_chain_dep = true;
+      } else if (dep->dstSubpass == VK_SUBPASS_EXTERNAL) {
+         /* An outgoing dependency orders the next kick, not this pass's
+          * geometry. A pass can have both incoming and outgoing edges.
+          */
+         if (geom_dep & PVR_VOLCANIC_GEOM_DEP_CHECK)
+            pass->external_geom_hazard_check = true;
+         if (geom_dep & PVR_VOLCANIC_GEOM_DEP_WAIT)
+            pass->external_geom_wait_frag = true;
+      } else if (geom_dep) {
          const bool attachment_only =
-            dep->dstSubpass != VK_SUBPASS_EXTERNAL &&
             dst_acc != 0ULL &&
             (dst_acc & ~PVR_VOLCANIC_ATTACHMENT_ONLY_ACCESS) == 0ULL &&
             pvr_volcanic_stages_are_graphics_only(dst);
-         if (!attachment_only) {
-            /* An outgoing dependency orders the next kick, not this pass's
-             * geometry. A pass can have both incoming and outgoing edges.
-             */
-            if (dep->dstSubpass == VK_SUBPASS_EXTERNAL)
-               pass->external_geom_wait_frag = true;
-            else
-               pass->geom_wait_frag = true;
-         }
+         if (!attachment_only)
+            pass->geom_wait_frag = true;
       }
    }
 
