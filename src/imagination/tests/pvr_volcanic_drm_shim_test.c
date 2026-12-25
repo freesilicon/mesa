@@ -77,7 +77,7 @@ test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
          uint32_t w0 = 0U, w1 = 0U;
          memcpy(&w0, blob + off, sizeof(w0));
          memcpy(&w1, blob + off + 4U, sizeof(w1));
-         if (w0 == magic && w1 == 40U) {
+         if (w0 == magic && w1 == 41U) {
             out_entries[n++] = (struct test_cache_entry){
                .data_size_off = data_sz_off,
                .data_off = off,
@@ -86,6 +86,7 @@ test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
          }
       }
       off += data_sz;
+      off = ALIGN_POT(off, 4U);
    }
    return n;
 }
@@ -12407,8 +12408,8 @@ static int run_shim_test_cache(enum fence_mode mode,
          const size_t cs_hdr_sz = pvc_e.data_size - cs_bin_sz;
          printf("CACHE_SIZE gfx_plus_cs: total=%zu B gfx_hdr=%zu B (vs=%u fs=%u aliases=%zu) cs_hdr=%zu B (bin=%u)\n",
                 blob_sz, gfx_hdr_sz, vs_sz, fs_sz, n_pvg, cs_hdr_sz, cs_bin_sz);
-         assert(gfx_hdr_sz < 260U); /* old fixed header was 1144 B */
-         assert(cs_hdr_sz < 260U);  /* old fixed header was 1588 B */
+         assert(gfx_hdr_sz < 360U); /* old fixed header was 1144 B */
+         assert(cs_hdr_sz < 360U);  /* old fixed header was 1588 B */
 
          uint8_t *mut = malloc(blob_sz);
          assert(mut != NULL);
@@ -34172,6 +34173,1097 @@ static void check_fbcdc_storage_queues_and_uab(void)
    fprintf(stderr, "PASS: storage shadows with two queues and update after bind\n");
 }
 
+/* glslangValidator -V: imageLoad of a readonly storage image into an SSBO. */
+
+static const uint32_t storage_load_spv[] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000020u, 0x00000000u, 0x00020011u,
+   0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+   0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000005u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x00000014u, 0x00060010u, 0x00000004u,
+   0x00000011u, 0x00000008u, 0x00000008u, 0x00000001u, 0x00030003u, 0x00000002u,
+   0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u,
+   0x00000008u, 0x00000042u, 0x00040006u, 0x00000008u, 0x00000000u, 0x00000076u,
+   0x00030005u, 0x0000000au, 0x00000000u, 0x00030005u, 0x0000000fu, 0x00676d69u,
+   0x00080005u, 0x00000014u, 0x475f6c67u, 0x61626f6cu, 0x766e496cu, 0x7461636fu,
+   0x496e6f69u, 0x00000044u, 0x00030047u, 0x00000008u, 0x00000003u, 0x00050048u,
+   0x00000008u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x0000000au,
+   0x00000021u, 0x00000001u, 0x00040047u, 0x0000000au, 0x00000022u, 0x00000000u,
+   0x00030047u, 0x0000000fu, 0x00000018u, 0x00040047u, 0x0000000fu, 0x00000021u,
+   0x00000000u, 0x00040047u, 0x0000000fu, 0x00000022u, 0x00000000u, 0x00040047u,
+   0x00000014u, 0x0000000bu, 0x0000001cu, 0x00040047u, 0x0000001fu, 0x0000000bu,
+   0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u,
+   0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u,
+   0x00000004u, 0x0003001eu, 0x00000008u, 0x00000007u, 0x00040020u, 0x00000009u,
+   0x00000002u, 0x00000008u, 0x0004003bu, 0x00000009u, 0x0000000au, 0x00000002u,
+   0x00040015u, 0x0000000bu, 0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000bu,
+   0x0000000cu, 0x00000000u, 0x00090019u, 0x0000000du, 0x00000006u, 0x00000001u,
+   0x00000000u, 0x00000000u, 0x00000000u, 0x00000002u, 0x00000004u, 0x00040020u,
+   0x0000000eu, 0x00000000u, 0x0000000du, 0x0004003bu, 0x0000000eu, 0x0000000fu,
+   0x00000000u, 0x00040015u, 0x00000011u, 0x00000020u, 0x00000000u, 0x00040017u,
+   0x00000012u, 0x00000011u, 0x00000003u, 0x00040020u, 0x00000013u, 0x00000001u,
+   0x00000012u, 0x0004003bu, 0x00000013u, 0x00000014u, 0x00000001u, 0x00040017u,
+   0x00000015u, 0x00000011u, 0x00000002u, 0x00040017u, 0x00000018u, 0x0000000bu,
+   0x00000002u, 0x00040020u, 0x0000001bu, 0x00000002u, 0x00000007u, 0x0004002bu,
+   0x00000011u, 0x0000001du, 0x00000008u, 0x0004002bu, 0x00000011u, 0x0000001eu,
+   0x00000001u, 0x0006002cu, 0x00000012u, 0x0000001fu, 0x0000001du, 0x0000001du,
+   0x0000001eu, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u,
+   0x000200f8u, 0x00000005u, 0x0004003du, 0x0000000du, 0x00000010u, 0x0000000fu,
+   0x0004003du, 0x00000012u, 0x00000016u, 0x00000014u, 0x0007004fu, 0x00000015u,
+   0x00000017u, 0x00000016u, 0x00000016u, 0x00000000u, 0x00000001u, 0x0004007cu,
+   0x00000018u, 0x00000019u, 0x00000017u, 0x00050062u, 0x00000007u, 0x0000001au,
+   0x00000010u, 0x00000019u, 0x00050041u, 0x0000001bu, 0x0000001cu, 0x0000000au,
+   0x0000000cu, 0x0003003eu, 0x0000001cu, 0x0000001au, 0x000100fdu, 0x00010038u,
+};
+
+/* glslangValidator -V: imageStore through a non-constant array index. */
+
+static const uint32_t storage_dyn_spv[] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000026u, 0x00000000u, 0x00020011u,
+   0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+   0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000005u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x0000001au, 0x00060010u, 0x00000004u,
+   0x00000011u, 0x00000008u, 0x00000008u, 0x00000001u, 0x00030003u, 0x00000002u,
+   0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00040005u,
+   0x0000000cu, 0x73676d69u, 0x00000000u, 0x00030005u, 0x0000000du, 0x00000050u,
+   0x00040006u, 0x0000000du, 0x00000000u, 0x00000069u, 0x00030005u, 0x0000000fu,
+   0x00006370u, 0x00080005u, 0x0000001au, 0x475f6c67u, 0x61626f6cu, 0x766e496cu,
+   0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00040047u, 0x0000000cu, 0x00000021u,
+   0x00000000u, 0x00040047u, 0x0000000cu, 0x00000022u, 0x00000000u, 0x00030047u,
+   0x0000000du, 0x00000002u, 0x00050048u, 0x0000000du, 0x00000000u, 0x00000023u,
+   0x00000000u, 0x00040047u, 0x0000001au, 0x0000000bu, 0x0000001cu, 0x00040047u,
+   0x00000025u, 0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u,
+   0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00090019u,
+   0x00000007u, 0x00000006u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u,
+   0x00000002u, 0x00000004u, 0x00040015u, 0x00000008u, 0x00000020u, 0x00000000u,
+   0x0004002bu, 0x00000008u, 0x00000009u, 0x00000002u, 0x0004001cu, 0x0000000au,
+   0x00000007u, 0x00000009u, 0x00040020u, 0x0000000bu, 0x00000000u, 0x0000000au,
+   0x0004003bu, 0x0000000bu, 0x0000000cu, 0x00000000u, 0x0003001eu, 0x0000000du,
+   0x00000008u, 0x00040020u, 0x0000000eu, 0x00000009u, 0x0000000du, 0x0004003bu,
+   0x0000000eu, 0x0000000fu, 0x00000009u, 0x00040015u, 0x00000010u, 0x00000020u,
+   0x00000001u, 0x0004002bu, 0x00000010u, 0x00000011u, 0x00000000u, 0x00040020u,
+   0x00000012u, 0x00000009u, 0x00000008u, 0x00040020u, 0x00000015u, 0x00000000u,
+   0x00000007u, 0x00040017u, 0x00000018u, 0x00000008u, 0x00000003u, 0x00040020u,
+   0x00000019u, 0x00000001u, 0x00000018u, 0x0004003bu, 0x00000019u, 0x0000001au,
+   0x00000001u, 0x00040017u, 0x0000001bu, 0x00000008u, 0x00000002u, 0x00040017u,
+   0x0000001eu, 0x00000010u, 0x00000002u, 0x00040017u, 0x00000020u, 0x00000006u,
+   0x00000004u, 0x0004002bu, 0x00000006u, 0x00000021u, 0x3f800000u, 0x0007002cu,
+   0x00000020u, 0x00000022u, 0x00000021u, 0x00000021u, 0x00000021u, 0x00000021u,
+   0x0004002bu, 0x00000008u, 0x00000023u, 0x00000008u, 0x0004002bu, 0x00000008u,
+   0x00000024u, 0x00000001u, 0x0006002cu, 0x00000018u, 0x00000025u, 0x00000023u,
+   0x00000023u, 0x00000024u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u,
+   0x00000003u, 0x000200f8u, 0x00000005u, 0x00050041u, 0x00000012u, 0x00000013u,
+   0x0000000fu, 0x00000011u, 0x0004003du, 0x00000008u, 0x00000014u, 0x00000013u,
+   0x00050041u, 0x00000015u, 0x00000016u, 0x0000000cu, 0x00000014u, 0x0004003du,
+   0x00000007u, 0x00000017u, 0x00000016u, 0x0004003du, 0x00000018u, 0x0000001cu,
+   0x0000001au, 0x0007004fu, 0x0000001bu, 0x0000001du, 0x0000001cu, 0x0000001cu,
+   0x00000000u, 0x00000001u, 0x0004007cu, 0x0000001eu, 0x0000001fu, 0x0000001du,
+   0x00040063u, 0x00000017u, 0x0000001fu, 0x00000022u, 0x000100fdu, 0x00010038u,
+};
+
+/* glslangValidator -V: imageStore to binding 0. */
+
+static const uint32_t storage_store_spv[] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x0000001bu, 0x00000000u, 0x00020011u,
+   0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+   0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000005u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000eu, 0x00060010u, 0x00000004u,
+   0x00000011u, 0x00000008u, 0x00000008u, 0x00000001u, 0x00030003u, 0x00000002u,
+   0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u,
+   0x00000009u, 0x00676d69u, 0x00080005u, 0x0000000eu, 0x475f6c67u, 0x61626f6cu,
+   0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00040047u, 0x00000009u,
+   0x00000021u, 0x00000000u, 0x00040047u, 0x00000009u, 0x00000022u, 0x00000000u,
+   0x00040047u, 0x0000000eu, 0x0000000bu, 0x0000001cu, 0x00040047u, 0x0000001au,
+   0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
+   0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00090019u, 0x00000007u,
+   0x00000006u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000002u,
+   0x00000004u, 0x00040020u, 0x00000008u, 0x00000000u, 0x00000007u, 0x0004003bu,
+   0x00000008u, 0x00000009u, 0x00000000u, 0x00040015u, 0x0000000bu, 0x00000020u,
+   0x00000000u, 0x00040017u, 0x0000000cu, 0x0000000bu, 0x00000003u, 0x00040020u,
+   0x0000000du, 0x00000001u, 0x0000000cu, 0x0004003bu, 0x0000000du, 0x0000000eu,
+   0x00000001u, 0x00040017u, 0x0000000fu, 0x0000000bu, 0x00000002u, 0x00040015u,
+   0x00000012u, 0x00000020u, 0x00000001u, 0x00040017u, 0x00000013u, 0x00000012u,
+   0x00000002u, 0x00040017u, 0x00000015u, 0x00000006u, 0x00000004u, 0x0004002bu,
+   0x00000006u, 0x00000016u, 0x3f800000u, 0x0007002cu, 0x00000015u, 0x00000017u,
+   0x00000016u, 0x00000016u, 0x00000016u, 0x00000016u, 0x0004002bu, 0x0000000bu,
+   0x00000018u, 0x00000008u, 0x0004002bu, 0x0000000bu, 0x00000019u, 0x00000001u,
+   0x0006002cu, 0x0000000cu, 0x0000001au, 0x00000018u, 0x00000018u, 0x00000019u,
+   0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+   0x00000005u, 0x0004003du, 0x00000007u, 0x0000000au, 0x00000009u, 0x0004003du,
+   0x0000000cu, 0x00000010u, 0x0000000eu, 0x0007004fu, 0x0000000fu, 0x00000011u,
+   0x00000010u, 0x00000010u, 0x00000000u, 0x00000001u, 0x0004007cu, 0x00000013u,
+   0x00000014u, 0x00000011u, 0x00040063u, 0x0000000au, 0x00000014u, 0x00000017u,
+   0x000100fdu, 0x00010038u,
+};
+
+/* Unused STORAGE_IMAGE bindings stay untouched, readonly loads decompress
+ * without dirtying the shadow, writable stores still round-trip, dynamic
+ * indices fail closed, and the pipeline cache keeps the per-binding masks.
+ */
+static void check_fbcdc_storage_binding_usage(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) >= 0);
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &(VkPhysicalDeviceVulkan13Features){
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+         .dynamicRendering = VK_TRUE,
+      },
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueCount = 1U,
+         .pQueuePriorities = &(float){ 1.0f },
+      },
+      .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
+         .shaderStorageImageWriteWithoutFormat = VK_TRUE,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreateDescriptorPool);
+   LOAD_DEV(vkDestroyDescriptorPool);
+   LOAD_DEV(vkAllocateDescriptorSets);
+   LOAD_DEV(vkUpdateDescriptorSets);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateComputePipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkCreatePipelineCache);
+   LOAD_DEV(vkDestroyPipelineCache);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdBindDescriptorSets);
+   LOAD_DEV(vkCmdDispatch);
+   LOAD_DEV(vkCmdPushConstants);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   if (!pvr_dev->volcanic.fbcdc_table)
+      inject_fbcdc_heap(pvr_dev);
+
+   const VkImageUsageFlags usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT;
+   VkImage images[2];
+   VkDeviceMemory mems[2];
+   VkImageView views[2];
+   const struct pvr_image *img[2];
+   for (uint32_t i = 0U; i < 2U; i++) {
+      create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
+                              p_vkAllocateMemory, p_vkBindImageMemory,
+                              p_vkCreateImageView, device, 0U,
+                              VK_FORMAT_R8G8B8A8_UNORM, usage,
+                              VK_IMAGE_ASPECT_COLOR_BIT, 1U,
+                              &images[i], &mems[i], &views[i]);
+      img[i] = pvr_image_from_handle(images[i]);
+      assert(img[i]->fbcdc.storage_id);
+   }
+
+   VkBuffer ssbo;
+   assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 256U,
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+   }, NULL, &ssbo) == VK_SUCCESS);
+   VkMemoryRequirements ssbo_req;
+   p_vkGetBufferMemoryRequirements(device, ssbo, &ssbo_req);
+   uint32_t ssbo_idx = 0U;
+   while (!(ssbo_req.memoryTypeBits & (1U << ssbo_idx)))
+      ssbo_idx++;
+   VkDeviceMemory ssbo_mem;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = ssbo_req.size,
+      .memoryTypeIndex = ssbo_idx,
+   }, NULL, &ssbo_mem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, ssbo, ssbo_mem, 0U) == VK_SUCCESS);
+
+   VkDescriptorSetLayout shared_dsl, load_dsl, dyn_dsl, store_dsl;
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 3U,
+      .pBindings = (VkDescriptorSetLayoutBinding[]){
+         { 0U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+         { 1U, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+         { 2U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+      },
+   }, NULL, &shared_dsl) == VK_SUCCESS);
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 2U,
+      .pBindings = (VkDescriptorSetLayoutBinding[]){
+         { 0U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+         { 1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+      },
+   }, NULL, &load_dsl) == VK_SUCCESS);
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1U,
+      .pBindings = (VkDescriptorSetLayoutBinding[]){
+         { 0U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2U, VK_SHADER_STAGE_COMPUTE_BIT },
+      },
+   }, NULL, &dyn_dsl) == VK_SUCCESS);
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1U,
+      .pBindings = (VkDescriptorSetLayoutBinding[]){
+         { 0U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+      },
+   }, NULL, &store_dsl) == VK_SUCCESS);
+
+   VkDescriptorPool dpool;
+   assert(p_vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 4U,
+      .poolSizeCount = 3U,
+      .pPoolSizes = (VkDescriptorPoolSize[]){
+         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6U },
+         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1U },
+         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U },
+      },
+   }, NULL, &dpool) == VK_SUCCESS);
+   VkDescriptorSet sets[4];
+   assert(p_vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = dpool,
+      .descriptorSetCount = 4U,
+      .pSetLayouts = (VkDescriptorSetLayout[]){ shared_dsl, load_dsl, dyn_dsl, store_dsl },
+   }, sets) == VK_SUCCESS);
+
+#define WRITE_IMG(set, b, t, v, n)                                            \
+   (VkWriteDescriptorSet){                                                    \
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,         \
+      .dstBinding = b, .descriptorCount = n,                                  \
+      .descriptorType = VK_DESCRIPTOR_TYPE_##t,                               \
+      .pImageInfo = v,                                                        \
+   }
+   const VkDescriptorImageInfo shared_imgs[] = {
+      { .imageView = views[0], .imageLayout = VK_IMAGE_LAYOUT_GENERAL },
+      { .imageView = views[0], .imageLayout = VK_IMAGE_LAYOUT_GENERAL },
+      { .imageView = views[1], .imageLayout = VK_IMAGE_LAYOUT_GENERAL },
+   };
+   const VkDescriptorImageInfo load_img = {
+      .imageView = views[0], .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkDescriptorImageInfo dyn_imgs[] = {
+      { .imageView = views[0], .imageLayout = VK_IMAGE_LAYOUT_GENERAL },
+      { .imageView = views[1], .imageLayout = VK_IMAGE_LAYOUT_GENERAL },
+   };
+   const VkDescriptorImageInfo store_img = {
+      .imageView = views[0], .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   p_vkUpdateDescriptorSets(device, 7U, (VkWriteDescriptorSet[]){
+      WRITE_IMG(sets[0], 0U, STORAGE_IMAGE, &shared_imgs[0], 1U),
+      WRITE_IMG(sets[0], 1U, SAMPLED_IMAGE, &shared_imgs[1], 1U),
+      WRITE_IMG(sets[0], 2U, STORAGE_IMAGE, &shared_imgs[2], 1U),
+      WRITE_IMG(sets[1], 0U, STORAGE_IMAGE, &load_img, 1U),
+      WRITE_IMG(sets[2], 0U, STORAGE_IMAGE, dyn_imgs, 2U),
+      WRITE_IMG(sets[3], 0U, STORAGE_IMAGE, &store_img, 1U),
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = sets[1],
+         .dstBinding = 1U,
+         .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &(VkDescriptorBufferInfo){
+            .buffer = ssbo, .range = 256U,
+         },
+      },
+   }, 0U, NULL);
+
+   VkShaderModule copy_mod, load_mod, dyn_mod, store_mod;
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(storage_copy_spv), .pCode = storage_copy_spv,
+   }, NULL, &copy_mod) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(storage_load_spv), .pCode = storage_load_spv,
+   }, NULL, &load_mod) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(storage_dyn_spv), .pCode = storage_dyn_spv,
+   }, NULL, &dyn_mod) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(storage_store_spv), .pCode = storage_store_spv,
+   }, NULL, &store_mod) == VK_SUCCESS);
+
+   VkPipelineCache cache;
+   assert(p_vkCreatePipelineCache(device, &(VkPipelineCacheCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+   }, NULL, &cache) == VK_SUCCESS);
+
+   VkPipelineLayout layouts[4];
+   VkPipeline pipes[4];
+   const VkDescriptorSetLayout dsls[] = { shared_dsl, load_dsl, dyn_dsl, store_dsl };
+   const VkShaderModule mods[] = { copy_mod, load_mod, dyn_mod, store_mod };
+   for (uint32_t i = 0U; i < 4U; i++) {
+      VkPushConstantRange pcr = {
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 4U,
+      };
+      assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1U,
+         .pSetLayouts = &dsls[i],
+         .pushConstantRangeCount = i == 2U ? 1U : 0U,
+         .pPushConstantRanges = i == 2U ? &pcr : NULL,
+      }, NULL, &layouts[i]) == VK_SUCCESS);
+      assert(p_vkCreateComputePipelines(device, cache, 1U,
+                                        &(VkComputePipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = mods[i],
+            .pName = "main",
+         },
+         .layout = layouts[i],
+      }, NULL, &pipes[i]) == VK_SUCCESS);
+   }
+
+   const struct pvr_volcanic_pipeline *load_pipe =
+      pvr_volcanic_pipeline_from_handle(pipes[1]);
+   const struct pvr_volcanic_pipeline *store_pipe =
+      pvr_volcanic_pipeline_from_handle(pipes[3]);
+   const struct pvr_volcanic_pipeline *dyn_pipe =
+      pvr_volcanic_pipeline_from_handle(pipes[2]);
+   const struct pvr_volcanic_pipeline *copy_pipe =
+      pvr_volcanic_pipeline_from_handle(pipes[0]);
+   assert(!load_pipe->compute.storage_image_unknown);
+   assert(load_pipe->compute.storage_image_used[0] == 1U);
+   assert(load_pipe->compute.storage_image_writable[0] == 0U);
+   assert(!store_pipe->compute.storage_image_unknown);
+   assert(store_pipe->compute.storage_image_used[0] == 1U);
+   assert(store_pipe->compute.storage_image_writable[0] == 1U);
+   assert(dyn_pipe->compute.storage_image_unknown);
+   assert(!copy_pipe->compute.storage_image_unknown);
+   assert(copy_pipe->compute.storage_image_used[0] == 1U);
+   assert(copy_pipe->compute.storage_image_writable[0] == 1U);
+   assert((copy_pipe->compute.storage_image_used[0] & 4U) == 0U);
+
+   p_vkDestroyPipeline(device, pipes[1], NULL);
+   p_vkDestroyPipeline(device, pipes[3], NULL);
+   assert(p_vkCreateComputePipelines(device, cache, 1U,
+                                     &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = load_mod,
+         .pName = "main",
+      },
+      .layout = layouts[1],
+   }, NULL, &pipes[1]) == VK_SUCCESS);
+   assert(p_vkCreateComputePipelines(device, cache, 1U,
+                                     &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = store_mod,
+         .pName = "main",
+      },
+      .layout = layouts[3],
+   }, NULL, &pipes[3]) == VK_SUCCESS);
+   load_pipe = pvr_volcanic_pipeline_from_handle(pipes[1]);
+   store_pipe = pvr_volcanic_pipeline_from_handle(pipes[3]);
+   assert(!load_pipe->compute.storage_image_unknown);
+   assert(load_pipe->compute.storage_image_used[0] == 1U);
+   assert(load_pipe->compute.storage_image_writable[0] == 0U);
+   assert(!store_pipe->compute.storage_image_unknown);
+   assert(store_pipe->compute.storage_image_used[0] == 1U);
+   assert(store_pipe->compute.storage_image_writable[0] == 1U);
+
+   VkCommandPool cpool;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+   }, NULL, &cpool) == VK_SUCCESS);
+   VkCommandBuffer cb;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cpool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+
+#define BEGIN()                                                               \
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){             \
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,                   \
+   }) == VK_SUCCESS)
+#define END() assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS)
+#define RENDER(view)                                                          \
+   do {                                                                       \
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){                           \
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,                           \
+         .renderArea = { .extent = { 64U, 64U } },                            \
+         .layerCount = 1U,                                                    \
+         .colorAttachmentCount = 1U,                                          \
+         .pColorAttachments = &(VkRenderingAttachmentInfo){                   \
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,             \
+            .imageView = view,                                                \
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,                           \
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,                            \
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,                          \
+         },                                                                   \
+      });                                                                     \
+      p_vkCmdEndRendering(cb);                                                \
+   } while (0)
+
+   /* Unused binding 2 in a shared set: only the used store image is copied. */
+   BEGIN();
+   RENDER(views[0]);
+   RENDER(views[1]);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[0]);
+   p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layouts[0],
+                             0U, 1U, &sets[0], 0U, NULL);
+   p_vkCmdDispatch(cb, 8U, 8U, 1U);
+   assert(shadow_copies(cb) == 1U);
+   assert(shadow_state(cb, img[0]).valid && shadow_state(cb, img[0]).dirty);
+   assert(!shadow_state(cb, img[1]).valid && !shadow_state(cb, img[1]).dirty);
+   END();
+
+   /* Readonly imageLoad decompresses if needed and does not dirty. */
+   BEGIN();
+   RENDER(views[0]);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[1]);
+   p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layouts[1],
+                             0U, 1U, &sets[1], 0U, NULL);
+   p_vkCmdDispatch(cb, 8U, 8U, 1U);
+   assert(shadow_copies(cb) == 1U);
+   assert(shadow_state(cb, img[0]).valid && !shadow_state(cb, img[0]).dirty);
+   END();
+   assert(shadow_copies(cb) == 1U);
+
+   /* Writable imageStore still decompresses and recompresses. */
+   BEGIN();
+   RENDER(views[0]);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[3]);
+   p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layouts[3],
+                             0U, 1U, &sets[3], 0U, NULL);
+   p_vkCmdDispatch(cb, 8U, 8U, 1U);
+   assert(shadow_copies(cb) == 1U);
+   assert(shadow_state(cb, img[0]).valid && shadow_state(cb, img[0]).dirty);
+   END();
+   assert(shadow_copies(cb) == 2U);
+
+   /* Dynamic array index: both images fail closed to writable sync. */
+   BEGIN();
+   RENDER(views[0]);
+   RENDER(views[1]);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[2]);
+   p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layouts[2],
+                             0U, 1U, &sets[2], 0U, NULL);
+   p_vkCmdPushConstants(cb, layouts[2], VK_SHADER_STAGE_COMPUTE_BIT, 0U, 4U,
+                        &(uint32_t){ 0U });
+   p_vkCmdDispatch(cb, 8U, 8U, 1U);
+   assert(shadow_copies(cb) == 2U);
+   assert(shadow_state(cb, img[0]).valid && shadow_state(cb, img[0]).dirty);
+   assert(shadow_state(cb, img[1]).valid && shadow_state(cb, img[1]).dirty);
+   END();
+
+   p_vkDestroyCommandPool(device, cpool, NULL);
+   for (uint32_t i = 0U; i < 4U; i++) {
+      p_vkDestroyPipeline(device, pipes[i], NULL);
+      p_vkDestroyPipelineLayout(device, layouts[i], NULL);
+      p_vkDestroyShaderModule(device, mods[i], NULL);
+   }
+   p_vkDestroyPipelineCache(device, cache, NULL);
+   p_vkDestroyDescriptorPool(device, dpool, NULL);
+   p_vkDestroyDescriptorSetLayout(device, shared_dsl, NULL);
+   p_vkDestroyDescriptorSetLayout(device, load_dsl, NULL);
+   p_vkDestroyDescriptorSetLayout(device, dyn_dsl, NULL);
+   p_vkDestroyDescriptorSetLayout(device, store_dsl, NULL);
+   p_vkDestroyBuffer(device, ssbo, NULL);
+   p_vkFreeMemory(device, ssbo_mem, NULL);
+   for (uint32_t i = 0U; i < 2U; i++) {
+      p_vkDestroyImageView(device, views[i], NULL);
+      p_vkDestroyImage(device, images[i], NULL);
+      p_vkFreeMemory(device, mems[i], NULL);
+   }
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+#undef WRITE_IMG
+#undef BEGIN
+#undef END
+#undef RENDER
+   fprintf(stderr, "PASS: storage binding used/writable masks\n");
+}
+
+static const uint32_t storage_b1_store_spv[] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x0000001bu, 0x00000000u, 0x00020011u,
+   0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+   0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000005u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000eu, 0x00060010u, 0x00000004u,
+   0x00000011u, 0x00000008u, 0x00000008u, 0x00000001u, 0x00030003u, 0x00000002u,
+   0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u,
+   0x00000009u, 0x00676d69u, 0x00080005u, 0x0000000eu, 0x475f6c67u, 0x61626f6cu,
+   0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00030047u, 0x00000009u,
+   0x00000019u, 0x00040047u, 0x00000009u, 0x00000021u, 0x00000001u, 0x00040047u,
+   0x00000009u, 0x00000022u, 0x00000000u, 0x00040047u, 0x0000000eu, 0x0000000bu,
+   0x0000001cu, 0x00040047u, 0x0000001au, 0x0000000bu, 0x00000019u, 0x00020013u,
+   0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
+   0x00000020u, 0x00090019u, 0x00000007u, 0x00000006u, 0x00000001u, 0x00000000u,
+   0x00000000u, 0x00000000u, 0x00000002u, 0x00000004u, 0x00040020u, 0x00000008u,
+   0x00000000u, 0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000000u,
+   0x00040015u, 0x0000000bu, 0x00000020u, 0x00000000u, 0x00040017u, 0x0000000cu,
+   0x0000000bu, 0x00000003u, 0x00040020u, 0x0000000du, 0x00000001u, 0x0000000cu,
+   0x0004003bu, 0x0000000du, 0x0000000eu, 0x00000001u, 0x00040017u, 0x0000000fu,
+   0x0000000bu, 0x00000002u, 0x00040015u, 0x00000012u, 0x00000020u, 0x00000001u,
+   0x00040017u, 0x00000013u, 0x00000012u, 0x00000002u, 0x00040017u, 0x00000015u,
+   0x00000006u, 0x00000004u, 0x0004002bu, 0x00000006u, 0x00000016u, 0x3f800000u,
+   0x0007002cu, 0x00000015u, 0x00000017u, 0x00000016u, 0x00000016u, 0x00000016u,
+   0x00000016u, 0x0004002bu, 0x0000000bu, 0x00000018u, 0x00000008u, 0x0004002bu,
+   0x0000000bu, 0x00000019u, 0x00000001u, 0x0006002cu, 0x0000000cu, 0x0000001au,
+   0x00000018u, 0x00000018u, 0x00000019u, 0x00050036u, 0x00000002u, 0x00000004u,
+   0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003du, 0x00000007u,
+   0x0000000au, 0x00000009u, 0x0004003du, 0x0000000cu, 0x00000010u, 0x0000000eu,
+   0x0007004fu, 0x0000000fu, 0x00000011u, 0x00000010u, 0x00000010u, 0x00000000u,
+   0x00000001u, 0x0004007cu, 0x00000013u, 0x00000014u, 0x00000011u, 0x00040063u,
+   0x0000000au, 0x00000014u, 0x00000017u, 0x000100fdu, 0x00010038u,
+};
+
+static const uint32_t storage_vs_dyn_spv[] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000026u, 0x00000000u, 0x00020011u,
+   0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+   0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000000u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x00000021u, 0x00030003u, 0x00000002u,
+   0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00040005u,
+   0x0000000cu, 0x73676d69u, 0x00000000u, 0x00030005u, 0x0000000du, 0x00000050u,
+   0x00040006u, 0x0000000du, 0x00000000u, 0x00000069u, 0x00030005u, 0x0000000fu,
+   0x00006370u, 0x00060005u, 0x0000001fu, 0x505f6c67u, 0x65567265u, 0x78657472u,
+   0x00000000u, 0x00060006u, 0x0000001fu, 0x00000000u, 0x505f6c67u, 0x7469736fu,
+   0x006e6f69u, 0x00070006u, 0x0000001fu, 0x00000001u, 0x505f6c67u, 0x746e696fu,
+   0x657a6953u, 0x00000000u, 0x00070006u, 0x0000001fu, 0x00000002u, 0x435f6c67u,
+   0x4470696cu, 0x61747369u, 0x0065636eu, 0x00070006u, 0x0000001fu, 0x00000003u,
+   0x435f6c67u, 0x446c6c75u, 0x61747369u, 0x0065636eu, 0x00030005u, 0x00000021u,
+   0x00000000u, 0x00030047u, 0x0000000cu, 0x00000019u, 0x00040047u, 0x0000000cu,
+   0x00000021u, 0x00000000u, 0x00040047u, 0x0000000cu, 0x00000022u, 0x00000000u,
+   0x00030047u, 0x0000000du, 0x00000002u, 0x00050048u, 0x0000000du, 0x00000000u,
+   0x00000023u, 0x00000000u, 0x00030047u, 0x0000001fu, 0x00000002u, 0x00050048u,
+   0x0000001fu, 0x00000000u, 0x0000000bu, 0x00000000u, 0x00050048u, 0x0000001fu,
+   0x00000001u, 0x0000000bu, 0x00000001u, 0x00050048u, 0x0000001fu, 0x00000002u,
+   0x0000000bu, 0x00000003u, 0x00050048u, 0x0000001fu, 0x00000003u, 0x0000000bu,
+   0x00000004u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u,
+   0x00030016u, 0x00000006u, 0x00000020u, 0x00090019u, 0x00000007u, 0x00000006u,
+   0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000002u, 0x00000004u,
+   0x00040015u, 0x00000008u, 0x00000020u, 0x00000000u, 0x0004002bu, 0x00000008u,
+   0x00000009u, 0x00000002u, 0x0004001cu, 0x0000000au, 0x00000007u, 0x00000009u,
+   0x00040020u, 0x0000000bu, 0x00000000u, 0x0000000au, 0x0004003bu, 0x0000000bu,
+   0x0000000cu, 0x00000000u, 0x0003001eu, 0x0000000du, 0x00000008u, 0x00040020u,
+   0x0000000eu, 0x00000009u, 0x0000000du, 0x0004003bu, 0x0000000eu, 0x0000000fu,
+   0x00000009u, 0x00040015u, 0x00000010u, 0x00000020u, 0x00000001u, 0x0004002bu,
+   0x00000010u, 0x00000011u, 0x00000000u, 0x00040020u, 0x00000012u, 0x00000009u,
+   0x00000008u, 0x00040020u, 0x00000015u, 0x00000000u, 0x00000007u, 0x00040017u,
+   0x00000018u, 0x00000010u, 0x00000002u, 0x0005002cu, 0x00000018u, 0x00000019u,
+   0x00000011u, 0x00000011u, 0x00040017u, 0x0000001au, 0x00000006u, 0x00000004u,
+   0x0004002bu, 0x00000006u, 0x0000001bu, 0x3f800000u, 0x0007002cu, 0x0000001au,
+   0x0000001cu, 0x0000001bu, 0x0000001bu, 0x0000001bu, 0x0000001bu, 0x0004002bu,
+   0x00000008u, 0x0000001du, 0x00000001u, 0x0004001cu, 0x0000001eu, 0x00000006u,
+   0x0000001du, 0x0006001eu, 0x0000001fu, 0x0000001au, 0x00000006u, 0x0000001eu,
+   0x0000001eu, 0x00040020u, 0x00000020u, 0x00000003u, 0x0000001fu, 0x0004003bu,
+   0x00000020u, 0x00000021u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x00000022u,
+   0x00000000u, 0x0007002cu, 0x0000001au, 0x00000023u, 0x00000022u, 0x00000022u,
+   0x00000022u, 0x0000001bu, 0x00040020u, 0x00000024u, 0x00000003u, 0x0000001au,
+   0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+   0x00000005u, 0x00050041u, 0x00000012u, 0x00000013u, 0x0000000fu, 0x00000011u,
+   0x0004003du, 0x00000008u, 0x00000014u, 0x00000013u, 0x00050041u, 0x00000015u,
+   0x00000016u, 0x0000000cu, 0x00000014u, 0x0004003du, 0x00000007u, 0x00000017u,
+   0x00000016u, 0x00040063u, 0x00000017u, 0x00000019u, 0x0000001cu, 0x00050041u,
+   0x00000024u, 0x00000025u, 0x00000021u, 0x00000011u, 0x0003003eu, 0x00000025u,
+   0x00000023u, 0x000100fdu, 0x00010038u,
+};
+
+static const uint32_t storage_fs_noop_spv[] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x0000000cu, 0x00000000u, 0x00020011u,
+   0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+   0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000004u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00030010u, 0x00000004u,
+   0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u,
+   0x6e69616du, 0x00000000u, 0x00030005u, 0x00000009u, 0x0000006fu, 0x00040047u,
+   0x00000009u, 0x0000001eu, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u,
+   0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u,
+   0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u,
+   0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x0004002bu,
+   0x00000006u, 0x0000000au, 0x3f800000u, 0x0007002cu, 0x00000007u, 0x0000000bu,
+   0x0000000au, 0x0000000au, 0x0000000au, 0x0000000au, 0x00050036u, 0x00000002u,
+   0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0003003eu,
+   0x00000009u, 0x0000000bu, 0x000100fdu, 0x00010038u,
+};
+
+static const uint32_t storage_dyn_ubo_ro_img_spv[] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000031u, 0x00000000u, 0x00020011u,
+   0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+   0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0006000fu, 0x00000005u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x00000011u, 0x00060010u, 0x00000004u,
+   0x00000011u, 0x00000008u, 0x00000008u, 0x00000001u, 0x00030003u, 0x00000002u,
+   0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u,
+   0x00000009u, 0x00000063u, 0x00030005u, 0x0000000cu, 0x00676d69u, 0x00080005u,
+   0x00000011u, 0x475f6c67u, 0x61626f6cu, 0x766e496cu, 0x7461636fu, 0x496e6f69u,
+   0x00000044u, 0x00030005u, 0x00000019u, 0x00000042u, 0x00050006u, 0x00000019u,
+   0x00000000u, 0x7674756fu, 0x00000000u, 0x00030005u, 0x0000001bu, 0x00000000u,
+   0x00030005u, 0x0000001eu, 0x00000055u, 0x00040006u, 0x0000001eu, 0x00000000u,
+   0x00000076u, 0x00040005u, 0x00000022u, 0x736f6275u, 0x00000000u, 0x00030005u,
+   0x00000023u, 0x00000050u, 0x00040006u, 0x00000023u, 0x00000000u, 0x00000069u,
+   0x00030005u, 0x00000025u, 0x00006370u, 0x00030047u, 0x0000000cu, 0x00000018u,
+   0x00040047u, 0x0000000cu, 0x00000021u, 0x00000001u, 0x00040047u, 0x0000000cu,
+   0x00000022u, 0x00000000u, 0x00040047u, 0x00000011u, 0x0000000bu, 0x0000001cu,
+   0x00030047u, 0x00000019u, 0x00000003u, 0x00050048u, 0x00000019u, 0x00000000u,
+   0x00000023u, 0x00000000u, 0x00040047u, 0x0000001bu, 0x00000021u, 0x00000002u,
+   0x00040047u, 0x0000001bu, 0x00000022u, 0x00000000u, 0x00030047u, 0x0000001eu,
+   0x00000002u, 0x00050048u, 0x0000001eu, 0x00000000u, 0x00000023u, 0x00000000u,
+   0x00040047u, 0x00000022u, 0x00000021u, 0x00000000u, 0x00040047u, 0x00000022u,
+   0x00000022u, 0x00000000u, 0x00030047u, 0x00000023u, 0x00000002u, 0x00050048u,
+   0x00000023u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00040047u, 0x00000030u,
+   0x0000000bu, 0x00000019u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
+   0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u,
+   0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u,
+   0x00090019u, 0x0000000au, 0x00000006u, 0x00000001u, 0x00000000u, 0x00000000u,
+   0x00000000u, 0x00000002u, 0x00000004u, 0x00040020u, 0x0000000bu, 0x00000000u,
+   0x0000000au, 0x0004003bu, 0x0000000bu, 0x0000000cu, 0x00000000u, 0x00040015u,
+   0x0000000eu, 0x00000020u, 0x00000000u, 0x00040017u, 0x0000000fu, 0x0000000eu,
+   0x00000003u, 0x00040020u, 0x00000010u, 0x00000001u, 0x0000000fu, 0x0004003bu,
+   0x00000010u, 0x00000011u, 0x00000001u, 0x00040017u, 0x00000012u, 0x0000000eu,
+   0x00000002u, 0x00040015u, 0x00000015u, 0x00000020u, 0x00000001u, 0x00040017u,
+   0x00000016u, 0x00000015u, 0x00000002u, 0x0003001eu, 0x00000019u, 0x00000007u,
+   0x00040020u, 0x0000001au, 0x00000002u, 0x00000019u, 0x0004003bu, 0x0000001au,
+   0x0000001bu, 0x00000002u, 0x0004002bu, 0x00000015u, 0x0000001cu, 0x00000000u,
+   0x0003001eu, 0x0000001eu, 0x00000007u, 0x0004002bu, 0x0000000eu, 0x0000001fu,
+   0x00000002u, 0x0004001cu, 0x00000020u, 0x0000001eu, 0x0000001fu, 0x00040020u,
+   0x00000021u, 0x00000002u, 0x00000020u, 0x0004003bu, 0x00000021u, 0x00000022u,
+   0x00000002u, 0x0003001eu, 0x00000023u, 0x0000000eu, 0x00040020u, 0x00000024u,
+   0x00000009u, 0x00000023u, 0x0004003bu, 0x00000024u, 0x00000025u, 0x00000009u,
+   0x00040020u, 0x00000026u, 0x00000009u, 0x0000000eu, 0x00040020u, 0x00000029u,
+   0x00000002u, 0x00000007u, 0x0004002bu, 0x0000000eu, 0x0000002eu, 0x00000008u,
+   0x0004002bu, 0x0000000eu, 0x0000002fu, 0x00000001u, 0x0006002cu, 0x0000000fu,
+   0x00000030u, 0x0000002eu, 0x0000002eu, 0x0000002fu, 0x00050036u, 0x00000002u,
+   0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu,
+   0x00000008u, 0x00000009u, 0x00000007u, 0x0004003du, 0x0000000au, 0x0000000du,
+   0x0000000cu, 0x0004003du, 0x0000000fu, 0x00000013u, 0x00000011u, 0x0007004fu,
+   0x00000012u, 0x00000014u, 0x00000013u, 0x00000013u, 0x00000000u, 0x00000001u,
+   0x0004007cu, 0x00000016u, 0x00000017u, 0x00000014u, 0x00050062u, 0x00000007u,
+   0x00000018u, 0x0000000du, 0x00000017u, 0x0003003eu, 0x00000009u, 0x00000018u,
+   0x0004003du, 0x00000007u, 0x0000001du, 0x00000009u, 0x00050041u, 0x00000026u,
+   0x00000027u, 0x00000025u, 0x0000001cu, 0x0004003du, 0x0000000eu, 0x00000028u,
+   0x00000027u, 0x00060041u, 0x00000029u, 0x0000002au, 0x00000022u, 0x00000028u,
+   0x0000001cu, 0x0004003du, 0x00000007u, 0x0000002bu, 0x0000002au, 0x00050081u,
+   0x00000007u, 0x0000002cu, 0x0000001du, 0x0000002bu, 0x00050041u, 0x00000029u,
+   0x0000002du, 0x0000001bu, 0x0000001cu, 0x0003003eu, 0x0000002du, 0x0000002cu,
+   0x000100fdu, 0x00010038u,
+};
+
+
+static void check_fbcdc_storage_audit_regressions(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) >= 0);
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &(VkPhysicalDeviceVulkan13Features){
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+         .dynamicRendering = VK_TRUE,
+      },
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueCount = 1U,
+         .pQueuePriorities = &(float){ 1.0f },
+      },
+      .pEnabledFeatures = &(VkPhysicalDeviceFeatures){
+         .shaderStorageImageWriteWithoutFormat = VK_TRUE,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreateDescriptorPool);
+   LOAD_DEV(vkDestroyDescriptorPool);
+   LOAD_DEV(vkAllocateDescriptorSets);
+   LOAD_DEV(vkUpdateDescriptorSets);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateComputePipelines);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdBindDescriptorSets);
+   LOAD_DEV(vkCmdDispatch);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   if (!pvr_dev->volcanic.fbcdc_table)
+      inject_fbcdc_heap(pvr_dev);
+
+   VkImage image;
+   VkDeviceMemory img_mem;
+   VkImageView view;
+   create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
+                           p_vkAllocateMemory, p_vkBindImageMemory,
+                           p_vkCreateImageView, device, 0U,
+                           VK_FORMAT_R8G8B8A8_UNORM,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_STORAGE_BIT |
+                              VK_IMAGE_USAGE_SAMPLED_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, 1U,
+                           &image, &img_mem, &view);
+   const struct pvr_image *img = pvr_image_from_handle(image);
+   assert(img->fbcdc.storage_id);
+
+   VkBuffer buf;
+   assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 256U,
+      .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+   }, NULL, &buf) == VK_SUCCESS);
+   VkMemoryRequirements buf_req;
+   p_vkGetBufferMemoryRequirements(device, buf, &buf_req);
+   uint32_t mem_idx = 0U;
+   while (!(buf_req.memoryTypeBits & (1U << mem_idx)))
+      mem_idx++;
+   VkDeviceMemory buf_mem;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = buf_req.size,
+      .memoryTypeIndex = mem_idx,
+   }, NULL, &buf_mem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, buf, buf_mem, 0U) == VK_SUCCESS);
+
+   /* Test A (Fix 1): UBO array at binding 0 must not collide with storage slot of binding 1. */
+   VkDescriptorSetLayout ubo_img_dsl;
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 2U,
+      .pBindings = (VkDescriptorSetLayoutBinding[]){
+         { 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4U, VK_SHADER_STAGE_COMPUTE_BIT },
+         { 1U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+      },
+   }, NULL, &ubo_img_dsl) == VK_SUCCESS);
+   VkDescriptorPool dpool;
+   assert(p_vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 2U,
+      .poolSizeCount = 3U,
+      .pPoolSizes = (VkDescriptorPoolSize[]){
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6U },
+         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2U },
+         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U },
+      },
+   }, NULL, &dpool) == VK_SUCCESS);
+   VkDescriptorSet ubo_img_set;
+   assert(p_vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = dpool,
+      .descriptorSetCount = 1U,
+      .pSetLayouts = &ubo_img_dsl,
+   }, &ubo_img_set) == VK_SUCCESS);
+   const VkDescriptorBufferInfo buf_info = { .buffer = buf, .range = 256U };
+   const VkDescriptorBufferInfo ubo_infos[4] = { buf_info, buf_info, buf_info, buf_info };
+   p_vkUpdateDescriptorSets(device, 2U, (VkWriteDescriptorSet[]){
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ubo_img_set, .dstBinding = 0U, .descriptorCount = 4U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = ubo_infos,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ubo_img_set, .dstBinding = 1U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &(VkDescriptorImageInfo){
+            .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         },
+      },
+   }, 0U, NULL);
+
+   VkShaderModule b1_mod, vs_dyn_mod, fs_noop_mod, dyn_ubo_mod;
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(storage_b1_store_spv), .pCode = storage_b1_store_spv,
+   }, NULL, &b1_mod) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(storage_vs_dyn_spv), .pCode = storage_vs_dyn_spv,
+   }, NULL, &vs_dyn_mod) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(storage_fs_noop_spv), .pCode = storage_fs_noop_spv,
+   }, NULL, &fs_noop_mod) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(storage_dyn_ubo_ro_img_spv), .pCode = storage_dyn_ubo_ro_img_spv,
+   }, NULL, &dyn_ubo_mod) == VK_SUCCESS);
+
+   VkPipelineLayout b1_pl;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1U, .pSetLayouts = &ubo_img_dsl,
+   }, NULL, &b1_pl) == VK_SUCCESS);
+   VkPipeline b1_pipe;
+   assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1U, &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .layout = b1_pl,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = b1_mod, .pName = "main",
+      },
+   }, NULL, &b1_pipe) == VK_SUCCESS);
+
+   VkCommandPool cpool;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+   }, NULL, &cpool) == VK_SUCCESS);
+   VkCommandBuffer cb;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64U, 64U } },
+      .layerCount = 1U,
+      .colorAttachmentCount = 1U,
+      .pColorAttachments = &(VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+   });
+   p_vkCmdEndRendering(cb);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, b1_pipe);
+   p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, b1_pl,
+                             0U, 1U, &ubo_img_set, 0U, NULL);
+   p_vkCmdDispatch(cb, 8U, 8U, 1U);
+   assert(shadow_copies(cb) == 1U);
+   assert(shadow_state(cb, img).valid && shadow_state(cb, img).dirty);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   /* Test B (Fix 2): VS unknown with empty mask must not be wiped by clean FS. */
+   VkDescriptorSetLayout gfx_dsl;
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1U,
+      .pBindings = &(VkDescriptorSetLayoutBinding){
+         0U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2U, VK_SHADER_STAGE_VERTEX_BIT,
+      },
+   }, NULL, &gfx_dsl) == VK_SUCCESS);
+   VkPipelineLayout gfx_pl;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1U, .pSetLayouts = &gfx_dsl,
+      .pushConstantRangeCount = 1U,
+      .pPushConstantRanges = &(VkPushConstantRange){
+         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT, .size = 4U,
+      },
+   }, NULL, &gfx_pl) == VK_SUCCESS);
+   const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+   VkPipeline gfx_pipe;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &(VkPipelineRenderingCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+         .colorAttachmentCount = 1U, .pColorAttachmentFormats = &color_fmt,
+      },
+      .stageCount = 2U,
+      .pStages = (VkPipelineShaderStageCreateInfo[]){
+         {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_VERTEX_BIT,
+            .module = vs_dyn_mod, .pName = "main",
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .module = fs_noop_mod, .pName = "main",
+         },
+      },
+      .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      },
+      .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      },
+      .pViewportState = &(VkPipelineViewportStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1U, .scissorCount = 1U,
+      },
+      .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .lineWidth = 1.0f,
+      },
+      .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      },
+      .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1U,
+         .pAttachments = &(VkPipelineColorBlendAttachmentState){ .colorWriteMask = 0xfU },
+      },
+      .pDynamicState = &(VkPipelineDynamicStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .dynamicStateCount = 2U,
+         .pDynamicStates = (VkDynamicState[]){ VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR },
+      },
+      .layout = gfx_pl,
+   }, NULL, &gfx_pipe) == VK_SUCCESS);
+   const struct pvr_volcanic_pipeline *gfx_drv =
+      pvr_volcanic_pipeline_from_handle(gfx_pipe);
+   assert(gfx_drv->graphics.storage_image_scanned);
+   assert(gfx_drv->graphics.storage_image_unknown);
+
+   /* Test C (Fix 4): Dynamic UBO index must not poison static readonly STORAGE_IMAGE. */
+   VkDescriptorSetLayout dyn_ubo_dsl;
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 3U,
+      .pBindings = (VkDescriptorSetLayoutBinding[]){
+         { 0U, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2U, VK_SHADER_STAGE_COMPUTE_BIT },
+         { 1U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+         { 2U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_COMPUTE_BIT },
+      },
+   }, NULL, &dyn_ubo_dsl) == VK_SUCCESS);
+   VkPipelineLayout dyn_ubo_pl;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1U, .pSetLayouts = &dyn_ubo_dsl,
+      .pushConstantRangeCount = 1U,
+      .pPushConstantRanges = &(VkPushConstantRange){
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 4U,
+      },
+   }, NULL, &dyn_ubo_pl) == VK_SUCCESS);
+   VkPipeline dyn_ubo_pipe;
+   assert(p_vkCreateComputePipelines(device, VK_NULL_HANDLE, 1U, &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .layout = dyn_ubo_pl,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = dyn_ubo_mod, .pName = "main",
+      },
+   }, NULL, &dyn_ubo_pipe) == VK_SUCCESS);
+   const struct pvr_volcanic_pipeline *dyn_ubo_drv =
+      pvr_volcanic_pipeline_from_handle(dyn_ubo_pipe);
+   assert(!dyn_ubo_drv->compute.storage_image_unknown);
+   assert(dyn_ubo_drv->compute.storage_image_used[0] == BITFIELD64_BIT(1));
+   assert(dyn_ubo_drv->compute.storage_image_writable[0] == 0U);
+
+   p_vkDestroyCommandPool(device, cpool, NULL);
+   p_vkDestroyPipeline(device, dyn_ubo_pipe, NULL);
+   p_vkDestroyPipelineLayout(device, dyn_ubo_pl, NULL);
+   p_vkDestroyDescriptorSetLayout(device, dyn_ubo_dsl, NULL);
+   p_vkDestroyPipeline(device, gfx_pipe, NULL);
+   p_vkDestroyPipelineLayout(device, gfx_pl, NULL);
+   p_vkDestroyDescriptorSetLayout(device, gfx_dsl, NULL);
+   p_vkDestroyPipeline(device, b1_pipe, NULL);
+   p_vkDestroyPipelineLayout(device, b1_pl, NULL);
+   p_vkDestroyShaderModule(device, dyn_ubo_mod, NULL);
+   p_vkDestroyShaderModule(device, fs_noop_mod, NULL);
+   p_vkDestroyShaderModule(device, vs_dyn_mod, NULL);
+   p_vkDestroyShaderModule(device, b1_mod, NULL);
+   p_vkDestroyDescriptorPool(device, dpool, NULL);
+   p_vkDestroyDescriptorSetLayout(device, ubo_img_dsl, NULL);
+   p_vkDestroyBuffer(device, buf, NULL);
+   p_vkFreeMemory(device, buf_mem, NULL);
+   p_vkDestroyImageView(device, view, NULL);
+   p_vkDestroyImage(device, image, NULL);
+   p_vkFreeMemory(device, img_mem, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   fprintf(stderr, "PASS: storage binding audit regressions (UBO collision, VS unknown, dyn UBO)\n");
+}
+
+
+
 /* An image barrier after a fragment pass must hold back the geometry of the next
  * pass only if its pre-rasterization stages can depend on it: vertex shaders
  * that only read uniform buffers can't.
@@ -40536,6 +41628,8 @@ int main(void)
    check_fbcdc_int_transfer();
    check_fbcdc_storage_shadow();
    check_fbcdc_storage_queues_and_uab();
+   check_fbcdc_storage_binding_usage();
+   check_fbcdc_storage_audit_regressions();
    check_ext_wait_and_csf5_cdm();
    check_gpu_bptc_decode();
    check_gpu_twiddle3d_b2i();

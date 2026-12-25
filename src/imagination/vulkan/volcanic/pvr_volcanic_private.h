@@ -36,6 +36,8 @@
 #define PVR_VOLCANIC_MAX_VERTEX_BINDINGS 16U
 #define PVR_VOLCANIC_MAX_VERTEX_ATTRIBS 32U
 #define PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS 8U
+/* Bindings at or above this index fail closed to used+writable. */
+#define PVR_VOLCANIC_STORAGE_BINDING_BITS 64U
 /* Limit of the shared registers used by one vertex or fragment shader. */
 #define PVR_VOLCANIC_MAX_STAGE_SHAREDS 512U
 #define PVR_VOLCANIC_RESOLVE_DEPTH PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS
@@ -154,6 +156,13 @@ struct pvr_volcanic_pipeline {
 
          uint32_t desc_set_used_mask;
          uint32_t desc_set_in_memory_mask;
+         /* Per-binding STORAGE_IMAGE use. Bit b of used[s] is set when the
+          * shader accesses binding b of set s. writable is the subset that
+          * may store or use atomics. unknown means fail closed.
+          */
+         uint64_t storage_image_used[PVR_MAX_DESCRIPTOR_SETS];
+         uint64_t storage_image_writable[PVR_MAX_DESCRIPTOR_SETS];
+         bool storage_image_unknown;
          pco_range desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
          pco_range dynamic_desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
          pco_range scratch_info;
@@ -341,6 +350,10 @@ struct pvr_volcanic_pipeline {
          uint32_t vs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t vs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t vs_desc_set_dyn_sh_count[PVR_MAX_DESCRIPTOR_SETS];
+         uint64_t storage_image_used[PVR_MAX_DESCRIPTOR_SETS];
+         uint64_t storage_image_writable[PVR_MAX_DESCRIPTOR_SETS];
+         bool storage_image_unknown;
+         bool storage_image_scanned;
          /* Per-stage push-constant shared-register range. */
          uint32_t fs_push_const_start;
          uint32_t fs_push_const_count;

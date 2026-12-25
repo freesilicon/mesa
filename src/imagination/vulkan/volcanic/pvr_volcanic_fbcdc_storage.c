@@ -32,6 +32,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "pvr_buffer.h"
 #include "pvr_descriptor_set.h"
@@ -350,11 +351,82 @@ static bool sync_storage(struct pvr_volcanic_cmd_buffer *cmd,
    return true;
 }
 
+struct storage_binding_usage {
+   uint64_t used[PVR_MAX_DESCRIPTOR_SETS];
+   uint64_t writable[PVR_MAX_DESCRIPTOR_SETS];
+   bool unknown;
+};
+
+static uint32_t
+storage_slot(const struct pvr_descriptor_set_layout_binding *binding,
+             uint32_t elem)
+{
+   return (binding->offset / (uint32_t)sizeof(struct pvr_image_descriptor)) +
+          elem;
+}
+
+/* Map a tracked storage slot back to its Vulkan binding. Fail closed if the
+ * slot is missing from the layout.
+ */
+static bool
+storage_slot_binding(const struct pvr_descriptor_set *set,
+                     uint32_t slot,
+                     uint32_t *binding_out)
+{
+   if (!set || !set->layout)
+      return false;
+
+   for (uint32_t b = 0U; b < set->layout->binding_count; b++) {
+      const struct pvr_descriptor_set_layout_binding *lb =
+         &set->layout->bindings[b];
+      if (lb->offset == ~0U || lb->descriptor_count == 0U)
+         continue;
+      if (lb->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+          !(lb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+            (lb->mutable_types_mask &
+             BITFIELD_BIT(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE))))
+         continue;
+      const uint32_t base = storage_slot(lb, 0U);
+      if (slot >= base && slot < base + lb->descriptor_count) {
+         *binding_out = b;
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool
+storage_ref_usage(const struct storage_binding_usage *usage,
+                  const struct pvr_descriptor_set *set,
+                  uint32_t set_index,
+                  uint32_t slot,
+                  bool *may_write_out)
+{
+   if (!usage || usage->unknown) {
+      *may_write_out = true;
+      return true;
+   }
+
+   uint32_t binding = 0U;
+   if (!storage_slot_binding(set, slot, &binding) ||
+       binding >= PVR_VOLCANIC_STORAGE_BINDING_BITS) {
+      *may_write_out = true;
+      return true;
+   }
+
+   if (!(usage->used[set_index] & BITFIELD64_BIT(binding)))
+      return false;
+
+   *may_write_out =
+      (usage->writable[set_index] & BITFIELD64_BIT(binding)) != 0U;
+   return true;
+}
+
 static void sync_sets(struct pvr_volcanic_cmd_buffer *cmd,
                       struct pvr_volcanic_fbcdc_table *table,
                       const struct pvr_descriptor_set *const *sets,
                       uint32_t used_mask,
-                      bool may_write)
+                      const struct storage_binding_usage *usage)
 {
    uint32_t ref_mask = 0U;
    bool unknown_images = false;
@@ -396,6 +468,10 @@ static void sync_sets(struct pvr_volcanic_cmd_buffer *cmd,
                continue;
             }
 
+            bool may_write = true;
+            if (!storage_ref_usage(usage, sets[s], s, i, &may_write))
+               continue;
+
             struct pvr_image *image =
                pvr_volcanic_fbcdc_storage_image_locked(cmd->device, ref >> 1);
             if (!image || is_attachment(cmd, &sync, image))
@@ -422,7 +498,7 @@ static void sync_sets(struct pvr_volcanic_cmd_buffer *cmd,
             cmd->status = vk_error(cmd->device, result);
             goto out;
          }
-         if (!sync_storage(cmd, &sync, image, may_write))
+         if (!sync_storage(cmd, &sync, image, true))
             goto out;
       }
    }
@@ -438,11 +514,20 @@ void pvr_volcanic_fbcdc_storage_dispatch(struct pvr_volcanic_cmd_buffer *cmd)
    if (!table || !cmd->compute_pipeline)
       return;
 
+   struct storage_binding_usage usage = {
+      .unknown = cmd->compute_pipeline->compute.storage_image_unknown,
+   };
+   memcpy(usage.used, cmd->compute_pipeline->compute.storage_image_used,
+          sizeof(usage.used));
+   memcpy(usage.writable,
+          cmd->compute_pipeline->compute.storage_image_writable,
+          sizeof(usage.writable));
+
    sync_sets(cmd,
              table,
              cmd->compute_desc_sets,
              cmd->compute_pipeline->compute.desc_set_used_mask,
-             true);
+             &usage);
 }
 
 void pvr_volcanic_fbcdc_storage_draw(struct pvr_volcanic_cmd_buffer *cmd)
@@ -458,8 +543,13 @@ void pvr_volcanic_fbcdc_storage_draw(struct pvr_volcanic_cmd_buffer *cmd)
       pipeline->graphics.tes_cs_pipeline,
    };
    uint32_t used_mask = 0U;
-   bool may_write = pipeline->graphics.vs_writes_memory ||
-                    pipeline->graphics.fs_writes_memory;
+   struct storage_binding_usage usage = {
+      .unknown = pipeline->graphics.storage_image_unknown,
+   };
+   memcpy(usage.used, pipeline->graphics.storage_image_used,
+          sizeof(usage.used));
+   memcpy(usage.writable, pipeline->graphics.storage_image_writable,
+          sizeof(usage.writable));
 
    for (uint32_t s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       if (pipeline->graphics.vs_desc_set_used[s] ||
@@ -467,13 +557,17 @@ void pvr_volcanic_fbcdc_storage_draw(struct pvr_volcanic_cmd_buffer *cmd)
          used_mask |= BITFIELD_BIT(s);
    }
    for (uint32_t i = 0U; i < ARRAY_SIZE(lowered); i++) {
-      if (lowered[i]) {
-         used_mask |= lowered[i]->compute.desc_set_used_mask;
-         may_write = true;
+      if (!lowered[i])
+         continue;
+      used_mask |= lowered[i]->compute.desc_set_used_mask;
+      usage.unknown |= lowered[i]->compute.storage_image_unknown;
+      for (uint32_t s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+         usage.used[s] |= lowered[i]->compute.storage_image_used[s];
+         usage.writable[s] |= lowered[i]->compute.storage_image_writable[s];
       }
    }
 
-   sync_sets(cmd, table, cmd->draw.gfx_desc_sets, used_mask, may_write);
+   sync_sets(cmd, table, cmd->draw.gfx_desc_sets, used_mask, &usage);
 }
 
 void pvr_volcanic_fbcdc_storage_access(struct pvr_volcanic_cmd_buffer *cmd,
