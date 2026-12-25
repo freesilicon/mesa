@@ -3240,6 +3240,8 @@ static bool vemit_drain_uvsw_d0(struct vemit_ctx *vc)
       .fence_set = 1U,
    }, words);
    vc->wf_tail.fence = 0;
+   if (vc->d0_waited_wf1)
+      vemit_clear_slot_ctrl_fence(vc, 2U);
    vemit_clear_d0_state(vc);
    return vemit_append_words(vc, words, len);
 }
@@ -3494,8 +3496,11 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
       return false;
    if (keep_tail)
       vc->wf_tail.end = vemit_cur_dword(vc);
-   if (c.op == PCO_VOLCANIC_CTRL_NOP && (c.fence_set & 1U))
+   if (c.op == PCO_VOLCANIC_CTRL_NOP && (c.fence_set & 1U)) {
+      if (vc->d0_waited_wf1)
+         vemit_clear_slot_ctrl_fence(vc, 2U);
       vemit_clear_d0_state(vc);
+   }
    if (c.op == PCO_VOLCANIC_CTRL_END)
       vemit_clear_slot_ctrl_fence(vc, 3U);
    if (c.op == PCO_VOLCANIC_CTRL_LIMM && vc->limm_nop) {
@@ -3637,7 +3642,9 @@ static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
                VWF_REG(f.op == PCO_VOLCANIC_FOP_FCOMP ? VWF_P0 : pco_vreg_none()) },
    };
    const struct vbit_pos *tail_bits = vc->wf_tail_enabled && !f.fence_set &&
-      f.dst0.bank == PCO_VOLCANIC_BANK_TEMP && f.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
+      (f.dst0.bank == PCO_VOLCANIC_BANK_TEMP ||
+       f.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL) &&
+      f.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
       f.op != PCO_VOLCANIC_FOP_FCOMP
       ? fop_sf_bits : NULL;
    uint8_t prod_wf;
@@ -3721,7 +3728,9 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
                VWF_REG(i.dst1), VWF_REG(i.pred_out_en ? VWF_P0 : pco_vreg_none()) },
    };
    const struct vbit_pos *tail_bits = vc->wf_tail_enabled && !i.fence_set && i.dest_mask &&
-      i.dst0.bank == PCO_VOLCANIC_BANK_TEMP && i.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
+      (i.dst0.bank == PCO_VOLCANIC_BANK_TEMP ||
+       i.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL) &&
+      i.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
       !i.pred_out_en && (i.dst_fmt == PCO_VOLCANIC_INT_FMT_U32 ||
                          i.dst_fmt == PCO_VOLCANIC_INT_FMT_S32) ? int_sf_bits : NULL;
    uint8_t prod_wf;
@@ -3799,7 +3808,9 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
       .dst = { VWF_REG(b.dst0), VWF_REG(b.dst1) },
    };
    const struct vbit_pos *tail_bits = vc->wf_tail_enabled && !b.fence_set &&
-      b.dst0.bank == PCO_VOLCANIC_BANK_TEMP && b.dst1.bank == PCO_VOLCANIC_BANK_NONE
+      (b.dst0.bank == PCO_VOLCANIC_BANK_TEMP ||
+       b.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL) &&
+      b.dst1.bank == PCO_VOLCANIC_BANK_NONE
       ? bit38_sf_bits : NULL;
    uint8_t prod_wf;
    if (!vemit_wf_issue(vc, b.cc, &access, prod, true, false, 0, tail_bits,
@@ -4029,11 +4040,14 @@ static bool vemit_rename_wf_chain(struct vemit_ctx *vc, bool rewrite)
          return false;
       }
 
-      if (len <= MAX4(sf[0].word, sf[1].word, fw[0].word, fw[1].word) ||
-          (sf_count == 3 && len <= sf[2].word))
+      const bool cond_1dw = family == PCO_VOLCANIC_FAM_COND && len == 1U;
+      if (!cond_1dw &&
+          (len <= MAX4(sf[0].word, sf[1].word, fw[0].word, fw[1].word) ||
+           (sf_count == 3 && len <= sf[2].word)))
          return false;
 
-      unsigned signal = vbits_get(packet, sf, sf_count);
+      unsigned signal = cond_1dw ? (4U | vbit_get(packet, 0, 8))
+                                 : vbits_get(packet, sf, sf_count);
       unsigned wait = vbits_get(packet, fw, 2);
       if (signal != w0 && signal != w1 && (signal || store))
          return false;
@@ -4042,8 +4056,12 @@ static bool vemit_rename_wf_chain(struct vemit_ctx *vc, bool rewrite)
          return false;
 
       if (rewrite) {
-         if (signal)
-            vbits_put(packet, sf, sf_count, signal ^ w0 ^ w1);
+         if (signal) {
+            if (cond_1dw)
+               vbit_set(packet, 0, 8, (signal ^ 1U) & 1U);
+            else
+               vbits_put(packet, sf, sf_count, signal ^ w0 ^ w1);
+         }
          if (wait)
             vbits_put(packet, fw, 2, wait ^ 3U);
          if (store)
@@ -4281,8 +4299,10 @@ static bool vemit_itr(struct vemit_ctx *vc, struct pco_volcanic_itr it)
                { coeff, 3U * it.count }, { w_coeff, 3U } },
       .dst = { { it.dst, it.count } },
    };
+   const struct vbit_pos *tail_bits = vc->wf_tail_enabled && !it.fence_set &&
+      it.dst.bank == PCO_VOLCANIC_BANK_TEMP ? itr_sf_bits : NULL;
    uint8_t prod_wf;
-   if (!vemit_wf_issue(vc, it.cc, &access, prod, false, false, 0, NULL,
+   if (!vemit_wf_issue(vc, it.cc, &access, prod, false, false, 0, tail_bits,
                         &it.fence_wait, &prod_wf))
       return false;
    if (prod) {
@@ -4291,6 +4311,7 @@ static bool vemit_itr(struct vemit_ctx *vc, struct pco_volcanic_itr it)
    }
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_itr(&it, w);
+   vemit_wf_set_tail(vc, tail_bits, it.cc, len, prod_wf);
    return vemit_append_words(vc, w, len);
 }
 
@@ -12574,6 +12595,53 @@ static bool vemit_chain_block_wait(struct vemit_ctx *vc, pco_block *block)
 }
 
 
+static bool vblock_is_branch_target(const struct util_dynarray *targets,
+                                    const pco_block *block)
+{
+   util_dynarray_foreach (targets, const pco_block *, tb) {
+      if (*tb == block)
+         return true;
+   }
+   return false;
+}
+
+static void vadd_branch_target(struct util_dynarray *targets,
+                               const pco_block *block)
+{
+   if (block && !vblock_is_branch_target(targets, block))
+      util_dynarray_append(targets, block);
+}
+
+static void vcollect_branch_targets(const pco_shader *shader,
+                                    struct util_dynarray *targets)
+{
+   pco_foreach_func_in_shader (func, (pco_shader *)shader) {
+      if (func->type != PCO_FUNC_TYPE_ENTRYPOINT)
+         vadd_branch_target(targets, pco_func_first_block(func));
+      pco_foreach_block_in_func (block, func) {
+         pco_foreach_instr_in_block (instr, block) {
+            if (instr->op == PCO_OP_BR && instr->target_cf_node) {
+               const pco_cf_node *target = instr->target_cf_node;
+               if (target->type == PCO_CF_NODE_TYPE_BLOCK)
+                  vadd_branch_target(targets, pco_cf_node_as_block(target));
+               else if (target->type == PCO_CF_NODE_TYPE_FUNC)
+                  vadd_branch_target(targets,
+                                     pco_func_first_block(pco_cf_node_as_func(target)));
+            } else if (instr->op == PCO_OP_BR_NEXT ||
+                       instr->op == PCO_OP_BR_SKIP_NEXT) {
+               pco_instr *next = pco_next_instr(instr);
+               if (instr->op == PCO_OP_BR_SKIP_NEXT && next)
+                  next = pco_next_instr(next);
+               if (next)
+                  vadd_branch_target(targets, next->parent_block);
+               else
+                  vadd_branch_target(targets, pco_next_block(block));
+            }
+         }
+      }
+   }
+}
+
 bool pco_volcanic_wf_tail_enabled(void)
 {
    const char *mode = getenv("PVR_VOLCANIC_WF_MODE");
@@ -12645,11 +12713,15 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
    util_dynarray_init(&vc.br_patches, mem_ctx);
    util_dynarray_init(&vc.block_offsets, mem_ctx);
    util_dynarray_init(&vc.instr_offsets, mem_ctx);
+   struct util_dynarray br_targets;
+   util_dynarray_init(&br_targets, mem_ctx);
+   vcollect_branch_targets(shader, &br_targets);
 
    bool ok = true;
    pco_foreach_func_in_shader (func, shader) {
       vc.func_dma_st_wait_mask = 0;
       vc.drc_wait_fence_mask = 0;
+      vc.wf_chain_start = UINT32_MAX;
       memset(vc.slot_ctrl_fence, 0, sizeof(vc.slot_ctrl_fence));
       vc.wf0_from_mov_d0 = false;
       vemit_clear_d0_state(&vc);
@@ -12737,7 +12809,10 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
          });
          if (!ok)
             break;
-         if (vc.wf_batch_limit && !vemit_wf_nop(&vc, vc.active_wf)) {
+         pco_block *first_block = pco_func_first_block(func);
+         if (vc.wf_batch_limit &&
+             (!first_block || vblock_is_branch_target(&br_targets, first_block)) &&
+             !vemit_wf_nop(&vc, vc.active_wf)) {
             ok = false;
             break;
          }
@@ -12749,7 +12824,8 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
           * block's first consumer and start a new tail at the target.
           */
          vc.wf_tail.fence = 0;
-         vc.wf_chain_start = UINT32_MAX;
+         if (vblock_is_branch_target(&br_targets, block))
+            vc.wf_chain_start = UINT32_MAX;
          memset(vc.ssbo_addr, 0, sizeof(vc.ssbo_addr));
          memset(vc.temp_from_sh, 0, sizeof(vc.temp_from_sh));
          memset(vc.temp_const, 0, sizeof(vc.temp_const));
@@ -12790,16 +12866,35 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
          }
 
          /* Branch packets drain their predecessor. Any non-branch basic-block
-          * transition (including CF/EMC transitions and fallthrough into a
-          * branch target) must also drain vc.active_wf before entering the
-          * successor block.
+          * transition into a branch target must drain vc.active_wf unless a
+          * CNDEF/CNDEND join packet consumes the single-bit fence directly.
+          * Single-predecessor fallthrough blocks inherit active wait-fences.
           */
+         pco_block *following = pco_next_block(block);
          uint8_t bwait = vc.active_wf;
-         if (pco_next_block(block))
+         if (following)
             bwait |= vemit_slot_ctrl_fence_mask(&vc);
-         if (bwait &&
-             (vc.wf_batch_limit || !vemit_chain_block_wait(&vc, block))) {
-            if (!vemit_wf_nop(&vc, bwait)) {
+         if (bwait) {
+            bool skip_drain = false;
+            if (vc.wf_batch_limit) {
+               if (following && !vblock_is_branch_target(&br_targets, following)) {
+                  skip_drain = true;
+               } else if (following && vc.optimize_waits && !vc.wf_stores &&
+                          !vc.wf0_from_mov_d0 && bwait == vc.active_wf &&
+                          (bwait == 1U || bwait == 2U)) {
+                  pco_instr *next = pco_first_instr(following);
+                  if (next &&
+                      (next->op == PCO_OP_CNDEF || next->op == PCO_OP_CNDEND) &&
+                      (!pco_instr_has_exec_cnd(next) ||
+                       vmap_exec_cnd(pco_instr_get_exec_cnd(next)) ==
+                          PCO_VOLCANIC_CC_ALWAYS)) {
+                     skip_drain = true;
+                  }
+               }
+            } else if (vemit_chain_block_wait(&vc, block)) {
+               skip_drain = true;
+            }
+            if (!skip_drain && !vemit_wf_nop(&vc, bwait)) {
                ok = false;
                break;
             }

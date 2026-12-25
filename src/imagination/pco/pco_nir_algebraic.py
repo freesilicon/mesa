@@ -136,6 +136,16 @@ for op in ('fmin', 'fmax'):
       opt_volcanic_minmax.append(
          (('bcsel@32', ('fneu', a, a), b, (op, src, b)), (op + '(preserve_nan_inf)', src, b)))
 
+# Fold clamp(a, +0.0, 1.0) into fsat after the NaN checks are removed so
+# FADD/FMUL/FMAD producers can absorb .sat directly (or emit one FADD.sat).
+# fmax(a, +0.0) returns +0.0 on NaN and -0.0, matching fsat; skip when FP32
+# denormals must be preserved since FOP .sat flushes denormals to zero.
+opt_volcanic_minmax.append((
+   ('fmin@32', ('fmax', a, 0.0), 1.0),
+   ('fsat', a),
+   '!(info->float_controls_execution_mode & FLOAT_CONTROLS_DENORM_PRESERVE_FP32)',
+))
+
 # Share the workgroup and lane bases across accesses with different constant
 # displacements. Run after imad formation to retain the common base.
 opt_volcanic_shared_offsets = [
