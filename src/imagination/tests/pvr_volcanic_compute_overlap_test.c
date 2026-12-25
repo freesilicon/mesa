@@ -495,7 +495,7 @@ static void test_independent(void)
    for (unsigned split = 0; split < NUM_SPLITS; split++) {
       run(split, 'C', NULL, NULL, 'F');
       assert(num_jobs == 4 && jobs[2].compute && !jobs[3].compute);
-      assert(waits_for(2, 0) && waits_for(2, 1));
+      assert(may_overlap(1, 0) && may_overlap(2, 0) && waits_for(2, 1));
       assert(may_overlap(3, 2) && may_overlap(3, 1) && render_follows(3, 0));
 
       run(split, 'F', NULL, NULL, 'C');
@@ -566,7 +566,7 @@ static void test_barriers(void)
       { OUTPUT, COMPUTE, false, true },
       { OUTPUT, FRAG | COMPUTE, false, true },
       { OUTPUT, ALL, false, true },
-      { OUTPUT, INDIRECT, false, true },
+      { OUTPUT, INDIRECT, false, false },
       { ALL_GFX, COMPUTE, false, true },
       { FRAG | COMPUTE, FRAG | COMPUTE, true, true },
       { ALL, ALL, true, true },
@@ -581,6 +581,8 @@ static void test_barriers(void)
       { COMPUTE, COMPUTE, false, false },
       { OUTPUT, FRAG, false, false },
       { OUTPUT, VERTEX, false, false },
+      { ALL_GFX, ALL_GFX, false, false },
+      { OUTPUT, ALL_GFX, false, false },
       { VERTEX, OUTPUT, false, false },
    };
 
