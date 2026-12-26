@@ -292,15 +292,20 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       return false;                                                            \
    } while (0)
 
-   /* Keep mip_levels != 1, array_layers != 1, and MSAA gated:
-    * - pvr_volcanic_fbcdc_image stores a single descriptor slot/encoded_addr,
-    *   while array/mip paths require per-subresource descriptors and unaligned
-    *   mip tails (< 8x8) cannot satisfy DIRECT_8X8 block alignment.
+   /* Keep mip_levels != 1, non-depth array_layers != 1, and MSAA gated:
+    * - pvr_volcanic_fbcdc_image stores a single descriptor slot/encoded_addr.
+    *   Single-plane D16_UNORM/D32_SFLOAT arrays/cubes share one slot by adding
+    *   the 256B-aligned per-layer byte offset in ZLS and TPU; color, packed/split
+    *   D/S arrays, and mip chains (including tails < 8x8) stay gated.
     * - MSAA resolve/PBE packing is not wired for compressed MSAA targets.
     */
+   const bool array_depth_ok =
+      image->vk.array_layers > 1U &&
+      (image->vk.format == VK_FORMAT_D16_UNORM ||
+       image->vk.format == VK_FORMAT_D32_SFLOAT);
    if (image->vk.mip_levels != 1U)
       FBCDC_REJ(PVR_DA_FBCDC_REJ_MIP);
-   if (image->vk.array_layers != 1U)
+   if (image->vk.array_layers != 1U && !array_depth_ok)
       FBCDC_REJ(PVR_DA_FBCDC_REJ_ARRAY);
    if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        image->vk.image_type != VK_IMAGE_TYPE_2D ||
@@ -346,10 +351,11 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       disallowed_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    }
-   const VkImageCreateFlags disallowed_flags =
-      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+   VkImageCreateFlags disallowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT |
       VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   if (!array_depth_ok)
+      disallowed_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 
    if (!fmt_ok)
       FBCDC_REJ(split_ds ? PVR_DA_FBCDC_REJ_DS32S8 : PVR_DA_FBCDC_REJ_FMT);
@@ -405,6 +411,19 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    if (unaligned &&
        (image->vk.extent.width < block_w || image->vk.extent.height < block_h))
       FBCDC_REJ(PVR_DA_FBCDC_REJ_ALIGN);
+
+   const uint32_t phys_w = util_next_power_of_two(image->vk.extent.width);
+   const uint32_t phys_h = util_next_power_of_two(image->vk.extent.height);
+   const uint64_t layer_bytes =
+      align64((uint64_t)phys_w * phys_h * cpp, VOLCANIC_FBCDC_TILE_BYTES);
+   uint64_t total_data_bytes = 0U;
+   if (!phys_w || !phys_h || layer_bytes == 0U || layer_bytes > UINT32_MAX ||
+       __builtin_mul_overflow(layer_bytes,
+                              (uint64_t)image->vk.array_layers,
+                              &total_data_bytes) ||
+       total_data_bytes == 0U ||
+       total_data_bytes > (UINT64_C(1) << VOLCANIC_FBCDC_LARGE_SLOT_SHIFT))
+      FBCDC_REJ(PVR_DA_FBCDC_REJ_OTHER);
 
 #undef FBCDC_REJ
 
@@ -702,6 +721,7 @@ static VkResult pvr_volcanic_fbcdc_bind_plane(struct pvr_device *device,
                                               VkDeviceSize mem_offset,
                                               VkDeviceSize plane_offset,
                                               uint32_t header_size,
+                                              uint64_t data_bytes,
                                               bool is_large,
                                               uint8_t pixfmt,
                                               uint8_t swizzle,
@@ -709,6 +729,12 @@ static VkResult pvr_volcanic_fbcdc_bind_plane(struct pvr_device *device,
                                               uint32_t *slot_out,
                                               pvr_dev_addr_t *encoded_out)
 {
+   const uint64_t max_data_bytes =
+      UINT64_C(1) << (is_large ? VOLCANIC_FBCDC_LARGE_SLOT_SHIFT
+                               : VOLCANIC_FBCDC_DEFAULT_SLOT_SHIFT);
+   if (data_bytes == 0U || data_bytes > max_data_bytes)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
    const uint64_t surface_vaddr = image->dev_addr.addr + plane_offset;
    const uint64_t data_addr = surface_vaddr + header_size;
    if ((data_addr & (VOLCANIC_FBCDC_HEADER_ALIGN_BYTES - 1U)) != 0ULL) {
@@ -954,6 +980,7 @@ VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
                                                 offset,
                                                 image->planes[0].offset,
                                                 image->fbcdc.header_size,
+                                                image->fbcdc.data_bytes,
                                                 image->fbcdc.is_large,
                                                 image->fbcdc.pixfmt,
                                                 image->fbcdc.swizzle,
@@ -972,6 +999,7 @@ VkResult pvr_volcanic_fbcdc_bind_image(struct pvr_device *device,
                                           offset,
                                           image->planes[1].offset,
                                           image->fbcdc.stencil.header_size,
+                                          image->fbcdc.stencil.data_bytes,
                                           image->fbcdc.stencil.is_large,
                                           image->fbcdc.stencil.pixfmt,
                                           image->fbcdc.stencil.swizzle,

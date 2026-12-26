@@ -32312,10 +32312,18 @@ static void check_fbcdc_unaligned(void)
       p_vkDestroyImage(device, img, NULL);
    }
 
-   /* 2D arrays stay uncompressed: 2D_ARRAY sampling does not walk FBCDC layers. */
-   assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+   /* Single-plane D16_UNORM arrays share one indirect FBCDC slot; color and
+    * packed depth+stencil arrays stay uncompressed.
+    */
+   assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
       VK_FORMAT_D16_UNORM, ds_usage, 0, 1, 4, VK_SAMPLE_COUNT_1_BIT, NULL, 0,
       false));
+   assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+      VK_FORMAT_R8G8B8A8_UNORM, usage, 0, 1, 4, VK_SAMPLE_COUNT_1_BIT, NULL, 0,
+      false));
+   assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+      VK_FORMAT_D24_UNORM_S8_UINT, ds_usage, 0, 1, 4, VK_SAMPLE_COUNT_1_BIT,
+      NULL, 0, false));
 
    /* STORAGE arrays stay uncompressed. */
    assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
@@ -33563,6 +33571,472 @@ static void check_d32s8_split_dual_fbcdc(void)
    p_vkDestroyDevice(device, NULL);
    p_vkDestroyInstance(instance, NULL);
    fprintf(stderr, "PASS: D32S8 dual-FBCDC split-plane (injected=%d)\n", injected_fbcdc);
+}
+
+static uint32_t
+count_cb_transfer_ops(const struct pvr_volcanic_cmd_buffer *cb)
+{
+   uint32_t ops = 0U;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &cb->sub_cmds, link)
+      ops += util_dynarray_num_elements(&sc->transfer_ops,
+                                        struct pvr_volcanic_transfer_op);
+   return ops;
+}
+
+static uint64_t
+unpack_tex_addr(const struct pvr_image_view *iv)
+{
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD1 w1 =
+      pvr_csb_unpack(&iv->image_state[0].words[1], TEXSTATE_IMAGE_WORD1);
+   return w1.texaddr.addr | ((uint64_t)w1.texaddr_top << 47);
+}
+
+static uint32_t
+unpack_tex_fbc_mode(const struct pvr_image_view *iv)
+{
+   uint64_t raw_w3 = 0U;
+   memcpy(&raw_w3, &iv->image_state[0].meta[2], sizeof(raw_w3));
+   struct VOLCANIC_TEXSTATE_IMAGE_WORD3 w3 =
+      pvr_csb_unpack(&raw_w3, TEXSTATE_IMAGE_WORD3);
+   return w3.fbc_mode;
+}
+
+static void check_fbcdc_array_depth(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance);
+
+   const VkApplicationInfo app_info = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "fbcdc_array_depth_test",
+      .apiVersion = VK_API_VERSION_1_4,
+   };
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app_info,
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkGetPhysicalDeviceProperties);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 4U;
+   VkPhysicalDevice pdevs[4] = { 0 };
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, pdevs) == VK_SUCCESS);
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   for (uint32_t i = 0U; i < pd_count; i++) {
+      VkPhysicalDeviceProperties props = { 0 };
+      p_vkGetPhysicalDeviceProperties(pdevs[i], &props);
+      if (strstr(props.deviceName, "DXT-48-1536") != NULL) {
+         pdev = pdevs[i];
+         break;
+      }
+   }
+   assert(pdev != VK_NULL_HANDLE);
+
+   const float prio = 1.0f;
+   const VkDeviceQueueCreateInfo qci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0U,
+      .queueCount = 1U,
+      .pQueuePriorities = &prio,
+   };
+   const VkPhysicalDeviceDynamicRenderingFeatures dr = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &dr,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &qci,
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+   LOAD_DEV(vkCmdCopyBufferToImage);
+   LOAD_DEV(vkCmdCopyImageToBuffer);
+   LOAD_DEV(vkCmdCopyImage);
+
+   struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+   if (!pvr_dev->volcanic.fbcdc_table)
+      inject_fbcdc_heap(pvr_dev);
+   assert(pvr_dev->volcanic.fbcdc_enable && pvr_dev->volcanic.fbcdc_table);
+
+   const VkImageUsageFlags ds_usage =
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   const VkImageUsageFlags col_usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+   /* Negative eligibility cases. */
+   const struct {
+      VkFormat fmt;
+      uint32_t w, h, mips, layers;
+      VkImageUsageFlags usage;
+      VkImageCreateFlags flags;
+   } neg_cases[] = {
+      { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 1U, 4U, col_usage, 0U },
+      { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 1U, 6U, col_usage,
+        VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT },
+      { VK_FORMAT_D24_UNORM_S8_UINT, 128U, 128U, 1U, 4U, ds_usage, 0U },
+      { VK_FORMAT_D32_SFLOAT_S8_UINT, 128U, 128U, 1U, 4U, ds_usage, 0U },
+      { VK_FORMAT_D16_UNORM, 128U, 128U, 2U, 6U, ds_usage, 0U },
+      { VK_FORMAT_D16_UNORM, 4U, 4U, 1U, 6U, ds_usage, 0U },
+      { VK_FORMAT_D32_SFLOAT, 4096U, 4096U, 1U, 512U, ds_usage, 0U },
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(neg_cases); i++) {
+      VkImage rimg = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = neg_cases[i].flags,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = neg_cases[i].fmt,
+         .extent = { neg_cases[i].w, neg_cases[i].h, 1U },
+         .mipLevels = neg_cases[i].mips,
+         .arrayLayers = neg_cases[i].layers,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = neg_cases[i].usage,
+      }, NULL, &rimg) == VK_SUCCESS);
+      assert(!pvr_image_from_handle(rimg)->fbcdc.requested);
+      p_vkDestroyImage(device, rimg, NULL);
+   }
+
+   /* Positive 1: D16_UNORM 128x128x40 + ZLS offset at baseArrayLayer=7. */
+   VkImage d16_40 = VK_NULL_HANDLE;
+   VkDeviceMemory d16_40_mem = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D16_UNORM,
+      .extent = { 128U, 128U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 40U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = ds_usage,
+   }, NULL, &d16_40) == VK_SUCCESS);
+   VkMemoryRequirements mr = { 0 };
+   p_vkGetImageMemoryRequirements(device, d16_40, &mr);
+   uint32_t mt = 0U;
+   while (!(mr.memoryTypeBits & (1U << mt)))
+      mt++;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = mt,
+   }, NULL, &d16_40_mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, d16_40, d16_40_mem, 0U) == VK_SUCCESS);
+   const struct pvr_image *p_d16_40 = pvr_image_from_handle(d16_40);
+   assert(p_d16_40->fbcdc.bound && !p_d16_40->fbcdc.is_large);
+   assert(p_d16_40->planes[0].size == 40U * p_d16_40->planes[0].layer_size);
+   assert(p_d16_40->fbcdc.data_bytes == p_d16_40->planes[0].size);
+   const uint64_t expected_tiles =
+      (p_d16_40->planes[0].size + (VOLCANIC_FBCDC_TILE_BYTES - 1U)) >> 8;
+   const uint32_t expected_hdr =
+      (uint32_t)((expected_tiles + (VOLCANIC_FBCDC_HEADER_ALIGN_BYTES - 1U)) &
+                 UINT64_C(0x3fffff00));
+   assert(p_d16_40->fbcdc.header_size == expected_hdr);
+
+   /* Positive 2: D32_SFLOAT 256x256x12. */
+   VkImage d32_12 = VK_NULL_HANDLE;
+   VkDeviceMemory d32_12_mem = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT,
+      .extent = { 256U, 256U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 12U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = ds_usage,
+   }, NULL, &d32_12) == VK_SUCCESS);
+   p_vkGetImageMemoryRequirements(device, d32_12, &mr);
+   mt = 0U;
+   while (!(mr.memoryTypeBits & (1U << mt)))
+      mt++;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = mt,
+   }, NULL, &d32_12_mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, d32_12, d32_12_mem, 0U) == VK_SUCCESS);
+   const struct pvr_image *p_d32_12 = pvr_image_from_handle(d32_12);
+   assert(p_d32_12->fbcdc.bound);
+   assert(p_d32_12->fbcdc.data_bytes == 12U * p_d32_12->planes[0].layer_size);
+
+   /* Positive 3: D16_UNORM CUBE (6) and CUBE_ARRAY (12) views. */
+   VkImage cube6 = VK_NULL_HANDLE, cube12 = VK_NULL_HANDLE;
+   VkDeviceMemory cube6_mem = VK_NULL_HANDLE, cube12_mem = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D16_UNORM,
+      .extent = { 128U, 128U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 6U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = ds_usage,
+   }, NULL, &cube6) == VK_SUCCESS);
+   p_vkGetImageMemoryRequirements(device, cube6, &mr);
+   mt = 0U;
+   while (!(mr.memoryTypeBits & (1U << mt)))
+      mt++;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = mt,
+   }, NULL, &cube6_mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, cube6, cube6_mem, 0U) == VK_SUCCESS);
+   const struct pvr_image *p_cube6 = pvr_image_from_handle(cube6);
+   assert(p_cube6->fbcdc.bound);
+   VkImageView cube6_iv = VK_NULL_HANDLE;
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = cube6,
+      .viewType = VK_IMAGE_VIEW_TYPE_CUBE,
+      .format = VK_FORMAT_D16_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 1U, 0U, 6U },
+   }, NULL, &cube6_iv) == VK_SUCCESS);
+   const struct pvr_image_view *p_cube6_iv = pvr_image_view_from_handle(cube6_iv);
+   assert(unpack_tex_fbc_mode(p_cube6_iv) == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8);
+   assert(unpack_tex_addr(p_cube6_iv) == p_cube6->fbcdc.encoded_addr.addr);
+
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D16_UNORM,
+      .extent = { 128U, 128U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 12U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = ds_usage,
+   }, NULL, &cube12) == VK_SUCCESS);
+   p_vkGetImageMemoryRequirements(device, cube12, &mr);
+   mt = 0U;
+   while (!(mr.memoryTypeBits & (1U << mt)))
+      mt++;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = mt,
+   }, NULL, &cube12_mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, cube12, cube12_mem, 0U) == VK_SUCCESS);
+   const struct pvr_image *p_cube12 = pvr_image_from_handle(cube12);
+   assert(p_cube12->fbcdc.bound);
+   VkImageView cube12_iv = VK_NULL_HANDLE;
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = cube12,
+      .viewType = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+      .format = VK_FORMAT_D16_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 1U, 6U, 6U },
+   }, NULL, &cube12_iv) == VK_SUCCESS);
+   const struct pvr_image_view *p_cube12_iv = pvr_image_view_from_handle(cube12_iv);
+   assert(unpack_tex_fbc_mode(p_cube12_iv) == VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8);
+   assert(unpack_tex_addr(p_cube12_iv) ==
+          p_cube12->fbcdc.encoded_addr.addr + 6U * p_cube12->planes[0].layer_size);
+
+   /* ZLS base address includes ds_layout.offset for baseArrayLayer=7. */
+   VkImageView layer7_iv = VK_NULL_HANDLE;
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = d16_40,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_D16_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 1U, 7U, 1U },
+   }, NULL, &layer7_iv) == VK_SUCCESS);
+
+   VkCommandPool pool = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0U,
+   }, NULL, &pool) == VK_SUCCESS);
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   const VkRenderingAttachmentInfo d_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = layer7_iv,
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue = { .depthStencil = { 0.25f, 0U } },
+   };
+   p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 128U, 128U } },
+      .layerCount = 1U,
+      .pDepthAttachment = &d_att,
+   });
+   struct pvr_volcanic_cmd_buffer *pcb = pvr_volcanic_cmd_buffer_from_handle(cb);
+   assert(pcb->current_sub_cmd->zls_ds_addr.addr ==
+          p_d16_40->fbcdc.encoded_addr.addr + 7U * p_d16_40->planes[0].layer_size);
+   assert(pcb->current_sub_cmd->zls_array_pitch == p_d16_40->planes[0].layer_size);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   /* Positive 4: Multi-layer GPU b2i/i2b and disjoint/overlapping same-image i2i. */
+   VkImage d16_8 = VK_NULL_HANDLE;
+   VkDeviceMemory d16_8_mem = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D16_UNORM,
+      .extent = { 128U, 128U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 8U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = ds_usage,
+   }, NULL, &d16_8) == VK_SUCCESS);
+   p_vkGetImageMemoryRequirements(device, d16_8, &mr);
+   mt = 0U;
+   while (!(mr.memoryTypeBits & (1U << mt)))
+      mt++;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = mt,
+   }, NULL, &d16_8_mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, d16_8, d16_8_mem, 0U) == VK_SUCCESS);
+   assert(pvr_image_from_handle(d16_8)->fbcdc.bound);
+
+   VkBuffer buf = VK_NULL_HANDLE;
+   VkDeviceMemory bmem = VK_NULL_HANDLE;
+   const VkDeviceSize buf_bytes = 128U * 128U * 2U * 4U;
+   assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = buf_bytes,
+      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+   }, NULL, &buf) == VK_SUCCESS);
+   p_vkGetBufferMemoryRequirements(device, buf, &mr);
+   mt = 0U;
+   while (!(mr.memoryTypeBits & (1U << mt)))
+      mt++;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = mt,
+   }, NULL, &bmem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, buf, bmem, 0U) == VK_SUCCESS);
+
+   const VkBufferImageCopy b2i_reg = {
+      .bufferOffset = 0U,
+      .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 2U, 4U },
+      .imageOffset = { 0, 0, 0 },
+      .imageExtent = { 128U, 128U, 1U },
+   };
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdCopyBufferToImage(cb, buf, d16_8, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1U, &b2i_reg);
+   p_vkCmdCopyImageToBuffer(cb, d16_8, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            buf, 1U, &b2i_reg);
+   assert(count_cb_transfer_ops(pcb) == 0U);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   const VkImageCopy disjoint_copy = {
+      .srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 0U, 2U },
+      .dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 4U, 2U },
+      .extent = { 128U, 128U, 1U },
+   };
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdCopyImage(cb, d16_8, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    d16_8, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1U, &disjoint_copy);
+   assert(count_cb_transfer_ops(pcb) == 0U);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   const VkImageCopy overlap_copy = {
+      .srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 0U, 2U },
+      .dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 1U, 2U },
+      .extent = { 128U, 128U, 1U },
+   };
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdCopyImage(cb, d16_8, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    d16_8, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1U, &overlap_copy);
+   assert(count_cb_transfer_ops(pcb) > 0U);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   p_vkDestroyBuffer(device, buf, NULL);
+   p_vkFreeMemory(device, bmem, NULL);
+   p_vkDestroyImage(device, d16_8, NULL);
+   p_vkFreeMemory(device, d16_8_mem, NULL);
+   p_vkDestroyCommandPool(device, pool, NULL);
+   p_vkDestroyImageView(device, layer7_iv, NULL);
+   p_vkDestroyImageView(device, cube12_iv, NULL);
+   p_vkDestroyImageView(device, cube6_iv, NULL);
+   p_vkDestroyImage(device, cube12, NULL);
+   p_vkFreeMemory(device, cube12_mem, NULL);
+   p_vkDestroyImage(device, cube6, NULL);
+   p_vkFreeMemory(device, cube6_mem, NULL);
+   p_vkDestroyImage(device, d32_12, NULL);
+   p_vkFreeMemory(device, d32_12_mem, NULL);
+   p_vkDestroyImage(device, d16_40, NULL);
+   p_vkFreeMemory(device, d16_40_mem, NULL);
+
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   fprintf(stderr, "PASS: FBCDC single-slot array/cube depth (D16/D32)\n");
 }
 
 static uint32_t
@@ -47469,6 +47943,7 @@ int main(void)
    check_fbcdc_unaligned();
    check_fbcdc_b2i_helper_guard();
    check_d32s8_split_dual_fbcdc();
+   check_fbcdc_array_depth();
    check_fbcdc_int_transfer();
    check_fbcdc_storage_shadow();
    check_fbcdc_storage_queues_and_uab();
