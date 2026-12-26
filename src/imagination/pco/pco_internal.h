@@ -1896,6 +1896,7 @@ bool pco_nir_lower_atomics(nir_shader *shader,
 bool pco_nir_lower_shared_atomics_to_cs(nir_shader *shader,
                                         unsigned max_instances);
 bool pco_nir_opt_barrier_modes(nir_shader *shader);
+bool pco_nir_opt_dead_quads(nir_shader *shader);
 bool pco_nir_widen_image_barriers(nir_shader *shader);
 bool pco_nir_lower_barriers(nir_shader *shader,
                             pco_data *data,

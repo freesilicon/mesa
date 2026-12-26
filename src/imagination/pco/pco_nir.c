@@ -1842,6 +1842,9 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
+   if (is_volcanic && !internal && nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, pco_nir_opt_dead_quads);
+
    if (!internal && !is_volcanic) {
       /* TODO: test with different size_threshold values. */
       NIR_PASS(_,
