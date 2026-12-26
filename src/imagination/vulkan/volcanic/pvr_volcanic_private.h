@@ -1964,6 +1964,10 @@ struct pvr_volcanic_cmd_buffer {
    struct list_head suballoc_bo_list;
    struct list_head free_csb_bos;
    struct util_dynarray compute_pipeline_bos;
+   struct util_dynarray submit_cached_bos;
+   struct util_dynarray submit_cached_rts;
+   bool submit_bo_cache_valid;
+   bool submit_bo_cache_has_gpu_work;
    struct util_dynarray deferred_cs_scratch;
    struct pvr_volcanic_upload_chunk shared_regs_upload;
    struct pvr_volcanic_upload_chunk shared_pds_upload;
@@ -3001,5 +3005,8 @@ pvr_volcanic_alloc_mrt_layout(const struct pvr_device_info *dev_info,
       out->tile_buffer_regs = MAX2(out->tile_buffer_regs, off + dwords);
    }
 }
+
+void pvr_volcanic_cmd_buffer_build_submit_bo_cache(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer);
 
 #endif /* PVR_VOLCANIC_PRIVATE_H */

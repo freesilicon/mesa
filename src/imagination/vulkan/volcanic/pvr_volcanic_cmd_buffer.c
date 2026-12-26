@@ -1425,10 +1425,17 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       memset(&cmd_buffer->xfb_query, 0, sizeof(cmd_buffer->xfb_query));
    util_dynarray_fini(&cmd_buffer->xfb_counter_writes);
    util_dynarray_fini(&cmd_buffer->xfb_query_writes);
-   if (release_resources)
+   if (release_resources) {
       util_dynarray_fini(&cmd_buffer->compute_pipeline_bos);
-   else
+      util_dynarray_fini(&cmd_buffer->submit_cached_bos);
+      util_dynarray_fini(&cmd_buffer->submit_cached_rts);
+   } else {
       util_dynarray_clear(&cmd_buffer->compute_pipeline_bos);
+      util_dynarray_clear(&cmd_buffer->submit_cached_bos);
+      util_dynarray_clear(&cmd_buffer->submit_cached_rts);
+   }
+   cmd_buffer->submit_bo_cache_valid = false;
+   cmd_buffer->submit_bo_cache_has_gpu_work = false;
    cmd_buffer->draw.index_buffer = NULL;
    cmd_buffer->draw.index_buffer_va = PVR_DEV_ADDR_INVALID;
    cmd_buffer->draw.index_buffer_size = 0U;
@@ -2772,6 +2779,8 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 
    if (cmd_buffer->status != VK_SUCCESS)
       vk_command_buffer_set_error(&cmd_buffer->vk, cmd_buffer->status);
+   else
+      pvr_volcanic_cmd_buffer_build_submit_bo_cache(cmd_buffer);
    return vk_command_buffer_end(&cmd_buffer->vk);
 }
 

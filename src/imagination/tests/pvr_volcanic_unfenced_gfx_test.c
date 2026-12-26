@@ -1124,6 +1124,136 @@ static void test_can_use_seq_mixed_submit(void)
    destroy_idle_device();
 }
 
+static void test_submit_bo_cache(void)
+{
+   begin_test();
+   finish_job();
+   assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
+
+   /* 1. Empty command buffer caches valid=true, has_gpu_work=false, 0 BOs/RTs. */
+   reset(cmds[0]);
+   assert(vk.BeginCommandBuffer(cmds[0], &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   assert(vk.EndCommandBuffer(cmds[0]) == VK_SUCCESS);
+   struct pvr_volcanic_cmd_buffer *cb0 =
+      container_of((struct vk_command_buffer *)cmds[0],
+                   struct pvr_volcanic_cmd_buffer, vk);
+   assert(cb0->submit_bo_cache_valid);
+   assert(!cb0->submit_bo_cache_has_gpu_work);
+   assert(util_dynarray_num_elements(&cb0->submit_cached_bos,
+                                     struct pvr_bo *) == 0U);
+   assert(util_dynarray_num_elements(&cb0->submit_cached_rts,
+                                     struct pvr_rt_dataset *) == 0U);
+
+   /* Submitting an empty cached CB produces no inflight batch. */
+   submit(cmds[0]);
+   assert(list_is_empty(&drv_queue->volcanic_inflight_bo_batches));
+
+   /* 2. Graphics CB: cache populated at EndCommandBuffer, reused across submits. */
+   reset(cmds[0]);
+   assert(!cb0->submit_bo_cache_valid);
+   assert(!cb0->submit_bo_cache_has_gpu_work);
+   assert(vk.BeginCommandBuffer(cmds[0], &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   vk.CmdBeginRendering(cmds[0], &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64, 64 } },
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &(VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+   });
+   vk.CmdBindPipeline(cmds[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   vk.CmdDraw(cmds[0], 3, 1, 0, 0);
+   vk.CmdEndRendering(cmds[0]);
+   assert(vk.EndCommandBuffer(cmds[0]) == VK_SUCCESS);
+
+   assert(cb0->submit_bo_cache_valid);
+   assert(cb0->submit_bo_cache_has_gpu_work);
+   const uint32_t cached_bos =
+      util_dynarray_num_elements(&cb0->submit_cached_bos, struct pvr_bo *);
+   const uint32_t cached_rts =
+      util_dynarray_num_elements(&cb0->submit_cached_rts,
+                                 struct pvr_rt_dataset *);
+   assert(cached_bos > 0U);
+   assert(cached_rts == 1U);
+
+   /* Submit twice and confirm batch counts match the cached arrays. */
+   for (unsigned iter = 0U; iter < 2U; iter++) {
+      submit(cmds[0]);
+      assert(!list_is_empty(&drv_queue->volcanic_inflight_bo_batches));
+      struct pvr_volcanic_deferred_bo_batch *tail =
+         list_last_entry(&drv_queue->volcanic_inflight_bo_batches,
+                         struct pvr_volcanic_deferred_bo_batch, link);
+      assert(tail->count == cached_bos);
+      assert(tail->rt_dataset_count == cached_rts);
+   }
+   assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
+
+   /* 3. >256 distinct BOs (forces hash table usage & exact deduplication). */
+   reset(cmds[0]);
+   assert(vk.BeginCommandBuffer(cmds[0], &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   vk.CmdBeginRendering(cmds[0], &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64, 64 } },
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &(VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+   });
+   vk.CmdBindPipeline(cmds[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   vk.CmdDraw(cmds[0], 3, 1, 0, 0);
+   vk.CmdEndRendering(cmds[0]);
+   struct pvr_bo *extra_bos[600];
+   for (unsigned i = 0U; i < ARRAY_SIZE(extra_bos); i++) {
+      extra_bos[i] = calloc(1, sizeof(*extra_bos[i]));
+      assert(extra_bos[i]);
+      p_atomic_set(&extra_bos[i]->ref_count, 1);
+      list_addtail(&extra_bos[i]->link, &cb0->bo_list);
+   }
+   /* Also add duplicates to verify deduplication. */
+   for (unsigned i = 0U; i < 64U; i++) {
+      struct pvr_bo **slot =
+         util_dynarray_grow(&cb0->outgrown_scratch_bos, struct pvr_bo *, 1U);
+      assert(slot);
+      *slot = extra_bos[i];
+   }
+   assert(vk.EndCommandBuffer(cmds[0]) == VK_SUCCESS);
+   assert(cb0->submit_bo_cache_valid);
+   const uint32_t big_cached_bos =
+      util_dynarray_num_elements(&cb0->submit_cached_bos, struct pvr_bo *);
+   assert(big_cached_bos == cached_bos + ARRAY_SIZE(extra_bos));
+   /* Unlink and free synthetic BOs before resetting cb0. */
+   util_dynarray_clear(&cb0->outgrown_scratch_bos);
+   for (unsigned i = 0U; i < ARRAY_SIZE(extra_bos); i++) {
+      list_del(&extra_bos[i]->link);
+      free(extra_bos[i]);
+   }
+   cb0->submit_bo_cache_valid = false;
+   util_dynarray_clear(&cb0->submit_cached_bos);
+
+   /* 4. Reset clears cache validity cleanly. */
+   reset(cmds[0]);
+   assert(!cb0->submit_bo_cache_valid);
+   assert(!cb0->submit_bo_cache_has_gpu_work);
+
+   destroy_idle_device();
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -1137,6 +1267,7 @@ static const struct {
    { "destroy_no_fence_no_batch", test_destroy_no_fence_no_batch },
    { "reap_completed_compute_sync", test_reap_completed_compute_sync },
    { "can_use_seq_mixed_submit", test_can_use_seq_mixed_submit },
+   { "submit_bo_cache", test_submit_bo_cache },
 };
 
 int main(int argc, char **argv)
