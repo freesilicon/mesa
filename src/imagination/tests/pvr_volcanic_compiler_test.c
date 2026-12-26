@@ -12375,6 +12375,104 @@ static void test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(pco_ctx
    }
 }
 
+/* Work after a discard is skipped once the whole quad is gone, but the ISP
+ * feedback has to run for every instance. Short tails aren't worth the test.
+ */
+static void test_volcanic_dead_quads(pco_ctx *ctx)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   const nir_lower_blend_channel replace = {
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_ZERO,
+   };
+   const struct {
+      unsigned ops;
+      bool discard;
+      bool skips;
+   } cases[] = {
+      { 200U, true, true },
+      { 4U, true, false },
+      { 200U, false, false },
+   };
+
+   for (unsigned c = 0U; c < ARRAY_SIZE(cases); ++c) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_dead_quads_fs");
+      b.shader->info.internal = false;
+      nir_variable *in_v = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_vec4_type(), "v");
+      in_v->data.location = VARYING_SLOT_VAR0;
+      nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "color");
+      out_c->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *v = nir_load_var(&b, in_v);
+      if (cases[c].discard)
+         nir_demote_if(&b, nir_flt_imm(&b, nir_channel(&b, v, 3), 0.5f));
+
+      nir_def *x = nir_channel(&b, v, 0);
+      for (unsigned i = 0U; i < cases[c].ops; ++i)
+         x = nir_frcp(&b, nir_fadd(&b, x, nir_channel(&b, v, 1U + i % 2U)));
+      nir_store_var(&b, out_c, nir_replicate(&b, x, 4), 0xf);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 1U;
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.scalar_blend_const = true;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].rgb = replace;
+      data.fs.blend_opts.rt[0].alpha = replace;
+      data.fs.blend_opts.rt[0].colormask = 0xfU;
+
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+
+      data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+      data.fs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 0U, .count = 12U };
+      data.common.coeffs = 12U;
+      data.fs.meta = (pco_range){ .start = 0U, .count = 1U };
+      data.common.shareds = 1U;
+
+      pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, mem_ctx);
+      test_check(shader != NULL, "dead quads trans_nir");
+      pco_process_ir(ctx, shader);
+      pco_encode_ir(ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "dead quads encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      unsigned skipped = 0U, join = 0U, feedback = 0U;
+      for (unsigned i = 0U, len; i < count; i += len) {
+         len = pco_volcanic_packet_len(words + i, count - i);
+         test_check(len && i + len <= count, "dead quads valid packet len");
+         struct pco_volcanic_ctrl ctrl;
+         if (pco_volcanic_decode_ctrl(words + i, len, &ctrl, NULL) &&
+             ctrl.op == PCO_VOLCANIC_CTRL_BR && ctrl.bcc == 2U &&
+             ctrl.imm > skipped) {
+            skipped = ctrl.imm;
+            join = i + ctrl.imm;
+         }
+         struct pco_volcanic_emi emi;
+         if (pco_volcanic_decode_emi(words + i, len, &emi, NULL) &&
+             emi.op == PCO_VOLCANIC_EMI_ISP_FEEDBACK_ATST)
+            feedback = i;
+      }
+      test_check((skipped > 200U) == cases[c].skips,
+                 "only long tails of discarded quads are skipped");
+      test_check(!cases[c].discard || feedback, "discard needs ISP feedback");
+      test_check(!cases[c].skips || feedback >= join,
+                 "ISP feedback runs after the skipped code");
+      ralloc_free(b.shader);
+   }
+
+   ralloc_free(mem_ctx);
+}
+
 static void test_volcanic_isp_feedback_and_large_shareds(pco_ctx *ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -18739,6 +18837,7 @@ int main(void)
       ralloc_free(csf4_ctx);
    }
    test_volcanic_register_spill_vec4_comp_phi_and_graceful_fail(volcanic_ctx);
+   test_volcanic_dead_quads(volcanic_ctx);
    test_volcanic_isp_feedback_and_large_shareds(volcanic_ctx);
    test_volcanic_fragment_ubo_loop(volcanic_ctx);
    test_volcanic_block_loads(volcanic_ctx);
