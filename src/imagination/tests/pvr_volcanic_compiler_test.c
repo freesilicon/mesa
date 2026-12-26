@@ -16102,16 +16102,27 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
       ralloc_free(sh);
    }
 
-   /* After skipping invalid formats, split uniquely identifies the two
-    * unscaled conversions used by formatless stores.
+   /* Formatless stores take the texel size from the store bits. Only formats
+    * they can pack that way may have them.
     */
-   for (unsigned fmt = 0; fmt < PIPE_FORMAT_COUNT; fmt++) {
-      bool scale, roundzero, split;
-      enum pco_pck_format pack =
-         pco_pipe_to_pck_format(fmt, &scale, &roundzero, &split);
-      if (pack != ~0U && !scale)
-         assert(pack == (split ? PCO_PCK_FORMAT_F16F16 : PCO_PCK_FORMAT_F111110));
+   for (unsigned fmt = 1; fmt < PIPE_FORMAT_COUNT; fmt++) {
+      const uint32_t info = pco_setup_pck_info(fmt);
+      const bool large = info & PVR_PCK_INFO_STORE_LARGE_BIT;
+      const bool dbl = info & PVR_PCK_INFO_STORE_DOUBLE_BIT;
+      const bool byte = info & PVR_PCK_INFO_STORE_BYTE_BIT;
+      if (!large && !dbl && !byte)
+         continue;
+
+      const unsigned pack = info & BITFIELD_MASK(PVR_PCK_INFO_FORMAT_LENGTH);
+      assert(!byte || (!large && !dbl));
+      assert(util_format_get_blocksize(fmt) ==
+             (large ? (dbl ? 8U : 4U) : byte ? 1U : 2U));
+      assert(pack == PCO_PCK_FORMAT_U8888 || pack == PCO_PCK_FORMAT_F16F16 ||
+             pack == PCO_PCK_FORMAT_F111110 || pack == PVR_PCK_FORMAT_INVALID);
    }
+   assert(pco_setup_pck_info(PIPE_FORMAT_R8_UNORM) & PVR_PCK_INFO_STORE_BYTE_BIT);
+   assert(pco_setup_pck_info(PIPE_FORMAT_R16_FLOAT) & PVR_PCK_INFO_STORE_DOUBLE_BIT);
+   assert(pco_setup_pck_info(PIPE_FORMAT_R32_FLOAT) & PVR_PCK_INFO_STORE_LARGE_BIT);
 
    /* 3. Typed compute & fragment imageStore across packed/int formats +
     *    formatless dynamic imageStore + compute imageLoad+imageStore.
@@ -16130,7 +16141,7 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
       { PIPE_FORMAT_R10G10B10A2_UNORM, GLSL_TYPE_FLOAT, 55U, 1U, 4U },
       { PIPE_FORMAT_R16G16B16A16_UINT, GLSL_TYPE_UINT, 0U, 0U, 8U },
       { PIPE_FORMAT_R16G16B16A16_SINT, GLSL_TYPE_INT, 0U, 0U, 8U },
-      { PIPE_FORMAT_NONE, GLSL_TYPE_FLOAT, 0U, 8U, 0U },
+      { PIPE_FORMAT_NONE, GLSL_TYPE_FLOAT, 0U, 21U, 0U },
    };
    const mesa_shader_stage stages[2] = {
       MESA_SHADER_COMPUTE,
@@ -16256,7 +16267,6 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
          validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
 
          unsigned pck_hits = 0U, tap_hits = 0U, st_hits = 0U;
-         unsigned half_pairs = 0, packed_float = 0;
          for (unsigned i = 0U, len; i < count; i += len) {
             len = pco_volcanic_packet_len(words + i, count - i);
             struct pco_volcanic_mov m;
@@ -16271,12 +16281,9 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
                        pco_volcanic_decode_mov(words + i, len, &m, NULL) &&
                        m.idx_addr.bank == PCO_VOLCANIC_BANK_IMM &&
                        m.idx_addr.index != 0U) {
-               pck_hits += m.cc == PCO_VOLCANIC_CC_P0;
-               if (m.cc == PCO_VOLCANIC_CC_EXEC_MASK &&
-                   m.idx_mod.bank == PCO_VOLCANIC_BANK_IMM) {
-                  half_pairs += m.idx_addr.index == 14U && m.idx_mod.index == 2U;
-                  packed_float += m.idx_addr.index == 12U && m.idx_mod.index == 3U;
-               }
+               pck_hits++;
+               /* No more dispatch on the format per instance. */
+               assert(m.cc == PCO_VOLCANIC_CC_EXEC_MASK);
             } else if (pco_volcanic_decode_tap(words + i, len, &t, NULL) &&
                        t.oob_pred_en && t.dim_flags == 2U) {
                tap_hits++;
@@ -16290,8 +16297,10 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
             }
          }
          if (cases[ci].fmt == PIPE_FORMAT_NONE) {
-            assert(half_pairs == 2 && packed_float == 1);
-            assert(tap_hits == 5 && st_hits == 5);
+            /* Four stores for common formats and five for the others. */
+            assert(pck_hits == cases[ci].expected_pck_cnt +
+                                  (stages[si] == MESA_SHADER_FRAGMENT /* color */));
+            assert(tap_hits == 9 && st_hits == 9);
          }
          if (cases[ci].expected_pck_cnt > 0U) {
             test_check(pck_hits >= cases[ci].expected_pck_cnt,
