@@ -1581,6 +1581,7 @@ struct pvr_volcanic_sub_cmd {
     */
    uint32_t fbcdc_storage_id;
    bool fbcdc_storage_skip;
+   bool has_fused_fbcdc_recompress;
    uint32_t global_shmem_active_stride;
    bool gs_prev_may_alias_mem;
    bool cdm_batch_independent;
@@ -2312,6 +2313,15 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
    struct pvr_image *src_img,
    struct pvr_image *dst_img,
    const VkImageCopy2 *region);
+bool pvr_volcanic_can_gpu_fbcdc_i2i_color_in_pass(
+   struct pvr_device *device,
+   const struct pvr_image *src_img,
+   const struct pvr_image *dst_img,
+   VkFormat dst_att_fmt);
+bool pvr_volcanic_emit_fbcdc_i2i_color_in_pass(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_image *src_img,
+   struct pvr_image *dst_img);
 VkResult pvr_volcanic_emit_gpu_fill_buffer(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    uint64_t dst_va,

@@ -2463,11 +2463,21 @@ static VkResult
 end_sub_cmd_now(struct pvr_volcanic_cmd_buffer *cmd)
 {
    struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+   bool had_fused_fbcdc_recompress = false;
    cmd->current_sub_cmd = NULL;
    for (; sub; sub = sub->next_view) {
+      had_fused_fbcdc_recompress |= sub->has_fused_fbcdc_recompress;
       VkResult result = finish_sub_cmd(cmd, sub);
       if (result != VK_SUCCESS)
          return result;
+   }
+   if (had_fused_fbcdc_recompress) {
+      const bool can_check_draws =
+         cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+         !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+      cmd->wait_lanes_pending |= PVR_VOLCANIC_LANE_COMPUTE;
+      cmd->geom_wait_frag_pending |= !can_check_draws;
+      cmd->geom_hazard_check_pending |= can_check_draws;
    }
    return VK_SUCCESS;
 }
@@ -14698,13 +14708,15 @@ static void activate_clear_layers(struct pvr_volcanic_cmd_buffer *cmd,
                                   struct pvr_volcanic_sub_cmd *sub);
 
 static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
-                               struct pvr_volcanic_sub_cmd *sub)
+                               struct pvr_volcanic_sub_cmd *sub,
+                               bool skip_color0_load)
 {
    const struct pvr_volcanic_render_pass *pass = cmd->render_pass;
    const struct pvr_volcanic_framebuffer *fb = cmd->draw.framebuffer;
    const struct pvr_volcanic_subpass *sp = &pass->subpasses[cmd->subpass_idx];
    const uint32_t view = BITFIELD_BIT(sub->view_index);
 
+   sub->has_fused_fbcdc_recompress = skip_color0_load;
    sub->render_area = cmd->render_area;
    /* Keep the framebuffer default for outputless subpasses. Otherwise
     * take the sample count from the active color or depth/stencil outputs,
@@ -14736,7 +14748,8 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
       sub->samples = att->samples;
       color_formats[i] = state->view ? state->view->vk.format : att->format;
       if ((state->used_views & view) || att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
-         sub->color_load_mask |= BITFIELD_BIT(i);
+         if (!(i == 0 && skip_color0_load))
+            sub->color_load_mask |= BITFIELD_BIT(i);
       } else if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
          sub->color_clear_mask |= BITFIELD_BIT(i);
          sub->clear_values[i] = state->clear;
@@ -14853,7 +14866,8 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
    activate_clear_layers(cmd, sub);
 }
 
-static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
+static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd,
+                          bool skip_color0_load)
 {
    /* Also for outgoing dependencies, which may continue an earlier one through
     * this render pass's geometry.
@@ -14869,7 +14883,7 @@ static void begin_subpass(struct pvr_volcanic_cmd_buffer *cmd)
    }
    for (struct pvr_volcanic_sub_cmd *sub = start_render_views(cmd); sub;
         sub = sub->next_view)
-      begin_subpass_view(cmd, sub);
+      begin_subpass_view(cmd, sub, skip_color0_load);
 }
 
 static bool
@@ -15209,8 +15223,16 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
       if (i < pRenderPassBegin->clearValueCount)
          cmd->attachments[i].clear = pRenderPassBegin->pClearValues[i];
    }
-   pvr_volcanic_fbcdc_storage_begin_render_pass(cmd);
-   begin_subpass(cmd);
+   struct pvr_image *fused_img =
+      pvr_volcanic_fbcdc_storage_begin_render_pass(cmd,
+                                                   pSubpassBeginInfo->contents);
+   begin_subpass(cmd, fused_img != NULL);
+   if (fused_img && cmd->status == VK_SUCCESS &&
+       !pvr_volcanic_emit_fbcdc_i2i_color_in_pass(
+          cmd, fused_img->fbcdc.storage_shadow, fused_img) &&
+       cmd->status == VK_SUCCESS) {
+      cmd->status = vk_error(cmd->device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 }
 
 static void end_render_with_resolves(struct pvr_volcanic_cmd_buffer *cmd)
@@ -15291,7 +15313,7 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
    pvr_volcanic_fbcdc_storage_flush(cmd);
    cmd->in_render_pass = true;
    ++cmd->subpass_idx;
-   begin_subpass(cmd);
+   begin_subpass(cmd, false);
 }
 
 static bool
@@ -15635,7 +15657,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    const bool resume = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
    const bool suspend = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
 
-   pvr_volcanic_fbcdc_storage_begin_rendering(cmd_buffer, pRenderingInfo);
+   struct pvr_image *fused_img =
+      pvr_volcanic_fbcdc_storage_begin_rendering(cmd_buffer, pRenderingInfo);
 
    cmd_buffer->in_render_pass = true;
    cmd_buffer->in_dynamic_rendering = true;
@@ -15646,6 +15669,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    cmd_buffer->dyn_stencil_store = false;
    for (struct pvr_volcanic_sub_cmd *sub_cmd = start_render_views(cmd_buffer);
         sub_cmd; sub_cmd = sub_cmd->next_view) {
+      sub_cmd->has_fused_fbcdc_recompress = fused_img != NULL;
       sub_cmd->render_area = pRenderingInfo->renderArea;
       sub_cmd->samples = VK_SAMPLE_COUNT_1_BIT;
       sub_cmd->layers = pRenderingInfo->viewMask ? 1U : MAX2(pRenderingInfo->layerCount, 1U);
@@ -15688,7 +15712,8 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
             cmd_buffer->resolve_views[i] = pvr_image_view_from_handle(att->resolveImageView);
          }
          sub_cmd->clear_values[i] = att->clearValue;
-         if (resume || att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+         if ((resume || att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) &&
+             !(i == 0U && fused_img != NULL))
             sub_cmd->color_load_mask |= (1U << i);
          else if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
             sub_cmd->color_clear_mask |= (1U << i);
@@ -15815,6 +15840,13 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       if (color_clear || ds_clear)
          clear_partial_attachments(cmd_buffer, sub_cmd, color_clear, ds_clear);
       activate_clear_layers(cmd_buffer, sub_cmd);
+   }
+   if (fused_img && cmd_buffer->status == VK_SUCCESS &&
+       !pvr_volcanic_emit_fbcdc_i2i_color_in_pass(
+          cmd_buffer, fused_img->fbcdc.storage_shadow, fused_img) &&
+       cmd_buffer->status == VK_SUCCESS) {
+      cmd_buffer->status =
+         vk_error(cmd_buffer->device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
 }
 

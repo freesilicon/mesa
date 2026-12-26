@@ -64,6 +64,7 @@
 #include "util/u_dynarray.h"
 #include "vk_command_pool.h"
 #include "vk_common_entrypoints.h"
+#include "vk_format.h"
 #include "vk_log.h"
 #include "vk_queue.h"
 
@@ -387,16 +388,26 @@ static void sync_moved(struct pvr_volcanic_cmd_buffer *cmd,
    set_dirty(cmd, state, false);
 }
 
-static void flush_all(struct pvr_volcanic_cmd_buffer *cmd,
-                      struct shadow_sync *sync)
+static void flush_all_except(struct pvr_volcanic_cmd_buffer *cmd,
+                             struct shadow_sync *sync,
+                             uint32_t skip_id)
 {
    if (!cmd->dirty_fbcdc_shadows)
       return;
 
    util_dynarray_foreach (&cmd->fbcdc_shadows,
                           struct pvr_volcanic_fbcdc_shadow_state,
-                          state)
+                          state) {
+      if (skip_id && state->id == skip_id)
+         continue;
       flush_state(cmd, sync, state);
+   }
+}
+
+static void flush_all(struct pvr_volcanic_cmd_buffer *cmd,
+                      struct shadow_sync *sync)
+{
+   flush_all_except(cmd, sync, 0U);
 }
 
 void pvr_volcanic_fbcdc_storage_flush(struct pvr_volcanic_cmd_buffer *cmd)
@@ -903,12 +914,98 @@ static bool is_overwritten(const struct pvr_image_view *view,
           (int64_t)area.offset.y + area.extent.height >= view->vk.extent.height;
 }
 
-void pvr_volcanic_fbcdc_storage_begin_rendering(
+static bool
+try_prepare_fused_recompress_locked(struct pvr_volcanic_cmd_buffer *cmd,
+                                    struct pvr_volcanic_fbcdc_table *table,
+                                    struct pvr_image *img,
+                                    const struct pvr_image_view *view,
+                                    VkRect2D render_area)
+{
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
+       table->has_storage_uab_layout ||
+       !img || !view || !img->fbcdc.storage_id || !img->fbcdc.storage_used ||
+       !img->fbcdc.storage_shadow ||
+       is_moved(img, cmd->fbcdc_home_gen))
+      return false;
+
+   struct pvr_volcanic_fbcdc_shadow_state *state =
+      find_state(cmd, img->fbcdc.storage_id);
+   if (!state || !state->dirty || state->moved)
+      return false;
+
+   if (img->vk.image_type != VK_IMAGE_TYPE_2D ||
+       img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       img->vk.mip_levels != 1U || img->vk.array_layers != 1U ||
+       img->vk.extent.depth != 1U ||
+       view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D ||
+       view->vk.aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+       view->vk.base_mip_level != 0U || view->vk.level_count != 1U ||
+       view->vk.base_array_layer != 0U || view->vk.layer_count != 1U ||
+       view->vk.extent.width != img->vk.extent.width ||
+       view->vk.extent.height != img->vk.extent.height ||
+       render_area.offset.x != 0 || render_area.offset.y != 0 ||
+       render_area.extent.width != img->vk.extent.width ||
+       render_area.extent.height != img->vk.extent.height ||
+       vk_format_is_srgb(view->vk.format))
+      return false;
+
+   return pvr_volcanic_can_gpu_fbcdc_i2i_color_in_pass(
+      cmd->device, img->fbcdc.storage_shadow, img, view->vk.format);
+}
+
+static struct pvr_image *
+flush_for_render_pass(struct pvr_volcanic_cmd_buffer *cmd,
+                      struct pvr_volcanic_fbcdc_table *table,
+                      struct pvr_image *candidate_img,
+                      const struct pvr_image_view *candidate_view,
+                      VkRect2D render_area)
+{
+   if (!cmd->dirty_fbcdc_shadows)
+      return NULL;
+
+   simple_mtx_lock(&table->storage_mtx);
+   struct pvr_image *fused =
+      candidate_img &&
+      try_prepare_fused_recompress_locked(cmd, table, candidate_img,
+                                          candidate_view, render_area)
+         ? candidate_img
+         : NULL;
+
+   struct shadow_sync sync = { 0 };
+   flush_all_except(cmd, &sync, fused ? fused->fbcdc.storage_id : 0U);
+   end_sync(cmd, &sync);
+
+   if (fused) {
+      if (cmd->status == VK_SUCCESS) {
+         struct pvr_volcanic_fbcdc_shadow_state *state =
+            find_state(cmd, fused->fbcdc.storage_id);
+         assert(state && state->dirty && !state->moved);
+         set_dirty(cmd, state, false);
+         state->valid = false;
+         count_copy(table, fused);
+         cmd->has_fbcdc_shadow_copies = true;
+         cmd->wait_lanes_pending |= PVR_VOLCANIC_LANE_ALL;
+         if (unlikely(cmd->device->volcanic.draw_attr)) {
+            pvr_volcanic_draw_attr_record_fbcdc_shadow(
+               cmd->device->volcanic.draw_attr,
+               PVR_DA_FBCDC_SHADOW_RECOMPRESS);
+         }
+      } else {
+         fused = NULL;
+      }
+   }
+   simple_mtx_unlock(&table->storage_mtx);
+   return fused;
+}
+
+struct pvr_image *pvr_volcanic_fbcdc_storage_begin_rendering(
    struct pvr_volcanic_cmd_buffer *cmd,
    const VkRenderingInfo *info)
 {
-   if (!storage_table(cmd))
-      return;
+   struct pvr_volcanic_fbcdc_table *table = storage_table(cmd);
+   if (!table)
+      return NULL;
 
    const uint32_t count = info->pColorAttachments ? info->colorAttachmentCount : 0U;
    for (uint32_t i = 0U;
@@ -923,8 +1020,35 @@ void pvr_volcanic_fbcdc_storage_begin_rendering(
       }
    }
 
+   struct pvr_image *candidate_img = NULL;
+   const struct pvr_image_view *candidate_view = NULL;
+   const bool has_ds =
+      (info->pDepthAttachment &&
+       info->pDepthAttachment->imageView != VK_NULL_HANDLE) ||
+      (info->pStencilAttachment &&
+       info->pStencilAttachment->imageView != VK_NULL_HANDLE);
+   if (!(info->flags & (VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+                        VK_RENDERING_RESUMING_BIT |
+                        VK_RENDERING_SUSPENDING_BIT)) &&
+       info->viewMask == 0U && info->layerCount == 1U &&
+       count == 1U && !has_ds) {
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[0];
+      if (att->imageView != VK_NULL_HANDLE &&
+          att->resolveMode == VK_RESOLVE_MODE_NONE &&
+          att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+          att->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+         candidate_view = pvr_image_view_from_handle(att->imageView);
+         if (candidate_view) {
+            candidate_img =
+               container_of(candidate_view->vk.image, struct pvr_image, vk);
+         }
+      }
+   }
+
    /* Whatever the render samples would otherwise have to interrupt it. */
-   pvr_volcanic_fbcdc_storage_flush(cmd);
+   struct pvr_image *fused =
+      flush_for_render_pass(cmd, table, candidate_img, candidate_view,
+                            info->renderArea);
 
    for (uint32_t i = 0U; i < count; i++) {
       const struct pvr_image_view *view =
@@ -934,14 +1058,17 @@ void pvr_volcanic_fbcdc_storage_begin_rendering(
             cmd, container_of(view->vk.image, struct pvr_image, vk), true);
       }
    }
+   return fused;
 }
 
 /* With the attachments known, and before begin_subpass() accesses them. */
-void pvr_volcanic_fbcdc_storage_begin_render_pass(
-   struct pvr_volcanic_cmd_buffer *cmd)
+struct pvr_image *pvr_volcanic_fbcdc_storage_begin_render_pass(
+   struct pvr_volcanic_cmd_buffer *cmd,
+   VkSubpassContents contents)
 {
-   if (!storage_table(cmd))
-      return;
+   struct pvr_volcanic_fbcdc_table *table = storage_table(cmd);
+   if (!table)
+      return NULL;
 
    /* Attachments that later subpasses use first are loaded then. */
    const struct pvr_volcanic_render_pass *pass = cmd->render_pass;
@@ -956,12 +1083,45 @@ void pvr_volcanic_fbcdc_storage_begin_render_pass(
          discard_shadow(cmd, pvr_image_view_get_image(view));
    }
 
-   pvr_volcanic_fbcdc_storage_flush(cmd);
+   struct pvr_image *candidate_img = NULL;
+   const struct pvr_image_view *candidate_view = NULL;
+   const struct pvr_volcanic_framebuffer *fb = cmd->draw.framebuffer;
+   if (contents == VK_SUBPASS_CONTENTS_INLINE &&
+       pass->subpass_count == 1U &&
+       sp->color_attachment_count == 1U &&
+       sp->color_attachments[0] != VK_ATTACHMENT_UNUSED &&
+       sp->resolve_attachments[0] == VK_ATTACHMENT_UNUSED &&
+       sp->depth_stencil_attachment == VK_ATTACHMENT_UNUSED &&
+       sp->input_attachment_count == 0U &&
+       sp->view_mask == 0U &&
+       fb && fb->layers == 1U) {
+      const uint32_t index = sp->color_attachments[0];
+      const struct pvr_volcanic_render_pass_attachment *att =
+         &pass->attachments[index];
+      const struct pvr_image_view *view = cmd->attachments[index].view;
+      if (view &&
+          att->samples == VK_SAMPLE_COUNT_1_BIT &&
+          att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+          att->store_op == VK_ATTACHMENT_STORE_OP_STORE) {
+         struct pvr_image *img =
+            container_of(view->vk.image, struct pvr_image, vk);
+         if (fb->width == img->vk.extent.width &&
+             fb->height == img->vk.extent.height) {
+            candidate_img = img;
+            candidate_view = view;
+         }
+      }
+   }
+
+   struct pvr_image *fused =
+      flush_for_render_pass(cmd, table, candidate_img, candidate_view,
+                            cmd->render_area);
 
    for (uint32_t i = 0U; i < pass->attachment_count; i++) {
       cmd->attachments[i].view =
          pvr_volcanic_fbcdc_storage_attachment(cmd, cmd->attachments[i].view);
    }
+   return fused;
 }
 
 /* A barrier can be where other resources in the same memory take over. Images

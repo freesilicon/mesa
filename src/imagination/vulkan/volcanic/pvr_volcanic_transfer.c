@@ -7291,6 +7291,213 @@ static bool fbcdc_int_copy_views(const struct pvr_image *src_img,
    return true;
 }
 
+static bool
+fbcdc_i2i_resolve_color_formats(const struct pvr_image *src_img,
+                                const struct pvr_image *dst_img,
+                                VkFormat *src_view_fmt_out,
+                                VkFormat *dst_view_fmt_out,
+                                uint32_t *swiz_mode_out)
+{
+   if (!src_img || !dst_img || !src_img->vma || !src_img->vma->bo ||
+       !dst_img->vma || !dst_img->vma->bo ||
+       src_img->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
+       dst_img->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
+       !pvr_volcanic_fbcdc_layout_ok(src_img) ||
+       !pvr_volcanic_fbcdc_layout_ok(dst_img) ||
+       src_img->vk.image_type != VK_IMAGE_TYPE_2D ||
+       dst_img->vk.image_type != VK_IMAGE_TYPE_2D ||
+       src_img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       dst_img->vk.samples != VK_SAMPLE_COUNT_1_BIT)
+      return false;
+
+   if (pvr_volcanic_fbcdc_is_depth_fmt(src_img->vk.format) ||
+       pvr_volcanic_fbcdc_is_stencil_fmt(src_img->vk.format) ||
+       pvr_volcanic_fbcdc_is_depth_fmt(dst_img->vk.format) ||
+       pvr_volcanic_fbcdc_is_stencil_fmt(dst_img->vk.format))
+      return false;
+
+   VkFormat src_view_fmt = pvr_volcanic_fbcdc_linear_view_format(src_img->vk.format);
+   VkFormat dst_view_fmt = pvr_volcanic_fbcdc_linear_view_format(dst_img->vk.format);
+   uint32_t src_mode = 0U, src_bpp = 0U, dst_mode = 0U, dst_bpp = 0U;
+   if (!pvr_volcanic_fbcdc_copy_mode_for_aspect(src_img->vk.format,
+                                                VK_IMAGE_ASPECT_COLOR_BIT,
+                                                &src_mode, &src_bpp) ||
+       !pvr_volcanic_fbcdc_copy_mode_for_aspect(dst_img->vk.format,
+                                                VK_IMAGE_ASPECT_COLOR_BIT,
+                                                &dst_mode, &dst_bpp) ||
+       src_bpp != dst_bpp ||
+       !(src_mode == dst_mode || (src_mode <= 1U && dst_mode <= 1U))) {
+      if (!fbcdc_int_copy_views(src_img, dst_img, &src_view_fmt, &dst_view_fmt))
+         return false;
+      src_mode = dst_mode = PVR_VOLCANIC_FBCDC_INT_MODE_BASE;
+   }
+
+   *src_view_fmt_out = src_view_fmt;
+   *dst_view_fmt_out = dst_view_fmt;
+   *swiz_mode_out = (src_mode != dst_mode) ? 1U : 0U;
+   return true;
+}
+
+bool pvr_volcanic_can_gpu_fbcdc_i2i_color_in_pass(
+   struct pvr_device *device,
+   const struct pvr_image *src_img,
+   const struct pvr_image *dst_img,
+   VkFormat dst_att_fmt)
+{
+   if (vk_format_is_srgb(dst_att_fmt))
+      return false;
+
+   VkFormat src_view_fmt = VK_FORMAT_UNDEFINED;
+   VkFormat dst_view_fmt = VK_FORMAT_UNDEFINED;
+   uint32_t swiz_mode = 0U;
+   if (!fbcdc_i2i_resolve_color_formats(src_img, dst_img,
+                                        &src_view_fmt, &dst_view_fmt,
+                                        &swiz_mode))
+      return false;
+
+   if (dst_view_fmt != dst_att_fmt)
+      return false;
+
+   return pvr_volcanic_get_fbcdc_i2i_pipeline(
+             device, dst_view_fmt, VK_IMAGE_ASPECT_COLOR_BIT) != VK_NULL_HANDLE;
+}
+
+bool pvr_volcanic_emit_fbcdc_i2i_color_in_pass(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_image *src_img,
+   struct pvr_image *dst_img)
+{
+   if (!cmd_buffer->current_sub_cmd ||
+       cmd_buffer->current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS)
+      return false;
+
+   VkFormat src_view_fmt = VK_FORMAT_UNDEFINED;
+   VkFormat dst_view_fmt = VK_FORMAT_UNDEFINED;
+   uint32_t swiz_mode = 0U;
+   if (!fbcdc_i2i_resolve_color_formats(src_img, dst_img,
+                                        &src_view_fmt, &dst_view_fmt,
+                                        &swiz_mode))
+      return false;
+
+   struct pvr_device *device = cmd_buffer->device;
+   VkPipeline pipe = pvr_volcanic_get_fbcdc_i2i_pipeline(
+      device, dst_view_fmt, VK_IMAGE_ASPECT_COLOR_BIT);
+   if (pipe == VK_NULL_HANDLE)
+      return false;
+
+   const VkExtent3D dst_ext = dst_img->vk.extent;
+   if (dst_ext.width == 0U || dst_ext.height == 0U ||
+       src_img->vk.extent.width != dst_ext.width ||
+       src_img->vk.extent.height != dst_ext.height)
+      return false;
+
+   struct {
+      float dst_ndc[4];
+      float src_uv[4];
+      int32_t off_x;
+      int32_t off_y;
+      uint32_t swiz_mode;
+   } pc = {
+      .dst_ndc = { -1.0f, -1.0f, 2.0f, 2.0f },
+      .off_x = 0,
+      .off_y = 0,
+      .swiz_mode = swiz_mode,
+   };
+
+   const struct pvr_volcanic_draw_state saved_draw = cmd_buffer->draw;
+   const struct vk_dynamic_graphics_state saved_dyn =
+      cmd_buffer->vk.dynamic_graphics_state;
+   const bool saved_syncing = cmd_buffer->syncing_fbcdc_shadows;
+   const bool saved_xfb = cmd_buffer->xfb.active;
+
+   cmd_buffer->syncing_fbcdc_shadows = true;
+   cmd_buffer->xfb.active = false;
+   cmd_buffer->draw.occlusion_pool = NULL;
+
+   VkDevice dev_h = pvr_device_to_handle(device);
+   VkCommandBuffer cb_h = pvr_volcanic_cmd_buffer_to_handle(cmd_buffer);
+   VK_FROM_HANDLE(pvr_descriptor_set_layout, dsl, device->volcanic.blit_dsl);
+
+   const VkImageViewCreateInfo src_ivci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = pvr_image_to_handle(src_img),
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = src_view_fmt,
+      .subresourceRange = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .baseMipLevel = 0U,
+         .levelCount = 1U,
+         .baseArrayLayer = 0U,
+         .layerCount = 1U,
+      },
+   };
+   VkImageView src_iv = VK_NULL_HANDLE;
+   if (PVR_PER_ARCH(CreateImageView)(dev_h, &src_ivci, NULL, &src_iv) !=
+       VK_SUCCESS) {
+      cmd_buffer->draw = saved_draw;
+      cmd_buffer->vk.dynamic_graphics_state = saved_dyn;
+      cmd_buffer->syncing_fbcdc_shadows = saved_syncing;
+      cmd_buffer->xfb.active = saved_xfb;
+      return false;
+   }
+
+   uint8_t tmp_storage[256] = { 0 };
+   struct pvr_descriptor_set tmp_set = {
+      .layout = dsl,
+      .mapping = tmp_storage,
+      .update_gen = ++cmd_buffer->desc_tmpl_gen_next,
+   };
+   const VkDescriptorImageInfo img_info = {
+      .sampler = device->volcanic.blit_samplers[0],
+      .imageView = src_iv,
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+   };
+   const VkWriteDescriptorSet wds = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 0U,
+      .descriptorCount = 1U,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .pImageInfo = &img_info,
+   };
+   pvr_volcanic_write_descriptor_set(device, &tmp_set, &wds);
+
+   const VkViewport vp = {
+      .x = 0.0f,
+      .y = 0.0f,
+      .width = (float)dst_ext.width,
+      .height = (float)dst_ext.height,
+      .minDepth = 0.0f,
+      .maxDepth = 1.0f,
+   };
+   const VkRect2D scissor = {
+      .offset = { 0, 0 },
+      .extent = { dst_ext.width, dst_ext.height },
+   };
+   const VkPushConstantsInfoKHR pci = {
+      .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+      .layout = device->volcanic.fbcdc_i2i_pl,
+      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .offset = 0U,
+      .size = sizeof(pc),
+      .pValues = &pc,
+   };
+
+   PVR_PER_ARCH(CmdBindPipeline)(cb_h, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   vk_common_CmdSetViewport(cb_h, 0U, 1U, &vp);
+   vk_common_CmdSetScissor(cb_h, 0U, 1U, &scissor);
+   cmd_buffer->draw.gfx_desc_sets[0] = &tmp_set;
+   PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
+   PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+
+   PVR_PER_ARCH(DestroyImageView)(dev_h, src_iv, NULL);
+
+   cmd_buffer->draw = saved_draw;
+   cmd_buffer->vk.dynamic_graphics_state = saved_dyn;
+   cmd_buffer->syncing_fbcdc_shadows = saved_syncing;
+   cmd_buffer->xfb.active = saved_xfb;
+   return cmd_buffer->status == VK_SUCCESS;
+}
+
 bool pvr_volcanic_try_gpu_fbcdc_i2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_image *src_img,
