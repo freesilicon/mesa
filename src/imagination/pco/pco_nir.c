@@ -7562,30 +7562,55 @@ bool pco_nir_opt_volcanic_licm(nir_shader *nir)
    return progress;
 }
 
-/* Keep single-use coordinate arithmetic next to the sample. Otherwise
- * each live pair can pin the sample's entire address tuple during RA.
- */
-static bool sink_sample_src(nir_def *def, nir_instr *use, unsigned depth)
+/* Coordinate arithmetic which can move down to the sample using it. */
+static nir_alu_instr *sinkable_coord(nir_def *def, nir_instr *use)
 {
    nir_instr *instr = nir_def_instr(def);
-   if (!depth || instr->type != nir_instr_type_alu ||
-       !list_is_singular(&def->uses))
-      return false;
+   if (instr->type != nir_instr_type_alu || !list_is_singular(&def->uses))
+      return NULL;
 
    nir_cf_node *parent = use->block->cf_node.parent;
    if (instr->block != use->block &&
        (parent->type != nir_cf_node_if ||
         instr->block != nir_cf_node_cf_tree_prev(parent)))
-      return false;
+      return NULL;
 
    nir_alu_instr *alu = nir_instr_as_alu(instr);
-   if (!nir_op_is_vec_or_mov(alu->op) && alu->op != nir_op_fadd &&
-       alu->op != nir_op_fmul && alu->op != nir_op_ffma)
+   return nir_op_is_vec_or_mov(alu->op) || alu->op == nir_op_fadd ||
+                alu->op == nir_op_fmul || alu->op == nir_op_ffma
+             ? alu
+             : NULL;
+}
+
+/* The number of values which would live longer if \p def was computed at
+ * \p use: those which nothing else needs.
+ */
+static unsigned sink_cost(nir_def *def, nir_instr *use, unsigned depth)
+{
+   nir_alu_instr *alu = depth ? sinkable_coord(def, use) : NULL;
+   if (!alu)
+      return nir_def_instr(def)->type != nir_instr_type_load_const &&
+             list_is_singular(&def->uses);
+
+   unsigned cost = 0U;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      cost += sink_cost(alu->src[i].src.ssa, use, depth - 1);
+   return cost;
+}
+
+/* Keep single-use coordinate arithmetic next to the sample. Otherwise
+ * each live pair can pin the sample's entire address tuple during RA.
+ */
+static bool sink_sample_src(nir_def *def, nir_instr *use, unsigned depth)
+{
+   nir_alu_instr *alu = depth ? sinkable_coord(def, use) : NULL;
+   if (!alu || (!nir_op_is_vec_or_mov(alu->op) &&
+                sink_cost(def, use, depth) > def->num_components))
       return false;
 
-   bool progress = nir_instr_move(nir_before_instr(use), instr);
+   bool progress = nir_instr_move(nir_before_instr(use), &alu->instr);
    for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
-      progress |= sink_sample_src(alu->src[i].src.ssa, instr, depth - 1);
+      progress |= sink_sample_src(alu->src[i].src.ssa, &alu->instr, depth - 1);
    return progress;
 }
 
