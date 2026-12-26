@@ -66,9 +66,12 @@
    X(BindImageMemory)                                                         \
    X(CmdBeginRendering)                                                       \
    X(CmdBindPipeline)                                                         \
+   X(CmdDispatch)                                                             \
    X(CmdDraw)                                                                 \
    X(CmdEndRendering)                                                         \
+   X(CmdPipelineBarrier)                                                      \
    X(CreateCommandPool)                                                       \
+   X(CreateComputePipelines)                                                  \
    X(CreateGraphicsPipelines)                                                 \
    X(CreateImage)                                                             \
    X(CreateImageView)                                                         \
@@ -720,6 +723,407 @@ static void test_destroy_no_fence_no_batch(void)
    test_destroy_no_fence(false);
 }
 
+/* Empty compute shader with a 1x1x1 local size and no shared state. */
+static const uint32_t empty_comp_spv[] = {
+   0x07230203u, 0x00010000u, 0u, 5u, 0u,
+   0x00020011u, 1u,
+   0x0003000eu, 0u, 1u,
+   0x0005000fu, 5u, 1u, 0x6e69616du, 0u,
+   0x00060010u, 1u, 17u, 1u, 1u, 1u,
+   0x00020013u, 2u,
+   0x00030021u, 3u, 2u,
+   0x00050036u, 2u, 1u, 0u, 3u,
+   0x000200f8u, 4u,
+   0x000100fdu,
+   0x00010038u,
+};
+
+static struct {
+   bool active;
+   bool compute_done;
+   bool hold_gfx;
+   unsigned merge_calls;
+   unsigned render_frag_signals;
+   struct vk_sync_type comp_type;
+   const struct vk_sync_type *comp_real_type;
+   struct vk_sync_type gfx_type;
+   const struct vk_sync_type *gfx_real_type;
+   struct vk_sync_type merged_type;
+   const struct vk_sync_type *merged_real_type;
+   VkResult (*real_compute_submit)(const struct pvr_winsys_compute_ctx *,
+                                   const struct pvr_winsys_compute_submit_info *,
+                                   const struct pvr_device_info *,
+                                   struct vk_sync *);
+   VkResult (*real_render_submit)(const struct pvr_winsys_render_ctx *,
+                                  const struct pvr_winsys_render_submit_info *,
+                                  const struct pvr_device_info *,
+                                  struct vk_sync *,
+                                  struct vk_sync *);
+   VkResult (*real_null_job_submit)(struct pvr_winsys *,
+                                    struct vk_sync_wait *,
+                                    uint32_t,
+                                    struct vk_sync_signal *);
+} reap_spy;
+
+static VkResult reap_wait_comp(struct vk_device *d,
+                               struct vk_sync *sync,
+                               uint64_t wait_value,
+                               enum vk_sync_wait_flags wait_flags,
+                               uint64_t abs_timeout_ns)
+{
+   (void)d; (void)sync; (void)wait_value; (void)wait_flags; (void)abs_timeout_ns;
+   return reap_spy.compute_done ? VK_SUCCESS : VK_TIMEOUT;
+}
+
+static VkResult reap_export_comp(struct vk_device *d,
+                                 struct vk_sync *sync,
+                                 int *sync_fd)
+{
+   if (reap_spy.compute_done) {
+      *sync_fd = -1;
+      return VK_SUCCESS;
+   }
+   return reap_spy.comp_real_type->export_sync_file(d, sync, sync_fd);
+}
+
+static VkResult reap_wait_gfx(struct vk_device *d,
+                              struct vk_sync *sync,
+                              uint64_t wait_value,
+                              enum vk_sync_wait_flags wait_flags,
+                              uint64_t abs_timeout_ns)
+{
+   (void)d; (void)sync; (void)wait_value; (void)wait_flags; (void)abs_timeout_ns;
+   return reap_spy.hold_gfx ? VK_TIMEOUT : VK_SUCCESS;
+}
+
+static VkResult reap_export_gfx(struct vk_device *d,
+                                struct vk_sync *sync,
+                                int *sync_fd)
+{
+   if (!reap_spy.hold_gfx) {
+      *sync_fd = -1;
+      return VK_SUCCESS;
+   }
+   return reap_spy.gfx_real_type->export_sync_file(d, sync, sync_fd);
+}
+
+static VkResult reap_wait_merged(struct vk_device *d,
+                                 struct vk_sync *sync,
+                                 uint64_t wait_value,
+                                 enum vk_sync_wait_flags wait_flags,
+                                 uint64_t abs_timeout_ns)
+{
+   (void)d; (void)sync; (void)wait_value; (void)wait_flags; (void)abs_timeout_ns;
+   return (reap_spy.compute_done && !reap_spy.hold_gfx) ? VK_SUCCESS : VK_TIMEOUT;
+}
+
+static VkResult reap_export_merged(struct vk_device *d,
+                                   struct vk_sync *sync,
+                                   int *sync_fd)
+{
+   if (reap_spy.compute_done && !reap_spy.hold_gfx) {
+      *sync_fd = -1;
+      return VK_SUCCESS;
+   }
+   /* noop drm-shim stubs export_sync_file as -1 (already signaled);
+    * return the pipe fd while the spy models an unsignaled merged sync.
+    */
+   (void)d;
+   (void)sync;
+   *sync_fd = dup(job.fds[0]);
+   assert(*sync_fd >= 0);
+   return VK_SUCCESS;
+}
+
+static VkResult reap_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
+                                    const struct pvr_winsys_compute_submit_info *info,
+                                    const struct pvr_device_info *dev_info,
+                                    struct vk_sync *signal)
+{
+   VkResult res = reap_spy.real_compute_submit(ctx, info, dev_info, signal);
+   if (res == VK_SUCCESS && signal && reap_spy.active) {
+      if (!reap_spy.comp_real_type) {
+         reap_spy.comp_real_type = signal->type;
+         reap_spy.comp_type = *signal->type;
+         reap_spy.comp_type.wait = reap_wait_comp;
+         reap_spy.comp_type.wait_many = NULL;
+         reap_spy.comp_type.export_sync_file = reap_export_comp;
+      }
+      signal->type = &reap_spy.comp_type;
+   }
+   return res;
+}
+
+static VkResult reap_render_submit(const struct pvr_winsys_render_ctx *ctx,
+                                   const struct pvr_winsys_render_submit_info *info,
+                                   const struct pvr_device_info *dev_info,
+                                   struct vk_sync *signal_geom,
+                                   struct vk_sync *signal_frag)
+{
+   if (reap_spy.active && signal_frag)
+      reap_spy.render_frag_signals++;
+   VkResult res = reap_spy.real_render_submit(ctx, info, dev_info,
+                                              signal_geom, signal_frag);
+   if (res == VK_SUCCESS && signal_frag && reap_spy.active) {
+      if (!reap_spy.gfx_real_type) {
+         reap_spy.gfx_real_type = signal_frag->type;
+         reap_spy.gfx_type = *signal_frag->type;
+         reap_spy.gfx_type.wait = reap_wait_gfx;
+         reap_spy.gfx_type.wait_many = NULL;
+         reap_spy.gfx_type.export_sync_file = reap_export_gfx;
+      }
+      signal_frag->type = &reap_spy.gfx_type;
+   }
+   return res;
+}
+
+static VkResult reap_null_job_submit(struct pvr_winsys *winsys,
+                                     struct vk_sync_wait *waits,
+                                     uint32_t wait_count,
+                                     struct vk_sync_signal *signal)
+{
+   if (reap_spy.active && wait_count == 2U)
+      reap_spy.merge_calls++;
+   VkResult res = reap_spy.real_null_job_submit(winsys, waits, wait_count, signal);
+   if (res == VK_SUCCESS && reap_spy.active && wait_count == 2U && signal &&
+       signal->sync) {
+      if (!reap_spy.merged_real_type) {
+         reap_spy.merged_real_type = signal->sync->type;
+         reap_spy.merged_type = *signal->sync->type;
+         reap_spy.merged_type.wait = reap_wait_merged;
+         reap_spy.merged_type.wait_many = NULL;
+         reap_spy.merged_type.export_sync_file = reap_export_merged;
+      }
+      signal->sync->type = &reap_spy.merged_type;
+   }
+   return res;
+}
+
+static VkPipeline create_empty_compute_pipeline(VkShaderModule *mod_out)
+{
+   *mod_out = create_module(empty_comp_spv, sizeof(empty_comp_spv));
+   VkPipeline comp_pipe = VK_NULL_HANDLE;
+   assert(vk.CreateComputePipelines(device, VK_NULL_HANDLE, 1,
+                                    &(VkComputePipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .module = *mod_out,
+         .pName = "main",
+      },
+      .layout = layout,
+   }, NULL, &comp_pipe) == VK_SUCCESS);
+   return comp_pipe;
+}
+
+static void record_dispatch_only(VkCommandBuffer cmd, VkPipeline comp_pipe)
+{
+   reset(cmd);
+   assert(vk.BeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+   vk.CmdDispatch(cmd, 1, 1, 1);
+   assert(vk.EndCommandBuffer(cmd) == VK_SUCCESS);
+}
+
+static void record_gfx_only(VkCommandBuffer cmd, unsigned draws)
+{
+   reset(cmd);
+   assert(vk.BeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   for (unsigned i = 0; i < draws; i++) {
+      vk.CmdBeginRendering(cmd, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { 64, 64 } },
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &(VkRenderingAttachmentInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+      });
+      vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+      vk.CmdDraw(cmd, 3, 1, 0, 0);
+      vk.CmdEndRendering(cmd);
+   }
+   assert(vk.EndCommandBuffer(cmd) == VK_SUCCESS);
+}
+
+static void install_reap_spy(void)
+{
+   memset(&reap_spy, 0, sizeof(reap_spy));
+   reap_spy.real_compute_submit = ws.ops.compute_submit;
+   reap_spy.real_render_submit = ws.ops.render_submit;
+   reap_spy.real_null_job_submit = ws.ops.null_job_submit;
+   ws.ops.compute_submit = reap_compute_submit;
+   ws.ops.render_submit = reap_render_submit;
+   ws.ops.null_job_submit = reap_null_job_submit;
+   reap_spy.active = true;
+}
+
+static void teardown_reap_spy(void)
+{
+   reap_spy.compute_done = true;
+   reap_spy.hold_gfx = false;
+   reap_spy.active = false;
+   ws.ops.compute_submit = reap_spy.real_compute_submit;
+   ws.ops.render_submit = reap_spy.real_render_submit;
+   ws.ops.null_job_submit = reap_spy.real_null_job_submit;
+}
+
+static void test_reap_completed_compute_sync(void)
+{
+   begin_test();
+   finish_job();
+   assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
+
+   VkShaderModule cmod = VK_NULL_HANDLE;
+   VkPipeline comp_pipe = create_empty_compute_pipeline(&cmod);
+   install_reap_spy();
+   reap_spy.compute_done = false;
+   reap_spy.hold_gfx = true;
+
+   /* Establish a gfx wait_sync, then open an overlapped unsignaled compute lane. */
+   record_gfx_only(cmds[0], 1);
+   submit(cmds[0]);
+   assert(drv_queue->volcanic_gfx_sync == NULL);
+
+   record_dispatch_only(cmds[1], comp_pipe);
+   submit(cmds[1]);
+   assert(drv_queue->volcanic_compute_sync != NULL);
+   assert(drv_queue->volcanic_gfx_sync != NULL);
+   assert(reap_spy.merge_calls == 1U);
+
+   /* While compute is unsignaled, gfx kick merges and leaves lanes open. */
+   reap_spy.merge_calls = 0U;
+   record_gfx_only(cmds[0], 1);
+   submit(cmds[0]);
+   assert(reap_spy.merge_calls == 1U);
+   assert(drv_queue->volcanic_compute_sync != NULL);
+   assert(drv_queue->volcanic_gfx_sync != NULL);
+
+   /* Once compute completes, next gfx kick reaps both syncs with 0 merges. */
+   reap_spy.compute_done = true;
+   reap_spy.merge_calls = 0U;
+   record_gfx_only(cmds[0], 1);
+   submit(cmds[0]);
+   assert(reap_spy.merge_calls == 0U);
+   assert(drv_queue->volcanic_compute_sync == NULL);
+   assert(drv_queue->volcanic_gfx_sync == NULL);
+   assert(drv_queue->volcanic_wait_sync_is_frag_only);
+
+   /* Frag-signal elision is now re-enabled on back-to-back gfx passes. */
+   reap_spy.render_frag_signals = 0U;
+   record_gfx_only(cmds[0], 2);
+   submit(cmds[0]);
+   assert(reap_spy.render_frag_signals == 1U);
+
+   teardown_reap_spy();
+   vk.DestroyPipeline(device, comp_pipe, NULL);
+   vk.DestroyShaderModule(device, cmod, NULL);
+   destroy_idle_device();
+}
+
+static void test_can_use_seq_mixed_submit(void)
+{
+   begin_test();
+   finish_job();
+   assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
+
+   VkShaderModule cmod = VK_NULL_HANDLE;
+   VkPipeline comp_pipe = create_empty_compute_pipeline(&cmod);
+   install_reap_spy();
+   reap_spy.compute_done = false;
+   reap_spy.hold_gfx = true;
+
+   /* Case A: [compute -> ALL_COMMANDS barrier -> gfx] joins lanes -> seq retirement. */
+   reset(cmds[0]);
+   assert(vk.BeginCommandBuffer(cmds[0], &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   vk.CmdBindPipeline(cmds[0], VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+   vk.CmdDispatch(cmds[0], 1, 1, 1);
+   vk.CmdPipelineBarrier(cmds[0],
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0,
+                         1, &(VkMemoryBarrier){
+                            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+                         },
+                         0, NULL, 0, NULL);
+   vk.CmdBeginRendering(cmds[0], &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64, 64 } },
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &(VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+   });
+   vk.CmdBindPipeline(cmds[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   vk.CmdDraw(cmds[0], 3, 1, 0, 0);
+   vk.CmdEndRendering(cmds[0]);
+   assert(vk.EndCommandBuffer(cmds[0]) == VK_SUCCESS);
+
+   submit(cmds[0]);
+   assert(drv_queue->volcanic_compute_sync == NULL);
+   assert(drv_queue->volcanic_gfx_sync == NULL);
+   assert(has_batch());
+   struct pvr_volcanic_deferred_bo_batch *tail =
+      list_last_entry(&drv_queue->volcanic_inflight_bo_batches,
+                      struct pvr_volcanic_deferred_bo_batch, link);
+   assert(tail->sync_fd == -2);
+
+   /* Case B: [gfx -> overlapped unsignaled compute -> gfx] keeps lane open -> sync_fd fallback. */
+   reset(cmds[1]);
+   assert(vk.BeginCommandBuffer(cmds[1], &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   vk.CmdBindPipeline(cmds[1], VK_PIPELINE_BIND_POINT_COMPUTE, comp_pipe);
+   vk.CmdDispatch(cmds[1], 1, 1, 1);
+   vk.CmdBeginRendering(cmds[1], &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64, 64 } },
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &(VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+   });
+   vk.CmdBindPipeline(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   vk.CmdDraw(cmds[1], 3, 1, 0, 0);
+   vk.CmdEndRendering(cmds[1]);
+   assert(vk.EndCommandBuffer(cmds[1]) == VK_SUCCESS);
+
+   submit(cmds[1]);
+   assert(drv_queue->volcanic_compute_sync != NULL);
+   assert(drv_queue->volcanic_gfx_sync != NULL);
+   tail = list_last_entry(&drv_queue->volcanic_inflight_bo_batches,
+                          struct pvr_volcanic_deferred_bo_batch, link);
+   assert(tail->sync_fd >= 0);
+
+   teardown_reap_spy();
+   vk.DestroyPipeline(device, comp_pipe, NULL);
+   vk.DestroyShaderModule(device, cmod, NULL);
+   destroy_idle_device();
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -731,6 +1135,8 @@ static const struct {
    { "destroy_timeout", test_destroy_timeout },
    { "destroy_no_fence_batch", test_destroy_no_fence_batch },
    { "destroy_no_fence_no_batch", test_destroy_no_fence_no_batch },
+   { "reap_completed_compute_sync", test_reap_completed_compute_sync },
+   { "can_use_seq_mixed_submit", test_can_use_seq_mixed_submit },
 };
 
 int main(int argc, char **argv)

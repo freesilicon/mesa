@@ -28043,9 +28043,23 @@ spy_tess_reset_sync_wait(struct vk_device *device,
                          enum vk_sync_wait_flags wait_flags,
                          uint64_t abs_timeout_ns)
 {
-   g_tess_reset_spy.wait_calls++;
+   if (abs_timeout_ns != 0ULL)
+      g_tess_reset_spy.wait_calls++;
    return g_tess_reset_spy.orig_type->wait(device, sync, wait_value, wait_flags,
                                            abs_timeout_ns);
+}
+
+static VkResult
+spy_tess_reset_sync_wait_many(struct vk_device *device,
+                              uint32_t wait_count,
+                              const struct vk_sync_wait *waits,
+                              enum vk_sync_wait_flags wait_flags,
+                              uint64_t abs_timeout_ns)
+{
+   if (abs_timeout_ns != 0ULL)
+      g_tess_reset_spy.wait_calls++;
+   return g_tess_reset_spy.orig_type->wait_many(device, wait_count, waits,
+                                                wait_flags, abs_timeout_ns);
 }
 
 static VkResult
@@ -30293,7 +30307,10 @@ run_tess_prefix_order_child(const char *bvnc)
    g_tess_reset_spy.target_sync = pvr_q->volcanic_wait_sync;
    g_tess_reset_spy.orig_type = pvr_q->volcanic_wait_sync->type;
    g_tess_reset_spy.spy_type = *g_tess_reset_spy.orig_type;
-   g_tess_reset_spy.spy_type.wait = spy_tess_reset_sync_wait;
+   if (g_tess_reset_spy.orig_type->wait)
+      g_tess_reset_spy.spy_type.wait = spy_tess_reset_sync_wait;
+   if (g_tess_reset_spy.orig_type->wait_many)
+      g_tess_reset_spy.spy_type.wait_many = spy_tess_reset_sync_wait_many;
    g_tess_reset_spy.wait_calls = 0U;
    g_tess_reset_spy.wait_calls_at_submit = UINT32_MAX;
    g_tess_reset_spy.compute_submits = 0U;
