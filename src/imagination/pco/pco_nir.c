@@ -2259,7 +2259,19 @@ static bool volcanic_bounded_ubo(const nir_intrinsic_instr *intr,
       return false;
 
    const pco_binding_data *binding = volcanic_load_binding(intr, common);
-   return binding && binding->ubo_sh_eligible;
+   if (!binding)
+      return false;
+   if (binding->ubo_sh_eligible)
+      return true;
+
+   /* In-memory UBOs cannot be promoted to shared registers, but their
+    * aligned reads can still use predicated DMA instead of control flow.
+    */
+
+   nir_function_impl *impl = nir_cf_node_get_function(&intr->instr.block->cf_node);
+   return impl->function->shader->info.stage == MESA_SHADER_FRAGMENT &&
+          binding->is_ubo && !binding->is_inline_ubo &&
+          binding->buffer_offset_is_zero;
 }
 
 /* A read-only dword of a storage buffer. */
