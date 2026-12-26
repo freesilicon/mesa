@@ -1557,7 +1557,9 @@ void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
       pco_diag_set_substep(14U);
       NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
       nir_opt_peephole_select_options peep_opts = {
-         .limit = 64,
+         .limit = nir->info.stage == MESA_SHADER_FRAGMENT && ctx->dev_info &&
+                        ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+                     ? 8 : 64,
          .expensive_alu_ok = true,
       };
       pco_diag_set_substep(15U);
