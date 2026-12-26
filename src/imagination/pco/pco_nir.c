@@ -1557,7 +1557,9 @@ void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
       pco_diag_set_substep(14U);
       NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
       nir_opt_peephole_select_options peep_opts = {
-         .limit = 64,
+         .limit = nir->info.stage == MESA_SHADER_FRAGMENT && ctx->dev_info &&
+                        ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+                     ? 8 : 64,
          .expensive_alu_ok = true,
       };
       pco_diag_set_substep(15U);
@@ -1841,6 +1843,9 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             UINT32_MAX);
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+
+   if (is_volcanic && !internal && nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, pco_nir_opt_dead_quads);
 
    if (!internal && !is_volcanic) {
       /* TODO: test with different size_threshold values. */
@@ -2254,7 +2259,19 @@ static bool volcanic_bounded_ubo(const nir_intrinsic_instr *intr,
       return false;
 
    const pco_binding_data *binding = volcanic_load_binding(intr, common);
-   return binding && binding->ubo_sh_eligible;
+   if (!binding)
+      return false;
+   if (binding->ubo_sh_eligible)
+      return true;
+
+   /* In-memory UBOs cannot be promoted to shared registers, but their
+    * aligned reads can still use predicated DMA instead of control flow.
+    */
+
+   nir_function_impl *impl = nir_cf_node_get_function(&intr->instr.block->cf_node);
+   return impl->function->shader->info.stage == MESA_SHADER_FRAGMENT &&
+          binding->is_ubo && !binding->is_inline_ubo &&
+          binding->buffer_offset_is_zero;
 }
 
 /* A read-only dword of a storage buffer. */
@@ -7545,6 +7562,65 @@ bool pco_nir_opt_volcanic_licm(nir_shader *nir)
    return progress;
 }
 
+/* Coordinate arithmetic which can move down to the sample using it. */
+static nir_alu_instr *sinkable_coord(nir_def *def, nir_instr *use)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu || !list_is_singular(&def->uses))
+      return NULL;
+
+   nir_cf_node *parent = use->block->cf_node.parent;
+   if (instr->block != use->block &&
+       (parent->type != nir_cf_node_if ||
+        instr->block != nir_cf_node_cf_tree_prev(parent)))
+      return NULL;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   return nir_op_is_vec_or_mov(alu->op) || alu->op == nir_op_fadd ||
+                alu->op == nir_op_fmul || alu->op == nir_op_ffma
+             ? alu
+             : NULL;
+}
+
+/* The number of values which would live longer if \p def was computed at
+ * \p use: those which nothing else needs.
+ */
+static unsigned sink_cost(nir_def *def, nir_instr *use, unsigned depth)
+{
+   nir_alu_instr *alu = depth ? sinkable_coord(def, use) : NULL;
+   if (!alu)
+      return nir_def_instr(def)->type != nir_instr_type_load_const &&
+             list_is_singular(&def->uses);
+
+   unsigned cost = 0U;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      cost += sink_cost(alu->src[i].src.ssa, use, depth - 1);
+   return cost;
+}
+
+/* Keep single-use coordinate arithmetic next to the sample. Otherwise
+ * each live pair can pin the sample's entire address tuple during RA.
+ */
+static bool sink_sample_src(nir_def *def, nir_instr *use, unsigned depth)
+{
+   nir_alu_instr *alu = depth ? sinkable_coord(def, use) : NULL;
+   if (!alu || (!nir_op_is_vec_or_mov(alu->op) &&
+                sink_cost(def, use, depth) > def->num_components))
+      return false;
+
+   bool progress = nir_instr_move(nir_before_instr(use), &alu->instr);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      progress |= sink_sample_src(alu->src[i].src.ssa, &alu->instr, depth - 1);
+   return progress;
+}
+
+static bool sink_sample_coords(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                               UNUSED void *data)
+{
+   return intr->intrinsic == nir_intrinsic_smp_pco &&
+          sink_sample_src(intr->src[0].ssa, &intr->instr, 4);
+}
+
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_POSTPROCESS);
@@ -7859,6 +7935,10 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       }
       data->volcanic.high_reg_pressure = pco_nir_has_high_reg_pressure(nir, 52U);
    }
+
+   if (volcanic && nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, sink_sample_coords,
+               nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    NIR_PASS(_, nir, nir_opt_copy_prop);
