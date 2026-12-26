@@ -19363,6 +19363,104 @@ static void check_3d_b2i_contents(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    }
 }
 
+static void check_twiddle3d_b2i_pipe(VkPipeline pipe)
+{
+   const struct pvr_volcanic_pipeline *tw3d_p =
+      pvr_volcanic_pipeline_from_handle(pipe);
+   assert(tw3d_p && tw3d_p->binary_encoded && !tw3d_p->compute.spill_size);
+   const uint32_t *words = (const uint32_t *)tw3d_p->compute.binary_copy;
+   const unsigned count = tw3d_p->compute.binary_size / sizeof(*words);
+   unsigned st4 = 0, st8 = 0, st16 = 0, atom32 = 0;
+
+   for (unsigned pos = 0, len; pos < count; pos += len) {
+      len = pco_volcanic_packet_len(words + pos, count - pos);
+      assert(len && len <= count - pos);
+      if (pco_volcanic_classify_w0(words[pos]) != PCO_VOLCANIC_FAM_DMA)
+         continue;
+      struct pco_volcanic_dma dma;
+      assert(pco_volcanic_decode_dma(words + pos, len, &dma, NULL));
+      if (dma.op == PCO_VOLCANIC_DMA_ST) {
+         assert(dma.cache_bypass && dma.cache_coherent);
+         assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM);
+         if (dma.burst_bytes.index == 4)
+            st4++;
+         else if (dma.burst_bytes.index == 8)
+            st8++;
+         else if (dma.burst_bytes.index == 16)
+            st16++;
+      } else if (dma.op == PCO_VOLCANIC_DMA_ATOM32) {
+         atom32++;
+      }
+   }
+
+   /* Non-atomic 4B/8B/16B stores cover full 1B/2B/4B/8B/16B words; ATOM32
+    * remains strictly for partial edge words.
+    */
+   assert(st4 >= 1 && st8 >= 1 && st16 >= 1 && atom32 >= 1);
+}
+
+static void check_twiddle3d_b2i_cdm_grid(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                                         VkDevice device,
+                                         VkCommandBuffer cmd,
+                                         VkBuffer buf,
+                                         VkImage img,
+                                         const VkBufferImageCopy *region,
+                                         uint32_t expect_gx,
+                                         uint32_t expect_gy,
+                                         uint32_t expect_gz)
+{
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdCopyBufferToImage);
+
+   assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdCopyBufferToImage(cmd, buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            1, region);
+   assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+   struct pvr_volcanic_cmd_buffer *drv_cb =
+      pvr_volcanic_cmd_buffer_from_handle(cmd);
+   struct pvr_device *dev = pvr_device_from_handle(device);
+   const struct pvr_volcanic_pipeline *tw3d_p =
+      pvr_volcanic_pipeline_from_handle(dev->volcanic.twiddle3d_b2i_pipe);
+   assert(tw3d_p != NULL);
+   struct pvr_volcanic_sub_cmd *sc =
+      list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE && sc->dispatch_count == 1U);
+   const struct pvr_csb *csb = &sc->control_stream;
+   const uint32_t *start = (const uint32_t *)csb->start;
+   const uint32_t *end = (const uint32_t *)csb->next;
+   bool found = false;
+   for (const uint32_t *w = start; w + 8 <= end; w++) {
+      const struct VOLCANIC_CDMCTRL_KERNEL0 k0 =
+         pvr_csb_unpack(&w[0], CDMCTRL_KERNEL0);
+      if (k0.block_type != VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL ||
+          k0.indirect_present)
+         continue;
+      if (pvr_csb_unpack(&w[1], CDMCTRL_KERNEL1).data_addr.addr !=
+             tw3d_p->compute.pds_primary.data_offset ||
+          pvr_csb_unpack(&w[2], CDMCTRL_KERNEL2).code_addr.addr !=
+             tw3d_p->compute.pds_primary.code_offset)
+         continue;
+      const struct VOLCANIC_CDMCTRL_KERNEL3 k3 =
+         pvr_csb_unpack(&w[3], CDMCTRL_KERNEL3);
+      const struct VOLCANIC_CDMCTRL_KERNEL4 k4 =
+         pvr_csb_unpack(&w[4], CDMCTRL_KERNEL4);
+      const struct VOLCANIC_CDMCTRL_KERNEL5 k5 =
+         pvr_csb_unpack(&w[5], CDMCTRL_KERNEL5);
+      assert(k3.workgroup_x + 1U == expect_gx);
+      assert(k4.workgroup_y + 1U == expect_gy);
+      assert(k5.workgroup_z + 1U == expect_gz);
+      found = true;
+      break;
+   }
+   assert(found);
+}
+
 static int run_gpu_twiddle3d_b2i_child(const char *bvnc, const char *env,
                                        enum pvr_volcanic_gpu_3d_b2i mode)
 {
@@ -19487,16 +19585,23 @@ static int run_gpu_twiddle3d_b2i_child(const char *bvnc, const char *env,
       uint32_t mips;
    } cases[] = {
       { VK_FORMAT_R8_UNORM, { 12, 8, 6 }, 4 },
-      { VK_FORMAT_R8G8_UNORM, { 12, 8, 6 }, 3 },
+      { VK_FORMAT_R8G8_UNORM, { 12, 8, 6 }, 4 },
       { VK_FORMAT_R8G8B8A8_UNORM, { 16, 16, 16 }, 3 },
       { VK_FORMAT_R16G16B16A16_SFLOAT, { 4, 4, 4 }, 2 },
       { VK_FORMAT_R32G32B32A32_SFLOAT, { 12, 8, 6 }, 1 },
       { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, { 16, 16, 4 }, 1 },
       { VK_FORMAT_BC3_UNORM_BLOCK, { 16, 16, 4 }, 1 },
+      { VK_FORMAT_R8_UNORM, { 3, 3, 3 }, 1 },
+      { VK_FORMAT_R8G8_UNORM, { 3, 3, 3 }, 1 },
+      { VK_FORMAT_R8_UNORM, { 4, 4, 4 }, 1 },
+      { VK_FORMAT_R8G8_UNORM, { 4, 4, 4 }, 1 },
+      { VK_FORMAT_R8_UNORM, { 32, 32, 2 }, 1 },
+      { VK_FORMAT_R8G8_UNORM, { 32, 32, 2 }, 1 },
    };
    const size_t ncases = ARRAY_SIZE(cases);
-   VkImage imgs[7] = { 0 };
-   VkDeviceMemory imems[7] = { 0 };
+   VkImage imgs[13] = { 0 };
+   VkDeviceMemory imems[13] = { 0 };
+   STATIC_ASSERT(ARRAY_SIZE(imgs) == ARRAY_SIZE(cases));
    for (size_t i = 0; i < ncases; i++) {
       assert(p_vkCreateImage(device, &(VkImageCreateInfo){
          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -19568,11 +19673,42 @@ static int run_gpu_twiddle3d_b2i_child(const char *bvnc, const char *env,
    p_vkCmdCopyBufferToImage(cmd, buf, imgs[0],
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &sub_r);
    expected_dispatches++;
+   /* Multi-region copy + odd offsets on 1B and 2B 3D images. */
+   const VkBufferImageCopy multi_r8[2] = {
+      {
+         .bufferOffset = 64,
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageOffset = { 1, 1, 1 },
+         .imageExtent = { 3, 3, 2 },
+      },
+      {
+         .bufferOffset = 128,
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageOffset = { 4, 2, 0 },
+         .imageExtent = { 4, 4, 2 },
+      },
+   };
+   p_vkCmdCopyBufferToImage(cmd, buf, imgs[0],
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, multi_r8);
+   expected_dispatches += 2U;
+   const VkBufferImageCopy sub_r16 = {
+      .bufferOffset = 64,
+      .bufferRowLength = 8,
+      .bufferImageHeight = 4,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .imageOffset = { 1, 0, 1 },
+      .imageExtent = { 5, 3, 2 },
+   };
+   p_vkCmdCopyBufferToImage(cmd, buf, imgs[1],
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &sub_r16);
+   expected_dispatches++;
    assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
 
-   const struct pvr_volcanic_pipeline *tw3d_p =
-      pvr_volcanic_pipeline_from_handle(dev->volcanic.twiddle3d_b2i_pipe);
-   assert(gpu ? tw3d_p && tw3d_p->binary_encoded : !tw3d_p);
+   if (gpu) {
+      check_twiddle3d_b2i_pipe(dev->volcanic.twiddle3d_b2i_pipe);
+   } else {
+      assert(!dev->volcanic.twiddle3d_b2i_pipe);
+   }
 
    struct pvr_volcanic_cmd_buffer *drv_cb =
       pvr_volcanic_cmd_buffer_from_handle(cmd);
@@ -19594,6 +19730,8 @@ static int run_gpu_twiddle3d_b2i_child(const char *bvnc, const char *env,
       kicks++;
    }
    assert(copies == expected_dispatches);
+   if (mode == PVR_VOLCANIC_GPU_3D_B2I_ON)
+      assert(kicks == 1U);
    /* The CPU can only wait between kicks, so each copy needs its own. */
    if (pace || sync)
       assert(kicks == expected_dispatches);
@@ -19620,6 +19758,35 @@ static int run_gpu_twiddle3d_b2i_child(const char *bvnc, const char *env,
          .pCommandBuffers = &cmd,
       }, VK_NULL_HANDLE) == VK_SUCCESS);
       assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+      /* Verify packed quad/pair CDM workgroup grids for 1B, 2B, and BC1. */
+      const VkBufferImageCopy grid_32x32x2 = {
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageExtent = { 32, 32, 2 },
+      };
+      check_twiddle3d_b2i_cdm_grid(p_vkGetDeviceProcAddr, device, cmd, buf,
+                                   imgs[11], &grid_32x32x2, 2U, 2U, 2U);
+      check_twiddle3d_b2i_cdm_grid(p_vkGetDeviceProcAddr, device, cmd, buf,
+                                   imgs[12], &grid_32x32x2, 2U, 4U, 2U);
+      const VkBufferImageCopy grid_odd = {
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageOffset = { 1, 1, 0 },
+         .imageExtent = { 4, 4, 1 },
+      };
+      check_twiddle3d_b2i_cdm_grid(p_vkGetDeviceProcAddr, device, cmd, buf,
+                                   imgs[11], &grid_odd, 1U, 1U, 1U);
+      const VkBufferImageCopy grid_17 = {
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageExtent = { 17, 17, 1 },
+      };
+      check_twiddle3d_b2i_cdm_grid(p_vkGetDeviceProcAddr, device, cmd, buf,
+                                   imgs[11], &grid_17, 2U, 2U, 1U);
+      const VkBufferImageCopy grid_bc1 = {
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageExtent = { 4, 4, 4 },
+      };
+      check_twiddle3d_b2i_cdm_grid(p_vkGetDeviceProcAddr, device, cmd, buf,
+                                   imgs[5], &grid_bc1, 1U, 1U, 4U);
    }
 
    /* Fail-closed checks: unaligned bufferOffset, 3D i2b, and overlapping BO. */

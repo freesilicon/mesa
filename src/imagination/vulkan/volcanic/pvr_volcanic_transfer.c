@@ -4532,7 +4532,8 @@ bool pvr_volcanic_try_gpu_twiddle3d_b2i(
    const uint64_t src_va = buf->dev_addr.addr + r->bufferOffset;
    const uint64_t dst_va = img->dev_addr.addr + layout.offset;
    if (((src_va | dst_va | buf_row_pitch | buf_depth_pitch) &
-        (uint64_t)(bytes - 1U)) != 0ULL) {
+        (uint64_t)(bytes - 1U)) != 0ULL ||
+       (bytes < 4U && (dst_va & 3ULL) != 0ULL)) {
       b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_3DTWIDDLED | PVR_DIAG_B2I_REJ_TW_OFFSET_ALIGN);
       return false;
    }
@@ -4560,8 +4561,15 @@ bool pvr_volcanic_try_gpu_twiddle3d_b2i(
       return false;
    }
 
-   const uint32_t gx = DIV_ROUND_UP(w, 8U);
-   const uint32_t gy = DIV_ROUND_UP(h, 8U);
+   /* 1B texels pack aligned 2x2 quads and 2B texels pack aligned 2x1 pairs
+    * per invocation so full Dst32 words avoid serialized global atomics.
+    */
+   const uint32_t lanes_x =
+      bytes < 4U ? (((ox + w - 1U) >> 1U) - (ox >> 1U) + 1U) : w;
+   const uint32_t lanes_y =
+      bytes == 1U ? (((oy + h - 1U) >> 1U) - (oy >> 1U) + 1U) : h;
+   const uint32_t gx = DIV_ROUND_UP(lanes_x, 8U);
+   const uint32_t gy = DIV_ROUND_UP(lanes_y, 8U);
    if (gx == 0U || gy == 0U || gx > 65535U || gy > 65535U || d > 65535U) {
       b2i_rej_set(rej_mask_out, PVR_DIAG_B2I_REJ_3DTWIDDLED | PVR_DIAG_B2I_REJ_TW_PIPE);
       return false;
