@@ -23,7 +23,7 @@
 #include "pco_internal.h"
 
 /* Skipping less than this isn't worth the test. */
-#define MIN_SKIPPED_COST 24U
+#define MIN_SKIPPED_COST 96U
 #define TEX_COST 8U
 
 static bool is_demote(const nir_instr *instr)
@@ -67,11 +67,17 @@ static unsigned instr_cost(const nir_instr *instr)
 /* Cost of everything that comes after \p first. */
 static unsigned cost_after(nir_function_impl *impl, nir_instr *first)
 {
-   unsigned cost = 0U;
+   unsigned cost = 0U, tex_before = 0U, tex_after = 0U;
    bool counting = false;
 
    nir_foreach_block (block, impl) {
       nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_tex) {
+            if (counting)
+               tex_after++;
+            else
+               tex_before++;
+         }
          if (instr == first)
             counting = true;
          else if (counting)
@@ -79,7 +85,8 @@ static unsigned cost_after(nir_function_impl *impl, nir_instr *first)
       }
    }
 
-   return cost;
+   /* A late test cannot hide the latency of earlier texture reads. */
+   return tex_before > tex_after ? 0U : cost;
 }
 
 /* Operations over the whole subgroup must keep seeing the same instances. */
