@@ -3339,6 +3339,8 @@ static void pvr_volcanic_dispatch_internal_compute(
              PVR_VOLCANIC_CDM_FENCE_LEGACY)
          pvr_volcanic_emit_cdm_fence(cmd_buffer, sub);
       sub->has_transfer_dispatch = true;
+      if (cmd_buffer->syncing_fbcdc_shadows)
+         sub->has_internal_transfer_dispatch = true;
    }
 
    PVR_PER_ARCH(CmdBindPipeline)(cb_h, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_h);

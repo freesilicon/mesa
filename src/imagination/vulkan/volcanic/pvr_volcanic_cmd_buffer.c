@@ -2655,6 +2655,31 @@ pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer
    return cmd_buffer->current_sub_cmd;
 }
 
+static void
+pvr_volcanic_consume_compute_wait_lanes(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                        struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   /* Later graphics may still have to wait for this very job. */
+   if (unlikely(cmd_buffer->device->volcanic.draw_attr) &&
+       (cmd_buffer->wait_lanes_pending & PVR_VOLCANIC_LANE_COMPUTE)) {
+      sub_cmd->da_wait_reasons |= cmd_buffer->da_wait_reasons_pending;
+      sub_cmd->da_wait_src_stage |= cmd_buffer->da_wait_src_stage_pending;
+      sub_cmd->da_wait_dst_stage |= cmd_buffer->da_wait_dst_stage_pending;
+      sub_cmd->da_wait_src_access |= cmd_buffer->da_wait_src_access_pending;
+      sub_cmd->da_wait_dst_access |= cmd_buffer->da_wait_dst_access_pending;
+      if (!(cmd_buffer->wait_lanes_pending & PVR_VOLCANIC_LANE_GFX)) {
+         cmd_buffer->da_wait_reasons_pending = 0U;
+         cmd_buffer->da_wait_src_stage_pending = 0ULL;
+         cmd_buffer->da_wait_dst_stage_pending = 0ULL;
+         cmd_buffer->da_wait_src_access_pending = 0ULL;
+         cmd_buffer->da_wait_dst_access_pending = 0ULL;
+      }
+   }
+   sub_cmd->wait_lanes |=
+      cmd_buffer->wait_lanes_pending & PVR_VOLCANIC_LANE_COMPUTE;
+   cmd_buffer->wait_lanes_pending &= ~PVR_VOLCANIC_LANE_COMPUTE;
+}
+
 /* Multiview framebuffers have one layer. Record a separate single-layer
  * render for each active bit so even background clears, loads and stores
  * without geometry skip the holes in a sparse mask. The ordinary submit
@@ -5781,25 +5806,7 @@ static void pvr_volcanic_emit_dispatch(
       sub_cmd->has_compute_dispatch = true;
       if (indirect_addr.addr != 0ULL)
          sub_cmd->has_indirect_dispatch = true;
-      /* Later graphics may still have to wait for this very job. */
-      if (unlikely(cmd_buffer->device->volcanic.draw_attr) &&
-          (cmd_buffer->wait_lanes_pending & PVR_VOLCANIC_LANE_COMPUTE)) {
-         sub_cmd->da_wait_reasons |= cmd_buffer->da_wait_reasons_pending;
-         sub_cmd->da_wait_src_stage |= cmd_buffer->da_wait_src_stage_pending;
-         sub_cmd->da_wait_dst_stage |= cmd_buffer->da_wait_dst_stage_pending;
-         sub_cmd->da_wait_src_access |= cmd_buffer->da_wait_src_access_pending;
-         sub_cmd->da_wait_dst_access |= cmd_buffer->da_wait_dst_access_pending;
-         if (!(cmd_buffer->wait_lanes_pending & PVR_VOLCANIC_LANE_GFX)) {
-            cmd_buffer->da_wait_reasons_pending = 0U;
-            cmd_buffer->da_wait_src_stage_pending = 0ULL;
-            cmd_buffer->da_wait_dst_stage_pending = 0ULL;
-            cmd_buffer->da_wait_src_access_pending = 0ULL;
-            cmd_buffer->da_wait_dst_access_pending = 0ULL;
-         }
-      }
-      sub_cmd->wait_lanes |=
-         cmd_buffer->wait_lanes_pending & PVR_VOLCANIC_LANE_COMPUTE;
-      cmd_buffer->wait_lanes_pending &= ~PVR_VOLCANIC_LANE_COMPUTE;
+      pvr_volcanic_consume_compute_wait_lanes(cmd_buffer, sub_cmd);
       sub_cmd->uses_texels |= compute_uses_texels(
          pipeline, use_gfx_sets ? cmd_buffer->draw.gfx_desc_sets
                                 : cmd_buffer->compute_desc_sets);
@@ -7214,8 +7221,18 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch_sub(
                                     0U);
       }
       sub_cmd->dispatch_count++;
+      if (sub_cmd == cmd_buffer->current_sub_cmd)
+         pvr_volcanic_consume_compute_wait_lanes(cmd_buffer, sub_cmd);
       sub_cmd->uses_barrier = true;
-      sub_cmd->has_transfer_dispatch = true;
+      if (prog_kind != PVR_VOLCANIC_XFER_PROG_PACK_IDX_IND) {
+         sub_cmd->has_transfer_dispatch = true;
+         if (prog_kind == PVR_VOLCANIC_XFER_PROG_COPY_OCC_32 ||
+             prog_kind == PVR_VOLCANIC_XFER_PROG_COPY_OCC_64 ||
+             prog_kind == PVR_VOLCANIC_XFER_PROG_COPY_OCC_32_AVAIL ||
+             prog_kind == PVR_VOLCANIC_XFER_PROG_COPY_OCC_64_AVAIL ||
+             cmd_buffer->syncing_fbcdc_shadows)
+            sub_cmd->has_internal_transfer_dispatch = true;
+      }
       sub_cmd->last_was_fence = false;
    } else {
       cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);
@@ -7397,6 +7414,7 @@ static VkResult pvr_volcanic_run_internal_transfer_sub(
 
    struct pvr_volcanic_sub_cmd sub = {
       .type = PVR_SUB_CMD_TYPE_COMPUTE,
+      .has_internal_transfer_dispatch = true,
       .transfer_ops = UTIL_DYNARRAY_INIT,
       .shmem_patches = UTIL_DYNARRAY_INIT,
       .indirect_draws = UTIL_DYNARRAY_INIT,
@@ -20895,6 +20913,7 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
              dst_buf->dev_addr.addr + dstOffset,
              copy_bytes) == VK_SUCCESS) {
          flush_op->gpu_copy_pending = true;
+         cmd_buffer->current_sub_cmd->has_internal_transfer_dispatch = true;
          pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst_buf->vma);
          return;
       }
