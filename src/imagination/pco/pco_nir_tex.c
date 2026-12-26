@@ -1102,84 +1102,6 @@ image_desc_has_nonatomic_io(nir_shader *shader, unsigned desc_set, unsigned bind
    return ctx.has_nonatomic_io;
 }
 
-static nir_def *volcanic_pck_prog_split(nir_builder *b,
-                                        nir_def *write_data,
-                                        nir_def *pck_format,
-                                        bool scale)
-{
-   nir_def *lo = nir_pck_prog_pco(b,
-                                  nir_channels(b, write_data, 0b0011),
-                                  pck_format,
-                                  .scale = scale);
-   nir_def *hi = nir_pck_prog_pco(b,
-                                  nir_channels(b, write_data, 0b1100),
-                                  pck_format,
-                                  .scale = scale);
-   nir_def *undef = nir_undef(b, 1, 32);
-
-   return nir_vec4(b, nir_channel(b, lo, 0), nir_channel(b, hi, 0), undef, undef);
-}
-
-static nir_def *volcanic_lower_formatless_pck(nir_builder *b,
-                                            nir_def *write_data,
-                                            nir_def *pck_format,
-                                            nir_def *pck_skip,
-                                            nir_def *pck_split,
-                                            nir_def *pck_scale)
-{
-   nir_def *res_packed = NULL;
-   nir_push_if(b, pck_skip);
-   {
-   }
-   nir_push_else(b, NULL);
-   {
-      /* With invalid formats excluded, pco_setup_pck_info() only leaves
-       * scale clear for F16F16 (split) and F111110 (unsplit). Pass those
-       * formats directly rather than dispatching every pack on the tag.
-       */
-      nir_def *split_res = NULL;
-      nir_push_if(b, pck_split);
-      {
-         nir_def *s_true = NULL;
-         nir_def *s_false = NULL;
-         nir_push_if(b, pck_scale);
-         {
-            s_true = volcanic_pck_prog_split(b, write_data, pck_format, true);
-         }
-         nir_push_else(b, NULL);
-         {
-            s_false = volcanic_pck_prog_split(b, write_data,
-                                              nir_imm_int(b, PCO_PCK_FORMAT_F16F16),
-                                              false);
-         }
-         nir_pop_if(b, NULL);
-         split_res = nir_if_phi(b, s_true, s_false);
-      }
-      nir_push_else(b, NULL);
-      {
-         nir_def *u_true = NULL;
-         nir_def *u_false = NULL;
-         nir_push_if(b, pck_scale);
-         {
-            u_true = nir_pck_prog_pco(b, write_data, pck_format, .scale = true);
-         }
-         nir_push_else(b, NULL);
-         {
-            u_false = nir_pck_prog_pco(b, write_data,
-                                       nir_imm_int(b, PCO_PCK_FORMAT_F111110),
-                                       .scale = false);
-         }
-         nir_pop_if(b, NULL);
-         res_packed = nir_if_phi(b, u_true, u_false);
-      }
-      nir_pop_if(b, NULL);
-      res_packed = nir_if_phi(b, split_res, res_packed);
-   }
-   nir_pop_if(b, NULL);
-
-   return nir_if_phi(b, write_data, res_packed);
-}
-
 static nir_def *volcanic_pack_int_image_data(nir_builder *b,
                                              enum pipe_format format,
                                              nir_def *write_data)
@@ -1229,6 +1151,191 @@ static nir_def *volcanic_pack_int_image_data(nir_builder *b,
    nir_def *dw0 = nir_ior(b, ch[0], nir_ishl_imm(b, ch[1], 16));
    nir_def *dw1 = nir_ior(b, ch[2], nir_ishl_imm(b, ch[3], 16));
    return nir_vec4(b, dw0, dw1, undef, undef);
+}
+
+/* Packs data for a texel of the given size to all formats it may have, and
+ * selects the right one. Common formats are those with PVR_PCK_INFO_STORE_*.
+ */
+static nir_def *volcanic_pack_formatless(nir_builder *b,
+                                         nir_def *write_data,
+                                         nir_def *pck_info,
+                                         unsigned size,
+                                         bool common)
+{
+   static const struct {
+      enum pco_pck_format format;
+      uint8_t sizes;
+      bool scale;
+      bool split;
+      bool common;
+   } packs[] = {
+      { PCO_PCK_FORMAT_U8888, 1U | 2U | 4U, .scale = true, .common = true },
+      { PCO_PCK_FORMAT_F16F16, 2U | 4U | 8U, .split = true, .common = true },
+      { PCO_PCK_FORMAT_F111110, 4U, .common = true },
+      { PCO_PCK_FORMAT_S8888, 1U | 2U | 4U, .scale = true },
+      { PCO_PCK_FORMAT_U1616, 2U | 4U | 8U, .scale = true, .split = true },
+      { PCO_PCK_FORMAT_S1616, 2U | 4U | 8U, .scale = true, .split = true },
+      { PCO_PCK_FORMAT_U1010102, 4U, .scale = true },
+      { PCO_PCK_FORMAT_S1010102, 4U, .scale = true },
+   };
+   nir_def *pck_format = nir_ubitfield_extract_imm(b,
+                                                   pck_info,
+                                                   PVR_PCK_INFO_FORMAT_OFFSET,
+                                                   PVR_PCK_INFO_FORMAT_LENGTH);
+   nir_def *dwords[4];
+
+   for (unsigned i = 0; i < DIV_ROUND_UP(size, 4U); i++) {
+      /* 32-bit channels are stored as they are. */
+      dwords[i] = size >= 4U ? nir_channel(b, write_data, i) : NULL;
+
+      for (unsigned p = 0; p < ARRAY_SIZE(packs); p++) {
+         if (!(packs[p].sizes & size) || packs[p].common != common)
+            continue;
+
+         nir_def *src = packs[p].split
+                           ? nir_channels(b, write_data, 0b0011 << (2U * i))
+                           : write_data;
+         nir_def *packed = nir_pck_prog_pco(b,
+                                            src,
+                                            nir_imm_int(b, packs[p].format),
+                                            .scale = packs[p].scale);
+         packed = nir_channel(b, packed, 0);
+         dwords[i] = !dwords[i]
+                        ? packed
+                        : nir_bcsel(b,
+                                    nir_ieq_imm(b, pck_format, packs[p].format),
+                                    packed,
+                                    dwords[i]);
+      }
+   }
+
+   return nir_vec(b, dwords, DIV_ROUND_UP(size, 4U));
+}
+
+/* The same for the integer formats with PVR_PCK_INFO_INT_BITS_*. */
+static nir_def *volcanic_pack_formatless_int(nir_builder *b,
+                                             nir_def *write_data,
+                                             nir_def *pck_info,
+                                             unsigned size,
+                                             bool is_signed)
+{
+   static const struct {
+      uint8_t size;
+      uint8_t bits;
+      enum pipe_format format;
+      enum pipe_format signed_format;
+   } packs[] = {
+      { 2U, 8U, PIPE_FORMAT_R8G8_UINT, PIPE_FORMAT_R8G8_SINT },
+      { 4U, 8U, PIPE_FORMAT_R8G8B8A8_UINT, PIPE_FORMAT_R8G8B8A8_SINT },
+      { 4U, 16U, PIPE_FORMAT_R16G16_UINT, PIPE_FORMAT_R16G16_SINT },
+      { 4U, 10U, PIPE_FORMAT_R10G10B10A2_UINT, PIPE_FORMAT_NONE },
+      { 8U, 16U, PIPE_FORMAT_R16G16B16A16_UINT, PIPE_FORMAT_R16G16B16A16_SINT },
+   };
+   nir_def *int_bits = nir_ubitfield_extract_imm(b,
+                                                 pck_info,
+                                                 PVR_PCK_INFO_INT_BITS_OFFSET,
+                                                 PVR_PCK_INFO_INT_BITS_LENGTH);
+   nir_def *result = NULL;
+
+   for (unsigned p = 0; p < ARRAY_SIZE(packs); p++) {
+      const enum pipe_format format =
+         is_signed ? packs[p].signed_format : packs[p].format;
+      if (packs[p].size != size || format == PIPE_FORMAT_NONE)
+         continue;
+
+      nir_def *packed = volcanic_pack_int_image_data(b, format, write_data);
+      packed = nir_trim_vector(b, packed, DIV_ROUND_UP(size, 4U));
+      result = !result ? packed
+                       : nir_bcsel(b,
+                                   nir_ieq_imm(b, int_bits, packs[p].bits),
+                                   packed,
+                                   result);
+   }
+
+   return result ? result : nir_trim_vector(b, write_data, DIV_ROUND_UP(size, 4U));
+}
+
+struct volcanic_formatless_store {
+   pco_smp_params params;
+   nir_def *pck_info;
+   enum gl_access_qualifier access;
+};
+
+static void volcanic_store_texel(nir_builder *b,
+                                 const struct volcanic_formatless_store *store,
+                                 unsigned size,
+                                 bool common)
+{
+   pco_smp_params params = store->params;
+   const nir_alu_type base_type = nir_alu_type_get_base_type(params.dest_type);
+
+   if (base_type == nir_type_float) {
+      params.write_data = volcanic_pack_formatless(b,
+                                                   params.write_data,
+                                                   store->pck_info,
+                                                   size,
+                                                   common);
+   } else if (!common) {
+      params.write_data = volcanic_pack_formatless_int(b,
+                                                       params.write_data,
+                                                       store->pck_info,
+                                                       size,
+                                                       base_type == nir_type_int);
+   } else {
+      params.write_data =
+         nir_trim_vector(b, params.write_data, DIV_ROUND_UP(size, 4U));
+   }
+   params.write_bytes = size;
+   nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
+   nir_intrinsic_set_access(smp, store->access);
+}
+
+/* Stores to an image whose format is only known from its descriptor. Each
+ * branch has a high cost even if all instances take the same way, so get to the
+ * store with as few of them as possible.
+ */
+static void
+volcanic_store_formatless(nir_builder *b,
+                          const struct volcanic_formatless_store *store)
+{
+   nir_def *pck_info = store->pck_info;
+
+   nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_LARGE_BIT));
+   {
+      nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_DOUBLE_BIT));
+      volcanic_store_texel(b, store, 8U, true);
+      nir_push_else(b, NULL);
+      volcanic_store_texel(b, store, 4U, true);
+      nir_pop_if(b, NULL);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_BYTE_BIT));
+      volcanic_store_texel(b, store, 1U, true);
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_DOUBLE_BIT));
+      volcanic_store_texel(b, store, 2U, true);
+      nir_push_else(b, NULL);
+      {
+         /* Other formats. Null images have no size, so nothing gets stored. */
+         static const uint8_t sizes[] = { 16U, 4U, 8U, 2U, 1U };
+         nir_def *texel_size = nir_ubitfield_extract_imm(b,
+                                                         pck_info,
+                                                         PVR_PCK_INFO_BYTES_OFFSET,
+                                                         PVR_PCK_INFO_BYTES_LENGTH);
+         for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+            nir_push_if(b, nir_ieq_imm(b, texel_size, sizes[i]));
+            volcanic_store_texel(b, store, sizes[i], false);
+            if (i + 1U < ARRAY_SIZE(sizes))
+               nir_push_else(b, NULL);
+         }
+         for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++)
+            nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
 }
 
 static bool
@@ -1412,7 +1519,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       coords = nir_vector_insert_imm(b, coords, z, 2);
    }
 
-   nir_def *write_bytes_var = NULL;
+   nir_def *formatless_pck_info = NULL;
    unsigned typed_write_bytes = 0U;
    if (write_data) {
       assert(intr->num_components == 4);
@@ -1483,32 +1590,24 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                                    .binding = binding);
 
          nir_def *pck_info = nir_channel(b, tex_meta, PCO_IMAGE_META_PCK_INFO);
-         nir_def *pck_format =
-            nir_ubitfield_extract_imm(b,
-                                      pck_info,
-                                      PVR_PCK_INFO_FORMAT_OFFSET,
-                                      PVR_PCK_INFO_FORMAT_LENGTH);
-         nir_def *pck_skip = nir_ieq_imm(b, pck_format, PVR_PCK_FORMAT_INVALID);
-         nir_def *pck_split =
-            nir_ubitfield_extract_imm(b, pck_info, PVR_PCK_INFO_SPLIT_OFFSET, 1);
-         pck_split = nir_ine_imm(b, pck_split, 0);
-         nir_def *pck_scale =
-            nir_ubitfield_extract_imm(b, pck_info, PVR_PCK_INFO_SCALE_OFFSET, 1);
-         pck_scale = nir_ine_imm(b, pck_scale, 0);
 
          if (dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
-            write_bytes_var =
+            /* Packed in volcanic_store_formatless(). */
+            formatless_pck_info = pck_info;
+         } else {
+            nir_def *pck_format =
                nir_ubitfield_extract_imm(b,
                                          pck_info,
-                                         PVR_PCK_INFO_BYTES_OFFSET,
-                                         PVR_PCK_INFO_BYTES_LENGTH);
-            write_data = volcanic_lower_formatless_pck(b,
-                                                       write_data,
-                                                       pck_format,
-                                                       pck_skip,
-                                                       pck_split,
-                                                       pck_scale);
-         } else {
+                                         PVR_PCK_INFO_FORMAT_OFFSET,
+                                         PVR_PCK_INFO_FORMAT_LENGTH);
+            nir_def *pck_skip = nir_ieq_imm(b, pck_format, PVR_PCK_FORMAT_INVALID);
+            nir_def *pck_split =
+               nir_ubitfield_extract_imm(b, pck_info, PVR_PCK_INFO_SPLIT_OFFSET, 1);
+            pck_split = nir_ine_imm(b, pck_split, 0);
+            nir_def *pck_scale =
+               nir_ubitfield_extract_imm(b, pck_info, PVR_PCK_INFO_SCALE_OFFSET, 1);
+            pck_scale = nir_ine_imm(b, pck_scale, 0);
+
             nir_def *write_data_scale =
                nir_pck_prog_pco(b, write_data, pck_format, .scale = true);
             nir_def *write_data_noscale =
@@ -2028,23 +2127,13 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
       params.write_bytes = typed_write_bytes;
       nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
       nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
-   } else if (volcanic_wrt && write_bytes_var) {
-      static const uint8_t widths[] = { 16U, 8U, 4U, 2U, 1U };
-      const enum gl_access_qualifier access = nir_intrinsic_access(intr);
-      unsigned pops = 0;
-      for (unsigned i = 0; i < ARRAY_SIZE(widths); i++) {
-         nir_push_if(b, nir_ieq_imm(b, write_bytes_var, widths[i]));
-         pops++;
-         params.write_data =
-            nir_trim_vector(b, write_data, DIV_ROUND_UP(widths[i], 4U));
-         params.write_bytes = widths[i];
-         nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
-         nir_intrinsic_set_access(smp, access);
-         if (i + 1U < ARRAY_SIZE(widths))
-            nir_push_else(b, NULL);
-      }
-      for (unsigned i = 0; i < pops; i++)
-         nir_pop_if(b, NULL);
+   } else if (formatless_pck_info) {
+      volcanic_store_formatless(b,
+                                &(struct volcanic_formatless_store){
+                                   .params = params,
+                                   .pck_info = formatless_pck_info,
+                                   .access = nir_intrinsic_access(intr),
+                                });
    } else {
       nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
       nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));

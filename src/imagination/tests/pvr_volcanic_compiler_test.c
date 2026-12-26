@@ -15964,6 +15964,26 @@ static void test_volcanic_descriptor_indexing(pco_ctx *volcanic_ctx)
    }
 }
 
+static bool shader_has_const(nir_shader *nir, uint32_t value)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_load_const)
+               continue;
+
+            const nir_load_const_instr *load = nir_instr_as_load_const(instr);
+            for (unsigned i = 0; i < load->def.num_components; i++) {
+               if (load->def.bit_size == 32 && load->value[i].u32 == value)
+                  return true;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
 static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
 {
    /* 1. ISA_TAP GetTexelAddress round-trip (1-dw default elision + 2-dw). */
@@ -16102,15 +16122,51 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
       ralloc_free(sh);
    }
 
-   /* After skipping invalid formats, split uniquely identifies the two
-    * unscaled conversions used by formatless stores.
+   /* Formatless stores take the texel size from the store bits. Only formats
+    * they can pack that way may have them.
     */
-   for (unsigned fmt = 0; fmt < PIPE_FORMAT_COUNT; fmt++) {
-      bool scale, roundzero, split;
-      enum pco_pck_format pack =
-         pco_pipe_to_pck_format(fmt, &scale, &roundzero, &split);
-      if (pack != ~0U && !scale)
-         assert(pack == (split ? PCO_PCK_FORMAT_F16F16 : PCO_PCK_FORMAT_F111110));
+   for (unsigned fmt = 1; fmt < PIPE_FORMAT_COUNT; fmt++) {
+      const uint32_t info = pco_setup_pck_info(fmt);
+      const bool large = info & PVR_PCK_INFO_STORE_LARGE_BIT;
+      const bool dbl = info & PVR_PCK_INFO_STORE_DOUBLE_BIT;
+      const bool byte = info & PVR_PCK_INFO_STORE_BYTE_BIT;
+      if (!large && !dbl && !byte)
+         continue;
+
+      const unsigned pack = info & BITFIELD_MASK(PVR_PCK_INFO_FORMAT_LENGTH);
+      assert(!byte || (!large && !dbl));
+      assert(util_format_get_blocksize(fmt) ==
+             (large ? (dbl ? 8U : 4U) : byte ? 1U : 2U));
+      assert(pack == PCO_PCK_FORMAT_U8888 || pack == PCO_PCK_FORMAT_F16F16 ||
+             pack == PCO_PCK_FORMAT_F111110 || pack == PVR_PCK_FORMAT_INVALID);
+   }
+   assert(pco_setup_pck_info(PIPE_FORMAT_R8_UNORM) & PVR_PCK_INFO_STORE_BYTE_BIT);
+   assert(pco_setup_pck_info(PIPE_FORMAT_R16_FLOAT) & PVR_PCK_INFO_STORE_DOUBLE_BIT);
+   assert(pco_setup_pck_info(PIPE_FORMAT_R32_FLOAT) & PVR_PCK_INFO_STORE_LARGE_BIT);
+   assert(pco_setup_pck_info(PIPE_FORMAT_R32G32_UINT) & PVR_PCK_INFO_STORE_LARGE_BIT);
+   assert(pco_setup_pck_info(PIPE_FORMAT_R16_SINT) & PVR_PCK_INFO_STORE_DOUBLE_BIT);
+
+   /* Integers with several channels in a dword have to be packed. */
+   static const struct {
+      enum pipe_format format;
+      unsigned bits;
+   } int_formats[] = {
+      { PIPE_FORMAT_R8G8_UINT, 8U },
+      { PIPE_FORMAT_R8G8B8A8_SINT, 8U },
+      { PIPE_FORMAT_R16G16_SINT, 16U },
+      { PIPE_FORMAT_R16G16B16A16_UINT, 16U },
+      { PIPE_FORMAT_R10G10B10A2_UINT, 10U },
+      { PIPE_FORMAT_R32G32_UINT, 0U },
+      { PIPE_FORMAT_R8_UINT, 0U },
+      { PIPE_FORMAT_R8G8B8A8_UNORM, 0U },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(int_formats); i++) {
+      const uint32_t info = pco_setup_pck_info(int_formats[i].format);
+      assert(((info >> PVR_PCK_INFO_INT_BITS_OFFSET) &
+              BITFIELD_MASK(PVR_PCK_INFO_INT_BITS_LENGTH)) == int_formats[i].bits);
+      assert(!int_formats[i].bits ||
+             !(info & (PVR_PCK_INFO_STORE_LARGE_BIT | PVR_PCK_INFO_STORE_DOUBLE_BIT |
+                       PVR_PCK_INFO_STORE_BYTE_BIT)));
    }
 
    /* 3. Typed compute & fragment imageStore across packed/int formats +
@@ -16130,7 +16186,9 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
       { PIPE_FORMAT_R10G10B10A2_UNORM, GLSL_TYPE_FLOAT, 55U, 1U, 4U },
       { PIPE_FORMAT_R16G16B16A16_UINT, GLSL_TYPE_UINT, 0U, 0U, 8U },
       { PIPE_FORMAT_R16G16B16A16_SINT, GLSL_TYPE_INT, 0U, 0U, 8U },
-      { PIPE_FORMAT_NONE, GLSL_TYPE_FLOAT, 0U, 8U, 0U },
+      { PIPE_FORMAT_NONE, GLSL_TYPE_FLOAT, 0U, 21U, 0U },
+      { PIPE_FORMAT_NONE, GLSL_TYPE_UINT, 0U, 0U, 0U },
+      { PIPE_FORMAT_NONE, GLSL_TYPE_INT, 0U, 0U, 0U },
    };
    const mesa_shader_stage stages[2] = {
       MESA_SHADER_COMPUTE,
@@ -16171,10 +16229,14 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
          nir_def *val;
          nir_alu_type src_type;
          if (cases[ci].base_type == GLSL_TYPE_UINT) {
-            val = nir_imm_ivec4(&b, 100, 2000, 30000, 65535);
+            val = cases[ci].fmt == PIPE_FORMAT_NONE
+                     ? nir_imm_ivec4(&b, 1, 2, 3, 1)
+                     : nir_imm_ivec4(&b, 100, 2000, 30000, 65535);
             src_type = nir_type_uint32;
          } else if (cases[ci].base_type == GLSL_TYPE_INT) {
-            val = nir_imm_ivec4(&b, -100, 2000, -30000, 32767);
+            val = cases[ci].fmt == PIPE_FORMAT_NONE
+                     ? nir_imm_ivec4(&b, -1, 2, -3, 1)
+                     : nir_imm_ivec4(&b, -100, 2000, -30000, 32767);
             src_type = nir_type_int32;
          } else {
             val = nir_imm_vec4(&b, 0.25f, 0.5f, 0.75f, 1.0f);
@@ -16223,6 +16285,22 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
          pco_preprocess_nir(volcanic_ctx, b.shader, &data);
          pco_lower_nir(volcanic_ctx, b.shader, &data);
          pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+         if (cases[ci].fmt == PIPE_FORMAT_NONE &&
+             cases[ci].base_type != GLSL_TYPE_FLOAT) {
+            /* RG8, RGBA8, RG16, the upper half of RGBA16, and RGB10A2. */
+            static const uint32_t uint_words[] = {
+               0x0201U, 0x01030201U, 0x00020001U, 0x00010003U, 0x40300801U,
+            };
+            static const uint32_t int_words[] = {
+               0x02ffU, 0x01fd02ffU, 0x0002ffffU, 0x0001fffdU,
+            };
+            const bool is_int = cases[ci].base_type == GLSL_TYPE_INT;
+            const uint32_t *packed = is_int ? int_words : uint_words;
+            const unsigned packed_count =
+               is_int ? ARRAY_SIZE(int_words) : ARRAY_SIZE(uint_words);
+            for (unsigned i = 0; i < packed_count; i++)
+               assert(shader_has_const(b.shader, packed[i]));
+         }
          if (stages[si] == MESA_SHADER_COMPUTE) {
             if (BITSET_TEST(b.shader->info.system_values_read,
                             SYSTEM_VALUE_LOCAL_INVOCATION_INDEX)) {
@@ -16256,7 +16334,6 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
          validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
 
          unsigned pck_hits = 0U, tap_hits = 0U, st_hits = 0U;
-         unsigned half_pairs = 0, packed_float = 0;
          for (unsigned i = 0U, len; i < count; i += len) {
             len = pco_volcanic_packet_len(words + i, count - i);
             struct pco_volcanic_mov m;
@@ -16271,12 +16348,9 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
                        pco_volcanic_decode_mov(words + i, len, &m, NULL) &&
                        m.idx_addr.bank == PCO_VOLCANIC_BANK_IMM &&
                        m.idx_addr.index != 0U) {
-               pck_hits += m.cc == PCO_VOLCANIC_CC_P0;
-               if (m.cc == PCO_VOLCANIC_CC_EXEC_MASK &&
-                   m.idx_mod.bank == PCO_VOLCANIC_BANK_IMM) {
-                  half_pairs += m.idx_addr.index == 14U && m.idx_mod.index == 2U;
-                  packed_float += m.idx_addr.index == 12U && m.idx_mod.index == 3U;
-               }
+               pck_hits++;
+               /* No more dispatch on the format per instance. */
+               assert(m.cc == PCO_VOLCANIC_CC_EXEC_MASK);
             } else if (pco_volcanic_decode_tap(words + i, len, &t, NULL) &&
                        t.oob_pred_en && t.dim_flags == 2U) {
                tap_hits++;
@@ -16290,8 +16364,10 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
             }
          }
          if (cases[ci].fmt == PIPE_FORMAT_NONE) {
-            assert(half_pairs == 2 && packed_float == 1);
-            assert(tap_hits == 5 && st_hits == 5);
+            /* Four stores for common formats and five for the others. */
+            assert(pck_hits == cases[ci].expected_pck_cnt +
+                                  (stages[si] == MESA_SHADER_FRAGMENT /* color */));
+            assert(tap_hits == 9 && st_hits == 9);
          }
          if (cases[ci].expected_pck_cnt > 0U) {
             test_check(pck_hits >= cases[ci].expected_pck_cnt,
