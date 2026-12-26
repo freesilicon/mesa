@@ -7562,6 +7562,40 @@ bool pco_nir_opt_volcanic_licm(nir_shader *nir)
    return progress;
 }
 
+/* Keep single-use coordinate arithmetic next to the sample. Otherwise
+ * each live pair can pin the sample's entire address tuple during RA.
+ */
+static bool sink_sample_src(nir_def *def, nir_instr *use, unsigned depth)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (!depth || instr->type != nir_instr_type_alu ||
+       !list_is_singular(&def->uses))
+      return false;
+
+   nir_cf_node *parent = use->block->cf_node.parent;
+   if (instr->block != use->block &&
+       (parent->type != nir_cf_node_if ||
+        instr->block != nir_cf_node_cf_tree_prev(parent)))
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (!nir_op_is_vec_or_mov(alu->op) && alu->op != nir_op_fadd &&
+       alu->op != nir_op_fmul && alu->op != nir_op_ffma)
+      return false;
+
+   bool progress = nir_instr_move(nir_before_instr(use), instr);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      progress |= sink_sample_src(alu->src[i].src.ssa, instr, depth - 1);
+   return progress;
+}
+
+static bool sink_sample_coords(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                               UNUSED void *data)
+{
+   return intr->intrinsic == nir_intrinsic_smp_pco &&
+          sink_sample_src(intr->src[0].ssa, &intr->instr, 4);
+}
+
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_POSTPROCESS);
@@ -7876,6 +7910,10 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       }
       data->volcanic.high_reg_pressure = pco_nir_has_high_reg_pressure(nir, 52U);
    }
+
+   if (volcanic && nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, sink_sample_coords,
+               nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    NIR_PASS(_, nir, nir_opt_copy_prop);
