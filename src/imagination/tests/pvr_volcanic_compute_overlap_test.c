@@ -673,6 +673,12 @@ static void record_copy(const void *data)
                     &(VkBufferCopy){ .dstOffset = 4096, .size = 4096 });
 }
 
+static void record_internal_copy(const void *data)
+{
+   record_copy(data);
+   pvr_volcanic_cmd_buffer_from_handle(cmd)->current_sub_cmd->has_internal_transfer_dispatch = true;
+}
+
 /* Commands that the driver orders by itself, and less direct dependencies. */
 static void test_other_dependencies(void)
 {
@@ -688,7 +694,7 @@ static void test_other_dependencies(void)
       { "several barriers", record_two_barriers },
       { "event", record_event },
       { "timestamp", record_timestamp },
-      { "buffer copy", record_copy },
+      { "internal transfer", record_internal_copy },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -700,6 +706,15 @@ static void test_other_dependencies(void)
       }
       printf("%s: keeps the order\n", cases[i].name);
    }
+
+   /* Vulkan API buffer copies run on the compute lane and overlap graphics. */
+   for (unsigned split = 0; split < NUM_SPLITS; split++) {
+      run(split, 'C', record_copy, NULL, 'F');
+      assert(!jobs[num_jobs - 1].compute && may_overlap(num_jobs - 1, 2));
+      run(split, 'F', record_copy, NULL, 'C');
+      assert(jobs[num_jobs - 1].compute && may_overlap(num_jobs - 1, 2));
+   }
+   printf("buffer copy: overlaps graphics\n");
 }
 
 static void test_semaphores(void)
@@ -932,11 +947,27 @@ static void test_shader_barriers(void)
          list_first_entry(&pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds,
                           struct pvr_volcanic_sub_cmd, link);
       sub->has_transfer_dispatch = transfer;
+      sub->has_internal_transfer_dispatch = transfer;
       sub->uses_barrier = true;
       sub->is_gs_pre_compute = !transfer;
       submit(0, 1);
       assert(num_jobs == 1 && jobs[0].prevent_overlap);
    }
+
+   /* Vulkan API transfers with a trailing non-copy API barrier may overlap. */
+   reset_jobs();
+   begin(0);
+   dispatch();
+   barrier(GLOBAL_BARRIER, TRANSFER, FRAG);
+   end();
+   struct pvr_volcanic_sub_cmd *xfer =
+      list_first_entry(&pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds,
+                       struct pvr_volcanic_sub_cmd, link);
+   xfer->has_transfer_dispatch = true;
+   xfer->has_internal_transfer_dispatch = false;
+   xfer->uses_barrier = true;
+   submit(0, 1);
+   assert(num_jobs == 1 && !jobs[0].prevent_overlap);
 }
 
 /* Turns the last dispatches before the last render of the current command
@@ -1193,7 +1224,9 @@ static void test_pre_pass_after_clear(void)
          struct pvr_volcanic_sub_cmd *transfer =
             list_last_entry(&pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds,
                             struct pvr_volcanic_sub_cmd, link);
-         transfer->has_transfer_dispatch = transfer->uses_barrier = true;
+         transfer->has_transfer_dispatch = true;
+         transfer->has_internal_transfer_dispatch = true;
+         transfer->uses_barrier = true;
          begin(1);
          if (with_barrier)
             barrier(IMAGE_BARRIER, TRANSFER, VERTEX);
@@ -1304,6 +1337,7 @@ static void test_hazards(void)
                if (!compute)
                   continue;
                sub->has_transfer_dispatch = true;
+               sub->has_internal_transfer_dispatch = true;
                break;
             case 4:
                if (compute)
