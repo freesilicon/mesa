@@ -8,6 +8,11 @@
  * Volcanic interleaves X before Y inside each 4x4 slice of a 4x4x4 cube and
  * X, then Y, then Z between cubes, matching twiddled_block() in
  * pvr_volcanic_transfer.c.
+ *
+ * For 1-byte and 2-byte texels, one invocation covers one aligned 2x2 quad
+ * (1B) or 2x1 pair (2B) mapping to a single 32-bit Dst32 word. Fully covered
+ * 4-byte-aligned words issue a single non-atomic Dst32 store; partial or
+ * unaligned edge words fall back to DstAtom32 read-modify-write.
  */
 #version 450
 #extension GL_EXT_buffer_reference : require
@@ -99,47 +104,131 @@ uvec2 add_mul(uvec2 base, uint a, uint b)
    return uvec2(rlo, base.y + hi + c);
 }
 
+uint read_u8(uvec2 sa)
+{
+   uint s_word = Src32(uvec2(sa.x & ~3u, sa.y)).v;
+   return (s_word >> ((sa.x & 3u) * 8u)) & 0xffu;
+}
+
+uint read_u8x2(uvec2 sa)
+{
+   uint off = sa.x & 3u;
+   uint w0 = Src32(uvec2(sa.x & ~3u, sa.y)).v;
+   if (off <= 2u)
+      return (w0 >> (off * 8u)) & 0xffffu;
+   uint w1 = Src32(add_mul(sa, 1u, 1u)).v;
+   return (w0 >> 24u) | ((w1 & 0xffu) << 8u);
+}
+
+uint read_u16(uvec2 sa)
+{
+   uint s_word = Src32(uvec2(sa.x & ~3u, sa.y)).v;
+   return (s_word >> ((sa.x & 3u) * 8u)) & 0xffffu;
+}
+
+uint read_u16x2(uvec2 sa)
+{
+   uint w0 = Src32(uvec2(sa.x & ~3u, sa.y)).v;
+   if ((sa.x & 3u) == 0u)
+      return w0;
+   uint w1 = Src32(add_mul(sa, 1u, 2u)).v;
+   return (w0 >> 16u) | ((w1 & 0xffffu) << 16u);
+}
+
 void main()
 {
-   uint x = gl_GlobalInvocationID.x;
-   uint y = gl_GlobalInvocationID.y;
    uint z = gl_GlobalInvocationID.z;
-
-   if (x >= pc.width || y >= pc.height || z >= pc.depth)
+   if (z >= pc.depth)
       return;
 
-   uvec2 sa = add_mul(pc.src_va, z, pc.src_depth_pitch);
-   sa = add_mul(sa, y, pc.src_row_pitch);
-   sa = add_mul(sa, x, pc.elem_bytes);
+   uint gx = gl_GlobalInvocationID.x;
+   uint gy = gl_GlobalInvocationID.y;
+   uint end_x = pc.dst_x0 + pc.width;
+   uint end_y = pc.dst_y0 + pc.height;
 
-   uint dx = pc.dst_x0 + x;
-   uint dy = pc.dst_y0 + y;
+   uint tx;
+   uint ty;
+   if (pc.elem_bytes >= 4u) {
+      if (gx >= pc.width || gy >= pc.height)
+         return;
+      tx = pc.dst_x0 + gx;
+      ty = pc.dst_y0 + gy;
+   } else if (pc.elem_bytes == 2u) {
+      tx = (pc.dst_x0 & ~1u) + gx * 2u;
+      ty = pc.dst_y0 + gy;
+      if (tx >= end_x || gy >= pc.height)
+         return;
+   } else {
+      tx = (pc.dst_x0 & ~1u) + gx * 2u;
+      ty = (pc.dst_y0 & ~1u) + gy * 2u;
+      if (tx >= end_x || ty >= end_y)
+         return;
+   }
+
    uint dz = pc.dst_z0 + z;
-   uint tw_idx = twiddle_3d(dx, dy, dz, pc.tw_w, pc.tw_h, pc.tw_d);
+   uint tw_idx = twiddle_3d(tx, ty, dz, pc.tw_w, pc.tw_h, pc.tw_d);
    uvec2 da = add_mul(pc.dst_va, tw_idx, pc.elem_bytes);
 
-   if (pc.elem_bytes == 16u) {
-      Dst128(da).v = Src128(sa).v;
-   } else if (pc.elem_bytes == 8u) {
-      Dst64(da).v = Src64(sa).v;
-   } else if (pc.elem_bytes == 4u) {
-      Dst32(da).v = Src32(sa).v;
-   } else {
-      uvec2 sa_aligned = uvec2(sa.x & ~3u, sa.y);
-      uint s_shift = (sa.x & 3u) * 8u;
-      uint s_word = Src32(sa_aligned).v;
+   if (pc.elem_bytes >= 4u) {
+      uvec2 sa = add_mul(pc.src_va, z, pc.src_depth_pitch);
+      sa = add_mul(sa, gy, pc.src_row_pitch);
+      sa = add_mul(sa, gx, pc.elem_bytes);
 
-      uvec2 da_aligned = uvec2(da.x & ~3u, da.y);
-      uint d_shift = (da.x & 3u) * 8u;
-
-      if (pc.elem_bytes == 2u) {
-         uint val = (s_word >> s_shift) & 0xffffu;
-         atomicAnd(DstAtom32(da_aligned).v, ~(0xffffu << d_shift));
-         atomicOr(DstAtom32(da_aligned).v, val << d_shift);
+      if (pc.elem_bytes == 16u) {
+         Dst128(da).v = Src128(sa).v;
+      } else if (pc.elem_bytes == 8u) {
+         Dst64(da).v = Src64(sa).v;
       } else {
-         uint val = (s_word >> s_shift) & 0xffu;
-         atomicAnd(DstAtom32(da_aligned).v, ~(0xffu << d_shift));
-         atomicOr(DstAtom32(da_aligned).v, val << d_shift);
+         Dst32(da).v = Src32(sa).v;
       }
+      return;
+   }
+
+   uvec2 src_slice = add_mul(pc.src_va, z, pc.src_depth_pitch);
+
+   if (pc.elem_bytes == 2u) {
+      uvec2 src_row = add_mul(src_slice, gy, pc.src_row_pitch);
+      if (tx >= pc.dst_x0 && (tx + 1u) < end_x) {
+         uvec2 sa = add_mul(src_row, tx - pc.dst_x0, 2u);
+         Dst32(da).v = read_u16x2(sa);
+      } else {
+         uint dx = (tx >= pc.dst_x0) ? tx : (tx + 1u);
+         uint val = read_u16(add_mul(src_row, dx - pc.dst_x0, 2u));
+         uint d_shift = (dx & 1u) * 16u;
+         atomicAnd(DstAtom32(da).v, ~(0xffffu << d_shift));
+         atomicOr(DstAtom32(da).v, val << d_shift);
+      }
+      return;
+   }
+
+   if (tx >= pc.dst_x0 && (tx + 1u) < end_x &&
+       ty >= pc.dst_y0 && (ty + 1u) < end_y) {
+      uint sx = tx - pc.dst_x0;
+      uint sy = ty - pc.dst_y0;
+      uvec2 sa0 = add_mul(src_slice, sy, pc.src_row_pitch);
+      sa0 = add_mul(sa0, sx, 1u);
+      uvec2 sa1 = add_mul(sa0, 1u, pc.src_row_pitch);
+
+      Dst32(da).v = read_u8x2(sa0) | (read_u8x2(sa1) << 16u);
+   } else {
+      uint mask = 0xffffffffu;
+      uint or_val = 0u;
+      for (uint oy = 0u; oy < 2u; oy++) {
+         uint dy = ty + oy;
+         if (dy < pc.dst_y0 || dy >= end_y)
+            continue;
+         uvec2 src_row = add_mul(src_slice, dy - pc.dst_y0, pc.src_row_pitch);
+         for (uint ox = 0u; ox < 2u; ox++) {
+            uint dx = tx + ox;
+            if (dx < pc.dst_x0 || dx >= end_x)
+               continue;
+            uint val = read_u8(add_mul(src_row, dx - pc.dst_x0, 1u));
+            uint sh = (ox | (oy << 1u)) * 8u;
+            mask &= ~(0xffu << sh);
+            or_val |= val << sh;
+         }
+      }
+      atomicAnd(DstAtom32(da).v, mask);
+      atomicOr(DstAtom32(da).v, or_val);
    }
 }
