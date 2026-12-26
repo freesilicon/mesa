@@ -199,6 +199,7 @@ void PVR_PER_ARCH(CmdClearColorImage)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    (void)imageLayout;
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!image || !pClearColor || rangeCount == 0U)
       return;
    image = pvr_image_to_handle(pvr_volcanic_fbcdc_storage_access(
@@ -233,6 +234,7 @@ void PVR_PER_ARCH(CmdClearDepthStencilImage)(
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    (void)imageLayout;
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!image || !pDepthStencil || rangeCount == 0U)
       return;
    const bool try_gpu =
@@ -309,6 +311,7 @@ void PVR_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer,
                                  const VkBlitImageInfo2 *pBlitImageInfo)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!pBlitImageInfo || pBlitImageInfo->regionCount == 0U)
       return;
    const VkImage src = pvr_image_to_handle(pvr_volcanic_fbcdc_storage_access(
@@ -370,6 +373,7 @@ void PVR_PER_ARCH(CmdResolveImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(pvr_image, src, info->srcImage);
 
+   pvr_volcanic_flush_deferred_render(cmd);
    for (unsigned i = 0; i < info->regionCount && cmd->status == VK_SUCCESS; i++)
       pvr_volcanic_resolve_image(cmd, info->srcImage, info->dstImage,
                                  src->vk.format, &info->pRegions[i], VK_RESOLVE_MODE_NONE);
@@ -2921,7 +2925,7 @@ bool pvr_volcanic_try_gpu_clear_color(struct pvr_volcanic_cmd_buffer *cmd_buffer
             .pColorAttachments = &att,
          };
          PVR_PER_ARCH(CmdBeginRendering)(cb_h, &ri);
-         PVR_PER_ARCH(CmdEndRendering)(cb_h);
+         pvr_volcanic_cmd_end_rendering_now(cmd_buffer);
          PVR_PER_ARCH(DestroyImageView)(dev_h, iv, NULL);
       }
    }
@@ -3006,7 +3010,7 @@ bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
             .pStencilAttachment = has_s ? &stencil_att : NULL,
          };
          PVR_PER_ARCH(CmdBeginRendering)(cb_h, &ri);
-         PVR_PER_ARCH(CmdEndRendering)(cb_h);
+         pvr_volcanic_cmd_end_rendering_now(cmd_buffer);
          PVR_PER_ARCH(DestroyImageView)(dev_h, iv, NULL);
       }
    }
@@ -3279,13 +3283,13 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
             PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &bit_pc);
             PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
          }
-         PVR_PER_ARCH(CmdEndRendering)(cb_h);
+         pvr_volcanic_cmd_end_rendering_now(cmd_buffer);
          goto destroy_views;
       }
 
       cmd_buffer->draw.gfx_desc_sets[0] = &tmp_set;
       PVR_PER_ARCH(CmdDraw)(cb_h, triangle ? 3U : 4U, 1U, 0U, 0U);
-      PVR_PER_ARCH(CmdEndRendering)(cb_h);
+      pvr_volcanic_cmd_end_rendering_now(cmd_buffer);
 
 destroy_views:
       PVR_PER_ARCH(DestroyImageView)(dev_h, src_iv, NULL);
@@ -6901,7 +6905,7 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
       PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
       PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
    }
-   PVR_PER_ARCH(CmdEndRendering)(cb_h);
+   pvr_volcanic_cmd_end_rendering_now(cmd_buffer);
 
    PVR_PER_ARCH(DestroyImageView)(dev_h, dst_iv, NULL);
    cmd_buffer->draw = saved_draw;
@@ -7547,7 +7551,7 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
          PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
          PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
       }
-      PVR_PER_ARCH(CmdEndRendering)(cb_h);
+      pvr_volcanic_cmd_end_rendering_now(cmd_buffer);
 
       PVR_PER_ARCH(DestroyImageView)(dev_h, src_iv, NULL);
       PVR_PER_ARCH(DestroyImageView)(dev_h, dst_iv, NULL);

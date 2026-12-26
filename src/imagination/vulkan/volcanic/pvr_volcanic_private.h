@@ -1900,6 +1900,46 @@ struct pvr_volcanic_eot_cache {
    uint32_t pds_data_offset;
 };
 
+/* A dynamic rendering attachment, by value. It is only compared, never used. */
+struct pvr_volcanic_dyn_render_att {
+   VkImageView view;
+   const struct vk_image *image;
+   VkFormat format;
+   VkImageLayout layout;
+   VkImageAspectFlags aspects;
+   uint32_t base_mip_level;
+   uint32_t base_array_layer;
+   uint32_t layer_count;
+};
+
+struct pvr_volcanic_dyn_render_desc {
+   VkRect2D render_area;
+   uint32_t layer_count;
+   uint32_t color_count;
+   struct pvr_volcanic_dyn_render_att color[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   struct pvr_volcanic_dyn_render_att depth;
+   struct pvr_volcanic_dyn_render_att stencil;
+};
+
+/* CmdEndRendering() can leave the job of a dynamic render open, so that a
+ * compatible CmdBeginRendering() continues it instead of storing and loading
+ * the attachments again. See pvr_volcanic_flush_deferred_render().
+ */
+struct pvr_volcanic_dyn_render_defer {
+   /* The open render can be continued by a matching CmdBeginRendering(). */
+   bool eligible;
+   /* CmdEndRendering() left its job open. */
+   bool pending;
+   struct pvr_volcanic_dyn_render_desc desc;
+   /* The render state that closing the job needs. */
+   const struct pvr_volcanic_sub_cmd *sub;
+   const struct pvr_image_view *color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   const struct pvr_image_view *ds_view;
+   uint32_t color_store_mask;
+   bool depth_store;
+   bool stencil_store;
+};
+
 struct pvr_volcanic_cmd_buffer {
    struct vk_command_buffer vk;
    struct pvr_device *device;
@@ -1953,6 +1993,11 @@ struct pvr_volcanic_cmd_buffer {
    uint32_t dyn_color_store_mask;
    bool dyn_depth_store;
    bool dyn_stencil_store;
+   struct pvr_volcanic_dyn_render_defer dyn_defer;
+   /* Nonzero while CmdEndRendering() must close its job, e.g. while the
+    * commands of secondary command buffers are replayed.
+    */
+   uint8_t dyn_defer_block;
    bool geom_wait_frag_pending;
    bool geom_hazard_check_pending;
    /* Fragment writes still in flight for geom_hazard_check_pending draws.
@@ -2137,6 +2182,8 @@ void pvr_volcanic_record_update_buffer(
    const void *pData);
 
 void pvr_volcanic_split_render(struct pvr_volcanic_cmd_buffer *cmd);
+void pvr_volcanic_flush_deferred_render(struct pvr_volcanic_cmd_buffer *cmd);
+void pvr_volcanic_cmd_end_rendering_now(struct pvr_volcanic_cmd_buffer *cmd);
 VkResult
 pvr_volcanic_cmd_buffer_end_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd);
 struct pvr_volcanic_sub_cmd *
