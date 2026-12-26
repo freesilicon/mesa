@@ -129,11 +129,7 @@ find_state(struct pvr_volcanic_cmd_buffer *cmd, uint32_t id)
 /* Whether command buffers of a generation keep the contents in the shadow. */
 static bool is_moved(const struct pvr_image *image, uint32_t gen)
 {
-   const uint32_t since =
-      __atomic_load_n(&image->fbcdc.home_since, __ATOMIC_ACQUIRE);
-
-   return since && gen >= since &&
-          gen < __atomic_load_n(&image->fbcdc.home_until, __ATOMIC_ACQUIRE);
+   return pvr_volcanic_fbcdc_storage_image_is_moved(image, gen);
 }
 
 /* To rule out most images that never moved without looking them up. */

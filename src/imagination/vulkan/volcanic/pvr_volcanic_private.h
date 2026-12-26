@@ -678,6 +678,40 @@ pvr_volcanic_deferred_render_scope_ok(VkPipelineStageFlags2 src_stages,
           !(dst_access & ~PVR_VOLCANIC_DEFER_ATT_ACCESS);
 }
 
+static inline bool
+pvr_volcanic_color_layout_is_compatible(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_GENERAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+pvr_volcanic_ds_att_layout_is_compatible(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_GENERAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
 struct pvr_volcanic_subpass {
    uint32_t view_mask;
    uint32_t color_attachment_count;
