@@ -4529,6 +4529,24 @@ pvr_volcanic_nir_uses_global_mem(const nir_shader *nir)
             case nir_intrinsic_global_atomic_swap_2x32:
             case nir_intrinsic_global_atomic_swap_pco:
                return true;
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap:
+            case nir_intrinsic_deref_buffer_array_length: {
+               const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (deref && nir_deref_mode_may_be(deref, nir_var_mem_global))
+                  return true;
+               break;
+            }
+            case nir_intrinsic_copy_deref: {
+               const nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+               const nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+               if ((dst && nir_deref_mode_may_be(dst, nir_var_mem_global)) ||
+                   (src && nir_deref_mode_may_be(src, nir_var_mem_global)))
+                  return true;
+               break;
+            }
             default:
                break;
             }
@@ -4583,6 +4601,329 @@ pvr_volcanic_fill_vs_non_ubo_bindings(uint64_t masks[PVR_MAX_DESCRIPTOR_SETS],
          masks[s] |= BITFIELD64_BIT(b);
       }
    }
+}
+
+static bool
+pvr_volcanic_deref_has_dynamic_index(const nir_deref_instr *deref)
+{
+   for (const nir_deref_instr *d = deref; d; d = nir_deref_instr_parent(d)) {
+      if (d->deref_type == nir_deref_type_array) {
+         if (!nir_scalar_is_const(nir_scalar_resolved(d->arr.index.ssa, 0)))
+            return true;
+      } else if (d->deref_type == nir_deref_type_var) {
+         return false;
+      } else if (d->deref_type != nir_deref_type_struct) {
+         return true;
+      }
+   }
+   return true;
+}
+
+static void
+pvr_volcanic_mark_pre_rast_non_ubo(bool *uses_non_ubo,
+                                   uint64_t masks[PVR_MAX_DESCRIPTOR_SETS],
+                                   const struct vk_pipeline_layout *layout,
+                                   unsigned set,
+                                   unsigned binding,
+                                   bool dynamic_index)
+{
+   if (!layout || set >= PVR_MAX_DESCRIPTOR_SETS ||
+       set >= layout->set_count || !layout->set_layouts[set]) {
+      *uses_non_ubo = true;
+      masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+      return;
+   }
+   const struct pvr_descriptor_set_layout *set_layout =
+      vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
+   if (binding >= set_layout->binding_count) {
+      *uses_non_ubo = true;
+      masks[set] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+      return;
+   }
+   const VkDescriptorType type = set_layout->bindings[binding].type;
+   const bool is_non_mem =
+      type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+      type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+      type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+      type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+   if (is_non_mem)
+      return;
+
+   *uses_non_ubo = true;
+   if (dynamic_index || binding >= 63U) {
+      masks[set] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+      return;
+   }
+   masks[set] |= BITFIELD64_BIT(binding);
+}
+
+static bool
+pvr_volcanic_trace_vk_resource_index(const nir_def *def,
+                                     const nir_intrinsic_instr **res_idx_out,
+                                     bool *dynamic_out)
+{
+   bool dyn = false;
+   const nir_def *cur = def;
+   for (unsigned depth = 0U; depth < 64U && cur; depth++) {
+      const nir_instr *def_instr = nir_def_instr(cur);
+      if (def_instr->type != nir_instr_type_intrinsic)
+         return false;
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(def_instr);
+      if (intr->intrinsic == nir_intrinsic_vulkan_resource_reindex) {
+         if (!nir_scalar_is_const(nir_scalar_resolved(intr->src[1].ssa, 0)))
+            dyn = true;
+         cur = intr->src[0].ssa;
+      } else if (intr->intrinsic == nir_intrinsic_load_vulkan_descriptor) {
+         cur = intr->src[0].ssa;
+      } else if (intr->intrinsic == nir_intrinsic_vulkan_resource_index) {
+         if (!nir_scalar_is_const(nir_scalar_resolved(intr->src[0].ssa, 0)))
+            dyn = true;
+         *res_idx_out = intr;
+         *dynamic_out = dyn;
+         return true;
+      } else {
+         return false;
+      }
+   }
+   return false;
+}
+
+/* Scan a pre-lowered application pre-rasterization NIR stage (VS/TCS/TES/GS)
+ * before tess/GS compute lowering injects internal global-memory scratch and
+ * out_vbo accesses. Dynamic descriptor indexing, bindless handles, and
+ * bindings >= 63 fail closed to PVR_VOLCANIC_VS_NON_UBO_UNKNOWN.
+ */
+static void
+pvr_volcanic_scan_pre_rast_nir_stage(const nir_shader *nir,
+                                     const struct vk_pipeline_layout *layout,
+                                     bool *writes_mem,
+                                     bool *reads_global,
+                                     bool *uses_non_ubo,
+                                     uint64_t masks[PVR_MAX_DESCRIPTOR_SETS])
+{
+   if (!nir)
+      return;
+
+   *writes_mem |= nir->info.writes_memory;
+   *reads_global |= pvr_volcanic_nir_uses_global_mem(nir);
+   if (nir->info.uses_bindless) {
+      *uses_non_ubo = true;
+      masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+   }
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               const nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+                   nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0 ||
+                   nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
+                   nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0) {
+                  *uses_non_ubo = true;
+                  masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+               }
+               bool saw_deref = false;
+               const nir_tex_src_type deref_srcs[2] = {
+                  nir_tex_src_texture_deref,
+                  nir_tex_src_sampler_deref,
+               };
+               for (unsigned i = 0U; i < ARRAY_SIZE(deref_srcs); i++) {
+                  const int idx = nir_tex_instr_src_index(tex, deref_srcs[i]);
+                  if (idx < 0)
+                     continue;
+                  saw_deref = true;
+                  const nir_deref_instr *deref = nir_src_as_deref(tex->src[idx].src);
+                  const nir_variable *var =
+                     deref ? nir_deref_instr_get_variable(deref) : NULL;
+                  if (!var) {
+                     *uses_non_ubo = true;
+                     masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+                     continue;
+                  }
+                  pvr_volcanic_mark_pre_rast_non_ubo(
+                     uses_non_ubo, masks, layout,
+                     var->data.descriptor_set, var->data.binding,
+                     pvr_volcanic_deref_has_dynamic_index(deref));
+               }
+               if (!saw_deref) {
+                  *uses_non_ubo = true;
+                  masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+               }
+               continue;
+            }
+
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (nir_intrinsic_writes_external_memory(intr)) {
+               *writes_mem = true;
+            } else if (intr->intrinsic == nir_intrinsic_copy_deref) {
+               const nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+               if (dst && nir_deref_mode_may_be(dst, nir_var_mem_ssbo |
+                                                     nir_var_mem_global))
+                  *writes_mem = true;
+            } else if (intr->intrinsic == nir_intrinsic_store_global_2x32 ||
+                       intr->intrinsic == nir_intrinsic_global_atomic_2x32 ||
+                       intr->intrinsic == nir_intrinsic_global_atomic_pco ||
+                       intr->intrinsic == nir_intrinsic_global_atomic_swap_2x32 ||
+                       intr->intrinsic == nir_intrinsic_global_atomic_swap_pco) {
+               *writes_mem = true;
+            }
+
+            switch (intr->intrinsic) {
+            case nir_intrinsic_vulkan_resource_index: {
+               const bool dyn =
+                  !nir_scalar_is_const(nir_scalar_resolved(intr->src[0].ssa, 0));
+               pvr_volcanic_mark_pre_rast_non_ubo(
+                  uses_non_ubo, masks, layout,
+                  nir_intrinsic_desc_set(intr), nir_intrinsic_binding(intr), dyn);
+               break;
+            }
+            case nir_intrinsic_vulkan_resource_reindex: {
+               const nir_intrinsic_instr *res_idx = NULL;
+               bool dyn = false;
+               if (pvr_volcanic_trace_vk_resource_index(&intr->def, &res_idx, &dyn)) {
+                  pvr_volcanic_mark_pre_rast_non_ubo(
+                     uses_non_ubo, masks, layout,
+                     nir_intrinsic_desc_set(res_idx),
+                     nir_intrinsic_binding(res_idx), dyn);
+               } else {
+                  *uses_non_ubo = true;
+                  masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+               }
+               break;
+            }
+            case nir_intrinsic_load_vulkan_descriptor: {
+               const VkDescriptorType dtype = nir_intrinsic_desc_type(intr);
+               const bool is_ubo =
+                  dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                  dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                  dtype == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+               if (!is_ubo) {
+                  const nir_intrinsic_instr *res_idx = NULL;
+                  bool dyn = false;
+                  if (pvr_volcanic_trace_vk_resource_index(intr->src[0].ssa,
+                                                           &res_idx, &dyn)) {
+                     pvr_volcanic_mark_pre_rast_non_ubo(
+                        uses_non_ubo, masks, layout,
+                        nir_intrinsic_desc_set(res_idx),
+                        nir_intrinsic_binding(res_idx), dyn);
+                  } else {
+                     *uses_non_ubo = true;
+                     masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+                  }
+               }
+               break;
+            }
+            case nir_intrinsic_image_deref_load:
+            case nir_intrinsic_image_deref_sparse_load:
+            case nir_intrinsic_image_deref_store:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
+            case nir_intrinsic_image_deref_size:
+            case nir_intrinsic_image_deref_samples:
+            case nir_intrinsic_image_deref_levels:
+            case nir_intrinsic_image_deref_format:
+            case nir_intrinsic_image_deref_order:
+            case nir_intrinsic_image_deref_texel_address:
+            case nir_intrinsic_image_deref_samples_identical:
+            case nir_intrinsic_image_deref_input_attachment_load:
+            case nir_intrinsic_image_deref_depth_input_attachment_load:
+            case nir_intrinsic_image_deref_stencil_input_attachment_load: {
+               const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               const nir_variable *var =
+                  deref ? nir_deref_instr_get_variable(deref) : NULL;
+               if (!var) {
+                  *uses_non_ubo = true;
+                  masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+                  break;
+               }
+               pvr_volcanic_mark_pre_rast_non_ubo(
+                  uses_non_ubo, masks, layout,
+                  var->data.descriptor_set, var->data.binding,
+                  pvr_volcanic_deref_has_dynamic_index(deref));
+               break;
+            }
+            case nir_intrinsic_image_load:
+            case nir_intrinsic_image_sparse_load:
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+            case nir_intrinsic_image_size:
+            case nir_intrinsic_image_samples:
+            case nir_intrinsic_image_levels:
+            case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_sparse_load:
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+            case nir_intrinsic_bindless_image_size:
+            case nir_intrinsic_bindless_image_samples:
+            case nir_intrinsic_image_heap_load:
+            case nir_intrinsic_image_heap_sparse_load:
+            case nir_intrinsic_image_heap_store:
+            case nir_intrinsic_image_heap_atomic:
+            case nir_intrinsic_image_heap_atomic_swap:
+            case nir_intrinsic_image_heap_size:
+            case nir_intrinsic_image_heap_samples:
+            case nir_intrinsic_image_heap_levels:
+               *uses_non_ubo = true;
+               masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+               break;
+            case nir_intrinsic_load_ssbo:
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_get_ssbo_size: {
+               const unsigned idx_src =
+                  intr->intrinsic == nir_intrinsic_store_ssbo ? 1U : 0U;
+               const nir_intrinsic_instr *res_idx = NULL;
+               bool dyn = false;
+               if (pvr_volcanic_trace_vk_resource_index(intr->src[idx_src].ssa,
+                                                        &res_idx, &dyn)) {
+                  pvr_volcanic_mark_pre_rast_non_ubo(
+                     uses_non_ubo, masks, layout,
+                     nir_intrinsic_desc_set(res_idx),
+                     nir_intrinsic_binding(res_idx), dyn);
+               } else {
+                  *uses_non_ubo = true;
+                  masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+               }
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+   }
+}
+
+static void
+pvr_volcanic_gather_pre_rast_hazard_info(
+   struct pvr_volcanic_pipeline *pipeline,
+   const nir_shader *const *stages,
+   unsigned stage_count,
+   const struct vk_pipeline_layout *layout)
+{
+   bool writes_mem = false;
+   bool reads_global = false;
+   bool uses_non_ubo = false;
+   uint64_t masks[PVR_MAX_DESCRIPTOR_SETS] = { 0 };
+
+   for (unsigned i = 0U; i < stage_count; i++) {
+      pvr_volcanic_scan_pre_rast_nir_stage(stages[i], layout,
+                                           &writes_mem, &reads_global,
+                                           &uses_non_ubo, masks);
+   }
+
+   pipeline->graphics.vs_writes_memory = writes_mem;
+   pipeline->graphics.vs_reads_global_mem = reads_global;
+   pipeline->graphics.vs_uses_non_ubo_desc = uses_non_ubo;
+   memcpy(pipeline->graphics.vs_non_ubo_bindings, masks,
+          sizeof(pipeline->graphics.vs_non_ubo_bindings));
 }
 
 static bool pvr_volcanic_nir_uses_intrinsic(const nir_shader *nir,
@@ -10431,16 +10772,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
    if (vs_nir && (tcs_nir || tes_nir)) {
       if (!tcs_nir || !tes_nir)
          return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
-      pipeline->graphics.vs_writes_memory =
-         vs_nir->info.writes_memory ||
-         tcs_nir->info.writes_memory ||
-         tes_nir->info.writes_memory ||
-         (gs_nir && gs_nir->info.writes_memory);
-      pipeline->graphics.vs_reads_global_mem =
-         pvr_volcanic_nir_uses_global_mem(vs_nir) ||
-         pvr_volcanic_nir_uses_global_mem(tcs_nir) ||
-         pvr_volcanic_nir_uses_global_mem(tes_nir) ||
-         pvr_volcanic_nir_uses_global_mem(gs_nir);
+      const nir_shader *pre_rast_nirs[4] = { vs_nir, tcs_nir, tes_nir, gs_nir };
+      pvr_volcanic_gather_pre_rast_hazard_info(
+         pipeline, pre_rast_nirs, ARRAY_SIZE(pre_rast_nirs), vs_layout);
       pipeline->graphics.tcs_subgroup_size =
          tcs_nir->info.api_subgroup_size ? tcs_nir->info.api_subgroup_size
                                          : pipeline->target_info.subgroup_size;
@@ -10477,11 +10811,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pvr_volcanic_init_descriptors(&vs_data, vs_nir, vs_layout, mem_ctx);
       pipeline->graphics.vs_nir_instr_count = pvr_volcanic_count_nir_instrs(vs_nir);
    } else if (vs_nir && gs_nir) {
-      pipeline->graphics.vs_writes_memory =
-         vs_nir->info.writes_memory || gs_nir->info.writes_memory;
-      pipeline->graphics.vs_reads_global_mem =
-         pvr_volcanic_nir_uses_global_mem(vs_nir) ||
-         pvr_volcanic_nir_uses_global_mem(gs_nir);
+      const nir_shader *pre_rast_nirs[2] = { vs_nir, gs_nir };
+      pvr_volcanic_gather_pre_rast_hazard_info(
+         pipeline, pre_rast_nirs, ARRAY_SIZE(pre_rast_nirs), vs_layout);
       pipeline->graphics.gs_subgroup_size =
          gs_nir->info.api_subgroup_size ? gs_nir->info.api_subgroup_size
                                         : pipeline->target_info.subgroup_size;
@@ -10707,13 +11039,15 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.vs_f32_linear = sdata->vs.f32_smooth;
       pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
       pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
-      pipeline->graphics.vs_writes_memory |= vs_nir->info.writes_memory;
-      pipeline->graphics.vs_reads_global_mem |=
-         pvr_volcanic_nir_uses_global_mem(vs_nir);
-      pipeline->graphics.vs_uses_non_ubo_desc =
-         pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
-      pvr_volcanic_fill_vs_non_ubo_bindings(pipeline->graphics.vs_non_ubo_bindings,
-                                            &sdata->common);
+      if (!pipeline->graphics.is_tess && !pipeline->graphics.has_gs) {
+         pipeline->graphics.vs_writes_memory |= vs_nir->info.writes_memory;
+         pipeline->graphics.vs_reads_global_mem |=
+            pvr_volcanic_nir_uses_global_mem(vs_nir);
+         pipeline->graphics.vs_uses_non_ubo_desc =
+            pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
+         pvr_volcanic_fill_vs_non_ubo_bindings(pipeline->graphics.vs_non_ubo_bindings,
+                                               &sdata->common);
+      }
       result = pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
       if (result != VK_SUCCESS)
          return result;
@@ -11843,16 +12177,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
             goto fail;
          }
-         pipeline->graphics.vs_writes_memory =
-            vs_nir->info.writes_memory ||
-            tcs_nir->info.writes_memory ||
-            tes_nir->info.writes_memory ||
-            (gs_nir && gs_nir->info.writes_memory);
-         pipeline->graphics.vs_reads_global_mem =
-            pvr_volcanic_nir_uses_global_mem(vs_nir) ||
-            pvr_volcanic_nir_uses_global_mem(tcs_nir) ||
-            pvr_volcanic_nir_uses_global_mem(tes_nir) ||
-            pvr_volcanic_nir_uses_global_mem(gs_nir);
+         const nir_shader *pre_rast_nirs[4] = { vs_nir, tcs_nir, tes_nir, gs_nir };
+         pvr_volcanic_gather_pre_rast_hazard_info(
+            pipeline, pre_rast_nirs, ARRAY_SIZE(pre_rast_nirs), pipeline->layout);
          pipeline->graphics.tcs_subgroup_size =
             tcs_nir->info.api_subgroup_size ? tcs_nir->info.api_subgroup_size
                                             : pipeline->target_info.subgroup_size;
@@ -11886,11 +12213,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
             goto fail;
          }
-         pipeline->graphics.vs_writes_memory =
-            vs_nir->info.writes_memory || gs_nir->info.writes_memory;
-         pipeline->graphics.vs_reads_global_mem =
-            pvr_volcanic_nir_uses_global_mem(vs_nir) ||
-            pvr_volcanic_nir_uses_global_mem(gs_nir);
+         const nir_shader *pre_rast_nirs[2] = { vs_nir, gs_nir };
+         pvr_volcanic_gather_pre_rast_hazard_info(
+            pipeline, pre_rast_nirs, ARRAY_SIZE(pre_rast_nirs), pipeline->layout);
          pipeline->graphics.gs_subgroup_size =
             gs_nir->info.api_subgroup_size ? gs_nir->info.api_subgroup_size
                                            : pipeline->target_info.subgroup_size;
@@ -12059,13 +12384,15 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.vs_f32_linear = sdata->vs.f32_smooth;
          pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
          pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
-         pipeline->graphics.vs_writes_memory |= vs_nir->info.writes_memory;
-         pipeline->graphics.vs_reads_global_mem |=
-            pvr_volcanic_nir_uses_global_mem(vs_nir);
-         pipeline->graphics.vs_uses_non_ubo_desc =
-            pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
-         pvr_volcanic_fill_vs_non_ubo_bindings(
-            pipeline->graphics.vs_non_ubo_bindings, &sdata->common);
+         if (!pipeline->graphics.is_tess && !pipeline->graphics.has_gs) {
+            pipeline->graphics.vs_writes_memory |= vs_nir->info.writes_memory;
+            pipeline->graphics.vs_reads_global_mem |=
+               pvr_volcanic_nir_uses_global_mem(vs_nir);
+            pipeline->graphics.vs_uses_non_ubo_desc =
+               pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
+            pvr_volcanic_fill_vs_non_ubo_bindings(
+               pipeline->graphics.vs_non_ubo_bindings, &sdata->common);
+         }
 
          result = pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
       }

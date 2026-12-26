@@ -2130,6 +2130,17 @@ pvr_volcanic_sub_cmd_spec_meta_ok(const struct pvr_volcanic_sub_cmd *sub_cmd)
           sub_cmd->vis_test_base.addr == 0ULL;
 }
 
+static inline void
+pvr_volcanic_sub_cmd_force_geom_wait_frag(struct pvr_volcanic_sub_cmd *sub)
+{
+   sub->geom_wait_frag = true;
+   sub->geom_wait_frag_defer_to_queue = false;
+   if (sub->gs_pre_compute_sub_cmd) {
+      sub->gs_pre_compute_sub_cmd->geom_wait_frag = true;
+      sub->gs_pre_compute_sub_cmd->geom_wait_frag_defer_to_queue = false;
+   }
+}
+
 /* The command buffer state a graphics job updates when its render ends. A
  * deferred CmdEndRendering() applies it early, finish_sub_cmd() again.
  */
@@ -2140,13 +2151,32 @@ static void note_graphics_pass_end(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    if (!graphics_has_draws_or_clears(sub_cmd) &&
        sub_cmd->geom_wait_frag && !sub_cmd->geom_wait_frag_defer_to_queue)
       cmd_buffer->geom_wait_frag_pending = true;
-   if (sub_cmd->check_geom_hazard &&
-       (sub_cmd->indirect_draws.size != 0U ||
-        sub_cmd->gs_pre_compute_sub_cmd)) {
-      sub_cmd->geom_wait_frag = true;
-      sub_cmd->geom_wait_frag_defer_to_queue = false;
-      if (sub_cmd->gs_pre_compute_sub_cmd)
-         sub_cmd->gs_pre_compute_sub_cmd->geom_wait_frag = true;
+   if (sub_cmd->check_geom_hazard && sub_cmd->has_app_indirect_draw)
+      pvr_volcanic_sub_cmd_force_geom_wait_frag(sub_cmd);
+   if (sub_cmd->gs_pre_compute_sub_cmd) {
+      struct pvr_volcanic_sub_cmd *gs_sub = sub_cmd->gs_pre_compute_sub_cmd;
+      if (!(gs_sub->geom_wait_frag && !gs_sub->geom_wait_frag_defer_to_queue)) {
+         if (sub_cmd->geom_wait_frag && !sub_cmd->geom_wait_frag_defer_to_queue) {
+            gs_sub->geom_wait_frag = true;
+            gs_sub->geom_wait_frag_defer_to_queue = false;
+         } else if (sub_cmd->geom_wait_frag &&
+                    sub_cmd->geom_wait_frag_defer_to_queue) {
+            gs_sub->geom_wait_frag = true;
+            gs_sub->geom_wait_frag_defer_to_queue = true;
+            gs_sub->vs_read_unknown = sub_cmd->vs_read_unknown;
+            gs_sub->vs_read_count = sub_cmd->vs_read_count;
+            if (sub_cmd->vs_read_count > 0U) {
+               assert(sub_cmd->vs_read_count <= ARRAY_SIZE(gs_sub->vs_read_addrs));
+               memcpy(gs_sub->vs_read_addrs, sub_cmd->vs_read_addrs,
+                      sub_cmd->vs_read_count * sizeof(gs_sub->vs_read_addrs[0]));
+               memcpy(gs_sub->vs_read_ends, sub_cmd->vs_read_ends,
+                      sub_cmd->vs_read_count * sizeof(gs_sub->vs_read_ends[0]));
+            }
+         } else {
+            gs_sub->geom_wait_frag = false;
+            gs_sub->geom_wait_frag_defer_to_queue = false;
+         }
+      }
    }
    /* The barrier covers all later passes. One that didn't unconditionally
     * wait (including a queue-deferred cross-CB check) leaves the check to
@@ -3341,8 +3371,8 @@ pvr_volcanic_pipeline_pre_rast_has_mem_access(
     */
    return !pipe || pipe->graphics.vs_writes_memory ||
           pipe->graphics.vs_reads_global_mem ||
-          pipe->graphics.has_gs || pipe->graphics.is_tess ||
-          pipe->graphics.has_xfb;
+          pipe->graphics.has_xfb ||
+          pipe->graphics.gs_xfb_streams_written != 0U;
 }
 
 #define PVR_VOLCANIC_VS_NON_UBO_UNKNOWN BITFIELD64_BIT(63)
@@ -3353,13 +3383,6 @@ enum pvr_volcanic_draw_geom_wait {
    PVR_VOLCANIC_DRAW_GEOM_WAIT_DEFER_TO_QUEUE,
    PVR_VOLCANIC_DRAW_GEOM_WAIT_FORCE,
 };
-
-static inline void
-pvr_volcanic_sub_cmd_force_geom_wait_frag(struct pvr_volcanic_sub_cmd *sub)
-{
-   sub->geom_wait_frag = true;
-   sub->geom_wait_frag_defer_to_queue = false;
-}
 
 static void
 pvr_volcanic_clear_pending_frag_writes(struct pvr_volcanic_cmd_buffer *cmd)
@@ -3648,6 +3671,26 @@ pvr_volcanic_draw_geom_wait_kind(
    if (hw_indirect || pvr_volcanic_pipeline_pre_rast_has_mem_access(pipe))
       return PVR_VOLCANIC_DRAW_GEOM_WAIT_FORCE;
    return pvr_volcanic_vs_non_ubo_check_pending_frag(cmd, sub, pipe);
+}
+
+static void
+pvr_volcanic_sub_cmd_check_draw_geom_hazard(
+   const struct pvr_volcanic_cmd_buffer *cmd,
+   struct pvr_volcanic_sub_cmd *sub,
+   const struct pvr_volcanic_pipeline *pipe,
+   bool app_hw_indirect)
+{
+   if (!sub || !sub->check_geom_hazard ||
+       (sub->geom_wait_frag && !sub->geom_wait_frag_defer_to_queue))
+      return;
+   const enum pvr_volcanic_draw_geom_wait wait_kind =
+      pvr_volcanic_draw_geom_wait_kind(cmd, sub, pipe, app_hw_indirect);
+   if (wait_kind == PVR_VOLCANIC_DRAW_GEOM_WAIT_FORCE) {
+      pvr_volcanic_sub_cmd_force_geom_wait_frag(sub);
+   } else if (wait_kind == PVR_VOLCANIC_DRAW_GEOM_WAIT_DEFER_TO_QUEUE) {
+      sub->geom_wait_frag = true;
+      sub->geom_wait_frag_defer_to_queue = true;
+   }
 }
 
 static bool
@@ -4342,7 +4385,7 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
       if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
          for (struct pvr_volcanic_sub_cmd *sub = sub_cmd; sub; sub = sub->next_view) {
             if (sub->gs_pre_compute_sub_cmd)
-               sub->gs_pre_compute_sub_cmd->geom_wait_frag = true;
+               pvr_volcanic_sub_cmd_force_geom_wait_frag(sub->gs_pre_compute_sub_cmd);
          }
          if (sub_cmd->draw_count == 0U)
             pvr_volcanic_sub_cmd_force_geom_wait_frag(sub_cmd);
@@ -12319,6 +12362,7 @@ struct pvr_volcanic_hw_indirect_info {
    uint32_t draw_count;
    uint32_t stride_bytes;
    bool has_count_buffer;
+   bool driver_internal;
 };
 
 struct pvr_volcanic_draw_bisect_flags {
@@ -14316,18 +14360,8 @@ upload_vbo:
       /* Barriers for indirect arguments always wait. Still fail closed if the
        * barrier doesn't name that access.
        */
-      if (sub_cmd->check_geom_hazard &&
-          !(sub_cmd->geom_wait_frag && !sub_cmd->geom_wait_frag_defer_to_queue)) {
-         const enum pvr_volcanic_draw_geom_wait wait_kind =
-            pvr_volcanic_draw_geom_wait_kind(cmd_buffer, sub_cmd, pipe,
-                                             hw_indirect);
-         if (wait_kind == PVR_VOLCANIC_DRAW_GEOM_WAIT_FORCE) {
-            pvr_volcanic_sub_cmd_force_geom_wait_frag(sub_cmd);
-         } else if (wait_kind == PVR_VOLCANIC_DRAW_GEOM_WAIT_DEFER_TO_QUEUE) {
-            sub_cmd->geom_wait_frag = true;
-            sub_cmd->geom_wait_frag_defer_to_queue = true;
-         }
-      }
+      pvr_volcanic_sub_cmd_check_draw_geom_hazard(
+         cmd_buffer, sub_cmd, pipe, hw_indirect && !hw_indirect->driver_internal);
       if (pipe && (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory))
          sub_cmd->has_mem_write = true;
    } else {
@@ -16106,10 +16140,9 @@ pvr_volcanic_ensure_gs_pre_compute_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd,
    }
    gs_sub->type = PVR_SUB_CMD_TYPE_COMPUTE;
    gs_sub->is_gs_pre_compute = true;
-   if (gfx_sub->check_geom_hazard || cmd->geom_hazard_check_pending)
-      pvr_volcanic_sub_cmd_force_geom_wait_frag(gfx_sub);
    gs_sub->geom_wait_frag =
-      gfx_sub->geom_wait_frag || cmd->geom_wait_frag_pending;
+      (gfx_sub->geom_wait_frag && !gfx_sub->geom_wait_frag_defer_to_queue) ||
+      cmd->geom_wait_frag_pending;
    gs_sub->simultaneous_use =
       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0U;
    gs_sub->transfer_ops = UTIL_DYNARRAY_INIT;
@@ -17104,6 +17137,10 @@ pvr_volcanic_record_tess_draw(struct pvr_volcanic_cmd_buffer *cmd,
    if (!gs_sub)
       return;
 
+   pvr_volcanic_sub_cmd_check_draw_geom_hazard(cmd, gfx_sub, pipe, false);
+   if (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory)
+      gfx_sub->has_mem_write = true;
+
    const uint64_t bytes_per_patch =
       (uint64_t)sizeof(struct pvr_volcanic_tess_patch_desc) +
       (uint64_t)MAX2(pipe->graphics.tess_patch_stride_dw, 4U) * 4U +
@@ -17172,6 +17209,7 @@ pvr_volcanic_record_tess_draw(struct pvr_volcanic_cmd_buffer *cmd,
                   params_map->draw_cmd_va +
                   offsetof(struct pvr_volcanic_tess_draw_cmd, hw_draw)),
                .draw_count = 1U,
+               .driver_internal = true,
             };
             pvr_volcanic_emit_dce_draw_common(
                cmd, gfx_sub, !point_mode, NULL, 0U, 0U, 0U, &hw_ind);
@@ -17208,6 +17246,7 @@ pvr_volcanic_record_tess_draw(struct pvr_volcanic_cmd_buffer *cmd,
                   params_map->draw_cmd_va +
                   offsetof(struct pvr_volcanic_tess_draw_cmd, hw_draw)),
                .draw_count = 1U,
+               .driver_internal = true,
             };
             pvr_volcanic_emit_dce_draw_common(
                cmd, gfx_sub, !point_mode, NULL, 0U, 0U, 0U, &hw_ind);
@@ -17746,6 +17785,7 @@ pvr_volcanic_try_record_direct_gs_hw_indirect(struct pvr_volcanic_cmd_buffer *cm
    const struct pvr_volcanic_hw_indirect_info hw_ind = {
       .draw_data_addr = PVR_DEV_ADDR(draw_cmd_va),
       .draw_count = 1U,
+      .driver_internal = true,
    };
    for (struct pvr_volcanic_sub_cmd *sub = gfx_sub; sub; sub = sub->next_view) {
       if (sub->vis_test_base.addr)
@@ -17781,6 +17821,15 @@ static void record_direct_draw(struct pvr_volcanic_cmd_buffer *cmd, bool indexed
       return;
    struct pvr_volcanic_indirect_draw *draw = record_draw_op(cmd, PVR_VOLCANIC_DRAW_DIRECT);
    if (draw) {
+      const struct pvr_volcanic_pipeline *pipe = cmd->draw.gfx_pipeline;
+      for (struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd; sub;
+           sub = sub->next_view) {
+         pvr_volcanic_sub_cmd_check_draw_geom_hazard(cmd, sub, pipe,
+                                                     cmd->xfb.active);
+         if (pipe &&
+             (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory))
+            sub->has_mem_write = true;
+      }
       PVR_DIAG_IND_RSN_ADD(cmd->xfb.active ? PVR_DIAG_IND_XFB : PVR_DIAG_IND_GS);
       draw->indexed = indexed;
       draw->count = count;
@@ -17960,6 +18009,7 @@ pvr_volcanic_try_hw_non_indexed_indirect(struct pvr_volcanic_cmd_buffer *cmd,
       .has_count_buffer = has_count_buffer,
    };
    for (struct pvr_volcanic_sub_cmd *sub = first_sub; sub; sub = sub->next_view) {
+      sub->has_app_indirect_draw = true;
       pvr_volcanic_emit_dce_draw_common(cmd, sub, false, NULL, 0U, 0U, 0U, &hw_ind);
       if (cmd->status != VK_SUCCESS)
          break;
@@ -18149,6 +18199,7 @@ pvr_volcanic_try_hw_indexed_indirect(struct pvr_volcanic_cmd_buffer *cmd,
       .has_count_buffer = has_count_buffer,
    };
    for (struct pvr_volcanic_sub_cmd *sub = first_sub; sub; sub = sub->next_view) {
+      sub->has_app_indirect_draw = true;
       pvr_volcanic_emit_dce_draw_common(cmd, sub, true, NULL, 0U, 0U, 0U, &hw_ind);
       if (cmd->status != VK_SUCCESS)
          break;
@@ -18193,6 +18244,7 @@ static void pvr_volcanic_record_indirect(VkCommandBuffer commandBuffer,
       struct pvr_volcanic_indirect_draw *draw = record_view_op(cmd, sub, op);
       if (!draw)
          return;
+      sub->has_app_indirect_draw = true;
       draw->buffer = pvr_buffer_from_handle(buffer);
       draw->offset = offset;
       draw->count_buffer = pvr_buffer_from_handle(countBuffer);
@@ -18301,6 +18353,7 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
       struct pvr_volcanic_indirect_draw *draw = record_view_op(cmd, sub, op);
       if (!draw)
          return;
+      sub->has_app_indirect_draw = true;
       draw->buffer = pvr_buffer_from_handle(counterBuffer);
       draw->offset = counterBufferOffset;
       draw->counter_offset = counterOffset;
@@ -19691,6 +19744,7 @@ VkResult pvr_volcanic_expand_indirect_draws(
    const struct list_head link = sub->link;
    const struct pvr_csb stream = sub->control_stream;
    *sub = *source;
+   sub->check_geom_hazard = false;
    sub->next_view = NULL;
    sub->link = link;
    sub->control_stream = stream;
