@@ -1371,6 +1371,7 @@ struct pvr_volcanic_sub_cmd {
    bool barrier_pending;
    bool has_compute_dispatch;
    bool has_transfer_dispatch;
+   bool has_internal_transfer_dispatch;
    bool uses_texels;
    bool copied_to_shader_image;
    /* Debug modes of the GPU 3D copy: wait for the queue on the CPU. */
