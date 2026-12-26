@@ -2263,6 +2263,22 @@ pvr_volcanic_vs_reads_hit_frag_writes(
                                            pending->ends);
 }
 
+static bool
+pvr_volcanic_effective_geom_wait_frag(
+   const struct pvr_queue *queue,
+   const struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   if (!sub_cmd->geom_wait_frag)
+      return false;
+   if (!sub_cmd->geom_wait_frag_defer_to_queue)
+      return true;
+   const struct pvr_volcanic_render_ctx *render_ctx =
+      queue ? (const struct pvr_volcanic_render_ctx *)queue->gfx_ctx : NULL;
+   return render_ctx ? pvr_volcanic_vs_reads_hit_frag_writes(
+                          sub_cmd, &render_ctx->pending_frag_writes)
+                     : true;
+}
+
 static void
 pvr_volcanic_record_queue_frag_writes(
    struct pvr_volcanic_render_ctx *render_ctx,
@@ -2878,7 +2894,9 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
                     : (is_app ? (wait_sync ? PVR_KICK_DEP(COMP) : 0U)
                               : (PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(COMP))),
          .flags =
-            (sub_cmd->geom_wait_frag ? PVR_KICK_FLAG_GEOM_WAIT_FRAG : 0U) |
+            (pvr_volcanic_effective_geom_wait_frag(queue_opt, sub_cmd)
+                ? PVR_KICK_FLAG_GEOM_WAIT_FRAG
+                : 0U) |
             (sub_cmd->uses_barrier ? PVR_KICK_FLAG_BARRIER : 0U) |
             (sub_cmd->has_mem_write ? PVR_KICK_FLAG_MEM_WRITE : 0U) |
             (sub_cmd->writes_external_bo ? PVR_KICK_FLAG_EXTERNAL : 0U),
@@ -3007,6 +3025,8 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
     * (prior_frag, cdm) into volcanic_wait_sync so later fragment jobs,
     * transfers, and external waits keep both dependencies.
     */
+   const bool effective_geom_wait_frag =
+      pvr_volcanic_effective_geom_wait_frag(queue, sub_cmd);
    const bool lanes_open = queue->volcanic_gfx_sync != NULL;
    const bool prev_frag_only =
       queue->volcanic_wait_sync_is_frag_only && !lanes_open;
@@ -3015,7 +3035,7 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
       queue->volcanic_geom_overlap_allowed;
    bool overlap_frag =
       sub_cmd->is_gs_pre_compute &&
-      !sub_cmd->geom_wait_frag &&
+      !effective_geom_wait_frag &&
       !sub_cmd->writes_external_bo &&
       !sub_cmd->writes_imported_bo &&
       (queue->volcanic_geom_wait_sync != NULL || geom_wait_satisfied) &&
@@ -4743,7 +4763,7 @@ pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(
       if (next->type != PVR_SUB_CMD_TYPE_COMPUTE)
          return false;
       if (next->is_gs_pre_compute) {
-         return !next->geom_wait_frag &&
+         return (!next->geom_wait_frag || next->geom_wait_frag_defer_to_queue) &&
                 !next->writes_external_bo &&
                 !next->writes_imported_bo &&
                 !pvr_csb_is_empty(&next->control_stream);
@@ -5083,12 +5103,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    const bool geom_overlap_ok =
       queue->volcanic_wait_sync_is_frag_only ||
       queue->volcanic_geom_overlap_allowed;
-   bool effective_geom_wait_frag = sub_cmd->geom_wait_frag;
-   if (effective_geom_wait_frag && sub_cmd->geom_wait_frag_defer_to_queue) {
-      effective_geom_wait_frag =
-         pvr_volcanic_vs_reads_hit_frag_writes(sub_cmd,
-                                               &render_ctx->pending_frag_writes);
-   }
+   const bool effective_geom_wait_frag =
+      pvr_volcanic_effective_geom_wait_frag(queue, sub_cmd);
    const bool wait_frag_in_geom = effective_geom_wait_frag ||
                                   sub_cmd->writes_external_bo ||
                                   !geom_overlap_ok;
@@ -6718,8 +6734,9 @@ pvr_volcanic_sub_cmd_only_needs_tess_cdm_wait(
       return false;
 
    if (!source->gs_pre_compute_sub_cmd ||
-       source->geom_wait_frag ||
-       source->gs_pre_compute_sub_cmd->geom_wait_frag ||
+       pvr_volcanic_effective_geom_wait_frag(queue, source) ||
+       pvr_volcanic_effective_geom_wait_frag(queue,
+                                             source->gs_pre_compute_sub_cmd) ||
        source->has_xfb_writes ||
        source->link.prev != &source->gs_pre_compute_sub_cmd->link ||
        source->gs_pre_compute_sub_cmd->writes_external_bo ||

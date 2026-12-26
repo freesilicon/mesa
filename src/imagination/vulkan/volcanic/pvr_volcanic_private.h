@@ -1462,6 +1462,7 @@ struct pvr_volcanic_sub_cmd {
    bool check_geom_hazard;
    bool is_gs_pre_compute;
    bool has_indirect_dispatch;
+   bool has_app_indirect_draw;
    bool frag_writes_recorded;
    bool frag_writes_unknown;
    uint8_t frag_writes_count;
