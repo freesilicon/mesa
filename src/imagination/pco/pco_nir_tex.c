@@ -1212,6 +1212,49 @@ static nir_def *volcanic_pack_formatless(nir_builder *b,
    return nir_vec(b, dwords, DIV_ROUND_UP(size, 4U));
 }
 
+/* The same for the integer formats with PVR_PCK_INFO_INT_BITS_*. */
+static nir_def *volcanic_pack_formatless_int(nir_builder *b,
+                                             nir_def *write_data,
+                                             nir_def *pck_info,
+                                             unsigned size,
+                                             bool is_signed)
+{
+   static const struct {
+      uint8_t size;
+      uint8_t bits;
+      enum pipe_format format;
+      enum pipe_format signed_format;
+   } packs[] = {
+      { 2U, 8U, PIPE_FORMAT_R8G8_UINT, PIPE_FORMAT_R8G8_SINT },
+      { 4U, 8U, PIPE_FORMAT_R8G8B8A8_UINT, PIPE_FORMAT_R8G8B8A8_SINT },
+      { 4U, 16U, PIPE_FORMAT_R16G16_UINT, PIPE_FORMAT_R16G16_SINT },
+      { 4U, 10U, PIPE_FORMAT_R10G10B10A2_UINT, PIPE_FORMAT_NONE },
+      { 8U, 16U, PIPE_FORMAT_R16G16B16A16_UINT, PIPE_FORMAT_R16G16B16A16_SINT },
+   };
+   nir_def *int_bits = nir_ubitfield_extract_imm(b,
+                                                 pck_info,
+                                                 PVR_PCK_INFO_INT_BITS_OFFSET,
+                                                 PVR_PCK_INFO_INT_BITS_LENGTH);
+   nir_def *result = NULL;
+
+   for (unsigned p = 0; p < ARRAY_SIZE(packs); p++) {
+      const enum pipe_format format =
+         is_signed ? packs[p].signed_format : packs[p].format;
+      if (packs[p].size != size || format == PIPE_FORMAT_NONE)
+         continue;
+
+      nir_def *packed = volcanic_pack_int_image_data(b, format, write_data);
+      packed = nir_trim_vector(b, packed, DIV_ROUND_UP(size, 4U));
+      result = !result ? packed
+                       : nir_bcsel(b,
+                                   nir_ieq_imm(b, int_bits, packs[p].bits),
+                                   packed,
+                                   result);
+   }
+
+   return result ? result : nir_trim_vector(b, write_data, DIV_ROUND_UP(size, 4U));
+}
+
 struct volcanic_formatless_store {
    pco_smp_params params;
    nir_def *pck_info;
@@ -1224,12 +1267,24 @@ static void volcanic_store_texel(nir_builder *b,
                                  bool common)
 {
    pco_smp_params params = store->params;
+   const nir_alu_type base_type = nir_alu_type_get_base_type(params.dest_type);
 
-   /* Integers aren't converted. */
-   params.write_data =
-      nir_alu_type_get_base_type(params.dest_type) == nir_type_float
-         ? volcanic_pack_formatless(b, params.write_data, store->pck_info, size, common)
-         : nir_trim_vector(b, params.write_data, DIV_ROUND_UP(size, 4U));
+   if (base_type == nir_type_float) {
+      params.write_data = volcanic_pack_formatless(b,
+                                                   params.write_data,
+                                                   store->pck_info,
+                                                   size,
+                                                   common);
+   } else if (!common) {
+      params.write_data = volcanic_pack_formatless_int(b,
+                                                       params.write_data,
+                                                       store->pck_info,
+                                                       size,
+                                                       base_type == nir_type_int);
+   } else {
+      params.write_data =
+         nir_trim_vector(b, params.write_data, DIV_ROUND_UP(size, 4U));
+   }
    params.write_bytes = size;
    nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
    nir_intrinsic_set_access(smp, store->access);

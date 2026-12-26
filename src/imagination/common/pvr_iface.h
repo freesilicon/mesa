@@ -150,6 +150,9 @@ enum pvr_idfwdf_sr_data {
 #define PVR_PCK_INFO_UNORM_OFFSET 8U
 #define PVR_PCK_INFO_BYTES_OFFSET 9U
 #define PVR_PCK_INFO_BYTES_LENGTH 5U
+/* Channel size of integer formats that have several channels in a dword. */
+#define PVR_PCK_INFO_INT_BITS_OFFSET 17U
+#define PVR_PCK_INFO_INT_BITS_LENGTH 5U
 /* Set by size for the formats that formatless stores find first on Volcanic:
  * unorm8, float16, float11/10 and unconverted ones. 4 bytes: LARGE, 8 bytes:
  * LARGE | DOUBLE, 1 byte: BYTE, 2 bytes: DOUBLE.

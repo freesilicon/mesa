@@ -664,7 +664,14 @@ uint32_t pco_setup_pck_info(enum pipe_format format)
       const uint32_t bytes = util_format_get_blocksize(format);
       pck_info |= (bytes & ((1U << PVR_PCK_INFO_BYTES_LENGTH) - 1U))
                   << PVR_PCK_INFO_BYTES_OFFSET;
-      pck_info |= pck_info_store_bits(pck_format, bytes);
+
+      const struct util_format_description *desc = util_format_description(format);
+      if (util_format_is_pure_integer(format) && desc->nr_channels > 1U &&
+          desc->channel[0].size < 32U) {
+         pck_info |= desc->channel[0].size << PVR_PCK_INFO_INT_BITS_OFFSET;
+      } else {
+         pck_info |= pck_info_store_bits(pck_format, bytes);
+      }
    }
 
    return pck_info;
