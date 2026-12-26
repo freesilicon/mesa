@@ -77,11 +77,12 @@ pvr_volcanic_fbcdc_storage_has_moved(const struct pvr_image *image)
           __atomic_load_n(&image->fbcdc.home_until, __ATOMIC_ACQUIRE) ==
              UINT32_MAX;
 }
-void pvr_volcanic_fbcdc_storage_begin_rendering(
+struct pvr_image *pvr_volcanic_fbcdc_storage_begin_rendering(
    struct pvr_volcanic_cmd_buffer *cmd,
    const VkRenderingInfo *info);
-void pvr_volcanic_fbcdc_storage_begin_render_pass(
-   struct pvr_volcanic_cmd_buffer *cmd);
+struct pvr_image *pvr_volcanic_fbcdc_storage_begin_render_pass(
+   struct pvr_volcanic_cmd_buffer *cmd,
+   VkSubpassContents contents);
 
 /* Make all compressed images up to date. */
 void pvr_volcanic_fbcdc_storage_flush(struct pvr_volcanic_cmd_buffer *cmd);
