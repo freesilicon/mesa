@@ -653,12 +653,39 @@ struct pvr_volcanic_render_pass_attachment {
    bool is_depth_stencil;
 };
 
+#define PVR_VOLCANIC_DEFER_ATT_STAGES \
+   (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+
+#define PVR_VOLCANIC_DEFER_ATT_ACCESS \
+   (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | \
+    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+
+static inline bool
+pvr_volcanic_deferred_render_scope_ok(VkPipelineStageFlags2 src_stages,
+                                      VkAccessFlags2 src_access,
+                                      VkPipelineStageFlags2 dst_stages,
+                                      VkAccessFlags2 dst_access)
+{
+   return !(src_stages & ~(PVR_VOLCANIC_DEFER_ATT_STAGES |
+                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)) &&
+          !(dst_stages & ~(PVR_VOLCANIC_DEFER_ATT_STAGES |
+                           VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)) &&
+          !(src_access & ~PVR_VOLCANIC_DEFER_ATT_ACCESS) &&
+          !(dst_access & ~PVR_VOLCANIC_DEFER_ATT_ACCESS);
+}
+
 struct pvr_volcanic_subpass {
    uint32_t view_mask;
    uint32_t color_attachment_count;
    uint32_t color_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   VkImageLayout color_layouts[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t resolve_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t depth_stencil_attachment;
+   VkImageLayout ds_layout;
    uint32_t ds_resolve_attachment;
    VkImageAspectFlags ds_resolve_aspects;
    VkResolveModeFlagBits depth_mode, stencil_mode;
@@ -677,6 +704,9 @@ struct pvr_volcanic_render_pass {
    bool has_dependencies;
    bool has_clear_load_op;
    bool has_load_load_op;
+   bool has_unabsorbable_ext_before;
+   bool has_unabsorbable_ext_after;
+   bool can_defer_end;
    bool geom_wait_frag;
    bool external_geom_wait_frag;
    /* Like external_geom_wait_frag, but only for draws that may access memory
@@ -1915,6 +1945,8 @@ struct pvr_volcanic_dyn_render_att {
 
 struct pvr_volcanic_dyn_render_desc {
    VkRect2D render_area;
+   uint32_t fb_width;
+   uint32_t fb_height;
    uint32_t layer_count;
    uint32_t color_count;
    struct pvr_volcanic_dyn_render_att color[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
@@ -1922,15 +1954,17 @@ struct pvr_volcanic_dyn_render_desc {
    struct pvr_volcanic_dyn_render_att stencil;
 };
 
-/* CmdEndRendering() can leave the job of a dynamic render open, so that a
- * compatible CmdBeginRendering() continues it instead of storing and loading
- * the attachments again. See pvr_volcanic_flush_deferred_render().
+/* CmdEndRendering() and CmdEndRenderPass2() can leave the job of a render
+ * open, so that a compatible following Begin continues it instead of storing
+ * and loading the attachments again. See pvr_volcanic_flush_deferred_render().
  */
 struct pvr_volcanic_dyn_render_defer {
-   /* The open render can be continued by a matching CmdBeginRendering(). */
+   /* The open render can be continued by a matching Begin. */
    bool eligible;
-   /* CmdEndRendering() left its job open. */
+   /* End left its job open. */
    bool pending;
+   /* True for legacy VkRenderPass deferral, false for dynamic rendering. */
+   bool is_legacy_rp;
    struct pvr_volcanic_dyn_render_desc desc;
    /* The render state that closing the job needs. */
    const struct pvr_volcanic_sub_cmd *sub;

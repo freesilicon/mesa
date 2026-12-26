@@ -745,6 +745,10 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
                sp_desc->pColorAttachments
                   ? sp_desc->pColorAttachments[c].attachment
                   : VK_ATTACHMENT_UNUSED;
+            sp->color_layouts[c] =
+               sp_desc->pColorAttachments
+                  ? sp_desc->pColorAttachments[c].layout
+                  : VK_IMAGE_LAYOUT_UNDEFINED;
             if (sp->color_attachments[c] != VK_ATTACHMENT_UNUSED)
                pass->attachments[sp->color_attachments[c]].last_subpass = s;
             sp->resolve_attachments[c] = sp_desc->pResolveAttachments
@@ -755,6 +759,10 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
             sp_desc->pDepthStencilAttachment
                ? sp_desc->pDepthStencilAttachment->attachment
                : VK_ATTACHMENT_UNUSED;
+         sp->ds_layout =
+            sp_desc->pDepthStencilAttachment
+               ? sp_desc->pDepthStencilAttachment->layout
+               : VK_IMAGE_LAYOUT_UNDEFINED;
          if (sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED)
             pass->attachments[sp->depth_stencil_attachment].last_subpass = s;
 
@@ -864,13 +872,19 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          mb ? mb->srcAccessMask : (VkAccessFlags2)dep->srcAccessMask;
       const VkAccessFlags2 dst_acc =
          mb ? mb->dstAccessMask : (VkAccessFlags2)dep->dstAccessMask;
+      const bool dep_absorbable =
+         !(dep->dependencyFlags &
+           ~(VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_VIEW_LOCAL_BIT)) &&
+         pvr_volcanic_deferred_render_scope_ok(src, src_acc, dst, dst_acc);
       if (dep->srcSubpass == VK_SUBPASS_EXTERNAL) {
+         pass->has_unabsorbable_ext_before |= !dep_absorbable;
          pass->lanes_before |= pvr_volcanic_dependency_lanes(src, dst);
          pass->da_before_src_stage |= src;
          pass->da_before_dst_stage |= dst;
          pass->da_before_src_access |= src_acc;
          pass->da_before_dst_access |= dst_acc;
       } else if (dep->dstSubpass == VK_SUBPASS_EXTERNAL) {
+         pass->has_unabsorbable_ext_after |= !dep_absorbable;
          pass->lanes_after |= pvr_volcanic_dependency_lanes(src, dst);
          pass->da_after_src_stage |= src;
          pass->da_after_dst_stage |= dst;
@@ -897,6 +911,41 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          if (!attachment_only)
             pass->geom_wait_frag = true;
       }
+   }
+
+   if (pass->subpass_count == 1U &&
+       pass->max_samples <= VK_SAMPLE_COUNT_1_BIT &&
+       !pass->has_unabsorbable_ext_after &&
+       !pass->lanes_after &&
+       !pass->external_geom_wait_frag &&
+       !pass->external_geom_hazard_check &&
+       !pass->geom_chain_dep &&
+       pCreateInfo->pSubpasses) {
+      const struct pvr_volcanic_subpass *sp = &pass->subpasses[0];
+      bool ok = sp->view_mask == 0U &&
+                sp->input_attachment_count == 0U &&
+                sp->ds_resolve_aspects == 0U &&
+                pCreateInfo->pSubpasses[0].colorAttachmentCount <=
+                   PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS;
+      for (uint32_t c = 0U; c < sp->color_attachment_count && ok; c++) {
+         if (sp->resolve_attachments[c] != VK_ATTACHMENT_UNUSED) {
+            ok = false;
+            break;
+         }
+         const uint32_t idx = sp->color_attachments[c];
+         if (idx == VK_ATTACHMENT_UNUSED)
+            continue;
+         if (idx >= pass->attachment_count ||
+             pass->attachments[idx].final_layout != sp->color_layouts[c])
+            ok = false;
+      }
+      if (ok && sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
+         const uint32_t ds_idx = sp->depth_stencil_attachment;
+         if (ds_idx >= pass->attachment_count ||
+             pass->attachments[ds_idx].final_layout != sp->ds_layout)
+            ok = false;
+      }
+      pass->can_defer_end = ok;
    }
 
    *pRenderPass = pvr_volcanic_render_pass_to_handle(pass);
