@@ -14516,9 +14516,11 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
       .stride_pixels = (uint16_t)stride_pixels,
    };
 
+   assert(!ds_img->fbcdc.bound || ds_layout.offset < ds_img->fbcdc.data_bytes);
    const pvr_dev_addr_t ds_addr =
-      ds_img->fbcdc.bound ? ds_img->fbcdc.encoded_addr
-                          : PVR_DEV_ADDR_OFFSET(ds_img->dev_addr, ds_layout.offset);
+      ds_img->fbcdc.bound
+         ? PVR_DEV_ADDR_OFFSET(ds_img->fbcdc.encoded_addr, ds_layout.offset)
+         : PVR_DEV_ADDR_OFFSET(ds_img->dev_addr, ds_layout.offset);
    sub_cmd->zls_packed_ds = packed_ds;
    sub_cmd->zls_ds_addr = ds_addr;
    sub_cmd->zls_array_pitch = (uint32_t)ds_layout.arrayPitch;

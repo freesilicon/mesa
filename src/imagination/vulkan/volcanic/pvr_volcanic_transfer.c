@@ -634,7 +634,7 @@ static VkResult fbcdc_run_staging_xfer(struct pvr_device *device,
          .aspectMask = primary_aspect,
          .mipLevel = 0U,
          .baseArrayLayer = 0U,
-         .layerCount = 1U,
+         .layerCount = image->vk.array_layers,
       },
       .imageOffset = { 0, 0, 0 },
       .imageExtent = { w, h, 1U },
@@ -748,11 +748,14 @@ static VkResult transfer_map_fbcdc(struct pvr_device *device,
    /* Never map raw FBCDC headers + compressed payload directly as texels.
     * Stage through a clean uncompressed linear BO using GPU FBCDC i2b/b2i.
     */
+   const bool has_stencil = image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                            image->fbcdc.split_ds;
    if (!pvr_volcanic_gpu_transfer_enabled(device) || !queue ||
        (write && !queue->gfx_ctx) ||
        image->vk.image_type != VK_IMAGE_TYPE_2D ||
        image->vk.mip_levels != 1U ||
-       image->vk.array_layers != 1U ||
+       image->vk.array_layers == 0U ||
+       (image->vk.array_layers != 1U && has_stencil) ||
        image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        image->plane_count != 1U)
       return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
@@ -772,14 +775,15 @@ static VkResult transfer_map_fbcdc(struct pvr_device *device,
       return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
 
    const uint64_t row_pitch = align64((uint64_t)w * bpp, 16U);
+   uint64_t layer_size = 0U;
    uint64_t staging_size = 0U;
    if (row_pitch > UINT32_MAX ||
-       __builtin_mul_overflow(row_pitch, (uint64_t)h, &staging_size) ||
+       __builtin_mul_overflow(row_pitch, (uint64_t)h, &layer_size) ||
+       __builtin_mul_overflow(layer_size, (uint64_t)image->vk.array_layers,
+                              &staging_size) ||
        staging_size == 0U || staging_size > SIZE_MAX)
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-   const bool has_stencil = image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ||
-                            image->fbcdc.split_ds;
    uint64_t stencil_pitch = 0U;
    uint64_t stencil_size = 0U;
    if (has_stencil) {
@@ -1067,7 +1071,10 @@ static bool image_surface_plane(const struct transfer_map *map,
    s->extent.height = block_count(s->extent.height, s->bh);
 
    if (map->fbcdc_staged) {
-      if (sub->mipLevel != 0U || sub->baseArrayLayer != 0U || s->layers != 1U ||
+      if (sub->mipLevel != 0U ||
+          sub->baseArrayLayer >= image->vk.array_layers ||
+          s->layers == 0U ||
+          s->layers > image->vk.array_layers - sub->baseArrayLayer ||
           s->extent.depth != 1U || s->bw != 1U || s->bh != 1U ||
           s->bytes != map->fbcdc_bpp)
          return false;
@@ -1077,9 +1084,11 @@ static bool image_surface_plane(const struct transfer_map *map,
       s->sample_pitch = s->depth_pitch;
       s->twiddled = false;
       s->twiddled_3d = false;
-      if (!range_fits(0U, s->depth_pitch, map->size))
+      const uint64_t base_off = (uint64_t)sub->baseArrayLayer * s->layer_pitch;
+      const uint64_t span = (uint64_t)s->layers * s->layer_pitch;
+      if (!range_fits(base_off, span, map->size))
          return false;
-      s->base = map->data;
+      s->base = map->data + base_off;
       return true;
    }
 
@@ -6573,7 +6582,9 @@ static bool pvr_volcanic_fbcdc_validate_buf_copy(
    const VkBufferImageCopy2 *r,
    uint32_t *mode_out,
    uint32_t *bpp_out,
-   uint64_t *buf_row_pitch_out)
+   uint64_t *buf_row_pitch_out,
+   uint32_t *layers_out,
+   uint64_t *buf_layer_pitch_out)
 {
    if (!buf || !img || !buf->vma || !buf->vma->bo || !img->vma || !img->vma->bo ||
        buf->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
@@ -6605,7 +6616,7 @@ static bool pvr_volcanic_fbcdc_validate_buf_copy(
    const uint32_t oy = (uint32_t)r->imageOffset.y;
    const uint32_t w = r->imageExtent.width;
    const uint32_t h = r->imageExtent.height;
-   if (layers != 1U || w == 0U || h == 0U ||
+   if (layers == 0U || w == 0U || h == 0U ||
        ox > mip_ext.width || w > mip_ext.width - ox ||
        oy > mip_ext.height || h > mip_ext.height - oy)
       return false;
@@ -6619,9 +6630,19 @@ static bool pvr_volcanic_fbcdc_validate_buf_copy(
    if (row_pitch > UINT32_MAX)
       return false;
 
+   uint64_t layer_pitch = 0U;
+   uint64_t prev_layers_span = 0U;
+   uint64_t span = 0U;
+   if (__builtin_mul_overflow(row_pitch, (uint64_t)bh_len, &layer_pitch) ||
+       __builtin_mul_overflow((uint64_t)(layers - 1U), layer_pitch,
+                              &prev_layers_span) ||
+       __builtin_add_overflow(prev_layers_span,
+                              (uint64_t)(h - 1U) * row_pitch + (uint64_t)w * bpp,
+                              &span))
+      return false;
+
    const uint64_t buf_size =
       MIN2(buf->vma->bo->size - buf->vma->bo_offset, buf->vk.size);
-   const uint64_t span = (uint64_t)(h - 1U) * row_pitch + (uint64_t)w * bpp;
    if (r->bufferOffset > buf_size || span > buf_size - r->bufferOffset)
       return false;
 
@@ -6635,6 +6656,8 @@ static bool pvr_volcanic_fbcdc_validate_buf_copy(
    *mode_out = mode;
    *bpp_out = bpp;
    *buf_row_pitch_out = row_pitch;
+   *layers_out = layers;
+   *buf_layer_pitch_out = layer_pitch;
    return true;
 }
 
@@ -6645,12 +6668,14 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
    const VkBufferImageCopy2 *r)
 {
    struct pvr_device *device = cmd_buffer->device;
-   uint32_t mode = 0U, bpp = 0U;
-   uint64_t buf_row_pitch = 0U;
-   if (!pvr_volcanic_fbcdc_validate_buf_copy(buf, img, r, &mode, &bpp, &buf_row_pitch))
+   uint32_t mode = 0U, bpp = 0U, layers = 0U;
+   uint64_t buf_row_pitch = 0U, buf_layer_pitch = 0U;
+   if (!pvr_volcanic_fbcdc_validate_buf_copy(buf, img, r, &mode, &bpp,
+                                             &buf_row_pitch, &layers,
+                                             &buf_layer_pitch))
       return false;
 
-   const uint64_t dst_va = buf->dev_addr.addr + r->bufferOffset;
+   const uint64_t base_dst_va = buf->dev_addr.addr + r->bufferOffset;
    const bool stencil = mode == 15U;
    const bool is_int = mode >= PVR_VOLCANIC_FBCDC_INT_MODE_BASE;
    const bool extra = mode >= 7U && !stencil && !is_int;
@@ -6660,7 +6685,9 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
     */
    const bool bgra = mode == 1U;
    const bool wide =
-      (mode == 0U || mode == 1U) && ((dst_va | buf_row_pitch) & 15U) == 0U &&
+      (mode == 0U || mode == 1U) &&
+      ((base_dst_va | buf_row_pitch |
+        (layers > 1U ? buf_layer_pitch : 0ULL)) & 15U) == 0U &&
       r->imageExtent.width % 32U == 0U && r->imageExtent.height % 8U == 0U &&
       buf_row_pitch * r->imageExtent.height <= UINT32_MAX &&
       pvr_volcanic_ensure_fbcdc_i2b(device, true, false, bgra, false,
@@ -6671,74 +6698,82 @@ bool pvr_volcanic_try_gpu_fbcdc_i2b(
       return false;
 
    VkDevice dev_h = pvr_device_to_handle(device);
-   const VkImageViewCreateInfo ivci = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .image = pvr_image_to_handle(img),
-      .viewType = VK_IMAGE_VIEW_TYPE_2D,
-      .format = view_fmt,
-      .subresourceRange = {
-         .aspectMask = r->imageSubresource.aspectMask,
-         .baseMipLevel = r->imageSubresource.mipLevel,
-         .levelCount = 1U,
-         .baseArrayLayer = r->imageSubresource.baseArrayLayer,
-         .layerCount = 1U,
-      },
-   };
-   VkImageView src_iv = VK_NULL_HANDLE;
-   if (PVR_PER_ARCH(CreateImageView)(dev_h, &ivci, NULL, &src_iv) != VK_SUCCESS)
-      return false;
-
    VK_FROM_HANDLE(pvr_descriptor_set_layout, dsl, device->volcanic.fbcdc_i2b_dsl);
-   uint8_t tmp_storage[256] = { 0 };
-   struct pvr_descriptor_set tmp_set = {
-      .layout = dsl,
-      .mapping = tmp_storage,
-      .update_gen = ++cmd_buffer->desc_tmpl_gen_next,
-   };
-   const VkDescriptorImageInfo img_info = {
-      .sampler = device->volcanic.fbcdc_i2b_sampler,
-      .imageView = src_iv,
-      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-   };
-   const VkWriteDescriptorSet wds = {
-      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-      .dstBinding = 0U,
-      .descriptorCount = 1U,
-      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-      .pImageInfo = &img_info,
-   };
-   pvr_volcanic_write_descriptor_set(device, &tmp_set, &wds);
-
-   const struct fbcdc_i2b_constants pc = {
-      .dst_va = { (uint32_t)dst_va, (uint32_t)(dst_va >> 32) },
-      .dst_row_pitch = (uint32_t)buf_row_pitch,
-      .width = r->imageExtent.width,
-      .height = r->imageExtent.height,
-      .src_x0 = (uint32_t)r->imageOffset.x,
-      .src_y0 = (uint32_t)r->imageOffset.y,
-      .mode = mode,
-      .flags = ((dst_va & 3ULL) == 0ULL && (buf_row_pitch & 3ULL) == 0ULL) ? 1U : 0U,
-   };
-
-   const struct pvr_descriptor_set *saved_set0 = cmd_buffer->compute_desc_sets[0];
-   cmd_buffer->compute_desc_sets[0] = &tmp_set;
-   pvr_volcanic_dispatch_internal_compute(
-      cmd_buffer,
+   VkPipeline pipe =
       is_int ? device->volcanic.fbcdc_int_i2b_pipes
                   [mode - PVR_VOLCANIC_FBCDC_INT_MODE_BASE]
       : stencil ? device->volcanic.fbcdc_stencil_i2b_pipe
               : (extra ? device->volcanic.fbcdc_extra_i2b_pipe
                        : (wide ? (bgra ? device->volcanic.fbcdc_bgra8_i2b_pipe
                                        : device->volcanic.fbcdc_rgba8_i2b_pipe)
-                               : device->volcanic.fbcdc_i2b_pipe)),
-      device->volcanic.fbcdc_i2b_pl,
-      &pc,
-      sizeof(pc),
-      wide ? pc.width / 32U : DIV_ROUND_UP(pc.width, 8U),
-      DIV_ROUND_UP(pc.height, 8U),
-      1U);
+                               : device->volcanic.fbcdc_i2b_pipe));
+   const struct pvr_descriptor_set *saved_set0 = cmd_buffer->compute_desc_sets[0];
+
+   for (uint32_t l = 0U; l < layers; l++) {
+      const VkImageViewCreateInfo ivci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = pvr_image_to_handle(img),
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = view_fmt,
+         .subresourceRange = {
+            .aspectMask = r->imageSubresource.aspectMask,
+            .baseMipLevel = r->imageSubresource.mipLevel,
+            .levelCount = 1U,
+            .baseArrayLayer = r->imageSubresource.baseArrayLayer + l,
+            .layerCount = 1U,
+         },
+      };
+      VkImageView src_iv = VK_NULL_HANDLE;
+      if (PVR_PER_ARCH(CreateImageView)(dev_h, &ivci, NULL, &src_iv) != VK_SUCCESS) {
+         cmd_buffer->compute_desc_sets[0] = saved_set0;
+         return false;
+      }
+
+      uint8_t tmp_storage[256] = { 0 };
+      struct pvr_descriptor_set tmp_set = {
+         .layout = dsl,
+         .mapping = tmp_storage,
+         .update_gen = ++cmd_buffer->desc_tmpl_gen_next,
+      };
+      const VkDescriptorImageInfo img_info = {
+         .sampler = device->volcanic.fbcdc_i2b_sampler,
+         .imageView = src_iv,
+         .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      };
+      const VkWriteDescriptorSet wds = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0U,
+         .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &img_info,
+      };
+      pvr_volcanic_write_descriptor_set(device, &tmp_set, &wds);
+
+      const uint64_t dst_va = base_dst_va + (uint64_t)l * buf_layer_pitch;
+      const struct fbcdc_i2b_constants pc = {
+         .dst_va = { (uint32_t)dst_va, (uint32_t)(dst_va >> 32) },
+         .dst_row_pitch = (uint32_t)buf_row_pitch,
+         .width = r->imageExtent.width,
+         .height = r->imageExtent.height,
+         .src_x0 = (uint32_t)r->imageOffset.x,
+         .src_y0 = (uint32_t)r->imageOffset.y,
+         .mode = mode,
+         .flags = ((dst_va & 3ULL) == 0ULL && (buf_row_pitch & 3ULL) == 0ULL) ? 1U : 0U,
+      };
+
+      cmd_buffer->compute_desc_sets[0] = &tmp_set;
+      pvr_volcanic_dispatch_internal_compute(
+         cmd_buffer,
+         pipe,
+         device->volcanic.fbcdc_i2b_pl,
+         &pc,
+         sizeof(pc),
+         wide ? pc.width / 32U : DIV_ROUND_UP(pc.width, 8U),
+         DIV_ROUND_UP(pc.height, 8U),
+         1U);
+      PVR_PER_ARCH(DestroyImageView)(dev_h, src_iv, NULL);
+   }
    cmd_buffer->compute_desc_sets[0] = saved_set0;
-   PVR_PER_ARCH(DestroyImageView)(dev_h, src_iv, NULL);
    return true;
 }
 
@@ -6749,9 +6784,11 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
    const VkBufferImageCopy2 *r)
 {
    struct pvr_device *device = cmd_buffer->device;
-   uint32_t mode = 0U, bpp = 0U;
-   uint64_t buf_row_pitch = 0U;
-   if (!pvr_volcanic_fbcdc_validate_buf_copy(buf, img, r, &mode, &bpp, &buf_row_pitch))
+   uint32_t mode = 0U, bpp = 0U, layers = 0U;
+   uint64_t buf_row_pitch = 0U, buf_layer_pitch = 0U;
+   if (!pvr_volcanic_fbcdc_validate_buf_copy(buf, img, r, &mode, &bpp,
+                                             &buf_row_pitch, &layers,
+                                             &buf_layer_pitch))
       return false;
 
    const VkImageAspectFlags aspect = r->imageSubresource.aspectMask;
@@ -6774,7 +6811,7 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
       dx0 == 0 && dy0 == 0 &&
       w == (int32_t)dst_ext.width && h == (int32_t)dst_ext.height;
 
-   const uint64_t src_va = buf->dev_addr.addr + r->bufferOffset;
+   const uint64_t base_src_va = buf->dev_addr.addr + r->bufferOffset;
    struct {
       float dst_ndc[4];
       float src_uv[4];
@@ -6793,34 +6830,17 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
          2.0f * (float)w / (float)dst_ext.width,
          2.0f * (float)h / (float)dst_ext.height,
       },
-      .src_va = src_va,
+      .src_va = base_src_va,
       .src_row_pitch = (uint32_t)buf_row_pitch,
       .dst_x0 = (uint32_t)dx0,
       .dst_y0 = (uint32_t)dy0,
       .mode = mode,
-      .flags = ((src_va & 3ULL) == 0ULL && (buf_row_pitch & 3ULL) == 0ULL) ? 1U : 0U,
+      .flags = ((base_src_va & 3ULL) == 0ULL && (buf_row_pitch & 3ULL) == 0ULL) ? 1U : 0U,
       .width = (uint32_t)w,
       .height = (uint32_t)h,
    };
 
    VkDevice dev_h = pvr_device_to_handle(device);
-   const VkImageViewCreateInfo dst_ivci = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .image = pvr_image_to_handle(img),
-      .viewType = VK_IMAGE_VIEW_TYPE_2D,
-      .format = view_fmt,
-      .subresourceRange = {
-         .aspectMask = aspect,
-         .baseMipLevel = r->imageSubresource.mipLevel,
-         .levelCount = 1U,
-         .baseArrayLayer = r->imageSubresource.baseArrayLayer,
-         .layerCount = 1U,
-      },
-   };
-   VkImageView dst_iv = VK_NULL_HANDLE;
-   if (PVR_PER_ARCH(CreateImageView)(dev_h, &dst_ivci, NULL, &dst_iv) != VK_SUCCESS)
-      return false;
-
    const struct pvr_volcanic_draw_state saved_draw = cmd_buffer->draw;
    const struct vk_dynamic_graphics_state saved_dyn =
       cmd_buffer->vk.dynamic_graphics_state;
@@ -6838,50 +6858,89 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
       .offset = { dx0, dy0 },
       .extent = { (uint32_t)w, (uint32_t)h },
    };
-   const VkRenderingAttachmentInfo att = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = dst_iv,
-      .imageLayout = is_ds ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                           : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-      .loadOp = (is_stencil && full_cover) ? VK_ATTACHMENT_LOAD_OP_CLEAR
-                : (full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
-                              : VK_ATTACHMENT_LOAD_OP_LOAD),
-      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-   };
-   const VkRenderingInfo ri = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .renderArea = { { 0, 0 }, { dst_ext.width, dst_ext.height } },
-      .layerCount = 1U,
-      .colorAttachmentCount = is_ds ? 0U : 1U,
-      .pColorAttachments = is_ds ? NULL : &att,
-      .pDepthAttachment = is_depth ? &att : NULL,
-      .pStencilAttachment = is_stencil ? &att : NULL,
-   };
 
-   PVR_PER_ARCH(CmdBeginRendering)(cb_h, &ri);
-   PVR_PER_ARCH(CmdBindPipeline)(cb_h, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-   vk_common_CmdSetViewport(cb_h, 0U, 1U, &vp);
-   vk_common_CmdSetScissor(cb_h, 0U, 1U, &scissor);
-   if (is_stencil) {
-      if (!full_cover) {
-         pc.mode = 0U;
-         vk_common_CmdSetStencilReference(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0U);
-         vk_common_CmdSetStencilWriteMask(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0xffU);
-         const VkPushConstantsInfoKHR clear_pci = {
-            .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
-            .layout = device->volcanic.fbcdc_b2i_pl,
-            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-            .offset = 0U,
-            .size = sizeof(pc),
-            .pValues = &pc,
-         };
-         PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &clear_pci);
-         PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+   for (uint32_t l = 0U; l < layers; l++) {
+      const VkImageViewCreateInfo dst_ivci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = pvr_image_to_handle(img),
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = view_fmt,
+         .subresourceRange = {
+            .aspectMask = aspect,
+            .baseMipLevel = r->imageSubresource.mipLevel,
+            .levelCount = 1U,
+            .baseArrayLayer = r->imageSubresource.baseArrayLayer + l,
+            .layerCount = 1U,
+         },
+      };
+      VkImageView dst_iv = VK_NULL_HANDLE;
+      if (PVR_PER_ARCH(CreateImageView)(dev_h, &dst_ivci, NULL, &dst_iv) != VK_SUCCESS) {
+         cmd_buffer->draw = saved_draw;
+         cmd_buffer->vk.dynamic_graphics_state = saved_dyn;
+         return false;
       }
-      vk_common_CmdSetStencilReference(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0xffU);
-      for (uint32_t bit = 1U; bit <= 0x80U; bit <<= 1) {
-         pc.mode = bit;
-         vk_common_CmdSetStencilWriteMask(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, bit);
+
+      const uint64_t src_va = base_src_va + (uint64_t)l * buf_layer_pitch;
+      pc.src_va = src_va;
+      pc.mode = mode;
+      pc.flags = ((src_va & 3ULL) == 0ULL && (buf_row_pitch & 3ULL) == 0ULL) ? 1U : 0U;
+
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = dst_iv,
+         .imageLayout = is_ds ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                              : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = (is_stencil && full_cover) ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                   : (full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                                 : VK_ATTACHMENT_LOAD_OP_LOAD),
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo ri = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { dst_ext.width, dst_ext.height } },
+         .layerCount = 1U,
+         .colorAttachmentCount = is_ds ? 0U : 1U,
+         .pColorAttachments = is_ds ? NULL : &att,
+         .pDepthAttachment = is_depth ? &att : NULL,
+         .pStencilAttachment = is_stencil ? &att : NULL,
+      };
+
+      PVR_PER_ARCH(CmdBeginRendering)(cb_h, &ri);
+      PVR_PER_ARCH(CmdBindPipeline)(cb_h, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      vk_common_CmdSetViewport(cb_h, 0U, 1U, &vp);
+      vk_common_CmdSetScissor(cb_h, 0U, 1U, &scissor);
+      if (is_stencil) {
+         if (!full_cover) {
+            pc.mode = 0U;
+            vk_common_CmdSetStencilReference(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0U);
+            vk_common_CmdSetStencilWriteMask(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0xffU);
+            const VkPushConstantsInfoKHR clear_pci = {
+               .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+               .layout = device->volcanic.fbcdc_b2i_pl,
+               .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+               .offset = 0U,
+               .size = sizeof(pc),
+               .pValues = &pc,
+            };
+            PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &clear_pci);
+            PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+         }
+         vk_common_CmdSetStencilReference(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, 0xffU);
+         for (uint32_t bit = 1U; bit <= 0x80U; bit <<= 1) {
+            pc.mode = bit;
+            vk_common_CmdSetStencilWriteMask(cb_h, VK_STENCIL_FACE_FRONT_AND_BACK, bit);
+            const VkPushConstantsInfoKHR pci = {
+               .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+               .layout = device->volcanic.fbcdc_b2i_pl,
+               .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+               .offset = 0U,
+               .size = sizeof(pc),
+               .pValues = &pc,
+            };
+            PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
+            PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+         }
+      } else {
          const VkPushConstantsInfoKHR pci = {
             .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
             .layout = device->volcanic.fbcdc_b2i_pl,
@@ -6893,21 +6952,10 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
          PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
          PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
       }
-   } else {
-      const VkPushConstantsInfoKHR pci = {
-         .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
-         .layout = device->volcanic.fbcdc_b2i_pl,
-         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-         .offset = 0U,
-         .size = sizeof(pc),
-         .pValues = &pc,
-      };
-      PVR_PER_ARCH(CmdPushConstants2KHR)(cb_h, &pci);
-      PVR_PER_ARCH(CmdDraw)(cb_h, 4U, 1U, 0U, 0U);
+      pvr_volcanic_cmd_end_rendering_now(cmd_buffer);
+      PVR_PER_ARCH(DestroyImageView)(dev_h, dst_iv, NULL);
    }
-   pvr_volcanic_cmd_end_rendering_now(cmd_buffer);
 
-   PVR_PER_ARCH(DestroyImageView)(dev_h, dst_iv, NULL);
    cmd_buffer->draw = saved_draw;
    cmd_buffer->vk.dynamic_graphics_state = saved_dyn;
    return true;
@@ -7335,8 +7383,13 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
        h > dst_ext.height - (uint32_t)r->dstOffset.y)
       return false;
 
-   if (src_img == dst_img)
-      return false;
+   if (src_img == dst_img) {
+      const uint32_t src_base = r->srcSubresource.baseArrayLayer;
+      const uint32_t dst_base = r->dstSubresource.baseArrayLayer;
+      if (src_base <= dst_base ? layers > dst_base - src_base
+                               : layers > src_base - dst_base)
+         return false;
+   }
 
    /* Full-cover copies of matching internal FBCDC D24S8 (D|S), S8, and
     * split-plane D32S8 stencil images copy header + payload directly in one
