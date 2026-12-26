@@ -52,6 +52,7 @@
 #include "vk_alloc.h"
 #include "vk_command_buffer.h"
 #include "vk_command_pool.h"
+#include "vk_common_entrypoints.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 #include "vk_log.h"
@@ -1387,6 +1388,8 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    cmd_buffer->dyn_color_store_mask = 0U;
    cmd_buffer->dyn_depth_store = false;
    cmd_buffer->dyn_stencil_store = false;
+   memset(&cmd_buffer->dyn_defer, 0, sizeof(cmd_buffer->dyn_defer));
+   cmd_buffer->dyn_defer_block = 0U;
    cmd_buffer->geom_wait_frag_pending = false;
    cmd_buffer->geom_hazard_check_pending = false;
    /* Track local fragment writes cleanly; prior command buffers may still have
@@ -2127,34 +2130,42 @@ pvr_volcanic_sub_cmd_spec_meta_ok(const struct pvr_volcanic_sub_cmd *sub_cmd)
           sub_cmd->vis_test_base.addr == 0ULL;
 }
 
+/* The command buffer state a graphics job updates when its render ends. A
+ * deferred CmdEndRendering() applies it early, finish_sub_cmd() again.
+ */
+static void note_graphics_pass_end(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                   struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   /* A graphics pass with no kick can't consume a pending geometry wait. */
+   if (!graphics_has_draws_or_clears(sub_cmd) &&
+       sub_cmd->geom_wait_frag && !sub_cmd->geom_wait_frag_defer_to_queue)
+      cmd_buffer->geom_wait_frag_pending = true;
+   if (sub_cmd->check_geom_hazard &&
+       (sub_cmd->indirect_draws.size != 0U ||
+        sub_cmd->gs_pre_compute_sub_cmd)) {
+      sub_cmd->geom_wait_frag = true;
+      sub_cmd->geom_wait_frag_defer_to_queue = false;
+      if (sub_cmd->gs_pre_compute_sub_cmd)
+         sub_cmd->gs_pre_compute_sub_cmd->geom_wait_frag = true;
+   }
+   /* The barrier covers all later passes. One that didn't unconditionally
+    * wait (including a queue-deferred cross-CB check) leaves the check to
+    * the next pass.
+    */
+   if (sub_cmd->check_geom_hazard &&
+       (!sub_cmd->geom_wait_frag || sub_cmd->geom_wait_frag_defer_to_queue))
+      cmd_buffer->geom_hazard_check_pending = true;
+   if (graphics_has_draws_or_clears(sub_cmd))
+      pvr_volcanic_record_pass_frag_writes(cmd_buffer, sub_cmd);
+}
+
 static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                struct pvr_volcanic_sub_cmd *sub_cmd)
 {
    VkResult result = VK_SUCCESS;
 
-   /* A graphics pass with no kick can't consume a pending geometry wait. */
-   if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
-      if (!graphics_has_draws_or_clears(sub_cmd) &&
-          sub_cmd->geom_wait_frag && !sub_cmd->geom_wait_frag_defer_to_queue)
-         cmd_buffer->geom_wait_frag_pending = true;
-      if (sub_cmd->check_geom_hazard &&
-          (sub_cmd->indirect_draws.size != 0U ||
-           sub_cmd->gs_pre_compute_sub_cmd)) {
-         sub_cmd->geom_wait_frag = true;
-         sub_cmd->geom_wait_frag_defer_to_queue = false;
-         if (sub_cmd->gs_pre_compute_sub_cmd)
-            sub_cmd->gs_pre_compute_sub_cmd->geom_wait_frag = true;
-      }
-      /* The barrier covers all later passes. One that didn't unconditionally
-       * wait (including a queue-deferred cross-CB check) leaves the check to
-       * the next pass.
-       */
-      if (sub_cmd->check_geom_hazard &&
-          (!sub_cmd->geom_wait_frag || sub_cmd->geom_wait_frag_defer_to_queue))
-         cmd_buffer->geom_hazard_check_pending = true;
-      if (graphics_has_draws_or_clears(sub_cmd))
-         pvr_volcanic_record_pass_frag_writes(cmd_buffer, sub_cmd);
-   }
+   if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+      note_graphics_pass_end(cmd_buffer, sub_cmd);
 
    if (sub_cmd->gs_pre_compute_sub_cmd &&
        !pvr_csb_is_empty(&sub_cmd->gs_pre_compute_sub_cmd->control_stream) &&
@@ -2411,8 +2422,8 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return result;
 }
 
-VkResult
-pvr_volcanic_cmd_buffer_end_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
+static VkResult
+end_sub_cmd_now(struct pvr_volcanic_cmd_buffer *cmd)
 {
    struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
    cmd->current_sub_cmd = NULL;
@@ -2422,6 +2433,67 @@ pvr_volcanic_cmd_buffer_end_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
          return result;
    }
    return VK_SUCCESS;
+}
+
+/* Close the job of a dynamic render whose CmdEndRendering() was deferred,
+ * under the render state CmdEndRendering() would have closed it with. Any
+ * command that may observe the job, or that is not a CmdBeginRendering()
+ * continuing it or a barrier the render absorbs, comes here first.
+ */
+static VkResult
+flush_deferred_render(struct pvr_volcanic_cmd_buffer *cmd)
+{
+   struct pvr_volcanic_dyn_render_defer *defer = &cmd->dyn_defer;
+   const struct pvr_image_view *color_views[ARRAY_SIZE(cmd->color_views)];
+   const bool in_render_pass = cmd->in_render_pass;
+   const bool in_dynamic_rendering = cmd->in_dynamic_rendering;
+   const uint32_t view_mask = cmd->dyn_view_mask;
+   const uint32_t color_store_mask = cmd->dyn_color_store_mask;
+   const bool depth_store = cmd->dyn_depth_store;
+   const bool stencil_store = cmd->dyn_stencil_store;
+   const struct pvr_image_view *ds_view = cmd->ds_view;
+
+   assert(defer->pending && cmd->current_sub_cmd == defer->sub);
+   defer->pending = false;
+   defer->eligible = false;
+   typed_memcpy(color_views, cmd->color_views, ARRAY_SIZE(color_views));
+   typed_memcpy(cmd->color_views, defer->color_views, ARRAY_SIZE(color_views));
+   cmd->in_render_pass = true;
+   cmd->in_dynamic_rendering = true;
+   cmd->dyn_view_mask = 0U;
+   cmd->dyn_color_store_mask = defer->color_store_mask;
+   cmd->dyn_depth_store = defer->depth_store;
+   cmd->dyn_stencil_store = defer->stencil_store;
+   cmd->ds_view = defer->ds_view;
+   if (unlikely(cmd->device->volcanic.draw_attr) && cmd->current_sub_cmd &&
+       cmd->current_sub_cmd->da_kick_reason == PVR_DA_KR_NONE)
+      cmd->current_sub_cmd->da_kick_reason = PVR_DA_KR_RP_END;
+
+   const VkResult result = end_sub_cmd_now(cmd);
+
+   typed_memcpy(cmd->color_views, color_views, ARRAY_SIZE(color_views));
+   cmd->in_render_pass = in_render_pass;
+   cmd->in_dynamic_rendering = in_dynamic_rendering;
+   cmd->dyn_view_mask = view_mask;
+   cmd->dyn_color_store_mask = color_store_mask;
+   cmd->dyn_depth_store = depth_store;
+   cmd->dyn_stencil_store = stencil_store;
+   cmd->ds_view = ds_view;
+   return result;
+}
+
+void pvr_volcanic_flush_deferred_render(struct pvr_volcanic_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->dyn_defer.pending))
+      flush_deferred_render(cmd);
+}
+
+VkResult
+pvr_volcanic_cmd_buffer_end_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->dyn_defer.pending))
+      return flush_deferred_render(cmd);
+   return end_sub_cmd_now(cmd);
 }
 
 /* ISPCTL.VISREG is 14 bits wide, but high indices alias other counters
@@ -2530,6 +2602,7 @@ struct pvr_volcanic_sub_cmd *
 pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                       enum pvr_sub_cmd_type type)
 {
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    /* With a copy release pending, whatever gets here needs a new job.
     * Dispatches that may join the current one don't, see defer_copy_release().
     */
@@ -2657,6 +2730,7 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
 
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    pvr_volcanic_fbcdc_storage_end(cmd_buffer);
    pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer);
    /* Fail closed across command buffer boundaries. */
@@ -4056,6 +4130,86 @@ static uint8_t dependency_info_lanes(const VkDependencyInfo *info)
    return lanes;
 }
 
+#define PVR_VOLCANIC_DEFER_ATT_STAGES \
+   (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+
+#define PVR_VOLCANIC_DEFER_ATT_ACCESS \
+   (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | \
+    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+
+static bool
+deferred_render_scope_ok(VkPipelineStageFlags2 src_stages,
+                         VkAccessFlags2 src_access,
+                         VkPipelineStageFlags2 dst_stages,
+                         VkAccessFlags2 dst_access)
+{
+   return !(src_stages & ~(PVR_VOLCANIC_DEFER_ATT_STAGES |
+                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)) &&
+          !(dst_stages & ~(PVR_VOLCANIC_DEFER_ATT_STAGES |
+                           VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)) &&
+          !(src_access & ~PVR_VOLCANIC_DEFER_ATT_ACCESS) &&
+          !(dst_access & ~PVR_VOLCANIC_DEFER_ATT_ACCESS);
+}
+
+/* Whether a barrier between a deferred CmdEndRendering() and a
+ * CmdBeginRendering() continuing the same job is honored inside the render:
+ * it only orders fragment stage accesses of the render's own attachments,
+ * without layout or ownership changes. Anything else closes the job first.
+ */
+static bool
+deferred_render_absorbs_barrier(const struct pvr_volcanic_cmd_buffer *cmd,
+                                const VkDependencyInfo *info)
+{
+   const struct pvr_volcanic_dyn_render_defer *defer = &cmd->dyn_defer;
+
+   if (!info || info->pNext || info->bufferMemoryBarrierCount ||
+       (info->dependencyFlags &
+        ~(VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_VIEW_LOCAL_BIT)) ||
+       (!info->memoryBarrierCount && !info->imageMemoryBarrierCount))
+      return false;
+
+   for (uint32_t i = 0U; i < info->memoryBarrierCount; i++) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      if (b->pNext ||
+          !deferred_render_scope_ok(b->srcStageMask, b->srcAccessMask,
+                                    b->dstStageMask, b->dstAccessMask))
+         return false;
+   }
+
+   for (uint32_t i = 0U; i < info->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      VK_FROM_HANDLE(pvr_image, img, b->image);
+      if (b->pNext || !img ||
+          !deferred_render_scope_ok(b->srcStageMask, b->srcAccessMask,
+                                    b->dstStageMask, b->dstAccessMask) ||
+          b->oldLayout != b->newLayout ||
+          b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          b->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
+         return false;
+
+      bool attachment = defer->ds_view &&
+                        pvr_image_view_get_image(defer->ds_view) == img &&
+                        view_overlaps_image_barrier(defer->ds_view, img,
+                                                    &b->subresourceRange);
+      for (uint32_t c = 0U; c < ARRAY_SIZE(defer->color_views) && !attachment;
+           c++) {
+         const struct pvr_image_view *view = defer->color_views[c];
+         attachment = view && pvr_image_view_get_image(view) == img &&
+                      view_overlaps_image_barrier(view, img,
+                                                  &b->subresourceRange);
+      }
+      if (!attachment)
+         return false;
+   }
+
+   return true;
+}
+
 void PVR_PER_ARCH(CmdPipelineBarrier2)(
    VkCommandBuffer commandBuffer,
    const VkDependencyInfo *pDependencyInfo)
@@ -4063,6 +4217,11 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    const struct pvr_device *device = cmd_buffer->device;
    const enum pvr_volcanic_cdm_fence_mode mode = device->volcanic.cdm_fence_mode;
+
+   /* An absorbed barrier is recorded like one inside the render. */
+   if (unlikely(cmd_buffer->dyn_defer.pending) &&
+       !deferred_render_absorbs_barrier(cmd_buffer, pDependencyInfo))
+      pvr_volcanic_flush_deferred_render(cmd_buffer);
 
    /* This may end the current sub-command. */
    pvr_volcanic_fbcdc_storage_barrier(cmd_buffer, pDependencyInfo);
@@ -4247,6 +4406,7 @@ void PVR_PER_ARCH(CmdSetEvent2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_event, event, _event);
 
    (void)pDependencyInfo;
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!event)
       return;
 
@@ -4268,6 +4428,7 @@ void PVR_PER_ARCH(CmdResetEvent2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_event, event, _event);
 
    (void)stageMask;
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!event)
       return;
 
@@ -4288,6 +4449,7 @@ void PVR_PER_ARCH(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
 
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (eventCount == 0U || !pEvents)
       return;
 
@@ -5637,6 +5799,7 @@ void PVR_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    struct pvr_volcanic_sub_cmd *sub_cmd;
    uint32_t *dwords;
 
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    (void)baseGroupX;
    (void)baseGroupY;
    (void)baseGroupZ;
@@ -5726,6 +5889,7 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(pvr_buffer, args, buffer);
 
+   pvr_volcanic_flush_deferred_render(cmd);
    pvr_volcanic_fbcdc_storage_dispatch(cmd);
 
    /* CDM can fetch arguments before a USC/PDS fence takes effect. Make a
@@ -7660,6 +7824,7 @@ void PVR_PER_ARCH(CmdCopyBuffer2)(VkCommandBuffer commandBuffer,
                                   const VkCopyBufferInfo2 *pCopyBufferInfo)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!pCopyBufferInfo || pCopyBufferInfo->regionCount == 0U)
       return;
 
@@ -7764,6 +7929,7 @@ void PVR_PER_ARCH(CmdFillBuffer)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_buffer, dst_buf, _dstBuffer);
    struct pvr_device *device = cmd_buffer->device;
 
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!dst_buf)
       return;
    if (!pvr_volcanic_gpu_transfer_enabled(device) || !dst_buf->vma ||
@@ -7792,6 +7958,7 @@ void PVR_PER_ARCH(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_buffer, dst_buf, dstBuffer);
    struct pvr_device *device = cmd_buffer->device;
 
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!dst_buf || !pData || dataSize == 0U)
       return;
    if (!pvr_volcanic_gpu_transfer_enabled(device) || !dst_buf->vma ||
@@ -8103,6 +8270,7 @@ void PVR_PER_ARCH(CmdCopyBufferToImage2)(
    const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!pCopyBufferToImageInfo)
       return;
    cmd_buffer->prof_origin = PVR_KICK_ORIGIN_B2I;
@@ -8120,6 +8288,7 @@ void PVR_PER_ARCH(CmdCopyImageToBuffer2)(
    const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!pCopyImageToBufferInfo)
       return;
    cmd_buffer->prof_origin = PVR_KICK_ORIGIN_I2B;
@@ -8136,6 +8305,7 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
                                  const VkCopyImageInfo2 *pCopyImageInfo)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!pCopyImageInfo || pCopyImageInfo->regionCount == 0U)
       return;
 
@@ -14661,6 +14831,7 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, pRenderPassBegin->renderPass);
    VK_FROM_HANDLE(pvr_volcanic_framebuffer, fb, pRenderPassBegin->framebuffer);
 
+   pvr_volcanic_flush_deferred_render(cmd);
    if (cmd->status != VK_SUCCESS)
       return;
    cmd->render_pass = pass;
@@ -14835,10 +15006,245 @@ static bool record_ds_resolve(struct pvr_volcanic_cmd_buffer *cmd,
    return true;
 }
 
+#define PVR_VOLCANIC_DEFER_RENDERING_FLAGS \
+   (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)
+
+/* Describe an attachment for comparison. Fail for those whose render
+ * CmdEndRendering() must close: resolves, multisampling, external memory
+ * and FBCDC storage shadows.
+ */
+static bool
+describe_dyn_render_att(const VkRenderingAttachmentInfo *att,
+                        struct pvr_volcanic_dyn_render_att *desc)
+{
+   memset(desc, 0, sizeof(*desc));
+   if (!att || att->imageView == VK_NULL_HANDLE)
+      return true;
+
+   VK_FROM_HANDLE(pvr_image_view, iv, att->imageView);
+   const struct pvr_image *image = pvr_image_view_get_image(iv);
+   if (att->pNext || att->resolveMode != VK_RESOLVE_MODE_NONE || !image ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT || !image->vma ||
+       !image->vma->bo || image->vma->bo->is_imported ||
+       image->vma->bo->is_exported || image->fbcdc.storage_id ||
+       image->fbcdc.shadow_of)
+      return false;
+
+   desc->view = att->imageView;
+   desc->image = iv->vk.image;
+   desc->format = iv->vk.format;
+   desc->layout = att->imageLayout;
+   desc->aspects = iv->vk.aspects;
+   desc->base_mip_level = iv->vk.base_mip_level;
+   desc->base_array_layer = iv->vk.base_array_layer;
+   desc->layer_count = iv->vk.layer_count;
+   return true;
+}
+
+static bool
+dyn_render_att_equal(const struct pvr_volcanic_dyn_render_att *a,
+                     const struct pvr_volcanic_dyn_render_att *b)
+{
+   return a->view == b->view && a->image == b->image &&
+          a->format == b->format && a->layout == b->layout &&
+          a->aspects == b->aspects &&
+          a->base_mip_level == b->base_mip_level &&
+          a->base_array_layer == b->base_array_layer &&
+          a->layer_count == b->layer_count;
+}
+
+/* Whether CmdEndRendering() may leave the job of this render open. Single
+ * view, single sample renders of a primary command buffer only.
+ */
+static bool
+describe_dyn_render(const struct pvr_volcanic_cmd_buffer *cmd,
+                    const VkRenderingInfo *info,
+                    struct pvr_volcanic_dyn_render_desc *desc)
+{
+   memset(desc, 0, sizeof(*desc));
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       cmd->dyn_defer_block || cmd->syncing_fbcdc_shadows || info->pNext ||
+       (info->flags & ~PVR_VOLCANIC_DEFER_RENDERING_FLAGS) || info->viewMask ||
+       info->colorAttachmentCount > PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS ||
+       (info->colorAttachmentCount && !info->pColorAttachments))
+      return false;
+
+   desc->render_area = info->renderArea;
+   desc->layer_count = MAX2(info->layerCount, 1U);
+   desc->color_count = info->colorAttachmentCount;
+   bool has_view = false;
+   for (uint32_t i = 0U; i < desc->color_count; i++) {
+      if (!describe_dyn_render_att(&info->pColorAttachments[i], &desc->color[i]))
+         return false;
+      has_view |= desc->color[i].view != VK_NULL_HANDLE;
+   }
+   if (!describe_dyn_render_att(info->pDepthAttachment, &desc->depth) ||
+       !describe_dyn_render_att(info->pStencilAttachment, &desc->stencil))
+      return false;
+   return has_view || desc->depth.view != VK_NULL_HANDLE ||
+          desc->stencil.view != VK_NULL_HANDLE;
+}
+
+static bool
+dyn_render_desc_equal(const struct pvr_volcanic_dyn_render_desc *a,
+                      const struct pvr_volcanic_dyn_render_desc *b)
+{
+   if (a->render_area.offset.x != b->render_area.offset.x ||
+       a->render_area.offset.y != b->render_area.offset.y ||
+       a->render_area.extent.width != b->render_area.extent.width ||
+       a->render_area.extent.height != b->render_area.extent.height ||
+       a->layer_count != b->layer_count || a->color_count != b->color_count)
+      return false;
+   for (uint32_t i = 0U; i < a->color_count; i++) {
+      if (!dyn_render_att_equal(&a->color[i], &b->color[i]))
+         return false;
+   }
+   return dyn_render_att_equal(&a->depth, &b->depth) &&
+          dyn_render_att_equal(&a->stencil, &b->stencil);
+}
+
+/* The tile keeps what the open job has so far. A clear can't join it. */
+static bool
+continued_load_op_ok(VkAttachmentLoadOp op, bool resume)
+{
+   return resume || op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+          op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
+          op == VK_ATTACHMENT_LOAD_OP_NONE_KHR;
+}
+
+/* The final store of a continued attachment. The job's store stays when the
+ * new instance stores, or neither stores nor discards (STORE_OP_NONE, or a
+ * read-only depth/stencil aspect). Only a DONT_CARE of a writable attachment
+ * drops it. A store the open job lacks can't be added.
+ */
+static bool
+continued_store(bool stored, bool store, VkAttachmentStoreOp op,
+                bool read_only, bool *out)
+{
+   if (store) {
+      *out = true;
+      return stored;
+   }
+   *out = stored && (op != VK_ATTACHMENT_STORE_OP_DONT_CARE || read_only);
+   return true;
+}
+
+static bool
+can_continue_deferred_render(const struct pvr_volcanic_cmd_buffer *cmd,
+                             const VkRenderingInfo *info,
+                             uint32_t *color_store_mask,
+                             bool *depth_store,
+                             bool *stencil_store)
+{
+   const struct pvr_volcanic_dyn_render_defer *defer = &cmd->dyn_defer;
+   const struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+   struct pvr_volcanic_dyn_render_desc desc;
+
+   if (!defer->pending || cmd->status != VK_SUCCESS || !sub ||
+       sub != defer->sub || sub->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
+       sub->next_view || cmd->dirty_fbcdc_shadows ||
+       !describe_dyn_render(cmd, info, &desc) ||
+       !dyn_render_desc_equal(&desc, &defer->desc) ||
+       memcmp(cmd->color_views, defer->color_views, sizeof(defer->color_views)))
+      return false;
+
+   const bool resume = info->flags & VK_RENDERING_RESUMING_BIT;
+   const bool suspend = info->flags & VK_RENDERING_SUSPENDING_BIT;
+   *color_store_mask = 0U;
+   for (uint32_t i = 0U; i < desc.color_count; i++) {
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
+      bool store;
+      if (att->imageView == VK_NULL_HANDLE)
+         continue;
+      if (!continued_load_op_ok(att->loadOp, resume) ||
+          !continued_store(sub->color_store_mask & BITFIELD_BIT(i),
+                           suspend || att->storeOp == VK_ATTACHMENT_STORE_OP_STORE,
+                           att->storeOp, false, &store))
+         return false;
+      if (store)
+         *color_store_mask |= BITFIELD_BIT(i);
+   }
+   *depth_store = sub->depth_store;
+   if (desc.depth.view != VK_NULL_HANDLE) {
+      const VkRenderingAttachmentInfo *att = info->pDepthAttachment;
+      if (!continued_load_op_ok(att->loadOp, resume) ||
+          !continued_store(sub->depth_store,
+                           suspend || att->storeOp == VK_ATTACHMENT_STORE_OP_STORE,
+                           att->storeOp,
+                           ds_layout_is_read_only(att->imageLayout,
+                                                  VK_IMAGE_ASPECT_DEPTH_BIT),
+                           depth_store))
+         return false;
+   }
+   *stencil_store = sub->stencil_store;
+   if (desc.stencil.view != VK_NULL_HANDLE) {
+      const VkRenderingAttachmentInfo *att = info->pStencilAttachment;
+      if (!continued_load_op_ok(att->loadOp, resume) ||
+          !continued_store(sub->stencil_store,
+                           suspend || att->storeOp == VK_ATTACHMENT_STORE_OP_STORE,
+                           att->storeOp,
+                           ds_layout_is_read_only(att->imageLayout,
+                                                  VK_IMAGE_ASPECT_STENCIL_BIT),
+                           stencil_store))
+         return false;
+   }
+   return true;
+}
+
+/* Reopen the job without a store, load or kick in between. It keeps the first
+ * instance's loads and clears; only the final stores follow the new one.
+ */
+static void
+continue_deferred_render(struct pvr_volcanic_cmd_buffer *cmd,
+                         uint32_t color_store_mask,
+                         bool depth_store,
+                         bool stencil_store)
+{
+   struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+
+   cmd->dyn_defer.pending = false;
+   cmd->in_render_pass = true;
+   cmd->in_dynamic_rendering = true;
+   cmd->dyn_view_mask = 0U;
+   cmd->resolve_mask = 0U;
+   cmd->ds_view = cmd->dyn_defer.ds_view;
+   cmd->dyn_color_store_mask = color_store_mask;
+   cmd->dyn_depth_store = depth_store;
+   cmd->dyn_stencil_store = stencil_store;
+
+   if (sub->color_store_mask != color_store_mask) {
+      sub->color_store_mask = color_store_mask;
+      pvr_volcanic_setup_render_pass_pbe_isp(cmd, sub, sub->rt_dataset,
+                                             cmd->color_views, sub->fb_width,
+                                             sub->fb_height, NULL);
+   }
+   if (sub->depth_store != depth_store || sub->stencil_store != stencil_store) {
+      sub->depth_store = depth_store;
+      sub->stencil_store = stencil_store;
+      if (cmd->ds_view)
+         pvr_volcanic_setup_sub_cmd_zls(sub, cmd->ds_view);
+   }
+}
+
 void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                      const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+
+   if (unlikely(cmd_buffer->dyn_defer.pending)) {
+      uint32_t color_store_mask = 0U;
+      bool depth_store = false, stencil_store = false;
+      if (can_continue_deferred_render(cmd_buffer, pRenderingInfo,
+                                       &color_store_mask, &depth_store,
+                                       &stencil_store)) {
+         continue_deferred_render(cmd_buffer, color_store_mask, depth_store,
+                                  stencil_store);
+         return;
+      }
+      pvr_volcanic_flush_deferred_render(cmd_buffer);
+   }
+   cmd_buffer->dyn_defer.eligible =
+      describe_dyn_render(cmd_buffer, pRenderingInfo, &cmd_buffer->dyn_defer.desc);
 
    /* Each segment is a separate render job. Spill live attachments across
     * the break, applying the application's load only on the first segment
@@ -15030,21 +15436,95 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    }
 }
 
-void PVR_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
+/* A render can continue in the next CmdBeginRendering() if its job is still
+ * open and nothing could have observed it in between.
+ */
+static bool
+can_defer_render_end(const struct pvr_volcanic_cmd_buffer *cmd)
 {
-   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   const struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
 
-   if (unlikely(cmd_buffer->device->volcanic.draw_attr) &&
-       cmd_buffer->current_sub_cmd &&
-       cmd_buffer->current_sub_cmd->da_kick_reason == PVR_DA_KR_NONE)
-      cmd_buffer->current_sub_cmd->da_kick_reason = PVR_DA_KR_RP_END;
-   end_render_with_resolves(cmd_buffer);
+   return cmd->dyn_defer.eligible && !cmd->dyn_defer.pending &&
+          cmd->status == VK_SUCCESS && cmd->in_dynamic_rendering &&
+          !cmd->dyn_defer_block && !cmd->syncing_fbcdc_shadows &&
+          !cmd->dirty_fbcdc_shadows && !cmd->resolve_mask &&
+          !cmd->dyn_view_mask && !cmd->draw.occlusion_pool &&
+          !cmd->xfb.active && sub && sub == cmd->render_sub_cmd &&
+          sub->type == PVR_SUB_CMD_TYPE_GRAPHICS && !sub->next_view &&
+          !sub->has_resolve_attachment &&
+          sub->samples <= VK_SAMPLE_COUNT_1_BIT &&
+          !sub->gs_pre_compute_sub_cmd && !sub->indirect_draws.size &&
+          !sub->has_xfb_writes && !sub->writes_external_bo &&
+          !sub->writes_imported_bo && !sub->query_ops.size &&
+          !sub->pre_timestamp_ops.size && !sub->post_timestamp_ops.size &&
+          !sub->tess_resets.size && !sub->vis_test_base.addr &&
+          !sub->copy_release_pending;
+}
+
+static void defer_render_end(struct pvr_volcanic_cmd_buffer *cmd)
+{
+   struct pvr_volcanic_dyn_render_defer *defer = &cmd->dyn_defer;
+
+   /* What closing the job shows later commands, they see right away. */
+   note_graphics_pass_end(cmd, cmd->current_sub_cmd);
+   defer->pending = true;
+   defer->sub = cmd->current_sub_cmd;
+   typed_memcpy(defer->color_views, cmd->color_views,
+                ARRAY_SIZE(defer->color_views));
+   defer->ds_view = cmd->ds_view;
+   defer->color_store_mask = cmd->dyn_color_store_mask;
+   defer->depth_store = cmd->dyn_depth_store;
+   defer->stencil_store = cmd->dyn_stencil_store;
+}
+
+static void end_rendering(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                          bool allow_defer)
+{
+   if (allow_defer && can_defer_render_end(cmd_buffer)) {
+      defer_render_end(cmd_buffer);
+   } else {
+      cmd_buffer->dyn_defer.eligible = false;
+      if (unlikely(cmd_buffer->device->volcanic.draw_attr) &&
+          cmd_buffer->current_sub_cmd &&
+          cmd_buffer->current_sub_cmd->da_kick_reason == PVR_DA_KR_NONE)
+         cmd_buffer->current_sub_cmd->da_kick_reason = PVR_DA_KR_RP_END;
+      end_render_with_resolves(cmd_buffer);
+   }
    cmd_buffer->in_render_pass = false;
    cmd_buffer->in_dynamic_rendering = false;
    cmd_buffer->dyn_color_store_mask = 0U;
    cmd_buffer->dyn_depth_store = false;
    cmd_buffer->dyn_stencil_store = false;
    cmd_buffer->ds_view = NULL;
+}
+
+void PVR_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+
+   end_rendering(cmd_buffer, true);
+}
+
+/* For the driver's own renders, which may destroy their views right after. */
+void pvr_volcanic_cmd_end_rendering_now(struct pvr_volcanic_cmd_buffer *cmd)
+{
+   end_rendering(cmd, false);
+}
+
+/* The commands of secondary command buffers are replayed here. Close a
+ * deferred render first, and keep their renders from being deferred.
+ */
+void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
+                                      uint32_t commandBufferCount,
+                                      const VkCommandBuffer *pCommandBuffers)
+{
+   VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
+   cmd_buffer->dyn_defer_block++;
+   vk_common_CmdExecuteCommands(commandBuffer, commandBufferCount,
+                                pCommandBuffers);
+   cmd_buffer->dyn_defer_block--;
 }
 
 /* Queue expansion runs after the preceding job (including semaphore waits).
@@ -19792,6 +20272,7 @@ void PVR_PER_ARCH(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
 
+   pvr_volcanic_flush_deferred_render(cmd);
    if (cmd->status != VK_SUCCESS)
       return;
    if (!pool || query >= pool->query_count) {
@@ -19866,6 +20347,7 @@ void PVR_PER_ARCH(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
 
+   pvr_volcanic_flush_deferred_render(cmd);
    if (cmd->status != VK_SUCCESS)
       return;
    if (!pool) {
@@ -19953,6 +20435,7 @@ void PVR_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!pool || queryCount == 0U || firstQuery >= pool->query_count ||
        queryCount > pool->query_count - firstQuery)
       return;
@@ -19985,6 +20468,7 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!pool || !dstBuffer || queryCount == 0U ||
        firstQuery >= pool->query_count ||
        queryCount > pool->query_count - firstQuery)
@@ -20108,6 +20592,7 @@ void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+   pvr_volcanic_flush_deferred_render(cmd_buffer);
    if (!pool || pool->query_type != VK_QUERY_TYPE_TIMESTAMP ||
        query >= pool->query_count)
       return;
