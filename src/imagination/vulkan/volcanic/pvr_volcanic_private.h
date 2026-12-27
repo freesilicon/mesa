@@ -1744,8 +1744,11 @@ struct pvr_volcanic_draw_state {
    uint32_t vertex_bindings_mask;
    uint8_t push_constants[PVR_MAX_PUSH_CONSTANTS_SIZE];
    uint32_t push_constants_size;
-   uint32_t push_const_gen;
-   uint32_t dyn_offset_gen;
+   uint32_t vs_push_const_gen;
+   uint32_t fs_push_const_gen;
+   uint64_t vs_pc_stale_mask;
+   uint64_t fs_pc_stale_mask;
+   uint32_t dyn_offset_gen[PVR_MAX_DESCRIPTOR_SETS];
    uint64_t gs_out_vbo_va;
    uint32_t gs_viewport;
    uint64_t tess_patch_buf_va; /* Second VA for the fused TES vertex shader. */
@@ -1821,20 +1824,16 @@ struct pvr_volcanic_dyn_sh_patch {
 struct pvr_volcanic_stage_desc_template {
    uint32_t valid_gen;
    uint32_t push_gen;
-   uint32_t dyn_gen;
    uint32_t code_offset;
    uint32_t data_offset;
    uint32_t data_dw;
+   uint32_t total_dw;
    const struct pvr_volcanic_pipeline *pipe;
    const struct pvr_descriptor_set *sets[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t set_gens[PVR_MAX_DESCRIPTOR_SETS];
-   uint32_t used_mask;
-   uint32_t check_gen_mask;
-   uint32_t total_dw;
+   uint32_t dyn_gens[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t front_face_op;
    uint32_t fs_meta;
-   bool xfb_active;
-   bool dyn_patches_sorted_valid;
    VkViewport viewport;
    float blend_consts[4];
    uint32_t dyn_patch_count;
@@ -1842,7 +1841,15 @@ struct pvr_volcanic_stage_desc_template {
    struct pvr_volcanic_dyn_sh_patch *dyn_patches;
    uint32_t *words;
    uint32_t words_cap;
+   uint8_t used_mask;
+   uint8_t check_gen_mask;
+   uint8_t dyn_set_mask;
+   bool xfb_active : 1;
+   bool dyn_patches_sorted_valid : 1;
 };
+
+static_assert(PVR_MAX_DESCRIPTOR_SETS <= 8U,
+              "uint8_t descriptor set masks require <= 8 sets");
 
 struct pvr_volcanic_vbo_pds_cache {
    uint32_t valid_gen;
@@ -2190,7 +2197,7 @@ struct pvr_volcanic_cmd_buffer {
    /* Lazily allocated per-command-buffer draw-path caches (zero stack footprint). */
    uint32_t cache_gen;
    uint32_t desc_tmpl_gen_next;
-   /* Meta draws restore draw.push_const_gen with the application bytes,
+   /* Meta draws restore draw.{vs,fs}_push_const_gen with the application bytes,
     * but their cached uploads survive. Never restore the allocator with it.
     */
    uint32_t push_const_gen_next;
