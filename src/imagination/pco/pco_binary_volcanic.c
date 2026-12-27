@@ -4685,8 +4685,9 @@ static bool vemit_emi(struct vemit_ctx *vc, struct pco_volcanic_emi e)
    /* Volcanic ISA_EMI (0x3a) uses Desched-Fence D0 (sf=1):
     * - Intermediate UVSW_WRITE (op=14) uses cc=EXEC_MASK, sf=1, fence_set=0.
     * - Final UVSW_WRITE_EMIT_ENDTASK (op=20) uses cc=EXEC_MASK, sf=1,
-    *   fence_set=1, fence_wait=1 (1-dw elided against default W1=0x304a),
-    *   followed by CTRL.END fw=0 (0x8000031c).
+    *   fence_set=1, fence_wait=1 (or 3 when folding a sole active W1 wait in
+    *   batch mode; 1-dw elided against default W1=0x304a), followed by
+    *   CTRL.END fw=0 (0x8000031c).
     */
    const bool is_endtask =
       (e.op == PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK);
@@ -4702,11 +4703,13 @@ static bool vemit_emi(struct vemit_ctx *vc, struct pco_volcanic_emi e)
                                  graphics && !is_endtask && !e.fence_wait))
       return false;
    if (graphics && is_endtask && (vc->active_wf & 2U)) {
-      /* UVSW_WRITE_EMIT_ENDTASK encodes with 1-dword fw=1; drain any active
-       * W1 producer first so fence_wait never becomes 3.
+      /* In batch mode, when only W1 is active, fold the W1 wait directly into
+       * UVSW_WRITE_EMIT_ENDTASK (fence_wait=3) instead of emitting a separate
+       * CTRL.NOP fw=2.
        */
       if (vc->wf_batch_limit) {
-         if (!vemit_wf_nop(vc, 2U))
+         if ((vc->active_wf != 2U || (e.fence_wait & 1U)) &&
+             !vemit_wf_nop(vc, 2U))
             return false;
       } else if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
                     .op = PCO_VOLCANIC_CTRL_NOP,
