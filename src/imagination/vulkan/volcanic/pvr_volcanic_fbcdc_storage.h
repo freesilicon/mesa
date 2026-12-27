@@ -77,6 +77,18 @@ pvr_volcanic_fbcdc_storage_has_moved(const struct pvr_image *image)
           __atomic_load_n(&image->fbcdc.home_until, __ATOMIC_ACQUIRE) ==
              UINT32_MAX;
 }
+
+/* Whether command buffers of a generation keep the contents in the shadow. */
+static inline bool
+pvr_volcanic_fbcdc_storage_image_is_moved(const struct pvr_image *image,
+                                          uint32_t gen)
+{
+   const uint32_t since =
+      __atomic_load_n(&image->fbcdc.home_since, __ATOMIC_ACQUIRE);
+
+   return since && gen >= since &&
+          gen < __atomic_load_n(&image->fbcdc.home_until, __ATOMIC_ACQUIRE);
+}
 struct pvr_image *pvr_volcanic_fbcdc_storage_begin_rendering(
    struct pvr_volcanic_cmd_buffer *cmd,
    const VkRenderingInfo *info);

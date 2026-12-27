@@ -2074,6 +2074,140 @@ pvr_volcanic_get_tess_prefix_pipeline(struct pvr_device *device,
    return res;
 }
 
+static VkResult
+pvr_tess_build_pass_abort_pipeline(struct pvr_device *device,
+                                   void *mem_ctx,
+                                   struct pvr_volcanic_pipeline **pipeline_out)
+{
+   static_assert(sizeof(struct pvr_volcanic_tess_pass_abort_params) == 16U,
+                 "pass abort header must be 16 bytes");
+   static_assert(sizeof(struct pvr_volcanic_tess_pass_abort_entry) == 16U,
+                 "pass abort entry must be 16 bytes");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_entry, draw_cmd_va) == 0U,
+                 "draw_cmd_va must be at offset 0");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_entry, hw_cnt_offset) == 8U,
+                 "hw_cnt_offset must be at offset 8");
+
+   pco_ctx *ctx = device->pdevice->pco_ctx;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "pvr_volcanic_tess_pass_abort");
+   ralloc_steal(mem_ctx, b.shader);
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 1U;
+   b.shader->info.workgroup_size[1] = 1U;
+   b.shader->info.workgroup_size[2] = 1U;
+   b.shader->info.shared_size = 0U;
+
+   nir_def *params_va = pvr_gs_load_va_preamble(&b, PVR_VOLCANIC_GS_PARAMS_SH_START);
+   nir_def *draw_count = pvr_gs_load_u32(
+      &b, params_va,
+      (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params, draw_count));
+   nir_def *entries_va = pvr_gs_addr_add_imm(
+      &b, params_va, (uint32_t)sizeof(struct pvr_volcanic_tess_pass_abort_params));
+   nir_def *zero = nir_imm_int(&b, 0U);
+
+   nir_variable *i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *any_ovf_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "any_ovf");
+   nir_store_var(&b, i_var, zero, 1);
+   nir_store_var(&b, any_ovf_var, zero, 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, i_var);
+      nir_push_if(&b, nir_uge(&b, i, draw_count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *entry_va = pvr_gs_addr_add(&b, entries_va, nir_ishl_imm(&b, i, 4U));
+      nir_def *dc_va = pvr_gs_load_u64(&b, entry_va, 0U);
+      nir_def *ovf = nir_load_global_2x32(
+         &b, 1, 32,
+         pvr_gs_addr_add_imm(&b, dc_va,
+                             (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd,
+                                                overflow)),
+         .access = ACCESS_COHERENT, .align_mul = 4);
+      nir_store_var(&b, any_ovf_var,
+                    nir_ior(&b, nir_load_var(&b, any_ovf_var), ovf), 1);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1U), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_push_if(&b, nir_ine_imm(&b, nir_load_var(&b, any_ovf_var), 0U));
+   {
+      nir_store_var(&b, i_var, zero, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, i_var);
+         nir_push_if(&b, nir_uge(&b, i, draw_count));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *entry_va = pvr_gs_addr_add(&b, entries_va, nir_ishl_imm(&b, i, 4U));
+         nir_def *dc_va = pvr_gs_load_u64(&b, entry_va, 0U);
+         nir_def *hw_off = pvr_gs_load_u32(
+            &b, entry_va,
+            (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_entry,
+                               hw_cnt_offset));
+         nir_store_global_2x32(&b, zero, pvr_gs_addr_add(&b, dc_va, hw_off),
+                               .write_mask = 0x1, .access = ACCESS_COHERENT,
+                               .align_mul = 4);
+         nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1U), 1);
+      }
+      nir_pop_loop(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_index_ssa_defs(b.impl);
+   nir_progress(true, b.impl, nir_metadata_none);
+   pvr_tess_lower_temp_vars(b.shader);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   pco_data cs_data = {
+      .common = {
+         .preamble = {
+            .start = 0U,
+            .count = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
+         },
+         .shareds = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
+      },
+   };
+   return pvr_volcanic_compile_compute_nir_ex(
+      device, NULL, 0U, b.shader, cs_data,
+      PVR_VOLCANIC_GS_PARAMS_SH_START, 2U, NULL, mem_ctx,
+      pipeline_out);
+}
+
+VkResult
+pvr_volcanic_get_tess_pass_abort_pipeline(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline **pipeline_out)
+{
+   *pipeline_out = NULL;
+
+   simple_mtx_lock(&device->volcanic.tess_gen_mtx);
+   struct pvr_volcanic_pipeline *abort_pipe =
+      device->volcanic.tess_pass_abort_pipeline;
+   VkResult res = VK_SUCCESS;
+   if (!abort_pipe) {
+      void *local_ctx = ralloc_context(NULL);
+      if (!local_ctx) {
+         res = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      } else {
+         res = pvr_tess_build_pass_abort_pipeline(device, local_ctx, &abort_pipe);
+         ralloc_free(local_ctx);
+         if (res == VK_SUCCESS)
+            device->volcanic.tess_pass_abort_pipeline = abort_pipe;
+      }
+   }
+   simple_mtx_unlock(&device->volcanic.tess_gen_mtx);
+
+   if (res == VK_SUCCESS)
+      *pipeline_out = abort_pipe;
+   return res;
+}
+
 static void
 pvr_tess_copy_to_patch(nir_builder *b,
                        nir_deref_instr *sh_var,
@@ -3147,8 +3281,9 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
          }
          pvr_gs_finalize_slot_table(&gs_out);
       }
-      pvr_gs_prune_dead_output_slots(&gs_out, fs_nir, gs_nir,
-                                     pipeline->graphics.is_library);
+      pvr_gs_prune_dead_output_slots(
+         &gs_out, fs_nir, gs_nir,
+         pvr_volcanic_pre_rast_preserve_outputs(pipeline, fs_nir));
    } else {
       pvr_gs_collect_slots_from_shader_outputs(tes_nir, &tes_out, false);
       if (fs_nir) {
@@ -3186,8 +3321,9 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
          }
          pvr_gs_finalize_slot_table(&tes_out);
       }
-      pvr_gs_prune_dead_output_slots(&tes_out, fs_nir, tes_nir,
-                                     pipeline->graphics.is_library);
+      pvr_gs_prune_dead_output_slots(
+         &tes_out, fs_nir, tes_nir,
+         pvr_volcanic_pre_rast_preserve_outputs(pipeline, fs_nir));
    }
 
    NIR_PASS(_, tcs_nir, nir_remove_dead_variables,

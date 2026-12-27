@@ -159,9 +159,9 @@ void
 pvr_gs_prune_dead_output_slots(struct pvr_gs_slot_table *tbl,
                                nir_shader *fs_nir,
                                const nir_shader *producer_nir,
-                               bool is_library)
+                               bool preserve_outputs)
 {
-   if (is_library && !fs_nir)
+   if (preserve_outputs && !fs_nir)
       return;
 
    const bool has_xfb =
@@ -1406,8 +1406,9 @@ pvr_volcanic_build_gs_shaders(struct pvr_device *device,
    struct pvr_gs_slot_table gs_out;
    pvr_gs_collect_vs_to_gs_slots(gs_nir, &vs_to_gs);
    pvr_gs_collect_gs_out_slots(gs_nir, fs_nir, &gs_out);
-   pvr_gs_prune_dead_output_slots(&gs_out, fs_nir, gs_nir,
-                                  pipeline->graphics.is_library);
+   pvr_gs_prune_dead_output_slots(
+      &gs_out, fs_nir, gs_nir,
+      pvr_volcanic_pre_rast_preserve_outputs(pipeline, fs_nir));
    NIR_PASS(_, gs_nir, nir_remove_dead_variables,
             nir_var_shader_in | nir_var_shader_out, NULL);
 

@@ -936,13 +936,17 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          if (idx == VK_ATTACHMENT_UNUSED)
             continue;
          if (idx >= pass->attachment_count ||
-             pass->attachments[idx].final_layout != sp->color_layouts[c])
+             !pvr_volcanic_color_layout_is_compatible(sp->color_layouts[c]) ||
+             !pvr_volcanic_color_layout_is_compatible(
+                pass->attachments[idx].final_layout))
             ok = false;
       }
       if (ok && sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
          const uint32_t ds_idx = sp->depth_stencil_attachment;
          if (ds_idx >= pass->attachment_count ||
-             pass->attachments[ds_idx].final_layout != sp->ds_layout)
+             !pvr_volcanic_ds_att_layout_is_compatible(sp->ds_layout) ||
+             !pvr_volcanic_ds_att_layout_is_compatible(
+                pass->attachments[ds_idx].final_layout))
             ok = false;
       }
       pass->can_defer_end = ok;

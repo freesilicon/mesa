@@ -678,6 +678,40 @@ pvr_volcanic_deferred_render_scope_ok(VkPipelineStageFlags2 src_stages,
           !(dst_access & ~PVR_VOLCANIC_DEFER_ATT_ACCESS);
 }
 
+static inline bool
+pvr_volcanic_color_layout_is_compatible(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_GENERAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+pvr_volcanic_ds_att_layout_is_compatible(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_GENERAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
 struct pvr_volcanic_subpass {
    uint32_t view_mask;
    uint32_t color_attachment_count;
@@ -1397,6 +1431,7 @@ struct pvr_volcanic_sub_cmd {
    bool has_mid_rp_barrier;
    bool serial_indirect;
    bool spec_tess_hw_ind;
+   bool spec_tess_pass_abort_guarded;
    uint8_t spec_load_replay_mode;
    uint8_t spec_stencil_write_mask;
    uint8_t spec_stencil_read_mask;
@@ -2701,6 +2736,19 @@ struct pvr_volcanic_tess_params {
    uint64_t prefix_blocks_va;
 };
 
+struct pvr_volcanic_tess_pass_abort_entry {
+   uint64_t draw_cmd_va;
+   uint32_t hw_cnt_offset;
+   uint32_t pad;
+};
+
+struct pvr_volcanic_tess_pass_abort_params {
+   uint32_t draw_count;
+   uint32_t pad0;
+   uint64_t pad1;
+   /* Followed immediately at offset 16 by draw_count entries. */
+};
+
 struct pvr_gs_vs_rewrite_ctx {
    const struct pvr_volcanic_pipeline *pipeline;
    const struct pvr_gs_slot_table *vs_to_gs;
@@ -2754,10 +2802,26 @@ void pvr_gs_add_var_slots(struct pvr_gs_slot_table *tbl,
                           const nir_variable *var,
                           bool arrayed_io);
 void pvr_gs_finalize_slot_table(struct pvr_gs_slot_table *tbl);
+static inline bool
+pvr_volcanic_pre_rast_preserve_outputs(const struct pvr_volcanic_pipeline *pipeline,
+                                       const nir_shader *fs_nir)
+{
+   if (fs_nir)
+      return false;
+   if (pipeline->graphics.is_library)
+      return true;
+   const bool static_rast_discard =
+      pipeline->graphics.rasterizer_discard &&
+      !BITSET_TEST(pipeline->graphics.dynamic_states,
+                   MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE);
+   return !static_rast_discard &&
+          (pipeline->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) != 0U;
+}
+
 void pvr_gs_prune_dead_output_slots(struct pvr_gs_slot_table *tbl,
                                     nir_shader *fs_nir,
                                     const nir_shader *producer_nir,
-                                    bool is_library);
+                                    bool preserve_outputs);
 void pvr_gs_collect_intrinsics(nir_function_impl *impl, struct util_dynarray *out);
 void pvr_gs_coalesce_vs_load_inputs(nir_function_impl *vs_impl);
 void pvr_gs_collect_slots_from_shader_inputs(const nir_shader *nir,
@@ -2857,6 +2921,9 @@ VkResult pvr_volcanic_get_tess_prefix_parallel_pipelines(
    struct pvr_volcanic_pipeline **block_out,
    struct pvr_volcanic_pipeline **scan_blocks_out,
    struct pvr_volcanic_pipeline **add_out);
+VkResult pvr_volcanic_get_tess_pass_abort_pipeline(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline **pipeline_out);
 
 VkResult pvr_volcanic_build_tess_shaders(
    struct pvr_device *device,
