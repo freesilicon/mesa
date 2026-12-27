@@ -3712,9 +3712,54 @@ vemit_pick_scratch_int(struct pco_volcanic_reg avoid0,
    return pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, 0U);
 }
 
+static bool vconst_pool_sh_val(const struct vemit_ctx *vc,
+                               struct pco_volcanic_reg reg,
+                               uint32_t *val_out)
+{
+   if (!vc->shader || vc->shader->stage == MESA_SHADER_COMPUTE ||
+       reg.bank != PCO_VOLCANIC_BANK_SH)
+      return false;
+   const pco_common_data *common = &vc->shader->data.common;
+   if (common->const_pool_count == 0U ||
+       reg.index < common->const_pool_sh_start ||
+       reg.index >= common->const_pool_sh_start + common->const_pool_count)
+      return false;
+   if (val_out)
+      *val_out = common->const_pool[reg.index - common->const_pool_sh_start];
+   return true;
+}
+
+static bool vemit_find_slot_const(struct vemit_ctx *vc,
+                                  uint32_t val,
+                                  struct pco_volcanic_reg *out);
+static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc);
+static bool vemit_limm(struct vemit_ctx *vc, uint32_t value,
+                       struct pco_volcanic_reg slot);
+
+static bool vdemote_const_pool_sh(struct vemit_ctx *vc,
+                                  struct pco_volcanic_reg sh_src,
+                                  struct pco_volcanic_reg avoid0,
+                                  struct pco_volcanic_reg avoid1,
+                                  struct pco_volcanic_reg *out)
+{
+   uint32_t val = 0U;
+   if (!vconst_pool_sh_val(vc, sh_src, &val))
+      return false;
+   if (avoid0.bank == PCO_VOLCANIC_BANK_SLOT && avoid0.index < 4U)
+      vc->scratch_slot_mask |= BITFIELD_BIT(avoid0.index);
+   if (avoid1.bank == PCO_VOLCANIC_BANK_SLOT && avoid1.index < 4U)
+      vc->scratch_slot_mask |= BITFIELD_BIT(avoid1.index);
+   if (vemit_find_slot_const(vc, val, out))
+      return true;
+   *out = vemit_alloc_slot(vc);
+   return vemit_limm(vc, val, *out);
+}
+
 /* Reuse a cached SH register already staged in INTERNAL i0/i1 within the same
  * basic block and compatible execution mask, or stage into an unconflicting iN
  * (preferring an uncached slot before evicting a cached entry).
+ * On draw stages, never stall the ALU pipe staging a const_pool SH through
+ * INT.IADD — emit an inline CTRL.LIMM into a SLOT instead.
  */
 static bool vemit_stage_sh_to_int(struct vemit_ctx *vc,
                                   enum pco_volcanic_cc cc,
@@ -3723,6 +3768,9 @@ static bool vemit_stage_sh_to_int(struct vemit_ctx *vc,
                                   struct pco_volcanic_reg avoid1,
                                   struct pco_volcanic_reg *out)
 {
+   if (vdemote_const_pool_sh(vc, sh_src, avoid0, avoid1, out))
+      return true;
+
    if (sh_src.bank == PCO_VOLCANIC_BANK_SH &&
        (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK)) {
       for (uint16_t idx = 0U; idx < ARRAY_SIZE(vc->int_sh); ++idx) {
@@ -3754,22 +3802,44 @@ static bool vemit_stage_sh_to_int(struct vemit_ctx *vc,
 
 static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
 {
-   /* Avoid reading >= 2 distinct SH shared registers in one FOP instruction. */
+   /* Avoid reading >= 2 distinct SH shared registers in one FOP instruction.
+    * When a draw const_pool SH collides with a non-pool SH (e.g. UBO/desc),
+    * demote the const_pool operand to CTRL.LIMM so the non-pool SH stays direct.
+    */
    if (f.src0.bank == PCO_VOLCANIC_BANK_SH &&
        f.src1.bank == PCO_VOLCANIC_BANK_SH &&
        f.src0.index != f.src1.index) {
       struct pco_volcanic_reg tmp;
-      if (!vemit_stage_sh_to_int(vc, f.cc, f.src1, f.src0, f.src2, &tmp))
-         return false;
-      f.src1 = tmp;
+      if (vconst_pool_sh_val(vc, f.src0, NULL) &&
+          !vconst_pool_sh_val(vc, f.src1, NULL)) {
+         if (!vemit_stage_sh_to_int(vc, f.cc, f.src0, f.src1, f.src2, &tmp))
+            return false;
+         f.src0 = tmp;
+      } else {
+         if (!vemit_stage_sh_to_int(vc, f.cc, f.src1, f.src0, f.src2, &tmp))
+            return false;
+         f.src1 = tmp;
+      }
    }
    if (f.src2.bank == PCO_VOLCANIC_BANK_SH &&
        ((f.src0.bank == PCO_VOLCANIC_BANK_SH && f.src0.index != f.src2.index) ||
         (f.src1.bank == PCO_VOLCANIC_BANK_SH && f.src1.index != f.src2.index))) {
       struct pco_volcanic_reg tmp;
-      if (!vemit_stage_sh_to_int(vc, f.cc, f.src2, f.src0, f.src1, &tmp))
-         return false;
-      f.src2 = tmp;
+      if (vconst_pool_sh_val(vc, f.src0, NULL) &&
+          !vconst_pool_sh_val(vc, f.src2, NULL)) {
+         if (!vemit_stage_sh_to_int(vc, f.cc, f.src0, f.src1, f.src2, &tmp))
+            return false;
+         f.src0 = tmp;
+      } else if (vconst_pool_sh_val(vc, f.src1, NULL) &&
+                 !vconst_pool_sh_val(vc, f.src2, NULL)) {
+         if (!vemit_stage_sh_to_int(vc, f.cc, f.src1, f.src0, f.src2, &tmp))
+            return false;
+         f.src1 = tmp;
+      } else {
+         if (!vemit_stage_sh_to_int(vc, f.cc, f.src2, f.src0, f.src1, &tmp))
+            return false;
+         f.src2 = tmp;
+      }
    }
    /* Compact 3-dword F32 FMUL/FMAD to 2 dwords when swapping (src0, src1)
     * moves a >=64 register index out of src1 (Word 2 bit 7) into src0
@@ -5414,8 +5484,29 @@ static bool vemit_limm(struct vemit_ctx *vc, uint32_t value,
    });
 }
 
-/* Prefer a hardware constant, then an inline graphics immediate or the
- * compute dispatch's shared constant pool.
+static bool vshader_uses_const_pool(const struct vemit_ctx *vc)
+{
+   if (!vc->shader)
+      return false;
+   switch (vc->shader->stage) {
+   case MESA_SHADER_COMPUTE:
+      return true;
+   case MESA_SHADER_VERTEX:
+      return !vc->shader->is_internal &&
+             !vc->shader->data.vs.gpl_prolog &&
+             !vc->shader->data.volcanic.omit_ctrl_end;
+   case MESA_SHADER_FRAGMENT:
+      return !vc->shader->is_internal &&
+             !vc->shader->data.fs.gpl_epilogue &&
+             !vc->shader->data.volcanic.omit_ctrl_end;
+   default:
+      return false;
+   }
+}
+
+/* Prefer a hardware constant, then the stage's shared constant pool (keeping
+ * trailing headroom for draw stages), falling back to an inline LIMM on draw
+ * stages when the pool or SH headroom is exhausted.
  */
 static bool vemit_const_u32(struct vemit_ctx *vc,
                             uint32_t val,
@@ -5427,7 +5518,8 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
       return true;
    }
 
-   if (vc->shader->stage != MESA_SHADER_COMPUTE) {
+   const bool is_compute = vc->shader && vc->shader->stage == MESA_SHADER_COMPUTE;
+   if (!vshader_uses_const_pool(vc)) {
       if (vemit_find_slot_const(vc, val, out))
          return true;
       *out = vemit_alloc_slot(vc);
@@ -5443,23 +5535,35 @@ static bool vemit_const_u32(struct vemit_ctx *vc,
       }
    }
 
+   const unsigned sh_limit =
+      is_compute ? 512U : (512U - PCO_VOLCANIC_CONST_POOL_HEADROOM);
+   unsigned sh_start = common->const_pool_sh_start;
    if (common->const_pool_count == 0U) {
+      sh_start = common->shareds;
       /* Preserve sh4..sh7 WGID spill BO layout if WorkGroupID is used. */
-      if (common->sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U &&
-          common->shareds < 8U) {
-         common->shareds = 8U;
+      if (is_compute &&
+          common->sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U &&
+          sh_start < 8U) {
+         sh_start = 8U;
       }
-      common->const_pool_sh_start = common->shareds;
    }
 
+   const unsigned sh_idx = sh_start + common->const_pool_count;
    if (common->const_pool_count >= PCO_VOLCANIC_MAX_CONST_POOL ||
-       common->const_pool_sh_start + common->const_pool_count >= 512U) {
-      return false;
+       sh_idx < common->shareds ||
+       sh_idx >= sh_limit) {
+      if (is_compute)
+         return false;
+      if (vemit_find_slot_const(vc, val, out))
+         return true;
+      *out = vemit_alloc_slot(vc);
+      return vemit_limm(vc, val, *out);
    }
 
+   if (common->const_pool_count == 0U)
+      common->const_pool_sh_start = sh_start;
    const unsigned idx = common->const_pool_count++;
    common->const_pool[idx] = val;
-   const unsigned sh_idx = common->const_pool_sh_start + idx;
    if (common->shareds <= sh_idx)
       common->shareds = sh_idx + 1U;
 
