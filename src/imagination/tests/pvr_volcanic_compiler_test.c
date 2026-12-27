@@ -2819,7 +2819,7 @@ static void compile_and_check_minimal_shaders(pco_ctx *ctx, bool expect_encoded)
                             e.cc == PCO_VOLCANIC_CC_EXEC_MASK &&
                             e.sf == PCO_VOLCANIC_SF_1 &&
                             e.fence_set == 1U &&
-                            e.fence_wait == 1U);
+                            (e.fence_wait == 1U || e.fence_wait == 3U));
                      saw_uvsw_endtask = true;
                   }
                } else if (fam == PCO_VOLCANIC_FAM_MOV) {
@@ -7406,16 +7406,13 @@ static void test_volcanic_graphics_constant_moves(pco_ctx *ctx, mesa_shader_stag
       assert(output.op == PCO_VOLCANIC_EMI_UVSW_WRITE &&
              output.src1.bank == PCO_VOLCANIC_BANK_SLOT && output.src1.index == load.dst);
       /* slot_const reuse hits c78 (0x3d800000) in its live SLOT, eliminating
-       * both the redundant LIMM and the lazy D0 drain. Because W1 from the
-       * earlier copy is still active, vemit_emi drains W1 (fs=0, fw=2) before
-       * the 1-dword UVSW_WRITE_EMIT_ENDTASK.
+       * both the redundant LIMM and the lazy D0 drain. Because only W1 from
+       * the earlier copy is active, vemit_emi folds the W1 wait directly into
+       * the 1-dword UVSW_WRITE_EMIT_ENDTASK (fence_wait=3).
        */
-      struct pco_volcanic_ctrl w1_drain;
-      EXPECT_PACKET(&stream, ctrl, w1_drain);
-      assert(w1_drain.op == PCO_VOLCANIC_CTRL_NOP &&
-             w1_drain.fence_set == 0 && w1_drain.fence_wait == 2);
       EXPECT_PACKET(&stream, emi, output);
       assert(output.op == PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK &&
+             output.fence_wait == 3U &&
              output.src1.bank == PCO_VOLCANIC_BANK_SLOT && output.src1.index == slot_c78);
    }
    expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 0);
@@ -7483,6 +7480,95 @@ static void test_volcanic_graphics_uvsw_slot_eviction_drain(pco_ctx *ctx)
    expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 0);
    assert(stream.count == 0);
    ralloc_free(nir.shader);
+}
+
+static void test_volcanic_vs_endtask_fw_fold(pco_ctx *ctx)
+{
+   /* Encoding roundtrip: fw=3 stays 1-dword when src1 fits in W0; cc != EXEC_MASK rejected. */
+   uint32_t enc[4];
+   struct pco_volcanic_emi emi_ok = {
+      .op = PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK,
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .sf = PCO_VOLCANIC_SF_1,
+      .fence_set = 1U,
+      .fence_wait = 3U,
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_IMM, 3),
+      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0),
+      .dst = pco_vreg_none(),
+   };
+   unsigned elen = pco_volcanic_encode_emi(&emi_ok, enc);
+   test_check(elen == 1U && enc[0] == 0x8a2745baU, "endtask fw=3 1-dw encoding");
+   struct pco_volcanic_emi dec;
+   unsigned dlen = 0;
+   test_check(pco_volcanic_decode_emi(enc, elen, &dec, &dlen) &&
+                 dlen == 1U && dec.fence_wait == 3U && dec.fence_set == 1U,
+              "endtask fw=3 decode roundtrip");
+   emi_ok.cc = PCO_VOLCANIC_CC_ALWAYS;
+   test_check(pco_volcanic_encode_emi(&emi_ok, enc) == 0U,
+              "endtask fw=3 cc=ALWAYS rejected");
+
+   /* active_wf = 0 (idle), 1 (W0 active), 2 (W1 active via async UVSW_WRITE W2). */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_vs_endtask_fw_fold");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 4;
+      shader->data.common.vtxins = 2;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *block = pco_block_create(func);
+      block->cf_node.parent = &func->cf_node;
+      list_addtail(&block->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref vi0 = pco_ref_hwreg(0, PCO_REG_CLASS_VTXIN);
+      pco_ref vi1 = pco_ref_hwreg(1, PCO_REG_CLASS_VTXIN);
+      if (mode == 0) {
+         pco_uvsw_write_emit_endtask(&b, vi0, pco_ref_imm8(3));
+      } else if (mode == 1) {
+         pco_fadd(&b, r0, vi0, vi1);
+         pco_uvsw_write_emit_endtask(&b, r0, pco_ref_imm8(3));
+      } else {
+         /* W0 from first FOP, W1 from second FOP consumed by UVSW_WRITE W2. */
+         pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+         pco_fadd(&b, r0, vi0, vi1);
+         pco_fadd(&b, r1, r0, vi1);
+         pco_uvsw_write(&b, r1, pco_ref_imm8(2));
+         pco_uvsw_write_emit_endtask(&b, r0, pco_ref_imm8(3));
+      }
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(ctx, shader), "vs_endtask_fw_fold encode");
+      const uint32_t *words = shader->binary.data;
+      const unsigned ndw = shader->binary.size / sizeof(uint32_t);
+      unsigned off = 0, nop_w2 = 0, saw_endtask = 0;
+      while (off < ndw) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+         unsigned len = pco_volcanic_packet_len(words + off, ndw - off);
+         if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl c;
+            test_check(pco_volcanic_decode_ctrl(words + off, ndw - off, &c, NULL), "decode ctrl");
+            if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait == 2U && c.fence_set == 0U)
+               nop_w2++;
+         } else if (fam == PCO_VOLCANIC_FAM_EMI) {
+            struct pco_volcanic_emi e;
+            test_check(pco_volcanic_decode_emi(words + off, ndw - off, &e, NULL), "decode emi");
+            if (e.op == PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK) {
+               const unsigned expect_fw = (mode == 2) ? 3U : 1U;
+               test_check(len == 1U && e.sf == PCO_VOLCANIC_SF_1 &&
+                             e.fence_set == 1U && e.fence_wait == expect_fw,
+                          "vs_endtask_fw_fold endtask fw");
+               saw_endtask++;
+            }
+         }
+         off += len;
+      }
+      test_check(nop_w2 == 0U && saw_endtask == 1U, "vs_endtask_fw_fold zero nop_w2");
+      ralloc_free(nir.shader);
+   }
+   printf("PASS: volcanic_vs_endtask_fw_fold (active_wf=0,1->fw1, active_wf=2->fw3 1-dw, 0 CTRL.NOP W2)\n");
 }
 
 static void test_volcanic_graphics_sh_const_pool(pco_ctx *ctx,
@@ -13412,7 +13498,8 @@ static void validate_and_measure_volcanic_gfx(pco_shader *shader,
             st->uvsw_write_ops++;
          } else if (e.op == PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK) {
             test_check(len == 1U && e.sf == PCO_VOLCANIC_SF_1 &&
-                          e.fence_set == 1U && e.fence_wait == 1U,
+                          e.fence_set == 1U &&
+                          (e.fence_wait == 1U || e.fence_wait == 3U),
                        "UVSW_WRITE_EMIT_ENDTASK compact encoding");
             st->uvsw_endtask_ops++;
          } else if ((unsigned)e.op < (unsigned)PCO_VOLCANIC_EMI_ISP_READ_DEPTH) {
@@ -14931,8 +15018,14 @@ static void test_volcanic_async_smp_pipelining(pco_ctx *ctx)
       }
       test_check(samples == (taps ? 5 : 2), "async_smp preserves all reads");
       if (taps) {
-         /* Cap=3 batches 5 taps into 3+2; RA may reuse an earlier coordinate. */
-         test_check(dependent ? d0_drains == 5 : d0_drains > 0 && d0_drains <= 3,
+         /* Cap=3 batches 5 taps into 3+2 (or 2-wide inside an 8-temp 60-wave
+          * bucket where 3x3 coord regs cannot all coexist); RA may reuse an
+          * earlier coordinate.
+          */
+         const unsigned max_drains =
+            shader->data.common.temps <= 8U ? 4U : 3U;
+         test_check(dependent ? d0_drains == 5
+                              : d0_drains > 0 && d0_drains <= max_drains,
                     "async_smp tap drains");
          test_check(!shader->data.common.spilled_temps, "async_smp no spills");
       } else if (!dependent) {
@@ -20312,6 +20405,7 @@ static void test_volcanic_gfx_bit_mov_d1_pingpong(pco_ctx *ctx);
 static void test_volcanic_compute_tap_batch(pco_ctx *ctx);
 static void test_volcanic_compute_stmov_wf_pingpong(pco_ctx *ctx);
 static void test_volcanic_compute_ldmov_wf_fold(pco_ctx *ctx);
+static void test_volcanic_smp_narrow_components(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
@@ -20442,6 +20536,7 @@ int main(void)
    test_volcanic_graphics_floor(volcanic_ctx, MESA_SHADER_FRAGMENT);
    test_volcanic_graphics_constant_moves(volcanic_ctx, MESA_SHADER_VERTEX);
    test_volcanic_graphics_uvsw_slot_eviction_drain(volcanic_ctx);
+   test_volcanic_vs_endtask_fw_fold(volcanic_ctx);
    test_volcanic_graphics_constant_moves(volcanic_ctx, MESA_SHADER_FRAGMENT);
    test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_VERTEX, false, false, false);
    test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_VERTEX, true, false, false);
@@ -20494,6 +20589,7 @@ int main(void)
    test_volcanic_compute_tap_batch(volcanic_ctx);
    test_volcanic_compute_stmov_wf_pingpong(volcanic_ctx);
    test_volcanic_compute_ldmov_wf_fold(volcanic_ctx);
+   test_volcanic_smp_narrow_components(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);
@@ -28929,4 +29025,168 @@ test_volcanic_compute_ldmov_wf_fold(pco_ctx *ctx)
       test_check(unsetenv("PVR_VOLCANIC_WF_MODE") == 0, "restore unset wf mode");
    }
    printf("PASS: volcanic_compute_ldmov_wf_fold (BIT/FOP/COND W1->LDMOV fw=2 0 NOP; W0/D0/legacy drained)\n");
+}
+
+static unsigned
+count_nir_smp_comps(nir_shader *nir, nir_intrinsic_op op, unsigned *out_count)
+{
+   unsigned comps = 0U;
+   unsigned count = 0U;
+   nir_foreach_block (block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != op)
+            continue;
+         comps = (op == nir_intrinsic_smp_raw_pco)
+                    ? nir_intrinsic_enabled_channels(intr)
+                    : intr->def.num_components;
+         count++;
+      }
+   }
+   if (out_count)
+      *out_count = count;
+   return comps;
+}
+
+static void test_volcanic_smp_narrow_components(pco_ctx *ctx)
+{
+   static const struct {
+      const char *name;
+      enum glsl_sampler_dim dim;
+      unsigned read_mask;
+      unsigned expect_comps;
+      bool is_shadow;
+      bool is_tg4;
+   } cases[] = {
+      { "x_only",      GLSL_SAMPLER_DIM_2D, 0x1U, 1U, false, false },
+      { "xy",          GLSL_SAMPLER_DIM_2D, 0x3U, 2U, false, false },
+      { "z_only",      GLSL_SAMPLER_DIM_2D, 0x4U, 3U, false, false },
+      { "w_only",      GLSL_SAMPLER_DIM_2D, 0x8U, 4U, false, false },
+      { "dref_x",      GLSL_SAMPLER_DIM_2D, 0x1U, 1U, true,  false },
+      { "shadow_1d_x", GLSL_SAMPLER_DIM_1D, 0x1U, 1U, true,  false },
+      { "no_uses",     GLSL_SAMPLER_DIM_2D, 0x0U, 4U, false, false },
+      { "tg4_z",       GLSL_SAMPLER_DIM_2D, 0x1U, 3U, false, true  },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "smp_narrow_%s",
+                                                     cases[i].name);
+      b.shader->info.internal = false;
+      nir_tex_instr *tex =
+         nir_tex_instr_create(b.shader,
+                              cases[i].is_tg4 ? 1 : (cases[i].is_shadow ? 3 : 2));
+      tex->op = cases[i].is_tg4 ? nir_texop_tg4 : nir_texop_txl;
+      tex->sampler_dim = cases[i].dim;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = (cases[i].dim == GLSL_SAMPLER_DIM_1D) ? 1 : 2;
+      tex->texture_index = tex->sampler_index = pco_pack_desc(0, 0);
+      tex->is_shadow = cases[i].is_shadow;
+      tex->component = cases[i].is_tg4 ? 2U : 0U;
+      unsigned s = 0U;
+      tex->src[s++] = nir_tex_src_for_ssa(
+         nir_tex_src_coord,
+         (cases[i].dim == GLSL_SAMPLER_DIM_1D)
+            ? nir_imm_float(&b, 0.5f)
+            : nir_imm_vec2(&b, 0.5f, 0.25f));
+      if (!cases[i].is_tg4)
+         tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      if (cases[i].is_shadow) {
+         tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_comparator,
+                                           nir_imm_float(&b, 0.5f));
+      }
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      if (cases[i].read_mask) {
+         unsigned nc = util_bitcount(cases[i].read_mask);
+         nir_def *used = nir_channels(&b, &tex->def, cases[i].read_mask);
+         nir_store_output(&b, used, nir_imm_int(&b, 0),
+                          .base = 0,
+                          .component = 0,
+                          .src_type = nir_type_float32,
+                          .write_mask = BITFIELD_MASK(nc),
+                          .io_semantics.location = VARYING_SLOT_VAR0,
+                          .io_semantics.num_slots = 1);
+      }
+
+      pco_data data = { 0 };
+      test_check(pco_nir_lower_tex(b.shader, &data, ctx), "lower tex narrow");
+      nir_validate_shader(b.shader, "smp_narrow");
+
+      unsigned count = 0U;
+      nir_intrinsic_op op = cases[i].is_tg4 ? nir_intrinsic_smp_raw_pco
+                                            : nir_intrinsic_smp_pco;
+      unsigned got = count_nir_smp_comps(b.shader, op, &count);
+      test_check(count == 1U && got == cases[i].expect_comps,
+                 "unexpected narrowed smp component count");
+      if (cases[i].is_shadow && cases[i].dim == GLSL_SAMPLER_DIM_1D) {
+         unsigned atst_count = 0U;
+         count_nir_smp_comps(b.shader, nir_intrinsic_alphatst_pco, &atst_count);
+         test_check(atst_count == 1U, "shadow_1d_x emits single alphatst");
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Verify encoded ISA_SMP chan field matches 0..3 for 1..4 components. */
+   for (unsigned comps = 1U; comps <= 4U; comps++) {
+      struct pco_volcanic_smp in = {
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_1,
+         .dmn = 1U,
+         .lodm = 1U,
+         .chan = (uint8_t)(comps - 1U),
+         .sb_mode = 3U,
+         .fcnorm = true,
+         .pplod = true,
+         .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
+         .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 4U),
+         .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4U),
+         .lod = pco_vreg_none(),
+      };
+      uint32_t words[4] = { 0 };
+      test_check(pco_volcanic_encode_smp(&in, words) == 3U, "encode narrowed smp");
+      struct pco_volcanic_smp dec = { 0 };
+      unsigned len = 0U;
+      test_check(pco_volcanic_decode_smp(words, 3U, &dec, &len) &&
+                 len == 3U && dec.chan == comps - 1U,
+                 "decode narrowed smp chan");
+   }
+
+   /* Verify image_load narrows to 1 component when only .x is read. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "img_load_narrow");
+      b.shader->info.internal = false;
+      nir_def *desc = nir_imm_ivec3(&b, 0, 0, 0);
+      nir_def *load =
+         nir_image_deref_load(&b, 4, 32,
+                              desc,
+                              nir_imm_ivec4(&b, 1, 2, 0, 0),
+                              nir_imm_int(&b, 0),
+                              nir_imm_int(&b, 0),
+                              .image_dim = GLSL_SAMPLER_DIM_2D,
+                              .format = PIPE_FORMAT_NONE);
+      nir_def *x = nir_channel(&b, load, 0);
+      nir_store_ssbo(&b, x, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                     .write_mask = 0x1, .access = ACCESS_COHERENT);
+      pco_data data = { 0 };
+      pco_binding_data img_bind = { .used = true };
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = 1;
+      data.common.desc_sets[0].bindings = &img_bind;
+      test_check(pco_nir_lower_images(b.shader, &data, ctx), "lower image load narrow");
+      nir_validate_shader(b.shader, "img_load_narrow");
+      unsigned count = 0U;
+      unsigned got = count_nir_smp_comps(b.shader, nir_intrinsic_smp_pco, &count);
+      test_check(count == 1U && got == 1U, "image_load narrowed to 1 component");
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: volcanic_smp_narrow_components (x/xy/z/w/dref/shadow_1d/no_uses/tg4/img_load + ISA chan 0..3)\n");
 }

@@ -459,6 +459,41 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
    return inserted;
 }
 
+void
+vk_pipeline_cache_evict_object(struct vk_pipeline_cache *cache,
+                               struct vk_pipeline_cache_object *object)
+{
+   if (cache == NULL || object == NULL || cache->object_cache == NULL)
+      return;
+
+   uint32_t hash = object_key_hash(object);
+   bool removed = false;
+
+   vk_pipeline_cache_lock(cache);
+   struct set_entry *entry =
+      _mesa_set_search_pre_hashed(cache->object_cache, hash, object);
+   if (entry && entry->key == (const void *)object) {
+      _mesa_set_remove(cache->object_cache, entry);
+      removed = true;
+   }
+   vk_pipeline_cache_unlock(cache);
+
+   if (!removed)
+      return;
+
+   struct disk_cache *disk_cache = get_disk_cache(cache);
+   if (!cache->skip_disk_cache && disk_cache) {
+      cache_key cache_key;
+      disk_cache_compute_key(disk_cache, object->key_data,
+                             object->key_size, cache_key);
+      disk_cache_remove(disk_cache, cache_key);
+   }
+
+   /* Drop the reference owned by the cache */
+   if (!cache->weak_ref)
+      vk_pipeline_cache_object_unref(cache->base.device, object);
+}
+
 struct vk_pipeline_cache_object *
 vk_pipeline_cache_create_and_insert_object(struct vk_pipeline_cache *cache,
                                            const void *key_data, uint32_t key_size,

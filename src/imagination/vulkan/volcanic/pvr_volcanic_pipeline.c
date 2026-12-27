@@ -6833,6 +6833,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                pPipelines[i] = pvr_volcanic_pipeline_to_handle(pipeline);
                continue;
             }
+            vk_pipeline_cache_evict_object(cache, obj);
             vk_pipeline_cache_object_unref(&device->vk, obj);
          }
       }
@@ -9373,6 +9374,7 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                return res;
             }
          }
+         vk_pipeline_cache_evict_object(cache, obj);
          vk_pipeline_cache_object_unref(&device->vk, obj);
       }
    }
@@ -9951,6 +9953,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                return res;
             }
          }
+         vk_pipeline_cache_evict_object(cache, obj);
          vk_pipeline_cache_object_unref(&device->vk, obj);
       }
    }
@@ -10509,12 +10512,14 @@ static VkResult pvr_volcanic_gpl_get_vs_prolog(
       if (obj) {
          struct vk_raw_data_cache_object *raw =
             container_of(obj, struct vk_raw_data_cache_object, base);
+         bool corrupt = true;
          if (raw->data_size >= sizeof(struct pvr_volcanic_gpl_prolog_cache_hdr)) {
             const struct pvr_volcanic_gpl_prolog_cache_hdr *hdr = raw->data;
             if (hdr->magic == PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC &&
                 hdr->version == PVR_VOLCANIC_CACHE_VERSION &&
                 hdr->binary_size > 0U &&
                 sizeof(*hdr) + hdr->binary_size == raw->data_size) {
+               corrupt = false;
                uint8_t *copy = ralloc_size(mem_ctx, hdr->binary_size);
                if (copy) {
                   memcpy(copy, (const uint8_t *)(hdr + 1), hdr->binary_size);
@@ -10539,6 +10544,8 @@ static VkResult pvr_volcanic_gpl_get_vs_prolog(
                }
             }
          }
+         if (corrupt)
+            vk_pipeline_cache_evict_object(cache, obj);
          vk_pipeline_cache_object_unref(&device->vk, obj);
       }
    }
@@ -10804,12 +10811,14 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
       if (obj) {
          struct vk_raw_data_cache_object *raw =
             container_of(obj, struct vk_raw_data_cache_object, base);
+         bool corrupt = true;
          if (raw->data_size >= sizeof(struct pvr_volcanic_gpl_epilog_cache_hdr)) {
             const struct pvr_volcanic_gpl_epilog_cache_hdr *hdr = raw->data;
             if (hdr->magic == PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC &&
                 hdr->version == PVR_VOLCANIC_CACHE_VERSION &&
                 hdr->binary_size > 0U &&
                 sizeof(*hdr) + hdr->binary_size == raw->data_size) {
+               corrupt = false;
                uint8_t *copy = ralloc_size(mem_ctx, hdr->binary_size);
                if (copy) {
                   memcpy(copy, (const uint8_t *)(hdr + 1), hdr->binary_size);
@@ -10821,6 +10830,8 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
                }
             }
          }
+         if (corrupt)
+            vk_pipeline_cache_evict_object(cache, obj);
          vk_pipeline_cache_object_unref(&device->vk, obj);
       }
    }
@@ -12687,6 +12698,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                   continue;
                }
             }
+            vk_pipeline_cache_evict_object(cache, obj);
             vk_pipeline_cache_object_unref(&device->vk, obj);
          }
       }
