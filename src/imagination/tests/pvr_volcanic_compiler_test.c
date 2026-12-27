@@ -15769,6 +15769,101 @@ static void test_volcanic_smp_war_avoid(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+static void test_volcanic_smp_war_dead_hole(pco_ctx *ctx)
+{
+   void *mem_ctx = ralloc_context(NULL);
+
+   /* Reproduce the 3-tap SMP pattern where the 3rd tap's scalar intermediate
+    * overlaps the aggregate live range of its own 5-wide coord vector (because
+    * lanes 0..1 are written before the intermediate dies), leaving zero free
+    * registers outside the first two taps' coord ranges even though lanes 2..4
+    * of the 3rd tap are still dead.
+    */
+   for (unsigned off = 0U; off < 2U; ++off) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_war_dead_hole");
+      pco_shader *shader = b.func->parent_shader;
+      shader->stage = MESA_SHADER_FRAGMENT;
+      shader->data.volcanic.disable_smp_war_pin = (off == 1U);
+      const pco_ref drc = pco_ref_drc(PCO_DRC_0);
+      const pco_ref sh_img = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4U);
+      const pco_ref sh_smp = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_SHARED, 4U);
+      const pco_ref sh_a = pco_ref_hwreg(8U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh_b = pco_ref_hwreg(9U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh_c = pco_ref_hwreg(10U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh_d = pco_ref_hwreg(11U, PCO_REG_CLASS_SHARED);
+
+      pco_ref res[3];
+      for (unsigned k = 0U; k < 3U; ++k) {
+         pco_ref c_in[5];
+         if (k == 2U) {
+            /* Two-use scalar intermediates whose live ranges overlap the
+             * earliest component defs of tap 2's coord vector.
+             */
+            pco_ref t0 = pco_ref_new_ssa32(b.func);
+            pco_ref t1 = pco_ref_new_ssa32(b.func);
+            pco_ref t2 = pco_ref_new_ssa32(b.func);
+            pco_fmul(&b, t0, sh_a, sh_b);
+            pco_fmul(&b, t1, sh_c, sh_d);
+            pco_fmad(&b, t2, sh_a, t1, sh_d);
+            c_in[0] = pco_ref_new_ssa32(b.func);
+            c_in[1] = pco_ref_new_ssa32(b.func);
+            pco_fmad(&b, c_in[0], sh_b, t0, t1);
+            pco_fmad(&b, c_in[1], sh_c, t0, t2);
+            for (unsigned i = 2U; i < 5U; ++i) {
+               c_in[i] = pco_ref_new_ssa32(b.func);
+               pco_mbyp(&b, c_in[i], pco_ref_hwreg(12U + i, PCO_REG_CLASS_SHARED));
+            }
+         } else {
+            for (unsigned i = 0U; i < 5U; ++i) {
+               c_in[i] = pco_ref_new_ssa32(b.func);
+               pco_fadd(&b, c_in[i], sh_a,
+                        pco_ref_hwreg(12U + k * 5U + i, PCO_REG_CLASS_SHARED));
+            }
+         }
+         pco_ref coord = pco_ref_new_ssa(b.func, 32U, 5U);
+         pco_vec(&b, coord, 5U, c_in);
+         res[k] = pco_ref_new_ssa32(b.func);
+         pco_smp(&b, res[k], drc, sh_img, coord, sh_smp, pco_ref_null(),
+                 pco_ref_imm8(1U), .dim = PCO_DIM_2D, .fcnorm = true,
+                 .array = true, .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+         pco_wdf(&b, drc);
+      }
+
+      pco_ref sum0 = pco_ref_new_ssa32(b.func);
+      pco_ref sum1 = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, sum0, res[0], res[1]);
+      pco_fadd(&b, sum1, sum0, res[2]);
+      pco_mbyp(&b, pco_ref_hwreg(0U, PCO_REG_CLASS_PIXOUT), sum1);
+      pco_nop(&b, .end = true);
+
+      /* Pin exact pressure so only dead lanes of tap 2's coord are free. */
+      pco_ra(shader);
+      test_check(pco_encode_volcanic_shader(ctx, shader),
+                 "smp_war_dead_hole encode ok");
+
+      unsigned smp_cnt = 0U, drains = 0U;
+      count_volcanic_smp_drains(shader, &smp_cnt, &drains, NULL, NULL);
+      const pco_data *sdata = pco_shader_data(shader);
+      fprintf(stderr,
+              "smp_war_dead_hole[%s]: smp=%u drains=%u temps=%u spill=%u applied=%u\n",
+              off ? "off" : "on", smp_cnt, drains, sdata->common.temps,
+              sdata->common.spilled_temps, sdata->volcanic.smp_war_pin_applied);
+      test_check(smp_cnt == 3U && sdata->common.spilled_temps == 0U &&
+                    !sdata->common.scratch,
+                 "smp_war_dead_hole preserves 3 SMPs with zero spill/scratch");
+      if (off) {
+         test_check(!sdata->volcanic.smp_war_pin_applied,
+                    "smp_war_dead_hole respects disable_smp_war_pin");
+      } else {
+         test_check(drains == 1U,
+                    "smp_war_dead_hole keeps all 3 SMPs in a single D0 batch");
+      }
+      ralloc_free(shader->nir);
+   }
+
+   ralloc_free(mem_ctx);
+}
+
 static void test_volcanic_array_tao_elision(pco_ctx *ctx)
 {
    const uint64_t saved_debug = pco_debug;
@@ -20114,6 +20209,7 @@ int main(void)
    test_volcanic_pbr_smp_schedule(volcanic_ctx);
    test_volcanic_vs_sample_schedule(volcanic_ctx);
    test_volcanic_smp_war_avoid(volcanic_ctx);
+   test_volcanic_smp_war_dead_hole(volcanic_ctx);
    test_volcanic_compute_tap_batch(volcanic_ctx);
    test_volcanic_compute_stmov_wf_pingpong(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
