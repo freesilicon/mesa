@@ -32401,11 +32401,13 @@ test_volcanic_local_shmem_vec3_addr(pco_ctx *volcanic_ctx)
       ralloc_free(nir);
    }
 
-   /* 2) global_shmem: non-coherent align<16 shared load stays capped at 64 bits. */
+   /* 2) global_shmem (non-tiled): non-coherent align<16 vec3 load_shared
+    *    vectorizes to a single 12B DMA.LD instead of an 8B+4B split.
+    */
    {
       test_check(setenv(option, "0", 1) == 0, "setenv shmem=0");
       nir_shader *nir = build_vec3_shared_load_shader(volcanic_ctx,
-                                                      "global_vec3_cap64",
+                                                      "global_vec3_b12",
                                                       3072U);
       pco_data data = { 0 };
       pco_preprocess_nir(volcanic_ctx, nir, &data);
@@ -32416,13 +32418,119 @@ test_volcanic_local_shmem_vec3_addr(pco_ctx *volcanic_ctx)
       count_shared_addr_and_width(nir, &ld_s3, &ld_sle2, &ld_g3, &ld_gle2,
                                   &ior_tag, &imad_tag);
       test_check(data.cs.global_shmem && !data.cs.local_shmem,
-                 "global_vec3_cap64 uses global_shmem");
-      test_check(ld_s3 == 0U && ld_g3 == 0U && ld_gle2 >= 2U,
-                 "global_vec3_cap64 preserves max_bits=64 split");
+                 "global_vec3_b12 uses global_shmem");
+      test_check(ld_g3 == 1U,
+                 "global_vec3_b12 emits single vec3 load_global_2x32");
+
+      init_compute_pco_data(&data, nir);
+      data.cs.global_shmem = true;
+      data.cs.workgroup_size[0] = 64U;
+      data.cs.workgroup_size[1] = 1U;
+      data.cs.workgroup_size[2] = 1U;
+      pco_shader *shader = pco_trans_nir(volcanic_ctx, nir, &data, nir);
+      assert(shader);
+      pco_process_ir(volcanic_ctx, shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      assert(!pco_shader_data(shader)->common.spilled_temps);
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      unsigned dma_ld12 = 0U, dma_ld8 = 0U;
+      for (unsigned pos = 0U, len; pos < count; pos += len) {
+         struct pco_volcanic_dma dma;
+         len = pco_volcanic_packet_len(words + pos, count - pos);
+         assert(len);
+         if (pco_volcanic_decode_dma(words + pos, len, &dma, NULL) &&
+             dma.op == PCO_VOLCANIC_DMA_LD &&
+             dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM) {
+            if (dma.burst_bytes.index == 12U)
+               dma_ld12++;
+            else if (dma.burst_bytes.index == 8U)
+               dma_ld8++;
+         }
+      }
+      test_check(dma_ld12 == 1U && dma_ld8 == 0U,
+                 "global_vec3_b12 encodes single 12B DMA.LD (no 8+4 split)");
       ralloc_free(nir);
    }
 
-   /* 3) Fallback guard: base_bytes + ALIGN_POT(shared_size, 16) > 0x10000
+   /* 3) global_shmem (tiled/looping GEMM): keep max_bits=64 cap both when
+    *    load_shared is inside a loop and when shared_load_pairs is set.
+    */
+   {
+      test_check(setenv(option, "0", 1) == 0, "setenv shmem=0 loop");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+         "global_vec3_loop_cap64");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64U;
+      b.shader->info.workgroup_size[1] = 1U;
+      b.shader->info.workgroup_size[2] = 1U;
+      b.shader->info.shared_size = 3072U;
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *trip = nir_load_global_2x32(
+         &b, 1, 32, nir_vec2(&b, nir_imm_int(&b, 0U), nir_imm_int(&b, 2U)),
+         .align_mul = 4);
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "k");
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0U), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0U), 1);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *k = nir_load_var(&b, iv);
+      nir_push_if(&b, nir_uge(&b, k, trip));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_def *base = nir_iadd_imm(&b, nir_imul_imm(&b, nir_iadd(&b, lid, k), 12U), 12U);
+      nir_def *c0 = nir_load_shared(&b, 1, 32, base, .align_mul = 4);
+      nir_def *c1 = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, base, 4U), .align_mul = 4);
+      nir_def *c2 = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, base, 8U), .align_mul = 4);
+      nir_def *sum = nir_iadd(&b, nir_load_var(&b, acc),
+                              nir_iadd(&b, nir_iadd(&b, c0, c1), c2));
+      nir_store_var(&b, acc, sum, 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, k, 1U), 1);
+      nir_pop_loop(&b, loop);
+      nir_store_global_2x32(&b, nir_load_var(&b, acc),
+                            nir_vec2(&b, nir_ishl_imm(&b, lid, 2U), nir_imm_int(&b, 1)),
+                            .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+
+      unsigned ld_s3, ld_sle2, ld_g3, ld_gle2, ior_tag, imad_tag;
+      count_shared_addr_and_width(b.shader, &ld_s3, &ld_sle2, &ld_g3, &ld_gle2,
+                                  &ior_tag, &imad_tag);
+      test_check(data.cs.global_shmem && !data.cs.local_shmem,
+                 "global_vec3_loop_cap64 uses global_shmem");
+      test_check(ld_s3 == 0U && ld_g3 == 0U && ld_gle2 >= 2U,
+                 "global_vec3_loop_cap64 preserves max_bits=64 split");
+      ralloc_free(b.shader);
+   }
+   {
+      test_check(setenv(option, "0", 1) == 0, "setenv shmem=0 tiled");
+      nir_shader *nir = build_vec3_shared_load_shader(volcanic_ctx,
+                                                      "global_vec3_tiled_cap64",
+                                                      3072U);
+      pco_data data = { 0 };
+      data.volcanic.shared_load_pairs = 6U;
+      pco_preprocess_nir(volcanic_ctx, nir, &data);
+      pco_lower_nir(volcanic_ctx, nir, &data);
+      pco_postprocess_nir(volcanic_ctx, nir, &data);
+
+      unsigned ld_s3, ld_sle2, ld_g3, ld_gle2, ior_tag, imad_tag;
+      count_shared_addr_and_width(nir, &ld_s3, &ld_sle2, &ld_g3, &ld_gle2,
+                                  &ior_tag, &imad_tag);
+      test_check(data.cs.global_shmem && !data.cs.local_shmem,
+                 "global_vec3_tiled_cap64 uses global_shmem");
+      test_check(ld_s3 == 0U && ld_g3 == 0U && ld_gle2 >= 2U,
+                 "global_vec3_tiled_cap64 preserves max_bits=64 split");
+      ralloc_free(nir);
+   }
+
+   /* 4) Fallback guard: base_bytes + ALIGN_POT(shared_size, 16) > 0x10000
     *    must keep bitwise OR 0x10000.
     */
    {
@@ -32452,5 +32560,5 @@ test_volcanic_local_shmem_vec3_addr(pco_ctx *volcanic_ctx)
       assert(unsetenv(option) == 0);
    }
 
-   printf("PASS: volcanic_local_shmem_vec3_addr (vec3 LDMOV count=3, global max_bits=64, additive tag fold, 64KiB OR fallback)\n");
+   printf("PASS: volcanic_local_shmem_vec3_addr (vec3 LDMOV count=3, global vec3 b12, tiled/loop max_bits=64, additive tag fold, 64KiB OR fallback)\n");
 }

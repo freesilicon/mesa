@@ -865,7 +865,33 @@ static bool vectorize_short_loads(unsigned align_mul, unsigned align_offset,
 struct volcanic_packed_io_ctx {
    bool dwords_only;
    bool local_shmem;
+   bool cap_shared_load_64;
 };
+
+static bool volcanic_has_loop_shared_load(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         bool in_loop = false;
+         for (const nir_cf_node *node = block->cf_node.parent; node;
+              node = node->parent) {
+            if (node->type == nir_cf_node_loop) {
+               in_loop = true;
+               break;
+            }
+         }
+         if (!in_loop)
+            continue;
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_shared)
+               return true;
+         }
+      }
+   }
+   return false;
+}
 
 static bool vectorize_volcanic_packed_io(unsigned align_mul, unsigned align_offset,
                                         unsigned bit_size, unsigned num_components,
@@ -875,13 +901,15 @@ static bool vectorize_volcanic_packed_io(unsigned align_mul, unsigned align_offs
 {
    const struct volcanic_packed_io_ctx *ctx = data;
    const bool dwords_only = ctx && ctx->dwords_only;
-   const bool local_shmem = ctx && ctx->local_shmem;
+   const bool cap_shared_load_64 = ctx && ctx->cap_shared_load_64;
    bool shared = low->intrinsic == nir_intrinsic_load_shared ||
                  low->intrinsic == nir_intrinsic_store_shared;
-   /* Avoid extending live ranges for global-backed shared tiles with strided
-    * loads; flat-local LDMOV supports 1..4 dwords natively at 4B alignment.
+   /* Keep tiled/looping global-backed shared loads with strided alignment
+    * capped at 64 bits to limit live-range pressure across FMAs; allow
+    * 128-bit vectorization (e.g. 12B vec3 DMA.LD) on flat-local LDMOV and
+    * non-tiled global-backed shaders.
     */
-   unsigned max_bits = !local_shmem &&
+   unsigned max_bits = cap_shared_load_64 &&
                        low->intrinsic == nir_intrinsic_load_shared &&
                        !(nir_intrinsic_access(low) & ACCESS_COHERENT) &&
                        nir_combined_align(align_mul, align_offset) < 16 ? 64 : 128;
@@ -4051,6 +4079,12 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       struct volcanic_packed_io_ctx packed_io_ctx = {
          .dwords_only = false,
          .local_shmem = local_shmem,
+         .cap_shared_load_64 =
+            !local_shmem &&
+            (data->volcanic.shared_load_pairs ||
+             data->volcanic.stream_shared_loads ||
+             data->volcanic.schedule_for_pressure ||
+             volcanic_has_loop_shared_load(nir)),
       };
       NIR_PASS(_, nir, nir_opt_load_store_vectorize,
                &(nir_load_store_vectorize_options){
