@@ -1950,6 +1950,11 @@ struct pvr_volcanic_stage_desc_template {
    bool xfb_active : 1;
    bool dyn_patches_sorted_valid : 1;
    uint64_t static_gen;
+   uint64_t scratch_addr;
+   uint64_t spill_addr;
+   uint64_t sg_shmem_addr;
+   uint32_t scratch_stride;
+   uint32_t spill_stride;
 };
 
 static_assert(PVR_MAX_DESCRIPTOR_SETS <= 8U,
