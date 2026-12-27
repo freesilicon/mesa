@@ -7979,15 +7979,18 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       !data->volcanic.stream_shared_loads &&
       !data->volcanic.stream_packed_mma &&
       pco_nir_has_high_reg_pressure(nir, 52U);
-   const bool volcanic_fs_pressure_retry =
-      volcanic && nir->info.stage == MESA_SHADER_FRAGMENT && !internal &&
-      data->volcanic.high_reg_pressure && data->volcanic.temp_limit == 64U;
+   const bool volcanic_draw_pressure_retry =
+      volcanic &&
+      (nir->info.stage == MESA_SHADER_FRAGMENT ||
+       nir->info.stage == MESA_SHADER_VERTEX) &&
+      !internal && data->volcanic.high_reg_pressure &&
+      data->volcanic.temp_limit > 0U;
    if (!data->volcanic.loop_pressure &&
        (volcanic_cs_barrier || volcanic_nonbarrier_cs_pressure ||
-        volcanic_fs_pressure_retry)) {
+        volcanic_draw_pressure_retry)) {
       NIR_PASS(_, nir, pco_nir_sink_to_lca);
       NIR_PASS(_, nir, pco_nir_schedule_high_pressure_blocks);
-      if (!volcanic_fs_pressure_retry) {
+      if (!volcanic_draw_pressure_retry) {
          bool rematerialized = false;
          NIR_PASS(rematerialized, nir, pco_nir_remat_loop_inputs);
          if (rematerialized) {
@@ -8007,14 +8010,20 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NIR_PASS(_, nir, nir_opt_dce);
          }
       }
-      if (volcanic_nonbarrier_cs_pressure || volcanic_fs_pressure_retry) {
+      if (volcanic_nonbarrier_cs_pressure || volcanic_draw_pressure_retry) {
+         const unsigned remat_thresh =
+            volcanic_draw_pressure_retry
+               ? (data->volcanic.temp_limit > 8U
+                     ? data->volcanic.temp_limit - 8U
+                     : data->volcanic.temp_limit)
+               : 56U;
          bool remat_lt = false;
-         NIR_PASS(remat_lt, nir, pco_nir_remat_live_through, 56U);
+         NIR_PASS(remat_lt, nir, pco_nir_remat_live_through, remat_thresh);
          if (remat_lt)
             NIR_PASS(_, nir, nir_opt_dce);
       }
       data->volcanic.high_reg_pressure =
-         volcanic_fs_pressure_retry || pco_nir_has_high_reg_pressure(nir, 52U);
+         volcanic_draw_pressure_retry || pco_nir_has_high_reg_pressure(nir, 52U);
    }
 
    if (volcanic && nir->info.stage == MESA_SHADER_FRAGMENT)

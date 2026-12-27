@@ -467,6 +467,18 @@ static inline unsigned pco_volcanic_compute_occ_bucket(unsigned temps)
    return 480U / ALIGN_POT(MAX2(temps, 1U), 8U);
 }
 
+static inline unsigned pco_volcanic_next_occ_cliff_limit(unsigned temps)
+{
+   const unsigned aligned = ALIGN_POT(MAX2(temps, 1U), 8U);
+   if (aligned <= 40U || aligned > 128U)
+      return 0U;
+   const unsigned prev = aligned - 8U;
+   if (pco_volcanic_compute_occ_bucket(prev) >
+       pco_volcanic_compute_occ_bucket(aligned))
+      return prev;
+   return 0U;
+}
+
 static inline bool
 pco_volcanic_accept_cross_block_load_merge(const pco_data *baseline,
                                            const pco_data *merged)

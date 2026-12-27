@@ -7678,16 +7678,16 @@ pvr_volcanic_setup_gpl_fs_data(struct pvr_volcanic_pipeline *pipeline,
 }
 
 static nir_shader *
-pvr_volcanic_save_fs_pre_pp(const nir_shader *fs_nir,
-                            const pco_data *fs_data,
-                            pco_data *pre_pp_data,
-                            void *mem_ctx)
+pvr_volcanic_save_draw_pre_pp(const nir_shader *nir,
+                              const pco_data *data,
+                              pco_data *pre_pp_data,
+                              void *mem_ctx)
 {
-   if (!fs_nir || fs_nir->info.internal)
+   if (!nir || nir->info.internal)
       return NULL;
-   nir_shader *clone = nir_shader_clone(mem_ctx, fs_nir);
+   nir_shader *clone = nir_shader_clone(mem_ctx, nir);
    if (clone)
-      pvr_volcanic_save_draw_desc_data(pre_pp_data, fs_data, mem_ctx);
+      pvr_volcanic_save_draw_desc_data(pre_pp_data, data, mem_ctx);
    return clone;
 }
 
@@ -7717,10 +7717,12 @@ pvr_volcanic_compile_fragment_with_retry(
       return shader;
 
    const pco_data *sdata = pco_shader_data(shader);
-   if (sdata->common.temps < 65U || sdata->common.temps > 72U ||
-       sdata->common.spilled_temps != 0U)
+   const unsigned tgt = pco_volcanic_next_occ_cliff_limit(sdata->common.temps);
+   if (tgt < 40U || sdata->common.spilled_temps != 0U)
       return shader;
 
+   const unsigned base_total = sdata->common.temps + sdata->common.vtxins;
+   const unsigned base_shareds = sdata->common.shareds;
    const pco_range orig_view_index = pipeline->graphics.fs_view_index;
    const pco_gfx_ubo_sh orig_ubo_sh = pipeline->graphics.fs_ubo_sh;
    struct pvr_volcanic_gpl_fs_input orig_gpl_inputs[PVR_VOLCANIC_MAX_GPL_VARYINGS];
@@ -7737,7 +7739,7 @@ pvr_volcanic_compile_fragment_with_retry(
 
    pco_data retry_data = { 0 };
    pvr_volcanic_save_draw_desc_data(&retry_data, pre_pp_data, mem_ctx);
-   retry_data.volcanic.temp_limit = 64U;
+   retry_data.volcanic.temp_limit = tgt;
    retry_data.volcanic.high_reg_pressure = true;
    pco_postprocess_nir(ctx, pre_pp_nir, &retry_data);
    if (is_gpl)
@@ -7749,21 +7751,27 @@ pvr_volcanic_compile_fragment_with_retry(
    pvr_volcanic_setup_ubo_sh_spans(&retry_data, pre_pp_nir, layout,
                                    &pipeline->graphics.fs_ubo_sh);
 
-   pco_shader *retry_shader = pco_trans_nir(ctx, pre_pp_nir, &retry_data, mem_ctx);
-   if (retry_shader) {
-      pco_process_ir(ctx, retry_shader);
-      pco_encode_ir(ctx, retry_shader);
-      if (pco_shader_encode_status(retry_shader) == PCO_ENCODE_STATUS_OK) {
-         const pco_data *rdata = pco_shader_data(retry_shader);
-         if (rdata->common.temps <= 64U &&
-             rdata->common.spilled_temps == 0U &&
-             !rdata->common.scratch) {
-            ralloc_free(shader);
-            *fs_nir_inout = pre_pp_nir;
-            return retry_shader;
+   if (retry_data.common.shareds <= base_shareds ||
+       !pvr_volcanic_draw_shareds_over_budget(&retry_data)) {
+      pco_shader *retry_shader = pco_trans_nir(ctx, pre_pp_nir, &retry_data, mem_ctx);
+      if (retry_shader) {
+         pco_process_ir(ctx, retry_shader);
+         pco_encode_ir(ctx, retry_shader);
+         if (pco_shader_encode_status(retry_shader) == PCO_ENCODE_STATUS_OK) {
+            const pco_data *rdata = pco_shader_data(retry_shader);
+            const unsigned retry_total = rdata->common.temps + rdata->common.vtxins;
+            if (rdata->common.temps <= tgt &&
+                rdata->common.spilled_temps == 0U &&
+                !rdata->common.scratch &&
+                pco_volcanic_compute_occ_bucket(retry_total) >=
+                   pco_volcanic_compute_occ_bucket(base_total)) {
+               ralloc_free(shader);
+               *fs_nir_inout = pre_pp_nir;
+               return retry_shader;
+            }
          }
+         ralloc_free(retry_shader);
       }
-      ralloc_free(retry_shader);
    }
 
    pipeline->graphics.fs_view_index = orig_view_index;
@@ -7774,6 +7782,109 @@ pvr_volcanic_compile_fragment_with_retry(
       pipeline->graphics.fs_gpl_clip_xy_cf = orig_gpl_clip_xy_cf;
       memcpy(pipeline->graphics.fs_gpl_inputs, orig_gpl_inputs,
              orig_gpl_input_count * sizeof(orig_gpl_inputs[0]));
+   }
+   return shader;
+}
+
+static pco_shader *
+pvr_volcanic_compile_vertex_with_retry(
+   pco_ctx *ctx,
+   struct pvr_volcanic_pipeline *pipeline,
+   nir_shader *fs_nir,
+   struct vk_pipeline_layout *layout,
+   bool strip_psiz,
+   bool allow_psiz,
+   bool auto_allow_psiz,
+   nir_shader **vs_nir_inout,
+   pco_data *vs_data_inout,
+   nir_shader *pre_pp_nir,
+   const pco_data *pre_pp_data,
+   void *mem_ctx)
+{
+   pco_shader *shader = pco_trans_nir(ctx, *vs_nir_inout, vs_data_inout, mem_ctx);
+   if (!shader)
+      return NULL;
+   pco_process_ir(ctx, shader);
+   pco_encode_ir(ctx, shader);
+
+   if (!pre_pp_nir || (*vs_nir_inout)->info.internal ||
+       pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK)
+      return shader;
+
+   const pco_data *sdata = pco_shader_data(shader);
+   const unsigned tgt = pco_volcanic_next_occ_cliff_limit(sdata->common.temps);
+   if (tgt < 40U || sdata->common.spilled_temps != 0U)
+      return shader;
+
+   const unsigned base_total = sdata->common.temps + sdata->common.vtxins;
+   const unsigned base_shareds = sdata->common.shareds;
+   const pco_range orig_view_index = pipeline->graphics.vs_view_index;
+   const pco_gfx_ubo_sh orig_ubo_sh = pipeline->graphics.vs_ubo_sh;
+   const bool orig_has_psiz = pipeline->graphics.vs_has_psiz;
+   const bool orig_has_viewport = pipeline->graphics.vs_has_viewport;
+   const bool orig_has_layer = pipeline->graphics.vs_has_layer;
+   const uint16_t orig_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
+   const unsigned orig_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
+   const uint32_t orig_attrib_count =
+      MIN2(pipeline->graphics.vertex_attrib_count, PVR_VOLCANIC_MAX_VERTEX_ATTRIBS);
+   uint32_t orig_vi_start[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
+   uint32_t orig_vi_dwords[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
+   for (uint32_t a = 0U; a < orig_attrib_count; a++) {
+      orig_vi_start[a] = pipeline->graphics.vertex_attribs[a].vi_start;
+      orig_vi_dwords[a] = pipeline->graphics.vertex_attribs[a].vi_dwords;
+   }
+
+   pco_data retry_data = { 0 };
+   pvr_volcanic_save_draw_desc_data(&retry_data, pre_pp_data, mem_ctx);
+   retry_data.volcanic.temp_limit = tgt;
+   retry_data.volcanic.high_reg_pressure = true;
+   pco_postprocess_nir(ctx, pre_pp_nir, &retry_data);
+   if (strip_psiz)
+      pvr_volcanic_strip_output(pre_pp_nir, VARYING_SLOT_PSIZ);
+   const bool retry_allow_psiz =
+      auto_allow_psiz
+         ? (pre_pp_nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ)) != 0
+         : allow_psiz;
+   pvr_volcanic_setup_vertex_data(&retry_data, pre_pp_nir, layout, pipeline,
+                                  fs_nir, retry_allow_psiz);
+   pvr_volcanic_setup_ubo_sh_spans(&retry_data, pre_pp_nir, layout,
+                                   &pipeline->graphics.vs_ubo_sh);
+
+   if (retry_data.common.vtxins <= 128U &&
+       (retry_data.common.shareds <= base_shareds ||
+        !pvr_volcanic_draw_shareds_over_budget(&retry_data))) {
+      pco_shader *retry_shader = pco_trans_nir(ctx, pre_pp_nir, &retry_data, mem_ctx);
+      if (retry_shader) {
+         pco_process_ir(ctx, retry_shader);
+         pco_encode_ir(ctx, retry_shader);
+         if (pco_shader_encode_status(retry_shader) == PCO_ENCODE_STATUS_OK) {
+            const pco_data *rdata = pco_shader_data(retry_shader);
+            const unsigned retry_total = rdata->common.temps + rdata->common.vtxins;
+            if (rdata->common.temps <= tgt &&
+                rdata->common.spilled_temps == 0U &&
+                !rdata->common.scratch &&
+                pco_volcanic_compute_occ_bucket(retry_total) >=
+                   pco_volcanic_compute_occ_bucket(base_total)) {
+               ralloc_free(shader);
+               *vs_nir_inout = pre_pp_nir;
+               *vs_data_inout = retry_data;
+               return retry_shader;
+            }
+         }
+         ralloc_free(retry_shader);
+      }
+   }
+
+   pipeline->graphics.vs_view_index = orig_view_index;
+   pipeline->graphics.vs_ubo_sh = orig_ubo_sh;
+   pipeline->graphics.vs_has_psiz = orig_has_psiz;
+   pipeline->graphics.vs_has_viewport = orig_has_viewport;
+   pipeline->graphics.vs_has_layer = orig_has_layer;
+   pipeline->graphics.vs_clip_cull_planes = orig_clip_cull_planes;
+   pipeline->graphics.vs_output_clip_planes = orig_output_clip_planes;
+   for (uint32_t a = 0U; a < orig_attrib_count; a++) {
+      pipeline->graphics.vertex_attribs[a].vi_start = orig_vi_start[a];
+      pipeline->graphics.vertex_attribs[a].vi_dwords = orig_vi_dwords[a];
    }
    return shader;
 }
@@ -7926,7 +8037,7 @@ pvr_volcanic_get_clamp_pipeline(struct pvr_device *device,
       pvr_volcanic_reapply_fs_fragcoord_xy(cp, fs_nir, &fs_data, cs->clip_xy_loc);
    pco_data fs_pre_pp_data = { 0 };
    nir_shader *fs_pre_pp_nir =
-      pvr_volcanic_save_fs_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
+      pvr_volcanic_save_draw_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
    pco_postprocess_nir(ctx, fs_nir, &fs_data);
    pvr_volcanic_setup_fragment_data(&device->pdevice->dev_info,
                                     cp, &fs_data, &cs->vs_data, fs_nir, cs->layout);
@@ -7947,7 +8058,7 @@ pvr_volcanic_get_clamp_pipeline(struct pvr_device *device,
       if (cs->clip_xy_loc != ~0U)
          pvr_volcanic_reapply_fs_fragcoord_xy(cp, fs_nir, &fs_data, cs->clip_xy_loc);
       fs_pre_pp_nir =
-         pvr_volcanic_save_fs_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
+         pvr_volcanic_save_draw_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
       pco_postprocess_nir(ctx, fs_nir, &fs_data);
       pvr_volcanic_setup_fragment_data(&device->pdevice->dev_info,
                                        cp, &fs_data, &cs->vs_data, fs_nir, cs->layout);
@@ -9305,6 +9416,9 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       nir_shader_intrinsics_pass(vs_nir, export_clip_xy, nir_metadata_control_flow, &fc_state);
    }
 
+   pco_data vs_pre_pp_data = { 0 };
+   nir_shader *vs_pre_pp_nir =
+      pvr_volcanic_save_draw_pre_pp(vs_nir, &vs_data, &vs_pre_pp_data, mem_ctx);
    pco_postprocess_nir(ctx, vs_nir, &vs_data);
 
    const bool allow_psiz =
@@ -9331,6 +9445,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
          nir_shader_intrinsics_pass(vs_nir, export_clip_xy, nir_metadata_control_flow, &fc_state);
       }
 
+      vs_pre_pp_nir =
+         pvr_volcanic_save_draw_pre_pp(vs_nir, &vs_data, &vs_pre_pp_data, mem_ctx);
       pco_postprocess_nir(ctx, vs_nir, &vs_data);
       const bool retry_allow_psiz =
          (vs_nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ)) != 0;
@@ -9356,14 +9472,24 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       }
    }
 
-   pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
+   nir_shader *vs_nir_before_retry = vs_nir;
+   pco_shader *vs_shader = pvr_volcanic_compile_vertex_with_retry(
+      ctx, pipeline, NULL, stage_layout, false, false, true,
+      &vs_nir, &vs_data, vs_pre_pp_nir, &vs_pre_pp_data, mem_ctx);
    if (!vs_shader) {
       pvr_volcanic_diag_compile_end_stage();
       PVR_DIAG_OP_END(diag_vs_tok);
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
    }
-   pco_process_ir(ctx, vs_shader);
-   pco_encode_ir(ctx, vs_shader);
+   if (capture_ir && vs_nir != vs_nir_before_retry) {
+      ralloc_free(pipeline->graphics.vs_nir_str);
+      pipeline->graphics.vs_nir_str = nir_shader_as_str(vs_nir, NULL);
+      if (!pipeline->graphics.vs_nir_str) {
+         pvr_volcanic_diag_compile_end_stage();
+         PVR_DIAG_OP_END(diag_vs_tok);
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
    const uint32_t bin_size = pco_shader_binary_size(vs_shader);
    const void *bin_data = pco_shader_binary_data(vs_shader);
    if (pco_shader_encode_status(vs_shader) != PCO_ENCODE_STATUS_OK ||
@@ -9931,7 +10057,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
 
    pco_data fs_pre_pp_data = { 0 };
    nir_shader *fs_pre_pp_nir =
-      pvr_volcanic_save_fs_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
+      pvr_volcanic_save_draw_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
    unsigned final_clip_xy_loc = clip_xy_loc;
    pco_postprocess_nir(ctx, fs_nir, &fs_data);
 
@@ -9993,7 +10119,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
 
       final_clip_xy_loc = clip_xy_loc;
       fs_pre_pp_nir =
-         pvr_volcanic_save_fs_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
+         pvr_volcanic_save_draw_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
       pco_postprocess_nir(ctx, fs_nir, &fs_data);
       pvr_volcanic_setup_gpl_fs_data(pipeline, &fs_data, fs_nir, stage_layout,
                                      clip_xy_loc);
@@ -11284,6 +11410,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
             nir_shader_intrinsics_pass(vs_nir, export_clip_xy, nir_metadata_control_flow, &fc_state);
          }
       }
+      pco_data vs_pre_pp_data = { 0 };
+      nir_shader *vs_pre_pp_nir =
+         pvr_volcanic_save_draw_pre_pp(vs_nir, &vs_data, &vs_pre_pp_data, mem_ctx);
       pco_postprocess_nir(ctx, vs_nir, &vs_data);
       if (!allow_psiz)
          pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);
@@ -11316,6 +11445,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
                nir_shader_intrinsics_pass(vs_nir, export_clip_xy, nir_metadata_control_flow, &fc_state);
             }
          }
+         vs_pre_pp_nir =
+            pvr_volcanic_save_draw_pre_pp(vs_nir, &vs_data, &vs_pre_pp_data, mem_ctx);
          pco_postprocess_nir(ctx, vs_nir, &vs_data);
          if (!allow_psiz)
             pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);
@@ -11323,6 +11454,16 @@ static VkResult pvr_volcanic_gpl_link_lto(
          pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, vs_layout,
                                          &pipeline->graphics.vs_ubo_sh);
       }
+      pco_shader *vs_shader = pvr_volcanic_compile_vertex_with_retry(
+         ctx, pipeline, fs_nir, vs_layout, !allow_psiz, allow_psiz, false,
+         &vs_nir, &vs_data, vs_pre_pp_nir, &vs_pre_pp_data, mem_ctx);
+      vk_free2(&device->vk.alloc, allocator, pipeline->graphics.vs_binary_copy);
+      pipeline->graphics.vs_binary_copy = NULL;
+      result = pvr_volcanic_upload_encoded_graphics_shader(
+         device, allocator, vs_shader, &pipeline->graphics.vs_shader_bo,
+         &pipeline->graphics.vs_binary_copy, &pipeline->graphics.vs_binary_size);
+      if (result != VK_SUCCESS)
+         return result;
       if (!fs_nir) {
          const unsigned pos_count = vs_data.vs.varyings[VARYING_SLOT_POS].count;
          pipeline->graphics.vs_gpl_output_count = 0U;
@@ -11351,14 +11492,6 @@ static VkResult pvr_volcanic_gpl_link_lto(
                };
          }
       }
-      pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
-      vk_free2(&device->vk.alloc, allocator, pipeline->graphics.vs_binary_copy);
-      pipeline->graphics.vs_binary_copy = NULL;
-      result = pvr_volcanic_upload_graphics_shader(
-         device, allocator, vs_shader, &pipeline->graphics.vs_shader_bo,
-         &pipeline->graphics.vs_binary_copy, &pipeline->graphics.vs_binary_size);
-      if (result != VK_SUCCESS)
-         return result;
       const pco_data *sdata = pco_shader_data(vs_shader);
       pipeline->graphics.vs_usc_temps = sdata->common.temps;
       pipeline->graphics.vs_usc_vtxins = sdata->common.vtxins;
@@ -11419,7 +11552,7 @@ static VkResult pvr_volcanic_gpl_link_lto(
          pipeline->graphics.clamp_state->vs_data.vs = vs_data.vs;
       pco_data fs_pre_pp_data = { 0 };
       nir_shader *fs_pre_pp_nir =
-         pvr_volcanic_save_fs_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
+         pvr_volcanic_save_draw_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
       pco_postprocess_nir(ctx, fs_nir, &fs_data);
       PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
       PVR_DIAG_COMPILE_SUBSTEP(23U);
@@ -11439,7 +11572,7 @@ static VkResult pvr_volcanic_gpl_link_lto(
             pvr_volcanic_reapply_fs_fragcoord_xy(pipeline, fs_nir, &fs_data,
                                                  fs_clip_xy_loc);
          fs_pre_pp_nir =
-            pvr_volcanic_save_fs_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
+            pvr_volcanic_save_draw_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
          pco_postprocess_nir(ctx, fs_nir, &fs_data);
          pvr_volcanic_setup_fragment_data(&device->pdevice->dev_info,
                                           pipeline, &fs_data, &vs_data, fs_nir, fs_layout);
@@ -12707,6 +12840,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             if (pipeline->graphics.clamp_state)
                pipeline->graphics.clamp_state->clip_xy_loc = fs_clip_xy_loc;
          }
+         pco_data vs_pre_pp_data = { 0 };
+         nir_shader *vs_pre_pp_nir =
+            pvr_volcanic_save_draw_pre_pp(vs_nir, &vs_data, &vs_pre_pp_data, mem_ctx);
          pco_postprocess_nir(ctx, vs_nir, &vs_data);
          if (!allow_psiz)
             pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);
@@ -12724,6 +12860,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             pco_lower_nir(ctx, vs_nir, &vs_data);
             if (fs_nir)
                pvr_volcanic_reapply_vs_fragcoord_xy(vs_nir, fs_clip_xy_loc);
+            vs_pre_pp_nir =
+               pvr_volcanic_save_draw_pre_pp(vs_nir, &vs_data, &vs_pre_pp_data, mem_ctx);
             pco_postprocess_nir(ctx, vs_nir, &vs_data);
             if (!allow_psiz)
                pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);
@@ -12741,8 +12879,20 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
 
          pvr_volcanic_diag_compile_begin_stage(vs_stage_info);
-         pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
-         result = pvr_volcanic_upload_graphics_shader(device, pAllocator, vs_shader,
+         nir_shader *vs_nir_before_retry = vs_nir;
+         pco_shader *vs_shader = pvr_volcanic_compile_vertex_with_retry(
+            ctx, pipeline, fs_nir, pipeline->layout, !allow_psiz, allow_psiz, false,
+            &vs_nir, &vs_data, vs_pre_pp_nir, &vs_pre_pp_data, mem_ctx);
+         if (capture_ir && vs_nir != vs_nir_before_retry) {
+            ralloc_free(pipeline->graphics.vs_nir_str);
+            pipeline->graphics.vs_nir_str = nir_shader_as_str(vs_nir, NULL);
+            if (!pipeline->graphics.vs_nir_str) {
+               pvr_volcanic_diag_compile_end_stage();
+               result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+               goto fail;
+            }
+         }
+         result = pvr_volcanic_upload_encoded_graphics_shader(device, pAllocator, vs_shader,
             &pipeline->graphics.vs_shader_bo, &pipeline->graphics.vs_binary_copy,
             &pipeline->graphics.vs_binary_size);
          pvr_volcanic_diag_compile_end_stage();
@@ -12813,7 +12963,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             pipeline->graphics.clamp_state->vs_data.vs = vs_data.vs;
          pco_data fs_pre_pp_data = { 0 };
          nir_shader *fs_pre_pp_nir =
-            pvr_volcanic_save_fs_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
+            pvr_volcanic_save_draw_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
          pco_postprocess_nir(ctx, fs_nir, &fs_data);
          PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
          PVR_DIAG_COMPILE_SUBSTEP(23U);
@@ -12840,7 +12990,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                pvr_volcanic_reapply_fs_fragcoord_xy(pipeline, fs_nir, &fs_data,
                                                     fs_clip_xy_loc);
             fs_pre_pp_nir =
-               pvr_volcanic_save_fs_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
+               pvr_volcanic_save_draw_pre_pp(fs_nir, &fs_data, &fs_pre_pp_data, mem_ctx);
             pco_postprocess_nir(ctx, fs_nir, &fs_data);
             pvr_volcanic_setup_fragment_data(&device->pdevice->dev_info,
                                              pipeline, &fs_data, &vs_data, fs_nir,
