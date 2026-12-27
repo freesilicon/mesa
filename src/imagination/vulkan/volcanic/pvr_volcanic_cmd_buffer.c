@@ -11930,6 +11930,67 @@ pvr_volcanic_stage_tmpl_matches(
    return true;
 }
 
+static inline uint32_t
+pvr_volcanic_stage_tmpl_bucket(
+   const struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_volcanic_pipeline *pipe,
+   bool fragment,
+   const VkViewport *viewport,
+   uint32_t front_face_op,
+   uint32_t meta_count,
+   uint32_t fs_meta,
+   const float *blend_vals,
+   uint32_t total_sh_dw,
+   uint32_t used_mask)
+{
+   uint64_t h = (uint64_t)(uintptr_t)pipe;
+   h ^= (uint64_t)total_sh_dw << 1;
+   h ^= (uint64_t)used_mask << 32;
+   h *= UINT64_C(0x9e3779b97f4a7c15);
+
+   uint32_t mask = used_mask;
+   while (mask) {
+      const uint32_t s = u_bit_scan(&mask);
+      const uintptr_t set_ptr = (uintptr_t)cmd_buffer->draw.gfx_desc_sets[s];
+      h ^= (uint64_t)set_ptr + (uint64_t)s;
+      h *= UINT64_C(0xbf58476d1ce4e5b9);
+   }
+   if (fragment && pipe->graphics.fs_front_face_op_count) {
+      h ^= (uint64_t)front_face_op;
+      h *= UINT64_C(0x94d049bb133111eb);
+   }
+   if (fragment && meta_count > 0U) {
+      h ^= (uint64_t)fs_meta;
+      h *= UINT64_C(0x9e3779b97f4a7c15);
+   }
+   if (fragment && pipe->graphics.fs_fragcoord_vp_count) {
+      uint64_t vp_words[3];
+      static_assert(sizeof(vp_words) == sizeof(*viewport),
+                    "VkViewport size mismatch");
+      memcpy(vp_words, viewport, sizeof(vp_words));
+      for (uint32_t i = 0U; i < ARRAY_SIZE(vp_words); i++) {
+         h ^= vp_words[i];
+         h *= UINT64_C(0xbf58476d1ce4e5b9);
+      }
+   }
+   if (blend_vals) {
+      uint64_t bc_words[2];
+      static_assert(sizeof(bc_words) == sizeof(((struct pvr_volcanic_stage_desc_template *)0)->blend_consts),
+                    "blend_consts size mismatch");
+      memcpy(bc_words, blend_vals, sizeof(bc_words));
+      for (uint32_t i = 0U; i < ARRAY_SIZE(bc_words); i++) {
+         h ^= bc_words[i];
+         h *= UINT64_C(0x94d049bb133111eb);
+      }
+   }
+   h ^= h >> 30;
+   h *= UINT64_C(0xbf58476d1ce4e5b9);
+   h ^= h >> 27;
+   h *= UINT64_C(0x94d049bb133111eb);
+   return (uint32_t)(h ^ (h >> 31)) &
+          (PVR_VOLCANIC_STAGE_TMPL_CACHE_BUCKETS - 1U);
+}
+
 static inline uint64_t
 pvr_volcanic_stage_sh_tmpl_hash(
    const struct pvr_volcanic_stage_desc_template *tmpl,
@@ -13057,8 +13118,10 @@ push_only_hit:
       } else {
          struct pvr_volcanic_stage_desc_template *tmpls =
             fragment ? caches->fs_desc_tmpl : caches->vs_desc_tmpl;
-         tmpl_bucket =
-            pvr_volcanic_ptr_hash(pipe) & (PVR_VOLCANIC_STAGE_TMPL_CACHE_BUCKETS - 1U);
+         tmpl_bucket = pvr_volcanic_stage_tmpl_bucket(cmd_buffer, pipe, fragment,
+                                                      viewport, front_face_op,
+                                                      meta_count, fs_meta, blend_vals,
+                                                      total_sh_dw, used_mask);
          for (uint32_t w = 0U; w < PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS; w++) {
             struct pvr_volcanic_stage_desc_template *cand =
                &tmpls[tmpl_bucket * PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS + w];
