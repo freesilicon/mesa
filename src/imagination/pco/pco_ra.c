@@ -1875,6 +1875,7 @@ struct war_move_rec {
    unsigned var;
    unsigned old_reg;
    unsigned new_reg;
+   unsigned chans;
 };
 
 static inline void
@@ -1897,6 +1898,27 @@ move_war_reg_iv(struct util_dynarray *reg_ivs,
    }
 }
 
+/* Move contiguous channel intervals in non-aliasing order when old and new
+ * vector ranges overlap.
+ */
+static inline void
+move_war_reg_ivs(struct util_dynarray *reg_ivs,
+                 unsigned from_base,
+                 unsigned to_base,
+                 unsigned chans,
+                 unsigned var)
+{
+   if (from_base == to_base)
+      return;
+   if (to_base > from_base) {
+      for (unsigned c = chans; c > 0U; --c)
+         move_war_reg_iv(reg_ivs, from_base + c - 1U, to_base + c - 1U, var);
+   } else {
+      for (unsigned c = 0U; c < chans; ++c)
+         move_war_reg_iv(reg_ivs, from_base + c, to_base + c, var);
+   }
+}
+
 static inline void
 rollback_war_moves(struct ra_graph *ra_graph,
                    struct util_dynarray *reg_ivs,
@@ -1909,7 +1931,7 @@ rollback_war_moves(struct ra_graph *ra_graph,
    for (unsigned i = total_m; i > commit_count; --i) {
       const struct war_move_rec *m = &ms[i - 1U];
       ra_set_node_reg(ra_graph, m->var, m->old_reg);
-      move_war_reg_iv(reg_ivs, m->new_reg, m->old_reg, m->var);
+      move_war_reg_ivs(reg_ivs, m->new_reg, m->old_reg, m->chans, m->var);
    }
 }
 
@@ -1932,11 +1954,12 @@ ra_ref_phys_reg(struct ra_graph *ra_graph,
    return ~0U;
 }
 
-/* Reassign eligible single-block scalar SSAs that trigger a pure-WAR
- * uvsw_d0_reads drain on an in-flight Volcanic SMP batch into strictly dead
- * physical registers inside [0, occ_ceil). This handles dead lanes of wide
- * coalesced coord vectors (whose aggregate ra_graph live range covers all
- * channels from the earliest component def) without raising register count.
+/* Reassign eligible single-block scalar SSAs or contiguous multi-channel SSA
+ * vector roots (2..8 regs) that trigger a pure-WAR uvsw_d0_reads drain on an
+ * in-flight Volcanic SMP batch into dead physical registers inside
+ * [0, occ_ceil). This handles both dead lanes of wide coalesced coord vectors
+ * and distinct coord vectors that RA colored onto an earlier pending SMP's
+ * registers, without raising register count or adding copy instructions.
  * Moves are buffered per batch and committed only when they allow a subsequent
  * SMP to stay in the same D0 batch.
  */
@@ -1973,11 +1996,19 @@ repair_smp_war_dead_holes(pco_func *func,
    pco_block **ssa_block =
       rzalloc_array_size(mem_ctx, sizeof(pco_block *), ssa_alloc);
    bool *ssa_eligible = ralloc_array_size(mem_ctx, sizeof(bool), ssa_alloc);
+   unsigned *root_start = ralloc_array_size(mem_ctx, sizeof(unsigned), ssa_alloc);
+   unsigned *root_end = rzalloc_array_size(mem_ctx, sizeof(unsigned), ssa_alloc);
+   pco_block **root_block =
+      rzalloc_array_size(mem_ctx, sizeof(pco_block *), ssa_alloc);
+   bool *root_eligible = ralloc_array_size(mem_ctx, sizeof(bool), ssa_alloc);
    memset(ssa_start, 0xff, sizeof(unsigned) * ssa_alloc);
+   memset(root_start, 0xff, sizeof(unsigned) * ssa_alloc);
    for (unsigned s = 0U; s < num_ssas; ++s) {
-      ssa_eligible[s] = (live_ranges[s].start != ~0U &&
-                         live_ranges[s].channels == 1U &&
-                         !_mesa_hash_table_u64_search(overrides, s));
+      const unsigned ch = MAX2(live_ranges[s].channels, 1U);
+      const bool is_root = (live_ranges[s].start != ~0U &&
+                            !_mesa_hash_table_u64_search(overrides, s));
+      ssa_eligible[s] = is_root && ch == 1U;
+      root_eligible[s] = is_root && ch >= 2U && ch <= 8U;
    }
 
    struct util_dynarray *reg_ivs =
@@ -2077,8 +2108,15 @@ repair_smp_war_dead_holes(pco_func *func,
                            }
                         }
                      }
-                     if (pco_ref_is_ssa(*psrc))
+                     if (pco_ref_is_ssa(*psrc)) {
                         ssa_eligible[psrc->val] = false;
+                        const struct vec_override *sov =
+                           _mesa_hash_table_u64_search(overrides, psrc->val);
+                        const unsigned sroot = sov ? sov->ref.val : psrc->val;
+                        if (sroot < num_ssas && live_ranges[sroot].start != ~0U &&
+                            (bad_rpt || bad_exec || is_phi || multi_dest))
+                           root_eligible[sroot] = false;
+                     }
                      off += sc;
                   }
                }
@@ -2110,6 +2148,13 @@ repair_smp_war_dead_holes(pco_func *func,
             const unsigned root = ov ? ov->ref.val : s;
             const unsigned off = ov ? ov->offset : 0U;
             if (root < num_ssas && live_ranges[root].start != ~0U) {
+               if (bad_rpt || bad_exec || is_phi || multi_dest)
+                  root_eligible[root] = false;
+               if (root_block[root] && root_block[root] != block)
+                  root_eligible[root] = false;
+               root_block[root] = block;
+               root_start[root] = MIN2(root_start[root], pos);
+               root_end[root] = MAX2(root_end[root], pos);
                const unsigned root_chans = MAX2(live_ranges[root].channels, 1U);
                for (unsigned c = 0U; c < sc; ++c) {
                   if (off + c < root_chans) {
@@ -2137,6 +2182,13 @@ repair_smp_war_dead_holes(pco_func *func,
             const unsigned root = ov ? ov->ref.val : s;
             const unsigned off = ov ? ov->offset : 0U;
             if (root < num_ssas && live_ranges[root].start != ~0U) {
+               if (bad_rpt || bad_exec || is_phi)
+                  root_eligible[root] = false;
+               if (root_block[root] && root_block[root] != block)
+                  root_eligible[root] = false;
+               root_block[root] = block;
+               root_start[root] = MIN2(root_start[root], pos);
+               root_end[root] = MAX2(root_end[root], pos);
                const unsigned root_chans = MAX2(live_ranges[root].channels, 1U);
                for (unsigned c = 0U; c < sc; ++c) {
                   if (off + c < root_chans) {
@@ -2188,16 +2240,20 @@ repair_smp_war_dead_holes(pco_func *func,
             continue;
          if (en < st) {
             BITSET_SET(pinned, r);
+            if (chans >= 2U)
+               root_eligible[v] = false;
             continue;
          }
          util_dynarray_foreach (&loop_spans, struct loop_pos_span, lp) {
             if (st < lp->start && en > lp->start && en < lp->end)
                en = lp->end;
          }
+         chan_end[slot] = en;
          const struct war_reg_iv iv = {
             .start = st,
             .end = en,
-            .owner = (chans == 1U && ssa_eligible[v]) ? v : ~0U,
+            .owner = ((chans == 1U && ssa_eligible[v]) ||
+                      (chans >= 2U && root_eligible[v])) ? v : ~0U,
          };
          util_dynarray_append(&reg_ivs[r], iv);
       }
@@ -2214,10 +2270,18 @@ repair_smp_war_dead_holes(pco_func *func,
             pco_foreach_instr_dest_vreg (pdest, instr) {
                vreg_s[pdest->val] = MIN2(vreg_s[pdest->val], pos);
                vreg_e[pdest->val] = MAX2(vreg_e[pdest->val], pos);
+               const struct vec_override *vov =
+                  _mesa_hash_table_u64_search(overrides, num_ssas + pdest->val);
+               if (vov && vov->ref.val < num_ssas)
+                  root_eligible[vov->ref.val] = false;
             }
             pco_foreach_instr_src_vreg (psrc, instr) {
                vreg_s[psrc->val] = MIN2(vreg_s[psrc->val], pos);
                vreg_e[psrc->val] = MAX2(vreg_e[psrc->val], pos);
+               const struct vec_override *vov =
+                  _mesa_hash_table_u64_search(overrides, num_ssas + psrc->val);
+               if (vov && vov->ref.val < num_ssas)
+                  root_eligible[vov->ref.val] = false;
             }
          }
       }
@@ -2266,10 +2330,33 @@ repair_smp_war_dead_holes(pco_func *func,
          }
       }
    }
+   for (unsigned r = 0U; r < num_ssas; ++r) {
+      if (!root_eligible[r])
+         continue;
+      if (root_start[r] == ~0U || root_end[r] <= root_start[r]) {
+         root_eligible[r] = false;
+         continue;
+      }
+      util_dynarray_foreach (&ex_zx_positions, unsigned, p) {
+         if (*p >= root_start[r] && *p <= root_end[r]) {
+            root_eligible[r] = false;
+            break;
+         }
+      }
+      util_dynarray_foreach (&loop_spans, struct loop_pos_span, lp) {
+         if (root_start[r] < lp->start && root_end[r] > lp->start &&
+             root_end[r] < lp->end) {
+            root_eligible[r] = false;
+            break;
+         }
+      }
+   }
 
    struct pending_phys_smp {
       BITSET_DECLARE(dst_regs, 256);
       BITSET_DECLARE(src_regs, 256);
+      unsigned dst_root;
+      unsigned src_root[2];
    };
 
    pco_foreach_block_in_func (block, func) {
@@ -2338,46 +2425,146 @@ repair_smp_war_dead_holes(pco_func *func,
                if (!hits)
                   continue;
 
-               const bool movable =
-                  pco_ref_is_ssa(*pdest) && dc == 1U &&
-                  !_mesa_hash_table_u64_search(overrides, pdest->val) &&
-                  ssa_eligible[pdest->val];
-               if (!movable || plan_count >= ARRAY_SIZE(plan)) {
+               if (!pco_ref_is_ssa(*pdest) || plan_count >= ARRAY_SIZE(plan)) {
                   blocked = true;
                   break;
                }
-               const unsigned s = pdest->val;
-               const unsigned st = ssa_start[s];
-               const unsigned en = ssa_end[s];
+               const struct vec_override *dov =
+                  _mesa_hash_table_u64_search(overrides, pdest->val);
+               const unsigned s = dov ? dov->ref.val : pdest->val;
+               const unsigned move_chans =
+                  s < num_ssas ? MAX2(live_ranges[s].channels, 1U) : 0U;
+               bool already_planned = false;
+               for (unsigned pi = 0U; pi < plan_count; ++pi) {
+                  if (plan[pi].var == s) {
+                     already_planned = true;
+                     break;
+                  }
+               }
+               if (already_planned)
+                  continue;
+               bool is_pending_root = false;
+               for (unsigned k = 0U; k < pending_count; ++k) {
+                  if (pending[k].dst_root == s ||
+                      pending[k].src_root[0] == s ||
+                      pending[k].src_root[1] == s) {
+                     is_pending_root = true;
+                     break;
+                  }
+               }
+               const bool movable =
+                  !is_pending_root && s < num_ssas &&
+                  ((!dov && dc == 1U && move_chans == 1U && ssa_eligible[s]) ||
+                   (move_chans >= 2U && root_eligible[s]));
+               if (!movable) {
+                  blocked = true;
+                  break;
+               }
+               const unsigned old_base = ra_get_node_reg(ra_graph, s);
+               const unsigned r_st = move_chans == 1U ? ssa_start[s] : root_start[s];
+               const unsigned r_en = move_chans == 1U ? ssa_end[s] : root_end[s];
+
+               BITSET_DECLARE(avoid_all, 256);
+               BITSET_COPY(avoid_all, avoid);
+               for (unsigned k = 0U; k < pending_count; ++k)
+                  BITSET_OR(avoid_all, avoid_all, pending[k].dst_regs);
 
                unsigned found = ~0U;
                unsigned found_score = ~0U;
-               for (unsigned cand = 0U; cand < max_regs; ++cand) {
-                  if (cand == dr || BITSET_TEST(avoid, cand) ||
-                      BITSET_TEST(pinned, cand) || BITSET_TEST(claimed, cand))
-                     continue;
-                  bool conflict = false;
-                  bool has_future_use = false;
-                  util_dynarray_foreach (&reg_ivs[cand], struct war_reg_iv, iv) {
-                     if (iv->owner == ~0U || iv->owner != s) {
-                        if (iv->start <= en && st <= iv->end) {
-                           conflict = true;
+               unsigned found_run = ~0U;
+               if (max_regs >= move_chans) {
+                  for (unsigned cand = 0U; cand <= max_regs - move_chans; ++cand) {
+                     if (cand == old_base)
+                        continue;
+                     bool bad_slot = false;
+                     bool any_future_use = false;
+                     bool any_past_use = false;
+                     bool grows_peak = false;
+                     for (unsigned c = 0U; c < move_chans && !bad_slot; ++c) {
+                        const unsigned rc = cand + c;
+                        if (BITSET_TEST(avoid_all, rc) ||
+                            BITSET_TEST(pinned, rc) ||
+                            BITSET_TEST(claimed, rc)) {
+                           bad_slot = true;
                            break;
                         }
-                        if (iv->start > en)
-                           has_future_use = true;
+                        unsigned cst = r_st;
+                        unsigned cen = r_en;
+                        if (move_chans > 1U) {
+                           const unsigned slot = chan_start_off[s] + c;
+                           cst = chan_start[slot];
+                           cen = chan_end[slot];
+                           if (cst == ~0U)
+                              continue;
+                        }
+                        if (util_dynarray_num_elements(&reg_ivs[rc],
+                                                       struct war_reg_iv) == 0U)
+                           grows_peak = true;
+                        util_dynarray_foreach (&reg_ivs[rc], struct war_reg_iv, iv) {
+                           if (iv->owner == ~0U || iv->owner != s) {
+                              if (iv->start <= cen && cst <= iv->end) {
+                                 bad_slot = true;
+                                 break;
+                              }
+                              if (iv->start > cen)
+                                 any_future_use = true;
+                              if (iv->end < cst)
+                                 any_past_use = true;
+                           }
+                        }
                      }
-                  }
-                  if (!conflict) {
-                     /* Prefer a dead hole with a future consumer (e.g. a later
-                      * SMP's not-yet-written coord lane) over unallocated regs.
-                      */
-                     const unsigned score = has_future_use ? 0U : 1U;
-                     if (score < found_score) {
-                        found = cand;
-                        found_score = score;
-                        if (score == 0U)
-                           break;
+                     if (!bad_slot) {
+                        /* Prefer already-used registers with a future consumer
+                         * in the shortest contiguous free run, preserving
+                         * longer aligned holes for later vector allocations.
+                         */
+                        unsigned run_l = cand;
+                        unsigned run_r = cand + move_chans;
+                        while (run_l > 0U &&
+                               !BITSET_TEST(avoid_all, run_l - 1U) &&
+                               !BITSET_TEST(pinned, run_l - 1U) &&
+                               !BITSET_TEST(claimed, run_l - 1U)) {
+                           bool free_l = true;
+                           util_dynarray_foreach (&reg_ivs[run_l - 1U],
+                                                  struct war_reg_iv, iv) {
+                              if ((iv->owner == ~0U || iv->owner != s) &&
+                                  iv->start <= r_en && r_st <= iv->end) {
+                                 free_l = false;
+                                 break;
+                              }
+                           }
+                           if (!free_l)
+                              break;
+                           --run_l;
+                        }
+                        while (run_r < max_regs &&
+                               !BITSET_TEST(avoid_all, run_r) &&
+                               !BITSET_TEST(pinned, run_r) &&
+                               !BITSET_TEST(claimed, run_r)) {
+                           bool free_r = true;
+                           util_dynarray_foreach (&reg_ivs[run_r],
+                                                  struct war_reg_iv, iv) {
+                              if ((iv->owner == ~0U || iv->owner != s) &&
+                                  iv->start <= r_en && r_st <= iv->end) {
+                                 free_r = false;
+                                 break;
+                              }
+                           }
+                           if (!free_r)
+                              break;
+                           ++run_r;
+                        }
+                        const unsigned run_len = run_r - run_l;
+                        const unsigned score =
+                           grows_peak ? 3U
+                                      : (any_future_use ? 0U
+                                                        : (any_past_use ? 1U : 2U));
+                        if (score < found_score ||
+                            (score == found_score && run_len < found_run)) {
+                           found = cand;
+                           found_score = score;
+                           found_run = run_len;
+                        }
                      }
                   }
                }
@@ -2385,11 +2572,13 @@ repair_smp_war_dead_holes(pco_func *func,
                   blocked = true;
                   break;
                }
-               BITSET_SET(claimed, found);
+               for (unsigned c = 0U; c < move_chans; ++c)
+                  BITSET_SET(claimed, found + c);
                plan[plan_count++] = (struct war_move_rec){
                   .var = s,
-                  .old_reg = dr,
+                  .old_reg = old_base,
                   .new_reg = found,
+                  .chans = move_chans,
                };
             }
 
@@ -2398,8 +2587,8 @@ repair_smp_war_dead_holes(pco_func *func,
             } else if (plan_count > 0U) {
                for (unsigned i = 0U; i < plan_count; ++i) {
                   ra_set_node_reg(ra_graph, plan[i].var, plan[i].new_reg);
-                  move_war_reg_iv(reg_ivs, plan[i].old_reg, plan[i].new_reg,
-                                  plan[i].var);
+                  move_war_reg_ivs(reg_ivs, plan[i].old_reg, plan[i].new_reg,
+                                   plan[i].chans, plan[i].var);
                   util_dynarray_append(&batch_moves, plan[i]);
                }
             }
@@ -2417,8 +2606,15 @@ repair_smp_war_dead_holes(pco_func *func,
             struct pending_phys_smp entry;
             BITSET_ZERO(entry.dst_regs);
             BITSET_ZERO(entry.src_regs);
+            entry.dst_root = ~0U;
+            entry.src_root[0] = entry.src_root[1] = ~0U;
             if (instr->num_dests > 0U) {
                const pco_ref d0 = instr->dest[0];
+               if (pco_ref_is_ssa(d0)) {
+                  const struct vec_override *dov =
+                     _mesa_hash_table_u64_search(overrides, d0.val);
+                  entry.dst_root = dov ? dov->ref.val : d0.val;
+               }
                const unsigned dr =
                   ra_ref_phys_reg(ra_graph, overrides, num_ssas, d0);
                const unsigned dc = MAX2(pco_ref_get_chans(d0), 1U);
@@ -2436,6 +2632,11 @@ repair_smp_war_dead_holes(pco_func *func,
                if (si >= instr->num_srcs)
                   continue;
                const pco_ref src = instr->src[si];
+               if (pco_ref_is_ssa(src)) {
+                  const struct vec_override *sov =
+                     _mesa_hash_table_u64_search(overrides, src.val);
+                  entry.src_root[i] = sov ? sov->ref.val : src.val;
+               }
                const unsigned sr =
                   ra_ref_phys_reg(ra_graph, overrides, num_ssas, src);
                const unsigned sc = MAX2(pco_ref_get_chans(src), 1U);
@@ -2467,6 +2668,10 @@ out:
    ralloc_free(ssa_end);
    ralloc_free(ssa_block);
    ralloc_free(ssa_eligible);
+   ralloc_free(root_start);
+   ralloc_free(root_end);
+   ralloc_free(root_block);
+   ralloc_free(root_eligible);
    ralloc_free(reg_ivs);
    ralloc_free(chan_start_off);
    ralloc_free(chan_start);

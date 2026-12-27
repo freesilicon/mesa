@@ -16303,6 +16303,114 @@ static void test_volcanic_smp_war_dead_hole(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+static void test_volcanic_smp_war_coord_vec(pco_ctx *ctx)
+{
+   void *mem_ctx = ralloc_context(NULL);
+
+   /* Reproduce back-to-back 2D dref shadow taps whose distinct 4-wide coord
+    * vectors would otherwise reuse the prior tap's registers in place under
+    * tight register pressure. Inside occ_ceil, post-RA vector-root relocation
+    * moves each subsequent coord root into a dead 4-reg hole without adding
+    * copies, raising temps past occ_ceil, or spilling.
+    */
+   unsigned drains_by_mode[2] = { 0U, 0U };
+   unsigned temps_by_mode[2] = { 0U, 0U };
+   for (unsigned off = 0U; off < 2U; ++off) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_war_coord_vec");
+      pco_shader *shader = b.func->parent_shader;
+      shader->stage = MESA_SHADER_FRAGMENT;
+      shader->data.volcanic.disable_smp_war_pin = (off == 1U);
+      const pco_ref drc = pco_ref_drc(PCO_DRC_0);
+      const pco_ref sh_img = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4U);
+      const pco_ref sh_smp = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_SHARED, 4U);
+      const pco_ref sh_base_u = pco_ref_hwreg(8U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh_base_v = pco_ref_hwreg(9U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh_ref = pco_ref_hwreg(10U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh_scale = pco_ref_hwreg(11U, PCO_REG_CLASS_SHARED);
+
+      /* Keep 4 live scalars across the 3 taps so base temps lands in the
+       * 16-temp bucket (4 + 3*4 = 16), letting all three 4-reg coord roots
+       * stay disjoint inside occ_ceil without raising occupancy cost.
+       */
+      pco_ref live[4];
+      for (unsigned i = 0U; i < ARRAY_SIZE(live); ++i) {
+         live[i] = pco_ref_new_ssa32(b.func);
+         pco_fadd(&b, live[i], sh_base_u,
+                  pco_ref_hwreg(12U + i, PCO_REG_CLASS_SHARED));
+      }
+
+      pco_ref res[3];
+      for (unsigned k = 0U; k < 3U; ++k) {
+         pco_ref c_in[4];
+         c_in[0] = pco_ref_new_ssa32(b.func);
+         c_in[1] = pco_ref_new_ssa32(b.func);
+         c_in[2] = pco_ref_new_ssa32(b.func);
+         c_in[3] = pco_ref_new_ssa32(b.func);
+         pco_fmad(&b, c_in[0], sh_base_u, sh_scale,
+                  pco_ref_hwreg(20U + k * 2U, PCO_REG_CLASS_SHARED));
+         pco_fmad(&b, c_in[1], sh_base_v, sh_scale,
+                  pco_ref_hwreg(21U + k * 2U, PCO_REG_CLASS_SHARED));
+         pco_fadd(&b, c_in[2], sh_ref,
+                  pco_ref_hwreg(28U + k, PCO_REG_CLASS_SHARED));
+         pco_mbyp(&b, c_in[3], pco_ref_hwreg(32U + k, PCO_REG_CLASS_SHARED));
+         pco_ref coord = pco_ref_new_ssa(b.func, 32U, 4U);
+         pco_vec(&b, coord, 4U, c_in);
+         res[k] = pco_ref_new_ssa32(b.func);
+         pco_smp(&b, res[k], drc, sh_img, coord, sh_smp, pco_ref_null(),
+                 pco_ref_imm8(1U), .dim = PCO_DIM_2D, .fcnorm = true,
+                 .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+         pco_wdf(&b, drc);
+      }
+
+      pco_ref acc = res[0];
+      for (unsigned k = 1U; k < 3U; ++k) {
+         pco_ref tmp = pco_ref_new_ssa32(b.func);
+         pco_fadd(&b, tmp, acc, res[k]);
+         acc = tmp;
+      }
+      for (unsigned i = 0U; i < ARRAY_SIZE(live); ++i) {
+         pco_ref tmp = pco_ref_new_ssa32(b.func);
+         pco_fadd(&b, tmp, acc, live[i]);
+         acc = tmp;
+      }
+      pco_mbyp(&b, pco_ref_hwreg(0U, PCO_REG_CLASS_PIXOUT), acc);
+      pco_nop(&b, .end = true);
+
+      pco_ra(shader);
+      test_check(pco_encode_volcanic_shader(ctx, shader),
+                 "smp_war_coord_vec encode ok");
+
+      unsigned smp_cnt = 0U, drains = 0U;
+      count_volcanic_smp_drains(shader, &smp_cnt, &drains, NULL, NULL);
+      const pco_data *sdata = pco_shader_data(shader);
+      drains_by_mode[off] = drains;
+      temps_by_mode[off] = sdata->common.temps;
+      fprintf(stderr,
+              "smp_war_coord_vec[%s]: smp=%u drains=%u temps=%u (occ=%u) spill=%u applied=%u\n",
+              off ? "off" : "on", smp_cnt, drains, sdata->common.temps,
+              pco_volcanic_compute_occ_bucket(sdata->common.temps),
+              sdata->common.spilled_temps, sdata->volcanic.smp_war_pin_applied);
+      test_check(smp_cnt == 3U && sdata->common.spilled_temps == 0U &&
+                    !sdata->common.scratch,
+                 "smp_war_coord_vec preserves 3 SMPs with zero spill/scratch");
+      if (off) {
+         test_check(!sdata->volcanic.smp_war_pin_applied,
+                    "smp_war_coord_vec respects disable_smp_war_pin");
+      } else {
+         test_check(sdata->volcanic.smp_war_pin_applied && drains == 1U,
+                    "smp_war_coord_vec keeps all 3 SMPs in a single D0 batch");
+      }
+      ralloc_free(shader->nir);
+   }
+
+   test_check(drains_by_mode[0] < drains_by_mode[1],
+              "smp_war_coord_vec reduces D0 drains");
+   test_check(pco_volcanic_compute_occ_bucket(temps_by_mode[0]) >=
+                 pco_volcanic_compute_occ_bucket(temps_by_mode[1]),
+              "smp_war_coord_vec preserves occupancy bucket");
+   ralloc_free(mem_ctx);
+}
+
 static pco_instr *emit_test_smp(pco_builder *b, pco_ref dst, pco_ref coords)
 {
    return pco_smp(b, dst, pco_ref_drc(PCO_DRC_0),
@@ -21241,6 +21349,7 @@ int main(void)
    test_volcanic_vs_sample_schedule(volcanic_ctx);
    test_volcanic_smp_war_avoid(volcanic_ctx);
    test_volcanic_smp_war_dead_hole(volcanic_ctx);
+   test_volcanic_smp_war_coord_vec(volcanic_ctx);
    test_volcanic_smp_vreg_alias(volcanic_ctx);
    test_volcanic_compute_tap_batch(volcanic_ctx);
    test_volcanic_smp_wrt_st_cached(volcanic_ctx);
