@@ -26480,8 +26480,11 @@ int main(void)
             }
 
             /* 9b: Compute MOV sf=1 (D0) inline W0->W1 chain rename eliminates
-             * CTRL.NOP drains in dynamic PCO_OP_PCK_PROG, and graphics
-             * SMP->FOP(W0)->AF32 renames W0->W1 before draining async D0.
+             * CTRL.NOP drains in dynamic PCO_OP_PCK_PROG; graphics
+             * SMP->FOP(W0)->AF32 renames W0->W1 and lets AF32(sf=1,fs=1)
+             * drain the non-conflicting async D0 op directly; conflicting
+             * SMP->AF32 keeps CTRL.NOP fs=1; and unrenameable W0+D0 drains
+             * coalesce into a single CTRL.NOP W1 FS1.
              */
             {
                pco_builder b = volcanic_schedule_test_builder(volcanic_ctx,
@@ -26583,8 +26586,117 @@ int main(void)
                   }
                   off += len;
                }
-               test_check(d0_nops == 1U && wf_nops == 0U && af32_fw2 == 1U,
-                          "9b renames W0->W1 before D0 drain so AF32 waits inline on W1");
+               test_check(d0_nops == 0U && wf_nops == 0U && af32_fw2 == 1U,
+                          "9b renames W0->W1 and lets non-conflicting AF32 drain D0 directly");
+               ralloc_free(nir.shader);
+            }
+            {
+               /* Conflicting SMP dst -> AF32 must keep explicit CTRL.NOP fs=1,
+                * and unrenameable FOP(W2->sf0) across SMP must coalesce W0+D0
+                * into a single CTRL.NOP (fence_wait=1, fence_set=1).
+                */
+               nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                                pco_ctx_nir_options(volcanic_ctx),
+                                                                "volcanic_af32_lazy_d0_guards");
+               pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+               util_dynarray_init(&shader->binary, shader);
+               shader->data.common.temps = 24U;
+               shader->data.common.shareds = 160U;
+               pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+               pco_block *b0 = pco_block_create(func);
+               b0->cf_node.parent = &func->cf_node;
+               list_addtail(&b0->cf_node.link, &func->body);
+
+               pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+               pco_ref sh_img = pco_ref_hwreg_vec(140U, PCO_REG_CLASS_SHARED, 4U);
+               pco_ref sh_smp = pco_ref_hwreg_vec(144U, PCO_REG_CLASS_SHARED, 4U);
+               pco_ref uv = pco_ref_hwreg_vec(12U, PCO_REG_CLASS_TEMP, 2U);
+               pco_ref smp_dst = pco_ref_hwreg_vec(16U, PCO_REG_CLASS_TEMP, 4U);
+               pco_ref r0 = pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP);
+               pco_ref r1 = pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP);
+               pco_ref r2 = pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP);
+
+               pco_fadd(&b, r0, r1, r2);
+               pco_smp(&b, smp_dst, pco_ref_drc(PCO_DRC_0), sh_img, uv, sh_smp,
+                       pco_ref_null(), pco_ref_imm8(4U),
+                       .dim = PCO_DIM_2D, .fcnorm = true,
+                       .lod_mode = PCO_LOD_MODE_NORMAL);
+               pco_fadd(&b, r2, r0, r1);
+               pco_frcp(&b, pco_ref_hwreg(16U, PCO_REG_CLASS_TEMP), r2);
+               pco_nop(&b, .end = true);
+
+               test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                          "9b AF32 conflict + coalesced W1/FS1 encode OK");
+               const uint32_t *words = pco_shader_binary_data(shader);
+               const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+               validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+               unsigned w1_fs1 = 0U, wf_only = 0U, d0_only = 0U;
+               for (unsigned off = 0U; off < count;) {
+                  unsigned len = pco_volcanic_packet_len(words + off, count - off);
+                  if (pco_volcanic_classify_w0(words[off]) == PCO_VOLCANIC_FAM_CTRL) {
+                     struct pco_volcanic_ctrl c = { 0 };
+                     assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                     if (c.op == PCO_VOLCANIC_CTRL_NOP) {
+                        if ((c.fence_wait & 1U) && (c.fence_set & 1U))
+                           w1_fs1++;
+                        else if (c.fence_wait != 0U)
+                           wf_only++;
+                        else if (c.fence_set & 1U)
+                           d0_only++;
+                     }
+                  }
+                  off += len;
+               }
+               test_check(w1_fs1 == 1U && wf_only == 0U && d0_only == 0U,
+                          "9b conflicting SMP->FOP(W2->sf0)->AF32 coalesces into single CTRL.NOP W1 FS1");
+               ralloc_free(nir.shader);
+            }
+            {
+               /* Non-conflicting graphics EMI UVSW_WRITE -> AF32 skips pre-drain. */
+               nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                                pco_ctx_nir_options(volcanic_ctx),
+                                                                "volcanic_af32_lazy_d0_emi");
+               pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+               util_dynarray_init(&shader->binary, shader);
+               shader->data.common.temps = 16U;
+               pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+               pco_block *b0 = pco_block_create(func);
+               b0->cf_node.parent = &func->cf_node;
+               list_addtail(&b0->cf_node.link, &func->body);
+
+               pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+               pco_ref r0 = pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP);
+               pco_ref r1 = pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP);
+               pco_ref r2 = pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP);
+               pco_uvsw_write(&b, pco_ref_imm32(4U), r0);
+               pco_frcp(&b, r2, r1);
+               pco_nop(&b, .end = true);
+
+               test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                          "9b non-conflicting EMI->AF32 encode OK");
+               const uint32_t *words = pco_shader_binary_data(shader);
+               const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+               validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+               unsigned d0_nops = 0U, saw_emi = 0U, saw_af32 = 0U;
+               for (unsigned off = 0U; off < count;) {
+                  unsigned len = pco_volcanic_packet_len(words + off, count - off);
+                  enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+                  if (fam == PCO_VOLCANIC_FAM_EMI)
+                     saw_emi++;
+                  else if (fam == PCO_VOLCANIC_FAM_AF32)
+                     saw_af32++;
+                  else if (saw_emi && !saw_af32 && fam == PCO_VOLCANIC_FAM_CTRL) {
+                     struct pco_volcanic_ctrl c = { 0 };
+                     assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                     if (c.op == PCO_VOLCANIC_CTRL_NOP && (c.fence_set & 1U))
+                        d0_nops++;
+                  }
+                  off += len;
+               }
+               test_check(saw_emi >= 1U && saw_af32 >= 1U && d0_nops == 0U,
+                          "9b non-conflicting EMI UVSW_WRITE->AF32 skips pre-drain CTRL.NOP fs=1");
                ralloc_free(nir.shader);
             }
 
