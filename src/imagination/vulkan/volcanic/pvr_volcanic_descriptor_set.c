@@ -27,6 +27,7 @@
 #include "pvr_volcanic_private.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
+#include "util/u_math.h"
 
 static uint8_t *
 pvr_volcanic_desc_dst(struct pvr_descriptor_set *set,
@@ -273,6 +274,25 @@ static void pvr_volcanic_write_sampler(
 }
 
 static uint32_t
+pvr_volcanic_side_array_new_count(uint32_t slot, size_t elem_size)
+{
+   if (slot == UINT32_MAX || !elem_size)
+      return 0U;
+
+   const uint32_t needed = MAX2(slot + 1U, 16U);
+   const uint32_t max_count =
+      (uint32_t)MIN2((size_t)UINT32_MAX, SIZE_MAX / elem_size);
+   if (needed > max_count)
+      return 0U;
+
+   /* util_next_power_of_two() shifts signed int 1, so stay at or below 2^30. */
+   if (needed > (1U << 30))
+      return needed <= (1U << 31) ? MIN2(1U << 31, max_count) : needed;
+
+   return MIN2(util_next_power_of_two(needed), max_count);
+}
+
+static uint32_t
 pvr_volcanic_storage_slot(const struct pvr_descriptor_set_layout_binding *binding,
                           uint32_t elem)
 {
@@ -303,15 +323,18 @@ pvr_volcanic_set_sampled_range(struct pvr_device *device,
 
    const uint32_t slot = pvr_volcanic_sampled_slot(set, binding, elem);
    if (slot >= set->sampled_image_count) {
-      const uint32_t new_count = MAX2(slot + 1U, 16U);
+      const uint32_t new_count =
+         pvr_volcanic_side_array_new_count(slot, sizeof(uint64_t));
+      if (!new_count)
+         return;
       uint64_t *new_addrs = vk_realloc(&device->vk.alloc,
                                        set->sampled_image_addrs,
-                                       new_count * sizeof(uint64_t),
+                                       (size_t)new_count * sizeof(uint64_t),
                                        8U,
                                        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       uint64_t *new_sizes = vk_realloc(&device->vk.alloc,
                                        set->sampled_image_sizes,
-                                       new_count * sizeof(uint64_t),
+                                       (size_t)new_count * sizeof(uint64_t),
                                        8U,
                                        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!new_addrs || !new_sizes) {
@@ -424,10 +447,13 @@ static void pvr_volcanic_set_storage_pck_info(
 
    const uint32_t slot = pvr_volcanic_storage_slot(binding, elem);
    if (slot >= set->storage_pck_info_count) {
-      const uint32_t new_count = MAX2(slot + 1U, 16U);
+      const uint32_t new_count =
+         pvr_volcanic_side_array_new_count(slot, sizeof(uint32_t));
+      if (!new_count)
+         return;
       uint32_t *new_arr = vk_realloc(&device->vk.alloc,
                                      set->storage_pck_info,
-                                     new_count * sizeof(uint32_t),
+                                     (size_t)new_count * sizeof(uint32_t),
                                      4U,
                                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!new_arr)
@@ -440,10 +466,13 @@ static void pvr_volcanic_set_storage_pck_info(
    set->storage_pck_info[slot] = pck_info;
 
    if (slot >= set->storage_image_size_count) {
-      const uint32_t new_count = MAX2(slot + 1U, 16U);
+      const uint32_t new_count =
+         pvr_volcanic_side_array_new_count(slot, sizeof(uint64_t));
+      if (!new_count)
+         return;
       uint64_t *new_sizes = vk_realloc(&device->vk.alloc,
                                        set->storage_image_sizes,
-                                       new_count * sizeof(uint64_t),
+                                       (size_t)new_count * sizeof(uint64_t),
                                        8U,
                                        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!new_sizes)
@@ -484,12 +513,15 @@ static void pvr_volcanic_set_fbcdc_storage_ref(
    if (slot >= set->fbcdc_storage_ref_count) {
       if (!ref)
          return;
-      const uint32_t new_count = MAX2(slot + 1U, 16U);
-      uint32_t *new_refs = vk_realloc(&device->vk.alloc,
-                                      set->fbcdc_storage_refs,
-                                      new_count * sizeof(uint32_t),
-                                      4U,
-                                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      const uint32_t new_count =
+         pvr_volcanic_side_array_new_count(slot, sizeof(uint32_t));
+      uint32_t *new_refs =
+         new_count ? vk_realloc(&device->vk.alloc,
+                                set->fbcdc_storage_refs,
+                                (size_t)new_count * sizeof(uint32_t),
+                                4U,
+                                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)
+                   : NULL;
       if (!new_refs) {
          /* Shaders would see stale texels, and there is no result to return. */
          vk_device_set_lost(&device->vk, "out of memory tracking descriptors");
@@ -497,7 +529,8 @@ static void pvr_volcanic_set_fbcdc_storage_ref(
       }
       memset(new_refs + set->fbcdc_storage_ref_count,
              0,
-             (new_count - set->fbcdc_storage_ref_count) * sizeof(uint32_t));
+             (size_t)(new_count - set->fbcdc_storage_ref_count) *
+                sizeof(uint32_t));
       set->fbcdc_storage_refs = new_refs;
       set->fbcdc_storage_ref_count = new_count;
    }
