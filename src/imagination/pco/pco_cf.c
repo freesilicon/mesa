@@ -396,10 +396,10 @@ static inline void lower_loop(pco_loop *loop, pco_func *func, bool has_continue)
    /* Setup the epilogue. */
    if (is_volcanic) {
       /* Volcanic CTRL.BRLT (op=2) is a counted SLOT-register loop branch
-       * (--sl[dst] != 0 && ANYPET), not a CNDLT predicate branch. Emit the
-       * loop back-edge via CTRL.BR (op=0, bcc=1 ANYPET) BEFORE restoring EMC
-       * by 2 in the epilogue via CNDEND 2 so active/continued lanes (EMC==0)
-       * iterate and broken/outer lanes (EMC>=2) fall through cleanly.
+       * (if ANYPET && sl[dst] != 0: sl[dst]--; branch), not a CNDLT predicate
+       * branch. Lower loops to CTRL.BR (op=0, bcc=1 ANYPET) here before
+       * restoring EMC by 2 in the epilogue via CNDEND 2; pco_binary_volcanic.c
+       * promotes uniform counted loops to CTRL.BRLT after RA.
        */
       pco_br(&b,
              pco_cf_node_head(&loop->body),

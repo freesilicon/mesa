@@ -2756,6 +2756,7 @@ struct vbr_patch {
    uint8_t bcc;
    bool link;
    uint8_t fence_wait;
+   uint8_t dst;
    enum {
       VBR_TARGET_CF_NODE,
       VBR_TARGET_NEXT_INSTR,
@@ -2863,6 +2864,27 @@ struct vemit_ctx {
    uint8_t slot_alloc_cursor;  /* Rotating graphics SLOT allocator cursor across a block. */
    uint8_t scratch_slot_mask; /* Slots claimed by the current PCO instruction. */
    uint8_t slot_clobber_mask; /* Bitmask of SLOT[0..3] written by emitted ops. */
+   uint8_t brlt_slot_mask;    /* Bitmask of SLOT[0..3] held by active CTRL.BRLT loops. */
+   unsigned brlt_depth;
+   struct vbrlt_loop {
+      const pco_loop *loop;
+      const pco_block *prologue;
+      const pco_block *interlogue;
+      const pco_block *epilogue;
+      const pco_block *body_head;
+      const pco_block *guard_cond_block;
+      const pco_block *guard_then_block;
+      const pco_instr *prologue_br_instr;
+      const pco_instr *idx_copy_instr;
+      const pco_instr *idx_inc_instr;
+      const pco_instr *br_back_instr;
+      pco_ref bound_ref;
+      bool bound_is_const;
+      uint32_t bound_const;
+      bool bound_is_signed;
+      uint8_t slot_idx;
+      bool prologue_loaded;
+   } brlt_stack[2];
    struct vslot_const_entry {
       bool valid;
       uint32_t val;
@@ -3565,6 +3587,8 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
          return false;
       if (!c.fence_wait)
          c.fence_wait = vemit_consume_wait(vc);
+      if (c.op == PCO_VOLCANIC_CTRL_BRLT && c.dst < VSLOT_EXEC_MASK)
+         c.fence_wait |= vc->slot_ctrl_fence[c.dst];
       if (vc->wf_batch_limit) {
          if (!vemit_wf_split_wait(vc, &c.fence_wait))
             return false;
@@ -5058,6 +5082,8 @@ static bool vemit_find_slot_const(struct vemit_ctx *vc,
       return false;
    const unsigned count = vc->func_uses_setl ? 3U : 4U;
    for (unsigned s = 0U; s < count; ++s) {
+      if (vc->brlt_slot_mask & BITFIELD_BIT(s))
+         continue;
       if (vc->slot_const[s].valid && vc->slot_const[s].val == val) {
          vc->scratch_slot_mask |= BITFIELD_BIT(s);
          *out = pco_vreg(PCO_VOLCANIC_BANK_SLOT, s);
@@ -5081,15 +5107,17 @@ static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc)
        * Reserve each operand while mapping the others, even if that means
        * waiting on a previous instruction instead of taking a free slot.
        */
-      if (vc->scratch_slot_mask == BITFIELD_MASK(count))
-         vc->scratch_slot_mask = 0;
+      const unsigned avail = BITFIELD_MASK(count) & ~vc->brlt_slot_mask;
+      assert(avail != 0U);
+      if ((vc->scratch_slot_mask & avail) == avail)
+         vc->scratch_slot_mask &= vc->brlt_slot_mask;
 
       unsigned base = vc->slot_alloc_cursor % count;
       unsigned pick = count;
       unsigned pick_rank = 8U;
       for (unsigned i = 0U; i < count; ++i) {
          unsigned s = (base + i) % count;
-         if (vc->scratch_slot_mask & BITFIELD_BIT(s))
+         if ((vc->brlt_slot_mask | vc->scratch_slot_mask) & BITFIELD_BIT(s))
             continue;
          bool fenced = vc->slot_ctrl_fence[s] != 0U;
          bool is_smp = vc->smp_slot.bank == PCO_VOLCANIC_BANK_SLOT &&
@@ -5108,7 +5136,12 @@ static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc)
       return pco_vreg(PCO_VOLCANIC_BANK_SLOT, pick);
    }
    uint8_t base = vc->next_scratch_slot++;
-   return pco_vreg(PCO_VOLCANIC_BANK_SLOT, base % count);
+   for (unsigned i = 0U; i < count; ++i) {
+      unsigned s = (base + i) % count;
+      if (!(vc->brlt_slot_mask & BITFIELD_BIT(s)))
+         return pco_vreg(PCO_VOLCANIC_BANK_SLOT, s);
+   }
+   UNREACHABLE("no free SLOT register");
 }
 
 static struct pco_volcanic_reg vemit_alloc_int(struct vemit_ctx *vc)
@@ -13694,8 +13727,14 @@ imadd64_unfolded:
    case PCO_OP_BR_NEXT:
    case PCO_OP_BR_SKIP_NEXT: {
       enum pco_volcanic_ctrl_op br_op = PCO_VOLCANIC_CTRL_BR;
+      uint8_t br_dst = 0;
       uint8_t bcc = 0;
-      if (pco_instr_has_branch_cnd(instr)) {
+      if (vc->brlt_depth &&
+          instr == vc->brlt_stack[vc->brlt_depth - 1U].br_back_instr) {
+         br_op = PCO_VOLCANIC_CTRL_BRLT;
+         br_dst = vc->brlt_stack[vc->brlt_depth - 1U].slot_idx;
+         bcc = 1; /* ANYPET (hardware-verified on CXTP CSF4 + DXT CSF5) */
+      } else if (pco_instr_has_branch_cnd(instr)) {
          switch (pco_instr_get_branch_cnd(instr)) {
          case PCO_BRANCH_CND_ALLINST:
             bcc = 2;
@@ -13720,6 +13759,8 @@ imadd64_unfolded:
       }
       bool link = pco_instr_has_link(instr) && pco_instr_get_link(instr);
       uint8_t fw = vemit_consume_wait(vc);
+      if (br_op == PCO_VOLCANIC_CTRL_BRLT && br_dst < VSLOT_EXEC_MASK)
+         fw |= vc->slot_ctrl_fence[br_dst];
       if (vc->wf_batch_limit && !vemit_wf_split_wait(vc, &fw))
          return false;
       struct vbr_patch patch = {
@@ -13727,6 +13768,7 @@ imadd64_unfolded:
          .instr = instr,
          .op = br_op,
          .bcc = bcc,
+         .dst = br_dst,
          .link = link,
          .fence_wait = fw,
          .kind = instr->op == PCO_OP_BR           ? VBR_TARGET_CF_NODE :
@@ -13738,6 +13780,7 @@ imadd64_unfolded:
       if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
              .op = br_op,
              .bcc = bcc,
+             .dst = br_dst,
              .link = link,
              .fence_wait = fw,
              .imm = 0,
@@ -14531,6 +14574,7 @@ static bool vpatch_branches(struct vemit_ctx *vc)
       unsigned len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
          .op = p->op,
          .bcc = p->bcc,
+         .dst = p->dst,
          .link = p->link,
          .fence_wait = p->fence_wait,
          .imm = (uint32_t)rel & 0x3fffffffU,
@@ -14667,6 +14711,784 @@ bool pco_volcanic_sc_f16_enabled(void)
 {
    const char *e = getenv("PVR_VOLCANIC_SC_F16");
    return !e || strcmp(e, "0") != 0;
+}
+
+
+static bool vbrlt_same_reg(pco_ref a, pco_ref b)
+{
+   return pco_ref_is_reg(a) && pco_ref_is_reg(b) &&
+          pco_ref_get_reg_class(a) == pco_ref_get_reg_class(b) &&
+          a.val == b.val && pco_ref_get_chans(a) == 1U &&
+          pco_ref_get_chans(b) == 1U;
+}
+
+static bool vbrlt_instr_writes_reg(const pco_instr *instr, pco_ref reg)
+{
+   if (!pco_ref_is_reg(reg))
+      return false;
+   const enum pco_reg_class cls = pco_ref_get_reg_class(reg);
+   const unsigned idx = reg.val;
+   for (unsigned d = 0; d < instr->num_dests; ++d) {
+      pco_ref dr = instr->dest[d];
+      if (!pco_ref_is_reg(dr) || pco_ref_get_reg_class(dr) != cls)
+         continue;
+      unsigned chans = MAX2(1U, pco_ref_get_chans(dr));
+      if (idx >= dr.val && idx < dr.val + chans)
+         return true;
+   }
+   return false;
+}
+
+static bool vbrlt_instr_reads_reg(const pco_instr *instr, pco_ref reg)
+{
+   if (!pco_ref_is_reg(reg))
+      return false;
+   const enum pco_reg_class cls = pco_ref_get_reg_class(reg);
+   const unsigned idx = reg.val;
+   for (unsigned k = 0; k < instr->num_srcs; ++k) {
+      pco_ref sr = instr->src[k];
+      if (!pco_ref_is_reg(sr) || pco_ref_get_reg_class(sr) != cls)
+         continue;
+      unsigned chans = MAX2(1U, pco_ref_get_chans(sr));
+      if (idx >= sr.val && idx < sr.val + chans)
+         return true;
+   }
+   return false;
+}
+
+static bool vbrlt_cf_list_writes_reg(const struct list_head *nodes, pco_ref reg)
+{
+   list_for_each_entry (pco_cf_node, n, (struct list_head *)nodes, link) {
+      switch (n->type) {
+      case PCO_CF_NODE_TYPE_BLOCK: {
+         pco_block *b = pco_cf_node_as_block(n);
+         pco_foreach_instr_in_block (instr, b) {
+            if (vbrlt_instr_writes_reg(instr, reg))
+               return true;
+         }
+         break;
+      }
+      case PCO_CF_NODE_TYPE_IF: {
+         pco_if *pif = pco_cf_node_as_if(n);
+         if (vbrlt_cf_list_writes_reg(&pif->prologue, reg) ||
+             vbrlt_cf_list_writes_reg(&pif->then_body, reg) ||
+             vbrlt_cf_list_writes_reg(&pif->interlogue, reg) ||
+             vbrlt_cf_list_writes_reg(&pif->else_body, reg) ||
+             vbrlt_cf_list_writes_reg(&pif->epilogue, reg))
+            return true;
+         break;
+      }
+      case PCO_CF_NODE_TYPE_LOOP: {
+         pco_loop *lp = pco_cf_node_as_loop(n);
+         if (vbrlt_cf_list_writes_reg(&lp->prologue, reg) ||
+             vbrlt_cf_list_writes_reg(&lp->body, reg) ||
+             vbrlt_cf_list_writes_reg(&lp->interlogue, reg) ||
+             vbrlt_cf_list_writes_reg(&lp->epilogue, reg))
+            return true;
+         break;
+      }
+      default:
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool vbrlt_cf_list_safe(const struct list_head *nodes, bool *has_continue)
+{
+   list_for_each_entry (pco_cf_node, n, (struct list_head *)nodes, link) {
+      switch (n->type) {
+      case PCO_CF_NODE_TYPE_BLOCK: {
+         pco_block *b = pco_cf_node_as_block(n);
+         pco_foreach_instr_in_block (instr, b) {
+            if (instr->op == PCO_OP_MUTEX ||
+                instr->op == PCO_OP_SETL ||
+                instr->op == PCO_OP_SAVL ||
+                instr->op == PCO_OP_VOTE ||
+                instr->op == PCO_OP_CONTINUE) {
+               if (instr->op == PCO_OP_CONTINUE)
+                  *has_continue = true;
+               return false;
+            }
+            for (unsigned d = 0; d < instr->num_dests; ++d) {
+               if (pco_ref_is_reg(instr->dest[d]) &&
+                   pco_ref_get_reg_class(instr->dest[d]) == PCO_REG_CLASS_SLOT)
+                  return false;
+            }
+         }
+         break;
+      }
+      case PCO_CF_NODE_TYPE_IF: {
+         pco_if *pif = pco_cf_node_as_if(n);
+         if (!vbrlt_cf_list_safe(&pif->prologue, has_continue) ||
+             !vbrlt_cf_list_safe(&pif->then_body, has_continue) ||
+             !vbrlt_cf_list_safe(&pif->interlogue, has_continue) ||
+             !vbrlt_cf_list_safe(&pif->else_body, has_continue) ||
+             !vbrlt_cf_list_safe(&pif->epilogue, has_continue))
+            return false;
+         break;
+      }
+      case PCO_CF_NODE_TYPE_LOOP: {
+         pco_loop *lp = pco_cf_node_as_loop(n);
+         bool inner_cont = false;
+         if (!vbrlt_cf_list_safe(&lp->prologue, &inner_cont) ||
+             !vbrlt_cf_list_safe(&lp->body, &inner_cont) ||
+             !vbrlt_cf_list_safe(&lp->interlogue, &inner_cont) ||
+             !vbrlt_cf_list_safe(&lp->epilogue, &inner_cont))
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool vbrlt_op_is_pure_uniform(enum pco_op op)
+{
+   switch (op) {
+   case PCO_OP_MBYP:
+   case PCO_OP_MOV:
+   case PCO_OP_MOVI32:
+   case PCO_OP_PCK:
+   case PCO_OP_UNPCK:
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_IMADD32:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_SHIFT:
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_BCSEL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool vbrlt_ref_is_uniform_in_block(const pco_block *b,
+                                          const pco_instr *before,
+                                          pco_ref ref,
+                                          unsigned depth)
+{
+   if (pco_ref_is_null(ref) || pco_ref_is_imm(ref))
+      return true;
+   if (!pco_ref_is_reg(ref))
+      return false;
+   enum pco_reg_class cls = pco_ref_get_reg_class(ref);
+   if (cls == PCO_REG_CLASS_SHARED || cls == PCO_REG_CLASS_CONST ||
+       cls == PCO_REG_CLASS_VOLCANIC_CONST)
+      return true;
+   if (cls != PCO_REG_CLASS_TEMP || depth == 0U || pco_ref_get_chans(ref) != 1U)
+      return false;
+   for (struct list_head *n = before ? before->link.prev : b->instrs.prev;
+        n != &b->instrs; n = n->prev) {
+      const pco_instr *def = list_entry(n, pco_instr, link);
+      if (!vbrlt_instr_writes_reg(def, ref))
+         continue;
+      if (!vbrlt_op_is_pure_uniform(def->op) || def->num_dests != 1U)
+         return false;
+      for (unsigned k = 0; k < def->num_srcs; ++k) {
+         if (!vbrlt_ref_is_uniform_in_block(b, def, def->src[k], depth - 1U))
+            return false;
+      }
+      return true;
+   }
+   return false;
+}
+
+static bool vbrlt_is_const_zero(pco_ref ref)
+{
+   uint32_t v = 0U;
+   return vref_const_val(ref, &v) && v == 0U;
+}
+
+static bool vbrlt_is_const_one(pco_ref ref)
+{
+   uint32_t v = 0U;
+   return vref_const_val(ref, &v) && v == 1U;
+}
+
+static bool vbrlt_reg_dead_from(const pco_block *start_block,
+                                pco_ref reg,
+                                unsigned budget)
+{
+   const pco_block *b = start_block;
+   while (b && budget--) {
+      pco_foreach_instr_in_block (in, (pco_block *)b) {
+         if (vbrlt_instr_reads_reg(in, reg))
+            return false;
+         if (vbrlt_instr_writes_reg(in, reg))
+            return true;
+         if (in->op == PCO_OP_BR)
+            return false;
+      }
+      b = pco_next_block_nonempty((pco_block *)b);
+      if (!b)
+         return true;
+      if (b->cf_node.parent &&
+          (b->cf_node.parent->type == PCO_CF_NODE_TYPE_LOOP ||
+           b->cf_node.parent->type == PCO_CF_NODE_TYPE_IF))
+         return false;
+   }
+   return false;
+}
+
+static pco_cf_node *vbrlt_cf_sibling_next(pco_cf_node *n)
+{
+   if (!n || !n->parent)
+      return NULL;
+   struct list_head *h = pco_parent_cf_node_head(n);
+   if (n->link.next == h)
+      return NULL;
+   return list_entry(n->link.next, pco_cf_node, link);
+}
+
+static pco_cf_node *vbrlt_cf_sibling_prev(pco_cf_node *n)
+{
+   if (!n || !n->parent)
+      return NULL;
+   struct list_head *h = pco_parent_cf_node_head(n);
+   if (n->link.prev == h)
+      return NULL;
+   return list_entry(n->link.prev, pco_cf_node, link);
+}
+
+static bool vbrlt_reg_dead_in_list(const struct list_head *nodes, pco_ref reg,
+                                   unsigned depth, bool *killed_out)
+{
+   *killed_out = false;
+   if (depth == 0U)
+      return false;
+   list_for_each_entry (pco_cf_node, cur, (struct list_head *)nodes, link) {
+      if (cur->type == PCO_CF_NODE_TYPE_BLOCK) {
+         pco_block *b = pco_cf_node_as_block(cur);
+         pco_foreach_instr_in_block (in, b) {
+            if (vbrlt_instr_reads_reg(in, reg))
+               return false;
+            if (vbrlt_instr_writes_reg(in, reg)) {
+               *killed_out = true;
+               return true;
+            }
+            if (in->op == PCO_OP_BR)
+               return false;
+         }
+      } else if (cur->type == PCO_CF_NODE_TYPE_IF) {
+         pco_if *pif = pco_cf_node_as_if(cur);
+         bool k = false;
+         if (!list_is_empty(&pif->prologue)) {
+            pco_block *pb = pco_cf_node_as_block(pco_cf_node_head(&pif->prologue));
+            pco_foreach_instr_in_block (in, pb) {
+               if (vbrlt_instr_reads_reg(in, reg))
+                  return false;
+               if (vbrlt_instr_writes_reg(in, reg)) {
+                  *killed_out = true;
+                  return true;
+               }
+            }
+         }
+         if (!list_is_empty(&pif->then_body) && !list_is_empty(&pif->else_body)) {
+            bool th_k = false, el_k = false;
+            if (!vbrlt_reg_dead_in_list(&pif->then_body, reg, depth - 1U, &th_k) ||
+                !vbrlt_reg_dead_in_list(&pif->else_body, reg, depth - 1U, &el_k))
+               return false;
+            if (th_k && el_k) {
+               *killed_out = true;
+               return true;
+            }
+         } else {
+            return false;
+         }
+         (void)k;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool vbrlt_reg_dead_after_cf(const pco_cf_node *node, pco_ref reg,
+                                    unsigned depth)
+{
+   if (depth == 0U || !node)
+      return false;
+   for (pco_cf_node *next = vbrlt_cf_sibling_next((pco_cf_node *)node); next;
+        next = vbrlt_cf_sibling_next(next)) {
+      if (next->type == PCO_CF_NODE_TYPE_BLOCK) {
+         pco_block *b = pco_cf_node_as_block(next);
+         pco_foreach_instr_in_block (in, b) {
+            if (vbrlt_instr_reads_reg(in, reg))
+               return false;
+            if (vbrlt_instr_writes_reg(in, reg))
+               return true;
+            if (in->op == PCO_OP_BR)
+               return false;
+         }
+      } else if (next->type == PCO_CF_NODE_TYPE_IF) {
+         pco_if *pif = pco_cf_node_as_if(next);
+         if (!list_is_empty(&pif->prologue)) {
+            pco_block *pb = pco_cf_node_as_block(pco_cf_node_head(&pif->prologue));
+            pco_foreach_instr_in_block (in, pb) {
+               if (vbrlt_instr_reads_reg(in, reg))
+                  return false;
+               if (vbrlt_instr_writes_reg(in, reg))
+                  return true;
+            }
+         }
+         if (!list_is_empty(&pif->then_body) && !list_is_empty(&pif->else_body)) {
+            bool th_k = false, el_k = false;
+            if (!vbrlt_reg_dead_in_list(&pif->then_body, reg, depth - 1U, &th_k) ||
+                !vbrlt_reg_dead_in_list(&pif->else_body, reg, depth - 1U, &el_k))
+               return false;
+            if (th_k && el_k)
+               return true;
+         } else {
+            return false;
+         }
+      } else {
+         return false;
+      }
+   }
+   return node->parent == NULL;
+}
+
+static bool vbrlt_count_inc_in_list(const struct list_head *nodes,
+                                    pco_ref idx_reg,
+                                    unsigned *count,
+                                    const pco_instr **inc_out,
+                                    bool top_level)
+{
+   list_for_each_entry (pco_cf_node, n, (struct list_head *)nodes, link) {
+      switch (n->type) {
+      case PCO_CF_NODE_TYPE_BLOCK: {
+         pco_block *b = pco_cf_node_as_block(n);
+         pco_foreach_instr_in_block (in, b) {
+            if (!vbrlt_instr_writes_reg(in, idx_reg))
+               continue;
+            if (!top_level)
+               return false;
+            if (in->op != PCO_OP_IADD32 || !pco_ref_is_null(in->src[2]))
+               return false;
+            bool ok = (vbrlt_same_reg(in->src[0], idx_reg) && vbrlt_is_const_one(in->src[1])) ||
+                      (vbrlt_same_reg(in->src[1], idx_reg) && vbrlt_is_const_one(in->src[0]));
+            if (!ok)
+               return false;
+            (*count)++;
+            *inc_out = in;
+         }
+         break;
+      }
+      case PCO_CF_NODE_TYPE_IF: {
+         pco_if *pif = pco_cf_node_as_if(n);
+         if (!vbrlt_count_inc_in_list(&pif->prologue, idx_reg, count, inc_out, false) ||
+             !vbrlt_count_inc_in_list(&pif->then_body, idx_reg, count, inc_out, false) ||
+             !vbrlt_count_inc_in_list(&pif->interlogue, idx_reg, count, inc_out, false) ||
+             !vbrlt_count_inc_in_list(&pif->else_body, idx_reg, count, inc_out, false) ||
+             !vbrlt_count_inc_in_list(&pif->epilogue, idx_reg, count, inc_out, false))
+            return false;
+         break;
+      }
+      case PCO_CF_NODE_TYPE_LOOP: {
+         pco_loop *lp = pco_cf_node_as_loop(n);
+         if (!vbrlt_count_inc_in_list(&lp->prologue, idx_reg, count, inc_out, false) ||
+             !vbrlt_count_inc_in_list(&lp->body, idx_reg, count, inc_out, false) ||
+             !vbrlt_count_inc_in_list(&lp->interlogue, idx_reg, count, inc_out, false) ||
+             !vbrlt_count_inc_in_list(&lp->epilogue, idx_reg, count, inc_out, false))
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static unsigned vbrlt_count_reads_in_list(const struct list_head *nodes,
+                                          pco_ref reg,
+                                          const pco_instr *skip0,
+                                          const pco_instr *skip1,
+                                          const pco_instr *skip2)
+{
+   unsigned r = 0U;
+   list_for_each_entry (pco_cf_node, n, (struct list_head *)nodes, link) {
+      switch (n->type) {
+      case PCO_CF_NODE_TYPE_BLOCK: {
+         pco_block *b = pco_cf_node_as_block(n);
+         pco_foreach_instr_in_block (in, b) {
+            if (in == skip0 || in == skip1 || in == skip2)
+               continue;
+            if (vbrlt_instr_reads_reg(in, reg))
+               r++;
+         }
+         break;
+      }
+      case PCO_CF_NODE_TYPE_IF: {
+         pco_if *pif = pco_cf_node_as_if(n);
+         r += vbrlt_count_reads_in_list(&pif->prologue, reg, skip0, skip1, skip2);
+         r += vbrlt_count_reads_in_list(&pif->then_body, reg, skip0, skip1, skip2);
+         r += vbrlt_count_reads_in_list(&pif->interlogue, reg, skip0, skip1, skip2);
+         r += vbrlt_count_reads_in_list(&pif->else_body, reg, skip0, skip1, skip2);
+         r += vbrlt_count_reads_in_list(&pif->epilogue, reg, skip0, skip1, skip2);
+         break;
+      }
+      case PCO_CF_NODE_TYPE_LOOP: {
+         pco_loop *lp = pco_cf_node_as_loop(n);
+         r += vbrlt_count_reads_in_list(&lp->prologue, reg, skip0, skip1, skip2);
+         r += vbrlt_count_reads_in_list(&lp->body, reg, skip0, skip1, skip2);
+         r += vbrlt_count_reads_in_list(&lp->interlogue, reg, skip0, skip1, skip2);
+         r += vbrlt_count_reads_in_list(&lp->epilogue, reg, skip0, skip1, skip2);
+         break;
+      }
+      default:
+         return 1U;
+      }
+   }
+   return r;
+}
+
+static bool vbrlt_try_begin_loop(struct vemit_ctx *vc, pco_block *prologue)
+{
+   if (vc->brlt_depth >= ARRAY_SIZE(vc->brlt_stack))
+      return false;
+   if (prologue->cf_node.flag != PCO_CF_NODE_FLAG_PROLOGUE ||
+       !prologue->cf_node.parent ||
+       prologue->cf_node.parent->type != PCO_CF_NODE_TYPE_LOOP)
+      return false;
+
+   /* Reserve sl3 if SETL/SAVL runs, and keep at least 2 free scratch slots. */
+   const unsigned max_slots = vc->func_uses_setl ? 3U : 4U;
+   unsigned free_slots = 0U;
+   int pick_slot = -1;
+   for (unsigned s = 0U; s < max_slots; ++s) {
+      if (!(vc->brlt_slot_mask & BITFIELD_BIT(s))) {
+         if (pick_slot < 0)
+            pick_slot = (int)s;
+         free_slots++;
+      }
+   }
+   if (pick_slot < 0 || free_slots < 2U)
+      return false;
+
+   pco_loop *loop = pco_cf_node_as_loop(prologue->cf_node.parent);
+   if (list_is_empty(&loop->prologue) || list_is_empty(&loop->body) ||
+       list_is_empty(&loop->interlogue) || list_is_empty(&loop->epilogue))
+      return false;
+   if (list_length(&loop->prologue) != 1U ||
+       list_length(&loop->interlogue) != 1U ||
+       list_length(&loop->epilogue) != 1U)
+      return false;
+
+   pco_block *interlogue = pco_cf_node_as_block(pco_cf_node_head(&loop->interlogue));
+   pco_block *epilogue = pco_cf_node_as_block(pco_cf_node_head(&loop->epilogue));
+
+   const pco_instr *pro_cnd = NULL;
+   const pco_instr *pro_br = NULL;
+   pco_foreach_instr_in_block (in, prologue) {
+      if (in->op == PCO_OP_CNDST && pco_instr_has_cnd(in) &&
+          pco_instr_get_cnd(in) == PCO_CND_ALWAYS &&
+          pco_ref_is_reg(in->src[0]) &&
+          pco_ref_get_reg_class(in->src[0]) == PCO_REG_CLASS_CONST)
+         continue;
+      if (in->op == PCO_OP_CNDST && !pro_cnd &&
+          pco_ref_is_imm(in->src[1]) && pco_ref_get_imm(in->src[1]) == 2U &&
+          pco_instr_has_cnd(in) && pco_instr_get_cnd(in) == PCO_CND_ALWAYS) {
+         pro_cnd = in;
+      } else if (in->op == PCO_OP_BR && pro_cnd && !pro_br &&
+                 pco_instr_has_branch_cnd(in) &&
+                 pco_instr_get_branch_cnd(in) == PCO_BRANCH_CND_ALLINST &&
+                 in->target_cf_node == &epilogue->cf_node) {
+         pro_br = in;
+      } else {
+         return false;
+      }
+   }
+   if (!pro_cnd || !pro_br)
+      return false;
+
+   pco_cf_node *bhead_node = pco_cf_node_head(&loop->body);
+   if (bhead_node->type != PCO_CF_NODE_TYPE_BLOCK)
+      return false;
+   pco_block *body_head = pco_cf_node_as_block(bhead_node);
+   if (list_length(&interlogue->instrs) != 1U)
+      return false;
+   const pco_instr *br_back = pco_first_instr(interlogue);
+   if (!br_back || br_back->op != PCO_OP_BR ||
+       !pco_instr_has_branch_cnd(br_back) ||
+       pco_instr_get_branch_cnd(br_back) != PCO_BRANCH_CND_ANYINST ||
+       br_back->target_cf_node != &body_head->cf_node)
+      return false;
+
+   bool has_continue = false;
+   if (!vbrlt_cf_list_safe(&loop->body, &has_continue) || has_continue)
+      return false;
+
+   pco_cf_node *guard_node = vbrlt_cf_sibling_next(bhead_node);
+   if (!guard_node || guard_node->type != PCO_CF_NODE_TYPE_IF)
+      return false;
+   pco_if *guard_if = pco_cf_node_as_if(guard_node);
+   if (!list_is_empty(&guard_if->else_body) ||
+       list_length(&guard_if->prologue) != 1U ||
+       list_length(&guard_if->then_body) != 1U)
+      return false;
+
+   pco_block *g_cond = pco_cf_node_as_block(pco_cf_node_head(&guard_if->prologue));
+   pco_block *g_then = pco_cf_node_as_block(pco_cf_node_head(&guard_if->then_body));
+   if (list_length(&g_cond->instrs) != 1U)
+      return false;
+   const pco_instr *bcmp = pco_first_instr(g_cond);
+   if (!bcmp || bcmp->op != PCO_OP_BCMP || !pco_ref_is_pred(bcmp->dest[0]))
+      return false;
+
+   enum pco_tst_type_main ttype = pco_instr_get_tst_type_main(bcmp);
+   enum pco_tst_op_main top = pco_instr_get_tst_op_main(bcmp);
+   if (ttype != PCO_TST_TYPE_MAIN_S32 && ttype != PCO_TST_TYPE_MAIN_U32)
+      return false;
+   bool is_signed = (ttype == PCO_TST_TYPE_MAIN_S32);
+
+   const pco_instr *g_cndsm = NULL;
+   const pco_instr *g_br = NULL;
+   pco_foreach_instr_in_block (in, g_then) {
+      if (in->op == PCO_OP_CNDSM && !g_cndsm) {
+         uint32_t adj = 0U;
+         if (!vref_const_val(in->src[1], &adj) || adj != 2U)
+            return false;
+         g_cndsm = in;
+      } else if (in->op == PCO_OP_BR && g_cndsm && !g_br &&
+                 pco_instr_has_branch_cnd(in) &&
+                 pco_instr_get_branch_cnd(in) == PCO_BRANCH_CND_ALLINST &&
+                 in->target_cf_node == &epilogue->cf_node) {
+         g_br = in;
+      } else {
+         return false;
+      }
+   }
+   if (!g_cndsm || !g_br || !pco_instr_has_cnd(g_cndsm))
+      return false;
+   enum pco_cnd cndsm_cnd = pco_instr_get_cnd(g_cndsm);
+   bool is_lt_break = (top == PCO_TST_OP_MAIN_LESS && cndsm_cnd == PCO_CND_P0_FALSE) ||
+                      (top == PCO_TST_OP_MAIN_GEQUAL && cndsm_cnd == PCO_CND_P0_TRUE);
+   if (!is_lt_break)
+      return false;
+
+   pco_ref cmp_idx = bcmp->src[0];
+   pco_ref bound_ref = bcmp->src[1];
+   if (!pco_ref_is_reg(cmp_idx) || pco_ref_get_reg_class(cmp_idx) != PCO_REG_CLASS_TEMP)
+      return false;
+
+   pco_ref idx_reg = cmp_idx;
+   const pco_instr *idx_copy = NULL;
+   for (struct list_head *n = body_head->instrs.prev;
+        n != &body_head->instrs; n = n->prev) {
+      const pco_instr *in = list_entry(n, pco_instr, link);
+      if (!vbrlt_instr_writes_reg(in, cmp_idx))
+         continue;
+      if ((in->op == PCO_OP_MBYP || in->op == PCO_OP_MOV) &&
+          pco_ref_is_reg(in->src[0]) &&
+          pco_ref_get_reg_class(in->src[0]) == PCO_REG_CLASS_TEMP &&
+          pco_ref_get_chans(in->src[0]) == 1U) {
+         idx_reg = in->src[0];
+         idx_copy = in;
+         break;
+      }
+      return false;
+   }
+
+   pco_foreach_instr_in_block (in, body_head) {
+      if (in->op == PCO_OP_BR)
+         return false;
+   }
+
+   pco_cf_node *prev_node = vbrlt_cf_sibling_prev(&loop->cf_node);
+   if (!prev_node || prev_node->type != PCO_CF_NODE_TYPE_BLOCK)
+      return false;
+   pco_block *prev_b = pco_cf_node_as_block(prev_node);
+
+   bool init_zero = false;
+   for (struct list_head *n = prev_b->instrs.prev;
+        n != &prev_b->instrs; n = n->prev) {
+      const pco_instr *in = list_entry(n, pco_instr, link);
+      if (!vbrlt_instr_writes_reg(in, idx_reg))
+         continue;
+      if ((in->op == PCO_OP_MBYP || in->op == PCO_OP_MOV || in->op == PCO_OP_MOVI32) &&
+          vbrlt_is_const_zero(in->src[0]))
+         init_zero = true;
+      break;
+   }
+   if (!init_zero)
+      return false;
+
+   if (vbrlt_cf_list_writes_reg(&loop->body, bound_ref))
+      return false;
+   bool bound_is_const = false;
+   uint32_t bound_const = 0U;
+   if (vref_const_val(bound_ref, &bound_const)) {
+      bound_is_const = true;
+   } else {
+      bool unif = vbrlt_ref_is_uniform_in_block(prev_b, NULL, bound_ref, 4U);
+      for (int od = (int)vc->brlt_depth - 1; !unif && od >= 0; --od) {
+         const pco_loop *ol = vc->brlt_stack[od].loop;
+         if (vbrlt_cf_list_writes_reg(&ol->body, bound_ref))
+            break;
+         pco_cf_node *oprev = vbrlt_cf_sibling_prev((pco_cf_node *)&ol->cf_node);
+         if (!oprev || oprev->type != PCO_CF_NODE_TYPE_BLOCK)
+            break;
+         unif = vbrlt_ref_is_uniform_in_block(pco_cf_node_as_block(oprev),
+                                              NULL, bound_ref, 4U);
+      }
+      if (!unif)
+         return false;
+   }
+
+   unsigned inc_cnt = 0U;
+   const pco_instr *idx_inc = NULL;
+   if (!vbrlt_count_inc_in_list(&loop->body, idx_reg, &inc_cnt, &idx_inc, true) ||
+       inc_cnt != 1U || !idx_inc)
+      return false;
+
+   const pco_instr *skip_copy = NULL;
+   if (idx_copy) {
+      pco_cf_node *after_g = vbrlt_cf_sibling_next(guard_node);
+      pco_block *after_b = (after_g && after_g->type == PCO_CF_NODE_TYPE_BLOCK)
+                              ? pco_cf_node_as_block(after_g) : NULL;
+      bool no_body_read = true;
+      for (const pco_instr *in = pco_next_instr((pco_instr *)idx_copy); in;
+           in = pco_next_instr((pco_instr *)in)) {
+         if (vbrlt_instr_reads_reg(in, cmp_idx)) {
+            no_body_read = false;
+            break;
+         }
+         if (vbrlt_instr_writes_reg(in, cmp_idx))
+            break;
+      }
+      if (no_body_read &&
+          after_b && vbrlt_reg_dead_from(after_b, cmp_idx, 16U) &&
+          vbrlt_reg_dead_after_cf(&loop->cf_node, cmp_idx, 4U))
+         skip_copy = idx_copy;
+   }
+
+   const pco_instr *skip_inc = NULL;
+   if (vbrlt_count_reads_in_list(&loop->body, idx_reg, bcmp, skip_copy, idx_inc) == 0U &&
+       vbrlt_reg_dead_after_cf(&loop->cf_node, idx_reg, 4U))
+      skip_inc = idx_inc;
+
+   unsigned d = vc->brlt_depth++;
+   vc->brlt_slot_mask |= BITFIELD_BIT((unsigned)pick_slot);
+   vc->brlt_stack[d].loop = loop;
+   vc->brlt_stack[d].prologue = prologue;
+   vc->brlt_stack[d].interlogue = interlogue;
+   vc->brlt_stack[d].epilogue = epilogue;
+   vc->brlt_stack[d].body_head = body_head;
+   vc->brlt_stack[d].guard_cond_block = g_cond;
+   vc->brlt_stack[d].guard_then_block = g_then;
+   vc->brlt_stack[d].prologue_br_instr = pro_br;
+   vc->brlt_stack[d].idx_copy_instr = skip_copy;
+   vc->brlt_stack[d].idx_inc_instr = skip_inc;
+   vc->brlt_stack[d].br_back_instr = br_back;
+   vc->brlt_stack[d].bound_ref = bound_ref;
+   vc->brlt_stack[d].bound_is_const = bound_is_const;
+   vc->brlt_stack[d].bound_const = bound_const;
+   vc->brlt_stack[d].bound_is_signed = is_signed;
+   vc->brlt_stack[d].slot_idx = (uint8_t)pick_slot;
+   vc->brlt_stack[d].prologue_loaded = false;
+   return true;
+}
+
+static bool vbrlt_emit_prologue_load(struct vemit_ctx *vc)
+{
+   assert(vc->brlt_depth > 0U);
+   struct vbrlt_loop *st = &vc->brlt_stack[vc->brlt_depth - 1U];
+   if (st->prologue_loaded)
+      return true;
+   st->prologue_loaded = true;
+
+   const struct pco_volcanic_reg sl =
+      pco_vreg(PCO_VOLCANIC_BANK_SLOT, st->slot_idx);
+   const enum pco_volcanic_int_fmt ifmt =
+      st->bound_is_signed ? PCO_VOLCANIC_INT_FMT_S32 : PCO_VOLCANIC_INT_FMT_U32;
+
+   if (st->bound_is_const) {
+      bool zero_trips = st->bound_is_signed ? ((int32_t)st->bound_const <= 0)
+                                            : (st->bound_const == 0U);
+      if (zero_trips) {
+         uint8_t fw = vemit_consume_wait(vc);
+         if (vc->wf_batch_limit && !vemit_wf_split_wait(vc, &fw))
+            return false;
+         struct vbr_patch patch = {
+            .br_dword = vemit_cur_dword(vc),
+            .instr = st->prologue_br_instr,
+            .op = PCO_VOLCANIC_CTRL_BR,
+            .bcc = 0,
+            .fence_wait = fw,
+            .kind = VBR_TARGET_CF_NODE,
+         };
+         util_dynarray_append(&vc->br_patches, patch);
+         return vemit_ctrl(vc, (struct pco_volcanic_ctrl){
+            .op = PCO_VOLCANIC_CTRL_BR,
+            .bcc = 0,
+            .fence_wait = fw,
+            .imm = 0,
+            .min_words = 2,
+         });
+      }
+      return vemit_limm(vc, st->bound_const - 1U, sl);
+   }
+
+   struct pco_volcanic_reg bound_reg;
+   if (!vmap_ref(vc, st->bound_ref, &bound_reg))
+      return false;
+
+   const enum pco_tst_type_main ttype =
+      st->bound_is_signed ? PCO_TST_TYPE_MAIN_S32 : PCO_TST_TYPE_MAIN_U32;
+   const enum pco_tst_op_main top =
+      st->bound_is_signed ? PCO_TST_OP_MAIN_GZERO : PCO_TST_OP_MAIN_NOTEQUAL;
+
+   if (!vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_EXEC_MASK, ttype, top,
+                            bound_reg, false, false,
+                            pco_vreg(PCO_VOLCANIC_BANK_SC, 0), false, false))
+      return false;
+
+   if (!vemit_cond(vc, (struct pco_volcanic_cond){
+          .op = PCO_VOLCANIC_COND_CNDSM,
+          .cc = PCO_VOLCANIC_CC_ALWAYS,
+          .cc2 = 3, /* P0_FALSE: mask off when !(bound > 0) / !(bound != 0) */
+          .sf = 4,
+          .p0 = 0,
+          .p1 = 0,
+          .neg0 = false,
+          .adj = 2,
+       }))
+      return false;
+
+   uint8_t fw = vemit_consume_wait(vc);
+   if (vc->wf_batch_limit && !vemit_wf_split_wait(vc, &fw))
+      return false;
+   struct vbr_patch patch = {
+      .br_dword = vemit_cur_dword(vc),
+      .instr = st->prologue_br_instr,
+      .op = PCO_VOLCANIC_CTRL_BR,
+      .bcc = 2, /* ALLINST */
+      .fence_wait = fw,
+      .kind = VBR_TARGET_CF_NODE,
+   };
+   util_dynarray_append(&vc->br_patches, patch);
+   if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
+          .op = PCO_VOLCANIC_CTRL_BR,
+          .bcc = 2,
+          .fence_wait = fw,
+          .imm = 0,
+          .min_words = 2,
+       }))
+      return false;
+
+   int sc_neg1 = pco_volcanic_sc_lookup(0xffffffffU);
+   assert(sc_neg1 >= 0);
+   return vemit_int_add(vc, PCO_VOLCANIC_CC_ALWAYS, ifmt,
+                        sl, bound_reg, false, false,
+                        pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)sc_neg1),
+                        false, false);
 }
 
 bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
@@ -14853,7 +15675,28 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
          util_dynarray_append(&vc.block_offsets, boff);
          vemit_invalidate_block_caches(&vc);
 
+         if (!vc.brlt_depth ||
+             (block != vc.brlt_stack[vc.brlt_depth - 1U].guard_cond_block &&
+              block != vc.brlt_stack[vc.brlt_depth - 1U].guard_then_block)) {
+            if (block->cf_node.flag == PCO_CF_NODE_FLAG_PROLOGUE &&
+                block->cf_node.parent &&
+                block->cf_node.parent->type == PCO_CF_NODE_TYPE_LOOP)
+               vbrlt_try_begin_loop(&vc, block);
+         }
+
+         const bool brlt_skip_block =
+            vc.brlt_depth &&
+            (block == vc.brlt_stack[vc.brlt_depth - 1U].guard_cond_block ||
+             block == vc.brlt_stack[vc.brlt_depth - 1U].guard_then_block);
+
          pco_foreach_instr_in_block (instr, block) {
+            if (brlt_skip_block)
+               continue;
+            if (vc.brlt_depth) {
+               const struct vbrlt_loop *st = &vc.brlt_stack[vc.brlt_depth - 1U];
+               if (instr == st->idx_copy_instr || instr == st->idx_inc_instr)
+                  continue;
+            }
             pco_instr *skip_to = NULL;
             bool tap_fatal = false;
             if (instr->op == PCO_OP_SMP_WRT &&
@@ -14876,6 +15719,19 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
             }
             /* The taken edge skips this instruction and its drain. */
             const pco_instr *prev = pco_prev_instr(instr);
+            if (vc.brlt_depth &&
+                block == vc.brlt_stack[vc.brlt_depth - 1U].prologue &&
+                instr == vc.brlt_stack[vc.brlt_depth - 1U].prologue_br_instr) {
+               if (!vbrlt_emit_prologue_load(&vc)) {
+                  ok = false;
+                  break;
+               }
+            }
+            if (vc.brlt_depth &&
+                instr == vc.brlt_stack[vc.brlt_depth - 1U].br_back_instr) {
+               vc.brlt_depth--;
+               vc.brlt_slot_mask &= ~BITFIELD_BIT(vc.brlt_stack[vc.brlt_depth].slot_idx);
+            }
             if (prev && (vc.wf_tail_enabled || prev->parent_block == block) &&
                 prev->op == PCO_OP_BR_SKIP_NEXT) {
                memset(vc.slot_const, 0, sizeof(vc.slot_const));
@@ -14983,6 +15839,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       }
    }
 
+   assert(vc.brlt_depth == 0U && vc.brlt_slot_mask == 0U);
    if (ok && !vc.failed) {
       ok = vpatch_branches(&vc);
       if (!ok)
