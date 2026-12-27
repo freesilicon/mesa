@@ -7531,10 +7531,12 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       }
    }
 
-   /* Local loads use D0 and local stores use W0. Drain pending wait fences so
-    * LDMOV/STMOV never carries a wait of its own (fence_wait == 0).
+   /* Local loads use D0 and emit directly with fence_wait == 0; drain pending
+    * wait fences for LDMOV and legacy mode. Under scoreboard wait fences,
+    * STMOV delegates to vemit_mov() -> vemit_wf_issue() to carry fence_wait
+    * and ping-pong W0/W1.
     */
-   if (vc->active_wf) {
+   if ((load || !vc->wf_batch_limit) && vc->active_wf) {
       if (vc->wf_batch_limit) {
          if (!vemit_wf_nop(vc, vc->active_wf))
             return false;
