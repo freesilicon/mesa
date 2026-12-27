@@ -15856,6 +15856,379 @@ static void test_volcanic_smp_war_avoid(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+static void test_volcanic_smp_war_dead_hole(pco_ctx *ctx)
+{
+   void *mem_ctx = ralloc_context(NULL);
+
+   /* Reproduce the 3-tap SMP pattern where the 3rd tap's scalar intermediate
+    * overlaps the aggregate live range of its own 5-wide coord vector (because
+    * lanes 0..1 are written before the intermediate dies), leaving zero free
+    * registers outside the first two taps' coord ranges even though lanes 2..4
+    * of the 3rd tap are still dead.
+    */
+   for (unsigned off = 0U; off < 2U; ++off) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_war_dead_hole");
+      pco_shader *shader = b.func->parent_shader;
+      shader->stage = MESA_SHADER_FRAGMENT;
+      shader->data.volcanic.disable_smp_war_pin = (off == 1U);
+      const pco_ref drc = pco_ref_drc(PCO_DRC_0);
+      const pco_ref sh_img = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4U);
+      const pco_ref sh_smp = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_SHARED, 4U);
+      const pco_ref sh_a = pco_ref_hwreg(8U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh_b = pco_ref_hwreg(9U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh_c = pco_ref_hwreg(10U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh_d = pco_ref_hwreg(11U, PCO_REG_CLASS_SHARED);
+
+      pco_ref res[3];
+      for (unsigned k = 0U; k < 3U; ++k) {
+         pco_ref c_in[5];
+         if (k == 2U) {
+            /* Two-use scalar intermediates whose live ranges overlap the
+             * earliest component defs of tap 2's coord vector.
+             */
+            pco_ref t0 = pco_ref_new_ssa32(b.func);
+            pco_ref t1 = pco_ref_new_ssa32(b.func);
+            pco_ref t2 = pco_ref_new_ssa32(b.func);
+            pco_fmul(&b, t0, sh_a, sh_b);
+            pco_fmul(&b, t1, sh_c, sh_d);
+            pco_fmad(&b, t2, sh_a, t1, sh_d);
+            c_in[0] = pco_ref_new_ssa32(b.func);
+            c_in[1] = pco_ref_new_ssa32(b.func);
+            pco_fmad(&b, c_in[0], sh_b, t0, t1);
+            pco_fmad(&b, c_in[1], sh_c, t0, t2);
+            for (unsigned i = 2U; i < 5U; ++i) {
+               c_in[i] = pco_ref_new_ssa32(b.func);
+               pco_mbyp(&b, c_in[i], pco_ref_hwreg(12U + i, PCO_REG_CLASS_SHARED));
+            }
+         } else {
+            for (unsigned i = 0U; i < 5U; ++i) {
+               c_in[i] = pco_ref_new_ssa32(b.func);
+               pco_fadd(&b, c_in[i], sh_a,
+                        pco_ref_hwreg(12U + k * 5U + i, PCO_REG_CLASS_SHARED));
+            }
+         }
+         pco_ref coord = pco_ref_new_ssa(b.func, 32U, 5U);
+         pco_vec(&b, coord, 5U, c_in);
+         res[k] = pco_ref_new_ssa32(b.func);
+         pco_smp(&b, res[k], drc, sh_img, coord, sh_smp, pco_ref_null(),
+                 pco_ref_imm8(1U), .dim = PCO_DIM_2D, .fcnorm = true,
+                 .array = true, .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+         pco_wdf(&b, drc);
+      }
+
+      pco_ref sum0 = pco_ref_new_ssa32(b.func);
+      pco_ref sum1 = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, sum0, res[0], res[1]);
+      pco_fadd(&b, sum1, sum0, res[2]);
+      pco_mbyp(&b, pco_ref_hwreg(0U, PCO_REG_CLASS_PIXOUT), sum1);
+      pco_nop(&b, .end = true);
+
+      /* Pin exact pressure so only dead lanes of tap 2's coord are free. */
+      pco_ra(shader);
+      test_check(pco_encode_volcanic_shader(ctx, shader),
+                 "smp_war_dead_hole encode ok");
+
+      unsigned smp_cnt = 0U, drains = 0U;
+      count_volcanic_smp_drains(shader, &smp_cnt, &drains, NULL, NULL);
+      const pco_data *sdata = pco_shader_data(shader);
+      fprintf(stderr,
+              "smp_war_dead_hole[%s]: smp=%u drains=%u temps=%u spill=%u applied=%u\n",
+              off ? "off" : "on", smp_cnt, drains, sdata->common.temps,
+              sdata->common.spilled_temps, sdata->volcanic.smp_war_pin_applied);
+      test_check(smp_cnt == 3U && sdata->common.spilled_temps == 0U &&
+                    !sdata->common.scratch,
+                 "smp_war_dead_hole preserves 3 SMPs with zero spill/scratch");
+      if (off) {
+         test_check(!sdata->volcanic.smp_war_pin_applied,
+                    "smp_war_dead_hole respects disable_smp_war_pin");
+      } else {
+         test_check(drains == 1U,
+                    "smp_war_dead_hole keeps all 3 SMPs in a single D0 batch");
+      }
+      ralloc_free(shader->nir);
+   }
+
+   ralloc_free(mem_ctx);
+}
+
+static pco_instr *emit_test_smp(pco_builder *b, pco_ref dst, pco_ref coords)
+{
+   return pco_smp(b, dst, pco_ref_drc(PCO_DRC_0),
+                  pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4), coords,
+                  pco_ref_hwreg_vec(4, PCO_REG_CLASS_SHARED, 4),
+                  pco_ref_null(), pco_ref_imm8(4), .dim = PCO_DIM_2D,
+                  .fcnorm = true, .lod_mode = PCO_LOD_MODE_REPLACE);
+}
+
+static bool instr_precedes(const pco_instr *a, const pco_instr *b)
+{
+   for (const pco_instr *cur = pco_next_instr((pco_instr *)a);
+        cur && cur->parent_block == a->parent_block;
+        cur = pco_next_instr((pco_instr *)cur)) {
+      if (cur == b)
+         return true;
+   }
+   return false;
+}
+
+static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
+{
+   const pco_ref uv = pco_ref_hwreg_vec(0, PCO_REG_CLASS_COEFF, 2);
+   const pco_ref c0 = pco_ref_hwreg(10, PCO_REG_CLASS_SHARED);
+
+   /* 1. Positive: disjoint scalar mutable vreg consumers batch S0+S1. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_disjoint");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref v2 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_f1 = pco_fmad(&b, v1, c0, r0, v1);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_mbyp(&b, v2, r1);
+
+      test_check(pco_schedule(sh), "smp_vreg_disjoint schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_m0) && instr_precedes(i_m0, i_f1) &&
+                    instr_precedes(i_f1, i_c1),
+                 "smp_vreg_disjoint batches S0+S1 before vreg consumers");
+      ralloc_free(sh->nir);
+   }
+
+   /* 2. Negative (RAW): S1 reads vreg written by S0's consumer. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_raw");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v0);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+                    instr_precedes(i_m0, i_s1),
+                 "smp_vreg_raw blocks S1 past vreg producer");
+      ralloc_free(sh->nir);
+   }
+
+   /* 3. Negative (WAR): intervening write to vreg read by pending consumer. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_war");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_use = pco_fmad(&b, r1, v0, r0, c0);
+      pco_instr *i_clob = pco_mbyp(&b, v0, c0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+
+      test_check(pco_schedule(sh), "smp_vreg_war schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_use) && instr_precedes(i_use, i_clob),
+                 "smp_vreg_war keeps clobber after pending vreg reader");
+      ralloc_free(sh->nir);
+   }
+
+   /* 4. Negative (WAW): intervening overwrite of vreg written by pending consumer. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_waw");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_w0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_w1 = pco_mbyp(&b, v0, c0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+
+      test_check(pco_schedule(sh), "smp_vreg_waw schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_w0) && instr_precedes(i_w0, i_w1),
+                 "smp_vreg_waw preserves final vreg writer order");
+      ralloc_free(sh->nir);
+   }
+
+   /* 5. Negative (WAR against SMP src): S1 reads vreg clobbered after S0. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_smp_war");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, v0);
+      pco_instr *i_clob = pco_mbyp(&b, v0, c0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v0);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_clob) && instr_precedes(i_clob, i_s1),
+                 "smp_vreg_smp_war blocks S1 reading clobbered vreg");
+      ralloc_free(sh->nir);
+   }
+
+   /* 6. Negative & Positive (multi-channel vreg span overlap vs disjoint). */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_span_ov");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, pco_ref_chans(v0, 2), r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v1);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+                    instr_precedes(i_m0, i_s1),
+                 "smp_vreg_span_ov catches [0,1] overlapping [1,1]");
+      ralloc_free(sh->nir);
+   }
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_span_dj");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      (void)pco_ref_new_vreg(b.func);
+      pco_ref v2 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, pco_ref_chans(v0, 2), r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v2);
+
+      test_check(pco_schedule(sh), "smp_vreg_span_dj schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_m0),
+                 "smp_vreg_span_dj batches [0,1] disjoint from [2,2]");
+      ralloc_free(sh->nir);
+   }
+
+   /* 7. Negative: fail closed on indexed ref, vreg vec/comp, dest.elem, 64-bit vreg. */
+   for (unsigned mode = 0; mode < 4; mode++) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_fail_closed");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_bad = NULL;
+      if (mode == 0) {
+         pco_ref idx = v0;
+         idx.type = PCO_REF_TYPE_IDX_REG;
+         idx.idx_reg.num = 0;
+         idx.idx_reg.offset = 0;
+         i_bad = pco_mbyp(&b, idx, r0);
+      } else if (mode == 1) {
+         i_bad = pco_comp(&b, v0, s0, pco_ref_val16(0));
+      } else if (mode == 2) {
+         i_bad = pco_mbyp(&b, pco_ref_elem(v0, PCO_ELEM_E1), r0);
+      } else {
+         pco_ref v64 = v0;
+         v64.bits = PCO_BITS_64;
+         i_bad = pco_mbyp(&b, v64, r0);
+      }
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v1);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_bad) &&
+                    instr_precedes(i_bad, i_s1),
+                 "smp_vreg_fail_closed blocks unsupported vreg form");
+      ralloc_free(sh->nir);
+   }
+
+   /* 8. Batch cap stays at 3 samples with disjoint vregs. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_cap3");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_instr *smps[4];
+      pco_instr *mbs[4];
+      for (unsigned i = 0; i < 4; i++) {
+         pco_ref s = pco_ref_new_ssa(b.func, 32, 4);
+         pco_ref r = pco_ref_new_ssa32(b.func);
+         pco_ref v = pco_ref_new_vreg(b.func);
+         smps[i] = emit_test_smp(&b, s, uv);
+         pco_comp(&b, r, s, pco_ref_val16(0));
+         mbs[i] = pco_mbyp(&b, v, r);
+      }
+
+      test_check(pco_schedule(sh), "smp_vreg_cap3 schedules");
+      test_check(instr_precedes(smps[0], smps[1]) &&
+                    instr_precedes(smps[1], smps[2]) &&
+                    instr_precedes(smps[2], mbs[0]) &&
+                    instr_precedes(mbs[0], mbs[1]) &&
+                    instr_precedes(mbs[2], smps[3]),
+                 "smp_vreg_cap3 caps batch at 3 samples");
+      ralloc_free(sh->nir);
+   }
+
+   /* 9. Fragment stage stays SSA-only (does not cross mutable vregs). */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_fs_guard");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_FRAGMENT;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_mbyp(&b, v1, r1);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+                    instr_precedes(i_m0, i_s1) && instr_precedes(i_s1, i_c1),
+                 "smp_vreg_fs_guard keeps FS sample window SSA-only");
+      ralloc_free(sh->nir);
+   }
+}
+
 static void test_volcanic_array_tao_elision(pco_ctx *ctx)
 {
    const uint64_t saved_debug = pco_debug;
@@ -20021,6 +20394,7 @@ static void test_compute_ubo_budget(pco_ctx *ctx)
 }
 
 static void test_loop_bypass_remat(pco_ctx *volcanic_ctx);
+static void test_high_blk_and_loop_chain_remat(pco_ctx *volcanic_ctx);
 static void test_volcanic_gfx_bit_mov_d1_pingpong(pco_ctx *ctx);
 static void test_volcanic_compute_tap_batch(pco_ctx *ctx);
 static void test_volcanic_compute_stmov_wf_pingpong(pco_ctx *ctx);
@@ -20202,6 +20576,8 @@ int main(void)
    test_volcanic_pbr_smp_schedule(volcanic_ctx);
    test_volcanic_vs_sample_schedule(volcanic_ctx);
    test_volcanic_smp_war_avoid(volcanic_ctx);
+   test_volcanic_smp_war_dead_hole(volcanic_ctx);
+   test_volcanic_smp_vreg_alias(volcanic_ctx);
    test_volcanic_compute_tap_batch(volcanic_ctx);
    test_volcanic_compute_stmov_wf_pingpong(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -27233,6 +27609,7 @@ int main(void)
    }
 
    test_loop_bypass_remat(volcanic_ctx);
+   test_high_blk_and_loop_chain_remat(volcanic_ctx);
    test_volcanic_gfx_bit_mov_d1_pingpong(volcanic_ctx);
 
    ralloc_free(volcanic_ctx);
@@ -27653,6 +28030,247 @@ test_loop_bypass_remat(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: loop_bypass_remat (pos SH+const, in-loop use reject, ddx/ddy reject, discard savmsk reject, FS interp+bcsel/fsat, discard interp reject)\n");
+}
+
+static void
+test_high_blk_and_loop_chain_remat(pco_ctx *volcanic_ctx)
+{
+   /* 1. Positive: discard FS loop-bypass pure ALU+SH chain (no FS inputs)
+    * remats strictly outside the loop with 0 ops added inside.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "loop_bypass_discard_fs_pure_chain");
+      b.shader->info.fs.uses_discard = true;
+      nir_variable *in_var = nir_variable_create(
+         b.shader, nir_var_shader_in, glsl_float_type(), "uv");
+      in_var->data.location = VARYING_SLOT_VAR0;
+      nir_def *bary = nir_load_barycentric_pixel(
+         &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *sh0 = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *sh1 = nir_load_preamble(&b, 1, 32, .base = 1);
+      nir_def *chain =
+         nir_fsat(&b, nir_fmin(&b, nir_fadd(&b, sh0, sh1),
+                               nir_imm_float(&b, 2.0f)));
+      nir_def *vals[40];
+      for (unsigned i = 0; i < 40U; i++) {
+         nir_def *in = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0),
+            .base = i, .dest_type = nir_type_float32);
+         vals[i] = nir_fadd_imm(&b, in, (float)(i + 1U));
+      }
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *lvals[24];
+      for (unsigned i = 0; i < 24U; i++) {
+         nir_def *in = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0),
+            .base = 40U + i, .dest_type = nir_type_float32);
+         lvals[i] = nir_fadd_imm(&b, in, (float)(i + 100U));
+      }
+      nir_def *cond = lvals[0];
+      for (unsigned i = 1; i < 24U; i++)
+         cond = nir_fadd(&b, cond, lvals[i]);
+      nir_demote_if(&b, nir_feq_imm(&b, cond, 1.0f));
+      nir_push_if(&b, nir_feq_imm(&b, cond, 0.0f));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, loop);
+
+      nir_def *acc = chain;
+      for (unsigned i = 0; i < 40U; i++)
+         acc = nir_fadd(&b, acc, vals[i]);
+      nir_store_output(&b, acc, nir_imm_int(&b, 0), .base = 0, .write_mask = 1,
+                       .src_type = nir_type_float32);
+
+      nir_validate_shader(b.shader, "loop_bypass_discard_fs_pure_chain pre");
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_metadata_require(impl, nir_metadata_block_index);
+      nir_block *exit_blk = nir_loop_successor_block(loop);
+      const unsigned loop_before = count_loop_instrs(b.shader);
+      const unsigned fsat_post_before =
+         count_op_outside_loop(b.shader, nir_op_fsat, exit_blk);
+
+      bool changed = pco_nir_remat_live_through(b.shader, 56U);
+      nir_validate_shader(b.shader, "loop_bypass_discard_fs_pure_chain post");
+      nir_metadata_require(impl, nir_metadata_block_index);
+      exit_blk = nir_loop_successor_block(loop);
+      test_check(changed, "discard FS loop-bypass pure ALU+SH chain remats");
+      test_check(count_loop_instrs(b.shader) == loop_before,
+                 "discard FS loop-bypass adds 0 instructions inside loop");
+      test_check(count_op_outside_loop(b.shader, nir_op_fsat, exit_blk) ==
+                    fsat_post_before + 1U,
+                 "discard FS loop-bypass clones fsat after loop exit");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: VS loop-bypass pure ALU+SH chain is NOT rematted (kept
+    * FS-only so multi-loop VS retries do not regress past temp_limit).
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "loop_bypass_vs_pure_chain");
+      nir_def *sh0 = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *sh1 = nir_load_preamble(&b, 1, 32, .base = 1);
+      nir_def *chain =
+         nir_fsat(&b, nir_fmax(&b, nir_fmul(&b, sh0, sh1),
+                               nir_imm_float(&b, -1.0f)));
+      nir_def *vals[40];
+      for (unsigned i = 0; i < 40U; i++) {
+         nir_def *in = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                      .base = i, .dest_type = nir_type_float32);
+         vals[i] = nir_fadd_imm(&b, in, (float)(i + 1U));
+      }
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *lvals[24];
+      for (unsigned i = 0; i < 24U; i++) {
+         nir_def *in = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                      .base = 40U + i, .dest_type = nir_type_float32);
+         lvals[i] = nir_fadd_imm(&b, in, (float)(i + 100U));
+      }
+      nir_def *cond = lvals[0];
+      for (unsigned i = 1; i < 24U; i++)
+         cond = nir_fadd(&b, cond, lvals[i]);
+      nir_push_if(&b, nir_feq_imm(&b, cond, 0.0f));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, loop);
+
+      nir_def *acc = chain;
+      for (unsigned i = 0; i < 40U; i++)
+         acc = nir_fadd(&b, acc, vals[i]);
+      nir_store_output(&b, acc, nir_imm_int(&b, 0), .base = 0, .write_mask = 1,
+                       .src_type = nir_type_float32);
+
+      nir_validate_shader(b.shader, "loop_bypass_vs_pure_chain pre");
+      const unsigned loop_before = count_loop_instrs(b.shader);
+
+      bool changed = pco_nir_remat_live_through(b.shader, 56U);
+      nir_validate_shader(b.shader, "loop_bypass_vs_pure_chain post");
+      test_check(!changed, "VS loop-bypass pure ALU+SH chain is NOT rematted");
+      test_check(count_loop_instrs(b.shader) == loop_before,
+                 "VS loop-bypass rejection adds 0 instructions inside loop");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Non-loop high_blk: pure ALU+SH chain remats on FS, NOT on compute. */
+   for (unsigned is_cs = 0; is_cs < 2U; is_cs++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         is_cs ? MESA_SHADER_COMPUTE : MESA_SHADER_FRAGMENT,
+         pco_ctx_nir_options(volcanic_ctx),
+         is_cs ? "high_blk_cs_no_chain" : "high_blk_fs_pure_chain");
+      nir_def *sh0 = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *sh1 = nir_load_preamble(&b, 1, 32, .base = 1);
+      nir_def *chain =
+         nir_fsat(&b, nir_fmax(&b, nir_fadd(&b, sh0, sh1),
+                               nir_imm_float(&b, 0.0f)));
+      nir_def *vals[12];
+      for (unsigned i = 0; i < 12U; i++)
+         vals[i] = nir_load_preamble(&b, 1, 32, .base = 2U + i);
+      nir_def *cond = nir_fgt_imm(&b, vals[0], 0.0f);
+      nir_push_if(&b, cond);
+      nir_def *inner = vals[0];
+      for (unsigned i = 1; i < 12U; i++)
+         inner = nir_fadd(&b, inner, vals[i]);
+      nir_store_output(&b, inner, nir_imm_int(&b, 0), .base = 1,
+                       .write_mask = 1, .src_type = nir_type_float32);
+      nir_pop_if(&b, NULL);
+      if (is_cs)
+         nir_store_global(&b, chain, nir_imm_int64(&b, 4), .write_mask = 1,
+                          .align_mul = 4);
+      else
+         nir_store_output(&b, chain, nir_imm_int(&b, 0), .base = 0,
+                          .write_mask = 1, .src_type = nir_type_float32);
+
+      nir_validate_shader(b.shader, "high_blk_chain_stage_gate pre");
+      bool changed = pco_nir_remat_live_through(b.shader, 8U);
+      nir_validate_shader(b.shader, "high_blk_chain_stage_gate post");
+      test_check(changed == !is_cs,
+                 "non-loop high_blk pure chain remats on FS and skips CS");
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Non-loop high_blk: non-discard FS load_interpolated_input + pure chain
+    * remats, while discard FS load_interpolated_input is rejected.
+    */
+   for (unsigned discard = 0; discard < 2U; discard++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         discard ? "high_blk_fs_interp_discard" : "high_blk_fs_interp_pos");
+      b.shader->info.fs.uses_discard = discard != 0U;
+      nir_variable *in_var = nir_variable_create(
+         b.shader, nir_var_shader_in, glsl_float_type(), "uv");
+      in_var->data.location = VARYING_SLOT_VAR0;
+      nir_def *bary = nir_load_barycentric_pixel(
+         &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *uv = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0),
+         .base = 0, .dest_type = nir_type_float32);
+      nir_def *chain = nir_fsat(&b, nir_fmin(&b, uv, nir_imm_float(&b, 1.0f)));
+      nir_def *vals[12];
+      for (unsigned i = 0; i < 12U; i++) {
+         nir_def *in = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0),
+            .base = 1U + i, .dest_type = nir_type_float32);
+         vals[i] = nir_fadd_imm(&b, in, (float)(i + 1U));
+      }
+      nir_push_if(&b, nir_fgt_imm(&b, vals[0], 0.0f));
+      if (discard)
+         nir_demote_if(&b, nir_feq_imm(&b, vals[1], 1.0f));
+      nir_def *inner = vals[0];
+      for (unsigned i = 1; i < 12U; i++)
+         inner = nir_fadd(&b, inner, vals[i]);
+      nir_store_output(&b, inner, nir_imm_int(&b, 0), .base = 1,
+                       .write_mask = 1, .src_type = nir_type_float32);
+      nir_pop_if(&b, NULL);
+      nir_store_output(&b, chain, nir_imm_int(&b, 0), .base = 0,
+                       .write_mask = 1, .src_type = nir_type_float32);
+
+      nir_validate_shader(b.shader, "high_blk_fs_interp pre");
+      bool changed = pco_nir_remat_live_through(b.shader, 8U);
+      nir_validate_shader(b.shader, "high_blk_fs_interp post");
+      test_check(changed == !discard,
+                 "non-loop high_blk FS interp remats iff !has_discard");
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Non-loop high_blk: load_savmsk_vm_pco chain rejected when post-high_blk
+    * use is inside a non-top-level if branch.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "high_blk_fs_savmsk_nested");
+      nir_def *meta = nir_load_fs_meta_pco(&b);
+      nir_def *vm = nir_load_savmsk_vm_pco(&b);
+      nir_def *sval = nir_ieq_imm(&b, nir_iand(&b, meta, vm), 0U);
+      nir_def *vals[12];
+      for (unsigned i = 0; i < 12U; i++)
+         vals[i] = nir_load_preamble(&b, 1, 32, .base = i);
+      nir_push_if(&b, nir_ine_imm(&b, vals[0], 0U));
+      nir_def *inner = vals[0];
+      for (unsigned i = 1; i < 12U; i++)
+         inner = nir_iadd(&b, inner, vals[i]);
+      nir_store_output(&b, inner, nir_imm_int(&b, 0), .base = 1,
+                       .write_mask = 1, .src_type = nir_type_uint32);
+      nir_pop_if(&b, NULL);
+      nir_push_if(&b, nir_ine_imm(&b, vals[1], 0U));
+      nir_store_output(&b, nir_b2i32(&b, sval), nir_imm_int(&b, 0), .base = 0,
+                       .write_mask = 1, .src_type = nir_type_uint32);
+      nir_pop_if(&b, NULL);
+
+      nir_validate_shader(b.shader, "high_blk_fs_savmsk_nested pre");
+      bool changed = pco_nir_remat_live_through(b.shader, 8U);
+      nir_validate_shader(b.shader, "high_blk_fs_savmsk_nested post");
+      test_check(!changed,
+                 "non-loop high_blk savmsk chain rejected for nested if use");
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: high_blk_and_loop_chain_remat (discard-FS/VS loop pure chains, FS vs CS gate, FS interp/discard, savmsk nested reject)\n");
 }
 
 static void
