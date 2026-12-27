@@ -3487,9 +3487,9 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
    assert(off == num_dwords);
    assert(last_is_end);
 
-   /* Second pass: check every CTRL.BR target lands strictly on an instruction
-    * start, and forbid CNDLT / CTRL.BRLT (counted SLOT-register loop branch)
-    * in general EMC control flow.
+   /* Second pass: check every CTRL.BR / CTRL.BRLT target lands strictly on an
+    * instruction start, validate CTRL.BRLT bcc/dst, and forbid CNDLT in
+    * general EMC control flow.
     */
    off = 0;
    while (off < num_dwords) {
@@ -3502,8 +3502,11 @@ static void validate_volcanic_binary_stream(const uint32_t *words,
       } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
          struct pco_volcanic_ctrl c;
          assert(pco_volcanic_decode_ctrl(words + off, num_dwords - off, &c, NULL));
-         assert(c.op != PCO_VOLCANIC_CTRL_BRLT);
-         if (c.op == PCO_VOLCANIC_CTRL_BR) {
+         if (c.op == PCO_VOLCANIC_CTRL_BRLT) {
+            assert(c.bcc <= 1U);
+            assert(c.dst < 4U);
+         }
+         if (c.op == PCO_VOLCANIC_CTRL_BR || c.op == PCO_VOLCANIC_CTRL_BRLT) {
             int32_t rel = (int32_t)(c.imm << 2) >> 2; /* sign-extend 30-bit */
             int32_t target = (int32_t)off + rel;
             assert(target >= 0 && (unsigned)target < num_dwords);
@@ -21285,6 +21288,7 @@ static void test_volcanic_smp_narrow_components(pco_ctx *ctx);
 static void test_volcanic_desched_d0_prepare(pco_ctx *ctx);
 static void test_volcanic_mov_d0_d1_rename(pco_ctx *ctx);
 static void test_volcanic_loop_break_pred(pco_ctx *ctx);
+static void test_volcanic_ctrl_brlt(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
@@ -21481,6 +21485,7 @@ int main(void)
    test_volcanic_desched_d0_prepare(volcanic_ctx);
    test_volcanic_mov_d0_d1_rename(volcanic_ctx);
    test_volcanic_loop_break_pred(volcanic_ctx);
+   test_volcanic_ctrl_brlt(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
    test_volcanic_ld_block_dyn_burst(volcanic_ctx);
@@ -32673,4 +32678,693 @@ test_volcanic_local_shmem_vec3_addr(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_local_shmem_vec3_addr (vec3 LDMOV count=3, global vec3 b12, tiled/loop max_bits=64, additive tag fold, 64KiB OR fallback)\n");
+}
+
+
+static void
+count_volcanic_brlt(const uint32_t *w,
+                    unsigned dw,
+                    unsigned *brlt_out,
+                    unsigned *limm_out,
+                    uint8_t *slot_mask_out,
+                    unsigned *cndsm_out)
+{
+   unsigned brlt = 0U, limm = 0U, cndsm = 0U;
+   uint8_t mask = 0U;
+   for (unsigned off = 0U; off < dw;) {
+      enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
+      unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+      test_check(len > 0U, "packet len > 0");
+      if (fam == PCO_VOLCANIC_FAM_CTRL) {
+         struct pco_volcanic_ctrl c;
+         test_check(pco_volcanic_decode_ctrl(w + off, dw - off, &c, NULL),
+                    "decode ctrl");
+         if (c.op == PCO_VOLCANIC_CTRL_BRLT) {
+            test_check(c.bcc <= 1U && c.dst < 4U, "ctrl_brlt bcc/dst valid");
+            brlt++;
+            mask |= (uint8_t)(1U << c.dst);
+         } else if (c.op == PCO_VOLCANIC_CTRL_LIMM) {
+            limm++;
+         }
+      } else if (fam == PCO_VOLCANIC_FAM_COND) {
+         struct pco_volcanic_cond cd;
+         test_check(pco_volcanic_decode_cond(w + off, dw - off, &cd, NULL),
+                    "decode cond");
+         if (cd.op == PCO_VOLCANIC_COND_CNDSM)
+            cndsm++;
+      }
+      off += len;
+   }
+   if (brlt_out) *brlt_out = brlt;
+   if (limm_out) *limm_out = limm;
+   if (slot_mask_out) *slot_mask_out = mask;
+   if (cndsm_out) *cndsm_out = cndsm;
+}
+
+static void
+test_volcanic_ctrl_brlt(pco_ctx *volcanic_ctx)
+{
+   void *mem_ctx = ralloc_context(NULL);
+
+   /* 1. Uniform-UBO counted loop with dead induction var (like p_loop_ubo):
+    *    emits CTRL.BRLT (bcc=1, dst<4) with runtime pre-guard CNDSM.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_ctrl_brlt_ubo");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *u = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *bound = nir_iadd_imm(&b, nir_f2i32(&b, u), 48);
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+      nir_variable *idx = nir_local_variable_create(b.impl, glsl_int_type(), "idx");
+      nir_store_var(&b, acc, nir_u2f32(&b, tid), 1);
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_push_if(&b, nir_ige(&b, i, bound));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *a = nir_load_var(&b, acc);
+         nir_store_var(&b, acc, nir_ffma(&b, a, nir_imm_float(&b, 0.9f),
+                                         nir_imm_float(&b, 0.1f)), 1);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *dst = nir_vec2(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, tid, 2), 0x80000),
+                              nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, nir_load_var(&b, acc), dst, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *w = pco_shader_binary_data(shader);
+      const unsigned dw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned brlt = 0, cndsm = 0;
+      count_volcanic_brlt(w, dw, &brlt, NULL, NULL, &cndsm);
+      test_check(brlt == 1U, "ctrl_brlt_ubo emits 1 CTRL.BRLT");
+      test_check(cndsm == 1U, "ctrl_brlt_ubo emits runtime pre-guard CNDSM only");
+   }
+
+   /* 2. Counted loop where induction variable is used inside the body:
+    *    still emits CTRL.BRLT while keeping i+=1 intact.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_ctrl_brlt_used_iv");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *bound = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_variable *idx = nir_local_variable_create(b.impl, glsl_uint_type(), "idx");
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_push_if(&b, nir_uge(&b, i, bound));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), nir_iadd(&b, i, tid)), 1);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *dst = nir_vec2(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, tid, 2), 0x80000),
+                              nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, nir_load_var(&b, acc), dst, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *w = pco_shader_binary_data(shader);
+      const unsigned dw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned brlt = 0;
+      count_volcanic_brlt(w, dw, &brlt, NULL, NULL, NULL);
+      test_check(brlt == 1U, "ctrl_brlt_used_iv emits 1 CTRL.BRLT");
+   }
+
+   /* 3. Divergent early break inside uniform counted loop: keeps CNDSM break
+    *    and still emits CTRL.BRLT (ANYPET).
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_ctrl_brlt_early_break");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *bound = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_variable *idx = nir_local_variable_create(b.impl, glsl_uint_type(), "idx");
+      nir_store_var(&b, acc, tid, 1);
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_push_if(&b, nir_uge(&b, i, bound));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *a = nir_iadd(&b, nir_load_var(&b, acc), nir_imm_int(&b, 3));
+         nir_store_var(&b, acc, a, 1);
+         nir_push_if(&b, nir_ugt_imm(&b, a, 100));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *dst = nir_vec2(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, tid, 2), 0x80000),
+                              nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, nir_load_var(&b, acc), dst, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *w = pco_shader_binary_data(shader);
+      const unsigned dw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned brlt = 0, cndsm = 0;
+      count_volcanic_brlt(w, dw, &brlt, NULL, NULL, &cndsm);
+      test_check(brlt == 1U, "ctrl_brlt_early_break emits 1 CTRL.BRLT");
+      test_check(cndsm >= 2U, "ctrl_brlt_early_break preserves divergent CNDSM break");
+   }
+
+   /* 4. Non-uniform bound (i < tid): must NOT emit CTRL.BRLT. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_ctrl_brlt_nonuniform");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_variable *idx = nir_local_variable_create(b.impl, glsl_uint_type(), "idx");
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_push_if(&b, nir_uge(&b, i, tid));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), i), 1);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *dst = nir_vec2(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, tid, 2), 0x80000),
+                              nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, nir_load_var(&b, acc), dst, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *w = pco_shader_binary_data(shader);
+      const unsigned dw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned brlt = 0;
+      count_volcanic_brlt(w, dw, &brlt, NULL, NULL, NULL);
+      test_check(brlt == 0U, "ctrl_brlt_nonuniform skips CTRL.BRLT");
+   }
+
+   /* 5. Nested uniform counted loops: emits 2 CTRL.BRLT using distinct slots. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_ctrl_brlt_nested");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *n0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *n1 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_variable *io = nir_local_variable_create(b.impl, glsl_uint_type(), "io");
+      nir_variable *ii = nir_local_variable_create(b.impl, glsl_uint_type(), "ii");
+      nir_store_var(&b, acc, tid, 1);
+      nir_store_var(&b, io, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i0 = nir_load_var(&b, io);
+         nir_push_if(&b, nir_uge(&b, i0, n0));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_store_var(&b, ii, nir_imm_int(&b, 0), 1);
+         nir_push_loop(&b);
+         {
+            nir_def *i1 = nir_load_var(&b, ii);
+            nir_push_if(&b, nir_uge(&b, i1, n1));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+
+            nir_store_var(&b, acc, nir_iadd_imm(&b, nir_load_var(&b, acc), 1), 1);
+            nir_store_var(&b, ii, nir_iadd_imm(&b, i1, 1), 1);
+         }
+         nir_pop_loop(&b, NULL);
+         nir_store_var(&b, io, nir_iadd_imm(&b, i0, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *dst = nir_vec2(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, tid, 2), 0x80000),
+                              nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, nir_load_var(&b, acc), dst, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *w = pco_shader_binary_data(shader);
+      const unsigned dw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned brlt = 0;
+      uint8_t mask = 0;
+      count_volcanic_brlt(w, dw, &brlt, NULL, &mask, NULL);
+      test_check(brlt == 2U, "ctrl_brlt_nested emits 2 CTRL.BRLT");
+      test_check(util_bitcount(mask) == 2, "ctrl_brlt_nested uses 2 distinct SLOT regs");
+   }
+
+   /* 6. Workgroup barrier (PCO_OP_MUTEX -> CTRL.WGBARRIER) inside loop:
+    *    must NOT emit CTRL.BRLT.
+    */
+   {
+      nir_builder bn = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "volcanic_ctrl_brlt_barrier_ir");
+      bn.shader->info.internal = false;
+      bn.shader->info.workgroup_size[0] = 128;
+      bn.shader->info.workgroup_size[1] = 1;
+      bn.shader->info.workgroup_size[2] = 1;
+      pco_shader *shader = pco_shader_create(volcanic_ctx, bn.shader, mem_ctx);
+      shader->stage = MESA_SHADER_COMPUTE;
+      shader->data.common.temps = 8;
+      shader->data.common.shareds = 1;
+      shader->data.cs.workgroup_size[0] = 128;
+      shader->data.cs.workgroup_size[1] = 1;
+      shader->data.cs.workgroup_size[2] = 1;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *b0 = pco_block_create(func);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+      list_addtail(&b0->cf_node.link, &func->body);
+      b0->cf_node.parent = &func->cf_node;
+      b0->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+      pco_ref r_idx = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r_acc = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r_bnd = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref emc = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+      pco_ref p0 = pco_ref_pred(PCO_PRED_P0);
+      pco_ref pe = pco_ref_pred(PCO_PRED_PE);
+      pco_ref sc0 = pco_ref_hwreg(0, PCO_REG_CLASS_VOLCANIC_CONST);
+      pco_ref sc1 = pco_ref_hwreg(33, PCO_REG_CLASS_VOLCANIC_CONST);
+
+      pco_cndst(&b, pe, emc, sc0, pco_ref_imm8(1), .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_ALWAYS);
+      pco_mbyp(&b, r_idx, sc0);
+      pco_mbyp(&b, r_acc, sc0);
+      pco_mbyp(&b, r_bnd, sh0);
+
+      pco_loop *lp = pco_loop_create(func);
+      list_addtail(&lp->cf_node.link, &func->body);
+      lp->cf_node.parent = &func->cf_node;
+      lp->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+
+      pco_block *pro = pco_block_create(func);
+      pro->cf_node.parent = &lp->cf_node; pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&pro->cf_node.link, &lp->prologue);
+      pco_block *bh = pco_block_create(func);
+      bh->cf_node.parent = &lp->cf_node; bh->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&bh->cf_node.link, &lp->body);
+      pco_block *inter = pco_block_create(func);
+      inter->cf_node.parent = &lp->cf_node; inter->cf_node.flag = PCO_CF_NODE_FLAG_INTERLOGUE;
+      list_addtail(&inter->cf_node.link, &lp->interlogue);
+      pco_block *epi = pco_block_create(func);
+      epi->cf_node.parent = &lp->cf_node; epi->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+      list_addtail(&epi->cf_node.link, &lp->epilogue);
+
+      pco_if *gif = pco_if_create(func);
+      gif->cf_node.parent = &lp->cf_node; gif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&gif->cf_node.link, &lp->body);
+      pco_block *gc = pco_block_create(func);
+      gc->cf_node.parent = &gif->cf_node; gc->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&gc->cf_node.link, &gif->prologue);
+      pco_block *gt = pco_block_create(func);
+      gt->cf_node.parent = &gif->cf_node; gt->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&gt->cf_node.link, &gif->then_body);
+      pco_block *bt = pco_block_create(func);
+      bt->cf_node.parent = &lp->cf_node; bt->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&bt->cf_node.link, &lp->body);
+
+      b.cursor = pco_cursor_after_block(pro);
+      pco_cndst(&b, pe, emc, emc, pco_ref_imm8(2), .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_ALWAYS);
+      pco_br(&b, &epi->cf_node, .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+      b.cursor = pco_cursor_after_block(gc);
+      pco_bcmp(&b, p0, r_idx, r_bnd, .tst_op_main = PCO_TST_OP_MAIN_LESS, .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+      b.cursor = pco_cursor_after_block(gt);
+      pco_cndsm(&b, pe, emc, emc, pco_ref_imm32(2), .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_FALSE);
+      pco_br(&b, &epi->cf_node, .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+      b.cursor = pco_cursor_after_block(bt);
+      pco_mutex(&b, pco_ref_imm8(PCO_MUTEX_ID_BARRIER), .mutex_op = PCO_MUTEX_OP_RELEASE_SLEEP);
+      pco_iadd32(&b, r_acc, r_acc, sc1, pco_ref_null());
+      pco_iadd32(&b, r_idx, r_idx, sc1, pco_ref_null());
+
+      b.cursor = pco_cursor_after_block(inter);
+      pco_br(&b, &bh->cf_node, .branch_cnd = PCO_BRANCH_CND_ANYINST);
+      b.cursor = pco_cursor_after_block(epi);
+      pco_cndend(&b, pe, emc, emc, pco_ref_imm8(2), .exec_cnd = PCO_EXEC_CND_EX_ZX);
+
+      pco_block *bf = pco_block_create(func);
+      bf->cf_node.parent = &func->cf_node; bf->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&bf->cf_node.link, &func->body);
+      b.cursor = pco_cursor_after_block(bf);
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                 "ctrl_brlt_barrier encode OK");
+      const uint32_t *w = shader->binary.data;
+      const unsigned dw = shader->binary.size / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned brlt = 0, wgbar = 0;
+      for (unsigned off = 0U; off < dw;) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
+         unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+         if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl c;
+            test_check(pco_volcanic_decode_ctrl(w + off, dw - off, &c, NULL),
+                       "decode ctrl");
+            if (c.op == PCO_VOLCANIC_CTRL_WGBARRIER || c.op == PCO_VOLCANIC_CTRL_MUTEX)
+               wgbar++;
+            if (c.op == PCO_VOLCANIC_CTRL_BRLT)
+               brlt++;
+         }
+         off += len;
+      }
+      test_check(wgbar >= 1U, "ctrl_brlt_barrier emits WGBARRIER");
+      test_check(brlt == 0U, "ctrl_brlt_barrier skips CTRL.BRLT");
+   }
+
+   /* 7. Loop with continue (post-pco_cf interlogue with CNDEND/CNDST level 1):
+    *    must NOT emit CTRL.BRLT.
+    */
+   {
+      nir_builder bn = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "volcanic_ctrl_brlt_continue_ir");
+      bn.shader->info.internal = false;
+      bn.shader->info.workgroup_size[0] = 32;
+      bn.shader->info.workgroup_size[1] = 1;
+      bn.shader->info.workgroup_size[2] = 1;
+      pco_shader *shader = pco_shader_create(volcanic_ctx, bn.shader, mem_ctx);
+      shader->stage = MESA_SHADER_COMPUTE;
+      shader->data.common.temps = 8;
+      shader->data.common.shareds = 1;
+      shader->data.cs.workgroup_size[0] = 32;
+      shader->data.cs.workgroup_size[1] = 1;
+      shader->data.cs.workgroup_size[2] = 1;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *b0 = pco_block_create(func);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+      list_addtail(&b0->cf_node.link, &func->body);
+      b0->cf_node.parent = &func->cf_node;
+      b0->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+      pco_ref r_idx = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r_acc = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r_bnd = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref emc = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+      pco_ref p0 = pco_ref_pred(PCO_PRED_P0);
+      pco_ref pe = pco_ref_pred(PCO_PRED_PE);
+      pco_ref sc0 = pco_ref_hwreg(0, PCO_REG_CLASS_VOLCANIC_CONST);
+      pco_ref sc1 = pco_ref_hwreg(33, PCO_REG_CLASS_VOLCANIC_CONST);
+
+      pco_cndst(&b, pe, emc, sc0, pco_ref_imm8(1), .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_ALWAYS);
+      pco_mbyp(&b, r_idx, sc0);
+      pco_mbyp(&b, r_acc, sc0);
+      pco_mbyp(&b, r_bnd, sh0);
+
+      pco_loop *lp = pco_loop_create(func);
+      list_addtail(&lp->cf_node.link, &func->body);
+      lp->cf_node.parent = &func->cf_node;
+      lp->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+
+      pco_block *pro = pco_block_create(func);
+      pro->cf_node.parent = &lp->cf_node; pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&pro->cf_node.link, &lp->prologue);
+      pco_block *bh = pco_block_create(func);
+      bh->cf_node.parent = &lp->cf_node; bh->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&bh->cf_node.link, &lp->body);
+      pco_block *inter = pco_block_create(func);
+      inter->cf_node.parent = &lp->cf_node; inter->cf_node.flag = PCO_CF_NODE_FLAG_INTERLOGUE;
+      list_addtail(&inter->cf_node.link, &lp->interlogue);
+      pco_block *epi = pco_block_create(func);
+      epi->cf_node.parent = &lp->cf_node; epi->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+      list_addtail(&epi->cf_node.link, &lp->epilogue);
+
+      pco_if *gif = pco_if_create(func);
+      gif->cf_node.parent = &lp->cf_node; gif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&gif->cf_node.link, &lp->body);
+      pco_block *gc = pco_block_create(func);
+      gc->cf_node.parent = &gif->cf_node; gc->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&gc->cf_node.link, &gif->prologue);
+      pco_block *gt = pco_block_create(func);
+      gt->cf_node.parent = &gif->cf_node; gt->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&gt->cf_node.link, &gif->then_body);
+      pco_block *bt = pco_block_create(func);
+      bt->cf_node.parent = &lp->cf_node; bt->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&bt->cf_node.link, &lp->body);
+
+      b.cursor = pco_cursor_after_block(pro);
+      pco_cndst(&b, pe, emc, emc, pco_ref_imm8(2), .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_ALWAYS);
+      pco_br(&b, &epi->cf_node, .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+      b.cursor = pco_cursor_after_block(gc);
+      pco_bcmp(&b, p0, r_idx, r_bnd, .tst_op_main = PCO_TST_OP_MAIN_LESS, .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+      b.cursor = pco_cursor_after_block(gt);
+      pco_cndsm(&b, pe, emc, emc, pco_ref_imm32(2), .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_FALSE);
+      pco_br(&b, &epi->cf_node, .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+      b.cursor = pco_cursor_after_block(bt);
+      pco_cndsm(&b, pe, emc, emc, pco_ref_imm32(1), .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+      pco_iadd32(&b, r_acc, r_acc, sc1, pco_ref_null());
+      pco_iadd32(&b, r_idx, r_idx, sc1, pco_ref_null());
+
+      b.cursor = pco_cursor_after_block(inter);
+      pco_cndend(&b, pe, emc, emc, pco_ref_imm8(1), .exec_cnd = PCO_EXEC_CND_EX_ZX);
+      pco_cndst(&b, pe, emc, emc, pco_ref_imm8(1), .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_ALWAYS);
+      pco_br(&b, &bh->cf_node, .branch_cnd = PCO_BRANCH_CND_ANYINST);
+      b.cursor = pco_cursor_after_block(epi);
+      pco_cndend(&b, pe, emc, emc, pco_ref_imm8(2), .exec_cnd = PCO_EXEC_CND_EX_ZX);
+
+      pco_block *bf = pco_block_create(func);
+      bf->cf_node.parent = &func->cf_node; bf->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&bf->cf_node.link, &func->body);
+      b.cursor = pco_cursor_after_block(bf);
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                 "ctrl_brlt_continue encode OK");
+      const uint32_t *w = shader->binary.data;
+      const unsigned dw = shader->binary.size / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned brlt = 0;
+      count_volcanic_brlt(w, dw, &brlt, NULL, NULL, NULL);
+      test_check(brlt == 0U, "ctrl_brlt_continue skips CTRL.BRLT");
+   }
+
+   /* 8. Side effect (global store) in body_head before break test:
+    *    must NOT emit CTRL.BRLT because body_head would lose its final run.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_ctrl_brlt_hdr_se");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *bound = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+      nir_def *addr = nir_vec2(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, tid, 2), 0x80000),
+                               nir_imm_int(&b, 0));
+      nir_variable *idx = nir_local_variable_create(b.impl, glsl_uint_type(), "idx");
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_store_global_2x32(&b, i, addr, .write_mask = 1, .align_mul = 4);
+         nir_push_if(&b, nir_uge(&b, i, bound));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *w = pco_shader_binary_data(shader);
+      const unsigned dw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned brlt = 0;
+      count_volcanic_brlt(w, dw, &brlt, NULL, NULL, NULL);
+      test_check(brlt == 0U, "ctrl_brlt_header_side_effect skips CTRL.BRLT");
+   }
+
+   /* 9. Header value (cmp_idx copy of i) read after loop exit:
+    *    must NOT emit CTRL.BRLT because exhausted exit skips body_head.
+    */
+   {
+      nir_builder bn = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "volcanic_ctrl_brlt_hdr_live_out");
+      bn.shader->info.internal = false;
+      bn.shader->info.workgroup_size[0] = 32;
+      bn.shader->info.workgroup_size[1] = 1;
+      bn.shader->info.workgroup_size[2] = 1;
+      pco_shader *shader = pco_shader_create(volcanic_ctx, bn.shader, mem_ctx);
+      shader->stage = MESA_SHADER_COMPUTE;
+      shader->data.common.temps = 8;
+      shader->data.common.shareds = 1;
+      shader->data.cs.workgroup_size[0] = 32;
+      shader->data.cs.workgroup_size[1] = 1;
+      shader->data.cs.workgroup_size[2] = 1;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *b0 = pco_block_create(func);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+      list_addtail(&b0->cf_node.link, &func->body);
+      b0->cf_node.parent = &func->cf_node;
+      b0->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+      pco_ref r_idx = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r_cmp = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r_bnd = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r_out = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_ref emc = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+      pco_ref p0 = pco_ref_pred(PCO_PRED_P0);
+      pco_ref pe = pco_ref_pred(PCO_PRED_PE);
+      pco_ref sc0 = pco_ref_hwreg(0, PCO_REG_CLASS_VOLCANIC_CONST);
+      pco_ref sc1 = pco_ref_hwreg(33, PCO_REG_CLASS_VOLCANIC_CONST);
+
+      pco_cndst(&b, pe, emc, sc0, pco_ref_imm8(1), .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_ALWAYS);
+      pco_mbyp(&b, r_idx, sc0);
+      pco_mbyp(&b, r_bnd, sh0);
+
+      pco_loop *lp = pco_loop_create(func);
+      list_addtail(&lp->cf_node.link, &func->body);
+      lp->cf_node.parent = &func->cf_node;
+      lp->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+
+      pco_block *pro = pco_block_create(func);
+      pro->cf_node.parent = &lp->cf_node; pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&pro->cf_node.link, &lp->prologue);
+      pco_block *bh = pco_block_create(func);
+      bh->cf_node.parent = &lp->cf_node; bh->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&bh->cf_node.link, &lp->body);
+      pco_block *inter = pco_block_create(func);
+      inter->cf_node.parent = &lp->cf_node; inter->cf_node.flag = PCO_CF_NODE_FLAG_INTERLOGUE;
+      list_addtail(&inter->cf_node.link, &lp->interlogue);
+      pco_block *epi = pco_block_create(func);
+      epi->cf_node.parent = &lp->cf_node; epi->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+      list_addtail(&epi->cf_node.link, &lp->epilogue);
+
+      pco_if *gif = pco_if_create(func);
+      gif->cf_node.parent = &lp->cf_node; gif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&gif->cf_node.link, &lp->body);
+      pco_block *gc = pco_block_create(func);
+      gc->cf_node.parent = &gif->cf_node; gc->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&gc->cf_node.link, &gif->prologue);
+      pco_block *gt = pco_block_create(func);
+      gt->cf_node.parent = &gif->cf_node; gt->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&gt->cf_node.link, &gif->then_body);
+      pco_block *bt = pco_block_create(func);
+      bt->cf_node.parent = &lp->cf_node; bt->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&bt->cf_node.link, &lp->body);
+
+      b.cursor = pco_cursor_after_block(pro);
+      pco_cndst(&b, pe, emc, emc, pco_ref_imm8(2), .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_ALWAYS);
+      pco_br(&b, &epi->cf_node, .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+      b.cursor = pco_cursor_after_block(bh);
+      pco_mbyp(&b, r_cmp, r_idx);
+      b.cursor = pco_cursor_after_block(gc);
+      pco_bcmp(&b, p0, r_cmp, r_bnd, .tst_op_main = PCO_TST_OP_MAIN_LESS, .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+      b.cursor = pco_cursor_after_block(gt);
+      pco_cndsm(&b, pe, emc, emc, pco_ref_imm32(2), .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_FALSE);
+      pco_br(&b, &epi->cf_node, .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+      b.cursor = pco_cursor_after_block(bt);
+      pco_iadd32(&b, r_idx, r_idx, sc1, pco_ref_null());
+
+      b.cursor = pco_cursor_after_block(inter);
+      pco_br(&b, &bh->cf_node, .branch_cnd = PCO_BRANCH_CND_ANYINST);
+      b.cursor = pco_cursor_after_block(epi);
+      pco_cndend(&b, pe, emc, emc, pco_ref_imm8(2), .exec_cnd = PCO_EXEC_CND_EX_ZX);
+
+      pco_block *bf = pco_block_create(func);
+      bf->cf_node.parent = &func->cf_node; bf->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&bf->cf_node.link, &func->body);
+      b.cursor = pco_cursor_after_block(bf);
+      pco_mbyp(&b, r_out, r_cmp);
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                 "ctrl_brlt_header_live_out encode OK");
+      const uint32_t *w = shader->binary.data;
+      const unsigned dw = shader->binary.size / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned brlt = 0;
+      count_volcanic_brlt(w, dw, &brlt, NULL, NULL, NULL);
+      test_check(brlt == 0U, "ctrl_brlt_header_live_out skips CTRL.BRLT");
+   }
+
+   ralloc_free(mem_ctx);
+   printf("PASS: volcanic_ctrl_brlt (ubo, used_iv, early_break, nonuniform, nested, barrier, continue, header_side_effect, header_live_out)\n");
 }
