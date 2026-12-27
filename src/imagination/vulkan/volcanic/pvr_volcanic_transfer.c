@@ -3328,7 +3328,10 @@ static void pvr_volcanic_dispatch_internal_compute(
    const struct pvr_volcanic_pipeline *saved_comp = cmd_buffer->compute_pipeline;
    uint8_t saved_pc[256];
    const uint32_t saved_pc_size = cmd_buffer->draw.push_constants_size;
-   const uint32_t saved_pc_gen = cmd_buffer->draw.push_const_gen;
+   const uint32_t saved_vs_pc_gen = cmd_buffer->draw.vs_push_const_gen;
+   const uint32_t saved_fs_pc_gen = cmd_buffer->draw.fs_push_const_gen;
+   const uint64_t saved_vs_pc_stale = cmd_buffer->draw.vs_pc_stale_mask;
+   const uint64_t saved_fs_pc_stale = cmd_buffer->draw.fs_pc_stale_mask;
    if (saved_pc_size > 0U)
       memcpy(saved_pc, cmd_buffer->draw.push_constants, saved_pc_size);
 
@@ -3369,7 +3372,10 @@ static void pvr_volcanic_dispatch_internal_compute(
    if (saved_pc_size > 0U)
       memcpy(cmd_buffer->draw.push_constants, saved_pc, saved_pc_size);
    cmd_buffer->draw.push_constants_size = saved_pc_size;
-   cmd_buffer->draw.push_const_gen = saved_pc_gen;
+   cmd_buffer->draw.vs_push_const_gen = saved_vs_pc_gen;
+   cmd_buffer->draw.fs_push_const_gen = saved_fs_pc_gen;
+   cmd_buffer->draw.vs_pc_stale_mask = saved_vs_pc_stale;
+   cmd_buffer->draw.fs_pc_stale_mask = saved_fs_pc_stale;
 }
 
 struct pvr_volcanic_twiddle_surface_info {
