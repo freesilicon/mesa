@@ -16499,6 +16499,80 @@ static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
                  "smp_vreg_vs_ssa_only stops at mutable vreg");
       ralloc_free(sh->nir);
    }
+   /* 12. Compute stage runs SSA-only sample batching capped at 2 samples. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_ssa_batch_cap2");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_COMPUTE;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s2 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+      pco_ref r2 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_instr *i_s2 = emit_test_smp(&b, s2, uv);
+      pco_instr *i_c2 = pco_comp(&b, r2, s2, pco_ref_val16(0));
+
+      test_check(pco_schedule(sh), "smp_cs_ssa_batch_cap2 schedules");
+      test_check(sh->data.volcanic.sample_schedule_applied &&
+                    instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_c1) && instr_precedes(i_c1, i_s2) &&
+                    instr_precedes(i_s2, i_c2),
+                 "smp_cs_ssa_batch_cap2 batches S0+S1 and caps before S2");
+      ralloc_free(sh->nir);
+   }
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_ssa_only_vreg_block");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_COMPUTE;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_mbyp(&b, v1, r1);
+
+      pco_schedule(sh);
+      test_check(!sh->data.volcanic.sample_schedule_applied &&
+                    instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+                    instr_precedes(i_m0, i_s1) && instr_precedes(i_s1, i_c1),
+                 "smp_cs_ssa_only_vreg_block keeps compute SSA-only");
+      ralloc_free(sh->nir);
+   }
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_disable");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_COMPUTE;
+      sh->data.volcanic.disable_sample_schedule = true;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+
+      pco_schedule(sh);
+      test_check(!sh->data.volcanic.sample_schedule_applied &&
+                    instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_s1) &&
+                    instr_precedes(i_s1, i_c1),
+                 "smp_cs_disable skips compute sample batching");
+      ralloc_free(sh->nir);
+   }
 }
 
 static void test_volcanic_array_tao_elision(pco_ctx *ctx)

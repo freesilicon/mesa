@@ -5511,15 +5511,15 @@ place_spans:
    }
 }
 
-static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
-                                               const struct pvr_device_info *dev_info,
-                                               nir_shader *nir,
-                                               pco_data data,
-                                               struct vk_pipeline_layout *layout,
-                                               void *mem_ctx)
+static pco_shader *pvr_volcanic_compile_compute_pass(
+   pco_ctx *ctx,
+   const struct pvr_device_info *dev_info,
+   nir_shader *nir,
+   pco_data data,
+   struct vk_pipeline_layout *layout,
+   void *mem_ctx)
 {
-   pco_postprocess_nir(ctx, nir, &data);
-   pco_data post_data = data;
+   pco_data base_data = data;
 
    pvr_volcanic_setup_compute_data(dev_info, &data, nir, layout);
    pvr_volcanic_setup_scratch(&data);
@@ -5534,7 +5534,7 @@ static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
          /* Compact 8-SH compute pipelines omit spill_info; retry once with
           * non-compact spill_info reserved if RA required spilling.
           */
-         pco_data retry_data = post_data;
+         pco_data retry_data = base_data;
          retry_data.common.spill_info.count = 3U;
          pvr_volcanic_setup_compute_data(dev_info, &retry_data, nir, layout);
          pvr_volcanic_setup_scratch(&retry_data);
@@ -5553,6 +5553,45 @@ static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
       }
    }
    return shader;
+}
+
+static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
+                                               const struct pvr_device_info *dev_info,
+                                               nir_shader *nir,
+                                               pco_data data,
+                                               struct vk_pipeline_layout *layout,
+                                               void *mem_ctx)
+{
+   pco_postprocess_nir(ctx, nir, &data);
+   pco_data post_data = data;
+
+   pco_shader *shader =
+      pvr_volcanic_compile_compute_pass(ctx, dev_info, nir, post_data, layout, mem_ctx);
+   if (!shader || nir->info.internal ||
+       !pco_shader_data(shader)->volcanic.sample_schedule_applied)
+      return shader;
+
+   const bool batched_ok =
+      pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK;
+   pco_data unbatched_data = post_data;
+   unbatched_data.volcanic.disable_sample_schedule = true;
+   unbatched_data.volcanic.sample_schedule_applied = false;
+   pco_shader *unbatched =
+      pvr_volcanic_compile_compute_pass(ctx, dev_info, nir, unbatched_data,
+                                        layout, mem_ctx);
+   if (!unbatched)
+      return shader;
+
+   if (pco_shader_encode_status(unbatched) != PCO_ENCODE_STATUS_OK ||
+       (batched_ok &&
+        pco_volcanic_accept_vs_sample_schedule(pco_shader_data(unbatched),
+                                               pco_shader_data(shader)))) {
+      ralloc_free(unbatched);
+      return shader;
+   }
+
+   ralloc_free(shader);
+   return unbatched;
 }
 
 static unsigned pvr_volcanic_compute_waves(const struct pvr_device *device,
