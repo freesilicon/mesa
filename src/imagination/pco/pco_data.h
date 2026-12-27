@@ -454,7 +454,8 @@ typedef struct _pco_data {
       bool olchk_was_emitted; /**< Output: whether CTRL.OLCHK was emitted. */
       bool merge_cross_block_loads; /**< Allow cross-block load merges on compute. */
       bool has_cross_block_loads; /**< Output: local_only skipped a cross-block merge. */
-      bool disable_sample_schedule; /**< Skip Volcanic sample batching on VS. */
+      bool disable_sample_schedule; /**< Skip Volcanic sample batching on VS/FS. */
+      bool disable_sample_vreg_alias; /**< Keep Volcanic sample batching SSA-only. */
       bool sample_schedule_applied; /**< Output: sample batching reordered IR. */
       bool disable_smp_war_pin; /**< Skip SMP source WAR avoidance in RA. */
       bool smp_war_pin_applied; /**< Output: RA avoided an SMP source WAR. */
