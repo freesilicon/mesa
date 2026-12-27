@@ -1906,14 +1906,27 @@ static void pvr_volcanic_try_clip_load_tiles(
       return;
    }
 
-   const uint32_t t_left =
-      MIN2((uint32_t)sub_cmd->draw_bbox_min_x >> 5, full_r);
+   const uint32_t align_x = MAX2(32U, (uint32_t)sub_cmd->load_tile_clip_align_x);
+   const uint32_t align_y = MAX2(32U, (uint32_t)sub_cmd->load_tile_clip_align_y);
+   if (!util_is_power_of_two_nonzero(align_x) ||
+       !util_is_power_of_two_nonzero(align_y))
+      return;
+
+   const uint32_t aligned_min_x =
+      (uint32_t)sub_cmd->draw_bbox_min_x & ~(align_x - 1U);
+   const uint32_t aligned_max_x_excl =
+      MIN2(ALIGN_POT((uint32_t)sub_cmd->draw_bbox_max_x, align_x), fb_w);
+   const uint32_t aligned_min_y =
+      (uint32_t)sub_cmd->draw_bbox_min_y & ~(align_y - 1U);
+   const uint32_t aligned_max_y_excl =
+      MIN2(ALIGN_POT((uint32_t)sub_cmd->draw_bbox_max_y, align_y), fb_h);
+
+   const uint32_t t_left = MIN2(aligned_min_x >> 5, full_r);
    const uint32_t t_right =
-      MIN2(((uint32_t)sub_cmd->draw_bbox_max_x - 1U) >> 5, full_r);
-   const uint32_t t_top =
-      MIN2((uint32_t)sub_cmd->draw_bbox_min_y >> 5, full_b);
+      MIN2((MAX2(aligned_max_x_excl, 1U) - 1U) >> 5, full_r);
+   const uint32_t t_top = MIN2(aligned_min_y >> 5, full_b);
    const uint32_t t_bottom =
-      MIN2(((uint32_t)sub_cmd->draw_bbox_max_y - 1U) >> 5, full_b);
+      MIN2((MAX2(aligned_max_y_excl, 1U) - 1U) >> 5, full_b);
    if (t_left > t_right || t_top > t_bottom)
       return;
 
@@ -1937,9 +1950,11 @@ static void pvr_volcanic_try_clip_load_tiles(
       const struct VOLCANIC_PBESTATE_REG_WORD1 prw1 =
          pvr_csb_unpack(&sub_cmd->pbe_reg_words[i][1], PBESTATE_REG_WORD1);
       nx0[i] = MAX2(prw1.minclip_x, px_min_x);
-      nx1[i] = MIN2(prw1.maxclip_x, px_max_x);
+      nx1[i] = (t_right == full_r) ? prw1.maxclip_x
+                                   : MIN2(prw1.maxclip_x, px_max_x);
       ny0[i] = MAX2(prw1.minclip_y, px_min_y);
-      ny1[i] = MIN2(prw1.maxclip_y, px_max_y);
+      ny1[i] = (t_bottom == full_b) ? prw1.maxclip_y
+                                    : MIN2(prw1.maxclip_y, px_max_y);
       if (nx0[i] > nx1[i] || ny0[i] > ny1[i])
          continue;
       update_pbe[i] = true;
@@ -1951,12 +1966,26 @@ static void pvr_volcanic_try_clip_load_tiles(
       const struct VOLCANIC_CR_ZLS_WORD1 zw1 =
          pvr_csb_unpack(&sub_cmd->zls_words[1], CR_ZLS_WORD1);
       zx0 = MAX2(zw1.min_x, px_min_x);
-      zx1 = MIN2(zw1.max_x_m1, px_max_x);
+      zx1 = (t_right == full_r) ? zw1.max_x_m1 : MIN2(zw1.max_x_m1, px_max_x);
       zy0 = MAX2(zw1.min_y, px_min_y);
-      zy1 = MIN2(zw1.max_y_m1, px_max_y);
+      zy1 = (t_bottom == full_b) ? zw1.max_y_m1 : MIN2(zw1.max_y_m1, px_max_y);
       if (zx0 > zx1 || zy0 > zy1)
          return;
       update_zls = true;
+   }
+
+   bool update_pr_zls = false;
+   uint32_t pzx0 = 0U, pzx1 = 0U, pzy0 = 0U, pzy1 = 0U;
+   if (sub_cmd->pr_isp_zlsctl != 0ULL) {
+      const struct VOLCANIC_CR_ZLS_WORD1 pzw1 =
+         pvr_csb_unpack(&sub_cmd->pr_zls_words[1], CR_ZLS_WORD1);
+      pzx0 = MAX2(pzw1.min_x, px_min_x);
+      pzx1 = (t_right == full_r) ? pzw1.max_x_m1 : MIN2(pzw1.max_x_m1, px_max_x);
+      pzy0 = MAX2(pzw1.min_y, px_min_y);
+      pzy1 = (t_bottom == full_b) ? pzw1.max_y_m1 : MIN2(pzw1.max_y_m1, px_max_y);
+      if (pzx0 > pzx1 || pzy0 > pzy1)
+         return;
+      update_pr_zls = true;
    }
 
    for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
@@ -1975,6 +2004,14 @@ static void pvr_volcanic_try_clip_load_tiles(
          w1.max_x_m1 = zx1;
          w1.min_y = zy0;
          w1.max_y_m1 = zy1;
+      }
+   }
+   if (update_pr_zls) {
+      pvr_csb_pack (&sub_cmd->pr_zls_words[1], CR_ZLS_WORD1, w1) {
+         w1.min_x = pzx0;
+         w1.max_x_m1 = pzx1;
+         w1.min_y = pzy0;
+         w1.max_y_m1 = pzy1;
       }
    }
 
@@ -11073,6 +11110,12 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       pbe_info.emptytile = x1 <= x0 || y1 <= y0;
       pbe_info.maxclip_x = MAX2(x1 - 1, 0);
       pbe_info.maxclip_y = MAX2(y1 - 1, 0);
+      if (img->fbcdc.bound) {
+         sub_cmd->load_tile_clip_align_x =
+            MAX2(sub_cmd->load_tile_clip_align_x, (uint16_t)img->fbcdc.store_w);
+         sub_cmd->load_tile_clip_align_y =
+            MAX2(sub_cmd->load_tile_clip_align_y, (uint16_t)img->fbcdc.store_h);
+      }
       pvr_volcanic_fbcdc_adjust_pbe_clip(
          &img->fbcdc,
          extent,
@@ -14547,6 +14590,12 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
          x1 = ds_img->fbcdc.pad_w;
       if (y1 == (int64_t)extent.height)
          y1 = ds_img->fbcdc.pad_h;
+   }
+   if (ds_img->fbcdc.bound) {
+      sub_cmd->load_tile_clip_align_x =
+         MAX2(sub_cmd->load_tile_clip_align_x, (uint16_t)ds_img->fbcdc.store_w);
+      sub_cmd->load_tile_clip_align_y =
+         MAX2(sub_cmd->load_tile_clip_align_y, (uint16_t)ds_img->fbcdc.store_h);
    }
 
    const bool packed_ds =

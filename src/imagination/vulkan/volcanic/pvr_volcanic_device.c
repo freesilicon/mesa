@@ -1104,10 +1104,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->volcanic.gpu_3d_b2i = pvr_volcanic_get_gpu_3d_b2i();
    const char *load_clip_env = getenv("PVR_VOLCANIC_LOAD_TILE_CLIP");
    device->volcanic.load_tile_clip =
-      load_clip_env && strcmp(load_clip_env, "1") == 0;
+      !load_clip_env || strcmp(load_clip_env, "0") != 0;
    const char *region_clip_env = getenv("PVR_VOLCANIC_REGION_CLIP");
    device->volcanic.region_clip =
-      region_clip_env && strcmp(region_clip_env, "1") == 0;
+      !region_clip_env || strcmp(region_clip_env, "0") != 0;
    device->volcanic.robust_gfx_ssbos = pvr_volcanic_app_needs_robust_ssbos(
       instance->vk.app_info.app_name, instance->vk.app_info.engine_name,
       device->vk.enabled_features.robustBufferAccess);

@@ -1483,6 +1483,8 @@ struct pvr_volcanic_sub_cmd {
    uint16_t draw_bbox_min_y;
    uint16_t draw_bbox_max_x;
    uint16_t draw_bbox_max_y;
+   uint16_t load_tile_clip_align_x;
+   uint16_t load_tile_clip_align_y;
    VkFormat color_formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t pout_dwords;
    uint32_t max_fs_shared_dwords;

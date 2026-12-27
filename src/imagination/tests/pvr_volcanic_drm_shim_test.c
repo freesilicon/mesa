@@ -7999,9 +7999,9 @@ static void check_load_tile_clip_cases(
 
    struct pvr_device *pvr_dev = pvr_device_from_handle(device);
    const char *ltc_env = getenv("PVR_VOLCANIC_LOAD_TILE_CLIP");
-   const bool ltc_on = ltc_env && strcmp(ltc_env, "1") == 0;
+   const bool ltc_on = !ltc_env || strcmp(ltc_env, "0") != 0;
    const char *rc_env = getenv("PVR_VOLCANIC_REGION_CLIP");
-   const bool rc_on = rc_env && strcmp(rc_env, "1") == 0;
+   const bool rc_on = !rc_env || strcmp(rc_env, "0") != 0;
    assert(pvr_dev->volcanic.load_tile_clip == ltc_on);
    assert(pvr_dev->volcanic.region_clip == rc_on);
 
@@ -8283,10 +8283,12 @@ static void check_load_tile_clip_cases(
       assert(prw1.minclip_y == 32U && prw1.maxclip_y == 63U);
       assert(zw1.min_x == 32U && zw1.max_x_m1 == 63U);
       assert(zw1.min_y == 32U && zw1.max_y_m1 == 63U);
+      assert(sub->pr_zls_words[1] == sub->zls_words[1]);
    } else {
       assert(tl == 0U && tr == 7U && tb == 7U);
       assert(prw1.minclip_x == 0U && prw1.maxclip_x == 255U);
       assert(zw1.min_x == 0U && zw1.max_x_m1 == 255U);
+      assert(sub->pr_zls_words[1] == sub->zls_words[1]);
    }
    if (rc_on)
       assert(rl == 1U && rr == 1U && rt_y == 1U && rb == 1U);
@@ -8321,6 +8323,77 @@ static void check_load_tile_clip_cases(
       assert(tl == 0U && tr == 3U && tb == 2U);
       assert(prw1_u.minclip_x == 10U && prw1_u.maxclip_x == 79U);
       assert(prw1_u.minclip_y == 10U && prw1_u.maxclip_y == 69U);
+   }
+
+   /* Case A2: 64-pixel horizontal alignment rounds clip outward to [0, 63]. */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
+   p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = rp_load_ds, .framebuffer = fb_load_ds,
+      .renderArea = { { 0, 0 }, { 256, 256 } },
+      .clearValueCount = 2U, .pClearValues = clr_vals,
+   }, VK_SUBPASS_CONTENTS_INLINE);
+   drv_cb->current_sub_cmd->load_tile_clip_align_x = 64U;
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_ds);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc40);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   p_vkCmdEndRenderPass(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
+   const struct VOLCANIC_PBESTATE_REG_WORD1 prw1_a2 =
+      pvr_csb_unpack(&sub->pbe_reg_words[0][1], PBESTATE_REG_WORD1);
+   const struct VOLCANIC_CR_ZLS_WORD1 zw1_a2 =
+      pvr_csb_unpack(&sub->zls_words[1], CR_ZLS_WORD1);
+   if (ltc_on) {
+      assert(tl == 0U && tr == 1U && tb == 1U);
+      assert(prw1_a2.minclip_x == 0U && prw1_a2.maxclip_x == 63U);
+      assert(zw1_a2.min_x == 0U && zw1_a2.max_x_m1 == 63U);
+   }
+   assert(sub->pr_zls_words[1] == sub->zls_words[1]);
+
+   /* Case B2: right/bottom edge draw preserves FBCDC pad_w-1 / pad_h-1. */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
+   p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = rp_load_ds, .framebuffer = fb_load_ds,
+      .renderArea = { { 0, 0 }, { 256, 256 } },
+      .clearValueCount = 2U, .pClearValues = clr_vals,
+   }, VK_SUBPASS_CONTENTS_INLINE);
+   pvr_csb_pack (&drv_cb->current_sub_cmd->pbe_reg_words[0][1],
+                 PBESTATE_REG_WORD1, r1) {
+      r1.minclip_x = 0U; r1.maxclip_x = 271U;
+      r1.minclip_y = 0U; r1.maxclip_y = 271U;
+   }
+   pvr_csb_pack (&drv_cb->current_sub_cmd->zls_words[1], CR_ZLS_WORD1, w1) {
+      w1.min_x = 0U; w1.max_x_m1 = 271U;
+      w1.min_y = 0U; w1.max_y_m1 = 271U;
+   }
+   pvr_csb_pack (&drv_cb->current_sub_cmd->pr_zls_words[1], CR_ZLS_WORD1, w1) {
+      w1.min_x = 0U; w1.max_x_m1 = 271U;
+      w1.min_y = 0U; w1.max_y_m1 = 271U;
+   }
+   const VkRect2D sc_edge = { { 200, 200 }, { 56, 56 } };
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_ds);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc_edge);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   p_vkCmdEndRenderPass(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   const struct VOLCANIC_PBESTATE_REG_WORD1 prw1_b2 =
+      pvr_csb_unpack(&sub->pbe_reg_words[0][1], PBESTATE_REG_WORD1);
+   const struct VOLCANIC_CR_ZLS_WORD1 zw1_b2 =
+      pvr_csb_unpack(&sub->zls_words[1], CR_ZLS_WORD1);
+   assert(prw1_b2.maxclip_x == 271U && prw1_b2.maxclip_y == 271U);
+   assert(zw1_b2.max_x_m1 == 271U && zw1_b2.max_y_m1 == 271U);
+   assert(sub->pr_zls_words[1] == sub->zls_words[1]);
+   if (ltc_on) {
+      assert(prw1_b2.minclip_x == 192U && prw1_b2.minclip_y == 192U);
+      assert(zw1_b2.min_x == 192U && zw1_b2.min_y == 192U);
    }
 
    /* With no geometry shader, DCE must skip the adjacent vertices rather
@@ -13650,11 +13723,11 @@ static void check_load_tile_clip_mode(bool enabled)
       assert(setenv("PVR_VOLCANIC_KEEP_PDS_FENCE", "1", 1) == 0);
       assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "1", 1) == 0);
       if (enabled) {
-         assert(setenv("PVR_VOLCANIC_LOAD_TILE_CLIP", "1", 1) == 0);
-         assert(setenv("PVR_VOLCANIC_REGION_CLIP", "1", 1) == 0);
-      } else {
          assert(unsetenv("PVR_VOLCANIC_LOAD_TILE_CLIP") == 0);
          assert(unsetenv("PVR_VOLCANIC_REGION_CLIP") == 0);
+      } else {
+         assert(setenv("PVR_VOLCANIC_LOAD_TILE_CLIP", "0", 1) == 0);
+         assert(setenv("PVR_VOLCANIC_REGION_CLIP", "0", 1) == 0);
       }
       int result = run_shim_test(LEGACY, true, false, false, false, false, false, true);
       fflush(stdout);
