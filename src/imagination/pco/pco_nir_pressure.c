@@ -1643,7 +1643,106 @@ lt_is_binary_remat_op(nir_op op)
 }
 
 static bool
+lt_is_free_sh_src(nir_def *def, bool has_store_preamble)
+{
+   if (remat_input(def))
+      return true;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_preamble:
+      return !has_store_preamble;
+   case nir_intrinsic_get_ubo_size:
+   case nir_intrinsic_get_ssbo_size:
+      return nir_src_is_const(intr->src[0]);
+   case nir_intrinsic_load_ubo:
+      return nir_src_is_const(intr->src[0]) && nir_src_is_const(intr->src[1]);
+   default:
+      return false;
+   }
+}
+
+static bool
+lt_has_store_preamble(nir_function_impl *impl)
+{
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op == nir_intrinsic_store_preamble ||
+             op == nir_intrinsic_store_preamble_dynamic)
+            return true;
+      }
+   }
+   return false;
+}
+
+static nir_def *
+lt_unwrap_free_mod(nir_def *def)
+{
+   for (unsigned depth = 0; depth < 4U; depth++) {
+      nir_instr *instr = nir_def_instr(def);
+      if (instr->type != nir_instr_type_alu)
+         break;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (!remat_free(alu->op) || def->num_components != 1U)
+         break;
+      def = alu->src[0].src.ssa;
+   }
+   return def;
+}
+
+static bool
+lt_src_free_or_live(nir_def *src, nir_block *high_blk,
+                    bool loop_bypass, bool has_store_preamble,
+                    nir_def **pin)
+{
+   nir_def *base = loop_bypass ? lt_unwrap_free_mod(src) : src;
+   bool is_const = nir_def_instr(base)->type == nir_instr_type_load_const ||
+                   nir_def_instr(base)->type == nir_instr_type_undef;
+   bool is_free = is_const ||
+                  (loop_bypass && lt_is_free_sh_src(base, has_store_preamble));
+   if (is_free) {
+      *pin = NULL;
+      return true;
+   }
+   if (base->num_components != 1U)
+      return false;
+   if (!u_sparse_bitset_test(&high_blk->live_in, base->index) ||
+       !u_sparse_bitset_test(&high_blk->live_out, base->index))
+      return false;
+   *pin = base;
+   return true;
+}
+
+static nir_def *
+lt_clone_free_chain(nir_shader *nir, nir_def *def, nir_instr *before,
+                    unsigned depth)
+{
+   if (depth >= 4U)
+      return def;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu)
+      return def;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (!remat_free(alu->op) || def->num_components != 1U)
+      return def;
+   nir_def *inner =
+      lt_clone_free_chain(nir, alu->src[0].src.ssa, before, depth + 1U);
+   nir_instr *clone = nir_instr_clone(nir, instr);
+   nir_instr_insert_before(before, clone);
+   nir_alu_instr *calu = nir_instr_as_alu(clone);
+   if (inner != alu->src[0].src.ssa)
+      nir_src_rewrite(&calu->src[0].src, inner);
+   return nir_instr_def(clone);
+}
+
+static bool
 lt_binary_candidate(nir_def *def, nir_block *high_blk,
+                    bool loop_bypass, bool has_store_preamble,
                     nir_def **pin0, nir_def **pin1)
 {
    if (def->num_components != 1U)
@@ -1657,29 +1756,16 @@ lt_binary_candidate(nir_def *def, nir_block *high_blk,
 
    nir_def *s0 = alu->src[0].src.ssa;
    nir_def *s1 = alu->src[1].src.ssa;
-   if (s0->num_components != 1U || s1->num_components != 1U)
+   if (!lt_src_free_or_live(s0, high_blk, loop_bypass, has_store_preamble, pin0) ||
+       !lt_src_free_or_live(s1, high_blk, loop_bypass, has_store_preamble, pin1))
       return false;
-
-   bool s0_const = nir_def_instr(s0)->type == nir_instr_type_load_const ||
-                   nir_def_instr(s0)->type == nir_instr_type_undef;
-   bool s1_const = nir_def_instr(s1)->type == nir_instr_type_load_const ||
-                   nir_def_instr(s1)->type == nir_instr_type_undef;
-   bool s0_live = s0_const ||
-      (u_sparse_bitset_test(&high_blk->live_in, s0->index) &&
-       u_sparse_bitset_test(&high_blk->live_out, s0->index));
-   bool s1_live = s1_const ||
-      (u_sparse_bitset_test(&high_blk->live_in, s1->index) &&
-       u_sparse_bitset_test(&high_blk->live_out, s1->index));
-   if (!s0_live || !s1_live)
-      return false;
-
-   *pin0 = s0_const ? NULL : s0;
-   *pin1 = s1_const ? NULL : s1;
    return true;
 }
 
 static bool
-lt_unary_candidate(nir_def *def, nir_block *high_blk)
+lt_unary_candidate(nir_def *def, nir_block *high_blk,
+                   bool loop_bypass, bool has_store_preamble,
+                   nir_def **pin0)
 {
    if (def->num_components != 1U)
       return false;
@@ -1690,16 +1776,16 @@ lt_unary_candidate(nir_def *def, nir_block *high_blk)
    if (!lt_is_unary_remat_op(alu->op))
       return false;
    nir_def *src = alu->src[0].src.ssa;
-   if (src->num_components != 1U ||
-       nir_def_instr(src)->type == nir_instr_type_load_const ||
+   if (nir_def_instr(src)->type == nir_instr_type_load_const ||
        nir_def_instr(src)->type == nir_instr_type_undef)
       return false;
    if (alu->op == nir_op_inot &&
        nir_def_instr(src)->type == nir_instr_type_alu &&
        nir_instr_as_alu(nir_def_instr(src))->op == nir_op_inot)
       return false;
-   return u_sparse_bitset_test(&high_blk->live_in, src->index) &&
-          u_sparse_bitset_test(&high_blk->live_out, src->index);
+   if (!lt_src_free_or_live(src, high_blk, loop_bypass, has_store_preamble, pin0))
+      return false;
+   return true;
 }
 
 static bool
@@ -1710,6 +1796,286 @@ lt_def_used_in_block(nir_def *def, nir_block *block)
          return true;
    }
    return false;
+}
+
+static bool
+lt_has_discard(nir_shader *nir, nir_function_impl *impl)
+{
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.fs.uses_discard)
+      return true;
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_demote:
+         case nir_intrinsic_demote_if:
+         case nir_intrinsic_terminate:
+         case nir_intrinsic_terminate_if:
+            return true;
+         default:
+            break;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+lt_is_fs_pure_input(nir_shader *nir, nir_def *def, bool has_discard,
+                    bool *uses_savmsk)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT || has_discard)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic == nir_intrinsic_load_input &&
+       nir_src_is_const(intr->src[0]))
+      return true;
+   if (intr->intrinsic == nir_intrinsic_load_fs_meta_pco)
+      return true;
+   if (intr->intrinsic == nir_intrinsic_load_savmsk_vm_pco) {
+      *uses_savmsk = true;
+      return true;
+   }
+   return false;
+}
+
+static bool
+lt_is_chain_alu_op(nir_op op)
+{
+   return lt_is_unary_remat_op(op) || lt_is_binary_remat_op(op) ||
+          op == nir_op_mov || op == nir_op_ffma || op == nir_op_ieq;
+}
+
+static bool
+lt_pure_chain_ok(nir_shader *nir, nir_def *def, nir_block *high_blk,
+                 bool has_store_preamble, bool has_discard,
+                 unsigned *ops, unsigned max_ops,
+                 bool *uses_savmsk, nir_def **pins, unsigned *num_pins,
+                 unsigned max_pins)
+{
+   nir_def *base = lt_unwrap_free_mod(def);
+   nir_instr *instr = nir_def_instr(base);
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef ||
+       lt_is_free_sh_src(base, has_store_preamble) ||
+       lt_is_fs_pure_input(nir, base, has_discard, uses_savmsk))
+      return true;
+   if (base->num_components != 1U)
+      return false;
+   if (*ops > 0U &&
+       u_sparse_bitset_test(&high_blk->live_in, base->index) &&
+       u_sparse_bitset_test(&high_blk->live_out, base->index)) {
+      if (*num_pins >= max_pins)
+         return false;
+      pins[(*num_pins)++] = base;
+      return true;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (!lt_is_chain_alu_op(alu->op) || *ops >= max_ops)
+      return false;
+   (*ops)++;
+   for (unsigned k = 0; k < nir_op_infos[alu->op].num_inputs; k++) {
+      if (!lt_pure_chain_ok(nir, alu->src[k].src.ssa, high_blk,
+                            has_store_preamble, has_discard, ops, max_ops,
+                            uses_savmsk, pins, num_pins, max_pins))
+         return false;
+   }
+   return true;
+}
+
+static nir_def *
+lt_clone_pure_chain(nir_shader *nir, nir_def *def, nir_block *high_blk,
+                    bool has_store_preamble, bool has_discard,
+                    nir_instr *before, unsigned depth)
+{
+   if (depth > 8U)
+      return def;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef) {
+      nir_instr *c = nir_instr_clone(nir, instr);
+      nir_instr_insert_before(before, c);
+      return nir_instr_def(c);
+   }
+   if (lt_is_free_sh_src(def, has_store_preamble))
+      return def;
+   bool dummy_savmsk = false;
+   if (lt_is_fs_pure_input(nir, def, has_discard, &dummy_savmsk)) {
+      nir_instr *c = nir_instr_clone(nir, instr);
+      nir_instr_insert_before(before, c);
+      return nir_instr_def(c);
+   }
+   if (u_sparse_bitset_test(&high_blk->live_in, def->index) &&
+       u_sparse_bitset_test(&high_blk->live_out, def->index))
+      return def;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   nir_instr *c = nir_instr_clone(nir, instr);
+   nir_instr_insert_before(before, c);
+   nir_alu_instr *calu = nir_instr_as_alu(c);
+   for (unsigned k = 0; k < nir_op_infos[alu->op].num_inputs; k++) {
+      nir_def *ns = lt_clone_pure_chain(nir, alu->src[k].src.ssa, high_blk,
+                                        has_store_preamble, has_discard,
+                                        c, depth + 1U);
+      if (ns != alu->src[k].src.ssa)
+         nir_src_rewrite(&calu->src[k].src, ns);
+   }
+   return nir_instr_def(c);
+}
+
+static bool
+remat_loop_bypass_impl(nir_shader *nir, nir_function_impl *impl,
+                       nir_def **defs, unsigned num_defs,
+                       unsigned *pressure, nir_block *high_loop_blk,
+                       unsigned threshold)
+{
+   nir_loop *loop = outermost_loop(&high_loop_blk->cf_node);
+   if (!loop)
+      return false;
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_block *exit = nir_loop_successor_block(loop);
+   if (!pre || !exit || enclosing_loop(&exit->cf_node) != NULL)
+      return false;
+
+   const bool has_store_preamble = lt_has_store_preamble(impl);
+   const bool has_discard = lt_has_discard(nir, impl);
+   const bool exit_top_level = exit->cf_node.parent == &impl->cf_node;
+   void *mem_ctx = ralloc_context(NULL);
+   BITSET_WORD *pinned = BITSET_RZALLOC(mem_ctx, num_defs);
+   BITSET_WORD *removed = BITSET_RZALLOC(mem_ctx, num_defs);
+
+   bool progress = false;
+   unsigned rematted = 0U;
+
+   U_SPARSE_BITSET_FOREACH_SET (&high_loop_blk->live_in, idx) {
+      if (rematted >= 16U)
+         break;
+      if (idx >= num_defs || !defs[idx] || BITSET_TEST(pinned, idx) ||
+          BITSET_TEST(removed, idx))
+         continue;
+      if (!u_sparse_bitset_test(&high_loop_blk->live_out, idx))
+         continue;
+
+      nir_def *def = defs[idx];
+      if (nir_def_block(def)->index > pre->index)
+         continue;
+
+      nir_def *pins[16];
+      unsigned num_pins = 0U;
+      nir_def *pin0 = NULL, *pin1 = NULL;
+      bool uses_savmsk = false;
+      bool is_unary = lt_unary_candidate(def, high_loop_blk, true,
+                                         has_store_preamble, &pin0);
+      bool is_bin = !is_unary &&
+                    lt_binary_candidate(def, high_loop_blk, true,
+                                        has_store_preamble, &pin0, &pin1);
+      bool is_chain = false;
+      if (is_unary || is_bin) {
+         if (pin0)
+            pins[num_pins++] = pin0;
+         if (pin1)
+            pins[num_pins++] = pin1;
+      } else if (nir->info.stage == MESA_SHADER_FRAGMENT && !has_discard) {
+         unsigned cops = 0U;
+         is_chain = lt_pure_chain_ok(nir, def, high_loop_blk,
+                                     has_store_preamble, has_discard,
+                                     &cops, 5U, &uses_savmsk,
+                                     pins, &num_pins, ARRAY_SIZE(pins)) &&
+                    cops > 0U;
+      }
+      if (!is_unary && !is_bin && !is_chain)
+         continue;
+      if (uses_savmsk && !exit_top_level)
+         continue;
+
+      bool pin_removed = false;
+      for (unsigned i = 0; i < num_pins; i++) {
+         if (pins[i]->index < num_defs && BITSET_TEST(removed, pins[i]->index)) {
+            pin_removed = true;
+            break;
+         }
+      }
+      if (pin_removed)
+         continue;
+
+      /* Require ZERO uses inside the enclosing loop (including nested loops
+       * and exit phis), at least one post-loop use, and never place a clone
+       * inside any loop.
+       */
+      unsigned post_uses = 0U;
+      nir_block *single_use_blk = NULL;
+      bool safe = true;
+      nir_foreach_use_including_if (use, def) {
+         if (!nir_src_is_if(use) &&
+             nir_src_use_instr(use)->type == nir_instr_type_phi) {
+            safe = false;
+            break;
+         }
+         nir_block *use_blk = nir_src_get_block(use);
+         if (use_blk->index <= pre->index)
+            continue;
+         if (use_blk->index < exit->index) {
+            safe = false;
+            break;
+         }
+         if (enclosing_loop(&use_blk->cf_node) != NULL ||
+             !nir_block_dominates(exit, use_blk)) {
+            safe = false;
+            break;
+         }
+         single_use_blk = use_blk;
+         post_uses++;
+      }
+      if (!safe || !post_uses)
+         continue;
+
+      nir_block *place_blk =
+         (!uses_savmsk && post_uses == 1U &&
+          pressure[single_use_blk->index] <= threshold)
+            ? single_use_blk
+            : exit;
+      if (enclosing_loop(&place_blk->cf_node) != NULL ||
+          pressure[place_blk->index] > threshold)
+         continue;
+
+      nir_instr *clone = nir_instr_clone(nir, nir_def_instr(def));
+      nir_instr_insert(nir_after_phis(place_blk), clone);
+      nir_alu_instr *calu = nir_instr_as_alu(clone);
+      for (unsigned k = 0; k < nir_op_infos[calu->op].num_inputs; k++) {
+         nir_def *orig_s = calu->src[k].src.ssa;
+         nir_def *new_s = is_chain
+            ? lt_clone_pure_chain(nir, orig_s, high_loop_blk,
+                                  has_store_preamble, has_discard, clone, 0U)
+            : lt_clone_free_chain(nir, orig_s, clone, 0U);
+         if (new_s != orig_s)
+            nir_src_rewrite(&calu->src[k].src, new_s);
+      }
+      nir_def *rep = nir_instr_def(clone);
+
+      nir_foreach_use_including_if_safe (use, def) {
+         nir_block *use_blk = nir_src_get_block(use);
+         if (use_blk->index < exit->index)
+            continue;
+         nir_src_rewrite(use, rep);
+      }
+
+      for (unsigned i = 0; i < num_pins; i++) {
+         if (pins[i]->index < num_defs)
+            BITSET_SET(pinned, pins[i]->index);
+      }
+      BITSET_SET(removed, idx);
+
+      progress = true;
+      rematted++;
+   }
+
+   ralloc_free(mem_ctx);
+   return progress;
 }
 
 static bool
@@ -1734,105 +2100,115 @@ remat_live_through_impl(nir_shader *nir, nir_function_impl *impl,
 
    nir_block *high_blk = NULL;
    unsigned max_pressure = threshold;
+   nir_block *high_loop_blk = NULL;
+   unsigned max_loop_pressure = threshold;
    nir_foreach_block (block, impl) {
       unsigned p = block_pressure(block, defs, &count, num_defs);
       pressure[block->index] = p;
-      if (enclosing_loop(&block->cf_node) == NULL && p > max_pressure) {
-         max_pressure = p;
-         high_blk = block;
+      if (enclosing_loop(&block->cf_node) == NULL) {
+         if (p > max_pressure) {
+            max_pressure = p;
+            high_blk = block;
+         }
+      } else if (p > max_loop_pressure) {
+         max_loop_pressure = p;
+         high_loop_blk = block;
       }
-   }
-
-   if (!high_blk) {
-      ralloc_free(mem_ctx);
-      return false;
    }
 
    bool progress = false;
-   unsigned rematted = 0U;
+   if (high_blk) {
+      unsigned rematted = 0U;
 
-   nir_block **copied_in = rzalloc_array(mem_ctx, nir_block *, impl->num_blocks);
-   nir_def **copies = rzalloc_array(mem_ctx, nir_def *, impl->num_blocks);
-   BITSET_WORD *pinned = BITSET_RZALLOC(mem_ctx, num_defs);
-   BITSET_WORD *removed = BITSET_RZALLOC(mem_ctx, num_defs);
-   unsigned epoch = 0U;
-   unsigned *seen_epoch = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
+      nir_block **copied_in = rzalloc_array(mem_ctx, nir_block *, impl->num_blocks);
+      nir_def **copies = rzalloc_array(mem_ctx, nir_def *, impl->num_blocks);
+      BITSET_WORD *pinned = BITSET_RZALLOC(mem_ctx, num_defs);
+      BITSET_WORD *removed = BITSET_RZALLOC(mem_ctx, num_defs);
+      unsigned epoch = 0U;
+      unsigned *seen_epoch = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
 
-   U_SPARSE_BITSET_FOREACH_SET (&high_blk->live_in, idx) {
-      if (rematted >= 16U)
-         break;
-      if (idx >= num_defs || !defs[idx] || BITSET_TEST(pinned, idx))
-         continue;
-      if (!u_sparse_bitset_test(&high_blk->live_out, idx))
-         continue;
-
-      nir_def *def = defs[idx];
-      if (lt_def_used_in_block(def, high_blk))
-         continue;
-      nir_def *pin0 = NULL, *pin1 = NULL;
-      bool is_unary = lt_unary_candidate(def, high_blk);
-      bool is_bin = !is_unary && lt_binary_candidate(def, high_blk, &pin0, &pin1);
-      if (!is_unary && !is_bin)
-         continue;
-      if (is_unary)
-         pin0 = nir_def_as_alu(def)->src[0].src.ssa;
-      if ((pin0 && pin0->index < num_defs && BITSET_TEST(removed, pin0->index)) ||
-          (pin1 && pin1->index < num_defs && BITSET_TEST(removed, pin1->index)))
-         continue;
-
-      /* Require at least one post-high_blk use, and reject if any such use
-       * sits in a phi, inside a loop, or inside another high-pressure block.
-       */
-      unsigned post_uses = 0U;
-      bool safe = true;
-      nir_foreach_use_including_if (use, def) {
-         nir_block *use_blk = nir_src_get_block(use);
-         if (use_blk->index <= high_blk->index)
+      U_SPARSE_BITSET_FOREACH_SET (&high_blk->live_in, idx) {
+         if (rematted >= 16U)
+            break;
+         if (idx >= num_defs || !defs[idx] || BITSET_TEST(pinned, idx))
             continue;
-         if (!nir_src_is_if(use) &&
-             nir_src_use_instr(use)->type == nir_instr_type_phi) {
-            safe = false;
-            break;
-         }
-         if (enclosing_loop(&use_blk->cf_node) != NULL ||
-             pressure[use_blk->index] > threshold) {
-            safe = false;
-            break;
-         }
-         post_uses++;
-      }
-      if (!safe || !post_uses || (is_bin && post_uses > 4U))
-         continue;
-
-      epoch++;
-      nir_foreach_use_including_if_safe (use, def) {
-         nir_block *use_blk = nir_src_get_block(use);
-         if (use_blk->index <= high_blk->index)
+         if (!u_sparse_bitset_test(&high_blk->live_out, idx))
             continue;
 
-         nir_def *rep;
-         if (seen_epoch[use_blk->index] == epoch &&
-             copied_in[use_blk->index] == use_blk) {
-            rep = copies[use_blk->index];
-         } else {
-            nir_instr *clone = nir_instr_clone(nir, nir_def_instr(def));
-            nir_instr_insert(nir_after_phis(use_blk), clone);
-            rep = nir_instr_def(clone);
-            seen_epoch[use_blk->index] = epoch;
-            copied_in[use_blk->index] = use_blk;
-            copies[use_blk->index] = rep;
+         nir_def *def = defs[idx];
+         if (lt_def_used_in_block(def, high_blk))
+            continue;
+         nir_def *pin0 = NULL, *pin1 = NULL;
+         bool is_unary = lt_unary_candidate(def, high_blk, false, true, &pin0);
+         bool is_bin = !is_unary &&
+                       lt_binary_candidate(def, high_blk, false, true, &pin0, &pin1);
+         if (!is_unary && !is_bin)
+            continue;
+         if ((pin0 && pin0->index < num_defs && BITSET_TEST(removed, pin0->index)) ||
+             (pin1 && pin1->index < num_defs && BITSET_TEST(removed, pin1->index)))
+            continue;
+
+         /* Require at least one post-high_blk use, and reject if any such use
+          * sits in a phi, inside a loop, or inside another high-pressure block.
+          */
+         unsigned post_uses = 0U;
+         bool safe = true;
+         nir_foreach_use_including_if (use, def) {
+            nir_block *use_blk = nir_src_get_block(use);
+            if (use_blk->index <= high_blk->index)
+               continue;
+            if (!nir_src_is_if(use) &&
+                nir_src_use_instr(use)->type == nir_instr_type_phi) {
+               safe = false;
+               break;
+            }
+            if (enclosing_loop(&use_blk->cf_node) != NULL ||
+                pressure[use_blk->index] > threshold) {
+               safe = false;
+               break;
+            }
+            post_uses++;
          }
-         nir_src_rewrite(use, rep);
+         if (!safe || !post_uses || (is_bin && post_uses > 4U))
+            continue;
+
+         epoch++;
+         nir_foreach_use_including_if_safe (use, def) {
+            nir_block *use_blk = nir_src_get_block(use);
+            if (use_blk->index <= high_blk->index)
+               continue;
+
+            nir_def *rep;
+            if (seen_epoch[use_blk->index] == epoch &&
+                copied_in[use_blk->index] == use_blk) {
+               rep = copies[use_blk->index];
+            } else {
+               nir_instr *clone = nir_instr_clone(nir, nir_def_instr(def));
+               nir_instr_insert(nir_after_phis(use_blk), clone);
+               rep = nir_instr_def(clone);
+               seen_epoch[use_blk->index] = epoch;
+               copied_in[use_blk->index] = use_blk;
+               copies[use_blk->index] = rep;
+            }
+            nir_src_rewrite(use, rep);
+         }
+
+         if (pin0 && pin0->index < num_defs)
+            BITSET_SET(pinned, pin0->index);
+         if (pin1 && pin1->index < num_defs)
+            BITSET_SET(pinned, pin1->index);
+         BITSET_SET(removed, idx);
+
+         progress = true;
+         rematted++;
       }
+   }
 
-      if (pin0 && pin0->index < num_defs)
-         BITSET_SET(pinned, pin0->index);
-      if (pin1 && pin1->index < num_defs)
-         BITSET_SET(pinned, pin1->index);
-      BITSET_SET(removed, idx);
-
-      progress = true;
-      rematted++;
+   if (high_loop_blk &&
+       (nir->info.stage == MESA_SHADER_FRAGMENT ||
+        nir->info.stage == MESA_SHADER_VERTEX)) {
+      progress |= remat_loop_bypass_impl(nir, impl, defs, num_defs, pressure,
+                                         high_loop_blk, threshold);
    }
 
    ralloc_free(mem_ctx);

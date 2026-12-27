@@ -303,7 +303,24 @@ volcanic_invalid_access(nir_builder *b,
       return g;
    }
 
-   const bool need_null = !!(options & pco_nir_lower_volcanic_null_images);
+   /* Non-buffer texture samples/fetches read the zero-page dummy TPU
+    * descriptor (swizzle ZERO), so only queries, software-emulated shadow
+    * compares (where compare runs after sampling 0), buffer descriptors, and
+    * storage images still need null guards. Keep in sync with params.dref in
+    * pco_nir_tex.c.
+    */
+   bool need_null = !!(options & pco_nir_lower_volcanic_null_images);
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      const bool sw_shadow =
+         tex->is_shadow &&
+         ((tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+           tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE) ||
+          tex->op == nir_texop_tg4 ||
+          !nir_get_tex_src(tex, nir_tex_src_comparator));
+      if (!nir_tex_instr_is_query(tex) && !sw_shadow)
+         need_null = false;
+   }
    const bool need_oob = check_oob && coord != NULL;
    if (!need_null && !need_oob)
       return g;

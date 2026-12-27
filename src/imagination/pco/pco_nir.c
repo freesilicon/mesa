@@ -5504,11 +5504,26 @@ static bool volcanic_shared_store(nir_instr *instr)
           nir_scalar_intrinsic_op(base) == nir_intrinsic_load_shared_base_ptr;
 }
 
+static bool volcanic_ubo_desc_equal(nir_src a, nir_src b)
+{
+   if (!nir_src_is_const(a) || !nir_src_is_const(b))
+      return false;
+   unsigned comps = nir_src_num_components(a);
+   if (!comps || comps != nir_src_num_components(b))
+      return false;
+   for (unsigned i = 0; i < comps; i++) {
+      if (nir_src_comp_as_uint(a, i) != nir_src_comp_as_uint(b, i))
+         return false;
+   }
+   return true;
+}
+
 /* Pull independent reads and their addresses together before allocating
  * TEMPs. Bound the amount of live data so address hoisting stays local.
  */
-static bool group_volcanic_dma_loads(nir_shader *nir, unsigned width, bool scalar_batches,
-                                     bool batch_staging, bool keep_tile_order)
+bool pco_nir_group_volcanic_dma_loads(nir_shader *nir, unsigned width,
+                                      bool scalar_batches, bool batch_staging,
+                                      bool keep_tile_order)
 {
    bool progress = false;
    const bool batch_xyz = debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", true);
@@ -5562,8 +5577,8 @@ static bool group_volcanic_dma_loads(nir_shader *nir, unsigned width, bool scala
                if (!load_words || (!staging && scalar && load_words != 1) ||
                    words + load_words > word_limit ||
                    nir_instr_as_intrinsic(scan)->intrinsic != kind ||
-                   (ubo && nir_src_as_uint(nir_instr_as_intrinsic(scan)->src[0]) !=
-                           nir_src_as_uint(nir_instr_as_intrinsic(first)->src[0])))
+                   (ubo && !volcanic_ubo_desc_equal(nir_instr_as_intrinsic(scan)->src[0],
+                                                    nir_instr_as_intrinsic(first)->src[0])))
                   break;
                struct volcanic_load_deps deps = { .first = first };
                if (!nir_foreach_src(scan, collect_volcanic_load_deps, &deps))
@@ -7854,7 +7869,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                               data->volcanic.batch_staging_loads;
          if ((width > 1 || scalar_batches || batch_staging) &&
              debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
-            NIR_PASS(_, nir, group_volcanic_dma_loads, width, scalar_batches, batch_staging,
+            NIR_PASS(_, nir, pco_nir_group_volcanic_dma_loads, width, scalar_batches,
+                     batch_staging,
                      data->volcanic.stream_shared_loads && data->volcanic.stream_packed_mma);
       }
       if (!schedule_buffers && data->volcanic.schedule_for_pressure) {
@@ -7865,7 +7881,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       }
       if (!schedule_buffers &&
           debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
-         NIR_PASS(_, nir, group_volcanic_dma_loads, 5, true, false, false);
+         NIR_PASS(_, nir, pco_nir_group_volcanic_dma_loads, 5, true, false, false);
       /* Five batched vec4 UBO loads can exceed the same budget. Keep
        * unrelated DMA batches, but move uniforms back to first use.
        */
