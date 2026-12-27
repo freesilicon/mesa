@@ -15862,6 +15862,8 @@ static void test_volcanic_smp_war_dead_hole(pco_ctx *ctx)
    }
 
    ralloc_free(mem_ctx);
+}
+
 static pco_instr *emit_test_smp(pco_builder *b, pco_ref dst, pco_ref coords)
 {
    return pco_smp(b, dst, pco_ref_drc(PCO_DRC_0),
