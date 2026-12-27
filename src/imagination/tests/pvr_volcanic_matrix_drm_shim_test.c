@@ -3532,7 +3532,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
     * replay) and count-only recording. Sixteen and thirty-two keep the static
     * grid, including across store/load job boundaries.
     */
-   const unsigned levels[] = { 3, 33, 33, 16, 32, 33 };
+   const unsigned levels[] = { 3, 33, 33, 16, 32, 33, 33 };
    for (unsigned i = 0; i < ARRAY_SIZE(levels); i++) {
       uint32_t code[ARRAY_SIZE(spv_tess4_tcs)];
       memcpy(code, spv_tess4_tcs, sizeof(code));
@@ -3560,7 +3560,8 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
       assert(!!v->graphics.tes_cs_pipeline == !eval_vs);
       const unsigned draws = eval_vs ? 2 : 50;
       const bool ovf_33 = (i == 2 || i == 5);
-      const unsigned patches = (levels[i] == 32 || ovf_33) ? 200 : 100;
+      const bool chunk_33 = (i == 6);
+      const unsigned patches = ovf_33 ? 1400 : (levels[i] == 32 || chunk_33) ? 200 : 100;
       const bool count_only = (i == 5);
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
@@ -3591,6 +3592,13 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
             assert(pre->tess_resets.size == 2 * sizeof(*r));
             assert(sub->spec_tess_hw_ind && sub->indirect_draws.size);
+         } else if (chunk_33) {
+            const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
+            /* 200 patches at level 33 split into 2 static chunks (160 + 40) per draw. */
+            assert(pre->tess_resets.size == 4 * sizeof(*r));
+            assert(r[0].patch_count == 160 && r[1].patch_count == 40);
+            assert(r[2].patch_count == 160 && r[3].patch_count == 40);
+            assert(!sub->indirect_draws.size && !sub->spec_tess_hw_ind && !sub->geom_wait_frag);
          } else if (levels[i] == 3 || i == 1) {
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
             assert(pre->tess_resets.size == 2 * sizeof(*r));
@@ -3633,7 +3641,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
          }
       }
       assert(jobs == (levels[i] == 32 ? 10 : levels[i] == 16 ? 2 : 1));
-      assert(dispatches == draws * (eval_vs ? 3 : 2));
+      assert(dispatches == (chunk_33 ? draws * 2 : draws) * (ovf_33 ? 5 : eval_vs ? 3 : 2));
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       p_vkDestroyPipeline(device, variant, NULL);
       p_vkDestroyShaderModule(device, gstages[1].module, NULL);
