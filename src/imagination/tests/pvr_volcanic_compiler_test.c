@@ -5024,6 +5024,7 @@ static void test_volcanic_flat_local(pco_ctx *ctx)
    unsigned size = pco_shader_binary_size(shader) / sizeof(*words);
    bool saw_store = false, saw_barrier = false, saw_load = false;
    bool drained_store = false;
+   unsigned store_wf = 0;
    for (unsigned off = 0; off < size; ) {
       unsigned len = pco_volcanic_packet_len(words + off, size - off);
       assert(len && len <= size - off);
@@ -5036,14 +5037,18 @@ static void test_volcanic_flat_local(pco_ctx *ctx)
          assert(mov.bst_len.bank == PCO_VOLCANIC_BANK_TEMP);
          assert(mov.idx_addr.bank == PCO_VOLCANIC_BANK_IMM && mov.idx_addr.index == 0);
          assert(mov.idx_mod.bank == PCO_VOLCANIC_BANK_IMM && mov.idx_mod.index == 4);
-         assert(mov.fence_set == 1 && mov.fence_wait == 0);
+         assert(mov.fence_set == 1);
          if (mov.mov_mode == PCO_VOLCANIC_MOV_STMOV) {
-            assert(!saw_barrier && mov.sf == 4 && mov.dst.bank == PCO_VOLCANIC_BANK_TEMP &&
+            assert(!saw_barrier && (mov.sf == 4 || mov.sf == 5) &&
+                   mov.dst.bank == PCO_VOLCANIC_BANK_TEMP &&
                    mov.dst.index == 0);
+            store_wf = (mov.sf == 5) ? 2U : 1U;
+            assert(mov.fence_wait <= 2U && (mov.fence_wait & store_wf) == 0U);
             saw_store = true;
             drained_store = false;
          } else {
-            assert(saw_barrier && mov.mov_mode == PCO_VOLCANIC_MOV_LDMOV && mov.sf == 1 &&
+            assert(saw_barrier && mov.mov_mode == PCO_VOLCANIC_MOV_LDMOV &&
+                   mov.sf == 1 && mov.fence_wait == 0 &&
                    mov.src.bank == PCO_VOLCANIC_BANK_TEMP && mov.src.index == 0);
             saw_load = true;
          }
@@ -5052,10 +5057,11 @@ static void test_volcanic_flat_local(pco_ctx *ctx)
       case PCO_VOLCANIC_FAM_CTRL: {
          struct pco_volcanic_ctrl ctrl;
          assert(pco_volcanic_decode_ctrl(words + off, len, &ctrl, NULL));
-         if (saw_store && ctrl.op == PCO_VOLCANIC_CTRL_NOP && ctrl.fence_wait == 1)
+         if (saw_store && ctrl.op == PCO_VOLCANIC_CTRL_NOP &&
+             (ctrl.fence_wait & store_wf))
             drained_store = true;
          if (ctrl.op == PCO_VOLCANIC_CTRL_WGBARRIER) {
-            assert(saw_store && (drained_store || ctrl.fence_wait == 1));
+            assert(saw_store && (drained_store || (ctrl.fence_wait & store_wf)));
             saw_barrier = true;
          }
          break;
@@ -15763,6 +15769,284 @@ static void test_volcanic_smp_war_avoid(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+static pco_instr *emit_test_smp(pco_builder *b, pco_ref dst, pco_ref coords)
+{
+   return pco_smp(b, dst, pco_ref_drc(PCO_DRC_0),
+                  pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4), coords,
+                  pco_ref_hwreg_vec(4, PCO_REG_CLASS_SHARED, 4),
+                  pco_ref_null(), pco_ref_imm8(4), .dim = PCO_DIM_2D,
+                  .fcnorm = true, .lod_mode = PCO_LOD_MODE_REPLACE);
+}
+
+static bool instr_precedes(const pco_instr *a, const pco_instr *b)
+{
+   for (const pco_instr *cur = pco_next_instr((pco_instr *)a);
+        cur && cur->parent_block == a->parent_block;
+        cur = pco_next_instr((pco_instr *)cur)) {
+      if (cur == b)
+         return true;
+   }
+   return false;
+}
+
+static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
+{
+   const pco_ref uv = pco_ref_hwreg_vec(0, PCO_REG_CLASS_COEFF, 2);
+   const pco_ref c0 = pco_ref_hwreg(10, PCO_REG_CLASS_SHARED);
+
+   /* 1. Positive: disjoint scalar mutable vreg consumers batch S0+S1. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_disjoint");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref v2 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_f1 = pco_fmad(&b, v1, c0, r0, v1);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_mbyp(&b, v2, r1);
+
+      test_check(pco_schedule(sh), "smp_vreg_disjoint schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_m0) && instr_precedes(i_m0, i_f1) &&
+                    instr_precedes(i_f1, i_c1),
+                 "smp_vreg_disjoint batches S0+S1 before vreg consumers");
+      ralloc_free(sh->nir);
+   }
+
+   /* 2. Negative (RAW): S1 reads vreg written by S0's consumer. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_raw");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v0);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+                    instr_precedes(i_m0, i_s1),
+                 "smp_vreg_raw blocks S1 past vreg producer");
+      ralloc_free(sh->nir);
+   }
+
+   /* 3. Negative (WAR): intervening write to vreg read by pending consumer. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_war");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_use = pco_fmad(&b, r1, v0, r0, c0);
+      pco_instr *i_clob = pco_mbyp(&b, v0, c0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+
+      test_check(pco_schedule(sh), "smp_vreg_war schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_use) && instr_precedes(i_use, i_clob),
+                 "smp_vreg_war keeps clobber after pending vreg reader");
+      ralloc_free(sh->nir);
+   }
+
+   /* 4. Negative (WAW): intervening overwrite of vreg written by pending consumer. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_waw");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_w0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_w1 = pco_mbyp(&b, v0, c0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+
+      test_check(pco_schedule(sh), "smp_vreg_waw schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_w0) && instr_precedes(i_w0, i_w1),
+                 "smp_vreg_waw preserves final vreg writer order");
+      ralloc_free(sh->nir);
+   }
+
+   /* 5. Negative (WAR against SMP src): S1 reads vreg clobbered after S0. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_smp_war");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, v0);
+      pco_instr *i_clob = pco_mbyp(&b, v0, c0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v0);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_clob) && instr_precedes(i_clob, i_s1),
+                 "smp_vreg_smp_war blocks S1 reading clobbered vreg");
+      ralloc_free(sh->nir);
+   }
+
+   /* 6. Negative & Positive (multi-channel vreg span overlap vs disjoint). */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_span_ov");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, pco_ref_chans(v0, 2), r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v1);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+                    instr_precedes(i_m0, i_s1),
+                 "smp_vreg_span_ov catches [0,1] overlapping [1,1]");
+      ralloc_free(sh->nir);
+   }
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_span_dj");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      (void)pco_ref_new_vreg(b.func);
+      pco_ref v2 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, pco_ref_chans(v0, 2), r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v2);
+
+      test_check(pco_schedule(sh), "smp_vreg_span_dj schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_m0),
+                 "smp_vreg_span_dj batches [0,1] disjoint from [2,2]");
+      ralloc_free(sh->nir);
+   }
+
+   /* 7. Negative: fail closed on indexed ref, vreg vec/comp, dest.elem, 64-bit vreg. */
+   for (unsigned mode = 0; mode < 4; mode++) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_fail_closed");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_bad = NULL;
+      if (mode == 0) {
+         pco_ref idx = v0;
+         idx.type = PCO_REF_TYPE_IDX_REG;
+         idx.idx_reg.num = 0;
+         idx.idx_reg.offset = 0;
+         i_bad = pco_mbyp(&b, idx, r0);
+      } else if (mode == 1) {
+         i_bad = pco_comp(&b, v0, s0, pco_ref_val16(0));
+      } else if (mode == 2) {
+         i_bad = pco_mbyp(&b, pco_ref_elem(v0, PCO_ELEM_E1), r0);
+      } else {
+         pco_ref v64 = v0;
+         v64.bits = PCO_BITS_64;
+         i_bad = pco_mbyp(&b, v64, r0);
+      }
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v1);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_bad) &&
+                    instr_precedes(i_bad, i_s1),
+                 "smp_vreg_fail_closed blocks unsupported vreg form");
+      ralloc_free(sh->nir);
+   }
+
+   /* 8. Batch cap stays at 3 samples with disjoint vregs. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_cap3");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_instr *smps[4];
+      pco_instr *mbs[4];
+      for (unsigned i = 0; i < 4; i++) {
+         pco_ref s = pco_ref_new_ssa(b.func, 32, 4);
+         pco_ref r = pco_ref_new_ssa32(b.func);
+         pco_ref v = pco_ref_new_vreg(b.func);
+         smps[i] = emit_test_smp(&b, s, uv);
+         pco_comp(&b, r, s, pco_ref_val16(0));
+         mbs[i] = pco_mbyp(&b, v, r);
+      }
+
+      test_check(pco_schedule(sh), "smp_vreg_cap3 schedules");
+      test_check(instr_precedes(smps[0], smps[1]) &&
+                    instr_precedes(smps[1], smps[2]) &&
+                    instr_precedes(smps[2], mbs[0]) &&
+                    instr_precedes(mbs[0], mbs[1]) &&
+                    instr_precedes(mbs[2], smps[3]),
+                 "smp_vreg_cap3 caps batch at 3 samples");
+      ralloc_free(sh->nir);
+   }
+
+   /* 9. Fragment stage stays SSA-only (does not cross mutable vregs). */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_fs_guard");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_FRAGMENT;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_mbyp(&b, v1, r1);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+                    instr_precedes(i_m0, i_s1) && instr_precedes(i_s1, i_c1),
+                 "smp_vreg_fs_guard keeps FS sample window SSA-only");
+      ralloc_free(sh->nir);
+   }
+}
+
 static void test_volcanic_array_tao_elision(pco_ctx *ctx)
 {
    const uint64_t saved_debug = pco_debug;
@@ -19930,6 +20214,8 @@ static void test_compute_ubo_budget(pco_ctx *ctx)
 static void test_loop_bypass_remat(pco_ctx *volcanic_ctx);
 static void test_high_blk_and_loop_chain_remat(pco_ctx *volcanic_ctx);
 static void test_volcanic_gfx_bit_mov_d1_pingpong(pco_ctx *ctx);
+static void test_volcanic_compute_tap_batch(pco_ctx *ctx);
+static void test_volcanic_compute_stmov_wf_pingpong(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
@@ -20107,6 +20393,9 @@ int main(void)
    test_volcanic_pbr_smp_schedule(volcanic_ctx);
    test_volcanic_vs_sample_schedule(volcanic_ctx);
    test_volcanic_smp_war_avoid(volcanic_ctx);
+   test_volcanic_smp_vreg_alias(volcanic_ctx);
+   test_volcanic_compute_tap_batch(volcanic_ctx);
+   test_volcanic_compute_stmov_wf_pingpong(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);
@@ -26481,8 +26770,11 @@ int main(void)
             }
 
             /* 9b: Compute MOV sf=1 (D0) inline W0->W1 chain rename eliminates
-             * CTRL.NOP drains in dynamic PCO_OP_PCK_PROG, and graphics
-             * SMP->FOP(W0)->AF32 renames W0->W1 before draining async D0.
+             * CTRL.NOP drains in dynamic PCO_OP_PCK_PROG; graphics
+             * SMP->FOP(W0)->AF32 renames W0->W1 and lets AF32(sf=1,fs=1)
+             * drain the non-conflicting async D0 op directly; conflicting
+             * SMP->AF32 keeps CTRL.NOP fs=1; and unrenameable W0+D0 drains
+             * coalesce into a single CTRL.NOP W1 FS1.
              */
             {
                pco_builder b = volcanic_schedule_test_builder(volcanic_ctx,
@@ -26584,8 +26876,117 @@ int main(void)
                   }
                   off += len;
                }
-               test_check(d0_nops == 1U && wf_nops == 0U && af32_fw2 == 1U,
-                          "9b renames W0->W1 before D0 drain so AF32 waits inline on W1");
+               test_check(d0_nops == 0U && wf_nops == 0U && af32_fw2 == 1U,
+                          "9b renames W0->W1 and lets non-conflicting AF32 drain D0 directly");
+               ralloc_free(nir.shader);
+            }
+            {
+               /* Conflicting SMP dst -> AF32 must keep explicit CTRL.NOP fs=1,
+                * and unrenameable FOP(W2->sf0) across SMP must coalesce W0+D0
+                * into a single CTRL.NOP (fence_wait=1, fence_set=1).
+                */
+               nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                                pco_ctx_nir_options(volcanic_ctx),
+                                                                "volcanic_af32_lazy_d0_guards");
+               pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+               util_dynarray_init(&shader->binary, shader);
+               shader->data.common.temps = 24U;
+               shader->data.common.shareds = 160U;
+               pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+               pco_block *b0 = pco_block_create(func);
+               b0->cf_node.parent = &func->cf_node;
+               list_addtail(&b0->cf_node.link, &func->body);
+
+               pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+               pco_ref sh_img = pco_ref_hwreg_vec(140U, PCO_REG_CLASS_SHARED, 4U);
+               pco_ref sh_smp = pco_ref_hwreg_vec(144U, PCO_REG_CLASS_SHARED, 4U);
+               pco_ref uv = pco_ref_hwreg_vec(12U, PCO_REG_CLASS_TEMP, 2U);
+               pco_ref smp_dst = pco_ref_hwreg_vec(16U, PCO_REG_CLASS_TEMP, 4U);
+               pco_ref r0 = pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP);
+               pco_ref r1 = pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP);
+               pco_ref r2 = pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP);
+
+               pco_fadd(&b, r0, r1, r2);
+               pco_smp(&b, smp_dst, pco_ref_drc(PCO_DRC_0), sh_img, uv, sh_smp,
+                       pco_ref_null(), pco_ref_imm8(4U),
+                       .dim = PCO_DIM_2D, .fcnorm = true,
+                       .lod_mode = PCO_LOD_MODE_NORMAL);
+               pco_fadd(&b, r2, r0, r1);
+               pco_frcp(&b, pco_ref_hwreg(16U, PCO_REG_CLASS_TEMP), r2);
+               pco_nop(&b, .end = true);
+
+               test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                          "9b AF32 conflict + coalesced W1/FS1 encode OK");
+               const uint32_t *words = pco_shader_binary_data(shader);
+               const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+               validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+               unsigned w1_fs1 = 0U, wf_only = 0U, d0_only = 0U;
+               for (unsigned off = 0U; off < count;) {
+                  unsigned len = pco_volcanic_packet_len(words + off, count - off);
+                  if (pco_volcanic_classify_w0(words[off]) == PCO_VOLCANIC_FAM_CTRL) {
+                     struct pco_volcanic_ctrl c = { 0 };
+                     assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                     if (c.op == PCO_VOLCANIC_CTRL_NOP) {
+                        if ((c.fence_wait & 1U) && (c.fence_set & 1U))
+                           w1_fs1++;
+                        else if (c.fence_wait != 0U)
+                           wf_only++;
+                        else if (c.fence_set & 1U)
+                           d0_only++;
+                     }
+                  }
+                  off += len;
+               }
+               test_check(w1_fs1 == 1U && wf_only == 0U && d0_only == 0U,
+                          "9b conflicting SMP->FOP(W2->sf0)->AF32 coalesces into single CTRL.NOP W1 FS1");
+               ralloc_free(nir.shader);
+            }
+            {
+               /* Non-conflicting graphics EMI UVSW_WRITE -> AF32 skips pre-drain. */
+               nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                                pco_ctx_nir_options(volcanic_ctx),
+                                                                "volcanic_af32_lazy_d0_emi");
+               pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+               util_dynarray_init(&shader->binary, shader);
+               shader->data.common.temps = 16U;
+               pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+               pco_block *b0 = pco_block_create(func);
+               b0->cf_node.parent = &func->cf_node;
+               list_addtail(&b0->cf_node.link, &func->body);
+
+               pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+               pco_ref r0 = pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP);
+               pco_ref r1 = pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP);
+               pco_ref r2 = pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP);
+               pco_uvsw_write(&b, pco_ref_imm32(4U), r0);
+               pco_frcp(&b, r2, r1);
+               pco_nop(&b, .end = true);
+
+               test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
+                          "9b non-conflicting EMI->AF32 encode OK");
+               const uint32_t *words = pco_shader_binary_data(shader);
+               const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
+               validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+
+               unsigned d0_nops = 0U, saw_emi = 0U, saw_af32 = 0U;
+               for (unsigned off = 0U; off < count;) {
+                  unsigned len = pco_volcanic_packet_len(words + off, count - off);
+                  enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+                  if (fam == PCO_VOLCANIC_FAM_EMI)
+                     saw_emi++;
+                  else if (fam == PCO_VOLCANIC_FAM_AF32)
+                     saw_af32++;
+                  else if (saw_emi && !saw_af32 && fam == PCO_VOLCANIC_FAM_CTRL) {
+                     struct pco_volcanic_ctrl c = { 0 };
+                     assert(pco_volcanic_decode_ctrl(words + off, count - off, &c, NULL));
+                     if (c.op == PCO_VOLCANIC_CTRL_NOP && (c.fence_set & 1U))
+                        d0_nops++;
+                  }
+                  off += len;
+               }
+               test_check(saw_emi >= 1U && saw_af32 >= 1U && d0_nops == 0U,
+                          "9b non-conflicting EMI UVSW_WRITE->AF32 skips pre-drain CTRL.NOP fs=1");
                ralloc_free(nir.shader);
             }
 
@@ -27772,4 +28173,408 @@ test_volcanic_gfx_bit_mov_d1_pingpong(pco_ctx *ctx)
       free(saved_wf_copy);
    }
    printf("PASS: volcanic_gfx_bit_mov_d1_pingpong (BIT W0 -> MOV D1 -> FOP W2, 0 CTRL.NOP)\n");
+}
+
+static void count_tap_batch_stats(const uint32_t *words, unsigned count,
+                                  unsigned *taps_out, unsigned *max_run_out,
+                                  unsigned *d0_drains_out, unsigned *sts_out,
+                                  unsigned *oob_pred_off_out,
+                                  unsigned *bit17_mask_out)
+{
+   unsigned taps = 0U, cur_run = 0U, max_run = 0U, d0 = 0U, sts = 0U;
+   unsigned oob_off = 0U, bit17 = 0U;
+   for (unsigned i = 0U, len; i < count; i += len) {
+      len = pco_volcanic_packet_len(words + i, count - i);
+      struct pco_volcanic_tap t;
+      struct pco_volcanic_ctrl c;
+      struct pco_volcanic_dma d;
+      struct pco_volcanic_bit b;
+      if (pco_volcanic_decode_tap(words + i, len, &t, NULL)) {
+         taps++;
+         if (!t.oob_pred_en)
+            oob_off++;
+         cur_run++;
+         if (cur_run > max_run)
+            max_run = cur_run;
+      } else if (pco_volcanic_decode_ctrl(words + i, len, &c, NULL)) {
+         if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_set == 1U)
+            d0++;
+         cur_run = 0U;
+      } else if (pco_volcanic_decode_dma(words + i, len, &d, NULL)) {
+         if (d.op == PCO_VOLCANIC_DMA_ST && d.cc == PCO_VOLCANIC_CC_NOT_P0)
+            sts++;
+         cur_run = 0U;
+      } else if (pco_volcanic_decode_bit(words + i, len, &b, NULL)) {
+         if (b.lut == 0x8888U &&
+             ((b.src0.bank == PCO_VOLCANIC_BANK_SC && b.src0.index == 45U) ||
+              (b.src1.bank == PCO_VOLCANIC_BANK_SC && b.src1.index == 45U)))
+            bit17++;
+      } else {
+         cur_run = 0U;
+      }
+   }
+   *taps_out = taps;
+   *max_run_out = max_run;
+   *d0_drains_out = d0;
+   *sts_out = sts;
+   *oob_pred_off_out = oob_off;
+   *bit17_mask_out = bit17;
+}
+
+static pco_shader *encode_compute_tap_test(pco_ctx *ctx, void *mem_ctx,
+                                           bool two_images, bool with_mid_copy,
+                                           bool with_barrier)
+{
+   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                   pco_ctx_nir_options(ctx),
+                                                   "tap_batch_test");
+   nb.shader->info.internal = false;
+   nb.shader->info.workgroup_size[0] = 64U;
+   nb.shader->info.workgroup_size[1] = 1U;
+   nb.shader->info.workgroup_size[2] = 1U;
+
+   pco_data data = { 0 };
+   data.cs.workgroup_size[0] = 64U;
+   data.cs.workgroup_size[1] = 1U;
+   data.cs.workgroup_size[2] = 1U;
+   data.common.vtxins = 1U;
+   data.common.shareds = 16U;
+
+   pco_shader *sh = pco_shader_create(ctx, nb.shader, mem_ctx);
+   sh->data = data;
+   util_dynarray_init(&sh->binary, sh);
+   pco_func *func = pco_func_create(sh, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *blk = pco_block_create(func);
+   blk->cf_node.parent = &func->cf_node;
+   list_addtail(&blk->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+   sh->data.common.temps = 32U;
+   sh->is_grouped = false;
+
+   pco_ref sh0 = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4U);
+   pco_ref sh1 = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_SHARED, 4U);
+   pco_ref v0 = pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP);
+   pco_ref v1 = pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP);
+   pco_ref v2 = pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP);
+   pco_ref v3 = pco_ref_hwreg(3U, PCO_REG_CLASS_TEMP);
+
+   if (with_mid_copy) {
+      /* Reuse r4..r7 across 4 stores via mbyp from stable r0..r3 (mirrors W3P). */
+      pco_ref r4 = pco_ref_hwreg(4U, PCO_REG_CLASS_TEMP);
+      pco_ref r5 = pco_ref_hwreg(5U, PCO_REG_CLASS_TEMP);
+      pco_ref r6 = pco_ref_hwreg(6U, PCO_REG_CLASS_TEMP);
+      pco_ref r7 = pco_ref_hwreg(7U, PCO_REG_CLASS_TEMP);
+      pco_ref r8 = pco_ref_hwreg(8U, PCO_REG_CLASS_TEMP);
+      pco_ref tup = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 4U);
+      pco_ref srcx[4] = { v0, v2, v0, v2 };
+      pco_ref srcy[4] = { v1, v1, v3, v3 };
+      for (unsigned k = 0U; k < 4U; k++) {
+         pco_mbyp(&b, r4, srcx[k]);
+         pco_mbyp(&b, r5, srcy[k]);
+         pco_iadd32(&b, r8, v0, pco_ref_imm32(k + 1U), pco_ref_null());
+         pco_mbyp(&b, r6, r8);
+         pco_mbyp(&b, r7, r8);
+         pco_smp_wrt(&b, pco_ref_drc(PCO_DRC_0), sh0, tup,
+                     pco_ref_null(), pco_ref_null(), pco_ref_imm32(136U),
+                     .dim = PCO_DIM_2D, .fcnorm = true,
+                     .mcu_cache_mode_st = PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK);
+         pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+      }
+   } else if (two_images) {
+      pco_ref tup0 = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 4U);
+      pco_ref tup1 = pco_ref_hwreg_vec(8U, PCO_REG_CLASS_TEMP, 4U);
+      pco_smp_wrt(&b, pco_ref_drc(PCO_DRC_0), sh0, tup0,
+                  pco_ref_null(), pco_ref_null(), pco_ref_imm32(136U),
+                  .dim = PCO_DIM_2D, .fcnorm = true,
+                  .mcu_cache_mode_st = PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK);
+      pco_smp_wrt(&b, pco_ref_drc(PCO_DRC_0), sh1, tup1,
+                  pco_ref_null(), pco_ref_null(), pco_ref_imm32(136U),
+                  .dim = PCO_DIM_2D, .fcnorm = true,
+                  .mcu_cache_mode_st = PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK);
+   } else if (with_barrier) {
+      pco_ref tup0 = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 4U);
+      pco_ref tup1 = pco_ref_hwreg_vec(8U, PCO_REG_CLASS_TEMP, 4U);
+      pco_smp_wrt(&b, pco_ref_drc(PCO_DRC_0), sh0, tup0,
+                  pco_ref_null(), pco_ref_null(), pco_ref_imm32(136U),
+                  .dim = PCO_DIM_2D, .fcnorm = true,
+                  .mcu_cache_mode_st = PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK);
+      pco_mutex(&b, pco_ref_imm32(PCO_MUTEX_ID_BARRIER),
+                .mutex_op = PCO_MUTEX_OP_RELEASE_WAKEUP);
+      pco_smp_wrt(&b, pco_ref_drc(PCO_DRC_0), sh0, tup1,
+                  pco_ref_null(), pco_ref_null(), pco_ref_imm32(136U),
+                  .dim = PCO_DIM_2D, .fcnorm = true,
+                  .mcu_cache_mode_st = PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK);
+   } else {
+      for (unsigned k = 0U; k < 4U; k++) {
+         pco_ref tup = pco_ref_hwreg_vec(4U + k * 4U, PCO_REG_CLASS_TEMP, 4U);
+         pco_smp_wrt(&b, pco_ref_drc(PCO_DRC_0), sh0, tup,
+                     pco_ref_null(), pco_ref_null(), pco_ref_imm32(136U),
+                     .dim = PCO_DIM_2D, .fcnorm = true,
+                     .mcu_cache_mode_st = PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK);
+      }
+   }
+   pco_nop(&b, .end = true);
+   /* Populate exact RA live_temps_mask so dead-hole allocator sees r20..r31 free. */
+   pco_foreach_instr_in_block (instr, blk) {
+      instr->live_temps = 32U;
+      instr->live_temps_mask[0] = 0x0000000fULL;
+      instr->live_temps_mask[1] = 0ULL;
+   }
+   test_check(pco_encode_volcanic_shader(ctx, sh), "compute tap batch encode OK");
+   return sh;
+}
+
+static void test_volcanic_compute_tap_batch(pco_ctx *ctx)
+{
+   void *mem_ctx = ralloc_context(NULL);
+
+   /* 1. Back-to-back 4x compute smp.wrt batches into 4 TAPs + 1 D0 drain. */
+   pco_shader *sh1 = encode_compute_tap_test(ctx, mem_ctx, false, false, false);
+   const uint32_t *w1 = sh1->binary.data;
+   unsigned c1 = sh1->binary.size / sizeof(uint32_t);
+   validate_volcanic_binary_stream(w1, c1, NULL, NULL, NULL, NULL, NULL);
+   unsigned taps, max_run, d0, sts, oob_off, bit17;
+   count_tap_batch_stats(w1, c1, &taps, &max_run, &d0, &sts, &oob_off, &bit17);
+   test_check(taps == 4U && max_run == 4U && d0 == 1U && sts == 4U &&
+              oob_off == 4U && bit17 == 4U,
+              "4x back-to-back compute smp.wrt batches to 4 TAPs + 1 D0 drain");
+   test_check(sh1->data.common.spilled_temps == 0U && sh1->data.common.scratch == 0U,
+              "4x back-to-back compute smp.wrt zero spills/scratch");
+
+   /* 2. ALU-interleaved 4x compute smp.wrt with reused tuple via mbyp. */
+   pco_shader *sh2 = encode_compute_tap_test(ctx, mem_ctx, false, true, false);
+   const uint32_t *w2 = sh2->binary.data;
+   unsigned c2 = sh2->binary.size / sizeof(uint32_t);
+   validate_volcanic_binary_stream(w2, c2, NULL, NULL, NULL, NULL, NULL);
+   count_tap_batch_stats(w2, c2, &taps, &max_run, &d0, &sts, &oob_off, &bit17);
+   test_check(taps == 4U && max_run == 4U && d0 == 1U && sts == 4U &&
+              oob_off == 4U && bit17 == 4U,
+              "4x ALU-interleaved compute smp.wrt batches to 4 TAPs + 1 D0 drain");
+
+   /* 3. Negative: distinct SH descriptors do NOT batch. */
+   pco_shader *sh3 = encode_compute_tap_test(ctx, mem_ctx, true, false, false);
+   const uint32_t *w3 = sh3->binary.data;
+   unsigned c3 = sh3->binary.size / sizeof(uint32_t);
+   validate_volcanic_binary_stream(w3, c3, NULL, NULL, NULL, NULL, NULL);
+   count_tap_batch_stats(w3, c3, &taps, &max_run, &d0, &sts, &oob_off, &bit17);
+   test_check(taps == 2U && max_run == 1U && d0 == 2U && sts == 2U &&
+              oob_off == 0U,
+              "distinct SH descriptors stay serialized");
+
+   /* 4. Negative: intervening barrier breaks batch. */
+   pco_shader *sh4 = encode_compute_tap_test(ctx, mem_ctx, false, false, true);
+   const uint32_t *w4 = sh4->binary.data;
+   unsigned c4 = sh4->binary.size / sizeof(uint32_t);
+   validate_volcanic_binary_stream(w4, c4, NULL, NULL, NULL, NULL, NULL);
+   count_tap_batch_stats(w4, c4, &taps, &max_run, &d0, &sts, &oob_off, &bit17);
+   test_check(taps == 2U && max_run == 1U && d0 == 2U && sts == 2U &&
+              oob_off == 0U,
+              "intervening barrier breaks TAP batch");
+
+   ralloc_free(mem_ctx);
+   printf("PASS: volcanic_compute_tap_batch (4x direct + 4x interleaved -> 1 D0, neg image/barrier serialized)\n");
+}
+
+static void
+test_volcanic_compute_stmov_wf_pingpong(pco_ctx *ctx)
+{
+   const char *saved_wf = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved_wf_copy = saved_wf ? strdup(saved_wf) : NULL;
+   test_check(unsetenv("PVR_VOLCANIC_WF_MODE") == 0, "unsetenv wf mode");
+
+   /* 1. Tail mode: BIT(W0)->STMOV(W1,fw=1), FOP(W1)->STMOV(W0,fw=2),
+    *    COND(W0)->STMOV(W1,fw=1) all emit with 0 CTRL.NOP, while LDMOV still
+    *    drains with CTRL.NOP and emits with fence_wait == 0, sf == 1.
+    */
+   nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                    pco_ctx_nir_options(ctx),
+                                                    "volcanic_cs_stmov_wf");
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   shader->data.common.temps = 16;
+
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *blk = pco_block_create(func);
+   blk->cf_node.parent = &func->cf_node;
+   list_addtail(&blk->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+   pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+   pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+   pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+   pco_ref one = pco_ref_imm8(1);
+
+   pco_logical(&b, r0, pco_ref_null(), r4, pco_ref_null(),
+               pco_ref_imm32(0xffU), .logiop = PCO_LOGIOP_AND);
+   pco_st_local(&b, r0, r5, pco_ref_imm8(32U));
+   pco_fadd(&b, r1, r4, r5);
+   pco_st_local(&b, r1, r5, pco_ref_imm8(32U));
+   pco_cndst(&b, pco_ref_null(), pco_ref_null(), pco_p0, one,
+             .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_ALWAYS);
+   pco_st_local(&b, r2, r5, pco_ref_imm8(32U));
+   pco_ld_local(&b, r3, r5, pco_ref_imm8(32U));
+   pco_nop(&b, .end = true);
+
+   test_check(pco_encode_volcanic_shader(ctx, shader),
+              "compute stmov wf encode OK");
+   test_check(shader->data.volcanic.ctrl_nops == 1U,
+              "only LDMOV emits CTRL.NOP (3 STMOVs ping-pong inline)");
+
+   const uint32_t *words = shader->binary.data;
+   unsigned rem = shader->binary.size / sizeof(uint32_t);
+   unsigned len = 0U;
+
+   struct pco_volcanic_bit bit;
+   struct pco_volcanic_fop fop;
+   struct pco_volcanic_cond cond;
+   struct pco_volcanic_mov mov;
+   struct pco_volcanic_ctrl ctrl;
+
+   /* Compute prologue COND sets W0, so BIT waits W0 (fw=1) and signals W1. */
+   test_check(pco_volcanic_decode_cond(words, rem, &cond, &len), "decode prologue cond");
+   test_check(cond.sf == 4U && cond.fence_wait == 0U, "prologue cond sf/fw");
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_bit(words, rem, &bit, &len), "decode bit");
+   test_check(bit.sf == PCO_VOLCANIC_SF_ALT && bit.fence_wait == 1U, "bit sf/fw");
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_mov(words, rem, &mov, &len), "decode stmov0");
+   test_check(mov.mov_mode == PCO_VOLCANIC_MOV_STMOV && mov.cs_mem_en &&
+              mov.fence_set == 1U && mov.fence_wait == 2U && mov.sf == 4U,
+              "stmov0 fw=2 sf=4");
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_fop(words, rem, &fop, &len), "decode fop");
+   test_check(fop.fence_wait == 1U && fop.sf == PCO_VOLCANIC_SF_ALT, "fop fw=1 sf=W1");
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_mov(words, rem, &mov, &len), "decode stmov1");
+   test_check(mov.mov_mode == PCO_VOLCANIC_MOV_STMOV && mov.cs_mem_en &&
+              mov.fence_set == 1U && mov.fence_wait == 2U && mov.sf == 4U,
+              "stmov1 fw=2 sf=4");
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_cond(words, rem, &cond, &len), "decode cond");
+   test_check(cond.fence_wait == 1U && cond.sf == 5U, "cond fw=1 sf=W1");
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_mov(words, rem, &mov, &len), "decode stmov2");
+   test_check(mov.mov_mode == PCO_VOLCANIC_MOV_STMOV && mov.cs_mem_en &&
+              mov.fence_set == 1U && mov.fence_wait == 2U && mov.sf == 4U,
+              "stmov2 fw=2 sf=4");
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode ldmov nop");
+   test_check(ctrl.op == PCO_VOLCANIC_CTRL_NOP && ctrl.fence_wait == 1U, "ldmov nop fw=1");
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_mov(words, rem, &mov, &len), "decode ldmov");
+   test_check(mov.mov_mode == PCO_VOLCANIC_MOV_LDMOV && mov.cs_mem_en &&
+              mov.fence_set == 1U && mov.fence_wait == 0U && mov.sf == 1U,
+              "ldmov fw=0 sf=1");
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode end");
+   test_check(ctrl.op == PCO_VOLCANIC_CTRL_END && ctrl.fence_wait == 1U, "end fw=1");
+   test_check(rem == len, "stream consumed 1");
+   ralloc_free(nir.shader);
+
+   /* 2. Opposite polarity (fw=1 -> sf=5): FOP(W0)->FOP(W1)->FOP(W0)->STMOV(W1,fw=1). */
+   nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                        pco_ctx_nir_options(ctx),
+                                        "volcanic_cs_stmov_wf_fw1");
+   shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   shader->data.common.temps = 16;
+   func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   blk = pco_block_create(func);
+   blk->cf_node.parent = &func->cf_node;
+   list_addtail(&blk->cf_node.link, &func->body);
+   b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+   pco_fadd(&b, r0, r4, r5);
+   pco_fadd(&b, r1, r0, r5);
+   pco_fadd(&b, r2, r1, r5);
+   pco_st_local(&b, r2, r5, pco_ref_imm8(32U));
+   pco_nop(&b, .end = true);
+
+   test_check(pco_encode_volcanic_shader(ctx, shader),
+              "compute stmov fw=1 encode OK");
+   test_check(shader->data.volcanic.ctrl_nops == 0U,
+              "FOP(W0)->STMOV(W1,fw=1) emits zero CTRL.NOP");
+   words = shader->binary.data;
+   rem = shader->binary.size / sizeof(uint32_t);
+   test_check(pco_volcanic_decode_fop(words, rem, &fop, &len), "decode fop0");
+   test_check(fop.sf == PCO_VOLCANIC_SF_0 && fop.fence_wait == 0U, "fop0 sf/fw");
+   words += len; rem -= len;
+   test_check(pco_volcanic_decode_fop(words, rem, &fop, &len), "decode fop1");
+   test_check(fop.sf == PCO_VOLCANIC_SF_ALT && fop.fence_wait == 1U, "fop1 sf/fw");
+   words += len; rem -= len;
+   test_check(pco_volcanic_decode_fop(words, rem, &fop, &len), "decode fop2");
+   test_check(fop.sf == PCO_VOLCANIC_SF_0 && fop.fence_wait == 2U, "fop2 sf/fw");
+   words += len; rem -= len;
+   test_check(pco_volcanic_decode_mov(words, rem, &mov, &len), "decode stmov fw=1");
+   test_check(mov.mov_mode == PCO_VOLCANIC_MOV_STMOV && mov.cs_mem_en &&
+              mov.fence_set == 1U && mov.fence_wait == 1U && mov.sf == 5U,
+              "stmov fw=1 sf=5");
+   words += len; rem -= len;
+   test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode end fw=1");
+   test_check(ctrl.op == PCO_VOLCANIC_CTRL_END && ctrl.fence_wait == 2U, "end fw=2");
+   test_check(rem == len, "stream consumed 2");
+   ralloc_free(nir.shader);
+
+   /* 3. Legacy mode (wf_batch_limit == 0): STMOV still drains via CTRL.NOP
+    *    and emits with fence_wait == 0, sf == 4.
+    */
+   test_check(setenv("PVR_VOLCANIC_WF_MODE", "legacy", 1) == 0, "setenv legacy");
+   nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                        pco_ctx_nir_options(ctx),
+                                        "volcanic_cs_stmov_legacy");
+   shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   shader->data.common.temps = 16;
+   func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   blk = pco_block_create(func);
+   blk->cf_node.parent = &func->cf_node;
+   list_addtail(&blk->cf_node.link, &func->body);
+   b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+   pco_logical(&b, r0, pco_ref_null(), r4, pco_ref_null(),
+               pco_ref_imm32(0xffU), .logiop = PCO_LOGIOP_AND);
+   pco_st_local(&b, r0, r5, pco_ref_imm8(32U));
+   pco_nop(&b, .end = true);
+
+   test_check(pco_encode_volcanic_shader(ctx, shader),
+              "compute stmov legacy encode OK");
+   test_check(shader->data.volcanic.ctrl_nops == 1U,
+              "legacy STMOV still drains via CTRL.NOP");
+   words = shader->binary.data;
+   rem = shader->binary.size / sizeof(uint32_t);
+   test_check(pco_volcanic_decode_bit(words, rem, &bit, &len), "decode leg bit");
+   words += len; rem -= len;
+   test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode leg nop");
+   test_check(ctrl.op == PCO_VOLCANIC_CTRL_NOP, "leg nop");
+   words += len; rem -= len;
+   test_check(pco_volcanic_decode_mov(words, rem, &mov, &len), "decode leg stmov");
+   test_check(mov.mov_mode == PCO_VOLCANIC_MOV_STMOV && mov.cs_mem_en &&
+              mov.fence_set == 1U && mov.fence_wait == 0U && mov.sf == 4U,
+              "leg stmov fw=0 sf=4");
+   words += len; rem -= len;
+   test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode leg end");
+   test_check(ctrl.op == PCO_VOLCANIC_CTRL_END, "leg end");
+   test_check(rem == len, "stream consumed 3");
+   ralloc_free(nir.shader);
+
+   if (saved_wf_copy) {
+      test_check(setenv("PVR_VOLCANIC_WF_MODE", saved_wf_copy, 1) == 0, "restore wf mode");
+      free(saved_wf_copy);
+   } else {
+      test_check(unsetenv("PVR_VOLCANIC_WF_MODE") == 0, "restore unset wf mode");
+   }
+   printf("PASS: volcanic_compute_stmov_wf_pingpong (BIT/FOP/COND->STMOV fw=1/2, 0 NOP; LDMOV/legacy drained)\n");
 }
