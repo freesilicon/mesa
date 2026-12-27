@@ -11901,11 +11901,45 @@ pvr_volcanic_write_dynamic_desc(uint32_t *sh,
 
 #define PVR_VOLCANIC_PC_ONLY_MAX_DYN_PATCHES 32U
 
-struct pvr_volcanic_sh_patch_span {
-   size_t start_bytes;
-   size_t len_bytes;
-   const uint8_t *src;
-};
+/* Pre-sort dynamic descriptor patches by ascending dst_dw and validate that
+ * active patches stay within [0, total_sh_dw), fit within
+ * PVR_VOLCANIC_PC_ONLY_MAX_DYN_PATCHES, and do not overlap each other.
+ */
+static bool
+pvr_volcanic_sort_and_validate_dyn_patches(
+   struct pvr_volcanic_dyn_sh_patch *patches,
+   uint32_t count,
+   uint32_t total_sh_dw)
+{
+   for (uint32_t i = 1U; i < count; i++) {
+      const struct pvr_volcanic_dyn_sh_patch key = patches[i];
+      uint32_t j = i;
+      while (j > 0U && patches[j - 1U].dst_dw > key.dst_dw) {
+         patches[j] = patches[j - 1U];
+         j--;
+      }
+      patches[j] = key;
+   }
+
+   uint32_t active_dyn = 0U;
+   bool have_prev_active = false;
+   uint32_t prev_end_dw = 0U;
+   for (uint32_t i = 0U; i < count; i++) {
+      const struct pvr_volcanic_dyn_sh_patch *dp = &patches[i];
+      if (!dp->active)
+         continue;
+      if (active_dyn >= PVR_VOLCANIC_PC_ONLY_MAX_DYN_PATCHES ||
+          dp->dst_dw >= total_sh_dw ||
+          total_sh_dw - dp->dst_dw < 4U)
+         return false;
+      if (have_prev_active && dp->dst_dw < prev_end_dw)
+         return false;
+      prev_end_dw = dp->dst_dw + 4U;
+      have_prev_active = true;
+      active_dyn++;
+   }
+   return true;
+}
 
 static bool
 pvr_volcanic_sh_cache_lookup_pc_only(
@@ -11939,25 +11973,20 @@ pvr_volcanic_sh_cache_lookup_pc_only(
       NULL);
 
    uint32_t dyn_words[PVR_VOLCANIC_PC_ONLY_MAX_DYN_PATCHES][4];
-   struct pvr_volcanic_sh_patch_span spans[1U + PVR_VOLCANIC_PC_ONLY_MAX_DYN_PATCHES];
    uint32_t active_dyn = 0U;
-   uint32_t span_count = 0U;
 
    if (tmpl->dyn_patch_count > 0U) {
-      if (pc_bytes > 0U) {
-         spans[span_count++] = (struct pvr_volcanic_sh_patch_span){
-            .start_bytes = pc_off_bytes,
-            .len_bytes = pc_bytes,
-            .src = cmd_buffer->draw.push_constants,
-         };
-      }
+      if (!tmpl->dyn_patches_sorted_valid)
+         return false;
       for (uint32_t p = 0U; p < tmpl->dyn_patch_count; p++) {
          const struct pvr_volcanic_dyn_sh_patch *dp = &tmpl->dyn_patches[p];
          if (!dp->active)
             continue;
-         if (active_dyn >= PVR_VOLCANIC_PC_ONLY_MAX_DYN_PATCHES ||
-             dp->dst_dw >= total_sh_dw ||
-             total_sh_dw - dp->dst_dw < 4U)
+         if (active_dyn >= PVR_VOLCANIC_PC_ONLY_MAX_DYN_PATCHES)
+            return false;
+         const size_t dp_off = (size_t)dp->dst_dw * sizeof(uint32_t);
+         const size_t dp_end = dp_off + 4U * sizeof(uint32_t);
+         if (pc_bytes > 0U && dp_off < pc_end_bytes && pc_off_bytes < dp_end)
             return false;
          uint32_t *w = dyn_words[active_dyn++];
          pvr_volcanic_write_dynamic_desc(
@@ -11966,27 +11995,6 @@ pvr_volcanic_sh_cache_lookup_pc_only(
          for (uint32_t i = 0U; i < 4U; i++) {
             sh_hash = (sh_hash ^ (uint64_t)w[i]) *
                       UINT64_C(0xbf58476d1ce4e5b9);
-         }
-         spans[span_count++] = (struct pvr_volcanic_sh_patch_span){
-            .start_bytes = (size_t)dp->dst_dw * sizeof(uint32_t),
-            .len_bytes = 4U * sizeof(uint32_t),
-            .src = (const uint8_t *)w,
-         };
-      }
-      if (active_dyn > 0U) {
-         for (uint32_t i = 1U; i < span_count; i++) {
-            const struct pvr_volcanic_sh_patch_span key = spans[i];
-            uint32_t j = i;
-            while (j > 0U && spans[j - 1U].start_bytes > key.start_bytes) {
-               spans[j] = spans[j - 1U];
-               j--;
-            }
-            spans[j] = key;
-         }
-         for (uint32_t i = 0U; i + 1U < span_count; i++) {
-            if (spans[i].start_bytes + spans[i].len_bytes >
-                spans[i + 1U].start_bytes)
-               return false;
          }
       }
    }
@@ -12018,22 +12026,47 @@ pvr_volcanic_sh_cache_lookup_pc_only(
                     bytes - pc_end_bytes) == 0);
       } else {
          size_t pos = 0U;
-         for (uint32_t i = 0U; i < span_count; i++) {
-            const size_t s_off = spans[i].start_bytes;
-            const size_t s_len = spans[i].len_bytes;
-            if (s_off > pos &&
-                memcmp((const uint8_t *)sc->words + pos,
-                       (const uint8_t *)tmpl->words + pos,
-                       s_off - pos) != 0) {
+         bool pc_pending = pc_bytes > 0U;
+         uint32_t d = 0U;
+         for (uint32_t p = 0U; p < tmpl->dyn_patch_count; p++) {
+            const struct pvr_volcanic_dyn_sh_patch *dp = &tmpl->dyn_patches[p];
+            if (!dp->active)
+               continue;
+            const size_t s_off = (size_t)dp->dst_dw * sizeof(uint32_t);
+            if (pc_pending && pc_off_bytes < s_off) {
+               if ((pc_off_bytes > pos &&
+                    memcmp((const uint8_t *)sc->words + pos,
+                           (const uint8_t *)tmpl->words + pos,
+                           pc_off_bytes - pos) != 0) ||
+                   memcmp((const uint8_t *)sc->words + pc_off_bytes,
+                          cmd_buffer->draw.push_constants, pc_bytes) != 0) {
+                  match = false;
+                  break;
+               }
+               pos = pc_end_bytes;
+               pc_pending = false;
+            }
+            if ((s_off > pos &&
+                 memcmp((const uint8_t *)sc->words + pos,
+                        (const uint8_t *)tmpl->words + pos,
+                        s_off - pos) != 0) ||
+                memcmp((const uint8_t *)sc->words + s_off,
+                       dyn_words[d++], 4U * sizeof(uint32_t)) != 0) {
                match = false;
                break;
             }
-            if (memcmp((const uint8_t *)sc->words + s_off,
-                       spans[i].src, s_len) != 0) {
+            pos = s_off + 4U * sizeof(uint32_t);
+         }
+         if (match && pc_pending) {
+            if ((pc_off_bytes > pos &&
+                 memcmp((const uint8_t *)sc->words + pos,
+                        (const uint8_t *)tmpl->words + pos,
+                        pc_off_bytes - pos) != 0) ||
+                memcmp((const uint8_t *)sc->words + pc_off_bytes,
+                       cmd_buffer->draw.push_constants, pc_bytes) != 0)
                match = false;
-               break;
-            }
-            pos = s_off + s_len;
+            else
+               pos = pc_end_bytes;
          }
          if (match && pos < bytes &&
              memcmp((const uint8_t *)sc->words + pos,
@@ -12483,6 +12516,7 @@ pvr_volcanic_build_stage_sh_pds_slow(
                        : NULL;
             if (!new_patches) {
                tmpl->dyn_patch_count = 0U;
+               tmpl->dyn_patches_sorted_valid = false;
                tmpl->valid_gen = 0U;
                cmd_buffer->status = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
                return false;
@@ -12493,6 +12527,16 @@ pvr_volcanic_build_stage_sh_pds_slow(
          }
          memcpy(tmpl->dyn_patches, dyn_patches,
                 (size_t)dyn_patch_count * sizeof(dyn_patches[0]));
+         tmpl->dyn_patches_sorted_valid =
+            pvr_volcanic_sort_and_validate_dyn_patches(tmpl->dyn_patches,
+                                                       dyn_patch_count,
+                                                       total_sh_dw);
+         if (!tmpl->dyn_patches_sorted_valid) {
+            memcpy(tmpl->dyn_patches, dyn_patches,
+                   (size_t)dyn_patch_count * sizeof(dyn_patches[0]));
+         }
+      } else {
+         tmpl->dyn_patches_sorted_valid = true;
       }
       memcpy(tmpl->words, sh_buf, total_sh_dw * sizeof(uint32_t));
    }
