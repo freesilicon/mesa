@@ -7976,7 +7976,7 @@ static void test_volcanic_wait_scoreboard_edges(pco_ctx *ctx)
 
    pco_tstz(&b, pco_ref_null(), pco_p0, r[28], .tst_type_main = PCO_TST_TYPE_MAIN_U32);
    pco_fadd(&b, r[13], r[30], r[31], .exec_cnd = PCO_EXEC_CND_E1_Z1);
-   pco_tstz(&b, pco_ref_null(), pco_p0, r[28], .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   pco_tstz(&b, pco_ref_null(), pco_p0, r[27], .tst_type_main = PCO_TST_TYPE_MAIN_U32);
    pco_nop(&b);
    pco_fadd(&b, r[14], r[30], r[31]);
    pco_cndst(&b, pco_ref_null(), pco_ref_null(), pco_p0, one,
@@ -21060,6 +21060,7 @@ static void test_volcanic_smp_narrow_components(pco_ctx *ctx);
 static void test_volcanic_desched_d0_prepare(pco_ctx *ctx);
 static void test_volcanic_mov_d0_d1_rename(pco_ctx *ctx);
 static void test_volcanic_loop_break_pred(pco_ctx *ctx);
+static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
@@ -21250,6 +21251,7 @@ int main(void)
    test_volcanic_desched_d0_prepare(volcanic_ctx);
    test_volcanic_mov_d0_d1_rename(volcanic_ctx);
    test_volcanic_loop_break_pred(volcanic_ctx);
+   test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);
@@ -31572,4 +31574,173 @@ test_volcanic_loop_break_pred(pco_ctx *volcanic_ctx)
 
    ralloc_free(mem_ctx);
    printf("PASS: volcanic_loop_break_pred (no-continue, with-continue, nested outer/inner continue isolation)\n");
+}
+
+static void
+count_volcanic_p0_cmp_and_sel(pco_shader *shader,
+                              unsigned *int_cmps_out,
+                              unsigned *fmovc_preds_out)
+{
+   const uint32_t *words = pco_shader_binary_data(shader);
+   const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+   unsigned int_cmps = 0U, fmovc_preds = 0U;
+   for (unsigned pos = 0U, len; pos < count; pos += len) {
+      len = pco_volcanic_packet_len(words + pos, count - pos);
+      assert(len && len <= count - pos);
+      enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[pos]);
+      if (fam == PCO_VOLCANIC_FAM_INT) {
+         struct pco_volcanic_int iv;
+         if (pco_volcanic_decode_int(words + pos, len, &iv, NULL) &&
+             iv.pred_out_en && iv.res_fmt == PCO_VOLCANIC_INT_ALU_MOV_TEST)
+            int_cmps++;
+      } else if (fam == PCO_VOLCANIC_FAM_FOP) {
+         struct pco_volcanic_fop fv;
+         if (pco_volcanic_decode_fop(words + pos, len, &fv, NULL) &&
+             fv.op == PCO_VOLCANIC_FOP_FMOVC_PRED)
+            fmovc_preds++;
+      }
+   }
+   *int_cmps_out = int_cmps;
+   *fmovc_preds_out = fmovc_preds;
+}
+
+static void
+test_volcanic_bcsel_p0_cache(pco_ctx *volcanic_ctx)
+{
+   pco_ref s0 = pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP);
+   pco_ref s1 = pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP);
+   pco_ref s2 = pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP);
+   pco_ref d[4] = {
+      pco_ref_hwreg(3U, PCO_REG_CLASS_TEMP),
+      pco_ref_hwreg(4U, PCO_REG_CLASS_TEMP),
+      pco_ref_hwreg(5U, PCO_REG_CLASS_TEMP),
+      pco_ref_hwreg(6U, PCO_REG_CLASS_TEMP),
+   };
+
+   /* 1) 4-channel BCSEL sharing s0 -> 1 INT compare + 4 FMOVC_PRED selects. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(volcanic_ctx, "bcsel_p0_4ch");
+      pco_shader *s = b.func->parent_shader;
+      s->stage = s->nir->info.stage = MESA_SHADER_COMPUTE;
+      memset(&s->data.cs, 0, sizeof(s->data.cs));
+      s->data.common.temps = 16U;
+      for (unsigned i = 0U; i < 4U; i++)
+         pco_bcsel(&b, d[i], s0, s1, s2);
+      pco_end(s);
+      pco_encode_ir(volcanic_ctx, s);
+      test_check(pco_shader_encode_status(s) == PCO_ENCODE_STATUS_OK,
+                 "bcsel_p0_cache 4ch encode OK");
+      unsigned int_cmps = 0U, sels = 0U;
+      count_volcanic_p0_cmp_and_sel(s, &int_cmps, &sels);
+      test_check(int_cmps == 1U && sels == 4U,
+                 "bcsel_p0_cache 4ch emits 1 INT compare + 4 FMOVC_PRED");
+      ralloc_free(s->nir);
+   }
+
+   /* 2) Self-clobber (dst == s0 on channel 0) -> 2 INT compares. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(volcanic_ctx, "bcsel_p0_clobber");
+      pco_shader *s = b.func->parent_shader;
+      s->stage = s->nir->info.stage = MESA_SHADER_COMPUTE;
+      memset(&s->data.cs, 0, sizeof(s->data.cs));
+      s->data.common.temps = 16U;
+      pco_bcsel(&b, s0, s0, s1, s2);
+      pco_bcsel(&b, d[0], s0, s1, s2);
+      pco_end(s);
+      pco_encode_ir(volcanic_ctx, s);
+      test_check(pco_shader_encode_status(s) == PCO_ENCODE_STATUS_OK,
+                 "bcsel_p0_cache self-clobber encode OK");
+      unsigned int_cmps = 0U, sels = 0U;
+      count_volcanic_p0_cmp_and_sel(s, &int_cmps, &sels);
+      test_check(int_cmps == 2U && sels == 2U,
+                 "bcsel_p0_cache self-clobber forces re-compare");
+      ralloc_free(s->nir);
+   }
+
+   /* 3) Intervening p0-writer (BCMP, SCMP, TAP) -> forces re-compare. */
+   for (unsigned mode = 0U; mode < 3U; mode++) {
+      pco_builder b = volcanic_schedule_test_builder(volcanic_ctx, "bcsel_p0_writer");
+      pco_shader *s = b.func->parent_shader;
+      s->stage = s->nir->info.stage = MESA_SHADER_COMPUTE;
+      memset(&s->data.cs, 0, sizeof(s->data.cs));
+      s->data.common.temps = 16U;
+      pco_bcsel(&b, d[0], s0, s1, s2);
+      if (mode == 0U) {
+         pco_bcmp(&b, pco_p0, s1, s2,
+                  .tst_type_main = PCO_TST_TYPE_MAIN_U32,
+                  .tst_op_main = PCO_TST_OP_MAIN_EQUAL);
+      } else if (mode == 1U) {
+         pco_scmp(&b, d[2], s1, s2,
+                  .tst_op_main = PCO_TST_OP_MAIN_EQUAL);
+      } else {
+         pco_ref sh0 = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4U);
+         pco_ref tup = pco_ref_hwreg_vec(8U, PCO_REG_CLASS_TEMP, 4U);
+         pco_smp_wrt(&b, pco_ref_drc(PCO_DRC_0), sh0, tup,
+                     pco_ref_null(), pco_ref_null(), pco_ref_imm32(136U),
+                     .dim = PCO_DIM_2D, .fcnorm = true,
+                     .mcu_cache_mode_st = PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK);
+      }
+      pco_bcsel(&b, d[1], s0, s1, s2);
+      pco_end(s);
+      pco_encode_ir(volcanic_ctx, s);
+      test_check(pco_shader_encode_status(s) == PCO_ENCODE_STATUS_OK,
+                 "bcsel_p0_cache p0-writer encode OK");
+      unsigned int_cmps = 0U, sels = 0U;
+      count_volcanic_p0_cmp_and_sel(s, &int_cmps, &sels);
+      /* Mode 0 (BCMP) and mode 2 (TAP's sc0==sc0 seed) emit 1 extra
+       * pred_out_en INT compare between the two BCSELs; mode 1 (SCMP) uses
+       * FOP.FCOMP so only the two BCSEL INT compares appear.
+       */
+      const unsigned expect_int_cmps = (mode == 1U) ? 2U : 3U;
+      test_check(int_cmps == expect_int_cmps,
+                 "bcsel_p0_cache intervening p0-writer forces re-compare");
+      ralloc_free(s->nir);
+   }
+
+   /* 4) cc mismatch (EXEC_MASK vs ALWAYS) -> 2 INT compares. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(volcanic_ctx, "bcsel_p0_cc");
+      pco_shader *s = b.func->parent_shader;
+      s->stage = s->nir->info.stage = MESA_SHADER_COMPUTE;
+      memset(&s->data.cs, 0, sizeof(s->data.cs));
+      s->data.common.temps = 16U;
+      pco_bcsel(&b, d[0], s0, s1, s2, .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_bcsel(&b, d[1], s0, s1, s2, .exec_cnd = PCO_EXEC_CND_EX_ZX);
+      pco_end(s);
+      pco_encode_ir(volcanic_ctx, s);
+      test_check(pco_shader_encode_status(s) == PCO_ENCODE_STATUS_OK,
+                 "bcsel_p0_cache cc-mismatch encode OK");
+      unsigned int_cmps = 0U, sels = 0U;
+      count_volcanic_p0_cmp_and_sel(s, &int_cmps, &sels);
+      test_check(int_cmps == 2U,
+                 "bcsel_p0_cache cc mismatch forces re-compare");
+      ralloc_free(s->nir);
+   }
+
+   /* 5) Block boundary -> 2 INT compares. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(volcanic_ctx, "bcsel_p0_blk");
+      pco_shader *s = b.func->parent_shader;
+      s->stage = s->nir->info.stage = MESA_SHADER_COMPUTE;
+      memset(&s->data.cs, 0, sizeof(s->data.cs));
+      s->data.common.temps = 16U;
+      pco_bcsel(&b, d[0], s0, s1, s2);
+      pco_block *b2 = pco_block_create(b.func);
+      b2->cf_node.parent = &b.func->cf_node;
+      b2->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&b2->cf_node.link, &b.func->body);
+      b.cursor = pco_cursor_after_block(b2);
+      pco_bcsel(&b, d[1], s0, s1, s2);
+      pco_end(s);
+      pco_encode_ir(volcanic_ctx, s);
+      test_check(pco_shader_encode_status(s) == PCO_ENCODE_STATUS_OK,
+                 "bcsel_p0_cache block-boundary encode OK");
+      unsigned int_cmps = 0U, sels = 0U;
+      count_volcanic_p0_cmp_and_sel(s, &int_cmps, &sels);
+      test_check(int_cmps == 2U && sels == 2U,
+                 "bcsel_p0_cache block boundary forces re-compare");
+      ralloc_free(s->nir);
+   }
+
+   printf("PASS: volcanic_bcsel_p0_cache (4ch, self-clobber, BCMP/SCMP/TAP, cc mismatch, block boundary)\n");
 }

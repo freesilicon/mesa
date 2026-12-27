@@ -2883,6 +2883,11 @@ struct vemit_ctx {
       uint16_t sh_idx;
       enum pco_volcanic_cc cc;
    } int_sh[2]; /* per-block cached SH -> i0/i1 staging */
+   bool p0_valid; /* per-block cached predicate from s0 <tst_op> SC[0] */
+   enum pco_volcanic_cc p0_cc;
+   enum pco_tst_type_main p0_tst_type;
+   enum pco_tst_op_main p0_tst_op;
+   struct pco_volcanic_reg p0_src;
    uint8_t next_scratch_temp;  /* Cycle through four 32-bit scratch TEMPs. */
    unsigned ra_temps;
    unsigned live_temps;
@@ -2957,6 +2962,7 @@ static inline void vemit_invalidate_block_caches(struct vemit_ctx *vc)
    memset(vc->temp_sh_sum, 0, sizeof(vc->temp_sh_sum));
    memset(vc->temp_u5, 0, sizeof(vc->temp_u5));
    vc->elided_shift_sh_instr = NULL;
+   vc->p0_valid = false;
 }
 
 static inline uint8_t vemit_slot_ctrl_fence_mask(const struct vemit_ctx *vc)
@@ -3346,6 +3352,10 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
                vc->temp_u5[idx] = false;
          }
       }
+      if (vc->p0_valid &&
+          ((dst->reg.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST && dst->count) ||
+           vreg_overlap(dst->reg, dst->count, vc->p0_src, 1)))
+         vc->p0_valid = false;
    }
 
    if (!vc->wf_batch_limit) {
@@ -3496,8 +3506,12 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
          vc->slot_const[c.dst].valid = (c.bcc == 1);
          vc->slot_const[c.dst].val = c.imm;
       }
-   } else if (c.op != PCO_VOLCANIC_CTRL_NOP && c.op != PCO_VOLCANIC_CTRL_OLCHK &&
-              c.op != PCO_VOLCANIC_CTRL_WOP) {
+      if (vc->p0_valid &&
+          vreg_overlap(pco_vreg(PCO_VOLCANIC_BANK_SLOT, c.dst), 1, vc->p0_src, 1))
+         vc->p0_valid = false;
+   } else if (c.op == PCO_VOLCANIC_CTRL_WOP) {
+      vc->p0_valid = false;
+   } else if (c.op != PCO_VOLCANIC_CTRL_NOP && c.op != PCO_VOLCANIC_CTRL_OLCHK) {
       memset(vc->slot_const, 0, sizeof(vc->slot_const));
       vemit_invalidate_block_caches(vc);
    }
@@ -4593,6 +4607,7 @@ static bool vemit_try_rename_w0_to_w1(struct vemit_ctx *vc)
 
 static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
 {
+   vc->p0_valid = false;
    const bool batch = vemit_can_batch_load(vc, &d);
    const bool atomic_d0 = d.op == PCO_VOLCANIC_DMA_ATOM32 && d.sf == 1U;
    const bool is_wf = (d.sf == 4U || d.sf == 5U);
@@ -4843,6 +4858,7 @@ static bool vemit_cps(struct vemit_ctx *vc,
 static bool vemit_tap(struct vemit_ctx *vc, struct pco_volcanic_tap t,
                       unsigned coord_chans)
 {
+   vc->p0_valid = false;
    const unsigned img_count =
       (t.img_base.bank == PCO_VOLCANIC_BANK_SH) ? 4U : 1U;
    const struct vwf_access access = {
@@ -4894,6 +4910,7 @@ static bool vemit_tap(struct vemit_ctx *vc, struct pco_volcanic_tap t,
 static bool vemit_smp(struct vemit_ctx *vc, struct pco_volcanic_smp s,
                       unsigned coord_chans, unsigned dst_chans)
 {
+   vc->p0_valid = false;
    /* Indirect heap base registers (TEMP/SLOT/VI) hold a single 32-bit base index;
     * direct SH descriptors span 4 contiguous registers.
     */
@@ -7086,6 +7103,27 @@ static bool vemit_compare_to_p0(struct vemit_ctx *vc,
                                 bool s1_neg,
                                 bool s1_abs)
 {
+   const bool cacheable =
+      (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK) &&
+      !s0_neg && !s0_abs && !s1_neg && !s1_abs &&
+      s1.bank == PCO_VOLCANIC_BANK_SC && s1.index == 0U &&
+      (s0.bank == PCO_VOLCANIC_BANK_TEMP ||
+       s0.bank == PCO_VOLCANIC_BANK_SH ||
+       s0.bank == PCO_VOLCANIC_BANK_SLOT ||
+       s0.bank == PCO_VOLCANIC_BANK_INTERNAL ||
+       s0.bank == PCO_VOLCANIC_BANK_VI ||
+       s0.bank == PCO_VOLCANIC_BANK_CS ||
+       s0.bank == PCO_VOLCANIC_BANK_CF);
+   if (cacheable && vc->p0_valid &&
+       vc->p0_cc == cc &&
+       vc->p0_tst_type == tst_type &&
+       vc->p0_tst_op == tst_op &&
+       vc->p0_src.bank == s0.bank &&
+       vc->p0_src.index == s0.index)
+      return true;
+
+   const struct pco_volcanic_reg orig_s0 = s0;
+
    if (tst_type == PCO_TST_TYPE_MAIN_F32) {
       uint8_t ftst;
       if (!vmap_fop_cmp_tst(tst_op, &ftst))
@@ -7113,7 +7151,16 @@ static bool vemit_compare_to_p0(struct vemit_ctx *vc,
          .src2_neg = s1_neg,
          .src2_abs = s1_abs,
       };
-      return vemit_fop(vc, f);
+      if (!vemit_fop(vc, f))
+         return false;
+      if (cacheable) {
+         vc->p0_valid = true;
+         vc->p0_cc = cc;
+         vc->p0_tst_type = tst_type;
+         vc->p0_tst_op = tst_op;
+         vc->p0_src = orig_s0;
+      }
+      return true;
    }
 
    enum pco_volcanic_int_fmt ifmt;
@@ -7168,7 +7215,16 @@ static bool vemit_compare_to_p0(struct vemit_ctx *vc,
       .src1_neg = s1_neg,
       .src1_abs = s1_abs,
    };
-   return vemit_int(vc, cmp);
+   if (!vemit_int(vc, cmp))
+      return false;
+   if (cacheable) {
+      vc->p0_valid = true;
+      vc->p0_cc = cc;
+      vc->p0_tst_type = tst_type;
+      vc->p0_tst_op = tst_op;
+      vc->p0_src = orig_s0;
+   }
+   return true;
 }
 
 /* Emit p0 ? true_val : false_val into dst. */
@@ -7549,6 +7605,8 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       return false;
 
    if (load) {
+      if (vc->p0_valid && vreg_overlap(reg, count, vc->p0_src, 1))
+         vc->p0_valid = false;
       if (vreg_overlap(reg, count, vc->smp_slot, 1)) {
          vemit_invalidate_smp_slot(vc);
       } else if (vreg_overlap(reg, count, vc->smp_slot_src, 1)) {
