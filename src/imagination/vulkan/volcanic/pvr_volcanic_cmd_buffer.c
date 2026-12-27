@@ -4924,10 +4924,16 @@ static bool pvr_volcanic_upload_static_desc(
    uint32_t total_sh_dw,
    uint32_t dst_dw,
    uint32_t *sh_buf,
-   bool check_words_fit)
+   bool check_words_fit,
+   bool compact_sampler_sh)
 {
    if (!set || !set->mapping || binding->offset == ~0U)
       return true;
+
+   STATIC_ASSERT(PCO_SAMPLER_META_COMPARE_OP == 0);
+   const uint32_t smp_meta_dw =
+      compact_sampler_sh ? PCO_VOLCANIC_SAMPLER_SH_META_COUNT
+                         : PCO_SAMPLER_META_COUNT;
 
    const size_t src_off = binding->offset + (size_t)elem * binding->stride;
    if (src_off + binding->stride > set_bytes)
@@ -4972,7 +4978,7 @@ static bool pvr_volcanic_upload_static_desc(
       memcpy(&desc, src, sizeof(desc));
       STATIC_ASSERT(offsetof(struct pvr_combined_image_sampler_descriptor,
                              sampler.meta) == 48U);
-      const bool gather = words_fit && dst_dw + 16U < total_sh_dw;
+      const bool gather = words_fit && dst_dw + 12U + smp_meta_dw < total_sh_dw;
       struct pvr_volcanic_combined_cache_entry *entry = NULL;
       uint32_t img_idx, gather_idx = 0U;
       if (gather && cmd_buffer->caches &&
@@ -5002,11 +5008,11 @@ static bool pvr_volcanic_upload_static_desc(
          memcpy(sh_buf + dst_dw + 1U, &desc.image, 24U);
          sh_buf[dst_dw + 8U] = img_idx + 2U;
          memcpy(sh_buf + dst_dw + 9U, desc.sampler.words, 8U);
-         if (dst_dw + 12U + PCO_SAMPLER_META_COUNT <= total_sh_dw)
+         if (dst_dw + 12U + smp_meta_dw <= total_sh_dw)
             memcpy(sh_buf + dst_dw + 12U, desc.sampler.meta,
-                   sizeof(desc.sampler.meta));
+                   smp_meta_dw * sizeof(uint32_t));
          if (gather)
-            sh_buf[dst_dw + 16U] = gather_idx;
+            sh_buf[dst_dw + 12U + smp_meta_dw] = gather_idx;
       }
       break;
    }
@@ -5055,13 +5061,14 @@ static bool pvr_volcanic_upload_static_desc(
       if (words_fit && dst_dw + 4U <= total_sh_dw) {
          sh_buf[dst_dw + 0U] = smp_idx;
          memcpy(sh_buf + dst_dw + 1U, src, 8U);
-         if (dst_dw + 4U + PCO_SAMPLER_META_COUNT <= total_sh_dw) {
+         if (dst_dw + 4U + smp_meta_dw <= total_sh_dw) {
             memcpy(sh_buf + dst_dw + 4U,
                    src + ROGUE_NUM_TEXSTATE_SAMPLER_WORDS * sizeof(uint64_t),
-                   PCO_SAMPLER_META_COUNT * sizeof(uint32_t));
+                   smp_meta_dw * sizeof(uint32_t));
          }
-         if (dst_dw + 8U < total_sh_dw)
-            sh_buf[dst_dw + 8U] = smp_idx + PCO_VOLCANIC_SAMPLER_BANK_COUNT;
+         if (dst_dw + 4U + smp_meta_dw < total_sh_dw)
+            sh_buf[dst_dw + 4U + smp_meta_dw] =
+               smp_idx + PCO_VOLCANIC_SAMPLER_BANK_COUNT;
       }
       break;
    }
@@ -5409,6 +5416,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                                                         e * binding->stride) /
                                                           sizeof(uint32_t),
                                                     sh_img,
+                                                    false,
                                                     false))
                   return cmd_buffer->status;
             }
@@ -11963,7 +11971,7 @@ pvr_volcanic_write_shared_desc(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       uint32_t words[PVR_MAX_DESCRIPTOR_SIZE / sizeof(uint32_t)] = { 0 };
       assert(desc->dwords <= ARRAY_SIZE(words));
       if (!pvr_volcanic_upload_static_desc(cmd_buffer, set, bind, elem, layout->size,
-                                           ARRAY_SIZE(words), 0U, words, true))
+                                           ARRAY_SIZE(words), 0U, words, true, true))
          return false;
       memcpy(dst, words, desc->dwords * sizeof(uint32_t));
    }

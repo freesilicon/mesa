@@ -1500,6 +1500,18 @@ static bool volcanic_tight_ubo_budget(const pco_ctx *ctx, const nir_shader *nir)
           nir_static_workgroup_size(nir) > 4U * pco_ctx_subgroup_size(ctx);
 }
 
+bool pco_volcanic_can_try_cross_block_load_merge(const pco_ctx *ctx,
+                                                 nir_shader *nir,
+                                                 const pco_data *data)
+{
+   return ctx && ctx->dev_info &&
+          ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+          nir && nir->info.stage == MESA_SHADER_COMPUTE &&
+          !nir->info.internal && data && data->common.robust_buffer_access &&
+          !volcanic_tight_ubo_budget(ctx, nir) &&
+          pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data);
+}
+
 void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
 {
    const bool avoid_unroll =
@@ -2333,6 +2345,7 @@ struct volcanic_dword_load {
    nir_intrinsic_instr *intr;
    struct volcanic_offset block; /* Offset of the 16-byte block. */
    unsigned dword;
+   bool local_use;
 };
 
 static bool volcanic_same_block(const struct volcanic_dword_load *a,
@@ -2357,7 +2370,7 @@ static bool volcanic_used_in_block(nir_def *def, const nir_block *block)
 }
 
 static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *common,
-                                       bool local_only)
+                                       bool local_only, bool *has_cross_block)
 {
    bool progress = false;
    struct hash_table *lsb = _mesa_pointer_hash_table_create(NULL);
@@ -2375,10 +2388,17 @@ static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *c
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (!volcanic_bounded_ubo(intr, common) && !volcanic_block_ssbo(intr, common))
                continue;
-            if (local_only && !volcanic_used_in_block(&intr->def, block))
+            const bool local_use =
+               (local_only || has_cross_block)
+                  ? volcanic_used_in_block(&intr->def, block)
+                  : true;
+            if (local_only && !local_use && !has_cross_block)
                continue;
 
-            struct volcanic_dword_load load = { .intr = intr };
+            struct volcanic_dword_load load = {
+               .intr = intr,
+               .local_use = local_use,
+            };
             nir_def *desc = nir_scalar_resolved(intr->src[0].ssa, 0).def;
             if (!volcanic_split_offset(nir_get_scalar(intr->src[1].ssa, 0), 0, desc,
                                        &load.block) ||
@@ -2394,11 +2414,23 @@ static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *c
             if (!first->intr)
                continue;
             const struct volcanic_dword_load *end = util_dynarray_end(&loads);
-            unsigned mask = 0;
+            unsigned all_mask = 0;
+            unsigned local_mask = 0;
             for (struct volcanic_dword_load *load = first; load < end; load++) {
-               if (load->intr && volcanic_same_block(first, load))
-                  mask |= BITFIELD_BIT(load->dword);
+               if (load->intr && volcanic_same_block(first, load)) {
+                  const unsigned bit = BITFIELD_BIT(load->dword);
+                  all_mask |= bit;
+                  if (load->local_use)
+                     local_mask |= bit;
+               }
             }
+            if (local_only && has_cross_block && all_mask != local_mask &&
+                !util_is_power_of_two_nonzero(all_mask))
+               *has_cross_block = true;
+
+            if (local_only && !first->local_use)
+               continue;
+            const unsigned mask = local_only ? local_mask : all_mask;
             if (util_is_power_of_two_nonzero(mask))
                continue;
 
@@ -2419,6 +2451,8 @@ static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *c
                .access = nir_intrinsic_access(ref.intr) & ~ACCESS_CAN_SPECULATE);
             for (struct volcanic_dword_load *load = first; load < end; load++) {
                if (!load->intr || !volcanic_same_block(&ref, load))
+                  continue;
+               if (local_only && !load->local_use)
                   continue;
                nir_def_replace(&load->intr->def, nir_channel(&b, vec, load->dword - start));
                load->intr = NULL;
@@ -3839,7 +3873,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_ubo, static_gfx_ubo, NULL);
          NIR_PASS(_, nir, nir_opt_cse);
-         NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common, false);
+         NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common, false, NULL);
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                   lower_volcanic_bounded_ubo_load,
                   nir_metadata_control_flow, &data->common);
@@ -3866,8 +3900,14 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                      nir_var_mem_ubo | nir_var_mem_ssbo,
                      robustness_filter, &data->common);
             if (!volcanic_tight_ubo_budget(ctx, nir) &&
-                pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data))
-               NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common, true);
+                pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data)) {
+               const bool local_only = !data->volcanic.merge_cross_block_loads;
+               bool has_cross_block = false;
+               NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common,
+                        local_only, local_only ? &has_cross_block : NULL);
+               if (has_cross_block)
+                  data->volcanic.has_cross_block_loads = true;
+            }
             NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                      lower_volcanic_bounded_ubo_load,
                      nir_metadata_control_flow, &data->common);

@@ -1953,6 +1953,150 @@ static void test_volcanic_address_iv_schedule(void)
    assert(!pco_volcanic_address_ivs_preserve_schedule(&trial, 12, &prior, 11));
 }
 
+static void test_volcanic_cross_block_load_merge_gate(pco_ctx *ctx)
+{
+   /* Occupancy bucket boundaries (480 / ALIGN_POT(temps, 8)). */
+   test_check(pco_volcanic_compute_occ_bucket(32U) == 15U &&
+                 pco_volcanic_compute_occ_bucket(48U) == 10U &&
+                 pco_volcanic_compute_occ_bucket(63U) == 7U &&
+                 pco_volcanic_compute_occ_bucket(64U) == 7U &&
+                 pco_volcanic_compute_occ_bucket(66U) == 6U &&
+                 pco_volcanic_compute_occ_bucket(72U) == 6U &&
+                 pco_volcanic_compute_occ_bucket(73U) == 6U &&
+                 pco_volcanic_compute_occ_bucket(80U) == 6U &&
+                 pco_volcanic_compute_occ_bucket(81U) == 5U &&
+                 pco_volcanic_compute_occ_bucket(96U) == 5U,
+              "volcanic compute occupancy buckets match 480 / ALIGN_POT(temps, 8)");
+
+   /* Same-bucket merge accepted (e.g. DXT 66T -> 73T and unchanged 43T -> 43T). */
+   pco_data base = { .common = { .temps = 66U, .vtxins = 4U } };
+   pco_data merged = { .common = { .temps = 73U, .vtxins = 4U } };
+   test_check(pco_volcanic_accept_cross_block_load_merge(&base, &merged),
+              "accept same-bucket cross-block merge (66T -> 73T)");
+
+   base.common.temps = 43U;
+   merged.common.temps = 43U;
+   test_check(pco_volcanic_accept_cross_block_load_merge(&base, &merged),
+              "accept equal-temp cross-block merge (43T -> 43T)");
+
+   /* Cliff-crossing merge rejected (e.g. CXTP 63T -> 72T crossing 64T). */
+   base.common.temps = 63U;
+   merged.common.temps = 72U;
+   test_check(!pco_volcanic_accept_cross_block_load_merge(&base, &merged),
+              "reject 64T cliff-crossing merge (63T -> 72T)");
+
+   /* Cross-bucket jump rejected (e.g. 51T -> 61T / 62T). */
+   base.common.temps = 51U;
+   merged.common.temps = 61U;
+   test_check(!pco_volcanic_accept_cross_block_load_merge(&base, &merged),
+              "reject bucket-crossing merge (51T -> 61T)");
+
+   /* vtxins-inclusive cliff rejected (66+4=70->72 vs 78+4=82->88). */
+   base.common.temps = 66U;
+   base.common.vtxins = 4U;
+   merged.common.temps = 78U;
+   merged.common.vtxins = 4U;
+   test_check(!pco_volcanic_accept_cross_block_load_merge(&base, &merged),
+              "reject vtxins-inclusive bucket drop (66T+4 -> 78T+4)");
+
+   /* Spill and scratch increases rejected even within the same bucket. */
+   merged.common.temps = 68U;
+   merged.common.spilled_temps = 1U;
+   test_check(!pco_volcanic_accept_cross_block_load_merge(&base, &merged),
+              "reject spill-increasing cross-block merge");
+   merged.common.spilled_temps = 0U;
+   merged.common.scratch = 16U;
+   test_check(!pco_volcanic_accept_cross_block_load_merge(&base, &merged),
+              "reject scratch-increasing cross-block merge");
+
+   /* End-to-end pco_lower_nir: baseline local_only=true skips cross-block
+    * UBO loads and flags has_cross_block_loads; merge_cross_block_loads=true
+    * merges them into load_ssbo_block_pco.
+    */
+   for (unsigned allow = 0; allow < 2; allow++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx),
+         "cross_block_load_merge_%u", allow);
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 16U;
+      b.shader->info.workgroup_size[1] = 16U;
+      b.shader->info.workgroup_size[2] = 1U;
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, 2, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+         .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 3, 32, idx, .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *x = nir_load_ubo(&b, 1, 32, desc, nir_imm_int(&b, 16),
+                                .align_mul = 4, .align_offset = 0,
+                                .range = 64);
+      nir_def *y = nir_load_ubo(&b, 1, 32, desc, nir_imm_int(&b, 20),
+                                .align_mul = 4, .align_offset = 0,
+                                .range = 64);
+      nir_def *pre_sum = nir_iadd(&b, y, nir_ishl_imm(&b, x, 1));
+      nir_variable *shv = nir_variable_create(
+         b.shader, nir_var_mem_shared, glsl_uint_type(), "tmp");
+      b.shader->info.shared_size = 4U;
+      nir_store_var(&b, shv, pre_sum, 1);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      pre_sum = nir_load_var(&b, shv);
+      nir_push_if(&b, nir_ine_imm(&b, lid, 0U));
+      nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, lid, 2), nir_imm_int(&b, 0));
+      nir_store_global_2x32(
+         &b, nir_iadd(&b, pre_sum, nir_ixor(&b, x, nir_imm_int(&b, 0x55))),
+         out, .write_mask = 1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      pco_binding_data binding = {
+         .range = { .count = 4, .stride = 4 },
+         .buffer_offset_is_zero = true,
+         .ubo_sh_eligible = true,
+      };
+      pco_data data = {
+         .common.robust_buffer_access = true,
+         .volcanic.merge_cross_block_loads = allow != 0,
+      };
+      data.common.desc_sets[0] = (pco_descriptor_set_data){
+         .binding_count = 1,
+         .bindings = &binding,
+         .used = true,
+         .range = { .count = 4 },
+      };
+      pco_preprocess_nir(ctx, b.shader, &data);
+      test_check(pco_volcanic_can_try_cross_block_load_merge(ctx, b.shader, &data),
+                 "can_try_cross_block_load_merge true for 256-thread barrier CS");
+
+      pco_lower_nir(ctx, b.shader, &data);
+      nir_validate_shader(b.shader, "after cross-block load merge gate test");
+
+      unsigned block_loads = 0U;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               if (nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_ssbo_block_pco)
+                  block_loads++;
+            }
+         }
+      }
+      if (!allow) {
+         test_check(data.volcanic.has_cross_block_loads,
+                    "baseline local_only sets has_cross_block_loads");
+         test_check(block_loads == 0U,
+                    "baseline local_only does not merge cross-block UBO loads");
+      } else {
+         test_check(block_loads == 1U,
+                    "merge_cross_block_loads merges cross-block UBO loads into load_ssbo_block_pco");
+      }
+      ralloc_free(b.shader);
+   }
+}
+
 static void test_volcanic_dot_tree(pco_ctx *ctx, unsigned width, bool exact)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -17203,10 +17347,119 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
             struct pco_volcanic_smp dec;
             if (pco_volcanic_decode_smp(words + w, len, &dec, NULL) &&
                 dec.sb_mode == sb_cases[i].expect_sb_mode) {
+               const unsigned expect_smp_sh =
+                  (sb_cases[i].op == nir_texop_tg4)
+                     ? (ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT +
+                        ROGUE_NUM_TEXSTATE_DWORDS +
+                        PCO_VOLCANIC_SAMPLER_SH_META_COUNT)
+                     : (ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT);
+               test_check(dec.smp_base.bank == PCO_VOLCANIC_BANK_SH &&
+                             dec.smp_base.index == expect_smp_sh,
+                          "ISA_SMP used compact draw shared sampler index");
                saw_sb = true;
             }
          }
          test_check(saw_sb, "ISA_SMP emitted expected sb_mode");
+         ralloc_free(b.shader);
+         ralloc_free(mem_ctx);
+      }
+
+      /* Separate sampler tg4 reads gather_idx from compact SH offset +5
+       * (after SAMPLER_WORD0 padding and COMPARE_OP only, skipping RSVD0..2).
+       */
+      {
+         void *mem_ctx = ralloc_context(NULL);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT,
+            pco_ctx_nir_options(volcanic_ctx),
+            "volcanic_sep_smp_tg4_compact");
+         b.shader->info.internal = false;
+
+         nir_variable *in_uv = nir_variable_create(b.shader, nir_var_shader_in,
+                                                   glsl_vec2_type(), "uv");
+         in_uv->data.location = VARYING_SLOT_VAR0;
+         nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                                   glsl_vec4_type(), "color");
+         out_c->data.location = FRAG_RESULT_DATA0;
+
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+         tex->op = nir_texop_tg4;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2U;
+         tex->component = 0U;
+         tex->texture_index = pco_pack_desc(0U, 0U);
+         tex->sampler_index = pco_pack_desc(0U, 1U);
+         tex->backend_flags = PCO_TEX_BACKEND_FLAG_BARE_SAMPLER;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                           nir_load_var(&b, in_uv));
+         nir_def_init(&tex->instr, &tex->def, 4U, 32U);
+         nir_builder_instr_insert(&b, &tex->instr);
+         nir_store_var(&b, out_c, &tex->def, 0xf);
+
+         pco_binding_data binds[2] = {
+            {
+               .range = { .start = 0U, .count = 8U, .stride = 8U },
+               .used = true,
+            },
+            {
+               .range = { .start = 8U, .count = 6U, .stride = 6U },
+               .is_separate_sampler = true,
+               .used = true,
+            },
+         };
+         pco_data data = { 0 };
+         data.fs.z_replicate = ~0u;
+         data.fs.rasterization_samples = 1U;
+         data.fs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 0U, .count = 6U };
+         data.common.coeffs = 6U;
+         data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+         data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+         const nir_lower_blend_channel replace = {
+            .func = PIPE_BLEND_ADD,
+            .src_factor = PIPE_BLENDFACTOR_ONE,
+            .dst_factor = PIPE_BLENDFACTOR_ZERO,
+         };
+         data.fs.blend_opts.scalar_blend_const = true;
+         data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+         data.fs.blend_opts.rt[0].rgb = replace;
+         data.fs.blend_opts.rt[0].alpha = replace;
+         data.fs.blend_opts.rt[0].colormask = 0xfU;
+         data.common.desc_sets[0].used = true;
+         data.common.desc_sets[0].binding_count = 2U;
+         data.common.desc_sets[0].bindings = binds;
+         data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 14U };
+         data.common.shareds = 14U;
+
+         pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+         pco_lower_nir(volcanic_ctx, b.shader, &data);
+         pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+         pvr_volcanic_alloc_shader_constants(&data, MESA_SHADER_FRAGMENT);
+
+         pco_shader *sh = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+         test_check(sh != NULL, "sep tg4 trans_nir");
+
+         const unsigned expect_sep_gather =
+            8U + ROGUE_NUM_TEXSTATE_DWORDS + PCO_VOLCANIC_SAMPLER_SH_META_COUNT;
+         bool saw_gather_sh = false;
+         pco_foreach_func_in_shader (func, sh) {
+            pco_foreach_instr_in_func (instr, func) {
+               if (instr->op == PCO_OP_IADD32) {
+                  for (unsigned s = 0U; s < instr->num_srcs; ++s) {
+                     if (pco_ref_is_hwreg(instr->src[s]) &&
+                         pco_ref_get_reg_class(instr->src[s]) == PCO_REG_CLASS_SHARED &&
+                         pco_ref_get_reg_index(instr->src[s]) == expect_sep_gather)
+                        saw_gather_sh = true;
+                  }
+               }
+            }
+         }
+         test_check(saw_gather_sh,
+                    "separate sampler tg4 reads compact gather_idx SH[13]");
+         pco_process_ir(volcanic_ctx, sh);
+         pco_encode_ir(volcanic_ctx, sh);
+         test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                    "sep tg4 encode OK");
          ralloc_free(b.shader);
          ralloc_free(mem_ctx);
       }
@@ -19174,6 +19427,7 @@ int main(void)
    test_volcanic_fmad_rows(volcanic_ctx, false);
    test_volcanic_fmad_rows(volcanic_ctx, true);
    test_volcanic_address_iv_schedule();
+   test_volcanic_cross_block_load_merge_gate(volcanic_ctx);
    test_floor_sources(volcanic_ctx);
    test_vertex_dma_address(volcanic_ctx);
    test_imadd64_dma_address(volcanic_ctx, false, 0);
