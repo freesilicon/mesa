@@ -590,6 +590,24 @@ static nir_def *load_border_bank(nir_builder *b,
  * \param[in] cb_data User callback data.
  * \return True if progress was made.
  */
+static unsigned
+volcanic_live_sample_components(const nir_def *def,
+                                const struct pvr_device_info *dev_info)
+{
+   if (dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC ||
+       def->bit_size != 32 ||
+       def->num_components <= 1 ||
+       def->num_components > 4)
+      return def->num_components;
+
+   nir_component_mask_t read_mask = nir_def_components_read(def);
+   if (!read_mask)
+      return def->num_components;
+
+   unsigned live_comps = util_last_bit(read_mask);
+   return MIN2(live_comps, def->num_components);
+}
+
 static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 {
    struct state *state = cb_data;
@@ -940,7 +958,9 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
    case nir_texop_txb:
    case nir_texop_txd:
    case nir_texop_txl:
-      params.sample_components = tex->def.num_components;
+      params.sample_components =
+         tex->is_sparse ? tex->def.num_components
+                        : volcanic_live_sample_components(&tex->def, dev_info);
       smp = pco_emit_nir_smp(b, &params);
       result = &smp->def;
       break;
@@ -991,6 +1011,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
 
       result = lower_tex_shadow(b, result, comparator, compare_op);
    }
+   if (result->num_components < tex->def.num_components)
+      result = nir_pad_vector(b, result, tex->def.num_components);
    nir_def_rewrite_uses(&tex->def, result);
    return true;
 }
@@ -2582,7 +2604,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       .lod_replace = volcanic_wrt ? NULL : lod,
 
-      .sample_components = is_load ? intr->def.num_components : 0,
+      .sample_components = is_load ? volcanic_live_sample_components(&intr->def, dev_info) : 0,
       .int_mode = volcanic_wrt ? true : hw_int_support,
    };
 
@@ -2647,8 +2669,12 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
    } else {
       nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
       nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
-      if (is_load)
-         nir_def_rewrite_uses(&intr->def, &smp->def);
+      if (is_load) {
+         nir_def *res = &smp->def;
+         if (res->num_components < intr->def.num_components)
+            res = nir_pad_vector(b, res, intr->def.num_components);
+         nir_def_rewrite_uses(&intr->def, res);
+      }
    }
 
    nir_instr_remove(&intr->instr);

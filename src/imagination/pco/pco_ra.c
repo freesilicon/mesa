@@ -1648,6 +1648,7 @@ struct war_avoid_prefs {
    bool use_packed;
    bool high_to_low;
    bool scalars_only;
+   bool vecs_only;
    unsigned *assigned_reg;
    const struct live_range *live_ranges;
    struct util_dynarray *neighbors;
@@ -1683,7 +1684,8 @@ static unsigned select_smp_war_avoid_reg(unsigned node, BITSET_WORD *available,
 
    if (util_dynarray_num_elements(&prefs->neighbors[node], unsigned) > 0U &&
        prefs->occ_ceil >= node_chans &&
-       (!prefs->scalars_only || node_chans == 1U)) {
+       (!prefs->scalars_only || node_chans == 1U) &&
+       (!prefs->vecs_only || node_chans > 1U)) {
       BITSET_DECLARE(avoid, 256);
       BITSET_ZERO(avoid);
       bool any_avoid = false;
@@ -1773,6 +1775,7 @@ static void build_volcanic_smp_war_edges(pco_func *func,
                                          const unsigned *comp_origin,
                                          unsigned num_ssas,
                                          unsigned num_vregs,
+                                         unsigned max_pending,
                                          struct util_dynarray *neighbors,
                                          bool *has_edges)
 {
@@ -1784,6 +1787,7 @@ static void build_volcanic_smp_war_edges(pco_func *func,
 
    pco_foreach_block_in_func (block, func) {
       struct pending_smp pending[6];
+      const unsigned pending_cap = MIN2(MAX2(max_pending, 1U), ARRAY_SIZE(pending));
       unsigned pending_count = 0U;
 
       pco_foreach_instr_in_block (instr, block) {
@@ -1794,7 +1798,7 @@ static void build_volcanic_smp_war_edges(pco_func *func,
          bool drains = false;
          if (pending_count > 0U) {
             if (!volcanic_op_keeps_d0_open(instr->op) ||
-                (instr->op == PCO_OP_SMP && pending_count >= ARRAY_SIZE(pending))) {
+                (instr->op == PCO_OP_SMP && pending_count >= pending_cap)) {
                drains = true;
             } else {
                pco_foreach_instr_src (psrc, instr) {
@@ -1832,7 +1836,7 @@ static void build_volcanic_smp_war_edges(pco_func *func,
             }
          }
 
-         if (instr->op == PCO_OP_SMP && pending_count < ARRAY_SIZE(pending)) {
+         if (instr->op == PCO_OP_SMP && pending_count < pending_cap) {
             struct pending_smp entry = {
                .dst = instr->num_dests > 0
                          ? ra_resolve_var(overrides, comp_origin, num_ssas,
@@ -3431,6 +3435,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
     * without growing register pressure past the shader's occupancy bucket.
     */
    struct util_dynarray *war_neighbors = NULL;
+   unsigned *saved_comp_origin = NULL;
    bool has_war_edges = false;
    if (volcanic && !shader->data.volcanic.disable_smp_war_pin &&
        (shader->stage == MESA_SHADER_FRAGMENT ||
@@ -3440,7 +3445,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       for (unsigned v = 0U; v < num_vars; ++v)
          util_dynarray_init(&war_neighbors[v], ra_regs);
       build_volcanic_smp_war_edges(func, overrides, comp_origin, num_ssas,
-                                   num_vregs, war_neighbors, &has_war_edges);
+                                   num_vregs, 6U, war_neighbors, &has_war_edges);
+      if (has_war_edges) {
+         saved_comp_origin =
+            ralloc_array_size(ra_regs, sizeof(unsigned), num_ssas);
+         memcpy(saved_comp_origin, comp_origin, sizeof(unsigned) * num_ssas);
+      }
    }
 
    ralloc_free(comp_def_idx);
@@ -3726,11 +3736,44 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             .has_edges = &has_war_edges,
          };
          bool war_ok = false;
-         for (unsigned attempt = 0U; attempt < 3U && !war_ok; ++attempt) {
+         static const struct {
+            bool force_packed;
+            bool high_to_low;
+            bool scalars_only;
+            bool vecs_only;
+            unsigned max_pending;
+         } war_attempts[] = {
+            { false, false, false, false, 6U },
+            { true,  true,  false, false, 6U },
+            { true,  false, false, true,  6U },
+            { true,  true,  false, true,  6U },
+            { false, false, false, false, 3U },
+            { true,  true,  false, false, 3U },
+            { false, false, false, false, 2U },
+            { true,  true,  false, false, 2U },
+            { false, false, true,  false, 6U },
+         };
+         unsigned cur_pending = 6U;
+         for (unsigned attempt = 0U;
+              attempt < ARRAY_SIZE(war_attempts) && !war_ok; ++attempt) {
+            const unsigned want_pending = war_attempts[attempt].max_pending;
+            if (want_pending != cur_pending) {
+               for (unsigned v = 0U; v < num_vars; ++v)
+                  util_dynarray_clear(&war_neighbors[v]);
+               bool sub_has_edges = false;
+               build_volcanic_smp_war_edges(func, overrides, saved_comp_origin,
+                                            num_ssas, num_vregs, want_pending,
+                                            war_neighbors, &sub_has_edges);
+               cur_pending = want_pending;
+               if (!sub_has_edges)
+                  continue;
+            }
             war_prefs.avoided = 0U;
-            war_prefs.use_packed = (attempt == 1U) ? true : used_packed;
-            war_prefs.high_to_low = (attempt == 1U);
-            war_prefs.scalars_only = (attempt == 2U);
+            war_prefs.use_packed =
+               war_attempts[attempt].force_packed ? true : used_packed;
+            war_prefs.high_to_low = war_attempts[attempt].high_to_low;
+            war_prefs.scalars_only = war_attempts[attempt].scalars_only;
+            war_prefs.vecs_only = war_attempts[attempt].vecs_only;
             memset(war_prefs.assigned_reg, 0xff, sizeof(unsigned) * num_vars);
             ra_set_select_reg_callback(ra_graph, select_smp_war_avoid_reg,
                                        &war_prefs);
