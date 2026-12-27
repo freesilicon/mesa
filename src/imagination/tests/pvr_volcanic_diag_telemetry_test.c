@@ -138,6 +138,48 @@ test_kick_prof_disabled(void)
 }
 
 static void
+test_kick_prof_deps(void)
+{
+   /* Explicit wait_all or firmware prevent_all_overlap waits on all engines. */
+   CHECK(pvr_kick_compute_deps(true, false, true, true) == PVR_KICK_DEP_ALL);
+   CHECK(pvr_kick_compute_deps(false, true, true, false) == PVR_KICK_DEP_ALL);
+   CHECK(pvr_kick_compute_deps(false, true, true, true) == PVR_KICK_DEP_ALL);
+   CHECK(pvr_kick_compute_deps(false, true, false, true) == PVR_KICK_DEP_ALL);
+
+   /* Without prevent_all_overlap, overlapping compute/transfer omits FRAG. */
+   CHECK(pvr_kick_compute_deps(false, false, true, true) == PVR_KICK_DEP(COMP));
+   CHECK(pvr_kick_compute_deps(false, false, true, false) == 0U);
+   CHECK(pvr_kick_compute_deps(false, false, false, true) ==
+         (PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(COMP)));
+
+   /* Verify FW-wait attribution: a compute kick following a fragment kick with
+    * prevent_all_overlap=true charges the fragment wait to wait_ns, not dur_ns.
+    */
+   setenv("FREEPVR_KICK_PROFILE", "1", 1);
+   struct pvr_kick_prof *prof = pvr_kick_prof_create();
+   CHECK(prof != NULL);
+   pvr_kick_prof_begin_submit(prof);
+
+   track(prof, PVR_KICK_FRAG_DRAW, PVR_KICK_DEP(FRAG), 1U, 100U * MS, 1, 120U * MS);
+   track(prof, PVR_KICK_COMP_MAIN,
+         pvr_kick_compute_deps(false, false, true, true), 2U, 101U * MS, 1, 104U * MS);
+   track(prof, PVR_KICK_COMP_MAIN,
+         pvr_kick_compute_deps(false, true, true, true), 3U, 102U * MS, 1, 124U * MS);
+   pvr_kick_prof_drain(prof);
+
+   CHECK(prof->stats[PVR_KICK_COMP_MAIN].count == 2U);
+   CHECK(prof->stats[PVR_KICK_COMP_MAIN].total_ns == 7U * MS);
+   CHECK(prof->top_count == 3U);
+   CHECK(prof->top[0].rec.pass == 1U && prof->top[0].dur_ns == 20U * MS &&
+         prof->top[0].wait_ns == 0U);
+   CHECK(prof->top[1].rec.pass == 3U && prof->top[1].dur_ns == 4U * MS &&
+         prof->top[1].wait_ns == 18U * MS);
+   CHECK(prof->top[2].rec.pass == 2U && prof->top[2].dur_ns == 3U * MS &&
+         prof->top[2].wait_ns == 0U);
+   pvr_kick_prof_destroy(prof);
+}
+
+static void
 test_kick_prof_histogram(void)
 {
    uint32_t prev = 0U;
@@ -1262,6 +1304,7 @@ main(void)
    g_null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
    CHECK(g_null_fd >= 0);
    test_kick_prof_disabled();
+   test_kick_prof_deps();
    test_kick_prof_histogram();
    test_kick_prof_intervals();
    test_kick_prof_origins();

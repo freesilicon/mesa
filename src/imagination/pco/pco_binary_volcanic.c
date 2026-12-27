@@ -4573,7 +4573,7 @@ static bool vemit_try_rename_w0_to_w1(struct vemit_ctx *vc)
       vemit_recover_wf_chain_start(vc);
    const bool recovered = vc->wf_chain_start != orig_chain_start;
    if (!vc->wf_tail_enabled || vc->active_wf != 1U || vc->wf_stores ||
-       vc->ld_batch_count || vc->wf0_from_mov_d0 ||
+       vc->ld_batch_count || (vc->wf0_from_mov_d0 && vc->uvsw_d0_pending) ||
        !vemit_rename_wf_chain(vc, false))
       return false;
    if (!vemit_expand_1dw_fop_chain(vc) || !vemit_rename_wf_chain(vc, true))
@@ -4581,6 +4581,7 @@ static bool vemit_try_rename_w0_to_w1(struct vemit_ctx *vc)
    vc->wf[1] = vc->wf[0];
    memset(&vc->wf[0], 0, sizeof(vc->wf[0]));
    vc->active_wf = 2U;
+   vc->wf0_from_mov_d0 = false;
    for (unsigned i = 0; i < ARRAY_SIZE(vc->slot_ctrl_fence); ++i) {
       if (vc->slot_ctrl_fence[i] & 1U)
          vc->slot_ctrl_fence[i] = recovered ? (vc->slot_ctrl_fence[i] | 2U)
@@ -6128,6 +6129,7 @@ static bool vemit_mov_convert_ex(struct vemit_ctx *vc,
       vc->shader->stage != MESA_SHADER_COMPUTE && !use_w0 &&
       conv_fmt_imm != 0U;
    if (gfx_d_handoff && vc->wf_tail_enabled && vc->active_wf == 1U &&
+       !vc->wf0_from_mov_d0 &&
        (!vc->uvsw_d0_pending || !vc->d0_waited_wf1))
       vemit_try_rename_w0_to_w1(vc);
    const bool use_d1 =
@@ -7183,8 +7185,6 @@ static bool vemit_cps(struct vemit_ctx *vc,
    uint32_t slot;
    const bool native_select =
       vc->wf_tail_enabled &&
-      (vc->shader->stage != MESA_SHADER_COMPUTE ||
-       vc->shader->data.cs.local_shmem || vc->shader->data.cs.global_shmem) &&
       dst.bank == PCO_VOLCANIC_BANK_TEMP &&
       vslot_encode(fop_src_ranges, ARRAY_SIZE(fop_src_ranges), true_val, &slot) &&
       vslot_encode(fop_src_ranges, ARRAY_SIZE(fop_src_ranges), false_val, &slot);
