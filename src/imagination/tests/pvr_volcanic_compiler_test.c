@@ -7458,6 +7458,108 @@ static void test_volcanic_graphics_sh_const_pool(pco_ctx *ctx,
    ralloc_free(nir.shader);
 }
 
+static void test_volcanic_graphics_imad_swap_and_no_dead_sh(pco_ctx *ctx)
+{
+   nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                    pco_ctx_nir_options(ctx),
+                                                    "volcanic_graphics_imad_swap_and_no_dead_sh");
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   const unsigned base_shareds = 12U;
+   shader->data.common.temps = 10;
+   shader->data.common.shareds = base_shareds;
+   shader->is_internal = false;
+
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *block = pco_block_create(func);
+   block->cf_node.parent = &func->cf_node;
+   list_addtail(&block->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+   pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+   pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+   pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+   pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+   pco_ref r7 = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+   pco_ref r8 = pco_ref_hwreg(8, PCO_REG_CLASS_TEMP);
+   pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+   pco_ref sh1 = pco_ref_hwreg(1, PCO_REG_CLASS_SHARED);
+
+   /* All of these lower to INT/BIT/IMUL/IMAD writing TEMP and must not burn
+    * dead entries in common->const_pool.
+    */
+   pco_iadd32(&b, r2, r0, pco_ref_imm32(0x13579bdfU), pco_ref_null());
+   pco_imul32(&b, r3, r0, pco_ref_imm32(0x2468ace0U), pco_ref_null());
+   pco_imadd32(&b, r4, sh0, r0, r1, pco_ref_null());
+   pco_logical(&b, r5, pco_ref_null(), sh1, pco_ref_null(),
+               pco_ref_imm32(0x3ffU), .logiop = PCO_LOGIOP_AND);
+   pco_shift(&b, r6, r0, pco_ref_imm8(9), pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
+   pco_ubfe(&b, r7, r0, pco_ref_imm8(5), pco_ref_imm8(11));
+   pco_ibfe(&b, r8, r0, pco_ref_imm8(3), pco_ref_imm8(13));
+   /* FOP/MBYP non-SC constant (c77 = 0x3e000000) still pools directly into SH. */
+   pco_mbyp(&b, pco_ref_hwreg(9, PCO_REG_CLASS_TEMP),
+            pco_ref_hwreg(77, PCO_REG_CLASS_CONST));
+   pco_fmul(&b, r0, r0, pco_ref_hwreg(9, PCO_REG_CLASS_TEMP));
+   pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), r0, .end = true);
+
+   assert(pco_encode_volcanic_shader(ctx, shader));
+   assert(shader->data.common.const_pool_count == 1U);
+   assert(shader->data.common.const_pool[0] == 0x3e000000U);
+   assert(shader->data.common.shareds == base_shareds + 1U);
+
+   /* Verify IMAD swapped INTERNAL sh0 onto src2 (no BIT move before IMAD) and
+    * LOGICAL AND staged non-pool sh1 into INTERNAL before LIMM 0x3ff.
+    */
+   const uint32_t *words = util_dynarray_begin(&shader->binary);
+   unsigned nwords = util_dynarray_num_elements(&shader->binary, uint32_t);
+   unsigned off = 0U;
+   unsigned idx = 0U;
+   bool saw_imad_int_src2 = false;
+   bool saw_sh1_stage_before_limm = false;
+   int sh1_stage_idx = -1;
+   int limm_3ff_idx = -1;
+   enum pco_volcanic_family prev_fam = PCO_VOLCANIC_FAM_INVALID;
+   while (off < nwords) {
+      enum pco_volcanic_family fam = PCO_VOLCANIC_FAM_INVALID;
+      unsigned len = 0U;
+      uint32_t tmp[4];
+      assert(pco_volcanic_unpack_words(&words[off], nwords - off, &fam, tmp, &len));
+      struct pco_volcanic_int iv;
+      struct pco_volcanic_ctrl cv;
+      if (fam == PCO_VOLCANIC_FAM_INT &&
+          pco_volcanic_decode_int(&words[off], nwords - off, &iv, &len)) {
+         if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_MAD &&
+             iv.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+             iv.src1.bank == PCO_VOLCANIC_BANK_TEMP &&
+             iv.src2.bank == PCO_VOLCANIC_BANK_INTERNAL) {
+            saw_imad_int_src2 = true;
+            assert(prev_fam != PCO_VOLCANIC_FAM_BIT_LUT16);
+         }
+         if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+             iv.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL &&
+             iv.src1.bank == PCO_VOLCANIC_BANK_SH && iv.src1.index == 1U) {
+            sh1_stage_idx = (int)idx;
+         }
+      } else if (fam == PCO_VOLCANIC_FAM_CTRL &&
+                 pco_volcanic_decode_ctrl(&words[off], nwords - off, &cv, &len)) {
+         if (cv.op == PCO_VOLCANIC_CTRL_LIMM && cv.imm == 0x3ffU)
+            limm_3ff_idx = (int)idx;
+      }
+      assert(len > 0U);
+      prev_fam = fam;
+      off += len;
+      idx++;
+   }
+   if (sh1_stage_idx >= 0 && limm_3ff_idx >= 0 && sh1_stage_idx < limm_3ff_idx)
+      saw_sh1_stage_before_limm = true;
+   assert(saw_imad_int_src2);
+   assert(saw_sh1_stage_before_limm);
+   ralloc_free(nir.shader);
+}
+
 static void test_volcanic_wait_scoreboard_edges(pco_ctx *ctx)
 {
    nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -19571,6 +19673,7 @@ int main(void)
    test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_FRAGMENT, true, false, false);
    test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_FRAGMENT, false, true, false);
    test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_FRAGMENT, false, false, true);
+   test_volcanic_graphics_imad_swap_and_no_dead_sh(volcanic_ctx);
    test_volcanic_shader_constants(volcanic_ctx);
    test_volcanic_view_index(volcanic_ctx);
    test_volcanic_half_blend(volcanic_ctx);
