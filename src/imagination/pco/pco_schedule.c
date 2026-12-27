@@ -1336,11 +1336,11 @@ bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
    if ((shader->stage == MESA_SHADER_FRAGMENT ||
-        (shader->stage == MESA_SHADER_VERTEX &&
-         !shader->data.volcanic.disable_sample_schedule)) &&
+        shader->stage == MESA_SHADER_VERTEX) &&
+       !shader->data.volcanic.disable_sample_schedule &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       bool sample_progress = false;
-      const bool allow_vreg = shader->stage == MESA_SHADER_VERTEX;
+      const bool allow_vreg = true;
       pco_foreach_func_in_shader (func, shader) {
          pco_foreach_block_in_func (block, func)
             sample_progress |= schedule_volcanic_samples(block, allow_vreg);
