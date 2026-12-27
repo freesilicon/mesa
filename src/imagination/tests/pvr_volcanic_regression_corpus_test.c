@@ -594,6 +594,8 @@ static void test_reg_63_transitive_slot_ctrl_fence(pco_ctx *ctx)
       pco_shader *sh = pco_shader_create(ctx, nir.shader, nir.shader);
       util_dynarray_init(&sh->binary, sh);
       sh->data.common.temps = 10U;
+      /* Fill SH headroom to exercise the multi-hop SLOT/LIMM fence invariant. */
+      sh->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
       pco_func *func = pco_func_create(sh, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
       pco_block *blk = pco_block_create(func);
       blk->cf_node.parent = &func->cf_node;
@@ -656,7 +658,8 @@ static void test_reg_63_transitive_slot_ctrl_fence(pco_ctx *ctx)
       fdata.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
       fdata.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
       fdata.fs.meta = (pco_range){ .start = 0U, .count = 1U };
-      fdata.common.shareds = 1U;
+      /* Fill SH headroom to exercise 10-constant SLOT rotation fallback. */
+      fdata.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
       const nir_lower_blend_channel replace = {
          .func = PIPE_BLEND_ADD,
          .src_factor = PIPE_BLENDFACTOR_ONE,

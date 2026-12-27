@@ -78,7 +78,7 @@ test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
          uint32_t w0 = 0U, w1 = 0U;
          memcpy(&w0, blob + off, sizeof(w0));
          memcpy(&w1, blob + off + 4U, sizeof(w1));
-         if (w0 == magic && w1 == 50U) {
+         if (w0 == magic && w1 == 51U) {
             out_entries[n++] = (struct test_cache_entry){
                .data_size_off = data_sz_off,
                .data_off = off,
@@ -12461,6 +12461,19 @@ static int run_shim_test_cache(enum fence_mode mode,
       VkPipeline cached_cs = VK_NULL_HANDLE;
       assert(p_vkCreateGraphicsPipelines(device, cold_cache, 1, &gp_ci, NULL, &cached_gfx) == VK_SUCCESS);
       assert(p_vkCreateComputePipelines(device, cold_cache, 1, &cp_ci, NULL, &cached_cs) == VK_SUCCESS);
+      struct pvr_volcanic_pipeline *cold_gfx_p = pvr_volcanic_pipeline_from_handle(cached_gfx);
+      const uint32_t cold_vs_cp_cnt = cold_gfx_p->graphics.vs_const_pool_count;
+      const uint32_t cold_vs_cp_start = cold_gfx_p->graphics.vs_const_pool_sh_start;
+      uint32_t cold_vs_cp[PCO_VOLCANIC_MAX_CONST_POOL] = { 0 };
+      if (cold_vs_cp_cnt)
+         memcpy(cold_vs_cp, cold_gfx_p->graphics.vs_const_pool,
+                cold_vs_cp_cnt * sizeof(uint32_t));
+      const uint32_t cold_fs_cp_cnt = cold_gfx_p->graphics.fs_const_pool_count;
+      const uint32_t cold_fs_cp_start = cold_gfx_p->graphics.fs_const_pool_sh_start;
+      uint32_t cold_fs_cp[PCO_VOLCANIC_MAX_CONST_POOL] = { 0 };
+      if (cold_fs_cp_cnt)
+         memcpy(cold_fs_cp, cold_gfx_p->graphics.fs_const_pool,
+                cold_fs_cp_cnt * sizeof(uint32_t));
       p_vkDestroyPipeline(device, cached_gfx, NULL);
       p_vkDestroyPipeline(device, cached_cs, NULL);
 
@@ -12623,6 +12636,19 @@ static int run_shim_test_cache(enum fence_mode mode,
       VkGraphicsPipelineCreateInfo warm_gp = gp_ci;
       warm_gp.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
       assert(p_vkCreateGraphicsPipelines(device, warm_cache, 1, &warm_gp, NULL, &cached_gfx) == VK_SUCCESS);
+      {
+         struct pvr_volcanic_pipeline *warm_gfx_p = pvr_volcanic_pipeline_from_handle(cached_gfx);
+         assert(warm_gfx_p->graphics.vs_const_pool_count == cold_vs_cp_cnt);
+         assert(warm_gfx_p->graphics.vs_const_pool_sh_start == cold_vs_cp_start);
+         if (cold_vs_cp_cnt)
+            assert(memcmp(warm_gfx_p->graphics.vs_const_pool, cold_vs_cp,
+                          cold_vs_cp_cnt * sizeof(uint32_t)) == 0);
+         assert(warm_gfx_p->graphics.fs_const_pool_count == cold_fs_cp_cnt);
+         assert(warm_gfx_p->graphics.fs_const_pool_sh_start == cold_fs_cp_start);
+         if (cold_fs_cp_cnt)
+            assert(memcmp(warm_gfx_p->graphics.fs_const_pool, cold_fs_cp,
+                          cold_fs_cp_cnt * sizeof(uint32_t)) == 0);
+      }
       p_vkDestroyPipeline(device, cached_gfx, NULL);
 
       /* Rasterizer-only state permutation (cullMode) must also hit warm cache. */
@@ -42588,10 +42614,16 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
          assert(desc_dw_total == 2U * 4U + 15U * 14U);
       }
       if (cases[t].ubo_mat4s) {
-         fprintf(stderr, "desc SH case \"%s\": %u shareds, %u copies\n", cases[t].name,
-                 gp->graphics.fs_usc_shareds, gp->graphics.fs_ubo_sh.count);
-         assert(gp->graphics.fs_usc_shareds >= cases[t].min_shareds &&
-                gp->graphics.fs_usc_shareds <= cases[t].max_shareds);
+         const unsigned non_cp_shareds =
+            gp->graphics.fs_usc_shareds - gp->graphics.fs_const_pool_count;
+         fprintf(stderr, "desc SH case \"%s\": %u shareds (%u cp), %u copies\n",
+                 cases[t].name, gp->graphics.fs_usc_shareds,
+                 gp->graphics.fs_const_pool_count, gp->graphics.fs_ubo_sh.count);
+         assert(non_cp_shareds >= cases[t].min_shareds &&
+                non_cp_shareds <= cases[t].max_shareds);
+         if (gp->graphics.fs_const_pool_count > 0U)
+            assert(gp->graphics.fs_usc_shareds <=
+                   512U - PCO_VOLCANIC_CONST_POOL_HEADROOM);
          assert((gp->graphics.fs_ubo_sh.count == 0) == cases[t].in_memory);
          unsigned end = 0;
          for (unsigned i = 0; i < gp->graphics.fs_ubo_sh.count; i++) {
@@ -42599,7 +42631,7 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
             assert(!i || span->sh_start == end);
             end = span->sh_start + span->dword_count;
          }
-         assert(end <= gp->graphics.fs_usc_shareds);
+         assert(end <= non_cp_shareds);
       }
 
       p_vkDestroyPipeline(device, pipe, NULL);

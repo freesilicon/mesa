@@ -418,6 +418,9 @@ struct pvr_volcanic_pipeline {
          uint32_t vs_usc_vtxouts;
          uint32_t vs_usc_shareds;
          pco_gfx_ubo_sh vs_ubo_sh;
+         uint32_t vs_const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
+         uint32_t vs_const_pool_count;
+         uint32_t vs_const_pool_sh_start;
          uint32_t vs_entry_offset;
          struct pvr_volcanic_vertex_pds_info vertex_pds_info;
          struct pvr_volcanic_vertex_span vertex_span;
@@ -426,6 +429,9 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_usc_coeffs;
          uint32_t fs_usc_shareds;
          pco_gfx_ubo_sh fs_ubo_sh;
+         uint32_t fs_const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
+         uint32_t fs_const_pool_count;
+         uint32_t fs_const_pool_sh_start;
          uint32_t fs_entry_offset;
          bool fs_uses_w;
          bool fs_uses_z;

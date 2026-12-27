@@ -8037,14 +8037,11 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    }
 
    if (!internal) {
-      /* Keep hot non-SC constants in a TEMP on Volcanic graphics. Repeating
-       * LIMM before each FMA can cost more than the promoted UBO reads.
+      /* Volcanic graphics stages share non-SC constants through SH regs, so
+       * rematerializing load_const avoids pinning TEMPs across blocks/loops.
        */
-      const bool volcanic_gfx = ctx->dev_info &&
-         ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-         (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_FRAGMENT);
-      bool reuse_pooled = volcanic_gfx ||
-         (schedule_buffers && !data->volcanic.remat_pooled_constants);
+      bool reuse_pooled =
+         schedule_buffers && !data->volcanic.remat_pooled_constants;
       nir_shader_instructions_pass(nir,
                                    remat_load_const,
                                    nir_metadata_none,

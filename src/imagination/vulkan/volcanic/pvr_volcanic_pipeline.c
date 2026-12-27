@@ -59,7 +59,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          50U
+#define PVR_VOLCANIC_CACHE_VERSION          51U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -133,6 +133,12 @@ struct pvr_volcanic_gfx_cache_header {
 
    pco_gfx_ubo_sh vs_ubo_sh;
    pco_gfx_ubo_sh fs_ubo_sh;
+   uint32_t vs_const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
+   uint32_t vs_const_pool_count;
+   uint32_t vs_const_pool_sh_start;
+   uint32_t fs_const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
+   uint32_t fs_const_pool_count;
+   uint32_t fs_const_pool_sh_start;
    pco_range vs_view_index;
    pco_range fs_view_index;
 
@@ -627,7 +633,8 @@ struct pvr_volcanic_cs_cache_wire_header {
 #define PVR_VOLCANIC_GFX_VS_FLAG_WRITES_MEM            (1U << 13)
 #define PVR_VOLCANIC_GFX_VS_FLAG_READS_GLOBAL_MEM      (1U << 14)
 #define PVR_VOLCANIC_GFX_VS_FLAG_NON_UBO_DESC          (1U << 15)
-#define PVR_VOLCANIC_GFX_VS_FLAG_MASK                  0xffffU
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_CONST_POOL        (1U << 16)
+#define PVR_VOLCANIC_GFX_VS_FLAG_MASK                  0x1ffffU
 
 #define PVR_VOLCANIC_GFX_VS_RANGE_VIEW_INDEX           (1U << 0)
 #define PVR_VOLCANIC_GFX_VS_RANGE_XFB                  (1U << 1)
@@ -650,7 +657,8 @@ struct pvr_volcanic_cs_cache_wire_header {
 #define PVR_VOLCANIC_GFX_FS_FLAG_HAS_FRONT_FACE        (1U << 13)
 #define PVR_VOLCANIC_GFX_FS_FLAG_HAS_SCRATCH           (1U << 14)
 #define PVR_VOLCANIC_GFX_FS_FLAG_HAS_SPILL             (1U << 15)
-#define PVR_VOLCANIC_GFX_FS_FLAG_MASK                  0xffffU
+#define PVR_VOLCANIC_GFX_FS_FLAG_HAS_CONST_POOL        (1U << 16)
+#define PVR_VOLCANIC_GFX_FS_FLAG_MASK                  0x1ffffU
 
 #define PVR_VOLCANIC_GFX_FS_RANGE_VIEW_INDEX           (1U << 0)
 #define PVR_VOLCANIC_GFX_FS_RANGE_POINT_SAMPLER        (1U << 1)
@@ -1062,6 +1070,36 @@ pvr_volcanic_deserialize_cs_cache_entry(const uint8_t *data,
    return true;
 }
 
+static inline void
+pvr_volcanic_copy_const_pool(uint32_t *dst_pool,
+                             uint32_t *dst_count,
+                             uint32_t *dst_sh_start,
+                             const uint32_t *src_pool,
+                             uint32_t src_count,
+                             uint32_t src_sh_start)
+{
+   const uint32_t count = MIN2(src_count, PCO_VOLCANIC_MAX_CONST_POOL);
+   *dst_count = count;
+   *dst_sh_start = count ? src_sh_start : 0U;
+   if (count > 0U)
+      memcpy(dst_pool, src_pool, count * sizeof(uint32_t));
+}
+
+static inline bool
+pvr_volcanic_valid_const_pool(uint32_t sh_start,
+                              uint32_t count,
+                              uint32_t shareds)
+{
+   if (count == 0U)
+      return sh_start == 0U;
+   if (count > PCO_VOLCANIC_MAX_CONST_POOL ||
+       shareds > PVR_VOLCANIC_MAX_STAGE_SHAREDS ||
+       sh_start > shareds ||
+       count > shareds - sh_start)
+      return false;
+   return true;
+}
+
 static bool
 pvr_volcanic_gfx_cache_header_size(const struct pvr_volcanic_gfx_cache_header *hdr,
                                    size_t *out_size)
@@ -1139,6 +1177,16 @@ pvr_volcanic_gfx_cache_header_size(const struct pvr_volcanic_gfx_cache_header *h
                                     ARRAY_SIZE(hdr->vs_ubo_sh.descs),
                                     sizeof(pco_desc_sh)))
          return false;
+      if (hdr->vs_const_pool_count > 0U) {
+         if (!pvr_volcanic_valid_const_pool(hdr->vs_const_pool_sh_start,
+                                            hdr->vs_const_pool_count,
+                                            hdr->vs_usc_shareds) ||
+             !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)) ||
+             !pvr_cache_add_array_size(&sz, hdr->vs_const_pool_count,
+                                       PCO_VOLCANIC_MAX_CONST_POOL,
+                                       sizeof(uint32_t)))
+            return false;
+      }
    }
 
    if (hdr->stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) {
@@ -1199,6 +1247,16 @@ pvr_volcanic_gfx_cache_header_size(const struct pvr_volcanic_gfx_cache_header *h
                                     ARRAY_SIZE(hdr->fs_ubo_sh.descs),
                                     sizeof(pco_desc_sh)))
          return false;
+      if (hdr->fs_const_pool_count > 0U) {
+         if (!pvr_volcanic_valid_const_pool(hdr->fs_const_pool_sh_start,
+                                            hdr->fs_const_pool_count,
+                                            hdr->fs_usc_shareds) ||
+             !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)) ||
+             !pvr_cache_add_array_size(&sz, hdr->fs_const_pool_count,
+                                       PCO_VOLCANIC_MAX_CONST_POOL,
+                                       sizeof(uint32_t)))
+            return false;
+      }
    }
 
    if (!pvr_cache_add_size(&sz, sizeof(uint32_t) +
@@ -1275,6 +1333,8 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
          vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_PUSH_CONST;
       if (hdr->vs_f32_linear || hdr->vs_f32_npc || hdr->vs_f32_flat)
          vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_F32_MASKS;
+      if (hdr->vs_const_pool_count > 0U)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_CONST_POOL;
 
       for (uint32_t loc = 0U; loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS; loc++) {
          if (hdr->vs_attrib_vi_start[loc] || hdr->vs_attrib_vi_dwords[loc])
@@ -1372,6 +1432,14 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
          pvr_cache_write_bytes(dst, &off, hdr->vs_ubo_sh.descs,
                                hdr->vs_ubo_sh.desc_count * sizeof(pco_desc_sh));
       }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_CONST_POOL) {
+         uint32_t pair[2] = {
+            hdr->vs_const_pool_sh_start, hdr->vs_const_pool_count,
+         };
+         pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+         pvr_cache_write_bytes(dst, &off, hdr->vs_const_pool,
+                               hdr->vs_const_pool_count * sizeof(uint32_t));
+      }
    }
 
    if (hdr->stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) {
@@ -1417,6 +1485,8 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
          fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_SCRATCH;
       if (hdr->fs_spill_size || hdr->fs_spill_start || hdr->fs_spill_count)
          fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_SPILL;
+      if (hdr->fs_const_pool_count > 0U)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_CONST_POOL;
 
       for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
          if (!hdr->fs_desc_set_used[s])
@@ -1500,6 +1570,14 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
       if (hdr->fs_ubo_sh.desc_count > 0U) {
          pvr_cache_write_bytes(dst, &off, hdr->fs_ubo_sh.descs,
                                hdr->fs_ubo_sh.desc_count * sizeof(pco_desc_sh));
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_CONST_POOL) {
+         uint32_t pair[2] = {
+            hdr->fs_const_pool_sh_start, hdr->fs_const_pool_count,
+         };
+         pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+         pvr_cache_write_bytes(dst, &off, hdr->fs_const_pool,
+                               hdr->fs_const_pool_count * sizeof(uint32_t));
       }
    }
 
@@ -1684,6 +1762,17 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
                                 ARRAY_SIZE(hdr->vs_ubo_sh.descs),
                                 sizeof(pco_desc_sh)))
          return false;
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_CONST_POOL) {
+         uint32_t pair[2];
+         if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)) ||
+             pair[1] == 0U ||
+             !pvr_volcanic_valid_const_pool(pair[0], pair[1], hdr->vs_usc_shareds) ||
+             !pvr_cache_read_array(&r, hdr->vs_const_pool, pair[1],
+                                   PCO_VOLCANIC_MAX_CONST_POOL, sizeof(uint32_t)))
+            return false;
+         hdr->vs_const_pool_sh_start = pair[0];
+         hdr->vs_const_pool_count = pair[1];
+      }
    } else if (hdr->vs_binary_size != 0U) {
       return false;
    }
@@ -1811,6 +1900,17 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
                                 ARRAY_SIZE(hdr->fs_ubo_sh.descs),
                                 sizeof(pco_desc_sh)))
          return false;
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_CONST_POOL) {
+         uint32_t pair[2];
+         if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)) ||
+             pair[1] == 0U ||
+             !pvr_volcanic_valid_const_pool(pair[0], pair[1], hdr->fs_usc_shareds) ||
+             !pvr_cache_read_array(&r, hdr->fs_const_pool, pair[1],
+                                   PCO_VOLCANIC_MAX_CONST_POOL, sizeof(uint32_t)))
+            return false;
+         hdr->fs_const_pool_sh_start = pair[0];
+         hdr->fs_const_pool_count = pair[1];
+      }
    } else if (hdr->fs_binary_size != 0U) {
       return false;
    }
@@ -7688,6 +7788,12 @@ pvr_volcanic_get_clamp_pipeline(struct pvr_device *device,
    cp->graphics.fs_usc_temps = sdata->common.temps;
    cp->graphics.fs_usc_coeffs = sdata->common.coeffs;
    cp->graphics.fs_usc_shareds = sdata->common.shareds;
+   pvr_volcanic_copy_const_pool(cp->graphics.fs_const_pool,
+                                &cp->graphics.fs_const_pool_count,
+                                &cp->graphics.fs_const_pool_sh_start,
+                                sdata->common.const_pool,
+                                sdata->common.const_pool_count,
+                                sdata->common.const_pool_sh_start);
    cp->graphics.fs_point_sampler = sdata->common.point_sampler;
    cp->graphics.fs_entry_offset = sdata->common.entry_offset;
    cp->graphics.fs_uses_w = sdata->fs.uses.w;
@@ -8323,6 +8429,12 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.vs_usc_vtxouts = src->graphics.vs_usc_vtxouts;
          dst->graphics.vs_usc_shareds = src->graphics.vs_usc_shareds;
          dst->graphics.vs_ubo_sh = src->graphics.vs_ubo_sh;
+         pvr_volcanic_copy_const_pool(dst->graphics.vs_const_pool,
+                                      &dst->graphics.vs_const_pool_count,
+                                      &dst->graphics.vs_const_pool_sh_start,
+                                      src->graphics.vs_const_pool,
+                                      src->graphics.vs_const_pool_count,
+                                      src->graphics.vs_const_pool_sh_start);
          dst->graphics.vs_view_index = src->graphics.vs_view_index;
          dst->graphics.vs_entry_offset = src->graphics.vs_entry_offset;
          dst->graphics.vertex_pds_info = src->graphics.vertex_pds_info;
@@ -8452,6 +8564,12 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.fs_usc_coeffs = src->graphics.fs_usc_coeffs;
          dst->graphics.fs_usc_shareds = src->graphics.fs_usc_shareds;
          dst->graphics.fs_ubo_sh = src->graphics.fs_ubo_sh;
+         pvr_volcanic_copy_const_pool(dst->graphics.fs_const_pool,
+                                      &dst->graphics.fs_const_pool_count,
+                                      &dst->graphics.fs_const_pool_sh_start,
+                                      src->graphics.fs_const_pool,
+                                      src->graphics.fs_const_pool_count,
+                                      src->graphics.fs_const_pool_sh_start);
          dst->graphics.fs_view_index = src->graphics.fs_view_index;
          dst->graphics.fs_entry_offset = src->graphics.fs_entry_offset;
          dst->graphics.fs_uses_w = src->graphics.fs_uses_w;
@@ -8565,6 +8683,9 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    uint32_t binary_size;
    uint32_t vs_nir_instr_count;
    pco_gfx_ubo_sh vs_ubo_sh;
+   uint32_t vs_const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
+   uint32_t vs_const_pool_count;
+   uint32_t vs_const_pool_sh_start;
    pco_range vs_view_index;
    bool has_xfb;
    uint8_t xfb_buffers_written;
@@ -8620,6 +8741,9 @@ struct pvr_volcanic_gpl_fs_cache_hdr {
    uint32_t binary_size;
    uint32_t fs_nir_instr_count;
    pco_gfx_ubo_sh fs_ubo_sh;
+   uint32_t fs_const_pool[PCO_VOLCANIC_MAX_CONST_POOL];
+   uint32_t fs_const_pool_count;
+   uint32_t fs_const_pool_sh_start;
    pco_range fs_view_index;
    uint32_t fs_fragcoord_vp_start;
    uint32_t fs_fragcoord_vp_count;
@@ -8774,6 +8898,9 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
             if (hdr->magic == PVR_VOLCANIC_GPL_VS_CACHE_MAGIC &&
                 hdr->version == PVR_VOLCANIC_CACHE_VERSION &&
                 hdr->binary_size > 0U &&
+                pvr_volcanic_valid_const_pool(hdr->vs_const_pool_sh_start,
+                                              hdr->vs_const_pool_count,
+                                              hdr->vs_usc_shareds) &&
                 sizeof(*hdr) + hdr->binary_size == raw->data_size) {
                const uint8_t *bin = (const uint8_t *)(hdr + 1);
                size_t out_sz = 0U;
@@ -8806,6 +8933,12 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                   pipeline->graphics.vs_usc_vtxouts = hdr->vs_usc_vtxouts;
                   pipeline->graphics.vs_usc_shareds = hdr->vs_usc_shareds;
                   pipeline->graphics.vs_ubo_sh = hdr->vs_ubo_sh;
+                  pvr_volcanic_copy_const_pool(pipeline->graphics.vs_const_pool,
+                                               &pipeline->graphics.vs_const_pool_count,
+                                               &pipeline->graphics.vs_const_pool_sh_start,
+                                               hdr->vs_const_pool,
+                                               hdr->vs_const_pool_count,
+                                               hdr->vs_const_pool_sh_start);
                   pipeline->graphics.vs_view_index = hdr->vs_view_index;
                   pipeline->graphics.vs_entry_offset = hdr->vs_entry_offset;
                   pipeline->graphics.vertex_pds_info = hdr->vertex_pds_info;
@@ -9069,6 +9202,12 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
    pipeline->graphics.vs_usc_vtxins = sdata->common.vtxins;
    pipeline->graphics.vs_usc_vtxouts = sdata->vs.vtxouts;
    pipeline->graphics.vs_usc_shareds = sdata->common.shareds;
+   pvr_volcanic_copy_const_pool(pipeline->graphics.vs_const_pool,
+                                &pipeline->graphics.vs_const_pool_count,
+                                &pipeline->graphics.vs_const_pool_sh_start,
+                                sdata->common.const_pool,
+                                sdata->common.const_pool_count,
+                                sdata->common.const_pool_sh_start);
    pipeline->graphics.vs_point_sampler = sdata->common.point_sampler;
    pipeline->graphics.vs_entry_offset = sdata->common.entry_offset;
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
@@ -9199,6 +9338,12 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
          hdr->vs_usc_vtxouts = pipeline->graphics.vs_usc_vtxouts;
          hdr->vs_usc_shareds = pipeline->graphics.vs_usc_shareds;
          hdr->vs_ubo_sh = pipeline->graphics.vs_ubo_sh;
+         pvr_volcanic_copy_const_pool(hdr->vs_const_pool,
+                                      &hdr->vs_const_pool_count,
+                                      &hdr->vs_const_pool_sh_start,
+                                      pipeline->graphics.vs_const_pool,
+                                      pipeline->graphics.vs_const_pool_count,
+                                      pipeline->graphics.vs_const_pool_sh_start);
          hdr->vs_view_index = pipeline->graphics.vs_view_index;
          hdr->vs_entry_offset = pipeline->graphics.vs_entry_offset;
          hdr->vertex_pds_info = pipeline->graphics.vertex_pds_info;
@@ -9310,6 +9455,9 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
             if (hdr->magic == PVR_VOLCANIC_GPL_FS_CACHE_MAGIC &&
                 hdr->version == PVR_VOLCANIC_CACHE_VERSION &&
                 hdr->binary_size > 0U &&
+                pvr_volcanic_valid_const_pool(hdr->fs_const_pool_sh_start,
+                                              hdr->fs_const_pool_count,
+                                              hdr->fs_usc_shareds) &&
                 sizeof(*hdr) + hdr->binary_size == raw->data_size) {
                const uint8_t *bin = (const uint8_t *)(hdr + 1);
                size_t out_sz = 0U;
@@ -9331,6 +9479,12 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                   pipeline->graphics.fs_usc_coeffs = hdr->fs_usc_coeffs;
                   pipeline->graphics.fs_usc_shareds = hdr->fs_usc_shareds;
                   pipeline->graphics.fs_ubo_sh = hdr->fs_ubo_sh;
+                  pvr_volcanic_copy_const_pool(pipeline->graphics.fs_const_pool,
+                                               &pipeline->graphics.fs_const_pool_count,
+                                               &pipeline->graphics.fs_const_pool_sh_start,
+                                               hdr->fs_const_pool,
+                                               hdr->fs_const_pool_count,
+                                               hdr->fs_const_pool_sh_start);
                   pipeline->graphics.fs_view_index = hdr->fs_view_index;
                   pipeline->graphics.fs_entry_offset = hdr->fs_entry_offset;
                   pipeline->graphics.fs_uses_w = hdr->fs_uses_w;
@@ -9817,6 +9971,12 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    pipeline->graphics.fs_usc_temps = sdata->common.temps;
    pipeline->graphics.fs_usc_coeffs = sdata->common.coeffs;
    pipeline->graphics.fs_usc_shareds = sdata->common.shareds;
+   pvr_volcanic_copy_const_pool(pipeline->graphics.fs_const_pool,
+                                &pipeline->graphics.fs_const_pool_count,
+                                &pipeline->graphics.fs_const_pool_sh_start,
+                                sdata->common.const_pool,
+                                sdata->common.const_pool_count,
+                                sdata->common.const_pool_sh_start);
    pipeline->graphics.fs_point_sampler = sdata->common.point_sampler;
    pipeline->graphics.fs_entry_offset = sdata->common.entry_offset;
    pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
@@ -9898,6 +10058,12 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
          hdr->fs_usc_coeffs = pipeline->graphics.fs_usc_coeffs;
          hdr->fs_usc_shareds = pipeline->graphics.fs_usc_shareds;
          hdr->fs_ubo_sh = pipeline->graphics.fs_ubo_sh;
+         pvr_volcanic_copy_const_pool(hdr->fs_const_pool,
+                                      &hdr->fs_const_pool_count,
+                                      &hdr->fs_const_pool_sh_start,
+                                      pipeline->graphics.fs_const_pool,
+                                      pipeline->graphics.fs_const_pool_count,
+                                      pipeline->graphics.fs_const_pool_sh_start);
          hdr->fs_view_index = pipeline->graphics.fs_view_index;
          hdr->fs_entry_offset = pipeline->graphics.fs_entry_offset;
          hdr->fs_uses_w = pipeline->graphics.fs_uses_w;
@@ -11108,6 +11274,12 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.vs_usc_vtxins = sdata->common.vtxins;
       pipeline->graphics.vs_usc_vtxouts = sdata->vs.vtxouts;
       pipeline->graphics.vs_usc_shareds = sdata->common.shareds;
+      pvr_volcanic_copy_const_pool(pipeline->graphics.vs_const_pool,
+                                   &pipeline->graphics.vs_const_pool_count,
+                                   &pipeline->graphics.vs_const_pool_sh_start,
+                                   sdata->common.const_pool,
+                                   sdata->common.const_pool_count,
+                                   sdata->common.const_pool_sh_start);
       pipeline->graphics.vs_point_sampler = sdata->common.point_sampler;
       pipeline->graphics.vs_entry_offset = sdata->common.entry_offset;
       for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
@@ -11191,6 +11363,12 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.fs_usc_temps = sdata->common.temps;
       pipeline->graphics.fs_usc_coeffs = sdata->common.coeffs;
       pipeline->graphics.fs_usc_shareds = sdata->common.shareds;
+      pvr_volcanic_copy_const_pool(pipeline->graphics.fs_const_pool,
+                                   &pipeline->graphics.fs_const_pool_count,
+                                   &pipeline->graphics.fs_const_pool_sh_start,
+                                   sdata->common.const_pool,
+                                   sdata->common.const_pool_count,
+                                   sdata->common.const_pool_sh_start);
       pipeline->graphics.fs_point_sampler = sdata->common.point_sampler;
       pipeline->graphics.fs_entry_offset = sdata->common.entry_offset;
       pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
@@ -11920,6 +12098,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.vs_usc_vtxouts = hdr->vs_usc_vtxouts;
                      pipeline->graphics.vs_usc_shareds = hdr->vs_usc_shareds;
                      pipeline->graphics.vs_ubo_sh = hdr->vs_ubo_sh;
+                     pvr_volcanic_copy_const_pool(pipeline->graphics.vs_const_pool,
+                                                  &pipeline->graphics.vs_const_pool_count,
+                                                  &pipeline->graphics.vs_const_pool_sh_start,
+                                                  hdr->vs_const_pool,
+                                                  hdr->vs_const_pool_count,
+                                                  hdr->vs_const_pool_sh_start);
                      pipeline->graphics.vs_view_index = hdr->vs_view_index;
                      pipeline->graphics.vs_entry_offset = hdr->vs_entry_offset;
                      memcpy(pipeline->graphics.vs_desc_set_used, hdr->vs_desc_set_used,
@@ -11988,6 +12172,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.fs_usc_coeffs = hdr->fs_usc_coeffs;
                      pipeline->graphics.fs_usc_shareds = hdr->fs_usc_shareds;
                      pipeline->graphics.fs_ubo_sh = hdr->fs_ubo_sh;
+                     pvr_volcanic_copy_const_pool(pipeline->graphics.fs_const_pool,
+                                                  &pipeline->graphics.fs_const_pool_count,
+                                                  &pipeline->graphics.fs_const_pool_sh_start,
+                                                  hdr->fs_const_pool,
+                                                  hdr->fs_const_pool_count,
+                                                  hdr->fs_const_pool_sh_start);
                      pipeline->graphics.fs_view_index = hdr->fs_view_index;
                      pipeline->graphics.fs_entry_offset = hdr->fs_entry_offset;
                      pipeline->graphics.fs_uses_w = hdr->fs_uses_w;
@@ -12467,6 +12657,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.vs_usc_vtxins = sdata->common.vtxins;
          pipeline->graphics.vs_usc_vtxouts = sdata->vs.vtxouts;
          pipeline->graphics.vs_usc_shareds = sdata->common.shareds;
+         pvr_volcanic_copy_const_pool(pipeline->graphics.vs_const_pool,
+                                      &pipeline->graphics.vs_const_pool_count,
+                                      &pipeline->graphics.vs_const_pool_sh_start,
+                                      sdata->common.const_pool,
+                                      sdata->common.const_pool_count,
+                                      sdata->common.const_pool_sh_start);
          pipeline->graphics.vs_point_sampler = sdata->common.point_sampler;
          pipeline->graphics.vs_entry_offset = sdata->common.entry_offset;
          for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
@@ -12577,6 +12773,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.fs_usc_temps = sdata->common.temps;
          pipeline->graphics.fs_usc_coeffs = sdata->common.coeffs;
          pipeline->graphics.fs_usc_shareds = sdata->common.shareds;
+         pvr_volcanic_copy_const_pool(pipeline->graphics.fs_const_pool,
+                                      &pipeline->graphics.fs_const_pool_count,
+                                      &pipeline->graphics.fs_const_pool_sh_start,
+                                      sdata->common.const_pool,
+                                      sdata->common.const_pool_count,
+                                      sdata->common.const_pool_sh_start);
          pipeline->graphics.fs_point_sampler = sdata->common.point_sampler;
          pipeline->graphics.fs_entry_offset = sdata->common.entry_offset;
          pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
@@ -12796,6 +12998,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             gfx_hdr.vs_usc_vtxouts = pipeline->graphics.vs_usc_vtxouts;
             gfx_hdr.vs_usc_shareds = pipeline->graphics.vs_usc_shareds;
             gfx_hdr.vs_ubo_sh = pipeline->graphics.vs_ubo_sh;
+            pvr_volcanic_copy_const_pool(gfx_hdr.vs_const_pool,
+                                         &gfx_hdr.vs_const_pool_count,
+                                         &gfx_hdr.vs_const_pool_sh_start,
+                                         pipeline->graphics.vs_const_pool,
+                                         pipeline->graphics.vs_const_pool_count,
+                                         pipeline->graphics.vs_const_pool_sh_start);
             gfx_hdr.vs_view_index = pipeline->graphics.vs_view_index;
             gfx_hdr.vs_entry_offset = pipeline->graphics.vs_entry_offset;
             gfx_hdr.vertex_pds_info = pipeline->graphics.vertex_pds_info;
@@ -12841,6 +13049,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             gfx_hdr.fs_usc_coeffs = pipeline->graphics.fs_usc_coeffs;
             gfx_hdr.fs_usc_shareds = pipeline->graphics.fs_usc_shareds;
             gfx_hdr.fs_ubo_sh = pipeline->graphics.fs_ubo_sh;
+            pvr_volcanic_copy_const_pool(gfx_hdr.fs_const_pool,
+                                         &gfx_hdr.fs_const_pool_count,
+                                         &gfx_hdr.fs_const_pool_sh_start,
+                                         pipeline->graphics.fs_const_pool,
+                                         pipeline->graphics.fs_const_pool_count,
+                                         pipeline->graphics.fs_const_pool_sh_start);
             gfx_hdr.fs_view_index = pipeline->graphics.fs_view_index;
             gfx_hdr.fs_entry_offset = pipeline->graphics.fs_entry_offset;
             gfx_hdr.fs_uses_w = pipeline->graphics.fs_uses_w;

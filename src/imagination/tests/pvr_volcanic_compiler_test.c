@@ -7214,6 +7214,8 @@ static void test_volcanic_graphics_constant_moves(pco_ctx *ctx, mesa_shader_stag
    pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
    util_dynarray_init(&shader->binary, shader);
    shader->data.common.temps = 5;
+   /* Fill SH headroom to exercise the inline LIMM/SLOT fallback path. */
+   shader->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
    pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
    pco_block *block = pco_block_create(func);
    block->cf_node.parent = &func->cf_node;
@@ -7320,6 +7322,8 @@ static void test_volcanic_graphics_uvsw_slot_eviction_drain(pco_ctx *ctx)
    pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
    util_dynarray_init(&shader->binary, shader);
    shader->data.common.temps = 1;
+   /* Fill SH headroom so UVSW_WRITE literals exercise SLOT eviction/drain. */
+   shader->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
    pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
    pco_block *block = pco_block_create(func);
    block->cf_node.parent = &func->cf_node;
@@ -7369,6 +7373,62 @@ static void test_volcanic_graphics_uvsw_slot_eviction_drain(pco_ctx *ctx)
           output.src1.index == load.dst);
    expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 0);
    assert(stream.count == 0);
+   ralloc_free(nir.shader);
+}
+
+static void test_volcanic_graphics_sh_const_pool(pco_ctx *ctx,
+                                                 mesa_shader_stage stage,
+                                                 bool gpl_aux,
+                                                 bool is_internal,
+                                                 bool omit_ctrl_end)
+{
+   nir_builder nir = nir_builder_init_simple_shader(stage, pco_ctx_nir_options(ctx),
+                                                    "volcanic_graphics_sh_const_pool");
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   const unsigned base_shareds = 12U;
+   shader->data.common.temps = 5;
+   shader->data.common.shareds = base_shareds;
+   shader->is_internal = is_internal;
+   shader->data.volcanic.omit_ctrl_end = omit_ctrl_end;
+   if (stage == MESA_SHADER_VERTEX && gpl_aux)
+      shader->data.vs.gpl_prolog = true;
+   if (stage == MESA_SHADER_FRAGMENT && gpl_aux)
+      shader->data.fs.gpl_epilogue = true;
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *block = pco_block_create(func);
+   block->cf_node.parent = &func->cf_node;
+   list_addtail(&block->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+   const unsigned regs[] = { 64, 77, 78, 77, 64 };
+   for (unsigned i = 0; i < ARRAY_SIZE(regs); ++i)
+      pco_mbyp(&b, pco_ref_hwreg(i % 4, PCO_REG_CLASS_TEMP),
+               pco_ref_hwreg(regs[i], PCO_REG_CLASS_CONST));
+   if (stage == MESA_SHADER_FRAGMENT) {
+      pco_ref packed = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+      pco_pck(&b, packed, pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 4),
+              .pck_fmt = PCO_PCK_FMT_U8888, .scale = true, .rpt = 4);
+      pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), packed, .end = true);
+   } else {
+      pco_uvsw_write_emit_endtask(&b, pco_ref_hwreg(0, PCO_REG_CLASS_TEMP),
+                                  pco_ref_imm8(0));
+      pco_nop(&b, .end = true);
+   }
+
+   assert(pco_encode_volcanic_shader(ctx, shader));
+   if (gpl_aux || is_internal || omit_ctrl_end) {
+      assert(shader->data.common.const_pool_count == 0U);
+      assert(shader->data.common.shareds == base_shareds);
+   } else {
+      /* SC(1.0) stays out of the pool; duplicate c77 shares one SH slot. */
+      assert(shader->data.common.const_pool_sh_start == base_shareds);
+      assert(shader->data.common.const_pool_count == 2U);
+      assert(shader->data.common.const_pool[0] == 0x3e000000U);
+      assert(shader->data.common.const_pool[1] == 0x3d800000U);
+      assert(shader->data.common.shareds == base_shareds + 2U);
+      assert(shader->data.common.shareds <= 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM);
+   }
    ralloc_free(nir.shader);
 }
 
@@ -8206,6 +8266,8 @@ static void test_volcanic_smp_coordinate_lifetime(pco_ctx *ctx)
       pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
       util_dynarray_init(&shader->binary, shader);
       shader->data.common.temps = 16;
+      /* Fill SH headroom so the literal exercises the post-SMP LIMM path. */
+      shader->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
       pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
       pco_block *block = pco_block_create(func);
       block->cf_node.parent = &func->cf_node;
@@ -13841,10 +13903,12 @@ static void test_volcanic_graphics_codegen_perf(pco_ctx *ctx)
       test_check(st.dma_ld_ops == 2U && st.uvsw_write_ops == 10U &&
                     st.uvsw_endtask_ops == 1U,
                  "perf_mvp_vs exact op mix");
-      /* UVSW_WRITE leaves W1 armed for later exports and drains W1 once before ENDTASK. */
+      /* UVSW_WRITE leaves W1 armed for later exports and drains W1 once before ENDTASK.
+       * The SH-pooled literal adds one staging wait fence (+1 vs inline LIMM).
+       */
       test_check(st.instrs <= 40U && st.dwords <= 72U && st.temps <= 20U &&
                     st.wf_drain_nops <= 1U && st.d0_drain_nops == 0U &&
-                    st.fw_waits <= 24U,
+                    st.fw_waits <= 25U,
                  "perf_mvp_vs codegen budget");
       ralloc_free(b.shader);
    }
@@ -19473,6 +19537,14 @@ int main(void)
    test_volcanic_graphics_constant_moves(volcanic_ctx, MESA_SHADER_VERTEX);
    test_volcanic_graphics_uvsw_slot_eviction_drain(volcanic_ctx);
    test_volcanic_graphics_constant_moves(volcanic_ctx, MESA_SHADER_FRAGMENT);
+   test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_VERTEX, false, false, false);
+   test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_VERTEX, true, false, false);
+   test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_VERTEX, false, true, false);
+   test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_VERTEX, false, false, true);
+   test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_FRAGMENT, false, false, false);
+   test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_FRAGMENT, true, false, false);
+   test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_FRAGMENT, false, true, false);
+   test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_FRAGMENT, false, false, true);
    test_volcanic_shader_constants(volcanic_ctx);
    test_volcanic_view_index(volcanic_ctx);
    test_volcanic_half_blend(volcanic_ctx);
@@ -20549,6 +20621,8 @@ int main(void)
       pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
       util_dynarray_init(&shader->binary, shader);
       shader->data.common.temps = 2;
+      /* Fill SH headroom to exercise IMAD distinct-SLOT literal fallback. */
+      shader->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
       pco_builder b = volcanic_test_entrypoint(shader);
       const pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
       const pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
@@ -20597,6 +20671,8 @@ int main(void)
       pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
       util_dynarray_init(&shader->binary, shader);
       shader->data.common.temps = 6;
+      /* Fill SH headroom to exercise 5-constant SLOT rotation fallback. */
+      shader->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
       pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
       pco_block *block = pco_block_create(func);
       block->cf_node.parent = &func->cf_node;
@@ -22727,6 +22803,9 @@ int main(void)
       bool slot_valid[16] = { false };
       uint32_t temp_val[256] = { 0 };
       bool temp_valid[256] = { false };
+      uint32_t int_val[8] = { 0 };
+      bool int_valid[8] = { false };
+      const pco_common_data *common = &sh->data.common;
 
       for (unsigned w = 0, len; w < count; w += len) {
          len = pco_volcanic_packet_len(words + w, count - w);
@@ -22774,7 +22853,26 @@ int main(void)
                           iv.src0.index < 256U && temp_valid[iv.src0.index]) {
                   temp_val[iv.dst0.index] = temp_val[iv.src0.index];
                   temp_valid[iv.dst0.index] = true;
+               } else if (iv.src0.bank == PCO_VOLCANIC_BANK_SH &&
+                          iv.src0.index >= common->const_pool_sh_start &&
+                          iv.src0.index < common->const_pool_sh_start +
+                                             common->const_pool_count) {
+                  temp_val[iv.dst0.index] =
+                     common->const_pool[iv.src0.index - common->const_pool_sh_start];
+                  temp_valid[iv.dst0.index] = true;
                }
+            } else if (iv.alu_mode == PCO_VOLCANIC_INT_MODE_ALU &&
+                       iv.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+                       iv.src0.bank == PCO_VOLCANIC_BANK_SC && iv.src0.index == 0U &&
+                       iv.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL &&
+                       iv.dst0.index < 8U &&
+                       iv.src1.bank == PCO_VOLCANIC_BANK_SH &&
+                       iv.src1.index >= common->const_pool_sh_start &&
+                       iv.src1.index < common->const_pool_sh_start +
+                                          common->const_pool_count) {
+               int_val[iv.dst0.index] =
+                  common->const_pool[iv.src1.index - common->const_pool_sh_start];
+               int_valid[iv.dst0.index] = true;
             }
          } else if (pco_volcanic_decode_bit(words + w, len, &bv, NULL)) {
             sr_srcs[n_sr++] = bv.src0;
@@ -22788,6 +22886,17 @@ int main(void)
                } else if (bv.src1.bank == PCO_VOLCANIC_BANK_SC &&
                           bv.src1.index < PCO_VOLCANIC_SC_COUNT) {
                   temp_val[bv.dst0.index] = pco_volcanic_sc_table[bv.src1.index];
+                  temp_valid[bv.dst0.index] = true;
+               } else if (bv.src1.bank == PCO_VOLCANIC_BANK_INTERNAL &&
+                          bv.src1.index < 8U && int_valid[bv.src1.index]) {
+                  temp_val[bv.dst0.index] = int_val[bv.src1.index];
+                  temp_valid[bv.dst0.index] = true;
+               } else if (bv.src1.bank == PCO_VOLCANIC_BANK_SH &&
+                          bv.src1.index >= common->const_pool_sh_start &&
+                          bv.src1.index < common->const_pool_sh_start +
+                                             common->const_pool_count) {
+                  temp_val[bv.dst0.index] =
+                     common->const_pool[bv.src1.index - common->const_pool_sh_start];
                   temp_valid[bv.dst0.index] = true;
                }
             }
@@ -22804,7 +22913,18 @@ int main(void)
                   bv.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
                   bv.src0.index < 256U && temp_valid[bv.src0.index] &&
                   temp_val[bv.src0.index] == PVR_FS_META_SAMPLE_SHADING;
-               if (is_sc_26 || is_slot_26 || is_temp_26)
+               const bool is_int_26 =
+                  bv.src0.bank == PCO_VOLCANIC_BANK_INTERNAL &&
+                  bv.src0.index < 8U && int_valid[bv.src0.index] &&
+                  int_val[bv.src0.index] == PVR_FS_META_SAMPLE_SHADING;
+               const bool is_sh_26 =
+                  bv.src0.bank == PCO_VOLCANIC_BANK_SH &&
+                  bv.src0.index >= common->const_pool_sh_start &&
+                  bv.src0.index < common->const_pool_sh_start +
+                                     common->const_pool_count &&
+                  common->const_pool[bv.src0.index - common->const_pool_sh_start] ==
+                     PVR_FS_META_SAMPLE_SHADING;
+               if (is_sc_26 || is_slot_26 || is_temp_26 || is_int_26 || is_sh_26)
                   saw_ubfe_lsr_26 = true;
             }
          }
@@ -23380,10 +23500,13 @@ int main(void)
             }
          }
          shader->data.common.temps = next_t;
+         /* Fill SH headroom to exercise the direct LIMM/SLOT fallback path. */
+         const unsigned base_sh = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+         shader->data.common.shareds = base_sh;
          test_check(pco_encode_volcanic_shader(volcanic_ctx, shader),
                     "volcanic_direct_limm_opt encode OK");
          test_check(shader->data.common.const_pool_count == 0U &&
-                    shader->data.common.shareds == 0U,
+                    shader->data.common.shareds == base_sh,
                     "volcanic_direct_limm_opt uses zero extra shared regs");
 
          const uint32_t *words = pco_shader_binary_data(shader);
@@ -23446,6 +23569,8 @@ int main(void)
          pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
          util_dynarray_init(&shader->binary, shader);
          shader->data.common.temps = 8;
+         /* Fill SH headroom to exercise slot_const reuse and COND invalidation. */
+         shader->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
          pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
          pco_block *block = pco_block_create(func);
          block->cf_node.parent = &func->cf_node;
@@ -25226,7 +25351,8 @@ int main(void)
                pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
                util_dynarray_init(&shader->binary, shader);
                shader->data.common.temps = 16U;
-               shader->data.common.shareds = 16U;
+               shader->data.common.shareds =
+                  (mode == 3U) ? (512U - PCO_VOLCANIC_CONST_POOL_HEADROOM) : 16U;
                pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
                pco_block *b0 = pco_block_create(func);
                b0->cf_node.parent = &func->cf_node;
@@ -25504,6 +25630,8 @@ int main(void)
                pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
                util_dynarray_init(&shader->binary, shader);
                shader->data.common.temps = 12U;
+               /* Fill SH headroom to exercise slot_const LRU fallback. */
+               shader->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
                pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
                pco_block *b0 = pco_block_create(func);
                b0->cf_node.parent = &func->cf_node;

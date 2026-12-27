@@ -12050,6 +12050,14 @@ pvr_volcanic_build_stage_sh_pds_slow(
                                    : pipe->graphics.vs_view_index;
    const pco_gfx_ubo_sh *ubo_sh = fragment ? &pipe->graphics.fs_ubo_sh
                                            : &pipe->graphics.vs_ubo_sh;
+   const uint32_t *const_pool = fragment ? pipe->graphics.fs_const_pool
+                                         : pipe->graphics.vs_const_pool;
+   const uint32_t const_pool_count =
+      fragment ? pipe->graphics.fs_const_pool_count
+               : pipe->graphics.vs_const_pool_count;
+   const uint32_t const_pool_sh_start =
+      fragment ? pipe->graphics.fs_const_pool_sh_start
+               : pipe->graphics.vs_const_pool_sh_start;
    const struct vk_pipeline_layout *pipe_layout = pipe->layout;
    struct pvr_volcanic_stage_desc_template *tmpls =
       fragment ? caches->fs_desc_tmpl : caches->vs_desc_tmpl;
@@ -12273,6 +12281,16 @@ pvr_volcanic_build_stage_sh_pds_slow(
       if (!pvr_volcanic_write_shared_desc(cmd_buffer, pipe_layout, &ubo_sh->descs[d],
                                           zero_va, sh_buf, total_sh_dw))
          return false;
+   }
+   if (const_pool_count > 0U) {
+      if (const_pool_count > PCO_VOLCANIC_MAX_CONST_POOL ||
+          const_pool_sh_start > total_sh_dw ||
+          const_pool_count > total_sh_dw - const_pool_sh_start) {
+         cmd_buffer->status = vk_error(device, VK_ERROR_UNKNOWN);
+         return false;
+      }
+      memcpy(sh_buf + const_pool_sh_start, const_pool,
+             const_pool_count * sizeof(uint32_t));
    }
 
    if (use_template) {
@@ -12531,8 +12549,10 @@ static bool pvr_volcanic_build_stage_sh_pds(
              !pipe->graphics.fs_point_sampler.count &&
              !pipe->graphics.fs_ia_sampler.count &&
              !meta_count &&
-             !pipe->graphics.fs_front_face_op_count)
-          : (!pipe->graphics.vs_point_sampler.count && !meta_count));
+             !pipe->graphics.fs_front_face_op_count &&
+             !pipe->graphics.fs_const_pool_count)
+          : (!pipe->graphics.vs_point_sampler.count && !meta_count &&
+             !pipe->graphics.vs_const_pool_count));
    if (stage_push_only) {
       struct pvr_volcanic_vs_push_upload *push =
          fragment ? &caches->fs_push : &caches->vs_push;
