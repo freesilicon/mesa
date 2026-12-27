@@ -3902,7 +3902,9 @@ static bool vemit_try_rename_w0_to_w1(struct vemit_ctx *vc);
 
 /* Prepare a D0-fenced instruction: rename an active W0 ALU chain to W1 before
  * draining async D0 ops whenever !d0_waited_wf1, so the CTRL.NOP D0 drain does
- * not break chain recovery and force a second W0 CTRL.NOP.
+ * not break chain recovery and force a second W0 CTRL.NOP. If W0 cannot be
+ * renamed (e.g. a FOP W2->sf0 chained across an async SMP), drain both W0 and
+ * D0 in a single CTRL.NOP (fence_wait=1, fence_set=1).
  */
 static bool vemit_prepare_desched_d0(struct vemit_ctx *vc,
                                      bool drain_uvsw_d0,
@@ -3910,8 +3912,25 @@ static bool vemit_prepare_desched_d0(struct vemit_ctx *vc,
 {
    if (can_rename && (!drain_uvsw_d0 || !vc->uvsw_d0_pending || !vc->d0_waited_wf1))
       vemit_try_rename_w0_to_w1(vc);
-   if (drain_uvsw_d0 && vc->uvsw_d0_pending && !vemit_drain_uvsw_d0(vc))
-      return false;
+   if (drain_uvsw_d0 && vc->uvsw_d0_pending) {
+      if (can_rename && vc->active_wf == 1U && !vc->d0_waited_wf1 &&
+          !vc->wf0_from_mov_d0 && vc->wf_batch_limit) {
+         vc->shader->data.volcanic.ctrl_nops++;
+         uint32_t words[4];
+         unsigned len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+            .op = PCO_VOLCANIC_CTRL_NOP,
+            .fence_wait = 1U,
+            .fence_set = 1U,
+         }, words);
+         vemit_clear_wait(vc, 1U);
+         vemit_clear_slot_ctrl_fence(vc, 1U);
+         vc->wf_tail.fence = 0;
+         vemit_clear_d0_state(vc);
+         return vemit_append_words(vc, words, len);
+      }
+      if (!vemit_drain_uvsw_d0(vc))
+         return false;
+   }
    if (can_rename && vc->active_wf == 1U)
       vemit_try_rename_w0_to_w1(vc);
    return true;
@@ -3921,16 +3940,21 @@ static bool vemit_af32(struct vemit_ctx *vc, struct pco_volcanic_af32 a)
 {
    /* ISA_AF32 is strictly Desched-Fenced (identical to DMA.LD): only D0
     * (PCO_VOLCANIC_SF_1) is legal, paired with fence_set=1 (self-desched wait
-    * on D0) and active_wf=0 (consumer fw=0). Drain any conflicting W0 wait
-    * fence via CTRL.NOP first.
+    * on D0) and active_wf=0 (consumer fw=0). When no async D0 op (including
+    * UVSW_WRITE) conflicts with AF32's operands, let AF32's own D0 fence_set=1
+    * drain it.
     */
-   if (!vemit_prepare_desched_d0(vc, true, !a.fence_wait))
-      return false;
-   if (!vc->wf_batch_limit && !vemit_drain_desched_conflict(vc, 1U))
-      return false;
    const struct vwf_access access = {
       .src = { VWF_REG(a.src) }, .dst = { VWF_REG(a.dst) },
    };
+   const bool drain_d0 = vc->uvsw_d0_pending &&
+                         (!vc->wf_batch_limit ||
+                          vemit_uvsw_d0_conflict(vc, &access));
+   if (!vemit_prepare_desched_d0(vc, drain_d0, !a.fence_wait))
+      return false;
+   if (!vc->wf_batch_limit && !vemit_drain_desched_conflict(vc, 1U))
+      return false;
+   const bool had_d0_waited_wf1 = vc->d0_waited_wf1;
    uint8_t prod_wf;
    if (!vemit_wf_issue(vc, a.cc, &access, false, false, false, 1, NULL,
                         &a.fence_wait, &prod_wf))
@@ -3939,7 +3963,14 @@ static bool vemit_af32(struct vemit_ctx *vc, struct pco_volcanic_af32 a)
    a.fence_set = 1U;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_af32(&a, w);
-   return vemit_append_words(vc, w, len);
+   if (!vemit_append_words(vc, w, len))
+      return false;
+   if (vc->uvsw_d0_pending) {
+      if (had_d0_waited_wf1)
+         vemit_clear_slot_ctrl_fence(vc, 2U);
+      vemit_clear_d0_state(vc);
+   }
+   return true;
 }
 
 static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
@@ -7531,10 +7562,12 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       }
    }
 
-   /* Local loads use D0 and local stores use W0. Drain pending wait fences so
-    * LDMOV/STMOV never carries a wait of its own (fence_wait == 0).
+   /* Local loads use D0 and emit directly with fence_wait == 0; drain pending
+    * wait fences for LDMOV and legacy mode. Under scoreboard wait fences,
+    * STMOV delegates to vemit_mov() -> vemit_wf_issue() to carry fence_wait
+    * and ping-pong W0/W1.
     */
-   if (vc->active_wf) {
+   if ((load || !vc->wf_batch_limit) && vc->active_wf) {
       if (vc->wf_batch_limit) {
          if (!vemit_wf_nop(vc, vc->active_wf))
             return false;
