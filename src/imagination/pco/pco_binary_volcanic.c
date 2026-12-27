@@ -4620,7 +4620,8 @@ static bool vemit_try_rename_w0_to_w1(struct vemit_ctx *vc)
    return true;
 }
 
-static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
+static bool vemit_dma_ex(struct vemit_ctx *vc, struct pco_volcanic_dma d,
+                         unsigned max_burst_dwords)
 {
    vc->p0_valid = false;
    const bool batch = vemit_can_batch_load(vc, &d);
@@ -4650,7 +4651,8 @@ static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
       return false;
    }
    const unsigned burst = d.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM && d.burst_bytes.index
-      ? DIV_ROUND_UP(d.burst_bytes.index, 4U) : 512U;
+      ? DIV_ROUND_UP(d.burst_bytes.index, 4U)
+      : (max_burst_dwords ? max_burst_dwords : 512U);
    const unsigned elems = d.elem_count.bank == PCO_VOLCANIC_BANK_IMM
       ? MAX2(d.elem_count.index, 1) : 256;
    const bool store = d.op == PCO_VOLCANIC_DMA_ST;
@@ -4695,6 +4697,11 @@ static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
       return vemit_append_words(vc, w, len);
    vemit_batch_load(vc, &d);
    return vemit_append_packet(vc, w, len);
+}
+
+static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
+{
+   return vemit_dma_ex(vc, d, 0U);
 }
 
 /* MEMBARRIER3 orders and drains earlier MCU accesses. MEMBARRIER2 also drops
@@ -7419,9 +7426,17 @@ static void vemit_flip_load_fence(const struct vemit_ctx *vc, struct pco_volcani
    }
 }
 
+static bool vemit_bit_lut2(struct vemit_ctx *vc,
+                           enum pco_volcanic_cc cc,
+                           uint16_t lut16,
+                           struct pco_volcanic_reg dst,
+                           struct pco_volcanic_reg s0,
+                           struct pco_volcanic_reg s1);
+
 /* Load up to 4 dwords of one 16-byte block. Lanes with the whole block in
- * bounds load them at once. In the others, load each dword which is in bounds,
- * and zero the rest. Usually there are none, and a branch skips that.
+ * bounds load them at once. In the others, zero dst and issue one DMA.LD with
+ * burst_bytes clamped to the in-bounds dword-aligned prefix. Usually there are
+ * none, and a branch skips that.
  */
 static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
                            unsigned dwords, struct pco_volcanic_reg offset,
@@ -7439,8 +7454,8 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
       return false;
 
    /* Preserve non-clobbered slot_const entries across the closed internal
-    * CNDST -> CTRL.BR -> per-dword fallback -> CNDEND diamond. Do not restore
-    * fences, p0_valid, or any other block cache.
+    * CNDST -> CTRL.BR -> dynamic-burst fallback -> CNDEND diamond. Do not
+    * restore fences, p0_valid, or any other block cache.
     */
    struct vslot_const_entry saved_slot_const[ARRAY_SIZE(vc->slot_const)];
    memcpy(saved_slot_const, vc->slot_const, sizeof(saved_slot_const));
@@ -7468,17 +7483,50 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
    if (!vemit_ctrl(vc, br))
       return false;
 
-   /* The result can overlap with all of the inputs. */
-   struct pco_volcanic_reg start = pco_vreg(dst.bank, dst.index + dwords - 1U);
-   if (vreg_overlap(limit, 1, dst, dwords)) {
-      const struct pco_volcanic_reg src = limit;
-      if (!vemit_alloc_scratch_temp(vc, &limit) ||
-          !vemit_reg_copy(vc, cc, limit, src, false, false, false))
+   /* Compute avail = (offset < limit) ? min((limit - offset) & ~3, dwords * 4) : 0
+    * while offset, limit, and dst are still intact. Hardware rounds sub-dword
+    * DMA.LD bursts up to full dwords, so clear the low 2 bits before clamping.
+    */
+   const struct pco_volcanic_reg zero = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+   struct pco_volcanic_reg avail, sc_3, max_b;
+   if (!vemit_alloc_scratch_temp(vc, &avail) ||
+       !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, avail,
+                      limit, false, false, offset, true, false) ||
+       !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LESS,
+                            offset, false, false, limit, false, false) ||
+       !vemit_fmov_raw(vc, PCO_VOLCANIC_CC_NOT_P0, avail, zero,
+                       false, false, false) ||
+       !vemit_const_u32_ex(vc, 3U, true, &sc_3) ||
+       !vemit_bit_lut2(vc, cc, 0x2222U, avail, avail, sc_3))
+      return false;
+   if (dwords == 3U) {
+      /* Clamp to 12 without CTRL.LIMM 0xc (avoids SLOT clobber): since avail
+       * is 4-byte aligned, avail < 12 iff avail <= 8 (SC[46]), and on NOT_P0
+       * materialize 12 as 8 + 4 (SC[46] + SC[61]).
+       */
+      struct pco_volcanic_reg sc_4;
+      if (!vemit_const_u32_ex(vc, 8U, true, &max_b) ||
+          !vemit_const_u32_ex(vc, 4U, true, &sc_4) ||
+          !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LEQUAL,
+                               avail, false, false, max_b, false, false) ||
+          !vemit_bit_mov(vc, PCO_VOLCANIC_CC_NOT_P0, avail, max_b) ||
+          !vemit_int_add(vc, PCO_VOLCANIC_CC_NOT_P0, PCO_VOLCANIC_INT_FMT_U32, avail,
+                         avail, false, false, sc_4, false, false))
+         return false;
+   } else {
+      if (!vemit_const_u32_ex(vc, dwords * 4U, true, &max_b) ||
+          !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LESS,
+                               avail, false, false, max_b, false, false) ||
+          /* Bitwise copy avoids FTZ on subnormal byte counts (8, 16). */
+          !vemit_bit_mov(vc, PCO_VOLCANIC_CC_NOT_P0, avail, max_b))
          return false;
    }
+
+   /* Inputs are never mutated in place; only save address operands that overlap
+    * dst before zeroing dst[0..dwords-1].
+    */
    const bool temp_addr = ld.addr_off.bank == PCO_VOLCANIC_BANK_NONE;
-   const bool shared_offset = !temp_addr && ld.addr_off.index == offset.index;
-   if (temp_addr) {
+   if (temp_addr && vreg_overlap(ld.addr_base, 2, dst, dwords)) {
       struct pco_volcanic_reg pair;
       if (!vemit_get_even_temp_pair(vc, &pair) ||
           !vemit_reg_copy(vc, cc, pair, ld.addr_base, false, false, false) ||
@@ -7487,86 +7535,29 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
                           false, false, false))
          return false;
       ld.addr_base = pair;
-   } else if (!shared_offset) {
+   } else if (!temp_addr && vreg_overlap(ld.addr_off, 1, dst, dwords)) {
       const struct pco_volcanic_reg src = ld.addr_off;
       if (!vemit_alloc_scratch_temp(vc, &ld.addr_off) ||
           !vemit_reg_copy(vc, cc, ld.addr_off, src, false, false, false))
          return false;
    }
-   bool skip_first_add = false;
-   unsigned base_shift = 0U;
-   if (dwords == 4U &&
-       dst.bank == PCO_VOLCANIC_BANK_TEMP &&
-       offset.bank == PCO_VOLCANIC_BANK_TEMP &&
-       offset.index != start.index) {
-      /* Shift the fallback base to start = offset + 4 (SC[61]) so iterations
-       * i = 1..3 use hardware SC offsets {0, 4, 8} instead of loading 0xc
-       * via LIMM/SH, while i = 0 uses dst[0] directly without a ping-pong copy.
-       * Modular 32-bit addition preserves ((offset + 4) + 4*(i - 1)) == offset + 4*i.
-       */
-      struct pco_volcanic_reg four;
-      if (offset.index != dst.index &&
-          !vemit_reg_copy(vc, cc, dst, offset, false, false, false))
+
+   for (unsigned i = 0; i < dwords; ++i) {
+      if (!vemit_fmov_raw(vc, cc, pco_vreg(dst.bank, dst.index + i), zero,
+                          false, false, false))
          return false;
-      if (!vemit_const_u32_ex(vc, 4U, start.bank != PCO_VOLCANIC_BANK_TEMP, &four) ||
-          !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, start, offset,
-                         false, false, four, false, false))
-         return false;
-      skip_first_add = true;
-      base_shift = 4U;
-   } else if (dwords >= 2U &&
-              dst.bank == PCO_VOLCANIC_BANK_TEMP &&
-              offset.bank == PCO_VOLCANIC_BANK_TEMP &&
-              !vreg_overlap(offset, 1, dst, dwords)) {
-      start = offset;
-   } else {
-      if (!vemit_reg_copy(vc, cc, start, offset, false, false, false))
-         return false;
-      if (dwords >= 2U &&
-          dst.bank == PCO_VOLCANIC_BANK_TEMP &&
-          offset.bank == PCO_VOLCANIC_BANK_TEMP &&
-          offset.index == dst.index)
-         skip_first_add = true;
    }
 
-   ld.burst_bytes.index = 4;
-   for (unsigned i = 0; i < dwords; ++i) {
-      ld.dst = pco_vreg(dst.bank, dst.index + i);
-      if (i && !shared_offset) {
-         /* Advance the address, with a carry if it has 64 bits. */
-         struct pco_volcanic_reg *lo = temp_addr ? &ld.addr_base : &ld.addr_off;
-         const struct pco_volcanic_reg hi = pco_vreg(lo->bank, lo->index + 1U);
-         struct pco_volcanic_reg four;
-         if (!vemit_const_u32_ex(vc, 4, lo->bank != PCO_VOLCANIC_BANK_TEMP, &four) ||
-             !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, *lo, *lo, false, false,
-                            four, false, false) ||
-             (temp_addr &&
-              (!vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LESS,
-                                    *lo, false, false, four, false, false) ||
-               !vemit_int_add(vc, PCO_VOLCANIC_CC_P0, PCO_VOLCANIC_INT_FMT_U32, hi, hi,
-                              false, false, pco_vreg(PCO_VOLCANIC_BANK_SC, 33) /* 1 */,
-                              false, false))))
-            return false;
-      }
-      if (!skip_first_add || i > 0U) {
-         struct pco_volcanic_reg add;
-         if (!vemit_const_u32_ex(vc, 4U * i - base_shift,
-                                 ld.dst.bank != PCO_VOLCANIC_BANK_TEMP, &add) ||
-             !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, ld.dst, start, false, false,
-                            add, false, false))
-            return false;
-      }
-      if (!vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LESS,
-                               ld.dst, false, false, limit, false, false) ||
-          !vemit_fmov_raw(vc, PCO_VOLCANIC_CC_NOT_P0, ld.dst,
-                          pco_vreg(PCO_VOLCANIC_BANK_SC, 0), false, false, false))
-         return false;
-      if (shared_offset)
-         ld.addr_off = ld.dst;
-      vemit_flip_load_fence(vc, &ld);
-      if (!vemit_dma(vc, ld))
-         return false;
-   }
+   /* Gate DMA.LD on avail != 0 so burst_bytes is always in {4, 8, ..., dwords*4}. */
+   if (!vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_NOTEQUAL,
+                            avail, false, false, zero, false, false))
+      return false;
+   ld.dst = dst;
+   ld.cc = PCO_VOLCANIC_CC_P0;
+   ld.burst_bytes = avail;
+   vemit_flip_load_fence(vc, &ld);
+   if (!vemit_dma_ex(vc, ld, dwords))
+      return false;
 
    /* The taken branch already waited the CNDST fence. Fallthrough CNDEND can
     * absorb a leftover slot/EMC wait instead of a CTRL.NOP drain.

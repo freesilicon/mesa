@@ -13993,15 +13993,20 @@ static void test_volcanic_block_loads(pco_ctx *ctx)
          assert(len);
          if (pco_volcanic_decode_dma(words + pos, len, &dma, NULL)) {
             assert(dma.op == PCO_VOLCANIC_DMA_LD && dma.cc == PCO_VOLCANIC_CC_P0);
-            block = dma.burst_bytes.index != 4;
+            const bool is_dyn = dma.burst_bytes.bank == PCO_VOLCANIC_BANK_TEMP;
+            block = !is_dyn && dma.burst_bytes.index != 4;
             blocks += block;
-            dwords += !block;
-            if (block)
-               assert(dma.burst_bytes.index == 4 * cases[i].dwords);
-            else
-               assert(!cases[i].dwords || pos < join);
+            dwords += is_dyn || (!block && !is_dyn);
+            if (block) {
+               assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                      dma.burst_bytes.index == 4 * cases[i].dwords);
+            } else if (is_dyn) {
+               assert(cases[i].dwords && pos < join);
+            } else {
+               assert(!cases[i].dwords);
+            }
          } else if (pco_volcanic_decode_cond(words + pos, len, &cond, NULL)) {
-            /* The per-dword path ends right before the mask is restored. */
+            /* The dynamic-burst path ends right before the mask is restored. */
             if (block)
                assert(cond.op == PCO_VOLCANIC_COND_CNDST && cond.cc2 == 3);
             if (cond.op == PCO_VOLCANIC_COND_CNDEND) {
@@ -14024,7 +14029,7 @@ static void test_volcanic_block_loads(pco_ctx *ctx)
          }
       }
       assert(blocks == (cases[i].dwords != 0));
-      assert(dwords == (cases[i].dwords ? cases[i].dwords : util_bitcount(cases[i].mask)));
+      assert(dwords == (cases[i].dwords ? 1U : (unsigned)util_bitcount(cases[i].mask)));
       assert(!cases[i].dwords || limms == 2);
       ralloc_free(b.shader);
    }
@@ -14102,14 +14107,15 @@ static void test_volcanic_ssbo_block_loads(pco_ctx *ctx, bool is_volatile)
       /* The offset is part of the 64-bit address. */
       assert(dma.addr_base.bank == PCO_VOLCANIC_BANK_TEMP && !(dma.addr_base.index & 1));
       assert(dma.addr_off.bank == PCO_VOLCANIC_BANK_NONE);
-      if (dma.burst_bytes.index == 4)
+      if (dma.burst_bytes.bank == PCO_VOLCANIC_BANK_TEMP ||
+          dma.burst_bytes.index == 4)
          dwords++;
       else if (dma.burst_bytes.index == 16)
          blocks++;
    }
    assert(descs == 1);
    assert(blocks == (is_volatile ? 0 : 2));
-   assert(dwords == 8);
+   assert(dwords == (is_volatile ? 8 : 2));
    ralloc_free(b.shader);
 }
 
@@ -14198,8 +14204,8 @@ static void test_volcanic_graphics_codegen_perf(pco_ctx *ctx)
       pco_encode_ir(ctx, shader);
       struct volcanic_gfx_stats st;
       validate_and_measure_volcanic_gfx(shader, &st, "gfx static UBO");
-      /* The whole block, and each dword for lanes in which it ends early. */
-      assert(st.dma_ld_ops == (promote ? 0 : 5));
+      /* The whole block, and one dynamic-burst load for lanes where it ends early. */
+      assert(st.dma_ld_ops == (promote ? 0 : 2));
       ralloc_free(b.shader);
    }
 
@@ -21062,6 +21068,7 @@ static void test_volcanic_mov_d0_d1_rename(pco_ctx *ctx);
 static void test_volcanic_loop_break_pred(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
+static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
@@ -21254,6 +21261,7 @@ int main(void)
    test_volcanic_loop_break_pred(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
+   test_volcanic_ld_block_dyn_burst(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);
@@ -23515,10 +23523,9 @@ int main(void)
                        "partial UBO block promotion op counts match");
             pco_process_ir(volcanic_ctx, sh);
             pco_encode_ir(volcanic_ctx, sh);
-            /* vemit_ld_block emits 1 fast-path burst + 1 scalar DMA per dword. */
+            /* vemit_ld_block emits 1 fast-path burst + 1 dynamic-burst fallback. */
             unsigned expect_dma = cases[ci].expect_bounded +
-                                  (cases[ci].expect_block ?
-                                      1U + cases[ci].expect_block_chans : 0U);
+                                  (cases[ci].expect_block ? 2U : 0U);
             test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK &&
                           pco_shader_data(sh)->volcanic.dma_loads == expect_dma,
                        "partial UBO block promotion encode OK and dma_loads exact");
@@ -27664,9 +27671,8 @@ int main(void)
                const unsigned count = pco_shader_binary_size(shader) / sizeof(uint32_t);
                validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
 
-               unsigned limm_12 = 0U, dma_lds = 0U;
-               bool saw_br = false, saw_pingpong = false, saw_base_shift = false;
-               bool saw_disjoint_copy = false, saw_disjoint_direct = false;
+               unsigned limm_12 = 0U, dma_lds = 0U, dyn_lds = 0U;
+               bool saw_br = false;
                for (unsigned off = 0U; off < count;) {
                   unsigned len = pco_volcanic_packet_len(words + off, count - off);
                   enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
@@ -27680,47 +27686,18 @@ int main(void)
                   } else if (fam == PCO_VOLCANIC_FAM_DMA) {
                      struct pco_volcanic_dma d = { 0 };
                      assert(pco_volcanic_decode_dma(words + off, count - off, &d, NULL));
-                     if (d.op == PCO_VOLCANIC_DMA_LD)
+                     if (d.op == PCO_VOLCANIC_DMA_LD) {
                         dma_lds++;
-                  } else if (saw_br && fam == PCO_VOLCANIC_FAM_INT) {
-                     struct pco_volcanic_int iv = { 0 };
-                     assert(pco_volcanic_decode_int(words + off, count - off, &iv, NULL));
-                     if (iv.op == PCO_VOLCANIC_INT_TEST_NONE &&
-                         iv.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
-                         iv.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
-                         iv.src0.bank == PCO_VOLCANIC_BANK_TEMP) {
-                        if (iv.dst0.index == 4U && iv.src0.index == 7U &&
-                            iv.src1.bank == PCO_VOLCANIC_BANK_SC && iv.src1.index == 0U)
-                           saw_pingpong = true;
-                        if (iv.dst0.index == 7U && iv.src0.index == off_reg &&
-                            iv.src1.bank == PCO_VOLCANIC_BANK_SC &&
-                            iv.src1.index < PCO_VOLCANIC_SC_COUNT &&
-                            pco_volcanic_sc_table[iv.src1.index] == 4U)
-                           saw_base_shift = true;
-                        if (iv.dst0.index == 5U && iv.src0.index == 12U &&
-                            iv.src1.bank == PCO_VOLCANIC_BANK_SC && iv.src1.index == 0U)
-                           saw_disjoint_copy = true;
-                        if (iv.dst0.index == 4U && iv.src0.index == 12U &&
-                            iv.src1.bank == PCO_VOLCANIC_BANK_SC && iv.src1.index == 0U)
-                           saw_disjoint_direct = true;
+                        if (saw_br && d.burst_bytes.bank == PCO_VOLCANIC_BANK_TEMP)
+                           dyn_lds++;
                      }
                   }
                   off += len;
                }
-               test_check(dma_lds == dwords + 1U, "9a emits 1 full + dwords fallback DMA.LDs");
-               if (mode == 0U) {
-                  test_check(limm_12 == 0U && !saw_pingpong && saw_base_shift,
-                             "9a 4-dw offset==dst[0] eliminates ping-pong and LIMM 0xc");
-               } else if (mode == 1U) {
-                  test_check(limm_12 == 0U && saw_base_shift && saw_disjoint_direct,
-                             "9a 4-dw disjoint offset shifts base and drops LIMM 0xc");
-               } else if (mode == 2U) {
-                  test_check(!saw_disjoint_copy && saw_disjoint_direct,
-                             "9a 2-dw disjoint offset skips redundant start copy");
-               } else {
-                  test_check(limm_12 == 1U && !saw_base_shift && saw_pingpong,
-                             "9a negative hazard offset==dst[3] keeps fallback path");
-               }
+               test_check(dma_lds == 2U && dyn_lds == 1U,
+                          "9a emits 1 full + 1 dynamic-burst fallback DMA.LD");
+               test_check(limm_12 == 0U,
+                          "9a emits 0 LIMM 0xc across all modes");
                ralloc_free(nir.shader);
             }
 
@@ -31892,36 +31869,29 @@ test_volcanic_ld_block_slot_const(pco_ctx *volcanic_ctx)
       pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
 
       pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
-      pco_ref dst = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U);
-      /* offset == dst[3] (start) forces skip_first_add == false -> LIMM 0xc. */
-      pco_ref off = pco_ref_hwreg(3U, PCO_REG_CLASS_TEMP);
+      pco_ref dst = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 3U);
+      pco_ref off = pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP);
       pco_ref lim = pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP);
       pco_ref blim = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
       pco_ref src = pco_ref_hwreg(13U, PCO_REG_CLASS_TEMP);
       for (unsigned i = 0U; i < 4U; i++)
          pco_iadd32(&b, pco_ref_hwreg(14U + i, PCO_REG_CLASS_TEMP),
                     src, pco_ref_imm32(k_all[i]), pco_ref_null());
-      pco_ld_block(&b, dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+      pco_ld_block(&b, dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(3U),
                    sh_addr, off, lim, blim,
                    .exec_cnd = PCO_EXEC_CND_E1_ZX);
-      /* Probe the 3 untouched constants (k1..k3) before k0 so reloading k0
-       * (clobbered by LIMM 0xc) cannot evict an untouched slot via cursor rotation.
-       */
-      for (unsigned i = 1U; i < 4U; i++)
+      for (unsigned i = 0U; i < 4U; i++)
          pco_iadd32(&b, pco_ref_hwreg(18U + i, PCO_REG_CLASS_TEMP),
                     src, pco_ref_imm32(k_all[i]), pco_ref_null());
-      pco_iadd32(&b, pco_ref_hwreg(18U, PCO_REG_CLASS_TEMP),
-                 src, pco_ref_imm32(k_all[0]), pco_ref_null());
       pco_uvsw_write_emit_endtask(&b, pco_ref_hwreg(18U, PCO_REG_CLASS_TEMP),
                                   pco_ref_imm8(0U));
       pco_nop(&b, .end = true);
 
       test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
-                 "ld_block_slot_const clobber encode OK");
+                 "ld_block_slot_const dw3 encode OK");
       const uint32_t *words = pco_shader_binary_data(s);
       const unsigned count = pco_shader_binary_size(s) / sizeof(*words);
-      int slot_of_const[4] = { -1, -1, -1, -1 };
-      int clobber_slot = -1;
+      unsigned diamond_limms = 0U;
       bool in_diamond = false;
       for (unsigned pos = 0U, len; pos < count; pos += len) {
          struct pco_volcanic_cond cond;
@@ -31934,36 +31904,15 @@ test_volcanic_ld_block_slot_const(pco_ctx *volcanic_ctx)
             else if (cond.op == PCO_VOLCANIC_COND_CNDEND)
                in_diamond = false;
          } else if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL) &&
-                    ctrl.op == PCO_VOLCANIC_CTRL_LIMM) {
-            if (in_diamond) {
-               assert(ctrl.imm == 0xcU);
-               clobber_slot = (int)ctrl.dst;
-            } else if (clobber_slot < 0) {
-               for (unsigned i = 0U; i < 4U; i++) {
-                  if (ctrl.imm == k_all[i])
-                     slot_of_const[i] = (int)ctrl.dst;
-               }
-            }
+                    ctrl.op == PCO_VOLCANIC_CTRL_LIMM && in_diamond) {
+            diamond_limms++;
          }
       }
-      test_check(clobber_slot >= 0 && slot_of_const[0] == clobber_slot,
-                 "ld_block_slot_const fallback actually clobbered k0 slot");
-      unsigned clobbered_reloads = 0U;
-      unsigned preserved_count = 0U;
-      for (unsigned i = 0U; i < 4U; i++) {
-         const unsigned n = count_volcanic_limm_imm(s, k_all[i]);
-         if (slot_of_const[i] == clobber_slot) {
-            test_check(n == 2U,
-                       "ld_block_slot_const clobbered slot re-emits CTRL.LIMM");
-            clobbered_reloads++;
-         } else {
-            test_check(n == 1U,
-                       "ld_block_slot_const untouched slot stays cached");
-            preserved_count++;
-         }
-      }
-      test_check(clobbered_reloads == 1U && preserved_count == 3U,
-                 "ld_block_slot_const invalidates only clobbered SLOT[k]");
+      test_check(diamond_limms == 0U,
+                 "ld_block_slot_const dw3 fallback emits 0 CTRL.LIMMs (no SLOT clobber)");
+      for (unsigned i = 0U; i < 4U; i++)
+         test_check(count_volcanic_limm_imm(s, k_all[i]) == 1U,
+                    "ld_block_slot_const preserves all 4 slots across dw3 LD_BLOCK");
       ralloc_free(nir.shader);
    }
 
@@ -32032,4 +31981,163 @@ test_volcanic_ld_block_slot_const(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_ld_block_slot_const (LD_BLOCK/LD_BOUNDED reuse, fallback SLOT[k] clobber, p0_valid invalidated)\n");
+}
+
+static void
+test_volcanic_ld_block_dyn_burst(pco_ctx *volcanic_ctx)
+{
+   struct {
+      const char *name;
+      unsigned dwords;
+      bool temp_addr;
+      unsigned dst_base;
+      unsigned off_reg;
+      unsigned lim_reg;
+      unsigned addr_reg;
+   } cases[] = {
+      { "dw2_sh_disjoint",    2U, false, 0U, 10U, 11U, 0U },
+      { "dw3_sh_disjoint",    3U, false, 0U, 10U, 11U, 0U },
+      { "dw4_sh_disjoint",    4U, false, 0U, 10U, 11U, 0U },
+      { "dw4_sh_ovl_off",     4U, false, 0U,  1U, 11U, 0U },
+      { "dw4_sh_ovl_lim",     4U, false, 0U, 10U,  2U, 0U },
+      { "dw4_sh_ovl_both",    4U, false, 0U,  0U,  3U, 0U },
+      { "dw2_tp_ovl_addr",    2U, true,  4U, 10U, 11U, 4U },
+      { "dw3_tp_ovl_addr",    3U, true,  4U,  5U,  6U, 4U },
+      { "dw4_tp_ovl_addr",    4U, true,  4U,  4U,  7U, 4U },
+   };
+
+   for (unsigned c = 0U; c < ARRAY_SIZE(cases); c++) {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx), "%s", cases[c].name);
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 24U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref addr = cases[c].temp_addr
+                        ? pco_ref_hwreg_vec(cases[c].addr_reg, PCO_REG_CLASS_TEMP, 2U)
+                        : pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref off = pco_ref_hwreg(cases[c].off_reg, PCO_REG_CLASS_TEMP);
+      pco_ref lim = pco_ref_hwreg(cases[c].lim_reg, PCO_REG_CLASS_TEMP);
+      pco_ref blim = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
+      pco_ref dst = pco_ref_hwreg_vec(cases[c].dst_base, PCO_REG_CLASS_TEMP, cases[c].dwords);
+
+      pco_ld_block(&b, dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(cases[c].dwords),
+                   addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_uvsw_write_emit_endtask(&b, pco_ref_hwreg(cases[c].dst_base, PCO_REG_CLASS_TEMP),
+                                  pco_ref_imm8(0U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "ld_block_dyn_burst encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(s);
+      const unsigned count = pco_shader_binary_size(s) / sizeof(*words);
+      unsigned dma_total = 0U, dma_fast = 0U, dma_dyn = 0U;
+      unsigned diamond_limms = 0U, diamond_zero_fmovs = 0U;
+      bool in_diamond = false;
+      bool dyn_waited = false;
+      uint8_t avail_wf = 0U;
+      struct pco_volcanic_reg avail_reg = pco_vreg_none();
+      struct pco_volcanic_dma dyn_ld = { 0 };
+      for (unsigned pos = 0U, len; pos < count; pos += len) {
+         struct pco_volcanic_cond cond;
+         struct pco_volcanic_ctrl ctrl;
+         struct pco_volcanic_dma dma;
+         struct pco_volcanic_int alu;
+         struct pco_volcanic_bit bit;
+         struct pco_volcanic_fop fop;
+         len = pco_volcanic_packet_len(words + pos, count - pos);
+         assert(len);
+         if (pco_volcanic_decode_cond(words + pos, len, &cond, NULL)) {
+            if (cond.op == PCO_VOLCANIC_COND_CNDST && cond.cc2 == 3)
+               in_diamond = true;
+            else if (cond.op == PCO_VOLCANIC_COND_CNDEND)
+               in_diamond = false;
+         } else if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL)) {
+            if (in_diamond && ctrl.op == PCO_VOLCANIC_CTRL_LIMM)
+               diamond_limms++;
+            if (in_diamond && ctrl.op == PCO_VOLCANIC_CTRL_NOP &&
+                (ctrl.fence_wait & avail_wf))
+               dyn_waited = true;
+         } else if (pco_volcanic_decode_int(words + pos, len, &alu, NULL)) {
+            if (in_diamond && alu.pred_out_en &&
+                alu.src0.bank == avail_reg.bank &&
+                alu.src0.index == avail_reg.index &&
+                (alu.fence_wait & avail_wf))
+               dyn_waited = true;
+            if (in_diamond && alu.dest_mask &&
+                alu.dst0.bank == PCO_VOLCANIC_BANK_TEMP) {
+               if (alu.sf == PCO_VOLCANIC_SF_0 || alu.sf == PCO_VOLCANIC_SF_ALT) {
+                  avail_reg = alu.dst0;
+                  avail_wf = alu.sf == PCO_VOLCANIC_SF_ALT ? 2U : 1U;
+               }
+            }
+         } else if (pco_volcanic_decode_bit(words + pos, len, &bit, NULL)) {
+            if (in_diamond && bit.dst0.bank == avail_reg.bank &&
+                bit.dst0.index == avail_reg.index &&
+                (bit.sf == PCO_VOLCANIC_SF_0 || bit.sf == PCO_VOLCANIC_SF_ALT))
+               avail_wf = bit.sf == PCO_VOLCANIC_SF_ALT ? 2U : 1U;
+         } else if (pco_volcanic_decode_fop(words + pos, len, &fop, NULL)) {
+            if (in_diamond && fop.op == PCO_VOLCANIC_FOP_FMOV &&
+                fop.cc == PCO_VOLCANIC_CC_EXEC_MASK &&
+                fop.src2.bank == PCO_VOLCANIC_BANK_SC && fop.src2.index == 0U &&
+                fop.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                fop.dst0.index >= cases[c].dst_base &&
+                fop.dst0.index < cases[c].dst_base + cases[c].dwords)
+               diamond_zero_fmovs++;
+            if (in_diamond && fop.dst0.bank == avail_reg.bank &&
+                fop.dst0.index == avail_reg.index &&
+                (fop.sf == PCO_VOLCANIC_SF_0 || fop.sf == PCO_VOLCANIC_SF_ALT))
+               avail_wf = fop.sf == PCO_VOLCANIC_SF_ALT ? 2U : 1U;
+         } else if (pco_volcanic_decode_dma(words + pos, len, &dma, NULL) &&
+                    dma.op == PCO_VOLCANIC_DMA_LD) {
+            dma_total++;
+            if (!in_diamond && dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                dma.burst_bytes.index == cases[c].dwords * 4U) {
+               dma_fast++;
+            } else if (in_diamond && dma.burst_bytes.bank == PCO_VOLCANIC_BANK_TEMP) {
+               dma_dyn++;
+               dyn_ld = dma;
+               if (dma.fence_wait & avail_wf)
+                  dyn_waited = true;
+            }
+         }
+      }
+
+      test_check(dma_total == 2U && dma_fast == 1U && dma_dyn == 1U,
+                 "ld_block_dyn_burst emits 1 IMM fast-path + 1 TEMP fallback DMA.LD");
+      test_check(dyn_ld.cc == PCO_VOLCANIC_CC_P0,
+                 "ld_block_dyn_burst fallback DMA.LD predicated on p0");
+      test_check(diamond_zero_fmovs == cases[c].dwords,
+                 "ld_block_dyn_burst zeroes all dst dwords before DMA.LD");
+      test_check(dyn_ld.burst_bytes.bank == PCO_VOLCANIC_BANK_TEMP &&
+                 !(dyn_ld.burst_bytes.index >= cases[c].dst_base &&
+                   dyn_ld.burst_bytes.index < cases[c].dst_base + cases[c].dwords),
+                 "ld_block_dyn_burst burst_bytes TEMP is disjoint from dst");
+      if (cases[c].temp_addr) {
+         test_check(dyn_ld.addr_base.bank == PCO_VOLCANIC_BANK_TEMP &&
+                    !(dyn_ld.addr_base.index < cases[c].dst_base + cases[c].dwords &&
+                      cases[c].dst_base < dyn_ld.addr_base.index + 2U),
+                    "ld_block_dyn_burst temp_addr pair does not overlap dst");
+      } else {
+         test_check(dyn_ld.addr_off.bank == PCO_VOLCANIC_BANK_TEMP &&
+                    !(dyn_ld.addr_off.index >= cases[c].dst_base &&
+                      dyn_ld.addr_off.index < cases[c].dst_base + cases[c].dwords),
+                    "ld_block_dyn_burst addr_off does not overlap dst");
+      }
+      test_check(dyn_waited,
+                 "ld_block_dyn_burst waits on burst_bytes producer fence before DMA.LD");
+      test_check(diamond_limms == 0U,
+                 "ld_block_dyn_burst emits 0 LIMMs for all of dw=2/3/4");
+      ralloc_free(nir.shader);
+   }
+
+   printf("PASS: volcanic_ld_block_dyn_burst (9/9 cases: dw=2/3/4, dst overlap, vwf fence, zero LIMM)\n");
 }
