@@ -1186,7 +1186,7 @@ struct pvr_volcanic_shmem_patch {
 };
 
 #define PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE (2U * 1024U * 1024U)
-#define PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE (16ULL * 1024ULL * 1024ULL)
+#define PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE (24ULL * 1024ULL * 1024ULL)
 #define PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES (64ULL * 1024ULL * 1024ULL)
 #define PVR_VOLCANIC_GS_SCRATCH_SUBALLOCATOR_SIZE (4U * 1024U * 1024U)
 #define PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_BO_SIZE (32ULL * 1024ULL * 1024ULL)
@@ -1909,7 +1909,10 @@ struct pvr_volcanic_vs_push_upload {
    uint32_t valid_gen;
    uint32_t push_gen;
    uint32_t push_dw, total_dw;
-   uint32_t words[PVR_MAX_PUSH_CONSTANTS_SIZE / sizeof(uint32_t)];
+   const struct pvr_volcanic_pipeline *pipe;
+   uint32_t const_pool_sh_start;
+   uint32_t const_pool_count;
+   uint32_t words[PVR_VOLCANIC_MAX_STAGE_SHAREDS];
    uint32_t code_offset, data_offset;
 };
 
