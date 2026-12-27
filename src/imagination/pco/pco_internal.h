@@ -1953,6 +1953,9 @@ bool pco_volcanic_direct_limm_enabled(void);
 bool pco_volcanic_sc_f16_enabled(void);
 bool pco_nir_volcanic_dot_tree(nir_shader *nir, unsigned width);
 bool pco_nir_volcanic_batch_matvec(nir_shader *nir);
+bool pco_nir_group_volcanic_dma_loads(nir_shader *nir, unsigned width,
+                                      bool scalar_batches, bool batch_staging,
+                                      bool keep_tile_order);
 bool pco_ra(pco_shader *shader);
 bool pco_schedule(pco_shader *shader);
 bool pco_shrink_vecs(pco_shader *shader);
