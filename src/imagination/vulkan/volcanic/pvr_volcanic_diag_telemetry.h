@@ -10,6 +10,7 @@
 #ifndef PVR_VOLCANIC_DIAG_TELEMETRY_H
 #define PVR_VOLCANIC_DIAG_TELEMETRY_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 enum pvr_diag_op_type {
@@ -199,6 +200,23 @@ enum pvr_kick_engine {
 
 #define PVR_KICK_DEP(_engine) (1U << PVR_KICK_ENGINE_##_engine)
 #define PVR_KICK_DEP_ALL      ((1U << PVR_KICK_ENGINE_COUNT) - 1U)
+
+/* Engine dependency mask for a compute kick. Firmware prevent_all_overlap
+ * serializes the kick against every engine even when the explicit syncobj wait
+ * excludes fragments.
+ */
+static inline uint32_t
+pvr_kick_compute_deps(bool waited_all,
+                      bool prevent_all_overlap,
+                      bool can_overlap_gfx,
+                      bool has_wait_sync)
+{
+   if (waited_all || prevent_all_overlap)
+      return PVR_KICK_DEP_ALL;
+   if (can_overlap_gfx)
+      return has_wait_sync ? PVR_KICK_DEP(COMP) : 0U;
+   return PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(COMP);
+}
 
 enum pvr_kick_kind {
    PVR_KICK_GEOM = 0,
