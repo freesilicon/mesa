@@ -4386,7 +4386,7 @@ static bool vemit_rename_wf_chain(struct vemit_ctx *vc, bool rewrite)
             if (mov_sf < 4U) {
                if (vc->shader->stage != MESA_SHADER_COMPUTE &&
                    len > mov_fset_bits[0].word &&
-                   (vbits_get(packet, mov_fset_bits, 3) & 1U))
+                   (vbits_get(packet, mov_fset_bits, 3) & 3U))
                   return false;
                unsigned wait = vbits_get(packet, fw, 2);
                if (wait && wait != live)
@@ -6060,11 +6060,22 @@ static bool vemit_mov_convert_ex(struct vemit_ctx *vc,
       (src.bank == PCO_VOLCANIC_BANK_CF &&
        vc->shader->stage == MESA_SHADER_COMPUTE &&
        vget_wgid_mode(vc->shader->ctx->dev_info) == PCO_VOLCANIC_WGID_CF_W0);
-   /* Graphics pack/unpack consumers track D0. Compute can use D1 when
-    * the conversion would otherwise wait on its own counter.
+   /* Graphics conversions prefer D0 when W0 is idle or renameable to W1,
+    * and fall back to D1 when W0 cannot be renamed (e.g. a BIT/FOP/INT chain
+    * rooted at a prior D0 wait, or a back-to-back MOV D0), avoiding a
+    * CTRL.NOP W1 drain while preserving the desched-fence handoff.
     */
-   const bool use_d1 = vc->shader->stage == MESA_SHADER_COMPUTE &&
-                       int_to_float && vc->active_wf == 1U;
+   const bool gfx_d_handoff =
+      vc->shader->stage != MESA_SHADER_COMPUTE && !use_w0 &&
+      conv_fmt_imm != 0U;
+   if (gfx_d_handoff && vc->wf_tail_enabled && vc->active_wf == 1U &&
+       (!vc->uvsw_d0_pending || !vc->d0_waited_wf1))
+      vemit_try_rename_w0_to_w1(vc);
+   const bool use_d1 =
+      (vc->shader->stage == MESA_SHADER_COMPUTE && int_to_float &&
+       vc->active_wf == 1U) ||
+      (gfx_d_handoff && vc->wf_tail_enabled && vc->active_wf == 1U &&
+       (!vc->uvsw_d0_pending || !vc->d0_waited_wf1));
    const uint8_t desched = use_d1 ? 2U : 1U;
    struct pco_volcanic_mov m = {
       .mov_mode = PCO_VOLCANIC_MOV_NORMAL,
@@ -6089,17 +6100,23 @@ static bool vemit_mov_convert_ex(struct vemit_ctx *vc,
    if (!vemit_mov_ex(vc, m, src_count, dst_count))
       return false;
    if (vc->shader->stage != MESA_SHADER_COMPUTE && !use_w0 &&
-       conv_fmt_imm != 0U && m.sf == 1U && m.fence_set == 1U) {
-      /* Async PCK/UNPCK wrote dst under D0 (fence 1); force the next
-       * consumer (e.g. ISA_PSB_WR POUTWRITE) to wait on fence 1 (fw=1).
+       conv_fmt_imm != 0U &&
+       ((m.sf == 1U && m.fence_set == 1U) ||
+        (m.sf == 2U && m.fence_set == 2U))) {
+      /* Async PCK/UNPCK wrote dst under D0 (fence 1) or D1 (fence 2); force
+       * the next consumer (e.g. ISA_PSB_WR POUTWRITE) to wait on that fence.
        */
-      vc->active_wf |= 1U;
-      vc->wf0_from_mov_d0 = true;
+      const unsigned idx = m.sf - 1U;
+      vc->active_wf |= (uint8_t)(1U << idx);
+      if (idx == 0U)
+         vc->wf0_from_mov_d0 = true;
+      else
+         vc->d0_waited_wf1 = false;
       if (vc->wf_batch_limit) {
-         vc->wf[0].count = 1U;
-         vwf_mark(vc->wf[0].writes,
+         vc->wf[idx].count = 1U;
+         vwf_mark(vc->wf[idx].writes,
                   (struct vwf_range){ dst, dst_count ? dst_count : count });
-         vwf_mark(vc->wf[0].reads,
+         vwf_mark(vc->wf[idx].reads,
                   (struct vwf_range){ m.src, src_count ? src_count : count });
       }
    }

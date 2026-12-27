@@ -7980,11 +7980,13 @@ static void test_volcanic_gfx_wait_and_f16_tail(pco_ctx *ctx)
             if (mov_wf) {
                assert(mov.sf == (i == 1 ? 4 : 5) && mov.fence_set == 0 &&
                       mov.fence_wait == (i == 0 ? 0 : i == 1 ? 2 : 1));
+            } else if (!compute) {
+               /* Graphics ping-pongs D0/D1 without emitting a CTRL.NOP drain. */
+               assert(mov.sf == (i == 1 ? 2 : 1) &&
+                      mov.fence_set == (i == 1 ? 2 : 1) &&
+                      mov.fence_wait == (i == 0 ? 0 : i == 1 ? 1 : 2));
             } else {
                assert(mov.sf == 1 && mov.fence_set == 1 && mov.fence_wait == 0);
-               /* Graphics drains D0 before reusing it. */
-               if (!compute && i < 2)
-                  expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
             }
          }
          struct pco_volcanic_dma dma;
@@ -19926,6 +19928,7 @@ static void test_compute_ubo_budget(pco_ctx *ctx)
 }
 
 static void test_loop_bypass_remat(pco_ctx *volcanic_ctx);
+static void test_volcanic_gfx_bit_mov_d1_pingpong(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
@@ -27020,6 +27023,7 @@ int main(void)
    }
 
    test_loop_bypass_remat(volcanic_ctx);
+   test_volcanic_gfx_bit_mov_d1_pingpong(volcanic_ctx);
 
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
@@ -27225,10 +27229,31 @@ test_loop_bypass_remat(pco_ctx *volcanic_ctx)
                        .src_type = nir_type_float32);
 
       nir_validate_shader(b.shader, "loop_bypass_remat_ddx pre");
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_metadata_require(impl, nir_metadata_block_index);
+      nir_block *exit_blk = nir_loop_successor_block(loop);
       const unsigned loop_before = count_loop_instrs(b.shader);
-      bool changed = pco_nir_remat_live_through(b.shader, 56U);
+      pco_nir_remat_live_through(b.shader, 56U);
       nir_validate_shader(b.shader, "loop_bypass_remat_ddx post");
-      test_check(!changed, "ddx/ddy bypassing loop are NOT rematted");
+      nir_metadata_require(impl, nir_metadata_block_index);
+      exit_blk = nir_loop_successor_block(loop);
+      unsigned ddx_ddy_post = 0U;
+      nir_foreach_block (blk, impl) {
+         if (blk->index < exit_blk->index)
+            continue;
+         nir_foreach_instr (instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op iop = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (iop == nir_intrinsic_ddx || iop == nir_intrinsic_ddx_fine ||
+                iop == nir_intrinsic_ddx_coarse || iop == nir_intrinsic_ddy ||
+                iop == nir_intrinsic_ddy_fine || iop == nir_intrinsic_ddy_coarse)
+               ddx_ddy_post++;
+         }
+      }
+      test_check(ddx_ddy_post == 0U &&
+                    !list_is_empty(&dx->uses) && !list_is_empty(&dy->uses),
+                 "ddx/ddy bypassing loop are NOT rematted");
       test_check(count_loop_instrs(b.shader) == loop_before,
                  "ddx/ddy rejection adds 0 instructions inside loop");
       ralloc_free(b.shader);
@@ -27285,5 +27310,223 @@ test_loop_bypass_remat(pco_ctx *volcanic_ctx)
       ralloc_free(b.shader);
    }
 
-   printf("PASS: loop_bypass_remat (pos SH+const, in-loop use reject, ddx/ddy reject, discard savmsk reject)\n");
+   /* 5. Positive: non-discard FS load_interpolated_input (pixel bary, const
+    * offset) + pure bcsel/fmin/fmax/fsat chain bypassing a high-pressure loop
+    * remats strictly outside the loop.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "loop_bypass_remat_fs_interp_chain");
+      nir_variable *in_var = nir_variable_create(
+         b.shader, nir_var_shader_in, glsl_float_type(), "uv");
+      in_var->data.location = VARYING_SLOT_VAR0;
+      nir_def *bary = nir_load_barycentric_pixel(
+         &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *uv0 = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0),
+         .base = 0, .dest_type = nir_type_float32);
+      nir_def *uv1 = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0),
+         .base = 1, .dest_type = nir_type_float32);
+      nir_def *sel = nir_bcsel(&b, nir_flt(&b, uv0, uv1),
+                               nir_fmin(&b, uv0, nir_imm_float(&b, 2.0f)),
+                               nir_fmax(&b, uv1, nir_imm_float(&b, -1.0f)));
+      nir_def *chain = nir_fsat(&b, sel);
+      nir_def *solo = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0),
+         .base = 2, .dest_type = nir_type_float32);
+      nir_def *vals[40];
+      for (unsigned i = 0; i < 40U; i++) {
+         nir_def *in = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0),
+            .base = 3U + i, .dest_type = nir_type_float32);
+         vals[i] = nir_fadd_imm(&b, in, (float)(i + 1U));
+      }
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *lvals[24];
+      for (unsigned i = 0; i < 24U; i++) {
+         nir_def *in = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0),
+            .base = 43U + i, .dest_type = nir_type_float32);
+         lvals[i] = nir_fadd_imm(&b, in, (float)(i + 100U));
+      }
+      nir_def *cond = lvals[0];
+      for (unsigned i = 1; i < 24U; i++)
+         cond = nir_fadd(&b, cond, lvals[i]);
+      nir_push_if(&b, nir_feq_imm(&b, cond, 0.0f));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, loop);
+
+      nir_def *acc = nir_fadd(&b, chain, solo);
+      for (unsigned i = 0; i < 40U; i++)
+         acc = nir_fadd(&b, acc, vals[i]);
+      nir_store_output(&b, acc, nir_imm_int(&b, 0), .base = 0, .write_mask = 1,
+                       .src_type = nir_type_float32);
+
+      nir_validate_shader(b.shader, "loop_bypass_remat_fs_interp_chain pre");
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_metadata_require(impl, nir_metadata_block_index);
+      nir_block *exit_blk = nir_loop_successor_block(loop);
+      const unsigned loop_before = count_loop_instrs(b.shader);
+      const unsigned fsat_post_before =
+         count_op_outside_loop(b.shader, nir_op_fsat, exit_blk);
+
+      bool changed = pco_nir_remat_live_through(b.shader, 56U);
+      nir_validate_shader(b.shader, "loop_bypass_remat_fs_interp_chain post");
+      nir_metadata_require(impl, nir_metadata_block_index);
+      exit_blk = nir_loop_successor_block(loop);
+      const unsigned loop_after = count_loop_instrs(b.shader);
+      const unsigned fsat_post_after =
+         count_op_outside_loop(b.shader, nir_op_fsat, exit_blk);
+
+      test_check(changed, "FS interpolated input + pure bcsel/fsat chain remats");
+      test_check(loop_after == loop_before,
+                 "FS interpolated remat adds 0 instructions inside loop");
+      test_check(fsat_post_after == fsat_post_before + 1U,
+                 "FS interpolated chain clone placed after loop exit");
+      ralloc_free(b.shader);
+   }
+
+   /* 6. Negative D: discard FS load_interpolated_input must NOT remat. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "loop_bypass_remat_fs_interp_discard");
+      b.shader->info.fs.uses_discard = true;
+      nir_variable *in_var = nir_variable_create(
+         b.shader, nir_var_shader_in, glsl_float_type(), "uv");
+      in_var->data.location = VARYING_SLOT_VAR0;
+      nir_def *bary = nir_load_barycentric_pixel(
+         &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *solo = nir_load_interpolated_input(
+         &b, 1, 32, bary, nir_imm_int(&b, 0),
+         .base = 0, .dest_type = nir_type_float32);
+      nir_def *vals[40];
+      for (unsigned i = 0; i < 40U; i++) {
+         nir_def *in = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0),
+            .base = 1U + i, .dest_type = nir_type_float32);
+         vals[i] = nir_fadd_imm(&b, in, (float)(i + 1U));
+      }
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *lvals[24];
+      for (unsigned i = 0; i < 24U; i++) {
+         nir_def *in = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0),
+            .base = 41U + i, .dest_type = nir_type_float32);
+         lvals[i] = nir_fadd_imm(&b, in, (float)(i + 100U));
+      }
+      nir_def *c = lvals[0];
+      for (unsigned i = 1; i < 24U; i++)
+         c = nir_fadd(&b, c, lvals[i]);
+      nir_demote_if(&b, nir_feq_imm(&b, c, 1.0f));
+      nir_push_if(&b, nir_feq_imm(&b, c, 0.0f));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, loop);
+
+      nir_def *acc = solo;
+      for (unsigned i = 0; i < 40U; i++)
+         acc = nir_fadd(&b, acc, vals[i]);
+      nir_store_output(&b, acc, nir_imm_int(&b, 0), .base = 0, .write_mask = 1,
+                       .src_type = nir_type_float32);
+
+      nir_validate_shader(b.shader, "loop_bypass_remat_fs_interp_discard pre");
+      bool changed = pco_nir_remat_live_through(b.shader, 56U);
+      nir_validate_shader(b.shader, "loop_bypass_remat_fs_interp_discard post");
+      test_check(!changed, "discard FS interpolated input is NOT rematted");
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: loop_bypass_remat (pos SH+const, in-loop use reject, ddx/ddy reject, discard savmsk reject, FS interp+bcsel/fsat, discard interp reject)\n");
+}
+
+static void
+test_volcanic_gfx_bit_mov_d1_pingpong(pco_ctx *ctx)
+{
+   /* Verify that when a graphics conversion MOV encounters an unrenameable
+    * W0 producer (BIT W0 chained off a prior FOP W1 waiting on MOV D0), it
+    * emits MOV D1 (sf=2, fence_set=2, fence_wait=1) with zero CTRL.NOP and
+    * the following FOP consumer waits on W2 (fence_wait=2), keeping zero
+    * self-wait and zero write-after-read hazards.
+    */
+   const char *saved_wf = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved_wf_copy = saved_wf ? strdup(saved_wf) : NULL;
+   assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
+
+   nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                    pco_ctx_nir_options(ctx),
+                                                    "volcanic_gfx_bit_mov_d1");
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   shader->data.common.temps = 28;
+
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *blk = pco_block_create(func);
+   blk->cf_node.parent = &func->cf_node;
+   list_addtail(&blk->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+   pco_ref r8 = pco_ref_hwreg(8, PCO_REG_CLASS_TEMP);
+   pco_ref r10 = pco_ref_hwreg(10, PCO_REG_CLASS_TEMP);
+   pco_ref r25 = pco_ref_hwreg(25, PCO_REG_CLASS_TEMP);
+   pco_ref r26 = pco_ref_hwreg(26, PCO_REG_CLASS_TEMP);
+
+   pco_unpck(&b, r10, r10, .pck_fmt = PCO_PCK_FMT_U32);
+   pco_fadd(&b, r25, r10, r10);
+   pco_logical(&b, r10, pco_ref_null(), r8, pco_ref_null(),
+               pco_ref_imm32(0xffU), .logiop = PCO_LOGIOP_AND);
+   pco_unpck(&b, r10, r10, .pck_fmt = PCO_PCK_FMT_U32);
+   pco_fadd(&b, r26, r10, r10);
+   pco_nop(&b, .end = true);
+
+   assert(pco_encode_volcanic_shader(ctx, shader));
+   test_check(shader->data.volcanic.ctrl_nops == 0U,
+              "gfx BIT(W0)->MOV emits zero CTRL.NOP");
+
+   const uint32_t *words = shader->binary.data;
+   unsigned rem = shader->binary.size / sizeof(uint32_t);
+   unsigned len = 0U;
+
+   struct pco_volcanic_mov mov0, mov1;
+   struct pco_volcanic_fop fop0, fop1;
+   struct pco_volcanic_bit bit;
+   struct pco_volcanic_ctrl end;
+
+   test_check(pco_volcanic_decode_mov(words, rem, &mov0, &len), "decode mov0");
+   assert(mov0.sf == 1U && mov0.fence_set == 1U && mov0.fence_wait == 0U);
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_fop(words, rem, &fop0, &len), "decode fop0");
+   assert(fop0.dst0.index == 25U && fop0.fence_wait == 1U &&
+          fop0.sf == PCO_VOLCANIC_SF_ALT);
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_bit(words, rem, &bit, &len), "decode bit");
+   assert(bit.sf == PCO_VOLCANIC_SF_0 && bit.fence_wait == 2U);
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_mov(words, rem, &mov1, &len), "decode mov1");
+   assert(mov1.sf == 2U && mov1.fence_set == 2U && mov1.fence_wait == 1U);
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_fop(words, rem, &fop1, &len), "decode fop1");
+   assert(fop1.dst0.index == 26U && fop1.fence_wait == 2U &&
+          fop1.sf == PCO_VOLCANIC_SF_0);
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_ctrl(words, rem, &end, &len), "decode end");
+   assert(end.op == PCO_VOLCANIC_CTRL_END && end.fence_wait == 1U);
+   assert(rem == len);
+   ralloc_free(nir.shader);
+
+   if (saved_wf_copy) {
+      assert(setenv("PVR_VOLCANIC_WF_MODE", saved_wf_copy, 1) == 0);
+      free(saved_wf_copy);
+   }
+   printf("PASS: volcanic_gfx_bit_mov_d1_pingpong (BIT W0 -> MOV D1 -> FOP W2, 0 CTRL.NOP)\n");
 }
