@@ -368,6 +368,25 @@ static bool lower(nir_builder *b, nir_instr *instr, void *data)
 
    nir_def *fallback = NULL;
    const bool decode_swiz = def && vg.is_load && vg.is_oob && vg.state;
+   if (instr->type == nir_instr_type_tex && !vg.is_null && vg.is_oob && def) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if ((tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) &&
+          tex->sampler_dim != GLSL_SAMPLER_DIM_BUF && !tex->is_sparse) {
+         /* Non-buffer texture fetches read the zero-page dummy TPU descriptor
+          * when null, and Volcanic TPU handles OOB texel fetches safely.
+          * Replace the branch with a select so multi-tap fetches can CSE
+          * descriptor math and batch sample instructions.
+          */
+         b->cursor = nir_after_instr(instr);
+         fallback = decode_swiz
+                       ? volcanic_swiz_oob_value(b, vg.state, NULL,
+                                                 vg.dest_type, def)
+                       : nir_imm_zero(b, def->num_components, def->bit_size);
+         nir_def *sel = nir_bcsel(b, vg.is_oob, fallback, def);
+         nir_def_rewrite_uses_after(def, sel);
+         return true;
+      }
+   }
    /* Fragment shaders decode the swizzle before branching, so that repeated
     * fetches can share it. That keeps it live across the fetch, which costs
     * large compute shaders more registers than it saves.

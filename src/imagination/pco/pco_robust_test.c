@@ -341,10 +341,14 @@ static void test_volcanic_robust_image_access2(pco_ctx *ctx,
    pco_preprocess_nir(ctx, b.shader, &data);
    pco_lower_nir(ctx, b.shader, &data);
 
-   /* txf, imageLoad, imageAtomicAdd, and imageStore are guarded (NIR may
-    * merge adjacent guards that share the same img/coord predicate).
+   /* Non-buffer txf is lowered branchlessly with bcsel; imageLoad,
+    * imageAtomicAdd, and imageStore stay guarded (NIR may merge adjacent
+    * guards that share the same img/coord predicate). Buffer txf stays
+    * guarded as well.
     */
-   assert(count_ifs(b.shader) >= 3);
+   assert(count_ifs(b.shader) >= (buffer ? 3 : 2));
+   if (!buffer)
+      assert(shader_has_op(b.shader, nir_op_bcsel));
    assert(shader_has_op(b.shader, nir_op_ult) ||
           shader_has_op(b.shader, nir_op_uge));
    assert(shader_has_op(b.shader, nir_op_ushr) &&
@@ -696,6 +700,79 @@ static void test_volcanic_null_shadow_guards(pco_ctx *ctx,
    ralloc_free(b.shader);
 }
 
+static void test_volcanic_robust_txf_branchless(pco_ctx *ctx,
+                                                nir_texop op,
+                                                enum glsl_sampler_dim dim,
+                                                bool null_descriptor,
+                                                unsigned expected_ifs)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "robust_txf_branchless");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   const bool buffer = dim == GLSL_SAMPLER_DIM_BUF;
+   const bool is_ms = op == nir_texop_txf_ms;
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *coord = buffer ? lid
+                           : nir_vec2(&b, nir_iand_imm(&b, lid, 7),
+                                      nir_ushr_imm(&b, lid, 3));
+
+   nir_deref_instr *samp = make_img_deref(&b, 0, dim, false);
+   nir_tex_instr *txf = nir_tex_instr_create(b.shader, 2 + !buffer);
+   txf->op = op;
+   txf->sampler_dim = dim;
+   txf->dest_type = nir_type_uint32;
+   txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &samp->def);
+   txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   if (!buffer) {
+      txf->src[2] = nir_tex_src_for_ssa(
+         is_ms ? nir_tex_src_ms_index : nir_tex_src_lod,
+         nir_iand_imm(&b, lid, 3));
+   }
+   nir_def_init(&txf->instr, &txf->def, 4, 32);
+   nir_builder_instr_insert(&b, &txf->instr);
+
+   nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, lid, 4), nir_imm_int(&b, 0));
+   nir_store_global_2x32(&b, &txf->def, out, .write_mask = 0xf, .align_mul = 16);
+
+   pco_binding_data binding = { .range = { .count = 1, .stride = 1 } };
+   pco_data data = {
+      .common = {
+         .robust_buffer_access = true,
+         .robust_image_access2 = true,
+         .null_descriptor = null_descriptor,
+      },
+   };
+   data.common.desc_sets[0] = (pco_descriptor_set_data){
+      .binding_count = 1,
+      .bindings = &binding,
+      .used = true,
+      .in_memory = true,
+      .range = { .count = 1 },
+   };
+
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+
+   assert(count_ifs(b.shader) == expected_ifs);
+   assert(shader_has_op(b.shader, nir_op_ult) ||
+          shader_has_op(b.shader, nir_op_uge));
+   if (!buffer)
+      assert(shader_has_op(b.shader, nir_op_bcsel));
+
+   pco_postprocess_nir(ctx, b.shader, &data);
+   data.cs.workgroup_size[0] = 64;
+   data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+   pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   assert(sh);
+   pco_process_ir(ctx, sh);
+   pco_encode_ir(ctx, sh);
+   assert(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK);
+   ralloc_free(b.shader);
+}
+
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx)
@@ -717,6 +794,10 @@ void test_volcanic_robust_ubo(pco_ctx *ctx)
    test_volcanic_null_shadow_guards(ctx, nir_texop_txl, GLSL_SAMPLER_DIM_2D, 0);
    test_volcanic_null_shadow_guards(ctx, nir_texop_tg4, GLSL_SAMPLER_DIM_2D, 1);
    test_volcanic_null_shadow_guards(ctx, nir_texop_txl, GLSL_SAMPLER_DIM_1D, 1);
+   test_volcanic_robust_txf_branchless(ctx, nir_texop_txf, GLSL_SAMPLER_DIM_2D, false, 0);
+   test_volcanic_robust_txf_branchless(ctx, nir_texop_txf, GLSL_SAMPLER_DIM_2D, true, 0);
+   test_volcanic_robust_txf_branchless(ctx, nir_texop_txf_ms, GLSL_SAMPLER_DIM_MS, true, 0);
+   test_volcanic_robust_txf_branchless(ctx, nir_texop_txf, GLSL_SAMPLER_DIM_BUF, true, 1);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_1D, false);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_2D, false);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_2D, true);
