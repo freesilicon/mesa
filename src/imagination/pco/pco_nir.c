@@ -862,17 +862,27 @@ static bool vectorize_short_loads(unsigned align_mul, unsigned align_offset,
                                   hole_size, low, high, data);
 }
 
+struct volcanic_packed_io_ctx {
+   bool dwords_only;
+   bool local_shmem;
+};
+
 static bool vectorize_volcanic_packed_io(unsigned align_mul, unsigned align_offset,
                                         unsigned bit_size, unsigned num_components,
                                         int64_t hole_size, nir_intrinsic_instr *low,
                                         UNUSED nir_intrinsic_instr *high,
                                         void *data)
 {
-   const bool dwords_only = data && *(const bool *)data;
+   const struct volcanic_packed_io_ctx *ctx = data;
+   const bool dwords_only = ctx && ctx->dwords_only;
+   const bool local_shmem = ctx && ctx->local_shmem;
    bool shared = low->intrinsic == nir_intrinsic_load_shared ||
                  low->intrinsic == nir_intrinsic_store_shared;
-   /* Avoid extending live ranges for shared tiles with strided loads. */
-   unsigned max_bits = low->intrinsic == nir_intrinsic_load_shared &&
+   /* Avoid extending live ranges for global-backed shared tiles with strided
+    * loads; flat-local LDMOV supports 1..4 dwords natively at 4B alignment.
+    */
+   unsigned max_bits = !local_shmem &&
+                       low->intrinsic == nir_intrinsic_load_shared &&
                        !(nir_intrinsic_access(low) & ACCESS_COHERENT) &&
                        nir_combined_align(align_mul, align_offset) < 16 ? 64 : 128;
    unsigned min_align = low->intrinsic == nir_intrinsic_load_ssbo ? 2 : 4;
@@ -881,9 +891,75 @@ static bool vectorize_volcanic_packed_io(unsigned align_mul, unsigned align_offs
           bit_size * num_components <= max_bits;
 }
 
+struct volcanic_local_addr_base {
+   nir_def *a;
+   nir_def *b; /* non-NULL iff base is a * b (imad/imul) */
+   uint32_t const_off;
+   bool is_const;
+};
+
+static struct volcanic_local_addr_base
+decompose_volcanic_local_addr(nir_def *addr)
+{
+   uint32_t const_off = 0U;
+   nir_def *cur = addr;
+
+   while (cur) {
+      nir_scalar s = nir_scalar_resolved(cur, 0);
+      if (nir_scalar_is_const(s)) {
+         return (struct volcanic_local_addr_base){
+            .const_off = const_off + (uint32_t)nir_scalar_as_uint(s),
+            .is_const = true,
+         };
+      }
+      if (!nir_scalar_is_alu(s))
+         break;
+
+      nir_alu_instr *alu = nir_scalar_as_alu(s);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+         break;
+
+      if (alu->op == nir_op_iadd) {
+         nir_scalar s0 = nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+         nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+         if (nir_scalar_is_const(s0) && s1.def->num_components == 1 && s1.comp == 0) {
+            const_off += (uint32_t)nir_scalar_as_uint(s0);
+            cur = s1.def;
+            continue;
+         }
+         if (nir_scalar_is_const(s1) && s0.def->num_components == 1 && s0.comp == 0) {
+            const_off += (uint32_t)nir_scalar_as_uint(s1);
+            cur = s0.def;
+            continue;
+         }
+      } else if (alu->op == nir_op_imad) {
+         nir_scalar s2 = nir_scalar_resolved(alu->src[2].src.ssa, alu->src[2].swizzle[0]);
+         if (nir_scalar_is_const(s2)) {
+            nir_scalar s0 = nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+            nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+            if (s0.def->num_components == 1 && s1.def->num_components == 1 &&
+                s0.comp == 0 && s1.comp == 0) {
+               return (struct volcanic_local_addr_base){
+                  .a = s0.def,
+                  .b = s1.def,
+                  .const_off = const_off + (uint32_t)nir_scalar_as_uint(s2),
+               };
+            }
+         }
+      }
+      break;
+   }
+
+   return (struct volcanic_local_addr_base){
+      .a = cur,
+      .const_off = const_off,
+   };
+}
+
 struct volcanic_local_addr_ctx {
    unsigned base_bytes;
    bool local_ap_atomics;
+   bool additive_tag;
 };
 
 static bool tag_volcanic_local_address(nir_builder *b, nir_intrinsic_instr *intr,
@@ -912,9 +988,29 @@ static bool tag_volcanic_local_address(nir_builder *b, nir_intrinsic_instr *intr
    b->cursor = nir_before_instr(&intr->instr);
    nir_src *offset = nir_get_io_offset_src(intr);
    nir_def *addr = offset->ssa;
-   if (base_bytes)
-      addr = nir_iadd_imm(b, addr, base_bytes);
-   nir_src_rewrite(offset, nir_ior_imm(b, addr, PCO_VOLCANIC_FLAT_LOCAL_TAG));
+   if (!ctx || !ctx->additive_tag) {
+      if (base_bytes)
+         addr = nir_iadd_imm(b, addr, base_bytes);
+      nir_src_rewrite(offset, nir_ior_imm(b, addr, PCO_VOLCANIC_FLAT_LOCAL_TAG));
+      return true;
+   }
+
+   /* When base_bytes + ALIGN_POT(shared_size, 16) <= 0x10000, every in-bounds
+    * offset has bit 16 clear, so (off + base_bytes) | 0x10000 == off + (base_bytes + 0x10000).
+    * Folding the tag into the constant term avoids per-access iadd32 + logical.or.
+    */
+   const uint32_t folded_base = base_bytes + PCO_VOLCANIC_FLAT_LOCAL_TAG;
+   const struct volcanic_local_addr_base parts = decompose_volcanic_local_addr(addr);
+   if (parts.is_const) {
+      nir_src_rewrite(offset, nir_imm_int(b, folded_base + parts.const_off));
+      return true;
+   }
+
+   const uint32_t folded = folded_base + parts.const_off;
+   nir_def *res = parts.b
+      ? nir_imad(b, parts.a, parts.b, nir_imm_int(b, folded))
+      : nir_iadd_imm(b, parts.a, folded);
+   nir_src_rewrite(offset, res);
    return true;
 }
 
@@ -3952,11 +4048,16 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                   &data->common);
       }
 
+      struct volcanic_packed_io_ctx packed_io_ctx = {
+         .dwords_only = false,
+         .local_shmem = local_shmem,
+      };
       NIR_PASS(_, nir, nir_opt_load_store_vectorize,
                &(nir_load_store_vectorize_options){
                   .modes = nir_var_mem_shared | nir_var_mem_ssbo,
                   .callback = vectorize_volcanic_packed_io,
                   .robust_modes = robust_ssbos ? nir_var_mem_ssbo : 0,
+                  .cb_data = &packed_io_ctx,
                });
       NIR_PASS(_,
                nir,
@@ -7813,12 +7914,15 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
    if (volcanic_compute && nir->info.shared_size &&
        (data->cs.local_shmem || !data->cs.global_shmem)) {
-      bool dwords_only = true;
+      struct volcanic_packed_io_ctx packed_io_ctx = {
+         .dwords_only = true,
+         .local_shmem = true,
+      };
       NIR_PASS(_, nir, nir_opt_load_store_vectorize,
                &(nir_load_store_vectorize_options){
                   .modes = nir_var_mem_shared,
                   .callback = vectorize_volcanic_packed_io,
-                  .cb_data = &dwords_only,
+                  .cb_data = &packed_io_ctx,
                });
       const uint32_t cdm_csf =
          ctx->dev_info ? PVR_GET_FEATURE_VALUE(ctx->dev_info,
@@ -7835,6 +7939,10 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       struct volcanic_local_addr_ctx local_addr_ctx = {
          .base_bytes = local_base_bytes,
          .local_ap_atomics = data->cs.local_ap_atomics,
+         .additive_tag =
+            nir->info.shared_size <= PCO_VOLCANIC_FLAT_LOCAL_TAG &&
+            local_base_bytes <=
+               PCO_VOLCANIC_FLAT_LOCAL_TAG - ALIGN_POT(nir->info.shared_size, 16U),
       };
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, tag_volcanic_local_address,
                nir_metadata_control_flow, &local_addr_ctx);
