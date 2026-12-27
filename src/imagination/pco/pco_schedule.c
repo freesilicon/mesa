@@ -1376,9 +1376,7 @@ bool pco_schedule(pco_shader *shader)
       progress |= schedule_volcanic_compute_fop_waves(shader);
    }
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-       pco_volcanic_wf_tail_enabled() &&
-       (shader->stage != MESA_SHADER_COMPUTE || shader->data.cs.local_shmem ||
-        shader->data.cs.global_shmem)) {
+       pco_volcanic_wf_tail_enabled()) {
       pco_foreach_func_in_shader (func, shader)
          progress |= schedule_volcanic_selects(func);
    }

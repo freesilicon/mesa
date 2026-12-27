@@ -27176,6 +27176,91 @@ int main(void)
                ralloc_free(snir.shader);
             }
 
+            /* 8e-cs: schedule_volcanic_selects runs on non-shmem compute
+             * (adjacent + P0-preserving gap positive, P0-clobber & high_reg_pressure
+             * gapped negatives, and binary encode OK).
+             */
+            for (unsigned mode = 0U; mode < 4U; mode++) {
+               nir_builder snir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                                 pco_ctx_nir_options(volcanic_ctx),
+                                                                 "volcanic_cs_non_shmem_select");
+               pco_shader *ss = pco_shader_create(volcanic_ctx, snir.shader, snir.shader);
+               ss->stage = MESA_SHADER_COMPUTE;
+               ss->data.cs.local_shmem = false;
+               ss->data.cs.global_shmem = false;
+               if (mode == 3U)
+                  ss->data.volcanic.high_reg_pressure = true;
+               util_dynarray_init(&ss->binary, ss);
+               ss->data.common.temps = 16U;
+               pco_func *sf = pco_func_create(ss, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+               pco_block *sb = pco_block_create(sf);
+               sb->cf_node.parent = &sf->cf_node;
+               list_addtail(&sb->cf_node.link, &sf->body);
+               pco_builder bb = pco_builder_create(sf, pco_cursor_after_block(sb));
+               pco_ref a = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+               pco_ref c = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+               pco_ref u = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+               pco_ref d0 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+               pco_ref d1 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+               pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+               pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+
+               pco_ref p = pco_ref_new_ssa32(sf);
+               pco_ref t1 = r6;
+               pco_bcmp(&bb, p, a, c, .tst_type_main = PCO_TST_TYPE_MAIN_F32,
+                        .tst_op_main = PCO_TST_OP_MAIN_NOTEQUAL);
+               if (mode == 1U) {
+                  pco_fadd(&bb, r5, a, pco_ref_imm32(0x3f800000U));
+                  pco_fmul(&bb, r6, r5, c);
+               } else if (mode == 2U) {
+                  pco_min(&bb, r5, a, c, .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+                  pco_mov(&bb, r6, r5);
+               } else if (mode == 3U) {
+                  pco_fadd(&bb, r5, a, pco_ref_imm32(0x3f800000U));
+                  pco_mov(&bb, r6, r5);
+               } else {
+                  t1 = c;
+               }
+               pco_bcsel(&bb, d0, p, u, t1);
+               if (mode == 0U)
+                  pco_bcsel(&bb, d1, p, a, c);
+               pco_nop(&bb, .end = true);
+
+               bool want = (mode == 0U || mode == 1U);
+               bool got = pco_schedule(ss);
+               test_check(got == want,
+                          "8e-cs non-shmem compute select scheduling matches mode expectation");
+               unsigned n_psel = 0U, n_bcsel = 0U, n_cmp_p0 = 0U;
+               pco_foreach_instr_in_func (ins, sf) {
+                  if (ins->op == PCO_OP_PSEL && pco_ref_is_pred(ins->src[0]) &&
+                      ins->src[0].val == PCO_PRED_P0)
+                     n_psel++;
+                  else if (ins->op == PCO_OP_BCSEL)
+                     n_bcsel++;
+                  else if (ins->op == PCO_OP_BCMP && pco_ref_is_pred(ins->dest[0]) &&
+                           ins->dest[0].val == PCO_PRED_P0)
+                     n_cmp_p0++;
+               }
+               if (mode == 0U) {
+                  test_check(n_cmp_p0 == 1U && n_psel == 2U && n_bcsel == 0U,
+                             "8e-cs mode0 rewrites adjacent BCSEL pair to PSEL(p0)");
+               } else if (mode == 1U) {
+                  test_check(n_cmp_p0 == 1U && n_psel == 1U && n_bcsel == 0U,
+                             "8e-cs mode1 rewrites gapped BCSEL across P0-preserving ALU");
+               } else {
+                  test_check(n_cmp_p0 == 0U && n_psel == 0U && n_bcsel == 1U,
+                             "8e-cs mode2/3 leaves BCSEL intact on P0-clobber or high_reg_pressure");
+               }
+               if (want) {
+                  test_check(pco_encode_volcanic_shader(volcanic_ctx, ss),
+                             "8e-cs non-shmem compute PSEL(p0) encodes cleanly");
+                  const uint32_t *words = pco_shader_binary_data(ss);
+                  const unsigned count = pco_shader_binary_size(ss) / sizeof(uint32_t);
+                  validate_volcanic_binary_stream(words, count, NULL, NULL, NULL, NULL, NULL);
+               }
+               ralloc_free(snir.shader);
+            }
+
             /* 8f: schedule_volcanic_ssa_fop_waves includes PCO_OP_FFLR so
              * independent frac() chains interleave instead of ping-ponging.
              */
