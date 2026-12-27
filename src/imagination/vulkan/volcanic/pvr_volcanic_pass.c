@@ -876,23 +876,41 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          !(dep->dependencyFlags &
            ~(VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_VIEW_LOCAL_BIT)) &&
          pvr_volcanic_deferred_render_scope_ok(src, src_acc, dst, dst_acc);
+      const uint8_t geom_dep = pvr_volcanic_geom_dependency(src, dst, dst_acc);
+      const bool attachment_only =
+         dep->dstSubpass != VK_SUBPASS_EXTERNAL &&
+         dst_acc != 0ULL &&
+         (dst_acc & ~PVR_VOLCANIC_ATTACHMENT_ONLY_ACCESS) == 0ULL &&
+         pvr_volcanic_stages_are_graphics_only(dst);
+      const bool dep_lanes_geom_safe =
+         !(geom_dep & (PVR_VOLCANIC_GEOM_DEP_WAIT |
+                       PVR_VOLCANIC_GEOM_DEP_CHAIN)) &&
+         (!(geom_dep & PVR_VOLCANIC_GEOM_DEP_CHECK) ||
+          attachment_only ||
+          dep->dstSubpass == VK_SUBPASS_EXTERNAL);
+      const uint8_t dep_lanes = pvr_volcanic_dependency_lanes(src, dst);
       if (dep->srcSubpass == VK_SUBPASS_EXTERNAL) {
          pass->has_unabsorbable_ext_before |= !dep_absorbable;
-         pass->lanes_before |= pvr_volcanic_dependency_lanes(src, dst);
+         pvr_volcanic_add_wait_lanes(&pass->lanes_before,
+                                     &pass->lanes_before_geom_safe,
+                                     dep_lanes,
+                                     dep_lanes_geom_safe);
          pass->da_before_src_stage |= src;
          pass->da_before_dst_stage |= dst;
          pass->da_before_src_access |= src_acc;
          pass->da_before_dst_access |= dst_acc;
       } else if (dep->dstSubpass == VK_SUBPASS_EXTERNAL) {
          pass->has_unabsorbable_ext_after |= !dep_absorbable;
-         pass->lanes_after |= pvr_volcanic_dependency_lanes(src, dst);
+         pvr_volcanic_add_wait_lanes(&pass->lanes_after,
+                                     &pass->lanes_after_geom_safe,
+                                     dep_lanes,
+                                     dep_lanes_geom_safe);
          pass->da_after_src_stage |= src;
          pass->da_after_dst_stage |= dst;
          pass->da_after_src_access |= src_acc;
          pass->da_after_dst_access |= dst_acc;
       }
 
-      const uint8_t geom_dep = pvr_volcanic_geom_dependency(src, dst, dst_acc);
       if (geom_dep & PVR_VOLCANIC_GEOM_DEP_CHAIN) {
          pass->geom_chain_dep = true;
       } else if (dep->dstSubpass == VK_SUBPASS_EXTERNAL) {
@@ -903,13 +921,8 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
             pass->external_geom_hazard_check = true;
          if (geom_dep & PVR_VOLCANIC_GEOM_DEP_WAIT)
             pass->external_geom_wait_frag = true;
-      } else if (geom_dep) {
-         const bool attachment_only =
-            dst_acc != 0ULL &&
-            (dst_acc & ~PVR_VOLCANIC_ATTACHMENT_ONLY_ACCESS) == 0ULL &&
-            pvr_volcanic_stages_are_graphics_only(dst);
-         if (!attachment_only)
-            pass->geom_wait_frag = true;
+      } else if (geom_dep && !attachment_only) {
+         pass->geom_wait_frag = true;
       }
    }
 

@@ -272,6 +272,7 @@ static void begin_sync(struct pvr_volcanic_cmd_buffer *cmd,
    cmd->geom_wait_frag_pending = false;
    cmd->geom_hazard_check_pending = false;
    cmd->wait_lanes_pending = PVR_VOLCANIC_LANE_ALL;
+   cmd->wait_gfx_geom_safe_pending = false;
 }
 
 static void end_sync(struct pvr_volcanic_cmd_buffer *cmd,
@@ -303,6 +304,7 @@ static void end_sync(struct pvr_volcanic_cmd_buffer *cmd,
       cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
       !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
    cmd->wait_lanes_pending = sync->wait_lanes | PVR_VOLCANIC_LANE_COMPUTE;
+   cmd->wait_gfx_geom_safe_pending = false;
    cmd->geom_wait_frag_pending = sync->geom_wait_frag || !can_check_draws;
    cmd->geom_hazard_check_pending = sync->geom_hazard_check || can_check_draws;
    cmd->da_wait_reasons_pending = sync->da_wait_reasons;
@@ -982,6 +984,7 @@ flush_for_render_pass(struct pvr_volcanic_cmd_buffer *cmd,
          count_copy(table, fused);
          cmd->has_fbcdc_shadow_copies = true;
          cmd->wait_lanes_pending |= PVR_VOLCANIC_LANE_ALL;
+         cmd->wait_gfx_geom_safe_pending = false;
          if (unlikely(cmd->device->volcanic.draw_attr)) {
             pvr_volcanic_draw_attr_record_fbcdc_shadow(
                cmd->device->volcanic.draw_attr,
@@ -1283,6 +1286,7 @@ static VkResult record_moves(struct pvr_volcanic_cmd_buffer *cmd,
    result = PVR_PER_ARCH(EndCommandBuffer)(handle);
    /* The application doesn't know about these copies. */
    cmd->wait_lanes_pending = PVR_VOLCANIC_LANE_ALL;
+   cmd->wait_gfx_geom_safe_pending = false;
    cmd->geom_wait_frag_pending = true;
    return result;
 }

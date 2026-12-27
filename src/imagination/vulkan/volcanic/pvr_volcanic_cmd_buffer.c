@@ -1400,6 +1400,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    cmd_buffer->prior_cb_frag_write_pending = true;
    cmd_buffer->pending_frag_write_count = 0U;
    cmd_buffer->wait_lanes_pending = 0U;
+   cmd_buffer->wait_gfx_geom_safe_pending = false;
    if (release_resources)
       util_dynarray_fini(&cmd_buffer->fbcdc_shadows);
    else
@@ -2689,7 +2690,9 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
    sub_cmd->tess_batch_ops = UTIL_DYNARRAY_INIT;
    sub_cmd->written_imported_bos = UTIL_DYNARRAY_INIT;
    sub_cmd->wait_lanes = cmd_buffer->wait_lanes_pending;
+   sub_cmd->wait_gfx_geom_safe = cmd_buffer->wait_gfx_geom_safe_pending;
    cmd_buffer->wait_lanes_pending = 0U;
+   cmd_buffer->wait_gfx_geom_safe_pending = false;
    if (unlikely(cmd_buffer->device->volcanic.draw_attr)) {
       sub_cmd->da_sub_id =
          pvr_volcanic_draw_attr_next_sub_id(cmd_buffer->device->volcanic.draw_attr);
@@ -2708,6 +2711,7 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
        cmd_buffer->geom_hazard_check_pending) {
       cmd_buffer->geom_wait_frag_pending = true;
       cmd_buffer->geom_hazard_check_pending = false;
+      cmd_buffer->wait_gfx_geom_safe_pending = false;
       pvr_volcanic_clear_pending_frag_writes(cmd_buffer);
    }
    if (type == PVR_SUB_CMD_TYPE_COMPUTE) {
@@ -4425,9 +4429,6 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
     * More draws can follow in an open render either way.
     */
    const uint8_t wait_lanes = dependency_info_lanes(pDependencyInfo);
-   cmd_buffer->wait_lanes_pending |= wait_lanes;
-   if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
-      sub_cmd->wait_lanes |= wait_lanes;
    if (unlikely(device->volcanic.draw_attr) && wait_lanes != 0U) {
       uint64_t da_src_st = 0ULL, da_dst_st = 0ULL;
       uint64_t da_src_ac = 0ULL, da_dst_ac = 0ULL;
@@ -4525,6 +4526,20 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(
       (geom_dep & PVR_VOLCANIC_GEOM_DEP_WAIT) ||
       (narrow_geom_hazard && !can_narrow_cb) ||
       ((geom_dep & PVR_VOLCANIC_GEOM_DEP_CHAIN) && geom_check_pending);
+   const bool gfx_geom_safe = !geom_needs_frag;
+   const bool cur_sub_gfx_geom_safe =
+      gfx_geom_safe &&
+      (!narrow_geom_hazard || (sub_cmd && sub_cmd->draw_count == 0U));
+   pvr_volcanic_add_wait_lanes(&cmd_buffer->wait_lanes_pending,
+                               &cmd_buffer->wait_gfx_geom_safe_pending,
+                               wait_lanes,
+                               gfx_geom_safe);
+   if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+      pvr_volcanic_add_wait_lanes(&sub_cmd->wait_lanes,
+                                  &sub_cmd->wait_gfx_geom_safe,
+                                  wait_lanes,
+                                  cur_sub_gfx_geom_safe);
+   }
    if (narrow_geom_hazard && !geom_needs_frag) {
       if (sub_cmd && sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
           sub_cmd->draw_count == 0U)
@@ -15589,7 +15604,10 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    cmd->draw.framebuffer = fb;
    cmd->in_render_pass = true;
    cmd->subpass_idx = 0;
-   cmd->wait_lanes_pending |= pass->lanes_before;
+   pvr_volcanic_add_wait_lanes(&cmd->wait_lanes_pending,
+                               &cmd->wait_gfx_geom_safe_pending,
+                               pass->lanes_before,
+                               pass->lanes_before_geom_safe);
    if (unlikely(cmd->device->volcanic.draw_attr) && pass->lanes_before != 0U) {
       cmd->da_wait_reasons_pending |= PVR_DA_BLK_RP_EXT_BEFORE;
       cmd->da_wait_src_stage_pending |= pass->da_before_src_stage;
@@ -15777,7 +15795,12 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
          cmd_buffer->geom_wait_frag_pending = true;
       else if (pass->external_geom_hazard_check)
          cmd_buffer->geom_hazard_check_pending = true;
-      cmd_buffer->wait_lanes_pending |= cmd_buffer->render_pass->lanes_after;
+      pvr_volcanic_add_wait_lanes(&cmd_buffer->wait_lanes_pending,
+                                  &cmd_buffer->wait_gfx_geom_safe_pending,
+                                  pass->lanes_after,
+                                  pass->lanes_after_geom_safe &&
+                                     !pass->external_geom_wait_frag &&
+                                     can_check_geom_hazard(cmd_buffer));
       if (unlikely(cmd_buffer->device->volcanic.draw_attr) &&
           cmd_buffer->render_pass->lanes_after != 0U) {
          cmd_buffer->da_wait_reasons_pending |= PVR_DA_BLK_RP_EXT_AFTER;
@@ -18596,6 +18619,9 @@ pvr_volcanic_try_record_direct_gs_hw_indirect(struct pvr_volcanic_cmd_buffer *cm
       pvr_volcanic_ensure_gs_pre_compute_sub_cmd(cmd, gfx_sub);
    if (!gs_sub)
       return true;
+   pvr_volcanic_sub_cmd_check_draw_geom_hazard(cmd, gfx_sub, pipe, false);
+   if (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory)
+      gfx_sub->has_mem_write = true;
    if (gs_sub->tess_batch_ops.size > 0U)
       pvr_volcanic_flush_tess_batch(cmd, gs_sub);
 

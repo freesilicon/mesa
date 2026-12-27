@@ -1153,6 +1153,226 @@ static void test_pre_pass(void)
    assert(waits_for(4, 3));
 }
 
+/* Fragment-only and compute->gfx barriers on a render after a pre-pass must
+ * keep lanes open so the pre-pass (and its exported cdm_sync_fd) stay decoupled
+ * from unrelated prior fragment work, while real clear/blit/frag -> pre-rast
+ * barriers still force the pre-pass to wait for prior fragment completion.
+ * Also covers incoming VkSubpassDependency2 and CB resubmit.
+ */
+static VkRenderPass create_render_pass(const VkSubpassDependency *dependency);
+
+static void test_pre_pass_frag_only_lanes(void)
+{
+   static const struct {
+      VkPipelineStageFlags2 src;
+      VkPipelineStageFlags2 dst;
+      bool expect_overlap;
+   } bar_cases[] = {
+      { COMPUTE, FRAG, true },
+      { TRANSFER, FRAG, true },
+      { ALL, OUTPUT, true },
+      { COMPUTE, VERTEX, true },
+      { TRANSFER, VERTEX, false },
+      { CLEAR, VERTEX, false },
+      { BLIT, VERTEX, false },
+      { FRAG, VERTEX, false },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(bar_cases); i++) {
+      for (unsigned late = 0; late < 2; late++) {
+         for (unsigned split = 0; split < 2; split++) {
+            reset_jobs();
+            begin(0);
+            record_prologue();
+            end();
+            submit(0, 1);
+
+            begin(1);
+            render(); /* job 2: heavy prior frag.draw */
+            if (late)
+               dispatch(); /* job 3: intervening app compute */
+            if (split) {
+               end();
+               submit(1, 1);
+               begin(2);
+            } else if (late) {
+               end();
+               begin(2);
+            }
+            dispatch(); /* pre-pass */
+            barrier(GLOBAL_BARRIER, bar_cases[i].src, bar_cases[i].dst);
+            render();   /* consumer render */
+            end();
+
+            struct list_head *subs =
+               &pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds;
+            struct pvr_volcanic_sub_cmd *consumer =
+               list_last_entry(subs, struct pvr_volcanic_sub_cmd, link);
+            struct pvr_volcanic_sub_cmd *pre =
+               list_entry(consumer->link.prev, struct pvr_volcanic_sub_cmd, link);
+            assert(pre->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+                   consumer->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+            pre->is_gs_pre_compute = true;
+            /* Mirror note_graphics_pass_end(): consumer's barrier happened
+             * before the render recorded its draws; apply it to consumer as a
+             * real pre-render barrier would.
+             */
+            const struct pvr_volcanic_cmd_buffer *cb =
+               pvr_volcanic_cmd_buffer_from_handle(cmd);
+            pvr_volcanic_add_wait_lanes(&consumer->wait_lanes,
+                                        &consumer->wait_gfx_geom_safe,
+                                        cb->wait_lanes_pending,
+                                        cb->wait_gfx_geom_safe_pending);
+            consumer->geom_wait_frag |= cb->geom_wait_frag_pending;
+            pre->geom_wait_frag = consumer->geom_wait_frag;
+            const uint8_t expect_lane =
+               bar_cases[i].src == FRAG ? 0U : PVR_VOLCANIC_LANE_GFX;
+            assert((consumer->wait_lanes & PVR_VOLCANIC_LANE_GFX) == expect_lane);
+            if (bar_cases[i].expect_overlap)
+               assert(consumer->wait_gfx_geom_safe && !consumer->geom_wait_frag);
+            else
+               assert((expect_lane && !consumer->wait_gfx_geom_safe) ||
+                      consumer->geom_wait_frag);
+
+            if (split)
+               submit(2, 1);
+            else
+               submit(1, late ? 2 : 1);
+
+            const unsigned p = late ? 4 : 3;
+            assert(num_jobs == p + 2 && jobs[p].compute);
+            assert(waits_for(p, 1) && (!late || waits_for(p, 3)));
+            if (bar_cases[i].expect_overlap) {
+               assert(skips_frag(p, 2));
+               /* Consumer geometry.wait equals pre's signal_sync, so
+                * cdm_sync_fd stays decoupled from job 2's fragments.
+                */
+               assert(((jobs[p + 1].before & job_mask(2)) >> 4) == 1);
+            } else {
+               assert(waits_for(p, 2));
+            }
+            assert(waits_for(p + 1, p) && render_follows(p + 1, 2));
+         }
+      }
+   }
+
+   /* Combined frag-only barrier followed by TRANSFER -> VERTEX must fail closed. */
+   reset_jobs();
+   begin(0);
+   record_prologue();
+   end();
+   submit(0, 1);
+   begin(1);
+   render();
+   dispatch();
+   end();
+   begin(2);
+   barrier(GLOBAL_BARRIER, COMPUTE, FRAG);
+   barrier(GLOBAL_BARRIER, TRANSFER, VERTEX);
+   dispatch();
+   render();
+   end();
+   struct pvr_volcanic_sub_cmd *c_pre = make_pre_pass();
+   assert(c_pre->geom_wait_frag);
+   submit(1, 2);
+   assert(num_jobs == 6 && waits_for(4, 2) && waits_for(5, 4));
+
+   /* Incoming VkSubpassDependency2 on legacy render pass: frag-only vs geom. */
+   VkRenderPass rp_frag = create_render_pass(&(VkSubpassDependency){
+      .srcSubpass = VK_SUBPASS_EXTERNAL,
+      .dstSubpass = 0,
+      .srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+   });
+   VkRenderPass rp_geom = create_render_pass(&(VkSubpassDependency){
+      .srcSubpass = VK_SUBPASS_EXTERNAL,
+      .dstSubpass = 0,
+      .srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+   });
+   for (unsigned is_geom = 0; is_geom < 2; is_geom++) {
+      reset_jobs();
+      begin(0);
+      record_prologue();
+      end();
+      submit(0, 1);
+      begin(1);
+      render();
+      dispatch();
+      end();
+      begin(2);
+      dispatch();
+      render_pass(is_geom ? rp_geom : rp_frag);
+      end();
+      struct list_head *subs =
+         &pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds;
+      struct pvr_volcanic_sub_cmd *consumer =
+         list_last_entry(subs, struct pvr_volcanic_sub_cmd, link);
+      struct pvr_volcanic_sub_cmd *pre =
+         list_entry(consumer->link.prev, struct pvr_volcanic_sub_cmd, link);
+      pre->is_gs_pre_compute = true;
+      pre->geom_wait_frag = consumer->geom_wait_frag;
+      assert((consumer->wait_lanes & PVR_VOLCANIC_LANE_GFX) != 0U);
+      assert(consumer->wait_gfx_geom_safe == !is_geom);
+      submit(1, 2);
+      assert(num_jobs == 6 && jobs[4].compute);
+      if (is_geom) {
+         assert(waits_for(4, 2));
+      } else {
+         assert(skips_frag(4, 2) && waits_for(4, 1) && waits_for(4, 3));
+         assert(((jobs[5].before & job_mask(2)) >> 4) == 1);
+      }
+      assert(waits_for(5, 4) && render_follows(5, 2));
+   }
+   vk.DestroyRenderPass(device, rp_frag, NULL);
+   vk.DestroyRenderPass(device, rp_geom, NULL);
+
+   /* CB resubmit: same recorded CB submitted twice with open lanes and a
+    * frag-only barrier keeps overlap and decoupled geometry.wait both times.
+    */
+   reset_jobs();
+   begin(0);
+   record_prologue();
+   end();
+   submit(0, 1);
+   begin(1);
+   render();
+   dispatch();
+   end();
+   begin(2);
+   barrier(GLOBAL_BARRIER, COMPUTE, FRAG);
+   dispatch();
+   render();
+   end();
+   struct pvr_volcanic_sub_cmd *r_sub =
+      list_last_entry(&pvr_volcanic_cmd_buffer_from_handle(cmd)->sub_cmds,
+                      struct pvr_volcanic_sub_cmd, link);
+   struct pvr_volcanic_sub_cmd *p_sub =
+      list_entry(r_sub->link.prev, struct pvr_volcanic_sub_cmd, link);
+   pvr_volcanic_add_wait_lanes(&r_sub->wait_lanes, &r_sub->wait_gfx_geom_safe,
+                               p_sub->wait_lanes, p_sub->wait_gfx_geom_safe);
+   p_sub->wait_lanes = 0;
+   p_sub->wait_gfx_geom_safe = false;
+   p_sub->is_gs_pre_compute = true;
+   p_sub->geom_wait_frag = r_sub->geom_wait_frag;
+   for (unsigned iter = 0; iter < 2; iter++) {
+      const unsigned base = num_jobs;
+      submit(1, 2);
+      const unsigned r0 = base;
+      const unsigned c0 = base + 1;
+      const unsigned pre = base + 2;
+      const unsigned r1 = base + 3;
+      assert(num_jobs == base + 4 && jobs[pre].compute);
+      assert(skips_frag(pre, r0) && waits_for(pre, c0));
+      assert(((jobs[r1].before & job_mask(r0)) >> (2 * r0)) == 1);
+      assert(waits_for(r1, pre) && render_follows(r1, r0));
+   }
+}
+
 /* A geometry sync is only requested if a pre-pass can use it. */
 static void test_pre_pass_elision(void)
 {
@@ -1922,6 +2142,7 @@ int main(void)
    test_pre_pass_elision();
    test_pre_pass_after_clear();
    test_pre_pass_merge_failure();
+   test_pre_pass_frag_only_lanes();
    test_shader_barriers();
    test_independent();
    test_barriers();

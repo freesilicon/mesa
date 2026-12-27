@@ -756,6 +756,8 @@ struct pvr_volcanic_render_pass {
     */
    uint8_t lanes_before;
    uint8_t lanes_after;
+   bool lanes_before_geom_safe;
+   bool lanes_after_geom_safe;
    /* Opt-in draw attribution stage/access masks for external deps. */
    uint64_t da_before_src_stage;
    uint64_t da_before_dst_stage;
@@ -974,6 +976,21 @@ pvr_volcanic_dependency_lanes(VkPipelineStageFlags2 src_stages,
    const uint8_t dst = pvr_volcanic_stage_lanes(dst_stages);
 
    return src == PVR_VOLCANIC_LANE_ALL ? dst : dst & ~src;
+}
+
+static inline void
+pvr_volcanic_add_wait_lanes(uint8_t *lanes,
+                            bool *gfx_geom_safe,
+                            uint8_t add_lanes,
+                            bool add_gfx_geom_safe)
+{
+   if (add_lanes & PVR_VOLCANIC_LANE_GFX) {
+      if (!(*lanes & PVR_VOLCANIC_LANE_GFX))
+         *gfx_geom_safe = add_gfx_geom_safe;
+      else
+         *gfx_geom_safe &= add_gfx_geom_safe;
+   }
+   *lanes |= add_lanes;
 }
 
 static inline enum pvr_volcanic_cdm_bisect_mode
@@ -1392,6 +1409,11 @@ struct pvr_volcanic_sub_cmd {
    uint32_t barrier_dispatch_count;
    /* PVR_VOLCANIC_LANE_* that wait for all work before this sub-command. */
    uint8_t wait_lanes;
+   /* True only when every dependency that added PVR_VOLCANIC_LANE_GFX to
+    * wait_lanes was proven not to order prior fragments/3D transfers into
+    * geometry/pre-pass stages (or is tracked by geom_wait_frag / draw checks).
+    */
+   bool wait_gfx_geom_safe;
    bool copy_to_copy_barrier;
    /* A barrier made shader writes visible to copies. Only a dispatch that
     * uses nothing but buffers may still join the job.
@@ -2091,6 +2113,7 @@ struct pvr_volcanic_cmd_buffer {
    uint64_t pending_frag_write_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
    /* wait_lanes for the next sub-command or dispatch. */
    uint8_t wait_lanes_pending;
+   bool wait_gfx_geom_safe_pending;
    uint32_t da_wait_reasons_pending;
    uint64_t da_wait_src_stage_pending;
    uint64_t da_wait_dst_stage_pending;
