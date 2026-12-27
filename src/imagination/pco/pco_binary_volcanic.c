@@ -3518,19 +3518,15 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
          wait |= vc->slot_ctrl_fence[VSLOT_EXEC_MASK];
          if (vc->limm_drain_wf1 && vc->active_wf == 2U)
             wait |= 2U;
+         wait |= c.fence_wait;
          if (wait) {
-            if (vc->shader->stage == MESA_SHADER_COMPUTE) {
-               if (!vemit_wf_nop(vc, wait))
+            if (wait == 3U) {
+               if (!vemit_wf_nop(vc, 1U))
                   return false;
-            } else {
-               if (wait == 3U) {
-                  if (!vemit_wf_nop(vc, 1U))
-                     return false;
-                  wait = 2U;
-               }
-               c.fence_wait |= wait;
-               vemit_clear_wait(vc, wait);
+               wait = 2U;
             }
+            c.fence_wait = wait;
+            vemit_clear_wait(vc, wait);
          }
       }
    } else if (c.op != PCO_VOLCANIC_CTRL_OLCHK) {
