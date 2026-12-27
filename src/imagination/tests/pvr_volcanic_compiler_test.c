@@ -7980,11 +7980,13 @@ static void test_volcanic_gfx_wait_and_f16_tail(pco_ctx *ctx)
             if (mov_wf) {
                assert(mov.sf == (i == 1 ? 4 : 5) && mov.fence_set == 0 &&
                       mov.fence_wait == (i == 0 ? 0 : i == 1 ? 2 : 1));
+            } else if (!compute) {
+               /* Graphics ping-pongs D0/D1 without emitting a CTRL.NOP drain. */
+               assert(mov.sf == (i == 1 ? 2 : 1) &&
+                      mov.fence_set == (i == 1 ? 2 : 1) &&
+                      mov.fence_wait == (i == 0 ? 0 : i == 1 ? 1 : 2));
             } else {
                assert(mov.sf == 1 && mov.fence_set == 1 && mov.fence_wait == 0);
-               /* Graphics drains D0 before reusing it. */
-               if (!compute && i < 2)
-                  expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
             }
          }
          struct pco_volcanic_dma dma;
@@ -19803,6 +19805,7 @@ static void test_compute_ubo_budget(pco_ctx *ctx)
 }
 
 static void test_loop_bypass_remat(pco_ctx *volcanic_ctx);
+static void test_volcanic_gfx_bit_mov_d1_pingpong(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
@@ -26896,6 +26899,7 @@ int main(void)
    }
 
    test_loop_bypass_remat(volcanic_ctx);
+   test_volcanic_gfx_bit_mov_d1_pingpong(volcanic_ctx);
 
    ralloc_free(volcanic_ctx);
    ralloc_free(rogue_ctx);
@@ -27315,4 +27319,90 @@ test_loop_bypass_remat(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: loop_bypass_remat (pos SH+const, in-loop use reject, ddx/ddy reject, discard savmsk reject, FS interp+bcsel/fsat, discard interp reject)\n");
+}
+
+static void
+test_volcanic_gfx_bit_mov_d1_pingpong(pco_ctx *ctx)
+{
+   /* Verify that when a graphics conversion MOV encounters an unrenameable
+    * W0 producer (BIT W0 chained off a prior FOP W1 waiting on MOV D0), it
+    * emits MOV D1 (sf=2, fence_set=2, fence_wait=1) with zero CTRL.NOP and
+    * the following FOP consumer waits on W2 (fence_wait=2), keeping zero
+    * self-wait and zero write-after-read hazards.
+    */
+   const char *saved_wf = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved_wf_copy = saved_wf ? strdup(saved_wf) : NULL;
+   assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
+
+   nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                    pco_ctx_nir_options(ctx),
+                                                    "volcanic_gfx_bit_mov_d1");
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   shader->data.common.temps = 28;
+
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *blk = pco_block_create(func);
+   blk->cf_node.parent = &func->cf_node;
+   list_addtail(&blk->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+   pco_ref r8 = pco_ref_hwreg(8, PCO_REG_CLASS_TEMP);
+   pco_ref r10 = pco_ref_hwreg(10, PCO_REG_CLASS_TEMP);
+   pco_ref r25 = pco_ref_hwreg(25, PCO_REG_CLASS_TEMP);
+   pco_ref r26 = pco_ref_hwreg(26, PCO_REG_CLASS_TEMP);
+
+   pco_unpck(&b, r10, r10, .pck_fmt = PCO_PCK_FMT_U32);
+   pco_fadd(&b, r25, r10, r10);
+   pco_logical(&b, r10, pco_ref_null(), r8, pco_ref_null(),
+               pco_ref_imm32(0xffU), .logiop = PCO_LOGIOP_AND);
+   pco_unpck(&b, r10, r10, .pck_fmt = PCO_PCK_FMT_U32);
+   pco_fadd(&b, r26, r10, r10);
+   pco_nop(&b, .end = true);
+
+   assert(pco_encode_volcanic_shader(ctx, shader));
+   test_check(shader->data.volcanic.ctrl_nops == 0U,
+              "gfx BIT(W0)->MOV emits zero CTRL.NOP");
+
+   const uint32_t *words = shader->binary.data;
+   unsigned rem = shader->binary.size / sizeof(uint32_t);
+   unsigned len = 0U;
+
+   struct pco_volcanic_mov mov0, mov1;
+   struct pco_volcanic_fop fop0, fop1;
+   struct pco_volcanic_bit bit;
+   struct pco_volcanic_ctrl end;
+
+   test_check(pco_volcanic_decode_mov(words, rem, &mov0, &len), "decode mov0");
+   assert(mov0.sf == 1U && mov0.fence_set == 1U && mov0.fence_wait == 0U);
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_fop(words, rem, &fop0, &len), "decode fop0");
+   assert(fop0.dst0.index == 25U && fop0.fence_wait == 1U &&
+          fop0.sf == PCO_VOLCANIC_SF_ALT);
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_bit(words, rem, &bit, &len), "decode bit");
+   assert(bit.sf == PCO_VOLCANIC_SF_0 && bit.fence_wait == 2U);
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_mov(words, rem, &mov1, &len), "decode mov1");
+   assert(mov1.sf == 2U && mov1.fence_set == 2U && mov1.fence_wait == 1U);
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_fop(words, rem, &fop1, &len), "decode fop1");
+   assert(fop1.dst0.index == 26U && fop1.fence_wait == 2U &&
+          fop1.sf == PCO_VOLCANIC_SF_0);
+   words += len; rem -= len;
+
+   test_check(pco_volcanic_decode_ctrl(words, rem, &end, &len), "decode end");
+   assert(end.op == PCO_VOLCANIC_CTRL_END && end.fence_wait == 1U);
+   assert(rem == len);
+   ralloc_free(nir.shader);
+
+   if (saved_wf_copy) {
+      assert(setenv("PVR_VOLCANIC_WF_MODE", saved_wf_copy, 1) == 0);
+      free(saved_wf_copy);
+   }
+   printf("PASS: volcanic_gfx_bit_mov_d1_pingpong (BIT W0 -> MOV D1 -> FOP W2, 0 CTRL.NOP)\n");
 }
