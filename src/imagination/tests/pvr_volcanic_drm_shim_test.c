@@ -59717,6 +59717,12 @@ check_dyn_patches_presort_and_merge(const char *bvnc)
 
 int main(void)
 {
+   /* Keep negative cache-corruption tests from poisoning the shared host
+    * disk cache (vk_pipeline_cache_load calls disk_cache_put before
+    * deserialization) and keep parallel runs deterministic.
+    */
+   assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
+
    if (getenv("PVR_TEST_DYN_PATCHES_PRESORT_CHILD"))
       return run_dyn_patches_presort_and_merge_child();
    if (getenv("PVR_TEST_DYN_PATCHES_PUSH_STORAGE_CHILD"))

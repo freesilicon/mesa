@@ -2819,7 +2819,7 @@ static void compile_and_check_minimal_shaders(pco_ctx *ctx, bool expect_encoded)
                             e.cc == PCO_VOLCANIC_CC_EXEC_MASK &&
                             e.sf == PCO_VOLCANIC_SF_1 &&
                             e.fence_set == 1U &&
-                            e.fence_wait == 1U);
+                            (e.fence_wait == 1U || e.fence_wait == 3U));
                      saw_uvsw_endtask = true;
                   }
                } else if (fam == PCO_VOLCANIC_FAM_MOV) {
@@ -7406,16 +7406,13 @@ static void test_volcanic_graphics_constant_moves(pco_ctx *ctx, mesa_shader_stag
       assert(output.op == PCO_VOLCANIC_EMI_UVSW_WRITE &&
              output.src1.bank == PCO_VOLCANIC_BANK_SLOT && output.src1.index == load.dst);
       /* slot_const reuse hits c78 (0x3d800000) in its live SLOT, eliminating
-       * both the redundant LIMM and the lazy D0 drain. Because W1 from the
-       * earlier copy is still active, vemit_emi drains W1 (fs=0, fw=2) before
-       * the 1-dword UVSW_WRITE_EMIT_ENDTASK.
+       * both the redundant LIMM and the lazy D0 drain. Because only W1 from
+       * the earlier copy is active, vemit_emi folds the W1 wait directly into
+       * the 1-dword UVSW_WRITE_EMIT_ENDTASK (fence_wait=3).
        */
-      struct pco_volcanic_ctrl w1_drain;
-      EXPECT_PACKET(&stream, ctrl, w1_drain);
-      assert(w1_drain.op == PCO_VOLCANIC_CTRL_NOP &&
-             w1_drain.fence_set == 0 && w1_drain.fence_wait == 2);
       EXPECT_PACKET(&stream, emi, output);
       assert(output.op == PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK &&
+             output.fence_wait == 3U &&
              output.src1.bank == PCO_VOLCANIC_BANK_SLOT && output.src1.index == slot_c78);
    }
    expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 0);
@@ -7483,6 +7480,95 @@ static void test_volcanic_graphics_uvsw_slot_eviction_drain(pco_ctx *ctx)
    expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 0);
    assert(stream.count == 0);
    ralloc_free(nir.shader);
+}
+
+static void test_volcanic_vs_endtask_fw_fold(pco_ctx *ctx)
+{
+   /* Encoding roundtrip: fw=3 stays 1-dword when src1 fits in W0; cc != EXEC_MASK rejected. */
+   uint32_t enc[4];
+   struct pco_volcanic_emi emi_ok = {
+      .op = PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK,
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .sf = PCO_VOLCANIC_SF_1,
+      .fence_set = 1U,
+      .fence_wait = 3U,
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_IMM, 3),
+      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SLOT, 0),
+      .dst = pco_vreg_none(),
+   };
+   unsigned elen = pco_volcanic_encode_emi(&emi_ok, enc);
+   test_check(elen == 1U && enc[0] == 0x8a2745baU, "endtask fw=3 1-dw encoding");
+   struct pco_volcanic_emi dec;
+   unsigned dlen = 0;
+   test_check(pco_volcanic_decode_emi(enc, elen, &dec, &dlen) &&
+                 dlen == 1U && dec.fence_wait == 3U && dec.fence_set == 1U,
+              "endtask fw=3 decode roundtrip");
+   emi_ok.cc = PCO_VOLCANIC_CC_ALWAYS;
+   test_check(pco_volcanic_encode_emi(&emi_ok, enc) == 0U,
+              "endtask fw=3 cc=ALWAYS rejected");
+
+   /* active_wf = 0 (idle), 1 (W0 active), 2 (W1 active via async UVSW_WRITE W2). */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_vs_endtask_fw_fold");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 4;
+      shader->data.common.vtxins = 2;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *block = pco_block_create(func);
+      block->cf_node.parent = &func->cf_node;
+      list_addtail(&block->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref vi0 = pco_ref_hwreg(0, PCO_REG_CLASS_VTXIN);
+      pco_ref vi1 = pco_ref_hwreg(1, PCO_REG_CLASS_VTXIN);
+      if (mode == 0) {
+         pco_uvsw_write_emit_endtask(&b, vi0, pco_ref_imm8(3));
+      } else if (mode == 1) {
+         pco_fadd(&b, r0, vi0, vi1);
+         pco_uvsw_write_emit_endtask(&b, r0, pco_ref_imm8(3));
+      } else {
+         /* W0 from first FOP, W1 from second FOP consumed by UVSW_WRITE W2. */
+         pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+         pco_fadd(&b, r0, vi0, vi1);
+         pco_fadd(&b, r1, r0, vi1);
+         pco_uvsw_write(&b, r1, pco_ref_imm8(2));
+         pco_uvsw_write_emit_endtask(&b, r0, pco_ref_imm8(3));
+      }
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(ctx, shader), "vs_endtask_fw_fold encode");
+      const uint32_t *words = shader->binary.data;
+      const unsigned ndw = shader->binary.size / sizeof(uint32_t);
+      unsigned off = 0, nop_w2 = 0, saw_endtask = 0;
+      while (off < ndw) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+         unsigned len = pco_volcanic_packet_len(words + off, ndw - off);
+         if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl c;
+            test_check(pco_volcanic_decode_ctrl(words + off, ndw - off, &c, NULL), "decode ctrl");
+            if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait == 2U && c.fence_set == 0U)
+               nop_w2++;
+         } else if (fam == PCO_VOLCANIC_FAM_EMI) {
+            struct pco_volcanic_emi e;
+            test_check(pco_volcanic_decode_emi(words + off, ndw - off, &e, NULL), "decode emi");
+            if (e.op == PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK) {
+               const unsigned expect_fw = (mode == 2) ? 3U : 1U;
+               test_check(len == 1U && e.sf == PCO_VOLCANIC_SF_1 &&
+                             e.fence_set == 1U && e.fence_wait == expect_fw,
+                          "vs_endtask_fw_fold endtask fw");
+               saw_endtask++;
+            }
+         }
+         off += len;
+      }
+      test_check(nop_w2 == 0U && saw_endtask == 1U, "vs_endtask_fw_fold zero nop_w2");
+      ralloc_free(nir.shader);
+   }
+   printf("PASS: volcanic_vs_endtask_fw_fold (active_wf=0,1->fw1, active_wf=2->fw3 1-dw, 0 CTRL.NOP W2)\n");
 }
 
 static void test_volcanic_graphics_sh_const_pool(pco_ctx *ctx,
@@ -13412,7 +13498,8 @@ static void validate_and_measure_volcanic_gfx(pco_shader *shader,
             st->uvsw_write_ops++;
          } else if (e.op == PCO_VOLCANIC_EMI_UVSW_WRITE_EMIT_ENDTASK) {
             test_check(len == 1U && e.sf == PCO_VOLCANIC_SF_1 &&
-                          e.fence_set == 1U && e.fence_wait == 1U,
+                          e.fence_set == 1U &&
+                          (e.fence_wait == 1U || e.fence_wait == 3U),
                        "UVSW_WRITE_EMIT_ENDTASK compact encoding");
             st->uvsw_endtask_ops++;
          } else if ((unsigned)e.op < (unsigned)PCO_VOLCANIC_EMI_ISP_READ_DEPTH) {
@@ -20441,6 +20528,7 @@ int main(void)
    test_volcanic_graphics_floor(volcanic_ctx, MESA_SHADER_FRAGMENT);
    test_volcanic_graphics_constant_moves(volcanic_ctx, MESA_SHADER_VERTEX);
    test_volcanic_graphics_uvsw_slot_eviction_drain(volcanic_ctx);
+   test_volcanic_vs_endtask_fw_fold(volcanic_ctx);
    test_volcanic_graphics_constant_moves(volcanic_ctx, MESA_SHADER_FRAGMENT);
    test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_VERTEX, false, false, false);
    test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_VERTEX, true, false, false);
