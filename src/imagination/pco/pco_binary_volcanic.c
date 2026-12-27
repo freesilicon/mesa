@@ -7183,8 +7183,6 @@ static bool vemit_cps(struct vemit_ctx *vc,
    uint32_t slot;
    const bool native_select =
       vc->wf_tail_enabled &&
-      (vc->shader->stage != MESA_SHADER_COMPUTE ||
-       vc->shader->data.cs.local_shmem || vc->shader->data.cs.global_shmem) &&
       dst.bank == PCO_VOLCANIC_BANK_TEMP &&
       vslot_encode(fop_src_ranges, ARRAY_SIZE(fop_src_ranges), true_val, &slot) &&
       vslot_encode(fop_src_ranges, ARRAY_SIZE(fop_src_ranges), false_val, &slot);
