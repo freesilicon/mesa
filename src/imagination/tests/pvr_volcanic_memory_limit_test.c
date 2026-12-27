@@ -594,12 +594,20 @@ static void test_shared_scratch(void)
       vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, order[i]);
       vk.CmdDispatch(cmd, 1, 1, 1);
 
-      /* The initial values of the shared registers. */
-      const struct pvr_suballoc_bo *bo = chunk->bo;
-      assert(bo && chunk->next_offset > offset);
-      const uint32_t *shared =
-         (const uint32_t *)((const uint8_t *)bo->bo->bo->map + bo->offset +
-                            offset);
+      /* The initial values of the shared registers (may hit cs_sh_tmpl). */
+      const struct pvr_volcanic_cs_sh_tmpl *tmpl =
+         drv->caches ? drv->caches->last_cs_sh_tmpl : NULL;
+      const uint32_t *shared = NULL;
+      if (chunk->next_offset > offset) {
+         const struct pvr_suballoc_bo *bo = chunk->bo;
+         assert(bo != NULL);
+         shared = (const uint32_t *)((const uint8_t *)bo->bo->bo->map +
+                                     bo->offset + offset);
+      } else {
+         assert(tmpl && tmpl->valid_gen == drv->cache_gen &&
+                tmpl->pipe == p && tmpl->sh_img);
+         shared = tmpl->sh_img;
+      }
       memcpy(spill[i], shared + p->compute.spill_info.start, sizeof(spill[i]));
       printf("dispatch %u spills %u bytes, has %u at 0x%x%08x\n", i,
              p->compute.spill_size, spill[i][2], spill[i][1], spill[i][0]);
