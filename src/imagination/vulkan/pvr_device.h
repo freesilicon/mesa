@@ -14,6 +14,7 @@
 #ifndef PVR_DEVICE_H
 #define PVR_DEVICE_H
 
+#include <string.h>
 #include <xf86drm.h>
 
 #include "vk_device.h"
@@ -289,7 +290,10 @@ struct pvr_device {
       struct pvr_volcanic_pipeline *gs_prefix_add_pipeline;
       struct pvr_volcanic_pipeline *gs_idx_fill_pipeline;
       struct pvr_volcanic_pipeline *gs_compact_fused_pipeline;
-#define PVR_VOLCANIC_USC_PROG_CACHE_SIZE 128U
+#define PVR_VOLCANIC_USC_PROG_CACHE_WAYS 4U
+#define PVR_VOLCANIC_USC_PROG_CACHE_SIZE 512U
+#define PVR_VOLCANIC_USC_PROG_CACHE_BUCKETS \
+   (PVR_VOLCANIC_USC_PROG_CACHE_SIZE / PVR_VOLCANIC_USC_PROG_CACHE_WAYS)
 #define PVR_VOLCANIC_USC_PROG_CACHE_MAX_DW 160U
       simple_mtx_t usc_prog_cache_mtx;
       struct pvr_volcanic_usc_prog_cache_entry {
@@ -514,6 +518,52 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_device_memory,
                                VK_OBJECT_TYPE_DEVICE_MEMORY)
 
 VK_DEFINE_HANDLE_CASTS(pvr_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+
+static_assert(PVR_VOLCANIC_USC_PROG_CACHE_WAYS > 0U,
+              "usc_prog_cache ways must be non-zero");
+static_assert(PVR_VOLCANIC_USC_PROG_CACHE_SIZE %
+                 PVR_VOLCANIC_USC_PROG_CACHE_WAYS == 0U,
+              "usc_prog_cache size must be a multiple of ways");
+static_assert(PVR_VOLCANIC_USC_PROG_CACHE_BUCKETS > 0U &&
+                 (PVR_VOLCANIC_USC_PROG_CACHE_BUCKETS &
+                  (PVR_VOLCANIC_USC_PROG_CACHE_BUCKETS - 1U)) == 0U,
+              "usc_prog_cache buckets must be a power of two");
+
+static inline uint64_t
+pvr_volcanic_usc_prog_cache_hash(const uint32_t *words, uint32_t dwords)
+{
+   uint64_t h = (uint64_t)dwords * UINT64_C(0x9e3779b97f4a7c15);
+   for (uint32_t i = 0U; i < dwords; i++)
+      h = (h ^ (uint64_t)words[i]) * UINT64_C(0xbf58476d1ce4e5b9);
+   h ^= h >> 31;
+   return h;
+}
+
+static inline struct pvr_volcanic_usc_prog_cache_entry *
+pvr_volcanic_usc_prog_cache_probe(
+   struct pvr_volcanic_usc_prog_cache_entry *cache,
+   uint64_t hash,
+   const uint32_t *words,
+   uint32_t dwords,
+   bool *hit_out)
+{
+   const uint32_t bucket =
+      (uint32_t)hash & (PVR_VOLCANIC_USC_PROG_CACHE_BUCKETS - 1U);
+   const uint32_t base = bucket * PVR_VOLCANIC_USC_PROG_CACHE_WAYS;
+   struct pvr_volcanic_usc_prog_cache_entry *empty_slot = NULL;
+   for (uint32_t w = 0U; w < PVR_VOLCANIC_USC_PROG_CACHE_WAYS; w++) {
+      struct pvr_volcanic_usc_prog_cache_entry *e = &cache[base + w];
+      if (e->valid && e->dwords == dwords && e->hash == hash &&
+          memcmp(e->words, words, (size_t)dwords * sizeof(uint32_t)) == 0) {
+         *hit_out = true;
+         return e;
+      }
+      if (!empty_slot && !e->valid)
+         empty_slot = e;
+   }
+   *hit_out = false;
+   return empty_slot;
+}
 
 bool pvr_device_charge_memory(struct pvr_device *device,
                               uint64_t size,

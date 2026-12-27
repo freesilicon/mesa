@@ -1016,38 +1016,24 @@ pvr_volcanic_cmd_get_cached_usc(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       return pvr_volcanic_cmd_upload_usc(
          cmd_buffer, words, dwords * sizeof(uint32_t), addr_out);
 
-   uint64_t h = (uint64_t)dwords * UINT64_C(0x9e3779b97f4a7c15);
-   for (uint32_t i = 0U; i < dwords; i++)
-      h = (h ^ (uint64_t)words[i]) * UINT64_C(0xbf58476d1ce4e5b9);
-   h ^= h >> 31;
-
-   const uint32_t buckets = PVR_VOLCANIC_USC_PROG_CACHE_SIZE / 2U;
-   const uint32_t bucket = (uint32_t)h & (buckets - 1U);
+   const uint64_t h = pvr_volcanic_usc_prog_cache_hash(words, dwords);
 
    simple_mtx_lock(&device->volcanic.usc_prog_cache_mtx);
-   for (uint32_t w = 0U; w < 2U; w++) {
-      struct pvr_volcanic_usc_prog_cache_entry *e =
-         &device->volcanic.usc_prog_cache[bucket * 2U + w];
-      if (e->valid && e->dwords == dwords && e->hash == h &&
-          memcmp(e->words, words, dwords * sizeof(uint32_t)) == 0) {
-         *addr_out = e->dev_addr;
-         simple_mtx_unlock(&device->volcanic.usc_prog_cache_mtx);
-         return true;
-      }
-   }
-
-   struct pvr_volcanic_usc_prog_cache_entry *empty_slot = NULL;
-   for (uint32_t w = 0U; w < 2U; w++) {
-      struct pvr_volcanic_usc_prog_cache_entry *e =
-         &device->volcanic.usc_prog_cache[bucket * 2U + w];
-      if (!e->valid) {
-         empty_slot = e;
-         break;
-      }
+   bool hit = false;
+   struct pvr_volcanic_usc_prog_cache_entry *slot =
+      pvr_volcanic_usc_prog_cache_probe(device->volcanic.usc_prog_cache,
+                                        h,
+                                        words,
+                                        dwords,
+                                        &hit);
+   if (hit) {
+      *addr_out = slot->dev_addr;
+      simple_mtx_unlock(&device->volcanic.usc_prog_cache_mtx);
+      return true;
    }
    simple_mtx_unlock(&device->volcanic.usc_prog_cache_mtx);
 
-   if (!empty_slot) {
+   if (!slot) {
       return pvr_volcanic_cmd_upload_usc(
          cmd_buffer, words, dwords * sizeof(uint32_t), addr_out);
    }
@@ -1067,33 +1053,24 @@ pvr_volcanic_cmd_get_cached_usc(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    memset((uint8_t *)map + code_bytes, 0, ROGUE_MAX_INSTR_BYTES);
 
    simple_mtx_lock(&device->volcanic.usc_prog_cache_mtx);
-   for (uint32_t w = 0U; w < 2U; w++) {
-      struct pvr_volcanic_usc_prog_cache_entry *e =
-         &device->volcanic.usc_prog_cache[bucket * 2U + w];
-      if (e->valid && e->dwords == dwords && e->hash == h &&
-          memcmp(e->words, words, code_bytes) == 0) {
-         *addr_out = e->dev_addr;
-         simple_mtx_unlock(&device->volcanic.usc_prog_cache_mtx);
-         pvr_bo_suballoc_free(bo);
-         return true;
-      }
+   slot = pvr_volcanic_usc_prog_cache_probe(device->volcanic.usc_prog_cache,
+                                            h,
+                                            words,
+                                            dwords,
+                                            &hit);
+   if (hit) {
+      *addr_out = slot->dev_addr;
+      simple_mtx_unlock(&device->volcanic.usc_prog_cache_mtx);
+      pvr_bo_suballoc_free(bo);
+      return true;
    }
-   struct pvr_volcanic_usc_prog_cache_entry *insert_slot = NULL;
-   for (uint32_t w = 0U; w < 2U; w++) {
-      struct pvr_volcanic_usc_prog_cache_entry *e =
-         &device->volcanic.usc_prog_cache[bucket * 2U + w];
-      if (!e->valid) {
-         insert_slot = e;
-         break;
-      }
-   }
-   if (insert_slot) {
-      insert_slot->valid = true;
-      insert_slot->hash = h;
-      insert_slot->dwords = dwords;
-      memcpy(insert_slot->words, words, code_bytes);
-      insert_slot->bo = bo;
-      insert_slot->dev_addr = bo->dev_addr;
+   if (slot) {
+      slot->valid = true;
+      slot->hash = h;
+      slot->dwords = dwords;
+      memcpy(slot->words, words, code_bytes);
+      slot->bo = bo;
+      slot->dev_addr = bo->dev_addr;
       *addr_out = bo->dev_addr;
       simple_mtx_unlock(&device->volcanic.usc_prog_cache_mtx);
       return true;

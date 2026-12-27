@@ -703,8 +703,12 @@ static bool in_sample_window(const pco_instr *instr, bool allow_vreg_stage)
  * sample or any untracked ref/side effect. The encoder still handles physical
  * register hazards after allocation.
  */
-static bool schedule_volcanic_samples(pco_block *block, bool allow_vreg_stage)
+static bool schedule_volcanic_samples(pco_block *block, bool allow_vreg_stage,
+                                      unsigned max_samples)
 {
+   if (max_samples <= 1U)
+      return false;
+
    bool progress = false;
    pco_instr *first = pco_first_instr(block);
    while (first && first->parent_block == block) {
@@ -738,7 +742,7 @@ static bool schedule_volcanic_samples(pco_block *block, bool allow_vreg_stage)
                break;
             pending[count++] = next;
             end = count;
-            if (++samples == 3)
+            if (++samples == max_samples)
                break;
          } else if (dependent) {
             pending[count++] = next;
@@ -1336,14 +1340,19 @@ bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
    if ((shader->stage == MESA_SHADER_FRAGMENT ||
-        shader->stage == MESA_SHADER_VERTEX) &&
+        shader->stage == MESA_SHADER_VERTEX ||
+        shader->stage == MESA_SHADER_COMPUTE) &&
        !shader->data.volcanic.disable_sample_schedule &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       bool sample_progress = false;
-      const bool allow_vreg = !shader->data.volcanic.disable_sample_vreg_alias;
+      const bool is_compute = shader->stage == MESA_SHADER_COMPUTE;
+      const bool allow_vreg = !is_compute &&
+                              !shader->data.volcanic.disable_sample_vreg_alias;
+      const unsigned max_samples = is_compute ? 2U : 3U;
       pco_foreach_func_in_shader (func, shader) {
          pco_foreach_block_in_func (block, func)
-            sample_progress |= schedule_volcanic_samples(block, allow_vreg);
+            sample_progress |= schedule_volcanic_samples(block, allow_vreg,
+                                                         max_samples);
       }
       shader->data.volcanic.sample_schedule_applied |= sample_progress;
       progress |= sample_progress;
