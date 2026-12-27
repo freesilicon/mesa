@@ -8530,10 +8530,24 @@ static bool vemit_ap_atomic(struct vemit_ctx *vc,
       return false;
    }
 
-   /* Drain pending wait fences before issuing ISA_AP with D0/fset=1 so it
-    * never self-waits on its own fence.
+   uint8_t ap_d_sub = 0U;
+   uint8_t ap_fset = 1U;
+   uint8_t ap_wf_idx = 0U;
+
+   /* Rename an active W0 ALU chain to W1 so ISA_AP(D0/fset=1) folds the wait
+    * inline; ping-pong non-renameable W0/D0 producers to D1/fset=2 (fw=1).
+    * When W1/D1 is active, skip the drain so vemit_ap folds fw=2 inline.
     */
-   if (vc->active_wf) {
+   if (vc->wf_batch_limit && vc->active_wf == 1U && !vc->uvsw_d0_pending)
+      vemit_try_rename_w0_to_w1(vc);
+
+   if (vc->wf_batch_limit && vc->active_wf == 1U && !vc->uvsw_d0_pending) {
+      ap_d_sub = 1U;
+      ap_fset = 2U;
+      ap_wf_idx = 1U;
+   } else if (vc->wf_batch_limit && vc->active_wf == 2U && !vc->uvsw_d0_pending) {
+      /* vemit_ap consumes active_wf=2 and encodes fw=2 on ISA_AP(D0/fset=1). */
+   } else if (vc->active_wf) {
       if (vc->wf_batch_limit) {
          if (!vemit_wf_nop(vc, vc->active_wf))
             return false;
@@ -8544,9 +8558,9 @@ static bool vemit_ap_atomic(struct vemit_ctx *vc,
 
    struct pco_volcanic_ap ap = {
       .cc = cc,
-      .sf_type = 1U, /* D0 */
-      .sf_sub = 0U,
-      .fence_set = 1U,
+      .sf_type = 1U, /* D0/D1 */
+      .sf_sub = ap_d_sub,
+      .fence_set = ap_fset,
       .fence_wait = 0U,
       .lm_off = (uint16_t)lm_off,
       .op = (uint8_t)aop,
@@ -8559,20 +8573,20 @@ static bool vemit_ap_atomic(struct vemit_ctx *vc,
    if (!vemit_ap(vc, ap))
       return false;
 
-   vc->active_wf |= 1U;
+   vc->active_wf |= ap_fset;
    if (dst.bank == PCO_VOLCANIC_BANK_NONE)
       vc->active_wf_is_store = true;
    if (vc->wf_batch_limit) {
-      vc->wf[0].count = 1U;
-      vc->wf[0].dedicated = true;
+      vc->wf[ap_wf_idx].count = 1U;
+      vc->wf[ap_wf_idx].dedicated = true;
       if (dst.bank == PCO_VOLCANIC_BANK_NONE)
-         vc->wf_stores |= 1U;
+         vc->wf_stores |= ap_fset;
       else
-         vwf_mark(vc->wf[0].writes, (struct vwf_range){ dst, 1U });
+         vwf_mark(vc->wf[ap_wf_idx].writes, (struct vwf_range){ dst, 1U });
       if (lm_index.bank != PCO_VOLCANIC_BANK_NONE)
-         vwf_mark(vc->wf[0].reads, (struct vwf_range){ lm_index, 1U });
+         vwf_mark(vc->wf[ap_wf_idx].reads, (struct vwf_range){ lm_index, 1U });
       if (param.bank != PCO_VOLCANIC_BANK_NONE)
-         vwf_mark(vc->wf[0].reads, (struct vwf_range){
+         vwf_mark(vc->wf[ap_wf_idx].reads, (struct vwf_range){
             param, aop == PCO_VOLCANIC_AP_CMPXCHG ? 2U : 1U });
    }
    return true;
@@ -10116,12 +10130,14 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
       /* An explicit IDF drain already orders the stores at this barrier. */
       const pco_instr *prev = pco_prev_instr(instr);
       const pco_instr *next = pco_next_instr(instr);
-      if (!vc->active_wf && prev && next &&
-          prev->parent_block == instr->parent_block &&
-          next->parent_block == instr->parent_block &&
-          prev->op == PCO_OP_IDF && next->op == PCO_OP_MUTEX &&
+      if (next && next->parent_block == instr->parent_block &&
+          next->op == PCO_OP_MUTEX &&
+          !(pco_instr_has_end(next) && pco_instr_get_end(next)) &&
           pco_ref_get_imm(next->src[0]) == PCO_MUTEX_ID_BARRIER &&
-          pco_instr_get_mutex_op(next) == PCO_MUTEX_OP_RELEASE_WAKEUP)
+          pco_instr_get_mutex_op(next) == PCO_MUTEX_OP_RELEASE_WAKEUP &&
+          (vemit_cdm_csf(vc) < 5U ||
+           (!vc->active_wf && prev && prev->parent_block == instr->parent_block &&
+            prev->op == PCO_OP_IDF)))
          return true;
       return vemit_ctrl(vc, (struct pco_volcanic_ctrl){
          .op = PCO_VOLCANIC_CTRL_NOP,
