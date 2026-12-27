@@ -12607,7 +12607,12 @@ static bool pvr_volcanic_build_stage_sh_pds(
          uint32_t sh_bucket = 0U;
          if (use_sh_cache) {
             sh_hash = (uint64_t)total_sh_dw * UINT64_C(0x9e3779b97f4a7c15);
-            for (uint32_t i = 0U; i < total_sh_dw; i++)
+            sh_hash = (sh_hash ^ (uint64_t)push_const_count) *
+                      UINT64_C(0xbf58476d1ce4e5b9);
+            sh_hash = (sh_hash ^
+                       (const_pool_count ? (uint64_t)(uintptr_t)pipe : 0ULL)) *
+                      UINT64_C(0xbf58476d1ce4e5b9);
+            for (uint32_t i = 0U; i < push_const_count; i++)
                sh_hash = (sh_hash ^ (uint64_t)push->words[i]) *
                          UINT64_C(0xbf58476d1ce4e5b9);
             sh_bucket = ((uint32_t)(sh_hash ^ (sh_hash >> 32))) &
