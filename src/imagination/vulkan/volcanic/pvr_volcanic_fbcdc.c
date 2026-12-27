@@ -151,6 +151,13 @@ void pvr_volcanic_fbcdc_table_finish(struct pvr_device *device, bool unquiesced)
    if (!table)
       return;
 
+   if (table->raw_copy_pipe16 != VK_NULL_HANDLE) {
+      if (!unquiesced) {
+         PVR_PER_ARCH(DestroyPipeline)(
+            pvr_device_to_handle(device), table->raw_copy_pipe16, NULL);
+      }
+      table->raw_copy_pipe16 = VK_NULL_HANDLE;
+   }
    if (table->raw_copy_pipe != VK_NULL_HANDLE) {
       if (!unquiesced) {
          PVR_PER_ARCH(DestroyPipeline)(
@@ -175,6 +182,7 @@ void pvr_volcanic_fbcdc_table_finish(struct pvr_device *device, bool unquiesced)
 }
 
 bool pvr_volcanic_fbcdc_raw_copy_cache_get(struct pvr_device *device,
+                                           bool wide_morton,
                                            VkPipelineLayout **pl_out,
                                            VkPipeline **pipe_out)
 {
@@ -182,7 +190,8 @@ bool pvr_volcanic_fbcdc_raw_copy_cache_get(struct pvr_device *device,
       return false;
 
    *pl_out = &device->volcanic.fbcdc_table->raw_copy_pl;
-   *pipe_out = &device->volcanic.fbcdc_table->raw_copy_pipe;
+   *pipe_out = wide_morton ? &device->volcanic.fbcdc_table->raw_copy_pipe16
+                           : &device->volcanic.fbcdc_table->raw_copy_pipe;
    return true;
 }
 

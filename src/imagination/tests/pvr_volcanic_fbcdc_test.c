@@ -801,5 +801,61 @@ int main(void)
    assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_overflow, &st_overflow, &st_bytes));
    assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(NULL, &st_base, &st_bytes));
 
+   /* 12. Raw FBCDC SWAR 8-bit Morton low-bit interleaving and hoisted constants. */
+   for (uint32_t y = 0U; y < 256U; y++) {
+      for (uint32_t x = 0U; x < 256U; x++) {
+         uint32_t rx = x & 0xffU, ry = y & 0xffU;
+         rx = (rx | (rx << 4)) & 0x0f0fU;
+         rx = (rx | (rx << 2)) & 0x3333U;
+         rx = (rx | (rx << 1)) & 0x5555U;
+         ry = (ry | (ry << 4)) & 0x0f0fU;
+         ry = (ry | (ry << 2)) & 0x3333U;
+         ry = (ry | (ry << 1)) & 0x5555U;
+         const uint32_t ref = rx | (ry << 1);
+
+         uint32_t xy = x | (y << 16);
+         xy = (xy | (xy << 4)) & 0x0f0f0f0fU;
+         xy = (xy | (xy << 2)) & 0x33333333U;
+         xy = (xy | (xy << 1)) & 0x55555555U;
+         const uint32_t swar = (xy & 0xffffU) | (xy >> 15);
+         assert(swar == ref);
+      }
+   }
+   static const struct { uint32_t tw_x, tw_y; } morton_dims[] = {
+      { 1U, 1U }, { 128U, 128U }, { 256U, 128U }, { 128U, 256U },
+      { 256U, 256U }, { 512U, 256U }, { 256U, 512U },
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(morton_dims); i++) {
+      const uint32_t tw_x = morton_dims[i].tw_x;
+      const uint32_t tw_y = morton_dims[i].tw_y;
+      const uint32_t min_dim = MIN2(tw_x, tw_y);
+      const uint32_t sq_mask = min_dim - 1U;
+      const uint32_t min_bits = util_logbase2(min_dim);
+      const uint32_t hi_shift = min_bits << 1;
+      assert((1U << min_bits) == min_dim);
+      assert(min_bits == (uint32_t)(ffs((int)min_dim) - 1));
+      /* Verify SWAR 8-bit fast-path selection boundary (min_dim <= 256). */
+      assert((sq_mask <= 0xffU) == (min_dim <= 256U));
+      const uint32_t sample_pts[][2] = {
+         { 0U, 0U }, { tw_x - 1U, 0U }, { 0U, tw_y - 1U }, { tw_x - 1U, tw_y - 1U },
+      };
+      for (unsigned p = 0U; p < ARRAY_SIZE(sample_pts); p++) {
+         const uint32_t tx = sample_pts[p][0], ty = sample_pts[p][1];
+         const uint32_t xm = tx & sq_mask, ym = ty & sq_mask;
+         uint32_t rx = xm, ry = ym;
+         rx = (rx | (rx << 8)) & 0x00ff00ffU;
+         rx = (rx | (rx << 4)) & 0x0f0f0f0fU;
+         rx = (rx | (rx << 2)) & 0x33333333U;
+         rx = (rx | (rx << 1)) & 0x55555555U;
+         ry = (ry | (ry << 8)) & 0x00ff00ffU;
+         ry = (ry | (ry << 4)) & 0x0f0f0f0fU;
+         ry = (ry | (ry << 2)) & 0x33333333U;
+         ry = (ry | (ry << 1)) & 0x55555555U;
+         const uint32_t hi = (tx >> min_bits) | (ty >> min_bits);
+         const uint32_t idx = (rx | (ry << 1)) | (hi << hi_shift);
+         assert(idx < tw_x * tw_y);
+      }
+   }
+
    return 0;
 }
