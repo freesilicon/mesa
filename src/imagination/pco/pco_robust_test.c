@@ -221,11 +221,11 @@ static void test_volcanic_texel_and_null_guards(pco_ctx *ctx, bool buffer)
    pco_preprocess_nir(ctx, b.shader, &data);
    pco_lower_nir(ctx, b.shader, &data);
 
-   /* txf, imageLoad, and imageStore must each be guarded. Whether an image is
-    * null is the same for all invocations, so the load and the store share the
-    * check. Whether they are out of bounds isn't.
+   /* Non-buffer txf reads the dummy zero-page TPU descriptor and needs no null
+    * guard; storage imageLoad and imageStore share one null check. Buffer
+    * descriptors still guard txf, imageLoad, and imageStore.
     */
-   assert(count_ifs(b.shader) == (buffer ? 3 : 2));
+   assert(count_ifs(b.shader) == (buffer ? 3 : 1));
    if (buffer) {
       /* nir_opt_algebraic folds !uge(coord, count) into ult(coord, count). */
       assert(shader_has_op(b.shader, nir_op_ult) ||
@@ -443,8 +443,8 @@ static void test_volcanic_shared_image_desc(pco_ctx *ctx, bool null_descriptor)
    unsigned samples, bank_loads;
    count_image_accesses(b.shader, &samples, &bank_loads);
    assert(samples == ARRAY_SIZE(images));
-   /* The first three are checked together. */
-   assert(count_ifs(b.shader) == (null_descriptor ? 3 : 0));
+   /* Sampled image fetches use the zero-page dummy TPU descriptor. */
+   assert(count_ifs(b.shader) == 0);
    assert(bank_loads == 2);
 
    pco_postprocess_nir(ctx, b.shader, &data);
@@ -529,8 +529,8 @@ static void test_volcanic_batch_image_desc(pco_ctx *ctx, bool null_descriptor)
    assert(samples == ARRAY_SIZE(images));
    assert(bank_loads == 0);
    assert(wide_loads >= 2);
-   /* Same image in a row shares a check. The last sample is on its own. */
-   assert(count_ifs(b.shader) == (null_descriptor ? 3 : 0));
+   /* Sampled image fetches use the zero-page dummy TPU descriptor. */
+   assert(count_ifs(b.shader) == 0);
 
    pco_postprocess_nir(ctx, b.shader, &data);
    pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, b.shader);
@@ -568,14 +568,15 @@ static void test_volcanic_join_guard_cost(pco_ctx *ctx, unsigned chain,
       nir_def *coord = nir_replicate(
          &b, nir_fmul_imm(&b, nir_u2f32(&b, lid), 0.01 * (i + 1)), 2);
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
-      tex->op = nir_texop_txl;
+      tex->op = nir_texop_tg4;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_shadow = true;
       tex->dest_type = nir_type_float32;
       tex->coord_components = 2;
       tex->texture_index = pco_pack_desc(0, 0);
       tex->sampler_index = pco_pack_desc(0, 2);
       tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
-      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator, nir_imm_float(&b, 0.5f));
       tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_backend1, nir_imm_int(&b, 0));
       tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_backend2, nir_imm_int(&b, 0));
       nir_def_init(&tex->instr, &tex->def, 4, 32);
@@ -625,6 +626,76 @@ static void test_volcanic_join_guard_cost(pco_ctx *ctx, unsigned chain,
    ralloc_free(b.shader);
 }
 
+/* Keep null guards for software-emulated shadow compares (tg4/1D) while
+ * allowing HW-dref 2D shadow samples to use the dummy zero-page descriptor.
+ */
+static void test_volcanic_null_shadow_guards(pco_ctx *ctx,
+                                             nir_texop op,
+                                             enum glsl_sampler_dim dim,
+                                             unsigned expected_ifs)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx), "null_shadow_guards");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *coord = dim == GLSL_SAMPLER_DIM_1D
+                       ? nir_fmul_imm(&b, nir_u2f32(&b, lid), 0.01)
+                       : nir_replicate(&b, nir_fmul_imm(&b, nir_u2f32(&b, lid), 0.01), 2);
+   bool has_lod = (op == nir_texop_txl);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4 + has_lod);
+   tex->op = op;
+   tex->sampler_dim = dim;
+   tex->is_shadow = true;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = coord->num_components;
+   tex->texture_index = pco_pack_desc(0, 0);
+   tex->sampler_index = pco_pack_desc(0, 1);
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator, nir_imm_float(&b, 0.5f));
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_backend1, nir_imm_int(&b, 0));
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_backend2, nir_imm_int(&b, 0));
+   if (has_lod)
+      tex->src[4] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   nir_def_init(&tex->instr, &tex->def, op == nir_texop_tg4 ? 4 : 1, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_store_global_2x32(&b, nir_channel(&b, &tex->def, 0),
+                         nir_vec2(&b, nir_ishl_imm(&b, lid, 2), nir_imm_int(&b, 0)),
+                         .write_mask = 0x1, .align_mul = 4);
+
+   pco_binding_data bindings[2] = {
+      { .used = true, .offset = 0, .stride = 64, .tex_slot_offset = 1, .tex_slot_stride = 8 },
+      { .used = true, .is_separate_sampler = true, .offset = 64, .stride = 64,
+        .tex_slot_offset = 9, .tex_slot_stride = 8 },
+   };
+   pco_data data = { .common.null_descriptor = true };
+   data.common.desc_sets[0] = (pco_descriptor_set_data){
+      .binding_count = ARRAY_SIZE(bindings),
+      .bindings = bindings,
+      .used = true,
+      .in_memory = true,
+      .range = { .count = 2 },
+   };
+   data.common.shareds = 2;
+
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   assert(count_ifs(b.shader) == expected_ifs);
+
+   pco_postprocess_nir(ctx, b.shader, &data);
+   data.cs.workgroup_size[0] = 64;
+   data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+   pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, b.shader);
+   assert(sh);
+   pco_process_ir(ctx, sh);
+   pco_encode_ir(ctx, sh);
+   assert(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK);
+   ralloc_free(b.shader);
+}
+
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx)
@@ -643,6 +714,9 @@ void test_volcanic_robust_ubo(pco_ctx *ctx)
    test_volcanic_batch_image_desc(ctx, true);
    test_volcanic_join_guard_cost(ctx, 2, 1);
    test_volcanic_join_guard_cost(ctx, 24, 2);
+   test_volcanic_null_shadow_guards(ctx, nir_texop_txl, GLSL_SAMPLER_DIM_2D, 0);
+   test_volcanic_null_shadow_guards(ctx, nir_texop_tg4, GLSL_SAMPLER_DIM_2D, 1);
+   test_volcanic_null_shadow_guards(ctx, nir_texop_txl, GLSL_SAMPLER_DIM_1D, 1);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_1D, false);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_2D, false);
    test_volcanic_robust_image_access2(ctx, GLSL_SAMPLER_DIM_2D, true);
